@@ -41,37 +41,68 @@ def pilot():
     request = cli("show")
     cards = cli("cards")["items"]
     messages = cli("channel")["items"]
+    acceptance = mode == "acceptance"
+    filename = f'{request["id"]}.txt' if acceptance else "fixture-result.txt"
+    needs_choice = acceptance and request["goal"].startswith("Choose ")
+    decisions = cli("decisions")["items"] if needs_choice else []
+    value = decisions[0]["choice"] if decisions else "orchard"
+
     if role == "coordinator":
         if request["state"] == "todo":
             cli("start")
+            if needs_choice:
+                cli("ask", "--question", "Which public label?", "--scope", "This request's output",
+                    "--option", "orchard", "--option", "grove", "--recommendation", "orchard")
+                return
+        if not cards:
+            assert value
             cli("add-card", "--title", "Implement local fixture")
         elif cards[0]["state"] == "review":
-            rev = cards[0]["revision"]
-            assert Path("fixture-result.txt").read_text() == "orchard"
-            assert rev == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-            cli("move", "--card", cards[0]["id"], "--state", "done",
-                "--expected-version", str(cards[0]["version"]), "--reason", "checked fixture")
-            cli("close", "--revision", rev, "--verification", "read orchard from fixture-result.txt")
+            card = cards[0]
+            rev = card["revision"]
+            content = subprocess.check_output(["git", "show", f"{rev}:{filename}"], text=True)
+            if acceptance and content == value:
+                cli("message", "--recipient", card["id"], "--text", "Review: add a final newline.")
+                return
+            assert content == value + ("\n" if acceptance else "")
+            cli("move", "--card", card["id"], "--state", "done",
+                "--expected-version", str(card["version"]), "--reason", "checked submitted Git blob")
+            proof = f"verified {value} plus newline at {rev}:{filename}" if acceptance else "read orchard from fixture-result.txt"
+            cli("close", "--revision", rev, "--verification", proof)
         else:
-            assert messages[-1]["recipient"] == role
-            cli("message", "--recipient", messages[-1]["author"], "--text", "orchard")
-    elif cards[0]["state"] == "planned":
-        cli("move", "--card", role, "--state", "development", "--expected-version", "1")
+            assert messages[-1]["recipient"] == role and messages[-1]["text"] == "What value?"
+            cli("message", "--recipient", messages[-1]["author"], "--text", value)
+        return
+
+    card = cards[0]
+    def move(state, *args):
+        return cli("move", "--card", role, "--state", state, "--expected-version", str(card["version"]), *args)
+
+    if card["state"] == "planned":
+        move("development")
         cli("message", "--recipient", "coordinator", "--text", "What value?")
+        return
+
+    reply = messages[-1]
+    assert reply["recipient"] == role and reply["author"] == "coordinator"
+    correction = card["state"] == "review"
+    if correction:
+        assert reply["text"] == "Review: add a final newline."
+        card = move("development")
+        with open(filename, "a", encoding="utf-8") as result:
+            result.write("\n")
     else:
-        assert messages[-1]["recipient"] == role and messages[-1]["text"] == "orchard"
-        # Exclusive creation will fail if the developer's submission is replayed.
-        with open("fixture-result.txt", "x", encoding="utf-8") as result:
-            result.write("orchard")
-        subprocess.run(["git", "add", "fixture-result.txt"], check=True)
-        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "-qm", "record fixture result"], check=True)
-        rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        cli("move", "--card", role, "--state", "review", "--expected-version",
-            str(cards[0]["version"]), "--revision", rev)
-        if mode == "interrupt-result":
-            Path("result-handed-off").touch()
-            signal.pause()
+        assert card["state"] == "development"
+        with open(filename, "x", encoding="utf-8") as result:
+            result.write(reply["text"])
+    subprocess.run(["git", "add", filename], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "record fixture result", "--", filename], check=True)
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    move("review", "--revision", rev)
+    if mode == "interrupt-result" or correction and request["goal"] == "Recover the submitted label":
+        Path("result-handed-off").touch()
+        signal.pause()
 
 
 for line in sys.stdin:
@@ -105,10 +136,12 @@ for line in sys.stdin:
     elif method == "session/prompt":
         assert model_value == model and (role != "coordinator" or level_value == "high")
         assert params["sessionId"] == session_id
-        Path("fixture-turns").open("a").write(json.dumps([role, session_id]) + "\n")
+        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode == "acceptance" else "fixture-turns"
+        with open(log, "a", encoding="utf-8") as turns:
+            turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
             signal.pause()
-        if mode in ("pilot", "interrupt-result"):
+        if mode in ("pilot", "interrupt-result", "acceptance"):
             pilot()
         result = {"stopReason": "end_turn"}
     else:

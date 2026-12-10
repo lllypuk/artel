@@ -1,6 +1,6 @@
 # Artel
 
-Artel v3 starts with a local Go service, SQLite and a CLI. The owner API manages projects, tasks, queues, history and replayable events. The optional Pi extension supports observation, explicit task messages and owner questions. Work on autonomous requests is tracked in the [ACP implementation plan](docs/plans/20261211-artel-acp-first-request.md).
+Artel is a local Go service with SQLite and an owner CLI. The owner manages projects, manual tasks and queues. With project ACP profiles enabled, `arteld` runs a coordinator and developers for explicit requests after the submitting CLI exits. Their channel, owner decisions, card transitions and verified local revision are available through `artelctl requests`. The optional Pi extension supports observation, explicit task messages and owner questions. [Configure ACP and submit a request](docs/development.md#autonomous-requests-through-acp).
 
 ## Build and checks
 

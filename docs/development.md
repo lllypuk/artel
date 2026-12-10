@@ -1,10 +1,6 @@
 # Developing Artel
 
-Artel is a local project/task service with opt-in Pi observation, not an agent orchestrator.
-Read [AGENTS.md](../AGENTS.md) and this stable development contract before changing
-code. Architecture and experiments describe wider future work, not permission to
-implement delivery, Product roles, chat, MR verification or remote access.
-Historical completed bot plans are not active instructions.
+Artel manages local projects and manual tasks. An explicitly configured project can also run autonomous requests through ACP. Pi observation and owner-commissioned delivery have separate configuration and credentials. Read this stable development contract and the [project instructions](../AGENTS.md) before changing code. Architecture documents and historical plans describe additional work outside the current contract.
 
 ## Toolchain and gates
 
@@ -21,7 +17,7 @@ API external. No runtime Pi/Node dependency is added to daemon/CLI.
 - After each code change: `make lint test`.
 - Task minimum: `make lint test build`, plus task-specific gates.
 - Full acceptance: `make check` (lint, Go and Python tests, race, build, observer lint/typecheck/
-  unit/public SDK/PTY and service/CLI recovery acceptance).
+  unit/public SDK/PTY, service/CLI recovery and ACP request acceptance).
 - Arch delivery: `make package-check`; requires base-devel, Go,
   Node/npm, Python, systemd and libarchive.
   Run unprivileged; no installation or service activation occurs.
@@ -68,6 +64,92 @@ arguments exit 2; transport/auth/protocol failures exit 1.
 Stop the foreground daemon with Ctrl+C
 before removing only this example's temporary directory. Never use broad pkill,
 remove an existing data directory, or read another installation's token.
+
+## Autonomous requests through ACP
+
+`make test-acp-e2e` builds the service and CLI and exercises them with two local fixture profiles, a temporary Git repository and private homes. It checks a review return, the corrected commit, a daemon killed during submission and an owner choice while another request takes the project's slot. This target runs as part of `make check`. It requires Git and the base toolchain. The live adapter versions and negotiated settings are recorded in the [profile experiment](experiments/acp-first-request/README.md).
+
+### Register the project and prepare profiles
+
+Start the isolated daemon from the CLI example above. Use its printed `ARTEL_ENDPOINT`, its owner credential path and an absolute canonical path `REPO` to a trusted local Git checkout. Configure the repository's commit identity for the local developer. If the project already exists, read its UUID from `artelctl snapshot --json`. To register a new checkout from the second shell, use the owner API. This example passes the credential only in the loopback HTTP request.
+
+```sh
+export REPO ARTEL_ENDPOINT ARTEL_TOKEN
+PROJECT=$(python3 - <<'PYTHON'
+import http.client, json, os, uuid
+from pathlib import Path
+conn = http.client.HTTPConnection(os.environ["ARTEL_ENDPOINT"].removeprefix("http://"), timeout=5)
+conn.request("POST", "/v1/projects", json.dumps({"name": "ACP pilot", "root_path": os.environ["REPO"]}),
+             {"Content-Type": "application/json", "Idempotency-Key": str(uuid.uuid4()),
+              "Authorization": "Bearer " + Path(os.environ["ARTEL_TOKEN"]).read_text().strip()})
+response = conn.getresponse()
+if response.status != 201:
+    raise SystemExit(f"project registration returned HTTP {response.status}")
+print(json.load(response)["id"])
+conn.close()
+PYTHON
+)
+```
+
+Choose separate, private profile homes outside the checkout and daemon directories. The daemon starts the configured local commands **as its own OS user**. An assignment credential limits Artel API operations to its request and role. A same-UID program can still access that user's files, credentials and processes under normal OS permissions. Only enable trusted adapter executables, configuration and checkout contents. Use a dedicated OS account or VM when a separate host trust boundary is required.
+
+The following example uses `jq` and the installed pilot executables on your PATH. Run the setup in the shell that holds `PROJECT`. Give the dedicated coordinator HOME a normal Codex CLI login and the developer HOME a normal agy login before starting workers. For example, launch `HOME="$COORD_HOME" codex login` and run the vendor's interactive agy sign-in under `HOME="$DEV_HOME"`. Use each profile's normal on-disk credential store. The worker starts with a fresh environment containing its HOME, a limited PATH (the CLI directory and standard binary directories), Artel assignment variables and an optional `CODEX_PATH`. Parent API keys and custom XDG variables are omitted. Ensure dependencies such as Node are available on that PATH.
+
+```sh
+umask 077
+COORD_HOME="$ARTEL_TMP/coordinator-home"
+DEV_HOME="$ARTEL_TMP/developer-home"
+ACP_CONFIG="$ARTEL_TMP/private/acp.json"
+mkdir -m 700 "$COORD_HOME" "$DEV_HOME"
+jq -n --arg project "$PROJECT" --arg cli "$ARTELCTL" \
+  --arg adapter "$(command -v codex-acp)" --arg codex "$(command -v codex)" \
+  --arg agy "$(command -v agy)" --arg coord_home "$COORD_HOME" --arg dev_home "$DEV_HOME" \
+  '{artelctl:$cli, turn_timeout_seconds:900, projects:{($project):{
+    coordinator:{command:[$adapter], codex_path:$codex, home:$coord_home,
+      model:"gpt-6.2-astra", level:{id:"reasoning_effort", value:"high"}},
+    developer:{command:[$agy,"acp","--sandbox","--disable-telemetry","--include-default-customizations=false"],
+      home:$dev_home, model:"gemini-pro-orchestrator-neon"}
+  }}}' > "$ACP_CONFIG"
+```
+
+The config must be an owner-owned 0600 regular file under a 0700 parent, with an absolute path free of symlinks. Supply absolute executable paths and existing canonical workspace and home paths. agy uses its advertised default level for Neon. Each adapter must confirm its configured model and any explicit level before a prompt. Configure the adapter's own noninteractive project permissions for local Git, workspace edits, reading its assignment file and calling `artelctl` on loopback. The ACP client cancels interactive permission requests. The daemon issues a private assignment file on each turn and gives the adapter its path and endpoint.
+
+After the profile logins, stop the bootstrap daemon. Start the configured daemon with the same private data directory and owner token. It reads profiles at startup. Update `ARTEL_ENDPOINT` in the owner shell to the newly printed port.
+
+```sh
+"$ARTELD" --data-dir "$ARTEL_DATA" --token-file "$ARTEL_TOKEN" \
+  --listen 127.0.0.1:0 --acp-config "$ACP_CONFIG"
+```
+
+### Submit, follow and recover a request
+
+```sh
+requests() { "$ARTELCTL" requests "$@" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"; }
+REQUEST=$(requests create --project "$PROJECT" --goal 'Add a local greeting and verify its output' | jq -r .id)
+requests list --project "$PROJECT"
+requests show --request "$REQUEST"
+requests cards --request "$REQUEST"
+requests channel --request "$REQUEST"
+requests decisions --request "$REQUEST"
+requests result --request "$REQUEST"
+```
+
+The submitter can disconnect after `create`. The project list shows upstream request states. Cards show the downstream stage, assigned developer, dependencies and revision. One slot per configured project rotates among requests with ready work. A question ends the assignment's current turn and frees the slot. The channel records explicit addressed messages. Use `--after NEXT_AFTER` for subsequent pages when a list reports a nonzero `next_after`.
+
+An owner decision identifies the question, scope, options and recommendation. Set `DECISION` to its ID and `CHOICE` to an exact proposed option. The recorded answer wakes its author in that request. To inspect a review return, set `CARD` to its ID and read the transitions. The completed result records the coordinator's verification, exact Git revision and card versions.
+
+```sh
+requests answer --request "$REQUEST" --decision "$DECISION" --choice "$CHOICE"
+requests transitions --request "$REQUEST" --card "$CARD"
+requests result --request "$REQUEST"
+```
+
+On restart, `arteld` reconciles interrupted assignments against durable handoffs. If an outcome is unknown or a profile fails, the request channel shows an `arteld` message addressed to the owner identifying the blocked assignment. Inspect the card, channel, decisions and local Git history, and establish the outcome of any external action. Correct profile or credential problems if needed and restart for config changes. Then set `PARTICIPANT` to the blocked address (`coordinator` or the card UUID) and send an owner message with the evidence and exact next action. For example, after independently verifying a commit exists, request review of that commit.
+
+```sh
+requests message --request "$REQUEST" --recipient "$PARTICIPANT" \
+  --text "Verified local commit $REV exists. Review it before taking further action."
+```
 
 ## Opt-in observer operations
 
@@ -403,7 +485,7 @@ the entry point when ralphex archives a plan.
 - `internal/api`, `api/openapi.yaml`: authenticated CRUD/snapshot/history/SSE.
   Browser Origins, unsafe Hosts, unknown fields and oversized payloads are rejected.
   Pinned kin-openapi tests check all operations. Database identity scopes cursors.
-- `tests/e2e` checks recovery against a real daemon, CLI, authenticated HTTP and temporary Pi processes.
+- `tests/e2e` checks recovery against a real daemon, CLI, authenticated HTTP, temporary Pi processes and deterministic ACP adapters.
 
 Queue replacement is atomic and only contains queued/backlog tasks of one active
 project. Only the first queued task can start; at most one task is in progress.
@@ -441,8 +523,8 @@ skipped remote package checks are an explicitly accepted pilot limitation, not
 proof of remote package validation. Local success/workflow YAML never substitute
 for actual CI. Installation, service activation and deployment require separate
 owner decisions.
-No macOS support, remote access, agent control, scheduler,
-Product workflow, MR checks or operational start/stop actions are implemented.
+The ACP pilot schedules local request assignments. macOS support, remote access,
+automatic MR verification and deployment remain outside the implemented contract.
 Events/receipts are not pruned; snapshots are complete with a 32 MiB limit, and
 mutations currently load/persist the full store snapshot: this is not a large-scale
 or hardware-failure durability guarantee. External legacy installations/volumes
