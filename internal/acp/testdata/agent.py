@@ -162,6 +162,15 @@ for line in sys.stdin:
             turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
             signal.pause()
+        if mode == "group-exit":
+            # Only terminate this fixture's own group. A detached helper must
+            # still be reaped by the supervisor after the adapter exits.
+            assert os.getpgrp() == os.getpid()
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                     start_new_session=True, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}")
+            os.killpg(os.getpgrp(), signal.SIGTERM)
         if mode in ("pilot", "interrupt-result", "acceptance"):
             pilot()
         result = {"stopReason": "end_turn"}

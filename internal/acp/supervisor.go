@@ -70,6 +70,7 @@ func SupervisorEntrypoint() {
 	}
 	adapter, err := os.StartProcess(command[0], command, &os.ProcAttr{
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+		Sys:   &unix.SysProcAttr{Setpgid: true},
 	})
 	if err != nil {
 		os.Exit(127)

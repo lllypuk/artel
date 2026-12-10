@@ -23,11 +23,27 @@ func migrateACP(ctx context.Context, tx *sql.Tx, version int) error {
  workspace TEXT NOT NULL, last_turn INTEGER NOT NULL DEFAULT 0, served INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS acp_project_turn ON acp_request_queue(project_id,last_turn);
-INSERT OR IGNORE INTO acp_request_queue(request_id,project_id,workspace)
- SELECT r.id,p.id,p.root_path FROM work_requests r JOIN projects p ON p.id=r.project_id;
+-- Preserve v8's rotation: rows after the cursor first, then wrap to the
+-- beginning. Only the cursor itself should yield its place to a new arrival.
+INSERT OR IGNORE INTO acp_request_queue(request_id,project_id,workspace,last_turn,served)
+ SELECT r.id,p.id,p.root_path,coalesce(r.rowid<=last.request_row,0),coalesce(r.rowid=last.request_row,0)
+ FROM work_requests r JOIN projects p ON p.id=r.project_id
+ LEFT JOIN acp_cursors last ON last.project_id=p.id;
 -- V8 counted messages and work together. Keep outstanding wakes, including
 -- pending developer work that a directed turn may service before its dependencies.
 UPDATE acp_assignments SET directed=directed>consumed;
+-- A v8 coordinator could finish one review and consume the wakes for the
+-- others in the same prompt. Restore a single wake for outstanding review.
+UPDATE acp_assignments AS a SET wake=consumed+1
+ WHERE participant='coordinator' AND phase='idle' AND wake=consumed
+ AND EXISTS (SELECT 1 FROM work_requests r JOIN projects p ON p.id=r.project_id
+             WHERE r.id=a.request_id AND p.archived=0 AND json_extract(r.record,'$.state')='in_progress')
+ AND NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=a.request_id AND json_extract(d.record,'$.choice')='')
+ AND NOT EXISTS (SELECT 1 FROM acp_assignments b WHERE b.request_id=a.request_id AND b.phase='blocked')
+ AND EXISTS (SELECT 1 FROM request_cards c WHERE c.request_id=a.request_id AND json_extract(c.record,'$.state')='done')
+ AND EXISTS (SELECT 1 FROM request_cards c WHERE c.request_id=a.request_id AND json_extract(c.record,'$.state')='review'
+             AND NOT EXISTS (SELECT 1 FROM acp_assignments d WHERE d.request_id=c.request_id AND d.participant=c.id
+                             AND (d.directed=1 OR d.phase IN ('setup','running'))));
 PRAGMA user_version=9;`); err != nil {
 			return err
 		}

@@ -172,18 +172,24 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 	turn := acp.Turn{Profile: p, CleanupLock: lock, Workspace: a.Workspace, Endpoint: w.Endpoint, Artelctl: w.Config.Artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: session, Prompt: assignmentPrompt(a, w.Config.Artelctl, w.Endpoint, file),
 		BeforePrompt: func(s string) error { persistErr = w.Database.StartACPPrompt(ctx, a, s, key); return persistErr }}
 	if err = acp.Run(ctx, turn); err != nil {
-		if errors.Is(err, acp.ErrCleanupPending) {
-			return "", err
-		}
-		if persistErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "ACP turn timed out during prompt setup", nil
-		}
-		if persistErr != nil {
-			return "", persistErr
-		}
-		return err.Error(), nil
+		return acpTurnFailure(err, persistErr, ctx.Err())
 	}
 	return "", nil
+}
+
+func acpTurnFailure(runErr, persistErr, ctxErr error) (string, error) {
+	switch {
+	case errors.Is(runErr, acp.ErrCleanupPending):
+		return "", runErr
+	case errors.Is(persistErr, store.ErrACPNoLongerReady):
+		return "", persistErr
+	case persistErr != nil && errors.Is(ctxErr, context.DeadlineExceeded):
+		return "ACP turn timed out during prompt setup", nil
+	case persistErr != nil:
+		return "", persistErr
+	default:
+		return runErr.Error(), nil
+	}
 }
 
 func shellLiteral(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }

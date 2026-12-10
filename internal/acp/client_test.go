@@ -111,3 +111,27 @@ func TestUnresponsiveProcessStopsOnCancellation(t *testing.T) {
 		t.Fatal("process not reaped")
 	}
 }
+
+func TestAdapterGroupExitReapsDetachedChild(t *testing.T) {
+	turn := fixtureTurn(t, "group-exit", "developer")
+	turn.BeforePrompt = func(string) error { return nil }
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := Run(ctx, turn); !errors.Is(err, errWire) {
+		t.Fatal("expected interrupted prompt with completed cleanup", err)
+	}
+	data, err := os.ReadFile(filepath.Join(turn.Workspace, "fixture-child-pids")) // #nosec G304 -- Temp fixture.
+	if err != nil {
+		t.Fatal(err)
+	}
+	pids := strings.Fields(string(data))
+	if len(pids) != 2 {
+		t.Fatalf("expected adapter and detached child, got %q", data)
+	}
+	for _, field := range pids {
+		pid, err := strconv.Atoi(field)
+		if err != nil || pid <= 0 || !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			t.Fatalf("fixture process %q survived cleanup", field)
+		}
+	}
+}
