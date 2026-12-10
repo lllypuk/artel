@@ -1,5 +1,7 @@
 # Artel
 
+Historical reference for the Artel v2 desktop. The v3 branch ships the daemon and CLI.
+
 <!-- impeccable:product-schema 1 -->
 
 ## Platform

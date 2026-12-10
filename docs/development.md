@@ -1,6 +1,6 @@
-# Developing Artel v2
+# Developing Artel
 
-Artel is a local manual panel with opt-in Pi observation, not an agent orchestrator.
+Artel is a local project/task service with opt-in Pi observation, not an agent orchestrator.
 Read [AGENTS.md](../AGENTS.md) and this stable development contract before changing
 code. Architecture and experiments describe wider future work, not permission to
 implement delivery, Product roles, chat, MR verification or remote access.
@@ -8,32 +8,28 @@ Historical completed bot plans are not active instructions.
 
 ## Toolchain and gates
 
-Use Go 1.26.3, golangci-lint 2.10.1, C++17, Qt 6.8+ (base/declarative,
-Quick Controls, Qt Test and QML tools), clang-format, make and Python 3.
-`make preflight` checks tools without installing anything. Set `GOLANGCI_LINT`
-to a private pinned binary if needed; `QMAKE`/`QT_BINS` override Qt discovery.
-Do not change the host toolchain or desktop settings to make a check pass.
+Use Go 1.26.3, golangci-lint 2.10.1, make and Python 3.
+`make preflight` checks the toolchain. Set `GOLANGCI_LINT` to a private pinned
+binary and `GOTOOLCHAIN=go1.26.3` when using a newer host Go.
 Observer development additionally requires Node >=22.23.2, npm, pinned Pi 1.5.2
 and Linux Python PTY support. Install dependencies only in this workspace:
 `npm --prefix integrations/pi-observer ci --ignore-scripts`. The lockfile pins
 Pi, TypeScript, esbuild and transitive dependencies. `make observer-build` checks
 versions and bundles Artel code, leaving only Node built-ins and the public Pi
-API external. No runtime Pi/Node dependency is added to daemon/CLI/desktop.
+API external. No runtime Pi/Node dependency is added to daemon/CLI.
 
 - After each code change: `make lint test`.
 - Task minimum: `make lint test build`, plus task-specific gates.
-- Full acceptance: `make check` (lint, Go/Qt tests, race, build, observer lint/typecheck/
-  unit/public SDK/PTY and production-QML full-stack recovery acceptance).
-- Arch delivery: `make package-check`; requires base-devel, Go, Qt
-  base/declarative/SVG/Wayland, Node/npm, Python, desktop-file-utils, systemd and libarchive.
+- Full acceptance: `make check` (lint, Go and Python tests, race, build, observer lint/typecheck/
+  unit/public SDK/PTY and service/CLI recovery acceptance).
+- Arch delivery: `make package-check`; requires base-devel, Go,
+  Node/npm, Python, systemd and libarchive.
   Run unprivileged; no installation or service activation occurs.
 - Before commit: `git diff --check`, content review and secret/privacy review.
 
 `make test` includes documentation/CLI smoke tests. Tests build their own daemon
 and CLI and execute the marked examples below against private temporary paths.
-`make test-e2e` drives production QML with a real daemon; it includes an intentional
-failure/cleanup probe. Qt tests are offscreen/software-rendered, with bounded
-watchdogs. No running API, real credentials or production data are required.
+`make test-e2e` exercises the service, CLI and pinned observer, including an intentional failure and cleanup probe.
 
 ## Isolated CLI example
 
@@ -69,13 +65,7 @@ credential itself; never use token contents in arguments, logs or URLs. Missing
 credentials make snapshot fail nonzero; public status still works. Unsupported
 arguments exit 2; transport/auth/protocol failures exit 1.
 
-Optionally launch the desktop in the second shell:
-
-```sh
-./desktop/build/artel --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
-```
-
-UI launch does not start a server, and closing it does not stop one. Stop the foreground daemon with Ctrl+C
+Stop the foreground daemon with Ctrl+C
 before removing only this example's temporary directory. Never use broad pkill,
 remove an existing data directory, or read another installation's token.
 
@@ -114,8 +104,7 @@ version. `artelctl observer bind --id UUID --runtime-id UUID --project-id UUID
 for explicit rebind. `unbind` and `revoke` take `--id UUID --expected-version N`.
 All accept the owner endpoint/token-file options above and `--idempotency-key UUID`;
 retain the same key/body for uncertain mutation retries. A conflict requires fresh
-list/version and an explicit decision, not silent retry. Desktop offers the same
-controls without a credential textbox and keeps manual drafts independent.
+list/version and an explicit decision.
 
 For prune, inspect `artelctl observer list --json`. In the target observer, review
 all `runtimes` with `prune_eligible: true` and confirm each `registration.runtime_id`.
@@ -131,7 +120,7 @@ candidate registers without a version bump. Refresh the registry and reconfirm.
 When listing against an older daemon, absent `prune_eligible` means unknown, not
 ineligible.
 
-Upgrade the daemon, desktop and CLI together; the old version-only request now
+Upgrade the daemon and CLI together; the old version-only request now
 returns 400 and the updated clients do not fall back. There is no data migration.
 
 ## Opt-in delivery (owner commission to one bound Pi session)
@@ -166,9 +155,9 @@ in the same private directory as the observer config (the writer discovers
 confirmation; the extension picks them up without restarting the bound runtime.
 JSON output is public IDs/paths only.
 
-In the desktop task screen the owner types a commission, sees the exact
-assignment and a warning that the text goes to the provider configured in Pi as
-context, and sends explicitly. Statuses are `stored` → «Сохранено»,
+The owner sends a commission with `POST /v1/tasks/{id}/messages`, supplying
+the assignment's delivery binding, instance ID and text. Pi includes this text in its provider context.
+Statuses are `stored` → «Сохранено»,
 `unknown` → «Исход неизвестен», `observed` → «Pi начал подготовку хода».
 `observed` only means the exact `before_agent_start` observation; an unknown
 outcome never triggers an automatic resend, and the same request with the same
@@ -194,8 +183,7 @@ are selectable display data only: Artel never opens a path/URI or copies raw
 findings into SQLite.
 
 For an isolated manual cycle, keep the temporary daemon and private variables
-from the first example. Create a project/task in the desktop and copy its UUID
-from the task card. From source, run `make observer-build`, then launch Pi in a
+from the first example. Create a project and task through the owner API and read the task UUID from the response. From source, run `make observer-build`, then launch Pi in a
 **separate ordinary terminal**, without agterm:
 
 ```sh
@@ -205,7 +193,7 @@ ARTEL_OBSERVER_CONFIG="$ARTEL_CONFIG" pi -e "$PWD/integrations/pi-observer/dist/
 Wait until the observer registry shows the runtime and Pi session UUIDs, then
 configure the explicitly opted-in delivery binding above with those values.
 Only after the binding is active, send one commission containing that exact
-task UUID through the card. Pi runs only in that terminal; Artel does not launch
+task UUID through the owner API. Pi runs only in that terminal; Artel does not launch
 it or infer a commit/result from activity. After the owner has literal full commit SHAs, create a private pre-run
 binding and submit the selected candidate (all placeholders must be replaced
 with values from this disposable instance):
@@ -267,39 +255,16 @@ identical already-attached repo/task/run with a fresh request ID returns the
 original review without another event only if the payload passes current
 validation and the project is not archived.
 Exact receipt replay with the original request ID remains available after
-archival. The card distinguishes loading, read failure and a confirmed empty
-current result, and shows full SHAs, run ID, provenance, report reference,
-required-source completeness, findings/pre-existing/open-question counts and
-prior candidates. `GET /v1/tasks/{task_id}/results/current` supplies the bounded
-current candidate independently of history; the UI then drains bounded
-`GET /v1/tasks/{task_id}/results/current/reviews` pages before enabling a
-decision. A history-page failure is shown only in history and does not block an
-owner decision. Incomplete/degraded evidence and zero findings are not owner
-acceptance. Task-scoped reads survive a continuous SSE/snapshot interval whose
-events all belong to other tasks. A selected-task event, a relevant project
-event without task ID, an instance change, a gap or a snapshot ahead of SSE
-invalidates conservatively; every event in the interval is considered, since
-result/review history is not represented by `task.version` alone.
+archival. Read the candidate with `GET /v1/tasks/{task_id}/results/current` and
+its evidence with `GET /v1/tasks/{task_id}/results/current/reviews`. History includes prior candidates and reviews.
 
 After a new commit, submit its full SHA with `--expected-result-id "$RESULT_ID"`,
 a new binding path/run and a new request ID. Capture the returned new result ID
 for subsequent decisions. The old review remains attached to the old candidate
 and is visible in history; it does not review the new SHA. A late identical
-`reviews attach` for the old result is still historical. Accept or return only
-through the card's existing manual actions: they use the current result ID from
-the loaded view, and a conflict requires rereading rather than automatic retry.
-The contract is in the [owner API](../api/openapi.yaml).
+`reviews attach` for the old result is still historical. To accept or return a candidate, send the current result ID in the manual task transition. The contract is in the [owner API](../api/openapi.yaml).
 
-`make test-e2e` explicitly invokes the Qt slot `reviewedTaskResult` in two
-isolated modes. The standalone mode proves the UI/SSE/CAS/restart/history
-contract without Pi. `integrations/pi-observer/tests/result_pty.py` then runs
-the same slot against one shared temporary daemon/task with a real bound Pi
-PTY and deterministic local 4a provider. Production QML sends the commission
-and observes its receipt before the **test runner** creates Git commits and
-imports a synthetic manifest/findings pair; Pi answers `Fictional answer`.
-The runner owns and cleans up daemon/Pi/Qt, uses a private environment without
-agterm, and never launches revmux. This proves delivery plus the exact-result
-contract, not creation of a commit by an agent or a real revmux demonstration.
+`make test-e2e` uses a real bound Pi PTY and a temporary daemon. The fixture sends a commission over HTTP, submits Git candidates with `artelctl results submit`, and attaches a synthetic manifest and findings with `artelctl reviews attach`.
 
 ## Owner questions and asynchronous answers (stage 4b)
 
@@ -322,7 +287,7 @@ change the option. Revoke the old grant and explicitly enable a new one to
 change this choice. Observation config alone grants neither questions nor
 delivery, and the owner credential is never given to Pi.
 
-The selected task screen exposes its task UUID for copying. The owner supplies
+The owner snapshot lists task UUIDs. The owner supplies
 that exact UUID to Pi in a stage-4a commission or manually. Only then can the
 opted-in extension's `artel_ask_owner` tool be called with `task_id` and `text`;
 it does not search tasks. The tool waits only for question storage and returns
@@ -330,7 +295,7 @@ its question ID and `stored`, never the owner's answer. An unconfirmed ACK means
 storage is unconfirmed, not successful. A new tool call is a new question; there
 is no text deduplication or automatic retry after restart.
 
-The owner answers once in the selected task. The immutable answer and its row in
+The owner answers once through the task question endpoint. The immutable answer and its row in
 the existing delivery queue commit atomically. Writer readiness is not required
 to save an answer while the question, task/project and original grant remain
 eligible. The answer later enters the **same Pi session** as custom message
@@ -360,25 +325,14 @@ revoke or assignment change a first receipt is rejected and existing `observed`
 is not downgraded. A revoked delivery credential cannot read old history.
 
 Question and answer text is sent to the provider configured in Pi as part of the
-conversation context. The UI warning is explicit: this does not confirm delivery
+conversation context. An observation does not confirm delivery
 to that provider or completion of the Pi turn. Artel does not execute the text,
 grant permissions, run agents or change task state; the new Pi turn retains the
 ordinary capabilities and risks of its own runtime.
 
 Each question and answer is non-empty valid UTF-8 without NUL and at most 4 KiB;
 question/answer POST bodies are at most 32 KiB. Owner question pages contain at
-most five rows and 320 KiB. Qt polls for new questions when caught up and
-refreshes loaded status rows in batches of five. When a page has a real backlog,
-use **Load more questions** rather than loading the rest in the background.
-Unsent answer drafts are window-local and guarded on close, not written to disk.
-If the daemon switches databases, open **Recover answer drafts** in the sidebar
-and use **Copy answer draft** for the draft tied to the original database. If a
-save is still uncertain, you can copy the draft but cannot discard it. To stop
-tracking that save after a database switch, choose **Abandon old save, keep draft**
-and confirm: the save may already have committed in the original database.
-**Discard answer draft** removes only the local text once no save is pending or
-uncertain. Copying, abandoning, and discarding never resend an answer to the
-replacement database.
+most five rows and 320 KiB.
 The delivery `next` response remains bounded to
 64 KiB. Text is absent from observer telemetry, domain events/SSE and logs.
 There is no editing, TTL, broadcast, remote access, blocking wait in Pi or
@@ -400,7 +354,7 @@ opted-in CLI request to an old daemon is rejected without a server grant or
 confirmed writer config.
 
 Contract: [owner and delivery API](../api/openapi.yaml). The isolated real-Pi /
-daemon / production-QML oracle is
+daemon / owner HTTP oracle is
 `python3 -B integrations/pi-observer/tests/questions_pty.py`. Both local final
 gates passed on the previously recorded candidate; those results do not cover
 review fixes, re-review, manual acceptance or a pilot. See
@@ -409,8 +363,7 @@ review fixes, re-review, manual acceptance or a pilot. See
 Identity separates database UUID, credential-scoped observer UUID, Pi session UUID,
 fresh runtime UUID and server generation. New/reload/resume/fork requires a new
 explicit binding; daemon reconnect retains runtime. Reports never assign writers,
-complete tasks, send messages, verify MRs or deliver work. Owner-only projection
-polls every 2 seconds while visible; reports heartbeat every 5 seconds, coalesce
+complete tasks, send messages, verify MRs or deliver work. The owner can read the registry over HTTP. Reports heartbeat every 5 seconds, coalesce
 at least 250 ms, one in-flight/latest pending, request deadline 2 seconds and
 reconnect backoff 1–30 seconds. Freshness expires at 20 seconds; daemon restart is
 stale until a new report. Activity is not business completion or crash detection
@@ -432,46 +385,11 @@ At identity exhaustion explicitly provision/connect/bind a new observer then rev
 the old one; no binding transfer or automatic GC. At 256 observers stop for owner
 decision. Revocation immediately blocks all observer requests.
 
-Navigation is a best-effort local adapter for the fail-closed agtermctl 0.40.0
-dialect. Desktop `--agterm-socket PATH` (or its own AGTERM_SOCKET) supplies the local
-socket, never metadata. The explicit “Open claimed agterm session” action checks
-all open window trees and complete session/pane UUIDs, with bounded output/deadline;
-unknown/unrealized/ambiguous targets refuse navigation. Hints can be inherited and
-are unverified, not proof of process location. Session-only selection promises
-neither exact pane focus nor Wayland foreground activation. No shell, restore,
-restart, message delivery or automatic agent launch. Observation, opt-in task delivery and question/answer exchange use the Pi extension, not terminal automation. A running, explicitly connected Pi session in the owner's usual terminal does not need an agterm hint. Without agterm there is no shortcut to its window. This separation is not a claim of macOS or Windows support.
-
 Contracts: [owner API](../api/openapi.yaml), [observer API](../api/observer-openapi.yaml).
 Implementation evidence lives in [observer experiments](experiments/pi-observer/README.md)
 and its storage/http/extension/desktop/navigation/recovery records. Completed plans
 are historical evidence, not active runtime instructions; this stable page remains
 the entry point when ralphex archives a plan.
-
-## Desktop presentation contract
-
-Startup always opens Team, including an empty observer registry. One non-revoked
-observer with a binding contributes one roster row; additional candidates belong
-to Connections. Stale/offline rows retain identity but report current activity as
-unknown; stopped is not completed. Filters and stable-ID selection never mutate
-manual state. Counts distinguish the full roster from filtered results.
-
-Main.qml owns one lifetime Panel/ObserverClient/WorkspaceController. The C++
-TeamOverviewModel consumes sanitized existing projection data, not SQLite or a
-second network client. WorkspaceController owns safe route/selection changes.
-Observation polls only while Team or Connections is visible and the window is not
-minimized. Owner SSE and manual requests/drafts remain independent.
-
-Team navigation preserves a dirty/conflicted/uncertain manual editor and its base
-identity. Save/Cancel affect only the visible manual editor; global close retains
-confirmation guards. Project changes and observer confirmations recheck current
-identity/CAS state. There is no background save or draft persistence across exit.
-
-Shared Theme/Basic Controls use the native UI font and read-only Appearance inputs;
-QML receives no credential. At narrow content widths or larger fonts, details use
-the same window with Back, not a new read modal. Long editors/metadata scroll.
-See [DESIGN.md](../DESIGN.md) for tokens, keyboard/contrast/matrix evidence and
-[fictional screenshots](screenshots/README.md) for reproducible private captures.
-These stable links do not depend on a plan remaining in its active directory.
 
 ## Implementation map and invariants
 
@@ -485,12 +403,7 @@ These stable links do not depend on a plan remaining in its active directory.
 - `internal/api`, `api/openapi.yaml`: authenticated CRUD/snapshot/history/SSE.
   Browser Origins, unsafe Hosts, unknown fields and oversized payloads are rejected.
   Pinned kin-openapi tests check all operations. Database identity scopes cursors.
-- `desktop/src`: asynchronous C++ networking, independent drafts and models;
-  QML owns layout/actions, never credentials, SQL or shell. Appearance adapters
-  only read/watch settings. English fallback works without Omarchy files.
-- `tests/e2e`: production-QML workflow, independent HTTP oracle, restart, CAS races,
-  disconnected recovery and byte-identical lost-response retry. All fixtures are
-  temporary; screenshots use fictional data only.
+- `tests/e2e` checks recovery against a real daemon, CLI, authenticated HTTP and temporary Pi processes.
 
 Queue replacement is atomic and only contains queued/backlog tasks of one active
 project. Only the first queued task can start; at most one task is in progress.
@@ -498,36 +411,23 @@ Archive requires no queued/in-progress tasks; archived objects are read-only.
 Root paths are canonical and unique among active projects; no Git/scanning runs.
 Manual completion means only the owner marked it complete, never verified work.
 
-Offline is cached-in-memory read-only, with no hidden mutation queue. Drafts
-survive refresh/conflict in the window but are not persisted across closing it.
-A 409 requires explicit version adoption after comparison. An unknown result
-retries the original key/payload; editing does not create a duplicate retry.
-Database replacement resets cursors and blocks replay of an old draft/receipt.
-If an old request is uncertain after replacement, the owner can explicitly
-acknowledge abandonment without resending it. Its draft remains available to
-copy, then discard before starting a new edit; abandonment does not prove that
-the old database rejected the request. This action is unavailable for a pending
-request or uncertainty within the same database.
-When text changes during a successful save or retry, the retained editor adopts
-that response's object ID and version without overwriting the newer text. Its next
-save updates the confirmed object rather than creating another one.
-See README for shortcuts, wire limits and audit pagination semantics.
+For an uncertain mutation, retry with its original idempotency key and payload. After a version conflict, reread the resource before issuing another edit. See the README for wire limits and audit pagination.
 
 ## Delivery and remaining acceptance
 
-The Arch package contains three executables, desktop entry/icon, user service,
-license/attribution and inert `/usr/share/artel/pi-observer/{index.mjs,package.json,README.md}`,
+The Arch package contains two executables, user service,
+license and inert `/usr/share/artel/pi-observer/{index.mjs,package.json,README.md}`,
 not credentials or data. Node >=22.23.2 and a separately installed,
 capability-compatible Pi are optional runtime requirements only for explicitly
 loading the observer. No Pi auto-discovery files are installed. Package-check
-runs staged daemon/CLI/desktop with an empty PATH
+runs staged daemon/CLI with an empty PATH
 (no Pi/Node), upgrades an isolated v1 database, and loads the extracted bundle
 through the pinned public SDK with a deterministic local provider. Package-check snapshots current
 source rather than stale HEAD and independently inspects payload/modes/ownership.
 The user service is foreground and independent of UI; no install/start hooks exist.
 
 CI keeps the Go lint/test/race/build job enabled. By explicit owner decision on
-2026-11-18, the remote `native-full-stack` job is temporarily disabled for the
+2026-11-18, the remote `full-stack-package` job is temporarily disabled for the
 first local-use pilot; its steps are retained, not treated as passing. PR #8's
 initial CI passed all tests/full-stack recovery but package-check failed because
 `systemd-analyze --user verify` could not resolve RuntimeDirectory inside the Arch
@@ -537,12 +437,11 @@ remove or skip unit verification merely to obtain green CI.
 
 Local `make check` and `make package-check` remain mandatory and unchanged.
 Publication/merge still requires exact-HEAD results from the enabled Go CI;
-skipped remote native checks are an explicitly accepted pilot limitation, not
+skipped remote package checks are an explicitly accepted pilot limitation, not
 proof of remote package validation. Local success/workflow YAML never substitute
 for actual CI. Installation, service activation and deployment require separate
 owner decisions.
-Normal-session Omarchy desktop smoke and installation are owner decisions, not
-claims made by offscreen tests. No macOS support, remote access, agent control, scheduler,
+No macOS support, remote access, agent control, scheduler,
 Product workflow, MR checks or operational start/stop actions are implemented.
 Events/receipts are not pruned; snapshots are complete with a 32 MiB limit, and
 mutations currently load/persist the full store snapshot: this is not a large-scale

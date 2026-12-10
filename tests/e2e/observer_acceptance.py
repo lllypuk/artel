@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real daemon/CLI + pinned Pi PTY + production QML + independent HTTP oracle.
+"""Real daemon/CLI + pinned Pi PTY + independent HTTP oracle.
 All children, credentials and databases belong to this temporary fixture.
 """
 import fcntl
@@ -69,8 +69,7 @@ class Acceptance:
                     'XDG_CACHE_HOME': str(root / 'cache'), 'PI_CODING_AGENT_DIR': str(root / 'agent'),
                     'PI_OFFLINE': '1', 'TERM': 'xterm-256color', 'LANG': 'C.UTF-8',
                     'ARTEL_FIXTURE_DELAY': '3000', 'ARTEL_PROBE_TRACE': str(root / 'trace'),
-                    'ARTEL_FIXTURE_SESSION': str(root / 'session'),
-                    'QT_QPA_PLATFORM': 'offscreen', 'QT_QUICK_BACKEND': 'software'}
+                    'ARTEL_FIXTURE_SESSION': str(root / 'session')}
         for name in ['runtime', 'agent', 'private', 'work']:
             (root / name).mkdir(mode=0o700)
         self.socket = str(root / 'private/observer.sock')
@@ -84,7 +83,7 @@ class Acceptance:
 
     def spawn(self, args, env=None, **kw):
         # The tiny exec wrapper arms Linux parent-death SIGKILL before exec.
-        # Even a killed watchdog supervisor must not orphan Pi/daemon/Qt.
+        # Even a killed watchdog supervisor must not orphan Pi/daemon.
         child = subprocess.Popen([sys.executable, '-B', __file__, '--owned-child',
                                   str(os.getpid()), *args],
                                  env=self.env if env is None else env, start_new_session=True, **kw)
@@ -259,22 +258,10 @@ class Acceptance:
             body['expected_runtime_ids'] = ids
         return self.owner_request('POST', '/v1/observers/' + self.observer_id + '/' + action, body)
 
-    def qml(self, runtime, **expected):
-        env = self.env.copy()
-        env.update({'ARTEL_OBSERVER_ENDPOINT': self.endpoint,
-                    'ARTEL_OBSERVER_OWNER_TOKEN': str(self.token_path),
-                    'ARTEL_OBSERVER_EXPECTED': json.dumps({'runtime_id': runtime, 'navigable': False, **expected})})
-        # Drain PTY while Qt starts; Pi must not block on terminal output.
-        child = self.spawn([str(ROOT / 'desktop/build/e2e/acceptance'),
-                            'observerExternal', '-maxwarnings', '0'], env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        end = time.monotonic() + 15
-        while child.poll() is None and time.monotonic() < end:
-            self.pump()
-        assert child.poll() is not None, 'QML watchdog'
-        out, err = child.communicate()
-        assert child.returncode == 0, (out.decode()[-3000:], err.decode()[-1000:])
-        assert self.secret.encode() not in out + err
+    def assert_runtime(self, runtime, **expected):
+        row = self.runtime(runtime)
+        for key, value in expected.items():
+            assert row.get(key) == value, (key, row.get(key), value)
 
     def start_pi(self):
         previous = {r['registration']['runtime_id'] for r in self.record()['runtimes']}
@@ -312,7 +299,7 @@ class Acceptance:
         runtime = self.start_pi()
         self.wait(lambda: self.runtime(runtime).get('freshness') == 'fresh', 'initial heartbeat')
         self.wait(lambda: self.dropped and self.duplicates > 0, 'lost ACK identical retry/dedup')
-        self.qml(runtime, disposition='candidate', freshness='fresh')
+        self.assert_runtime(runtime, disposition='candidate', freshness='fresh')
         if os.environ.get('ARTEL_E2E_OBSERVER_NEGATIVE'):
             raise AssertionError('intentional full-stack observer assertion')
         assert Provider.calls == 0, 'observer must not start prompts'
@@ -321,13 +308,13 @@ class Acceptance:
                   self.runtime(runtime).get('freshness') == 'fresh', 'bound heartbeat')
         self.command('Fictional input')
         self.wait(lambda: self.runtime(runtime).get('activity') == 'working', 'working')
-        self.qml(runtime, disposition='bound', activity='working', freshness='fresh')
+        self.assert_runtime(runtime, disposition='bound', activity='working', freshness='fresh')
         self.wait(lambda: self.runtime(runtime).get('activity') == 'idle', 'settled')
         self.command('/fixture-wait')
         self.wait(lambda: self.runtime(runtime).get('activity') == 'waiting_user', 'UI wait')
-        self.qml(runtime, activity='waiting_user')
+        self.assert_runtime(runtime, activity='waiting_user')
         self.wait(lambda: self.runtime(runtime).get('activity') == 'idle', 'UI finished')
-        self.qml(runtime, activity='idle')
+        self.assert_runtime(runtime, activity='idle')
         calls = Provider.calls
         before = self.projection()
         self.stop(self.daemon, True)
@@ -342,7 +329,7 @@ class Acceptance:
         self.wait(lambda: self.runtime(runtime).get('freshness') == 'fresh', 'same-runtime reconnect', 40)
         assert len(self.record()['runtimes']) == 1
         assert Provider.calls == calls, 'restart must not prompt'
-        self.qml(runtime, disposition='bound', freshness='fresh')  # new desktop process
+        self.assert_runtime(runtime, disposition='bound', freshness='fresh')
         for command in ['/fixture-fork', '/fixture-new', '/fixture-reload']:
             old_ids = {r['registration']['runtime_id'] for r in self.record()['runtimes']}
             self.command(command)
@@ -351,14 +338,14 @@ class Acceptance:
             new = rows[0]['registration']['runtime_id']
             assert rows[0]['disposition'] == 'candidate'
             assert self.record()['binding']['runtime_id'] == runtime
-            self.qml(new, disposition='candidate')  # old binding still counts once
+            self.assert_runtime(new, disposition='candidate')  # old binding still counts once
             self.bind(new)
             runtime = new
             self.wait(lambda: self.runtime(runtime).get('freshness') == 'fresh', 'explicit rebind')
-        self.qml(runtime, disposition='bound')
+        self.assert_runtime(runtime, disposition='bound')
         self.stop(self.pi, True)
         self.wait(lambda: self.runtime(runtime).get('freshness') == 'stale', 'SIGKILL stale', 25)
-        self.qml(runtime, freshness='stale')
+        self.assert_runtime(runtime, freshness='stale')
         assert self.record()['binding']['runtime_id'] == runtime
         # Independent wire oracle: dedup does not extend freshness, old generations fail.
         report = {'runtime_id': runtime, 'generation': self.record()['generation'], 'report_seq': 100000,
@@ -400,11 +387,11 @@ class Acceptance:
         assert self.runtime(replacement)['disposition'] == 'candidate'
         self.bind(replacement)
         self.wait(lambda: self.runtime(replacement).get('freshness') == 'fresh', 'replacement')
-        self.qml(replacement, disposition='bound', freshness='fresh')
+        self.assert_runtime(replacement, disposition='bound', freshness='fresh')
         new_id, new_secret = self.observer_id, self.secret
         self.observer_id, self.secret = old_id, old_secret
         self.action('revoke')
-        self.qml(runtime, disposition='revoked', navigable=False)
+        self.assert_runtime(runtime, disposition='revoked')
         self.observer_request('GET', 'context?runtime_id=' + runtime, status=401)
         self.observer_id, self.secret = new_id, new_secret
         assert self.owner_request('GET', '/v1/snapshot') == baseline, 'manual domain changed'
@@ -428,7 +415,7 @@ class Acceptance:
         live = self.start_pi()
         assert self.runtime(live)['disposition'] == 'candidate'
         self.action('revoke')
-        self.qml(live, disposition='revoked', navigable=False)
+        self.assert_runtime(live, disposition='revoked')
         self.observer_request('GET', 'context?runtime_id=' + live, status=401)
         count = len(self.record()['runtimes'])
         until = time.monotonic() + 6
@@ -491,7 +478,7 @@ def main():
         finally:
             fixture.close()
     assert not Path(tmp).exists()
-    print('Full-stack observer Pi/daemon/production-QML recovery: PASS')
+    print('Full-stack observer Pi/daemon recovery: PASS')
 
 
 if __name__ == '__main__':

@@ -1,5 +1,7 @@
 # Artel desktop design system
 
+Historical reference for the Artel v2 desktop. The v3 branch ships the daemon and CLI.
+
 Implemented desktop redesign, 2026-11-18. This describes shared native primitives,
 the team-first shell, observer inspector, connection management, manual workspace
 and narrow/scaled behavior. Mode: Operate, native Qt Quick, canon direction with

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage-4b thin slice: real Pi tool, daemon, production QML and 4a delivery.
+"""Stage-4b thin slice: real Pi tool, daemon, owner HTTP and 4a delivery.
 
 Every process, credential, provider and database is synthetic and private to a
 temporary fixture. The provider counts a custom answer only as the fresh last
@@ -240,7 +240,6 @@ class Fixture:
             'PI_OFFLINE': '1', 'TERM': 'xterm-256color', 'LANG': 'C.UTF-8',
             'ARTEL_PROBE_TRACE': str(root / 'trace.jsonl'),
             'ARTEL_FIXTURE_SESSION': str(root / 'session'),
-            'QT_QPA_PLATFORM': 'offscreen', 'QT_QUICK_BACKEND': 'software',
         }
         Provider.task_id = ''
         Provider.tool_calls = Provider.answer_turns = 0
@@ -434,41 +433,9 @@ class Fixture:
         self.wait(active, 'writer attach')
         self.wait(lambda: self.delivery_request('GET', '/delivery/v1/context')['ready'], 'writer ready')
 
-    def start_qml(self, question, answer, commission='', observed=True, total=1, trace=False,
-                  stop_directory=None, history_reason=None):
-        env = self.env.copy()
-        env.update({'ARTEL_QUESTION_ENDPOINT': self.endpoint,
-                    'ARTEL_QUESTION_OWNER_TOKEN': str(self.token_path),
-                    'ARTEL_QUESTION_PROJECT': self.project, 'ARTEL_QUESTION_TASK': self.task,
-                    'ARTEL_QUESTION_TEXT': question, 'ARTEL_QUESTION_ANSWER': answer,
-                    'ARTEL_QUESTION_COMMISSION': commission,
-                    'ARTEL_QUESTION_EXPECT_OBSERVED': '1' if observed else '0',
-                    'ARTEL_QUESTION_TOTAL': str(total)})
-        if trace:
-            env['ARTEL_QUESTION_TRACE'] = str(self.root / 'trace.jsonl')
-        if stop_directory is not None:
-            env['ARTEL_QUESTION_STOP_DIRECTORY'] = str(stop_directory)
-        if history_reason is not None:
-            env['ARTEL_QUESTION_HISTORY_REASON'] = history_reason
-        child = subprocess.Popen([sys.executable, '-B', __file__, '--owned-child', str(os.getpid()),
-                                  str(ROOT / 'desktop/build/e2e/acceptance'), 'ownerQuestionRoundTrip', '-maxwarnings', '0'],
-                                 env=env, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.children.append(child)
-        return child
-
-    def wait_qml(self, child):
-        end = time.monotonic() + 30
-        while child.poll() is None and time.monotonic() < end:
-            self.pump()
-        if child.poll() is None:
-            self.stop(child, True)
-            raise AssertionError('production QML watchdog')
-        out, err = child.communicate()
-        assert child.returncode == 0, (out.decode()[-3000:], err.decode()[-2000:], bytes(self.output[-1000:]))
-        assert all(secret.encode() not in out + err for secret in Provider.forbidden)
-
-    def qml(self, question, answer, commission='', observed=True, total=1, trace=False):
-        self.wait_qml(self.start_qml(question, answer, commission, observed, total, trace))
+    def answer(self, question, text):
+        return self.owner_request('POST', f"/v1/tasks/{self.task}/questions/{question['id']}/answer",
+                                  {'instance_id': self.instance, 'text': text})
 
     def prepare(self, enable=True):
         self.launch()
@@ -585,7 +552,7 @@ await build({{ entryPoints: [{json.dumps(str(base / 'integrations/pi-observer/sr
 
 
 class OwnerQuestions(unittest.TestCase):
-    def test_real_tool_qml_answer_same_pi_and_revoke(self):
+    def test_real_tool_answer_same_pi_and_revoke(self):
         with tempfile.TemporaryDirectory(prefix='artel-questions-') as tmp:
             fixture = Fixture(Path(tmp), True)
             try:
@@ -593,7 +560,12 @@ class OwnerQuestions(unittest.TestCase):
                 commission = f'ASK_OWNER MULTILINE FIRST_QUESTION for Artel task {fixture.task}'
                 question = 'FIRST_QUESTION "quoted"\nAnswer: still part of the question'
                 answer = 'FIRST_ANSWER \u2713\nAnswer: still part of the answer'
-                fixture.qml(question, answer, commission, True, 1, True)
+                fixture.owner_request('POST', f"/v1/tasks/{fixture.task}/messages", {
+                    'text': commission, 'delivery_binding_id': fixture.binding, 'instance_id': fixture.instance})
+                first = fixture.wait(lambda: next((row for row in fixture.questions() if row['text'] == question), None),
+                                     'multiline question from Pi')
+                fixture.answer(first, answer)
+                fixture.wait(lambda: fixture.questions()[0].get('answer_status') == 'observed', 'answer receipt')
                 fixture.wait(lambda: Provider.answer_turns >= 1, 'fresh provider request for the answer')
                 self.assertEqual(Provider.answer_turns, 1)
                 self.assertIn('artel_ask_owner', Provider.tool_lists[commission])
@@ -621,7 +593,7 @@ class OwnerQuestions(unittest.TestCase):
                              'second real tool question')
                 fixture.command('HOLD_BUSY while owner revokes')
                 fixture.wait(lambda: Provider.hold_started.is_set(), 'original Pi held busy')
-                fixture.qml('SECOND_QUESTION', 'SECOND_ANSWER', observed=False, total=2)
+                fixture.answer(next(row for row in fixture.questions() if row['text'] == 'SECOND_QUESTION'), 'SECOND_ANSWER')
                 fixture.run([str(ROOT / 'build/bin/artelctl'), 'delivery', 'revoke', '--id', fixture.observer_id,
                              '--binding-id', fixture.binding, '--output', str(fixture.delivery_config),
                              '--endpoint', fixture.endpoint, '--token-file', str(fixture.token_path)])
@@ -636,14 +608,12 @@ class OwnerQuestions(unittest.TestCase):
                 second = next(row for row in fixture.questions() if row['text'] == 'SECOND_QUESTION')
                 self.assertEqual(second['answer_text'], 'SECOND_ANSWER')
                 self.assertEqual(second['answer_status'], 'unknown')
-                fixture.wait_qml(fixture.start_qml('SECOND_QUESTION', 'SECOND_ANSWER',
-                                                  history_reason='delivery_revoked'))
                 fixture.quit_pi()
             finally:
                 fixture.close()
         self.assertFalse(Path(tmp).exists())
 
-    def test_stopped_original_pi_qml_answer_and_replacement_refusal(self):
+    def test_stopped_original_pi_answer_and_replacement_refusal(self):
         with tempfile.TemporaryDirectory(prefix='artel-questions-stopped-') as tmp:
             fixture = Fixture(Path(tmp), True)
             try:
@@ -654,12 +624,6 @@ class OwnerQuestions(unittest.TestCase):
                 question = fixture.wait(lambda: next((row for row in fixture.questions()
                                                       if row['text'] == 'FIRST_QUESTION'), None),
                                         'question before stopping original Pi')
-                stop_directory = fixture.root / 'private/qml-stop'
-                stop_directory.mkdir(mode=0o700)
-                child = fixture.start_qml('FIRST_QUESTION', 'ANSWER_AFTER_STOP', observed=False,
-                                          trace=True, stop_directory=stop_directory)
-                fixture.wait(lambda: (stop_directory / 'stop-request').exists(),
-                             'production QML answer ready')
                 original_runtime = fixture.runtime
                 original_session = fixture.pi_session
                 fixture.quit_pi()
@@ -668,8 +632,7 @@ class OwnerQuestions(unittest.TestCase):
                         'GET', f"/v1/tasks/{fixture.task}/delivery")['ready']:
                     assert time.monotonic() < deadline, 'original writer readiness expired'
                     time.sleep(.05)
-                (stop_directory / 'writer-stopped').write_text(original_runtime + '\n')
-                fixture.wait_qml(child)
+                fixture.answer(question, 'ANSWER_AFTER_STOP')
 
                 row = next(row for row in fixture.questions() if row['id'] == question['id'])
                 self.assertEqual(row['answer_text'], 'ANSWER_AFTER_STOP')

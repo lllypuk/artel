@@ -43,7 +43,7 @@ class DeliveryTests(unittest.TestCase):
             archive = root / "snapshot.tar.gz"
             package.snapshot(root, archive)
             with tarfile.open(archive) as source:
-                self.assertEqual(source.getnames(), ["artel/cmd/main.go", "artel/desktop/bin/build", "artel/integrations/pi-observer/src/index.ts"])
+                self.assertEqual(source.getnames(), ["artel/cmd/main.go", "artel/integrations/pi-observer/src/index.ts"])
                 self.assertEqual(source.extractfile("artel/cmd/main.go").read(), b"current uncommitted source")
             (root / "cmd/link").symlink_to(root / "local-owner.token")
             with self.assertRaisesRegex(ValueError, "Non-regular"):
@@ -71,11 +71,11 @@ class DeliveryTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_missing_arch_dependencies_do_not_trigger_build(self):
-        result = subprocess.CompletedProcess([], 127, "qt6-base>=6.8\n", "")
-        with patch.object(package.shutil, "which", return_value="tool"), patch.object(package.os, "getuid", return_value=1000), patch.object(package.subprocess, "check_output", return_value="\tdepends = qt6-base>=6.8\n"), patch.object(package.subprocess, "run", return_value=result) as command, patch.object(package, "snapshot") as snapshot:
-            with self.assertRaisesRegex(ValueError, "qt6-base>=6.8"):
+        result = subprocess.CompletedProcess([], 127, "go>=1.26.3\n", "")
+        with patch.object(package.shutil, "which", return_value="tool"), patch.object(package.os, "getuid", return_value=1000), patch.object(package.subprocess, "check_output", return_value="\tdepends = go>=1.26.3\n"), patch.object(package.subprocess, "run", return_value=result) as command, patch.object(package, "snapshot") as snapshot:
+            with self.assertRaisesRegex(ValueError, "go>=1.26.3"):
                 package.main()
-            self.assertEqual(command.call_args.args[0], ["pacman", "-T", "qt6-base>=6.8"])
+            self.assertEqual(command.call_args.args[0], ["pacman", "-T", "go>=1.26.3"])
             snapshot.assert_not_called()
 
     def test_package_build_uses_no_install_or_dependency_install_flags(self):
@@ -105,12 +105,11 @@ class DeliveryTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_preflight_failure_exit_codes(self):
-        for env, message in (({"QMAKE": "/nonexistent-artel-qmake"}, "Missing dependency"),
-                             ({"GOLANGCI_LINT": "/nonexistent-artel-lint"}, "golangci-lint 2.10.1 required")):
-            with self.subTest(env=env):
-                result = subprocess.run([str(ROOT / "scripts/preflight")], cwd=ROOT, env=dict(os.environ, **env), capture_output=True, text=True, check=False)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stdout + result.stderr)
+        env = dict(os.environ, GOLANGCI_LINT="/nonexistent-artel-lint")
+        result = subprocess.run([str(ROOT / "scripts/preflight")], cwd=ROOT, env=env,
+                                capture_output=True, text=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("golangci-lint 2.10.1 required", result.stdout + result.stderr)
 
     def test_observer_artifact_is_explicit_and_standalone(self):
         import json
@@ -125,9 +124,9 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(required <= package.PAYLOAD)
         self.assertIn('$(MAKE) observer-check', (ROOT / 'Makefile').read_text())
 
-    def test_local_pilot_pauses_only_remote_native_job(self):
+    def test_local_pilot_pauses_only_remote_package_job(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        go, native = workflow.split('  native-full-stack:\n', 1)
+        go, native = workflow.split('  full-stack-package:\n', 1)
         self.assertIn('  go:\n', go)
         self.assertNotIn('if: ${{ false }}', go)
         self.assertIn('go test ./...', go)
@@ -152,9 +151,6 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn("KillSignal=SIGTERM\n", unit)
         for forbidden in ("ExecStartPre", "ExecStartPost", "network-online", "docker", "pkill"):
             self.assertNotIn(forbidden, unit)
-        desktop = (ROOT / "packaging/arch/artel.desktop").read_text()
-        self.assertIn("Exec=artel\n", desktop)
-        self.assertIn("Icon=artel\n", desktop)
 
 
 if __name__ == "__main__":

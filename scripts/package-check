@@ -9,17 +9,15 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE_DIRS = {"cmd", "internal", "api", "desktop", "scripts", "packaging"}
+SOURCE_DIRS = {"cmd", "internal", "api", "scripts", "packaging"}
 SOURCE_FILES = {"go.mod", "go.sum", "LICENSE"}
 OBSERVER_SOURCES = {"package.json", "package-lock.json", "build.mjs", "README.md",
                     "src/index.ts", "src/client.ts", "src/config.ts",
                     "src/delivery.ts", "src/delivery-journal.ts"}
 PAYLOAD = {
-    "usr/bin/artel", "usr/bin/arteld", "usr/bin/artelctl",
+    "usr/bin/arteld", "usr/bin/artelctl",
     "usr/lib/systemd/user/arteld.service",
-    "usr/share/applications/artel.desktop",
-    "usr/share/icons/hicolor/scalable/apps/artel.svg",
-    "usr/share/licenses/artel/LICENSE", "usr/share/licenses/artel/NOTICE",
+    "usr/share/licenses/artel/LICENSE",
     "usr/share/artel/pi-observer/index.mjs",
     "usr/share/artel/pi-observer/package.json",
     "usr/share/artel/pi-observer/README.md",
@@ -43,7 +41,7 @@ def snapshot(root, destination):
                                and str(Path(*path.parts[2:])) in OBSERVER_SOURCES)
             if path.parts[0] not in SOURCE_DIRS and name not in SOURCE_FILES and not observer_source:
                 continue
-            if path.parts[:2] == ("desktop", "build") or "__pycache__" in path.parts:
+            if "__pycache__" in path.parts:
                 continue
             source = root / path
             if not source.exists():
@@ -75,7 +73,6 @@ def inspect_package(archive, root):
             raise ValueError(f"Non-regular package file: {name}")
         if name.startswith("usr/bin/") and path.read_bytes()[:4] != b"\x7fELF":
             raise ValueError(f"Not an ELF executable: {name}")
-    run(["desktop-file-validate", str(root / "usr/share/applications/artel.desktop")])
     unit = root / "usr/lib/systemd/user/arteld.service"
     text = unit.read_text()
     if "ExecStart=/usr/bin/arteld\n" not in text or "Restart=on-failure\n" not in text:
@@ -88,7 +85,7 @@ def inspect_package(archive, root):
 
 
 def main():
-    tools = ("makepkg", "pacman", "bsdtar", "desktop-file-validate", "systemd-analyze")
+    tools = ("makepkg", "pacman", "bsdtar", "systemd-analyze")
     missing = [tool for tool in tools if shutil.which(tool) is None]
     if missing:
         raise ValueError("Missing package-check tools: " + ", ".join(missing))
@@ -123,7 +120,7 @@ def main():
                 raise ValueError(f"Checkout path leaked into {name}")
         run(["python3", "-B", str(ROOT / "tests/staged_acceptance.py"), str(extracted), "--negative-probe"])
         run(["python3", "-B", str(ROOT / "tests/staged_acceptance.py"), str(extracted)])
-        print("Package manifest, standalone observer, no-Pi baseline, desktop, unit and privacy checks: PASS")
+        print("Package manifest, standalone observer, no-Pi baseline, unit and privacy checks: PASS")
     print("Disposable package removed; nothing installed or activated.")
 
 

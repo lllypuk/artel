@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Shared 4a/result acceptance: one daemon/task, pinned Pi PTY and production QML.
+"""Shared 4a/result acceptance: one daemon/task, pinned Pi PTY and owner CLI.
 
-The local provider returns Fictional answer. The Qt runner, not Pi, creates the
+The local provider returns Fictional answer. The fixture creates the
 Git commits and imports only a synthetic manifest/findings pair. No revmux or
 agterm process is launched and all children belong to this temporary fixture.
 """
@@ -68,7 +68,7 @@ class ResultFixture:
 
     def spawn(self, args, env=None, **kwargs):
         # Arm parent-death cleanup before exec so a killed watchdog cannot orphan
-        # daemon, Pi, Qt or CLI processes.
+        # daemon, Pi or CLI processes.
         child = subprocess.Popen([sys.executable, '-B', __file__, '--owned-child',
                                   str(os.getpid()), *args],
                                  env=self.env if env is None else env,
@@ -225,49 +225,72 @@ class ResultFixture:
                   'writer ready')
         assert self.control.command(type='state')['sends'] == 0
 
-    def run_qml(self):
-        # Do not inherit Pi credentials/config or any host agterm variable in Qt.
-        env = {name: self.env[name] for name in [
-            'PATH', 'HOME', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
-            'XDG_CACHE_HOME', 'LANG']}
-        env.update({
-            'QT_QPA_PLATFORM': 'offscreen', 'QT_QUICK_BACKEND': 'software',
-            'QT_FORCE_STDERR_LOGGING': '1',
-            'ARTEL_TEST_CLI': str(ROOT / 'build/bin/artelctl'),
-            'ARTEL_RESULT_ENDPOINT': self.endpoint,
-            'ARTEL_RESULT_OWNER_TOKEN': str(self.token_path),
-            'ARTEL_RESULT_PROJECT': self.project, 'ARTEL_RESULT_TASK': self.task,
-            'ARTEL_RESULT_REPO': str(self.repo),
-        })
-        assert not any(name.startswith('AGTERM') for name in env)
-        log_path = self.root / 'private/qml.log'
-        with log_path.open('wb') as log:
-            child = self.spawn([str(ROOT / 'desktop/build/e2e/acceptance'),
-                                'reviewedTaskResult', '-maxwarnings', '0'],
-                               env=env, stdout=log, stderr=subprocess.STDOUT)
-        end = time.monotonic() + 120
-        while child.poll() is None and time.monotonic() < end:
-            self.pump()
-        if child.poll() is None:
-            self.stop(child, True)
-            raise AssertionError('shared production QML watchdog')
-        output = log_path.read_bytes()
-        assert child.returncode == 0, (output.decode()[-4000:], bytes(self.output[-2000:]))
-        assert all(secret.encode() not in output for secret in self.secrets)
+    def commit(self, label):
+        git = ['git', '-C', str(self.repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid']
+        self.run([*git, 'commit', '-q', '--allow-empty', '-m', label])
+        return self.run([*git, 'rev-parse', 'HEAD']).decode().strip()
+
+    def submit_candidates(self):
+        base = self.commit('base')
+        task_path = f'/v1/tasks/{self.task}'
+        options = ['--endpoint', self.endpoint, '--token-file', str(self.token_path)]
+        cli = str(ROOT / 'build/bin/artelctl')
+        previous = ''
+        for number in range(1, 3):
+            run = f'run-{number}'
+            head = self.commit(run)
+            binding = str(self.root / f'private/{run}.json')
+            args = [cli, 'results', 'submit', '--task-id', self.task, '--repo', str(self.repo),
+                    '--base', base, '--head', head, '--summary', 'Fictional candidate',
+                    '--expected-result-id', previous, '--binding', binding,
+                    '--revmux-task', 'fictional-review', '--run', run, '--request-id', uid(), *options]
+            result = json.loads(self.run(args))
+            assert result['head'] == head
+            previous = result['id']
+        scope = {'task': 'fictional-review', 'run': run}
+        agent = {'name': 'reviewer', 'executor': 'pi', 'lenses': ['bugs'], 'degraded': False}
+        stats = {'finished_at': '2026-11-20T12:00:00Z', 'stages': []}
+        report = self.root / 'private/report'
+        report.mkdir()
+        (report / 'manifest.json').write_text(json.dumps({
+            **scope, **stats, 'profile': 'pi', 'agents': [agent], 'degraded': [], 'prompts': []}))
+        (report / 'findings.json').write_text(json.dumps({
+            'scope': scope, 'sources': {'agents': [agent], 'expected': 1, 'reported': 1, 'degraded': []},
+            'findings': [], 'pre_existing': [], 'open_questions': [], 'immaterial': [], 'stats': stats}))
+        attach = [cli, 'reviews', 'attach', '--task-id', self.task, '--result-id', previous,
+                  '--binding', binding, '--report-dir', str(report), '--required-source', 'reviewer=pi',
+                  '--request-id', uid(), *options]
+        review = self.run(attach)
+        assert json.loads(review)['complete'] and self.run(attach) == review
+        for state in ('in_progress', 'done', 'backlog'):
+            snap = self.request('GET', '/v1/snapshot')
+            task = next(row for row in snap['tasks'] if row['id'] == self.task)
+            transition = {'state': state, 'expected_version': task['version'], 'expected_result_id': previous}
+            if task['state'] == 'queued':
+                transition['expected_queue_version'] = next(q['queue_version'] for q in snap['queues']
+                                                            if q['project_id'] == self.project)
+            self.request('POST', task_path + '/transition', transition)
 
     def scenario(self):
         self.launch()
         self.start_pi()
         self.enable_delivery()
-        self.run_qml()
+        self.request('POST', f'/v1/tasks/{self.task}/messages', {
+            'text': f'Fictional commission for {self.task}', 'delivery_binding_id': self.binding,
+            'instance_id': self.instance})
         self.wait(lambda: Provider.calls == 1, 'exactly one provider call')
         self.wait(lambda: b'Fictional answer' in self.output, 'deterministic Pi answer')
         assert self.control.command(type='state')['sends'] == 1
+        self.wait(lambda: self.request('GET', f'/v1/tasks/{self.task}/messages')['messages'][0]['status']
+                  == 'observed', 'observed commission')
+        self.submit_candidates()
         messages = self.request('GET', f'/v1/tasks/{self.task}/messages')['messages']
         assert len(messages) == 1 and messages[0]['status'] == 'observed'
         assert self.task in messages[0]['text']
         results = self.request('GET', f'/v1/tasks/{self.task}/results?after=0&limit=50')
-        assert results['current_result_id'] and len(results['entries']) == 3
+        entries = results['entries']
+        assert [row['kind'] for row in entries] == ['result', 'result', 'review']
+        assert results['current_result_id'] == entries[1]['result']['id'] == entries[2]['review']['result_id']
         snapshot = self.request('GET', '/v1/snapshot')
         task = next(row for row in snapshot['tasks'] if row['id'] == self.task)
         assert task['state'] == 'backlog', 'manual accept/return did not finish'
@@ -311,7 +334,7 @@ def main():
         finally:
             fixture.close()
     assert not Path(tmp).exists()
-    print('Shared Pi 4a/daemon/Git/production-QML reviewed result: PASS')
+    print('Shared Pi 4a/daemon/Git/CLI reviewed result: PASS')
 
 
 if __name__ == '__main__':

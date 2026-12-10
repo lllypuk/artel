@@ -1,66 +1,14 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-. "$ROOT/scripts/qt-tools"
-mkdir -p "$ROOT/desktop/build/e2e"
-cd "$ROOT/desktop/build/e2e"
-"$QMAKE" "$ROOT/tests/e2e/acceptance.pro"
-make -j"${JOBS:-2}"
-TEST_HOME=$(mktemp -d)
-trap 'rm -rf "$TEST_HOME"' EXIT HUP INT TERM
-mkdir -m 700 "$TEST_HOME/runtime"
-go build -o "$TEST_HOME/arteld" "$ROOT/cmd/arteld"
-mkdir -p "$ROOT/build/bin"
-cp "$TEST_HOME/arteld" "$ROOT/build/bin/arteld"
-go build -o "$ROOT/build/bin/artelctl" "$ROOT/cmd/artelctl"
-# Qt assertions and HTTP calls have their own deadlines. The watchdog bounds
-# hangs; Linux parent-death signaling also protects the owned daemon on crashes.
-timeout --signal=TERM --kill-after=15s 180s env -i PATH="$PATH" LANG=C.UTF-8 \
-    HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/runtime" \
-    ARTEL_TEST_DAEMON="$TEST_HOME/arteld" \
-    QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_FORCE_STDERR_LOGGING=1 \
-    "$ROOT/desktop/build/e2e/acceptance" -maxwarnings 0 restartConcurrencyAndRecovery "$@"
-
-# Exact-result/history UI against the production QML and real CLI/daemon. This
-# synthetic slot launches no Pi, revmux or agterm; the runner creates its commits.
-timeout --signal=TERM --kill-after=15s 120s env -i PATH="$PATH" LANG=C.UTF-8 \
-    HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/runtime" \
-    ARTEL_TEST_DAEMON="$TEST_HOME/arteld" ARTEL_TEST_CLI="$ROOT/build/bin/artelctl" \
-    QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_FORCE_STDERR_LOGGING=1 \
-    "$ROOT/desktop/build/e2e/acceptance" -maxwarnings 0 reviewedTaskResult "$@"
-
-# One shared daemon/task: real bound Pi PTY and deterministic provider deliver
-# the commission, then the same production-QML slot submits/imports the exact
-# runner-created Git candidates. The fixture owns all processes and no agterm
-# or real revmux environment is inherited.
+cd "$ROOT"
+mkdir -p build/bin
+go build -o build/bin/arteld ./cmd/arteld
+go build -o build/bin/artelctl ./cmd/artelctl
 timeout --signal=TERM --kill-after=10s 180s env -i PATH="$PATH" LANG=C.UTF-8 \
     TMPDIR=/tmp python3 -B "$ROOT/integrations/pi-observer/tests/result_pty.py"
-
-# Prove a failing assertion exits nonzero and still destroys its daemon/data.
-status=0
-timeout --signal=TERM --kill-after=15s 30s env -i PATH="$PATH" LANG=C.UTF-8 \
-    HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/runtime" \
-    ARTEL_TEST_DAEMON="$TEST_HOME/arteld" ARTEL_E2E_FAILURE_PROBE="$TEST_HOME/probe" \
-    QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_FORCE_STDERR_LOGGING=1 \
-    "$ROOT/desktop/build/e2e/acceptance" -maxwarnings 0 \
-    restartConcurrencyAndRecovery > "$TEST_HOME/probe.log" 2>&1 || status=$?
-if [ "$status" -ne 1 ] || ! grep -q 'Intentional assertion failure' "$TEST_HOME/probe.log"; then
-    printf '%s\n' 'e2e failure probe did not fail as expected' >&2
-    exit 1
-fi
-{
-    read -r pid
-    read -r data
-} < "$TEST_HOME/probe"
-if kill -0 "$pid" 2>/dev/null || [ -e "$data" ]; then
-    printf '%s\n' 'e2e failure probe leaked its daemon or temporary data' >&2
-    exit 1
-fi
-printf '%s\n' 'E2E negative assertion/owned-process cleanup: PASS'
 # Required dependencies are checked explicitly; missing pinned Pi is not a skip.
 node "$ROOT/integrations/pi-observer/tests/preflight.mjs"
 timeout --signal=TERM --kill-after=10s 240s python3 -B "$ROOT/tests/e2e/observer_acceptance.py"
 timeout --signal=TERM --kill-after=10s 70s python3 -B "$ROOT/tests/e2e/observer_acceptance.py" --negative-probe
-# Stage-4b thin vertical slice: real tool, daemon, production QML and the
-# original Pi's correlated custom answer, plus opt-out and revoke controls.
 timeout --signal=TERM --kill-after=10s 240s python3 -B "$ROOT/integrations/pi-observer/tests/questions_pty.py"
