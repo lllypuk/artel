@@ -743,7 +743,7 @@ class OwnerQuestions(unittest.TestCase):
                 fixture.close()
         self.assertFalse(Path(tmp).exists())
 
-    def assert_base_daemon_refuses_v6(self, fixture, old_daemon):
+    def assert_base_daemon_refuses_current_database(self, fixture, old_daemon):
         fixture.stop(fixture.daemon)
         db_path = fixture.root / 'db/artel.sqlite'
 
@@ -753,7 +753,9 @@ class OwnerQuestions(unittest.TestCase):
                         db.execute('SELECT instance_id FROM metadata WHERE id=1').fetchone()[0])
 
         before = database_identity()
-        self.assertEqual(before, (6, fixture.instance))
+        version, instance = before
+        self.assertGreaterEqual(version, 6)  # Owner questions require schema v6.
+        self.assertEqual(instance, fixture.instance)
         child = fixture.spawn([str(old_daemon), '--listen', '127.0.0.1:0',
                                '--data-dir', str(fixture.root / 'db'), '--token-file', str(fixture.token_path),
                                '--observer-socket', fixture.daemon_socket],
@@ -798,7 +800,7 @@ class OwnerQuestions(unittest.TestCase):
                     pending = fixture.delivery_request('GET', f'/delivery/v1/next?writer_id={capable_writer}&instance_id={fixture.instance}')
                     self.assertEqual(pending['message']['id'], answer_id, 'old writer read or spent the 4b answer')
                     fixture.quit_pi()
-                    self.assert_base_daemon_refuses_v6(fixture, old_daemon)
+                    self.assert_base_daemon_refuses_current_database(fixture, old_daemon)
                 finally:
                     fixture.close()
             self.assertFalse(Path(tmp).exists())
