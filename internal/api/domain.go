@@ -34,6 +34,7 @@ func New(ctx context.Context, s *store.Store) http.Handler {
 	MountDeliveryOwner(mux, s)
 	mountOwnerQuestions(mux, s)
 	mountTaskResults(mux, s)
+	mountRequests(mux, s)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)
@@ -60,6 +61,10 @@ func publicError(w http.ResponseWriter, err error) {
 	}
 	status := 400
 	switch e.Code {
+	case "forbidden":
+		status = 403
+	case "unauthorized":
+		status = 401
 	case "not_found":
 		status = 404
 	case "conflict", "reset_required":

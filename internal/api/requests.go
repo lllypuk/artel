@@ -1,0 +1,177 @@
+package api
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+type requestRoute struct {
+	method, path, action string
+	required, optional   string
+}
+
+var requestRoutes = []requestRoute{
+	{"POST", "", "create", "project_id goal", ""},
+	{"GET", "", "list", "", ""},
+	{"GET", "/{request}", "show", "", ""},
+	{"POST", "/{request}/start", "start", "", ""},
+	{"POST", "/{request}/close", "close", "revision verification", "card_versions"},
+	{"GET", "/{request}/result", "result", "", ""},
+	{"GET", "/{request}/credentials/{participant}", "credential", "", ""},
+	{"POST", "/{request}/cards", "add-card", "title", "depends_on"},
+	{"GET", "/{request}/cards", "cards", "", ""},
+	{"GET", "/{request}/cards/{card}", "card", "", ""},
+	{"POST", "/{request}/cards/{card}/transition", "move", "state expected_version", "reason revision"},
+	{"GET", "/{request}/cards/{card}/transitions", "transitions", "", ""},
+	{"POST", "/{request}/channel", "message", "recipient text", ""},
+	{"GET", "/{request}/channel", "channel", "", ""},
+	{"POST", "/{request}/decisions", "ask", "question scope options recommendation", ""},
+	{"GET", "/{request}/decisions", "decisions", "", ""},
+	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", ""},
+}
+
+func mountRequests(mux *http.ServeMux, s *store.Store) {
+	for _, route := range requestRoutes {
+		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
+			target, credential, err := requestIdentity(r, s, route.action)
+			if err != nil {
+				publicError(w, err)
+				return
+			}
+			if route.method == "GET" {
+				readWorkRequest(w, r, s, target, credential)
+				return
+			}
+			if r.URL.RawQuery != "" {
+				publicError(w, domain.Invalid("unknown request query"))
+				return
+			}
+			m, ok := resultMutation(r)
+			if !ok {
+				publicError(w, domain.Invalid("canonical Idempotency-Key required"))
+				return
+			}
+			var in store.RequestInput
+			required := strings.Fields(route.required)
+			if !decodeResultJSON(w, r, &in, append(strings.Fields(route.optional), required...), required) {
+				return
+			}
+			result, err := s.MutateRequest(r.Context(), target, m.Key, in)
+			if err != nil {
+				publicError(w, err)
+				return
+			}
+			send(w, result.Status, result.Body)
+		})
+	}
+}
+
+func requestIdentity(r *http.Request, s *store.Store, action string) (store.RequestTarget, app.RequestCredential, error) {
+	t := store.RequestTarget{Action: action, RequestID: r.PathValue("request"), CardID: r.PathValue("card"), DecisionID: r.PathValue("decision")}
+	var grant app.RequestCredential
+	secret, _ := r.Context().Value(requestSecretKey{}).(string)
+	denied := &domain.Error{Code: "unauthorized", Message: "valid request credential required"}
+	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if secret == "" || bearer == "" {
+		return t, grant, denied
+	}
+	for _, id := range []string{t.RequestID, t.CardID, t.DecisionID} {
+		if id != "" && !validUUID(id) {
+			return t, grant, domain.Invalid("canonical resource UUID required")
+		}
+	}
+	headers := r.Header.Values("X-Artel-Participant")
+	owner := subtle.ConstantTimeCompare([]byte(bearer), []byte(secret)) == 1
+	actor := r.Header.Get("X-Artel-Participant")
+	if owner {
+		if len(headers) != 0 {
+			return t, grant, denied
+		}
+		t.Actor = domain.RequestOwner
+		if action != "credential" {
+			return t, grant, nil
+		}
+		actor = r.PathValue("participant")
+	} else if len(headers) != 1 || t.RequestID == "" {
+		return t, grant, denied
+	}
+	if actor != domain.Coordinator && !validUUID(actor) {
+		return t, grant, denied
+	}
+	instance, err := s.RequestInstance(r.Context())
+	if err != nil {
+		return t, grant, err
+	}
+	grant = app.NewRequestCredential(secret, instance, t.RequestID, actor)
+	if !owner {
+		if subtle.ConstantTimeCompare([]byte(grant.Token), []byte(bearer)) != 1 {
+			return t, grant, denied
+		}
+		t.Actor = actor
+	}
+	return t, grant, nil
+}
+
+func readWorkRequest(w http.ResponseWriter, r *http.Request, s *store.Store, t store.RequestTarget, grant app.RequestCredential) {
+	q, err := workQuery(r, t.Action)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	value, err := s.ReadRequest(r.Context(), t, q)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	if t.Action == "credential" {
+		value = grant
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	send(w, 200, data)
+}
+
+func workQuery(r *http.Request, action string) (store.RequestQuery, error) {
+	q := store.RequestQuery{Participant: r.PathValue("participant")}
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return q, domain.Invalid("invalid request query")
+	}
+	paged := action == "list" || action == "cards" || action == "channel" || action == "decisions" || action == "transitions"
+	for name, values := range params {
+		if !paged || len(values) != 1 {
+			return q, domain.Invalid("invalid request query")
+		}
+		switch name {
+		case "project_id":
+			if action != "list" {
+				return q, domain.Invalid("project filter unavailable")
+			}
+			q.ProjectID = values[0]
+		case "after":
+			q.After, err = strconv.ParseInt(values[0], 10, 64)
+		case "limit":
+			q.Limit, err = strconv.Atoi(values[0])
+			if q.Limit <= 0 {
+				return q, domain.Invalid("positive page size required")
+			}
+		default:
+			return q, domain.Invalid("unknown request query")
+		}
+		if err != nil {
+			return q, domain.Invalid("invalid request page")
+		}
+	}
+	return q, nil
+}

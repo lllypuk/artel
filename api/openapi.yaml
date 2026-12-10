@@ -3,7 +3,7 @@ info:
   title: Artel local manual API
   version: 0.1.0
   description: >-
-    Loopback-only owner API. Domain mutations are owner_manual; they never run agents.
+    Loopback-only API. ACP request assignments use role-scoped credentials. Domain mutations are owner_manual; they never run agents.
     Observer controls use separate observer audit/receipts and 16 KiB bodies.
     Domain endpoints are implemented by the transactional application layer.
     No Origin requests, redirects or CORS. Host must match the bound IPv4 address/port.
@@ -16,6 +16,338 @@ servers:
 security:
   - owner: []
 paths:
+  /acp/v1/requests:
+    post:
+      operationId: createWorkRequest
+      description: Create a Todo request for an active project.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [project_id, goal]
+              properties:
+                project_id: {$ref: '#/components/schemas/UUID'}
+                goal: {type: string}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequest'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listWorkRequests
+      description: List the project board in creation order.
+      security: [{owner: []}]
+      parameters:
+        - {name: project_id, in: query, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: getWorkRequest
+      description: Read the goal, lifecycle and accepted result.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequest'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/start:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: startWorkRequest
+      description: The coordinator starts the request.
+      security: [{RequestBearer: [], RequestParticipant: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequest'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/close:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: closeWorkRequest
+      description: The coordinator verifies the sole card revision or an integrated revision with the full set of card UUID@version values. All cards must be done and owner decisions answered.
+      security: [{RequestBearer: [], RequestParticipant: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, verification]
+              properties:
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                verification: {type: string}
+                card_versions: {type: array, uniqueItems: true, items: {type: string}, description: Each entry is a card UUID followed by @ and its current decimal version. Required for multi-card acceptance.}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequest'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/result:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: getWorkResult
+      description: Read the accepted result or null while open.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkOutcome'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/credentials/{participant}:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkParticipantID'}]
+    get:
+      operationId: issueWorkCredential
+      description: Obtain a private database- and assignment-bound credential for the named coordinator or developer.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkCredential'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: createWorkCard
+      description: The coordinator adds a planned card. Dependencies must already exist in the same request. The card ID is its stable developer address.
+      security: [{RequestBearer: [], RequestParticipant: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [title]
+              properties:
+                title: {type: string}
+                depends_on: {type: array, uniqueItems: true, maxItems: 100, items: {$ref: '#/components/schemas/UUID'}}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkCard'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listWorkCards
+      description: Owner and coordinator read the board. A developer sees its assigned card.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkCardPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    get:
+      operationId: getWorkCard
+      description: Read a card within the assignment.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkCard'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/transition:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    post:
+      operationId: moveWorkCard
+      description: Developer advances its card. Coordinator intervention requires a reason. Development clears the old revision. Review and later stages require an exact revision.
+      security: [{RequestBearer: [], RequestParticipant: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [state, expected_version]
+              properties:
+                state: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
+                expected_version: {$ref: '#/components/schemas/Version'}
+                reason: {type: string}
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkCard'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/cards/{card}/transitions:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
+    get:
+      operationId: listCardTransitions
+      description: Read the immutable transitions, their authors and intervention reasons.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkTransitionPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/channel:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: postWorkMessage
+      description: Append an explicit message addressed to another participant of this request.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [recipient, text]
+              properties:
+                recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
+                text: {type: string}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkMessage'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listWorkMessages
+      description: All participants can read the shared request channel in posting order.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkMessagePage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/decisions:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: askWorkDecision
+      description: Coordinator presents the owner with options, a recommended choice and scope.
+      security: [{RequestBearer: [], RequestParticipant: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [question, scope, options, recommendation]
+              properties:
+                question: {type: string}
+                scope: {type: string}
+                options: {type: array, minItems: 2, maxItems: 32, uniqueItems: true, items: {type: string}}
+                recommendation: {type: string}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkDecision'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listWorkDecisions
+      description: Read owner decisions and their applicability. An empty choice is open.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkDecisionPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/decisions/{decision}/answer:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkDecisionID'}]
+    post:
+      operationId: answerWorkDecision
+      description: The owner selects one of the proposed options.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [choice]
+              properties:
+                choice: {type: string}
+      responses:
+        '200':
+          description: Current record, page or original mutation receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkDecision'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/observers:
     $ref: './observer-openapi.yaml#/paths/~1v1~1observers'
   /v1/observers/{observer_id}:
@@ -536,6 +868,15 @@ paths:
         default: {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
+    RequestBearer:
+      type: http
+      scheme: bearer
+      description: Private token bound to the current database, request and logical assignment.
+    RequestParticipant:
+      type: apiKey
+      in: header
+      name: X-Artel-Participant
+      description: The participant address paired with the assignment bearer token.
     OwnerBearer:
       type: http
       scheme: bearer
@@ -549,6 +890,10 @@ components:
       scheme: bearer
       description: Delivery-only credential on the private Unix socket; never interchangeable with owner or observer credentials.
   parameters:
+    WorkRequestID: {name: request, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    WorkCardID: {name: card, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    WorkDecisionID: {name: decision, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    WorkParticipantID: {name: participant, in: path, required: true, schema: {type: string, description: 'owner, coordinator or an assigned card UUID'}}
     ID: {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     TaskID: {name: task_id, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     ObserverID: {name: observer_id, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -580,6 +925,142 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/DeliveryError'}
   schemas:
+    WorkResult:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [revision, verification, author, created_at, cards]
+      properties:
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        verification: {type: string}
+        author: {type: string, enum: [coordinator]}
+        created_at: {type: string, format: date-time}
+        cards:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [card_id, version, revision]
+            properties:
+              card_id: {$ref: '#/components/schemas/UUID'}
+              version: {$ref: '#/components/schemas/Version'}
+              revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    WorkRequest:
+      type: object
+      additionalProperties: false
+      required: [id, project_id, goal, state, coordinator, result, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        goal: {type: string}
+        state: {type: string, enum: [todo, in_progress, done]}
+        coordinator: {type: string, enum: [coordinator]}
+        result: {$ref: '#/components/schemas/WorkResult'}
+        created_at: {type: string, format: date-time}
+    WorkCard:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, title, developer, depends_on, state, revision, version]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        title: {type: string}
+        developer: {$ref: '#/components/schemas/UUID'}
+        depends_on: {type: array, uniqueItems: true, maxItems: 100, items: {$ref: '#/components/schemas/UUID'}}
+        state: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
+        revision: {type: string, pattern: '^(?:|[0-9a-f]{40}|[0-9a-f]{64})$'}
+        version: {$ref: '#/components/schemas/Version'}
+    WorkTransition:
+      type: object
+      additionalProperties: false
+      required: [request_id, card_id, from, to, revision, version, author, reason, created_at]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        from: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
+        to: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
+        revision: {type: string, pattern: '^(?:|[0-9a-f]{40}|[0-9a-f]{64})$'}
+        version: {$ref: '#/components/schemas/Version'}
+        author: {type: string, description: 'owner, coordinator or an assigned card UUID'}
+        reason: {type: string}
+        created_at: {type: string, format: date-time}
+    WorkMessage:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, author, recipient, text, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        author: {type: string, description: 'owner, coordinator or an assigned card UUID'}
+        recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
+        text: {type: string}
+        created_at: {type: string, format: date-time}
+    WorkDecision:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, author, recipient, question, scope, options, recommendation, choice, answered_by, answered_at, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        author: {type: string, description: 'owner, coordinator or an assigned card UUID'}
+        recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
+        question: {type: string}
+        scope: {type: string}
+        options: {type: array, minItems: 2, maxItems: 32, uniqueItems: true, items: {type: string}}
+        recommendation: {type: string}
+        choice: {type: string}
+        answered_by: {type: string}
+        answered_at: {type: string}
+        created_at: {type: string, format: date-time}
+    WorkOutcome:
+      type: object
+      additionalProperties: false
+      required: [result]
+      properties:
+        result: {$ref: '#/components/schemas/WorkResult'}
+    WorkCredential:
+      type: object
+      additionalProperties: false
+      required: [request_id, participant, token]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        participant: {type: string, description: 'owner, coordinator or an assigned card UUID'}
+        token: {type: string, pattern: '^[0-9a-f]{64}$'}
+    WorkRequestPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_after]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/WorkRequest'}}
+        next_after: {type: integer, minimum: 0, description: Zero at end of page sequence}
+    WorkCardPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_after]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/WorkCard'}}
+        next_after: {type: integer, minimum: 0, description: Zero at end of page sequence}
+    WorkTransitionPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_after]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/WorkTransition'}}
+        next_after: {type: integer, minimum: 0, description: Zero at end of page sequence}
+    WorkMessagePage:
+      type: object
+      additionalProperties: false
+      required: [items, next_after]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/WorkMessage'}}
+        next_after: {type: integer, minimum: 0, description: Zero at end of page sequence}
+    WorkDecisionPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_after]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/WorkDecision'}}
+        next_after: {type: integer, minimum: 0, description: Zero at end of page sequence}
     UUID: {type: string, format: uuid}
     ExpectedResultID:
       type: string
