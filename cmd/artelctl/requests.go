@@ -107,14 +107,8 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 }
 
 func (c *requestCLI) client() (resultOwnerClient, error) {
-	if local.Endpoint(c.endpoint) != nil {
-		return resultOwnerClient{}, errors.New("invalid loopback endpoint")
-	}
 	if c.agentFile == "" {
 		return newResultClient(c.endpoint, c.token)
-	}
-	if c.token != "" {
-		return resultOwnerClient{}, errors.New("choose one credential")
 	}
 	var grant app.RequestCredential
 	data, err := local.ReadPrivateFile(c.agentFile)
@@ -147,6 +141,19 @@ func (c *requestCLI) prepare() error {
 	return nil
 }
 
+func (c *requestCLI) validateOptions(command string) error {
+	if command == "credential" && local.ValidatePrivateFileDestination(c.output) != nil {
+		return errors.New("private output path required")
+	}
+	if local.Endpoint(c.endpoint) != nil {
+		return errors.New("invalid loopback endpoint")
+	}
+	if c.agentFile != "" && c.token != "" {
+		return errors.New("choose one credential")
+	}
+	return nil
+}
+
 func requests(args []string, out, errOut io.Writer) int {
 	if len(args) == 0 {
 		return resultFail(errOut, "requests", 2, requestsUsage)
@@ -165,8 +172,8 @@ func requests(args []string, out, errOut io.Writer) int {
 	} else if err != nil || fs.NArg() != 0 {
 		return 2
 	}
-	if command == "credential" && local.ValidatePrivateFileDestination(c.output) != nil {
-		return resultFail(errOut, "requests", 2, "private output path required")
+	if err := c.validateOptions(command); err != nil {
+		return resultFail(errOut, "requests", 2, err.Error())
 	}
 	client, err := c.client()
 	if err != nil {
@@ -195,7 +202,11 @@ func requests(args []string, out, errOut io.Writer) int {
 		return printOutput(out, "assignment credential written")
 	}
 	if c.method == "POST" {
-		return printCommittedResult(out, errOut, "requests", string(data), command, c.key)
+		var record struct{ ID string }
+		if err := json.Unmarshal(data, &record); err != nil || !validCanonicalID(record.ID) {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+c.key)
+		}
+		return printCommittedResult(out, errOut, "requests", string(data), record.ID, c.key)
 	}
 	return printOutput(out, string(data))
 }

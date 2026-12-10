@@ -17,9 +17,24 @@ func migrateACP(ctx context.Context, tx *sql.Tx, version int) error {
 			return err
 		}
 	}
+	if version < 9 {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS acp_request_queue (
+ request_id TEXT PRIMARY KEY REFERENCES work_requests(id), project_id TEXT NOT NULL REFERENCES projects(id),
+ workspace TEXT NOT NULL, last_turn INTEGER NOT NULL DEFAULT 0, served INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS acp_project_turn ON acp_request_queue(project_id,last_turn);
+INSERT OR IGNORE INTO acp_request_queue(request_id,project_id,workspace)
+ SELECT r.id,p.id,p.root_path FROM work_requests r JOIN projects p ON p.id=r.project_id;
+-- V8 counted messages and work together. Keep outstanding wakes, including
+-- pending developer work that a directed turn may service before its dependencies.
+UPDATE acp_assignments SET directed=directed>consumed;
+PRAGMA user_version=9;`); err != nil {
+			return err
+		}
+	}
 	return requireSchemaQueries(ctx, tx, []string{
 		"SELECT request_id,participant,wake,consumed,claim_wake,directed,phase,claim,handed_off,session,profile_key FROM acp_assignments LIMIT 0",
-		"SELECT project_id,request_row FROM acp_cursors LIMIT 0",
+		"SELECT request_id,project_id,workspace,last_turn,served FROM acp_request_queue LIMIT 0",
 	}, "invalid ACP assignment schema")
 }
 
@@ -33,6 +48,13 @@ func (t *requestTx) schedule(value any) error {
 	case domain.Request:
 		if t.Action == "create" {
 			t.RequestID = v.ID
+			// New arrivals join behind waiting requests, ahead of the most
+			// recently served request when both have the same turn number.
+			if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_request_queue(request_id,project_id,workspace,last_turn)
+ SELECT ?,p.id,p.root_path,coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=p.id),0)
+ FROM projects p WHERE p.id=?`, v.ID, v.ProjectID); err != nil {
+				return err
+			}
 			recipient = domain.Coordinator
 		}
 		handoff = t.Action == "close"
@@ -44,7 +66,7 @@ func (t *requestTx) schedule(value any) error {
 			return err
 		}
 		handoff = recipient != "" || v.State == "done"
-		completed = (t.Actor == v.ID && v.State == "review") || v.State == "done"
+		completed = v.State == "review" || v.State == "done"
 	case domain.ChannelMessage:
 		recipient = v.Recipient
 		handoff = true
@@ -56,10 +78,10 @@ func (t *requestTx) schedule(value any) error {
 	}
 	if recipient != "" && recipient != domain.RequestOwner {
 		// Only an owner's addressed message releases a blocked assignment.
-		_, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,directed) VALUES(?,?,?)
-   ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1,
-   directed=CASE WHEN excluded.directed=1 THEN wake+1 ELSE directed END,
-   phase=CASE WHEN phase='blocked' AND ? THEN 'idle' ELSE phase END`, t.RequestID, recipient, t.Action == "message", t.Actor == domain.RequestOwner && t.Action == "message")
+		_, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,directed) VALUES(?,?,?,?)
+   ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+excluded.wake,
+   directed=max(directed,excluded.directed),
+   phase=CASE WHEN phase='blocked' AND ? THEN 'idle' ELSE phase END`, t.RequestID, recipient, t.Action != "message", t.Action == "message", t.Actor == domain.RequestOwner && t.Action == "message")
 		if err != nil {
 			return err
 		}
@@ -75,15 +97,15 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 	switch {
 	case t.Action == "add-card", t.Actor == domain.Coordinator && (v.State == "planned" || v.State == "development"):
 		return v.ID, nil
-	case t.Actor != domain.Coordinator && v.State != "development":
+	case v.State == "review", t.Actor != domain.Coordinator && v.State != "development":
 		return domain.Coordinator, nil
 	case t.Actor == domain.Coordinator && v.State == "done":
-		var remaining bool
-		err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')!='done')", t.RequestID).Scan(&remaining)
+		var needsReview bool
+		err := t.tx.QueryRowContext(t.ctx, "SELECT NOT EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')!='done') OR EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')='review')", t.RequestID, t.RequestID).Scan(&needsReview)
 		if err != nil {
 			return "", err
 		}
-		if !remaining {
+		if needsReview {
 			return domain.Coordinator, nil
 		}
 	}
@@ -94,21 +116,22 @@ type ACPAssignment struct {
 	ProjectID, RequestID, Participant, Workspace, Claim, Session, ProfileKey string
 }
 
+const dependenciesReady = `NOT EXISTS (SELECT 1 FROM json_each(c.record,'$.depends_on') dep JOIN request_cards dc ON dc.id=dep.value
+ WHERE json_extract(dc.record,'$.state')!='done')`
+
 const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id
- JOIN projects p ON p.id=r.project_id
+ JOIN projects p ON p.id=r.project_id JOIN acp_request_queue q ON q.request_id=r.id
  LEFT JOIN request_cards c ON c.request_id=r.id AND c.id=a.participant
- LEFT JOIN acp_cursors last ON last.project_id=p.id
  WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state')!='done'
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
  AND (a.participant!='coordinator' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
- AND (a.participant='coordinator' OR (json_extract(r.record,'$.state')='in_progress'
- AND (json_extract(c.record,'$.state') IN ('planned','development') OR a.directed>a.consumed)
- AND NOT EXISTS (SELECT 1 FROM json_each(c.record,'$.depends_on') dep JOIN request_cards dc ON dc.id=dep.value
-                 WHERE json_extract(dc.record,'$.state')!='done')))`
+ AND (a.participant='coordinator' OR json_extract(r.record,'$.state')='in_progress')
+ AND (a.directed=1 OR (a.wake>a.consumed AND (a.participant='coordinator'
+ OR (json_extract(c.record,'$.state') IN ('planned','development') AND ` + dependenciesReady + `))))`
 
-// ClaimACP selects one ready request strictly after the project's last served
-// request, wrapping at the end. Card insertion order is the coordinator's
-// declared order among ready cards; unfinished dependencies take precedence.
+// ClaimACP rotates requests by least recent turn. Within a request the
+// coordinator goes first, then addressed developers, then ready cards in
+// insertion order. A directed turn may answer while development is blocked.
 func (s *Store) ClaimACP(ctx context.Context, project string) (*ACPAssignment, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -116,25 +139,24 @@ func (s *Store) ClaimACP(ctx context.Context, project string) (*ACPAssignment, e
 	}
 	defer func() { _ = tx.Rollback() }()
 	a := ACPAssignment{ProjectID: project, Claim: uuid.NewString()}
-	var row int64
-	err = tx.QueryRowContext(ctx, `SELECT r.rowid,r.id,a.participant,p.root_path,a.session,a.profile_key
+	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key
 `+eligibleACP+`
- AND a.phase='idle' AND a.wake>a.consumed
- AND NOT EXISTS (SELECT 1 FROM acp_assignments busy JOIN work_requests br ON br.id=busy.request_id
-                 WHERE br.project_id=p.id AND busy.phase IN ('setup','running'))
- ORDER BY r.rowid<=coalesce(last.request_row,0),r.rowid,(a.participant='coordinator') DESC,(a.directed>a.consumed) DESC,a.rowid LIMIT 1`, project).
-		Scan(&row, &a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey)
+ AND a.phase='idle'
+ AND NOT EXISTS (SELECT 1 FROM acp_assignments busy JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+                 WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND busy.phase IN ('setup','running'))
+ ORDER BY q.last_turn,q.served,r.rowid,(a.participant='coordinator') DESC,a.directed DESC,a.rowid LIMIT 1`, project).
+		Scan(&a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='setup',claim=?,claim_wake=wake,handed_off=0 WHERE request_id=? AND participant=?`, a.Claim, a.RequestID, a.Participant)
+	_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='setup',claim=?,handed_off=0 WHERE request_id=? AND participant=?`, a.Claim, a.RequestID, a.Participant)
 	if err != nil {
 		return nil, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO acp_cursors VALUES(?,?) ON CONFLICT(project_id) DO UPDATE SET request_row=excluded.request_row`, project, row)
+	_, err = tx.ExecContext(ctx, `UPDATE acp_request_queue SET served=1,last_turn=1+(SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?) WHERE request_id=?`, project, a.RequestID)
 	if err != nil {
 		return nil, err
 	}
@@ -144,9 +166,11 @@ func (s *Store) ClaimACP(ctx context.Context, project string) (*ACPAssignment, e
 var ErrACPNoLongerReady = errors.New("assignment is no longer ready")
 
 func (s *Store) StartACPPrompt(ctx context.Context, a *ACPAssignment, session, profileKey string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,consumed=claim_wake
+	result, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,directed=0,
+ consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=acp_assignments.request_id
+ AND c.id=acp_assignments.participant AND NOT `+dependenciesReady+`) THEN consumed ELSE wake END
  WHERE request_id=? AND participant=? AND claim=? AND phase='setup'
- AND EXISTS(SELECT 1 `+eligibleACP+` AND r.id=? AND a.participant=? AND p.root_path=?)`, session, profileKey, a.RequestID, a.Participant, a.Claim, a.ProjectID, a.RequestID, a.Participant, a.Workspace)
+ AND EXISTS(SELECT 1 `+eligibleACP+` AND r.id=? AND a.participant=? AND q.workspace=?)`, session, profileKey, a.RequestID, a.Participant, a.Claim, a.ProjectID, a.RequestID, a.Participant, a.Workspace)
 	if err != nil {
 		return err
 	}

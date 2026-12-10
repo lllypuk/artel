@@ -6,13 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
-	"syscall"
-	"time"
 )
 
 // All adapter output (including stderr, updates and remote error messages) is
@@ -147,6 +143,7 @@ type Turn struct {
 	Workspace, Endpoint, Artelctl, CredentialFile   string
 	RequestID, Participant, PreviousSession, Prompt string
 	BeforePrompt                                    func(sessionID string) error
+	CleanupLock                                     *os.File
 }
 
 func (t Turn) environment() []string {
@@ -227,33 +224,5 @@ func Run(ctx context.Context, t Turn) error {
 	if err != nil || !info.IsDir() {
 		return errors.New("configured profile home unavailable")
 	}
-	// #nosec G204 -- The owner explicitly configures an absolute local adapter and argv in a private file.
-	cmd := exec.CommandContext(ctx, t.Profile.Command[0], t.Profile.Command[1:]...)
-	cmd.Dir = t.Workspace
-	cmd.Env = t.environment()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
-	cmd.WaitDelay = time.Second
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		return errWire
-	}
-	defer func() { _ = in.Close() }()
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return errWire
-	}
-	defer func() { _ = out.Close() }()
-	cmd.Stderr = io.Discard
-	terminate := func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.Cancel = terminate
-	if err = cmd.Start(); err != nil {
-		return errors.New("configured ACP command unavailable")
-	}
-	// Close the reader even if a detached descendant inherited stdout.
-	stop := context.AfterFunc(ctx, func() { _ = out.Close(); _ = in.Close() })
-	defer stop()
-	defer func() { _ = terminate(); _ = cmd.Wait() }()
-	c := rpc{in: json.NewEncoder(in), out: bufio.NewScanner(out)}
-	c.out.Buffer(make([]byte, 8192), 4<<20)
-	return c.run(t)
+	return runSupervised(ctx, t)
 }

@@ -30,6 +30,11 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	lock, err := acp.AcquireCleanupLock(ctx, w.Paths.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
 	grants := w.grantDirectory(instance)
 	if err = prepareGrantDirectory(grants); err != nil {
 		return err
@@ -44,7 +49,7 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	failed := make(chan error, len(w.Config.Projects))
 	for id, p := range w.Config.Projects {
 		wg.Go(func() {
-			if e := w.project(workers, instance, id, p); e != nil && workers.Err() == nil {
+			if e := w.project(workers, instance, id, p, lock); e != nil && workers.Err() == nil {
 				failed <- e
 				cancel()
 			}
@@ -59,7 +64,7 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	}
 }
 
-func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project) error {
+func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project, lock *os.File) error {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -79,7 +84,7 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 			profile = p.Coordinator
 		}
 		turnCtx, cancel := context.WithTimeout(ctx, time.Duration(w.Config.TurnTimeoutSeconds)*time.Second)
-		reason, err := w.turn(turnCtx, instance, a, profile)
+		reason, err := w.turn(turnCtx, instance, a, profile, lock)
 		cancel()
 		// On daemon shutdown leave the exact durable phase for startup reconciliation.
 		if ctx.Err() != nil {
@@ -144,7 +149,7 @@ func prepareGrantDirectory(dir string) error {
 	return nil
 }
 
-func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile) (string, error) {
+func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile, lock *os.File) (string, error) {
 	if !w.safeRoots(a.Workspace, p.Home) {
 		return "workspace or profile home unavailable, changed, or overlaps private daemon state", nil
 	}
@@ -164,9 +169,15 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 		session = a.Session
 	}
 	var persistErr error
-	turn := acp.Turn{Profile: p, Workspace: a.Workspace, Endpoint: w.Endpoint, Artelctl: w.Config.Artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: session, Prompt: assignmentPrompt(a, w.Config.Artelctl, w.Endpoint, file),
+	turn := acp.Turn{Profile: p, CleanupLock: lock, Workspace: a.Workspace, Endpoint: w.Endpoint, Artelctl: w.Config.Artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: session, Prompt: assignmentPrompt(a, w.Config.Artelctl, w.Endpoint, file),
 		BeforePrompt: func(s string) error { persistErr = w.Database.StartACPPrompt(ctx, a, s, key); return persistErr }}
 	if err = acp.Run(ctx, turn); err != nil {
+		if errors.Is(err, acp.ErrCleanupPending) {
+			return "", err
+		}
+		if persistErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "ACP turn timed out during prompt setup", nil
+		}
 		if persistErr != nil {
 			return "", persistErr
 		}
@@ -184,5 +195,5 @@ Use shell tools to run %s requests COMMAND --endpoint %s --agent-file %s [flags]
 	if a.Participant == domain.Coordinator {
 		return common + `You are the coordinator. Start a todo request with start. For public behavior choices ask the owner with ask, options, scope and recommendation, then wait. Plan via add-card --title TITLE [--depends-on UUID] in your chosen priority order. The card ID is its developer address. Reply to their questions via message. Review the submitted local revision and run the original scenario. For a correction send the developer the review findings and ask them to move their card back to development. Use a coordinator move only for an evidence-based intervention and record --reason. For verified completion move to done with the reason, then close with the exact --revision, --verification and every --card-version ID@VERSION for integrated work.`
 	}
-	return common + "You are the responsible developer. Your card ID is " + a.Participant + `. Inspect card --card CARD_ID and its transitions. Move planned work to development using --card, --state and --expected-version. In this pilot ask your coordinator one relevant clarification using message --recipient coordinator and end the turn. On the addressed reply implement or revise the local change, test it and record a local commit. Submit via move to review with --revision (the full commit SHA) and the current --expected-version. On an addressed review return move your card back to development, implement the requested corrections, and submit its new revision. For questions about completed work, reply without redoing it.`
+	return common + "You are the responsible developer. Your card ID is " + a.Participant + `. Inspect card --card CARD_ID and its transitions. If a dependency is unfinished, answer any addressed question and end the turn without starting development. Move planned work to development using --card, --state and --expected-version. In this pilot ask your coordinator one relevant clarification using message --recipient coordinator and end the turn. On the addressed reply implement or revise the local change, test it and record a local commit. Submit via move to review with --revision (the full commit SHA) and the current --expected-version. On an addressed review return move your card back to development, implement the requested corrections, and submit its new revision. For questions about completed work, reply without redoing it.`
 }

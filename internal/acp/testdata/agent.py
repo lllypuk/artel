@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 import uuid
 
 
@@ -59,6 +60,10 @@ def pilot():
             cli("add-card", "--title", "Implement local fixture")
         elif cards[0]["state"] == "review":
             card = cards[0]
+            if Path("result-handed-off").exists() and request["goal"] == "Recover the submitted label":
+                # Recovery must fence even descendants which detached from the adapter.
+                for pid in Path("fixture-child-pids").read_text().split():
+                    assert not Path("/proc", pid).exists()
             rev = card["revision"]
             content = subprocess.check_output(["git", "show", f"{rev}:{filename}"], text=True)
             if acceptance and content == value:
@@ -101,6 +106,16 @@ def pilot():
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     move("review", "--revision", rev)
     if mode == "interrupt-result" or correction and request["goal"] == "Recover the submitted label":
+        if mode == "acceptance":
+            helper = """import os, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}")
+time.sleep(60)
+"""
+            subprocess.Popen([sys.executable, "-c", helper], start_new_session=True)
+            while not Path("fixture-child-pids").exists():
+                time.sleep(0.01)
         Path("result-handed-off").touch()
         signal.pause()
 
@@ -109,6 +124,8 @@ for line in sys.stdin:
     call = json.loads(line)
     method, params = call["method"], call["params"]
     if method == "initialize":
+        if mode == "hang":
+            Path("fixture-adapter-pid").write_text(str(os.getpid()))
         assert params["protocolVersion"] == 1
         assert "ARTEL_OWNER_TOKEN" not in os.environ
         result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
@@ -132,6 +149,10 @@ for line in sys.stdin:
             level_value = "high"
             if mode == "reset-model":
                 model_value = "other"
+            if mode == "deadline" and not Path("continue-setup").exists():
+                Path("setting-profile").touch()
+                while not Path("continue-setup").exists():
+                    time.sleep(0.01)
         result = {"configOptions": options()}
     elif method == "session/prompt":
         assert model_value == model and (role != "coordinator" or level_value == "high")

@@ -160,6 +160,7 @@ func serveListeners(ctx context.Context, listener net.Listener, database *store.
 }
 
 func main() {
+	acp.SupervisorEntrypoint()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := serve(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()

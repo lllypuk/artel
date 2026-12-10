@@ -187,3 +187,130 @@ func TestACPNewlyReadyRequestGetsNextSlot(t *testing.T) {
 	b.end(second)
 	b.start(r, a2)
 }
+
+func TestACPContinuousArrivalsCannotOvertakeWaitingCard(t *testing.T) {
+	b := board(t)
+	first := b.create()
+	coord := b.start(first, "coordinator")
+	b.act(first, "coordinator", "", "start", RequestInput{})
+	card := b.act(first, "coordinator", "", "add-card", RequestInput{Title: "waiting"})
+	b.end(coord)
+	second := b.create()
+	coord = b.start(second, "coordinator")
+	b.create()
+	b.act(second, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "ready for another request"})
+	b.end(coord)
+	b.start(first, card)
+}
+
+func TestACPDirectedTurnPreservesBlockedDevelopment(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	coord := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	a := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "first"})
+	dependent := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "second", DependsOn: []string{a}})
+	b.end(coord)
+	first := b.start(r, a)
+	b.act(r, a, a, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, a, "", "message", RequestInput{Recipient: dependent, Text: "which file?"})
+	b.end(first)
+	reply := b.start(r, dependent)
+	_, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: dependent, CardID: dependent, Action: "move"},
+		uuid.NewString(), RequestInput{State: "development", ExpectedVersion: 1})
+	if err == nil || !strings.Contains(err.Error(), "unfinished dependency") {
+		t.Fatal("dependency guard", err)
+	}
+	b.act(r, dependent, "", "message", RequestInput{Recipient: a, Text: "the greeting file"})
+	b.end(reply)
+	first = b.start(r, a)
+	b.act(r, a, a, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+	b.end(first)
+	coord = b.start(r, "coordinator")
+	b.act(r, "coordinator", a, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
+	b.end(coord)
+	b.start(r, dependent)
+}
+
+func TestACPPromptConsumesSetupMessagesOnly(t *testing.T) {
+	for _, duringTurn := range []bool{false, true} {
+		b := board(t)
+		r := b.create()
+		a, err := b.ClaimACP(t.Context(), b.project)
+		if a == nil || err != nil {
+			t.Fatal(a, err)
+		}
+		input := RequestInput{Recipient: "coordinator", Text: "clarification"}
+		b.act(r, "owner", "", "message", input)
+		if err = b.StartACPPrompt(t.Context(), a, "session", "profile"); err != nil {
+			t.Fatal(err)
+		}
+		if duringTurn {
+			b.act(r, "owner", "", "message", input)
+		}
+		b.act(r, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "one more question"})
+		b.end(a)
+		if duringTurn {
+			b.start(r, "coordinator")
+		} else {
+			b.idle()
+		}
+	}
+}
+
+func TestACPReviewBacklogAndRecoveredSubmissionKeepPinnedWorkspace(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	coord := b.start(r, "coordinator")
+	root := coord.Workspace
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	one := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "first"})
+	two := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "second"})
+	// Both submissions arrive before the next review prompt. The second
+	// intervention is the coordinator's last durable action before a crash.
+	b.act(r, one, one, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, one, one, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("1", 40)})
+	b.act(r, two, two, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, "coordinator", two, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("2", 40), Reason: "found verified commit after interruption"})
+	if _, err := b.db.ExecContext(t.Context(), "UPDATE projects SET root_path='/replacement' WHERE id=?", b.project); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, card := range []string{one, two} {
+		coord = b.start(r, "coordinator")
+		if coord.Workspace != root {
+			t.Fatal("review changed checkout", coord.Workspace)
+		}
+		b.act(r, "coordinator", card, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified candidate"})
+		b.end(coord)
+	}
+	// The outstanding close gets a coordinator wake too.
+	coord = b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "awaiting final integrated revision"})
+	b.end(coord)
+	next := b.create()
+	if a := b.start(next, "coordinator"); a.Workspace != "/replacement" {
+		t.Fatal("new request workspace", a.Workspace)
+	}
+}
+
+func TestACPReassignedCheckoutWaitsForItsPreviousTurn(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	turn := b.start(r, "coordinator")
+	if _, err := b.db.ExecContext(t.Context(), "UPDATE projects SET root_path='/elsewhere' WHERE id=?", b.project); err != nil {
+		t.Fatal(err)
+	}
+	second := workBoard{t, b.Store, uuid.NewString()}
+	if _, err := b.db.ExecContext(t.Context(), `INSERT INTO projects(id,root_path,archived,record)
+ SELECT ?,?,0,json_set(record,'$.id',?) FROM projects WHERE id=?`, second.project, turn.Workspace, second.project, b.project); err != nil {
+		t.Fatal(err)
+	}
+	waiting := second.create()
+	second.idle()
+	b.act(r, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "awaiting instructions"})
+	b.end(turn)
+	second.start(waiting, "coordinator")
+}

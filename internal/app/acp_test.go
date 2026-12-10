@@ -3,6 +3,7 @@ package app_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -19,6 +20,11 @@ import (
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
+
+func TestMain(m *testing.M) {
+	acp.SupervisorEntrypoint()
+	os.Exit(m.Run())
+}
 
 func acpEventually(t *testing.T, ready func() bool) {
 	t.Helper()
@@ -40,7 +46,7 @@ func TestACPWorkerInterruptedSubmissionAndUnsupportedProfile(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", ctl, "../../cmd/artelctl").CombinedOutput(); err != nil {
 		t.Fatal(err, string(out))
 	}
-	for _, mode := range []string{"interrupt-result", "substitute"} {
+	for _, mode := range []string{"interrupt-result", "substitute", "deadline"} {
 		t.Run(mode, func(t *testing.T) { exerciseWorker(t, mode, ctl) })
 	}
 }
@@ -71,6 +77,9 @@ func exerciseWorker(t *testing.T, mode, cli string) {
 	server.Start()
 	defer server.Close()
 	w := app.ACPWorkers{Config: acp.Config{Artelctl: cli, TurnTimeoutSeconds: 30, Projects: map[string]acp.Project{p.ID: {Coordinator: coord, Developer: dev}}}, Database: f.s, Paths: local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}, OwnerToken: owner, Endpoint: server.URL}
+	if mode == "deadline" {
+		w.Config.TurnTimeoutSeconds = 2
+	}
 	action := store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}
 	created, err := f.s.MutateRequest(t.Context(), action, uuid.NewString(), store.RequestInput{ProjectID: p.ID, Goal: "write a verified local fixture"})
 	if err != nil {
@@ -91,20 +100,12 @@ func exerciseWorker(t *testing.T, mode, cli string) {
 		return stop
 	}
 	stop := run()
+	if mode == "deadline" {
+		checkSetupDeadline(t, f, p, action)
+		return
+	}
 	if mode == "substitute" {
-		action.Action = "channel"
-		acpEventually(t, func() bool {
-			value, e := f.s.ReadRequest(t.Context(), action, store.RequestQuery{})
-			if e != nil {
-				t.Fatal(e)
-			}
-			page := value.(store.RequestPage)
-			return len(page.Items) == 1 && strings.Contains(string(page.Items[0]), "did not confirm configured model")
-		})
-		stop()
-		if _, e := os.Stat(filepath.Join(p.RootPath, "fixture-turns")); !os.IsNotExist(e) {
-			t.Fatal("profile substitution prompted")
-		}
+		checkUnavailableModel(t, f, p, action)
 		return
 	}
 	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(p.RootPath, "result-handed-off")); return e == nil })
@@ -140,5 +141,53 @@ func exerciseWorker(t *testing.T, mode, cli string) {
 	}
 	if len(sessions) != 2 {
 		t.Fatal("missing participant")
+	}
+}
+
+func checkSetupDeadline(t *testing.T, f *fixture, p domain.Project, action store.RequestTarget) {
+	t.Helper()
+	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(p.RootPath, "setting-profile")); return e == nil })
+	// Hold the store's single connection across the setup deadline, after
+	// the adapter has negotiated its profile and can send its last reply.
+	_, err := f.s.Apply(t.Context(), store.Mutation{Key: uuid.NewString()}, func(*store.Snapshot) (store.Result, *store.Event, error) {
+		if e := os.WriteFile(filepath.Join(p.RootPath, "continue-setup"), nil, 0o600); e != nil {
+			return store.Result{}, nil, e
+		}
+		time.Sleep(2100 * time.Millisecond)
+		return store.Result{}, nil, context.DeadlineExceeded
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	action.Action = "channel"
+	acpEventually(t, func() bool {
+		v, e := f.s.ReadRequest(t.Context(), action, store.RequestQuery{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		items := v.(store.RequestPage).Items
+		return len(items) == 1 && strings.Contains(string(items[0]), "timed out during prompt setup")
+	})
+	action.Action, action.RequestID = "create", ""
+	_, err = f.s.MutateRequest(t.Context(), action, uuid.NewString(), store.RequestInput{ProjectID: p.ID, Goal: "serve another request after the timeout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(p.RootPath, "fixture-turns")); return e == nil })
+}
+
+func checkUnavailableModel(t *testing.T, f *fixture, p domain.Project, action store.RequestTarget) {
+	t.Helper()
+	action.Action = "channel"
+	acpEventually(t, func() bool {
+		value, e := f.s.ReadRequest(t.Context(), action, store.RequestQuery{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		page := value.(store.RequestPage)
+		return len(page.Items) == 1 && strings.Contains(string(page.Items[0]), "did not confirm configured model")
+	})
+	if _, e := os.Stat(filepath.Join(p.RootPath, "fixture-turns")); !os.IsNotExist(e) {
+		t.Fatal("profile substitution prompted")
 	}
 }

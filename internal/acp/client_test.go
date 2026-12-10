@@ -2,13 +2,21 @@ package acp
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestMain(m *testing.M) {
+	SupervisorEntrypoint()
+	os.Exit(m.Run())
+}
 
 func fixtureTurn(t *testing.T, mode, participant string) Turn {
 	t.Helper()
@@ -91,7 +99,15 @@ func TestUnresponsiveProcessStopsOnCancellation(t *testing.T) {
 		if err == nil {
 			t.Fatal("unexpected completion")
 		}
-	case <-time.After(2 * time.Second):
+		pidBytes, err := os.ReadFile(filepath.Join(turn.Workspace, "fixture-adapter-pid")) // #nosec G304 -- Fixture's private directory.
+		if err != nil {
+			t.Fatal(err)
+		}
+		pid, err := strconv.Atoi(string(pidBytes))
+		if err != nil || pid <= 0 || !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			t.Fatal("adapter still exists", pid, err)
+		}
+	case <-time.After(3 * time.Second):
 		t.Fatal("process not reaped")
 	}
 }
