@@ -32,20 +32,13 @@ INSERT OR IGNORE INTO acp_request_queue(request_id,project_id,workspace,last_tur
 -- V8 counted messages and work together. Keep outstanding wakes, including
 -- pending developer work that a directed turn may service before its dependencies.
 UPDATE acp_assignments SET directed=directed>consumed;
--- A v8 coordinator could finish one review and consume the wakes for the
--- others in the same prompt. Restore a single wake for outstanding review.
-UPDATE acp_assignments AS a SET wake=consumed+1
- WHERE participant='coordinator' AND phase='idle' AND wake=consumed
- AND EXISTS (SELECT 1 FROM work_requests r JOIN projects p ON p.id=r.project_id
-             WHERE r.id=a.request_id AND p.archived=0 AND json_extract(r.record,'$.state')='in_progress')
- AND NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=a.request_id AND json_extract(d.record,'$.choice')='')
- AND NOT EXISTS (SELECT 1 FROM acp_assignments b WHERE b.request_id=a.request_id AND b.phase='blocked')
- AND EXISTS (SELECT 1 FROM request_cards c WHERE c.request_id=a.request_id AND json_extract(c.record,'$.state')='done')
- AND EXISTS (SELECT 1 FROM request_cards c WHERE c.request_id=a.request_id AND json_extract(c.record,'$.state')='review'
-             AND NOT EXISTS (SELECT 1 FROM acp_assignments d WHERE d.request_id=c.request_id AND d.participant=c.id
-                             AND (d.directed=1 OR d.phase IN ('setup','running'))));
 PRAGMA user_version=9;`); err != nil {
 			return err
+		}
+		if version == 8 {
+			if err := reconcileV8Reviews(ctx, tx); err != nil {
+				return err
+			}
 		}
 	}
 	return requireSchemaQueries(ctx, tx, []string{
