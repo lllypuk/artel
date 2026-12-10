@@ -41,7 +41,10 @@ var currentReviewsSchema string
 //go:embed requests_schema.sql
 var requestsSchema string
 
-const schemaVersion = 7
+//go:embed acp_schema.sql
+var acpSchema string
+
+const schemaVersion = 8
 
 type Store struct {
 	db              *sql.DB
@@ -266,6 +269,9 @@ func migrateDeliverySchemas(ctx context.Context, tx *sql.Tx, version int) error 
 
 func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error {
 	if err := migrateRequests(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateACP(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{

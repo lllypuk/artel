@@ -1,0 +1,188 @@
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+type ACPWorkers struct {
+	Config               acp.Config
+	Database             *store.Store
+	Paths                local.Paths
+	OwnerToken, Endpoint string
+}
+
+func (w *ACPWorkers) Run(ctx context.Context) error {
+	instance, err := w.Database.RequestInstance(ctx)
+	if err != nil {
+		return err
+	}
+	grants := w.grantDirectory(instance)
+	if err = prepareGrantDirectory(grants); err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(grants) }()
+	if err = w.Database.RecoverACP(ctx); err != nil {
+		return err
+	}
+	workers, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	failed := make(chan error, len(w.Config.Projects))
+	for id, p := range w.Config.Projects {
+		wg.Go(func() {
+			if e := w.project(workers, instance, id, p); e != nil && workers.Err() == nil {
+				failed <- e
+				cancel()
+			}
+		})
+	}
+	wg.Wait()
+	select {
+	case e := <-failed:
+		return e
+	default:
+		return nil
+	}
+}
+
+func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project) error {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		a, err := w.Database.ClaimACP(ctx, id)
+		if err != nil {
+			return err
+		}
+		if a == nil {
+			select {
+			case <-ctx.Done():
+			case <-ticker.C:
+			}
+			continue
+		}
+		profile := p.Developer
+		if a.Participant == domain.Coordinator {
+			profile = p.Coordinator
+		}
+		turnCtx, cancel := context.WithTimeout(ctx, time.Duration(w.Config.TurnTimeoutSeconds)*time.Second)
+		reason, err := w.turn(turnCtx, instance, a, profile)
+		cancel()
+		// On daemon shutdown leave the exact durable phase for startup reconciliation.
+		if ctx.Err() != nil {
+			return nil
+		}
+		if errors.Is(err, store.ErrACPNoLongerReady) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err = w.Database.FinishACP(ctx, a, reason); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func within(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func (w *ACPWorkers) safeRoots(workspace, home string) bool {
+	for _, root := range []string{workspace, home} {
+		resolved, err := filepath.EvalSymlinks(root)
+		if err != nil || resolved != root || within(root, w.Paths.DataDir) || within(w.Paths.DataDir, root) || within(root, w.Paths.TokenFile) {
+			return false
+		}
+	}
+	return true
+}
+
+// Keep grants outside the project, profile home and database. Scope the
+// runtime directory to the exclusively locked store, even for a copied DB.
+func (w *ACPWorkers) grantDirectory(instance string) string {
+	key := sha256.Sum256([]byte(w.Paths.DataDir + "\x00" + instance))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("artel-acp-%x", key[:16]))
+}
+
+func prepareGrantDirectory(dir string) error {
+	if err := local.ValidatePrivateFileDestination(filepath.Join(dir, "grant")); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		// Endpoints and assignment files from a previous daemon are stale.
+		if strings.HasSuffix(entry.Name(), ".grant") || strings.HasPrefix(entry.Name(), ".artel-") {
+			if err = root.Remove(entry.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile) (string, error) {
+	if !w.safeRoots(a.Workspace, p.Home) {
+		return "workspace or profile home unavailable, changed, or overlaps private daemon state", nil
+	}
+	info, err := os.Stat(w.Config.Artelctl)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		return "configured artelctl executable unavailable", nil
+	}
+	file := filepath.Join(w.grantDirectory(instance), a.Claim+".grant")
+	defer func() { _ = os.Remove(file) }()
+	grant, err := json.Marshal(NewRequestCredential(w.OwnerToken, instance, a.RequestID, a.Participant))
+	if err != nil || local.WritePrivateFile(file, grant, false) != nil {
+		return "could not publish assignment credential", nil
+	}
+	key := p.Key(a.Workspace)
+	session := ""
+	if key == a.ProfileKey {
+		session = a.Session
+	}
+	var persistErr error
+	turn := acp.Turn{Profile: p, Workspace: a.Workspace, Endpoint: w.Endpoint, Artelctl: w.Config.Artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: session, Prompt: assignmentPrompt(a, w.Config.Artelctl, w.Endpoint, file),
+		BeforePrompt: func(s string) error { persistErr = w.Database.StartACPPrompt(ctx, a, s, key); return persistErr }}
+	if err = acp.Run(ctx, turn); err != nil {
+		if persistErr != nil {
+			return "", persistErr
+		}
+		return err.Error(), nil
+	}
+	return "", nil
+}
+
+func shellLiteral(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+
+func assignmentPrompt(a *store.ACPAssignment, cli, endpoint, grant string) string {
+	common := fmt.Sprintf(`You are Artel's assigned %s for request %s. Work only in this project's local workspace. The delivery boundary is a locally verified git revision. Do not push, publish, open remote PRs, deploy or perform network delivery. Inspect recorded state and local git before acting, especially after interruption. Never repeat an external action with unknown outcome.
+Use shell tools to run %s requests COMMAND --endpoint %s --agent-file %s [flags]. This private assignment file determines the request. Never read or print its contents. Start by reading show, cards, channel and decisions. Follow next_after with --after on paginated lists. Read COMMAND --help for exact options. Record all decisions, addressed questions, answers and results with these commands, not in ACP chat. A message uses --recipient ADDRESS --text TEXT. After a handoff or a question, end this turn and release the slot.
+`, a.Participant, a.RequestID, shellLiteral(cli), shellLiteral(endpoint), shellLiteral(grant))
+	if a.Participant == domain.Coordinator {
+		return common + `You are the coordinator. Start a todo request with start. For public behavior choices ask the owner with ask, options, scope and recommendation, then wait. Plan via add-card --title TITLE [--depends-on UUID] in your chosen priority order. The card ID is its developer address. Reply to their questions via message. Review the submitted local revision and run the original scenario. For a correction send the developer the review findings and ask them to move their card back to development. Use a coordinator move only for an evidence-based intervention and record --reason. For verified completion move to done with the reason, then close with the exact --revision, --verification and every --card-version ID@VERSION for integrated work.`
+	}
+	return common + "You are the responsible developer. Your card ID is " + a.Participant + `. Inspect card --card CARD_ID and its transitions. Move planned work to development using --card, --state and --expected-version. In this pilot ask your coordinator one relevant clarification using message --recipient coordinator and end the turn. On the addressed reply implement or revise the local change, test it and record a local commit. Submit via move to review with --revision (the full commit SHA) and the current --expected-version. On an addressed review return move your card back to development, implement the requested corrections, and submit its new revision. For questions about completed work, reply without redoing it.`
+}

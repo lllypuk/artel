@@ -991,7 +991,7 @@ components:
       properties:
         id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
-        author: {type: string, description: 'owner, coordinator or an assigned card UUID'}
+        author: {type: string, description: 'owner, coordinator, an assigned card UUID, or arteld for assignment recovery notices'}
         recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
         text: {type: string}
         created_at: {type: string, format: date-time}

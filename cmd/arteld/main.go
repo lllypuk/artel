@@ -15,7 +15,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/observerapi"
 	"github.com/lllypuk/artel/internal/store"
@@ -27,10 +29,20 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 	data := flags.String("data-dir", "", "private data directory")
 	tokenPath := flags.String("token-file", "", "private owner credential file")
 	address := flags.String("listen", "127.0.0.1:7331", "numeric loopback address")
+	acpPath := flags.String("acp-config", "", "opt-in private project ACP profiles")
 	observerPath := flags.String("observer-socket", "", "opt-in private observer Unix socket")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		_, _ = fmt.Fprintln(errOut, "arteld: invalid arguments")
 		return 2
+	}
+	var config acp.Config
+	if *acpPath != "" {
+		var err error
+		config, err = acp.ReadConfig(*acpPath)
+		if err != nil {
+			_, _ = fmt.Fprintln(errOut, "arteld:", err)
+			return 1
+		}
 	}
 	if err := local.ListenAddress(*address); err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", err)
@@ -63,14 +75,30 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot bind local API")
 		return 1
 	}
-	if err = serveListeners(ctx, listener, database, token, *observerPath, out); err != nil {
+	workerCtx, cancel := context.WithCancel(ctx)
+	var done chan error
+	startWorkers := func() {
+		if *acpPath == "" {
+			return
+		}
+		done = make(chan error, 1)
+		workers := app.ACPWorkers{Config: config, Database: database, Paths: paths, OwnerToken: token, Endpoint: "http://" + listener.Addr().String()}
+		go func() { e := workers.Run(workerCtx); done <- e; cancel() }()
+	}
+	err = serveListeners(workerCtx, listener, database, token, *observerPath, out, startWorkers)
+	cancel()
+	if done != nil && <-done != nil {
+		_, _ = fmt.Fprintln(errOut, "arteld: ACP assignment storage unavailable")
+		return 1
+	}
+	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: local API or observer socket unavailable")
 		return 1
 	}
 	return 0
 }
 
-func serveListeners(ctx context.Context, listener net.Listener, database *store.Store, token, observerPath string, out io.Writer) error {
+func serveListeners(ctx context.Context, listener net.Listener, database *store.Store, token, observerPath string, out io.Writer, startWorkers func()) error {
 	var err error
 	var observerServer *http.Server
 	var observerListener *local.ObserverSocket
@@ -114,6 +142,7 @@ func serveListeners(ctx context.Context, listener net.Listener, database *store.
 		}
 	}()
 	_, _ = fmt.Fprintln(out, "arteld: listening", listener.Addr().String())
+	startWorkers()
 	err = server.Serve(listener)
 	close(done)
 	<-stopped

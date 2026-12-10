@@ -177,6 +177,9 @@ func (s *Store) MutateRequest(ctx context.Context, target RequestTarget, key str
 	if err != nil {
 		return Result{}, err
 	}
+	if err := t.schedule(value); err != nil {
+		return Result{}, err
+	}
 	result.Status = 200
 	result.Body, err = json.Marshal(value)
 	if err != nil {
