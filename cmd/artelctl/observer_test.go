@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
@@ -113,7 +113,7 @@ func TestObserverCLIPruneDoesNotDowngrade(t *testing.T) {
 	if _, err := local.InitToken(tokenPath); err != nil {
 		t.Fatal(err)
 	}
-	id, runtime := uuid.NewString(), uuid.NewString()
+	id, runtime := uuid.NewV4().String(), uuid.NewV4().String()
 	var requests, exact, legacyAccepted atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -166,7 +166,7 @@ func TestObserverCLIPruneDiagnosticsAndLegacyList(t *testing.T) {
 	if _, err := local.InitToken(tokenPath); err != nil {
 		t.Fatal(err)
 	}
-	id, runtime := uuid.NewString(), uuid.NewString()
+	id, runtime := uuid.NewV4().String(), uuid.NewV4().String()
 	for _, reply := range []struct{ code, diagnostic string }{
 		{"version_conflict", "refresh the observer list and confirm the runtime IDs again"},
 		{"idempotency_conflict", "API operation rejected"},
@@ -228,7 +228,7 @@ func TestObserverCLIControls(t *testing.T) {
 	call(0, "observer", "unbind", "--id", c.ObserverID, "--expected-version", "1")
 	var ids []string
 	for range 2 {
-		r := store.ObserverRegistration{RuntimeID: uuid.NewString(), PiSessionID: uuid.NewString(), Reason: "startup", PiVersion: "1", BridgeVersion: "1", Cwd: "/fixture"}
+		r := store.ObserverRegistration{RuntimeID: uuid.NewV4().String(), PiSessionID: uuid.NewV4().String(), Reason: "startup", PiVersion: "1", BridgeVersion: "1", Cwd: "/fixture"}
 		if _, err := s.RegisterObserver(t.Context(), c.Payload.Verifier, r); err != nil {
 			t.Fatal(err)
 		}

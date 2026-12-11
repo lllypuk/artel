@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -38,9 +38,9 @@ type deliveryEnv struct {
 // environments can coexist in one database.
 func seedAt(t *testing.T, s *Store, root string) (domain.Project, domain.Task) {
 	t.Helper()
-	p := domain.Project{ID: uuid.NewString(), RootPath: root, Name: "test", Version: 1, QueueVersion: 1}
-	task := domain.Task{ID: uuid.NewString(), ProjectID: p.ID, Title: "test", State: domain.Backlog, Version: 1}
-	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewString()}, func(snap *Snapshot) (Result, *Event, error) {
+	p := domain.Project{ID: uuid.NewV4().String(), RootPath: root, Name: "test", Version: 1, QueueVersion: 1}
+	task := domain.Task{ID: uuid.NewV4().String(), ProjectID: p.ID, Title: "test", State: domain.Backlog, Version: 1}
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
 		snap.Projects = append(snap.Projects, p)
 		snap.Tasks = append(snap.Tasks, task)
 		snap.Queues[p.ID] = []string{}
@@ -56,7 +56,7 @@ func seedAt(t *testing.T, s *Store, root string) (domain.Project, domain.Task) {
 // enables one pending delivery slot. The binding stays pending until attach.
 func mustDeliveryEnv(t *testing.T, s *Store) deliveryEnv {
 	t.Helper()
-	p, task := seedAt(t, s, "/delivery/"+uuid.NewString())
+	p, task := seedAt(t, s, "/delivery/"+uuid.NewV4().String())
 	id, verifier, owner := mustObserver(t, s)
 	r := mustRegister(t, s, verifier)
 	owner = mustOwner(t, s, id, "bind", owner.Version, r.RuntimeID, p.ID)
@@ -64,10 +64,10 @@ func mustDeliveryEnv(t *testing.T, s *Store) deliveryEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deliveryVerifier := observerHash(uuid.NewString())
+	deliveryVerifier := observerHash(uuid.NewV4().String())
 	b, err := s.MutateDeliveryBinding(t.Context(), DeliveryOwnerMutation{
-		ObserverID: id, Key: uuid.NewString(), Action: "enable",
-		ExpectedVer: owner.Version, BindingID: uuid.NewString(), JournalID: uuid.NewString(),
+		ObserverID: id, Key: uuid.NewV4().String(), Action: "enable",
+		ExpectedVer: owner.Version, BindingID: uuid.NewV4().String(), JournalID: uuid.NewV4().String(),
 		Verifier: deliveryVerifier, RuntimeID: r.RuntimeID,
 		ProjectID: p.ID, PiSessionID: r.PiSessionID, InstanceID: snap.InstanceID,
 	})
@@ -88,9 +88,9 @@ func mustDeliveryEnv(t *testing.T, s *Store) deliveryEnv {
 func (e deliveryEnv) freshEnable(t *testing.T, s *Store) DeliveryOwnerMutation {
 	t.Helper()
 	return DeliveryOwnerMutation{
-		ObserverID: e.observer, Key: uuid.NewString(), Action: "enable",
-		ExpectedVer: observerView(t, s).Version, BindingID: uuid.NewString(), JournalID: uuid.NewString(),
-		Verifier: observerHash(uuid.NewString()), RuntimeID: e.runtime.RuntimeID, ProjectID: e.project.ID,
+		ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "enable",
+		ExpectedVer: observerView(t, s).Version, BindingID: uuid.NewV4().String(), JournalID: uuid.NewV4().String(),
+		Verifier: observerHash(uuid.NewV4().String()), RuntimeID: e.runtime.RuntimeID, ProjectID: e.project.ID,
 		PiSessionID: e.runtime.PiSessionID, InstanceID: e.instance,
 	}
 }
@@ -112,7 +112,7 @@ func (e deliveryEnv) append(t *testing.T, s *Store, key, text string) (DeliveryM
 
 func (e deliveryEnv) mustAppend(t *testing.T, s *Store, text string) DeliveryMessage {
 	t.Helper()
-	m, err := e.append(t, s, uuid.NewString(), text)
+	m, err := e.append(t, s, uuid.NewV4().String(), text)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func (e deliveryEnv) mustVerify(t *testing.T, s *Store, writerID string, a Deliv
 func (e deliveryEnv) revoke(t *testing.T, s *Store) {
 	t.Helper()
 	_, err := s.MutateDeliveryBinding(t.Context(), DeliveryOwnerMutation{
-		ObserverID: e.observer, Key: uuid.NewString(), Action: "revoke",
+		ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "revoke",
 		ExpectedVer: observerView(t, s).Version, BindingID: e.binding.ID,
 	})
 	if err != nil {
@@ -191,7 +191,7 @@ func (e deliveryEnv) mustReceipt(t *testing.T, s *Store, key string, body delive
 // which is the same path that blocks commissions in persist().
 func transitionTask(t *testing.T, s *Store, taskID, projectID string, state domain.State) {
 	t.Helper()
-	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewString()}, func(snap *Snapshot) (Result, *Event, error) {
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
 		for i := range snap.Tasks {
 			if snap.Tasks[i].ID == taskID {
 				snap.Tasks[i].State = state
@@ -208,7 +208,7 @@ func transitionTask(t *testing.T, s *Store, taskID, projectID string, state doma
 // archiveProject flips the archived flag through the same mutation path.
 func archiveProject(t *testing.T, s *Store, projectID string, archived bool) {
 	t.Helper()
-	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewString()}, func(snap *Snapshot) (Result, *Event, error) {
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
 		for i := range snap.Projects {
 			if snap.Projects[i].ID == projectID {
 				snap.Projects[i].Archived = archived
@@ -306,7 +306,7 @@ func populatedV2(t *testing.T, path string) (Snapshot, []Event, []byte, []byte, 
 	if _, err := db.ExecContext(t.Context(), observerSchema); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(t.Context(), "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewString()); err != nil {
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewV4().String()); err != nil {
 		t.Fatal(err)
 	}
 	old := &Store{db: db, observerClock: time.Now, observerSeen: make(map[string]time.Time)}
@@ -516,17 +516,17 @@ func TestDeliveryPendingRefusesAppendWithoutRecord(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
 	// Pending refuses the owner POST and even metadata reads of the queue.
-	if _, err := env.append(t, s, uuid.NewString(), "while pending"); !observerIs(err, "not_ready") {
+	if _, err := env.append(t, s, uuid.NewV4().String(), "while pending"); !observerIs(err, "not_ready") {
 		t.Fatalf("pending append: %v", err)
 	}
-	if _, _, err := s.DeliveryNext(t.Context(), env.binding.ID, "", uuid.NewString()); !observerIs(err, "not_ready") {
+	if _, _, err := s.DeliveryNext(t.Context(), env.binding.ID, "", uuid.NewV4().String()); !observerIs(err, "not_ready") {
 		t.Fatalf("pending next: %v", err)
 	}
 	if countRows(t, s, "delivery_messages") != 0 || deliveryReceiptCount(t, s, "binding:"+env.binding.ID) != 0 {
 		t.Fatal("pending append left a record")
 	}
 	// Activation happens on attach (Task 1 semantics), not on enable.
-	env.mustAttachReady(t, s, uuid.NewString(), "")
+	env.mustAttachReady(t, s, uuid.NewV4().String(), "")
 	b, err := s.DeliveryBindingStatus(t.Context(), env.observer, env.binding.ID)
 	if err != nil || b.Status != "active" || b.WriterID != "" {
 		t.Fatalf("activation: %+v %v", b, err)
@@ -536,7 +536,7 @@ func TestDeliveryPendingRefusesAppendWithoutRecord(t *testing.T) {
 func TestDeliveryFullFlowStaysOutOfDomainHistory(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	snapBefore, err := s.Snapshot(t.Context())
 	if err != nil {
@@ -578,7 +578,7 @@ func TestDeliveryReopenResetsReadinessAndPreservesState(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	first := env.mustAppend(t, s, "first commission")
 	attempt := env.mustSpend(t, s, writer, first)
@@ -608,7 +608,7 @@ func TestDeliveryReopenResetsReadinessAndPreservesState(t *testing.T) {
 	if ctx["status"] != "active" || ctx["writer_id"] != writer {
 		t.Fatalf("ownership after reopen: %+v", ctx)
 	}
-	if _, err := env.append(t, s, uuid.NewString(), "before ready"); !observerIs(err, "not_ready") {
+	if _, err := env.append(t, s, uuid.NewV4().String(), "before ready"); !observerIs(err, "not_ready") {
 		t.Fatalf("append before ready after reopen: %v", err)
 	}
 	if err := s.DeliveryReady(t.Context(), env.binding.ID, "", writer); err != nil {
@@ -654,11 +654,11 @@ func walkDeliveryPages(t *testing.T, s *Store, taskID string, limit int) []Deliv
 func TestDeliveryPaginationHasNoSkipsOrDuplicates(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	env.mustAttachReady(t, s, uuid.NewString(), "")
+	env.mustAttachReady(t, s, uuid.NewV4().String(), "")
 	const total = 120
 	texts := make([]string, total)
 	for i := range texts {
-		texts[i] = "commission-" + uuid.NewString()
+		texts[i] = "commission-" + uuid.NewV4().String()
 		env.mustAppend(t, s, texts[i])
 	}
 	ordered := walkDeliveryPages(t, s, env.task.ID, 50)
@@ -704,7 +704,7 @@ func TestDeliveryPaginationHasNoSkipsOrDuplicates(t *testing.T) {
 func TestDeliveryConcurrentSpendAdmitsExactlyOneWinner(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	m := env.mustAppend(t, s, "one commission")
 	second, err := Open(t.Context(), s.dbPathForTest(t))
@@ -767,7 +767,7 @@ func TestDeliveryConcurrentSpendAdmitsExactlyOneWinner(t *testing.T) {
 func TestDeliveryReceiptRepublishNeverGrantsASecondRight(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	m := env.mustAppend(t, s, "commission")
 	attempt := env.mustSpend(t, s, writer, m)
@@ -790,7 +790,7 @@ func TestDeliveryReceiptRepublishNeverGrantsASecondRight(t *testing.T) {
 	}
 	// A new writer on the unchanged assignment may republish the stored
 	// receipt with the original key, but never acquires the spent right.
-	writer2 := uuid.NewString()
+	writer2 := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer2, writer)
 	republished, err := s.DeliveryReceipt(t.Context(), env.binding.ID, "", "", key, env.receiptFor(attempt))
 	if err != nil || republished.ID != m.ID || republished.Status != "observed" {
@@ -808,9 +808,9 @@ func TestDeliveryReceiptRepublishNeverGrantsASecondRight(t *testing.T) {
 func TestDeliveryReplaySemantics(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
-	key, text := uuid.NewString(), "original body"
+	key, text := uuid.NewV4().String(), "original body"
 	first, err := env.append(t, s, key, text)
 	if err != nil {
 		t.Fatal(err)
@@ -834,8 +834,8 @@ func TestDeliveryReplaySemantics(t *testing.T) {
 	otherReg := mustRegister(t, s, otherVerifier)
 	mustOwner(t, s, otherID, "bind", otherOwner.Version, otherReg.RuntimeID, env.project.ID)
 	enable := DeliveryOwnerMutation{
-		ObserverID: otherID, Key: uuid.NewString(), Action: "enable", ExpectedVer: observerVersion(t, s, otherID),
-		BindingID: uuid.NewString(), JournalID: uuid.NewString(), Verifier: observerHash(uuid.NewString()),
+		ObserverID: otherID, Key: uuid.NewV4().String(), Action: "enable", ExpectedVer: observerVersion(t, s, otherID),
+		BindingID: uuid.NewV4().String(), JournalID: uuid.NewV4().String(), Verifier: observerHash(uuid.NewV4().String()),
 		RuntimeID: otherReg.RuntimeID, ProjectID: env.project.ID, PiSessionID: otherReg.PiSessionID, InstanceID: env.instance,
 	}
 	b2, err := s.MutateDeliveryBinding(t.Context(), enable)
@@ -846,7 +846,7 @@ func TestDeliveryReplaySemantics(t *testing.T) {
 	if err != nil || replayedBinding != b2 {
 		t.Fatalf("matched enable replay: %+v %v", replayedBinding, err)
 	}
-	enable.BindingID = uuid.NewString()
+	enable.BindingID = uuid.NewV4().String()
 	if _, err := s.MutateDeliveryBinding(t.Context(), enable); !observerIs(err, "idempotency_conflict") {
 		t.Fatalf("incompatible enable replay: %v", err)
 	}
@@ -866,25 +866,25 @@ func TestDeliveryReplaySemantics(t *testing.T) {
 func TestDeliveryForeignScopeRefusedWithoutRecord(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	env.mustAttachReady(t, s, uuid.NewString(), "")
-	_, task2 := seedAt(t, s, "/delivery/other"+uuid.NewString())
+	env.mustAttachReady(t, s, uuid.NewV4().String(), "")
+	_, task2 := seedAt(t, s, "/delivery/other"+uuid.NewV4().String())
 	// A task from another project is refused even with an active ready binding.
 	_, err := s.AppendDeliveryMessage(t.Context(), task2.ID, DeliveryAppend{
-		Key: uuid.NewString(), Text: "cross-project", BindingID: env.binding.ID, InstanceID: env.instance,
+		Key: uuid.NewV4().String(), Text: "cross-project", BindingID: env.binding.ID, InstanceID: env.instance,
 	})
 	if !observerIs(err, "assignment_mismatch") {
 		t.Fatalf("cross-project append: %v", err)
 	}
 	// A stale database instance id is refused before replay or any record.
 	_, err = s.AppendDeliveryMessage(t.Context(), env.task.ID, DeliveryAppend{
-		Key: uuid.NewString(), Text: "wrong instance", BindingID: env.binding.ID, InstanceID: uuid.NewString(),
+		Key: uuid.NewV4().String(), Text: "wrong instance", BindingID: env.binding.ID, InstanceID: uuid.NewV4().String(),
 	})
 	if !observerIs(err, "instance_mismatch") {
 		t.Fatalf("instance check: %v", err)
 	}
 	// An unknown task is a plain miss.
-	_, err = s.AppendDeliveryMessage(t.Context(), uuid.NewString(), DeliveryAppend{
-		Key: uuid.NewString(), Text: "nowhere", BindingID: env.binding.ID, InstanceID: env.instance,
+	_, err = s.AppendDeliveryMessage(t.Context(), uuid.NewV4().String(), DeliveryAppend{
+		Key: uuid.NewV4().String(), Text: "nowhere", BindingID: env.binding.ID, InstanceID: env.instance,
 	})
 	if !observerIs(err, "not_found") {
 		t.Fatalf("unknown task: %v", err)
@@ -897,9 +897,9 @@ func TestDeliveryForeignScopeRefusedWithoutRecord(t *testing.T) {
 func TestDeliveryInvalidTextRefusedWithoutRecord(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	env.mustAttachReady(t, s, uuid.NewString(), "")
+	env.mustAttachReady(t, s, uuid.NewV4().String(), "")
 	for _, text := range []string{"", "with\x00nul", string([]byte{0xff, 0xfe})} {
-		if _, err := env.append(t, s, uuid.NewString(), text); !observerIs(err, "invalid_request") {
+		if _, err := env.append(t, s, uuid.NewV4().String(), text); !observerIs(err, "invalid_request") {
 			t.Fatalf("text %q: %v", text, err)
 		}
 	}
@@ -907,12 +907,12 @@ func TestDeliveryInvalidTextRefusedWithoutRecord(t *testing.T) {
 	for i := range long {
 		long[i] = 'x'
 	}
-	if _, err := env.append(t, s, uuid.NewString(), string(long)); !observerIs(err, "invalid_request") {
+	if _, err := env.append(t, s, uuid.NewV4().String(), string(long)); !observerIs(err, "invalid_request") {
 		t.Fatalf("oversize text: %v", err)
 	}
 	// Boundary text with control bytes (except NUL) round-trips.
 	control := "line1\r\nline2\t\x01ok"
-	m, err := env.append(t, s, uuid.NewString(), control)
+	m, err := env.append(t, s, uuid.NewV4().String(), control)
 	if err != nil || m.Text != control {
 		t.Fatalf("boundary text refused or altered: %+v %v", m, err)
 	}
@@ -924,9 +924,9 @@ func TestDeliveryInvalidTextRefusedWithoutRecord(t *testing.T) {
 func TestDeliveryCloseBlocksPermanently(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
-	closedKey, closedText := uuid.NewString(), "to be closed"
+	closedKey, closedText := uuid.NewV4().String(), "to be closed"
 	first, err := env.append(t, s, closedKey, closedText)
 	if err != nil {
 		t.Fatal(err)
@@ -953,7 +953,7 @@ func TestDeliveryCloseBlocksPermanently(t *testing.T) {
 	if _, err := s.DeliveryVerify(t.Context(), env.binding.ID, "", writer, attempt.AttemptID); !observerIs(err, "closed") {
 		t.Fatalf("verify after close: %v", err)
 	}
-	if _, err := env.append(t, s, uuid.NewString(), "after close"); !observerIs(err, "closed") {
+	if _, err := env.append(t, s, uuid.NewV4().String(), "after close"); !observerIs(err, "closed") {
 		t.Fatalf("append after close: %v", err)
 	}
 	// A matched replay is still served for the commission committed before close.
@@ -977,7 +977,7 @@ func TestDeliveryCloseBlocksPermanently(t *testing.T) {
 func TestDeliveryArchiveBlocksPermanently(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	first := env.mustAppend(t, s, "before archive")
 	archiveProject(t, s, env.project.ID, true)
@@ -988,7 +988,7 @@ func TestDeliveryArchiveBlocksPermanently(t *testing.T) {
 	if len(page) != 1 || !page[0].Blocked || page[0].ID != first.ID {
 		t.Fatalf("archive did not block: %+v", page)
 	}
-	if _, err := env.append(t, s, uuid.NewString(), "while archived"); !observerIs(err, "closed") {
+	if _, err := env.append(t, s, uuid.NewV4().String(), "while archived"); !observerIs(err, "closed") {
 		t.Fatalf("append while archived: %v", err)
 	}
 	if _, err := s.DeliverySpend(t.Context(), env.binding.ID, "", writer, first.ID); !observerIs(err, "closed") {
@@ -1006,7 +1006,7 @@ func TestDeliveryArchiveBlocksPermanently(t *testing.T) {
 func TestDeliveryAssignmentChangeInvalidatesBinding(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	m := env.mustAppend(t, s, "commission")
 	// Rebind to a new runtime: the observer generation moves on.
@@ -1021,7 +1021,7 @@ func TestDeliveryAssignmentChangeInvalidatesBinding(t *testing.T) {
 	if _, err := s.DeliverySpend(t.Context(), env.binding.ID, "", writer, m.ID); !observerIs(err, "revoked") {
 		t.Fatalf("spend after rebind: %v", err)
 	}
-	if _, err := env.append(t, s, uuid.NewString(), "stale assignment"); !observerIs(err, "not_ready") {
+	if _, err := env.append(t, s, uuid.NewV4().String(), "stale assignment"); !observerIs(err, "not_ready") {
 		t.Fatalf("append after rebind: %v", err)
 	}
 	if countRows(t, s, "delivery_messages") != 1 || countRows(t, s, "delivery_attempts") != 0 {
@@ -1041,7 +1041,7 @@ func TestDeliveryRevokeBeforeAndAfterVerify(t *testing.T) {
 	s := openTest(t)
 	// Revoke between spend and verify: confirmation is refused, attempt stays spent.
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	m := env.mustAppend(t, s, "before revoke")
 	attempt := env.mustSpend(t, s, writer, m)
@@ -1063,7 +1063,7 @@ func TestDeliveryRevokeBeforeAndAfterVerify(t *testing.T) {
 	}
 	// Revoke after verify: no new confirmation, no right ever reappears.
 	env2 := mustDeliveryEnv(t, s)
-	writer2 := uuid.NewString()
+	writer2 := uuid.NewV4().String()
 	env2.mustAttachReady(t, s, writer2, "")
 	m2 := env2.mustAppend(t, s, "verified first")
 	attempt2 := env2.mustSpend(t, s, writer2, m2)
@@ -1083,13 +1083,13 @@ func TestDeliveryRevokeBeforeAndAfterVerify(t *testing.T) {
 func TestDeliveryReceiptAfterRevokeRejectedWithUnknownPreserved(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	m := env.mustAppend(t, s, "commission")
 	attempt := env.mustSpend(t, s, writer, m)
 	env.revoke(t, s)
 	// A first-time receipt with correct details is still refused after revoke.
-	if _, err := s.DeliveryReceipt(t.Context(), env.binding.ID, "", "", uuid.NewString(), env.receiptFor(attempt)); !observerIs(err, "revoked") {
+	if _, err := s.DeliveryReceipt(t.Context(), env.binding.ID, "", "", uuid.NewV4().String(), env.receiptFor(attempt)); !observerIs(err, "revoked") {
 		t.Fatalf("receipt after revoke: %v", err)
 	}
 	if deliveryReceiptCount(t, s, env.binding.ID) != 0 {
@@ -1110,7 +1110,7 @@ func TestDeliveryReceiptAfterRevokeRejectedWithUnknownPreserved(t *testing.T) {
 func TestDeliveryWrongReceiptDetailsRefused(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	m := env.mustAppend(t, s, "commission")
 	attempt := env.mustSpend(t, s, writer, m)
@@ -1118,17 +1118,17 @@ func TestDeliveryWrongReceiptDetailsRefused(t *testing.T) {
 	cases := map[string]func(*deliveryReceiptBodyT){
 		"type":         func(b *deliveryReceiptBodyT) { b.Type = "after_agent_start" },
 		"message_type": func(b *deliveryReceiptBodyT) { b.MessageType = "text" },
-		"session":      func(b *deliveryReceiptBodyT) { b.PiSessionID = uuid.NewString() },
+		"session":      func(b *deliveryReceiptBodyT) { b.PiSessionID = uuid.NewV4().String() },
 		"no_details":   func(b *deliveryReceiptBodyT) { b.Details = nil },
-		"message_id":   func(b *deliveryReceiptBodyT) { b.Details["message_id"] = uuid.NewString() },
-		"attempt_id":   func(b *deliveryReceiptBodyT) { b.Details["attempt_id"] = uuid.NewString() },
+		"message_id":   func(b *deliveryReceiptBodyT) { b.Details["message_id"] = uuid.NewV4().String() },
+		"attempt_id":   func(b *deliveryReceiptBodyT) { b.Details["attempt_id"] = uuid.NewV4().String() },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			body := valid
 			body.Details = map[string]any{"message_id": valid.MessageID, "attempt_id": valid.AttemptID}
 			mutate(&body)
-			if _, err := s.DeliveryReceipt(t.Context(), env.binding.ID, "", "", uuid.NewString(), body); !observerIs(err, "invalid_request") {
+			if _, err := s.DeliveryReceipt(t.Context(), env.binding.ID, "", "", uuid.NewV4().String(), body); !observerIs(err, "invalid_request") {
 				t.Fatalf("receipt: %v", err)
 			}
 		})
@@ -1154,7 +1154,7 @@ func TestDeliveryWrongReceiptDetailsRefused(t *testing.T) {
 func TestDeliverySpentAttemptWithoutReceiptStaysOutOfQueue(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	first := env.mustAppend(t, s, "spent, no receipt")
 	second := env.mustAppend(t, s, "still waiting")
@@ -1179,7 +1179,7 @@ func TestDeliverySpentAttemptWithoutReceiptStaysOutOfQueue(t *testing.T) {
 func TestDeliveryLostAckOnObservedNeverDowngrades(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	m := env.mustAppend(t, s, "commission")
 	attempt := env.mustSpend(t, s, writer, m)
@@ -1213,9 +1213,9 @@ func TestDeliveryEnableStaleVersionAndSlotOccupied(t *testing.T) {
 	env := mustDeliveryEnv(t, s)
 	// A stale observer version must not create a binding.
 	stale := DeliveryOwnerMutation{
-		ObserverID: env.observer, Key: uuid.NewString(), Action: "enable",
-		ExpectedVer: observerView(t, s).Version + 1, BindingID: uuid.NewString(), JournalID: uuid.NewString(),
-		Verifier: observerHash(uuid.NewString()), RuntimeID: env.runtime.RuntimeID, ProjectID: env.project.ID,
+		ObserverID: env.observer, Key: uuid.NewV4().String(), Action: "enable",
+		ExpectedVer: observerView(t, s).Version + 1, BindingID: uuid.NewV4().String(), JournalID: uuid.NewV4().String(),
+		Verifier: observerHash(uuid.NewV4().String()), RuntimeID: env.runtime.RuntimeID, ProjectID: env.project.ID,
 		PiSessionID: env.runtime.PiSessionID, InstanceID: env.instance,
 	}
 	if _, err := s.MutateDeliveryBinding(t.Context(), stale); !observerIs(err, "version_conflict") {
@@ -1248,9 +1248,9 @@ func enableSecondObserver(t *testing.T, s *Store, env deliveryEnv) DeliveryBindi
 	r := mustRegister(t, s, verifier)
 	owner = mustOwner(t, s, id, "bind", owner.Version, r.RuntimeID, env.project.ID)
 	enabled, err := s.MutateDeliveryBinding(t.Context(), DeliveryOwnerMutation{
-		ObserverID: id, Key: uuid.NewString(), Action: "enable",
-		ExpectedVer: owner.Version, BindingID: uuid.NewString(), JournalID: uuid.NewString(),
-		Verifier: observerHash(uuid.NewString()), RuntimeID: r.RuntimeID,
+		ObserverID: id, Key: uuid.NewV4().String(), Action: "enable",
+		ExpectedVer: owner.Version, BindingID: uuid.NewV4().String(), JournalID: uuid.NewV4().String(),
+		Verifier: observerHash(uuid.NewV4().String()), RuntimeID: r.RuntimeID,
 		ProjectID: env.project.ID, PiSessionID: r.PiSessionID, InstanceID: env.instance,
 	})
 	if err != nil {
@@ -1262,7 +1262,7 @@ func enableSecondObserver(t *testing.T, s *Store, env deliveryEnv) DeliveryBindi
 func TestDeliveryVerifyRefusedAfterRebind(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	m := env.mustAppend(t, s, "commission")
 	attempt := env.mustSpend(t, s, writer, m)
@@ -1288,7 +1288,7 @@ func TestDeliveryVerifyRefusedAfterRebind(t *testing.T) {
 func TestDeliveryUnbindFreesSlot(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	// Unbind (bind with empty runtime/project) revokes the delivery binding.
 	mustOwner(t, s, env.observer, "bind", observerView(t, s).Version, "", "")
@@ -1304,7 +1304,7 @@ func TestDeliveryUnbindFreesSlot(t *testing.T) {
 func TestDeliveryReceiptAfterCloseAcceptsVerifiedTurn(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	m := env.mustAppend(t, s, "commission")
 	attempt := env.mustSpend(t, s, writer, m)
@@ -1337,7 +1337,7 @@ func TestDeliveryReceiptAfterCloseAcceptsVerifiedTurn(t *testing.T) {
 func TestDeliveryReceiptOfUnverifiedAttemptRefused(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	m := env.mustAppend(t, s, "commission")
 	attempt := env.mustSpend(t, s, writer, m)
@@ -1358,10 +1358,10 @@ func TestDeliveryReceiptOfUnverifiedAttemptRefused(t *testing.T) {
 func TestDeliveryNextRefusesForeignWriter(t *testing.T) {
 	s := openTest(t)
 	env := mustDeliveryEnv(t, s)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	env.mustAttachReady(t, s, writer, "")
 	env.mustAppend(t, s, "commission")
-	if _, _, err := s.DeliveryNext(t.Context(), env.binding.ID, "", uuid.NewString()); !observerIs(err, "owner_conflict") {
+	if _, _, err := s.DeliveryNext(t.Context(), env.binding.ID, "", uuid.NewV4().String()); !observerIs(err, "owner_conflict") {
 		t.Fatalf("next with foreign writer: %v", err)
 	}
 	next, _, err := s.DeliveryNext(t.Context(), env.binding.ID, "", writer)
@@ -1380,8 +1380,8 @@ func TestDeliveryEnableRejectsObserverVerifierReuse(t *testing.T) {
 	r := mustRegister(t, s, verifier)
 	owner = mustOwner(t, s, id, "bind", owner.Version, r.RuntimeID, env.project.ID)
 	m := DeliveryOwnerMutation{
-		ObserverID: id, Key: uuid.NewString(), Action: "enable",
-		ExpectedVer: owner.Version, BindingID: uuid.NewString(), JournalID: uuid.NewString(),
+		ObserverID: id, Key: uuid.NewV4().String(), Action: "enable",
+		ExpectedVer: owner.Version, BindingID: uuid.NewV4().String(), JournalID: uuid.NewV4().String(),
 		Verifier: verifier, RuntimeID: r.RuntimeID, ProjectID: env.project.ID,
 		PiSessionID: r.PiSessionID, InstanceID: env.instance,
 	}
@@ -1399,7 +1399,7 @@ func TestObserverProvisionRejectsDeliveryVerifierReuse(t *testing.T) {
 	// The delivery credential must never be provisioned as an observer
 	// credential: one token, one channel.
 	if _, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{
-		ObserverID: uuid.NewString(), Key: uuid.NewString(), Action: "provision",
+		ObserverID: uuid.NewV4().String(), Key: uuid.NewV4().String(), Action: "provision",
 		Label: "Fictional", Verifier: env.deliveryVerifier,
 	}); !observerIs(err, "idempotency_conflict") {
 		t.Fatalf("provision with delivery verifier: %v", err)
@@ -1415,7 +1415,7 @@ func TestDeliveryEnableReplayAfterInstanceChange(t *testing.T) {
 	m := env.freshEnable(t, s)
 	// A recorded key replayed with a different instance identity must pin the
 	// database first: instance_mismatch, never the historical receipt.
-	m.InstanceID = uuid.NewString()
+	m.InstanceID = uuid.NewV4().String()
 	if _, err := s.MutateDeliveryBinding(t.Context(), m); !observerIs(err, "instance_mismatch") {
 		t.Fatalf("replayed enable with wrong instance: %v", err)
 	}

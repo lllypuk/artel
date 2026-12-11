@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -31,7 +31,7 @@ func TestRequestMigrationNeverEnrollsManualWork(t *testing.T) {
 func TestRequestMessageReceiptRollback(t *testing.T) {
 	s := openTest(t)
 	p, _ := seed(t, s)
-	result, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: "owner"}, uuid.NewString(), RequestInput{ProjectID: p.ID, Goal: "goal"})
+	result, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: "owner"}, uuid.NewV4().String(), RequestInput{ProjectID: p.ID, Goal: "goal"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestRequestMessageReceiptRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := RequestTarget{Action: "message", Actor: "owner", RequestID: r.ID}
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	input := RequestInput{Text: "Hello", Recipient: "coordinator"}
 	if _, err = s.MutateRequest(t.Context(), target, key, input); err == nil {
 		t.Fatal("receipt failure committed")
@@ -67,7 +67,7 @@ func TestRequestClosePinsSingleCardRevision(t *testing.T) {
 	mutate := func(action string, in RequestInput) []byte {
 		t.Helper()
 		target.Action = action
-		result, err := s.MutateRequest(t.Context(), target, uuid.NewString(), in)
+		result, err := s.MutateRequest(t.Context(), target, uuid.NewV4().String(), in)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -89,7 +89,7 @@ func TestRequestClosePinsSingleCardRevision(t *testing.T) {
 	mutate("move", RequestInput{Reason: "observed completed work", ExpectedVersion: 1, State: "done", Revision: sha})
 	target.CardID = ""
 	target.Action = "close"
-	if _, err := s.MutateRequest(t.Context(), target, uuid.NewString(), RequestInput{Revision: "1123456789012345678901234567890123456789", Verification: "old candidate"}); err == nil {
+	if _, err := s.MutateRequest(t.Context(), target, uuid.NewV4().String(), RequestInput{Revision: "1123456789012345678901234567890123456789", Verification: "old candidate"}); err == nil {
 		t.Fatal("accepted mismatched single card")
 	}
 	if err := json.Unmarshal(mutate("close", RequestInput{Revision: sha, Verification: "scenario passed"}), &r); err != nil || r.Result == nil || len(r.Result.Cards) != 1 || r.Result.Cards[0].Revision != sha {

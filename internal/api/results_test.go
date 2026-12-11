@@ -15,8 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -48,12 +48,12 @@ func newAPIResultFixtureAt(t *testing.T, path string) apiResultFixture {
 	t.Cleanup(func() { _ = s.Close() })
 	h := New(t.Context(), s)
 	projectBody, _ := json.Marshal(map[string]string{"name": "Results", "root_path": t.TempDir()})
-	projectData := request(t, h, "POST", "/v1/projects", string(projectBody), uuid.NewString(), 201)
+	projectData := request(t, h, "POST", "/v1/projects", string(projectBody), uuid.NewV4().String(), 201)
 	var project domain.Project
 	if err := json.Unmarshal(projectData, &project); err != nil {
 		t.Fatal(err)
 	}
-	taskData := request(t, h, "POST", "/v1/projects/"+project.ID+"/tasks", `{"title":"Review candidate"}`, uuid.NewString(), 201)
+	taskData := request(t, h, "POST", "/v1/projects/"+project.ID+"/tasks", `{"title":"Review candidate"}`, uuid.NewV4().String(), 201)
 	var task domain.Task
 	if err := json.Unmarshal(taskData, &task); err != nil {
 		t.Fatal(err)
@@ -98,8 +98,8 @@ func TestTaskResultHTTPWorkflowAuthorityAndRegression(t *testing.T) {
 	f := newAPIResultFixture(t)
 	invalid := apiSubmitInput("")
 	invalid.Head = "not-a-sha"
-	apiSubmit(t, f, uuid.NewString(), invalid, 400)
-	firstKey := uuid.NewString()
+	apiSubmit(t, f, uuid.NewV4().String(), invalid, 400)
+	firstKey := uuid.NewV4().String()
 	firstBody := apiSubmit(t, f, firstKey, apiSubmitInput(""), 201)
 	var first store.TaskResult
 	if err := json.Unmarshal(firstBody, &first); err != nil {
@@ -107,7 +107,7 @@ func TestTaskResultHTTPWorkflowAuthorityAndRegression(t *testing.T) {
 	}
 	secondInput := apiSubmitInput(first.ID)
 	secondInput.Head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	secondBody := apiSubmit(t, f, uuid.NewString(), secondInput, 201)
+	secondBody := apiSubmit(t, f, uuid.NewV4().String(), secondInput, 201)
 	var second store.TaskResult
 	if err := json.Unmarshal(secondBody, &second); err != nil {
 		t.Fatal(err)
@@ -115,12 +115,12 @@ func TestTaskResultHTTPWorkflowAuthorityAndRegression(t *testing.T) {
 	if replay := apiSubmit(t, f, firstKey, apiSubmitInput(""), 201); !bytes.Equal(replay, firstBody) {
 		t.Fatal("HTTP receipt did not recover original submission")
 	}
-	apiSubmit(t, f, uuid.NewString(), apiSubmitInput(first.ID), 409)
+	apiSubmit(t, f, uuid.NewV4().String(), apiSubmitInput(first.ID), 409)
 	before, err := f.store.Snapshot(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	attachKey := uuid.NewString()
+	attachKey := uuid.NewV4().String()
 	reviewBody := apiAttach(t, f, first.ID, attachKey, apiReviewInput(first, "run-1"), 201)
 	var review store.TaskReview
 	if err := json.Unmarshal(reviewBody, &review); err != nil {
@@ -129,7 +129,7 @@ func TestTaskResultHTTPWorkflowAuthorityAndRegression(t *testing.T) {
 	if replay := apiAttach(t, f, first.ID, attachKey, apiReviewInput(first, "run-1"), 201); !bytes.Equal(replay, reviewBody) {
 		t.Fatal("attach receipt changed")
 	}
-	duplicate := apiAttach(t, f, first.ID, uuid.NewString(), apiReviewInput(first, "run-1"), 200)
+	duplicate := apiAttach(t, f, first.ID, uuid.NewV4().String(), apiReviewInput(first, "run-1"), 200)
 	var existing store.TaskReview
 	if err := json.Unmarshal(duplicate, &existing); err != nil || existing.ID != review.ID {
 		t.Fatal("business replay created another review")
@@ -141,22 +141,22 @@ func TestTaskResultHTTPWorkflowAuthorityAndRegression(t *testing.T) {
 	if !reflect.DeepEqual(before.Tasks, after.Tasks) || !reflect.DeepEqual(before.Projects, after.Projects) || !reflect.DeepEqual(before.Queues, after.Queues) {
 		t.Fatal("review import changed task status, queue or assignment")
 	}
-	otherTaskData := request(t, f.h, "POST", "/v1/projects/"+f.project.ID+"/tasks", `{"title":"Other task"}`, uuid.NewString(), 201)
+	otherTaskData := request(t, f.h, "POST", "/v1/projects/"+f.project.ID+"/tasks", `{"title":"Other task"}`, uuid.NewV4().String(), 201)
 	var otherTask domain.Task
 	if err := json.Unmarshal(otherTaskData, &otherTask); err != nil {
 		t.Fatal(err)
 	}
 	otherFixture := f
 	otherFixture.task = otherTask
-	apiAttach(t, otherFixture, first.ID, uuid.NewString(), apiReviewInput(first, "foreign"), 404)
+	apiAttach(t, otherFixture, first.ID, uuid.NewV4().String(), apiReviewInput(first, "foreign"), 404)
 	for _, mutate := range []func(*store.AttachReviewInput){
 		func(in *store.AttachReviewInput) { in.Repo = "/tmp/forged/.git" },
 		func(in *store.AttachReviewInput) { in.Base = apiResultHead },
 		func(in *store.AttachReviewInput) { in.Head = apiResultBase },
 	} {
-		forged := apiReviewInput(first, uuid.NewString())
+		forged := apiReviewInput(first, uuid.NewV4().String())
 		mutate(&forged)
-		apiAttach(t, f, first.ID, uuid.NewString(), forged, 409)
+		apiAttach(t, f, first.ID, uuid.NewV4().String(), forged, 409)
 	}
 	historyBody := request(t, f.h, "GET", "/v1/tasks/"+f.task.ID+"/results?after=0&limit=100", "", "", 200)
 	var history store.TaskResultHistoryPage
@@ -189,20 +189,20 @@ func TestCurrentTaskResultHTTPReadModel(t *testing.T) {
 	f := newAPIResultFixture(t)
 	requireEmptyCurrentTaskResultHTTP(t, f)
 	var current store.CurrentTaskResult
-	firstBody := apiSubmit(t, f, uuid.NewString(), apiSubmitInput(""), 201)
+	firstBody := apiSubmit(t, f, uuid.NewV4().String(), apiSubmitInput(""), 201)
 	var first store.TaskResult
 	if err := json.Unmarshal(firstBody, &first); err != nil {
 		t.Fatal(err)
 	}
 	secondInput := apiSubmitInput(first.ID)
 	secondInput.Head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	secondBody := apiSubmit(t, f, uuid.NewString(), secondInput, 201)
+	secondBody := apiSubmit(t, f, uuid.NewV4().String(), secondInput, 201)
 	var second store.TaskResult
 	if err := json.Unmarshal(secondBody, &second); err != nil {
 		t.Fatal(err)
 	}
-	apiAttach(t, f, first.ID, uuid.NewString(), apiReviewInput(first, "run-old"), 201)
-	currentReviewBody := apiAttach(t, f, second.ID, uuid.NewString(), apiReviewInput(second, "run-current"), 201)
+	apiAttach(t, f, first.ID, uuid.NewV4().String(), apiReviewInput(first, "run-old"), 201)
+	currentReviewBody := apiAttach(t, f, second.ID, uuid.NewV4().String(), apiReviewInput(second, "run-current"), 201)
 	var currentReview store.TaskReview
 	if err := json.Unmarshal(currentReviewBody, &currentReview); err != nil {
 		t.Fatal(err)
@@ -226,7 +226,7 @@ func TestCurrentTaskResultHTTPReadModel(t *testing.T) {
 
 func TestOwnerReviewCompletenessAndUTF8ByteLimits(t *testing.T) {
 	f := newAPIResultFixture(t)
-	resultBody := apiSubmit(t, f, uuid.NewString(), apiSubmitInput(""), 201)
+	resultBody := apiSubmit(t, f, uuid.NewV4().String(), apiSubmitInput(""), 201)
 	var result store.TaskResult
 	if err := json.Unmarshal(resultBody, &result); err != nil {
 		t.Fatal(err)
@@ -237,35 +237,35 @@ func TestOwnerReviewCompletenessAndUTF8ByteLimits(t *testing.T) {
 	empty.Sources = []store.ReviewSource{}
 	empty.IncompleteReasons = []string{}
 	empty.Findings, empty.PreExisting, empty.OpenQuestions = 0, 0, 0
-	apiAttach(t, f, result.ID, uuid.NewString(), empty, 400)
+	apiAttach(t, f, result.ID, uuid.NewV4().String(), empty, 400)
 	empty.Complete = false
 	empty.Run = "empty-incomplete"
 	empty.IncompleteReasons = []string{"required source list is empty"}
-	apiAttach(t, f, result.ID, uuid.NewString(), empty, 201)
+	apiAttach(t, f, result.ID, uuid.NewV4().String(), empty, 201)
 
 	missing := apiReviewInput(result, "missing-required")
 	missing.Complete = true
 	missing.Sources = []store.ReviewSource{}
 	missing.IncompleteReasons = []string{}
-	apiAttach(t, f, result.ID, uuid.NewString(), missing, 400)
+	apiAttach(t, f, result.ID, uuid.NewV4().String(), missing, 400)
 
 	other := newAPIResultFixture(t)
 	accepted := apiSubmitInput("")
 	accepted.Summary = strings.Repeat("é", 2048)
-	apiSubmit(t, other, uuid.NewString(), accepted, 201)
+	apiSubmit(t, other, uuid.NewV4().String(), accepted, 201)
 	rejected := apiSubmitInput("")
 	rejected.Summary = strings.Repeat("é", 2049)
-	apiSubmit(t, other, uuid.NewString(), rejected, 400)
+	apiSubmit(t, other, uuid.NewV4().String(), rejected, 400)
 }
 
 func TestLegacyReviewLookupCannotCreateOrReplayCurrentReceipt(t *testing.T) {
 	f := newAPIResultFixture(t)
 	var result store.TaskResult
-	if err := json.Unmarshal(apiSubmit(t, f, uuid.NewString(), apiSubmitInput(""), 201), &result); err != nil {
+	if err := json.Unmarshal(apiSubmit(t, f, uuid.NewV4().String(), apiSubmitInput(""), 201), &result); err != nil {
 		t.Fatal(err)
 	}
 	path := "/v1/tasks/" + f.task.ID + "/results/" + result.ID + "/reviews"
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	input := apiReviewInput(result, "current")
 	body, err := json.Marshal(input)
 	if err != nil {
@@ -294,7 +294,7 @@ func TestLegacyReviewLookupCannotCreateOrReplayCurrentReceipt(t *testing.T) {
 func TestReviewLegacyCountersWireContract(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.sqlite")
 	f := newAPIResultFixtureAt(t, dbPath)
-	resultBody := apiSubmit(t, f, uuid.NewString(), apiSubmitInput(""), 201)
+	resultBody := apiSubmit(t, f, uuid.NewV4().String(), apiSubmitInput(""), 201)
 	var result store.TaskResult
 	if err := json.Unmarshal(resultBody, &result); err != nil {
 		t.Fatal(err)
@@ -304,7 +304,7 @@ func TestReviewLegacyCountersWireContract(t *testing.T) {
 	input.IncompleteReasons = []string{}
 	input.Findings, input.PreExisting, input.OpenQuestions = store.MaxReviewCounter+2, store.MaxReviewCounter+2, store.MaxReviewCounter+2
 	input.Sources[0].Findings, input.Sources[0].PreExisting, input.Sources[0].OpenQuestions = input.Findings, input.PreExisting, input.OpenQuestions
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	originalRequest, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)
@@ -317,7 +317,7 @@ func TestReviewLegacyCountersWireContract(t *testing.T) {
 			t.Fatalf("legacy receipt changed: %s", replayed)
 		}
 	}
-	request(t, f.h, "POST", path, string(originalRequest), uuid.NewString(), 400)
+	request(t, f.h, "POST", path, string(originalRequest), uuid.NewV4().String(), 400)
 	request(t, f.h, "POST", path+"/legacy-receipt", strings.Repeat(" ", MaxBody)+string(originalRequest), key, 413)
 	currentPath := "/v1/tasks/" + f.task.ID + "/results/current/reviews"
 	data := request(t, f.h, "GET", currentPath, "", "", 200)
@@ -358,14 +358,14 @@ func TestReviewLegacyCountersWireContract(t *testing.T) {
 	input.Run = "safe-counter"
 	input.Findings, input.PreExisting, input.OpenQuestions = store.MaxReviewCounter, store.MaxReviewCounter, store.MaxReviewCounter
 	input.Sources[0].Findings, input.Sources[0].PreExisting, input.Sources[0].OpenQuestions = input.Findings, input.PreExisting, input.OpenQuestions
-	apiAttach(t, f, result.ID, uuid.NewString(), input, 201)
+	apiAttach(t, f, result.ID, uuid.NewV4().String(), input, 201)
 }
 
 func seedLegacyAPICounterReceipt(t *testing.T, dbPath, urlPath, key, taskID, resultID string, input store.AttachReviewInput, request []byte) []byte {
 	t.Helper()
 	// Insert an original pre-limit record and exact POST receipt without
 	// bypassing the schema's immutability guard or rounding via float64.
-	review := store.TaskReview{ID: uuid.NewString(), TaskID: taskID, ResultID: resultID,
+	review := store.TaskReview{ID: uuid.NewV4().String(), TaskID: taskID, ResultID: resultID,
 		Repo: input.Repo, Base: input.Base, Head: input.Head, RevmuxTask: input.RevmuxTask, Run: input.Run,
 		RangeSource: input.RangeSource, ReportRef: input.ReportRef, Complete: input.Complete,
 		RequiredSources: input.RequiredSources, Sources: input.Sources, IncompleteReasons: input.IncompleteReasons,
@@ -397,9 +397,9 @@ func TestResultWireRejectsNullOmittedAndAliasFields(t *testing.T) {
 		`{"repo":"/tmp/api-result/.git","base":"1111111111111111111111111111111111111111","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","expected_result_id":null}`,
 		`{"repo":"/tmp/api-result/.git","base":"1111111111111111111111111111111111111111","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","summary":null,"expected_result_id":""}`,
 	} {
-		request(t, f.h, "POST", "/v1/tasks/"+f.task.ID+"/results", body, uuid.NewString(), 400)
+		request(t, f.h, "POST", "/v1/tasks/"+f.task.ID+"/results", body, uuid.NewV4().String(), 400)
 	}
-	resultBody := apiSubmit(t, f, uuid.NewString(), apiSubmitInput(""), 201)
+	resultBody := apiSubmit(t, f, uuid.NewV4().String(), apiSubmitInput(""), 201)
 	var result store.TaskResult
 	if err := json.Unmarshal(resultBody, &result); err != nil {
 		t.Fatal(err)
@@ -450,7 +450,7 @@ func TestResultWireRejectsNullOmittedAndAliasFields(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			request(t, f.h, "POST", "/v1/tasks/"+f.task.ID+"/results/"+result.ID+"/reviews", string(data), uuid.NewString(), 400)
+			request(t, f.h, "POST", "/v1/tasks/"+f.task.ID+"/results/"+result.ID+"/reviews", string(data), uuid.NewV4().String(), 400)
 		})
 	}
 	history, err := f.store.TaskResultHistory(t.Context(), f.task.ID, 0, 100)
@@ -461,7 +461,7 @@ func TestResultWireRejectsNullOmittedAndAliasFields(t *testing.T) {
 
 func TestReviewRequiredSourceLimitMatchesReasons(t *testing.T) {
 	f := newAPIResultFixture(t)
-	resultBody := apiSubmit(t, f, uuid.NewString(), apiSubmitInput(""), 201)
+	resultBody := apiSubmit(t, f, uuid.NewV4().String(), apiSubmitInput(""), 201)
 	var result store.TaskResult
 	if err := json.Unmarshal(resultBody, &result); err != nil {
 		t.Fatal(err)
@@ -477,10 +477,10 @@ func TestReviewRequiredSourceLimitMatchesReasons(t *testing.T) {
 	}
 	input.Complete = false
 	input.Findings, input.PreExisting, input.OpenQuestions = 0, 0, 0
-	apiAttach(t, f, result.ID, uuid.NewString(), input, 201)
+	apiAttach(t, f, result.ID, uuid.NewV4().String(), input, 201)
 	input.RequiredSources = append(input.RequiredSources, store.ReviewRequirement{Name: "one-too-many", Executor: "codex"})
 	input.IncompleteReasons = append(input.IncompleteReasons, "required source missing: one-too-many")
-	apiAttach(t, f, result.ID, uuid.NewString(), input, 400)
+	apiAttach(t, f, result.ID, uuid.NewV4().String(), input, 400)
 	for _, schemaName := range []string{"AttachTaskReview", "TaskReviewReceipt"} {
 		schema := contract(t).Components.Schemas[schemaName].Value.Properties["required_sources"].Value
 		if schema.MaxItems == nil || *schema.MaxItems != store.MaxRequiredSources {
@@ -516,7 +516,7 @@ func TestTaskResultLostHTTPResponseRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	for _, drop := range []bool{true, false} {
 		req, err := http.NewRequestWithContext(t.Context(), "POST", server.URL+"/v1/tasks/"+f.task.ID+"/results", bytes.NewReader(payload))
 		if err != nil {
@@ -556,10 +556,10 @@ func TestTaskResultLostHTTPResponseRetry(t *testing.T) {
 func TestTransitionExpectedResultAndReceiptRecovery(t *testing.T) {
 	t.Run("legacy without submission", func(t *testing.T) {
 		f := newAPIResultFixture(t)
-		request(t, f.h, "POST", "/v1/tasks/"+f.task.ID+"/transition", `{"state":"cancelled","expected_version":1}`, uuid.NewString(), 200)
+		request(t, f.h, "POST", "/v1/tasks/"+f.task.ID+"/transition", `{"state":"cancelled","expected_version":1}`, uuid.NewV4().String(), 200)
 	})
 	f := newAPIResultFixture(t)
-	resultBody := apiSubmit(t, f, uuid.NewString(), apiSubmitInput(""), 201)
+	resultBody := apiSubmit(t, f, uuid.NewV4().String(), apiSubmitInput(""), 201)
 	var result store.TaskResult
 	if err := json.Unmarshal(resultBody, &result); err != nil {
 		t.Fatal(err)
@@ -568,16 +568,16 @@ func TestTransitionExpectedResultAndReceiptRecovery(t *testing.T) {
 	for _, body := range []string{
 		`{"state":"cancelled","expected_version":1}`,
 		`{"state":"cancelled","expected_version":1,"expected_result_id":""}`,
-		`{"state":"cancelled","expected_version":1,"expected_result_id":"` + uuid.NewString() + `"}`,
+		`{"state":"cancelled","expected_version":1,"expected_result_id":"` + uuid.NewV4().String() + `"}`,
 	} {
-		request(t, f.h, "POST", path, body, uuid.NewString(), 409)
+		request(t, f.h, "POST", path, body, uuid.NewV4().String(), 409)
 	}
-	transitionKey := uuid.NewString()
+	transitionKey := uuid.NewV4().String()
 	successBody := `{"state":"cancelled","expected_version":1,"expected_result_id":"` + result.ID + `"}`
 	firstTransition := request(t, f.h, "POST", path, successBody, transitionKey, 200)
 	secondInput := apiSubmitInput(result.ID)
 	secondInput.Head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	secondBody := apiSubmit(t, f, uuid.NewString(), secondInput, 201)
+	secondBody := apiSubmit(t, f, uuid.NewV4().String(), secondInput, 201)
 	var second store.TaskResult
 	if err := json.Unmarshal(secondBody, &second); err != nil {
 		t.Fatal(err)
@@ -596,7 +596,7 @@ func TestTransitionExpectedResultAndReceiptRecovery(t *testing.T) {
 	// The superseded real ID, not an arbitrary UUID, must fail with the current
 	// task version and a fresh idempotency key after the pointer advanced.
 	staleBody := `{"state":"backlog","expected_version":2,"expected_result_id":"` + result.ID + `"}`
-	request(t, f.h, "POST", path, staleBody, uuid.NewString(), 409)
+	request(t, f.h, "POST", path, staleBody, uuid.NewV4().String(), 409)
 	after, err = f.store.Snapshot(t.Context())
 	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatalf("superseded result transition mutated task %s (current %s): %v", result.ID, second.ID, err)
@@ -611,8 +611,8 @@ func TestTaskResultRoutesRequireOwner(t *testing.T) {
 		{"GET", "/v1/tasks/" + f.task.ID + "/results"},
 		{"GET", "/v1/tasks/" + f.task.ID + "/results/current"},
 		{"GET", "/v1/tasks/" + f.task.ID + "/results/current/reviews"},
-		{"POST", "/v1/tasks/" + f.task.ID + "/results/" + uuid.NewString() + "/reviews"},
-		{"POST", "/v1/tasks/" + f.task.ID + "/results/" + uuid.NewString() + "/reviews/legacy-receipt"},
+		{"POST", "/v1/tasks/" + f.task.ID + "/results/" + uuid.NewV4().String() + "/reviews"},
+		{"POST", "/v1/tasks/" + f.task.ID + "/results/" + uuid.NewV4().String() + "/reviews/legacy-receipt"},
 	} {
 		r := httptest.NewRequestWithContext(t.Context(), route.method, route.path, nil)
 		r.Host = host

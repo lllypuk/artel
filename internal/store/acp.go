@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -147,7 +147,7 @@ func (s *Store) ClaimACP(ctx context.Context, project string) (*ACPAssignment, e
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	a := ACPAssignment{ProjectID: project, Claim: uuid.NewString()}
+	a := ACPAssignment{ProjectID: project, Claim: uuid.NewV4().String()}
 	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key
 `+eligibleACP+`
  AND a.phase='idle'
@@ -227,7 +227,7 @@ func (s *Store) FinishACP(ctx context.Context, a *ACPAssignment, setupReason str
 	next := "idle"
 	if reason != "" {
 		next = "blocked"
-		note := domain.ChannelMessage{ID: uuid.NewString(), RequestID: a.RequestID, Author: "arteld", Recipient: domain.RequestOwner, Text: fmt.Sprintf("ACP assignment %s blocked: %s. After checking, send this assignment an owner message with instructions to resume.", a.Participant, reason), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+		note := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: a.RequestID, Author: "arteld", Recipient: domain.RequestOwner, Text: fmt.Sprintf("ACP assignment %s blocked: %s. After checking, send this assignment an owner message with instructions to resume.", a.Participant, reason), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 		t := requestTx{ctx: ctx, tx: tx}
 		if err := t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", note, note.ID, a.RequestID); err != nil {
 			return err

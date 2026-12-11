@@ -5,15 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/local"
 )
 
 func TestConfigRequiresPrivateExplicitProjectProfiles(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private")
 	path := filepath.Join(dir, "profiles.json")
-	id := uuid.NewString()
+	id := uuid.NewV4().String()
 	p := Profile{Command: []string{"/test/adapter", "acp"}, Home: "/test/private", Model: "exact-model"}
 	c := Config{Artelctl: "/test/artelctl", Projects: map[string]Project{id: {Coordinator: p, Developer: p}}}
 	data, e := json.Marshal(c)

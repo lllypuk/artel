@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -19,7 +19,7 @@ func newQuestionAPIEnv(t *testing.T, ready bool) *deliveryOwnerEnv {
 	t.Helper()
 	e := newDeliveryOwnerEnv(t, false)
 	if _, err := e.s.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{
-		ObserverID: e.observer, Key: uuid.NewString(), Action: "revoke", BindingID: e.binding.ID,
+		ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "revoke", BindingID: e.binding.ID,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -29,8 +29,8 @@ func newQuestionAPIEnv(t *testing.T, ready bool) *deliveryOwnerEnv {
 	}
 	e.deliveryToken = strings.Repeat("8d", 32)
 	e.binding, err = e.s.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{
-		ObserverID: e.observer, Key: uuid.NewString(), Action: "enable", ExpectedVer: registry.Observers[0].Version,
-		BindingID: uuid.NewString(), JournalID: uuid.NewString(), Verifier: sha256Hex(e.deliveryToken),
+		ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "enable", ExpectedVer: registry.Observers[0].Version,
+		BindingID: uuid.NewV4().String(), JournalID: uuid.NewV4().String(), Verifier: sha256Hex(e.deliveryToken),
 		RuntimeID: e.runtime.RuntimeID, ProjectID: e.project.ID, PiSessionID: e.runtime.PiSessionID,
 		InstanceID: e.instance, AllowOwnerQuestions: true,
 	})
@@ -122,36 +122,36 @@ func (e *deliveryOwnerEnv) createQuestion(t *testing.T, key, taskID, writer, ins
 
 func TestOwnerQuestionHTTPReplayPaginationAndNoReadyAnswer(t *testing.T) {
 	e := newQuestionAPIEnv(t, false)
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	question := e.createQuestion(t, key, e.task.ID, e.writerID, e.instance, "question\r\n\x01", 200)
 	replay := e.createQuestion(t, key, e.task.ID, e.writerID, e.instance, "question\r\n\x01", 200)
 	if replay != question {
 		t.Fatalf("create replay: %+v %+v", question, replay)
 	}
 	e.createQuestion(t, key, e.task.ID, e.writerID, e.instance, "changed", 409)
-	answerKey := uuid.NewString()
+	answerKey := uuid.NewV4().String()
 	answer := e.answerQuestion(t, e.task.ID, question.ID, answerKey, e.instance, "answer without ready", 200)
 	answerReplay := e.answerQuestion(t, e.task.ID, question.ID, answerKey, e.instance, "answer without ready", 200)
 	if answerReplay != answer {
 		t.Fatalf("answer replay: %+v %+v", answer, answerReplay)
 	}
 	e.answerQuestion(t, e.task.ID, question.ID, answerKey, e.instance, "changed", 409)
-	e.answerQuestion(t, e.task.ID, question.ID, uuid.NewString(), e.instance, "second", 409)
-	e.answerQuestion(t, uuid.NewString(), question.ID, answerKey, e.instance, "answer without ready", 404)
-	e.answerQuestion(t, e.task.ID, uuid.NewString(), uuid.NewString(), e.instance, "missing", 404)
-	e.answerQuestion(t, e.task.ID, question.ID, uuid.NewString(), uuid.NewString(), "foreign DB", 409)
+	e.answerQuestion(t, e.task.ID, question.ID, uuid.NewV4().String(), e.instance, "second", 409)
+	e.answerQuestion(t, uuid.NewV4().String(), question.ID, answerKey, e.instance, "answer without ready", 404)
+	e.answerQuestion(t, e.task.ID, uuid.NewV4().String(), uuid.NewV4().String(), e.instance, "missing", 404)
+	e.answerQuestion(t, e.task.ID, question.ID, uuid.NewV4().String(), uuid.NewV4().String(), "foreign DB", 409)
 	questions := e.listQuestions(t, e.task.ID, "?instance_id="+e.instance, 200).Questions
 	if len(questions) != 1 || questions[0].ID != question.ID || questions[0].AnswerText != "answer without ready" || questions[0].AnswerStatus != "stored" {
 		t.Fatalf("questions: %+v", questions)
 	}
-	e.listQuestions(t, e.task.ID, "?instance_id="+uuid.NewString(), 409)
+	e.listQuestions(t, e.task.ID, "?instance_id="+uuid.NewV4().String(), 409)
 	assertOwnerQuestionPagination(t, e, question.ID)
 }
 
 func assertOwnerQuestionPagination(t *testing.T, e *deliveryOwnerEnv, questionID string) {
 	t.Helper()
 	for i := range 4 {
-		e.createQuestion(t, uuid.NewString(), e.task.ID, e.writerID, e.instance, fmt.Sprintf("page-%d", i), 200)
+		e.createQuestion(t, uuid.NewV4().String(), e.task.ID, e.writerID, e.instance, fmt.Sprintf("page-%d", i), 200)
 	}
 	full := e.listQuestions(t, e.task.ID, "?instance_id="+e.instance+"&limit=5", 200)
 	if len(full.Questions) != 5 || full.HasMore || full.NextAfter == 0 {
@@ -193,18 +193,18 @@ func assertOwnerQuestionPagination(t *testing.T, e *deliveryOwnerEnv, questionID
 
 func TestOwnerQuestionHTTPCloseRevokeAndReplay(t *testing.T) {
 	e := newQuestionAPIEnv(t, false)
-	createKey := uuid.NewString()
+	createKey := uuid.NewV4().String()
 	answered := e.createQuestion(t, createKey, e.task.ID, e.writerID, e.instance, "answered before close", 200)
-	open := e.createQuestion(t, uuid.NewString(), e.task.ID, e.writerID, e.instance, "closed unanswered", 200)
-	key := uuid.NewString()
+	open := e.createQuestion(t, uuid.NewV4().String(), e.task.ID, e.writerID, e.instance, "closed unanswered", 200)
+	key := uuid.NewV4().String()
 	answer := e.answerQuestion(t, e.task.ID, answered.ID, key, e.instance, "saved", 200)
 	setTaskState(t, e.s, e.task.ID, "done")
 	replayed := e.answerQuestion(t, e.task.ID, answered.ID, key, e.instance, "saved", 200)
 	if replayed != answer {
 		t.Fatal("answer replay changed after close")
 	}
-	e.answerQuestion(t, e.task.ID, open.ID, uuid.NewString(), e.instance, "too late", 409)
-	e.createQuestion(t, uuid.NewString(), e.task.ID, e.writerID, e.instance, "new after close", 409)
+	e.answerQuestion(t, e.task.ID, open.ID, uuid.NewV4().String(), e.instance, "too late", 409)
+	e.createQuestion(t, uuid.NewV4().String(), e.task.ID, e.writerID, e.instance, "new after close", 409)
 	// Question ACK recovery remains valid after task close while the exact grant
 	// and writer remain active.
 	created := e.createQuestion(t, createKey, e.task.ID, e.writerID, e.instance, "answered before close", 200)
@@ -212,7 +212,7 @@ func TestOwnerQuestionHTTPCloseRevokeAndReplay(t *testing.T) {
 		t.Fatal("question replay changed after close")
 	}
 	if _, err := e.s.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{
-		ObserverID: e.observer, Key: uuid.NewString(), Action: "revoke", BindingID: e.binding.ID,
+		ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "revoke", BindingID: e.binding.ID,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestOwnerQuestionHTTPCloseRevokeAndReplay(t *testing.T) {
 
 func TestOwnerQuestionHTTPStrictJSONAndTextLimits(t *testing.T) {
 	e := newQuestionAPIEnv(t, false)
-	question := e.createQuestion(t, uuid.NewString(), e.task.ID, e.writerID, e.instance, "strict", 200)
+	question := e.createQuestion(t, uuid.NewV4().String(), e.task.ID, e.writerID, e.instance, "strict", 200)
 	path := "/v1/tasks/" + e.task.ID + "/questions/" + question.ID + "/answer"
 	base := fmt.Sprintf(`{"instance_id":%q,"text":"ok"}`, e.instance)
 	for _, body := range []string{
@@ -234,24 +234,24 @@ func TestOwnerQuestionHTTPStrictJSONAndTextLimits(t *testing.T) {
 		strings.Replace(base, `"text":"ok"`, `"text":"ok","text":"twice"`, 1),
 		strings.Replace(base, `"text":"ok"`, `"text":"ok","extra":{}`, 1),
 	} {
-		e.ownerQuestionRequest(t, http.MethodPost, path, uuid.NewString(), body, 400)
+		e.ownerQuestionRequest(t, http.MethodPost, path, uuid.NewV4().String(), body, 400)
 	}
 	for _, key := range []string{"", "not-a-uuid"} {
 		e.ownerQuestionRequest(t, http.MethodPost, path, key, base, 400)
 	}
 	for _, text := range []string{"", "nul\x00", strings.Repeat("x", 4097)} {
-		e.answerQuestion(t, e.task.ID, question.ID, uuid.NewString(), e.instance, text, 400)
+		e.answerQuestion(t, e.task.ID, question.ID, uuid.NewV4().String(), e.instance, text, 400)
 	}
 	// All non-NUL control bytes occupy six wire bytes each. The 4 KiB text
 	// boundary still fits the independent 32 KiB answer body limit.
 	control := strings.Repeat("\x01", 4096)
-	controlled := e.answerQuestion(t, e.task.ID, question.ID, uuid.NewString(), e.instance, control, 200)
+	controlled := e.answerQuestion(t, e.task.ID, question.ID, uuid.NewV4().String(), e.instance, control, 200)
 	if controlled.MessageID == "" {
 		t.Fatal("maximum escaped answer rejected")
 	}
-	other := e.createQuestion(t, uuid.NewString(), e.task.ID, e.writerID, e.instance, "body limit", 200)
+	other := e.createQuestion(t, uuid.NewV4().String(), e.task.ID, e.writerID, e.instance, "body limit", 200)
 	tooLarge := fmt.Sprintf(`{"instance_id":%q,"text":%q,"padding":%q}`, e.instance, "x", strings.Repeat("x", maxQuestionBody))
-	e.ownerQuestionRequest(t, http.MethodPost, "/v1/tasks/"+e.task.ID+"/questions/"+other.ID+"/answer", uuid.NewString(), tooLarge, 413)
+	e.ownerQuestionRequest(t, http.MethodPost, "/v1/tasks/"+e.task.ID+"/questions/"+other.ID+"/answer", uuid.NewV4().String(), tooLarge, 413)
 	questions := e.listQuestions(t, e.task.ID, "?instance_id="+e.instance+"&ids="+other.ID, 200).Questions
 	if len(questions) != 1 || questions[0].Status != "open" {
 		t.Fatalf("oversize body wrote answer: %+v", questions)
@@ -260,9 +260,9 @@ func TestOwnerQuestionHTTPStrictJSONAndTextLimits(t *testing.T) {
 
 func TestOwnerAnswerExactJSONUnicode(t *testing.T) {
 	e := newQuestionAPIEnv(t, false)
-	question := e.createQuestion(t, uuid.NewString(), e.task.ID, e.writerID, e.instance, "Unicode answer fixture", 200)
+	question := e.createQuestion(t, uuid.NewV4().String(), e.task.ID, e.writerID, e.instance, "Unicode answer fixture", 200)
 	path := "/v1/tasks/" + e.task.ID + "/questions/" + question.ID + "/answer"
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	post := func(raw string, status int) []byte {
 		return e.ownerQuestionRequest(t, http.MethodPost, path, key, fmt.Sprintf(`{"instance_id":%q,"text":%s}`, e.instance, raw), status)
 	}
@@ -291,7 +291,7 @@ func TestOwnerQuestionHTTPRealWireAndAuthentication(t *testing.T) {
 	defer server.Close()
 	protected = Protect(token, strings.TrimPrefix(server.URL, "http://"), e.owner)
 	client := server.Client()
-	question := e.createQuestion(t, uuid.NewString(), e.task.ID, e.writerID, e.instance, "real wire", 200)
+	question := e.createQuestion(t, uuid.NewV4().String(), e.task.ID, e.writerID, e.instance, "real wire", 200)
 	path := "/v1/tasks/" + e.task.ID + "/questions/" + question.ID + "/answer"
 	request := func(body string, auth bool) int {
 		r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+path, strings.NewReader(body))
@@ -299,7 +299,7 @@ func TestOwnerQuestionHTTPRealWireAndAuthentication(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Idempotency-Key", uuid.NewString())
+		r.Header.Set("Idempotency-Key", uuid.NewV4().String())
 		if auth {
 			r.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -330,8 +330,8 @@ func TestOwnerQuestionHTTPRealWireAndAuthentication(t *testing.T) {
 
 func TestOwnerQuestionHTTPSwappedDatabaseDoesNotWriteOrReplay(t *testing.T) {
 	original := newQuestionAPIEnv(t, false)
-	question := original.createQuestion(t, uuid.NewString(), original.task.ID, original.writerID, original.instance, "original DB", 200)
-	key := uuid.NewString()
+	question := original.createQuestion(t, uuid.NewV4().String(), original.task.ID, original.writerID, original.instance, "original DB", 200)
+	key := uuid.NewV4().String()
 	original.answerQuestion(t, original.task.ID, question.ID, key, original.instance, "original answer", 200)
 	// Build a different database with exactly the same public IDs, credentials,
 	// binding and writer. Only its instance identity differs.
@@ -364,7 +364,7 @@ func TestOwnerQuestionHTTPSwappedDatabaseDoesNotWriteOrReplay(t *testing.T) {
 
 func seedQuestionReplacement(t *testing.T, e *deliveryOwnerEnv) {
 	t.Helper()
-	_, err := e.s.Apply(t.Context(), store.Mutation{Key: uuid.NewString()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+	_, err := e.s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
 		snap.Projects = append(snap.Projects, e.project)
 		snap.Tasks = append(snap.Tasks, e.task)
 		snap.Queues[e.project.ID] = []string{e.task.ID}
@@ -373,20 +373,20 @@ func seedQuestionReplacement(t *testing.T, e *deliveryOwnerEnv) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	observerVerifier := sha256Hex(uuid.NewString())
-	provisioned, err := e.s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: e.observer, Key: uuid.NewString(), Action: "provision", Label: "replacement", Verifier: observerVerifier})
+	observerVerifier := sha256Hex(uuid.NewV4().String())
+	provisioned, err := e.s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "provision", Label: "replacement", Verifier: observerVerifier})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.RegisterObserver(t.Context(), observerVerifier, e.runtime); err != nil {
 		t.Fatal(err)
 	}
-	bound, err := e.s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: e.observer, Key: uuid.NewString(), Action: "bind", ExpectedVersion: provisioned.Version, RuntimeID: e.runtime.RuntimeID, ProjectID: e.project.ID})
+	bound, err := e.s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "bind", ExpectedVersion: provisioned.Version, RuntimeID: e.runtime.RuntimeID, ProjectID: e.project.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.binding, err = e.s.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{ObserverID: e.observer, Key: uuid.NewString(), Action: "enable", ExpectedVer: bound.Version,
-		BindingID: e.binding.ID, JournalID: uuid.NewString(), Verifier: sha256Hex(e.deliveryToken), RuntimeID: e.runtime.RuntimeID,
+	e.binding, err = e.s.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "enable", ExpectedVer: bound.Version,
+		BindingID: e.binding.ID, JournalID: uuid.NewV4().String(), Verifier: sha256Hex(e.deliveryToken), RuntimeID: e.runtime.RuntimeID,
 		ProjectID: e.project.ID, PiSessionID: e.runtime.PiSessionID, InstanceID: mustOwnerInstance(t, e.s), AllowOwnerQuestions: true})
 	if err != nil {
 		t.Fatal(err)
@@ -408,8 +408,8 @@ func mustOwnerInstance(t *testing.T, s *store.Store) string {
 func TestOwnerQuestionListResponseLimit(t *testing.T) {
 	e := newQuestionAPIEnv(t, false)
 	for range 5 {
-		q := e.createQuestion(t, uuid.NewString(), e.task.ID, e.writerID, e.instance, strings.Repeat("\x01", 4096), 200)
-		e.answerQuestion(t, e.task.ID, q.ID, uuid.NewString(), e.instance, strings.Repeat("\x01", 4096), 200)
+		q := e.createQuestion(t, uuid.NewV4().String(), e.task.ID, e.writerID, e.instance, strings.Repeat("\x01", 4096), 200)
+		e.answerQuestion(t, e.task.ID, q.ID, uuid.NewV4().String(), e.instance, strings.Repeat("\x01", 4096), 200)
 	}
 	rows := e.listQuestions(t, e.task.ID, "?instance_id="+e.instance, 200).Questions
 	if len(rows) != 5 {
@@ -444,8 +444,8 @@ func TestOwnerQuestionOpenAPIContract(t *testing.T) {
 
 func TestOwnerQuestionInvalidUTF8OverWire(t *testing.T) {
 	e := newQuestionAPIEnv(t, false)
-	question := e.createQuestion(t, uuid.NewString(), e.task.ID, e.writerID, e.instance, "utf8", 200)
+	question := e.createQuestion(t, uuid.NewV4().String(), e.task.ID, e.writerID, e.instance, "utf8", 200)
 	path := "/v1/tasks/" + e.task.ID + "/questions/" + question.ID + "/answer"
 	body := bytes.ReplaceAll([]byte(fmt.Sprintf(`{"instance_id":%q,"text":"x"}`, e.instance)), []byte("x"), []byte{0xff})
-	e.ownerQuestionRequest(t, http.MethodPost, path, uuid.NewString(), string(body), 400)
+	e.ownerQuestionRequest(t, http.MethodPost, path, uuid.NewV4().String(), string(body), 400)
 }

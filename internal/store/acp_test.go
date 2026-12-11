@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -23,7 +23,7 @@ func board(t *testing.T) workBoard {
 }
 func (b workBoard) act(request, actor, card, action string, in RequestInput) string {
 	b.Helper()
-	r, err := b.MutateRequest(b.Context(), RequestTarget{RequestID: request, Actor: actor, CardID: card, Action: action}, uuid.NewString(), in)
+	r, err := b.MutateRequest(b.Context(), RequestTarget{RequestID: request, Actor: actor, CardID: card, Action: action}, uuid.NewV4().String(), in)
 	if err != nil {
 		b.Fatal(action, err)
 	}
@@ -42,7 +42,7 @@ func (b workBoard) start(request, actor string) *ACPAssignment {
 	if err != nil || a == nil || a.RequestID != request || a.Participant != actor {
 		b.Fatalf("want %s %s, got %+v %v", request, actor, a, err)
 	}
-	if err = b.StartACPPrompt(b.Context(), a, uuid.NewString(), "test-profile"); err != nil {
+	if err = b.StartACPPrompt(b.Context(), a, uuid.NewV4().String(), "test-profile"); err != nil {
 		b.Fatal(err)
 	}
 	b.idle()
@@ -158,7 +158,7 @@ func TestACPOwnerDecisionAllowsIndependentWork(t *testing.T) {
 	next := b.start(other, "coordinator")
 	b.act(other, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "other request served"})
 	b.end(next)
-	_, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: domain.RequestOwner, DecisionID: decision, Action: "answer"}, uuid.NewString(), RequestInput{Choice: "b"})
+	_, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: domain.RequestOwner, DecisionID: decision, Action: "answer"}, uuid.NewV4().String(), RequestInput{Choice: "b"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestACPDirectedTurnPreservesBlockedDevelopment(t *testing.T) {
 	b.end(first)
 	reply := b.start(r, dependent)
 	_, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: r, Actor: dependent, CardID: dependent, Action: "move"},
-		uuid.NewString(), RequestInput{State: "development", ExpectedVersion: 1})
+		uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: 1})
 	if err == nil || !strings.Contains(err.Error(), "unfinished dependency") {
 		t.Fatal("dependency guard", err)
 	}
@@ -303,7 +303,7 @@ func TestACPReassignedCheckoutWaitsForItsPreviousTurn(t *testing.T) {
 	if _, err := b.db.ExecContext(t.Context(), "UPDATE projects SET root_path='/elsewhere' WHERE id=?", b.project); err != nil {
 		t.Fatal(err)
 	}
-	second := workBoard{t, b.Store, uuid.NewString()}
+	second := workBoard{t, b.Store, uuid.NewV4().String()}
 	if _, err := b.db.ExecContext(t.Context(), `INSERT INTO projects(id,root_path,archived,record)
  SELECT ?,?,0,json_set(record,'$.id',?) FROM projects WHERE id=?`, second.project, turn.Workspace, second.project, b.project); err != nil {
 		t.Fatal(err)

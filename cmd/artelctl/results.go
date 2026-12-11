@@ -17,8 +17,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/revmuximport"
 	"github.com/lllypuk/artel/internal/store"
@@ -132,7 +132,7 @@ func validFullSHA(value string) bool {
 
 func resultKey(value string) (string, error) {
 	if value == "" {
-		value = uuid.NewString()
+		value = uuid.NewV4().String()
 	}
 	if !validCanonicalID(value) {
 		return "", errors.New("invalid request-id")

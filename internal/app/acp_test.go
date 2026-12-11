@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
@@ -81,7 +81,7 @@ func exerciseWorker(t *testing.T, mode, cli string) {
 		w.Config.TurnTimeoutSeconds = 2
 	}
 	action := store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}
-	created, err := f.s.MutateRequest(t.Context(), action, uuid.NewString(), store.RequestInput{ProjectID: p.ID, Goal: "write a verified local fixture"})
+	created, err := f.s.MutateRequest(t.Context(), action, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "write a verified local fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func checkSetupDeadline(t *testing.T, f *fixture, p domain.Project, action store
 	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(p.RootPath, "setting-profile")); return e == nil })
 	// Hold the store's single connection across the setup deadline, after
 	// the adapter has negotiated its profile and can send its last reply.
-	_, err := f.s.Apply(t.Context(), store.Mutation{Key: uuid.NewString()}, func(*store.Snapshot) (store.Result, *store.Event, error) {
+	_, err := f.s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(*store.Snapshot) (store.Result, *store.Event, error) {
 		if e := os.WriteFile(filepath.Join(p.RootPath, "continue-setup"), nil, 0o600); e != nil {
 			return store.Result{}, nil, e
 		}
@@ -169,7 +169,7 @@ func checkSetupDeadline(t *testing.T, f *fixture, p domain.Project, action store
 		return len(items) == 1 && strings.Contains(string(items[0]), "timed out during prompt setup")
 	})
 	action.Action, action.RequestID = "create", ""
-	_, err = f.s.MutateRequest(t.Context(), action, uuid.NewString(), store.RequestInput{ProjectID: p.ID, Goal: "serve another request after the timeout"})
+	_, err = f.s.MutateRequest(t.Context(), action, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "serve another request after the timeout"})
 	if err != nil {
 		t.Fatal(err)
 	}

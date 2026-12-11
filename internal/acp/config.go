@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/local"
 )
 

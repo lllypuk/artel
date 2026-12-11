@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -211,7 +211,7 @@ func (t *requestTx) mutate(in RequestInput) (any, error) {
 		if err := t.writableProject(in.ProjectID); err != nil {
 			return nil, err
 		}
-		r := domain.Request{ID: uuid.NewString(), ProjectID: in.ProjectID, Goal: in.Goal, State: "todo", Coordinator: domain.Coordinator, CreatedAt: t.now}
+		r := domain.Request{ID: uuid.NewV4().String(), ProjectID: in.ProjectID, Goal: in.Goal, State: "todo", Coordinator: domain.Coordinator, CreatedAt: t.now}
 		return r, t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID)
 	}
 	if err := t.writableProject(t.request.ProjectID); err != nil {
@@ -331,7 +331,7 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 			return nil, err
 		}
 	}
-	id := uuid.NewString()
+	id := uuid.NewV4().String()
 	c := domain.RequestCard{ID: id, RequestID: t.RequestID, Developer: id, Title: in.Title, State: "planned", Version: 1, DependsOn: append([]string{}, in.DependsOn...)}
 	return c, t.write("INSERT INTO request_cards(record,id,request_id) VALUES(?,?,?)", c, id, t.RequestID)
 }
@@ -401,7 +401,7 @@ func (t *requestTx) message(in RequestInput) (any, error) {
 	if err := t.participant(in.Recipient); err != nil {
 		return nil, err
 	}
-	m := domain.ChannelMessage{ID: uuid.NewString(), RequestID: t.RequestID, Author: t.Actor, Recipient: in.Recipient, Text: in.Text, CreatedAt: t.now}
+	m := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: t.RequestID, Author: t.Actor, Recipient: in.Recipient, Text: in.Text, CreatedAt: t.now}
 	return m, t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", m, m.ID, t.RequestID)
 }
 
@@ -416,7 +416,7 @@ func (t *requestTx) ask(in RequestInput) (any, error) {
 		}
 		seen[option] = true
 	}
-	d := domain.RequestDecision{ID: uuid.NewString(), RequestID: t.RequestID, Author: t.Actor, Recipient: domain.RequestOwner, Question: in.Question, Scope: in.Scope, Options: in.Options, Recommendation: in.Recommendation, CreatedAt: t.now}
+	d := domain.RequestDecision{ID: uuid.NewV4().String(), RequestID: t.RequestID, Author: t.Actor, Recipient: domain.RequestOwner, Question: in.Question, Scope: in.Scope, Options: in.Options, Recommendation: in.Recommendation, CreatedAt: t.now}
 	return d, t.write("INSERT INTO request_decisions(record,id,request_id) VALUES(?,?,?)", d, d.ID, t.RequestID)
 }
 

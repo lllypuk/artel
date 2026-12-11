@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	_ "embed"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -39,7 +39,7 @@ func reconcileV8Reviews(ctx context.Context, tx *sql.Tx) error {
 		if r.wake {
 			_, err = tx.ExecContext(ctx, "UPDATE acp_assignments SET wake=wake+1 WHERE request_id=? AND participant='coordinator'", r.request)
 		} else {
-			note := domain.ChannelMessage{ID: uuid.NewString(), RequestID: r.request, Author: "arteld", Recipient: domain.RequestOwner,
+			note := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: r.request, Author: "arteld", Recipient: domain.RequestOwner,
 				Text:      "ACP upgrade found a card awaiting review. Its handoff could not be established. Inspect the cards and channel, then message the coordinator with the verified next action.",
 				CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 			err = t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", note, note.ID, r.request)

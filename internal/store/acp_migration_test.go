@@ -6,8 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 // Open through the normal upgrade path after populating the historical v8
@@ -25,7 +24,7 @@ func newV8Board(t *testing.T) (workBoard, func() workBoard) {
 		}
 	}
 	s := &Store{db: db}
-	if _, err := db.ExecContext(t.Context(), "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewString()); err != nil {
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewV4().String()); err != nil {
 		t.Fatal(err)
 	}
 	project, _ := seedAt(t, s, t.TempDir())
@@ -46,7 +45,7 @@ func newV8Board(t *testing.T) (workBoard, func() workBoard) {
 }
 
 func TestACPV8MigrationContinuesProjectRotation(t *testing.T) {
-	a1, a2, b1 := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	a1, a2, b1 := uuid.NewV4().String(), uuid.NewV4().String(), uuid.NewV4().String()
 	old, upgrade := newV8Board(t)
 	old.sql(`
 INSERT INTO work_requests SELECT 'A',id,json_object('id','A','project_id',id,'state','in_progress') FROM projects;
@@ -102,7 +101,7 @@ func (b workBoard) legacyAction(r, actor, card, action string, in RequestInput) 
 	if err != nil {
 		b.Fatal(err)
 	}
-	m := Mutation{Key: uuid.NewString(), Method: "ACP", Path: action, Hash: observerHash(struct {
+	m := Mutation{Key: uuid.NewV4().String(), Method: "ACP", Path: action, Hash: observerHash(struct {
 		Target RequestTarget
 		Input  RequestInput
 	}{target, in})}
@@ -182,7 +181,7 @@ func (v v8Review) finishReview(b workBoard) {
 func TestACPV8MigrationRecoversCompletionAcrossArchive(t *testing.T) {
 	old, upgrade := newV8Board(t)
 	v := legacyReviews(old, false, nil)
-	claim := uuid.NewString()
+	claim := uuid.NewV4().String()
 	old.sql("UPDATE acp_assignments SET phase='running',handed_off=2,claim=? WHERE participant='coordinator'", claim)
 	archiveProject(t, old.Store, old.project, true)
 	b := upgrade()
@@ -263,7 +262,7 @@ func TestACPV8MigrationPreservesWakeBehindBlockAndDecision(t *testing.T) {
 	v := legacyReviews(old, false, nil)
 	id := old.legacyAction(v.request, "coordinator", "", "ask", RequestInput{Question: "which option?", Scope: "project", Options: []string{"A", "B"}, Recommendation: "A"})
 	v.message("owner", v.second)
-	claim := uuid.NewString()
+	claim := uuid.NewV4().String()
 	old.sql("UPDATE acp_assignments SET phase='running',claim=?,claim_wake=wake,consumed=wake WHERE participant=?", claim, v.second)
 	if err := old.FinishACP(t.Context(), &ACPAssignment{RequestID: v.request, Participant: v.second, Claim: claim}, unknownACP); err != nil {
 		t.Fatal(err)
@@ -276,7 +275,7 @@ func TestACPV8MigrationPreservesWakeBehindBlockAndDecision(t *testing.T) {
 	b.act(v.request, v.second, "", "message", RequestInput{Recipient: "owner", Text: "candidate confirmed"})
 	b.end(d)
 	b.idle()
-	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: v.request, Actor: "owner", DecisionID: id, Action: "answer"}, uuid.NewString(), RequestInput{Choice: "A"}); err != nil {
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: v.request, Actor: "owner", DecisionID: id, Action: "answer"}, uuid.NewV4().String(), RequestInput{Choice: "A"}); err != nil {
 		t.Fatal(err)
 	}
 	v.finishReview(b)
@@ -315,7 +314,7 @@ func TestACPV8MigrationLeavesUncertainRunningTurnToRecovery(t *testing.T) {
 	old, upgrade := newV8Board(t)
 	v := legacyReviews(old, false, nil)
 	v.message("owner", "coordinator")
-	claim := uuid.NewString()
+	claim := uuid.NewV4().String()
 	old.sql("UPDATE acp_assignments SET phase='running',consumed=wake,claim_wake=wake,claim=? WHERE participant='coordinator'", claim)
 	v.message("coordinator", "owner")
 	old.sql("UPDATE acp_assignments SET handed_off=1 WHERE participant='coordinator'")

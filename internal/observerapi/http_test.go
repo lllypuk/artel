@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"uuid"
 
 	"github.com/getkin/kin-openapi/openapi3"
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/observerapi"
@@ -31,14 +31,14 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	f := &fixture{s: s, token: strings.Repeat("ab", 32), ownerToken: strings.Repeat("cd", 32), id: uuid.NewString()}
+	f := &fixture{s: s, token: strings.Repeat("ab", 32), ownerToken: strings.Repeat("cd", 32), id: uuid.NewV4().String()}
 	f.owner = api.Protect(f.ownerToken, "127.0.0.1:7331", api.New(t.Context(), s))
 	f.observer = observerapi.New(s)
 	f.contract, e = openapi3.NewLoader().LoadFromFile("../../api/observer-openapi.yaml")
 	if e != nil {
 		t.Fatal(e)
 	}
-	f.request(t, false, "PUT", "/v1/observers/"+f.id, f.ownerToken, uuid.NewString(), local.ObserverProvision{Label: "Fictional", Verifier: local.TokenVerifier(f.token)}, 200)
+	f.request(t, false, "PUT", "/v1/observers/"+f.id, f.ownerToken, uuid.NewV4().String(), local.ObserverProvision{Label: "Fictional", Verifier: local.TokenVerifier(f.token)}, 200)
 	return f
 }
 func (f *fixture) request(t *testing.T, observer bool, method, path, token, key string, body any, status int) []byte {
@@ -97,7 +97,7 @@ func (f *fixture) request(t *testing.T, observer bool, method, path, token, key 
 	return w.Body.Bytes()
 }
 func reg() store.ObserverRegistration {
-	return store.ObserverRegistration{RuntimeID: uuid.NewString(), PiSessionID: uuid.NewString(), Reason: "startup", PiVersion: "1.5.2", BridgeVersion: "0.1.0", Cwd: "/fictional"}
+	return store.ObserverRegistration{RuntimeID: uuid.NewV4().String(), PiSessionID: uuid.NewV4().String(), Reason: "startup", PiVersion: "1.5.2", BridgeVersion: "0.1.0", Cwd: "/fictional"}
 }
 func TestObserverAuthenticationMatrix(t *testing.T) {
 	f := newFixture(t)
@@ -118,11 +118,11 @@ func TestObserverAuthenticationMatrix(t *testing.T) {
 		if suffix == "" {
 			method = "PUT"
 		}
-		f.request(t, false, method, "/v1/observers/"+f.id+suffix, f.token, uuid.NewString(), `{}`, 401)
+		f.request(t, false, method, "/v1/observers/"+f.id+suffix, f.token, uuid.NewV4().String(), `{}`, 401)
 	}
 	f.request(t, true, "POST", "/observer/v1/register", f.token, "", r, 200)
 	f.request(t, true, "GET", "/observer/v1/context?runtime_id="+r.RuntimeID, f.token, "", nil, 200)
-	f.request(t, false, "POST", "/v1/observers/"+f.id+"/revoke", f.ownerToken, uuid.NewString(), `{"expected_version":1}`, 200)
+	f.request(t, false, "POST", "/v1/observers/"+f.id+"/revoke", f.ownerToken, uuid.NewV4().String(), `{"expected_version":1}`, 200)
 	f.request(t, true, "POST", "/observer/v1/register", f.token, "", r, 401)
 	f.request(t, true, "GET", "/observer/v1/context?runtime_id="+r.RuntimeID, f.token, "", nil, 401)
 	f.request(t, true, "PUT", "/observer/v1/report", f.token, "", store.ObserverReport{RuntimeID: r.RuntimeID, ReportSeq: 1, Activity: "idle", Lifecycle: "running"}, 401)
@@ -174,10 +174,10 @@ func TestObserverStrictBoundary(t *testing.T) {
 	f.request(t, true, "POST", "/observer/v1/register", f.token, "", runtime, 200)
 	for _, fields := range []string{`"expected_version":null`, `"expected_version":1,"unexpected":true`, `"expected_version":1,"expected_version":1`} {
 		body := `{"expected_runtime_ids":["` + runtime.RuntimeID + `"],` + fields + `}`
-		f.request(t, false, "POST", "/v1/observers/"+f.id+"/prune", f.ownerToken, uuid.NewString(), body, 400)
+		f.request(t, false, "POST", "/v1/observers/"+f.id+"/prune", f.ownerToken, uuid.NewV4().String(), body, 400)
 	}
 	f.request(t, true, "GET", "/observer/v1/context?runtime_id=not-uuid", f.token, "", nil, 400)
-	f.request(t, true, "GET", "/observer/v1/context?runtime_id="+uuid.NewString()+"&runtime_id="+uuid.NewString(), f.token, "", nil, 400)
+	f.request(t, true, "GET", "/observer/v1/context?runtime_id="+uuid.NewV4().String()+"&runtime_id="+uuid.NewV4().String(), f.token, "", nil, 400)
 	for _, path := range []string{"/v1/snapshot", "/observer//v1/context", "/observer/v1/../context", "/observer/v1/register", "/observer/v1/files?path=/tmp/fictional"} {
 		f.request(t, true, "GET", path, f.token, "", nil, 404)
 	}
@@ -208,7 +208,7 @@ func TestObserverReplayForeignRuntimeAndRate(t *testing.T) {
 	f.request(t, true, "PUT", "/observer/v1/report", f.token, "", report, 429)
 	foreign := reg()
 	otherToken := strings.Repeat("ef", 32)
-	_, err := f.s.MutateObserver(t.Context(), store.ObserverOwnerMutation{Action: "provision", Key: uuid.NewString(), ObserverID: uuid.NewString(), Label: "Other", Verifier: local.TokenVerifier(otherToken)})
+	_, err := f.s.MutateObserver(t.Context(), store.ObserverOwnerMutation{Action: "provision", Key: uuid.NewV4().String(), ObserverID: uuid.NewV4().String(), Label: "Other", Verifier: local.TokenVerifier(otherToken)})
 	if err != nil {
 		t.Fatal(err)
 	}

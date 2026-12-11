@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -70,7 +70,7 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	t.Cleanup(func() { _ = f.store.Close() })
 	f.project = eventProject(t, f.store)
 	create := func() domain.Request {
-		return workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewString(), map[string]string{"project_id": f.project, "goal": "Explicit goal"}, 200))
+		return workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{"project_id": f.project, "goal": "Explicit goal"}, 200))
 	}
 	r, other := create(), create()
 	path := "/acp/v1/requests/" + r.ID
@@ -83,10 +83,10 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	}
 	coord := credential(path, domain.Coordinator)
 	start := map[string]string{}
-	f.call(f.owner, "POST", path+"/start", uuid.NewString(), start, 403)
-	f.call(coord, "POST", path+"/start", uuid.NewString(), start, 200)
-	card := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewString(), map[string]string{"title": "Build"}, 200))
-	dep := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewString(), map[string]any{"title": "Check", "depends_on": []string{card.ID}}, 200))
+	f.call(f.owner, "POST", path+"/start", uuid.NewV4().String(), start, 403)
+	f.call(coord, "POST", path+"/start", uuid.NewV4().String(), start, 200)
+	card := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewV4().String(), map[string]string{"title": "Build"}, 200))
+	dep := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewV4().String(), map[string]any{"title": "Check", "depends_on": []string{card.ID}}, 200))
 	dev := credential(path, card.Developer)
 	depDev := credential(path, dep.Developer)
 	f.call(dev, "GET", "/v1/snapshot", "", nil, 401)
@@ -97,7 +97,7 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	if len(page.Items) != 1 || workDecode[domain.RequestCard](t, page.Items[0]).ID != card.ID {
 		t.Fatal("developer board not scoped")
 	}
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	message := map[string]string{"recipient": "coordinator", "text": "Which fixture?"}
 	first := f.call(dev, "POST", path+"/channel", key, message, 200)
 	msg := workDecode[domain.ChannelMessage](t, first)
@@ -107,14 +107,14 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	f.call(dev, "POST", otherPath+"/channel", key, message, 401)
 	f.call(depDev, "POST", path+"/channel", key, message, 409)
 	f.call(dev, "POST", path+"/channel", key, map[string]string{"recipient": "coordinator", "text": "Changed"}, 409)
-	f.call(coord, "POST", path+"/channel", uuid.NewString(), map[string]string{"recipient": card.ID, "text": "Use local fixture"}, 200)
+	f.call(coord, "POST", path+"/channel", uuid.NewV4().String(), map[string]string{"recipient": card.ID, "text": "Use local fixture"}, 200)
 	trans := func(who app.RequestCredential, id, state string, version int64, extra map[string]string, want int) {
 		t.Helper()
 		body := map[string]any{"state": state, "expected_version": version}
 		for k, v := range extra {
 			body[k] = v
 		}
-		f.call(who, "POST", path+"/cards/"+id+"/transition", uuid.NewString(), body, want)
+		f.call(who, "POST", path+"/cards/"+id+"/transition", uuid.NewV4().String(), body, want)
 	}
 	trans(depDev, dep.ID, "development", 1, nil, 409)
 	trans(dev, dep.ID, "development", 1, nil, 403)
@@ -128,23 +128,23 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	trans(dev, card.ID, "review", 4, map[string]string{"revision": sha}, 200)
 	trans(dev, card.ID, "done", 5, nil, 200)
 	trans(coord, dep.ID, "done", 1, map[string]string{"reason": "Verified the fixture against the card", "revision": sha}, 200)
-	decision := workDecode[domain.RequestDecision](t, f.call(coord, "POST", path+"/decisions", uuid.NewString(), map[string]any{"question": "Which spelling?", "options": []string{"one", "two"}, "recommendation": "one", "scope": "public flag"}, 200))
+	decision := workDecode[domain.RequestDecision](t, f.call(coord, "POST", path+"/decisions", uuid.NewV4().String(), map[string]any{"question": "Which spelling?", "options": []string{"one", "two"}, "recommendation": "one", "scope": "public flag"}, 200))
 	integrated := strings.Repeat("c", 40)
 	closeBody := map[string]any{"revision": integrated, "verification": "CLI scenario passed on this revision", "card_versions": []string{card.ID + "@6", dep.ID + "@2"}}
-	f.call(coord, "POST", path+"/close", uuid.NewString(), closeBody, 409)
+	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), closeBody, 409)
 	f.reopen()
 	if replay := f.call(dev, "POST", path+"/channel", key, message, 200); !bytes.Equal(replay, first) {
 		t.Fatal("restart changed receipt")
 	}
 	f.checkChannelPage(path, depDev, card.ID)
 	answerPath := path + "/decisions/" + decision.ID + "/answer"
-	f.call(dev, "POST", answerPath, uuid.NewString(), map[string]string{"choice": "two"}, 403)
-	answered := workDecode[domain.RequestDecision](t, f.call(f.owner, "POST", answerPath, uuid.NewString(), map[string]string{"choice": "two"}, 200))
+	f.call(dev, "POST", answerPath, uuid.NewV4().String(), map[string]string{"choice": "two"}, 403)
+	answered := workDecode[domain.RequestDecision](t, f.call(f.owner, "POST", answerPath, uuid.NewV4().String(), map[string]string{"choice": "two"}, 200))
 	if answered.AnsweredBy != "owner" || answered.Scope != "public flag" || answered.Author != "coordinator" || answered.Recipient != "owner" {
 		t.Fatal(answered)
 	}
-	f.call(coord, "POST", path+"/close", uuid.NewString(), map[string]string{"revision": oldSHA, "verification": "stale revision"}, 409)
-	f.call(coord, "POST", path+"/close", uuid.NewString(), closeBody, 200)
+	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]string{"revision": oldSHA, "verification": "stale revision"}, 409)
+	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), closeBody, 200)
 	f.checkOutcome(path, card.ID, dev, integrated, closeBody["verification"].(string))
 }
 
@@ -179,8 +179,8 @@ func TestRequestBearerMustBeCanonicalAndDatabaseBound(t *testing.T) {
 	const host = "127.0.0.1:7331"
 	owner := "test-owner"
 	handler := Protect(owner, host, h)
-	id := uuid.NewString()
-	for _, auth := range []string{"test-owner", "bearer test-owner", "Bearer  test-owner", "Bearer " + app.NewRequestCredential(owner, uuid.NewString(), id, "coordinator").Token} {
+	id := uuid.NewV4().String()
+	for _, auth := range []string{"test-owner", "bearer test-owner", "Bearer  test-owner", "Bearer " + app.NewRequestCredential(owner, uuid.NewV4().String(), id, "coordinator").Token} {
 		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.Host = host
 			r.Header.Set("Authorization", auth)

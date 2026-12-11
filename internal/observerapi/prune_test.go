@@ -4,15 +4,14 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 func TestOwnerPruneExactSet(t *testing.T) {
 	f := newFixture(t)
 	a, b := reg(), reg()
 	path := "/v1/observers/" + f.id
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	prune := func(body any, status int) []byte {
 		return f.request(t, false, "POST", path+"/prune", f.ownerToken, key, body, status)
 	}
@@ -21,12 +20,12 @@ func TestOwnerPruneExactSet(t *testing.T) {
 	}
 	f.request(t, true, "POST", "/observer/v1/register", f.token, "", a, 200)
 	f.request(t, true, "POST", "/observer/v1/register", f.token, "", b, 200)
-	for _, list := range []string{`null`, `[]`, `"wrong"`, `[42]`, `[null]`, `["junk"]`, `["` + uuid.Nil.String() + `"]`, `["ABCDEF00-1111-4111-8111-111111111111"]`, fmt.Sprintf(`[%q,%q]`, a.RuntimeID, a.RuntimeID)} {
+	for _, list := range []string{`null`, `[]`, `"wrong"`, `[42]`, `[null]`, `["junk"]`, `["` + uuid.Nil().String() + `"]`, `["ABCDEF00-1111-4111-8111-111111111111"]`, fmt.Sprintf(`[%q,%q]`, a.RuntimeID, a.RuntimeID)} {
 		prune(`{"expected_version":1,"expected_runtime_ids":`+list+`}`, 400)
 	}
 	tooMany := make([]string, 9)
 	for i := range tooMany {
-		tooMany[i] = uuid.NewString()
+		tooMany[i] = uuid.NewV4().String()
 	}
 	prune(payload(1, tooMany...), 400)
 	prune(`{"expected_version":1}`, 400)
@@ -43,7 +42,7 @@ func TestOwnerPruneExactSet(t *testing.T) {
 		}
 	}
 	prune(`{"expected_version":1}`, 400)
-	key = uuid.NewString()
+	key = uuid.NewV4().String()
 	if got := prune(payload(2, a.RuntimeID), 409); !bytes.Contains(got, []byte(`"version_conflict"`)) {
 		t.Fatal(string(got))
 	}

@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -21,7 +21,7 @@ type questionEnv struct {
 
 func mustQuestionEnv(t *testing.T, s *Store) questionEnv {
 	t.Helper()
-	p, task := seedAt(t, s, "/questions/"+uuid.NewString())
+	p, task := seedAt(t, s, "/questions/"+uuid.NewV4().String())
 	observer, verifier, owner := mustObserver(t, s)
 	runtime := mustRegister(t, s, verifier)
 	owner = mustOwner(t, s, observer, "bind", owner.Version, runtime.RuntimeID, p.ID)
@@ -30,15 +30,15 @@ func mustQuestionEnv(t *testing.T, s *Store) questionEnv {
 		t.Fatal(err)
 	}
 	binding, err := s.MutateDeliveryBinding(t.Context(), DeliveryOwnerMutation{
-		ObserverID: observer, Key: uuid.NewString(), Action: "enable", ExpectedVer: owner.Version,
-		BindingID: uuid.NewString(), JournalID: uuid.NewString(), Verifier: observerHash(uuid.NewString()),
+		ObserverID: observer, Key: uuid.NewV4().String(), Action: "enable", ExpectedVer: owner.Version,
+		BindingID: uuid.NewV4().String(), JournalID: uuid.NewV4().String(), Verifier: observerHash(uuid.NewV4().String()),
 		RuntimeID: runtime.RuntimeID, ProjectID: p.ID, PiSessionID: runtime.PiSessionID,
 		InstanceID: snap.InstanceID, AllowOwnerQuestions: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	if err := s.DeliveryAttach(t.Context(), binding.ID, snap.InstanceID, writer, "", binding.JournalID, runtime.RuntimeID, runtime.PiSessionID, DeliveryOwnerQuestionsCapability); err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func questionByID(t *testing.T, s *Store, taskID, instanceID, questionID string)
 func TestOwnerQuestionCreateReplayAndScope(t *testing.T) {
 	s := openTest(t)
 	e := mustQuestionEnv(t, s)
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	first := e.mustCreate(t, s, key, "line one\r\n\x01")
 	replayed, err := e.create(t, s, key, e.task.ID, e.writer, "line one\r\n\x01")
 	if err != nil || replayed != first {
@@ -120,7 +120,7 @@ func TestOwnerQuestionCreateReplayAndScope(t *testing.T) {
 	}
 	// Writer identity is authenticated on every call but is not part of the
 	// canonical payload. A replacement writer can recover the lost ACK.
-	replacement := uuid.NewString()
+	replacement := uuid.NewV4().String()
 	if err := s.DeliveryAttach(t.Context(), e.binding.ID, e.instance, replacement, e.writer, e.binding.JournalID, e.runtime.RuntimeID, e.runtime.PiSessionID, DeliveryOwnerQuestionsCapability); err != nil {
 		t.Fatal(err)
 	}
@@ -128,22 +128,22 @@ func TestOwnerQuestionCreateReplayAndScope(t *testing.T) {
 	if err != nil || replayed != first {
 		t.Fatalf("replacement replay: %+v %v", replayed, err)
 	}
-	if _, err := e.create(t, s, uuid.NewString(), e.task.ID, e.writer, "stale writer"); !observerIs(err, "owner_conflict") {
+	if _, err := e.create(t, s, uuid.NewV4().String(), e.task.ID, e.writer, "stale writer"); !observerIs(err, "owner_conflict") {
 		t.Fatalf("stale writer: %v", err)
 	}
-	foreign := OwnerQuestionCreate{Key: key, InstanceID: uuid.NewString(), TaskID: e.task.ID, WriterID: replacement, Text: "line one\r\n\x01"}
+	foreign := OwnerQuestionCreate{Key: key, InstanceID: uuid.NewV4().String(), TaskID: e.task.ID, WriterID: replacement, Text: "line one\r\n\x01"}
 	if _, err := s.CreateOwnerQuestion(t.Context(), e.binding.ID, foreign); !observerIs(err, "instance_mismatch") {
 		t.Fatalf("foreign instance replay: %v", err)
 	}
-	_, foreignTask := seedAt(t, s, "/questions/foreign/"+uuid.NewString())
+	_, foreignTask := seedAt(t, s, "/questions/foreign/"+uuid.NewV4().String())
 	if _, err := e.create(t, s, key, foreignTask.ID, replacement, "foreign project"); !observerIs(err, "assignment_mismatch") {
 		t.Fatalf("foreign project: %v", err)
 	}
-	if _, err := e.create(t, s, uuid.NewString(), uuid.NewString(), replacement, "missing"); !observerIs(err, "not_found") {
+	if _, err := e.create(t, s, uuid.NewV4().String(), uuid.NewV4().String(), replacement, "missing"); !observerIs(err, "not_found") {
 		t.Fatalf("missing task: %v", err)
 	}
 	for _, text := range []string{"", "nul\x00", string([]byte{0xff}), strings.Repeat("x", questionMaxText+1)} {
-		if _, err := e.create(t, s, uuid.NewString(), e.task.ID, replacement, text); !observerIs(err, "invalid_request") {
+		if _, err := e.create(t, s, uuid.NewV4().String(), e.task.ID, replacement, text); !observerIs(err, "invalid_request") {
 			t.Fatalf("invalid question text: %v", err)
 		}
 	}
@@ -152,7 +152,7 @@ func TestOwnerQuestionCreateReplayAndScope(t *testing.T) {
 	}
 	// No readiness heartbeat is needed for owner answers, and no question or
 	// answer text enters domain events or observer telemetry.
-	answerKey := uuid.NewString()
+	answerKey := uuid.NewV4().String()
 	answer := e.mustAnswer(t, s, first.ID, answerKey, "answer without ready")
 	if answer.MessageID == "" {
 		t.Fatal("empty answer message")
@@ -171,10 +171,10 @@ func TestOwnerQuestionRequiresOptInAndAttachedCapability(t *testing.T) {
 	t.Run("plain grant", func(t *testing.T) {
 		s := openTest(t)
 		plain := mustDeliveryEnv(t, s)
-		writer := uuid.NewString()
+		writer := uuid.NewV4().String()
 		plain.mustAttachReady(t, s, writer, "")
 		_, err := s.CreateOwnerQuestion(t.Context(), plain.binding.ID, OwnerQuestionCreate{
-			Key: uuid.NewString(), InstanceID: plain.instance, TaskID: plain.task.ID, WriterID: writer, Text: "not opted in",
+			Key: uuid.NewV4().String(), InstanceID: plain.instance, TaskID: plain.task.ID, WriterID: writer, Text: "not opted in",
 		})
 		if !observerIs(err, "capability_required") {
 			t.Fatalf("plain grant: %v", err)
@@ -196,8 +196,8 @@ func TestOwnerQuestionRequiresOptInAndAttachedCapability(t *testing.T) {
 func checkOwnerQuestionAnswerReplay(t *testing.T) {
 	s := openTest(t)
 	e := mustQuestionEnv(t, s)
-	question := e.mustCreate(t, s, uuid.NewString(), "immutable question")
-	key := uuid.NewString()
+	question := e.mustCreate(t, s, uuid.NewV4().String(), "immutable question")
+	key := uuid.NewV4().String()
 	first := e.mustAnswer(t, s, question.ID, key, "exact answer")
 	replayed, err := e.answer(t, s, question.ID, key, "exact answer")
 	if err != nil || replayed != first {
@@ -206,7 +206,7 @@ func checkOwnerQuestionAnswerReplay(t *testing.T) {
 	if _, err := e.answer(t, s, question.ID, key, "different answer"); !observerIs(err, "idempotency_conflict") {
 		t.Fatalf("changed answer replay: %v", err)
 	}
-	if _, err := e.answer(t, s, question.ID, uuid.NewString(), "second answer"); !observerIs(err, "closed") {
+	if _, err := e.answer(t, s, question.ID, uuid.NewV4().String(), "second answer"); !observerIs(err, "closed") {
 		t.Fatalf("second answer: %v", err)
 	}
 	stored := questionByID(t, s, e.task.ID, e.instance, question.ID)
@@ -229,12 +229,12 @@ func checkOwnerQuestionAnswerReplay(t *testing.T) {
 func checkOwnerQuestionAnswerRollback(t *testing.T) {
 	s := openTest(t)
 	e := mustQuestionEnv(t, s)
-	question := e.mustCreate(t, s, uuid.NewString(), "rollback question")
+	question := e.mustCreate(t, s, uuid.NewV4().String(), "rollback question")
 	if _, err := s.db.ExecContext(t.Context(), `CREATE TRIGGER fail_question_answer_receipt BEFORE INSERT ON delivery_receipts
 			WHEN NEW.principal LIKE 'question.answer:%' BEGIN SELECT RAISE(ABORT,'injected answer receipt failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	rollbackKey := uuid.NewString()
+	rollbackKey := uuid.NewV4().String()
 	if _, err := e.answer(t, s, question.ID, rollbackKey, "rollback answer"); err == nil {
 		t.Fatal("injected answer failure succeeded")
 	}
@@ -257,8 +257,8 @@ func checkOwnerQuestionAnswerTextValidation(t *testing.T) {
 	s := openTest(t)
 	e := mustQuestionEnv(t, s)
 	for _, text := range []string{"", "nul\x00", string([]byte{0xff}), strings.Repeat("x", questionMaxText+1)} {
-		question := e.mustCreate(t, s, uuid.NewString(), "text validation")
-		if _, err := e.answer(t, s, question.ID, uuid.NewString(), text); !observerIs(err, "invalid_request") {
+		question := e.mustCreate(t, s, uuid.NewV4().String(), "text validation")
+		if _, err := e.answer(t, s, question.ID, uuid.NewV4().String(), text); !observerIs(err, "invalid_request") {
 			t.Fatalf("invalid answer text: %v", err)
 		}
 	}
@@ -273,7 +273,7 @@ func TestOwnerQuestionAnswerReplayAndAtomicRollback(t *testing.T) {
 func TestOwnerQuestionConcurrentAnswersAndAssignmentRace(t *testing.T) {
 	s := openTest(t)
 	e := mustQuestionEnv(t, s)
-	question := e.mustCreate(t, s, uuid.NewString(), "one answer only")
+	question := e.mustCreate(t, s, uuid.NewV4().String(), "one answer only")
 	second, err := Open(t.Context(), s.dbPathForTest(t))
 	if err != nil {
 		t.Fatal(err)
@@ -284,7 +284,7 @@ func TestOwnerQuestionConcurrentAnswersAndAssignmentRace(t *testing.T) {
 	for _, target := range []*Store{s, second} {
 		wg.Go(func() {
 			_, err := target.AnswerOwnerQuestion(t.Context(), e.task.ID, question.ID, OwnerQuestionAnswer{
-				Key: uuid.NewString(), InstanceID: e.instance, Text: "competing answer",
+				Key: uuid.NewV4().String(), InstanceID: e.instance, Text: "competing answer",
 			})
 			results <- err
 		})
@@ -304,10 +304,10 @@ func TestOwnerQuestionConcurrentAnswersAndAssignmentRace(t *testing.T) {
 	}
 	// Rebinding is serialized by SQLite with answer creation and permanently
 	// revokes the old grant. No answer can be created under the stale assignment.
-	other := e.mustCreate(t, s, uuid.NewString(), "revoke race")
+	other := e.mustCreate(t, s, uuid.NewV4().String(), "revoke race")
 	runtime := mustRegister(t, s, e.observerVerifier)
 	mustOwner(t, s, e.observer, "bind", observerView(t, s).Version, runtime.RuntimeID, e.project.ID)
-	if _, err := e.answer(t, s, other.ID, uuid.NewString(), "stale assignment"); !observerIs(err, "closed") {
+	if _, err := e.answer(t, s, other.ID, uuid.NewV4().String(), "stale assignment"); !observerIs(err, "closed") {
 		t.Fatalf("answer after assignment change: %v", err)
 	}
 	if got := questionByID(t, s, e.task.ID, e.instance, other.ID); got.Status != "closed" {
@@ -321,11 +321,11 @@ func seedMixedQuestionQueue(t *testing.T, s *Store, e questionEnv) (questionIDs,
 		t.Fatal(err)
 	}
 	for i := range 7 {
-		q := e.mustCreate(t, s, uuid.NewString(), "question-"+string(rune('a'+i)))
+		q := e.mustCreate(t, s, uuid.NewV4().String(), "question-"+string(rune('a'+i)))
 		questionIDs = append(questionIDs, q.ID)
-		commissionIDs = append(commissionIDs, e.mustAppend(t, s, "commission-"+uuid.NewString()).ID)
+		commissionIDs = append(commissionIDs, e.mustAppend(t, s, "commission-"+uuid.NewV4().String()).ID)
 		if i%2 == 0 {
-			e.mustAnswer(t, s, q.ID, uuid.NewString(), "answer-"+uuid.NewString())
+			e.mustAnswer(t, s, q.ID, uuid.NewV4().String(), "answer-"+uuid.NewV4().String())
 		}
 	}
 	return questionIDs, commissionIDs
@@ -369,7 +369,7 @@ func TestOwnerQuestionPaginationAndLegacyMessageFiltering(t *testing.T) {
 	if err != nil || len(refresh) != 2 || refresh[0].ID != questionIDs[0] || refresh[1].ID != questionIDs[6] {
 		t.Fatalf("question ID refresh: %+v %v", refresh, err)
 	}
-	if _, err := s.ListOwnerQuestions(t.Context(), e.task.ID, uuid.NewString(), 0, 0, []string{questionIDs[0]}); !observerIs(err, "instance_mismatch") {
+	if _, err := s.ListOwnerQuestions(t.Context(), e.task.ID, uuid.NewV4().String(), 0, 0, []string{questionIDs[0]}); !observerIs(err, "instance_mismatch") {
 		t.Fatalf("foreign database refresh: %v", err)
 	}
 	messages := walkDeliveryPages(t, s, e.task.ID, 2)
@@ -415,16 +415,16 @@ func prepareQuestionLifecycle(t *testing.T, s *Store, e questionEnv) questionLif
 		t.Fatal(err)
 	}
 	state := questionLifecycleState{
-		pendingQuestion:  e.mustCreate(t, s, uuid.NewString(), "pending"),
-		spentQuestion:    e.mustCreate(t, s, uuid.NewString(), "spent but unverified"),
-		verifiedQuestion: e.mustCreate(t, s, uuid.NewString(), "verified"),
-		observedQuestion: e.mustCreate(t, s, uuid.NewString(), "observed"),
-		openQuestion:     e.mustCreate(t, s, uuid.NewString(), "unanswered"),
+		pendingQuestion:  e.mustCreate(t, s, uuid.NewV4().String(), "pending"),
+		spentQuestion:    e.mustCreate(t, s, uuid.NewV4().String(), "spent but unverified"),
+		verifiedQuestion: e.mustCreate(t, s, uuid.NewV4().String(), "verified"),
+		observedQuestion: e.mustCreate(t, s, uuid.NewV4().String(), "observed"),
+		openQuestion:     e.mustCreate(t, s, uuid.NewV4().String(), "unanswered"),
 	}
-	state.pendingAnswer = e.mustAnswer(t, s, state.pendingQuestion.ID, uuid.NewString(), "pending answer")
-	state.spentAnswer = e.mustAnswer(t, s, state.spentQuestion.ID, uuid.NewString(), "unspent answer")
-	state.verifiedAnswer = e.mustAnswer(t, s, state.verifiedQuestion.ID, uuid.NewString(), "verified answer")
-	state.observedAnswer = e.mustAnswer(t, s, state.observedQuestion.ID, uuid.NewString(), "observed answer")
+	state.pendingAnswer = e.mustAnswer(t, s, state.pendingQuestion.ID, uuid.NewV4().String(), "pending answer")
+	state.spentAnswer = e.mustAnswer(t, s, state.spentQuestion.ID, uuid.NewV4().String(), "unspent answer")
+	state.verifiedAnswer = e.mustAnswer(t, s, state.verifiedQuestion.ID, uuid.NewV4().String(), "verified answer")
+	state.observedAnswer = e.mustAnswer(t, s, state.observedQuestion.ID, uuid.NewV4().String(), "observed answer")
 	state.spentAttempt = e.mustSpend(t, s, e.writer, DeliveryMessage{ID: state.spentAnswer.MessageID})
 	state.verifiedAttempt = e.mustSpend(t, s, e.writer, DeliveryMessage{ID: state.verifiedAnswer.MessageID})
 	e.mustVerify(t, s, e.writer, state.verifiedAttempt)
@@ -471,7 +471,7 @@ func assertQuestionLifecycleHistory(t *testing.T, s *Store, e questionEnv, mode 
 	if got := questionByID(t, s, e.task.ID, e.instance, state.observedQuestion.ID); got.AnswerStatus != "observed" || got.AnswerBlockReason != "" {
 		t.Fatalf("observed status: %+v", got)
 	}
-	if _, err := e.answer(t, s, state.openQuestion.ID, uuid.NewString(), "too late"); !observerIs(err, "closed") {
+	if _, err := e.answer(t, s, state.openQuestion.ID, uuid.NewV4().String(), "too late"); !observerIs(err, "closed") {
 		t.Fatalf("answer after %s: %v", mode, err)
 	}
 }
@@ -549,8 +549,8 @@ func TestOwnerQuestionCloseArchiveRevokeAndReopen(t *testing.T) {
 func TestOwnerQuestionRevokeThenNewGrantDoesNotReopenHistory(t *testing.T) {
 	s := openTest(t)
 	e := mustQuestionEnv(t, s)
-	question := e.mustCreate(t, s, uuid.NewString(), "old grant")
-	answerKey := uuid.NewString()
+	question := e.mustCreate(t, s, uuid.NewV4().String(), "old grant")
+	answerKey := uuid.NewV4().String()
 	answer := e.mustAnswer(t, s, question.ID, answerKey, "saved before revoke")
 	e.revoke(t, s)
 	// Answer replay is an ACK recovery operation and remains available to the
@@ -559,14 +559,14 @@ func TestOwnerQuestionRevokeThenNewGrantDoesNotReopenHistory(t *testing.T) {
 	if err != nil || replayed != answer {
 		t.Fatalf("answer replay after revoke: %+v %v", replayed, err)
 	}
-	if _, err := e.create(t, s, uuid.NewString(), e.task.ID, e.writer, "old credential"); !observerIs(err, "revoked") {
+	if _, err := e.create(t, s, uuid.NewV4().String(), e.task.ID, e.writer, "old credential"); !observerIs(err, "revoked") {
 		t.Fatalf("old grant create: %v", err)
 	}
 	fresh := mustQuestionEnv(t, s)
 	if fresh.binding.ID == e.binding.ID {
 		t.Fatal("grant was changed in place")
 	}
-	newQuestion := fresh.mustCreate(t, s, uuid.NewString(), "new grant")
+	newQuestion := fresh.mustCreate(t, s, uuid.NewV4().String(), "new grant")
 	if got := questionByID(t, s, e.task.ID, e.instance, question.ID); got.Status != "answered" || got.AnswerMessageID != answer.MessageID {
 		t.Fatalf("old history changed: %+v", got)
 	}
@@ -619,7 +619,7 @@ func populatedV3(t *testing.T, path string) populatedV3State {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.ExecContext(t.Context(), "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewString()); err != nil {
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewV4().String()); err != nil {
 		t.Fatal(err)
 	}
 	old := &Store{db: db, observerClock: time.Now, observerSeen: make(map[string]time.Time), deliveryReady: make(map[string]time.Time)}
@@ -627,8 +627,8 @@ func populatedV3(t *testing.T, path string) populatedV3State {
 	observer, verifier, owner := mustObserver(t, old)
 	runtime := mustRegister(t, old, verifier)
 	owner = mustOwner(t, old, observer, "bind", owner.Version, runtime.RuntimeID, p.ID)
-	enable := DeliveryOwnerMutation{ObserverID: observer, Key: uuid.NewString(), Action: "enable", ExpectedVer: owner.Version,
-		BindingID: uuid.NewString(), JournalID: uuid.NewString(), Verifier: observerHash(uuid.NewString()), RuntimeID: runtime.RuntimeID,
+	enable := DeliveryOwnerMutation{ObserverID: observer, Key: uuid.NewV4().String(), Action: "enable", ExpectedVer: owner.Version,
+		BindingID: uuid.NewV4().String(), JournalID: uuid.NewV4().String(), Verifier: observerHash(uuid.NewV4().String()), RuntimeID: runtime.RuntimeID,
 		ProjectID: p.ID, PiSessionID: runtime.PiSessionID, InstanceID: mustSnapshotInstance(t, old)}
 	binding, err := old.MutateDeliveryBinding(t.Context(), enable)
 	if err != nil {
@@ -638,7 +638,7 @@ func populatedV3(t *testing.T, path string) populatedV3State {
 	if _, err := db.ExecContext(t.Context(), "UPDATE delivery_receipts SET request_hash=? WHERE principal=? AND key=?", legacyDeliveryMutationHash(enable), "observer:"+observer, enable.Key); err != nil {
 		t.Fatal(err)
 	}
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	if err := old.DeliveryAttach(t.Context(), binding.ID, "", writer, "", binding.JournalID, runtime.RuntimeID, runtime.PiSessionID, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -667,7 +667,7 @@ func populatedV3(t *testing.T, path string) populatedV3State {
 	if _, err := old.DeliverySpend(t.Context(), binding.ID, "", writer, spent.ID); err != nil {
 		t.Fatal(err)
 	}
-	revoke := DeliveryOwnerMutation{ObserverID: observer, Key: uuid.NewString(), Action: "revoke", BindingID: binding.ID}
+	revoke := DeliveryOwnerMutation{ObserverID: observer, Key: uuid.NewV4().String(), Action: "revoke", BindingID: binding.ID}
 	revoked, err := old.MutateDeliveryBinding(t.Context(), revoke)
 	if err != nil {
 		t.Fatal(err)
@@ -702,7 +702,7 @@ func mustSnapshotInstance(t *testing.T, s *Store) string {
 
 func mustAppendV3(t *testing.T, s *Store, taskID, bindingID, instanceID, text string) DeliveryMessage {
 	t.Helper()
-	m, err := s.AppendDeliveryMessage(t.Context(), taskID, DeliveryAppend{Key: uuid.NewString(), Text: text, BindingID: bindingID, InstanceID: instanceID})
+	m, err := s.AppendDeliveryMessage(t.Context(), taskID, DeliveryAppend{Key: uuid.NewV4().String(), Text: text, BindingID: bindingID, InstanceID: instanceID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,7 +805,7 @@ func TestOwnerQuestionCreateRollbackAndAnswerReceiptBinding(t *testing.T) {
 		WHEN NEW.principal LIKE 'question.create:%' BEGIN SELECT RAISE(ABORT,'injected question receipt failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	if _, err := e.create(t, s, key, e.task.ID, e.writer, "rollback create"); err == nil {
 		t.Fatal("injected create failure succeeded")
 	}
@@ -816,14 +816,14 @@ func TestOwnerQuestionCreateRollbackAndAnswerReceiptBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	question := e.mustCreate(t, s, key, "rollback create")
-	answerKey := uuid.NewString()
+	answerKey := uuid.NewV4().String()
 	answer := e.mustAnswer(t, s, question.ID, answerKey, "answer")
 	attempt := e.mustSpend(t, s, e.writer, DeliveryMessage{ID: answer.MessageID})
 	e.mustVerify(t, s, e.writer, attempt)
 	valid := e.answerReceipt(attempt, question.ID)
 	for name, mutate := range map[string]func(*deliveryReceiptBodyT){
 		"custom type":  func(r *deliveryReceiptBodyT) { r.Details["custom_type"] = "artel-task-message" },
-		"question":     func(r *deliveryReceiptBodyT) { r.Details["question_id"] = uuid.NewString() },
+		"question":     func(r *deliveryReceiptBodyT) { r.Details["question_id"] = uuid.NewV4().String() },
 		"missing kind": func(r *deliveryReceiptBodyT) { delete(r.Details, "custom_type") },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -847,7 +847,7 @@ func TestOwnerQuestionCreateRollbackAndAnswerReceiptBinding(t *testing.T) {
 func TestOwnerQuestionConcurrentAnswerAndAssignmentChange(t *testing.T) {
 	s := openTest(t)
 	e := mustQuestionEnv(t, s)
-	question := e.mustCreate(t, s, uuid.NewString(), "race")
+	question := e.mustCreate(t, s, uuid.NewV4().String(), "race")
 	second, err := Open(t.Context(), s.dbPathForTest(t))
 	if err != nil {
 		t.Fatal(err)
@@ -860,12 +860,12 @@ func TestOwnerQuestionConcurrentAnswerAndAssignmentChange(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		<-start
-		_, err := e.answer(t, s, question.ID, uuid.NewString(), "racing answer")
+		_, err := e.answer(t, s, question.ID, uuid.NewV4().String(), "racing answer")
 		results <- err
 	})
 	wg.Go(func() {
 		<-start
-		_, err := second.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: e.observer, Key: uuid.NewString(),
+		_, err := second.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: e.observer, Key: uuid.NewV4().String(),
 			Action: "bind", ExpectedVersion: version, RuntimeID: runtime.RuntimeID, ProjectID: e.project.ID})
 		results <- err
 	})

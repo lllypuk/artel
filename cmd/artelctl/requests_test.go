@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -41,7 +41,7 @@ func TestRequestsCLIThroughDaemon(t *testing.T) {
 	if !strings.Contains(card, "Implement") {
 		t.Fatal(card)
 	}
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	args := []string{"message", "--recipient", "owner", "--text", "Review now", "--request-id", key}
 	if first := runAgent(args...); first != runAgent(args...) {
 		t.Fatal("CLI replay differs")

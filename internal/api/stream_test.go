@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -20,7 +20,7 @@ import (
 func eventProject(t *testing.T, s *store.Store) string {
 	t.Helper()
 	name, root := "Project", t.TempDir()
-	result, err := app.New(s).Execute(t.Context(), uuid.NewString(), "POST", "/v1/projects", app.Command{Action: app.CreateProject, Name: &name, RootPath: &root})
+	result, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{Action: app.CreateProject, Name: &name, RootPath: &root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestStreamReplayReconnectAndShutdown(t *testing.T) {
 		t.Fatal("missed snapshot/subscribe gap")
 	}
 	_ = response.Body.Close()
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	first := eventTask(t, s, p, key) // response is discarded by the client
 	response = openStream(t, client, url+"1")
 	defer func() { _ = response.Body.Close() }()
@@ -109,7 +109,7 @@ func TestStreamReplayReconnectAndShutdown(t *testing.T) {
 		t.Fatal("receipt changed")
 	}
 	for range 110 {
-		eventTask(t, s, p, uuid.NewString())
+		eventTask(t, s, p, uuid.NewV4().String())
 	}
 	for want := 3; want <= 112; want++ {
 		if got := nextID(t, scanner); got != want {
@@ -158,7 +158,7 @@ func TestStreamSlowConsumerDoesNotHoldTransaction(t *testing.T) {
 	done := make(chan struct{})
 	go func() { h.ServeHTTP(w, req); close(done) }()
 	// Independent mutations must continue while the client is blocked.
-	eventTask(t, s, p, uuid.NewString())
+	eventTask(t, s, p, uuid.NewV4().String())
 	select {
 	case <-done:
 	case <-time.After(4 * time.Second):
@@ -176,12 +176,12 @@ func TestStreamSlowConsumerDoesNotHoldTransaction(t *testing.T) {
 func TestHistoryFiltersAdvanceAndLimits(t *testing.T) {
 	s, h := fixture(t)
 	p := eventProject(t, s)
-	eventTask(t, s, p, uuid.NewString())
+	eventTask(t, s, p, uuid.NewV4().String())
 	snap, err := s.Snapshot(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	url := "/v1/events?instance_id=" + snap.InstanceID + "&after=0&limit=1&project_id=" + uuid.NewString()
+	url := "/v1/events?instance_id=" + snap.InstanceID + "&after=0&limit=1&project_id=" + uuid.NewV4().String()
 	var page store.HistoryPage
 	if err = json.Unmarshal(request(t, h, "GET", url, "", "", 200), &page); err != nil {
 		t.Fatal(err)
@@ -192,7 +192,7 @@ func TestHistoryFiltersAdvanceAndLimits(t *testing.T) {
 	for _, suffix := range []string{"&limit=0", "&limit=501", "&limit=2&limit=3", "&token=secret", "&project_id=nope"} {
 		request(t, h, "GET", "/v1/events?instance_id="+snap.InstanceID+"&after=0"+suffix, "", "", 400)
 	}
-	request(t, h, "GET", "/v1/stream?instance_id="+uuid.NewString()+"&after=0", "", "", 409)
+	request(t, h, "GET", "/v1/stream?instance_id="+uuid.NewV4().String()+"&after=0", "", "", 409)
 	request(t, h, "GET", "/v1/stream?instance_id="+snap.InstanceID+"&after=99", "", "", 409)
 }
 

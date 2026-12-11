@@ -7,8 +7,8 @@ import (
 	"errors"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -85,7 +85,7 @@ type DeliveryAttemptResult struct {
 	Verified  bool   `json:"verified"`
 }
 
-func deliveryNewID() string { return uuid.NewString() }
+func deliveryNewID() string { return uuid.NewV4().String() }
 
 func deliveryLoad(ctx context.Context, tx *sql.Tx, id string) (DeliveryBinding, error) {
 	var data string

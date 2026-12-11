@@ -3,8 +3,7 @@ package api
 import (
 	"encoding/json"
 	"testing"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 func TestWireSnapshotAndAuditDoNotLeakStorageShapes(t *testing.T) {
@@ -17,7 +16,7 @@ func TestWireSnapshotAndAuditDoNotLeakStorageShapes(t *testing.T) {
 	if len(snap.Queues) != 1 || snap.Queues[0].ProjectID != p || snap.Queues[0].QueueVersion != 1 || snap.Queues[0].TaskIDs == nil {
 		t.Fatalf("queue DTO: %+v", snap.Queues)
 	}
-	request(t, h, "PATCH", "/v1/projects/"+p, `{"name":"Next name","expected_version":1}`, uuid.NewString(), 200)
+	request(t, h, "PATCH", "/v1/projects/"+p, `{"name":"Next name","expected_version":1}`, uuid.NewV4().String(), 200)
 	var page historyDTO
 	if err := json.Unmarshal(request(t, h, "GET", "/v1/events?instance_id="+snap.InstanceID+"&after=1", "", "", 200), &page); err != nil {
 		t.Fatal(err)
