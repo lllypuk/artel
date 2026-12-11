@@ -1,12 +1,8 @@
-# Native screenshot evidence
+# Archived Qt screenshots
 
-All PNGs here contain fictional test data, never owner data. Qt production QML
-and C++ presentation owners render through offscreen/software fixtures with private
-HOME/XDG and ephemeral HTTP/daemon instances. No browser render is native evidence.
-The [design system](../../DESIGN.md) records the complete matrix and capture commands;
-[development](../development.md) records gates and delivery limitations.
+These v2 captures were rendered with fictional data, private homes and isolated services. The active v3 interface is the [CLI](../development.md#isolated-cli-example). For the capture matrix and original commands, run `git show 4a86cdd:DESIGN.md` from the repository.
 
-## Current desktop
+## Desktop at the end of v2
 
 - Startup Team: [EN1280](team-overview-en-1280.png),
   [RU1440](team-overview-ru-1440.png).

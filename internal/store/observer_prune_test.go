@@ -5,13 +5,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 func mustPrune(t *testing.T, s *Store, id string, version int64, ids ...string) ObserverOwnerResult {
 	t.Helper()
-	got, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "prune", ExpectedVersion: version, ExpectedRuntimeIDs: ids})
+	got, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "prune", ExpectedVersion: version, ExpectedRuntimeIDs: ids})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +34,7 @@ func TestObserverPruneSerialization(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			m := ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "prune", ExpectedVersion: owner.Version, ExpectedRuntimeIDs: []string{a.RuntimeID}}
+			m := ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "prune", ExpectedVersion: owner.Version, ExpectedRuntimeIDs: []string{a.RuntimeID}}
 			if name == "register_first" {
 				register()
 				before := observerView(t, s)
@@ -91,7 +90,7 @@ func TestObserverPruneRevokedProjection(t *testing.T) {
 			t.Fatal(r)
 		}
 	}
-	m := ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "prune", ExpectedVersion: owner.Version, ExpectedRuntimeIDs: []string{candidate.RuntimeID, bound.RuntimeID}}
+	m := ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "prune", ExpectedVersion: owner.Version, ExpectedRuntimeIDs: []string{candidate.RuntimeID, bound.RuntimeID}}
 	_, err := s.MutateObserver(t.Context(), m)
 	expectObserverError(t, err, "version_conflict")
 	owner = mustPrune(t, s, id, owner.Version, candidate.RuntimeID)
@@ -145,7 +144,7 @@ func TestObserverPreUpgradeReceipts(t *testing.T) {
 			got, err := s.MutateObserver(t.Context(), m)
 			if action == "prune" {
 				expectObserverError(t, err, "invalid_request")
-				m.ExpectedRuntimeIDs = []string{uuid.NewString()}
+				m.ExpectedRuntimeIDs = []string{uuid.NewV4().String()}
 				_, err = s.MutateObserver(t.Context(), m)
 				expectObserverError(t, err, "idempotency_conflict")
 			} else if err != nil || got != result {

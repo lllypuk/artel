@@ -7,8 +7,8 @@ import (
 	"errors"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -173,7 +173,7 @@ func (s *Store) CreateOwnerQuestion(ctx context.Context, bindingID string, in Ow
 	if err := questionTaskOpen(ctx, tx, in.TaskID, projectID); err != nil {
 		return result, err
 	}
-	question := OwnerQuestion{ID: uuid.NewString(), TaskID: in.TaskID, BindingID: bindingID,
+	question := OwnerQuestion{ID: uuid.NewV4().String(), TaskID: in.TaskID, BindingID: bindingID,
 		PiSessionID: b.PiSessionID, Text: in.Text, Status: "open",
 		CreatedAt: s.observerClock().UTC().Format(time.RFC3339Nano)}
 	encoded, err := json.Marshal(question)
@@ -278,7 +278,7 @@ func (s *Store) AnswerOwnerQuestion(ctx context.Context, taskID, questionID stri
 	if err != nil {
 		return result, err
 	}
-	message := DeliveryMessage{ID: uuid.NewString(), TaskID: taskID, BindingID: b.ID, Kind: "answer",
+	message := DeliveryMessage{ID: uuid.NewV4().String(), TaskID: taskID, BindingID: b.ID, Kind: "answer",
 		QuestionID: question.ID, QuestionText: question.Text, Text: in.Text, Status: "stored",
 		CreatedAt: s.observerClock().UTC().Format(time.RFC3339Nano)}
 	encodedMessage, err := json.Marshal(message)
@@ -286,7 +286,7 @@ func (s *Store) AnswerOwnerQuestion(ctx context.Context, taskID, questionID stri
 		return result, err
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO delivery_messages(id,task_id,binding_id,receipt_key,record) VALUES(?,?,?,?,?)",
-		message.ID, taskID, b.ID, uuid.NewString(), string(encodedMessage)); err != nil {
+		message.ID, taskID, b.ID, uuid.NewV4().String(), string(encodedMessage)); err != nil {
 		return result, err
 	}
 	question.Status = "answered"

@@ -5,8 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 func TestObserverConfigAtomicConfirmation(t *testing.T) {
@@ -17,7 +16,7 @@ func TestObserverConfigAtomicConfirmation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	c := ObserverConfig{Status: "pending", ObserverID: uuid.NewString(), DatabaseInstanceID: uuid.NewString(), ObserverSocket: "/tmp/fictional.sock", TokenFile: tokenPath, ProvisioningKey: uuid.NewString(), Payload: ObserverProvision{Label: "Fictional", Verifier: TokenVerifier(token)}}
+	c := ObserverConfig{Status: "pending", ObserverID: uuid.NewV4().String(), DatabaseInstanceID: uuid.NewV4().String(), ObserverSocket: "/tmp/fictional.sock", TokenFile: tokenPath, ProvisioningKey: uuid.NewV4().String(), Payload: ObserverProvision{Label: "Fictional", Verifier: TokenVerifier(token)}}
 	if e = WriteObserverConfig(path, c, false); e != nil {
 		t.Fatal(e)
 	}
@@ -46,11 +45,11 @@ func TestObserverConfigAtomicConfirmation(t *testing.T) {
 			invalid := c
 			switch field {
 			case "observer_id":
-				invalid.ObserverID = uuid.Nil.String()
+				invalid.ObserverID = uuid.Nil().String()
 			case "database_instance_id":
-				invalid.DatabaseInstanceID = uuid.Nil.String()
+				invalid.DatabaseInstanceID = uuid.Nil().String()
 			case "provisioning_key":
-				invalid.ProvisioningKey = uuid.Nil.String()
+				invalid.ProvisioningKey = uuid.Nil().String()
 			}
 			invalidPath := filepath.Join(filepath.Dir(path), field+".json")
 			if err := WriteObserverConfig(invalidPath, invalid, false); err != nil {

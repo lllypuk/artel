@@ -12,8 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/observerapi"
@@ -43,19 +43,19 @@ func newDeliveryOwnerEnv(t *testing.T, active bool) *deliveryOwnerEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	e := &deliveryOwnerEnv{s: s, owner: New(t.Context(), s), bridge: observerapi.New(s), deliveryToken: strings.Repeat("9c", 32), writerID: uuid.NewString()}
+	e := &deliveryOwnerEnv{s: s, owner: New(t.Context(), s), bridge: observerapi.New(s), deliveryToken: strings.Repeat("9c", 32), writerID: uuid.NewV4().String()}
 	e.project, e.task = seedTask(t, s)
-	observerVerifier := sha256Hex(uuid.NewString())
-	provisions, err := s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: uuid.NewString(), Key: uuid.NewString(), Action: "provision", Label: "Fictional observer", Verifier: observerVerifier})
+	observerVerifier := sha256Hex(uuid.NewV4().String())
+	provisions, err := s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: uuid.NewV4().String(), Key: uuid.NewV4().String(), Action: "provision", Label: "Fictional observer", Verifier: observerVerifier})
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.observer = provisions.ObserverID
-	e.runtime = store.ObserverRegistration{RuntimeID: uuid.NewString(), PiSessionID: uuid.NewString(), Reason: "startup", PiVersion: "1.5.2", BridgeVersion: "0.1.0", Cwd: "/fictional/project"}
+	e.runtime = store.ObserverRegistration{RuntimeID: uuid.NewV4().String(), PiSessionID: uuid.NewV4().String(), Reason: "startup", PiVersion: "1.5.2", BridgeVersion: "0.1.0", Cwd: "/fictional/project"}
 	if _, err = s.RegisterObserver(t.Context(), observerVerifier, e.runtime); err != nil {
 		t.Fatal(err)
 	}
-	bound, err := s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: e.observer, Key: uuid.NewString(), Action: "bind", ExpectedVersion: provisions.Version, RuntimeID: e.runtime.RuntimeID, ProjectID: e.project.ID})
+	bound, err := s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "bind", ExpectedVersion: provisions.Version, RuntimeID: e.runtime.RuntimeID, ProjectID: e.project.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,8 +65,8 @@ func newDeliveryOwnerEnv(t *testing.T, active bool) *deliveryOwnerEnv {
 	}
 	e.instance = snapshot.InstanceID
 	e.binding, err = s.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{
-		ObserverID: e.observer, Key: uuid.NewString(), Action: "enable", ExpectedVer: bound.Version,
-		BindingID: uuid.NewString(), JournalID: uuid.NewString(), Verifier: sha256Hex(e.deliveryToken),
+		ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "enable", ExpectedVer: bound.Version,
+		BindingID: uuid.NewV4().String(), JournalID: uuid.NewV4().String(), Verifier: sha256Hex(e.deliveryToken),
 		RuntimeID: e.runtime.RuntimeID, ProjectID: e.project.ID, PiSessionID: e.runtime.PiSessionID, InstanceID: e.instance,
 	})
 	if err != nil {
@@ -91,9 +91,9 @@ func sha256Hex(value string) string {
 
 func seedTask(t *testing.T, s *store.Store) (domain.Project, domain.Task) {
 	t.Helper()
-	project := domain.Project{ID: uuid.NewString(), RootPath: "/delivery/" + uuid.NewString(), Name: "fictional", Version: 1, QueueVersion: 1}
-	task := domain.Task{ID: uuid.NewString(), ProjectID: project.ID, Title: "fictional", State: domain.Queued, Version: 1}
-	_, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewString()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+	project := domain.Project{ID: uuid.NewV4().String(), RootPath: "/delivery/" + uuid.NewV4().String(), Name: "fictional", Version: 1, QueueVersion: 1}
+	task := domain.Task{ID: uuid.NewV4().String(), ProjectID: project.ID, Title: "fictional", State: domain.Queued, Version: 1}
+	_, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
 		snap.Projects = append(snap.Projects, project)
 		snap.Tasks = append(snap.Tasks, task)
 		snap.Queues[project.ID] = []string{task.ID}
@@ -108,7 +108,7 @@ func seedTask(t *testing.T, s *store.Store) (domain.Project, domain.Task) {
 func (e *deliveryOwnerEnv) post(t *testing.T, taskID, key, text, binding, instance string, status int) store.DeliveryMessage {
 	t.Helper()
 	body := fmt.Sprintf(`{"text":%q,"delivery_binding_id":%q,"instance_id":%q}`, text, binding, instance)
-	r := httptest.NewRequest("POST", "/v1/tasks/"+taskID+"/messages", strings.NewReader(body))
+	r := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/tasks/"+taskID+"/messages", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Idempotency-Key", key)
 	w := httptest.NewRecorder()
@@ -131,7 +131,7 @@ func (e *deliveryOwnerEnv) post(t *testing.T, taskID, key, text, binding, instan
 
 func (e *deliveryOwnerEnv) list(t *testing.T, taskID, query string, status int) []store.DeliveryMessage {
 	t.Helper()
-	r := httptest.NewRequest("GET", "/v1/tasks/"+taskID+"/messages"+query, nil)
+	r := httptest.NewRequestWithContext(t.Context(), "GET", "/v1/tasks/"+taskID+"/messages"+query, nil)
 	w := httptest.NewRecorder()
 	e.owner.ServeHTTP(w, r)
 	if w.Code != status {
@@ -153,7 +153,7 @@ func (e *deliveryOwnerEnv) list(t *testing.T, taskID, query string, status int) 
 
 func (e *deliveryOwnerEnv) bridgeRequest(t *testing.T, method, path, body string, status int) []byte {
 	t.Helper()
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
 	r.Host = "artel-observer"
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer "+e.deliveryToken)
@@ -170,7 +170,7 @@ func (e *deliveryOwnerEnv) bridgeRequest(t *testing.T, method, path, body string
 
 func TestOwnerTaskMessageAppendListProjection(t *testing.T) {
 	e := newDeliveryOwnerEnv(t, true)
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	message := e.post(t, e.task.ID, key, "line one\nline two", e.binding.ID, e.instance, 200)
 	if message.Status != "stored" || message.TaskID != e.task.ID || message.Text != "line one\nline two" {
 		t.Fatalf("message: %+v", message)
@@ -185,7 +185,7 @@ func TestOwnerTaskMessageAppendListProjection(t *testing.T) {
 	}
 	// The projection reports the exact assignment and writer readiness without
 	// tokens, text or writer ownership markers.
-	r := httptest.NewRequest("GET", "/v1/tasks/"+e.task.ID+"/delivery", nil)
+	r := httptest.NewRequestWithContext(t.Context(), "GET", "/v1/tasks/"+e.task.ID+"/delivery", nil)
 	w := httptest.NewRecorder()
 	e.owner.ServeHTTP(w, r)
 	if w.Code != 200 {
@@ -221,7 +221,7 @@ func TestOwnerTaskMessageAppendListProjection(t *testing.T) {
 
 func TestOwnerMessageReplayAfterCloseAndRevoke(t *testing.T) {
 	e := newDeliveryOwnerEnv(t, true)
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	original := e.post(t, e.task.ID, key, "commission", e.binding.ID, e.instance, 200)
 	// Close the task: the irreversible lock must not erase a matched replay.
 	setTaskState(t, e.s, e.task.ID, domain.Done)
@@ -229,14 +229,14 @@ func TestOwnerMessageReplayAfterCloseAndRevoke(t *testing.T) {
 	if replayed.ID != original.ID {
 		t.Fatal("replay after close did not return the original commission")
 	}
-	e.post(t, e.task.ID, uuid.NewString(), "new attempt", e.binding.ID, e.instance, 409)
+	e.post(t, e.task.ID, uuid.NewV4().String(), "new attempt", e.binding.ID, e.instance, 409)
 	if messages := e.list(t, e.task.ID, "", 200); len(messages) != 1 {
 		t.Fatalf("closed task accepted new records: %+v", messages)
 	}
 	// Revocation fences new commissions but never a matched replay in this DB.
 	revoke := func() {
 		t.Helper()
-		if _, err := e.s.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{ObserverID: e.observer, Key: uuid.NewString(), Action: "revoke", BindingID: e.binding.ID}); err != nil {
+		if _, err := e.s.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "revoke", BindingID: e.binding.ID}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -245,16 +245,16 @@ func TestOwnerMessageReplayAfterCloseAndRevoke(t *testing.T) {
 	if replayed.ID != original.ID {
 		t.Fatal("replay after revoke did not return the original commission")
 	}
-	e.post(t, e.task.ID, uuid.NewString(), "after revoke", e.binding.ID, e.instance, 409)
+	e.post(t, e.task.ID, uuid.NewV4().String(), "after revoke", e.binding.ID, e.instance, 409)
 }
 
 func TestOwnerMessageStaleInstanceRefusedWithoutReplayOrRecord(t *testing.T) {
 	e := newDeliveryOwnerEnv(t, true)
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	original := e.post(t, e.task.ID, key, "pinned", e.binding.ID, e.instance, 200)
-	staleInstance := uuid.NewString()
+	staleInstance := uuid.NewV4().String()
 	e.post(t, e.task.ID, key, "pinned", e.binding.ID, staleInstance, 409)
-	e.post(t, e.task.ID, uuid.NewString(), "other", e.binding.ID, staleInstance, 409)
+	e.post(t, e.task.ID, uuid.NewV4().String(), "other", e.binding.ID, staleInstance, 409)
 	messages := e.list(t, e.task.ID, "", 200)
 	if len(messages) != 1 || messages[0].ID != original.ID {
 		t.Fatalf("stale instance created or replayed records: %+v", messages)
@@ -266,12 +266,12 @@ func TestOwnerPendingBindingRejectsPostAndRevokes(t *testing.T) {
 	if e.binding.Status != "pending" {
 		t.Fatalf("binding: %+v", e.binding)
 	}
-	e.post(t, e.task.ID, uuid.NewString(), "too early", e.binding.ID, e.instance, 409)
+	e.post(t, e.task.ID, uuid.NewV4().String(), "too early", e.binding.ID, e.instance, 409)
 	if messages := e.list(t, e.task.ID, "", 200); len(messages) != 0 {
 		t.Fatalf("pending binding accepted a record: %+v", messages)
 	}
 	// A pending grant is revocable; the writer token is fenced immediately.
-	if _, err := e.s.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{ObserverID: e.observer, Key: uuid.NewString(), Action: "revoke", BindingID: e.binding.ID}); err != nil {
+	if _, err := e.s.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{ObserverID: e.observer, Key: uuid.NewV4().String(), Action: "revoke", BindingID: e.binding.ID}); err != nil {
 		t.Fatal(err)
 	}
 	e.bridgeRequest(t, "GET", "/delivery/v1/context", "", 401)
@@ -283,7 +283,7 @@ func TestOwnerPendingBindingRejectsPostAndRevokes(t *testing.T) {
 
 func TestBridgeSpendReplayGrantsNoRight(t *testing.T) {
 	e := newDeliveryOwnerEnv(t, true)
-	e.post(t, e.task.ID, uuid.NewString(), "deliver me", e.binding.ID, e.instance, 200)
+	e.post(t, e.task.ID, uuid.NewV4().String(), "deliver me", e.binding.ID, e.instance, 200)
 	next := e.bridgeRequest(t, "GET", "/delivery/v1/next?writer_id="+e.writerID, "", 200)
 	var envelope struct {
 		Message *struct {
@@ -331,7 +331,7 @@ func setTaskState(t *testing.T, s *store.Store, taskID string, state domain.Stat
 	service := app.New(s)
 	transition := func(state domain.State, version, queueVersion int64) {
 		t.Helper()
-		_, err := service.Execute(t.Context(), uuid.NewString(), "POST", "/v1/tasks/"+taskID+"/transition",
+		_, err := service.Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/tasks/"+taskID+"/transition",
 			app.Command{Action: app.Transition, TaskID: taskID, State: state, ExpectedVersion: version, ExpectedQueueVersion: queueVersion})
 		if err != nil {
 			t.Fatal(err)
@@ -346,10 +346,10 @@ func TestOwnerEnableMissingVersionAndBridgeNextWriterFence(t *testing.T) {
 	e := newDeliveryOwnerEnv(t, false)
 	// Missing expected_version is a 400 with a public error, never an empty 200.
 	body := fmt.Sprintf(`{"delivery_binding_id":%q,"journal_id":%q,"verifier":%q,"runtime_id":%q,"project_id":%q,"pi_session_id":%q,"instance_id":%q}`,
-		e.binding.ID, e.binding.JournalID, uuid.NewString(), e.runtime.RuntimeID, e.project.ID, e.runtime.PiSessionID, e.instance)
-	r := httptest.NewRequest("PUT", "/v1/observers/"+e.observer+"/delivery", strings.NewReader(body))
+		e.binding.ID, e.binding.JournalID, uuid.NewV4().String(), e.runtime.RuntimeID, e.project.ID, e.runtime.PiSessionID, e.instance)
+	r := httptest.NewRequestWithContext(t.Context(), "PUT", "/v1/observers/"+e.observer+"/delivery", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Idempotency-Key", uuid.NewString())
+	r.Header.Set("Idempotency-Key", uuid.NewV4().String())
 	w := httptest.NewRecorder()
 	e.owner.ServeHTTP(w, r)
 	if w.Code != 400 || !strings.Contains(w.Body.String(), "invalid_request") {
@@ -363,7 +363,7 @@ func TestOwnerEnableMissingVersionAndBridgeNextWriterFence(t *testing.T) {
 	t.Cleanup(func() { _ = s2.Close() })
 	p2, task2 := seedTask(t, s2)
 	owner2 := New(t.Context(), s2)
-	r = httptest.NewRequest("GET", "/v1/tasks/"+task2.ID+"/delivery", nil)
+	r = httptest.NewRequestWithContext(t.Context(), "GET", "/v1/tasks/"+task2.ID+"/delivery", nil)
 	w = httptest.NewRecorder()
 	owner2.ServeHTTP(w, r)
 	if w.Code != 200 {
@@ -375,5 +375,5 @@ func TestOwnerEnableMissingVersionAndBridgeNextWriterFence(t *testing.T) {
 	}
 	_ = p2
 	// next under a foreign writer id is fenced even before any activation.
-	e.bridgeRequest(t, "GET", "/delivery/v1/next?writer_id="+uuid.NewString(), "", 409)
+	e.bridgeRequest(t, "GET", "/delivery/v1/next?writer_id="+uuid.NewV4().String(), "", 409)
 }

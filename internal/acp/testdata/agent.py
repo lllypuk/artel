@@ -1,0 +1,183 @@
+"""Controlled ACP v1 subprocess used only in temporary test workspaces."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+
+mode = sys.argv[1]
+role = os.environ["ARTEL_ACP_PARTICIPANT"]
+model = "gpt-6.2-astra" if role == "coordinator" else "gemini-pro-orchestrator-neon"
+model_option = "engine" if mode == "category" else "model"
+model_value = "other"
+level_value = "low"
+session_id = ""
+
+
+def send(data):
+    print(json.dumps({"jsonrpc": "2.0", **data}), flush=True)
+
+
+def options():
+    result = [{"id": model_option, "type": "select", "currentValue": model_value,
+               "options": [{"group": "models", "name": "Models",
+                            "options": [{"value": model, "name": model}, {"value": "other", "name": "Other"}]}]}]
+    if role == "coordinator" or model_value == "other":
+        result.append({"id": "reasoning_effort" if role == "coordinator" else "thought_level",
+                       "type": "select", "currentValue": level_value,
+                       "options": [{"value": "low"}, {"value": "high"}]})
+    if mode == "category":
+        result[0]["category"] = "model"
+        result.append({"id": "compaction", "type": "boolean", "currentValue": True})
+    return result
+
+
+def cli(command, *args):
+    return json.loads(subprocess.check_output(
+        [os.environ["ARTEL_ACP_CLI"], "requests", command, "--endpoint",
+         os.environ["ARTEL_ACP_ENDPOINT"], *args], text=True, timeout=5))
+
+
+def pilot():
+    request = cli("show")
+    cards = cli("cards")["items"]
+    messages = cli("channel")["items"]
+    acceptance = mode == "acceptance"
+    filename = f'{request["id"]}.txt' if acceptance else "fixture-result.txt"
+    needs_choice = acceptance and request["goal"].startswith("Choose ")
+    decisions = cli("decisions")["items"] if needs_choice else []
+    value = decisions[0]["choice"] if decisions else "orchard"
+
+    if role == "coordinator":
+        if request["state"] == "todo":
+            cli("start")
+            if needs_choice:
+                cli("ask", "--question", "Which public label?", "--scope", "This request's output",
+                    "--option", "orchard", "--option", "grove", "--recommendation", "orchard")
+                return
+        if not cards:
+            assert value
+            cli("add-card", "--title", "Implement local fixture")
+        elif cards[0]["state"] == "review":
+            card = cards[0]
+            if Path("result-handed-off").exists() and request["goal"] == "Recover the submitted label":
+                # Recovery must fence even descendants which detached from the adapter.
+                for pid in Path("fixture-child-pids").read_text().split():
+                    assert not Path("/proc", pid).exists()
+            rev = card["revision"]
+            content = subprocess.check_output(["git", "show", f"{rev}:{filename}"], text=True)
+            if acceptance and content == value:
+                cli("message", "--recipient", card["id"], "--text", "Review: add a final newline.")
+                return
+            assert content == value + ("\n" if acceptance else "")
+            cli("move", "--card", card["id"], "--state", "done",
+                "--expected-version", str(card["version"]), "--reason", "checked submitted Git blob")
+            proof = f"verified {value} plus newline at {rev}:{filename}" if acceptance else "read orchard from fixture-result.txt"
+            cli("close", "--revision", rev, "--verification", proof)
+        else:
+            assert messages[-1]["recipient"] == role and messages[-1]["text"] == "What value?"
+            cli("message", "--recipient", messages[-1]["author"], "--text", value)
+        return
+
+    card = cards[0]
+    def move(state, *args):
+        return cli("move", "--card", role, "--state", state, "--expected-version", str(card["version"]), *args)
+
+    if card["state"] == "planned":
+        move("development")
+        cli("message", "--recipient", "coordinator", "--text", "What value?")
+        return
+
+    reply = messages[-1]
+    assert reply["recipient"] == role and reply["author"] == "coordinator"
+    correction = card["state"] == "review"
+    if correction:
+        assert reply["text"] == "Review: add a final newline."
+        card = move("development")
+        with open(filename, "a", encoding="utf-8") as result:
+            result.write("\n")
+    else:
+        assert card["state"] == "development"
+        with open(filename, "x", encoding="utf-8") as result:
+            result.write(reply["text"])
+    subprocess.run(["git", "add", filename], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "record fixture result", "--", filename], check=True)
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    move("review", "--revision", rev)
+    if mode == "interrupt-result" or correction and request["goal"] == "Recover the submitted label":
+        if mode == "acceptance":
+            helper = """import os, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}")
+time.sleep(60)
+"""
+            subprocess.Popen([sys.executable, "-c", helper], start_new_session=True)
+            while not Path("fixture-child-pids").exists():
+                time.sleep(0.01)
+        Path("result-handed-off").touch()
+        signal.pause()
+
+
+for line in sys.stdin:
+    call = json.loads(line)
+    method, params = call["method"], call["params"]
+    if method == "initialize":
+        if mode == "hang":
+            Path("fixture-adapter-pid").write_text(str(os.getpid()))
+        assert params["protocolVersion"] == 1
+        assert "ARTEL_OWNER_TOKEN" not in os.environ
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+    elif method in ("session/new", "session/load"):
+        assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
+        if method == "session/load":
+            session_id = params["sessionId"]
+            assert session_id.startswith(role + "-")
+            result = {"configOptions": options()}
+        else:
+            session_id = role + "-" + str(uuid.uuid4())
+            result = {"sessionId": session_id, "configOptions": options()}
+    elif method == "session/set_config_option":
+        assert params["sessionId"] == session_id
+        if params["configId"] == model_option:
+            assert params["value"] == model
+            if mode != "substitute":
+                model_value = model
+        else:
+            assert params["configId"] == "reasoning_effort" and params["value"] == "high"
+            level_value = "high"
+            if mode == "reset-model":
+                model_value = "other"
+            if mode == "deadline" and not Path("continue-setup").exists():
+                Path("setting-profile").touch()
+                while not Path("continue-setup").exists():
+                    time.sleep(0.01)
+        result = {"configOptions": options()}
+    elif method == "session/prompt":
+        assert model_value == model and (role != "coordinator" or level_value == "high")
+        assert params["sessionId"] == session_id
+        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode == "acceptance" else "fixture-turns"
+        with open(log, "a", encoding="utf-8") as turns:
+            turns.write(json.dumps([role, session_id]) + "\n")
+        if mode == "hang":
+            signal.pause()
+        if mode == "group-exit":
+            # Only terminate this fixture's own group. A detached helper must
+            # still be reaped by the supervisor after the adapter exits.
+            assert os.getpgrp() == os.getpid()
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                     start_new_session=True, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}")
+            os.killpg(os.getpgrp(), signal.SIGTERM)
+        if mode in ("pilot", "interrupt-result", "acceptance"):
+            pilot()
+        result = {"stopReason": "end_turn"}
+    else:
+        raise ValueError(method)
+    send({"id": call["id"], "result": result})

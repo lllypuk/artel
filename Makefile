@@ -1,4 +1,4 @@
-.PHONY: preflight build lint test test-race test-e2e package-check observer-build observer-check check
+.PHONY: preflight build lint test test-race test-e2e test-acp-e2e observer-build observer-check check
 
 GOLANGCI_LINT ?= golangci-lint
 export GOLANGCI_LINT
@@ -10,24 +10,25 @@ build: preflight
 	mkdir -p build/bin
 	go build -o build/bin/arteld ./cmd/arteld
 	go build -o build/bin/artelctl ./cmd/artelctl
-	./desktop/bin/build
-	$(MAKE) observer-build
 
 lint: preflight
 	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
 	$(GOLANGCI_LINT) run ./...
-	./scripts/desktop-lint
 
 test: preflight
 	python3 -B -m unittest discover -s tests -p 'test_*.py'
 	go test ./...
-	./desktop/bin/test
 
 test-race: preflight
 	go test -race ./...
 
 test-e2e: preflight observer-build
 	./scripts/e2e
+
+test-acp-e2e: preflight
+	mkdir -p build/bin
+	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl
+	python3 -B tests/e2e/acp_acceptance.py
 
 # Dependencies are installed explicitly in this private workspace with npm ci
 # --ignore-scripts; never install tools or alter global Pi configuration here.
@@ -40,10 +41,6 @@ observer-check:
 	npm --prefix integrations/pi-observer run check
 	go test ./internal/api -run '^TestObserverOpenAPI$$' -count=1
 
-package-check:
-	./scripts/package-check
-
-# Recursive calls keep Qt builds serial even when make check is invoked with -j.
 check:
 	$(MAKE) lint
 	$(MAKE) test
@@ -51,3 +48,4 @@ check:
 	$(MAKE) build
 	$(MAKE) observer-check
 	$(MAKE) test-e2e
+	$(MAKE) test-acp-e2e

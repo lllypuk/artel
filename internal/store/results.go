@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -408,7 +408,7 @@ func (s *Store) SubmitResult(ctx context.Context, taskID string, m Mutation, in 
 		return Result{}, domain.Conflict("current task result changed")
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	result := TaskResult{ID: uuid.NewString(), TaskID: taskID, Repo: in.Repo, Base: in.Base, Head: in.Head, Summary: in.Summary, CreatedAt: now}
+	result := TaskResult{ID: uuid.NewV4().String(), TaskID: taskID, Repo: in.Repo, Base: in.Base, Head: in.Head, Summary: in.Summary, CreatedAt: now}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return Result{}, err
@@ -582,7 +582,7 @@ func attachExistingReview(ctx context.Context, tx *sql.Tx, taskID string, result
 func insertTaskReview(ctx context.Context, tx *sql.Tx, taskID, projectID string, result TaskResult, in AttachReviewInput) (Result, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	review := TaskReview{
-		ID: uuid.NewString(), TaskID: taskID, ResultID: result.ID,
+		ID: uuid.NewV4().String(), TaskID: taskID, ResultID: result.ID,
 		Repo: result.Repo, Base: result.Base, Head: result.Head,
 		RevmuxTask: in.RevmuxTask, Run: in.Run, RangeSource: "operator", ReportRef: in.ReportRef,
 		Complete: in.Complete, RequiredSources: in.RequiredSources, Sources: in.Sources,

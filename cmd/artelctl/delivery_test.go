@@ -16,8 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
@@ -55,7 +55,7 @@ func newDeliveryHarness(t *testing.T) *deliveryHarness {
 	t.Cleanup(func() { _ = s.Close() })
 	h := &deliveryHarness{store: s, ownerPath: ownerPath, ownerToken: ownerToken, socket: filepath.Join(base, "observer", "observer.sock")}
 	observerToken := sha256Token()
-	if _, err = s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: uuid.NewString(), Key: uuid.NewString(), Action: "provision", Label: "Fictional observer", Verifier: observerToken}); err != nil {
+	if _, err = s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: uuid.NewV4().String(), Key: uuid.NewV4().String(), Action: "provision", Label: "Fictional observer", Verifier: observerToken}); err != nil {
 		t.Fatal(err)
 	}
 	registry, err := s.Observers(t.Context())
@@ -63,12 +63,12 @@ func newDeliveryHarness(t *testing.T) *deliveryHarness {
 		t.Fatal(err)
 	}
 	h.observer = registry.Observers[0].ObserverID
-	h.runtime = store.ObserverRegistration{RuntimeID: uuid.NewString(), PiSessionID: uuid.NewString(), Reason: "startup", PiVersion: "1.5.2", BridgeVersion: "0.1.0", Cwd: "/fictional/project"}
+	h.runtime = store.ObserverRegistration{RuntimeID: uuid.NewV4().String(), PiSessionID: uuid.NewV4().String(), Reason: "startup", PiVersion: "1.5.2", BridgeVersion: "0.1.0", Cwd: "/fictional/project"}
 	if _, err = s.RegisterObserver(t.Context(), observerToken, h.runtime); err != nil {
 		t.Fatal(err)
 	}
 	h.project, h.task = seedDeliveryProject(t, s)
-	bound, err := s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: h.observer, Key: uuid.NewString(), Action: "bind", ExpectedVersion: registry.Observers[0].Version, RuntimeID: h.runtime.RuntimeID, ProjectID: h.project.ID})
+	bound, err := s.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: h.observer, Key: uuid.NewV4().String(), Action: "bind", ExpectedVersion: registry.Observers[0].Version, RuntimeID: h.runtime.RuntimeID, ProjectID: h.project.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,15 +87,15 @@ func newDeliveryHarness(t *testing.T) *deliveryHarness {
 }
 
 func sha256Token() string {
-	sum := sha256.Sum256([]byte(uuid.NewString()))
+	sum := sha256.Sum256([]byte(uuid.NewV4().String()))
 	return hex.EncodeToString(sum[:])
 }
 
 func seedDeliveryProject(t *testing.T, s *store.Store) (domain.Project, domain.Task) {
 	t.Helper()
-	p := domain.Project{ID: uuid.NewString(), RootPath: "/delivery/" + uuid.NewString(), Name: "test", Version: 1, QueueVersion: 1}
-	task := domain.Task{ID: uuid.NewString(), ProjectID: p.ID, Title: "test", State: domain.Backlog, Version: 1}
-	_, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewString()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+	p := domain.Project{ID: uuid.NewV4().String(), RootPath: "/delivery/" + uuid.NewV4().String(), Name: "test", Version: 1, QueueVersion: 1}
+	task := domain.Task{ID: uuid.NewV4().String(), ProjectID: p.ID, Title: "test", State: domain.Backlog, Version: 1}
+	_, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
 		snap.Projects = append(snap.Projects, p)
 		snap.Tasks = append(snap.Tasks, task)
 		snap.Queues[p.ID] = []string{}
@@ -523,7 +523,7 @@ func TestDeliveryEnableRejectsMismatchedSelection(t *testing.T) {
 	args := h.enableArgs(output)
 	for i := range args {
 		if args[i] == h.runtime.PiSessionID {
-			args[i] = uuid.NewString()
+			args[i] = uuid.NewV4().String()
 		}
 		if args[i] == fmtInt(h.version) {
 			args[i] = fmtInt(h.version + 1)

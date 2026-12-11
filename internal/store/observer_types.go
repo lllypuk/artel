@@ -7,8 +7,7 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 const observerMaxCounter int64 = 9007199254740991
@@ -123,7 +122,7 @@ type observerRuntime struct {
 
 func observerUUID(s string) bool {
 	u, err := uuid.Parse(s)
-	return err == nil && u != uuid.Nil && u.String() == s
+	return err == nil && u != uuid.Nil() && u.String() == s
 }
 
 // ValidObserverPruneIDs checks the shared exact-set request contract.

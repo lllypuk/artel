@@ -5,8 +5,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
@@ -30,12 +30,12 @@ func newDeliveryChannelFixture(t *testing.T) *deliveryChannelFixture {
 	d.runtime = r
 	d.request(t, true, "POST", "/observer/v1/register", f.token, "", r, 200)
 	d.projectID = seedProject(t, f.s)
-	d.request(t, false, "PATCH", "/v1/observers/"+f.id+"/binding", f.ownerToken, uuid.NewString(), `{"expected_version":1,"runtime_id":"`+r.RuntimeID+`","project_id":"`+d.projectID+`"}`, 200)
-	d.bindingID = uuid.NewString()
-	enable := `{"expected_version":2,"delivery_binding_id":"` + d.bindingID + `","journal_id":"` + uuid.NewString() +
+	d.request(t, false, "PATCH", "/v1/observers/"+f.id+"/binding", f.ownerToken, uuid.NewV4().String(), `{"expected_version":1,"runtime_id":"`+r.RuntimeID+`","project_id":"`+d.projectID+`"}`, 200)
+	d.bindingID = uuid.NewV4().String()
+	enable := `{"expected_version":2,"delivery_binding_id":"` + d.bindingID + `","journal_id":"` + uuid.NewV4().String() +
 		`","verifier":"` + local.TokenVerifier(d.deliveryToken) + `","runtime_id":"` + r.RuntimeID +
 		`","project_id":"` + d.projectID + `","pi_session_id":"` + r.PiSessionID + `","instance_id":"` + d.instanceID(t) + `"}`
-	d.exchange(t, false, "PUT", "/v1/observers/"+f.id+"/delivery", f.ownerToken, enable, map[string]string{"Idempotency-Key": uuid.NewString()}, 200)
+	d.exchange(t, false, "PUT", "/v1/observers/"+f.id+"/delivery", f.ownerToken, enable, map[string]string{"Idempotency-Key": uuid.NewV4().String()}, 200)
 	return d
 }
 
@@ -43,7 +43,7 @@ func newDeliveryChannelFixture(t *testing.T) *deliveryChannelFixture {
 // without leaking credentials into failures.
 func (d *deliveryChannelFixture) exchange(t *testing.T, observer bool, method, path, token, body string, headers map[string]string, status int) string {
 	t.Helper()
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Host = "127.0.0.1:7331"
 	handler := d.owner
@@ -103,7 +103,7 @@ func TestDeliveryRouteSeparationMatrix(t *testing.T) {
 	// Bridge routes do not exist on the owner TCP surface and owner routes do
 	// not exist on the private Unix socket, even with valid synthetic tokens.
 	d.exchange(t, false, "GET", contextQuery, d.deliveryToken, "", nil, 404)
-	d.exchange(t, false, "POST", "/delivery/v1/spend", d.deliveryToken, `{"writer_id":"`+uuid.NewString()+`","message_id":"`+uuid.NewString()+`"}`, nil, 404)
+	d.exchange(t, false, "POST", "/delivery/v1/spend", d.deliveryToken, `{"writer_id":"`+uuid.NewV4().String()+`","message_id":"`+uuid.NewV4().String()+`"}`, nil, 404)
 	// Owner routes have no channel on the Unix socket; the transport rejects the
 	// foreign token before any owner handler runs.
 	for _, tc := range []struct{ method, path, body string }{
@@ -118,7 +118,7 @@ func TestDeliveryRouteSeparationMatrix(t *testing.T) {
 	d.exchange(t, true, "GET", contextQuery, d.deliveryToken, "", map[string]string{"Host": "localhost"}, 400)
 	d.exchange(t, true, "GET", contextQuery, d.deliveryToken, "", map[string]string{"Origin": "http://evil"}, 400)
 	// Revocation immediately fences the delivery token on the shared socket.
-	d.exchange(t, false, "POST", "/v1/observers/"+d.id+"/delivery/revoke", d.ownerToken, `{"delivery_binding_id":"`+d.bindingID+`"}`, map[string]string{"Idempotency-Key": uuid.NewString()}, 200)
+	d.exchange(t, false, "POST", "/v1/observers/"+d.id+"/delivery/revoke", d.ownerToken, `{"delivery_binding_id":"`+d.bindingID+`"}`, map[string]string{"Idempotency-Key": uuid.NewV4().String()}, 200)
 	d.exchange(t, true, "GET", contextQuery, d.deliveryToken, "", nil, 401)
 	d.exchange(t, true, "GET", observerContext, d.token, "", nil, 200)
 }
@@ -134,9 +134,9 @@ func (d *deliveryChannelFixture) instanceID(t *testing.T) string {
 
 func seedProject(t *testing.T, s *store.Store) string {
 	t.Helper()
-	id := uuid.NewString()
-	project := domain.Project{ID: id, RootPath: "/delivery/" + uuid.NewString(), Name: "fictional", Version: 1, QueueVersion: 1}
-	_, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewString()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+	id := uuid.NewV4().String()
+	project := domain.Project{ID: id, RootPath: "/delivery/" + uuid.NewV4().String(), Name: "fictional", Version: 1, QueueVersion: 1}
+	_, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
 		snap.Projects = append(snap.Projects, project)
 		snap.Queues[id] = []string{}
 		return store.Result{Status: 201, Body: []byte(`{}`)}, &store.Event{Action: "seed", ProjectID: id, Timestamp: "2026-11-19T00:00:00Z"}, nil

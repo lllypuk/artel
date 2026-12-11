@@ -17,8 +17,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/revmuximport"
 	"github.com/lllypuk/artel/internal/store"
@@ -26,6 +26,7 @@ import (
 
 type resultOwnerClient struct {
 	endpoint, token string
+	participant     string
 	client          *http.Client
 }
 
@@ -51,6 +52,9 @@ func (c resultOwnerClient) request(method, path, key string, body, result any, r
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	if c.participant != "" {
+		req.Header.Set("X-Artel-Participant", c.participant)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
@@ -128,7 +132,7 @@ func validFullSHA(value string) bool {
 
 func resultKey(value string) (string, error) {
 	if value == "" {
-		value = uuid.NewString()
+		value = uuid.NewV4().String()
 	}
 	if !validCanonicalID(value) {
 		return "", errors.New("invalid request-id")
@@ -145,12 +149,16 @@ func newResultClient(endpoint, tokenPath string) (resultOwnerClient, error) {
 	if err != nil {
 		return resultOwnerClient{}, errors.New("owner credential unavailable or unsafe")
 	}
+	return newAuthenticatedClient(endpoint, token), nil
+}
+
+func newAuthenticatedClient(endpoint, token string) resultOwnerClient {
 	transport := &http.Transport{Proxy: nil}
 	client := resultOwnerClient{endpoint: endpoint, token: token, client: &http.Client{
 		Transport: transport, Timeout: 5 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 	}}
-	return client, nil
+	return client
 }
 
 func closeResultClient(client resultOwnerClient) {

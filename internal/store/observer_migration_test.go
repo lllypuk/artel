@@ -7,8 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 // This historical fixture must not track either production schema file.
@@ -27,7 +26,7 @@ func populatedV1(t *testing.T, path string) (Snapshot, []Event, []byte) {
 	if _, err := db.ExecContext(t.Context(), v1Schema); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(t.Context(), "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewString()); err != nil {
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewV4().String()); err != nil {
 		t.Fatal(err)
 	}
 	old := &Store{db: db}
@@ -106,7 +105,7 @@ func TestObserverV1UpgradePreservesPopulatedDatabase(t *testing.T) {
 		if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil {
 			t.Fatal(err)
 		}
-		if version != 6 {
+		if version != schemaVersion {
 			t.Fatal(version)
 		}
 		if countRows(t, s, "observers") != 0 {

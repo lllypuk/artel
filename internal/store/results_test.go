@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -23,7 +23,7 @@ const (
 )
 
 func resultMutation(path string) Mutation {
-	return Mutation{Key: uuid.NewString(), Method: "POST", Path: path}
+	return Mutation{Key: uuid.NewV4().String(), Method: "POST", Path: path}
 }
 
 func submitInput(repo, head, expected string) SubmitResultInput {
@@ -74,7 +74,7 @@ func mustAttachReview(t *testing.T, s *Store, taskID, resultID string, m Mutatio
 
 func seedLegacyReviewReceipt(t *testing.T, s *Store, taskID string, result TaskResult, mutation Mutation, in AttachReviewInput) (TaskReview, Result) {
 	t.Helper()
-	review := TaskReview{ID: uuid.NewString(), TaskID: taskID, ResultID: result.ID,
+	review := TaskReview{ID: uuid.NewV4().String(), TaskID: taskID, ResultID: result.ID,
 		Repo: result.Repo, Base: result.Base, Head: result.Head, RevmuxTask: in.RevmuxTask, Run: in.Run,
 		RangeSource: "operator", ReportRef: in.ReportRef, Complete: in.Complete,
 		RequiredSources: in.RequiredSources, Sources: in.Sources, IncompleteReasons: in.IncompleteReasons,
@@ -219,8 +219,8 @@ func resultErrorCode(err error) string {
 
 func addResultTask(t *testing.T, s *Store, projectID string) domain.Task {
 	t.Helper()
-	task := domain.Task{ID: uuid.NewString(), ProjectID: projectID, Title: "second", State: domain.Backlog, Version: 1}
-	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewString()}, func(snap *Snapshot) (Result, *Event, error) {
+	task := domain.Task{ID: uuid.NewV4().String(), ProjectID: projectID, Title: "second", State: domain.Backlog, Version: 1}
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
 		snap.Tasks = append(snap.Tasks, task)
 		return Result{Status: 201, Body: []byte(`{}`)}, &Event{Action: "seed", ProjectID: projectID, TaskID: task.ID, Timestamp: "2026-11-20T00:00:00Z", Changes: []Change{{Object: "task", ID: task.ID}}}, nil
 	})
@@ -274,7 +274,7 @@ func TestReviewBusinessKeyAuthorityAndLateHistory(t *testing.T) {
 		func(in *AttachReviewInput) { in.Base = resultHeadB },
 		func(in *AttachReviewInput) { in.Head = resultHeadB },
 	} {
-		forged := reviewInput(first, uuid.NewString())
+		forged := reviewInput(first, uuid.NewV4().String())
 		mutate(&forged)
 		_, err := s.AttachReview(t.Context(), firstTask.ID, first.ID, resultMutation("/forged"), forged)
 		requireResultCode(t, err, "conflict")
@@ -348,15 +348,15 @@ func TestCurrentTaskResultSeparatesDecisionEvidenceFromHistory(t *testing.T) {
 }
 
 func TestReviewCompletenessRequiresExactRespondingPairs(t *testing.T) {
-	result := TaskResult{ID: uuid.NewString(), TaskID: uuid.NewString(), Repo: resultRepoA, Base: resultBase, Head: resultHeadA}
+	result := TaskResult{ID: uuid.NewV4().String(), TaskID: uuid.NewV4().String(), Repo: resultRepoA, Base: resultBase, Head: resultHeadA}
 	valid := reviewInput(result, "complete")
-	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewString(), valid); err != nil {
+	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewV4().String(), valid); err != nil {
 		t.Fatalf("responding required pair rejected: %v", err)
 	}
 	validIncomplete := valid
 	validIncomplete.Complete = false
 	validIncomplete.IncompleteReasons = []string{"operator marked evidence incomplete"}
-	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewString(), validIncomplete); err == nil {
+	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewV4().String(), validIncomplete); err == nil {
 		t.Fatal("complete required pair accepted an incomplete summary")
 	}
 	tests := []struct {
@@ -386,7 +386,7 @@ func TestReviewCompletenessRequiresExactRespondingPairs(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			input := reviewInput(result, "invalid")
 			test.mutate(&input)
-			if err := validateAttachReview(result.TaskID, result.ID, uuid.NewString(), input); err == nil {
+			if err := validateAttachReview(result.TaskID, result.ID, uuid.NewV4().String(), input); err == nil {
 				t.Fatal("contradictory source state accepted")
 			}
 		})
@@ -396,7 +396,7 @@ func TestReviewCompletenessRequiresExactRespondingPairs(t *testing.T) {
 	empty.RequiredSources = []ReviewRequirement{}
 	empty.Sources[0].Required = false
 	empty.IncompleteReasons = []string{"required source list is empty"}
-	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewString(), empty); err != nil {
+	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewV4().String(), empty); err != nil {
 		t.Fatalf("explicit empty-requirement incomplete review rejected: %v", err)
 	}
 	degraded := reviewInput(result, "degraded")
@@ -404,22 +404,22 @@ func TestReviewCompletenessRequiresExactRespondingPairs(t *testing.T) {
 	degraded.Sources[0].Responded = false
 	degraded.Sources[0].Degraded = true
 	degraded.IncompleteReasons = []string{"required source degraded"}
-	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewString(), degraded); err != nil {
+	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewV4().String(), degraded); err != nil {
 		t.Fatalf("valid degraded incomplete review rejected: %v", err)
 	}
 	degraded.Sources[0].Findings = 1
 	degraded.Findings = 1
-	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewString(), degraded); err != nil {
+	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewV4().String(), degraded); err != nil {
 		t.Fatalf("degraded reporter's consistent counts were rejected: %v", err)
 	}
 	degraded.Findings = 0
-	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewString(), degraded); err == nil {
+	if err := validateAttachReview(result.TaskID, result.ID, uuid.NewV4().String(), degraded); err == nil {
 		t.Fatal("per-source findings exceeded the review total")
 	}
 }
 
 func TestReviewSourceCountsCannotExceedTotals(t *testing.T) {
-	result := TaskResult{ID: uuid.NewString(), TaskID: uuid.NewString(), Repo: resultRepoA, Base: resultBase, Head: resultHeadA}
+	result := TaskResult{ID: uuid.NewV4().String(), TaskID: uuid.NewV4().String(), Repo: resultRepoA, Base: resultBase, Head: resultHeadA}
 	for _, test := range []struct {
 		name  string
 		apply func(*AttachReviewInput)
@@ -431,7 +431,7 @@ func TestReviewSourceCountsCannotExceedTotals(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			input := reviewInput(result, "counts")
 			test.apply(&input)
-			if err := validateAttachReview(result.TaskID, result.ID, uuid.NewString(), input); err == nil {
+			if err := validateAttachReview(result.TaskID, result.ID, uuid.NewV4().String(), input); err == nil {
 				t.Fatal("source count greater than its total passed validation")
 			}
 		})

@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/observerapi"
@@ -30,14 +30,14 @@ type questionChannelFixture struct {
 func newQuestionChannelFixture(t *testing.T) *questionChannelFixture {
 	t.Helper()
 	f := newFixture(t)
-	d := &questionChannelFixture{deliveryChannelFixture: &deliveryChannelFixture{fixture: f, deliveryToken: strings.Repeat("6a", 32)}, writerID: uuid.NewString()}
+	d := &questionChannelFixture{deliveryChannelFixture: &deliveryChannelFixture{fixture: f, deliveryToken: strings.Repeat("6a", 32)}, writerID: uuid.NewV4().String()}
 	runtime := reg()
 	d.runtime = runtime
 	d.request(t, true, http.MethodPost, "/observer/v1/register", f.token, "", runtime, 200)
 	d.projectID = seedProject(t, f.s)
-	d.taskID = uuid.NewString()
+	d.taskID = uuid.NewV4().String()
 	task := domain.Task{ID: d.taskID, ProjectID: d.projectID, Title: "fictional question task", State: domain.Backlog, Version: 1}
-	_, err := f.s.Apply(t.Context(), store.Mutation{Key: uuid.NewString()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+	_, err := f.s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
 		snap.Tasks = append(snap.Tasks, task)
 		snap.Queues[d.projectID] = []string{task.ID}
 		return store.Result{Status: 201, Body: []byte(`{}`)}, &store.Event{Action: "seed", ProjectID: d.projectID, TaskID: task.ID, Timestamp: "2026-11-20T00:00:00Z"}, nil
@@ -45,15 +45,15 @@ func newQuestionChannelFixture(t *testing.T) *questionChannelFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.request(t, false, http.MethodPatch, "/v1/observers/"+f.id+"/binding", f.ownerToken, uuid.NewString(),
+	d.request(t, false, http.MethodPatch, "/v1/observers/"+f.id+"/binding", f.ownerToken, uuid.NewV4().String(),
 		`{"expected_version":1,"runtime_id":"`+runtime.RuntimeID+`","project_id":"`+d.projectID+`"}`, 200)
-	d.bindingID = uuid.NewString()
-	enable := `{"expected_version":2,"delivery_binding_id":"` + d.bindingID + `","journal_id":"` + uuid.NewString() +
+	d.bindingID = uuid.NewV4().String()
+	enable := `{"expected_version":2,"delivery_binding_id":"` + d.bindingID + `","journal_id":"` + uuid.NewV4().String() +
 		`","verifier":"` + local.TokenVerifier(d.deliveryToken) + `","runtime_id":"` + runtime.RuntimeID +
 		`","project_id":"` + d.projectID + `","pi_session_id":"` + runtime.PiSessionID + `","instance_id":"` + d.instanceID(t) +
 		`","allow_owner_questions":true}`
 	d.exchange(t, false, http.MethodPut, "/v1/observers/"+f.id+"/delivery", f.ownerToken, enable,
-		map[string]string{"Idempotency-Key": uuid.NewString()}, 200)
+		map[string]string{"Idempotency-Key": uuid.NewV4().String()}, 200)
 	attach := `{"writer_id":"` + d.writerID + `","journal_id":"` + questionJournalID(t, f.s, d.bindingID) +
 		`","runtime_id":"` + runtime.RuntimeID + `","pi_session_id":"` + runtime.PiSessionID +
 		`","capability":"` + store.DeliveryOwnerQuestionsCapability + `","instance_id":"` + d.instanceID(t) + `"}`
@@ -96,18 +96,18 @@ func (d *questionChannelFixture) create(t *testing.T, key, token, writer, instan
 func TestDeliveryQuestionChannelAuthenticationReplayAndStrictJSON(t *testing.T) {
 	d := newQuestionChannelFixture(t)
 	instance := d.instanceID(t)
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	first := d.create(t, key, d.deliveryToken, d.writerID, instance, d.taskID, "question", 200)
 	replay := d.create(t, key, d.deliveryToken, d.writerID, instance, d.taskID, "question", 200)
 	if replay != first {
 		t.Fatalf("replay: %+v %+v", first, replay)
 	}
 	d.create(t, key, d.deliveryToken, d.writerID, instance, d.taskID, "changed", 409)
-	d.create(t, uuid.NewString(), d.deliveryToken, uuid.NewString(), instance, d.taskID, "foreign writer", 409)
-	d.create(t, uuid.NewString(), d.deliveryToken, d.writerID, uuid.NewString(), d.taskID, "foreign instance", 409)
-	d.create(t, uuid.NewString(), d.deliveryToken, d.writerID, instance, uuid.NewString(), "foreign task", 404)
+	d.create(t, uuid.NewV4().String(), d.deliveryToken, uuid.NewV4().String(), instance, d.taskID, "foreign writer", 409)
+	d.create(t, uuid.NewV4().String(), d.deliveryToken, d.writerID, uuid.NewV4().String(), d.taskID, "foreign instance", 409)
+	d.create(t, uuid.NewV4().String(), d.deliveryToken, d.writerID, instance, uuid.NewV4().String(), "foreign task", 404)
 	for _, token := range []string{d.token, d.ownerToken, strings.Repeat("ef", 32)} {
-		d.create(t, uuid.NewString(), token, d.writerID, instance, d.taskID, "wrong channel", 401)
+		d.create(t, uuid.NewV4().String(), token, d.writerID, instance, d.taskID, "wrong channel", 401)
 	}
 	for _, key := range []string{"", "not-a-uuid"} {
 		d.create(t, key, d.deliveryToken, d.writerID, instance, d.taskID, "bad key", 400)
@@ -121,14 +121,14 @@ func TestDeliveryQuestionChannelAuthenticationReplayAndStrictJSON(t *testing.T) 
 		strings.Replace(valid, `"text":"ok"`, `"TEXT":"ok"`, 1),
 	} {
 		d.exchange(t, true, http.MethodPost, "/delivery/v1/questions", d.deliveryToken, body,
-			map[string]string{"Idempotency-Key": uuid.NewString()}, 400)
+			map[string]string{"Idempotency-Key": uuid.NewV4().String()}, 400)
 	}
 	// Owner routes are not mounted on the UDS, and the delivery route is not
 	// mounted on the owner listener.
 	d.exchange(t, true, http.MethodPost, "/v1/tasks/"+d.taskID+"/questions/"+first.ID+"/answer", d.deliveryToken,
-		`{"instance_id":"`+instance+`","text":"no"}`, map[string]string{"Idempotency-Key": uuid.NewString()}, 401)
+		`{"instance_id":"`+instance+`","text":"no"}`, map[string]string{"Idempotency-Key": uuid.NewV4().String()}, 401)
 	d.exchange(t, false, http.MethodPost, "/delivery/v1/questions", d.deliveryToken, valid,
-		map[string]string{"Idempotency-Key": uuid.NewString()}, 404)
+		map[string]string{"Idempotency-Key": uuid.NewV4().String()}, 404)
 	registry := d.exchange(t, false, http.MethodGet, "/v1/observers", d.ownerToken, "", nil, 200)
 	if strings.Contains(registry, "question") {
 		t.Fatal("question text leaked into observer registry")
@@ -137,7 +137,7 @@ func TestDeliveryQuestionChannelAuthenticationReplayAndStrictJSON(t *testing.T) 
 
 func TestDeliveryQuestionExactJSONUnicode(t *testing.T) {
 	d := newQuestionChannelFixture(t)
-	instance, key := d.instanceID(t), uuid.NewString()
+	instance, key := d.instanceID(t), uuid.NewV4().String()
 	post := func(raw string, status int) string {
 		return d.exchange(t, true, http.MethodPost, "/delivery/v1/questions", d.deliveryToken,
 			fmt.Sprintf(`{"instance_id":%q,"task_id":%q,"writer_id":%q,"text":%s}`, instance, d.taskID, d.writerID, raw),
@@ -159,7 +159,7 @@ func TestDeliveryQuestionExactJSONUnicode(t *testing.T) {
 
 func TestDeliveryQuestionRequiresOptIn(t *testing.T) {
 	d := newDeliveryChannelFixture(t)
-	writer := uuid.NewString()
+	writer := uuid.NewV4().String()
 	status, err := d.s.DeliveryBindingStatus(t.Context(), d.id, d.bindingID)
 	if err != nil {
 		t.Fatal(err)
@@ -167,9 +167,9 @@ func TestDeliveryQuestionRequiresOptIn(t *testing.T) {
 	attach := fmt.Sprintf(`{"writer_id":%q,"journal_id":%q,"runtime_id":%q,"pi_session_id":%q}`,
 		writer, status.JournalID, d.runtime.RuntimeID, d.runtime.PiSessionID)
 	d.exchange(t, true, http.MethodPost, "/delivery/v1/attach", d.deliveryToken, attach, nil, 200)
-	taskID := uuid.NewString()
+	taskID := uuid.NewV4().String()
 	task := domain.Task{ID: taskID, ProjectID: d.projectID, Title: "plain grant", State: domain.Backlog, Version: 1}
-	_, err = d.s.Apply(t.Context(), store.Mutation{Key: uuid.NewString()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+	_, err = d.s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
 		snap.Tasks = append(snap.Tasks, task)
 		return store.Result{Status: 201, Body: []byte(`{}`)}, &store.Event{Action: "seed", ProjectID: d.projectID, TaskID: taskID, Timestamp: "2026-11-20T00:00:00Z"}, nil
 	})
@@ -179,7 +179,7 @@ func TestDeliveryQuestionRequiresOptIn(t *testing.T) {
 	body := fmt.Sprintf(`{"instance_id":%q,"task_id":%q,"writer_id":%q,"text":"disabled"}`,
 		d.instanceID(t), taskID, writer)
 	d.exchange(t, true, http.MethodPost, "/delivery/v1/questions", d.deliveryToken, body,
-		map[string]string{"Idempotency-Key": uuid.NewString()}, 409)
+		map[string]string{"Idempotency-Key": uuid.NewV4().String()}, 409)
 }
 
 func questionUDSClient(t *testing.T, handler http.Handler) *http.Client {
@@ -264,7 +264,7 @@ func TestDeliveryQuestionRealUDSWireLimitsAndNext(t *testing.T) {
 	if len(body) >= 32768 {
 		t.Fatalf("maximum escaped question unexpectedly exceeds body limit: %d", len(body))
 	}
-	status, response := post(body, d.deliveryToken, uuid.NewString())
+	status, response := post(body, d.deliveryToken, uuid.NewV4().String())
 	if status != 200 {
 		t.Fatalf("escaped boundary: %d %s", status, response)
 	}
@@ -274,7 +274,7 @@ func TestDeliveryQuestionRealUDSWireLimitsAndNext(t *testing.T) {
 	}
 	answerText := strings.Repeat("\x02", 4096)
 	answer, err := d.s.AnswerOwnerQuestion(t.Context(), d.taskID, question.ID, store.OwnerQuestionAnswer{
-		Key: uuid.NewString(), InstanceID: instance, Text: answerText,
+		Key: uuid.NewV4().String(), InstanceID: instance, Text: answerText,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -293,11 +293,11 @@ func TestDeliveryQuestionRealUDSWireLimitsAndNext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status, _ := post(oversize, d.deliveryToken, uuid.NewString()); status != 413 {
+	if status, _ := post(oversize, d.deliveryToken, uuid.NewV4().String()); status != 413 {
 		t.Fatalf("oversize UDS body: %d", status)
 	}
 	// Authentication runs before the body filter, even for an oversize body.
-	if status, _ := post(oversize, d.token, uuid.NewString()); status != 401 {
+	if status, _ := post(oversize, d.token, uuid.NewV4().String()); status != 401 {
 		t.Fatalf("oversize unauthenticated body: %d", status)
 	}
 	page, err := d.s.ListOwnerQuestions(t.Context(), d.taskID, instance, 0, 5, nil)
@@ -310,16 +310,16 @@ func TestDeliveryQuestionRealUDSWireLimitsAndNext(t *testing.T) {
 func TestDeliveryQuestionSwappedDatabaseDoesNotWriteOrReplay(t *testing.T) {
 	original := newQuestionChannelFixture(t)
 	instance := original.instanceID(t)
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	question := original.create(t, key, original.deliveryToken, original.writerID, instance, original.taskID, "original", 200)
 	replacementStore, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "replacement.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = replacementStore.Close() })
-	project := domain.Project{ID: original.projectID, RootPath: "/replacement/" + uuid.NewString(), Name: "replacement", Version: 1, QueueVersion: 1}
+	project := domain.Project{ID: original.projectID, RootPath: "/replacement/" + uuid.NewV4().String(), Name: "replacement", Version: 1, QueueVersion: 1}
 	task := domain.Task{ID: original.taskID, ProjectID: project.ID, Title: "replacement", State: domain.Backlog, Version: 1}
-	_, err = replacementStore.Apply(t.Context(), store.Mutation{Key: uuid.NewString()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+	_, err = replacementStore.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
 		snap.Projects = append(snap.Projects, project)
 		snap.Tasks = append(snap.Tasks, task)
 		snap.Queues[project.ID] = []string{task.ID}
@@ -329,14 +329,14 @@ func TestDeliveryQuestionSwappedDatabaseDoesNotWriteOrReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	provisioned, err := replacementStore.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: original.id,
-		Key: uuid.NewString(), Action: "provision", Label: "replacement", Verifier: local.TokenVerifier(original.token)})
+		Key: uuid.NewV4().String(), Action: "provision", Label: "replacement", Verifier: local.TokenVerifier(original.token)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := replacementStore.RegisterObserver(t.Context(), local.TokenVerifier(original.token), original.runtime); err != nil {
 		t.Fatal(err)
 	}
-	bound, err := replacementStore.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: original.id, Key: uuid.NewString(),
+	bound, err := replacementStore.MutateObserver(t.Context(), store.ObserverOwnerMutation{ObserverID: original.id, Key: uuid.NewV4().String(),
 		Action: "bind", ExpectedVersion: provisioned.Version, RuntimeID: original.runtime.RuntimeID, ProjectID: project.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -350,7 +350,7 @@ func TestDeliveryQuestionSwappedDatabaseDoesNotWriteOrReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = replacementStore.MutateDeliveryBinding(t.Context(), store.DeliveryOwnerMutation{ObserverID: original.id,
-		Key: uuid.NewString(), Action: "enable", ExpectedVer: bound.Version, BindingID: original.bindingID,
+		Key: uuid.NewV4().String(), Action: "enable", ExpectedVer: bound.Version, BindingID: original.bindingID,
 		JournalID: oldBinding.JournalID, Verifier: local.TokenVerifier(original.deliveryToken), RuntimeID: original.runtime.RuntimeID,
 		ProjectID: project.ID, PiSessionID: original.runtime.PiSessionID, InstanceID: replacementSnapshot.InstanceID, AllowOwnerQuestions: true})
 	if err != nil {
@@ -363,7 +363,7 @@ func TestDeliveryQuestionSwappedDatabaseDoesNotWriteOrReplay(t *testing.T) {
 	// Endpoint, credential, binding, writer and task now match. Only the pinned
 	// database identity differs, so the old request cannot write or replay.
 	replacementHandler := observerapi.New(replacementStore)
-	r := httptest.NewRequest(http.MethodPost, "/delivery/v1/questions", strings.NewReader(fmt.Sprintf(
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/delivery/v1/questions", strings.NewReader(fmt.Sprintf(
 		`{"instance_id":%q,"task_id":%q,"writer_id":%q,"text":"original"}`, instance, original.taskID, original.writerID)))
 	r.Host = "artel-observer"
 	r.Header.Set("Content-Type", "application/json")
@@ -410,13 +410,13 @@ func assertReplacementAnswerChain(t *testing.T, d *questionChannelFixture, repla
 		return call(method, route, instance, body, 200)
 	}
 	q, err := replacement.CreateOwnerQuestion(t.Context(), d.bindingID, store.OwnerQuestionCreate{
-		Key: uuid.NewString(), InstanceID: instance, TaskID: d.taskID, WriterID: d.writerID, Text: "Replacement private question",
+		Key: uuid.NewV4().String(), InstanceID: instance, TaskID: d.taskID, WriterID: d.writerID, Text: "Replacement private question",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	a, err := replacement.AnswerOwnerQuestion(t.Context(), d.taskID, q.ID, store.OwnerQuestionAnswer{
-		Key: uuid.NewString(), InstanceID: instance, Text: "Replacement private answer",
+		Key: uuid.NewV4().String(), InstanceID: instance, Text: "Replacement private answer",
 	})
 	if err != nil {
 		t.Fatal(err)

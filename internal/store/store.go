@@ -14,8 +14,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 	_ "modernc.org/sqlite" // SQLite driver.
 )
@@ -38,7 +38,13 @@ var resultsSchema string
 //go:embed current_reviews_schema.sql
 var currentReviewsSchema string
 
-const schemaVersion = 6
+//go:embed requests_schema.sql
+var requestsSchema string
+
+//go:embed acp_schema.sql
+var acpSchema string
+
+const schemaVersion = 9
 
 type Store struct {
 	db              *sql.DB
@@ -180,7 +186,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, schema); err != nil {
 			return fmt.Errorf("create schema: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewString()); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewV4().String()); err != nil {
 			return err
 		}
 	} else if version < 1 || version > schemaVersion {
@@ -230,7 +236,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	}, "invalid observer schema"); err != nil {
 		return err
 	}
-	return commitAfterSchemaCheck(ctx, tx)
+	return commitAfterSchemaCheck(ctx, tx, version)
 }
 
 func migrateResultsSchema(ctx context.Context, tx *sql.Tx, version int) error {
@@ -261,7 +267,13 @@ func migrateDeliverySchemas(ctx context.Context, tx *sql.Tx, version int) error 
 	return nil
 }
 
-func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx) error {
+func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error {
+	if err := migrateRequests(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateACP(ctx, tx, version); err != nil {
+		return err
+	}
 	if err := requireSchemaQueries(ctx, tx, []string{
 		"SELECT id,verifier,record FROM delivery_bindings LIMIT 0",
 		"SELECT seq,id,task_id,binding_id,receipt_key,blocked,record FROM delivery_messages LIMIT 0",

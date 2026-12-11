@@ -5,8 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 func TestObserverRegisterAndReportFaultRollback(t *testing.T) {
@@ -58,7 +57,7 @@ func TestObserverPruneFaultPreservesPayloadAndIdentity(t *testing.T) {
 	if _, err := s.db.ExecContext(t.Context(), "CREATE TRIGGER injected BEFORE UPDATE ON observer_identities BEGIN SELECT RAISE(ABORT,'injected failure'); END"); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "prune", ExpectedVersion: owner.Version, ExpectedRuntimeIDs: []string{r.RuntimeID}})
+	_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "prune", ExpectedVersion: owner.Version, ExpectedRuntimeIDs: []string{r.RuntimeID}})
 	if err == nil || !strings.Contains(err.Error(), "injected failure") {
 		t.Fatalf("prune did not reach injected fault: %v", err)
 	}
@@ -75,7 +74,7 @@ func TestObserverPruneFaultPreservesPayloadAndIdentity(t *testing.T) {
 
 func TestObserverProvisionAtomicReplayAndUniqueVerifier(t *testing.T) {
 	s := openTest(t)
-	m := ObserverOwnerMutation{ObserverID: uuid.NewString(), Key: uuid.NewString(), Action: "provision", Label: "Fictional", Verifier: observerHash(uuid.NewString())}
+	m := ObserverOwnerMutation{ObserverID: uuid.NewV4().String(), Key: uuid.NewV4().String(), Action: "provision", Label: "Fictional", Verifier: observerHash(uuid.NewV4().String())}
 	if _, err := s.db.ExecContext(t.Context(), "CREATE TRIGGER injected BEFORE INSERT ON observer_receipts BEGIN SELECT RAISE(ABORT,'injected failure'); END"); err != nil {
 		t.Fatal(err)
 	}
@@ -100,11 +99,11 @@ func TestObserverProvisionAtomicReplayAndUniqueVerifier(t *testing.T) {
 	_, err = s.MutateObserver(t.Context(), changed)
 	expectObserverError(t, err, "idempotency_conflict")
 	changed = m
-	changed.ObserverID = uuid.NewString()
+	changed.ObserverID = uuid.NewV4().String()
 	_, err = s.MutateObserver(t.Context(), changed)
 	expectObserverError(t, err, "idempotency_conflict")
 	// Identical keys on separate principals are independent, and receipts never contain verifier.
-	changed.Verifier = observerHash(uuid.NewString())
+	changed.Verifier = observerHash(uuid.NewV4().String())
 	if _, err := s.MutateObserver(t.Context(), changed); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +186,7 @@ func TestObserverBindRevokeCASRace(t *testing.T) {
 	for _, action := range []string{"bind", "revoke"} {
 		wg.Go(func() {
 			<-start
-			_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: action, ExpectedVersion: owner.Version, RuntimeID: r.RuntimeID, ProjectID: p.ID})
+			_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: action, ExpectedVersion: owner.Version, RuntimeID: r.RuntimeID, ProjectID: p.ID})
 			errs <- err
 		})
 	}

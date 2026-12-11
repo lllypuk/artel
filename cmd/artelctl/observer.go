@@ -13,8 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -33,6 +33,10 @@ func (c ownerClient) request(method, path, key string, body, result any) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if err := local.Endpoint(c.endpoint); err != nil {
+		return err
+	}
+	// #nosec G704 -- Endpoint accepts only numeric loopback and an explicit port.
 	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+path, bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -74,7 +78,7 @@ func observer(args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintln(errOut, "artelctl observer:", message)
 		return code
 	}
-	if len(args) == 0 {
+	if len(args) < 1 {
 		return fail(2, "expected provision, list, bind, unbind, revoke or prune")
 	}
 	command := args[0]
@@ -145,7 +149,7 @@ func observerMutation(client ownerClient, command string, id, project *string, r
 		return fail(2, "id and expected-version required")
 	}
 	if *key == "" {
-		*key = uuid.NewString()
+		*key = uuid.NewV4().String()
 	}
 	if u, e := uuid.Parse(*key); e != nil || u.String() != *key {
 		return fail(2, "invalid idempotency key")
@@ -214,7 +218,7 @@ func prepareObserver(client ownerClient, name, socket, output, resume string) (l
 		if e != nil {
 			return result, errors.New("cannot create private observer credential")
 		}
-		c = local.ObserverConfig{Status: "pending", ObserverID: uuid.NewString(), DatabaseInstanceID: registry.DatabaseInstanceID, ObserverSocket: socket, TokenFile: tokenFile, ProvisioningKey: uuid.NewString(), Payload: local.ObserverProvision{Label: name, Verifier: local.TokenVerifier(token)}}
+		c = local.ObserverConfig{Status: "pending", ObserverID: uuid.NewV4().String(), DatabaseInstanceID: registry.DatabaseInstanceID, ObserverSocket: socket, TokenFile: tokenFile, ProvisioningKey: uuid.NewV4().String(), Payload: local.ObserverProvision{Label: name, Verifier: local.TokenVerifier(token)}}
 		if err = local.WriteObserverConfig(output, c, false); err != nil {
 			return result, errors.New("cannot persist pending config")
 		}

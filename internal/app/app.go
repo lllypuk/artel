@@ -12,8 +12,8 @@ import (
 	"slices"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -151,7 +151,7 @@ func createProject(snap *store.Snapshot, c Command, now string, e *store.Event) 
 	if err != nil {
 		return nil, err
 	}
-	p := domain.Project{ID: uuid.NewString(), Name: *c.Name, RootPath: root, Version: 1, QueueVersion: 1, CreatedAt: now, UpdatedAt: now}
+	p := domain.Project{ID: uuid.NewV4().String(), Name: *c.Name, RootPath: root, Version: 1, QueueVersion: 1, CreatedAt: now, UpdatedAt: now}
 	if c.Description != nil {
 		p.Description = *c.Description
 	}
@@ -263,7 +263,7 @@ func createTask(snap *store.Snapshot, c Command, now string, e *store.Event) (an
 	if c.Title == nil {
 		return nil, domain.Invalid("title is required")
 	}
-	t := domain.Task{ID: uuid.NewString(), ProjectID: p.ID, Title: *c.Title, State: domain.Backlog, Version: 1, CreatedAt: now, UpdatedAt: now}
+	t := domain.Task{ID: uuid.NewV4().String(), ProjectID: p.ID, Title: *c.Title, State: domain.Backlog, Version: 1, CreatedAt: now, UpdatedAt: now}
 	if c.Description != nil {
 		t.Description = *c.Description
 	}

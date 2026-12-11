@@ -11,8 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -82,7 +82,7 @@ var errDeliveryUnsafe = errors.New("delivery artifacts unavailable or unsafe")
 
 func validCanonicalID(id string) bool {
 	u, err := uuid.Parse(id)
-	return err == nil && u != uuid.Nil && u.String() == id
+	return err == nil && u != uuid.Nil() && u.String() == id
 }
 
 func delivery(args []string, out, errOut io.Writer) int {
@@ -91,7 +91,7 @@ func delivery(args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintln(errOut, "artelctl delivery:", message)
 		return code
 	}
-	if len(args) == 0 {
+	if len(args) < 1 {
 		return fail(2, "expected enable or revoke")
 	}
 	command := args[0]
@@ -262,7 +262,7 @@ func deliveryPrepare(client ownerClient, a deliveryEnableArgs) (deliveryPending,
 	if err := deliverySelectExact(&registry, a); err != nil {
 		return p, err
 	}
-	bindingID := uuid.NewString()
+	bindingID := uuid.NewV4().String()
 	tokenFile := filepath.Join(filepath.Dir(a.output), "delivery", bindingID, "token")
 	if _, err := os.Lstat(tokenFile); !errors.Is(err, os.ErrNotExist) {
 		return p, errors.New("delivery artifact already exists or unavailable")
@@ -271,7 +271,7 @@ func deliveryPrepare(client ownerClient, a deliveryEnableArgs) (deliveryPending,
 	if err != nil {
 		return p, errors.New("cannot create private delivery credential")
 	}
-	journalID := uuid.NewString()
+	journalID := uuid.NewV4().String()
 	p = deliveryPending{
 		Status: "pending", DeliveryBindingID: bindingID, DatabaseInstanceID: registry.DatabaseInstanceID,
 		ObserverID: a.id, RuntimeID: a.runtime, ProjectID: a.project, PiSessionID: a.piSession,
@@ -306,7 +306,7 @@ func validateEnableSelection(a deliveryEnableArgs) (string, error) {
 	}
 	key := a.key
 	if key == "" {
-		key = uuid.NewString()
+		key = uuid.NewV4().String()
 	}
 	if !validCanonicalID(key) {
 		return "", errors.New("invalid idempotency key")
@@ -507,7 +507,7 @@ func deliveryRevoke(client ownerClient, id, binding, output, key string, out io.
 		return fail(2, "absolute output path required")
 	}
 	if key == "" {
-		key = uuid.NewString()
+		key = uuid.NewV4().String()
 	}
 	if !validCanonicalID(key) {
 		return fail(2, "invalid idempotency key")

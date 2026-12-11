@@ -6,8 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 )
@@ -19,7 +19,7 @@ func TestLimitsArchivedObjectsAndLostResponse(t *testing.T) {
 	if err := os.Symlink(root, alias); err != nil {
 		t.Fatal(err)
 	}
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	command := app.Command{Action: app.CreateProject, Name: ptr(strings.Repeat("я", 120)), RootPath: &alias, Description: ptr(strings.Repeat("x", 16*1024))}
 	first, err := f.a.Execute(t.Context(), key, "POST", "/projects", command)
 	if err != nil {

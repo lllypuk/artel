@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
@@ -22,6 +23,8 @@ func Error(w http.ResponseWriter, status int, code, message string) {
 	}{code, message})
 }
 
+type requestSecretKey struct{}
+
 // Protect applies transport policy before routing, including to unknown endpoints.
 func Protect(token, host string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -30,6 +33,14 @@ func Protect(token, host string, next http.Handler) http.Handler {
 		if r.Host != host || len(r.Header.Values("Origin")) != 0 || r.URL.IsAbs() {
 			Error(w, 400, "invalid_request", "non-local request rejected")
 			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/acp/v1/") {
+			auth := r.Header.Values("Authorization")
+			if token == "" || len(auth) != 1 || !strings.HasPrefix(auth[0], "Bearer ") || len(auth[0]) <= 7 {
+				Error(w, 401, "unauthorized", "request credential required")
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), requestSecretKey{}, token))
 		}
 		if strings.HasPrefix(r.URL.Path, "/v1/") {
 			auth := r.Header.Values("Authorization")

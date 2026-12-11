@@ -1,0 +1,108 @@
+package domain
+
+// Request participants have stable addresses within a request. Each developer
+// address is the UUID of its assigned card, including across review returns.
+const (
+	RequestOwner = "owner"
+	Coordinator  = "coordinator"
+)
+
+type Request struct {
+	ID          string         `json:"id"`
+	ProjectID   string         `json:"project_id"`
+	Goal        string         `json:"goal"`
+	State       string         `json:"state"`
+	Coordinator string         `json:"coordinator"`
+	Result      *RequestResult `json:"result"`
+	CreatedAt   string         `json:"created_at"`
+}
+
+type VerifiedCard struct {
+	CardID   string `json:"card_id"`
+	Version  int64  `json:"version"`
+	Revision string `json:"revision"`
+}
+
+type RequestResult struct {
+	Cards        []VerifiedCard `json:"cards"`
+	Revision     string         `json:"revision"`
+	Verification string         `json:"verification"`
+	Author       string         `json:"author"`
+	CreatedAt    string         `json:"created_at"`
+}
+
+type RequestCard struct {
+	ID        string   `json:"id"`
+	RequestID string   `json:"request_id"`
+	Title     string   `json:"title"`
+	Developer string   `json:"developer"`
+	DependsOn []string `json:"depends_on"`
+	State     string   `json:"state"`
+	Revision  string   `json:"revision"`
+	Version   int64    `json:"version"`
+}
+
+type CardTransition struct {
+	RequestID string `json:"request_id"`
+	CardID    string `json:"card_id"`
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Revision  string `json:"revision"`
+	Version   int64  `json:"version"`
+	Author    string `json:"author"`
+	Reason    string `json:"reason"`
+	CreatedAt string `json:"created_at"`
+}
+
+type ChannelMessage struct {
+	ID        string `json:"id"`
+	RequestID string `json:"request_id"`
+	Author    string `json:"author"`
+	Recipient string `json:"recipient"`
+	Text      string `json:"text"`
+	CreatedAt string `json:"created_at"`
+}
+
+type RequestDecision struct {
+	ID             string   `json:"id"`
+	RequestID      string   `json:"request_id"`
+	Author         string   `json:"author"`
+	Recipient      string   `json:"recipient"`
+	Question       string   `json:"question"`
+	Options        []string `json:"options"`
+	Recommendation string   `json:"recommendation"`
+	Scope          string   `json:"scope"`
+	Choice         string   `json:"choice"`
+	AnsweredBy     string   `json:"answered_by"`
+	AnsweredAt     string   `json:"answered_at"`
+	CreatedAt      string   `json:"created_at"`
+}
+
+func CardStage(s string) bool {
+	switch s {
+	case "planned", "development", "review", "testing", "pull_request", "release", "done":
+		return true
+	}
+	return false
+}
+
+// A local-only delivery can finish after review or testing. Projects with a
+// remote delivery boundary can continue through pull request and release.
+func CanMoveCard(from, to string) bool {
+	switch from {
+	case "planned":
+		return to == "development"
+	case "development":
+		return to == "review"
+	case "review":
+		return to == "testing" || to == "development" || to == "done"
+	case "testing":
+		return to == "development" || to == "pull_request" || to == "done"
+	case "pull_request":
+		return to == "development" || to == "release" || to == "done"
+	case "release":
+		return to == "development" || to == "done"
+	default:
+		return false
+	}
+}

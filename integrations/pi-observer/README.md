@@ -10,14 +10,9 @@ Missing delivery or owner-question capabilities leave observation running and
 disable the affected delivery setup; the status area shows the capability warning
 separately from the observer connection status.
 
-The delivered package contains index.mjs, package.json and this README under
-/usr/share/artel/pi-observer/, outside Pi auto-discovery. Explicitly load with
-`ARTEL_OBSERVER_CONFIG=/ABSOLUTE/PRIVATE/config.json pi -e /usr/share/artel/pi-observer/index.mjs`.
-Pi must be separately installed; Node >=22.23.2 is optional
-for this integration only. Daemon/CLI/desktop start without either runtime.
-
-For local builds run `npm ci --ignore-scripts` then `npm run build` in this package.
-Copy the three dist files into private staging and load /ABSOLUTE/STAGING/index.mjs.
+From the Artel repository root run `npm --prefix integrations/pi-observer ci --ignore-scripts` followed by `make observer-build`.
+Load the extension into an existing Pi installation with `ARTEL_OBSERVER_CONFIG=/ABSOLUTE/PRIVATE/config.json pi -e "$PWD/integrations/pi-observer/dist/index.mjs"`.
+To use it outside the checkout, copy `index.mjs`, `package.json` and this README from `dist/` to a directory of your choice and pass the copied module's absolute path to `pi -e`.
 The bundle contains only Artel code with Node built-ins and the public Pi API
 external (provided by the Pi extension loader); it needs no Artel checkout,
 node_modules, TypeScript compiler or dev dependencies at runtime. Do not install
@@ -52,18 +47,14 @@ claims only; no agterm commands are run by this extension.
 Development: `npm ci --ignore-scripts` locally, then `npm run check`, or repository
 `make observer-check`. Tests use pinned public SDK and a real isolated Pi TUI,
 local deterministic provider and private Unix HTTP oracle. `make check` additionally
-runs production daemon/QML recovery acceptance; `make package-check` exercises the
-extracted artifact through the public Pi loader and starts staged binaries without
-Pi/Node. No remote CI, normal-session Wayland or live owner pilot is implied.
+runs daemon/CLI recovery acceptance.
 
 Owner operations: provision/resume/list/bind/unbind/revoke/prune use artelctl's
 owner API. Bind/rebind and destructive observer controls require explicit CAS
 version. Never bind automatically from cwd, session, terminal or model. At 1024
 lifetime identities explicitly provision/connect/bind a replacement and revoke the
 old credential; prune only frees full payload slots (8), not retirement identities.
-The 256-observer cap includes revoked credentials. Navigation is desktop-only,
-checked session selection, not guaranteed pane focus or foreground activation.
-See the repository's stable docs/development.md for the full operating contract.
+The 256-observer cap includes revoked credentials.
 
 Owner commissions (stage 4a), a separate opt-in mode from observation: it
 delivers one owner's task message into the exactly bound Pi session and needs
@@ -87,7 +78,7 @@ does not opt in. The confirmed delivery config carries the bit and the writer
 must attach with `owner_questions_v1`; without that grant/capability the tool is
 inactive and the daemon rejects question creation.
 
-The owner copies the selected Artel task UUID from Qt and explicitly hands it to
+The owner copies the selected Artel task UUID from the owner snapshot and explicitly hands it to
 Pi in a commission or manually. Only then `artel_ask_owner` accepts that exact
 `task_id` plus question `text`; it cannot search tasks and never receives the
 owner credential. The tool finishes after storing the question, returning its ID

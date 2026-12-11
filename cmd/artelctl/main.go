@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"os"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/local"
 )
 
@@ -19,10 +19,13 @@ func run(args []string, out, errOut io.Writer) int {
 	if len(args) == 1 {
 		switch args[0] {
 		case "--help", "-h":
-			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ...")
+			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | requests --help")
 		case "--version":
 			return printOutput(out, "artelctl 0.1.0-dev")
 		}
+	}
+	if len(args) > 0 && args[0] == "requests" {
+		return requests(args[1:], out, errOut)
 	}
 	if len(args) > 0 && args[0] == "observer" {
 		return observer(args[1:], out, errOut)
@@ -39,7 +42,7 @@ func run(args []string, out, errOut io.Writer) int {
 	if len(args) > 0 && (args[0] == "status" || args[0] == "snapshot") {
 		return diagnostic(args, out, errOut)
 	}
-	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, status, snapshot, observer, delivery, results or reviews")
+	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, status, snapshot, observer, delivery, results, reviews or requests")
 	return 2
 }
 

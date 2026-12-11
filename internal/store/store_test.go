@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 )
 
@@ -29,9 +29,9 @@ func openTest(t *testing.T) *Store {
 }
 func seed(t *testing.T, s *Store) (domain.Project, domain.Task) {
 	t.Helper()
-	p := domain.Project{ID: uuid.NewString(), RootPath: "/test", Name: "test", Version: 1, QueueVersion: 1}
-	task := domain.Task{ID: uuid.NewString(), ProjectID: p.ID, Title: "test", State: domain.Backlog, Version: 1}
-	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewString()}, func(snap *Snapshot) (Result, *Event, error) {
+	p := domain.Project{ID: uuid.NewV4().String(), RootPath: "/test", Name: "test", Version: 1, QueueVersion: 1}
+	task := domain.Task{ID: uuid.NewV4().String(), ProjectID: p.ID, Title: "test", State: domain.Backlog, Version: 1}
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
 		snap.Projects = append(snap.Projects, p)
 		snap.Tasks = append(snap.Tasks, task)
 		snap.Queues[p.ID] = []string{}
@@ -49,7 +49,7 @@ func TestSQLitePragmasAndConstraints(t *testing.T) {
 	for _, pair := range []struct {
 		name string
 		want int
-	}{{"foreign_keys", 1}, {"busy_timeout", 5000}, {"synchronous", 2}, {"user_version", 6}} {
+	}{{"foreign_keys", 1}, {"busy_timeout", 5000}, {"synchronous", 2}, {"user_version", schemaVersion}} {
 		var got int
 		if err := s.db.QueryRowContext(t.Context(), "PRAGMA "+pair.name).Scan(&got); err != nil {
 			t.Fatal(err)
@@ -112,7 +112,7 @@ func TestRollbackAtEveryMutationStage(t *testing.T) {
 			if err := s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM mutation_receipts").Scan(&receipts); err != nil {
 				t.Fatal(err)
 			}
-			_, err = s.Apply(t.Context(), Mutation{Key: uuid.NewString()}, func(snap *Snapshot) (Result, *Event, error) {
+			_, err = s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
 				snap.Projects[0].Name = "must roll back"
 				e := &Event{Action: "edit", ProjectID: p.ID, Timestamp: "now", Changes: []Change{}}
 				switch stage {

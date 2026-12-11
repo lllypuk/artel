@@ -1,0 +1,212 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+)
+
+type requestCommand struct{ method, path, fields string }
+
+// Placeholders use the matching CLI flag. Fields name JSON body or GET query
+// parameters. Repeated --option and --depends-on preserve argument order.
+var requestCommands = map[string]requestCommand{
+	"create":      {"POST", "", "project_id goal"},
+	"list":        {"GET", "", "project_id after limit"},
+	"show":        {"GET", "/{request}", ""},
+	"start":       {"POST", "/{request}/start", ""},
+	"close":       {"POST", "/{request}/close", "revision verification card_versions"},
+	"result":      {"GET", "/{request}/result", ""},
+	"credential":  {"GET", "/{request}/credentials/{participant}", ""},
+	"add-card":    {"POST", "/{request}/cards", "title depends_on"},
+	"cards":       {"GET", "/{request}/cards", "after limit"},
+	"card":        {"GET", "/{request}/cards/{card}", ""},
+	"move":        {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision"},
+	"transitions": {"GET", "/{request}/cards/{card}/transitions", "after limit"},
+	"message":     {"POST", "/{request}/channel", "recipient text"},
+	"channel":     {"GET", "/{request}/channel", "after limit"},
+	"ask":         {"POST", "/{request}/decisions", "question scope options recommendation"},
+	"decisions":   {"GET", "/{request}/decisions", "after limit"},
+	"answer":      {"POST", "/{request}/decisions/{decision}/answer", "choice"},
+}
+
+const requestsUsage = "artelctl requests create|list|show|start|close|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer [flags]\nRun artelctl requests COMMAND --help for its options."
+
+type requestCLI struct {
+	method, path, endpoint, token, agentFile, key, output string
+	ids                                                   map[string]*string
+	body                                                  map[string]any
+	query                                                 url.Values
+}
+
+func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
+	name := strings.ReplaceAll(field, "_", "-")
+	if field == "project_id" {
+		name = "project"
+	}
+	if field == "card_versions" {
+		name = "card-version"
+	}
+	if field == "options" {
+		name = "option"
+	}
+	fs.Func(name, field, func(value string) error {
+		if c.method == "GET" {
+			c.query.Set(field, value)
+			return nil
+		}
+		switch field {
+		case "options", "depends_on", "card_versions":
+			values, _ := c.body[field].([]string)
+			c.body[field] = append(values, value)
+		case "expected_version":
+			v, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || v < 1 {
+				return errors.New("positive version required")
+			}
+			c.body[field] = v
+		default:
+			c.body[field] = value
+		}
+		return nil
+	})
+}
+
+func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.FlagSet, *requestCLI) {
+	fs := flag.NewFlagSet("artelctl requests "+command, flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	c := &requestCLI{method: spec.method, path: "/acp/v1/requests" + spec.path, ids: map[string]*string{}, body: map[string]any{}, query: url.Values{}}
+	fs.StringVar(&c.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
+	fs.StringVar(&c.token, "token-file", "", "private owner credential")
+	fs.StringVar(&c.agentFile, "agent-file", os.Getenv("ARTEL_REQUEST_CREDENTIAL_FILE"), "private assignment credential")
+	if c.method == "POST" {
+		fs.StringVar(&c.key, "request-id", "", "idempotency UUID for this mutation")
+	}
+	if command == "credential" {
+		fs.StringVar(&c.output, "output", "", "new private assignment credential file")
+	}
+	for _, id := range []string{"request", "card", "decision", "participant"} {
+		if strings.Contains(c.path, "{"+id+"}") {
+			c.ids[id] = fs.String(id, "", id+" identifier")
+		}
+	}
+	for _, field := range strings.Fields(spec.fields) {
+		c.addField(fs, field)
+	}
+	return fs, c
+}
+
+func (c *requestCLI) client() (resultOwnerClient, error) {
+	if c.agentFile == "" {
+		return newResultClient(c.endpoint, c.token)
+	}
+	var grant app.RequestCredential
+	data, err := local.ReadPrivateFile(c.agentFile)
+	if err != nil || json.Unmarshal(data, &grant) != nil || !validCanonicalID(grant.RequestID) || len(grant.Token) != 64 || grant.Participant != domain.Coordinator && !validCanonicalID(grant.Participant) {
+		return resultOwnerClient{}, errors.New("invalid assignment credential")
+	}
+	if id, ok := c.ids["request"]; ok && *id == "" {
+		*id = grant.RequestID
+	}
+	client := newAuthenticatedClient(c.endpoint, grant.Token)
+	client.participant = grant.Participant
+	return client, nil
+}
+
+func (c *requestCLI) prepare() error {
+	for id, value := range c.ids {
+		if !validCanonicalID(*value) && (id != "participant" || *value != domain.Coordinator) {
+			return errors.New("invalid " + id + " identifier")
+		}
+		c.path = strings.ReplaceAll(c.path, "{"+id+"}", *value)
+	}
+	if c.method == "POST" {
+		key, err := resultKey(c.key)
+		c.key = key
+		return err
+	}
+	if len(c.query) > 0 {
+		c.path += "?" + c.query.Encode()
+	}
+	return nil
+}
+
+func (c *requestCLI) validateOptions(command string) error {
+	if command == "credential" && local.ValidatePrivateFileDestination(c.output) != nil {
+		return errors.New("private output path required")
+	}
+	if local.Endpoint(c.endpoint) != nil {
+		return errors.New("invalid loopback endpoint")
+	}
+	if c.agentFile != "" && c.token != "" {
+		return errors.New("choose one credential")
+	}
+	return nil
+}
+
+func requests(args []string, out, errOut io.Writer) int {
+	if len(args) < 1 {
+		return resultFail(errOut, "requests", 2, requestsUsage)
+	}
+	command := args[0]
+	if command == "--help" || command == "-h" {
+		return printOutput(out, requestsUsage)
+	}
+	spec, ok := requestCommands[command]
+	if !ok {
+		return resultFail(errOut, "requests", 2, requestsUsage)
+	}
+	fs, c := requestFlags(command, spec, errOut)
+	if err := fs.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+		return 0
+	} else if err != nil || fs.NArg() != 0 {
+		return 2
+	}
+	if err := c.validateOptions(command); err != nil {
+		return resultFail(errOut, "requests", 2, err.Error())
+	}
+	client, err := c.client()
+	if err != nil {
+		return resultFail(errOut, "requests", 1, err.Error())
+	}
+	defer closeResultClient(client)
+	if err = c.prepare(); err != nil {
+		return resultFail(errOut, "requests", 2, err.Error())
+	}
+	var body any
+	if c.method == "POST" {
+		body = c.body
+	}
+	var data json.RawMessage
+	if err = client.request(c.method, c.path, c.key, body, &data); err != nil {
+		var status resultHTTPStatus
+		if errors.As(err, &status) {
+			return resultFail(errOut, "requests", 1, fmt.Sprintf("API rejected operation (HTTP %d)", status))
+		}
+		return resultFail(errOut, "requests", 1, err.Error())
+	}
+	if command == "credential" {
+		if err := local.WritePrivateFile(c.output, data, false); err != nil {
+			return resultFail(errOut, "requests", 1, "unable to publish assignment credential")
+		}
+		return printOutput(out, "assignment credential written")
+	}
+	if c.method == "POST" {
+		var record struct{ ID string }
+		if err := json.Unmarshal(data, &record); err != nil || !validCanonicalID(record.ID) {
+			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+c.key)
+		}
+		return printCommittedResult(out, errOut, "requests", string(data), record.ID, c.key)
+	}
+	return printOutput(out, string(data))
+}

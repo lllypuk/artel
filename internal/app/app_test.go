@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -42,7 +42,7 @@ func setup(t *testing.T) *fixture {
 }
 func (f *fixture) run(c app.Command) store.Result {
 	f.t.Helper()
-	r, err := f.a.Execute(f.t.Context(), uuid.NewString(), "POST", "/test", c)
+	r, err := f.a.Execute(f.t.Context(), uuid.NewV4().String(), "POST", "/test", c)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func (f *fixture) getProject(id string) domain.Project {
 func (f *fixture) reject(c app.Command, code string) {
 	f.t.Helper()
 	before := f.snapshot()
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	_, err := f.a.Execute(f.t.Context(), key, "POST", "/test", c)
 	var de *domain.Error
 	if !errors.As(err, &de) || de.Code != code {
@@ -159,7 +159,7 @@ func TestQueueMembershipAndInvalidRequests(t *testing.T) {
 	other := f.project()
 	a, b := f.task(p), f.task(p)
 	foreign := f.task(other)
-	for _, ids := range [][]string{{a.ID, a.ID}, {foreign.ID}, {uuid.NewString()}} {
+	for _, ids := range [][]string{{a.ID, a.ID}, {foreign.ID}, {uuid.NewV4().String()}} {
 		code := "conflict"
 		if len(ids) == 2 {
 			code = "invalid_request"
@@ -200,7 +200,7 @@ func TestNoOpsAndIdempotency(t *testing.T) {
 		t.Fatal("no-op changed state/event/version")
 	}
 	c := app.Command{Action: app.EditTask, TaskID: task.ID, Title: ptr("changed"), ExpectedVersion: 1}
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	first, err := f.a.Execute(t.Context(), key, "PATCH", "/tasks/"+task.ID, c)
 	if err != nil {
 		t.Fatal(err)
@@ -268,8 +268,8 @@ func TestProjectPathsArchiveAndValidation(t *testing.T) {
 	f.reject(app.Command{Action: app.CreateTask, ProjectID: p.ID, Title: ptr(strings.Repeat("x", 201))}, "invalid_request")
 	f.reject(app.Command{Action: app.EditTask, TaskID: task.ID, Description: ptr(strings.Repeat("я", 32769)), ExpectedVersion: 2}, "invalid_request")
 	f.reject(app.Command{Action: app.EditTask, TaskID: task.ID, AcceptanceCriteria: ptr(strings.Repeat("x", 65537)), ExpectedVersion: 2}, "invalid_request")
-	f.reject(app.Command{Action: app.CreateTask, ProjectID: uuid.NewString(), Title: ptr("missing")}, "not_found")
-	f.reject(app.Command{Action: app.EditTask, TaskID: uuid.NewString(), ExpectedVersion: 1}, "not_found")
+	f.reject(app.Command{Action: app.CreateTask, ProjectID: uuid.NewV4().String(), Title: ptr("missing")}, "not_found")
+	f.reject(app.Command{Action: app.EditTask, TaskID: uuid.NewV4().String(), ExpectedVersion: 1}, "not_found")
 }
 
 func raceCommands(t *testing.T, services []*app.Service, commands []app.Command) []error {
@@ -280,7 +280,7 @@ func raceCommands(t *testing.T, services []*app.Service, commands []app.Command)
 	for i, c := range commands {
 		wg.Go(func() {
 			<-start
-			_, errs[i] = services[i%len(services)].Execute(t.Context(), uuid.NewString(), "POST", "/race", c)
+			_, errs[i] = services[i%len(services)].Execute(t.Context(), uuid.NewV4().String(), "POST", "/race", c)
 		})
 	}
 	close(start)
@@ -386,7 +386,7 @@ func TestConcurrentReorderStartArchive(t *testing.T) {
 func TestConcurrentSameKeyAndReopen(t *testing.T) {
 	f := setup(t)
 	other := secondService(t, f)
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	root := t.TempDir()
 	c := app.Command{Action: app.CreateProject, Name: ptr("once"), RootPath: &root}
 	var wg sync.WaitGroup

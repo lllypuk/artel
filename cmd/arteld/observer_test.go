@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -34,8 +34,8 @@ func TestObserverDaemonKillRestartAndShutdown(t *testing.T) {
 	tokenPath := filepath.Join(base, "private", "owner.token")
 	args := []string{"--listen", "127.0.0.1:0", "--data-dir", filepath.Join(base, "data"), "--token-file", tokenPath, "--observer-socket", socket}
 	observerToken := strings.Repeat("ab", 32)
-	observerID := uuid.NewString()
-	registration := store.ObserverRegistration{RuntimeID: uuid.NewString(), PiSessionID: uuid.NewString(), Reason: "startup", PiVersion: "1.5.2", BridgeVersion: "0.1.0", Cwd: "/fictional"}
+	observerID := uuid.NewV4().String()
+	registration := store.ObserverRegistration{RuntimeID: uuid.NewV4().String(), PiSessionID: uuid.NewV4().String(), Reason: "startup", PiVersion: "1.5.2", BridgeVersion: "0.1.0", Cwd: "/fictional"}
 	databaseID := ""
 	for iteration := range 3 {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -76,7 +76,7 @@ func TestObserverDaemonKillRestartAndShutdown(t *testing.T) {
 		observerClient := &http.Client{Transport: transport, Timeout: 2 * time.Second}
 		call := daemonObserverRequest(t, ctx, address, ownerClient, observerClient, ownerToken, observerToken)
 		if iteration == 0 {
-			call(false, "PUT", "/v1/observers/"+observerID, ownerToken, uuid.NewString(), local.ObserverProvision{Label: "Fictional", Verifier: local.TokenVerifier(observerToken)}, 200)
+			call(false, "PUT", "/v1/observers/"+observerID, ownerToken, uuid.NewV4().String(), local.ObserverProvision{Label: "Fictional", Verifier: local.TokenVerifier(observerToken)}, 200)
 		}
 		var registry store.ObserverRegistry
 		if e = json.Unmarshal(call(false, "GET", "/v1/observers", ownerToken, "", nil, 200), &registry); e != nil {

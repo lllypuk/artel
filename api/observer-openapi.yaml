@@ -42,7 +42,7 @@ x-provisioning: |
   matching observer/database identities permits atomic fsynced confirmed status.
   Lost ACK or crash before confirmed write leaves pending and allows resume.
   Collision/content mismatch never overwrites artifacts. No secret in argv/stdout,
-  receipt, projection, audit, QML or diagnostics. Pin database UUID before sending
+  receipt, projection, audit or diagnostics. Pin database UUID before sending
   register/report; mismatch or 401 disables transmission, never auto-provisions.
 x-state: |
   Registration immutable per (observer_id,runtime_id). New session_start creates a

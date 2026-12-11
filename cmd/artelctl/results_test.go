@@ -21,8 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/revmuximport"
@@ -81,9 +81,9 @@ func newCLIResultHarness(t *testing.T) *cliResultHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.ownerRequest(t, http.MethodPost, "/v1/projects", uuid.NewString(), projectBody, http.StatusCreated, &h.project)
+	h.ownerRequest(t, http.MethodPost, "/v1/projects", uuid.NewV4().String(), projectBody, http.StatusCreated, &h.project)
 	taskBody := []byte(`{"title":"Fictional candidate"}`)
-	h.ownerRequest(t, http.MethodPost, "/v1/projects/"+h.project.ID+"/tasks", uuid.NewString(), taskBody, http.StatusCreated, &h.task)
+	h.ownerRequest(t, http.MethodPost, "/v1/projects/"+h.project.ID+"/tasks", uuid.NewV4().String(), taskBody, http.StatusCreated, &h.task)
 	return h
 }
 
@@ -269,15 +269,15 @@ func TestResultsAndReviewsCLIWithTemporaryDaemon(t *testing.T) {
 	h.git(t, repo, "tag", "-a", "-m", "Fictional annotated tag", "fictional-tag", head)
 	tagSHA := h.git(t, repo, "rev-parse", "fictional-tag")
 	for _, args := range [][]string{
-		h.submitArgs(repo, "HEAD", head, bindingPath, "invalid-ref", "", uuid.NewString()),
-		h.submitArgs(repo, invalidSHA, head, bindingPath, "missing-commit", "", uuid.NewString()),
-		h.submitArgs(repo, blobSHA, head, bindingPath, "blob-not-commit", "", uuid.NewString()),
-		h.submitArgs(repo, tagSHA, head, bindingPath, "tag-not-commit", "", uuid.NewString()),
+		h.submitArgs(repo, "HEAD", head, bindingPath, "invalid-ref", "", uuid.NewV4().String()),
+		h.submitArgs(repo, invalidSHA, head, bindingPath, "missing-commit", "", uuid.NewV4().String()),
+		h.submitArgs(repo, blobSHA, head, bindingPath, "blob-not-commit", "", uuid.NewV4().String()),
+		h.submitArgs(repo, tagSHA, head, bindingPath, "tag-not-commit", "", uuid.NewV4().String()),
 	} {
 		h.call(t, 2, args...)
 	}
 
-	firstArgs := h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewString())
+	firstArgs := h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewV4().String())
 	firstOutput, _ := h.call(t, 0, firstArgs...)
 	if replay, _ := h.call(t, 0, firstArgs...); replay != firstOutput {
 		t.Fatal("submission request-id replay changed the response")
@@ -293,14 +293,14 @@ func TestResultsAndReviewsCLIWithTemporaryDaemon(t *testing.T) {
 	}
 
 	report := writeCLIReport(t, h.root, "fictional-task", "01-review")
-	attachArgs := h.attachArgs(first.ID, bindingPath, report, uuid.NewString())
+	attachArgs := h.attachArgs(first.ID, bindingPath, report, uuid.NewV4().String())
 	reviewOutput, _ := h.call(t, 0, attachArgs...)
 	assertCLIReview(t, reviewOutput)
 	replayOutput, _ := h.call(t, 0, attachArgs...)
 	if replayOutput != reviewOutput {
 		t.Fatal("same request-id did not return original response")
 	}
-	businessReplay, _ := h.call(t, 0, h.attachArgs(first.ID, bindingPath, report, uuid.NewString())...)
+	businessReplay, _ := h.call(t, 0, h.attachArgs(first.ID, bindingPath, report, uuid.NewV4().String())...)
 	if businessReplay != reviewOutput {
 		t.Fatal("business replay did not return original review")
 	}
@@ -313,7 +313,7 @@ func TestResultsAndReviewsCLIWithTemporaryDaemon(t *testing.T) {
 	// A linked worktree has the same common-dir identity and can submit a later
 	// candidate without making the first review current for the new submission.
 	secondBinding := filepath.Join(h.root, "bindings", "second.json")
-	secondOutput, _ := h.call(t, 0, h.submitArgs(linked, base, head, secondBinding, "02-review", first.ID, uuid.NewString())...)
+	secondOutput, _ := h.call(t, 0, h.submitArgs(linked, base, head, secondBinding, "02-review", first.ID, uuid.NewV4().String())...)
 	var second store.TaskResult
 	if json.Unmarshal([]byte(secondOutput), &second) != nil || second.Repo != first.Repo {
 		t.Fatalf("linked submission changed repo identity: %s", secondOutput)
@@ -520,7 +520,7 @@ func TestBindingDestinationCheckedBeforeSubmit(t *testing.T) {
 	if err := revmuximport.SaveBinding(bindingPath, conflicting); err != nil {
 		t.Fatal(err)
 	}
-	h.call(t, 1, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewString())...)
+	h.call(t, 1, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewV4().String())...)
 	insecureParent := filepath.Join(h.root, "insecure-bindings")
 	// #nosec G301 -- Deliberately unsafe parent verifies pre-POST rejection.
 	if err := os.Mkdir(insecureParent, 0o755); err != nil {
@@ -542,7 +542,7 @@ func TestPostCommitBindingFailureReportsGeneratedRequestID(t *testing.T) {
 		t.Fatal(err)
 	}
 	bindingPath := filepath.Join(parent, "first.json")
-	result := store.TaskResult{ID: uuid.NewString(), TaskID: h.task.ID, Repo: filepath.Join(repo, ".git"),
+	result := store.TaskResult{ID: uuid.NewV4().String(), TaskID: h.task.ID, Repo: filepath.Join(repo, ".git"),
 		Base: base, Head: head, Summary: "Fictional owner summary", CreatedAt: "2026-11-20T12:00:00Z"}
 	requests := 0
 	requestIDs := []string{}
@@ -709,7 +709,7 @@ func TestReviewsAttachUnattributedItemOnlyReplaysExactLegacyReceipt(t *testing.T
 	h := newCLIResultHarness(t)
 	repo, _, base, head := h.repository(t)
 	binding := filepath.Join(h.root, "bindings", "legacy.json")
-	resultJSON, _ := h.call(t, 0, h.submitArgs(repo, base, head, binding, "01-review", "", uuid.NewString())...)
+	resultJSON, _ := h.call(t, 0, h.submitArgs(repo, base, head, binding, "01-review", "", uuid.NewV4().String())...)
 	var result store.TaskResult
 	if err := json.Unmarshal([]byte(resultJSON), &result); err != nil {
 		t.Fatal(err)
@@ -719,7 +719,7 @@ func TestReviewsAttachUnattributedItemOnlyReplaysExactLegacyReceipt(t *testing.T
 	findings := loadCLIArtifact(t, path)
 	findings["findings"] = append(findings["findings"].([]any), map[string]any{"id": "unattributed", "sources": []string{}})
 	writeCLIArtifact(t, path, findings)
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	args := h.attachArgs(result.ID, binding, report, key)
 	out, diagnostic := h.call(t, 1, args...)
 	if out != "" || !strings.Contains(diagnostic, "no source attribution") {
@@ -751,7 +751,7 @@ func TestReviewsAttachDoesNotBroadenAttributionFailureRecovery(t *testing.T) {
 	h := newCLIResultHarness(t)
 	repo, _, base, head := h.repository(t)
 	bindingPath := filepath.Join(h.root, "bindings", "attribution.json")
-	resultJSON, _ := h.call(t, 0, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewString())...)
+	resultJSON, _ := h.call(t, 0, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewV4().String())...)
 	var result store.TaskResult
 	if err := json.Unmarshal([]byte(resultJSON), &result); err != nil {
 		t.Fatal(err)
@@ -763,7 +763,7 @@ func TestReviewsAttachDoesNotBroadenAttributionFailureRecovery(t *testing.T) {
 		"id": "fictional-optional", "sources": []any{"optional"},
 	})
 	writeCLIArtifact(t, findingsPath, findings)
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	args := h.attachArgs(result.ID, bindingPath, report, key)
 	output, _ := h.call(t, 0, args...)
 	var review store.TaskReview
@@ -813,7 +813,7 @@ func assertOldDaemonRejectsInvalidReview(t *testing.T, h *cliResultHarness, resu
 		proxy.ServeHTTP(w, r)
 	}))
 	defer server.Close()
-	args := append(h.attachArgs(resultID, bindingPath, report, uuid.NewString()),
+	args := append(h.attachArgs(resultID, bindingPath, report, uuid.NewV4().String()),
 		"--endpoint", server.URL, "--token-file", h.tokenPath)
 	var out, stderr bytes.Buffer
 	if code := run(args, &out, &stderr); code != 1 || !strings.Contains(stderr.String(), "scope mismatch") {
@@ -833,7 +833,7 @@ func TestReviewsAttachNewRulesRecoverEitherReceiptWithoutWrites(t *testing.T) {
 			h := newCLIResultHarness(t)
 			repo, _, base, head := h.repository(t)
 			bindingPath := filepath.Join(h.root, "bindings", "recovery.json")
-			resultJSON, _ := h.call(t, 0, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewString())...)
+			resultJSON, _ := h.call(t, 0, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewV4().String())...)
 			var result store.TaskResult
 			if err := json.Unmarshal([]byte(resultJSON), &result); err != nil {
 				t.Fatal(err)
@@ -859,7 +859,7 @@ func TestReviewsAttachNewRulesRecoverEitherReceiptWithoutWrites(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			key := uuid.NewString()
+			key := uuid.NewV4().String()
 			path := "/v1/tasks/" + h.task.ID + "/results/" + result.ID + "/reviews"
 			var original []byte
 			if mode == "current" {
@@ -880,7 +880,7 @@ func TestReviewsAttachNewRulesRecoverEitherReceiptWithoutWrites(t *testing.T) {
 				t.Fatalf("receipt recovery wrote state: before=%+v after=%+v", before, after)
 			}
 
-			freshOutput, diagnostic := h.call(t, 1, h.attachArgs(result.ID, bindingPath, report, uuid.NewString())...)
+			freshOutput, diagnostic := h.call(t, 1, h.attachArgs(result.ID, bindingPath, report, uuid.NewV4().String())...)
 			if freshOutput != "" || !strings.Contains(diagnostic, "scope mismatch") {
 				t.Fatalf("fresh invalid attachment not rejected: %q %q", freshOutput, diagnostic)
 			}
@@ -937,7 +937,7 @@ func testLegacyRosterRetry(t *testing.T, atLimit bool) {
 	h := newCLIResultHarness(t)
 	repo, _, base, head := h.repository(t)
 	bindingPath := filepath.Join(h.root, "bindings", "legacy.json")
-	resultJSON, _ := h.call(t, 0, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewString())...)
+	resultJSON, _ := h.call(t, 0, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewV4().String())...)
 	var result store.TaskResult
 	if err := json.Unmarshal([]byte(resultJSON), &result); err != nil {
 		t.Fatal(err)
@@ -949,7 +949,7 @@ func testLegacyRosterRetry(t *testing.T, atLimit bool) {
 		RequiredSources: []store.ReviewRequirement{{Name: "manifest-only", Executor: "codex"}, {Name: "reviewer", Executor: "pi"}},
 		Sources:         sources, IncompleteReasons: []string{"required source missing: manifest-only (codex)"}, Findings: 1, OpenQuestions: 1,
 	}
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	legacy := h.seedLegacyCLIReceipt(t, result.ID, key, original)
 	args := append(h.attachArgs(result.ID, bindingPath, report, key), "--required-source", "manifest-only=codex")
 	output, _ := h.call(t, 0, args...)
@@ -957,7 +957,7 @@ func testLegacyRosterRetry(t *testing.T, atLimit bool) {
 		t.Fatalf("CLI changed the original legacy receipt bytes: %q", output)
 	}
 	if atLimit {
-		fresh := append(h.attachArgs(result.ID, bindingPath, report, uuid.NewString()), "--required-source", "manifest-only=codex")
+		fresh := append(h.attachArgs(result.ID, bindingPath, report, uuid.NewV4().String()), "--required-source", "manifest-only=codex")
 		h.call(t, 1, fresh...)
 		current := original
 		current.Sources = append(slices.Clone(original.Sources), store.ReviewSource{Name: "manifest-only", Executor: "codex", Required: true, Degraded: true})
@@ -966,7 +966,7 @@ func testLegacyRosterRetry(t *testing.T, atLimit bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.ownerRequest(t, http.MethodPost, "/v1/tasks/"+h.task.ID+"/results/"+result.ID+"/reviews", uuid.NewString(), data, http.StatusBadRequest, nil)
+		h.ownerRequest(t, http.MethodPost, "/v1/tasks/"+h.task.ID+"/results/"+result.ID+"/reviews", uuid.NewV4().String(), data, http.StatusBadRequest, nil)
 		return
 	}
 	addToFindings()
@@ -1080,7 +1080,7 @@ func (h *cliResultHarness) seedLegacyCLIReceipt(t *testing.T, resultID, key stri
 		t.Fatal(err)
 	}
 	path := "/v1/tasks/" + h.task.ID + "/results/" + resultID + "/reviews"
-	review := store.TaskReview{ID: uuid.NewString(), TaskID: h.task.ID, ResultID: resultID,
+	review := store.TaskReview{ID: uuid.NewV4().String(), TaskID: h.task.ID, ResultID: resultID,
 		Repo: input.Repo, Base: input.Base, Head: input.Head, RevmuxTask: input.RevmuxTask, Run: input.Run,
 		RangeSource: input.RangeSource, ReportRef: input.ReportRef, Complete: input.Complete,
 		RequiredSources: input.RequiredSources, Sources: input.Sources, IncompleteReasons: input.IncompleteReasons,
@@ -1110,14 +1110,14 @@ func TestReviewsAttachEmptyRequirementsIsSavedIncomplete(t *testing.T) {
 	h := newCLIResultHarness(t)
 	repo, _, base, head := h.repository(t)
 	binding := filepath.Join(h.root, "bindings", "first.json")
-	output, _ := h.call(t, 0, h.submitArgs(repo, base, head, binding, "01-review", "", uuid.NewString())...)
+	output, _ := h.call(t, 0, h.submitArgs(repo, base, head, binding, "01-review", "", uuid.NewV4().String())...)
 	var result store.TaskResult
 	if err := json.Unmarshal([]byte(output), &result); err != nil {
 		t.Fatal(err)
 	}
 	report := writeCLIReport(t, h.root, "fictional-task", "01-review")
 	args := []string{"reviews", "attach", "--task-id", h.task.ID, "--result-id", result.ID,
-		"--binding", binding, "--report-dir", report, "--request-id", uuid.NewString()}
+		"--binding", binding, "--report-dir", report, "--request-id", uuid.NewV4().String()}
 	reviewOutput, _ := h.call(t, 0, args...)
 	var review store.TaskReview
 	if err := json.Unmarshal([]byte(reviewOutput), &review); err != nil || review.Complete || len(review.IncompleteReasons) != 1 {
@@ -1132,15 +1132,15 @@ func TestReviewsAttachUsesSelectedHistoricalSubmission(t *testing.T) {
 	h := newCLIResultHarness(t)
 	repo, _, base, head := h.repository(t)
 	firstBinding := filepath.Join(h.root, "bindings", "first.json")
-	firstOutput, _ := h.call(t, 0, h.submitArgs(repo, base, head, firstBinding, "01-review", "", uuid.NewString())...)
+	firstOutput, _ := h.call(t, 0, h.submitArgs(repo, base, head, firstBinding, "01-review", "", uuid.NewV4().String())...)
 	var first store.TaskResult
 	if err := json.Unmarshal([]byte(firstOutput), &first); err != nil {
 		t.Fatal(err)
 	}
 	secondBinding := filepath.Join(h.root, "bindings", "second.json")
-	h.call(t, 0, h.submitArgs(repo, base, head, secondBinding, "02-review", first.ID, uuid.NewString())...)
+	h.call(t, 0, h.submitArgs(repo, base, head, secondBinding, "02-review", first.ID, uuid.NewV4().String())...)
 	report := writeCLIReport(t, h.root, "fictional-task", "01-review")
-	output, _ := h.call(t, 0, h.attachArgs(first.ID, firstBinding, report, uuid.NewString())...)
+	output, _ := h.call(t, 0, h.attachArgs(first.ID, firstBinding, report, uuid.NewV4().String())...)
 	var review store.TaskReview
 	if err := json.Unmarshal([]byte(output), &review); err != nil || review.ResultID != first.ID {
 		t.Fatalf("late review attached to wrong submission: %s %v", output, err)
@@ -1156,7 +1156,7 @@ func TestReviewsAttachRejectsBindingMismatchWithoutMutation(t *testing.T) {
 	h := newCLIResultHarness(t)
 	repo, _, base, head := h.repository(t)
 	bindingPath := filepath.Join(h.root, "binding", "original.json")
-	output, _ := h.call(t, 0, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewString())...)
+	output, _ := h.call(t, 0, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewV4().String())...)
 	var result store.TaskResult
 	if err := json.Unmarshal([]byte(output), &result); err != nil {
 		t.Fatal(err)
@@ -1184,7 +1184,7 @@ func TestReviewsAttachRejectsBindingMismatchWithoutMutation(t *testing.T) {
 			if err := revmuximport.SaveBinding(path, changed); err != nil {
 				t.Fatal(err)
 			}
-			h.call(t, 1, h.attachArgs(result.ID, path, report, uuid.NewString())...)
+			h.call(t, 1, h.attachArgs(result.ID, path, report, uuid.NewV4().String())...)
 		})
 	}
 	var history store.TaskResultHistoryPage
@@ -1195,7 +1195,7 @@ func TestReviewsAttachRejectsBindingMismatchWithoutMutation(t *testing.T) {
 }
 
 func TestSelectedResultUsesSingleEntryPagesWithinResponseLimit(t *testing.T) {
-	target := store.TaskResult{ID: uuid.NewString(), TaskID: uuid.NewString(), Repo: "/tmp/result/.git",
+	target := store.TaskResult{ID: uuid.NewV4().String(), TaskID: uuid.NewV4().String(), Repo: "/tmp/result/.git",
 		Base: strings.Repeat("1", 40), Head: strings.Repeat("a", 40), Summary: "selected", CreatedAt: "2026-11-20T12:00:00Z"}
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1221,15 +1221,15 @@ func TestResultCLIArgumentValidation(t *testing.T) {
 	for _, args := range [][]string{
 		{"results"}, {"results", "unknown"}, {"reviews"}, {"reviews", "unknown"},
 		{"results", "submit", "--task-id", "not-a-uuid"},
-		{"results", "submit", "--task-id", uuid.NewString()},
-		{"reviews", "attach", "--task-id", uuid.NewString(), "--result-id", uuid.NewString(), "--binding", "x", "--report-dir", "y", "--required-source", "missing-executor"},
+		{"results", "submit", "--task-id", uuid.NewV4().String()},
+		{"reviews", "attach", "--task-id", uuid.NewV4().String(), "--result-id", uuid.NewV4().String(), "--binding", "x", "--report-dir", "y", "--required-source", "missing-executor"},
 	} {
 		var out, diagnostic bytes.Buffer
 		if code := run(args, &out, &diagnostic); code != 2 || out.Len() != 0 || diagnostic.Len() == 0 {
 			t.Fatalf("args=%v code/output mismatch", args)
 		}
 	}
-	tooMany := []string{"reviews", "attach", "--task-id", uuid.NewString(), "--result-id", uuid.NewString(), "--binding", "x", "--report-dir", "y"}
+	tooMany := []string{"reviews", "attach", "--task-id", uuid.NewV4().String(), "--result-id", uuid.NewV4().String(), "--binding", "x", "--report-dir", "y"}
 	for index := 0; index <= store.MaxRequiredSources; index++ {
 		tooMany = append(tooMany, "--required-source", fmt.Sprintf("source-%d=codex", index))
 	}

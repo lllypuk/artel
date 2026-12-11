@@ -496,8 +496,12 @@ func TestArtifactsRejectDuplicateAndCaseAliasedKeys(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			directory := writeDefaultPair(t)
-			path := filepath.Join(directory, test.file)
-			data, err := os.ReadFile(path) // #nosec G304 -- Test-owned synthetic artifact.
+			root, err := os.OpenRoot(directory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = root.Close() }()
+			data, err := root.ReadFile(test.file)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -505,7 +509,7 @@ func TestArtifactsRejectDuplicateAndCaseAliasedKeys(t *testing.T) {
 			if changed == string(data) {
 				t.Fatal("fixture key not found")
 			}
-			if err := os.WriteFile(path, []byte(changed), 0o600); err != nil {
+			if err := root.WriteFile(test.file, []byte(changed), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := Import(testBinding(t), directory, nil); err == nil {

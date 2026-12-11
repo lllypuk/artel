@@ -2,9 +2,6 @@
 /integrations/pi-observer/dist/
 /integrations/pi-observer/node_modules/
 /desktop/build/
-/packaging/arch/pkg/
-/packaging/arch/src/
-*.pkg.tar.*
 /data/
 /config.yaml
 /.env

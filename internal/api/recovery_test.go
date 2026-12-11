@@ -10,8 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -34,7 +34,7 @@ func TestHTTPResponseLostAfterCommit(t *testing.T) {
 	defer srv.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 	payload, _ := json.Marshal(map[string]string{"name": "Lost response", "root_path": t.TempDir()})
-	key := uuid.NewString()
+	key := uuid.NewV4().String()
 	for _, drop := range []bool{true, false} {
 		req, err := http.NewRequestWithContext(t.Context(), "POST", srv.URL+"/v1/projects", bytes.NewReader(payload))
 		if err != nil {
@@ -78,8 +78,8 @@ func TestHTTPConcurrentEdits(t *testing.T) {
 	responses := make([]*httptest.ResponseRecorder, 2)
 	requests := make([]*http.Request, 2)
 	for i := range 2 {
-		req := httptest.NewRequest("PATCH", "/v1/projects/"+p, strings.NewReader(`{"name":"Edited","expected_version":1}`))
-		req.Header.Set("Idempotency-Key", uuid.NewString())
+		req := httptest.NewRequestWithContext(t.Context(), "PATCH", "/v1/projects/"+p, strings.NewReader(`{"name":"Edited","expected_version":1}`))
+		req.Header.Set("Idempotency-Key", uuid.NewV4().String())
 		req.Header.Set("Content-Type", "application/json")
 		requests[i] = req.Clone(req.Context())
 		requests[i].Body = io.NopCloser(strings.NewReader(`{"name":"Edited","expected_version":1}`))

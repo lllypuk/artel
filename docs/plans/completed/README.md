@@ -1,5 +1,5 @@
-# Historical plans
+# Завершённые планы
 
-These completed plans describe the retired Artel bot and are retained only as history. They are not active product requirements or operational instructions for Artel v2. Do not run their bot/Docker commands against the new product.
+В этом каталоге хранится результат принятых этапов. Для Artel v3 начните с [первого автономного запроса через ACP](20261211-artel-acp-first-request.md). План фиксирует автоматическую приёмку и известное ограничение миграции. Живой пилот импорта учитывается отдельно.
 
-The current foundation plan is in the parent directory; current developer guidance is in the root CLAUDE.md and README.md.
+Более ранние планы описывают локальный сервис v2, Qt-клиент, ручную интеграцию Pi и предшествующий бот. Их команды, версии и границы реализации относятся к моменту выполнения каждого плана. Действующие инструкции находятся в [руководстве разработчика](../../development.md), ближайший сценарий — в [дорожной карте](../../roadmap.md).

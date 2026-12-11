@@ -8,22 +8,21 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 func mustObserver(t *testing.T, s *Store) (string, string, ObserverOwnerResult) {
 	t.Helper()
-	id := uuid.NewString()
-	verifier := observerHash(uuid.NewString())
-	r, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "provision", Label: "Fictional observer", Verifier: verifier})
+	id := uuid.NewV4().String()
+	verifier := observerHash(uuid.NewV4().String())
+	r, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "provision", Label: "Fictional observer", Verifier: verifier})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return id, verifier, r
 }
 func registration() ObserverRegistration {
-	return ObserverRegistration{RuntimeID: uuid.NewString(), PiSessionID: uuid.NewString(), Reason: "startup", PiVersion: "1.5.2", BridgeVersion: "0.1.0", Cwd: "/fictional/project"}
+	return ObserverRegistration{RuntimeID: uuid.NewV4().String(), PiSessionID: uuid.NewV4().String(), Reason: "startup", PiVersion: "1.5.2", BridgeVersion: "0.1.0", Cwd: "/fictional/project"}
 }
 func mustRegister(t *testing.T, s *Store, verifier string) ObserverRegistration {
 	t.Helper()
@@ -35,7 +34,7 @@ func mustRegister(t *testing.T, s *Store, verifier string) ObserverRegistration 
 }
 func mustOwner(t *testing.T, s *Store, id, action string, version int64, runtime, project string) ObserverOwnerResult {
 	t.Helper()
-	r, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: action, ExpectedVersion: version, RuntimeID: runtime, ProjectID: project})
+	r, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: action, ExpectedVersion: version, RuntimeID: runtime, ProjectID: project})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +88,7 @@ func TestObserverBindingGenerationAndRetirement(t *testing.T) {
 	p, _ := seed(t, s)
 	id, verifier, owner := mustObserver(t, s)
 	a := mustRegister(t, s, verifier)
-	c, err := s.ObserverContext(t.Context(), verifier, uuid.NewString())
+	c, err := s.ObserverContext(t.Context(), verifier, uuid.NewV4().String())
 	if err != nil || c.Generation != 0 || c.Binding != nil {
 		t.Fatalf("pre-registration: %+v %v", c, err)
 	}
@@ -113,7 +112,7 @@ func TestObserverBindingGenerationAndRetirement(t *testing.T) {
 	}
 	_, err = s.ReportObserver(t.Context(), verifier, reportFor(a, 1, 2))
 	expectObserverError(t, err, "runtime_superseded")
-	_, err = s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "bind", ExpectedVersion: owner.Version, RuntimeID: a.RuntimeID, ProjectID: p.ID})
+	_, err = s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "bind", ExpectedVersion: owner.Version, RuntimeID: a.RuntimeID, ProjectID: p.ID})
 	expectObserverError(t, err, "runtime_superseded")
 	changed := a
 	changed.Cwd = "/different"
@@ -249,7 +248,7 @@ func TestObserverProjectCASReceiptsAndIsolation(t *testing.T) {
 	p, _ := seed(t, s)
 	id, verifier, owner := mustObserver(t, s)
 	r := mustRegister(t, s, verifier)
-	m := ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "bind", ExpectedVersion: owner.Version, RuntimeID: r.RuntimeID, ProjectID: uuid.NewString()}
+	m := ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "bind", ExpectedVersion: owner.Version, RuntimeID: r.RuntimeID, ProjectID: uuid.NewV4().String()}
 	_, err := s.MutateObserver(t.Context(), m)
 	expectObserverError(t, err, "project_unavailable")
 	if _, err := s.db.ExecContext(t.Context(), "UPDATE projects SET archived=1 WHERE id=?", p.ID); err != nil {
@@ -275,7 +274,7 @@ func TestObserverProjectCASReceiptsAndIsolation(t *testing.T) {
 	_, err = s.MutateObserver(t.Context(), different)
 	expectObserverError(t, err, "idempotency_conflict")
 	different = m
-	different.Key = uuid.NewString()
+	different.Key = uuid.NewV4().String()
 	_, err = s.MutateObserver(t.Context(), different)
 	expectObserverError(t, err, "version_conflict")
 	// A manual receipt with the identical key remains independent.
@@ -292,7 +291,7 @@ func TestObserverProjectCASReceiptsAndIsolation(t *testing.T) {
 	_, err = s.ReportObserver(t.Context(), otherVerifier, reportFor(r, first.Generation, 1))
 	expectObserverError(t, err, "not_found")
 	// Generation changes even when only the project changes, and resets the seq namespace.
-	otherProject := uuid.NewString()
+	otherProject := uuid.NewV4().String()
 	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO projects(id,root_path,archived,record) VALUES(?,'/other',0,'{}')", otherProject); err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +373,7 @@ func TestObserverQuotasAuditAndRetirementBounds(t *testing.T) {
 	for range 255 {
 		mustObserver(t, s)
 	}
-	_, err = s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: uuid.NewString(), Key: uuid.NewString(), Action: "provision", Label: "overflow", Verifier: observerHash("overflow")})
+	_, err = s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: uuid.NewV4().String(), Key: uuid.NewV4().String(), Action: "provision", Label: "overflow", Verifier: observerHash("overflow")})
 	requireCapacity(t, err, "observers")
 	if countRows(t, s, "observers") != 256 {
 		t.Fatal("observer quota")
@@ -408,7 +407,7 @@ func TestObserverConcurrentCASPruneRegisterReportRevoke(t *testing.T) {
 			if i == 1 {
 				target = second
 			}
-			_, err := target.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "bind", ExpectedVersion: owner.Version, RuntimeID: r.RuntimeID, ProjectID: p.ID})
+			_, err := target.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "bind", ExpectedVersion: owner.Version, RuntimeID: r.RuntimeID, ProjectID: p.ID})
 			errs <- err
 		})
 	}
@@ -437,7 +436,7 @@ func TestObserverConcurrentCASPruneRegisterReportRevoke(t *testing.T) {
 	}
 	errs = make(chan error, 3)
 	wg.Go(func() {
-		_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "prune", ExpectedVersion: view.Version, ExpectedRuntimeIDs: []string{candidate.RuntimeID}})
+		_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "prune", ExpectedVersion: view.Version, ExpectedRuntimeIDs: []string{candidate.RuntimeID}})
 		errs <- err
 	})
 	wg.Go(func() { _, err := second.RegisterObserver(t.Context(), verifier, candidate); errs <- err })
@@ -457,7 +456,7 @@ func TestObserverConcurrentCASPruneRegisterReportRevoke(t *testing.T) {
 	view = observerView(t, s)
 	errs = make(chan error, 3)
 	wg.Go(func() {
-		_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "revoke", ExpectedVersion: view.Version})
+		_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "revoke", ExpectedVersion: view.Version})
 		errs <- err
 	})
 	wg.Go(func() { _, err := second.RegisterObserver(t.Context(), verifier, current); errs <- err })
@@ -492,7 +491,7 @@ func TestObserverOwnerTransactionFaults(t *testing.T) {
 			if _, err := s.db.ExecContext(t.Context(), query); err != nil {
 				t.Fatal(err)
 			}
-			_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "bind", ExpectedVersion: owner.Version, RuntimeID: r.RuntimeID, ProjectID: p.ID})
+			_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "bind", ExpectedVersion: owner.Version, RuntimeID: r.RuntimeID, ProjectID: p.ID})
 			if err == nil {
 				t.Fatal("fault not observed")
 			}
@@ -521,6 +520,6 @@ func TestObserverValidation(t *testing.T) {
 	}
 	_, err := s.ObserverContext(t.Context(), observerHash("foreign"), r.RuntimeID)
 	expectObserverError(t, err, "unauthorized")
-	_, err = s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewString(), Action: "bind", ExpectedVersion: owner.Version, RuntimeID: r.RuntimeID})
+	_, err = s.MutateObserver(t.Context(), ObserverOwnerMutation{ObserverID: id, Key: uuid.NewV4().String(), Action: "bind", ExpectedVersion: owner.Version, RuntimeID: r.RuntimeID})
 	expectObserverError(t, err, "invalid_request")
 }
