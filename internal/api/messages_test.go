@@ -108,7 +108,7 @@ func seedTask(t *testing.T, s *store.Store) (domain.Project, domain.Task) {
 func (e *deliveryOwnerEnv) post(t *testing.T, taskID, key, text, binding, instance string, status int) store.DeliveryMessage {
 	t.Helper()
 	body := fmt.Sprintf(`{"text":%q,"delivery_binding_id":%q,"instance_id":%q}`, text, binding, instance)
-	r := httptest.NewRequest("POST", "/v1/tasks/"+taskID+"/messages", strings.NewReader(body))
+	r := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/tasks/"+taskID+"/messages", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Idempotency-Key", key)
 	w := httptest.NewRecorder()
@@ -131,7 +131,7 @@ func (e *deliveryOwnerEnv) post(t *testing.T, taskID, key, text, binding, instan
 
 func (e *deliveryOwnerEnv) list(t *testing.T, taskID, query string, status int) []store.DeliveryMessage {
 	t.Helper()
-	r := httptest.NewRequest("GET", "/v1/tasks/"+taskID+"/messages"+query, nil)
+	r := httptest.NewRequestWithContext(t.Context(), "GET", "/v1/tasks/"+taskID+"/messages"+query, nil)
 	w := httptest.NewRecorder()
 	e.owner.ServeHTTP(w, r)
 	if w.Code != status {
@@ -153,7 +153,7 @@ func (e *deliveryOwnerEnv) list(t *testing.T, taskID, query string, status int) 
 
 func (e *deliveryOwnerEnv) bridgeRequest(t *testing.T, method, path, body string, status int) []byte {
 	t.Helper()
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
 	r.Host = "artel-observer"
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer "+e.deliveryToken)
@@ -185,7 +185,7 @@ func TestOwnerTaskMessageAppendListProjection(t *testing.T) {
 	}
 	// The projection reports the exact assignment and writer readiness without
 	// tokens, text or writer ownership markers.
-	r := httptest.NewRequest("GET", "/v1/tasks/"+e.task.ID+"/delivery", nil)
+	r := httptest.NewRequestWithContext(t.Context(), "GET", "/v1/tasks/"+e.task.ID+"/delivery", nil)
 	w := httptest.NewRecorder()
 	e.owner.ServeHTTP(w, r)
 	if w.Code != 200 {
@@ -347,7 +347,7 @@ func TestOwnerEnableMissingVersionAndBridgeNextWriterFence(t *testing.T) {
 	// Missing expected_version is a 400 with a public error, never an empty 200.
 	body := fmt.Sprintf(`{"delivery_binding_id":%q,"journal_id":%q,"verifier":%q,"runtime_id":%q,"project_id":%q,"pi_session_id":%q,"instance_id":%q}`,
 		e.binding.ID, e.binding.JournalID, uuid.NewString(), e.runtime.RuntimeID, e.project.ID, e.runtime.PiSessionID, e.instance)
-	r := httptest.NewRequest("PUT", "/v1/observers/"+e.observer+"/delivery", strings.NewReader(body))
+	r := httptest.NewRequestWithContext(t.Context(), "PUT", "/v1/observers/"+e.observer+"/delivery", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Idempotency-Key", uuid.NewString())
 	w := httptest.NewRecorder()
@@ -363,7 +363,7 @@ func TestOwnerEnableMissingVersionAndBridgeNextWriterFence(t *testing.T) {
 	t.Cleanup(func() { _ = s2.Close() })
 	p2, task2 := seedTask(t, s2)
 	owner2 := New(t.Context(), s2)
-	r = httptest.NewRequest("GET", "/v1/tasks/"+task2.ID+"/delivery", nil)
+	r = httptest.NewRequestWithContext(t.Context(), "GET", "/v1/tasks/"+task2.ID+"/delivery", nil)
 	w = httptest.NewRecorder()
 	owner2.ServeHTTP(w, r)
 	if w.Code != 200 {

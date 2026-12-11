@@ -614,7 +614,7 @@ func TestTaskResultRoutesRequireOwner(t *testing.T) {
 		{"POST", "/v1/tasks/" + f.task.ID + "/results/" + uuid.NewString() + "/reviews"},
 		{"POST", "/v1/tasks/" + f.task.ID + "/results/" + uuid.NewString() + "/reviews/legacy-receipt"},
 	} {
-		r := httptest.NewRequest(route.method, route.path, nil)
+		r := httptest.NewRequestWithContext(t.Context(), route.method, route.path, nil)
 		r.Host = host
 		w := httptest.NewRecorder()
 		Protect("owner", host, f.h).ServeHTTP(w, r)

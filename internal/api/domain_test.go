@@ -26,7 +26,7 @@ func fixture(t *testing.T) (*store.Store, http.Handler) {
 
 func request(t *testing.T, h http.Handler, method, path, body, key string, status int) []byte {
 	t.Helper()
-	r := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+	r := httptest.NewRequestWithContext(t.Context(), method, path, bytes.NewBufferString(body))
 	r.Header.Set("Idempotency-Key", key)
 	r.Header.Set("Content-Type", "application/json")
 	original := r.Clone(r.Context())

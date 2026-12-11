@@ -4,7 +4,7 @@ Artel is a local Go service with SQLite and an owner CLI. The owner manages proj
 
 ## Build and checks
 
-Use Go 1.26.3, golangci-lint 2.10.1, make and Python 3. The Pi integration uses Node >=22.23.2, npm and Linux PTYs. With a newer Go installation, set `GOTOOLCHAIN=go1.26.3`. Set `GOLANGCI_LINT` to the pinned binary if needed.
+Use Go 1.27.5, golangci-lint 2.16.0, make and Python 3. The Pi integration uses Node >=22.23.2, npm and Linux PTYs. With a newer Go installation, set `GOTOOLCHAIN=go1.27.5`. Set `GOLANGCI_LINT` to the pinned binary if needed.
 
 ```sh
 npm --prefix integrations/pi-observer ci --ignore-scripts

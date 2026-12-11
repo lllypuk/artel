@@ -49,7 +49,7 @@ func (f *fixture) request(t *testing.T, observer bool, method, path, token, key 
 	} else if body != nil {
 		b, _ = json.Marshal(body)
 	}
-	r := httptest.NewRequest(method, path, bytes.NewReader(b))
+	r := httptest.NewRequestWithContext(t.Context(), method, path, bytes.NewReader(b))
 	r.Header.Set("Content-Type", "application/json")
 	r.Host = "127.0.0.1:7331"
 	handler := f.owner
@@ -144,7 +144,7 @@ func TestObserverStrictBoundary(t *testing.T) {
 	for _, mode := range []string{"host", "origin", "empty-origin", "absolute", "content-type", "query"} {
 		t.Run(mode, func(t *testing.T) {
 			data, _ := json.Marshal(reg())
-			r := httptest.NewRequest("POST", "/observer/v1/register", bytes.NewReader(data))
+			r := httptest.NewRequestWithContext(t.Context(), "POST", "/observer/v1/register", bytes.NewReader(data))
 			r.Host = "artel-observer"
 			r.Header.Set("Content-Type", "application/json")
 			r.Header.Set("Authorization", "Bearer "+f.token)

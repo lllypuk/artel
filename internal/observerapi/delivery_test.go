@@ -43,7 +43,7 @@ func newDeliveryChannelFixture(t *testing.T) *deliveryChannelFixture {
 // without leaking credentials into failures.
 func (d *deliveryChannelFixture) exchange(t *testing.T, observer bool, method, path, token, body string, headers map[string]string, status int) string {
 	t.Helper()
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Host = "127.0.0.1:7331"
 	handler := d.owner

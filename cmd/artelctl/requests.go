@@ -155,7 +155,7 @@ func (c *requestCLI) validateOptions(command string) error {
 }
 
 func requests(args []string, out, errOut io.Writer) int {
-	if len(args) == 0 {
+	if len(args) < 1 {
 		return resultFail(errOut, "requests", 2, requestsUsage)
 	}
 	command := args[0]

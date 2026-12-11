@@ -78,7 +78,7 @@ func TestHTTPConcurrentEdits(t *testing.T) {
 	responses := make([]*httptest.ResponseRecorder, 2)
 	requests := make([]*http.Request, 2)
 	for i := range 2 {
-		req := httptest.NewRequest("PATCH", "/v1/projects/"+p, strings.NewReader(`{"name":"Edited","expected_version":1}`))
+		req := httptest.NewRequestWithContext(t.Context(), "PATCH", "/v1/projects/"+p, strings.NewReader(`{"name":"Edited","expected_version":1}`))
 		req.Header.Set("Idempotency-Key", uuid.NewString())
 		req.Header.Set("Content-Type", "application/json")
 		requests[i] = req.Clone(req.Context())

@@ -363,7 +363,7 @@ func TestDeliveryQuestionSwappedDatabaseDoesNotWriteOrReplay(t *testing.T) {
 	// Endpoint, credential, binding, writer and task now match. Only the pinned
 	// database identity differs, so the old request cannot write or replay.
 	replacementHandler := observerapi.New(replacementStore)
-	r := httptest.NewRequest(http.MethodPost, "/delivery/v1/questions", strings.NewReader(fmt.Sprintf(
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/delivery/v1/questions", strings.NewReader(fmt.Sprintf(
 		`{"instance_id":%q,"task_id":%q,"writer_id":%q,"text":"original"}`, instance, original.taskID, original.writerID)))
 	r.Host = "artel-observer"
 	r.Header.Set("Content-Type", "application/json")

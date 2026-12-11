@@ -13,6 +13,6 @@ done
 expected=$(awk '/^go / { print "go" $2 }' go.mod)
 test "$(go env GOVERSION)" = "$expected" || { echo "Go $expected required" >&2; exit 1; }
 lint=${GOLANGCI_LINT:-golangci-lint}
-"$lint" version | grep -Eq 'version 2\.10\.1( |$)' || { echo 'golangci-lint 2.10.1 required; set GOLANGCI_LINT' >&2; exit 1; }
+"$lint" version | grep -Eq 'version 2\.16\.0( |$)' || { echo 'golangci-lint 2.16.0 required; set GOLANGCI_LINT' >&2; exit 1; }
 printf 'Go: %s\n' "$(go env GOVERSION)"
 "$lint" version

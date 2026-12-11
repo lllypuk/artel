@@ -4,9 +4,9 @@ Artel manages local projects and manual tasks. An explicitly configured project 
 
 ## Toolchain and gates
 
-Use Go 1.26.3, golangci-lint 2.10.1, make and Python 3.
+Use Go 1.27.5, golangci-lint 2.16.0, make and Python 3.
 `make preflight` checks the toolchain. Set `GOLANGCI_LINT` to a private pinned
-binary and `GOTOOLCHAIN=go1.26.3` when using a newer host Go.
+binary and `GOTOOLCHAIN=go1.27.5` when using a newer host Go.
 Observer development additionally requires Node >=22.23.2, npm, pinned Pi 1.5.2
 and Linux Python PTY support. Install dependencies only in this workspace:
 `npm --prefix integrations/pi-observer ci --ignore-scripts`. The lockfile pins

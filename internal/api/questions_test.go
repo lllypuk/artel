@@ -52,7 +52,7 @@ func newQuestionAPIEnv(t *testing.T, ready bool) *deliveryOwnerEnv {
 
 func (e *deliveryOwnerEnv) ownerQuestionRequest(t *testing.T, method, path, key, body string, status int) []byte {
 	t.Helper()
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	if key != "" {
 		r.Header.Set("Idempotency-Key", key)
@@ -101,7 +101,7 @@ func (e *deliveryOwnerEnv) createQuestion(t *testing.T, key, taskID, writer, ins
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest(http.MethodPost, "/delivery/v1/questions", bytes.NewReader(bodyBytes))
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/delivery/v1/questions", bytes.NewReader(bodyBytes))
 	r.Host = "artel-observer"
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer "+e.deliveryToken)

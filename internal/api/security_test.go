@@ -27,7 +27,7 @@ func TestSecurity(t *testing.T) {
 		{"oversize", "/v1/projects", "Bearer " + token, host, "", MaxBody + 1, 413},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "http://"+host+tc.path, strings.NewReader(strings.Repeat("x", tc.size)))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+host+tc.path, strings.NewReader(strings.Repeat("x", tc.size)))
 			// Incoming origin-form requests, unlike proxy absolute-form requests.
 			req.URL.Scheme = ""
 			req.URL.Host = ""
@@ -62,7 +62,7 @@ func TestEveryContractRouteRequiresOwner(t *testing.T) {
 		{"PUT", "/v1/projects/id/queue"}, {"GET", "/v1/events"}, {"GET", "/v1/stream"},
 	} {
 		for _, authenticated := range []bool{false, true} {
-			req := httptest.NewRequest(route.method, route.path, nil)
+			req := httptest.NewRequestWithContext(t.Context(), route.method, route.path, nil)
 			req.Host = host
 			expected := 401
 			if authenticated {
@@ -90,7 +90,7 @@ func TestSecurityBodyAndDuplicateHeaders(t *testing.T) {
 		}
 		w.WriteHeader(204)
 	}))
-	req := httptest.NewRequest("POST", "/v1/projects", strings.NewReader("test"))
+	req := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/projects", strings.NewReader("test"))
 	req.Host = "127.0.0.1:1"
 	req.Header.Set("Authorization", "Bearer token")
 	w := httptest.NewRecorder()
@@ -104,7 +104,7 @@ func TestSecurityBodyAndDuplicateHeaders(t *testing.T) {
 	if w.Code != 401 {
 		t.Fatal("duplicate auth accepted")
 	}
-	req = httptest.NewRequest("GET", "http://127.0.0.1:1/healthz", nil)
+	req = httptest.NewRequestWithContext(t.Context(), "GET", "http://127.0.0.1:1/healthz", nil)
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	if w.Code != 400 {

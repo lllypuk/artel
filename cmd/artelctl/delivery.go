@@ -91,7 +91,7 @@ func delivery(args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintln(errOut, "artelctl delivery:", message)
 		return code
 	}
-	if len(args) == 0 {
+	if len(args) < 1 {
 		return fail(2, "expected enable or revoke")
 	}
 	command := args[0]

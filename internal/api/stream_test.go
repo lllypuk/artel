@@ -154,7 +154,7 @@ func TestStreamSlowConsumerDoesNotHoldTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := &slowWriter{header: http.Header{}}
-	req := httptest.NewRequest("GET", "/v1/stream?instance_id="+snap.InstanceID+"&after=0", nil)
+	req := httptest.NewRequestWithContext(t.Context(), "GET", "/v1/stream?instance_id="+snap.InstanceID+"&after=0", nil)
 	done := make(chan struct{})
 	go func() { h.ServeHTTP(w, req); close(done) }()
 	// Independent mutations must continue while the client is blocked.

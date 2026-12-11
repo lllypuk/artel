@@ -71,11 +71,11 @@ class DeliveryTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_missing_arch_dependencies_do_not_trigger_build(self):
-        result = subprocess.CompletedProcess([], 127, "go>=1.26.3\n", "")
-        with patch.object(package.shutil, "which", return_value="tool"), patch.object(package.os, "getuid", return_value=1000), patch.object(package.subprocess, "check_output", return_value="\tdepends = go>=1.26.3\n"), patch.object(package.subprocess, "run", return_value=result) as command, patch.object(package, "snapshot") as snapshot:
-            with self.assertRaisesRegex(ValueError, "go>=1.26.3"):
+        result = subprocess.CompletedProcess([], 127, "go>=1.27\n", "")
+        with patch.object(package.shutil, "which", return_value="tool"), patch.object(package.os, "getuid", return_value=1000), patch.object(package.subprocess, "check_output", return_value="\tdepends = go>=1.27\n"), patch.object(package.subprocess, "run", return_value=result) as command, patch.object(package, "snapshot") as snapshot:
+            with self.assertRaisesRegex(ValueError, "go>=1.27"):
                 package.main()
-            self.assertEqual(command.call_args.args[0], ["pacman", "-T", "go>=1.26.3"])
+            self.assertEqual(command.call_args.args[0], ["pacman", "-T", "go>=1.27"])
             snapshot.assert_not_called()
 
     def test_package_build_uses_no_install_or_dependency_install_flags(self):
@@ -109,7 +109,7 @@ class DeliveryTests(unittest.TestCase):
         result = subprocess.run([str(ROOT / "scripts/preflight")], cwd=ROOT, env=env,
                                 capture_output=True, text=True, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("golangci-lint 2.10.1 required", result.stdout + result.stderr)
+        self.assertIn("golangci-lint 2.16.0 required", result.stdout + result.stderr)
 
     def test_observer_artifact_is_explicit_and_standalone(self):
         import json
