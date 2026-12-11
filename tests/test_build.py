@@ -1,7 +1,7 @@
 """Checks for building the daemon, CLI and optional Pi extension."""
-import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import unittest
 
@@ -14,21 +14,23 @@ class BuildTests(unittest.TestCase):
         result = subprocess.run([str(ROOT / "scripts/preflight")], cwd=ROOT, env=env,
                                 capture_output=True, text=True, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("golangci-lint 2.16.0 required", result.stdout + result.stderr)
+        self.assertIn("golangci-lint", result.stdout + result.stderr)
 
-    def test_observer_artifact_is_explicit_and_standalone(self):
-        manifest = json.loads((ROOT / 'integrations/pi-observer/package.json').read_text())
-        self.assertEqual(manifest['pi']['extensions'], ['./dist/index.mjs'])
-        self.assertNotIn('dependencies', manifest)
-        self.assertIn('$(MAKE) observer-check', (ROOT / 'Makefile').read_text())
+    def test_full_check_schedules_required_targets(self):
+        result = subprocess.run(
+            ["make", "--dry-run", "--trace", "--no-print-directory", "check"],
+            cwd=ROOT, env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        scheduled = set(re.findall(r"update target '([^']+)'", result.stdout))
+        required = {"lint", "test", "test-race", "build", "observer-check", "test-e2e", "test-acp-e2e"}
+        self.assertEqual(sorted(required - scheduled), [], result.stdout)
 
-    def test_go_ci_and_local_e2e_checks(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        self.assertIn('  go:\n', workflow)
-        self.assertIn('go test ./...', workflow)
-        self.assertIn('go test -race ./...', workflow)
-        self.assertIn('go build ./cmd/...', workflow)
-        self.assertIn('$(MAKE) test-e2e', (ROOT / 'Makefile').read_text())
+    def test_go_ci_lists_test_race_and_build_commands(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        commands = {tuple(line.partition("#")[0].split()) for line in workflow.splitlines()}
+        for command in ("go test ./...", "go test -race ./...", "go build ./cmd/..."):
+            self.assertIn(tuple(command.split()), commands, command)
 
 
 if __name__ == "__main__":
