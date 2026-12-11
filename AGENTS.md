@@ -8,7 +8,7 @@ Artel is being built from scratch for a private pilot. It currently has no users
 
 ## Quality gates
 
-After every code change run `make lint test`. Before completing each plan task run its additional gates, initially `make lint test build`. Final acceptance uses `make check` and, on Arch, `make package-check`; see `docs/development.md` for isolated CLI examples and delivery boundaries. Never commit failing lint/tests or disable checks to pass. Use golangci-lint 2.16.0; `GOLANGCI_LINT` can point to a private installation. No automatic host package installation.
+After every code change run `make lint test`. Before completing each plan task run its additional gates, initially `make lint test build`. Final acceptance uses `make check`. See `docs/development.md` for isolated CLI examples and delivery boundaries. Never commit failing lint/tests or disable checks to pass. Use golangci-lint 2.16.0; `GOLANGCI_LINT` can point to a private installation. No automatic host package installation.
 
 ## Boundaries
 

@@ -11,10 +11,9 @@ make build                         # standalone daemon and CLI
 npm --prefix integrations/pi-observer ci --ignore-scripts
 make observer-build                # optional manual Pi extension
 make check
-make package-check  # Arch Linux
 ```
 
-The Arch package ships `arteld`, `artelctl`, a user service unit, the license and the explicitly loaded Pi observer. Start the daemon and use the CLI from another shell.
+Run `./build/bin/arteld` in the foreground on the laptop or VM. Use `./build/bin/artelctl` from a second shell on the same host.
 
 ```sh
 ./build/bin/arteld

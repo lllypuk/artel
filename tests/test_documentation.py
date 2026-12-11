@@ -78,7 +78,9 @@ class DocumentationTests(unittest.TestCase):
                                cwd=ROOT, check=True, capture_output=True, timeout=90)
             home = root / "home"
             home.mkdir(mode=0o700)
-            env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
+            empty_path = root / "no-tools"
+            empty_path.mkdir()
+            env = dict(os.environ, PATH=str(empty_path), HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
                        XDG_DATA_HOME=str(home / "data"))
             variables = dict(ARTELD=str(root / "arteld"), ARTELCTL=str(root / "artelctl"),
                              ARTEL_DATA=str(root / "data"), ARTEL_TOKEN=str(root / "private/owner.token"),

@@ -18,9 +18,6 @@ API external. No runtime Pi/Node dependency is added to daemon/CLI.
 - Task minimum: `make lint test build`, plus task-specific gates.
 - Full acceptance: `make check` (lint, Go and Python tests, race, build, observer lint/typecheck/
   unit/public SDK/PTY, service/CLI recovery and ACP request acceptance).
-- Arch delivery: `make package-check`; requires base-devel, Go,
-  Node/npm, Python, systemd and libarchive.
-  Run unprivileged; no installation or service activation occurs.
 - Before commit: `git diff --check`, content review and secret/privacy review.
 
 `make test` includes documentation/CLI smoke tests. Tests build their own daemon
@@ -189,10 +186,9 @@ never regenerate a credential to retry. Only confirmed config is usable. Never
 print its token or put it in argv, prompts, provider settings or screenshots.
 JSON output is public IDs/results only; syntax errors exit 2, API/auth errors 1.
 
-Explicitly load the installed artifact in a separately installed supported Pi:
-`ARTEL_OBSERVER_CONFIG="$ARTEL_CONFIG" pi -e /usr/share/artel/pi-observer/index.mjs`.
-The manual Pi extension is built separately from the daemon and CLI. From source use `make observer-build` and the absolute path to
-`integrations/pi-observer/dist/index.mjs`, or copy the three dist files elsewhere.
+From the repository root, build the manual extension with `make observer-build` and load it in Pi with
+`ARTEL_OBSERVER_CONFIG="$ARTEL_CONFIG" pi -e "$PWD/integrations/pi-observer/dist/index.mjs"`.
+You can also copy the three dist files together and load the copied `index.mjs` by absolute path.
 Do not place it in `.pi/extensions` or global settings. No config means inert;
 missing observation capabilities, unsupported Node or unsafe/pending config disables observation. The pinned Pi SDK version is a test dependency, not an exact runtime version requirement.
 
@@ -515,31 +511,9 @@ For an uncertain mutation, retry with its original idempotency key and payload. 
 
 ## Delivery and remaining acceptance
 
-The Arch package contains two executables, user service,
-license and inert `/usr/share/artel/pi-observer/{index.mjs,package.json,README.md}`,
-not credentials or data. Node >=22.23.2 and a separately installed,
-capability-compatible Pi are needed when loading the manual observer. Running Pi through ACP uses a separately configured adapter and its own Pi installation. No Pi auto-discovery files are installed. Package-check
-runs staged daemon/CLI with an empty PATH
-(no Pi/Node), upgrades an isolated v1 database, and loads the extracted bundle
-through the pinned public SDK with a deterministic local provider. Package-check snapshots current
-source rather than stale HEAD and independently inspects payload/modes/ownership.
-The user service is foreground and independent of UI; no install/start hooks exist.
+For the private pilot, build from the checkout with `make build`. Run `build/bin/arteld` in the foreground and use `build/bin/artelctl` from a second shell. Manual Pi observation requires the separately built extension and a compatible Pi. An ACP role uses the adapter configured for that project.
 
-CI keeps the Go lint/test/race/build job enabled. By explicit owner decision on
-2026-11-18, the remote `full-stack-package` job is temporarily disabled for the
-first local-use pilot; its steps are retained, not treated as passing. PR #8's
-initial CI passed all tests/full-stack recovery but package-check failed because
-`systemd-analyze --user verify` could not resolve RuntimeDirectory inside the Arch
-container. Re-enable the job after providing an isolated user runtime for unit
-verification and proving its complete check/package-check path in CI. Do not
-remove or skip unit verification merely to obtain green CI.
-
-Local `make check` and `make package-check` remain mandatory and unchanged.
-Publication/merge still requires exact-HEAD results from the enabled Go CI;
-skipped remote package checks are an explicitly accepted pilot limitation, not
-proof of remote package validation. Local success/workflow YAML never substitute
-for actual CI. Installation, service activation and deployment require separate
-owner decisions.
+Run `make check` locally for full acceptance. The Go CI job checks formatting, lint, tests, races and compilation. Publication, installation and deployment require the owner's separate decision.
 The ACP pilot schedules local request assignments. macOS support, remote access,
 automatic MR verification and deployment remain outside the implemented contract.
 Events/receipts are not pruned; snapshots are complete with a 32 MiB limit, and

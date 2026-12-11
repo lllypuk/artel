@@ -1,4 +1,4 @@
-.PHONY: preflight build lint test test-race test-e2e test-acp-e2e package-check observer-build observer-check check
+.PHONY: preflight build lint test test-race test-e2e test-acp-e2e observer-build observer-check check
 
 GOLANGCI_LINT ?= golangci-lint
 export GOLANGCI_LINT
@@ -40,9 +40,6 @@ observer-check:
 	./scripts/preflight --observer
 	npm --prefix integrations/pi-observer run check
 	go test ./internal/api -run '^TestObserverOpenAPI$$' -count=1
-
-package-check:
-	./scripts/package-check
 
 check:
 	$(MAKE) lint

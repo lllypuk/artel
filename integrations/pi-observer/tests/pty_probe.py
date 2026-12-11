@@ -76,8 +76,11 @@ class Lifecycle(unittest.TestCase):
             observed = oracle.__enter__()
             Provider.forbidden = observed['token']
             try:
-                if os.environ.get('ARTEL_OBSERVER_ARTIFACT'):
-                    env['ARTEL_OBSERVER_ARTIFACT'] = os.environ['ARTEL_OBSERVER_ARTIFACT']
+                artifact = root / 'extension'
+                artifact.mkdir()
+                for name in ('index.mjs', 'package.json', 'README.md'):
+                    shutil.copyfile(PACKAGE / 'dist' / name, artifact / name)
+                env['ARTEL_OBSERVER_ARTIFACT'] = str(artifact / 'index.mjs')
                 result = subprocess.run([shutil.which('node'), '--experimental-strip-types',
                                          str(PACKAGE / 'tests/sdk.ts')],
                                         cwd=root / 'work', env=env, capture_output=True, timeout=20)
