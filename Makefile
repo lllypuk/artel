@@ -10,7 +10,6 @@ build: preflight
 	mkdir -p build/bin
 	go build -o build/bin/arteld ./cmd/arteld
 	go build -o build/bin/artelctl ./cmd/artelctl
-	$(MAKE) observer-build
 
 lint: preflight
 	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }

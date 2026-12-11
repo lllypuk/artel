@@ -20,11 +20,10 @@ type Level struct {
 }
 
 type Profile struct {
-	Command   []string `json:"command"`
-	Home      string   `json:"home"`
-	Model     string   `json:"model"`
-	Level     *Level   `json:"level,omitempty"`
-	CodexPath string   `json:"codex_path,omitempty"`
+	Command []string `json:"command"`
+	Home    string   `json:"home"`
+	Model   string   `json:"model"`
+	Level   *Level   `json:"level,omitempty"`
 }
 
 type Project struct {
@@ -42,7 +41,7 @@ func absolute(path string) bool { return filepath.IsAbs(path) && filepath.Clean(
 
 func (p Profile) valid() bool {
 	return len(p.Command) > 0 && absolute(p.Command[0]) && absolute(p.Home) && p.Model != "" &&
-		(p.Level == nil || p.Level.ID != "" && p.Level.ID != "model" && p.Level.Value != "") && (p.CodexPath == "" || absolute(p.CodexPath))
+		(p.Level == nil || p.Level.ID != "" && p.Level.ID != "model" && p.Level.Value != "")
 }
 
 func (p Profile) Key(cwd string) string {

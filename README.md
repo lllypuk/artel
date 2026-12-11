@@ -1,14 +1,15 @@
 # Artel
 
-Artel is a local Go service with SQLite and an owner CLI. The owner manages projects, manual tasks and queues. With project ACP profiles enabled, `arteld` runs a coordinator and developers for explicit requests after the submitting CLI exits. Their channel, owner decisions, card transitions and verified local revision are available through `artelctl requests`. The optional Pi extension supports observation, explicit task messages and owner questions. [Configure ACP and submit a request](docs/development.md#autonomous-requests-through-acp).
+Artel is a local Go service with SQLite and an owner CLI. The owner manages projects, manual tasks and queues. Codex, agy and Pi can take either role through the same ACP executor. With project ACP profiles enabled, `arteld` runs a coordinator and developers for explicit requests after the submitting CLI exits. Their channel, owner decisions, card transitions and verified local revision are available through `artelctl requests`. For manually operated Pi sessions, the optional observer extension supports explicit task messages and owner questions. [Configure ACP and submit a request](docs/development.md#autonomous-requests-through-acp).
 
 ## Build and checks
 
-Use Go 1.27.5, golangci-lint 2.16.0, make and Python 3. The Pi integration uses Node >=22.23.2, npm and Linux PTYs. With a newer Go installation, set `GOTOOLCHAIN=go1.27.5`. Set `GOLANGCI_LINT` to the pinned binary if needed.
+Use Go 1.27.5, golangci-lint 2.16.0, make and Python 3. The separate manual Pi extension uses Node >=22.23.2, npm and Linux PTYs. With a newer Go installation, set `GOTOOLCHAIN=go1.27.5`. Set `GOLANGCI_LINT` to the pinned binary if needed.
 
 ```sh
+make build                         # standalone daemon and CLI
 npm --prefix integrations/pi-observer ci --ignore-scripts
-make lint test build
+make observer-build                # optional manual Pi extension
 make check
 make package-check  # Arch Linux
 ```

@@ -93,7 +93,7 @@ PYTHON
 
 Choose separate, private profile homes outside the checkout and daemon directories. The daemon starts the configured local commands **as its own OS user**. An assignment credential limits Artel API operations to its request and role. A same-UID program can still access that user's files, credentials and processes under normal OS permissions. Only enable trusted adapter executables, configuration and checkout contents. Use a dedicated OS account or VM when a separate host trust boundary is required.
 
-The following example uses `jq` and the installed pilot executables on your PATH. Run the setup in the shell that holds `PROJECT`. Give the dedicated coordinator HOME a normal Codex CLI login and the developer HOME a normal agy login before starting workers. Run each login from a shell with `CODEX_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `XDG_RUNTIME_DIR` unset. Set `HOME="$COORD_HOME"` for `codex login` and `HOME="$DEV_HOME"` for the vendor's interactive agy sign-in. Use each profile's normal on-disk credential store. The worker starts with a fresh environment containing its HOME, a limited PATH (the CLI directory and standard binary directories), Artel assignment variables and an optional `CODEX_PATH`. Parent API keys and custom XDG variables are omitted. Ensure dependencies such as Node are available on that PATH.
+The following example uses `jq` and the installed pilot executables on your PATH. Run the setup in the shell that holds `PROJECT`. Give the dedicated coordinator HOME a normal Codex CLI login and the developer HOME a normal agy login before starting workers. Run each login from a shell with `CODEX_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `XDG_RUNTIME_DIR` unset. Set `HOME="$COORD_HOME"` for `codex login` and `HOME="$DEV_HOME"` for the vendor's interactive agy sign-in. Use each profile's normal on-disk credential store. The worker starts with a fresh environment containing its HOME, a limited PATH (the CLI directory and standard binary directories), and Artel assignment variables. Parent API keys and custom XDG variables are omitted. Ensure dependencies such as Node are available on that PATH.
 
 ```sh
 umask 077
@@ -105,14 +105,30 @@ jq -n --arg project "$PROJECT" --arg cli "$ARTELCTL" \
   --arg adapter "$(command -v codex-acp)" --arg codex "$(command -v codex)" \
   --arg agy "$(command -v agy)" --arg coord_home "$COORD_HOME" --arg dev_home "$DEV_HOME" \
   '{artelctl:$cli, turn_timeout_seconds:900, projects:{($project):{
-    coordinator:{command:[$adapter], codex_path:$codex, home:$coord_home,
+    coordinator:{command:["/usr/bin/env",("CODEX_PATH="+$codex),$adapter], home:$coord_home,
       model:"gpt-6.2-astra", level:{id:"reasoning_effort", value:"high"}},
     developer:{command:[$agy,"acp","--sandbox","--disable-telemetry","--include-default-customizations=false"],
       home:$dev_home, model:"gemini-pro-orchestrator-neon"}
   }}}' > "$ACP_CONFIG"
 ```
 
+For a local pilot config containing the former `codex_path` field, move that path into the command as `CODEX_PATH` using the example above and remove the old field.
+
 The config must be an owner-owned 0600 regular file under a 0700 parent, with an absolute path free of symlinks. Supply absolute executable paths and existing canonical workspace and home paths. agy uses its advertised default level for Neon. Each adapter must confirm its configured model and any explicit level before a prompt. Configure the adapter's own noninteractive project permissions for local Git, workspace edits, reading its assignment file and calling `artelctl` on loopback. The ACP client cancels interactive permission requests. The daemon issues a private assignment file on each turn and gives the adapter its path and endpoint.
+
+#### Pi as a coordinator or developer
+
+Either role accepts the same profile shape. The scheduler, assignment credentials, request channel, recovery and model negotiation apply to every adapter. To use Pi, replace the chosen role in the config with a profile like this, substituting the absolute installation paths, private HOME and model ID from that Pi installation.
+
+```json
+{
+  "command": ["/opt/artel/pi/node_modules/.bin/openma-pi-acp", "--pi-package-dir", "/opt/artel/pi/node_modules/@earendil-works/pi-coding-agent", "--no-delegation"],
+  "home": "/srv/artel/pi-home",
+  "model": "provider/model-id"
+}
+```
+
+Install the tested pair in an adapter directory with `npm install --prefix /opt/artel/pi --ignore-scripts @openma/pi-acp@0.1.9 @earendil-works/pi-coding-agent@1.5.2`, choosing a writable path. Configure the provider under the dedicated HOME. Pi advertises model values as `provider/model-id` and uses `thinking` for the optional reasoning level on supported models. This ACP path works without the observer extension or an interactive Pi session. [Pi ACP adapter](https://github.com/openma-ai/pi-acp).
 
 After the profile logins, stop the bootstrap daemon. Start the configured daemon with the same private data directory and owner token. It reads profiles at startup. Update `ARTEL_ENDPOINT` in the owner shell to the newly printed port.
 
@@ -175,7 +191,7 @@ JSON output is public IDs/results only; syntax errors exit 2, API/auth errors 1.
 
 Explicitly load the installed artifact in a separately installed supported Pi:
 `ARTEL_OBSERVER_CONFIG="$ARTEL_CONFIG" pi -e /usr/share/artel/pi-observer/index.mjs`.
-From source use `make observer-build` and the absolute path to
+The manual Pi extension is built separately from the daemon and CLI. From source use `make observer-build` and the absolute path to
 `integrations/pi-observer/dist/index.mjs`, or copy the three dist files elsewhere.
 Do not place it in `.pi/extensions` or global settings. No config means inert;
 missing observation capabilities, unsupported Node or unsafe/pending config disables observation. The pinned Pi SDK version is a test dependency, not an exact runtime version requirement.

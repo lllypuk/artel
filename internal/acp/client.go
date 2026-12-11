@@ -84,10 +84,11 @@ type selectValue struct {
 	} `json:"options"`
 }
 type option struct {
-	ID      string        `json:"id"`
-	Type    string        `json:"type"`
-	Current string        `json:"currentValue"`
-	Options []selectValue `json:"options"`
+	ID       string        `json:"id"`
+	Type     string        `json:"type"`
+	Category string        `json:"category"`
+	Current  any           `json:"currentValue"`
+	Options  []selectValue `json:"options"`
 }
 type session struct {
 	ID      string   `json:"sessionId"`
@@ -116,8 +117,20 @@ func (s session) matches(want Level, selected bool) bool {
 	return false
 }
 func (c *rpc) configure(s session, p Profile) error {
-	desired := []Level{{ID: "model", Value: p.Model}}
+	// ACP exposes a semantic category independently of each adapter's option ID.
+	// Older adapters provide only the conventional "model" ID.
+	modelID := "model"
+	for _, opt := range s.Options {
+		if opt.Category == "model" && opt.Type == "select" {
+			modelID = opt.ID
+			break
+		}
+	}
+	desired := []Level{{ID: modelID, Value: p.Model}}
 	if p.Level != nil {
+		if p.Level.ID == modelID {
+			return errors.New("model and level must be distinct options")
+		}
 		desired = append(desired, *p.Level)
 	}
 	for i, want := range desired {
@@ -147,13 +160,9 @@ type Turn struct {
 }
 
 func (t Turn) environment() []string {
-	env := []string{"HOME=" + t.Profile.Home, "PATH=" + filepath.Dir(t.Artelctl) + ":/usr/local/bin:/usr/bin:/bin",
+	return []string{"HOME=" + t.Profile.Home, "PATH=" + filepath.Dir(t.Artelctl) + ":/usr/local/bin:/usr/bin:/bin",
 		"ARTEL_ACP_CLI=" + t.Artelctl, "ARTEL_ACP_ENDPOINT=" + t.Endpoint, "ARTEL_ACP_REQUEST=" + t.RequestID,
 		"ARTEL_ACP_PARTICIPANT=" + t.Participant, "ARTEL_REQUEST_CREDENTIAL_FILE=" + t.CredentialFile}
-	if t.Profile.CodexPath != "" {
-		env = append(env, "CODEX_PATH="+t.Profile.CodexPath)
-	}
-	return env
 }
 
 func (c *rpc) run(t Turn) error {

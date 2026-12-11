@@ -40,6 +40,8 @@ func TestProfileSelectionBeforeTurn(t *testing.T) {
 	for _, tc := range []struct{ mode, role, change, want string }{
 		{"ok", "coordinator", "", ""},
 		{"ok", "developer", "", ""},
+		{"category", "coordinator", "", ""},
+		{"category", "developer", "", ""},
 		{"substitute", "coordinator", "", "did not confirm"},
 		{"reset-model", "coordinator", "", "did not confirm"},
 		{"ok", "developer", "level", "thought_level value is unavailable"},

@@ -12,6 +12,7 @@ import uuid
 mode = sys.argv[1]
 role = os.environ["ARTEL_ACP_PARTICIPANT"]
 model = "gpt-6.2-astra" if role == "coordinator" else "gemini-pro-orchestrator-neon"
+model_option = "engine" if mode == "category" else "model"
 model_value = "other"
 level_value = "low"
 session_id = ""
@@ -22,13 +23,16 @@ def send(data):
 
 
 def options():
-    result = [{"id": "model", "type": "select", "currentValue": model_value,
+    result = [{"id": model_option, "type": "select", "currentValue": model_value,
                "options": [{"group": "models", "name": "Models",
                             "options": [{"value": model, "name": model}, {"value": "other", "name": "Other"}]}]}]
     if role == "coordinator" or model_value == "other":
         result.append({"id": "reasoning_effort" if role == "coordinator" else "thought_level",
                        "type": "select", "currentValue": level_value,
                        "options": [{"value": "low"}, {"value": "high"}]})
+    if mode == "category":
+        result[0]["category"] = "model"
+        result.append({"id": "compaction", "type": "boolean", "currentValue": True})
     return result
 
 
@@ -140,7 +144,7 @@ for line in sys.stdin:
             result = {"sessionId": session_id, "configOptions": options()}
     elif method == "session/set_config_option":
         assert params["sessionId"] == session_id
-        if params["configId"] == "model":
+        if params["configId"] == model_option:
             assert params["value"] == model
             if mode != "substitute":
                 model_value = model
