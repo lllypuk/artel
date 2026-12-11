@@ -2,6 +2,10 @@
 
 Local project/task service with a Go 1.26.3 API, CLI and SQLite. The bot product is retired; no Telegram, Mattermost, LLM or Docker dependency. Pi/Node are optional only for an explicitly loaded observer; daemon and CLI remain independent.
 
+## Product stage and audience
+
+Artel is being built from scratch for a private pilot. It currently has no users. The project owner will be its first user. Existing code, fixtures and historical schemas do not establish a deployed user base. Assess compatibility work against actual usage and the current task. Wait for the owner’s explicit go-ahead before demonstrating Artel to anyone else, publishing it, or inviting additional users.
+
 ## Quality gates
 
 After every code change run `make lint test`. Before completing each plan task run its additional gates, initially `make lint test build`. Final acceptance uses `make check` and, on Arch, `make package-check`; see `docs/development.md` for isolated CLI examples and delivery boundaries. Never commit failing lint/tests or disable checks to pass. Use golangci-lint 2.10.1; `GOLANGCI_LINT` can point to a private installation. No automatic host package installation.
