@@ -26,9 +26,7 @@ class DocumentationTests(unittest.TestCase):
         for name in (*INSTRUCTIONS, "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
                      "docs/plans/completed/README.md",
                      "docs/screenshots/README.md", "docs/legacy-cleanup.md",
-                     "docs/design/20261118-artel-desktop-brief.md",
-                     "docs/design/20261118-team-overview-exploration.md",
-                     "docs/design/reference/README.md"):
+                     "docs/architecture/README.md"):
             text = (ROOT / name).read_text()
             for target in re.findall(r"\]\(([^)]+)\)", text):
                 if "://" not in target:
