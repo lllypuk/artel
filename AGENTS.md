@@ -10,6 +10,13 @@ Artel is being built from scratch for a private pilot. It currently has no users
 
 After every code change run `make lint test`. Before completing each plan task run its additional gates, initially `make lint test build`. Final acceptance uses `make check`. See `docs/development.md` for isolated CLI examples and delivery boundaries. Never commit failing lint/tests or disable checks to pass. Use golangci-lint 2.16.0; `GOLANGCI_LINT` can point to a private installation. No automatic host package installation.
 
+## Choosing tests
+
+- Before adding a test, name the failure the owner or a calling agent would observe and explain how it could pass the existing checks. If an existing test already detects it, adding none is a valid outcome.
+- Exercise the least expensive boundary that can expose the failure. A store test can show a ready request being starved. Losing or repeating a submitted revision across a daemon crash calls for a real process and durable state. Extend a nearby test when it can demonstrate the same failure clearly.
+- Protect machine-readable CLI output, exit codes, credential scope and durable receipts where callers rely on them. Wording, internal call order and literal lines in configuration need a concrete consumer before they warrant an assertion.
+- Before removing a check, identify the surviving test and what it observes, or explain why the assertion protects no current contract. When coverage overlaps across layers and the equivalence is uncertain, make a small reversible fault in an isolated checkout and confirm the surviving test fails for the expected reason. Judge a cleanup by the risks still covered and the measured cost of running it.
+
 ## Boundaries
 
 - The stable implemented contract, validation gates and isolated examples are in `docs/development.md`. Follow the current approved task; do not rerun completed plans. Architecture/experiment documents describe wider future scope, not permission to implement it.

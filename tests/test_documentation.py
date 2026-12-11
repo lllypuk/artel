@@ -5,19 +5,26 @@ from pathlib import Path
 import re
 import selectors
 import shlex
-import shutil
 import subprocess
 import tempfile
 from string import Template
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+INSTRUCTIONS = ("AGENTS.md", ".github/copilot-instructions.md", "README.md", "docs/development.md")
+DOC_PATH = re.compile(r"(?<![\w./])(?:\./)?docs/[\w./-]+\.md\b")
+PLAN_RUNNER_ARGS = re.compile(
+    r"(?:^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?|`)[ \t]*"
+    r"(?:\$[ \t]+)?(?:env[ \t]+)?(?:[A-Za-z_]\w*=[^\s`]*[ \t]+)*"
+    r"ralphex[ \t]+([^`\n;&|#]+)",
+    re.MULTILINE,
+)
 
 
 class DocumentationTests(unittest.TestCase):
     def test_active_document_links_resolve(self):
-        for name in ("README.md", "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
-                     "docs/development.md", "docs/plans/completed/README.md",
+        for name in (*INSTRUCTIONS, "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
+                     "docs/plans/completed/README.md",
                      "docs/screenshots/README.md", "docs/legacy-cleanup.md",
                      "docs/design/20261118-artel-desktop-brief.md",
                      "docs/design/20261118-team-overview-exploration.md",
@@ -28,6 +35,21 @@ class DocumentationTests(unittest.TestCase):
                     with self.subTest(document=name, target=target):
                         self.assertTrue(((ROOT / name).parent / target.split("#")[0]).exists())
 
+    def test_instruction_document_paths_resolve(self):
+        for name in INSTRUCTIONS:
+            for target in set(DOC_PATH.findall((ROOT / name).read_text())):
+                with self.subTest(document=name, target=target):
+                    self.assertTrue((ROOT / target).is_file())
+
+    def test_plan_runner_examples_use_active_plans(self):
+        archive = (ROOT / "docs/plans/completed").resolve()
+        for name in INSTRUCTIONS:
+            text = (ROOT / name).read_text()
+            for arguments in PLAN_RUNNER_ARGS.findall(text):
+                for target in DOC_PATH.findall(arguments):
+                    with self.subTest(document=name, target=target):
+                        self.assertFalse((ROOT / target).resolve().is_relative_to(archive))
+
     def test_active_instruction_plan_paths_resolve(self):
         for name in ("docs/architecture/20261117-artel-v2-direction.md",):
             paths = re.findall(r"`(docs/plans/[^`]+\.md)`", (ROOT / name).read_text())
@@ -35,35 +57,6 @@ class DocumentationTests(unittest.TestCase):
             for target in paths:
                 with self.subTest(document=name, target=target):
                     self.assertTrue((ROOT / target).is_file())
-
-    def test_instruction_links_survive_ralphex_move(self):
-        active_plan = 'docs/plans/20261117-artel-v2-pi-observer.md'
-        moved_plan = 'docs/plans/completed/20261117-artel-v2-pi-observer.md'
-        with tempfile.TemporaryDirectory(prefix='artel-plan-move-') as directory:
-            tree = Path(directory)
-            shutil.copytree(ROOT / 'docs', tree / 'docs')
-            shutil.copytree(ROOT / 'api', tree / 'api')
-            shutil.copyfile(ROOT / 'PRODUCT.md', tree / 'PRODUCT.md')
-            if (tree / active_plan).exists():
-                (tree / active_plan).rename(tree / moved_plan)
-            self.assertFalse((tree / active_plan).exists())
-            for name in ('AGENTS.md', '.github/copilot-instructions.md',
-                         'README.md', 'docs/development.md', 'docs/legacy-cleanup.md'):
-                text = (ROOT / name).read_text()
-                destination = tree / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_text(text)
-                if name != 'docs/legacy-cleanup.md':
-                    self.assertIn('docs/development.md' if name != 'docs/development.md' else 'stable development contract', text)
-                self.assertNotIn(active_plan, text)
-                self.assertNotIn(moved_plan, text)
-                # Cleanup inventory contains names of intentionally deleted files.
-                if name != 'docs/legacy-cleanup.md':
-                    for target in re.findall(r'`(docs/[^`]+\.md)`', text):
-                        self.assertTrue((tree / target).is_file(), (name, target))
-                for target in re.findall(r'\]\(([^)]+)\)', text):
-                    if '://' not in target:
-                        self.assertTrue((destination.parent / target.split('#')[0]).exists(), (name, target))
 
     def test_documented_cli_examples_on_temporary_instance(self):
         text = (ROOT / "docs/development.md").read_text()
