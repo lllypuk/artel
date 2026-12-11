@@ -22,13 +22,31 @@ class BuildTests(unittest.TestCase):
             cwd=ROOT, env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        scheduled = set(re.findall(r"update target '([^']+)'", result.stdout))
+        # GNU Make 4.3 can print "target ... does not exist" for phony targets.
+        scheduled = set(re.findall(r"(?m)^[^:\n]+:\d+: (?:update )?target '([^'\n]+)'", result.stdout))
         required = {"lint", "test", "test-race", "build", "observer-check", "test-e2e", "test-acp-e2e"}
         self.assertEqual(sorted(required - scheduled), [], result.stdout)
 
     def test_go_ci_lists_test_race_and_build_commands(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        commands = {tuple(line.partition("#")[0].split()) for line in workflow.splitlines()}
+        commands = set()
+        block_indent = None
+        for line in workflow.splitlines():
+            content = line.partition("#")[0].rstrip()
+            if not content:
+                continue
+            indent = len(content) - len(content.lstrip())
+            if block_indent is not None and indent > block_indent:
+                commands.add(tuple(content.split()))
+                continue
+            block_indent = None
+            run = re.match(r"^ *(?:- +)?(run): *(.*)$", content)
+            if run:
+                command = run.group(2)
+                if command in {"|", "|-", "|+"}:
+                    block_indent = run.start(1)
+                else:
+                    commands.add(tuple(command.strip("\"'").split()))
         for command in ("go test ./...", "go test -race ./...", "go build ./cmd/..."):
             self.assertIn(tuple(command.split()), commands, command)
 

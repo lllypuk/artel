@@ -12,7 +12,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTRUCTIONS = ("AGENTS.md", ".github/copilot-instructions.md", "README.md", "docs/development.md")
-DOC_PATH = re.compile(r"(?<![\w./])docs/[\w./-]+\.md\b")
+DOC_PATH = re.compile(r"(?<![\w./])(?:\./)?docs/[\w./-]+\.md\b")
+PLAN_RUNNER_ARGS = re.compile(
+    r"(?:^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?|`)[ \t]*"
+    r"(?:\$[ \t]+)?(?:env[ \t]+)?(?:[A-Za-z_]\w*=[^\s`]*[ \t]+)*"
+    r"ralphex[ \t]+([^`\n;&|#]+)",
+    re.MULTILINE,
+)
 
 
 class DocumentationTests(unittest.TestCase):
@@ -36,13 +42,13 @@ class DocumentationTests(unittest.TestCase):
                     self.assertTrue((ROOT / target).is_file())
 
     def test_plan_runner_examples_use_active_plans(self):
+        archive = (ROOT / "docs/plans/completed").resolve()
         for name in INSTRUCTIONS:
             text = (ROOT / name).read_text()
-            for arguments in re.findall(r"(?m)^[ \t]*ralphex[ \t]+(.+)$", text):
+            for arguments in PLAN_RUNNER_ARGS.findall(text):
                 for target in DOC_PATH.findall(arguments):
                     with self.subTest(document=name, target=target):
-                        self.assertNotEqual((ROOT / target).resolve().parent,
-                                            ROOT / "docs/plans/completed")
+                        self.assertFalse((ROOT / target).resolve().is_relative_to(archive))
 
     def test_active_instruction_plan_paths_resolve(self):
         for name in ("docs/architecture/20261117-artel-v2-direction.md",):
