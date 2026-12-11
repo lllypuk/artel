@@ -1,6 +1,6 @@
 # Developing Artel
 
-Artel manages local projects and manual tasks. An explicitly configured project can also run autonomous requests through ACP. Pi observation and owner-commissioned delivery have separate configuration and credentials. Read this stable development contract and the [project instructions](../AGENTS.md) before changing code. Architecture documents and historical plans describe additional work outside the current contract.
+Artel v3 runs autonomous requests for its owner through a local daemon and CLI. Use the [isolated CLI example](#isolated-cli-example) to start the service, then [configure ACP and submit a request](#autonomous-requests-through-acp). Manual projects and tasks, Pi observation and owner-enabled delivery to an existing Pi session are also available. This stable development contract and the [project instructions](../AGENTS.md) describe the current implementation.
 
 ## Toolchain and gates
 
@@ -491,19 +491,21 @@ the entry point when ralphex archives a plan.
 
 ## Implementation map and invariants
 
+- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP.
+- `internal/app/acp.go` claims ready assignments and grants one turn at a time per configured project. `internal/acp` starts the configured adapter, negotiates the model and runs the turn over stdio. Request, card, channel and decision records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
 - `internal/domain`, `internal/app`, `internal/store`: validation and transactional
   SQLite ownership. Immediate transactions commit mutation, event and receipt
   together. CAS protects task/project/queue versions; no-op does not append events.
   WAL/FULL and versioned migrations preserve confirmed state across restarts;
-  incompatible databases fail instead of being recreated. No legacy DB migration.
+  incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
 - `internal/api`, `api/openapi.yaml`: authenticated CRUD/snapshot/history/SSE.
   Browser Origins, unsafe Hosts, unknown fields and oversized payloads are rejected.
   Pinned kin-openapi tests check all operations. Database identity scopes cursors.
 - `tests/e2e` checks recovery against a real daemon, CLI, authenticated HTTP, temporary Pi processes and deterministic ACP adapters.
 
-Queue replacement is atomic and only contains queued/backlog tasks of one active
+The manual task queue is separate from ACP scheduling. Its replacement is atomic and only contains queued/backlog tasks of one active
 project. Only the first queued task can start; at most one task is in progress.
 Archive requires no queued/in-progress tasks; archived objects are read-only.
 Root paths are canonical and unique among active projects; no Git/scanning runs.
@@ -516,8 +518,7 @@ For an uncertain mutation, retry with its original idempotency key and payload. 
 The Arch package contains two executables, user service,
 license and inert `/usr/share/artel/pi-observer/{index.mjs,package.json,README.md}`,
 not credentials or data. Node >=22.23.2 and a separately installed,
-capability-compatible Pi are optional runtime requirements only for explicitly
-loading the observer. No Pi auto-discovery files are installed. Package-check
+capability-compatible Pi are needed when loading the manual observer. Running Pi through ACP uses a separately configured adapter and its own Pi installation. No Pi auto-discovery files are installed. Package-check
 runs staged daemon/CLI with an empty PATH
 (no Pi/Node), upgrades an isolated v1 database, and loads the extracted bundle
 through the pinned public SDK with a deterministic local provider. Package-check snapshots current

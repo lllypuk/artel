@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 class DocumentationTests(unittest.TestCase):
     def test_active_document_links_resolve(self):
-        for name in ("README.md", "DESIGN.md", "PRODUCT.md", "docs/development.md",
+        for name in ("README.md", "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
+                     "docs/development.md", "docs/plans/completed/README.md",
                      "docs/screenshots/README.md", "docs/legacy-cleanup.md",
                      "docs/design/20261118-artel-desktop-brief.md",
                      "docs/design/20261118-team-overview-exploration.md",
@@ -42,7 +43,7 @@ class DocumentationTests(unittest.TestCase):
             tree = Path(directory)
             shutil.copytree(ROOT / 'docs', tree / 'docs')
             shutil.copytree(ROOT / 'api', tree / 'api')
-            shutil.copyfile(ROOT / 'DESIGN.md', tree / 'DESIGN.md')
+            shutil.copyfile(ROOT / 'PRODUCT.md', tree / 'PRODUCT.md')
             if (tree / active_plan).exists():
                 (tree / active_plan).rename(tree / moved_plan)
             self.assertFalse((tree / active_plan).exists())

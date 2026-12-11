@@ -1,6 +1,6 @@
 # Artel v3
 
-Local project/task service with a Go 1.27.5 API, CLI and SQLite. The bot product is retired; no Telegram, Mattermost, LLM or Docker dependency. Pi/Node are optional only for an explicitly loaded observer; daemon and CLI remain independent.
+Local request and task service with a Go 1.27.5 daemon, CLI and SQLite. The core binaries build independently of Pi and Node. ACP role profiles select separately installed agent adapters. The optional manual Pi extension has its own build.
 
 ## Product stage and audience
 

@@ -1,6 +1,6 @@
-# Legacy cleanup
+# Historical cleanup of the Artel bot
 
-The foundation replaces the personal bot, without migrating its data. Git history is retained.
+This inventory records the replacement of the bot by Artel v2. Paths and validation results below refer to that transition. The [development guide](development.md) describes the current service.
 
 ## Explicit tracked removal inventory
 
@@ -33,16 +33,4 @@ No external installation, Docker volume, host service, shared Pi/SSH directory o
 
 ## Final state and validation
 
-The replacement `internal/`, `scripts/` and `tests/e2e/` now contain only the v2
-implementation and isolated checks, not retained bot interfaces. Active README,
-agent instructions, Makefile and CI refer to the native/manual product. Mentions
-of the retired bot in this inventory, completed plans and architecture/experiments
-are historical context, not instructions to run it.
-
-`make check` covers Go/Qt/API/race and native restart/concurrency acceptance;
-`make package-check` validates disposable Arch delivery without installation.
-Documentation examples are executed against a private temporary daemon by
-`tests/test_documentation.py`. See [development guide](development.md) and the
-[plan validation records](plans/completed/20261117-artel-v2-foundation-desktop.md) for gates,
-results and limitations. No external legacy installation or volume cleanup is
-claimed; any such work requires a separate owner-approved inventory.
+The v2 foundation replaced the bot implementations in `internal/`, `scripts/` and `tests/e2e/`. Its checks covered Go, Qt, API, race detection, restart and concurrency. The disposable Arch package was validated locally. The [foundation validation records](plans/completed/20261117-artel-v2-foundation-desktop.md) describe that revision. The cleanup covered the repository only.
