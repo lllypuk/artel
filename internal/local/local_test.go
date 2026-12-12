@@ -227,3 +227,66 @@ func TestNetworkValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPrivateDirValidationAndCreation(t *testing.T) {
+	base := t.TempDir()
+	missing := filepath.Join(base, "missing")
+	if err := ValidatePrivateDir(missing); !os.IsNotExist(err) {
+		t.Fatalf("expected ErrNotExist for missing dir, got %v", err)
+	}
+	if err := EnsurePrivateDir(missing); err != nil {
+		t.Fatalf("EnsurePrivateDir create failed: %v", err)
+	}
+	if err := EnsurePrivateDir(missing); err != nil {
+		t.Fatalf("EnsurePrivateDir idempotent failed: %v", err)
+	}
+	if err := ValidatePrivateDir(missing); err != nil {
+		t.Fatalf("ValidatePrivateDir failed: %v", err)
+	}
+
+	// Nonexistent parent must not be created by EnsurePrivateDir.
+	if err := EnsurePrivateDir(filepath.Join(base, "no-such-parent", "child")); err == nil {
+		t.Fatal("EnsurePrivateDir created missing parent directory")
+	}
+
+	// Unsafe permissions and non-directory files must be rejected.
+	unsafeDir := filepath.Join(base, "unsafe")
+	if err := os.Mkdir(unsafeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	chmodFixture(t, unsafeDir, 0o755)
+	if err := ValidatePrivateDir(unsafeDir); err == nil {
+		t.Fatal("ValidatePrivateDir accepted 0755 dir")
+	}
+	if err := EnsurePrivateDir(unsafeDir); err == nil {
+		t.Fatal("EnsurePrivateDir accepted 0755 dir")
+	}
+
+	regular := filepath.Join(base, "regular")
+	if err := os.WriteFile(regular, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidatePrivateDir(regular); err == nil {
+		t.Fatal("ValidatePrivateDir accepted regular file")
+	}
+	if err := EnsurePrivateDir(regular); err == nil {
+		t.Fatal("EnsurePrivateDir accepted regular file")
+	}
+
+	// Symlinks (final component and parent) and relative/unclean paths must be rejected.
+	linkDir := filepath.Join(base, "link")
+	if err := os.Symlink(missing, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"relative", base + "/.", linkDir, filepath.Join(linkDir, "sub")} {
+		if err := CheckNoSymlinks(bad); err == nil {
+			t.Fatalf("CheckNoSymlinks accepted %q", bad)
+		}
+		if err := ValidatePrivateDir(bad); err == nil {
+			t.Fatalf("ValidatePrivateDir accepted %q", bad)
+		}
+		if err := EnsurePrivateDir(bad); err == nil {
+			t.Fatalf("EnsurePrivateDir accepted %q", bad)
+		}
+	}
+}

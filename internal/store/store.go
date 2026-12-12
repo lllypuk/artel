@@ -50,7 +50,10 @@ var acpTurnsSchema string
 //go:embed metrics_schema.sql
 var metricsSchema string
 
-const schemaVersion = 11
+//go:embed request_workspaces_schema.sql
+var requestWorkspacesSchema string
+
+const schemaVersion = 12
 
 type Store struct {
 	db              *sql.DB
@@ -312,6 +315,9 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		return err
 	}
 	if err := migrateMetrics(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateRequestWorkspaces(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{

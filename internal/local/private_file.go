@@ -28,6 +28,47 @@ func validatePrivateFileDestination(path string) error {
 	return noSymlinks(path)
 }
 
+// CheckNoSymlinks verifies path is an absolute clean path whose components are
+// free of symlinks (missing components are permitted).
+func CheckNoSymlinks(path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return errors.New("private path must be absolute")
+	}
+	return noSymlinks(path)
+}
+
+// ValidatePrivateDir verifies path is an existing private 0700 directory free
+// of symlinks. A missing path returns os.ErrNotExist.
+func ValidatePrivateDir(path string) error {
+	if err := CheckNoSymlinks(path); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return errors.New("cannot inspect private directory")
+	}
+	return privateInfo(info, true)
+}
+
+// EnsurePrivateDir creates path with mode 0700 (without creating missing parent
+// directories) or validates an existing 0700 directory, rejecting symlinks.
+func EnsurePrivateDir(path string) error {
+	if err := CheckNoSymlinks(path); err != nil {
+		return err
+	}
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return errors.New("cannot create private directory")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return errors.New("cannot inspect private directory")
+	}
+	return privateInfo(info, true)
+}
+
 // WritePrivateFile atomically publishes data with mode 0600 inside a private
 // 0700 directory, fsyncing file and directory. Initial publication refuses to
 // replace an existing path; replace=true is only for validated transitions of
