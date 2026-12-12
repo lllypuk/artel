@@ -12,8 +12,9 @@ import (
 )
 
 type loadedProject struct {
-	ID       string
-	Archived bool
+	ID               string
+	Archived         bool
+	LastUnarchivedAt *time.Time
 }
 
 type loadedRequest struct {
@@ -154,6 +155,46 @@ func parseNullRFC3339(v sql.NullString) (*time.Time, error) {
 	return &t, nil
 }
 
+func loadProjectUnarchivedTimes(ctx context.Context, tx *sql.Tx, projectID string) (map[string]*time.Time, error) {
+	var rows *sql.Rows
+	var err error
+	if projectID != "" {
+		rows, err = tx.QueryContext(ctx, "SELECT project_id, timestamp, changes FROM events WHERE project_id=? ORDER BY seq", projectID)
+	} else {
+		rows, err = tx.QueryContext(ctx, "SELECT project_id, timestamp, changes FROM events ORDER BY seq")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]*time.Time)
+	for rows.Next() {
+		var pID, tsRaw, changesRaw string
+		if err := rows.Scan(&pID, &tsRaw, &changesRaw); err != nil {
+			return nil, err
+		}
+		var changes []Change
+		if err := json.Unmarshal([]byte(changesRaw), &changes); err != nil {
+			return nil, err
+		}
+		for _, ch := range changes {
+			if ch.Object != "project" {
+				continue
+			}
+			beforeArch, hasBefore := ch.Before["archived"].(bool)
+			afterArch, hasAfter := ch.After["archived"].(bool)
+			if hasBefore && beforeArch && hasAfter && !afterArch {
+				ts, err := parseRequiredRFC3339(tsRaw)
+				if err != nil {
+					return nil, err
+				}
+				out[pID] = &ts
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
 func loadProjectRow(ctx context.Context, tx *sql.Tx, projectID string) (loadedProject, error) {
 	var p loadedProject
 	var archived int
@@ -165,10 +206,19 @@ func loadProjectRow(ctx context.Context, tx *sql.Tx, projectID string) (loadedPr
 		return loadedProject{}, err
 	}
 	p.Archived = archived != 0
+	unarch, err := loadProjectUnarchivedTimes(ctx, tx, projectID)
+	if err != nil {
+		return loadedProject{}, err
+	}
+	p.LastUnarchivedAt = unarch[projectID]
 	return p, nil
 }
 
 func loadAllProjects(ctx context.Context, tx *sql.Tx) (map[string]loadedProject, error) {
+	unarch, err := loadProjectUnarchivedTimes(ctx, tx, "")
+	if err != nil {
+		return nil, err
+	}
 	rows, err := tx.QueryContext(ctx, "SELECT id, archived FROM projects")
 	if err != nil {
 		return nil, err
@@ -182,6 +232,7 @@ func loadAllProjects(ctx context.Context, tx *sql.Tx) (map[string]loadedProject,
 			return nil, err
 		}
 		p.Archived = archived != 0
+		p.LastUnarchivedAt = unarch[p.ID]
 		out[p.ID] = p
 	}
 	return out, rows.Err()

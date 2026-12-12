@@ -599,59 +599,120 @@ func buildLiveQueuedItem(
 	}, true
 }
 
-func lastTurnEnd(turns []loadedTurn) *time.Time {
+func queuedConsumptionBoundary(a loadedAssignment, turns []loadedTurn) (consumedAt, idleFloor *time.Time, ok bool) {
 	if len(turns) == 0 {
-		return nil
+		if a.Consumed > 0 {
+			return nil, nil, false
+		}
+		return nil, nil, true
 	}
 	last := turns[len(turns)-1]
-	if last.EndedAt != nil {
-		return last.EndedAt
+	if last.Status == "open" {
+		return nil, nil, false
 	}
-	return last.ReconciledAt
-}
-
-func resolveQueuedSince(a loadedAssignment, req loadedRequest, ds metricsDataset, timelines map[string]cardTimeline, turns []loadedTurn, asOf time.Time) *time.Time {
-	after := lastTurnEnd(turns)
-	if a.Directed {
-		var latest *time.Time
-		for _, m := range ds.messages[a.RequestID] {
-			if m.Recipient != a.Participant || m.CreatedAt.After(asOf) {
-				continue
-			}
-			if after != nil && m.CreatedAt.Before(*after) {
-				continue
-			}
-			if latest == nil || m.CreatedAt.After(*latest) {
-				t := m.CreatedAt
-				latest = &t
-			}
+	idleFloor = lastTurnEnd(turns)
+	if idleFloor == nil {
+		return nil, nil, false
+	}
+	var lastPrompt *loadedTurn
+	for i := len(turns) - 1; i >= 0; i-- {
+		if turns[i].PromptStartedAt != nil {
+			t := turns[i]
+			lastPrompt = &t
+			break
 		}
-		return latest
 	}
-	if a.Participant == domain.Coordinator {
-		return resolveCoordinatorQueuedSince(req, ds, turns, after, asOf)
+	if a.Consumed > 0 && lastPrompt == nil {
+		return nil, nil, false
 	}
-	return resolveDeveloperQueuedSince(a.Participant, ds, timelines, turns, after, asOf)
+	if lastPrompt != nil {
+		consumedAt = lastPrompt.PromptStartedAt
+	}
+	return consumedAt, idleFloor, true
 }
 
-func resolveCoordinatorQueuedSince(req loadedRequest, ds metricsDataset, turns []loadedTurn, after *time.Time, asOf time.Time) *time.Time {
-	if len(turns) == 0 && req.State == "todo" && !req.CreatedAt.After(asOf) {
-		t := req.CreatedAt
-		return &t
+func earliestDirectedWake(a loadedAssignment, ds metricsDataset, consumedAt *time.Time, asOf time.Time) (time.Time, bool) {
+	var earliest time.Time
+	var found bool
+	for _, m := range ds.messages[a.RequestID] {
+		if m.Recipient != a.Participant || m.CreatedAt.After(asOf) {
+			continue
+		}
+		if consumedAt != nil && !m.CreatedAt.After(*consumedAt) {
+			continue
+		}
+		if !found || m.CreatedAt.Before(earliest) {
+			earliest = m.CreatedAt
+			found = true
+		}
 	}
-	var earliest *time.Time
+	return earliest, found
+}
+
+func cardStateAtTransition(c loadedCard, ds metricsDataset, trRowID int64, trTime time.Time) (state string, existed, known bool) {
+	trs := ds.transitions[c.ID]
+	var seenBefore bool
+	for _, other := range trs {
+		if other.RowID < trRowID {
+			state = other.To
+			seenBefore = true
+		}
+	}
+	if seenBefore {
+		return state, true, true
+	}
+	if c.CreatedAt == nil || c.CreatedAt.After(trTime) {
+		return "", c.CreatedAt != nil && !c.CreatedAt.After(trTime), c.CreatedAt != nil
+	}
+	if len(trs) > 0 {
+		return trs[0].From, true, true
+	}
+	return c.State, true, true
+}
+
+func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
+	allDone := true
+	for _, c := range ds.cardsByReq[reqID] {
+		if c.ID == tr.CardID {
+			continue
+		}
+		state, existed, known := cardStateAtTransition(c, ds, tr.RowID, tr.CreatedAt)
+		if !known {
+			allDone = false
+			continue
+		}
+		if !existed {
+			continue
+		}
+		if state == "review" {
+			return true
+		}
+		if state != "done" {
+			allDone = false
+		}
+	}
+	return allDone
+}
+
+func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedAt *time.Time, asOf time.Time) (time.Time, bool) {
+	var earliest time.Time
+	var found bool
 	consider := func(ts time.Time) {
-		if ts.After(asOf) || (after != nil && ts.Before(*after)) {
+		if ts.After(asOf) || (consumedAt != nil && !ts.After(*consumedAt)) {
 			return
 		}
-		if earliest == nil || ts.Before(*earliest) {
-			t := ts
-			earliest = &t
+		if !found || ts.Before(earliest) {
+			earliest = ts
+			found = true
 		}
+	}
+	if consumedAt == nil {
+		consider(req.CreatedAt)
 	}
 	for _, c := range ds.cardsByReq[req.ID] {
 		for _, tr := range ds.transitions[c.ID] {
-			if tr.To == "review" || tr.To == "done" {
+			if tr.To == "review" || (tr.Author != domain.Coordinator && tr.To != "development") ||
+				(tr.Author == domain.Coordinator && tr.To == "done" && coordinatorDoneWoke(req.ID, tr, ds)) {
 				consider(tr.CreatedAt)
 			}
 		}
@@ -661,49 +722,178 @@ func resolveCoordinatorQueuedSince(req loadedRequest, ds metricsDataset, turns [
 			consider(*d.AnsweredAt)
 		}
 	}
-	for _, turn := range turns {
-		if turn.UnblockedAt != nil {
-			consider(*turn.UnblockedAt)
-		}
-	}
-	return earliest
+	return earliest, found
 }
 
-func resolveDeveloperQueuedSince(cardID string, ds metricsDataset, timelines map[string]cardTimeline, turns []loadedTurn, after *time.Time, asOf time.Time) *time.Time {
-	c, ok := ds.cardByID[cardID]
-	if !ok {
-		return nil
+func applyDeveloperPrereqFloors(workSince time.Time, req loadedRequest, c loadedCard, ds metricsDataset, timelines map[string]cardTimeline, asOf time.Time) (time.Time, bool) {
+	if req.StartedAt != nil && req.StartedAt.After(workSince) {
+		workSince = *req.StartedAt
 	}
-	if len(turns) > 0 {
-		var earliest *time.Time
-		for _, tr := range ds.transitions[cardID] {
-			if tr.Author != domain.Coordinator || (tr.To != "planned" && tr.To != "development") || tr.CreatedAt.After(asOf) {
-				continue
-			}
-			if after != nil && tr.CreatedAt.Before(*after) {
-				continue
-			}
-			if earliest == nil || tr.CreatedAt.Before(*earliest) {
-				t := tr.CreatedAt
-				earliest = &t
-			}
-		}
-		return earliest
-	}
-	if c.CreatedAt == nil {
-		return nil
-	}
-	ready := *c.CreatedAt
 	for _, depID := range c.DependsOn {
 		tl, exists := timelines[depID]
 		if !exists || tl.completedAt == nil {
-			return nil
+			return time.Time{}, false
 		}
-		if tl.completedAt.After(ready) {
-			ready = *tl.completedAt
+		if tl.completedAt.After(workSince) {
+			workSince = *tl.completedAt
 		}
 	}
-	return &ready
+	for _, tr := range ds.transitions[c.ID] {
+		if tr.CreatedAt.After(asOf) {
+			continue
+		}
+		enteredQueue := tr.From != "planned" && tr.From != "development" && (tr.To == "planned" || tr.To == "development")
+		if enteredQueue && tr.CreatedAt.After(workSince) {
+			workSince = tr.CreatedAt
+		}
+	}
+	return workSince, true
+}
+
+func earliestDeveloperWorkWake(a loadedAssignment, req loadedRequest, c loadedCard, ds metricsDataset, timelines map[string]cardTimeline, consumedAt *time.Time, asOf time.Time) (time.Time, bool) {
+	var found bool
+	var workSince time.Time
+	consider := func(ts time.Time, allowConsumed bool) {
+		if ts.After(asOf) || (!allowConsumed && consumedAt != nil && !ts.After(*consumedAt)) {
+			return
+		}
+		if !found || ts.Before(workSince) {
+			workSince = ts
+			found = true
+		}
+	}
+	if consumedAt == nil || a.Consumed == 0 {
+		if c.CreatedAt == nil {
+			return time.Time{}, false
+		}
+		consider(*c.CreatedAt, a.Consumed == 0)
+	}
+	for _, tr := range ds.transitions[c.ID] {
+		if tr.Author == domain.Coordinator && (tr.To == "planned" || tr.To == "development") {
+			consider(tr.CreatedAt, false)
+		}
+	}
+	if !found {
+		return time.Time{}, false
+	}
+	return applyDeveloperPrereqFloors(workSince, req, c, ds, timelines, asOf)
+}
+
+func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, bool) {
+	var hasBlockedTurn bool
+	var unblockTimes []time.Time
+	for _, t := range ds.turns {
+		if t.RequestID != reqID || !t.Blocked {
+			continue
+		}
+		hasBlockedTurn = true
+		if t.UnblockedAt == nil {
+			return time.Time{}, false
+		}
+		if !t.UnblockedAt.After(asOf) {
+			unblockTimes = append(unblockTimes, *t.UnblockedAt)
+			if t.UnblockedAt.After(eligible) {
+				eligible = *t.UnblockedAt
+			}
+		}
+	}
+	for _, m := range ds.messages[reqID] {
+		if m.ReleasedBlock && !m.CreatedAt.After(asOf) {
+			unblockTimes = append(unblockTimes, m.CreatedAt)
+			if m.CreatedAt.After(eligible) {
+				eligible = m.CreatedAt
+			}
+		}
+	}
+	if !hasBlockedTurn && len(ds.turns) == 0 {
+		for _, m := range ds.messages[reqID] {
+			if m.Author == "arteld" && !m.CreatedAt.After(asOf) && !m.CreatedAt.Before(eligible) {
+				if !slices.ContainsFunc(unblockTimes, func(u time.Time) bool { return !u.Before(m.CreatedAt) }) {
+					return time.Time{}, false
+				}
+			}
+		}
+	}
+	return eligible, true
+}
+
+func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds metricsDataset, idleFloor *time.Time, asOf time.Time) (time.Time, bool) {
+	if idleFloor != nil && idleFloor.After(eligible) {
+		eligible = *idleFloor
+	}
+	var ok bool
+	eligible, ok = applyBlockSuppressionFloors(eligible, a.RequestID, ds, asOf)
+	if !ok {
+		return time.Time{}, false
+	}
+	if a.Participant == domain.Coordinator {
+		for _, d := range ds.decisions[a.RequestID] {
+			if !d.Answered || d.AnsweredAt == nil {
+				return time.Time{}, false
+			}
+			if !d.AnsweredAt.After(asOf) && d.AnsweredAt.After(eligible) {
+				eligible = *d.AnsweredAt
+			}
+		}
+	}
+	if proj, ok := ds.projects[a.ProjectID]; ok && proj.LastUnarchivedAt != nil && !proj.LastUnarchivedAt.After(asOf) {
+		if proj.LastUnarchivedAt.After(eligible) {
+			eligible = *proj.LastUnarchivedAt
+		}
+	}
+	if eligible.After(asOf) {
+		return time.Time{}, false
+	}
+	return eligible, true
+}
+
+func resolveQueuedSince(a loadedAssignment, req loadedRequest, ds metricsDataset, timelines map[string]cardTimeline, turns []loadedTurn, asOf time.Time) *time.Time {
+	consumedAt, idleFloor, ok := queuedConsumptionBoundary(a, turns)
+	if !ok {
+		return nil
+	}
+	var hasEligible bool
+	var eligibleSince time.Time
+	if a.Directed {
+		dirSince, dirOK := earliestDirectedWake(a, ds, consumedAt, asOf)
+		if !dirOK {
+			return nil
+		}
+		eligibleSince = dirSince
+		hasEligible = true
+	}
+	workActive := a.Wake > a.Consumed
+	if workActive && a.Participant != domain.Coordinator {
+		c, exists := ds.cardByID[a.Participant]
+		workActive = exists && req.State == "in_progress" && (c.State == "planned" || c.State == "development") && cardDepsDone(c, ds)
+		if workActive {
+			wSince, wOK := earliestDeveloperWorkWake(a, req, c, ds, timelines, consumedAt, asOf)
+			if !wOK {
+				return nil
+			}
+			if !hasEligible || wSince.Before(eligibleSince) {
+				eligibleSince = wSince
+				hasEligible = true
+			}
+		}
+	} else if workActive {
+		wSince, wOK := earliestCoordinatorWorkWake(req, ds, consumedAt, asOf)
+		if !wOK {
+			return nil
+		}
+		if !hasEligible || wSince.Before(eligibleSince) {
+			eligibleSince = wSince
+			hasEligible = true
+		}
+	}
+	if !hasEligible {
+		return nil
+	}
+	finalSince, ok := applyQueuedSuppressionFloors(eligibleSince, a, ds, idleFloor, asOf)
+	if !ok {
+		return nil
+	}
+	return &finalSince
 }
 
 func buildLiveOwnerWaits(ds metricsDataset, asOf time.Time) []LiveOwnerWaitItem {
@@ -872,11 +1062,22 @@ func computeCardBacklog(cards []loadedCard, timelines map[string]cardTimeline, w
 	return backlog, elapsed
 }
 
+func lastTurnEnd(turns []loadedTurn) *time.Time {
+	if len(turns) == 0 {
+		return nil
+	}
+	last := turns[len(turns)-1]
+	if last.EndedAt != nil {
+		return last.EndedAt
+	}
+	return last.ReconciledAt
+}
+
 func requestQueueInterval(r loadedRequest, w resolvedWindow) (iv timeInterval, known bool, relevant bool) {
+	if !w.beforeEnd(r.CreatedAt) {
+		return timeInterval{}, true, false
+	}
 	if r.State == "todo" {
-		if r.CreatedAt.After(w.endAt) {
-			return timeInterval{}, true, false
-		}
 		iv = timeInterval{start: r.CreatedAt, end: w.asOf}
 		return iv, true, intervalOverlapsWindow(iv, w)
 	}
@@ -1121,7 +1322,10 @@ func buildProjectFlow(ds metricsDataset, timelines map[string]cardTimeline, w re
 }
 
 func requestStateAtEnd(req loadedRequest, w resolvedWindow) string {
-	if !w.strictEnd && !req.CreatedAt.After(w.endAt) && req.CompletedAt == nil {
+	if !w.beforeEnd(req.CreatedAt) {
+		return "not_created"
+	}
+	if !w.strictEnd && req.CompletedAt == nil {
 		return req.State
 	}
 	if req.CompletedAt != nil && w.beforeEnd(*req.CompletedAt) {
@@ -1139,42 +1343,52 @@ func requestStateAtEnd(req loadedRequest, w resolvedWindow) string {
 	return "unknown"
 }
 
+func requestQueuePeriodMS(req loadedRequest, w resolvedWindow) *int64 {
+	iv, known, relevant := requestQueueInterval(req, w)
+	if !relevant {
+		zero := int64(0)
+		return &zero
+	}
+	if !known {
+		return nil
+	}
+	if clipped, ok := clipInterval(iv, w); ok {
+		ms := clipped.end.Sub(clipped.start).Milliseconds()
+		return &ms
+	}
+	zero := int64(0)
+	return &zero
+}
+
 func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string]cardTimeline, w resolvedWindow) RequestFlow {
-	var startedStr, completedStr *string
-	if req.StartedAt != nil && w.beforeEnd(*req.StartedAt) {
-		s := req.StartedAt.Format(time.RFC3339Nano)
-		startedStr = &s
-	}
-	var leadMS, openMS, queueTotalMS, queuePeriodMS *int64
-	completed := req.CompletedAt != nil && w.beforeEnd(*req.CompletedAt)
-	if completed {
-		s := req.CompletedAt.Format(time.RFC3339Nano)
-		completedStr = &s
-		ms := max(int64(0), req.CompletedAt.Sub(req.CreatedAt).Milliseconds())
-		leadMS = &ms
-	} else if !req.CreatedAt.After(w.endAt) {
-		ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
-		openMS = &ms
-	}
 	state := requestStateAtEnd(req, w)
-	if state == "todo" {
-		ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
-		queueTotalMS = &ms
-	} else if req.StartedAt != nil {
-		ms := max(int64(0), req.StartedAt.Sub(req.CreatedAt).Milliseconds())
-		queueTotalMS = &ms
-	}
-	if iv, known, relevant := requestQueueInterval(req, w); relevant && known {
-		if clipped, ok := clipInterval(iv, w); ok {
-			ms := clipped.end.Sub(clipped.start).Milliseconds()
-			queuePeriodMS = &ms
-		} else {
-			ms := int64(0)
-			queuePeriodMS = &ms
+	var startedStr, completedStr *string
+	var leadMS, openMS, queueTotalMS, queuePeriodMS *int64
+	if state != "not_created" {
+		if req.StartedAt != nil && w.beforeEnd(*req.StartedAt) {
+			s := req.StartedAt.Format(time.RFC3339Nano)
+			startedStr = &s
 		}
-	} else if !relevant {
-		ms := int64(0)
-		queuePeriodMS = &ms
+		if req.CompletedAt != nil && w.beforeEnd(*req.CompletedAt) {
+			s := req.CompletedAt.Format(time.RFC3339Nano)
+			completedStr = &s
+			ms := max(int64(0), req.CompletedAt.Sub(req.CreatedAt).Milliseconds())
+			leadMS = &ms
+		} else {
+			ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
+			openMS = &ms
+		}
+		if state == "todo" {
+			ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
+			queueTotalMS = &ms
+		} else if req.StartedAt != nil && w.beforeEnd(*req.StartedAt) {
+			ms := max(int64(0), req.StartedAt.Sub(req.CreatedAt).Milliseconds())
+			queueTotalMS = &ms
+		}
+		queuePeriodMS = requestQueuePeriodMS(req, w)
+	} else {
+		zero := int64(0)
+		queuePeriodMS = &zero
 	}
 
 	cardBacklog, openCardElapsed := computeCardBacklog(ds.cards, timelines, w)
@@ -1210,7 +1424,7 @@ func buildCardFlow(card loadedCard, timelines map[string]cardTimeline, w resolve
 		createdStr = &s
 	}
 	state := card.State
-	if w.strictEnd {
+	if w.strictEnd || (card.CreatedAt != nil && card.CreatedAt.After(w.endAt)) {
 		s, exists, known := tl.stageAtBacklog(w)
 		switch {
 		case !known:
@@ -1895,24 +2109,32 @@ type usageCounterAcc struct {
 	sum      int64
 	reported int
 	missing  int
+	overflow bool
 }
 
 func (c *usageCounterAcc) add(v *int64) {
-	if v == nil {
+	if v == nil || *v < 0 {
 		c.missing++
 		return
 	}
-	c.sum += *v
 	c.reported++
+	if !c.overflow {
+		if *v > math.MaxInt64-c.sum {
+			c.overflow = true
+		} else {
+			c.sum += *v
+		}
+	}
 }
 
 func (c usageCounterAcc) result(totalTurns int) UsageCounter {
 	out := UsageCounter{
+		Overflow:      c.overflow,
 		ReportedTurns: c.reported,
 		MissingTurns:  c.missing,
 		TotalTurns:    totalTurns,
 	}
-	if c.reported > 0 {
+	if c.reported > 0 && !c.overflow {
 		s := c.sum
 		out.Total = &s
 	}
@@ -1932,12 +2154,14 @@ type usageAccumulator struct {
 	costMissing   int
 	costByCurr    map[string]float64
 	costCountCurr map[string]int
+	costOverflow  map[string]bool
 }
 
 func newUsageAccumulator() usageAccumulator {
 	return usageAccumulator{
 		costByCurr:    make(map[string]float64),
 		costCountCurr: make(map[string]int),
+		costOverflow:  make(map[string]bool),
 	}
 }
 
@@ -1956,27 +2180,36 @@ func (u *usageAccumulator) addTurn(t loadedTurn) {
 		return
 	}
 	u.costReported++
-	next := u.costByCurr[c.Currency] + c.Amount
-	if math.IsInf(next, 0) {
-		next = math.MaxFloat64
-	}
-	u.costByCurr[c.Currency] = next
 	u.costCountCurr[c.Currency]++
+	if !u.costOverflow[c.Currency] {
+		next := u.costByCurr[c.Currency] + c.Amount
+		if math.IsInf(next, 0) || math.IsNaN(next) {
+			u.costOverflow[c.Currency] = true
+			delete(u.costByCurr, c.Currency)
+		} else {
+			u.costByCurr[c.Currency] = next
+		}
+	}
 }
 
 func (u usageAccumulator) metrics() UsageMetrics {
-	currencies := make([]string, 0, len(u.costByCurr))
-	for curr := range u.costByCurr {
+	currencies := make([]string, 0, len(u.costCountCurr))
+	for curr := range u.costCountCurr {
 		currencies = append(currencies, curr)
 	}
 	slices.Sort(currencies)
 	byCurr := make([]CurrencyCost, 0, len(currencies))
 	for _, curr := range currencies {
-		byCurr = append(byCurr, CurrencyCost{
+		entry := CurrencyCost{
 			Currency:      curr,
-			Total:         u.costByCurr[curr],
+			Overflow:      u.costOverflow[curr],
 			ReportedTurns: u.costCountCurr[curr],
-		})
+		}
+		if !entry.Overflow {
+			v := u.costByCurr[curr]
+			entry.Total = &v
+		}
+		byCurr = append(byCurr, entry)
 	}
 	return UsageMetrics{
 		ACPTurns:          u.turns,

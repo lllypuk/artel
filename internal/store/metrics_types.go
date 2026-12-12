@@ -372,6 +372,7 @@ type ReliabilityMetrics struct {
 // UsageCounter aggregates a nullable integer usage field with explicit reporting coverage.
 type UsageCounter struct {
 	Total         *int64 `json:"total"`
+	Overflow      bool   `json:"overflow"`
 	ReportedTurns int    `json:"reported_turns"`
 	MissingTurns  int    `json:"missing_turns"`
 	TotalTurns    int    `json:"total_turns"`
@@ -379,9 +380,10 @@ type UsageCounter struct {
 
 // CurrencyCost aggregates finite reported costs for a single currency code.
 type CurrencyCost struct {
-	Currency      string  `json:"currency"`
-	Total         float64 `json:"total"`
-	ReportedTurns int     `json:"reported_turns"`
+	Currency      string   `json:"currency"`
+	Total         *float64 `json:"total"`
+	Overflow      bool     `json:"overflow"`
+	ReportedTurns int      `json:"reported_turns"`
 }
 
 // UsageCostSummary aggregates reported turn costs separately by currency with coverage.

@@ -382,6 +382,11 @@ func setupLiveMetricsFixture(t *testing.T) liveMetricsFixture {
 		Question: "keep private text out", Scope: "scope", Options: []string{"a", "b"}, Recommendation: "a",
 	})
 	b1.end(coord2)
+	stampRequest(t, s, r1, 0, secPtr(5), nil)
+	stampTurnTimes(t, s, coord1.Claim, 1, secPtr(2), secPtr(11), nil, nil)
+	stampCard(t, s, c1, 10)
+	stampRequest(t, s, r2, 0, secPtr(5), nil)
+	stampTurnTimes(t, s, coord2.Claim, 1, secPtr(2), secPtr(11), nil, nil)
 	stampCard(t, s, c2Ready, 12)
 	stampDecision(t, s, dec2, 15, nil)
 
@@ -947,7 +952,7 @@ func assertProjectUsageSummary(t *testing.T, u UsageMetrics) {
 		u.Cost.ReportedTurns != 3 || u.Cost.MissingTurns != 1 {
 		t.Fatalf("unexpected multi-currency cost summary: %+v", u.Cost)
 	}
-	if math.Abs(u.Cost.ByCurrency[1].Total-(0.10+1e-15)) > 1e-18 {
+	if u.Cost.ByCurrency[1].Overflow || u.Cost.ByCurrency[1].Total == nil || math.Abs(*u.Cost.ByCurrency[1].Total-(0.10+1e-15)) > 1e-18 {
 		t.Fatalf("USD tiny delta lost: %+v", u.Cost.ByCurrency[1])
 	}
 }
@@ -990,4 +995,332 @@ func TestMetricsUsageCoverageNullabilityAndGroupedAgents(t *testing.T) {
 	if _, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{Role: "invalid"}); !errors.As(err, &domErr) || domErr.Code != "invalid_request" {
 		t.Fatalf("expected invalid_request role error, got %v", err)
 	}
+}
+
+func assertRequestNotCreated(t *testing.T, s *Store, reqID string, period MetricsPeriod) {
+	t.Helper()
+	rep, err := s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Flow.State != "not_created" {
+		t.Fatalf("want state not_created for %s at %+v, got %+v", reqID, period, rep.Flow)
+	}
+	assertIntPtr(t, "LeadTimeMS", rep.Flow.LeadTimeMS, 0, false)
+	assertIntPtr(t, "OpenElapsedMS", rep.Flow.OpenElapsedMS, 0, false)
+	assertIntPtr(t, "QueueTimeTotalMS", rep.Flow.QueueTimeTotalMS, 0, false)
+	assertIntPtr(t, "QueueTimeInPeriodMS", rep.Flow.QueueTimeInPeriodMS, 0, true)
+	if rep.Flow.StartedAt != nil || rep.Flow.CompletedAt != nil {
+		t.Fatalf("uncreated request exposed lifecycle timestamps: %+v", rep.Flow)
+	}
+}
+
+func TestMetricsRequestNotCreatedAtOrAfterExclusiveTo(t *testing.T) {
+	b := board(t)
+	rNew := b.create()
+	ca := b.start(rNew, "coordinator")
+	b.act(rNew, "coordinator", "", "start", RequestInput{})
+	cNew := b.act(rNew, "coordinator", "", "add-card", RequestInput{Title: "future card"})
+	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("a", 40), Reason: "ok"})
+	b.act(rNew, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok"})
+	b.end(ca)
+	stampRequest(t, b.Store, rNew, 50, secPtr(60), secPtr(80))
+	stampCard(t, b.Store, cNew, 62)
+	stampTransitions(t, b.Store, cNew, 70)
+
+	// Legacy in_progress request with started_at=NULL created at T=50 must not pollute earlier windows.
+	rLeg := b.create()
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE work_requests SET record=json_set(record,'$.state','in_progress'), started_at=NULL WHERE id=?`, rLeg); err != nil {
+		t.Fatal(err)
+	}
+	stampRequest(t, b.Store, rLeg, 50, nil, nil)
+
+	for _, period := range []MetricsPeriod{
+		{From: tsPtr(0), To: tsPtr(50), AsOf: tsAt(90)}, // exact equality To == created_at
+		{From: tsPtr(0), To: tsPtr(40), AsOf: tsAt(90)}, // strictly before created_at
+		{AsOf: tsAt(40)}, // AsOf < created_at
+	} {
+		assertRequestNotCreated(t, b.Store, rNew, period)
+		assertRequestNotCreated(t, b.Store, rLeg, period)
+
+		cRep, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cNew, Period: period})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cRep.Flow.State != "not_created" {
+			t.Fatalf("want card state not_created for %+v, got %+v", period, cRep.Flow)
+		}
+		assertIntPtr(t, "card.LeadTimeMS", cRep.Flow.LeadTimeMS, 0, false)
+		assertIntPtr(t, "card.OpenElapsedMS", cRep.Flow.OpenElapsedMS, 0, false)
+		assertIntPtr(t, "card.QueueMS", cRep.Flow.QueueTimeInPeriod.TotalMS, 0, true)
+	}
+
+	proj, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: b.project, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(50), AsOf: tsAt(90)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proj.Flow.RequestsIncoming != 0 || proj.Flow.RequestsBacklog.Total != 0 ||
+		proj.Flow.RequestQueueTimeInPeriod.TotalCount != 0 || proj.Flow.RequestQueueTimeInPeriod.UnknownCount != 0 {
+		t.Fatalf("future requests leaked into [0, 50) project flow: %+v", proj.Flow)
+	}
+}
+
+func setupQueuedDirectedCase(t *testing.T, s *Store) (projID, rDir, cWork string) {
+	t.Helper()
+	p, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-dir"))
+	b := workBoard{t, s, p.ID}
+	rDir = b.create()
+	ca := b.start(rDir, "coordinator")
+	b.act(rDir, "coordinator", "", "start", RequestInput{})
+	cWork = b.act(rDir, "coordinator", "", "add-card", RequestInput{Title: "work then directed"})
+	b.end(ca)
+	mWorkDir := b.act(rDir, "owner", "", "message", RequestInput{Recipient: cWork, Text: "ping 1"})
+	mCoord1 := b.act(rDir, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "ping 1"})
+	mCoord2 := b.act(rDir, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "ping 2"})
+	stampRequest(t, s, rDir, 0, secPtr(5), nil)
+	stampTurnTimes(t, s, ca.Claim, 1, secPtr(2), secPtr(15), nil, nil)
+	stampCard(t, s, cWork, 10)
+	stampMessage(t, s, mWorkDir, 20)
+	stampMessage(t, s, mCoord1, 25)
+	stampMessage(t, s, mCoord2, 35)
+	return p.ID, rDir, cWork
+}
+
+func setupQueuedBlockedCase(t *testing.T, s *Store) (projID, rBlk, cBlk string) {
+	t.Helper()
+	p, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-blk"))
+	b := workBoard{t, s, p.ID}
+	rBlk = b.create()
+	cb := b.start(rBlk, "coordinator")
+	b.act(rBlk, "coordinator", "", "start", RequestInput{})
+	cBlk = b.act(rBlk, "coordinator", "", "add-card", RequestInput{Title: "blocked sibling"})
+	if err := b.FinishACPWithObservation(t.Context(), cb, "wire error", ACPTurnFinish{FailureKind: "wire_error"}); err != nil {
+		t.Fatal(err)
+	}
+	mUnblk := b.act(rBlk, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "unblock"})
+	cb2 := b.start(rBlk, "coordinator")
+	b.act(rBlk, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "resumed"})
+	b.end(cb2)
+	stampRequest(t, s, rBlk, 0, secPtr(5), nil)
+	stampCard(t, s, cBlk, 12)
+	stampTurnTimes(t, s, cb.Claim, 1, secPtr(2), secPtr(20), nil, secPtr(30))
+	stampMessage(t, s, mUnblk, 30)
+	stampTurnTimes(t, s, cb2.Claim, 32, secPtr(33), secPtr(34), nil, nil)
+	return p.ID, rBlk, cBlk
+}
+
+func setupQueuedDecisionCase(t *testing.T, s *Store) (projID, rDec string) {
+	t.Helper()
+	p, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-dec"))
+	b := workBoard{t, s, p.ID}
+	rDec = b.create()
+	cd := b.start(rDec, "coordinator")
+	b.act(rDec, "coordinator", "", "start", RequestInput{})
+	cDec := b.act(rDec, "coordinator", "", "add-card", RequestInput{Title: "dec wait"})
+	dec := b.act(rDec, "coordinator", "", "ask", RequestInput{Question: "q", Scope: "s", Options: []string{"a", "b"}, Recommendation: "a"})
+	b.end(cd)
+	devDec := b.start(rDec, cDec)
+	b.act(rDec, cDec, cDec, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(rDec, cDec, cDec, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("d", 40)})
+	b.end(devDec)
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: rDec, Actor: "owner", DecisionID: dec, Action: "answer"}, uuid.NewV4().String(), RequestInput{Choice: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	stampRequest(t, s, rDec, 0, secPtr(5), nil)
+	stampTurnTimes(t, s, cd.Claim, 1, secPtr(2), secPtr(15), nil, nil)
+	stampCard(t, s, cDec, 10)
+	stampTurnTimes(t, s, devDec.Claim, 16, secPtr(17), secPtr(20), nil, nil)
+	stampTransitions(t, s, cDec, 18, 20)
+	stampDecision(t, s, dec, 12, secPtr(35))
+	return p.ID, rDec
+}
+
+func setupQueuedLegacyNilCase(t *testing.T, s *Store) (projID, rLeg, cLeg string) {
+	t.Helper()
+	p, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-leg"))
+	b := workBoard{t, s, p.ID}
+	rLeg = b.create()
+	cl := b.start(rLeg, "coordinator")
+	b.act(rLeg, "coordinator", "", "start", RequestInput{})
+	cLeg = b.act(rLeg, "coordinator", "", "add-card", RequestInput{Title: "legacy nil created"})
+	b.end(cl)
+	stampRequest(t, s, rLeg, 0, secPtr(5), nil)
+	stampTurnTimes(t, s, cl.Claim, 1, secPtr(2), secPtr(10), nil, nil)
+	if _, err := s.db.ExecContext(t.Context(), `UPDATE request_cards SET created_at=NULL WHERE id=?`, cLeg); err != nil {
+		t.Fatal(err)
+	}
+	return p.ID, rLeg, cLeg
+}
+
+func queuedByParticipant(t *testing.T, s *Store, projID string, asOfSec int64) map[string]LiveQueuedItem {
+	t.Helper()
+	rep, err := s.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: projID, Period: MetricsPeriod{AsOf: tsAt(asOfSec)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]LiveQueuedItem, len(rep.Live.Queued))
+	for _, item := range rep.Live.Queued {
+		out[item.RequestID+":"+item.Participant] = item
+	}
+	return out
+}
+
+func TestMetricsQueuedSinceContinuousEligibilityAndSuppressors(t *testing.T) {
+	s := openTest(t)
+	pDir, rDir, cWork := setupQueuedDirectedCase(t, s)
+	pBlk, rBlk, cBlk := setupQueuedBlockedCase(t, s)
+	pDec, rDec := setupQueuedDecisionCase(t, s)
+	pLeg, rLeg, cLeg := setupQueuedLegacyNilCase(t, s)
+
+	dirQueued := queuedByParticipant(t, s, pDir, 40)
+	assertQueuedAt(t, "cWork", dirQueued[rDir+":"+cWork], 10)
+	assertQueuedAt(t, "coordDir", dirQueued[rDir+":coordinator"], 25)
+
+	blkQueued := queuedByParticipant(t, s, pBlk, 40)
+	assertQueuedAt(t, "cBlk", blkQueued[rBlk+":"+cBlk], 30)
+
+	decQueued := queuedByParticipant(t, s, pDec, 40)
+	assertQueuedAt(t, "coordDec", decQueued[rDec+":coordinator"], 35)
+
+	legQueued := queuedByParticipant(t, s, pLeg, 40)
+	if item, ok := legQueued[rLeg+":"+cLeg]; !ok || item.QueuedSince != nil || item.ElapsedMS != nil {
+		t.Fatalf("expected nil queued_since for legacy card without created_at, got %+v (ok=%v)", item, ok)
+	}
+}
+
+func assertQueuedAt(t *testing.T, label string, item LiveQueuedItem, wantSinceSec int64) {
+	t.Helper()
+	wantStr := tsStr(wantSinceSec)
+	wantEl := (40 - wantSinceSec) * 1000
+	if item.QueuedSince == nil || *item.QueuedSince != wantStr {
+		t.Fatalf("%s: want queued_since=%s, got %+v", label, wantStr, item)
+	}
+	assertIntPtr(t, label+".ElapsedMS", item.ElapsedMS, wantEl, true)
+}
+
+func seedUsageOverflowFixture(t *testing.T, b workBoard) {
+	t.Helper()
+	r := b.create()
+	t1 := runUsageTurn(b, r, "s1", "", false, ACPTurnFinish{
+		Adapter: strPtr("codex"), StopReason: strPtr("end_turn"), PromptFinished: true,
+		ExplicitTurnCost: true,
+		Usage: ACPTurnUsage{
+			InputTokens:  intPtr(math.MaxInt64 - 5),
+			OutputTokens: intPtr(100),
+			Cost:         &ACPTurnCost{Amount: 1e300, Currency: "USD"},
+		},
+	})
+	t2 := runUsageTurn(b, r, "s2", "", false, ACPTurnFinish{
+		Adapter: strPtr("codex"), StopReason: strPtr("end_turn"), PromptFinished: true,
+		ExplicitTurnCost: true,
+		Usage: ACPTurnUsage{
+			InputTokens:  intPtr(5),
+			OutputTokens: intPtr(math.MaxInt64),
+			Cost:         &ACPTurnCost{Amount: 5e299, Currency: "USD"},
+		},
+	})
+	t3 := runUsageTurn(b, r, "s3", "", false, ACPTurnFinish{
+		Adapter: strPtr("agy"), StopReason: strPtr("end_turn"), PromptFinished: true,
+		ExplicitTurnCost: true,
+		Usage: ACPTurnUsage{
+			InputTokens: intPtr(1),
+			Cost:        &ACPTurnCost{Amount: 1e308, Currency: "USD"},
+		},
+	})
+	t4 := runUsageTurn(b, r, "s4", "", false, ACPTurnFinish{
+		Adapter: strPtr("agy"), StopReason: strPtr("end_turn"), PromptFinished: true,
+		ExplicitTurnCost: true,
+		Usage: ACPTurnUsage{
+			Cost: &ACPTurnCost{Amount: 1e308, Currency: "USD"},
+		},
+	})
+	t5 := runUsageTurn(b, r, "s5", "", false, ACPTurnFinish{
+		Adapter: strPtr("pi"), StopReason: strPtr("end_turn"), PromptFinished: true,
+		ExplicitTurnCost: true,
+		Usage: ACPTurnUsage{
+			Cost: &ACPTurnCost{Amount: 0.25, Currency: "EUR"},
+		},
+	})
+	for _, claim := range []string{t1.ClaimID, t2.ClaimID} {
+		if _, err := b.db.ExecContext(t.Context(), `UPDATE acp_turns SET configured_model='gpt-6.2-astra' WHERE claim_id=?`, claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, claim := range []string{t3.ClaimID, t4.ClaimID} {
+		if _, err := b.db.ExecContext(t.Context(), `UPDATE acp_turns SET configured_model='gemini-pro-orchestrator-neon' WHERE claim_id=?`, claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE acp_turns SET configured_model='provider/model-1' WHERE claim_id=?`, t5.ClaimID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertProjectOverflowCosts(t *testing.T, cost UsageCostSummary) {
+	t.Helper()
+	if len(cost.ByCurrency) != 2 {
+		t.Fatalf("expected EUR and USD entries, got %+v", cost.ByCurrency)
+	}
+	eur := cost.ByCurrency[0]
+	usd := cost.ByCurrency[1]
+	if eur.Currency != "EUR" || eur.Overflow || eur.Total == nil || *eur.Total != 0.25 || eur.ReportedTurns != 1 {
+		t.Fatalf("EUR should remain representable: %+v", eur)
+	}
+	if usd.Currency != "USD" || !usd.Overflow || usd.Total != nil || usd.ReportedTurns != 4 {
+		t.Fatalf("USD should signal overflow with nil Total: %+v", usd)
+	}
+}
+
+func assertProjectOverflowReport(t *testing.T, rep ProjectMetricsReport) {
+	t.Helper()
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatalf("overflow report failed json.Marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"overflow":true`) {
+		t.Fatalf("expected overflow flag in JSON: %s", raw)
+	}
+	if !rep.Usage.InputTokens.Overflow || rep.Usage.InputTokens.Total != nil ||
+		rep.Usage.InputTokens.ReportedTurns != 3 || rep.Usage.InputTokens.MissingTurns != 2 || rep.Usage.InputTokens.TotalTurns != 5 {
+		t.Fatalf("unexpected project input token overflow: %+v", rep.Usage.InputTokens)
+	}
+	if !rep.Usage.OutputTokens.Overflow || rep.Usage.OutputTokens.Total != nil || rep.Usage.OutputTokens.ReportedTurns != 2 {
+		t.Fatalf("unexpected project output token overflow: %+v", rep.Usage.OutputTokens)
+	}
+	assertProjectOverflowCosts(t, rep.Usage.Cost)
+}
+
+func assertCodexOverflowBoundary(t *testing.T, b workBoard) {
+	t.Helper()
+	codex, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{ProjectID: b.project, Adapter: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if codex.Totals.Usage.InputTokens.Overflow || codex.Totals.Usage.InputTokens.Total == nil || *codex.Totals.Usage.InputTokens.Total != math.MaxInt64 {
+		t.Fatalf("exact MaxInt64 sum should stay representable: %+v", codex.Totals.Usage.InputTokens)
+	}
+	if !codex.Totals.Usage.OutputTokens.Overflow || codex.Totals.Usage.OutputTokens.Total != nil {
+		t.Fatalf("codex output tokens should overflow: %+v", codex.Totals.Usage.OutputTokens)
+	}
+	if len(codex.Groups) != 1 || len(codex.Groups[0].Usage.Cost.ByCurrency) != 1 {
+		t.Fatalf("unexpected codex group cost: %+v", codex.Groups)
+	}
+	codexUSD := codex.Groups[0].Usage.Cost.ByCurrency[0]
+	if codexUSD.Overflow || codexUSD.Total == nil || math.Abs(*codexUSD.Total-1.5e300) > 1e290 {
+		t.Fatalf("representable 1.5e300 USD lost: %+v", codexUSD)
+	}
+}
+
+func TestMetricsUsageOverflowAndRepresentableExtremes(t *testing.T) {
+	b := board(t)
+	seedUsageOverflowFixture(t, b)
+
+	rep, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: b.project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertProjectOverflowReport(t, rep)
+	assertCodexOverflowBoundary(t, b)
 }
