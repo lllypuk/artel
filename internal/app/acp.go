@@ -23,6 +23,10 @@ type ACPWorkers struct {
 	Database             *store.Store
 	Paths                local.Paths
 	OwnerToken, Endpoint string
+	// CleanupLock optionally supplies an already-acquired ACP cleanup lock
+	// after startup reconciliation; Run acquires, recovers, and closes its own
+	// lock only when CleanupLock is nil.
+	CleanupLock *os.File
 }
 
 func (w *ACPWorkers) Run(ctx context.Context) error {
@@ -30,18 +34,23 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	lock, err := acp.AcquireCleanupLock(ctx, w.Paths.DataDir)
-	if err != nil {
-		return err
+	lock := w.CleanupLock
+	if lock == nil {
+		lock, err = acp.AcquireCleanupLock(ctx, w.Paths.DataDir)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = lock.Close() }()
 	}
-	defer func() { _ = lock.Close() }()
 	grants := w.grantDirectory(instance)
 	if err = prepareGrantDirectory(grants); err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(grants) }()
-	if err = w.Database.RecoverACP(ctx); err != nil {
-		return err
+	if w.CleanupLock == nil {
+		if err = w.Database.RecoverACP(ctx); err != nil {
+			return err
+		}
 	}
 	workers, cancel := context.WithCancel(ctx)
 	defer cancel()

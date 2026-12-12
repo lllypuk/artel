@@ -155,6 +155,17 @@ func parseNullRFC3339(v sql.NullString) (*time.Time, error) {
 	return &t, nil
 }
 
+func parseOptionalRFC3339(v *string) (*time.Time, error) {
+	if v == nil || *v == "" {
+		return nil, nil
+	}
+	t, err := parseRequiredRFC3339(*v)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
 func loadProjectUnarchivedTimes(ctx context.Context, tx *sql.Tx, projectID string) (map[string]*time.Time, error) {
 	var rows *sql.Rows
 	var err error
@@ -520,25 +531,7 @@ func loadAssignmentsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 
 func scanLoadedTurn(row rowScanner) (loadedTurn, error) {
 	var rowID int64
-	var raw ACPTurn
-	var cardID, promptStarted, endedAt, reconciledAt sql.NullString
-	var durMS, setupMS, promptMS sql.NullInt64
-	var outcome, failureKind, stopReason, unblockedAt sql.NullString
-	var blocked int
-	var sessionReused sql.NullInt64
-	var adapter, adapterVersion, profileKey, cfgModel, cfgLevelID, cfgLevelVal sql.NullString
-	var calls, inTok, outTok, readTok, writeTok, thoughtTok, totalTok sql.NullInt64
-	var costAmt sql.NullFloat64
-	var costCurr sql.NullString
-
-	err := row.Scan(
-		&rowID,
-		&raw.ClaimID, &raw.ProjectID, &raw.RequestID, &raw.Participant, &raw.Role, &cardID, &raw.Status, &raw.Phase,
-		&raw.ClaimedAt, &promptStarted, &endedAt, &reconciledAt, &durMS, &setupMS, &promptMS,
-		&outcome, &failureKind, &stopReason, &raw.HandedOff, &blocked, &unblockedAt, &sessionReused,
-		&adapter, &adapterVersion, &profileKey, &cfgModel, &cfgLevelID, &cfgLevelVal,
-		&calls, &inTok, &outTok, &readTok, &writeTok, &thoughtTok, &totalTok, &costAmt, &costCurr,
-	)
+	raw, err := scanACPTurnCore(row, []any{&rowID}, nil)
 	if err != nil {
 		return loadedTurn{}, err
 	}
@@ -546,68 +539,56 @@ func scanLoadedTurn(row rowScanner) (loadedTurn, error) {
 	if err != nil {
 		return loadedTurn{}, err
 	}
-	promptStartedAt, err := parseNullRFC3339(promptStarted)
+	promptStartedAt, err := parseOptionalRFC3339(raw.PromptStartedAt)
 	if err != nil {
 		return loadedTurn{}, err
 	}
-	endedTime, err := parseNullRFC3339(endedAt)
+	endedTime, err := parseOptionalRFC3339(raw.EndedAt)
 	if err != nil {
 		return loadedTurn{}, err
 	}
-	reconciledTime, err := parseNullRFC3339(reconciledAt)
+	reconciledTime, err := parseOptionalRFC3339(raw.ReconciledAt)
 	if err != nil {
 		return loadedTurn{}, err
 	}
-	unblockedTime, err := parseNullRFC3339(unblockedAt)
+	unblockedTime, err := parseOptionalRFC3339(raw.UnblockedAt)
 	if err != nil {
 		return loadedTurn{}, err
 	}
-	t := loadedTurn{
+	return loadedTurn{
 		RowID:                rowID,
 		ClaimID:              raw.ClaimID,
 		ProjectID:            raw.ProjectID,
 		RequestID:            raw.RequestID,
 		Participant:          raw.Participant,
 		Role:                 raw.Role,
-		CardID:               nullStrToPtr(cardID),
+		CardID:               raw.CardID,
 		Status:               raw.Status,
 		Phase:                raw.Phase,
 		ClaimedAt:            claimedAt,
 		PromptStartedAt:      promptStartedAt,
 		EndedAt:              endedTime,
 		ReconciledAt:         reconciledTime,
-		Outcome:              nullStrToPtr(outcome),
-		FailureKind:          nullStrToPtr(failureKind),
-		StopReason:           nullStrToPtr(stopReason),
+		Outcome:              raw.Outcome,
+		FailureKind:          raw.FailureKind,
+		StopReason:           raw.StopReason,
 		HandedOff:            raw.HandedOff,
-		Blocked:              blocked != 0,
+		Blocked:              raw.Blocked,
 		UnblockedAt:          unblockedTime,
-		Adapter:              nullStrToPtr(adapter),
-		AdapterVersion:       nullStrToPtr(adapterVersion),
-		ProfileKey:           nullStrToPtr(profileKey),
-		ConfiguredModel:      nullStrToPtr(cfgModel),
-		ConfiguredLevelID:    nullStrToPtr(cfgLevelID),
-		ConfiguredLevelValue: nullStrToPtr(cfgLevelVal),
-		Usage: ACPTurnUsage{
-			ModelCalls:        nullIntToPtr(calls),
-			InputTokens:       nullIntToPtr(inTok),
-			OutputTokens:      nullIntToPtr(outTok),
-			CachedReadTokens:  nullIntToPtr(readTok),
-			CachedWriteTokens: nullIntToPtr(writeTok),
-			ThoughtTokens:     nullIntToPtr(thoughtTok),
-			TotalTokens:       nullIntToPtr(totalTok),
-		},
-	}
-	if costAmt.Valid && costCurr.Valid {
-		t.Usage.Cost = &ACPTurnCost{Amount: costAmt.Float64, Currency: costCurr.String}
-	}
-	return t, nil
+		Adapter:              raw.Adapter,
+		AdapterVersion:       raw.AdapterVersion,
+		ProfileKey:           raw.ProfileKey,
+		ConfiguredModel:      raw.ConfiguredModel,
+		ConfiguredLevelID:    raw.ConfiguredLevelID,
+		ConfiguredLevelValue: raw.ConfiguredLevelValue,
+		Usage:                raw.Usage,
+	}, nil
 }
 
 func loadTurnsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) ([]loadedTurn, error) {
 	var rows *sql.Rows
 	var err error
-	base := "SELECT rowid," + acpTurnColumns + " FROM acp_turns"
+	base := "SELECT rowid," + acpTurnCoreColumns + " FROM acp_turns"
 	switch {
 	case requestID != "":
 		rows, err = tx.QueryContext(ctx, base+" WHERE request_id=? ORDER BY claimed_at, rowid", requestID)

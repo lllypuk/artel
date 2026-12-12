@@ -189,6 +189,9 @@ func (s *Store) ClaimACP(ctx context.Context, project string) (*ACPAssignment, e
 
 // ClaimACPWithProfile claims the next ready assignment and persists an open
 // turn observation row with optional privacy-safe profile metadata.
+// If profileFn is non-nil, it runs inside the claim write transaction while
+// holding the store's sole SQLite connection; callers must resolve metadata
+// without calling methods on the same Store.
 func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profileFn func(participant, workspace string) ACPTurnProfile) (*ACPAssignment, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -260,7 +263,7 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 		if _, err = tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='' WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim); err != nil {
 			return err
 		}
-		if err = markACPTurnReleased(ctx, tx, a, now, nowStr); err != nil {
+		if err = markACPTurnReleased(ctx, tx, a, profileKey, meta, now, nowStr); err != nil {
 			return err
 		}
 		if err = tx.Commit(); err != nil {

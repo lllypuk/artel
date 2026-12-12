@@ -193,18 +193,101 @@ func TestACPTurnsOpenLifecycleReopenAndReleased(t *testing.T) {
 	if _, err := s.db.ExecContext(t.Context(), `UPDATE request_cards SET record=json_set(record,'$.state','done') WHERE id=?`, cardID); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.StartACPPromptWithMeta(t.Context(), a2, "sess-2", "k1", ACPTurnStart{}); err != ErrACPNoLongerReady {
+	if err = s.StartACPPromptWithMeta(t.Context(), a2, "sess-2", "k-fallback", ACPTurnStart{
+		Adapter: strPtr("agy"), AdapterVersion: strPtr("1.5.28"), SessionReused: boolPtr(true),
+	}); err != ErrACPNoLongerReady {
 		t.Fatalf("expected ErrACPNoLongerReady, got %v", err)
 	}
 	released, err := s.ACPTurn(t.Context(), a2.Claim)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if released.Status != "closed" || released.Blocked {
-		t.Fatalf("unexpected released turn status: %+v", released)
+	assertReleasedSetupTurn(t, released, "k-fallback", "agy", "1.5.28", true)
+
+	assertArchivedProjectSetupRelease(t, b)
+}
+
+func assertReleasedSetupTurn(t *testing.T, turn ACPTurn, wantProfile, wantAdapter, wantVer string, wantReused bool) {
+	t.Helper()
+	if turn.Status != "closed" || turn.Phase != "setup" || turn.PromptStartedAt != nil ||
+		turn.PromptMS != nil || turn.SetupMS == nil || turn.DurationMS == nil || turn.Blocked {
+		t.Fatalf("unexpected released setup turn: %+v", turn)
 	}
-	assertTurnStr(t, "released.Outcome", released.Outcome, "released", true)
-	assertTurnStr(t, "released.FailureKind", released.FailureKind, "no_longer_ready", true)
+	assertTurnStr(t, "released.Outcome", turn.Outcome, "released", true)
+	assertTurnStr(t, "released.FailureKind", turn.FailureKind, "no_longer_ready", true)
+	assertTurnStr(t, "released.Adapter", turn.Adapter, wantAdapter, true)
+	assertTurnStr(t, "released.AdapterVersion", turn.AdapterVersion, wantVer, true)
+	assertTurnStr(t, "released.ProfileKey", turn.ProfileKey, wantProfile, true)
+	if turn.SessionReused == nil || *turn.SessionReused != wantReused {
+		t.Fatalf("expected released.SessionReused=%v, got %v", wantReused, turn.SessionReused)
+	}
+}
+
+func assertArchivedProjectSetupRelease(t *testing.T, b workBoard) {
+	t.Helper()
+	rArch := b.create()
+	claim, err := b.ClaimACPWithProfile(t.Context(), b.project, func(string, string) ACPTurnProfile {
+		return ACPTurnProfile{
+			Key:        "claim-prof-key",
+			Model:      strPtr("gpt-6.2-astra"),
+			LevelID:    strPtr("reasoning_effort"),
+			LevelValue: strPtr("high"),
+		}
+	})
+	if err != nil || claim == nil || claim.RequestID != rArch {
+		t.Fatalf("want archived-release claim on %s, got %+v %v", rArch, claim, err)
+	}
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE projects SET archived=1 WHERE id=?`, b.project); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.StartACPPromptWithMeta(t.Context(), claim, "sess-arch", "fallback-ignored", ACPTurnStart{
+		Adapter:        strPtr("codex"),
+		AdapterVersion: strPtr("2.13.0"),
+		SessionReused:  boolPtr(false),
+	}); err != ErrACPNoLongerReady {
+		t.Fatalf("expected ErrACPNoLongerReady, got %v", err)
+	}
+	turn, err := b.ACPTurn(t.Context(), claim.Claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertReleasedSetupTurn(t, turn, "claim-prof-key", "codex", "2.13.0", false)
+	assertTurnStr(t, "arch.Model", turn.ConfiguredModel, "gpt-6.2-astra", true)
+	assertTurnStr(t, "arch.LevelID", turn.ConfiguredLevelID, "reasoning_effort", true)
+	assertTurnStr(t, "arch.LevelValue", turn.ConfiguredLevelValue, "high", true)
+	assertArchivedReleaseAgentMetrics(t, b, rArch)
+}
+
+func assertArchivedReleaseAgentMetrics(t *testing.T, b workBoard, rArch string) {
+	t.Helper()
+	codexRep, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{
+		RequestID:  rArch,
+		Adapter:    "codex",
+		ProfileKey: "claim-prof-key",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(codexRep.Groups) != 1 || codexRep.Totals.Reliability.TotalTurns != 1 || codexRep.Totals.Reliability.ReleasedTurns != 1 ||
+		codexRep.Totals.Reliability.ByFailureKind["no_longer_ready"] != 1 ||
+		codexRep.Totals.Effort.SetupKnownTurns != 1 || codexRep.Totals.Effort.PromptKnownTurns != 0 || codexRep.Totals.Effort.PromptUnknownTurns != 0 {
+		t.Fatalf("unexpected codex agent metrics for released setup turn: %+v", codexRep)
+	}
+	g := codexRep.Groups[0].Key
+	assertTurnStr(t, "group.Adapter", g.Adapter, "codex", true)
+	assertTurnStr(t, "group.ProfileKey", g.ProfileKey, "claim-prof-key", true)
+	assertTurnStr(t, "group.Model", g.ConfiguredModel, "gpt-6.2-astra", true)
+
+	unkRep, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{
+		RequestID: rArch,
+		Adapter:   "unknown",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unkRep.Groups) != 0 || unkRep.Totals.Reliability.TotalTurns != 0 {
+		t.Fatalf("expected zero unknown-adapter turns after setup release, got %+v", unkRep)
+	}
 }
 
 func runUsageTurn(b workBoard, r, session, setupReason string, reused bool, obs ACPTurnFinish) ACPTurn {

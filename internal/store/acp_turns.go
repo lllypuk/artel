@@ -213,7 +213,7 @@ WHERE claim_id=? AND status='open'`,
 	return err
 }
 
-func markACPTurnReleased(ctx context.Context, tx *sql.Tx, a *ACPAssignment, now time.Time, nowStr string) error {
+func markACPTurnReleased(ctx context.Context, tx *sql.Tx, a *ACPAssignment, profileKey string, meta ACPTurnStart, now time.Time, nowStr string) error {
 	var claimedAt string
 	err := tx.QueryRowContext(ctx, "SELECT claimed_at FROM acp_turns WHERE claim_id=? AND status='open'", a.Claim).Scan(&claimedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -225,8 +225,15 @@ func markACPTurnReleased(ctx context.Context, tx *sql.Tx, a *ACPAssignment, now 
 	dur := elapsedMS(a.ClaimedAt, claimedAt, now)
 	_, err = tx.ExecContext(ctx, `UPDATE acp_turns SET
  status='closed', ended_at=?, reconciled_at=NULL, duration_ms=?, setup_ms=?, prompt_ms=NULL,
- outcome='released', failure_kind='no_longer_ready', blocked=0
-WHERE claim_id=? AND status='open'`, nowStr, nullableInt64Ptr(dur), nullableInt64Ptr(dur), a.Claim)
+ outcome='released', failure_kind='no_longer_ready', blocked=0,
+ adapter=coalesce(?, adapter),
+ adapter_version=coalesce(?, adapter_version),
+ session_reused=coalesce(?, session_reused),
+ profile_key=coalesce(profile_key, ?)
+WHERE claim_id=? AND status='open'`,
+		nowStr, nullableInt64Ptr(dur), nullableInt64Ptr(dur),
+		nullableStrPtr(meta.Adapter), nullableStrPtr(meta.AdapterVersion), nullableBoolPtr(meta.SessionReused),
+		nullable(profileKey), a.Claim)
 	return err
 }
 
@@ -434,12 +441,14 @@ WHERE claim_id=?`,
 	return err
 }
 
-const acpTurnColumns = `claim_id,project_id,request_id,participant,role,card_id,status,phase,
- claimed_at,prompt_started_at,ended_at,reconciled_at,duration_ms,setup_ms,prompt_ms,
- outcome,failure_kind,stop_reason,handed_off,blocked,unblocked_at,session_reused,
+const acpTurnCoreColumns = `claim_id,project_id,request_id,participant,role,card_id,status,phase,
+ claimed_at,prompt_started_at,ended_at,reconciled_at,
+ outcome,failure_kind,stop_reason,handed_off,blocked,unblocked_at,
  adapter,adapter_version,profile_key,configured_model,configured_level_id,configured_level_value,
  usage_model_calls,usage_input_tokens,usage_output_tokens,usage_cached_read_tokens,
  usage_cached_write_tokens,usage_thought_tokens,usage_total_tokens,usage_cost_amount,usage_cost_currency`
+
+const acpTurnColumns = acpTurnCoreColumns + `,duration_ms,setup_ms,prompt_ms,session_reused`
 
 func nullStrToPtr(v sql.NullString) *string {
 	if !v.Valid {
@@ -469,41 +478,39 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanACPTurn(row rowScanner) (ACPTurn, error) {
+func scanACPTurnCore(row rowScanner, prefix, suffix []any) (ACPTurn, error) {
 	var t ACPTurn
 	var cardID, promptStarted, endedAt, reconciledAt sql.NullString
-	var durMS, setupMS, promptMS sql.NullInt64
 	var outcome, failureKind, stopReason, unblockedAt sql.NullString
 	var blocked int
-	var sessionReused sql.NullInt64
 	var adapter, adapterVersion, profileKey, cfgModel, cfgLevelID, cfgLevelVal sql.NullString
 	var calls, inTok, outTok, readTok, writeTok, thoughtTok, totalTok sql.NullInt64
 	var costAmt sql.NullFloat64
 	var costCurr sql.NullString
 
-	err := row.Scan(
+	core := []any{
 		&t.ClaimID, &t.ProjectID, &t.RequestID, &t.Participant, &t.Role, &cardID, &t.Status, &t.Phase,
-		&t.ClaimedAt, &promptStarted, &endedAt, &reconciledAt, &durMS, &setupMS, &promptMS,
-		&outcome, &failureKind, &stopReason, &t.HandedOff, &blocked, &unblockedAt, &sessionReused,
+		&t.ClaimedAt, &promptStarted, &endedAt, &reconciledAt,
+		&outcome, &failureKind, &stopReason, &t.HandedOff, &blocked, &unblockedAt,
 		&adapter, &adapterVersion, &profileKey, &cfgModel, &cfgLevelID, &cfgLevelVal,
 		&calls, &inTok, &outTok, &readTok, &writeTok, &thoughtTok, &totalTok, &costAmt, &costCurr,
-	)
-	if err != nil {
+	}
+	dest := make([]any, 0, len(prefix)+len(core)+len(suffix))
+	dest = append(dest, prefix...)
+	dest = append(dest, core...)
+	dest = append(dest, suffix...)
+	if err := row.Scan(dest...); err != nil {
 		return ACPTurn{}, err
 	}
 	t.CardID = nullStrToPtr(cardID)
 	t.PromptStartedAt = nullStrToPtr(promptStarted)
 	t.EndedAt = nullStrToPtr(endedAt)
 	t.ReconciledAt = nullStrToPtr(reconciledAt)
-	t.DurationMS = nullIntToPtr(durMS)
-	t.SetupMS = nullIntToPtr(setupMS)
-	t.PromptMS = nullIntToPtr(promptMS)
 	t.Outcome = nullStrToPtr(outcome)
 	t.FailureKind = nullStrToPtr(failureKind)
 	t.StopReason = nullStrToPtr(stopReason)
 	t.Blocked = blocked != 0
 	t.UnblockedAt = nullStrToPtr(unblockedAt)
-	t.SessionReused = nullBoolToPtr(sessionReused)
 	t.Adapter = nullStrToPtr(adapter)
 	t.AdapterVersion = nullStrToPtr(adapterVersion)
 	t.ProfileKey = nullStrToPtr(profileKey)
@@ -522,6 +529,19 @@ func scanACPTurn(row rowScanner) (ACPTurn, error) {
 	if costAmt.Valid && costCurr.Valid {
 		t.Usage.Cost = &ACPTurnCost{Amount: costAmt.Float64, Currency: costCurr.String}
 	}
+	return t, nil
+}
+
+func scanACPTurn(row rowScanner) (ACPTurn, error) {
+	var durMS, setupMS, promptMS, sessionReused sql.NullInt64
+	t, err := scanACPTurnCore(row, nil, []any{&durMS, &setupMS, &promptMS, &sessionReused})
+	if err != nil {
+		return ACPTurn{}, err
+	}
+	t.DurationMS = nullIntToPtr(durMS)
+	t.SetupMS = nullIntToPtr(setupMS)
+	t.PromptMS = nullIntToPtr(promptMS)
+	t.SessionReused = nullBoolToPtr(sessionReused)
 	return t, nil
 }
 

@@ -4,19 +4,29 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
+	"golang.org/x/sys/unix"
 )
 
 func TestServeRefusesNonlocal(t *testing.T) {
@@ -185,4 +195,482 @@ func TestDaemonLifecycle(t *testing.T) {
 	if serve(t.Context(), args, &out, &diagnostic) != 1 || strings.Contains(diagnostic.String(), base) {
 		t.Fatal("bad credential accepted or private path printed")
 	}
+}
+
+type startedTestDaemon struct {
+	cmd        *exec.Cmd
+	cancel     context.CancelFunc
+	address    string
+	diagnostic *bytes.Buffer
+}
+
+func startTestDaemon(t *testing.T, binary string, args, env []string) startedTestDaemon {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	// #nosec G204 -- Executes test-built daemon with private paths and ephemeral port only.
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Env = env
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	var diagnostic bytes.Buffer
+	cmd.Stderr = &diagnostic
+	if err = cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		if cmd.ProcessState == nil {
+			_ = cmd.Wait()
+		}
+	})
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("daemon startup: %v (stderr: %q)", err, diagnostic.String())
+	}
+	return startedTestDaemon{
+		cmd:        cmd,
+		cancel:     cancel,
+		address:    strings.TrimSpace(strings.TrimPrefix(line, "arteld: listening ")),
+		diagnostic: &diagnostic,
+	}
+}
+
+func stopTestDaemon(t *testing.T, d startedTestDaemon, token, base string) {
+	t.Helper()
+	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.cmd.Wait(); err != nil {
+		t.Fatalf("daemon shutdown: %v (stderr: %q)", err, d.diagnostic.String())
+	}
+	d.cancel()
+	if strings.Contains(d.diagnostic.String(), token) || strings.Contains(d.diagnostic.String(), base) {
+		t.Fatalf("sensitive material in diagnostics: %q", d.diagnostic.String())
+	}
+}
+
+func fetchDaemonJSON[T any](t *testing.T, ctx context.Context, address, path, token string) T {
+	t.Helper()
+	if err := local.ListenAddress(address); err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+address+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	// #nosec G704 -- Test-owned ephemeral loopback listener; address validated above.
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET %s failed: status=%d err=%v body=%s", path, resp.StatusCode, readErr, body)
+	}
+	var out T
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("decode %s: %v (%s)", path, err, body)
+	}
+	return out
+}
+
+func waitForLineCount(t *testing.T, path string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		// #nosec G304 -- Test-owned temporary workspace path.
+		data, err := os.ReadFile(path)
+		if err == nil {
+			lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+			if strings.TrimSpace(string(data)) != "" && len(lines) == want {
+				return
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d lines in %s", want, path)
+}
+
+func assertLineCount(t *testing.T, path string, want int) {
+	t.Helper()
+	// #nosec G304 -- Test-owned temporary workspace path.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmed := strings.TrimSpace(string(data))
+	lines := strings.Split(trimmed, "\n")
+	if trimmed == "" || len(lines) != want {
+		t.Fatalf("expected %d lines in %s, got %q", want, path, string(data))
+	}
+}
+
+func tryACPLock(t *testing.T, data string) (acquired bool, closeFn func()) {
+	t.Helper()
+	// #nosec G304 -- Test-owned private data directory.
+	file, err := os.OpenFile(filepath.Join(data, "acp.lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G115 -- Valid open file descriptor.
+	err = unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		_ = file.Close()
+		return false, func() {}
+	}
+	if err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	return true, func() {
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertACPLockState(t *testing.T, data string, wantHeld bool) {
+	t.Helper()
+	acquired, release := tryACPLock(t, data)
+	release()
+	if wantHeld && acquired {
+		t.Fatal("expected acp.lock to be held")
+	}
+	if !wantHeld && !acquired {
+		t.Fatal("expected acp.lock to be released")
+	}
+}
+
+type restartTestEnv struct {
+	base        string
+	tmpDir      string
+	data        string
+	tokenPath   string
+	workspace   string
+	acpCfgPath  string
+	arteldBin   string
+	projectID   string
+	requestID   string
+	grantsDir   string
+	daemonEnv   []string
+	workerFree  []string
+	withWorkers []string
+}
+
+func setupRestartTestEnv(t *testing.T) restartTestEnv {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := filepath.Join(base, "tmp")
+	data := filepath.Join(base, "data")
+	tokenPath := filepath.Join(base, "private", "owner.token")
+	workspace := filepath.Join(base, "workspace")
+	coordHome := filepath.Join(base, "coord-home")
+	devHome := filepath.Join(base, "dev-home")
+	for _, dir := range []string{tmpDir, workspace, coordHome, devHome} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lock, err := local.Acquire(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	arteldBin := filepath.Join(base, "arteld")
+	artelctlBin := filepath.Join(base, "artelctl")
+	// #nosec G204 -- Builds only this repository's binaries into a test-owned path.
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", arteldBin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build arteld: %v %s", err, out)
+	}
+	// #nosec G204 -- Builds only this repository's CLI into a test-owned path.
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", artelctlBin, "../artelctl").CombinedOutput(); err != nil {
+		t.Fatalf("build artelctl: %v %s", err, out)
+	}
+
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := filepath.Abs(filepath.Join("..", "..", "internal", "acp", "testdata", "agent.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := store.Open(t.Context(), filepath.Join(data, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	projName := "Pilot"
+	projRes, err := app.New(db).Execute(t.Context(), uuid.NewV4().String(), "POST", "/projects", app.Command{
+		Action:   app.CreateProject,
+		Name:     &projName,
+		RootPath: &workspace,
+	})
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	reqRes, err := db.MutateRequest(t.Context(), store.RequestTarget{
+		Actor:  domain.RequestOwner,
+		Action: "create",
+	}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: proj.ID,
+		Goal:      "verify worker-free restart reconciliation",
+	})
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(reqRes.Body, &req); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	instanceID, err := db.RequestInstance(t.Context())
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 60,
+		Projects: map[string]acp.Project{
+			proj.ID: {
+				Coordinator: acp.Profile{
+					Command: []string{python, script, "hang"},
+					Home:    coordHome,
+					Model:   "gpt-6.2-astra",
+					Level:   &acp.Level{ID: "reasoning_effort", Value: "high"},
+				},
+				Developer: acp.Profile{
+					Command: []string{python, script, "hang"},
+					Home:    devHome,
+					Model:   "gemini-pro-orchestrator-neon",
+				},
+			},
+		},
+	}
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acpCfgPath := filepath.Join(base, "private", "acp.json")
+	if err := local.WritePrivateFile(acpCfgPath, cfgBytes, false); err != nil {
+		t.Fatal(err)
+	}
+
+	grantKey := sha256.Sum256([]byte(data + "\x00" + instanceID))
+	grantsDir := filepath.Join(tmpDir, fmt.Sprintf("artel-acp-%x", grantKey[:16]))
+	workerFree := []string{"--listen", "127.0.0.1:0", "--data-dir", data, "--token-file", tokenPath}
+	withWorkers := append(append([]string{}, workerFree...), "--acp-config", acpCfgPath)
+	return restartTestEnv{
+		base:        base,
+		tmpDir:      tmpDir,
+		data:        data,
+		tokenPath:   tokenPath,
+		workspace:   workspace,
+		acpCfgPath:  acpCfgPath,
+		arteldBin:   arteldBin,
+		projectID:   proj.ID,
+		requestID:   req.ID,
+		grantsDir:   grantsDir,
+		daemonEnv:   []string{"HOME=" + base, "TMPDIR=" + tmpDir},
+		workerFree:  workerFree,
+		withWorkers: withWorkers,
+	}
+}
+
+func assertReconciledBlocker(t *testing.T, live store.LiveMetrics, wantRunning, wantBlocked int) {
+	t.Helper()
+	if live.Counts.RunningAssignments != wantRunning || len(live.Running) != wantRunning {
+		t.Fatalf("unexpected running state: %+v", live)
+	}
+	if live.Counts.BlockedAssignments != wantBlocked || len(live.Blocked) != wantBlocked {
+		t.Fatalf("unexpected blocked state: %+v", live)
+	}
+	if wantBlocked == 1 {
+		b := live.Blocked[0].Blocker
+		if b.Kind != "daemon_restart" || b.Outcome == nil || *b.Outcome != "interrupted" ||
+			b.FailureKind == nil || *b.FailureKind != "daemon_restart" ||
+			b.TurnPhase == nil || *b.TurnPhase != "running" {
+			t.Fatalf("unexpected restart blocker: %+v", b)
+		}
+	}
+}
+
+func assertReconciledReport(t *testing.T, rep store.RequestMetricsReport, wantRunning, wantBlocked int) {
+	t.Helper()
+	assertReconciledBlocker(t, rep.Live, wantRunning, wantBlocked)
+	e := rep.Effort.Total
+	if e.OpenTurns != 0 || e.UnknownDurationTurns != 1 || e.KnownDurationTurns != 0 ||
+		e.TotalMS != nil || e.WallClockActiveMS != nil || e.PromptMS != nil ||
+		e.PromptUnknownTurns != 1 || e.SetupMS == nil {
+		t.Fatalf("unexpected reconciled effort: %+v", e)
+	}
+	if rep.Reliability.DaemonRestartInterruptions != 1 || rep.Reliability.BlockedTurns != 1 || rep.Reliability.OpenTurns != 0 {
+		t.Fatalf("unexpected reliability after restart: %+v", rep.Reliability)
+	}
+}
+
+func verifyCleanupFenceBlocksWorkerFreeStart(t *testing.T, env restartTestEnv) {
+	t.Helper()
+	cleanupLock, err := acp.AcquireCleanupLock(t.Context(), env.data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G304 -- Test-owned temporary workspace path.
+	pidRaw, err := os.ReadFile(filepath.Join(env.workspace, "fixture-adapter-pid"))
+	if err != nil {
+		_ = cleanupLock.Close()
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || pid <= 0 {
+		_ = cleanupLock.Close()
+		t.Fatalf("invalid adapter pid %q: %v", string(pidRaw), err)
+	}
+	if _, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid))); !errors.Is(err, os.ErrNotExist) {
+		_ = cleanupLock.Close()
+		t.Fatalf("adapter pid %d still exists after cleanup lock acquired: %v", pid, err)
+	}
+
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	var outB, diagB bytes.Buffer
+	codeB := serve(shortCtx, env.workerFree, &outB, &diagB)
+	cancelShort()
+	if codeB != 1 || outB.Len() != 0 || diagB.String() != "arteld: ACP process cleanup still pending\n" || strings.Contains(diagB.String(), env.base) {
+		_ = cleanupLock.Close()
+		t.Fatalf("expected cleanup fence failure, got code=%d out=%q diag=%q", codeB, outB.String(), diagB.String())
+	}
+	dbB, err := store.Open(t.Context(), filepath.Join(env.data, "artel.sqlite"))
+	if err != nil {
+		_ = cleanupLock.Close()
+		t.Fatal(err)
+	}
+	turnsB, err := dbB.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: env.requestID})
+	closeErrB := dbB.Close()
+	if err != nil || closeErrB != nil || len(turnsB) != 1 || turnsB[0].Status != "open" || turnsB[0].Phase != "running" {
+		_ = cleanupLock.Close()
+		t.Fatalf("turn should remain open while cleanup lock is held: %+v err=%v close=%v", turnsB, err, closeErrB)
+	}
+	if err := os.RemoveAll(env.grantsDir); err != nil {
+		_ = cleanupLock.Close()
+		t.Fatal(err)
+	}
+	if err := cleanupLock.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func verifyWorkerFreeRestartAndStats(t *testing.T, env restartTestEnv, token, turnsFile string) {
+	t.Helper()
+	d2 := startTestDaemon(t, env.arteldBin, env.workerFree, env.daemonEnv)
+	reqRep2 := fetchDaemonJSON[store.RequestMetricsReport](t, t.Context(), d2.address, "/v1/stats/requests/"+env.requestID, token)
+	assertReconciledReport(t, reqRep2, 0, 1)
+	projRep2 := fetchDaemonJSON[store.ProjectMetricsReport](t, t.Context(), d2.address, "/v1/stats/projects/"+env.projectID, token)
+	if projRep2.Live.Counts.RunningAssignments != 0 || projRep2.Live.Counts.BlockedAssignments != 1 ||
+		projRep2.Effort.Total.TotalMS != nil || projRep2.Effort.Total.UnknownDurationTurns != 1 ||
+		projRep2.Reliability.DaemonRestartInterruptions != 1 {
+		t.Fatalf("unexpected project metrics after worker-free restart: live=%+v effort=%+v rel=%+v", projRep2.Live, projRep2.Effort.Total, projRep2.Reliability)
+	}
+	assertACPLockState(t, env.data, false)
+	if _, err := os.Stat(env.grantsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worker-free startup touched grant directory %s: %v", env.grantsDir, err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	reqRep2Later := fetchDaemonJSON[store.RequestMetricsReport](t, t.Context(), d2.address, "/v1/stats/requests/"+env.requestID, token)
+	if reqRep2Later.Effort.Total.TotalMS != nil || reqRep2Later.Effort.Total.WallClockActiveMS != nil ||
+		reqRep2Later.Effort.Total.PromptMS != nil || *reqRep2Later.Effort.Total.SetupMS != *reqRep2.Effort.Total.SetupMS {
+		t.Fatalf("effort drifted across downtime on worker-free daemon: before=%+v after=%+v", reqRep2.Effort.Total, reqRep2Later.Effort.Total)
+	}
+	assertLineCount(t, turnsFile, 1)
+	stopTestDaemon(t, d2, token, env.base)
+}
+
+func verifyWorkersPreventReexecution(t *testing.T, env restartTestEnv, token, turnsFile string) {
+	t.Helper()
+	d3 := startTestDaemon(t, env.arteldBin, env.withWorkers, env.daemonEnv)
+	assertACPLockState(t, env.data, true)
+	time.Sleep(600 * time.Millisecond)
+	assertLineCount(t, turnsFile, 1)
+	reqRep3 := fetchDaemonJSON[store.RequestMetricsReport](t, t.Context(), d3.address, "/v1/stats/requests/"+env.requestID, token)
+	assertReconciledReport(t, reqRep3, 0, 1)
+	stopTestDaemon(t, d3, token, env.base)
+	assertUnlocked(t, env.data)
+	assertACPLockState(t, env.data, false)
+}
+
+func verifyBindFailureReleasesLocks(t *testing.T, env restartTestEnv) {
+	t.Helper()
+	occupied, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = occupied.Close() }()
+	var outE, diagE bytes.Buffer
+	argsE := []string{"--listen", occupied.Addr().String(), "--data-dir", env.data, "--token-file", env.tokenPath, "--acp-config", env.acpCfgPath}
+	if codeE := serve(t.Context(), argsE, &outE, &diagE); codeE != 1 || outE.Len() != 0 || strings.Contains(diagE.String(), env.base) {
+		t.Fatalf("occupied bind with acp-config did not fail safely: code=%d out=%q diag=%q", codeE, outE.String(), diagE.String())
+	}
+	assertUnlocked(t, env.data)
+	assertACPLockState(t, env.data, false)
+}
+
+func TestWorkerFreeRestartReconcilesOpenACPTurn(t *testing.T) {
+	env := setupRestartTestEnv(t)
+	turnsFile := filepath.Join(env.workspace, "fixture-turns")
+
+	// Phase A: Run daemon with ACP workers and kill it while coordinator prompt is running.
+	d1 := startTestDaemon(t, env.arteldBin, env.withWorkers, env.daemonEnv)
+	token, err := local.ReadToken(env.tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForLineCount(t, turnsFile, 1)
+	liveRep := fetchDaemonJSON[store.RequestMetricsReport](t, t.Context(), d1.address, "/v1/stats/requests/"+env.requestID, token)
+	if liveRep.Live.Counts.RunningAssignments != 1 || len(liveRep.Live.Running) != 1 ||
+		liveRep.Live.Running[0].TurnPhase != "running" || liveRep.Effort.Total.OpenTurns != 1 {
+		t.Fatalf("expected running open turn before SIGKILL, got live=%+v effort=%+v", liveRep.Live, liveRep.Effort.Total)
+	}
+	if err := d1.cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if err := d1.cmd.Wait(); err == nil {
+		t.Fatal("expected SIGKILL wait error")
+	}
+	d1.cancel()
+
+	// Phase B: Hold acp.lock after supervisor reaps adapter; verify worker-free startup refuses to bypass cleanup lock.
+	verifyCleanupFenceBlocksWorkerFreeStart(t, env)
+
+	// Phase C: Restart WITHOUT --acp-config; startup reconciles before serving stats and does not hold acp.lock or touch grant dirs.
+	verifyWorkerFreeRestartAndStats(t, env, token, turnsFile)
+
+	// Phase D: Restart WITH --acp-config; acp.lock stays held while running, blocked assignment does not re-execute, and locks release on SIGTERM.
+	verifyWorkersPreventReexecution(t, env, token, turnsFile)
+
+	// Phase E: Listener bind failure with --acp-config still releases both daemon.lock and acp.lock.
+	verifyBindFailureReleasesLocks(t, env)
 }

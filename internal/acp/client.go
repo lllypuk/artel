@@ -78,6 +78,8 @@ func (c *rpc) call(method string, params object, result any) error {
 
 func (c *rpc) incoming(f frame) error {
 	if len(f.ID) == 0 {
+		// Retain only validated session cost from session/update notifications;
+		// dialogue and all other notification content are discarded.
 		if f.Method == "session/update" {
 			if cost := parseUsageUpdateCost(f.Params, c.sessionID); cost != nil {
 				switch c.method {
@@ -89,7 +91,7 @@ func (c *rpc) incoming(f frame) error {
 			}
 		}
 		return nil
-	} // Notifications, including dialogue, are never retained.
+	}
 	reply := object{"jsonrpc": "2.0", "id": f.ID}
 	if f.Method == "session/request_permission" {
 		reply["result"] = object{"outcome": object{"outcome": "cancelled"}}
