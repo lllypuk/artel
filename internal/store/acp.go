@@ -57,7 +57,7 @@ PRAGMA user_version=9;`); err != nil {
 // schedule runs in the same transaction as the authenticated action and receipt.
 // Duplicate deliveries therefore neither double-wake nor release another claim.
 func (t *requestTx) schedule(value any) error {
-	var recipient string
+	var recipient, messageID string
 	var handoff bool
 	var completed bool
 	switch v := value.(type) {
@@ -85,6 +85,7 @@ func (t *requestTx) schedule(value any) error {
 		completed = v.State == "review" || v.State == "done"
 	case domain.ChannelMessage:
 		recipient = v.Recipient
+		messageID = v.ID
 		handoff = true
 	case domain.RequestDecision:
 		if t.Action == "answer" {
@@ -93,7 +94,7 @@ func (t *requestTx) schedule(value any) error {
 		handoff = true
 	}
 	if recipient != "" && recipient != domain.RequestOwner {
-		if err := t.wakeRecipient(recipient); err != nil {
+		if err := t.wakeRecipient(recipient, messageID); err != nil {
 			return err
 		}
 	}
@@ -104,7 +105,7 @@ func (t *requestTx) schedule(value any) error {
 	return nil
 }
 
-func (t *requestTx) wakeRecipient(recipient string) error {
+func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 	var wasBlocked bool
 	if t.Actor == domain.RequestOwner && t.Action == "message" {
 		err := t.tx.QueryRowContext(t.ctx, "SELECT COALESCE((SELECT phase='blocked' FROM acp_assignments WHERE request_id=? AND participant=?),0)", t.RequestID, recipient).Scan(&wasBlocked)
@@ -122,6 +123,17 @@ func (t *requestTx) wakeRecipient(recipient string) error {
 	}
 	if !wasBlocked {
 		return nil
+	}
+	if messageID != "" {
+		hasReleasedCol, err := hasColumn(t.ctx, t.tx, "request_channel", "released_block")
+		if err != nil {
+			return err
+		}
+		if hasReleasedCol {
+			if _, err := t.tx.ExecContext(t.ctx, "UPDATE request_channel SET released_block=1 WHERE id=?", messageID); err != nil {
+				return err
+			}
+		}
 	}
 	hasTurns, err := hasTable(t.ctx, t.tx, "acp_turns")
 	if err != nil || !hasTurns {

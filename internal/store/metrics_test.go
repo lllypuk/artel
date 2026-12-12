@@ -1,0 +1,993 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"math"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+func tsAt(sec int64) time.Time {
+	return time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC).Add(time.Duration(sec) * time.Second)
+}
+
+func tsPtr(sec int64) *time.Time {
+	t := tsAt(sec)
+	return &t
+}
+
+func secPtr(sec int64) *int64 { return &sec }
+
+func tsStr(sec int64) string {
+	return tsAt(sec).Format(time.RFC3339Nano)
+}
+
+func assertIntPtr(t *testing.T, label string, got *int64, want int64, wantOK bool) {
+	t.Helper()
+	if !wantOK {
+		if got != nil {
+			t.Fatalf("%s: want nil, got %d", label, *got)
+		}
+		return
+	}
+	if got == nil || *got != want {
+		t.Fatalf("%s: want %d, got %v", label, want, got)
+	}
+}
+
+func assertFloatPtr(t *testing.T, label string, got *float64, want float64, wantOK bool) {
+	t.Helper()
+	if !wantOK {
+		if got != nil {
+			t.Fatalf("%s: want nil, got %g", label, *got)
+		}
+		return
+	}
+	if got == nil || math.Abs(*got-want) > 1e-9 {
+		t.Fatalf("%s: want %g, got %v", label, want, got)
+	}
+}
+
+func assertBoolPtr(t *testing.T, label string, got *bool, want, wantOK bool) {
+	t.Helper()
+	if !wantOK {
+		if got != nil {
+			t.Fatalf("%s: want nil, got %v", label, *got)
+		}
+		return
+	}
+	if got == nil || *got != want {
+		t.Fatalf("%s: want %v, got %v", label, want, got)
+	}
+}
+
+func stampRequest(t *testing.T, s *Store, reqID string, createdSec int64, startedSec, completedSec *int64) {
+	t.Helper()
+	if _, err := s.db.ExecContext(t.Context(),
+		`UPDATE work_requests SET record=json_set(record,'$.created_at',?) WHERE id=?`,
+		tsStr(createdSec), reqID); err != nil {
+		t.Fatal(err)
+	}
+	if startedSec != nil {
+		if _, err := s.db.ExecContext(t.Context(), `UPDATE work_requests SET started_at=? WHERE id=?`, tsStr(*startedSec), reqID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if completedSec != nil {
+		if _, err := s.db.ExecContext(t.Context(),
+			`UPDATE work_requests SET record=json_set(record,'$.result.created_at',?) WHERE id=?`,
+			tsStr(*completedSec), reqID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func stampCard(t *testing.T, s *Store, cardID string, createdSec int64) {
+	t.Helper()
+	if _, err := s.db.ExecContext(t.Context(), `UPDATE request_cards SET created_at=? WHERE id=?`, tsStr(createdSec), cardID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stampTransitions(t *testing.T, s *Store, cardID string, secs ...int64) {
+	t.Helper()
+	rows, err := s.db.QueryContext(t.Context(), `SELECT rowid FROM request_transitions WHERE card_id=? ORDER BY rowid`, cardID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != len(secs) {
+		t.Fatalf("card %s: got %d transitions, want %d", cardID, len(ids), len(secs))
+	}
+	for i := 0; i < len(ids) && i < len(secs); i++ {
+		if _, err := s.db.ExecContext(t.Context(),
+			`UPDATE request_transitions SET record=json_set(record,'$.created_at',?) WHERE rowid=?`,
+			tsStr(secs[i]), ids[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func stampDecision(t *testing.T, s *Store, decID string, createdSec int64, answeredSec *int64) {
+	t.Helper()
+	if _, err := s.db.ExecContext(t.Context(),
+		`UPDATE request_decisions SET record=json_set(record,'$.created_at',?) WHERE id=?`,
+		tsStr(createdSec), decID); err != nil {
+		t.Fatal(err)
+	}
+	if answeredSec != nil {
+		if _, err := s.db.ExecContext(t.Context(),
+			`UPDATE request_decisions SET record=json_set(record,'$.answered_at',?) WHERE id=?`,
+			tsStr(*answeredSec), decID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func stampMessage(t *testing.T, s *Store, msgID string, sec int64) {
+	t.Helper()
+	if _, err := s.db.ExecContext(t.Context(),
+		`UPDATE request_channel SET record=json_set(record,'$.created_at',?) WHERE id=?`,
+		tsStr(sec), msgID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stampTurnTimes(t *testing.T, s *Store, claimID string, claimedSec int64, promptSec, endedSec, reconciledSec, unblockedSec *int64) {
+	t.Helper()
+	optStr := func(sec *int64) any {
+		if sec == nil {
+			return nil
+		}
+		return tsStr(*sec)
+	}
+	var durMS, setupMS, promptMS any
+	if endedSec != nil {
+		d := (*endedSec - claimedSec) * 1000
+		durMS = d
+		if promptSec != nil {
+			setupMS = (*promptSec - claimedSec) * 1000
+			promptMS = (*endedSec - *promptSec) * 1000
+		} else {
+			setupMS = d
+		}
+	} else if promptSec != nil {
+		setupMS = (*promptSec - claimedSec) * 1000
+	}
+	if _, err := s.db.ExecContext(t.Context(), `UPDATE acp_turns SET
+ claimed_at=?, prompt_started_at=?, ended_at=?, reconciled_at=?, unblocked_at=?,
+ duration_ms=?, setup_ms=?, prompt_ms=?
+ WHERE claim_id=?`,
+		tsStr(claimedSec), optStr(promptSec), optStr(endedSec), optStr(reconciledSec), optStr(unblockedSec),
+		durMS, setupMS, promptMS, claimID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedV10MetricsDB(t *testing.T, path string) (projectID, unblockMsg, otherMsg string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ddl := range []string{v1Schema, observerSchema, deliverySchema, questionsSchema, resultsSchema, currentReviewsSchema, requestsSchema, acpSchema} {
+		if _, err := db.ExecContext(t.Context(), ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(t.Context(), `CREATE TABLE IF NOT EXISTS acp_request_queue (
+ request_id TEXT PRIMARY KEY REFERENCES work_requests(id), project_id TEXT NOT NULL REFERENCES projects(id),
+ workspace TEXT NOT NULL, last_turn INTEGER NOT NULL DEFAULT 0, served INTEGER NOT NULL DEFAULT 0
+);`+acpTurnsSchema); err != nil {
+		t.Fatal(err)
+	}
+	s := &Store{db: db}
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewV4().String()); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := seedAt(t, s, t.TempDir())
+	old := workBoard{t, s, p.ID}
+
+	rDone := old.legacyAction("", "owner", "", "create", RequestInput{ProjectID: p.ID, Goal: "legacy done"})
+	old.legacyAction(rDone, "coordinator", "", "start", RequestInput{})
+	cDone := old.legacyAction(rDone, "coordinator", "", "add-card", RequestInput{Title: "legacy done card"})
+	old.legacyAction(rDone, cDone, cDone, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	old.legacyAction(rDone, cDone, cDone, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+	old.legacyAction(rDone, "coordinator", cDone, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
+	old.legacyAction(rDone, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok"})
+	stampRequest(t, s, rDone, 0, nil, secPtr(60))
+	stampTransitions(t, s, cDone, 10, 20, 50)
+
+	rOpen := old.legacyAction("", "owner", "", "create", RequestInput{ProjectID: p.ID, Goal: "legacy open"})
+	old.legacyAction(rOpen, "coordinator", "", "start", RequestInput{})
+	cOpenDev := old.legacyAction(rOpen, "coordinator", "", "add-card", RequestInput{Title: "legacy dev"})
+	old.legacyAction(rOpen, cOpenDev, cOpenDev, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	stampTransitions(t, s, cOpenDev, 70)
+	_ = old.legacyAction(rOpen, "coordinator", "", "add-card", RequestInput{Title: "legacy planned"})
+	stampRequest(t, s, rOpen, 5, nil, nil)
+
+	claimID := uuid.NewV4().String()
+	old.sql(`INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,ended_at,outcome,failure_kind,blocked,unblocked_at)
+ VALUES(?,?,?,'coordinator','coordinator',NULL,'closed','running',?,?,'interrupted','rpc_error',1,?)`,
+		claimID, p.ID, rOpen, tsStr(10), tsStr(20), tsStr(30))
+	unblockMsg = old.legacyAction(rOpen, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "proceed after rpc error"})
+	otherMsg = old.legacyAction(rOpen, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "ordinary owner ping"})
+	stampMessage(t, s, unblockMsg, 30)
+	stampMessage(t, s, otherMsg, 40)
+
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return p.ID, unblockMsg, otherMsg
+}
+
+func assertV11UpgradeAndWireContracts(t *testing.T, upgraded *Store, projectID, unblockMsg, otherMsg string) {
+	t.Helper()
+	var ver, relUnblock, relOther int
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("version=%d err=%v", ver, err)
+	}
+	if err := upgraded.db.QueryRowContext(t.Context(), "SELECT released_block FROM request_channel WHERE id=?", unblockMsg).Scan(&relUnblock); err != nil || relUnblock != 1 {
+		t.Fatalf("unblock backfill failed: %d %v", relUnblock, err)
+	}
+	if err := upgraded.db.QueryRowContext(t.Context(), "SELECT released_block FROM request_channel WHERE id=?", otherMsg).Scan(&relOther); err != nil || relOther != 0 {
+		t.Fatalf("unrelated message marked released_block: %d %v", relOther, err)
+	}
+
+	b := workBoard{t, upgraded, projectID}
+	rNew := b.create()
+	b.act(rNew, "coordinator", "", "start", RequestInput{})
+	cNew := b.act(rNew, "coordinator", "", "add-card", RequestInput{Title: "v11 card"})
+	stampRequest(t, upgraded, rNew, 85, secPtr(90), nil)
+	stampCard(t, upgraded, cNew, 92)
+
+	reqRaw, err := upgraded.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: "owner", RequestID: rNew}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reqBytes, _ := json.Marshal(reqRaw); strings.Contains(string(reqBytes), "started_at") {
+		t.Fatalf("wire WorkRequest leaked started_at: %s", reqBytes)
+	}
+	cardRaw, err := upgraded.ReadRequest(t.Context(), RequestTarget{Action: "card", Actor: "owner", RequestID: rNew, CardID: cNew}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cardBytes, _ := json.Marshal(cardRaw); strings.Contains(string(cardBytes), "created_at") {
+		t.Fatalf("wire WorkCard leaked created_at: %s", cardBytes)
+	}
+}
+
+func assertV11LiveCoverage(t *testing.T, liveRep ProjectMetricsReport) {
+	t.Helper()
+	if liveRep.Live.Counts.OpenRequests.Total != 2 || liveRep.Live.Counts.OpenCards.Total != 3 || liveRep.Live.Counts.OpenCards.UnknownCreatedAtCards != 2 {
+		t.Fatalf("unexpected live backlog counts: %+v", liveRep.Live.Counts)
+	}
+	if liveRep.Flow.CardsIncoming != 1 || liveRep.Flow.CardsIncomingUnknownCreated != 3 {
+		t.Fatalf("unexpected incoming card coverage: %+v", liveRep.Flow)
+	}
+	if liveRep.Flow.CompletedRequestQueueTime.UnknownCount != 1 || liveRep.Flow.CompletedRequestQueueTime.TotalMS != nil {
+		t.Fatalf("expected unknown completed request queue time, got %+v", liveRep.Flow.CompletedRequestQueueTime)
+	}
+	if liveRep.Flow.CompletedCardLeadTime.UnknownCount != 1 || liveRep.Flow.CompletedCardLeadTime.TotalMS != nil {
+		t.Fatalf("expected unknown completed card lead time, got %+v", liveRep.Flow.CompletedCardLeadTime)
+	}
+	if devStage := liveRep.Flow.CardStageTime["development"]; devStage.KnownCards != 2 || devStage.TotalMS == nil || *devStage.TotalMS != 40000 {
+		t.Fatalf("expected 40s known development time across 2 legacy cards, got %+v", devStage)
+	}
+	if planStage := liveRep.Flow.CardStageTime["planned"]; planStage.KnownCards != 1 || planStage.UnknownCards != 3 || planStage.TotalMS == nil || *planStage.TotalMS != 8000 {
+		t.Fatalf("expected 8s known + 3 unknown in planned, got %+v", planStage)
+	}
+	if liveRep.Autonomy.OwnerMessages != 2 || liveRep.Autonomy.ConfirmedOperationalRecoveries != 1 || liveRep.Autonomy.OtherOwnerContactMessages != 1 {
+		t.Fatalf("unexpected autonomy backfill counts: %+v", liveRep.Autonomy)
+	}
+}
+
+func TestMetricsV11MigrationAndLegacyUnknowns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v10.sqlite")
+	projectID, unblockMsg, otherMsg := seedV10MetricsDB(t, path)
+
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = upgraded.Close() }()
+
+	hist, err := upgraded.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: projectID,
+		Period:    MetricsPeriod{From: tsPtr(0), To: tsPtr(15), AsOf: tsAt(80)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hist.Flow.RequestsBacklog.Total != 2 || hist.Flow.RequestsBacklog.UnknownState != 2 {
+		t.Fatalf("expected 2 unknown-state historical backlog requests, got %+v", hist.Flow.RequestsBacklog)
+	}
+	if hist.Flow.CardsBacklog.Total != 1 || hist.Flow.CardsBacklog.ByStage["development"] != 1 || hist.Flow.CardsBacklog.UnknownExistenceCards != 2 {
+		t.Fatalf("unexpected historical card backlog with legacy unknowns: %+v", hist.Flow.CardsBacklog)
+	}
+
+	assertV11UpgradeAndWireContracts(t, upgraded, projectID, unblockMsg, otherMsg)
+
+	liveRep, err := upgraded.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: projectID,
+		Period:    MetricsPeriod{AsOf: tsAt(100)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertV11LiveCoverage(t, liveRep)
+}
+
+type liveMetricsFixture struct {
+	s       *Store
+	p1, p2  string
+	r2, r3  string
+	c1, c2  string
+	c2Ready string
+}
+
+func setupLiveMetricsFixture(t *testing.T) liveMetricsFixture {
+	t.Helper()
+	s := openTest(t)
+	p1, _ := seedAt(t, s, filepath.Join(t.TempDir(), "p1"))
+	p2, _ := seedAt(t, s, filepath.Join(t.TempDir(), "p2"))
+	b1 := workBoard{t, s, p1.ID}
+	b2 := workBoard{t, s, p2.ID}
+
+	r3 := b1.create()
+	coord3 := b1.start(r3, "coordinator")
+	b1.act(r3, "coordinator", "", "start", RequestInput{})
+	_ = b1.act(r3, "coordinator", "", "add-card", RequestInput{Title: "c3"})
+	b1.act(r3, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "SECRET_CHANNEL_DO_NOT_LEAK"})
+	if err := s.FinishACPWithObservation(t.Context(), coord3, "rpc error", ACPTurnFinish{
+		Adapter: strPtr("codex"), FailureKind: "rpc_error", PromptFinished: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stampTurnTimes(t, s, coord3.Claim, 16, secPtr(17), secPtr(20), nil, nil)
+
+	r1 := b1.create()
+	coord1 := b1.start(r1, "coordinator")
+	b1.act(r1, "coordinator", "", "start", RequestInput{})
+	c1 := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "c1"})
+	c2 := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "c2", DependsOn: []string{c1}})
+	b1.end(coord1)
+	stampCard(t, s, c2, 10)
+
+	r2 := b1.create()
+	coord2 := b1.start(r2, "coordinator")
+	b1.act(r2, "coordinator", "", "start", RequestInput{})
+	c2Ready := b1.act(r2, "coordinator", "", "add-card", RequestInput{Title: "c2 ready"})
+	dec2 := b1.act(r2, "coordinator", "", "ask", RequestInput{
+		Question: "keep private text out", Scope: "scope", Options: []string{"a", "b"}, Recommendation: "a",
+	})
+	b1.end(coord2)
+	stampCard(t, s, c2Ready, 12)
+	stampDecision(t, s, dec2, 15, nil)
+
+	runA, err := s.ClaimACPWithProfile(t.Context(), p1.ID, func(string, string) ACPTurnProfile {
+		return ACPTurnProfile{Key: "agy-dev", Model: strPtr("gemini-pro-orchestrator-neon")}
+	})
+	if err != nil || runA == nil || runA.Participant != c1 {
+		t.Fatalf("expected running claim for c1, got %+v %v", runA, err)
+	}
+	if err := s.StartACPPromptWithMeta(t.Context(), runA, "s-run", "agy-dev", ACPTurnStart{
+		Adapter: strPtr("agy"), AdapterVersion: strPtr("1.5.28"), SessionReused: boolPtr(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stampTurnTimes(t, s, runA.Claim, 22, secPtr(24), nil, nil, nil)
+
+	_ = b2.create()
+	archiveProject(t, s, p2.ID, true)
+	return liveMetricsFixture{s: s, p1: p1.ID, p2: p2.ID, r2: r2, r3: r3, c1: c1, c2: c2, c2Ready: c2Ready}
+}
+
+func assertLiveMonitoringItems(t *testing.T, f liveMetricsFixture, rep ProjectMetricsReport) {
+	t.Helper()
+	runItem := rep.Live.Running[0]
+	if runItem.Participant != f.c1 || runItem.TurnPhase != "running" || *runItem.Adapter != "agy" {
+		t.Fatalf("unexpected running item: %+v", runItem)
+	}
+	assertIntPtr(t, "running.ElapsedMS", runItem.ElapsedMS, 8000, true)
+	assertIntPtr(t, "running.SetupElapsedMS", runItem.SetupElapsedMS, 2000, true)
+	assertIntPtr(t, "running.PromptElapsedMS", runItem.PromptElapsedMS, 6000, true)
+
+	qItem := rep.Live.Queued[0]
+	if qItem.Participant != f.c2Ready || qItem.QueueReason != "ready_for_slot" {
+		t.Fatalf("unexpected queued item: %+v", qItem)
+	}
+	assertIntPtr(t, "queued.ElapsedMS", qItem.ElapsedMS, 18000, true)
+
+	wItem := rep.Live.WaitingForOwner[0]
+	if wItem.RequestID != f.r2 || wItem.BlockerKind != "owner_decision" || wItem.ElapsedMS != 15000 {
+		t.Fatalf("unexpected owner wait item: %+v", wItem)
+	}
+	bItem := rep.Live.Blocked[0]
+	if bItem.RequestID != f.r3 || bItem.Blocker.Kind != "turn_interrupted" || *bItem.Blocker.FailureKind != "rpc_error" {
+		t.Fatalf("unexpected blocked item: %+v", bItem)
+	}
+	assertIntPtr(t, "blocked.ElapsedMS", bItem.ElapsedMS, 10000, true)
+
+	dItem := rep.Live.DependencyWaiting[0]
+	if dItem.CardID != f.c2 || len(dItem.UnfinishedDependencies) != 1 || dItem.UnfinishedDependencies[0] != f.c1 {
+		t.Fatalf("unexpected dependency wait item: %+v", dItem)
+	}
+	assertIntPtr(t, "depWait.ElapsedMS", dItem.ElapsedMS, 20000, true)
+}
+
+func TestMetricsLiveMonitoringStatesAndBlockers(t *testing.T) {
+	f := setupLiveMetricsFixture(t)
+
+	p2Rep, err := f.s.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: f.p2, Period: MetricsPeriod{AsOf: tsAt(30)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p2Rep.Archived || p2Rep.Live.Counts.QueuedAssignments != 0 {
+		t.Fatalf("archived project leaked queued assignment: %+v", p2Rep.Live)
+	}
+
+	rep, err := f.s.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: f.p1, Period: MetricsPeriod{AsOf: tsAt(30)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(rep)
+	if strings.Contains(string(raw), "SECRET_CHANNEL_DO_NOT_LEAK") || strings.Contains(string(raw), "keep private text out") {
+		t.Fatalf("metrics projection leaked private channel/decision text: %s", raw)
+	}
+	if rep.Live.Counts.RunningAssignments != 1 || rep.Live.Counts.QueuedAssignments != 1 ||
+		rep.Live.Counts.WaitingForOwnerDecisions != 1 || rep.Live.Counts.BlockedAssignments != 1 ||
+		rep.Live.Counts.DependencyWaitingCards != 1 {
+		t.Fatalf("unexpected live counts: %+v", rep.Live.Counts)
+	}
+	assertLiveMonitoringItems(t, f, rep)
+
+	c2Rep, err := f.s.CardMetrics(t.Context(), CardMetricsQuery{CardID: f.c2, Period: MetricsPeriod{AsOf: tsAt(30)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c2Rep.Live.Running) != 0 || len(c2Rep.Live.DependencyWaiting) != 1 || c2Rep.Live.DependencyWaiting[0].CardID != f.c2 {
+		t.Fatalf("unexpected card live scope: %+v", c2Rep.Live)
+	}
+}
+
+func setupClippingFixture(t *testing.T, b workBoard) (r, c1, c2 string) {
+	t.Helper()
+	r = b.create()
+	coord1 := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	c1 = b.act(r, "coordinator", "", "add-card", RequestInput{Title: "c1"})
+	c2 = b.act(r, "coordinator", "", "add-card", RequestInput{Title: "c2", DependsOn: []string{c1}})
+	b.end(coord1)
+
+	dev1 := b.start(r, c1)
+	b.act(r, c1, c1, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, c1, c1, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+	b.end(dev1)
+
+	coord2 := b.start(r, "coordinator")
+	b.act(r, "coordinator", c1, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
+	b.end(coord2)
+
+	dev2 := b.start(r, c2)
+	b.act(r, c2, c2, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, c2, c2, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("b", 40)})
+	b.end(dev2)
+
+	coord3 := b.start(r, "coordinator")
+	b.act(r, "coordinator", c2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
+	b.act(r, "coordinator", "", "close", RequestInput{
+		Revision: strings.Repeat("b", 40), Verification: "ok",
+		CardVersions: []string{c1 + "@4", c2 + "@4"},
+	})
+	b.end(coord3)
+
+	rOpen := b.create()
+	openTurn, err := b.ClaimACP(t.Context(), b.project)
+	if err != nil || openTurn == nil || openTurn.RequestID != rOpen {
+		t.Fatalf("expected open turn on rOpen, got %+v %v", openTurn, err)
+	}
+	if err := b.StartACPPrompt(t.Context(), openTurn, "sess-open", "test-profile"); err != nil {
+		t.Fatal(err)
+	}
+
+	stampRequest(t, b.Store, r, 0, secPtr(10), secPtr(100))
+	stampCard(t, b.Store, c1, 10)
+	stampTransitions(t, b.Store, c1, 20, 50, 60)
+	stampCard(t, b.Store, c2, 10)
+	stampTransitions(t, b.Store, c2, 70, 90, 95)
+	stampTurnTimes(t, b.Store, coord1.Claim, 2, secPtr(4), secPtr(10), nil, nil)
+	stampTurnTimes(t, b.Store, dev1.Claim, 25, secPtr(30), secPtr(50), nil, nil)
+	stampTurnTimes(t, b.Store, coord2.Claim, 55, secPtr(56), secPtr(60), nil, nil)
+	stampTurnTimes(t, b.Store, dev2.Claim, 72, secPtr(75), secPtr(90), nil, nil)
+	stampTurnTimes(t, b.Store, coord3.Claim, 92, secPtr(94), secPtr(100), nil, nil)
+	stampRequest(t, b.Store, rOpen, 80, nil, nil)
+	stampTurnTimes(t, b.Store, openTurn.Claim, 95, secPtr(98), nil, nil, nil)
+	return r, c1, c2
+}
+
+func assertPeriodSplitAndAgentEffort(t *testing.T, b workBoard) {
+	t.Helper()
+	p1, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: b.project, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(40), AsOf: tsAt(110)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: b.project, Period: MetricsPeriod{From: tsPtr(40), To: tsPtr(120), AsOf: tsAt(110)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1.Flow.RequestsBacklog.Total != 1 || p1.Flow.RequestsBacklog.InProgress != 1 ||
+		p1.Flow.CardsBacklog.Total != 2 || p1.Flow.CardsBacklog.ByStage["development"] != 1 || p1.Flow.CardsBacklog.ByStage["planned"] != 1 {
+		t.Fatalf("unexpected P1 end backlog: req=%+v card=%+v", p1.Flow.RequestsBacklog, p1.Flow.CardsBacklog)
+	}
+	if p1.Flow.RequestsIncoming != 1 || p2.Flow.RequestsIncoming != 1 || p2.Flow.RequestsCompleted != 1 {
+		t.Fatalf("unexpected incoming/completed split: p1=%+v p2=%+v", p1.Flow, p2.Flow)
+	}
+	assertIntPtr(t, "p1.dev.TotalMS", p1.Effort.Developer.TotalMS, 15000, true)
+	assertIntPtr(t, "p1.dev.SetupMS", p1.Effort.Developer.SetupMS, 5000, true)
+	assertIntPtr(t, "p1.dev.PromptMS", p1.Effort.Developer.PromptMS, 10000, true)
+	assertIntPtr(t, "p2.dev.TotalMS", p2.Effort.Developer.TotalMS, 28000, true)
+	assertIntPtr(t, "p2.dev.SetupMS", p2.Effort.Developer.SetupMS, 3000, true)
+	assertIntPtr(t, "p2.dev.PromptMS", p2.Effort.Developer.PromptMS, 25000, true)
+	assertIntPtr(t, "p2.coord.TotalMS", p2.Effort.Coordinator.TotalMS, 28000, true)
+	if p2.Effort.Coordinator.OpenTurns != 1 {
+		t.Fatalf("expected 1 open coordinator turn in P2, got %+v", p2.Effort.Coordinator)
+	}
+
+	p2DevAgents, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{
+		ProjectID: b.project, Role: "developer",
+		Period: MetricsPeriod{From: tsPtr(40), To: tsPtr(120), AsOf: tsAt(110)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2DevAgents.Totals.Effort.OverlappingTurns != 2 || p2DevAgents.Totals.Effort.ClaimedTurns != 1 ||
+		p2DevAgents.Totals.Reliability.TotalTurns != 1 {
+		t.Fatalf("unexpected P2 agent straddling effort/reliability: %+v", p2DevAgents.Totals)
+	}
+	assertIntPtr(t, "p2DevAgents.TotalMS", p2DevAgents.Totals.Effort.TotalMS, 28000, true)
+}
+
+func TestMetricsHistoricalPeriodsHalfOpenClippingAndElapsedVsEffort(t *testing.T) {
+	b := board(t)
+	r, _, c2 := setupClippingFixture(t, b)
+	assertPeriodSplitAndAgentEffort(t, b)
+
+	reqRep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(110)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntPtr(t, "req.LeadTimeMS", reqRep.Flow.LeadTimeMS, 100000, true)
+	assertIntPtr(t, "req.QueueTimeTotalMS", reqRep.Flow.QueueTimeTotalMS, 10000, true)
+	assertIntPtr(t, "req.Effort.Coordinator", reqRep.Effort.Coordinator.TotalMS, 21000, true)
+	assertIntPtr(t, "req.Effort.Developer", reqRep.Effort.Developer.TotalMS, 43000, true)
+
+	c2Rep, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: c2, Period: MetricsPeriod{AsOf: tsAt(110)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntPtr(t, "c2.LeadTimeMS", c2Rep.Flow.LeadTimeMS, 85000, true)
+	assertIntPtr(t, "c2.PlannedMS", c2Rep.Flow.StageTime["planned"].TotalMS, 60000, true)
+	assertIntPtr(t, "c2.DepWaitMS", c2Rep.Flow.DependencyWaitInPeriod.TotalMS, 50000, true)
+	assertIntPtr(t, "c2.QueueMS", c2Rep.Flow.QueueTimeInPeriod.TotalMS, 10000, true)
+	assertIntPtr(t, "c2.DeveloperEffort", c2Rep.DeveloperEffort.TotalMS, 18000, true)
+	if c2Rep.DeveloperEffort.ClaimedTurns != 1 {
+		t.Fatalf("unexpected c2 turn count: %+v", c2Rep.DeveloperEffort)
+	}
+}
+
+func setupOverlappingWaitsFixture(t *testing.T, b workBoard) string {
+	t.Helper()
+	rA := b.create()
+	cA := b.start(rA, "coordinator")
+	b.act(rA, "coordinator", "", "start", RequestInput{})
+	d1 := b.act(rA, "coordinator", "", "ask", RequestInput{Question: "q1", Scope: "s1", Options: []string{"1", "2"}, Recommendation: "1"})
+	d2 := b.act(rA, "coordinator", "", "ask", RequestInput{Question: "q2", Scope: "s2", Options: []string{"1", "2"}, Recommendation: "1"})
+	if err := b.FinishACPWithObservation(t.Context(), cA, "timeout", ACPTurnFinish{FailureKind: "timeout"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: rA, Actor: "owner", DecisionID: d1, Action: "answer"}, uuid.NewV4().String(), RequestInput{Choice: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: rA, Actor: "owner", DecisionID: d2, Action: "answer"}, uuid.NewV4().String(), RequestInput{Choice: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	unblockA := b.act(rA, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "resume"})
+	stampDecision(t, b.Store, d1, 10, secPtr(50))
+	stampDecision(t, b.Store, d2, 30, secPtr(70))
+	stampTurnTimes(t, b.Store, cA.Claim, 0, secPtr(2), secPtr(40), nil, secPtr(90))
+	stampMessage(t, b.Store, unblockA, 90)
+
+	rB := b.create()
+	cB := b.start(rB, "coordinator")
+	if err := b.FinishACPWithObservation(t.Context(), cB, "timeout", ACPTurnFinish{FailureKind: "timeout"}); err != nil {
+		t.Fatal(err)
+	}
+	unblockB := b.act(rB, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "resume B"})
+	stampTurnTimes(t, b.Store, cB.Claim, 5, secPtr(6), secPtr(60), nil, secPtr(100))
+	stampMessage(t, b.Store, unblockB, 100)
+	return rA
+}
+
+func TestMetricsOverlappingWaitsNoDoubleCounting(t *testing.T) {
+	b := board(t)
+	rA := setupOverlappingWaitsFixture(t, b)
+
+	reqRep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: rA, Period: MetricsPeriod{AsOf: tsAt(120)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reqRep.Waits.OwnerDecisionWaitMS != 60000 || reqRep.Waits.BlockedMS != 50000 ||
+		reqRep.Waits.CombinedHumanWaitMS != 80000 || reqRep.Waits.OverlapMS != 30000 {
+		t.Fatalf("unexpected request waits: %+v", reqRep.Waits)
+	}
+	projFull, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: b.project, Period: MetricsPeriod{AsOf: tsAt(120)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projFull.Waits.PerRequestTotals.BlockedMS != 90000 || projFull.Waits.PerRequestTotals.CombinedHumanWaitMS != 120000 ||
+		projFull.Waits.WallClock.BlockedMS != 60000 || projFull.Waits.WallClock.CombinedHumanWaitMS != 90000 ||
+		projFull.Waits.WallClock.OverlapMS != 30000 {
+		t.Fatalf("unexpected project waits: %+v", projFull.Waits)
+	}
+	projSub, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: b.project, Period: MetricsPeriod{From: tsPtr(20), To: tsPtr(65), AsOf: tsAt(120)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projSub.Waits.WallClock.OwnerDecisionWaitMS != 45000 || projSub.Waits.WallClock.BlockedMS != 25000 ||
+		projSub.Waits.WallClock.CombinedHumanWaitMS != 45000 || projSub.Waits.WallClock.OverlapMS != 25000 {
+		t.Fatalf("unexpected clipped project waits: %+v", projSub.Waits.WallClock)
+	}
+}
+
+type qualityAutonomyIDs struct {
+	rClean, rDec, rRel    string
+	cFirst, cRet, cDirect string
+}
+
+func setupCleanQualityRequest(b workBoard) (rClean, cFirst, cRet, cDirect string, claims []string) {
+	rClean = b.create()
+	ca := b.start(rClean, "coordinator")
+	claims = append(claims, ca.Claim)
+	b.act(rClean, "coordinator", "", "start", RequestInput{})
+	cFirst = b.act(rClean, "coordinator", "", "add-card", RequestInput{Title: "first pass"})
+	cRet = b.act(rClean, "coordinator", "", "add-card", RequestInput{Title: "returned"})
+	cDirect = b.act(rClean, "coordinator", "", "add-card", RequestInput{Title: "direct"})
+	b.end(ca)
+
+	d1 := b.start(rClean, cFirst)
+	claims = append(claims, d1.Claim)
+	b.act(rClean, cFirst, cFirst, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(rClean, cFirst, cFirst, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("1", 40)})
+	b.end(d1)
+
+	ca = b.start(rClean, "coordinator")
+	claims = append(claims, ca.Claim)
+	b.act(rClean, "coordinator", cFirst, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "pass"})
+	b.act(rClean, "coordinator", cDirect, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("3", 40), Reason: "direct"})
+	b.end(ca)
+
+	d2 := b.start(rClean, cRet)
+	claims = append(claims, d2.Claim)
+	b.act(rClean, cRet, cRet, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(rClean, cRet, cRet, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("2", 40)})
+	b.end(d2)
+
+	ca = b.start(rClean, "coordinator")
+	claims = append(claims, ca.Claim)
+	b.act(rClean, "coordinator", cRet, "move", RequestInput{State: "development", ExpectedVersion: 3, Reason: "fix"})
+	b.end(ca)
+
+	d2 = b.start(rClean, cRet)
+	claims = append(claims, d2.Claim)
+	b.act(rClean, cRet, cRet, "move", RequestInput{State: "review", ExpectedVersion: 4, Revision: strings.Repeat("4", 40)})
+	b.end(d2)
+
+	ca = b.start(rClean, "coordinator")
+	claims = append(claims, ca.Claim)
+	b.act(rClean, "coordinator", cRet, "move", RequestInput{State: "done", ExpectedVersion: 5, Reason: "pass"})
+	b.act(rClean, "coordinator", "", "close", RequestInput{
+		Revision: strings.Repeat("4", 40), Verification: "ok",
+		CardVersions: []string{cFirst + "@4", cRet + "@6", cDirect + "@2"},
+	})
+	b.end(ca)
+
+	stampRequest(b.T, b.Store, rClean, 10, secPtr(11), secPtr(40))
+	stampCard(b.T, b.Store, cFirst, 11)
+	stampCard(b.T, b.Store, cRet, 11)
+	stampCard(b.T, b.Store, cDirect, 11)
+	stampTransitions(b.T, b.Store, cFirst, 12, 14, 16)
+	stampTransitions(b.T, b.Store, cDirect, 16)
+	stampTransitions(b.T, b.Store, cRet, 17, 18, 19, 20, 21)
+	return rClean, cFirst, cRet, cDirect, claims
+}
+
+func setupQualityAutonomyFixture(t *testing.T, b workBoard) qualityAutonomyIDs {
+	t.Helper()
+	rClean, cFirst, cRet, cDirect, _ := setupCleanQualityRequest(b)
+
+	rDec := b.create()
+	cDec := b.start(rDec, "coordinator")
+	b.act(rDec, "coordinator", "", "start", RequestInput{})
+	cardDec := b.act(rDec, "coordinator", "", "add-card", RequestInput{Title: "dec card"})
+	dec := b.act(rDec, "coordinator", "", "ask", RequestInput{Question: "q", Scope: "s", Options: []string{"x", "y"}, Recommendation: "x"})
+	b.end(cDec)
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: rDec, Actor: "owner", DecisionID: dec, Action: "answer"}, uuid.NewV4().String(), RequestInput{Choice: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	cDec = b.start(rDec, "coordinator")
+	b.act(rDec, "coordinator", cardDec, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("5", 40), Reason: "done"})
+	b.act(rDec, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("5", 40), Verification: "ok"})
+	b.end(cDec)
+	stampRequest(t, b.Store, rDec, 14, secPtr(15), secPtr(60))
+	stampCard(t, b.Store, cardDec, 15)
+	stampDecision(t, b.Store, dec, 15, secPtr(50))
+	stampTransitions(t, b.Store, cardDec, 55)
+
+	rRel := b.create()
+	setupCrash, err := b.ClaimACP(t.Context(), b.project)
+	if err != nil || setupCrash == nil || setupCrash.RequestID != rRel {
+		t.Fatalf("expected setup claim for rRel, got %+v %v", setupCrash, err)
+	}
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runCrash := b.start(rRel, "coordinator")
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	unblockMsg := b.act(rRel, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "resume after crash"})
+	extraMsg := b.act(rRel, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "check log too"})
+	afterUnblock := b.start(rRel, "coordinator")
+	b.act(rRel, "coordinator", "", "start", RequestInput{})
+	cardRel := b.act(rRel, "coordinator", "", "add-card", RequestInput{Title: "rel card"})
+	b.act(rRel, "coordinator", cardRel, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("6", 40), Reason: "done"})
+	b.act(rRel, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("6", 40), Verification: "ok"})
+	b.end(afterUnblock)
+
+	stampRequest(t, b.Store, rRel, 20, secPtr(32), secPtr(70))
+	stampCard(t, b.Store, cardRel, 33)
+	stampTurnTimes(t, b.Store, setupCrash.Claim, 21, nil, nil, secPtr(22), nil)
+	stampTurnTimes(t, b.Store, runCrash.Claim, 23, secPtr(25), nil, secPtr(28), secPtr(29))
+	stampMessage(t, b.Store, unblockMsg, 29)
+	stampMessage(t, b.Store, extraMsg, 31)
+	stampTurnTimes(t, b.Store, afterUnblock.Claim, 31, secPtr(32), secPtr(35), nil, nil)
+	stampTransitions(t, b.Store, cardRel, 34)
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE acp_turns SET claimed_at=?, prompt_started_at=?, ended_at=? WHERE claim_id NOT IN (?,?,?)`,
+		tsStr(36), tsStr(37), tsStr(38), setupCrash.Claim, runCrash.Claim, afterUnblock.Claim); err != nil {
+		t.Fatal(err)
+	}
+	return qualityAutonomyIDs{rClean: rClean, rDec: rDec, rRel: rRel, cFirst: cFirst, cRet: cRet, cDirect: cDirect}
+}
+
+func assertCardAndRequestFlags(t *testing.T, b workBoard, ids qualityAutonomyIDs) {
+	t.Helper()
+	cf, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: ids.cFirst, Period: MetricsPeriod{AsOf: tsAt(80)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertBoolPtr(t, "cFirst.FirstPassAccepted", cf.Quality.FirstPassAccepted, true, true)
+
+	cr, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: ids.cRet, Period: MetricsPeriod{AsOf: tsAt(80)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertBoolPtr(t, "cRet.FirstPassAccepted", cr.Quality.FirstPassAccepted, false, true)
+
+	cd, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: ids.cDirect, Period: MetricsPeriod{AsOf: tsAt(80)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertBoolPtr(t, "cDirect.FirstPassAccepted", cd.Quality.FirstPassAccepted, false, false)
+
+	rc, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: ids.rClean, Period: MetricsPeriod{AsOf: tsAt(80)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertBoolPtr(t, "rClean.NoHelp", rc.Autonomy.CompletedWithoutRecordedOwnerHelp, true, true)
+	assertBoolPtr(t, "rClean.DecFree", rc.Autonomy.DecisionFree, true, true)
+	assertBoolPtr(t, "rClean.RecFree", rc.Autonomy.ConfirmedRecoveryFree, true, true)
+
+	rr, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: ids.rRel, Period: MetricsPeriod{AsOf: tsAt(80)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertBoolPtr(t, "rRel.NoHelp", rr.Autonomy.CompletedWithoutRecordedOwnerHelp, false, true)
+	assertBoolPtr(t, "rRel.DecFree", rr.Autonomy.DecisionFree, true, true)
+	assertBoolPtr(t, "rRel.RecFree", rr.Autonomy.ConfirmedRecoveryFree, false, true)
+}
+
+func assertFullQualityAndReliability(t *testing.T, full ProjectMetricsReport) {
+	t.Helper()
+	if full.Quality.ReviewSubmissions != 3 || full.Quality.ReviewReturns != 1 || full.Quality.ReworkReturns != 1 ||
+		full.Quality.CompletedCards != 5 || full.Quality.ReviewedCompletedCards != 2 ||
+		full.Quality.UnreviewedCompletedCards != 3 || full.Quality.FirstPassAcceptedCards != 1 ||
+		full.Quality.CompletedReviewIterations != 3 {
+		t.Fatalf("unexpected quality metrics: %+v", full.Quality)
+	}
+	assertFloatPtr(t, "FirstPassRate", full.Quality.FirstPassAcceptanceRate, 0.5, true)
+	assertFloatPtr(t, "AvgIterations", full.Quality.AvgIterationsPerReviewedCard, 1.5, true)
+	assertFloatPtr(t, "NoHelpShare", full.Autonomy.CompletedWithoutRecordedOwnerHelpShare, 1.0/3.0, true)
+	assertFloatPtr(t, "DecisionFreeShare", full.Autonomy.CompletedDecisionFreeShare, 2.0/3.0, true)
+
+	rel := full.Reliability
+	if rel.DaemonRestartInterruptions != 2 || rel.AutomaticSetupRequeues != 1 ||
+		rel.ConfirmedOwnerUnblocks != 1 || rel.FollowUpTurnsAfterFailure != 2 ||
+		rel.FollowUpAfterAutoRequeue != 1 || rel.FollowUpAfterOwnerUnblock != 1 {
+		t.Fatalf("unexpected reliability counts: %+v", rel)
+	}
+	if full.Effort.Coordinator.UnknownDurationTurns != 2 || full.Effort.Coordinator.SetupUnknownTurns != 1 {
+		t.Fatalf("expected reconciled unknown duration turns, got %+v", full.Effort.Coordinator)
+	}
+}
+
+func TestMetricsQualityAutonomyAndReliability(t *testing.T) {
+	b := board(t)
+	ids := setupQualityAutonomyFixture(t, b)
+
+	emptyCohort, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: b.project, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(5), AsOf: tsAt(80)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFloatPtr(t, "empty.NoHelpShare", emptyCohort.Autonomy.CompletedWithoutRecordedOwnerHelpShare, 0, false)
+	assertFloatPtr(t, "empty.DecisionFreeShare", emptyCohort.Autonomy.CompletedDecisionFreeShare, 0, false)
+
+	// Straddling reconciled turn (runCrash claimed=23, prompt=25, reconciled=28) overlaps [26, 40).
+	overlapUnk, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{
+		RequestID: ids.rRel, Period: MetricsPeriod{From: tsPtr(26), To: tsPtr(40), AsOf: tsAt(80)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overlapUnk.Effort.Coordinator.UnknownDurationTurns != 1 || overlapUnk.Effort.Coordinator.PromptUnknownTurns != 1 {
+		t.Fatalf("straddling reconciled turn missed unknown duration: %+v", overlapUnk.Effort.Coordinator)
+	}
+
+	p2, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: b.project, Period: MetricsPeriod{From: tsPtr(45), To: tsPtr(80), AsOf: tsAt(80)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2.Autonomy.OwnerDecisionsAsked != 0 || p2.Autonomy.OwnerDecisionsAnswered != 1 ||
+		p2.Autonomy.CompletedRequests != 2 || p2.Autonomy.CompletedWithoutRecordedOwnerHelp != 0 ||
+		p2.Autonomy.CompletedDecisionFree != 1 || p2.Autonomy.CompletedConfirmedRecoveryFree != 1 {
+		t.Fatalf("unexpected P2 whole-history autonomy: %+v", p2.Autonomy)
+	}
+
+	full, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: b.project, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(80), AsOf: tsAt(80)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFullQualityAndReliability(t, full)
+	assertCardAndRequestFlags(t, b, ids)
+}
+
+func seedUsageAndAgentsFixture(t *testing.T, b workBoard) {
+	t.Helper()
+	r := b.create()
+	t1 := runUsageTurn(b, r, "s1", "", false, ACPTurnFinish{
+		Adapter: strPtr("codex"), AdapterVersion: strPtr("2.13.0"), StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 0.10, Currency: "USD"},
+		Usage:       ACPTurnUsage{ModelCalls: intPtr(2), InputTokens: intPtr(100), OutputTokens: intPtr(0), TotalTokens: intPtr(100)},
+	})
+	t2 := runUsageTurn(b, r, "s2", "", false, ACPTurnFinish{
+		Adapter: strPtr("agy"), AdapterVersion: strPtr("1.5.28"), StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 1e-15, Currency: "USD"},
+		Usage:       ACPTurnUsage{InputTokens: intPtr(50), OutputTokens: intPtr(25), TotalTokens: intPtr(75)},
+	})
+	t3 := runUsageTurn(b, r, "s3", "", false, ACPTurnFinish{
+		Adapter: strPtr("pi"), AdapterVersion: strPtr("0.1.9"), StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 0.05, Currency: "EUR"},
+		Usage:       ACPTurnUsage{ModelCalls: intPtr(1)},
+	})
+	aFail, err := b.ClaimACP(t.Context(), b.project)
+	if err != nil || aFail == nil {
+		t.Fatal(aFail, err)
+	}
+	if err := b.FinishACPWithObservation(t.Context(), aFail, "failed config", ACPTurnFinish{FailureKind: "config"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []struct{ claim, model string }{
+		{t1.ClaimID, "gpt-6.2-astra"},
+		{t2.ClaimID, "gemini-pro-orchestrator-neon"},
+		{t3.ClaimID, "provider/model-1"},
+	} {
+		if _, err := b.db.ExecContext(t.Context(), `UPDATE acp_turns SET configured_model=? WHERE claim_id=?`, m.model, m.claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertProjectUsageSummary(t *testing.T, u UsageMetrics) {
+	t.Helper()
+	if u.ACPTurns != 4 {
+		t.Fatalf("expected 4 ACP turns, got %+v", u)
+	}
+	assertIntPtr(t, "ModelCalls", u.ModelCalls.Total, 3, true)
+	if u.ModelCalls.ReportedTurns != 2 || u.ModelCalls.MissingTurns != 2 || u.ModelCalls.TotalTurns != 4 {
+		t.Fatalf("unexpected model calls coverage: %+v", u.ModelCalls)
+	}
+	assertIntPtr(t, "OutputTokens", u.OutputTokens.Total, 25, true)
+	assertIntPtr(t, "ThoughtTokens", u.ThoughtTokens.Total, 0, false)
+	if u.ThoughtTokens.ReportedTurns != 0 || u.ThoughtTokens.MissingTurns != 4 {
+		t.Fatalf("missing usage reported as zero: %+v", u.ThoughtTokens)
+	}
+	if len(u.Cost.ByCurrency) != 2 || u.Cost.ByCurrency[0].Currency != "EUR" || u.Cost.ByCurrency[1].Currency != "USD" ||
+		u.Cost.ReportedTurns != 3 || u.Cost.MissingTurns != 1 {
+		t.Fatalf("unexpected multi-currency cost summary: %+v", u.Cost)
+	}
+	if math.Abs(u.Cost.ByCurrency[1].Total-(0.10+1e-15)) > 1e-18 {
+		t.Fatalf("USD tiny delta lost: %+v", u.Cost.ByCurrency[1])
+	}
+}
+
+func TestMetricsUsageCoverageNullabilityAndGroupedAgents(t *testing.T) {
+	b := board(t)
+	seedUsageAndAgentsFixture(t, b)
+
+	rep, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: b.project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertProjectUsageSummary(t, rep.Usage)
+
+	codexAgents, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{ProjectID: b.project, Adapter: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntPtr(t, "codex.OutputTokens", codexAgents.Totals.Usage.OutputTokens.Total, 0, true)
+	if codexAgents.Totals.Usage.OutputTokens.ReportedTurns != 1 || codexAgents.Totals.Usage.OutputTokens.MissingTurns != 0 {
+		t.Fatalf("explicit zero output tokens lost: %+v", codexAgents.Totals.Usage.OutputTokens)
+	}
+
+	unknownAgents, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{ProjectID: b.project, Adapter: "unknown", Model: "unknown"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unknownAgents.Groups) != 1 || unknownAgents.Totals.Reliability.FailedStarts != 1 {
+		t.Fatalf("unexpected unknown agent group: %+v", unknownAgents)
+	}
+	assertIntPtr(t, "unknown.InputTokens", unknownAgents.Totals.Usage.InputTokens.Total, 0, false)
+
+	var domErr *domain.Error
+	if _, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: "not-a-uuid"}); !errors.As(err, &domErr) || domErr.Code != "invalid_request" {
+		t.Fatalf("expected invalid_request UUID error, got %v", err)
+	}
+	if _, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: uuid.NewV4().String()}); !errors.As(err, &domErr) || domErr.Code != "not_found" {
+		t.Fatalf("expected not_found error, got %v", err)
+	}
+	if _, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{Role: "invalid"}); !errors.As(err, &domErr) || domErr.Code != "invalid_request" {
+		t.Fatalf("expected invalid_request role error, got %v", err)
+	}
+}
