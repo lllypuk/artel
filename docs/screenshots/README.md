@@ -38,8 +38,8 @@ and contrast assertions do not certify physical compositor or screen-reader use.
 
 [manual-panel.png](manual-panel.png) and [manual-panel-ru.png](manual-panel-ru.png)
 show the pre-redesign prototype. They remain historical evidence, not the current
-startup screen. The selected [canon reference](../design/reference/README.md) is
-an authored HTML composition, not an application screenshot.
+startup screen. The original HTML composition is available in Git via
+`git show 416ea0a:docs/design/reference/canon-team-overview.html`.
 
 ## Capture recovery states
 

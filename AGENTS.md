@@ -19,7 +19,7 @@ After every code change run `make lint test`. Before completing each plan task r
 
 ## Boundaries
 
-- The stable implemented contract, validation gates and isolated examples are in `docs/development.md`. Follow the current approved task; do not rerun completed plans. Architecture/experiment documents describe wider future scope, not permission to implement it.
+- The stable implemented contract, validation gates and isolated examples are in `docs/development.md`. Follow the current approved task; do not rerun completed plans. The current architecture is in `docs/architecture/README.md`. Archived proposals and experiment reports provide historical context.
 - Autonomous agents, including Codex, agy and Pi, use the same ACP execution path in the application core for both coordinator and developer roles. Adapter-specific commands, models and options belong in the project profile. Preserve manual Pi observation and explicit delivery as a separate opt-in mode.
 - `arteld` owns SQLite. The CLI uses HTTP.
 - Manual state changes do not run agents, verify MRs or deploy anything. Opt-in Pi observation is telemetry only, never delivery, writer assignment or task completion. Keep observer auth/store/polling/mutations separate from owner manual state/drafts; do not collect dialogue/tool payloads. Do not add slash commands or bot tools. The separate opt-in delivery mode (stage 4a) sends one owner's task message to the explicitly bound Pi session only after `artelctl delivery enable`; it never auto-resends unknown outcomes, never prompts busy sessions and never activates from observer config alone.
