@@ -69,7 +69,7 @@ func parseStatsQuery(r *http.Request, allowed map[string]bool) (url.Values, erro
 }
 
 func parseStatsPeriod(params url.Values) (store.MetricsPeriod, error) {
-	period := store.MetricsPeriod{AsOf: time.Now().UTC()}
+	var period store.MetricsPeriod
 	if raw := params.Get("from"); raw != "" {
 		parsed, err := time.Parse(time.RFC3339Nano, raw)
 		if err != nil {

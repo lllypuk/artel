@@ -29,7 +29,14 @@ type resolvedWindow struct {
 	strictEnd bool
 }
 
-func resolveWindow(p MetricsPeriod) (resolvedWindow, error) {
+func validatePeriodBounds(p MetricsPeriod) error {
+	if p.From != nil && p.To != nil && !p.To.After(*p.From) {
+		return domain.Invalid("period end must be after start")
+	}
+	return nil
+}
+
+func resolveWindow(p MetricsPeriod) resolvedWindow {
 	asOf := p.AsOf
 	if asOf.IsZero() {
 		asOf = time.Now().UTC()
@@ -45,15 +52,12 @@ func resolveWindow(p MetricsPeriod) (resolvedWindow, error) {
 		t := p.To.UTC()
 		to = &t
 	}
-	if from != nil && to != nil && !to.After(*from) {
-		return resolvedWindow{}, domain.Invalid("period end must be after start")
-	}
 	w := resolvedWindow{asOf: asOf, from: from, to: to, endAt: asOf}
 	if to != nil && !to.After(asOf) {
 		w.endAt = *to
 		w.strictEnd = true
 	}
-	return w, nil
+	return w
 }
 
 func (w resolvedWindow) wire() MetricsWindow {
@@ -364,14 +368,8 @@ func (tl cardTimeline) hasUnknownStageInWindow(stage string, w resolvedWindow) b
 }
 
 func (tl cardTimeline) stageAtBacklog(w resolvedWindow) (stage string, exists, known bool) {
-	if !w.strictEnd {
-		if tl.card.CreatedAt != nil && tl.card.CreatedAt.After(w.endAt) {
-			return "", false, true
-		}
-		return tl.card.State, true, true
-	}
 	if tl.card.CreatedAt != nil {
-		if !tl.card.CreatedAt.Before(w.endAt) {
+		if !w.beforeEnd(*tl.card.CreatedAt) {
 			return "", false, true
 		}
 		cur := tl.card.State
@@ -379,7 +377,7 @@ func (tl cardTimeline) stageAtBacklog(w resolvedWindow) (stage string, exists, k
 			cur = tl.transitions[0].From
 		}
 		for _, tr := range tl.transitions {
-			if !tr.CreatedAt.Before(w.endAt) {
+			if !w.beforeEnd(tr.CreatedAt) {
 				break
 			}
 			cur = tr.To
@@ -389,14 +387,20 @@ func (tl cardTimeline) stageAtBacklog(w resolvedWindow) (stage string, exists, k
 	var seenBefore bool
 	var cur string
 	for _, tr := range tl.transitions {
-		if !tr.CreatedAt.Before(w.endAt) {
-			break
+		if !w.beforeEnd(tr.CreatedAt) {
+			if seenBefore {
+				return cur, true, true
+			}
+			return "", false, false
 		}
 		seenBefore = true
 		cur = tr.To
 	}
-	if !seenBefore {
-		return "", false, false
+	if seenBefore {
+		return cur, true, true
 	}
-	return cur, true, true
+	if !w.strictEnd {
+		return tl.card.State, true, true
+	}
+	return "", false, false
 }

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"math"
 	"slices"
 	"time"
@@ -17,8 +18,7 @@ func (s *Store) ProjectMetrics(ctx context.Context, q ProjectMetricsQuery) (Proj
 	if !observerUUID(q.ProjectID) {
 		return ProjectMetricsReport{}, domain.Invalid("canonical project UUID required")
 	}
-	w, err := resolveWindow(q.Period)
-	if err != nil {
+	if err := validatePeriodBounds(q.Period); err != nil {
 		return ProjectMetricsReport{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -31,6 +31,8 @@ func (s *Store) ProjectMetrics(ctx context.Context, q ProjectMetricsQuery) (Proj
 	if err != nil {
 		return ProjectMetricsReport{}, err
 	}
+	// Resolve the default observation time after tx acquires SQLite and pins its read snapshot.
+	w := resolveWindow(q.Period)
 	proj := ds.projects[q.ProjectID]
 	timelines := buildTimelines(ds.cards, ds.transitions, w.asOf)
 	live := buildLiveMetrics(ds, timelines, w.asOf, "")
@@ -65,8 +67,7 @@ func (s *Store) RequestMetrics(ctx context.Context, q RequestMetricsQuery) (Requ
 	if !observerUUID(q.RequestID) {
 		return RequestMetricsReport{}, domain.Invalid("canonical request UUID required")
 	}
-	w, err := resolveWindow(q.Period)
-	if err != nil {
+	if err := validatePeriodBounds(q.Period); err != nil {
 		return RequestMetricsReport{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -79,6 +80,7 @@ func (s *Store) RequestMetrics(ctx context.Context, q RequestMetricsQuery) (Requ
 	if err != nil {
 		return RequestMetricsReport{}, err
 	}
+	w := resolveWindow(q.Period)
 	req := ds.requestByID[q.RequestID]
 	timelines := buildTimelines(ds.cards, ds.transitions, w.asOf)
 	live := buildLiveMetrics(ds, timelines, w.asOf, "")
@@ -118,8 +120,7 @@ func (s *Store) CardMetrics(ctx context.Context, q CardMetricsQuery) (CardMetric
 	if q.RequestID != "" && !observerUUID(q.RequestID) {
 		return CardMetricsReport{}, domain.Invalid("canonical request UUID required")
 	}
-	w, err := resolveWindow(q.Period)
-	if err != nil {
+	if err := validatePeriodBounds(q.Period); err != nil {
 		return CardMetricsReport{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -139,6 +140,7 @@ func (s *Store) CardMetrics(ctx context.Context, q CardMetricsQuery) (CardMetric
 	if err != nil {
 		return CardMetricsReport{}, err
 	}
+	w := resolveWindow(q.Period)
 	req := ds.requestByID[reqID]
 	card := ds.cardByID[q.CardID]
 	timelines := buildTimelines(ds.cards, ds.transitions, w.asOf)
@@ -180,8 +182,7 @@ func (s *Store) AgentMetrics(ctx context.Context, q AgentMetricsQuery) (AgentMet
 	if err := validateAgentQuery(q); err != nil {
 		return AgentMetricsReport{}, err
 	}
-	w, err := resolveWindow(q.Period)
-	if err != nil {
+	if err := validatePeriodBounds(q.Period); err != nil {
 		return AgentMetricsReport{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -197,6 +198,7 @@ func (s *Store) AgentMetrics(ctx context.Context, q AgentMetricsQuery) (AgentMet
 	if err != nil {
 		return AgentMetricsReport{}, err
 	}
+	w := resolveWindow(q.Period)
 	filtered := filterAgentTurns(turns, q)
 	totals := AgentTotals{
 		Effort:      buildEffortMetric(filtered, w),
@@ -264,7 +266,13 @@ func verifyAgentQueryRefs(ctx context.Context, tx *sql.Tx, q AgentMetricsQuery) 
 	if q.RequestID != "" {
 		var projID string
 		err := tx.QueryRowContext(ctx, "SELECT project_id FROM work_requests WHERE id=?", q.RequestID).Scan(&projID)
-		if err != nil || (q.ProjectID != "" && projID != q.ProjectID) {
+		if errors.Is(err, sql.ErrNoRows) {
+			return &domain.Error{Code: "not_found", Message: "request not found"}
+		}
+		if err != nil {
+			return err
+		}
+		if q.ProjectID != "" && projID != q.ProjectID {
 			return &domain.Error{Code: "not_found", Message: "request not found"}
 		}
 	}
@@ -272,7 +280,13 @@ func verifyAgentQueryRefs(ctx context.Context, tx *sql.Tx, q AgentMetricsQuery) 
 		var reqID, projID string
 		err := tx.QueryRowContext(ctx, `SELECT c.request_id, r.project_id
  FROM request_cards c JOIN work_requests r ON r.id=c.request_id WHERE c.id=?`, q.CardID).Scan(&reqID, &projID)
-		if err != nil || (q.RequestID != "" && reqID != q.RequestID) || (q.ProjectID != "" && projID != q.ProjectID) {
+		if errors.Is(err, sql.ErrNoRows) {
+			return &domain.Error{Code: "not_found", Message: "card not found"}
+		}
+		if err != nil {
+			return err
+		}
+		if (q.RequestID != "" && reqID != q.RequestID) || (q.ProjectID != "" && projID != q.ProjectID) {
 			return &domain.Error{Code: "not_found", Message: "card not found"}
 		}
 	}
@@ -1037,24 +1051,11 @@ func computeRequestBacklog(requests []loadedRequest, w resolvedWindow) (RequestB
 		}
 		backlog.Total++
 		elapsed.addKnown(w.endAt.Sub(r.CreatedAt).Milliseconds())
-		switch {
-		case !w.strictEnd:
-			switch r.State {
-			case "todo":
-				backlog.Todo++
-			case "in_progress":
-				backlog.InProgress++
-			default:
-				backlog.UnknownState++
-			}
-		case r.StartedAt != nil:
-			if r.StartedAt.Before(w.endAt) {
-				backlog.InProgress++
-			} else {
-				backlog.Todo++
-			}
-		case r.State == "todo":
+		switch requestStateAtEnd(r, w) {
+		case "todo":
 			backlog.Todo++
+		case "in_progress":
+			backlog.InProgress++
 		default:
 			backlog.UnknownState++
 		}
@@ -1350,9 +1351,6 @@ func requestStateAtEnd(req loadedRequest, w resolvedWindow) string {
 	if !w.beforeEnd(req.CreatedAt) {
 		return "not_created"
 	}
-	if !w.strictEnd && req.CompletedAt == nil {
-		return req.State
-	}
 	if req.CompletedAt != nil && w.beforeEnd(*req.CompletedAt) {
 		return "done"
 	}
@@ -1364,6 +1362,9 @@ func requestStateAtEnd(req loadedRequest, w resolvedWindow) string {
 	}
 	if req.State == "todo" {
 		return "todo"
+	}
+	if !w.strictEnd && req.CompletedAt == nil && req.State == "in_progress" {
+		return "in_progress"
 	}
 	return "unknown"
 }
@@ -1448,17 +1449,15 @@ func buildCardFlow(card loadedCard, timelines map[string]cardTimeline, w resolve
 		s := card.CreatedAt.Format(time.RFC3339Nano)
 		createdStr = &s
 	}
-	state := card.State
-	if w.strictEnd || (card.CreatedAt != nil && card.CreatedAt.After(w.endAt)) {
-		s, exists, known := tl.stageAtBacklog(w)
-		switch {
-		case !known:
-			state = "unknown"
-		case !exists:
-			state = "not_created"
-		default:
-			state = s
-		}
+	var state string
+	s, exists, known := tl.stageAtBacklog(w)
+	switch {
+	case !known:
+		state = "unknown"
+	case !exists:
+		state = "not_created"
+	default:
+		state = s
 	}
 	var leadMS, openMS *int64
 	if tl.completedAt != nil && w.beforeEnd(*tl.completedAt) {

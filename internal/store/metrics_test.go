@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -1024,6 +1025,66 @@ func TestMetricsUsageCoverageNullabilityAndGroupedAgents(t *testing.T) {
 	if _, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{ProfileKey: "bad\nkey"}); !errors.As(err, &domErr) || domErr.Code != "invalid_request" {
 		t.Fatalf("expected invalid_request profile_key error, got %v", err)
 	}
+	assertAgentRefLookupsAndErrors(t, b)
+}
+
+func assertAgentRefLookupsAndErrors(t *testing.T, b workBoard) {
+	t.Helper()
+	otherProj, _ := seedAt(t, b.Store, filepath.Join(t.TempDir(), "other-proj"))
+	r := b.create()
+	ca := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	c := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "ref check"})
+	b.end(ca)
+	rOther := b.create()
+
+	var domErr *domain.Error
+	missing := uuid.NewV4().String()
+	for _, q := range []AgentMetricsQuery{
+		{RequestID: missing},
+		{CardID: missing},
+		{ProjectID: otherProj.ID, RequestID: r},
+		{RequestID: rOther, CardID: c},
+		{ProjectID: otherProj.ID, CardID: c},
+	} {
+		if _, err := b.AgentMetrics(t.Context(), q); !errors.As(err, &domErr) || domErr.Code != "not_found" {
+			t.Fatalf("expected not_found for %+v, got %v", q, err)
+		}
+	}
+
+	tx, err := b.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, q := range []AgentMetricsQuery{{RequestID: r}, {CardID: c}} {
+		err := verifyAgentQueryRefs(cctx, tx, q)
+		if !errors.Is(err, context.Canceled) || errors.As(err, &domErr) {
+			t.Fatalf("expected raw context.Canceled for %+v, got %v", q, err)
+		}
+	}
+	_ = tx.Rollback()
+
+	disposable := board(t)
+	dr := disposable.create()
+	dca := disposable.start(dr, "coordinator")
+	disposable.act(dr, "coordinator", "", "start", RequestInput{})
+	dc := disposable.act(dr, "coordinator", "", "add-card", RequestInput{Title: "drop ref"})
+	disposable.end(dca)
+	if _, err := disposable.db.ExecContext(t.Context(), `PRAGMA foreign_keys = OFF; DROP TABLE request_cards;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := disposable.AgentMetrics(t.Context(), AgentMetricsQuery{CardID: dc}); err == nil || errors.As(err, &domErr) {
+		t.Fatalf("expected operational error for dropped request_cards, got %v", err)
+	}
+	if _, err := disposable.db.ExecContext(t.Context(), `DROP TABLE work_requests;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := disposable.AgentMetrics(t.Context(), AgentMetricsQuery{RequestID: dr}); err == nil || errors.As(err, &domErr) {
+		t.Fatalf("expected operational error for dropped work_requests, got %v", err)
+	}
 }
 
 func assertRequestNotCreated(t *testing.T, s *Store, reqID string, period MetricsPeriod) {
@@ -1082,6 +1143,11 @@ func TestMetricsRequestNotCreatedAtOrAfterExclusiveTo(t *testing.T) {
 		assertIntPtr(t, "card.LeadTimeMS", cRep.Flow.LeadTimeMS, 0, false)
 		assertIntPtr(t, "card.OpenElapsedMS", cRep.Flow.OpenElapsedMS, 0, false)
 		assertIntPtr(t, "card.QueueMS", cRep.Flow.QueueTimeInPeriod.TotalMS, 0, true)
+		assertIntPtr(t, "card.DepMS", cRep.Flow.DependencyWaitInPeriod.TotalMS, 0, true)
+		if cRep.Flow.QueueTimeInPeriod.KnownCards != 0 || cRep.Flow.QueueTimeInPeriod.UnknownCards != 0 ||
+			cRep.Flow.DependencyWaitInPeriod.KnownCards != 0 || cRep.Flow.DependencyWaitInPeriod.UnknownCards != 0 {
+			t.Fatalf("pre-creation card flow expected zero queue/dep counts: %+v", cRep.Flow)
+		}
 	}
 
 	proj, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
@@ -1093,6 +1159,351 @@ func TestMetricsRequestNotCreatedAtOrAfterExclusiveTo(t *testing.T) {
 	if proj.Flow.RequestsIncoming != 0 || proj.Flow.RequestsBacklog.Total != 0 ||
 		proj.Flow.RequestQueueTimeInPeriod.TotalCount != 0 || proj.Flow.RequestQueueTimeInPeriod.UnknownCount != 0 {
 		t.Fatalf("future requests leaked into [0, 50) project flow: %+v", proj.Flow)
+	}
+}
+
+func assertClosedTimelineAt65(t *testing.T, s *Store, projID, reqID, cardID string, period MetricsPeriod) {
+	t.Helper()
+	proj, err := s.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: projID, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReq := RequestBacklog{Total: 1, InProgress: 1}
+	if proj.Flow.RequestsBacklog != wantReq || proj.Live.Counts.OpenRequests != wantReq {
+		t.Fatalf("at T65 (%+v) expected %+v, flow=%+v live=%+v", period, wantReq, proj.Flow.RequestsBacklog, proj.Live.Counts.OpenRequests)
+	}
+	if proj.Flow.CardsBacklog.Total != 1 || proj.Flow.CardsBacklog.ByStage["planned"] != 1 {
+		t.Fatalf("at T65 (%+v) flow cards backlog=%+v", period, proj.Flow.CardsBacklog)
+	}
+	if proj.Live.Counts.OpenCards.Total != 1 || proj.Live.Counts.OpenCards.ByStage["planned"] != 1 {
+		t.Fatalf("at T65 (%+v) live open cards=%+v", period, proj.Live.Counts.OpenCards)
+	}
+
+	reqRep, err := s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertClosedReqAt65(t, period, reqRep)
+
+	cardRep, err := s.CardMetrics(t.Context(), CardMetricsQuery{CardID: cardID, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cardRep.Flow.State != "planned" || cardRep.Flow.CompletedAt != nil {
+		t.Fatalf("at T65 (%+v) card flow mismatch: %+v", period, cardRep.Flow)
+	}
+	assertIntPtr(t, "card65.LeadTimeMS", cardRep.Flow.LeadTimeMS, 0, false)
+	assertIntPtr(t, "card65.OpenElapsedMS", cardRep.Flow.OpenElapsedMS, 3000, true)
+	assertIntPtr(t, "card65.PlannedMS", cardRep.Flow.StageTime["planned"].TotalMS, 3000, true)
+	assertIntPtr(t, "card65.QueueMS", cardRep.Flow.QueueTimeInPeriod.TotalMS, 3000, true)
+}
+
+func assertClosedReqAt65(t *testing.T, period MetricsPeriod, reqRep RequestMetricsReport) {
+	t.Helper()
+	if reqRep.Flow.State != "in_progress" || reqRep.Flow.CompletedAt != nil {
+		t.Fatalf("at T65 (%+v) request flow mismatch: %+v", period, reqRep.Flow)
+	}
+	if reqRep.Flow.CardsBacklog.Total != 1 || reqRep.Flow.CardsBacklog.ByStage["planned"] != 1 {
+		t.Fatalf("at T65 (%+v) request cards backlog=%+v", period, reqRep.Flow.CardsBacklog)
+	}
+	if len(reqRep.Cards) != 1 || reqRep.Cards[0].State != "planned" || reqRep.Cards[0].CompletedAt != nil {
+		t.Fatalf("at T65 (%+v) request card summary mismatch: %+v", period, reqRep.Cards)
+	}
+	assertIntPtr(t, "req65.LeadTimeMS", reqRep.Flow.LeadTimeMS, 0, false)
+	assertIntPtr(t, "req65.OpenElapsedMS", reqRep.Flow.OpenElapsedMS, 15000, true)
+	assertIntPtr(t, "req65.Card.LeadTimeMS", reqRep.Cards[0].LeadTimeMS, 0, false)
+	assertIntPtr(t, "req65.Card.OpenElapsedMS", reqRep.Cards[0].OpenElapsedMS, 3000, true)
+}
+
+func assertClosedTimelineBoundaries(t *testing.T, s *Store, projID, reqID, cardID string) {
+	t.Helper()
+	assertReqState := func(period MetricsPeriod, wantState string, wantTodo, wantInProg int) {
+		t.Helper()
+		pRep, err := s.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: projID, Period: period})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pRep.Flow.RequestsBacklog.Todo != wantTodo || pRep.Flow.RequestsBacklog.InProgress != wantInProg {
+			t.Fatalf("period %+v: backlog=%+v", period, pRep.Flow.RequestsBacklog)
+		}
+		rRep, err := s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID, Period: period})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rRep.Flow.State != wantState {
+			t.Fatalf("period %+v: request state=%q want %q", period, rRep.Flow.State, wantState)
+		}
+	}
+	assertReqState(MetricsPeriod{AsOf: tsAt(55)}, "todo", 1, 0)
+	assertReqState(MetricsPeriod{From: tsPtr(0), To: tsPtr(60), AsOf: tsAt(80)}, "todo", 1, 0)
+	assertReqState(MetricsPeriod{From: tsPtr(0), To: tsPtr(60), AsOf: tsAt(60)}, "todo", 1, 0)
+	assertReqState(MetricsPeriod{AsOf: tsAt(60)}, "in_progress", 0, 1)
+	assertReqState(MetricsPeriod{From: tsPtr(0), To: tsPtr(80), AsOf: tsAt(80)}, "in_progress", 0, 1)
+	assertReqState(MetricsPeriod{AsOf: tsAt(80)}, "done", 0, 0)
+
+	for _, period := range []MetricsPeriod{
+		{From: tsPtr(0), To: tsPtr(70), AsOf: tsAt(80)},
+		{From: tsPtr(0), To: tsPtr(70), AsOf: tsAt(70)},
+	} {
+		pRep, err := s.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: projID, Period: period})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pRep.Flow.CardsBacklog.Total != 1 || pRep.Flow.CardsBacklog.ByStage["planned"] != 1 {
+			t.Fatalf("exclusive T70 backlog mismatch for %+v: %+v", period, pRep.Flow.CardsBacklog)
+		}
+		cRep, err := s.CardMetrics(t.Context(), CardMetricsQuery{CardID: cardID, Period: period})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cRep.Flow.State != "planned" || cRep.Flow.CompletedAt != nil {
+			t.Fatalf("exclusive T70 card flow mismatch for %+v: %+v", period, cRep.Flow)
+		}
+		assertIntPtr(t, "card70Excl.OpenElapsedMS", cRep.Flow.OpenElapsedMS, 8000, true)
+		assertIntPtr(t, "card70Excl.LeadTimeMS", cRep.Flow.LeadTimeMS, 0, false)
+	}
+
+	cDone70, err := s.CardMetrics(t.Context(), CardMetricsQuery{CardID: cardID, Period: MetricsPeriod{AsOf: tsAt(70)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cDone70.Flow.State != "done" || cDone70.Flow.CompletedAt == nil {
+		t.Fatalf("inclusive T70 expected done card, got %+v", cDone70.Flow)
+	}
+	assertIntPtr(t, "card70Incl.LeadTimeMS", cDone70.Flow.LeadTimeMS, 8000, true)
+}
+
+func assertLegacyHistoricalAt65(t *testing.T) {
+	b := board(t)
+
+	// 1) Legacy done request without started_at (completed T80) -> unknown at T65.
+	rLegDone := b.create()
+	ca1 := b.start(rLegDone, "coordinator")
+	b.act(rLegDone, "coordinator", "", "start", RequestInput{})
+	cFuture := b.act(rLegDone, "coordinator", "", "add-card", RequestInput{Title: "leg future trans"})
+	b.act(rLegDone, "coordinator", cFuture, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("a", 40), Reason: "ok"})
+	cMid := b.act(rLegDone, "coordinator", "", "add-card", RequestInput{Title: "leg mid trans"})
+	b.act(rLegDone, cMid, cMid, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(rLegDone, "coordinator", cMid, "move", RequestInput{State: "done", ExpectedVersion: 2, Revision: strings.Repeat("b", 40), Reason: "ok"})
+	b.act(rLegDone, "coordinator", "", "close", RequestInput{
+		Revision:     strings.Repeat("b", 40),
+		Verification: "ok",
+		CardVersions: []string{cFuture + "@2", cMid + "@3"},
+	})
+	b.end(ca1)
+	stampRequest(t, b.Store, rLegDone, 50, nil, secPtr(80))
+	stampTransitions(t, b.Store, cFuture, 70)
+	stampTransitions(t, b.Store, cMid, 60, 70)
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE work_requests SET started_at=NULL WHERE id=?`, rLegDone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE request_cards SET created_at=NULL WHERE id IN (?,?)`, cFuture, cMid); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2) Legacy open in_progress request without started_at + no-transition legacy card.
+	rLegOpen := b.create()
+	ca2 := b.start(rLegOpen, "coordinator")
+	b.act(rLegOpen, "coordinator", "", "start", RequestInput{})
+	cNoTrans := b.act(rLegOpen, "coordinator", "", "add-card", RequestInput{Title: "leg no trans"})
+	b.end(ca2)
+	stampRequest(t, b.Store, rLegOpen, 50, nil, nil)
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE work_requests SET started_at=NULL WHERE id=?`, rLegOpen); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE request_cards SET created_at=NULL WHERE id=?`, cNoTrans); err != nil {
+		t.Fatal(err)
+	}
+
+	proj, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: b.project, Period: MetricsPeriod{AsOf: tsAt(65)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proj.Flow.RequestsBacklog != (RequestBacklog{Total: 2, InProgress: 1, UnknownState: 1}) {
+		t.Fatalf("legacy non-strict request backlog mismatch at T65: %+v", proj.Flow.RequestsBacklog)
+	}
+	if proj.Flow.CardsBacklog.Total != 2 || proj.Flow.CardsBacklog.ByStage["development"] != 1 ||
+		proj.Flow.CardsBacklog.ByStage["planned"] != 1 || proj.Flow.CardsBacklog.UnknownCreatedAtCards != 2 ||
+		proj.Flow.CardsBacklog.UnknownExistenceCards != 1 {
+		t.Fatalf("legacy non-strict card backlog mismatch at T65: %+v", proj.Flow.CardsBacklog)
+	}
+
+	assertState := func(reqID string, period MetricsPeriod, want string) {
+		t.Helper()
+		r, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID, Period: period})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Flow.State != want {
+			t.Fatalf("req %s period %+v: got %q want %q", reqID, period, r.Flow.State, want)
+		}
+	}
+	assertCardState := func(cardID string, period MetricsPeriod, want string) {
+		t.Helper()
+		c, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cardID, Period: period})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Flow.State != want {
+			t.Fatalf("card %s period %+v: got %q want %q", cardID, period, c.Flow.State, want)
+		}
+	}
+
+	assertState(rLegDone, MetricsPeriod{AsOf: tsAt(65)}, "unknown")
+	assertState(rLegDone, MetricsPeriod{AsOf: tsAt(80)}, "done")
+	assertState(rLegOpen, MetricsPeriod{AsOf: tsAt(65)}, "in_progress")
+	assertState(rLegOpen, MetricsPeriod{From: tsPtr(0), To: tsPtr(65), AsOf: tsAt(80)}, "unknown")
+
+	assertCardState(cFuture, MetricsPeriod{AsOf: tsAt(65)}, "unknown")
+	assertCardState(cMid, MetricsPeriod{AsOf: tsAt(65)}, "development")
+	assertCardState(cNoTrans, MetricsPeriod{AsOf: tsAt(65)}, "planned")
+	assertCardState(cNoTrans, MetricsPeriod{From: tsPtr(0), To: tsPtr(65), AsOf: tsAt(80)}, "unknown")
+}
+
+func TestMetricsBacklogAndCardFlowRespectAsOfAndExclusiveTo(t *testing.T) {
+	b := board(t)
+	rNew := b.create()
+	ca := b.start(rNew, "coordinator")
+	b.act(rNew, "coordinator", "", "start", RequestInput{})
+	cNew := b.act(rNew, "coordinator", "", "add-card", RequestInput{Title: "timeline card"})
+	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("a", 40), Reason: "ok"})
+	b.act(rNew, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok"})
+	b.end(ca)
+	stampRequest(t, b.Store, rNew, 50, secPtr(60), secPtr(80))
+	stampCard(t, b.Store, cNew, 62)
+	stampTransitions(t, b.Store, cNew, 70)
+
+	assertClosedTimelineAt65(t, b.Store, b.project, rNew, cNew, MetricsPeriod{AsOf: tsAt(65)})
+	assertClosedTimelineAt65(t, b.Store, b.project, rNew, cNew, MetricsPeriod{From: tsPtr(0), To: tsPtr(75), AsOf: tsAt(65)})
+	assertClosedTimelineBoundaries(t, b.Store, b.project, rNew, cNew)
+	t.Run("legacy_rows", assertLegacyHistoricalAt65)
+}
+
+func runMetricsBehindWriter[T any](t *testing.T, db *sql.DB, writeFn func(*sql.Tx) time.Time, readFn func() (T, error)) (time.Time, T) {
+	t.Helper()
+	wtx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wtx.Rollback() }()
+	started := make(chan struct{})
+	type res struct {
+		val T
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		close(started)
+		v, err := readFn()
+		done <- res{val: v, err: err}
+	}()
+	<-started
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case r := <-done:
+		t.Fatalf("metrics read returned before writer commit: %+v %v", r.val, r.err)
+	default:
+	}
+	writtenAt := writeFn(wtx)
+	if err := wtx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	r := <-done
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	return writtenAt, r.val
+}
+
+func assertRunningSnapshotWindow(t *testing.T, label, rawAsOf string, promptAt time.Time, running []LiveRunningItem) {
+	t.Helper()
+	asOf, err := time.Parse(time.RFC3339Nano, rawAsOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asOf.Before(promptAt) {
+		t.Fatalf("%s as_of %s precedes prompt_started_at %s", label, asOf, promptAt)
+	}
+	if len(running) != 1 || running[0].TurnPhase != "running" {
+		t.Fatalf("%s unexpected live running items: %+v", label, running)
+	}
+	item := running[0]
+	if item.PromptStartedAt == nil || *item.PromptStartedAt != promptAt.Format(time.RFC3339Nano) {
+		t.Fatalf("%s prompt_started_at mismatch: got %v want %s", label, item.PromptStartedAt, promptAt.Format(time.RFC3339Nano))
+	}
+	if item.PromptElapsedMS == nil || *item.PromptElapsedMS < 0 {
+		t.Fatalf("%s expected non-negative prompt_elapsed_ms: %+v", label, item)
+	}
+}
+
+func TestMetricsDefaultAsOfWaitsForSnapshot(t *testing.T) {
+	b := board(t)
+	reqID := b.create()
+	ca := b.start(reqID, "coordinator")
+	b.act(reqID, "coordinator", "", "start", RequestInput{})
+	cardID := b.act(reqID, "coordinator", "", "add-card", RequestInput{Title: "snapshot wait"})
+	b.end(ca)
+
+	devClaim := b.start(reqID, cardID)
+	promptAt, projRep := runMetricsBehindWriter(t, b.db, func(wtx *sql.Tx) time.Time {
+		time.Sleep(5 * time.Millisecond)
+		ts := time.Now().UTC()
+		if _, err := wtx.ExecContext(t.Context(),
+			`UPDATE acp_assignments SET phase='running' WHERE request_id=? AND participant=?`,
+			reqID, cardID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wtx.ExecContext(t.Context(),
+			`UPDATE acp_turns SET phase='running', prompt_started_at=? WHERE claim_id=?`,
+			ts.Format(time.RFC3339Nano), devClaim.Claim); err != nil {
+			t.Fatal(err)
+		}
+		return ts
+	}, func() (ProjectMetricsReport, error) {
+		return b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: b.project})
+	})
+	assertRunningSnapshotWindow(t, "ProjectMetrics", projRep.Window.AsOf, promptAt, projRep.Live.Running)
+	if projRep.Effort.Developer.PromptKnownTurns != 1 {
+		t.Fatalf("ProjectMetrics missed concurrent prompt effort: %+v", projRep.Effort.Developer)
+	}
+
+	bumpPrompt := func(wtx *sql.Tx) time.Time {
+		time.Sleep(5 * time.Millisecond)
+		ts := time.Now().UTC()
+		if _, err := wtx.ExecContext(t.Context(),
+			`UPDATE acp_turns SET prompt_started_at=? WHERE claim_id=?`,
+			ts.Format(time.RFC3339Nano), devClaim.Claim); err != nil {
+			t.Fatal(err)
+		}
+		return ts
+	}
+	reqPromptAt, reqRep := runMetricsBehindWriter(t, b.db, bumpPrompt, func() (RequestMetricsReport, error) {
+		return b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID})
+	})
+	assertRunningSnapshotWindow(t, "RequestMetrics", reqRep.Window.AsOf, reqPromptAt, reqRep.Live.Running)
+
+	cardPromptAt, cardRep := runMetricsBehindWriter(t, b.db, bumpPrompt, func() (CardMetricsReport, error) {
+		return b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cardID})
+	})
+	assertRunningSnapshotWindow(t, "CardMetrics", cardRep.Window.AsOf, cardPromptAt, cardRep.Live.Running)
+
+	agentClaimAt, agentRep := runMetricsBehindWriter(t, b.db, func(wtx *sql.Tx) time.Time {
+		time.Sleep(5 * time.Millisecond)
+		ts := time.Now().UTC()
+		if _, err := wtx.ExecContext(t.Context(),
+			`UPDATE acp_turns SET claimed_at=?, prompt_started_at=? WHERE claim_id=?`,
+			ts.Format(time.RFC3339Nano), ts.Add(time.Millisecond).Format(time.RFC3339Nano), devClaim.Claim); err != nil {
+			t.Fatal(err)
+		}
+		return ts.Add(time.Millisecond)
+	}, func() (AgentMetricsReport, error) {
+		return b.AgentMetrics(t.Context(), AgentMetricsQuery{CardID: cardID})
+	})
+	if agentAsOf, err := time.Parse(time.RFC3339Nano, agentRep.Window.AsOf); err != nil || agentAsOf.Before(agentClaimAt) {
+		t.Fatalf("AgentMetrics as_of %s precedes committed turn %s (err=%v)", agentRep.Window.AsOf, agentClaimAt, err)
+	}
+	if agentRep.Totals.Effort.ClaimedTurns != 1 || agentRep.Totals.Effort.OpenTurns != 1 {
+		t.Fatalf("AgentMetrics effort missed concurrent turn: %+v", agentRep.Totals.Effort)
 	}
 }
 

@@ -4,7 +4,7 @@ This document specifies the SQLite-backed metric projections implemented in [`in
 
 ## Store Projection Entry Points
 
-All projections execute inside a single `ReadOnly` SQLite transaction and evaluate live state and historical intervals against one consistent UTC `as_of` timestamp.
+All projections execute inside a single `ReadOnly` SQLite transaction; when `as_of` is omitted, the store captures `time.Now().UTC()` after acquiring the database connection and establishing that transaction's read snapshot, so live state and historical intervals evaluate against one consistent committed snapshot.
 
 | Store Method | Query Type | Report Type | Suggested CLI View |
 | --- | --- | --- | --- |
@@ -17,12 +17,12 @@ All projections execute inside a single `ReadOnly` SQLite transaction and evalua
 
 ## Observation Time (`as_of`) and Half-Open Periods (`[from, to)`)
 
-- **`as_of`**: defaults to `time.Now().UTC()` when omitted. All open intervals (`open` turns, open requests/cards, unanswered decisions, active blocks, current stage segments) end at `as_of`.
+- **`as_of`**: defaults to `time.Now().UTC()` captured inside the store's `ReadOnly` SQLite transaction after acquiring the database connection and establishing the read snapshot. All open intervals (`open` turns, open requests/cards, unanswered decisions, active blocks, current stage segments) end at `as_of`.
 - **Half-open window `[from, to)`**:
   - When both `from` and `to` are provided, `to` must be strictly after `from`.
   - When `to <= as_of`, discrete point events satisfy `from <= ts < to` (or `ts < to` if `from` is nil), and continuous intervals clip to `[max(start, from), min(end, to))`. Adjacent periods `[T0, T1)` and `[T1, T2)` therefore partition point events and interval durations with zero double counting or gaps.
   - When `to` is nil or `to > as_of`, observations cannot exceed `as_of`: point events satisfy `ts <= as_of` (and `>= from` if set), and intervals clip to `[from, as_of]`.
-  - **`live` snapshot**: `ProjectMetrics`, `RequestMetrics`, and `CardMetrics` always compute `live` at `as_of`, independent of `[from, to)`, because `acp_assignments` holds current scheduling state only.
+  - **`live` snapshot**: `ProjectMetrics`, `RequestMetrics`, and `CardMetrics` compute `live` against `as_of`, independent of `[from, to)`, because `acp_assignments` holds current scheduling state only. Because omitted `as_of` is captured inside the read transaction after pinning the SQLite snapshot, `live` cannot observe claims or prompt starts committed after `window.as_of`.
 
 ## Live Monitoring (`live`)
 
@@ -40,18 +40,19 @@ At `as_of`, `live` exposes five operational queues/states plus summary counts:
 ## Flow, Backlog, Elapsed vs Effort, and Stage Time
 
 - **Requests**:
-  - `RequestMetrics` and `CardMetrics` return `flow.state = "not_created"` with `lead_time_ms: null`, `open_elapsed_ms: null`, and `queue_time_total_ms: null` when the queried period ends at or before `created_at` (including exclusive historical `to == created_at` and `as_of < created_at`).
+  - `RequestMetrics` returns `flow.state = "not_created"` with `started_at: null`, `completed_at: null`, `lead_time_ms: null`, `open_elapsed_ms: null`, `queue_time_total_ms: null`, and `queue_time_in_period_ms: 0` when the queried period ends at or before `created_at` (including exclusive historical `to == created_at` and `as_of < created_at`).
   - `requests_incoming`: requests with `work_requests` `created_at` in the window.
   - `requests_completed`: requests with `state = 'done'` and `result.created_at` in the window.
-  - `requests_backlog`: requests open at `end_at` (`created_at < to` and not `completed < to` when `to <= as_of`, or currently open at `as_of`), broken down into `todo`, `in_progress`, and `unknown_state` (legacy pre-v11 started/done requests with `started_at IS NULL` evaluated at a historical `to < as_of`).
+  - `requests_backlog`: requests open at `end_at` (`created_at < end_at` and not `completed_at < end_at` when `to <= as_of`, or `created_at <= as_of` and not `completed_at <= as_of` otherwise), with state derived from timestamps (`todo`, `in_progress`, and `unknown_state` for legacy pre-v11 rows lacking `started_at` when evaluated under `to <= as_of` or with `completed_at` after `as_of`, while preserving `in_progress` at non-strict `as_of` when `completed_at IS NULL` and current state is `in_progress`).
   - `completed_request_lead_time`: full lifetime `completed_at - created_at` for requests completed in the window.
   - `open_request_elapsed`: `end_at - created_at` for requests in `requests_backlog`.
   - `completed_request_queue_time`: `started_at - created_at` for requests completed in the window (`unknown_count` incremented if `started_at IS NULL`).
   - `request_queue_time_in_period`: `[created_at, started_at or as_of)` clipped to `[from, to)` (`unknown_count` incremented if `started_at IS NULL` and state is not `todo`).
 - **Cards**:
+  - `CardMetrics` (and `RequestMetrics.cards[]`) returns `state = "not_created"` with `completed_at: null`, `lead_time_ms: null`, `open_elapsed_ms: null`, and zeroed `queue_time_in_period`, `dependency_wait_in_period`, and `stage_time` buckets (`{"total_ms": 0, "known_cards": 0, "unknown_cards": 0}`) when the queried period ends at or before `created_at` (including exclusive historical `to == created_at` and `as_of < created_at`).
   - `cards_incoming`: cards with non-null `created_at` in the window; `cards_incoming_unknown_created` counts project/request cards lacking `created_at` (pre-v11 legacy rows).
   - `cards_completed`: cards entering final `"done"` state in the window (`cards_completed_unknown_time` if `state = 'done'` lacks a `"done"` transition).
-  - `cards_backlog`: open cards at `end_at` across the 6 active stages (`planned`, `development`, `review`, `testing`, `pull_request`, `release`). Live backlog (`as_of`) always counts known current cards even if `created_at IS NULL`, reporting `unknown_created_at_cards`. Historical `to < as_of` counts pre-v11 cards that transitioned before `to` and reports those with neither `created_at` nor pre-`to` transitions in `unknown_existence_cards`.
+  - `cards_backlog`: open cards at `end_at` across the 6 active stages (`planned`, `development`, `review`, `testing`, `pull_request`, `release`), replaying card transitions through `end_at` (`< to` when `to <= as_of`, or `<= as_of` otherwise). Pre-v11 cards lacking `created_at` replay transitions through `end_at` and report `unknown_created_at_cards`; if all transitions occur after `end_at` (or under `to <= as_of` with no transitions) they are counted in `unknown_existence_cards` (and `CardFlow.state = "unknown"`), while at non-strict `as_of` with zero transitions they keep current stage under `unknown_created_at_cards`.
   - `card_stage_time`: clipped duration per active stage (`planned`, `development`, `review`, `testing`, `pull_request`, `release`) with `known_cards` and `unknown_cards`. `total_ms` is `null` if and only if `known_cards == 0 && unknown_cards > 0`, and `0` when no cards touched that stage.
   - **`planned` split (`card_queue_time_in_period` vs `card_dependency_wait_in_period`)**: within clipped `planned` intervals, the union of sub-intervals where any `depends_on` card is not yet in `"done"` forms `dependency_wait_in_period`; its complement (`planned - dependency_wait`) forms `queue_time_in_period`. Multiple unfinished dependencies are merged before summing so `queue_time + dependency_wait == planned_time` without double counting.
 - **Elapsed vs Active Agent Effort (`effort`)**:
@@ -144,7 +145,7 @@ All four read-only metrics endpoints are mounted strictly under the owner-only `
 | `GET /v1/stats/agents` | `project_id`, `request_id`, `card_id`, `role`, `adapter`, `profile_key`, `model`, `from`, `to` | `AgentMetricsReport` |
 
 - **Owner authentication only**: `api.Protect` enforces `Authorization: Bearer <owner-token>`. Missing/wrong credentials, scoped ACP request assignment credentials (with or without `X-Artel-Participant`), observer credentials, and delivery credentials all receive HTTP `401`.
-- **Window parameters (`from`, `to`) and `as_of`**: `from` and `to` accept optional RFC3339 timestamps with optional fractional seconds and timezone offsets (`Z` or `±HH:MM`, URL-encoded when `+` is used). `to` must be strictly after `from` when both are supplied. Client `as_of` query parameters are rejected (`400`); `window.as_of` is always the server-observed UTC snapshot timestamp because `acp_assignments` stores current scheduling state only.
+- **Window parameters (`from`, `to`) and `as_of`**: `from` and `to` accept optional RFC3339 timestamps with optional fractional seconds and timezone offsets (`Z` or `±HH:MM`, URL-encoded when `+` is used). `to` must be strictly after `from` when both are supplied. Client `as_of` query parameters are rejected (`400`); `window.as_of` is captured server-side inside the `ReadOnly` SQLite transaction after acquiring the database connection and establishing its snapshot, because `acp_assignments` stores current scheduling state only.
 - **Strict query validation**: unknown, empty, duplicate, or semicolon-delimited query parameters and invalid UUIDs/tokens return HTTP `400`. Missing projects, requests, cards, or mismatched `request_id`/`project_id`/`card_id` scopes return HTTP `404`.
 
 ## `artelctl stats` CLI Reference and Examples
@@ -240,7 +241,20 @@ Nullable usage counters, explicit zero vs missing data, overflow signaling, and 
 Key JSON invariants:
 - `cached_read_tokens.total == 0` with `reported_turns == 1` indicates an adapter explicitly reported `0`, whereas `cached_write_tokens.total == null` with `reported_turns == 0` means no adapter reported that field.
 - `total_tokens.total == null` with `overflow == true` signals the reported sum exceeded signed 64-bit integer range (or `+Inf`/`NaN` for `CurrencyCost`) while retaining exact coverage counts.
-- In historical windows where `to <= created_at`, `RequestFlow.state` and `CardFlow.state` return `"not_created"` with `lead_time_ms: null` and `open_elapsed_ms: null`.
+- In periods ending at or before creation (`to <= created_at` or `as_of < created_at`), `RequestFlow` returns `state: "not_created"` with `lead_time_ms: null`, `open_elapsed_ms: null`, `queue_time_total_ms: null`, and `queue_time_in_period_ms: 0`, whereas `CardFlow` returns `state: "not_created"` with `queue_time_in_period` and `dependency_wait_in_period` zeroed:
+
+```json
+{
+  "state": "not_created",
+  "depends_on": [],
+  "created_at": "2026-12-12T10:01:02Z",
+  "completed_at": null,
+  "lead_time_ms": null,
+  "open_elapsed_ms": null,
+  "queue_time_in_period": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0},
+  "dependency_wait_in_period": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0}
+}
+```
 
 ## Isolated Verification Scenario
 

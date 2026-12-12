@@ -1,6 +1,9 @@
 package api
 
 import (
+	"database/sql"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -367,11 +370,17 @@ func TestStatsEndpointsValidationAndAuthBoundaries(t *testing.T) {
 
 	// Missing / mismatched resources return 404.
 	missingID := uuid.NewV4().String()
+	otherProj := eventProject(t, sf.store)
 	sf.call(sf.owner, "GET", "/v1/stats/projects/"+missingID, "", nil, 404)
 	sf.call(sf.owner, "GET", "/v1/stats/requests/"+missingID, "", nil, 404)
 	sf.call(sf.owner, "GET", "/v1/stats/tasks/"+missingID, "", nil, 404)
 	sf.call(sf.owner, "GET", "/v1/stats/tasks/"+sf.cardDone+"?request_id="+sf.reqLive, "", nil, 404)
 	sf.call(sf.owner, "GET", "/v1/stats/agents?project_id="+missingID, "", nil, 404)
+	sf.call(sf.owner, "GET", "/v1/stats/agents?request_id="+missingID, "", nil, 404)
+	sf.call(sf.owner, "GET", "/v1/stats/agents?card_id="+missingID, "", nil, 404)
+	sf.call(sf.owner, "GET", "/v1/stats/agents?project_id="+otherProj+"&request_id="+sf.reqDone, "", nil, 404)
+	sf.call(sf.owner, "GET", "/v1/stats/agents?request_id="+sf.reqLive+"&card_id="+sf.cardDone, "", nil, 404)
+	sf.call(sf.owner, "GET", "/v1/stats/agents?project_id="+otherProj+"&card_id="+sf.cardDone, "", nil, 404)
 
 	// Scoped ACP credentials (with and without X-Artel-Participant), observer credential, and bad tokens get 401.
 	coordNoHdr := app.RequestCredential{Token: sf.coordCred.Token}
@@ -393,4 +402,131 @@ func TestStatsEndpointsValidationAndAuthBoundaries(t *testing.T) {
 	// Scoped ACP credentials retain their normal /acp/v1/requests access.
 	sf.call(sf.coordCred, "GET", "/acp/v1/requests/"+sf.reqDone, "", nil, 200)
 	sf.call(sf.devCred, "GET", "/acp/v1/requests/"+sf.reqDone+"/cards/"+sf.cardDone, "", nil, 200)
+
+	// Operational lookup errors in verifyAgentQueryRefs propagate as 500 instead of 404.
+	rawDB, err := sql.Open("sqlite", sf.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	if _, err := rawDB.ExecContext(t.Context(), `PRAGMA busy_timeout=5000; PRAGMA foreign_keys=OFF; DROP TABLE request_cards;`); err != nil {
+		t.Fatal(err)
+	}
+	sf.call(sf.owner, "GET", "/v1/stats/agents?card_id="+sf.cardDone, "", nil, 500)
+	if _, err := rawDB.ExecContext(t.Context(), `DROP TABLE work_requests;`); err != nil {
+		t.Fatal(err)
+	}
+	sf.call(sf.owner, "GET", "/v1/stats/agents?request_id="+sf.reqDone, "", nil, 500)
+}
+
+func runHTTPStatsBehindClaim(t *testing.T, sf *workAPI, path string) (time.Time, *store.ACPAssignment, []byte) {
+	t.Helper()
+	inTx := make(chan struct{})
+	release := make(chan struct{})
+	type claimRes struct {
+		claim *store.ACPAssignment
+		err   error
+	}
+	claimDone := make(chan claimRes, 1)
+	go func() {
+		c, err := sf.store.ClaimACPWithProfile(t.Context(), sf.project, func(string, string) store.ACPTurnProfile {
+			close(inTx)
+			<-release
+			m := "gpt-6.2-astra"
+			return store.ACPTurnProfile{Key: "coord-prof", Model: &m}
+		})
+		claimDone <- claimRes{claim: c, err: err}
+	}()
+	<-inTx
+
+	httpStarted := make(chan struct{})
+	httpDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequestWithContext(t.Context(), "GET", path, nil)
+		req.Host = "127.0.0.1:7331"
+		req.Header.Set("Authorization", "Bearer "+sf.owner.Token)
+		rec := httptest.NewRecorder()
+		close(httpStarted)
+		sf.handler.ServeHTTP(rec, req)
+		httpDone <- rec
+	}()
+	<-httpStarted
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case rec := <-httpDone:
+		t.Fatalf("HTTP stats %s returned before writer committed: status=%d body=%s", path, rec.Code, rec.Body.String())
+	default:
+	}
+	beforeRelease := time.Now().UTC()
+	close(release)
+
+	cr := <-claimDone
+	if cr.err != nil || cr.claim == nil {
+		t.Fatalf("claim failed: %+v %v", cr.claim, cr.err)
+	}
+	rec := <-httpDone
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s status=%d body=%s", path, rec.Code, rec.Body.String())
+	}
+	return beforeRelease, cr.claim, rec.Body.Bytes()
+}
+
+func assertAsOfNotBeforeWriter(t *testing.T, label, rawAsOf string, beforeRelease time.Time, claim *store.ACPAssignment, running []store.LiveRunningItem) {
+	t.Helper()
+	asOf, err := time.Parse(time.RFC3339Nano, rawAsOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asOf.Before(beforeRelease) || asOf.Before(claim.ClaimedAt) {
+		t.Fatalf("%s window.as_of %s precedes writer commit (%s) or claim (%s)", label, asOf, beforeRelease, claim.ClaimedAt)
+	}
+	if len(running) != 1 || running[0].ClaimID != claim.Claim {
+		t.Fatalf("%s unexpected live running items: %+v", label, running)
+	}
+	if running[0].ElapsedMS == nil || *running[0].ElapsedMS < 0 {
+		t.Fatalf("%s negative elapsed_ms: %+v", label, running[0])
+	}
+}
+
+func TestStatsHTTPDefaultAsOfWaitsBehindWriter(t *testing.T) {
+	sf := workAPI{
+		t:     t,
+		path:  filepath.Join(t.TempDir(), "artel.sqlite"),
+		owner: app.RequestCredential{Token: strings.Repeat("f", 64)},
+	}
+	sf.reopen()
+	t.Cleanup(func() { _ = sf.store.Close() })
+	sf.project = eventProject(t, sf.store)
+	reqObj := workDecode[domain.Request](t, sf.call(sf.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": sf.project,
+		"goal":       "Wait for snapshot as_of",
+	}, 200))
+
+	beforeRelease, coordClaim, projBody := runHTTPStatsBehindClaim(t, &sf, "/v1/stats/projects/"+sf.project)
+	projRep := workDecode[store.ProjectMetricsReport](t, projBody)
+	assertAsOfNotBeforeWriter(t, "project", projRep.Window.AsOf, beforeRelease, coordClaim, projRep.Live.Running)
+	if projRep.Effort.Coordinator.ClaimedTurns != 1 {
+		t.Fatalf("expected coordinator claim in effort: %+v", projRep.Effort.Coordinator)
+	}
+
+	coord := workDecode[app.RequestCredential](t, sf.call(sf.owner, "GET", "/acp/v1/requests/"+reqObj.ID+"/credentials/coordinator", "", nil, 200))
+	codex := "codex"
+	if err := sf.store.StartACPPromptWithMeta(t.Context(), coordClaim, "sess-coord", "coord-prof", store.ACPTurnStart{Adapter: &codex}); err != nil {
+		t.Fatal(err)
+	}
+	sf.call(coord, "POST", "/acp/v1/requests/"+reqObj.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200)
+	card := workDecode[domain.RequestCard](t, sf.call(coord, "POST", "/acp/v1/requests/"+reqObj.ID+"/cards", uuid.NewV4().String(), map[string]string{"title": "concurrent card"}, 200))
+	if err := sf.store.FinishACPWithObservation(t.Context(), coordClaim, "", store.ACPTurnFinish{PromptFinished: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeDevRelease, devClaim, reqBody := runHTTPStatsBehindClaim(t, &sf, "/v1/stats/requests/"+reqObj.ID)
+	if devClaim.Participant != card.ID {
+		t.Fatalf("expected developer claim for %s, got %+v", card.ID, devClaim)
+	}
+	reqRep := workDecode[store.RequestMetricsReport](t, reqBody)
+	assertAsOfNotBeforeWriter(t, "request", reqRep.Window.AsOf, beforeDevRelease, devClaim, reqRep.Live.Running)
+	if len(reqRep.Cards) != 1 || reqRep.Cards[0].CardID != card.ID || reqRep.Cards[0].DeveloperEffort.ClaimedTurns != 1 {
+		t.Fatalf("unexpected request card effort after concurrent claim: %+v", reqRep.Cards)
+	}
 }
