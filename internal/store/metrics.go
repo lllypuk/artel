@@ -889,10 +889,218 @@ func applyQueuedSuppressionFloors(eligible time.Time, a loadedAssignment, ds met
 	return eligible, true
 }
 
+func isDeveloperWorkStage(state string) bool {
+	return state == "planned" || state == "development"
+}
+
+func developerQueuedBounds(req loadedRequest, c loadedCard, ds metricsDataset, consumedAt, idleFloor *time.Time, dirSince, asOf time.Time) (minStart, horizon time.Time) {
+	minStart, horizon = dirSince, dirSince
+	expand := func(ts time.Time) {
+		if ts.Before(minStart) {
+			minStart = ts
+		}
+		if ts.After(horizon) {
+			horizon = ts
+		}
+	}
+	expand(asOf)
+	expand(req.CreatedAt)
+	for _, opt := range []*time.Time{req.StartedAt, c.CreatedAt, consumedAt, idleFloor} {
+		if opt != nil {
+			expand(*opt)
+		}
+	}
+	for _, tr := range ds.transitions[c.ID] {
+		expand(tr.CreatedAt)
+	}
+	for _, depID := range c.DependsOn {
+		for _, tr := range ds.transitions[depID] {
+			expand(tr.CreatedAt)
+		}
+	}
+	return minStart.Add(-time.Second), horizon.Add(time.Nanosecond)
+}
+
+func developerWorkWakeBounds(a loadedAssignment, c loadedCard, ds metricsDataset, consumedAt *time.Time, minStart time.Time) (defStart time.Time, hasDef bool, posStart time.Time, hasPos bool) {
+	consider := func(ts time.Time, allowConsumed bool) {
+		if !allowConsumed && consumedAt != nil && !ts.After(*consumedAt) {
+			return
+		}
+		if !hasDef || ts.Before(defStart) {
+			defStart = ts
+			hasDef = true
+		}
+	}
+	if consumedAt == nil || a.Consumed == 0 {
+		if c.CreatedAt != nil {
+			consider(*c.CreatedAt, a.Consumed == 0)
+		} else {
+			posStart = minStart
+			hasPos = true
+		}
+	}
+	for _, tr := range ds.transitions[c.ID] {
+		if tr.Author == domain.Coordinator && isDeveloperWorkStage(tr.To) {
+			consider(tr.CreatedAt, false)
+		}
+	}
+	if hasDef {
+		if !hasPos || defStart.Before(posStart) {
+			posStart = defStart
+			hasPos = true
+		}
+	} else if !hasPos {
+		posStart = minStart
+		hasPos = true
+	}
+	return defStart, hasDef, posStart, hasPos
+}
+
+func cardNonWorkStageIntervals(c loadedCard, trs []loadedTransition, start, horizon time.Time) (definite, possible []timeInterval) {
+	full := []timeInterval{{start: start, end: horizon}}
+	if len(trs) == 0 {
+		if isDeveloperWorkStage(c.State) {
+			return nil, nil
+		}
+		return nil, full
+	}
+	addSeg := func(segStart, segEnd time.Time, state string, target *[]timeInterval) {
+		if isDeveloperWorkStage(state) {
+			return
+		}
+		if segStart.Before(start) {
+			segStart = start
+		}
+		if segEnd.After(horizon) {
+			segEnd = horizon
+		}
+		if segEnd.After(segStart) {
+			*target = append(*target, timeInterval{start: segStart, end: segEnd})
+		}
+	}
+	addSeg(start, trs[0].CreatedAt, trs[0].From, &definite)
+	addSeg(start, trs[0].CreatedAt, trs[0].From, &possible)
+	for i, tr := range trs {
+		segStart := tr.CreatedAt
+		segEnd := horizon
+		if i+1 < len(trs) {
+			segEnd = trs[i+1].CreatedAt
+		}
+		if segEnd.Before(segStart) {
+			segEnd = segStart
+		}
+		if i == len(trs)-1 && isDeveloperWorkStage(c.State) != isDeveloperWorkStage(tr.To) {
+			nonWork := c.State
+			if isDeveloperWorkStage(nonWork) {
+				nonWork = tr.To
+			}
+			addSeg(segStart, segEnd, nonWork, &possible)
+			continue
+		}
+		addSeg(segStart, segEnd, tr.To, &definite)
+		addSeg(segStart, segEnd, tr.To, &possible)
+	}
+	return definite, possible
+}
+
+func depUnfinishedIntervalsForQueued(dep loadedCard, exists bool, trs []loadedTransition, start, horizon time.Time) (definite, possible []timeInterval) {
+	definite, possible = depUnfinishedIntervals(dep, exists, trs, start, horizon)
+	if exists && len(trs) > 0 && trs[0].From == "done" && trs[0].CreatedAt.After(start) {
+		end := trs[0].CreatedAt
+		if end.After(horizon) {
+			end = horizon
+		}
+		if end.After(start) {
+			possible = append(possible, timeInterval{start: start, end: end})
+		}
+	}
+	return definite, possible
+}
+
+func developerWorkEligibleIntervals(a loadedAssignment, req loadedRequest, c loadedCard, ds metricsDataset, consumedAt *time.Time, minStart, horizon time.Time) (definite, possible []timeInterval) {
+	full := []timeInterval{{start: minStart, end: horizon}}
+	defWake, hasDefWake, posWake, hasPosWake := developerWorkWakeBounds(a, c, ds, consumedAt, minStart)
+	defNonStage, posNonStage := cardNonWorkStageIntervals(c, ds.transitions[c.ID], minStart, horizon)
+
+	var defExcl, posExcl []timeInterval
+	if !hasDefWake {
+		defExcl = append(defExcl, full...)
+	} else if defWake.After(minStart) {
+		defExcl = append(defExcl, timeInterval{start: minStart, end: defWake})
+	}
+	if !hasPosWake {
+		posExcl = append(posExcl, full...)
+	} else if posWake.After(minStart) {
+		posExcl = append(posExcl, timeInterval{start: minStart, end: posWake})
+	}
+	if req.StartedAt != nil && req.StartedAt.After(minStart) {
+		startedExcl := timeInterval{start: minStart, end: *req.StartedAt}
+		defExcl = append(defExcl, startedExcl)
+		posExcl = append(posExcl, startedExcl)
+	}
+	defExcl = append(defExcl, posNonStage...)
+	posExcl = append(posExcl, defNonStage...)
+	for _, depID := range c.DependsOn {
+		dep, exists := ds.cardByID[depID]
+		defUnf, posUnf := depUnfinishedIntervalsForQueued(dep, exists, ds.transitions[depID], minStart, horizon)
+		defExcl = append(defExcl, posUnf...)
+		posExcl = append(posExcl, defUnf...)
+	}
+	return subtractIntervals(full, defExcl), subtractIntervals(full, posExcl)
+}
+
+func resolveDirectedDeveloperQueuedSince(a loadedAssignment, req loadedRequest, ds metricsDataset, consumedAt, idleFloor *time.Time, asOf time.Time) *time.Time {
+	dirSince, dirOK := earliestDirectedWake(a, ds, consumedAt, asOf)
+	if !dirOK {
+		return nil
+	}
+	c, exists := ds.cardByID[a.Participant]
+	if a.Wake <= a.Consumed || req.State != "in_progress" || !exists {
+		finalSince, ok := applyQueuedSuppressionFloors(dirSince, a, ds, idleFloor, asOf)
+		if !ok {
+			return nil
+		}
+		return &finalSince
+	}
+	minStart, horizon := developerQueuedBounds(req, c, ds, consumedAt, idleFloor, dirSince, asOf)
+	defWork, posWork := developerWorkEligibleIntervals(a, req, c, ds, consumedAt, minStart, horizon)
+	directedIV := timeInterval{start: dirSince, end: horizon}
+	defStart, okDef := continuousWaitStart(append(defWork, directedIV), horizon)
+	posStart, okPos := continuousWaitStart(append(posWork, directedIV), horizon)
+	if !okDef || !okPos {
+		return nil
+	}
+	defFinal, okDef := applyQueuedSuppressionFloors(defStart, a, ds, idleFloor, asOf)
+	posFinal, okPos := applyQueuedSuppressionFloors(posStart, a, ds, idleFloor, asOf)
+	if !okDef || !okPos || !defFinal.Equal(posFinal) {
+		return nil
+	}
+	return &defFinal
+}
+
+func resolveWorkWakeSince(a loadedAssignment, req loadedRequest, ds metricsDataset, timelines map[string]cardTimeline, consumedAt *time.Time, asOf time.Time) (active bool, since time.Time, ok bool) {
+	if a.Wake <= a.Consumed {
+		return false, time.Time{}, true
+	}
+	if a.Participant == domain.Coordinator {
+		wSince, wOK := earliestCoordinatorWorkWake(req, ds, consumedAt, asOf)
+		return true, wSince, wOK
+	}
+	c, exists := ds.cardByID[a.Participant]
+	if !exists || req.State != "in_progress" || !isDeveloperWorkStage(c.State) || !cardDepsDone(c, ds) {
+		return false, time.Time{}, true
+	}
+	wSince, wOK := earliestDeveloperWorkWake(a, req, c, ds, timelines, consumedAt, asOf)
+	return true, wSince, wOK
+}
+
 func resolveQueuedSince(a loadedAssignment, req loadedRequest, ds metricsDataset, timelines map[string]cardTimeline, turns []loadedTurn, asOf time.Time) *time.Time {
 	consumedAt, idleFloor, ok := queuedConsumptionBoundary(a, turns)
 	if !ok {
 		return nil
+	}
+	if a.Directed && a.Participant != domain.Coordinator {
+		return resolveDirectedDeveloperQueuedSince(a, req, ds, consumedAt, idleFloor, asOf)
 	}
 	var hasEligible bool
 	var eligibleSince time.Time
@@ -904,29 +1112,13 @@ func resolveQueuedSince(a loadedAssignment, req loadedRequest, ds metricsDataset
 		eligibleSince = dirSince
 		hasEligible = true
 	}
-	workActive := a.Wake > a.Consumed
-	if workActive && a.Participant != domain.Coordinator {
-		c, exists := ds.cardByID[a.Participant]
-		workActive = exists && req.State == "in_progress" && (c.State == "planned" || c.State == "development") && cardDepsDone(c, ds)
-		if workActive {
-			wSince, wOK := earliestDeveloperWorkWake(a, req, c, ds, timelines, consumedAt, asOf)
-			if !wOK {
-				return nil
-			}
-			if !hasEligible || wSince.Before(eligibleSince) {
-				eligibleSince = wSince
-				hasEligible = true
-			}
-		}
-	} else if workActive {
-		wSince, wOK := earliestCoordinatorWorkWake(req, ds, consumedAt, asOf)
-		if !wOK {
-			return nil
-		}
-		if !hasEligible || wSince.Before(eligibleSince) {
-			eligibleSince = wSince
-			hasEligible = true
-		}
+	workActive, wSince, wOK := resolveWorkWakeSince(a, req, ds, timelines, consumedAt, asOf)
+	if !wOK {
+		return nil
+	}
+	if workActive && (!hasEligible || wSince.Before(eligibleSince)) {
+		eligibleSince = wSince
+		hasEligible = true
 	}
 	if !hasEligible {
 		return nil

@@ -1871,6 +1871,383 @@ func TestMetricsQueuedSinceContinuousEligibilityAndSuppressors(t *testing.T) {
 	assertQueuedLegacyBlockParity(t, s, pMix, rMix, cMix, cSib)
 }
 
+func queuedItemFromList(items []LiveQueuedItem, participant string) (LiveQueuedItem, bool) {
+	for _, item := range items {
+		if item.Participant == participant {
+			return item, true
+		}
+	}
+	return LiveQueuedItem{}, false
+}
+
+func assertQueuedAtAsOf(t *testing.T, label string, item LiveQueuedItem, ok bool, wantReason string, wantSinceSec *int64, asOfSec int64) {
+	t.Helper()
+	if !ok {
+		t.Fatalf("%s: missing from live.queued", label)
+	}
+	if wantReason != "" && item.QueueReason != wantReason {
+		t.Fatalf("%s: queue_reason=%q, want %q", label, item.QueueReason, wantReason)
+	}
+	if wantSinceSec == nil {
+		if item.QueuedSince != nil || item.ElapsedMS != nil {
+			gotSince := "<nil>"
+			if item.QueuedSince != nil {
+				gotSince = *item.QueuedSince
+			}
+			t.Fatalf("%s: want nil queued_since/elapsed_ms, got queued_since=%s elapsed=%v", label, gotSince, item.ElapsedMS)
+		}
+		return
+	}
+	wantStr := tsStr(*wantSinceSec)
+	wantEl := (asOfSec - *wantSinceSec) * 1000
+	if item.QueuedSince == nil || *item.QueuedSince != wantStr {
+		gotSince := "<nil>"
+		if item.QueuedSince != nil {
+			gotSince = *item.QueuedSince
+		}
+		t.Fatalf("%s: want queued_since=%s, got %s", label, wantStr, gotSince)
+	}
+	assertIntPtr(t, label+".ElapsedMS", item.ElapsedMS, wantEl, true)
+}
+
+func assertAllViewsQueued(t *testing.T, s *Store, projID, reqID, cardID, label, wantReason string, wantSinceSec *int64, asOfSec int64) {
+	t.Helper()
+	period := MetricsPeriod{AsOf: tsAt(asOfSec)}
+
+	projRep, err := s.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: projID, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pItem, pOK := queuedItemFromList(projRep.Live.Queued, cardID)
+	assertQueuedAtAsOf(t, label+".Project", pItem, pOK, wantReason, wantSinceSec, asOfSec)
+
+	reqRep, err := s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rItem, rOK := queuedItemFromList(reqRep.Live.Queued, cardID)
+	assertQueuedAtAsOf(t, label+".Request", rItem, rOK, wantReason, wantSinceSec, asOfSec)
+
+	cardRep, err := s.CardMetrics(t.Context(), CardMetricsQuery{CardID: cardID, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cItem, cOK := queuedItemFromList(cardRep.Live.Queued, cardID)
+	assertQueuedAtAsOf(t, label+".Card", cItem, cOK, wantReason, wantSinceSec, asOfSec)
+}
+
+type overlapGapCaseIDs struct {
+	projID            string
+	reqID             string
+	cOverlap          string
+	cGap              string
+	cTouch            string
+	cRecomp           string
+	cRecompGap        string
+	cMultiOverlap     string
+	cStageExitOverlap string
+	cStageExitGap     string
+}
+
+func setupOverlapGapCase(t *testing.T, s *Store) overlapGapCaseIDs {
+	t.Helper()
+	p, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-overlap-gap"))
+	b := workBoard{t, s, p.ID}
+	r := b.create()
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	rev := strings.Repeat("a", 40)
+
+	dOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dOverlap"})
+	dGap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dGap"})
+	dTouch := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dTouch"})
+	dRecomp := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dRecomp"})
+	dRecompGap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dRecompGap"})
+	dStable := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dStable"})
+	dStageDep := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dStageDep"})
+
+	for _, id := range []string{dOverlap, dGap, dTouch, dRecomp, dRecompGap, dStable, dStageDep} {
+		moveCard(b, r, "coordinator", id, "done", 1, rev, "dep done")
+	}
+
+	cOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cOverlap", DependsOn: []string{dOverlap}})
+	cGap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cGap", DependsOn: []string{dGap}})
+	cTouch := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cTouch", DependsOn: []string{dTouch}})
+	cRecomp := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cRecomp", DependsOn: []string{dRecomp}})
+	cRecompGap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cRecompGap", DependsOn: []string{dRecompGap}})
+	cMultiOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cMultiOverlap", DependsOn: []string{dStable, dOverlap}})
+	cStageExitOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cStageExitOverlap", DependsOn: []string{dStageDep}})
+	cStageExitGap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cStageExitGap", DependsOn: []string{dStageDep}})
+
+	for _, id := range []string{dOverlap, dGap, dTouch, dRecomp, dRecompGap} {
+		moveCard(b, r, "coordinator", id, "development", 2, "", "dep reopen")
+	}
+	moveCard(b, r, "coordinator", dRecomp, "done", 3, rev, "dRecomp re-done")
+	moveCard(b, r, "coordinator", dRecompGap, "done", 3, rev, "dRecompGap re-done")
+	moveCard(b, r, "coordinator", cStageExitOverlap, "done", 1, rev, "stage exit overlap")
+	moveCard(b, r, "coordinator", cStageExitGap, "done", 1, rev, "stage exit gap")
+
+	mOverlap := b.act(r, "owner", "", "message", RequestInput{Recipient: cOverlap, Text: "ping overlap"})
+	mGap := b.act(r, "owner", "", "message", RequestInput{Recipient: cGap, Text: "ping gap"})
+	mTouch := b.act(r, "owner", "", "message", RequestInput{Recipient: cTouch, Text: "ping touch"})
+	mRecomp := b.act(r, "owner", "", "message", RequestInput{Recipient: cRecomp, Text: "ping recomp"})
+	mRecompGap := b.act(r, "owner", "", "message", RequestInput{Recipient: cRecompGap, Text: "ping recomp gap"})
+	mMulti := b.act(r, "owner", "", "message", RequestInput{Recipient: cMultiOverlap, Text: "ping multi"})
+	mStageOverlap := b.act(r, "owner", "", "message", RequestInput{Recipient: cStageExitOverlap, Text: "ping stage overlap"})
+	mStageGap := b.act(r, "owner", "", "message", RequestInput{Recipient: cStageExitGap, Text: "ping stage gap"})
+
+	stampRequest(t, s, r, 0, secPtr(5), nil)
+	for _, id := range []string{dOverlap, dGap, dTouch, dRecomp, dRecompGap, dStable, dStageDep} {
+		stampCard(t, s, id, 0)
+	}
+	for _, id := range []string{cOverlap, cGap, cTouch, cRecomp, cRecompGap, cMultiOverlap, cStageExitOverlap, cStageExitGap} {
+		stampCard(t, s, id, 6)
+	}
+	stampTransitions(t, s, dOverlap, 10, 20)
+	stampTransitions(t, s, dGap, 10, 15)
+	stampTransitions(t, s, dTouch, 10, 15)
+	stampTransitions(t, s, dRecomp, 10, 20, 25)
+	stampTransitions(t, s, dRecompGap, 10, 15, 25)
+	stampTransitions(t, s, dStable, 8)
+	stampTransitions(t, s, dStageDep, 10)
+	stampTransitions(t, s, cStageExitOverlap, 20)
+	stampTransitions(t, s, cStageExitGap, 15)
+
+	stampMessage(t, s, mOverlap, 15)
+	stampMessage(t, s, mGap, 20)
+	stampMessage(t, s, mTouch, 15)
+	stampMessage(t, s, mRecomp, 15)
+	stampMessage(t, s, mRecompGap, 20)
+	stampMessage(t, s, mMulti, 15)
+	stampMessage(t, s, mStageOverlap, 15)
+	stampMessage(t, s, mStageGap, 20)
+
+	return overlapGapCaseIDs{
+		projID: p.ID, reqID: r,
+		cOverlap: cOverlap, cGap: cGap, cTouch: cTouch,
+		cRecomp: cRecomp, cRecompGap: cRecompGap,
+		cMultiOverlap: cMultiOverlap, cStageExitOverlap: cStageExitOverlap, cStageExitGap: cStageExitGap,
+	}
+}
+
+func runOverlapGapSubtest(t *testing.T, s *Store) {
+	t.Helper()
+	ids := setupOverlapGapCase(t, s)
+
+	assertAllViewsQueued(t, s, ids.projID, ids.reqID, ids.cOverlap, "cOverlap@30", "directed_message", secPtr(10), 30)
+	assertAllViewsQueued(t, s, ids.projID, ids.reqID, ids.cGap, "cGap@30", "directed_message", secPtr(20), 30)
+	assertAllViewsQueued(t, s, ids.projID, ids.reqID, ids.cTouch, "cTouch@30", "directed_message", secPtr(10), 30)
+	assertAllViewsQueued(t, s, ids.projID, ids.reqID, ids.cRecomp, "cRecomp@30", "directed_message", secPtr(10), 30)
+	assertAllViewsQueued(t, s, ids.projID, ids.reqID, ids.cRecompGap, "cRecompGap@30", "directed_message", secPtr(20), 30)
+	assertAllViewsQueued(t, s, ids.projID, ids.reqID, ids.cMultiOverlap, "cMultiOverlap@30", "directed_message", secPtr(10), 30)
+	assertAllViewsQueued(t, s, ids.projID, ids.reqID, ids.cStageExitOverlap, "cStageExitOverlap@30", "directed_message", secPtr(10), 30)
+	assertAllViewsQueued(t, s, ids.projID, ids.reqID, ids.cStageExitGap, "cStageExitGap@30", "directed_message", secPtr(20), 30)
+
+	cardRep, err := s.CardMetrics(t.Context(), CardMetricsQuery{CardID: ids.cOverlap, Period: MetricsPeriod{AsOf: tsAt(30)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSingleDepWait(t, "cOverlap.depWait@30", cardRep.Live.DependencyWaiting, "planned", tsStr(6), secPtr(10000))
+
+	assertAllViewsQueued(t, s, ids.projID, ids.reqID, ids.cOverlap, "cOverlap@18", "directed_message", secPtr(10), 18)
+	assertAllViewsQueued(t, s, ids.projID, ids.reqID, ids.cOverlap, "cOverlap@12", "directed_message", nil, 12)
+}
+
+func runConsumptionAndFloorSubtest(t *testing.T, s *Store) {
+	t.Helper()
+	rev := strings.Repeat("b", 40)
+
+	// 1. Consumed prior turn (a.Consumed > 0), coordinator return, directed overlap before dep reopen.
+	p1, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-floor-consumed"))
+	b1 := workBoard{t, s, p1.ID}
+	r1 := b1.create()
+	ca := b1.start(r1, "coordinator")
+	b1.act(r1, "coordinator", "", "start", RequestInput{})
+	d1 := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "d1"})
+	cCons := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "cCons", DependsOn: []string{d1}})
+	moveCard(b1, r1, "coordinator", d1, "done", 1, rev, "d1 done")
+	b1.end(ca)
+
+	dev := b1.start(r1, cCons)
+	moveCard(b1, r1, cCons, cCons, "development", 1, "", "")
+	moveCard(b1, r1, cCons, cCons, "review", 2, rev, "")
+	b1.end(dev)
+
+	ca2 := b1.start(r1, "coordinator")
+	moveCard(b1, r1, "coordinator", cCons, "development", 3, "", "return")
+	moveCard(b1, r1, "coordinator", d1, "development", 2, "", "reopen d1")
+	b1.end(ca2)
+	mDir1 := b1.act(r1, "owner", "", "message", RequestInput{Recipient: cCons, Text: "ping"})
+
+	stampRequest(t, s, r1, 0, secPtr(3), nil)
+	stampTurnTimes(t, s, ca.Claim, 1, secPtr(2), secPtr(4), nil, nil)
+	stampCard(t, s, d1, 2)
+	stampTransitions(t, s, d1, 3, 20)
+	stampCard(t, s, cCons, 3)
+	stampTransitions(t, s, cCons, 7, 8, 10)
+	stampTurnTimes(t, s, dev.Claim, 5, secPtr(6), secPtr(9), nil, nil)
+	stampTurnTimes(t, s, ca2.Claim, 9, secPtr(9), secPtr(10), nil, nil)
+	stampMessage(t, s, mDir1, 15)
+	assertAllViewsQueued(t, s, p1.ID, r1, cCons, "cConsumed@30", "directed_message", secPtr(10), 30)
+
+	// 2. Request-level block suppression floor dominates overlapping work start.
+	p2, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-floor-blk"))
+	b2 := workBoard{t, s, p2.ID}
+	r2 := b2.create()
+	ca2Setup := b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", "", "start", RequestInput{})
+	d2 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "d2"})
+	cBlk := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "cBlk", DependsOn: []string{d2}})
+	moveCard(b2, r2, "coordinator", d2, "done", 1, rev, "d2 done")
+	b2.end(ca2Setup)
+
+	mPre := b2.act(r2, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "reopen dep"})
+	cb := b2.start(r2, "coordinator")
+	moveCard(b2, r2, "coordinator", d2, "development", 2, "", "reopen d2")
+	if err := b2.FinishACPWithObservation(t.Context(), cb, "wire error", ACPTurnFinish{FailureKind: "wire_error"}); err != nil {
+		t.Fatal(err)
+	}
+	mDir2 := b2.act(r2, "owner", "", "message", RequestInput{Recipient: cBlk, Text: "ping"})
+	mUnblk := b2.act(r2, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "unblock"})
+
+	stampRequest(t, s, r2, 0, secPtr(5), nil)
+	stampTurnTimes(t, s, ca2Setup.Claim, 0, secPtr(0), secPtr(1), nil, nil)
+	stampCard(t, s, d2, 0)
+	stampTransitions(t, s, d2, 10, 20)
+	stampCard(t, s, cBlk, 6)
+	stampMessage(t, s, mPre, 7)
+	stampTurnTimes(t, s, cb.Claim, 8, secPtr(9), secPtr(12), nil, secPtr(25))
+	stampMessage(t, s, mDir2, 15)
+	stampMessage(t, s, mUnblk, 25)
+	assertAllViewsQueued(t, s, p2.ID, r2, cBlk, "cBlkOverlap@30", "directed_message", secPtr(25), 30)
+
+	// 3. Prior directed turn with unfinished dep (a.Consumed == 0) where idleFloor dominates work start.
+	p3, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-floor-idle"))
+	b3 := workBoard{t, s, p3.ID}
+	r3 := b3.create()
+	ca3 := b3.start(r3, "coordinator")
+	b3.act(r3, "coordinator", "", "start", RequestInput{})
+	d3 := b3.act(r3, "coordinator", "", "add-card", RequestInput{Title: "d3"})
+	cIdle := b3.act(r3, "coordinator", "", "add-card", RequestInput{Title: "cIdle", DependsOn: []string{d3}})
+	b3.end(ca3)
+
+	m1 := b3.act(r3, "owner", "", "message", RequestInput{Recipient: cIdle, Text: "m1"})
+	dev3 := b3.start(r3, cIdle)
+	mDevWait := b3.act(r3, cIdle, "", "message", RequestInput{Recipient: "owner", Text: "waiting for dep"})
+	b3.end(dev3)
+	moveCard(b3, r3, "coordinator", d3, "done", 1, rev, "d3 done")
+	moveCard(b3, r3, "coordinator", d3, "development", 2, "", "d3 reopen")
+	m2 := b3.act(r3, "owner", "", "message", RequestInput{Recipient: cIdle, Text: "m2"})
+
+	stampRequest(t, s, r3, 0, secPtr(1), nil)
+	stampTurnTimes(t, s, ca3.Claim, 0, secPtr(0), secPtr(1), nil, nil)
+	stampCard(t, s, d3, 1)
+	stampTransitions(t, s, d3, 8, 20)
+	stampCard(t, s, cIdle, 1)
+	stampMessage(t, s, m1, 2)
+	stampMessage(t, s, mDevWait, 10)
+	stampTurnTimes(t, s, dev3.Claim, 3, secPtr(4), secPtr(12), nil, nil)
+	stampMessage(t, s, m2, 15)
+	assertAllViewsQueued(t, s, p3.ID, r3, cIdle, "cIdleFloor@30", "directed_message", secPtr(12), 30)
+}
+
+func runUnknownHistorySubtest(t *testing.T, s *Store) {
+	t.Helper()
+	rev := strings.Repeat("c", 40)
+
+	p, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-unk"))
+	b := workBoard{t, s, p.ID}
+	r := b.create()
+	b.act(r, "coordinator", "", "start", RequestInput{})
+
+	dUnkDone := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dUnkDone"})
+	dKnownOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dKnownOverlap"})
+	dKnownGap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dKnownGap"})
+	dInconsistent := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dInconsistent"})
+	dNever := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dNever"})
+
+	moveCard(b, r, "coordinator", dKnownOverlap, "done", 1, rev, "done")
+	moveCard(b, r, "coordinator", dKnownGap, "done", 1, rev, "done")
+	moveCard(b, r, "coordinator", dInconsistent, "done", 1, rev, "done")
+
+	cUnkDepOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cUnkDepOverlap", DependsOn: []string{dUnkDone, dKnownOverlap}})
+	cUnkDepGap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cUnkDepGap", DependsOn: []string{dUnkDone, dKnownGap}})
+	cInconsistentDep := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cInconsistentDep", DependsOn: []string{dInconsistent}})
+	cNilCreatedOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cNilCreatedOverlap", DependsOn: []string{dKnownOverlap}})
+	cNilCreatedNever := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cNilCreatedNever", DependsOn: []string{dNever}})
+
+	moveCard(b, r, "coordinator", dKnownOverlap, "development", 2, "", "reopen")
+	moveCard(b, r, "coordinator", dKnownGap, "development", 2, "", "reopen")
+
+	b.sql(`UPDATE request_cards SET record=json_set(record,'$.state','done') WHERE id=?`, dUnkDone)
+	b.sql(`UPDATE request_cards SET record=json_set(record,'$.state','development') WHERE id=?`, dInconsistent)
+	b.sql(`UPDATE request_cards SET created_at=NULL WHERE id=?`, cNilCreatedOverlap)
+	b.sql(`UPDATE request_cards SET created_at=NULL WHERE id=?`, cNilCreatedNever)
+
+	m1 := b.act(r, "owner", "", "message", RequestInput{Recipient: cUnkDepOverlap, Text: "p1"})
+	m2 := b.act(r, "owner", "", "message", RequestInput{Recipient: cUnkDepGap, Text: "p2"})
+	m3 := b.act(r, "owner", "", "message", RequestInput{Recipient: cInconsistentDep, Text: "p3"})
+	m4 := b.act(r, "owner", "", "message", RequestInput{Recipient: cNilCreatedOverlap, Text: "p4"})
+	m5 := b.act(r, "owner", "", "message", RequestInput{Recipient: cNilCreatedNever, Text: "p5"})
+
+	stampRequest(t, s, r, 0, secPtr(5), nil)
+	for _, id := range []string{dUnkDone, dKnownOverlap, dKnownGap, dInconsistent, dNever} {
+		stampCard(t, s, id, 0)
+	}
+	for _, id := range []string{cUnkDepOverlap, cUnkDepGap, cInconsistentDep} {
+		stampCard(t, s, id, 6)
+	}
+	stampTransitions(t, s, dKnownOverlap, 10, 20)
+	stampTransitions(t, s, dKnownGap, 10, 15)
+	stampTransitions(t, s, dInconsistent, 10)
+	stampMessage(t, s, m1, 15)
+	stampMessage(t, s, m2, 20)
+	stampMessage(t, s, m3, 15)
+	stampMessage(t, s, m4, 15)
+	stampMessage(t, s, m5, 15)
+
+	assertAllViewsQueued(t, s, p.ID, r, cUnkDepOverlap, "cUnkDepOverlap@30", "directed_message", nil, 30)
+	assertAllViewsQueued(t, s, p.ID, r, cUnkDepGap, "cUnkDepGap@30", "directed_message", secPtr(20), 30)
+	assertAllViewsQueued(t, s, p.ID, r, cInconsistentDep, "cInconsistentDep@30", "directed_message", nil, 30)
+	assertAllViewsQueued(t, s, p.ID, r, cNilCreatedOverlap, "cNilCreatedOverlap@30", "directed_message", nil, 30)
+	assertAllViewsQueued(t, s, p.ID, r, cNilCreatedNever, "cNilCreatedNever@30", "directed_message", secPtr(15), 30)
+
+	// Dominated uncertainty: block floor T25 is later than both dirSince T15 and unknown work start.
+	pDom, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-unk-dom"))
+	bDom := workBoard{t, s, pDom.ID}
+	rDom := bDom.create()
+	cb := bDom.start(rDom, "coordinator")
+	bDom.act(rDom, "coordinator", "", "start", RequestInput{})
+	dUnkDom := bDom.act(rDom, "coordinator", "", "add-card", RequestInput{Title: "dUnkDom"})
+	cDom := bDom.act(rDom, "coordinator", "", "add-card", RequestInput{Title: "cDom", DependsOn: []string{dUnkDom}})
+	if err := bDom.FinishACPWithObservation(t.Context(), cb, "wire error", ACPTurnFinish{FailureKind: "wire_error"}); err != nil {
+		t.Fatal(err)
+	}
+	mDom := bDom.act(rDom, "owner", "", "message", RequestInput{Recipient: cDom, Text: "ping"})
+	mUnblk := bDom.act(rDom, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "unblock"})
+	bDom.sql(`UPDATE request_cards SET record=json_set(record,'$.state','done') WHERE id=?`, dUnkDom)
+
+	stampRequest(t, s, rDom, 0, secPtr(5), nil)
+	stampCard(t, s, dUnkDom, 0)
+	stampCard(t, s, cDom, 6)
+	stampTurnTimes(t, s, cb.Claim, 1, secPtr(2), secPtr(12), nil, secPtr(25))
+	stampMessage(t, s, mDom, 15)
+	stampMessage(t, s, mUnblk, 25)
+	assertAllViewsQueued(t, s, pDom.ID, rDom, cDom, "cDom@30", "directed_message", secPtr(25), 30)
+}
+
+func TestMetricsQueuedSinceDirectedWorkOverlapAndGaps(t *testing.T) {
+	s := openTest(t)
+	t.Run("OverlapGapTouchRecompAndStageExit", func(t *testing.T) {
+		runOverlapGapSubtest(t, s)
+	})
+	t.Run("ConsumptionAndSuppressionFloors", func(t *testing.T) {
+		runConsumptionAndFloorSubtest(t, s)
+	})
+	t.Run("UnknownHistoryAndDominatedUncertainty", func(t *testing.T) {
+		runUnknownHistorySubtest(t, s)
+	})
+}
+
 type liveDepWaitCaseIDs struct {
 	p1, r1                       string
 	d1, dA, dB, dC, dD           string
