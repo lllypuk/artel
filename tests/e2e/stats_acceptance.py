@@ -205,6 +205,9 @@ class StatsAcceptance:
         coord_group = next(g for g in all_done["groups"] if g["key"]["role"] == "coordinator")
         coord_profile = coord_group["key"]["profile_key"]
         assert coord_profile
+        dev_group = next(g for g in all_done["groups"] if g["key"]["role"] == "developer")
+        dev_profile = dev_group["key"]["profile_key"]
+        assert dev_profile and dev_profile != coord_profile
 
         filtered = self.stats_cli(
             "agents",
@@ -224,6 +227,20 @@ class StatsAcceptance:
         assert filtered["totals"]["usage"]["cached_read_tokens"] == {
             "total": 0, "overflow": False, "reported_turns": 1, "missing_turns": 3, "total_turns": 4,
         }
+
+        wrong_profile = self.stats_cli(
+            "agents",
+            "--request", r_done,
+            "--role", "coordinator",
+            "--adapter", "codex",
+            "--profile", dev_profile,
+            "--model", "gpt-6.2-astra",
+        )
+        assert wrong_profile["groups"] == []
+        assert wrong_profile["totals"]["effort"]["claimed_turns"] == 0
+        assert wrong_profile["totals"]["effort"]["overlapping_turns"] == 0
+        assert wrong_profile["totals"]["reliability"]["total_turns"] == 0
+        assert wrong_profile["totals"]["usage"]["acp_turns"] == 0
 
         dev_filtered = self.stats_cli(
             "agents", "--project", self.project, "--role", "developer", "--adapter", "agy", "--card", c_done,

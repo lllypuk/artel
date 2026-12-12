@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -344,11 +345,132 @@ func fetchStats(opts statsOptions, token string) ([]byte, int, string) {
 	return body, 0, ""
 }
 
+const maxStatsShapeDepth = 16
+
+func jsonFieldName(f reflect.StructField) (string, bool) {
+	if !f.IsExported() {
+		return "", false
+	}
+	tag := f.Tag.Get("json")
+	if tag == "-" {
+		return "", false
+	}
+	if name, _, _ := strings.Cut(tag, ","); name != "" {
+		return name, true
+	}
+	return f.Name, true
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func hasRequiredStatsShape(raw json.RawMessage, typ reflect.Type, depth int) bool {
+	if depth > maxStatsShapeDepth || len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	switch typ.Kind() {
+	case reflect.Pointer:
+		if isJSONNull(raw) {
+			return true
+		}
+		return hasRequiredStatsShape(raw, typ.Elem(), depth+1)
+	case reflect.Struct:
+		return hasRequiredStructShape(raw, typ, depth)
+	case reflect.Slice:
+		return hasRequiredSliceShape(raw, typ.Elem(), depth)
+	case reflect.Map:
+		return hasRequiredMapShape(raw, typ.Elem(), depth)
+	default:
+		return !isJSONNull(raw)
+	}
+}
+
+func hasRequiredStructShape(raw json.RawMessage, typ reflect.Type, depth int) bool {
+	if isJSONNull(raw) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return false
+	}
+	expected := 0
+	for i := range typ.NumField() {
+		f := typ.Field(i)
+		name, ok := jsonFieldName(f)
+		if !ok {
+			continue
+		}
+		expected++
+		val, exists := fields[name]
+		if !exists || !hasRequiredStatsShape(val, f.Type, depth+1) {
+			return false
+		}
+	}
+	return len(fields) == expected
+}
+
+func hasRequiredSliceShape(raw json.RawMessage, elemType reflect.Type, depth int) bool {
+	if isJSONNull(raw) {
+		return false
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(raw, &elems); err != nil || elems == nil {
+		return false
+	}
+	for _, elem := range elems {
+		if !hasRequiredStatsShape(elem, elemType, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasRequiredMapShape(raw json.RawMessage, elemType reflect.Type, depth int) bool {
+	if isJSONNull(raw) {
+		return false
+	}
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
+		return false
+	}
+	for _, val := range entries {
+		if !hasRequiredStatsShape(val, elemType, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func validStatsTimestamp(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339Nano, raw)
+	return err == nil
+}
+
+func validStatsWindow(w store.MetricsWindow) bool {
+	if !validStatsTimestamp(w.AsOf) {
+		return false
+	}
+	if w.From != nil && !validStatsTimestamp(*w.From) {
+		return false
+	}
+	if w.To != nil && !validStatsTimestamp(*w.To) {
+		return false
+	}
+	return true
+}
+
 func decodeStrictStats[T any](body []byte) (T, bool) {
 	var target T
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&target); err != nil || dec.Decode(new(any)) != io.EOF {
+		return target, false
+	}
+	if !hasRequiredStatsShape(json.RawMessage(body), reflect.TypeFor[T](), 0) {
 		return target, false
 	}
 	return target, true
@@ -358,16 +480,16 @@ func validStatsReport(command string, body []byte) bool {
 	switch command {
 	case "project":
 		r, ok := decodeStrictStats[store.ProjectMetricsReport](body)
-		return ok && validCanonicalID(r.ProjectID) && r.Window.AsOf != ""
+		return ok && validCanonicalID(r.ProjectID) && validStatsWindow(r.Window)
 	case "request":
 		r, ok := decodeStrictStats[store.RequestMetricsReport](body)
-		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && r.Window.AsOf != ""
+		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validStatsWindow(r.Window)
 	case "task":
 		r, ok := decodeStrictStats[store.CardMetricsReport](body)
-		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validCanonicalID(r.CardID) && r.Window.AsOf != ""
+		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validCanonicalID(r.CardID) && validStatsWindow(r.Window)
 	case "agents":
 		r, ok := decodeStrictStats[store.AgentMetricsReport](body)
-		return ok && r.Window.AsOf != "" && r.Groups != nil
+		return ok && validStatsWindow(r.Window) && r.Groups != nil
 	default:
 		return false
 	}

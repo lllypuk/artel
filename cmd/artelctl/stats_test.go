@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -197,5 +200,287 @@ func TestStatsCLIHelpAndSyntaxValidation(t *testing.T) {
 		if code := run(badArgs, &out, &errOut); code != 2 || out.Len() != 0 || errOut.Len() == 0 {
 			t.Fatalf("%v: exit=%d out=%q err=%q", badArgs, code, out.String(), errOut.String())
 		}
+	}
+}
+
+type statsValidationBaselines struct {
+	projectID       string
+	requestID       string
+	cardID          string
+	projectJSON     []byte
+	requestJSON     []byte
+	taskJSON        []byte
+	agentsEmptyJSON []byte
+	agentsGroupJSON []byte
+}
+
+func mustStatsJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func seedStatsValidationBaselines(t *testing.T) statsValidationBaselines {
+	t.Helper()
+	s, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	proj, _ := seedDeliveryProject(t, s)
+	createRes, err := s.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "create", Actor: domain.RequestOwner,
+	}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: proj.ID, Goal: "Stats response validation",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(createRes.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "start", Actor: domain.Coordinator, RequestID: req.ID,
+	}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	cardRes, err := s.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "add-card", Actor: domain.Coordinator, RequestID: req.ID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		Title: "Validation card",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card domain.RequestCard
+	if err := json.Unmarshal(cardRes.Body, &card); err != nil {
+		t.Fatal(err)
+	}
+
+	coordModel := "gpt-6.2-astra"
+	coordProf := "coord-prof-val-01"
+	codex := "codex"
+	codexVer := "2.13.0"
+	stopReason := "end_turn"
+	inTok := int64(42)
+	outTok := int64(8)
+	claim, err := s.ClaimACPWithProfile(t.Context(), proj.ID, func(string, string) store.ACPTurnProfile {
+		return store.ACPTurnProfile{Key: coordProf, Model: &coordModel}
+	})
+	if err != nil || claim == nil {
+		t.Fatalf("claim ACP: %+v %v", claim, err)
+	}
+	if err := s.StartACPPromptWithMeta(t.Context(), claim, "sess-val-1", coordProf, store.ACPTurnStart{
+		Adapter: &codex, AdapterVersion: &codexVer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishACPWithObservation(t.Context(), claim, "", store.ACPTurnFinish{
+		Adapter: &codex, AdapterVersion: &codexVer, PromptFinished: true, StopReason: &stopReason,
+		Usage: store.ACPTurnUsage{InputTokens: &inTok, OutputTokens: &outTok},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	baseTS := time.Now().UTC().Add(-time.Hour)
+	fromFrac := time.Date(baseTS.Year(), baseTS.Month(), baseTS.Day(), baseTS.Hour(), baseTS.Minute(), baseTS.Second(), 123456000, time.UTC)
+	toFrac := fromFrac.Add(2*time.Hour + 654321000*time.Nanosecond)
+	fracPeriod := store.MetricsPeriod{From: &fromFrac, To: &toFrac}
+
+	projRep, err := s.ProjectMetrics(t.Context(), store.ProjectMetricsQuery{ProjectID: proj.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqRep, err := s.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: req.ID, Period: fracPeriod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cardRep, err := s.CardMetrics(t.Context(), store.CardMetricsQuery{CardID: card.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentsEmptyRep, err := s.AgentMetrics(t.Context(), store.AgentMetricsQuery{ProjectID: proj.ID, ProfileKey: "unused-profile"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentsGroupRep, err := s.AgentMetrics(t.Context(), store.AgentMetricsQuery{ProjectID: proj.ID, Period: fracPeriod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agentsEmptyRep.Groups) != 0 || len(agentsGroupRep.Groups) != 1 {
+		t.Fatalf("unexpected group counts: empty=%d populated=%d", len(agentsEmptyRep.Groups), len(agentsGroupRep.Groups))
+	}
+	return statsValidationBaselines{
+		projectID:       proj.ID,
+		requestID:       req.ID,
+		cardID:          card.ID,
+		projectJSON:     mustStatsJSON(t, projRep),
+		requestJSON:     mustStatsJSON(t, reqRep),
+		taskJSON:        mustStatsJSON(t, cardRep),
+		agentsEmptyJSON: mustStatsJSON(t, agentsEmptyRep),
+		agentsGroupJSON: mustStatsJSON(t, agentsGroupRep),
+	}
+}
+
+func stepStatsJSON(t *testing.T, cur any, seg string) any {
+	t.Helper()
+	if obj, ok := cur.(map[string]any); ok {
+		next, exists := obj[seg]
+		if !exists {
+			t.Fatalf("missing path key %q", seg)
+		}
+		return next
+	}
+	if arr, ok := cur.([]any); ok {
+		idx, err := strconv.Atoi(seg)
+		if err != nil || idx < 0 || idx >= len(arr) {
+			t.Fatalf("invalid array index %q (len %d)", seg, len(arr))
+		}
+		return arr[idx]
+	}
+	t.Fatalf("cannot traverse %T at %q", cur, seg)
+	return nil
+}
+
+func mutateStatsJSON(t *testing.T, base []byte, remove bool, val any, path ...string) []byte {
+	t.Helper()
+	var doc any
+	if err := json.Unmarshal(base, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(path) == 0 {
+		t.Fatal("empty mutation path")
+	}
+	cur := doc
+	for _, seg := range path[:len(path)-1] {
+		cur = stepStatsJSON(t, cur, seg)
+	}
+	last := path[len(path)-1]
+	obj, ok := cur.(map[string]any)
+	if !ok {
+		t.Fatalf("expected object before %q in %v", last, path)
+	}
+	if remove {
+		delete(obj, last)
+	} else {
+		obj[last] = val
+	}
+	return mustStatsJSON(t, doc)
+}
+
+func statsResponseServer(t *testing.T, token string) (*httptest.Server, *[]byte) {
+	t.Helper()
+	var payload []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &payload
+}
+
+func assertStatsCLIPayload(t *testing.T, endpoint, tokenPath string, args []string, target *[]byte, body []byte, wantCode int) {
+	t.Helper()
+	*target = body
+	var out, errOut bytes.Buffer
+	full := append([]string(nil), args...)
+	full = append(full, "--endpoint", endpoint, "--token-file", tokenPath)
+	code := run(full, &out, &errOut)
+	if code != wantCode {
+		t.Fatalf("%v exit=%d want %d out=%q err=%q", args, code, wantCode, out.String(), errOut.String())
+	}
+	if wantCode == 0 {
+		if errOut.Len() != 0 || !json.Valid(out.Bytes()) {
+			t.Fatalf("%v unexpected output out=%q err=%q", args, out.String(), errOut.String())
+		}
+		return
+	}
+	if out.Len() != 0 || !strings.Contains(errOut.String(), "artelctl stats: invalid API response") {
+		t.Fatalf("%v expected invalid API response diagnostic, got out=%q err=%q", args, out.String(), errOut.String())
+	}
+}
+
+func TestStatsCLIResponseValidation(t *testing.T) {
+	b := seedStatsValidationBaselines(t)
+	tokenPath := filepath.Join(t.TempDir(), "private", "owner.token")
+	token, err := local.InitToken(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, payload := statsResponseServer(t, token)
+
+	projArgs := []string{"stats", "project", "--project", b.projectID}
+	reqArgs := []string{"stats", "request", "--request", b.requestID}
+	taskArgs := []string{"stats", "task", "--card", b.cardID}
+	agentsArgs := []string{"stats", "agents"}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		body []byte
+	}{
+		{"project baseline", projArgs, b.projectJSON},
+		{"request fractional window baseline", reqArgs, b.requestJSON},
+		{"task zero-blocked baseline", taskArgs, b.taskJSON},
+		{"agents empty-groups zero/null baseline", agentsArgs, b.agentsEmptyJSON},
+		{"agents populated-group fractional baseline", agentsArgs, b.agentsGroupJSON},
+	} {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			assertStatsCLIPayload(t, srv.URL, tokenPath, tc.args, payload, tc.body, 0)
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		body []byte
+	}{
+		// Invalid observation timestamps with required structure intact.
+		{"agents invalid as_of", agentsArgs, mutateStatsJSON(t, b.agentsEmptyJSON, false, "invalid", "window", "as_of")},
+		{"agents invalid from", agentsArgs, mutateStatsJSON(t, b.agentsGroupJSON, false, "not-a-timestamp", "window", "from")},
+		{"agents empty to", agentsArgs, mutateStatsJSON(t, b.agentsGroupJSON, false, "", "window", "to")},
+		{"project non-rfc3339 as_of", projArgs, mutateStatsJSON(t, b.projectJSON, false, "2026-12-12", "window", "as_of")},
+		{"request invalid as_of", reqArgs, mutateStatsJSON(t, b.requestJSON, false, "invalid", "window", "as_of")},
+		{"task invalid as_of", taskArgs, mutateStatsJSON(t, b.taskJSON, false, "invalid", "window", "as_of")},
+
+		// Omitted required metrics and non-nullable nulls with valid timestamps intact.
+		{"adversarial-8 reproducer", agentsArgs, []byte(`{"window":{"as_of":"invalid"},"groups":[]}`)},
+		{"agents valid as_of missing totals", agentsArgs, []byte(`{"window":{"as_of":"2026-12-12T10:00:00Z"},"groups":[]}`)},
+		{"agents missing totals", agentsArgs, mutateStatsJSON(t, b.agentsEmptyJSON, true, nil, "totals")},
+		{"agents null totals", agentsArgs, mutateStatsJSON(t, b.agentsEmptyJSON, false, nil, "totals")},
+		{"agents missing window.from", agentsArgs, mutateStatsJSON(t, b.agentsEmptyJSON, true, nil, "window", "from")},
+		{"agents missing totals.usage.cost", agentsArgs, mutateStatsJSON(t, b.agentsEmptyJSON, true, nil, "totals", "usage", "cost")},
+		{"agents null by_currency", agentsArgs, mutateStatsJSON(t, b.agentsEmptyJSON, false, nil, "totals", "usage", "cost", "by_currency")},
+		{"agents null groups", agentsArgs, mutateStatsJSON(t, b.agentsEmptyJSON, false, nil, "groups")},
+		{"agents group item missing usage", agentsArgs, mutateStatsJSON(t, b.agentsGroupJSON, true, nil, "groups", "0", "usage")},
+		{"agents group item missing nullable profile_key", agentsArgs, mutateStatsJSON(t, b.agentsGroupJSON, true, nil, "groups", "0", "key", "profile_key")},
+		{"project missing flow", projArgs, mutateStatsJSON(t, b.projectJSON, true, nil, "flow")},
+		{"project missing archived", projArgs, mutateStatsJSON(t, b.projectJSON, true, nil, "archived")},
+		{"project null live", projArgs, mutateStatsJSON(t, b.projectJSON, false, nil, "live")},
+		{"project missing live.running", projArgs, mutateStatsJSON(t, b.projectJSON, true, nil, "live", "running")},
+		{"request missing waits", reqArgs, mutateStatsJSON(t, b.requestJSON, true, nil, "waits")},
+		{"request null cards", reqArgs, mutateStatsJSON(t, b.requestJSON, false, nil, "cards")},
+		{"task missing developer_effort", taskArgs, mutateStatsJSON(t, b.taskJSON, true, nil, "developer_effort")},
+		{"task null developer_blocked_ms", taskArgs, mutateStatsJSON(t, b.taskJSON, false, nil, "developer_blocked_ms")},
+
+		// Preserved strict decoding and canonical ID checks.
+		{"agents top-level null", agentsArgs, []byte(`null`)},
+		{"agents unknown field", agentsArgs, mutateStatsJSON(t, b.agentsEmptyJSON, false, 1, "extra")},
+		{"agents trailing json", agentsArgs, append(append([]byte(nil), b.agentsEmptyJSON...), `{}`...)},
+		{"project invalid uuid", projArgs, mutateStatsJSON(t, b.projectJSON, false, "not-a-uuid", "project_id")},
+	} {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			assertStatsCLIPayload(t, srv.URL, tokenPath, tc.args, payload, tc.body, 1)
+		})
 	}
 }
