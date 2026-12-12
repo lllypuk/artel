@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -17,18 +18,30 @@ const (
 	RequestWorkspaceBranchPrefix = "artel/request/"
 )
 
+// RequestWorkspaceIdentity records the durable filesystem and Git admin
+// identity of a verified ready linked worktree checkout.
+type RequestWorkspaceIdentity struct {
+	WorktreeDev string
+	WorktreeIno string
+	GitFileDev  string
+	GitFileIno  string
+	AdminGitDir string
+	AdminMarker string
+}
+
 // RequestWorkspace records the durable local Git branch and linked worktree
 // binding for one autonomous work request.
 type RequestWorkspace struct {
-	RequestID     string `json:"request_id"`
-	ProjectRoot   string `json:"project_root"`
-	RepoCommonDir string `json:"repo_common_dir"`
-	BaseRevision  string `json:"base_revision"`
-	Branch        string `json:"branch"`
-	WorktreePath  string `json:"worktree_path"`
-	State         string `json:"state"`
-	CreatedAt     string `json:"created_at"`
-	ReadyAt       string `json:"ready_at,omitempty"`
+	RequestID     string                   `json:"request_id"`
+	ProjectRoot   string                   `json:"project_root"`
+	RepoCommonDir string                   `json:"repo_common_dir"`
+	BaseRevision  string                   `json:"base_revision"`
+	Branch        string                   `json:"branch"`
+	WorktreePath  string                   `json:"worktree_path"`
+	State         string                   `json:"state"`
+	CreatedAt     string                   `json:"created_at"`
+	ReadyAt       string                   `json:"ready_at,omitempty"`
+	Identity      RequestWorkspaceIdentity `json:"-"`
 }
 
 func migrateRequestWorkspaces(ctx context.Context, tx *sql.Tx, version int) error {
@@ -38,12 +51,31 @@ func migrateRequestWorkspaces(ctx context.Context, tx *sql.Tx, version int) erro
 		}
 	}
 	return requireSchemaQueries(ctx, tx, []string{
-		"SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at FROM request_workspaces LIMIT 0",
+		"SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker FROM request_workspaces LIMIT 0",
 	}, "invalid request workspaces schema")
 }
 
 func validWorkspacePath(p string) bool {
 	return validResultText(p, 4096, true) && filepath.IsAbs(p) && filepath.Clean(p) == p
+}
+
+func validDecimalUint64(s string) bool {
+	n, err := strconv.ParseUint(s, 10, 64)
+	return err == nil && strconv.FormatUint(n, 10) == s
+}
+
+func validateWorkspaceIdentity(id RequestWorkspaceIdentity) error {
+	if !validDecimalUint64(id.WorktreeDev) || !validDecimalUint64(id.WorktreeIno) ||
+		!validDecimalUint64(id.GitFileDev) || !validDecimalUint64(id.GitFileIno) {
+		return domain.Invalid("canonical checkout device and inode required")
+	}
+	if !validWorkspacePath(id.AdminGitDir) {
+		return domain.Invalid("canonical worktree admin directory required")
+	}
+	if !observerUUID(id.AdminMarker) {
+		return domain.Invalid("canonical admin marker UUID required")
+	}
+	return nil
 }
 
 func validatePinWorkspaceInput(in RequestWorkspace) error {
@@ -67,11 +99,13 @@ func validatePinWorkspaceInput(in RequestWorkspace) error {
 
 func loadRequestWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (RequestWorkspace, bool, error) {
 	var ws RequestWorkspace
-	var readyAt sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at
+	var readyAt, wtDev, wtIno, gfDev, gfIno, adminDir, adminMarker sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,
+ worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker
  FROM request_workspaces WHERE request_id=?`, requestID).Scan(
 		&ws.RequestID, &ws.ProjectRoot, &ws.RepoCommonDir, &ws.BaseRevision,
-		&ws.Branch, &ws.WorktreePath, &ws.State, &ws.CreatedAt, &readyAt)
+		&ws.Branch, &ws.WorktreePath, &ws.State, &ws.CreatedAt, &readyAt,
+		&wtDev, &wtIno, &gfDev, &gfIno, &adminDir, &adminMarker)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RequestWorkspace{}, false, nil
 	}
@@ -80,6 +114,14 @@ func loadRequestWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (Re
 	}
 	if readyAt.Valid {
 		ws.ReadyAt = readyAt.String
+	}
+	ws.Identity = RequestWorkspaceIdentity{
+		WorktreeDev: wtDev.String,
+		WorktreeIno: wtIno.String,
+		GitFileDev:  gfDev.String,
+		GitFileIno:  gfIno.String,
+		AdminGitDir: adminDir.String,
+		AdminMarker: adminMarker.String,
 	}
 	return ws, true, nil
 }
@@ -141,8 +183,9 @@ func (s *Store) PinRequestWorkspace(ctx context.Context, in RequestWorkspace) (R
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO request_workspaces(
- request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at
-) VALUES(?,?,?,?,?,?,?,?,NULL)`,
+ request_id,project_root,repo_common_dir,base_revision,branch,worktree_path,state,created_at,ready_at,
+ worktree_dev,worktree_ino,git_file_dev,git_file_ino,admin_git_dir,admin_marker
+) VALUES(?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,NULL)`,
 		pinned.RequestID, pinned.ProjectRoot, pinned.RepoCommonDir, pinned.BaseRevision,
 		pinned.Branch, pinned.WorktreePath, pinned.State, pinned.CreatedAt); err != nil {
 		return RequestWorkspace{}, false, err
@@ -190,11 +233,15 @@ func verifyPinRequestEligible(ctx context.Context, tx *sql.Tx, in RequestWorkspa
 }
 
 // MarkRequestWorkspaceReady transitions a pinned workspace binding from "binding"
-// to "ready" and records ready_at. Repeat calls on an already-ready binding are
-// idempotent and preserve the original ready_at timestamp.
-func (s *Store) MarkRequestWorkspaceReady(ctx context.Context, requestID string) (RequestWorkspace, error) {
+// to "ready" and records ready_at alongside the verified checkout identity.
+// Repeat calls with the identical identity are idempotent and preserve ready_at;
+// a mismatched identity returns conflict.
+func (s *Store) MarkRequestWorkspaceReady(ctx context.Context, requestID string, id RequestWorkspaceIdentity) (RequestWorkspace, error) {
 	if !observerUUID(requestID) {
 		return RequestWorkspace{}, domain.Invalid("canonical request UUID required")
+	}
+	if err := validateWorkspaceIdentity(id); err != nil {
+		return RequestWorkspace{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -210,14 +257,20 @@ func (s *Store) MarkRequestWorkspaceReady(ctx context.Context, requestID string)
 		return RequestWorkspace{}, &domain.Error{Code: "not_found", Message: "request workspace binding not found"}
 	}
 	if ws.State == RequestWorkspaceReady {
+		if ws.Identity != id {
+			return RequestWorkspace{}, domain.Conflict("ready workspace checkout identity already pinned")
+		}
 		if err := tx.Commit(); err != nil {
 			return RequestWorkspace{}, err
 		}
 		return ws, nil
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := tx.ExecContext(ctx, `UPDATE request_workspaces SET state=?, ready_at=? WHERE request_id=? AND state=?`,
-		RequestWorkspaceReady, now, requestID, RequestWorkspaceBinding)
+	res, err := tx.ExecContext(ctx, `UPDATE request_workspaces SET
+ state=?, ready_at=?, worktree_dev=?, worktree_ino=?, git_file_dev=?, git_file_ino=?, admin_git_dir=?, admin_marker=?
+ WHERE request_id=? AND state=?`,
+		RequestWorkspaceReady, now, id.WorktreeDev, id.WorktreeIno, id.GitFileDev, id.GitFileIno, id.AdminGitDir, id.AdminMarker,
+		requestID, RequestWorkspaceBinding)
 	if err != nil {
 		return RequestWorkspace{}, err
 	}
@@ -230,6 +283,7 @@ func (s *Store) MarkRequestWorkspaceReady(ctx context.Context, requestID string)
 	}
 	ws.State = RequestWorkspaceReady
 	ws.ReadyAt = now
+	ws.Identity = id
 	if err := tx.Commit(); err != nil {
 		return RequestWorkspace{}, err
 	}

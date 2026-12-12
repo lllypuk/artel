@@ -146,6 +146,7 @@ func (f *gitFixture) commitFile(dir, rel, content, msg string) string {
 
 func mustWriteFixture(t *testing.T, path, content string) {
 	t.Helper()
+	// #nosec G306 G703 -- Test-owned fixture file path.
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -203,6 +204,9 @@ func TestRequestWorktreesIsolationDirtyOwnerAndRestart(t *testing.T) {
 	if info, err := os.Lstat(f.dataDir + ".worktrees"); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
 		t.Fatalf("unexpected worktrees root info: %+v %v", info, err)
 	}
+	if status := f.git(wsA.Binding.WorktreePath, "status", "--porcelain"); status != "" {
+		t.Fatalf("expected clean freshly prepared worktree, got status %q", status)
+	}
 	mustWriteFixture(t, filepath.Join(wsA.Binding.WorktreePath, "shared.txt"), "A-wip\n")
 	mustWriteFixture(t, filepath.Join(wsA.Binding.WorktreePath, "a-notes.txt"), "keep-a\n")
 
@@ -233,6 +237,11 @@ func TestRequestWorktreesIsolationDirtyOwnerAndRestart(t *testing.T) {
 	if _, err := f.manager.ValidateResultRevision(t.Context(), wsAAgain.Binding, commitA); err != nil {
 		t.Fatalf("ValidateResultRevision A failed: %v", err)
 	}
+	assertIsolatedRangesAndOrphanOwner(t, f, baseA, baseB, commitA, commitB, wsAAgain.Binding, wsB.Binding)
+}
+
+func assertIsolatedRangesAndOrphanOwner(t *testing.T, f *gitFixture, baseA, baseB, commitA, commitB string, bA, bB store.RequestWorkspace) {
+	t.Helper()
 	if rangeA := f.git(f.repo, "rev-list", baseA+".."+commitA); rangeA != commitA {
 		t.Fatalf("unexpected A commit range: %q != %s", rangeA, commitA)
 	}
@@ -252,7 +261,7 @@ func TestRequestWorktreesIsolationDirtyOwnerAndRestart(t *testing.T) {
 	for _, tc := range []struct {
 		binding store.RequestWorkspace
 		rev     string
-	}{{wsAAgain.Binding, commitA}, {wsB.Binding, commitB}} {
+	}{{bA, commitA}, {bB, commitB}} {
 		if _, err := f.manager.ValidateResultRevision(t.Context(), tc.binding, tc.rev); err != nil {
 			t.Fatalf("ValidateResultRevision after owner orphan failed: %v", err)
 		}
@@ -283,16 +292,17 @@ func (s *faultBindingStore) PinRequestWorkspace(ctx context.Context, in store.Re
 	return ws, created, nil
 }
 
-func (s *faultBindingStore) MarkRequestWorkspaceReady(ctx context.Context, requestID string) (store.RequestWorkspace, error) {
+func (s *faultBindingStore) MarkRequestWorkspaceReady(ctx context.Context, requestID string, id store.RequestWorkspaceIdentity) (store.RequestWorkspace, error) {
 	if s.failReady {
 		return store.RequestWorkspace{}, errors.New("simulated crash after git worktree add before ready")
 	}
-	return s.inner.MarkRequestWorkspaceReady(ctx, requestID)
+	return s.inner.MarkRequestWorkspaceReady(ctx, requestID, id)
 }
 
 func TestPreparePinBeforeSideEffectsAndRecovery(t *testing.T) {
 	t.Run("crash after pin before git worktree add preserves pinned base", testCrashAfterPinBeforeWorktree)
 	t.Run("crash after git worktree add before mark ready preserves dirty files", testCrashAfterWorktreeBeforeReady)
+	t.Run("crash before ready with unexpected descendant commit blocks", testCrashBeforeReadyWithUnexpectedCommit)
 	t.Run("locked worktree during binding is ambiguous without force or unlock", testLockedWorktreeDuringBinding)
 }
 
@@ -336,7 +346,40 @@ func testCrashAfterWorktreeBeforeReady(t *testing.T) {
 	if ws.Binding.State != store.RequestWorkspaceReady || ws.HeadRevision != base {
 		t.Fatalf("unexpected resumed workspace: %+v", ws)
 	}
+	if _, err := f.manager.Verify(t.Context(), ws.Binding); err != nil {
+		t.Fatalf("Verify after resumed worktree failed: %v", err)
+	}
 	mustReadFixtureEquals(t, wipFile, "uncommitted")
+}
+
+func testCrashBeforeReadyWithUnexpectedCommit(t *testing.T) {
+	f := newGitFixture(t)
+	_ = f.commitFile(f.repo, "f.txt", "v1\n", "c1")
+	req := f.createRequest(f.project, "Interrupted with unexpected commit")
+
+	crashMgr := Manager{Store: &faultBindingStore{inner: f.store, failReady: true}, DataDir: f.dataDir}
+	if _, err := crashMgr.Prepare(t.Context(), req, f.repo); err == nil {
+		t.Fatal("expected simulated ready failure")
+	}
+	binding, found, err := f.store.RequestWorkspace(t.Context(), req)
+	if err != nil || !found || binding.State != store.RequestWorkspaceBinding {
+		t.Fatalf("expected binding state, found=%v err=%v %+v", found, err, binding)
+	}
+	extraSHA := f.commitFile(binding.WorktreePath, "extra.txt", "unexpected\n", "unexpected descendant")
+	extraWIP := filepath.Join(binding.WorktreePath, "extra-wip.txt")
+	mustWriteFixture(t, extraWIP, "keep-dirty")
+
+	if _, err := f.manager.Prepare(t.Context(), req, f.repo); !errors.Is(err, ErrWorkspaceAmbiguous) || !errors.Is(err, ErrBranchMismatch) {
+		t.Fatalf("expected ErrWorkspaceAmbiguous & ErrBranchMismatch, got %v", err)
+	}
+	after, _, err := f.store.RequestWorkspace(t.Context(), req)
+	if err != nil || after.State != store.RequestWorkspaceBinding {
+		t.Fatalf("binding state changed unexpectedly: %+v %v", after, err)
+	}
+	if got := f.git(f.repo, "rev-parse", "refs/heads/"+binding.Branch); got != extraSHA {
+		t.Fatalf("branch ref modified during blocked resume: %s != %s", got, extraSHA)
+	}
+	mustReadFixtureEquals(t, extraWIP, "keep-dirty")
 }
 
 func testLockedWorktreeDuringBinding(t *testing.T) {
@@ -466,6 +509,10 @@ func TestVerifyAndPrepareLossAndTampering(t *testing.T) {
 	t.Run("deleted worktree directory reports lost without recreating", testDeletedWorktreeLost)
 	t.Run("deleted worktrees root reports lost without recreating", testDeletedWorktreesRootLost)
 	t.Run("symlink replacement", testSymlinkReplacement)
+	t.Run("rename aside mkdir copy dot git", testRenameAsideMkdirCopyDotGit)
+	t.Run("rename aside mkdir hardlink dot git", testRenameAsideMkdirHardlinkDotGit)
+	t.Run("tampered or missing admin marker", testTamperedOrMissingAdminMarker)
+	t.Run("recreated worktree via git after delete and prune", testRecreatedWorktreeAfterDeleteAndPrune)
 	t.Run("empty dir replacement", testEmptyDirReplacement)
 	t.Run("independent git init repo replacement", testIndependentRepoReplacement)
 	t.Run("forged dot git pointing to another request admin dir", testForgedDotGitReplacement)
@@ -524,6 +571,98 @@ func testSymlinkReplacement(t *testing.T) {
 	}
 	if _, err := f.manager.Prepare(t.Context(), req, f.repo); !errors.Is(err, ErrUnsafePath) {
 		t.Fatalf("expected Prepare ErrUnsafePath, got %v", err)
+	}
+}
+
+func testRenameAsideMkdirCopyDotGit(t *testing.T) {
+	f, req, ws := setupReadyWorkspace(t)
+	c1 := f.commitFile(ws.Binding.WorktreePath, "work.txt", "committed\n", "work")
+	mustWriteFixture(t, filepath.Join(ws.Binding.WorktreePath, "pending.txt"), "unsaved-work\n")
+
+	aside := ws.Binding.WorktreePath + ".aside"
+	if err := os.Rename(ws.Binding.WorktreePath, aside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(ws.Binding.WorktreePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G304 -- Test-owned fixture file path.
+	dotGitBytes, err := os.ReadFile(filepath.Join(aside, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFixture(t, filepath.Join(ws.Binding.WorktreePath, ".git"), string(dotGitBytes))
+
+	if _, err := f.manager.Verify(t.Context(), ws.Binding); !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected Verify ErrWorkspaceReplaced, got %v", err)
+	}
+	if _, err := f.manager.Prepare(t.Context(), req, f.repo); !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected Prepare ErrWorkspaceReplaced, got %v", err)
+	}
+	if _, err := f.manager.ValidateResultRevision(t.Context(), ws.Binding, c1); !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected ValidateResultRevision ErrWorkspaceReplaced, got %v", err)
+	}
+	mustReadFixtureEquals(t, filepath.Join(aside, "pending.txt"), "unsaved-work\n")
+	mustReadFixtureEquals(t, filepath.Join(ws.Binding.WorktreePath, ".git"), string(dotGitBytes))
+}
+
+func testRenameAsideMkdirHardlinkDotGit(t *testing.T) {
+	f, _, ws := setupReadyWorkspace(t)
+	_ = f.commitFile(ws.Binding.WorktreePath, "work.txt", "committed\n", "work")
+	mustWriteFixture(t, filepath.Join(ws.Binding.WorktreePath, "pending.txt"), "unsaved-work\n")
+
+	aside := ws.Binding.WorktreePath + ".aside"
+	if err := os.Rename(ws.Binding.WorktreePath, aside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(ws.Binding.WorktreePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(aside, ".git"), filepath.Join(ws.Binding.WorktreePath, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.manager.Verify(t.Context(), ws.Binding); !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected Verify ErrWorkspaceReplaced for hard-linked .git in new dir, got %v", err)
+	}
+	mustReadFixtureEquals(t, filepath.Join(aside, "pending.txt"), "unsaved-work\n")
+	if _, err := os.Lstat(filepath.Join(ws.Binding.WorktreePath, ".git")); err != nil {
+		t.Fatalf("expected replacement .git preserved: %v", err)
+	}
+}
+
+func testTamperedOrMissingAdminMarker(t *testing.T) {
+	f, _, ws := setupReadyWorkspace(t)
+	markerPath := filepath.Join(ws.Binding.Identity.AdminGitDir, adminMarkerFile)
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.manager.Verify(t.Context(), ws.Binding); !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected ErrWorkspaceReplaced for missing admin marker, got %v", err)
+	}
+	mustWriteFixture(t, markerPath, uuid.NewV4().String()+"\n")
+	if _, err := f.manager.Verify(t.Context(), ws.Binding); !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected ErrWorkspaceReplaced for mismatched admin marker UUID, got %v", err)
+	}
+	mustWriteFixture(t, markerPath, "bad-marker\n")
+	if _, err := f.manager.Verify(t.Context(), ws.Binding); !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected ErrWorkspaceReplaced for malformed admin marker, got %v", err)
+	}
+}
+
+func testRecreatedWorktreeAfterDeleteAndPrune(t *testing.T) {
+	f, _, ws := setupReadyWorkspace(t)
+	c1 := f.commitFile(ws.Binding.WorktreePath, "work.txt", "saved\n", "work")
+	if err := os.RemoveAll(ws.Binding.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repo, "worktree", "prune")
+	f.git(f.repo, "worktree", "add", ws.Binding.WorktreePath, ws.Binding.Branch)
+
+	if _, err := f.manager.Verify(t.Context(), ws.Binding); !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected Verify ErrWorkspaceReplaced for recreated worktree, got %v", err)
+	}
+	if _, err := f.manager.ValidateResultRevision(t.Context(), ws.Binding, c1); !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected ValidateResultRevision ErrWorkspaceReplaced for recreated worktree, got %v", err)
 	}
 }
 

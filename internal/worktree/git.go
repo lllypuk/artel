@@ -322,87 +322,110 @@ func matchRegisteredWorktree(entries []worktreeEntry, binding store.RequestWorks
 	return matched, nil
 }
 
-func verifyWorktreeInternalGit(ctx context.Context, timeout time.Duration, binding store.RequestWorkspace) error {
+func verifyWorktreeInternalGit(ctx context.Context, timeout time.Duration, binding store.RequestWorkspace) (string, error) {
 	dotGitInfo, err := os.Lstat(filepath.Join(binding.WorktreePath, ".git"))
 	if err != nil || !dotGitInfo.Mode().IsRegular() {
-		return fmt.Errorf("%w: linked worktree .git file missing or invalid", ErrWorkspaceReplaced)
+		return "", fmt.Errorf("%w: linked worktree .git file missing or invalid", ErrWorkspaceReplaced)
 	}
 	topLevel, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--path-format=absolute", "--show-toplevel")
 	if err != nil || local.CheckNoSymlinks(topLevel) != nil {
-		return fmt.Errorf("%w: worktree toplevel invalid", ErrWorkspaceReplaced)
+		return "", fmt.Errorf("%w: worktree toplevel invalid", ErrWorkspaceReplaced)
 	}
 	if resolved, e := filepath.EvalSymlinks(topLevel); e != nil || resolved != binding.WorktreePath {
-		return fmt.Errorf("%w: worktree toplevel mismatch", ErrWorkspaceReplaced)
+		return "", fmt.Errorf("%w: worktree toplevel mismatch", ErrWorkspaceReplaced)
 	}
 	commonDir, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil || local.CheckNoSymlinks(commonDir) != nil {
-		return fmt.Errorf("%w: worktree common-dir invalid", ErrWorkspaceReplaced)
+		return "", fmt.Errorf("%w: worktree common-dir invalid", ErrWorkspaceReplaced)
 	}
 	if resolved, e := filepath.EvalSymlinks(commonDir); e != nil || resolved != binding.RepoCommonDir {
-		return fmt.Errorf("%w: worktree belongs to different repository", ErrWorkspaceReplaced)
+		return "", fmt.Errorf("%w: worktree belongs to different repository", ErrWorkspaceReplaced)
 	}
 	wtGitDir, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--path-format=absolute", "--git-dir")
 	if err != nil || local.CheckNoSymlinks(wtGitDir) != nil {
-		return fmt.Errorf("%w: worktree git-dir invalid", ErrWorkspaceReplaced)
+		return "", fmt.Errorf("%w: worktree git-dir invalid", ErrWorkspaceReplaced)
 	}
 	resolvedGitDir, err := filepath.EvalSymlinks(wtGitDir)
 	worktreesAdmin := filepath.Join(binding.RepoCommonDir, "worktrees")
 	if err != nil || resolvedGitDir != wtGitDir || wtGitDir == worktreesAdmin || !within(worktreesAdmin, wtGitDir) {
-		return fmt.Errorf("%w: worktree git-dir outside repository worktrees admin", ErrWorkspaceReplaced)
+		return "", fmt.Errorf("%w: worktree git-dir outside repository worktrees admin", ErrWorkspaceReplaced)
 	}
-	return verifyGitDirBackpointer(wtGitDir, binding.WorktreePath)
+	if err := verifyGitDirBackpointer(wtGitDir, binding.WorktreePath); err != nil {
+		return "", err
+	}
+	return wtGitDir, nil
 }
 
-func verifyWorktreeGit(ctx context.Context, timeout time.Duration, binding store.RequestWorkspace, objectFormat string, entries []worktreeEntry) (VerifiedWorkspace, error) {
+func verifyWorktreeAdminIdentity(wtGitDir string, binding store.RequestWorkspace) error {
+	if wtGitDir != binding.Identity.AdminGitDir {
+		return fmt.Errorf("%w: worktree admin directory identity changed", ErrWorkspaceReplaced)
+	}
+	marker, exists, err := readAdminMarker(wtGitDir)
+	if err != nil {
+		return err
+	}
+	if !exists || marker != binding.Identity.AdminMarker {
+		return fmt.Errorf("%w: worktree admin marker mismatch or missing", ErrWorkspaceReplaced)
+	}
+	return nil
+}
+
+func verifyWorktreeGit(ctx context.Context, timeout time.Duration, binding store.RequestWorkspace, objectFormat string, entries []worktreeEntry, requireIdentity bool) (VerifiedWorkspace, string, error) {
 	matched, err := matchRegisteredWorktree(entries, binding)
 	if err != nil {
-		return VerifiedWorkspace{}, err
+		return VerifiedWorkspace{}, "", err
 	}
-	if err := verifyWorktreeInternalGit(ctx, timeout, binding); err != nil {
-		return VerifiedWorkspace{}, err
+	wtGitDir, err := verifyWorktreeInternalGit(ctx, timeout, binding)
+	if err != nil {
+		return VerifiedWorkspace{}, "", err
+	}
+	if requireIdentity {
+		if err := verifyWorktreeAdminIdentity(wtGitDir, binding); err != nil {
+			return VerifiedWorkspace{}, "", err
+		}
 	}
 	wantRef := "refs/heads/" + binding.Branch
 	symRef, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "symbolic-ref", "-q", "HEAD")
 	if err != nil || symRef != wantRef {
-		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree HEAD is not on %s", ErrBranchMismatch, wantRef)
+		return VerifiedWorkspace{}, "", fmt.Errorf("%w: worktree HEAD is not on %s", ErrBranchMismatch, wantRef)
 	}
 	headSHA, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
 	if err != nil || !validSHAForFormat(headSHA, objectFormat) {
-		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree HEAD commit invalid", ErrBranchMismatch)
+		return VerifiedWorkspace{}, "", fmt.Errorf("%w: worktree HEAD commit invalid", ErrBranchMismatch)
 	}
 	headIsCommit, err := isCommitObject(ctx, timeout, binding.WorktreePath, headSHA, objectFormat)
 	if err != nil {
-		return VerifiedWorkspace{}, err
+		return VerifiedWorkspace{}, "", err
 	}
 	if !headIsCommit {
-		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree HEAD is not a commit", ErrBranchMismatch)
+		return VerifiedWorkspace{}, "", fmt.Errorf("%w: worktree HEAD is not a commit", ErrBranchMismatch)
 	}
 	branchSHA, exists, err := lookupBranchRef(ctx, timeout, binding.ProjectRoot, binding.Branch, objectFormat)
 	if err != nil {
-		return VerifiedWorkspace{}, err
+		return VerifiedWorkspace{}, "", err
 	}
 	if !exists || branchSHA != headSHA || (matched.head != "" && matched.head != headSHA) {
-		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree HEAD %s diverges from branch ref %s", ErrBranchMismatch, headSHA, branchSHA)
+		return VerifiedWorkspace{}, "", fmt.Errorf("%w: worktree HEAD %s diverges from branch ref %s", ErrBranchMismatch, headSHA, branchSHA)
 	}
 	baseIsCommit, err := isCommitObject(ctx, timeout, binding.ProjectRoot, binding.BaseRevision, objectFormat)
 	if err != nil {
-		return VerifiedWorkspace{}, err
+		return VerifiedWorkspace{}, "", err
 	}
 	if !baseIsCommit {
-		return VerifiedWorkspace{}, fmt.Errorf("%w: pinned base %s is missing from repository", ErrAncestryViolation, binding.BaseRevision)
+		return VerifiedWorkspace{}, "", fmt.Errorf("%w: pinned base %s is missing from repository", ErrAncestryViolation, binding.BaseRevision)
 	}
 	descends, err := isAncestor(ctx, timeout, binding.ProjectRoot, binding.BaseRevision, headSHA)
 	if err != nil {
-		return VerifiedWorkspace{}, err
+		return VerifiedWorkspace{}, "", err
 	}
 	if !descends {
-		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree HEAD %s does not descend from pinned base %s", ErrAncestryViolation, headSHA, binding.BaseRevision)
+		return VerifiedWorkspace{}, "", fmt.Errorf("%w: worktree HEAD %s does not descend from pinned base %s", ErrAncestryViolation, headSHA, binding.BaseRevision)
 	}
 	return VerifiedWorkspace{
 		Binding:        binding,
 		HeadRevision:   headSHA,
 		BranchRevision: branchSHA,
-	}, nil
+	}, wtGitDir, nil
 }
 
 func validateRevisionInRange(ctx context.Context, timeout time.Duration, repoDir, objectFormat, base, tip, card string) error {

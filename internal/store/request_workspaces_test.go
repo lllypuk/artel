@@ -91,6 +91,17 @@ func assertFailedV12Rollback(t *testing.T, path string, snapBefore Snapshot) {
 	}
 }
 
+func testWorkspaceIdentity(adminDir string) RequestWorkspaceIdentity {
+	return RequestWorkspaceIdentity{
+		WorktreeDev: "100",
+		WorktreeIno: "2001",
+		GitFileDev:  "100",
+		GitFileIno:  "2002",
+		AdminGitDir: adminDir,
+		AdminMarker: uuid.NewV4().String(),
+	}
+}
+
 func assertUpgradedV12Data(t *testing.T, upgraded *Store, projectRoot, reqID, cardID string) {
 	t.Helper()
 	var ver int
@@ -150,8 +161,9 @@ func TestRequestWorkspacesV11ToV12MigrationAndRollback(t *testing.T) {
 	if err != nil || !created || pinned.State != RequestWorkspaceBinding {
 		t.Fatalf("pin failed after upgrade: created=%v err=%v %+v", created, err, pinned)
 	}
-	ready, err := upgraded.MarkRequestWorkspaceReady(t.Context(), reqID)
-	if err != nil || ready.State != RequestWorkspaceReady || ready.ReadyAt == "" {
+	id := testWorkspaceIdentity(filepath.Join(projectRoot, ".git", "worktrees", reqID))
+	ready, err := upgraded.MarkRequestWorkspaceReady(t.Context(), reqID, id)
+	if err != nil || ready.State != RequestWorkspaceReady || ready.ReadyAt == "" || ready.Identity != id {
 		t.Fatalf("mark ready failed: err=%v %+v", err, ready)
 	}
 	if err := upgraded.Close(); err != nil {
@@ -190,6 +202,7 @@ func TestRequestWorkspacePinImmutabilityReadyAndConstraints(t *testing.T) {
 		Branch: RequestWorkspaceBranchPrefix + r1, WorktreePath: filepath.Join(wtBase, r1),
 	}
 	pinned := assertPinOnceAndReadyIdempotent(t, s, in1)
+	assertWorkspaceIdentityConstraints(t, s, in1.RequestID, common)
 	assertWorkspaceCollisionsAndNotFound(t, s, root, common, wtBase, base1, r2, pinned)
 	assertWorkspaceClosedAndArchivedRejections(t, s, b, p.ID, root, common, wtBase, base1, r2)
 	assertWorkspaceInvalidInputs(t, s, root, common, wtBase, base1, r2)
@@ -212,15 +225,40 @@ func assertPinOnceAndReadyIdempotent(t *testing.T, s *Store, in RequestWorkspace
 	if err != nil || created || dup != pinned {
 		t.Fatalf("duplicate pin altered or created: created=%v err=%v dup=%+v want=%+v", created, err, dup, pinned)
 	}
-	ready, err := s.MarkRequestWorkspaceReady(t.Context(), in.RequestID)
-	if err != nil || ready.State != RequestWorkspaceReady || ready.ReadyAt == "" {
+	id := testWorkspaceIdentity(filepath.Join(in.RepoCommonDir, "worktrees", in.RequestID))
+	ready, err := s.MarkRequestWorkspaceReady(t.Context(), in.RequestID, id)
+	if err != nil || ready.State != RequestWorkspaceReady || ready.ReadyAt == "" || ready.Identity != id {
 		t.Fatalf("MarkRequestWorkspaceReady failed: %v %+v", err, ready)
 	}
-	readyAgain, err := s.MarkRequestWorkspaceReady(t.Context(), in.RequestID)
+	readyAgain, err := s.MarkRequestWorkspaceReady(t.Context(), in.RequestID, id)
 	if err != nil || readyAgain != ready {
 		t.Fatalf("repeat MarkRequestWorkspaceReady altered record: err=%v got=%+v want=%+v", err, readyAgain, ready)
 	}
+	different := id
+	different.WorktreeIno = "9999"
+	if _, err := s.MarkRequestWorkspaceReady(t.Context(), in.RequestID, different); !domainErrCode(err, "conflict") {
+		t.Fatalf("expected conflict on mismatched ready identity, got %v", err)
+	}
 	return pinned
+}
+
+func assertWorkspaceIdentityConstraints(t *testing.T, s *Store, reqID, common string) {
+	t.Helper()
+	adminDir := filepath.Join(common, "worktrees", reqID)
+	for _, bad := range []RequestWorkspaceIdentity{
+		{},
+		{WorktreeDev: "abc", WorktreeIno: "1", GitFileDev: "1", GitFileIno: "2", AdminGitDir: adminDir, AdminMarker: uuid.NewV4().String()},
+		{WorktreeDev: "1", WorktreeIno: "01", GitFileDev: "1", GitFileIno: "2", AdminGitDir: adminDir, AdminMarker: uuid.NewV4().String()},
+		{WorktreeDev: "1", WorktreeIno: "2", GitFileDev: "1", GitFileIno: "2", AdminGitDir: "relative", AdminMarker: uuid.NewV4().String()},
+		{WorktreeDev: "1", WorktreeIno: "2", GitFileDev: "1", GitFileIno: "2", AdminGitDir: adminDir, AdminMarker: "not-a-uuid"},
+	} {
+		if _, err := s.MarkRequestWorkspaceReady(t.Context(), reqID, bad); !domainErrCode(err, "invalid_request") {
+			t.Fatalf("expected invalid_request for identity %+v, got %v", bad, err)
+		}
+	}
+	if _, err := s.db.ExecContext(t.Context(), `UPDATE request_workspaces SET worktree_dev=NULL WHERE request_id=?`, reqID); err == nil {
+		t.Fatal("SQLite CHECK allowed ready row with NULL identity column")
+	}
 }
 
 func assertWorkspaceCollisionsAndNotFound(t *testing.T, s *Store, root, common, wtBase, base1, r2 string, pinned RequestWorkspace) {
@@ -246,7 +284,7 @@ func assertWorkspaceCollisionsAndNotFound(t *testing.T, s *Store, root, common, 
 	if _, _, err := s.PinRequestWorkspace(t.Context(), inUnknown); !domainErrCode(err, "not_found") {
 		t.Fatalf("expected not_found on unknown request, got %v", err)
 	}
-	if _, err := s.MarkRequestWorkspaceReady(t.Context(), unknownID); !domainErrCode(err, "not_found") {
+	if _, err := s.MarkRequestWorkspaceReady(t.Context(), unknownID, testWorkspaceIdentity(filepath.Join(common, "worktrees", unknownID))); !domainErrCode(err, "not_found") {
 		t.Fatalf("expected not_found on unknown MarkReady, got %v", err)
 	}
 }

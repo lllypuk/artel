@@ -37,7 +37,7 @@ var (
 type BindingStore interface {
 	RequestWorkspace(ctx context.Context, requestID string) (store.RequestWorkspace, bool, error)
 	PinRequestWorkspace(ctx context.Context, in store.RequestWorkspace) (store.RequestWorkspace, bool, error)
-	MarkRequestWorkspaceReady(ctx context.Context, requestID string) (store.RequestWorkspace, error)
+	MarkRequestWorkspaceReady(ctx context.Context, requestID string, id store.RequestWorkspaceIdentity) (store.RequestWorkspace, error)
 }
 
 // VerifiedWorkspace holds a validated workspace binding alongside its current
@@ -262,11 +262,23 @@ func (m Manager) resumeExistingWorktree(ctx context.Context, binding store.Reque
 	if err != nil || !info.IsDir() {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree path is not a directory", ErrWorkspaceCollision)
 	}
-	verified, err := verifyWorktreeGit(ctx, m.timeout(), binding, objectFormat, entries)
+	verified, wtGitDir, err := verifyWorktreeGit(ctx, m.timeout(), binding, objectFormat, entries, false)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	ready, err := m.Store.MarkRequestWorkspaceReady(ctx, binding.RequestID)
+	if verified.HeadRevision != binding.BaseRevision || verified.BranchRevision != binding.BaseRevision {
+		return VerifiedWorkspace{}, fmt.Errorf("%w: %w: binding worktree HEAD %s != pinned base %s",
+			ErrWorkspaceAmbiguous, ErrBranchMismatch, verified.HeadRevision, binding.BaseRevision)
+	}
+	marker, err := ensureAdminMarker(wtGitDir)
+	if err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	identity, err := captureCheckoutIdentity(binding.WorktreePath, wtGitDir, marker)
+	if err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	ready, err := m.Store.MarkRequestWorkspaceReady(ctx, binding.RequestID, identity)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -289,14 +301,22 @@ func (m Manager) createNewWorktree(ctx context.Context, binding store.RequestWor
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	verified, err := verifyWorktreeGit(ctx, m.timeout(), binding, objectFormat, updatedEntries)
+	verified, wtGitDir, err := verifyWorktreeGit(ctx, m.timeout(), binding, objectFormat, updatedEntries, false)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	if verified.HeadRevision != binding.BaseRevision {
+	if verified.HeadRevision != binding.BaseRevision || verified.BranchRevision != binding.BaseRevision {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: created worktree HEAD %s != pinned base %s", ErrBranchMismatch, verified.HeadRevision, binding.BaseRevision)
 	}
-	ready, err := m.Store.MarkRequestWorkspaceReady(ctx, binding.RequestID)
+	marker, err := ensureAdminMarker(wtGitDir)
+	if err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	identity, err := captureCheckoutIdentity(binding.WorktreePath, wtGitDir, marker)
+	if err != nil {
+		return VerifiedWorkspace{}, err
+	}
+	ready, err := m.Store.MarkRequestWorkspaceReady(ctx, binding.RequestID, identity)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -330,12 +350,8 @@ func (m Manager) Verify(ctx context.Context, binding store.RequestWorkspace) (Ve
 		}
 		return VerifiedWorkspace{}, fmt.Errorf("%w: %w", ErrUnsafePath, err)
 	}
-	info, err := os.Lstat(binding.WorktreePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return VerifiedWorkspace{}, fmt.Errorf("%w: %s", ErrWorkspaceLost, binding.WorktreePath)
-	}
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree path replaced", ErrWorkspaceReplaced)
+	if err := verifyCheckoutFSIdentity(binding); err != nil {
+		return VerifiedWorkspace{}, err
 	}
 	if err := validateProjectRootPath(binding.ProjectRoot); err != nil {
 		return VerifiedWorkspace{}, err
@@ -354,7 +370,8 @@ func (m Manager) Verify(ctx context.Context, binding store.RequestWorkspace) (Ve
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	return verifyWorktreeGit(ctx, m.timeout(), binding, repo.objectFormat, entries)
+	verified, _, err := verifyWorktreeGit(ctx, m.timeout(), binding, repo.objectFormat, entries, true)
+	return verified, err
 }
 
 // ValidateResultRevision verifies that revision is a full commit SHA matching

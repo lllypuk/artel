@@ -6,12 +6,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
+
+const adminMarkerFile = "artel-workspace-id"
 
 func canonicalUUID(id string) bool {
 	u, err := uuid.Parse(id)
@@ -169,4 +173,165 @@ func verifyGitDirBackpointer(wtGitDir, worktreePath string) error {
 		return fmt.Errorf("%w: worktree gitdir backpointer mismatch", ErrWorkspaceReplaced)
 	}
 	return nil
+}
+
+func statDevIno(path string, wantDir bool) (string, string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || info.IsDir() != wantDir || (!wantDir && !info.Mode().IsRegular()) {
+		return "", "", fmt.Errorf("%w: unexpected checkout entry type at %s", ErrWorkspaceReplaced, path)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", "", fmt.Errorf("%w: checkout stat unavailable for %s", ErrWorkspaceReplaced, path)
+	}
+	return strconv.FormatUint(stat.Dev, 10), strconv.FormatUint(stat.Ino, 10), nil
+}
+
+func captureCheckoutIdentity(worktreePath, wtGitDir, marker string) (store.RequestWorkspaceIdentity, error) {
+	wtDev, wtIno, err := statDevIno(worktreePath, true)
+	if err != nil {
+		return store.RequestWorkspaceIdentity{}, err
+	}
+	gfDev, gfIno, err := statDevIno(filepath.Join(worktreePath, ".git"), false)
+	if err != nil {
+		return store.RequestWorkspaceIdentity{}, err
+	}
+	return store.RequestWorkspaceIdentity{
+		WorktreeDev: wtDev,
+		WorktreeIno: wtIno,
+		GitFileDev:  gfDev,
+		GitFileIno:  gfIno,
+		AdminGitDir: wtGitDir,
+		AdminMarker: marker,
+	}, nil
+}
+
+func validUint64Decimal(s string) bool {
+	n, err := strconv.ParseUint(s, 10, 64)
+	return err == nil && strconv.FormatUint(n, 10) == s
+}
+
+func validateReadyIdentityFields(id store.RequestWorkspaceIdentity) error {
+	if !validUint64Decimal(id.WorktreeDev) || !validUint64Decimal(id.WorktreeIno) ||
+		!validUint64Decimal(id.GitFileDev) || !validUint64Decimal(id.GitFileIno) {
+		return fmt.Errorf("%w: invalid ready checkout device or inode", ErrWorkspaceReplaced)
+	}
+	if id.AdminGitDir == "" || !filepath.IsAbs(id.AdminGitDir) || filepath.Clean(id.AdminGitDir) != id.AdminGitDir {
+		return fmt.Errorf("%w: invalid ready checkout admin directory", ErrWorkspaceReplaced)
+	}
+	if !canonicalUUID(id.AdminMarker) {
+		return fmt.Errorf("%w: invalid ready checkout admin marker", ErrWorkspaceReplaced)
+	}
+	return nil
+}
+
+func verifyCheckoutFSIdentity(binding store.RequestWorkspace) error {
+	if err := validateReadyIdentityFields(binding.Identity); err != nil {
+		return err
+	}
+	wtDev, wtIno, err := statDevIno(binding.WorktreePath, true)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrWorkspaceLost, binding.WorktreePath)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrWorkspaceReplaced, err)
+	}
+	if wtDev != binding.Identity.WorktreeDev || wtIno != binding.Identity.WorktreeIno {
+		return fmt.Errorf("%w: worktree directory identity changed", ErrWorkspaceReplaced)
+	}
+	gfDev, gfIno, err := statDevIno(filepath.Join(binding.WorktreePath, ".git"), false)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrWorkspaceReplaced, err)
+	}
+	if gfDev != binding.Identity.GitFileDev || gfIno != binding.Identity.GitFileIno {
+		return fmt.Errorf("%w: worktree .git file identity changed", ErrWorkspaceReplaced)
+	}
+	return nil
+}
+
+func validMarkerInfo(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int64(stat.Uid) == int64(os.Getuid()) && info.Mode().IsRegular() &&
+		info.Mode().Perm() == 0o600 && info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0 &&
+		info.Size() == 37
+}
+
+func readAdminMarker(wtGitDir string) (string, bool, error) {
+	root, err := os.OpenRoot(wtGitDir)
+	if err != nil {
+		return "", false, fmt.Errorf("%w: cannot open worktree admin directory", ErrWorkspaceReplaced)
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(adminMarkerFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil || !validMarkerInfo(info) {
+		return "", true, fmt.Errorf("%w: invalid worktree admin marker metadata", ErrWorkspaceReplaced)
+	}
+	f, err := root.OpenFile(adminMarkerFile, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", true, fmt.Errorf("%w: cannot open worktree admin marker", ErrWorkspaceReplaced)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, 38))
+	if err != nil || len(data) != 37 || data[36] != '\n' {
+		return "", true, fmt.Errorf("%w: invalid worktree admin marker contents", ErrWorkspaceReplaced)
+	}
+	marker := string(data[:36])
+	if !canonicalUUID(marker) {
+		return "", true, fmt.Errorf("%w: malformed worktree admin marker UUID", ErrWorkspaceReplaced)
+	}
+	return marker, true, nil
+}
+
+func writeAdminMarker(wtGitDir, marker string) error {
+	root, err := os.OpenRoot(wtGitDir)
+	if err != nil {
+		return fmt.Errorf("%w: cannot open worktree admin directory", ErrWorkspaceReplaced)
+	}
+	defer func() { _ = root.Close() }()
+	tmp := ".artel-marker-" + uuid.NewV4().String()
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("%w: cannot create worktree admin marker", ErrWorkspaceReplaced)
+	}
+	defer func() { _ = root.Remove(tmp) }()
+	if _, err = f.WriteString(marker + "\n"); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil || closeErr != nil {
+		return fmt.Errorf("%w: cannot write worktree admin marker", ErrWorkspaceReplaced)
+	}
+	if err := root.Link(tmp, adminMarkerFile); err != nil {
+		return fmt.Errorf("%w: cannot publish worktree admin marker", ErrWorkspaceReplaced)
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("%w: cannot open worktree admin directory for sync", ErrWorkspaceReplaced)
+	}
+	defer func() { _ = dir.Close() }()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("%w: cannot sync worktree admin directory", ErrWorkspaceReplaced)
+	}
+	return nil
+}
+
+func ensureAdminMarker(wtGitDir string) (string, error) {
+	existing, exists, err := readAdminMarker(wtGitDir)
+	if err != nil {
+		return "", err
+	}
+	if exists {
+		return existing, nil
+	}
+	marker := uuid.NewV4().String()
+	if err := writeAdminMarker(wtGitDir, marker); err != nil {
+		return "", err
+	}
+	return marker, nil
 }
