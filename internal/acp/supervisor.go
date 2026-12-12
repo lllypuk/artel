@@ -117,10 +117,10 @@ func reapDescendants() {
 	}
 }
 
-func runSupervised(ctx context.Context, t Turn) (result error) {
+func runSupervised(ctx context.Context, t Turn) (obs TurnObservation, result error) {
 	reader, writer, err := os.Pipe()
 	if err != nil {
-		return errWire
+		return TurnObservation{FailureKind: FailureSpawn}, errWire
 	}
 	defer func() { _ = reader.Close(); _ = writer.Close() }()
 	cmd := exec.Command("/proc/self/exe") //nolint:noctx // Close the lifetime writer to cancel; the supervisor must survive to reap children.
@@ -133,16 +133,16 @@ func runSupervised(ctx context.Context, t Turn) (result error) {
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return errWire
+		return TurnObservation{FailureKind: FailureSpawn}, errWire
 	}
 	defer func() { _ = in.Close() }()
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return errWire
+		return TurnObservation{FailureKind: FailureSpawn}, errWire
 	}
 	defer func() { _ = out.Close() }()
 	if err = cmd.Start(); err != nil {
-		return errors.New("could not start ACP supervisor")
+		return TurnObservation{FailureKind: FailureSpawn}, errors.New("could not start ACP supervisor")
 	}
 	stop := func() { _ = writer.Close(); _ = out.Close(); _ = in.Close() }
 	cancel := context.AfterFunc(ctx, stop)
@@ -157,8 +157,10 @@ func runSupervised(ctx context.Context, t Turn) (result error) {
 			if errors.As(err, &exit) {
 				switch exit.ExitCode() {
 				case 126:
+					obs.FailureKind = FailureSpawn
 					result = errors.New("kernel support for ACP process supervision unavailable")
 				case 127:
+					obs.FailureKind = FailureSpawn
 					result = errors.New("configured ACP command unavailable")
 				default:
 					result = ErrCleanupPending
@@ -169,9 +171,12 @@ func runSupervised(ctx context.Context, t Turn) (result error) {
 		case <-time.After(cleanupTimeout):
 			result = ErrCleanupPending
 		}
+		if result != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			obs.FailureKind = FailureTimeout
+		}
 	}()
 	if err := json.NewEncoder(writer).Encode(t.Profile.Command); err != nil {
-		return errWire
+		return TurnObservation{FailureKind: FailureSpawn}, errWire
 	}
 	client := rpc{in: json.NewEncoder(in), out: bufio.NewScanner(out)}
 	client.out.Buffer(make([]byte, 8192), 4<<20)

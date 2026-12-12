@@ -1,0 +1,347 @@
+package acp
+
+import (
+	"bytes"
+	"encoding/json"
+	"math"
+	"strconv"
+	"strings"
+)
+
+const (
+	AdapterCodex = "codex"
+	AdapterAgy   = "agy"
+	AdapterPi    = "pi"
+)
+
+const (
+	FailurePreflight  = "preflight"
+	FailureSpawn      = "spawn"
+	FailureInit       = "init"
+	FailureSession    = "session"
+	FailureConfig     = "config"
+	FailureTimeout    = "timeout"
+	FailureNonEndTurn = "non_end_turn"
+	FailureRPCError   = "rpc_error"
+	FailureWireError  = "wire_error"
+)
+
+// ProfileMeta holds privacy-safe profile attributes derived from configuration.
+type ProfileMeta struct {
+	Key        string
+	Model      *string
+	LevelID    *string
+	LevelValue *string
+}
+
+// SessionInfo records sanitized adapter and session attributes from ACP setup.
+type SessionInfo struct {
+	Adapter        *string
+	AdapterVersion *string
+	SessionReused  bool
+}
+
+// Cost records a reported monetary cost with an explicit currency code.
+type Cost struct {
+	Amount   float64
+	Currency string
+}
+
+// Usage records optional per-turn usage counters reported by an adapter.
+type Usage struct {
+	ModelCalls        *int64
+	InputTokens       *int64
+	OutputTokens      *int64
+	CachedReadTokens  *int64
+	CachedWriteTokens *int64
+	ThoughtTokens     *int64
+	TotalTokens       *int64
+	Cost              *Cost
+}
+
+// TurnObservation captures privacy-safe metadata, outcome, and reported usage
+// observed during a single ACP turn execution.
+type TurnObservation struct {
+	SessionInfo
+	StopReason           *string
+	FailureKind          string
+	PromptStarted        bool
+	PromptFinished       bool
+	Usage                Usage
+	PrePromptSessionCost *Cost
+	SessionCost          *Cost
+	ExplicitTurnCost     bool
+}
+
+// SafeMeta extracts only privacy-safe profile metadata for persistence.
+func (p Profile) SafeMeta(cwd string) ProfileMeta {
+	meta := ProfileMeta{
+		Key:   p.Key(cwd),
+		Model: SafeModel(p.Model),
+	}
+	if p.Level != nil {
+		id := SafeLevelToken(p.Level.ID)
+		val := SafeLevelToken(p.Level.Value)
+		if id != nil && val != nil {
+			meta.LevelID = id
+			meta.LevelValue = val
+		}
+	}
+	return meta
+}
+
+// RecognizeAdapter maps known ACP agentInfo names to canonical adapter slugs.
+func RecognizeAdapter(name string) *string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "codex", "codex-acp", "@agentclientprotocol/codex-acp", "codex acp", "codex acp server":
+		v := AdapterCodex
+		return &v
+	case "agy", "agy-acp", "antigravity", "antigravity-acp", "antigravity acp", "antigravity acp server":
+		v := AdapterAgy
+		return &v
+	case "pi", "pi-acp", "openma-pi-acp", "@openma/pi-acp", "pi acp", "pi acp server":
+		v := AdapterPi
+		return &v
+	default:
+		return nil
+	}
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validVersionSuffix(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, seg := range strings.Split(s, ".") {
+		if seg == "" {
+			return false
+		}
+		for i := range len(seg) {
+			b := seg[i]
+			if !isASCIIAlphaNum(b) && b != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// SafeVersion validates a strict numeric or semver-like version string.
+func SafeVersion(v string) *string {
+	if v == "" || len(v) > 64 || strings.Contains(v, "..") || v[0] < '0' || v[0] > '9' {
+		return nil
+	}
+	core := v
+	if i := strings.IndexByte(core, '+'); i >= 0 {
+		if !validVersionSuffix(core[i+1:]) {
+			return nil
+		}
+		core = core[:i]
+	}
+	if i := strings.IndexByte(core, '-'); i >= 0 {
+		if !validVersionSuffix(core[i+1:]) {
+			return nil
+		}
+		core = core[:i]
+	}
+	parts := strings.Split(core, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return nil
+	}
+	for _, part := range parts {
+		if !isASCIIDigits(part) {
+			return nil
+		}
+	}
+	out := v
+	return &out
+}
+
+func safeIdentifierSegment(s string) bool {
+	if s == "" || !isASCIIAlphaNum(s[0]) {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		if !isASCIIAlphaNum(b) && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// SafeModel validates a model identifier (including provider/model-id) without paths.
+func SafeModel(s string) *string {
+	if s == "" || len(s) > 128 || strings.Contains(s, "..") {
+		return nil
+	}
+	parts := strings.Split(s, "/")
+	if len(parts) > 2 {
+		return nil
+	}
+	for _, part := range parts {
+		if !safeIdentifierSegment(part) {
+			return nil
+		}
+	}
+	out := s
+	return &out
+}
+
+// SafeLevelToken validates a reasoning/thinking config option ID or value.
+func SafeLevelToken(s string) *string {
+	if s == "" || len(s) > 64 || strings.Contains(s, "..") || !safeIdentifierSegment(s) {
+		return nil
+	}
+	out := s
+	return &out
+}
+
+// SafeStopReason validates known ACP session/prompt stopReason values.
+func SafeStopReason(s string) *string {
+	switch s {
+	case "end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled":
+		out := s
+		return &out
+	default:
+		return nil
+	}
+}
+
+// SafeCurrency validates a 3-letter uppercase ISO-style currency code.
+func SafeCurrency(s string) (string, bool) {
+	if len(s) != 3 {
+		return "", false
+	}
+	for i := range 3 {
+		if s[i] < 'A' || s[i] > 'Z' {
+			return "", false
+		}
+	}
+	return s, true
+}
+
+func parseAgentInfo(raw json.RawMessage) (adapter, version *string) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	var info struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(raw, &info) != nil {
+		return nil, nil
+	}
+	adapter = RecognizeAdapter(info.Name)
+	if adapter == nil {
+		return nil, nil
+	}
+	return adapter, SafeVersion(info.Version)
+}
+
+func parseNonNegInt(raw json.RawMessage) *int64 {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s[0] < '0' || s[0] > '9' {
+		return nil
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 0 {
+		return nil
+	}
+	return &v
+}
+
+func parseCost(raw json.RawMessage) *Cost {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return nil
+	}
+	amountRaw, ok := fields["amount"]
+	if !ok {
+		return nil
+	}
+	amountTrimmed := bytes.TrimSpace(amountRaw)
+	if len(amountTrimmed) == 0 || amountTrimmed[0] < '0' || amountTrimmed[0] > '9' {
+		return nil
+	}
+	var amount float64
+	if json.Unmarshal(amountTrimmed, &amount) != nil || math.IsNaN(amount) || math.IsInf(amount, 0) || amount < 0 {
+		return nil
+	}
+	currencyRaw, ok := fields["currency"]
+	if !ok {
+		return nil
+	}
+	var currency string
+	if json.Unmarshal(currencyRaw, &currency) != nil {
+		return nil
+	}
+	safeCurr, ok := SafeCurrency(currency)
+	if !ok {
+		return nil
+	}
+	return &Cost{Amount: amount, Currency: safeCurr}
+}
+
+func parsePromptUsage(usageRaw, topCostRaw json.RawMessage) (Usage, bool) {
+	var u Usage
+	trimmed := bytes.TrimSpace(usageRaw)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &fields) == nil {
+			u.ModelCalls = parseNonNegInt(fields["modelCalls"])
+			u.InputTokens = parseNonNegInt(fields["inputTokens"])
+			u.OutputTokens = parseNonNegInt(fields["outputTokens"])
+			u.CachedReadTokens = parseNonNegInt(fields["cachedReadTokens"])
+			u.CachedWriteTokens = parseNonNegInt(fields["cachedWriteTokens"])
+			u.ThoughtTokens = parseNonNegInt(fields["thoughtTokens"])
+			u.TotalTokens = parseNonNegInt(fields["totalTokens"])
+			u.Cost = parseCost(fields["cost"])
+		}
+	}
+	if u.Cost == nil {
+		u.Cost = parseCost(topCostRaw)
+	}
+	return u, u.Cost != nil
+}
+
+func parseUsageUpdateCost(params json.RawMessage, expectedSession string) *Cost {
+	if len(bytes.TrimSpace(params)) == 0 {
+		return nil
+	}
+	var payload struct {
+		SessionID string `json:"sessionId"`
+		Update    struct {
+			SessionUpdate string          `json:"sessionUpdate"`
+			Cost          json.RawMessage `json:"cost"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &payload) != nil {
+		return nil
+	}
+	if payload.Update.SessionUpdate != "usage_update" {
+		return nil
+	}
+	if expectedSession != "" && payload.SessionID != "" && payload.SessionID != expectedSession {
+		return nil
+	}
+	return parseCost(payload.Update.Cost)
+}

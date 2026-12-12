@@ -124,6 +124,17 @@ time.sleep(60)
         signal.pause()
 
 
+def count_role_turns():
+    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode == "acceptance" else "fixture-turns")
+    if not log.exists():
+        return 0
+    return sum(1 for line in log.read_text().splitlines() if json.loads(line)[0] == role)
+
+
+def send_update(update):
+    send({"method": "session/update", "params": {"sessionId": session_id, "update": update}})
+
+
 for line in sys.stdin:
     call = json.loads(line)
     method, params = call["method"], call["params"]
@@ -133,11 +144,33 @@ for line in sys.stdin:
         assert params["protocolVersion"] == 1
         assert "ARTEL_OWNER_TOKEN" not in os.environ
         result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+        if mode == "usage-context-only":
+            result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
+        elif mode == "usage-partial":
+            result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
+        elif mode == "usage-malformed":
+            result["agentInfo"] = {"name": "/home/secret/bin/custom-agent", "version": "dev/../../bad"}
+        elif mode == "non-end-turn":
+            result["agentInfo"] = {"name": "openma-pi-acp", "version": "0.1.9"}
+        elif mode == "pilot-usage":
+            if role == "coordinator":
+                result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
+            else:
+                result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
     elif method in ("session/new", "session/load"):
         assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
         if method == "session/load":
             session_id = params["sessionId"]
             assert session_id.startswith(role + "-")
+            if mode == "usage-partial":
+                send_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "private replay"}})
+                send_update({"sessionUpdate": "usage_update", "used": 500, "size": 8000, "cost": {"amount": 0.12, "currency": "USD"}})
+            elif mode == "pilot-usage" and role == "coordinator":
+                prior = count_role_turns()
+                if prior == 1:
+                    send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.10, "currency": "USD"}})
+                elif prior >= 2:
+                    send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.25, "currency": "USD"}})
             result = {"configOptions": options()}
         else:
             session_id = role + "-" + str(uuid.uuid4())
@@ -161,6 +194,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         assert model_value == model and (role != "coordinator" or level_value == "high")
         assert params["sessionId"] == session_id
+        prior = count_role_turns()
         log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode == "acceptance" else "fixture-turns"
         with open(log, "a", encoding="utf-8") as turns:
             turns.write(json.dumps([role, session_id]) + "\n")
@@ -175,9 +209,41 @@ for line in sys.stdin:
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}")
             os.killpg(os.getpgrp(), signal.SIGTERM)
-        if mode in ("pilot", "interrupt-result", "acceptance"):
+        if mode in ("pilot", "interrupt-result", "acceptance", "pilot-usage"):
             pilot()
         result = {"stopReason": "end_turn"}
+        if mode == "usage-context-only":
+            send_update({"sessionUpdate": "usage_update", "used": 1234, "size": 32000})
+        elif mode == "usage-partial":
+            if prior == 0:
+                send_update({"sessionUpdate": "usage_update", "used": 500, "size": 8000, "cost": {"amount": 0.12, "currency": "USD"}})
+                result["usage"] = {"inputTokens": 100, "outputTokens": 0}
+            else:
+                send_update({"sessionUpdate": "usage_update", "used": 900, "size": 8000, "cost": {"amount": 0.27, "currency": "USD"}})
+                result["usage"] = {"inputTokens": 80, "outputTokens": 20, "thoughtTokens": 5, "modelCalls": 2}
+        elif mode == "usage-malformed":
+            send_update({"sessionUpdate": "usage_update", "cost": {"amount": -5, "currency": "usd"}})
+            send_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "private-dialogue-should-not-persist"}})
+            result["usage"] = {"inputTokens": -1, "outputTokens": "NaN", "cachedReadTokens": 0, "totalTokens": 12.5, "modelCalls": None, "cost": {"amount": "bad", "currency": "US"}}
+        elif mode == "non-end-turn":
+            result = {"stopReason": "max_tokens", "usage": {"inputTokens": 42, "outputTokens": 17, "modelCalls": 1}}
+        elif mode == "pilot-usage":
+            if role == "coordinator":
+                if prior == 0:
+                    send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.10, "currency": "USD"}})
+                    result["usage"] = {"inputTokens": 100, "outputTokens": 25, "cachedReadTokens": 0, "modelCalls": 1}
+                elif prior == 1:
+                    send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.25, "currency": "USD"}})
+                    result["usage"] = {"inputTokens": 150, "outputTokens": 40, "modelCalls": 2}
+                else:
+                    send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.35, "currency": "USD"}})
+                    result["usage"] = {"inputTokens": 120, "outputTokens": 30, "modelCalls": 1}
+            else:
+                send_update({"sessionUpdate": "usage_update", "used": 500, "size": 32000})
+                if prior == 0:
+                    result["usage"] = {"inputTokens": 90, "outputTokens": 15, "thoughtTokens": 20}
+                else:
+                    result["usage"] = {"inputTokens": 110, "outputTokens": 35, "cachedReadTokens": 10}
     else:
         raise ValueError(method)
     send({"id": call["id"], "result": result})

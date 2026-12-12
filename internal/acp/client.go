@@ -16,14 +16,18 @@ import (
 var errWire = errors.New("invalid or interrupted ACP exchange")
 
 type rpc struct {
-	in       *json.Encoder
-	out      *bufio.Scanner
-	sequence int
+	in        *json.Encoder
+	out       *bufio.Scanner
+	sequence  int
+	method    string
+	sessionID string
+	obs       TurnObservation
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
 	Result  json.RawMessage `json:"result"`
 	Error   *struct {
 		Code int `json:"code"`
@@ -31,7 +35,18 @@ type frame struct {
 }
 type object = map[string]any
 
+type rpcError struct {
+	method string
+	code   int
+}
+
+func (e rpcError) Error() string {
+	return fmt.Sprintf("%s refused (ACP code %d)", e.method, e.code)
+}
+
 func (c *rpc) call(method string, params object, result any) error {
+	c.method = method
+	defer func() { c.method = "" }()
 	c.sequence++
 	if err := c.in.Encode(object{"jsonrpc": "2.0", "id": c.sequence, "method": method, "params": params}); err != nil {
 		return errWire
@@ -51,7 +66,7 @@ func (c *rpc) call(method string, params object, result any) error {
 			return errWire
 		}
 		if f.Error != nil {
-			return fmt.Errorf("%s refused (ACP code %d)", method, f.Error.Code)
+			return rpcError{method: method, code: f.Error.Code}
 		}
 		if len(f.Result) == 0 || json.Unmarshal(f.Result, result) != nil {
 			return errWire
@@ -63,6 +78,16 @@ func (c *rpc) call(method string, params object, result any) error {
 
 func (c *rpc) incoming(f frame) error {
 	if len(f.ID) == 0 {
+		if f.Method == "session/update" {
+			if cost := parseUsageUpdateCost(f.Params, c.sessionID); cost != nil {
+				switch c.method {
+				case "session/load":
+					c.obs.PrePromptSessionCost = cost
+				case "session/prompt":
+					c.obs.SessionCost = cost
+				}
+			}
+		}
 		return nil
 	} // Notifications, including dialogue, are never retained.
 	reply := object{"jsonrpc": "2.0", "id": f.ID}
@@ -155,7 +180,7 @@ type Turn struct {
 	Profile                                         Profile
 	Workspace, Endpoint, Artelctl, CredentialFile   string
 	RequestID, Participant, PreviousSession, Prompt string
-	BeforePrompt                                    func(sessionID string) error
+	BeforePrompt                                    func(sessionID string, info SessionInfo) error
 	CleanupLock                                     *os.File
 }
 
@@ -165,73 +190,102 @@ func (t Turn) environment() []string {
 		"ARTEL_ACP_PARTICIPANT=" + t.Participant, "ARTEL_REQUEST_CREDENTIAL_FILE=" + t.CredentialFile}
 }
 
-func (c *rpc) run(t Turn) error {
+func (c *rpc) run(t Turn) (TurnObservation, error) {
 	var init struct {
 		Version      int `json:"protocolVersion"`
 		Capabilities struct {
 			Load bool `json:"loadSession"`
 		} `json:"agentCapabilities"`
+		AgentInfo json.RawMessage `json:"agentInfo"`
 	}
 	if err := c.call("initialize", object{"protocolVersion": 1, "clientCapabilities": object{}, "clientInfo": object{"name": "arteld", "version": "1"}}, &init); err != nil {
-		return err
+		c.obs.FailureKind = FailureInit
+		return c.obs, err
 	}
 	if init.Version != 1 {
-		return errors.New("adapter did not negotiate ACP v1")
+		c.obs.FailureKind = FailureInit
+		return c.obs, errors.New("adapter did not negotiate ACP v1")
 	}
-	s, err := c.session(t, init.Capabilities.Load)
+	c.obs.Adapter, c.obs.AdapterVersion = parseAgentInfo(init.AgentInfo)
+	s, reused, err := c.session(t, init.Capabilities.Load)
 	if err != nil {
-		return err
+		c.obs.FailureKind = FailureSession
+		return c.obs, err
 	}
+	c.obs.SessionReused = reused
 	if err = c.configure(s, t.Profile); err != nil {
-		return err
+		c.obs.FailureKind = FailureConfig
+		return c.obs, err
 	}
-	if err = t.BeforePrompt(s.ID); err != nil {
-		return err
+	if t.BeforePrompt != nil {
+		if err = t.BeforePrompt(s.ID, c.obs.SessionInfo); err != nil {
+			return c.obs, err
+		}
 	}
+	c.obs.PromptStarted = true
 	var response struct {
-		Stop string `json:"stopReason"`
+		Stop  string          `json:"stopReason"`
+		Usage json.RawMessage `json:"usage"`
+		Cost  json.RawMessage `json:"cost"`
 	}
 	err = c.call("session/prompt", object{"sessionId": s.ID, "prompt": []object{{"type": "text", "text": t.Prompt}}}, &response)
-	if err == nil && response.Stop != "end_turn" {
-		return errors.New("ACP turn interrupted")
+	if err != nil {
+		var rErr rpcError
+		if errors.As(err, &rErr) {
+			c.obs.FailureKind = FailureRPCError
+		} else {
+			c.obs.FailureKind = FailureWireError
+		}
+		return c.obs, err
 	}
-	return err
+	c.obs.PromptFinished = true
+	c.obs.StopReason = SafeStopReason(response.Stop)
+	c.obs.Usage, c.obs.ExplicitTurnCost = parsePromptUsage(response.Usage, response.Cost)
+	if response.Stop != "end_turn" {
+		c.obs.FailureKind = FailureNonEndTurn
+		return c.obs, errors.New("ACP turn interrupted")
+	}
+	return c.obs, nil
 }
-func (c *rpc) session(t Turn, load bool) (session, error) {
+func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 	params := object{"cwd": t.Workspace, "mcpServers": []object{}}
 	var s session
 	if load && t.PreviousSession != "" {
 		params["sessionId"] = t.PreviousSession
+		c.sessionID = t.PreviousSession
 		if c.call("session/load", params, &s) == nil && len(s.Options) > 0 {
 			s.ID = t.PreviousSession
-			return s, nil
+			return s, true, nil
 		}
+		c.sessionID = ""
+		c.obs.PrePromptSessionCost = nil
 		delete(params, "sessionId")
 		s = session{}
 	}
 	if err := c.call("session/new", params, &s); err != nil {
-		return s, err
+		return s, false, err
 	}
 	if s.ID == "" || len(s.ID) > 1024 {
-		return s, errors.New("adapter returned invalid session")
+		return s, false, errors.New("adapter returned invalid session")
 	}
-	return s, nil
+	c.sessionID = s.ID
+	return s, false, nil
 }
 
 // Run executes one bounded turn. A new process lets waiting assignments
 // release their compute slot. Adapters supporting loadSession can reattach
 // to their prior session. Other adapters get the same durable Artel context.
-func Run(ctx context.Context, t Turn) error {
+func Run(ctx context.Context, t Turn) (TurnObservation, error) {
 	if _, ok := ctx.Deadline(); !ok {
-		return errors.New("ACP deadline required")
+		return TurnObservation{FailureKind: FailurePreflight}, errors.New("ACP deadline required")
 	}
 	workspace, err := filepath.EvalSymlinks(t.Workspace)
 	if err != nil || workspace != t.Workspace {
-		return errors.New("registered project workspace unavailable or changed")
+		return TurnObservation{FailureKind: FailurePreflight}, errors.New("registered project workspace unavailable or changed")
 	}
 	info, err := os.Stat(t.Profile.Home)
 	if err != nil || !info.IsDir() {
-		return errors.New("configured profile home unavailable")
+		return TurnObservation{FailureKind: FailurePreflight}, errors.New("configured profile home unavailable")
 	}
 	return runSupervised(ctx, t)
 }

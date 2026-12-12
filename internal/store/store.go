@@ -44,7 +44,10 @@ var requestsSchema string
 //go:embed acp_schema.sql
 var acpSchema string
 
-const schemaVersion = 9
+//go:embed acp_turns_schema.sql
+var acpTurnsSchema string
+
+const schemaVersion = 10
 
 type Store struct {
 	db              *sql.DB

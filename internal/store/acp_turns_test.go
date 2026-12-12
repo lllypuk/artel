@@ -1,0 +1,442 @@
+package store
+
+import (
+	"database/sql"
+	"path/filepath"
+	"strings"
+	"testing"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+func strPtr(v string) *string { return &v }
+func intPtr(v int64) *int64   { return &v }
+func boolPtr(v bool) *bool    { return &v }
+
+func assertTurnStr(t *testing.T, label string, got *string, want string, wantOK bool) {
+	t.Helper()
+	if !wantOK {
+		if got != nil {
+			t.Fatalf("%s: want nil, got %q", label, *got)
+		}
+		return
+	}
+	if got == nil || *got != want {
+		t.Fatalf("%s: want %q, got %v", label, want, got)
+	}
+}
+
+func assertTurnInt(t *testing.T, label string, got *int64, want int64, wantOK bool) {
+	t.Helper()
+	if !wantOK {
+		if got != nil {
+			t.Fatalf("%s: want nil, got %d", label, *got)
+		}
+		return
+	}
+	if got == nil || *got != want {
+		t.Fatalf("%s: want %d, got %v", label, want, got)
+	}
+}
+
+func assertTurnCost(t *testing.T, label string, got *ACPTurnCost, amount float64, currency string, wantOK bool) {
+	t.Helper()
+	if !wantOK {
+		if got != nil {
+			t.Fatalf("%s: want nil cost, got %+v", label, got)
+		}
+		return
+	}
+	if got == nil || got.Amount != amount || got.Currency != currency {
+		t.Fatalf("%s: want %.4f %s, got %+v", label, amount, currency, got)
+	}
+}
+
+func TestACPTurnsRoleAttributionAndConstraints(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	ca, err := b.ClaimACPWithProfile(t.Context(), b.project, func(string, string) ACPTurnProfile {
+		return ACPTurnProfile{Key: "coord-key", Model: strPtr("gpt-6.2-astra"), LevelID: strPtr("reasoning_effort"), LevelValue: strPtr("high")}
+	})
+	if err != nil || ca == nil {
+		t.Fatal(ca, err)
+	}
+	if err = b.StartACPPromptWithMeta(t.Context(), ca, "coord-sess", "coord-key", ACPTurnStart{
+		Adapter: strPtr("codex"), AdapterVersion: strPtr("2.13.0"), SessionReused: boolPtr(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	cardID := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Single target card"})
+	// Even though the coordinator touched only one card, coordinator effort stays request-scoped.
+	if err = b.FinishACPWithObservation(t.Context(), ca, "", ACPTurnFinish{StopReason: strPtr("end_turn"), PromptFinished: true}); err != nil {
+		t.Fatal(err)
+	}
+	coordTurn, err := b.ACPTurn(t.Context(), ca.Claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coordTurn.Role != domain.Coordinator || coordTurn.Status != "closed" {
+		t.Fatalf("unexpected coordinator turn: %+v", coordTurn)
+	}
+	assertTurnStr(t, "coord.CardID", coordTurn.CardID, "", false)
+	assertTurnStr(t, "coord.Outcome", coordTurn.Outcome, "completed", true)
+	assertTurnStr(t, "coord.Adapter", coordTurn.Adapter, "codex", true)
+	assertTurnStr(t, "coord.Model", coordTurn.ConfiguredModel, "gpt-6.2-astra", true)
+
+	dev, err := b.ClaimACPWithProfile(t.Context(), b.project, func(string, string) ACPTurnProfile {
+		return ACPTurnProfile{Key: "dev-key", Model: strPtr("gemini-pro-orchestrator-neon")}
+	})
+	if err != nil || dev == nil {
+		t.Fatal(dev, err)
+	}
+	if err = b.StartACPPromptWithMeta(t.Context(), dev, "dev-sess", "dev-key", ACPTurnStart{
+		Adapter: strPtr("agy"), AdapterVersion: strPtr("1.5.28"), SessionReused: boolPtr(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.act(r, cardID, cardID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cardID, cardID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+	b.end(dev)
+
+	devTurn, err := b.ACPTurn(t.Context(), dev.Claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if devTurn.Role != "developer" {
+		t.Fatalf("unexpected developer role: %+v", devTurn)
+	}
+	assertTurnStr(t, "dev.CardID", devTurn.CardID, cardID, true)
+
+	for _, bad := range []string{
+		`INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at) VALUES('bad1','` + b.project + `','` + r + `','coordinator','coordinator','` + cardID + `','open','setup','2026-12-12T00:00:00Z')`,
+		`INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,outcome) VALUES('bad2','` + b.project + `','` + r + `','coordinator','coordinator',NULL,'open','setup','2026-12-12T00:00:00Z','completed')`,
+		`INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,ended_at,outcome,usage_cost_amount) VALUES('bad3','` + b.project + `','` + r + `','coordinator','coordinator',NULL,'closed','setup','2026-12-12T00:00:00Z','2026-12-12T00:00:01Z','completed',1.0)`,
+	} {
+		if _, err := b.db.ExecContext(t.Context(), bad); err == nil {
+			t.Fatalf("expected CHECK failure for %s", bad)
+		}
+	}
+}
+
+func reopenStore(t *testing.T, s *Store, path string) *Store {
+	t.Helper()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reopened
+}
+
+func requireSingleOpenTurn(t *testing.T, s *Store, requestID, wantPhase string) ACPTurn {
+	t.Helper()
+	turns, err := s.ListACPTurns(t.Context(), ACPTurnFilter{RequestID: requestID, Status: "open"})
+	if err != nil || len(turns) != 1 || turns[0].Phase != wantPhase || turns[0].Outcome != nil || turns[0].EndedAt != nil {
+		t.Fatalf("expected 1 open %s turn, got %+v %v", wantPhase, turns, err)
+	}
+	return turns[0]
+}
+
+func TestACPTurnsOpenLifecycleReopenAndReleased(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "turns.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := seed(t, s)
+	b := workBoard{t, s, p.ID}
+	r := b.create()
+
+	a, err := b.ClaimACPWithProfile(t.Context(), b.project, func(string, string) ACPTurnProfile {
+		return ACPTurnProfile{Key: "k1", Model: strPtr("provider/model-1")}
+	})
+	if err != nil || a == nil {
+		t.Fatal(a, err)
+	}
+	s = reopenStore(t, s, path)
+	b.Store = s
+	requireSingleOpenTurn(t, s, r, "setup")
+
+	if err = s.StartACPPromptWithMeta(t.Context(), a, "sess-1", "k1", ACPTurnStart{
+		Adapter: strPtr("pi"), AdapterVersion: strPtr("0.1.9"), SessionReused: boolPtr(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s = reopenStore(t, s, path)
+	t.Cleanup(func() { _ = s.Close() })
+	b.Store = s
+
+	running := requireSingleOpenTurn(t, s, r, "running")
+	if running.PromptStartedAt == nil || running.SetupMS == nil {
+		t.Fatalf("missing running turn timing: %+v", running)
+	}
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	cardID := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Cancel before start"})
+	b.end(a)
+
+	a2, err := s.ClaimACP(t.Context(), b.project)
+	if err != nil || a2 == nil || a2.Participant != cardID {
+		t.Fatalf("want card claim, got %+v %v", a2, err)
+	}
+	if _, err := s.db.ExecContext(t.Context(), `UPDATE request_cards SET record=json_set(record,'$.state','done') WHERE id=?`, cardID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.StartACPPromptWithMeta(t.Context(), a2, "sess-2", "k1", ACPTurnStart{}); err != ErrACPNoLongerReady {
+		t.Fatalf("expected ErrACPNoLongerReady, got %v", err)
+	}
+	released, err := s.ACPTurn(t.Context(), a2.Claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if released.Status != "closed" || released.Blocked {
+		t.Fatalf("unexpected released turn status: %+v", released)
+	}
+	assertTurnStr(t, "released.Outcome", released.Outcome, "released", true)
+	assertTurnStr(t, "released.FailureKind", released.FailureKind, "no_longer_ready", true)
+}
+
+func runUsageTurn(b workBoard, r, session, setupReason string, reused bool, obs ACPTurnFinish) ACPTurn {
+	b.Helper()
+	a, err := b.ClaimACP(b.Context(), b.project)
+	if err != nil || a == nil {
+		b.Fatal(a, err)
+	}
+	if err := b.StartACPPromptWithMeta(b.Context(), a, session, "k", ACPTurnStart{SessionReused: boolPtr(reused)}); err != nil {
+		b.Fatal(err)
+	}
+	if setupReason == "" {
+		b.act(r, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "progress"})
+	}
+	obs.SessionReused = reused
+	if err := b.FinishACPWithObservation(b.Context(), a, setupReason, obs); err != nil {
+		b.Fatal(err)
+	}
+	b.act(r, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "next"})
+	turn, err := b.ACPTurn(b.Context(), a.Claim)
+	if err != nil {
+		b.Fatal(err)
+	}
+	return turn
+}
+
+func TestACPTurnsCostDeltaInvalidationAndExplicitZero(t *testing.T) {
+	b := board(t)
+	r := b.create()
+
+	t1 := runUsageTurn(b, r, "s1", "", false, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 0.10, Currency: "USD"},
+		Usage:       ACPTurnUsage{ModelCalls: intPtr(1), InputTokens: intPtr(100), OutputTokens: intPtr(0)},
+	})
+	assertTurnCost(t, "t1.Cost", t1.Usage.Cost, 0.10, "USD", true)
+	assertTurnInt(t, "t1.OutputTokens", t1.Usage.OutputTokens, 0, true)
+	assertTurnInt(t, "t1.TotalTokens", t1.Usage.TotalTokens, 0, false)
+	assertTurnInt(t, "t1.ModelCalls", t1.Usage.ModelCalls, 1, true)
+
+	t2 := runUsageTurn(b, r, "s1", "", true, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 0.25, Currency: "USD"},
+	})
+	assertTurnCost(t, "t2.Cost", t2.Usage.Cost, 0.15, "USD", true)
+
+	t3 := runUsageTurn(b, r, "s1", "wire error", true, ACPTurnFinish{
+		FailureKind: "wire_error", PromptFinished: false,
+		SessionCost: &ACPTurnCost{Amount: 0.30, Currency: "USD"},
+		Usage:       ACPTurnUsage{InputTokens: intPtr(999)},
+	})
+	assertTurnCost(t, "t3.Cost", t3.Usage.Cost, 0, "", false)
+	assertTurnInt(t, "t3.InputTokens", t3.Usage.InputTokens, 0, false)
+
+	t4 := runUsageTurn(b, r, "s1", "", true, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 0.40, Currency: "USD"},
+	})
+	assertTurnCost(t, "t4.Cost", t4.Usage.Cost, 0, "", false)
+
+	t5 := runUsageTurn(b, r, "s1", "", true, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+		PrePromptSessionCost: &ACPTurnCost{Amount: 0.42, Currency: "USD"},
+		SessionCost:          &ACPTurnCost{Amount: 0.55, Currency: "USD"},
+	})
+	assertTurnCost(t, "t5.Cost", t5.Usage.Cost, 0.13, "USD", true)
+
+	t6 := runUsageTurn(b, r, "s1", "", true, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true, ExplicitTurnCost: true,
+		SessionCost: &ACPTurnCost{Amount: 0.59, Currency: "USD"},
+		Usage:       ACPTurnUsage{Cost: &ACPTurnCost{Amount: 0.04, Currency: "USD"}},
+	})
+	assertTurnCost(t, "t6.Cost", t6.Usage.Cost, 0.04, "USD", true)
+
+	t7 := runUsageTurn(b, r, "s1", "", true, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 0.70, Currency: "EUR"},
+	})
+	assertTurnCost(t, "t7.Cost", t7.Usage.Cost, 0, "", false)
+
+	t8 := runUsageTurn(b, r, "s1", "", true, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 0.50, Currency: "EUR"},
+	})
+	assertTurnCost(t, "t8.Cost", t8.Usage.Cost, 0, "", false)
+}
+
+func assertRecoveredTurn(t *testing.T, turn ACPTurn, wantPhase string, wantBlocked bool) {
+	t.Helper()
+	if turn.Phase != wantPhase || turn.Blocked != wantBlocked || turn.EndedAt != nil || turn.ReconciledAt == nil {
+		t.Fatalf("unexpected recovered turn: %+v", turn)
+	}
+	assertTurnStr(t, "Outcome", turn.Outcome, "interrupted", true)
+	assertTurnStr(t, "FailureKind", turn.FailureKind, "daemon_restart", true)
+	assertTurnInt(t, "DurationMS", turn.DurationMS, 0, false)
+}
+
+func TestACPTurnsRecoveryAndUnblockTimestamp(t *testing.T) {
+	b := board(t)
+	r := b.create()
+
+	setupClaim, err := b.ClaimACP(t.Context(), b.project)
+	if err != nil || setupClaim == nil {
+		t.Fatal(setupClaim, err)
+	}
+	if err = b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	setupTurn, err := b.ACPTurn(t.Context(), setupClaim.Claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRecoveredTurn(t, setupTurn, "setup", false)
+
+	coord := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	card := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Recoverable"})
+	b.end(coord)
+
+	dev1 := b.start(r, card)
+	b.act(r, card, card, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, card, card, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("c", 40)})
+	if err = b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	handedTurn, err := b.ACPTurn(t.Context(), dev1.Claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRecoveredTurn(t, handedTurn, "running", false)
+
+	coord2 := b.start(r, "coordinator")
+	if err = b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	blockedTurn, err := b.ACPTurn(t.Context(), coord2.Claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRecoveredTurn(t, blockedTurn, "running", true)
+	assertTurnStr(t, "UnblockedAt", blockedTurn.UnblockedAt, "", false)
+
+	b.act(r, "owner", "", "message", RequestInput{Recipient: card, Text: "ordinary note to non-blocked card"})
+	stillBlocked, err := b.ACPTurn(t.Context(), coord2.Claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTurnStr(t, "UnblockedAt(unrelated)", stillBlocked.UnblockedAt, "", false)
+
+	b.act(r, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "inspected repo; proceed"})
+	unblockedTurn, err := b.ACPTurn(t.Context(), coord2.Claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unblockedTurn.UnblockedAt == nil {
+		t.Fatalf("expected unblocked_at after owner unblock message, got %+v", unblockedTurn)
+	}
+}
+
+func TestACPV9ToV10MigrationPreservesAndRecovers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v9.sqlite")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ddl := range []string{v1Schema, observerSchema, deliverySchema, questionsSchema, resultsSchema, currentReviewsSchema, requestsSchema, acpSchema} {
+		if _, err := db.ExecContext(t.Context(), ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(t.Context(), `CREATE TABLE IF NOT EXISTS acp_request_queue (
+ request_id TEXT PRIMARY KEY REFERENCES work_requests(id), project_id TEXT NOT NULL REFERENCES projects(id),
+ workspace TEXT NOT NULL, last_turn INTEGER NOT NULL DEFAULT 0, served INTEGER NOT NULL DEFAULT 0
+);
+PRAGMA user_version=9;`); err != nil {
+		t.Fatal(err)
+	}
+	s := &Store{db: db}
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO metadata(id,instance_id) VALUES(1,?)", uuid.NewV4().String()); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := seedAt(t, s, t.TempDir())
+	old := workBoard{t, s, p.ID}
+	r := old.legacyAction("", "owner", "", "create", RequestInput{ProjectID: p.ID, Goal: "v9 request"})
+	old.sql("INSERT INTO acp_request_queue(request_id,project_id,workspace) VALUES(?,?,?)", r, p.ID, p.RootPath)
+	old.sql("INSERT INTO acp_assignments(request_id,participant,wake,consumed,phase,claim,handed_off) VALUES(?,'coordinator',1,1,'running',?,2)", r, uuid.NewV4().String())
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = upgraded.Close() }()
+	var version int
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("version=%d err=%v", version, err)
+	}
+	if err := upgraded.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b := workBoard{t, upgraded, p.ID}
+	b.idle()
+	b.act(r, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "check after v10 upgrade"})
+	a := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "ready after v10 upgrade"})
+	b.end(a)
+	turns, err := upgraded.ListACPTurns(t.Context(), ACPTurnFilter{RequestID: r})
+	if err != nil || len(turns) != 1 || turns[0].Status != "closed" {
+		t.Fatalf("expected 1 closed post-upgrade turn, got %+v %v", turns, err)
+	}
+}
+
+func TestACPTurnsSetupFailurePreservesAdapter(t *testing.T) {
+	b := board(t)
+	_ = b.create()
+	a, err := b.ClaimACP(t.Context(), b.project)
+	if err != nil || a == nil {
+		t.Fatal(a, err)
+	}
+	err = b.FinishACPWithObservation(t.Context(), a, "model unavailable", ACPTurnFinish{
+		Adapter:        strPtr("codex"),
+		AdapterVersion: strPtr("2.13.0"),
+		FailureKind:    "config",
+		Usage:          ACPTurnUsage{InputTokens: intPtr(5)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := b.ACPTurn(t.Context(), a.Claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Phase != "setup" || !turn.Blocked {
+		t.Fatalf("expected blocked setup failure turn, got %+v", turn)
+	}
+	assertTurnStr(t, "Outcome", turn.Outcome, "failed_start", true)
+	assertTurnStr(t, "FailureKind", turn.FailureKind, "config", true)
+	assertTurnStr(t, "Adapter", turn.Adapter, "codex", true)
+	assertTurnStr(t, "AdapterVersion", turn.AdapterVersion, "2.13.0", true)
+	assertTurnInt(t, "Usage.InputTokens", turn.Usage.InputTokens, 0, false)
+}
