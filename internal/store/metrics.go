@@ -819,13 +819,16 @@ func earliestDeveloperWorkWake(a loadedAssignment, req loadedRequest, c loadedCa
 }
 
 func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDataset, asOf time.Time) (time.Time, bool) {
-	var hasBlockedTurn bool
+	var hasRequestTurn bool
 	var unblockTimes []time.Time
 	for _, t := range ds.turns {
-		if t.RequestID != reqID || !t.Blocked {
+		if t.RequestID != reqID {
 			continue
 		}
-		hasBlockedTurn = true
+		hasRequestTurn = true
+		if !t.Blocked {
+			continue
+		}
 		if t.UnblockedAt == nil {
 			return time.Time{}, false
 		}
@@ -844,7 +847,7 @@ func applyBlockSuppressionFloors(eligible time.Time, reqID string, ds metricsDat
 			}
 		}
 	}
-	if !hasBlockedTurn && len(ds.turns) == 0 {
+	if !hasRequestTurn {
 		for _, m := range ds.messages[reqID] {
 			if m.Author == "arteld" && !m.CreatedAt.After(asOf) && !m.CreatedAt.Before(eligible) {
 				if !slices.ContainsFunc(unblockTimes, func(u time.Time) bool { return !u.Before(m.CreatedAt) }) {
@@ -959,6 +962,129 @@ func buildLiveOwnerWaits(ds metricsDataset, asOf time.Time) []LiveOwnerWaitItem 
 	return items
 }
 
+func cardCurrentActiveStart(c loadedCard, trs []loadedTransition) (time.Time, bool) {
+	if c.CreatedAt == nil {
+		return time.Time{}, false
+	}
+	activeStart := *c.CreatedAt
+	inDone := len(trs) > 0 && trs[0].From == "done"
+	for _, tr := range trs {
+		if tr.To == "done" {
+			inDone = true
+			continue
+		}
+		if inDone || tr.From == "done" {
+			inDone = false
+			if tr.CreatedAt.After(activeStart) {
+				activeStart = tr.CreatedAt
+			}
+		}
+	}
+	if inDone {
+		return time.Time{}, false
+	}
+	return activeStart, true
+}
+
+func liveDepWaitHorizon(c loadedCard, ds metricsDataset, start, asOf time.Time) time.Time {
+	horizon := asOf
+	if start.After(horizon) {
+		horizon = start
+	}
+	for _, tr := range ds.transitions[c.ID] {
+		if tr.CreatedAt.After(horizon) {
+			horizon = tr.CreatedAt
+		}
+	}
+	for _, depID := range c.DependsOn {
+		for _, tr := range ds.transitions[depID] {
+			if tr.CreatedAt.After(horizon) {
+				horizon = tr.CreatedAt
+			}
+		}
+	}
+	return horizon.Add(time.Nanosecond)
+}
+
+func depUnfinishedIntervals(dep loadedCard, exists bool, trs []loadedTransition, start, horizon time.Time) (definite, possible []timeInterval) {
+	full := []timeInterval{{start: start, end: horizon}}
+	if !exists {
+		return full, full
+	}
+	if len(trs) == 0 {
+		if dep.State == "done" {
+			return nil, full
+		}
+		return full, full
+	}
+	addSeg := func(segStart, segEnd time.Time, state string, target *[]timeInterval) {
+		if state == "done" {
+			return
+		}
+		if segStart.Before(start) {
+			segStart = start
+		}
+		if segEnd.After(horizon) {
+			segEnd = horizon
+		}
+		if segEnd.After(segStart) {
+			*target = append(*target, timeInterval{start: segStart, end: segEnd})
+		}
+	}
+	addSeg(start, trs[0].CreatedAt, trs[0].From, &definite)
+	addSeg(start, trs[0].CreatedAt, trs[0].From, &possible)
+	for i, tr := range trs {
+		segStart := tr.CreatedAt
+		segEnd := horizon
+		if i+1 < len(trs) {
+			segEnd = trs[i+1].CreatedAt
+		}
+		if segEnd.Before(segStart) {
+			segEnd = segStart
+		}
+		if i == len(trs)-1 && dep.State == "done" && tr.To != "done" {
+			addSeg(segStart, segEnd, tr.To, &possible)
+			continue
+		}
+		if i == len(trs)-1 && dep.State != "done" && tr.To == "done" {
+			addSeg(segStart, segEnd, dep.State, &possible)
+			continue
+		}
+		addSeg(segStart, segEnd, tr.To, &definite)
+		addSeg(segStart, segEnd, tr.To, &possible)
+	}
+	return definite, possible
+}
+
+func continuousWaitStart(intervals []timeInterval, horizon time.Time) (time.Time, bool) {
+	merged := mergeIntervals(intervals)
+	if len(merged) == 0 || !merged[len(merged)-1].end.Equal(horizon) {
+		return time.Time{}, false
+	}
+	return merged[len(merged)-1].start, true
+}
+
+func resolveLiveDepWaitStart(c loadedCard, ds metricsDataset, asOf time.Time) (time.Time, bool) {
+	start, ok := cardCurrentActiveStart(c, ds.transitions[c.ID])
+	if !ok {
+		return time.Time{}, false
+	}
+	horizon := liveDepWaitHorizon(c, ds, start, asOf)
+	var definite, possible []timeInterval
+	for _, depID := range c.DependsOn {
+		dep, exists := ds.cardByID[depID]
+		def, pos := depUnfinishedIntervals(dep, exists, ds.transitions[depID], start, horizon)
+		definite = append(definite, def...)
+		possible = append(possible, pos...)
+	}
+	defStart, okDef := continuousWaitStart(definite, horizon)
+	posStart, okPos := continuousWaitStart(possible, horizon)
+	if !okDef || !okPos || !defStart.Equal(posStart) {
+		return time.Time{}, false
+	}
+	return defStart, true
+}
+
 func buildLiveDepWaits(ds metricsDataset, asOf time.Time, cardOnly string) []LiveDependencyWaitItem {
 	items := []LiveDependencyWaitItem{}
 	for _, c := range ds.cards {
@@ -980,11 +1106,13 @@ func buildLiveDepWaits(ds metricsDataset, asOf time.Time, cardOnly string) []Liv
 			continue
 		}
 		var createdStr *string
-		var elapsed *int64
 		if c.CreatedAt != nil {
 			s := c.CreatedAt.Format(time.RFC3339Nano)
 			createdStr = &s
-			ms := max(int64(0), asOf.Sub(*c.CreatedAt).Milliseconds())
+		}
+		var elapsed *int64
+		if waitStart, ok := resolveLiveDepWaitStart(c, ds, asOf); ok {
+			ms := max(int64(0), asOf.Sub(waitStart).Milliseconds())
 			elapsed = &ms
 		}
 		items = append(items, LiveDependencyWaitItem{
@@ -1586,10 +1714,14 @@ func (e *effortAccumulator) addReconciledTurn(t loadedTurn, w resolvedWindow, cl
 	}
 	setupIV := timeInterval{start: t.ClaimedAt, end: *t.PromptStartedAt}
 	setupOverlaps := claimedInWindow || intervalOverlapsWindow(setupIV, w)
-	var promptOverlaps bool
+	promptEnd := w.asOf
 	if t.ReconciledAt != nil {
-		promptOverlaps = intervalOverlapsWindow(timeInterval{start: *t.PromptStartedAt, end: *t.ReconciledAt}, w)
+		promptEnd = *t.ReconciledAt
 	}
+	if promptEnd.Before(*t.PromptStartedAt) {
+		promptEnd = *t.PromptStartedAt
+	}
+	promptOverlaps := intervalOverlapsWindow(timeInterval{start: *t.PromptStartedAt, end: promptEnd}, w)
 	if !claimedInWindow && !setupOverlaps && !promptOverlaps {
 		return false
 	}
@@ -1604,7 +1736,7 @@ func (e *effortAccumulator) addReconciledTurn(t loadedTurn, w resolvedWindow, cl
 			e.setupIntervals = append(e.setupIntervals, cs)
 		}
 	}
-	if claimedInWindow || promptOverlaps {
+	if promptOverlaps {
 		e.promptUnknownTurns++
 	}
 	return true
@@ -1631,7 +1763,7 @@ func (e *effortAccumulator) addSubPhases(t loadedTurn, end time.Time, w resolved
 		}
 	}
 	promptIV := timeInterval{start: *t.PromptStartedAt, end: end}
-	if claimedInWindow || intervalOverlapsWindow(promptIV, w) {
+	if intervalOverlapsWindow(promptIV, w) {
 		e.promptKnownTurns++
 		if cp, ok := clipInterval(promptIV, w); ok {
 			e.promptIntervals = append(e.promptIntervals, cp)

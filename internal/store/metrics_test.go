@@ -580,8 +580,10 @@ func assertPeriodSplitAndAgentEffort(t *testing.T, b workBoard) {
 
 func TestMetricsHistoricalPeriodsHalfOpenClippingAndElapsedVsEffort(t *testing.T) {
 	b := board(t)
-	r, _, c2 := setupClippingFixture(t, b)
+	r, c1, c2 := setupClippingFixture(t, b)
 	assertPeriodSplitAndAgentEffort(t, b)
+	assertPromptOverlapNormalBoundaries(t, b, c1)
+	assertZeroDurationNormalPromptOverlap(t)
 
 	reqRep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: tsAt(110)}})
 	if err != nil {
@@ -604,6 +606,92 @@ func TestMetricsHistoricalPeriodsHalfOpenClippingAndElapsedVsEffort(t *testing.T
 	if c2Rep.DeveloperEffort.ClaimedTurns != 1 {
 		t.Fatalf("unexpected c2 turn count: %+v", c2Rep.DeveloperEffort)
 	}
+}
+
+func assertEffortCounts(t *testing.T, label string, m EffortMetric, claimed, overlap, knownDur, unkDur, setupKnown, setupUnk, promptKnown, promptUnk int) {
+	t.Helper()
+	if m.ClaimedTurns != claimed || m.OverlappingTurns != overlap ||
+		m.KnownDurationTurns != knownDur || m.UnknownDurationTurns != unkDur ||
+		m.SetupKnownTurns != setupKnown || m.SetupUnknownTurns != setupUnk ||
+		m.PromptKnownTurns != promptKnown || m.PromptUnknownTurns != promptUnk {
+		t.Fatalf("%s: got counts %+v, want claimed=%d overlap=%d knownDur=%d unkDur=%d setup=%d/%d prompt=%d/%d",
+			label, m, claimed, overlap, knownDur, unkDur, setupKnown, setupUnk, promptKnown, promptUnk)
+	}
+}
+
+func assertPromptOverlapNormalBoundaries(t *testing.T, b workBoard, c1 string) {
+	t.Helper()
+	// dev1 on c1 has claimed=25, prompt=30, ended=50.
+	beforePrompt, err := b.CardMetrics(t.Context(), CardMetricsQuery{
+		CardID: c1, Period: MetricsPeriod{From: tsPtr(25), To: tsPtr(28), AsOf: tsAt(110)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "dev1[25,28)", beforePrompt.DeveloperEffort, 1, 1, 1, 0, 1, 0, 0, 0)
+	assertIntPtr(t, "dev1[25,28).TotalMS", beforePrompt.DeveloperEffort.TotalMS, 3000, true)
+	assertIntPtr(t, "dev1[25,28).SetupMS", beforePrompt.DeveloperEffort.SetupMS, 3000, true)
+	assertIntPtr(t, "dev1[25,28).PromptMS", beforePrompt.DeveloperEffort.PromptMS, 0, true)
+
+	atPromptStart, err := b.CardMetrics(t.Context(), CardMetricsQuery{
+		CardID: c1, Period: MetricsPeriod{From: tsPtr(25), To: tsPtr(30), AsOf: tsAt(110)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "dev1[25,30)", atPromptStart.DeveloperEffort, 1, 1, 1, 0, 1, 0, 0, 0)
+	assertIntPtr(t, "dev1[25,30).TotalMS", atPromptStart.DeveloperEffort.TotalMS, 5000, true)
+	assertIntPtr(t, "dev1[25,30).SetupMS", atPromptStart.DeveloperEffort.SetupMS, 5000, true)
+	assertIntPtr(t, "dev1[25,30).PromptMS", atPromptStart.DeveloperEffort.PromptMS, 0, true)
+
+	agentAtStart, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{
+		ProjectID: b.project, CardID: c1, Role: "developer",
+		Period: MetricsPeriod{From: tsPtr(25), To: tsPtr(30), AsOf: tsAt(110)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "agentDev1[25,30)", agentAtStart.Totals.Effort, 1, 1, 1, 0, 1, 0, 0, 0)
+	assertIntPtr(t, "agentDev1[25,30).PromptMS", agentAtStart.Totals.Effort.PromptMS, 0, true)
+
+	promptOnly, err := b.CardMetrics(t.Context(), CardMetricsQuery{
+		CardID: c1, Period: MetricsPeriod{From: tsPtr(30), To: tsPtr(50), AsOf: tsAt(110)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "dev1[30,50)", promptOnly.DeveloperEffort, 0, 1, 1, 0, 0, 0, 1, 0)
+	assertIntPtr(t, "dev1[30,50).SetupMS", promptOnly.DeveloperEffort.SetupMS, 0, true)
+	assertIntPtr(t, "dev1[30,50).PromptMS", promptOnly.DeveloperEffort.PromptMS, 20000, true)
+}
+
+func assertZeroDurationNormalPromptOverlap(t *testing.T) {
+	t.Helper()
+	b := board(t)
+	r := b.create()
+	ca := b.start(r, "coordinator")
+	b.end(ca)
+	stampTurnTimes(t, b.Store, ca.Claim, 0, secPtr(10), secPtr(10), nil, nil)
+
+	beforeEnd, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{
+		RequestID: r, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(10), AsOf: tsAt(20)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "zeroNormal[0,10)", beforeEnd.Effort.Coordinator, 1, 1, 1, 0, 1, 0, 0, 0)
+	assertIntPtr(t, "zeroNormal[0,10).SetupMS", beforeEnd.Effort.Coordinator.SetupMS, 10000, true)
+	assertIntPtr(t, "zeroNormal[0,10).PromptMS", beforeEnd.Effort.Coordinator.PromptMS, 0, true)
+
+	containsZero, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{
+		RequestID: r, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(15), AsOf: tsAt(20)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "zeroNormal[0,15)", containsZero.Effort.Coordinator, 1, 1, 1, 0, 1, 0, 1, 0)
+	assertIntPtr(t, "zeroNormal[0,15).SetupMS", containsZero.Effort.Coordinator.SetupMS, 10000, true)
+	assertIntPtr(t, "zeroNormal[0,15).PromptMS", containsZero.Effort.Coordinator.PromptMS, 0, true)
 }
 
 func setupOverlappingWaitsFixture(t *testing.T, b workBoard) string {
@@ -897,6 +985,79 @@ func TestMetricsQualityAutonomyAndReliability(t *testing.T) {
 	}
 	assertFullQualityAndReliability(t, full)
 	assertCardAndRequestFlags(t, b, ids)
+	assertReconciledPromptOverlapBoundaries(t, b, ids.rRel)
+	assertZeroDurationReconciledPromptOverlap(t)
+}
+
+func assertReconciledPromptOverlapBoundaries(t *testing.T, b workBoard, rRel string) {
+	t.Helper()
+	// runCrash on rRel has claimed=23, prompt=25, reconciled=28, ended=nil.
+	setupOnly, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{
+		RequestID: rRel, Period: MetricsPeriod{From: tsPtr(23), To: tsPtr(24), AsOf: tsAt(80)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "reconciled[23,24)", setupOnly.Effort.Coordinator, 1, 1, 0, 1, 1, 0, 0, 0)
+	assertIntPtr(t, "reconciled[23,24).TotalMS", setupOnly.Effort.Coordinator.TotalMS, 0, false)
+	assertIntPtr(t, "reconciled[23,24).WallClockActiveMS", setupOnly.Effort.Coordinator.WallClockActiveMS, 0, false)
+	assertIntPtr(t, "reconciled[23,24).SetupMS", setupOnly.Effort.Coordinator.SetupMS, 1000, true)
+	assertIntPtr(t, "reconciled[23,24).PromptMS", setupOnly.Effort.Coordinator.PromptMS, 0, true)
+
+	atPromptStart, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{
+		RequestID: rRel, Period: MetricsPeriod{From: tsPtr(23), To: tsPtr(25), AsOf: tsAt(80)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "reconciled[23,25)", atPromptStart.Effort.Coordinator, 1, 1, 0, 1, 1, 0, 0, 0)
+	assertIntPtr(t, "reconciled[23,25).TotalMS", atPromptStart.Effort.Coordinator.TotalMS, 0, false)
+	assertIntPtr(t, "reconciled[23,25).WallClockActiveMS", atPromptStart.Effort.Coordinator.WallClockActiveMS, 0, false)
+	assertIntPtr(t, "reconciled[23,25).SetupMS", atPromptStart.Effort.Coordinator.SetupMS, 2000, true)
+	assertIntPtr(t, "reconciled[23,25).PromptMS", atPromptStart.Effort.Coordinator.PromptMS, 0, true)
+
+	promptOnly, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{
+		RequestID: rRel, Period: MetricsPeriod{From: tsPtr(25), To: tsPtr(28), AsOf: tsAt(80)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "reconciled[25,28)", promptOnly.Effort.Coordinator, 0, 1, 0, 1, 0, 0, 0, 1)
+	assertIntPtr(t, "reconciled[25,28).TotalMS", promptOnly.Effort.Coordinator.TotalMS, 0, false)
+	assertIntPtr(t, "reconciled[25,28).SetupMS", promptOnly.Effort.Coordinator.SetupMS, 0, true)
+	assertIntPtr(t, "reconciled[25,28).PromptMS", promptOnly.Effort.Coordinator.PromptMS, 0, false)
+}
+
+func assertZeroDurationReconciledPromptOverlap(t *testing.T) {
+	t.Helper()
+	b := board(t)
+	r := b.create()
+	ca := b.start(r, "coordinator")
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	stampTurnTimes(t, b.Store, ca.Claim, 10, secPtr(15), nil, secPtr(15), nil)
+
+	beforeEnd, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{
+		RequestID: r, Period: MetricsPeriod{From: tsPtr(10), To: tsPtr(15), AsOf: tsAt(20)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "zeroReconciled[10,15)", beforeEnd.Effort.Coordinator, 1, 1, 0, 1, 1, 0, 0, 0)
+	assertIntPtr(t, "zeroReconciled[10,15).SetupMS", beforeEnd.Effort.Coordinator.SetupMS, 5000, true)
+	assertIntPtr(t, "zeroReconciled[10,15).PromptMS", beforeEnd.Effort.Coordinator.PromptMS, 0, true)
+	assertIntPtr(t, "zeroReconciled[10,15).TotalMS", beforeEnd.Effort.Coordinator.TotalMS, 0, false)
+
+	containsZero, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{
+		RequestID: r, Period: MetricsPeriod{From: tsPtr(10), To: tsPtr(16), AsOf: tsAt(20)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEffortCounts(t, "zeroReconciled[10,16)", containsZero.Effort.Coordinator, 1, 1, 0, 1, 1, 0, 0, 1)
+	assertIntPtr(t, "zeroReconciled[10,16).SetupMS", containsZero.Effort.Coordinator.SetupMS, 5000, true)
+	assertIntPtr(t, "zeroReconciled[10,16).PromptMS", containsZero.Effort.Coordinator.PromptMS, 0, false)
 }
 
 func seedUsageAndAgentsFixture(t *testing.T, b workBoard) {
@@ -1607,12 +1768,90 @@ func queuedByParticipant(t *testing.T, s *Store, projID string, asOfSec int64) m
 	return out
 }
 
+func setupQueuedLegacyBlockWithSiblingTurnsCase(t *testing.T, s *Store) (projID, rLeg, cLeg, cSib string) {
+	t.Helper()
+	p, _ := seedAt(t, s, filepath.Join(t.TempDir(), "q-leg-blk"))
+	b := workBoard{t, s, p.ID}
+
+	rSib := b.create()
+	cs := b.start(rSib, "coordinator")
+	b.act(rSib, "coordinator", "", "start", RequestInput{})
+	cSib = b.act(rSib, "coordinator", "", "add-card", RequestInput{Title: "sibling ready"})
+	b.end(cs)
+	stampRequest(t, s, rSib, 0, secPtr(5), nil)
+	stampTurnTimes(t, s, cs.Claim, 1, secPtr(2), secPtr(10), nil, nil)
+	stampCard(t, s, cSib, 12)
+
+	rLeg = b.create()
+	b.act(rLeg, "coordinator", "", "start", RequestInput{})
+	cLeg = b.act(rLeg, "coordinator", "", "add-card", RequestInput{Title: "legacy blocked no turns"})
+	stampRequest(t, s, rLeg, 0, secPtr(5), nil)
+	stampCard(t, s, cLeg, 10)
+
+	note := domain.ChannelMessage{
+		ID:        uuid.NewV4().String(),
+		RequestID: rLeg,
+		Author:    "arteld",
+		Recipient: domain.RequestOwner,
+		Text:      "ACP assignment legacy blocked: rpc_error.",
+		CreatedAt: tsStr(20),
+	}
+	rawNote, err := json.Marshal(note)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.sql(`INSERT INTO request_channel(id,request_id,record,released_block) VALUES(?,?,?,0)`, note.ID, rLeg, string(rawNote))
+	mUnblk := b.act(rLeg, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "resume legacy"})
+	stampMessage(t, s, mUnblk, 25)
+	return p.ID, rLeg, cLeg, cSib
+}
+
+func assertQueuedLegacyBlockParity(t *testing.T, s *Store, pMix, rLeg, cLeg, cSib string) {
+	t.Helper()
+	projQueued := queuedByParticipant(t, s, pMix, 40)
+	if item, ok := projQueued[rLeg+":"+cLeg]; !ok || item.QueuedSince != nil || item.ElapsedMS != nil {
+		t.Fatalf("ProjectMetrics leaked pre-block queued_since for turnless legacy request: %+v (ok=%v)", item, ok)
+	}
+	if item, ok := projQueued[rLeg+":coordinator"]; !ok || item.QueuedSince != nil || item.ElapsedMS != nil {
+		t.Fatalf("ProjectMetrics leaked pre-block queued_since for turnless legacy coordinator: %+v (ok=%v)", item, ok)
+	}
+	var sibQueued LiveQueuedItem
+	for k, item := range projQueued {
+		if strings.HasSuffix(k, ":"+cSib) {
+			sibQueued = item
+			break
+		}
+	}
+	assertQueuedAt(t, "cSib", sibQueued, 12)
+
+	reqRep, err := s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: rLeg, Period: MetricsPeriod{AsOf: tsAt(40)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqMap := make(map[string]LiveQueuedItem, len(reqRep.Live.Queued))
+	for _, item := range reqRep.Live.Queued {
+		reqMap[item.Participant] = item
+	}
+	if item, ok := reqMap[cLeg]; !ok || item.QueuedSince != nil || item.ElapsedMS != nil {
+		t.Fatalf("RequestMetrics mismatch for turnless legacy card: %+v (ok=%v)", item, ok)
+	}
+
+	cardRep, err := s.CardMetrics(t.Context(), CardMetricsQuery{CardID: cLeg, Period: MetricsPeriod{AsOf: tsAt(40)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cardRep.Live.Queued) != 1 || cardRep.Live.Queued[0].QueuedSince != nil || cardRep.Live.Queued[0].ElapsedMS != nil {
+		t.Fatalf("CardMetrics mismatch for turnless legacy card: %+v", cardRep.Live.Queued)
+	}
+}
+
 func TestMetricsQueuedSinceContinuousEligibilityAndSuppressors(t *testing.T) {
 	s := openTest(t)
 	pDir, rDir, cWork := setupQueuedDirectedCase(t, s)
 	pBlk, rBlk, cBlk := setupQueuedBlockedCase(t, s)
 	pDec, rDec := setupQueuedDecisionCase(t, s)
 	pLeg, rLeg, cLeg := setupQueuedLegacyNilCase(t, s)
+	pMix, rMix, cMix, cSib := setupQueuedLegacyBlockWithSiblingTurnsCase(t, s)
 
 	dirQueued := queuedByParticipant(t, s, pDir, 40)
 	assertQueuedAt(t, "cWork", dirQueued[rDir+":"+cWork], 10)
@@ -1628,6 +1867,216 @@ func TestMetricsQueuedSinceContinuousEligibilityAndSuppressors(t *testing.T) {
 	if item, ok := legQueued[rLeg+":"+cLeg]; !ok || item.QueuedSince != nil || item.ElapsedMS != nil {
 		t.Fatalf("expected nil queued_since for legacy card without created_at, got %+v (ok=%v)", item, ok)
 	}
+
+	assertQueuedLegacyBlockParity(t, s, pMix, rMix, cMix, cSib)
+}
+
+type liveDepWaitCaseIDs struct {
+	p1, r1                       string
+	d1, dA, dB, dC, dD           string
+	cReopen, cGap, cOverlap      string
+	p2, r2                       string
+	cStageSwitch, cDevStage      string
+	cSelfDone, cNilCreated       string
+	cUncertainBridge, cKnownFull string
+}
+
+func moveCard(b workBoard, reqID, actor, cardID, state string, ver int64, rev, reason string) {
+	b.Helper()
+	b.act(reqID, actor, cardID, "move", RequestInput{
+		State:           state,
+		ExpectedVersion: ver,
+		Revision:        rev,
+		Reason:          reason,
+	})
+}
+
+func setupLiveDepWaitCaseA(t *testing.T, s *Store) liveDepWaitCaseIDs {
+	t.Helper()
+	p1, _ := seedAt(t, s, filepath.Join(t.TempDir(), "dep-wait-a"))
+	b := workBoard{t, s, p1.ID}
+	r := b.create()
+	b.act(r, "coordinator", "", "start", RequestInput{})
+
+	rev := strings.Repeat("a", 40)
+	d1 := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "d1"})
+	dA := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dA"})
+	dB := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dB"})
+	dC := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dC"})
+	dD := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dD"})
+	moveCard(b, r, "coordinator", d1, "done", 1, rev, "d1 done")
+	moveCard(b, r, "coordinator", dB, "done", 1, rev, "dB done")
+	moveCard(b, r, "coordinator", dD, "done", 1, rev, "dD done")
+
+	cReopen := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cReopen", DependsOn: []string{d1}})
+	cGap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cGap", DependsOn: []string{dA, dB}})
+	cOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cOverlap", DependsOn: []string{dC, dD}})
+
+	moveCard(b, r, "coordinator", dA, "done", 1, rev, "dA done")
+	moveCard(b, r, "coordinator", dC, "done", 1, rev, "dC done")
+	moveCard(b, r, "coordinator", dD, "development", 2, "", "dD reopen")
+	moveCard(b, r, "coordinator", dB, "development", 2, "", "dB reopen")
+	moveCard(b, r, "coordinator", d1, "development", 2, "", "d1 reopen")
+
+	mDir := b.act(r, "owner", "", "message", RequestInput{Recipient: cGap, Text: "status check"})
+	stampRequest(t, s, r, 0, secPtr(5), nil)
+	for _, id := range []string{d1, dA, dB, dC, dD} {
+		stampCard(t, s, id, 0)
+	}
+	for _, id := range []string{cReopen, cGap, cOverlap} {
+		stampCard(t, s, id, 20)
+	}
+	stampTransitions(t, s, d1, 10, 80)
+	stampTransitions(t, s, dA, 40)
+	stampTransitions(t, s, dB, 10, 70)
+	stampTransitions(t, s, dC, 50)
+	stampTransitions(t, s, dD, 10, 40)
+	stampMessage(t, s, mDir, 85)
+
+	return liveDepWaitCaseIDs{
+		p1: p1.ID, r1: r, d1: d1, dA: dA, dB: dB, dC: dC, dD: dD,
+		cReopen: cReopen, cGap: cGap, cOverlap: cOverlap,
+	}
+}
+
+func setupLiveDepWaitCaseB(t *testing.T, s *Store, ids *liveDepWaitCaseIDs) {
+	t.Helper()
+	p2, _ := seedAt(t, s, filepath.Join(t.TempDir(), "dep-wait-b"))
+	b := workBoard{t, s, p2.ID}
+	r := b.create()
+	b.act(r, "coordinator", "", "start", RequestInput{})
+
+	rev := strings.Repeat("b", 40)
+	d2 := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "d2"})
+	moveCard(b, r, "coordinator", d2, "done", 1, rev, "d2 done")
+	dUnkDone := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dUnkDone"})
+	dAlways := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dAlways"})
+
+	cSwitch := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cSwitch", DependsOn: []string{d2}})
+	cDev := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cDev", DependsOn: []string{d2}})
+	cSelf := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cSelf", DependsOn: []string{d2}})
+	cNil := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cNil", DependsOn: []string{d2}})
+	cBridge := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cBridge", DependsOn: []string{d2, dUnkDone}})
+	cSpan := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cSpan", DependsOn: []string{dAlways, dUnkDone}})
+
+	moveCard(b, r, "coordinator", cSwitch, "development", 1, "", "start switch")
+	moveCard(b, r, "coordinator", cDev, "development", 1, "", "start dev")
+	moveCard(b, r, "coordinator", cSelf, "done", 1, rev, "done early")
+	moveCard(b, r, "coordinator", d2, "development", 2, "", "reopen d2")
+	moveCard(b, r, "coordinator", cSwitch, "planned", 2, "", "back to planned")
+	moveCard(b, r, "coordinator", cSelf, "planned", 2, "", "reopen self")
+
+	b.sql(`UPDATE request_cards SET created_at=NULL WHERE id=?`, cNil)
+	b.sql(`UPDATE request_cards SET record=json_set(record,'$.state','done') WHERE id=?`, dUnkDone)
+
+	stampRequest(t, s, r, 0, secPtr(5), nil)
+	for _, id := range []string{d2, dUnkDone, dAlways} {
+		stampCard(t, s, id, 0)
+	}
+	for _, id := range []string{cSwitch, cDev, cSelf, cBridge, cSpan} {
+		stampCard(t, s, id, 20)
+	}
+	stampTransitions(t, s, d2, 10, 40)
+	stampTransitions(t, s, cSwitch, 30, 50)
+	stampTransitions(t, s, cDev, 30)
+	stampTransitions(t, s, cSelf, 30, 60)
+
+	ids.p2 = p2.ID
+	ids.r2 = r
+	ids.cStageSwitch = cSwitch
+	ids.cDevStage = cDev
+	ids.cSelfDone = cSelf
+	ids.cNilCreated = cNil
+	ids.cUncertainBridge = cBridge
+	ids.cKnownFull = cSpan
+}
+
+func depWaitsByCard(items []LiveDependencyWaitItem) map[string]LiveDependencyWaitItem {
+	out := make(map[string]LiveDependencyWaitItem, len(items))
+	for _, item := range items {
+		out[item.CardID] = item
+	}
+	return out
+}
+
+func assertDepWaitItem(t *testing.T, label string, item LiveDependencyWaitItem, ok bool, wantStage, wantCreated string, wantElapsed *int64) {
+	t.Helper()
+	if !ok {
+		t.Fatalf("%s: missing from live.dependency_waiting", label)
+	}
+	if wantStage != "" && item.Stage != wantStage {
+		t.Fatalf("%s: stage=%s, want %s", label, item.Stage, wantStage)
+	}
+	if wantCreated == "" {
+		if item.CreatedAt != nil {
+			t.Fatalf("%s: want nil created_at, got %s", label, *item.CreatedAt)
+		}
+	} else if item.CreatedAt == nil || *item.CreatedAt != wantCreated {
+		t.Fatalf("%s: created_at=%v, want %s", label, item.CreatedAt, wantCreated)
+	}
+	if wantElapsed == nil {
+		assertIntPtr(t, label+".ElapsedMS", item.ElapsedMS, 0, false)
+	} else {
+		assertIntPtr(t, label+".ElapsedMS", item.ElapsedMS, *wantElapsed, true)
+	}
+}
+
+func assertSingleDepWait(t *testing.T, label string, items []LiveDependencyWaitItem, wantStage, wantCreated string, wantElapsed *int64) {
+	t.Helper()
+	if len(items) != 1 {
+		t.Fatalf("%s: want 1 live.dependency_waiting item, got %+v", label, items)
+	}
+	assertDepWaitItem(t, label, items[0], true, wantStage, wantCreated, wantElapsed)
+}
+
+func TestMetricsLiveDependencyWaitContinuousElapsed(t *testing.T) {
+	s := openTest(t)
+	ids := setupLiveDepWaitCaseA(t, s)
+	setupLiveDepWaitCaseB(t, s, &ids)
+
+	p1At90, err := s.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: ids.p1, Period: MetricsPeriod{AsOf: tsAt(90)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits1 := depWaitsByCard(p1At90.Live.DependencyWaiting)
+	assertDepWaitItem(t, "cReopen@90", waits1[ids.cReopen], true, "planned", tsStr(20), secPtr(10000))
+	assertDepWaitItem(t, "cGap@90", waits1[ids.cGap], true, "planned", tsStr(20), secPtr(20000))
+	assertDepWaitItem(t, "cOverlap@90", waits1[ids.cOverlap], true, "planned", tsStr(20), secPtr(70000))
+
+	// docs+tests-3: directed message makes dependency-waiting card eligible in live.queued simultaneously.
+	qMap := make(map[string]LiveQueuedItem, len(p1At90.Live.Queued))
+	for _, q := range p1At90.Live.Queued {
+		qMap[q.Participant] = q
+	}
+	qGap, ok := qMap[ids.cGap]
+	if !ok || qGap.QueueReason != "directed_message" || qGap.QueuedSince == nil || *qGap.QueuedSince != tsStr(85) {
+		t.Fatalf("expected directed cGap at T85 in live.queued alongside dependency_waiting: %+v (ok=%v)", qGap, ok)
+	}
+	assertIntPtr(t, "qGap.ElapsedMS", qGap.ElapsedMS, 5000, true)
+
+	// Historical AsOf predating reopen clamps elapsed_ms to 0 for both single-dep and multi-dep gap cases.
+	cReopenAt50, err := s.CardMetrics(t.Context(), CardMetricsQuery{CardID: ids.cReopen, Period: MetricsPeriod{AsOf: tsAt(50)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSingleDepWait(t, "cReopen@50", cReopenAt50.Live.DependencyWaiting, "planned", tsStr(20), secPtr(0))
+	cGapAt35, err := s.CardMetrics(t.Context(), CardMetricsQuery{CardID: ids.cGap, Period: MetricsPeriod{AsOf: tsAt(35)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSingleDepWait(t, "cGap@35", cGapAt35.Live.DependencyWaiting, "planned", tsStr(20), secPtr(0))
+
+	p2At90, err := s.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: ids.p2, Period: MetricsPeriod{AsOf: tsAt(90)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits2 := depWaitsByCard(p2At90.Live.DependencyWaiting)
+	assertDepWaitItem(t, "cStageSwitch@90", waits2[ids.cStageSwitch], true, "planned", tsStr(20), secPtr(50000))
+	assertDepWaitItem(t, "cDevStage@90", waits2[ids.cDevStage], true, "development", tsStr(20), secPtr(50000))
+	assertDepWaitItem(t, "cSelfDone@90", waits2[ids.cSelfDone], true, "planned", tsStr(20), secPtr(30000))
+	assertDepWaitItem(t, "cNilCreated@90", waits2[ids.cNilCreated], true, "planned", "", nil)
+	assertDepWaitItem(t, "cUncertainBridge@90", waits2[ids.cUncertainBridge], true, "planned", tsStr(20), nil)
+	assertDepWaitItem(t, "cKnownFull@90", waits2[ids.cKnownFull], true, "planned", tsStr(20), secPtr(70000))
 }
 
 func assertQueuedAt(t *testing.T, label string, item LiveQueuedItem, wantSinceSec int64) {
