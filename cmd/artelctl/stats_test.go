@@ -373,6 +373,14 @@ func mutateStatsJSON(t *testing.T, base []byte, remove bool, val any, path ...st
 	return mustStatsJSON(t, doc)
 }
 
+func replaceStatsMapKey(t *testing.T, base []byte, oldKey, newKey string, val any, path ...string) []byte {
+	t.Helper()
+	oldPath := append(append([]string(nil), path...), oldKey)
+	newPath := append(append([]string(nil), path...), newKey)
+	removed := mutateStatsJSON(t, base, true, nil, oldPath...)
+	return mutateStatsJSON(t, removed, false, val, newPath...)
+}
+
 func statsResponseServer(t *testing.T, token string) (*httptest.Server, *[]byte) {
 	t.Helper()
 	var payload []byte
@@ -423,6 +431,8 @@ func TestStatsCLIResponseValidation(t *testing.T) {
 	reqArgs := []string{"stats", "request", "--request", b.requestID}
 	taskArgs := []string{"stats", "task", "--card", b.cardID}
 	agentsArgs := []string{"stats", "agents"}
+	zeroStageTime := map[string]any{"total_ms": 0, "known_cards": 0, "unknown_cards": 0}
+	dynamicFailures := map[string]any{"timeout": 2, "custom_failure": 1}
 
 	for _, tc := range []struct {
 		name string
@@ -434,6 +444,11 @@ func TestStatsCLIResponseValidation(t *testing.T) {
 		{"task zero-blocked baseline", taskArgs, b.taskJSON},
 		{"agents empty-groups zero/null baseline", agentsArgs, b.agentsEmptyJSON},
 		{"agents populated-group fractional baseline", agentsArgs, b.agentsGroupJSON},
+		{"project populated by_failure_kind", projArgs, mutateStatsJSON(t, b.projectJSON, false, dynamicFailures, "reliability", "by_failure_kind")},
+		{"agents populated totals and group by_failure_kind", agentsArgs, mutateStatsJSON(t,
+			mutateStatsJSON(t, b.agentsGroupJSON, false, dynamicFailures, "totals", "reliability", "by_failure_kind"),
+			false, dynamicFailures, "groups", "0", "reliability", "by_failure_kind",
+		)},
 	} {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
 			assertStatsCLIPayload(t, srv.URL, tokenPath, tc.args, payload, tc.body, 0)
@@ -472,6 +487,26 @@ func TestStatsCLIResponseValidation(t *testing.T) {
 		{"request null cards", reqArgs, mutateStatsJSON(t, b.requestJSON, false, nil, "cards")},
 		{"task missing developer_effort", taskArgs, mutateStatsJSON(t, b.taskJSON, true, nil, "developer_effort")},
 		{"task null developer_blocked_ms", taskArgs, mutateStatsJSON(t, b.taskJSON, false, nil, "developer_blocked_ms")},
+
+		// Fixed six-stage schema keys for CardStageTimeMap and CardStageCounts, plus by_failure_kind null checks.
+		{"project empty flow.card_stage_time", projArgs, mutateStatsJSON(t, b.projectJSON, false, map[string]any{}, "flow", "card_stage_time")},
+		{"project missing flow.card_stage_time stage", projArgs, mutateStatsJSON(t, b.projectJSON, true, nil, "flow", "card_stage_time", "release")},
+		{"project extra flow.card_stage_time stage", projArgs, mutateStatsJSON(t, b.projectJSON, false, zeroStageTime, "flow", "card_stage_time", "done")},
+		{"project substituted flow.card_stage_time stage", projArgs, replaceStatsMapKey(t, b.projectJSON, "release", "done", zeroStageTime, "flow", "card_stage_time")},
+		{"project malformed flow.card_stage_time metric", projArgs, mutateStatsJSON(t, b.projectJSON, true, nil, "flow", "card_stage_time", "planned", "known_cards")},
+		{"project empty live open_cards.by_stage", projArgs, mutateStatsJSON(t, b.projectJSON, false, map[string]any{}, "live", "counts", "open_cards", "by_stage")},
+		{"project substituted flow.cards_backlog.by_stage", projArgs, replaceStatsMapKey(t, b.projectJSON, "release", "done", 0, "flow", "cards_backlog", "by_stage")},
+		{"request missing flow.card_stage_time stage", reqArgs, mutateStatsJSON(t, b.requestJSON, true, nil, "flow", "card_stage_time", "pull_request")},
+		{"request empty flow.cards_backlog.by_stage", reqArgs, mutateStatsJSON(t, b.requestJSON, false, map[string]any{}, "flow", "cards_backlog", "by_stage")},
+		{"request extra live open_cards.by_stage", reqArgs, mutateStatsJSON(t, b.requestJSON, false, 0, "live", "counts", "open_cards", "by_stage", "done")},
+		{"request empty nested cards.stage_time", reqArgs, mutateStatsJSON(t, b.requestJSON, false, map[string]any{}, "cards", "0", "stage_time")},
+		{"request substituted nested cards.stage_time", reqArgs, replaceStatsMapKey(t, b.requestJSON, "testing", "done", zeroStageTime, "cards", "0", "stage_time")},
+		{"task empty flow.stage_time", taskArgs, mutateStatsJSON(t, b.taskJSON, false, map[string]any{}, "flow", "stage_time")},
+		{"task extra flow.stage_time stage", taskArgs, mutateStatsJSON(t, b.taskJSON, false, zeroStageTime, "flow", "stage_time", "done")},
+		{"task missing live open_cards.by_stage", taskArgs, mutateStatsJSON(t, b.taskJSON, true, nil, "live", "counts", "open_cards", "by_stage", "planned")},
+		{"task null live open_cards.by_stage value", taskArgs, mutateStatsJSON(t, b.taskJSON, false, nil, "live", "counts", "open_cards", "by_stage", "planned")},
+		{"agents null by_failure_kind", agentsArgs, mutateStatsJSON(t, b.agentsEmptyJSON, false, nil, "totals", "reliability", "by_failure_kind")},
+		{"agents null by_failure_kind value", agentsArgs, mutateStatsJSON(t, b.agentsEmptyJSON, false, map[string]any{"timeout": nil}, "totals", "reliability", "by_failure_kind")},
 
 		// Preserved strict decoding and canonical ID checks.
 		{"agents top-level null", agentsArgs, []byte(`null`)},

@@ -347,6 +347,24 @@ func fetchStats(opts statsOptions, token string) ([]byte, int, string) {
 
 const maxStatsShapeDepth = 16
 
+var requiredCardStageKeys = []string{
+	"planned",
+	"development",
+	"review",
+	"testing",
+	"pull_request",
+	"release",
+}
+
+func requiredStatsMapKeys(fieldName string) []string {
+	switch fieldName {
+	case "by_stage", "card_stage_time", "stage_time":
+		return requiredCardStageKeys
+	default:
+		return nil
+	}
+}
+
 func jsonFieldName(f reflect.StructField) (string, bool) {
 	if !f.IsExported() {
 		return "", false
@@ -365,7 +383,7 @@ func isJSONNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
-func hasRequiredStatsShape(raw json.RawMessage, typ reflect.Type, depth int) bool {
+func hasRequiredStatsShape(raw json.RawMessage, typ reflect.Type, fieldName string, depth int) bool {
 	if depth > maxStatsShapeDepth || len(bytes.TrimSpace(raw)) == 0 {
 		return false
 	}
@@ -374,13 +392,13 @@ func hasRequiredStatsShape(raw json.RawMessage, typ reflect.Type, depth int) boo
 		if isJSONNull(raw) {
 			return true
 		}
-		return hasRequiredStatsShape(raw, typ.Elem(), depth+1)
+		return hasRequiredStatsShape(raw, typ.Elem(), fieldName, depth+1)
 	case reflect.Struct:
 		return hasRequiredStructShape(raw, typ, depth)
 	case reflect.Slice:
 		return hasRequiredSliceShape(raw, typ.Elem(), depth)
 	case reflect.Map:
-		return hasRequiredMapShape(raw, typ.Elem(), depth)
+		return hasRequiredMapShape(raw, typ.Elem(), requiredStatsMapKeys(fieldName), depth)
 	default:
 		return !isJSONNull(raw)
 	}
@@ -403,7 +421,7 @@ func hasRequiredStructShape(raw json.RawMessage, typ reflect.Type, depth int) bo
 		}
 		expected++
 		val, exists := fields[name]
-		if !exists || !hasRequiredStatsShape(val, f.Type, depth+1) {
+		if !exists || !hasRequiredStatsShape(val, f.Type, name, depth+1) {
 			return false
 		}
 	}
@@ -419,14 +437,14 @@ func hasRequiredSliceShape(raw json.RawMessage, elemType reflect.Type, depth int
 		return false
 	}
 	for _, elem := range elems {
-		if !hasRequiredStatsShape(elem, elemType, depth+1) {
+		if !hasRequiredStatsShape(elem, elemType, "", depth+1) {
 			return false
 		}
 	}
 	return true
 }
 
-func hasRequiredMapShape(raw json.RawMessage, elemType reflect.Type, depth int) bool {
+func hasRequiredMapShape(raw json.RawMessage, elemType reflect.Type, requiredKeys []string, depth int) bool {
 	if isJSONNull(raw) {
 		return false
 	}
@@ -434,8 +452,20 @@ func hasRequiredMapShape(raw json.RawMessage, elemType reflect.Type, depth int) 
 	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
 		return false
 	}
+	if len(requiredKeys) > 0 {
+		if len(entries) != len(requiredKeys) {
+			return false
+		}
+		for _, key := range requiredKeys {
+			val, exists := entries[key]
+			if !exists || !hasRequiredStatsShape(val, elemType, "", depth+1) {
+				return false
+			}
+		}
+		return true
+	}
 	for _, val := range entries {
-		if !hasRequiredStatsShape(val, elemType, depth+1) {
+		if !hasRequiredStatsShape(val, elemType, "", depth+1) {
 			return false
 		}
 	}
@@ -470,7 +500,7 @@ func decodeStrictStats[T any](body []byte) (T, bool) {
 	if err := dec.Decode(&target); err != nil || dec.Decode(new(any)) != io.EOF {
 		return target, false
 	}
-	if !hasRequiredStatsShape(json.RawMessage(body), reflect.TypeFor[T](), 0) {
+	if !hasRequiredStatsShape(json.RawMessage(body), reflect.TypeFor[T](), "", 0) {
 		return target, false
 	}
 	return target, true
