@@ -1,0 +1,268 @@
+# Artel Business Metrics Semantics and Store Projections
+
+This document specifies the SQLite-backed metric projections implemented in [`internal/store`](../internal/store/metrics.go) for autonomous requests and cards, for use by the owner HTTP API, `artelctl` CLI (`artelctl stats project|request|task|agents`), and calling agents.
+
+## Store Projection Entry Points
+
+All projections execute inside a single `ReadOnly` SQLite transaction; when `as_of` is omitted, the store captures `time.Now().UTC()` after acquiring the database connection and establishing that transaction's read snapshot, so live state and historical intervals evaluate against one consistent committed snapshot.
+
+| Store Method | Query Type | Report Type | Suggested CLI View |
+| --- | --- | --- | --- |
+| `Store.ProjectMetrics` | `ProjectMetricsQuery` | `ProjectMetricsReport` | `artelctl stats project` |
+| `Store.RequestMetrics` | `RequestMetricsQuery` | `RequestMetricsReport` | `artelctl stats request` |
+| `Store.CardMetrics` | `CardMetricsQuery` | `CardMetricsReport` | `artelctl stats task` |
+| `Store.AgentMetrics` | `AgentMetricsQuery` | `AgentMetricsReport` | `artelctl stats agents` |
+
+`AgentMetricsQuery` supports optional UUID filters (`ProjectID`, `RequestID`, `CardID`), `Role` (`coordinator` | `developer`), `Adapter` (`codex` | `agy` | `pi` | `unknown`), `ProfileKey` (exact opaque `profile_key` string or `unknown`), and `Model` (exact configured model string or `unknown`). Invalid UUIDs or invalid filter tokens return `domain.Error{Code: "invalid_request"}`; missing or mismatched project/request/card IDs return `domain.Error{Code: "not_found"}`. Filters apply to matching turns before aggregation so `totals`, `groups`, and coverage always match the filtered slice.
+
+## Observation Time (`as_of`) and Half-Open Periods (`[from, to)`)
+
+- **`as_of`**: defaults to `time.Now().UTC()` captured inside the store's `ReadOnly` SQLite transaction after acquiring the database connection and establishing the read snapshot. All open intervals (`open` turns, open requests/cards, unanswered decisions, active blocks, current stage segments) end at `as_of`.
+- **Half-open window `[from, to)`**:
+  - When both `from` and `to` are provided, `to` must be strictly after `from`.
+  - When `to <= as_of`, discrete point events satisfy `from <= ts < to` (or `ts < to` if `from` is nil), and continuous intervals clip to `[max(start, from), min(end, to))`. Adjacent periods `[T0, T1)` and `[T1, T2)` therefore partition point events and interval durations with zero double counting or gaps.
+  - When `to` is nil or `to > as_of`, observations cannot exceed `as_of`: point events satisfy `ts <= as_of` (and `>= from` if set), and intervals clip to `[from, as_of]`.
+  - **`live` snapshot**: `ProjectMetrics`, `RequestMetrics`, and `CardMetrics` compute `live` against `as_of`, independent of `[from, to)`, because `acp_assignments` holds current scheduling state only. Because omitted `as_of` is captured inside the read transaction after pinning the SQLite snapshot, `live` cannot observe claims or prompt starts committed after `window.as_of`.
+
+## Live Monitoring (`live`)
+
+At `as_of`, `live` exposes five operational queues/states plus summary counts:
+
+1. **`running`**: `acp_assignments` in `setup` or `running`, enriched from the open `acp_turns` row (`claim_id`, `role`, `card_id`, `card_stage`, `turn_phase`, `adapter`, `adapter_version`, `profile_key`, `configured_model`, `configured_level_id`, `configured_level_value`, `claimed_at`, `prompt_started_at`, `elapsed_ms`, `setup_elapsed_ms`, `prompt_elapsed_ms`).
+2. **`queued`**: `idle` assignments currently eligible for the ACP slot using the exact `eligibleACP` rules in [`internal/store/acp.go`](../internal/store/acp.go) (active unarchived project, request not `done`, no blocked assignment on the request, coordinator not blocked by an unanswered owner decision, developer on an `in_progress` request, and either `directed = 1` or a work wake `wake > consumed`; for developers, the `"planned"`/`"development"` stage restriction and ready dependencies apply only to work wakes, while directed messages bypass both conditions and may place a card in both `queued` (`queue_reason: "directed_message"`) and `dependency_waiting` simultaneously). `queue_reason` is `"directed_message"` or `"ready_for_slot"`. `queued_since` / `elapsed_ms` are populated only when the start of the assignment's current continuous eligibility is established from durable SQLite timestamps, and remain `null` otherwise:
+   - Directed wakes (`directed = 1`) use the **earliest** unconsumed `request_channel` message addressed to the participant after the last turn's `prompt_started_at`, so subsequent directed messages while continuously idle do not reset wait time.
+   - Work wakes (`wake > consumed`) require established creation/transition/dependency timestamps and advance past prerequisite boundaries (`work_requests.started_at`, dependency `done` transitions, return-to-queue transitions). When a pending directed wake overlaps or touches a developer's eligible work interval (`planned`/`development` with all dependencies `done`), continuous eligibility keeps the earlier work start across a subsequent dependency reopen, re-completion, or stage exit; a real gap before the directed message resets eligibility to the directed wake. When both paths are active for a coordinator, the earlier timestamp wins.
+   - Any suppression boundary advances `queued_since` to at least the latest release time (`lastTurnEnd`, request-level block `unblocked_at` / `released_block`, unanswered/answered coordinator owner decisions, and project unarchive events). If continuous eligibility cannot be established (pre-v10 unrecorded turns, pre-v11 missing `created_at` / unblock records, or missing dependency completion time), `queued_since` and `elapsed_ms` are `null`.
+3. **`waiting_for_owner`**: unanswered `request_decisions` (`choice == ""`) on non-`done` requests (`blocker_kind: "owner_decision"`, `elapsed_ms = as_of - created_at`).
+4. **`blocked`**: `acp_assignments` with `phase = 'blocked'`, with `blocked_since` (`coalesce(ended_at, reconciled_at)`), `elapsed_ms`, and structured `blocker` (`kind`: `"daemon_restart"` | `"timeout"` | `"setup_failure"` | `"stalled"` | `"turn_interrupted"` | `"assignment_blocked"`, plus `outcome`, `failure_kind`, `stop_reason`, `turn_phase`, `adapter`, `profile_key`, `configured_model`). No channel or stderr prose is included.
+5. **`dependency_waiting`**: non-`done` cards on non-`done` requests with at least one dependency not in `"done"`, listing `unfinished_dependencies`, nullable `created_at` (the card creation timestamp), and `elapsed_ms` (measuring the current uninterrupted wait while the card is non-`done` and at least one dependency is unfinished, clamped to `>= 0` or `null` when card creation time is missing or uncertain dependency completion can affect the wait start).
+
+## Flow, Backlog, Elapsed vs Effort, and Stage Time
+
+- **Requests**:
+  - `RequestMetrics` returns `flow.state = "not_created"` with `started_at: null`, `completed_at: null`, `lead_time_ms: null`, `open_elapsed_ms: null`, `queue_time_total_ms: null`, and `queue_time_in_period_ms: 0` when the queried period ends at or before `created_at` (including exclusive historical `to == created_at` and `as_of < created_at`).
+  - `requests_incoming`: requests with `work_requests` `created_at` in the window.
+  - `requests_completed`: requests with `state = 'done'` and `result.created_at` in the window.
+  - `requests_backlog`: requests open at `end_at` (`created_at < end_at` and not `completed_at < end_at` when `to <= as_of`, or `created_at <= as_of` and not `completed_at <= as_of` otherwise), with state derived from timestamps (`todo`, `in_progress`, and `unknown_state` for legacy pre-v11 rows lacking `started_at` when evaluated under `to <= as_of` or with `completed_at` after `as_of`, while preserving `in_progress` at non-strict `as_of` when `completed_at IS NULL` and current state is `in_progress`).
+  - `completed_request_lead_time`: full lifetime `completed_at - created_at` for requests completed in the window.
+  - `open_request_elapsed`: `end_at - created_at` for requests in `requests_backlog`.
+  - `completed_request_queue_time`: `started_at - created_at` for requests completed in the window (`unknown_count` incremented if `started_at IS NULL`).
+  - `request_queue_time_in_period`: `[created_at, started_at or as_of)` clipped to `[from, to)` (`unknown_count` incremented if `started_at IS NULL` and state is not `todo`).
+- **Cards**:
+  - `CardMetrics` (and `RequestMetrics.cards[]`) returns `state = "not_created"` with `completed_at: null`, `lead_time_ms: null`, `open_elapsed_ms: null`, and zeroed `queue_time_in_period`, `dependency_wait_in_period`, and `stage_time` buckets (`{"total_ms": 0, "known_cards": 0, "unknown_cards": 0}`) when the queried period ends at or before `created_at` (including exclusive historical `to == created_at` and `as_of < created_at`). When replaying transitions through `end_at` places a card in `"done"`, per-card `completed_at` (and `lead_time_ms` when `created_at` is known) uses the transition starting that `"done"` interval—preserving historical completion timing across later reopens or re-completions, and remaining `null` if no entering `"done"` transition exists—while aggregate `cards_completed` / `completed_card_lead_time` still count cards entering final `"done"` state in the window.
+  - `cards_incoming`: cards with non-null `created_at` in the window; `cards_incoming_unknown_created` counts project/request cards lacking `created_at` (pre-v11 legacy rows).
+  - `cards_completed`: cards entering final `"done"` state in the window (`cards_completed_unknown_time` if `state = 'done'` lacks a `"done"` transition).
+  - `cards_backlog`: open cards at `end_at` across the 6 active stages (`planned`, `development`, `review`, `testing`, `pull_request`, `release`), replaying card transitions through `end_at` (`< to` when `to <= as_of`, or `<= as_of` otherwise). Pre-v11 cards lacking `created_at` replay transitions through `end_at` and report `unknown_created_at_cards`; if all transitions occur after `end_at` (or under `to <= as_of` with no transitions) they are counted in `unknown_existence_cards` (and `CardFlow.state = "unknown"`), while at non-strict `as_of` with zero transitions they keep current stage under `unknown_created_at_cards`.
+  - `card_stage_time`: clipped duration per active stage (`planned`, `development`, `review`, `testing`, `pull_request`, `release`) with `known_cards` and `unknown_cards`. `total_ms` is `null` if and only if `known_cards == 0 && unknown_cards > 0`, and `0` when no cards touched that stage.
+  - **`planned` split (`card_queue_time_in_period` vs `card_dependency_wait_in_period`)**: within clipped `planned` intervals, the union of sub-intervals where any `depends_on` card is not yet in `"done"` forms `dependency_wait_in_period`; its complement (`planned - dependency_wait`) forms `queue_time_in_period`. Multiple unfinished dependencies are merged before summing so `queue_time + dependency_wait == planned_time` holds on exact continuous durations before millisecond truncation without double counting; because `planned`, `queue_time_in_period`, and `dependency_wait_in_period` are each independently truncated to whole milliseconds, the reported millisecond components can sum to less than the reported `planned` duration (for example, a 1ms `planned` interval split into 0.6ms of dependency wait and 0.4ms of queue time reports `1`ms planned and `0`ms for each component).
+- **Elapsed vs Active Agent Effort (`effort`)**:
+  - **Elapsed** measures wall time a request, card, or open queue item existed. **Effort** measures active ACP turn execution time from `acp_turns`.
+  - Effort intervals `[claimed_at, ended_at or as_of)` are clipped to `[from, to)`, allowing straddling turns to contribute exact clipped milliseconds to each overlapping period (`overlapping_turns`) while discrete turn counts (`claimed_turns`), reliability outcomes, and reported usage attribute once by `claimed_at`.
+  - `coordinator` turns always carry `card_id = NULL` and stay request-scoped (never attributed to cards). `developer` turns carry `card_id = participant`.
+  - Reconciled turns (`ended_at IS NULL && reconciled_at IS NOT NULL`, `daemon_restart`) **never** treat `reconciled_at - claimed_at` as active work: total/prompt durations remain unknown (`unknown_duration_turns`), while a confirmed `[claimed_at, prompt_started_at)` setup segment still counts in `setup_ms`. Across both normal and reconciled turns, `prompt_known_turns` and `prompt_unknown_turns` count only turns whose prompt interval overlaps the reporting window (setup-only windows ending at or before `prompt_started_at` report `0` prompt turns and `prompt_ms: 0`, while reconciled turns still report `unknown_duration_turns` with `total_ms: null` and `wall_clock_active_ms: null`).
+  - `wall_clock_active_ms` merges known clipped turn intervals before summing; `total_ms` / `setup_ms` / `prompt_ms` / `wall_clock_active_ms` become `null` when `known == 0 && unknown > 0`.
+
+## Waits and Blocks (`waits`)
+
+- `owner_decision_wait_ms`: merged union of clipped `[created_at, answered_at or as_of)` decision intervals.
+- `blocked_ms`: merged union of clipped `[coalesce(ended_at, reconciled_at), unblocked_at or as_of)` intervals for turns with `blocked = 1`. `unknown_block_intervals` counts currently blocked `acp_assignments` lacking an open blocked turn.
+- `combined_human_wait_ms`: merged union of decision wait and blocked intervals.
+- `overlap_ms`: `owner_decision_wait_ms + blocked_ms - combined_human_wait_ms`.
+- `ProjectWaits` provides both `per_request_totals` (sum across requests) and `wall_clock` (union across all requests in the project).
+
+## Quality (`quality`)
+
+- `review_submissions`: transitions with `to = 'review'` in the window.
+- `review_returns`: transitions with `from = 'review'` and `to = 'development'` in the window.
+- `rework_returns`: transitions from `review | testing | pull_request | release` to `development` in the window.
+- Completed-card cohort (`completed_cards` in window):
+  - `reviewed_completed_cards`: completed cards with at least one `"review"` submission over their lifetime.
+  - `unreviewed_completed_cards`: completed cards with zero `"review"` submissions (e.g., direct coordinator intervention to `"done"`).
+  - `first_pass_accepted_cards`: reviewed completed cards with `submissions == 1` and `rework_returns == 0`.
+  - `first_pass_acceptance_rate`: `first_pass_accepted_cards / reviewed_completed_cards` (`null` when `reviewed_completed_cards == 0`).
+  - `completed_review_iterations`: total `"review"` submissions across `reviewed_completed_cards`.
+  - `avg_iterations_per_reviewed_card`: `completed_review_iterations / reviewed_completed_cards` (`null` when `reviewed_completed_cards == 0`).
+- Per-card quality (`CardMetrics.quality` and `RequestMetrics.cards[].quality`): replays `lifetime_review_submissions` and `lifetime_rework_returns` through `end_at` and populates `first_pass_accepted` (`lifetime_review_submissions == 1 && lifetime_rework_returns == 0`) whenever the card's replayed state at `end_at` is `"done"` with a known entering `"done"` transition and `lifetime_review_submissions > 0` (`null` otherwise), whereas aggregate `QualityMetrics` uses the final-`"done"` cohort in the window.
+
+## Autonomy (`autonomy`)
+
+- **Owner product decisions**:
+  - `owner_decisions_asked`: decisions with `created_at` in the window.
+  - `owner_decisions_answered`: decisions with non-empty `choice` and `answered_at` in the window.
+  - `owner_decisions_open_at_end`: unanswered decisions (or answered at/after `end_at`) created before `end_at`. Unanswered decisions also contribute to `waiting_for_owner` and `owner_decision_wait_ms`.
+- **Owner channel involvement** (`author = 'owner'`):
+  - Initial request `create` and ordinary agent/coordinator actions are excluded.
+  - `owner_messages`: every owner-authored `request_channel` message in the window is counted once.
+  - `confirmed_operational_recoveries`: subset where `released_block = 1` (atomically set when the owner message releases a `phase = 'blocked'` assignment).
+  - `other_owner_contact_messages`: remaining owner messages (`owner_messages - confirmed_operational_recoveries`), whose intent is not inferred from message text.
+- **Completed request cohort**:
+  - Assessed over each completed request's **whole history through completion** (not only events inside the completion period):
+    - `completed_without_recorded_owner_help`: completed requests with zero answered decisions and zero owner messages.
+    - `completed_decision_free`: completed requests with zero answered decisions.
+    - `completed_confirmed_recovery_free`: completed requests with zero confirmed operational recoveries.
+  - Share fields (`*_share`) are `null` when `completed_requests == 0` (undefined cohort share).
+
+## Reliability (`reliability`)
+
+Attributed strictly once per turn by `claimed_at` in the window:
+
+- Outcome counters: `total_turns`, `open_turns`, `completed_turns`, `stalled_turns`, `failed_starts`, `timeouts`, `interruptions`, `daemon_restart_interruptions`, `released_turns`, `blocked_turns`, and `by_failure_kind`.
+- Observable recoveries and chronological predecessor links (computed over full `(request_id, participant)` history before period or agent filtering, without inventing causality):
+  - `automatic_setup_requeues`: `outcome = 'interrupted'`, `failure_kind = 'daemon_restart'`, `phase = 'setup'`.
+  - `confirmed_owner_unblocks`: turns with `blocked = 1` and `unblocked_at IS NOT NULL`.
+  - `follow_up_turns_after_failure`: claimed turns whose immediately preceding turn on the same `(request_id, participant)` closed with a non-`completed` outcome.
+  - `follow_up_after_auto_requeue`: subset where the predecessor was an automatic setup requeue.
+  - `follow_up_after_owner_unblock`: subset where the predecessor was blocked and later unblocked by the owner (`unblocked_at IS NOT NULL`).
+
+## Usage, Coverage, Currencies, and Adapter Limitations (`usage`)
+
+- `acp_turns` counts ACP turns separately from `model_calls`.
+- Each integer counter (`model_calls`, `input_tokens`, `output_tokens`, `cached_read_tokens`, `cached_write_tokens`, `thought_tokens`, `total_tokens`) reports `{total, overflow, reported_turns, missing_turns, total_turns}`.
+  - `total` is `null` when `reported_turns == 0` (missing data is never presented as zero) or when the summed total exceeds signed 64-bit integer range (`overflow: true`, leaving `reported_turns`, `missing_turns`, and `total_turns` exact). Representable sums up to `math.MaxInt64` preserve their exact integer `total` with `overflow: false`.
+  - An explicit `0` reported by an adapter increments `reported_turns` and sums as `0`.
+- `cost` groups finite non-negative amounts strictly by 3-letter currency (`by_currency`, sorted by `currency`, each `{currency, total, overflow, reported_turns}`) alongside `{reported_turns, missing_turns, total_turns}`. If a currency's finite sum overflows `float64` (`+Inf`/`NaN`), `total` is `null` and `overflow` is `true` (never saturated to `MaxFloat64`), preserving valid JSON and accurate coverage. Cumulative session costs are converted to per-turn deltas on write and invalidated across uncertain/interrupted turns; context occupancy `usage_update.used`/`size` is never treated as token usage.
+- **Adapter limitations (established in Card 1)**:
+  - **agy** (`agy 1.5.28` local ACP probe): schema supports `PromptResponse.usage` token fields (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`) and context occupancy updates (`used`/`size`), without ACP `currency` or `modelCalls` fields; live authenticated prompts were not run without real credentials.
+  - **Codex / Pi**: `codex-acp` and `openma-pi-acp` were not on PATH during Card 1 local probing, so adapter-reported usage fields remain optional and adapter-dependent (`null` with `missing_turns` coverage whenever absent).
+
+## Schema v11 and Known Limitations
+
+- Schema v11 (`internal/store/metrics_schema.sql`) adds three internal columns without altering `/acp/v1/requests` wire JSON:
+  - `work_requests.started_at` (set on `start`)
+  - `request_cards.created_at` (set on `add-card`)
+  - `request_channel.released_block` (set on owner unblock recovery; backfilled from v10 `acp_turns.unblocked_at` during migration)
+- Pre-v11 legacy rows retain `NULL` for missing `started_at`/`created_at`; projections never synthesize missing timestamps and instead surface explicit unknown coverage counts.
+- **Live-only assignment history**: `acp_assignments` stores current assignment state only, so historical queued-for-slot snapshots at arbitrary past timestamps are not available.
+
+## Owner HTTP API and Authentication
+
+All four read-only metrics endpoints are mounted strictly under the owner-only `/v1/` prefix and validated against [`api/openapi.yaml`](../api/openapi.yaml):
+
+| Method & Path | Query Parameters | Report Schema |
+| --- | --- | --- |
+| `GET /v1/stats/projects/{project}` | `from`, `to` | `ProjectMetricsReport` |
+| `GET /v1/stats/requests/{request}` | `from`, `to` | `RequestMetricsReport` |
+| `GET /v1/stats/tasks/{card}` | `request_id`, `from`, `to` | `CardMetricsReport` |
+| `GET /v1/stats/agents` | `project_id`, `request_id`, `card_id`, `role`, `adapter`, `profile_key`, `model`, `from`, `to` | `AgentMetricsReport` |
+
+- **Owner authentication only**: `api.Protect` enforces `Authorization: Bearer <owner-token>`. Missing/wrong credentials, scoped ACP request assignment credentials (with or without `X-Artel-Participant`), observer credentials, and delivery credentials all receive HTTP `401`.
+- **Window parameters (`from`, `to`) and `as_of`**: `from` and `to` accept optional RFC3339 timestamps with optional fractional seconds and timezone offsets (`Z` or `±HH:MM`, URL-encoded when `+` is used). `to` must be strictly after `from` when both are supplied. Client `as_of` query parameters are rejected (`400`); `window.as_of` is captured server-side inside the `ReadOnly` SQLite transaction after acquiring the database connection and establishing its snapshot, because `acp_assignments` stores current scheduling state only.
+- **Strict query validation**: unknown, empty, duplicate, or semicolon-delimited query parameters and invalid UUIDs/tokens return HTTP `400`. Missing projects, requests, cards, or mismatched `request_id`/`project_id`/`card_id` scopes return HTTP `404`.
+
+## `artelctl stats` CLI Reference and Examples
+
+```sh
+artelctl stats project --project PROJECT_UUID [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+artelctl stats request --request REQUEST_UUID [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+artelctl stats task    --card CARD_UUID [--request REQUEST_UUID] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+artelctl stats agents  [--project UUID] [--request UUID] [--card UUID] [--role coordinator|developer] [--adapter codex|agy|pi|unknown] [--profile KEY|unknown] [--model MODEL|unknown] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+```
+
+- **`--card` mapping**: `artelctl stats task` (and `stats agents --card`) selects an **autonomous work request card** by its card UUID, matching `artelctl requests card --card`. It does not read manual queue tasks.
+- **`--profile` (`profile_key`)**: filters `stats agents` by the exact opaque `profile_key` returned inside an `AgentGroupKey` (`groups[].key.profile_key`) or `unknown` for turns with NULL `profile_key`, with no profile lookup required.
+- **Owner credential & JSON default**: JSON output is the default (`--json` is accepted). `artelctl stats` reads only the private owner token (`--token-file` or the default XDG owner token path), ignores `ARTEL_REQUEST_CREDENTIAL_FILE`, and rejects `--agent-file`. Exit codes: `0` success, `1` credential/transport/HTTP/response error, `2` flag or validation error.
+
+### Isolated Shell Examples
+
+Using the isolated daemon variables from [Developing Artel](development.md#isolated-cli-example) (`$ARTELCTL`, `$ARTEL_ENDPOINT`, `$ARTEL_TOKEN`) and UUIDs from `artelctl requests`:
+
+```sh
+# 1. Live project monitoring + current backlog/effort/usage
+"$ARTELCTL" stats project --project "$PROJECT" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 2. Historical half-open period [from, to) for a project (live section still reflects server as_of)
+"$ARTELCTL" stats project --project "$PROJECT" \
+  --from 2026-12-12T09:00:00Z --to 2026-12-12T10:00:00.500Z \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 3. Single request (including per-card summaries, waits, autonomy, and usage)
+"$ARTELCTL" stats request --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 4. Single autonomous work request card (developer effort only; coordinator turns stay at request scope)
+"$ARTELCTL" stats task --card "$CARD" --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 5. Grouped agent slice filtered before aggregation by role, adapter, exact profile_key, and model
+"$ARTELCTL" stats agents --project "$PROJECT" --role coordinator --adapter codex \
+  --profile "$PROFILE_KEY" --model gpt-6.2-astra \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+```
+
+### Compact JSON Semantics Examples
+
+Live monitoring with active work, an eligible queued slot, an unanswered owner decision, and a blocked turn (`live`):
+
+```json
+{
+  "window": {"as_of": "2026-12-12T10:05:00Z", "from": null, "to": null},
+  "live": {
+    "counts": {
+      "running_assignments": 1,
+      "queued_assignments": 1,
+      "blocked_assignments": 1,
+      "blocked_requests": 1,
+      "waiting_for_owner_decisions": 1,
+      "waiting_for_owner_requests": 1,
+      "dependency_waiting_cards": 1,
+      "open_requests": {"total": 4, "todo": 1, "in_progress": 3, "unknown_state": 0},
+      "open_cards": {"total": 2, "by_stage": {"planned": 1, "development": 1, "review": 0, "testing": 0, "pull_request": 0, "release": 0}, "unknown_created_at_cards": 0, "unknown_existence_cards": 0}
+    },
+    "running": [{"project_id": "...", "request_id": "...", "card_id": "...", "participant": "...", "role": "developer", "request_state": "in_progress", "card_stage": "development", "turn_phase": "running", "claim_id": "...", "adapter": "agy", "adapter_version": "1.5.28", "profile_key": "...", "configured_model": "gemini-pro-orchestrator-neon", "configured_level_id": null, "configured_level_value": null, "claimed_at": "2026-12-12T10:04:50Z", "prompt_started_at": "2026-12-12T10:04:51Z", "elapsed_ms": 10000, "setup_elapsed_ms": 1000, "prompt_elapsed_ms": 9000}],
+    "queued": [{"project_id": "...", "request_id": "...", "card_id": null, "participant": "coordinator", "role": "coordinator", "request_state": "todo", "card_stage": null, "queue_reason": "ready_for_slot", "queued_since": "2026-12-12T10:04:55Z", "elapsed_ms": 5000}],
+    "waiting_for_owner": [{"project_id": "...", "request_id": "...", "decision_id": "...", "author": "coordinator", "created_at": "2026-12-12T10:04:30Z", "elapsed_ms": 30000, "blocker_kind": "owner_decision"}],
+    "blocked": [{"project_id": "...", "request_id": "...", "card_id": null, "participant": "coordinator", "role": "coordinator", "request_state": "todo", "card_stage": null, "blocked_since": "2026-12-12T10:03:00Z", "elapsed_ms": 120000, "blocker": {"kind": "timeout", "outcome": "timeout", "failure_kind": "timeout", "stop_reason": null, "turn_phase": "running", "adapter": "codex", "profile_key": "...", "configured_model": "gpt-6.2-astra"}}],
+    "dependency_waiting": [{"project_id": "...", "request_id": "...", "card_id": "...", "stage": "planned", "unfinished_dependencies": ["..."], "created_at": "2026-12-12T10:04:00Z", "elapsed_ms": 60000, "blocker_kind": "unfinished_dependencies"}]
+  }
+}
+```
+
+Nullable usage counters, explicit zero vs missing data, overflow signaling, and per-currency cost (`usage`):
+
+```json
+{
+  "acp_turns": 7,
+  "model_calls": {"total": 5, "overflow": false, "reported_turns": 4, "missing_turns": 3, "total_turns": 7},
+  "input_tokens": {"total": 750, "overflow": false, "reported_turns": 7, "missing_turns": 0, "total_turns": 7},
+  "output_tokens": {"total": 185, "overflow": false, "reported_turns": 7, "missing_turns": 0, "total_turns": 7},
+  "cached_read_tokens": {"total": 0, "overflow": false, "reported_turns": 1, "missing_turns": 6, "total_turns": 7},
+  "cached_write_tokens": {"total": null, "overflow": false, "reported_turns": 0, "missing_turns": 7, "total_turns": 7},
+  "thought_tokens": {"total": 20, "overflow": false, "reported_turns": 1, "missing_turns": 6, "total_turns": 7},
+  "total_tokens": {"total": null, "overflow": true, "reported_turns": 2, "missing_turns": 5, "total_turns": 7},
+  "cost": {
+    "by_currency": [
+      {"currency": "EUR", "total": 0.05, "overflow": false, "reported_turns": 1},
+      {"currency": "USD", "total": 0.50, "overflow": false, "reported_turns": 4}
+    ],
+    "reported_turns": 5,
+    "missing_turns": 2,
+    "total_turns": 7
+  }
+}
+```
+
+Key JSON invariants:
+- `cached_read_tokens.total == 0` with `reported_turns == 1` indicates an adapter explicitly reported `0`, whereas `cached_write_tokens.total == null` with `reported_turns == 0` means no adapter reported that field.
+- `total_tokens.total == null` with `overflow == true` signals the reported sum exceeded signed 64-bit integer range (or `+Inf`/`NaN` for `CurrencyCost`) while retaining exact coverage counts.
+- In periods ending at or before creation (`to <= created_at` or `as_of < created_at`), `RequestFlow` returns `state: "not_created"` with `lead_time_ms: null`, `open_elapsed_ms: null`, `queue_time_total_ms: null`, and `queue_time_in_period_ms: 0`, whereas `CardFlow` returns `state: "not_created"` with `queue_time_in_period` and `dependency_wait_in_period` zeroed:
+
+```json
+{
+  "state": "not_created",
+  "depends_on": [],
+  "created_at": "2026-12-12T10:01:02Z",
+  "completed_at": null,
+  "lead_time_ms": null,
+  "open_elapsed_ms": null,
+  "queue_time_in_period": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0},
+  "dependency_wait_in_period": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0}
+}
+```
+
+## Isolated Verification Scenario
+
+Run the isolated end-to-end owner CLI scenario to verify live work (`running`, `queued`, `waiting_for_owner`), completed work with review returns and partial usage/cost deltas, 100% missing usage (`null`, never zero), `stats agents` `--profile` filtering, historical `[from, to)` windows, and strict owner auth:
+
+```sh
+make test-stats-e2e
+# Or after `make build`:
+python3 -B tests/e2e/stats_acceptance.py
+```

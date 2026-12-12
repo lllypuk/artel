@@ -143,6 +143,23 @@ func (t *requestTx) authorize() error {
 	return nil
 }
 
+func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	var query string
+	switch table {
+	case "work_requests":
+		query = "SELECT count(*) FROM pragma_table_info('work_requests') WHERE name=?"
+	case "request_cards":
+		query = "SELECT count(*) FROM pragma_table_info('request_cards') WHERE name=?"
+	case "request_channel":
+		query = "SELECT count(*) FROM pragma_table_info('request_channel') WHERE name=?"
+	default:
+		return false, errors.New("unknown table")
+	}
+	var count int
+	err := tx.QueryRowContext(ctx, query, column).Scan(&count)
+	return count > 0, err
+}
+
 func (t *requestTx) write(query string, value any, args ...any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
@@ -226,6 +243,13 @@ func (t *requestTx) mutate(in RequestInput) (any, error) {
 			return nil, domain.Conflict("request already started")
 		}
 		t.request.State = "in_progress"
+		hasStartedAt, err := hasColumn(t.ctx, t.tx, "work_requests", "started_at")
+		if err != nil {
+			return nil, err
+		}
+		if hasStartedAt {
+			return t.request, t.write("UPDATE work_requests SET record=?, started_at=? WHERE id=?", t.request, t.now, t.RequestID)
+		}
 		return t.request, t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)
 	case "message":
 		return t.message(in)
@@ -333,6 +357,13 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 	}
 	id := uuid.NewV4().String()
 	c := domain.RequestCard{ID: id, RequestID: t.RequestID, Developer: id, Title: in.Title, State: "planned", Version: 1, DependsOn: append([]string{}, in.DependsOn...)}
+	hasCreatedAt, err := hasColumn(t.ctx, t.tx, "request_cards", "created_at")
+	if err != nil {
+		return nil, err
+	}
+	if hasCreatedAt {
+		return c, t.write("INSERT INTO request_cards(record,id,request_id,created_at) VALUES(?,?,?,?)", c, id, t.RequestID, t.now)
+	}
 	return c, t.write("INSERT INTO request_cards(record,id,request_id) VALUES(?,?,?)", c, id, t.RequestID)
 }
 

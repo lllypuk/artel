@@ -70,6 +70,14 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 		return 1
 	}
 	defer func() { _ = database.Close() }()
+	cleanupLock, err := reconcileStartupACP(ctx, paths.DataDir, database, *acpPath != "")
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
+		return 1
+	}
+	if cleanupLock != nil {
+		defer func() { _ = cleanupLock.Close() }()
+	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", *address)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot bind local API")
@@ -82,7 +90,7 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 			return
 		}
 		done = make(chan error, 1)
-		workers := app.ACPWorkers{Config: config, Database: database, Paths: paths, OwnerToken: token, Endpoint: "http://" + listener.Addr().String()}
+		workers := app.ACPWorkers{Config: config, Database: database, Paths: paths, OwnerToken: token, Endpoint: "http://" + listener.Addr().String(), CleanupLock: cleanupLock}
 		go func() { e := workers.Run(workerCtx); done <- e; cancel() }()
 	}
 	err = serveListeners(workerCtx, listener, database, token, *observerPath, out, startWorkers)
@@ -96,6 +104,31 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool) (*os.File, error) {
+	cleanupLock, err := acp.AcquireCleanupLock(ctx, dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if err = database.RecoverACP(ctx); err != nil {
+		_ = cleanupLock.Close()
+		return nil, err
+	}
+	if !keepLock {
+		if err = cleanupLock.Close(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return cleanupLock, nil
+}
+
+func startupACPError(err error) string {
+	if errors.Is(err, acp.ErrCleanupPending) {
+		return err.Error()
+	}
+	return "ACP assignment storage unavailable"
 }
 
 func serveListeners(ctx context.Context, listener net.Listener, database *store.Store, token, observerPath string, out io.Writer, startWorkers func()) error {

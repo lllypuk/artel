@@ -41,16 +41,23 @@ PRAGMA user_version=9;`); err != nil {
 			}
 		}
 	}
+	if version < 10 {
+		if _, err := tx.ExecContext(ctx, acpTurnsSchema); err != nil {
+			return err
+		}
+	}
 	return requireSchemaQueries(ctx, tx, []string{
 		"SELECT request_id,participant,wake,consumed,claim_wake,directed,phase,claim,handed_off,session,profile_key FROM acp_assignments LIMIT 0",
 		"SELECT request_id,project_id,workspace,last_turn,served FROM acp_request_queue LIMIT 0",
+		"SELECT claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,prompt_started_at,ended_at,reconciled_at,duration_ms,setup_ms,prompt_ms,outcome,failure_kind,stop_reason,handed_off,blocked,unblocked_at,session_reused,adapter,adapter_version,profile_key,configured_model,configured_level_id,configured_level_value,usage_model_calls,usage_input_tokens,usage_output_tokens,usage_cached_read_tokens,usage_cached_write_tokens,usage_thought_tokens,usage_total_tokens,usage_cost_amount,usage_cost_currency FROM acp_turns LIMIT 0",
+		"SELECT request_id,participant,session_key,cumulative_cost_amount,cumulative_cost_currency,clean FROM acp_session_usage LIMIT 0",
 	}, "invalid ACP assignment schema")
 }
 
 // schedule runs in the same transaction as the authenticated action and receipt.
 // Duplicate deliveries therefore neither double-wake nor release another claim.
 func (t *requestTx) schedule(value any) error {
-	var recipient string
+	var recipient, messageID string
 	var handoff bool
 	var completed bool
 	switch v := value.(type) {
@@ -78,6 +85,7 @@ func (t *requestTx) schedule(value any) error {
 		completed = v.State == "review" || v.State == "done"
 	case domain.ChannelMessage:
 		recipient = v.Recipient
+		messageID = v.ID
 		handoff = true
 	case domain.RequestDecision:
 		if t.Action == "answer" {
@@ -86,12 +94,7 @@ func (t *requestTx) schedule(value any) error {
 		handoff = true
 	}
 	if recipient != "" && recipient != domain.RequestOwner {
-		// Only an owner's addressed message releases a blocked assignment.
-		_, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,directed) VALUES(?,?,?,?)
-   ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+excluded.wake,
-   directed=max(directed,excluded.directed),
-   phase=CASE WHEN phase='blocked' AND ? THEN 'idle' ELSE phase END`, t.RequestID, recipient, t.Action != "message", t.Action == "message", t.Actor == domain.RequestOwner && t.Action == "message")
-		if err != nil {
+		if err := t.wakeRecipient(recipient, messageID); err != nil {
 			return err
 		}
 	}
@@ -100,6 +103,44 @@ func (t *requestTx) schedule(value any) error {
 		return err
 	}
 	return nil
+}
+
+func (t *requestTx) wakeRecipient(recipient, messageID string) error {
+	var wasBlocked bool
+	if t.Actor == domain.RequestOwner && t.Action == "message" {
+		err := t.tx.QueryRowContext(t.ctx, "SELECT COALESCE((SELECT phase='blocked' FROM acp_assignments WHERE request_id=? AND participant=?),0)", t.RequestID, recipient).Scan(&wasBlocked)
+		if err != nil {
+			return err
+		}
+	}
+	// Only an owner's addressed message releases a blocked assignment.
+	_, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,directed) VALUES(?,?,?,?)
+   ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+excluded.wake,
+   directed=max(directed,excluded.directed),
+   phase=CASE WHEN phase='blocked' AND ? THEN 'idle' ELSE phase END`, t.RequestID, recipient, t.Action != "message", t.Action == "message", t.Actor == domain.RequestOwner && t.Action == "message")
+	if err != nil {
+		return err
+	}
+	if !wasBlocked {
+		return nil
+	}
+	if messageID != "" {
+		hasReleasedCol, err := hasColumn(t.ctx, t.tx, "request_channel", "released_block")
+		if err != nil {
+			return err
+		}
+		if hasReleasedCol {
+			if _, err := t.tx.ExecContext(t.ctx, "UPDATE request_channel SET released_block=1 WHERE id=?", messageID); err != nil {
+				return err
+			}
+		}
+	}
+	hasTurns, err := hasTable(t.ctx, t.tx, "acp_turns")
+	if err != nil || !hasTurns {
+		return err
+	}
+	_, err = t.tx.ExecContext(t.ctx, "UPDATE acp_turns SET unblocked_at=? WHERE request_id=? AND participant=? AND blocked=1 AND unblocked_at IS NULL", t.now, t.RequestID, recipient)
+	return err
 }
 
 func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
@@ -123,6 +164,7 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 
 type ACPAssignment struct {
 	ProjectID, RequestID, Participant, Workspace, Claim, Session, ProfileKey string
+	ClaimedAt, PromptStartedAt                                               time.Time
 }
 
 const dependenciesReady = `NOT EXISTS (SELECT 1 FROM json_each(c.record,'$.depends_on') dep JOIN request_cards dc ON dc.id=dep.value
@@ -142,12 +184,22 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
 // coordinator goes first, then addressed developers, then ready cards in
 // insertion order. A directed turn may answer while development is blocked.
 func (s *Store) ClaimACP(ctx context.Context, project string) (*ACPAssignment, error) {
+	return s.ClaimACPWithProfile(ctx, project, nil)
+}
+
+// ClaimACPWithProfile claims the next ready assignment and persists an open
+// turn observation row with optional privacy-safe profile metadata.
+// If profileFn is non-nil, it runs inside the claim write transaction while
+// holding the store's sole SQLite connection; callers must resolve metadata
+// without calling methods on the same Store.
+func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profileFn func(participant, workspace string) ACPTurnProfile) (*ACPAssignment, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	a := ACPAssignment{ProjectID: project, Claim: uuid.NewV4().String()}
+	now := time.Now().UTC()
+	a := ACPAssignment{ProjectID: project, Claim: uuid.NewV4().String(), ClaimedAt: now}
 	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key
 `+eligibleACP+`
  AND a.phase='idle'
@@ -169,13 +221,31 @@ func (s *Store) ClaimACP(ctx context.Context, project string) (*ACPAssignment, e
 	if err != nil {
 		return nil, err
 	}
+	var profile ACPTurnProfile
+	if profileFn != nil {
+		profile = profileFn(a.Participant, a.Workspace)
+	}
+	if err = insertOpenACPTurn(ctx, tx, a, profile, now.Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
 	return &a, tx.Commit()
 }
 
 var ErrACPNoLongerReady = errors.New("assignment is no longer ready")
 
 func (s *Store) StartACPPrompt(ctx context.Context, a *ACPAssignment, session, profileKey string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,directed=0,
+	return s.StartACPPromptWithMeta(ctx, a, session, profileKey, ACPTurnStart{})
+}
+
+// StartACPPromptWithMeta transitions an assignment from setup to running and
+// records prompt start timing and confirmed adapter metadata.
+func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, session, profileKey string, meta ACPTurnStart) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,directed=0,
  consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=acp_assignments.request_id
  AND c.id=acp_assignments.participant AND NOT `+dependenciesReady+`) THEN consumed ELSE wake END
  WHERE request_id=? AND participant=? AND claim=? AND phase='setup'
@@ -184,14 +254,31 @@ func (s *Store) StartACPPrompt(ctx context.Context, a *ACPAssignment, session, p
 		return err
 	}
 	n, err := result.RowsAffected()
-	if err == nil && n != 1 {
-		_, err = s.db.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='' WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim)
-		if err != nil {
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+	if n != 1 {
+		if _, err = tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='' WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim); err != nil {
+			return err
+		}
+		if err = markACPTurnReleased(ctx, tx, a, profileKey, meta, now, nowStr); err != nil {
+			return err
+		}
+		if err = tx.Commit(); err != nil {
 			return err
 		}
 		return ErrACPNoLongerReady
 	}
-	return err
+	if err = markACPTurnRunning(ctx, tx, a, profileKey, meta, now, nowStr); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	a.PromptStartedAt = now
+	return nil
 }
 
 const unknownACP = "turn outcome unknown; inspect the workspace, card, channel and any external outcome before resuming"
@@ -201,15 +288,21 @@ const stalledACP = "turn ended without a recorded handoff; inspect the card and 
 // restart. A committed candidate/result resolves an interrupted turn. An
 // interim message proves a handoff only when the adapter confirms end_turn.
 func (s *Store) FinishACP(ctx context.Context, a *ACPAssignment, setupReason string) error {
+	return s.FinishACPWithObservation(ctx, a, setupReason, ACPTurnFinish{})
+}
+
+// FinishACPWithObservation finishes or reconciles an ACP assignment and
+// persists the turn outcome, timing, and reported usage.
+func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, setupReason string, obs ACPTurnFinish) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var phase string
+	var phase, sessionID string
 	var handedOff int
-	err = tx.QueryRowContext(ctx, `SELECT phase,handed_off FROM acp_assignments
- WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&phase, &handedOff)
+	err = tx.QueryRowContext(ctx, `SELECT phase,handed_off,session FROM acp_assignments
+ WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&phase, &handedOff, &sessionID)
 	if err != nil {
 		return err
 	}
@@ -225,11 +318,22 @@ func (s *Store) FinishACP(ctx context.Context, a *ACPAssignment, setupReason str
 		}
 	}
 	next := "idle"
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
 	if reason != "" {
 		next = "blocked"
-		note := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: a.RequestID, Author: "arteld", Recipient: domain.RequestOwner, Text: fmt.Sprintf("ACP assignment %s blocked: %s. After checking, send this assignment an owner message with instructions to resume.", a.Participant, reason), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+		note := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: a.RequestID, Author: "arteld", Recipient: domain.RequestOwner, Text: fmt.Sprintf("ACP assignment %s blocked: %s. After checking, send this assignment an owner message with instructions to resume.", a.Participant, reason), CreatedAt: nowStr}
 		t := requestTx{ctx: ctx, tx: tx}
 		if err := t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", note, note.ID, a.RequestID); err != nil {
+			return err
+		}
+	}
+	hasTurns, err := hasTable(ctx, tx, "acp_turns")
+	if err != nil {
+		return err
+	}
+	if hasTurns {
+		if err := finishACPTurn(ctx, tx, a, phase, handedOff, sessionID, setupReason, next, obs, now, nowStr); err != nil {
 			return err
 		}
 	}
@@ -243,20 +347,67 @@ func (s *Store) FinishACP(ctx context.Context, a *ACPAssignment, setupReason str
 // RecoverACP runs under the daemon's exclusive data lock before its workers.
 // A setup claim could never have received a prompt; it is safe to requeue.
 func (s *Store) RecoverACP(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='' WHERE phase='setup'"); err != nil {
+	if err := s.recoverSetupACP(ctx); err != nil {
 		return err
 	}
 	for {
 		var a ACPAssignment
 		err := s.db.QueryRowContext(ctx, "SELECT request_id,participant,claim FROM acp_assignments WHERE phase='running' LIMIT 1").Scan(&a.RequestID, &a.Participant, &a.Claim)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return s.closeOrphanACPTurns(ctx)
 		}
 		if err != nil {
 			return err
 		}
-		if err := s.FinishACP(ctx, &a, unknownACP); err != nil {
+		if err := s.FinishACPWithObservation(ctx, &a, unknownACP, ACPTurnFinish{IsRecovery: true}); err != nil {
 			return err
 		}
 	}
+}
+
+func (s *Store) recoverSetupACP(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasTurns, err := hasTable(ctx, tx, "acp_turns")
+	if err != nil {
+		return err
+	}
+	if hasTurns {
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := tx.ExecContext(ctx, `UPDATE acp_turns SET
+ status='closed', reconciled_at=?, ended_at=NULL, duration_ms=NULL, prompt_ms=NULL,
+ outcome='interrupted', failure_kind='daemon_restart', blocked=0
+WHERE status='open' AND claim_id IN (SELECT claim FROM acp_assignments WHERE phase='setup' AND claim!='')`, nowStr); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='' WHERE phase='setup'"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) closeOrphanACPTurns(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasTurns, err := hasTable(ctx, tx, "acp_turns")
+	if err != nil {
+		return err
+	}
+	if hasTurns {
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := tx.ExecContext(ctx, `UPDATE acp_turns SET
+ status='closed', reconciled_at=?, ended_at=NULL, duration_ms=NULL, prompt_ms=NULL,
+ outcome='interrupted', failure_kind='daemon_restart', blocked=0
+WHERE status='open' AND claim_id NOT IN (SELECT claim FROM acp_assignments WHERE phase IN ('setup','running') AND claim!='')`, nowStr); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

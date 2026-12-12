@@ -57,10 +57,10 @@ func TestProfileSelectionBeforeTurn(t *testing.T) {
 				turn.Profile.Level = &Level{ID: "thought_level", Value: "high"}
 			}
 			received := ""
-			turn.BeforePrompt = func(s string) error { received = s; return nil }
+			turn.BeforePrompt = func(s string, _ SessionInfo) error { received = s; return nil }
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
-			err := Run(ctx, turn)
+			_, err := Run(ctx, turn)
 			if tc.want != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.want) || received != "" {
 					t.Fatal("unexpected negotiation", err, received)
@@ -75,7 +75,7 @@ func TestProfileSelectionBeforeTurn(t *testing.T) {
 			}
 			turn.PreviousSession = received
 			received = ""
-			if err = Run(ctx, turn); err != nil || turn.PreviousSession != received {
+			if _, err = Run(ctx, turn); err != nil || turn.PreviousSession != received {
 				t.Fatal("lost assignment session", err)
 			}
 		})
@@ -87,9 +87,9 @@ func TestUnresponsiveProcessStopsOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	prompted := make(chan struct{})
-	turn.BeforePrompt = func(string) error { close(prompted); return nil }
+	turn.BeforePrompt = func(string, SessionInfo) error { close(prompted); return nil }
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, turn) }()
+	go func() { _, e := Run(ctx, turn); done <- e }()
 	select {
 	case <-prompted:
 	case <-ctx.Done():
@@ -116,10 +116,10 @@ func TestUnresponsiveProcessStopsOnCancellation(t *testing.T) {
 
 func TestAdapterGroupExitReapsDetachedChild(t *testing.T) {
 	turn := fixtureTurn(t, "group-exit", "developer")
-	turn.BeforePrompt = func(string) error { return nil }
+	turn.BeforePrompt = func(string, SessionInfo) error { return nil }
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if err := Run(ctx, turn); !errors.Is(err, errWire) {
+	if _, err := Run(ctx, turn); !errors.Is(err, errWire) {
 		t.Fatal("expected interrupted prompt with completed cleanup", err)
 	}
 	data, err := os.ReadFile(filepath.Join(turn.Workspace, "fixture-child-pids")) // #nosec G304 -- Temp fixture.

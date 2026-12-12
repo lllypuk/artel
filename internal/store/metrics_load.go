@@ -1,0 +1,716 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+type loadedProject struct {
+	ID               string
+	Archived         bool
+	LastUnarchivedAt *time.Time
+}
+
+type loadedRequest struct {
+	ID          string
+	ProjectID   string
+	State       string
+	CreatedAt   time.Time
+	StartedAt   *time.Time
+	CompletedAt *time.Time
+}
+
+type loadedCard struct {
+	ID        string
+	RequestID string
+	State     string
+	DependsOn []string
+	CreatedAt *time.Time
+}
+
+type loadedTransition struct {
+	RowID     int64
+	RequestID string
+	CardID    string
+	From      string
+	To        string
+	Author    string
+	CreatedAt time.Time
+}
+
+type loadedMessage struct {
+	RowID         int64
+	ID            string
+	RequestID     string
+	Author        string
+	Recipient     string
+	CreatedAt     time.Time
+	ReleasedBlock bool
+}
+
+type loadedDecision struct {
+	RowID      int64
+	ID         string
+	RequestID  string
+	Author     string
+	Recipient  string
+	CreatedAt  time.Time
+	AnsweredAt *time.Time
+	Answered   bool
+}
+
+type loadedAssignment struct {
+	RowID       int64
+	ProjectID   string
+	RequestID   string
+	Participant string
+	Wake        int64
+	Consumed    int64
+	Directed    bool
+	Phase       string
+	Claim       string
+	ProfileKey  string
+}
+
+type loadedTurn struct {
+	RowID                int64
+	ClaimID              string
+	ProjectID            string
+	RequestID            string
+	Participant          string
+	Role                 string
+	CardID               *string
+	Status               string
+	Phase                string
+	ClaimedAt            time.Time
+	PromptStartedAt      *time.Time
+	EndedAt              *time.Time
+	ReconciledAt         *time.Time
+	Outcome              *string
+	FailureKind          *string
+	StopReason           *string
+	HandedOff            int
+	Blocked              bool
+	UnblockedAt          *time.Time
+	Adapter              *string
+	AdapterVersion       *string
+	ProfileKey           *string
+	ConfiguredModel      *string
+	ConfiguredLevelID    *string
+	ConfiguredLevelValue *string
+	Usage                ACPTurnUsage
+	AfterFailure         bool
+	AfterAutoRequeue     bool
+	AfterOwnerUnblock    bool
+}
+
+type metricsDataset struct {
+	projects    map[string]loadedProject
+	requests    []loadedRequest
+	requestByID map[string]loadedRequest
+	cards       []loadedCard
+	cardByID    map[string]loadedCard
+	cardsByReq  map[string][]loadedCard
+	transitions map[string][]loadedTransition // keyed by cardID
+	messages    map[string][]loadedMessage    // keyed by requestID
+	decisions   map[string][]loadedDecision   // keyed by requestID
+	assignments []loadedAssignment
+	turns       []loadedTurn
+}
+
+func newMetricsDataset() metricsDataset {
+	return metricsDataset{
+		projects:    make(map[string]loadedProject),
+		requestByID: make(map[string]loadedRequest),
+		cardByID:    make(map[string]loadedCard),
+		cardsByReq:  make(map[string][]loadedCard),
+		transitions: make(map[string][]loadedTransition),
+		messages:    make(map[string][]loadedMessage),
+		decisions:   make(map[string][]loadedDecision),
+	}
+}
+
+func parseRequiredRFC3339(raw string) (time.Time, error) {
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}
+
+func parseNullRFC3339(v sql.NullString) (*time.Time, error) {
+	if !v.Valid || v.String == "" {
+		return nil, nil
+	}
+	t, err := parseRequiredRFC3339(v.String)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func parseOptionalRFC3339(v *string) (*time.Time, error) {
+	if v == nil || *v == "" {
+		return nil, nil
+	}
+	t, err := parseRequiredRFC3339(*v)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func loadProjectUnarchivedTimes(ctx context.Context, tx *sql.Tx, projectID string) (map[string]*time.Time, error) {
+	var rows *sql.Rows
+	var err error
+	if projectID != "" {
+		rows, err = tx.QueryContext(ctx, "SELECT project_id, timestamp, changes FROM events WHERE project_id=? ORDER BY seq", projectID)
+	} else {
+		rows, err = tx.QueryContext(ctx, "SELECT project_id, timestamp, changes FROM events ORDER BY seq")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]*time.Time)
+	for rows.Next() {
+		var pID, tsRaw, changesRaw string
+		if err := rows.Scan(&pID, &tsRaw, &changesRaw); err != nil {
+			return nil, err
+		}
+		var changes []Change
+		if err := json.Unmarshal([]byte(changesRaw), &changes); err != nil {
+			return nil, err
+		}
+		for _, ch := range changes {
+			if ch.Object != "project" {
+				continue
+			}
+			beforeArch, hasBefore := ch.Before["archived"].(bool)
+			afterArch, hasAfter := ch.After["archived"].(bool)
+			if hasBefore && beforeArch && hasAfter && !afterArch {
+				ts, err := parseRequiredRFC3339(tsRaw)
+				if err != nil {
+					return nil, err
+				}
+				out[pID] = &ts
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+func loadProjectRow(ctx context.Context, tx *sql.Tx, projectID string) (loadedProject, error) {
+	var p loadedProject
+	var archived int
+	err := tx.QueryRowContext(ctx, "SELECT id, archived FROM projects WHERE id=?", projectID).Scan(&p.ID, &archived)
+	if errors.Is(err, sql.ErrNoRows) {
+		return loadedProject{}, &domain.Error{Code: "not_found", Message: "project not found"}
+	}
+	if err != nil {
+		return loadedProject{}, err
+	}
+	p.Archived = archived != 0
+	unarch, err := loadProjectUnarchivedTimes(ctx, tx, projectID)
+	if err != nil {
+		return loadedProject{}, err
+	}
+	p.LastUnarchivedAt = unarch[projectID]
+	return p, nil
+}
+
+func loadAllProjects(ctx context.Context, tx *sql.Tx) (map[string]loadedProject, error) {
+	unarch, err := loadProjectUnarchivedTimes(ctx, tx, "")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT id, archived FROM projects")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]loadedProject)
+	for rows.Next() {
+		var p loadedProject
+		var archived int
+		if err := rows.Scan(&p.ID, &archived); err != nil {
+			return nil, err
+		}
+		p.Archived = archived != 0
+		p.LastUnarchivedAt = unarch[p.ID]
+		out[p.ID] = p
+	}
+	return out, rows.Err()
+}
+
+func scanLoadedRequest(row rowScanner) (loadedRequest, error) {
+	var raw []byte
+	var started sql.NullString
+	if err := row.Scan(&raw, &started); err != nil {
+		return loadedRequest{}, err
+	}
+	var r domain.Request
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return loadedRequest{}, err
+	}
+	createdAt, err := parseRequiredRFC3339(r.CreatedAt)
+	if err != nil {
+		return loadedRequest{}, err
+	}
+	startedAt, err := parseNullRFC3339(started)
+	if err != nil {
+		return loadedRequest{}, err
+	}
+	var completedAt *time.Time
+	if r.State == "done" && r.Result != nil && r.Result.CreatedAt != "" {
+		t, err := parseRequiredRFC3339(r.Result.CreatedAt)
+		if err != nil {
+			return loadedRequest{}, err
+		}
+		completedAt = &t
+	}
+	return loadedRequest{
+		ID:          r.ID,
+		ProjectID:   r.ProjectID,
+		State:       r.State,
+		CreatedAt:   createdAt,
+		StartedAt:   startedAt,
+		CompletedAt: completedAt,
+	}, nil
+}
+
+func loadRequestsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) ([]loadedRequest, error) {
+	var rows *sql.Rows
+	var err error
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, "SELECT record, started_at FROM work_requests WHERE id=?", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, "SELECT record, started_at FROM work_requests WHERE project_id=? ORDER BY rowid", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, "SELECT record, started_at FROM work_requests ORDER BY rowid")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []loadedRequest
+	for rows.Next() {
+		req, err := scanLoadedRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, req)
+	}
+	return out, rows.Err()
+}
+
+func loadCardsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) ([]loadedCard, error) {
+	var rows *sql.Rows
+	var err error
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, "SELECT record, created_at FROM request_cards WHERE request_id=? ORDER BY rowid", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, `SELECT c.record, c.created_at
+ FROM request_cards c JOIN work_requests r ON r.id=c.request_id
+ WHERE r.project_id=? ORDER BY c.rowid`, projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, "SELECT record, created_at FROM request_cards ORDER BY rowid")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []loadedCard
+	for rows.Next() {
+		var raw []byte
+		var created sql.NullString
+		if err := rows.Scan(&raw, &created); err != nil {
+			return nil, err
+		}
+		var c domain.RequestCard
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, err
+		}
+		createdAt, err := parseNullRFC3339(created)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, loadedCard{
+			ID:        c.ID,
+			RequestID: c.RequestID,
+			State:     c.State,
+			DependsOn: append([]string{}, c.DependsOn...),
+			CreatedAt: createdAt,
+		})
+	}
+	return out, rows.Err()
+}
+
+func loadTransitionsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedTransition, error) {
+	var rows *sql.Rows
+	var err error
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, "SELECT rowid, record FROM request_transitions WHERE request_id=? ORDER BY rowid", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, `SELECT t.rowid, t.record
+ FROM request_transitions t JOIN work_requests r ON r.id=t.request_id
+ WHERE r.project_id=? ORDER BY t.rowid`, projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, "SELECT rowid, record FROM request_transitions ORDER BY rowid")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string][]loadedTransition)
+	for rows.Next() {
+		var rowID int64
+		var raw []byte
+		if err := rows.Scan(&rowID, &raw); err != nil {
+			return nil, err
+		}
+		var tr domain.CardTransition
+		if err := json.Unmarshal(raw, &tr); err != nil {
+			return nil, err
+		}
+		ts, err := parseRequiredRFC3339(tr.CreatedAt)
+		if err != nil {
+			return nil, err
+		}
+		out[tr.CardID] = append(out[tr.CardID], loadedTransition{
+			RowID:     rowID,
+			RequestID: tr.RequestID,
+			CardID:    tr.CardID,
+			From:      tr.From,
+			To:        tr.To,
+			Author:    tr.Author,
+			CreatedAt: ts,
+		})
+	}
+	return out, rows.Err()
+}
+
+func loadMessagesForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedMessage, error) {
+	var rows *sql.Rows
+	var err error
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, "SELECT rowid, record, released_block FROM request_channel WHERE request_id=? ORDER BY rowid", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, `SELECT m.rowid, m.record, m.released_block
+ FROM request_channel m JOIN work_requests r ON r.id=m.request_id
+ WHERE r.project_id=? ORDER BY m.rowid`, projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, "SELECT rowid, record, released_block FROM request_channel ORDER BY rowid")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string][]loadedMessage)
+	for rows.Next() {
+		var rowID int64
+		var raw []byte
+		var released int
+		if err := rows.Scan(&rowID, &raw, &released); err != nil {
+			return nil, err
+		}
+		var m domain.ChannelMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, err
+		}
+		ts, err := parseRequiredRFC3339(m.CreatedAt)
+		if err != nil {
+			return nil, err
+		}
+		out[m.RequestID] = append(out[m.RequestID], loadedMessage{
+			RowID:         rowID,
+			ID:            m.ID,
+			RequestID:     m.RequestID,
+			Author:        m.Author,
+			Recipient:     m.Recipient,
+			CreatedAt:     ts,
+			ReleasedBlock: released != 0,
+		})
+	}
+	return out, rows.Err()
+}
+
+func loadDecisionsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedDecision, error) {
+	var rows *sql.Rows
+	var err error
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, "SELECT rowid, record FROM request_decisions WHERE request_id=? ORDER BY rowid", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, `SELECT d.rowid, d.record
+ FROM request_decisions d JOIN work_requests r ON r.id=d.request_id
+ WHERE r.project_id=? ORDER BY d.rowid`, projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, "SELECT rowid, record FROM request_decisions ORDER BY rowid")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string][]loadedDecision)
+	for rows.Next() {
+		var rowID int64
+		var raw []byte
+		if err := rows.Scan(&rowID, &raw); err != nil {
+			return nil, err
+		}
+		var d domain.RequestDecision
+		if err := json.Unmarshal(raw, &d); err != nil {
+			return nil, err
+		}
+		createdAt, err := parseRequiredRFC3339(d.CreatedAt)
+		if err != nil {
+			return nil, err
+		}
+		var answeredAt *time.Time
+		if d.Choice != "" && d.AnsweredAt != "" {
+			t, err := parseRequiredRFC3339(d.AnsweredAt)
+			if err != nil {
+				return nil, err
+			}
+			answeredAt = &t
+		}
+		out[d.RequestID] = append(out[d.RequestID], loadedDecision{
+			RowID:      rowID,
+			ID:         d.ID,
+			RequestID:  d.RequestID,
+			Author:     d.Author,
+			Recipient:  d.Recipient,
+			CreatedAt:  createdAt,
+			AnsweredAt: answeredAt,
+			Answered:   d.Choice != "",
+		})
+	}
+	return out, rows.Err()
+}
+
+func loadAssignmentsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) ([]loadedAssignment, error) {
+	var rows *sql.Rows
+	var err error
+	const cols = `SELECT a.rowid, r.project_id, a.request_id, a.participant, a.wake, a.consumed, a.directed, a.phase, a.claim, a.profile_key
+ FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id`
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, cols+" WHERE a.request_id=? ORDER BY r.rowid, (a.participant='coordinator') DESC, a.rowid", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, cols+" WHERE r.project_id=? ORDER BY r.rowid, (a.participant='coordinator') DESC, a.rowid", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, cols+" ORDER BY r.rowid, (a.participant='coordinator') DESC, a.rowid")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []loadedAssignment
+	for rows.Next() {
+		var a loadedAssignment
+		var directed int
+		if err := rows.Scan(&a.RowID, &a.ProjectID, &a.RequestID, &a.Participant, &a.Wake, &a.Consumed, &directed, &a.Phase, &a.Claim, &a.ProfileKey); err != nil {
+			return nil, err
+		}
+		a.Directed = directed != 0
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func scanLoadedTurn(row rowScanner) (loadedTurn, error) {
+	var rowID int64
+	raw, err := scanACPTurnCore(row, []any{&rowID}, nil)
+	if err != nil {
+		return loadedTurn{}, err
+	}
+	claimedAt, err := parseRequiredRFC3339(raw.ClaimedAt)
+	if err != nil {
+		return loadedTurn{}, err
+	}
+	promptStartedAt, err := parseOptionalRFC3339(raw.PromptStartedAt)
+	if err != nil {
+		return loadedTurn{}, err
+	}
+	endedTime, err := parseOptionalRFC3339(raw.EndedAt)
+	if err != nil {
+		return loadedTurn{}, err
+	}
+	reconciledTime, err := parseOptionalRFC3339(raw.ReconciledAt)
+	if err != nil {
+		return loadedTurn{}, err
+	}
+	unblockedTime, err := parseOptionalRFC3339(raw.UnblockedAt)
+	if err != nil {
+		return loadedTurn{}, err
+	}
+	return loadedTurn{
+		RowID:                rowID,
+		ClaimID:              raw.ClaimID,
+		ProjectID:            raw.ProjectID,
+		RequestID:            raw.RequestID,
+		Participant:          raw.Participant,
+		Role:                 raw.Role,
+		CardID:               raw.CardID,
+		Status:               raw.Status,
+		Phase:                raw.Phase,
+		ClaimedAt:            claimedAt,
+		PromptStartedAt:      promptStartedAt,
+		EndedAt:              endedTime,
+		ReconciledAt:         reconciledTime,
+		Outcome:              raw.Outcome,
+		FailureKind:          raw.FailureKind,
+		StopReason:           raw.StopReason,
+		HandedOff:            raw.HandedOff,
+		Blocked:              raw.Blocked,
+		UnblockedAt:          unblockedTime,
+		Adapter:              raw.Adapter,
+		AdapterVersion:       raw.AdapterVersion,
+		ProfileKey:           raw.ProfileKey,
+		ConfiguredModel:      raw.ConfiguredModel,
+		ConfiguredLevelID:    raw.ConfiguredLevelID,
+		ConfiguredLevelValue: raw.ConfiguredLevelValue,
+		Usage:                raw.Usage,
+	}, nil
+}
+
+func loadTurnsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) ([]loadedTurn, error) {
+	var rows *sql.Rows
+	var err error
+	base := "SELECT rowid," + acpTurnCoreColumns + " FROM acp_turns"
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE request_id=? ORDER BY claimed_at, rowid", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" WHERE project_id=? ORDER BY claimed_at, rowid", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base+" ORDER BY claimed_at, rowid")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []loadedTurn
+	for rows.Next() {
+		t, err := scanLoadedTurn(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	computeTurnPredecessors(out)
+	return out, nil
+}
+
+func computeTurnPredecessors(turns []loadedTurn) {
+	type partKey struct {
+		requestID, participant string
+	}
+	slices.SortStableFunc(turns, func(a, b loadedTurn) int {
+		if a.ClaimedAt.Before(b.ClaimedAt) {
+			return -1
+		}
+		if a.ClaimedAt.After(b.ClaimedAt) {
+			return 1
+		}
+		if a.RowID < b.RowID {
+			return -1
+		}
+		if a.RowID > b.RowID {
+			return 1
+		}
+		return 0
+	})
+	lastByPart := make(map[partKey]loadedTurn)
+	for i := range turns {
+		key := partKey{turns[i].RequestID, turns[i].Participant}
+		if prev, ok := lastByPart[key]; ok {
+			if prev.Status == "closed" && prev.Outcome != nil && *prev.Outcome != "completed" {
+				turns[i].AfterFailure = true
+				if prev.Phase == "setup" && *prev.Outcome == "interrupted" && prev.FailureKind != nil && *prev.FailureKind == "daemon_restart" {
+					turns[i].AfterAutoRequeue = true
+				}
+				if prev.Blocked && prev.UnblockedAt != nil {
+					turns[i].AfterOwnerUnblock = true
+				}
+			}
+		}
+		lastByPart[key] = turns[i]
+	}
+}
+
+func loadMetricsDataset(ctx context.Context, tx *sql.Tx, projectID, requestID string) (metricsDataset, error) {
+	ds := newMetricsDataset()
+	if projectID != "" {
+		p, err := loadProjectRow(ctx, tx, projectID)
+		if err != nil {
+			return ds, err
+		}
+		ds.projects[p.ID] = p
+	} else {
+		var err error
+		ds.projects, err = loadAllProjects(ctx, tx)
+		if err != nil {
+			return ds, err
+		}
+	}
+	var err error
+	ds.requests, err = loadRequestsForScope(ctx, tx, projectID, requestID)
+	if err != nil {
+		return ds, err
+	}
+	for _, r := range ds.requests {
+		ds.requestByID[r.ID] = r
+	}
+	if requestID != "" {
+		r, ok := ds.requestByID[requestID]
+		if !ok || (projectID != "" && r.ProjectID != projectID) {
+			return ds, &domain.Error{Code: "not_found", Message: "request not found"}
+		}
+	}
+	ds.cards, err = loadCardsForScope(ctx, tx, projectID, requestID)
+	if err != nil {
+		return ds, err
+	}
+	for _, c := range ds.cards {
+		ds.cardByID[c.ID] = c
+		ds.cardsByReq[c.RequestID] = append(ds.cardsByReq[c.RequestID], c)
+	}
+	if ds.transitions, err = loadTransitionsForScope(ctx, tx, projectID, requestID); err != nil {
+		return ds, err
+	}
+	if ds.messages, err = loadMessagesForScope(ctx, tx, projectID, requestID); err != nil {
+		return ds, err
+	}
+	if ds.decisions, err = loadDecisionsForScope(ctx, tx, projectID, requestID); err != nil {
+		return ds, err
+	}
+	if ds.assignments, err = loadAssignmentsForScope(ctx, tx, projectID, requestID); err != nil {
+		return ds, err
+	}
+	ds.turns, err = loadTurnsForScope(ctx, tx, projectID, requestID)
+	return ds, err
+}
+
+func resolveCardRequestID(ctx context.Context, tx *sql.Tx, cardID string) (string, error) {
+	var reqID string
+	err := tx.QueryRowContext(ctx, "SELECT request_id FROM request_cards WHERE id=?", cardID).Scan(&reqID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", &domain.Error{Code: "not_found", Message: "card not found"}
+	}
+	return reqID, err
+}

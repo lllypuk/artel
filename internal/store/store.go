@@ -44,7 +44,13 @@ var requestsSchema string
 //go:embed acp_schema.sql
 var acpSchema string
 
-const schemaVersion = 9
+//go:embed acp_turns_schema.sql
+var acpTurnsSchema string
+
+//go:embed metrics_schema.sql
+var metricsSchema string
+
+const schemaVersion = 11
 
 type Store struct {
 	db              *sql.DB
@@ -267,11 +273,45 @@ func migrateDeliverySchemas(ctx context.Context, tx *sql.Tx, version int) error 
 	return nil
 }
 
+func migrateMetrics(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 11 {
+		cols := []struct {
+			table, column, ddl string
+		}{
+			{"work_requests", "started_at", "ALTER TABLE work_requests ADD COLUMN started_at TEXT"},
+			{"request_cards", "created_at", "ALTER TABLE request_cards ADD COLUMN created_at TEXT"},
+			{"request_channel", "released_block", "ALTER TABLE request_channel ADD COLUMN released_block INTEGER NOT NULL DEFAULT 0 CHECK(released_block IN (0,1))"},
+		}
+		for _, c := range cols {
+			ok, err := hasColumn(ctx, tx, c.table, c.column)
+			if err != nil {
+				return fmt.Errorf("check metrics column %s.%s: %w", c.table, c.column, err)
+			}
+			if !ok {
+				if _, err := tx.ExecContext(ctx, c.ddl); err != nil {
+					return fmt.Errorf("add metrics column %s.%s: %w", c.table, c.column, err)
+				}
+			}
+		}
+		if _, err := tx.ExecContext(ctx, metricsSchema); err != nil {
+			return fmt.Errorf("upgrade metrics schema: %w", err)
+		}
+	}
+	return requireSchemaQueries(ctx, tx, []string{
+		"SELECT id,project_id,record,started_at FROM work_requests LIMIT 0",
+		"SELECT request_id,id,record,created_at FROM request_cards LIMIT 0",
+		"SELECT request_id,id,record,released_block FROM request_channel LIMIT 0",
+	}, "invalid metrics schema")
+}
+
 func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error {
 	if err := migrateRequests(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := migrateACP(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateMetrics(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{

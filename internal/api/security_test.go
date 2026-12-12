@@ -60,6 +60,8 @@ func TestEveryContractRouteRequiresOwner(t *testing.T) {
 		{"GET", "/v1/snapshot"}, {"POST", "/v1/projects"}, {"PATCH", "/v1/projects/id"},
 		{"POST", "/v1/projects/id/tasks"}, {"PATCH", "/v1/tasks/id"}, {"POST", "/v1/tasks/id/transition"},
 		{"PUT", "/v1/projects/id/queue"}, {"GET", "/v1/events"}, {"GET", "/v1/stream"},
+		{"GET", "/v1/stats/projects/id"}, {"GET", "/v1/stats/requests/id"},
+		{"GET", "/v1/stats/tasks/id"}, {"GET", "/v1/stats/agents"},
 	} {
 		for _, authenticated := range []bool{false, true} {
 			req := httptest.NewRequestWithContext(t.Context(), route.method, route.path, nil)
@@ -68,7 +70,7 @@ func TestEveryContractRouteRequiresOwner(t *testing.T) {
 			if authenticated {
 				req.Header.Set("Authorization", "Bearer owner")
 				expected = 400
-				if route.path == "/v1/snapshot" {
+				if route.path == "/v1/snapshot" || route.path == "/v1/stats/agents" {
 					expected = 200
 				}
 			}
