@@ -47,8 +47,13 @@ def pilot():
     cards = cli("cards")["items"]
     messages = cli("channel")["items"]
     acceptance = mode == "acceptance"
-    filename = f'{request["id"]}.txt' if acceptance else "fixture-result.txt"
-    needs_choice = acceptance and request["goal"].startswith("Choose ")
+    stats_e2e = mode == "stats-e2e"
+    per_request = acceptance or stats_e2e
+    review_return = acceptance or (stats_e2e and request["goal"] == "Completed with partial usage")
+    filename = f'{request["id"]}.txt' if per_request else "fixture-result.txt"
+    needs_choice = (acceptance and request["goal"].startswith("Choose ")) or (
+        stats_e2e and request["goal"] == "Live work with missing usage and owner decision"
+    )
     decisions = cli("decisions")["items"] if needs_choice else []
     value = decisions[0]["choice"] if decisions else "orchard"
 
@@ -70,13 +75,13 @@ def pilot():
                     assert not Path("/proc", pid).exists()
             rev = card["revision"]
             content = subprocess.check_output(["git", "show", f"{rev}:{filename}"], text=True)
-            if acceptance and content == value:
+            if review_return and content == value:
                 cli("message", "--recipient", card["id"], "--text", "Review: add a final newline.")
                 return
-            assert content == value + ("\n" if acceptance else "")
+            assert content == value + ("\n" if review_return else "")
             cli("move", "--card", card["id"], "--state", "done",
                 "--expected-version", str(card["version"]), "--reason", "checked submitted Git blob")
-            proof = f"verified {value} plus newline at {rev}:{filename}" if acceptance else "read orchard from fixture-result.txt"
+            proof = f"verified {value} plus newline at {rev}:{filename}" if review_return else "read orchard from fixture-result.txt"
             cli("close", "--revision", rev, "--verification", proof)
         else:
             assert messages[-1]["recipient"] == role and messages[-1]["text"] == "What value?"
@@ -89,6 +94,10 @@ def pilot():
 
     if card["state"] == "planned":
         move("development")
+        if stats_e2e and request["goal"] == "Live running work":
+            Path("stats-live-running").touch()
+            while not Path("stats-release-running").exists():
+                time.sleep(0.05)
         cli("message", "--recipient", "coordinator", "--text", "What value?")
         return
 
@@ -124,8 +133,18 @@ time.sleep(60)
         signal.pause()
 
 
+_stats_goal = None
+
+
+def stats_goal():
+    global _stats_goal
+    if _stats_goal is None:
+        _stats_goal = cli("show")["goal"]
+    return _stats_goal
+
+
 def count_role_turns():
-    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode == "acceptance" else "fixture-turns")
+    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e") else "fixture-turns")
     if not log.exists():
         return 0
     return sum(1 for line in log.read_text().splitlines() if json.loads(line)[0] == role)
@@ -157,6 +176,11 @@ for line in sys.stdin:
                 result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
             else:
                 result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
+        elif mode == "stats-e2e":
+            if role == "coordinator":
+                result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
+            else:
+                result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
     elif method in ("session/new", "session/load"):
         assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
         if method == "session/load":
@@ -171,6 +195,14 @@ for line in sys.stdin:
                     send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.10, "currency": "USD"}})
                 elif prior >= 2:
                     send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.25, "currency": "USD"}})
+            elif mode == "stats-e2e" and role == "coordinator" and stats_goal() == "Completed with partial usage":
+                prior = count_role_turns()
+                if prior == 1:
+                    send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.10, "currency": "USD"}})
+                elif prior == 2:
+                    send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.25, "currency": "USD"}})
+                elif prior >= 3:
+                    send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.35, "currency": "USD"}})
             result = {"configOptions": options()}
         else:
             session_id = role + "-" + str(uuid.uuid4())
@@ -195,7 +227,7 @@ for line in sys.stdin:
         assert model_value == model and (role != "coordinator" or level_value == "high")
         assert params["sessionId"] == session_id
         prior = count_role_turns()
-        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode == "acceptance" else "fixture-turns"
+        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e") else "fixture-turns"
         with open(log, "a", encoding="utf-8") as turns:
             turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
@@ -209,7 +241,7 @@ for line in sys.stdin:
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}")
             os.killpg(os.getpgrp(), signal.SIGTERM)
-        if mode in ("pilot", "interrupt-result", "acceptance", "pilot-usage"):
+        if mode in ("pilot", "interrupt-result", "acceptance", "pilot-usage", "stats-e2e"):
             pilot()
         result = {"stopReason": "end_turn"}
         if mode == "usage-context-only":
@@ -245,6 +277,31 @@ for line in sys.stdin:
                     result["usage"] = {"inputTokens": 90, "outputTokens": 15, "thoughtTokens": 20}
                 else:
                     result["usage"] = {"inputTokens": 110, "outputTokens": 35, "cachedReadTokens": 10}
+        elif mode == "stats-e2e":
+            if stats_goal() == "Completed with partial usage":
+                if role == "coordinator":
+                    if prior == 0:
+                        send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.10, "currency": "USD"}})
+                        result["usage"] = {"inputTokens": 100, "outputTokens": 25, "cachedReadTokens": 0, "modelCalls": 1}
+                    elif prior == 1:
+                        send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.25, "currency": "USD"}})
+                        result["usage"] = {"inputTokens": 150, "outputTokens": 40, "modelCalls": 2}
+                    elif prior == 2:
+                        send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.35, "currency": "USD"}})
+                        result["usage"] = {"inputTokens": 120, "outputTokens": 30, "modelCalls": 1}
+                    else:
+                        send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.50, "currency": "USD"}})
+                        result["usage"] = {"inputTokens": 110, "outputTokens": 20, "modelCalls": 1}
+                else:
+                    send_update({"sessionUpdate": "usage_update", "used": 500, "size": 32000})
+                    if prior == 0:
+                        result["usage"] = {"inputTokens": 90, "outputTokens": 15, "thoughtTokens": 20}
+                    elif prior == 1:
+                        result["usage"] = {"inputTokens": 110, "outputTokens": 35, "cachedReadTokens": 10}
+                    else:
+                        result["usage"] = {"inputTokens": 70, "outputTokens": 20, "cachedReadTokens": 5}
+            else:
+                send_update({"sessionUpdate": "usage_update", "used": 400, "size": 16000})
     else:
         raise ValueError(method)
     send({"id": call["id"], "result": result})

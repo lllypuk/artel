@@ -38,13 +38,14 @@ type CardMetricsQuery struct {
 
 // AgentMetricsQuery filters grouped agent metrics across optional scope and attributes.
 type AgentMetricsQuery struct {
-	ProjectID string
-	RequestID string
-	CardID    string
-	Role      string
-	Adapter   string
-	Model     string
-	Period    MetricsPeriod
+	ProjectID  string
+	RequestID  string
+	CardID     string
+	Role       string
+	Adapter    string
+	ProfileKey string
+	Model      string
+	Period     MetricsPeriod
 }
 
 // LiveBlocker identifies structured blocker state without free-text channel or stderr payloads.

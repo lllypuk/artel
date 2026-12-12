@@ -24,7 +24,7 @@ PLAN_RUNNER_ARGS = re.compile(
 class DocumentationTests(unittest.TestCase):
     def test_active_document_links_resolve(self):
         for name in (*INSTRUCTIONS, "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
-                     "docs/plans/completed/README.md",
+                     "docs/metrics.md", "docs/plans/completed/README.md",
                      "docs/screenshots/README.md", "docs/legacy-cleanup.md",
                      "docs/architecture/README.md"):
             text = (ROOT / name).read_text()
@@ -115,17 +115,32 @@ class DocumentationTests(unittest.TestCase):
                     secret = Path(config['token_file']).read_text().strip()
                     self.assertNotIn(secret, result.stdout + result.stderr)
                 self.assertEqual(len(public['observers']), 1)
-                # Public liveness needs no credential; private snapshot must fail safely.
+                stats_block = re.search(r"<!-- smoke:stats-cli -->\n```sh\n(.*?)\n```", text, re.S)
+                self.assertIsNotNone(stats_block)
+                stats_lines = stats_block.group(1).splitlines()
+                self.assertEqual(len(stats_lines), 1)
+                stats_result = subprocess.run(args(stats_lines[0]), env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(stats_result.returncode, 0, stats_result.stderr)
+                self.assertEqual(stats_result.stderr, "")
+                stats_data = json.loads(stats_result.stdout)
+                self.assertTrue(stats_data["window"]["as_of"])
+                self.assertEqual(stats_data["groups"], [])
+                self.assertEqual(stats_data["totals"]["usage"]["acp_turns"], 0)
+                self.assertIsNone(stats_data["totals"]["usage"]["input_tokens"]["total"])
+                # Public liveness needs no credential; private snapshot and stats must fail safely.
                 variables["ARTEL_TOKEN"] = str(root / "missing.token")
-                for line, expected in zip(lines[1:], (0, 1)):
+                for line, expected in zip((*lines[1:], stats_lines[0]), (0, 1, 1)):
                     result = subprocess.run(args(line), env=env, capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, expected)
                     if expected:
                         self.assertEqual(result.stdout, "")
-                        self.assertEqual(result.stderr, "artelctl: credential unavailable or unsafe\n")
+                        self.assertIn("credential unavailable or unsafe", result.stderr)
                 invalid = subprocess.run([variables["ARTELCTL"], "snapshot", "--unknown"],
                                          env=env, capture_output=True, timeout=10)
                 self.assertEqual(invalid.returncode, 2)
+                invalid_stats = subprocess.run([variables["ARTELCTL"], "stats", "agents", "--as-of", "2026-12-12T10:00:00Z"],
+                                               env=env, capture_output=True, timeout=10)
+                self.assertEqual(invalid_stats.returncode, 2)
             finally:
                 daemon.terminate()
                 try:

@@ -1,4 +1,4 @@
-.PHONY: preflight build lint test test-race test-e2e test-acp-e2e observer-build observer-check check
+.PHONY: preflight build lint test test-race test-e2e test-acp-e2e test-stats-e2e observer-build observer-check check
 
 GOLANGCI_LINT ?= golangci-lint
 export GOLANGCI_LINT
@@ -30,6 +30,11 @@ test-acp-e2e: preflight
 	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl
 	python3 -B tests/e2e/acp_acceptance.py
 
+test-stats-e2e: preflight
+	mkdir -p build/bin
+	go build -o build/bin/ ./cmd/arteld ./cmd/artelctl
+	python3 -B tests/e2e/stats_acceptance.py
+
 # Dependencies are installed explicitly in this private workspace with npm ci
 # --ignore-scripts; never install tools or alter global Pi configuration here.
 observer-build:
@@ -49,3 +54,4 @@ check:
 	$(MAKE) observer-check
 	$(MAKE) test-e2e
 	$(MAKE) test-acp-e2e
+	$(MAKE) test-stats-e2e

@@ -2,6 +2,8 @@
 
 Run `make test-acp-e2e` for the ACP request workflow. The test drives the owner CLI and two fixture adapters against an isolated daemon. It verifies both Git revisions in a review return, kills the daemon during the corrected handoff, and answers one of two waiting owner decisions after independent work finishes. [Setup and operator examples](../../docs/development.md#autonomous-requests-through-acp).
 
+Run `make test-stats-e2e` for the owner stats CLI workflow against an isolated daemon and fixture adapters. It verifies live monitoring (`running`, `queued`, `waiting_for_owner`), completed work with review returns and partial USD cost deltas, completely missing usage (`null`, never zero), `artelctl stats agents` `--profile` filtering, historical `[from, to)` windows, and rejection of scoped assignment credentials. [Metrics semantics and CLI examples](../../docs/metrics.md).
+
 Run `make test-e2e` with the pinned observer dependencies installed. The runner builds the daemon and CLI and exercises them through HTTP and a real Pi PTY with a deterministic local provider. Fixtures own their processes, use private temporary directories and have bounded deadlines. The negative observer run checks cleanup after an intentional failure.
 
 The independent owner HTTP oracle checks candidate/bound identities and activity,

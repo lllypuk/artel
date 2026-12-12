@@ -164,6 +164,30 @@ requests message --request "$REQUEST" --recipient "$PARTICIPANT" \
   --text "Verified local commit $REV exists. Review it before taking further action."
 ```
 
+### Business metrics and live monitoring
+
+`artelctl stats` reads live operational state (running, queued, waiting for owner decisions, blocked assignments, dependency-waiting cards) alongside historical flow, quality, autonomy, reliability, and nullable usage/cost projections from the owner-only `/v1/stats/...` endpoints in [`api/openapi.yaml`](../api/openapi.yaml). Full metric definitions, period `[from, to)` rules, coverage fields, and JSON examples are documented in [Business Metrics Semantics](metrics.md).
+
+- `stats task` targets an autonomous work request card via `--card` (the same card UUID used by `artelctl requests card --card`).
+- `stats agents` groups effort, reliability, and usage by role, adapter, `profile_key`, and configured model, and filters before aggregation (`--profile` takes an exact `profile_key` or `unknown`).
+- `--from` / `--to` accept RFC3339 timestamps (optional fractional seconds) for historical periods; `live` views always evaluate at server-observed `as_of`.
+
+```sh
+stats() { "$ARTELCTL" stats "$@" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"; }
+stats project --project "$PROJECT"
+stats project --project "$PROJECT" --from 2026-12-12T09:00:00Z --to 2026-12-12T10:00:00Z
+stats request --request "$REQUEST"
+stats task --card "$CARD" --request "$REQUEST"
+stats agents --project "$PROJECT" --role coordinator --adapter codex --profile "$PROFILE_KEY"
+```
+
+<!-- smoke:stats-cli -->
+```sh
+"$ARTELCTL" stats agents --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+```
+
+Isolated end-to-end verification (live work, completed work with review returns and partial usage, missing usage, agent `--profile` filtering, historical periods, and auth boundaries): `make test-stats-e2e`.
+
 ## Opt-in observer operations
 
 Keep the isolated variables above. Provisioning may precede listener activation.

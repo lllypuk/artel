@@ -923,12 +923,12 @@ func seedUsageAndAgentsFixture(t *testing.T, b workBoard) {
 	if err := b.FinishACPWithObservation(t.Context(), aFail, "failed config", ACPTurnFinish{FailureKind: "config"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range []struct{ claim, model string }{
-		{t1.ClaimID, "gpt-6.2-astra"},
-		{t2.ClaimID, "gemini-pro-orchestrator-neon"},
-		{t3.ClaimID, "provider/model-1"},
+	for _, m := range []struct{ claim, model, profileKey string }{
+		{t1.ClaimID, "gpt-6.2-astra", "profile-codex-coord"},
+		{t2.ClaimID, "gemini-pro-orchestrator-neon", "profile-agy-coord"},
+		{t3.ClaimID, "provider/model-1", "profile-pi-coord"},
 	} {
-		if _, err := b.db.ExecContext(t.Context(), `UPDATE acp_turns SET configured_model=? WHERE claim_id=?`, m.model, m.claim); err != nil {
+		if _, err := b.db.ExecContext(t.Context(), `UPDATE acp_turns SET configured_model=?, profile_key=? WHERE claim_id=?`, m.model, m.profileKey, m.claim); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -954,6 +954,31 @@ func assertProjectUsageSummary(t *testing.T, u UsageMetrics) {
 	}
 	if u.Cost.ByCurrency[1].Overflow || u.Cost.ByCurrency[1].Total == nil || math.Abs(*u.Cost.ByCurrency[1].Total-(0.10+1e-15)) > 1e-18 {
 		t.Fatalf("USD tiny delta lost: %+v", u.Cost.ByCurrency[1])
+	}
+}
+
+func assertProfileFilterQueries(t *testing.T, b workBoard) {
+	t.Helper()
+	profileAgents, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{ProjectID: b.project, ProfileKey: "profile-codex-coord"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(profileAgents.Groups) != 1 || profileAgents.Totals.Usage.ACPTurns != 1 ||
+		profileAgents.Groups[0].Key.ProfileKey == nil || *profileAgents.Groups[0].Key.ProfileKey != "profile-codex-coord" {
+		t.Fatalf("unexpected profile-filtered agent metrics: %+v", profileAgents)
+	}
+	assertIntPtr(t, "profile.InputTokens", profileAgents.Totals.Usage.InputTokens.Total, 100, true)
+	if profileAgents.Totals.Usage.InputTokens.ReportedTurns != 1 || profileAgents.Totals.Usage.InputTokens.MissingTurns != 0 {
+		t.Fatalf("profile-filtered usage coverage mismatch: %+v", profileAgents.Totals.Usage.InputTokens)
+	}
+
+	unknownProfileAgents, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{ProjectID: b.project, ProfileKey: "unknown"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unknownProfileAgents.Groups) != 1 || unknownProfileAgents.Totals.Reliability.FailedStarts != 1 ||
+		unknownProfileAgents.Groups[0].Key.ProfileKey != nil {
+		t.Fatalf("unexpected unknown profile_key agent metrics: %+v", unknownProfileAgents)
 	}
 }
 
@@ -984,6 +1009,7 @@ func TestMetricsUsageCoverageNullabilityAndGroupedAgents(t *testing.T) {
 		t.Fatalf("unexpected unknown agent group: %+v", unknownAgents)
 	}
 	assertIntPtr(t, "unknown.InputTokens", unknownAgents.Totals.Usage.InputTokens.Total, 0, false)
+	assertProfileFilterQueries(t, b)
 
 	var domErr *domain.Error
 	if _, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: "not-a-uuid"}); !errors.As(err, &domErr) || domErr.Code != "invalid_request" {
@@ -994,6 +1020,9 @@ func TestMetricsUsageCoverageNullabilityAndGroupedAgents(t *testing.T) {
 	}
 	if _, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{Role: "invalid"}); !errors.As(err, &domErr) || domErr.Code != "invalid_request" {
 		t.Fatalf("expected invalid_request role error, got %v", err)
+	}
+	if _, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{ProfileKey: "bad\nkey"}); !errors.As(err, &domErr) || domErr.Code != "invalid_request" {
+		t.Fatalf("expected invalid_request profile_key error, got %v", err)
 	}
 }
 

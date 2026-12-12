@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lllypuk/artel/internal/domain"
 )
@@ -210,6 +211,21 @@ func (s *Store) AgentMetrics(ctx context.Context, q AgentMetricsQuery) (AgentMet
 	}, nil
 }
 
+func validMetricsFilterValue(s string) bool {
+	if s == "" {
+		return true
+	}
+	if len(s) > 256 || !utf8.ValidString(s) {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func validateAgentQuery(q AgentMetricsQuery) error {
 	if q.ProjectID != "" && !observerUUID(q.ProjectID) {
 		return domain.Invalid("canonical project UUID required")
@@ -229,6 +245,12 @@ func validateAgentQuery(q AgentMetricsQuery) error {
 	case "", "codex", "agy", "pi", "unknown":
 	default:
 		return domain.Invalid("invalid adapter filter")
+	}
+	if !validMetricsFilterValue(q.ProfileKey) {
+		return domain.Invalid("invalid profile_key filter")
+	}
+	if !validMetricsFilterValue(q.Model) {
+		return domain.Invalid("invalid model filter")
 	}
 	return nil
 }
@@ -277,6 +299,9 @@ func filterAgentTurns(turns []loadedTurn, q AgentMetricsQuery) []loadedTurn {
 			continue
 		}
 		if !matchOptionalFilter(t.Adapter, q.Adapter) {
+			continue
+		}
+		if !matchOptionalFilter(t.ProfileKey, q.ProfileKey) {
 			continue
 		}
 		if !matchOptionalFilter(t.ConfiguredModel, q.Model) {

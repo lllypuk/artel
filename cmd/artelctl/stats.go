@@ -1,0 +1,374 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+const statsUsage = `Usage: artelctl stats <project|request|task|agents> [flags]
+
+Views:
+  project  Live monitoring and historical metrics for one project (--project UUID)
+  request  Live monitoring and historical metrics for one request (--request UUID)
+  task     Live monitoring and historical metrics for one autonomous work request card (--card UUID)
+  agents   Grouped effort, reliability, and reported usage across agent slices
+
+Notes:
+  - stats task targets an autonomous work request card via --card (not a manual queue task).
+  - stats agents supports --card and --profile (exact opaque profile_key or "unknown").
+  - --from and --to accept RFC3339 timestamps (optional fractional seconds) for historical periods;
+    live views always evaluate at server-observed as_of.
+  - Output is JSON by default (--json is accepted). Requires the private owner token (--token-file).
+
+Run "artelctl stats COMMAND --help" for command flags.`
+
+type statsOptions struct {
+	command   string
+	endpoint  string
+	tokenPath string
+	projectID string
+	requestID string
+	cardID    string
+	role      string
+	adapter   string
+	profile   string
+	model     string
+	from      string
+	to        string
+}
+
+func statsFail(errOut io.Writer, code int, message string) int {
+	// #nosec G705 -- Plain terminal diagnostic; messages are fixed local errors, never API input.
+	_, _ = fmt.Fprintln(errOut, "artelctl stats:", message)
+	return code
+}
+
+func stats(args []string, out, errOut io.Writer) int {
+	if len(args) < 1 {
+		return statsFail(errOut, 2, "expected project, request, task or agents")
+	}
+	command := args[0]
+	if command == "--help" || command == "-h" {
+		return printOutput(out, statsUsage)
+	}
+	switch command {
+	case "project", "request", "task", "agents":
+	default:
+		return statsFail(errOut, 2, "expected project, request, task or agents")
+	}
+
+	opts, helpShown, errMsg := parseStatsFlags(command, args[1:], out)
+	if helpShown {
+		return 0
+	}
+	if errMsg != "" {
+		return statsFail(errOut, 2, errMsg)
+	}
+	if err := validateStatsOptions(opts); err != nil {
+		return statsFail(errOut, 2, err.Error())
+	}
+
+	paths, err := local.Resolve("", opts.tokenPath)
+	if err != nil {
+		return statsFail(errOut, 1, "local paths unavailable")
+	}
+	token, err := local.ReadToken(paths.TokenFile)
+	if err != nil {
+		return statsFail(errOut, 1, "credential unavailable or unsafe")
+	}
+
+	raw, code, msg := fetchStats(opts, token)
+	if msg != "" {
+		return statsFail(errOut, code, msg)
+	}
+	return printOutput(out, strings.TrimSpace(string(raw)))
+}
+
+func configureStatsFlagSet(command string, opts *statsOptions) *flag.FlagSet {
+	fs := flag.NewFlagSet("artelctl stats "+command, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
+	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
+	_ = fs.Bool("json", false, "JSON output (always enabled)")
+	fs.StringVar(&opts.from, "from", "", "inclusive RFC3339 period start")
+	fs.StringVar(&opts.to, "to", "", "exclusive RFC3339 period end")
+	switch command {
+	case "project":
+		fs.StringVar(&opts.projectID, "project", "", "project UUID (required)")
+	case "request":
+		fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
+	case "task":
+		fs.StringVar(&opts.cardID, "card", "", "autonomous work request card UUID (required)")
+		fs.StringVar(&opts.requestID, "request", "", "optional owning request UUID cross-check")
+	case "agents":
+		fs.StringVar(&opts.projectID, "project", "", "project UUID filter")
+		fs.StringVar(&opts.requestID, "request", "", "request UUID filter")
+		fs.StringVar(&opts.cardID, "card", "", "autonomous work request card UUID filter")
+		fs.StringVar(&opts.role, "role", "", "role filter (coordinator|developer)")
+		fs.StringVar(&opts.adapter, "adapter", "", "adapter filter (codex|agy|pi|unknown)")
+		fs.StringVar(&opts.profile, "profile", "", "profile_key filter (exact opaque profile_key or unknown)")
+		fs.StringVar(&opts.model, "model", "", "configured model filter (exact model or unknown)")
+	}
+	fs.Usage = func() {
+		w := fs.Output()
+		_, _ = fmt.Fprintf(w, "Usage: artelctl stats %s [flags]\n", command)
+		switch command {
+		case "task":
+			_, _ = fmt.Fprintln(w, "Reads metrics for an autonomous work request card selected by --card UUID.")
+		case "agents":
+			_, _ = fmt.Fprintln(w, "Groups agent metrics by role, adapter, profile_key, and model (--card selects a card; --profile filters by exact profile_key or unknown).")
+		}
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+func parseStatsFlags(command string, flagArgs []string, out io.Writer) (statsOptions, bool, string) {
+	opts := statsOptions{command: command}
+	fs := configureStatsFlagSet(command, &opts)
+	if err := fs.Parse(flagArgs); errors.Is(err, flag.ErrHelp) {
+		fs.SetOutput(out)
+		fs.Usage()
+		return opts, true, ""
+	} else if err != nil || fs.NArg() != 0 {
+		return opts, false, "invalid options"
+	}
+	var emptyFlag string
+	fs.Visit(func(f *flag.Flag) {
+		if emptyFlag != "" || f.Name == "json" {
+			return
+		}
+		if f.Value.String() == "" {
+			emptyFlag = f.Name
+		}
+	})
+	if emptyFlag != "" {
+		return opts, false, "flag --" + emptyFlag + " requires a non-empty value"
+	}
+	return opts, false, ""
+}
+
+func validStatsCLIValue(s string) bool {
+	if s == "" {
+		return true
+	}
+	if len(s) > 256 || !utf8.ValidString(s) {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func validateStatsOptions(opts statsOptions) error {
+	if local.Endpoint(opts.endpoint) != nil {
+		return errors.New("invalid loopback endpoint")
+	}
+	if err := validateStatsScopeOptions(opts); err != nil {
+		return err
+	}
+	if err := validateStatsAgentFilters(opts); err != nil {
+		return err
+	}
+	return validateStatsPeriodOptions(opts.from, opts.to)
+}
+
+func validateStatsScopeOptions(opts statsOptions) error {
+	switch opts.command {
+	case "project":
+		if !validCanonicalID(opts.projectID) {
+			return errors.New("valid --project UUID required")
+		}
+	case "request":
+		if !validCanonicalID(opts.requestID) {
+			return errors.New("valid --request UUID required")
+		}
+	case "task":
+		if !validCanonicalID(opts.cardID) {
+			return errors.New("valid --card UUID required")
+		}
+		if opts.requestID != "" && !validCanonicalID(opts.requestID) {
+			return errors.New("valid --request UUID required")
+		}
+	case "agents":
+		for _, pair := range []struct{ id, flagName string }{
+			{opts.projectID, "--project"},
+			{opts.requestID, "--request"},
+			{opts.cardID, "--card"},
+		} {
+			if pair.id != "" && !validCanonicalID(pair.id) {
+				return errors.New("valid " + pair.flagName + " UUID required")
+			}
+		}
+	}
+	return nil
+}
+
+func validateStatsAgentFilters(opts statsOptions) error {
+	if opts.command != "agents" {
+		return nil
+	}
+	switch opts.role {
+	case "", domain.Coordinator, "developer":
+	default:
+		return errors.New("invalid --role (expected coordinator or developer)")
+	}
+	switch opts.adapter {
+	case "", "codex", "agy", "pi", "unknown":
+	default:
+		return errors.New("invalid --adapter (expected codex, agy, pi or unknown)")
+	}
+	if !validStatsCLIValue(opts.profile) {
+		return errors.New("invalid --profile filter")
+	}
+	if !validStatsCLIValue(opts.model) {
+		return errors.New("invalid --model filter")
+	}
+	return nil
+}
+
+func validateStatsPeriodOptions(fromRaw, toRaw string) error {
+	var hasFrom, hasTo bool
+	var fromTS, toTS time.Time
+	if fromRaw != "" {
+		t, err := time.Parse(time.RFC3339Nano, fromRaw)
+		if err != nil {
+			return errors.New("invalid --from RFC3339 timestamp")
+		}
+		fromTS = t.UTC()
+		hasFrom = true
+	}
+	if toRaw != "" {
+		t, err := time.Parse(time.RFC3339Nano, toRaw)
+		if err != nil {
+			return errors.New("invalid --to RFC3339 timestamp")
+		}
+		toTS = t.UTC()
+		hasTo = true
+	}
+	if hasFrom && hasTo && !toTS.After(fromTS) {
+		return errors.New("--to must be strictly after --from")
+	}
+	return nil
+}
+
+func buildStatsPath(opts statsOptions) string {
+	q := url.Values{}
+	if opts.from != "" {
+		q.Set("from", opts.from)
+	}
+	if opts.to != "" {
+		q.Set("to", opts.to)
+	}
+	var path string
+	switch opts.command {
+	case "project":
+		path = "/v1/stats/projects/" + opts.projectID
+	case "request":
+		path = "/v1/stats/requests/" + opts.requestID
+	case "task":
+		path = "/v1/stats/tasks/" + opts.cardID
+		if opts.requestID != "" {
+			q.Set("request_id", opts.requestID)
+		}
+	case "agents":
+		path = "/v1/stats/agents"
+		for key, val := range map[string]string{
+			"project_id":  opts.projectID,
+			"request_id":  opts.requestID,
+			"card_id":     opts.cardID,
+			"role":        opts.role,
+			"adapter":     opts.adapter,
+			"profile_key": opts.profile,
+			"model":       opts.model,
+		} {
+			if val != "" {
+				q.Set(key, val)
+			}
+		}
+	}
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	return path
+}
+
+func fetchStats(opts statsOptions, token string) ([]byte, int, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; path and query parameters are strictly validated.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, opts.endpoint+buildStatsPath(opts), nil)
+	if err != nil {
+		return nil, 1, "local API unavailable"
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	transport := &http.Transport{Proxy: nil}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; proxies and redirects are disabled.
+	response, err := client.Do(req)
+	if err != nil {
+		return nil, 1, "local API unavailable"
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return nil, 1, fmt.Sprintf("API rejected operation (HTTP %d)", response.StatusCode)
+	}
+	const limit = 32 * 1024 * 1024
+	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil || len(body) > limit || !validStatsReport(opts.command, body) {
+		return nil, 1, "invalid API response"
+	}
+	return body, 0, ""
+}
+
+func decodeStrictStats[T any](body []byte) (T, bool) {
+	var target T
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&target); err != nil || dec.Decode(new(any)) != io.EOF {
+		return target, false
+	}
+	return target, true
+}
+
+func validStatsReport(command string, body []byte) bool {
+	switch command {
+	case "project":
+		r, ok := decodeStrictStats[store.ProjectMetricsReport](body)
+		return ok && validCanonicalID(r.ProjectID) && r.Window.AsOf != ""
+	case "request":
+		r, ok := decodeStrictStats[store.RequestMetricsReport](body)
+		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && r.Window.AsOf != ""
+	case "task":
+		r, ok := decodeStrictStats[store.CardMetricsReport](body)
+		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validCanonicalID(r.CardID) && r.Window.AsOf != ""
+	case "agents":
+		r, ok := decodeStrictStats[store.AgentMetricsReport](body)
+		return ok && r.Window.AsOf != "" && r.Groups != nil
+	default:
+		return false
+	}
+}

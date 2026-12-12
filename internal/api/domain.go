@@ -35,6 +35,7 @@ func New(ctx context.Context, s *store.Store) http.Handler {
 	mountOwnerQuestions(mux, s)
 	mountTaskResults(mux, s)
 	mountRequests(mux, s)
+	mountStats(mux, s)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)

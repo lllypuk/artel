@@ -13,7 +13,7 @@ All projections execute inside a single `ReadOnly` SQLite transaction and evalua
 | `Store.CardMetrics` | `CardMetricsQuery` | `CardMetricsReport` | `artelctl stats task` |
 | `Store.AgentMetrics` | `AgentMetricsQuery` | `AgentMetricsReport` | `artelctl stats agents` |
 
-`AgentMetricsQuery` supports optional UUID filters (`ProjectID`, `RequestID`, `CardID`), `Role` (`coordinator` | `developer`), `Adapter` (`codex` | `agy` | `pi` | `unknown`), and `Model` (exact configured model string or `unknown`). Invalid UUIDs or invalid filter tokens return `domain.Error{Code: "invalid_request"}`; missing or mismatched project/request/card IDs return `domain.Error{Code: "not_found"}`.
+`AgentMetricsQuery` supports optional UUID filters (`ProjectID`, `RequestID`, `CardID`), `Role` (`coordinator` | `developer`), `Adapter` (`codex` | `agy` | `pi` | `unknown`), `ProfileKey` (exact opaque `profile_key` string or `unknown`), and `Model` (exact configured model string or `unknown`). Invalid UUIDs or invalid filter tokens return `domain.Error{Code: "invalid_request"}`; missing or mismatched project/request/card IDs return `domain.Error{Code: "not_found"}`. Filters apply to matching turns before aggregation so `totals`, `groups`, and coverage always match the filtered slice.
 
 ## Observation Time (`as_of`) and Half-Open Periods (`[from, to)`)
 
@@ -131,3 +131,123 @@ Attributed strictly once per turn by `claimed_at` in the window:
   - `request_channel.released_block` (set on owner unblock recovery; backfilled from v10 `acp_turns.unblocked_at` during migration)
 - Pre-v11 legacy rows retain `NULL` for missing `started_at`/`created_at`; projections never synthesize missing timestamps and instead surface explicit unknown coverage counts.
 - **Live-only assignment history**: `acp_assignments` stores current assignment state only, so historical queued-for-slot snapshots at arbitrary past timestamps are not available.
+
+## Owner HTTP API and Authentication
+
+All four read-only metrics endpoints are mounted strictly under the owner-only `/v1/` prefix and validated against [`api/openapi.yaml`](../api/openapi.yaml):
+
+| Method & Path | Query Parameters | Report Schema |
+| --- | --- | --- |
+| `GET /v1/stats/projects/{project}` | `from`, `to` | `ProjectMetricsReport` |
+| `GET /v1/stats/requests/{request}` | `from`, `to` | `RequestMetricsReport` |
+| `GET /v1/stats/tasks/{card}` | `request_id`, `from`, `to` | `CardMetricsReport` |
+| `GET /v1/stats/agents` | `project_id`, `request_id`, `card_id`, `role`, `adapter`, `profile_key`, `model`, `from`, `to` | `AgentMetricsReport` |
+
+- **Owner authentication only**: `api.Protect` enforces `Authorization: Bearer <owner-token>`. Missing/wrong credentials, scoped ACP request assignment credentials (with or without `X-Artel-Participant`), observer credentials, and delivery credentials all receive HTTP `401`.
+- **Window parameters (`from`, `to`) and `as_of`**: `from` and `to` accept optional RFC3339 timestamps with optional fractional seconds and timezone offsets (`Z` or `±HH:MM`, URL-encoded when `+` is used). `to` must be strictly after `from` when both are supplied. Client `as_of` query parameters are rejected (`400`); `window.as_of` is always the server-observed UTC snapshot timestamp because `acp_assignments` stores current scheduling state only.
+- **Strict query validation**: unknown, empty, duplicate, or semicolon-delimited query parameters and invalid UUIDs/tokens return HTTP `400`. Missing projects, requests, cards, or mismatched `request_id`/`project_id`/`card_id` scopes return HTTP `404`.
+
+## `artelctl stats` CLI Reference and Examples
+
+```sh
+artelctl stats project --project PROJECT_UUID [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+artelctl stats request --request REQUEST_UUID [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+artelctl stats task    --card CARD_UUID [--request REQUEST_UUID] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+artelctl stats agents  [--project UUID] [--request UUID] [--card UUID] [--role coordinator|developer] [--adapter codex|agy|pi|unknown] [--profile KEY|unknown] [--model MODEL|unknown] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+```
+
+- **`--card` mapping**: `artelctl stats task` (and `stats agents --card`) selects an **autonomous work request card** by its card UUID, matching `artelctl requests card --card`. It does not read manual queue tasks.
+- **`--profile` (`profile_key`)**: filters `stats agents` by the exact opaque `profile_key` returned inside an `AgentGroupKey` (`groups[].key.profile_key`) or `unknown` for turns with NULL `profile_key`, with no profile lookup required.
+- **Owner credential & JSON default**: JSON output is the default (`--json` is accepted). `artelctl stats` reads only the private owner token (`--token-file` or the default XDG owner token path), ignores `ARTEL_REQUEST_CREDENTIAL_FILE`, and rejects `--agent-file`. Exit codes: `0` success, `1` credential/transport/HTTP/response error, `2` flag or validation error.
+
+### Isolated Shell Examples
+
+Using the isolated daemon variables from [Developing Artel](development.md#isolated-cli-example) (`$ARTELCTL`, `$ARTEL_ENDPOINT`, `$ARTEL_TOKEN`) and UUIDs from `artelctl requests`:
+
+```sh
+# 1. Live project monitoring + current backlog/effort/usage
+"$ARTELCTL" stats project --project "$PROJECT" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 2. Historical half-open period [from, to) for a project (live section still reflects server as_of)
+"$ARTELCTL" stats project --project "$PROJECT" \
+  --from 2026-12-12T09:00:00Z --to 2026-12-12T10:00:00.500Z \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 3. Single request (including per-card summaries, waits, autonomy, and usage)
+"$ARTELCTL" stats request --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 4. Single autonomous work request card (developer effort only; coordinator turns stay at request scope)
+"$ARTELCTL" stats task --card "$CARD" --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 5. Grouped agent slice filtered before aggregation by role, adapter, exact profile_key, and model
+"$ARTELCTL" stats agents --project "$PROJECT" --role coordinator --adapter codex \
+  --profile "$PROFILE_KEY" --model gpt-6.2-astra \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+```
+
+### Compact JSON Semantics Examples
+
+Live monitoring with active work, an eligible queued slot, an unanswered owner decision, and a blocked turn (`live`):
+
+```json
+{
+  "window": {"as_of": "2026-12-12T10:05:00Z", "from": null, "to": null},
+  "live": {
+    "counts": {
+      "running_assignments": 1,
+      "queued_assignments": 1,
+      "blocked_assignments": 1,
+      "blocked_requests": 1,
+      "waiting_for_owner_decisions": 1,
+      "waiting_for_owner_requests": 1,
+      "dependency_waiting_cards": 1,
+      "open_requests": {"total": 4, "todo": 1, "in_progress": 3, "unknown_state": 0},
+      "open_cards": {"total": 2, "by_stage": {"planned": 1, "development": 1, "review": 0, "testing": 0, "pull_request": 0, "release": 0}, "unknown_created_at_cards": 0, "unknown_existence_cards": 0}
+    },
+    "running": [{"project_id": "...", "request_id": "...", "card_id": "...", "participant": "...", "role": "developer", "request_state": "in_progress", "card_stage": "development", "turn_phase": "running", "claim_id": "...", "adapter": "agy", "adapter_version": "1.5.28", "profile_key": "...", "configured_model": "gemini-pro-orchestrator-neon", "configured_level_id": null, "configured_level_value": null, "claimed_at": "2026-12-12T10:04:50Z", "prompt_started_at": "2026-12-12T10:04:51Z", "elapsed_ms": 10000, "setup_elapsed_ms": 1000, "prompt_elapsed_ms": 9000}],
+    "queued": [{"project_id": "...", "request_id": "...", "card_id": null, "participant": "coordinator", "role": "coordinator", "request_state": "todo", "card_stage": null, "queue_reason": "ready_for_slot", "queued_since": "2026-12-12T10:04:55Z", "elapsed_ms": 5000}],
+    "waiting_for_owner": [{"project_id": "...", "request_id": "...", "decision_id": "...", "author": "coordinator", "created_at": "2026-12-12T10:04:30Z", "elapsed_ms": 30000, "blocker_kind": "owner_decision"}],
+    "blocked": [{"project_id": "...", "request_id": "...", "card_id": null, "participant": "coordinator", "role": "coordinator", "request_state": "todo", "card_stage": null, "blocked_since": "2026-12-12T10:03:00Z", "elapsed_ms": 120000, "blocker": {"kind": "timeout", "outcome": "timeout", "failure_kind": "timeout", "stop_reason": null, "turn_phase": "running", "adapter": "codex", "profile_key": "...", "configured_model": "gpt-6.2-astra"}}],
+    "dependency_waiting": [{"project_id": "...", "request_id": "...", "card_id": "...", "stage": "planned", "unfinished_dependencies": ["..."], "created_at": "2026-12-12T10:04:00Z", "elapsed_ms": 60000, "blocker_kind": "unfinished_dependencies"}]
+  }
+}
+```
+
+Nullable usage counters, explicit zero vs missing data, overflow signaling, and per-currency cost (`usage`):
+
+```json
+{
+  "acp_turns": 7,
+  "model_calls": {"total": 5, "overflow": false, "reported_turns": 4, "missing_turns": 3, "total_turns": 7},
+  "input_tokens": {"total": 750, "overflow": false, "reported_turns": 7, "missing_turns": 0, "total_turns": 7},
+  "output_tokens": {"total": 185, "overflow": false, "reported_turns": 7, "missing_turns": 0, "total_turns": 7},
+  "cached_read_tokens": {"total": 0, "overflow": false, "reported_turns": 1, "missing_turns": 6, "total_turns": 7},
+  "cached_write_tokens": {"total": null, "overflow": false, "reported_turns": 0, "missing_turns": 7, "total_turns": 7},
+  "thought_tokens": {"total": 20, "overflow": false, "reported_turns": 1, "missing_turns": 6, "total_turns": 7},
+  "total_tokens": {"total": null, "overflow": true, "reported_turns": 2, "missing_turns": 5, "total_turns": 7},
+  "cost": {
+    "by_currency": [
+      {"currency": "EUR", "total": 0.05, "overflow": false, "reported_turns": 1},
+      {"currency": "USD", "total": 0.50, "overflow": false, "reported_turns": 4}
+    ],
+    "reported_turns": 5,
+    "missing_turns": 2,
+    "total_turns": 7
+  }
+}
+```
+
+Key JSON invariants:
+- `cached_read_tokens.total == 0` with `reported_turns == 1` indicates an adapter explicitly reported `0`, whereas `cached_write_tokens.total == null` with `reported_turns == 0` means no adapter reported that field.
+- `total_tokens.total == null` with `overflow == true` signals the reported sum exceeded signed 64-bit integer range (or `+Inf`/`NaN` for `CurrencyCost`) while retaining exact coverage counts.
+- In historical windows where `to <= created_at`, `RequestFlow.state` and `CardFlow.state` return `"not_created"` with `lead_time_ms: null` and `open_elapsed_ms: null`.
+
+## Isolated Verification Scenario
+
+Run the isolated end-to-end owner CLI scenario to verify live work (`running`, `queued`, `waiting_for_owner`), completed work with review returns and partial usage/cost deltas, 100% missing usage (`null`, never zero), `stats agents` `--profile` filtering, historical `[from, to)` windows, and strict owner auth:
+
+```sh
+make test-stats-e2e
+# Or after `make build`:
+python3 -B tests/e2e/stats_acceptance.py
+```

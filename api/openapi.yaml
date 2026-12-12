@@ -866,6 +866,77 @@ paths:
             text/event-stream:
               schema: {type: string}
         default: {$ref: '#/components/responses/Error'}
+  /v1/stats/projects/{project}:
+    parameters: [{$ref: '#/components/parameters/StatsProjectID'}]
+    get:
+      operationId: getProjectStats
+      description: Read live monitoring and optional period-bounded historical metrics for one project.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/StatsFrom'}
+        - {$ref: '#/components/parameters/StatsTo'}
+      responses:
+        '200':
+          description: Project business metrics report evaluated at server-observed as_of
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectMetricsReport'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/stats/requests/{request}:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: getRequestStats
+      description: Read live monitoring and optional period-bounded historical metrics for one autonomous request.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/StatsFrom'}
+        - {$ref: '#/components/parameters/StatsTo'}
+      responses:
+        '200':
+          description: Request business metrics report evaluated at server-observed as_of
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestMetricsReport'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/stats/tasks/{card}:
+    parameters: [{$ref: '#/components/parameters/WorkCardID'}]
+    get:
+      operationId: getTaskStats
+      description: Read live monitoring and optional period-bounded historical metrics for one autonomous work card.
+      security: [{owner: []}]
+      parameters:
+        - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}, description: Optional owning request UUID cross-check.}
+        - {$ref: '#/components/parameters/StatsFrom'}
+        - {$ref: '#/components/parameters/StatsTo'}
+      responses:
+        '200':
+          description: Card business metrics report evaluated at server-observed as_of
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CardMetricsReport'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/stats/agents:
+    get:
+      operationId: getAgentStats
+      description: Read grouped ACP agent effort, reliability, and reported usage metrics across optional filters and reporting window.
+      security: [{owner: []}]
+      parameters:
+        - {name: project_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: card_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: role, in: query, schema: {type: string, enum: [coordinator, developer]}}
+        - {name: adapter, in: query, schema: {type: string, enum: [codex, agy, pi, unknown]}}
+        - {name: profile_key, in: query, schema: {type: string, minLength: 1, maxLength: 256}, description: Exact opaque profile_key from a group or "unknown" for turns without a profile key.}
+        - {name: model, in: query, schema: {type: string, minLength: 1, maxLength: 256}, description: Exact configured model string or "unknown" for turns without a configured model.}
+        - {$ref: '#/components/parameters/StatsFrom'}
+        - {$ref: '#/components/parameters/StatsTo'}
+      responses:
+        '200':
+          description: Grouped agent metrics report evaluated at server-observed as_of
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AgentMetricsReport'}
+        default: {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
     RequestBearer:
@@ -900,6 +971,9 @@ components:
     IdempotencyKey: {name: Idempotency-Key, in: header, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     Instance: {name: instance_id, in: query, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     After: {name: after, in: query, required: true, schema: {type: integer, minimum: 0}}
+    StatsProjectID: {name: project, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    StatsFrom: {name: from, in: query, schema: {type: string, format: date-time}, description: Optional inclusive RFC3339/RFC3339Nano period start.}
+    StatsTo: {name: to, in: query, schema: {type: string, format: date-time}, description: Optional exclusive RFC3339/RFC3339Nano period end (must be strictly after from when both are set).}
   responses:
     BadRequest:
       description: Invalid request, Host, Origin, JSON or field validation
@@ -1479,3 +1553,537 @@ components:
         projects: {type: array, items: {$ref: '#/components/schemas/Project'}}
         tasks: {type: array, items: {$ref: '#/components/schemas/Task'}}
         queues: {type: array, items: {$ref: '#/components/schemas/Queue'}}
+    NullableString: {type: string, nullable: true}
+    NullableDateTime: {type: string, format: date-time, nullable: true}
+    NullableUUID: {type: string, format: uuid, nullable: true}
+    NullableInt64: {type: integer, format: int64, minimum: 0, nullable: true}
+    NullableNumber: {type: number, minimum: 0, nullable: true}
+    NullableBool: {type: boolean, nullable: true}
+    MetricsWindow:
+      type: object
+      additionalProperties: false
+      required: [as_of, from, to]
+      properties:
+        as_of: {type: string, format: date-time}
+        from: {$ref: '#/components/schemas/NullableDateTime'}
+        to: {$ref: '#/components/schemas/NullableDateTime'}
+    LiveBlocker:
+      type: object
+      additionalProperties: false
+      required: [kind, outcome, failure_kind, stop_reason, turn_phase, adapter, profile_key, configured_model]
+      properties:
+        kind: {type: string, enum: [daemon_restart, timeout, setup_failure, stalled, turn_interrupted, assignment_blocked]}
+        outcome: {$ref: '#/components/schemas/NullableString'}
+        failure_kind: {$ref: '#/components/schemas/NullableString'}
+        stop_reason: {$ref: '#/components/schemas/NullableString'}
+        turn_phase: {$ref: '#/components/schemas/NullableString'}
+        adapter: {$ref: '#/components/schemas/NullableString'}
+        profile_key: {$ref: '#/components/schemas/NullableString'}
+        configured_model: {$ref: '#/components/schemas/NullableString'}
+    LiveRunningItem:
+      type: object
+      additionalProperties: false
+      required: [project_id, request_id, card_id, participant, role, request_state, card_stage, turn_phase, claim_id, adapter, adapter_version, profile_key, configured_model, configured_level_id, configured_level_value, claimed_at, prompt_started_at, elapsed_ms, setup_elapsed_ms, prompt_elapsed_ms]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/NullableUUID'}
+        participant: {type: string}
+        role: {type: string, enum: [coordinator, developer]}
+        request_state: {type: string, enum: [todo, in_progress, done]}
+        card_stage: {$ref: '#/components/schemas/NullableString'}
+        turn_phase: {type: string, enum: [setup, running]}
+        claim_id: {type: string}
+        adapter: {$ref: '#/components/schemas/NullableString'}
+        adapter_version: {$ref: '#/components/schemas/NullableString'}
+        profile_key: {$ref: '#/components/schemas/NullableString'}
+        configured_model: {$ref: '#/components/schemas/NullableString'}
+        configured_level_id: {$ref: '#/components/schemas/NullableString'}
+        configured_level_value: {$ref: '#/components/schemas/NullableString'}
+        claimed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        prompt_started_at: {$ref: '#/components/schemas/NullableDateTime'}
+        elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
+        setup_elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
+        prompt_elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
+    LiveQueuedItem:
+      type: object
+      additionalProperties: false
+      required: [project_id, request_id, card_id, participant, role, request_state, card_stage, queue_reason, queued_since, elapsed_ms]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/NullableUUID'}
+        participant: {type: string}
+        role: {type: string, enum: [coordinator, developer]}
+        request_state: {type: string, enum: [todo, in_progress, done]}
+        card_stage: {$ref: '#/components/schemas/NullableString'}
+        queue_reason: {type: string, enum: [directed_message, ready_for_slot]}
+        queued_since: {$ref: '#/components/schemas/NullableDateTime'}
+        elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
+    LiveOwnerWaitItem:
+      type: object
+      additionalProperties: false
+      required: [project_id, request_id, decision_id, author, created_at, elapsed_ms, blocker_kind]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        decision_id: {$ref: '#/components/schemas/UUID'}
+        author: {type: string}
+        created_at: {type: string, format: date-time}
+        elapsed_ms: {type: integer, format: int64, minimum: 0}
+        blocker_kind: {type: string, enum: [owner_decision]}
+    LiveBlockedItem:
+      type: object
+      additionalProperties: false
+      required: [project_id, request_id, card_id, participant, role, request_state, card_stage, blocked_since, elapsed_ms, blocker]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/NullableUUID'}
+        participant: {type: string}
+        role: {type: string, enum: [coordinator, developer]}
+        request_state: {type: string, enum: [todo, in_progress, done]}
+        card_stage: {$ref: '#/components/schemas/NullableString'}
+        blocked_since: {$ref: '#/components/schemas/NullableDateTime'}
+        elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
+        blocker: {$ref: '#/components/schemas/LiveBlocker'}
+    LiveDependencyWaitItem:
+      type: object
+      additionalProperties: false
+      required: [project_id, request_id, card_id, stage, unfinished_dependencies, created_at, elapsed_ms, blocker_kind]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        stage: {type: string, enum: [planned, development, review, testing, pull_request, release]}
+        unfinished_dependencies: {type: array, items: {$ref: '#/components/schemas/UUID'}}
+        created_at: {$ref: '#/components/schemas/NullableDateTime'}
+        elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
+        blocker_kind: {type: string, enum: [unfinished_dependencies]}
+    RequestBacklog:
+      type: object
+      additionalProperties: false
+      required: [total, todo, in_progress, unknown_state]
+      properties:
+        total: {type: integer, minimum: 0}
+        todo: {type: integer, minimum: 0}
+        in_progress: {type: integer, minimum: 0}
+        unknown_state: {type: integer, minimum: 0}
+    CardStageCounts:
+      type: object
+      additionalProperties: false
+      required: [planned, development, review, testing, pull_request, release]
+      properties:
+        planned: {type: integer, minimum: 0}
+        development: {type: integer, minimum: 0}
+        review: {type: integer, minimum: 0}
+        testing: {type: integer, minimum: 0}
+        pull_request: {type: integer, minimum: 0}
+        release: {type: integer, minimum: 0}
+    CardBacklog:
+      type: object
+      additionalProperties: false
+      required: [total, by_stage, unknown_created_at_cards, unknown_existence_cards]
+      properties:
+        total: {type: integer, minimum: 0}
+        by_stage: {$ref: '#/components/schemas/CardStageCounts'}
+        unknown_created_at_cards: {type: integer, minimum: 0}
+        unknown_existence_cards: {type: integer, minimum: 0}
+    LiveCounts:
+      type: object
+      additionalProperties: false
+      required: [running_assignments, queued_assignments, blocked_assignments, blocked_requests, waiting_for_owner_decisions, waiting_for_owner_requests, dependency_waiting_cards, open_requests, open_cards]
+      properties:
+        running_assignments: {type: integer, minimum: 0}
+        queued_assignments: {type: integer, minimum: 0}
+        blocked_assignments: {type: integer, minimum: 0}
+        blocked_requests: {type: integer, minimum: 0}
+        waiting_for_owner_decisions: {type: integer, minimum: 0}
+        waiting_for_owner_requests: {type: integer, minimum: 0}
+        dependency_waiting_cards: {type: integer, minimum: 0}
+        open_requests: {$ref: '#/components/schemas/RequestBacklog'}
+        open_cards: {$ref: '#/components/schemas/CardBacklog'}
+    LiveMetrics:
+      type: object
+      additionalProperties: false
+      required: [counts, running, queued, waiting_for_owner, blocked, dependency_waiting]
+      properties:
+        counts: {$ref: '#/components/schemas/LiveCounts'}
+        running: {type: array, items: {$ref: '#/components/schemas/LiveRunningItem'}}
+        queued: {type: array, items: {$ref: '#/components/schemas/LiveQueuedItem'}}
+        waiting_for_owner: {type: array, items: {$ref: '#/components/schemas/LiveOwnerWaitItem'}}
+        blocked: {type: array, items: {$ref: '#/components/schemas/LiveBlockedItem'}}
+        dependency_waiting: {type: array, items: {$ref: '#/components/schemas/LiveDependencyWaitItem'}}
+    DurationSummary:
+      type: object
+      additionalProperties: false
+      required: [total_count, known_count, unknown_count, total_ms, avg_ms, min_ms, max_ms]
+      properties:
+        total_count: {type: integer, minimum: 0}
+        known_count: {type: integer, minimum: 0}
+        unknown_count: {type: integer, minimum: 0}
+        total_ms: {$ref: '#/components/schemas/NullableInt64'}
+        avg_ms: {$ref: '#/components/schemas/NullableNumber'}
+        min_ms: {$ref: '#/components/schemas/NullableInt64'}
+        max_ms: {$ref: '#/components/schemas/NullableInt64'}
+    StageTimeMetric:
+      type: object
+      additionalProperties: false
+      required: [total_ms, known_cards, unknown_cards]
+      properties:
+        total_ms: {$ref: '#/components/schemas/NullableInt64'}
+        known_cards: {type: integer, minimum: 0}
+        unknown_cards: {type: integer, minimum: 0}
+    CardStageTimeMap:
+      type: object
+      additionalProperties: false
+      required: [planned, development, review, testing, pull_request, release]
+      properties:
+        planned: {$ref: '#/components/schemas/StageTimeMetric'}
+        development: {$ref: '#/components/schemas/StageTimeMetric'}
+        review: {$ref: '#/components/schemas/StageTimeMetric'}
+        testing: {$ref: '#/components/schemas/StageTimeMetric'}
+        pull_request: {$ref: '#/components/schemas/StageTimeMetric'}
+        release: {$ref: '#/components/schemas/StageTimeMetric'}
+    ProjectFlow:
+      type: object
+      additionalProperties: false
+      required: [requests_incoming, requests_completed, requests_backlog, cards_incoming, cards_incoming_unknown_created, cards_completed, cards_completed_unknown_time, cards_backlog, completed_request_lead_time, open_request_elapsed, completed_request_queue_time, request_queue_time_in_period, completed_card_lead_time, open_card_elapsed, card_queue_time_in_period, card_dependency_wait_in_period, card_stage_time]
+      properties:
+        requests_incoming: {type: integer, minimum: 0}
+        requests_completed: {type: integer, minimum: 0}
+        requests_backlog: {$ref: '#/components/schemas/RequestBacklog'}
+        cards_incoming: {type: integer, minimum: 0}
+        cards_incoming_unknown_created: {type: integer, minimum: 0}
+        cards_completed: {type: integer, minimum: 0}
+        cards_completed_unknown_time: {type: integer, minimum: 0}
+        cards_backlog: {$ref: '#/components/schemas/CardBacklog'}
+        completed_request_lead_time: {$ref: '#/components/schemas/DurationSummary'}
+        open_request_elapsed: {$ref: '#/components/schemas/DurationSummary'}
+        completed_request_queue_time: {$ref: '#/components/schemas/DurationSummary'}
+        request_queue_time_in_period: {$ref: '#/components/schemas/DurationSummary'}
+        completed_card_lead_time: {$ref: '#/components/schemas/DurationSummary'}
+        open_card_elapsed: {$ref: '#/components/schemas/DurationSummary'}
+        card_queue_time_in_period: {$ref: '#/components/schemas/DurationSummary'}
+        card_dependency_wait_in_period: {$ref: '#/components/schemas/DurationSummary'}
+        card_stage_time: {$ref: '#/components/schemas/CardStageTimeMap'}
+    RequestFlow:
+      type: object
+      additionalProperties: false
+      required: [state, created_at, started_at, completed_at, lead_time_ms, open_elapsed_ms, queue_time_total_ms, queue_time_in_period_ms, cards_incoming, cards_incoming_unknown_created, cards_completed, cards_completed_unknown_time, cards_backlog, completed_card_lead_time, open_card_elapsed, card_queue_time_in_period, card_dependency_wait_in_period, card_stage_time]
+      properties:
+        state: {type: string, enum: [not_created, todo, in_progress, done, unknown]}
+        created_at: {type: string, format: date-time}
+        started_at: {$ref: '#/components/schemas/NullableDateTime'}
+        completed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        lead_time_ms: {$ref: '#/components/schemas/NullableInt64'}
+        open_elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
+        queue_time_total_ms: {$ref: '#/components/schemas/NullableInt64'}
+        queue_time_in_period_ms: {$ref: '#/components/schemas/NullableInt64'}
+        cards_incoming: {type: integer, minimum: 0}
+        cards_incoming_unknown_created: {type: integer, minimum: 0}
+        cards_completed: {type: integer, minimum: 0}
+        cards_completed_unknown_time: {type: integer, minimum: 0}
+        cards_backlog: {$ref: '#/components/schemas/CardBacklog'}
+        completed_card_lead_time: {$ref: '#/components/schemas/DurationSummary'}
+        open_card_elapsed: {$ref: '#/components/schemas/DurationSummary'}
+        card_queue_time_in_period: {$ref: '#/components/schemas/DurationSummary'}
+        card_dependency_wait_in_period: {$ref: '#/components/schemas/DurationSummary'}
+        card_stage_time: {$ref: '#/components/schemas/CardStageTimeMap'}
+    CardFlow:
+      type: object
+      additionalProperties: false
+      required: [state, depends_on, created_at, completed_at, lead_time_ms, open_elapsed_ms, stage_time, queue_time_in_period, dependency_wait_in_period]
+      properties:
+        state: {type: string, enum: [not_created, planned, development, review, testing, pull_request, release, done, unknown]}
+        depends_on: {type: array, items: {$ref: '#/components/schemas/UUID'}}
+        created_at: {$ref: '#/components/schemas/NullableDateTime'}
+        completed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        lead_time_ms: {$ref: '#/components/schemas/NullableInt64'}
+        open_elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
+        stage_time: {$ref: '#/components/schemas/CardStageTimeMap'}
+        queue_time_in_period: {$ref: '#/components/schemas/StageTimeMetric'}
+        dependency_wait_in_period: {$ref: '#/components/schemas/StageTimeMetric'}
+    EffortMetric:
+      type: object
+      additionalProperties: false
+      required: [claimed_turns, overlapping_turns, open_turns, known_duration_turns, unknown_duration_turns, total_ms, setup_known_turns, setup_unknown_turns, setup_ms, prompt_known_turns, prompt_unknown_turns, prompt_ms, wall_clock_active_ms]
+      properties:
+        claimed_turns: {type: integer, minimum: 0}
+        overlapping_turns: {type: integer, minimum: 0}
+        open_turns: {type: integer, minimum: 0}
+        known_duration_turns: {type: integer, minimum: 0}
+        unknown_duration_turns: {type: integer, minimum: 0}
+        total_ms: {$ref: '#/components/schemas/NullableInt64'}
+        setup_known_turns: {type: integer, minimum: 0}
+        setup_unknown_turns: {type: integer, minimum: 0}
+        setup_ms: {$ref: '#/components/schemas/NullableInt64'}
+        prompt_known_turns: {type: integer, minimum: 0}
+        prompt_unknown_turns: {type: integer, minimum: 0}
+        prompt_ms: {$ref: '#/components/schemas/NullableInt64'}
+        wall_clock_active_ms: {$ref: '#/components/schemas/NullableInt64'}
+    RoleEffortSummary:
+      type: object
+      additionalProperties: false
+      required: [total, coordinator, developer]
+      properties:
+        total: {$ref: '#/components/schemas/EffortMetric'}
+        coordinator: {$ref: '#/components/schemas/EffortMetric'}
+        developer: {$ref: '#/components/schemas/EffortMetric'}
+    WaitMetric:
+      type: object
+      additionalProperties: false
+      required: [owner_decision_wait_ms, blocked_ms, combined_human_wait_ms, overlap_ms, unknown_block_intervals]
+      properties:
+        owner_decision_wait_ms: {type: integer, format: int64, minimum: 0}
+        blocked_ms: {type: integer, format: int64, minimum: 0}
+        combined_human_wait_ms: {type: integer, format: int64, minimum: 0}
+        overlap_ms: {type: integer, format: int64, minimum: 0}
+        unknown_block_intervals: {type: integer, minimum: 0}
+    ProjectWaits:
+      type: object
+      additionalProperties: false
+      required: [per_request_totals, wall_clock]
+      properties:
+        per_request_totals: {$ref: '#/components/schemas/WaitMetric'}
+        wall_clock: {$ref: '#/components/schemas/WaitMetric'}
+    QualityMetrics:
+      type: object
+      additionalProperties: false
+      required: [review_submissions, review_returns, rework_returns, completed_cards, reviewed_completed_cards, unreviewed_completed_cards, first_pass_accepted_cards, first_pass_acceptance_rate, completed_review_iterations, avg_iterations_per_reviewed_card]
+      properties:
+        review_submissions: {type: integer, minimum: 0}
+        review_returns: {type: integer, minimum: 0}
+        rework_returns: {type: integer, minimum: 0}
+        completed_cards: {type: integer, minimum: 0}
+        reviewed_completed_cards: {type: integer, minimum: 0}
+        unreviewed_completed_cards: {type: integer, minimum: 0}
+        first_pass_accepted_cards: {type: integer, minimum: 0}
+        first_pass_acceptance_rate: {$ref: '#/components/schemas/NullableNumber'}
+        completed_review_iterations: {type: integer, minimum: 0}
+        avg_iterations_per_reviewed_card: {$ref: '#/components/schemas/NullableNumber'}
+    CardQualityMetrics:
+      type: object
+      additionalProperties: false
+      required: [review_submissions, review_returns, rework_returns, lifetime_review_submissions, lifetime_rework_returns, first_pass_accepted]
+      properties:
+        review_submissions: {type: integer, minimum: 0}
+        review_returns: {type: integer, minimum: 0}
+        rework_returns: {type: integer, minimum: 0}
+        lifetime_review_submissions: {type: integer, minimum: 0}
+        lifetime_rework_returns: {type: integer, minimum: 0}
+        first_pass_accepted: {$ref: '#/components/schemas/NullableBool'}
+    AutonomyMetrics:
+      type: object
+      additionalProperties: false
+      required: [owner_decisions_asked, owner_decisions_answered, owner_decisions_open_at_end, owner_messages, confirmed_operational_recoveries, other_owner_contact_messages, completed_requests, completed_without_recorded_owner_help, completed_without_recorded_owner_help_share, completed_decision_free, completed_decision_free_share, completed_confirmed_recovery_free, completed_confirmed_recovery_free_share]
+      properties:
+        owner_decisions_asked: {type: integer, minimum: 0}
+        owner_decisions_answered: {type: integer, minimum: 0}
+        owner_decisions_open_at_end: {type: integer, minimum: 0}
+        owner_messages: {type: integer, minimum: 0}
+        confirmed_operational_recoveries: {type: integer, minimum: 0}
+        other_owner_contact_messages: {type: integer, minimum: 0}
+        completed_requests: {type: integer, minimum: 0}
+        completed_without_recorded_owner_help: {type: integer, minimum: 0}
+        completed_without_recorded_owner_help_share: {$ref: '#/components/schemas/NullableNumber'}
+        completed_decision_free: {type: integer, minimum: 0}
+        completed_decision_free_share: {$ref: '#/components/schemas/NullableNumber'}
+        completed_confirmed_recovery_free: {type: integer, minimum: 0}
+        completed_confirmed_recovery_free_share: {$ref: '#/components/schemas/NullableNumber'}
+    RequestAutonomyMetrics:
+      type: object
+      additionalProperties: false
+      required: [owner_decisions_asked, owner_decisions_answered, owner_decisions_open_at_end, owner_messages, confirmed_operational_recoveries, other_owner_contact_messages, completed_without_recorded_owner_help, decision_free, confirmed_recovery_free]
+      properties:
+        owner_decisions_asked: {type: integer, minimum: 0}
+        owner_decisions_answered: {type: integer, minimum: 0}
+        owner_decisions_open_at_end: {type: integer, minimum: 0}
+        owner_messages: {type: integer, minimum: 0}
+        confirmed_operational_recoveries: {type: integer, minimum: 0}
+        other_owner_contact_messages: {type: integer, minimum: 0}
+        completed_without_recorded_owner_help: {$ref: '#/components/schemas/NullableBool'}
+        decision_free: {$ref: '#/components/schemas/NullableBool'}
+        confirmed_recovery_free: {$ref: '#/components/schemas/NullableBool'}
+    CardAutonomyMetrics:
+      type: object
+      additionalProperties: false
+      required: [owner_messages_to_card, confirmed_operational_recoveries_to_card, other_owner_contact_to_card, request_owner_decisions_asked_context, request_owner_decisions_answered_context]
+      properties:
+        owner_messages_to_card: {type: integer, minimum: 0}
+        confirmed_operational_recoveries_to_card: {type: integer, minimum: 0}
+        other_owner_contact_to_card: {type: integer, minimum: 0}
+        request_owner_decisions_asked_context: {type: integer, minimum: 0}
+        request_owner_decisions_answered_context: {type: integer, minimum: 0}
+    ReliabilityMetrics:
+      type: object
+      additionalProperties: false
+      required: [total_turns, open_turns, completed_turns, stalled_turns, failed_starts, timeouts, interruptions, daemon_restart_interruptions, released_turns, blocked_turns, by_failure_kind, automatic_setup_requeues, confirmed_owner_unblocks, follow_up_turns_after_failure, follow_up_after_auto_requeue, follow_up_after_owner_unblock]
+      properties:
+        total_turns: {type: integer, minimum: 0}
+        open_turns: {type: integer, minimum: 0}
+        completed_turns: {type: integer, minimum: 0}
+        stalled_turns: {type: integer, minimum: 0}
+        failed_starts: {type: integer, minimum: 0}
+        timeouts: {type: integer, minimum: 0}
+        interruptions: {type: integer, minimum: 0}
+        daemon_restart_interruptions: {type: integer, minimum: 0}
+        released_turns: {type: integer, minimum: 0}
+        blocked_turns: {type: integer, minimum: 0}
+        by_failure_kind: {type: object, additionalProperties: {type: integer, minimum: 0}}
+        automatic_setup_requeues: {type: integer, minimum: 0}
+        confirmed_owner_unblocks: {type: integer, minimum: 0}
+        follow_up_turns_after_failure: {type: integer, minimum: 0}
+        follow_up_after_auto_requeue: {type: integer, minimum: 0}
+        follow_up_after_owner_unblock: {type: integer, minimum: 0}
+    UsageCounter:
+      type: object
+      additionalProperties: false
+      required: [total, overflow, reported_turns, missing_turns, total_turns]
+      properties:
+        total: {$ref: '#/components/schemas/NullableInt64'}
+        overflow: {type: boolean}
+        reported_turns: {type: integer, minimum: 0}
+        missing_turns: {type: integer, minimum: 0}
+        total_turns: {type: integer, minimum: 0}
+    CurrencyCost:
+      type: object
+      additionalProperties: false
+      required: [currency, total, overflow, reported_turns]
+      properties:
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        total: {$ref: '#/components/schemas/NullableNumber'}
+        overflow: {type: boolean}
+        reported_turns: {type: integer, minimum: 0}
+    UsageCostSummary:
+      type: object
+      additionalProperties: false
+      required: [by_currency, reported_turns, missing_turns, total_turns]
+      properties:
+        by_currency: {type: array, items: {$ref: '#/components/schemas/CurrencyCost'}}
+        reported_turns: {type: integer, minimum: 0}
+        missing_turns: {type: integer, minimum: 0}
+        total_turns: {type: integer, minimum: 0}
+    UsageMetrics:
+      type: object
+      additionalProperties: false
+      required: [acp_turns, model_calls, input_tokens, output_tokens, cached_read_tokens, cached_write_tokens, thought_tokens, total_tokens, cost]
+      properties:
+        acp_turns: {type: integer, minimum: 0}
+        model_calls: {$ref: '#/components/schemas/UsageCounter'}
+        input_tokens: {$ref: '#/components/schemas/UsageCounter'}
+        output_tokens: {$ref: '#/components/schemas/UsageCounter'}
+        cached_read_tokens: {$ref: '#/components/schemas/UsageCounter'}
+        cached_write_tokens: {$ref: '#/components/schemas/UsageCounter'}
+        thought_tokens: {$ref: '#/components/schemas/UsageCounter'}
+        total_tokens: {$ref: '#/components/schemas/UsageCounter'}
+        cost: {$ref: '#/components/schemas/UsageCostSummary'}
+    AgentGroupKey:
+      type: object
+      additionalProperties: false
+      required: [role, adapter, profile_key, configured_model, configured_level_id, configured_level_value]
+      properties:
+        role: {type: string, enum: [coordinator, developer]}
+        adapter: {$ref: '#/components/schemas/NullableString'}
+        profile_key: {$ref: '#/components/schemas/NullableString'}
+        configured_model: {$ref: '#/components/schemas/NullableString'}
+        configured_level_id: {$ref: '#/components/schemas/NullableString'}
+        configured_level_value: {$ref: '#/components/schemas/NullableString'}
+    AgentGroupStats:
+      type: object
+      additionalProperties: false
+      required: [key, effort, reliability, usage]
+      properties:
+        key: {$ref: '#/components/schemas/AgentGroupKey'}
+        effort: {$ref: '#/components/schemas/EffortMetric'}
+        reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}
+        usage: {$ref: '#/components/schemas/UsageMetrics'}
+    AgentTotals:
+      type: object
+      additionalProperties: false
+      required: [effort, reliability, usage]
+      properties:
+        effort: {$ref: '#/components/schemas/EffortMetric'}
+        reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}
+        usage: {$ref: '#/components/schemas/UsageMetrics'}
+    RequestCardSummary:
+      type: object
+      additionalProperties: false
+      required: [card_id, state, depends_on, created_at, completed_at, lead_time_ms, open_elapsed_ms, stage_time, queue_time_in_period, dependency_wait_in_period, quality, developer_effort, usage]
+      properties:
+        card_id: {$ref: '#/components/schemas/UUID'}
+        state: {type: string, enum: [not_created, planned, development, review, testing, pull_request, release, done, unknown]}
+        depends_on: {type: array, items: {$ref: '#/components/schemas/UUID'}}
+        created_at: {$ref: '#/components/schemas/NullableDateTime'}
+        completed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        lead_time_ms: {$ref: '#/components/schemas/NullableInt64'}
+        open_elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
+        stage_time: {$ref: '#/components/schemas/CardStageTimeMap'}
+        queue_time_in_period: {$ref: '#/components/schemas/StageTimeMetric'}
+        dependency_wait_in_period: {$ref: '#/components/schemas/StageTimeMetric'}
+        quality: {$ref: '#/components/schemas/CardQualityMetrics'}
+        developer_effort: {$ref: '#/components/schemas/EffortMetric'}
+        usage: {$ref: '#/components/schemas/UsageMetrics'}
+    ProjectMetricsReport:
+      type: object
+      additionalProperties: false
+      required: [project_id, archived, window, live, flow, effort, waits, quality, autonomy, reliability, usage, agents]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        archived: {type: boolean}
+        window: {$ref: '#/components/schemas/MetricsWindow'}
+        live: {$ref: '#/components/schemas/LiveMetrics'}
+        flow: {$ref: '#/components/schemas/ProjectFlow'}
+        effort: {$ref: '#/components/schemas/RoleEffortSummary'}
+        waits: {$ref: '#/components/schemas/ProjectWaits'}
+        quality: {$ref: '#/components/schemas/QualityMetrics'}
+        autonomy: {$ref: '#/components/schemas/AutonomyMetrics'}
+        reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}
+        usage: {$ref: '#/components/schemas/UsageMetrics'}
+        agents: {type: array, items: {$ref: '#/components/schemas/AgentGroupStats'}}
+    RequestMetricsReport:
+      type: object
+      additionalProperties: false
+      required: [project_id, request_id, window, live, flow, effort, waits, quality, autonomy, reliability, usage, cards, agents]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        window: {$ref: '#/components/schemas/MetricsWindow'}
+        live: {$ref: '#/components/schemas/LiveMetrics'}
+        flow: {$ref: '#/components/schemas/RequestFlow'}
+        effort: {$ref: '#/components/schemas/RoleEffortSummary'}
+        waits: {$ref: '#/components/schemas/WaitMetric'}
+        quality: {$ref: '#/components/schemas/QualityMetrics'}
+        autonomy: {$ref: '#/components/schemas/RequestAutonomyMetrics'}
+        reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}
+        usage: {$ref: '#/components/schemas/UsageMetrics'}
+        cards: {type: array, items: {$ref: '#/components/schemas/RequestCardSummary'}}
+        agents: {type: array, items: {$ref: '#/components/schemas/AgentGroupStats'}}
+    CardMetricsReport:
+      type: object
+      additionalProperties: false
+      required: [project_id, request_id, card_id, window, live, flow, developer_effort, developer_blocked_ms, developer_unknown_block_intervals, request_waits_context, quality, autonomy, reliability, usage, agents]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        window: {$ref: '#/components/schemas/MetricsWindow'}
+        live: {$ref: '#/components/schemas/LiveMetrics'}
+        flow: {$ref: '#/components/schemas/CardFlow'}
+        developer_effort: {$ref: '#/components/schemas/EffortMetric'}
+        developer_blocked_ms: {type: integer, format: int64, minimum: 0}
+        developer_unknown_block_intervals: {type: integer, minimum: 0}
+        request_waits_context: {$ref: '#/components/schemas/WaitMetric'}
+        quality: {$ref: '#/components/schemas/CardQualityMetrics'}
+        autonomy: {$ref: '#/components/schemas/CardAutonomyMetrics'}
+        reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}
+        usage: {$ref: '#/components/schemas/UsageMetrics'}
+        agents: {type: array, items: {$ref: '#/components/schemas/AgentGroupStats'}}
+    AgentMetricsReport:
+      type: object
+      additionalProperties: false
+      required: [window, totals, groups]
+      properties:
+        window: {$ref: '#/components/schemas/MetricsWindow'}
+        totals: {$ref: '#/components/schemas/AgentTotals'}
+        groups: {type: array, items: {$ref: '#/components/schemas/AgentGroupStats'}}
