@@ -130,6 +130,24 @@ func TestUsageParsersDistinguishZeroFromUnknownAndRejectMalformed(t *testing.T) 
 	assertOptInt64(t, "modelCalls", u.ModelCalls, 0, false)
 }
 
+func TestParseUsageUpdateCostRequiresExactSessionID(t *testing.T) {
+	if c := parseUsageUpdateCost(json.RawMessage(`{"sessionId":"s1","update":{"sessionUpdate":"usage_update","cost":{"amount":0.25,"currency":"USD"}}}`), "s1"); c == nil || c.Amount != 0.25 || c.Currency != "USD" {
+		t.Fatalf("expected valid matching cost, got %+v", c)
+	}
+	for _, tc := range []struct {
+		name, expected, raw string
+	}{
+		{"missing sessionId", "s1", `{"update":{"sessionUpdate":"usage_update","cost":{"amount":0.25,"currency":"USD"}}}`},
+		{"empty sessionId", "s1", `{"sessionId":"","update":{"sessionUpdate":"usage_update","cost":{"amount":0.25,"currency":"USD"}}}`},
+		{"mismatched sessionId", "s1", `{"sessionId":"s2","update":{"sessionUpdate":"usage_update","cost":{"amount":0.25,"currency":"USD"}}}`},
+		{"empty expected session", "", `{"sessionId":"s1","update":{"sessionUpdate":"usage_update","cost":{"amount":0.25,"currency":"USD"}}}`},
+	} {
+		if c := parseUsageUpdateCost(json.RawMessage(tc.raw), tc.expected); c != nil {
+			t.Fatalf("%s: expected nil cost, got %+v", tc.name, c)
+		}
+	}
+}
+
 func TestRunContextOnlyAndPartialUsage(t *testing.T) {
 	t.Run("context-only usage_update yields unknown token usage", func(t *testing.T) {
 		turn := fixtureTurn(t, "usage-context-only", "developer")

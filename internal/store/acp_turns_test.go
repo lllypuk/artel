@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -48,8 +49,15 @@ func assertTurnCost(t *testing.T, label string, got *ACPTurnCost, amount float64
 		}
 		return
 	}
-	if got == nil || got.Amount != amount || got.Currency != currency {
-		t.Fatalf("%s: want %.4f %s, got %+v", label, amount, currency, got)
+	if got == nil || got.Currency != currency || math.IsNaN(got.Amount) || math.IsInf(got.Amount, 0) {
+		t.Fatalf("%s: want finite %g %s, got %+v", label, amount, currency, got)
+	}
+	tol := max(1e-30, math.Abs(amount)*1e-9)
+	if amount == 0 {
+		tol = 0
+	}
+	if math.Abs(got.Amount-amount) > tol {
+		t.Fatalf("%s: want %g %s, got %+v", label, amount, currency, got)
 	}
 }
 
@@ -439,4 +447,59 @@ func TestACPTurnsSetupFailurePreservesAdapter(t *testing.T) {
 	assertTurnStr(t, "Adapter", turn.Adapter, "codex", true)
 	assertTurnStr(t, "AdapterVersion", turn.AdapterVersion, "2.13.0", true)
 	assertTurnInt(t, "Usage.InputTokens", turn.Usage.InputTokens, 0, false)
+}
+
+func assertOpaqueSessionDigest(t *testing.T, b workBoard, requestID, rawSession string) {
+	t.Helper()
+	var sessionKey, assignmentSession string
+	if err := b.db.QueryRowContext(t.Context(), `SELECT session_key FROM acp_session_usage WHERE request_id=? AND participant='coordinator'`, requestID).Scan(&sessionKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.db.QueryRowContext(t.Context(), `SELECT session FROM acp_assignments WHERE request_id=? AND participant='coordinator'`, requestID).Scan(&assignmentSession); err != nil {
+		t.Fatal(err)
+	}
+	if sessionKey != sessionDigest(rawSession) || strings.Contains(sessionKey, "secret") || strings.Contains(sessionKey, "/") {
+		t.Fatalf("unexpected non-opaque session_key %q", sessionKey)
+	}
+	if assignmentSession != rawSession {
+		t.Fatalf("operational resume session altered: got %q, want %q", assignmentSession, rawSession)
+	}
+}
+
+func TestACPTurnsOpaqueSessionDigestAndExtremeFiniteCost(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	rawSession := "/private/home/user/session-secret-path"
+
+	// Turn with no cost still hashes the session identifier in acp_session_usage.
+	tNoCost := runUsageTurn(b, r, rawSession, "", false, ACPTurnFinish{StopReason: strPtr("end_turn"), PromptFinished: true})
+	assertTurnCost(t, "no-cost", tNoCost.Usage.Cost, 0, "", false)
+	assertOpaqueSessionDigest(t, b, r, rawSession)
+
+	// Tiny positive cost and resumed delta must not be quantized to zero.
+	tTiny1 := runUsageTurn(b, r, rawSession, "", false, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 1e-15, Currency: "USD"},
+	})
+	assertTurnCost(t, "tiny1", tTiny1.Usage.Cost, 1e-15, "USD", true)
+
+	tTiny2 := runUsageTurn(b, r, rawSession, "", true, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 3e-15, Currency: "USD"},
+	})
+	assertTurnCost(t, "tiny2", tTiny2.Usage.Cost, 2e-15, "USD", true)
+	assertOpaqueSessionDigest(t, b, r, rawSession)
+
+	// Large finite cost must remain finite without overflow from fixed scaling.
+	tLarge1 := runUsageTurn(b, r, rawSession, "", false, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 1e300, Currency: "USD"},
+	})
+	assertTurnCost(t, "large1", tLarge1.Usage.Cost, 1e300, "USD", true)
+
+	tLarge2 := runUsageTurn(b, r, rawSession, "", true, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 1.5e300, Currency: "USD"},
+	})
+	assertTurnCost(t, "large2", tLarge2.Usage.Cost, 5e299, "USD", true)
 }

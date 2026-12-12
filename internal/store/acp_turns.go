@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"math"
 	"time"
@@ -130,10 +132,18 @@ func nullableBoolPtr(p *bool) any {
 }
 
 func nullableCost(c *ACPTurnCost) (amount, currency any) {
-	if c == nil || c.Currency == "" {
+	if c == nil || c.Currency == "" || math.IsNaN(c.Amount) || math.IsInf(c.Amount, 0) || c.Amount < 0 {
 		return nil, nil
 	}
 	return c.Amount, c.Currency
+}
+
+func sessionDigest(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(sessionID))
+	return hex.EncodeToString(sum[:])
 }
 
 func validFailureKind(kind string) string {
@@ -251,34 +261,50 @@ func upsertSessionUsage(ctx context.Context, tx *sql.Tx, requestID, participant,
 	if !clean {
 		amt, curr = nil, nil
 	}
+	key := sessionDigest(sessionID)
 	_, err := tx.ExecContext(ctx, `INSERT INTO acp_session_usage(
- request_id,participant,session_id,cumulative_cost_amount,cumulative_cost_currency,clean
+ request_id,participant,session_key,cumulative_cost_amount,cumulative_cost_currency,clean
 ) VALUES(?,?,?,?,?,?)
 ON CONFLICT(request_id,participant) DO UPDATE SET
- session_id=excluded.session_id,
+ session_key=excluded.session_key,
  cumulative_cost_amount=excluded.cumulative_cost_amount,
  cumulative_cost_currency=excluded.cumulative_cost_currency,
- clean=excluded.clean`, requestID, participant, sessionID, amt, curr, cleanInt)
+ clean=excluded.clean`, requestID, participant, key, amt, curr, cleanInt)
 	return err
 }
 
 func loadSessionUsageBaseline(ctx context.Context, tx *sql.Tx, requestID, participant, sessionID string) (*ACPTurnCost, error) {
-	var prevSession string
+	wantKey := sessionDigest(sessionID)
+	if wantKey == "" {
+		return nil, nil
+	}
+	var prevKey string
 	var amt sql.NullFloat64
 	var curr sql.NullString
 	var clean int
-	err := tx.QueryRowContext(ctx, `SELECT session_id,cumulative_cost_amount,cumulative_cost_currency,clean
- FROM acp_session_usage WHERE request_id=? AND participant=?`, requestID, participant).Scan(&prevSession, &amt, &curr, &clean)
+	err := tx.QueryRowContext(ctx, `SELECT session_key,cumulative_cost_amount,cumulative_cost_currency,clean
+ FROM acp_session_usage WHERE request_id=? AND participant=?`, requestID, participant).Scan(&prevKey, &amt, &curr, &clean)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if clean != 1 || prevSession != sessionID || !amt.Valid || !curr.Valid {
+	if clean != 1 || prevKey == "" || prevKey != wantKey || !amt.Valid || !curr.Valid {
 		return nil, nil
 	}
 	return &ACPTurnCost{Amount: amt.Float64, Currency: curr.String}, nil
+}
+
+func costDelta(baseline, current *ACPTurnCost) *ACPTurnCost {
+	if baseline == nil || current == nil || baseline.Currency != current.Currency || current.Amount < baseline.Amount {
+		return nil
+	}
+	delta := current.Amount - baseline.Amount
+	if math.IsNaN(delta) || math.IsInf(delta, 0) || delta < 0 {
+		return nil
+	}
+	return &ACPTurnCost{Amount: delta, Currency: current.Currency}
 }
 
 func resolveACPTurnCost(ctx context.Context, tx *sql.Tx, a *ACPAssignment, sessionID string, storedReused sql.NullInt64, obs ACPTurnFinish) (*ACPTurnCost, error) {
@@ -314,11 +340,7 @@ func resolveACPTurnCost(ctx context.Context, tx *sql.Tx, a *ACPAssignment, sessi
 			return nil, err
 		}
 	}
-	var turnCost *ACPTurnCost
-	if baseline != nil && baseline.Currency == obs.SessionCost.Currency && obs.SessionCost.Amount >= baseline.Amount {
-		delta := math.Round((obs.SessionCost.Amount-baseline.Amount)*1e12) / 1e12
-		turnCost = &ACPTurnCost{Amount: delta, Currency: obs.SessionCost.Currency}
-	}
+	turnCost := costDelta(baseline, obs.SessionCost)
 	if err := upsertSessionUsage(ctx, tx, a.RequestID, a.Participant, sessionID, obs.SessionCost, true); err != nil {
 		return nil, err
 	}

@@ -222,6 +222,7 @@ for line in sys.stdin:
                 send_update({"sessionUpdate": "usage_update", "used": 900, "size": 8000, "cost": {"amount": 0.27, "currency": "USD"}})
                 result["usage"] = {"inputTokens": 80, "outputTokens": 20, "thoughtTokens": 5, "modelCalls": 2}
         elif mode == "usage-malformed":
+            send({"method": "session/update", "params": {"update": {"sessionUpdate": "usage_update", "cost": {"amount": 0.50, "currency": "USD"}}}})
             send_update({"sessionUpdate": "usage_update", "cost": {"amount": -5, "currency": "usd"}})
             send_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "private-dialogue-should-not-persist"}})
             result["usage"] = {"inputTokens": -1, "outputTokens": "NaN", "cachedReadTokens": 0, "totalTokens": 12.5, "modelCalls": None, "cost": {"amount": "bad", "currency": "US"}}

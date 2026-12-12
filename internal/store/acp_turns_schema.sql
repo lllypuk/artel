@@ -50,7 +50,7 @@ CREATE INDEX IF NOT EXISTS acp_turns_blocked_open ON acp_turns(request_id, parti
 CREATE TABLE IF NOT EXISTS acp_session_usage (
  request_id TEXT NOT NULL,
  participant TEXT NOT NULL,
- session_id TEXT NOT NULL,
+ session_key TEXT NOT NULL,
  cumulative_cost_amount REAL CHECK(cumulative_cost_amount IS NULL OR cumulative_cost_amount >= 0),
  cumulative_cost_currency TEXT CHECK(cumulative_cost_currency IS NULL OR length(cumulative_cost_currency) = 3),
  clean INTEGER NOT NULL DEFAULT 0 CHECK(clean IN (0,1)),

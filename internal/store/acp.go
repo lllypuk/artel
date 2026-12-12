@@ -50,7 +50,7 @@ PRAGMA user_version=9;`); err != nil {
 		"SELECT request_id,participant,wake,consumed,claim_wake,directed,phase,claim,handed_off,session,profile_key FROM acp_assignments LIMIT 0",
 		"SELECT request_id,project_id,workspace,last_turn,served FROM acp_request_queue LIMIT 0",
 		"SELECT claim_id,project_id,request_id,participant,role,card_id,status,phase,claimed_at,prompt_started_at,ended_at,reconciled_at,duration_ms,setup_ms,prompt_ms,outcome,failure_kind,stop_reason,handed_off,blocked,unblocked_at,session_reused,adapter,adapter_version,profile_key,configured_model,configured_level_id,configured_level_value,usage_model_calls,usage_input_tokens,usage_output_tokens,usage_cached_read_tokens,usage_cached_write_tokens,usage_thought_tokens,usage_total_tokens,usage_cost_amount,usage_cost_currency FROM acp_turns LIMIT 0",
-		"SELECT request_id,participant,session_id,cumulative_cost_amount,cumulative_cost_currency,clean FROM acp_session_usage LIMIT 0",
+		"SELECT request_id,participant,session_key,cumulative_cost_amount,cumulative_cost_currency,clean FROM acp_session_usage LIMIT 0",
 	}, "invalid ACP assignment schema")
 }
 

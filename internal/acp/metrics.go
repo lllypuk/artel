@@ -340,7 +340,7 @@ func parseUsageUpdateCost(params json.RawMessage, expectedSession string) *Cost 
 	if payload.Update.SessionUpdate != "usage_update" {
 		return nil
 	}
-	if expectedSession != "" && payload.SessionID != "" && payload.SessionID != expectedSession {
+	if expectedSession == "" || payload.SessionID == "" || payload.SessionID != expectedSession {
 		return nil
 	}
 	return parseCost(payload.Update.Cost)
