@@ -1540,6 +1540,381 @@ func TestMetricsBacklogAndCardFlowRespectAsOfAndExclusiveTo(t *testing.T) {
 	t.Run("legacy_rows", assertLegacyHistoricalAt65)
 }
 
+type wantCardCutoff struct {
+	state           string
+	completedAt     *string
+	leadTimeMS      *int64
+	openElapsedMS   *int64
+	lifetimeReviews int
+	lifetimeReworks int
+	firstPass       *bool
+}
+
+func assertOptStrPtr(t *testing.T, label string, got, want *string) {
+	t.Helper()
+	if want == nil {
+		if got != nil {
+			t.Fatalf("%s: want nil, got %q", label, *got)
+		}
+		return
+	}
+	if got == nil || *got != *want {
+		gotStr := "<nil>"
+		if got != nil {
+			gotStr = *got
+		}
+		t.Fatalf("%s: want %q, got %s", label, *want, gotStr)
+	}
+}
+
+func assertOptIntPtr(t *testing.T, label string, got, want *int64) {
+	t.Helper()
+	if want == nil {
+		assertIntPtr(t, label, got, 0, false)
+		return
+	}
+	assertIntPtr(t, label, got, *want, true)
+}
+
+func assertOptBoolPtr(t *testing.T, label string, got, want *bool) {
+	t.Helper()
+	if want == nil {
+		assertBoolPtr(t, label, got, false, false)
+		return
+	}
+	assertBoolPtr(t, label, got, *want, true)
+}
+
+func assertCardCutoffSnapshot(t *testing.T, label, state string, completedAt *string, leadMS, openMS *int64, q CardQualityMetrics, want wantCardCutoff) {
+	t.Helper()
+	if state != want.state {
+		t.Fatalf("%s state: want %q, got %q", label, want.state, state)
+	}
+	assertOptStrPtr(t, label+".CompletedAt", completedAt, want.completedAt)
+	assertOptIntPtr(t, label+".LeadTimeMS", leadMS, want.leadTimeMS)
+	assertOptIntPtr(t, label+".OpenElapsedMS", openMS, want.openElapsedMS)
+	if q.LifetimeReviewSubmissions != want.lifetimeReviews {
+		t.Fatalf("%s LifetimeReviewSubmissions: want %d, got %d", label, want.lifetimeReviews, q.LifetimeReviewSubmissions)
+	}
+	if q.LifetimeReworkReturns != want.lifetimeReworks {
+		t.Fatalf("%s LifetimeReworkReturns: want %d, got %d", label, want.lifetimeReworks, q.LifetimeReworkReturns)
+	}
+	assertOptBoolPtr(t, label+".FirstPassAccepted", q.FirstPassAccepted, want.firstPass)
+}
+
+func findRequestCardSummary(t *testing.T, reqRep RequestMetricsReport, cardID string) RequestCardSummary {
+	t.Helper()
+	for _, c := range reqRep.Cards {
+		if c.CardID == cardID {
+			return c
+		}
+	}
+	t.Fatalf("card %s missing from RequestMetricsReport.Cards", cardID)
+	return RequestCardSummary{}
+}
+
+func assertCardAndRequestCutoff(t *testing.T, s *Store, reqID, cardID, label string, period MetricsPeriod, want wantCardCutoff) (CardMetricsReport, RequestMetricsReport) {
+	t.Helper()
+	cRep, err := s.CardMetrics(t.Context(), CardMetricsQuery{CardID: cardID, RequestID: reqID, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCardCutoffSnapshot(t, label+".Task", cRep.Flow.State, cRep.Flow.CompletedAt, cRep.Flow.LeadTimeMS, cRep.Flow.OpenElapsedMS, cRep.Quality, want)
+
+	reqRep, err := s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID, Period: period})
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := findRequestCardSummary(t, reqRep, cardID)
+	assertCardCutoffSnapshot(t, label+".RequestCard", summary.State, summary.CompletedAt, summary.LeadTimeMS, summary.OpenElapsedMS, summary.Quality, want)
+	return cRep, reqRep
+}
+
+func assertReopenedStillOpenSubtest(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	b.act(r, "coordinator", "", "start", RequestInput{})
+
+	revA := strings.Repeat("a", 40)
+	revB := strings.Repeat("b", 40)
+
+	cOpenRev := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "open reviewed after reopen"})
+	moveCard(b, r, cOpenRev, cOpenRev, "development", 1, "", "")
+	moveCard(b, r, cOpenRev, cOpenRev, "review", 2, revA, "")
+	moveCard(b, r, "coordinator", cOpenRev, "done", 3, "", "pass")
+	moveCard(b, r, "coordinator", cOpenRev, "development", 4, "", "reopen")
+
+	cOpenDirect := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "open unreviewed after reopen"})
+	moveCard(b, r, "coordinator", cOpenDirect, "done", 1, revB, "direct")
+	moveCard(b, r, "coordinator", cOpenDirect, "development", 2, "", "reopen")
+
+	stampRequest(t, b.Store, r, 0, secPtr(0), nil)
+	stampCard(t, b.Store, cOpenRev, 0)
+	stampTransitions(t, b.Store, cOpenRev, 120, 300, 600, 1200)
+	stampCard(t, b.Store, cOpenDirect, 0)
+	stampTransitions(t, b.Store, cOpenDirect, 600, 1200)
+
+	for _, period := range []MetricsPeriod{
+		{From: tsPtr(0), To: tsPtr(600), AsOf: tsAt(1800)},
+		{From: tsPtr(0), To: tsPtr(600), AsOf: tsAt(600)},
+	} {
+		assertCardAndRequestCutoff(t, b.Store, r, cOpenRev, "openRev@excl600", period, wantCardCutoff{
+			state: "review", openElapsedMS: secPtr(600000), lifetimeReviews: 1,
+		})
+		assertCardAndRequestCutoff(t, b.Store, r, cOpenDirect, "openDirect@excl600", period, wantCardCutoff{
+			state: "planned", openElapsedMS: secPtr(600000),
+		})
+	}
+
+	assertCardAndRequestCutoff(t, b.Store, r, cOpenRev, "openRev@incl600", MetricsPeriod{AsOf: tsAt(600)}, wantCardCutoff{
+		state: "done", completedAt: strPtr(tsStr(600)), leadTimeMS: secPtr(600000), lifetimeReviews: 1, firstPass: boolPtr(true),
+	})
+
+	assertReopenedStillOpenMidDone(t, b, r, cOpenRev, cOpenDirect)
+
+	for _, period := range []MetricsPeriod{
+		{From: tsPtr(0), To: tsPtr(1200), AsOf: tsAt(1800)},
+		{From: tsPtr(0), To: tsPtr(1200), AsOf: tsAt(1200)},
+	} {
+		assertCardAndRequestCutoff(t, b.Store, r, cOpenRev, "openRev@excl1200", period, wantCardCutoff{
+			state: "done", completedAt: strPtr(tsStr(600)), leadTimeMS: secPtr(600000), lifetimeReviews: 1, firstPass: boolPtr(true),
+		})
+		assertCardAndRequestCutoff(t, b.Store, r, cOpenDirect, "openDirect@excl1200", period, wantCardCutoff{
+			state: "done", completedAt: strPtr(tsStr(600)), leadTimeMS: secPtr(600000),
+		})
+	}
+
+	assertCardAndRequestCutoff(t, b.Store, r, cOpenRev, "openRev@incl1200", MetricsPeriod{AsOf: tsAt(1200)}, wantCardCutoff{
+		state: "development", openElapsedMS: secPtr(1200000), lifetimeReviews: 1,
+	})
+	assertCardAndRequestCutoff(t, b.Store, r, cOpenRev, "openRev@1500", MetricsPeriod{From: tsPtr(0), To: tsPtr(1500), AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "development", openElapsedMS: secPtr(1500000), lifetimeReviews: 1,
+	})
+	assertCardAndRequestCutoff(t, b.Store, r, cOpenDirect, "openDirect@1500", MetricsPeriod{From: tsPtr(0), To: tsPtr(1500), AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "development", openElapsedMS: secPtr(1500000),
+	})
+	assertCardAndRequestCutoff(t, b.Store, r, cOpenRev, "openRev@live1800", MetricsPeriod{AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "development", openElapsedMS: secPtr(1800000), lifetimeReviews: 1,
+	})
+	assertCardAndRequestCutoff(t, b.Store, r, cOpenDirect, "openDirect@live1800", MetricsPeriod{AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "development", openElapsedMS: secPtr(1800000),
+	})
+}
+
+func assertZeroReopenedDoneAggregatesAndLiveDev(t *testing.T, label string, backlogTotal, cardsCompleted, leadCount int, q QualityMetrics, liveCards CardBacklog, wantLiveDev int) {
+	t.Helper()
+	if backlogTotal != 0 || cardsCompleted != 0 || leadCount != 0 {
+		t.Fatalf("%s expected zero backlog/completed/lead at done cutoff: backlog=%d completed=%d leadCount=%d", label, backlogTotal, cardsCompleted, leadCount)
+	}
+	if q.CompletedCards != 0 || q.FirstPassAcceptedCards != 0 {
+		t.Fatalf("%s expected zero aggregate quality completion: %+v", label, q)
+	}
+	if liveCards.Total != wantLiveDev || liveCards.ByStage["development"] != wantLiveDev {
+		t.Fatalf("%s expected live open cards %d development: %+v", label, wantLiveDev, liveCards)
+	}
+}
+
+func assertReopenedStillOpenMidDone(t *testing.T, b workBoard, r, cOpenRev, cOpenDirect string) {
+	t.Helper()
+	for _, period := range []MetricsPeriod{
+		{From: tsPtr(0), To: tsPtr(900), AsOf: tsAt(1800)},
+		{From: tsPtr(720), To: tsPtr(900), AsOf: tsAt(1800)},
+	} {
+		cRevRep, reqRep := assertCardAndRequestCutoff(t, b.Store, r, cOpenRev, "openRev@done900", period, wantCardCutoff{
+			state: "done", completedAt: strPtr(tsStr(600)), leadTimeMS: secPtr(600000), lifetimeReviews: 1, firstPass: boolPtr(true),
+		})
+		cDirRep, _ := assertCardAndRequestCutoff(t, b.Store, r, cOpenDirect, "openDirect@done900", period, wantCardCutoff{
+			state: "done", completedAt: strPtr(tsStr(600)), leadTimeMS: secPtr(600000),
+		})
+		assertZeroReopenedDoneAggregatesAndLiveDev(t, "request", reqRep.Flow.CardsBacklog.Total, reqRep.Flow.CardsCompleted, reqRep.Flow.CompletedCardLeadTime.TotalCount, reqRep.Quality, reqRep.Live.Counts.OpenCards, 2)
+		if cRevRep.Live.Counts.OpenCards.Total != 1 || cRevRep.Live.Counts.OpenCards.ByStage["development"] != 1 ||
+			cDirRep.Live.Counts.OpenCards.Total != 1 || cDirRep.Live.Counts.OpenCards.ByStage["development"] != 1 {
+			t.Fatalf("expected live card open counts at 1 development: rev=%+v dir=%+v", cRevRep.Live.Counts.OpenCards, cDirRep.Live.Counts.OpenCards)
+		}
+	}
+
+	projRep, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: b.project,
+		Period:    MetricsPeriod{From: tsPtr(0), To: tsPtr(900), AsOf: tsAt(1800)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertZeroReopenedDoneAggregatesAndLiveDev(t, "project", projRep.Flow.CardsBacklog.Total, projRep.Flow.CardsCompleted, projRep.Flow.CompletedCardLeadTime.TotalCount, projRep.Quality, projRep.Live.Counts.OpenCards, 2)
+}
+
+func assertRecompletedSubtest(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	b.act(r, "coordinator", "", "start", RequestInput{})
+
+	revA := strings.Repeat("a", 40)
+	revB := strings.Repeat("b", 40)
+
+	cRecomp := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "re-completed card"})
+	moveCard(b, r, cRecomp, cRecomp, "development", 1, "", "")
+	moveCard(b, r, cRecomp, cRecomp, "review", 2, revA, "")
+	moveCard(b, r, "coordinator", cRecomp, "done", 3, "", "pass1")
+	moveCard(b, r, "coordinator", cRecomp, "development", 4, "", "reopen")
+	moveCard(b, r, cRecomp, cRecomp, "review", 5, revB, "")
+	moveCard(b, r, "coordinator", cRecomp, "done", 6, "", "pass2")
+
+	stampRequest(t, b.Store, r, 0, secPtr(0), nil)
+	stampCard(t, b.Store, cRecomp, 0)
+	stampTransitions(t, b.Store, cRecomp, 120, 300, 600, 1200, 1500, 1800)
+
+	assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@excl600", MetricsPeriod{From: tsPtr(0), To: tsPtr(600), AsOf: tsAt(2400)}, wantCardCutoff{
+		state: "review", openElapsedMS: secPtr(600000), lifetimeReviews: 1,
+	})
+
+	_, req900 := assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@900", MetricsPeriod{From: tsPtr(0), To: tsPtr(900), AsOf: tsAt(2400)}, wantCardCutoff{
+		state: "done", completedAt: strPtr(tsStr(600)), leadTimeMS: secPtr(600000), lifetimeReviews: 1, firstPass: boolPtr(true),
+	})
+	if req900.Flow.CardsCompleted != 0 || req900.Quality.CompletedCards != 0 || req900.Live.Counts.OpenCards.Total != 0 {
+		t.Fatalf("unexpected aggregate/live at 900: flow=%+v quality=%+v live=%+v", req900.Flow, req900.Quality, req900.Live.Counts.OpenCards)
+	}
+
+	for _, period := range []MetricsPeriod{
+		{From: tsPtr(0), To: tsPtr(1200), AsOf: tsAt(2400)},
+		{From: tsPtr(0), To: tsPtr(1200), AsOf: tsAt(1200)},
+	} {
+		assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@excl1200", period, wantCardCutoff{
+			state: "done", completedAt: strPtr(tsStr(600)), leadTimeMS: secPtr(600000), lifetimeReviews: 1, firstPass: boolPtr(true),
+		})
+	}
+
+	_, req1500 := assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@1500", MetricsPeriod{From: tsPtr(0), To: tsPtr(1500), AsOf: tsAt(2400)}, wantCardCutoff{
+		state: "development", openElapsedMS: secPtr(1500000), lifetimeReviews: 1,
+	})
+	if req1500.Flow.CardsBacklog.Total != 1 || req1500.Flow.CardsBacklog.ByStage["development"] != 1 || req1500.Live.Counts.OpenCards.Total != 0 {
+		t.Fatalf("unexpected backlog/live at 1500: flow=%+v live=%+v", req1500.Flow.CardsBacklog, req1500.Live.Counts.OpenCards)
+	}
+
+	for _, period := range []MetricsPeriod{
+		{From: tsPtr(0), To: tsPtr(1800), AsOf: tsAt(2400)},
+		{From: tsPtr(0), To: tsPtr(1800), AsOf: tsAt(1800)},
+	} {
+		_, reqExcl1800 := assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@excl1800", period, wantCardCutoff{
+			state: "review", openElapsedMS: secPtr(1800000), lifetimeReviews: 2,
+		})
+		if reqExcl1800.Flow.CardsCompleted != 0 || reqExcl1800.Quality.CompletedCards != 0 {
+			t.Fatalf("expected 0 completed before exclusive 1800, got flow=%+v quality=%+v", reqExcl1800.Flow, reqExcl1800.Quality)
+		}
+	}
+
+	assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@incl1800", MetricsPeriod{AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "done", completedAt: strPtr(tsStr(1800)), leadTimeMS: secPtr(1800000), lifetimeReviews: 2, firstPass: boolPtr(false),
+	})
+
+	_, req2100 := assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@2100", MetricsPeriod{From: tsPtr(1200), To: tsPtr(2100), AsOf: tsAt(2400)}, wantCardCutoff{
+		state: "done", completedAt: strPtr(tsStr(1800)), leadTimeMS: secPtr(1800000), lifetimeReviews: 2, firstPass: boolPtr(false),
+	})
+	proj2100, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
+		ProjectID: b.project,
+		Period:    MetricsPeriod{From: tsPtr(1200), To: tsPtr(2100), AsOf: tsAt(2400)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req2100.Flow.CardsCompleted != 1 || proj2100.Flow.CardsCompleted != 1 ||
+		req2100.Quality.CompletedCards != 1 || req2100.Quality.ReviewedCompletedCards != 1 ||
+		req2100.Quality.FirstPassAcceptedCards != 0 || req2100.Quality.CompletedReviewIterations != 2 ||
+		proj2100.Quality.FirstPassAcceptedCards != 0 || proj2100.Quality.CompletedReviewIterations != 2 {
+		t.Fatalf("unexpected final-completion aggregates at [1200,2100): req=(%+v,%+v) proj=(%+v,%+v)", req2100.Flow, req2100.Quality, proj2100.Flow, proj2100.Quality)
+	}
+	assertIntPtr(t, "req2100.CompletedCardLeadTime.TotalMS", req2100.Flow.CompletedCardLeadTime.TotalMS, 1800000, true)
+	assertIntPtr(t, "proj2100.CompletedCardLeadTime.TotalMS", proj2100.Flow.CompletedCardLeadTime.TotalMS, 1800000, true)
+
+	assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@live2400", MetricsPeriod{AsOf: tsAt(2400)}, wantCardCutoff{
+		state: "done", completedAt: strPtr(tsStr(1800)), leadTimeMS: secPtr(1800000), lifetimeReviews: 2, firstPass: boolPtr(false),
+	})
+}
+
+func assertUnknownGapsAndConsecutiveDoneSubtest(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	stampRequest(t, b.Store, r, 0, secPtr(0), nil)
+	rev := strings.Repeat("c", 40)
+
+	cLegacy := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "legacy null created"})
+	moveCard(b, r, cLegacy, cLegacy, "development", 1, "", "")
+	moveCard(b, r, cLegacy, cLegacy, "review", 2, rev, "")
+	moveCard(b, r, "coordinator", cLegacy, "done", 3, "", "pass")
+	moveCard(b, r, "coordinator", cLegacy, "development", 4, "", "reopen")
+	stampTransitions(t, b.Store, cLegacy, 120, 300, 600, 1200)
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE request_cards SET created_at=NULL WHERE id=?`, cLegacy); err != nil {
+		t.Fatal(err)
+	}
+
+	cNoEntry := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "no entering done transition"})
+	moveCard(b, r, "coordinator", cNoEntry, "done", 1, rev, "done")
+	moveCard(b, r, "coordinator", cNoEntry, "development", 2, "", "reopen")
+	stampCard(t, b.Store, cNoEntry, 0)
+	stampTransitions(t, b.Store, cNoEntry, 600, 1200)
+	if _, err := b.db.ExecContext(t.Context(), `DELETE FROM request_transitions WHERE rowid=(SELECT MIN(rowid) FROM request_transitions WHERE card_id=?)`, cNoEntry); err != nil {
+		t.Fatal(err)
+	}
+
+	cNoTrans := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "done with no transitions"})
+	moveCard(b, r, "coordinator", cNoTrans, "done", 1, rev, "done")
+	stampCard(t, b.Store, cNoTrans, 0)
+	if _, err := b.db.ExecContext(t.Context(), `DELETE FROM request_transitions WHERE card_id=?`, cNoTrans); err != nil {
+		t.Fatal(err)
+	}
+
+	cConsec := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "consecutive done transitions"})
+	moveCard(b, r, cConsec, cConsec, "development", 1, "", "")
+	moveCard(b, r, cConsec, cConsec, "review", 2, rev, "")
+	moveCard(b, r, "coordinator", cConsec, "done", 3, "", "pass")
+	moveCard(b, r, "coordinator", cConsec, "review", 4, "", "step")
+	moveCard(b, r, "coordinator", cConsec, "development", 5, "", "reopen")
+	stampCard(t, b.Store, cConsec, 0)
+	stampTransitions(t, b.Store, cConsec, 120, 300, 600, 750, 1200)
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE request_transitions SET record=json_set(record,'$.to','done') WHERE card_id=? AND json_extract(record,'$.created_at')=?`, cConsec, tsStr(750)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE request_transitions SET record=json_set(record,'$.from','done') WHERE card_id=? AND json_extract(record,'$.created_at')=?`, cConsec, tsStr(1200)); err != nil {
+		t.Fatal(err)
+	}
+
+	assertCardAndRequestCutoff(t, b.Store, r, cLegacy, "legacy@120", MetricsPeriod{From: tsPtr(0), To: tsPtr(120), AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "unknown",
+	})
+	for _, period := range []MetricsPeriod{
+		{From: tsPtr(0), To: tsPtr(900), AsOf: tsAt(1800)},
+		{From: tsPtr(0), To: tsPtr(1200), AsOf: tsAt(1800)},
+	} {
+		assertCardAndRequestCutoff(t, b.Store, r, cLegacy, "legacy@done", period, wantCardCutoff{
+			state: "done", completedAt: strPtr(tsStr(600)), lifetimeReviews: 1, firstPass: boolPtr(true),
+		})
+	}
+	assertCardAndRequestCutoff(t, b.Store, r, cLegacy, "legacy@1500", MetricsPeriod{From: tsPtr(0), To: tsPtr(1500), AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "development", lifetimeReviews: 1,
+	})
+
+	assertCardAndRequestCutoff(t, b.Store, r, cNoEntry, "noEntry@900", MetricsPeriod{From: tsPtr(0), To: tsPtr(900), AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "done",
+	})
+	assertCardAndRequestCutoff(t, b.Store, r, cNoEntry, "noEntry@1500", MetricsPeriod{From: tsPtr(0), To: tsPtr(1500), AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "development", openElapsedMS: secPtr(1500000),
+	})
+
+	assertCardAndRequestCutoff(t, b.Store, r, cNoTrans, "noTrans@900", MetricsPeriod{From: tsPtr(0), To: tsPtr(900), AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "done",
+	})
+
+	assertCardAndRequestCutoff(t, b.Store, r, cConsec, "consec@900", MetricsPeriod{From: tsPtr(0), To: tsPtr(900), AsOf: tsAt(1800)}, wantCardCutoff{
+		state: "done", completedAt: strPtr(tsStr(600)), leadTimeMS: secPtr(600000), lifetimeReviews: 1, firstPass: boolPtr(true),
+	})
+}
+
+func TestMetricsReopenedCardHistoricalCompletionCutoff(t *testing.T) {
+	t.Run("StillOpenReviewedAndUnreviewed", assertReopenedStillOpenSubtest)
+	t.Run("ReCompletedReviewedCardAndBoundaries", assertRecompletedSubtest)
+	t.Run("UnknownLegacyGapsAndConsecutiveDone", assertUnknownGapsAndConsecutiveDoneSubtest)
+}
+
 func runMetricsBehindWriter[T any](t *testing.T, db *sql.DB, writeFn func(*sql.Tx) time.Time, readFn func() (T, error)) (time.Time, T) {
 	t.Helper()
 	wtx, err := db.BeginTx(t.Context(), nil)

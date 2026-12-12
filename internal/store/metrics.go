@@ -151,7 +151,7 @@ func (s *Store) CardMetrics(ctx context.Context, q CardMetricsQuery) (CardMetric
 	devEffort := buildEffortMetric(cardTurns, w)
 	devBlockedMS, devUnknownBlocks := buildParticipantBlockedMS(req.ID, card.ID, ds, w)
 	reqWaits, _ := buildRequestWaits(req, ds, w)
-	quality := buildCardQuality(card, timelines[card.ID], w)
+	quality := buildCardQuality(timelines[card.ID], w)
 	autonomy := buildCardAutonomy(req.ID, card.ID, ds, w)
 	reliability := buildReliability(cardTurns, w)
 	usage := buildUsage(cardTurns, w)
@@ -1770,7 +1770,7 @@ func buildCardFlow(card loadedCard, timelines map[string]cardTimeline, w resolve
 		createdStr = &s
 	}
 	var state string
-	s, exists, known := tl.stageAtBacklog(w)
+	s, exists, known, completedAt := tl.stateAtEnd(w)
 	switch {
 	case !known:
 		state = "unknown"
@@ -1780,14 +1780,16 @@ func buildCardFlow(card loadedCard, timelines map[string]cardTimeline, w resolve
 		state = s
 	}
 	var leadMS, openMS *int64
-	if tl.completedAt != nil && w.beforeEnd(*tl.completedAt) {
-		s := tl.completedAt.Format(time.RFC3339Nano)
-		completedStr = &s
-		if card.CreatedAt != nil {
-			ms := max(int64(0), tl.completedAt.Sub(*card.CreatedAt).Milliseconds())
-			leadMS = &ms
+	if state == "done" {
+		if completedAt != nil {
+			cs := completedAt.Format(time.RFC3339Nano)
+			completedStr = &cs
+			if card.CreatedAt != nil {
+				ms := max(int64(0), completedAt.Sub(*card.CreatedAt).Milliseconds())
+				leadMS = &ms
+			}
 		}
-	} else if state != "done" && state != "not_created" && card.CreatedAt != nil && w.beforeEnd(*card.CreatedAt) {
+	} else if known && exists && card.CreatedAt != nil {
 		ms := max(int64(0), w.endAt.Sub(*card.CreatedAt).Milliseconds())
 		openMS = &ms
 	}
@@ -1835,7 +1837,7 @@ func buildRequestCardSummaries(ds metricsDataset, timelines map[string]cardTimel
 			StageTime:              flow.StageTime,
 			QueueTimeInPeriod:      flow.QueueTimeInPeriod,
 			DependencyWaitInPeriod: flow.DependencyWaitInPeriod,
-			Quality:                buildCardQuality(c, timelines[c.ID], w),
+			Quality:                buildCardQuality(timelines[c.ID], w),
 			DeveloperEffort:        buildEffortMetric(turns, w),
 			Usage:                  buildUsage(turns, w),
 		})
@@ -2210,7 +2212,7 @@ func buildQuality(ds metricsDataset, timelines map[string]cardTimeline, w resolv
 	return q
 }
 
-func buildCardQuality(card loadedCard, tl cardTimeline, w resolvedWindow) CardQualityMetrics {
+func buildCardQuality(tl cardTimeline, w resolvedWindow) CardQualityMetrics {
 	var q CardQualityMetrics
 	var uptoEnd []loadedTransition
 	for _, tr := range tl.transitions {
@@ -2230,8 +2232,8 @@ func buildCardQuality(card loadedCard, tl cardTimeline, w resolvedWindow) CardQu
 		}
 	}
 	q.LifetimeReviewSubmissions, q.LifetimeReworkReturns = cardLifetimeReviewCounts(uptoEnd)
-	completedByEnd := card.State == "done" && tl.completedAt != nil && w.beforeEnd(*tl.completedAt)
-	if completedByEnd && q.LifetimeReviewSubmissions > 0 {
+	state, exists, known, completedAt := tl.stateAtEnd(w)
+	if known && exists && state == "done" && completedAt != nil && q.LifetimeReviewSubmissions > 0 {
 		fp := q.LifetimeReviewSubmissions == 1 && q.LifetimeReworkReturns == 0
 		q.FirstPassAccepted = &fp
 	}

@@ -367,40 +367,63 @@ func (tl cardTimeline) hasUnknownStageInWindow(stage string, w resolvedWindow) b
 	return w.from == nil || tl.unknownStartEnd.After(*w.from)
 }
 
-func (tl cardTimeline) stageAtBacklog(w resolvedWindow) (stage string, exists, known bool) {
+func (tl cardTimeline) stateAtEnd(w resolvedWindow) (stage string, exists, known bool, completedAt *time.Time) {
 	if tl.card.CreatedAt != nil {
 		if !w.beforeEnd(*tl.card.CreatedAt) {
-			return "", false, true
+			return "", false, true, nil
 		}
 		cur := tl.card.State
 		if len(tl.transitions) > 0 {
 			cur = tl.transitions[0].From
 		}
+		var doneStart *time.Time
 		for _, tr := range tl.transitions {
 			if !w.beforeEnd(tr.CreatedAt) {
 				break
 			}
+			doneStart = updateDoneStart(cur, doneStart, tr)
 			cur = tr.To
 		}
-		return cur, true, true
+		return cur, true, true, doneStart
 	}
 	var seenBefore bool
 	var cur string
+	var doneStart *time.Time
 	for _, tr := range tl.transitions {
 		if !w.beforeEnd(tr.CreatedAt) {
 			if seenBefore {
-				return cur, true, true
+				return cur, true, true, doneStart
 			}
-			return "", false, false
+			return "", false, false, nil
 		}
+		if !seenBefore {
+			cur = tr.From
+		}
+		doneStart = updateDoneStart(cur, doneStart, tr)
 		seenBefore = true
 		cur = tr.To
 	}
 	if seenBefore {
-		return cur, true, true
+		return cur, true, true, doneStart
 	}
 	if !w.strictEnd {
-		return tl.card.State, true, true
+		return tl.card.State, true, true, nil
 	}
-	return "", false, false
+	return "", false, false, nil
+}
+
+func updateDoneStart(prevStage string, doneStart *time.Time, tr loadedTransition) *time.Time {
+	if tr.To != "done" {
+		return nil
+	}
+	if prevStage == "done" {
+		return doneStart
+	}
+	t := tr.CreatedAt
+	return &t
+}
+
+func (tl cardTimeline) stageAtBacklog(w resolvedWindow) (stage string, exists, known bool) {
+	stage, exists, known, _ = tl.stateAtEnd(w)
+	return stage, exists, known
 }
