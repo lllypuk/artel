@@ -29,11 +29,17 @@ type ACPWorkers struct {
 	Workspaces  *RequestWorkspaces
 }
 
+// ReviewsRoot returns the private directory storing isolated revmux tasks
+// and artifacts alongside dataDir.
+func ReviewsRoot(dataDir string) string {
+	return filepath.Clean(dataDir) + ".reviews"
+}
+
 // WorkspaceForbiddenRoots keeps HTTP and ACP workspace checks on the same paths.
 func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Config) []string {
 	grants := GrantDirectory(paths.DataDir, instance)
-	roots := make([]string, 0, 3+2*len(config.Projects))
-	for _, p := range []string{paths.TokenFile, grants, config.Artelctl} {
+	roots := make([]string, 0, 4+5*len(config.Projects))
+	for _, p := range []string{paths.TokenFile, grants, config.Artelctl, ReviewsRoot(paths.DataDir)} {
 		if p != "" {
 			roots = append(roots, p)
 		}
@@ -44,6 +50,13 @@ func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Conf
 		}
 		if proj.Developer.Home != "" {
 			roots = append(roots, proj.Developer.Home)
+		}
+		if proj.Review != nil {
+			for _, p := range []string{proj.Review.Binary, proj.Review.AgyBin, proj.Review.ConfigDir, proj.Review.Home} {
+				if p != "" {
+					roots = append(roots, p)
+				}
+			}
 		}
 	}
 	return roots
@@ -71,10 +84,14 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 		if err = w.Database.RecoverACP(ctx); err != nil {
 			return err
 		}
+		if err = w.Database.ReconcileUnservicedReviews(ctx, ServicedReviewProjectsFromACP(w.Config)); err != nil {
+			return err
+		}
 	}
 	workspaces := w.Workspaces
 	if workspaces == nil {
 		workspaces = NewRequestWorkspaces(w.Database, w.Paths.DataDir, WorkspaceForbiddenRoots(w.Paths, instance, w.Config)...)
+		workspaces.SetReviewPolicies(ReviewPoliciesFromACP(w.Config))
 	}
 	workers, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -114,6 +131,16 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 		}
 	}
 	for ctx.Err() == nil {
+		rv, err := w.Database.ClaimReview(ctx, id, projectReviewMaxRounds(p))
+		if err != nil {
+			return err
+		}
+		if rv != nil {
+			if err = w.runReview(ctx, rv, p.Review, lock, workspaces); err != nil {
+				return err
+			}
+			continue
+		}
 		a, err := w.Database.ClaimACPWithProfile(ctx, id, profileResolver)
 		if err != nil {
 			return err
@@ -302,7 +329,7 @@ func assignmentPrompt(a *store.ACPAssignment, cli, endpoint, grant string) strin
 Use shell tools to run %s requests COMMAND --endpoint %s --agent-file %s [flags]. This private assignment file determines the request. Never read or print its contents. Start by reading show, cards, channel and decisions. Follow next_after with --after on paginated lists. Read COMMAND --help for exact options. Record all decisions, addressed questions, answers and results with these commands, not in ACP chat. A message uses --recipient ADDRESS --text TEXT. After a handoff or a question, end this turn and release the slot.
 `, a.Participant, a.RequestID, shellLiteral(cli), shellLiteral(endpoint), shellLiteral(grant))
 	if a.Participant == domain.Coordinator {
-		return common + `You are the coordinator. Start a todo request with start. For public behavior choices ask the owner with ask, options, scope and recommendation, then wait. Plan via add-card --title TITLE [--depends-on UUID] in your chosen priority order. The card ID is its developer address. Reply to their questions via message. Review the submitted local revision and run the original scenario. For a correction send the developer the review findings and ask them to move their card back to development. Use a coordinator move only for an evidence-based intervention and record --reason. For verified completion move to done with the reason, then close with the exact --revision, --verification and every --card-version ID@VERSION for integrated work.`
+		return common + `You are the coordinator. Also check review_required in show and read reviews (and review --review UUID for findings or stop reasons). Start a todo request with start. For public behavior choices ask the owner with ask, options, scope and recommendation, then wait. Plan via add-card --title TITLE [--depends-on UUID] in your chosen priority order. The card ID is its developer address. Reply to their questions via message. Only the responsible developer starts development and submits a full commit SHA to review. Review the submitted local revision. For a correction move the card from review, an intermediate stage, or done back to development with --reason (without --revision) to clear the current submission and wake the developer, and send any detailed review findings via message. For verified acceptance move the submitted card to done with --reason without changing its revision. Once all cards are done, verify the original scenario on the final or integrated revision. If review_required is false, close with the exact --revision, --verification and every --card-version ID@VERSION for integrated work. If review_required is true, request an external revmux review via request-review --revision SHA --verification TEXT (and every --card-version ID@VERSION for integrated work), then end this turn immediately to release the project slot so the daemon executes revmux. When woken after a review round, inspect reviews and review --review UUID: if passed for the current revision and card versions, close; if failed, return affected cards from done to development with --reason (without --revision) and send findings via message, then after fixes re-accept, re-verify the original scenario, and call request-review again; if degraded, inspect the incomplete sources without treating the round as passed and do not auto-retry in a loop (if retrying within round limits, issue one explicit request-review with --retry-of REVIEW_ID and end the turn); on error, interrupted, or reached round limits, do not retry blindly and wait for explicit owner instructions.`
 	}
-	return common + "You are the responsible developer. Your card ID is " + a.Participant + `. Inspect card --card CARD_ID and its transitions. If a dependency is unfinished, answer any addressed question and end the turn without starting development. Move planned work to development using --card, --state and --expected-version. In this pilot ask your coordinator one relevant clarification using message --recipient coordinator and end the turn. On the addressed reply implement or revise the local change, test it and record a local commit. Submit via move to review with --revision (the full commit SHA) and the current --expected-version. On an addressed review return move your card back to development, implement the requested corrections, and submit its new revision. For questions about completed work, reply without redoing it.`
+	return common + "You are the responsible developer. Your card ID is " + a.Participant + `. Inspect card --card CARD_ID and its transitions. If a dependency is unfinished, answer any addressed question and end the turn without starting development. Move planned work to development using --card, --state and --expected-version. In this pilot ask your coordinator one relevant clarification using message --recipient coordinator and end the turn. On the addressed reply implement or revise the local change, test it and record a local commit. Submit via move to review with --revision (the full commit SHA) and the current --expected-version. Only the coordinator can accept a card or return it to development. When your card is returned to development, inspect the transition reason and channel messages, implement the requested corrections, test them, record a new local commit, and submit via move to review with the new --revision and current --expected-version. For questions about completed work, reply without redoing it.`
 }

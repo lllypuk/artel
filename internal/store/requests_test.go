@@ -2,8 +2,10 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"uuid"
 
@@ -86,7 +88,11 @@ func TestRequestClosePinsSingleCardRevision(t *testing.T) {
 	}
 	target.CardID = c.ID
 	const sha = "0123456789012345678901234567890123456789"
-	mutate("move", RequestInput{Reason: "observed completed work", ExpectedVersion: 1, State: "done", Revision: sha})
+	target.Actor = c.ID
+	mutate("move", RequestInput{ExpectedVersion: 1, State: "development"})
+	mutate("move", RequestInput{ExpectedVersion: 2, State: "review", Revision: sha})
+	target.Actor = domain.Coordinator
+	mutate("move", RequestInput{Reason: "observed completed work", ExpectedVersion: 3, State: "done"})
 	target.CardID = ""
 	target.Action = "close"
 	if _, err := s.MutateRequest(t.Context(), target, uuid.NewV4().String(), RequestInput{Revision: "1123456789012345678901234567890123456789", Verification: "old candidate"}); err == nil {
@@ -95,4 +101,186 @@ func TestRequestClosePinsSingleCardRevision(t *testing.T) {
 	if err := json.Unmarshal(mutate("close", RequestInput{Revision: sha, Verification: "scenario passed"}), &r); err != nil || r.Result == nil || len(r.Result.Cards) != 1 || r.Result.Cards[0].Revision != sha {
 		t.Fatal(r, err)
 	}
+}
+
+func assertStoreErrCode(t *testing.T, err error, wantCode string) {
+	t.Helper()
+	var dErr *domain.Error
+	if err == nil || !errors.As(err, &dErr) || dErr.Code != wantCode {
+		t.Fatalf("expected %s error, got %v", wantCode, err)
+	}
+}
+
+func storeMutateCard(t *testing.T, s *Store, reqID, actor, cardID string, in RequestInput) domain.RequestCard {
+	t.Helper()
+	res, err := s.MutateRequest(t.Context(), RequestTarget{
+		RequestID: reqID,
+		Actor:     actor,
+		CardID:    cardID,
+		Action:    "move",
+	}, uuid.NewV4().String(), in)
+	if err != nil {
+		t.Fatalf("move %s -> %s by %s failed: %v", cardID, in.State, actor, err)
+	}
+	var c domain.RequestCard
+	if err := json.Unmarshal(res.Body, &c); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func storeMustFailMove(t *testing.T, s *Store, reqID, actor, cardID string, in RequestInput, wantCode string) {
+	t.Helper()
+	_, err := s.MutateRequest(t.Context(), RequestTarget{
+		RequestID: reqID,
+		Actor:     actor,
+		CardID:    cardID,
+		Action:    "move",
+	}, uuid.NewV4().String(), in)
+	assertStoreErrCode(t, err, wantCode)
+}
+
+func TestCardMoveRoleBypassAndReturnFromDone(t *testing.T) {
+	s := openTest(t)
+	p, _ := seed(t, s)
+	createRes, err := s.MutateRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
+		ProjectID: p.ID, Goal: "role enforcement and done return",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(createRes.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: req.ID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	addCard := func(title string, deps ...string) domain.RequestCard {
+		res, e := s.MutateRequest(t.Context(), RequestTarget{RequestID: req.ID, Actor: domain.Coordinator, Action: "add-card"}, uuid.NewV4().String(), RequestInput{
+			Title: title, DependsOn: deps,
+		})
+		if e != nil {
+			t.Fatal(e)
+		}
+		var card domain.RequestCard
+		if e := json.Unmarshal(res.Body, &card); e != nil {
+			t.Fatal(e)
+		}
+		return card
+	}
+	c1 := addCard("primary")
+	c2 := addCard("dependent", c1.ID)
+
+	sha1 := strings.Repeat("a", 40)
+	sha2 := strings.Repeat("b", 40)
+	sha3 := strings.Repeat("c", 40)
+	shaAlt := strings.Repeat("d", 40)
+
+	// Coordinator cannot start or submit work, even with reason and revision; developer cannot bypass.
+	storeMustFailMove(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "development", ExpectedVersion: 1, Reason: "bypass start"}, "forbidden")
+	storeMustFailMove(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "done", ExpectedVersion: 1, Reason: "bypass done", Revision: sha1}, "conflict")
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "development", ExpectedVersion: 1, Revision: sha1}, "invalid_request")
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "review", ExpectedVersion: 1, Reason: "skip", Revision: sha1}, "conflict")
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "done", ExpectedVersion: 1, Reason: "skip", Revision: sha1}, "conflict")
+
+	c1 = storeMutateCard(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "development", ExpectedVersion: 1})
+	storeMustFailMove(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "review", ExpectedVersion: 2, Reason: "bypass submit", Revision: sha1}, "forbidden")
+	storeMustFailMove(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "done", ExpectedVersion: 2, Reason: "bypass done", Revision: sha1}, "conflict")
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "review", ExpectedVersion: 2}, "invalid_request")
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "review", ExpectedVersion: 2, Revision: "short"}, "invalid_request")
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.ToUpper(sha1)}, "invalid_request")
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "done", ExpectedVersion: 2, Reason: "self done", Revision: sha1}, "conflict")
+
+	c1 = storeMutateCard(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "review", ExpectedVersion: 2, Revision: sha1})
+
+	// Developer cannot self-accept, self-return, or touch intermediate stages.
+	for _, state := range []string{"done", "testing", "development"} {
+		storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: state, ExpectedVersion: 3, Reason: "self-move"}, "forbidden")
+	}
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "pull_request", ExpectedVersion: 3, Reason: "skip"}, "conflict")
+
+	// Coordinator cannot advance without reason, skip stages, or substitute SHA.
+	storeMustFailMove(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "testing", ExpectedVersion: 3}, "invalid_request")
+	storeMustFailMove(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "pull_request", ExpectedVersion: 3, Reason: "skip"}, "conflict")
+	storeMustFailMove(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "testing", ExpectedVersion: 3, Reason: "swap sha", Revision: shaAlt}, "conflict")
+	storeMustFailMove(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "testing", ExpectedVersion: 3, Reason: "bad sha", Revision: "bad"}, "invalid_request")
+
+	// Coordinator moves c1 through testing -> pull_request -> release -> done; developer is blocked at every stage.
+	c1 = storeMutateCard(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "testing", ExpectedVersion: 3, Reason: "enter testing", Revision: sha1})
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "pull_request", ExpectedVersion: 4, Reason: "dev stage"}, "forbidden")
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "done", ExpectedVersion: 4, Reason: "dev stage"}, "forbidden")
+	storeMustFailMove(t, s, req.ID, c1.ID, c1.ID, RequestInput{State: "development", ExpectedVersion: 4}, "forbidden")
+
+	c1 = storeMutateCard(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "pull_request", ExpectedVersion: 4, Reason: "enter pr"})
+	c1 = storeMutateCard(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "release", ExpectedVersion: 5, Reason: "enter release"})
+	storeMustFailMove(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "done", ExpectedVersion: 6, Reason: "swap sha", Revision: shaAlt}, "conflict")
+	c1 = storeMutateCard(t, s, req.ID, domain.Coordinator, c1.ID, RequestInput{State: "done", ExpectedVersion: 6, Reason: "accepted"})
+	if c1.Revision != sha1 {
+		t.Fatalf("expected preserved revision %s, got %s", sha1, c1.Revision)
+	}
+
+	assertMultiCardDoneReturnAndClose(t, s, req.ID, c1, c2, sha1, sha2, sha3)
+}
+
+func assertMultiCardDoneReturnAndClose(t *testing.T, s *Store, reqID string, c1, c2 domain.RequestCard, sha1, sha2, sha3 string) {
+	t.Helper()
+	// Complete c2 so both cards are done.
+	c2 = storeMutateCard(t, s, reqID, c2.ID, c2.ID, RequestInput{State: "development", ExpectedVersion: 1})
+	c2 = storeMutateCard(t, s, reqID, c2.ID, c2.ID, RequestInput{State: "review", ExpectedVersion: 2, Revision: sha2})
+	c2 = storeMutateCard(t, s, reqID, domain.Coordinator, c2.ID, RequestInput{State: "done", ExpectedVersion: 3, Reason: "accepted c2"})
+
+	// Developer cannot return done -> development; coordinator requires reason and empty revision.
+	storeMustFailMove(t, s, reqID, c1.ID, c1.ID, RequestInput{State: "development", ExpectedVersion: 7, Reason: "dev reopen"}, "forbidden")
+	storeMustFailMove(t, s, reqID, domain.Coordinator, c1.ID, RequestInput{State: "development", ExpectedVersion: 7}, "invalid_request")
+	storeMustFailMove(t, s, reqID, domain.Coordinator, c1.ID, RequestInput{State: "development", ExpectedVersion: 7, Reason: "reopen with sha", Revision: sha1}, "invalid_request")
+
+	// Return c1 from done -> development, then return c2 from done -> development even while c1 is unfinished.
+	c1 = storeMutateCard(t, s, reqID, domain.Coordinator, c1.ID, RequestInput{State: "development", ExpectedVersion: 7, Reason: "revmux major finding on c1"})
+	if c1.Revision != "" || c1.State != "development" || c1.Version != 8 {
+		t.Fatalf("unexpected c1 after done return: %+v", c1)
+	}
+	c2 = storeMutateCard(t, s, reqID, domain.Coordinator, c2.ID, RequestInput{State: "development", ExpectedVersion: 4, Reason: "reopen c2 for rebase"})
+	if c2.Revision != "" || c2.State != "development" || c2.Version != 5 {
+		t.Fatalf("unexpected c2 after done return: %+v", c2)
+	}
+
+	// Dependent c2 cannot resubmit while c1 is not done, and request cannot close.
+	storeMustFailMove(t, s, reqID, c2.ID, c2.ID, RequestInput{State: "review", ExpectedVersion: 5, Revision: sha3}, "conflict")
+	_, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{
+		Revision: sha2, Verification: "incomplete", CardVersions: []string{c1.ID + "@8", c2.ID + "@5"},
+	})
+	assertStoreErrCode(t, err, "conflict")
+
+	// Resubmit c1 -> done, then resubmit c2 -> done, then close.
+	c1 = storeMutateCard(t, s, reqID, c1.ID, c1.ID, RequestInput{State: "review", ExpectedVersion: 8, Revision: sha2})
+	c1 = storeMutateCard(t, s, reqID, domain.Coordinator, c1.ID, RequestInput{State: "done", ExpectedVersion: 9, Reason: "re-accepted c1"})
+	c2 = storeMutateCard(t, s, reqID, c2.ID, c2.ID, RequestInput{State: "review", ExpectedVersion: 5, Revision: sha3})
+	c2 = storeMutateCard(t, s, reqID, domain.Coordinator, c2.ID, RequestInput{State: "done", ExpectedVersion: 6, Reason: "re-accepted c2"})
+
+	// Verify transition history preserved both submissions and the done -> development return.
+	pageAny, err := s.ReadRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.RequestOwner, CardID: c1.ID, Action: "transitions"}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := pageAny.(RequestPage).Items
+	if len(items) != 9 {
+		t.Fatalf("expected 9 transitions for c1, got %d", len(items))
+	}
+	var retTr domain.CardTransition
+	if err := json.Unmarshal(items[6], &retTr); err != nil {
+		t.Fatal(err)
+	}
+	if retTr.From != "done" || retTr.To != "development" || retTr.Revision != "" || retTr.Author != domain.Coordinator {
+		t.Fatalf("unexpected return transition: %+v", retTr)
+	}
+
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{
+		Revision: sha3, Verification: "all verified", CardVersions: []string{c1.ID + "@10", c2.ID + "@7"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Closed request blocks returning any card from done.
+	storeMustFailMove(t, s, reqID, domain.Coordinator, c1.ID, RequestInput{State: "development", ExpectedVersion: 10, Reason: "after close"}, "conflict")
 }

@@ -44,3 +44,86 @@ func TestConfigRequiresPrivateExplicitProjectProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigReviewValidationAndDefaults(t *testing.T) {
+	write := func(t *testing.T, rev *ReviewConfig) (Config, error) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "private")
+		path := filepath.Join(dir, "profiles.json")
+		id := uuid.NewV4().String()
+		p := Profile{Command: []string{"/test/adapter", "acp"}, Home: "/test/private", Model: "exact-model"}
+		c := Config{Artelctl: "/test/artelctl", Projects: map[string]Project{id: {Coordinator: p, Developer: p, Review: rev}}}
+		data, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.WritePrivateFile(path, data, false); err != nil {
+			t.Fatal(err)
+		}
+		return ReadConfig(path)
+	}
+
+	got, err := write(t, &ReviewConfig{
+		Binary:    "/test/revmux",
+		ConfigDir: "/test/revmux-config",
+		Home:      "/test/revmux-home",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj Project
+	for _, p := range got.Projects {
+		proj = p
+	}
+	if proj.Review == nil ||
+		proj.Review.TimeoutSeconds != DefaultReviewTimeoutSeconds ||
+		proj.Review.MaxRounds != DefaultReviewMaxRounds ||
+		proj.Review.InitialProfile != DefaultReviewInitialProfile ||
+		proj.Review.ConfirmProfile != DefaultReviewConfirmProfile ||
+		proj.Review.CodexSandbox != DefaultReviewCodexSandbox {
+		t.Fatalf("unexpected review defaults: %+v", proj.Review)
+	}
+
+	got, err = write(t, &ReviewConfig{
+		Binary:         "/test/revmux",
+		ConfigDir:      "/test/revmux-config",
+		Home:           "/test/revmux-home",
+		PathDirs:       []string{"/test/bin"},
+		TimeoutSeconds: 120,
+		InitialProfile: "custom_init",
+		ConfirmProfile: "custom-final",
+		MaxRounds:      5,
+		AgyBin:         "/test/agy",
+		CodexSandbox:   "workspace-write",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range got.Projects {
+		if p.Review.MaxRounds != 5 || p.Review.TimeoutSeconds != 120 || p.Review.CodexSandbox != "workspace-write" {
+			t.Fatalf("unexpected custom review config: %+v", p.Review)
+		}
+	}
+
+	for name, bad := range map[string]ReviewConfig{
+		"relative-binary":    {Binary: "revmux", ConfigDir: "/test/cfg", Home: "/test/home"},
+		"relative-config":    {Binary: "/test/revmux", ConfigDir: "cfg", Home: "/test/home"},
+		"relative-home":      {Binary: "/test/revmux", ConfigDir: "/test/cfg", Home: "home"},
+		"relative-path-dir":  {Binary: "/test/revmux", ConfigDir: "/test/cfg", Home: "/test/home", PathDirs: []string{"bin"}},
+		"relative-agy":       {Binary: "/test/revmux", ConfigDir: "/test/cfg", Home: "/test/home", AgyBin: "agy"},
+		"max-rounds-too-big": {Binary: "/test/revmux", ConfigDir: "/test/cfg", Home: "/test/home", MaxRounds: 6},
+		"max-rounds-neg":     {Binary: "/test/revmux", ConfigDir: "/test/cfg", Home: "/test/home", MaxRounds: -1},
+		"timeout-too-big":    {Binary: "/test/revmux", ConfigDir: "/test/cfg", Home: "/test/home", TimeoutSeconds: 3601},
+		"timeout-neg":        {Binary: "/test/revmux", ConfigDir: "/test/cfg", Home: "/test/home", TimeoutSeconds: -5},
+		"bad-sandbox":        {Binary: "/test/revmux", ConfigDir: "/test/cfg", Home: "/test/home", CodexSandbox: "none"},
+		"bad-init-profile":   {Binary: "/test/revmux", ConfigDir: "/test/cfg", Home: "/test/home", InitialProfile: "--force"},
+		"bad-conf-profile":   {Binary: "/test/revmux", ConfigDir: "/test/cfg", Home: "/test/home", ConfirmProfile: "bad/profile"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := bad
+			if _, err := write(t, &b); err == nil {
+				t.Fatalf("accepted invalid review config %s", name)
+			}
+		})
+	}
+}

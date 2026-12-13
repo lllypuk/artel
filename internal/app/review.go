@@ -1,0 +1,216 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/revmuxrun"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+var runRevmux = revmuxrun.Run
+
+func reviewCleanupPendingErr(res revmuxrun.RunResult) error {
+	if res.Outcome != revmuxrun.OutcomeCleanupPending && !errors.Is(res.Err, acp.ErrCleanupPending) {
+		return nil
+	}
+	if res.Err != nil {
+		return res.Err
+	}
+	return acp.ErrCleanupPending
+}
+
+func projectReviewMaxRounds(p acp.Project) int {
+	if p.Review != nil && p.Review.MaxRounds > 0 {
+		return p.Review.MaxRounds
+	}
+	return store.DefaultReviewMaxRounds
+}
+
+func reviewTimeout(cfg *acp.ReviewConfig) time.Duration {
+	if cfg != nil && cfg.TimeoutSeconds > 0 {
+		return time.Duration(cfg.TimeoutSeconds) * time.Second
+	}
+	return time.Duration(acp.DefaultReviewTimeoutSeconds) * time.Second
+}
+
+func (w *ACPWorkers) safeReviewsRoot(reviewsRoot string) bool {
+	if reviewsRoot == "" || !filepath.IsAbs(reviewsRoot) || filepath.Clean(reviewsRoot) != reviewsRoot {
+		return false
+	}
+	if within(w.Paths.DataDir, reviewsRoot) || within(reviewsRoot, w.Paths.DataDir) || within(reviewsRoot, w.Paths.TokenFile) {
+		return false
+	}
+	if local.CheckNoSymlinks(reviewsRoot) != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(reviewsRoot); err == nil && resolved != reviewsRoot {
+		return false
+	}
+	return true
+}
+
+func toStoreReviewFinish(res revmuxrun.RunResult) store.ReviewFinish {
+	var exitCode *int
+	if res.ExitCode >= 0 {
+		code := res.ExitCode
+		exitCode = &code
+	}
+	findings := res.Findings
+	if findings == nil {
+		findings = []domain.RequestReviewFinding{}
+	}
+	finish := store.ReviewFinish{
+		ExitCode:          exitCode,
+		GatePassed:        res.GatePassed,
+		GatingCount:       res.GatingCount,
+		Sources:           res.Sources,
+		Findings:          findings,
+		OpenQuestions:     res.OpenQuestions,
+		FindingsTruncated: res.FindingsTruncated,
+		StopReason:        res.Reason,
+	}
+	switch res.Outcome {
+	case revmuxrun.OutcomePassed:
+		finish.State = domain.RequestReviewPassed
+	case revmuxrun.OutcomeFailed:
+		finish.State = domain.RequestReviewFailed
+	case revmuxrun.OutcomeDegraded:
+		finish.State = domain.RequestReviewDegraded
+	default:
+		finish.State = domain.RequestReviewError
+	}
+	return finish
+}
+
+func (w *ACPWorkers) finishReviewDirect(ctx context.Context, claimed *store.ClaimedReview, finish store.ReviewFinish, maxRounds int) error {
+	_, err := w.Database.FinishReview(ctx, claimed, finish, maxRounds)
+	if errors.Is(err, store.ErrReviewClaimMismatch) {
+		return nil
+	}
+	return err
+}
+
+func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig, lock *os.File, workspaces *RequestWorkspaces) error {
+	maxRounds := store.DefaultReviewMaxRounds
+	if cfg != nil && cfg.MaxRounds > 0 {
+		maxRounds = cfg.MaxRounds
+	}
+	if cfg == nil {
+		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
+			State:      domain.RequestReviewError,
+			Findings:   []domain.RequestReviewFinding{},
+			StopReason: "trusted revmux configuration is missing for project",
+		}, maxRounds)
+	}
+	reviewsRoot := ReviewsRoot(w.Paths.DataDir)
+	if !w.safeRoots(claimed.Workspace.WorktreePath, cfg.Home) ||
+		!w.safeRoots(cfg.ConfigDir, cfg.Home) ||
+		!w.safeReviewsRoot(reviewsRoot) {
+		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
+			State:      domain.RequestReviewError,
+			Findings:   []domain.RequestReviewFinding{},
+			StopReason: "review configuration or workspace path is unsafe or overlaps daemon state",
+		}, maxRounds)
+	}
+
+	timeout := reviewTimeout(cfg)
+	reviewCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	verified, err := workspaces.VerifyReviewTarget(reviewCtx, claimed.Workspace, claimed.Review.HeadRevision, claimed.Review.Cards)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err != nil {
+		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
+			State:      domain.RequestReviewError,
+			Findings:   []domain.RequestReviewFinding{},
+			StopReason: SafeWorkspaceReason(err),
+		}, maxRounds)
+	}
+
+	res := runRevmux(reviewCtx, revmuxrun.Config{
+		Binary:       cfg.Binary,
+		ConfigDir:    cfg.ConfigDir,
+		Home:         cfg.Home,
+		PathDirs:     cfg.PathDirs,
+		Timeout:      timeout,
+		AgyBin:       cfg.AgyBin,
+		CodexSandbox: cfg.CodexSandbox,
+	}, revmuxrun.RunInput{
+		RequestID:    claimed.Review.RequestID,
+		Branch:       claimed.Workspace.Branch,
+		BaseRevision: claimed.Review.BaseRevision,
+		HeadRevision: claimed.Review.HeadRevision,
+		RevmuxTask:   claimed.Review.RevmuxTask,
+		RevmuxRun:    claimed.Review.RevmuxRun,
+		Profile:      claimed.Review.Profile,
+		MaxRounds:    claimed.TaskMaxRounds,
+		Workdir:      verified.Binding.WorktreePath,
+		ReviewsRoot:  reviewsRoot,
+		ProtectedRoots: []string{
+			claimed.Workspace.ProjectRoot, claimed.Workspace.RepoCommonDir,
+			w.Paths.DataDir, w.Paths.TokenFile,
+		},
+		Goal:         claimed.RequestGoal,
+		Verification: claimed.Review.Verification,
+		CardTitles:   claimed.CardTitles,
+		CleanupLock:  lock,
+	})
+	if cleanupErr := reviewCleanupPendingErr(res); cleanupErr != nil {
+		return cleanupErr
+	}
+	if ctx.Err() != nil {
+		// Leave the review running in SQLite so startup RecoverReviews reconciles it.
+		return nil
+	}
+
+	finish := toStoreReviewFinish(res)
+	if finish.State != domain.RequestReviewPassed {
+		return w.finishReviewDirect(ctx, claimed, finish, maxRounds)
+	}
+
+	verifiedAfter, verifyErr := workspaces.VerifyReviewTarget(ctx, claimed.Workspace, claimed.Review.HeadRevision, claimed.Review.Cards)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if verifyErr != nil {
+		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
+			State:      domain.RequestReviewError,
+			ExitCode:   finish.ExitCode,
+			Findings:   []domain.RequestReviewFinding{},
+			StopReason: SafeWorkspaceReason(verifyErr),
+		}, maxRounds)
+	}
+
+	var storeErr error
+	lockErr := verifiedAfter.WithLockedTip(ctx, func() error {
+		_, storeErr = w.Database.FinishReview(ctx, claimed, finish, maxRounds)
+		return storeErr
+	})
+	if ctx.Err() != nil {
+		return nil
+	}
+	if errors.Is(storeErr, store.ErrReviewClaimMismatch) {
+		return nil
+	}
+	if storeErr != nil {
+		return storeErr
+	}
+	if lockErr != nil {
+		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
+			State:      domain.RequestReviewError,
+			ExitCode:   finish.ExitCode,
+			Findings:   []domain.RequestReviewFinding{},
+			StopReason: SafeWorkspaceReason(lockErr),
+		}, maxRounds)
+	}
+	return nil
+}

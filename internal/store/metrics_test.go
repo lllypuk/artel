@@ -784,7 +784,7 @@ func setupCleanQualityRequest(b workBoard) (rClean, cFirst, cRet, cDirect string
 	ca = b.start(rClean, "coordinator")
 	claims = append(claims, ca.Claim)
 	b.act(rClean, "coordinator", cFirst, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "pass"})
-	b.act(rClean, "coordinator", cDirect, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("3", 40), Reason: "direct"})
+	seedLegacyCardTransition(b, rClean, "coordinator", cDirect, "done", strings.Repeat("3", 40), "direct")
 	b.end(ca)
 
 	d2 := b.start(rClean, cRet)
@@ -836,7 +836,7 @@ func setupQualityAutonomyFixture(t *testing.T, b workBoard) qualityAutonomyIDs {
 		t.Fatal(err)
 	}
 	cDec = b.start(rDec, "coordinator")
-	b.act(rDec, "coordinator", cardDec, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("5", 40), Reason: "done"})
+	seedLegacyCardTransition(b, rDec, "coordinator", cardDec, "done", strings.Repeat("5", 40), "done")
 	b.act(rDec, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("5", 40), Verification: "ok"})
 	b.end(cDec)
 	stampRequest(t, b.Store, rDec, 14, secPtr(15), secPtr(60))
@@ -861,7 +861,7 @@ func setupQualityAutonomyFixture(t *testing.T, b workBoard) qualityAutonomyIDs {
 	afterUnblock := b.start(rRel, "coordinator")
 	b.act(rRel, "coordinator", "", "start", RequestInput{})
 	cardRel := b.act(rRel, "coordinator", "", "add-card", RequestInput{Title: "rel card"})
-	b.act(rRel, "coordinator", cardRel, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("6", 40), Reason: "done"})
+	seedLegacyCardTransition(b, rRel, "coordinator", cardRel, "done", strings.Repeat("6", 40), "done")
 	b.act(rRel, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("6", 40), Verification: "ok"})
 	b.end(afterUnblock)
 
@@ -1272,12 +1272,14 @@ func TestMetricsRequestNotCreatedAtOrAfterExclusiveTo(t *testing.T) {
 	ca := b.start(rNew, "coordinator")
 	b.act(rNew, "coordinator", "", "start", RequestInput{})
 	cNew := b.act(rNew, "coordinator", "", "add-card", RequestInput{Title: "future card"})
-	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("a", 40), Reason: "ok"})
+	b.act(rNew, cNew, cNew, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(rNew, cNew, cNew, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
 	b.act(rNew, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok"})
 	b.end(ca)
 	stampRequest(t, b.Store, rNew, 50, secPtr(60), secPtr(80))
 	stampCard(t, b.Store, cNew, 62)
-	stampTransitions(t, b.Store, cNew, 70)
+	stampTransitions(t, b.Store, cNew, 64, 67, 70)
 
 	// Legacy in_progress request with started_at=NULL created at T=50 must not pollute earlier windows.
 	rLeg := b.create()
@@ -1442,10 +1444,10 @@ func assertLegacyHistoricalAt65(t *testing.T) {
 	ca1 := b.start(rLegDone, "coordinator")
 	b.act(rLegDone, "coordinator", "", "start", RequestInput{})
 	cFuture := b.act(rLegDone, "coordinator", "", "add-card", RequestInput{Title: "leg future trans"})
-	b.act(rLegDone, "coordinator", cFuture, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("a", 40), Reason: "ok"})
+	seedLegacyCardTransition(b, rLegDone, "coordinator", cFuture, "done", strings.Repeat("a", 40), "ok")
 	cMid := b.act(rLegDone, "coordinator", "", "add-card", RequestInput{Title: "leg mid trans"})
 	b.act(rLegDone, cMid, cMid, "move", RequestInput{State: "development", ExpectedVersion: 1})
-	b.act(rLegDone, "coordinator", cMid, "move", RequestInput{State: "done", ExpectedVersion: 2, Revision: strings.Repeat("b", 40), Reason: "ok"})
+	seedLegacyCardTransition(b, rLegDone, "coordinator", cMid, "done", strings.Repeat("b", 40), "ok")
 	b.act(rLegDone, "coordinator", "", "close", RequestInput{
 		Revision:     strings.Repeat("b", 40),
 		Verification: "ok",
@@ -1527,12 +1529,14 @@ func TestMetricsBacklogAndCardFlowRespectAsOfAndExclusiveTo(t *testing.T) {
 	ca := b.start(rNew, "coordinator")
 	b.act(rNew, "coordinator", "", "start", RequestInput{})
 	cNew := b.act(rNew, "coordinator", "", "add-card", RequestInput{Title: "timeline card"})
-	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "done", ExpectedVersion: 1, Revision: strings.Repeat("a", 40), Reason: "ok"})
+	b.act(rNew, cNew, cNew, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(rNew, cNew, cNew, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
 	b.act(rNew, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok"})
 	b.end(ca)
 	stampRequest(t, b.Store, rNew, 50, secPtr(60), secPtr(80))
 	stampCard(t, b.Store, cNew, 62)
-	stampTransitions(t, b.Store, cNew, 70)
+	stampTransitions(t, b.Store, cNew, 70, 70, 70)
 
 	assertClosedTimelineAt65(t, b.Store, b.project, rNew, cNew, MetricsPeriod{AsOf: tsAt(65)})
 	assertClosedTimelineAt65(t, b.Store, b.project, rNew, cNew, MetricsPeriod{From: tsPtr(0), To: tsPtr(75), AsOf: tsAt(65)})
@@ -1645,7 +1649,7 @@ func assertReopenedStillOpenSubtest(t *testing.T) {
 	moveCard(b, r, "coordinator", cOpenRev, "development", 4, "", "reopen")
 
 	cOpenDirect := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "open unreviewed after reopen"})
-	moveCard(b, r, "coordinator", cOpenDirect, "done", 1, revB, "direct")
+	seedLegacyCardTransition(b, r, "coordinator", cOpenDirect, "done", revB, "direct")
 	moveCard(b, r, "coordinator", cOpenDirect, "development", 2, "", "reopen")
 
 	stampRequest(t, b.Store, r, 0, secPtr(0), nil)
@@ -1685,19 +1689,19 @@ func assertReopenedStillOpenSubtest(t *testing.T) {
 	}
 
 	assertCardAndRequestCutoff(t, b.Store, r, cOpenRev, "openRev@incl1200", MetricsPeriod{AsOf: tsAt(1200)}, wantCardCutoff{
-		state: "development", openElapsedMS: secPtr(1200000), lifetimeReviews: 1,
+		state: "development", openElapsedMS: secPtr(1200000), lifetimeReviews: 1, lifetimeReworks: 1,
 	})
 	assertCardAndRequestCutoff(t, b.Store, r, cOpenRev, "openRev@1500", MetricsPeriod{From: tsPtr(0), To: tsPtr(1500), AsOf: tsAt(1800)}, wantCardCutoff{
-		state: "development", openElapsedMS: secPtr(1500000), lifetimeReviews: 1,
+		state: "development", openElapsedMS: secPtr(1500000), lifetimeReviews: 1, lifetimeReworks: 1,
 	})
 	assertCardAndRequestCutoff(t, b.Store, r, cOpenDirect, "openDirect@1500", MetricsPeriod{From: tsPtr(0), To: tsPtr(1500), AsOf: tsAt(1800)}, wantCardCutoff{
-		state: "development", openElapsedMS: secPtr(1500000),
+		state: "development", openElapsedMS: secPtr(1500000), lifetimeReworks: 1,
 	})
 	assertCardAndRequestCutoff(t, b.Store, r, cOpenRev, "openRev@live1800", MetricsPeriod{AsOf: tsAt(1800)}, wantCardCutoff{
-		state: "development", openElapsedMS: secPtr(1800000), lifetimeReviews: 1,
+		state: "development", openElapsedMS: secPtr(1800000), lifetimeReviews: 1, lifetimeReworks: 1,
 	})
 	assertCardAndRequestCutoff(t, b.Store, r, cOpenDirect, "openDirect@live1800", MetricsPeriod{AsOf: tsAt(1800)}, wantCardCutoff{
-		state: "development", openElapsedMS: secPtr(1800000),
+		state: "development", openElapsedMS: secPtr(1800000), lifetimeReworks: 1,
 	})
 }
 
@@ -1784,7 +1788,7 @@ func assertRecompletedSubtest(t *testing.T) {
 	}
 
 	_, req1500 := assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@1500", MetricsPeriod{From: tsPtr(0), To: tsPtr(1500), AsOf: tsAt(2400)}, wantCardCutoff{
-		state: "development", openElapsedMS: secPtr(1500000), lifetimeReviews: 1,
+		state: "development", openElapsedMS: secPtr(1500000), lifetimeReviews: 1, lifetimeReworks: 1,
 	})
 	if req1500.Flow.CardsBacklog.Total != 1 || req1500.Flow.CardsBacklog.ByStage["development"] != 1 || req1500.Live.Counts.OpenCards.Total != 0 {
 		t.Fatalf("unexpected backlog/live at 1500: flow=%+v live=%+v", req1500.Flow.CardsBacklog, req1500.Live.Counts.OpenCards)
@@ -1795,7 +1799,7 @@ func assertRecompletedSubtest(t *testing.T) {
 		{From: tsPtr(0), To: tsPtr(1800), AsOf: tsAt(1800)},
 	} {
 		_, reqExcl1800 := assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@excl1800", period, wantCardCutoff{
-			state: "review", openElapsedMS: secPtr(1800000), lifetimeReviews: 2,
+			state: "review", openElapsedMS: secPtr(1800000), lifetimeReviews: 2, lifetimeReworks: 1,
 		})
 		if reqExcl1800.Flow.CardsCompleted != 0 || reqExcl1800.Quality.CompletedCards != 0 {
 			t.Fatalf("expected 0 completed before exclusive 1800, got flow=%+v quality=%+v", reqExcl1800.Flow, reqExcl1800.Quality)
@@ -1803,12 +1807,21 @@ func assertRecompletedSubtest(t *testing.T) {
 	}
 
 	assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@incl1800", MetricsPeriod{AsOf: tsAt(1800)}, wantCardCutoff{
-		state: "done", completedAt: strPtr(tsStr(1800)), leadTimeMS: secPtr(1800000), lifetimeReviews: 2, firstPass: boolPtr(false),
+		state: "done", completedAt: strPtr(tsStr(1800)), leadTimeMS: secPtr(1800000), lifetimeReviews: 2, lifetimeReworks: 1, firstPass: boolPtr(false),
 	})
 
 	_, req2100 := assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@2100", MetricsPeriod{From: tsPtr(1200), To: tsPtr(2100), AsOf: tsAt(2400)}, wantCardCutoff{
-		state: "done", completedAt: strPtr(tsStr(1800)), leadTimeMS: secPtr(1800000), lifetimeReviews: 2, firstPass: boolPtr(false),
+		state: "done", completedAt: strPtr(tsStr(1800)), leadTimeMS: secPtr(1800000), lifetimeReviews: 2, lifetimeReworks: 1, firstPass: boolPtr(false),
 	})
+	assertRecompletedQualityAt2100(t, b, req2100)
+
+	assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@live2400", MetricsPeriod{AsOf: tsAt(2400)}, wantCardCutoff{
+		state: "done", completedAt: strPtr(tsStr(1800)), leadTimeMS: secPtr(1800000), lifetimeReviews: 2, lifetimeReworks: 1, firstPass: boolPtr(false),
+	})
+}
+
+func assertRecompletedQualityAt2100(t *testing.T, b workBoard, req2100 RequestMetricsReport) {
+	t.Helper()
 	proj2100, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{
 		ProjectID: b.project,
 		Period:    MetricsPeriod{From: tsPtr(1200), To: tsPtr(2100), AsOf: tsAt(2400)},
@@ -1819,15 +1832,13 @@ func assertRecompletedSubtest(t *testing.T) {
 	if req2100.Flow.CardsCompleted != 1 || proj2100.Flow.CardsCompleted != 1 ||
 		req2100.Quality.CompletedCards != 1 || req2100.Quality.ReviewedCompletedCards != 1 ||
 		req2100.Quality.FirstPassAcceptedCards != 0 || req2100.Quality.CompletedReviewIterations != 2 ||
-		proj2100.Quality.FirstPassAcceptedCards != 0 || proj2100.Quality.CompletedReviewIterations != 2 {
+		req2100.Quality.ReworkReturns != 1 || req2100.Quality.ReviewReturns != 0 ||
+		proj2100.Quality.FirstPassAcceptedCards != 0 || proj2100.Quality.CompletedReviewIterations != 2 ||
+		proj2100.Quality.ReworkReturns != 1 || proj2100.Quality.ReviewReturns != 0 {
 		t.Fatalf("unexpected final-completion aggregates at [1200,2100): req=(%+v,%+v) proj=(%+v,%+v)", req2100.Flow, req2100.Quality, proj2100.Flow, proj2100.Quality)
 	}
 	assertIntPtr(t, "req2100.CompletedCardLeadTime.TotalMS", req2100.Flow.CompletedCardLeadTime.TotalMS, 1800000, true)
 	assertIntPtr(t, "proj2100.CompletedCardLeadTime.TotalMS", proj2100.Flow.CompletedCardLeadTime.TotalMS, 1800000, true)
-
-	assertCardAndRequestCutoff(t, b.Store, r, cRecomp, "recomp@live2400", MetricsPeriod{AsOf: tsAt(2400)}, wantCardCutoff{
-		state: "done", completedAt: strPtr(tsStr(1800)), leadTimeMS: secPtr(1800000), lifetimeReviews: 2, firstPass: boolPtr(false),
-	})
 }
 
 func assertUnknownGapsAndConsecutiveDoneSubtest(t *testing.T) {
@@ -1848,7 +1859,7 @@ func assertUnknownGapsAndConsecutiveDoneSubtest(t *testing.T) {
 	}
 
 	cNoEntry := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "no entering done transition"})
-	moveCard(b, r, "coordinator", cNoEntry, "done", 1, rev, "done")
+	seedLegacyCardTransition(b, r, "coordinator", cNoEntry, "done", rev, "done")
 	moveCard(b, r, "coordinator", cNoEntry, "development", 2, "", "reopen")
 	stampCard(t, b.Store, cNoEntry, 0)
 	stampTransitions(t, b.Store, cNoEntry, 600, 1200)
@@ -1857,7 +1868,7 @@ func assertUnknownGapsAndConsecutiveDoneSubtest(t *testing.T) {
 	}
 
 	cNoTrans := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "done with no transitions"})
-	moveCard(b, r, "coordinator", cNoTrans, "done", 1, rev, "done")
+	seedLegacyCardTransition(b, r, "coordinator", cNoTrans, "done", rev, "done")
 	stampCard(t, b.Store, cNoTrans, 0)
 	if _, err := b.db.ExecContext(t.Context(), `DELETE FROM request_transitions WHERE card_id=?`, cNoTrans); err != nil {
 		t.Fatal(err)
@@ -1867,7 +1878,7 @@ func assertUnknownGapsAndConsecutiveDoneSubtest(t *testing.T) {
 	moveCard(b, r, cConsec, cConsec, "development", 1, "", "")
 	moveCard(b, r, cConsec, cConsec, "review", 2, rev, "")
 	moveCard(b, r, "coordinator", cConsec, "done", 3, "", "pass")
-	moveCard(b, r, "coordinator", cConsec, "review", 4, "", "step")
+	seedLegacyCardTransition(b, r, "coordinator", cConsec, "review", "", "step")
 	moveCard(b, r, "coordinator", cConsec, "development", 5, "", "reopen")
 	stampCard(t, b.Store, cConsec, 0)
 	stampTransitions(t, b.Store, cConsec, 120, 300, 600, 750, 1200)
@@ -1890,14 +1901,14 @@ func assertUnknownGapsAndConsecutiveDoneSubtest(t *testing.T) {
 		})
 	}
 	assertCardAndRequestCutoff(t, b.Store, r, cLegacy, "legacy@1500", MetricsPeriod{From: tsPtr(0), To: tsPtr(1500), AsOf: tsAt(1800)}, wantCardCutoff{
-		state: "development", lifetimeReviews: 1,
+		state: "development", lifetimeReviews: 1, lifetimeReworks: 1,
 	})
 
 	assertCardAndRequestCutoff(t, b.Store, r, cNoEntry, "noEntry@900", MetricsPeriod{From: tsPtr(0), To: tsPtr(900), AsOf: tsAt(1800)}, wantCardCutoff{
 		state: "done",
 	})
 	assertCardAndRequestCutoff(t, b.Store, r, cNoEntry, "noEntry@1500", MetricsPeriod{From: tsPtr(0), To: tsPtr(1500), AsOf: tsAt(1800)}, wantCardCutoff{
-		state: "development", openElapsedMS: secPtr(1500000),
+		state: "development", openElapsedMS: secPtr(1500000), lifetimeReworks: 1,
 	})
 
 	assertCardAndRequestCutoff(t, b.Store, r, cNoTrans, "noTrans@900", MetricsPeriod{From: tsPtr(0), To: tsPtr(900), AsOf: tsAt(1800)}, wantCardCutoff{
@@ -2343,7 +2354,7 @@ func setupOverlapGapCase(t *testing.T, s *Store) overlapGapCaseIDs {
 	dStageDep := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dStageDep"})
 
 	for _, id := range []string{dOverlap, dGap, dTouch, dRecomp, dRecompGap, dStable, dStageDep} {
-		moveCard(b, r, "coordinator", id, "done", 1, rev, "dep done")
+		seedLegacyCardTransition(b, r, "coordinator", id, "done", rev, "dep done")
 	}
 
 	cOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cOverlap", DependsOn: []string{dOverlap}})
@@ -2358,10 +2369,10 @@ func setupOverlapGapCase(t *testing.T, s *Store) overlapGapCaseIDs {
 	for _, id := range []string{dOverlap, dGap, dTouch, dRecomp, dRecompGap} {
 		moveCard(b, r, "coordinator", id, "development", 2, "", "dep reopen")
 	}
-	moveCard(b, r, "coordinator", dRecomp, "done", 3, rev, "dRecomp re-done")
-	moveCard(b, r, "coordinator", dRecompGap, "done", 3, rev, "dRecompGap re-done")
-	moveCard(b, r, "coordinator", cStageExitOverlap, "done", 1, rev, "stage exit overlap")
-	moveCard(b, r, "coordinator", cStageExitGap, "done", 1, rev, "stage exit gap")
+	seedLegacyCardTransition(b, r, "coordinator", dRecomp, "done", rev, "dRecomp re-done")
+	seedLegacyCardTransition(b, r, "coordinator", dRecompGap, "done", rev, "dRecompGap re-done")
+	seedLegacyCardTransition(b, r, "coordinator", cStageExitOverlap, "done", rev, "stage exit overlap")
+	seedLegacyCardTransition(b, r, "coordinator", cStageExitGap, "done", rev, "stage exit gap")
 
 	mOverlap := b.act(r, "owner", "", "message", RequestInput{Recipient: cOverlap, Text: "ping overlap"})
 	mGap := b.act(r, "owner", "", "message", RequestInput{Recipient: cGap, Text: "ping gap"})
@@ -2441,7 +2452,7 @@ func runConsumptionAndFloorSubtest(t *testing.T, s *Store) {
 	b1.act(r1, "coordinator", "", "start", RequestInput{})
 	d1 := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "d1"})
 	cCons := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "cCons", DependsOn: []string{d1}})
-	moveCard(b1, r1, "coordinator", d1, "done", 1, rev, "d1 done")
+	seedLegacyCardTransition(b1, r1, "coordinator", d1, "done", rev, "d1 done")
 	b1.end(ca)
 
 	dev := b1.start(r1, cCons)
@@ -2474,7 +2485,7 @@ func runConsumptionAndFloorSubtest(t *testing.T, s *Store) {
 	b2.act(r2, "coordinator", "", "start", RequestInput{})
 	d2 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "d2"})
 	cBlk := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "cBlk", DependsOn: []string{d2}})
-	moveCard(b2, r2, "coordinator", d2, "done", 1, rev, "d2 done")
+	seedLegacyCardTransition(b2, r2, "coordinator", d2, "done", rev, "d2 done")
 	b2.end(ca2Setup)
 
 	mPre := b2.act(r2, "owner", "", "message", RequestInput{Recipient: "coordinator", Text: "reopen dep"})
@@ -2511,7 +2522,7 @@ func runConsumptionAndFloorSubtest(t *testing.T, s *Store) {
 	dev3 := b3.start(r3, cIdle)
 	mDevWait := b3.act(r3, cIdle, "", "message", RequestInput{Recipient: "owner", Text: "waiting for dep"})
 	b3.end(dev3)
-	moveCard(b3, r3, "coordinator", d3, "done", 1, rev, "d3 done")
+	seedLegacyCardTransition(b3, r3, "coordinator", d3, "done", rev, "d3 done")
 	moveCard(b3, r3, "coordinator", d3, "development", 2, "", "d3 reopen")
 	m2 := b3.act(r3, "owner", "", "message", RequestInput{Recipient: cIdle, Text: "m2"})
 
@@ -2542,9 +2553,9 @@ func runUnknownHistorySubtest(t *testing.T, s *Store) {
 	dInconsistent := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dInconsistent"})
 	dNever := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dNever"})
 
-	moveCard(b, r, "coordinator", dKnownOverlap, "done", 1, rev, "done")
-	moveCard(b, r, "coordinator", dKnownGap, "done", 1, rev, "done")
-	moveCard(b, r, "coordinator", dInconsistent, "done", 1, rev, "done")
+	seedLegacyCardTransition(b, r, "coordinator", dKnownOverlap, "done", rev, "done")
+	seedLegacyCardTransition(b, r, "coordinator", dKnownGap, "done", rev, "done")
+	seedLegacyCardTransition(b, r, "coordinator", dInconsistent, "done", rev, "done")
 
 	cUnkDepOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cUnkDepOverlap", DependsOn: []string{dUnkDone, dKnownOverlap}})
 	cUnkDepGap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cUnkDepGap", DependsOn: []string{dUnkDone, dKnownGap}})
@@ -2645,6 +2656,41 @@ func moveCard(b workBoard, reqID, actor, cardID, state string, ver int64, rev, r
 	})
 }
 
+// seedLegacyCardTransition writes synthetic/historical card transition rows for
+// metrics tests that inspect pre-hardening or corrupt DB timelines directly.
+func seedLegacyCardTransition(b workBoard, reqID, actor, cardID, state, rev, reason string) {
+	b.Helper()
+	var raw []byte
+	if err := b.db.QueryRowContext(b.Context(), `SELECT record FROM request_cards WHERE request_id=? AND id=?`, reqID, cardID).Scan(&raw); err != nil {
+		b.Fatal(err)
+	}
+	var c domain.RequestCard
+	if err := json.Unmarshal(raw, &c); err != nil {
+		b.Fatal(err)
+	}
+	old := c.State
+	c.State = state
+	c.Version++
+	if rev != "" || c.State == "development" || c.State == "planned" {
+		c.Revision = rev
+	}
+	updated, err := json.Marshal(c)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.sql(`UPDATE request_cards SET record=? WHERE id=?`, string(updated), c.ID)
+	tr := domain.CardTransition{
+		RequestID: reqID, CardID: c.ID, From: old, To: c.State,
+		Revision: c.Revision, Version: c.Version, Author: actor, Reason: reason,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	trRaw, err := json.Marshal(tr)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.sql(`INSERT INTO request_transitions(record,request_id,card_id) VALUES(?,?,?)`, string(trRaw), reqID, c.ID)
+}
+
 func setupLiveDepWaitCaseA(t *testing.T, s *Store) liveDepWaitCaseIDs {
 	t.Helper()
 	p1, _ := seedAt(t, s, filepath.Join(t.TempDir(), "dep-wait-a"))
@@ -2658,16 +2704,16 @@ func setupLiveDepWaitCaseA(t *testing.T, s *Store) liveDepWaitCaseIDs {
 	dB := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dB"})
 	dC := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dC"})
 	dD := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dD"})
-	moveCard(b, r, "coordinator", d1, "done", 1, rev, "d1 done")
-	moveCard(b, r, "coordinator", dB, "done", 1, rev, "dB done")
-	moveCard(b, r, "coordinator", dD, "done", 1, rev, "dD done")
+	seedLegacyCardTransition(b, r, "coordinator", d1, "done", rev, "d1 done")
+	seedLegacyCardTransition(b, r, "coordinator", dB, "done", rev, "dB done")
+	seedLegacyCardTransition(b, r, "coordinator", dD, "done", rev, "dD done")
 
 	cReopen := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cReopen", DependsOn: []string{d1}})
 	cGap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cGap", DependsOn: []string{dA, dB}})
 	cOverlap := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cOverlap", DependsOn: []string{dC, dD}})
 
-	moveCard(b, r, "coordinator", dA, "done", 1, rev, "dA done")
-	moveCard(b, r, "coordinator", dC, "done", 1, rev, "dC done")
+	seedLegacyCardTransition(b, r, "coordinator", dA, "done", rev, "dA done")
+	seedLegacyCardTransition(b, r, "coordinator", dC, "done", rev, "dC done")
 	moveCard(b, r, "coordinator", dD, "development", 2, "", "dD reopen")
 	moveCard(b, r, "coordinator", dB, "development", 2, "", "dB reopen")
 	moveCard(b, r, "coordinator", d1, "development", 2, "", "d1 reopen")
@@ -2702,7 +2748,7 @@ func setupLiveDepWaitCaseB(t *testing.T, s *Store, ids *liveDepWaitCaseIDs) {
 
 	rev := strings.Repeat("b", 40)
 	d2 := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "d2"})
-	moveCard(b, r, "coordinator", d2, "done", 1, rev, "d2 done")
+	seedLegacyCardTransition(b, r, "coordinator", d2, "done", rev, "d2 done")
 	dUnkDone := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dUnkDone"})
 	dAlways := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dAlways"})
 
@@ -2713,12 +2759,12 @@ func setupLiveDepWaitCaseB(t *testing.T, s *Store, ids *liveDepWaitCaseIDs) {
 	cBridge := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cBridge", DependsOn: []string{d2, dUnkDone}})
 	cSpan := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cSpan", DependsOn: []string{dAlways, dUnkDone}})
 
-	moveCard(b, r, "coordinator", cSwitch, "development", 1, "", "start switch")
-	moveCard(b, r, "coordinator", cDev, "development", 1, "", "start dev")
-	moveCard(b, r, "coordinator", cSelf, "done", 1, rev, "done early")
+	seedLegacyCardTransition(b, r, "coordinator", cSwitch, "development", "", "start switch")
+	seedLegacyCardTransition(b, r, "coordinator", cDev, "development", "", "start dev")
+	seedLegacyCardTransition(b, r, "coordinator", cSelf, "done", rev, "done early")
 	moveCard(b, r, "coordinator", d2, "development", 2, "", "reopen d2")
-	moveCard(b, r, "coordinator", cSwitch, "planned", 2, "", "back to planned")
-	moveCard(b, r, "coordinator", cSelf, "planned", 2, "", "reopen self")
+	seedLegacyCardTransition(b, r, "coordinator", cSwitch, "planned", "", "back to planned")
+	seedLegacyCardTransition(b, r, "coordinator", cSelf, "planned", "", "reopen self")
 
 	b.sql(`UPDATE request_cards SET created_at=NULL WHERE id=?`, cNil)
 	b.sql(`UPDATE request_cards SET record=json_set(record,'$.state','done') WHERE id=?`, dUnkDone)
@@ -2966,4 +3012,86 @@ func TestMetricsUsageOverflowAndRepresentableExtremes(t *testing.T) {
 	}
 	assertProjectOverflowReport(t, rep)
 	assertCodexOverflowBoundary(t, b)
+}
+
+func TestMetricsDoneToDevelopmentCountsAsReworkReturn(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	card := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "done rework"})
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+
+	moveCard(b, r, card, card, "development", 1, "", "")
+	moveCard(b, r, card, card, "review", 2, sha1, "")
+	moveCard(b, r, "coordinator", card, "done", 3, "", "accepted first pass")
+	moveCard(b, r, "coordinator", card, "development", 4, "", "revmux major finding")
+	moveCard(b, r, card, card, "review", 5, sha2, "")
+	moveCard(b, r, "coordinator", card, "done", 6, "", "accepted after fix")
+	b.act(r, "coordinator", "", "close", RequestInput{Revision: sha2, Verification: "verified"})
+
+	stampRequest(t, b.Store, r, 0, secPtr(5), secPtr(70))
+	stampCard(t, b.Store, card, 5)
+	stampTransitions(t, b.Store, card, 10, 20, 30, 40, 50, 60)
+
+	assertDoneReworkBeforeAndWindow(t, b, r, card)
+	assertDoneReworkFullWindow(t, b, r, card)
+}
+
+func assertDoneReworkBeforeAndWindow(t *testing.T, b workBoard, r, card string) {
+	t.Helper()
+	beforeReopen, err := b.CardMetrics(t.Context(), CardMetricsQuery{
+		CardID: card, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(40), AsOf: tsAt(80)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeReopen.Quality.LifetimeReworkReturns != 0 || beforeReopen.Quality.ReworkReturns != 0 {
+		t.Fatalf("expected 0 reworks before T=40, got %+v", beforeReopen.Quality)
+	}
+	assertBoolPtr(t, "beforeReopen.FirstPassAccepted", beforeReopen.Quality.FirstPassAccepted, true, true)
+
+	reopenWin := MetricsPeriod{From: tsPtr(35), To: tsPtr(45), AsOf: tsAt(80)}
+	pWin, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: b.project, Period: reopenWin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rWin, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: reopenWin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cWin, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: card, Period: reopenWin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pWin.Quality.ReworkReturns != 1 || pWin.Quality.ReviewReturns != 0 ||
+		rWin.Quality.ReworkReturns != 1 || rWin.Quality.ReviewReturns != 0 ||
+		cWin.Quality.ReworkReturns != 1 || cWin.Quality.ReviewReturns != 0 ||
+		cWin.Quality.LifetimeReworkReturns != 1 {
+		t.Fatalf("expected rework_returns=1 and review_returns=0 in [35,45): proj=%+v req=%+v card=%+v", pWin.Quality, rWin.Quality, cWin.Quality)
+	}
+}
+
+func assertDoneReworkFullWindow(t *testing.T, b workBoard, r, card string) {
+	t.Helper()
+	fullWin := MetricsPeriod{From: tsPtr(0), To: tsPtr(80), AsOf: tsAt(80)}
+	pFull, err := b.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: b.project, Period: fullWin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rFull, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: fullWin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cFull, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: card, Period: fullWin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pFull.Quality.ReworkReturns != 1 || pFull.Quality.ReviewReturns != 0 || pFull.Quality.FirstPassAcceptedCards != 0 ||
+		pFull.Quality.CompletedReviewIterations != 2 || pFull.Quality.CompletedCards != 1 ||
+		rFull.Quality.ReworkReturns != 1 || rFull.Quality.FirstPassAcceptedCards != 0 ||
+		cFull.Quality.ReworkReturns != 1 || cFull.Quality.LifetimeReworkReturns != 1 || cFull.Quality.LifetimeReviewSubmissions != 2 {
+		t.Fatalf("unexpected full quality after done rework: proj=%+v req=%+v card=%+v", pFull.Quality, rFull.Quality, cFull.Quality)
+	}
+	assertBoolPtr(t, "cFull.FirstPassAccepted", cFull.Quality.FirstPassAccepted, false, true)
 }

@@ -82,10 +82,18 @@ func TestACPProjectRoundRobinDependenciesAndAddressedWake(t *testing.T) {
 	b.act(r, b1, "", "message", RequestInput{Recipient: "owner", Text: "waiting on local input"})
 	b.end(second)
 	review := b.start(a, "coordinator")
-	b.act(a, "coordinator", "", "message", RequestInput{Recipient: a1, Text: "please fix the scenario"})
+	b.act(a, "coordinator", "", "message", RequestInput{Recipient: a1, Text: "please inspect before return"})
 	b.end(review)
-	fix := b.start(a, a1) // Directed message to a submitted card.
-	b.act(a, a1, a1, "move", RequestInput{State: "development", ExpectedVersion: 3})
+	fix := b.start(a, a1) // Directed message to a submitted card; developer cannot self-return.
+	if _, err := b.MutateRequest(t.Context(), RequestTarget{RequestID: a, Actor: a1, CardID: a1, Action: "move"}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: 3}); err == nil {
+		t.Fatal("developer self-returned card from review")
+	}
+	b.act(a, a1, "", "message", RequestInput{Recipient: "coordinator", Text: "confirmed findings, ready for return"})
+	b.end(fix)
+	review = b.start(a, "coordinator")
+	b.act(a, "coordinator", a1, "move", RequestInput{State: "development", ExpectedVersion: 3, Reason: "please fix the scenario"})
+	b.end(review)
+	fix = b.start(a, a1) // Coordinator return wakes developer without an extra message.
 	b.act(a, a1, a1, "move", RequestInput{State: "review", ExpectedVersion: 4, Revision: strings.Repeat("b", 40)})
 	b.end(fix)
 	review = b.start(a, "coordinator")
@@ -266,26 +274,25 @@ func TestACPReviewBacklogAndRecoveredSubmissionKeepPinnedWorkspace(t *testing.T)
 	b.act(r, "coordinator", "", "start", RequestInput{})
 	one := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "first"})
 	two := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "second"})
-	// Both submissions arrive before the next review prompt. The second
-	// intervention is the coordinator's last durable action before a crash.
+	// Both submissions arrive before the next review prompt. Accepting the first
+	// card is the coordinator's last durable action before a crash.
 	b.act(r, one, one, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.act(r, one, one, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("1", 40)})
 	b.act(r, two, two, "move", RequestInput{State: "development", ExpectedVersion: 1})
-	b.act(r, "coordinator", two, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("2", 40), Reason: "found verified commit after interruption"})
+	b.act(r, two, two, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("2", 40)})
+	b.act(r, "coordinator", one, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified first candidate"})
 	if _, err := b.db.ExecContext(t.Context(), "UPDATE projects SET root_path='/replacement' WHERE id=?", b.project); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for _, card := range []string{one, two} {
-		coord = b.start(r, "coordinator")
-		if coord.Workspace != root {
-			t.Fatal("review changed checkout", coord.Workspace)
-		}
-		b.act(r, "coordinator", card, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified candidate"})
-		b.end(coord)
+	coord = b.start(r, "coordinator")
+	if coord.Workspace != root {
+		t.Fatal("review changed checkout", coord.Workspace)
 	}
+	b.act(r, "coordinator", two, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified candidate"})
+	b.end(coord)
 	// The outstanding close gets a coordinator wake too.
 	coord = b.start(r, "coordinator")
 	b.act(r, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "awaiting final integrated revision"})
@@ -313,4 +320,56 @@ func TestACPReassignedCheckoutWaitsForItsPreviousTurn(t *testing.T) {
 	b.act(r, "coordinator", "", "message", RequestInput{Recipient: "owner", Text: "awaiting instructions"})
 	b.end(turn)
 	second.start(waiting, "coordinator")
+}
+
+func TestACPWakeOnCoordinatorReturnFromDoneAndIntermediate(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	coord := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	c1 := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "first"})
+	b.end(coord)
+
+	d1 := b.start(r, c1)
+	b.act(r, c1, c1, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, c1, c1, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("1", 40)})
+	b.end(d1)
+
+	coord = b.start(r, "coordinator")
+	b.act(r, "coordinator", c1, "move", RequestInput{State: "testing", ExpectedVersion: 3, Reason: "stage c1 in testing"})
+	c2 := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "second"})
+	b.end(coord)
+
+	d2 := b.start(r, c2)
+	b.act(r, c2, c2, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, c2, c2, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("2", 40)})
+	b.end(d2)
+
+	// Moving c2 to done while c1 is in testing must still wake coordinator.
+	coord = b.start(r, "coordinator")
+	b.act(r, "coordinator", c2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "accepted c2"})
+	b.end(coord)
+
+	coord = b.start(r, "coordinator")
+	b.act(r, "coordinator", c1, "move", RequestInput{State: "done", ExpectedVersion: 4, Reason: "accepted c1"})
+	b.end(coord)
+
+	// Returning c1 from done -> development without a message must wake c1.
+	coord = b.start(r, "coordinator")
+	b.act(r, "coordinator", c1, "move", RequestInput{State: "development", ExpectedVersion: 5, Reason: "finding on final check"})
+	b.end(coord)
+
+	d1 = b.start(r, c1)
+	b.act(r, c1, c1, "move", RequestInput{State: "review", ExpectedVersion: 6, Revision: strings.Repeat("3", 40)})
+	b.end(d1)
+
+	coord = b.start(r, "coordinator")
+	b.act(r, "coordinator", c1, "move", RequestInput{State: "done", ExpectedVersion: 7, Reason: "verified resubmission"})
+	b.act(r, "coordinator", "", "close", RequestInput{
+		Revision:     strings.Repeat("3", 40),
+		Verification: "all cards verified",
+		CardVersions: []string{c1 + "@8", c2 + "@4"},
+	})
+	b.end(coord)
+	b.idle()
 }

@@ -702,3 +702,126 @@ func TestWorkerFreeRestartReconcilesOpenACPTurn(t *testing.T) {
 		t.Fatalf("registered workspace received fixture-adapter-pid: %v", err)
 	}
 }
+
+func seedPendingReviewRequest(t *testing.T, db *store.Store, root string) (projectID, requestID string) {
+	t.Helper()
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	projName := "proj-" + uuid.NewV4().String()[:6]
+	mode := domain.ReviewModeRevmux
+	projRes, err := app.New(db).Execute(t.Context(), uuid.NewV4().String(), "POST", "/projects", app.Command{
+		Action: app.CreateProject, Name: &projName, RootPath: &root, ReviewMode: &mode,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+	reqRes, err := db.MutateRequest(t.Context(), store.RequestTarget{
+		Actor: domain.RequestOwner, Action: "create",
+	}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: proj.ID, Goal: "reconcile pending reviews",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(reqRes.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: req.ID, Actor: domain.Coordinator, Action: "start",
+	}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.PinRequestWorkspace(t.Context(), store.RequestWorkspace{
+		RequestID: req.ID, ProjectRoot: root, RepoCommonDir: filepath.Join(root, ".git"),
+		BaseRevision: baseSHA, Branch: store.RequestWorkspaceBranchPrefix + req.ID, WorktreePath: filepath.Join(t.TempDir(), "wt"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.MarkRequestWorkspaceReady(t.Context(), req.ID, store.RequestWorkspaceIdentity{
+		WorktreeDev: "1", WorktreeIno: "2", GitFileDev: "1", GitFileIno: "3",
+		AdminGitDir: filepath.Join(root, ".git", "worktrees", req.ID), AdminMarker: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var card domain.RequestCard
+	addRes, err := db.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: req.ID, Actor: domain.Coordinator, Action: "add-card",
+	}, uuid.NewV4().String(), store.RequestInput{Title: "Card"})
+	if err != nil || json.Unmarshal(addRes.Body, &card) != nil {
+		t.Fatalf("add-card failed: %v", err)
+	}
+	for _, move := range []struct {
+		actor string
+		in    store.RequestInput
+	}{
+		{card.ID, store.RequestInput{State: "development", ExpectedVersion: 1}},
+		{card.ID, store.RequestInput{State: "review", ExpectedVersion: 2, Revision: headSHA}},
+		{domain.Coordinator, store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}},
+	} {
+		if _, err := db.MutateRequest(t.Context(), store.RequestTarget{
+			RequestID: req.ID, Actor: move.actor, CardID: card.ID, Action: "move",
+		}, uuid.NewV4().String(), move.in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: req.ID, Actor: domain.Coordinator, Action: "request-review",
+	}, uuid.NewV4().String(), store.RequestInput{Revision: headSHA, Verification: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+	return proj.ID, req.ID
+}
+
+func TestStartupReconcilesUnservicedPendingReviews(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	unservicedProj, unservicedReq := seedPendingReviewRequest(t, db, filepath.Join(base, "repo-unserviced"))
+	servicedProj, servicedReq := seedPendingReviewRequest(t, db, filepath.Join(base, "repo-serviced"))
+
+	lock, err := reconcileStartupACP(t.Context(), dataDir, db, true, map[string]bool{servicedProj: true})
+	if err != nil || lock == nil {
+		t.Fatalf("reconcileStartupACP partial failed: lock=%v err=%v", lock, err)
+	}
+	_ = lock.Close()
+
+	histU, err := db.ListRequestReviews(t.Context(), unservicedReq)
+	if err != nil || len(histU) != 1 || histU[0].State != domain.RequestReviewError {
+		t.Fatalf("expected unserviced project %s pending review error, got %+v %v", unservicedProj, histU, err)
+	}
+	histS, err := db.ListRequestReviews(t.Context(), servicedReq)
+	if err != nil || len(histS) != 1 || histS[0].State != domain.RequestReviewPending {
+		t.Fatalf("expected serviced project pending review preserved, got %+v %v", histS, err)
+	}
+	if _, err := db.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: unservicedReq, Actor: domain.Coordinator, Action: "close",
+	}, uuid.NewV4().String(), store.RequestInput{Revision: strings.Repeat("b", 40), Verification: "v1"}); err == nil {
+		t.Fatal("expected close blocked after unserviced pending reconciliation")
+	}
+
+	// Restarting without --acp-config (nil serviced map) reconciles remaining pending review too.
+	lock, err = reconcileStartupACP(t.Context(), dataDir, db, false, nil)
+	if err != nil || lock != nil {
+		t.Fatalf("reconcileStartupACP nil failed: lock=%v err=%v", lock, err)
+	}
+	histS, err = db.ListRequestReviews(t.Context(), servicedReq)
+	if err != nil || len(histS) != 1 || histS[0].State != domain.RequestReviewError {
+		t.Fatalf("expected worker-free startup to error remaining pending review, got %+v %v", histS, err)
+	}
+}

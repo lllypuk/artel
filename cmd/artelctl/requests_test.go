@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,7 +12,10 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/api"
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -46,7 +51,27 @@ func assertCLICloseAndOutcome(t *testing.T, h *cliResultHarness, baseSHA string,
 	runCLIGit(t, started.Workspace.Path, "-c", "user.name=CLI", "-c", "user.email=cli@example.invalid", "commit", "-qm", "implement")
 	commitSHA := runCLIGit(t, started.Workspace.Path, "rev-parse", "HEAD")
 
-	runAgent("move", "--card", card.ID, "--state", "done", "--expected-version", "1", "--reason", "verified commit", "--revision", commitSHA)
+	devPath := filepath.Join(h.home, "private", card.ID+".json")
+	prevAgentFile := os.Getenv("ARTEL_REQUEST_CREDENTIAL_FILE")
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	h.call(t, 0, "requests", "credential", "--request", started.ID, "--participant", card.ID, "--output", devPath)
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", prevAgentFile)
+	runDev := func(args ...string) string {
+		t.Helper()
+		var devOut, devErr bytes.Buffer
+		full := append([]string{"requests"}, append(args, "--endpoint", h.endpoint, "--agent-file", devPath)...)
+		if code := run(full, &devOut, &devErr); code != 0 {
+			t.Fatalf("developer %v exit %d: %s", args, code, devErr.String())
+		}
+		return devOut.String()
+	}
+	runDev("move", "--card", card.ID, "--state", "development", "--expected-version", "1")
+	runDev("move", "--card", card.ID, "--state", "review", "--expected-version", "2", "--revision", commitSHA)
+	var badOut, badErr bytes.Buffer
+	if code := run([]string{"requests", "move", "--endpoint", h.endpoint, "--agent-file", devPath, "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "self accept"}, &badOut, &badErr); code != 1 {
+		t.Fatalf("expected developer self-accept to fail, got code=%d out=%s err=%s", code, badOut.String(), badErr.String())
+	}
+	runAgent("move", "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "verified commit")
 	var stdout, stderr bytes.Buffer
 	if code := run([]string{"requests", "close", "--endpoint", h.endpoint, "--revision", baseSHA, "--verification", "base only"}, &stdout, &stderr); code != 1 {
 		t.Fatalf("expected close on baseSHA to fail, got code=%d out=%s err=%s", code, stdout.String(), stderr.String())
@@ -128,4 +153,203 @@ func TestRequestsCLIThroughDaemon(t *testing.T) {
 		}
 	}
 	assertCLICloseAndOutcome(t, h, baseSHA, started, card, runAgent)
+}
+
+type cliReviewHarness struct {
+	s         *store.Store
+	proj      domain.Project
+	baseSHA   string
+	priv      string
+	endpoint  string
+	tokenPath string
+}
+
+func newCLIReviewHarness(t *testing.T) *cliReviewHarness {
+	t.Helper()
+	root := t.TempDir()
+	priv := filepath.Join(root, "private")
+	if err := os.Mkdir(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(priv, "owner.token")
+	ownerToken, err := local.InitToken(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(root, "repo")
+	if err := os.Mkdir(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	baseSHA := initCLIGitRepo(t, repoDir)
+
+	dataDir := filepath.Join(root, "data")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ws := app.NewRequestWorkspaces(s, dataDir)
+	var handler http.Handler
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r)
+	}))
+	srv.Start()
+	t.Cleanup(srv.Close)
+	handler = api.Protect(ownerToken, strings.TrimPrefix(srv.URL, "http://"), api.New(t.Context(), s, api.WithRequestWorkspaces(ws)))
+
+	mode := domain.ReviewModeRevmux
+	projName := "CLI Review"
+	projRes, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action: app.CreateProject, Name: &projName, RootPath: &repoDir, ReviewMode: &mode,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+	ws.SetReviewPolicies(map[string]store.ReviewPolicy{proj.ID: {MaxRounds: 3}})
+	return &cliReviewHarness{s: s, proj: proj, baseSHA: baseSHA, priv: priv, endpoint: srv.URL, tokenPath: tokenPath}
+}
+
+func (h *cliReviewHarness) runOwner(t *testing.T, want int, args ...string) string {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	full := append([]string{"requests"}, append(args, "--endpoint", h.endpoint, "--token-file", h.tokenPath)...)
+	if code := run(full, &out, &errOut); code != want {
+		t.Fatalf("owner %v exit=%d want=%d stderr=%s", args, code, want, errOut.String())
+	}
+	return out.String()
+}
+
+func (h *cliReviewHarness) runAgent(t *testing.T, credFile string, want int, args ...string) string {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	full := append([]string{"requests"}, append(args, "--endpoint", h.endpoint, "--agent-file", credFile)...)
+	if code := run(full, &out, &errOut); code != want {
+		t.Fatalf("agent %v exit=%d want=%d stderr=%s", args, code, want, errOut.String())
+	}
+	return out.String()
+}
+
+func TestRequestsCLIReviewCommands(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	h := newCLIReviewHarness(t)
+
+	var req domain.Request
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--goal", "CLI review flow")), &req); err != nil || !req.ReviewRequired {
+		t.Fatalf("expected review_required=true on create: %+v (%v)", req, err)
+	}
+	coordFile := filepath.Join(h.priv, "coordinator.grant")
+	h.runOwner(t, 0, "credential", "--request", req.ID, "--participant", "coordinator", "--output", coordFile)
+	if listed := h.runOwner(t, 0, "list", "--project", h.proj.ID); !strings.Contains(listed, `"review_required":true`) {
+		t.Fatalf("expected review_required=true in list: %s", listed)
+	}
+	var started domain.Request
+	if err := json.Unmarshal([]byte(h.runAgent(t, coordFile, 0, "start")), &started); err != nil || !started.ReviewRequired {
+		t.Fatalf("expected review_required=true on start: %+v (%v)", started, err)
+	}
+	if shown := h.runAgent(t, coordFile, 0, "show"); !strings.Contains(shown, `"review_required":true`) {
+		t.Fatalf("expected review_required=true in show: %s", shown)
+	}
+
+	var card domain.RequestCard
+	if err := json.Unmarshal([]byte(h.runAgent(t, coordFile, 0, "add-card", "--title", "Implement")), &card); err != nil {
+		t.Fatal(err)
+	}
+	devFile := filepath.Join(h.priv, card.ID+".grant")
+	h.runOwner(t, 0, "credential", "--request", req.ID, "--participant", card.ID, "--output", devFile)
+	h.runAgent(t, devFile, 0, "move", "--card", card.ID, "--state", "development", "--expected-version", "1")
+	if err := os.WriteFile(filepath.Join(started.Workspace.Path, "feature.txt"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCLIGit(t, started.Workspace.Path, "add", "feature.txt")
+	runCLIGit(t, started.Workspace.Path, "-c", "user.name=CLI", "-c", "user.email=cli@example.invalid", "commit", "-qm", "feature")
+	tipSHA := runCLIGit(t, started.Workspace.Path, "rev-parse", "HEAD")
+	if tipSHA == h.baseSHA {
+		t.Fatal("expected new commit")
+	}
+	h.runAgent(t, devFile, 0, "move", "--card", card.ID, "--state", "review", "--expected-version", "2", "--revision", tipSHA)
+	h.runAgent(t, coordFile, 0, "move", "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "accepted")
+
+	// Auth and syntax boundaries.
+	h.runOwner(t, 1, "request-review", "--request", req.ID, "--revision", tipSHA, "--verification", "owner blocked")
+	h.runAgent(t, devFile, 1, "request-review", "--revision", tipSHA, "--verification", "dev blocked")
+	h.runAgent(t, devFile, 1, "reviews")
+	h.runAgent(t, devFile, 1, "review", "--review", uuid.NewV4().String())
+	h.runAgent(t, coordFile, 2, "review", "--review", "bad-uuid")
+
+	assertCLIReviewDegradedRetryAndClose(t, h, req.ID, card.ID, coordFile, tipSHA)
+}
+
+func (h *cliReviewHarness) finishClaimedRound(t *testing.T, finish store.ReviewFinish) {
+	t.Helper()
+	claimed, err := h.s.ClaimReview(t.Context(), h.proj.ID, 3)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimReview: %+v %v", claimed, err)
+	}
+	if _, err := h.s.FinishReview(t.Context(), claimed, finish, 3); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertCLIReviewDegradedRetryAndClose(t *testing.T, h *cliReviewHarness, reqID, cardID, coordFile, tipSHA string) {
+	t.Helper()
+	reqKey := uuid.NewV4().String()
+	rr1JSON := h.runAgent(t, coordFile, 0, "request-review", "--revision", tipSHA, "--verification", "checked feature", "--card-version", cardID+"@4", "--request-id", reqKey)
+	if replay := h.runAgent(t, coordFile, 0, "request-review", "--revision", tipSHA, "--verification", "checked feature", "--card-version", cardID+"@4", "--request-id", reqKey); replay != rr1JSON {
+		t.Fatalf("CLI request-review replay mismatch:\n%s\nvs\n%s", rr1JSON, replay)
+	}
+	var rr1 domain.RequestReview
+	if err := json.Unmarshal([]byte(rr1JSON), &rr1); err != nil || rr1.State != domain.RequestReviewPending {
+		t.Fatalf("unexpected rr1: %s (%v)", rr1JSON, err)
+	}
+	exit0 := 0
+	h.finishClaimedRound(t, store.ReviewFinish{
+		State:      domain.RequestReviewDegraded,
+		ExitCode:   &exit0,
+		GatePassed: true,
+		Sources:    &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"peer"}},
+		StopReason: "peer degraded",
+	})
+
+	var rr2 domain.RequestReview
+	rr2JSON := h.runAgent(t, coordFile, 0, "request-review", "--revision", tipSHA, "--verification", "retry degraded", "--retry-of", rr1.ID)
+	if err := json.Unmarshal([]byte(rr2JSON), &rr2); err != nil || rr2.RetryOf != rr1.ID {
+		t.Fatalf("unexpected rr2: %s (%v)", rr2JSON, err)
+	}
+	h.finishClaimedRound(t, store.ReviewFinish{
+		State:      domain.RequestReviewPassed,
+		ExitCode:   &exit0,
+		GatePassed: true,
+		Sources:    &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+	})
+	assertCLIReviewPagesAndClose(t, h, reqID, coordFile, tipSHA, rr1.ID, rr2.ID)
+}
+
+func assertCLIReviewPagesAndClose(t *testing.T, h *cliReviewHarness, reqID, coordFile, tipSHA, rr1ID, rr2ID string) {
+	t.Helper()
+	page1JSON := h.runOwner(t, 0, "reviews", "--request", reqID, "--limit", "1")
+	var page1 store.RequestPage
+	if err := json.Unmarshal([]byte(page1JSON), &page1); err != nil || len(page1.Items) != 1 || page1.NextAfter == 0 {
+		t.Fatalf("unexpected owner reviews page 1: %s (%v)", page1JSON, err)
+	}
+	page2JSON := h.runAgent(t, coordFile, 0, "reviews", "--after", "1", "--limit", "5")
+	var page2 store.RequestPage
+	if err := json.Unmarshal([]byte(page2JSON), &page2); err != nil || len(page2.Items) != 1 || page2.NextAfter != 0 {
+		t.Fatalf("unexpected coord reviews page 2: %s (%v)", page2JSON, err)
+	}
+	singleJSON := h.runOwner(t, 0, "review", "--request", reqID, "--review", rr2ID)
+	var single domain.RequestReview
+	if err := json.Unmarshal([]byte(singleJSON), &single); err != nil || single.ID != rr2ID || single.State != domain.RequestReviewPassed {
+		t.Fatalf("unexpected owner single review: %s (%v)", singleJSON, err)
+	}
+	if coordSingle := h.runAgent(t, coordFile, 0, "review", "--review", rr1ID); !strings.Contains(coordSingle, `"state":"degraded"`) {
+		t.Fatalf("unexpected coord single review: %s", coordSingle)
+	}
+	h.runAgent(t, coordFile, 0, "close", "--revision", tipSHA, "--verification", "verified after revmux pass")
 }

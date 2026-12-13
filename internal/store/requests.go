@@ -40,6 +40,7 @@ type RequestInput struct {
 	ExpectedVersion int64    `json:"expected_version,omitempty"`
 	Revision        string   `json:"revision,omitempty"`
 	Verification    string   `json:"verification,omitempty"`
+	RetryOf         string   `json:"retry_of,omitempty"`
 	Reason          string   `json:"reason,omitempty"`
 	Recipient       string   `json:"recipient,omitempty"`
 	Text            string   `json:"text,omitempty"`
@@ -53,7 +54,7 @@ type RequestInput struct {
 // RequestTarget selects an operation and its authenticated logical actor. The
 // developer's address is its immutable card ID, scoped to this request.
 type RequestTarget struct {
-	Action, Actor, RequestID, CardID, DecisionID string
+	Action, Actor, RequestID, CardID, DecisionID, ReviewID string
 }
 
 type requestTx struct {
@@ -123,7 +124,7 @@ func (t *requestTx) authorize() error {
 		return err
 	}
 	switch t.Action {
-	case "start", "close", "add-card", "ask":
+	case "start", "close", "request-review", "add-card", "ask":
 		if t.Actor != domain.Coordinator {
 			return requestDenied()
 		}
@@ -139,6 +140,10 @@ func (t *requestTx) authorize() error {
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator && t.Actor != t.CardID {
 			return requestDenied()
 		}
+	case "reviews", "review":
+		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
+			return requestDenied()
+		}
 	}
 	return nil
 }
@@ -146,6 +151,8 @@ func (t *requestTx) authorize() error {
 func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
 	var query string
 	switch table {
+	case "projects":
+		query = "SELECT count(*) FROM pragma_table_info('projects') WHERE name=?"
 	case "work_requests":
 		query = "SELECT count(*) FROM pragma_table_info('work_requests') WHERE name=?"
 	case "request_cards":
@@ -174,6 +181,7 @@ type RequestMutationPlan struct {
 	Replay           *Result
 	NeedsWorkspaceOp bool
 	Action           string
+	ProjectID        string
 	ProjectRoot      string
 	Workspace        RequestWorkspace
 
@@ -188,6 +196,7 @@ type RequestCommitGuard struct {
 	RequireReadyWorkspace bool
 	ExpectedWorkspace     *RequestWorkspace
 	ExpectedCloseCards    []domain.VerifiedCard
+	ReviewPolicy          *ReviewPolicy
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
@@ -202,9 +211,9 @@ func requestMutation(target RequestTarget, key string, in RequestInput) Mutation
 	}
 }
 
-// PrepareRequestMutation validates authorization, idempotency replay/conflict,
-// and state preconditions in a read-only transaction before any Git side effect.
-func (s *Store) PrepareRequestMutation(ctx context.Context, target RequestTarget, key string, in RequestInput) (RequestMutationPlan, error) {
+// PrepareRequestMutationWithPolicy validates authorization, idempotency, and
+// state preconditions with an explicit project review policy override.
+func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target RequestTarget, key string, in RequestInput, policy *ReviewPolicy) (RequestMutationPlan, error) {
 	if !observerUUID(key) {
 		return RequestMutationPlan{}, domain.Invalid("canonical idempotency UUID required")
 	}
@@ -225,7 +234,7 @@ func (s *Store) PrepareRequestMutation(ctx context.Context, target RequestTarget
 	if found {
 		return RequestMutationPlan{Replay: &result}, nil
 	}
-	if target.Action != "start" && target.Action != "move" && target.Action != "close" {
+	if target.Action != "start" && target.Action != "move" && target.Action != "close" && target.Action != "request-review" {
 		return RequestMutationPlan{}, nil
 	}
 	if err = t.writableProject(t.request.ProjectID); err != nil {
@@ -247,10 +256,10 @@ func (s *Store) PrepareRequestMutation(ctx context.Context, target RequestTarget
 	if err != nil {
 		return RequestMutationPlan{}, err
 	}
-	return t.planWorkspaceAction(in, projectRoot, ws, hasWS)
+	return t.planWorkspaceAction(in, projectRoot, ws, hasWS, policy)
 }
 
-func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool) (RequestMutationPlan, error) {
+func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy) (RequestMutationPlan, error) {
 	switch t.Action {
 	case "start":
 		if t.request.State != "todo" {
@@ -259,6 +268,7 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 		return RequestMutationPlan{
 			NeedsWorkspaceOp: true,
 			Action:           "start",
+			ProjectID:        t.request.ProjectID,
 			ProjectRoot:      projectRoot,
 			Workspace:        ws,
 		}, nil
@@ -266,6 +276,8 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 		return t.planMoveAction(in, projectRoot, ws, hasWS)
 	case "close":
 		return t.planCloseAction(in, projectRoot, ws, hasWS)
+	case "request-review":
+		return t.planRequestReviewAction(in, projectRoot, ws, hasWS, policy)
 	default:
 		return RequestMutationPlan{}, nil
 	}
@@ -274,6 +286,13 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool) (RequestMutationPlan, error) {
 	if t.request.State != "in_progress" {
 		return RequestMutationPlan{}, domain.Conflict("request must be in progress")
+	}
+	active, err := t.hasActiveReview()
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if active {
+		return RequestMutationPlan{}, domain.Conflict("request review is in progress")
 	}
 	c, err := t.card(t.CardID)
 	if err != nil {
@@ -295,6 +314,7 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	return RequestMutationPlan{
 		NeedsWorkspaceOp: true,
 		Action:           "move",
+		ProjectID:        t.request.ProjectID,
 		ProjectRoot:      projectRoot,
 		Workspace:        ws,
 
@@ -324,13 +344,37 @@ func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws Requ
 	if !hasWS || ws.State != RequestWorkspaceReady {
 		return RequestMutationPlan{}, domain.Conflict("request workspace is not ready")
 	}
+	if err := t.validateCloseReview(ws, hasWS, in.Revision, cards); err != nil {
+		return RequestMutationPlan{}, err
+	}
 	return RequestMutationPlan{
 		NeedsWorkspaceOp: true,
 		Action:           "close",
+		ProjectID:        t.request.ProjectID,
 		ProjectRoot:      projectRoot,
 		Workspace:        ws,
 
 		CloseCards: cards,
+	}, nil
+}
+
+func (t *requestTx) planRequestReviewAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy) (RequestMutationPlan, error) {
+	var p ReviewPolicy
+	if policy != nil {
+		p = *policy
+	}
+	rv, err := t.validateRequestReview(in, ws, hasWS, p)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	return RequestMutationPlan{
+		NeedsWorkspaceOp: true,
+		Action:           "request-review",
+		ProjectID:        t.request.ProjectID,
+		ProjectRoot:      projectRoot,
+		Workspace:        ws,
+
+		CloseCards: rv.Cards,
 	}, nil
 }
 
@@ -443,7 +487,19 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 		if err := t.writableProject(in.ProjectID); err != nil {
 			return nil, err
 		}
-		r := domain.Request{ID: uuid.NewV4().String(), ProjectID: in.ProjectID, Goal: in.Goal, State: "todo", Coordinator: domain.Coordinator, CreatedAt: t.now}
+		mode, err := projectReviewModeTx(t.ctx, t.tx, in.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		r := domain.Request{
+			ID:             uuid.NewV4().String(),
+			ProjectID:      in.ProjectID,
+			Goal:           in.Goal,
+			State:          "todo",
+			Coordinator:    domain.Coordinator,
+			ReviewRequired: mode == domain.ReviewModeRevmux,
+			CreatedAt:      t.now,
+		}
 		return r, t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID)
 	}
 	if err := t.writableProject(t.request.ProjectID); err != nil {
@@ -463,14 +519,7 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 		}
 		t.request.State = "in_progress"
 		t.request.Workspace = ws
-		hasStartedAt, err := hasColumn(t.ctx, t.tx, "work_requests", "started_at")
-		if err != nil {
-			return nil, err
-		}
-		if hasStartedAt {
-			return t.request, t.write("UPDATE work_requests SET record=?, started_at=? WHERE id=?", t.request, t.now, t.RequestID)
-		}
-		return t.request, t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)
+		return t.persistStartedRequest()
 	case "message":
 		return t.message(in)
 	}
@@ -480,6 +529,8 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 	switch t.Action {
 	case "close":
 		return t.close(in, guard)
+	case "request-review":
+		return t.requestReview(in, guard)
 	case "add-card":
 		return t.addCard(in)
 	case "move":
@@ -490,6 +541,40 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 		return t.answer(in)
 	default:
 		return nil, domain.Invalid("unknown request action")
+	}
+}
+
+func (t *requestTx) persistStartedRequest() (any, error) {
+	hasStartedAt, err := hasColumn(t.ctx, t.tx, "work_requests", "started_at")
+	if err != nil {
+		return nil, err
+	}
+	hasReviewReq, err := hasColumn(t.ctx, t.tx, "work_requests", "review_required")
+	if err != nil {
+		return nil, err
+	}
+	hasProjMode, err := hasColumn(t.ctx, t.tx, "projects", "review_mode")
+	if err != nil {
+		return nil, err
+	}
+	reviewRequired := 0
+	if hasReviewReq && hasProjMode {
+		var mode string
+		if err := t.tx.QueryRowContext(t.ctx, "SELECT review_mode FROM projects WHERE id=?", t.request.ProjectID).Scan(&mode); err != nil {
+			return nil, err
+		}
+		if mode == string(domain.ReviewModeRevmux) {
+			reviewRequired = 1
+		}
+	}
+	t.request.ReviewRequired = reviewRequired == 1
+	switch {
+	case hasStartedAt && hasReviewReq:
+		return t.request, t.write("UPDATE work_requests SET record=?, started_at=?, review_required=? WHERE id=?", t.request, t.now, reviewRequired, t.RequestID)
+	case hasStartedAt:
+		return t.request, t.write("UPDATE work_requests SET record=?, started_at=? WHERE id=?", t.request, t.now, t.RequestID)
+	default:
+		return t.request, t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)
 	}
 }
 
@@ -525,11 +610,20 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	if unresolved {
 		return nil, domain.Conflict("owner decisions must be answered")
 	}
-	ws, err := t.loadOptionalWorkspace()
+	storeWS, hasWS, err := loadOptionalStoreWorkspace(t.ctx, t.tx, t.RequestID)
 	if err != nil {
 		return nil, err
 	}
+	if err := t.validateCloseReview(storeWS, hasWS, in.Revision, cards); err != nil {
+		return nil, err
+	}
+	required, err := t.effectiveReviewRequired()
+	if err != nil {
+		return nil, err
+	}
+	ws := domainRequestWorkspace(storeWS, hasWS)
 	t.request.State = "done"
+	t.request.ReviewRequired = required
 	t.request.Workspace = ws
 	t.request.Result = &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Author: t.Actor, CreatedAt: t.now}
 	return t.request, t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)
@@ -575,6 +669,13 @@ func (t *requestTx) verifiedCards(in RequestInput) ([]domain.VerifiedCard, error
 }
 
 func (t *requestTx) addCard(in RequestInput) (any, error) {
+	active, err := t.hasActiveReview()
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		return nil, domain.Conflict("request review is in progress")
+	}
 	if !validResultText(in.Title, 1024, true) || len(in.DependsOn) > 100 {
 		return nil, domain.Invalid("invalid title or dependencies")
 	}
@@ -607,37 +708,92 @@ func (t *requestTx) validateMove(c domain.RequestCard, in RequestInput) error {
 	if !domain.CardStage(in.State) || in.State == c.State {
 		return domain.Invalid("invalid card transition")
 	}
+	if !domain.CanMoveCard(c.State, in.State) {
+		return domain.Conflict("card transition unavailable")
+	}
+	if err := t.validateMoveRoleAndReason(c.State, in); err != nil {
+		return err
+	}
+	if err := validateMoveRevision(c, in); err != nil {
+		return err
+	}
+	if t.Actor == domain.Coordinator && in.State == "development" {
+		return nil
+	}
+	return t.requireDependenciesDone(c.DependsOn)
+}
+
+func (t *requestTx) validateMoveRoleAndReason(from string, in RequestInput) error {
 	if t.Actor == domain.Coordinator {
+		if !domain.CanCoordinatorMoveCard(from, in.State) {
+			return requestDenied()
+		}
 		if !validResultText(in.Reason, 4096, true) {
 			return domain.Invalid("coordinator intervention requires a reason")
 		}
-	} else if !domain.CanMoveCard(c.State, in.State) {
-		return domain.Conflict("card transition unavailable")
+		return nil
+	}
+	if !domain.CanDeveloperMoveCard(from, in.State) {
+		return requestDenied()
 	}
 	if !validResultText(in.Reason, 4096, false) {
 		return domain.Invalid("invalid reason")
 	}
-	if in.Revision != "" && (!validRevision(in.Revision) || in.State == "development" || in.State == "planned") {
-		return domain.Invalid("invalid revision for card stage")
-	}
-	if (in.State != "development" && in.State != "planned") && in.Revision == "" && c.Revision == "" {
-		return domain.Invalid("exact candidate revision required")
-	}
-	if in.State != "planned" {
-		for _, id := range c.DependsOn {
-			dep, err := t.card(id)
-			if err != nil {
-				return err
+	return nil
+}
+
+func validateMoveRevision(c domain.RequestCard, in RequestInput) error {
+	switch in.State {
+	case "planned", "development":
+		if in.Revision != "" {
+			return domain.Invalid("invalid revision for card stage")
+		}
+		return nil
+	case "review":
+		if in.Revision == "" {
+			return domain.Invalid("exact candidate revision required")
+		}
+		if !validRevision(in.Revision) {
+			return domain.Invalid("invalid revision for card stage")
+		}
+		return nil
+	default:
+		if !validRevision(c.Revision) {
+			return domain.Conflict("submitted card revision required")
+		}
+		if in.Revision != "" {
+			if !validRevision(in.Revision) {
+				return domain.Invalid("invalid revision for card stage")
 			}
-			if dep.State != "done" {
-				return domain.Conflict("unfinished dependency")
+			if in.Revision != c.Revision {
+				return domain.Conflict("card revision cannot be substituted")
 			}
+		}
+		return nil
+	}
+}
+
+func (t *requestTx) requireDependenciesDone(dependsOn []string) error {
+	for _, id := range dependsOn {
+		dep, err := t.card(id)
+		if err != nil {
+			return err
+		}
+		if dep.State != "done" {
+			return domain.Conflict("unfinished dependency")
 		}
 	}
 	return nil
 }
 
 func (t *requestTx) move(in RequestInput) (any, error) {
+	active, err := t.hasActiveReview()
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		return nil, domain.Conflict("request review is in progress")
+	}
 	c, err := t.card(t.CardID)
 	if err != nil {
 		return nil, err

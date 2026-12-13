@@ -30,20 +30,21 @@ const (
 // Command is a typed canonical payload; pointers distinguish omission from empty
 // text. The HTTP adapter must reject unknown fields and select the action/IDs.
 type Command struct {
-	Action               string       `json:"action"`
-	ProjectID            string       `json:"project_id,omitempty"`
-	TaskID               string       `json:"task_id,omitempty"`
-	Name                 *string      `json:"name,omitempty"`
-	RootPath             *string      `json:"root_path,omitempty"`
-	Description          *string      `json:"description,omitempty"`
-	Title                *string      `json:"title,omitempty"`
-	AcceptanceCriteria   *string      `json:"acceptance_criteria,omitempty"`
-	Archived             *bool        `json:"archived,omitempty"`
-	State                domain.State `json:"state,omitempty"`
-	TaskIDs              []string     `json:"task_ids,omitempty"`
-	ExpectedVersion      int64        `json:"expected_version,omitempty"`
-	ExpectedQueueVersion int64        `json:"expected_queue_version,omitempty"`
-	ExpectedResultID     *string      `json:"expected_result_id,omitempty"`
+	Action               string             `json:"action"`
+	ProjectID            string             `json:"project_id,omitempty"`
+	TaskID               string             `json:"task_id,omitempty"`
+	Name                 *string            `json:"name,omitempty"`
+	RootPath             *string            `json:"root_path,omitempty"`
+	Description          *string            `json:"description,omitempty"`
+	ReviewMode           *domain.ReviewMode `json:"review_mode,omitempty"`
+	Title                *string            `json:"title,omitempty"`
+	AcceptanceCriteria   *string            `json:"acceptance_criteria,omitempty"`
+	Archived             *bool              `json:"archived,omitempty"`
+	State                domain.State       `json:"state,omitempty"`
+	TaskIDs              []string           `json:"task_ids,omitempty"`
+	ExpectedVersion      int64              `json:"expected_version,omitempty"`
+	ExpectedQueueVersion int64              `json:"expected_queue_version,omitempty"`
+	ExpectedResultID     *string            `json:"expected_result_id,omitempty"`
 }
 
 type Service struct{ store *store.Store }
@@ -125,6 +126,9 @@ func validateProject(p domain.Project) error {
 	if err := domain.ValidateText(p.Name, 1, 120); err != nil {
 		return err
 	}
+	if p.ReviewMode != "" && !domain.ValidReviewMode(p.ReviewMode) {
+		return domain.Invalid("invalid project review mode")
+	}
 	return longText(p.Description, 16*1024)
 }
 func longText(s string, limit int) error {
@@ -151,9 +155,15 @@ func createProject(snap *store.Snapshot, c Command, now string, e *store.Event) 
 	if err != nil {
 		return nil, err
 	}
-	p := domain.Project{ID: uuid.NewV4().String(), Name: *c.Name, RootPath: root, Version: 1, QueueVersion: 1, CreatedAt: now, UpdatedAt: now}
+	p := domain.Project{ID: uuid.NewV4().String(), Name: *c.Name, RootPath: root, ReviewMode: domain.ReviewModeCoordinator, Version: 1, QueueVersion: 1, CreatedAt: now, UpdatedAt: now}
 	if c.Description != nil {
 		p.Description = *c.Description
+	}
+	if c.ReviewMode != nil {
+		if !domain.ValidReviewMode(*c.ReviewMode) {
+			return nil, domain.Invalid("invalid project review mode")
+		}
+		p.ReviewMode = *c.ReviewMode
 	}
 	if err := validateProject(p); err != nil {
 		return nil, err
@@ -191,6 +201,34 @@ func writable(p *domain.Project) error {
 	return nil
 }
 
+func applyProjectFields(p *domain.Project, c Command) error {
+	var err error
+	if c.Name != nil {
+		p.Name = *c.Name
+	}
+	if c.Description != nil {
+		p.Description = *c.Description
+	}
+	if c.ReviewMode != nil {
+		if !domain.ValidReviewMode(*c.ReviewMode) {
+			return domain.Invalid("invalid project review mode")
+		}
+		if p.EffectiveReviewMode() != *c.ReviewMode {
+			p.ReviewMode = *c.ReviewMode
+		}
+	}
+	if c.RootPath != nil {
+		p.RootPath, err = canonicalRoot(*c.RootPath)
+		if err != nil {
+			return err
+		}
+	}
+	if c.Archived != nil {
+		p.Archived = *c.Archived
+	}
+	return nil
+}
+
 func editProject(snap *store.Snapshot, c Command, now string, e *store.Event) (any, error) {
 	p, err := project(snap, c.ProjectID)
 	if err != nil {
@@ -201,23 +239,11 @@ func editProject(snap *store.Snapshot, c Command, now string, e *store.Event) (a
 	}
 	before := *p
 	// Only an explicit unarchive may change an archived project.
-	if p.Archived && (c.Archived == nil || *c.Archived || c.Name != nil || c.RootPath != nil || c.Description != nil) {
+	if p.Archived && (c.Archived == nil || *c.Archived || c.Name != nil || c.RootPath != nil || c.Description != nil || c.ReviewMode != nil) {
 		return nil, domain.Conflict("project is archived")
 	}
-	if c.Name != nil {
-		p.Name = *c.Name
-	}
-	if c.Description != nil {
-		p.Description = *c.Description
-	}
-	if c.RootPath != nil {
-		p.RootPath, err = canonicalRoot(*c.RootPath)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if c.Archived != nil {
-		p.Archived = *c.Archived
+	if err := applyProjectFields(p, c); err != nil {
+		return nil, err
 	}
 	if err := validateProject(*p); err != nil {
 		return nil, err

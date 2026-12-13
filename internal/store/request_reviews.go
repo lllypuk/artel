@@ -1,0 +1,1090 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+const (
+	DefaultReviewMaxRounds      = 3
+	MaxReviewMaxRounds          = 5
+	DefaultReviewInitialProfile = "hybrid"
+	DefaultReviewConfirmProfile = "hybrid-final"
+)
+
+// ErrReviewClaimMismatch reports that an in-flight review claim was already
+// reconciled or superseded before completion could be persisted.
+var ErrReviewClaimMismatch = errors.New("review claim no longer active")
+
+// ReviewPolicy specifies project-level revmux profile and round-limit policy.
+type ReviewPolicy struct {
+	InitialProfile string
+	ConfirmProfile string
+	MaxRounds      int
+	Unavailable    bool
+}
+
+func normalizeReviewMaxRounds(maxRounds int) int {
+	if maxRounds <= 0 {
+		return DefaultReviewMaxRounds
+	}
+	if maxRounds > MaxReviewMaxRounds {
+		return MaxReviewMaxRounds
+	}
+	return maxRounds
+}
+
+func (p ReviewPolicy) normalized() ReviewPolicy {
+	p.MaxRounds = normalizeReviewMaxRounds(p.MaxRounds)
+	if p.InitialProfile == "" {
+		p.InitialProfile = DefaultReviewInitialProfile
+	}
+	if p.ConfirmProfile == "" {
+		p.ConfirmProfile = DefaultReviewConfirmProfile
+	}
+	return p
+}
+
+// ClaimedReview holds all durable inputs needed by the daemon worker to run
+// one isolated revmux round.
+type ClaimedReview struct {
+	Review        domain.RequestReview
+	ProjectID     string
+	ProjectRoot   string
+	Workspace     RequestWorkspace
+	RequestGoal   string
+	CardTitles    []string
+	Claim         string
+	TaskMaxRounds int
+}
+
+// ReviewFinish carries the parsed outcome of a claimed revmux round back into
+// the store.
+type ReviewFinish struct {
+	State             domain.RequestReviewState
+	ExitCode          *int
+	GatePassed        bool
+	GatingCount       int
+	Sources           *domain.RequestReviewSources
+	Findings          []domain.RequestReviewFinding
+	OpenQuestions     []domain.RequestReviewOpenQuestion
+	FindingsTruncated bool
+	StopReason        string
+}
+
+func migrateRequestReviews(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 13 {
+		cols := []struct{ table, column, ddl string }{
+			{
+				table:  "projects",
+				column: "review_mode",
+				ddl:    "ALTER TABLE projects ADD COLUMN review_mode TEXT NOT NULL DEFAULT 'coordinator' CHECK(review_mode IN ('coordinator','revmux'))",
+			},
+			{
+				table:  "work_requests",
+				column: "review_required",
+				ddl:    "ALTER TABLE work_requests ADD COLUMN review_required INTEGER NOT NULL DEFAULT 0 CHECK(review_required IN (0,1))",
+			},
+		}
+		for _, c := range cols {
+			ok, err := hasColumn(ctx, tx, c.table, c.column)
+			if err != nil {
+				return fmt.Errorf("check review column %s.%s: %w", c.table, c.column, err)
+			}
+			if !ok {
+				if _, err := tx.ExecContext(ctx, c.ddl); err != nil {
+					return fmt.Errorf("add review column %s.%s: %w", c.table, c.column, err)
+				}
+			}
+		}
+		if _, err := tx.ExecContext(ctx, requestReviewsSchema); err != nil {
+			return fmt.Errorf("upgrade request reviews schema: %w", err)
+		}
+	}
+	return requireSchemaQueries(ctx, tx, []string{
+		"SELECT id,root_path,archived,review_mode,record FROM projects LIMIT 0",
+		"SELECT id,project_id,review_required,record FROM work_requests LIMIT 0",
+		"SELECT id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,retry_of,claim,record FROM request_reviews LIMIT 0",
+	}, "invalid request reviews schema")
+}
+
+// ProjectReviewMode returns the stored review mode for projectID.
+func (s *Store) ProjectReviewMode(ctx context.Context, projectID string) (domain.ReviewMode, error) {
+	if !observerUUID(projectID) {
+		return "", domain.Invalid("canonical project UUID required")
+	}
+	var raw string
+	err := s.db.QueryRowContext(ctx, "SELECT review_mode FROM projects WHERE id=?", projectID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", &domain.Error{Code: "not_found", Message: "project not found"}
+	}
+	if err != nil {
+		return "", err
+	}
+	if raw == string(domain.ReviewModeRevmux) {
+		return domain.ReviewModeRevmux, nil
+	}
+	return domain.ReviewModeCoordinator, nil
+}
+
+// RequestReviewRequired reports whether revmux review is required for requestID
+// by either its latched start requirement or its project's current review_mode.
+func (s *Store) RequestReviewRequired(ctx context.Context, requestID string) (bool, error) {
+	if !observerUUID(requestID) {
+		return false, domain.Invalid("canonical request UUID required")
+	}
+	var reqRequired bool
+	var projMode string
+	err := s.db.QueryRowContext(ctx, `SELECT r.review_required, p.review_mode
+ FROM work_requests r JOIN projects p ON p.id=r.project_id WHERE r.id=?`, requestID).Scan(&reqRequired, &projMode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, &domain.Error{Code: "not_found", Message: "request not found"}
+	}
+	if err != nil {
+		return false, err
+	}
+	return reqRequired || projMode == string(domain.ReviewModeRevmux), nil
+}
+
+// RequestProjectID returns the project_id owning requestID.
+func (s *Store) RequestProjectID(ctx context.Context, requestID string) (string, error) {
+	if !observerUUID(requestID) {
+		return "", domain.Invalid("canonical request UUID required")
+	}
+	var projectID string
+	err := s.db.QueryRowContext(ctx, "SELECT project_id FROM work_requests WHERE id=?", requestID).Scan(&projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", &domain.Error{Code: "not_found", Message: "request not found"}
+	}
+	return projectID, err
+}
+
+// ListRequestReviews returns all revmux review rounds recorded for requestID
+// ordered chronologically by round number.
+func (s *Store) ListRequestReviews(ctx context.Context, requestID string) ([]domain.RequestReview, error) {
+	if !observerUUID(requestID) {
+		return nil, domain.Invalid("canonical request UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM work_requests WHERE id=?)", requestID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, &domain.Error{Code: "not_found", Message: "request not found"}
+	}
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID}}
+	return t.loadRequestReviews()
+}
+
+func projectReviewModeTx(ctx context.Context, tx *sql.Tx, projectID string) (domain.ReviewMode, error) {
+	hasProj, err := hasColumn(ctx, tx, "projects", "review_mode")
+	if err != nil || !hasProj {
+		return domain.ReviewModeCoordinator, err
+	}
+	var raw string
+	if err := tx.QueryRowContext(ctx, "SELECT review_mode FROM projects WHERE id=?", projectID).Scan(&raw); err != nil {
+		return domain.ReviewModeCoordinator, err
+	}
+	if raw == string(domain.ReviewModeRevmux) {
+		return domain.ReviewModeRevmux, nil
+	}
+	return domain.ReviewModeCoordinator, nil
+}
+
+func (t *requestTx) loadReviewFlags() (reqRequired bool, projMode string, ok bool, err error) {
+	hasReq, err := hasColumn(t.ctx, t.tx, "work_requests", "review_required")
+	if err != nil {
+		return false, "", false, err
+	}
+	hasProj, err := hasColumn(t.ctx, t.tx, "projects", "review_mode")
+	if err != nil {
+		return false, "", false, err
+	}
+	if !hasReq || !hasProj {
+		return false, "", false, nil
+	}
+	err = t.tx.QueryRowContext(t.ctx, `SELECT r.review_required, p.review_mode
+ FROM work_requests r JOIN projects p ON p.id=r.project_id WHERE r.id=?`, t.RequestID).Scan(&reqRequired, &projMode)
+	if err != nil {
+		return false, "", false, err
+	}
+	return reqRequired, projMode, true, nil
+}
+
+func (t *requestTx) resolvedReviewRequired() (bool, error) {
+	reqRequired, projMode, ok, err := t.loadReviewFlags()
+	if err != nil || !ok {
+		return false, err
+	}
+	if t.request.State == "done" {
+		return reqRequired, nil
+	}
+	return reqRequired || projMode == string(domain.ReviewModeRevmux), nil
+}
+
+func (t *requestTx) effectiveReviewRequired() (bool, error) {
+	reqRequired, projMode, ok, err := t.loadReviewFlags()
+	if err != nil || !ok {
+		return false, err
+	}
+	return reqRequired || projMode == string(domain.ReviewModeRevmux), nil
+}
+
+func (t *requestTx) hasActiveReview() (bool, error) {
+	hasReviews, err := hasTable(t.ctx, t.tx, "request_reviews")
+	if err != nil || !hasReviews {
+		return false, err
+	}
+	var active bool
+	err = t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM request_reviews WHERE request_id=? AND state IN ('pending','running'))", t.RequestID).Scan(&active)
+	return active, err
+}
+
+func (t *requestTx) isRequestBlocked() (bool, error) {
+	hasACP, err := hasTable(t.ctx, t.tx, "acp_assignments")
+	if err != nil || !hasACP {
+		return false, err
+	}
+	var blocked bool
+	err = t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase='blocked')", t.RequestID).Scan(&blocked)
+	return blocked, err
+}
+
+func (t *requestTx) loadRequestReviews() ([]domain.RequestReview, error) {
+	hasReviews, err := hasTable(t.ctx, t.tx, "request_reviews")
+	if err != nil || !hasReviews {
+		return []domain.RequestReview{}, err
+	}
+	rows, err := t.tx.QueryContext(t.ctx, "SELECT record FROM request_reviews WHERE request_id=? ORDER BY round", t.RequestID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []domain.RequestReview{}
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var rv domain.RequestReview
+		if err := json.Unmarshal(raw, &rv); err != nil {
+			return nil, err
+		}
+		out = append(out, rv)
+	}
+	return out, rows.Err()
+}
+
+func (t *requestTx) review(id string) (domain.RequestReview, error) {
+	return requestRecord[domain.RequestReview](t.tx.QueryRowContext(t.ctx, "SELECT record FROM request_reviews WHERE request_id=? AND id=?", t.RequestID, id))
+}
+
+func hasFailedReviewForRange(history []domain.RequestReview, baseRev, headRev string) bool {
+	for _, r := range history {
+		if r.State == domain.RequestReviewFailed && r.BaseRevision == baseRev && r.HeadRevision == headRev {
+			return true
+		}
+	}
+	return false
+}
+
+func nextReviewCycle(history []domain.RequestReview, currentCycle int) int {
+	for _, r := range history {
+		// A lost receipt can leave a passed archive that revmux refuses to run again.
+		if r.Cycle == currentCycle && (r.State == domain.RequestReviewPassed ||
+			r.State == domain.RequestReviewInterrupted || r.State == domain.RequestReviewError) {
+			return currentCycle + 1
+		}
+	}
+	return currentCycle
+}
+
+func validateSameRangeRetry(latest domain.RequestReview, retryOf string) (int, error) {
+	switch latest.State {
+	case domain.RequestReviewDegraded:
+		if retryOf != latest.ID {
+			return 0, domain.Conflict("explicit retry_of required to retry degraded review")
+		}
+	case domain.RequestReviewError, domain.RequestReviewInterrupted:
+		if retryOf != latest.ID {
+			return 0, domain.Conflict("explicit retry_of required to retry failed review")
+		}
+		return latest.Cycle + 1, nil
+	default:
+		return 0, domain.Conflict("review cannot be retried")
+	}
+	return latest.Cycle, nil
+}
+
+func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.VerifiedCard, history []domain.RequestReview) (int, error) {
+	if len(history) == 0 {
+		if in.RetryOf != "" {
+			return 0, domain.Conflict("no prior review to retry")
+		}
+		return 1, nil
+	}
+	if hasFailedReviewForRange(history, baseRev, in.Revision) {
+		return 0, domain.Conflict("blocking review findings require a new revision before another review")
+	}
+	latest := history[len(history)-1]
+	sameRange := latest.BaseRevision == baseRev && latest.HeadRevision == in.Revision
+	sameTarget := sameRange && slices.Equal(latest.Cards, cards)
+	if sameTarget && latest.State == domain.RequestReviewPassed {
+		return 0, domain.Conflict("review already passed for current revision and cards")
+	}
+	if sameRange && latest.State != domain.RequestReviewPassed {
+		return validateSameRangeRetry(latest, in.RetryOf)
+	}
+	if in.RetryOf != "" {
+		return 0, domain.Conflict("retry_of cannot be used for a different revision or card set")
+	}
+	return nextReviewCycle(history, latest.Cycle), nil
+}
+
+func selectReviewProfileAndName(requestID string, cycle int, retryOf string, history []domain.RequestReview, policy ReviewPolicy) (profile, task, run string) {
+	hasCompletedRound := false
+	runInCycle := 1
+	for _, r := range history {
+		if r.State == domain.RequestReviewPassed || r.State == domain.RequestReviewFailed {
+			hasCompletedRound = true
+		}
+		if r.Cycle == cycle {
+			runInCycle++
+		}
+	}
+	profile = policy.InitialProfile
+	if hasCompletedRound {
+		profile = policy.ConfirmProfile
+	}
+	task = "artel-" + requestID
+	if cycle > 1 {
+		task = fmt.Sprintf("artel-%s-c%d", requestID, cycle)
+	}
+	switch {
+	case retryOf != "":
+		run = fmt.Sprintf("%02d-retry", runInCycle)
+	case cycle == 1 && runInCycle == 1:
+		run = "01-initial"
+	default:
+		run = fmt.Sprintf("%02d-after-fix", runInCycle)
+	}
+	return profile, task, run
+}
+
+func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy ReviewPolicy) error {
+	if t.request.State != "in_progress" {
+		return domain.Conflict("request must be in progress")
+	}
+	required, err := t.effectiveReviewRequired()
+	if err != nil {
+		return err
+	}
+	if !required {
+		return domain.Conflict("revmux review is not enabled for this request")
+	}
+	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) {
+		return domain.Invalid("exact revision and verification required")
+	}
+	if in.RetryOf != "" && !observerUUID(in.RetryOf) {
+		return domain.Invalid("canonical retry_of review UUID required")
+	}
+	if policy.Unavailable {
+		return domain.Conflict("trusted revmux review worker is not configured for project")
+	}
+	blocked, err := t.isRequestBlocked()
+	if err != nil {
+		return err
+	}
+	if blocked {
+		return domain.Conflict("request is blocked pending owner recovery")
+	}
+	active, err := t.hasActiveReview()
+	if err != nil {
+		return err
+	}
+	if active {
+		return domain.Conflict("request review is already pending or running")
+	}
+	return nil
+}
+
+func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, hasWS bool, policy ReviewPolicy) (domain.RequestReview, error) {
+	policy = policy.normalized()
+	if err := t.validateRequestReviewPreconditions(in, policy); err != nil {
+		return domain.RequestReview{}, err
+	}
+	cards, err := t.verifiedCards(in)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	unresolved, err := t.hasUnresolvedDecisions()
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	if unresolved {
+		return domain.RequestReview{}, domain.Conflict("owner decisions must be answered")
+	}
+	if !hasWS || ws.State != RequestWorkspaceReady {
+		return domain.RequestReview{}, domain.Conflict("request workspace is not ready")
+	}
+	history, err := t.loadRequestReviews()
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	nextRound := len(history) + 1
+	if nextRound > policy.MaxRounds {
+		return domain.RequestReview{}, domain.Conflict("review round limit reached")
+	}
+	cycle, err := resolveReviewCycleAndRetry(ws.BaseRevision, in, cards, history)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	profile, task, run := selectReviewProfileAndName(t.RequestID, cycle, in.RetryOf, history, policy)
+	return domain.RequestReview{
+		ID:           uuid.NewV4().String(),
+		RequestID:    t.RequestID,
+		Round:        nextRound,
+		Cycle:        cycle,
+		RevmuxTask:   task,
+		RevmuxRun:    run,
+		Profile:      profile,
+		State:        domain.RequestReviewPending,
+		BaseRevision: ws.BaseRevision,
+		HeadRevision: in.Revision,
+		Cards:        cards,
+		Verification: in.Verification,
+		RequestedBy:  t.Actor,
+		RetryOf:      in.RetryOf,
+		Findings:     []domain.RequestReviewFinding{},
+		CreatedAt:    t.now,
+	}, nil
+}
+
+func (t *requestTx) requestReview(in RequestInput, guard *RequestCommitGuard) (domain.RequestReview, error) {
+	var policy ReviewPolicy
+	if guard != nil && guard.ReviewPolicy != nil {
+		policy = *guard.ReviewPolicy
+	}
+	ws, hasWS, err := loadOptionalStoreWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	rv, err := t.validateRequestReview(in, ws, hasWS, policy)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	if guard != nil && len(guard.ExpectedCloseCards) > 0 && !slices.Equal(rv.Cards, guard.ExpectedCloseCards) {
+		return domain.RequestReview{}, domain.Conflict("request cards changed during revision verification")
+	}
+	if _, err := t.tx.ExecContext(t.ctx, "UPDATE work_requests SET review_required=1 WHERE id=?", t.RequestID); err != nil {
+		return domain.RequestReview{}, err
+	}
+	cardsJSON, err := json.Marshal(rv.Cards)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	recordJSON, err := json.Marshal(rv)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO request_reviews(
+ id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,retry_of,claim,record
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'',?)`,
+		rv.ID, rv.RequestID, rv.Round, rv.Cycle, rv.RevmuxTask, rv.RevmuxRun, rv.Profile, string(rv.State),
+		rv.BaseRevision, rv.HeadRevision, string(cardsJSON), rv.Verification, rv.RetryOf, string(recordJSON)); err != nil {
+		return domain.RequestReview{}, err
+	}
+	return rv, nil
+}
+
+func loadOptionalStoreWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (RequestWorkspace, bool, error) {
+	exists, err := hasTable(ctx, tx, "request_workspaces")
+	if err != nil || !exists {
+		return RequestWorkspace{}, false, err
+	}
+	return loadRequestWorkspace(ctx, tx, requestID)
+}
+
+func reviewMatchesCloseTarget(latest domain.RequestReview, requestID, baseRev, revision string, cards []domain.VerifiedCard) error {
+	if latest.State != domain.RequestReviewPassed {
+		return domain.Conflict("latest revmux review did not pass")
+	}
+	if !latest.GatePassed || latest.GatingCount != 0 || latest.Sources == nil ||
+		len(latest.Sources.Degraded) != 0 || latest.Sources.Expected < 1 || latest.Sources.Reported != latest.Sources.Expected {
+		return domain.Conflict("revmux review confirmation is incomplete")
+	}
+	if latest.RequestID != requestID || latest.BaseRevision != baseRev || latest.HeadRevision != revision ||
+		!slices.Equal(latest.Cards, cards) || strings.TrimSpace(latest.Verification) == "" {
+		return domain.Conflict("revmux review confirmation is stale for current revision or cards")
+	}
+	return nil
+}
+
+func (t *requestTx) validateCloseReview(ws RequestWorkspace, hasWS bool, revision string, cards []domain.VerifiedCard) error {
+	active, err := t.hasActiveReview()
+	if err != nil {
+		return err
+	}
+	if active {
+		return domain.Conflict("request review is still in progress")
+	}
+	required, err := t.effectiveReviewRequired()
+	if err != nil {
+		return err
+	}
+	if !required {
+		return nil
+	}
+	if !hasWS || ws.State != RequestWorkspaceReady {
+		return domain.Conflict("request workspace is not ready")
+	}
+	var raw []byte
+	err = t.tx.QueryRowContext(t.ctx, "SELECT record FROM request_reviews WHERE request_id=? ORDER BY round DESC LIMIT 1", t.RequestID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Conflict("mandatory revmux review required before close")
+	}
+	if err != nil {
+		return err
+	}
+	var latest domain.RequestReview
+	if err := json.Unmarshal(raw, &latest); err != nil {
+		return err
+	}
+	return reviewMatchesCloseTarget(latest, t.RequestID, ws.BaseRevision, revision, cards)
+}
+
+func postReviewOwnerNotice(ctx context.Context, tx *sql.Tx, requestID, now, text string) error {
+	note := domain.ChannelMessage{
+		ID:        uuid.NewV4().String(),
+		RequestID: requestID,
+		Author:    "arteld",
+		Recipient: domain.RequestOwner,
+		Text:      text,
+		CreatedAt: now,
+	}
+	t := requestTx{ctx: ctx, tx: tx}
+	return t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", note, note.ID, requestID)
+}
+
+func setCoordinatorReviewAssignment(ctx context.Context, tx *sql.Tx, requestID string, block bool) error {
+	if block {
+		_, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?, 'coordinator', 0, 'blocked')
+   ON CONFLICT(request_id,participant) DO UPDATE SET phase='blocked'`, requestID)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,phase) VALUES(?, 'coordinator', 1, 'idle')
+   ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+1`, requestID)
+	return err
+}
+
+func loadCurrentDoneCardsAndTitles(ctx context.Context, tx *sql.Tx, requestID string) ([]domain.VerifiedCard, []string, bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,
+ json_extract(record,'$.version'),
+ json_extract(record,'$.revision'),
+ json_extract(record,'$.state'),
+ json_extract(record,'$.title')
+ FROM request_cards WHERE request_id=? ORDER BY id`, requestID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer func() { _ = rows.Close() }()
+	var cards []domain.VerifiedCard
+	var titles []string
+	allDone := true
+	for rows.Next() {
+		var c domain.VerifiedCard
+		var state, title string
+		if err := rows.Scan(&c.CardID, &c.Version, &c.Revision, &state, &title); err != nil {
+			return nil, nil, false, err
+		}
+		if state != "done" {
+			allDone = false
+		}
+		cards = append(cards, c)
+		titles = append(titles, title)
+	}
+	return cards, titles, allDone && len(cards) > 0, rows.Err()
+}
+
+type reviewCandidate struct {
+	review      domain.RequestReview
+	projectID   string
+	projectRoot string
+	requestGoal string
+}
+
+func loadReadyReviewCandidate(ctx context.Context, tx *sql.Tx, projectID string) (*reviewCandidate, error) {
+	var rawRV, rawReq []byte
+	var projID, projRoot string
+	err := tx.QueryRowContext(ctx, `SELECT rv.record, p.id, p.root_path, r.record
+ FROM request_reviews rv
+ JOIN work_requests r ON r.id=rv.request_id
+ JOIN projects p ON p.id=r.project_id
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+   AND json_extract(r.record,'$.state')='in_progress'
+   AND rv.state='pending'
+   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+   AND NOT EXISTS (
+     SELECT 1 FROM acp_assignments busy
+     JOIN acp_request_queue bq ON bq.request_id=busy.request_id
+     WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND busy.phase IN ('setup','running')
+   )
+   AND NOT EXISTS (
+     SELECT 1 FROM request_reviews rbusy
+     JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+     WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND rbusy.state='running'
+   )
+ ORDER BY q.last_turn, q.served, r.rowid, rv.round
+ LIMIT 1`, projectID).Scan(&rawRV, &projID, &projRoot, &rawReq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var rv domain.RequestReview
+	if err := json.Unmarshal(rawRV, &rv); err != nil {
+		return nil, err
+	}
+	var req domain.Request
+	if err := json.Unmarshal(rawReq, &req); err != nil {
+		return nil, err
+	}
+	return &reviewCandidate{
+		review:      rv,
+		projectID:   projID,
+		projectRoot: projRoot,
+		requestGoal: req.Goal,
+	}, nil
+}
+
+func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.RequestReview, maxRounds int) (RequestWorkspace, []string, string, error) {
+	ws, hasWS, err := loadRequestWorkspace(ctx, tx, rv.RequestID)
+	if err != nil {
+		return RequestWorkspace{}, nil, "", err
+	}
+	cards, titles, allDone, err := loadCurrentDoneCardsAndTitles(ctx, tx, rv.RequestID)
+	if err != nil {
+		return RequestWorkspace{}, nil, "", err
+	}
+	var unresolved bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", rv.RequestID).Scan(&unresolved); err != nil {
+		return RequestWorkspace{}, nil, "", err
+	}
+	switch {
+	case rv.Round > maxRounds:
+		return ws, nil, fmt.Sprintf("review round limit (%d) reached", maxRounds), nil
+	case !hasWS || ws.State != RequestWorkspaceReady || ws.BaseRevision != rv.BaseRevision:
+		return ws, nil, "request workspace changed before review execution", nil
+	case !allDone || !slices.Equal(cards, rv.Cards):
+		return ws, nil, "request cards changed before review execution", nil
+	case unresolved:
+		return ws, nil, "unresolved owner decisions block review execution", nil
+	}
+	return ws, titles, "", nil
+}
+
+// ClaimReview claims the next pending revmux review for projectID if the project
+// and workspace execution slot are free.
+func (s *Store) ClaimReview(ctx context.Context, projectID string, maxRounds int) (*ClaimedReview, error) {
+	maxRounds = normalizeReviewMaxRounds(maxRounds)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	cand, err := loadReadyReviewCandidate(ctx, tx, projectID)
+	if err != nil || cand == nil {
+		return nil, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	ws, titles, staleReason, err := validatePendingReviewFreshness(ctx, tx, cand.review, maxRounds)
+	if err != nil {
+		return nil, err
+	}
+	if staleReason != "" {
+		cand.review.State = domain.RequestReviewError
+		cand.review.StopReason = staleReason
+		cand.review.FinishedAt = now
+		rec, err := json.Marshal(cand.review)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='error', claim='', record=? WHERE id=? AND state='pending'", string(rec), cand.review.ID); err != nil {
+			return nil, err
+		}
+		if err := setCoordinatorReviewAssignment(ctx, tx, cand.review.RequestID, true); err != nil {
+			return nil, err
+		}
+		if err := postReviewOwnerNotice(ctx, tx, cand.review.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped before execution: %s. Inspect the request and send coordinator instructions to resume.", cand.review.Round, cand.review.ID, staleReason)); err != nil {
+			return nil, err
+		}
+		return nil, tx.Commit()
+	}
+
+	var priorEarlierCycles int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM request_reviews WHERE request_id=? AND cycle<?", cand.review.RequestID, cand.review.Cycle).Scan(&priorEarlierCycles); err != nil {
+		return nil, err
+	}
+	taskMaxRounds := max(1, maxRounds-priorEarlierCycles)
+	claim := uuid.NewV4().String()
+	cand.review.State = domain.RequestReviewRunning
+	cand.review.StartedAt = now
+	rec, err := json.Marshal(cand.review)
+	if err != nil {
+		return nil, err
+	}
+	res, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='running', claim=?, record=? WHERE id=? AND state='pending' AND claim=''", claim, string(rec), cand.review.ID)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n != 1 {
+		return nil, nil
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE acp_request_queue SET served=1,last_turn=1+(SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?) WHERE request_id=?", projectID, cand.review.RequestID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &ClaimedReview{
+		Review:        cand.review,
+		ProjectID:     cand.projectID,
+		ProjectRoot:   cand.projectRoot,
+		Workspace:     ws,
+		RequestGoal:   cand.requestGoal,
+		CardTitles:    titles,
+		Claim:         claim,
+		TaskMaxRounds: taskMaxRounds,
+	}, nil
+}
+
+func verifyPassedReviewStillValid(ctx context.Context, tx *sql.Tx, rv domain.RequestReview, finish ReviewFinish) (bool, error) {
+	if !finish.GatePassed || finish.GatingCount != 0 || finish.Sources == nil ||
+		len(finish.Sources.Degraded) != 0 || finish.Sources.Expected < 1 || finish.Sources.Reported != finish.Sources.Expected {
+		return false, nil
+	}
+	var reqState string
+	var archived bool
+	err := tx.QueryRowContext(ctx, `SELECT json_extract(r.record,'$.state'), p.archived
+ FROM work_requests r JOIN projects p ON p.id=r.project_id WHERE r.id=?`, rv.RequestID).Scan(&reqState, &archived)
+	if err != nil {
+		return false, err
+	}
+	if archived || reqState != "in_progress" {
+		return false, nil
+	}
+	ws, hasWS, err := loadRequestWorkspace(ctx, tx, rv.RequestID)
+	if err != nil {
+		return false, err
+	}
+	if !hasWS || ws.State != RequestWorkspaceReady || ws.BaseRevision != rv.BaseRevision {
+		return false, nil
+	}
+	cards, _, allDone, err := loadCurrentDoneCardsAndTitles(ctx, tx, rv.RequestID)
+	if err != nil {
+		return false, err
+	}
+	if !allDone || !slices.Equal(cards, rv.Cards) {
+		return false, nil
+	}
+	var unresolved bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", rv.RequestID).Scan(&unresolved); err != nil {
+		return false, err
+	}
+	return !unresolved, nil
+}
+
+func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, rv *domain.RequestReview, maxRounds int, now string) error {
+	switch rv.State {
+	case domain.RequestReviewPassed:
+		return setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, false)
+	case domain.RequestReviewFailed:
+		if rv.Round >= maxRounds {
+			rv.StopReason = fmt.Sprintf("review round limit (%d) reached with %d gating finding(s)", maxRounds, rv.GatingCount)
+			if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {
+				return err
+			}
+			return postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason))
+		}
+		return setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, false)
+	case domain.RequestReviewDegraded:
+		if rv.Round >= maxRounds {
+			rv.StopReason = fmt.Sprintf("review round limit (%d) reached after incomplete report", maxRounds)
+			if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {
+				return err
+			}
+			return postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason))
+		}
+		degraded := "unknown"
+		if rv.Sources != nil && len(rv.Sources.Degraded) > 0 {
+			degraded = strings.Join(rv.Sources.Degraded, ", ")
+		}
+		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) returned an incomplete report (degraded sources: %s). Close remains blocked; coordinator has been woken and may request an explicit retry.", rv.Round, rv.ID, degraded)); err != nil {
+			return err
+		}
+		return setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, false)
+	default:
+		if rv.StopReason == "" {
+			rv.StopReason = "revmux review failed"
+		}
+		if rv.Round >= maxRounds && !strings.Contains(rv.StopReason, "limit") {
+			rv.StopReason += fmt.Sprintf(" (review round limit %d reached)", maxRounds)
+		}
+		if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {
+			return err
+		}
+		return postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) blocked: %s. After checking, send coordinator an owner message with instructions to resume.", rv.Round, rv.ID, rv.StopReason))
+	}
+}
+
+func normalizeReviewFindings(in []domain.RequestReviewFinding) []domain.RequestReviewFinding {
+	out := make([]domain.RequestReviewFinding, len(in))
+	for i, f := range in {
+		if f.Sources == nil {
+			f.Sources = []string{}
+		}
+		if f.Lenses == nil {
+			f.Lenses = []string{}
+		}
+		out[i] = f
+	}
+	return out
+}
+
+func normalizeReviewSources(in *domain.RequestReviewSources) *domain.RequestReviewSources {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if out.Degraded == nil {
+		out.Degraded = []string{}
+	}
+	return &out
+}
+
+// FinishReview atomically commits the outcome of a running review and schedules
+// coordinator wakeup or owner-facing block notices in the same transaction.
+func (s *Store) FinishReview(ctx context.Context, claimed *ClaimedReview, finish ReviewFinish, maxRounds int) (domain.RequestReview, error) {
+	if claimed == nil || claimed.Claim == "" {
+		return domain.RequestReview{}, ErrReviewClaimMismatch
+	}
+	maxRounds = normalizeReviewMaxRounds(maxRounds)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var raw []byte
+	var claim, state string
+	err = tx.QueryRowContext(ctx, "SELECT record, claim, state FROM request_reviews WHERE id=?", claimed.Review.ID).Scan(&raw, &claim, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.RequestReview{}, ErrReviewClaimMismatch
+	}
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	if claim != claimed.Claim || state != string(domain.RequestReviewRunning) {
+		return domain.RequestReview{}, ErrReviewClaimMismatch
+	}
+	var rv domain.RequestReview
+	if err := json.Unmarshal(raw, &rv); err != nil {
+		return domain.RequestReview{}, err
+	}
+	if finish.State == domain.RequestReviewPassed {
+		valid, err := verifyPassedReviewStillValid(ctx, tx, rv, finish)
+		if err != nil {
+			return domain.RequestReview{}, err
+		}
+		if !valid {
+			finish.State = domain.RequestReviewError
+			finish.GatePassed = false
+			finish.StopReason = "request state changed during review"
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	findings := normalizeReviewFindings(finish.Findings)
+	sources := normalizeReviewSources(finish.Sources)
+	rv.State = finish.State
+	rv.ExitCode = finish.ExitCode
+	rv.GatePassed = finish.GatePassed
+	rv.GatingCount = finish.GatingCount
+	rv.Sources = sources
+	rv.Findings = findings
+	rv.OpenQuestions = finish.OpenQuestions
+	rv.FindingsTruncated = finish.FindingsTruncated
+	rv.StopReason = finish.StopReason
+	rv.FinishedAt = now
+
+	if err := applyReviewOutcomeEffects(ctx, tx, &rv, maxRounds, now); err != nil {
+		return domain.RequestReview{}, err
+	}
+	updated, err := json.Marshal(rv)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	res, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state=?, claim='', record=? WHERE id=? AND claim=?", string(rv.State), string(updated), rv.ID, claimed.Claim)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	if n != 1 {
+		return domain.RequestReview{}, ErrReviewClaimMismatch
+	}
+	return rv, tx.Commit()
+}
+
+// RecoverReviews reconciles any review rounds left running across a daemon crash
+// or shutdown, marking them interrupted and blocking coordinator until owner
+// inspection without blind automatic retries.
+func (s *Store) RecoverReviews(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasReviews, err := hasTable(ctx, tx, "request_reviews")
+	if err != nil || !hasReviews {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT record FROM request_reviews WHERE state='running' ORDER BY rowid")
+	if err != nil {
+		return err
+	}
+	var interrupted []domain.RequestReview
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		var rv domain.RequestReview
+		if err := json.Unmarshal(raw, &rv); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		interrupted = append(interrupted, rv)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, rv := range interrupted {
+		rv.State = domain.RequestReviewInterrupted
+		rv.GatePassed = false
+		rv.StopReason = "review interrupted by daemon restart; outcome unknown"
+		rv.FinishedAt = now
+		rec, err := json.Marshal(rv)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='interrupted', claim='', record=? WHERE id=?", string(rec), rv.ID); err != nil {
+			return err
+		}
+		if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {
+			return err
+		}
+		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) interrupted by daemon restart; outcome unknown. Inspect request and send coordinator an owner message before resuming.", rv.Round, rv.ID)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func loadUnservicedPendingReviews(ctx context.Context, tx *sql.Tx, servicedProjects map[string]bool) ([]domain.RequestReview, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT r.record, w.project_id
+ FROM request_reviews r
+ JOIN work_requests w ON w.id = r.request_id
+ WHERE r.state = 'pending'
+ ORDER BY r.rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var unserviced []domain.RequestReview
+	for rows.Next() {
+		var raw []byte
+		var projectID string
+		if err := rows.Scan(&raw, &projectID); err != nil {
+			return nil, err
+		}
+		if servicedProjects[projectID] {
+			continue
+		}
+		var rv domain.RequestReview
+		if err := json.Unmarshal(raw, &rv); err != nil {
+			return nil, err
+		}
+		unserviced = append(unserviced, rv)
+	}
+	return unserviced, rows.Err()
+}
+
+// ReconcileUnservicedReviews fails closed any saved pending revmux reviews
+// whose projects have no configured trusted revmux worker on daemon startup.
+func (s *Store) ReconcileUnservicedReviews(ctx context.Context, servicedProjects map[string]bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasReviews, err := hasTable(ctx, tx, "request_reviews")
+	if err != nil || !hasReviews {
+		return err
+	}
+	unserviced, err := loadUnservicedPendingReviews(ctx, tx, servicedProjects)
+	if err != nil {
+		return err
+	}
+	if len(unserviced) == 0 {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, rv := range unserviced {
+		rv.State = domain.RequestReviewError
+		rv.GatePassed = false
+		rv.StopReason = "trusted revmux review worker is not configured for project on daemon startup"
+		rv.FinishedAt = now
+		rec, err := json.Marshal(rv)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='error', claim='', record=? WHERE id=? AND state='pending'", string(rec), rv.ID); err != nil {
+			return err
+		}
+		if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {
+			return err
+		}
+		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped on daemon startup: trusted revmux review worker is not configured for project. Configure revmux for this project and send coordinator an owner message before resuming.", rv.Round, rv.ID)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

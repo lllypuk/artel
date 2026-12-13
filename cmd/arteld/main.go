@@ -36,6 +36,7 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 		return 2
 	}
 	var config acp.Config
+	var servicedReviews map[string]bool
 	if *acpPath != "" {
 		var err error
 		config, err = acp.ReadConfig(*acpPath)
@@ -43,6 +44,7 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 			_, _ = fmt.Fprintln(errOut, "arteld:", err)
 			return 1
 		}
+		servicedReviews = app.ServicedReviewProjectsFromACP(config)
 	}
 	if err := local.ListenAddress(*address); err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", err)
@@ -75,7 +77,7 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot initialize database")
 		return 1
 	}
-	cleanupLock, err := reconcileStartupACP(ctx, paths.DataDir, database, *acpPath != "")
+	cleanupLock, err := reconcileStartupACP(ctx, paths.DataDir, database, *acpPath != "", servicedReviews)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
 		return 1
@@ -85,6 +87,7 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 	}
 	forbidden := app.WorkspaceForbiddenRoots(paths, instance, config)
 	workspaces := app.NewRequestWorkspaces(database, paths.DataDir, forbidden...)
+	workspaces.SetReviewPolicies(app.ReviewPoliciesFromACP(config))
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", *address)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot bind local API")
@@ -102,9 +105,11 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 	}
 	err = serveListeners(workerCtx, listener, database, workspaces, token, *observerPath, out, startWorkers)
 	cancel()
-	if done != nil && <-done != nil {
-		_, _ = fmt.Fprintln(errOut, "arteld: ACP assignment storage unavailable")
-		return 1
+	if done != nil {
+		if workerErr := <-done; workerErr != nil {
+			_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(workerErr))
+			return 1
+		}
 	}
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: local API or observer socket unavailable")
@@ -113,12 +118,16 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 	return 0
 }
 
-func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool) (*os.File, error) {
+func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool, servicedReviews map[string]bool) (*os.File, error) {
 	cleanupLock, err := acp.AcquireCleanupLock(ctx, dataDir)
 	if err != nil {
 		return nil, err
 	}
 	if err = database.RecoverACP(ctx); err != nil {
+		_ = cleanupLock.Close()
+		return nil, err
+	}
+	if err = database.ReconcileUnservicedReviews(ctx, servicedReviews); err != nil {
 		_ = cleanupLock.Close()
 		return nil, err
 	}

@@ -55,7 +55,139 @@ def options():
 def cli(command, *args):
     return json.loads(subprocess.check_output(
         [os.environ["ARTEL_ACP_CLI"], "requests", command, "--endpoint",
-         os.environ["ARTEL_ACP_ENDPOINT"], *args], text=True, timeout=5))
+         os.environ["ARTEL_ACP_ENDPOINT"], *args], text=True, timeout=15))
+
+
+def cli_expect_fail(command, *args):
+    res = subprocess.run(
+        [os.environ["ARTEL_ACP_CLI"], "requests", command, "--endpoint",
+         os.environ["ARTEL_ACP_ENDPOINT"], *args],
+        text=True, capture_output=True, timeout=15, check=False,
+    )
+    assert res.returncode != 0, f"expected {command} {args} to fail, got 0: {res.stdout}"
+
+
+def review_pilot(request, cards, messages):
+    goal = request["goal"]
+    if role == "coordinator":
+        if request["state"] == "todo":
+            started = cli("start")
+            assert started["review_required"] is True, started
+            if goal.startswith("Review clean 3-card:"):
+                c1 = cli("add-card", "--title", "Card 1")
+                c2 = cli("add-card", "--title", "Card 2", "--depends-on", c1["id"])
+                cli("add-card", "--title", "Card 3", "--depends-on", c2["id"])
+            elif goal.startswith("Review rework major:"):
+                ca = cli("add-card", "--title", "Card A")
+                cli("add-card", "--title", "Card B", "--depends-on", ca["id"])
+            elif goal.startswith("Review degraded retry:"):
+                cli("add-card", "--title", "Card D")
+            else:
+                raise AssertionError(f"unexpected review goal: {goal}")
+            return
+
+        for card in cards:
+            if card["state"] == "development":
+                asked = [m for m in messages if m["author"] == card["id"] and m["recipient"] == "coordinator"]
+                replied = [m for m in messages if m["author"] == "coordinator" and m["recipient"] == card["id"]]
+                if len(asked) > len(replied):
+                    cli("message", "--recipient", card["id"], "--text", f"Proceed on {card['title']}")
+                    return
+
+        for card in cards:
+            if card["state"] == "review":
+                cli("move", "--card", card["id"], "--state", "done",
+                    "--expected-version", str(card["version"]), "--reason", f"Verified {card['title']}")
+                return
+
+        assert all(c["state"] == "done" for c in cards), cards
+        reviews = cli("reviews")["items"]
+        card_ver_args = []
+        for c in cards:
+            card_ver_args.extend(["--card-version", f"{c['id']}@{c['version']}"])
+
+        if not reviews:
+            if goal.startswith("Review clean 3-card:"):
+                for name in ("card1.txt", "card2.txt", "card3.txt"):
+                    assert Path(name).read_text(encoding="utf-8").strip() == name
+                Path("integration.txt").write_text("integrated 3 cards\n", encoding="utf-8")
+                subprocess.run(["git", "add", "integration.txt"], check=True)
+                subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                "commit", "-qm", "integrate 3 cards", "--", "integration.txt"], check=True)
+            tip = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            cli_expect_fail("close", "--revision", tip, "--verification", "cannot close before revmux", *card_ver_args)
+            cli("request-review", "--revision", tip, "--verification", f"scenario verified at {tip}", *card_ver_args)
+            return
+
+        latest = cli("review", "--review", reviews[-1]["id"])
+        tip = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        if latest["state"] == "passed":
+            assert latest["head_revision"] == tip
+            cli("close", "--revision", tip, "--verification", f"verified after revmux at {tip}", *card_ver_args)
+            return
+        if latest["state"] == "failed":
+            assert latest["findings"] and latest["findings"][0]["severity"] == "major"
+            assert latest["findings"][0]["file"] == "a.txt"
+            if latest["head_revision"] != tip:
+                assert Path("a.txt").read_text(encoding="utf-8") == "v2-fixed\n"
+                cli("request-review", "--revision", tip, "--verification", f"re-verified scenario at {tip}", *card_ver_args)
+                return
+            cli_expect_fail("close", "--revision", tip, "--verification", "cannot close on failed revmux", *card_ver_args)
+            card_a = next(c for c in cards if c["title"] == "Card A")
+            assert card_a["state"] == "done"
+            cli("move", "--card", card_a["id"], "--state", "development",
+                "--expected-version", str(card_a["version"]), "--reason", "Fix major finding in a.txt")
+            cli("message", "--recipient", card_a["id"], "--text", "Fix major: a.txt")
+            return
+        if latest["state"] == "degraded":
+            assert latest["sources"]["degraded"] == ["peer"]
+            cli_expect_fail("close", "--revision", tip, "--verification", "cannot close on degraded revmux", *card_ver_args)
+            cli_expect_fail("request-review", "--revision", tip, "--verification", "blind retry blocked", *card_ver_args)
+            cli("request-review", "--revision", tip, "--verification", f"explicit retry after degraded at {tip}",
+                "--retry-of", latest["id"], *card_ver_args)
+            return
+        raise AssertionError(f"unexpected review state: {latest}")
+
+    card = cards[0]
+
+    def move(state, *args):
+        return cli("move", "--card", role, "--state", state, "--expected-version", str(card["version"]), *args)
+
+    if card["state"] == "planned":
+        move("development")
+        cli("message", "--recipient", "coordinator", "--text", f"Spec for {card['title']}?")
+        return
+
+    assert card["state"] == "development"
+    dev_msgs = [m for m in messages if m["author"] == "coordinator" and m["recipient"] == role]
+    assert dev_msgs, messages
+    reply = dev_msgs[-1]
+    if goal.startswith("Review clean 3-card:"):
+        idx = card["title"].split()[-1]
+        filename = f"card{idx}.txt"
+        Path(filename).write_text(f"{filename}\n", encoding="utf-8")
+    elif goal.startswith("Review rework major:"):
+        if card["title"] == "Card A":
+            filename = "a.txt"
+            if reply["text"] == "Fix major: a.txt":
+                assert card["revision"] == ""
+                Path(filename).write_text("v2-fixed\n", encoding="utf-8")
+            else:
+                Path(filename).write_text("v1-buggy\n", encoding="utf-8")
+        else:
+            filename = "b.txt"
+            Path(filename).write_text("ok\n", encoding="utf-8")
+    elif goal.startswith("Review degraded retry:"):
+        filename = "deg.txt"
+        Path(filename).write_text("degraded test\n", encoding="utf-8")
+    else:
+        raise AssertionError(f"unexpected review goal: {goal}")
+
+    subprocess.run(["git", "add", filename], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", f"commit {filename}", "--", filename], check=True)
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    move("review", "--revision", rev)
 
 
 def worktree_pilot(request, cards, messages):
@@ -174,6 +306,9 @@ def pilot():
     if acceptance and request["goal"].startswith("Worktree "):
         worktree_pilot(request, cards, messages)
         return
+    if acceptance and request["goal"].startswith("Review "):
+        review_pilot(request, cards, messages)
+        return
     stats_e2e = mode == "stats-e2e"
     per_request = acceptance or stats_e2e
     review_return = acceptance or (stats_e2e and request["goal"] == "Completed with partial usage")
@@ -203,6 +338,8 @@ def pilot():
             rev = card["revision"]
             content = subprocess.check_output(["git", "show", f"{rev}:{filename}"], text=True)
             if review_return and content == value:
+                cli("move", "--card", card["id"], "--state", "development",
+                    "--expected-version", str(card["version"]), "--reason", "Review: add a final newline.")
                 cli("message", "--recipient", card["id"], "--text", "Review: add a final newline.")
                 return
             assert content == value + ("\n" if review_return else "")
@@ -230,14 +367,13 @@ def pilot():
 
     reply = messages[-1]
     assert reply["recipient"] == role and reply["author"] == "coordinator"
-    correction = card["state"] == "review"
+    assert card["state"] == "development"
+    correction = reply["text"] == "Review: add a final newline."
     if correction:
-        assert reply["text"] == "Review: add a final newline."
-        card = move("development")
+        assert card["revision"] == ""
         with open(filename, "a", encoding="utf-8") as result:
             result.write("\n")
     else:
-        assert card["state"] == "development"
         with open(filename, "x", encoding="utf-8") as result:
             result.write(reply["text"])
     subprocess.run(["git", "add", filename], check=True)

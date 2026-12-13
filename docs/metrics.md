@@ -74,10 +74,10 @@ At `as_of`, `live` exposes five operational queues/states plus summary counts:
 
 - `review_submissions`: transitions with `to = 'review'` in the window.
 - `review_returns`: transitions with `from = 'review'` and `to = 'development'` in the window.
-- `rework_returns`: transitions from `review | testing | pull_request | release` to `development` in the window.
+- `rework_returns`: transitions from `review | testing | pull_request | release | done` to `development` in the window.
 - Completed-card cohort (`completed_cards` in window):
   - `reviewed_completed_cards`: completed cards with at least one `"review"` submission over their lifetime.
-  - `unreviewed_completed_cards`: completed cards with zero `"review"` submissions (e.g., direct coordinator intervention to `"done"`).
+  - `unreviewed_completed_cards`: completed cards with zero `"review"` submissions (e.g., historical pre-hardening records without a `"review"` transition).
   - `first_pass_accepted_cards`: reviewed completed cards with `submissions == 1` and `rework_returns == 0`.
   - `first_pass_acceptance_rate`: `first_pass_accepted_cards / reviewed_completed_cards` (`null` when `reviewed_completed_cards == 0`).
   - `completed_review_iterations`: total `"review"` submissions across `reviewed_completed_cards`.
