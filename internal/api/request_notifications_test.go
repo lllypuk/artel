@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -424,6 +425,7 @@ func TestRecordNotificationAttemptContractAndValidation(t *testing.T) {
 	}
 
 	assertValidAttemptBodiesContractAndHTTP(t, f, router, bind, claimed)
+	assertClaimConflictSchemaContract(t, router)
 }
 
 func assertValidAttemptBodiesContractAndHTTP(t *testing.T, f workAPI, router routers.Router, bind domain.NotificationBinding, first domain.NotificationClaimResult) {
@@ -514,45 +516,216 @@ func assertHTTPSessionSerializationAcrossRequests(t *testing.T, f workAPI) {
 	sessShared := uuid.NewV4().String()
 	sessOther := uuid.NewV4().String()
 
-	spawnPending := func(sessID string) (domain.NotificationBinding, domain.RequestNotification) {
-		p, _, _ := gitEventProject(t, f.store)
-		req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
-			"project_id": p, "goal": "Serialize",
-		}, 200))
-		coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, 200))
-		f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200)
-		b := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-			"client": "codex", "session_id": sessID,
-		}, 200))
-		f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/decisions", uuid.NewV4().String(), map[string]any{
-			"question": "Q", "scope": "S", "options": []string{"A", "B"}, "recommendation": "A",
-		}, 200)
-		page := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+b.ID, "", nil, 200))
-		return b, page.Notifications[0]
-	}
+	b1, n1, req1, dec1, coord1 := spawnPendingHTTPNotification(t, f, sessShared, "SECRET_SESSION_BLOCK")
+	b2, n2, _, _, _ := spawnPendingHTTPNotification(t, f, sessShared, "SECOND_SESSION")
+	b3, n3, _, _, _ := spawnPendingHTTPNotification(t, f, sessOther, "OTHER_SESSION")
 
-	b1, n1 := spawnPending(sessShared)
-	b2, n2 := spawnPending(sessShared)
-	b3, n3 := spawnPending(sessOther)
-
+	// Live delivering claim on n1 blocks n2 with blocking_notification_id=n1.ID and no leakage or mutation.
 	c1 := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+n1.ID+"/claim", uuid.NewV4().String(), map[string]any{
 		"expected_version": n1.Version, "binding_id": b1.ID, "session_id": sessShared,
 	}, 200))
-	f.call(f.owner, "POST", "/acp/v1/notifications/"+n2.ID+"/claim", uuid.NewV4().String(), map[string]any{
-		"expected_version": n2.Version, "binding_id": b2.ID, "session_id": sessShared,
-	}, 409)
-	det2 := workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+n2.ID, "", nil, 200))
-	if det2.Notification.State != domain.NotificationStatePending || det2.Notification.Version != 1 || det2.Notification.AttemptCount != 0 || len(det2.Attempts) != 0 {
-		t.Fatalf("busy session claim mutated n2: %+v", det2)
-	}
+	assertHTTPClaimSessionBlocked(t, f, n2, b2.ID, sessShared, n1.ID, []string{"SECRET_SESSION_BLOCK", req1.ID, sessShared})
+	assertHTTPClaimNonReservationRejections(t, f, n1, n2, b1.ID, b2.ID, sessShared, coord1)
 
+	// Other session proceeds independently; finishing n1 unblocks n2.
 	c3 := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+n3.ID+"/claim", uuid.NewV4().String(), map[string]any{
 		"expected_version": n3.Version, "binding_id": b3.ID, "session_id": sessOther,
 	}, 200))
 	f.call(f.owner, "POST", "/acp/v1/notifications/"+n3.ID+"/attempts/"+c3.Attempt.ID, uuid.NewV4().String(), map[string]any{"outcome": "queued"}, 200)
 	f.call(f.owner, "POST", "/acp/v1/notifications/"+n1.ID+"/attempts/"+c1.Attempt.ID, uuid.NewV4().String(), map[string]any{"outcome": "queued"}, 200)
 
-	f.call(f.owner, "POST", "/acp/v1/notifications/"+n2.ID+"/claim", uuid.NewV4().String(), map[string]any{
+	c2 := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+n2.ID+"/claim", uuid.NewV4().String(), map[string]any{
 		"expected_version": n2.Version, "binding_id": b2.ID, "session_id": sessShared,
+	}, 200))
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+n2.ID+"/attempts/"+c2.Attempt.ID, uuid.NewV4().String(), map[string]any{"outcome": "queued"}, 200)
+
+	assertHTTPDaemonRestartReservation(t, f, uuid.NewV4().String(), sessOther)
+	_ = dec1
+}
+
+func spawnPendingHTTPNotification(t *testing.T, f workAPI, sessID, secretMarker string) (domain.NotificationBinding, domain.RequestNotification, domain.Request, domain.RequestDecision, app.RequestCredential) {
+	t.Helper()
+	p, _, _ := gitEventProject(t, f.store)
+	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": p, "goal": "Serialize " + secretMarker,
+	}, 200))
+	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, 200))
+	f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200)
+	b := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+		"client": "codex", "session_id": sessID,
+	}, 200))
+	dec := workDecode[domain.RequestDecision](t, f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/decisions", uuid.NewV4().String(), map[string]any{
+		"question": secretMarker + "_QUESTION", "scope": secretMarker + "_SCOPE", "options": []string{"A", "B"}, "recommendation": "A",
+	}, 200))
+	page := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+b.ID, "", nil, 200))
+	return b, page.Notifications[0], req, dec, coord
+}
+
+func assertHTTPClaimSessionBlocked(t *testing.T, f workAPI, nTarget domain.RequestNotification, bindingID, sessID, wantBlockingID string, forbidden []string) {
+	t.Helper()
+	body := f.call(f.owner, "POST", "/acp/v1/notifications/"+nTarget.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": nTarget.Version, "binding_id": bindingID, "session_id": sessID,
+	}, 409)
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["code"] != "conflict" || raw["blocking_notification_id"] != wantBlockingID {
+		t.Fatalf("unexpected blocked claim 409 payload: %s", body)
+	}
+	if _, hasVer := raw["current_version"]; hasVer {
+		t.Fatalf("session-blocked 409 must omit current_version: %s", body)
+	}
+	msg, _ := raw["message"].(string)
+	if strings.TrimSpace(msg) == "" {
+		t.Fatalf("missing message in blocked claim 409: %s", body)
+	}
+	for _, needle := range forbidden {
+		if strings.Contains(msg, needle) {
+			t.Fatalf("blocked claim message leaked %q: %s", needle, body)
+		}
+	}
+	det := workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+nTarget.ID, "", nil, 200))
+	if det.Notification.State != domain.NotificationStatePending || det.Notification.Version != nTarget.Version ||
+		det.Notification.AttemptCount != 0 || len(det.Attempts) != 0 {
+		t.Fatalf("blocked session claim mutated target: %+v", det)
+	}
+}
+
+func assertHTTPClaimNonReservationRejections(t *testing.T, f workAPI, nDelivering, nPending domain.RequestNotification, bDelivering, bPending, sessID string, nonOwner app.RequestCredential) {
+	t.Helper()
+	claimBody := `{"expected_version":1,"binding_id":"` + bPending + `","session_id":"` + sessID + `"}`
+	for _, cred := range []app.RequestCredential{{}, nonOwner} {
+		unauth := callOwnerRaw(t, f.handler, cred, "POST", "/acp/v1/notifications/"+nPending.ID+"/claim", claimBody, uuid.NewV4().String(), 401)
+		if strings.Contains(string(unauth), "blocking_notification_id") {
+			t.Fatalf("unauthorized 401 leaked blocking_notification_id: %s", unauth)
+		}
+	}
+	// Wrong expected_version on pending nPending -> version conflict with current_version and no blocking_notification_id.
+	verErr := f.call(f.owner, "POST", "/acp/v1/notifications/"+nPending.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": 99, "binding_id": bPending, "session_id": sessID,
+	}, 409)
+	assertNoBlockingIDField(t, verErr, true)
+	// Mismatched session_id and claiming already-delivering nDelivering -> generic 409 without blocking_notification_id.
+	sessMismatch := f.call(f.owner, "POST", "/acp/v1/notifications/"+nPending.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": nPending.Version, "binding_id": bPending, "session_id": uuid.NewV4().String(),
+	}, 409)
+	assertNoBlockingIDField(t, sessMismatch, false)
+	selfClaim := f.call(f.owner, "POST", "/acp/v1/notifications/"+nDelivering.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": nDelivering.Version + 1, "binding_id": bDelivering, "session_id": sessID,
+	}, 409)
+	assertNoBlockingIDField(t, selfClaim, false)
+}
+
+func assertNoBlockingIDField(t *testing.T, body []byte, wantCurrentVersion bool) {
+	t.Helper()
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := raw["blocking_notification_id"]; has {
+		t.Fatalf("unexpected blocking_notification_id on non-reservation 409: %s", body)
+	}
+	if _, hasVer := raw["current_version"]; wantCurrentVersion && !hasVer {
+		t.Fatalf("expected current_version on version conflict: %s", body)
+	}
+}
+
+func assertHTTPDaemonRestartReservation(t *testing.T, f workAPI, sessShared, sessOther string) {
+	t.Helper()
+	bA, nA, reqA, decA, _ := spawnPendingHTTPNotification(t, f, sessShared, "HTTP_RESTART_SECRET")
+	bB, nB, _, _, _ := spawnPendingHTTPNotification(t, f, sessShared, "HTTP_RESTART_WAIT")
+	bC, nC, _, _, _ := spawnPendingHTTPNotification(t, f, sessOther, "HTTP_RESTART_OTHER")
+
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+nA.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": nA.Version, "binding_id": bA.ID, "session_id": sessShared,
 	}, 200)
+
+	// Simulate daemon restart while A was delivering without recording attempt.
+	f.reopen()
+	if err := f.store.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	detA := workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+nA.ID, "", nil, 200))
+	if detA.Notification.State != domain.NotificationStateUnknown || detA.Notification.UnknownReason != domain.NotificationUnknownDaemonRestart {
+		t.Fatalf("expected unknown/daemon_restart after restart: %+v", detA)
+	}
+
+	assertHTTPClaimSessionBlocked(t, f, nB, bB.ID, sessShared, nA.ID, []string{"HTTP_RESTART_SECRET", reqA.ID, sessShared})
+
+	cC := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+nC.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": nC.Version, "binding_id": bC.ID, "session_id": sessOther,
+	}, 200))
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+nC.ID+"/attempts/"+cC.Attempt.ID, uuid.NewV4().String(), map[string]any{"outcome": "queued"}, 200)
+
+	// Answering decision A leaves A unresolved and still holding sessShared until explicit resolve.
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqA.ID+"/decisions/"+decA.ID+"/answer", uuid.NewV4().String(), map[string]string{"choice": "A"}, 200)
+	assertHTTPClaimSessionBlocked(t, f, nB, bB.ID, sessShared, nA.ID, []string{"HTTP_RESTART_SECRET", reqA.ID, sessShared})
+
+	detA = workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+nA.ID, "", nil, 200))
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+nA.ID+"/resolve", uuid.NewV4().String(), map[string]any{
+		"action": "dismissed", "expected_version": detA.Notification.Version,
+	}, 200)
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+nB.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": nB.Version, "binding_id": bB.ID, "session_id": sessShared,
+	}, 200)
+}
+
+func validateResponseContract(t *testing.T, router routers.Router, path string, status int, body string) error {
+	t.Helper()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewBufferString(`{}`))
+	r.URL.Scheme = "http"
+	r.URL.Host = "127.0.0.1:7331"
+	r.Host = r.URL.Host
+	r.Header.Set("Idempotency-Key", uuid.NewV4().String())
+	r.Header.Set("Content-Type", "application/json")
+	route, params, err := router.FindRoute(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := &openapi3filter.RequestValidationInput{
+		Request: r, PathParams: params, Route: route,
+		Options: &openapi3filter.Options{AuthenticationFunc: openapi3filter.NoopAuthenticationFunc},
+	}
+	hdr := http.Header{"Content-Type": []string{"application/json"}}
+	out := &openapi3filter.ResponseValidationInput{
+		RequestValidationInput: in,
+		Status:                 status,
+		Header:                 hdr,
+		Options:                &openapi3filter.Options{IncludeResponseStatus: true},
+	}
+	out.SetBodyBytes([]byte(body))
+	return openapi3filter.ValidateResponse(t.Context(), out)
+}
+
+func assertClaimConflictSchemaContract(t *testing.T, router routers.Router) {
+	t.Helper()
+	notifID := uuid.NewV4().String()
+	blockID := uuid.NewV4().String()
+	claimPath := "/acp/v1/notifications/" + notifID + "/claim"
+	validBodies := []string{
+		`{"code":"conflict","message":"blocked","blocking_notification_id":"` + blockID + `"}`,
+		`{"code":"conflict","message":"version conflict","current_version":2}`,
+		`{"code":"conflict","message":"notification is not pending"}`,
+	}
+	for _, body := range validBodies {
+		if err := validateResponseContract(t, router, claimPath, http.StatusConflict, body); err != nil {
+			t.Fatalf("expected OpenAPI acceptance for %s: %v", body, err)
+		}
+	}
+	invalidBodies := []string{
+		`{"code":"conflict","message":"both","current_version":2,"blocking_notification_id":"` + blockID + `"}`,
+		`{"code":"invalid_request","message":"bad code","blocking_notification_id":"` + blockID + `"}`,
+		`{"code":"conflict","message":"empty id","blocking_notification_id":""}`,
+		`{"code":"conflict","message":"wrong type","blocking_notification_id":123}`,
+	}
+	for _, body := range invalidBodies {
+		if err := validateResponseContract(t, router, claimPath, http.StatusConflict, body); err == nil {
+			t.Fatalf("expected OpenAPI rejection for %s", body)
+		}
+	}
+	otherPath := "/acp/v1/notifications/" + notifID + "/resolve"
+	if err := validateResponseContract(t, router, otherPath, http.StatusConflict, `{"code":"conflict","message":"leak","blocking_notification_id":"`+blockID+`"}`); err == nil {
+		t.Fatal("expected non-claim Error schema to reject blocking_notification_id")
+	}
 }

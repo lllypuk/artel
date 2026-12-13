@@ -156,6 +156,29 @@ func assertDomainErrorCode(t *testing.T, err error, wantCode string) {
 	}
 }
 
+func assertSessionBlockedError(t *testing.T, err error, wantBlockingID string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected session-blocked conflict with %s, got nil", wantBlockingID)
+	}
+	var de *domain.Error
+	if !errors.As(err, &de) {
+		t.Fatalf("expected *domain.Error, got %T (%v)", err, err)
+	}
+	if de.Code != "conflict" || de.BlockingNotificationID != wantBlockingID || de.CurrentVersion != 0 || strings.TrimSpace(de.Message) == "" {
+		t.Fatalf("unexpected session-blocked error %+v, want blocking_notification_id=%s", de, wantBlockingID)
+	}
+}
+
+func assertConflictWithoutBlockingID(t *testing.T, err error) {
+	t.Helper()
+	assertDomainErrorCode(t, err, "conflict")
+	var de *domain.Error
+	if errors.As(err, &de) && de.BlockingNotificationID != "" {
+		t.Fatalf("unexpected blocking_notification_id on generic conflict: %+v", de)
+	}
+}
+
 func TestRequestNotificationsV14UpgradeAndRollback(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v14.sqlite")
 	before := buildV14Database(t, path)
@@ -1214,12 +1237,18 @@ func TestClaimNotificationSerializesSameSessionAcrossRequests(t *testing.T) {
 	winner, loser := raceSharedSessionClaim(t, b.s, n1, n2, sessShared)
 	assertNotifUntouchedPending(t, b.s, loser.ID)
 
-	// Repeat sequential claim on loser while winner is still delivering -> 409 conflict without mutating loser.
+	// Repeat sequential claim on loser while winner is still delivering -> 409 conflict with winner ID without mutating loser.
 	_, err := b.s.ClaimNotification(t.Context(), loser.ID, uuid.NewV4().String(), ClaimNotificationInput{
 		ExpectedVersion: loser.Version, BindingID: loser.BindingID, SessionID: sessShared, ReceiverID: "rx-seq",
 	})
-	assertDomainErrorCode(t, err, "conflict")
+	assertSessionBlockedError(t, err, winner.Notification.ID)
 	assertNotifUntouchedPending(t, b.s, loser.ID)
+
+	// Claiming already-delivering winner itself fails as generic conflict without blocking_notification_id.
+	_, err = b.s.ClaimNotification(t.Context(), winner.Notification.ID, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: winner.Notification.Version, BindingID: winner.Notification.BindingID, SessionID: sessShared, ReceiverID: "rx-self",
+	})
+	assertConflictWithoutBlockingID(t, err)
 
 	// Different session proceeds concurrently with zero interference.
 	cOther := mustClaimNotif(t, b.s, n3, "rx-other")
@@ -1268,10 +1297,10 @@ func raceSharedSessionClaim(t *testing.T, s *Store, n1, n2 domain.RequestNotific
 	wg.Wait()
 	switch {
 	case results[0].err == nil && results[1].err != nil:
-		assertDomainErrorCode(t, results[1].err, "conflict")
+		assertSessionBlockedError(t, results[1].err, results[0].res.Notification.ID)
 		return results[0].res, results[1].n
 	case results[1].err == nil && results[0].err != nil:
-		assertDomainErrorCode(t, results[0].err, "conflict")
+		assertSessionBlockedError(t, results[0].err, results[1].res.Notification.ID)
 		return results[1].res, results[0].n
 	default:
 		t.Fatalf("expected 1 winner and 1 conflict: r0=%+v r1=%+v", results[0], results[1])
@@ -1289,4 +1318,165 @@ func assertNotifUntouchedPending(t *testing.T, s *Store, notifID string) {
 		det.Notification.AttemptCount != 0 || len(det.Attempts) != 0 {
 		t.Fatalf("busy session mutated pending notification: %+v", det)
 	}
+}
+
+func spawnBoundDecisionNotif(t *testing.T, b *reviewStoreBoard, sessID, marker string) (string, domain.RequestDecision, domain.RequestNotification) {
+	t.Helper()
+	reqID := b.startWithReadyWorkspace()
+	mustPutBinding(t, b.s, reqID, sessID, nil)
+	dec := mustAskDecision(t, b, reqID, marker)
+	n := mustListNotifs(t, b.s, NotificationQuery{RequestID: reqID, State: domain.NotificationStatePending}).Notifications[0]
+	return reqID, dec, n
+}
+
+func TestNotificationDaemonRestartHoldsSessionReservationUntilResolve(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	sessShared := uuid.NewV4().String()
+	sessOther := uuid.NewV4().String()
+
+	reqA, decA, nA := spawnBoundDecisionNotif(t, b, sessShared, "restart-A")
+	_, _, nB := spawnBoundDecisionNotif(t, b, sessShared, "restart-B")
+	_, _, nC := spawnBoundDecisionNotif(t, b, sessOther, "restart-C")
+
+	// Claim A (delivering) -> daemon restart reconciles A to unknown/daemon_restart.
+	mustClaimNotif(t, b.s, nA, "rx-restart-a")
+	if err := b.s.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	detA, err := b.s.GetNotification(t.Context(), nA.ID)
+	if err != nil || detA.Notification.State != domain.NotificationStateUnknown ||
+		detA.Notification.UnknownReason != domain.NotificationUnknownDaemonRestart ||
+		len(detA.Attempts) != 1 || detA.Attempts[0].State != domain.NotificationAttemptUnknown ||
+		detA.Attempts[0].UnknownReason != domain.NotificationUnknownDaemonRestart {
+		t.Fatalf("unexpected restart detail for A: %+v err=%v", detA, err)
+	}
+
+	// B on same session is blocked with blocking_notification_id=nA.ID without mutating B; C on another session proceeds.
+	_, err = b.s.ClaimNotification(t.Context(), nB.ID, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: nB.Version, BindingID: nB.BindingID, SessionID: sessShared, ReceiverID: "rx-b",
+	})
+	assertSessionBlockedError(t, err, nA.ID)
+	assertNotifUntouchedPending(t, b.s, nB.ID)
+
+	cC := mustClaimNotif(t, b.s, nC, "rx-c")
+	mustRecordAttempt(t, b.s, nC.ID, cC.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued})
+
+	// Answering decision A and revoking binding A leaves nA in unknown/daemon_restart and STILL holds sessShared.
+	mustAnswerDecision(t, b, reqA, decA)
+	bA, found, err := loadActiveBindingTxOrLookup(t, b.s, reqA)
+	if err != nil || !found {
+		t.Fatalf("load active binding: %+v err=%v", bA, err)
+	}
+	if _, err := b.s.DeleteNotificationBinding(t.Context(), reqA, uuid.NewV4().String(), &bA.Version); err != nil {
+		t.Fatal(err)
+	}
+	detA, err = b.s.GetNotification(t.Context(), nA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.s.ResolveNotification(t.Context(), nA.ID, uuid.NewV4().String(), ResolveNotificationInput{
+		Action: domain.NotificationResolvePending, ExpectedVersion: detA.Notification.Version,
+	})
+	assertConflictWithoutBlockingID(t, err)
+	_, err = b.s.ClaimNotification(t.Context(), nB.ID, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: nB.Version, BindingID: nB.BindingID, SessionID: sessShared, ReceiverID: "rx-b-after-answer",
+	})
+	assertSessionBlockedError(t, err, nA.ID)
+	assertNotifUntouchedPending(t, b.s, nB.ID)
+
+	// Explicit owner resolve(dismissed) clears unknown_reason, preserves history, and frees sessShared for B.
+	disA := mustResolveNotif(t, b.s, nA.ID, domain.NotificationResolveDismissed, detA.Notification.Version)
+	if disA.SupersededAt == nil || disA.DismissedAt == nil || disA.UnknownReason != "" {
+		t.Fatalf("expected dismissed with preserved superseded_at: %+v", disA)
+	}
+	detAAfter, err := b.s.GetNotification(t.Context(), nA.ID)
+	if err != nil || len(detAAfter.Attempts) != 1 || detAAfter.Attempts[0].Resolution != domain.NotificationResolveDismissed || detAAfter.Attempts[0].ResolvedAt == nil {
+		t.Fatalf("expected attempt resolution history on A: %+v err=%v", detAAfter, err)
+	}
+	cB := mustClaimNotif(t, b.s, nB, "rx-b-ok")
+	mustRecordAttempt(t, b.s, nB.ID, cB.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued})
+
+	assertRestartReservationAcrossRebindAndPriorResolution(t, b, sessShared, sessOther)
+}
+
+func loadActiveBindingTxOrLookup(t *testing.T, s *Store, reqID string) (domain.NotificationBinding, bool, error) {
+	t.Helper()
+	b, err := s.GetNotificationBinding(t.Context(), reqID)
+	if err != nil {
+		return domain.NotificationBinding{}, false, err
+	}
+	return b, b.Status == domain.NotificationBindingActive, nil
+}
+
+func assertRestartReservationAcrossRebindAndPriorResolution(t *testing.T, b *reviewStoreBoard, sessShared, sessOther string) {
+	t.Helper()
+	// Active-source rebind while unknown(daemon_restart): B2 remains blocked until A2 is explicitly resolved to replacement.
+	reqA2, _, nA2 := spawnBoundDecisionNotif(t, b, sessShared, "rebind-A2")
+	_, _, nB2 := spawnBoundDecisionNotif(t, b, sessShared, "rebind-B2")
+	mustClaimNotif(t, b.s, nA2, "rx-a2")
+	if err := b.s.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	bA2, _, err := loadActiveBindingTxOrLookup(t, b.s, reqA2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delRes, err := b.s.DeleteNotificationBinding(t.Context(), reqA2, uuid.NewV4().String(), &bA2.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revokedB domain.NotificationBinding
+	if err := json.Unmarshal(delRes.Body, &revokedB); err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.s.ClaimNotification(t.Context(), nB2.ID, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: nB2.Version, BindingID: nB2.BindingID, SessionID: sessShared, ReceiverID: "rx-b2-revoked",
+	})
+	assertSessionBlockedError(t, err, nA2.ID)
+	mustPutBinding(t, b.s, reqA2, sessOther, &revokedB.Version)
+	_, err = b.s.ClaimNotification(t.Context(), nB2.ID, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: nB2.Version, BindingID: nB2.BindingID, SessionID: sessShared, ReceiverID: "rx-b2-rebound",
+	})
+	assertSessionBlockedError(t, err, nA2.ID)
+
+	detA2, err := b.s.GetNotification(t.Context(), nA2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resA2 := mustResolveNotif(t, b.s, nA2.ID, domain.NotificationResolvePending, detA2.Notification.Version)
+	if resA2.ReplacementNotificationID == "" {
+		t.Fatalf("expected replacement notification on rebind resolve: %+v", resA2)
+	}
+	cB2 := mustClaimNotif(t, b.s, nB2, "rx-b2-free")
+	mustRecordAttempt(t, b.s, nB2.ID, cB2.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued})
+
+	// Second restart after an earlier resolved unknown(timeout): resolved_at != nil from attempt 1 must NOT bypass reservation.
+	_, _, nRepeat := spawnBoundDecisionNotif(t, b, sessShared, "repeat-A")
+	_, _, nPeer := spawnBoundDecisionNotif(t, b, sessShared, "repeat-B")
+	c1 := mustClaimNotif(t, b.s, nRepeat, "rx-r1")
+	unkTimeout := mustRecordAttempt(t, b.s, nRepeat.ID, c1.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptUnknown, UnknownReason: domain.NotificationUnknownTimeout,
+	})
+	// Timeout unknown does NOT hold session reservation, then attempt 2 + restart DOES hold it even with non-nil resolved_at.
+	cPeer := mustClaimNotif(t, b.s, nPeer, "rx-peer-during-timeout")
+	mustRecordAttempt(t, b.s, nPeer.ID, cPeer.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureSessionBusy,
+	})
+	reqAgain := mustResolveNotif(t, b.s, nRepeat.ID, domain.NotificationResolvePending, unkTimeout.Notification.Version)
+	mustClaimNotif(t, b.s, reqAgain, "rx-r2")
+	if err := b.s.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	detRepeat, err := b.s.GetNotification(t.Context(), nRepeat.ID)
+	if err != nil || detRepeat.Notification.ResolvedAt == nil || detRepeat.Notification.UnknownReason != domain.NotificationUnknownDaemonRestart {
+		t.Fatalf("expected non-nil prior resolved_at + daemon_restart: %+v err=%v", detRepeat, err)
+	}
+	nPeerCur := mustListNotifs(t, b.s, NotificationQuery{RequestID: nPeer.RequestID, State: domain.NotificationStatePending}).Notifications[0]
+	_, err = b.s.ClaimNotification(t.Context(), nPeerCur.ID, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: nPeerCur.Version, BindingID: nPeerCur.BindingID, SessionID: sessShared, ReceiverID: "rx-peer-blocked",
+	})
+	assertSessionBlockedError(t, err, nRepeat.ID)
+	mustResolveNotif(t, b.s, nRepeat.ID, domain.NotificationResolveDismissed, detRepeat.Notification.Version)
+	cPeerFree := mustClaimNotif(t, b.s, nPeerCur, "rx-peer-free")
+	mustRecordAttempt(t, b.s, nPeerCur.ID, cPeerFree.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued})
 }

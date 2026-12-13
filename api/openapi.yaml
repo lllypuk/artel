@@ -584,11 +584,15 @@ paths:
         Owner-only atomic claim of one pending notification for delivery. Checks expected_version,
         exact binding_id and session_id match, active binding status, absence of superseded_at,
         live source freshness (decision still open, block still active, or request done), and
-        cross-request per-session serialization (client, session_id must not already have a
-        delivering notification anywhere in arteld) inside one immediate SQLite transaction before
-        transitioning pending -> delivering and creating a unique attempt record. Returns HTTP 409
-        conflict without creating an attempt or mutating pending state/version when that session
-        is already delivering, while other sessions proceed independently.
+        cross-request per-session serialization inside one immediate SQLite transaction before
+        transitioning pending -> delivering and creating a unique attempt record. The (client,
+        session_id) reservation stays held across all requests (even after binding revocation/rebind
+        or source obsolescence) while any notification for that session is in delivering or
+        unresolved unknown (unknown_reason="daemon_restart") state until explicit owner
+        resolution. Returns HTTP 409 conflict without creating an attempt or mutating pending
+        state/version when that session holds a reservation—returning blocking_notification_id (the
+        blocking notification UUID without source text or other-request details)—while other
+        sessions proceed independently.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -603,6 +607,14 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/NotificationClaimResult'}
+        '409':
+          description: >-
+            Version/binding/state/source/idempotency conflict (Error without blocking_notification_id),
+            or active session reservation conflict (NotificationClaimSessionBlockedError with
+            code=conflict and blocking_notification_id).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationClaimConflictError'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/notifications/{notification}/attempts/{attempt}:
     parameters: [{$ref: '#/components/parameters/WorkNotificationID'}, {$ref: '#/components/parameters/WorkNotificationAttemptID'}]
@@ -665,14 +677,15 @@ paths:
         Owner-only explicit recovery for in-flight delivering (only after confirming the original
         receiver and child process have exited) or unknown notifications. A live
         delivering notification may transition only to unknown (action="unknown"), fencing the
-        open attempt as abandoned_attempt so late completions fail with HTTP 409. An unknown
-        notification may be resolved to pending (strictly rejected if superseded_at is set or
-        the live source is inactive; on a revoked/replaced binding it requires a current active
-        binding and no duplicate live source—returning HTTP 409 without reviving the revoked
-        binding—supersedes the old notification preserving its target/attempt history, and
-        atomically creates one pending replacement on the active binding linked via
+        open attempt as abandoned_attempt (and releasing its session reservation) so late completions
+        fail with HTTP 409. An unknown notification may be resolved to pending (strictly rejected if
+        superseded_at is set or the live source is inactive; on a revoked/replaced binding it
+        requires a current active binding and no duplicate live source—returning HTTP 409 without
+        reviving the revoked binding—supersedes the old notification preserving its target/attempt
+        history, and atomically creates one pending replacement on the active binding linked via
         replacement_notification_id), queued, confirmed, or dismissed without automatic blind
-        retries.
+        retries; resolving an unknown (daemon_restart) notification also releases its held
+        (client, session_id) reservation.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -1818,6 +1831,27 @@ components:
       properties:
         notification: {$ref: '#/components/schemas/RequestNotification'}
         attempt: {$ref: '#/components/schemas/NotificationAttempt'}
+    NotificationClaimSessionBlockedError:
+      type: object
+      additionalProperties: false
+      description: >-
+        Owner-only HTTP 409 conflict returned by claimWorkRequestNotification when another
+        notification holds the (client, session_id) reservation in delivering or unresolved
+        unknown(daemon_restart) state. Contains only the blocking notification UUID and a static
+        public message without source text or other-request details.
+      required: [code, message, blocking_notification_id]
+      properties:
+        code: {type: string, enum: [conflict]}
+        message: {type: string, description: 'Safe static public error; no SQL, internal paths, source text, or other-request details'}
+        blocking_notification_id: {type: string, format: uuid, minLength: 36, maxLength: 36, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'}
+    NotificationClaimConflictError:
+      description: >-
+        HTTP 409 response for claimWorkRequestNotification. Session reservation conflicts return
+        NotificationClaimSessionBlockedError; all other conflicts return Error without
+        blocking_notification_id.
+      oneOf:
+        - {$ref: '#/components/schemas/NotificationClaimSessionBlockedError'}
+        - {$ref: '#/components/schemas/Error'}
     RecordNotificationAttemptRetryableFailure:
       type: object
       additionalProperties: false

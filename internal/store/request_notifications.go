@@ -1287,18 +1287,32 @@ func checkNotificationClaimPreconditionsTx(ctx context.Context, tx *sql.Tx, n do
 	if !active {
 		return domain.Conflict("notification source is no longer active")
 	}
-	var sessionBusy bool
-	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS(
- SELECT 1 FROM request_notifications
- WHERE client=? AND session_id=? AND state='delivering'
-)`, n.Client, n.SessionID).Scan(&sessionBusy); err != nil {
+	return checkNotificationSessionReservationTx(ctx, tx, n.Client, n.SessionID)
+}
+
+func checkNotificationSessionReservationTx(ctx context.Context, tx *sql.Tx, client, sessionID string) error {
+	var blockingID, blockingState string
+	err := tx.QueryRowContext(ctx,
+		`SELECT id, state FROM request_notifications
+ WHERE client=? AND session_id=?
+   AND (state='delivering' OR (state='unknown' AND unknown_reason='daemon_restart'))
+ ORDER BY seq ASC LIMIT 1`,
+		client, sessionID).Scan(&blockingID, &blockingState)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if sessionBusy {
-		return domain.Conflict("another delivery is already in progress for this session")
+	msg := "another delivery is already in progress for this session"
+	if blockingState == domain.NotificationStateUnknown {
+		msg = "another delivery for this session requires explicit resolution after daemon restart"
 	}
-	return nil
+	return &domain.Error{
+		Code:                   "conflict",
+		Message:                msg,
+		BlockingNotificationID: blockingID,
+	}
 }
 
 func validateRecordAttemptInput(notificationID, attemptID, key string, in *RecordNotificationAttemptInput) error {
