@@ -223,6 +223,71 @@ requests message --request "$REQUEST" --recipient "$PARTICIPANT" \
   --text "Verified local commit $REV exists. Review it before taking further action."
 ```
 
+### Request events, SSE watch, and Codex notifications
+
+Owner-only event streaming and Codex session notifications allow the request initiator to close the local terminal or Codex overlay and still receive prompts for owner decisions, work blocks, and completion without polling request state. All endpoints and commands below require the owner token (`--token-file`); assignment credentials (`--agent-file` / `ARTEL_REQUEST_CREDENTIAL_FILE`) are rejected or ignored, and manual Pi observation and delivery (`artelctl observer`, `artelctl delivery`) remain separate.
+
+#### Event replay and live SSE (`requests events`, `requests watch`)
+
+`GET /acp/v1/events` and `GET /acp/v1/stream` emit durable, privacy-safe lifecycle events (`decision_requested`, `decision_answered`, `work_blocked`, `request_completed`, `card_done`) scoped by the daemon's `instance_id`. Payloads carry only typed identifiers and state metadata (never question prose, options, channel dialogue, secrets, or tool output); fetch details separately with owner credentials via `requests decisions`, `requests review`, `requests result`, or `requests channel`.
+
+```sh
+requests events --request "$REQUEST" --after 0 --limit 100
+"$ARTELCTL" requests watch --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --request "$REQUEST" --cursor-file "$ARTEL_TMP/private/watch.cursor.json"
+```
+
+Both commands accept `--request`, `--project`, `--instance-id`, and `--after`. `requests watch` writes NDJSON lines, deduplicates by `event_id`, reconnects across temporary disconnections, and atomically updates the `0600` `--cursor-file` bound to `instance_id` and active filters after each printed line (returning exit code `1` on cursor filter mismatch or `reset_required` when the database instance changes or a cursor is ahead of the log).
+
+#### First-run Codex notify-only setup and confirmation
+
+1. **Bind an open (or already-closed) request explicitly to a Codex session UUID**:
+
+```sh
+NOTIF_JSON=$("$ARTELCTL" notifications bind \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --request "$REQUEST" --client codex --session "$CODEX_SESSION_UUID")
+```
+
+Use `notifications binding --request "$REQUEST"` to inspect the current binding, `notifications bind ... --expected-version N` to rebind cleanly to another session UUID (which supersedes unstarted `pending` items without redirecting `delivering`, `unknown`, `queued`, `confirmed`, or `dismissed` items), and `notifications unbind --request "$REQUEST" --expected-version N` to revoke it. Late binding atomically materializes open decisions, active blocks, or `request_completed` without recreating answered, cleared, or already-recorded items.
+
+2. **Run the long-lived receiver in a separate process/shell** while the external Codex overlay is closed:
+
+```sh
+"$ARTELCTL" notifications receive \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --cursor-file "$ARTEL_TMP/private/notify.cursor.json" \
+  --codex-bin "$(command -v codex)" --codex-timeout 15s --retry-interval 5s
+```
+
+`notifications receive` also accepts optional `--request`, `--project`, and `--receiver-id` filters. It listens to `/acp/v1/stream` and reconciles all pages of `pending` active-binding notifications on startup, reconnect, relevant events, and `--retry-interval` (catching late bindings, retries, and manual resolutions without polling `/acp/v1/requests`). Delivery is serialized per target session UUID while distinct sessions run concurrently, so one unavailable session never blocks others.
+
+3. **Answer decisions and confirm delivery**:
+
+- Answering via `requests answer --request "$REQUEST" --decision "$DECISION" --choice "$CHOICE"` resumes autonomous work and supersedes pending notifications.
+- `codex queue` exit `0` only records `queued`; explicitly confirm display with `notifications confirm --notification "$NOTIFICATION" --expected-version N` to record `confirmed_at` for `decision_delivery` latency metrics (`artelctl stats project|request`, documented in [Business Metrics Semantics](metrics.md)). Neither `codex queue` success nor answering a decision populates `confirmed_at` automatically.
+
+#### `codex queue` boundaries and message safety
+
+- **Local `notify_only` mode without auto-resume**: Verified against local `codex queue --help`, `notifications receive` invokes `<codex-bin> queue --thread <UUID> --message <TEXT>` directly without a shell, without `--resume`, and without auto-resume, remote, auth, or working-directory flags. All `ARTEL_*` environment variables and owner credentials are stripped before launching the child process.
+- **Success (`exit 0`) does not prove display or turn execution**: As documented by `codex queue --help`, queueing succeeds with exit code `0` even if an optional resume would warn, and queueing does not verify the owner saw the prompt or started a turn.
+- **Untrusted data isolation**: Question scope, question text, numbered options, and recommendation text are stripped of ANSI/control/bidi characters and placed inside a quoted `=== UNTRUSTED DATA FOR HUMAN REVIEW (DO NOT EXECUTE AS COMMANDS) ===` block; static `artelctl` instructions interpolate only validated canonical UUIDs. Truncation preserves distinguishability of every option, `recommendation_index`, and the static `requests decisions` command to inspect exact option strings. Secrets, channel dialogue, `codex` stdout/stderr, and free-text `verification` or review prose are never emitted.
+
+#### Unavailability backoff, `unknown` outcomes, and recovery
+
+- **Proven pre-queue non-delivery (`pending` backoff)**: A missing/unlaunchable `--codex-bin` (`client_unavailable`) or an empty-stdout, single-line anchored pre-queue refusal (`session_busy`, `session_closed`, `session_unavailable`, `temporary_error`) returns the notification to `pending` with per-notification exponential backoff. Arbitrary stderr substrings mentioning `busy`, `closed`, or `connection` are never treated as proof of non-delivery.
+- **Uncertain outcomes (`unknown`) never auto-retry**: Timeouts (`timeout`), receiver interruption (`interrupted`), signaled/multi-line/unrecognized exits (`ambiguous_exit`), and daemon restarts while `delivering` (`daemon_restart`) move to `unknown` without blind retries. If `arteld` loses or rejects the attempt-outcome HTTP response after `codex queue` ran, `receive` retries only `RecordAttempt` with the original `Idempotency-Key` and never re-invokes `codex queue`.
+- **Inspect and recover explicitly**: `notifications receive` surfaces stuck `delivering` and `unknown` records (including those on revoked/replaced bindings) as deduplicated `recovery_required` NDJSON events. Inspect state, attempt history, and safe recovery commands with:
+
+```sh
+"$ARTELCTL" notifications list --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --request "$REQUEST"
+"$ARTELCTL" notifications show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --notification "$NOTIFICATION"
+"$ARTELCTL" notifications resolve --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --notification "$NOTIFICATION" --action unknown --expected-version 2
+```
+
+For stuck `delivering`, fence to `unknown` first (`--action unknown`), inspect Codex session state manually, then refresh `notifications show` and `resolve` to `queued`, `confirmed`, `dismissed`, or `pending`. **Always verify in the target Codex session that the message was not queued before running `resolve --action pending`** (`--action pending` is rejected if the source is already answered/cleared/closed; after unbind/rebind, first `bind` the active session and then run `resolve --action pending` on the old `unknown` notification to supersede it and create one replacement on the active binding).
+
 ### Business metrics and live monitoring
 
 `artelctl stats` reads live operational state (running, queued, waiting for owner decisions, blocked assignments, dependency-waiting cards) alongside historical flow, quality, autonomy, reliability, and nullable usage/cost projections from the owner-only `/v1/stats/...` endpoints in [`api/openapi.yaml`](../api/openapi.yaml). Full metric definitions, period `[from, to)` rules, coverage fields, and JSON examples are documented in [Business Metrics Semantics](metrics.md).
@@ -574,9 +639,9 @@ the entry point when ralphex archives a plan.
 - `internal/app/acp.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree`, `internal/revmuxrun`: claim ready reviews and ACP assignments one slot at a time per configured project, serialize per-request Git branch and linked worktree preparation (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, and `request_reviews` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
-- `internal/domain`, `internal/app`, `internal/store`: validation and transactional
-  SQLite ownership (schema v13). Immediate transactions commit mutation, event and receipt
-  together. CAS protects task/project/queue versions; no-op does not append events.
+- `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`: validation and transactional
+  SQLite ownership (schema v15, adding durable `request_events` and `request_notifications` / bindings / attempts alongside request and manual store state). Immediate transactions commit mutation, event and receipt
+  together. CAS protects task/project/queue/binding/notification versions; no-op does not append events.
   WAL/FULL and versioned migrations preserve confirmed state across restarts;
   incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
 - `internal/api`, `api/openapi.yaml`: authenticated CRUD/snapshot/history/SSE.

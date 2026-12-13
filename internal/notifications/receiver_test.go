@@ -1,0 +1,822 @@
+package notifications
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/api"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/requestevents"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+type recordedSend struct {
+	SessionID string
+	Message   string
+}
+
+type fakeSender struct {
+	mu      sync.Mutex
+	calls   []recordedSend
+	handler func(sessionID, message string, callNum int) SendResult
+}
+
+func (f *fakeSender) Send(_ context.Context, sessionID, message string) SendResult {
+	f.mu.Lock()
+	f.calls = append(f.calls, recordedSend{SessionID: sessionID, Message: message})
+	n := len(f.calls)
+	h := f.handler
+	f.mu.Unlock()
+	if h != nil {
+		return h(sessionID, message, n)
+	}
+	return SendResult{Outcome: domain.NotificationAttemptQueued}
+}
+
+func (f *fakeSender) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func (f *fakeSender) sessionCalls(sessionID string) []recordedSend {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []recordedSend
+	for _, c := range f.calls {
+		if c.SessionID == sessionID {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+type testNotifHarness struct {
+	t       *testing.T
+	dbPath  string
+	token   string
+	srv     *httptest.Server
+	host    string
+	mu      sync.Mutex
+	down    bool
+	hook    func(w http.ResponseWriter, r *http.Request, next http.Handler) bool
+	cancel  context.CancelFunc
+	store   *store.Store
+	handler http.Handler
+}
+
+func newTestNotifHarness(t *testing.T) *testNotifHarness {
+	t.Helper()
+	root := t.TempDir()
+	priv := filepath.Join(root, "priv")
+	if err := os.Mkdir(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	token, err := local.InitToken(filepath.Join(priv, "owner.token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(root, "data")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := &testNotifHarness{
+		t:      t,
+		dbPath: filepath.Join(dataDir, "artel.sqlite"),
+		token:  token,
+	}
+	h.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		down := h.down
+		handler := h.handler
+		hook := h.hook
+		h.mu.Unlock()
+		if down || handler == nil {
+			http.Error(w, "restarting", http.StatusServiceUnavailable)
+			return
+		}
+		if hook != nil && hook(w, r, handler) {
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	h.srv.Start()
+	h.host = strings.TrimPrefix(h.srv.URL, "http://")
+	h.start()
+	t.Cleanup(func() {
+		h.stop()
+		h.srv.Close()
+	})
+	return h
+}
+
+func (h *testNotifHarness) start() {
+	h.t.Helper()
+	s, err := store.Open(h.t.Context(), h.dbPath)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(h.t.Context())
+	handler := api.Protect(h.token, h.host, api.New(ctx, s))
+	h.mu.Lock()
+	h.store = s
+	h.cancel = cancel
+	h.handler = handler
+	h.down = false
+	h.mu.Unlock()
+}
+
+func (h *testNotifHarness) stop() {
+	h.mu.Lock()
+	h.down = true
+	cancel := h.cancel
+	s := h.store
+	h.cancel = nil
+	h.store = nil
+	h.handler = nil
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	h.srv.CloseClientConnections()
+	if s != nil {
+		if err := s.Close(); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+}
+
+func (h *testNotifHarness) client() *Client {
+	h.t.Helper()
+	c, err := NewClient(h.srv.URL, h.token)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(c.Close)
+	return c
+}
+
+func (h *testNotifHarness) eventClient() *requestevents.Client {
+	h.t.Helper()
+	c, err := requestevents.NewClient(h.srv.URL, h.token)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(c.Close)
+	return c
+}
+
+func initTempGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	run := func(args ...string) {
+		// #nosec G204 -- Test-only git fixture command in t.TempDir().
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = []string{"HOME=" + t.TempDir(), "PATH=/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-q")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("init\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "README.md")
+	run("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
+}
+
+func createTestProject(t *testing.T, s *store.Store) string {
+	t.Helper()
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.Mkdir(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initTempGitRepo(t, repo)
+	name := "NotifProj"
+	res, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action:   app.CreateProject,
+		Name:     &name,
+		RootPath: &repo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p domain.Project
+	if err := json.Unmarshal(res.Body, &p); err != nil {
+		t.Fatal(err)
+	}
+	return p.ID
+}
+
+func createStartedTestRequest(t *testing.T, s *store.Store, projID, goal string) domain.Request {
+	t.Helper()
+	res, err := s.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "create",
+		Actor:  domain.RequestOwner,
+	}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: projID,
+		Goal:      goal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(res.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), store.RequestTarget{
+		Action:    "start",
+		Actor:     domain.Coordinator,
+		RequestID: req.ID,
+	}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	return req
+}
+
+func askTestDecision(t *testing.T, s *store.Store, reqID, question string) domain.RequestDecision {
+	t.Helper()
+	res, err := s.MutateRequest(t.Context(), store.RequestTarget{
+		Action:    "ask",
+		Actor:     domain.Coordinator,
+		RequestID: reqID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		Question:       question,
+		Scope:          "API",
+		Options:        []string{"yes", "no"},
+		Recommendation: "yes",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec domain.RequestDecision
+	if err := json.Unmarshal(res.Body, &dec); err != nil {
+		t.Fatal(err)
+	}
+	return dec
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for: %s", desc)
+}
+
+func TestReceiverLiveLateBindingFilterAndConfirm(t *testing.T) {
+	h := newTestNotifHarness(t)
+	projID := createTestProject(t, h.store)
+	req1 := createStartedTestRequest(t, h.store, projID, "Req 1")
+	req2 := createStartedTestRequest(t, h.store, projID, "Req 2")
+	client := h.client()
+
+	sess1 := uuid.NewV4().String()
+	sess2 := uuid.NewV4().String()
+	if _, err := client.PutBinding(t.Context(), req1.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client: domain.NotificationClientCodex, SessionID: sess1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// On req2, ask decAnswered + decOpen BEFORE late binding, answer decAnswered.
+	decAnswered := askTestDecision(t, h.store, req2.ID, "Already answered?")
+	if _, err := h.store.MutateRequest(t.Context(), store.RequestTarget{
+		Action: "answer", Actor: domain.RequestOwner, RequestID: req2.ID, DecisionID: decAnswered.ID,
+	}, uuid.NewV4().String(), store.RequestInput{Choice: "yes"}); err != nil {
+		t.Fatal(err)
+	}
+	decOpen := askTestDecision(t, h.store, req2.ID, "Open late question?")
+
+	var events []ReceiverEvent
+	var evMu sync.Mutex
+	sender := &fakeSender{}
+	connected := make(chan struct{}, 1)
+
+	rec, err := NewReceiver(client, h.eventClient(), sender, ReceiverOptions{
+		RequestID:     req1.ID, // Filtered strictly to req1 first.
+		ReceiverID:    "test-recv-1",
+		RetryInterval: 50 * time.Millisecond,
+		BackoffMin:    20 * time.Millisecond,
+		BackoffMax:    100 * time.Millisecond,
+		OnConnect: func(string) {
+			select {
+			case connected <- struct{}{}:
+			default:
+			}
+		},
+		OnEvent: func(ev ReceiverEvent) error {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- rec.Run(ctx) }()
+	<-connected
+
+	// Emit dec1 on req1 and late-bind req2; receiver filtered to req1 must deliver only dec1.
+	dec1 := askTestDecision(t, h.store, req1.ID, "Live question?")
+	if _, err := client.PutBinding(t.Context(), req2.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client: domain.NotificationClientCodex, SessionID: sess2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, 5*time.Second, func() bool { return len(sender.sessionCalls(sess1)) == 1 }, "req1 live delivery")
+	if len(sender.sessionCalls(sess2)) != 0 {
+		t.Fatalf("filtered receiver delivered req2 notification: %+v", sender.sessionCalls(sess2))
+	}
+
+	// Verify queued is NOT confirmed automatically; confirm explicitly.
+	page1, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: req1.ID})
+	if err != nil || len(page1.Notifications) != 1 || page1.Notifications[0].State != domain.NotificationStateQueued {
+		t.Fatalf("expected single queued notification, got %+v err=%v", page1, err)
+	}
+	if page1.Notifications[0].ConfirmedAt != nil {
+		t.Fatal("queued notification unexpectedly confirmed")
+	}
+	if !strings.Contains(sender.sessionCalls(sess1)[0].Message, dec1.Question) {
+		t.Fatalf("sent message missing question: %s", sender.sessionCalls(sess1)[0].Message)
+	}
+	confirmed, err := client.ConfirmNotification(t.Context(), page1.Notifications[0].ID, uuid.NewV4().String(), page1.Notifications[0].Version)
+	if err != nil || confirmed.State != domain.NotificationStateConfirmed || confirmed.ConfirmedAt == nil {
+		t.Fatalf("explicit confirm failed: %+v err=%v", confirmed, err)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("receiver 1 exit: %v", err)
+	}
+
+	// Start an unfiltered receiver to verify late-bound req2 picks up ONLY decOpen (not decAnswered).
+	assertUnfilteredLateBinding(t, h, client, sess2, decOpen, decAnswered)
+}
+
+func assertUnfilteredLateBinding(t *testing.T, h *testNotifHarness, client *Client, sess2 string, decOpen, decAnswered domain.RequestDecision) {
+	t.Helper()
+	sender2 := &fakeSender{}
+	rec2, err := NewReceiver(client, h.eventClient(), sender2, ReceiverOptions{
+		RetryInterval: 50 * time.Millisecond,
+		BackoffMin:    20 * time.Millisecond,
+		BackoffMax:    100 * time.Millisecond,
+		OnEvent:       func(ReceiverEvent) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	done2 := make(chan error, 1)
+	go func() { done2 <- rec2.Run(ctx2) }()
+
+	waitUntil(t, 5*time.Second, func() bool { return len(sender2.sessionCalls(sess2)) == 1 }, "req2 late binding delivery")
+	if !strings.Contains(sender2.sessionCalls(sess2)[0].Message, decOpen.Question) {
+		t.Fatalf("unexpected late message: %s", sender2.sessionCalls(sess2)[0].Message)
+	}
+	if strings.Contains(sender2.sessionCalls(sess2)[0].Message, decAnswered.Question) {
+		t.Fatal("already-answered decision was delivered")
+	}
+
+	cancel2()
+	if err := <-done2; err != nil {
+		t.Fatalf("receiver 2 exit: %v", err)
+	}
+}
+
+func TestReceiverUnavailableSessionDoesNotBlockHealthyAndRetries(t *testing.T) {
+	h := newTestNotifHarness(t)
+	projID := createTestProject(t, h.store)
+	reqA := createStartedTestRequest(t, h.store, projID, "Req A")
+	reqB := createStartedTestRequest(t, h.store, projID, "Req B")
+	client := h.client()
+
+	sessBusy := uuid.NewV4().String()
+	sessHealthy := uuid.NewV4().String()
+	if _, err := client.PutBinding(t.Context(), reqA.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client: domain.NotificationClientCodex, SessionID: sessBusy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.PutBinding(t.Context(), reqB.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client: domain.NotificationClientCodex, SessionID: sessHealthy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	askTestDecision(t, h.store, reqA.ID, "Question A")
+	askTestDecision(t, h.store, reqB.ID, "Question B")
+
+	var busyGateMu sync.Mutex
+	allowBusy := false
+	sender := &fakeSender{
+		handler: func(sessionID, _ string, _ int) SendResult {
+			if sessionID == sessHealthy {
+				return SendResult{Outcome: domain.NotificationAttemptQueued}
+			}
+			busyGateMu.Lock()
+			ok := allowBusy
+			busyGateMu.Unlock()
+			if !ok {
+				return SendResult{
+					Outcome:       domain.NotificationAttemptRetryableFailure,
+					FailureReason: domain.NotificationFailureSessionBusy,
+				}
+			}
+			return SendResult{Outcome: domain.NotificationAttemptQueued}
+		},
+	}
+
+	rec, err := NewReceiver(client, h.eventClient(), sender, ReceiverOptions{
+		RetryInterval: 40 * time.Millisecond,
+		BackoffMin:    30 * time.Millisecond,
+		BackoffMax:    80 * time.Millisecond,
+		OnEvent:       func(ReceiverEvent) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- rec.Run(ctx) }()
+
+	// Healthy session B delivers promptly even while A stays busy.
+	waitUntil(t, 5*time.Second, func() bool {
+		page, e := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqB.ID})
+		return e == nil && len(page.Notifications) == 1 && page.Notifications[0].State == domain.NotificationStateQueued
+	}, "healthy session queued")
+
+	waitUntil(t, 5*time.Second, func() bool { return len(sender.sessionCalls(sessBusy)) >= 1 }, "busy session failed at least once")
+
+	busyGateMu.Lock()
+	allowBusy = true
+	busyGateMu.Unlock()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		page, e := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqA.ID})
+		return e == nil && len(page.Notifications) == 1 && page.Notifications[0].State == domain.NotificationStateQueued
+	}, "busy session recovered and queued")
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("receiver exit: %v", err)
+	}
+}
+
+func TestReceiverPreExecAnsweredDecisionSkipsCodex(t *testing.T) {
+	h := newTestNotifHarness(t)
+	projID := createTestProject(t, h.store)
+	req := createStartedTestRequest(t, h.store, projID, "Req PreExec")
+	client := h.client()
+
+	sessID := uuid.NewV4().String()
+	if _, err := client.PutBinding(t.Context(), req.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client: domain.NotificationClientCodex, SessionID: sessID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec := askTestDecision(t, h.store, req.ID, "Race answer?")
+
+	// Answer the decision immediately after ClaimNotification returns 200 and before verifyPreExecFreshness runs.
+	var answeredOnce sync.Once
+	h.mu.Lock()
+	h.hook = func(w http.ResponseWriter, r *http.Request, next http.Handler) bool {
+		next.ServeHTTP(w, r)
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claim") {
+			answeredOnce.Do(func() {
+				_, _ = h.store.MutateRequest(r.Context(), store.RequestTarget{
+					Action: "answer", Actor: domain.RequestOwner, RequestID: req.ID, DecisionID: dec.ID,
+				}, uuid.NewV4().String(), store.RequestInput{Choice: "yes"})
+			})
+		}
+		return true
+	}
+	h.mu.Unlock()
+
+	sender := &fakeSender{}
+	var sawSupersededStale sync.WaitGroup
+	sawSupersededStale.Add(1)
+	var staleOnce sync.Once
+	rec, err := NewReceiver(client, h.eventClient(), sender, ReceiverOptions{
+		RetryInterval: 50 * time.Millisecond,
+		OnEvent: func(ev ReceiverEvent) error {
+			if ev.Type == "superseded_stale" {
+				staleOnce.Do(sawSupersededStale.Done)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- rec.Run(ctx) }()
+
+	waitDone := make(chan struct{})
+	go func() { sawSupersededStale.Wait(); close(waitDone) }()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for superseded_stale event")
+	}
+
+	if sender.count() != 0 {
+		t.Fatalf("expected 0 codex calls for decision answered after claim, got %d", sender.count())
+	}
+	page, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: req.ID})
+	if err != nil || len(page.Notifications) != 1 || page.Notifications[0].State != domain.NotificationStateSuperseded {
+		t.Fatalf("expected superseded notification, got %+v err=%v", page, err)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("receiver exit: %v", err)
+	}
+}
+
+func TestReceiverLostAttemptResponseRebindRecoveryAndRestart(t *testing.T) {
+	h := newTestNotifHarness(t)
+	projID := createTestProject(t, h.store)
+	reqLost := createStartedTestRequest(t, h.store, projID, "Req Lost")
+	reqUnknown := createStartedTestRequest(t, h.store, projID, "Req Unknown")
+	client := h.client()
+
+	sessLost := uuid.NewV4().String()
+	sessOld := uuid.NewV4().String()
+	sessNew := uuid.NewV4().String()
+	if _, err := client.PutBinding(t.Context(), reqLost.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client: domain.NotificationClientCodex, SessionID: sessLost,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bOld, err := client.PutBinding(t.Context(), reqUnknown.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client: domain.NotificationClientCodex, SessionID: sessOld,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	askTestDecision(t, h.store, reqLost.ID, "Lost response question")
+	askTestDecision(t, h.store, reqUnknown.ID, "Timeout question")
+
+	// Drop the HTTP response after the server commits the first /attempts/ POST on reqLost.
+	lostPage, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqLost.ID})
+	if err != nil || len(lostPage.Notifications) != 1 {
+		t.Fatalf("expected 1 notification for reqLost, got %+v err=%v", lostPage, err)
+	}
+	getKeys := installDropOnceAttemptHook(h, lostPage.Notifications[0].ID)
+
+	sender := &fakeSender{
+		handler: func(sessionID, _ string, _ int) SendResult {
+			if sessionID == sessOld {
+				return SendResult{
+					Outcome:       domain.NotificationAttemptUnknown,
+					UnknownReason: domain.NotificationUnknownTimeout,
+				}
+			}
+			return SendResult{Outcome: domain.NotificationAttemptQueued}
+		},
+	}
+
+	rec, err := NewReceiver(client, h.eventClient(), sender, ReceiverOptions{
+		RetryInterval: 40 * time.Millisecond,
+		BackoffMin:    20 * time.Millisecond,
+		BackoffMax:    80 * time.Millisecond,
+		OnEvent:       func(ReceiverEvent) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- rec.Run(ctx) }()
+
+	// Both notifications reach their expected terminal/wait states; sessLost runs codex ONCE.
+	waitUntil(t, 5*time.Second, func() bool {
+		p1, e1 := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqLost.ID})
+		p2, e2 := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqUnknown.ID})
+		return e1 == nil && e2 == nil &&
+			len(p1.Notifications) == 1 && p1.Notifications[0].State == domain.NotificationStateQueued &&
+			len(p2.Notifications) == 1 && p2.Notifications[0].State == domain.NotificationStateUnknown
+	}, "lost report recovered and unknown entered unknown state")
+
+	// Wait a couple extra ticks to prove unknown is NEVER blindly retried.
+	time.Sleep(150 * time.Millisecond)
+	if len(sender.sessionCalls(sessLost)) != 1 {
+		t.Fatalf("expected exactly 1 codex call for sessLost across lost report, got %d", len(sender.sessionCalls(sessLost)))
+	}
+	if len(sender.sessionCalls(sessOld)) != 1 {
+		t.Fatalf("expected exactly 1 codex call for unknown sessOld (no blind retry), got %d", len(sender.sessionCalls(sessOld)))
+	}
+
+	gotKeys := getKeys()
+	if len(gotKeys) != 2 || gotKeys[0] == "" || gotKeys[0] != gotKeys[1] {
+		t.Fatalf("expected 2 RecordAttempt calls for reqLost with identical Idempotency-Key, got %v", gotKeys)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("receiver 1 exit: %v", err)
+	}
+
+	assertRebindRecoveryAndRestart(t, h, client, reqLost.ID, reqUnknown.ID, bOld.Version, sessNew)
+}
+
+func installDropOnceAttemptHook(h *testNotifHarness, notifID string) func() []string {
+	var dropOnce sync.Once
+	var lostKeys []string
+	var keysMu sync.Mutex
+	h.mu.Lock()
+	h.hook = func(w http.ResponseWriter, r *http.Request, next http.Handler) bool {
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/acp/v1/notifications/"+notifID+"/attempts/") {
+			keysMu.Lock()
+			lostKeys = append(lostKeys, r.Header.Get("Idempotency-Key"))
+			keysMu.Unlock()
+			dropped := false
+			dropOnce.Do(func() {
+				recW := httptest.NewRecorder()
+				next.ServeHTTP(recW, r)
+				http.Error(w, "lost response after commit", http.StatusInternalServerError)
+				dropped = true
+			})
+			if dropped {
+				return true
+			}
+		}
+		return false
+	}
+	h.mu.Unlock()
+	return func() []string {
+		keysMu.Lock()
+		defer keysMu.Unlock()
+		return append([]string(nil), lostKeys...)
+	}
+}
+
+func assertRebindRecoveryAndRestart(t *testing.T, h *testNotifHarness, client *Client, reqLostID, reqUnknownID string, bOldVer int64, sessNew string) {
+	t.Helper()
+	// Rebind reqUnknown to sessNew while old notification remains unknown on revoked bOld.
+	if _, err := client.PutBinding(t.Context(), reqUnknownID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client:          domain.NotificationClientCodex,
+		SessionID:       sessNew,
+		ExpectedVersion: &bOldVer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also leave a stuck delivering notification in reqLost's store before daemon restart.
+	decStuck := askTestDecision(t, h.store, reqLostID, "Stuck across restart")
+	pageStuck, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqLostID, State: domain.NotificationStatePending})
+	if err != nil || len(pageStuck.Notifications) != 1 || pageStuck.Notifications[0].DecisionID != decStuck.ID {
+		t.Fatalf("expected pending notification for decStuck, got %+v err=%v", pageStuck, err)
+	}
+	stuck := pageStuck.Notifications[0]
+	if _, err := client.ClaimNotification(t.Context(), stuck.ID, uuid.NewV4().String(), store.ClaimNotificationInput{
+		ExpectedVersion: stuck.Version, BindingID: stuck.BindingID, SessionID: stuck.SessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart daemon: RecoverNotifications reconciles stuck delivering -> unknown (daemon_restart).
+	h.stop()
+	h.start()
+
+	var rec2Mu sync.Mutex
+	var recoveryEvents []ReceiverEvent
+	sender2 := &fakeSender{}
+	rec2, err := NewReceiver(client, h.eventClient(), sender2, ReceiverOptions{
+		RetryInterval: 40 * time.Millisecond,
+		OnEvent: func(ev ReceiverEvent) error {
+			rec2Mu.Lock()
+			if ev.Type == "recovery_required" {
+				recoveryEvents = append(recoveryEvents, ev)
+			}
+			rec2Mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	done2 := make(chan error, 1)
+	go func() { done2 <- rec2.Run(ctx2) }()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		rec2Mu.Lock()
+		defer rec2Mu.Unlock()
+		return len(recoveryEvents) >= 2
+	}, "recovery_required events for old-binding unknown and daemon_restart")
+
+	if sender2.count() != 0 {
+		t.Fatalf("expected 0 blind codex calls on unknown/daemon_restart, got %d", sender2.count())
+	}
+
+	// Verify old-binding unknown resolves to one pending replacement on sessNew.
+	pOldUnk, err := client.ListNotifications(t.Context(), store.NotificationQuery{
+		RequestID: reqUnknownID, State: domain.NotificationStateUnknown,
+	})
+	if err != nil || len(pOldUnk.Notifications) != 1 {
+		t.Fatalf("expected old unknown notification, got %+v err=%v", pOldUnk, err)
+	}
+	oldUnk := pOldUnk.Notifications[0]
+	if _, err := client.ResolveNotification(t.Context(), oldUnk.ID, uuid.NewV4().String(), store.ResolveNotificationInput{
+		Action: domain.NotificationResolvePending, ExpectedVersion: oldUnk.Version,
+	}); err != nil {
+		t.Fatalf("resolve old unknown to pending replacement failed: %v", err)
+	}
+
+	waitUntil(t, 5*time.Second, func() bool { return len(sender2.sessionCalls(sessNew)) == 1 }, "replacement delivered once to sessNew")
+
+	cancel2()
+	if err := <-done2; err != nil {
+		t.Fatalf("receiver 2 exit: %v", err)
+	}
+}
+
+func TestReceiverSurfacesLiveStuckDeliveringBeforeRestart(t *testing.T) {
+	h := newTestNotifHarness(t)
+	projID := createTestProject(t, h.store)
+	req := createStartedTestRequest(t, h.store, projID, "Req Stuck Delivering")
+	client := h.client()
+
+	sessID := uuid.NewV4().String()
+	if _, err := client.PutBinding(t.Context(), req.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client: domain.NotificationClientCodex, SessionID: sessID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	askTestDecision(t, h.store, req.ID, "Orphaned delivering")
+	page, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: req.ID})
+	if err != nil || len(page.Notifications) != 1 {
+		t.Fatal(err)
+	}
+	n := page.Notifications[0]
+	if _, err := client.ClaimNotification(t.Context(), n.ID, uuid.NewV4().String(), store.ClaimNotificationInput{
+		ExpectedVersion: n.Version, BindingID: n.BindingID, SessionID: n.SessionID, ReceiverID: "dead-receiver",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var got []ReceiverEvent
+	sender := &fakeSender{}
+	rec, err := NewReceiver(client, h.eventClient(), sender, ReceiverOptions{
+		RetryInterval: 40 * time.Millisecond,
+		OnEvent: func(ev ReceiverEvent) error {
+			if ev.Type == "recovery_required" {
+				mu.Lock()
+				got = append(got, ev)
+				mu.Unlock()
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- rec.Run(ctx) }()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 1
+	}, "recovery_required for stuck delivering")
+
+	mu.Lock()
+	ev := got[0]
+	mu.Unlock()
+	if ev.State != domain.NotificationStateDelivering || ev.Recovery == nil || len(ev.Recovery.Steps) == 0 || !strings.Contains(ev.Recovery.Steps[0], "--action unknown") {
+		t.Fatalf("unexpected delivering recovery event: %+v", ev)
+	}
+	if sender.count() != 0 {
+		t.Fatalf("expected 0 sends for stuck delivering, got %d", sender.count())
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("receiver exit: %v", err)
+	}
+}

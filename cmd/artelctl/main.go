@@ -19,33 +19,32 @@ func run(args []string, out, errOut io.Writer) int {
 	if len(args) == 1 {
 		switch args[0] {
 		case "--help", "-h":
-			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | requests --help | stats project|request|task|agents [flags]")
+			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | requests --help | notifications --help | stats project|request|task|agents [flags]")
 		case "--version":
 			return printOutput(out, "artelctl 0.1.0-dev")
 		}
 	}
-	if len(args) > 0 && args[0] == "requests" {
-		return requests(args[1:], out, errOut)
+	if len(args) > 0 {
+		switch args[0] {
+		case "requests":
+			return requests(args[1:], out, errOut)
+		case "notifications":
+			return notificationsCmd(args[1:], out, errOut)
+		case "stats":
+			return stats(args[1:], out, errOut)
+		case "observer":
+			return observer(args[1:], out, errOut)
+		case "delivery":
+			return delivery(args[1:], out, errOut)
+		case "results":
+			return results(args[1:], out, errOut)
+		case "reviews":
+			return reviews(args[1:], out, errOut)
+		case "status", "snapshot":
+			return diagnostic(args, out, errOut)
+		}
 	}
-	if len(args) > 0 && args[0] == "stats" {
-		return stats(args[1:], out, errOut)
-	}
-	if len(args) > 0 && args[0] == "observer" {
-		return observer(args[1:], out, errOut)
-	}
-	if len(args) > 0 && args[0] == "delivery" {
-		return delivery(args[1:], out, errOut)
-	}
-	if len(args) > 0 && args[0] == "results" {
-		return results(args[1:], out, errOut)
-	}
-	if len(args) > 0 && args[0] == "reviews" {
-		return reviews(args[1:], out, errOut)
-	}
-	if len(args) > 0 && (args[0] == "status" || args[0] == "snapshot") {
-		return diagnostic(args, out, errOut)
-	}
-	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, status, snapshot, observer, delivery, results, reviews, requests or stats")
+	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, status, snapshot, observer, delivery, results, reviews, requests, notifications or stats")
 	return 2
 }
 

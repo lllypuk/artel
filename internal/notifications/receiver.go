@@ -1,0 +1,844 @@
+package notifications
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/requestevents"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+const (
+	defaultRetryInterval  = 5 * time.Second
+	defaultBackoffMin     = 1 * time.Second
+	defaultBackoffMax     = 30 * time.Second
+	defaultMaxConcurrent  = 4
+	recordShutdownTimeout = 3 * time.Second
+)
+
+// ReceiverOptions configures SSE subscription, reconciliation, concurrency, and
+// callback reporting for a long-lived notification receiver.
+type ReceiverOptions struct {
+	RequestID     string
+	ProjectID     string
+	CursorFile    string
+	ReceiverID    string
+	RetryInterval time.Duration
+	BackoffMin    time.Duration
+	BackoffMax    time.Duration
+	MaxConcurrent int
+	IdleTimeout   time.Duration
+	OnConnect     func(instanceID string)
+	OnEvent       func(ReceiverEvent) error
+}
+
+// ReceiverEvent is a privacy-safe NDJSON status/recovery record emitted by Receiver.
+type ReceiverEvent struct {
+	Timestamp      string         `json:"timestamp"`
+	Type           string         `json:"type"`
+	InstanceID     string         `json:"instance_id,omitempty"`
+	NotificationID string         `json:"notification_id,omitempty"`
+	AttemptID      string         `json:"attempt_id,omitempty"`
+	AttemptNumber  int            `json:"attempt_number,omitempty"`
+	RequestID      string         `json:"request_id,omitempty"`
+	ProjectID      string         `json:"project_id,omitempty"`
+	BindingID      string         `json:"binding_id,omitempty"`
+	SessionID      string         `json:"session_id,omitempty"`
+	Kind           string         `json:"kind,omitempty"`
+	State          string         `json:"state,omitempty"`
+	FailureReason  string         `json:"failure_reason,omitempty"`
+	UnknownReason  string         `json:"unknown_reason,omitempty"`
+	Recovery       *RecoveryGuide `json:"recovery,omitempty"`
+	Message        string         `json:"message,omitempty"`
+}
+
+type backoffState struct {
+	failures    int
+	nextAttempt time.Time
+}
+
+type pendingAttemptReport struct {
+	Notif     domain.RequestNotification
+	AttemptID string
+	RecordKey string
+	Result    SendResult
+}
+
+// Receiver listens to /acp/v1/stream and reconciles durable /acp/v1/notifications
+// without polling request status, never blocking healthy sessions behind unavailable ones.
+type Receiver struct {
+	client      *Client
+	eventClient *requestevents.Client
+	sender      Sender
+	opts        ReceiverOptions
+
+	emitMu           sync.Mutex
+	mu               sync.Mutex
+	inFlightNotif    map[string]struct{}
+	inFlightAttempt  map[string]struct{}
+	inFlightSession  map[string]struct{}
+	backoff          map[string]backoffState
+	pendingReports   map[string]pendingAttemptReport
+	surfacedRecovery map[string]string
+	activeSlots      int
+
+	reconcileCh chan struct{}
+	wg          sync.WaitGroup
+}
+
+// NewReceiver constructs a Receiver after validating filter and callback options.
+func NewReceiver(client *Client, eventClient *requestevents.Client, sender Sender, opts ReceiverOptions) (*Receiver, error) {
+	if client == nil || eventClient == nil || sender == nil {
+		return nil, validationError{"client, event client, and sender required"}
+	}
+	if opts.OnEvent == nil {
+		return nil, validationError{"OnEvent callback required"}
+	}
+	if opts.RequestID != "" && !isCanonicalUUID(opts.RequestID) {
+		return nil, validationError{"canonical request UUID required"}
+	}
+	if opts.ProjectID != "" && !isCanonicalUUID(opts.ProjectID) {
+		return nil, validationError{"canonical project UUID required"}
+	}
+	if !domain.ValidReceiverID(opts.ReceiverID) {
+		return nil, validationError{"invalid receiver_id"}
+	}
+	if opts.RetryInterval <= 0 {
+		opts.RetryInterval = defaultRetryInterval
+	}
+	if opts.BackoffMin <= 0 {
+		opts.BackoffMin = defaultBackoffMin
+	}
+	if opts.BackoffMax <= 0 {
+		opts.BackoffMax = defaultBackoffMax
+	}
+	if opts.BackoffMax < opts.BackoffMin {
+		opts.BackoffMax = opts.BackoffMin
+	}
+	if opts.MaxConcurrent <= 0 {
+		opts.MaxConcurrent = defaultMaxConcurrent
+	}
+	return &Receiver{
+		client:           client,
+		eventClient:      eventClient,
+		sender:           sender,
+		opts:             opts,
+		inFlightNotif:    make(map[string]struct{}),
+		inFlightAttempt:  make(map[string]struct{}),
+		inFlightSession:  make(map[string]struct{}),
+		backoff:          make(map[string]backoffState),
+		pendingReports:   make(map[string]pendingAttemptReport),
+		surfacedRecovery: make(map[string]string),
+		reconcileCh:      make(chan struct{}, 1),
+	}, nil
+}
+
+func (r *Receiver) triggerReconcile() {
+	select {
+	case r.reconcileCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Receiver) emit(ev ReceiverEvent) error {
+	ev.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+	r.emitMu.Lock()
+	defer r.emitMu.Unlock()
+	return r.opts.OnEvent(ev)
+}
+
+func (r *Receiver) emitOrRecordFatal(cancel context.CancelFunc, errMu *sync.Mutex, fatalErr *error, ev ReceiverEvent) {
+	if err := r.emit(ev); err != nil {
+		errMu.Lock()
+		if *fatalErr == nil {
+			*fatalErr = err
+		}
+		errMu.Unlock()
+		cancel()
+	}
+}
+
+// Run subscribes to SSE lifecycle events and reconciles pending and recovery-needed
+// notifications until ctx is cancelled or a fatal API/output error occurs.
+func (r *Receiver) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var fatalMu sync.Mutex
+	var fatalErr error
+	setFatal := func(err error) {
+		if err == nil {
+			return
+		}
+		fatalMu.Lock()
+		if fatalErr == nil {
+			fatalErr = err
+		}
+		fatalMu.Unlock()
+		cancel()
+	}
+
+	watchDone := make(chan error, 1)
+	go func() {
+		err := r.eventClient.Watch(runCtx, requestevents.WatchOptions{
+			RequestID:   r.opts.RequestID,
+			ProjectID:   r.opts.ProjectID,
+			CursorFile:  r.opts.CursorFile,
+			IdleTimeout: r.opts.IdleTimeout,
+			OnConnect: func(instanceID string) {
+				r.emitOrRecordFatal(cancel, &fatalMu, &fatalErr, ReceiverEvent{
+					Type:       "stream_connected",
+					InstanceID: instanceID,
+				})
+				if r.opts.OnConnect != nil {
+					r.opts.OnConnect(instanceID)
+				}
+				r.triggerReconcile()
+			},
+			OnEvent: func(ev domain.RequestEvent) error {
+				switch ev.Kind {
+				case domain.RequestEventDecisionRequested,
+					domain.RequestEventDecisionAnswered,
+					domain.RequestEventWorkBlocked,
+					domain.RequestEventRequestCompleted:
+					r.triggerReconcile()
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			setFatal(err)
+		} else {
+			cancel()
+		}
+		watchDone <- err
+	}()
+
+	loopErr := r.reconcileLoop(runCtx, cancel, &fatalMu, &fatalErr)
+	setFatal(loopErr)
+	if watchErr := <-watchDone; watchErr != nil && !errors.Is(watchErr, context.Canceled) {
+		setFatal(watchErr)
+	}
+	r.wg.Wait()
+
+	fatalMu.Lock()
+	err := fatalErr
+	fatalMu.Unlock()
+	if err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}
+
+func (r *Receiver) nextReconcileWait() time.Duration {
+	wait := r.opts.RetryInterval
+	now := time.Now()
+	r.mu.Lock()
+	for id, st := range r.backoff {
+		if _, busy := r.inFlightNotif[id]; busy {
+			continue
+		}
+		rem := st.nextAttempt.Sub(now)
+		if rem <= 0 {
+			wait = 10 * time.Millisecond
+			break
+		}
+		if rem < wait {
+			wait = rem
+		}
+	}
+	r.mu.Unlock()
+	if wait < 10*time.Millisecond {
+		return 10 * time.Millisecond
+	}
+	return wait
+}
+
+func (r *Receiver) reconcileLoop(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
+	if err := r.reconcile(ctx, cancel, fatalMu, fatalErr); err != nil {
+		return err
+	}
+	for {
+		timer := time.NewTimer(r.nextReconcileWait())
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-r.reconcileCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := r.reconcile(ctx, cancel, fatalMu, fatalErr); err != nil {
+			return err
+		}
+	}
+}
+
+func (r *Receiver) reconcile(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
+	if err := r.retryPendingReports(ctx, cancel, fatalMu, fatalErr); err != nil {
+		return err
+	}
+	if err := r.dispatchPendingNotifications(ctx, cancel, fatalMu, fatalErr); err != nil {
+		return err
+	}
+	return r.surfaceRecoveryNotifications(ctx, cancel, fatalMu, fatalErr)
+}
+
+func (r *Receiver) retryPendingReports(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
+	r.mu.Lock()
+	reports := make([]pendingAttemptReport, 0, len(r.pendingReports))
+	for _, rep := range r.pendingReports {
+		reports = append(reports, rep)
+	}
+	r.mu.Unlock()
+
+	for _, rep := range reports {
+		if ctx.Err() != nil {
+			return nil
+		}
+		recorded, err := r.client.RecordAttempt(ctx, rep.Notif.ID, rep.AttemptID, rep.RecordKey, rep.Result.AttemptInput())
+		if err != nil {
+			if IsUnauthorized(err) || IsResetRequired(err) {
+				return err
+			}
+			if IsConflict(err) || IsNotFound(err) {
+				r.mu.Lock()
+				delete(r.pendingReports, rep.Notif.ID)
+				r.mu.Unlock()
+			}
+			continue
+		}
+		r.mu.Lock()
+		delete(r.pendingReports, rep.Notif.ID)
+		r.mu.Unlock()
+		r.handleRecordedOutcome(cancel, fatalMu, fatalErr, recorded, rep.Result)
+	}
+	return nil
+}
+
+func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
+	items, _, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
+		RequestID:  r.opts.RequestID,
+		ProjectID:  r.opts.ProjectID,
+		State:      domain.NotificationStatePending,
+		ActiveOnly: true,
+	})
+	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			return err
+		}
+		if ctx.Err() == nil {
+			r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+				Type:    "reconcile_error",
+				Message: "pending notification listing failed; will retry",
+			})
+		}
+		return nil
+	}
+
+	now := time.Now()
+	for _, n := range items {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if n.Client != domain.NotificationClientCodex || n.DeliveryMode != domain.NotificationModeNotifyOnly {
+			continue
+		}
+		if !r.tryReserveNotification(n, now) {
+			continue
+		}
+		r.wg.Add(1)
+		go r.runWorker(ctx, cancel, fatalMu, fatalErr, n)
+	}
+	return nil
+}
+
+func (r *Receiver) tryReserveNotification(n domain.RequestNotification, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.activeSlots >= r.opts.MaxConcurrent {
+		return false
+	}
+	if _, busy := r.inFlightNotif[n.ID]; busy {
+		return false
+	}
+	if _, pending := r.pendingReports[n.ID]; pending {
+		return false
+	}
+	if _, sessBusy := r.inFlightSession[n.SessionID]; sessBusy {
+		return false
+	}
+	if st, ok := r.backoff[n.ID]; ok && now.Before(st.nextAttempt) {
+		return false
+	}
+	r.inFlightNotif[n.ID] = struct{}{}
+	r.inFlightSession[n.SessionID] = struct{}{}
+	r.activeSlots++
+	return true
+}
+
+func (r *Receiver) releaseNotification(notifID, sessionID, attemptID string) {
+	r.mu.Lock()
+	delete(r.inFlightNotif, notifID)
+	delete(r.inFlightSession, sessionID)
+	if attemptID != "" {
+		delete(r.inFlightAttempt, attemptID)
+	}
+	if r.activeSlots > 0 {
+		r.activeSlots--
+	}
+	r.mu.Unlock()
+	r.triggerReconcile()
+}
+
+func (r *Receiver) runWorker(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, n domain.RequestNotification) {
+	attemptID := ""
+	defer func() {
+		r.releaseNotification(n.ID, n.SessionID, attemptID)
+		r.wg.Done()
+	}()
+	r.deliverOne(ctx, cancel, fatalMu, fatalErr, n, &attemptID)
+}
+
+func recordFatalErr(cancel context.CancelFunc, errMu *sync.Mutex, fatalErr *error, err error) {
+	if err == nil {
+		return
+	}
+	errMu.Lock()
+	if *fatalErr == nil {
+		*fatalErr = err
+	}
+	errMu.Unlock()
+	cancel()
+}
+
+func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, n domain.RequestNotification, attemptID *string) {
+	msg, ok, err := r.prepareNotificationMessage(ctx, n)
+	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			recordFatalErr(cancel, fatalMu, fatalErr, err)
+			return
+		}
+		if IsTransient(err) && ctx.Err() == nil {
+			r.bumpBackoff(n.ID)
+		}
+		return
+	}
+	if !ok || ctx.Err() != nil {
+		return
+	}
+
+	// Never replay a saved claim key across failures; each attempt uses a fresh key.
+	claimKey := uuid.NewV4().String()
+	claimed, err := r.client.ClaimNotification(ctx, n.ID, claimKey, store.ClaimNotificationInput{
+		ExpectedVersion: n.Version,
+		BindingID:       n.BindingID,
+		SessionID:       n.SessionID,
+		ReceiverID:      r.opts.ReceiverID,
+	})
+	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			recordFatalErr(cancel, fatalMu, fatalErr, err)
+			return
+		}
+		if IsTransient(err) && ctx.Err() == nil {
+			r.bumpBackoff(n.ID)
+			r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+				Type:           "claim_error",
+				NotificationID: n.ID,
+				RequestID:      n.RequestID,
+				SessionID:      n.SessionID,
+				Message:        "claim outcome unknown or API unavailable; waiting for reconcile without invoking codex",
+			})
+		}
+		return
+	}
+
+	r.mu.Lock()
+	*attemptID = claimed.Attempt.ID
+	r.inFlightAttempt[claimed.Attempt.ID] = struct{}{}
+	r.mu.Unlock()
+
+	fresh, stale, err := r.verifyPreExecFreshness(ctx, claimed)
+	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			recordFatalErr(cancel, fatalMu, fatalErr, err)
+			return
+		}
+		if stale {
+			r.closeStaleClaimedAttempt(ctx, cancel, fatalMu, fatalErr, claimed)
+			return
+		}
+		if IsTransient(err) || ctx.Err() != nil {
+			r.closeTransientUnstartedAttempt(ctx, claimed)
+		}
+		return
+	}
+	if !fresh {
+		return
+	}
+
+	sendRes := r.sender.Send(ctx, claimed.Notification.SessionID, msg)
+	r.recordAttemptOutcome(ctx, cancel, fatalMu, fatalErr, claimed, sendRes)
+}
+
+func (r *Receiver) prepareNotificationMessage(ctx context.Context, n domain.RequestNotification) (string, bool, error) {
+	b, err := r.client.GetBinding(ctx, n.RequestID)
+	if err != nil {
+		if IsNotFound(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if b.Status != domain.NotificationBindingActive || b.ID != n.BindingID || b.SessionID != n.SessionID {
+		return "", false, nil
+	}
+	switch n.Kind {
+	case domain.NotificationKindDecisionRequested:
+		dec, found, err := r.client.FindDecision(ctx, n.RequestID, n.DecisionID)
+		if err != nil {
+			return "", false, err
+		}
+		if !found || dec.Choice != "" {
+			return "", false, nil
+		}
+		msg, err := FormatDecisionNotification(n, dec)
+		return msg, err == nil, err
+	case domain.NotificationKindWorkBlocked:
+		var rvPtr *domain.RequestReview
+		if n.BlockSource == domain.RequestBlockSourceReview && n.ReviewID != "" {
+			rv, err := r.client.GetRequestReview(ctx, n.RequestID, n.ReviewID)
+			if err != nil {
+				if IsNotFound(err) {
+					return "", false, nil
+				}
+				return "", false, err
+			}
+			rvPtr = &rv
+		}
+		msg, err := FormatWorkBlockedNotification(n, rvPtr)
+		return msg, err == nil, err
+	case domain.NotificationKindRequestCompleted:
+		out, err := r.client.GetRequestOutcome(ctx, n.RequestID)
+		if err != nil {
+			if IsNotFound(err) {
+				return "", false, nil
+			}
+			return "", false, err
+		}
+		msg, err := FormatRequestCompletedNotification(n, &out)
+		return msg, err == nil, err
+	default:
+		return "", false, nil
+	}
+}
+
+func (r *Receiver) verifyPreExecFreshness(ctx context.Context, claimed domain.NotificationClaimResult) (fresh bool, stale bool, err error) {
+	detail, err := r.client.GetNotification(ctx, claimed.Notification.ID)
+	if err != nil {
+		return false, false, err
+	}
+	cur := detail.Notification
+	if cur.State != domain.NotificationStateDelivering || cur.ActiveAttemptID != claimed.Attempt.ID {
+		// Already fenced or reconciled externally; do not call sender or close.
+		return false, false, nil
+	}
+	if cur.SupersededAt != nil {
+		return false, true, errors.New("notification superseded before execution")
+	}
+	b, err := r.client.GetBinding(ctx, cur.RequestID)
+	if err != nil {
+		if IsNotFound(err) {
+			return false, true, err
+		}
+		return false, false, err
+	}
+	if b.Status != domain.NotificationBindingActive || b.ID != cur.BindingID || b.SessionID != cur.SessionID {
+		return false, true, errors.New("binding changed before execution")
+	}
+	if cur.Kind == domain.NotificationKindDecisionRequested {
+		dec, found, err := r.client.FindDecision(ctx, cur.RequestID, cur.DecisionID)
+		if err != nil {
+			return false, false, err
+		}
+		if !found || dec.Choice != "" {
+			return false, true, errors.New("decision answered before execution")
+		}
+	}
+	return true, false, nil
+}
+
+func (r *Receiver) closeStaleClaimedAttempt(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, claimed domain.NotificationClaimResult) {
+	reportCtx, reportCancel := context.WithTimeout(context.WithoutCancel(ctx), recordShutdownTimeout)
+	defer reportCancel()
+	key := uuid.NewV4().String()
+	res := SendResult{
+		Outcome:       domain.NotificationAttemptRetryableFailure,
+		FailureReason: domain.NotificationFailureTemporaryError,
+	}
+	recorded, err := r.client.RecordAttempt(reportCtx, claimed.Notification.ID, claimed.Attempt.ID, key, res.AttemptInput())
+	if err != nil {
+		if !IsConflict(err) && !IsNotFound(err) {
+			r.savePendingReport(claimed.Notification, claimed.Attempt.ID, key, res)
+		}
+		return
+	}
+	r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+		Type:           "superseded_stale",
+		NotificationID: recorded.Notification.ID,
+		AttemptID:      recorded.Attempt.ID,
+		AttemptNumber:  recorded.Attempt.AttemptNumber,
+		RequestID:      recorded.Notification.RequestID,
+		ProjectID:      recorded.Notification.ProjectID,
+		BindingID:      recorded.Notification.BindingID,
+		SessionID:      recorded.Notification.SessionID,
+		Kind:           recorded.Notification.Kind,
+		State:          recorded.Notification.State,
+		Message:        "skipped codex invocation because notification source or binding changed before launch",
+	})
+}
+
+func (r *Receiver) closeTransientUnstartedAttempt(ctx context.Context, claimed domain.NotificationClaimResult) {
+	reportCtx, reportCancel := context.WithTimeout(context.WithoutCancel(ctx), recordShutdownTimeout)
+	defer reportCancel()
+	key := uuid.NewV4().String()
+	res := SendResult{
+		Outcome:       domain.NotificationAttemptRetryableFailure,
+		FailureReason: domain.NotificationFailureTemporaryError,
+	}
+	if _, err := r.client.RecordAttempt(reportCtx, claimed.Notification.ID, claimed.Attempt.ID, key, res.AttemptInput()); err != nil {
+		if !IsConflict(err) && !IsNotFound(err) {
+			r.savePendingReport(claimed.Notification, claimed.Attempt.ID, key, res)
+		}
+	}
+	r.bumpBackoff(claimed.Notification.ID)
+}
+
+func (r *Receiver) recordAttemptOutcome(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, claimed domain.NotificationClaimResult, sendRes SendResult) {
+	reportCtx, reportCancel := context.WithTimeout(context.WithoutCancel(ctx), recordShutdownTimeout)
+	defer reportCancel()
+	recordKey := uuid.NewV4().String()
+	recorded, err := r.client.RecordAttempt(reportCtx, claimed.Notification.ID, claimed.Attempt.ID, recordKey, sendRes.AttemptInput())
+	if err != nil {
+		if IsConflict(err) || IsNotFound(err) {
+			return
+		}
+		r.savePendingReport(claimed.Notification, claimed.Attempt.ID, recordKey, sendRes)
+		r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+			Type:           "record_retry",
+			NotificationID: claimed.Notification.ID,
+			AttemptID:      claimed.Attempt.ID,
+			AttemptNumber:  claimed.Attempt.AttemptNumber,
+			RequestID:      claimed.Notification.RequestID,
+			ProjectID:      claimed.Notification.ProjectID,
+			BindingID:      claimed.Notification.BindingID,
+			SessionID:      claimed.Notification.SessionID,
+			Kind:           claimed.Notification.Kind,
+			State:          claimed.Notification.State,
+			FailureReason:  sendRes.FailureReason,
+			UnknownReason:  sendRes.UnknownReason,
+			Recovery:       BuildRecoveryGuide(claimed.Notification),
+			Message:        "codex finished but recording attempt outcome failed transiently; retrying only attempt report with same idempotency key",
+		})
+		return
+	}
+	r.handleRecordedOutcome(cancel, fatalMu, fatalErr, recorded, sendRes)
+}
+
+func (r *Receiver) savePendingReport(n domain.RequestNotification, attemptID, key string, res SendResult) {
+	r.mu.Lock()
+	r.pendingReports[n.ID] = pendingAttemptReport{
+		Notif:     n,
+		AttemptID: attemptID,
+		RecordKey: key,
+		Result:    res,
+	}
+	r.mu.Unlock()
+}
+
+func (r *Receiver) handleRecordedOutcome(cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, recorded domain.NotificationClaimResult, sendRes SendResult) {
+	n := recorded.Notification
+	switch sendRes.Outcome {
+	case domain.NotificationAttemptQueued:
+		r.clearBackoff(n.ID)
+		r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+			Type:           "queued",
+			NotificationID: n.ID,
+			AttemptID:      recorded.Attempt.ID,
+			AttemptNumber:  recorded.Attempt.AttemptNumber,
+			RequestID:      n.RequestID,
+			ProjectID:      n.ProjectID,
+			BindingID:      n.BindingID,
+			SessionID:      n.SessionID,
+			Kind:           n.Kind,
+			State:          n.State,
+			Message:        "queued notification in codex session (queued does not confirm owner display)",
+		})
+	case domain.NotificationAttemptRetryableFailure:
+		if n.State == domain.NotificationStatePending {
+			r.bumpBackoff(n.ID)
+		} else {
+			r.clearBackoff(n.ID)
+		}
+		r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+			Type:           "retryable_failure",
+			NotificationID: n.ID,
+			AttemptID:      recorded.Attempt.ID,
+			AttemptNumber:  recorded.Attempt.AttemptNumber,
+			RequestID:      n.RequestID,
+			ProjectID:      n.ProjectID,
+			BindingID:      n.BindingID,
+			SessionID:      n.SessionID,
+			Kind:           n.Kind,
+			State:          n.State,
+			FailureReason:  sendRes.FailureReason,
+			Message:        "delivery failed before queue; scheduled retry with backoff",
+		})
+	case domain.NotificationAttemptUnknown:
+		r.clearBackoff(n.ID)
+		r.mu.Lock()
+		r.surfacedRecovery[n.ID] = recoverySignature(n)
+		r.mu.Unlock()
+		r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+			Type:           "unknown",
+			NotificationID: n.ID,
+			AttemptID:      recorded.Attempt.ID,
+			AttemptNumber:  recorded.Attempt.AttemptNumber,
+			RequestID:      n.RequestID,
+			ProjectID:      n.ProjectID,
+			BindingID:      n.BindingID,
+			SessionID:      n.SessionID,
+			Kind:           n.Kind,
+			State:          n.State,
+			UnknownReason:  n.UnknownReason,
+			Recovery:       BuildRecoveryGuide(n),
+			Message:        "delivery outcome unknown; automatic retry halted for manual verification",
+		})
+	}
+}
+
+func (r *Receiver) surfaceRecoveryNotifications(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
+	unknownItems, _, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
+		RequestID: r.opts.RequestID,
+		ProjectID: r.opts.ProjectID,
+		State:     domain.NotificationStateUnknown,
+	})
+	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			return err
+		}
+		return nil
+	}
+	deliveringItems, _, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
+		RequestID: r.opts.RequestID,
+		ProjectID: r.opts.ProjectID,
+		State:     domain.NotificationStateDelivering,
+	})
+	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			return err
+		}
+		return nil
+	}
+
+	seenActiveRecovery := make(map[string]struct{})
+	all := make([]domain.RequestNotification, 0, len(unknownItems)+len(deliveringItems))
+	all = append(all, unknownItems...)
+	all = append(all, deliveringItems...)
+
+	for _, n := range all {
+		if n.State == domain.NotificationStateDelivering && r.isOwnLiveAttempt(n) {
+			continue
+		}
+		seenActiveRecovery[n.ID] = struct{}{}
+		sig := recoverySignature(n)
+		r.mu.Lock()
+		prevSig, alreadySurfaced := r.surfacedRecovery[n.ID]
+		if !alreadySurfaced || prevSig != sig {
+			r.surfacedRecovery[n.ID] = sig
+		}
+		r.mu.Unlock()
+		if alreadySurfaced && prevSig == sig {
+			continue
+		}
+		msg := "notification is in unknown state and requires explicit owner recovery"
+		if n.State == domain.NotificationStateDelivering {
+			msg = "stuck delivering attempt requires fencing to unknown before inspection"
+		}
+		r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+			Type:           "recovery_required",
+			NotificationID: n.ID,
+			AttemptID:      n.ActiveAttemptID,
+			AttemptNumber:  n.AttemptCount,
+			RequestID:      n.RequestID,
+			ProjectID:      n.ProjectID,
+			BindingID:      n.BindingID,
+			SessionID:      n.SessionID,
+			Kind:           n.Kind,
+			State:          n.State,
+			UnknownReason:  n.UnknownReason,
+			Recovery:       BuildRecoveryGuide(n),
+			Message:        msg,
+		})
+	}
+
+	r.mu.Lock()
+	for id := range r.surfacedRecovery {
+		if _, ok := seenActiveRecovery[id]; !ok {
+			delete(r.surfacedRecovery, id)
+		}
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *Receiver) isOwnLiveAttempt(n domain.RequestNotification) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.inFlightNotif[n.ID]; ok {
+		return true
+	}
+	if n.ActiveAttemptID != "" {
+		if _, ok := r.inFlightAttempt[n.ActiveAttemptID]; ok {
+			return true
+		}
+	}
+	if _, ok := r.pendingReports[n.ID]; ok {
+		return true
+	}
+	return false
+}
+
+func recoverySignature(n domain.RequestNotification) string {
+	return fmt.Sprintf("%s:%d:%s:%t", n.State, n.Version, n.UnknownReason, n.SupersededAt != nil)
+}
+
+func (r *Receiver) bumpBackoff(notifID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.backoff[notifID]
+	st.failures++
+	delay := r.opts.BackoffMin
+	for i := 1; i < st.failures && delay < r.opts.BackoffMax; i++ {
+		delay *= 2
+	}
+	if delay > r.opts.BackoffMax {
+		delay = r.opts.BackoffMax
+	}
+	st.nextAttempt = time.Now().Add(delay)
+	r.backoff[notifID] = st
+}
+
+func (r *Receiver) clearBackoff(notifID string) {
+	r.mu.Lock()
+	delete(r.backoff, notifID)
+	r.mu.Unlock()
+}
