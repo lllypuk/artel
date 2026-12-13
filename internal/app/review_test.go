@@ -166,7 +166,12 @@ if mode == "drift_before_pass":
     subprocess.check_call(["git", "-C", workdir, "add", "drift.txt"])
     subprocess.check_call(["git", "-C", workdir, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "drift"])
 
+# Simulate a clean archive written before the daemon records the result.
+passed = os.path.join(tasks_dir, task, "passed")
+if os.path.exists(passed):
+    sys.exit(2)
 if mode == "wait_signal":
+    open(passed, "w").close()
     open(` + strconv.Quote(signalFile) + ` + ".ready", "w").write("1")
     while not os.path.exists(` + strconv.Quote(signalFile) + ` + ".go"):
         time.sleep(0.02)
@@ -178,18 +183,18 @@ if mode == "exit2":
 if mode == "degraded":
     print(json.dumps({
         "scope": {"task": task, "run": run_name},
-        "sources": {"expected": 2, "reported": 1, "degraded": ["adversarial"]},
+        "sources": {"expected": 2, "reported": 1, "degraded": ["adversarial"], "agents": [{"name": "reviewer", "degraded": False}, {"name": "adversarial", "degraded": True}]},
         "findings": [],
         "open_questions": [],
         "gate_passed": False,
         "gating_count": 0,
     }))
-    sys.exit(1)
+    sys.exit(0)
 
 if mode == "major_fail":
     print(json.dumps({
         "scope": {"task": task, "run": run_name},
-        "sources": {"expected": 2, "reported": 2, "degraded": []},
+        "sources": {"expected": 2, "reported": 2, "degraded": [], "agents": [{"name": "reviewer", "degraded": False}, {"name": "adversarial", "degraded": False}]},
         "findings": [{"id": "m1", "file": "f1.txt", "line": 1, "severity": "major", "confidence": 95, "title": "Fix defect", "body": "defect", "fix": "fix it", "verdict": "confirmed", "sources": ["bugs+impl"], "lenses": ["bugs"]}],
         "open_questions": [],
         "gate_passed": False,
@@ -200,7 +205,7 @@ if mode == "major_fail":
 if mode == "minor_pass":
     print(json.dumps({
         "scope": {"task": task, "run": run_name},
-        "sources": {"expected": 2, "reported": 2, "degraded": []},
+        "sources": {"expected": 2, "reported": 2, "degraded": [], "agents": [{"name": "reviewer", "degraded": False}, {"name": "adversarial", "degraded": False}]},
         "findings": [{"id": "n1", "file": "f1.txt", "line": 1, "severity": "minor", "confidence": 75, "title": "Nit", "verdict": "confirmed", "sources": ["bugs+impl"], "lenses": ["quality"]}],
         "open_questions": [],
         "gate_passed": True,
@@ -210,7 +215,7 @@ if mode == "minor_pass":
 
 print(json.dumps({
     "scope": {"task": task, "run": run_name},
-    "sources": {"expected": 2, "reported": 2, "degraded": []},
+    "sources": {"expected": 2, "reported": 2, "degraded": [], "agents": [{"name": "reviewer", "degraded": False}, {"name": "adversarial", "degraded": False}]},
     "findings": [],
     "open_questions": [],
     "gate_passed": True,
@@ -817,6 +822,19 @@ func runDefensiveNilReviewWorker(t *testing.T, env *reviewAppEnv, reqID string) 
 	return out
 }
 
+func TestReviewRejectsProjectControlledConfig(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	env := setupReviewEnv(t, cli, domain.ReviewModeRevmux, true, 3)
+	reqID, _, tip, _, cv := env.prepareCards(1, false)
+	cfg := env.defaultReviewConfig(3, 5*time.Second)
+	cfg.ConfigDir = env.repoDir
+	env.requestReview(reqID, tip, "v", "", cv)
+	rv := env.runWorkerUntilReviewRound(reqID, 1, cfg)
+	if rv.State != domain.RequestReviewError || len(env.readCallLog()) != 0 {
+		t.Fatalf("review ran with checkout-controlled config: %+v", rv)
+	}
+}
+
 func TestReviewFailClosedMissingConfigExit2AndTimeout(t *testing.T) {
 	cli := buildFixtureCLI(t)
 
@@ -979,6 +997,17 @@ func TestReviewFailClosedGitDriftAndRestartRecovery(t *testing.T) {
 		}
 		if claimed, err := env.f.s.ClaimReview(t.Context(), env.project.ID, 3); err != nil || claimed != nil {
 			t.Fatalf("expected no auto-retry after restart interruption, got %+v %v", claimed, err)
+		}
+		env.httpCall(env.ownerCred(), "POST", "/acp/v1/requests/"+reqID+"/channel", uuid.NewV4().String(), map[string]any{
+			"recipient": "coordinator", "text": "retry after checking interrupted review",
+		}, 200)
+		if err := os.WriteFile(env.modeFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env.requestReview(reqID, tip, "v", hist[0].ID, cv)
+		retry := env.runWorkerUntilReviewRound(reqID, 2, env.defaultReviewConfig(3, 5*time.Second))
+		if retry.State != domain.RequestReviewPassed || retry.RevmuxTask == hist[0].RevmuxTask || retry.RetryOf != hist[0].ID {
+			t.Fatalf("interrupted review must retain its archive and allow an explicit retry: %+v", retry)
 		}
 	})
 }

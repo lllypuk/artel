@@ -150,7 +150,7 @@ if "Review clean 3-card:" in goal:
         assert expected_file in scope, scope
     print(json.dumps({{
         "scope": {{"task": task, "run": run_name}},
-        "sources": {{"expected": 2, "reported": 2, "degraded": []}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
         "findings": [{{
             "id": "minor-1", "file": "integration.txt", "line": 1, "end_line": 1,
             "severity": "minor", "confidence": 75, "title": "Style note",
@@ -169,7 +169,7 @@ if "Review rework major:" in goal:
         assert profile == "hybrid", profile
         print(json.dumps({{
             "scope": {{"task": task, "run": run_name}},
-            "sources": {{"expected": 2, "reported": 2, "degraded": []}},
+            "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
             "findings": [{{
                 "id": "major-1", "file": "a.txt", "line": 1, "end_line": 1,
                 "severity": "major", "confidence": 95, "title": "Buggy a.txt",
@@ -187,7 +187,7 @@ if "Review rework major:" in goal:
     assert fixed_content == "v2-fixed\\n", repr(fixed_content)
     print(json.dumps({{
         "scope": {{"task": task, "run": run_name}},
-        "sources": {{"expected": 2, "reported": 2, "degraded": []}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
         "findings": [],
         "open_questions": [],
         "gate_passed": True,
@@ -200,17 +200,17 @@ if "Review degraded retry:" in goal:
     if run_name == "01-initial":
         print(json.dumps({{
             "scope": {{"task": task, "run": run_name}},
-            "sources": {{"expected": 2, "reported": 1, "degraded": ["peer"]}},
+            "sources": {{"expected": 2, "reported": 1, "degraded": ["peer"], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": True}}]}},
             "findings": [],
             "open_questions": [],
             "gate_passed": False,
             "gating_count": 0,
         }}))
-        sys.exit(1)
+        sys.exit(0)
     assert run_name == "02-retry", run_name
     print(json.dumps({{
         "scope": {{"task": task, "run": run_name}},
-        "sources": {{"expected": 2, "reported": 2, "degraded": []}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
         "findings": [],
         "open_questions": [],
         "gate_passed": True,
@@ -586,7 +586,9 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert cr["sources"] == {"expected": 2, "reported": 2, "degraded": []}
         assert len(cr["findings"]) == 1 and cr["findings"][0]["severity"] == "minor"
         assert self.cli("review", "--request", clean_req, "--review", cr["id"]) == cr
-        assert len(self.revmux_calls(clean_req)) == 1
+        calls = self.revmux_calls(clean_req)
+        assert len(calls) == 1
+        assert f"git diff {self.review_base_head}..{clean_res['revision']}" in calls[0]["scope"].splitlines()
 
         # Verify CLI authorization boundaries against owner and developer credentials.
         dev_cred = self.root / "private/dev-boundary.grant"

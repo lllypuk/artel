@@ -134,6 +134,7 @@ open(os.path.join(round_dir, "recorded-args.json"), "w").write(json.dumps({
     "argv": argv, "cwd": os.getcwd(), "workdir": workdir, "config_dir": config_dir, "profile": profile,
     "home": os.environ.get("HOME", ""), "tmpdir": os.environ.get("TMPDIR", ""),
     "scope": open(os.path.join(input_dir, "scope.md")).read(),
+    "goal": open(os.path.join(input_dir, "goal.md")).read(),
 }))
 
 if mode == "timeout":
@@ -148,7 +149,7 @@ if mode == "minor_pass":
     sys.stderr.write("stderr progress must not pollute json\n")
     print(json.dumps({
         "scope": {"task": task, "run": run_name},
-        "sources": {"expected": 2, "reported": 2, "degraded": []},
+        "sources": {"expected": 2, "reported": 2, "degraded": [], "agents": [{"name": "reviewer", "degraded": False}, {"name": "adversarial", "degraded": False}]},
         "findings": [{"id": "m1", "file": "a.txt", "line": 1, "severity": "minor", "confidence": 75, "title": "minor", "verdict": "confirmed", "sources": ["bugs+impl"], "lenses": ["quality"]}],
         "open_questions": [],
         "gate_passed": True,
@@ -159,13 +160,13 @@ if mode == "minor_pass":
 if mode == "degraded":
     print(json.dumps({
         "scope": {"task": task, "run": run_name},
-        "sources": {"expected": 2, "reported": 1, "degraded": ["adversarial"]},
+        "sources": {"expected": 2, "reported": 1, "degraded": ["adversarial"], "agents": [{"name": "reviewer", "degraded": False}, {"name": "adversarial", "degraded": True}]},
         "findings": [],
         "open_questions": [],
         "gate_passed": False,
         "gating_count": 0,
     }))
-    sys.exit(1)
+    sys.exit(0)
 
 if mode == "exit2":
     sys.stderr.write("fatal tool error\n")
@@ -173,7 +174,7 @@ if mode == "exit2":
 
 print(json.dumps({
     "scope": {"task": task, "run": run_name},
-    "sources": {"expected": 2, "reported": 2, "degraded": []},
+    "sources": {"expected": 2, "reported": 2, "degraded": [], "agents": [{"name": "reviewer", "degraded": False}, {"name": "adversarial", "degraded": False}]},
     "findings": [],
     "open_questions": [],
     "gate_passed": True,
@@ -239,6 +240,8 @@ func setupRunnerTestFixture(t *testing.T) (modeFile string, cfg Config, in RunIn
 func TestRunnerIsolationAndMinorPass(t *testing.T) {
 	modeFile, cfg, in, reviewsRoot, reqID := setupRunnerTestFixture(t)
 
+	in.Goal = strings.Repeat("x", 16000) + "last criterion"
+	in.Verification = strings.Repeat("y", 8000) + "last check"
 	if err := os.WriteFile(modeFile, []byte("minor_pass"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -252,6 +255,9 @@ func TestRunnerIsolationAndMinorPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	argsStr := string(rawArgs)
+	if !strings.Contains(argsStr, in.Goal) || !strings.Contains(argsStr, in.Verification) {
+		t.Fatal("reviewer did not receive full goal and verification")
+	}
 	if strings.Contains(argsStr, "--force") || strings.Contains(argsStr, "--markdown") ||
 		!strings.Contains(argsStr, in.BaseRevision) || !strings.Contains(argsStr, in.HeadRevision) || !strings.Contains(argsStr, "--max-rounds=3") {
 		t.Fatalf("unexpected recorded args/scope: %s", argsStr)

@@ -250,6 +250,41 @@ func parseReportScope(root map[string]json.RawMessage, expectedTask, expectedRun
 	return nil
 }
 
+func validateRoster(raw json.RawMessage, expected, reported int, degraded []string) error {
+	agents, err := decodeArrayItems(raw)
+	if err != nil || len(agents) != expected || len(degraded) != expected-reported {
+		return errors.New("inconsistent revmux source counts")
+	}
+	missing := make(map[string]bool, len(degraded))
+	for _, name := range degraded {
+		if missing[name] {
+			return errors.New("duplicate degraded revmux source")
+		}
+		missing[name] = true
+	}
+	seen := make(map[string]bool, len(agents))
+	for _, agent := range agents {
+		fields, err := decodeObjectMap(agent)
+		if err != nil {
+			return errors.New("invalid revmux agent")
+		}
+		name, err := decodeStrictString(fields, "name", true)
+		if err != nil || strings.TrimSpace(name) == "" || seen[name] {
+			return errors.New("invalid or duplicate revmux agent name")
+		}
+		seen[name] = true
+		flag, err := decodeStrictBool(fields, "degraded")
+		if err != nil || flag != missing[name] {
+			return errors.New("inconsistent revmux agent status")
+		}
+		delete(missing, name)
+	}
+	if len(missing) != 0 {
+		return errors.New("unknown degraded revmux source")
+	}
+	return nil
+}
+
 func parseReportSources(root map[string]json.RawMessage) (*domain.RequestReviewSources, error) {
 	raw, ok := root["sources"]
 	if !ok {
@@ -274,8 +309,8 @@ func parseReportSources(root map[string]json.RawMessage) (*domain.RequestReviewS
 	if expected < 1 || reported < 0 || reported > expected {
 		return nil, errors.New("invalid revmux source counts")
 	}
-	if len(degraded) == 0 && reported != expected {
-		return nil, errors.New("inconsistent revmux source counts")
+	if err := validateRoster(srcMap["agents"], expected, reported, degraded); err != nil {
+		return nil, err
 	}
 	return &domain.RequestReviewSources{
 		Expected: expected,
@@ -389,14 +424,13 @@ func parseOpenQuestions(root map[string]json.RawMessage) ([]domain.RequestReview
 	}
 	out := make([]domain.RequestReviewOpenQuestion, 0, min(len(items), maxStoredOpenQuestions))
 	for _, item := range items {
-		if len(out) >= maxStoredOpenQuestions {
-			break
-		}
 		q, err := parseSingleOpenQuestion(item)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, q)
+		if len(out) < maxStoredOpenQuestions {
+			out = append(out, q)
+		}
 	}
 	return out, nil
 }
@@ -488,6 +522,9 @@ func ParseReport(data []byte, exitCode int, expectedTask, expectedRun string) Ru
 	findings, actualGating, truncated, err := parseReportFindings(root)
 	if err != nil {
 		return errorResult(exitCode, err.Error())
+	}
+	if (exitCode == 1) != (len(findings) > 0) {
+		return errorResult(exitCode, "revmux exit code contradicts findings")
 	}
 	openQuestions, err := parseOpenQuestions(root)
 	if err != nil {

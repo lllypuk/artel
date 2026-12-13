@@ -1,20 +1,32 @@
 package revmuxrun
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 )
 
 func sampleValidJSON(task, run string, expected, reported int, degraded, findings string, gatePassed bool, gatingCount int) []byte {
+	var missing []string
+	if err := json.Unmarshal([]byte(degraded), &missing); err != nil {
+		panic(err)
+	}
+	var agents []string
+	for i := range reported {
+		agents = append(agents, fmt.Sprintf(`{"name":"agent-%d","degraded":false}`, i))
+	}
+	for _, name := range missing {
+		agents = append(agents, fmt.Sprintf(`{"name":%q,"degraded":true}`, name))
+	}
 	return []byte(fmt.Sprintf(`{
   "scope": {"task": %q, "run": %q, "scope_path": "/tmp/scope.md"},
-  "sources": {"expected": %d, "reported": %d, "degraded": %s},
+  "sources": {"expected": %d, "reported": %d, "degraded": %s, "agents": [%s]},
   "findings": %s,
   "open_questions": [{"id": "q1", "question": "Check edge case?"}],
   "gate_passed": %t,
   "gating_count": %d
-}`, task, run, expected, reported, degraded, findings, gatePassed, gatingCount))
+}`, task, run, expected, reported, degraded, strings.Join(agents, ","), findings, gatePassed, gatingCount))
 }
 
 func TestParseReportPassedAndMinorOnly(t *testing.T) {
@@ -64,16 +76,21 @@ func TestParseReportFailedDegradedAndTruncated(t *testing.T) {
 }
 
 func TestParseReportRejectsInvalidPayloads(t *testing.T) {
+	clean := string(sampleValidJSON("t1", "01-initial", 1, 1, `[]`, `[]`, true, 0))
 	cases := []struct {
 		name     string
 		exitCode int
 		data     []byte
 	}{
+		{"empty-exit-1", 1, []byte(clean)},
+		{"minor-exit-0", 0, sampleValidJSON("t1", "01-initial", 1, 1, `[]`, `[{"severity":"minor","title":"x"}]`, true, 0)},
+		{"hidden-degraded-agent", 0, []byte(strings.Replace(clean, `"degraded":false`, `"degraded":true`, 1))},
+		{"bad-question-beyond-limit", 0, []byte(strings.Replace(clean, `{"id": "q1", "question": "Check edge case?"}`, strings.Repeat(`"q",`, maxStoredOpenQuestions)+"123", 1))},
 		{"exit-2-with-clean-json", 2, sampleValidJSON("t1", "01-initial", 4, 4, `[]`, `[]`, true, 0)},
 		{"empty-output", 0, nil},
 		{"trailing-json", 0, append(sampleValidJSON("t1", "01-initial", 4, 4, `[]`, `[]`, true, 0), []byte(`{"extra":1}`)...)},
-		{"duplicate-key", 0, []byte(`{"scope":{"task":"t1","run":"01-initial"},"scope":{"task":"t1","run":"01-initial"},"sources":{"expected":1,"reported":1,"degraded":[]},"findings":[],"gate_passed":true,"gating_count":0}`)},
-		{"case-aliased-key", 0, []byte(`{"Scope":{"task":"t1","run":"01-initial"},"sources":{"expected":1,"reported":1,"degraded":[]},"findings":[],"gate_passed":true,"gating_count":0}`)},
+		{"duplicate-key", 0, []byte(`{"scope":{"task":"t1","run":"01-initial"},"scope":{"task":"t1","run":"01-initial"},"sources":{"expected":1,"reported":1,"degraded":[],"agents":[{"name":"peer","degraded":false}]},"findings":[],"gate_passed":true,"gating_count":0}`)},
+		{"case-aliased-key", 0, []byte(`{"Scope":{"task":"t1","run":"01-initial"},"sources":{"expected":1,"reported":1,"degraded":[],"agents":[{"name":"peer","degraded":false}]},"findings":[],"gate_passed":true,"gating_count":0}`)},
 		{"wrong-task", 0, sampleValidJSON("other", "01-initial", 4, 4, `[]`, `[]`, true, 0)},
 		{"wrong-run", 0, sampleValidJSON("t1", "02-after-fix", 4, 4, `[]`, `[]`, true, 0)},
 		{"null-findings", 0, sampleValidJSON("t1", "01-initial", 4, 4, `[]`, `null`, true, 0)},
@@ -85,7 +102,7 @@ func TestParseReportRejectsInvalidPayloads(t *testing.T) {
 		{"gate-passed-true-with-major", 1, sampleValidJSON("t1", "01-initial", 4, 4, `[]`, `[{"severity":"major","title":"x"}]`, true, 1)},
 		{"nul-byte", 0, append(sampleValidJSON("t1", "01-initial", 4, 4, `[]`, `[]`, true, 0), 0)},
 		{"bad-severity", 1, sampleValidJSON("t1", "01-initial", 4, 4, `[]`, `[{"severity":"info","title":"x"}]`, true, 0)},
-		{"bad-open-question-type", 0, []byte(`{"scope":{"task":"t1","run":"01-initial"},"sources":{"expected":1,"reported":1,"degraded":[]},"findings":[],"open_questions":[123],"gate_passed":true,"gating_count":0}`)},
+		{"bad-open-question-type", 0, []byte(`{"scope":{"task":"t1","run":"01-initial"},"sources":{"expected":1,"reported":1,"degraded":[],"agents":[{"name":"peer","degraded":false}]},"findings":[],"open_questions":[123],"gate_passed":true,"gating_count":0}`)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

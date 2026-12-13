@@ -211,12 +211,6 @@ func requestMutation(target RequestTarget, key string, in RequestInput) Mutation
 	}
 }
 
-// PrepareRequestMutation validates authorization, idempotency replay/conflict,
-// and state preconditions in a read-only transaction before any Git side effect.
-func (s *Store) PrepareRequestMutation(ctx context.Context, target RequestTarget, key string, in RequestInput) (RequestMutationPlan, error) {
-	return s.PrepareRequestMutationWithPolicy(ctx, target, key, in, nil)
-}
-
 // PrepareRequestMutationWithPolicy validates authorization, idempotency, and
 // state preconditions with an explicit project review policy override.
 func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target RequestTarget, key string, in RequestInput, policy *ReviewPolicy) (RequestMutationPlan, error) {

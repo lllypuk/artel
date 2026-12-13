@@ -155,6 +155,10 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 		MaxRounds:    claimed.TaskMaxRounds,
 		Workdir:      verified.Binding.WorktreePath,
 		ReviewsRoot:  reviewsRoot,
+		ProtectedRoots: []string{
+			claimed.Workspace.ProjectRoot, claimed.Workspace.RepoCommonDir,
+			w.Paths.DataDir, w.Paths.TokenFile,
+		},
 		Goal:         claimed.RequestGoal,
 		Verification: claimed.Review.Verification,
 		CardTitles:   claimed.CardTitles,

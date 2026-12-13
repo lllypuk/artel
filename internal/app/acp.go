@@ -52,7 +52,7 @@ func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Conf
 			roots = append(roots, proj.Developer.Home)
 		}
 		if proj.Review != nil {
-			for _, p := range []string{proj.Review.Binary, proj.Review.ConfigDir, proj.Review.Home} {
+			for _, p := range []string{proj.Review.Binary, proj.Review.AgyBin, proj.Review.ConfigDir, proj.Review.Home} {
 				if p != "" {
 					roots = append(roots, p)
 				}

@@ -173,10 +173,18 @@ PYTHON
 }
 ```
 
+3. Provision the profiles in the trusted configuration directory. For the pilot, copy the reviewed `prompts/profiles/hybrid.md` and `prompts/profiles/hybrid-final.md` from the owner's trusted revmux installation into `$REVIEW_CONFIG_DIR/prompts/profiles/` along with any custom prompts they reference. A fresh configuration may lack `hybrid`. Check the resolved profiles from an empty directory outside any checkout using the binary, home and config directory from the review block.
+
+```sh
+(cd "$(mktemp -d)" && HOME="$REVIEW_HOME" "$REVMUX" --config-dir="$REVIEW_CONFIG_DIR" config |
+  jq -e '[.profiles[].name] | contains(["hybrid", "hybrid-final"])')
+```
+
 - `timeout_seconds` defaults to `900` (max `3600`), `max_rounds` defaults to `3` (max `5`), `initial_profile` defaults to `"hybrid"`, `confirm_profile` defaults to `"hybrid-final"`, and `agy_bin` may optionally name an absolute `agy` executable.
 - Requirement latching and visibility: `review_required` in `WorkRequest` responses reflects the effective policy (`true` if latched or `project.review_mode == "revmux"`) while open, and the latched value once closed. Starting a request latches `review_required=1` when `review_mode == "revmux"`; downgrading the project or omitting `--acp-config` later never waives the check on `close`.
 - Fail-closed worker boundaries: if a project with mandatory review lacks `projects.<id>.review` in `--acp-config`, `request-review` returns HTTP 409 (`conflict`), startup reconciles any saved `pending` review rounds to `error` with an owner notice, and `close` stays blocked (`409`).
-- Outcome rules: only a valid JSON report with `gate_passed: true`, `gating_count: 0`, complete `sources` (`reported == expected`), and empty `sources.degraded` passes (exit code `1` with minor-only findings is valid). A `degraded` round blocks `close`, notifies the owner, and wakes the coordinator, who may request one explicit retry with `--retry-of REVIEW_ID` within `max_rounds`. `error`, `interrupted`, or reaching `max_rounds` blocks the coordinator until explicit owner instructions.
+- Outcome rules: only a valid JSON report with `gate_passed: true`, `gating_count: 0`, complete `sources` (`reported == expected`), and empty `sources.degraded` passes (exit code `1` with minor-only findings is valid). A `degraded` round blocks `close`, notifies the owner, and wakes the coordinator, who may request one explicit retry with `--retry-of REVIEW_ID` within `max_rounds`. After `error` or `interrupted`, inspect the last round and send the coordinator an owner message before an explicit retry. The retry uses a fresh revmux task because the previous task may already have archived a passing report.
+- The total round budget applies across all tasks for a request. An owner message cannot reset it. At exhaustion, another round requires increasing the configured limit and restarting the daemon, then waking the coordinator. At five rounds, stop and inspect the result manually. A failed gate still prevents closure.
 - Manual Pi observation and `artelctl results submit` / `reviews attach` remain a separate owner workflow outside autonomous `revmux` reviews.
 
 ### Submit, follow and recover a request

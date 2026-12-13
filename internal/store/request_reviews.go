@@ -304,7 +304,9 @@ func hasFailedReviewForRange(history []domain.RequestReview, baseRev, headRev st
 
 func nextReviewCycle(history []domain.RequestReview, currentCycle int) int {
 	for _, r := range history {
-		if r.Cycle == currentCycle && r.State == domain.RequestReviewPassed {
+		// A lost receipt can leave a passed archive that revmux refuses to run again.
+		if r.Cycle == currentCycle && (r.State == domain.RequestReviewPassed ||
+			r.State == domain.RequestReviewInterrupted || r.State == domain.RequestReviewError) {
 			return currentCycle + 1
 		}
 	}
@@ -321,6 +323,7 @@ func validateSameRangeRetry(latest domain.RequestReview, retryOf string) (int, e
 		if retryOf != latest.ID {
 			return 0, domain.Conflict("explicit retry_of required to retry failed review")
 		}
+		return latest.Cycle + 1, nil
 	default:
 		return 0, domain.Conflict("review cannot be retried")
 	}
@@ -895,11 +898,14 @@ func (s *Store) FinishReview(ctx context.Context, claimed *ClaimedReview, finish
 	var raw []byte
 	var claim, state string
 	err = tx.QueryRowContext(ctx, "SELECT record, claim, state FROM request_reviews WHERE id=?", claimed.Review.ID).Scan(&raw, &claim, &state)
-	if errors.Is(err, sql.ErrNoRows) || claim != claimed.Claim || state != string(domain.RequestReviewRunning) {
+	if errors.Is(err, sql.ErrNoRows) {
 		return domain.RequestReview{}, ErrReviewClaimMismatch
 	}
 	if err != nil {
 		return domain.RequestReview{}, err
+	}
+	if claim != claimed.Claim || state != string(domain.RequestReviewRunning) {
+		return domain.RequestReview{}, ErrReviewClaimMismatch
 	}
 	var rv domain.RequestReview
 	if err := json.Unmarshal(raw, &rv); err != nil {

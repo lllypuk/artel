@@ -400,21 +400,19 @@ func validateSupervisedCommand(ctx context.Context, cfg SupervisedCommand) (int,
 	return maxOut, maxErr, nil
 }
 
-func awaitCommandIO(ctx context.Context, outCh, errCh, statusCh <-chan pipeReadResult) (outRes, errRes, statusRes pipeReadResult, ok bool) {
-	ioDone := make(chan struct{})
+func awaitCommandIO(ctx context.Context, outCh, errCh, statusCh <-chan pipeReadResult) (pipeReadResult, pipeReadResult, pipeReadResult, bool) {
+	type streams struct{ out, stderr, status pipeReadResult }
+	ioDone := make(chan streams, 1)
 	go func() {
-		outRes = <-outCh
-		errRes = <-errCh
-		statusRes = <-statusCh
-		close(ioDone)
+		ioDone <- streams{<-outCh, <-errCh, <-statusCh}
 	}()
 	select {
-	case <-ioDone:
-		return outRes, errRes, statusRes, true
+	case res := <-ioDone:
+		return res.out, res.stderr, res.status, true
 	case <-ctx.Done():
 		select {
-		case <-ioDone:
-			return outRes, errRes, statusRes, true
+		case res := <-ioDone:
+			return res.out, res.stderr, res.status, true
 		case <-time.After(cleanupTimeout):
 			return pipeReadResult{}, pipeReadResult{}, pipeReadResult{}, false
 		}
@@ -461,11 +459,14 @@ func RunSupervisedCommand(ctx context.Context, cfg SupervisedCommand) (Supervise
 	defer stop()
 	if err = json.NewEncoder(pipes.lifeW).Encode(cfg.Command); err != nil {
 		_ = pipes.lifeW.Close()
-		_ = waitSupervisorProcess(cmd, "command")
+		if waitErr := waitSupervisorProcess(cmd, "command"); waitErr != nil {
+			return SupervisedResult{}, waitErr
+		}
 		return SupervisedResult{}, errWire
 	}
 	outRes, errRes, statusRes, ok := awaitCommandIO(ctx, outCh, errCh, statusCh)
 	if !ok {
+		go func() { _ = cmd.Wait() }()
 		return SupervisedResult{}, ErrCleanupPending
 	}
 	_ = pipes.lifeW.Close()

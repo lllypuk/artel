@@ -40,20 +40,21 @@ type Config struct {
 
 // RunInput defines the per-round parameters for one isolated revmux invocation.
 type RunInput struct {
-	RequestID    string
-	Branch       string
-	BaseRevision string
-	HeadRevision string
-	RevmuxTask   string
-	RevmuxRun    string
-	Profile      string
-	MaxRounds    int
-	Workdir      string
-	ReviewsRoot  string
-	Goal         string
-	Verification string
-	CardTitles   []string
-	CleanupLock  *os.File
+	RequestID      string
+	Branch         string
+	BaseRevision   string
+	HeadRevision   string
+	RevmuxTask     string
+	RevmuxRun      string
+	Profile        string
+	MaxRounds      int
+	Workdir        string
+	ReviewsRoot    string
+	ProtectedRoots []string
+	Goal           string
+	Verification   string
+	CardTitles     []string
+	CleanupLock    *os.File
 }
 
 type newRoundOutput struct {
@@ -155,8 +156,8 @@ func validateRunConfig(cfg Config) (sandbox string, resolvedBins []string, err e
 		return "", nil, err
 	}
 	for _, dir := range cfg.PathDirs {
-		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
-			return "", nil, errors.New("path_dirs must contain clean absolute paths")
+		if err := validateCanonicalDir(dir, "revmux path_dirs entry"); err != nil {
+			return "", nil, err
 		}
 	}
 	sandbox = cfg.CodexSandbox
@@ -175,18 +176,24 @@ func validateReviewPathsOverlap(cfg Config, in RunInput, resolvedBins []string) 
 	if err := local.CheckNoSymlinks(in.ReviewsRoot); err != nil {
 		return errors.New("reviews root must not traverse symlinks")
 	}
-	for _, isolated := range []string{cfg.ConfigDir, cfg.Home, in.Workdir} {
-		if pathsOverlap(in.ReviewsRoot, isolated) {
-			return errors.New("reviews root overlaps repository or config directories")
+	if pathsOverlap(in.ReviewsRoot, in.Workdir) {
+		return errors.New("reviews root overlaps workdir")
+	}
+	protected := append([]string{in.Workdir, in.ReviewsRoot}, in.ProtectedRoots...)
+	for _, root := range in.ProtectedRoots {
+		if root != "" && pathsOverlap(in.ReviewsRoot, root) {
+			return errors.New("reviews root overlaps repository or daemon state")
 		}
 	}
-	for _, bin := range resolvedBins {
-		if pathsOverlap(bin, in.Workdir) || pathsOverlap(bin, in.ReviewsRoot) {
-			return errors.New("revmux executable resolves inside workdir or reviews root")
+	trusted := []string{cfg.ConfigDir, cfg.Home, cfg.Binary, filepath.Dir(cfg.Binary), cfg.AgyBin}
+	trusted = append(trusted, resolvedBins...)
+	trusted = append(trusted, cfg.PathDirs...)
+	for _, root := range protected {
+		for _, path := range trusted {
+			if root != "" && path != "" && pathsOverlap(root, path) {
+				return errors.New("revmux configuration or executable resolves inside workdir or overlaps protected paths")
+			}
 		}
-	}
-	if pathsOverlap(in.Workdir, cfg.ConfigDir) || pathsOverlap(in.Workdir, cfg.Home) {
-		return errors.New("request workdir overlaps revmux config or home")
 	}
 	return nil
 }
@@ -431,7 +438,7 @@ func buildScopeMarkdown(in RunInput, summary gitRangeSummary) []byte {
 func buildGoalMarkdown(in RunInput) []byte {
 	var b strings.Builder
 	b.WriteString("# Goal\n\n")
-	b.WriteString(boundText(strings.TrimSpace(in.Goal), 1200))
+	b.WriteString(in.Goal)
 	b.WriteString("\n\n")
 	if len(in.CardTitles) > 0 {
 		b.WriteString("Accepted cards:\n")
@@ -444,7 +451,7 @@ func buildGoalMarkdown(in RunInput) []byte {
 		}
 		b.WriteString("\n")
 	}
-	fmt.Fprintf(&b, "Coordinator verification for `%s`:\n%s\n\n", in.HeadRevision, boundText(strings.TrimSpace(in.Verification), 1200))
+	fmt.Fprintf(&b, "Coordinator verification for `%s`:\n%s\n\n", in.HeadRevision, in.Verification)
 	b.WriteString("This review gates request closure. Finding nothing gating is a valid outcome.\n")
 	return []byte(b.String())
 }
