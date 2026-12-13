@@ -155,8 +155,9 @@ class Acceptance:
         history = self.items("transitions", request, "--card", developer)
         assert [(t["from"], t["to"], t["author"]) for t in history] == [
             ("planned", "development", developer), ("development", "review", developer),
-            ("review", "development", developer), ("development", "review", developer),
+            ("review", "development", "coordinator"), ("development", "review", developer),
             ("review", "done", "coordinator")]
+        assert history[2]["revision"] == "" and history[2]["reason"] == "Review: add a final newline."
         first, fixed = history[1]["revision"], history[3]["revision"]
         filename = f"{request}.txt"
         assert first != fixed and self.git("rev-parse", fixed + "^").strip() == first

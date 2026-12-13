@@ -151,7 +151,7 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 		return domain.Coordinator, nil
 	case t.Actor == domain.Coordinator && v.State == "done":
 		var needsReview bool
-		err := t.tx.QueryRowContext(t.ctx, "SELECT NOT EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')!='done') OR EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')='review')", t.RequestID, t.RequestID).Scan(&needsReview)
+		err := t.tx.QueryRowContext(t.ctx, "SELECT NOT EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')!='done') OR EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state') IN ('review','testing','pull_request','release'))", t.RequestID, t.RequestID).Scan(&needsReview)
 		if err != nil {
 			return "", err
 		}

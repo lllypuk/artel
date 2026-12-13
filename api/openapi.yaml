@@ -210,10 +210,13 @@ paths:
     post:
       operationId: moveWorkCard
       description: >-
-        Developer advances its card. Coordinator intervention requires a reason. Development clears
-        the old revision. Developer submission to review requires the current verified branch tip
-        and worktree HEAD strictly descending from base_revision; coordinator moves to review and
-        later stages validate the effective revision in (base_revision, tip].
+        Only the card's responsible developer may move planned work to development and submit a
+        committed branch tip revision (strictly descending from base_revision) to review. Only the
+        coordinator (always with a non-empty reason) may advance a submitted card through optional
+        testing/pull_request/release stages to done without substituting its submitted revision, or
+        return a card from review, an intermediate stage, or done back to development before the
+        request is closed. Returning to development omits revision, clears the card's current
+        submission revision, preserves transition history, and wakes the developer.
       security: [{RequestBearer: [], RequestParticipant: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}

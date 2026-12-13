@@ -22,6 +22,53 @@ func TestTransitionTable(t *testing.T) {
 	}
 }
 
+func TestCardTransitionMatrix(t *testing.T) {
+	stages := []string{"planned", "development", "review", "testing", "pull_request", "release", "done"}
+	devAllowed := map[[2]string]bool{
+		{"planned", "development"}: true,
+		{"development", "review"}:  true,
+	}
+	coordAllowed := map[[2]string]bool{
+		{"review", "testing"}:           true,
+		{"review", "development"}:       true,
+		{"review", "done"}:              true,
+		{"testing", "development"}:      true,
+		{"testing", "pull_request"}:     true,
+		{"testing", "done"}:             true,
+		{"pull_request", "development"}: true,
+		{"pull_request", "release"}:     true,
+		{"pull_request", "done"}:        true,
+		{"release", "development"}:      true,
+		{"release", "done"}:             true,
+		{"done", "development"}:         true,
+	}
+	for _, from := range stages {
+		for _, to := range stages {
+			key := [2]string{from, to}
+			if devAllowed[key] && coordAllowed[key] {
+				t.Fatalf("role permissions overlap on %s -> %s", from, to)
+			}
+			if got := CanDeveloperMoveCard(from, to); got != devAllowed[key] {
+				t.Errorf("CanDeveloperMoveCard(%s, %s) = %v, want %v", from, to, got, devAllowed[key])
+			}
+			if got := CanCoordinatorMoveCard(from, to); got != coordAllowed[key] {
+				t.Errorf("CanCoordinatorMoveCard(%s, %s) = %v, want %v", from, to, got, coordAllowed[key])
+			}
+			wantAny := devAllowed[key] || coordAllowed[key]
+			if got := CanMoveCard(from, to); got != wantAny {
+				t.Errorf("CanMoveCard(%s, %s) = %v, want %v", from, to, got, wantAny)
+			}
+		}
+	}
+	for _, invalid := range []string{"", "invalid"} {
+		if CanDeveloperMoveCard(invalid, "development") || CanDeveloperMoveCard("planned", invalid) ||
+			CanCoordinatorMoveCard(invalid, "done") || CanCoordinatorMoveCard("review", invalid) ||
+			CanMoveCard(invalid, "development") || CanMoveCard("review", invalid) {
+			t.Fatalf("invalid stage %q accepted", invalid)
+		}
+	}
+}
+
 func TestTextValidation(t *testing.T) {
 	for _, value := range []string{"", "  ", string([]byte{0xff})} {
 		if ValidateText(value, 1, 120) == nil {

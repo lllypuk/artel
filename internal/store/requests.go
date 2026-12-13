@@ -607,31 +607,79 @@ func (t *requestTx) validateMove(c domain.RequestCard, in RequestInput) error {
 	if !domain.CardStage(in.State) || in.State == c.State {
 		return domain.Invalid("invalid card transition")
 	}
+	if !domain.CanMoveCard(c.State, in.State) {
+		return domain.Conflict("card transition unavailable")
+	}
+	if err := t.validateMoveRoleAndReason(c.State, in); err != nil {
+		return err
+	}
+	if err := validateMoveRevision(c, in); err != nil {
+		return err
+	}
+	if t.Actor == domain.Coordinator && in.State == "development" {
+		return nil
+	}
+	return t.requireDependenciesDone(c.DependsOn)
+}
+
+func (t *requestTx) validateMoveRoleAndReason(from string, in RequestInput) error {
 	if t.Actor == domain.Coordinator {
+		if !domain.CanCoordinatorMoveCard(from, in.State) {
+			return requestDenied()
+		}
 		if !validResultText(in.Reason, 4096, true) {
 			return domain.Invalid("coordinator intervention requires a reason")
 		}
-	} else if !domain.CanMoveCard(c.State, in.State) {
-		return domain.Conflict("card transition unavailable")
+		return nil
+	}
+	if !domain.CanDeveloperMoveCard(from, in.State) {
+		return requestDenied()
 	}
 	if !validResultText(in.Reason, 4096, false) {
 		return domain.Invalid("invalid reason")
 	}
-	if in.Revision != "" && (!validRevision(in.Revision) || in.State == "development" || in.State == "planned") {
-		return domain.Invalid("invalid revision for card stage")
-	}
-	if (in.State != "development" && in.State != "planned") && in.Revision == "" && c.Revision == "" {
-		return domain.Invalid("exact candidate revision required")
-	}
-	if in.State != "planned" {
-		for _, id := range c.DependsOn {
-			dep, err := t.card(id)
-			if err != nil {
-				return err
+	return nil
+}
+
+func validateMoveRevision(c domain.RequestCard, in RequestInput) error {
+	switch in.State {
+	case "planned", "development":
+		if in.Revision != "" {
+			return domain.Invalid("invalid revision for card stage")
+		}
+		return nil
+	case "review":
+		if in.Revision == "" {
+			return domain.Invalid("exact candidate revision required")
+		}
+		if !validRevision(in.Revision) {
+			return domain.Invalid("invalid revision for card stage")
+		}
+		return nil
+	default:
+		if !validRevision(c.Revision) {
+			return domain.Conflict("submitted card revision required")
+		}
+		if in.Revision != "" {
+			if !validRevision(in.Revision) {
+				return domain.Invalid("invalid revision for card stage")
 			}
-			if dep.State != "done" {
-				return domain.Conflict("unfinished dependency")
+			if in.Revision != c.Revision {
+				return domain.Conflict("card revision cannot be substituted")
 			}
+		}
+		return nil
+	}
+}
+
+func (t *requestTx) requireDependenciesDone(dependsOn []string) error {
+	for _, id := range dependsOn {
+		dep, err := t.card(id)
+		if err != nil {
+			return err
+		}
+		if dep.State != "done" {
+			return domain.Conflict("unfinished dependency")
 		}
 	}
 	return nil

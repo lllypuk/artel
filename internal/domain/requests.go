@@ -99,14 +99,20 @@ func CardStage(s string) bool {
 	return false
 }
 
-// A local-only delivery can finish after review or testing. Projects with a
-// remote delivery boundary can continue through pull request and release.
-func CanMoveCard(from, to string) bool {
+// CanDeveloperMoveCard reports whether the card's responsible developer may
+// transition between from and to. Developers can only start planned work and
+// submit a committed revision to review.
+func CanDeveloperMoveCard(from, to string) bool {
+	return (from == "planned" && to == "development") || (from == "development" && to == "review")
+}
+
+// CanCoordinatorMoveCard reports whether the request coordinator may advance a
+// submitted card or return it to development. A local-only delivery can finish
+// after review or testing; projects with a remote delivery boundary can
+// continue through pull request and release. Returns to development are also
+// allowed from done while the request remains open.
+func CanCoordinatorMoveCard(from, to string) bool {
 	switch from {
-	case "planned":
-		return to == "development"
-	case "development":
-		return to == "review"
 	case "review":
 		return to == "testing" || to == "development" || to == "done"
 	case "testing":
@@ -115,7 +121,14 @@ func CanMoveCard(from, to string) bool {
 		return to == "development" || to == "release" || to == "done"
 	case "release":
 		return to == "development" || to == "done"
+	case "done":
+		return to == "development"
 	default:
 		return false
 	}
+}
+
+// CanMoveCard reports whether any role can move a card from from to to.
+func CanMoveCard(from, to string) bool {
+	return CanDeveloperMoveCard(from, to) || CanCoordinatorMoveCard(from, to)
 }

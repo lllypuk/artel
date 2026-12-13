@@ -203,6 +203,8 @@ def pilot():
             rev = card["revision"]
             content = subprocess.check_output(["git", "show", f"{rev}:{filename}"], text=True)
             if review_return and content == value:
+                cli("move", "--card", card["id"], "--state", "development",
+                    "--expected-version", str(card["version"]), "--reason", "Review: add a final newline.")
                 cli("message", "--recipient", card["id"], "--text", "Review: add a final newline.")
                 return
             assert content == value + ("\n" if review_return else "")
@@ -230,14 +232,13 @@ def pilot():
 
     reply = messages[-1]
     assert reply["recipient"] == role and reply["author"] == "coordinator"
-    correction = card["state"] == "review"
+    assert card["state"] == "development"
+    correction = reply["text"] == "Review: add a final newline."
     if correction:
-        assert reply["text"] == "Review: add a final newline."
-        card = move("development")
+        assert card["revision"] == ""
         with open(filename, "a", encoding="utf-8") as result:
             result.write("\n")
     else:
-        assert card["state"] == "development"
         with open(filename, "x", encoding="utf-8") as result:
             result.write(reply["text"])
     subprocess.run(["git", "add", filename], check=True)

@@ -46,7 +46,27 @@ func assertCLICloseAndOutcome(t *testing.T, h *cliResultHarness, baseSHA string,
 	runCLIGit(t, started.Workspace.Path, "-c", "user.name=CLI", "-c", "user.email=cli@example.invalid", "commit", "-qm", "implement")
 	commitSHA := runCLIGit(t, started.Workspace.Path, "rev-parse", "HEAD")
 
-	runAgent("move", "--card", card.ID, "--state", "done", "--expected-version", "1", "--reason", "verified commit", "--revision", commitSHA)
+	devPath := filepath.Join(h.home, "private", card.ID+".json")
+	prevAgentFile := os.Getenv("ARTEL_REQUEST_CREDENTIAL_FILE")
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	h.call(t, 0, "requests", "credential", "--request", started.ID, "--participant", card.ID, "--output", devPath)
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", prevAgentFile)
+	runDev := func(args ...string) string {
+		t.Helper()
+		var devOut, devErr bytes.Buffer
+		full := append([]string{"requests"}, append(args, "--endpoint", h.endpoint, "--agent-file", devPath)...)
+		if code := run(full, &devOut, &devErr); code != 0 {
+			t.Fatalf("developer %v exit %d: %s", args, code, devErr.String())
+		}
+		return devOut.String()
+	}
+	runDev("move", "--card", card.ID, "--state", "development", "--expected-version", "1")
+	runDev("move", "--card", card.ID, "--state", "review", "--expected-version", "2", "--revision", commitSHA)
+	var badOut, badErr bytes.Buffer
+	if code := run([]string{"requests", "move", "--endpoint", h.endpoint, "--agent-file", devPath, "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "self accept"}, &badOut, &badErr); code != 1 {
+		t.Fatalf("expected developer self-accept to fail, got code=%d out=%s err=%s", code, badOut.String(), badErr.String())
+	}
+	runAgent("move", "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "verified commit")
 	var stdout, stderr bytes.Buffer
 	if code := run([]string{"requests", "close", "--endpoint", h.endpoint, "--revision", baseSHA, "--verification", "base only"}, &stdout, &stderr); code != 1 {
 		t.Fatalf("expected close on baseSHA to fail, got code=%d out=%s err=%s", code, stdout.String(), stderr.String())

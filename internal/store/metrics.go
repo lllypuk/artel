@@ -723,7 +723,7 @@ func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) b
 		if !existed {
 			continue
 		}
-		if state == "review" {
+		if state == "review" || state == "testing" || state == "pull_request" || state == "release" {
 			return true
 		}
 		if state != "done" {
@@ -2151,7 +2151,7 @@ func isReworkReturn(tr loadedTransition) bool {
 		return false
 	}
 	switch tr.From {
-	case "review", "testing", "pull_request", "release":
+	case "review", "testing", "pull_request", "release", "done":
 		return true
 	default:
 		return false
