@@ -14,11 +14,12 @@ import (
 )
 
 const (
-	defaultRetryInterval  = 5 * time.Second
-	defaultBackoffMin     = 1 * time.Second
-	defaultBackoffMax     = 30 * time.Second
-	defaultMaxConcurrent  = 4
-	recordShutdownTimeout = 3 * time.Second
+	defaultRetryInterval            = 5 * time.Second
+	defaultBackoffMin               = 1 * time.Second
+	defaultBackoffMax               = 30 * time.Second
+	defaultMaxConcurrent            = 4
+	recordShutdownTimeout           = 3 * time.Second
+	persistentSessionBlockThreshold = 2
 )
 
 // ReceiverOptions configures SSE subscription, reconciliation, concurrency (up to
@@ -40,22 +41,23 @@ type ReceiverOptions struct {
 
 // ReceiverEvent is a privacy-safe NDJSON status/recovery record emitted by Receiver.
 type ReceiverEvent struct {
-	Timestamp      string         `json:"timestamp"`
-	Type           string         `json:"type"`
-	InstanceID     string         `json:"instance_id,omitempty"`
-	NotificationID string         `json:"notification_id,omitempty"`
-	AttemptID      string         `json:"attempt_id,omitempty"`
-	AttemptNumber  int            `json:"attempt_number,omitempty"`
-	RequestID      string         `json:"request_id,omitempty"`
-	ProjectID      string         `json:"project_id,omitempty"`
-	BindingID      string         `json:"binding_id,omitempty"`
-	SessionID      string         `json:"session_id,omitempty"`
-	Kind           string         `json:"kind,omitempty"`
-	State          string         `json:"state,omitempty"`
-	FailureReason  string         `json:"failure_reason,omitempty"`
-	UnknownReason  string         `json:"unknown_reason,omitempty"`
-	Recovery       *RecoveryGuide `json:"recovery,omitempty"`
-	Message        string         `json:"message,omitempty"`
+	Timestamp              string         `json:"timestamp"`
+	Type                   string         `json:"type"`
+	InstanceID             string         `json:"instance_id,omitempty"`
+	NotificationID         string         `json:"notification_id,omitempty"`
+	BlockingNotificationID string         `json:"blocking_notification_id,omitempty"`
+	AttemptID              string         `json:"attempt_id,omitempty"`
+	AttemptNumber          int            `json:"attempt_number,omitempty"`
+	RequestID              string         `json:"request_id,omitempty"`
+	ProjectID              string         `json:"project_id,omitempty"`
+	BindingID              string         `json:"binding_id,omitempty"`
+	SessionID              string         `json:"session_id,omitempty"`
+	Kind                   string         `json:"kind,omitempty"`
+	State                  string         `json:"state,omitempty"`
+	FailureReason          string         `json:"failure_reason,omitempty"`
+	UnknownReason          string         `json:"unknown_reason,omitempty"`
+	Recovery               *RecoveryGuide `json:"recovery,omitempty"`
+	Message                string         `json:"message,omitempty"`
 }
 
 type backoffState struct {
@@ -77,30 +79,40 @@ type surfacedRecoveryEntry struct {
 	epoch uint64
 }
 
+type sessionBlockState struct {
+	blockingID string
+	hits       int
+	reported   bool
+	epoch      uint64
+}
+
 // Receiver listens to /acp/v1/stream and reconciles durable /acp/v1/notifications
 // without polling request status, never blocking healthy sessions behind unavailable
 // ones. Per-session serialization is enforced both in-process and globally in arteld
-// on claim (HTTP 409 returns without mutating pending state and backs off cleanly).
+// on claim (HTTP 409 returns without mutating pending state and backs off cleanly,
+// including reservations held by delivering and unresolved unknown/daemon_restart).
 type Receiver struct {
 	client      *Client
 	eventClient *requestevents.Client
 	sender      Sender
 	opts        ReceiverOptions
 
-	emitMu           sync.Mutex
-	mu               sync.Mutex
-	inFlightNotif    map[string]struct{}
-	inFlightAttempt  map[string]struct{}
-	inFlightSession  map[string]struct{}
-	backoff          map[string]backoffState
-	pendingReports   map[string]pendingAttemptReport
-	surfacedRecovery map[string]surfacedRecoveryEntry
-	boundInstanceID  string
-	backoffEpoch     uint64
-	recoveryEpoch    uint64
-	deferredCapacity bool
-	deferredSessions map[string]bool
-	activeSlots      int
+	emitMu            sync.Mutex
+	mu                sync.Mutex
+	inFlightNotif     map[string]struct{}
+	inFlightAttempt   map[string]struct{}
+	inFlightSession   map[string]struct{}
+	backoff           map[string]backoffState
+	pendingReports    map[string]pendingAttemptReport
+	surfacedRecovery  map[string]surfacedRecoveryEntry
+	sessionBlocks     map[string]sessionBlockState
+	boundInstanceID   string
+	backoffEpoch      uint64
+	recoveryEpoch     uint64
+	sessionBlockEpoch uint64
+	deferredCapacity  bool
+	deferredSessions  map[string]bool
+	activeSlots       int
 
 	reconcileCh  chan struct{}
 	timerResetCh chan struct{}
@@ -150,6 +162,7 @@ func NewReceiver(client *Client, eventClient *requestevents.Client, sender Sende
 		backoff:          make(map[string]backoffState),
 		pendingReports:   make(map[string]pendingAttemptReport),
 		surfacedRecovery: make(map[string]surfacedRecoveryEntry),
+		sessionBlocks:    make(map[string]sessionBlockState),
 		deferredSessions: make(map[string]bool),
 		reconcileCh:      make(chan struct{}, 1),
 		timerResetCh:     make(chan struct{}, 1),
@@ -436,7 +449,7 @@ func (r *Receiver) retryPendingReports(ctx context.Context, cancel context.Cance
 	return nil
 }
 
-func (r *Receiver) pruneStaleBackoff(pendingIDs map[string]struct{}, pruneEpoch uint64) {
+func (r *Receiver) pruneStaleBackoff(pendingIDs map[string]struct{}, pruneEpoch, pruneBlockEpoch uint64) {
 	r.mu.Lock()
 	for id, st := range r.backoff {
 		if st.epoch > pruneEpoch {
@@ -453,6 +466,21 @@ func (r *Receiver) pruneStaleBackoff(pendingIDs map[string]struct{}, pruneEpoch 
 		}
 		delete(r.backoff, id)
 	}
+	for id, st := range r.sessionBlocks {
+		if st.epoch > pruneBlockEpoch {
+			continue
+		}
+		if _, stillPending := pendingIDs[id]; stillPending {
+			continue
+		}
+		if _, busy := r.inFlightNotif[id]; busy {
+			continue
+		}
+		if _, reporting := r.pendingReports[id]; reporting {
+			continue
+		}
+		delete(r.sessionBlocks, id)
+	}
 	r.deferredCapacity = false
 	clear(r.deferredSessions)
 	r.mu.Unlock()
@@ -461,6 +489,7 @@ func (r *Receiver) pruneStaleBackoff(pendingIDs map[string]struct{}, pruneEpoch 
 func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) (bool, error) {
 	r.mu.Lock()
 	pruneEpoch := r.backoffEpoch
+	pruneBlockEpoch := r.sessionBlockEpoch
 	r.mu.Unlock()
 
 	items, instanceID, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
@@ -491,7 +520,7 @@ func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel cont
 			pendingIDs[n.ID] = struct{}{}
 		}
 	}
-	r.pruneStaleBackoff(pendingIDs, pruneEpoch)
+	r.pruneStaleBackoff(pendingIDs, pruneEpoch, pruneBlockEpoch)
 
 	now := time.Now()
 	for _, n := range items {
@@ -654,24 +683,10 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 		ReceiverID:      r.opts.ReceiverID,
 	})
 	if err != nil {
-		if IsUnauthorized(err) || IsResetRequired(err) {
-			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
-			return
-		}
-		if ctx.Err() == nil {
-			r.bumpBackoff(n.ID, n.SessionID)
-			if IsTransient(err) {
-				r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
-					Type:           "claim_error",
-					NotificationID: n.ID,
-					RequestID:      n.RequestID,
-					SessionID:      n.SessionID,
-					Message:        "claim outcome unknown or API unavailable; waiting for reconcile without invoking codex",
-				})
-			}
-		}
+		r.handleClaimError(ctx, cancel, fatalMu, fatalErr, n, err)
 		return
 	}
+	r.clearSessionBlock(n.ID)
 
 	r.mu.Lock()
 	*attemptID = claimed.Attempt.ID
@@ -697,6 +712,81 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 
 	sendRes := r.sender.Send(ctx, claimed.Notification.SessionID, msg)
 	r.recordAttemptOutcome(ctx, cancel, fatalMu, fatalErr, claimed, sendRes)
+}
+
+func (r *Receiver) recordSessionBlock(notifID, blockingID string) bool {
+	if blockingID == "" || blockingID == notifID {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sessionBlockEpoch++
+	st := r.sessionBlocks[notifID]
+	if st.blockingID != blockingID {
+		r.sessionBlocks[notifID] = sessionBlockState{
+			blockingID: blockingID,
+			hits:       1,
+			reported:   false,
+			epoch:      r.sessionBlockEpoch,
+		}
+		return false
+	}
+	st.hits++
+	st.epoch = r.sessionBlockEpoch
+	shouldEmit := !st.reported && st.hits >= persistentSessionBlockThreshold
+	if shouldEmit {
+		st.reported = true
+	}
+	r.sessionBlocks[notifID] = st
+	return shouldEmit
+}
+
+func (r *Receiver) clearSessionBlock(notifID string) {
+	r.mu.Lock()
+	delete(r.sessionBlocks, notifID)
+	r.mu.Unlock()
+}
+
+func (r *Receiver) handleClaimError(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, n domain.RequestNotification, err error) {
+	if IsUnauthorized(err) || IsResetRequired(err) {
+		recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	r.bumpBackoff(n.ID, n.SessionID)
+	if blockingID, blocked := SessionBlockingNotificationID(err); blocked {
+		if r.recordSessionBlock(n.ID, blockingID) {
+			r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+				Type:                   "session_blocked",
+				NotificationID:         n.ID,
+				BlockingNotificationID: blockingID,
+				RequestID:              n.RequestID,
+				ProjectID:              n.ProjectID,
+				BindingID:              n.BindingID,
+				SessionID:              n.SessionID,
+				Kind:                   n.Kind,
+				State:                  n.State,
+				Recovery:               BuildSessionBlockedRecovery(n, blockingID),
+				Message:                fmt.Sprintf("target session reservation is held by notification %s; inspect with artelctl notifications show --notification %s (confirm original receiver and codex queue child exited before manual recovery)", blockingID, blockingID),
+			})
+		}
+		return
+	}
+	if IsConflict(err) {
+		r.clearSessionBlock(n.ID)
+		return
+	}
+	if IsTransient(err) {
+		r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+			Type:           "claim_error",
+			NotificationID: n.ID,
+			RequestID:      n.RequestID,
+			SessionID:      n.SessionID,
+			Message:        "claim outcome unknown or API unavailable; waiting for reconcile without invoking codex",
+		})
+	}
 }
 
 func (r *Receiver) prepareNotificationMessage(ctx context.Context, n domain.RequestNotification) (string, bool, error) {

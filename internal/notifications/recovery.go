@@ -70,6 +70,26 @@ func buildUnknownRecovery(n domain.RequestNotification, inspect string) *Recover
 	}
 }
 
+// BuildSessionBlockedRecovery constructs safe inspection guidance when a notification
+// remains pending because another notification holds the target session reservation.
+func BuildSessionBlockedRecovery(n domain.RequestNotification, blockingNotifID string) *RecoveryGuide {
+	if !isCanonicalUUID(n.ID) || !isCanonicalUUID(n.SessionID) || !isCanonicalUUID(blockingNotifID) {
+		return nil
+	}
+	inspect := fmt.Sprintf("artelctl notifications show --notification %s", blockingNotifID)
+	return &RecoveryGuide{
+		State:          n.State,
+		Reason:         "session_reserved",
+		InspectCommand: inspect,
+		Warning:        fmt.Sprintf("Target Codex session %s currently has a reservation held by notification %s (active delivering attempt or unresolved unknown/daemon_restart). Do not assume it is abandoned and do not interrupt or auto-resolve it: only inspect or resolve manually after confirming the original artelctl notifications receive process and any codex queue child have exited and then checking Codex session state.", n.SessionID, blockingNotifID),
+		Steps: []string{
+			fmt.Sprintf("1. Inspect the blocking notification (without widening receiver filters): %s", inspect),
+			fmt.Sprintf("2. If notification %s is still actively delivering in a healthy receiver, wait for it to finish; notification %s remains pending and will retry automatically with backoff.", blockingNotifID, n.ID),
+			fmt.Sprintf("3. If manual recovery is needed (orphaned delivering or unresolved unknown/daemon_restart), FIRST confirm the original artelctl notifications receive process and any codex queue child for %s have exited, THEN inspect Codex session %s manually to verify whether %s was already queued, and only then run artelctl notifications resolve on %s following its show recovery guide.", blockingNotifID, n.SessionID, blockingNotifID, blockingNotifID),
+		},
+	}
+}
+
 func buildUnknownRecoverySteps(n domain.RequestNotification, inspect string, obsolete bool) []string {
 	if obsolete {
 		supReason := sanitizeInlineText(n.SupersededReason)

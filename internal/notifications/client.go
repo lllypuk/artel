@@ -34,10 +34,11 @@ var ErrResponseTooLarge = errors.New("API response exceeded maximum size")
 
 // APIError captures a structured public error returned by arteld.
 type APIError struct {
-	Status         int    `json:"-"`
-	Code           string `json:"code"`
-	Message        string `json:"message"`
-	CurrentVersion int64  `json:"current_version,omitempty"`
+	Status                 int    `json:"-"`
+	Code                   string `json:"code"`
+	Message                string `json:"message"`
+	CurrentVersion         int64  `json:"current_version,omitempty"`
+	BlockingNotificationID string `json:"blocking_notification_id,omitempty"`
 }
 
 // Error formats the HTTP status and sanitized error message.
@@ -68,6 +69,20 @@ func IsAPIError(err error) (*APIError, bool) {
 func IsConflict(err error) bool {
 	apiErr, ok := IsAPIError(err)
 	return ok && apiErr.Status == http.StatusConflict
+}
+
+// SessionBlockingNotificationID returns the structured blocking notification UUID
+// reported when arteld rejects a claim with HTTP 409 code="conflict" due to an active
+// or unresolved daemon_restart reservation on the target session.
+func SessionBlockingNotificationID(err error) (string, bool) {
+	apiErr, ok := IsAPIError(err)
+	if !ok || apiErr.Status != http.StatusConflict || apiErr.Code != "conflict" {
+		return "", false
+	}
+	if !isCanonicalUUID(apiErr.BlockingNotificationID) {
+		return "", false
+	}
+	return apiErr.BlockingNotificationID, true
 }
 
 // IsNotFound reports whether err represents an HTTP 404 not found error.

@@ -1804,3 +1804,369 @@ func seedDegradedReviewOnRequest(t *testing.T, s *store.Store, projID, reqID, pr
 	}
 	return rv.ID
 }
+
+func TestDecodeSessionBlockedConflictAndRecoveryGuide(t *testing.T) {
+	blockingID := uuid.NewV4().String()
+	validBody := fmt.Sprintf(`{"code":"conflict","message":"another delivery is already in progress","blocking_notification_id":%q}`, blockingID)
+	err := decodeAPIError(http.StatusConflict, []byte(validBody))
+	if gotID, ok := SessionBlockingNotificationID(err); !ok || gotID != blockingID {
+		t.Fatalf("expected (%s, true), got (%q, %v) for err=%v", blockingID, gotID, ok, err)
+	}
+
+	// Unknown JSON fields, wrong status/code, non-UUID IDs, or prose-only UUIDs must never match.
+	badCases := []struct {
+		status int
+		body   string
+	}{
+		{http.StatusConflict, fmt.Sprintf(`{"code":"conflict","message":"msg","blocking_notification_id":%q,"extra":"nope"}`, blockingID)},
+		{http.StatusBadRequest, fmt.Sprintf(`{"code":"conflict","message":"msg","blocking_notification_id":%q}`, blockingID)},
+		{http.StatusConflict, fmt.Sprintf(`{"code":"invalid_request","message":"msg","blocking_notification_id":%q}`, blockingID)},
+		{http.StatusConflict, `{"code":"conflict","message":"msg","blocking_notification_id":"not-a-uuid"}`},
+		{http.StatusConflict, fmt.Sprintf(`{"code":"conflict","message":"blocked by notification %s"}`, blockingID)},
+	}
+	for _, tc := range badCases {
+		parsed := decodeAPIError(tc.status, []byte(tc.body))
+		if gotID, ok := SessionBlockingNotificationID(parsed); ok || gotID != "" {
+			t.Fatalf("unexpected SessionBlockingNotificationID match for (%d, %s): (%q, %v)", tc.status, tc.body, gotID, ok)
+		}
+	}
+
+	n := domain.RequestNotification{
+		ID:        uuid.NewV4().String(),
+		SessionID: uuid.NewV4().String(),
+		State:     domain.NotificationStatePending,
+	}
+	guide := BuildSessionBlockedRecovery(n, blockingID)
+	if guide == nil || guide.Reason != "session_reserved" || guide.InspectCommand != "artelctl notifications show --notification "+blockingID {
+		t.Fatalf("unexpected session-blocked recovery guide: %+v", guide)
+	}
+	if !strings.Contains(guide.Warning, "Do not assume it is abandoned") ||
+		!strings.Contains(guide.Warning, "codex queue child have exited") ||
+		len(guide.Steps) != 3 ||
+		!strings.Contains(guide.Steps[2], "codex queue child for "+blockingID+" have exited") {
+		t.Fatalf("session-blocked recovery guide missing safety requirements: %+v", guide)
+	}
+}
+
+func assertEventSliceNoSecrets(t *testing.T, events []ReceiverEvent, secrets ...string) {
+	t.Helper()
+	raw, err := json.Marshal(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, s := range secrets {
+		if s != "" && strings.Contains(text, s) {
+			t.Fatalf("filtered receiver events leaked %q: %s", s, text)
+		}
+	}
+}
+
+func countSessionBlockedForBlocker(events []ReceiverEvent, blockerID string) int {
+	n := 0
+	for _, ev := range events {
+		if ev.Type == "session_blocked" && ev.BlockingNotificationID == blockerID {
+			n++
+		}
+	}
+	return n
+}
+
+func TestReceiverFilteredSessionBlockedByDeliveringAndBlockerChange(t *testing.T) {
+	h := newTestNotifHarness(t)
+	projID := createTestProject(t, h.store)
+	reqA := createStartedTestRequest(t, h.store, projID, "Foreign Blocked Request A")
+	reqB := createStartedTestRequest(t, h.store, projID, "Filtered Request B")
+	client := h.client()
+
+	sessShared := uuid.NewV4().String()
+	for _, reqID := range []string{reqA.ID, reqB.ID} {
+		if _, err := client.PutBinding(t.Context(), reqID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+			Client: domain.NotificationClientCodex, SessionID: sessShared,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	askTestDecision(t, h.store, reqA.ID, "SECRET_REQ_A_PROSE")
+	askTestDecision(t, h.store, reqB.ID, "Question for B")
+	nA := mustGetFirstNotif(t, client, reqA.ID)
+	nB := mustGetFirstNotif(t, client, reqB.ID)
+
+	claimedA, err := client.ClaimNotification(t.Context(), nA.ID, uuid.NewV4().String(), store.ClaimNotificationInput{
+		ExpectedVersion: nA.Version, BindingID: nA.BindingID, SessionID: sessShared, ReceiverID: "dead-rx-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var swapMu sync.Mutex
+	var claimHitsB atomic.Int64
+	h.mu.Lock()
+	h.hook = func(w http.ResponseWriter, r *http.Request, next http.Handler) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/acp/v1/notifications/"+nB.ID+"/claim" {
+			swapMu.Lock()
+			defer swapMu.Unlock()
+			claimHitsB.Add(1)
+			next.ServeHTTP(w, r)
+			return true
+		}
+		return false
+	}
+	h.mu.Unlock()
+
+	var evMu sync.Mutex
+	var eventsB []ReceiverEvent
+	senderB := &fakeSender{}
+	recB, err := NewReceiver(client, h.eventClient(), senderB, ReceiverOptions{
+		RequestID:     reqB.ID,
+		RetryInterval: 300 * time.Millisecond,
+		BackoffMin:    40 * time.Millisecond,
+		BackoffMax:    80 * time.Millisecond,
+		OnEvent: func(ev ReceiverEvent) error {
+			evMu.Lock()
+			eventsB = append(eventsB, ev)
+			evMu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- recB.Run(ctx) }()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		evMu.Lock()
+		defer evMu.Unlock()
+		return claimHitsB.Load() >= 4 && countSessionBlockedForBlocker(eventsB, nA.ID) == 1
+	}, "single deduplicated session_blocked event for nA across repeated 409s")
+
+	assertInitialDeliveringSessionBlock(t, client, &evMu, &eventsB, senderB, nA.ID, nB.ID, reqA.ID, reqB.ID)
+
+	// Switch blocker atomically under swapMu from nA (fenced to unknown) to nA2 (delivering).
+	cA2 := swapForeignSessionBlocker(t, h.store, client, reqA.ID, claimedA.Notification, &swapMu)
+	nA2ID := cA2.Notification.ID
+
+	hitsBeforeSecond := claimHitsB.Load()
+	waitUntil(t, 5*time.Second, func() bool {
+		evMu.Lock()
+		defer evMu.Unlock()
+		return claimHitsB.Load() >= hitsBeforeSecond+4 && countSessionBlockedForBlocker(eventsB, nA2ID) == 1
+	}, "single deduplicated session_blocked event after blocker changes to nA2")
+
+	evMu.Lock()
+	if got := countSessionBlockedForBlocker(eventsB, nA2ID); got != 1 {
+		t.Fatalf("expected exactly 1 session_blocked for nA2, got %d", got)
+	}
+	assertEventSliceNoSecrets(t, eventsB, reqA.ID, "SECRET_REQ_A_PROSE")
+	evMu.Unlock()
+	if senderB.count() != 0 {
+		t.Fatalf("expected 0 sender calls on B while blocked by nA2, got %d", senderB.count())
+	}
+
+	if _, err := client.RecordAttempt(t.Context(), nA2ID, cA2.Attempt.ID, uuid.NewV4().String(), store.RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptQueued,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, func() bool {
+		return mustGetFirstNotif(t, client, reqB.ID).State == domain.NotificationStateQueued
+	}, "nB delivered once blocker released")
+
+	recB.mu.Lock()
+	remainingBlocks := len(recB.sessionBlocks)
+	recB.mu.Unlock()
+	if len(senderB.sessionCalls(sessShared)) != 1 || remainingBlocks != 0 {
+		t.Fatalf("expected 1 send and empty sessionBlocks after claim success, got sends=%d blocks=%d", len(senderB.sessionCalls(sessShared)), remainingBlocks)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("receiver B exit: %v", err)
+	}
+}
+
+func assertInitialDeliveringSessionBlock(t *testing.T, client *Client, evMu *sync.Mutex, eventsB *[]ReceiverEvent, senderB *fakeSender, nAID, nBID, reqAID, reqBID string) {
+	t.Helper()
+	evMu.Lock()
+	defer evMu.Unlock()
+	if got := countSessionBlockedForBlocker(*eventsB, nAID); got != 1 {
+		t.Fatalf("expected exactly 1 session_blocked event for %s across >=4 409s, got %d", nAID, got)
+	}
+	assertEventSliceNoSecrets(t, *eventsB, reqAID, "SECRET_REQ_A_PROSE")
+	var found *ReceiverEvent
+	for i := range *eventsB {
+		if (*eventsB)[i].Type == "session_blocked" && (*eventsB)[i].BlockingNotificationID == nAID {
+			found = &(*eventsB)[i]
+			break
+		}
+	}
+	if found == nil || found.NotificationID != nBID || found.RequestID != reqBID || found.Recovery == nil ||
+		found.Recovery.InspectCommand != "artelctl notifications show --notification "+nAID {
+		t.Fatalf("unexpected session_blocked event payload: %+v", found)
+	}
+	stateB, err := client.GetNotificationState(t.Context(), nBID)
+	if err != nil || stateB.State != domain.NotificationStatePending || stateB.AttemptCount != 0 {
+		t.Fatalf("expected nB unchanged in pending with 0 attempts, got %+v err=%v", stateB, err)
+	}
+	if senderB.count() != 0 {
+		t.Fatalf("expected 0 sender calls on B while blocked by nA, got %d", senderB.count())
+	}
+}
+
+func swapForeignSessionBlocker(t *testing.T, s *store.Store, client *Client, reqAID string, nA domain.RequestNotification, swapMu *sync.Mutex) domain.NotificationClaimResult {
+	t.Helper()
+	dec2 := askTestDecision(t, s, reqAID, "SECRET_REQ_A_SECOND")
+	pageA, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqAID, State: domain.NotificationStatePending})
+	if err != nil || len(pageA.Notifications) != 1 || pageA.Notifications[0].DecisionID != dec2.ID {
+		t.Fatalf("expected second pending notification on reqA, got %+v err=%v", pageA, err)
+	}
+	nA2 := pageA.Notifications[0]
+
+	swapMu.Lock()
+	defer swapMu.Unlock()
+	if _, err := client.ResolveNotification(t.Context(), nA.ID, uuid.NewV4().String(), store.ResolveNotificationInput{
+		Action: domain.NotificationResolveUnknown, ExpectedVersion: nA.Version,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cA2, err := client.ClaimNotification(t.Context(), nA2.ID, uuid.NewV4().String(), store.ClaimNotificationInput{
+		ExpectedVersion: nA2.Version, BindingID: nA2.BindingID, SessionID: nA2.SessionID, ReceiverID: "dead-rx-a2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cA2
+}
+
+func TestReceiverDaemonRestartReservationBlocksFilteredRequestUntilResolve(t *testing.T) {
+	h := newTestNotifHarness(t)
+	projID := createTestProject(t, h.store)
+	reqA := createStartedTestRequest(t, h.store, projID, "Daemon Restart Reservation A")
+	reqB := createStartedTestRequest(t, h.store, projID, "Filtered Contender B")
+	reqC := createStartedTestRequest(t, h.store, projID, "Independent Session C")
+	client := h.client()
+
+	sessShared := uuid.NewV4().String()
+	sessOther := uuid.NewV4().String()
+	for _, pair := range []struct{ req, sess string }{{reqA.ID, sessShared}, {reqB.ID, sessShared}, {reqC.ID, sessOther}} {
+		if _, err := client.PutBinding(t.Context(), pair.req, uuid.NewV4().String(), store.PutNotificationBindingInput{
+			Client: domain.NotificationClientCodex, SessionID: pair.sess,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	askTestDecision(t, h.store, reqA.ID, "SECRET_RESTART_A")
+	askTestDecision(t, h.store, reqB.ID, "Question B after restart")
+	askTestDecision(t, h.store, reqC.ID, "Independent question C")
+
+	nA := mustGetFirstNotif(t, client, reqA.ID)
+	nB := mustGetFirstNotif(t, client, reqB.ID)
+	if _, err := client.ClaimNotification(t.Context(), nA.ID, uuid.NewV4().String(), store.ClaimNotificationInput{
+		ExpectedVersion: nA.Version, BindingID: nA.BindingID, SessionID: sessShared, ReceiverID: "rx-before-restart",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Daemon restart moves nA -> unknown/daemon_restart, keeping sessShared reservation held.
+	h.stop()
+	h.start()
+
+	var claimHitsB atomic.Int64
+	h.mu.Lock()
+	h.hook = func(w http.ResponseWriter, r *http.Request, _ http.Handler) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/acp/v1/notifications/"+nB.ID+"/claim" {
+			claimHitsB.Add(1)
+		}
+		return false
+	}
+	h.mu.Unlock()
+
+	var evMu sync.Mutex
+	var eventsB []ReceiverEvent
+	senderB, senderC := &fakeSender{}, &fakeSender{}
+	recB, err := NewReceiver(client, h.eventClient(), senderB, ReceiverOptions{
+		RequestID:     reqB.ID,
+		RetryInterval: 300 * time.Millisecond,
+		BackoffMin:    40 * time.Millisecond,
+		BackoffMax:    80 * time.Millisecond,
+		OnEvent: func(ev ReceiverEvent) error {
+			evMu.Lock()
+			eventsB = append(eventsB, ev)
+			evMu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recC, err := NewReceiver(client, h.eventClient(), senderC, ReceiverOptions{
+		RequestID:     reqC.ID,
+		RetryInterval: 50 * time.Millisecond,
+		OnEvent:       func(ReceiverEvent) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	doneB, doneC := make(chan error, 1), make(chan error, 1)
+	go func() { doneB <- recB.Run(ctx) }()
+	go func() { doneC <- recC.Run(ctx) }()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		return mustGetFirstNotif(t, client, reqC.ID).State == domain.NotificationStateQueued
+	}, "independent session C queued despite daemon_restart reservation on sessShared")
+
+	waitUntil(t, 5*time.Second, func() bool {
+		evMu.Lock()
+		defer evMu.Unlock()
+		return claimHitsB.Load() >= 3 && countSessionBlockedForBlocker(eventsB, nA.ID) == 1
+	}, "filtered B surfaced single session_blocked event against daemon_restart nA")
+
+	assertDaemonRestartBlockedB(t, client, &evMu, &eventsB, senderB, nA.ID, nB.ID, reqA.ID)
+
+	// Explicitly resolve nA (daemon_restart) -> releases sessShared reservation -> B delivers once.
+	nACur, err := client.GetNotificationState(t.Context(), nA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ResolveNotification(t.Context(), nA.ID, uuid.NewV4().String(), store.ResolveNotificationInput{
+		Action: domain.NotificationResolveDismissed, ExpectedVersion: nACur.Version,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, 5*time.Second, func() bool {
+		return mustGetFirstNotif(t, client, reqB.ID).State == domain.NotificationStateQueued
+	}, "nB delivered once daemon_restart blocker nA resolved")
+
+	if len(senderB.sessionCalls(sessShared)) != 1 || len(senderC.sessionCalls(sessOther)) != 1 {
+		t.Fatalf("unexpected sends: B=%d C=%d", len(senderB.sessionCalls(sessShared)), len(senderC.sessionCalls(sessOther)))
+	}
+	cancel()
+	if err := <-doneB; err != nil {
+		t.Fatalf("receiver B exit: %v", err)
+	}
+	if err := <-doneC; err != nil {
+		t.Fatalf("receiver C exit: %v", err)
+	}
+}
+
+func assertDaemonRestartBlockedB(t *testing.T, client *Client, evMu *sync.Mutex, eventsB *[]ReceiverEvent, senderB *fakeSender, nAID, nBID, reqAID string) {
+	t.Helper()
+	evMu.Lock()
+	defer evMu.Unlock()
+	if got := countSessionBlockedForBlocker(*eventsB, nAID); got != 1 {
+		t.Fatalf("expected 1 session_blocked event for daemon_restart %s, got %d", nAID, got)
+	}
+	assertEventSliceNoSecrets(t, *eventsB, reqAID, "SECRET_RESTART_A")
+	stateB, err := client.GetNotificationState(t.Context(), nBID)
+	if err != nil || stateB.State != domain.NotificationStatePending || stateB.AttemptCount != 0 {
+		t.Fatalf("expected nB held pending while daemon_restart active, got %+v err=%v", stateB, err)
+	}
+	if senderB.count() != 0 {
+		t.Fatalf("expected 0 sends on B while daemon_restart reservation active, got %d", senderB.count())
+	}
+}
