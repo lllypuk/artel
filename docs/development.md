@@ -138,10 +138,10 @@ After the profile logins, stop the bootstrap daemon. Start the configured daemon
 
 Projects default to `review_mode: "coordinator"`, where the coordinator's scenario verification and `close` complete the request without an external review. To require independent `revmux` review before request closure (as required for the Artel pilot):
 
-1. Set the project's `review_mode` to `"revmux"` through the owner API (`POST /v1/projects` or `PATCH /v1/projects/{id}` with `expected_version`), then verify `"review_mode":"revmux"` in `artelctl snapshot --json`:
+1. Set the project's `review_mode` to `"revmux"` through the owner API (`POST /v1/projects` or `PATCH /v1/projects/{id}` with `expected_version`; `"expected_version": 1` applies to a newly created project, while an existing project must use its current `version` from `artelctl snapshot --json`), then verify `"review_mode":"revmux"` in `artelctl snapshot --json`:
 
 ```sh
-python3 - <<'PYTHON'
+ARTEL_ENDPOINT="$ARTEL_ENDPOINT" ARTEL_TOKEN="$ARTEL_TOKEN" PROJECT="$PROJECT" python3 - <<'PYTHON'
 import http.client, json, os, uuid
 from pathlib import Path
 conn = http.client.HTTPConnection(os.environ["ARTEL_ENDPOINT"].removeprefix("http://"), timeout=5)
