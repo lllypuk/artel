@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 	"github.com/lllypuk/artel/internal/worktree"
@@ -20,10 +22,12 @@ import (
 // revision-checked mutations for per-request Git worktrees across ACP workers
 // and the local HTTP API.
 type RequestWorkspaces struct {
-	store   *store.Store
-	manager worktree.Manager
-	mu      sync.Mutex
-	locks   map[string]chan struct{}
+	store          *store.Store
+	manager        worktree.Manager
+	mu             sync.Mutex
+	locks          map[string]chan struct{}
+	policiesMu     sync.RWMutex
+	reviewPolicies map[string]store.ReviewPolicy
 }
 
 // NewRequestWorkspaces constructs a RequestWorkspaces backed by s and dataDir.
@@ -70,6 +74,49 @@ func (w *RequestWorkspaces) lockPath(ctx context.Context, projectRoot string) (f
 	}
 }
 
+// SetReviewPolicies sets per-project revmux policies loaded from trusted daemon config.
+func (w *RequestWorkspaces) SetReviewPolicies(policies map[string]store.ReviewPolicy) {
+	w.policiesMu.Lock()
+	defer w.policiesMu.Unlock()
+	w.reviewPolicies = maps.Clone(policies)
+}
+
+func (w *RequestWorkspaces) hasReviewPolicies() bool {
+	w.policiesMu.RLock()
+	defer w.policiesMu.RUnlock()
+	return len(w.reviewPolicies) > 0
+}
+
+func (w *RequestWorkspaces) reviewPolicy(projectID string) *store.ReviewPolicy {
+	w.policiesMu.RLock()
+	defer w.policiesMu.RUnlock()
+	if w.reviewPolicies == nil {
+		return nil
+	}
+	p, ok := w.reviewPolicies[projectID]
+	if !ok {
+		return nil
+	}
+	copyP := p
+	return &copyP
+}
+
+// ReviewPoliciesFromACP extracts trusted store review policies from an ACP config.
+func ReviewPoliciesFromACP(cfg acp.Config) map[string]store.ReviewPolicy {
+	out := make(map[string]store.ReviewPolicy)
+	for id, proj := range cfg.Projects {
+		if proj.Review == nil {
+			continue
+		}
+		out[id] = store.ReviewPolicy{
+			InitialProfile: proj.Review.InitialProfile,
+			ConfirmProfile: proj.Review.ConfirmProfile,
+			MaxRounds:      proj.Review.MaxRounds,
+		}
+	}
+	return out
+}
+
 // Prepare ensures the request's linked Git worktree and branch are pinned,
 // created, and verified under a per-project lock without altering dirty edits.
 func (w *RequestWorkspaces) Prepare(ctx context.Context, requestID, projectRoot string) (worktree.VerifiedWorkspace, error) {
@@ -81,11 +128,32 @@ func (w *RequestWorkspaces) Prepare(ctx context.Context, requestID, projectRoot 
 	return w.manager.Prepare(ctx, requestID, projectRoot)
 }
 
+// VerifyReviewTarget serializes verification of a request worktree and its
+// target review revision and contributing card revisions under the project lock.
+func (w *RequestWorkspaces) VerifyReviewTarget(ctx context.Context, ws store.RequestWorkspace, headRevision string, cards []domain.VerifiedCard) (worktree.VerifiedWorkspace, error) {
+	unlock, err := w.lockPath(ctx, ws.ProjectRoot)
+	if err != nil {
+		return worktree.VerifiedWorkspace{}, err
+	}
+	defer unlock()
+	cardRevs := make([]string, len(cards))
+	for i, c := range cards {
+		cardRevs[i] = c.Revision
+	}
+	return w.manager.ValidateCloseRevisions(ctx, ws, headRevision, cardRevs)
+}
+
 // MutateRequest executes a request API mutation, preserving authorization and
 // receipt replay before Git side effects and enforcing worktree preparation and
-// revision validation for start, move, and close.
+// revision validation for start, move, request-review, and close.
 func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput) (store.Result, error) {
-	plan, err := w.store.PrepareRequestMutation(ctx, target, key, in)
+	var policy *store.ReviewPolicy
+	if target.Action == "request-review" && w.hasReviewPolicies() {
+		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
+			policy = w.reviewPolicy(projectID)
+		}
+	}
+	plan, err := w.store.PrepareRequestMutationWithPolicy(ctx, target, key, in, policy)
 	if err != nil {
 		return store.Result{}, err
 	}
@@ -100,7 +168,10 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 		return store.Result{}, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	plan, err = w.store.PrepareRequestMutation(ctx, target, key, in)
+	if policy == nil && plan.ProjectID != "" {
+		policy = w.reviewPolicy(plan.ProjectID)
+	}
+	plan, err = w.store.PrepareRequestMutationWithPolicy(ctx, target, key, in, policy)
 	if err != nil {
 		return store.Result{}, err
 	}
@@ -110,10 +181,10 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	if !plan.NeedsWorkspaceOp {
 		return w.store.MutateRequest(ctx, target, key, in)
 	}
-	return w.executeWorkspaceMutation(ctx, target, key, in, plan)
+	return w.executeWorkspaceMutation(ctx, target, key, in, plan, policy)
 }
 
-func (w *RequestWorkspaces) executeWorkspaceMutation(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput, plan store.RequestMutationPlan) (store.Result, error) {
+func (w *RequestWorkspaces) executeWorkspaceMutation(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput, plan store.RequestMutationPlan, policy *store.ReviewPolicy) (store.Result, error) {
 	var verified worktree.VerifiedWorkspace
 	var err error
 	switch plan.Action {
@@ -121,7 +192,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(ctx context.Context, target
 		verified, err = w.manager.Prepare(ctx, target.RequestID, plan.ProjectRoot)
 	case "move":
 		verified, err = w.verifyMoveRevision(ctx, plan)
-	case "close":
+	case "close", "request-review":
 		cardRevs := make([]string, len(plan.CloseCards))
 		for i, c := range plan.CloseCards {
 			cardRevs[i] = c.Revision
@@ -137,6 +208,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(ctx context.Context, target
 		RequireReadyWorkspace: true,
 		ExpectedWorkspace:     &verified.Binding,
 		ExpectedCloseCards:    plan.CloseCards,
+		ReviewPolicy:          policy,
 	}
 	if plan.Action == "start" {
 		return w.store.MutateRequestVerified(ctx, target, key, in, guard)

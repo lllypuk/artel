@@ -82,3 +82,38 @@ func TestTextValidation(t *testing.T) {
 		t.Fatal("limit ignored")
 	}
 }
+
+func TestReviewModeAndStates(t *testing.T) {
+	if !ValidReviewMode(ReviewModeCoordinator) || !ValidReviewMode(ReviewModeRevmux) {
+		t.Fatal("expected built-in review modes to be valid")
+	}
+	for _, bad := range []ReviewMode{"", "manual", "COORDINATOR"} {
+		if ValidReviewMode(bad) {
+			t.Fatalf("unexpectedly accepted review mode %q", bad)
+		}
+	}
+	if got := (Project{}).EffectiveReviewMode(); got != ReviewModeCoordinator {
+		t.Fatalf("default EffectiveReviewMode = %q, want %q", got, ReviewModeCoordinator)
+	}
+	if got := (Project{ReviewMode: ReviewModeRevmux}).EffectiveReviewMode(); got != ReviewModeRevmux {
+		t.Fatalf("revmux EffectiveReviewMode = %q, want %q", got, ReviewModeRevmux)
+	}
+	for _, st := range []RequestReviewState{
+		RequestReviewPending,
+		RequestReviewRunning,
+		RequestReviewPassed,
+		RequestReviewFailed,
+		RequestReviewDegraded,
+		RequestReviewError,
+		RequestReviewInterrupted,
+	} {
+		if !ValidRequestReviewState(st) {
+			t.Fatalf("expected %q to be valid", st)
+		}
+	}
+	for _, bad := range []RequestReviewState{"", "done", "unknown"} {
+		if ValidRequestReviewState(bad) {
+			t.Fatalf("unexpectedly accepted review state %q", bad)
+		}
+	}
+}

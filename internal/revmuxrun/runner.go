@@ -1,0 +1,565 @@
+package revmuxrun
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/local"
+)
+
+const gitSummaryTimeout = 10 * time.Second
+
+// Config defines trusted local revmux execution parameters supplied by daemon
+// configuration.
+type Config struct {
+	Binary       string
+	ConfigDir    string
+	Home         string
+	PathDirs     []string
+	Timeout      time.Duration
+	AgyBin       string
+	CodexSandbox string
+}
+
+// RunInput defines the per-round parameters for one isolated revmux invocation.
+type RunInput struct {
+	RequestID    string
+	Branch       string
+	BaseRevision string
+	HeadRevision string
+	RevmuxTask   string
+	RevmuxRun    string
+	Profile      string
+	MaxRounds    int
+	Workdir      string
+	ReviewsRoot  string
+	Goal         string
+	Verification string
+	CardTitles   []string
+	CleanupLock  *os.File
+}
+
+type newRoundOutput struct {
+	TaskDir  string   `json:"task_dir"`
+	TaskFile string   `json:"task_file"`
+	RoundDir string   `json:"round_dir"`
+	InputDir string   `json:"input_dir"`
+	Scope    string   `json:"scope"`
+	Goal     string   `json:"goal"`
+	Created  []string `json:"created"`
+}
+
+func validateCanonicalDir(path, label string) error {
+	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return fmt.Errorf("%s must be a clean absolute path", label)
+	}
+	if err := local.CheckNoSymlinks(path); err != nil {
+		return fmt.Errorf("%s must not traverse symlinks", label)
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("%s directory unavailable", label)
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || resolved != path {
+		return fmt.Errorf("%s must be canonical", label)
+	}
+	return nil
+}
+
+func validateExecutable(path, label string) (string, error) {
+	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return "", fmt.Errorf("%s must be a clean absolute path", label)
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return "", fmt.Errorf("%s executable unavailable", label)
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("%s executable unavailable", label)
+	}
+	return resolved, nil
+}
+
+func withinOrEqual(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func withinStrict(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func pathsOverlap(a, b string) bool {
+	return withinOrEqual(a, b) || withinOrEqual(b, a)
+}
+
+func validPathComponent(name string) bool {
+	if len(name) == 0 || len(name) > 128 || name[0] == '.' || name[0] == '-' {
+		return false
+	}
+	for i := range len(name) {
+		ch := name[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '.' && ch != '_' && ch != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validCommitSHA(sha string) bool {
+	if (len(sha) != 40 && len(sha) != 64) || strings.ToLower(sha) != sha {
+		return false
+	}
+	_, err := hex.DecodeString(sha)
+	return err == nil
+}
+
+func validateRunConfig(cfg Config) (sandbox string, resolvedBins []string, err error) {
+	binResolved, err := validateExecutable(cfg.Binary, "revmux binary")
+	if err != nil {
+		return "", nil, err
+	}
+	resolvedBins = append(resolvedBins, binResolved)
+	if cfg.AgyBin != "" {
+		agyResolved, err := validateExecutable(cfg.AgyBin, "agy binary")
+		if err != nil {
+			return "", nil, err
+		}
+		resolvedBins = append(resolvedBins, agyResolved)
+	}
+	if err := validateCanonicalDir(cfg.ConfigDir, "revmux config_dir"); err != nil {
+		return "", nil, err
+	}
+	if err := validateCanonicalDir(cfg.Home, "revmux home"); err != nil {
+		return "", nil, err
+	}
+	for _, dir := range cfg.PathDirs {
+		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+			return "", nil, errors.New("path_dirs must contain clean absolute paths")
+		}
+	}
+	sandbox = cfg.CodexSandbox
+	if sandbox == "" {
+		sandbox = acp.DefaultReviewCodexSandbox
+	}
+	switch sandbox {
+	case "read-only", "workspace-write", "danger-full-access":
+		return sandbox, resolvedBins, nil
+	default:
+		return "", nil, errors.New("invalid codex_sandbox setting")
+	}
+}
+
+func validateReviewPathsOverlap(cfg Config, in RunInput, resolvedBins []string) error {
+	if err := local.CheckNoSymlinks(in.ReviewsRoot); err != nil {
+		return errors.New("reviews root must not traverse symlinks")
+	}
+	for _, isolated := range []string{cfg.ConfigDir, cfg.Home, in.Workdir} {
+		if pathsOverlap(in.ReviewsRoot, isolated) {
+			return errors.New("reviews root overlaps repository or config directories")
+		}
+	}
+	for _, bin := range resolvedBins {
+		if pathsOverlap(bin, in.Workdir) || pathsOverlap(bin, in.ReviewsRoot) {
+			return errors.New("revmux executable resolves inside workdir or reviews root")
+		}
+	}
+	if pathsOverlap(in.Workdir, cfg.ConfigDir) || pathsOverlap(in.Workdir, cfg.Home) {
+		return errors.New("request workdir overlaps revmux config or home")
+	}
+	return nil
+}
+
+func validateRunConfigAndInput(cfg Config, in RunInput) (string, error) {
+	sandbox, resolvedBins, err := validateRunConfig(cfg)
+	if err != nil {
+		return "", err
+	}
+	if err := validateCanonicalDir(in.Workdir, "request workdir"); err != nil {
+		return "", err
+	}
+	if !validPathComponent(in.RequestID) || !validPathComponent(in.RevmuxTask) || !validPathComponent(in.RevmuxRun) || !validPathComponent(in.Profile) {
+		return "", errors.New("invalid review identifier or profile")
+	}
+	if !validCommitSHA(in.BaseRevision) || !validCommitSHA(in.HeadRevision) || in.BaseRevision == in.HeadRevision {
+		return "", errors.New("distinct canonical base and head commits required")
+	}
+	if in.MaxRounds < 1 || in.MaxRounds > acp.MaxReviewMaxRounds {
+		return "", errors.New("invalid revmux max_rounds")
+	}
+	if in.ReviewsRoot == "" || !filepath.IsAbs(in.ReviewsRoot) || filepath.Clean(in.ReviewsRoot) != in.ReviewsRoot {
+		return "", errors.New("reviews root must be a clean absolute path")
+	}
+	if err := validateReviewPathsOverlap(cfg, in, resolvedBins); err != nil {
+		return "", err
+	}
+	return sandbox, nil
+}
+
+func prepareIsolatedDirs(reviewsRoot, requestID string) (cwd, tasksDir, tmpDir string, err error) {
+	if err = local.EnsurePrivateDir(reviewsRoot); err != nil {
+		return "", "", "", errors.New("reviews root unavailable")
+	}
+	reqDir := filepath.Join(reviewsRoot, requestID)
+	if err = local.EnsurePrivateDir(reqDir); err != nil {
+		return "", "", "", errors.New("request review directory unavailable")
+	}
+	cwd = filepath.Join(reqDir, "cwd")
+	tasksDir = filepath.Join(reqDir, "tasks")
+	tmpDir = filepath.Join(reqDir, "tmp")
+	for _, d := range []string{cwd, tasksDir, tmpDir} {
+		if err = local.EnsurePrivateDir(d); err != nil {
+			return "", "", "", errors.New("isolated review workspace unavailable")
+		}
+	}
+	return cwd, tasksDir, tmpDir, nil
+}
+
+func buildRevmuxEnv(cfg Config, tmpDir string) []string {
+	pathParts := make([]string, 0, len(cfg.PathDirs)+4)
+	seen := make(map[string]bool)
+	addDir := func(d string) {
+		if d != "" && !seen[d] {
+			seen[d] = true
+			pathParts = append(pathParts, d)
+		}
+	}
+	for _, d := range cfg.PathDirs {
+		addDir(d)
+	}
+	addDir(filepath.Dir(cfg.Binary))
+	for _, std := range []string{"/usr/local/bin", "/usr/bin", "/bin"} {
+		addDir(std)
+	}
+	return []string{
+		"HOME=" + cfg.Home,
+		"TMPDIR=" + tmpDir,
+		"PATH=" + strings.Join(pathParts, string(os.PathListSeparator)),
+	}
+}
+
+func runGitReadOnly(ctx context.Context, dir string, args ...string) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, gitSummaryTimeout)
+	defer cancel()
+	cmdArgs := append([]string{"-C", dir}, args...)
+	// #nosec G204 -- Fixed local Git executable and validated repository path, no shell.
+	cmd := exec.CommandContext(runCtx, "git", cmdArgs...)
+	cmd.Env = []string{
+		"HOME=" + os.DevNull,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_OPTIONAL_LOCKS=0",
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = time.Second
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	err := cmd.Run()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+type gitRangeSummary struct {
+	shortstat string
+	files     []string
+	extra     int
+}
+
+func collectGitSummary(ctx context.Context, workdir, base, head string) (gitRangeSummary, error) {
+	var summary gitRangeSummary
+	rangeSpec := base + ".." + head
+	shortstat, err := runGitReadOnly(ctx, workdir, "diff", "--shortstat", rangeSpec)
+	if err != nil {
+		return summary, errors.New("could not inspect git diff summary")
+	}
+	summary.shortstat = shortstat
+	namesOut, err := runGitReadOnly(ctx, workdir, "diff", "--name-only", rangeSpec)
+	if err != nil {
+		return summary, errors.New("could not list changed files")
+	}
+	const maxListedFiles = 30
+	for line := range strings.SplitSeq(namesOut, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if len(summary.files) < maxListedFiles {
+			summary.files = append(summary.files, line)
+		} else {
+			summary.extra++
+		}
+	}
+	return summary, nil
+}
+
+func parseNewRoundOutput(data []byte, tasksDir string) (newRoundOutput, error) {
+	var out newRoundOutput
+	if len(data) == 0 || !utf8.Valid(data) {
+		return out, errors.New("revmux new returned empty or invalid output")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&out); err != nil || dec.Decode(&struct{}{}) != io.EOF {
+		return out, errors.New("revmux new returned invalid JSON")
+	}
+	for _, p := range []string{out.TaskDir, out.TaskFile, out.RoundDir, out.InputDir, out.Scope, out.Goal} {
+		if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
+			return out, errors.New("revmux new returned unsafe path")
+		}
+		if !withinStrict(tasksDir, p) {
+			return out, errors.New("revmux new path escaped isolated tasks directory")
+		}
+		if err := local.CheckNoSymlinks(p); err != nil {
+			return out, errors.New("revmux new path traverses symlink")
+		}
+	}
+	return out, nil
+}
+
+func writeTaskInputFile(tasksDir, targetPath string, content []byte) error {
+	if !withinStrict(tasksDir, targetPath) {
+		return errors.New("review input path escaped tasks directory")
+	}
+	if err := local.CheckNoSymlinks(targetPath); err != nil {
+		return errors.New("review input path traverses symlink")
+	}
+	root, err := os.OpenRoot(tasksDir)
+	if err != nil {
+		return errors.New("could not open isolated tasks directory")
+	}
+	defer func() { _ = root.Close() }()
+	rel, err := filepath.Rel(tasksDir, targetPath)
+	if err != nil {
+		return errors.New("invalid review input path")
+	}
+	if info, lerr := root.Lstat(rel); lerr == nil && !info.Mode().IsRegular() {
+		return errors.New("review input target is not a regular file")
+	}
+	f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return errors.New("could not write review input file")
+	}
+	if _, werr := f.Write(content); werr != nil {
+		_ = f.Close()
+		return errors.New("could not write review input file")
+	}
+	return f.Close()
+}
+
+func sanitizeMarkdownLine(s string, maxBytes int) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return boundText(strings.TrimSpace(s), maxBytes)
+}
+
+func buildTaskMarkdown(in RunInput) []byte {
+	var b strings.Builder
+	b.WriteString("---\n")
+	fmt.Fprintf(&b, "description: Artel request %s\n", in.RequestID)
+	if in.Branch != "" {
+		fmt.Fprintf(&b, "branch: %s\n", sanitizeMarkdownLine(in.Branch, 200))
+	}
+	fmt.Fprintf(&b, "base: %s\n", in.BaseRevision)
+	b.WriteString("---\n\n")
+	fmt.Fprintf(&b, "Autonomous request review for `%s`.\n", in.RequestID)
+	return []byte(b.String())
+}
+
+func buildScopeMarkdown(in RunInput, summary gitRangeSummary) []byte {
+	var b strings.Builder
+	b.WriteString("# Scope\n\n")
+	fmt.Fprintf(&b, "Review the full committed range for Artel request `%s`", in.RequestID)
+	if in.Branch != "" {
+		fmt.Fprintf(&b, " on branch `%s`", sanitizeMarkdownLine(in.Branch, 200))
+	}
+	b.WriteString(":\n\n")
+	fmt.Fprintf(&b, "- Base: `%s`\n- Head: `%s`\n", in.BaseRevision, in.HeadRevision)
+	if summary.shortstat != "" {
+		fmt.Fprintf(&b, "- Scale: %s\n", summary.shortstat)
+	}
+	b.WriteString("\nRead the change:\n\n```\n")
+	fmt.Fprintf(&b, "git diff %s..%s\n", in.BaseRevision, in.HeadRevision)
+	fmt.Fprintf(&b, "git log --format='%%H%%n%%s%%n%%n%%b' %s..%s\n", in.BaseRevision, in.HeadRevision)
+	b.WriteString("```\n\n")
+	fmt.Fprintf(&b, "Search tracked source at the target: `git grep <pattern> %s`.\n", in.HeadRevision)
+	fmt.Fprintf(&b, "Read a working-tree file only while `git rev-parse HEAD` prints `%s` and `git status --short -- <path>` is empty; otherwise use `git show %s:<path>`.\n", in.HeadRevision, in.HeadRevision)
+	if len(summary.files) > 0 {
+		b.WriteString("\nChanged files:\n\n```\n")
+		for _, f := range summary.files {
+			b.WriteString(f + "\n")
+		}
+		if summary.extra > 0 {
+			fmt.Fprintf(&b, "... (+%d more)\n", summary.extra)
+		}
+		b.WriteString("```\n")
+	}
+	return []byte(b.String())
+}
+
+func buildGoalMarkdown(in RunInput) []byte {
+	var b strings.Builder
+	b.WriteString("# Goal\n\n")
+	b.WriteString(boundText(strings.TrimSpace(in.Goal), 1200))
+	b.WriteString("\n\n")
+	if len(in.CardTitles) > 0 {
+		b.WriteString("Accepted cards:\n")
+		for i, title := range in.CardTitles {
+			if i >= 20 {
+				fmt.Fprintf(&b, "- (+%d more cards)\n", len(in.CardTitles)-i)
+				break
+			}
+			fmt.Fprintf(&b, "- %s\n", sanitizeMarkdownLine(title, 200))
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b, "Coordinator verification for `%s`:\n%s\n\n", in.HeadRevision, boundText(strings.TrimSpace(in.Verification), 1200))
+	b.WriteString("This review gates request closure. Finding nothing gating is a valid outcome.\n")
+	return []byte(b.String())
+}
+
+func writeRoundInputs(tasksDir string, paths newRoundOutput, in RunInput, summary gitRangeSummary) error {
+	if slices.Contains(paths.Created, "task_file") {
+		if err := writeTaskInputFile(tasksDir, paths.TaskFile, buildTaskMarkdown(in)); err != nil {
+			return err
+		}
+	}
+	if err := writeTaskInputFile(tasksDir, paths.Scope, buildScopeMarkdown(in, summary)); err != nil {
+		return err
+	}
+	return writeTaskInputFile(tasksDir, paths.Goal, buildGoalMarkdown(in))
+}
+
+func reviewCommandArgs(cfg Config, in RunInput, tasksDir, sandbox string) []string {
+	args := []string{
+		cfg.Binary,
+		"--task=" + in.RevmuxTask,
+		"--run=" + in.RevmuxRun,
+		"--profile=" + in.Profile,
+		"--workdir=" + in.Workdir,
+		"--tasks-dir=" + tasksDir,
+		"--config-dir=" + cfg.ConfigDir,
+		"--max-rounds=" + strconv.Itoa(in.MaxRounds),
+		"--no-tui",
+		"--codex-sandbox=" + sandbox,
+	}
+	if cfg.AgyBin != "" {
+		args = append(args, "--agy-bin="+cfg.AgyBin)
+	}
+	return args
+}
+
+// Run prepares an isolated revmux round and executes revmux under process-tree
+// supervision, returning a strictly parsed RunResult. Never passes --force.
+func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
+	sandbox, err := validateRunConfigAndInput(cfg, in)
+	if err != nil {
+		return errorResult(-1, err.Error())
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = time.Duration(acp.DefaultReviewTimeoutSeconds) * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cwd, tasksDir, tmpDir, err := prepareIsolatedDirs(in.ReviewsRoot, in.RequestID)
+	if err != nil {
+		return errorResult(-1, err.Error())
+	}
+	summary, err := collectGitSummary(runCtx, in.Workdir, in.BaseRevision, in.HeadRevision)
+	if err != nil {
+		return errorResult(-1, err.Error())
+	}
+	env := buildRevmuxEnv(cfg, tmpDir)
+	newRes, err := acp.RunSupervisedCommand(runCtx, acp.SupervisedCommand{
+		Command: []string{
+			cfg.Binary,
+			"--task=" + in.RevmuxTask,
+			"--run=" + in.RevmuxRun,
+			"--workdir=" + in.Workdir,
+			"--tasks-dir=" + tasksDir,
+			"--config-dir=" + cfg.ConfigDir,
+			"new",
+		},
+		Dir:            cwd,
+		Env:            env,
+		MaxStdoutBytes: 256 * 1024,
+		MaxStderrBytes: 64 * 1024,
+		CleanupLock:    in.CleanupLock,
+	})
+	if err != nil {
+		return classifyCommandError(err, "revmux new")
+	}
+	if newRes.ExitCode != 0 || newRes.Signaled || newRes.StdoutTruncated {
+		return errorResult(newRes.ExitCode, "revmux new failed")
+	}
+	paths, err := parseNewRoundOutput(newRes.Stdout, tasksDir)
+	if err != nil {
+		return errorResult(-1, err.Error())
+	}
+	if err := writeRoundInputs(tasksDir, paths, in, summary); err != nil {
+		return errorResult(-1, err.Error())
+	}
+
+	res, err := acp.RunSupervisedCommand(runCtx, acp.SupervisedCommand{
+		Command:        reviewCommandArgs(cfg, in, tasksDir, sandbox),
+		Dir:            cwd,
+		Env:            env,
+		MaxStdoutBytes: MaxReportBytes,
+		MaxStderrBytes: 64 * 1024,
+		CleanupLock:    in.CleanupLock,
+	})
+	if err != nil {
+		return classifyCommandError(err, "revmux")
+	}
+	if res.StdoutTruncated {
+		return errorResult(res.ExitCode, "revmux report exceeded size limit")
+	}
+	if res.Signaled {
+		return errorResult(res.ExitCode, "revmux terminated by signal")
+	}
+	return ParseReport(res.Stdout, res.ExitCode, in.RevmuxTask, in.RevmuxRun)
+}
+
+func classifyCommandError(err error, stage string) RunResult {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return errorResult(-1, stage+" timed out")
+	case errors.Is(err, context.Canceled):
+		return errorResult(-1, stage+" canceled")
+	case errors.Is(err, acp.ErrCleanupPending):
+		return errorResult(-1, stage+" cleanup pending")
+	default:
+		return errorResult(-1, stage+" execution failed")
+	}
+}

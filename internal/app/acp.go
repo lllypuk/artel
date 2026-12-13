@@ -29,11 +29,17 @@ type ACPWorkers struct {
 	Workspaces  *RequestWorkspaces
 }
 
+// ReviewsRoot returns the private directory storing isolated revmux tasks
+// and artifacts alongside dataDir.
+func ReviewsRoot(dataDir string) string {
+	return filepath.Clean(dataDir) + ".reviews"
+}
+
 // WorkspaceForbiddenRoots keeps HTTP and ACP workspace checks on the same paths.
 func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Config) []string {
 	grants := GrantDirectory(paths.DataDir, instance)
-	roots := make([]string, 0, 3+2*len(config.Projects))
-	for _, p := range []string{paths.TokenFile, grants, config.Artelctl} {
+	roots := make([]string, 0, 4+5*len(config.Projects))
+	for _, p := range []string{paths.TokenFile, grants, config.Artelctl, ReviewsRoot(paths.DataDir)} {
 		if p != "" {
 			roots = append(roots, p)
 		}
@@ -44,6 +50,13 @@ func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Conf
 		}
 		if proj.Developer.Home != "" {
 			roots = append(roots, proj.Developer.Home)
+		}
+		if proj.Review != nil {
+			for _, p := range []string{proj.Review.Binary, proj.Review.ConfigDir, proj.Review.Home} {
+				if p != "" {
+					roots = append(roots, p)
+				}
+			}
 		}
 	}
 	return roots
@@ -114,6 +127,16 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 		}
 	}
 	for ctx.Err() == nil {
+		rv, err := w.Database.ClaimReview(ctx, id, projectReviewMaxRounds(p))
+		if err != nil {
+			return err
+		}
+		if rv != nil {
+			if err = w.runReview(ctx, rv, p.Review, lock, workspaces); err != nil {
+				return err
+			}
+			continue
+		}
 		a, err := w.Database.ClaimACPWithProfile(ctx, id, profileResolver)
 		if err != nil {
 			return err

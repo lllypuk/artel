@@ -39,6 +39,8 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 		return t.request, nil
 	case "card":
 		return t.card(t.CardID)
+	case "review":
+		return t.review(t.ReviewID)
 	case "result":
 		ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
 		if err != nil {
@@ -85,6 +87,8 @@ func (t *requestTx) page(q RequestQuery) (RequestPage, error) {
 	case "transitions":
 		query = "SELECT rowid,record FROM request_transitions WHERE request_id=? AND card_id=? AND rowid>? ORDER BY rowid LIMIT ?"
 		args = append(args, t.CardID)
+	case "reviews":
+		query = "SELECT rowid,record FROM request_reviews WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?"
 	default:
 		return out, domain.Invalid("unknown request query")
 	}

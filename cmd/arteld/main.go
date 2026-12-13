@@ -85,6 +85,7 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 	}
 	forbidden := app.WorkspaceForbiddenRoots(paths, instance, config)
 	workspaces := app.NewRequestWorkspaces(database, paths.DataDir, forbidden...)
+	workspaces.SetReviewPolicies(app.ReviewPoliciesFromACP(config))
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", *address)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot bind local API")

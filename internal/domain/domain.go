@@ -17,16 +17,38 @@ const (
 	Cancelled  State = "cancelled"
 )
 
+type ReviewMode string
+
+const (
+	ReviewModeCoordinator ReviewMode = "coordinator"
+	ReviewModeRevmux      ReviewMode = "revmux"
+)
+
+// ValidReviewMode reports whether m is a supported project review mode.
+func ValidReviewMode(m ReviewMode) bool {
+	return m == ReviewModeCoordinator || m == ReviewModeRevmux
+}
+
 type Project struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	RootPath     string `json:"root_path"`
-	Description  string `json:"description"`
-	Version      int64  `json:"version"`
-	QueueVersion int64  `json:"queue_version"`
-	Archived     bool   `json:"archived"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	RootPath     string     `json:"root_path"`
+	Description  string     `json:"description"`
+	ReviewMode   ReviewMode `json:"review_mode,omitempty"`
+	Version      int64      `json:"version"`
+	QueueVersion int64      `json:"queue_version"`
+	Archived     bool       `json:"archived"`
+	CreatedAt    string     `json:"created_at"`
+	UpdatedAt    string     `json:"updated_at"`
+}
+
+// EffectiveReviewMode returns the project's configured review mode, defaulting
+// to coordinator acceptance when unset.
+func (p Project) EffectiveReviewMode() ReviewMode {
+	if p.ReviewMode == ReviewModeRevmux {
+		return ReviewModeRevmux
+	}
+	return ReviewModeCoordinator
 }
 
 type Task struct {

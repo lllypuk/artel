@@ -92,6 +92,9 @@ func (t *requestTx) schedule(value any) error {
 			recipient = v.Author
 		}
 		handoff = true
+	case domain.RequestReview:
+		handoff = true
+		completed = true
 	}
 	if recipient != "" && recipient != domain.RequestOwner {
 		if err := t.wakeRecipient(recipient, messageID); err != nil {
@@ -175,6 +178,7 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
  LEFT JOIN request_cards c ON c.request_id=r.id AND c.id=a.participant
  WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state')!='done'
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+ AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
  AND (a.participant!='coordinator' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
  AND (a.participant='coordinator' OR json_extract(r.record,'$.state')='in_progress')
  AND (a.directed=1 OR (a.wake>a.consumed AND (a.participant='coordinator'
@@ -205,6 +209,8 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
  AND a.phase='idle'
  AND NOT EXISTS (SELECT 1 FROM acp_assignments busy JOIN acp_request_queue bq ON bq.request_id=busy.request_id
                  WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND busy.phase IN ('setup','running'))
+ AND NOT EXISTS (SELECT 1 FROM request_reviews rbusy JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
+                 WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND rbusy.state='running')
  ORDER BY q.last_turn,q.served,r.rowid,(a.participant='coordinator') DESC,a.directed DESC,a.rowid LIMIT 1`, project).
 		Scan(&a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -370,6 +376,9 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 // A setup claim could never have received a prompt; it is safe to requeue.
 func (s *Store) RecoverACP(ctx context.Context) error {
 	if err := s.recoverSetupACP(ctx); err != nil {
+		return err
+	}
+	if err := s.RecoverReviews(ctx); err != nil {
 		return err
 	}
 	for {

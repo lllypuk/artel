@@ -53,7 +53,10 @@ var metricsSchema string
 //go:embed request_workspaces_schema.sql
 var requestWorkspacesSchema string
 
-const schemaVersion = 12
+//go:embed request_reviews_schema.sql
+var requestReviewsSchema string
+
+const schemaVersion = 13
 
 type Store struct {
 	db              *sql.DB
@@ -324,6 +327,9 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 	if err := migrateRequestWorkspaces(ctx, tx, version); err != nil {
 		return err
 	}
+	if err := migrateRequestReviews(ctx, tx, version); err != nil {
+		return err
+	}
 	if err := requireSchemaQueries(ctx, tx, []string{
 		"SELECT id,verifier,record FROM delivery_bindings LIMIT 0",
 		"SELECT seq,id,task_id,binding_id,receipt_key,blocked,record FROM delivery_messages LIMIT 0",
@@ -364,7 +370,11 @@ func load(ctx context.Context, tx *sql.Tx) (Snapshot, error) {
 	if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(seq),0) FROM events").Scan(&snap.EventSeq); err != nil {
 		return snap, err
 	}
-	if err := readRecords(ctx, tx, "SELECT record FROM projects ORDER BY id", &snap.Projects); err != nil {
+	hasReviewMode, err := hasColumn(ctx, tx, "projects", "review_mode")
+	if err != nil {
+		return snap, err
+	}
+	if err := loadProjects(ctx, tx, hasReviewMode, &snap.Projects); err != nil {
 		return snap, err
 	}
 	if err := readRecords(ctx, tx, "SELECT record FROM tasks ORDER BY id", &snap.Tasks); err != nil {
@@ -411,6 +421,32 @@ func load(ctx context.Context, tx *sql.Tx) (Snapshot, error) {
 		snap.Queues[p] = append(snap.Queues[p], t)
 	}
 	return snap, rows.Err()
+}
+
+func loadProjects(ctx context.Context, tx *sql.Tx, hasReviewMode bool, out *[]domain.Project) error {
+	if !hasReviewMode {
+		return readRecords(ctx, tx, "SELECT record FROM projects ORDER BY id", out)
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT record, review_mode FROM projects ORDER BY id")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var data, reviewMode string
+		if err := rows.Scan(&data, &reviewMode); err != nil {
+			return err
+		}
+		var p domain.Project
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			return err
+		}
+		if p.ReviewMode == "" && reviewMode == string(domain.ReviewModeRevmux) {
+			p.ReviewMode = domain.ReviewModeRevmux
+		}
+		*out = append(*out, p)
+	}
+	return rows.Err()
 }
 
 func readRecords[T any](ctx context.Context, tx *sql.Tx, query string, out *[]T) error {
@@ -487,15 +523,32 @@ func nullable(s string) any {
 	return s
 }
 
-func persist(ctx context.Context, tx *sql.Tx, snap Snapshot) error {
-	for _, p := range snap.Projects {
+func persistProjects(ctx context.Context, tx *sql.Tx, projects []domain.Project) error {
+	hasReviewMode, err := hasColumn(ctx, tx, "projects", "review_mode")
+	if err != nil {
+		return err
+	}
+	for _, p := range projects {
 		data, err := json.Marshal(p)
 		if err != nil {
 			return err
 		}
+		if hasReviewMode {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO projects(id,root_path,archived,review_mode,record) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET root_path=excluded.root_path,archived=excluded.archived,review_mode=excluded.review_mode,record=excluded.record", p.ID, p.RootPath, p.Archived, string(p.EffectiveReviewMode()), string(data)); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO projects(id,root_path,archived,record) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET root_path=excluded.root_path,archived=excluded.archived,record=excluded.record", p.ID, p.RootPath, p.Archived, string(data)); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func persist(ctx context.Context, tx *sql.Tx, snap Snapshot) error {
+	if err := persistProjects(ctx, tx, snap.Projects); err != nil {
+		return err
 	}
 	// Release the unique in_progress index before applying a possible state swap.
 	// Other connections cannot observe this temporary state inside the transaction.
