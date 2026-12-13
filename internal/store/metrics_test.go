@@ -1922,23 +1922,27 @@ func runMetricsBehindWriter[T any](t *testing.T, db *sql.DB, writeFn func(*sql.T
 		t.Fatal(err)
 	}
 	defer func() { _ = wtx.Rollback() }()
-	started := make(chan struct{})
+	// The writer owns the store's only connection. Wait until the reader
+	// actually queues for it before timestamping the concurrent change.
+	waits := db.Stats().WaitCount
 	type res struct {
 		val T
 		err error
 	}
 	done := make(chan res, 1)
 	go func() {
-		close(started)
 		v, err := readFn()
 		done <- res{val: v, err: err}
 	}()
-	<-started
-	time.Sleep(25 * time.Millisecond)
-	select {
-	case r := <-done:
-		t.Fatalf("metrics read returned before writer commit: %+v %v", r.val, r.err)
-	default:
+	deadline := time.After(5 * time.Second)
+	for db.Stats().WaitCount == waits {
+		select {
+		case r := <-done:
+			t.Fatalf("metrics read returned before writer commit: %+v %v", r.val, r.err)
+		case <-deadline:
+			t.Fatal("metrics reader did not queue behind the writer")
+		case <-time.After(time.Millisecond):
+		}
 	}
 	writtenAt := writeFn(wtx)
 	if err := wtx.Commit(); err != nil {
@@ -1982,7 +1986,6 @@ func TestMetricsDefaultAsOfWaitsForSnapshot(t *testing.T) {
 
 	devClaim := b.start(reqID, cardID)
 	promptAt, projRep := runMetricsBehindWriter(t, b.db, func(wtx *sql.Tx) time.Time {
-		time.Sleep(5 * time.Millisecond)
 		ts := time.Now().UTC()
 		if _, err := wtx.ExecContext(t.Context(),
 			`UPDATE acp_assignments SET phase='running' WHERE request_id=? AND participant=?`,
@@ -2004,7 +2007,6 @@ func TestMetricsDefaultAsOfWaitsForSnapshot(t *testing.T) {
 	}
 
 	bumpPrompt := func(wtx *sql.Tx) time.Time {
-		time.Sleep(5 * time.Millisecond)
 		ts := time.Now().UTC()
 		if _, err := wtx.ExecContext(t.Context(),
 			`UPDATE acp_turns SET prompt_started_at=? WHERE claim_id=?`,
@@ -2023,20 +2025,20 @@ func TestMetricsDefaultAsOfWaitsForSnapshot(t *testing.T) {
 	})
 	assertRunningSnapshotWindow(t, "CardMetrics", cardRep.Window.AsOf, cardPromptAt, cardRep.Live.Running)
 
-	agentClaimAt, agentRep := runMetricsBehindWriter(t, b.db, func(wtx *sql.Tx) time.Time {
-		time.Sleep(5 * time.Millisecond)
-		ts := time.Now().UTC()
+	agentPromptAt, agentRep := runMetricsBehindWriter(t, b.db, func(wtx *sql.Tx) time.Time {
+		claimed := time.Now().UTC()
+		prompt := time.Now().UTC()
 		if _, err := wtx.ExecContext(t.Context(),
 			`UPDATE acp_turns SET claimed_at=?, prompt_started_at=? WHERE claim_id=?`,
-			ts.Format(time.RFC3339Nano), ts.Add(time.Millisecond).Format(time.RFC3339Nano), devClaim.Claim); err != nil {
+			claimed.Format(time.RFC3339Nano), prompt.Format(time.RFC3339Nano), devClaim.Claim); err != nil {
 			t.Fatal(err)
 		}
-		return ts.Add(time.Millisecond)
+		return prompt
 	}, func() (AgentMetricsReport, error) {
 		return b.AgentMetrics(t.Context(), AgentMetricsQuery{CardID: cardID})
 	})
-	if agentAsOf, err := time.Parse(time.RFC3339Nano, agentRep.Window.AsOf); err != nil || agentAsOf.Before(agentClaimAt) {
-		t.Fatalf("AgentMetrics as_of %s precedes committed turn %s (err=%v)", agentRep.Window.AsOf, agentClaimAt, err)
+	if agentAsOf, err := time.Parse(time.RFC3339Nano, agentRep.Window.AsOf); err != nil || agentAsOf.Before(agentPromptAt) {
+		t.Fatalf("AgentMetrics as_of %s precedes committed turn %s (err=%v)", agentRep.Window.AsOf, agentPromptAt, err)
 	}
 	if agentRep.Totals.Effort.ClaimedTurns != 1 || agentRep.Totals.Effort.OpenTurns != 1 {
 		t.Fatalf("AgentMetrics effort missed concurrent turn: %+v", agentRep.Totals.Effort)
