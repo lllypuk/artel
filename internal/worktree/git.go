@@ -90,22 +90,27 @@ func gitRun(ctx context.Context, timeout time.Duration, dir string, readOnly boo
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := gitCommand(runCtx, dir, readOnly, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// Only queries need output. Worktree creation uses the exit status alone:
+	// a successful hook can leave a background helper holding stderr open.
+	var stdout bytes.Buffer
+	if readOnly {
+		cmd.Stdout = &stdout
+	}
 	err := cmd.Run()
-	if err == nil {
+	if cmd.Process != nil && (!readOnly || errors.Is(err, exec.ErrWaitDelay)) {
+		// The leader has exited. Terminate any remaining helpers in its group.
+		_ = cmd.Cancel()
+	}
+	if err == nil || errors.Is(err, exec.ErrWaitDelay) {
+		// ErrWaitDelay is only returned for a successful process exit.
 		return stdout.Bytes(), 0, nil
 	}
 	if runCtx.Err() != nil {
 		return nil, -1, runCtx.Err()
 	}
-	if errors.Is(err, exec.ErrWaitDelay) {
-		return nil, -1, context.DeadlineExceeded
-	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return stdout.Bytes(), exitErr.ExitCode(), fmt.Errorf("git %s failed (%w): %s", args[0], exitErr, strings.TrimSpace(stderr.String()))
+		return stdout.Bytes(), exitErr.ExitCode(), fmt.Errorf("git %s failed: %w", args[0], exitErr)
 	}
 	return stdout.Bytes(), -1, fmt.Errorf("git %s failed: %w", args[0], err)
 }

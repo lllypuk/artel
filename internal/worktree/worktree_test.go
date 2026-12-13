@@ -329,13 +329,19 @@ func TestGitCancellation(t *testing.T) {
 	if _, err := inspectRepoIdentity(ctx, defaultGitTimeout, f.repo); !errors.Is(err, context.Canceled) {
 		t.Fatalf("lost cancellation: %v", err)
 	}
-	// The alias starts a child which inherits the command's output pipes.
+	// Waiting for a foreground helper must respect the command deadline.
 	before := time.Now()
 	if _, _, err := gitRun(t.Context(), 150*time.Millisecond, f.repo, false, "-c", "alias.pause=!sleep 5", "pause"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lost timeout: %v", err)
 	}
 	if time.Since(before) >= 4*time.Second {
-		t.Fatal("checkout child held the Git output pipe after cancellation")
+		t.Fatal("checkout waited for its child after cancellation")
+	}
+	// A successful hook that leaves a helper on stderr must not turn a
+	// completed checkout into an ambiguous failure on the next start.
+	_, code, err := gitRun(t.Context(), defaultGitTimeout, f.repo, false, "-c", "alias.background=!sleep 5 >&2 &", "background")
+	if err != nil || code != 0 {
+		t.Fatalf("successful Git exit lost to inherited stderr: code=%d err=%v", code, err)
 	}
 }
 
