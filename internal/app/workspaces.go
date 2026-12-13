@@ -114,45 +114,40 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 }
 
 func (w *RequestWorkspaces) executeWorkspaceMutation(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput, plan store.RequestMutationPlan) (store.Result, error) {
+	var verified worktree.VerifiedWorkspace
+	var err error
 	switch plan.Action {
 	case "start":
-		verified, err := w.manager.Prepare(ctx, target.RequestID, plan.ProjectRoot)
-		if err != nil {
-			return store.Result{}, MapWorkspaceAPIError(err)
-		}
-		guard := &store.RequestCommitGuard{
-			RequireReadyWorkspace: true,
-			ExpectedWorkspace:     &verified.Binding,
-		}
-		return w.store.MutateRequestVerified(ctx, target, key, in, guard)
+		verified, err = w.manager.Prepare(ctx, target.RequestID, plan.ProjectRoot)
 	case "move":
-		verified, err := w.verifyMoveRevision(ctx, plan)
-		if err != nil {
-			return store.Result{}, MapWorkspaceAPIError(err)
-		}
-		guard := &store.RequestCommitGuard{
-			RequireReadyWorkspace: true,
-			ExpectedWorkspace:     &verified.Binding,
-		}
-		return w.store.MutateRequestVerified(ctx, target, key, in, guard)
+		verified, err = w.verifyMoveRevision(ctx, plan)
 	case "close":
 		cardRevs := make([]string, len(plan.CloseCards))
 		for i, c := range plan.CloseCards {
 			cardRevs[i] = c.Revision
 		}
-		verified, err := w.manager.ValidateCloseRevisions(ctx, plan.Workspace, in.Revision, cardRevs)
-		if err != nil {
-			return store.Result{}, MapWorkspaceAPIError(err)
-		}
-		guard := &store.RequestCommitGuard{
-			RequireReadyWorkspace: true,
-			ExpectedWorkspace:     &verified.Binding,
-			ExpectedCloseCards:    plan.CloseCards,
-		}
-		return w.store.MutateRequestVerified(ctx, target, key, in, guard)
+		verified, err = w.manager.ValidateCloseRevisions(ctx, plan.Workspace, in.Revision, cardRevs)
 	default:
 		return w.store.MutateRequest(ctx, target, key, in)
 	}
+	if err != nil {
+		return store.Result{}, MapWorkspaceAPIError(err)
+	}
+	guard := &store.RequestCommitGuard{
+		RequireReadyWorkspace: true,
+		ExpectedWorkspace:     &verified.Binding,
+		ExpectedCloseCards:    plan.CloseCards,
+	}
+	if plan.Action == "start" {
+		return w.store.MutateRequestVerified(ctx, target, key, in, guard)
+	}
+	var result store.Result
+	err = verified.WithLockedTip(ctx, func() error {
+		var writeErr error
+		result, writeErr = w.store.MutateRequestVerified(ctx, target, key, in, guard)
+		return writeErr
+	})
+	return result, MapWorkspaceAPIError(err)
 }
 
 func (w *RequestWorkspaces) verifyMoveRevision(ctx context.Context, plan store.RequestMutationPlan) (worktree.VerifiedWorkspace, error) {

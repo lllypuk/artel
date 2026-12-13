@@ -330,8 +330,12 @@ func TestGitCancellation(t *testing.T) {
 		t.Fatalf("lost cancellation: %v", err)
 	}
 	// The alias starts a child which inherits the command's output pipes.
+	before := time.Now()
 	if _, _, err := gitRun(t.Context(), 150*time.Millisecond, f.repo, false, "-c", "alias.pause=!sleep 5", "pause"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lost timeout: %v", err)
+	}
+	if time.Since(before) >= 4*time.Second {
+		t.Fatal("checkout child held the Git output pipe after cancellation")
 	}
 }
 
@@ -916,6 +920,42 @@ func TestLinkedCheckoutAsRegisteredProjectRoot(t *testing.T) {
 	nextCommit := f.commitFile(ws.Binding.WorktreePath, "feat.txt", "feat-done\n", "finish")
 	if _, err := f.manager.ValidateResultRevision(t.Context(), ws.Binding, nextCommit); err != nil {
 		t.Fatalf("ValidateResultRevision on linked checkout failed: %v", err)
+	}
+}
+
+func TestConcurrentBranchUpdateAtAcceptance(t *testing.T) {
+	f := newGitFixture(t)
+	base := f.commitFile(f.repo, "f", "base", "base")
+	ws := mustPrepare(t, f.manager, f.createRequest(f.project, "close"), f.repo)
+	dir := ws.Binding.WorktreePath
+	tip := f.commitFile(dir, "f", "work", "work")
+	verified, err := f.manager.ValidateCloseRevisions(t.Context(), ws.Binding, tip, []string{tip})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ref := "refs/heads/" + ws.Binding.Branch
+	applied := false
+	err = verified.WithLockedTip(t.Context(), func() error {
+		applied = true
+		if _, _, err := gitRun(t.Context(), defaultGitTimeout, dir, false, "update-ref", ref, base, tip); err == nil {
+			t.Fatal("concurrent branch update succeeded during acceptance")
+		}
+		return nil
+	})
+	if err != nil || !applied {
+		t.Fatalf("acceptance failed: %v", err)
+	}
+	// The same update can proceed after acceptance. A caller holding the old
+	// validation must now fail before it writes a stale result.
+	f.git(dir, "update-ref", ref, base, tip)
+	apply := func() error { t.Fatal("stale acceptance"); return nil }
+	if err := verified.WithLockedTip(t.Context(), apply); !errors.Is(err, ErrRevisionMismatch) {
+		t.Fatalf("changed tip: %v", err)
+	}
+	f.git(dir, "checkout", "-q", "-b", "other", tip)
+	if err := verified.WithLockedTip(t.Context(), apply); !errors.Is(err, ErrBranchMismatch) {
+		t.Fatalf("wrong branch at same tip: %v", err)
 	}
 }
 
