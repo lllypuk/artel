@@ -97,6 +97,18 @@ func validatePinWorkspaceInput(in RequestWorkspace) error {
 	return nil
 }
 
+func domainRequestWorkspace(ws RequestWorkspace, found bool) *domain.RequestWorkspace {
+	if !found {
+		return nil
+	}
+	return &domain.RequestWorkspace{
+		BaseRevision: ws.BaseRevision,
+		Branch:       ws.Branch,
+		Path:         ws.WorktreePath,
+		State:        ws.State,
+	}
+}
+
 func loadRequestWorkspace(ctx context.Context, tx *sql.Tx, requestID string) (RequestWorkspace, bool, error) {
 	var ws RequestWorkspace
 	var readyAt, wtDev, wtIno, gfDev, gfIno, adminDir, adminMarker sql.NullString

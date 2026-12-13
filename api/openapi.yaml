@@ -999,6 +999,16 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/DeliveryError'}
   schemas:
+    WorkWorkspace:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [base_revision, branch, path, state]
+      properties:
+        base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        branch: {type: string, pattern: '^artel/request/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'}
+        path: {type: string, minLength: 1}
+        state: {type: string, enum: [binding, ready]}
     WorkResult:
       type: object
       nullable: true
@@ -1022,13 +1032,14 @@ components:
     WorkRequest:
       type: object
       additionalProperties: false
-      required: [id, project_id, goal, state, coordinator, result, created_at]
+      required: [id, project_id, goal, state, coordinator, workspace, result, created_at]
       properties:
         id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         goal: {type: string}
         state: {type: string, enum: [todo, in_progress, done]}
         coordinator: {type: string, enum: [coordinator]}
+        workspace: {$ref: '#/components/schemas/WorkWorkspace'}
         result: {$ref: '#/components/schemas/WorkResult'}
         created_at: {type: string, format: date-time}
     WorkCard:
@@ -1089,8 +1100,9 @@ components:
     WorkOutcome:
       type: object
       additionalProperties: false
-      required: [result]
+      required: [workspace, result]
       properties:
+        workspace: {$ref: '#/components/schemas/WorkWorkspace'}
         result: {$ref: '#/components/schemas/WorkResult'}
     WorkCredential:
       type: object

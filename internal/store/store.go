@@ -57,6 +57,7 @@ const schemaVersion = 12
 
 type Store struct {
 	db              *sql.DB
+	dataDir         string
 	observerMu      sync.Mutex
 	observerClock   func() time.Time
 	observerSeen    map[string]time.Time
@@ -124,7 +125,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, observerClock: time.Now, observerSeen: make(map[string]time.Time), deliveryReady: make(map[string]time.Time)}
+	s := &Store{db: db, dataDir: filepath.Dir(absolute), observerClock: time.Now, observerSeen: make(map[string]time.Time), deliveryReady: make(map[string]time.Time)}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -162,6 +163,9 @@ func prepareFiles(path string) error {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// DataDir returns the canonical directory containing the SQLite database file.
+func (s *Store) DataDir() string { return s.dataDir }
 
 func requireSchemaQueries(ctx context.Context, tx *sql.Tx, queries []string, message string) error {
 	for _, query := range queries {

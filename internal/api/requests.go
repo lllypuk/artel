@@ -38,7 +38,7 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", ""},
 }
 
-func mountRequests(mux *http.ServeMux, s *store.Store) {
+func mountRequests(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			target, credential, err := requestIdentity(r, s, route.action)
@@ -64,7 +64,7 @@ func mountRequests(mux *http.ServeMux, s *store.Store) {
 			if !decodeResultJSON(w, r, &in, append(strings.Fields(route.optional), required...), required) {
 				return
 			}
-			result, err := s.MutateRequest(r.Context(), target, m.Key, in)
+			result, err := workspaces.MutateRequest(r.Context(), target, m.Key, in)
 			if err != nil {
 				publicError(w, err)
 				return

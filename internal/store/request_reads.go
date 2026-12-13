@@ -31,13 +31,23 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 	}
 	switch t.Action {
 	case "show":
+		ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return nil, err
+		}
+		t.request.Workspace = domainRequestWorkspace(ws, found)
 		return t.request, nil
 	case "card":
 		return t.card(t.CardID)
 	case "result":
-		return struct {
-			Result *domain.RequestResult `json:"result"`
-		}{t.request.Result}, nil
+		ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return nil, err
+		}
+		return domain.RequestOutcome{
+			Workspace: domainRequestWorkspace(ws, found),
+			Result:    t.request.Result,
+		}, nil
 	case "credential":
 		return nil, t.participant(q.Participant)
 	case "transitions":
@@ -56,15 +66,12 @@ func (t *requestTx) page(q RequestQuery) (RequestPage, error) {
 	if q.After < 0 || q.Limit < 1 || q.Limit > 50 {
 		return out, domain.Invalid("invalid request page")
 	}
+	if t.Action == "list" {
+		return t.listRequestsPage(q)
+	}
 	var query string
 	args := []any{t.RequestID}
 	switch t.Action {
-	case "list":
-		if !observerUUID(q.ProjectID) {
-			return out, domain.Invalid("project UUID required")
-		}
-		query = "SELECT rowid,record FROM work_requests WHERE project_id=? AND rowid>? ORDER BY rowid LIMIT ?"
-		args = []any{q.ProjectID}
 	case "cards":
 		query = "SELECT rowid,record FROM request_cards WHERE request_id=? AND rowid>? ORDER BY rowid LIMIT ?"
 		if t.Actor != domain.RequestOwner && t.Actor != domain.Coordinator {
@@ -97,6 +104,54 @@ func (t *requestTx) page(q RequestQuery) (RequestPage, error) {
 			return out, err
 		}
 		out.Items = append(out.Items, data)
+	}
+	return out, rows.Err()
+}
+
+func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
+	out := RequestPage{Items: []json.RawMessage{}}
+	if !observerUUID(q.ProjectID) {
+		return out, domain.Invalid("project UUID required")
+	}
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT r.rowid, r.record, w.base_revision, w.branch, w.worktree_path, w.state
+ FROM work_requests r
+ LEFT JOIN request_workspaces w ON w.request_id=r.id
+ WHERE r.project_id=? AND r.rowid>? ORDER BY r.rowid LIMIT ?`,
+		q.ProjectID, q.After, q.Limit+1)
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = rows.Close() }()
+	var cursor int64
+	for rows.Next() {
+		if len(out.Items) == q.Limit {
+			out.NextAfter = cursor
+			break
+		}
+		var data []byte
+		var baseRev, branch, wtPath, wsState sql.NullString
+		if err := rows.Scan(&cursor, &data, &baseRev, &branch, &wtPath, &wsState); err != nil {
+			return out, err
+		}
+		var req domain.Request
+		if err := json.Unmarshal(data, &req); err != nil {
+			return out, err
+		}
+		if baseRev.Valid {
+			req.Workspace = &domain.RequestWorkspace{
+				BaseRevision: baseRev.String,
+				Branch:       branch.String,
+				Path:         wtPath.String,
+				State:        wsState.String,
+			}
+		} else {
+			req.Workspace = nil
+		}
+		encoded, err := json.Marshal(req)
+		if err != nil {
+			return out, err
+		}
+		out.Items = append(out.Items, encoded)
 	}
 	return out, rows.Err()
 }

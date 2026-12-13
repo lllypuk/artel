@@ -364,6 +364,26 @@ type restartTestEnv struct {
 	withWorkers []string
 }
 
+func initRestartGitRepo(t *testing.T, base, workspace string) {
+	t.Helper()
+	gitEnv := []string{"HOME=" + base, "PATH=/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1"}
+	runGit := func(args ...string) {
+		t.Helper()
+		// #nosec G204 -- Fixed local git setup in test-owned workspace.
+		c := exec.CommandContext(t.Context(), "git", append([]string{"-C", workspace}, args...)...)
+		c.Env = gitEnv
+		if out, gitErr := c.CombinedOutput(); gitErr != nil {
+			t.Fatalf("git %v: %v %s", args, gitErr, out)
+		}
+	}
+	runGit("init", "-q")
+	if writeErr := os.WriteFile(filepath.Join(workspace, "base.txt"), []byte("base\n"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	runGit("add", "base.txt")
+	runGit("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+}
+
 func setupRestartTestEnv(t *testing.T) restartTestEnv {
 	t.Helper()
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -381,6 +401,7 @@ func setupRestartTestEnv(t *testing.T) restartTestEnv {
 			t.Fatal(err)
 		}
 	}
+	initRestartGitRepo(t, base, workspace)
 	lock, err := local.Acquire(data)
 	if err != nil {
 		t.Fatal(err)
@@ -496,7 +517,7 @@ func setupRestartTestEnv(t *testing.T) restartTestEnv {
 		projectID:   proj.ID,
 		requestID:   req.ID,
 		grantsDir:   grantsDir,
-		daemonEnv:   []string{"HOME=" + base, "TMPDIR=" + tmpDir},
+		daemonEnv:   []string{"HOME=" + base, "TMPDIR=" + tmpDir, "PATH=/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1"},
 		workerFree:  workerFree,
 		withWorkers: withWorkers,
 	}
@@ -540,8 +561,8 @@ func verifyCleanupFenceBlocksWorkerFreeStart(t *testing.T, env restartTestEnv) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// #nosec G304 -- Test-owned temporary workspace path.
-	pidRaw, err := os.ReadFile(filepath.Join(env.workspace, "fixture-adapter-pid"))
+	// #nosec G304 -- Test-owned temporary request worktree path.
+	pidRaw, err := os.ReadFile(filepath.Join(env.data+".worktrees", env.requestID, "fixture-adapter-pid"))
 	if err != nil {
 		_ = cleanupLock.Close()
 		t.Fatal(err)
@@ -640,7 +661,7 @@ func verifyBindFailureReleasesLocks(t *testing.T, env restartTestEnv) {
 
 func TestWorkerFreeRestartReconcilesOpenACPTurn(t *testing.T) {
 	env := setupRestartTestEnv(t)
-	turnsFile := filepath.Join(env.workspace, "fixture-turns")
+	turnsFile := filepath.Join(env.data+".worktrees", env.requestID, "fixture-turns")
 
 	// Phase A: Run daemon with ACP workers and kill it while coordinator prompt is running.
 	d1 := startTestDaemon(t, env.arteldBin, env.withWorkers, env.daemonEnv)
@@ -673,4 +694,11 @@ func TestWorkerFreeRestartReconcilesOpenACPTurn(t *testing.T) {
 
 	// Phase E: Listener bind failure with --acp-config still releases both daemon.lock and acp.lock.
 	verifyBindFailureReleasesLocks(t, env)
+
+	if _, err := os.Stat(filepath.Join(env.workspace, "fixture-turns")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("registered workspace received fixture-turns: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(env.workspace, "fixture-adapter-pid")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("registered workspace received fixture-adapter-pid: %v", err)
+	}
 }

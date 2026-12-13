@@ -70,6 +70,11 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 		return 1
 	}
 	defer func() { _ = database.Close() }()
+	instance, err := database.RequestInstance(ctx)
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, "arteld: cannot initialize database")
+		return 1
+	}
 	cleanupLock, err := reconcileStartupACP(ctx, paths.DataDir, database, *acpPath != "")
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
@@ -78,6 +83,11 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if cleanupLock != nil {
 		defer func() { _ = cleanupLock.Close() }()
 	}
+	forbidden := []string{paths.TokenFile, app.GrantDirectory(paths.DataDir, instance)}
+	if *acpPath != "" {
+		forbidden = append(forbidden, acpForbiddenRoots(config)...)
+	}
+	workspaces := app.NewRequestWorkspaces(database, paths.DataDir, forbidden...)
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", *address)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot bind local API")
@@ -90,10 +100,10 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 			return
 		}
 		done = make(chan error, 1)
-		workers := app.ACPWorkers{Config: config, Database: database, Paths: paths, OwnerToken: token, Endpoint: "http://" + listener.Addr().String(), CleanupLock: cleanupLock}
+		workers := app.ACPWorkers{Config: config, Database: database, Paths: paths, OwnerToken: token, Endpoint: "http://" + listener.Addr().String(), CleanupLock: cleanupLock, Workspaces: workspaces}
 		go func() { e := workers.Run(workerCtx); done <- e; cancel() }()
 	}
-	err = serveListeners(workerCtx, listener, database, token, *observerPath, out, startWorkers)
+	err = serveListeners(workerCtx, listener, database, workspaces, token, *observerPath, out, startWorkers)
 	cancel()
 	if done != nil && <-done != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: ACP assignment storage unavailable")
@@ -131,7 +141,23 @@ func startupACPError(err error) string {
 	return "ACP assignment storage unavailable"
 }
 
-func serveListeners(ctx context.Context, listener net.Listener, database *store.Store, token, observerPath string, out io.Writer, startWorkers func()) error {
+func acpForbiddenRoots(config acp.Config) []string {
+	roots := make([]string, 0, 1+2*len(config.Projects))
+	if config.Artelctl != "" {
+		roots = append(roots, config.Artelctl)
+	}
+	for _, proj := range config.Projects {
+		if proj.Coordinator.Home != "" {
+			roots = append(roots, proj.Coordinator.Home)
+		}
+		if proj.Developer.Home != "" {
+			roots = append(roots, proj.Developer.Home)
+		}
+	}
+	return roots
+}
+
+func serveListeners(ctx context.Context, listener net.Listener, database *store.Store, workspaces *app.RequestWorkspaces, token, observerPath string, out io.Writer, startWorkers func()) error {
 	var err error
 	var observerServer *http.Server
 	var observerListener *local.ObserverSocket
@@ -144,7 +170,7 @@ func serveListeners(ctx context.Context, listener net.Listener, database *store.
 		defer func() { _ = observerListener.Close() }()
 		observerServer = &http.Server{Handler: observerapi.New(database), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 16 * 1024}
 	}
-	server := &http.Server{Handler: api.Protect(token, listener.Addr().String(), api.New(ctx, database)), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
+	server := &http.Server{Handler: api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithRequestWorkspaces(workspaces))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	observerDone := make(chan error, 1)
 	if observerServer != nil {
 		go func() {

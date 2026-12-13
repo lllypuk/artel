@@ -169,7 +169,184 @@ func (t *requestTx) write(query string, value any, args ...any) error {
 	return err
 }
 
+// RequestMutationPlan describes pre-Git validation results for a request mutation.
+type RequestMutationPlan struct {
+	Replay            *Result
+	NeedsWorkspaceOp  bool
+	Action            string
+	ProjectRoot       string
+	Workspace         RequestWorkspace
+	HasWorkspace      bool
+	RequireTip        bool
+	EffectiveRevision string
+	CloseCards        []domain.VerifiedCard
+}
+
+// RequestCommitGuard atomically re-verifies Git-validated preconditions
+// inside the SQLite write transaction before committing start, move, or close.
+type RequestCommitGuard struct {
+	RequireReadyWorkspace bool
+	ExpectedWorkspace     *RequestWorkspace
+	ExpectedCloseCards    []domain.VerifiedCard
+}
+
+func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
+	return Mutation{
+		Key:    key,
+		Method: "ACP",
+		Path:   target.Action,
+		Hash: observerHash(struct {
+			Target RequestTarget
+			Input  RequestInput
+		}{target, in}),
+	}
+}
+
+// PrepareRequestMutation validates authorization, idempotency replay/conflict,
+// and state preconditions in a read-only transaction before any Git side effect.
+func (s *Store) PrepareRequestMutation(ctx context.Context, target RequestTarget, key string, in RequestInput) (RequestMutationPlan, error) {
+	if !observerUUID(key) {
+		return RequestMutationPlan{}, domain.Invalid("canonical idempotency UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: time.Now().UTC().Format(time.RFC3339Nano)}
+	if err = t.authorize(); err != nil {
+		return RequestMutationPlan{}, err
+	}
+	m := requestMutation(target, key, in)
+	result, found, err := resultReplay(ctx, tx, m, false)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if found {
+		return RequestMutationPlan{Replay: &result}, nil
+	}
+	if target.Action != "start" && target.Action != "move" && target.Action != "close" {
+		return RequestMutationPlan{}, nil
+	}
+	if err = t.writableProject(t.request.ProjectID); err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if t.request.State == "done" {
+		return RequestMutationPlan{}, domain.Conflict("request is closed")
+	}
+	var projectRoot string
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(q.workspace, p.root_path)
+ FROM work_requests r
+ JOIN projects p ON p.id=r.project_id
+ LEFT JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE r.id=?`, t.RequestID).Scan(&projectRoot)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	ws, hasWS, err := loadRequestWorkspace(ctx, tx, t.RequestID)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	return t.planWorkspaceAction(in, projectRoot, ws, hasWS)
+}
+
+func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool) (RequestMutationPlan, error) {
+	switch t.Action {
+	case "start":
+		if t.request.State != "todo" {
+			return RequestMutationPlan{}, domain.Conflict("request already started")
+		}
+		return RequestMutationPlan{
+			NeedsWorkspaceOp: true,
+			Action:           "start",
+			ProjectRoot:      projectRoot,
+			Workspace:        ws,
+			HasWorkspace:     hasWS,
+		}, nil
+	case "move":
+		return t.planMoveAction(in, projectRoot, ws, hasWS)
+	case "close":
+		return t.planCloseAction(in, projectRoot, ws, hasWS)
+	default:
+		return RequestMutationPlan{}, nil
+	}
+}
+
+func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool) (RequestMutationPlan, error) {
+	if t.request.State != "in_progress" {
+		return RequestMutationPlan{}, domain.Conflict("request must be in progress")
+	}
+	c, err := t.card(t.CardID)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if err := t.validateMove(c, in); err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if in.State == "planned" || in.State == "development" {
+		return RequestMutationPlan{}, nil
+	}
+	if !hasWS || ws.State != RequestWorkspaceReady {
+		return RequestMutationPlan{}, domain.Conflict("request workspace is not ready")
+	}
+	effective := in.Revision
+	if effective == "" {
+		effective = c.Revision
+	}
+	return RequestMutationPlan{
+		NeedsWorkspaceOp:  true,
+		Action:            "move",
+		ProjectRoot:       projectRoot,
+		Workspace:         ws,
+		HasWorkspace:      true,
+		RequireTip:        t.Actor != domain.Coordinator && in.State == "review",
+		EffectiveRevision: effective,
+	}, nil
+}
+
+func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool) (RequestMutationPlan, error) {
+	if t.request.State != "in_progress" {
+		return RequestMutationPlan{}, domain.Conflict("request must be in progress")
+	}
+	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) {
+		return RequestMutationPlan{}, domain.Invalid("exact revision and verification required")
+	}
+	cards, err := t.verifiedCards(in)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	unresolved, err := t.hasUnresolvedDecisions()
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if unresolved {
+		return RequestMutationPlan{}, domain.Conflict("owner decisions must be answered")
+	}
+	if !hasWS || ws.State != RequestWorkspaceReady {
+		return RequestMutationPlan{}, domain.Conflict("request workspace is not ready")
+	}
+	return RequestMutationPlan{
+		NeedsWorkspaceOp: true,
+		Action:           "close",
+		ProjectRoot:      projectRoot,
+		Workspace:        ws,
+		HasWorkspace:     true,
+		CloseCards:       cards,
+	}, nil
+}
+
 func (s *Store) MutateRequest(ctx context.Context, target RequestTarget, key string, in RequestInput) (Result, error) {
+	return s.mutateRequest(ctx, target, key, in, nil)
+}
+
+// MutateRequestVerified commits a request mutation after re-verifying any
+// pre-verified workspace binding and card revision snapshot inside the same
+// immediate SQLite transaction.
+func (s *Store) MutateRequestVerified(ctx context.Context, target RequestTarget, key string, in RequestInput, guard *RequestCommitGuard) (Result, error) {
+	return s.mutateRequest(ctx, target, key, in, guard)
+}
+
+func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key string, in RequestInput, guard *RequestCommitGuard) (Result, error) {
 	if !observerUUID(key) {
 		return Result{}, domain.Invalid("canonical idempotency UUID required")
 	}
@@ -182,15 +359,15 @@ func (s *Store) MutateRequest(ctx context.Context, target RequestTarget, key str
 	if err = t.authorize(); err != nil {
 		return Result{}, err
 	}
-	m := Mutation{Key: key, Method: "ACP", Path: target.Action, Hash: observerHash(struct {
-		Target RequestTarget
-		Input  RequestInput
-	}{target, in})}
+	m := requestMutation(target, key, in)
 	result, found, err := resultReplay(ctx, tx, m, false)
 	if err != nil || found {
 		return result, err
 	}
-	value, err := t.mutate(in)
+	if err = t.checkWorkspaceGuard(guard); err != nil {
+		return Result{}, err
+	}
+	value, err := t.mutateWithGuard(in, guard)
 	if err != nil {
 		return Result{}, err
 	}
@@ -208,6 +385,29 @@ func (s *Store) MutateRequest(ctx context.Context, target RequestTarget, key str
 	return result, tx.Commit()
 }
 
+func (t *requestTx) checkWorkspaceGuard(guard *RequestCommitGuard) error {
+	if guard == nil || !guard.RequireReadyWorkspace {
+		return nil
+	}
+	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	if !found || ws.State != RequestWorkspaceReady {
+		return domain.Conflict("request workspace is not ready")
+	}
+	if guard.ExpectedWorkspace != nil {
+		exp := *guard.ExpectedWorkspace
+		if ws.RequestID != exp.RequestID || ws.ProjectRoot != exp.ProjectRoot ||
+			ws.RepoCommonDir != exp.RepoCommonDir || ws.BaseRevision != exp.BaseRevision ||
+			ws.Branch != exp.Branch || ws.WorktreePath != exp.WorktreePath ||
+			ws.State != exp.State || ws.Identity != exp.Identity {
+			return domain.Conflict("request workspace state changed")
+		}
+	}
+	return nil
+}
+
 func (t *requestTx) writableProject(id string) error {
 	var archived bool
 	err := t.tx.QueryRowContext(t.ctx, "SELECT archived FROM projects WHERE id=?", id).Scan(&archived)
@@ -220,7 +420,23 @@ func (t *requestTx) writableProject(id string) error {
 	return err
 }
 
+func (t *requestTx) loadOptionalWorkspace() (*domain.RequestWorkspace, error) {
+	exists, err := hasTable(t.ctx, t.tx, "request_workspaces")
+	if err != nil || !exists {
+		return nil, err
+	}
+	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return nil, err
+	}
+	return domainRequestWorkspace(ws, found), nil
+}
+
 func (t *requestTx) mutate(in RequestInput) (any, error) {
+	return t.mutateWithGuard(in, nil)
+}
+
+func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if t.Action == "create" {
 		if !observerUUID(in.ProjectID) || !validResultText(in.Goal, 16384, true) {
 			return nil, domain.Invalid("project and goal required")
@@ -242,7 +458,12 @@ func (t *requestTx) mutate(in RequestInput) (any, error) {
 		if t.request.State != "todo" {
 			return nil, domain.Conflict("request already started")
 		}
+		ws, err := t.loadOptionalWorkspace()
+		if err != nil {
+			return nil, err
+		}
 		t.request.State = "in_progress"
+		t.request.Workspace = ws
 		hasStartedAt, err := hasColumn(t.ctx, t.tx, "work_requests", "started_at")
 		if err != nil {
 			return nil, err
@@ -259,7 +480,7 @@ func (t *requestTx) mutate(in RequestInput) (any, error) {
 	}
 	switch t.Action {
 	case "close":
-		return t.close(in)
+		return t.close(in, guard)
 	case "add-card":
 		return t.addCard(in)
 	case "move":
@@ -281,7 +502,13 @@ func validRevision(value string) bool {
 	return err == nil
 }
 
-func (t *requestTx) close(in RequestInput) (any, error) {
+func (t *requestTx) hasUnresolvedDecisions() (bool, error) {
+	var unresolved bool
+	err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", t.RequestID).Scan(&unresolved)
+	return unresolved, err
+}
+
+func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) {
 		return nil, domain.Invalid("exact revision and verification required")
 	}
@@ -289,15 +516,22 @@ func (t *requestTx) close(in RequestInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var unresolved bool
-	err = t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", t.RequestID).Scan(&unresolved)
+	if guard != nil && len(guard.ExpectedCloseCards) > 0 && !slices.Equal(cards, guard.ExpectedCloseCards) {
+		return nil, domain.Conflict("request cards changed during revision verification")
+	}
+	unresolved, err := t.hasUnresolvedDecisions()
 	if err != nil {
 		return nil, err
 	}
 	if unresolved {
 		return nil, domain.Conflict("owner decisions must be answered")
 	}
+	ws, err := t.loadOptionalWorkspace()
+	if err != nil {
+		return nil, err
+	}
 	t.request.State = "done"
+	t.request.Workspace = ws
 	t.request.Result = &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Author: t.Actor, CreatedAt: t.now}
 	return t.request, t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)
 }

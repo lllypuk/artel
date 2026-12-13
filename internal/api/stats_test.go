@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -30,12 +29,12 @@ func setupStatsFixture(t *testing.T) statsFixture {
 	t.Helper()
 	f := workAPI{
 		t:     t,
-		path:  filepath.Join(t.TempDir(), "artel.sqlite"),
+		path:  privateDBPath(t),
 		owner: app.RequestCredential{Token: strings.Repeat("f", 64)},
 	}
 	f.reopen()
 	t.Cleanup(func() { _ = f.store.Close() })
-	f.project = eventProject(t, f.store)
+	f.project, _, _ = gitEventProject(t, f.store)
 
 	obsToken := strings.Repeat("e", 64)
 	if _, err := f.store.MutateObserver(t.Context(), store.ObserverOwnerMutation{
@@ -84,7 +83,10 @@ func (sf *statsFixture) seedCompletedRequest(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	sf.call(coord, "POST", "/acp/v1/requests/"+sf.reqDone+"/start", uuid.NewV4().String(), map[string]any{}, 200)
+	started := workDecode[domain.Request](t, sf.call(coord, "POST", "/acp/v1/requests/"+sf.reqDone+"/start", uuid.NewV4().String(), map[string]any{}, 200))
+	if started.Workspace == nil || started.Workspace.Path == "" {
+		t.Fatalf("expected started workspace on reqDone: %+v", started)
+	}
 	card := workDecode[domain.RequestCard](t, sf.call(coord, "POST", "/acp/v1/requests/"+sf.reqDone+"/cards", uuid.NewV4().String(), map[string]string{
 		"title": "Done card",
 	}, 200))
@@ -121,8 +123,7 @@ func (sf *statsFixture) seedCompletedRequest(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	sha1 := strings.Repeat("a", 40)
-	sha2 := strings.Repeat("b", 40)
+	sha1 := commitWorktreeFile(t, started.Workspace.Path, "done.txt", "first\n", "first revision")
 	sf.call(dev, "POST", "/acp/v1/requests/"+sf.reqDone+"/cards/"+sf.cardDone+"/transition", uuid.NewV4().String(), map[string]any{
 		"state": "development", "expected_version": 1,
 	}, 200)
@@ -133,6 +134,7 @@ func (sf *statsFixture) seedCompletedRequest(t *testing.T) {
 	sf.call(coord, "POST", "/acp/v1/requests/"+sf.reqDone+"/cards/"+sf.cardDone+"/transition", uuid.NewV4().String(), map[string]any{
 		"state": "development", "expected_version": 3, "reason": "add missing newline",
 	}, 200)
+	sha2 := commitWorktreeFile(t, started.Workspace.Path, "done.txt", "second\n", "second revision")
 	sf.call(dev, "POST", "/acp/v1/requests/"+sf.reqDone+"/cards/"+sf.cardDone+"/transition", uuid.NewV4().String(), map[string]any{
 		"state": "review", "expected_version": 4, "revision": sha2,
 	}, 200)
@@ -491,12 +493,12 @@ func assertAsOfNotBeforeWriter(t *testing.T, label, rawAsOf string, beforeReleas
 func TestStatsHTTPDefaultAsOfWaitsBehindWriter(t *testing.T) {
 	sf := workAPI{
 		t:     t,
-		path:  filepath.Join(t.TempDir(), "artel.sqlite"),
+		path:  privateDBPath(t),
 		owner: app.RequestCredential{Token: strings.Repeat("f", 64)},
 	}
 	sf.reopen()
 	t.Cleanup(func() { _ = sf.store.Close() })
-	sf.project = eventProject(t, sf.store)
+	sf.project, _, _ = gitEventProject(t, sf.store)
 	reqObj := workDecode[domain.Request](t, sf.call(sf.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
 		"project_id": sf.project,
 		"goal":       "Wait for snapshot as_of",

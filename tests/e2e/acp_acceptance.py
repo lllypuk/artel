@@ -28,6 +28,11 @@ class Acceptance:
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "owner-home"),
                     "TMPDIR": str(root / "tmp"), "GIT_CONFIG_NOSYSTEM": "1"}
         self.git("init", "-q")
+        (self.repo / "README.txt").write_text("base\n", encoding="utf-8")
+        self.git("add", "README.txt")
+        self.git("-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-qm", "base")
+        self.base_head = self.git("rev-parse", "HEAD").strip()
+        self.base_branch = self.git("symbolic-ref", "--short", "HEAD").strip()
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True, timeout=5)
@@ -94,16 +99,27 @@ class Acceptance:
             time.sleep(0.1)
         raise AssertionError(f"request {request} timed out; channel: {self.items('channel', request)}")
 
+    def workspace(self, request):
+        ws = self.cli("show", "--request", request)["workspace"]
+        assert ws is not None, f"missing workspace for {request}"
+        return ws
+
     def turns(self, request):
-        path = self.repo / ("fixture-turns-" + request)
+        path = Path(self.workspace(request)["path"]) / ("fixture-turns-" + request)
         return [json.loads(line)[0] for line in path.read_text().splitlines()]
 
     def verify(self, request, label, owner_choice=False):
         result = self.wait(request, lambda: self.cli("result", "--request", request)["result"])
+        outcome = self.cli("result", "--request", request)
+        ws = outcome["workspace"]
         card, = self.items("cards", request)
         developer = card["id"]
         assert card["developer"] == developer and card["state"] == "done"
-        assert self.cli("show", "--request", request)["state"] == "done"
+        shown = self.cli("show", "--request", request)
+        assert shown["state"] == "done" and shown["workspace"] == ws
+        assert ws["base_revision"] == self.base_head
+        assert ws["branch"] == f"artel/request/{request}"
+        assert ws["state"] == "ready" and Path(ws["path"]).is_dir()
         messages = self.items("channel", request)
         assert all(m["request_id"] == request for m in messages)
         assert [(m["author"], m["recipient"], m["text"]) for m in messages] == [
@@ -117,9 +133,13 @@ class Acceptance:
         first, fixed = history[1]["revision"], history[3]["revision"]
         filename = f"{request}.txt"
         assert first != fixed and self.git("rev-parse", fixed + "^").strip() == first
+        assert self.git("rev-parse", ws["branch"]).strip() == fixed
         assert self.git("show", first + ":" + filename) == label
         assert self.git("show", fixed + ":" + filename) == label + "\n"
-        assert self.git("rev-list", "--count", "HEAD", "--", filename).strip() == "2"
+        assert self.git("rev-list", "--count", f"{ws['base_revision']}..{fixed}", "--", filename).strip() == "2"
+        assert self.git("rev-parse", "HEAD").strip() == self.base_head
+        assert self.git("symbolic-ref", "--short", "HEAD").strip() == self.base_branch
+        assert self.git("status", "--porcelain") == ""
         assert result["revision"] == card["revision"] == fixed and result["author"] == "coordinator"
         assert result["cards"] == [{"card_id": developer, "version": card["version"], "revision": fixed}]
         assert result["verification"] == f"verified {label} plus newline at {fixed}:{filename}"
@@ -157,7 +177,8 @@ class Acceptance:
         with self.daemon() as process:
             self.verify(self.submit("Write a local label"), "orchard")
             request = self.submit("Recover the submitted label")
-            self.wait(request, (self.repo / "result-handed-off").exists)
+            ws = self.wait(request, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", request)["workspace"]))
+            self.wait(request, (Path(ws["path"]) / "result-handed-off").exists)
             submitted, = self.items("cards", request)
             assert submitted["state"] == "review" and self.cli("result", "--request", request)["result"] is None
             process.kill()  # Adapter is paused between the durable submission and its ACP response.

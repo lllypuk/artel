@@ -26,15 +26,39 @@ type server struct {
 	app   *app.Service
 }
 
+// Option configures optional dependencies of the HTTP API server.
+type Option func(*serverConfig)
+
+type serverConfig struct {
+	workspaces *app.RequestWorkspaces
+}
+
+// WithRequestWorkspaces configures the shared serialized RequestWorkspaces
+// coordinator used for request start, move, and close operations.
+func WithRequestWorkspaces(w *app.RequestWorkspaces) Option {
+	return func(c *serverConfig) {
+		c.workspaces = w
+	}
+}
+
 // New routes the domain API. The caller must wrap it with Protect.
-func New(ctx context.Context, s *store.Store) http.Handler {
+func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
+	var cfg serverConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.workspaces == nil {
+		cfg.workspaces = app.NewRequestWorkspaces(s, s.DataDir())
+	}
 	a := &server{ctx: ctx, store: s, app: app.New(s)}
 	mux := http.NewServeMux()
 	observerapi.MountOwner(mux, s)
 	MountDeliveryOwner(mux, s)
 	mountOwnerQuestions(mux, s)
 	mountTaskResults(mux, s)
-	mountRequests(mux, s)
+	mountRequests(mux, s, cfg.workspaces)
 	mountStats(mux, s)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
