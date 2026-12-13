@@ -121,6 +121,11 @@ max_rounds = flag_val("--max-rounds=")
 if "--force" in argv or "--markdown" in argv:
     sys.exit(2)
 
+if argv[-1] == "config":
+    assert "--agy-bin=agy" in argv, argv
+    print(json.dumps({"profiles": [{"name": profile, "roster": [{"executor": "agy"}], "stages": [{"executor": "codex"}]}]}))
+    sys.exit(0)
+
 if len(argv) > 0 and argv[-1] == "new":
     task_dir = os.path.join(tasks_dir, task)
     round_dir = os.path.join(task_dir, run_name)

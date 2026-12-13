@@ -142,12 +142,10 @@ func validateRunConfig(cfg Config) (sandbox string, resolvedBins []string, err e
 		return "", nil, err
 	}
 	resolvedBins = append(resolvedBins, binResolved)
-	if cfg.AgyBin != "" {
-		agyResolved, err := validateExecutable(cfg.AgyBin, "agy binary")
-		if err != nil {
-			return "", nil, err
+	for _, dir := range reviewSearchPath(cfg) {
+		if strings.ContainsRune(dir, os.PathListSeparator) {
+			return "", nil, errors.New("review search directory contains a PATH separator")
 		}
-		resolvedBins = append(resolvedBins, agyResolved)
 	}
 	if err := validateCanonicalDir(cfg.ConfigDir, "revmux config_dir"); err != nil {
 		return "", nil, err
@@ -185,12 +183,7 @@ func validateReviewPathsOverlap(cfg Config, in RunInput, resolvedBins []string) 
 			return errors.New("reviews root overlaps repository or daemon state")
 		}
 	}
-	reviewers, err := reviewerExecutables(cfg)
-	if err != nil {
-		return err
-	}
-	trusted := []string{cfg.ConfigDir, cfg.Home, cfg.Binary, filepath.Dir(cfg.Binary), cfg.AgyBin}
-	trusted = append(trusted, reviewers...)
+	trusted := []string{cfg.ConfigDir, cfg.Home, cfg.Binary, filepath.Dir(cfg.Binary)}
 	trusted = append(trusted, resolvedBins...)
 	trusted = append(trusted, cfg.PathDirs...)
 	for _, root := range protected {
@@ -267,34 +260,66 @@ func reviewSearchPath(cfg Config) []string {
 	return pathParts
 }
 
-// Resolve the first executable for each revmux runner using the child's PATH.
-// Uninstalled runners are fine when the selected profile does not use them.
-func reviewerExecutables(cfg Config) ([]string, error) {
-	dirs := reviewSearchPath(cfg)
-	for _, dir := range dirs {
-		if strings.ContainsRune(dir, os.PathListSeparator) {
-			return nil, errors.New("review search directory contains a PATH separator")
-		}
+// Use revmux's resolved profile. Other installed executors may be unrelated to
+// this project and must not affect its review.
+func validateProfileExecutables(data []byte, cfg Config, in RunInput) error {
+	type runner struct {
+		Executor string `json:"executor"`
 	}
-	var paths []string
-	for _, name := range []string{"codex", "claude", "pi", "agy"} {
-		if name == "agy" && cfg.AgyBin != "" {
-			continue // Explicit agy_bin is validated with the revmux executable.
-		}
-		for _, dir := range dirs {
-			bin, err := exec.LookPath(filepath.Join(dir, name))
-			if err != nil {
-				continue
-			}
-			resolved, err := filepath.EvalSymlinks(bin)
-			if err != nil {
-				return nil, errors.New("could not resolve reviewer executable")
-			}
-			paths = append(paths, resolved)
-			break
-		}
+	var catalog struct {
+		Profiles []struct {
+			Name   string   `json:"name"`
+			Roster []runner `json:"roster"`
+			Stages []runner `json:"stages"`
+		} `json:"profiles"`
 	}
-	return paths, nil
+	if err := json.Unmarshal(data, &catalog); err != nil {
+		return errors.New("invalid revmux profile catalog")
+	}
+	for _, profile := range catalog.Profiles {
+		if profile.Name != in.Profile {
+			continue
+		}
+		if len(profile.Roster) == 0 || profile.Stages == nil {
+			return errors.New("incomplete revmux profile")
+		}
+		var paths []string
+		for _, agent := range append(profile.Roster, profile.Stages...) {
+			bins, err := reviewerPaths(cfg, agent.Executor)
+			if err != nil {
+				return err
+			}
+			paths = append(paths, bins...)
+		}
+		return validateReviewPathsOverlap(cfg, in, paths)
+	}
+	return errors.New("review profile unavailable")
+}
+
+func reviewerPaths(cfg Config, name string) ([]string, error) {
+	switch name {
+	case "agy":
+		if cfg.AgyBin != "" {
+			resolved, err := validateExecutable(cfg.AgyBin, "agy binary")
+			return []string{cfg.AgyBin, resolved}, err
+		}
+	case "codex", "claude", "pi":
+	default:
+		return nil, errors.New("unsupported revmux executor")
+	}
+	for _, dir := range reviewSearchPath(cfg) {
+		bin, err := exec.LookPath(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(bin)
+		if err != nil {
+			return nil, errors.New("could not resolve reviewer executable")
+		}
+		return []string{bin, resolved}, nil
+	}
+	// revmux reports a missing executor as a degraded source or tool error.
+	return nil, nil
 }
 
 func buildRevmuxEnv(cfg Config, tmpDir string) []string {
@@ -520,10 +545,11 @@ func reviewCommandArgs(cfg Config, in RunInput, tasksDir, sandbox string) []stri
 		"--no-tui",
 		"--codex-sandbox=" + sandbox,
 	}
-	if cfg.AgyBin != "" {
-		args = append(args, "--agy-bin="+cfg.AgyBin)
+	agy := cfg.AgyBin
+	if agy == "" {
+		agy = "agy" // Keep the lookup above authoritative over revmux's own agy-bin setting.
 	}
-	return args
+	return append(args, "--agy-bin="+agy)
 }
 
 // Run prepares an isolated revmux round and executes revmux under process-tree
@@ -579,8 +605,26 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 		return errorResult(-1, err.Error())
 	}
 
+	args := reviewCommandArgs(cfg, in, tasksDir, sandbox)
+	catalog, err := runSupervisedCommand(runCtx, acp.SupervisedCommand{
+		Command:        append(args, "config"),
+		Dir:            cwd,
+		Env:            env,
+		MaxStdoutBytes: MaxReportBytes,
+		MaxStderrBytes: 64 * 1024,
+		CleanupLock:    in.CleanupLock,
+	})
+	if err != nil {
+		return classifyCommandError(err, "revmux config")
+	}
+	if catalog.ExitCode != 0 || catalog.Signaled || catalog.StdoutTruncated {
+		return errorResult(catalog.ExitCode, "revmux config failed")
+	}
+	if err := validateProfileExecutables(catalog.Stdout, cfg, in); err != nil {
+		return errorResult(-1, err.Error())
+	}
 	res, err := runSupervisedCommand(runCtx, acp.SupervisedCommand{
-		Command:        reviewCommandArgs(cfg, in, tasksDir, sandbox),
+		Command:        args,
 		Dir:            cwd,
 		Env:            env,
 		MaxStdoutBytes: MaxReportBytes,

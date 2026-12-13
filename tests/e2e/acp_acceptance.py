@@ -108,6 +108,11 @@ tasks_dir = flag_val("--tasks-dir=")
 workdir = flag_val("--workdir=")
 profile = flag_val("--profile=")
 
+if argv[-1] == "config":
+    assert "--agy-bin=agy" in argv, argv
+    print(json.dumps({{"profiles": [{{"name": profile, "roster": [{{"executor": "agy"}}], "stages": [{{"executor": "codex"}}]}}]}}))
+    sys.exit(0)
+
 if argv and argv[-1] == "new":
     task_dir = os.path.join(tasks_dir, task)
     round_dir = os.path.join(task_dir, run_name)

@@ -86,6 +86,11 @@ if "--force" in argv or "--markdown" in argv:
     sys.stderr.write("forbidden flag\n")
     sys.exit(2)
 
+if argv[-1] == "config":
+    assert "--agy-bin=agy" in argv, argv
+    print(json.dumps({"profiles": [{"name": profile, "roster": [{"executor": "agy"}], "stages": [{"executor": "codex"}]}]}))
+    sys.exit(0)
+
 if len(argv) > 0 and argv[-1] == "new":
     if mode == "escape_path":
         print(json.dumps({
@@ -348,11 +353,18 @@ func TestRunnerSymlinkedBinaryAndWorkdirEscapeRejection(t *testing.T) {
 	}
 
 	tools := t.TempDir()
+	cfg.Binary = linkPath
+	cfg.PathDirs = []string{tools}
+	if err := os.Symlink(inWorkdirBin, filepath.Join(tools, "pi")); err != nil {
+		t.Fatal(err)
+	}
+	if res = Run(t.Context(), cfg, in); res.Outcome != OutcomePassed {
+		t.Fatalf("unused pi must not block review: %+v", res)
+	}
+	in.RevmuxRun = "03-final"
 	if err := os.Symlink(inWorkdirBin, filepath.Join(tools, "codex")); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Binary = linkPath
-	cfg.PathDirs = []string{tools}
 	if res = Run(t.Context(), cfg, in); res.Outcome != OutcomeError || !strings.Contains(res.Reason, "resolves inside workdir") {
 		t.Fatalf("expected checkout-controlled PATH executable rejection, got %+v", res)
 	}
@@ -379,6 +391,9 @@ func TestRunnerCleanupPendingPreservesTypedError(t *testing.T) {
 		calls := 0
 		runSupervisedCommand = func(_ context.Context, cmd acp.SupervisedCommand) (acp.SupervisedResult, error) {
 			calls++
+			if cmd.Command[len(cmd.Command)-1] == "config" {
+				return acp.SupervisedResult{Stdout: []byte(`{"profiles":[{"name":"hybrid","roster":[{"executor":"codex"}],"stages":[]}]}`)}, nil
+			}
 			if calls == 1 {
 				roundDir := filepath.Join(reviewsRoot, reqID, "tasks", in.RevmuxTask, in.RevmuxRun)
 				inputDir := filepath.Join(roundDir, "input")
@@ -402,7 +417,7 @@ func TestRunnerCleanupPendingPreservesTypedError(t *testing.T) {
 		}
 		in.RevmuxRun = "02-after-fix"
 		res := Run(t.Context(), cfg, in)
-		if calls != 2 || res.Outcome != OutcomeCleanupPending || !errors.Is(res.Err, acp.ErrCleanupPending) {
+		if calls != 3 || res.Outcome != OutcomeCleanupPending || !errors.Is(res.Err, acp.ErrCleanupPending) {
 			t.Fatalf("expected cleanup pending from review stage, calls=%d res=%+v", calls, res)
 		}
 	})
