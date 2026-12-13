@@ -20,7 +20,7 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
-const notificationsUsage = "artelctl notifications bind|binding|unbind|list|show|confirm|resolve|receive [flags]\nRun artelctl notifications COMMAND --help for its options."
+const notificationsUsage = "artelctl notifications bind|binding|unbind|list|show|details|confirm|resolve|receive [flags]\nRun artelctl notifications COMMAND --help for its options."
 
 type notificationsCLIOptions struct {
 	endpoint         string
@@ -37,8 +37,9 @@ type notificationsCLIOptions struct {
 	requestKey       string
 	cursorFile       string
 	receiverID       string
-	codexBin         string
-	codexTimeout     time.Duration
+	agtermBin        string
+	agtermSocket     string
+	notifyTimeout    time.Duration
 	retryInterval    time.Duration
 	expectedVersion  int64
 	hasExpectedVer   bool
@@ -81,6 +82,8 @@ func notificationsCmd(args []string, out, errOut io.Writer) int {
 		return runNotificationsList(args[1:], out, errOut)
 	case "show":
 		return runNotificationsShow(args[1:], out, errOut)
+	case "details":
+		return runNotificationsDetails(args[1:], out, errOut)
 	case "confirm":
 		return runNotificationsConfirm(args[1:], out, errOut)
 	case "resolve":
@@ -188,10 +191,10 @@ func printNotificationJSON(out, errOut io.Writer, value any, committedID, key st
 
 func runNotificationsBind(args []string, out, errOut io.Writer) int {
 	var opts notificationsCLIOptions
-	fs := newNotificationsFlagSet("bind", &opts, "Owner-only explicit notify-only binding from a request to one Codex session UUID.")
+	fs := newNotificationsFlagSet("bind", &opts, "Owner-only explicit notify-only binding from a request to one full agterm session UUID.")
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
-	fs.StringVar(&opts.clientName, "client", domain.NotificationClientCodex, "external client (codex)")
-	fs.StringVar(&opts.sessionID, "session", "", "Codex session UUID (required)")
+	fs.StringVar(&opts.clientName, "client", domain.NotificationClientAgterm, "external client (agterm)")
+	fs.StringVar(&opts.sessionID, "session", "", "full agterm session UUID (required; no 'active', prefix, or env fallback)")
 	fs.Int64Var(&opts.expectedVersion, "expected-version", 0, "optional CAS binding version (0 asserts none exists)")
 	fs.StringVar(&opts.requestKey, "request-id", "", "idempotency UUID for this mutation")
 	if help, msg := parseNotificationsFlags(fs, args, &opts, out); help {
@@ -199,11 +202,15 @@ func runNotificationsBind(args []string, out, errOut io.Writer) int {
 	} else if msg != "" {
 		return notificationsFail(errOut, 2, msg)
 	}
-	if !validCanonicalID(opts.requestID) || !validCanonicalID(opts.sessionID) {
-		return notificationsFail(errOut, 2, "canonical --request and --session UUIDs required")
+	if !validCanonicalID(opts.requestID) {
+		return notificationsFail(errOut, 2, "canonical --request UUID required")
+	}
+	canonicalSessionID, ok := domain.NormalizeNotificationSessionID(opts.sessionID)
+	if !ok {
+		return notificationsFail(errOut, 2, "full canonical --session UUID required")
 	}
 	if !domain.ValidNotificationClient(opts.clientName) {
-		return notificationsFail(errOut, 2, "unsupported --client (expected codex)")
+		return notificationsFail(errOut, 2, "unsupported --client (expected agterm)")
 	}
 	if opts.hasExpectedVer && opts.expectedVersion < 0 {
 		return notificationsFail(errOut, 2, "non-negative --expected-version required")
@@ -224,7 +231,7 @@ func runNotificationsBind(args []string, out, errOut io.Writer) int {
 	}
 	binding, err := client.PutBinding(context.Background(), opts.requestID, key, store.PutNotificationBindingInput{
 		Client:          opts.clientName,
-		SessionID:       opts.sessionID,
+		SessionID:       canonicalSessionID,
 		ExpectedVersion: expPtr,
 	})
 	if err != nil {
@@ -406,6 +413,31 @@ func runNotificationsShow(args []string, out, errOut io.Writer) int {
 	return printNotificationJSON(out, errOut, view, "", "")
 }
 
+func runNotificationsDetails(args []string, out, errOut io.Writer) int {
+	var opts notificationsCLIOptions
+	fs := newNotificationsFlagSet("details", &opts, "Owner-only full inspection of one notification UUID (request state, exact question/options/recommendation, block/completion metadata, recovery guidance, and exact follow-up commands).")
+	fs.StringVar(&opts.notificationID, "notification", "", "notification UUID (required)")
+	if help, msg := parseNotificationsFlags(fs, args, &opts, out); help {
+		return 0
+	} else if msg != "" {
+		return notificationsFail(errOut, 2, msg)
+	}
+	if !validCanonicalID(opts.notificationID) {
+		return notificationsFail(errOut, 2, "canonical --notification UUID required")
+	}
+	client, _, err := newOwnerNotificationClient(opts)
+	if err != nil {
+		return notificationsFail(errOut, 1, err.Error())
+	}
+	defer client.Close()
+
+	details, err := notifications.FetchNotificationDetails(context.Background(), client, opts.notificationID)
+	if err != nil {
+		return notificationsFail(errOut, 1, formatNotificationClientError(err, ""))
+	}
+	return printNotificationJSON(out, errOut, details, "", "")
+}
+
 func runNotificationsConfirm(args []string, out, errOut io.Writer) int {
 	var opts notificationsCLIOptions
 	fs := newNotificationsFlagSet("confirm", &opts, "Owner-only explicit display confirmation for a queued notification.")
@@ -439,7 +471,7 @@ func runNotificationsConfirm(args []string, out, errOut io.Writer) int {
 
 func runNotificationsResolve(args []string, out, errOut io.Writer) int {
 	var opts notificationsCLIOptions
-	fs := newNotificationsFlagSet("resolve", &opts, "Owner-only explicit recovery for delivering or unknown notifications (confirm the original receiver and codex queue child have exited before fencing delivering or resolving unknown to pending).")
+	fs := newNotificationsFlagSet("resolve", &opts, "Owner-only explicit recovery for delivering or unknown notifications (confirm the original receiver and notification client child have exited before fencing delivering or resolving unknown to pending).")
 	fs.StringVar(&opts.notificationID, "notification", "", "notification UUID (required)")
 	fs.StringVar(&opts.action, "action", "", "target resolution (unknown|pending|queued|confirmed|dismissed)")
 	fs.Int64Var(&opts.expectedVersion, "expected-version", 0, "positive notification version (required)")
@@ -475,7 +507,25 @@ func runNotificationsResolve(args []string, out, errOut io.Writer) int {
 	return printNotificationJSON(out, errOut, updated, updated.ID, key)
 }
 
+func validateSocketFlag(socket string) error {
+	if socket == "" {
+		return nil
+	}
+	if strings.ContainsRune(socket, 0) {
+		return errors.New("invalid --agterm-socket path")
+	}
+	for i := range len(socket) {
+		if socket[i] < 0x20 || socket[i] == 0x7f {
+			return errors.New("invalid --agterm-socket path")
+		}
+	}
+	return local.CheckNoSymlinks(socket)
+}
+
 func validateReceiveOptions(opts notificationsCLIOptions) error {
+	if !domain.ValidNotificationClient(opts.clientName) {
+		return errors.New("unsupported --client (expected agterm)")
+	}
 	if opts.requestID != "" && !validCanonicalID(opts.requestID) {
 		return errors.New("invalid --request UUID")
 	}
@@ -490,11 +540,14 @@ func validateReceiveOptions(opts notificationsCLIOptions) error {
 	if !domain.ValidReceiverID(opts.receiverID) {
 		return errors.New("invalid --receiver-id")
 	}
-	if strings.TrimSpace(opts.codexBin) == "" || strings.ContainsRune(opts.codexBin, 0) {
-		return errors.New("valid --codex-bin required")
+	if strings.TrimSpace(opts.agtermBin) == "" || strings.ContainsRune(opts.agtermBin, 0) {
+		return errors.New("valid --agterm-bin required")
 	}
-	if opts.codexTimeout <= 0 {
-		return errors.New("positive --codex-timeout required")
+	if err := validateSocketFlag(opts.agtermSocket); err != nil {
+		return err
+	}
+	if opts.notifyTimeout <= 0 {
+		return errors.New("positive --notify-timeout required")
 	}
 	if opts.retryInterval < 100*time.Millisecond {
 		return errors.New("--retry-interval must be at least 100ms")
@@ -504,13 +557,15 @@ func validateReceiveOptions(opts notificationsCLIOptions) error {
 
 func runNotificationsReceive(ctx context.Context, args []string, out, errOut io.Writer) int {
 	var opts notificationsCLIOptions
-	fs := newNotificationsFlagSet("receive", &opts, "Long-lived owner-only SSE + reconcile Codex notify-only receiver (NDJSON).")
+	fs := newNotificationsFlagSet("receive", &opts, "Long-lived owner-only SSE + reconcile external notify-only receiver (NDJSON; passive agterm adapter).")
+	fs.StringVar(&opts.clientName, "client", domain.NotificationClientAgterm, "notification client adapter (agterm)")
 	fs.StringVar(&opts.requestID, "request", "", "optional request UUID filter")
 	fs.StringVar(&opts.projectID, "project", "", "optional project UUID filter")
 	fs.StringVar(&opts.cursorFile, "cursor-file", "", "private SSE cursor file for resume")
 	fs.StringVar(&opts.receiverID, "receiver-id", "", "optional receiver label recorded on attempts")
-	fs.StringVar(&opts.codexBin, "codex-bin", "codex", "local codex executable name or path")
-	fs.DurationVar(&opts.codexTimeout, "codex-timeout", 15*time.Second, "per-invocation timeout for codex queue")
+	fs.StringVar(&opts.agtermBin, "agterm-bin", "agtermctl", "local agtermctl executable name or path")
+	fs.StringVar(&opts.agtermSocket, "agterm-socket", "", "optional explicit agterm control socket path")
+	fs.DurationVar(&opts.notifyTimeout, "notify-timeout", 15*time.Second, "per-invocation timeout for passive client notification")
 	fs.DurationVar(&opts.retryInterval, "retry-interval", 5*time.Second, "bounded reconcile/retry interval")
 	if help, msg := parseNotificationsFlags(fs, args, &opts, out); help {
 		return 0
@@ -533,10 +588,12 @@ func runNotificationsReceive(ctx context.Context, args []string, out, errOut io.
 	}
 	defer evClient.Close()
 
-	rec, err := notifications.NewReceiver(client, evClient, notifications.CodexSender{
-		Binary:  opts.codexBin,
-		Timeout: opts.codexTimeout,
+	rec, err := notifications.NewReceiver(client, evClient, notifications.AgtermSender{
+		Binary:  opts.agtermBin,
+		Socket:  opts.agtermSocket,
+		Timeout: opts.notifyTimeout,
 	}, notifications.ReceiverOptions{
+		Client:        opts.clientName,
 		RequestID:     opts.requestID,
 		ProjectID:     opts.projectID,
 		CursorFile:    opts.cursorFile,

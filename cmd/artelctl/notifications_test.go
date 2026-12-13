@@ -29,27 +29,30 @@ func callNotificationsCLI(t *testing.T, want int, args ...string) (string, strin
 	return out.String(), errOut.String()
 }
 
-func writeFakeCLICodex(t *testing.T, logPath, modeFile string) string {
+func writeFakeCLIAgterm(t *testing.T, logPath, modeFile string) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "fake-codex")
+	bin := filepath.Join(t.TempDir(), "fake-agtermctl")
+	logLit, _ := json.Marshal(logPath)
+	modeLit, _ := json.Marshal(modeFile)
 	script := `#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 
 entry = {
     "argv": sys.argv[1:],
-    "artel_env": [k for k in os.environ if k.upper().startswith("ARTEL_")],
+    "env_keys": sorted(os.environ.keys()),
 }
-with open(os.environ["CLI_CODEX_LOG"], "a", encoding="utf-8") as fh:
+with open(` + string(logLit) + `, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(entry) + "\n")
 
-mode = Path(os.environ["CLI_CODEX_MODE_FILE"]).read_text().strip()
-sys.stdout.write("CODEX_SECRET_STDOUT\n")
+mode = Path(` + string(modeLit) + `).read_text(encoding="utf-8").strip()
 if mode == "ok":
-    sys.stderr.write("CODEX_SECRET_STDERR\n")
+    sys.stdout.write("ok\n")
+    sys.stderr.write("AGTERM_SECRET_STDERR\n")
     sys.exit(0)
 if mode == "ambiguous":
-    sys.stderr.write("CODEX_SECRET_STDERR: connection closed after unknown step\n")
+    sys.stdout.write("AGTERM_SECRET_STDOUT\n")
+    sys.stderr.write("AGTERM_SECRET_STDERR: connection closed after unknown step\n")
     sys.exit(1)
 sys.exit(1)
 `
@@ -63,13 +66,13 @@ sys.exit(1)
 	if err := os.WriteFile(modeFile, []byte("ok\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CLI_CODEX_LOG", logPath)
-	t.Setenv("CLI_CODEX_MODE_FILE", modeFile)
 	return bin
 }
 
 func TestNotificationsCLIFlagsAndBoundaries(t *testing.T) {
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "/tmp/ignored.grant")
+	t.Setenv("AGTERM_SESSION_ID", uuid.NewV4().String())
+	t.Setenv("AGTERM_SOCKET", "/tmp/ignored-ambient.sock")
 
 	var helpOut, helpErr bytes.Buffer
 	if code := run([]string{"--help"}, &helpOut, &helpErr); code != 0 || !strings.Contains(helpOut.String(), "notifications --help") {
@@ -79,14 +82,25 @@ func TestNotificationsCLIFlagsAndBoundaries(t *testing.T) {
 	callNotificationsCLI(t, 0, "--help")
 	callNotificationsCLI(t, 2)
 	callNotificationsCLI(t, 2, "unknown-subcommand")
-	for _, sub := range []string{"bind", "binding", "unbind", "list", "show", "confirm", "resolve", "receive"} {
+	for _, sub := range []string{"bind", "binding", "unbind", "list", "show", "details", "confirm", "resolve", "receive"} {
 		callNotificationsCLI(t, 0, sub, "--help")
 		callNotificationsCLI(t, 2, sub, "--agent-file", "/tmp/forbidden.grant")
 	}
-	for _, unsupported := range []string{"--auto-resume", "--codex-remote", "--codex-profile", "--codex-cd", "--codex-remote-auth-token-env"} {
+	for _, unsupported := range []string{"--auto-resume", "--resume", "--window", "--codex-bin", "--codex-timeout", "--codex-remote", "--codex-profile", "--codex-cd", "--codex-remote-auth-token-env"} {
 		callNotificationsCLI(t, 2, "receive", unsupported, "x")
 	}
-	callNotificationsCLI(t, 2, "bind", "--request", uuid.NewV4().String(), "--client", "pi", "--session", uuid.NewV4().String())
+	sess := uuid.NewV4().String()
+	for _, badBind := range [][]string{
+		{"bind", "--request", uuid.NewV4().String(), "--client", "pi", "--session", sess},
+		{"bind", "--request", uuid.NewV4().String(), "--client", "codex", "--session", sess},
+		{"bind", "--request", uuid.NewV4().String(), "--client", "agterm", "--session", "active"},
+		{"bind", "--request", uuid.NewV4().String(), "--client", "agterm", "--session", sess[:8]},
+		{"bind", "--request", uuid.NewV4().String(), "--client", "agterm"},
+	} {
+		callNotificationsCLI(t, 2, badBind...)
+	}
+	callNotificationsCLI(t, 2, "receive", "--client", "codex")
+	callNotificationsCLI(t, 2, "details")
 	callNotificationsCLI(t, 2, "resolve", "--notification", uuid.NewV4().String(), "--action", "bogus", "--expected-version", "1")
 	callNotificationsCLI(t, 2, "show", "--notification", uuid.NewV4().String(), "--attempts-limit", "-1")
 	callNotificationsCLI(t, 2, "show", "--notification", uuid.NewV4().String(), "--attempts-limit", "501")
@@ -129,26 +143,31 @@ func TestNotificationsCLILifecycleAndReceive(t *testing.T) {
 	callRequestsCLI(t, 0, "credential", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1.ID, "--participant", "coordinator", "--output", coord1)
 	callRequestsCLI(t, 0, "start", "--endpoint", h.srv.URL, "--agent-file", coord1)
 
-	// ARTEL_REQUEST_CREDENTIAL_FILE set to coord1 must be ignored by owner-only notifications commands.
+	// ARTEL_REQUEST_CREDENTIAL_FILE set to coord1 and ambient secrets must never leak or override owner auth.
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", coord1)
 	t.Setenv("ARTEL_OWNER_TOKEN", h.token)
+	t.Setenv("AGTERM_SESSION_ID", uuid.NewV4().String())
+	t.Setenv("AGTERM_SOCKET", "/tmp/ambient-cli-agterm.sock")
+	t.Setenv("CLI_ARBITRARY_SECRET", "must-not-be-inherited")
 
 	sess1 := uuid.NewV4().String()
 	sess2 := uuid.NewV4().String()
 
 	assertCLIBindingLifecycle(t, h, req1.ID, sess1, sess2)
 
-	logPath := filepath.Join(t.TempDir(), "codex-calls.ndjson")
-	modeFile := filepath.Join(t.TempDir(), "codex.mode")
-	fakeBin := writeFakeCLICodex(t, logPath, modeFile)
+	logPath := filepath.Join(t.TempDir(), "agterm-calls.ndjson")
+	modeFile := filepath.Join(t.TempDir(), "agterm.mode")
+	fakeBin := writeFakeCLIAgterm(t, logPath, modeFile)
+	sockPath := filepath.Join(t.TempDir(), "agterm.sock")
 	cursorPath := filepath.Join(t.TempDir(), "notif-priv", "cursor.json")
 
-	assertCLIReceiveAndRecovery(t, h, req1.ID, coord1, fakeBin, modeFile, cursorPath)
-	assertFakeCodexLog(t, logPath, sess1)
+	assertCLIReceiveAndRecovery(t, h, req1.ID, coord1, fakeBin, sockPath, modeFile, cursorPath)
+	assertFakeAgtermLog(t, logPath, sess1, sockPath)
 
-	// Cursor mismatch on receive exits 1; missing owner token exits 1 without leaking.
-	callNotificationsCLI(t, 1, "receive", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req2.ID, "--cursor-file", cursorPath, "--codex-bin", fakeBin)
+	// Cursor mismatch on receive exits 1; missing owner token on details/list exits 1 without leaking.
+	callNotificationsCLI(t, 1, "receive", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req2.ID, "--cursor-file", cursorPath, "--agterm-bin", fakeBin)
 	callNotificationsCLI(t, 1, "list", "--endpoint", h.srv.URL, "--token-file", filepath.Join(t.TempDir(), "missing.token"))
+	callNotificationsCLI(t, 1, "details", "--endpoint", h.srv.URL, "--token-file", filepath.Join(t.TempDir(), "missing.token"), "--notification", uuid.NewV4().String())
 
 	assertCLINotificationShowPagination(t, h, req2.ID, priv)
 }
@@ -161,7 +180,7 @@ func assertCLINotificationShowPagination(t *testing.T, h *restartableEventHarnes
 	callRequestsCLI(t, 0, "start", "--endpoint", h.srv.URL, "--agent-file", coord2)
 
 	sess := uuid.NewV4().String()
-	callNotificationsCLI(t, 0, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "codex", "--session", sess)
+	callNotificationsCLI(t, 0, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "agterm", "--session", sess)
 	callRequestsCLI(t, 0, "ask", "--endpoint", h.srv.URL, "--agent-file", coord2, "--question", "Show page?", "--scope", "cli", "--option", "y", "--option", "n", "--recommendation", "y")
 
 	client, err := notifications.NewClient(h.srv.URL, h.token)
@@ -223,9 +242,10 @@ func assertCLINotificationShowPages(t *testing.T, h *restartableEventHarness, no
 
 func assertCLIBindingLifecycle(t *testing.T, h *restartableEventHarness, reqID, sess1, sess2 string) {
 	t.Helper()
-	bindOut, _ := callNotificationsCLI(t, 0, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "codex", "--session", sess1)
+	bindOut, _ := callNotificationsCLI(t, 0, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "agterm", "--session", strings.ToUpper(sess1))
 	var b1 domain.NotificationBinding
-	if err := json.Unmarshal([]byte(bindOut), &b1); err != nil || b1.Version != 1 || b1.DeliveryMode != domain.NotificationModeNotifyOnly {
+	if err := json.Unmarshal([]byte(bindOut), &b1); err != nil || b1.Version != 1 || b1.Client != domain.NotificationClientAgterm ||
+		b1.SessionID != sess1 || b1.DeliveryMode != domain.NotificationModeNotifyOnly {
 		t.Fatalf("unexpected bind output: %s (%v)", bindOut, err)
 	}
 
@@ -236,8 +256,8 @@ func assertCLIBindingLifecycle(t *testing.T, h *restartableEventHarness, reqID, 
 	}
 
 	// Rebinding to another session requires --expected-version.
-	callNotificationsCLI(t, 1, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "codex", "--session", sess2)
-	rebindOut, _ := callNotificationsCLI(t, 0, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "codex", "--session", sess2, "--expected-version", "1")
+	callNotificationsCLI(t, 1, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "agterm", "--session", sess2)
+	rebindOut, _ := callNotificationsCLI(t, 0, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "agterm", "--session", sess2, "--expected-version", "1")
 	var b2 domain.NotificationBinding
 	if err := json.Unmarshal([]byte(rebindOut), &b2); err != nil || b2.Version != 2 || b2.SessionID != sess2 {
 		t.Fatalf("unexpected rebind output: %s (%v)", rebindOut, err)
@@ -249,10 +269,10 @@ func assertCLIBindingLifecycle(t *testing.T, h *restartableEventHarness, reqID, 
 		t.Fatalf("unexpected unbind output: %s (%v)", unbindOut, err)
 	}
 
-	callNotificationsCLI(t, 0, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "codex", "--session", sess1, "--expected-version", "3")
+	callNotificationsCLI(t, 0, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "agterm", "--session", sess1, "--expected-version", "3")
 }
 
-func assertCLIReceiveAndRecovery(t *testing.T, h *restartableEventHarness, reqID, coord1, fakeBin, modeFile, cursorPath string) {
+func assertCLIReceiveAndRecovery(t *testing.T, h *restartableEventHarness, reqID, coord1, fakeBin, sockPath, modeFile, cursorPath string) {
 	t.Helper()
 	pr, pw := io.Pipe()
 	rxCtx, cancelRx := context.WithCancel(t.Context())
@@ -267,8 +287,10 @@ func assertCLIReceiveAndRecovery(t *testing.T, h *restartableEventHarness, reqID
 			"--request", reqID,
 			"--cursor-file", cursorPath,
 			"--receiver-id", "cli-receiver",
-			"--codex-bin", fakeBin,
-			"--codex-timeout", "3s",
+			"--client", "agterm",
+			"--agterm-bin", fakeBin,
+			"--agterm-socket", sockPath,
+			"--notify-timeout", "3s",
 			"--retry-interval", "100ms",
 		}, pw, &rxErr)
 	}()
@@ -279,7 +301,7 @@ func assertCLIReceiveAndRecovery(t *testing.T, h *restartableEventHarness, reqID
 		t.Fatalf("expected stream_connected, got %+v", evConn)
 	}
 
-	// Ask question 1 -> delivered to fake codex -> queued (never confirmed).
+	// Ask question 1 -> delivered as opaque signal via agtermctl notify -> queued -> details -> confirm.
 	assertCLIQueuedAndConfirmed(t, h, scanner, reqID, coord1)
 
 	// Ask question 2 under ambiguous failure -> enters unknown and surfaces recovery in CLI show.
@@ -313,6 +335,14 @@ func assertCLIQueuedAndConfirmed(t *testing.T, h *restartableEventHarness, scann
 		t.Fatalf("unexpected show output for queued: %s (%v)", showOut, err)
 	}
 
+	detailsOut, _ := callNotificationsCLI(t, 0, "details", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--notification", notif1.ID)
+	var det notifications.NotificationDetails
+	if err := json.Unmarshal([]byte(detailsOut), &det); err != nil || det.Decision == nil ||
+		det.Decision.Question != "SECRET_CLI_QUESTION?" || det.Decision.Recommendation != "optA" ||
+		len(det.Decision.Options) != 2 || det.Commands.Confirm == "" || det.Commands.AnswerDecision == "" {
+		t.Fatalf("unexpected details output: %s (%v)", detailsOut, err)
+	}
+
 	confirmOut, _ := callNotificationsCLI(t, 0, "confirm", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--notification", notif1.ID, "--expected-version", "3")
 	var confirmed domain.RequestNotification
 	if err := json.Unmarshal([]byte(confirmOut), &confirmed); err != nil || confirmed.State != domain.NotificationStateConfirmed || confirmed.ConfirmedAt == nil {
@@ -336,9 +366,8 @@ func assertCLIAmbiguousUnknownAndResolve(t *testing.T, h *restartableEventHarnes
 	if err := json.Unmarshal([]byte(showUnkOut), &showUnk); err != nil || showUnk.Recovery == nil || len(showUnk.Recovery.Steps) < 2 {
 		t.Fatalf("expected recovery guide in show output: %s (%v)", showUnkOut, err)
 	}
-	if !strings.Contains(showUnk.Recovery.Warning, "codex queue child have exited") ||
-		!strings.Contains(showUnk.Recovery.Steps[0], "codex queue child have exited") ||
-		!strings.Contains(showUnk.Recovery.Steps[1], "codex queue child have exited") {
+	if !strings.Contains(showUnk.Recovery.Warning, "agtermctl notify child have exited") ||
+		!strings.Contains(showUnk.Recovery.Steps[1], "agtermctl notify child have exited") {
 		t.Fatalf("expected process-exit guard in unknown recovery guide: %+v", showUnk.Recovery)
 	}
 
@@ -349,7 +378,7 @@ func assertCLIAmbiguousUnknownAndResolve(t *testing.T, h *restartableEventHarnes
 	}
 }
 
-func assertFakeCodexLog(t *testing.T, logPath, sess1 string) {
+func assertFakeAgtermLog(t *testing.T, logPath, sess1, sockPath string) {
 	t.Helper()
 	// #nosec G304 -- Test-owned log path inside t.TempDir().
 	rawLog, err := os.ReadFile(logPath)
@@ -358,24 +387,38 @@ func assertFakeCodexLog(t *testing.T, logPath, sess1 string) {
 	}
 	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
 	if len(lines) != 2 {
-		t.Fatalf("expected 2 codex invocations, got %d:\n%s", len(lines), rawLog)
+		t.Fatalf("expected 2 agtermctl invocations, got %d:\n%s", len(lines), rawLog)
+	}
+	allowedEnv := map[string]bool{
+		"PATH": true, "HOME": true, "XDG_DATA_HOME": true, "XDG_RUNTIME_DIR": true,
+		"TMPDIR": true, "USER": true, "LOGNAME": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
 	}
 	for _, line := range lines {
 		var entry struct {
-			Argv     []string `json:"argv"`
-			ArtelEnv []string `json:"artel_env"`
+			Argv    []string `json:"argv"`
+			EnvKeys []string `json:"env_keys"`
 		}
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			t.Fatal(err)
 		}
-		if len(entry.ArtelEnv) != 0 {
-			t.Fatalf("codex child received ARTEL_* env: %v", entry.ArtelEnv)
+		for _, k := range entry.EnvKeys {
+			if !allowedEnv[k] {
+				t.Fatalf("agtermctl child inherited disallowed env key %q: %v", k, entry.EnvKeys)
+			}
 		}
-		if slices.Contains(entry.Argv, "--resume") {
-			t.Fatalf("codex child received forbidden --resume flag: %v", entry.Argv)
+		if slices.Contains(entry.Argv, "--window") || slices.Contains(entry.Argv, "--resume") {
+			t.Fatalf("agtermctl child received forbidden flag: %v", entry.Argv)
 		}
-		if len(entry.Argv) != 5 || entry.Argv[0] != "queue" || entry.Argv[1] != "--thread" || entry.Argv[2] != sess1 || entry.Argv[3] != "--message" {
-			t.Fatalf("unexpected codex argv: %v", entry.Argv)
+		if len(entry.Argv) != 8 || entry.Argv[0] != "notify" || !notifications.IsOpaqueNotificationSignal(entry.Argv[1]) ||
+			entry.Argv[2] != "--title" || entry.Argv[3] != "Artel" ||
+			entry.Argv[4] != "--target" || entry.Argv[5] != sess1 ||
+			entry.Argv[6] != "--socket" || entry.Argv[7] != sockPath {
+			t.Fatalf("unexpected agtermctl argv: %v", entry.Argv)
+		}
+		for _, secret := range []string{"SECRET_CLI_QUESTION", "optA", "optB", "Second question?"} {
+			if strings.Contains(entry.Argv[1], secret) {
+				t.Fatalf("agtermctl argv leaked %q: %v", secret, entry.Argv)
+			}
 		}
 	}
 }
@@ -406,7 +449,7 @@ func readNotifCLIEvent(t *testing.T, scanner *bufio.Scanner, ownerToken string) 
 		if !res.ok {
 			t.Fatalf("receiver NDJSON ended early: %v", res.err)
 		}
-		for _, secret := range []string{ownerToken, "CODEX_SECRET_STDOUT", "CODEX_SECRET_STDERR", "SECRET_CLI_QUESTION"} {
+		for _, secret := range []string{ownerToken, "AGTERM_SECRET_STDOUT", "AGTERM_SECRET_STDERR", "SECRET_CLI_QUESTION"} {
 			if secret != "" && strings.Contains(res.line, secret) {
 				t.Fatalf("receiver NDJSON leaked %q: %s", secret, res.line)
 			}

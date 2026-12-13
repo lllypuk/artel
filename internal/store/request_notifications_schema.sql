@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS request_notification_bindings (
  id TEXT PRIMARY KEY,
  request_id TEXT NOT NULL REFERENCES work_requests(id),
  project_id TEXT NOT NULL REFERENCES projects(id),
- client TEXT NOT NULL CHECK(client IN ('codex')),
+ client TEXT NOT NULL CHECK(length(client) > 0 AND client = lower(trim(client))),
  session_id TEXT NOT NULL,
  delivery_mode TEXT NOT NULL CHECK(delivery_mode IN ('notify_only')),
  status TEXT NOT NULL CHECK(status IN ('active','revoked')),
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS request_notifications (
  project_id TEXT NOT NULL REFERENCES projects(id),
  binding_id TEXT NOT NULL REFERENCES request_notification_bindings(id),
  binding_version INTEGER NOT NULL CHECK(binding_version >= 1),
- client TEXT NOT NULL CHECK(client IN ('codex')),
+ client TEXT NOT NULL CHECK(length(client) > 0 AND client = lower(trim(client))),
  session_id TEXT NOT NULL,
  delivery_mode TEXT NOT NULL CHECK(delivery_mode IN ('notify_only')),
  kind TEXT NOT NULL CHECK(kind IN ('decision_requested','work_blocked','request_completed')),
@@ -87,4 +87,4 @@ CREATE UNIQUE INDEX IF NOT EXISTS request_notification_attempts_one_delivering
 CREATE INDEX IF NOT EXISTS request_notification_attempts_notification
  ON request_notification_attempts(notification_id, attempt_number);
 
-PRAGMA user_version=15;
+PRAGMA user_version=16;

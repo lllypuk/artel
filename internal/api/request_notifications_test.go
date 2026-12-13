@@ -69,13 +69,22 @@ func TestRequestNotificationsHTTPAuthAndValidation(t *testing.T) {
 	// Reject unsupported auto_resume field, invalid client/session, query validation, and non-empty DELETE body.
 	sessID := uuid.NewV4().String()
 	f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-		"client": "codex", "session_id": sessID, "auto_resume": true,
+		"client": "agterm", "session_id": sessID, "auto_resume": true,
 	}, 400)
 	f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
 		"client": "pi", "session_id": sessID,
 	}, 400)
-	f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", "not-a-uuid", map[string]any{
+	f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
 		"client": "codex", "session_id": sessID,
+	}, 400)
+	f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+		"client": "agterm", "session_id": "active",
+	}, 400)
+	f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+		"client": "agterm", "session_id": sessID[:8],
+	}, 400)
+	f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", "not-a-uuid", map[string]any{
+		"client": "agterm", "session_id": sessID,
 	}, 400)
 	f.call(f.owner, "GET", "/acp/v1/notifications?state=invalid", "", nil, 400)
 	f.call(f.owner, "GET", "/acp/v1/notifications?active_only=maybe", "", nil, 400)
@@ -111,11 +120,14 @@ func TestRequestNotificationsHTTPEndToEndAndContract(t *testing.T) {
 	f.call(f.owner, "GET", "/acp/v1/requests/"+req.ID+"/notification-binding", "", nil, 404)
 	f.call(f.owner, "GET", "/acp/v1/notifications?after=999", "", nil, 409)
 
-	// Explicit Codex binding + GET.
+	// Explicit agterm binding (accepts canonical uppercase UUID and stores normalized lowercase) + GET.
 	sessID := uuid.NewV4().String()
 	bind := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-		"client": "codex", "session_id": sessID,
+		"client": "agterm", "session_id": strings.ToUpper(sessID),
 	}, 200))
+	if bind.SessionID != sessID || bind.Client != domain.NotificationClientAgterm {
+		t.Fatalf("expected normalized agterm binding: %+v", bind)
+	}
 	gotBind := workDecode[domain.NotificationBinding](t, f.call(f.owner, "GET", "/acp/v1/requests/"+req.ID+"/notification-binding", "", nil, 200))
 	if gotBind.ID != bind.ID || gotBind.DeliveryMode != domain.NotificationModeNotifyOnly {
 		t.Fatalf("unexpected binding read: %+v", gotBind)
@@ -205,7 +217,7 @@ func assertClosedLateBindAndObserverIsolation(t *testing.T, f workAPI, reqID, re
 	}
 	lateSess := uuid.NewV4().String()
 	lateBind := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+reqID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-		"client": "codex", "session_id": lateSess,
+		"client": "agterm", "session_id": lateSess,
 	}, 200))
 	latePage := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+lateBind.ID, "", nil, 200))
 	if len(latePage.Notifications) != 1 || latePage.Notifications[0].Kind != domain.NotificationKindRequestCompleted || latePage.Notifications[0].Revision != rev {
@@ -230,7 +242,7 @@ func assertHTTPCrossRebindResolvePending(t *testing.T, f workAPI) {
 
 	sessA := uuid.NewV4().String()
 	bA := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-		"client": "codex", "session_id": sessA,
+		"client": "agterm", "session_id": sessA,
 	}, 200))
 	dec := workDecode[domain.RequestDecision](t, f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/decisions", uuid.NewV4().String(), map[string]any{
 		"question": "Q", "scope": "S", "options": []string{"A", "B"}, "recommendation": "A",
@@ -250,7 +262,7 @@ func assertHTTPCrossRebindResolvePending(t *testing.T, f workAPI) {
 		"action": "pending", "expected_version": unkA.Notification.Version,
 	}, 409)
 	bNewA := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-		"client": "codex", "session_id": sessA,
+		"client": "agterm", "session_id": sessA,
 	}, 200))
 	if emptyPage := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+bNewA.ID+"&active_only=true", "", nil, 200)); len(emptyPage.Notifications) != 0 {
 		t.Fatalf("unknown decision duplicated on PUT same session: %+v", emptyPage.Notifications)
@@ -371,7 +383,7 @@ func setupNotificationAttemptHTTPTarget(t *testing.T, f workAPI, marker string) 
 	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, 200))
 	f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200)
 	bind = workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-		"client": "codex", "session_id": uuid.NewV4().String(),
+		"client": "agterm", "session_id": uuid.NewV4().String(),
 	}, 200))
 	f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/decisions", uuid.NewV4().String(), map[string]any{
 		"question": "Q", "scope": "S", "options": []string{"A", "B"}, "recommendation": "A",
@@ -481,7 +493,7 @@ func TestNotificationArchivedUnbindAndSessionSerializationHTTP(t *testing.T) {
 	f.call(coord, "POST", "/acp/v1/requests/"+reqArch.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200)
 	sessArch := uuid.NewV4().String()
 	bArch := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+reqArch.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-		"client": "codex", "session_id": sessArch,
+		"client": "agterm", "session_id": sessArch,
 	}, 200))
 	f.call(coord, "POST", "/acp/v1/requests/"+reqArch.ID+"/decisions", uuid.NewV4().String(), map[string]any{
 		"question": "Q", "scope": "S", "options": []string{"A", "B"}, "recommendation": "A",
@@ -491,7 +503,7 @@ func TestNotificationArchivedUnbindAndSessionSerializationHTTP(t *testing.T) {
 	callOwnerRaw(t, f.handler, f.owner, "PATCH", "/v1/projects/"+f.project, `{"archived":true,"expected_version":1}`, uuid.NewV4().String(), 200)
 	callOwnerRaw(t, f.handler, coord, "DELETE", "/acp/v1/requests/"+reqArch.ID+"/notification-binding?expected_version=1", "", uuid.NewV4().String(), 401)
 	f.call(f.owner, "PUT", "/acp/v1/requests/"+reqArch.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-		"client": "codex", "session_id": uuid.NewV4().String(), "expected_version": 1,
+		"client": "agterm", "session_id": uuid.NewV4().String(), "expected_version": 1,
 	}, 409)
 	callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/requests/"+reqArch.ID+"/notification-binding?expected_version=99", "", uuid.NewV4().String(), 409)
 
@@ -505,7 +517,7 @@ func TestNotificationArchivedUnbindAndSessionSerializationHTTP(t *testing.T) {
 		"expected_version": nArch.Version, "binding_id": bArch.ID, "session_id": sessArch,
 	}, 409)
 	f.call(f.owner, "PUT", "/acp/v1/requests/"+reqArch.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-		"client": "codex", "session_id": uuid.NewV4().String(),
+		"client": "agterm", "session_id": uuid.NewV4().String(),
 	}, 409)
 
 	assertHTTPSessionSerializationAcrossRequests(t, f)
@@ -552,7 +564,7 @@ func spawnPendingHTTPNotification(t *testing.T, f workAPI, sessID, secretMarker 
 	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, 200))
 	f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200)
 	b := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
-		"client": "codex", "session_id": sessID,
+		"client": "agterm", "session_id": sessID,
 	}, 200))
 	dec := workDecode[domain.RequestDecision](t, f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/decisions", uuid.NewV4().String(), map[string]any{
 		"question": secretMarker + "_QUESTION", "scope": secretMarker + "_SCOPE", "options": []string{"A", "B"}, "recommendation": "A",

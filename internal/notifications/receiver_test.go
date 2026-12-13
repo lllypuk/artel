@@ -35,8 +35,16 @@ type recordedSend struct {
 
 type fakeSender struct {
 	mu      sync.Mutex
+	client  string
 	calls   []recordedSend
 	handler func(sessionID, message string, callNum int) SendResult
+}
+
+func (f *fakeSender) Client() string {
+	if f.client != "" {
+		return f.client
+	}
+	return domain.NotificationClientAgterm
 }
 
 func (f *fakeSender) Send(_ context.Context, sessionID, message string) SendResult {
@@ -298,7 +306,7 @@ func TestReceiverLiveLateBindingFilterAndConfirm(t *testing.T) {
 	sess1 := uuid.NewV4().String()
 	sess2 := uuid.NewV4().String()
 	if _, err := client.PutBinding(t.Context(), req1.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sess1,
+		Client: domain.NotificationClientAgterm, SessionID: sess1,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +356,7 @@ func TestReceiverLiveLateBindingFilterAndConfirm(t *testing.T) {
 	// Emit dec1 on req1 and late-bind req2; receiver filtered to req1 must deliver only dec1.
 	dec1 := askTestDecision(t, h.store, req1.ID, "Live question?")
 	if _, err := client.PutBinding(t.Context(), req2.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sess2,
+		Client: domain.NotificationClientAgterm, SessionID: sess2,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -369,8 +377,10 @@ func TestReceiverLiveLateBindingFilterAndConfirm(t *testing.T) {
 	if page1.Notifications[0].ConfirmedAt != nil {
 		t.Fatal("queued notification unexpectedly confirmed")
 	}
-	if !strings.Contains(sender.sessionCalls(sess1)[0].Message, dec1.Question) {
-		t.Fatalf("sent message missing question: %s", sender.sessionCalls(sess1)[0].Message)
+	sent1 := sender.sessionCalls(sess1)[0].Message
+	wantSig1 := "artel:decision_requested:" + page1.Notifications[0].ID
+	if sent1 != wantSig1 || strings.Contains(sent1, dec1.Question) {
+		t.Fatalf("unexpected sent signal=%q want=%q (question=%q)", sent1, wantSig1, dec1.Question)
 	}
 	confirmed, err := client.ConfirmNotification(t.Context(), page1.Notifications[0].ID, uuid.NewV4().String(), page1.Notifications[0].Version)
 	if err != nil || confirmed.State != domain.NotificationStateConfirmed || confirmed.ConfirmedAt == nil {
@@ -383,10 +393,10 @@ func TestReceiverLiveLateBindingFilterAndConfirm(t *testing.T) {
 	}
 
 	// Start an unfiltered receiver to verify late-bound req2 picks up ONLY decOpen (not decAnswered).
-	assertUnfilteredLateBinding(t, h, client, sess2, decOpen, decAnswered)
+	assertUnfilteredLateBinding(t, h, client, req2.ID, sess2, decOpen, decAnswered)
 }
 
-func assertUnfilteredLateBinding(t *testing.T, h *testNotifHarness, client *Client, sess2 string, decOpen, decAnswered domain.RequestDecision) {
+func assertUnfilteredLateBinding(t *testing.T, h *testNotifHarness, client *Client, req2ID, sess2 string, decOpen, decAnswered domain.RequestDecision) {
 	t.Helper()
 	sender2 := &fakeSender{}
 	rec2, err := NewReceiver(client, h.eventClient(), sender2, ReceiverOptions{
@@ -403,11 +413,17 @@ func assertUnfilteredLateBinding(t *testing.T, h *testNotifHarness, client *Clie
 	go func() { done2 <- rec2.Run(ctx2) }()
 
 	waitUntil(t, 5*time.Second, func() bool { return len(sender2.sessionCalls(sess2)) == 1 }, "req2 late binding delivery")
-	if !strings.Contains(sender2.sessionCalls(sess2)[0].Message, decOpen.Question) {
-		t.Fatalf("unexpected late message: %s", sender2.sessionCalls(sess2)[0].Message)
+	page2, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: req2ID})
+	if err != nil || len(page2.Notifications) != 1 || page2.Notifications[0].DecisionID != decOpen.ID {
+		t.Fatalf("unexpected req2 notifications: %+v err=%v", page2, err)
 	}
-	if strings.Contains(sender2.sessionCalls(sess2)[0].Message, decAnswered.Question) {
-		t.Fatal("already-answered decision was delivered")
+	sent2 := sender2.sessionCalls(sess2)[0].Message
+	wantSig2 := "artel:decision_requested:" + page2.Notifications[0].ID
+	if sent2 != wantSig2 {
+		t.Fatalf("unexpected late signal=%q want=%q", sent2, wantSig2)
+	}
+	if strings.Contains(sent2, decOpen.Question) || strings.Contains(sent2, decAnswered.Question) {
+		t.Fatalf("late signal leaked sensitive question text: %q", sent2)
 	}
 
 	cancel2()
@@ -426,12 +442,12 @@ func TestReceiverUnavailableSessionDoesNotBlockHealthyAndRetries(t *testing.T) {
 	sessBusy := uuid.NewV4().String()
 	sessHealthy := uuid.NewV4().String()
 	if _, err := client.PutBinding(t.Context(), reqA.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessBusy,
+		Client: domain.NotificationClientAgterm, SessionID: sessBusy,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := client.PutBinding(t.Context(), reqB.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessHealthy,
+		Client: domain.NotificationClientAgterm, SessionID: sessHealthy,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -507,7 +523,7 @@ func TestReceiverUnavailableSessionDoesNotBlockHealthyAndRetries(t *testing.T) {
 	}
 }
 
-func TestReceiverPreExecAnsweredDecisionSkipsCodex(t *testing.T) {
+func TestReceiverPreExecAnsweredDecisionSkipsClient(t *testing.T) {
 	h := newTestNotifHarness(t)
 	projID := createTestProject(t, h.store)
 	req := createStartedTestRequest(t, h.store, projID, "Req PreExec")
@@ -515,7 +531,7 @@ func TestReceiverPreExecAnsweredDecisionSkipsCodex(t *testing.T) {
 
 	sessID := uuid.NewV4().String()
 	if _, err := client.PutBinding(t.Context(), req.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessID,
+		Client: domain.NotificationClientAgterm, SessionID: sessID,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -567,7 +583,7 @@ func TestReceiverPreExecAnsweredDecisionSkipsCodex(t *testing.T) {
 	}
 
 	if sender.count() != 0 {
-		t.Fatalf("expected 0 codex calls for decision answered after claim, got %d", sender.count())
+		t.Fatalf("expected 0 sender calls for decision answered after claim, got %d", sender.count())
 	}
 	page, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: req.ID})
 	if err != nil || len(page.Notifications) != 1 || page.Notifications[0].State != domain.NotificationStateSuperseded {
@@ -591,12 +607,12 @@ func TestReceiverLostAttemptResponseRebindRecoveryAndRestart(t *testing.T) {
 	sessOld := uuid.NewV4().String()
 	sessNew := uuid.NewV4().String()
 	if _, err := client.PutBinding(t.Context(), reqLost.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessLost,
+		Client: domain.NotificationClientAgterm, SessionID: sessLost,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	bOld, err := client.PutBinding(t.Context(), reqUnknown.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessOld,
+		Client: domain.NotificationClientAgterm, SessionID: sessOld,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -636,7 +652,7 @@ func TestReceiverLostAttemptResponseRebindRecoveryAndRestart(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- rec.Run(ctx) }()
 
-	// Both notifications reach their expected terminal/wait states; sessLost runs codex ONCE.
+	// Both notifications reach their expected terminal/wait states; sessLost runs sender ONCE.
 	waitUntil(t, 5*time.Second, func() bool {
 		p1, e1 := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqLost.ID})
 		p2, e2 := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqUnknown.ID})
@@ -648,10 +664,10 @@ func TestReceiverLostAttemptResponseRebindRecoveryAndRestart(t *testing.T) {
 	// Wait a couple extra ticks to prove unknown is NEVER blindly retried.
 	time.Sleep(150 * time.Millisecond)
 	if len(sender.sessionCalls(sessLost)) != 1 {
-		t.Fatalf("expected exactly 1 codex call for sessLost across lost report, got %d", len(sender.sessionCalls(sessLost)))
+		t.Fatalf("expected exactly 1 sender call for sessLost across lost report, got %d", len(sender.sessionCalls(sessLost)))
 	}
 	if len(sender.sessionCalls(sessOld)) != 1 {
-		t.Fatalf("expected exactly 1 codex call for unknown sessOld (no blind retry), got %d", len(sender.sessionCalls(sessOld)))
+		t.Fatalf("expected exactly 1 sender call for unknown sessOld (no blind retry), got %d", len(sender.sessionCalls(sessOld)))
 	}
 
 	gotKeys := getKeys()
@@ -702,7 +718,7 @@ func assertRebindRecoveryAndRestart(t *testing.T, h *testNotifHarness, client *C
 	t.Helper()
 	// Rebind reqUnknown to sessNew while old notification remains unknown on revoked bOld.
 	if _, err := client.PutBinding(t.Context(), reqUnknownID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client:          domain.NotificationClientCodex,
+		Client:          domain.NotificationClientAgterm,
 		SessionID:       sessNew,
 		ExpectedVersion: &bOldVer,
 	}); err != nil {
@@ -758,7 +774,7 @@ func assertRebindRecoveryAndRestart(t *testing.T, h *testNotifHarness, client *C
 	rec2Mu.Unlock()
 
 	if sender2.count() != 0 {
-		t.Fatalf("expected 0 blind codex calls on unknown/daemon_restart, got %d", sender2.count())
+		t.Fatalf("expected 0 blind sender calls on unknown/daemon_restart, got %d", sender2.count())
 	}
 
 	// Verify old-binding unknown resolves to one pending replacement on sessNew.
@@ -793,11 +809,11 @@ func assertRestartRecoveryGuidance(t *testing.T, events []ReceiverEvent) {
 		if ev.UnknownReason == domain.NotificationUnknownDaemonRestart {
 			sawDaemonRestart = true
 		}
-		if !strings.Contains(ev.Recovery.Warning, "codex queue child") || !strings.Contains(ev.Recovery.Warning, "exited") {
+		if !strings.Contains(ev.Recovery.Warning, "agtermctl notify child") || !strings.Contains(ev.Recovery.Warning, "exited") {
 			t.Fatalf("unknown recovery warning must require checking process exit first: %s", ev.Recovery.Warning)
 		}
-		if !strings.Contains(ev.Recovery.Steps[0], "codex queue child have exited") ||
-			!strings.Contains(ev.Recovery.Steps[1], "codex queue child have exited") {
+		if !strings.Contains(ev.Recovery.Steps[1], "agtermctl notify child have exited") ||
+			!strings.Contains(ev.Recovery.Steps[2], "agtermctl notify child have exited") {
 			t.Fatalf("both pending recovery paths must require confirming process exit first: %+v", ev.Recovery.Steps)
 		}
 	}
@@ -814,7 +830,7 @@ func TestReceiverSurfacesLiveStuckDeliveringBeforeRestart(t *testing.T) {
 
 	sessID := uuid.NewV4().String()
 	if _, err := client.PutBinding(t.Context(), req.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessID,
+		Client: domain.NotificationClientAgterm, SessionID: sessID,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -896,7 +912,7 @@ func assertDelayedSSEResetPreventsClaim(t *testing.T) {
 
 	sessID := uuid.NewV4().String()
 	if _, err := client.PutBinding(t.Context(), req.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessID,
+		Client: domain.NotificationClientAgterm, SessionID: sessID,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -957,7 +973,7 @@ func assertDaemonDBReplacementAbortsReconcile(t *testing.T) {
 	client := h.client()
 
 	if _, err := client.PutBinding(t.Context(), req.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: uuid.NewV4().String(),
+		Client: domain.NotificationClientAgterm, SessionID: uuid.NewV4().String(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1011,7 +1027,7 @@ func assertDaemonDBReplacementAbortsReconcile(t *testing.T) {
 	projNew := createTestProject(t, h.store)
 	reqNew := createStartedTestRequest(t, h.store, projNew, "Instance Swap New")
 	if _, err := client.PutBinding(t.Context(), reqNew.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: uuid.NewV4().String(),
+		Client: domain.NotificationClientAgterm, SessionID: uuid.NewV4().String(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1045,12 +1061,12 @@ func assertPrunesStaleBackoffAfterAnswerAndUnbind(t *testing.T) {
 	client := h.client()
 
 	if _, err := client.PutBinding(t.Context(), reqAns.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: uuid.NewV4().String(),
+		Client: domain.NotificationClientAgterm, SessionID: uuid.NewV4().String(),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	bUnbind, err := client.PutBinding(t.Context(), reqUnbind.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: uuid.NewV4().String(),
+		Client: domain.NotificationClientAgterm, SessionID: uuid.NewV4().String(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1128,7 +1144,7 @@ func assertPermanentPrepareErrorBacksOff(t *testing.T) {
 	client := h.client()
 
 	if _, err := client.PutBinding(t.Context(), req.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: uuid.NewV4().String(),
+		Client: domain.NotificationClientAgterm, SessionID: uuid.NewV4().String(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1261,7 +1277,7 @@ func TestReceiverAndClientHandleHugeAttemptHistoryAndMaxDecisions(t *testing.T) 
 
 	sessID := uuid.NewV4().String()
 	b, err := client.PutBinding(t.Context(), reqAttempts.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessID,
+		Client: domain.NotificationClientAgterm, SessionID: sessID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1367,7 +1383,7 @@ func TestReceiverCrossRequestSessionClaimConflictBacksOff(t *testing.T) {
 		{req3.ID, sessHealthy},
 	} {
 		if _, err := client.PutBinding(t.Context(), pair.reqID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-			Client: domain.NotificationClientCodex, SessionID: pair.sess,
+			Client: domain.NotificationClientAgterm, SessionID: pair.sess,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1483,7 +1499,7 @@ func TestReceiverRecalculatesBackoffTimerAfterSlotRelease(t *testing.T) {
 	sessB := uuid.NewV4().String()
 	for _, pair := range []struct{ req, sess string }{{reqA.ID, sessA}, {reqB.ID, sessB}} {
 		if _, err := client.PutBinding(t.Context(), pair.req, uuid.NewV4().String(), store.PutNotificationBindingInput{
-			Client: domain.NotificationClientCodex, SessionID: pair.sess,
+			Client: domain.NotificationClientAgterm, SessionID: pair.sess,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1561,7 +1577,7 @@ func TestReceiverPreservesFreshRecoveryAcrossStaleSnapshot(t *testing.T) {
 
 	sessID := uuid.NewV4().String()
 	if _, err := client.PutBinding(t.Context(), req.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessID,
+		Client: domain.NotificationClientAgterm, SessionID: sessID,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1675,7 +1691,7 @@ func TestReceiverWorkBlockedFallsBackOnOversizedReview(t *testing.T) {
 
 	sessID := uuid.NewV4().String()
 	if _, err := client.PutBinding(t.Context(), req.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessID,
+		Client: domain.NotificationClientAgterm, SessionID: sessID,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1708,20 +1724,20 @@ func TestReceiverWorkBlockedFallsBackOnOversizedReview(t *testing.T) {
 
 	waitUntil(t, 5*time.Second, func() bool {
 		return mustGetFirstNotif(t, client, req.ID).State == domain.NotificationStateQueued
-	}, "oversized-review work_blocked notification queued with safe metadata")
+	}, "oversized-review work_blocked notification queued with opaque signal")
 
+	notifBlk := mustGetFirstNotif(t, client, req.ID)
 	calls := sender.sessionCalls(sessID)
 	if len(calls) != 1 {
-		t.Fatalf("expected 1 send for fallback work_blocked, got %d", len(calls))
+		t.Fatalf("expected 1 send for work_blocked, got %d", len(calls))
 	}
-	for _, want := range []string{
-		"block_source: review",
-		"review_id: " + rvID,
-		"review_state: degraded",
-		"artelctl requests review --request " + req.ID + " --review " + rvID,
-	} {
-		if !strings.Contains(calls[0].Message, want) {
-			t.Fatalf("fallback work_blocked message missing %q:\n%s", want, calls[0].Message)
+	wantBlkSig := "artel:work_blocked:" + notifBlk.ID
+	if calls[0].Message != wantBlkSig {
+		t.Fatalf("expected opaque work_blocked signal %q, got %q", wantBlkSig, calls[0].Message)
+	}
+	for _, secret := range []string{rvID, req.ID, "degraded", "Oversized"} {
+		if strings.Contains(calls[0].Message, secret) {
+			t.Fatalf("opaque work_blocked signal leaked %q: %q", secret, calls[0].Message)
 		}
 	}
 
@@ -1833,6 +1849,7 @@ func TestDecodeSessionBlockedConflictAndRecoveryGuide(t *testing.T) {
 
 	n := domain.RequestNotification{
 		ID:        uuid.NewV4().String(),
+		Client:    domain.NotificationClientAgterm,
 		SessionID: uuid.NewV4().String(),
 		State:     domain.NotificationStatePending,
 	}
@@ -1841,9 +1858,9 @@ func TestDecodeSessionBlockedConflictAndRecoveryGuide(t *testing.T) {
 		t.Fatalf("unexpected session-blocked recovery guide: %+v", guide)
 	}
 	if !strings.Contains(guide.Warning, "Do not assume it is abandoned") ||
-		!strings.Contains(guide.Warning, "codex queue child have exited") ||
+		!strings.Contains(guide.Warning, "agtermctl notify child have exited") ||
 		len(guide.Steps) != 3 ||
-		!strings.Contains(guide.Steps[2], "codex queue child for "+blockingID+" have exited") {
+		!strings.Contains(guide.Steps[2], "agtermctl notify child for "+blockingID+" have exited") {
 		t.Fatalf("session-blocked recovery guide missing safety requirements: %+v", guide)
 	}
 }
@@ -1882,7 +1899,7 @@ func TestReceiverFilteredSessionBlockedByDeliveringAndBlockerChange(t *testing.T
 	sessShared := uuid.NewV4().String()
 	for _, reqID := range []string{reqA.ID, reqB.ID} {
 		if _, err := client.PutBinding(t.Context(), reqID, uuid.NewV4().String(), store.PutNotificationBindingInput{
-			Client: domain.NotificationClientCodex, SessionID: sessShared,
+			Client: domain.NotificationClientAgterm, SessionID: sessShared,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2052,7 +2069,7 @@ func TestReceiverDaemonRestartReservationBlocksFilteredRequestUntilResolve(t *te
 	sessOther := uuid.NewV4().String()
 	for _, pair := range []struct{ req, sess string }{{reqA.ID, sessShared}, {reqB.ID, sessShared}, {reqC.ID, sessOther}} {
 		if _, err := client.PutBinding(t.Context(), pair.req, uuid.NewV4().String(), store.PutNotificationBindingInput{
-			Client: domain.NotificationClientCodex, SessionID: pair.sess,
+			Client: domain.NotificationClientAgterm, SessionID: pair.sess,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2168,5 +2185,103 @@ func assertDaemonRestartBlockedB(t *testing.T, client *Client, evMu *sync.Mutex,
 	}
 	if senderB.count() != 0 {
 		t.Fatalf("expected 0 sends on B while daemon_restart reservation active, got %d", senderB.count())
+	}
+}
+
+func TestReceiverSkipsLegacyUnsupportedClientWithoutSending(t *testing.T) {
+	h := newTestNotifHarness(t)
+	projID := createTestProject(t, h.store)
+	req := createStartedTestRequest(t, h.store, projID, "Legacy client skip")
+	dec := askTestDecision(t, h.store, req.ID, "Legacy decision?")
+	client := h.client()
+
+	// Seed a migrated legacy 'codex' active binding + pending notification in v16 SQLite.
+	db, err := sql.Open("sqlite", h.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	legacyBindID := uuid.NewV4().String()
+	legacyNotifID := uuid.NewV4().String()
+	legacySessID := uuid.NewV4().String()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := db.ExecContext(t.Context(),
+		`INSERT INTO request_notification_bindings(id,request_id,project_id,client,session_id,delivery_mode,status,version,created_at,updated_at,revoked_at)
+ VALUES(?,?,?,'codex',?,'notify_only','active',1,?,?,NULL)`,
+		legacyBindID, req.ID, projID, legacySessID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(),
+		`INSERT INTO request_notifications(id,request_id,project_id,binding_id,binding_version,client,session_id,delivery_mode,kind,source_id,state,version,attempt_count,decision_id,created_at,updated_at)
+ VALUES(?,?,?,?,1,'codex',?,'notify_only','decision_requested',?,'pending',1,0,?,?,?)`,
+		legacyNotifID, req.ID, projID, legacyBindID, legacySessID, "decision:"+dec.ID, dec.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	var evMu sync.Mutex
+	var unsupported []ReceiverEvent
+	sender := &fakeSender{}
+	rec, err := NewReceiver(client, h.eventClient(), sender, ReceiverOptions{
+		RequestID:     req.ID,
+		RetryInterval: 40 * time.Millisecond,
+		OnEvent: func(ev ReceiverEvent) error {
+			if ev.Type == "unsupported_client" {
+				evMu.Lock()
+				unsupported = append(unsupported, ev)
+				evMu.Unlock()
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- rec.Run(ctx) }()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		evMu.Lock()
+		defer evMu.Unlock()
+		return len(unsupported) == 1
+	}, "unsupported_client event emitted for legacy codex row")
+	time.Sleep(150 * time.Millisecond)
+
+	evMu.Lock()
+	gotUnsupported := append([]ReceiverEvent(nil), unsupported...)
+	evMu.Unlock()
+	if len(gotUnsupported) != 1 || gotUnsupported[0].NotificationID != legacyNotifID || gotUnsupported[0].Client != "codex" || gotUnsupported[0].Recovery == nil {
+		t.Fatalf("unexpected unsupported_client events: %+v", gotUnsupported)
+	}
+	if sender.count() != 0 {
+		t.Fatalf("expected 0 sender calls for unsupported legacy client, got %d", sender.count())
+	}
+
+	// Rebind to agterm -> legacy pending is superseded and fresh agterm notification is delivered once.
+	agSess := uuid.NewV4().String()
+	verOne := int64(1)
+	if _, err := client.PutBinding(t.Context(), req.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client: domain.NotificationClientAgterm, SessionID: agSess, ExpectedVersion: &verOne,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, func() bool {
+		return len(sender.sessionCalls(agSess)) == 1
+	}, "replacement agterm notification delivered")
+
+	page, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: req.ID, ActiveOnly: true})
+	if err != nil || len(page.Notifications) != 1 {
+		t.Fatalf("unexpected active agterm notifications: %+v err=%v", page, err)
+	}
+	wantSig := "artel:decision_requested:" + page.Notifications[0].ID
+	if got := sender.sessionCalls(agSess)[0].Message; got != wantSig {
+		t.Fatalf("signal=%q want=%q", got, wantSig)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("receiver exit: %v", err)
 	}
 }

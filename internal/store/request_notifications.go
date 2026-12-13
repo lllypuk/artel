@@ -16,7 +16,7 @@ const (
 	notificationMethod = "ACP_NOTIFY"
 )
 
-// PutNotificationBindingInput binds or updates an explicit notify-only Codex target.
+// PutNotificationBindingInput binds or updates an explicit notify-only external client target.
 type PutNotificationBindingInput struct {
 	Client          string `json:"client"`
 	SessionID       string `json:"session_id"`
@@ -81,17 +81,122 @@ type notificationCandidate struct {
 	EventID     string
 }
 
+var requestNotificationSchemaQueries = []string{
+	"SELECT id,request_id,project_id,client,session_id,delivery_mode,status,version,created_at,updated_at,revoked_at FROM request_notification_bindings LIMIT 0",
+	"SELECT seq,id,request_id,project_id,binding_id,binding_version,client,session_id,delivery_mode,kind,source_id,state,version,attempt_count,active_attempt_id,decision_id,block_source,participant,review_id,review_state,revision,event_id,last_failure_reason,unknown_reason,confirmed_by,resolution,superseded_reason,replacement_notification_id,created_at,updated_at,last_attempt_at,queued_at,confirmed_at,superseded_at,dismissed_at,resolved_at FROM request_notifications LIMIT 0",
+	"SELECT id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at FROM request_notification_attempts LIMIT 0",
+}
+
 func migrateRequestNotifications(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 15 {
 		if _, err := tx.ExecContext(ctx, requestNotificationsSchema); err != nil {
 			return fmt.Errorf("upgrade request notifications schema: %w", err)
 		}
+	} else if version == 15 {
+		if err := requireSchemaQueries(ctx, tx, requestNotificationSchemaQueries, "invalid request notifications schema"); err != nil {
+			return err
+		}
+		if err := upgradeRequestNotificationsV15ToV16(ctx, tx); err != nil {
+			return fmt.Errorf("upgrade request notifications schema v16: %w", err)
+		}
 	}
-	return requireSchemaQueries(ctx, tx, []string{
-		"SELECT id,request_id,project_id,client,session_id,delivery_mode,status,version,created_at,updated_at,revoked_at FROM request_notification_bindings LIMIT 0",
-		"SELECT seq,id,request_id,project_id,binding_id,binding_version,client,session_id,delivery_mode,kind,source_id,state,version,attempt_count,active_attempt_id,decision_id,block_source,participant,review_id,review_state,revision,event_id,last_failure_reason,unknown_reason,confirmed_by,resolution,superseded_reason,replacement_notification_id,created_at,updated_at,last_attempt_at,queued_at,confirmed_at,superseded_at,dismissed_at,resolved_at FROM request_notifications LIMIT 0",
-		"SELECT id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at FROM request_notification_attempts LIMIT 0",
-	}, "invalid request notifications schema")
+	return requireSchemaQueries(ctx, tx, requestNotificationSchemaQueries, "invalid request notifications schema")
+}
+
+func upgradeRequestNotificationsV15ToV16(ctx context.Context, tx *sql.Tx) error {
+	var targetSeq int64
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(seq),0) FROM request_notifications").Scan(&targetSeq); err != nil {
+		return err
+	}
+	var seqTableExists int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").Scan(&seqTableExists); err != nil {
+		return err
+	}
+	if seqTableExists != 0 {
+		var seqVal int64
+		if err := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='request_notifications'),0)").Scan(&seqVal); err != nil {
+			return err
+		}
+		if seqVal > targetSeq {
+			targetSeq = seqVal
+		}
+	}
+	const rebuildPrep = `
+ALTER TABLE request_notification_attempts RENAME TO request_notification_attempts_v15;
+ALTER TABLE request_notifications RENAME TO request_notifications_v15;
+ALTER TABLE request_notification_bindings RENAME TO request_notification_bindings_v15;
+DROP INDEX IF EXISTS request_notification_bindings_one_active;
+DROP INDEX IF EXISTS request_notification_bindings_request_ver;
+DROP INDEX IF EXISTS request_notifications_dedupe_live;
+DROP INDEX IF EXISTS request_notifications_request_seq;
+DROP INDEX IF EXISTS request_notifications_project_seq;
+DROP INDEX IF EXISTS request_notifications_decision;
+DROP INDEX IF EXISTS request_notifications_binding_state;
+DROP INDEX IF EXISTS request_notifications_one_session_reservation;
+DROP INDEX IF EXISTS request_notification_attempts_one_delivering;
+DROP INDEX IF EXISTS request_notification_attempts_notification;
+`
+	if _, err := tx.ExecContext(ctx, rebuildPrep); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, requestNotificationsSchema); err != nil {
+		return err
+	}
+	const copyRows = `
+INSERT INTO request_notification_bindings(
+ id,request_id,project_id,client,session_id,delivery_mode,status,version,created_at,updated_at,revoked_at
+) SELECT id,request_id,project_id,client,session_id,delivery_mode,status,version,created_at,updated_at,revoked_at
+FROM request_notification_bindings_v15;
+
+INSERT INTO request_notifications(
+ seq,id,request_id,project_id,binding_id,binding_version,client,session_id,delivery_mode,
+ kind,source_id,state,version,attempt_count,active_attempt_id,
+ decision_id,block_source,participant,review_id,review_state,revision,event_id,
+ last_failure_reason,unknown_reason,confirmed_by,resolution,superseded_reason,replacement_notification_id,
+ created_at,updated_at,last_attempt_at,queued_at,confirmed_at,superseded_at,dismissed_at,resolved_at
+) SELECT seq,id,request_id,project_id,binding_id,binding_version,client,session_id,delivery_mode,
+ kind,source_id,state,version,attempt_count,active_attempt_id,
+ decision_id,block_source,participant,review_id,review_state,revision,event_id,
+ last_failure_reason,unknown_reason,confirmed_by,resolution,superseded_reason,replacement_notification_id,
+ created_at,updated_at,last_attempt_at,queued_at,confirmed_at,superseded_at,dismissed_at,resolved_at
+FROM request_notifications_v15;
+
+INSERT INTO request_notification_attempts(
+ id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at
+) SELECT id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at
+FROM request_notification_attempts_v15;
+`
+	if _, err := tx.ExecContext(ctx, copyRows); err != nil {
+		return err
+	}
+	if targetSeq > 0 {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sqlite_sequence WHERE name='request_notifications'"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO sqlite_sequence(name,seq) VALUES('request_notifications',?)", targetSeq); err != nil {
+			return err
+		}
+	}
+	const dropTemp = `
+DROP TABLE request_notification_attempts_v15;
+DROP TABLE request_notifications_v15;
+DROP TABLE request_notification_bindings_v15;
+`
+	if _, err := tx.ExecContext(ctx, dropTemp); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return err
+	}
+	hasViolation := rows.Next()
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasViolation {
+		return errors.New("foreign key check failed after v16 upgrade")
+	}
+	return nil
 }
 
 func notificationMutation(action, key string, scope any) Mutation {
@@ -294,7 +399,7 @@ func loadWorkRequestTx(ctx context.Context, tx *sql.Tx, requestID string) (domai
 	return req, err
 }
 
-func validatePutNotificationBinding(requestID, key string, in PutNotificationBindingInput) error {
+func validatePutNotificationBinding(requestID, key string, in *PutNotificationBindingInput) error {
 	if !observerUUID(key) {
 		return domain.Invalid("canonical idempotency UUID required")
 	}
@@ -304,9 +409,11 @@ func validatePutNotificationBinding(requestID, key string, in PutNotificationBin
 	if !domain.ValidNotificationClient(in.Client) {
 		return domain.Invalid("unsupported notification client")
 	}
-	if !observerUUID(in.SessionID) {
+	canonicalSessionID, ok := domain.NormalizeNotificationSessionID(in.SessionID)
+	if !ok {
 		return domain.Invalid("canonical session UUID required")
 	}
+	in.SessionID = canonicalSessionID
 	if in.ExpectedVersion != nil && *in.ExpectedVersion < 0 {
 		return domain.Invalid("non-negative expected_version required")
 	}
@@ -369,10 +476,10 @@ func replaceBindingTargetTx(ctx context.Context, tx *sql.Tx, req domain.Request,
 }
 
 // PutNotificationBinding creates or updates an explicit notify-only binding from
-// requestID to a Codex session UUID and atomically materializes currently open
-// items (or completion for an already-closed request) without duplicates.
+// requestID to an external client session UUID and atomically materializes currently
+// open items (or completion for an already-closed request) without duplicates.
 func (s *Store) PutNotificationBinding(ctx context.Context, requestID, key string, in PutNotificationBindingInput) (Result, error) {
-	if err := validatePutNotificationBinding(requestID, key, in); err != nil {
+	if err := validatePutNotificationBinding(requestID, key, &in); err != nil {
 		return Result{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -587,7 +694,7 @@ func materializeNotificationForActiveBindingTx(ctx context.Context, tx *sql.Tx, 
 		return err
 	}
 	b, found, err := loadActiveBindingTx(ctx, tx, requestID)
-	if err != nil || !found {
+	if err != nil || !found || !domain.ValidNotificationClient(b.Client) {
 		return err
 	}
 	return insertNotificationIfAbsentTx(ctx, tx, b, cand, now)
@@ -904,6 +1011,9 @@ func materializeLateBlocksTx(ctx context.Context, tx *sql.Tx, requestID string, 
 }
 
 func materializeLateBindingTx(ctx context.Context, tx *sql.Tx, req domain.Request, b domain.NotificationBinding, now string) error {
+	if !domain.ValidNotificationClient(b.Client) {
+		return nil
+	}
 	if req.State == "done" {
 		return materializeLateCompletedTx(ctx, tx, req, b, now)
 	}
@@ -1184,7 +1294,7 @@ func (s *Store) GetNotificationPage(ctx context.Context, notificationID string, 
 	}, nil
 }
 
-func validateClaimNotificationInput(notificationID, key string, in ClaimNotificationInput) error {
+func validateClaimNotificationInput(notificationID, key string, in *ClaimNotificationInput) error {
 	if !observerUUID(key) {
 		return domain.Invalid("canonical idempotency UUID required")
 	}
@@ -1194,9 +1304,14 @@ func validateClaimNotificationInput(notificationID, key string, in ClaimNotifica
 	if in.ExpectedVersion < 1 {
 		return domain.Invalid("positive expected_version required")
 	}
-	if !observerUUID(in.BindingID) || !observerUUID(in.SessionID) {
-		return domain.Invalid("canonical binding_id and session_id UUIDs required")
+	if !observerUUID(in.BindingID) {
+		return domain.Invalid("canonical binding_id UUID required")
 	}
+	canonicalSessionID, ok := domain.NormalizeNotificationSessionID(in.SessionID)
+	if !ok {
+		return domain.Invalid("canonical session_id UUID required")
+	}
+	in.SessionID = canonicalSessionID
 	if !domain.ValidReceiverID(in.ReceiverID) {
 		return domain.Invalid("invalid receiver_id")
 	}
@@ -1204,9 +1319,9 @@ func validateClaimNotificationInput(notificationID, key string, in ClaimNotifica
 }
 
 // ClaimNotification atomically claims a pending notification after verifying
-// expected_version, active binding/session identity, and live source freshness.
+// expected_version, active binding/session identity, supported client, and live source freshness.
 func (s *Store) ClaimNotification(ctx context.Context, notificationID, key string, in ClaimNotificationInput) (Result, error) {
-	if err := validateClaimNotificationInput(notificationID, key, in); err != nil {
+	if err := validateClaimNotificationInput(notificationID, key, &in); err != nil {
 		return Result{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1276,6 +1391,9 @@ func checkNotificationClaimPreconditionsTx(ctx context.Context, tx *sql.Tx, n do
 	}
 	if !found || b.Status != domain.NotificationBindingActive || b.SessionID != in.SessionID {
 		return domain.Conflict("notification binding is no longer active")
+	}
+	if !domain.ValidNotificationClient(n.Client) || !domain.ValidNotificationClient(b.Client) || b.Client != n.Client {
+		return domain.Conflict("unsupported notification client")
 	}
 	if n.State != domain.NotificationStatePending || n.SupersededAt != nil {
 		return domain.Conflict("notification is not pending")
@@ -1439,7 +1557,7 @@ func applyAttemptOutcomeTx(ctx context.Context, tx *sql.Tx, n *domain.RequestNot
 
 func handoffSupersededNotificationToActiveTx(ctx context.Context, tx *sql.Tx, n *domain.RequestNotification, now string) error {
 	activeB, hasActive, err := loadActiveBindingTx(ctx, tx, n.RequestID)
-	if err != nil || !hasActive {
+	if err != nil || !hasActive || !domain.ValidNotificationClient(activeB.Client) {
 		return err
 	}
 	repID, inserted, err := insertNotificationIfAbsentReturningIDTx(ctx, tx, activeB, candidateFromNotification(*n), now)
@@ -1457,7 +1575,8 @@ func transitionNotificationRetryableFailureTx(ctx context.Context, tx *sql.Tx, n
 	if err != nil {
 		return false, err
 	}
-	bindingActive := found && b.Status == domain.NotificationBindingActive && b.SessionID == n.SessionID
+	bindingActive := found && b.Status == domain.NotificationBindingActive && b.SessionID == n.SessionID &&
+		domain.ValidNotificationClient(n.Client) && domain.ValidNotificationClient(b.Client) && b.Client == n.Client
 	sourceActive, err := notificationSourceActiveTx(ctx, tx, *n)
 	if err != nil {
 		return false, err
@@ -1487,7 +1606,7 @@ func transitionNotificationRetryableFailureTx(ctx context.Context, tx *sql.Tx, n
 	} else {
 		n.SupersededReason = domain.NotificationSupersededBindingRevoked
 	}
-	return hasActive, nil
+	return hasActive && domain.ValidNotificationClient(activeB.Client), nil
 }
 
 // ConfirmNotification explicitly confirms a queued notification and records
@@ -1674,6 +1793,9 @@ func resolveUnknownPendingTx(ctx context.Context, tx *sql.Tx, n *domain.RequestN
 		return err
 	}
 	if found && origB.Status == domain.NotificationBindingActive && origB.SessionID == n.SessionID {
+		if !domain.ValidNotificationClient(n.Client) || !domain.ValidNotificationClient(origB.Client) || origB.Client != n.Client {
+			return domain.Conflict("unsupported notification client; rebind to a supported client first")
+		}
 		n.State = domain.NotificationStatePending
 		n.UnknownReason = ""
 		n.Resolution = domain.NotificationResolvePending
@@ -1699,6 +1821,9 @@ func resolveUnknownOnRevokedBindingTx(ctx context.Context, tx *sql.Tx, n *domain
 	}
 	if !hasActive {
 		return domain.Conflict("no active notification binding for request")
+	}
+	if !domain.ValidNotificationClient(activeB.Client) {
+		return domain.Conflict("active notification binding uses unsupported client")
 	}
 	var dupExists bool
 	if err := tx.QueryRowContext(ctx,

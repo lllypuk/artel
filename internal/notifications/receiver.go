@@ -26,6 +26,7 @@ const (
 // MaxConcurrent, default 4, workers across distinct sessions per process), and
 // callback reporting for a long-lived notification receiver.
 type ReceiverOptions struct {
+	Client        string
 	RequestID     string
 	ProjectID     string
 	CursorFile    string
@@ -51,6 +52,7 @@ type ReceiverEvent struct {
 	RequestID              string         `json:"request_id,omitempty"`
 	ProjectID              string         `json:"project_id,omitempty"`
 	BindingID              string         `json:"binding_id,omitempty"`
+	Client                 string         `json:"client,omitempty"`
 	SessionID              string         `json:"session_id,omitempty"`
 	Kind                   string         `json:"kind,omitempty"`
 	State                  string         `json:"state,omitempty"`
@@ -95,35 +97,46 @@ type Receiver struct {
 	client      *Client
 	eventClient *requestevents.Client
 	sender      Sender
+	clientName  string
 	opts        ReceiverOptions
 
-	emitMu            sync.Mutex
-	mu                sync.Mutex
-	inFlightNotif     map[string]struct{}
-	inFlightAttempt   map[string]struct{}
-	inFlightSession   map[string]struct{}
-	backoff           map[string]backoffState
-	pendingReports    map[string]pendingAttemptReport
-	surfacedRecovery  map[string]surfacedRecoveryEntry
-	sessionBlocks     map[string]sessionBlockState
-	boundInstanceID   string
-	backoffEpoch      uint64
-	recoveryEpoch     uint64
-	sessionBlockEpoch uint64
-	deferredCapacity  bool
-	deferredSessions  map[string]bool
-	activeSlots       int
+	emitMu              sync.Mutex
+	mu                  sync.Mutex
+	inFlightNotif       map[string]struct{}
+	inFlightAttempt     map[string]struct{}
+	inFlightSession     map[string]struct{}
+	backoff             map[string]backoffState
+	pendingReports      map[string]pendingAttemptReport
+	surfacedRecovery    map[string]surfacedRecoveryEntry
+	surfacedUnsupported map[string]uint64
+	sessionBlocks       map[string]sessionBlockState
+	boundInstanceID     string
+	backoffEpoch        uint64
+	recoveryEpoch       uint64
+	unsupportedEpoch    uint64
+	sessionBlockEpoch   uint64
+	deferredCapacity    bool
+	deferredSessions    map[string]bool
+	activeSlots         int
 
 	reconcileCh  chan struct{}
 	timerResetCh chan struct{}
 	wg           sync.WaitGroup
 }
 
-// NewReceiver constructs a Receiver after validating filter and callback options.
+// NewReceiver constructs a Receiver after validating client adapter, filter, and callback options.
 func NewReceiver(client *Client, eventClient *requestevents.Client, sender Sender, opts ReceiverOptions) (*Receiver, error) {
 	if client == nil || eventClient == nil || sender == nil {
 		return nil, validationError{"client, event client, and sender required"}
 	}
+	senderClient := sender.Client()
+	if !domain.ValidNotificationClient(senderClient) {
+		return nil, validationError{"unsupported notification sender client"}
+	}
+	if opts.Client != "" && opts.Client != senderClient {
+		return nil, validationError{"receiver client does not match sender adapter"}
+	}
+	opts.Client = senderClient
 	if opts.OnEvent == nil {
 		return nil, validationError{"OnEvent callback required"}
 	}
@@ -152,20 +165,22 @@ func NewReceiver(client *Client, eventClient *requestevents.Client, sender Sende
 		opts.MaxConcurrent = defaultMaxConcurrent
 	}
 	return &Receiver{
-		client:           client,
-		eventClient:      eventClient,
-		sender:           sender,
-		opts:             opts,
-		inFlightNotif:    make(map[string]struct{}),
-		inFlightAttempt:  make(map[string]struct{}),
-		inFlightSession:  make(map[string]struct{}),
-		backoff:          make(map[string]backoffState),
-		pendingReports:   make(map[string]pendingAttemptReport),
-		surfacedRecovery: make(map[string]surfacedRecoveryEntry),
-		sessionBlocks:    make(map[string]sessionBlockState),
-		deferredSessions: make(map[string]bool),
-		reconcileCh:      make(chan struct{}, 1),
-		timerResetCh:     make(chan struct{}, 1),
+		client:              client,
+		eventClient:         eventClient,
+		sender:              sender,
+		clientName:          senderClient,
+		opts:                opts,
+		inFlightNotif:       make(map[string]struct{}),
+		inFlightAttempt:     make(map[string]struct{}),
+		inFlightSession:     make(map[string]struct{}),
+		backoff:             make(map[string]backoffState),
+		pendingReports:      make(map[string]pendingAttemptReport),
+		surfacedRecovery:    make(map[string]surfacedRecoveryEntry),
+		surfacedUnsupported: make(map[string]uint64),
+		sessionBlocks:       make(map[string]sessionBlockState),
+		deferredSessions:    make(map[string]bool),
+		reconcileCh:         make(chan struct{}, 1),
+		timerResetCh:        make(chan struct{}, 1),
 	}, nil
 }
 
@@ -490,6 +505,7 @@ func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel cont
 	r.mu.Lock()
 	pruneEpoch := r.backoffEpoch
 	pruneBlockEpoch := r.sessionBlockEpoch
+	pruneUnsupportedEpoch := r.unsupportedEpoch
 	r.mu.Unlock()
 
 	items, instanceID, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
@@ -515,12 +531,21 @@ func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel cont
 	}
 
 	pendingIDs := make(map[string]struct{}, len(items))
+	unsupported := make([]domain.RequestNotification, 0)
+	unsupportedIDs := make(map[string]struct{})
 	for _, n := range items {
-		if n.Client == domain.NotificationClientCodex && n.DeliveryMode == domain.NotificationModeNotifyOnly {
+		if n.DeliveryMode != domain.NotificationModeNotifyOnly {
+			continue
+		}
+		if n.Client == r.clientName {
 			pendingIDs[n.ID] = struct{}{}
+		} else if !domain.ValidNotificationClient(n.Client) {
+			unsupported = append(unsupported, n)
+			unsupportedIDs[n.ID] = struct{}{}
 		}
 	}
 	r.pruneStaleBackoff(pendingIDs, pruneEpoch, pruneBlockEpoch)
+	r.surfaceUnsupportedClients(cancel, fatalMu, fatalErr, unsupported, unsupportedIDs, pruneUnsupportedEpoch)
 
 	now := time.Now()
 	for _, n := range items {
@@ -537,6 +562,44 @@ func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel cont
 		go r.runWorker(ctx, cancel, fatalMu, fatalErr, n)
 	}
 	return false, nil
+}
+
+func (r *Receiver) surfaceUnsupportedClients(cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, items []domain.RequestNotification, seen map[string]struct{}, pruneEpoch uint64) {
+	for _, n := range items {
+		r.mu.Lock()
+		_, alreadySurfaced := r.surfacedUnsupported[n.ID]
+		if !alreadySurfaced {
+			r.unsupportedEpoch++
+			r.surfacedUnsupported[n.ID] = r.unsupportedEpoch
+		}
+		r.mu.Unlock()
+		if alreadySurfaced {
+			continue
+		}
+		r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+			Type:           "unsupported_client",
+			NotificationID: n.ID,
+			RequestID:      n.RequestID,
+			ProjectID:      n.ProjectID,
+			BindingID:      n.BindingID,
+			Client:         n.Client,
+			SessionID:      n.SessionID,
+			Kind:           n.Kind,
+			State:          n.State,
+			Recovery:       BuildRecoveryGuide(n),
+			Message:        "notification targets an unsupported legacy client and was skipped; rebind with artelctl notifications bind --client agterm or unbind",
+		})
+	}
+	r.mu.Lock()
+	for id, epoch := range r.surfacedUnsupported {
+		if epoch > pruneEpoch {
+			continue
+		}
+		if _, ok := seen[id]; !ok {
+			delete(r.surfacedUnsupported, id)
+		}
+	}
+	r.mu.Unlock()
 }
 
 func (r *Receiver) tryReserveNotification(n domain.RequestNotification, now time.Time) bool {
@@ -641,7 +704,7 @@ func recordFatalErr(cancel context.CancelFunc, errMu *sync.Mutex, fatalErr *erro
 }
 
 func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, n domain.RequestNotification, attemptID *string) {
-	msg, ok, err := r.prepareNotificationMessage(ctx, n)
+	signal, ok, err := r.prepareNotificationSignal(ctx, n)
 	if err != nil {
 		if IsUnauthorized(err) || IsResetRequired(err) {
 			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
@@ -656,9 +719,10 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 					RequestID:      n.RequestID,
 					ProjectID:      n.ProjectID,
 					BindingID:      n.BindingID,
+					Client:         n.Client,
 					SessionID:      n.SessionID,
 					Kind:           n.Kind,
-					Message:        "unable to prepare notification payload; backed off without claiming or invoking codex",
+					Message:        "unable to prepare notification signal; backed off without claiming or invoking client adapter",
 				})
 			}
 		}
@@ -710,7 +774,7 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 		return
 	}
 
-	sendRes := r.sender.Send(ctx, claimed.Notification.SessionID, msg)
+	sendRes := r.sender.Send(ctx, claimed.Notification.SessionID, signal)
 	r.recordAttemptOutcome(ctx, cancel, fatalMu, fatalErr, claimed, sendRes)
 }
 
@@ -765,11 +829,12 @@ func (r *Receiver) handleClaimError(ctx context.Context, cancel context.CancelFu
 				RequestID:              n.RequestID,
 				ProjectID:              n.ProjectID,
 				BindingID:              n.BindingID,
+				Client:                 n.Client,
 				SessionID:              n.SessionID,
 				Kind:                   n.Kind,
 				State:                  n.State,
 				Recovery:               BuildSessionBlockedRecovery(n, blockingID),
-				Message:                fmt.Sprintf("target session reservation is held by notification %s; inspect with artelctl notifications show --notification %s (confirm original receiver and codex queue child exited before manual recovery)", blockingID, blockingID),
+				Message:                fmt.Sprintf("target session reservation is held by notification %s; inspect with artelctl notifications show --notification %s (confirm original receiver and notification client child exited before manual recovery)", blockingID, blockingID),
 			})
 		}
 		return
@@ -783,13 +848,17 @@ func (r *Receiver) handleClaimError(ctx context.Context, cancel context.CancelFu
 			Type:           "claim_error",
 			NotificationID: n.ID,
 			RequestID:      n.RequestID,
+			Client:         n.Client,
 			SessionID:      n.SessionID,
-			Message:        "claim outcome unknown or API unavailable; waiting for reconcile without invoking codex",
+			Message:        "claim outcome unknown or API unavailable; waiting for reconcile without invoking client adapter",
 		})
 	}
 }
 
-func (r *Receiver) prepareNotificationMessage(ctx context.Context, n domain.RequestNotification) (string, bool, error) {
+func (r *Receiver) prepareNotificationSignal(ctx context.Context, n domain.RequestNotification) (string, bool, error) {
+	if !domain.ValidNotificationClient(n.Client) || n.Client != r.clientName || n.DeliveryMode != domain.NotificationModeNotifyOnly {
+		return "", false, nil
+	}
 	b, err := r.client.GetBinding(ctx, n.RequestID)
 	if err != nil {
 		if IsNotFound(err) {
@@ -797,11 +866,10 @@ func (r *Receiver) prepareNotificationMessage(ctx context.Context, n domain.Requ
 		}
 		return "", false, err
 	}
-	if b.Status != domain.NotificationBindingActive || b.ID != n.BindingID || b.SessionID != n.SessionID {
+	if b.Status != domain.NotificationBindingActive || b.ID != n.BindingID || b.Client != r.clientName || b.SessionID != n.SessionID {
 		return "", false, nil
 	}
-	switch n.Kind {
-	case domain.NotificationKindDecisionRequested:
+	if n.Kind == domain.NotificationKindDecisionRequested {
 		dec, found, err := r.client.FindDecision(ctx, n.RequestID, n.DecisionID)
 		if err != nil {
 			return "", false, err
@@ -809,38 +877,9 @@ func (r *Receiver) prepareNotificationMessage(ctx context.Context, n domain.Requ
 		if !found || dec.Choice != "" {
 			return "", false, nil
 		}
-		msg, err := FormatDecisionNotification(n, dec)
-		return msg, err == nil, err
-	case domain.NotificationKindWorkBlocked:
-		var rvPtr *domain.RequestReview
-		if n.BlockSource == domain.RequestBlockSourceReview && n.ReviewID != "" {
-			rv, err := r.client.GetRequestReview(ctx, n.RequestID, n.ReviewID)
-			if err != nil {
-				if IsNotFound(err) {
-					return "", false, nil
-				}
-				if !errors.Is(err, ErrResponseTooLarge) {
-					return "", false, err
-				}
-			} else {
-				rvPtr = &rv
-			}
-		}
-		msg, err := FormatWorkBlockedNotification(n, rvPtr)
-		return msg, err == nil, err
-	case domain.NotificationKindRequestCompleted:
-		out, err := r.client.GetRequestOutcome(ctx, n.RequestID)
-		if err != nil {
-			if IsNotFound(err) {
-				return "", false, nil
-			}
-			return "", false, err
-		}
-		msg, err := FormatRequestCompletedNotification(n, &out)
-		return msg, err == nil, err
-	default:
-		return "", false, nil
 	}
+	sig, err := FormatNotificationSignal(n)
+	return sig, err == nil, err
 }
 
 func (r *Receiver) verifyPreExecFreshness(ctx context.Context, claimed domain.NotificationClaimResult) (fresh bool, stale bool, err error) {
@@ -852,6 +891,9 @@ func (r *Receiver) verifyPreExecFreshness(ctx context.Context, claimed domain.No
 		// Already fenced or reconciled externally; do not call sender or close.
 		return false, false, nil
 	}
+	if !domain.ValidNotificationClient(cur.Client) || cur.Client != r.clientName {
+		return false, true, errors.New("unsupported notification client")
+	}
 	if cur.SupersededAt != nil {
 		return false, true, errors.New("notification superseded before execution")
 	}
@@ -862,7 +904,7 @@ func (r *Receiver) verifyPreExecFreshness(ctx context.Context, claimed domain.No
 		}
 		return false, false, err
 	}
-	if b.Status != domain.NotificationBindingActive || b.ID != cur.BindingID || b.SessionID != cur.SessionID {
+	if b.Status != domain.NotificationBindingActive || b.ID != cur.BindingID || b.Client != cur.Client || b.SessionID != cur.SessionID {
 		return false, true, errors.New("binding changed before execution")
 	}
 	if cur.Kind == domain.NotificationKindDecisionRequested {
@@ -900,10 +942,11 @@ func (r *Receiver) closeStaleClaimedAttempt(ctx context.Context, cancel context.
 		RequestID:      recorded.Notification.RequestID,
 		ProjectID:      recorded.Notification.ProjectID,
 		BindingID:      recorded.Notification.BindingID,
+		Client:         recorded.Notification.Client,
 		SessionID:      recorded.Notification.SessionID,
 		Kind:           recorded.Notification.Kind,
 		State:          recorded.Notification.State,
-		Message:        "skipped codex invocation because notification source or binding changed before launch",
+		Message:        "skipped client notification because notification source or binding changed before launch",
 	})
 }
 
@@ -941,13 +984,14 @@ func (r *Receiver) recordAttemptOutcome(ctx context.Context, cancel context.Canc
 			RequestID:      claimed.Notification.RequestID,
 			ProjectID:      claimed.Notification.ProjectID,
 			BindingID:      claimed.Notification.BindingID,
+			Client:         claimed.Notification.Client,
 			SessionID:      claimed.Notification.SessionID,
 			Kind:           claimed.Notification.Kind,
 			State:          claimed.Notification.State,
 			FailureReason:  sendRes.FailureReason,
 			UnknownReason:  sendRes.UnknownReason,
 			Recovery:       BuildRecoveryGuide(claimed.Notification),
-			Message:        "codex finished but recording attempt outcome failed transiently; retrying only attempt report with same idempotency key",
+			Message:        "client notification finished but recording attempt outcome failed transiently; retrying only attempt report with same idempotency key",
 		})
 		return
 	}
@@ -978,10 +1022,11 @@ func (r *Receiver) handleRecordedOutcome(cancel context.CancelFunc, fatalMu *syn
 			RequestID:      n.RequestID,
 			ProjectID:      n.ProjectID,
 			BindingID:      n.BindingID,
+			Client:         n.Client,
 			SessionID:      n.SessionID,
 			Kind:           n.Kind,
 			State:          n.State,
-			Message:        "queued notification in codex session (queued does not confirm owner display)",
+			Message:        "notification accepted by client (queued does not confirm owner seen/display)",
 		})
 	case domain.NotificationAttemptRetryableFailure:
 		if n.State == domain.NotificationStatePending {
@@ -997,11 +1042,12 @@ func (r *Receiver) handleRecordedOutcome(cancel context.CancelFunc, fatalMu *syn
 			RequestID:      n.RequestID,
 			ProjectID:      n.ProjectID,
 			BindingID:      n.BindingID,
+			Client:         n.Client,
 			SessionID:      n.SessionID,
 			Kind:           n.Kind,
 			State:          n.State,
 			FailureReason:  sendRes.FailureReason,
-			Message:        "delivery failed before queue; scheduled retry with backoff",
+			Message:        "delivery failed before client acceptance; scheduled retry with backoff",
 		})
 	case domain.NotificationAttemptUnknown:
 		r.clearBackoff(n.ID)
@@ -1020,12 +1066,13 @@ func (r *Receiver) handleRecordedOutcome(cancel context.CancelFunc, fatalMu *syn
 			RequestID:      n.RequestID,
 			ProjectID:      n.ProjectID,
 			BindingID:      n.BindingID,
+			Client:         n.Client,
 			SessionID:      n.SessionID,
 			Kind:           n.Kind,
 			State:          n.State,
 			UnknownReason:  n.UnknownReason,
 			Recovery:       BuildRecoveryGuide(n),
-			Message:        "delivery outcome unknown; automatic retry halted — confirm original receiver and codex queue child have exited and inspect Codex session before manual recovery",
+			Message:        "delivery outcome unknown; automatic retry halted — confirm original receiver and notification client child have exited before manual recovery",
 		})
 	}
 }
@@ -1102,9 +1149,9 @@ func (r *Receiver) surfaceRecoveryNotifications(ctx context.Context, cancel cont
 		if !r.shouldSurfaceRecovery(n, pruneEpoch) {
 			continue
 		}
-		msg := "notification is in unknown state (original receiver or codex queue child may still be running after restart or interruption); confirm the original process exited and then inspect Codex session before manual recovery"
+		msg := "notification is in unknown state (original receiver or notification client child may still be running after restart or interruption); confirm the original process exited before manual recovery"
 		if n.State == domain.NotificationStateDelivering {
-			msg = "notification has an active delivering attempt owned by another process or previous run; confirm the original receiver and codex queue child have stopped before fencing to unknown"
+			msg = "notification has an active delivering attempt owned by another process or previous run; confirm the original receiver and notification client child have stopped before fencing to unknown"
 		}
 		r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
 			Type:           "recovery_required",
@@ -1114,6 +1161,7 @@ func (r *Receiver) surfaceRecoveryNotifications(ctx context.Context, cancel cont
 			RequestID:      n.RequestID,
 			ProjectID:      n.ProjectID,
 			BindingID:      n.BindingID,
+			Client:         n.Client,
 			SessionID:      n.SessionID,
 			Kind:           n.Kind,
 			State:          n.State,

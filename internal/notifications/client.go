@@ -1,6 +1,7 @@
-// Package notifications implements the owner-only Codex notify-only client,
-// safe notification formatter, recovery guidance, and long-lived SSE + reconcile
-// receiver for Artel autonomous request notifications.
+// Package notifications implements the owner-only external notify-only client
+// adapters (starting with agterm), opaque notification signaling, owner detail
+// inspection, recovery guidance, and long-lived SSE + reconcile receiver for
+// Artel autonomous request notifications.
 package notifications
 
 import (
@@ -230,15 +231,17 @@ func decodeStrictJSON(data []byte, out any) error {
 	return nil
 }
 
-// PutBinding creates or updates an explicit Codex notify-only binding on a request.
+// PutBinding creates or updates an explicit notify-only binding on a request.
 func (c *Client) PutBinding(ctx context.Context, requestID, key string, in store.PutNotificationBindingInput) (domain.NotificationBinding, error) {
 	var out domain.NotificationBinding
 	if !isCanonicalUUID(requestID) || !isCanonicalUUID(key) {
 		return out, validationError{"canonical request and idempotency UUIDs required"}
 	}
-	if !domain.ValidNotificationClient(in.Client) || !isCanonicalUUID(in.SessionID) {
-		return out, validationError{"codex client and canonical session UUID required"}
+	canonicalSessionID, ok := domain.NormalizeNotificationSessionID(in.SessionID)
+	if !domain.ValidNotificationClient(in.Client) || !ok {
+		return out, validationError{"supported notification client and canonical session UUID required"}
 	}
+	in.SessionID = canonicalSessionID
 	if in.ExpectedVersion != nil && *in.ExpectedVersion < 0 {
 		return out, validationError{"non-negative expected_version required"}
 	}
@@ -414,9 +417,11 @@ func (c *Client) ClaimNotification(ctx context.Context, notificationID, key stri
 	if !isCanonicalUUID(notificationID) || !isCanonicalUUID(key) {
 		return res, validationError{"canonical notification and idempotency UUIDs required"}
 	}
-	if in.ExpectedVersion < 1 || !isCanonicalUUID(in.BindingID) || !isCanonicalUUID(in.SessionID) || !domain.ValidReceiverID(in.ReceiverID) {
+	canonicalSessionID, ok := domain.NormalizeNotificationSessionID(in.SessionID)
+	if in.ExpectedVersion < 1 || !isCanonicalUUID(in.BindingID) || !ok || !domain.ValidReceiverID(in.ReceiverID) {
 		return res, validationError{"invalid claim parameters"}
 	}
+	in.SessionID = canonicalSessionID
 	err := c.doJSON(ctx, http.MethodPost, "/acp/v1/notifications/"+notificationID+"/claim", key, in, &res)
 	return res, err
 }
@@ -494,6 +499,16 @@ func (c *Client) FindDecision(ctx context.Context, requestID, decisionID string)
 		}
 		after = page.NextAfter
 	}
+}
+
+// GetRequest reads the autonomous work request record and outcome/workspace metadata.
+func (c *Client) GetRequest(ctx context.Context, requestID string) (domain.Request, error) {
+	var out domain.Request
+	if !isCanonicalUUID(requestID) {
+		return out, validationError{"canonical request UUID required"}
+	}
+	err := c.doJSON(ctx, http.MethodGet, "/acp/v1/requests/"+requestID, "", nil, &out)
+	return out, err
 }
 
 // GetRequestOutcome reads the saved result and workspace metadata for requestID.

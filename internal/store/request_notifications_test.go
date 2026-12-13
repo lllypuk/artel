@@ -33,7 +33,7 @@ func buildV14Database(t *testing.T, path string) Snapshot {
 func mustPutBinding(t *testing.T, s *Store, reqID, sessionID string, expectedVer *int64) domain.NotificationBinding {
 	t.Helper()
 	res, err := s.PutNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), PutNotificationBindingInput{
-		Client:          domain.NotificationClientCodex,
+		Client:          domain.NotificationClientAgterm,
 		SessionID:       sessionID,
 		ExpectedVersion: expectedVer,
 	})
@@ -265,7 +265,7 @@ func TestNotificationBindingLateMaterializationAndRebind(t *testing.T) {
 
 	// Changing target requires expected_version; queuedA on sessA is never redirected OR duplicated on sessB.
 	_, err := b.s.PutNotificationBinding(t.Context(), req1, uuid.NewV4().String(), PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: sessB,
+		Client: domain.NotificationClientAgterm, SessionID: sessB,
 	})
 	assertDomainErrorCode(t, err, "conflict")
 	v1 := int64(1)
@@ -766,15 +766,15 @@ func assertObsolescenceAndIdempotency(t *testing.T, b *reviewStoreBoard, reqID s
 	idemKey := uuid.NewV4().String()
 	sessReplay := uuid.NewV4().String()
 	reqIdem := b.startWithReadyWorkspace()
-	r1, err := b.s.PutNotificationBinding(t.Context(), reqIdem, idemKey, PutNotificationBindingInput{Client: domain.NotificationClientCodex, SessionID: sessReplay})
+	r1, err := b.s.PutNotificationBinding(t.Context(), reqIdem, idemKey, PutNotificationBindingInput{Client: domain.NotificationClientAgterm, SessionID: sessReplay})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r2, err := b.s.PutNotificationBinding(t.Context(), reqIdem, idemKey, PutNotificationBindingInput{Client: domain.NotificationClientCodex, SessionID: sessReplay})
+	r2, err := b.s.PutNotificationBinding(t.Context(), reqIdem, idemKey, PutNotificationBindingInput{Client: domain.NotificationClientAgterm, SessionID: sessReplay})
 	if err != nil || string(r1.Body) != string(r2.Body) {
 		t.Fatalf("idempotency replay mismatch: %s vs %s err=%v", r1.Body, r2.Body, err)
 	}
-	_, err = b.s.PutNotificationBinding(t.Context(), reqIdem, idemKey, PutNotificationBindingInput{Client: domain.NotificationClientCodex, SessionID: uuid.NewV4().String()})
+	_, err = b.s.PutNotificationBinding(t.Context(), reqIdem, idemKey, PutNotificationBindingInput{Client: domain.NotificationClientAgterm, SessionID: uuid.NewV4().String()})
 	assertDomainErrorCode(t, err, "conflict")
 
 	// ACP block cleared while delivering -> no retry on retryable_failure.
@@ -1168,7 +1168,7 @@ func TestDeleteNotificationBindingArchivedProject(t *testing.T) {
 	archiveProject(t, b.s, b.projectID, true)
 
 	_, err := b.s.PutNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: uuid.NewV4().String(), ExpectedVersion: &bind.Version,
+		Client: domain.NotificationClientAgterm, SessionID: uuid.NewV4().String(), ExpectedVersion: &bind.Version,
 	})
 	assertDomainErrorCode(t, err, "conflict")
 
@@ -1210,7 +1210,7 @@ func assertArchivedUnbindSupersedesPendingAndBlocksClaim(t *testing.T, s *Store,
 	})
 	assertDomainErrorCode(t, err, "conflict")
 	_, err = s.PutNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), PutNotificationBindingInput{
-		Client: domain.NotificationClientCodex, SessionID: uuid.NewV4().String(),
+		Client: domain.NotificationClientAgterm, SessionID: uuid.NewV4().String(),
 	})
 	assertDomainErrorCode(t, err, "conflict")
 }
@@ -1479,4 +1479,308 @@ func assertRestartReservationAcrossRebindAndPriorResolution(t *testing.T, b *rev
 	mustResolveNotif(t, b.s, nRepeat.ID, domain.NotificationResolveDismissed, detRepeat.Notification.Version)
 	cPeerFree := mustClaimNotif(t, b.s, nPeerCur, "rx-peer-free")
 	mustRecordAttempt(t, b.s, nPeerCur.ID, cPeerFree.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued})
+}
+
+const legacyV15NotificationsDDL = `
+CREATE TABLE request_notification_bindings (
+ id TEXT PRIMARY KEY,
+ request_id TEXT NOT NULL REFERENCES work_requests(id),
+ project_id TEXT NOT NULL REFERENCES projects(id),
+ client TEXT NOT NULL CHECK(client IN ('codex')),
+ session_id TEXT NOT NULL,
+ delivery_mode TEXT NOT NULL CHECK(delivery_mode IN ('notify_only')),
+ status TEXT NOT NULL CHECK(status IN ('active','revoked')),
+ version INTEGER NOT NULL CHECK(version >= 1),
+ created_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL,
+ revoked_at TEXT,
+ UNIQUE(request_id, version)
+);
+CREATE UNIQUE INDEX request_notification_bindings_one_active ON request_notification_bindings(request_id) WHERE status='active';
+CREATE INDEX request_notification_bindings_request_ver ON request_notification_bindings(request_id, version DESC);
+CREATE TABLE request_notifications (
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ id TEXT NOT NULL UNIQUE,
+ request_id TEXT NOT NULL REFERENCES work_requests(id),
+ project_id TEXT NOT NULL REFERENCES projects(id),
+ binding_id TEXT NOT NULL REFERENCES request_notification_bindings(id),
+ binding_version INTEGER NOT NULL CHECK(binding_version >= 1),
+ client TEXT NOT NULL CHECK(client IN ('codex')),
+ session_id TEXT NOT NULL,
+ delivery_mode TEXT NOT NULL CHECK(delivery_mode IN ('notify_only')),
+ kind TEXT NOT NULL CHECK(kind IN ('decision_requested','work_blocked','request_completed')),
+ source_id TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('pending','delivering','unknown','queued','confirmed','superseded','dismissed')),
+ version INTEGER NOT NULL CHECK(version >= 1),
+ attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+ active_attempt_id TEXT NOT NULL DEFAULT '',
+ decision_id TEXT NOT NULL DEFAULT '',
+ block_source TEXT NOT NULL DEFAULT '',
+ participant TEXT NOT NULL DEFAULT '',
+ review_id TEXT NOT NULL DEFAULT '',
+ review_state TEXT NOT NULL DEFAULT '',
+ revision TEXT NOT NULL DEFAULT '',
+ event_id TEXT NOT NULL DEFAULT '',
+ last_failure_reason TEXT NOT NULL DEFAULT '',
+ unknown_reason TEXT NOT NULL DEFAULT '',
+ confirmed_by TEXT NOT NULL DEFAULT '',
+ resolution TEXT NOT NULL DEFAULT '',
+ superseded_reason TEXT NOT NULL DEFAULT '',
+ replacement_notification_id TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL,
+ last_attempt_at TEXT,
+ queued_at TEXT,
+ confirmed_at TEXT,
+ superseded_at TEXT,
+ dismissed_at TEXT,
+ resolved_at TEXT
+);
+CREATE UNIQUE INDEX request_notifications_dedupe_live ON request_notifications(request_id, kind, source_id) WHERE state IN ('pending','delivering','unknown','queued','confirmed','dismissed');
+CREATE INDEX request_notifications_request_seq ON request_notifications(request_id, seq);
+CREATE INDEX request_notifications_project_seq ON request_notifications(project_id, seq);
+CREATE INDEX request_notifications_decision ON request_notifications(decision_id) WHERE decision_id != '';
+CREATE INDEX request_notifications_binding_state ON request_notifications(binding_id, state);
+CREATE UNIQUE INDEX request_notifications_one_session_reservation ON request_notifications(client, session_id) WHERE state='delivering' OR (state='unknown' AND unknown_reason='daemon_restart');
+CREATE TABLE request_notification_attempts (
+ id TEXT PRIMARY KEY,
+ notification_id TEXT NOT NULL REFERENCES request_notifications(id),
+ binding_id TEXT NOT NULL REFERENCES request_notification_bindings(id),
+ session_id TEXT NOT NULL,
+ attempt_number INTEGER NOT NULL CHECK(attempt_number >= 1),
+ receiver_id TEXT NOT NULL DEFAULT '',
+ state TEXT NOT NULL CHECK(state IN ('delivering','retryable_failure','unknown','queued','confirmed')),
+ failure_reason TEXT NOT NULL DEFAULT '',
+ unknown_reason TEXT NOT NULL DEFAULT '',
+ started_at TEXT NOT NULL,
+ finished_at TEXT,
+ resolution TEXT NOT NULL DEFAULT '',
+ resolved_at TEXT,
+ UNIQUE(notification_id, attempt_number)
+);
+CREATE UNIQUE INDEX request_notification_attempts_one_delivering ON request_notification_attempts(notification_id) WHERE state='delivering';
+CREATE INDEX request_notification_attempts_notification ON request_notification_attempts(notification_id, attempt_number);
+PRAGMA user_version=15;
+`
+
+type v15LegacyFixture struct {
+	projectID  string
+	reqPending string
+	reqUnknown string
+	decPending string
+	decUnknown string
+	bindPend   string
+	bindUnk    string
+	notifPend  string
+	notifUnk   string
+	sessLegacy string
+}
+
+func buildV15LegacyCodexDatabase(t *testing.T, path string) v15LegacyFixture {
+	t.Helper()
+	before := buildV14Database(t, path)
+	fx := v15LegacyFixture{
+		projectID:  before.Projects[0].ID,
+		reqPending: uuid.NewV4().String(),
+		reqUnknown: uuid.NewV4().String(),
+		decPending: uuid.NewV4().String(),
+		decUnknown: uuid.NewV4().String(),
+		bindPend:   uuid.NewV4().String(),
+		bindUnk:    uuid.NewV4().String(),
+		notifPend:  uuid.NewV4().String(),
+		notifUnk:   uuid.NewV4().String(),
+		sessLegacy: uuid.NewV4().String(),
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(t.Context(), legacyV15NotificationsDDL); err != nil {
+		t.Fatal(err)
+	}
+	now := "2026-12-13T10:00:00Z"
+	for _, item := range []struct{ reqID, decID, bindID, notifID, state, unkReason string }{
+		{fx.reqPending, fx.decPending, fx.bindPend, fx.notifPend, "pending", ""},
+		{fx.reqUnknown, fx.decUnknown, fx.bindUnk, fx.notifUnk, "unknown", "timeout"},
+	} {
+		reqRec, _ := json.Marshal(domain.Request{
+			ID: item.reqID, ProjectID: fx.projectID, Goal: "Legacy v15", State: "in_progress",
+			Coordinator: "coordinator", CreatedAt: now,
+		})
+		decRec, _ := json.Marshal(domain.RequestDecision{
+			ID: item.decID, RequestID: item.reqID, Author: domain.Coordinator, Scope: "s",
+			Question: "Legacy q?", Options: []string{"yes", "no"}, Recommendation: "yes", CreatedAt: now,
+		})
+		if _, err := db.ExecContext(t.Context(),
+			`INSERT INTO work_requests(id,project_id,record,started_at) VALUES(?,?,?,?)`,
+			item.reqID, fx.projectID, string(reqRec), now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(t.Context(),
+			`INSERT INTO request_decisions(id,request_id,record) VALUES(?,?,?)`,
+			item.decID, item.reqID, string(decRec)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(t.Context(),
+			`INSERT INTO request_notification_bindings(id,request_id,project_id,client,session_id,delivery_mode,status,version,created_at,updated_at,revoked_at)
+ VALUES(?,?,?,'codex',?,'notify_only','active',1,?,?,NULL)`,
+			item.bindID, item.reqID, fx.projectID, fx.sessLegacy, now, now); err != nil {
+			t.Fatal(err)
+		}
+		attemptCount := 0
+		if item.state == "unknown" {
+			attemptCount = 1
+		}
+		if _, err := db.ExecContext(t.Context(),
+			`INSERT INTO request_notifications(id,request_id,project_id,binding_id,binding_version,client,session_id,delivery_mode,kind,source_id,state,version,attempt_count,decision_id,unknown_reason,created_at,updated_at)
+ VALUES(?,?,?, ?,1,'codex',?,'notify_only','decision_requested',?,?,?,?,?,?,?,?)`,
+			item.notifID, item.reqID, fx.projectID, item.bindID, fx.sessLegacy,
+			"decision:"+item.decID, item.state, 1, attemptCount, item.decID, item.unkReason, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if item.state == "unknown" {
+			if _, err := db.ExecContext(t.Context(),
+				`INSERT INTO request_notification_attempts(id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,unknown_reason,started_at,finished_at)
+ VALUES(?,?,?,?,1,'rx-v15','unknown','timeout',?,?)`,
+				uuid.NewV4().String(), item.notifID, item.bindID, fx.sessLegacy, now, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return fx
+}
+
+func TestRequestNotificationsV15LegacyCodexMigrationAndRejection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v15.sqlite")
+	fx := buildV15LegacyCodexDatabase(t, path)
+
+	// Failed v16 migration rolls back atomically with foreign keys restored and no temp tables.
+	orig := requestNotificationsSchema
+	requestNotificationsSchema = orig + "\nTHIS IS AN INJECTED V16 MIGRATION ERROR;"
+	bad, err := Open(t.Context(), path)
+	requestNotificationsSchema = orig
+	if err == nil {
+		_ = bad.Close()
+		t.Fatal("broken v16 migration succeeded")
+	}
+
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("Open v15 upgrade failed: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	var version, fk int
+	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("version=%d want %d err=%v", version, schemaVersion, err)
+	}
+	if err := s.db.QueryRowContext(t.Context(), "PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
+		t.Fatalf("foreign_keys=%d want 1 err=%v", fk, err)
+	}
+
+	// Historical codex rows remain inspectable but PutNotificationBinding/ClaimNotification/new materialization reject codex.
+	_, err = s.PutNotificationBinding(t.Context(), fx.reqPending, uuid.NewV4().String(), PutNotificationBindingInput{
+		Client: "codex", SessionID: uuid.NewV4().String(), ExpectedVersion: new(int64),
+	})
+	assertDomainErrorCode(t, err, "invalid_request")
+
+	// Asking a new decision on legacy codex binding must NOT materialize a new notification row.
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{
+		Action: "ask", Actor: domain.Coordinator, RequestID: fx.reqPending,
+	}, uuid.NewV4().String(), RequestInput{
+		Question: "Extra question", Scope: "API", Options: []string{"a", "b"}, Recommendation: "a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pagePend := mustListNotifs(t, s, NotificationQuery{RequestID: fx.reqPending})
+	if len(pagePend.Notifications) != 1 || pagePend.Notifications[0].ID != fx.notifPend {
+		t.Fatalf("legacy codex binding materialized new notification: %+v", pagePend.Notifications)
+	}
+
+	// Claim on legacy codex pending notification is refused before attempt/reservation.
+	_, err = s.ClaimNotification(t.Context(), fx.notifPend, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: 1, BindingID: fx.bindPend, SessionID: fx.sessLegacy,
+	})
+	assertDomainErrorCode(t, err, "conflict")
+
+	// Unknown on active legacy codex binding cannot return to pending while client is codex.
+	_, err = s.ResolveNotification(t.Context(), fx.notifUnk, uuid.NewV4().String(), ResolveNotificationInput{
+		Action: domain.NotificationResolvePending, ExpectedVersion: 1,
+	})
+	assertDomainErrorCode(t, err, "conflict")
+
+	// Rebinding both requests to agterm (with uppercase UUID) canonicalizes lowercase, supersedes legacy pending, and unlocks replacement/materialization.
+	assertV15LegacyCodexRebindToAgterm(t, s, fx)
+}
+
+func assertV15LegacyCodexRebindToAgterm(t *testing.T, s *Store, fx v15LegacyFixture) {
+	t.Helper()
+	upperSess := strings.ToUpper(fx.sessLegacy)
+	verOne := int64(1)
+	bAgPend := mustPutBinding(t, s, fx.reqPending, upperSess, &verOne)
+	if bAgPend.SessionID != fx.sessLegacy || bAgPend.Client != domain.NotificationClientAgterm {
+		t.Fatalf("expected normalized agterm binding, got %+v", bAgPend)
+	}
+	agPendList := mustListNotifs(t, s, NotificationQuery{RequestID: fx.reqPending, State: domain.NotificationStatePending, ActiveOnly: true})
+	if len(agPendList.Notifications) != 2 {
+		t.Fatalf("expected 2 agterm pending notifications after rebind, got %+v", agPendList.Notifications)
+	}
+	for _, n := range agPendList.Notifications {
+		if n.Seq <= 2 || n.Client != domain.NotificationClientAgterm || n.SessionID != fx.sessLegacy {
+			t.Fatalf("unexpected sequence/client after v16 migration: %+v", n)
+		}
+	}
+
+	mustPutBinding(t, s, fx.reqUnknown, upperSess, &verOne)
+	rep := mustResolveNotif(t, s, fx.notifUnk, domain.NotificationResolvePending, 1)
+	if rep.State != domain.NotificationStateSuperseded || rep.ReplacementNotificationID == "" {
+		t.Fatalf("expected legacy unknown resolve replacement on agterm binding, got %+v", rep)
+	}
+	repDet, err := s.GetNotification(t.Context(), rep.ReplacementNotificationID)
+	if err != nil || repDet.Notification.Client != domain.NotificationClientAgterm || repDet.Notification.SessionID != fx.sessLegacy {
+		t.Fatalf("unexpected agterm replacement: %+v err=%v", repDet, err)
+	}
+}
+
+func TestNotificationUppercaseUUIDNormalizationAndSerialization(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	sessLower := uuid.NewV4().String()
+	sessUpper := strings.ToUpper(sessLower)
+
+	req1 := b.startWithReadyWorkspace()
+	b1 := mustPutBinding(t, b.s, req1, sessUpper, nil)
+	if b1.SessionID != sessLower {
+		t.Fatalf("binding session_id not normalized: got=%q want=%q", b1.SessionID, sessLower)
+	}
+	mustAskDecision(t, b, req1, "upper-1")
+	n1 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req1}).Notifications[0]
+
+	req2 := b.startWithReadyWorkspace()
+	mustPutBinding(t, b.s, req2, sessLower, nil)
+	mustAskDecision(t, b, req2, "lower-2")
+	n2 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req2}).Notifications[0]
+
+	// Claim n1 passing uppercase SessionID succeeds cleanly and blocks n2 on same normalized session.
+	c1, err := b.s.ClaimNotification(t.Context(), n1.ID, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: n1.Version, BindingID: b1.ID, SessionID: sessUpper, ReceiverID: "rx-upper",
+	})
+	if err != nil {
+		t.Fatalf("ClaimNotification with uppercase session failed: %v", err)
+	}
+	var claimed domain.NotificationClaimResult
+	if err := json.Unmarshal(c1.Body, &claimed); err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.s.ClaimNotification(t.Context(), n2.ID, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: n2.Version, BindingID: n2.BindingID, SessionID: sessLower,
+	})
+	assertSessionBlockedError(t, err, claimed.Notification.ID)
+
+	for _, badSess := range []string{"active", sessLower[:8], strings.ReplaceAll(sessLower, "-", ""), uuid.Nil().String()} {
+		_, err := b.s.PutNotificationBinding(t.Context(), req1, uuid.NewV4().String(), PutNotificationBindingInput{
+			Client: domain.NotificationClientAgterm, SessionID: badSess, ExpectedVersion: &b1.Version,
+		})
+		assertDomainErrorCode(t, err, "invalid_request")
+	}
 }

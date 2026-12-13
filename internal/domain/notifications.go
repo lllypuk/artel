@@ -1,9 +1,13 @@
 package domain
 
-import "unicode/utf8"
+import (
+	"strings"
+	"unicode/utf8"
+	"uuid"
+)
 
 const (
-	NotificationClientCodex    = "codex"
+	NotificationClientAgterm   = "agterm"
 	NotificationModeNotifyOnly = "notify_only"
 
 	NotificationBindingActive  = "active"
@@ -145,7 +149,21 @@ type NotificationClaimResult struct {
 
 // ValidNotificationClient reports whether client is a supported external notification target.
 func ValidNotificationClient(client string) bool {
-	return client == NotificationClientCodex
+	return client == NotificationClientAgterm
+}
+
+// NormalizeNotificationSessionID validates and canonicalizes an external client
+// session UUID (full 36-char hyphenated non-nil UUID, case-insensitive -> lowercase).
+func NormalizeNotificationSessionID(raw string) (string, bool) {
+	if len(raw) != 36 {
+		return "", false
+	}
+	lower := strings.ToLower(raw)
+	u, err := uuid.Parse(lower)
+	if err != nil || u == uuid.Nil() || u.String() != lower {
+		return "", false
+	}
+	return lower, true
 }
 
 // ValidNotificationKind reports whether kind is a supported notification event kind.

@@ -476,7 +476,7 @@ paths:
       operationId: putWorkRequestNotificationBinding
       description: >-
         Owner-only explicit notify-only binding between an autonomous work request and one exact
-        external client session UUID (currently client="codex"). Safe for both initial binding and
+        external client session UUID (currently client="agterm"). Safe for both initial binding and
         late binding (including already-closed requests): atomically materializes open owner
         decisions, active un-cleared ACP/review blocks (including below-limit degraded review
         rounds until superseded by a subsequent round), or request_completed for closed requests
@@ -652,8 +652,8 @@ paths:
       operationId: confirmWorkRequestNotification
       description: >-
         Owner-only explicit confirmation of a queued notification. Transitions queued -> confirmed
-        with confirmed_at timestamp for delivery-latency metrics; neither codex queue success nor
-        answering a decision populates confirmed_at automatically.
+        with confirmed_at timestamp for delivery-latency metrics; neither client acceptance (exit 0)
+        nor answering a decision populates confirmed_at automatically.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -1719,7 +1719,7 @@ components:
       additionalProperties: false
       required: [client, session_id]
       properties:
-        client: {type: string, enum: [codex]}
+        client: {type: string, enum: [agterm]}
         session_id: {$ref: '#/components/schemas/UUID'}
         expected_version: {type: integer, format: int64, minimum: 0, description: Optional CAS version (0 asserts no prior binding exists). Required to replace an active binding targeting another session.}
     NotificationBinding:
@@ -1730,7 +1730,7 @@ components:
         id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
-        client: {type: string, enum: [codex]}
+        client: {type: string, minLength: 1, pattern: '^[a-z][a-z0-9_-]*$'}
         session_id: {$ref: '#/components/schemas/UUID'}
         delivery_mode: {type: string, enum: [notify_only]}
         status: {type: string, enum: [active, revoked]}
@@ -1749,7 +1749,7 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         binding_id: {$ref: '#/components/schemas/UUID'}
         binding_version: {$ref: '#/components/schemas/Version'}
-        client: {type: string, enum: [codex]}
+        client: {type: string, minLength: 1, pattern: '^[a-z][a-z0-9_-]*$'}
         session_id: {$ref: '#/components/schemas/UUID'}
         delivery_mode: {type: string, enum: [notify_only]}
         kind: {type: string, enum: [decision_requested, work_blocked, request_completed]}
