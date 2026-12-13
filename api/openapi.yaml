@@ -421,6 +421,55 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/WorkDecision'}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/events:
+    get:
+      operationId: listWorkEvents
+      description: >-
+        Owner-only replay of durable, privacy-safe autonomous request lifecycle events strictly after
+        the cursor, optionally filtered by request_id and/or project_id. Returns 409 reset_required
+        when instance_id does not match the database or after exceeds the high-water mark.
+      security: [{owner: []}]
+      parameters:
+        - {name: instance_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: project_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Bounded chronological page of autonomous request events
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestEventPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/stream:
+    get:
+      operationId: streamWorkEvents
+      description: >-
+        Owner-only replay and live SSE stream of durable autonomous request events. Supports
+        after, Last-Event-ID (overrides after when non-empty), instance_id, request_id, and
+        project_id. Returns 409 reset_required before streaming if instance_id mismatches or
+        after exceeds the current high-water mark.
+      security: [{owner: []}]
+      parameters:
+        - {name: instance_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: project_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - name: Last-Event-ID
+          in: header
+          schema: {type: string, pattern: '^(?:0|[1-9][0-9]*)$'}
+      responses:
+        '200':
+          description: Authenticated replay and live SSE stream of autonomous request events
+          headers:
+            X-Artel-Instance-ID:
+              required: true
+              schema: {$ref: '#/components/schemas/UUID'}
+          content:
+            text/event-stream:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
   /v1/observers:
     $ref: './observer-openapi.yaml#/paths/~1v1~1observers'
   /v1/observers/{observer_id}:
@@ -1331,6 +1380,107 @@ components:
       properties:
         items: {type: array, items: {$ref: '#/components/schemas/WorkRequestReview'}}
         next_after: {type: integer, minimum: 0, description: Zero at end of page sequence}
+    WorkRequestDecisionRequestedEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, decision_id]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [decision_requested]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        decision_id: {$ref: '#/components/schemas/UUID'}
+    WorkRequestDecisionAnsweredEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, decision_id]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [decision_answered]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        decision_id: {$ref: '#/components/schemas/UUID'}
+    WorkRequestCardDoneEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, card_id, card_version, revision]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [card_done]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        card_version: {$ref: '#/components/schemas/Version'}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    WorkRequestCompletedEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, revision]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [request_completed]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    WorkRequestACPBlockedEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, block_source, participant]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [work_blocked]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        block_source: {type: string, enum: [acp]}
+        participant: {type: string, description: 'coordinator or an assigned card UUID'}
+    WorkRequestReviewBlockedEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at, block_source, review_id, review_state]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [work_blocked]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        block_source: {type: string, enum: [review]}
+        participant: {type: string, enum: [coordinator]}
+        review_id: {$ref: '#/components/schemas/UUID'}
+        review_state: {type: string, enum: [failed, degraded, error, interrupted]}
+    WorkRequestEvent:
+      oneOf:
+        - {$ref: '#/components/schemas/WorkRequestDecisionRequestedEvent'}
+        - {$ref: '#/components/schemas/WorkRequestDecisionAnsweredEvent'}
+        - {$ref: '#/components/schemas/WorkRequestCardDoneEvent'}
+        - {$ref: '#/components/schemas/WorkRequestCompletedEvent'}
+        - {$ref: '#/components/schemas/WorkRequestACPBlockedEvent'}
+        - {$ref: '#/components/schemas/WorkRequestReviewBlockedEvent'}
+    WorkRequestEventPage:
+      type: object
+      additionalProperties: false
+      required: [instance_id, events, next_after, has_more]
+      properties:
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        events: {type: array, items: {$ref: '#/components/schemas/WorkRequestEvent'}}
+        next_after: {type: integer, format: int64, minimum: 0}
+        has_more: {type: boolean}
     UUID: {type: string, format: uuid}
     ExpectedResultID:
       type: string

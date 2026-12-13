@@ -56,7 +56,10 @@ var requestWorkspacesSchema string
 //go:embed request_reviews_schema.sql
 var requestReviewsSchema string
 
-const schemaVersion = 13
+//go:embed request_events_schema.sql
+var requestEventsSchema string
+
+const schemaVersion = 14
 
 type Store struct {
 	db              *sql.DB
@@ -328,6 +331,9 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		return err
 	}
 	if err := migrateRequestReviews(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateRequestEvents(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{

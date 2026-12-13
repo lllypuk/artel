@@ -308,6 +308,22 @@ func stillEligibleForSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment) (b
 	return eligible, err
 }
 
+func recordACPBlockTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, reason, nowStr string) error {
+	note := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: a.RequestID, Author: "arteld", Recipient: domain.RequestOwner, Text: fmt.Sprintf("ACP assignment %s blocked: %s. After checking, send this assignment an owner message with instructions to resume.", a.Participant, reason), CreatedAt: nowStr}
+	t := requestTx{ctx: ctx, tx: tx}
+	if err := t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", note, note.ID, a.RequestID); err != nil {
+		return err
+	}
+	return insertRequestEventTx(ctx, tx, domain.RequestEvent{
+		Kind:        domain.RequestEventWorkBlocked,
+		RequestID:   a.RequestID,
+		ProjectID:   a.ProjectID,
+		OccurredAt:  nowStr,
+		BlockSource: domain.RequestBlockSourceACP,
+		Participant: a.Participant,
+	})
+}
+
 // FinishACPWithObservation finishes or reconciles an ACP assignment and
 // persists the turn outcome, timing, and reported usage.
 func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, setupReason string, obs ACPTurnFinish) error {
@@ -350,9 +366,7 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 	nowStr := now.Format(time.RFC3339Nano)
 	if reason != "" {
 		next = "blocked"
-		note := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: a.RequestID, Author: "arteld", Recipient: domain.RequestOwner, Text: fmt.Sprintf("ACP assignment %s blocked: %s. After checking, send this assignment an owner message with instructions to resume.", a.Participant, reason), CreatedAt: nowStr}
-		t := requestTx{ctx: ctx, tx: tx}
-		if err := t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", note, note.ID, a.RequestID); err != nil {
+		if err := recordACPBlockTx(ctx, tx, a, reason, nowStr); err != nil {
 			return err
 		}
 	}

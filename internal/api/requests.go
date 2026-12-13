@@ -44,6 +44,12 @@ var requestRoutes = []requestRoute{
 }
 
 func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {
+	mux.HandleFunc("GET /acp/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		handleRequestEvents(w, r, s)
+	})
+	mux.HandleFunc("GET /acp/v1/stream", func(w http.ResponseWriter, r *http.Request) {
+		handleRequestStream(serverCtx, w, r, s)
+	})
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			target, credential, err := requestIdentity(r, s, route.action)

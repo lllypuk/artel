@@ -1,0 +1,236 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+// RequestEventQuery filters durable autonomous request events from a stored cursor.
+type RequestEventQuery struct {
+	InstanceID string
+	RequestID  string
+	ProjectID  string
+	After      int64
+	Limit      int
+}
+
+// RequestEventPage is one bounded, chronologically ordered slice of durable
+// autonomous request events alongside the advancing cursor and instance identity.
+type RequestEventPage struct {
+	InstanceID string                `json:"instance_id"`
+	Events     []domain.RequestEvent `json:"events"`
+	NextAfter  int64                 `json:"next_after"`
+	HasMore    bool                  `json:"has_more"`
+}
+
+type requestEventPayload struct {
+	DecisionID  string `json:"decision_id,omitempty"`
+	CardID      string `json:"card_id,omitempty"`
+	CardVersion int64  `json:"card_version,omitempty"`
+	Revision    string `json:"revision,omitempty"`
+	BlockSource string `json:"block_source,omitempty"`
+	Participant string `json:"participant,omitempty"`
+	ReviewID    string `json:"review_id,omitempty"`
+	ReviewState string `json:"review_state,omitempty"`
+}
+
+func migrateRequestEvents(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 14 {
+		if _, err := tx.ExecContext(ctx, requestEventsSchema); err != nil {
+			return fmt.Errorf("upgrade request events schema: %w", err)
+		}
+	}
+	return requireSchemaQueries(ctx, tx, []string{
+		"SELECT seq,event_id,request_id,project_id,kind,occurred_at,record FROM request_events LIMIT 0",
+	}, "invalid request events schema")
+}
+
+func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, error) {
+	if !domain.ValidRequestEventKind(ev.Kind) {
+		return requestEventPayload{}, domain.Invalid("unsupported request event kind")
+	}
+	switch ev.Kind {
+	case domain.RequestEventDecisionRequested, domain.RequestEventDecisionAnswered:
+		return requestEventPayload{DecisionID: ev.DecisionID}, nil
+	case domain.RequestEventCardDone:
+		return requestEventPayload{
+			CardID:      ev.CardID,
+			CardVersion: ev.CardVersion,
+			Revision:    ev.Revision,
+		}, nil
+	case domain.RequestEventRequestCompleted:
+		return requestEventPayload{Revision: ev.Revision}, nil
+	case domain.RequestEventWorkBlocked:
+		switch ev.BlockSource {
+		case domain.RequestBlockSourceACP:
+			return requestEventPayload{
+				BlockSource: domain.RequestBlockSourceACP,
+				Participant: ev.Participant,
+			}, nil
+		case domain.RequestBlockSourceReview:
+			if !domain.ValidRequestBlockReviewState(ev.ReviewState) {
+				return requestEventPayload{}, domain.Invalid("invalid review_state for work_blocked")
+			}
+			participant := ""
+			if ev.Participant == domain.Coordinator {
+				participant = domain.Coordinator
+			}
+			return requestEventPayload{
+				BlockSource: domain.RequestBlockSourceReview,
+				Participant: participant,
+				ReviewID:    ev.ReviewID,
+				ReviewState: ev.ReviewState,
+			}, nil
+		default:
+			return requestEventPayload{}, domain.Invalid("invalid block_source for work_blocked")
+		}
+	default:
+		return requestEventPayload{}, domain.Invalid("unsupported request event kind")
+	}
+}
+
+func insertRequestEventTx(ctx context.Context, tx *sql.Tx, ev domain.RequestEvent) error {
+	exists, err := hasTable(ctx, tx, "request_events")
+	if err != nil || !exists {
+		return err
+	}
+	if ev.ProjectID == "" {
+		if err := tx.QueryRowContext(ctx, "SELECT project_id FROM work_requests WHERE id=?", ev.RequestID).Scan(&ev.ProjectID); err != nil {
+			return err
+		}
+	}
+	if ev.EventID == "" {
+		ev.EventID = uuid.NewV4().String()
+	}
+	payload, err := sanitizeRequestEventPayload(ev)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO request_events(event_id,request_id,project_id,kind,occurred_at,record) VALUES(?,?,?,?,?,?)`,
+		ev.EventID, ev.RequestID, ev.ProjectID, ev.Kind, ev.OccurredAt, string(raw))
+	return err
+}
+
+func validateRequestEventQuery(q *RequestEventQuery) error {
+	if q.Limit == 0 {
+		q.Limit = 100
+	}
+	if q.After < 0 || q.Limit < 1 || q.Limit > 500 {
+		return domain.Invalid("invalid request event cursor or limit")
+	}
+	if q.InstanceID != "" && !observerUUID(q.InstanceID) {
+		return domain.Invalid("canonical instance UUID required")
+	}
+	if q.RequestID != "" && !observerUUID(q.RequestID) {
+		return domain.Invalid("canonical request UUID required")
+	}
+	if q.ProjectID != "" && !observerUUID(q.ProjectID) {
+		return domain.Invalid("canonical project UUID required")
+	}
+	return nil
+}
+
+func selectRequestEvents(ctx context.Context, tx *sql.Tx, q RequestEventQuery) (*sql.Rows, error) {
+	switch {
+	case q.RequestID != "" && q.ProjectID != "":
+		return tx.QueryContext(ctx,
+			`SELECT seq,event_id,request_id,project_id,kind,occurred_at,record
+ FROM request_events WHERE request_id=? AND project_id=? AND seq>? ORDER BY seq LIMIT ?`,
+			q.RequestID, q.ProjectID, q.After, q.Limit+1)
+	case q.RequestID != "":
+		return tx.QueryContext(ctx,
+			`SELECT seq,event_id,request_id,project_id,kind,occurred_at,record
+ FROM request_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?`,
+			q.RequestID, q.After, q.Limit+1)
+	case q.ProjectID != "":
+		return tx.QueryContext(ctx,
+			`SELECT seq,event_id,request_id,project_id,kind,occurred_at,record
+ FROM request_events WHERE project_id=? AND seq>? ORDER BY seq LIMIT ?`,
+			q.ProjectID, q.After, q.Limit+1)
+	default:
+		return tx.QueryContext(ctx,
+			`SELECT seq,event_id,request_id,project_id,kind,occurred_at,record
+ FROM request_events WHERE seq>? ORDER BY seq LIMIT ?`,
+			q.After, q.Limit+1)
+	}
+}
+
+// RequestEvents returns a bounded, consistent page of durable autonomous
+// request events strictly after q.After, optionally filtered by request_id
+// and/or project_id.
+func (s *Store) RequestEvents(ctx context.Context, q RequestEventQuery) (RequestEventPage, error) {
+	page := RequestEventPage{Events: []domain.RequestEvent{}, NextAfter: q.After}
+	if err := validateRequestEventQuery(&q); err != nil {
+		return page, err
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return page, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var high int64
+	if err = tx.QueryRowContext(ctx, "SELECT instance_id,(SELECT coalesce(max(seq),0) FROM request_events) FROM metadata WHERE id=1").Scan(&page.InstanceID, &high); err != nil {
+		return page, err
+	}
+	if (q.InstanceID != "" && q.InstanceID != page.InstanceID) || q.After > high {
+		return page, &domain.Error{Code: "reset_required", Message: "event stream reset required"}
+	}
+	rows, err := selectRequestEvents(ctx, tx, q)
+	if err != nil {
+		return page, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		if len(page.Events) == q.Limit {
+			page.HasMore = true
+			break
+		}
+		var ev domain.RequestEvent
+		var raw string
+		if err = rows.Scan(&ev.Seq, &ev.EventID, &ev.RequestID, &ev.ProjectID, &ev.Kind, &ev.OccurredAt, &raw); err != nil {
+			return page, err
+		}
+		var payload requestEventPayload
+		if err = json.Unmarshal([]byte(raw), &payload); err != nil {
+			return page, err
+		}
+		ev.InstanceID = page.InstanceID
+		ev.DecisionID = payload.DecisionID
+		ev.CardID = payload.CardID
+		ev.CardVersion = payload.CardVersion
+		ev.Revision = payload.Revision
+		ev.BlockSource = payload.BlockSource
+		ev.Participant = payload.Participant
+		ev.ReviewID = payload.ReviewID
+		ev.ReviewState = payload.ReviewState
+		page.Events = append(page.Events, ev)
+	}
+	if err = rows.Err(); err != nil {
+		return page, err
+	}
+	if err = rows.Close(); err != nil {
+		return page, err
+	}
+	if page.HasMore {
+		page.NextAfter = page.Events[len(page.Events)-1].Seq
+	} else {
+		page.NextAfter = max(q.After, high)
+	}
+	if err = tx.Commit(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		return page, err
+	}
+	return page, nil
+}

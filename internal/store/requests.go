@@ -626,7 +626,19 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	t.request.ReviewRequired = required
 	t.request.Workspace = ws
 	t.request.Result = &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Author: t.Actor, CreatedAt: t.now}
-	return t.request, t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)
+	if err := t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID); err != nil {
+		return nil, err
+	}
+	if err := insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+		Kind:       domain.RequestEventRequestCompleted,
+		RequestID:  t.RequestID,
+		ProjectID:  t.request.ProjectID,
+		OccurredAt: t.now,
+		Revision:   in.Revision,
+	}); err != nil {
+		return nil, err
+	}
+	return t.request, nil
 }
 
 // A single-card result verifies precisely its current revision. For integrated
@@ -811,7 +823,23 @@ func (t *requestTx) move(in RequestInput) (any, error) {
 		return nil, err
 	}
 	change := domain.CardTransition{RequestID: t.RequestID, CardID: c.ID, From: old, To: c.State, Revision: c.Revision, Version: c.Version, Author: t.Actor, Reason: in.Reason, CreatedAt: t.now}
-	return c, t.write("INSERT INTO request_transitions(record,request_id,card_id) VALUES(?,?,?)", change, t.RequestID, c.ID)
+	if err = t.write("INSERT INTO request_transitions(record,request_id,card_id) VALUES(?,?,?)", change, t.RequestID, c.ID); err != nil {
+		return nil, err
+	}
+	if c.State == "done" {
+		if err = insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+			Kind:        domain.RequestEventCardDone,
+			RequestID:   t.RequestID,
+			ProjectID:   t.request.ProjectID,
+			OccurredAt:  t.now,
+			CardID:      c.ID,
+			CardVersion: c.Version,
+			Revision:    c.Revision,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
 }
 
 func (t *requestTx) message(in RequestInput) (any, error) {
@@ -837,7 +865,19 @@ func (t *requestTx) ask(in RequestInput) (any, error) {
 		seen[option] = true
 	}
 	d := domain.RequestDecision{ID: uuid.NewV4().String(), RequestID: t.RequestID, Author: t.Actor, Recipient: domain.RequestOwner, Question: in.Question, Scope: in.Scope, Options: in.Options, Recommendation: in.Recommendation, CreatedAt: t.now}
-	return d, t.write("INSERT INTO request_decisions(record,id,request_id) VALUES(?,?,?)", d, d.ID, t.RequestID)
+	if err := t.write("INSERT INTO request_decisions(record,id,request_id) VALUES(?,?,?)", d, d.ID, t.RequestID); err != nil {
+		return nil, err
+	}
+	if err := insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+		Kind:       domain.RequestEventDecisionRequested,
+		RequestID:  t.RequestID,
+		ProjectID:  t.request.ProjectID,
+		OccurredAt: t.now,
+		DecisionID: d.ID,
+	}); err != nil {
+		return nil, err
+	}
+	return d, nil
 }
 
 func (t *requestTx) answer(in RequestInput) (any, error) {
@@ -854,5 +894,17 @@ func (t *requestTx) answer(in RequestInput) (any, error) {
 	d.Choice = in.Choice
 	d.AnsweredBy = t.Actor
 	d.AnsweredAt = t.now
-	return d, t.write("UPDATE request_decisions SET record=? WHERE id=?", d, d.ID)
+	if err := t.write("UPDATE request_decisions SET record=? WHERE id=?", d, d.ID); err != nil {
+		return nil, err
+	}
+	if err := insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+		Kind:       domain.RequestEventDecisionAnswered,
+		RequestID:  t.RequestID,
+		ProjectID:  t.request.ProjectID,
+		OccurredAt: t.now,
+		DecisionID: d.ID,
+	}); err != nil {
+		return nil, err
+	}
+	return d, nil
 }
