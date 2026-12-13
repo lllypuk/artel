@@ -26,6 +26,9 @@ var requestRoutes = []requestRoute{
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},
 	{"POST", "/{request}/close", "close", "revision verification", "card_versions"},
+	{"POST", "/{request}/reviews", "request-review", "revision verification", "card_versions retry_of"},
+	{"GET", "/{request}/reviews", "reviews", "", ""},
+	{"GET", "/{request}/reviews/{review}", "review", "", ""},
 	{"GET", "/{request}/result", "result", "", ""},
 	{"GET", "/{request}/credentials/{participant}", "credential", "", ""},
 	{"POST", "/{request}/cards", "add-card", "title", "depends_on"},
@@ -67,7 +70,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 				return
 			}
 			ctx := r.Context()
-			if route.action == "start" || route.action == "move" || route.action == "close" {
+			if route.action == "start" || route.action == "move" || route.action == "close" || route.action == "request-review" {
 				// Once accepted, start may create a Git branch. Finish that operation
 				// and store its receipt even if the client disconnects mid-checkout.
 				if route.action == "start" {
@@ -89,7 +92,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 }
 
 func requestIdentity(r *http.Request, s *store.Store, action string) (store.RequestTarget, app.RequestCredential, error) {
-	t := store.RequestTarget{Action: action, RequestID: r.PathValue("request"), CardID: r.PathValue("card"), DecisionID: r.PathValue("decision")}
+	t := store.RequestTarget{Action: action, RequestID: r.PathValue("request"), CardID: r.PathValue("card"), DecisionID: r.PathValue("decision"), ReviewID: r.PathValue("review")}
 	var grant app.RequestCredential
 	secret, _ := r.Context().Value(requestSecretKey{}).(string)
 	denied := &domain.Error{Code: "unauthorized", Message: "valid request credential required"}
@@ -97,7 +100,7 @@ func requestIdentity(r *http.Request, s *store.Store, action string) (store.Requ
 	if secret == "" || bearer == "" {
 		return t, grant, denied
 	}
-	for _, id := range []string{t.RequestID, t.CardID, t.DecisionID} {
+	for _, id := range []string{t.RequestID, t.CardID, t.DecisionID, t.ReviewID} {
 		if id != "" && !validUUID(id) {
 			return t, grant, domain.Invalid("canonical resource UUID required")
 		}
@@ -162,7 +165,7 @@ func workQuery(r *http.Request, action string) (store.RequestQuery, error) {
 	if err != nil {
 		return q, domain.Invalid("invalid request query")
 	}
-	paged := action == "list" || action == "cards" || action == "channel" || action == "decisions" || action == "transitions"
+	paged := action == "list" || action == "cards" || action == "channel" || action == "decisions" || action == "transitions" || action == "reviews"
 	for name, values := range params {
 		if !paged || len(values) != 1 {
 			return q, domain.Invalid("invalid request query")

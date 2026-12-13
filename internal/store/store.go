@@ -425,7 +425,13 @@ func load(ctx context.Context, tx *sql.Tx) (Snapshot, error) {
 
 func loadProjects(ctx context.Context, tx *sql.Tx, hasReviewMode bool, out *[]domain.Project) error {
 	if !hasReviewMode {
-		return readRecords(ctx, tx, "SELECT record FROM projects ORDER BY id", out)
+		if err := readRecords(ctx, tx, "SELECT record FROM projects ORDER BY id", out); err != nil {
+			return err
+		}
+		for i := range *out {
+			(*out)[i].ReviewMode = (*out)[i].EffectiveReviewMode()
+		}
+		return nil
 	}
 	rows, err := tx.QueryContext(ctx, "SELECT record, review_mode FROM projects ORDER BY id")
 	if err != nil {
@@ -441,8 +447,12 @@ func loadProjects(ctx context.Context, tx *sql.Tx, hasReviewMode bool, out *[]do
 		if err := json.Unmarshal([]byte(data), &p); err != nil {
 			return err
 		}
-		if p.ReviewMode == "" && reviewMode == string(domain.ReviewModeRevmux) {
-			p.ReviewMode = domain.ReviewModeRevmux
+		if p.ReviewMode == "" {
+			if reviewMode == string(domain.ReviewModeRevmux) {
+				p.ReviewMode = domain.ReviewModeRevmux
+			} else {
+				p.ReviewMode = domain.ReviewModeCoordinator
+			}
 		}
 		*out = append(*out, p)
 	}

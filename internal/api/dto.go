@@ -22,7 +22,12 @@ type snapshotDTO struct {
 }
 
 func wireSnapshot(s store.Snapshot) snapshotDTO {
-	out := snapshotDTO{InstanceID: s.InstanceID, EventSeq: s.EventSeq, Projects: s.Projects, Tasks: s.Tasks, Queues: []queueDTO{}}
+	projects := make([]domain.Project, len(s.Projects))
+	for i, p := range s.Projects {
+		p.ReviewMode = p.EffectiveReviewMode()
+		projects[i] = p
+	}
+	out := snapshotDTO{InstanceID: s.InstanceID, EventSeq: s.EventSeq, Projects: projects, Tasks: s.Tasks, Queues: []queueDTO{}}
 	for _, p := range s.Projects {
 		out.Queues = append(out.Queues, queueDTO{p.ID, p.QueueVersion, s.Queues[p.ID]})
 	}

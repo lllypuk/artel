@@ -64,11 +64,11 @@ remove an existing data directory, or read another installation's token.
 
 ## Autonomous requests through ACP
 
-`make test-acp-e2e` builds the service and CLI and exercises them with two local fixture profiles, a temporary Git repository and private homes. It checks a review return, the corrected commit, a daemon killed during submission, an owner choice while another request takes the project's slot, isolated per-request worktrees across interleaved A/B requests editing the same file over a daemon restart while keeping dirty owner edits untouched, retained branches and results, unsplit role `profile_key` metrics, and workspace loss without directory recreation or blind adapter retries across restart. This target runs as part of `make check`. It requires Git and the base toolchain. The live adapter versions and negotiated settings are recorded in the [profile experiment](experiments/acp-first-request/README.md).
+`make test-acp-e2e` builds the service and CLI and exercises them with two local fixture profiles, a temporary fake `revmux`, temporary Git repositories and private homes. It checks a review return, the corrected commit, a daemon killed during submission, an owner choice while another request takes the project's slot, isolated per-request worktrees across interleaved A/B requests editing the same file over a daemon restart while keeping dirty owner edits untouched, retained branches and results, unsplit role `profile_key` metrics, workspace loss without directory recreation or blind adapter retries across restart, and mandatory `revmux` review (three cards plus an integration commit reviewed in one `hybrid` minor-only exit-1 run, a `major` finding returning a card from `done` to `development` and confirming with `hybrid-final`, an explicit `--retry-of` after a `degraded` report, CLI role boundaries, and `review_required` visibility). This target runs as part of `make check`. It requires Git and the base toolchain. The live adapter versions and negotiated settings are recorded in the [profile experiment](experiments/acp-first-request/README.md).
 
 ### Register the project and prepare profiles
 
-Start the isolated daemon from the CLI example above. Use its printed `ARTEL_ENDPOINT`, its owner credential path and an absolute canonical path `REPO` to a trusted local Git repository that already has a committed `HEAD` (an unborn repository or non-Git directory blocks request worktree preparation). Configure the repository's commit identity for the local developer. If the project already exists, read its UUID from `artelctl snapshot --json`. To register a new checkout from the second shell, use the owner API. This example passes the credential only in the loopback HTTP request.
+Start the isolated daemon from the CLI example above. Use its printed `ARTEL_ENDPOINT`, its owner credential path and an absolute canonical path `REPO` to a trusted local Git repository that already has a committed `HEAD` (an unborn repository or non-Git directory blocks request worktree preparation). Configure the repository's commit identity for the local developer. If the project already exists, read its UUID from `artelctl snapshot --json`. To register a new checkout from the second shell, use the owner API (`review_mode` defaults to `"coordinator"` and is always included in new `Project` responses and `artelctl snapshot --json`; pass `"review_mode": "revmux"` on `POST /v1/projects` or `PATCH /v1/projects/{id}` when enabling mandatory external review). This example passes the credential only in the loopback HTTP request.
 
 ```sh
 export REPO ARTEL_ENDPOINT ARTEL_TOKEN
@@ -134,6 +134,51 @@ After the profile logins, stop the bootstrap daemon. Start the configured daemon
   --listen 127.0.0.1:0 --acp-config "$ACP_CONFIG"
 ```
 
+#### Enable mandatory revmux review (Artel pilot)
+
+Projects default to `review_mode: "coordinator"`, where the coordinator's scenario verification and `close` complete the request without an external review. To require independent `revmux` review before request closure (as required for the Artel pilot):
+
+1. Set the project's `review_mode` to `"revmux"` through the owner API (`POST /v1/projects` or `PATCH /v1/projects/{id}` with `expected_version`), then verify `"review_mode":"revmux"` in `artelctl snapshot --json`:
+
+```sh
+python3 - <<'PYTHON'
+import http.client, json, os, uuid
+from pathlib import Path
+conn = http.client.HTTPConnection(os.environ["ARTEL_ENDPOINT"].removeprefix("http://"), timeout=5)
+conn.request("PATCH", f"/v1/projects/{os.environ['PROJECT']}",
+             json.dumps({"review_mode": "revmux", "expected_version": 1}),
+             {"Content-Type": "application/json", "Idempotency-Key": str(uuid.uuid4()),
+              "Authorization": "Bearer " + Path(os.environ["ARTEL_TOKEN"]).read_text().strip()})
+response = conn.getresponse()
+if response.status != 200:
+    raise SystemExit(f"project update returned HTTP {response.status}")
+print(json.load(response)["review_mode"])
+conn.close()
+PYTHON
+```
+
+2. Add a `review` block under `projects.<project-id>` in the private `0600` `--acp-config` file and restart `arteld` with `--acp-config "$ACP_CONFIG"`. All paths must be canonical absolute paths outside the project checkout, daemon data dir, and `<canonical-data-dir>.reviews`; `revmux` runs with a stripped environment (`HOME`, isolated `TMPDIR`, `PATH`), `--no-tui`, `--codex-sandbox` (default `"read-only"`), and never `--force` or `--markdown`:
+
+```json
+"review": {
+  "binary": "/home/owner/.local/bin/revmux",
+  "config_dir": "/path/to/private/revmux-config",
+  "home": "/path/to/private/revmux-home",
+  "path_dirs": ["/usr/local/bin"],
+  "timeout_seconds": 900,
+  "initial_profile": "hybrid",
+  "confirm_profile": "hybrid-final",
+  "max_rounds": 3,
+  "codex_sandbox": "read-only"
+}
+```
+
+- `timeout_seconds` defaults to `900` (max `3600`), `max_rounds` defaults to `3` (max `5`), `initial_profile` defaults to `"hybrid"`, `confirm_profile` defaults to `"hybrid-final"`, and `agy_bin` may optionally name an absolute `agy` executable.
+- Requirement latching and visibility: `review_required` in `WorkRequest` responses reflects the effective policy (`true` if latched or `project.review_mode == "revmux"`) while open, and the latched value once closed. Starting a request latches `review_required=1` when `review_mode == "revmux"`; downgrading the project or omitting `--acp-config` later never waives the check on `close`.
+- Fail-closed worker boundaries: if a project with mandatory review lacks `projects.<id>.review` in `--acp-config`, `request-review` returns HTTP 409 (`conflict`), startup reconciles any saved `pending` review rounds to `error` with an owner notice, and `close` stays blocked (`409`).
+- Outcome rules: only a valid JSON report with `gate_passed: true`, `gating_count: 0`, complete `sources` (`reported == expected`), and empty `sources.degraded` passes (exit code `1` with minor-only findings is valid). A `degraded` round blocks `close`, notifies the owner, and wakes the coordinator, who may request one explicit retry with `--retry-of REVIEW_ID` within `max_rounds`. `error`, `interrupted`, or reaching `max_rounds` blocks the coordinator until explicit owner instructions.
+- Manual Pi observation and `artelctl results submit` / `reviews attach` remain a separate owner workflow outside autonomous `revmux` reviews.
+
 ### Submit, follow and recover a request
 
 ```sh
@@ -144,20 +189,22 @@ requests show --request "$REQUEST"
 requests cards --request "$REQUEST"
 requests channel --request "$REQUEST"
 requests decisions --request "$REQUEST"
+requests reviews --request "$REQUEST"
 requests result --request "$REQUEST"
 ```
 
-The submitter can disconnect after `create`. The project list shows upstream request states and any prepared `workspace` binding (`{base_revision, branch, path, state}`, or `null` before preparation). Cards show the downstream stage, assigned developer, dependencies and revision.
+The submitter can disconnect after `create`. The project list shows upstream request states, `review_required`, and any prepared `workspace` binding (`{base_revision, branch, path, state}`, or `null` before preparation). Cards show the downstream stage, assigned developer, dependencies and revision. Reviews (`requests reviews`, `requests review --review REVIEW_ID`) expose the coordinator's and owner's chronological `revmux` rounds, checked `base_revision..head_revision` ranges, card versions, findings, and stop reasons.
 
-On direct `start` (even when no ACP workers are configured) or before the first ACP turn, Artel pins `base_revision` once from the registered repository `HEAD` and prepares a local branch `artel/request/<request-id>` and linked Git worktree under the private `0700` sibling directory `<canonical-data-dir>.worktrees/<request-id>` outside daemon data, registered checkout, profile homes and credentials. Manual workspace operations (`start`, `move`, `close`) have a 90-second server budget. Checkout itself can take up to 60 seconds. Once accepted, `start` continues if the client disconnects. While the request is still in `todo`, a retry can reuse a prepared binding. Subsequent turns keep that base. After a successful `start`, repeating the same operation with the original idempotency key replays the saved response verbatim. A new key returns HTTP 409. Receipts from before schema v12 may omit `workspace`. Coordinator and developer turns run inside that request worktree so the owner's registered checkout, branch and uncommitted edits stay untouched.
+On direct `start` (even when no ACP workers are configured) or before the first ACP turn, Artel pins `base_revision` once from the registered repository `HEAD` and prepares a local branch `artel/request/<request-id>` and linked Git worktree under the private `0700` sibling directory `<canonical-data-dir>.worktrees/<request-id>` outside daemon data, registered checkout, profile homes and credentials. Manual workspace operations (`start`, `move`, `close`, `request-review`) have a 90-second server budget. Checkout itself can take up to 60 seconds. Once accepted, `start` continues if the client disconnects. While the request is still in `todo`, a retry can reuse a prepared binding. Subsequent turns keep that base. After a successful `start`, repeating the same operation with the original idempotency key replays the saved response verbatim. A new key returns HTTP 409. Receipts from before schema v12 may omit `workspace`, and receipts from before schema v13 may omit `review_mode` or `review_required`. Coordinator and developer turns run inside that request worktree so the owner's registered checkout, branch and uncommitted edits stay untouched.
 
-`workspace.state` (`binding` or `ready`) reports the **stored SQLite binding state**, not live filesystem availability: active ACP turns and revision-checked mutations (`move` to review/later stages and `close`) verify the live worktree checkout and Git identity separately. Developer submission to `review` requires `revision` to match the verified worktree `HEAD` and bound branch tip strictly after `base_revision`; coordinator moves validate the effective revision in `(base_revision, tip]`. One slot per configured project rotates among requests with ready work; scheduling and `profile_key` stay keyed to the registered root rather than the worktree path. Posting a question wakes its recipient, and waiting for an owner decision does not block other ready requests. Projects registered at the same checkout path share a slot. Distinct linked checkout paths can run concurrently. The channel records explicit addressed messages. Use `--after NEXT_AFTER` for subsequent pages when a list reports a nonzero `next_after`.
+`workspace.state` (`binding` or `ready`) reports the **stored SQLite binding state**, not live filesystem availability: active ACP turns and revision-checked mutations (`move` to review/later stages, `request-review`, and `close`) verify the live worktree checkout and Git identity separately. Only a card's developer can move `planned -> development` and `development -> review` with `revision` matching the verified worktree `HEAD` and bound branch tip strictly after `base_revision`; only the coordinator (with `--reason`) can accept or advance submitted cards (`(base_revision, tip]`, without substituting `revision`) or return a card from `review`, intermediate stages, or `done` back to `development` (omitting `revision`, clearing the stored revision, preserving history, and waking the developer). Once all cards are `done`, the coordinator verifies the original scenario on the final or integrated revision; when `review_required` is true, the coordinator invokes `requests request-review --revision REV --verification SUMMARY [--card-version ID@VERSION ...] [--retry-of UUID]` and releases the project slot so the daemon runs `revmux` under `<canonical-data-dir>.reviews`. `close` rejects unreviewed or stale targets (even with `--reason` on prior moves) unless the latest review round is `passed` for the exact `request_id`, `base_revision`, `head_revision`, and card versions. One slot per configured project rotates among requests with ready work (including active review execution); scheduling and `profile_key` stay keyed to the registered root rather than the worktree path. Posting a question wakes its recipient, and waiting for an owner decision does not block other ready requests. Projects registered at the same checkout path share a slot. Distinct linked checkout paths can run concurrently. The channel records explicit addressed messages. Use `--after NEXT_AFTER` for subsequent pages when a list reports a nonzero `next_after`.
 
-An owner decision identifies the question, scope, options and recommendation. Set `DECISION` to its ID and `CHOICE` to an exact proposed option. The recorded answer wakes its author in that request. To inspect a review return, set `CARD` to its ID and read the transitions. The completed result records the coordinator's verification, exact Git revision and card versions; `show` and `result` retain `workspace` alongside `result`, leaving the local branch and worktree available for inspection (`git diff "$BASE..$REV"`, `git log "$BASE..$REV"`) without modifying the main checkout.
+An owner decision identifies the question, scope, options and recommendation. Set `DECISION` to its ID and `CHOICE` to an exact proposed option. The recorded answer wakes its author in that request. To inspect a review return or an external `revmux` round, set `CARD` or `REVIEW` to its UUID and inspect transitions or review details. The completed result records the coordinator's verification, exact Git revision and card versions; `show` and `result` retain `workspace` alongside `result`, leaving the local branch and worktree available for inspection (`git diff "$BASE..$REV"`, `git log "$BASE..$REV"`) without modifying the main checkout.
 
 ```sh
 requests answer --request "$REQUEST" --decision "$DECISION" --choice "$CHOICE"
 requests transitions --request "$REQUEST" --card "$CARD"
+requests review --request "$REQUEST" --review "$REVIEW"
 requests result --request "$REQUEST"
 ```
 
@@ -516,11 +563,11 @@ the entry point when ralphex archives a plan.
 ## Implementation map and invariants
 
 - `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP.
-- `internal/app/acp.go`, `internal/app/workspaces.go`, `internal/worktree`: claim ready assignments one turn at a time per configured project, serialize per-request Git branch and linked worktree preparation (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), verify checkout filesystem/admin identity and commit ancestry, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel and decision records in `internal/store` persist across adapter processes.
+- `internal/app/acp.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree`, `internal/revmuxrun`: claim ready reviews and ACP assignments one slot at a time per configured project, serialize per-request Git branch and linked worktree preparation (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, and `request_reviews` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
 - `internal/domain`, `internal/app`, `internal/store`: validation and transactional
-  SQLite ownership (schema v12). Immediate transactions commit mutation, event and receipt
+  SQLite ownership (schema v13). Immediate transactions commit mutation, event and receipt
   together. CAS protects task/project/queue versions; no-op does not append events.
   WAL/FULL and versioned migrations preserve confirmed state across restarts;
   incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.

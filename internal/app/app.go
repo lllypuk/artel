@@ -155,7 +155,7 @@ func createProject(snap *store.Snapshot, c Command, now string, e *store.Event) 
 	if err != nil {
 		return nil, err
 	}
-	p := domain.Project{ID: uuid.NewV4().String(), Name: *c.Name, RootPath: root, Version: 1, QueueVersion: 1, CreatedAt: now, UpdatedAt: now}
+	p := domain.Project{ID: uuid.NewV4().String(), Name: *c.Name, RootPath: root, ReviewMode: domain.ReviewModeCoordinator, Version: 1, QueueVersion: 1, CreatedAt: now, UpdatedAt: now}
 	if c.Description != nil {
 		p.Description = *c.Description
 	}

@@ -22,26 +22,29 @@ type requestCommand struct{ method, path, fields string }
 // Placeholders use the matching CLI flag. Fields name JSON body or GET query
 // parameters. Repeated --option and --depends-on preserve argument order.
 var requestCommands = map[string]requestCommand{
-	"create":      {"POST", "", "project_id goal"},
-	"list":        {"GET", "", "project_id after limit"},
-	"show":        {"GET", "/{request}", ""},
-	"start":       {"POST", "/{request}/start", ""},
-	"close":       {"POST", "/{request}/close", "revision verification card_versions"},
-	"result":      {"GET", "/{request}/result", ""},
-	"credential":  {"GET", "/{request}/credentials/{participant}", ""},
-	"add-card":    {"POST", "/{request}/cards", "title depends_on"},
-	"cards":       {"GET", "/{request}/cards", "after limit"},
-	"card":        {"GET", "/{request}/cards/{card}", ""},
-	"move":        {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision"},
-	"transitions": {"GET", "/{request}/cards/{card}/transitions", "after limit"},
-	"message":     {"POST", "/{request}/channel", "recipient text"},
-	"channel":     {"GET", "/{request}/channel", "after limit"},
-	"ask":         {"POST", "/{request}/decisions", "question scope options recommendation"},
-	"decisions":   {"GET", "/{request}/decisions", "after limit"},
-	"answer":      {"POST", "/{request}/decisions/{decision}/answer", "choice"},
+	"create":         {"POST", "", "project_id goal"},
+	"list":           {"GET", "", "project_id after limit"},
+	"show":           {"GET", "/{request}", ""},
+	"start":          {"POST", "/{request}/start", ""},
+	"close":          {"POST", "/{request}/close", "revision verification card_versions"},
+	"request-review": {"POST", "/{request}/reviews", "revision verification card_versions retry_of"},
+	"reviews":        {"GET", "/{request}/reviews", "after limit"},
+	"review":         {"GET", "/{request}/reviews/{review}", ""},
+	"result":         {"GET", "/{request}/result", ""},
+	"credential":     {"GET", "/{request}/credentials/{participant}", ""},
+	"add-card":       {"POST", "/{request}/cards", "title depends_on"},
+	"cards":          {"GET", "/{request}/cards", "after limit"},
+	"card":           {"GET", "/{request}/cards/{card}", ""},
+	"move":           {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision"},
+	"transitions":    {"GET", "/{request}/cards/{card}/transitions", "after limit"},
+	"message":        {"POST", "/{request}/channel", "recipient text"},
+	"channel":        {"GET", "/{request}/channel", "after limit"},
+	"ask":            {"POST", "/{request}/decisions", "question scope options recommendation"},
+	"decisions":      {"GET", "/{request}/decisions", "after limit"},
+	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|start|close|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output string
@@ -96,7 +99,7 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 	if command == "credential" {
 		fs.StringVar(&c.output, "output", "", "new private assignment credential file")
 	}
-	for _, id := range []string{"request", "card", "decision", "participant"} {
+	for _, id := range []string{"request", "card", "decision", "participant", "review"} {
 		if strings.Contains(c.path, "{"+id+"}") {
 			c.ids[id] = fs.String(id, "", id+" identifier")
 		}
@@ -182,7 +185,7 @@ func requests(args []string, out, errOut io.Writer) int {
 	}
 	defer closeResultClient(client)
 	switch command {
-	case "start", "move", "close":
+	case "start", "move", "close", "request-review":
 		client.client.Timeout = app.WorkspaceTimeout + 10*time.Second
 	}
 	if err = c.prepare(); err != nil {

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -591,5 +592,318 @@ func TestRequestBearerMustBeCanonicalAndDatabaseBound(t *testing.T) {
 	}
 	if _, err := s.RequestInstance(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRequestReviewHTTPContractVisibilityAndBoundaries(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: "test-owner"}}
+	s, err := store.Open(t.Context(), f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store = s
+	t.Cleanup(func() {
+		if f.store != nil {
+			_ = f.store.Close()
+		}
+	})
+	ws := app.NewRequestWorkspaces(f.store, filepath.Dir(f.path))
+	f.handler = Protect(f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store, WithRequestWorkspaces(ws)))
+	var baseSHA string
+	f.project, _, baseSHA = gitEventProject(t, f.store)
+
+	rOpen, rOpenCreateKey, rOpenCreateBody := createHTTPRequestAndVerifyReviewVisibility(t, &f, baseSHA)
+
+	// Unserviced project must reject request-review with 409 without creating pending rows.
+	coordOpen := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+rOpen.ID+"/credentials/coordinator", "", nil, 200))
+	c1, c2, dev1, tip1 := prepareTwoDoneCardsHTTP(t, &f, rOpen.ID, coordOpen)
+	f.call(coordOpen, "POST", "/acp/v1/requests/"+rOpen.ID+"/reviews", uuid.NewV4().String(), map[string]any{
+		"revision": tip1, "verification": "no worker configured", "card_versions": []string{c1.ID + "@3", c2.ID + "@3"},
+	}, 409)
+
+	// Enable trusted review policy and verify full HTTP contract across failed -> rework -> degraded -> retry -> passed -> close.
+	ws.SetReviewPolicies(map[string]store.ReviewPolicy{f.project: {MaxRounds: 3}})
+	exerciseReviewHTTPFlow(t, &f, ws, rOpen.ID, coordOpen, dev1, c1, c2, tip1)
+
+	// Verify byte-exact replay of a pre-v13 WorkRequestReceipt without review_required.
+	assertPreV13WorkRequestReceiptReplay(t, &f, rOpenCreateKey, rOpenCreateBody)
+}
+
+func createHTTPRequestAndVerifyReviewVisibility(t *testing.T, f *workAPI, baseSHA string) (domain.Request, string, string) {
+	t.Helper()
+	createBody := `{"project_id":"` + f.project + `","goal":"Review visibility & HTTP lifecycle"}`
+	createKey := uuid.NewV4().String()
+	rOpen := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", createKey, map[string]string{
+		"project_id": f.project, "goal": "Review visibility & HTTP lifecycle",
+	}, 200))
+	if rOpen.ReviewRequired {
+		t.Fatalf("expected coordinator project request review_required=false, got true")
+	}
+
+	// Switch project to revmux -> open todo request reflects review_required=true.
+	pVer := int64(1)
+	f.call(f.owner, "PATCH", "/v1/projects/"+f.project, uuid.NewV4().String(), map[string]any{"review_mode": "revmux", "expected_version": pVer}, 200)
+	pVer++
+	if shown := workDecode[domain.Request](t, f.call(f.owner, "GET", "/acp/v1/requests/"+rOpen.ID, "", nil, 200)); !shown.ReviewRequired {
+		t.Fatalf("expected open request to show review_required=true after mode upgrade")
+	}
+	if listed := listHTTPRequestsByID(t, f); !listed[rOpen.ID].ReviewRequired {
+		t.Fatalf("expected list to show review_required=true for open request")
+	}
+
+	// Start request -> latches review_required=1; downgrading project keeps review_required=true.
+	coordOpen := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+rOpen.ID+"/credentials/coordinator", "", nil, 200))
+	started := workDecode[domain.Request](t, f.call(coordOpen, "POST", "/acp/v1/requests/"+rOpen.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200))
+	if !started.ReviewRequired || started.Workspace == nil || started.Workspace.BaseRevision != baseSHA {
+		t.Fatalf("expected latched review_required=true on start: %+v", started)
+	}
+	f.call(f.owner, "PATCH", "/v1/projects/"+f.project, uuid.NewV4().String(), map[string]any{"review_mode": "coordinator", "expected_version": pVer}, 200)
+	pVer++
+	if shown := workDecode[domain.Request](t, f.call(coordOpen, "GET", "/acp/v1/requests/"+rOpen.ID, "", nil, 200)); !shown.ReviewRequired {
+		t.Fatalf("expected latched review_required=true after project downgrade")
+	}
+
+	// A request created and closed under coordinator mode retains review_required=false even if project upgrades later.
+	rClosed := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": f.project, "goal": "Coordinator only request",
+	}, 200))
+	coordClosed := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+rClosed.ID+"/credentials/coordinator", "", nil, 200))
+	startedClosed := workDecode[domain.Request](t, f.call(coordClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200))
+	cardClosed := workDecode[domain.RequestCard](t, f.call(coordClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/cards", uuid.NewV4().String(), map[string]string{"title": "Quick"}, 200))
+	devClosed := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+rClosed.ID+"/credentials/"+cardClosed.ID, "", nil, 200))
+	f.call(devClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/cards/"+cardClosed.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
+	closedSHA := commitWorktreeFile(t, startedClosed.Workspace.Path, "quick.txt", "ok\n", "quick")
+	f.call(devClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/cards/"+cardClosed.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": closedSHA}, 200)
+	f.call(coordClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/cards/"+cardClosed.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "ok"}, 200)
+	closedRes := workDecode[domain.Request](t, f.call(coordClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": closedSHA, "verification": "verified",
+	}, 200))
+	if closedRes.ReviewRequired {
+		t.Fatalf("expected closed coordinator request review_required=false")
+	}
+	f.call(f.owner, "PATCH", "/v1/projects/"+f.project, uuid.NewV4().String(), map[string]any{"review_mode": "revmux", "expected_version": pVer}, 200)
+	if shown := workDecode[domain.Request](t, f.call(f.owner, "GET", "/acp/v1/requests/"+rClosed.ID, "", nil, 200)); shown.ReviewRequired {
+		t.Fatalf("expected closed coordinator request to stay review_required=false after upgrade")
+	}
+	if listed := listHTTPRequestsByID(t, f); listed[rClosed.ID].ReviewRequired || !listed[rOpen.ID].ReviewRequired {
+		t.Fatalf("unexpected list review_required values: closed=%v open=%v", listed[rClosed.ID].ReviewRequired, listed[rOpen.ID].ReviewRequired)
+	}
+	return rOpen, createKey, createBody
+}
+
+func listHTTPRequestsByID(t *testing.T, f *workAPI) map[string]domain.Request {
+	t.Helper()
+	page := workDecode[store.RequestPage](t, f.call(f.owner, "GET", "/acp/v1/requests?project_id="+f.project, "", nil, 200))
+	out := make(map[string]domain.Request, len(page.Items))
+	for _, raw := range page.Items {
+		r := workDecode[domain.Request](t, raw)
+		out[r.ID] = r
+	}
+	return out
+}
+
+func prepareTwoDoneCardsHTTP(t *testing.T, f *workAPI, reqID string, coord app.RequestCredential) (domain.RequestCard, domain.RequestCard, app.RequestCredential, string) {
+	t.Helper()
+	path := "/acp/v1/requests/" + reqID
+	shown := workDecode[domain.Request](t, f.call(coord, "GET", path, "", nil, 200))
+	c1 := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewV4().String(), map[string]string{"title": "Part 1"}, 200))
+	c2 := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewV4().String(), map[string]any{"title": "Part 2", "depends_on": []string{c1.ID}}, 200))
+	dev1 := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/"+c1.ID, "", nil, 200))
+	dev2 := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/"+c2.ID, "", nil, 200))
+
+	f.call(dev1, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
+	sha1 := commitWorktreeFile(t, shown.Workspace.Path, "p1.txt", "buggy\n", "part 1")
+	f.call(dev1, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": sha1}, 200)
+	c1 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "ok 1"}, 200))
+
+	f.call(dev2, "POST", path+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
+	sha2 := commitWorktreeFile(t, shown.Workspace.Path, "p2.txt", "ok\n", "part 2")
+	f.call(dev2, "POST", path+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": sha2}, 200)
+	c2 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "ok 2"}, 200))
+
+	tip := commitWorktreeFile(t, shown.Workspace.Path, "integrated.txt", "merged\n", "integration")
+	return c1, c2, dev1, tip
+}
+
+func exerciseReviewHTTPFlow(t *testing.T, f *workAPI, _ *app.RequestWorkspaces, reqID string, coord, dev1 app.RequestCredential, c1, c2 domain.RequestCard, tip1 string) {
+	t.Helper()
+	path := "/acp/v1/requests/" + reqID
+	reviewsPath := path + "/reviews"
+	cardVersions := []string{c1.ID + "@4", c2.ID + "@4"}
+
+	assertReviewAuthAndValidationHTTP(t, f, reviewsPath, coord, dev1, tip1, cardVersions)
+	submitFailedHTTPReviewRound(t, f, reviewsPath, coord, tip1, cardVersions)
+	c1, tip2, cardVersions2 := reworkCardForConfirmHTTPReview(t, f, path, coord, dev1, c1, c2)
+	rv2 := submitDegradedConfirmHTTPReview(t, f, reviewsPath, coord, tip2, cardVersions2)
+	retryDegradedAndCloseHTTPReview(t, f, path, reviewsPath, coord, tip2, cardVersions2, rv2.ID)
+	_ = c1
+}
+
+func assertReviewAuthAndValidationHTTP(t *testing.T, f *workAPI, reviewsPath string, coord, dev1 app.RequestCredential, tip1 string, cardVersions []string) {
+	t.Helper()
+	f.call(f.owner, "POST", reviewsPath, uuid.NewV4().String(), map[string]any{"revision": tip1, "verification": "v", "card_versions": cardVersions}, 403)
+	f.call(dev1, "POST", reviewsPath, uuid.NewV4().String(), map[string]any{"revision": tip1, "verification": "v", "card_versions": cardVersions}, 403)
+	f.call(dev1, "GET", reviewsPath, "", nil, 403)
+	f.call(dev1, "GET", reviewsPath+"/"+uuid.NewV4().String(), "", nil, 403)
+	f.call(coord, "GET", reviewsPath+"/not-a-uuid", "", nil, 400)
+	f.call(coord, "GET", reviewsPath+"/"+uuid.NewV4().String(), "", nil, 404)
+	f.call(coord, "POST", reviewsPath, uuid.NewV4().String(), map[string]any{"revision": tip1, "verification": "missing versions"}, 409)
+}
+
+func submitFailedHTTPReviewRound(t *testing.T, f *workAPI, reviewsPath string, coord app.RequestCredential, tip1 string, cardVersions []string) {
+	t.Helper()
+	reqKey1 := uuid.NewV4().String()
+	reqPayload1 := map[string]any{"revision": tip1, "verification": "integrated scenario", "card_versions": cardVersions}
+	raw1 := f.call(coord, "POST", reviewsPath, reqKey1, reqPayload1, 200)
+	if replay := f.call(coord, "POST", reviewsPath, reqKey1, reqPayload1, 200); !bytes.Equal(raw1, replay) {
+		t.Fatalf("expected byte-exact request-review replay")
+	}
+	f.call(coord, "POST", reviewsPath, reqKey1, map[string]any{"revision": tip1, "verification": "changed", "card_versions": cardVersions}, 409)
+	rv1 := workDecode[domain.RequestReview](t, raw1)
+	if rv1.Round != 1 || rv1.Profile != "hybrid" || rv1.State != domain.RequestReviewPending {
+		t.Fatalf("unexpected round 1: %+v", rv1)
+	}
+	claimed1, err := f.store.ClaimReview(t.Context(), f.project, 3)
+	if err != nil || claimed1 == nil {
+		t.Fatalf("ClaimReview 1: %+v %v", claimed1, err)
+	}
+	exit1 := 1
+	if _, err := f.store.FinishReview(t.Context(), claimed1, store.ReviewFinish{
+		State:       domain.RequestReviewFailed,
+		ExitCode:    &exit1,
+		GatePassed:  false,
+		GatingCount: 1,
+		Sources:     &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+		Findings: []domain.RequestReviewFinding{{
+			ID: "m1", File: "p1.txt", Line: 1, EndLine: 1, Severity: "major", Confidence: 95,
+			Title: "Bug in p1", Body: "Needs fix", Fix: "Write fixed", Verdict: "confirmed", Reason: "verified",
+			Sources: []string{"reviewer"}, Lenses: []string{"bugs"},
+		}},
+	}, 3); err != nil {
+		t.Fatal(err)
+	}
+	gotOwner1 := workDecode[domain.RequestReview](t, f.call(f.owner, "GET", reviewsPath+"/"+rv1.ID, "", nil, 200))
+	if gotOwner1.State != domain.RequestReviewFailed || len(gotOwner1.Findings) != 1 || gotOwner1.Findings[0].Severity != "major" {
+		t.Fatalf("unexpected owner review read: %+v", gotOwner1)
+	}
+}
+
+func reworkCardForConfirmHTTPReview(t *testing.T, f *workAPI, path string, coord, dev1 app.RequestCredential, c1, c2 domain.RequestCard) (domain.RequestCard, string, []string) {
+	t.Helper()
+	c1 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": c1.Version, "reason": "Fix major finding m1",
+	}, 200))
+	if c1.Revision != "" || c1.State != "development" {
+		t.Fatalf("expected cleared revision on return to development: %+v", c1)
+	}
+	shown := workDecode[domain.Request](t, f.call(coord, "GET", path, "", nil, 200))
+	tip2 := commitWorktreeFile(t, shown.Workspace.Path, "p1.txt", "fixed\n", "fix p1")
+	c1 = workDecode[domain.RequestCard](t, f.call(dev1, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "review", "expected_version": c1.Version, "revision": tip2,
+	}, 200))
+	c1 = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "done", "expected_version": c1.Version, "reason": "verified fix",
+	}, 200))
+	return c1, tip2, []string{c1.ID + "@" + strconv.FormatInt(c1.Version, 10), c2.ID + "@" + strconv.FormatInt(c2.Version, 10)}
+}
+
+func submitDegradedConfirmHTTPReview(t *testing.T, f *workAPI, reviewsPath string, coord app.RequestCredential, tip2 string, cardVersions2 []string) domain.RequestReview {
+	t.Helper()
+	rv2 := workDecode[domain.RequestReview](t, f.call(coord, "POST", reviewsPath, uuid.NewV4().String(), map[string]any{
+		"revision": tip2, "verification": "re-verified after fix", "card_versions": cardVersions2,
+	}, 200))
+	if rv2.Round != 2 || rv2.Profile != "hybrid-final" {
+		t.Fatalf("expected round 2 hybrid-final, got %+v", rv2)
+	}
+	claimed2, err := f.store.ClaimReview(t.Context(), f.project, 3)
+	if err != nil || claimed2 == nil {
+		t.Fatalf("ClaimReview 2: %+v %v", claimed2, err)
+	}
+	exit0 := 0
+	if _, err := f.store.FinishReview(t.Context(), claimed2, store.ReviewFinish{
+		State:      domain.RequestReviewDegraded,
+		ExitCode:   &exit0,
+		GatePassed: true,
+		Sources:    &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"peer"}},
+		StopReason: "degraded sources",
+	}, 3); err != nil {
+		t.Fatal(err)
+	}
+	return rv2
+}
+
+func retryDegradedAndCloseHTTPReview(t *testing.T, f *workAPI, path, reviewsPath string, coord app.RequestCredential, tip2 string, cardVersions2 []string, degradedID string) {
+	t.Helper()
+	f.call(coord, "POST", reviewsPath, uuid.NewV4().String(), map[string]any{
+		"revision": tip2, "verification": "blind retry", "card_versions": cardVersions2,
+	}, 409)
+	rv3 := workDecode[domain.RequestReview](t, f.call(coord, "POST", reviewsPath, uuid.NewV4().String(), map[string]any{
+		"revision": tip2, "verification": "explicit retry", "card_versions": cardVersions2, "retry_of": degradedID,
+	}, 200))
+	if rv3.Round != 3 || rv3.RetryOf != degradedID || rv3.Profile != "hybrid-final" {
+		t.Fatalf("unexpected retry review: %+v", rv3)
+	}
+	claimed3, err := f.store.ClaimReview(t.Context(), f.project, 3)
+	if err != nil || claimed3 == nil {
+		t.Fatalf("ClaimReview 3: %+v %v", claimed3, err)
+	}
+	exit1 := 1
+	if _, err := f.store.FinishReview(t.Context(), claimed3, store.ReviewFinish{
+		State:      domain.RequestReviewPassed,
+		ExitCode:   &exit1,
+		GatePassed: true,
+		Sources:    &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+	}, 3); err != nil {
+		t.Fatal(err)
+	}
+	page1 := workDecode[store.RequestPage](t, f.call(coord, "GET", reviewsPath+"?limit=2", "", nil, 200))
+	if len(page1.Items) != 2 || page1.NextAfter == 0 {
+		t.Fatalf("unexpected page 1: %+v", page1)
+	}
+	page2 := workDecode[store.RequestPage](t, f.call(f.owner, "GET", reviewsPath+"?after="+strconv.FormatInt(page1.NextAfter, 10)+"&limit=2", "", nil, 200))
+	if len(page2.Items) != 1 || page2.NextAfter != 0 {
+		t.Fatalf("unexpected page 2: %+v", page2)
+	}
+	closed := workDecode[domain.Request](t, f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": tip2, "verification": "verified after hybrid-final", "card_versions": cardVersions2,
+	}, 200))
+	if !closed.ReviewRequired || closed.Result == nil || closed.Result.Revision != tip2 {
+		t.Fatalf("unexpected closed request: %+v", closed)
+	}
+}
+
+func assertPreV13WorkRequestReceiptReplay(t *testing.T, f *workAPI, key, rawBody string) {
+	t.Helper()
+	var reqMap map[string]any
+	replayBefore := f.call(f.owner, "POST", "/acp/v1/requests", key, map[string]string{
+		"project_id": f.project, "goal": "Review visibility & HTTP lifecycle",
+	}, 200)
+	if err := json.Unmarshal(replayBefore, &reqMap); err != nil {
+		t.Fatal(err)
+	}
+	delete(reqMap, "review_required")
+	stripped, err := json.Marshal(reqMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.store = nil
+	db, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), "UPDATE mutation_receipts SET body=? WHERE key=?", stripped, key); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.reopen()
+	got := f.call(f.owner, "POST", "/acp/v1/requests", key, json.RawMessage(rawBody), 200)
+	if !bytes.Equal(got, stripped) {
+		t.Fatalf("expected byte-exact pre-v13 WorkRequestReceipt replay, got %s", got)
 	}
 }

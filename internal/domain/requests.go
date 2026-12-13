@@ -20,14 +20,15 @@ type RequestOutcome struct {
 }
 
 type Request struct {
-	ID          string            `json:"id"`
-	ProjectID   string            `json:"project_id"`
-	Goal        string            `json:"goal"`
-	State       string            `json:"state"`
-	Coordinator string            `json:"coordinator"`
-	Workspace   *RequestWorkspace `json:"workspace"`
-	Result      *RequestResult    `json:"result"`
-	CreatedAt   string            `json:"created_at"`
+	ID             string            `json:"id"`
+	ProjectID      string            `json:"project_id"`
+	Goal           string            `json:"goal"`
+	State          string            `json:"state"`
+	Coordinator    string            `json:"coordinator"`
+	ReviewRequired bool              `json:"review_required"`
+	Workspace      *RequestWorkspace `json:"workspace"`
+	Result         *RequestResult    `json:"result"`
+	CreatedAt      string            `json:"created_at"`
 }
 
 type VerifiedCard struct {

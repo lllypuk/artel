@@ -190,23 +190,55 @@ func (s *Store) ListRequestReviews(ctx context.Context, requestID string) ([]dom
 	return t.loadRequestReviews()
 }
 
-func (t *requestTx) effectiveReviewRequired() (bool, error) {
+func projectReviewModeTx(ctx context.Context, tx *sql.Tx, projectID string) (domain.ReviewMode, error) {
+	hasProj, err := hasColumn(ctx, tx, "projects", "review_mode")
+	if err != nil || !hasProj {
+		return domain.ReviewModeCoordinator, err
+	}
+	var raw string
+	if err := tx.QueryRowContext(ctx, "SELECT review_mode FROM projects WHERE id=?", projectID).Scan(&raw); err != nil {
+		return domain.ReviewModeCoordinator, err
+	}
+	if raw == string(domain.ReviewModeRevmux) {
+		return domain.ReviewModeRevmux, nil
+	}
+	return domain.ReviewModeCoordinator, nil
+}
+
+func (t *requestTx) loadReviewFlags() (reqRequired bool, projMode string, ok bool, err error) {
 	hasReq, err := hasColumn(t.ctx, t.tx, "work_requests", "review_required")
 	if err != nil {
-		return false, err
+		return false, "", false, err
 	}
 	hasProj, err := hasColumn(t.ctx, t.tx, "projects", "review_mode")
 	if err != nil {
-		return false, err
+		return false, "", false, err
 	}
 	if !hasReq || !hasProj {
-		return false, nil
+		return false, "", false, nil
 	}
-	var reqRequired bool
-	var projMode string
 	err = t.tx.QueryRowContext(t.ctx, `SELECT r.review_required, p.review_mode
  FROM work_requests r JOIN projects p ON p.id=r.project_id WHERE r.id=?`, t.RequestID).Scan(&reqRequired, &projMode)
 	if err != nil {
+		return false, "", false, err
+	}
+	return reqRequired, projMode, true, nil
+}
+
+func (t *requestTx) resolvedReviewRequired() (bool, error) {
+	reqRequired, projMode, ok, err := t.loadReviewFlags()
+	if err != nil || !ok {
+		return false, err
+	}
+	if t.request.State == "done" {
+		return reqRequired, nil
+	}
+	return reqRequired || projMode == string(domain.ReviewModeRevmux), nil
+}
+
+func (t *requestTx) effectiveReviewRequired() (bool, error) {
+	reqRequired, projMode, ok, err := t.loadReviewFlags()
+	if err != nil || !ok {
 		return false, err
 	}
 	return reqRequired || projMode == string(domain.ReviewModeRevmux), nil
@@ -822,6 +854,31 @@ func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, rv *domain.Reque
 	}
 }
 
+func normalizeReviewFindings(in []domain.RequestReviewFinding) []domain.RequestReviewFinding {
+	out := make([]domain.RequestReviewFinding, len(in))
+	for i, f := range in {
+		if f.Sources == nil {
+			f.Sources = []string{}
+		}
+		if f.Lenses == nil {
+			f.Lenses = []string{}
+		}
+		out[i] = f
+	}
+	return out
+}
+
+func normalizeReviewSources(in *domain.RequestReviewSources) *domain.RequestReviewSources {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if out.Degraded == nil {
+		out.Degraded = []string{}
+	}
+	return &out
+}
+
 // FinishReview atomically commits the outcome of a running review and schedules
 // coordinator wakeup or owner-facing block notices in the same transaction.
 func (s *Store) FinishReview(ctx context.Context, claimed *ClaimedReview, finish ReviewFinish, maxRounds int) (domain.RequestReview, error) {
@@ -860,15 +917,13 @@ func (s *Store) FinishReview(ctx context.Context, claimed *ClaimedReview, finish
 		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	findings := finish.Findings
-	if findings == nil {
-		findings = []domain.RequestReviewFinding{}
-	}
+	findings := normalizeReviewFindings(finish.Findings)
+	sources := normalizeReviewSources(finish.Sources)
 	rv.State = finish.State
 	rv.ExitCode = finish.ExitCode
 	rv.GatePassed = finish.GatePassed
 	rv.GatingCount = finish.GatingCount
-	rv.Sources = finish.Sources
+	rv.Sources = sources
 	rv.Findings = findings
 	rv.OpenQuestions = finish.OpenQuestions
 	rv.FindingsTruncated = finish.FindingsTruncated

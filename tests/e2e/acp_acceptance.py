@@ -21,12 +21,15 @@ class Acceptance:
     def __init__(self, root):
         self.root = root
         self.repo = root / "repo"
+        self.review_repo = root / "review-repo"
         self.token = root / "private/owner.token"
         self.config = root / "private/acp.json"
         self.invocation_log = root / "adapter-invocations.jsonl"
+        self.revmux_log = root / "revmux-invocations.jsonl"
         self.owner_dirty_readme = "base\nowner-dirty-edit\n"
         self.owner_untracked = "owner-scratch\n"
-        for name in ("repo", "private", "owner-home", "coordinator", "developer", "tmp"):
+        for name in ("repo", "review-repo", "private", "owner-home", "coordinator", "developer",
+                     "tmp", "bin", "revmux-config", "revmux-home"):
             (root / name).mkdir(mode=0o700)
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "owner-home"),
                     "TMPDIR": str(root / "tmp"), "GIT_CONFIG_NOSYSTEM": "1"}
@@ -37,8 +40,18 @@ class Acceptance:
         self.base_head = self.git("rev-parse", "HEAD").strip()
         self.base_branch = self.git("symbolic-ref", "--short", "HEAD").strip()
 
+        self.git_in(self.review_repo, "init", "-q")
+        (self.review_repo / "README.txt").write_text("base\n", encoding="utf-8")
+        self.git_in(self.review_repo, "add", "README.txt")
+        self.git_in(self.review_repo, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid",
+                    "commit", "-qm", "base")
+        self.review_base_head = self.git_in(self.review_repo, "rev-parse", "HEAD").strip()
+
+    def git_in(self, repo, *args):
+        return subprocess.check_output(["git", *args], cwd=repo, env=self.env, text=True, timeout=5)
+
     def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True, timeout=5)
+        return self.git_in(self.repo, *args)
 
     @contextmanager
     def daemon(self, configured=True):
@@ -63,29 +76,210 @@ class Acceptance:
                         process.kill()
                         raise
 
+    def owner_http(self, method, path, body):
+        conn = http.client.HTTPConnection(self.endpoint.removeprefix("http://"), timeout=5)
+        try:
+            conn.request(method, path, json.dumps(body),
+                         {"Authorization": "Bearer " + self.token.read_text().strip(),
+                          "Idempotency-Key": str(uuid.uuid4()), "Content-Type": "application/json"})
+            response = conn.getresponse()
+            raw = response.read().decode("utf-8")
+            return response.status, json.loads(raw)
+        finally:
+            conn.close()
+
+    def write_fake_revmux(self):
+        script_path = self.root / "bin/fake-revmux"
+        script = f"""#!{sys.executable}
+import json, os, re, subprocess, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+def flag_val(prefix):
+    for a in argv:
+        if a.startswith(prefix):
+            return a[len(prefix):]
+    return ""
+
+assert "--force" not in argv and "--markdown" not in argv, argv
+task = flag_val("--task=")
+run_name = flag_val("--run=")
+tasks_dir = flag_val("--tasks-dir=")
+workdir = flag_val("--workdir=")
+profile = flag_val("--profile=")
+
+if argv and argv[-1] == "new":
+    task_dir = os.path.join(tasks_dir, task)
+    round_dir = os.path.join(task_dir, run_name)
+    input_dir = os.path.join(round_dir, "input")
+    os.makedirs(input_dir, exist_ok=True)
+    task_file = os.path.join(task_dir, "task.md")
+    created = ["round_dir", "input_dir"]
+    if not os.path.exists(task_file):
+        Path(task_file).write_text("# template\\n", encoding="utf-8")
+        created.extend(["task_dir", "task_file"])
+    print(json.dumps({{
+        "task_dir": task_dir,
+        "task_file": task_file,
+        "round_dir": round_dir,
+        "input_dir": input_dir,
+        "scope": os.path.join(input_dir, "scope.md"),
+        "goal": os.path.join(input_dir, "goal.md"),
+        "created": created,
+    }}))
+    sys.exit(0)
+
+assert "--no-tui" in argv and "--codex-sandbox=read-only" in argv, argv
+input_dir = Path(tasks_dir) / task / run_name / "input"
+scope = (input_dir / "scope.md").read_text(encoding="utf-8")
+goal = (input_dir / "goal.md").read_text(encoding="utf-8")
+base_m = re.search(r"- Base: `([0-9a-f]+)`", scope)
+head_m = re.search(r"- Head: `([0-9a-f]+)`", scope)
+assert base_m and head_m, scope
+base_sha, head_sha = base_m.group(1), head_m.group(1)
+
+with open({repr(str(self.revmux_log))}, "a", encoding="utf-8") as logf:
+    logf.write(json.dumps({{
+        "task": task, "run": run_name, "profile": profile,
+        "base": base_sha, "head": head_sha, "goal": goal, "scope": scope,
+    }}) + "\\n")
+
+if "Review clean 3-card:" in goal:
+    assert profile == "hybrid" and run_name == "01-initial", (profile, run_name)
+    for expected_file in ("card1.txt", "card2.txt", "card3.txt", "integration.txt"):
+        assert expected_file in scope, scope
+    print(json.dumps({{
+        "scope": {{"task": task, "run": run_name}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": []}},
+        "findings": [{{
+            "id": "minor-1", "file": "integration.txt", "line": 1, "end_line": 1,
+            "severity": "minor", "confidence": 75, "title": "Style note",
+            "body": "Optional formatting", "fix": "Keep as is",
+            "verdict": "confirmed", "reason": "non-gating",
+            "sources": ["reviewer"], "lenses": ["quality"]
+        }}],
+        "open_questions": [],
+        "gate_passed": True,
+        "gating_count": 0,
+    }}))
+    sys.exit(1)
+
+if "Review rework major:" in goal:
+    if run_name == "01-initial":
+        assert profile == "hybrid", profile
+        print(json.dumps({{
+            "scope": {{"task": task, "run": run_name}},
+            "sources": {{"expected": 2, "reported": 2, "degraded": []}},
+            "findings": [{{
+                "id": "major-1", "file": "a.txt", "line": 1, "end_line": 1,
+                "severity": "major", "confidence": 95, "title": "Buggy a.txt",
+                "body": "Contains v1-buggy", "fix": "Write v2-fixed",
+                "verdict": "confirmed", "reason": "verified",
+                "sources": ["reviewer"], "lenses": ["bugs"]
+            }}],
+            "open_questions": [],
+            "gate_passed": False,
+            "gating_count": 1,
+        }}))
+        sys.exit(1)
+    assert profile == "hybrid-final" and run_name == "02-after-fix", (profile, run_name)
+    fixed_content = subprocess.check_output(["git", "-C", workdir, "show", f"{{head_sha}}:a.txt"], text=True)
+    assert fixed_content == "v2-fixed\\n", repr(fixed_content)
+    print(json.dumps({{
+        "scope": {{"task": task, "run": run_name}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": []}},
+        "findings": [],
+        "open_questions": [],
+        "gate_passed": True,
+        "gating_count": 0,
+    }}))
+    sys.exit(0)
+
+if "Review degraded retry:" in goal:
+    assert profile == "hybrid", profile
+    if run_name == "01-initial":
+        print(json.dumps({{
+            "scope": {{"task": task, "run": run_name}},
+            "sources": {{"expected": 2, "reported": 1, "degraded": ["peer"]}},
+            "findings": [],
+            "open_questions": [],
+            "gate_passed": False,
+            "gating_count": 0,
+        }}))
+        sys.exit(1)
+    assert run_name == "02-retry", run_name
+    print(json.dumps({{
+        "scope": {{"task": task, "run": run_name}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": []}},
+        "findings": [],
+        "open_questions": [],
+        "gate_passed": True,
+        "gating_count": 0,
+    }}))
+    sys.exit(0)
+
+raise AssertionError(f"unexpected review goal: {{goal}}")
+"""
+        script_path.write_text(script, encoding="utf-8")
+        script_path.chmod(0o700)
+        return script_path
+
     def bootstrap(self):
+        fake_revmux = self.write_fake_revmux()
         with self.daemon(configured=False):
-            conn = http.client.HTTPConnection(self.endpoint.removeprefix("http://"), timeout=5)
-            try:
-                conn.request("POST", "/v1/projects", json.dumps({"name": "ACP fixture", "root_path": str(self.repo)}),
-                             {"Authorization": "Bearer " + self.token.read_text().strip(),
-                              "Idempotency-Key": str(uuid.uuid4()), "Content-Type": "application/json"})
-                response = conn.getresponse()
-                assert response.status == 201, response.status
-                self.project = json.load(response)["id"]
-            finally:
-                conn.close()
+            status, proj1 = self.owner_http("POST", "/v1/projects", {"name": "ACP fixture", "root_path": str(self.repo)})
+            assert status == 201 and proj1["review_mode"] == "coordinator", (status, proj1)
+            self.project = proj1["id"]
+
+            status, proj2 = self.owner_http("POST", "/v1/projects", {"name": "ACP revmux fixture", "root_path": str(self.review_repo)})
+            assert status == 201 and proj2["review_mode"] == "coordinator", (status, proj2)
+            self.review_project = proj2["id"]
+            status, updated = self.owner_http("PATCH", f"/v1/projects/{self.review_project}", {"review_mode": "revmux", "expected_version": 1})
+            assert status == 200 and updated["version"] == 2 and updated["review_mode"] == "revmux", (status, updated)
+
+            snap = json.loads(subprocess.check_output(
+                [BIN / "artelctl", "snapshot", "--json", "--endpoint", self.endpoint, "--token-file", self.token],
+                env=self.env, text=True, timeout=15))
+            modes = {p["id"]: p["review_mode"] for p in snap["projects"]}
+            assert modes == {self.project: "coordinator", self.review_project: "revmux"}, modes
+
         command = [sys.executable, "-B", str(AGENT), "acceptance", str(self.invocation_log)]
         profiles = {role: {"command": command, "home": str(self.root / role), "model": model}
                     for role, model in (("coordinator", "gpt-6.2-astra"), ("developer", "gemini-pro-orchestrator-neon"))}
         profiles["coordinator"]["level"] = {"id": "reasoning_effort", "value": "high"}
-        self.config.write_text(json.dumps({"artelctl": str(BIN / "artelctl"), "projects": {self.project: profiles}}))
+        review_profiles = dict(profiles)
+        review_profiles["review"] = {
+            "binary": str(fake_revmux),
+            "config_dir": str(self.root / "revmux-config"),
+            "home": str(self.root / "revmux-home"),
+            "path_dirs": [str(Path(sys.executable).parent)],
+            "timeout_seconds": 30,
+            "initial_profile": "hybrid",
+            "confirm_profile": "hybrid-final",
+            "max_rounds": 3,
+        }
+        self.config.write_text(json.dumps({
+            "artelctl": str(BIN / "artelctl"),
+            "projects": {self.project: profiles, self.review_project: review_profiles},
+        }))
         self.config.chmod(0o600)
 
     def cli(self, command, *args):
         # A fresh process exits after every call, including request creation.
         return json.loads(subprocess.check_output([BIN / "artelctl", "requests", command, "--endpoint", self.endpoint,
-                                                   "--token-file", self.token, *args], env=self.env, timeout=5))
+                                                   "--token-file", self.token, *args], env=self.env, timeout=15))
+
+    def cli_raw(self, cred_flag, cred_path, command, *args):
+        return subprocess.run(
+            [BIN / "artelctl", "requests", command, "--endpoint", self.endpoint, cred_flag, str(cred_path), *args],
+            env=self.env, text=True, capture_output=True, timeout=15, check=False,
+        )
+
+    def revmux_calls(self, request):
+        if not self.revmux_log.exists():
+            return []
+        entries = [json.loads(line) for line in self.revmux_log.read_text(encoding="utf-8").splitlines() if line]
+        return [entry for entry in entries if entry["task"].startswith(f"artel-{request}")]
 
     def stats(self, command, *args):
         return json.loads(subprocess.check_output([BIN / "artelctl", "stats", command, "--endpoint", self.endpoint,
@@ -117,8 +311,8 @@ class Acceptance:
     def items(self, command, request, *args):
         return self.cli(command, "--request", request, *args)["items"]
 
-    def wait(self, request, read):
-        deadline = time.monotonic() + 20
+    def wait(self, request, read, timeout=20):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             value = read()
             if value:
@@ -375,6 +569,85 @@ class Acceptance:
         assert len(coord_proj["groups"]) == 1 and coord_proj["groups"][0]["key"]["profile_key"] == state["coord_pk"]
         assert len(dev_proj["groups"]) == 1 and dev_proj["groups"][0]["key"]["profile_key"] == state["dev_pk"]
 
+    def verify_revmux_reviews(self):
+        # 1) Three-card request + integration commit passes with one minor-only hybrid run.
+        clean_req = self.cli("create", "--project", self.review_project,
+                             "--goal", "Review clean 3-card: integrate three cards")["id"]
+        assert self.cli("show", "--request", clean_req)["review_required"] is True
+        clean_res = self.wait(clean_req, lambda: self.cli("result", "--request", clean_req)["result"], timeout=45)
+        self.wait_idle(clean_req)
+        assert len(clean_res["cards"]) == 3
+        clean_reviews = self.items("reviews", clean_req)
+        assert len(clean_reviews) == 1
+        cr = clean_reviews[0]
+        assert cr["state"] == "passed" and cr["profile"] == "hybrid" and cr["exit_code"] == 1
+        assert cr["gate_passed"] is True and cr["gating_count"] == 0
+        assert cr["base_revision"] == self.review_base_head and cr["head_revision"] == clean_res["revision"]
+        assert cr["sources"] == {"expected": 2, "reported": 2, "degraded": []}
+        assert len(cr["findings"]) == 1 and cr["findings"][0]["severity"] == "minor"
+        assert self.cli("review", "--request", clean_req, "--review", cr["id"]) == cr
+        assert len(self.revmux_calls(clean_req)) == 1
+
+        # Verify CLI authorization boundaries against owner and developer credentials.
+        dev_cred = self.root / "private/dev-boundary.grant"
+        subprocess.check_call([BIN / "artelctl", "requests", "credential", "--endpoint", self.endpoint,
+                               "--token-file", self.token, "--request", clean_req,
+                               "--participant", clean_res["cards"][0]["card_id"], "--output", dev_cred],
+                              env=self.env, timeout=15)
+        assert self.cli_raw("--agent-file", dev_cred, "request-review", "--revision", clean_res["revision"], "--verification", "x").returncode == 1
+        assert self.cli_raw("--agent-file", dev_cred, "reviews").returncode == 1
+        assert self.cli_raw("--agent-file", dev_cred, "review", "--review", cr["id"]).returncode == 1
+        assert self.cli_raw("--token-file", self.token, "request-review", "--request", clean_req,
+                            "--revision", clean_res["revision"], "--verification", "owner blocked").returncode == 1
+
+        # 2) Major finding -> owner/coordinator inspect findings -> return done->dev -> fix -> hybrid-final close.
+        rework_req = self.cli("create", "--project", self.review_project,
+                              "--goal", "Review rework major: fix blocking finding")["id"]
+        rework_res = self.wait(rework_req, lambda: self.cli("result", "--request", rework_req)["result"], timeout=45)
+        self.wait_idle(rework_req)
+        rework_reviews = self.items("reviews", rework_req)
+        assert len(rework_reviews) == 2
+        r1, r2 = rework_reviews
+        assert r1["state"] == "failed" and r1["profile"] == "hybrid" and r1["gating_count"] == 1
+        assert r1["base_revision"] == self.review_base_head and r1["head_revision"] != rework_res["revision"]
+        assert r1["findings"][0]["severity"] == "major" and r1["findings"][0]["file"] == "a.txt"
+        assert r2["state"] == "passed" and r2["profile"] == "hybrid-final" and r2["gating_count"] == 0
+        assert r2["base_revision"] == self.review_base_head and r2["head_revision"] == rework_res["revision"]
+        assert self.cli("review", "--request", rework_req, "--review", r1["id"]) == r1
+        assert self.cli("review", "--request", rework_req, "--review", r2["id"]) == r2
+        card_a = next(c for c in self.items("cards", rework_req) if c["title"] == "Card A")
+        transitions = self.items("transitions", rework_req, "--card", card_a["id"])
+        assert any(tr["from"] == "done" and tr["to"] == "development" and tr["author"] == "coordinator" for tr in transitions), transitions
+        assert self.stats("task", "--request", rework_req, "--card", card_a["id"])["quality"]["rework_returns"] == 1
+        assert [c["profile"] for c in self.revmux_calls(rework_req)] == ["hybrid", "hybrid-final"]
+
+        # 3) Degraded incomplete report -> owner notice -> explicit retry-of -> pass and close.
+        deg_req = self.cli("create", "--project", self.review_project,
+                           "--goal", "Review degraded retry: explicit retry after incomplete report")["id"]
+        deg_res = self.wait(deg_req, lambda: self.cli("result", "--request", deg_req)["result"], timeout=45)
+        self.wait_idle(deg_req)
+        deg_reviews = self.items("reviews", deg_req)
+        assert len(deg_reviews) == 2
+        d1, d2 = deg_reviews
+        assert d1["state"] == "degraded" and d1["sources"] == {"expected": 2, "reported": 1, "degraded": ["peer"]}
+        assert d2["state"] == "passed" and d2["retry_of"] == d1["id"] and d2["head_revision"] == deg_res["revision"]
+        deg_notices = [m for m in self.items("channel", deg_req) if m["author"] == "arteld" and m["recipient"] == "owner"]
+        assert len(deg_notices) == 1 and "degraded sources: peer" in deg_notices[0]["text"], deg_notices
+        assert str(self.root) not in deg_notices[0]["text"] and self.token.read_text().strip() not in deg_notices[0]["text"]
+        assert len(self.revmux_calls(deg_req)) == 2
+
+    def verify_closed_visibility_after_project_upgrade(self):
+        # Closed coordinator-mode requests keep review_required=false even after switching project to revmux.
+        listed_before = self.cli("list", "--project", self.project)["items"]
+        closed_coord_id = next(item["id"] for item in listed_before if item["state"] == "done" and item["review_required"] is False)
+        status, upgraded = self.owner_http("PATCH", f"/v1/projects/{self.project}", {"review_mode": "revmux", "expected_version": 1})
+        assert status == 200 and upgraded["review_mode"] == "revmux"
+        assert self.cli("show", "--request", closed_coord_id)["review_required"] is False
+        listed_after = {item["id"]: item for item in self.cli("list", "--project", self.project)["items"]}
+        assert listed_after[closed_coord_id]["review_required"] is False
+        new_after = self.cli("create", "--project", self.project, "--goal", "Visibility check after upgrade")
+        assert new_after["review_required"] is True
+
     def run(self):
         self.bootstrap()
         with self.daemon() as process:
@@ -394,10 +667,13 @@ class Acceptance:
             loss = self.finish_worktree_interleaving_and_trigger_loss(state)
         with self.daemon():
             self.verify_after_loss_restart(state, loss)
+            self.verify_revmux_reviews()
+        with self.daemon(configured=False):
+            self.verify_closed_visibility_after_project_upgrade()
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="artel-acp-e2e-") as directory:
         os.umask(0o077)
         Acceptance(Path(directory).resolve()).run()
-    print("ACP CLI acceptance passed (review return, interrupted handoff, addressed owner decision, isolated request worktrees, restart and workspace loss)")
+    print("ACP CLI acceptance passed (review return, interrupted handoff, addressed owner decision, isolated request worktrees, restart, workspace loss, and mandatory revmux review)")

@@ -493,7 +493,19 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 		if err := t.writableProject(in.ProjectID); err != nil {
 			return nil, err
 		}
-		r := domain.Request{ID: uuid.NewV4().String(), ProjectID: in.ProjectID, Goal: in.Goal, State: "todo", Coordinator: domain.Coordinator, CreatedAt: t.now}
+		mode, err := projectReviewModeTx(t.ctx, t.tx, in.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		r := domain.Request{
+			ID:             uuid.NewV4().String(),
+			ProjectID:      in.ProjectID,
+			Goal:           in.Goal,
+			State:          "todo",
+			Coordinator:    domain.Coordinator,
+			ReviewRequired: mode == domain.ReviewModeRevmux,
+			CreatedAt:      t.now,
+		}
 		return r, t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID)
 	}
 	if err := t.writableProject(t.request.ProjectID); err != nil {
@@ -561,6 +573,7 @@ func (t *requestTx) persistStartedRequest() (any, error) {
 			reviewRequired = 1
 		}
 	}
+	t.request.ReviewRequired = reviewRequired == 1
 	switch {
 	case hasStartedAt && hasReviewReq:
 		return t.request, t.write("UPDATE work_requests SET record=?, started_at=?, review_required=? WHERE id=?", t.request, t.now, reviewRequired, t.RequestID)
@@ -610,8 +623,13 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	if err := t.validateCloseReview(storeWS, hasWS, in.Revision, cards); err != nil {
 		return nil, err
 	}
+	required, err := t.effectiveReviewRequired()
+	if err != nil {
+		return nil, err
+	}
 	ws := domainRequestWorkspace(storeWS, hasWS)
 	t.request.State = "done"
+	t.request.ReviewRequired = required
 	t.request.Workspace = ws
 	t.request.Result = &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Author: t.Actor, CreatedAt: t.now}
 	return t.request, t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID)

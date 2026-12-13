@@ -35,7 +35,12 @@ func (s *Store) ReadRequest(ctx context.Context, target RequestTarget, q Request
 		if err != nil {
 			return nil, err
 		}
+		reviewRequired, err := t.resolvedReviewRequired()
+		if err != nil {
+			return nil, err
+		}
 		t.request.Workspace = domainRequestWorkspace(ws, found)
+		t.request.ReviewRequired = reviewRequired
 		return t.request, nil
 	case "card":
 		return t.card(t.CardID)
@@ -117,11 +122,27 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 	if !observerUUID(q.ProjectID) {
 		return out, domain.Invalid("project UUID required")
 	}
-	rows, err := t.tx.QueryContext(t.ctx, `SELECT r.rowid, r.record, w.base_revision, w.branch, w.worktree_path, w.state
+	hasReviewReq, err := hasColumn(t.ctx, t.tx, "work_requests", "review_required")
+	if err != nil {
+		return out, err
+	}
+	hasProjMode, err := hasColumn(t.ctx, t.tx, "projects", "review_mode")
+	if err != nil {
+		return out, err
+	}
+	hasReviewCols := hasReviewReq && hasProjMode
+	query := `SELECT r.rowid, r.record, w.base_revision, w.branch, w.worktree_path, w.state, 0, 'coordinator'
  FROM work_requests r
  LEFT JOIN request_workspaces w ON w.request_id=r.id
- WHERE r.project_id=? AND r.rowid>? ORDER BY r.rowid LIMIT ?`,
-		q.ProjectID, q.After, q.Limit+1)
+ WHERE r.project_id=? AND r.rowid>? ORDER BY r.rowid LIMIT ?`
+	if hasReviewCols {
+		query = `SELECT r.rowid, r.record, w.base_revision, w.branch, w.worktree_path, w.state, r.review_required, p.review_mode
+ FROM work_requests r
+ JOIN projects p ON p.id=r.project_id
+ LEFT JOIN request_workspaces w ON w.request_id=r.id
+ WHERE r.project_id=? AND r.rowid>? ORDER BY r.rowid LIMIT ?`
+	}
+	rows, err := t.tx.QueryContext(t.ctx, query, q.ProjectID, q.After, q.Limit+1)
 	if err != nil {
 		return out, err
 	}
@@ -134,12 +155,21 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 		}
 		var data []byte
 		var baseRev, branch, wtPath, wsState sql.NullString
-		if err := rows.Scan(&cursor, &data, &baseRev, &branch, &wtPath, &wsState); err != nil {
+		var reqRequired bool
+		var projMode string
+		if err := rows.Scan(&cursor, &data, &baseRev, &branch, &wtPath, &wsState, &reqRequired, &projMode); err != nil {
 			return out, err
 		}
 		var req domain.Request
 		if err := json.Unmarshal(data, &req); err != nil {
 			return out, err
+		}
+		if hasReviewCols {
+			if req.State == "done" {
+				req.ReviewRequired = reqRequired
+			} else {
+				req.ReviewRequired = reqRequired || projMode == string(domain.ReviewModeRevmux)
+			}
 		}
 		if baseRev.Valid {
 			req.Workspace = &domain.RequestWorkspace{
