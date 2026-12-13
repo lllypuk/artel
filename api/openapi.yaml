@@ -559,11 +559,17 @@ paths:
     parameters: [{$ref: '#/components/parameters/WorkNotificationID'}]
     get:
       operationId: getWorkRequestNotification
-      description: Owner-only read of one notification record together with its chronological delivery attempt history.
+      description: >-
+        Owner-only read of one notification record together with a bounded chronological page of
+        its delivery attempt history (attempts_after, attempts_limit; attempts_limit=0 omits
+        attempt rows and reports only notification state and has_more_attempts).
       security: [{owner: []}]
+      parameters:
+        - {name: attempts_after, in: query, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: attempts_limit, in: query, schema: {type: integer, minimum: 0, maximum: 500, default: 100}}
       responses:
         '200':
-          description: Notification state and attempt history
+          description: Notification state and bounded attempt history page
           content:
             application/json:
               schema: {$ref: '#/components/schemas/RequestNotificationDetail'}
@@ -651,7 +657,8 @@ paths:
     post:
       operationId: resolveWorkRequestNotification
       description: >-
-        Owner-only explicit recovery for stuck delivering or unknown notifications. A live
+        Owner-only explicit recovery for in-flight delivering (only after confirming the original
+        receiver and child process have exited) or unknown notifications. A live
         delivering notification may transition only to unknown (action="unknown"), fencing the
         open attempt as abandoned_attempt so late completions fail with HTTP 409. An unknown
         notification may be resolved to pending (strictly rejected if superseded_at is set or
@@ -1784,10 +1791,12 @@ components:
     RequestNotificationDetail:
       type: object
       additionalProperties: false
-      required: [notification, attempts]
+      required: [notification, attempts, next_attempts_after, has_more_attempts]
       properties:
         notification: {$ref: '#/components/schemas/RequestNotification'}
         attempts: {type: array, items: {$ref: '#/components/schemas/NotificationAttempt'}}
+        next_attempts_after: {type: integer, minimum: 0}
+        has_more_attempts: {type: boolean}
     ClaimNotification:
       type: object
       additionalProperties: false

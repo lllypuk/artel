@@ -213,24 +213,74 @@ func loadAttemptByIDTx(ctx context.Context, tx *sql.Tx, notificationID, attemptI
 	return a, err
 }
 
-func loadAttemptsForNotificationTx(ctx context.Context, tx *sql.Tx, notificationID string) ([]domain.NotificationAttempt, error) {
+const (
+	defaultNotificationAttemptsLimit = 100
+	maxNotificationAttemptsLimit     = 500
+)
+
+// NotificationDetailQuery configures bounded chronological attempt pagination on
+// notification detail reads. Set HasAttemptsLimit=true and AttemptsLimit=0 to
+// omit attempt rows and check only notification state and HasMoreAttempts.
+type NotificationDetailQuery struct {
+	AttemptsAfter    int
+	AttemptsLimit    int
+	HasAttemptsLimit bool
+}
+
+func normalizeNotificationDetailQuery(q NotificationDetailQuery) (int, int, error) {
+	if q.AttemptsAfter < 0 {
+		return 0, 0, domain.Invalid("non-negative attempts_after required")
+	}
+	limit := q.AttemptsLimit
+	if !q.HasAttemptsLimit && limit == 0 {
+		limit = defaultNotificationAttemptsLimit
+	}
+	if limit < 0 || limit > maxNotificationAttemptsLimit {
+		return 0, 0, domain.Invalid("attempts_limit must be between 0 and 500")
+	}
+	return q.AttemptsAfter, limit, nil
+}
+
+func loadAttemptsPageForNotificationTx(ctx context.Context, tx *sql.Tx, notificationID string, after, limit int) ([]domain.NotificationAttempt, int, bool, error) {
+	out := []domain.NotificationAttempt{}
+	if limit == 0 {
+		var exists int
+		err := tx.QueryRowContext(ctx,
+			`SELECT EXISTS(SELECT 1 FROM request_notification_attempts WHERE notification_id=? AND attempt_number>?)`,
+			notificationID, after).Scan(&exists)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		return out, after, exists != 0, nil
+	}
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at
- FROM request_notification_attempts WHERE notification_id=? ORDER BY attempt_number`,
-		notificationID)
+ FROM request_notification_attempts WHERE notification_id=? AND attempt_number>? ORDER BY attempt_number LIMIT ?`,
+		notificationID, after, limit+1)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	defer func() { _ = rows.Close() }()
-	out := []domain.NotificationAttempt{}
+	hasMore := false
 	for rows.Next() {
+		if len(out) == limit {
+			hasMore = true
+			break
+		}
 		a, err := scanNotificationAttempt(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	nextAfter := after
+	if len(out) > 0 {
+		nextAfter = out[len(out)-1].AttemptNumber
+	}
+	return out, nextAfter, hasMore, nil
 }
 
 func loadWorkRequestTx(ctx context.Context, tx *sql.Tx, requestID string) (domain.Request, error) {
@@ -1103,10 +1153,20 @@ func (s *Store) ListNotifications(ctx context.Context, q NotificationQuery) (Not
 	return page, nil
 }
 
-// GetNotification returns one notification and its recorded delivery attempts.
+// GetNotification returns one notification and the first bounded page of its recorded delivery attempts.
 func (s *Store) GetNotification(ctx context.Context, notificationID string) (domain.RequestNotificationDetail, error) {
+	return s.GetNotificationPage(ctx, notificationID, NotificationDetailQuery{})
+}
+
+// GetNotificationPage returns one notification together with a bounded
+// chronological page of delivery attempts strictly after q.AttemptsAfter.
+func (s *Store) GetNotificationPage(ctx context.Context, notificationID string, q NotificationDetailQuery) (domain.RequestNotificationDetail, error) {
 	if !observerUUID(notificationID) {
 		return domain.RequestNotificationDetail{}, domain.Invalid("canonical notification UUID required")
+	}
+	after, limit, err := normalizeNotificationDetailQuery(q)
+	if err != nil {
+		return domain.RequestNotificationDetail{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -1117,11 +1177,16 @@ func (s *Store) GetNotification(ctx context.Context, notificationID string) (dom
 	if err != nil {
 		return domain.RequestNotificationDetail{}, err
 	}
-	attempts, err := loadAttemptsForNotificationTx(ctx, tx, notificationID)
+	attempts, nextAfter, hasMore, err := loadAttemptsPageForNotificationTx(ctx, tx, notificationID, after, limit)
 	if err != nil {
 		return domain.RequestNotificationDetail{}, err
 	}
-	return domain.RequestNotificationDetail{Notification: n, Attempts: attempts}, nil
+	return domain.RequestNotificationDetail{
+		Notification:      n,
+		Attempts:          attempts,
+		NextAttemptsAfter: nextAfter,
+		HasMoreAttempts:   hasMore,
+	}, nil
 }
 
 func validateClaimNotificationInput(notificationID, key string, in ClaimNotificationInput) error {

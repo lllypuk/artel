@@ -23,34 +23,39 @@ import (
 const notificationsUsage = "artelctl notifications bind|binding|unbind|list|show|confirm|resolve|receive [flags]\nRun artelctl notifications COMMAND --help for its options."
 
 type notificationsCLIOptions struct {
-	endpoint        string
-	tokenPath       string
-	requestID       string
-	projectID       string
-	bindingID       string
-	notificationID  string
-	clientName      string
-	sessionID       string
-	state           string
-	kind            string
-	action          string
-	requestKey      string
-	cursorFile      string
-	receiverID      string
-	codexBin        string
-	codexTimeout    time.Duration
-	retryInterval   time.Duration
-	expectedVersion int64
-	hasExpectedVer  bool
-	activeOnly      bool
-	after           int64
-	limit           int
+	endpoint         string
+	tokenPath        string
+	requestID        string
+	projectID        string
+	bindingID        string
+	notificationID   string
+	clientName       string
+	sessionID        string
+	state            string
+	kind             string
+	action           string
+	requestKey       string
+	cursorFile       string
+	receiverID       string
+	codexBin         string
+	codexTimeout     time.Duration
+	retryInterval    time.Duration
+	expectedVersion  int64
+	hasExpectedVer   bool
+	activeOnly       bool
+	after            int64
+	limit            int
+	attemptsAfter    int
+	attemptsLimit    int
+	hasAttemptsLimit bool
 }
 
 type notificationShowOutput struct {
-	Notification domain.RequestNotification   `json:"notification"`
-	Attempts     []domain.NotificationAttempt `json:"attempts"`
-	Recovery     *notifications.RecoveryGuide `json:"recovery,omitempty"`
+	Notification      domain.RequestNotification   `json:"notification"`
+	Attempts          []domain.NotificationAttempt `json:"attempts"`
+	NextAttemptsAfter int                          `json:"next_attempts_after"`
+	HasMoreAttempts   bool                         `json:"has_more_attempts"`
+	Recovery          *notifications.RecoveryGuide `json:"recovery,omitempty"`
 }
 
 func notificationsFail(errOut io.Writer, code int, message string) int {
@@ -115,6 +120,9 @@ func parseNotificationsFlags(fs *flag.FlagSet, args []string, opts *notification
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "expected-version" {
 			opts.hasExpectedVer = true
+		}
+		if f.Name == "attempts-limit" {
+			opts.hasAttemptsLimit = true
 		}
 		if emptyFlag == "" && f.Value.String() == "" {
 			emptyFlag = f.Name
@@ -356,8 +364,10 @@ func runNotificationsList(args []string, out, errOut io.Writer) int {
 
 func runNotificationsShow(args []string, out, errOut io.Writer) int {
 	var opts notificationsCLIOptions
-	fs := newNotificationsFlagSet("show", &opts, "Owner-only inspection of one notification, its attempt history, and recovery guidance.")
+	fs := newNotificationsFlagSet("show", &opts, "Owner-only inspection of one notification, a bounded page of its attempt history, and recovery guidance.")
 	fs.StringVar(&opts.notificationID, "notification", "", "notification UUID (required)")
+	fs.IntVar(&opts.attemptsAfter, "attempts-after", 0, "attempt sequence cursor")
+	fs.IntVar(&opts.attemptsLimit, "attempts-limit", 100, "maximum attempts per page (0..500; 0 omits attempts)")
 	if help, msg := parseNotificationsFlags(fs, args, &opts, out); help {
 		return 0
 	} else if msg != "" {
@@ -366,20 +376,32 @@ func runNotificationsShow(args []string, out, errOut io.Writer) int {
 	if !validCanonicalID(opts.notificationID) {
 		return notificationsFail(errOut, 2, "canonical --notification UUID required")
 	}
+	if opts.attemptsAfter < 0 {
+		return notificationsFail(errOut, 2, "non-negative --attempts-after cursor required")
+	}
+	if opts.attemptsLimit < 0 || opts.attemptsLimit > 500 {
+		return notificationsFail(errOut, 2, "--attempts-limit must be between 0 and 500")
+	}
 	client, _, err := newOwnerNotificationClient(opts)
 	if err != nil {
 		return notificationsFail(errOut, 1, err.Error())
 	}
 	defer client.Close()
 
-	detail, err := client.GetNotification(context.Background(), opts.notificationID)
+	detail, err := client.GetNotificationPage(context.Background(), opts.notificationID, store.NotificationDetailQuery{
+		AttemptsAfter:    opts.attemptsAfter,
+		AttemptsLimit:    opts.attemptsLimit,
+		HasAttemptsLimit: opts.hasAttemptsLimit,
+	})
 	if err != nil {
 		return notificationsFail(errOut, 1, formatNotificationClientError(err, ""))
 	}
 	view := notificationShowOutput{
-		Notification: detail.Notification,
-		Attempts:     detail.Attempts,
-		Recovery:     notifications.BuildRecoveryGuide(detail.Notification),
+		Notification:      detail.Notification,
+		Attempts:          detail.Attempts,
+		NextAttemptsAfter: detail.NextAttemptsAfter,
+		HasMoreAttempts:   detail.HasMoreAttempts,
+		Recovery:          notifications.BuildRecoveryGuide(detail.Notification),
 	}
 	return printNotificationJSON(out, errOut, view, "", "")
 }
@@ -417,7 +439,7 @@ func runNotificationsConfirm(args []string, out, errOut io.Writer) int {
 
 func runNotificationsResolve(args []string, out, errOut io.Writer) int {
 	var opts notificationsCLIOptions
-	fs := newNotificationsFlagSet("resolve", &opts, "Owner-only explicit recovery for stuck delivering or unknown notifications.")
+	fs := newNotificationsFlagSet("resolve", &opts, "Owner-only explicit recovery for in-flight delivering (only after confirming original receiver and codex queue child exited) or unknown notifications.")
 	fs.StringVar(&opts.notificationID, "notification", "", "notification UUID (required)")
 	fs.StringVar(&opts.action, "action", "", "target resolution (unknown|pending|queued|confirmed|dismissed)")
 	fs.Int64Var(&opts.expectedVersion, "expected-version", 0, "positive notification version (required)")

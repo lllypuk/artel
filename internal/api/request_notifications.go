@@ -276,8 +276,38 @@ func handleListNotifications(w http.ResponseWriter, r *http.Request, s *store.St
 	sendJSONValue(w, page, err)
 }
 
+func parseNotificationDetailQuery(r *http.Request) (store.NotificationDetailQuery, error) {
+	var q store.NotificationDetailQuery
+	params, err := parseStrictQueryParams(r)
+	if err != nil {
+		return q, err
+	}
+	for name, values := range params {
+		val := values[0]
+		switch name {
+		case "attempts_after":
+			after, err := strconv.Atoi(val)
+			if err != nil || after < 0 || strconv.Itoa(after) != val {
+				return q, domain.Invalid("invalid attempts_after cursor")
+			}
+			q.AttemptsAfter = after
+		case "attempts_limit":
+			limit, err := strconv.Atoi(val)
+			if err != nil || limit < 0 || limit > 500 || strconv.Itoa(limit) != val {
+				return q, domain.Invalid("invalid attempts_limit")
+			}
+			q.AttemptsLimit = limit
+			q.HasAttemptsLimit = true
+		default:
+			return q, domain.Invalid("unknown notification query")
+		}
+	}
+	return q, nil
+}
+
 func handleGetNotification(w http.ResponseWriter, r *http.Request, s *store.Store) {
-	if !requireOwnerNoQuery(w, r) {
+	if err := requireRequestOwner(r); err != nil {
+		publicError(w, err)
 		return
 	}
 	notifID := r.PathValue("notification")
@@ -285,7 +315,12 @@ func handleGetNotification(w http.ResponseWriter, r *http.Request, s *store.Stor
 		publicError(w, domain.Invalid("canonical notification UUID required"))
 		return
 	}
-	detail, err := s.GetNotification(r.Context(), notifID)
+	q, err := parseNotificationDetailQuery(r)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	detail, err := s.GetNotificationPage(r.Context(), notifID, q)
 	sendJSONValue(w, detail, err)
 }
 

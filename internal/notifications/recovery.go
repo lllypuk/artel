@@ -35,16 +35,20 @@ func BuildRecoveryGuide(n domain.RequestNotification) *RecoveryGuide {
 }
 
 func buildDeliveringRecovery(n domain.RequestNotification, inspect string) *RecoveryGuide {
+	attemptLabel := "this attempt"
+	if isCanonicalUUID(n.ActiveAttemptID) {
+		attemptLabel = "attempt " + n.ActiveAttemptID
+	}
 	return &RecoveryGuide{
 		State:          n.State,
-		Reason:         "stuck_delivering",
+		Reason:         "in_flight_attempt",
 		Obsolete:       n.SupersededAt != nil,
-		Warning:        fmt.Sprintf("Delivery attempt may still be in progress or orphaned. Fence to unknown before inspecting Codex session %s; never run codex queue blindly.", n.SessionID),
+		Warning:        fmt.Sprintf("A delivery attempt is marked delivering and may still be running in another receiver or codex queue child process. Fencing to unknown does NOT stop a running process; confirm the original receiver and codex queue child have exited before fencing, and never run codex queue blindly for session %s.", n.SessionID),
 		InspectCommand: inspect,
 		Steps: []string{
-			fmt.Sprintf("1. Fence active attempt to unknown: artelctl notifications resolve --notification %s --action unknown --expected-version %d", n.ID, n.Version),
-			fmt.Sprintf("2. Inspect Codex session %s manually to verify whether notification %s was already queued.", n.SessionID, n.ID),
-			fmt.Sprintf("3. Refresh current version with (%s) and resolve unknown to pending (only after confirming non-delivery), queued, confirmed, or dismissed.", inspect),
+			fmt.Sprintf("1. Inspect (%s) for receiver_id and attempt start time, and confirm the original artelctl notifications receive process and any codex queue child for %s have exited (fencing does not stop a running process).", inspect, attemptLabel),
+			fmt.Sprintf("2. ONLY after confirming no receiver or codex queue child is still executing this attempt, fence it to unknown: artelctl notifications resolve --notification %s --action unknown --expected-version %d", n.ID, n.Version),
+			fmt.Sprintf("3. Inspect Codex session %s manually to verify whether notification %s was already queued, then refresh (%s) and resolve unknown to queued, confirmed, dismissed, or (ONLY after confirming non-delivery) pending.", n.SessionID, n.ID, inspect),
 		},
 	}
 }

@@ -22,10 +22,12 @@ const (
 	maxFailureLineBytes = 256
 )
 
+const uuidPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
+
 var (
-	sessionBusyPattern        = regexp.MustCompile(`^(?:(?:error|codex queue): )?(?:thread|session)(?: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?(?: is)? (?:busy|locked|currently running|in use)\.?$|^queue rejected: session busy\.?$`)
-	sessionClosedPattern      = regexp.MustCompile(`^(?:(?:error|codex queue): )?(?:thread|session)(?: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?(?: is)? (?:closed|archived|ended|stopped)\.?$`)
-	sessionUnavailablePattern = regexp.MustCompile(`^(?:(?:error|codex queue): )?(?:(?:thread|session)(?: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?(?: is)? (?:not found|unknown|unavailable|does not exist|not running)|no (?:matching |such )?(?:thread|session)(?: found)?)\.?$`)
+	sessionBusyPattern        = regexp.MustCompile(`^(?:(?:error|codex queue): )?(?:thread|session)(?: (` + uuidPattern + `))?(?: is)? (?:busy|locked|currently running|in use)\.?$|^queue rejected: session busy\.?$`)
+	sessionClosedPattern      = regexp.MustCompile(`^(?:(?:error|codex queue): )?(?:thread|session)(?: (` + uuidPattern + `))?(?: is)? (?:closed|archived|ended|stopped)\.?$`)
+	sessionUnavailablePattern = regexp.MustCompile(`^(?:(?:error|codex queue): )?(?:(?:thread|session)(?: (` + uuidPattern + `))?(?: is)? (?:not found|unknown|unavailable|does not exist|not running)|no (?:matching |such )?(?:thread|session)(?: found)?)\.?$`)
 	temporaryErrorPattern     = regexp.MustCompile(`^(?:(?:error|codex queue): )?(?:(?:local )?(?:codex )?(?:daemon|app[- ]server)(?: is)? (?:not running|unavailable|unreachable)|failed to connect to (?:the )?(?:local )?(?:codex )?(?:daemon|app[- ]server|socket): connection refused|connection refused(?: to (?:the )?(?:local )?(?:codex )?(?:daemon|app[- ]server|socket))?)\.?$`)
 )
 
@@ -161,10 +163,10 @@ func (s CodexSender) execCodexQueue(ctx context.Context, resolved, sessionID, me
 	if err == nil {
 		return SendResult{Outcome: domain.NotificationAttemptQueued}
 	}
-	return classifyCodexWaitError(ctx, cmdCtx, err, &stdout, &stderr)
+	return classifyCodexWaitError(ctx, cmdCtx, sessionID, err, &stdout, &stderr)
 }
 
-func classifyCodexWaitError(parentCtx, cmdCtx context.Context, err error, stdout, stderr *limitedBuffer) SendResult {
+func classifyCodexWaitError(parentCtx, cmdCtx context.Context, sessionID string, err error, stdout, stderr *limitedBuffer) SendResult {
 	if errors.Is(parentCtx.Err(), context.Canceled) {
 		return SendResult{
 			Outcome:       domain.NotificationAttemptUnknown,
@@ -190,10 +192,15 @@ func classifyCodexWaitError(parentCtx, cmdCtx context.Context, err error, stdout
 			UnknownReason: domain.NotificationUnknownAmbiguousExit,
 		}
 	}
-	return classifyCodexExitError(stdout, stderr)
+	return classifyCodexExitError(sessionID, stdout, stderr)
 }
 
-func classifyCodexExitError(stdout, stderr *limitedBuffer) SendResult {
+func matchSessionPattern(re *regexp.Regexp, line, sessionID string) bool {
+	m := re.FindStringSubmatch(line)
+	return m != nil && (len(m) < 2 || m[1] == "" || m[1] == sessionID)
+}
+
+func classifyCodexExitError(sessionID string, stdout, stderr *limitedBuffer) SendResult {
 	if stdout.truncated || stderr.truncated || strings.TrimSpace(stdout.buf.String()) != "" {
 		return SendResult{
 			Outcome:       domain.NotificationAttemptUnknown,
@@ -209,11 +216,11 @@ func classifyCodexExitError(stdout, stderr *limitedBuffer) SendResult {
 	}
 	line := strings.ToLower(trimmed)
 	switch {
-	case sessionBusyPattern.MatchString(line):
+	case matchSessionPattern(sessionBusyPattern, line, sessionID):
 		return SendResult{Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureSessionBusy}
-	case sessionClosedPattern.MatchString(line):
+	case matchSessionPattern(sessionClosedPattern, line, sessionID):
 		return SendResult{Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureSessionClosed}
-	case sessionUnavailablePattern.MatchString(line):
+	case matchSessionPattern(sessionUnavailablePattern, line, sessionID):
 		return SendResult{Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureSessionUnavailable}
 	case temporaryErrorPattern.MatchString(line):
 		return SendResult{Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureTemporaryError}

@@ -129,10 +129,12 @@ type NotificationAttempt struct {
 	ResolvedAt     *string `json:"resolved_at"`
 }
 
-// RequestNotificationDetail returns one notification alongside its attempt history.
+// RequestNotificationDetail returns one notification alongside a bounded page of its attempt history.
 type RequestNotificationDetail struct {
-	Notification RequestNotification   `json:"notification"`
-	Attempts     []NotificationAttempt `json:"attempts"`
+	Notification      RequestNotification   `json:"notification"`
+	Attempts          []NotificationAttempt `json:"attempts"`
+	NextAttemptsAfter int                   `json:"next_attempts_after"`
+	HasMoreAttempts   bool                  `json:"has_more_attempts"`
 }
 
 // NotificationClaimResult returns the claimed notification and its newly created attempt.

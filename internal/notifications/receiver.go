@@ -60,6 +60,8 @@ type ReceiverEvent struct {
 type backoffState struct {
 	failures    int
 	nextAttempt time.Time
+	epoch       uint64
+	sessionID   string
 }
 
 type pendingAttemptReport struct {
@@ -85,10 +87,15 @@ type Receiver struct {
 	backoff          map[string]backoffState
 	pendingReports   map[string]pendingAttemptReport
 	surfacedRecovery map[string]string
+	boundInstanceID  string
+	backoffEpoch     uint64
+	deferredCapacity bool
+	deferredSessions map[string]bool
 	activeSlots      int
 
-	reconcileCh chan struct{}
-	wg          sync.WaitGroup
+	reconcileCh  chan struct{}
+	timerResetCh chan struct{}
+	wg           sync.WaitGroup
 }
 
 // NewReceiver constructs a Receiver after validating filter and callback options.
@@ -134,7 +141,9 @@ func NewReceiver(client *Client, eventClient *requestevents.Client, sender Sende
 		backoff:          make(map[string]backoffState),
 		pendingReports:   make(map[string]pendingAttemptReport),
 		surfacedRecovery: make(map[string]string),
+		deferredSessions: make(map[string]bool),
 		reconcileCh:      make(chan struct{}, 1),
+		timerResetCh:     make(chan struct{}, 1),
 	}, nil
 }
 
@@ -143,6 +152,46 @@ func (r *Receiver) triggerReconcile() {
 	case r.reconcileCh <- struct{}{}:
 	default:
 	}
+}
+
+func (r *Receiver) notifyTimerReset() {
+	select {
+	case r.timerResetCh <- struct{}{}:
+	default:
+	}
+}
+
+func wrapResetRequired(err error) error {
+	if IsResetRequired(err) && !errors.Is(err, requestevents.ErrResetRequired) {
+		return fmt.Errorf("%w: %w", requestevents.ErrResetRequired, err)
+	}
+	return err
+}
+
+func (r *Receiver) bindOrVerifyInstanceID(instanceID string) bool {
+	if !isCanonicalUUID(instanceID) {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.boundInstanceID == "" {
+		r.boundInstanceID = instanceID
+		return true
+	}
+	return r.boundInstanceID == instanceID
+}
+
+func (r *Receiver) verifyInstanceID(instanceID string) error {
+	if !isCanonicalUUID(instanceID) {
+		return requestevents.ErrResetRequired
+	}
+	r.mu.Lock()
+	bound := r.boundInstanceID
+	r.mu.Unlock()
+	if bound == "" || instanceID != bound {
+		return requestevents.ErrResetRequired
+	}
+	return nil
 }
 
 func (r *Receiver) emit(ev ReceiverEvent) error {
@@ -183,6 +232,9 @@ func (r *Receiver) Run(ctx context.Context) error {
 		cancel()
 	}
 
+	connectedOnce := make(chan struct{})
+	var connectOnce sync.Once
+
 	watchDone := make(chan error, 1)
 	go func() {
 		err := r.eventClient.Watch(runCtx, requestevents.WatchOptions{
@@ -191,6 +243,10 @@ func (r *Receiver) Run(ctx context.Context) error {
 			CursorFile:  r.opts.CursorFile,
 			IdleTimeout: r.opts.IdleTimeout,
 			OnConnect: func(instanceID string) {
+				if !r.bindOrVerifyInstanceID(instanceID) {
+					setFatal(requestevents.ErrResetRequired)
+					return
+				}
 				r.emitOrRecordFatal(cancel, &fatalMu, &fatalErr, ReceiverEvent{
 					Type:       "stream_connected",
 					InstanceID: instanceID,
@@ -198,7 +254,14 @@ func (r *Receiver) Run(ctx context.Context) error {
 				if r.opts.OnConnect != nil {
 					r.opts.OnConnect(instanceID)
 				}
-				r.triggerReconcile()
+				firstConnect := false
+				connectOnce.Do(func() {
+					firstConnect = true
+					close(connectedOnce)
+				})
+				if !firstConnect {
+					r.triggerReconcile()
+				}
 			},
 			OnEvent: func(ev domain.RequestEvent) error {
 				switch ev.Kind {
@@ -219,7 +282,7 @@ func (r *Receiver) Run(ctx context.Context) error {
 		watchDone <- err
 	}()
 
-	loopErr := r.reconcileLoop(runCtx, cancel, &fatalMu, &fatalErr)
+	loopErr := r.reconcileLoop(runCtx, connectedOnce, cancel, &fatalMu, &fatalErr)
 	setFatal(loopErr)
 	if watchErr := <-watchDone; watchErr != nil && !errors.Is(watchErr, context.Canceled) {
 		setFatal(watchErr)
@@ -235,21 +298,29 @@ func (r *Receiver) Run(ctx context.Context) error {
 	return nil
 }
 
-func (r *Receiver) nextReconcileWait() time.Duration {
+func (r *Receiver) nextReconcileWait(listFailed bool) time.Duration {
 	wait := r.opts.RetryInterval
+	if listFailed {
+		if wait < 10*time.Millisecond {
+			return 10 * time.Millisecond
+		}
+		return wait
+	}
 	now := time.Now()
 	r.mu.Lock()
-	for id, st := range r.backoff {
-		if _, busy := r.inFlightNotif[id]; busy {
-			continue
-		}
-		rem := st.nextAttempt.Sub(now)
-		if rem <= 0 {
-			wait = 10 * time.Millisecond
-			break
-		}
-		if rem < wait {
-			wait = rem
+	if r.activeSlots < r.opts.MaxConcurrent {
+		for id, st := range r.backoff {
+			if r.backoffEntryBlockedLocked(id, st) {
+				continue
+			}
+			rem := st.nextAttempt.Sub(now)
+			if rem <= 0 {
+				wait = 10 * time.Millisecond
+				break
+			}
+			if rem < wait {
+				wait = rem
+			}
 		}
 	}
 	r.mu.Unlock()
@@ -259,16 +330,43 @@ func (r *Receiver) nextReconcileWait() time.Duration {
 	return wait
 }
 
-func (r *Receiver) reconcileLoop(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
-	if err := r.reconcile(ctx, cancel, fatalMu, fatalErr); err != nil {
+func (r *Receiver) backoffEntryBlockedLocked(id string, st backoffState) bool {
+	if _, busy := r.inFlightNotif[id]; busy {
+		return true
+	}
+	if _, pending := r.pendingReports[id]; pending {
+		return true
+	}
+	if st.sessionID != "" {
+		if _, sessBusy := r.inFlightSession[st.sessionID]; sessBusy {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Receiver) reconcileLoop(ctx context.Context, connectedOnce <-chan struct{}, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-connectedOnce:
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	listFailed, err := r.reconcile(ctx, cancel, fatalMu, fatalErr)
+	if err != nil {
 		return err
 	}
 	for {
-		timer := time.NewTimer(r.nextReconcileWait())
+		timer := time.NewTimer(r.nextReconcileWait(listFailed))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return nil
+		case <-r.timerResetCh:
+			timer.Stop()
+			continue
 		case <-r.reconcileCh:
 			timer.Stop()
 		case <-timer.C:
@@ -276,20 +374,25 @@ func (r *Receiver) reconcileLoop(ctx context.Context, cancel context.CancelFunc,
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err := r.reconcile(ctx, cancel, fatalMu, fatalErr); err != nil {
+		listFailed, err = r.reconcile(ctx, cancel, fatalMu, fatalErr)
+		if err != nil {
 			return err
 		}
 	}
 }
 
-func (r *Receiver) reconcile(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
+func (r *Receiver) reconcile(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) (bool, error) {
 	if err := r.retryPendingReports(ctx, cancel, fatalMu, fatalErr); err != nil {
-		return err
+		return false, err
 	}
-	if err := r.dispatchPendingNotifications(ctx, cancel, fatalMu, fatalErr); err != nil {
-		return err
+	listFailed, err := r.dispatchPendingNotifications(ctx, cancel, fatalMu, fatalErr)
+	if err != nil {
+		return listFailed, err
 	}
-	return r.surfaceRecoveryNotifications(ctx, cancel, fatalMu, fatalErr)
+	if err := r.surfaceRecoveryNotifications(ctx, cancel, fatalMu, fatalErr); err != nil {
+		return listFailed, err
+	}
+	return listFailed, nil
 }
 
 func (r *Receiver) retryPendingReports(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
@@ -307,7 +410,7 @@ func (r *Receiver) retryPendingReports(ctx context.Context, cancel context.Cance
 		recorded, err := r.client.RecordAttempt(ctx, rep.Notif.ID, rep.AttemptID, rep.RecordKey, rep.Result.AttemptInput())
 		if err != nil {
 			if IsUnauthorized(err) || IsResetRequired(err) {
-				return err
+				return wrapResetRequired(err)
 			}
 			if IsConflict(err) || IsNotFound(err) {
 				r.mu.Lock()
@@ -324,8 +427,34 @@ func (r *Receiver) retryPendingReports(ctx context.Context, cancel context.Cance
 	return nil
 }
 
-func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
-	items, _, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
+func (r *Receiver) pruneStaleBackoff(pendingIDs map[string]struct{}, pruneEpoch uint64) {
+	r.mu.Lock()
+	for id, st := range r.backoff {
+		if st.epoch > pruneEpoch {
+			continue
+		}
+		if _, stillPending := pendingIDs[id]; stillPending {
+			continue
+		}
+		if _, busy := r.inFlightNotif[id]; busy {
+			continue
+		}
+		if _, reporting := r.pendingReports[id]; reporting {
+			continue
+		}
+		delete(r.backoff, id)
+	}
+	r.deferredCapacity = false
+	clear(r.deferredSessions)
+	r.mu.Unlock()
+}
+
+func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) (bool, error) {
+	r.mu.Lock()
+	pruneEpoch := r.backoffEpoch
+	r.mu.Unlock()
+
+	items, instanceID, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
 		RequestID:  r.opts.RequestID,
 		ProjectID:  r.opts.ProjectID,
 		State:      domain.NotificationStatePending,
@@ -333,7 +462,7 @@ func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel cont
 	})
 	if err != nil {
 		if IsUnauthorized(err) || IsResetRequired(err) {
-			return err
+			return false, wrapResetRequired(err)
 		}
 		if ctx.Err() == nil {
 			r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
@@ -341,15 +470,26 @@ func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel cont
 				Message: "pending notification listing failed; will retry",
 			})
 		}
-		return nil
+		return true, nil
 	}
+	if err := r.verifyInstanceID(instanceID); err != nil {
+		return false, err
+	}
+
+	pendingIDs := make(map[string]struct{}, len(items))
+	for _, n := range items {
+		if n.Client == domain.NotificationClientCodex && n.DeliveryMode == domain.NotificationModeNotifyOnly {
+			pendingIDs[n.ID] = struct{}{}
+		}
+	}
+	r.pruneStaleBackoff(pendingIDs, pruneEpoch)
 
 	now := time.Now()
 	for _, n := range items {
 		if ctx.Err() != nil {
-			return nil
+			return false, nil
 		}
-		if n.Client != domain.NotificationClientCodex || n.DeliveryMode != domain.NotificationModeNotifyOnly {
+		if _, eligible := pendingIDs[n.ID]; !eligible {
 			continue
 		}
 		if !r.tryReserveNotification(n, now) {
@@ -358,25 +498,27 @@ func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel cont
 		r.wg.Add(1)
 		go r.runWorker(ctx, cancel, fatalMu, fatalErr, n)
 	}
-	return nil
+	return false, nil
 }
 
 func (r *Receiver) tryReserveNotification(n domain.RequestNotification, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.activeSlots >= r.opts.MaxConcurrent {
-		return false
-	}
 	if _, busy := r.inFlightNotif[n.ID]; busy {
 		return false
 	}
 	if _, pending := r.pendingReports[n.ID]; pending {
 		return false
 	}
-	if _, sessBusy := r.inFlightSession[n.SessionID]; sessBusy {
+	if st, ok := r.backoff[n.ID]; ok && now.Before(st.nextAttempt) {
 		return false
 	}
-	if st, ok := r.backoff[n.ID]; ok && now.Before(st.nextAttempt) {
+	if r.activeSlots >= r.opts.MaxConcurrent {
+		r.deferredCapacity = true
+		return false
+	}
+	if _, sessBusy := r.inFlightSession[n.SessionID]; sessBusy {
+		r.deferredSessions[n.SessionID] = true
 		return false
 	}
 	r.inFlightNotif[n.ID] = struct{}{}
@@ -385,8 +527,25 @@ func (r *Receiver) tryReserveNotification(n domain.RequestNotification, now time
 	return true
 }
 
+func (r *Receiver) hasDueUnblockedBackoffLocked(releasedSessionID string, wasFull bool) bool {
+	if r.activeSlots >= r.opts.MaxConcurrent {
+		return false
+	}
+	now := time.Now()
+	for id, st := range r.backoff {
+		if r.backoffEntryBlockedLocked(id, st) || now.Before(st.nextAttempt) {
+			continue
+		}
+		if wasFull || st.sessionID == releasedSessionID {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Receiver) releaseNotification(notifID, sessionID, attemptID string) {
 	r.mu.Lock()
+	wasFull := r.activeSlots >= r.opts.MaxConcurrent
 	delete(r.inFlightNotif, notifID)
 	delete(r.inFlightSession, sessionID)
 	if attemptID != "" {
@@ -395,8 +554,13 @@ func (r *Receiver) releaseNotification(notifID, sessionID, attemptID string) {
 	if r.activeSlots > 0 {
 		r.activeSlots--
 	}
+	shouldTrigger := r.deferredCapacity || r.deferredSessions[sessionID] || r.hasDueUnblockedBackoffLocked(sessionID, wasFull)
+	r.deferredCapacity = false
+	delete(r.deferredSessions, sessionID)
 	r.mu.Unlock()
-	r.triggerReconcile()
+	if shouldTrigger {
+		r.triggerReconcile()
+	}
 }
 
 func (r *Receiver) runWorker(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, n domain.RequestNotification) {
@@ -424,15 +588,33 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 	msg, ok, err := r.prepareNotificationMessage(ctx, n)
 	if err != nil {
 		if IsUnauthorized(err) || IsResetRequired(err) {
-			recordFatalErr(cancel, fatalMu, fatalErr, err)
+			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
 			return
 		}
-		if IsTransient(err) && ctx.Err() == nil {
-			r.bumpBackoff(n.ID)
+		if ctx.Err() == nil {
+			r.bumpBackoff(n.ID, n.SessionID)
+			if !IsTransient(err) {
+				r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+					Type:           "prepare_error",
+					NotificationID: n.ID,
+					RequestID:      n.RequestID,
+					ProjectID:      n.ProjectID,
+					BindingID:      n.BindingID,
+					SessionID:      n.SessionID,
+					Kind:           n.Kind,
+					Message:        "unable to prepare notification payload; backed off without claiming or invoking codex",
+				})
+			}
 		}
 		return
 	}
-	if !ok || ctx.Err() != nil {
+	if !ok {
+		if ctx.Err() == nil {
+			r.bumpBackoff(n.ID, n.SessionID)
+		}
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 
@@ -446,18 +628,20 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 	})
 	if err != nil {
 		if IsUnauthorized(err) || IsResetRequired(err) {
-			recordFatalErr(cancel, fatalMu, fatalErr, err)
+			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
 			return
 		}
-		if IsTransient(err) && ctx.Err() == nil {
-			r.bumpBackoff(n.ID)
-			r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
-				Type:           "claim_error",
-				NotificationID: n.ID,
-				RequestID:      n.RequestID,
-				SessionID:      n.SessionID,
-				Message:        "claim outcome unknown or API unavailable; waiting for reconcile without invoking codex",
-			})
+		if ctx.Err() == nil && !IsConflict(err) {
+			r.bumpBackoff(n.ID, n.SessionID)
+			if IsTransient(err) {
+				r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+					Type:           "claim_error",
+					NotificationID: n.ID,
+					RequestID:      n.RequestID,
+					SessionID:      n.SessionID,
+					Message:        "claim outcome unknown or API unavailable; waiting for reconcile without invoking codex",
+				})
+			}
 		}
 		return
 	}
@@ -470,16 +654,14 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 	fresh, stale, err := r.verifyPreExecFreshness(ctx, claimed)
 	if err != nil {
 		if IsUnauthorized(err) || IsResetRequired(err) {
-			recordFatalErr(cancel, fatalMu, fatalErr, err)
+			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
 			return
 		}
 		if stale {
 			r.closeStaleClaimedAttempt(ctx, cancel, fatalMu, fatalErr, claimed)
 			return
 		}
-		if IsTransient(err) || ctx.Err() != nil {
-			r.closeTransientUnstartedAttempt(ctx, claimed)
-		}
+		r.closeTransientUnstartedAttempt(ctx, claimed)
 		return
 	}
 	if !fresh {
@@ -542,11 +724,10 @@ func (r *Receiver) prepareNotificationMessage(ctx context.Context, n domain.Requ
 }
 
 func (r *Receiver) verifyPreExecFreshness(ctx context.Context, claimed domain.NotificationClaimResult) (fresh bool, stale bool, err error) {
-	detail, err := r.client.GetNotification(ctx, claimed.Notification.ID)
+	cur, err := r.client.GetNotificationState(ctx, claimed.Notification.ID)
 	if err != nil {
 		return false, false, err
 	}
-	cur := detail.Notification
 	if cur.State != domain.NotificationStateDelivering || cur.ActiveAttemptID != claimed.Attempt.ID {
 		// Already fenced or reconciled externally; do not call sender or close.
 		return false, false, nil
@@ -619,7 +800,7 @@ func (r *Receiver) closeTransientUnstartedAttempt(ctx context.Context, claimed d
 			r.savePendingReport(claimed.Notification, claimed.Attempt.ID, key, res)
 		}
 	}
-	r.bumpBackoff(claimed.Notification.ID)
+	r.bumpBackoff(claimed.Notification.ID, claimed.Notification.SessionID)
 }
 
 func (r *Receiver) recordAttemptOutcome(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, claimed domain.NotificationClaimResult, sendRes SendResult) {
@@ -684,7 +865,7 @@ func (r *Receiver) handleRecordedOutcome(cancel context.CancelFunc, fatalMu *syn
 		})
 	case domain.NotificationAttemptRetryableFailure:
 		if n.State == domain.NotificationStatePending {
-			r.bumpBackoff(n.ID)
+			r.bumpBackoff(n.ID, n.SessionID)
 		} else {
 			r.clearBackoff(n.ID)
 		}
@@ -725,35 +906,51 @@ func (r *Receiver) handleRecordedOutcome(cancel context.CancelFunc, fatalMu *syn
 	}
 }
 
-func (r *Receiver) surfaceRecoveryNotifications(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
-	unknownItems, _, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
+func (r *Receiver) listRecoveryNotifications(ctx context.Context) ([]domain.RequestNotification, bool, error) {
+	unknownItems, unkInst, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
 		RequestID: r.opts.RequestID,
 		ProjectID: r.opts.ProjectID,
 		State:     domain.NotificationStateUnknown,
 	})
 	if err != nil {
 		if IsUnauthorized(err) || IsResetRequired(err) {
-			return err
+			return nil, false, wrapResetRequired(err)
 		}
-		return nil
+		return nil, true, nil
 	}
-	deliveringItems, _, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
+	if err := r.verifyInstanceID(unkInst); err != nil {
+		return nil, false, err
+	}
+	deliveringItems, delInst, err := r.client.ListAllNotifications(ctx, store.NotificationQuery{
 		RequestID: r.opts.RequestID,
 		ProjectID: r.opts.ProjectID,
 		State:     domain.NotificationStateDelivering,
 	})
 	if err != nil {
 		if IsUnauthorized(err) || IsResetRequired(err) {
-			return err
+			return nil, false, wrapResetRequired(err)
 		}
+		return nil, true, nil
+	}
+	if err := r.verifyInstanceID(delInst); err != nil {
+		return nil, false, err
+	}
+	all := make([]domain.RequestNotification, 0, len(unknownItems)+len(deliveringItems))
+	all = append(all, unknownItems...)
+	all = append(all, deliveringItems...)
+	return all, false, nil
+}
+
+func (r *Receiver) surfaceRecoveryNotifications(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
+	all, failed, err := r.listRecoveryNotifications(ctx)
+	if err != nil {
+		return err
+	}
+	if failed {
 		return nil
 	}
 
 	seenActiveRecovery := make(map[string]struct{})
-	all := make([]domain.RequestNotification, 0, len(unknownItems)+len(deliveringItems))
-	all = append(all, unknownItems...)
-	all = append(all, deliveringItems...)
-
 	for _, n := range all {
 		if n.State == domain.NotificationStateDelivering && r.isOwnLiveAttempt(n) {
 			continue
@@ -771,7 +968,7 @@ func (r *Receiver) surfaceRecoveryNotifications(ctx context.Context, cancel cont
 		}
 		msg := "notification is in unknown state and requires explicit owner recovery"
 		if n.State == domain.NotificationStateDelivering {
-			msg = "stuck delivering attempt requires fencing to unknown before inspection"
+			msg = "notification has an active delivering attempt owned by another process or previous run; confirm the original receiver and codex queue child have stopped before fencing to unknown"
 		}
 		r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
 			Type:           "recovery_required",
@@ -821,9 +1018,9 @@ func recoverySignature(n domain.RequestNotification) string {
 	return fmt.Sprintf("%s:%d:%s:%t", n.State, n.Version, n.UnknownReason, n.SupersededAt != nil)
 }
 
-func (r *Receiver) bumpBackoff(notifID string) {
+func (r *Receiver) bumpBackoff(notifID, sessionID string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.backoffEpoch++
 	st := r.backoff[notifID]
 	st.failures++
 	delay := r.opts.BackoffMin
@@ -834,7 +1031,11 @@ func (r *Receiver) bumpBackoff(notifID string) {
 		delay = r.opts.BackoffMax
 	}
 	st.nextAttempt = time.Now().Add(delay)
+	st.epoch = r.backoffEpoch
+	st.sessionID = sessionID
 	r.backoff[notifID] = st
+	r.mu.Unlock()
+	r.notifyTimerReset()
 }
 
 func (r *Receiver) clearBackoff(notifID string) {

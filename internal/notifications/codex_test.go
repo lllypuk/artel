@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"uuid"
@@ -107,13 +108,17 @@ func TestCodexSenderClassificationBoundaries(t *testing.T) {
 		t.Fatalf("missing binary outcome=%+v", missing)
 	}
 
-	// Deterministic pre-queue refusals -> retryable_failure.
+	// Deterministic pre-queue refusals (without UUID or matching target sessID) -> retryable_failure.
+	otherSessID := uuid.NewV4().String()
 	for _, tc := range []struct {
 		stderr string
 		reason string
 	}{
 		{"error: session is busy\n", domain.NotificationFailureSessionBusy},
+		{"error: thread " + sessID + " is busy\n", domain.NotificationFailureSessionBusy},
+		{"error: thread " + strings.ToUpper(sessID) + " is busy\n", domain.NotificationFailureSessionBusy},
 		{"thread closed\n", domain.NotificationFailureSessionClosed},
+		{"session " + sessID + " closed\n", domain.NotificationFailureSessionClosed},
 		{"session not found\n", domain.NotificationFailureSessionUnavailable},
 		{"Error: thread " + sessID + " not found.\n", domain.NotificationFailureSessionUnavailable},
 		{"connection refused to local codex daemon\n", domain.NotificationFailureTemporaryError},
@@ -127,11 +132,14 @@ func TestCodexSenderClassificationBoundaries(t *testing.T) {
 		}
 	}
 
-	// Arbitrary substrings containing busy/closed/connection, stdout, multiline, empty -> unknown/ambiguous_exit.
+	// Refusals naming a DIFFERENT session UUID, arbitrary substrings, stdout, multiline, empty -> unknown/ambiguous_exit.
 	for _, tc := range []struct {
 		mode   string
 		stderr string
 	}{
+		{"custom_stderr", "error: session " + otherSessID + " is busy\n"},
+		{"custom_stderr", "thread " + otherSessID + " closed\n"},
+		{"custom_stderr", "Error: thread " + otherSessID + " not found.\n"},
 		{"custom_stderr", "queued item failed: session busy after partial write\n"},
 		{"custom_stderr", "warning: connection closed while waiting for response\n"},
 		{"custom_stderr", "unexpected failure: socket busy\n"},

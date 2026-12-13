@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -1061,5 +1062,74 @@ func setAttemptTimes(t *testing.T, s *Store, attemptID, startedAt, finishedAt, r
  WHERE id=?`,
 		startedAt, nullable(finishedAt), nullable(resolvedAt), attemptID); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGetNotificationPagePaginationAndZeroLimit(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	reqID := b.startWithReadyWorkspace()
+	sessID := uuid.NewV4().String()
+	mustPutBinding(t, b.s, reqID, sessID, nil)
+	mustAskDecision(t, b, reqID, "Paginated attempts?")
+
+	n := mustListNotifs(t, b.s, NotificationQuery{RequestID: reqID}).Notifications[0]
+	for i := range 3 {
+		c := mustClaimNotif(t, b.s, n, fmt.Sprintf("rx-%d", i+1))
+		var res RecordNotificationAttemptInput
+		if i < 2 {
+			res = RecordNotificationAttemptInput{
+				Outcome:       domain.NotificationAttemptRetryableFailure,
+				FailureReason: domain.NotificationFailureSessionBusy,
+			}
+		} else {
+			res = RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued}
+		}
+		updated := mustRecordAttempt(t, b.s, n.ID, c.Attempt.ID, res)
+		n = updated.Notification
+	}
+
+	// attempts_limit=0 omits attempt rows while accurately reporting HasMoreAttempts.
+	zeroPage, err := b.s.GetNotificationPage(t.Context(), n.ID, NotificationDetailQuery{
+		AttemptsAfter:    0,
+		AttemptsLimit:    0,
+		HasAttemptsLimit: true,
+	})
+	if err != nil {
+		t.Fatalf("GetNotificationPage limit=0 failed: %v", err)
+	}
+	if zeroPage.Attempts == nil || len(zeroPage.Attempts) != 0 || zeroPage.NextAttemptsAfter != 0 || !zeroPage.HasMoreAttempts {
+		t.Fatalf("unexpected limit=0 page: %+v", zeroPage)
+	}
+	assertStoreNotificationPagesAndBounds(t, b.s, n.ID)
+}
+
+func assertStoreNotificationPagesAndBounds(t *testing.T, s *Store, notifID string) {
+	t.Helper()
+	zeroTail, err := s.GetNotificationPage(t.Context(), notifID, NotificationDetailQuery{
+		AttemptsAfter:    3,
+		AttemptsLimit:    0,
+		HasAttemptsLimit: true,
+	})
+	if err != nil || len(zeroTail.Attempts) != 0 || zeroTail.NextAttemptsAfter != 3 || zeroTail.HasMoreAttempts {
+		t.Fatalf("unexpected limit=0 tail page: %+v err=%v", zeroTail, err)
+	}
+
+	p1, err := s.GetNotificationPage(t.Context(), notifID, NotificationDetailQuery{AttemptsLimit: 2, HasAttemptsLimit: true})
+	if err != nil || len(p1.Attempts) != 2 || p1.Attempts[0].AttemptNumber != 1 || p1.Attempts[1].AttemptNumber != 2 || p1.NextAttemptsAfter != 2 || !p1.HasMoreAttempts {
+		t.Fatalf("unexpected page 1: %+v err=%v", p1, err)
+	}
+	p2, err := s.GetNotificationPage(t.Context(), notifID, NotificationDetailQuery{AttemptsAfter: p1.NextAttemptsAfter, AttemptsLimit: 2, HasAttemptsLimit: true})
+	if err != nil || len(p2.Attempts) != 1 || p2.Attempts[0].AttemptNumber != 3 || p2.NextAttemptsAfter != 3 || p2.HasMoreAttempts {
+		t.Fatalf("unexpected page 2: %+v err=%v", p2, err)
+	}
+
+	for _, bad := range []NotificationDetailQuery{
+		{AttemptsAfter: -1},
+		{AttemptsLimit: -1, HasAttemptsLimit: true},
+		{AttemptsLimit: 501, HasAttemptsLimit: true},
+	} {
+		if _, err := s.GetNotificationPage(t.Context(), notifID, bad); err == nil {
+			t.Fatalf("expected validation error for %+v", bad)
+		}
 	}
 }

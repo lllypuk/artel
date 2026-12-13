@@ -26,7 +26,7 @@ const (
 	maxResponseBytes = 4 * 1024 * 1024
 	defaultTimeout   = 10 * time.Second
 	maxListPageSize  = 500
-	decisionPageSize = 50
+	decisionPageSize = 8
 )
 
 // APIError captures a structured public error returned by arteld.
@@ -343,13 +343,47 @@ func (c *Client) ListAllNotifications(ctx context.Context, q store.NotificationQ
 	}
 }
 
-// GetNotification fetches one notification together with its attempt history.
+// GetNotification fetches one notification together with its first bounded page of attempt history.
 func (c *Client) GetNotification(ctx context.Context, notificationID string) (domain.RequestNotificationDetail, error) {
+	return c.GetNotificationPage(ctx, notificationID, store.NotificationDetailQuery{})
+}
+
+// GetNotificationState fetches one notification record without its attempt list (attempts_limit=0).
+func (c *Client) GetNotificationState(ctx context.Context, notificationID string) (domain.RequestNotification, error) {
+	detail, err := c.GetNotificationPage(ctx, notificationID, store.NotificationDetailQuery{
+		AttemptsLimit:    0,
+		HasAttemptsLimit: true,
+	})
+	if err != nil {
+		return domain.RequestNotification{}, err
+	}
+	return detail.Notification, nil
+}
+
+// GetNotificationPage fetches one notification together with a bounded chronological page of attempts.
+func (c *Client) GetNotificationPage(ctx context.Context, notificationID string, q store.NotificationDetailQuery) (domain.RequestNotificationDetail, error) {
 	var detail domain.RequestNotificationDetail
 	if !isCanonicalUUID(notificationID) {
 		return detail, validationError{"canonical notification UUID required"}
 	}
-	err := c.doJSON(ctx, http.MethodGet, "/acp/v1/notifications/"+notificationID, "", nil, &detail)
+	if q.AttemptsAfter < 0 {
+		return detail, validationError{"non-negative attempts_after cursor required"}
+	}
+	if q.AttemptsLimit < 0 || q.AttemptsLimit > maxListPageSize {
+		return detail, validationError{"attempts_limit must be between 0 and 500"}
+	}
+	v := url.Values{}
+	if q.AttemptsAfter > 0 {
+		v.Set("attempts_after", strconv.Itoa(q.AttemptsAfter))
+	}
+	if q.HasAttemptsLimit || q.AttemptsLimit > 0 {
+		v.Set("attempts_limit", strconv.Itoa(q.AttemptsLimit))
+	}
+	path := "/acp/v1/notifications/" + notificationID
+	if encoded := v.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	err := c.doJSON(ctx, http.MethodGet, path, "", nil, &detail)
 	return detail, err
 }
 

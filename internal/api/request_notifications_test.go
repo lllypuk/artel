@@ -262,6 +262,64 @@ func assertHTTPCrossRebindResolvePending(t *testing.T, f workAPI) {
 	if len(oldDet.Attempts) != 1 || oldDet.Attempts[0].Resolution != domain.NotificationResolvePending || oldDet.Attempts[0].ResolvedAt == nil {
 		t.Fatalf("expected attempt resolution on old unknown notification: %+v", oldDet)
 	}
+	assertHTTPNotificationAttemptPagination(t, f, req.ID)
+}
+
+func assertHTTPNotificationAttemptPagination(t *testing.T, f workAPI, reqID string) {
+	t.Helper()
+	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqID+"/credentials/coordinator", "", nil, 200))
+	sess := uuid.NewV4().String()
+	b := workDecode[domain.NotificationBinding](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqID+"/notification-binding", "", nil, 200))
+	if b.Status == domain.NotificationBindingActive {
+		sess = b.SessionID
+	}
+	dec := workDecode[domain.RequestDecision](t, f.call(coord, "POST", "/acp/v1/requests/"+reqID+"/decisions", uuid.NewV4().String(), map[string]any{
+		"question": "Attempt paging?", "scope": "API", "options": []string{"yes", "no"}, "recommendation": "yes",
+	}, 200))
+	page := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?request_id="+reqID+"&active_only=true&state=pending", "", nil, 200))
+	var n domain.RequestNotification
+	for _, cand := range page.Notifications {
+		if cand.DecisionID == dec.ID {
+			n = cand
+			break
+		}
+	}
+	if n.ID == "" {
+		t.Fatalf("missing pending notification for %s", dec.ID)
+	}
+	for i := range 3 {
+		c := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+n.ID+"/claim", uuid.NewV4().String(), map[string]any{
+			"expected_version": n.Version, "binding_id": b.ID, "session_id": sess,
+		}, 200))
+		outcome := map[string]any{"outcome": "retryable_failure", "failure_reason": "session_busy"}
+		if i == 2 {
+			outcome = map[string]any{"outcome": "queued"}
+		}
+		res := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+n.ID+"/attempts/"+c.Attempt.ID, uuid.NewV4().String(), outcome, 200))
+		n = res.Notification
+	}
+
+	dZero := workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+n.ID+"?attempts_limit=0", "", nil, 200))
+	if len(dZero.Attempts) != 0 || dZero.NextAttemptsAfter != 0 || !dZero.HasMoreAttempts {
+		t.Fatalf("unexpected attempts_limit=0 HTTP detail: %+v", dZero)
+	}
+	dPage1 := workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+n.ID+"?attempts_limit=2", "", nil, 200))
+	if len(dPage1.Attempts) != 2 || dPage1.NextAttemptsAfter != 2 || !dPage1.HasMoreAttempts {
+		t.Fatalf("unexpected attempts_limit=2 HTTP detail: %+v", dPage1)
+	}
+	dPage2 := workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+n.ID+"?attempts_after=2&attempts_limit=2", "", nil, 200))
+	if len(dPage2.Attempts) != 1 || dPage2.Attempts[0].AttemptNumber != 3 || dPage2.NextAttemptsAfter != 3 || dPage2.HasMoreAttempts {
+		t.Fatalf("unexpected attempts_after=2 HTTP detail: %+v", dPage2)
+	}
+	for _, badQuery := range []string{
+		"attempts_limit=-1",
+		"attempts_limit=501",
+		"attempts_limit=01",
+		"attempts_after=-1",
+		"unknown=1",
+	} {
+		f.call(f.owner, "GET", "/acp/v1/notifications/"+n.ID+"?"+badQuery, "", nil, 400)
+	}
 }
 
 func callOwnerRaw(t *testing.T, handler http.Handler, cred app.RequestCredential, method, path, body, key string, status int) []byte {

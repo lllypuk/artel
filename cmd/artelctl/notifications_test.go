@@ -88,6 +88,9 @@ func TestNotificationsCLIFlagsAndBoundaries(t *testing.T) {
 	}
 	callNotificationsCLI(t, 2, "bind", "--request", uuid.NewV4().String(), "--client", "pi", "--session", uuid.NewV4().String())
 	callNotificationsCLI(t, 2, "resolve", "--notification", uuid.NewV4().String(), "--action", "bogus", "--expected-version", "1")
+	callNotificationsCLI(t, 2, "show", "--notification", uuid.NewV4().String(), "--attempts-limit", "-1")
+	callNotificationsCLI(t, 2, "show", "--notification", uuid.NewV4().String(), "--attempts-limit", "501")
+	callNotificationsCLI(t, 2, "show", "--notification", uuid.NewV4().String(), "--attempts-after", "-1")
 	callNotificationsCLI(t, 2, "receive", "--retry-interval", "10ms")
 }
 
@@ -146,6 +149,76 @@ func TestNotificationsCLILifecycleAndReceive(t *testing.T) {
 	// Cursor mismatch on receive exits 1; missing owner token exits 1 without leaking.
 	callNotificationsCLI(t, 1, "receive", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req2.ID, "--cursor-file", cursorPath, "--codex-bin", fakeBin)
 	callNotificationsCLI(t, 1, "list", "--endpoint", h.srv.URL, "--token-file", filepath.Join(t.TempDir(), "missing.token"))
+
+	assertCLINotificationShowPagination(t, h, req2.ID, priv)
+}
+
+func assertCLINotificationShowPagination(t *testing.T, h *restartableEventHarness, reqID, priv string) {
+	t.Helper()
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	coord2 := filepath.Join(priv, "c2.grant")
+	callRequestsCLI(t, 0, "credential", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--participant", "coordinator", "--output", coord2)
+	callRequestsCLI(t, 0, "start", "--endpoint", h.srv.URL, "--agent-file", coord2)
+
+	sess := uuid.NewV4().String()
+	callNotificationsCLI(t, 0, "bind", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--client", "codex", "--session", sess)
+	callRequestsCLI(t, 0, "ask", "--endpoint", h.srv.URL, "--agent-file", coord2, "--question", "Show page?", "--scope", "cli", "--option", "y", "--option", "n", "--recommendation", "y")
+
+	client, err := notifications.NewClient(h.srv.URL, h.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+
+	listOut, _ := callNotificationsCLI(t, 0, "list", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID)
+	var lp store.NotificationPage
+	if err := json.Unmarshal([]byte(listOut), &lp); err != nil || len(lp.Notifications) != 1 {
+		t.Fatalf("unexpected list output: %s (%v)", listOut, err)
+	}
+	n := lp.Notifications[0]
+	c1, err := client.ClaimNotification(t.Context(), n.ID, uuid.NewV4().String(), store.ClaimNotificationInput{
+		ExpectedVersion: n.Version, BindingID: n.BindingID, SessionID: n.SessionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, err := client.RecordAttempt(t.Context(), n.ID, c1.Attempt.ID, uuid.NewV4().String(), store.RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureSessionBusy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := client.ClaimNotification(t.Context(), n.ID, uuid.NewV4().String(), store.ClaimNotificationInput{
+		ExpectedVersion: r1.Notification.Version, BindingID: n.BindingID, SessionID: n.SessionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.RecordAttempt(t.Context(), n.ID, c2.Attempt.ID, uuid.NewV4().String(), store.RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptQueued,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertCLINotificationShowPages(t, h, n.ID)
+}
+
+func assertCLINotificationShowPages(t *testing.T, h *restartableEventHarness, notifID string) {
+	t.Helper()
+	show0Out, _ := callNotificationsCLI(t, 0, "show", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--notification", notifID, "--attempts-limit", "0")
+	var v0 notificationShowOutput
+	if err := json.Unmarshal([]byte(show0Out), &v0); err != nil || len(v0.Attempts) != 0 || v0.NextAttemptsAfter != 0 || !v0.HasMoreAttempts {
+		t.Fatalf("unexpected show limit=0: %s (%v)", show0Out, err)
+	}
+	show1Out, _ := callNotificationsCLI(t, 0, "show", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--notification", notifID, "--attempts-after", "0", "--attempts-limit", "1")
+	var v1 notificationShowOutput
+	if err := json.Unmarshal([]byte(show1Out), &v1); err != nil || len(v1.Attempts) != 1 || v1.Attempts[0].AttemptNumber != 1 || v1.NextAttemptsAfter != 1 || !v1.HasMoreAttempts {
+		t.Fatalf("unexpected show page 1: %s (%v)", show1Out, err)
+	}
+	show2Out, _ := callNotificationsCLI(t, 0, "show", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--notification", notifID, "--attempts-after", "1", "--attempts-limit", "1")
+	var v2 notificationShowOutput
+	if err := json.Unmarshal([]byte(show2Out), &v2); err != nil || len(v2.Attempts) != 1 || v2.Attempts[0].AttemptNumber != 2 || v2.NextAttemptsAfter != 2 || v2.HasMoreAttempts {
+		t.Fatalf("unexpected show page 2: %s (%v)", show2Out, err)
+	}
 }
 
 func assertCLIBindingLifecycle(t *testing.T, h *restartableEventHarness, reqID, sess1, sess2 string) {
