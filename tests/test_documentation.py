@@ -24,9 +24,9 @@ PLAN_RUNNER_ARGS = re.compile(
 class DocumentationTests(unittest.TestCase):
     def test_active_document_links_resolve(self):
         for name in (*INSTRUCTIONS, "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
-                     "docs/metrics.md", "docs/plans/completed/README.md",
+                     "docs/metrics.md", "docs/plans/README.md", "docs/plans/completed/README.md",
                      "docs/screenshots/README.md", "docs/legacy-cleanup.md",
-                     "docs/architecture/README.md"):
+                     "docs/architecture/README.md", "tests/e2e/README.md"):
             text = (ROOT / name).read_text()
             for target in re.findall(r"\]\(([^)]+)\)", text):
                 if "://" not in target:

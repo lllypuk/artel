@@ -17,7 +17,7 @@ API external. No runtime Pi/Node dependency is added to daemon/CLI.
 - After each code change: `make lint test`.
 - Task minimum: `make lint test build`, plus task-specific gates.
 - Full acceptance: `make check` (lint, Go and Python tests, race, build, observer lint/typecheck/
-  unit/public SDK/PTY, service/CLI recovery and ACP request acceptance).
+  unit/public SDK/PTY, service/CLI recovery, ACP request, stats, and notifications E2E acceptance).
 - Before commit: `git diff --check`, content review and secret/privacy review.
 
 `make test` includes documentation/CLI smoke tests. Tests build their own daemon
@@ -241,6 +241,8 @@ Both commands accept `--request`, `--project`, `--instance-id`, and `--after`. `
 
 #### First-run Codex notify-only setup and confirmation
 
+Run the receiver in the local environment that can reach the target Codex CLI session (same local OS user, `HOME`/`CODEX_HOME`/`PATH`, or explicit `--codex-bin`), using the owner `--endpoint`, `--token-file`, a private `0600` `--cursor-file`, and the explicit canonical Codex session UUID `--session`. `notifications receive` strips `ARTEL_*` environment variables before executing `codex` while keeping the Codex client environment intact.
+
 1. **Bind an open (or already-closed) request explicitly to a Codex session UUID**:
 
 ```sh
@@ -262,10 +264,11 @@ Use `notifications binding --request "$REQUEST"` to inspect the current binding,
 
 `notifications receive` also accepts optional `--request`, `--project`, and `--receiver-id` filters. It listens to `/acp/v1/stream` and reconciles all pages of `pending` active-binding notifications on startup, reconnect, relevant events, and `--retry-interval` (catching late bindings, retries, and manual resolutions without polling `/acp/v1/requests`). Delivery is serialized per target session UUID while distinct sessions run concurrently, so one unavailable session never blocks others.
 
-3. **Answer decisions and confirm delivery**:
+3. **Confirm delivery before answering, and verify recovery when needed**:
 
-- Answering via `requests answer --request "$REQUEST" --decision "$DECISION" --choice "$CHOICE"` resumes autonomous work and supersedes pending notifications.
-- `codex queue` exit `0` only records `queued`; explicitly confirm display with `notifications confirm --notification "$NOTIFICATION" --expected-version N` to record `confirmed_at` for `decision_delivery` latency metrics (`artelctl stats project|request`, documented in [Business Metrics Semantics](metrics.md)). Neither `codex queue` success nor answering a decision populates `confirmed_at` automatically.
+- `codex queue` exit `0` only records `queued`; explicitly confirm display **before** answering with `notifications confirm --notification "$NOTIFICATION" --expected-version N` so `decision_delivery` captures both `time_to_confirmation` and `confirmation_to_answer` in `artelctl stats project|request` (documented in [Business Metrics Semantics](metrics.md)). Neither `codex queue` success nor answering a decision populates `confirmed_at` automatically, and answering before confirmation classifies the decision under `answered_before_confirmation`.
+- Answering via `requests answer --request "$REQUEST" --decision "$DECISION" --choice "$CHOICE"` resumes autonomous work and supersedes unstarted `pending` notifications.
+- Isolated end-to-end verification (SSE disconnect/replay dedup, `busy` backoff, `SIGKILL` during `delivering` and `daemon_restart` recovery, `ambiguous_exit` `unknown` recovery, `work_blocked`, answer-before-delivery, late bindings, `decision_delivery` metrics, and auth/manual-Pi isolation): `make test-notifications-e2e`.
 
 #### `codex queue` boundaries and message safety
 
@@ -662,8 +665,7 @@ For an uncertain mutation, retry with its original idempotency key and payload. 
 For the private pilot, build from the checkout with `make build`. Run `build/bin/arteld` in the foreground and use `build/bin/artelctl` from a second shell. Manual Pi observation requires the separately built extension and a compatible Pi. An ACP role uses the adapter configured for that project.
 
 Run `make check` locally for full acceptance. The Go CI job checks formatting, lint, tests, races and compilation. Publication, installation and deployment require the owner's separate decision.
-The ACP pilot schedules local request assignments. macOS support, remote access,
-automatic MR verification and deployment remain outside the implemented contract.
+The ACP pilot schedules local request assignments. External Codex notifications operate strictly in local `notify_only` mode via `artelctl notifications receive` (no auto-resume, `codex queue` exit `0` does not confirm display or turn execution, and live-session pilot evaluation remains separate). macOS support, remote access, automatic MR verification and deployment remain outside the implemented contract.
 Events/receipts are not pruned; snapshots are complete with a 32 MiB limit, and
 mutations currently load/persist the full store snapshot: this is not a large-scale
 or hardware-failure durability guarantee. External legacy installations/volumes
