@@ -33,6 +33,11 @@ class StatsAcceptance:
             "GIT_CONFIG_NOSYSTEM": "1",
         }
         self.git("init", "-q")
+        (self.repo / "README.txt").write_text("base\n", encoding="utf-8")
+        self.git("add", "README.txt")
+        self.git("-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-qm", "base")
+        self.base_head = self.git("rev-parse", "HEAD").strip()
+        self.base_branch = self.git("symbolic-ref", "--short", "HEAD").strip()
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True, timeout=5)
@@ -209,6 +214,9 @@ class StatsAcceptance:
         dev_profile = dev_group["key"]["profile_key"]
         assert dev_profile and dev_profile != coord_profile
 
+        proj_coord = self.stats_cli("agents", "--project", self.project, "--role", "coordinator", "--adapter", "codex")
+        assert len(proj_coord["groups"]) == 1 and proj_coord["groups"][0]["key"]["profile_key"] == coord_profile
+
         filtered = self.stats_cli(
             "agents",
             "--request", r_done,
@@ -318,7 +326,12 @@ class StatsAcceptance:
             )
 
             r_run = self.submit("Live running work")
-            self.wait_until("live running developer turn", (self.repo / "stats-live-running").exists)
+            run_ws = self.wait_until(
+                "r_run ready workspace",
+                lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.req_cli("show", "--request", r_run)["workspace"]),
+            )
+            run_wt = Path(run_ws["path"])
+            self.wait_until("live running developer turn", (run_wt / "stats-live-running").exists)
             r_queue = self.submit("Queued behind running slot")
             self.wait_until(
                 "live running + queued + owner wait",
@@ -333,7 +346,10 @@ class StatsAcceptance:
             self.check_live_and_missing_usage_views(r_wait, r_run, r_queue)
             self.check_agents_and_historical_and_auth(r_done, c_done, r_wait, hist_from, hist_to)
 
-            (self.repo / "stats-release-running").touch()
+            (run_wt / "stats-release-running").touch()
+            assert self.git("rev-parse", "HEAD").strip() == self.base_head
+            assert self.git("symbolic-ref", "--short", "HEAD").strip() == self.base_branch
+            assert self.git("status", "--porcelain") == ""
 
 
 if __name__ == "__main__":

@@ -58,10 +58,58 @@ func TestACPWorkerInterruptedSubmissionAndUnsupportedProfile(t *testing.T) {
 	}
 }
 
-func setupACPWorker(t *testing.T, mode, cli string) (*fixture, domain.Project, acp.Profile, acp.Profile, string, app.ACPWorkers) {
+func initFixtureGitRepo(t *testing.T, dir string) string {
 	t.Helper()
-	f := setup(t)
-	p := f.project()
+	gitFixtureCmd(t, dir, "init", "-q")
+	if err := os.WriteFile(filepath.Join(dir, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixtureCmd(t, dir, "add", "base.txt")
+	gitFixtureCmd(t, dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+	return gitFixtureCmd(t, dir, "rev-parse", "HEAD")
+}
+
+func gitFixtureCmd(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	// #nosec G204 -- Fixed local git command in temporary test directory.
+	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = []string{"HOME=" + t.TempDir(), "PATH=/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1"}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func setupGitACPFixture(t *testing.T) (*fixture, domain.Project, string) {
+	t.Helper()
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	repoDir := filepath.Join(base, "repo")
+	for _, dir := range []string{dataDir, repoDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dbPath := filepath.Join(dataDir, "artel.sqlite")
+	s, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	f := &fixture{t: t, s: s, a: app.New(s), path: dbPath}
+	baseSHA := initFixtureGitRepo(t, repoDir)
+	p := decode[domain.Project](t, f.run(app.Command{Action: app.CreateProject, Name: ptr("Проект"), RootPath: ptr(repoDir)}))
+	return f, p, baseSHA
+}
+
+func setupACPWorker(t *testing.T, mode, cli string) (*fixture, domain.Project, string, acp.Profile, acp.Profile, string, app.ACPWorkers) {
+	t.Helper()
+	f, p, baseSHA := setupGitACPFixture(t)
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Fatal(err)
@@ -70,26 +118,44 @@ func setupACPWorker(t *testing.T, mode, cli string) (*fixture, domain.Project, a
 	if err != nil {
 		t.Fatal(err)
 	}
-	repo := exec.CommandContext(t.Context(), "git", "init", "-q")
-	repo.Dir = p.RootPath
-	repo.Env = []string{"HOME=" + t.TempDir(), "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1"}
-	if out, e := repo.CombinedOutput(); e != nil {
-		t.Fatal(e, string(out))
-	}
 	coord := acp.Profile{Command: []string{python, script, mode}, Home: t.TempDir(), Model: "gpt-6.2-astra", Level: &acp.Level{ID: "reasoning_effort", Value: "high"}}
 	dev := acp.Profile{Command: []string{python, script, mode}, Home: t.TempDir(), Model: "gemini-pro-orchestrator-neon"}
 	const owner = "private-fixture-owner"
 	t.Setenv("ARTEL_OWNER_TOKEN", owner)
+	dataDir := filepath.Dir(f.path)
+	tokenFile := filepath.Join(t.TempDir(), "owner.token")
+	workspaces := app.NewRequestWorkspaces(f.s, dataDir, tokenFile, cli, coord.Home, dev.Home)
 	server := httptest.NewUnstartedServer(nil)
-	server.Config.Handler = api.Protect(owner, server.Listener.Addr().String(), api.New(t.Context(), f.s))
+	server.Config.Handler = api.Protect(owner, server.Listener.Addr().String(), api.New(t.Context(), f.s, api.WithRequestWorkspaces(workspaces)))
 	server.Start()
 	t.Cleanup(server.Close)
-	w := app.ACPWorkers{Config: acp.Config{Artelctl: cli, TurnTimeoutSeconds: 30, Projects: map[string]acp.Project{p.ID: {Coordinator: coord, Developer: dev}}}, Database: f.s, Paths: local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}, OwnerToken: owner, Endpoint: server.URL}
-	return f, p, coord, dev, owner, w
+	w := app.ACPWorkers{
+		Config:     acp.Config{Artelctl: cli, TurnTimeoutSeconds: 30, Projects: map[string]acp.Project{p.ID: {Coordinator: coord, Developer: dev}}},
+		Database:   f.s,
+		Paths:      local.Paths{DataDir: dataDir, TokenFile: tokenFile},
+		OwnerToken: owner,
+		Endpoint:   server.URL,
+		Workspaces: workspaces,
+	}
+	return f, p, baseSHA, coord, dev, owner, w
+}
+
+func requestWorktreePath(w app.ACPWorkers, requestID string) string {
+	return filepath.Join(w.Paths.DataDir+".worktrees", requestID)
+}
+
+func assertMainRepoUntouched(t *testing.T, repoDir, wantHead string) {
+	t.Helper()
+	if got := gitFixtureCmd(t, repoDir, "rev-parse", "HEAD"); got != wantHead {
+		t.Fatalf("main repo HEAD changed: got %s want %s", got, wantHead)
+	}
+	if status := gitFixtureCmd(t, repoDir, "status", "--porcelain"); status != "" {
+		t.Fatalf("main repo has unexpected files or edits: %q", status)
+	}
 }
 
 func exerciseWorker(t *testing.T, mode, cli string) {
-	f, p, coord, dev, owner, w := setupACPWorker(t, mode, cli)
+	f, p, baseSHA, coord, dev, owner, w := setupACPWorker(t, mode, cli)
 	if mode == "deadline" {
 		w.Config.TurnTimeoutSeconds = 2
 	}
@@ -99,6 +165,7 @@ func exerciseWorker(t *testing.T, mode, cli string) {
 		t.Fatal(err)
 	}
 	action.RequestID = decode[domain.Request](t, created).ID
+	wtDir := requestWorktreePath(w, action.RequestID)
 	run := func() func() {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
@@ -114,14 +181,16 @@ func exerciseWorker(t *testing.T, mode, cli string) {
 	}
 	stop := run()
 	if mode == "deadline" {
-		checkSetupDeadline(t, f, p, action)
+		checkSetupDeadline(t, f, p, wtDir, w, action)
+		assertMainRepoUntouched(t, p.RootPath, baseSHA)
 		return
 	}
 	if mode == "substitute" {
-		checkUnavailableModel(t, f, p, action)
+		checkUnavailableModel(t, f, wtDir, action)
+		assertMainRepoUntouched(t, p.RootPath, baseSHA)
 		return
 	}
-	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(p.RootPath, "result-handed-off")); return e == nil })
+	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(wtDir, "result-handed-off")); return e == nil })
 	cardID := requireOpenDevTurn(t, f.s, action.RequestID)
 	stop() // The adapter is paused after the durable revision and before its RPC response.
 	run()
@@ -134,8 +203,8 @@ func exerciseWorker(t *testing.T, mode, cli string) {
 		r := value.(domain.Request)
 		return r.State == "done" && r.Result != nil && r.Result.Verification == "read orchard from fixture-result.txt"
 	})
-	verifyInterruptedTurns(t, f.s, action.RequestID, cardID, p.RootPath, coord.Home, dev.Home, owner)
-	data, e := os.ReadFile(filepath.Join(p.RootPath, "fixture-turns")) // #nosec G304 -- Temp repository fixture.
+	verifyInterruptedTurns(t, f.s, action.RequestID, cardID, p.RootPath, wtDir, w.Paths.DataDir, coord.Home, dev.Home, owner)
+	data, e := os.ReadFile(filepath.Join(wtDir, "fixture-turns")) // #nosec G304 -- Temp worktree fixture.
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -157,15 +226,16 @@ func exerciseWorker(t *testing.T, mode, cli string) {
 	if len(sessions) != 2 {
 		t.Fatal("missing participant")
 	}
+	assertMainRepoUntouched(t, p.RootPath, baseSHA)
 }
 
-func checkSetupDeadline(t *testing.T, f *fixture, p domain.Project, action store.RequestTarget) {
+func checkSetupDeadline(t *testing.T, f *fixture, p domain.Project, wtDir string, w app.ACPWorkers, action store.RequestTarget) {
 	t.Helper()
-	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(p.RootPath, "setting-profile")); return e == nil })
+	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(wtDir, "setting-profile")); return e == nil })
 	// Hold the store's single connection across the setup deadline, after
 	// the adapter has negotiated its profile and can send its last reply.
 	_, err := f.s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(*store.Snapshot) (store.Result, *store.Event, error) {
-		if e := os.WriteFile(filepath.Join(p.RootPath, "continue-setup"), nil, 0o600); e != nil {
+		if e := os.WriteFile(filepath.Join(wtDir, "continue-setup"), nil, 0o600); e != nil {
 			return store.Result{}, nil, e
 		}
 		time.Sleep(2100 * time.Millisecond)
@@ -188,14 +258,19 @@ func checkSetupDeadline(t *testing.T, f *fixture, p domain.Project, action store
 		t.Fatalf("expected setup timeout turn, got %+v %v", turns, err)
 	}
 	action.Action, action.RequestID = "create", ""
-	_, err = f.s.MutateRequest(t.Context(), action, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "serve another request after the timeout"})
+	created2, err := f.s.MutateRequest(t.Context(), action, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "serve another request after the timeout"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(p.RootPath, "fixture-turns")); return e == nil })
+	wt2 := requestWorktreePath(w, decode[domain.Request](t, created2).ID)
+	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(wt2, "setting-profile")); return e == nil })
+	if e := os.WriteFile(filepath.Join(wt2, "continue-setup"), nil, 0o600); e != nil {
+		t.Fatal(e)
+	}
+	acpEventually(t, func() bool { _, e := os.Stat(filepath.Join(wt2, "fixture-turns")); return e == nil })
 }
 
-func checkUnavailableModel(t *testing.T, f *fixture, p domain.Project, action store.RequestTarget) {
+func checkUnavailableModel(t *testing.T, f *fixture, wtDir string, action store.RequestTarget) {
 	t.Helper()
 	action.Action = "channel"
 	acpEventually(t, func() bool {
@@ -210,7 +285,7 @@ func checkUnavailableModel(t *testing.T, f *fixture, p domain.Project, action st
 	if err != nil || len(turns) != 1 || turns[0].Phase != "setup" || turns[0].Outcome == nil || *turns[0].Outcome != "failed_start" || turns[0].FailureKind == nil || *turns[0].FailureKind != "config" || !turns[0].Blocked {
 		t.Fatalf("expected setup config failure turn, got %+v %v", turns, err)
 	}
-	if _, e := os.Stat(filepath.Join(p.RootPath, "fixture-turns")); !os.IsNotExist(e) {
+	if _, e := os.Stat(filepath.Join(wtDir, "fixture-turns")); !os.IsNotExist(e) {
 		t.Fatal("profile substitution prompted")
 	}
 }
@@ -325,7 +400,7 @@ func assertDeveloperUsageTurns(t *testing.T, turns []store.ACPTurn) {
 
 func TestACPWorkerPersistsNonduplicatedUsageAndSafeMetadata(t *testing.T) {
 	cli := buildFixtureCLI(t)
-	f, p, coord, dev, owner, w := setupACPWorker(t, "pilot-usage", cli)
+	f, p, baseSHA, coord, dev, owner, w := setupACPWorker(t, "pilot-usage", cli)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx); close(done) }()
@@ -340,8 +415,212 @@ func TestACPWorkerPersistsNonduplicatedUsageAndSafeMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	reqID := decode[domain.Request](t, created).ID
+	wtDir := requestWorktreePath(w, reqID)
 	turns := waitForClosedTurns(t, f.s, reqID, 5)
-	assertNoTurnSecrets(t, turns, p.RootPath, coord.Home, dev.Home, owner)
+	assertNoTurnSecrets(t, turns, p.RootPath, wtDir, w.Paths.DataDir, coord.Home, dev.Home, owner)
 	assertCoordinatorUsageTurns(t, turns)
 	assertDeveloperUsageTurns(t, turns)
+	assertMainRepoUntouched(t, p.RootPath, baseSHA)
+}
+
+func startRequestViaStoreOrAPI(t *testing.T, w app.ACPWorkers, requestID string) domain.Request {
+	t.Helper()
+	res, err := w.Workspaces.MutateRequest(t.Context(), store.RequestTarget{
+		Actor:     domain.Coordinator,
+		Action:    "start",
+		RequestID: requestID,
+	}, uuid.NewV4().String(), store.RequestInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decode[domain.Request](t, res)
+}
+
+func waitForRequestDone(t *testing.T, s *store.Store, requestID string) domain.Request {
+	t.Helper()
+	var req domain.Request
+	acpEventually(t, func() bool {
+		val, err := s.ReadRequest(t.Context(), store.RequestTarget{
+			Actor:     domain.RequestOwner,
+			Action:    "show",
+			RequestID: requestID,
+		}, store.RequestQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req = val.(domain.Request)
+		return req.State == "done" && req.Result != nil
+	})
+	return req
+}
+
+func waitForChannelNotice(t *testing.T, s *store.Store, requestID, substr string) string {
+	t.Helper()
+	var msg string
+	acpEventually(t, func() bool {
+		val, err := s.ReadRequest(t.Context(), store.RequestTarget{
+			Actor: domain.RequestOwner, Action: "channel", RequestID: requestID,
+		}, store.RequestQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		items := val.(store.RequestPage).Items
+		if len(items) == 1 && strings.Contains(string(items[0]), substr) {
+			msg = string(items[0])
+			return true
+		}
+		return false
+	})
+	return msg
+}
+
+func assertSameRoleProfileKeys(t *testing.T, s *store.Store, reqA, reqB string) {
+	t.Helper()
+	turns1, err := s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turns2, err := s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *turns1[0].ProfileKey != *turns2[0].ProfileKey || *turns1[1].ProfileKey != *turns2[1].ProfileKey {
+		t.Fatalf("profile_key split across worktrees: req1=(%v,%v) req2=(%v,%v)",
+			*turns1[0].ProfileKey, *turns1[1].ProfileKey, *turns2[0].ProfileKey, *turns2[1].ProfileKey)
+	}
+}
+
+func TestACPWorkerBlocksLostOrUnsafeWorkspaceWithoutBlockingPeerRequest(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	f, p, baseSHA, _, _, owner, w := setupACPWorker(t, "pilot", cli)
+
+	// Configure a second non-Git project on the same worker set to verify unsafe roots block cleanly.
+	nonGitRoot := t.TempDir()
+	badProj := decode[domain.Project](t, f.run(app.Command{
+		Action:   app.CreateProject,
+		Name:     ptr("BadProject"),
+		RootPath: &nonGitRoot,
+	}))
+	w.Config.Projects[badProj.ID] = w.Config.Projects[p.ID]
+
+	createReq := func(projID, goal string) string {
+		res, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+			Actor:  domain.RequestOwner,
+			Action: "create",
+		}, uuid.NewV4().String(), store.RequestInput{ProjectID: projID, Goal: goal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decode[domain.Request](t, res).ID
+	}
+
+	reqLost := createReq(p.ID, "lost worktree request")
+	startedLost := startRequestViaStoreOrAPI(t, w, reqLost)
+	if startedLost.Workspace == nil {
+		t.Fatalf("missing workspace after direct start: %+v", startedLost)
+	}
+	if err := os.RemoveAll(startedLost.Workspace.Path); err != nil {
+		t.Fatal(err)
+	}
+	reqPeer := createReq(p.ID, "peer request should proceed")
+	reqNonGit := createReq(badProj.ID, "non-git project blocks")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+
+	// reqLost blocks with owner-visible cause and does not recreate its deleted worktree.
+	lostMsg := waitForChannelNotice(t, f.s, reqLost, "request worktree is missing")
+	for _, secret := range []string{p.RootPath, startedLost.Workspace.Path, w.Paths.DataDir, owner} {
+		if strings.Contains(lostMsg, secret) {
+			t.Fatalf("lost workspace notice leaked %q: %s", secret, lostMsg)
+		}
+	}
+	if _, statErr := os.Stat(startedLost.Workspace.Path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("worker recreated deleted worktree: %v", statErr)
+	}
+
+	// reqNonGit also blocks cleanly with zero adapter spawns.
+	waitForChannelNotice(t, f.s, reqNonGit, "not a valid git repository")
+	if _, statErr := os.Stat(filepath.Join(nonGitRoot, "fixture-turns")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("non-git project spawned adapter: %v", statErr)
+	}
+
+	// Peer requests complete in distinct worktrees while sharing identical profile_key per role.
+	donePeer := waitForRequestDone(t, f.s, reqPeer)
+	reqPeer2 := createReq(p.ID, "second peer request")
+	donePeer2 := waitForRequestDone(t, f.s, reqPeer2)
+	if donePeer.Workspace == nil || donePeer2.Workspace == nil || donePeer.Workspace.Path == donePeer2.Workspace.Path {
+		t.Fatalf("expected distinct worktree paths: %+v %+v", donePeer.Workspace, donePeer2.Workspace)
+	}
+	assertSameRoleProfileKeys(t, f.s, reqPeer, reqPeer2)
+	assertMainRepoUntouched(t, p.RootPath, baseSHA)
+}
+
+func TestACPWorkerReusesDirectStartBindingWithoutRepinning(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	f, p, base1, _, _, _, w := setupACPWorker(t, "pilot", cli)
+
+	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+		Actor:  domain.RequestOwner,
+		Action: "create",
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "reuse direct start pin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqID := decode[domain.Request](t, created).ID
+	started := startRequestViaStoreOrAPI(t, w, reqID)
+	if started.Workspace == nil || started.Workspace.BaseRevision != base1 {
+		t.Fatalf("unexpected direct start workspace: %+v", started.Workspace)
+	}
+
+	// Advance the registered project root after direct start; ACP turns must keep base1.
+	base2 := commitFile(t, p.RootPath, "later-main.txt", "main-only\n")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		if runErr := <-done; runErr != nil {
+			t.Error(runErr)
+		}
+	})
+
+	finished := waitForRequestDone(t, f.s, reqID)
+	if finished.Workspace == nil || finished.Workspace.BaseRevision != base1 {
+		t.Fatalf("binding repinned away from base1: %+v", finished.Workspace)
+	}
+	if _, err := gitFixtureOutput(t, p.RootPath, "merge-base", "--is-ancestor", base1, finished.Result.Revision); err != nil {
+		t.Fatalf("result %s does not descend from base1 %s: %v", finished.Result.Revision, base1, err)
+	}
+	if _, err := gitFixtureOutput(t, p.RootPath, "merge-base", "--is-ancestor", base2, finished.Result.Revision); err == nil {
+		t.Fatalf("result %s unexpectedly includes later main commit %s", finished.Result.Revision, base2)
+	}
+	assertMainRepoUntouched(t, p.RootPath, base2)
+}
+
+func commitFile(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixtureCmd(t, dir, "add", name)
+	gitFixtureCmd(t, dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "advance main")
+	return gitFixtureCmd(t, dir, "rev-parse", "HEAD")
+}
+
+func gitFixtureOutput(t *testing.T, dir string, args ...string) (string, error) {
+	t.Helper()
+	// #nosec G204 -- Fixed local git command in temporary test directory.
+	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = []string{"HOME=" + t.TempDir(), "PATH=/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1"}
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
 }

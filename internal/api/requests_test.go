@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,6 +16,73 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
+
+func runGitTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	// #nosec G204 -- Fixed local git command in temporary test directory.
+	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = []string{"HOME=" + t.TempDir(), "PATH=/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1"}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initGitRepo(t *testing.T, dir string) string {
+	t.Helper()
+	runGitTest(t, dir, "init", "-q")
+	if err := os.WriteFile(filepath.Join(dir, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, dir, "add", "base.txt")
+	runGitTest(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+	return runGitTest(t, dir, "rev-parse", "HEAD")
+}
+
+func gitEventProject(t *testing.T, s *store.Store) (projectID, repoDir, baseSHA string) {
+	t.Helper()
+	repoDir = filepath.Join(t.TempDir(), "repo")
+	if err := os.Mkdir(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	baseSHA = initGitRepo(t, repoDir)
+	name := "Project"
+	res, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action:   app.CreateProject,
+		Name:     &name,
+		RootPath: &repoDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(res.Body, &p); err != nil {
+		t.Fatal(err)
+	}
+	return p.ID, repoDir, baseSHA
+}
+
+func commitWorktreeFile(t *testing.T, wtDir, name, content, msg string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(wtDir, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, wtDir, "add", name)
+	runGitTest(t, wtDir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", msg)
+	return runGitTest(t, wtDir, "rev-parse", "HEAD")
+}
+
+func privateDBPath(t *testing.T) string {
+	t.Helper()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dataDir, "artel.sqlite")
+}
 
 type workAPI struct {
 	t             *testing.T
@@ -64,18 +133,49 @@ func workDecode[T any](t *testing.T, data []byte) T {
 	return v
 }
 
+func assertStartedWorkspaceExposure(t *testing.T, f *workAPI, coord, dev app.RequestCredential, r, other domain.Request, startRaw []byte, baseSHA string) domain.Request {
+	t.Helper()
+	started := workDecode[domain.Request](t, startRaw)
+	wantWT := filepath.Join(filepath.Dir(f.path)+".worktrees", r.ID)
+	if started.Workspace == nil || started.Workspace.BaseRevision != baseSHA ||
+		started.Workspace.Branch != store.RequestWorkspaceBranchPrefix+r.ID ||
+		started.Workspace.Path != wantWT || started.Workspace.State != store.RequestWorkspaceReady {
+		t.Fatalf("unexpected workspace on start: %+v", started.Workspace)
+	}
+	for _, secret := range []string{"repo_common_dir", "admin_marker", "worktree_dev", "git_file_dev"} {
+		if strings.Contains(string(startRaw), secret) {
+			t.Fatalf("workspace internals leaked %q in %s", secret, startRaw)
+		}
+	}
+	path := "/acp/v1/requests/" + r.ID
+	if shown := workDecode[domain.Request](t, f.call(dev, "GET", path, "", nil, 200)); shown.Workspace == nil || *shown.Workspace != *started.Workspace {
+		t.Fatalf("developer show missing workspace: %+v", shown.Workspace)
+	}
+	if shownCoord := workDecode[domain.Request](t, f.call(coord, "GET", path, "", nil, 200)); shownCoord.Workspace == nil || *shownCoord.Workspace != *started.Workspace {
+		t.Fatalf("coordinator show missing workspace: %+v", shownCoord.Workspace)
+	}
+	if outcome := workDecode[domain.RequestOutcome](t, f.call(dev, "GET", path+"/result", "", nil, 200)); outcome.Workspace == nil || *outcome.Workspace != *started.Workspace || outcome.Result != nil {
+		t.Fatalf("developer result missing workspace: %+v", outcome)
+	}
+	if listed := workDecode[store.RequestPage](t, f.call(f.owner, "GET", "/acp/v1/requests?project_id="+f.project, "", nil, 200)); len(listed.Items) != 2 || workDecode[domain.Request](t, listed.Items[0]).Workspace == nil || workDecode[domain.Request](t, listed.Items[1]).Workspace != nil || other.ID == "" {
+		t.Fatalf("list workspace mismatch: %+v", listed.Items)
+	}
+	return started
+}
+
 func TestRequestRoleLifecycleAndRestart(t *testing.T) {
-	f := workAPI{t: t, path: filepath.Join(t.TempDir(), "artel.sqlite"), owner: app.RequestCredential{Token: "test-owner"}}
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: "test-owner"}}
 	f.reopen()
 	t.Cleanup(func() { _ = f.store.Close() })
-	f.project = eventProject(t, f.store)
+	var repoDir, baseSHA string
+	f.project, repoDir, baseSHA = gitEventProject(t, f.store)
 	create := func() domain.Request {
 		return workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{"project_id": f.project, "goal": "Explicit goal"}, 200))
 	}
 	r, other := create(), create()
 	path := "/acp/v1/requests/" + r.ID
 	otherPath := "/acp/v1/requests/" + other.ID
-	if r.Goal != "Explicit goal" || r.State != "todo" || r.Result != nil {
+	if r.Goal != "Explicit goal" || r.State != "todo" || r.Workspace != nil || r.Result != nil {
 		t.Fatal(r)
 	}
 	credential := func(path, part string) app.RequestCredential {
@@ -84,11 +184,12 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	coord := credential(path, domain.Coordinator)
 	start := map[string]string{}
 	f.call(f.owner, "POST", path+"/start", uuid.NewV4().String(), start, 403)
-	f.call(coord, "POST", path+"/start", uuid.NewV4().String(), start, 200)
+	startRaw := f.call(coord, "POST", path+"/start", uuid.NewV4().String(), start, 200)
 	card := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewV4().String(), map[string]string{"title": "Build"}, 200))
 	dep := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewV4().String(), map[string]any{"title": "Check", "depends_on": []string{card.ID}}, 200))
 	dev := credential(path, card.Developer)
 	depDev := credential(path, dep.Developer)
+	started := assertStartedWorkspaceExposure(t, &f, coord, dev, r, other, startRaw, baseSHA)
 	f.call(dev, "GET", "/v1/snapshot", "", nil, 401)
 	f.call(dev, "GET", otherPath, "", nil, 401)
 	f.call(dev, "GET", path+"/credentials/coordinator", "", nil, 403)
@@ -119,17 +220,17 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	trans(depDev, dep.ID, "development", 1, nil, 409)
 	trans(dev, dep.ID, "development", 1, nil, 403)
 	trans(dev, card.ID, "development", 1, nil, 200)
-	oldSHA := strings.Repeat("a", 40)
-	sha := strings.Repeat("b", 40)
+	oldSHA := commitWorktreeFile(t, started.Workspace.Path, "draft.txt", "v1\n", "first draft")
 	trans(dev, card.ID, "review", 2, map[string]string{"revision": oldSHA}, 200)
 	trans(coord, card.ID, "development", 3, nil, 400)
 	trans(coord, card.ID, "development", 3, map[string]string{"reason": "Fixture fails review"}, 200)
 	trans(dev, card.ID, "review", 4, nil, 400)
+	sha := commitWorktreeFile(t, started.Workspace.Path, "draft.txt", "v2\n", "revised draft")
 	trans(dev, card.ID, "review", 4, map[string]string{"revision": sha}, 200)
 	trans(dev, card.ID, "done", 5, nil, 200)
-	trans(coord, dep.ID, "done", 1, map[string]string{"reason": "Verified the fixture against the card", "revision": sha}, 200)
+	integrated := commitWorktreeFile(t, started.Workspace.Path, "check.txt", "ok\n", "integrate check")
+	trans(coord, dep.ID, "done", 1, map[string]string{"reason": "Verified the fixture against the card", "revision": integrated}, 200)
 	decision := workDecode[domain.RequestDecision](t, f.call(coord, "POST", path+"/decisions", uuid.NewV4().String(), map[string]any{"question": "Which spelling?", "options": []string{"one", "two"}, "recommendation": "one", "scope": "public flag"}, 200))
-	integrated := strings.Repeat("c", 40)
 	closeBody := map[string]any{"revision": integrated, "verification": "CLI scenario passed on this revision", "card_versions": []string{card.ID + "@6", dep.ID + "@2"}}
 	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), closeBody, 409)
 	f.reopen()
@@ -145,7 +246,16 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	}
 	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]string{"revision": oldSHA, "verification": "stale revision"}, 409)
 	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), closeBody, 200)
-	f.checkOutcome(path, card.ID, dev, integrated, closeBody["verification"].(string))
+	f.checkOutcome(path, card.ID, dev, integrated, closeBody["verification"].(string), started.Workspace)
+	if head := runGitTest(t, repoDir, "rev-parse", "HEAD"); head != baseSHA {
+		t.Fatalf("main repo HEAD changed: got %s want %s", head, baseSHA)
+	}
+	if status := runGitTest(t, repoDir, "status", "--porcelain"); status != "" {
+		t.Fatalf("main repo dirtied: %q", status)
+	}
+	if _, err := os.Stat(started.Workspace.Path); err != nil {
+		t.Fatalf("worktree removed after close: %v", err)
+	}
 }
 
 func (f *workAPI) checkChannelPage(path string, reader app.RequestCredential, recipient string) {
@@ -161,16 +271,185 @@ func (f *workAPI) checkChannelPage(path string, reader app.RequestCredential, re
 	}
 }
 
-func (f *workAPI) checkOutcome(path, cardID string, dev app.RequestCredential, integrated, verification string) {
+func (f *workAPI) checkOutcome(path, cardID string, dev app.RequestCredential, integrated, verification string, wantWS *domain.RequestWorkspace) {
 	t := f.t
 	t.Helper()
 	result := workDecode[domain.Request](t, f.call(dev, "GET", path, "", nil, 200))
-	if result.State != "done" || result.Result == nil || len(result.Result.Cards) != 2 || result.Result.Revision != integrated || result.Result.Verification != verification {
+	if result.State != "done" || result.Workspace == nil || *result.Workspace != *wantWS ||
+		result.Result == nil || len(result.Result.Cards) != 2 || result.Result.Revision != integrated || result.Result.Verification != verification {
 		t.Fatal(result)
+	}
+	outcome := workDecode[domain.RequestOutcome](t, f.call(dev, "GET", path+"/result", "", nil, 200))
+	if outcome.Workspace == nil || *outcome.Workspace != *wantWS || outcome.Result == nil || outcome.Result.Revision != integrated {
+		t.Fatal(outcome)
 	}
 	audit := workDecode[store.RequestPage](t, f.call(f.owner, "GET", path+"/cards/"+cardID+"/transitions", "", nil, 200))
 	if len(audit.Items) != 5 || workDecode[domain.CardTransition](t, audit.Items[2]).Reason != "Fixture fails review" {
 		t.Fatal(audit)
+	}
+}
+
+func TestRequestDirectStartValidationAndReceiptReplayAfterLoss(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: "test-owner"}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+
+	// 1) Non-Git project rejects direct start with 409, zero workspace binding, and path-free error.
+	nonGitProj := eventProject(t, f.store)
+	rNonGit := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": nonGitProj, "goal": "non-git project",
+	}, 200))
+	coordNonGit := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+rNonGit.ID+"/credentials/coordinator", "", nil, 200))
+	errNonGit := f.call(coordNonGit, "POST", "/acp/v1/requests/"+rNonGit.ID+"/start", uuid.NewV4().String(), map[string]any{}, 409)
+	if strings.Contains(string(errNonGit), filepath.Dir(f.path)) {
+		t.Fatalf("error leaked daemon path: %s", errNonGit)
+	}
+	if _, found, err := f.store.RequestWorkspace(t.Context(), rNonGit.ID); err != nil || found {
+		t.Fatalf("failed start persisted workspace binding: found=%v err=%v", found, err)
+	}
+
+	// 2) Valid Git project: direct start without ACP workers prepares isolated worktrees for r1 and r2.
+	var repoDir, baseSHA string
+	f.project, repoDir, baseSHA = gitEventProject(t, f.store)
+	createReq := func(goal string) (domain.Request, app.RequestCredential) {
+		req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+			"project_id": f.project, "goal": goal,
+		}, 200))
+		coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, 200))
+		return req, coord
+	}
+	r1, coord1 := createReq("first request")
+	r2, coord2 := createReq("second request")
+
+	// Unauthorized start leaves zero side effects.
+	f.call(f.owner, "POST", "/acp/v1/requests/"+r1.ID+"/start", uuid.NewV4().String(), map[string]any{}, 403)
+	if _, found, err := f.store.RequestWorkspace(t.Context(), r1.ID); err != nil || found {
+		t.Fatalf("unauthorized start created workspace: found=%v err=%v", found, err)
+	}
+
+	startKey1 := uuid.NewV4().String()
+	startBody1 := f.call(coord1, "POST", "/acp/v1/requests/"+r1.ID+"/start", startKey1, map[string]any{}, 200)
+	started1 := workDecode[domain.Request](t, startBody1)
+	if started1.Workspace == nil || started1.Workspace.BaseRevision != baseSHA || started1.Workspace.State != store.RequestWorkspaceReady {
+		t.Fatalf("unexpected r1 workspace: %+v", started1.Workspace)
+	}
+	// Repeat start with new key conflicts cleanly; reusing startKey1 on different action conflicts.
+	f.call(coord1, "POST", "/acp/v1/requests/"+r1.ID+"/start", uuid.NewV4().String(), map[string]any{}, 409)
+	f.call(coord1, "POST", "/acp/v1/requests/"+r1.ID+"/cards", startKey1, map[string]string{"title": "Collision"}, 409)
+
+	started2 := workDecode[domain.Request](t, f.call(coord2, "POST", "/acp/v1/requests/"+r2.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200))
+	otherSHA := commitWorktreeFile(t, started2.Workspace.Path, "other.txt", "other\n", "other commit")
+	mainSHA := commitWorktreeFile(t, repoDir, "main.txt", "main\n", "main commit")
+
+	// 3) Revision validation on r1: reject base, foreign, main-repo, and non-tip developer submissions.
+	p1 := "/acp/v1/requests/" + r1.ID
+	c1 := workDecode[domain.RequestCard](t, f.call(coord1, "POST", p1+"/cards", uuid.NewV4().String(), map[string]string{"title": "Card 1"}, 200))
+	c2 := workDecode[domain.RequestCard](t, f.call(coord1, "POST", p1+"/cards", uuid.NewV4().String(), map[string]string{"title": "Card 2"}, 200))
+	dev1 := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", p1+"/credentials/"+c1.ID, "", nil, 200))
+	f.call(dev1, "POST", p1+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
+
+	commit1 := commitWorktreeFile(t, started1.Workspace.Path, "a.txt", "one\n", "commit one")
+	commit2 := commitWorktreeFile(t, started1.Workspace.Path, "b.txt", "two\n", "commit two")
+
+	for _, badSHA := range []string{baseSHA, otherSHA, mainSHA, commit1} {
+		errBody := f.call(dev1, "POST", p1+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{
+			"state": "review", "expected_version": 2, "revision": badSHA,
+		}, 409)
+		if strings.Contains(string(errBody), repoDir) || strings.Contains(string(errBody), started1.Workspace.Path) {
+			t.Fatalf("revision rejection leaked path: %s", errBody)
+		}
+	}
+
+	moveKey1 := uuid.NewV4().String()
+	moveBody1 := f.call(dev1, "POST", p1+"/cards/"+c1.ID+"/transition", moveKey1, map[string]any{
+		"state": "review", "expected_version": 2, "revision": commit2,
+	}, 200)
+	// Coordinator can accept card 2 at earlier ancestor commit1 in (base, commit2] and reject foreign/base.
+	f.call(coord1, "POST", p1+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "done", "expected_version": 1, "reason": "bad base", "revision": baseSHA,
+	}, 409)
+	f.call(coord1, "POST", p1+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "done", "expected_version": 1, "reason": "foreign", "revision": otherSHA,
+	}, 409)
+	f.call(coord1, "POST", p1+"/cards/"+c2.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "done", "expected_version": 1, "reason": "ancestor commit1", "revision": commit1,
+	}, 200)
+	f.call(coord1, "POST", p1+"/cards/"+c1.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "done", "expected_version": 3, "reason": "accepted tip",
+	}, 200)
+
+	// Close rejects non-tip commit1, foreign otherSHA, and baseSHA; accepts commit2 with exact versions.
+	for _, badClose := range []string{baseSHA, otherSHA, mainSHA, commit1} {
+		f.call(coord1, "POST", p1+"/close", uuid.NewV4().String(), map[string]any{
+			"revision": badClose, "verification": "bad", "card_versions": []string{c1.ID + "@4", c2.ID + "@2"},
+		}, 409)
+	}
+	// A valid branch tip can still exclude one of the completed cards.
+	runGitTest(t, started1.Workspace.Path, "reset", "--soft", commit1)
+	f.call(coord1, "POST", p1+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": commit1, "verification": "missing card 1", "card_versions": []string{c1.ID + "@4", c2.ID + "@2"},
+	}, 409)
+	// Closing with the restored tip must still succeed at the same card versions.
+	runGitTest(t, started1.Workspace.Path, "reset", "--soft", commit2)
+	closeKey1 := uuid.NewV4().String()
+	closeBody1 := f.call(coord1, "POST", p1+"/close", closeKey1, map[string]any{
+		"revision": commit2, "verification": "verified commit2", "card_versions": []string{c1.ID + "@4", c2.ID + "@2"},
+	}, 200)
+
+	// 4) Unready ("binding") workspace blocks revision-bearing move and close without unbound fallback.
+	rBinding, coordBinding := createReq("binding-only request")
+	pBind := "/acp/v1/requests/" + rBinding.ID
+	if _, _, err := f.store.PinRequestWorkspace(t.Context(), store.RequestWorkspace{
+		RequestID:     rBinding.ID,
+		ProjectRoot:   repoDir,
+		RepoCommonDir: filepath.Join(repoDir, ".git"),
+		BaseRevision:  baseSHA,
+		Branch:        store.RequestWorkspaceBranchPrefix + rBinding.ID,
+		WorktreePath:  filepath.Join(filepath.Dir(f.path)+".worktrees", rBinding.ID),
+		State:         store.RequestWorkspaceBinding,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.Coordinator, Action: "start", RequestID: rBinding.ID}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	bindCard := workDecode[domain.RequestCard](t, f.call(coordBinding, "POST", pBind+"/cards", uuid.NewV4().String(), map[string]string{"title": "Unready"}, 200))
+	f.call(coordBinding, "POST", pBind+"/cards/"+bindCard.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "done", "expected_version": 1, "reason": "bypass", "revision": mainSHA,
+	}, 409)
+
+	// 5) Worktree loss blocks retained-revision move->done and close, allows return->development,
+	// and preserves exact byte-for-byte receipt replay for start/move/close even after loss.
+	rLost, coordLost := createReq("lost worktree request")
+	pLost := "/acp/v1/requests/" + rLost.ID
+	startedLost := workDecode[domain.Request](t, f.call(coordLost, "POST", pLost+"/start", uuid.NewV4().String(), map[string]any{}, 200))
+	cardLost := workDecode[domain.RequestCard](t, f.call(coordLost, "POST", pLost+"/cards", uuid.NewV4().String(), map[string]string{"title": "Lost card"}, 200))
+	devLost := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", pLost+"/credentials/"+cardLost.ID, "", nil, 200))
+	f.call(devLost, "POST", pLost+"/cards/"+cardLost.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
+	lostSHA := commitWorktreeFile(t, startedLost.Workspace.Path, "lost.txt", "lost\n", "lost work")
+	f.call(devLost, "POST", pLost+"/cards/"+cardLost.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": lostSHA}, 200)
+
+	if err := os.RemoveAll(startedLost.Workspace.Path); err != nil {
+		t.Fatal(err)
+	}
+	f.call(coordLost, "POST", pLost+"/cards/"+cardLost.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "done", "expected_version": 3, "reason": "accept without worktree",
+	}, 409)
+	f.call(coordLost, "POST", pLost+"/cards/"+cardLost.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 3, "reason": "return after worktree loss",
+	}, 200)
+
+	if err := os.RemoveAll(started1.Workspace.Path); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.call(coord1, "POST", p1+"/start", startKey1, map[string]any{}, 200); !bytes.Equal(got, startBody1) {
+		t.Fatal("start receipt replay differed after worktree removal")
+	}
+	if got := f.call(dev1, "POST", p1+"/cards/"+c1.ID+"/transition", moveKey1, map[string]any{"state": "review", "expected_version": 2, "revision": commit2}, 200); !bytes.Equal(got, moveBody1) {
+		t.Fatal("move receipt replay differed after worktree removal")
+	}
+	if got := f.call(coord1, "POST", p1+"/close", closeKey1, map[string]any{"revision": commit2, "verification": "verified commit2", "card_versions": []string{c1.ID + "@4", c2.ID + "@2"}}, 200); !bytes.Equal(got, closeBody1) {
+		t.Fatal("close receipt replay differed after worktree removal")
 	}
 }
 

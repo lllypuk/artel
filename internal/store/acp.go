@@ -260,13 +260,7 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339Nano)
 	if n != 1 {
-		if _, err = tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='' WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim); err != nil {
-			return err
-		}
-		if err = markACPTurnReleased(ctx, tx, a, profileKey, meta, now, nowStr); err != nil {
-			return err
-		}
-		if err = tx.Commit(); err != nil {
+		if err = releaseACPSetup(ctx, tx, a, profileKey, meta, now); err != nil {
 			return err
 		}
 		return ErrACPNoLongerReady
@@ -291,6 +285,23 @@ func (s *Store) FinishACP(ctx context.Context, a *ACPAssignment, setupReason str
 	return s.FinishACPWithObservation(ctx, a, setupReason, ACPTurnFinish{})
 }
 
+func releaseACPSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment, profileKey string, meta ACPTurnStart, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='' WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim); err != nil {
+		return err
+	}
+	if err := markACPTurnReleased(ctx, tx, a, profileKey, meta, now, now.Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func stillEligibleForSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment) (bool, error) {
+	var eligible bool
+	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 "+eligibleACP+" AND r.id=? AND a.participant=? AND q.workspace=?)",
+		a.ProjectID, a.RequestID, a.Participant, a.Workspace).Scan(&eligible)
+	return eligible, err
+}
+
 // FinishACPWithObservation finishes or reconciles an ACP assignment and
 // persists the turn outcome, timing, and reported usage.
 func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, setupReason string, obs ACPTurnFinish) error {
@@ -305,6 +316,17 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
  WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&phase, &handedOff, &sessionID)
 	if err != nil {
 		return err
+	}
+	// A project can be archived during checkout, before the adapter starts.
+	// Use the same eligibility rule as prompt start before posting a block.
+	if phase == "setup" && setupReason != "" && !obs.IsRecovery {
+		eligible, err := stillEligibleForSetup(ctx, tx, a)
+		if err != nil {
+			return err
+		}
+		if !eligible {
+			return releaseACPSetup(ctx, tx, a, "", ACPTurnStart{}, time.Now().UTC())
+		}
 	}
 	reason := setupReason
 	if phase == "running" {

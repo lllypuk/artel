@@ -223,6 +223,27 @@ func assertReleasedSetupTurn(t *testing.T, turn ACPTurn, wantProfile, wantAdapte
 	}
 }
 
+func TestArchivedDuringCheckoutReleasesFailedSetup(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	claim, err := b.ClaimACP(t.Context(), b.project)
+	if err != nil || claim == nil {
+		t.Fatalf("claim: %+v %v", claim, err)
+	}
+	b.sql("UPDATE projects SET archived=1 WHERE id=?", b.project)
+	if err = b.FinishACP(t.Context(), claim, "project is archived"); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := b.ACPTurn(t.Context(), claim.Claim)
+	if err != nil || turn.Blocked {
+		t.Fatalf("archived setup: %+v %v", turn, err)
+	}
+	assertTurnStr(t, "outcome", turn.Outcome, "released", true)
+	assertTurnStr(t, "failure", turn.FailureKind, "no_longer_ready", true)
+	b.sql("UPDATE projects SET archived=0 WHERE id=?", b.project)
+	b.end(b.start(r, domain.Coordinator))
+}
+
 func assertArchivedProjectSetupRelease(t *testing.T, b workBoard) {
 	t.Helper()
 	rArch := b.create()

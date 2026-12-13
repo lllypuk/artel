@@ -11,6 +11,22 @@ import uuid
 
 mode = sys.argv[1]
 role = os.environ["ARTEL_ACP_PARTICIPANT"]
+invocation_log = sys.argv[2] if len(sys.argv) > 2 else ""
+
+
+def log_invocation(event):
+    if not invocation_log:
+        return
+    with open(invocation_log, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({
+            "event": event,
+            "request_id": os.environ.get("ARTEL_ACP_REQUEST", ""),
+            "role": role,
+            "cwd": os.getcwd(),
+        }) + "\n")
+
+
+log_invocation("spawn")
 model = "gpt-6.2-astra" if role == "coordinator" else "gemini-pro-orchestrator-neon"
 model_option = "engine" if mode == "category" else "model"
 model_value = "other"
@@ -42,11 +58,122 @@ def cli(command, *args):
          os.environ["ARTEL_ACP_ENDPOINT"], *args], text=True, timeout=5))
 
 
+def worktree_pilot(request, cards, messages):
+    goal = request["goal"]
+    decisions = cli("decisions")["items"]
+
+    if role == "coordinator":
+        if request["state"] == "todo":
+            cli("start")
+            cli("add-card", "--title", f"Implement {goal}")
+            return
+        card = cards[0]
+        if goal.startswith("Worktree A:"):
+            if card["state"] == "development":
+                assert messages[-1]["recipient"] == role
+                if not decisions:
+                    cli("ask", "--question", "Which suffix for request A?", "--scope", f"{goal} README.txt",
+                        "--option", "alpha", "--option", "beta", "--recommendation", "alpha")
+                    return
+                choice = decisions[0]["choice"]
+                assert choice
+                cli("message", "--recipient", card["id"], "--text", choice)
+                return
+            if card["state"] == "review":
+                choice = decisions[0]["choice"]
+                rev = card["revision"]
+                content = subprocess.check_output(["git", "show", f"{rev}:README.txt"], text=True)
+                assert content == f"base\nrequest-a-draft\nrequest-a-choice:{choice}\n"
+                cli("move", "--card", card["id"], "--state", "done",
+                    "--expected-version", str(card["version"]), "--reason", "checked README.txt revision")
+                cli("close", "--revision", rev, "--verification", f"verified README.txt at {rev}")
+                return
+            raise AssertionError(f"unexpected card state for Worktree A coordinator: {card}")
+
+        if goal.startswith("Worktree C:"):
+            if card["state"] == "development" and not decisions:
+                assert messages[-1]["recipient"] == role
+                cli("ask", "--question", "Which suffix for request C?", "--scope", f"{goal} README.txt",
+                    "--option", "alpha", "--option", "beta", "--recommendation", "alpha")
+                return
+            raise AssertionError(f"Worktree C should stay blocked after workspace loss (role={role})")
+
+        if goal.startswith(("Worktree B:", "Worktree D:")):
+            value = "bravo" if goal.startswith("Worktree B:") else "delta"
+            prefix = "request-b" if goal.startswith("Worktree B:") else "request-d"
+            if card["state"] == "review":
+                rev = card["revision"]
+                content = subprocess.check_output(["git", "show", f"{rev}:README.txt"], text=True)
+                assert content == f"base\n{prefix}:{value}\n"
+                cli("move", "--card", card["id"], "--state", "done",
+                    "--expected-version", str(card["version"]), "--reason", "checked README.txt revision")
+                cli("close", "--revision", rev, "--verification", f"verified {prefix} at {rev}")
+                return
+            assert messages[-1]["recipient"] == role and messages[-1]["text"] == "What value?"
+            cli("message", "--recipient", messages[-1]["author"], "--text", value)
+            return
+
+        raise AssertionError(f"unexpected worktree acceptance goal: {goal}")
+
+    card = cards[0]
+
+    def move(state, *args):
+        return cli("move", "--card", role, "--state", state, "--expected-version", str(card["version"]), *args)
+
+    if goal.startswith("Worktree C:"):
+        if card["state"] == "planned":
+            move("development")
+            assert Path("README.txt").read_text(encoding="utf-8") == "base\n"
+            assert not Path("owner-untracked.txt").exists()
+            Path("README.txt").write_text("base\nrequest-c-draft\n", encoding="utf-8")
+            cli("message", "--recipient", "coordinator", "--text", "Drafted README.txt before workspace loss check")
+            return
+        raise AssertionError(f"Worktree C should stay blocked after workspace loss (role={role})")
+
+    if card["state"] == "planned":
+        move("development")
+        assert Path("README.txt").read_text(encoding="utf-8") == "base\n"
+        assert not Path("owner-untracked.txt").exists()
+        if goal.startswith("Worktree A:"):
+            Path("README.txt").write_text("base\nrequest-a-draft\n", encoding="utf-8")
+            cli("message", "--recipient", "coordinator", "--text", "Drafted README.txt; need owner suffix choice")
+        elif goal.startswith(("Worktree B:", "Worktree D:")):
+            cli("message", "--recipient", "coordinator", "--text", "What value?")
+        else:
+            raise AssertionError(f"unexpected worktree acceptance goal: {goal}")
+        return
+
+    reply = messages[-1]
+    assert reply["recipient"] == role and reply["author"] == "coordinator"
+    assert card["state"] == "development"
+    assert not Path("owner-untracked.txt").exists()
+    if goal.startswith("Worktree A:"):
+        existing = Path("README.txt").read_text(encoding="utf-8")
+        assert existing == "base\nrequest-a-draft\n"
+        Path("README.txt").write_text(existing + f"request-a-choice:{reply['text']}\n", encoding="utf-8")
+        commit_msg = "record Worktree A"
+    elif goal.startswith(("Worktree B:", "Worktree D:")):
+        assert Path("README.txt").read_text(encoding="utf-8") == "base\n"
+        prefix = "request-b" if goal.startswith("Worktree B:") else "request-d"
+        Path("README.txt").write_text(f"base\n{prefix}:{reply['text']}\n", encoding="utf-8")
+        commit_msg = f"record {prefix}"
+    else:
+        raise AssertionError(f"unexpected worktree acceptance goal: {goal}")
+    subprocess.run(["git", "add", "README.txt"], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", commit_msg, "--", "README.txt"], check=True)
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    move("review", "--revision", rev)
+
+
 def pilot():
     request = cli("show")
     cards = cli("cards")["items"]
     messages = cli("channel")["items"]
     acceptance = mode == "acceptance"
+    if acceptance and request["goal"].startswith("Worktree "):
+        worktree_pilot(request, cards, messages)
+        return
     stats_e2e = mode == "stats-e2e"
     per_request = acceptance or stats_e2e
     review_return = acceptance or (stats_e2e and request["goal"] == "Completed with partial usage")
@@ -226,6 +353,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         assert model_value == model and (role != "coordinator" or level_value == "high")
         assert params["sessionId"] == session_id
+        log_invocation("prompt")
         prior = count_role_turns()
         log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e") else "fixture-turns"
         with open(log, "a", encoding="utf-8") as turns:

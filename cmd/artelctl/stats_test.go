@@ -21,6 +21,7 @@ import (
 
 func setupStatsCLIScenario(t *testing.T, h *cliResultHarness) (req domain.Request, card domain.RequestCard, coordGrantPath string) {
 	t.Helper()
+	initCLIGitRepo(t, h.project.RootPath)
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
 	created, _ := h.call(t, 0, "requests", "create", "--project", h.project.ID, "--goal", "Stats CLI test")
 	if err := json.Unmarshal([]byte(created), &req); err != nil {
