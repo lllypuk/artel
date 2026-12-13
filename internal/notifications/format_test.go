@@ -48,6 +48,7 @@ func TestFormatDecisionNotificationSafeAndUntrusted(t *testing.T) {
 		`  [1] "safe\"opt line"`,
 		`  [2] "alt\\opt"`,
 		"recommendation_index: 1",
+		"next_after with --after <NEXT_AFTER>",
 		"artelctl requests decisions --request " + reqID,
 		"artelctl requests answer --request " + reqID + " --decision " + decID + " --choice <EXACT_OPTION_TEXT>",
 		"artelctl notifications show --notification " + notifID,

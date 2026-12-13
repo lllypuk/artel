@@ -439,7 +439,7 @@ func runNotificationsConfirm(args []string, out, errOut io.Writer) int {
 
 func runNotificationsResolve(args []string, out, errOut io.Writer) int {
 	var opts notificationsCLIOptions
-	fs := newNotificationsFlagSet("resolve", &opts, "Owner-only explicit recovery for in-flight delivering (only after confirming original receiver and codex queue child exited) or unknown notifications.")
+	fs := newNotificationsFlagSet("resolve", &opts, "Owner-only explicit recovery for delivering or unknown notifications (confirm the original receiver and codex queue child have exited before fencing delivering or resolving unknown to pending).")
 	fs.StringVar(&opts.notificationID, "notification", "", "notification UUID (required)")
 	fs.StringVar(&opts.action, "action", "", "target resolution (unknown|pending|queued|confirmed|dismissed)")
 	fs.Int64Var(&opts.expectedVersion, "expected-version", 0, "positive notification version (required)")

@@ -255,7 +255,7 @@ func FormatDecisionNotification(n domain.RequestNotification, d domain.RequestDe
 	fmt.Fprintf(&b, "truncated: %t\n", truncated)
 	b.WriteString("=== END UNTRUSTED DATA ===\n\n")
 	b.WriteString("Commands (owner token required; copy exact option string from full details for --choice):\n")
-	fmt.Fprintf(&b, "- Read full question and exact options: artelctl requests decisions --request %s\n", n.RequestID)
+	fmt.Fprintf(&b, "- Read full question and exact options (follow next_after with --after <NEXT_AFTER> if decision %s is on a later page): artelctl requests decisions --request %s\n", n.DecisionID, n.RequestID)
 	fmt.Fprintf(&b, "- Answer decision: artelctl requests answer --request %s --decision %s --choice <EXACT_OPTION_TEXT>\n", n.RequestID, n.DecisionID)
 	fmt.Fprintf(&b, "- Inspect notification status: artelctl notifications show --notification %s\n", n.ID)
 	fmt.Fprintf(&b, "- Confirm seen (read current version via show first): artelctl notifications confirm --notification %s --expected-version <VERSION>\n", n.ID)

@@ -29,6 +29,9 @@ const (
 	decisionPageSize = 8
 )
 
+// ErrResponseTooLarge indicates an HTTP JSON response exceeded maxResponseBytes.
+var ErrResponseTooLarge = errors.New("API response exceeded maximum size")
+
 // APIError captures a structured public error returned by arteld.
 type APIError struct {
 	Status         int    `json:"-"`
@@ -88,7 +91,7 @@ func IsResetRequired(err error) bool {
 // IsTransient reports whether err represents a transport, timeout, 429, or 5xx
 // failure whose server outcome may be retryable or unknown.
 func IsTransient(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrResponseTooLarge) {
 		return false
 	}
 	var valErr validationError
@@ -178,8 +181,11 @@ func (c *Client) doJSON(ctx context.Context, method, path, key string, body, out
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil || len(data) > maxResponseBytes {
+	if err != nil {
 		return errors.New("invalid API response")
+	}
+	if len(data) > maxResponseBytes {
+		return ErrResponseTooLarge
 	}
 	if resp.StatusCode != http.StatusOK {
 		return decodeAPIError(resp.StatusCode, data)

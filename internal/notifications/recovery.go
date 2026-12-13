@@ -64,7 +64,7 @@ func buildUnknownRecovery(n domain.RequestNotification, inspect string) *Recover
 		State:          n.State,
 		Reason:         reason,
 		Obsolete:       obsolete,
-		Warning:        fmt.Sprintf("Delivery outcome is unknown. Inspect Codex session %s before running --action pending; never blindly resend if delivery may have occurred.", n.SessionID),
+		Warning:        fmt.Sprintf("Delivery outcome is unknown, and the original artelctl notifications receive process or its codex queue child may still be running (for example after daemon_restart or interruption). First confirm the original receiver and codex queue child have exited, THEN inspect Codex session %s before running --action pending; never blindly resend if delivery may have occurred.", n.SessionID),
 		InspectCommand: inspect,
 		Steps:          steps,
 	}
@@ -78,16 +78,17 @@ func buildUnknownRecoverySteps(n domain.RequestNotification, inspect string, obs
 		}
 		return []string{
 			fmt.Sprintf("Source is already obsolete (%s); --action pending is disabled.", supReason),
+			fmt.Sprintf("First confirm the original artelctl notifications receive process and any codex queue child have exited (inspect %s for receiver_id and attempt history), then verify session %s state manually.", inspect, n.SessionID),
 			fmt.Sprintf("If verified never queued in session %s and no longer needed: artelctl notifications resolve --notification %s --action dismissed --expected-version %d", n.SessionID, n.ID, n.Version),
 			fmt.Sprintf("If verified already queued in session %s: artelctl notifications resolve --notification %s --action queued --expected-version %d", n.SessionID, n.ID, n.Version),
 			fmt.Sprintf("If verified seen by owner: artelctl notifications resolve --notification %s --action confirmed --expected-version %d", n.ID, n.Version),
 		}
 	}
 	return []string{
-		fmt.Sprintf("ONLY after verifying non-delivery in Codex session %s while binding %s remains active: artelctl notifications resolve --notification %s --action pending --expected-version %d", n.SessionID, n.BindingID, n.ID, n.Version),
-		fmt.Sprintf("If unbound or rebound to another session after verifying non-delivery in %s: bind the active session first (artelctl notifications bind --request %s --client codex --session <ACTIVE_SESSION_UUID>), then run resolve --notification %s --action pending --expected-version %d to supersede this record and create one replacement on the active binding.", n.SessionID, n.RequestID, n.ID, n.Version),
-		fmt.Sprintf("If verified already queued in session %s: artelctl notifications resolve --notification %s --action queued --expected-version %d", n.SessionID, n.ID, n.Version),
+		fmt.Sprintf("ONLY after confirming the original artelctl notifications receive process and any codex queue child have exited (inspect %s for receiver_id and attempt history) AND then verifying non-delivery in Codex session %s while binding %s remains active: artelctl notifications resolve --notification %s --action pending --expected-version %d", inspect, n.SessionID, n.BindingID, n.ID, n.Version),
+		fmt.Sprintf("If unbound or rebound to another session, ONLY after confirming the original artelctl notifications receive process and any codex queue child have exited (inspect %s for receiver_id and attempt history) AND then verifying non-delivery in %s: bind the active session first (artelctl notifications bind --request %s --client codex --session <ACTIVE_SESSION_UUID>), then run resolve --notification %s --action pending --expected-version %d to supersede this record and create one replacement on the active binding.", inspect, n.SessionID, n.RequestID, n.ID, n.Version),
+		fmt.Sprintf("If verified already queued in session %s (after confirming prior process exited): artelctl notifications resolve --notification %s --action queued --expected-version %d", n.SessionID, n.ID, n.Version),
 		fmt.Sprintf("If verified seen by owner: artelctl notifications resolve --notification %s --action confirmed --expected-version %d", n.ID, n.Version),
-		fmt.Sprintf("To dismiss without retrying (inspect %s first): artelctl notifications resolve --notification %s --action dismissed --expected-version %d", inspect, n.ID, n.Version),
+		fmt.Sprintf("To dismiss without retrying (confirm prior process exited and inspect %s first): artelctl notifications resolve --notification %s --action dismissed --expected-version %d", inspect, n.ID, n.Version),
 	}
 }

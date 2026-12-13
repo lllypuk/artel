@@ -35,6 +35,9 @@ if mode == "ok_warn":
     sys.stderr.write("warning: resume skipped\n")
     sys.exit(0)
 if mode == "sleep":
+    started_path = os.environ.get("FAKE_CODEX_STARTED_FILE")
+    if started_path:
+        Path(started_path).write_text("started\n")
     time.sleep(5)
     sys.exit(0)
 if mode == "signal":
@@ -164,13 +167,24 @@ func TestCodexSenderClassificationBoundaries(t *testing.T) {
 	}
 
 	// Parent cancel after start -> unknown/interrupted.
+	startedFile := filepath.Join(t.TempDir(), "sleep.started")
+	t.Setenv("FAKE_CODEX_STARTED_FILE", startedFile)
 	ctx, cancel := context.WithCancel(t.Context())
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		cancel()
-	}()
+	go cancelAfterStartedFile(cancel, startedFile)
 	interrupted := (CodexSender{Binary: fakeBin, Timeout: 5 * time.Second}).Send(ctx, sessID, "msg")
 	if interrupted.Outcome != domain.NotificationAttemptUnknown || interrupted.UnknownReason != domain.NotificationUnknownInterrupted {
 		t.Fatalf("cancelled -> %+v, want unknown/interrupted", interrupted)
 	}
+}
+
+func cancelAfterStartedFile(cancel context.CancelFunc, path string) {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			cancel()
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
 }

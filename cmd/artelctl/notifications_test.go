@@ -333,8 +333,13 @@ func assertCLIAmbiguousUnknownAndResolve(t *testing.T, h *restartableEventHarnes
 
 	showUnkOut, _ := callNotificationsCLI(t, 0, "show", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--notification", evUnknown.NotificationID)
 	var showUnk notificationShowOutput
-	if err := json.Unmarshal([]byte(showUnkOut), &showUnk); err != nil || showUnk.Recovery == nil || len(showUnk.Recovery.Steps) == 0 {
+	if err := json.Unmarshal([]byte(showUnkOut), &showUnk); err != nil || showUnk.Recovery == nil || len(showUnk.Recovery.Steps) < 2 {
 		t.Fatalf("expected recovery guide in show output: %s (%v)", showUnkOut, err)
+	}
+	if !strings.Contains(showUnk.Recovery.Warning, "codex queue child have exited") ||
+		!strings.Contains(showUnk.Recovery.Steps[0], "codex queue child have exited") ||
+		!strings.Contains(showUnk.Recovery.Steps[1], "codex queue child have exited") {
+		t.Fatalf("expected process-exit guard in unknown recovery guide: %+v", showUnk.Recovery)
 	}
 
 	resolveOut, _ := callNotificationsCLI(t, 0, "resolve", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--notification", evUnknown.NotificationID, "--action", "dismissed", "--expected-version", "3")

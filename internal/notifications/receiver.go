@@ -21,7 +21,8 @@ const (
 	recordShutdownTimeout = 3 * time.Second
 )
 
-// ReceiverOptions configures SSE subscription, reconciliation, concurrency, and
+// ReceiverOptions configures SSE subscription, reconciliation, concurrency (up to
+// MaxConcurrent, default 4, workers across distinct sessions per process), and
 // callback reporting for a long-lived notification receiver.
 type ReceiverOptions struct {
 	RequestID     string
@@ -71,8 +72,15 @@ type pendingAttemptReport struct {
 	Result    SendResult
 }
 
+type surfacedRecoveryEntry struct {
+	sig   string
+	epoch uint64
+}
+
 // Receiver listens to /acp/v1/stream and reconciles durable /acp/v1/notifications
-// without polling request status, never blocking healthy sessions behind unavailable ones.
+// without polling request status, never blocking healthy sessions behind unavailable
+// ones. Per-session serialization is enforced both in-process and globally in arteld
+// on claim (HTTP 409 returns without mutating pending state and backs off cleanly).
 type Receiver struct {
 	client      *Client
 	eventClient *requestevents.Client
@@ -86,9 +94,10 @@ type Receiver struct {
 	inFlightSession  map[string]struct{}
 	backoff          map[string]backoffState
 	pendingReports   map[string]pendingAttemptReport
-	surfacedRecovery map[string]string
+	surfacedRecovery map[string]surfacedRecoveryEntry
 	boundInstanceID  string
 	backoffEpoch     uint64
+	recoveryEpoch    uint64
 	deferredCapacity bool
 	deferredSessions map[string]bool
 	activeSlots      int
@@ -140,7 +149,7 @@ func NewReceiver(client *Client, eventClient *requestevents.Client, sender Sende
 		inFlightSession:  make(map[string]struct{}),
 		backoff:          make(map[string]backoffState),
 		pendingReports:   make(map[string]pendingAttemptReport),
-		surfacedRecovery: make(map[string]string),
+		surfacedRecovery: make(map[string]surfacedRecoveryEntry),
 		deferredSessions: make(map[string]bool),
 		reconcileCh:      make(chan struct{}, 1),
 		timerResetCh:     make(chan struct{}, 1),
@@ -543,6 +552,21 @@ func (r *Receiver) hasDueUnblockedBackoffLocked(releasedSessionID string, wasFul
 	return false
 }
 
+func (r *Receiver) hasFutureUnblockedBackoffLocked(releasedSessionID string, wasFull bool) bool {
+	if r.activeSlots >= r.opts.MaxConcurrent {
+		return false
+	}
+	for id, st := range r.backoff {
+		if r.backoffEntryBlockedLocked(id, st) {
+			continue
+		}
+		if wasFull || st.sessionID == "" || st.sessionID == releasedSessionID {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Receiver) releaseNotification(notifID, sessionID, attemptID string) {
 	r.mu.Lock()
 	wasFull := r.activeSlots >= r.opts.MaxConcurrent
@@ -555,11 +579,14 @@ func (r *Receiver) releaseNotification(notifID, sessionID, attemptID string) {
 		r.activeSlots--
 	}
 	shouldTrigger := r.deferredCapacity || r.deferredSessions[sessionID] || r.hasDueUnblockedBackoffLocked(sessionID, wasFull)
+	shouldResetTimer := !shouldTrigger && r.hasFutureUnblockedBackoffLocked(sessionID, wasFull)
 	r.deferredCapacity = false
 	delete(r.deferredSessions, sessionID)
 	r.mu.Unlock()
 	if shouldTrigger {
 		r.triggerReconcile()
+	} else if shouldResetTimer {
+		r.notifyTimerReset()
 	}
 }
 
@@ -631,7 +658,7 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
 			return
 		}
-		if ctx.Err() == nil && !IsConflict(err) {
+		if ctx.Err() == nil {
 			r.bumpBackoff(n.ID, n.SessionID)
 			if IsTransient(err) {
 				r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
@@ -702,9 +729,12 @@ func (r *Receiver) prepareNotificationMessage(ctx context.Context, n domain.Requ
 				if IsNotFound(err) {
 					return "", false, nil
 				}
-				return "", false, err
+				if !errors.Is(err, ErrResponseTooLarge) {
+					return "", false, err
+				}
+			} else {
+				rvPtr = &rv
 			}
-			rvPtr = &rv
 		}
 		msg, err := FormatWorkBlockedNotification(n, rvPtr)
 		return msg, err == nil, err
@@ -886,7 +916,11 @@ func (r *Receiver) handleRecordedOutcome(cancel context.CancelFunc, fatalMu *syn
 	case domain.NotificationAttemptUnknown:
 		r.clearBackoff(n.ID)
 		r.mu.Lock()
-		r.surfacedRecovery[n.ID] = recoverySignature(n)
+		r.recoveryEpoch++
+		r.surfacedRecovery[n.ID] = surfacedRecoveryEntry{
+			sig:   recoverySignature(n),
+			epoch: r.recoveryEpoch,
+		}
 		r.mu.Unlock()
 		r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
 			Type:           "unknown",
@@ -901,7 +935,7 @@ func (r *Receiver) handleRecordedOutcome(cancel context.CancelFunc, fatalMu *syn
 			State:          n.State,
 			UnknownReason:  n.UnknownReason,
 			Recovery:       BuildRecoveryGuide(n),
-			Message:        "delivery outcome unknown; automatic retry halted for manual verification",
+			Message:        "delivery outcome unknown; automatic retry halted — confirm original receiver and codex queue child have exited and inspect Codex session before manual recovery",
 		})
 	}
 }
@@ -941,7 +975,26 @@ func (r *Receiver) listRecoveryNotifications(ctx context.Context) ([]domain.Requ
 	return all, false, nil
 }
 
+func (r *Receiver) shouldSurfaceRecovery(n domain.RequestNotification, pruneEpoch uint64) bool {
+	sig := recoverySignature(n)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if prev, ok := r.surfacedRecovery[n.ID]; ok && (prev.epoch > pruneEpoch || prev.sig == sig) {
+		return false
+	}
+	r.recoveryEpoch++
+	r.surfacedRecovery[n.ID] = surfacedRecoveryEntry{
+		sig:   sig,
+		epoch: r.recoveryEpoch,
+	}
+	return true
+}
+
 func (r *Receiver) surfaceRecoveryNotifications(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error) error {
+	r.mu.Lock()
+	pruneEpoch := r.recoveryEpoch
+	r.mu.Unlock()
+
 	all, failed, err := r.listRecoveryNotifications(ctx)
 	if err != nil {
 		return err
@@ -956,17 +1009,10 @@ func (r *Receiver) surfaceRecoveryNotifications(ctx context.Context, cancel cont
 			continue
 		}
 		seenActiveRecovery[n.ID] = struct{}{}
-		sig := recoverySignature(n)
-		r.mu.Lock()
-		prevSig, alreadySurfaced := r.surfacedRecovery[n.ID]
-		if !alreadySurfaced || prevSig != sig {
-			r.surfacedRecovery[n.ID] = sig
-		}
-		r.mu.Unlock()
-		if alreadySurfaced && prevSig == sig {
+		if !r.shouldSurfaceRecovery(n, pruneEpoch) {
 			continue
 		}
-		msg := "notification is in unknown state and requires explicit owner recovery"
+		msg := "notification is in unknown state (original receiver or codex queue child may still be running after restart or interruption); confirm the original process exited and then inspect Codex session before manual recovery"
 		if n.State == domain.NotificationStateDelivering {
 			msg = "notification has an active delivering attempt owned by another process or previous run; confirm the original receiver and codex queue child have stopped before fencing to unknown"
 		}
@@ -988,7 +1034,10 @@ func (r *Receiver) surfaceRecoveryNotifications(ctx context.Context, cancel cont
 	}
 
 	r.mu.Lock()
-	for id := range r.surfacedRecovery {
+	for id, entry := range r.surfacedRecovery {
+		if entry.epoch > pruneEpoch {
+			continue
+		}
 		if _, ok := seenActiveRecovery[id]; !ok {
 			delete(r.surfacedRecovery, id)
 		}
