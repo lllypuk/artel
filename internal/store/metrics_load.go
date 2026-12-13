@@ -65,6 +65,20 @@ type loadedDecision struct {
 	Answered   bool
 }
 
+type loadedDecisionNotification struct {
+	ID            string
+	RequestID     string
+	DecisionID    string
+	State         string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	LastAttemptAt *time.Time
+	QueuedAt      *time.Time
+	ConfirmedAt   *time.Time
+	SupersededAt  *time.Time
+	DismissedAt   *time.Time
+}
+
 type loadedAssignment struct {
 	RowID       int64
 	ProjectID   string
@@ -111,28 +125,30 @@ type loadedTurn struct {
 }
 
 type metricsDataset struct {
-	projects    map[string]loadedProject
-	requests    []loadedRequest
-	requestByID map[string]loadedRequest
-	cards       []loadedCard
-	cardByID    map[string]loadedCard
-	cardsByReq  map[string][]loadedCard
-	transitions map[string][]loadedTransition // keyed by cardID
-	messages    map[string][]loadedMessage    // keyed by requestID
-	decisions   map[string][]loadedDecision   // keyed by requestID
-	assignments []loadedAssignment
-	turns       []loadedTurn
+	projects       map[string]loadedProject
+	requests       []loadedRequest
+	requestByID    map[string]loadedRequest
+	cards          []loadedCard
+	cardByID       map[string]loadedCard
+	cardsByReq     map[string][]loadedCard
+	transitions    map[string][]loadedTransition           // keyed by cardID
+	messages       map[string][]loadedMessage              // keyed by requestID
+	decisions      map[string][]loadedDecision             // keyed by requestID
+	decisionNotifs map[string][]loadedDecisionNotification // keyed by decisionID
+	assignments    []loadedAssignment
+	turns          []loadedTurn
 }
 
 func newMetricsDataset() metricsDataset {
 	return metricsDataset{
-		projects:    make(map[string]loadedProject),
-		requestByID: make(map[string]loadedRequest),
-		cardByID:    make(map[string]loadedCard),
-		cardsByReq:  make(map[string][]loadedCard),
-		transitions: make(map[string][]loadedTransition),
-		messages:    make(map[string][]loadedMessage),
-		decisions:   make(map[string][]loadedDecision),
+		projects:       make(map[string]loadedProject),
+		requestByID:    make(map[string]loadedRequest),
+		cardByID:       make(map[string]loadedCard),
+		cardsByReq:     make(map[string][]loadedCard),
+		transitions:    make(map[string][]loadedTransition),
+		messages:       make(map[string][]loadedMessage),
+		decisions:      make(map[string][]loadedDecision),
+		decisionNotifs: make(map[string][]loadedDecisionNotification),
 	}
 }
 
@@ -699,11 +715,80 @@ func loadMetricsDataset(ctx context.Context, tx *sql.Tx, projectID, requestID st
 	if ds.decisions, err = loadDecisionsForScope(ctx, tx, projectID, requestID); err != nil {
 		return ds, err
 	}
+	if ds.decisionNotifs, err = loadDecisionNotificationsForScope(ctx, tx, projectID, requestID); err != nil {
+		return ds, err
+	}
 	if ds.assignments, err = loadAssignmentsForScope(ctx, tx, projectID, requestID); err != nil {
 		return ds, err
 	}
 	ds.turns, err = loadTurnsForScope(ctx, tx, projectID, requestID)
 	return ds, err
+}
+
+func loadDecisionNotificationsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedDecisionNotification, error) {
+	out := make(map[string][]loadedDecisionNotification)
+	exists, err := hasTable(ctx, tx, "request_notifications")
+	if err != nil || !exists {
+		return out, err
+	}
+	const base = `SELECT id,request_id,decision_id,state,created_at,updated_at,last_attempt_at,queued_at,confirmed_at,superseded_at,dismissed_at
+ FROM request_notifications WHERE kind='decision_requested' AND decision_id!=''`
+	var rows *sql.Rows
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" AND request_id=? ORDER BY seq", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" AND project_id=? ORDER BY seq", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base+" ORDER BY seq")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		n, err := scanLoadedDecisionNotification(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[n.DecisionID] = append(out[n.DecisionID], n)
+	}
+	return out, rows.Err()
+}
+
+func scanLoadedDecisionNotification(row rowScanner) (loadedDecisionNotification, error) {
+	var n loadedDecisionNotification
+	var createdRaw, updatedRaw string
+	var lastAttempt, queued, confirmed, superseded, dismissed sql.NullString
+	if err := row.Scan(
+		&n.ID, &n.RequestID, &n.DecisionID, &n.State, &createdRaw, &updatedRaw,
+		&lastAttempt, &queued, &confirmed, &superseded, &dismissed,
+	); err != nil {
+		return n, err
+	}
+	var err error
+	if n.CreatedAt, err = parseRequiredRFC3339(createdRaw); err != nil {
+		return n, err
+	}
+	if n.UpdatedAt, err = parseRequiredRFC3339(updatedRaw); err != nil {
+		return n, err
+	}
+	if n.LastAttemptAt, err = parseNullRFC3339(lastAttempt); err != nil {
+		return n, err
+	}
+	if n.QueuedAt, err = parseNullRFC3339(queued); err != nil {
+		return n, err
+	}
+	if n.ConfirmedAt, err = parseNullRFC3339(confirmed); err != nil {
+		return n, err
+	}
+	if n.SupersededAt, err = parseNullRFC3339(superseded); err != nil {
+		return n, err
+	}
+	if n.DismissedAt, err = parseNullRFC3339(dismissed); err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 func resolveCardRequestID(ctx context.Context, tx *sql.Tx, cardID string) (string, error) {

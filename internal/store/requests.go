@@ -629,12 +629,25 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	if err := t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID); err != nil {
 		return nil, err
 	}
+	eventID := uuid.NewV4().String()
 	if err := insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+		EventID:    eventID,
 		Kind:       domain.RequestEventRequestCompleted,
 		RequestID:  t.RequestID,
 		ProjectID:  t.request.ProjectID,
 		OccurredAt: t.now,
 		Revision:   in.Revision,
+	}); err != nil {
+		return nil, err
+	}
+	if err := supersedeRequestOpenNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededRequestClosed); err != nil {
+		return nil, err
+	}
+	if err := materializeNotificationForActiveBindingTx(t.ctx, t.tx, t.RequestID, t.now, notificationCandidate{
+		Kind:     domain.NotificationKindRequestCompleted,
+		SourceID: "request:" + t.RequestID,
+		Revision: in.Revision,
+		EventID:  eventID,
 	}); err != nil {
 		return nil, err
 	}
@@ -868,12 +881,22 @@ func (t *requestTx) ask(in RequestInput) (any, error) {
 	if err := t.write("INSERT INTO request_decisions(record,id,request_id) VALUES(?,?,?)", d, d.ID, t.RequestID); err != nil {
 		return nil, err
 	}
+	eventID := uuid.NewV4().String()
 	if err := insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+		EventID:    eventID,
 		Kind:       domain.RequestEventDecisionRequested,
 		RequestID:  t.RequestID,
 		ProjectID:  t.request.ProjectID,
 		OccurredAt: t.now,
 		DecisionID: d.ID,
+	}); err != nil {
+		return nil, err
+	}
+	if err := materializeNotificationForActiveBindingTx(t.ctx, t.tx, t.RequestID, t.now, notificationCandidate{
+		Kind:       domain.NotificationKindDecisionRequested,
+		SourceID:   "decision:" + d.ID,
+		DecisionID: d.ID,
+		EventID:    eventID,
 	}); err != nil {
 		return nil, err
 	}
@@ -904,6 +927,9 @@ func (t *requestTx) answer(in RequestInput) (any, error) {
 		OccurredAt: t.now,
 		DecisionID: d.ID,
 	}); err != nil {
+		return nil, err
+	}
+	if err := supersedeDecisionNotificationsTx(t.ctx, t.tx, t.RequestID, d.ID, t.now, domain.NotificationSupersededDecisionAnswered); err != nil {
 		return nil, err
 	}
 	return d, nil

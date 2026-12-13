@@ -508,6 +508,9 @@ func (t *requestTx) requestReview(in RequestInput, guard *RequestCommitGuard) (d
 		rv.BaseRevision, rv.HeadRevision, string(cardsJSON), rv.Verification, rv.RetryOf, string(recordJSON)); err != nil {
 		return domain.RequestReview{}, err
 	}
+	if err := supersedeReviewBlockNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededReviewSuperseded); err != nil {
+		return domain.RequestReview{}, err
+	}
 	return rv, nil
 }
 
@@ -568,7 +571,9 @@ func (t *requestTx) validateCloseReview(ws RequestWorkspace, hasWS bool, revisio
 }
 
 func insertReviewBlockedEventTx(ctx context.Context, tx *sql.Tx, requestID, projectID, now, reviewID string, state domain.RequestReviewState, participant string) error {
-	return insertRequestEventTx(ctx, tx, domain.RequestEvent{
+	eventID := uuid.NewV4().String()
+	if err := insertRequestEventTx(ctx, tx, domain.RequestEvent{
+		EventID:     eventID,
 		Kind:        domain.RequestEventWorkBlocked,
 		RequestID:   requestID,
 		ProjectID:   projectID,
@@ -577,6 +582,17 @@ func insertReviewBlockedEventTx(ctx context.Context, tx *sql.Tx, requestID, proj
 		Participant: participant,
 		ReviewID:    reviewID,
 		ReviewState: string(state),
+	}); err != nil {
+		return err
+	}
+	return materializeNotificationForActiveBindingTx(ctx, tx, requestID, now, notificationCandidate{
+		Kind:        domain.NotificationKindWorkBlocked,
+		SourceID:    "review:" + reviewID,
+		BlockSource: domain.RequestBlockSourceReview,
+		Participant: participant,
+		ReviewID:    reviewID,
+		ReviewState: string(state),
+		EventID:     eventID,
 	})
 }
 

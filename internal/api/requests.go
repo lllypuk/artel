@@ -50,6 +50,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mux.HandleFunc("GET /acp/v1/stream", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestStream(serverCtx, w, r, s)
 	})
+	mountRequestNotifications(mux, s)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			target, credential, err := requestIdentity(r, s, route.action)

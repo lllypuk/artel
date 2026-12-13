@@ -470,6 +470,203 @@ paths:
             text/event-stream:
               schema: {type: string}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/notification-binding:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    put:
+      operationId: putWorkRequestNotificationBinding
+      description: >-
+        Owner-only explicit notify-only binding between an autonomous work request and one exact
+        external client session UUID (currently client="codex"). Safe for both initial binding and
+        late binding (including already-closed requests): atomically materializes open owner
+        decisions, active un-cleared ACP/review blocks (including below-limit degraded review
+        rounds until superseded by a subsequent round), or request_completed for closed requests
+        without duplicating previously materialized or delivered items. Changing target requires
+        expected_version, revokes the previous binding, supersedes only unstarted pending items,
+        and never redirects in-flight delivering, unknown, queued, confirmed, or dismissed items.
+        Delivery mode is strictly notify_only; auto_resume is unsupported and rejected.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PutNotificationBinding'}
+      responses:
+        '200':
+          description: Active notification binding or exact idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationBinding'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: getWorkRequestNotificationBinding
+      description: Owner-only read of the latest explicit notification binding (active or revoked) for a request.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Latest notification binding for the request
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationBinding'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: deleteWorkRequestNotificationBinding
+      description: >-
+        Owner-only revocation of the active notification binding for a request. Increments binding
+        version, supersedes unstarted pending notifications, and preserves any in-flight, unknown,
+        queued, confirmed, or dismissed notifications on the revoked binding.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: expected_version, in: query, schema: {$ref: '#/components/schemas/Version'}}
+      responses:
+        '200':
+          description: Revoked notification binding or exact idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationBinding'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/notifications:
+    get:
+      operationId: listWorkRequestNotifications
+      description: >-
+        Owner-only chronological listing of durable request notifications strictly after the
+        sequence cursor, with optional filters by request_id, project_id, binding_id, state,
+        kind, and active_only (active binding, superseded_at is null, and state not superseded or
+        dismissed). Records contain only privacy-safe metadata without question prose, options,
+        secrets, or channel dialogue.
+      security: [{owner: []}]
+      parameters:
+        - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: project_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: binding_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: state, in: query, schema: {type: string, enum: [pending, delivering, unknown, queued, confirmed, superseded, dismissed]}}
+        - {name: kind, in: query, schema: {type: string, enum: [decision_requested, work_blocked, request_completed]}}
+        - {name: active_only, in: query, schema: {type: boolean}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Bounded chronological page of durable notifications
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestNotificationPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/notifications/{notification}:
+    parameters: [{$ref: '#/components/parameters/WorkNotificationID'}]
+    get:
+      operationId: getWorkRequestNotification
+      description: Owner-only read of one notification record together with its chronological delivery attempt history.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Notification state and attempt history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestNotificationDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/notifications/{notification}/claim:
+    parameters: [{$ref: '#/components/parameters/WorkNotificationID'}]
+    post:
+      operationId: claimWorkRequestNotification
+      description: >-
+        Owner-only atomic claim of one pending notification for delivery. Checks expected_version,
+        exact binding_id and session_id match, active binding status, absence of superseded_at,
+        and live source freshness (decision still open, block still active, or request done) inside
+        one immediate SQLite transaction before transitioning pending -> delivering and creating a
+        unique attempt record.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ClaimNotification'}
+      responses:
+        '200':
+          description: Claimed notification and newly created delivering attempt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationClaimResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/notifications/{notification}/attempts/{attempt}:
+    parameters: [{$ref: '#/components/parameters/WorkNotificationID'}, {$ref: '#/components/parameters/WorkNotificationAttemptID'}]
+    post:
+      operationId: recordWorkRequestNotificationAttempt
+      description: >-
+        Owner-only recording of the outcome for the active delivering attempt. Rejects stale or
+        already-reconciled attempts with HTTP 409. Allows finishing the same in-flight attempt
+        even if the underlying item became obsolete (superseded_at set): retryable_failure returns
+        to pending only when still relevant and actively bound (otherwise moves directly to
+        superseded without retry), unknown enters unknown (preserving superseded_at), queued
+        records queued_at without setting confirmed_at (client queueing does not confirm display
+        or turn execution), and confirmed records confirmed_at.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordNotificationAttempt'}
+      responses:
+        '200':
+          description: Updated notification and completed attempt record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationClaimResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/notifications/{notification}/confirm:
+    parameters: [{$ref: '#/components/parameters/WorkNotificationID'}]
+    post:
+      operationId: confirmWorkRequestNotification
+      description: >-
+        Owner-only explicit confirmation of a queued notification. Transitions queued -> confirmed
+        with confirmed_at timestamp for delivery-latency metrics; neither codex queue success nor
+        answering a decision populates confirmed_at automatically.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConfirmNotification'}
+      responses:
+        '200':
+          description: Confirmed notification record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestNotification'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/notifications/{notification}/resolve:
+    parameters: [{$ref: '#/components/parameters/WorkNotificationID'}]
+    post:
+      operationId: resolveWorkRequestNotification
+      description: >-
+        Owner-only explicit recovery for stuck delivering or unknown notifications. A live
+        delivering notification may transition only to unknown (action="unknown"), fencing the
+        open attempt as abandoned_attempt so late completions fail with HTTP 409. An unknown
+        notification may be resolved to pending (strictly rejected if superseded_at is set,
+        binding is revoked, or live source is inactive), queued, confirmed, or dismissed without
+        automatic blind retries.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveNotification'}
+      responses:
+        '200':
+          description: Resolved notification record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestNotification'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/observers:
     $ref: './observer-openapi.yaml#/paths/~1v1~1observers'
   /v1/observers/{observer_id}:
@@ -1087,6 +1284,8 @@ components:
     WorkCardID: {name: card, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkDecisionID: {name: decision, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkReviewID: {name: review, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    WorkNotificationID: {name: notification, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    WorkNotificationAttemptID: {name: attempt, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkParticipantID: {name: participant, in: path, required: true, schema: {type: string, description: 'owner, coordinator or an assigned card UUID'}}
     ID: {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     TaskID: {name: task_id, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -1481,6 +1680,139 @@ components:
         events: {type: array, items: {$ref: '#/components/schemas/WorkRequestEvent'}}
         next_after: {type: integer, format: int64, minimum: 0}
         has_more: {type: boolean}
+    PutNotificationBinding:
+      type: object
+      additionalProperties: false
+      required: [client, session_id]
+      properties:
+        client: {type: string, enum: [codex]}
+        session_id: {$ref: '#/components/schemas/UUID'}
+        expected_version: {type: integer, format: int64, minimum: 0, description: Optional CAS version (0 asserts no prior binding exists). Required to replace an active binding targeting another session.}
+    NotificationBinding:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, project_id, client, session_id, delivery_mode, status, version, created_at, updated_at, revoked_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        client: {type: string, enum: [codex]}
+        session_id: {$ref: '#/components/schemas/UUID'}
+        delivery_mode: {type: string, enum: [notify_only]}
+        status: {type: string, enum: [active, revoked]}
+        version: {$ref: '#/components/schemas/Version'}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        revoked_at: {$ref: '#/components/schemas/NullableDateTime'}
+    RequestNotification:
+      type: object
+      additionalProperties: false
+      required: [seq, id, request_id, project_id, binding_id, binding_version, client, session_id, delivery_mode, kind, source_id, state, version, attempt_count, created_at, updated_at, last_attempt_at, queued_at, confirmed_at, superseded_at, dismissed_at, resolved_at]
+      properties:
+        seq: {type: integer, format: int64, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        binding_id: {$ref: '#/components/schemas/UUID'}
+        binding_version: {$ref: '#/components/schemas/Version'}
+        client: {type: string, enum: [codex]}
+        session_id: {$ref: '#/components/schemas/UUID'}
+        delivery_mode: {type: string, enum: [notify_only]}
+        kind: {type: string, enum: [decision_requested, work_blocked, request_completed]}
+        source_id: {type: string, minLength: 1}
+        state: {type: string, enum: [pending, delivering, unknown, queued, confirmed, superseded, dismissed]}
+        version: {$ref: '#/components/schemas/Version'}
+        attempt_count: {type: integer, minimum: 0}
+        active_attempt_id: {$ref: '#/components/schemas/UUID'}
+        decision_id: {$ref: '#/components/schemas/UUID'}
+        block_source: {type: string, enum: [acp, review]}
+        participant: {type: string}
+        review_id: {$ref: '#/components/schemas/UUID'}
+        review_state: {type: string, enum: [failed, degraded, error, interrupted]}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        event_id: {$ref: '#/components/schemas/UUID'}
+        last_failure_reason: {type: string, enum: [session_busy, session_closed, session_unavailable, client_unavailable, temporary_error]}
+        unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_exit, receiver_disconnected, daemon_restart, abandoned_attempt]}
+        confirmed_by: {type: string, enum: [attempt, explicit_confirm, owner_resolve]}
+        resolution: {type: string, enum: [pending, queued, confirmed, dismissed]}
+        superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, request_closed, binding_revoked, binding_changed, source_inactive]}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        last_attempt_at: {$ref: '#/components/schemas/NullableDateTime'}
+        queued_at: {$ref: '#/components/schemas/NullableDateTime'}
+        confirmed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        superseded_at: {$ref: '#/components/schemas/NullableDateTime'}
+        dismissed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
+    NotificationAttempt:
+      type: object
+      additionalProperties: false
+      required: [id, notification_id, binding_id, session_id, attempt_number, state, started_at, finished_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        notification_id: {$ref: '#/components/schemas/UUID'}
+        binding_id: {$ref: '#/components/schemas/UUID'}
+        session_id: {$ref: '#/components/schemas/UUID'}
+        attempt_number: {type: integer, minimum: 1}
+        receiver_id: {type: string, maxLength: 128}
+        state: {type: string, enum: [delivering, retryable_failure, unknown, queued, confirmed]}
+        failure_reason: {type: string, enum: [session_busy, session_closed, session_unavailable, client_unavailable, temporary_error]}
+        unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_exit, receiver_disconnected, daemon_restart, abandoned_attempt]}
+        started_at: {type: string, format: date-time}
+        finished_at: {$ref: '#/components/schemas/NullableDateTime'}
+    RequestNotificationPage:
+      type: object
+      additionalProperties: false
+      required: [instance_id, notifications, next_after, has_more]
+      properties:
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        notifications: {type: array, items: {$ref: '#/components/schemas/RequestNotification'}}
+        next_after: {type: integer, format: int64, minimum: 0}
+        has_more: {type: boolean}
+    RequestNotificationDetail:
+      type: object
+      additionalProperties: false
+      required: [notification, attempts]
+      properties:
+        notification: {$ref: '#/components/schemas/RequestNotification'}
+        attempts: {type: array, items: {$ref: '#/components/schemas/NotificationAttempt'}}
+    ClaimNotification:
+      type: object
+      additionalProperties: false
+      required: [expected_version, binding_id, session_id]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+        binding_id: {$ref: '#/components/schemas/UUID'}
+        session_id: {$ref: '#/components/schemas/UUID'}
+        receiver_id: {type: string, maxLength: 128}
+    NotificationClaimResult:
+      type: object
+      additionalProperties: false
+      required: [notification, attempt]
+      properties:
+        notification: {$ref: '#/components/schemas/RequestNotification'}
+        attempt: {$ref: '#/components/schemas/NotificationAttempt'}
+    RecordNotificationAttempt:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {type: string, enum: [retryable_failure, unknown, queued, confirmed]}
+        failure_reason: {type: string, enum: [session_busy, session_closed, session_unavailable, client_unavailable, temporary_error]}
+        unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_exit, receiver_disconnected]}
+    ConfirmNotification:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+    ResolveNotification:
+      type: object
+      additionalProperties: false
+      required: [action, expected_version]
+      properties:
+        action: {type: string, enum: [unknown, pending, queued, confirmed, dismissed]}
+        expected_version: {$ref: '#/components/schemas/Version'}
     UUID: {type: string, format: uuid}
     ExpectedResultID:
       type: string
@@ -2383,10 +2715,33 @@ components:
         quality: {$ref: '#/components/schemas/CardQualityMetrics'}
         developer_effort: {$ref: '#/components/schemas/EffortMetric'}
         usage: {$ref: '#/components/schemas/UsageMetrics'}
+    DecisionDeliveryMetrics:
+      type: object
+      additionalProperties: false
+      description: >-
+        Per-decision delivery confirmation and post-confirmation answer latency metrics, separate
+        from waits.owner_decision_wait_ms. Only explicit confirmation (confirmed_at) produces
+        known durations; queued status or answering directly does not count as confirmation.
+        Late confirmations (confirmed_at > answered_at) never yield negative durations and are
+        classified as answered_before_confirmation (total_ms null when unconfirmed).
+      required: [total_decisions, confirmed_decisions, unconfirmed_decisions, queued_unconfirmed, pending, delivering, unknown_outcome, answered_before_confirmation, unbound, dismissed_or_superseded, time_to_confirmation, confirmation_to_answer]
+      properties:
+        total_decisions: {type: integer, minimum: 0}
+        confirmed_decisions: {type: integer, minimum: 0}
+        unconfirmed_decisions: {type: integer, minimum: 0}
+        queued_unconfirmed: {type: integer, minimum: 0}
+        pending: {type: integer, minimum: 0}
+        delivering: {type: integer, minimum: 0}
+        unknown_outcome: {type: integer, minimum: 0}
+        answered_before_confirmation: {type: integer, minimum: 0}
+        unbound: {type: integer, minimum: 0}
+        dismissed_or_superseded: {type: integer, minimum: 0}
+        time_to_confirmation: {$ref: '#/components/schemas/DurationSummary'}
+        confirmation_to_answer: {$ref: '#/components/schemas/DurationSummary'}
     ProjectMetricsReport:
       type: object
       additionalProperties: false
-      required: [project_id, archived, window, live, flow, effort, waits, quality, autonomy, reliability, usage, agents]
+      required: [project_id, archived, window, live, flow, effort, waits, decision_delivery, quality, autonomy, reliability, usage, agents]
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
         archived: {type: boolean}
@@ -2395,6 +2750,7 @@ components:
         flow: {$ref: '#/components/schemas/ProjectFlow'}
         effort: {$ref: '#/components/schemas/RoleEffortSummary'}
         waits: {$ref: '#/components/schemas/ProjectWaits'}
+        decision_delivery: {$ref: '#/components/schemas/DecisionDeliveryMetrics'}
         quality: {$ref: '#/components/schemas/QualityMetrics'}
         autonomy: {$ref: '#/components/schemas/AutonomyMetrics'}
         reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}
@@ -2403,7 +2759,7 @@ components:
     RequestMetricsReport:
       type: object
       additionalProperties: false
-      required: [project_id, request_id, window, live, flow, effort, waits, quality, autonomy, reliability, usage, cards, agents]
+      required: [project_id, request_id, window, live, flow, effort, waits, decision_delivery, quality, autonomy, reliability, usage, cards, agents]
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
@@ -2412,6 +2768,7 @@ components:
         flow: {$ref: '#/components/schemas/RequestFlow'}
         effort: {$ref: '#/components/schemas/RoleEffortSummary'}
         waits: {$ref: '#/components/schemas/WaitMetric'}
+        decision_delivery: {$ref: '#/components/schemas/DecisionDeliveryMetrics'}
         quality: {$ref: '#/components/schemas/QualityMetrics'}
         autonomy: {$ref: '#/components/schemas/RequestAutonomyMetrics'}
         reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}

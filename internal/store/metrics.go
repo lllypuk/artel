@@ -39,6 +39,7 @@ func (s *Store) ProjectMetrics(ctx context.Context, q ProjectMetricsQuery) (Proj
 	flow := buildProjectFlow(ds, timelines, w)
 	effort := buildRoleEffort(ds.turns, w)
 	waits := buildProjectWaits(ds, w)
+	decisionDelivery := buildDecisionDelivery(ds, "", w)
 	quality := buildQuality(ds, timelines, w)
 	autonomy := buildProjectAutonomy(ds, w)
 	reliability := buildReliability(ds.turns, w)
@@ -46,18 +47,19 @@ func (s *Store) ProjectMetrics(ctx context.Context, q ProjectMetricsQuery) (Proj
 	agents := buildAgentGroups(ds.turns, w)
 
 	return ProjectMetricsReport{
-		ProjectID:   proj.ID,
-		Archived:    proj.Archived,
-		Window:      w.wire(),
-		Live:        live,
-		Flow:        flow,
-		Effort:      effort,
-		Waits:       waits,
-		Quality:     quality,
-		Autonomy:    autonomy,
-		Reliability: reliability,
-		Usage:       usage,
-		Agents:      agents,
+		ProjectID:        proj.ID,
+		Archived:         proj.Archived,
+		Window:           w.wire(),
+		Live:             live,
+		Flow:             flow,
+		Effort:           effort,
+		Waits:            waits,
+		DecisionDelivery: decisionDelivery,
+		Quality:          quality,
+		Autonomy:         autonomy,
+		Reliability:      reliability,
+		Usage:            usage,
+		Agents:           agents,
 	}, nil
 }
 
@@ -87,6 +89,7 @@ func (s *Store) RequestMetrics(ctx context.Context, q RequestMetricsQuery) (Requ
 	flow := buildRequestFlow(req, ds, timelines, w)
 	effort := buildRoleEffort(ds.turns, w)
 	waits, _ := buildRequestWaits(req, ds, w)
+	decisionDelivery := buildDecisionDelivery(ds, req.ID, w)
 	quality := buildQuality(ds, timelines, w)
 	autonomy := buildRequestAutonomy(req, ds, w)
 	reliability := buildReliability(ds.turns, w)
@@ -95,19 +98,20 @@ func (s *Store) RequestMetrics(ctx context.Context, q RequestMetricsQuery) (Requ
 	agents := buildAgentGroups(ds.turns, w)
 
 	return RequestMetricsReport{
-		ProjectID:   req.ProjectID,
-		RequestID:   req.ID,
-		Window:      w.wire(),
-		Live:        live,
-		Flow:        flow,
-		Effort:      effort,
-		Waits:       waits,
-		Quality:     quality,
-		Autonomy:    autonomy,
-		Reliability: reliability,
-		Usage:       usage,
-		Cards:       cards,
-		Agents:      agents,
+		ProjectID:        req.ProjectID,
+		RequestID:        req.ID,
+		Window:           w.wire(),
+		Live:             live,
+		Flow:             flow,
+		Effort:           effort,
+		Waits:            waits,
+		DecisionDelivery: decisionDelivery,
+		Quality:          quality,
+		Autonomy:         autonomy,
+		Reliability:      reliability,
+		Usage:            usage,
+		Cards:            cards,
+		Agents:           agents,
 	}, nil
 }
 
@@ -2100,6 +2104,164 @@ func buildRequestWaits(req loadedRequest, ds metricsDataset, w resolvedWindow) (
 	return waitMetricFromIntervals(decIVs, blockIVs, unknown), struct {
 		dec, blk []timeInterval
 	}{decIVs, blockIVs}
+}
+
+func earliestDecisionConfirmedAt(notifs []loadedDecisionNotification, w resolvedWindow, cutoff *time.Time) (*time.Time, bool) {
+	var earliest time.Time
+	var found bool
+	for _, n := range notifs {
+		if n.ConfirmedAt == nil || !w.beforeEnd(*n.ConfirmedAt) {
+			continue
+		}
+		if cutoff != nil && n.ConfirmedAt.After(*cutoff) {
+			continue
+		}
+		if !found || n.ConfirmedAt.Before(earliest) {
+			earliest = *n.ConfirmedAt
+			found = true
+		}
+	}
+	if !found {
+		return nil, false
+	}
+	return &earliest, true
+}
+
+func hasDecisionQueuedBefore(notifs []loadedDecisionNotification, w resolvedWindow, cutoff *time.Time) bool {
+	for _, n := range notifs {
+		if n.QueuedAt == nil || !w.beforeEnd(*n.QueuedAt) {
+			continue
+		}
+		if cutoff != nil && n.QueuedAt.After(*cutoff) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func hasDecisionLateConfirmed(notifs []loadedDecisionNotification, w resolvedWindow, answerCutoff *time.Time) bool {
+	if answerCutoff == nil {
+		return false
+	}
+	for _, n := range notifs {
+		if n.ConfirmedAt != nil && w.beforeEnd(*n.ConfirmedAt) && n.ConfirmedAt.After(*answerCutoff) {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveDecisionNotifStateAt(n loadedDecisionNotification, w resolvedWindow) string {
+	if n.DismissedAt != nil && w.beforeEnd(*n.DismissedAt) {
+		return domain.NotificationStateDismissed
+	}
+	if n.State == domain.NotificationStateUnknown {
+		if n.LastAttemptAt == nil || w.beforeEnd(*n.LastAttemptAt) {
+			return domain.NotificationStateUnknown
+		}
+		return domain.NotificationStatePending
+	}
+	if n.State == domain.NotificationStateDelivering {
+		if n.LastAttemptAt != nil && w.beforeEnd(*n.LastAttemptAt) {
+			return domain.NotificationStateDelivering
+		}
+		return domain.NotificationStatePending
+	}
+	if n.SupersededAt != nil && w.beforeEnd(*n.SupersededAt) {
+		return domain.NotificationStateSuperseded
+	}
+	return domain.NotificationStatePending
+}
+
+func classifyUnconfirmedDecision(out *DecisionDeliveryMetrics, notifs []loadedDecisionNotification, w resolvedWindow, answeredInView bool, answerCutoff *time.Time) {
+	var visible []loadedDecisionNotification
+	for _, n := range notifs {
+		if w.beforeEnd(n.CreatedAt) {
+			visible = append(visible, n)
+		}
+	}
+	if len(visible) == 0 {
+		out.Unbound++
+		return
+	}
+	if answeredInView && hasDecisionLateConfirmed(visible, w, answerCutoff) {
+		out.AnsweredBeforeConfirmation++
+		return
+	}
+	if hasDecisionQueuedBefore(visible, w, answerCutoff) {
+		out.QueuedUnconfirmed++
+		return
+	}
+	if answeredInView {
+		out.AnsweredBeforeConfirmation++
+		return
+	}
+	var hasUnknown, hasDelivering, hasPending bool
+	for _, n := range visible {
+		switch effectiveDecisionNotifStateAt(n, w) {
+		case domain.NotificationStateUnknown:
+			hasUnknown = true
+		case domain.NotificationStateDelivering:
+			hasDelivering = true
+		case domain.NotificationStatePending:
+			hasPending = true
+		}
+	}
+	switch {
+	case hasUnknown:
+		out.UnknownOutcome++
+	case hasDelivering:
+		out.Delivering++
+	case hasPending:
+		out.Pending++
+	default:
+		out.DismissedOrSuperseded++
+	}
+}
+
+func buildDecisionDelivery(ds metricsDataset, reqID string, w resolvedWindow) DecisionDeliveryMetrics {
+	var out DecisionDeliveryMetrics
+	var toConfirm, confirmToAns durationAccumulator
+	decisionsForScope := func() []loadedDecision {
+		if reqID != "" {
+			return ds.decisions[reqID]
+		}
+		var all []loadedDecision
+		for _, r := range ds.requests {
+			all = append(all, ds.decisions[r.ID]...)
+		}
+		return all
+	}()
+	for _, d := range decisionsForScope {
+		notifs := ds.decisionNotifs[d.ID]
+		if w.containsTime(d.CreatedAt) {
+			out.TotalDecisions++
+			answeredInView := d.Answered && d.AnsweredAt != nil && w.beforeEnd(*d.AnsweredAt)
+			var answerCutoff *time.Time
+			if answeredInView {
+				answerCutoff = d.AnsweredAt
+			}
+			if confirmedAt, ok := earliestDecisionConfirmedAt(notifs, w, answerCutoff); ok {
+				out.ConfirmedDecisions++
+				toConfirm.addKnown(confirmedAt.Sub(d.CreatedAt).Milliseconds())
+			} else {
+				out.UnconfirmedDecisions++
+				toConfirm.addUnknown()
+				classifyUnconfirmedDecision(&out, notifs, w, answeredInView, answerCutoff)
+			}
+		}
+		if d.Answered && d.AnsweredAt != nil && w.containsTime(*d.AnsweredAt) {
+			if confirmedAt, ok := earliestDecisionConfirmedAt(notifs, w, d.AnsweredAt); ok {
+				confirmToAns.addKnown(d.AnsweredAt.Sub(*confirmedAt).Milliseconds())
+			} else {
+				confirmToAns.addUnknown()
+			}
+		}
+	}
+	out.TimeToConfirmation = toConfirm.summary()
+	out.ConfirmationToAnswer = confirmToAns.summary()
+	return out
 }
 
 func buildProjectWaits(ds metricsDataset, w resolvedWindow) ProjectWaits {

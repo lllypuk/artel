@@ -63,6 +63,15 @@ func TestEveryContractRouteRequiresOwner(t *testing.T) {
 		{"GET", "/v1/stats/projects/id"}, {"GET", "/v1/stats/requests/id"},
 		{"GET", "/v1/stats/tasks/id"}, {"GET", "/v1/stats/agents"},
 		{"GET", "/acp/v1/events"},
+		{"PUT", "/acp/v1/requests/id/notification-binding"},
+		{"GET", "/acp/v1/requests/id/notification-binding"},
+		{"DELETE", "/acp/v1/requests/id/notification-binding"},
+		{"GET", "/acp/v1/notifications"},
+		{"GET", "/acp/v1/notifications/id"},
+		{"POST", "/acp/v1/notifications/id/claim"},
+		{"POST", "/acp/v1/notifications/id/attempts/id"},
+		{"POST", "/acp/v1/notifications/id/confirm"},
+		{"POST", "/acp/v1/notifications/id/resolve"},
 	} {
 		for _, authenticated := range []bool{false, true} {
 			req := httptest.NewRequestWithContext(t.Context(), route.method, route.path, nil)
@@ -71,7 +80,7 @@ func TestEveryContractRouteRequiresOwner(t *testing.T) {
 			if authenticated {
 				req.Header.Set("Authorization", "Bearer owner")
 				expected = 400
-				if route.path == "/v1/snapshot" || route.path == "/v1/stats/agents" || route.path == "/acp/v1/events" {
+				if route.path == "/v1/snapshot" || route.path == "/v1/stats/agents" || route.path == "/acp/v1/events" || route.path == "/acp/v1/notifications" {
 					expected = 200
 				}
 			}
