@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -238,7 +239,7 @@ func TestNotificationBindingLateMaterializationAndRebind(t *testing.T) {
 		t.Fatalf("queued notification must not confirm: %+v", queuedA.Notification)
 	}
 
-	// Changing target requires expected_version; queuedA on sessA is never redirected, and sessB receives pending decOpen1.
+	// Changing target requires expected_version; queuedA on sessA is never redirected OR duplicated on sessB.
 	_, err := b.s.PutNotificationBinding(t.Context(), req1, uuid.NewV4().String(), PutNotificationBindingInput{
 		Client: domain.NotificationClientCodex, SessionID: sessB,
 	})
@@ -249,39 +250,38 @@ func TestNotificationBindingLateMaterializationAndRebind(t *testing.T) {
 		t.Fatalf("expected binding version 2, got %+v", b2)
 	}
 	page2 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req1})
-	if len(page2.Notifications) != 2 || page2.Notifications[0].State != domain.NotificationStateQueued || page2.Notifications[0].SessionID != sessA ||
-		page2.Notifications[1].SessionID != sessB || page2.Notifications[1].State != domain.NotificationStatePending {
-		t.Fatalf("unexpected notifications after rebind: %+v", page2.Notifications)
+	if len(page2.Notifications) != 1 || page2.Notifications[0].State != domain.NotificationStateQueued || page2.Notifications[0].SessionID != sessA {
+		t.Fatalf("queued notification was duplicated or altered on rebind: %+v", page2.Notifications)
 	}
 
-	assertLateRebindAndRevokeDedupe(t, b, req1, decOpen1, sessA, sessB, sessC)
+	assertLateRebindAndRevokeDedupe(t, b, req1, sessB, sessC)
+	assertCrossRebindRecoveryAndRetryHandoff(t, b)
 	assertLateBindingACPBlocks(t, b)
 	assertLateBindingReviewBlocksAndClosed(t, b)
 }
 
-func assertLateRebindAndRevokeDedupe(t *testing.T, b *reviewStoreBoard, req1 string, decOpen1 domain.RequestDecision, sessA, sessB, sessC string) {
+func assertLateRebindAndRevokeDedupe(t *testing.T, b *reviewStoreBoard, req1, sessB, sessC string) {
 	t.Helper()
-	// Put sessB decOpen1 into unknown, ask decOpen2 (pending), then rebind to sessC -> pending becomes superseded, unknown stays unknown.
-	page2 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req1})
-	claimedB := mustClaimNotif(t, b.s, page2.Notifications[1], "rx-b")
-	unkB := mustRecordAttempt(t, b.s, claimedB.Notification.ID, claimedB.Attempt.ID, RecordNotificationAttemptInput{
-		Outcome: domain.NotificationAttemptUnknown, UnknownReason: domain.NotificationUnknownTimeout,
-	})
+	// Confirm decOpen2 on sessB, rebind to sessC, revoke & rebind -> confirmed decOpen2 never duplicates; unstarted decOpen3 materializes once.
 	decOpen2 := mustAskDecision(t, b, req1, "3")
+	pageB := mustListNotifs(t, b.s, NotificationQuery{RequestID: req1, State: domain.NotificationStatePending})
+	if len(pageB.Notifications) != 1 || pageB.Notifications[0].SessionID != sessB || pageB.Notifications[0].DecisionID != decOpen2.ID {
+		t.Fatalf("expected new open decision on active sessB only: %+v", pageB.Notifications)
+	}
+	claimedB := mustClaimNotif(t, b.s, pageB.Notifications[0], "rx-b")
+	mustRecordAttempt(t, b.s, claimedB.Notification.ID, claimedB.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptConfirmed})
 	v2 := int64(2)
-	mustPutBinding(t, b.s, req1, sessC, &v2)
-	detailB, err := b.s.GetNotification(t.Context(), unkB.Notification.ID)
-	if err != nil || detailB.Notification.State != domain.NotificationStateUnknown || detailB.Notification.SessionID != sessB {
-		t.Fatalf("unknown notification redirected on rebind: %+v %v", detailB, err)
+	b3 := mustPutBinding(t, b.s, req1, sessC, &v2)
+	if activeC := mustListNotifs(t, b.s, NotificationQuery{BindingID: b3.ID, ActiveOnly: true}); len(activeC.Notifications) != 0 {
+		t.Fatalf("confirmed notification duplicated on rebind to sessC: %+v", activeC.Notifications)
 	}
+
+	decOpen3 := mustAskDecision(t, b, req1, "4")
 	pageC := mustListNotifs(t, b.s, NotificationQuery{RequestID: req1, ActiveOnly: true})
-	if len(pageC.Notifications) != 2 || pageC.Notifications[0].SessionID != sessC || pageC.Notifications[1].SessionID != sessC {
-		t.Fatalf("expected 2 active pending notifications for sessC, got %+v", pageC.Notifications)
+	if len(pageC.Notifications) != 1 || pageC.Notifications[0].SessionID != sessC || pageC.Notifications[0].DecisionID != decOpen3.ID {
+		t.Fatalf("expected 1 active pending notification for decOpen3 on sessC, got %+v", pageC.Notifications)
 	}
-	// Revoke sessC binding while decOpen1 is queued and decOpen2 is pending, then rebind back to sessC:
-	// queued decOpen1 must NOT duplicate; un-attempted decOpen2 materializes once.
-	c1 := mustClaimNotif(t, b.s, pageC.Notifications[0], "rx-c")
-	mustRecordAttempt(t, b.s, c1.Notification.ID, c1.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued})
+	// Revoke sessC while decOpen3 is pending, then rebind back to sessC -> single pending decOpen3, still 1 confirmed decOpen2.
 	delRes, err := b.s.DeleteNotificationBinding(t.Context(), req1, uuid.NewV4().String(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -291,26 +291,212 @@ func assertLateRebindAndRevokeDedupe(t *testing.T, b *reviewStoreBoard, req1 str
 		t.Fatalf("unexpected revoke response: %s %v", delRes.Body, err)
 	}
 	mustPutBinding(t, b.s, req1, sessC, nil)
-	assertSessionCDedupeCounts(t, b.s, req1, sessC, decOpen1.ID, decOpen2.ID)
+	assertSessionDedupeCounts(t, b.s, req1, decOpen2.ID, decOpen3.ID)
+	// Confirm decOpen3 then answer decOpen2 & decOpen3 so request remains clean for later assertions.
+	pagePending := mustListNotifs(t, b.s, NotificationQuery{RequestID: req1, State: domain.NotificationStatePending})
+	c3 := mustClaimNotif(t, b.s, pagePending.Notifications[0], "rx-c")
+	mustRecordAttempt(t, b.s, pagePending.Notifications[0].ID, c3.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptConfirmed})
+	mustAnswerDecision(t, b, req1, decOpen2)
+	mustAnswerDecision(t, b, req1, decOpen3)
 }
 
-func assertSessionCDedupeCounts(t *testing.T, s *Store, reqID, sessC, dec1ID, dec2ID string) {
+func assertSessionDedupeCounts(t *testing.T, s *Store, reqID, dec2ID, dec3ID string) {
 	t.Helper()
-	sessCPage := mustListNotifs(t, s, NotificationQuery{RequestID: reqID})
-	var countDec1, countDec2Pending int
-	for _, n := range sessCPage.Notifications {
-		if n.SessionID != sessC {
-			continue
+	all := mustListNotifs(t, s, NotificationQuery{RequestID: reqID})
+	var countDec2Confirmed, countDec3Pending int
+	for _, n := range all.Notifications {
+		if n.DecisionID == dec2ID && n.State == domain.NotificationStateConfirmed {
+			countDec2Confirmed++
 		}
-		if n.DecisionID == dec1ID && n.State == domain.NotificationStateQueued {
-			countDec1++
-		}
-		if n.DecisionID == dec2ID && n.State == domain.NotificationStatePending {
-			countDec2Pending++
+		if n.DecisionID == dec3ID && n.State == domain.NotificationStatePending {
+			countDec3Pending++
 		}
 	}
-	if countDec1 != 1 || countDec2Pending != 1 {
-		t.Fatalf("unexpected rebind dedupe counts dec1=%d dec2=%d in %+v", countDec1, countDec2Pending, sessCPage.Notifications)
+	if countDec2Confirmed != 1 || countDec3Pending != 1 {
+		t.Fatalf("unexpected dedupe counts dec2Confirmed=%d dec3Pending=%d in %+v", countDec2Confirmed, countDec3Pending, all.Notifications)
+	}
+}
+
+func assertCrossRebindRecoveryAndRetryHandoff(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	assertUnknownDeleteRebindRecovery(t, b)
+	assertRetryableFailureHandoffOnRebind(t, b)
+	assertDismissedAndAnsweredRecoveryGuards(t, b)
+}
+
+func assertUnknownDeleteRebindRecovery(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	req := b.startWithReadyWorkspace()
+	sessA := uuid.NewV4().String()
+	sessB := uuid.NewV4().String()
+	bA := mustPutBinding(t, b.s, req, sessA, nil)
+	dec1 := mustAskDecision(t, b, req, "unk-rec-1")
+	nA := mustListNotifs(t, b.s, NotificationQuery{RequestID: req, State: domain.NotificationStatePending}).Notifications[0]
+	cA := mustClaimNotif(t, b.s, nA, "rx-a")
+	unkA := mustRecordAttempt(t, b.s, nA.ID, cA.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptUnknown, UnknownReason: domain.NotificationUnknownTimeout,
+	})
+	// Rebind A -> B while unknown: dec1 is NOT duplicated on B, while unstarted dec2 materializes on B.
+	dec2 := mustAskDecision(t, b, req, "unk-rec-2")
+	bB := mustPutBinding(t, b.s, req, sessB, &bA.Version)
+	pageAfterRebind := mustListNotifs(t, b.s, NotificationQuery{BindingID: bB.ID, ActiveOnly: true})
+	if len(pageAfterRebind.Notifications) != 1 || pageAfterRebind.Notifications[0].DecisionID != dec2.ID {
+		t.Fatalf("unknown dec1 bypassed on rebind or dec2 missing: %+v", pageAfterRebind.Notifications)
+	}
+	mustAnswerDecision(t, b, req, dec2)
+
+	// Delete binding -> resolve(pending) rejected 409 (no active binding, revoked binding never revived).
+	if _, err := b.s.DeleteNotificationBinding(t.Context(), req, uuid.NewV4().String(), &bB.Version); err != nil {
+		t.Fatal(err)
+	}
+	_, err := b.s.ResolveNotification(t.Context(), unkA.Notification.ID, uuid.NewV4().String(), ResolveNotificationInput{
+		Action: domain.NotificationResolvePending, ExpectedVersion: unkA.Notification.Version,
+	})
+	assertDomainErrorCode(t, err, "conflict")
+
+	// PUT same sessA: old unknown row still blocks automatic creation on new binding until explicit resolve(pending).
+	bNewA := mustPutBinding(t, b.s, req, sessA, nil)
+	if pageNewA := mustListNotifs(t, b.s, NotificationQuery{BindingID: bNewA.ID, ActiveOnly: true}); len(pageNewA.Notifications) != 0 {
+		t.Fatalf("old unknown dec1 bypassed after DELETE+PUT same sessA: %+v", pageNewA.Notifications)
+	}
+	resA := mustResolveNotif(t, b.s, unkA.Notification.ID, domain.NotificationResolvePending, unkA.Notification.Version)
+	if resA.State != domain.NotificationStateSuperseded || resA.BindingID != bA.ID || resA.SessionID != sessA ||
+		resA.SupersededReason != domain.NotificationSupersededBindingRevoked || resA.ReplacementNotificationID == "" {
+		t.Fatalf("unexpected superseded notification after DELETE+PUT resolve(pending): %+v", resA)
+	}
+	detA, err := b.s.GetNotification(t.Context(), unkA.Notification.ID)
+	if err != nil || len(detA.Attempts) != 1 || detA.Attempts[0].Resolution != domain.NotificationResolvePending || detA.Attempts[0].ResolvedAt == nil {
+		t.Fatalf("unexpected attempt resolution metadata: %+v %v", detA, err)
+	}
+	assertCrossTargetUnknownResolvePending(t, b, req, dec1.ID, bNewA, sessA, sessB, resA.ReplacementNotificationID)
+}
+
+func assertCrossTargetUnknownResolvePending(t *testing.T, b *reviewStoreBoard, req, dec1ID string, bNewA domain.NotificationBinding, sessA, sessB, repAID string) {
+	t.Helper()
+	repA, err := b.s.GetNotification(t.Context(), repAID)
+	if err != nil || repA.Notification.BindingID != bNewA.ID || repA.Notification.SessionID != sessA ||
+		repA.Notification.State != domain.NotificationStatePending || repA.Notification.DecisionID != dec1ID {
+		t.Fatalf("unexpected replacement notification on bNewA: %+v %v", repA, err)
+	}
+	// Repeat A -> unknown -> PUT B -> explicit resolve(pending) -> ONE pending on B with binding_changed.
+	cNewA := mustClaimNotif(t, b.s, repA.Notification, "rx-a2")
+	unkNewA := mustRecordAttempt(t, b.s, repA.Notification.ID, cNewA.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptUnknown, UnknownReason: domain.NotificationUnknownInterrupted,
+	})
+	bFinalB := mustPutBinding(t, b.s, req, sessB, &bNewA.Version)
+	resB := mustResolveNotif(t, b.s, unkNewA.Notification.ID, domain.NotificationResolvePending, unkNewA.Notification.Version)
+	if resB.SupersededReason != domain.NotificationSupersededBindingChanged || resB.ReplacementNotificationID == "" {
+		t.Fatalf("expected binding_changed + replacement on A->B resolve(pending): %+v", resB)
+	}
+	repB, err := b.s.GetNotification(t.Context(), resB.ReplacementNotificationID)
+	if err != nil || repB.Notification.BindingID != bFinalB.ID || repB.Notification.SessionID != sessB || repB.Notification.State != domain.NotificationStatePending {
+		t.Fatalf("unexpected replacement notification on sessB: %+v %v", repB, err)
+	}
+}
+
+func assertRetryableFailureHandoffOnRebind(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	req := b.startWithReadyWorkspace()
+	sessA := uuid.NewV4().String()
+	sessB := uuid.NewV4().String()
+	sessC := uuid.NewV4().String()
+	bA := mustPutBinding(t, b.s, req, sessA, nil)
+	dec := mustAskDecision(t, b, req, "deliv-handoff")
+	nA := mustListNotifs(t, b.s, NotificationQuery{RequestID: req, State: domain.NotificationStatePending}).Notifications[0]
+
+	// Start delivering on A, rebind A -> B (no parallel pending in B), then confirmed non-delivery -> supersedes A + creates pending in B.
+	cA := mustClaimNotif(t, b.s, nA, "rx-a")
+	bB := mustPutBinding(t, b.s, req, sessB, &bA.Version)
+	if pageB := mustListNotifs(t, b.s, NotificationQuery{BindingID: bB.ID, ActiveOnly: true}); len(pageB.Notifications) != 0 {
+		t.Fatalf("delivering on sessA bypassed into sessB: %+v", pageB.Notifications)
+	}
+	finA := mustRecordAttempt(t, b.s, nA.ID, cA.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureSessionClosed,
+	})
+	if finA.Notification.State != domain.NotificationStateSuperseded || finA.Notification.SessionID != sessA ||
+		finA.Notification.SupersededReason != domain.NotificationSupersededBindingChanged || finA.Notification.ReplacementNotificationID == "" {
+		t.Fatalf("expected superseded handoff with replacement_notification_id: %+v", finA.Notification)
+	}
+	repB, err := b.s.GetNotification(t.Context(), finA.Notification.ReplacementNotificationID)
+	if err != nil || repB.Notification.BindingID != bB.ID || repB.Notification.SessionID != sessB ||
+		repB.Notification.State != domain.NotificationStatePending || repB.Notification.DecisionID != dec.ID {
+		t.Fatalf("expected replacement pending on sessB: %+v %v", repB, err)
+	}
+
+	// Delivering on B -> DELETE binding (unbound) -> retryable_failure -> supersedes without replacement; subsequent PUT C creates 1 pending.
+	cB := mustClaimNotif(t, b.s, repB.Notification, "rx-b")
+	if _, err := b.s.DeleteNotificationBinding(t.Context(), req, uuid.NewV4().String(), &bB.Version); err != nil {
+		t.Fatal(err)
+	}
+	finB := mustRecordAttempt(t, b.s, repB.Notification.ID, cB.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureSessionUnavailable,
+	})
+	if finB.Notification.State != domain.NotificationStateSuperseded || finB.Notification.ReplacementNotificationID != "" {
+		t.Fatalf("unbound retryable_failure must not create replacement: %+v", finB.Notification)
+	}
+	bC := mustPutBinding(t, b.s, req, sessC, nil)
+	pageC := mustListNotifs(t, b.s, NotificationQuery{BindingID: bC.ID, ActiveOnly: true})
+	if len(pageC.Notifications) != 1 || pageC.Notifications[0].DecisionID != dec.ID {
+		t.Fatalf("expected 1 pending notification after unbound retryable_failure + PUT sessC: %+v", pageC.Notifications)
+	}
+
+	// Delivering on C -> rebind to A -> decision answered -> retryable_failure -> supersedes without replacement.
+	cC := mustClaimNotif(t, b.s, pageC.Notifications[0], "rx-c")
+	bFinalA := mustPutBinding(t, b.s, req, sessA, &bC.Version)
+	mustAnswerDecision(t, b, req, dec)
+	finC := mustRecordAttempt(t, b.s, pageC.Notifications[0].ID, cC.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureSessionBusy,
+	})
+	if finC.Notification.State != domain.NotificationStateSuperseded || finC.Notification.ReplacementNotificationID != "" {
+		t.Fatalf("answered decision retryable_failure must not create replacement: %+v", finC.Notification)
+	}
+	if activeA := mustListNotifs(t, b.s, NotificationQuery{BindingID: bFinalA.ID, ActiveOnly: true}); len(activeA.Notifications) != 0 {
+		t.Fatalf("answered decision materialized replacement on bFinalA: %+v", activeA.Notifications)
+	}
+}
+
+func assertDismissedAndAnsweredRecoveryGuards(t *testing.T, b *reviewStoreBoard) {
+	t.Helper()
+	req := b.startWithReadyWorkspace()
+	sessA := uuid.NewV4().String()
+	sessB := uuid.NewV4().String()
+	bA := mustPutBinding(t, b.s, req, sessA, nil)
+
+	// Answered while unknown on revoked binding -> resolve(pending) 409; resolve(dismissed) records attempt resolution.
+	decAns := mustAskDecision(t, b, req, "ans-unk-rebind")
+	nAns := mustListNotifs(t, b.s, NotificationQuery{RequestID: req, State: domain.NotificationStatePending}).Notifications[0]
+	cAns := mustClaimNotif(t, b.s, nAns, "rx")
+	unkAns := mustRecordAttempt(t, b.s, nAns.ID, cAns.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptUnknown})
+	bB := mustPutBinding(t, b.s, req, sessB, &bA.Version)
+	mustAnswerDecision(t, b, req, decAns)
+	_, err := b.s.ResolveNotification(t.Context(), nAns.ID, uuid.NewV4().String(), ResolveNotificationInput{
+		Action: domain.NotificationResolvePending, ExpectedVersion: unkAns.Notification.Version + 1,
+	})
+	assertDomainErrorCode(t, err, "conflict")
+	disAns := mustResolveNotif(t, b.s, nAns.ID, domain.NotificationResolveDismissed, unkAns.Notification.Version+1)
+	if disAns.State != domain.NotificationStateDismissed || disAns.SupersededAt == nil {
+		t.Fatalf("expected dismissed with superseded_at preserved: %+v", disAns)
+	}
+	detAns, err := b.s.GetNotification(t.Context(), nAns.ID)
+	if err != nil || detAns.Attempts[0].Resolution != domain.NotificationResolveDismissed || detAns.Attempts[0].ResolvedAt == nil {
+		t.Fatalf("expected attempt resolution=dismissed: %+v %v", detAns, err)
+	}
+
+	// Open decision dismissed on B -> DELETE + PUT same B -> stays dismissed on B and never recreates.
+	decDis := mustAskDecision(t, b, req, "open-dis-rebind")
+	nDis := mustListNotifs(t, b.s, NotificationQuery{BindingID: bB.ID, State: domain.NotificationStatePending}).Notifications[0]
+	cDis := mustClaimNotif(t, b.s, nDis, "rx")
+	unkDis := mustRecordAttempt(t, b.s, nDis.ID, cDis.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptUnknown})
+	disOpen := mustResolveNotif(t, b.s, nDis.ID, domain.NotificationResolveDismissed, unkDis.Notification.Version)
+	if disOpen.State != domain.NotificationStateDismissed {
+		t.Fatalf("expected dismissed: %+v", disOpen)
+	}
+	if _, err := b.s.DeleteNotificationBinding(t.Context(), req, uuid.NewV4().String(), &bB.Version); err != nil {
+		t.Fatal(err)
+	}
+	bB2 := mustPutBinding(t, b.s, req, sessB, nil)
+	if pageB2 := mustListNotifs(t, b.s, NotificationQuery{BindingID: bB2.ID}); len(pageB2.Notifications) != 0 {
+		t.Fatalf("dismissed notification for %s recreated on PUT: %+v", decDis.ID, pageB2.Notifications)
 	}
 }
 
@@ -603,7 +789,7 @@ func seedDecisionDeliveryMetricsFixture(t *testing.T, b *reviewStoreBoard, base 
 		return base.Add(time.Duration(sec) * time.Second).Format(time.RFC3339Nano)
 	}
 
-	// D1: created t=0, retried, confirmed t=10s, answered t=25s (plus second queued binding -> counted once).
+	// D1: created t=0, retried -> unknown -> cross-rebind resolve(pending) -> sess2 confirmed t=10s, answered t=25s (counted once).
 	d1 := mustAskDecision(t, b, req1, "m1")
 	n1 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req1}).Notifications[0]
 	c1a := mustClaimNotif(t, b.s, n1, "rx")
@@ -611,15 +797,24 @@ func seedDecisionDeliveryMetricsFixture(t *testing.T, b *reviewStoreBoard, base 
 		Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureSessionBusy,
 	})
 	c1b := mustClaimNotif(t, b.s, retried.Notification, "rx")
-	mustRecordAttempt(t, b.s, n1.ID, c1b.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptConfirmed})
+	unk1 := mustRecordAttempt(t, b.s, n1.ID, c1b.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptUnknown, UnknownReason: domain.NotificationUnknownTimeout,
+	})
 	mustPutBinding(t, b.s, req1, sess2, &bind1.Version)
-	pageD1 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req1, State: domain.NotificationStatePending})
-	c1c := mustClaimNotif(t, b.s, pageD1.Notifications[0], "rx")
-	mustRecordAttempt(t, b.s, pageD1.Notifications[0].ID, c1c.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued})
+	res1 := mustResolveNotif(t, b.s, n1.ID, domain.NotificationResolvePending, unk1.Notification.Version)
+	rep1, err := b.s.GetNotification(t.Context(), res1.ReplacementNotificationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1c := mustClaimNotif(t, b.s, rep1.Notification, "rx")
+	mustRecordAttempt(t, b.s, rep1.Notification.ID, c1c.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptConfirmed})
 	mustAnswerDecision(t, b, req1, d1)
 	setDecisionTimes(t, b.s, d1.ID, ts(0), ts(25))
-	setNotifTimes(t, b.s, n1.ID, ts(1), ts(5), "", ts(10), "")
-	setNotifTimes(t, b.s, pageD1.Notifications[0].ID, ts(12), ts(13), ts(14), "", "")
+	setAttemptTimes(t, b.s, c1a.Attempt.ID, ts(1), ts(2), "")
+	setAttemptTimes(t, b.s, c1b.Attempt.ID, ts(3), ts(4), ts(6))
+	setNotifLifecycleTimes(t, b.s, n1.ID, ts(0), ts(3), "", "", "", ts(6), "")
+	setAttemptTimes(t, b.s, c1c.Attempt.ID, ts(8), ts(10), "")
+	setNotifLifecycleTimes(t, b.s, rep1.Notification.ID, ts(6), ts(8), "", ts(10), "", "", "")
 
 	// D2: queued t=35s, answered t=50s (never confirmed) -> queued_unconfirmed.
 	d2 := mustAskDecision(t, b, req1, "m2")
@@ -628,6 +823,7 @@ func seedDecisionDeliveryMetricsFixture(t *testing.T, b *reviewStoreBoard, base 
 	mustRecordAttempt(t, b.s, n2.ID, c2.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued})
 	mustAnswerDecision(t, b, req1, d2)
 	setDecisionTimes(t, b.s, d2.ID, ts(30), ts(50))
+	setAttemptTimes(t, b.s, c2.Attempt.ID, ts(32), ts(35), "")
 	setNotifTimes(t, b.s, n2.ID, ts(31), ts(32), ts(35), "", "")
 
 	// D3: answered t=65s, late confirmation t=70s -> answered_before_confirmation (no negative duration).
@@ -638,6 +834,7 @@ func seedDecisionDeliveryMetricsFixture(t *testing.T, b *reviewStoreBoard, base 
 	mustAnswerDecision(t, b, req1, d3)
 	mustConfirmNotif(t, b.s, n3.ID, q3.Notification.Version+1)
 	setDecisionTimes(t, b.s, d3.ID, ts(60), ts(65))
+	setAttemptTimes(t, b.s, c3.Attempt.ID, ts(62), ts(63), "")
 	setNotifTimes(t, b.s, n3.ID, ts(61), ts(62), ts(63), ts(70), "")
 
 	// Second request (unbound): D4 created t=80s (still open).
@@ -704,10 +901,119 @@ func assertProjectDeliveryWindows(t *testing.T, s *Store, projectID string, base
 		t.Fatal(err)
 	}
 	if pW1.DecisionDelivery.TotalDecisions != 1 || pW1.DecisionDelivery.ConfirmedDecisions != 1 ||
+		pW1.DecisionDelivery.TimeToConfirmation.KnownCount != 1 || *pW1.DecisionDelivery.TimeToConfirmation.TotalMS != 10000 ||
 		pW2.DecisionDelivery.TotalDecisions != 3 || pW2.DecisionDelivery.ConfirmedDecisions != 0 ||
+		pW2.DecisionDelivery.UnconfirmedDecisions != 3 || pW2.DecisionDelivery.QueuedUnconfirmed != 1 ||
+		pW2.DecisionDelivery.AnsweredBeforeConfirmation != 1 || pW2.DecisionDelivery.Unbound != 1 ||
+		pW2.DecisionDelivery.Pending != 0 || pW2.DecisionDelivery.UnknownOutcome != 0 ||
 		pW2.DecisionDelivery.TimeToConfirmation.TotalMS != nil {
 		t.Fatalf("unexpected adjacent project delivery windows: w1=%+v w2=%+v", pW1.DecisionDelivery, pW2.DecisionDelivery)
 	}
+}
+
+func TestDecisionDeliveryHistoricalWindowBreakdown(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	req := b.startWithReadyWorkspace()
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	ts := func(sec int) string {
+		return base.Add(time.Duration(sec) * time.Second).Format(time.RFC3339Nano)
+	}
+	sess1 := uuid.NewV4().String()
+	sess2 := uuid.NewV4().String()
+	bind1 := mustPutBinding(t, b.s, req, sess1, nil)
+	d := mustAskDecision(t, b, req, "hist")
+	n1 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req}).Notifications[0]
+
+	// Attempt 1 (10s..20s -> unknown), resolved pending in-place at 30s.
+	c1 := mustClaimNotif(t, b.s, n1, "rx-1")
+	u1 := mustRecordAttempt(t, b.s, n1.ID, c1.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptUnknown, UnknownReason: domain.NotificationUnknownTimeout,
+	})
+	p1 := mustResolveNotif(t, b.s, n1.ID, domain.NotificationResolvePending, u1.Notification.Version)
+	// Attempt 2 (40s..50s -> unknown), rebind + resolved pending at 60s -> n2 created at 60s.
+	c2 := mustClaimNotif(t, b.s, p1, "rx-2")
+	u2 := mustRecordAttempt(t, b.s, n1.ID, c2.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptUnknown, UnknownReason: domain.NotificationUnknownInterrupted,
+	})
+	mustPutBinding(t, b.s, req, sess2, &bind1.Version)
+	res2 := mustResolveNotif(t, b.s, n1.ID, domain.NotificationResolvePending, u2.Notification.Version)
+	// n2: attempt 3 (70s..80s -> queued), confirmed at 90s, decision answered at 100s.
+	n2 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req, ActiveOnly: true}).Notifications[0]
+	c3 := mustClaimNotif(t, b.s, n2, "rx-3")
+	q3 := mustRecordAttempt(t, b.s, n2.ID, c3.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued})
+	mustConfirmNotif(t, b.s, n2.ID, q3.Notification.Version)
+	mustAnswerDecision(t, b, req, d)
+
+	setDecisionTimes(t, b.s, d.ID, ts(0), ts(100))
+	setAttemptTimes(t, b.s, c1.Attempt.ID, ts(10), ts(20), ts(30))
+	setAttemptTimes(t, b.s, c2.Attempt.ID, ts(40), ts(50), ts(60))
+	setNotifLifecycleTimes(t, b.s, n1.ID, ts(0), ts(40), "", "", "", ts(60), ts(60))
+	setAttemptTimes(t, b.s, c3.Attempt.ID, ts(70), ts(80), "")
+	setNotifLifecycleTimes(t, b.s, res2.ReplacementNotificationID, ts(60), ts(70), ts(80), ts(90), "", "", "")
+
+	assertHistoricalBreakdownWindows(t, b.s, b.projectID, req, base)
+}
+
+func assertHistoricalBreakdownWindows(t *testing.T, s *Store, projectID, reqID string, base time.Time) {
+	t.Helper()
+	asOf := base.Add(200 * time.Second)
+	cases := []struct {
+		name      string
+		cutSec    int
+		confirmed int
+		pending   int
+		deliv     int
+		unknown   int
+		queued    int
+		sup       int
+		t2cMS     *int64
+		c2aMS     *int64
+	}{
+		{name: "before_first_attempt", cutSec: 5, pending: 1},
+		{name: "during_first_attempt", cutSec: 15, deliv: 1},
+		{name: "after_first_unknown_before_resolve", cutSec: 25, unknown: 1},
+		{name: "after_inplace_resolve_pending", cutSec: 35, pending: 1},
+		{name: "during_second_attempt", cutSec: 45, deliv: 1},
+		{name: "after_second_unknown_before_rebind_resolve", cutSec: 55, unknown: 1},
+		{name: "after_rebind_resolve_pending", cutSec: 65, pending: 1},
+		{name: "during_replacement_attempt", cutSec: 75, deliv: 1},
+		{name: "after_queued_before_confirm", cutSec: 85, queued: 1},
+		{name: "after_confirm_before_answer", cutSec: 95, confirmed: 1, t2cMS: int64Ptr(90000)},
+		{name: "after_answer", cutSec: 105, confirmed: 1, t2cMS: int64Ptr(90000), c2aMS: int64Ptr(10000)},
+	}
+	for _, tc := range cases {
+		to := base.Add(time.Duration(tc.cutSec) * time.Second)
+		period := MetricsPeriod{From: &base, To: &to, AsOf: asOf}
+		rep, err := s.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqID, Period: period})
+		if err != nil {
+			t.Fatalf("%s RequestMetrics: %v", tc.name, err)
+		}
+		pRep, err := s.ProjectMetrics(t.Context(), ProjectMetricsQuery{ProjectID: projectID, Period: period})
+		if err != nil {
+			t.Fatalf("%s ProjectMetrics: %v", tc.name, err)
+		}
+		if !reflect.DeepEqual(rep.DecisionDelivery, pRep.DecisionDelivery) {
+			t.Fatalf("%s project/request mismatch: req=%+v proj=%+v", tc.name, rep.DecisionDelivery, pRep.DecisionDelivery)
+		}
+		dd := rep.DecisionDelivery
+		if dd.TotalDecisions != 1 || dd.ConfirmedDecisions != tc.confirmed || dd.Pending != tc.pending ||
+			dd.Delivering != tc.deliv || dd.UnknownOutcome != tc.unknown || dd.QueuedUnconfirmed != tc.queued ||
+			dd.DismissedOrSuperseded != tc.sup || !equalInt64Ptr(dd.TimeToConfirmation.TotalMS, tc.t2cMS) ||
+			!equalInt64Ptr(dd.ConfirmationToAnswer.TotalMS, tc.c2aMS) {
+			t.Fatalf("%s unexpected historical decision_delivery: %+v", tc.name, dd)
+		}
+	}
+}
+
+func equalInt64Ptr(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func int64Ptr(v int64) *int64 {
+	return &v
 }
 
 func setDecisionTimes(t *testing.T, s *Store, decisionID, createdAt, answeredAt string) {
@@ -733,11 +1039,27 @@ func setDecisionTimes(t *testing.T, s *Store, decisionID, createdAt, answeredAt 
 
 func setNotifTimes(t *testing.T, s *Store, notifID, createdAt, lastAttemptAt, queuedAt, confirmedAt, dismissedAt string) {
 	t.Helper()
+	setNotifLifecycleTimes(t, s, notifID, createdAt, lastAttemptAt, queuedAt, confirmedAt, dismissedAt, "", "")
+}
+
+func setNotifLifecycleTimes(t *testing.T, s *Store, notifID, createdAt, lastAttemptAt, queuedAt, confirmedAt, dismissedAt, supersededAt, resolvedAt string) {
+	t.Helper()
 	if _, err := s.db.ExecContext(t.Context(),
 		`UPDATE request_notifications
- SET created_at=?, last_attempt_at=?, queued_at=?, confirmed_at=?, dismissed_at=?
+ SET created_at=?, last_attempt_at=?, queued_at=?, confirmed_at=?, dismissed_at=?, superseded_at=?, resolved_at=?
  WHERE id=?`,
-		createdAt, nullable(lastAttemptAt), nullable(queuedAt), nullable(confirmedAt), nullable(dismissedAt), notifID); err != nil {
+		createdAt, nullable(lastAttemptAt), nullable(queuedAt), nullable(confirmedAt), nullable(dismissedAt), nullable(supersededAt), nullable(resolvedAt), notifID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setAttemptTimes(t *testing.T, s *Store, attemptID, startedAt, finishedAt, resolvedAt string) {
+	t.Helper()
+	if _, err := s.db.ExecContext(t.Context(),
+		`UPDATE request_notification_attempts
+ SET started_at=?, finished_at=?, resolved_at=?
+ WHERE id=?`,
+		startedAt, nullable(finishedAt), nullable(resolvedAt), attemptID); err != nil {
 		t.Fatal(err)
 	}
 }

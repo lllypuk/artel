@@ -2156,17 +2156,22 @@ func effectiveDecisionNotifStateAt(n loadedDecisionNotification, w resolvedWindo
 	if n.DismissedAt != nil && w.beforeEnd(*n.DismissedAt) {
 		return domain.NotificationStateDismissed
 	}
-	if n.State == domain.NotificationStateUnknown {
-		if n.LastAttemptAt == nil || w.beforeEnd(*n.LastAttemptAt) {
-			return domain.NotificationStateUnknown
+	var latest *loadedNotificationAttempt
+	for i := range n.Attempts {
+		a := &n.Attempts[i]
+		if w.beforeEnd(a.StartedAt) {
+			latest = a
 		}
-		return domain.NotificationStatePending
 	}
-	if n.State == domain.NotificationStateDelivering {
-		if n.LastAttemptAt != nil && w.beforeEnd(*n.LastAttemptAt) {
+	if latest != nil {
+		if latest.FinishedAt == nil || !w.beforeEnd(*latest.FinishedAt) {
 			return domain.NotificationStateDelivering
 		}
-		return domain.NotificationStatePending
+		if latest.State == domain.NotificationAttemptUnknown {
+			if latest.ResolvedAt == nil || !w.beforeEnd(*latest.ResolvedAt) {
+				return domain.NotificationStateUnknown
+			}
+		}
 	}
 	if n.SupersededAt != nil && w.beforeEnd(*n.SupersededAt) {
 		return domain.NotificationStateSuperseded

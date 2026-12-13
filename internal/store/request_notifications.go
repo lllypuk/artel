@@ -89,8 +89,8 @@ func migrateRequestNotifications(ctx context.Context, tx *sql.Tx, version int) e
 	}
 	return requireSchemaQueries(ctx, tx, []string{
 		"SELECT id,request_id,project_id,client,session_id,delivery_mode,status,version,created_at,updated_at,revoked_at FROM request_notification_bindings LIMIT 0",
-		"SELECT seq,id,request_id,project_id,binding_id,binding_version,client,session_id,delivery_mode,kind,source_id,state,version,attempt_count,active_attempt_id,decision_id,block_source,participant,review_id,review_state,revision,event_id,last_failure_reason,unknown_reason,confirmed_by,resolution,superseded_reason,created_at,updated_at,last_attempt_at,queued_at,confirmed_at,superseded_at,dismissed_at,resolved_at FROM request_notifications LIMIT 0",
-		"SELECT id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at FROM request_notification_attempts LIMIT 0",
+		"SELECT seq,id,request_id,project_id,binding_id,binding_version,client,session_id,delivery_mode,kind,source_id,state,version,attempt_count,active_attempt_id,decision_id,block_source,participant,review_id,review_state,revision,event_id,last_failure_reason,unknown_reason,confirmed_by,resolution,superseded_reason,replacement_notification_id,created_at,updated_at,last_attempt_at,queued_at,confirmed_at,superseded_at,dismissed_at,resolved_at FROM request_notifications LIMIT 0",
+		"SELECT id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at FROM request_notification_attempts LIMIT 0",
 	}, "invalid request notifications schema")
 }
 
@@ -151,7 +151,7 @@ func loadBindingByIDTx(ctx context.Context, tx *sql.Tx, bindingID string) (domai
 const requestNotificationCols = `n.seq,n.id,n.request_id,n.project_id,n.binding_id,n.binding_version,
  n.client,n.session_id,n.delivery_mode,n.kind,n.source_id,n.state,n.version,n.attempt_count,n.active_attempt_id,
  n.decision_id,n.block_source,n.participant,n.review_id,n.review_state,n.revision,n.event_id,
- n.last_failure_reason,n.unknown_reason,n.confirmed_by,n.resolution,n.superseded_reason,
+ n.last_failure_reason,n.unknown_reason,n.confirmed_by,n.resolution,n.superseded_reason,n.replacement_notification_id,
  n.created_at,n.updated_at,n.last_attempt_at,n.queued_at,n.confirmed_at,n.superseded_at,n.dismissed_at,n.resolved_at`
 
 func scanRequestNotification(row rowScanner) (domain.RequestNotification, error) {
@@ -161,7 +161,7 @@ func scanRequestNotification(row rowScanner) (domain.RequestNotification, error)
 		&n.Seq, &n.ID, &n.RequestID, &n.ProjectID, &n.BindingID, &n.BindingVersion,
 		&n.Client, &n.SessionID, &n.DeliveryMode, &n.Kind, &n.SourceID, &n.State, &n.Version, &n.AttemptCount, &n.ActiveAttemptID,
 		&n.DecisionID, &n.BlockSource, &n.Participant, &n.ReviewID, &n.ReviewState, &n.Revision, &n.EventID,
-		&n.LastFailureReason, &n.UnknownReason, &n.ConfirmedBy, &n.Resolution, &n.SupersededReason,
+		&n.LastFailureReason, &n.UnknownReason, &n.ConfirmedBy, &n.Resolution, &n.SupersededReason, &n.ReplacementNotificationID,
 		&n.CreatedAt, &n.UpdatedAt, &lastAttemptAt, &queuedAt, &confirmedAt, &supersededAt, &dismissedAt, &resolvedAt,
 	)
 	if err != nil {
@@ -188,21 +188,23 @@ func loadNotificationByIDTx(ctx context.Context, tx *sql.Tx, notificationID stri
 
 func scanNotificationAttempt(row rowScanner) (domain.NotificationAttempt, error) {
 	var a domain.NotificationAttempt
-	var finishedAt sql.NullString
+	var finishedAt, resolvedAt sql.NullString
 	err := row.Scan(
 		&a.ID, &a.NotificationID, &a.BindingID, &a.SessionID, &a.AttemptNumber,
 		&a.ReceiverID, &a.State, &a.FailureReason, &a.UnknownReason, &a.StartedAt, &finishedAt,
+		&a.Resolution, &resolvedAt,
 	)
 	if err != nil {
 		return a, err
 	}
 	a.FinishedAt = nullStringPtr(finishedAt)
+	a.ResolvedAt = nullStringPtr(resolvedAt)
 	return a, nil
 }
 
 func loadAttemptByIDTx(ctx context.Context, tx *sql.Tx, notificationID, attemptID string) (domain.NotificationAttempt, error) {
 	a, err := scanNotificationAttempt(tx.QueryRowContext(ctx,
-		`SELECT id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at
+		`SELECT id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at
  FROM request_notification_attempts WHERE notification_id=? AND id=?`,
 		notificationID, attemptID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -213,7 +215,7 @@ func loadAttemptByIDTx(ctx context.Context, tx *sql.Tx, notificationID, attemptI
 
 func loadAttemptsForNotificationTx(ctx context.Context, tx *sql.Tx, notificationID string) ([]domain.NotificationAttempt, error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at
+		`SELECT id,notification_id,binding_id,session_id,attempt_number,receiver_id,state,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at
  FROM request_notification_attempts WHERE notification_id=? ORDER BY attempt_number`,
 		notificationID)
 	if err != nil {
@@ -484,19 +486,34 @@ func commitNotificationResult(ctx context.Context, tx *sql.Tx, m Mutation, statu
 	return res, nil
 }
 
-func insertNotificationIfAbsentTx(ctx context.Context, tx *sql.Tx, b domain.NotificationBinding, cand notificationCandidate, now string) error {
+func candidateFromNotification(n domain.RequestNotification) notificationCandidate {
+	return notificationCandidate{
+		Kind:        n.Kind,
+		SourceID:    n.SourceID,
+		DecisionID:  n.DecisionID,
+		BlockSource: n.BlockSource,
+		Participant: n.Participant,
+		ReviewID:    n.ReviewID,
+		ReviewState: n.ReviewState,
+		Revision:    n.Revision,
+		EventID:     n.EventID,
+	}
+}
+
+func insertNotificationIfAbsentReturningIDTx(ctx context.Context, tx *sql.Tx, b domain.NotificationBinding, cand notificationCandidate, now string) (string, bool, error) {
 	var exists bool
 	if err := tx.QueryRowContext(ctx,
 		`SELECT EXISTS(
  SELECT 1 FROM request_notifications
- WHERE request_id=? AND client=? AND session_id=? AND kind=? AND source_id=?
+ WHERE request_id=? AND kind=? AND source_id=?
    AND state IN ('pending','delivering','unknown','queued','confirmed','dismissed')
-)`, b.RequestID, b.Client, b.SessionID, cand.Kind, cand.SourceID).Scan(&exists); err != nil {
-		return err
+)`, b.RequestID, cand.Kind, cand.SourceID).Scan(&exists); err != nil {
+		return "", false, err
 	}
 	if exists {
-		return nil
+		return "", false, nil
 	}
+	id := uuid.NewV4().String()
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO request_notifications(
  id,request_id,project_id,binding_id,binding_version,client,session_id,delivery_mode,
@@ -504,10 +521,18 @@ func insertNotificationIfAbsentTx(ctx context.Context, tx *sql.Tx, b domain.Noti
  decision_id,block_source,participant,review_id,review_state,revision,event_id,
  created_at,updated_at
 ) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',1,0,?,?,?,?,?,?,?,?,?)`,
-		uuid.NewV4().String(), b.RequestID, b.ProjectID, b.ID, b.Version, b.Client, b.SessionID, b.DeliveryMode,
+		id, b.RequestID, b.ProjectID, b.ID, b.Version, b.Client, b.SessionID, b.DeliveryMode,
 		cand.Kind, cand.SourceID,
 		cand.DecisionID, cand.BlockSource, cand.Participant, cand.ReviewID, cand.ReviewState, cand.Revision, cand.EventID,
 		now, now)
+	if err != nil {
+		return "", false, err
+	}
+	return id, true, nil
+}
+
+func insertNotificationIfAbsentTx(ctx context.Context, tx *sql.Tx, b domain.NotificationBinding, cand notificationCandidate, now string) error {
+	_, _, err := insertNotificationIfAbsentReturningIDTx(ctx, tx, b, cand, now)
 	return err
 }
 
@@ -1288,9 +1313,12 @@ func applyAttemptOutcomeTx(ctx context.Context, tx *sql.Tx, n *domain.RequestNot
 	n.ActiveAttemptID = ""
 	n.Version++
 	n.UpdatedAt = now
+	var handoffToActive bool
 	switch in.Outcome {
 	case domain.NotificationAttemptRetryableFailure:
-		if err := transitionNotificationRetryableFailureTx(ctx, tx, n, in.FailureReason, now); err != nil {
+		var err error
+		handoffToActive, err = transitionNotificationRetryableFailureTx(ctx, tx, n, in.FailureReason, now)
+		if err != nil {
 			return err
 		}
 	case domain.NotificationAttemptUnknown:
@@ -1308,43 +1336,73 @@ func applyAttemptOutcomeTx(ctx context.Context, tx *sql.Tx, n *domain.RequestNot
 		n.LastFailureReason = ""
 		n.UnknownReason = ""
 	}
-	_, err := tx.ExecContext(ctx,
+	// Update n before creating any replacement so the old row exits request_notifications_dedupe_live first.
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE request_notifications
  SET state=?, version=?, active_attempt_id='', last_failure_reason=?, unknown_reason=?, confirmed_by=?,
      updated_at=?, queued_at=?, confirmed_at=?, superseded_at=?, superseded_reason=?
  WHERE id=?`,
 		n.State, n.Version, n.LastFailureReason, n.UnknownReason, n.ConfirmedBy,
-		n.UpdatedAt, n.QueuedAt, n.ConfirmedAt, n.SupersededAt, n.SupersededReason, n.ID)
+		n.UpdatedAt, n.QueuedAt, n.ConfirmedAt, n.SupersededAt, n.SupersededReason, n.ID); err != nil {
+		return err
+	}
+	if !handoffToActive {
+		return nil
+	}
+	return handoffSupersededNotificationToActiveTx(ctx, tx, n, now)
+}
+
+func handoffSupersededNotificationToActiveTx(ctx context.Context, tx *sql.Tx, n *domain.RequestNotification, now string) error {
+	activeB, hasActive, err := loadActiveBindingTx(ctx, tx, n.RequestID)
+	if err != nil || !hasActive {
+		return err
+	}
+	repID, inserted, err := insertNotificationIfAbsentReturningIDTx(ctx, tx, activeB, candidateFromNotification(*n), now)
+	if err != nil || !inserted || repID == "" {
+		return err
+	}
+	n.ReplacementNotificationID = repID
+	_, err = tx.ExecContext(ctx, "UPDATE request_notifications SET replacement_notification_id=? WHERE id=?", repID, n.ID)
 	return err
 }
 
-func transitionNotificationRetryableFailureTx(ctx context.Context, tx *sql.Tx, n *domain.RequestNotification, failureReason, now string) error {
+func transitionNotificationRetryableFailureTx(ctx context.Context, tx *sql.Tx, n *domain.RequestNotification, failureReason, now string) (bool, error) {
 	n.LastFailureReason = failureReason
 	b, found, err := loadBindingByIDTx(ctx, tx, n.BindingID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	bindingActive := found && b.Status == domain.NotificationBindingActive && b.SessionID == n.SessionID
 	sourceActive, err := notificationSourceActiveTx(ctx, tx, *n)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if n.SupersededAt != nil || !bindingActive || !sourceActive {
+	if n.SupersededAt != nil || !sourceActive {
 		n.State = domain.NotificationStateSuperseded
 		if n.SupersededAt == nil {
 			n.SupersededAt = &now
 		}
 		if n.SupersededReason == "" {
-			if !bindingActive {
-				n.SupersededReason = domain.NotificationSupersededBindingRevoked
-			} else {
-				n.SupersededReason = domain.NotificationSupersededSourceInactive
-			}
+			n.SupersededReason = domain.NotificationSupersededSourceInactive
 		}
-		return nil
+		return false, nil
 	}
-	n.State = domain.NotificationStatePending
-	return nil
+	if bindingActive {
+		n.State = domain.NotificationStatePending
+		return false, nil
+	}
+	activeB, hasActive, err := loadActiveBindingTx(ctx, tx, n.RequestID)
+	if err != nil {
+		return false, err
+	}
+	n.State = domain.NotificationStateSuperseded
+	n.SupersededAt = &now
+	if hasActive && activeB.SessionID != n.SessionID {
+		n.SupersededReason = domain.NotificationSupersededBindingChanged
+	} else {
+		n.SupersededReason = domain.NotificationSupersededBindingRevoked
+	}
+	return hasActive, nil
 }
 
 // ConfirmNotification explicitly confirms a queued notification and records
@@ -1468,15 +1526,21 @@ func resolveDeliveringNotificationTx(ctx context.Context, tx *sql.Tx, n *domain.
 	return err
 }
 
+func markUnknownAttemptsResolvedTx(ctx context.Context, tx *sql.Tx, notificationID, action, now string) error {
+	_, err := tx.ExecContext(ctx,
+		`UPDATE request_notification_attempts
+ SET resolution=?, resolved_at=?
+ WHERE notification_id=? AND state='unknown' AND resolved_at IS NULL`,
+		action, now, notificationID)
+	return err
+}
+
 func resolveUnknownNotificationTx(ctx context.Context, tx *sql.Tx, n *domain.RequestNotification, action, now string) error {
 	switch action {
 	case domain.NotificationResolveUnknown:
 		return domain.Conflict("notification is already in unknown state")
 	case domain.NotificationResolvePending:
-		if err := ensureRequeueAllowedTx(ctx, tx, *n); err != nil {
-			return err
-		}
-		n.State = domain.NotificationStatePending
+		return resolveUnknownPendingTx(ctx, tx, n, now)
 	case domain.NotificationResolveQueued:
 		n.State = domain.NotificationStateQueued
 		if n.QueuedAt == nil {
@@ -1499,33 +1563,102 @@ func resolveUnknownNotificationTx(ctx context.Context, tx *sql.Tx, n *domain.Req
 	n.ResolvedAt = &now
 	n.Version++
 	n.UpdatedAt = now
-	_, err := tx.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE request_notifications
  SET state=?, unknown_reason='', resolution=?, resolved_at=?, queued_at=?, confirmed_at=?, confirmed_by=?, dismissed_at=?, version=?, updated_at=?
  WHERE id=? AND state='unknown'`,
-		n.State, n.Resolution, now, n.QueuedAt, n.ConfirmedAt, n.ConfirmedBy, n.DismissedAt, n.Version, now, n.ID)
-	return err
+		n.State, n.Resolution, now, n.QueuedAt, n.ConfirmedAt, n.ConfirmedBy, n.DismissedAt, n.Version, now, n.ID); err != nil {
+		return err
+	}
+	return markUnknownAttemptsResolvedTx(ctx, tx, n.ID, action, now)
 }
 
-func ensureRequeueAllowedTx(ctx context.Context, tx *sql.Tx, n domain.RequestNotification) error {
+func resolveUnknownPendingTx(ctx context.Context, tx *sql.Tx, n *domain.RequestNotification, now string) error {
 	if n.SupersededAt != nil {
 		return domain.Conflict("cannot requeue obsolete notification")
 	}
-	b, found, err := loadBindingByIDTx(ctx, tx, n.BindingID)
-	if err != nil {
-		return err
-	}
-	if !found || b.Status != domain.NotificationBindingActive {
-		return domain.Conflict("notification binding is not active")
-	}
-	active, err := notificationSourceActiveTx(ctx, tx, n)
+	active, err := notificationSourceActiveTx(ctx, tx, *n)
 	if err != nil {
 		return err
 	}
 	if !active {
 		return domain.Conflict("notification source is no longer active")
 	}
-	return nil
+	origB, found, err := loadBindingByIDTx(ctx, tx, n.BindingID)
+	if err != nil {
+		return err
+	}
+	if found && origB.Status == domain.NotificationBindingActive && origB.SessionID == n.SessionID {
+		n.State = domain.NotificationStatePending
+		n.UnknownReason = ""
+		n.Resolution = domain.NotificationResolvePending
+		n.ResolvedAt = &now
+		n.Version++
+		n.UpdatedAt = now
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE request_notifications
+ SET state=?, unknown_reason='', resolution=?, resolved_at=?, version=?, updated_at=?
+ WHERE id=? AND state='unknown'`,
+			n.State, n.Resolution, now, n.Version, now, n.ID); err != nil {
+			return err
+		}
+		return markUnknownAttemptsResolvedTx(ctx, tx, n.ID, domain.NotificationResolvePending, now)
+	}
+	return resolveUnknownOnRevokedBindingTx(ctx, tx, n, now)
+}
+
+func resolveUnknownOnRevokedBindingTx(ctx context.Context, tx *sql.Tx, n *domain.RequestNotification, now string) error {
+	activeB, hasActive, err := loadActiveBindingTx(ctx, tx, n.RequestID)
+	if err != nil {
+		return err
+	}
+	if !hasActive {
+		return domain.Conflict("no active notification binding for request")
+	}
+	var dupExists bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(
+ SELECT 1 FROM request_notifications
+ WHERE request_id=? AND kind=? AND source_id=? AND id!=?
+   AND state IN ('pending','delivering','unknown','queued','confirmed','dismissed')
+)`, n.RequestID, n.Kind, n.SourceID, n.ID).Scan(&dupExists); err != nil {
+		return err
+	}
+	if dupExists {
+		return domain.Conflict("another notification already exists for this source")
+	}
+	reason := domain.NotificationSupersededBindingRevoked
+	if activeB.SessionID != n.SessionID {
+		reason = domain.NotificationSupersededBindingChanged
+	}
+	n.State = domain.NotificationStateSuperseded
+	n.UnknownReason = ""
+	n.Resolution = domain.NotificationResolvePending
+	n.ResolvedAt = &now
+	n.SupersededAt = &now
+	n.SupersededReason = reason
+	n.Version++
+	n.UpdatedAt = now
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE request_notifications
+ SET state=?, unknown_reason='', resolution=?, resolved_at=?, superseded_at=?, superseded_reason=?, version=?, updated_at=?
+ WHERE id=? AND state='unknown'`,
+		n.State, n.Resolution, now, now, n.SupersededReason, n.Version, now, n.ID); err != nil {
+		return err
+	}
+	if err := markUnknownAttemptsResolvedTx(ctx, tx, n.ID, domain.NotificationResolvePending, now); err != nil {
+		return err
+	}
+	repID, inserted, err := insertNotificationIfAbsentReturningIDTx(ctx, tx, activeB, candidateFromNotification(*n), now)
+	if err != nil {
+		return err
+	}
+	if !inserted || repID == "" {
+		return domain.Conflict("another notification already exists for this source")
+	}
+	n.ReplacementNotificationID = repID
+	_, err = tx.ExecContext(ctx, "UPDATE request_notifications SET replacement_notification_id=? WHERE id=?", repID, n.ID)
+	return err
 }
 
 // RecoverNotifications reconciles any delivering notification attempts left

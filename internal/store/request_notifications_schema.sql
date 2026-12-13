@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS request_notifications (
  confirmed_by TEXT NOT NULL DEFAULT '',
  resolution TEXT NOT NULL DEFAULT '',
  superseded_reason TEXT NOT NULL DEFAULT '',
+ replacement_notification_id TEXT NOT NULL DEFAULT '',
  created_at TEXT NOT NULL,
  updated_at TEXT NOT NULL,
  last_attempt_at TEXT,
@@ -55,7 +56,7 @@ CREATE TABLE IF NOT EXISTS request_notifications (
  resolved_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS request_notifications_dedupe_live
- ON request_notifications(request_id, client, session_id, kind, source_id)
+ ON request_notifications(request_id, kind, source_id)
  WHERE state IN ('pending','delivering','unknown','queued','confirmed','dismissed');
 CREATE INDEX IF NOT EXISTS request_notifications_request_seq ON request_notifications(request_id, seq);
 CREATE INDEX IF NOT EXISTS request_notifications_project_seq ON request_notifications(project_id, seq);
@@ -74,6 +75,8 @@ CREATE TABLE IF NOT EXISTS request_notification_attempts (
  unknown_reason TEXT NOT NULL DEFAULT '',
  started_at TEXT NOT NULL,
  finished_at TEXT,
+ resolution TEXT NOT NULL DEFAULT '',
+ resolved_at TEXT,
  UNIQUE(notification_id, attempt_number)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS request_notification_attempts_one_delivering

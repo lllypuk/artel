@@ -480,10 +480,12 @@ paths:
         late binding (including already-closed requests): atomically materializes open owner
         decisions, active un-cleared ACP/review blocks (including below-limit degraded review
         rounds until superseded by a subsequent round), or request_completed for closed requests
-        without duplicating previously materialized or delivered items. Changing target requires
+        without duplicating any source that is already live, queued, confirmed, or dismissed on the
+        request across session changes or DELETE+PUT rebinding. Changing target requires
         expected_version, revokes the previous binding, supersedes only unstarted pending items,
-        and never redirects in-flight delivering, unknown, queued, confirmed, or dismissed items.
-        Delivery mode is strictly notify_only; auto_resume is unsupported and rejected.
+        and never redirects or duplicates in-flight delivering, unknown, queued, confirmed, or
+        dismissed items. Delivery mode is strictly notify_only; auto_resume is unsupported and
+        rejected.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -599,8 +601,11 @@ paths:
         Owner-only recording of the outcome for the active delivering attempt. Rejects stale or
         already-reconciled attempts with HTTP 409. Allows finishing the same in-flight attempt
         even if the underlying item became obsolete (superseded_at set): retryable_failure returns
-        to pending only when still relevant and actively bound (otherwise moves directly to
-        superseded without retry), unknown enters unknown (preserving superseded_at), queued
+        to pending only when still relevant and on the active binding, supersedes the old record
+        without retry when obsolete or unbound, and when the source is still active after binding
+        replacement/rebind supersedes the old record while atomically materializing one pending
+        replacement on the current active binding if one exists (linked via
+        replacement_notification_id); unknown enters unknown (preserving superseded_at), queued
         records queued_at without setting confirmed_at (client queueing does not confirm display
         or turn execution), and confirmed records confirmed_at.
       security: [{owner: []}]
@@ -649,9 +654,13 @@ paths:
         Owner-only explicit recovery for stuck delivering or unknown notifications. A live
         delivering notification may transition only to unknown (action="unknown"), fencing the
         open attempt as abandoned_attempt so late completions fail with HTTP 409. An unknown
-        notification may be resolved to pending (strictly rejected if superseded_at is set,
-        binding is revoked, or live source is inactive), queued, confirmed, or dismissed without
-        automatic blind retries.
+        notification may be resolved to pending (strictly rejected if superseded_at is set or
+        the live source is inactive; on a revoked/replaced binding it requires a current active
+        binding and no duplicate live source—returning HTTP 409 without reviving the revoked
+        binding—supersedes the old notification preserving its target/attempt history, and
+        atomically creates one pending replacement on the active binding linked via
+        replacement_notification_id), queued, confirmed, or dismissed without automatic blind
+        retries.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -1736,6 +1745,7 @@ components:
         confirmed_by: {type: string, enum: [attempt, explicit_confirm, owner_resolve]}
         resolution: {type: string, enum: [pending, queued, confirmed, dismissed]}
         superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, request_closed, binding_revoked, binding_changed, source_inactive]}
+        replacement_notification_id: {$ref: '#/components/schemas/UUID'}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
         last_attempt_at: {$ref: '#/components/schemas/NullableDateTime'}
@@ -1747,7 +1757,7 @@ components:
     NotificationAttempt:
       type: object
       additionalProperties: false
-      required: [id, notification_id, binding_id, session_id, attempt_number, state, started_at, finished_at]
+      required: [id, notification_id, binding_id, session_id, attempt_number, state, started_at, finished_at, resolved_at]
       properties:
         id: {$ref: '#/components/schemas/UUID'}
         notification_id: {$ref: '#/components/schemas/UUID'}
@@ -1760,6 +1770,8 @@ components:
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_exit, receiver_disconnected, daemon_restart, abandoned_attempt]}
         started_at: {type: string, format: date-time}
         finished_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolution: {type: string, enum: [pending, queued, confirmed, dismissed]}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
     RequestNotificationPage:
       type: object
       additionalProperties: false
@@ -2723,7 +2735,10 @@ components:
         from waits.owner_decision_wait_ms. Only explicit confirmation (confirmed_at) produces
         known durations; queued status or answering directly does not count as confirmation.
         Late confirmations (confirmed_at > answered_at) never yield negative durations and are
-        classified as answered_before_confirmation (total_ms null when unconfirmed).
+        classified as answered_before_confirmation (total_ms null when unconfirmed). Window-end
+        unconfirmed breakdown is historically reconstructed from attempt start, finish, and
+        resolution timestamps so subsequent resolves or confirmations after window end do not
+        mutate earlier period reports.
       required: [total_decisions, confirmed_decisions, unconfirmed_decisions, queued_unconfirmed, pending, delivering, unknown_outcome, answered_before_confirmation, unbound, dismissed_or_superseded, time_to_confirmation, confirmation_to_answer]
       properties:
         total_decisions: {type: integer, minimum: 0}

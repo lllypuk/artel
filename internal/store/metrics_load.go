@@ -65,11 +65,22 @@ type loadedDecision struct {
 	Answered   bool
 }
 
+type loadedNotificationAttempt struct {
+	NotificationID string
+	AttemptNumber  int
+	State          string
+	StartedAt      time.Time
+	FinishedAt     *time.Time
+	Resolution     string
+	ResolvedAt     *time.Time
+}
+
 type loadedDecisionNotification struct {
 	ID            string
 	RequestID     string
 	DecisionID    string
 	State         string
+	Resolution    string
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
 	LastAttemptAt *time.Time
@@ -77,6 +88,8 @@ type loadedDecisionNotification struct {
 	ConfirmedAt   *time.Time
 	SupersededAt  *time.Time
 	DismissedAt   *time.Time
+	ResolvedAt    *time.Time
+	Attempts      []loadedNotificationAttempt
 }
 
 type loadedAssignment struct {
@@ -731,7 +744,11 @@ func loadDecisionNotificationsForScope(ctx context.Context, tx *sql.Tx, projectI
 	if err != nil || !exists {
 		return out, err
 	}
-	const base = `SELECT id,request_id,decision_id,state,created_at,updated_at,last_attempt_at,queued_at,confirmed_at,superseded_at,dismissed_at
+	attemptsByNotif, err := loadDecisionNotificationAttemptsForScope(ctx, tx, projectID, requestID)
+	if err != nil {
+		return nil, err
+	}
+	const base = `SELECT id,request_id,decision_id,state,resolution,created_at,updated_at,last_attempt_at,queued_at,confirmed_at,superseded_at,dismissed_at,resolved_at
  FROM request_notifications WHERE kind='decision_requested' AND decision_id!=''`
 	var rows *sql.Rows
 	switch {
@@ -751,18 +768,74 @@ func loadDecisionNotificationsForScope(ctx context.Context, tx *sql.Tx, projectI
 		if err != nil {
 			return nil, err
 		}
+		n.Attempts = attemptsByNotif[n.ID]
 		out[n.DecisionID] = append(out[n.DecisionID], n)
 	}
 	return out, rows.Err()
 }
 
+func loadDecisionNotificationAttemptsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedNotificationAttempt, error) {
+	out := make(map[string][]loadedNotificationAttempt)
+	exists, err := hasTable(ctx, tx, "request_notification_attempts")
+	if err != nil || !exists {
+		return out, err
+	}
+	const base = `SELECT a.notification_id,a.attempt_number,a.state,a.started_at,a.finished_at,a.resolution,a.resolved_at
+ FROM request_notification_attempts a
+ JOIN request_notifications n ON n.id=a.notification_id
+ WHERE n.kind='decision_requested' AND n.decision_id!=''`
+	var rows *sql.Rows
+	switch {
+	case requestID != "":
+		rows, err = tx.QueryContext(ctx, base+" AND n.request_id=? ORDER BY a.notification_id, a.attempt_number", requestID)
+	case projectID != "":
+		rows, err = tx.QueryContext(ctx, base+" AND n.project_id=? ORDER BY a.notification_id, a.attempt_number", projectID)
+	default:
+		rows, err = tx.QueryContext(ctx, base+" ORDER BY a.notification_id, a.attempt_number")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		a, err := scanLoadedNotificationAttempt(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[a.NotificationID] = append(out[a.NotificationID], a)
+	}
+	return out, rows.Err()
+}
+
+func scanLoadedNotificationAttempt(row rowScanner) (loadedNotificationAttempt, error) {
+	var a loadedNotificationAttempt
+	var startedRaw string
+	var finished, resolved sql.NullString
+	if err := row.Scan(
+		&a.NotificationID, &a.AttemptNumber, &a.State, &startedRaw, &finished, &a.Resolution, &resolved,
+	); err != nil {
+		return a, err
+	}
+	var err error
+	if a.StartedAt, err = parseRequiredRFC3339(startedRaw); err != nil {
+		return a, err
+	}
+	if a.FinishedAt, err = parseNullRFC3339(finished); err != nil {
+		return a, err
+	}
+	if a.ResolvedAt, err = parseNullRFC3339(resolved); err != nil {
+		return a, err
+	}
+	return a, nil
+}
+
 func scanLoadedDecisionNotification(row rowScanner) (loadedDecisionNotification, error) {
 	var n loadedDecisionNotification
 	var createdRaw, updatedRaw string
-	var lastAttempt, queued, confirmed, superseded, dismissed sql.NullString
+	var lastAttempt, queued, confirmed, superseded, dismissed, resolved sql.NullString
 	if err := row.Scan(
-		&n.ID, &n.RequestID, &n.DecisionID, &n.State, &createdRaw, &updatedRaw,
-		&lastAttempt, &queued, &confirmed, &superseded, &dismissed,
+		&n.ID, &n.RequestID, &n.DecisionID, &n.State, &n.Resolution, &createdRaw, &updatedRaw,
+		&lastAttempt, &queued, &confirmed, &superseded, &dismissed, &resolved,
 	); err != nil {
 		return n, err
 	}
@@ -786,6 +859,9 @@ func scanLoadedDecisionNotification(row rowScanner) (loadedDecisionNotification,
 		return n, err
 	}
 	if n.DismissedAt, err = parseNullRFC3339(dismissed); err != nil {
+		return n, err
+	}
+	if n.ResolvedAt, err = parseNullRFC3339(resolved); err != nil {
 		return n, err
 	}
 	return n, nil

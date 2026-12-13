@@ -155,7 +155,8 @@ func TestRequestNotificationsHTTPEndToEndAndContract(t *testing.T) {
 		"expected_version": queued.Notification.Version,
 	}, 200))
 	detail := workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+n.ID, "", nil, 200))
-	if detail.Notification.State != domain.NotificationStateConfirmed || len(detail.Attempts) != 3 {
+	if detail.Notification.State != domain.NotificationStateConfirmed || len(detail.Attempts) != 3 ||
+		detail.Attempts[1].Resolution != domain.NotificationResolvePending || detail.Attempts[1].ResolvedAt == nil {
 		t.Fatalf("unexpected notification detail: %+v", detail)
 	}
 
@@ -182,15 +183,21 @@ func TestRequestNotificationsHTTPEndToEndAndContract(t *testing.T) {
 		t.Fatalf("unexpected stats decision_delivery: proj=%+v req=%+v", projStats.DecisionDelivery, reqStats.DecisionDelivery)
 	}
 
-	// DELETE binding with empty body + expected_version, then late-bind closed request -> request_completed materialized.
 	_ = confirmed
-	delBody := callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/requests/"+req.ID+"/notification-binding?expected_version=1", "", uuid.NewV4().String(), 200)
+	assertClosedLateBindAndObserverIsolation(t, f, req.ID, rev, obsBefore.Observers)
+	assertHTTPCrossRebindResolvePending(t, f)
+}
+
+func assertClosedLateBindAndObserverIsolation(t *testing.T, f workAPI, reqID, rev string, obsBefore []any) {
+	t.Helper()
+	// DELETE binding with empty body + expected_version, then late-bind closed request -> request_completed materialized.
+	delBody := callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/requests/"+reqID+"/notification-binding?expected_version=1", "", uuid.NewV4().String(), 200)
 	revoked := workDecode[domain.NotificationBinding](t, delBody)
 	if revoked.Status != domain.NotificationBindingRevoked || revoked.Version != 2 {
 		t.Fatalf("unexpected revoked binding: %+v", revoked)
 	}
 	lateSess := uuid.NewV4().String()
-	lateBind := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+	lateBind := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+reqID+"/notification-binding", uuid.NewV4().String(), map[string]any{
 		"client": "codex", "session_id": lateSess,
 	}, 200))
 	latePage := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+lateBind.ID, "", nil, 200))
@@ -200,8 +207,60 @@ func TestRequestNotificationsHTTPEndToEndAndContract(t *testing.T) {
 	obsAfter := workDecode[struct {
 		Observers []any `json:"observers"`
 	}](t, f.call(f.owner, "GET", "/v1/observers", "", nil, 200))
-	if !reflect.DeepEqual(obsBefore.Observers, obsAfter.Observers) {
-		t.Fatalf("manual Pi observers mutated by ACP notification operations:\nbefore=%+v\nafter=%+v", obsBefore.Observers, obsAfter.Observers)
+	if !reflect.DeepEqual(obsBefore, obsAfter.Observers) {
+		t.Fatalf("manual Pi observers mutated by ACP notification operations:\nbefore=%+v\nafter=%+v", obsBefore, obsAfter.Observers)
+	}
+}
+
+func assertHTTPCrossRebindResolvePending(t *testing.T, f workAPI) {
+	t.Helper()
+	p2, _, _ := gitEventProject(t, f.store)
+	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": p2, "goal": "Cross-rebind recovery HTTP",
+	}, 200))
+	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, 200))
+	f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200)
+
+	sessA := uuid.NewV4().String()
+	bA := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+		"client": "codex", "session_id": sessA,
+	}, 200))
+	dec := workDecode[domain.RequestDecision](t, f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/decisions", uuid.NewV4().String(), map[string]any{
+		"question": "Q", "scope": "S", "options": []string{"A", "B"}, "recommendation": "A",
+	}, 200))
+	pageA := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+bA.ID, "", nil, 200))
+	nA := pageA.Notifications[0]
+	cA := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+nA.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": nA.Version, "binding_id": bA.ID, "session_id": sessA,
+	}, 200))
+	unkA := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+nA.ID+"/attempts/"+cA.Attempt.ID, uuid.NewV4().String(), map[string]any{
+		"outcome": "unknown", "unknown_reason": "timeout",
+	}, 200))
+
+	// Revoke + rebind same sessA: old unknown blocks auto-duplicate; resolve(pending) creates replacement_notification_id.
+	callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/requests/"+req.ID+"/notification-binding?expected_version=1", "", uuid.NewV4().String(), 200)
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+nA.ID+"/resolve", uuid.NewV4().String(), map[string]any{
+		"action": "pending", "expected_version": unkA.Notification.Version,
+	}, 409)
+	bNewA := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+		"client": "codex", "session_id": sessA,
+	}, 200))
+	if emptyPage := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+bNewA.ID+"&active_only=true", "", nil, 200)); len(emptyPage.Notifications) != 0 {
+		t.Fatalf("unknown decision duplicated on PUT same session: %+v", emptyPage.Notifications)
+	}
+	res := workDecode[domain.RequestNotification](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+nA.ID+"/resolve", uuid.NewV4().String(), map[string]any{
+		"action": "pending", "expected_version": unkA.Notification.Version,
+	}, 200))
+	if res.ReplacementNotificationID == "" || res.State != domain.NotificationStateSuperseded || res.BindingID != bA.ID {
+		t.Fatalf("unexpected resolve replacement payload: %+v", res)
+	}
+	repDet := workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+res.ReplacementNotificationID, "", nil, 200))
+	if repDet.Notification.BindingID != bNewA.ID || repDet.Notification.SessionID != sessA || repDet.Notification.DecisionID != dec.ID || repDet.Notification.State != domain.NotificationStatePending {
+		t.Fatalf("unexpected replacement notification detail: %+v", repDet)
+	}
+	oldDet := workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+nA.ID, "", nil, 200))
+	if len(oldDet.Attempts) != 1 || oldDet.Attempts[0].Resolution != domain.NotificationResolvePending || oldDet.Attempts[0].ResolvedAt == nil {
+		t.Fatalf("expected attempt resolution on old unknown notification: %+v", oldDet)
 	}
 }
 

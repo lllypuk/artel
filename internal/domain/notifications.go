@@ -74,41 +74,42 @@ type NotificationBinding struct {
 // RequestNotification tracks durable, deduplicated delivery state for one
 // autonomous request lifecycle event toward an explicitly bound session.
 type RequestNotification struct {
-	Seq               int64   `json:"seq"`
-	ID                string  `json:"id"`
-	RequestID         string  `json:"request_id"`
-	ProjectID         string  `json:"project_id"`
-	BindingID         string  `json:"binding_id"`
-	BindingVersion    int64   `json:"binding_version"`
-	Client            string  `json:"client"`
-	SessionID         string  `json:"session_id"`
-	DeliveryMode      string  `json:"delivery_mode"`
-	Kind              string  `json:"kind"`
-	SourceID          string  `json:"source_id"`
-	State             string  `json:"state"`
-	Version           int64   `json:"version"`
-	AttemptCount      int     `json:"attempt_count"`
-	ActiveAttemptID   string  `json:"active_attempt_id,omitempty"`
-	DecisionID        string  `json:"decision_id,omitempty"`
-	BlockSource       string  `json:"block_source,omitempty"`
-	Participant       string  `json:"participant,omitempty"`
-	ReviewID          string  `json:"review_id,omitempty"`
-	ReviewState       string  `json:"review_state,omitempty"`
-	Revision          string  `json:"revision,omitempty"`
-	EventID           string  `json:"event_id,omitempty"`
-	LastFailureReason string  `json:"last_failure_reason,omitempty"`
-	UnknownReason     string  `json:"unknown_reason,omitempty"`
-	ConfirmedBy       string  `json:"confirmed_by,omitempty"`
-	Resolution        string  `json:"resolution,omitempty"`
-	SupersededReason  string  `json:"superseded_reason,omitempty"`
-	CreatedAt         string  `json:"created_at"`
-	UpdatedAt         string  `json:"updated_at"`
-	LastAttemptAt     *string `json:"last_attempt_at"`
-	QueuedAt          *string `json:"queued_at"`
-	ConfirmedAt       *string `json:"confirmed_at"`
-	SupersededAt      *string `json:"superseded_at"`
-	DismissedAt       *string `json:"dismissed_at"`
-	ResolvedAt        *string `json:"resolved_at"`
+	Seq                       int64   `json:"seq"`
+	ID                        string  `json:"id"`
+	RequestID                 string  `json:"request_id"`
+	ProjectID                 string  `json:"project_id"`
+	BindingID                 string  `json:"binding_id"`
+	BindingVersion            int64   `json:"binding_version"`
+	Client                    string  `json:"client"`
+	SessionID                 string  `json:"session_id"`
+	DeliveryMode              string  `json:"delivery_mode"`
+	Kind                      string  `json:"kind"`
+	SourceID                  string  `json:"source_id"`
+	State                     string  `json:"state"`
+	Version                   int64   `json:"version"`
+	AttemptCount              int     `json:"attempt_count"`
+	ActiveAttemptID           string  `json:"active_attempt_id,omitempty"`
+	DecisionID                string  `json:"decision_id,omitempty"`
+	BlockSource               string  `json:"block_source,omitempty"`
+	Participant               string  `json:"participant,omitempty"`
+	ReviewID                  string  `json:"review_id,omitempty"`
+	ReviewState               string  `json:"review_state,omitempty"`
+	Revision                  string  `json:"revision,omitempty"`
+	EventID                   string  `json:"event_id,omitempty"`
+	LastFailureReason         string  `json:"last_failure_reason,omitempty"`
+	UnknownReason             string  `json:"unknown_reason,omitempty"`
+	ConfirmedBy               string  `json:"confirmed_by,omitempty"`
+	Resolution                string  `json:"resolution,omitempty"`
+	SupersededReason          string  `json:"superseded_reason,omitempty"`
+	ReplacementNotificationID string  `json:"replacement_notification_id,omitempty"`
+	CreatedAt                 string  `json:"created_at"`
+	UpdatedAt                 string  `json:"updated_at"`
+	LastAttemptAt             *string `json:"last_attempt_at"`
+	QueuedAt                  *string `json:"queued_at"`
+	ConfirmedAt               *string `json:"confirmed_at"`
+	SupersededAt              *string `json:"superseded_at"`
+	DismissedAt               *string `json:"dismissed_at"`
+	ResolvedAt                *string `json:"resolved_at"`
 }
 
 // NotificationAttempt records one discrete delivery attempt against a binding.
@@ -124,6 +125,8 @@ type NotificationAttempt struct {
 	UnknownReason  string  `json:"unknown_reason,omitempty"`
 	StartedAt      string  `json:"started_at"`
 	FinishedAt     *string `json:"finished_at"`
+	Resolution     string  `json:"resolution,omitempty"`
+	ResolvedAt     *string `json:"resolved_at"`
 }
 
 // RequestNotificationDetail returns one notification alongside its attempt history.
