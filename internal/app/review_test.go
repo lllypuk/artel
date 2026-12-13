@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/revmuxrun"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -737,15 +739,141 @@ func TestReviewDegradedRetryAndPostPassReopenCycle(t *testing.T) {
 	}, 200)
 }
 
+func assertConflictMutation(t *testing.T, err error, substr string) {
+	t.Helper()
+	var dErr *domain.Error
+	if !errors.As(err, &dErr) || dErr.Code != "conflict" || !strings.Contains(dErr.Message, substr) {
+		t.Fatalf("expected conflict error containing %q, got %v", substr, err)
+	}
+}
+
+func assertUnservicedRejectsReviewAndClose(t *testing.T, env *reviewAppEnv, reqID, tip string, cv []string) {
+	t.Helper()
+	before, err := env.f.s.ListRequestReviews(t.Context(), reqID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = env.workspaces.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "request-review",
+	}, uuid.NewV4().String(), store.RequestInput{
+		Revision: tip, Verification: "v", CardVersions: cv,
+	})
+	assertConflictMutation(t, err, "not configured")
+	after, err := env.f.s.ListRequestReviews(t.Context(), reqID)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("expected no pending review inserted, before=%d after=%d err=%v", len(before), len(after), err)
+	}
+	env.httpCall(env.coordCred(reqID), "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": tip, "verification": "v", "card_versions": cv,
+	}, 409)
+}
+
+func runDefensiveNilReviewWorker(t *testing.T, env *reviewAppEnv, reqID string) domain.RequestReview {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Dir(env.f.path)
+	lock, err := acp.AcquireCleanupLock(t.Context(), dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	workers := app.ACPWorkers{
+		Config: acp.Config{
+			Artelctl:           env.cli,
+			TurnTimeoutSeconds: 15,
+			Projects: map[string]acp.Project{
+				env.project.ID: {
+					Coordinator: acp.Profile{Command: []string{python, env.acpBin}, Home: env.coordHome, Model: "m"},
+					Developer:   acp.Profile{Command: []string{python, env.acpBin}, Home: env.devHome, Model: "m"},
+					Review:      nil,
+				},
+			},
+		},
+		Database: env.f.s, Paths: local.Paths{DataDir: dataDir, TokenFile: env.tokenFile},
+		OwnerToken: env.ownerToken, Endpoint: env.endpoint, CleanupLock: lock, Workspaces: env.workspaces,
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- workers.Run(ctx) }()
+	var out domain.RequestReview
+	acpEventually(t, func() bool {
+		hist, err := env.f.s.ListRequestReviews(t.Context(), reqID)
+		if err != nil || len(hist) == 0 {
+			return false
+		}
+		if hist[0].State == domain.RequestReviewPending || hist[0].State == domain.RequestReviewRunning {
+			return false
+		}
+		out = hist[0]
+		return true
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 func TestReviewFailClosedMissingConfigExit2AndTimeout(t *testing.T) {
 	cli := buildFixtureCLI(t)
 
-	t.Run("missing-config", func(t *testing.T) {
+	t.Run("missing-acp-config", func(t *testing.T) {
 		env := setupReviewEnv(t, cli, domain.ReviewModeRevmux, false, 3)
 		reqID, _, tip, _, cv := env.prepareCards(1, false)
-		env.requestReview(reqID, tip, "v", "", cv)
-		rv := env.runWorkerUntilReviewRound(reqID, 1, nil)
-		if rv.State != domain.RequestReviewError || len(env.readCallLog()) != 0 {
+		// Unauthorized caller must still fail with 403/forbidden before unavailable check.
+		_, unauthErr := env.workspaces.MutateRequest(t.Context(), store.RequestTarget{
+			RequestID: reqID, Actor: domain.RequestOwner, Action: "request-review",
+		}, uuid.NewV4().String(), store.RequestInput{Revision: tip, Verification: "v", CardVersions: cv})
+		var dErr *domain.Error
+		if !errors.As(unauthErr, &dErr) || dErr.Code != "forbidden" {
+			t.Fatalf("expected forbidden for owner request-review, got %v", unauthErr)
+		}
+		assertUnservicedRejectsReviewAndClose(t, env, reqID, tip, cv)
+
+		// Existing receipt recorded while serviced replays cleanly even after ACP config is removed.
+		env.workspaces.SetReviewPolicies(map[string]store.ReviewPolicy{env.project.ID: {MaxRounds: 3}})
+		replayKey := uuid.NewV4().String()
+		first, err := env.workspaces.MutateRequest(t.Context(), store.RequestTarget{
+			RequestID: reqID, Actor: domain.Coordinator, Action: "request-review",
+		}, replayKey, store.RequestInput{Revision: tip, Verification: "v", CardVersions: cv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.workspaces.SetReviewPolicies(nil)
+		replay, err := env.workspaces.MutateRequest(t.Context(), store.RequestTarget{
+			RequestID: reqID, Actor: domain.Coordinator, Action: "request-review",
+		}, replayKey, store.RequestInput{Revision: tip, Verification: "v", CardVersions: cv})
+		if err != nil || !bytes.Equal(replay.Body, first.Body) {
+			t.Fatalf("expected receipt replay after config removal, got %v", err)
+		}
+	})
+
+	t.Run("other-project-only", func(t *testing.T) {
+		env := setupReviewEnv(t, cli, domain.ReviewModeRevmux, false, 3)
+		otherCfg := acp.Config{Projects: map[string]acp.Project{uuid.NewV4().String(): {Review: env.defaultReviewConfig(3, 5*time.Second)}}}
+		env.workspaces.SetReviewPolicies(app.ReviewPoliciesFromACP(otherCfg))
+		reqID, _, tip, _, cv := env.prepareCards(1, false)
+		assertUnservicedRejectsReviewAndClose(t, env, reqID, tip, cv)
+	})
+
+	t.Run("project-missing-review-and-defensive-worker", func(t *testing.T) {
+		env := setupReviewEnv(t, cli, domain.ReviewModeRevmux, false, 3)
+		noRevCfg := acp.Config{Projects: map[string]acp.Project{env.project.ID: {Review: nil}}}
+		env.workspaces.SetReviewPolicies(app.ReviewPoliciesFromACP(noRevCfg))
+		reqID, _, tip, _, cv := env.prepareCards(1, false)
+		assertUnservicedRejectsReviewAndClose(t, env, reqID, tip, cv)
+
+		// Pre-existing pending row fails closed inside runReview when cfg == nil without invoking binary.
+		if _, err := env.f.s.MutateRequest(t.Context(), store.RequestTarget{
+			RequestID: reqID, Actor: domain.Coordinator, Action: "request-review",
+		}, uuid.NewV4().String(), store.RequestInput{Revision: tip, Verification: "v", CardVersions: cv}); err != nil {
+			t.Fatal(err)
+		}
+		rv := runDefensiveNilReviewWorker(t, env, reqID)
+		if rv.State != domain.RequestReviewError || !strings.Contains(rv.StopReason, "trusted revmux configuration is missing") || len(env.readCallLog()) != 0 {
 			t.Fatalf("expected missing config error without invoking binary, got %+v", rv)
 		}
 		env.httpCall(env.coordCred(reqID), "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
@@ -865,6 +993,109 @@ func TestCoordinatorOnlyProjectClosesWithoutRevmux(t *testing.T) {
 	if len(env.readCallLog()) != 0 {
 		t.Fatal("revmux ran for coordinator-mode project")
 	}
+}
+
+func assertSlotFencedUntilUnlock(t *testing.T, env *reviewAppEnv, req1, req2, tip1 string, cv1 []string, dataDir string, lock, heldDup *os.File) {
+	t.Helper()
+	hist, err := env.f.s.ListRequestReviews(t.Context(), req1)
+	if err != nil || len(hist) != 1 || hist[0].State != domain.RequestReviewRunning {
+		t.Fatalf("expected req1 review left running under cleanup fence, got %+v %v", hist, err)
+	}
+	if env.countCoordinatorWakeups(req2) != 0 {
+		t.Fatal("project slot ran req2 ACP turn while req1 cleanup was pending")
+	}
+	// Owner message cannot unblock new request-review or close while req1 review is running.
+	env.httpCall(env.ownerCred(), "POST", "/acp/v1/requests/"+req1+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": "coordinator", "text": "retry",
+	}, 200)
+	_, err = env.workspaces.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: req1, Actor: domain.Coordinator, Action: "request-review",
+	}, uuid.NewV4().String(), store.RequestInput{
+		Revision: tip1, Verification: "v1", RetryOf: hist[0].ID, CardVersions: cv1,
+	})
+	assertConflictMutation(t, err, "already pending or running")
+	env.httpCall(env.coordCred(req1), "POST", "/acp/v1/requests/"+req1+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": tip1, "verification": "v1", "card_versions": cv1,
+	}, 409)
+
+	// Closing daemon's lock while heldDup remains open must still fence recovery.
+	_ = lock.Close()
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancelShort()
+	if _, lockErr := acp.AcquireCleanupLock(shortCtx, dataDir); !errors.Is(lockErr, acp.ErrCleanupPending) {
+		t.Fatalf("expected ErrCleanupPending while supervisor holds cleanup lock, got %v", lockErr)
+	}
+	_ = heldDup.Close()
+	lock2, err := acp.AcquireCleanupLock(t.Context(), dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock2.Close() }()
+	if err := env.f.s.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	hist, err = env.f.s.ListRequestReviews(t.Context(), req1)
+	if err != nil || len(hist) != 1 || hist[0].State != domain.RequestReviewInterrupted {
+		t.Fatalf("expected req1 interrupted after cleanup lock recovery, got %+v %v", hist, err)
+	}
+}
+
+func TestReviewCleanupPendingFencesSlotUntilLockRecovery(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	env := setupReviewEnv(t, cli, domain.ReviewModeRevmux, true, 3)
+	req1, _, tip1, _, cv1 := env.prepareCards(1, false)
+	env.requestReview(req1, tip1, "v1", "", cv1)
+
+	req2, _, _, _, _ := env.prepareCards(1, false)
+	env.httpCall(env.ownerCred(), "POST", "/acp/v1/requests/"+req2+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": "coordinator", "text": "check req2",
+	}, 200)
+
+	dataDir := filepath.Dir(env.f.path)
+	lock, err := acp.AcquireCleanupLock(t.Context(), dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var heldDup *os.File
+	t.Cleanup(app.SetRunRevmuxForTest(func(_ context.Context, _ revmuxrun.Config, in revmuxrun.RunInput) revmuxrun.RunResult {
+		if in.CleanupLock == nil {
+			t.Fatal("expected CleanupLock passed to revmux runner")
+		}
+		dupFD, dupErr := syscall.Dup(int(in.CleanupLock.Fd())) // #nosec G115 -- Test duplicates valid cleanup lock descriptor.
+		if dupErr != nil {
+			t.Fatal(dupErr)
+		}
+		heldDup = os.NewFile(uintptr(dupFD), "held-cleanup-lock") // #nosec G115 -- Non-negative duplicated FD.
+		return revmuxrun.RunResult{
+			Outcome: revmuxrun.OutcomeCleanupPending, ExitCode: -1,
+			Reason: "revmux cleanup pending", Err: fmt.Errorf("revmux: %w", acp.ErrCleanupPending),
+		}
+	}))
+
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workers := app.ACPWorkers{
+		Config: acp.Config{
+			Artelctl:           env.cli,
+			TurnTimeoutSeconds: 15,
+			Projects: map[string]acp.Project{
+				env.project.ID: {
+					Coordinator: acp.Profile{Command: []string{python, env.acpBin}, Home: env.coordHome, Model: "m"},
+					Developer:   acp.Profile{Command: []string{python, env.acpBin}, Home: env.devHome, Model: "m"},
+					Review:      env.defaultReviewConfig(3, 5*time.Second),
+				},
+			},
+		},
+		Database: env.f.s, Paths: local.Paths{DataDir: dataDir, TokenFile: env.tokenFile},
+		OwnerToken: env.ownerToken, Endpoint: env.endpoint, CleanupLock: lock, Workspaces: env.workspaces,
+	}
+	runErr := workers.Run(t.Context())
+	if !errors.Is(runErr, acp.ErrCleanupPending) {
+		t.Fatalf("expected workers.Run to stop with ErrCleanupPending, got %v", runErr)
+	}
+	assertSlotFencedUntilUnlock(t, env, req1, req2, tip1, cv1, dataDir, lock, heldDup)
 }
 
 func mustJSON(t *testing.T, v any) string {

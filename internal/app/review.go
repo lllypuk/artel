@@ -14,6 +14,18 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
+var runRevmux = revmuxrun.Run
+
+func reviewCleanupPendingErr(res revmuxrun.RunResult) error {
+	if res.Outcome != revmuxrun.OutcomeCleanupPending && !errors.Is(res.Err, acp.ErrCleanupPending) {
+		return nil
+	}
+	if res.Err != nil {
+		return res.Err
+	}
+	return acp.ErrCleanupPending
+}
+
 func projectReviewMaxRounds(p acp.Project) int {
 	if p.Review != nil && p.Review.MaxRounds > 0 {
 		return p.Review.MaxRounds
@@ -124,7 +136,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 		}, maxRounds)
 	}
 
-	res := revmuxrun.Run(reviewCtx, revmuxrun.Config{
+	res := runRevmux(reviewCtx, revmuxrun.Config{
 		Binary:       cfg.Binary,
 		ConfigDir:    cfg.ConfigDir,
 		Home:         cfg.Home,
@@ -148,6 +160,9 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 		CardTitles:   claimed.CardTitles,
 		CleanupLock:  lock,
 	})
+	if cleanupErr := reviewCleanupPendingErr(res); cleanupErr != nil {
+		return cleanupErr
+	}
 	if ctx.Err() != nil {
 		// Leave the review running in SQLite so startup RecoverReviews reconciles it.
 		return nil

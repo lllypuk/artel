@@ -30,6 +30,7 @@ type ReviewPolicy struct {
 	InitialProfile string
 	ConfirmProfile string
 	MaxRounds      int
+	Unavailable    bool
 }
 
 func normalizeReviewMaxRounds(maxRounds int) int {
@@ -260,6 +261,40 @@ func (t *requestTx) review(id string) (domain.RequestReview, error) {
 	return requestRecord[domain.RequestReview](t.tx.QueryRowContext(t.ctx, "SELECT record FROM request_reviews WHERE request_id=? AND id=?", t.RequestID, id))
 }
 
+func hasFailedReviewForRange(history []domain.RequestReview, baseRev, headRev string) bool {
+	for _, r := range history {
+		if r.State == domain.RequestReviewFailed && r.BaseRevision == baseRev && r.HeadRevision == headRev {
+			return true
+		}
+	}
+	return false
+}
+
+func nextReviewCycle(history []domain.RequestReview, currentCycle int) int {
+	for _, r := range history {
+		if r.Cycle == currentCycle && r.State == domain.RequestReviewPassed {
+			return currentCycle + 1
+		}
+	}
+	return currentCycle
+}
+
+func validateSameRangeRetry(latest domain.RequestReview, retryOf string) (int, error) {
+	switch latest.State {
+	case domain.RequestReviewDegraded:
+		if retryOf != latest.ID {
+			return 0, domain.Conflict("explicit retry_of required to retry degraded review")
+		}
+	case domain.RequestReviewError, domain.RequestReviewInterrupted:
+		if retryOf != latest.ID {
+			return 0, domain.Conflict("explicit retry_of required to retry failed review")
+		}
+	default:
+		return 0, domain.Conflict("review cannot be retried")
+	}
+	return latest.Cycle, nil
+}
+
 func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.VerifiedCard, history []domain.RequestReview) (int, error) {
 	if len(history) == 0 {
 		if in.RetryOf != "" {
@@ -267,38 +302,22 @@ func resolveReviewCycleAndRetry(baseRev string, in RequestInput, cards []domain.
 		}
 		return 1, nil
 	}
+	if hasFailedReviewForRange(history, baseRev, in.Revision) {
+		return 0, domain.Conflict("blocking review findings require a new revision before another review")
+	}
 	latest := history[len(history)-1]
-	sameTarget := latest.BaseRevision == baseRev && latest.HeadRevision == in.Revision && slices.Equal(latest.Cards, cards)
-	if sameTarget {
-		switch latest.State {
-		case domain.RequestReviewPassed:
-			return 0, domain.Conflict("review already passed for current revision and cards")
-		case domain.RequestReviewFailed:
-			return 0, domain.Conflict("blocking review findings require rework before another review")
-		case domain.RequestReviewDegraded:
-			if in.RetryOf != latest.ID {
-				return 0, domain.Conflict("explicit retry_of required to retry degraded review")
-			}
-		case domain.RequestReviewError, domain.RequestReviewInterrupted:
-			if in.RetryOf != latest.ID {
-				return 0, domain.Conflict("explicit retry_of required to retry failed review")
-			}
-		default:
-			return 0, domain.Conflict("review cannot be retried")
-		}
-		return latest.Cycle, nil
+	sameRange := latest.BaseRevision == baseRev && latest.HeadRevision == in.Revision
+	sameTarget := sameRange && slices.Equal(latest.Cards, cards)
+	if sameTarget && latest.State == domain.RequestReviewPassed {
+		return 0, domain.Conflict("review already passed for current revision and cards")
+	}
+	if sameRange && latest.State != domain.RequestReviewPassed {
+		return validateSameRangeRetry(latest, in.RetryOf)
 	}
 	if in.RetryOf != "" {
 		return 0, domain.Conflict("retry_of cannot be used for a different revision or card set")
 	}
-	cycle := latest.Cycle
-	for _, r := range history {
-		if r.Cycle == cycle && r.State == domain.RequestReviewPassed {
-			cycle++
-			break
-		}
-	}
-	return cycle, nil
+	return nextReviewCycle(history, latest.Cycle), nil
 }
 
 func selectReviewProfileAndName(requestID string, cycle int, retryOf string, history []domain.RequestReview, policy ReviewPolicy) (profile, task, run string) {
@@ -331,37 +350,47 @@ func selectReviewProfileAndName(requestID string, cycle int, retryOf string, his
 	return profile, task, run
 }
 
-func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, hasWS bool, policy ReviewPolicy) (domain.RequestReview, error) {
-	policy = policy.normalized()
+func (t *requestTx) validateRequestReviewPreconditions(in RequestInput, policy ReviewPolicy) error {
 	if t.request.State != "in_progress" {
-		return domain.RequestReview{}, domain.Conflict("request must be in progress")
+		return domain.Conflict("request must be in progress")
 	}
 	required, err := t.effectiveReviewRequired()
 	if err != nil {
-		return domain.RequestReview{}, err
+		return err
 	}
 	if !required {
-		return domain.RequestReview{}, domain.Conflict("revmux review is not enabled for this request")
+		return domain.Conflict("revmux review is not enabled for this request")
 	}
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) {
-		return domain.RequestReview{}, domain.Invalid("exact revision and verification required")
+		return domain.Invalid("exact revision and verification required")
 	}
 	if in.RetryOf != "" && !observerUUID(in.RetryOf) {
-		return domain.RequestReview{}, domain.Invalid("canonical retry_of review UUID required")
+		return domain.Invalid("canonical retry_of review UUID required")
+	}
+	if policy.Unavailable {
+		return domain.Conflict("trusted revmux review worker is not configured for project")
 	}
 	blocked, err := t.isRequestBlocked()
 	if err != nil {
-		return domain.RequestReview{}, err
+		return err
 	}
 	if blocked {
-		return domain.RequestReview{}, domain.Conflict("request is blocked pending owner recovery")
+		return domain.Conflict("request is blocked pending owner recovery")
 	}
 	active, err := t.hasActiveReview()
 	if err != nil {
-		return domain.RequestReview{}, err
+		return err
 	}
 	if active {
-		return domain.RequestReview{}, domain.Conflict("request review is already pending or running")
+		return domain.Conflict("request review is already pending or running")
+	}
+	return nil
+}
+
+func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, hasWS bool, policy ReviewPolicy) (domain.RequestReview, error) {
+	policy = policy.normalized()
+	if err := t.validateRequestReviewPreconditions(in, policy); err != nil {
+		return domain.RequestReview{}, err
 	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
@@ -922,6 +951,77 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 			return err
 		}
 		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) interrupted by daemon restart; outcome unknown. Inspect request and send coordinator an owner message before resuming.", rv.Round, rv.ID)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func loadUnservicedPendingReviews(ctx context.Context, tx *sql.Tx, servicedProjects map[string]bool) ([]domain.RequestReview, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT r.record, w.project_id
+ FROM request_reviews r
+ JOIN work_requests w ON w.id = r.request_id
+ WHERE r.state = 'pending'
+ ORDER BY r.rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var unserviced []domain.RequestReview
+	for rows.Next() {
+		var raw []byte
+		var projectID string
+		if err := rows.Scan(&raw, &projectID); err != nil {
+			return nil, err
+		}
+		if servicedProjects[projectID] {
+			continue
+		}
+		var rv domain.RequestReview
+		if err := json.Unmarshal(raw, &rv); err != nil {
+			return nil, err
+		}
+		unserviced = append(unserviced, rv)
+	}
+	return unserviced, rows.Err()
+}
+
+// ReconcileUnservicedReviews fails closed any saved pending revmux reviews
+// whose projects have no configured trusted revmux worker on daemon startup.
+func (s *Store) ReconcileUnservicedReviews(ctx context.Context, servicedProjects map[string]bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasReviews, err := hasTable(ctx, tx, "request_reviews")
+	if err != nil || !hasReviews {
+		return err
+	}
+	unserviced, err := loadUnservicedPendingReviews(ctx, tx, servicedProjects)
+	if err != nil {
+		return err
+	}
+	if len(unserviced) == 0 {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, rv := range unserviced {
+		rv.State = domain.RequestReviewError
+		rv.GatePassed = false
+		rv.StopReason = "trusted revmux review worker is not configured for project on daemon startup"
+		rv.FinishedAt = now
+		rec, err := json.Marshal(rv)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='error', claim='', record=? WHERE id=? AND state='pending'", string(rec), rv.ID); err != nil {
+			return err
+		}
+		if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {
+			return err
+		}
+		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped on daemon startup: trusted revmux review worker is not configured for project. Configure revmux for this project and send coordinator an owner message before resuming.", rv.Round, rv.ID)); err != nil {
 			return err
 		}
 	}

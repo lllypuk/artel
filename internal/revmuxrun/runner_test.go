@@ -1,6 +1,7 @@
 package revmuxrun
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -339,4 +340,54 @@ func TestRunnerSymlinkedBinaryAndWorkdirEscapeRejection(t *testing.T) {
 	if res.Outcome != OutcomeError || !strings.Contains(res.Reason, "resolves inside workdir") {
 		t.Fatalf("expected workdir symlink rejection, got %+v", res)
 	}
+}
+
+func TestRunnerCleanupPendingPreservesTypedError(t *testing.T) {
+	_, cfg, in, reviewsRoot, reqID := setupRunnerTestFixture(t)
+	orig := runSupervisedCommand
+	t.Cleanup(func() { runSupervisedCommand = orig })
+
+	t.Run("new-stage", func(t *testing.T) {
+		calls := 0
+		runSupervisedCommand = func(context.Context, acp.SupervisedCommand) (acp.SupervisedResult, error) {
+			calls++
+			return acp.SupervisedResult{}, acp.ErrCleanupPending
+		}
+		res := Run(t.Context(), cfg, in)
+		if calls != 1 || res.Outcome != OutcomeCleanupPending || !errors.Is(res.Err, acp.ErrCleanupPending) {
+			t.Fatalf("expected cleanup pending from new stage without second call, calls=%d res=%+v", calls, res)
+		}
+	})
+
+	t.Run("review-stage", func(t *testing.T) {
+		calls := 0
+		runSupervisedCommand = func(_ context.Context, cmd acp.SupervisedCommand) (acp.SupervisedResult, error) {
+			calls++
+			if calls == 1 {
+				roundDir := filepath.Join(reviewsRoot, reqID, "tasks", in.RevmuxTask, in.RevmuxRun)
+				inputDir := filepath.Join(roundDir, "input")
+				if err := os.MkdirAll(inputDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				taskFile := filepath.Join(reviewsRoot, reqID, "tasks", in.RevmuxTask, "task.md")
+				if err := os.WriteFile(taskFile, []byte("# task\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				payload := `{"task_dir":` + strconv.Quote(filepath.Dir(roundDir)) +
+					`,"task_file":` + strconv.Quote(taskFile) +
+					`,"round_dir":` + strconv.Quote(roundDir) +
+					`,"input_dir":` + strconv.Quote(inputDir) +
+					`,"scope":` + strconv.Quote(filepath.Join(inputDir, "scope.md")) +
+					`,"goal":` + strconv.Quote(filepath.Join(inputDir, "goal.md")) +
+					`,"created":["input_dir"]}`
+				return acp.SupervisedResult{ExitCode: 0, Stdout: []byte(payload)}, nil
+			}
+			return acp.SupervisedResult{}, acp.ErrCleanupPending
+		}
+		in.RevmuxRun = "02-after-fix"
+		res := Run(t.Context(), cfg, in)
+		if calls != 2 || res.Outcome != OutcomeCleanupPending || !errors.Is(res.Err, acp.ErrCleanupPending) {
+			t.Fatalf("expected cleanup pending from review stage, calls=%d res=%+v", calls, res)
+		}
+	})
 }

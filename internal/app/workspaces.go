@@ -81,12 +81,6 @@ func (w *RequestWorkspaces) SetReviewPolicies(policies map[string]store.ReviewPo
 	w.reviewPolicies = maps.Clone(policies)
 }
 
-func (w *RequestWorkspaces) hasReviewPolicies() bool {
-	w.policiesMu.RLock()
-	defer w.policiesMu.RUnlock()
-	return len(w.reviewPolicies) > 0
-}
-
 func (w *RequestWorkspaces) reviewPolicy(projectID string) *store.ReviewPolicy {
 	w.policiesMu.RLock()
 	defer w.policiesMu.RUnlock()
@@ -99,6 +93,25 @@ func (w *RequestWorkspaces) reviewPolicy(projectID string) *store.ReviewPolicy {
 	}
 	copyP := p
 	return &copyP
+}
+
+func (w *RequestWorkspaces) reviewPolicyForProject(projectID string) *store.ReviewPolicy {
+	if p := w.reviewPolicy(projectID); p != nil {
+		return p
+	}
+	return &store.ReviewPolicy{Unavailable: true}
+}
+
+// ServicedReviewProjectsFromACP returns the set of project IDs that have a
+// trusted revmux worker configuration in cfg.
+func ServicedReviewProjectsFromACP(cfg acp.Config) map[string]bool {
+	out := make(map[string]bool)
+	for id, proj := range cfg.Projects {
+		if proj.Review != nil {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // ReviewPoliciesFromACP extracts trusted store review policies from an ACP config.
@@ -148,9 +161,11 @@ func (w *RequestWorkspaces) VerifyReviewTarget(ctx context.Context, ws store.Req
 // revision validation for start, move, request-review, and close.
 func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.RequestTarget, key string, in store.RequestInput) (store.Result, error) {
 	var policy *store.ReviewPolicy
-	if target.Action == "request-review" && w.hasReviewPolicies() {
+	if target.Action == "request-review" {
 		if projectID, err := w.store.RequestProjectID(ctx, target.RequestID); err == nil {
-			policy = w.reviewPolicy(projectID)
+			policy = w.reviewPolicyForProject(projectID)
+		} else {
+			policy = &store.ReviewPolicy{Unavailable: true}
 		}
 	}
 	plan, err := w.store.PrepareRequestMutationWithPolicy(ctx, target, key, in, policy)
@@ -168,8 +183,8 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 		return store.Result{}, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	if policy == nil && plan.ProjectID != "" {
-		policy = w.reviewPolicy(plan.ProjectID)
+	if target.Action == "request-review" {
+		policy = w.reviewPolicyForProject(plan.ProjectID)
 	}
 	plan, err = w.store.PrepareRequestMutationWithPolicy(ctx, target, key, in, policy)
 	if err != nil {

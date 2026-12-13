@@ -24,6 +24,8 @@ import (
 
 const gitSummaryTimeout = 10 * time.Second
 
+var runSupervisedCommand = acp.RunSupervisedCommand
+
 // Config defines trusted local revmux execution parameters supplied by daemon
 // configuration.
 type Config struct {
@@ -501,7 +503,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 		return errorResult(-1, err.Error())
 	}
 	env := buildRevmuxEnv(cfg, tmpDir)
-	newRes, err := acp.RunSupervisedCommand(runCtx, acp.SupervisedCommand{
+	newRes, err := runSupervisedCommand(runCtx, acp.SupervisedCommand{
 		Command: []string{
 			cfg.Binary,
 			"--task=" + in.RevmuxTask,
@@ -531,7 +533,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 		return errorResult(-1, err.Error())
 	}
 
-	res, err := acp.RunSupervisedCommand(runCtx, acp.SupervisedCommand{
+	res, err := runSupervisedCommand(runCtx, acp.SupervisedCommand{
 		Command:        reviewCommandArgs(cfg, in, tasksDir, sandbox),
 		Dir:            cwd,
 		Env:            env,
@@ -553,12 +555,15 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 
 func classifyCommandError(err error, stage string) RunResult {
 	switch {
+	case errors.Is(err, acp.ErrCleanupPending):
+		res := errorResult(-1, stage+" cleanup pending")
+		res.Outcome = OutcomeCleanupPending
+		res.Err = fmt.Errorf("%s: %w", stage, err)
+		return res
 	case errors.Is(err, context.DeadlineExceeded):
 		return errorResult(-1, stage+" timed out")
 	case errors.Is(err, context.Canceled):
 		return errorResult(-1, stage+" canceled")
-	case errors.Is(err, acp.ErrCleanupPending):
-		return errorResult(-1, stage+" cleanup pending")
 	default:
 		return errorResult(-1, stage+" execution failed")
 	}

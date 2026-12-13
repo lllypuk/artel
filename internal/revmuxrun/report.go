@@ -27,10 +27,11 @@ const (
 type RunOutcome string
 
 const (
-	OutcomePassed   RunOutcome = "passed"
-	OutcomeFailed   RunOutcome = "failed"
-	OutcomeDegraded RunOutcome = "degraded"
-	OutcomeError    RunOutcome = "error"
+	OutcomePassed         RunOutcome = "passed"
+	OutcomeFailed         RunOutcome = "failed"
+	OutcomeDegraded       RunOutcome = "degraded"
+	OutcomeCleanupPending RunOutcome = "cleanup_pending"
+	OutcomeError          RunOutcome = "error"
 )
 
 // RunResult holds the validated outcome, summary counters, and bounded items
@@ -45,6 +46,7 @@ type RunResult struct {
 	OpenQuestions     []domain.RequestReviewOpenQuestion
 	FindingsTruncated bool
 	Reason            string
+	Err               error
 }
 
 func errorResult(exitCode int, reason string) RunResult {

@@ -84,10 +84,14 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 		if err = w.Database.RecoverACP(ctx); err != nil {
 			return err
 		}
+		if err = w.Database.ReconcileUnservicedReviews(ctx, ServicedReviewProjectsFromACP(w.Config)); err != nil {
+			return err
+		}
 	}
 	workspaces := w.Workspaces
 	if workspaces == nil {
 		workspaces = NewRequestWorkspaces(w.Database, w.Paths.DataDir, WorkspaceForbiddenRoots(w.Paths, instance, w.Config)...)
+		workspaces.SetReviewPolicies(ReviewPoliciesFromACP(w.Config))
 	}
 	workers, cancel := context.WithCancel(ctx)
 	defer cancel()

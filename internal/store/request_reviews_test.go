@@ -473,3 +473,98 @@ func TestRequestReviewRestartRecovery(t *testing.T) {
 		t.Fatalf("expected ClaimReview to claim pending reqB after recovery, got %+v %v", claimedB, err)
 	}
 }
+
+func TestRequestReviewBlocksSameSHARetryAfterBlockingFindings(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startWithReadyWorkspace()
+	sha1 := strings.Repeat("c", 40)
+	card := b.addDoneCard(reqID, sha1)
+
+	r1 := decodeReview(t, b.mutate(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v1"}))
+	c1 := mustClaimReview(t, b.s, b.projectID, 3)
+	one := 1
+	mustFinishReview(t, b.s, c1, ReviewFinish{
+		State:       domain.RequestReviewFailed,
+		ExitCode:    &one,
+		GatingCount: 1,
+		Sources:     cleanSources(),
+		Findings:    []domain.RequestReviewFinding{{ID: "f1", Severity: "major", Title: "blocking"}},
+	}, 3)
+
+	// Reopening card and re-accepting the exact same SHA bumps card version (sameTarget=false)
+	// but MUST NOT bypass blocking findings on the unchanged revision range.
+	card = b.reworkAndAccept(reqID, card, sha1, "re-submit unchanged tip")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v2"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v2", RetryOf: r1.ID}, "conflict")
+
+	// A genuine new revision commits rework and passes confirm review.
+	sha2 := strings.Repeat("d", 40)
+	b.reworkAndAccept(reqID, card, sha2, "real fix commit")
+	r2 := decodeReview(t, b.mutate(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha2, Verification: "v3"}))
+	if r2.Profile != DefaultReviewConfirmProfile {
+		t.Fatalf("expected confirm profile after failed round, got %+v", r2)
+	}
+	c2 := mustClaimReview(t, b.s, b.projectID, 3)
+	zero := 0
+	mustFinishReview(t, b.s, c2, ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources()}, 3)
+	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha2, Verification: "v3"})
+
+	// Degraded round still requires explicit retry_of even if card versions bump on same SHA.
+	reqDeg := b.startWithReadyWorkspace()
+	cardDeg := b.addDoneCard(reqDeg, sha1)
+	rDeg := decodeReview(t, b.mutate(reqDeg, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v1"}))
+	cDeg := mustClaimReview(t, b.s, b.projectID, 3)
+	mustFinishReview(t, b.s, cDeg, ReviewFinish{
+		State:   domain.RequestReviewDegraded,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"adversarial"}},
+	}, 3)
+	b.reworkAndAccept(reqDeg, cardDeg, sha1, "bump version only")
+	b.mutateExpectErr(reqDeg, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v2"}, "conflict")
+	decodeReview(t, b.mutate(reqDeg, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v2", RetryOf: rDeg.ID}))
+}
+
+func TestRequestReviewUnavailablePolicyAndStartupReconcile(t *testing.T) {
+	b1 := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	req1 := b1.startWithReadyWorkspace()
+	sha1 := strings.Repeat("a", 40)
+	b1.addDoneCard(req1, sha1)
+
+	b2 := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	req2 := b2.startWithReadyWorkspace()
+	sha2 := strings.Repeat("b", 40)
+	b2.addDoneCard(req2, sha2)
+
+	// Record one receipt via Prepare + Mutate, then verify Unavailable policy
+	// preserves authorization and receipt replay while blocking new request-review.
+	replayKey := uuid.NewV4().String()
+	committed, err := b1.s.MutateRequest(t.Context(), RequestTarget{RequestID: req1, Actor: domain.Coordinator, Action: "request-review"}, replayKey, RequestInput{Revision: sha1, Verification: "v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unavail := &ReviewPolicy{Unavailable: true}
+	if _, err := b1.s.PrepareRequestMutationWithPolicy(t.Context(), RequestTarget{RequestID: req1, Actor: domain.RequestOwner, Action: "request-review"}, uuid.NewV4().String(), RequestInput{Revision: sha1, Verification: "v1"}, unavail); err == nil {
+		t.Fatal("expected unauthorized owner rejected before unavailable policy check")
+	}
+	plan, err := b1.s.PrepareRequestMutationWithPolicy(t.Context(), RequestTarget{RequestID: req1, Actor: domain.Coordinator, Action: "request-review"}, replayKey, RequestInput{Revision: sha1, Verification: "v1"}, unavail)
+	if err != nil || plan.Replay == nil || string(plan.Replay.Body) != string(committed.Body) {
+		t.Fatalf("expected existing receipt replay with Unavailable policy, got plan=%+v err=%v", plan, err)
+	}
+	if _, err := b1.s.PrepareRequestMutationWithPolicy(t.Context(), RequestTarget{RequestID: req2, Actor: domain.Coordinator, Action: "request-review"}, uuid.NewV4().String(), RequestInput{Revision: sha2, Verification: "v2"}, unavail); err == nil {
+		t.Fatal("expected new request-review rejected when policy is Unavailable")
+	}
+
+	// Seed pending review on b1 (req1); also check separate pending review reconciliation.
+	b1.mutateExpectErr(req1, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1"}, "conflict")
+	if err := b1.s.ReconcileUnservicedReviews(t.Context(), map[string]bool{b2.projectID: true}); err != nil {
+		t.Fatal(err)
+	}
+	hist1, err := b1.s.ListRequestReviews(t.Context(), req1)
+	if err != nil || len(hist1) != 1 || hist1[0].State != domain.RequestReviewError {
+		t.Fatalf("expected unserviced pending review reconciled to error, got %+v %v", hist1, err)
+	}
+	var phase string
+	if err := b1.s.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant='coordinator'", req1).Scan(&phase); err != nil || phase != "blocked" {
+		t.Fatalf("expected coordinator blocked after unserviced reconcile, got %q %v", phase, err)
+	}
+	b1.mutateExpectErr(req1, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1"}, "conflict")
+}
