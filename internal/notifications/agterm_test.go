@@ -12,6 +12,7 @@ import (
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 type fakeAgtermPaths struct {
@@ -20,6 +21,22 @@ type fakeAgtermPaths struct {
 	modePath    string
 	stderrPath  string
 	startedPath string
+	logPath     string
+}
+
+type fakeAgtermLogEntry struct {
+	Argv     []string `json:"argv"`
+	Mode     string   `json:"mode"`
+	ExitCode int      `json:"exit_code"`
+}
+
+func (e fakeAgtermLogEntry) targetSession() string {
+	for i := 0; i+1 < len(e.Argv); i++ {
+		if e.Argv[i] == "--target" {
+			return e.Argv[i+1]
+		}
+	}
+	return ""
 }
 
 func writeFakeAgtermBinary(t *testing.T) fakeAgtermPaths {
@@ -31,15 +48,17 @@ func writeFakeAgtermBinary(t *testing.T) fakeAgtermPaths {
 		modePath:    filepath.Join(dir, "mode.txt"),
 		stderrPath:  filepath.Join(dir, "stderr.txt"),
 		startedPath: filepath.Join(dir, "started.txt"),
+		logPath:     filepath.Join(dir, "log.jsonl"),
 	}
 	script := `#!/usr/bin/env python3
-import json, os, signal, sys, time
+import fcntl, json, os, signal, sys, time
 from pathlib import Path
 
 record_path = Path(` + jsonQuote(p.recordPath) + `)
 mode_path = Path(` + jsonQuote(p.modePath) + `)
 stderr_path = Path(` + jsonQuote(p.stderrPath) + `)
 started_path = Path(` + jsonQuote(p.startedPath) + `)
+log_path = Path(` + jsonQuote(p.logPath) + `)
 
 record_path.write_text(json.dumps({
     "argv": sys.argv[1:],
@@ -47,11 +66,21 @@ record_path.write_text(json.dumps({
 }), encoding="utf-8")
 
 mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.exists() else "ok"
+
+def append_log(exit_code):
+    entry = {"argv": sys.argv[1:], "mode": mode, "exit_code": exit_code}
+    with open(log_path, "a", encoding="utf-8") as logf:
+        fcntl.flock(logf.fileno(), fcntl.LOCK_EX)
+        logf.write(json.dumps(entry) + "\n")
+        logf.flush()
+
 if mode == "ok":
     sys.stdout.write("ok\n")
+    append_log(0)
     sys.exit(0)
 if mode == "ok_advisory":
     sys.stdout.write("ok\nbadge updated, but \"Show notification banners\" is off, so no banner was posted\n")
+    append_log(0)
     sys.exit(0)
 if mode == "sleep":
     started_path.write_text("started\n", encoding="utf-8")
@@ -62,13 +91,22 @@ if mode == "signal":
 if mode == "stdout_on_err":
     sys.stdout.write("partial output\n")
     sys.stderr.write("session busy\n")
+    append_log(1)
+    sys.exit(1)
+if mode == "stdout_and_custom_stderr":
+    sys.stdout.write("partial output\n")
+    sys.stderr.write(stderr_path.read_text(encoding="utf-8") if stderr_path.exists() else "")
+    append_log(1)
     sys.exit(1)
 if mode == "multiline":
     sys.stderr.write("session busy\nadditional details\n")
+    append_log(1)
     sys.exit(1)
 if mode == "custom_stderr":
     sys.stderr.write(stderr_path.read_text(encoding="utf-8") if stderr_path.exists() else "")
+    append_log(1)
     sys.exit(1)
+append_log(1)
 sys.exit(1)
 `
 	if err := os.WriteFile(p.bin, []byte(script), 0o600); err != nil {
@@ -91,6 +129,42 @@ func writeTestTextFile(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func writeTestTextFileAtomic(t *testing.T, path, content string) {
+	t.Helper()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFakeAgtermLog(t *testing.T, path string) []fakeAgtermLogEntry {
+	t.Helper()
+	// #nosec G304 -- Test-owned JSONL log path inside t.TempDir().
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []fakeAgtermLogEntry
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var entry fakeAgtermLogEntry
+		if err := json.Unmarshal([]byte(trimmed), &entry); err != nil {
+			t.Fatalf("parse log line %q: %v", trimmed, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
 }
 
 func TestAgtermSenderPassiveNotifyAndStrictEnvAllowlist(t *testing.T) {
@@ -237,6 +311,11 @@ func TestAgtermSenderClassificationBoundaries(t *testing.T) {
 		{"notFound\n", domain.NotificationFailureSessionUnavailable},
 		{"session not found\n", domain.NotificationFailureSessionUnavailable},
 		{"Error: target " + sessID + " not found.\n", domain.NotificationFailureSessionUnavailable},
+		{"error: no such session: " + sessID + "\n", domain.NotificationFailureSessionUnavailable},
+		{"Error: no such session: " + strings.ToUpper(sessID) + "\n", domain.NotificationFailureSessionUnavailable},
+		{"no such session: " + sessID + "\n", domain.NotificationFailureSessionUnavailable},
+		{"agtermctl notify: no such session: " + sessID + ".\n", domain.NotificationFailureSessionUnavailable},
+		{"error: no such target: " + sessID + "\n", domain.NotificationFailureSessionUnavailable},
 		{"Error: connect(/tmp/agterm.sock) failed: No such file or directory — agterm may be stopped or unable to accept connections\n", domain.NotificationFailureTemporaryError},
 		{"connection refused to local agterm socket\n", domain.NotificationFailureTemporaryError},
 		{"Error: failed to connect to local agterm: connection refused.\n", domain.NotificationFailureTemporaryError},
@@ -256,6 +335,13 @@ func TestAgtermSenderClassificationBoundaries(t *testing.T) {
 		{"custom_stderr", "error: session " + otherSessID + " is busy\n"},
 		{"custom_stderr", "session " + otherSessID + " closed\n"},
 		{"custom_stderr", "Error: target " + otherSessID + " not found.\n"},
+		{"custom_stderr", "error: no such session: " + otherSessID + "\n"},
+		{"custom_stderr", "error: no such session: " + sessID[:8] + "\n"},
+		{"custom_stderr", "error: no such session: \n"},
+		{"custom_stderr", "error: no such session: " + sessID + " extra\n"},
+		{"custom_stderr", "notice: error: no such session: " + sessID + "\n"},
+		{"custom_stderr", "error: no such session: " + sessID + "\nadditional details\n"},
+		{"stdout_and_custom_stderr", "error: no such session: " + sessID + "\n"},
 		{"custom_stderr", "partial banner: session busy after socket write\n"},
 		{"custom_stderr", "warning: connection closed while waiting for response\n"},
 		{"custom_stderr", ""},
@@ -298,4 +384,185 @@ func cancelAfterStartedFile(cancel context.CancelFunc, path string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	cancel()
+}
+
+func TestReceiverAgtermNoSuchSessionWaitAndSingleRecovery(t *testing.T) {
+	p := writeFakeAgtermBinary(t)
+	h := newTestNotifHarness(t)
+	projID := createTestProject(t, h.store)
+	client := h.client()
+
+	sessBound := uuid.NewV4().String()
+	writeTestTextFileAtomic(t, p.stderrPath, "error: no such session: "+sessBound+"\n")
+	writeTestTextFileAtomic(t, p.modePath, "custom_stderr\n")
+
+	reqWait := createStartedTestRequest(t, h.store, projID, "Wait for no such session recovery")
+	if _, err := client.PutBinding(t.Context(), reqWait.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client:    domain.NotificationClientAgterm,
+		SessionID: sessBound,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	askTestDecision(t, h.store, reqWait.ID, "Ready to deliver?")
+
+	sender := AgtermSender{Binary: p.bin, Timeout: 2 * time.Second}
+	rec, err := NewReceiver(client, h.eventClient(), sender, ReceiverOptions{
+		RetryInterval: 30 * time.Millisecond,
+		BackoffMin:    200 * time.Millisecond,
+		BackoffMax:    300 * time.Millisecond,
+		OnEvent:       func(ReceiverEvent) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- rec.Run(ctx) }()
+
+	assertAgtermSessionUnavailableRecovery(t, client, p, reqWait.ID, sessBound)
+	assertAgtermForeignNoSuchSessionStaysUnknown(t, h, client, p, projID)
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("receiver exit: %v", err)
+	}
+}
+
+func assertAgtermSessionUnavailableRecovery(t *testing.T, client *Client, p fakeAgtermPaths, reqID, sessBound string) {
+	t.Helper()
+	var notifWaitID string
+	waitUntil(t, 5*time.Second, func() bool {
+		page, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqID})
+		if err != nil || len(page.Notifications) != 1 {
+			return false
+		}
+		n := page.Notifications[0]
+		if n.State == domain.NotificationStatePending &&
+			n.AttemptCount >= 1 &&
+			n.LastFailureReason == domain.NotificationFailureSessionUnavailable &&
+			n.UnknownReason == "" {
+			notifWaitID = n.ID
+			return true
+		}
+		return false
+	}, "pending session_unavailable wait state")
+
+	beforeDetail, err := client.GetNotification(t.Context(), notifWaitID)
+	if err != nil || len(beforeDetail.Attempts) < 1 {
+		t.Fatalf("GetNotification before recovery: detail=%+v err=%v", beforeDetail, err)
+	}
+	first := beforeDetail.Attempts[0]
+	if first.State != domain.NotificationAttemptRetryableFailure || first.FailureReason != domain.NotificationFailureSessionUnavailable {
+		t.Fatalf("unexpected first attempt: %+v", first)
+	}
+
+	writeTestTextFileAtomic(t, p.modePath, "ok\n")
+	waitUntil(t, 5*time.Second, func() bool {
+		n, e := client.GetNotificationState(t.Context(), notifWaitID)
+		return e == nil && n.State == domain.NotificationStateQueued
+	}, "single-shot recovery to queued")
+
+	time.Sleep(150 * time.Millisecond)
+	afterDetail, err := client.GetNotification(t.Context(), notifWaitID)
+	if err != nil {
+		t.Fatalf("GetNotification after recovery: %v", err)
+	}
+	assertRecoveredAttemptHistory(t, afterDetail)
+	assertAgtermRecoveryLog(t, p.logPath, sessBound, notifWaitID, afterDetail.Notification.AttemptCount-1)
+}
+
+func assertRecoveredAttemptHistory(t *testing.T, detail domain.RequestNotificationDetail) {
+	t.Helper()
+	n := detail.Notification
+	if n.State != domain.NotificationStateQueued || n.AttemptCount < 2 {
+		t.Fatalf("unexpected recovered notification state=%q attempt_count=%d", n.State, n.AttemptCount)
+	}
+	if len(detail.Attempts) != n.AttemptCount {
+		t.Fatalf("expected %d recorded attempts, got %d", n.AttemptCount, len(detail.Attempts))
+	}
+	for i, att := range detail.Attempts {
+		if i < len(detail.Attempts)-1 {
+			if att.State != domain.NotificationAttemptRetryableFailure || att.FailureReason != domain.NotificationFailureSessionUnavailable {
+				t.Fatalf("attempt[%d] unexpected pre-recovery state: %+v", i, att)
+			}
+			continue
+		}
+		if att.State != domain.NotificationAttemptQueued {
+			t.Fatalf("final attempt[%d] unexpected state: %+v", i, att)
+		}
+	}
+}
+
+func assertAgtermRecoveryLog(t *testing.T, logPath, sessBound, notifWaitID string, wantFailures int) {
+	t.Helper()
+	wantArgv := []string{"notify", "artel:decision_requested:" + notifWaitID, "--title", "Artel", "--target", sessBound}
+	var okCount, failCount int
+	for _, entry := range readFakeAgtermLog(t, logPath) {
+		if entry.targetSession() != sessBound {
+			continue
+		}
+		switch entry.ExitCode {
+		case 0:
+			okCount++
+			if !slices.Equal(entry.Argv, wantArgv) {
+				t.Fatalf("ok argv=%v want=%v", entry.Argv, wantArgv)
+			}
+		case 1:
+			failCount++
+		default:
+			t.Fatalf("unexpected exit code in fake log: %+v", entry)
+		}
+	}
+	if okCount != 1 || failCount != wantFailures {
+		t.Fatalf("log counts for %s: ok=%d (want 1) fail=%d (want %d)", sessBound, okCount, failCount, wantFailures)
+	}
+}
+
+func assertAgtermForeignNoSuchSessionStaysUnknown(t *testing.T, h *testNotifHarness, client *Client, p fakeAgtermPaths, projID string) {
+	t.Helper()
+	sessForeign := uuid.NewV4().String()
+	otherUUID := uuid.NewV4().String()
+	writeTestTextFileAtomic(t, p.stderrPath, "error: no such session: "+otherUUID+"\n")
+	writeTestTextFileAtomic(t, p.modePath, "custom_stderr\n")
+
+	reqForeign := createStartedTestRequest(t, h.store, projID, "Foreign UUID no retry")
+	if _, err := client.PutBinding(t.Context(), reqForeign.ID, uuid.NewV4().String(), store.PutNotificationBindingInput{
+		Client:    domain.NotificationClientAgterm,
+		SessionID: sessForeign,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	askTestDecision(t, h.store, reqForeign.ID, "Foreign session check?")
+
+	var notifForeignID string
+	waitUntil(t, 5*time.Second, func() bool {
+		page, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqForeign.ID})
+		if err != nil || len(page.Notifications) != 1 {
+			return false
+		}
+		if page.Notifications[0].State == domain.NotificationStateUnknown {
+			notifForeignID = page.Notifications[0].ID
+			return true
+		}
+		return false
+	}, "foreign UUID no such session enters unknown")
+
+	time.Sleep(250 * time.Millisecond)
+	detail, err := client.GetNotification(t.Context(), notifForeignID)
+	if err != nil {
+		t.Fatalf("GetNotification foreign unknown: %v", err)
+	}
+	n := detail.Notification
+	if n.State != domain.NotificationStateUnknown || n.UnknownReason != domain.NotificationUnknownAmbiguousExit || n.AttemptCount != 1 {
+		t.Fatalf("expected single-attempt unknown/ambiguous_exit, got state=%q reason=%q attempts=%d", n.State, n.UnknownReason, n.AttemptCount)
+	}
+	var calls int
+	for _, entry := range readFakeAgtermLog(t, p.logPath) {
+		if entry.targetSession() == sessForeign {
+			calls++
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("expected strictly 1 substitute call for foreign UUID unknown, got %d", calls)
+	}
 }

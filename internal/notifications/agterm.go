@@ -47,7 +47,7 @@ var (
 		`^(?:(?:error|agtermctl(?: notify)?): )?(?:session|target)(?: (` + uuidPattern + `))?(?: is)? (?:closed|ended|gone)\.?$`,
 	)
 	agtermSessionUnavailablePattern = regexp.MustCompile(
-		`^(?:(?:error|agtermctl(?: notify)?): )?(?:(?:session|target)(?: (` + uuidPattern + `))?(?: is)? (?:not found|notfound|unknown|unavailable|does not exist)|no (?:matching |such )?(?:session|target)(?: found)?|notfound(?:: (?:session|target)(?: (` + uuidPattern + `))?)?)\.?$`,
+		`^(?:(?:error|agtermctl(?: notify)?): )?(?:(?:session|target)(?: (` + uuidPattern + `))?(?: is)? (?:not found|notfound|unknown|unavailable|does not exist)|no (?:matching |such )?(?:session|target)(?: found|: (` + uuidPattern + `))?|notfound(?:: (?:session|target)(?: (` + uuidPattern + `))?)?)\.?$`,
 	)
 	agtermTemporaryErrorPattern = regexp.MustCompile(
 		`^(?:(?:error|agtermctl(?: notify)?): )?(?:connect\([^()\r\n]+\) failed: (?:no such file or directory|connection refused)(?: (?:\x{2014}|--?) agterm may be stopped or unable to accept connections)?|(?:local )?agterm(?: (?:app|daemon|socket|control socket))?(?: is)? (?:not running|unavailable|unreachable)|failed to connect to (?:the )?(?:local )?agterm(?: (?:app|daemon|socket|control socket))?: (?:connection refused|no such file or directory)|connection refused(?: to (?:the )?(?:local )?agterm(?: (?:app|daemon|socket|control socket))?)?)\.?$`,
