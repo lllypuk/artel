@@ -177,7 +177,7 @@ PYTHON
 
 ```sh
 (cd "$(mktemp -d)" && HOME="$REVIEW_HOME" "$REVMUX" --config-dir="$REVIEW_CONFIG_DIR" config |
-  jq -e '[.profiles[].name] | contains(["hybrid", "hybrid-final"])')
+  jq -e '[.profiles[].name] | (index("hybrid") != null and index("hybrid-final") != null)')
 ```
 
 - `timeout_seconds` defaults to `900` (max `3600`), `max_rounds` defaults to `3` (max `5`), `initial_profile` defaults to `"hybrid"`, `confirm_profile` defaults to `"hybrid-final"`, and `agy_bin` may optionally name an absolute `agy` executable.

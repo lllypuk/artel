@@ -346,6 +346,16 @@ func TestRunnerSymlinkedBinaryAndWorkdirEscapeRejection(t *testing.T) {
 	if res.Outcome != OutcomeError || !strings.Contains(res.Reason, "resolves inside workdir") {
 		t.Fatalf("expected workdir symlink rejection, got %+v", res)
 	}
+
+	tools := t.TempDir()
+	if err := os.Symlink(inWorkdirBin, filepath.Join(tools, "codex")); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Binary = linkPath
+	cfg.PathDirs = []string{tools}
+	if res = Run(t.Context(), cfg, in); res.Outcome != OutcomeError || !strings.Contains(res.Reason, "resolves inside workdir") {
+		t.Fatalf("expected checkout-controlled PATH executable rejection, got %+v", res)
+	}
 }
 
 func TestRunnerCleanupPendingPreservesTypedError(t *testing.T) {

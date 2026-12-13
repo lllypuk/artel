@@ -185,7 +185,12 @@ func validateReviewPathsOverlap(cfg Config, in RunInput, resolvedBins []string) 
 			return errors.New("reviews root overlaps repository or daemon state")
 		}
 	}
+	reviewers, err := reviewerExecutables(cfg)
+	if err != nil {
+		return err
+	}
 	trusted := []string{cfg.ConfigDir, cfg.Home, cfg.Binary, filepath.Dir(cfg.Binary), cfg.AgyBin}
+	trusted = append(trusted, reviewers...)
 	trusted = append(trusted, resolvedBins...)
 	trusted = append(trusted, cfg.PathDirs...)
 	for _, root := range protected {
@@ -243,7 +248,7 @@ func prepareIsolatedDirs(reviewsRoot, requestID string) (cwd, tasksDir, tmpDir s
 	return cwd, tasksDir, tmpDir, nil
 }
 
-func buildRevmuxEnv(cfg Config, tmpDir string) []string {
+func reviewSearchPath(cfg Config) []string {
 	pathParts := make([]string, 0, len(cfg.PathDirs)+4)
 	seen := make(map[string]bool)
 	addDir := func(d string) {
@@ -259,10 +264,44 @@ func buildRevmuxEnv(cfg Config, tmpDir string) []string {
 	for _, std := range []string{"/usr/local/bin", "/usr/bin", "/bin"} {
 		addDir(std)
 	}
+	return pathParts
+}
+
+// Resolve the first executable for each revmux runner using the child's PATH.
+// Uninstalled runners are fine when the selected profile does not use them.
+func reviewerExecutables(cfg Config) ([]string, error) {
+	dirs := reviewSearchPath(cfg)
+	for _, dir := range dirs {
+		if strings.ContainsRune(dir, os.PathListSeparator) {
+			return nil, errors.New("review search directory contains a PATH separator")
+		}
+	}
+	var paths []string
+	for _, name := range []string{"codex", "claude", "pi", "agy"} {
+		if name == "agy" && cfg.AgyBin != "" {
+			continue // Explicit agy_bin is validated with the revmux executable.
+		}
+		for _, dir := range dirs {
+			bin, err := exec.LookPath(filepath.Join(dir, name))
+			if err != nil {
+				continue
+			}
+			resolved, err := filepath.EvalSymlinks(bin)
+			if err != nil {
+				return nil, errors.New("could not resolve reviewer executable")
+			}
+			paths = append(paths, resolved)
+			break
+		}
+	}
+	return paths, nil
+}
+
+func buildRevmuxEnv(cfg Config, tmpDir string) []string {
 	return []string{
 		"HOME=" + cfg.Home,
 		"TMPDIR=" + tmpDir,
-		"PATH=" + strings.Join(pathParts, string(os.PathListSeparator)),
+		"PATH=" + strings.Join(reviewSearchPath(cfg), string(os.PathListSeparator)),
 	}
 }
 
