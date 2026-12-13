@@ -39,7 +39,7 @@ paths:
           description: Current record, page or original mutation receipt
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/WorkRequest'}
+              schema: {$ref: '#/components/schemas/WorkRequestReceipt'}
         default: {$ref: '#/components/responses/Error'}
     get:
       operationId: listWorkRequests
@@ -92,7 +92,7 @@ paths:
           description: Current record, page or original mutation receipt
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/WorkRequest'}
+              schema: {$ref: '#/components/schemas/WorkRequestReceipt'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/close:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
@@ -124,7 +124,7 @@ paths:
           description: Current record, page or original mutation receipt
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/WorkRequest'}
+              schema: {$ref: '#/components/schemas/WorkRequestReceipt'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/result:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
@@ -1058,9 +1058,15 @@ components:
               version: {$ref: '#/components/schemas/Version'}
               revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
     WorkRequest:
+      allOf:
+        - $ref: '#/components/schemas/WorkRequestReceipt'
+        - type: object
+          required: [workspace]
+    WorkRequestReceipt:
+      description: Current responses include workspace. Byte-exact replays of receipts stored before schema v12 can omit it.
       type: object
       additionalProperties: false
-      required: [id, project_id, goal, state, coordinator, workspace, result, created_at]
+      required: [id, project_id, goal, state, coordinator, result, created_at]
       properties:
         id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}

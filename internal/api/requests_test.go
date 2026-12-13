@@ -384,6 +384,13 @@ func TestRequestDirectStartValidationAndReceiptReplayAfterLoss(t *testing.T) {
 			"revision": badClose, "verification": "bad", "card_versions": []string{c1.ID + "@4", c2.ID + "@2"},
 		}, 409)
 	}
+	// A valid branch tip can still exclude one of the completed cards.
+	runGitTest(t, started1.Workspace.Path, "reset", "--soft", commit1)
+	f.call(coord1, "POST", p1+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": commit1, "verification": "missing card 1", "card_versions": []string{c1.ID + "@4", c2.ID + "@2"},
+	}, 409)
+	// Closing with the restored tip must still succeed at the same card versions.
+	runGitTest(t, started1.Workspace.Path, "reset", "--soft", commit2)
 	closeKey1 := uuid.NewV4().String()
 	closeBody1 := f.call(coord1, "POST", p1+"/close", closeKey1, map[string]any{
 		"revision": commit2, "verification": "verified commit2", "card_versions": []string{c1.ID + "@4", c2.ID + "@2"},

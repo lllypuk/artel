@@ -171,19 +171,19 @@ func (t *requestTx) write(query string, value any, args ...any) error {
 
 // RequestMutationPlan describes pre-Git validation results for a request mutation.
 type RequestMutationPlan struct {
-	Replay            *Result
-	NeedsWorkspaceOp  bool
-	Action            string
-	ProjectRoot       string
-	Workspace         RequestWorkspace
-	HasWorkspace      bool
+	Replay           *Result
+	NeedsWorkspaceOp bool
+	Action           string
+	ProjectRoot      string
+	Workspace        RequestWorkspace
+
 	RequireTip        bool
 	EffectiveRevision string
 	CloseCards        []domain.VerifiedCard
 }
 
-// RequestCommitGuard atomically re-verifies Git-validated preconditions
-// inside the SQLite write transaction before committing start, move, or close.
+// RequestCommitGuard rechecks the persisted workspace and close-card snapshots
+// inside the SQLite write transaction. Live Git validation precedes that transaction.
 type RequestCommitGuard struct {
 	RequireReadyWorkspace bool
 	ExpectedWorkspace     *RequestWorkspace
@@ -261,7 +261,6 @@ func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws 
 			Action:           "start",
 			ProjectRoot:      projectRoot,
 			Workspace:        ws,
-			HasWorkspace:     hasWS,
 		}, nil
 	case "move":
 		return t.planMoveAction(in, projectRoot, ws, hasWS)
@@ -294,11 +293,11 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 		effective = c.Revision
 	}
 	return RequestMutationPlan{
-		NeedsWorkspaceOp:  true,
-		Action:            "move",
-		ProjectRoot:       projectRoot,
-		Workspace:         ws,
-		HasWorkspace:      true,
+		NeedsWorkspaceOp: true,
+		Action:           "move",
+		ProjectRoot:      projectRoot,
+		Workspace:        ws,
+
 		RequireTip:        t.Actor != domain.Coordinator && in.State == "review",
 		EffectiveRevision: effective,
 	}, nil
@@ -330,8 +329,8 @@ func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws Requ
 		Action:           "close",
 		ProjectRoot:      projectRoot,
 		Workspace:        ws,
-		HasWorkspace:     true,
-		CloseCards:       cards,
+
+		CloseCards: cards,
 	}, nil
 }
 
