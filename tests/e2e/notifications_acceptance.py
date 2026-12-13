@@ -1,4 +1,5 @@
 """Exercise end-to-end autonomous request events, agterm notify-only receiver, recovery, details, and metrics."""
+from datetime import datetime, timezone
 import http.client
 import json
 import os
@@ -6,6 +7,7 @@ from pathlib import Path
 import re
 import select
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -330,7 +332,12 @@ class NotificationsAcceptance:
         self.daemon_proc = None
         self.watch_proc = None
         self.watch_history = []
+        self.watch_stderr_history = []
         self.receive_proc = None
+        self.receive_history = []
+        self.receive_stderr_history = []
+        self.ambient_agterm_session_id = str(uuid.uuid4())
+        self.ambient_agterm_socket = root / "tmp/ambient.sock"
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True, timeout=5)
@@ -351,7 +358,8 @@ assert sys.argv[5] == "--target", sys.argv
 assert sys.argv[7] == "--socket" and sys.argv[8] == {repr(str(self.agterm_sock))}, sys.argv
 signal_body = sys.argv[2]
 session_id = sys.argv[6]
-env_keys = sorted(os.environ.keys())
+env_map = dict(os.environ)
+env_keys = sorted(env_map.keys())
 
 rules_path = Path({repr(str(self.agterm_rules))})
 lock_path = Path({repr(str(self.agterm_lock))})
@@ -378,6 +386,7 @@ def append_log(exit_code):
         "mode": mode,
         "exit_code": exit_code,
         "env_keys": env_keys,
+        "env": env_map,
     }}
     with open(lock_path, "a+", encoding="utf-8") as lockf:
         fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
@@ -591,22 +600,35 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
 
     def stop_watch(self, check_rc=True):
         if self.watch_proc is not None:
-            recs = self.watch_proc.records()
             self.watch_proc.stop(check_rc=check_rc)
-            self.watch_history.extend(recs)
+            self.watch_history.extend(self.watch_proc.records())
+            err = self.watch_proc.stderr_text()
+            if err:
+                self.watch_stderr_history.append(err)
             self.watch_proc = None
 
-    def all_watch_events(self):
+    def all_watch_records(self):
         current = self.watch_proc.records() if self.watch_proc is not None else []
-        return [ev for _, ev in (self.watch_history + current)]
+        return self.watch_history + current
+
+    def all_watch_events(self):
+        return [ev for _, ev in self.all_watch_records()]
+
+    def all_watch_stderr(self):
+        parts = list(self.watch_stderr_history)
+        if self.watch_proc is not None:
+            err = self.watch_proc.stderr_text()
+            if err:
+                parts.append(err)
+        return "\n".join(parts)
 
     def start_receive(self, receiver_id="e2e-receiver"):
         assert self.receive_proc is None
         recv_env = dict(
             self.env,
             ARTEL_SECRET_CANARY="do-not-leak",
-            AGTERM_SESSION_ID=str(uuid.uuid4()),
-            AGTERM_SOCKET=str(self.root / "tmp/ambient.sock"),
+            AGTERM_SESSION_ID=self.ambient_agterm_session_id,
+            AGTERM_SOCKET=str(self.ambient_agterm_socket),
             ARBITRARY_SECRET_CANARY="do-not-leak",
         )
         self.receive_proc = NdjsonProcess(
@@ -630,13 +652,41 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
     def stop_receive(self, check_rc=True):
         if self.receive_proc is not None:
             self.receive_proc.stop(check_rc=check_rc)
+            self.receive_history.extend(self.receive_proc.records())
+            err = self.receive_proc.stderr_text()
+            if err:
+                self.receive_stderr_history.append(err)
             self.receive_proc = None
+
+    def all_receive_records(self):
+        current = self.receive_proc.records() if self.receive_proc is not None else []
+        return self.receive_history + current
+
+    def all_receive_events(self):
+        return [ev for _, ev in self.all_receive_records()]
+
+    def all_receive_stderr(self):
+        parts = list(self.receive_stderr_history)
+        if self.receive_proc is not None:
+            err = self.receive_proc.stderr_text()
+            if err:
+                parts.append(err)
+        return "\n".join(parts)
 
     def agterm_entries_for(self, session_id, signal=None, kind=None, exit_code=None):
         result = []
+        canaries = ("do-not-leak", self.ambient_agterm_session_id, str(self.ambient_agterm_socket))
         for entry in self.read_agterm_log():
             assert set(entry["env_keys"]).issubset(ALLOWED_CHILD_ENV_KEYS), entry
+            assert not any(k.startswith(("ARTEL_", "AGTERM_")) for k in entry["env_keys"]), entry
+            for key, val in entry["env"].items():
+                for canary in canaries:
+                    assert canary not in val, (key, canary, entry)
             assert SIGNAL_PATTERN.fullmatch(entry["signal"]), entry
+            assert entry["argv"] == [
+                "notify", entry["signal"], "--title", "Artel", "--target", entry["session_id"],
+                "--socket", str(self.agterm_sock),
+            ], entry
             if entry["session_id"] != session_id:
                 continue
             if signal is not None and entry["signal"] != signal:
@@ -659,15 +709,25 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         session_a = str(uuid.uuid4())
         req_a = self.req_cli("create", "--project", self.project, "--goal", "Notify happy path")["id"]
 
-        # Reject legacy codex client and non-UUID session selectors (active/prefix) cleanly.
+        # Reject legacy codex client, legacy receive flags, implicit ambient env selection, and non-UUID session selectors cleanly.
+        bad_env = dict(
+            self.env,
+            AGTERM_SESSION_ID=self.ambient_agterm_session_id,
+            AGTERM_SOCKET=str(self.ambient_agterm_socket),
+        )
         for bad_args in (
             ["bind", "--request", req_a, "--client", "codex", "--session", session_a],
+            ["bind", "--request", req_a, "--client", "agterm"],
             ["bind", "--request", req_a, "--client", "agterm", "--session", "active"],
             ["bind", "--request", req_a, "--client", "agterm", "--session", session_a[:8]],
+            ["receive", "--client", "codex"],
+            ["receive", "--codex-bin", "/bin/true"],
+            ["receive", "--resume"],
+            ["receive", "--window"],
         ):
             res = subprocess.run(
                 [BIN / "artelctl", "notifications", *bad_args, "--endpoint", self.proxy.endpoint, "--token-file", self.token],
-                env=self.env,
+                env=bad_env,
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -756,6 +816,10 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         time.sleep(0.02)
         confirmed = self.notif_cli("confirm", "--notification", notif_a["id"], "--expected-version", str(notif_a["version"]))
         assert confirmed["state"] == "confirmed" and confirmed["confirmed_at"] is not None, confirmed
+        time.sleep(0.05)
+        pre_ans_a = [e for e in self.read_invocations() if e["event"] == "prompt" and e["request_id"] == req_a]
+        assert sum(1 for e in pre_ans_a if e["role"] == "coordinator") == 1, pre_ans_a
+        assert sum(1 for e in pre_ans_a if e["role"] != "coordinator") == 0, pre_ans_a
         time.sleep(0.02)
         self.req_cli("answer", "--request", req_a, "--decision", dec_a, "--choice", "compact")
 
@@ -876,6 +940,12 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         assert show_b["recovery"]["reason"] == "daemon_restart"
         assert "agtermctl notify" in show_b["recovery"]["warning"], show_b
         assert any("resolve" in step for step in show_b["recovery"]["steps"])
+        details_b = self.notif_cli("details", "--notification", notif_b["id"])
+        assert details_b["notification"]["id"] == notif_b["id"], details_b
+        assert details_b["recovery"]["state"] == "unknown" and details_b["recovery"]["reason"] == "daemon_restart", details_b
+        assert details_b["decision"]["question"] == "Pick retry strategy?", details_b
+        assert details_b["decision"]["options"] == ["bounded", "manual"], details_b
+        assert details_b["decision"]["recommendation"] == "bounded", details_b
 
         unk_stats = self.stats_cli("request", "--request", req_b)
         assert unk_stats["decision_delivery"]["unknown_outcome"] == 1
@@ -935,6 +1005,10 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
             "--notification", notif_b["id"],
             "--expected-version", str(queued_b["notification"]["version"]),
         )
+        time.sleep(0.05)
+        pre_ans_b = [e for e in self.read_invocations() if e["event"] == "prompt" and e["request_id"] == req_b]
+        assert sum(1 for e in pre_ans_b if e["role"] == "coordinator") == 1, pre_ans_b
+        assert sum(1 for e in pre_ans_b if e["role"] != "coordinator") == 0, pre_ans_b
         time.sleep(0.02)
         self.req_cli("answer", "--request", req_b, "--decision", dec_b, "--choice", "bounded")
 
@@ -1072,6 +1146,10 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
             )(self.notif_cli("show", "--notification", notif_c2["id"])["notification"]),
         )
         self.notif_cli("confirm", "--notification", notif_c2["id"], "--expected-version", str(queued_c2["version"]))
+        time.sleep(0.05)
+        pre_ans_c2 = [e for e in self.read_invocations() if e["event"] == "prompt" and e["request_id"] == req_c2]
+        assert sum(1 for e in pre_ans_c2 if e["role"] == "coordinator") == 1, pre_ans_c2
+        assert sum(1 for e in pre_ans_c2 if e["role"] != "coordinator") == 0, pre_ans_c2
         time.sleep(0.02)
         self.req_cli("answer", "--request", req_c2, "--decision", dec_c2, "--choice", "safe")
         self.wait_until(
@@ -1130,7 +1208,170 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         assert dd["confirmation_to_answer"]["known_count"] == 3, dd
         assert proj_stats["waits"]["per_request_totals"]["owner_decision_wait_ms"] >= 0
 
-    def scenario_d_auth_and_isolation(self, req_a, notif_a_id):
+    def scenario_d_legacy_codex_and_rebind_safety(self):
+        legacy_codex_session = str(uuid.uuid4())
+        req_legacy = self.req_cli("create", "--project", self.project, "--goal", "Notify quick complete")["id"]
+        done_legacy = self.wait_until(
+            "REQ_LEGACY done",
+            lambda: (lambda r: r if r["state"] == "done" else None)(self.req_cli("show", "--request", req_legacy)),
+        )
+        rev_legacy = done_legacy["result"]["revision"]
+        comp_ev_legacy = self.wait_until(
+            "REQ_LEGACY request_completed in watch",
+            lambda: next(
+                (ev for ev in self.watch_proc.events()
+                 if ev["request_id"] == req_legacy and ev["kind"] == "request_completed"),
+                None,
+            ),
+        )
+        self.wait_until(
+            "watch cursor saved REQ_LEGACY request_completed before legacy SQLite seed",
+            lambda: json.loads(self.watch_cursor.read_text(encoding="utf-8"))["last_seq"] >= comp_ev_legacy["seq"],
+        )
+
+        # Stop live clients and daemon cleanly before seeding a migrated v16 legacy 'codex' row.
+        self.stop_receive()
+        self.stop_watch()
+        self.stop_daemon(self.daemon_proc)
+        self.daemon_proc = None
+
+        legacy_bind_id = str(uuid.uuid4())
+        legacy_notif_id = str(uuid.uuid4())
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        with sqlite3.connect(self.root / "db/artel.sqlite") as db:
+            db.execute(
+                """
+                INSERT INTO request_notification_bindings(
+                    id,request_id,project_id,client,session_id,delivery_mode,status,version,created_at,updated_at,revoked_at
+                ) VALUES(?,?,?,'codex',?,'notify_only','active',1,?,?,NULL)
+                """,
+                (legacy_bind_id, req_legacy, self.project, legacy_codex_session, now_ts, now_ts),
+            )
+            db.execute(
+                """
+                INSERT INTO request_notifications(
+                    id,request_id,project_id,binding_id,binding_version,client,session_id,delivery_mode,
+                    kind,source_id,state,version,attempt_count,revision,event_id,created_at,updated_at
+                ) VALUES(?,?,?,?,1,'codex',?,'notify_only','request_completed',?,'pending',1,0,?,?,?,?)
+                """,
+                (
+                    legacy_notif_id, req_legacy, self.project, legacy_bind_id,
+                    legacy_codex_session, f"request:{req_legacy}", rev_legacy, comp_ev_legacy["event_id"],
+                    now_ts, now_ts,
+                ),
+            )
+            db.commit()
+
+        self.daemon_proc, host, port = self.start_daemon(configured=True)
+        self.proxy.set_upstream(host, port)
+        self.start_watch()
+        self.start_receive("recv-legacy")
+
+        unsupported_ev = self.wait_until(
+            "unsupported_client emitted for legacy codex binding",
+            lambda: next(
+                (
+                    ev for ev in self.receive_proc.events()
+                    if ev.get("type") == "unsupported_client" and ev.get("notification_id") == legacy_notif_id
+                ),
+                None,
+            ),
+        )
+        assert unsupported_ev["client"] == "codex" and unsupported_ev.get("recovery") is not None, unsupported_ev
+        time.sleep(0.2)
+        assert self.agterm_entries_for(legacy_codex_session) == []
+        show_legacy = self.notif_cli("show", "--notification", legacy_notif_id)
+        assert show_legacy["notification"]["state"] == "pending", show_legacy
+        assert show_legacy["notification"]["client"] == "codex", show_legacy
+        assert show_legacy["notification"]["attempt_count"] == 0, show_legacy
+        assert show_legacy["recovery"]["reason"] == "unsupported_client", show_legacy
+        assert self.notif_cli("binding", "--request", req_legacy)["client"] == "codex"
+
+        # Rebind explicitly to an agterm session UUID: supersedes legacy pending record and creates one new agterm notification.
+        session_d1 = str(uuid.uuid4())
+        rebound_1 = self.notif_cli(
+            "bind", "--request", req_legacy, "--client", "agterm", "--session", session_d1, "--expected-version", "1",
+        )
+        assert rebound_1["client"] == "agterm" and rebound_1["session_id"] == session_d1
+        assert rebound_1["version"] == 2 and rebound_1["status"] == "active"
+        sup_legacy = self.notif_cli("show", "--notification", legacy_notif_id)["notification"]
+        assert sup_legacy["state"] == "superseded" and sup_legacy["superseded_reason"] == "binding_changed", sup_legacy
+        assert sup_legacy["attempt_count"] == 0, sup_legacy
+
+        notif_d1 = self.wait_until(
+            "rebound agterm request_completed queued",
+            lambda: (
+                lambda items: items[0] if len(items) == 1 and items[0]["state"] == "queued" else None
+            )(self.notif_cli("list", "--request", req_legacy, "--kind", "request_completed", "--active-only")["notifications"]),
+        )
+        sig_d1 = f"artel:request_completed:{notif_d1['id']}"
+        self.wait_until(
+            "rebound agterm request_completed delivered to session_d1",
+            lambda: self.agterm_entries_for(session_d1, signal=sig_d1, exit_code=0),
+        )
+        assert len(self.agterm_entries_for(session_d1, signal=sig_d1)) == 1
+        assert self.agterm_entries_for(legacy_codex_session) == []
+
+        # Rebinding an already-queued notification to session_d2 must never redirect or duplicate it.
+        session_d2 = str(uuid.uuid4())
+        rebound_2 = self.notif_cli(
+            "bind", "--request", req_legacy, "--client", "agterm", "--session", session_d2, "--expected-version", "2",
+        )
+        assert rebound_2["client"] == "agterm" and rebound_2["session_id"] == session_d2
+        assert rebound_2["version"] == 3 and rebound_2["status"] == "active"
+        time.sleep(0.2)
+        still_d1 = self.notif_cli("show", "--notification", notif_d1["id"])["notification"]
+        assert still_d1["state"] == "queued" and still_d1["session_id"] == session_d1, still_d1
+        assert self.agterm_entries_for(session_d2) == []
+        assert len(self.notif_cli("list", "--request", req_legacy)["notifications"]) == 2
+
+    def scenario_e_auth_and_isolation(self, req_a, notif_a_id):
+        recv_types = {ev.get("type") for ev in self.all_receive_events()}
+        expected_types = {"stream_connected", "queued", "retryable_failure", "unknown", "recovery_required", "unsupported_client"}
+        assert expected_types <= recv_types, (expected_types - recv_types, recv_types)
+
+        owner_token = self.token.read_text(encoding="utf-8").strip()
+        watch_dump = "\n".join(raw for raw, _ in self.all_watch_records()) + "\n" + self.all_watch_stderr()
+        receive_dump = "\n".join(raw for raw, _ in self.all_receive_records()) + "\n" + self.all_receive_stderr()
+        common_forbidden = (
+            owner_token,
+            "do-not-leak",
+            self.ambient_agterm_session_id,
+            str(self.ambient_agterm_socket),
+            "Notify happy path",
+            "Notify block and recovery",
+            "Notify answered before delivery",
+            "Notify late bind open",
+            "Notify quick complete",
+            "Choose output format?",
+            "greeting-format",
+            "compact",
+            "verbose",
+            "Pick retry strategy?",
+            "retry-policy",
+            "bounded",
+            "Use local cache?",
+            "cache-policy",
+            "Select target mode?",
+            "target-mode",
+            "SECRET-VERIFICATION-PROSE-DO-NOT-LEAK",
+            "Resume and finish",
+            "turn ended without a recorded handoff",
+            "partial write",
+            "unexpected failure",
+            "is busy",
+            "aborted",
+        )
+        extra_strict_forbidden = ("manual", "fast", "safe")
+        for secret in common_forbidden:
+            assert secret not in watch_dump, (secret, "watch_dump")
+            assert secret not in receive_dump, (secret, "receive_dump")
+        for secret in extra_strict_forbidden:
+            assert secret not in watch_dump, (secret, "watch_dump")
+        for entry in self.read_agterm_log():
+            argv_and_signal = json.dumps({"argv": entry["argv"], "signal": entry["signal"], "env": entry["env"]})
+            for secret in common_forbidden + extra_strict_forbidden:
+                assert secret not in argv_and_signal, (secret, entry)
         events_page = self.req_cli("events", "--project", self.project, "--after", "0", "--limit", "100")
         all_watch = self.all_watch_events()
         assert events_page["events"] and len(events_page["events"]) == len(all_watch), (len(events_page["events"]), len(all_watch))
@@ -1183,7 +1424,8 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
             req_a, notif_a_id = self.scenario_a_happy_path_and_sse_dedup()
             self.scenario_b_backoff_restart_unknown_block_and_recovery()
             self.scenario_c_answered_before_delivery_and_late_bindings()
-            self.scenario_d_auth_and_isolation(req_a, notif_a_id)
+            self.scenario_d_legacy_codex_and_rebind_safety()
+            self.scenario_e_auth_and_isolation(req_a, notif_a_id)
         finally:
             self.stop_receive(check_rc=False)
             self.stop_watch(check_rc=False)
@@ -1197,4 +1439,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="artel-notify-e2e-") as directory:
         os.umask(0o077)
         NotificationsAcceptance(Path(directory).resolve()).run()
-    print("Notifications E2E acceptance passed (SSE stream, agterm notify_only, reconnect dedup, SIGKILL recovery, late bind, details, metrics, auth)")
+    print("Notifications E2E acceptance passed (SSE stream, agterm notify_only, opaque signal/env zero-leakage, legacy codex rejection, reconnect dedup, SIGKILL recovery, late bind, details, metrics, auth)")

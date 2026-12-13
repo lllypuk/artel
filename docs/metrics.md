@@ -72,9 +72,9 @@ At `as_of`, `live` exposes five operational queues/states plus summary counts:
 
 ## Decision Delivery Latency (`decision_delivery`)
 
-`ProjectMetricsReport` and `RequestMetricsReport` include `decision_delivery` (`DecisionDeliveryMetrics`, backed by schema v15 `request_notifications` and `request_notification_attempts`) alongside unchanged `waits.owner_decision_wait_ms`. Counts are computed per owner decision, not per delivery attempt:
+`ProjectMetricsReport` and `RequestMetricsReport` include `decision_delivery` (`DecisionDeliveryMetrics`, backed by schema v16 `request_notifications` and `request_notification_attempts`) alongside unchanged `waits.owner_decision_wait_ms`. Counts are computed per owner decision, not per delivery attempt:
 
-- **Explicit confirmation boundary**: Only explicit confirmation (`confirmed_at <= answered_at` within the reporting boundary) produces confirmed durations (`time_to_confirmation` and `confirmation_to_answer`). `codex queue` success (`queued`) and answering a decision directly without confirmation do not populate `confirmed_at`.
+- **Explicit confirmation boundary**: Only explicit confirmation (`confirmed_at <= answered_at` within the reporting boundary) produces confirmed durations (`time_to_confirmation` and `confirmation_to_answer`). External client acceptance (for example, `agtermctl notify` exit `0`, which records `queued`) and answering a decision directly without confirmation do not populate `confirmed_at`.
 - **Non-negative late confirmations**: If confirmation arrives after `answered_at`, the decision is classified as `answered_before_confirmation` (`unconfirmed_decisions`), avoiding negative `confirmation_to_answer` durations.
 - **Period attribution and `null` semantics**:
   - Decisions created in `[from, to)` contribute to `total_decisions`, `confirmed_decisions` / `unconfirmed_decisions`, and `time_to_confirmation` (`known_count` / `unknown_count`, measuring `confirmed_at - decision.created_at`).

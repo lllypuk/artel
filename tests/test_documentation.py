@@ -22,16 +22,49 @@ PLAN_RUNNER_ARGS = re.compile(
 
 
 class DocumentationTests(unittest.TestCase):
+    @staticmethod
+    def _github_anchors(path: Path):
+        anchors = set()
+        counts = {}
+        in_code = False
+        for line in path.read_text().splitlines():
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code:
+                continue
+            match = re.match(r"^#{1,6}\s+(.*)$", line)
+            if not match:
+                continue
+            heading = match.group(1).strip()
+            heading = re.sub(r"`", "", heading)
+            heading = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading)
+            slug = heading.lower()
+            slug = re.sub(r"[^\w\s-]", "", slug, flags=re.UNICODE)
+            slug = re.sub(r"\s", "-", slug)
+            if slug in counts:
+                counts[slug] += 1
+                anchors.add(f"{slug}-{counts[slug]}")
+            else:
+                counts[slug] = 0
+                anchors.add(slug)
+        return anchors
+
     def test_active_document_links_resolve(self):
         for name in (*INSTRUCTIONS, "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
                      "docs/metrics.md", "docs/plans/README.md", "docs/plans/completed/README.md",
                      "docs/screenshots/README.md", "docs/legacy-cleanup.md",
                      "docs/architecture/README.md", "tests/e2e/README.md"):
-            text = (ROOT / name).read_text()
+            doc_path = ROOT / name
+            text = doc_path.read_text()
             for target in re.findall(r"\]\(([^)]+)\)", text):
                 if "://" not in target:
                     with self.subTest(document=name, target=target):
-                        self.assertTrue(((ROOT / name).parent / target.split("#")[0]).exists())
+                        file_part, _, anchor = target.partition("#")
+                        resolved = (doc_path.parent / file_part) if file_part else doc_path
+                        self.assertTrue(resolved.exists())
+                        if anchor and resolved.is_file() and resolved.suffix == ".md":
+                            self.assertIn(anchor, self._github_anchors(resolved))
 
     def test_instruction_document_paths_resolve(self):
         for name in INSTRUCTIONS:
