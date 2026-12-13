@@ -62,6 +62,8 @@ CREATE INDEX IF NOT EXISTS request_notifications_request_seq ON request_notifica
 CREATE INDEX IF NOT EXISTS request_notifications_project_seq ON request_notifications(project_id, seq);
 CREATE INDEX IF NOT EXISTS request_notifications_decision ON request_notifications(decision_id) WHERE decision_id != '';
 CREATE INDEX IF NOT EXISTS request_notifications_binding_state ON request_notifications(binding_id, state);
+CREATE UNIQUE INDEX IF NOT EXISTS request_notifications_one_delivering_per_session
+ ON request_notifications(client, session_id) WHERE state='delivering';
 
 CREATE TABLE IF NOT EXISTS request_notification_attempts (
  id TEXT PRIMARY KEY,

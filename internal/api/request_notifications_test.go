@@ -1,11 +1,17 @@
 package api
 
 import (
+	"bytes"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 	"uuid"
+
+	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
+	"github.com/getkin/kin-openapi/routers/legacy"
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -335,4 +341,218 @@ func callOwnerRaw(t *testing.T, handler http.Handler, cred app.RequestCredential
 		handler.ServeHTTP(w, r)
 	})
 	return request(t, h, method, path, body, key, status)
+}
+
+func validateAttemptBodyContract(t *testing.T, router routers.Router, notifID, attemptID, body string) error {
+	t.Helper()
+	path := "/acp/v1/notifications/" + notifID + "/attempts/" + attemptID
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewBufferString(body))
+	r.URL.Scheme = "http"
+	r.URL.Host = "127.0.0.1:7331"
+	r.Host = r.URL.Host
+	r.Header.Set("Idempotency-Key", uuid.NewV4().String())
+	r.Header.Set("Content-Type", "application/json")
+	route, params, err := router.FindRoute(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return openapi3filter.ValidateRequest(t.Context(), &openapi3filter.RequestValidationInput{
+		Request: r, PathParams: params, Route: route,
+		Options: &openapi3filter.Options{AuthenticationFunc: openapi3filter.NoopAuthenticationFunc},
+	})
+}
+
+func setupNotificationAttemptHTTPTarget(t *testing.T, f workAPI, marker string) (bind domain.NotificationBinding, notif domain.RequestNotification) {
+	t.Helper()
+	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": f.project, "goal": "Attempt contract " + marker,
+	}, 200))
+	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, 200))
+	f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200)
+	bind = workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+		"client": "codex", "session_id": uuid.NewV4().String(),
+	}, 200))
+	f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/decisions", uuid.NewV4().String(), map[string]any{
+		"question": "Q", "scope": "S", "options": []string{"A", "B"}, "recommendation": "A",
+	}, 200)
+	page := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+bind.ID, "", nil, 200))
+	return bind, page.Notifications[0]
+}
+
+func TestRecordNotificationAttemptContractAndValidation(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: strings.Repeat("e", 64)}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	f.project, _, _ = gitEventProject(t, f.store)
+
+	router, err := legacy.NewRouter(contract(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind, n := setupNotificationAttemptHTTPTarget(t, f, "main")
+	claimed := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+n.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": n.Version, "binding_id": bind.ID, "session_id": bind.SessionID,
+	}, 200))
+	path := "/acp/v1/notifications/" + n.ID + "/attempts/" + claimed.Attempt.ID
+
+	invalidBodies := []string{
+		`{}`,
+		`{"outcome":"invalid"}`,
+		`{"outcome":"retryable_failure"}`,
+		`{"outcome":"retryable_failure","failure_reason":""}`,
+		`{"outcome":"retryable_failure","failure_reason":null}`,
+		`{"outcome":"retryable_failure","failure_reason":"bogus"}`,
+		`{"outcome":"retryable_failure","failure_reason":"session_busy","unknown_reason":"timeout"}`,
+		`{"outcome":"retryable_failure","failure_reason":"session_busy","unknown_reason":""}`,
+		`{"outcome":"unknown","failure_reason":"session_busy"}`,
+		`{"outcome":"unknown","failure_reason":""}`,
+		`{"outcome":"unknown","unknown_reason":""}`,
+		`{"outcome":"unknown","unknown_reason":null}`,
+		`{"outcome":"unknown","unknown_reason":"daemon_restart"}`,
+		`{"outcome":"queued","failure_reason":"session_busy"}`,
+		`{"outcome":"queued","failure_reason":""}`,
+		`{"outcome":"queued","unknown_reason":"timeout"}`,
+		`{"outcome":"queued","unknown_reason":""}`,
+		`{"outcome":"confirmed","failure_reason":"temporary_error"}`,
+		`{"outcome":"confirmed","unknown_reason":"interrupted"}`,
+	}
+	for _, raw := range invalidBodies {
+		if err := validateAttemptBodyContract(t, router, n.ID, claimed.Attempt.ID, raw); err == nil {
+			t.Fatalf("expected OpenAPI schema rejection for %s", raw)
+		}
+		callOwnerRaw(t, f.handler, f.owner, "POST", path, raw, uuid.NewV4().String(), 400)
+	}
+
+	assertValidAttemptBodiesContractAndHTTP(t, f, router, bind, claimed)
+}
+
+func assertValidAttemptBodiesContractAndHTTP(t *testing.T, f workAPI, router routers.Router, bind domain.NotificationBinding, first domain.NotificationClaimResult) {
+	t.Helper()
+	validPayloads := []struct {
+		body            string
+		wantNextPending bool
+	}{
+		{body: `{"outcome":"retryable_failure","failure_reason":"session_busy"}`, wantNextPending: true},
+		{body: `{"outcome":"queued"}`},
+	}
+	cur := first
+	for i, tc := range validPayloads {
+		if err := validateAttemptBodyContract(t, router, cur.Notification.ID, cur.Attempt.ID, tc.body); err != nil {
+			t.Fatalf("expected OpenAPI acceptance for %s: %v", tc.body, err)
+		}
+		res := workDecode[domain.NotificationClaimResult](t, callOwnerRaw(t, f.handler, f.owner, "POST",
+			"/acp/v1/notifications/"+cur.Notification.ID+"/attempts/"+cur.Attempt.ID, tc.body, uuid.NewV4().String(), 200))
+		if tc.wantNextPending && i+1 < len(validPayloads) {
+			cur = workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+res.Notification.ID+"/claim", uuid.NewV4().String(), map[string]any{
+				"expected_version": res.Notification.Version, "binding_id": bind.ID, "session_id": bind.SessionID,
+			}, 200))
+		}
+	}
+
+	for _, body := range []string{
+		`{"outcome":"unknown"}`,
+		`{"outcome":"unknown","unknown_reason":"timeout"}`,
+		`{"outcome":"confirmed"}`,
+	} {
+		bItem, nItem := setupNotificationAttemptHTTPTarget(t, f, "valid")
+		cItem := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+nItem.ID+"/claim", uuid.NewV4().String(), map[string]any{
+			"expected_version": nItem.Version, "binding_id": bItem.ID, "session_id": bItem.SessionID,
+		}, 200))
+		if err := validateAttemptBodyContract(t, router, nItem.ID, cItem.Attempt.ID, body); err != nil {
+			t.Fatalf("expected OpenAPI acceptance for %s: %v", body, err)
+		}
+		callOwnerRaw(t, f.handler, f.owner, "POST", "/acp/v1/notifications/"+nItem.ID+"/attempts/"+cItem.Attempt.ID, body, uuid.NewV4().String(), 200)
+	}
+}
+
+func TestNotificationArchivedUnbindAndSessionSerializationHTTP(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: strings.Repeat("f", 64)}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	f.project, _, _ = gitEventProject(t, f.store)
+
+	// Archive project -> PUT forbidden (409), non-owner DELETE -> 401, owner DELETE -> 200 + replay + stale claim 409.
+	reqArch := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": f.project, "goal": "Archived unbind",
+	}, 200))
+	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqArch.ID+"/credentials/coordinator", "", nil, 200))
+	f.call(coord, "POST", "/acp/v1/requests/"+reqArch.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200)
+	sessArch := uuid.NewV4().String()
+	bArch := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+reqArch.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+		"client": "codex", "session_id": sessArch,
+	}, 200))
+	f.call(coord, "POST", "/acp/v1/requests/"+reqArch.ID+"/decisions", uuid.NewV4().String(), map[string]any{
+		"question": "Q", "scope": "S", "options": []string{"A", "B"}, "recommendation": "A",
+	}, 200)
+	nArch := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+bArch.ID, "", nil, 200)).Notifications[0]
+
+	callOwnerRaw(t, f.handler, f.owner, "PATCH", "/v1/projects/"+f.project, `{"archived":true,"expected_version":1}`, uuid.NewV4().String(), 200)
+	callOwnerRaw(t, f.handler, coord, "DELETE", "/acp/v1/requests/"+reqArch.ID+"/notification-binding?expected_version=1", "", uuid.NewV4().String(), 401)
+	f.call(f.owner, "PUT", "/acp/v1/requests/"+reqArch.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+		"client": "codex", "session_id": uuid.NewV4().String(), "expected_version": 1,
+	}, 409)
+	callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/requests/"+reqArch.ID+"/notification-binding?expected_version=99", "", uuid.NewV4().String(), 409)
+
+	delKey := uuid.NewV4().String()
+	del1 := callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/requests/"+reqArch.ID+"/notification-binding?expected_version=1", "", delKey, 200)
+	del2 := callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/requests/"+reqArch.ID+"/notification-binding?expected_version=1", "", delKey, 200)
+	if !bytes.Equal(del1, del2) {
+		t.Fatalf("archived DELETE replay mismatch: %s vs %s", del1, del2)
+	}
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+nArch.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": nArch.Version, "binding_id": bArch.ID, "session_id": sessArch,
+	}, 409)
+	f.call(f.owner, "PUT", "/acp/v1/requests/"+reqArch.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+		"client": "codex", "session_id": uuid.NewV4().String(),
+	}, 409)
+
+	assertHTTPSessionSerializationAcrossRequests(t, f)
+}
+
+func assertHTTPSessionSerializationAcrossRequests(t *testing.T, f workAPI) {
+	t.Helper()
+	sessShared := uuid.NewV4().String()
+	sessOther := uuid.NewV4().String()
+
+	spawnPending := func(sessID string) (domain.NotificationBinding, domain.RequestNotification) {
+		p, _, _ := gitEventProject(t, f.store)
+		req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+			"project_id": p, "goal": "Serialize",
+		}, 200))
+		coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, 200))
+		f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200)
+		b := workDecode[domain.NotificationBinding](t, f.call(f.owner, "PUT", "/acp/v1/requests/"+req.ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+			"client": "codex", "session_id": sessID,
+		}, 200))
+		f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/decisions", uuid.NewV4().String(), map[string]any{
+			"question": "Q", "scope": "S", "options": []string{"A", "B"}, "recommendation": "A",
+		}, 200)
+		page := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?binding_id="+b.ID, "", nil, 200))
+		return b, page.Notifications[0]
+	}
+
+	b1, n1 := spawnPending(sessShared)
+	b2, n2 := spawnPending(sessShared)
+	b3, n3 := spawnPending(sessOther)
+
+	c1 := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+n1.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": n1.Version, "binding_id": b1.ID, "session_id": sessShared,
+	}, 200))
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+n2.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": n2.Version, "binding_id": b2.ID, "session_id": sessShared,
+	}, 409)
+	det2 := workDecode[domain.RequestNotificationDetail](t, f.call(f.owner, "GET", "/acp/v1/notifications/"+n2.ID, "", nil, 200))
+	if det2.Notification.State != domain.NotificationStatePending || det2.Notification.Version != 1 || det2.Notification.AttemptCount != 0 || len(det2.Attempts) != 0 {
+		t.Fatalf("busy session claim mutated n2: %+v", det2)
+	}
+
+	c3 := workDecode[domain.NotificationClaimResult](t, f.call(f.owner, "POST", "/acp/v1/notifications/"+n3.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": n3.Version, "binding_id": b3.ID, "session_id": sessOther,
+	}, 200))
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+n3.ID+"/attempts/"+c3.Attempt.ID, uuid.NewV4().String(), map[string]any{"outcome": "queued"}, 200)
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+n1.ID+"/attempts/"+c1.Attempt.ID, uuid.NewV4().String(), map[string]any{"outcome": "queued"}, 200)
+
+	f.call(f.owner, "POST", "/acp/v1/notifications/"+n2.ID+"/claim", uuid.NewV4().String(), map[string]any{
+		"expected_version": n2.Version, "binding_id": b2.ID, "session_id": sessShared,
+	}, 200)
 }

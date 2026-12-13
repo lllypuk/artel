@@ -481,12 +481,7 @@ func (s *Store) DeleteNotificationBinding(ctx context.Context, requestID, key st
 	if res, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return res, err
 	}
-	req, err := loadWorkRequestTx(ctx, tx, requestID)
-	if err != nil {
-		return Result{}, err
-	}
-	t := requestTx{ctx: ctx, tx: tx}
-	if err := t.writableProject(req.ProjectID); err != nil {
+	if _, err := loadWorkRequestTx(ctx, tx, requestID); err != nil {
 		return Result{}, err
 	}
 	latest, found, err := loadLatestBindingTx(ctx, tx, requestID)
@@ -1291,6 +1286,17 @@ func checkNotificationClaimPreconditionsTx(ctx context.Context, tx *sql.Tx, n do
 	}
 	if !active {
 		return domain.Conflict("notification source is no longer active")
+	}
+	var sessionBusy bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(
+ SELECT 1 FROM request_notifications
+ WHERE client=? AND session_id=? AND state='delivering'
+)`, n.Client, n.SessionID).Scan(&sessionBusy); err != nil {
+		return err
+	}
+	if sessionBusy {
+		return domain.Conflict("another delivery is already in progress for this session")
 	}
 	return nil
 }

@@ -517,7 +517,9 @@ paths:
       description: >-
         Owner-only revocation of the active notification binding for a request. Increments binding
         version, supersedes unstarted pending notifications, and preserves any in-flight, unknown,
-        queued, confirmed, or dismissed notifications on the revoked binding.
+        queued, confirmed, or dismissed notifications on the revoked binding. Allowed even when
+        the owning project is archived (while creating or updating bindings remains rejected on
+        archived projects).
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -581,9 +583,12 @@ paths:
       description: >-
         Owner-only atomic claim of one pending notification for delivery. Checks expected_version,
         exact binding_id and session_id match, active binding status, absence of superseded_at,
-        and live source freshness (decision still open, block still active, or request done) inside
-        one immediate SQLite transaction before transitioning pending -> delivering and creating a
-        unique attempt record.
+        live source freshness (decision still open, block still active, or request done), and
+        cross-request per-session serialization (client, session_id must not already have a
+        delivering notification anywhere in arteld) inside one immediate SQLite transaction before
+        transitioning pending -> delivering and creating a unique attempt record. Returns HTTP 409
+        conflict without creating an attempt or mutating pending state/version when that session
+        is already delivering, while other sessions proceed independently.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -1813,14 +1818,31 @@ components:
       properties:
         notification: {$ref: '#/components/schemas/RequestNotification'}
         attempt: {$ref: '#/components/schemas/NotificationAttempt'}
-    RecordNotificationAttempt:
+    RecordNotificationAttemptRetryableFailure:
+      type: object
+      additionalProperties: false
+      required: [outcome, failure_reason]
+      properties:
+        outcome: {type: string, enum: [retryable_failure]}
+        failure_reason: {type: string, enum: [session_busy, session_closed, session_unavailable, client_unavailable, temporary_error]}
+    RecordNotificationAttemptUnknown:
       type: object
       additionalProperties: false
       required: [outcome]
       properties:
-        outcome: {type: string, enum: [retryable_failure, unknown, queued, confirmed]}
-        failure_reason: {type: string, enum: [session_busy, session_closed, session_unavailable, client_unavailable, temporary_error]}
+        outcome: {type: string, enum: [unknown]}
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_exit, receiver_disconnected]}
+    RecordNotificationAttemptDelivered:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {type: string, enum: [queued, confirmed]}
+    RecordNotificationAttempt:
+      oneOf:
+        - {$ref: '#/components/schemas/RecordNotificationAttemptRetryableFailure'}
+        - {$ref: '#/components/schemas/RecordNotificationAttemptUnknown'}
+        - {$ref: '#/components/schemas/RecordNotificationAttemptDelivered'}
     ConfirmNotification:
       type: object
       additionalProperties: false

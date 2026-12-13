@@ -1133,3 +1133,160 @@ func assertStoreNotificationPagesAndBounds(t *testing.T, s *Store, notifID strin
 		}
 	}
 }
+
+func TestDeleteNotificationBindingArchivedProject(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	reqID := b.startWithReadyWorkspace()
+	sessID := uuid.NewV4().String()
+	bind := mustPutBinding(t, b.s, reqID, sessID, nil)
+	mustAskDecision(t, b, reqID, "arch-unbind")
+	n := mustListNotifs(t, b.s, NotificationQuery{RequestID: reqID}).Notifications[0]
+
+	archiveProject(t, b.s, b.projectID, true)
+
+	_, err := b.s.PutNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), PutNotificationBindingInput{
+		Client: domain.NotificationClientCodex, SessionID: uuid.NewV4().String(), ExpectedVersion: &bind.Version,
+	})
+	assertDomainErrorCode(t, err, "conflict")
+
+	badVer := bind.Version + 1
+	_, err = b.s.DeleteNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), &badVer)
+	assertDomainErrorCode(t, err, "conflict")
+
+	delKey := uuid.NewV4().String()
+	res1, err := b.s.DeleteNotificationBinding(t.Context(), reqID, delKey, &bind.Version)
+	if err != nil {
+		t.Fatalf("DeleteNotificationBinding in archived project: %v", err)
+	}
+	res2, err := b.s.DeleteNotificationBinding(t.Context(), reqID, delKey, &bind.Version)
+	if err != nil || string(res1.Body) != string(res2.Body) {
+		t.Fatalf("archived delete replay mismatch: %s vs %s err=%v", res1.Body, res2.Body, err)
+	}
+	_, err = b.s.DeleteNotificationBinding(t.Context(), reqID, delKey, nil)
+	assertDomainErrorCode(t, err, "conflict")
+
+	var revoked domain.NotificationBinding
+	if err := json.Unmarshal(res1.Body, &revoked); err != nil {
+		t.Fatal(err)
+	}
+	if revoked.Status != domain.NotificationBindingRevoked || revoked.Version != 2 {
+		t.Fatalf("unexpected revoked binding: %+v", revoked)
+	}
+	assertArchivedUnbindSupersedesPendingAndBlocksClaim(t, b.s, reqID, sessID, n)
+}
+
+func assertArchivedUnbindSupersedesPendingAndBlocksClaim(t *testing.T, s *Store, reqID, sessID string, n domain.RequestNotification) {
+	t.Helper()
+	det, err := s.GetNotification(t.Context(), n.ID)
+	if err != nil || det.Notification.State != domain.NotificationStateSuperseded ||
+		det.Notification.SupersededReason != domain.NotificationSupersededBindingRevoked {
+		t.Fatalf("pending not superseded on archived unbind: %+v err=%v", det, err)
+	}
+	_, err = s.ClaimNotification(t.Context(), n.ID, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: n.Version, BindingID: n.BindingID, SessionID: sessID,
+	})
+	assertDomainErrorCode(t, err, "conflict")
+	_, err = s.PutNotificationBinding(t.Context(), reqID, uuid.NewV4().String(), PutNotificationBindingInput{
+		Client: domain.NotificationClientCodex, SessionID: uuid.NewV4().String(),
+	})
+	assertDomainErrorCode(t, err, "conflict")
+}
+
+func TestClaimNotificationSerializesSameSessionAcrossRequests(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	sessShared := uuid.NewV4().String()
+	sessOther := uuid.NewV4().String()
+	req1 := b.startWithReadyWorkspace()
+	mustPutBinding(t, b.s, req1, sessShared, nil)
+	mustAskDecision(t, b, req1, "shared-1")
+	n1 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req1}).Notifications[0]
+
+	req2 := b.startWithReadyWorkspace()
+	mustPutBinding(t, b.s, req2, sessShared, nil)
+	mustAskDecision(t, b, req2, "shared-2")
+	n2 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req2}).Notifications[0]
+
+	req3 := b.startWithReadyWorkspace()
+	mustPutBinding(t, b.s, req3, sessOther, nil)
+	mustAskDecision(t, b, req3, "other-1")
+	n3 := mustListNotifs(t, b.s, NotificationQuery{RequestID: req3}).Notifications[0]
+
+	winner, loser := raceSharedSessionClaim(t, b.s, n1, n2, sessShared)
+	assertNotifUntouchedPending(t, b.s, loser.ID)
+
+	// Repeat sequential claim on loser while winner is still delivering -> 409 conflict without mutating loser.
+	_, err := b.s.ClaimNotification(t.Context(), loser.ID, uuid.NewV4().String(), ClaimNotificationInput{
+		ExpectedVersion: loser.Version, BindingID: loser.BindingID, SessionID: sessShared, ReceiverID: "rx-seq",
+	})
+	assertDomainErrorCode(t, err, "conflict")
+	assertNotifUntouchedPending(t, b.s, loser.ID)
+
+	// Different session proceeds concurrently with zero interference.
+	cOther := mustClaimNotif(t, b.s, n3, "rx-other")
+	mustRecordAttempt(t, b.s, n3.ID, cOther.Attempt.ID, RecordNotificationAttemptInput{Outcome: domain.NotificationAttemptQueued})
+
+	// Finish winner -> loser becomes claimable with unchanged version=1.
+	mustRecordAttempt(t, b.s, winner.Notification.ID, winner.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptQueued,
+	})
+	cLoser := mustClaimNotif(t, b.s, loser, "rx-loser")
+	// Resolve delivering -> unknown also frees the session slot for subsequent claims.
+	mustResolveNotif(t, b.s, loser.ID, domain.NotificationResolveUnknown, cLoser.Notification.Version)
+	mustAskDecision(t, b, req1, "shared-next")
+	nextShared := mustListNotifs(t, b.s, NotificationQuery{RequestID: req1, State: domain.NotificationStatePending}).Notifications[0]
+	cNext := mustClaimNotif(t, b.s, nextShared, "rx-next")
+	mustRecordAttempt(t, b.s, nextShared.ID, cNext.Attempt.ID, RecordNotificationAttemptInput{
+		Outcome: domain.NotificationAttemptRetryableFailure, FailureReason: domain.NotificationFailureSessionBusy,
+	})
+	mustClaimNotif(t, b.s, mustListNotifs(t, b.s, NotificationQuery{RequestID: req1, State: domain.NotificationStatePending}).Notifications[0], "rx-after-retry")
+}
+
+func raceSharedSessionClaim(t *testing.T, s *Store, n1, n2 domain.RequestNotification, sessID string) (domain.NotificationClaimResult, domain.RequestNotification) {
+	t.Helper()
+	type outcome struct {
+		res domain.NotificationClaimResult
+		n   domain.RequestNotification
+		err error
+	}
+	inputs := []domain.RequestNotification{n1, n2}
+	results := make([]outcome, 2)
+	var wg sync.WaitGroup
+	for i, target := range inputs {
+		wg.Add(1)
+		go func(idx int, item domain.RequestNotification) {
+			defer wg.Done()
+			res, err := s.ClaimNotification(t.Context(), item.ID, uuid.NewV4().String(), ClaimNotificationInput{
+				ExpectedVersion: item.Version, BindingID: item.BindingID, SessionID: sessID, ReceiverID: fmt.Sprintf("rx-%d", idx),
+			})
+			var parsed domain.NotificationClaimResult
+			if err == nil {
+				_ = json.Unmarshal(res.Body, &parsed)
+			}
+			results[idx] = outcome{res: parsed, n: item, err: err}
+		}(i, target)
+	}
+	wg.Wait()
+	switch {
+	case results[0].err == nil && results[1].err != nil:
+		assertDomainErrorCode(t, results[1].err, "conflict")
+		return results[0].res, results[1].n
+	case results[1].err == nil && results[0].err != nil:
+		assertDomainErrorCode(t, results[0].err, "conflict")
+		return results[1].res, results[0].n
+	default:
+		t.Fatalf("expected 1 winner and 1 conflict: r0=%+v r1=%+v", results[0], results[1])
+		return domain.NotificationClaimResult{}, domain.RequestNotification{}
+	}
+}
+
+func assertNotifUntouchedPending(t *testing.T, s *Store, notifID string) {
+	t.Helper()
+	det, err := s.GetNotification(t.Context(), notifID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if det.Notification.State != domain.NotificationStatePending || det.Notification.Version != 1 ||
+		det.Notification.AttemptCount != 0 || len(det.Attempts) != 0 {
+		t.Fatalf("busy session mutated pending notification: %+v", det)
+	}
+}

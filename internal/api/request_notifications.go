@@ -342,6 +342,47 @@ func handleClaimNotification(w http.ResponseWriter, r *http.Request, s *store.St
 	sendStoreResult(w, res, err)
 }
 
+func parseRecordNotificationAttemptJSON(w http.ResponseWriter, r *http.Request) (store.RecordNotificationAttemptInput, bool) {
+	var raw struct {
+		Outcome       string  `json:"outcome"`
+		FailureReason *string `json:"failure_reason"`
+		UnknownReason *string `json:"unknown_reason"`
+	}
+	if !decodeResultJSON(w, r, &raw, []string{"outcome", "failure_reason", "unknown_reason"}, []string{"outcome"}) {
+		return store.RecordNotificationAttemptInput{}, false
+	}
+	in := store.RecordNotificationAttemptInput{Outcome: raw.Outcome}
+	switch raw.Outcome {
+	case domain.NotificationAttemptRetryableFailure:
+		if raw.FailureReason == nil || raw.UnknownReason != nil {
+			publicError(w, domain.Invalid("failure_reason required and unknown_reason invalid for retryable_failure"))
+			return store.RecordNotificationAttemptInput{}, false
+		}
+		in.FailureReason = *raw.FailureReason
+	case domain.NotificationAttemptUnknown:
+		if raw.FailureReason != nil {
+			publicError(w, domain.Invalid("failure_reason is only valid for retryable_failure"))
+			return store.RecordNotificationAttemptInput{}, false
+		}
+		if raw.UnknownReason != nil {
+			if *raw.UnknownReason == "" {
+				publicError(w, domain.Invalid("invalid unknown_reason"))
+				return store.RecordNotificationAttemptInput{}, false
+			}
+			in.UnknownReason = *raw.UnknownReason
+		}
+	case domain.NotificationAttemptQueued, domain.NotificationAttemptConfirmed:
+		if raw.FailureReason != nil || raw.UnknownReason != nil {
+			publicError(w, domain.Invalid("failure_reason and unknown_reason are invalid for this outcome"))
+			return store.RecordNotificationAttemptInput{}, false
+		}
+	default:
+		publicError(w, domain.Invalid("invalid attempt outcome"))
+		return store.RecordNotificationAttemptInput{}, false
+	}
+	return in, true
+}
+
 func handleRecordNotificationAttempt(w http.ResponseWriter, r *http.Request, s *store.Store) {
 	m, ok := requireOwnerNoQueryMutation(w, r)
 	if !ok {
@@ -353,8 +394,8 @@ func handleRecordNotificationAttempt(w http.ResponseWriter, r *http.Request, s *
 		publicError(w, domain.Invalid("canonical notification and attempt UUIDs required"))
 		return
 	}
-	var in store.RecordNotificationAttemptInput
-	if !decodeResultJSON(w, r, &in, []string{"outcome", "failure_reason", "unknown_reason"}, []string{"outcome"}) {
+	in, ok := parseRecordNotificationAttemptJSON(w, r)
+	if !ok {
 		return
 	}
 	res, err := s.RecordNotificationAttempt(r.Context(), notifID, attemptID, m.Key, in)
