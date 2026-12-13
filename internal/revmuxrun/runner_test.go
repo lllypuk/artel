@@ -303,7 +303,8 @@ func TestRunnerDegradedErrorAndPathEscape(t *testing.T) {
 func TestRunnerTimeoutReapsGrandchild(t *testing.T) {
 	modeFile, cfg, in, reviewsRoot, reqID := setupRunnerTestFixture(t)
 	in.RevmuxRun = "05-timeout"
-	cfg.Timeout = 1500 * time.Millisecond
+	// Keep the fixture’s five-second budget. Race builds also wait for the
+	// new and config supervisors to exit before the review starts.
 	if err := os.WriteFile(modeFile, []byte("timeout"), 0o600); err != nil {
 		t.Fatal(err)
 	}

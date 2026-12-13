@@ -924,7 +924,7 @@ func TestReviewFailClosedMissingConfigExit2AndTimeout(t *testing.T) {
 		}
 		reqID, _, tip, _, cv := env.prepareCards(1, false)
 		env.requestReview(reqID, tip, "v", "", cv)
-		rv := env.runWorkerUntilReviewRound(reqID, 1, env.defaultReviewConfig(3, 3*time.Second))
+		rv := env.runWorkerUntilReviewRound(reqID, 1, env.defaultReviewConfig(3, 5*time.Second))
 		if rv.State != domain.RequestReviewError || rv.ExitCode != nil {
 			t.Fatalf("expected timeout error with nil ExitCode, got %+v", rv)
 		}
