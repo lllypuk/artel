@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -22,7 +23,7 @@ type RequestWorkspaces struct {
 	store   *store.Store
 	manager worktree.Manager
 	mu      sync.Mutex
-	locks   map[string]*sync.Mutex
+	locks   map[string]chan struct{}
 }
 
 // NewRequestWorkspaces constructs a RequestWorkspaces backed by s and dataDir.
@@ -38,7 +39,7 @@ func NewRequestWorkspaces(s *store.Store, dataDir string, forbiddenRoots ...stri
 			DataDir:        dataDir,
 			ForbiddenRoots: slices.Clone(forbiddenRoots),
 		},
-		locks: make(map[string]*sync.Mutex),
+		locks: make(map[string]chan struct{}),
 	}
 }
 
@@ -49,27 +50,35 @@ func GrantDirectory(dataDir, instance string) string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("artel-acp-%x", key[:16]))
 }
 
-func (w *RequestWorkspaces) lockPath(projectRoot string) func() {
+// WorkspaceTimeout bounds manual workspace operations, including queueing
+// behind another operation on the same project.
+const WorkspaceTimeout = 90 * time.Second
+
+func (w *RequestWorkspaces) lockPath(ctx context.Context, projectRoot string) (func(), error) {
 	w.mu.Lock()
-	if w.locks == nil {
-		w.locks = make(map[string]*sync.Mutex)
-	}
-	mu, ok := w.locks[projectRoot]
-	if !ok {
-		mu = &sync.Mutex{}
-		w.locks[projectRoot] = mu
+	slot := w.locks[projectRoot]
+	if slot == nil {
+		slot = make(chan struct{}, 1)
+		w.locks[projectRoot] = slot
 	}
 	w.mu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Prepare ensures the request's linked Git worktree and branch are pinned,
 // created, and verified under a per-project lock without altering dirty edits.
-func (w *RequestWorkspaces) Prepare(ctx context.Context, requestID, projectRoot string, extraForbidden ...string) (worktree.VerifiedWorkspace, error) {
-	unlock := w.lockPath(projectRoot)
+func (w *RequestWorkspaces) Prepare(ctx context.Context, requestID, projectRoot string) (worktree.VerifiedWorkspace, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return worktree.VerifiedWorkspace{}, err
+	}
 	defer unlock()
-	return w.manager.WithForbiddenRoots(extraForbidden...).Prepare(ctx, requestID, projectRoot)
+	return w.manager.Prepare(ctx, requestID, projectRoot)
 }
 
 // MutateRequest executes a request API mutation, preserving authorization and
@@ -86,7 +95,10 @@ func (w *RequestWorkspaces) MutateRequest(ctx context.Context, target store.Requ
 	if !plan.NeedsWorkspaceOp {
 		return w.store.MutateRequest(ctx, target, key, in)
 	}
-	unlock := w.lockPath(plan.ProjectRoot)
+	unlock, err := w.lockPath(ctx, plan.ProjectRoot)
+	if err != nil {
+		return store.Result{}, MapWorkspaceAPIError(err)
+	}
 	defer unlock()
 	plan, err = w.store.PrepareRequestMutation(ctx, target, key, in)
 	if err != nil {
@@ -183,6 +195,12 @@ var workspaceErrorMappings = []struct {
 func MapWorkspaceAPIError(err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &domain.Error{Code: "timeout", Message: "request workspace operation timed out"}
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
 	}
 	var dErr *domain.Error
 	if errors.As(err, &dErr) {

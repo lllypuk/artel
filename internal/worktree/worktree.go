@@ -53,7 +53,6 @@ type Manager struct {
 	Store          BindingStore
 	DataDir        string
 	ForbiddenRoots []string
-	GitTimeout     time.Duration
 }
 
 // WithForbiddenRoots returns a copy of Manager with additional protected paths
@@ -66,13 +65,6 @@ func (m Manager) WithForbiddenRoots(paths ...string) Manager {
 	return m
 }
 
-func (m Manager) timeout() time.Duration {
-	if m.GitTimeout > 0 {
-		return m.GitTimeout
-	}
-	return defaultGitTimeout
-}
-
 // Prepare pins the registered HEAD once before side effects, creates or resumes
 // the request's linked Git worktree and branch without altering dirty files,
 // and returns the verified workspace. Once ready, Prepare delegates to Verify
@@ -81,11 +73,11 @@ func (m Manager) Prepare(ctx context.Context, requestID, projectRoot string) (Ve
 	if m.Store == nil {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: binding store required", ErrInvalidInput)
 	}
-	branch, err := BranchName(requestID)
+	branch, err := branchName(requestID)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	worktreesRoot, err := WorktreesRoot(m.DataDir)
+	worktreesRoot, err := worktreesRootPath(m.DataDir)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -135,21 +127,21 @@ func (m Manager) Prepare(ctx context.Context, requestID, projectRoot string) (Ve
 }
 
 func (m Manager) pinNewWorkspace(ctx context.Context, requestID, projectRoot, branch, worktreesRoot, expectedPath string) (store.RequestWorkspace, bool, error) {
-	repo, err := inspectRepoIdentity(ctx, m.timeout(), projectRoot)
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
 	if err != nil {
 		return store.RequestWorkspace{}, false, err
 	}
 	if err := rejectPathOverlaps(worktreesRoot, expectedPath, m.DataDir, projectRoot, repo.commonDir, m.ForbiddenRoots); err != nil {
 		return store.RequestWorkspace{}, false, err
 	}
-	base, err := resolveHeadCommit(ctx, m.timeout(), projectRoot, repo.objectFormat)
+	base, err := resolveHeadCommit(ctx, defaultGitTimeout, projectRoot, repo.objectFormat)
 	if err != nil {
 		return store.RequestWorkspace{}, false, err
 	}
 	if err := local.ValidatePrivateDir(worktreesRoot); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return store.RequestWorkspace{}, false, fmt.Errorf("%w: %w", ErrUnsafePath, err)
 	}
-	if err := m.checkPrePinCollisions(ctx, projectRoot, repo.objectFormat, branch, expectedPath); err != nil {
+	if err := checkPrePinCollisions(ctx, projectRoot, branch, expectedPath); err != nil {
 		return store.RequestWorkspace{}, false, err
 	}
 	return m.Store.PinRequestWorkspace(ctx, store.RequestWorkspace{
@@ -163,7 +155,7 @@ func (m Manager) pinNewWorkspace(ctx context.Context, requestID, projectRoot, br
 	})
 }
 
-func (m Manager) checkPrePinCollisions(ctx context.Context, projectRoot, objectFormat, branch, expectedPath string) error {
+func checkPrePinCollisions(ctx context.Context, projectRoot, branch, expectedPath string) error {
 	pathExists, err := inspectTargetWorktreePath(expectedPath)
 	if err != nil {
 		return err
@@ -171,11 +163,11 @@ func (m Manager) checkPrePinCollisions(ctx context.Context, projectRoot, objectF
 	if pathExists {
 		return fmt.Errorf("%w: %s", ErrWorkspaceCollision, expectedPath)
 	}
-	entries, err := listWorktrees(ctx, m.timeout(), projectRoot)
+	entries, err := listWorktrees(ctx, defaultGitTimeout, projectRoot)
 	if err != nil {
 		return err
 	}
-	_, branchExists, err := lookupBranchRef(ctx, m.timeout(), projectRoot, branch, objectFormat)
+	branchExists, err := branchNamespaceOccupied(ctx, projectRoot, branch)
 	if err != nil {
 		return err
 	}
@@ -205,7 +197,7 @@ func (m Manager) preparePinnedBinding(ctx context.Context, binding store.Request
 	if binding.Branch != branch || binding.WorktreePath != expectedPath {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: binding location mismatch", ErrWorkspaceReplaced)
 	}
-	repo, err := inspectRepoIdentity(ctx, m.timeout(), binding.ProjectRoot)
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, binding.ProjectRoot)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -215,7 +207,7 @@ func (m Manager) preparePinnedBinding(ctx context.Context, binding store.Request
 	if err := rejectPathOverlaps(worktreesRoot, binding.WorktreePath, m.DataDir, binding.ProjectRoot, binding.RepoCommonDir, m.ForbiddenRoots); err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	baseValid, err := isCommitObject(ctx, m.timeout(), binding.ProjectRoot, binding.BaseRevision, repo.objectFormat)
+	baseValid, err := isCommitObject(ctx, defaultGitTimeout, binding.ProjectRoot, binding.BaseRevision, repo.objectFormat)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -227,11 +219,11 @@ func (m Manager) preparePinnedBinding(ctx context.Context, binding store.Request
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	entries, err := listWorktrees(ctx, m.timeout(), binding.ProjectRoot)
+	entries, err := listWorktrees(ctx, defaultGitTimeout, binding.ProjectRoot)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	_, branchExists, err := lookupBranchRef(ctx, m.timeout(), binding.ProjectRoot, binding.Branch, repo.objectFormat)
+	_, branchExists, err := lookupBranchRef(ctx, defaultGitTimeout, binding.ProjectRoot, binding.Branch, repo.objectFormat)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -262,7 +254,7 @@ func (m Manager) resumeExistingWorktree(ctx context.Context, binding store.Reque
 	if err != nil || !info.IsDir() {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: worktree path is not a directory", ErrWorkspaceCollision)
 	}
-	verified, wtGitDir, err := verifyWorktreeGit(ctx, m.timeout(), binding, objectFormat, entries, false)
+	verified, wtGitDir, err := verifyWorktreeGit(ctx, defaultGitTimeout, binding, objectFormat, entries, false)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -270,7 +262,12 @@ func (m Manager) resumeExistingWorktree(ctx context.Context, binding store.Reque
 		return VerifiedWorkspace{}, fmt.Errorf("%w: %w: binding worktree HEAD %s != pinned base %s",
 			ErrWorkspaceAmbiguous, ErrBranchMismatch, verified.HeadRevision, binding.BaseRevision)
 	}
-	marker, err := ensureAdminMarker(wtGitDir)
+	// Only a successful worktree add publishes this marker. A matching HEAD
+	// alone cannot distinguish a failed checkout hook from a completed add.
+	marker, exists, err := readAdminMarker(wtGitDir)
+	if err == nil && !exists {
+		return VerifiedWorkspace{}, ErrWorkspaceAmbiguous
+	}
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -293,22 +290,22 @@ func (m Manager) createNewWorktree(ctx context.Context, binding store.RequestWor
 	if err := local.EnsurePrivateDir(worktreesRoot); err != nil {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: %w", ErrUnsafePath, err)
 	}
-	if _, _, err := gitRun(ctx, m.timeout(), binding.ProjectRoot, false,
+	if _, _, err := gitRun(ctx, time.Minute, binding.ProjectRoot, false,
 		"worktree", "add", "--no-track", "--no-guess-remote", "-b", binding.Branch, "--", binding.WorktreePath, binding.BaseRevision); err != nil {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: %w", ErrInvalidRepository, err)
 	}
-	updatedEntries, err := listWorktrees(ctx, m.timeout(), binding.ProjectRoot)
+	updatedEntries, err := listWorktrees(ctx, defaultGitTimeout, binding.ProjectRoot)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	verified, wtGitDir, err := verifyWorktreeGit(ctx, m.timeout(), binding, objectFormat, updatedEntries, false)
+	verified, wtGitDir, err := verifyWorktreeGit(ctx, defaultGitTimeout, binding, objectFormat, updatedEntries, false)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
 	if verified.HeadRevision != binding.BaseRevision || verified.BranchRevision != binding.BaseRevision {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: created worktree HEAD %s != pinned base %s", ErrBranchMismatch, verified.HeadRevision, binding.BaseRevision)
 	}
-	marker, err := ensureAdminMarker(wtGitDir)
+	marker, err := createAdminMarker(wtGitDir)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -334,7 +331,7 @@ func (m Manager) Verify(ctx context.Context, binding store.RequestWorkspace) (Ve
 	if !canonicalUUID(binding.RequestID) || binding.Branch != store.RequestWorkspaceBranchPrefix+binding.RequestID || !validAnyCommitSHA(binding.BaseRevision) {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: invalid workspace binding metadata", ErrInvalidInput)
 	}
-	worktreesRoot, err := WorktreesRoot(m.DataDir)
+	worktreesRoot, err := worktreesRootPath(m.DataDir)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -356,7 +353,7 @@ func (m Manager) Verify(ctx context.Context, binding store.RequestWorkspace) (Ve
 	if err := validateProjectRootPath(binding.ProjectRoot); err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	repo, err := inspectRepoIdentity(ctx, m.timeout(), binding.ProjectRoot)
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, binding.ProjectRoot)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
@@ -366,11 +363,11 @@ func (m Manager) Verify(ctx context.Context, binding store.RequestWorkspace) (Ve
 	if !validSHAForFormat(binding.BaseRevision, repo.objectFormat) {
 		return VerifiedWorkspace{}, fmt.Errorf("%w: base revision length does not match repository object format", ErrInvalidInput)
 	}
-	entries, err := listWorktrees(ctx, m.timeout(), binding.ProjectRoot)
+	entries, err := listWorktrees(ctx, defaultGitTimeout, binding.ProjectRoot)
 	if err != nil {
 		return VerifiedWorkspace{}, err
 	}
-	verified, _, err := verifyWorktreeGit(ctx, m.timeout(), binding, repo.objectFormat, entries, true)
+	verified, _, err := verifyWorktreeGit(ctx, defaultGitTimeout, binding, repo.objectFormat, entries, true)
 	return verified, err
 }
 
@@ -410,7 +407,7 @@ func (m Manager) ValidateCardRevision(ctx context.Context, binding store.Request
 	if err := validateProjectRootPath(binding.ProjectRoot); err != nil {
 		return err
 	}
-	repo, err := inspectRepoIdentity(ctx, m.timeout(), binding.ProjectRoot)
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, binding.ProjectRoot)
 	if err != nil {
 		return err
 	}
@@ -422,7 +419,7 @@ func (m Manager) ValidateCardRevision(ctx context.Context, binding store.Request
 		!validSHAForFormat(cardRevision, repo.objectFormat) {
 		return fmt.Errorf("%w: canonical commit SHA required", ErrInvalidInput)
 	}
-	return validateRevisionInRange(ctx, m.timeout(), binding.ProjectRoot, repo.objectFormat, binding.BaseRevision, tipRevision, cardRevision)
+	return validateRevisionInRange(ctx, defaultGitTimeout, binding.ProjectRoot, repo.objectFormat, binding.BaseRevision, tipRevision, cardRevision)
 }
 
 // ValidateCloseRevisions validates a request close against its verified worktree
@@ -455,7 +452,7 @@ func (m Manager) ValidateCloseRevisions(ctx context.Context, binding store.Reque
 			continue
 		}
 		seen[rev] = true
-		if err := validateRevisionInRange(ctx, m.timeout(), binding.ProjectRoot, objectFormat, binding.BaseRevision, resultRevision, rev); err != nil {
+		if err := validateRevisionInRange(ctx, defaultGitTimeout, binding.ProjectRoot, objectFormat, binding.BaseRevision, resultRevision, rev); err != nil {
 			return VerifiedWorkspace{}, err
 		}
 	}

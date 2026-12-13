@@ -83,10 +83,7 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if cleanupLock != nil {
 		defer func() { _ = cleanupLock.Close() }()
 	}
-	forbidden := []string{paths.TokenFile, app.GrantDirectory(paths.DataDir, instance)}
-	if *acpPath != "" {
-		forbidden = append(forbidden, acpForbiddenRoots(config)...)
-	}
+	forbidden := app.WorkspaceForbiddenRoots(paths, instance, config)
 	workspaces := app.NewRequestWorkspaces(database, paths.DataDir, forbidden...)
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", *address)
 	if err != nil {
@@ -139,22 +136,6 @@ func startupACPError(err error) string {
 		return err.Error()
 	}
 	return "ACP assignment storage unavailable"
-}
-
-func acpForbiddenRoots(config acp.Config) []string {
-	roots := make([]string, 0, 1+2*len(config.Projects))
-	if config.Artelctl != "" {
-		roots = append(roots, config.Artelctl)
-	}
-	for _, proj := range config.Projects {
-		if proj.Coordinator.Home != "" {
-			roots = append(roots, proj.Coordinator.Home)
-		}
-		if proj.Developer.Home != "" {
-			roots = append(roots, proj.Developer.Home)
-		}
-	}
-	return roots
 }
 
 func serveListeners(ctx context.Context, listener net.Listener, database *store.Store, workspaces *app.RequestWorkspaces, token, observerPath string, out io.Writer, startWorkers func()) error {

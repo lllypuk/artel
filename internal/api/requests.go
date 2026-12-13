@@ -1,12 +1,14 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -38,7 +40,7 @@ var requestRoutes = []requestRoute{
 	{"POST", "/{request}/decisions/{decision}/answer", "answer", "choice", ""},
 }
 
-func mountRequests(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {
+func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			target, credential, err := requestIdentity(r, s, route.action)
@@ -64,7 +66,19 @@ func mountRequests(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWo
 			if !decodeResultJSON(w, r, &in, append(strings.Fields(route.optional), required...), required) {
 				return
 			}
-			result, err := workspaces.MutateRequest(r.Context(), target, m.Key, in)
+			ctx := r.Context()
+			if route.action == "start" || route.action == "move" || route.action == "close" {
+				// Once accepted, start may create a Git branch. Finish that operation
+				// and store its receipt even if the client disconnects mid-checkout.
+				if route.action == "start" {
+					ctx = serverCtx
+				}
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, app.WorkspaceTimeout)
+				defer cancel()
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+			}
+			result, err := workspaces.MutateRequest(ctx, target, m.Key, in)
 			if err != nil {
 				publicError(w, err)
 				return

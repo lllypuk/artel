@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -180,6 +181,10 @@ func requests(args []string, out, errOut io.Writer) int {
 		return resultFail(errOut, "requests", 1, err.Error())
 	}
 	defer closeResultClient(client)
+	switch command {
+	case "start", "move", "close":
+		client.client.Timeout = app.WorkspaceTimeout + 10*time.Second
+	}
 	if err = c.prepare(); err != nil {
 		return resultFail(errOut, "requests", 2, err.Error())
 	}

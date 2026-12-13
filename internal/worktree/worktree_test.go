@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -299,6 +300,41 @@ func (s *faultBindingStore) MarkRequestWorkspaceReady(ctx context.Context, reque
 	return s.inner.MarkRequestWorkspaceReady(ctx, requestID, id)
 }
 
+func TestFailedCheckoutIsNotAdopted(t *testing.T) {
+	f := newGitFixture(t)
+	f.commitFile(f.repo, "f.txt", "v1", "base")
+	req := f.createRequest(f.project, "Hook failure")
+	hooks := t.TempDir()
+	f.git(f.repo, "config", "core.hooksPath", hooks)
+	hook := filepath.Join(hooks, "post-checkout")
+	fail, err := exec.LookPath("false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(fail, hook); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.manager.Prepare(t.Context(), req, f.repo); err == nil {
+		t.Fatal("expected hook failure")
+	}
+	if _, err := f.manager.Prepare(t.Context(), req, f.repo); !errors.Is(err, ErrWorkspaceAmbiguous) {
+		t.Fatalf("unexpected retry after failed checkout: %v", err)
+	}
+}
+
+func TestGitCancellation(t *testing.T) {
+	f := newGitFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := inspectRepoIdentity(ctx, defaultGitTimeout, f.repo); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation: %v", err)
+	}
+	// The alias starts a child which inherits the command's output pipes.
+	if _, _, err := gitRun(t.Context(), 150*time.Millisecond, f.repo, false, "-c", "alias.pause=!sleep 5", "pause"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lost timeout: %v", err)
+	}
+}
+
 func TestPreparePinBeforeSideEffectsAndRecovery(t *testing.T) {
 	t.Run("crash after pin before git worktree add preserves pinned base", testCrashAfterPinBeforeWorktree)
 	t.Run("crash after git worktree add before mark ready preserves dirty files", testCrashAfterWorktreeBeforeReady)
@@ -418,16 +454,19 @@ func testBranchCollision(t *testing.T) {
 	base := f.commitFile(f.repo, "f.txt", "v1\n", "c1")
 	req := f.createRequest(f.project, "Branch collision")
 	branch := store.RequestWorkspaceBranchPrefix + req
-	f.git(f.repo, "branch", branch, base)
+	for _, conflict := range []string{"artel", "artel/request", branch, branch + "/child"} {
+		f.git(f.repo, "branch", conflict, base)
 
-	if _, err := f.manager.Prepare(t.Context(), req, f.repo); !errors.Is(err, ErrBranchCollision) {
-		t.Fatalf("expected ErrBranchCollision, got %v", err)
-	}
-	if _, found, err := f.store.RequestWorkspace(t.Context(), req); err != nil || found {
-		t.Fatalf("expected no binding persisted on collision, found=%v err=%v", found, err)
-	}
-	if got := f.git(f.repo, "rev-parse", "refs/heads/"+branch); got != base {
-		t.Fatalf("existing branch modified: %s != %s", got, base)
+		if _, err := f.manager.Prepare(t.Context(), req, f.repo); !errors.Is(err, ErrBranchCollision) {
+			t.Fatalf("expected ErrBranchCollision, got %v", err)
+		}
+		if _, found, err := f.store.RequestWorkspace(t.Context(), req); err != nil || found {
+			t.Fatalf("expected no binding persisted on collision, found=%v err=%v", found, err)
+		}
+		if got := f.git(f.repo, "rev-parse", "refs/heads/"+conflict); got != base {
+			t.Fatalf("existing branch modified: %s != %s", got, base)
+		}
+		f.git(f.repo, "branch", "-d", conflict)
 	}
 }
 

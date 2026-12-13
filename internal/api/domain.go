@@ -58,7 +58,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	MountDeliveryOwner(mux, s)
 	mountOwnerQuestions(mux, s)
 	mountTaskResults(mux, s)
-	mountRequests(mux, s, cfg.workspaces)
+	mountRequests(ctx, mux, s, cfg.workspaces)
 	mountStats(mux, s)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
@@ -86,6 +86,8 @@ func publicError(w http.ResponseWriter, err error) {
 	}
 	status := 400
 	switch e.Code {
+	case "timeout":
+		status = http.StatusGatewayTimeout
 	case "forbidden":
 		status = 403
 	case "unauthorized":

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lllypuk/artel/internal/local"
@@ -66,17 +67,29 @@ func isolatedGitEnv(readOnly bool) []string {
 	return env
 }
 
-func gitRun(ctx context.Context, timeout time.Duration, dir string, readOnly bool, args ...string) ([]byte, int, error) {
-	runCtx := ctx
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		runCtx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
+// A checkout may start hooks and filters. Bound both the process group
+// lifetime and the wait for any inherited output pipes.
+func gitCommand(ctx context.Context, dir string, readOnly bool, args ...string) *exec.Cmd {
 	cmdArgs := append([]string{"-C", dir}, args...)
-	// #nosec G204 -- Fixed local Git executable and argument vector; no shell.
-	cmd := exec.CommandContext(runCtx, "git", cmdArgs...)
+	// #nosec G204 -- Fixed local Git executable and argument vector, no shell.
+	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
 	cmd.Env = isolatedGitEnv(readOnly)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+func gitRun(ctx context.Context, timeout time.Duration, dir string, readOnly bool, args ...string) ([]byte, int, error) {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := gitCommand(runCtx, dir, readOnly, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -84,9 +97,15 @@ func gitRun(ctx context.Context, timeout time.Duration, dir string, readOnly boo
 	if err == nil {
 		return stdout.Bytes(), 0, nil
 	}
+	if runCtx.Err() != nil {
+		return nil, -1, runCtx.Err()
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return nil, -1, context.DeadlineExceeded
+	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return stdout.Bytes(), exitErr.ExitCode(), fmt.Errorf("git %s failed (%d): %s", args[0], exitErr.ExitCode(), strings.TrimSpace(stderr.String()))
+		return stdout.Bytes(), exitErr.ExitCode(), fmt.Errorf("git %s failed (%w): %s", args[0], exitErr, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), -1, fmt.Errorf("git %s failed: %w", args[0], err)
 }
@@ -118,14 +137,21 @@ func validAnyCommitSHA(sha string) bool {
 	return err == nil
 }
 
+func gitFailure(err, fallback error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return fallback
+}
+
 func inspectRepoIdentity(ctx context.Context, timeout time.Duration, projectRoot string) (repoIdentity, error) {
 	isBare, _, err := gitRunString(ctx, timeout, projectRoot, true, "rev-parse", "--is-bare-repository")
 	if err != nil || isBare != "false" {
-		return repoIdentity{}, fmt.Errorf("%w: non-bare Git worktree required", ErrInvalidRepository)
+		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: non-bare Git worktree required", ErrInvalidRepository))
 	}
 	topLevel, _, err := gitRunString(ctx, timeout, projectRoot, true, "rev-parse", "--path-format=absolute", "--show-toplevel")
 	if err != nil {
-		return repoIdentity{}, fmt.Errorf("%w: repository toplevel unavailable", ErrInvalidRepository)
+		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: repository toplevel unavailable", ErrInvalidRepository))
 	}
 	if err := local.CheckNoSymlinks(topLevel); err != nil {
 		return repoIdentity{}, fmt.Errorf("%w: unsafe repository toplevel", ErrUnsafePath)
@@ -136,11 +162,11 @@ func inspectRepoIdentity(ctx context.Context, timeout time.Duration, projectRoot
 	}
 	objectFormat, _, err := gitRunString(ctx, timeout, projectRoot, true, "rev-parse", "--show-object-format=storage")
 	if err != nil || (objectFormat != "sha1" && objectFormat != "sha256") {
-		return repoIdentity{}, fmt.Errorf("%w: unsupported repository object format", ErrInvalidRepository)
+		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: unsupported repository object format", ErrInvalidRepository))
 	}
 	commonDir, _, err := gitRunString(ctx, timeout, projectRoot, true, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
-		return repoIdentity{}, fmt.Errorf("%w: repository common-dir unavailable", ErrInvalidRepository)
+		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: repository common-dir unavailable", ErrInvalidRepository))
 	}
 	if err := local.CheckNoSymlinks(commonDir); err != nil {
 		return repoIdentity{}, fmt.Errorf("%w: unsafe repository common-dir", ErrUnsafePath)
@@ -159,11 +185,11 @@ func inspectRepoIdentity(ctx context.Context, timeout time.Duration, projectRoot
 func resolveHeadCommit(ctx context.Context, timeout time.Duration, projectRoot, objectFormat string) (string, error) {
 	sha, _, err := gitRunString(ctx, timeout, projectRoot, true, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
 	if err != nil || !validSHAForFormat(sha, objectFormat) {
-		return "", fmt.Errorf("%w: repository HEAD commit unavailable", ErrInvalidRepository)
+		return "", gitFailure(err, fmt.Errorf("%w: repository HEAD commit unavailable", ErrInvalidRepository))
 	}
 	ok, err := isCommitObject(ctx, timeout, projectRoot, sha, objectFormat)
 	if err != nil || !ok {
-		return "", fmt.Errorf("%w: repository HEAD is not a commit object", ErrInvalidRepository)
+		return "", gitFailure(err, fmt.Errorf("%w: repository HEAD is not a commit object", ErrInvalidRepository))
 	}
 	return sha, nil
 }
@@ -190,7 +216,24 @@ func isAncestor(ctx context.Context, timeout time.Duration, repoDir, ancestor, d
 	if code == 1 {
 		return false, nil
 	}
-	return false, fmt.Errorf("%w: ancestry check failed", ErrAncestryViolation)
+	return false, gitFailure(err, fmt.Errorf("%w: ancestry check failed", ErrAncestryViolation))
+}
+
+// A ref cannot be both a branch and a directory containing other branches.
+// for-each-ref includes descendants, so filter out unrelated siblings.
+func branchNamespaceOccupied(ctx context.Context, dir, branch string) (bool, error) {
+	ref := "refs/heads/" + branch
+	root, _, _ := strings.Cut(branch, "/")
+	out, _, err := gitRunString(ctx, defaultGitTimeout, dir, true, "for-each-ref", "--format=%(refname)", "--", "refs/heads/"+root)
+	if err != nil {
+		return false, err
+	}
+	for name := range strings.SplitSeq(out, "\n") {
+		if name == ref || strings.HasPrefix(name, ref+"/") || strings.HasPrefix(ref, name+"/") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func lookupBranchRef(ctx context.Context, timeout time.Duration, repoDir, branch, objectFormat string) (string, bool, error) {
@@ -225,7 +268,7 @@ func lookupBranchRef(ctx context.Context, timeout time.Duration, repoDir, branch
 func listWorktrees(ctx context.Context, timeout time.Duration, repoDir string) ([]worktreeEntry, error) {
 	out, _, err := gitRun(ctx, timeout, repoDir, true, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
-		return nil, fmt.Errorf("%w: cannot list git worktrees", ErrInvalidRepository)
+		return nil, gitFailure(err, fmt.Errorf("%w: cannot list git worktrees", ErrInvalidRepository))
 	}
 	return parseWorktreesPorcelainZ(out)
 }
@@ -329,21 +372,21 @@ func verifyWorktreeInternalGit(ctx context.Context, timeout time.Duration, bindi
 	}
 	topLevel, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--path-format=absolute", "--show-toplevel")
 	if err != nil || local.CheckNoSymlinks(topLevel) != nil {
-		return "", fmt.Errorf("%w: worktree toplevel invalid", ErrWorkspaceReplaced)
+		return "", gitFailure(err, fmt.Errorf("%w: worktree toplevel invalid", ErrWorkspaceReplaced))
 	}
 	if resolved, e := filepath.EvalSymlinks(topLevel); e != nil || resolved != binding.WorktreePath {
 		return "", fmt.Errorf("%w: worktree toplevel mismatch", ErrWorkspaceReplaced)
 	}
 	commonDir, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil || local.CheckNoSymlinks(commonDir) != nil {
-		return "", fmt.Errorf("%w: worktree common-dir invalid", ErrWorkspaceReplaced)
+		return "", gitFailure(err, fmt.Errorf("%w: worktree common-dir invalid", ErrWorkspaceReplaced))
 	}
 	if resolved, e := filepath.EvalSymlinks(commonDir); e != nil || resolved != binding.RepoCommonDir {
 		return "", fmt.Errorf("%w: worktree belongs to different repository", ErrWorkspaceReplaced)
 	}
 	wtGitDir, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--path-format=absolute", "--git-dir")
 	if err != nil || local.CheckNoSymlinks(wtGitDir) != nil {
-		return "", fmt.Errorf("%w: worktree git-dir invalid", ErrWorkspaceReplaced)
+		return "", gitFailure(err, fmt.Errorf("%w: worktree git-dir invalid", ErrWorkspaceReplaced))
 	}
 	resolvedGitDir, err := filepath.EvalSymlinks(wtGitDir)
 	worktreesAdmin := filepath.Join(binding.RepoCommonDir, "worktrees")
@@ -387,18 +430,18 @@ func verifyWorktreeGit(ctx context.Context, timeout time.Duration, binding store
 	wantRef := "refs/heads/" + binding.Branch
 	symRef, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "symbolic-ref", "-q", "HEAD")
 	if err != nil || symRef != wantRef {
-		return VerifiedWorkspace{}, "", fmt.Errorf("%w: worktree HEAD is not on %s", ErrBranchMismatch, wantRef)
+		return VerifiedWorkspace{}, "", gitFailure(err, fmt.Errorf("%w: worktree HEAD is not on %s", ErrBranchMismatch, wantRef))
 	}
 	headSHA, _, err := gitRunString(ctx, timeout, binding.WorktreePath, true, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
 	if err != nil || !validSHAForFormat(headSHA, objectFormat) {
-		return VerifiedWorkspace{}, "", fmt.Errorf("%w: worktree HEAD commit invalid", ErrBranchMismatch)
+		return VerifiedWorkspace{}, "", gitFailure(err, fmt.Errorf("%w: worktree HEAD commit invalid", ErrBranchMismatch))
 	}
 	headIsCommit, err := isCommitObject(ctx, timeout, binding.WorktreePath, headSHA, objectFormat)
 	if err != nil {
 		return VerifiedWorkspace{}, "", err
 	}
 	if !headIsCommit {
-		return VerifiedWorkspace{}, "", fmt.Errorf("%w: worktree HEAD is not a commit", ErrBranchMismatch)
+		return VerifiedWorkspace{}, "", gitFailure(err, fmt.Errorf("%w: worktree HEAD is not a commit", ErrBranchMismatch))
 	}
 	branchSHA, exists, err := lookupBranchRef(ctx, timeout, binding.ProjectRoot, binding.Branch, objectFormat)
 	if err != nil {

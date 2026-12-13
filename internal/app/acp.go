@@ -29,14 +29,16 @@ type ACPWorkers struct {
 	Workspaces  *RequestWorkspaces
 }
 
-func (w *ACPWorkers) forbiddenRoots(grants string) []string {
-	roots := make([]string, 0, 3+2*len(w.Config.Projects))
-	for _, p := range []string{w.Paths.TokenFile, grants, w.Config.Artelctl} {
+// WorkspaceForbiddenRoots keeps HTTP and ACP workspace checks on the same paths.
+func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Config) []string {
+	grants := GrantDirectory(paths.DataDir, instance)
+	roots := make([]string, 0, 3+2*len(config.Projects))
+	for _, p := range []string{paths.TokenFile, grants, config.Artelctl} {
 		if p != "" {
 			roots = append(roots, p)
 		}
 	}
-	for _, proj := range w.Config.Projects {
+	for _, proj := range config.Projects {
 		if proj.Coordinator.Home != "" {
 			roots = append(roots, proj.Coordinator.Home)
 		}
@@ -70,10 +72,9 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 			return err
 		}
 	}
-	forbidden := w.forbiddenRoots(grants)
 	workspaces := w.Workspaces
 	if workspaces == nil {
-		workspaces = NewRequestWorkspaces(w.Database, w.Paths.DataDir, forbidden...)
+		workspaces = NewRequestWorkspaces(w.Database, w.Paths.DataDir, WorkspaceForbiddenRoots(w.Paths, instance, w.Config)...)
 	}
 	workers, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -81,7 +82,7 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	failed := make(chan error, len(w.Config.Projects))
 	for id, p := range w.Config.Projects {
 		wg.Go(func() {
-			if e := w.project(workers, instance, id, p, lock, workspaces, forbidden); e != nil && workers.Err() == nil {
+			if e := w.project(workers, instance, id, p, lock, workspaces); e != nil && workers.Err() == nil {
 				failed <- e
 				cancel()
 			}
@@ -96,7 +97,7 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	}
 }
 
-func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project, lock *os.File, workspaces *RequestWorkspaces, forbidden []string) error {
+func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project, lock *os.File, workspaces *RequestWorkspaces) error {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	profileResolver := func(participant, workspace string) store.ACPTurnProfile {
@@ -129,7 +130,7 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 			profile = p.Coordinator
 		}
 		turnCtx, cancel := context.WithTimeout(ctx, time.Duration(w.Config.TurnTimeoutSeconds)*time.Second)
-		reason, obs, err := w.turn(turnCtx, instance, a, profile, lock, workspaces, forbidden)
+		reason, obs, err := w.turn(turnCtx, instance, a, profile, lock, workspaces)
 		cancel()
 		// On daemon shutdown leave the exact durable phase for startup reconciliation.
 		if ctx.Err() != nil {
@@ -224,7 +225,7 @@ func toStoreTurnFinish(obs acp.TurnObservation) store.ACPTurnFinish {
 	}
 }
 
-func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile, lock *os.File, workspaces *RequestWorkspaces, forbidden []string) (string, store.ACPTurnFinish, error) {
+func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, error) {
 	if !w.safeRoots(a.Workspace, p.Home) {
 		return "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
 	}
@@ -232,9 +233,9 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
 		return "configured artelctl executable unavailable", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
 	}
-	verified, err := workspaces.Prepare(ctx, a.RequestID, a.Workspace, forbidden...)
+	verified, err := workspaces.Prepare(ctx, a.RequestID, a.Workspace)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return "ACP turn timed out during workspace preparation", store.ACPTurnFinish{FailureKind: acp.FailureTimeout}, nil
 		}
 		if ctx.Err() != nil {

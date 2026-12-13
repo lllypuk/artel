@@ -22,17 +22,17 @@ func canonicalUUID(id string) bool {
 	return err == nil && u != uuid.Nil() && u.String() == id
 }
 
-// BranchName returns the deterministic local Git branch name for requestID.
-func BranchName(requestID string) (string, error) {
+// branchName returns the deterministic local Git branch name for requestID.
+func branchName(requestID string) (string, error) {
 	if !canonicalUUID(requestID) {
 		return "", fmt.Errorf("%w: canonical request UUID required", ErrInvalidInput)
 	}
 	return store.RequestWorkspaceBranchPrefix + requestID, nil
 }
 
-// WorktreesRoot derives the daemon-managed linked worktree root sibling to
+// worktreesRootPath derives the daemon-managed linked worktree root sibling to
 // dataDir without creating it, rejecting symlinks and non-canonical paths.
-func WorktreesRoot(dataDir string) (string, error) {
+func worktreesRootPath(dataDir string) (string, error) {
 	if dataDir == "" || !filepath.IsAbs(dataDir) || filepath.Clean(dataDir) != dataDir || filepath.Dir(dataDir) == dataDir {
 		return "", fmt.Errorf("%w: data directory must be a non-root canonical absolute path", ErrUnsafePath)
 	}
@@ -321,14 +321,7 @@ func writeAdminMarker(wtGitDir, marker string) error {
 	return nil
 }
 
-func ensureAdminMarker(wtGitDir string) (string, error) {
-	existing, exists, err := readAdminMarker(wtGitDir)
-	if err != nil {
-		return "", err
-	}
-	if exists {
-		return existing, nil
-	}
+func createAdminMarker(wtGitDir string) (string, error) {
 	marker := uuid.NewV4().String()
 	if err := writeAdminMarker(wtGitDir, marker); err != nil {
 		return "", err

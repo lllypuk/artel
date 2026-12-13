@@ -45,9 +45,8 @@ func (c resultOwnerClient) request(method, path, key string, body, result any, r
 			return err
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+path, bytes.NewReader(data))
+	// The dedicated HTTP client bounds the entire exchange, including the body.
+	req, err := http.NewRequestWithContext(context.Background(), method, c.endpoint+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
