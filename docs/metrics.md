@@ -159,7 +159,7 @@ artelctl stats agents  [--project UUID] [--request UUID] [--card UUID] [--role c
 ```
 
 - **`--card` mapping**: `artelctl stats task` (and `stats agents --card`) selects an **autonomous work request card** by its card UUID, matching `artelctl requests card --card`. It does not read manual queue tasks.
-- **`--profile` (`profile_key`)**: filters `stats agents` by the exact opaque `profile_key` returned inside an `AgentGroupKey` (`groups[].key.profile_key`) or `unknown` for turns with NULL `profile_key`, with no profile lookup required.
+- **`--profile` (`profile_key`)**: filters `stats agents` by the exact opaque `profile_key` returned inside an `AgentGroupKey` (`groups[].key.profile_key`) or `unknown` for turns with NULL `profile_key`, with no profile lookup required. Because `profile_key` is derived from the configured profile and the registered project root rather than per-request worktree paths, role/profile aggregates remain unsplit across autonomous requests in the same project.
 - **Owner credential & JSON default**: JSON output is the default (`--json` is accepted). `artelctl stats` reads only the private owner token (`--token-file` or the default XDG owner token path), ignores `ARTEL_REQUEST_CREDENTIAL_FILE`, and rejects `--agent-file`. Exit codes: `0` success, `1` credential/transport/HTTP/response error, `2` flag or validation error.
 
 ### Isolated Shell Examples

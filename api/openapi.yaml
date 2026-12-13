@@ -43,7 +43,7 @@ paths:
         default: {$ref: '#/components/responses/Error'}
     get:
       operationId: listWorkRequests
-      description: List the project board in creation order.
+      description: List the project board in creation order, including each request's stored workspace binding when prepared.
       security: [{owner: []}]
       parameters:
         - {name: project_id, in: query, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -60,7 +60,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
     get:
       operationId: getWorkRequest
-      description: Read the goal, lifecycle and accepted result.
+      description: Read the goal, lifecycle, stored workspace binding (if prepared), and accepted result.
       security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
       responses:
         '200':
@@ -73,7 +73,10 @@ paths:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
     post:
       operationId: startWorkRequest
-      description: The coordinator starts the request.
+      description: >-
+        The coordinator starts the request. Prepares or verifies the pinned local Git branch and
+        linked worktree before transitioning to in_progress (even without configured ACP workers),
+        reuses an existing binding without repinning, and preserves exact receipt replay.
       security: [{RequestBearer: [], RequestParticipant: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -95,7 +98,12 @@ paths:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
     post:
       operationId: closeWorkRequest
-      description: The coordinator verifies the sole card revision or an integrated revision with the full set of card UUID@version values. All cards must be done and owner decisions answered.
+      description: >-
+        The coordinator verifies the sole card revision or an integrated revision with the full set
+        of card UUID@version values against the ready request worktree (revision must equal the
+        verified worktree HEAD and bound branch tip, strictly descend from base_revision, and every
+        card revision must lie in (base_revision, tip]). All cards must be done and owner decisions
+        answered.
       security: [{RequestBearer: [], RequestParticipant: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -122,7 +130,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
     get:
       operationId: getWorkResult
-      description: Read the accepted result or null while open.
+      description: Read the stored workspace binding (if prepared) and the accepted result or null while open.
       security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
       responses:
         '200':
@@ -201,7 +209,11 @@ paths:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkCardID'}]
     post:
       operationId: moveWorkCard
-      description: Developer advances its card. Coordinator intervention requires a reason. Development clears the old revision. Review and later stages require an exact revision.
+      description: >-
+        Developer advances its card. Coordinator intervention requires a reason. Development clears
+        the old revision. Developer submission to review requires the current verified branch tip
+        and worktree HEAD strictly descending from base_revision; coordinator moves to review and
+        later stages validate the effective revision in (base_revision, tip].
       security: [{RequestBearer: [], RequestParticipant: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -1002,13 +1014,29 @@ components:
     WorkWorkspace:
       type: object
       nullable: true
+      description: >-
+        Stored SQLite workspace binding for a request (null before preparation).
+        Reflects recorded binding metadata rather than live filesystem availability;
+        active ACP turns and revision-checked mutations verify the live worktree separately.
       additionalProperties: false
       required: [base_revision, branch, path, state]
       properties:
-        base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
-        branch: {type: string, pattern: '^artel/request/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'}
-        path: {type: string, minLength: 1}
-        state: {type: string, enum: [binding, ready]}
+        base_revision:
+          type: string
+          pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
+          description: Full Git commit SHA pinned once from the registered project HEAD before worktree creation.
+        branch:
+          type: string
+          pattern: '^artel/request/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          description: Local Git branch bound to this request and retained after close.
+        path:
+          type: string
+          minLength: 1
+          description: Canonical path of the linked Git worktree directory for this request.
+        state:
+          type: string
+          enum: [binding, ready]
+          description: Stored SQLite binding state (binding during preparation, ready once checkout identity is recorded).
     WorkResult:
       type: object
       nullable: true
