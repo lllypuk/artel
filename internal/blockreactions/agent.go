@@ -73,10 +73,11 @@ type pendingStart struct {
 }
 
 type pendingReport struct {
-	reaction  domain.BlockReaction
-	attemptID string
-	key       string
-	input     store.RecordBlockReactionAttemptInput
+	reaction     domain.BlockReaction
+	attemptID    string
+	key          string
+	input        store.RecordBlockReactionAttemptInput
+	suppressEmit bool
 }
 
 // Agent subscribes to one binding's scoped work_blocked SSE stream and
@@ -97,6 +98,7 @@ type Agent struct {
 	pendingReports   map[string]pendingReport
 	surfacedRecovery map[string]string
 	surfacedInactive map[string]int64
+	shutdownTimeout  time.Duration
 
 	reconcileCh chan struct{}
 }
@@ -311,10 +313,190 @@ func (a *Agent) Run(ctx context.Context) error {
 	fatalMu.Lock()
 	err := fatalErr
 	fatalMu.Unlock()
+
+	if !IsUnauthorized(err) && !IsResetRequired(err) {
+		a.drainOnShutdown(ctx, err == nil)
+	}
+
 	if err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
 	return nil
+}
+
+func (a *Agent) getShutdownTimeout() time.Duration {
+	if a.shutdownTimeout > 0 {
+		return a.shutdownTimeout
+	}
+	return recordShutdownTimeout
+}
+
+func isDefinitiveAPIError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var valErr validationError
+	if errors.As(err, &valErr) {
+		return true
+	}
+	if _, ok := IsAPIError(err); ok {
+		return !IsTransient(err)
+	}
+	return false
+}
+
+func (a *Agent) savePendingStart(item pendingStart) {
+	a.mu.Lock()
+	a.pendingStarts[item.reaction.ID] = item
+	a.mu.Unlock()
+}
+
+func (a *Agent) savePendingReport(item pendingReport) {
+	a.mu.Lock()
+	a.pendingReports[item.reaction.ID] = item
+	a.mu.Unlock()
+}
+
+func (a *Agent) savePendingRelease(started domain.BlockReactionStartResult) {
+	a.savePendingReport(pendingReport{
+		reaction:  started.Reaction,
+		attemptID: started.Attempt.ID,
+		key:       uuid.NewV4().String(),
+		input: store.RecordBlockReactionAttemptInput{
+			Outcome:       domain.BlockReactionAttemptRetryableFailure,
+			FailureReason: domain.BlockReactionFailureHandlerUnavailable,
+		},
+		suppressEmit: true,
+	})
+}
+
+func (a *Agent) drainOnShutdown(ctx context.Context, emitAllowed bool) {
+	a.mu.Lock()
+	reports := make([]pendingReport, 0, len(a.pendingReports))
+	for _, item := range a.pendingReports {
+		reports = append(reports, item)
+	}
+	starts := make([]pendingStart, 0, len(a.pendingStarts))
+	for _, item := range a.pendingStarts {
+		starts = append(starts, item)
+	}
+	a.mu.Unlock()
+
+	if len(reports) == 0 && len(starts) == 0 {
+		return
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.getShutdownTimeout())
+	defer cancel()
+
+	if !a.drainPendingReportsOnShutdown(shutdownCtx, reports, emitAllowed) {
+		return
+	}
+	a.drainPendingStartsOnShutdown(shutdownCtx, starts)
+}
+
+func (a *Agent) deletePendingStart(reactionID string) {
+	a.mu.Lock()
+	delete(a.pendingStarts, reactionID)
+	a.mu.Unlock()
+	a.clearBackoff(reactionID)
+}
+
+func (a *Agent) deletePendingReport(reactionID string) {
+	a.mu.Lock()
+	delete(a.pendingReports, reactionID)
+	a.mu.Unlock()
+	a.clearBackoff(reactionID)
+}
+
+func (a *Agent) drainPendingReportsOnShutdown(shutdownCtx context.Context, reports []pendingReport, emitAllowed bool) bool {
+	for _, item := range reports {
+		if shutdownCtx.Err() != nil {
+			return false
+		}
+		recorded, err := a.client.RecordAttempt(shutdownCtx, item.reaction.ID, item.attemptID, item.key, item.input)
+		if err != nil {
+			if IsUnauthorized(err) || IsResetRequired(err) {
+				return false
+			}
+			if isDefinitiveAPIError(err) {
+				a.deletePendingReport(item.reaction.ID)
+			}
+			continue
+		}
+		a.mu.Lock()
+		delete(a.pendingReports, item.reaction.ID)
+		a.mu.Unlock()
+		if emitAllowed && !item.suppressEmit {
+			if emitErr := a.onAttemptRecorded(recorded); emitErr != nil {
+				emitAllowed = false
+			}
+		} else {
+			a.clearBackoff(item.reaction.ID)
+		}
+	}
+	return shutdownCtx.Err() == nil
+}
+
+func (a *Agent) drainPendingStartsOnShutdown(shutdownCtx context.Context, starts []pendingStart) {
+	for _, item := range starts {
+		if !a.drainOnePendingStartOnShutdown(shutdownCtx, item) {
+			return
+		}
+	}
+}
+
+func (a *Agent) drainOnePendingStartOnShutdown(shutdownCtx context.Context, item pendingStart) bool {
+	if shutdownCtx.Err() != nil {
+		return false
+	}
+	started, err := a.client.Start(shutdownCtx, item.reaction.ID, item.key, store.StartBlockReactionInput{
+		ExpectedVersion: item.reaction.Version,
+		HandlerID:       a.opts.HandlerID,
+	})
+	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			return false
+		}
+		if isDefinitiveAPIError(err) {
+			a.deletePendingStart(item.reaction.ID)
+		}
+		return shutdownCtx.Err() == nil
+	}
+	if started.Reaction.State != domain.BlockReactionStateAnalyzing || started.Attempt.State != domain.BlockReactionAttemptAnalyzing {
+		a.deletePendingStart(item.reaction.ID)
+		return true
+	}
+	if shutdownCtx.Err() != nil {
+		return false
+	}
+	live, err := a.client.GetReactionPage(shutdownCtx, started.Reaction.ID, store.BlockReactionDetailQuery{
+		AttemptsLimit:    0,
+		HasAttemptsLimit: true,
+	})
+	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			return false
+		}
+		if isDefinitiveAPIError(err) {
+			a.deletePendingStart(item.reaction.ID)
+		}
+		return shutdownCtx.Err() == nil
+	}
+	a.deletePendingStart(item.reaction.ID)
+	if live.Reaction.State != domain.BlockReactionStateAnalyzing || live.Reaction.ActiveAttemptID != started.Attempt.ID {
+		return true
+	}
+	if shutdownCtx.Err() != nil {
+		return false
+	}
+	if _, err := a.client.RecordAttempt(shutdownCtx, started.Reaction.ID, started.Attempt.ID, uuid.NewV4().String(), store.RecordBlockReactionAttemptInput{
+		Outcome:       domain.BlockReactionAttemptRetryableFailure,
+		FailureReason: domain.BlockReactionFailureHandlerUnavailable,
+	}); IsUnauthorized(err) || IsResetRequired(err) {
+		return false
+	}
+	return shutdownCtx.Err() == nil
 }
 
 func (a *Agent) reconcileLoop(ctx context.Context) error {
@@ -507,7 +689,7 @@ func (a *Agent) surfaceBlockInactive(r domain.BlockReaction, blockCtx domain.Blo
 }
 
 func (a *Agent) handlePending(ctx context.Context, r domain.BlockReaction) (bool, error) {
-	if !a.readyForRetry(r.ID, time.Now()) {
+	if ctx.Err() != nil || !a.readyForRetry(r.ID, time.Now()) {
 		return false, nil
 	}
 	blockCtx, err := a.client.GetContext(ctx, r.ID)
@@ -561,6 +743,9 @@ func (a *Agent) handleReceived(ctx context.Context, r domain.BlockReaction) (boo
 }
 
 func (a *Agent) handleReceivedWithContext(ctx context.Context, r domain.BlockReaction) (bool, error) {
+	if ctx.Err() != nil {
+		return false, nil
+	}
 	// Always re-verify freshness from server context immediately before starting analysis.
 	blockCtx, err := a.client.GetContext(ctx, r.ID)
 	if err != nil {
@@ -569,22 +754,26 @@ func (a *Agent) handleReceivedWithContext(ctx context.Context, r domain.BlockRea
 	if !blockCtx.BlockActive {
 		return false, a.surfaceBlockInactive(r, blockCtx)
 	}
+	if ctx.Err() != nil {
+		return false, nil
+	}
 	startKey := uuid.NewV4().String()
 	started, err := a.client.Start(ctx, r.ID, startKey, store.StartBlockReactionInput{
 		ExpectedVersion: r.Version,
 		HandlerID:       a.opts.HandlerID,
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			return false, nil
-		}
 		if IsUnauthorized(err) || IsResetRequired(err) {
 			return false, wrapTerminalError(err)
 		}
+		if ctx.Err() != nil {
+			if !isDefinitiveAPIError(err) {
+				a.savePendingStart(pendingStart{reaction: r, key: startKey})
+			}
+			return false, nil
+		}
 		if IsTransient(err) {
-			a.mu.Lock()
-			a.pendingStarts[r.ID] = pendingStart{reaction: r, key: startKey}
-			a.mu.Unlock()
+			a.savePendingStart(pendingStart{reaction: r, key: startKey})
 			a.recordFailureBackoff(r.ID)
 			return true, nil
 		}
@@ -598,6 +787,10 @@ func (a *Agent) executeStartedAttempt(ctx context.Context, started domain.BlockR
 	if started.Reaction.State != domain.BlockReactionStateAnalyzing || started.Attempt.State != domain.BlockReactionAttemptAnalyzing {
 		return false, nil
 	}
+	if ctx.Err() != nil {
+		a.savePendingRelease(started)
+		return false, nil
+	}
 	var blockCtx domain.BlockReactionContext
 	if cachedCtx != nil {
 		blockCtx = *cachedCtx
@@ -607,6 +800,10 @@ func (a *Agent) executeStartedAttempt(ctx context.Context, started domain.BlockR
 		if err != nil {
 			if IsUnauthorized(err) || IsResetRequired(err) {
 				return false, wrapTerminalError(err)
+			}
+			if ctx.Err() != nil {
+				a.savePendingRelease(started)
+				return false, nil
 			}
 			// Attempt is already analyzing on the server; record retryable_failure rather than leaking analyzing state.
 			return a.submitAttemptOutcome(ctx, started.Reaction, started.Attempt.ID, store.RecordBlockReactionAttemptInput{
@@ -629,13 +826,18 @@ func (a *Agent) executeStartedAttempt(ctx context.Context, started domain.BlockR
 		// Analyze has not been invoked yet, so release the server-side analyzing
 		// attempt with a bounded pre-analysis retryable_failure without calling the
 		// broken OnEvent callback again, and always return the original emitErr.
-		releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), recordShutdownTimeout)
+		releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), a.getShutdownTimeout())
 		_, _ = a.client.RecordAttempt(releaseCtx, started.Reaction.ID, started.Attempt.ID, uuid.NewV4().String(), store.RecordBlockReactionAttemptInput{
 			Outcome:       domain.BlockReactionAttemptRetryableFailure,
 			FailureReason: domain.BlockReactionFailureHandlerUnavailable,
 		})
 		cancelRelease()
 		return false, emitErr
+	}
+
+	if ctx.Err() != nil {
+		a.savePendingRelease(started)
+		return false, nil
 	}
 
 	if !blockCtx.BlockActive {
@@ -706,29 +908,38 @@ func buildAttemptInput(res AnalyzeResult, runErr, analyzeErr error) store.Record
 
 func (a *Agent) submitAttemptOutcome(ctx context.Context, reaction domain.BlockReaction, attemptID string, input store.RecordBlockReactionAttemptInput) (bool, error) {
 	recordKey := uuid.NewV4().String()
-	callCtx := ctx
-	var cancel context.CancelFunc
 	if ctx.Err() != nil {
-		callCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), recordShutdownTimeout)
-		defer cancel()
+		a.savePendingReport(pendingReport{
+			reaction:  reaction,
+			attemptID: attemptID,
+			key:       recordKey,
+			input:     input,
+		})
+		return false, nil
 	}
-	recorded, err := a.client.RecordAttempt(callCtx, reaction.ID, attemptID, recordKey, input)
+	recorded, err := a.client.RecordAttempt(ctx, reaction.ID, attemptID, recordKey, input)
 	if err != nil {
 		if IsUnauthorized(err) || IsResetRequired(err) {
 			return false, wrapTerminalError(err)
 		}
 		if ctx.Err() != nil {
+			if !isDefinitiveAPIError(err) {
+				a.savePendingReport(pendingReport{
+					reaction:  reaction,
+					attemptID: attemptID,
+					key:       recordKey,
+					input:     input,
+				})
+			}
 			return false, nil
 		}
 		if IsTransient(err) {
-			a.mu.Lock()
-			a.pendingReports[reaction.ID] = pendingReport{
+			a.savePendingReport(pendingReport{
 				reaction:  reaction,
 				attemptID: attemptID,
 				key:       recordKey,
 				input:     input,
-			}
-			a.mu.Unlock()
+			})
 			a.recordFailureBackoff(reaction.ID)
 			return true, nil
 		}
@@ -836,6 +1047,24 @@ func (a *Agent) flushPendingAcks(ctx context.Context) (bool, error) {
 	return retryLater, nil
 }
 
+func (a *Agent) classifyPendingStartError(ctx context.Context, reactionID string, err error) (stopLoop, retryLater bool, termErr error) {
+	if IsUnauthorized(err) || IsResetRequired(err) {
+		return true, false, err
+	}
+	if ctx.Err() != nil {
+		if isDefinitiveAPIError(err) {
+			a.deletePendingStart(reactionID)
+		}
+		return true, false, nil
+	}
+	if IsTransient(err) {
+		a.recordFailureBackoff(reactionID)
+		return false, true, nil
+	}
+	a.deletePendingStart(reactionID)
+	return false, false, nil
+}
+
 func (a *Agent) flushPendingStarts(ctx context.Context) (bool, error) {
 	a.mu.Lock()
 	items := make([]pendingStart, 0, len(a.pendingStarts))
@@ -854,21 +1083,11 @@ func (a *Agent) flushPendingStarts(ctx context.Context) (bool, error) {
 			HandlerID:       a.opts.HandlerID,
 		})
 		if err != nil {
-			if ctx.Err() != nil {
-				return false, nil
+			stop, retry, termErr := a.classifyPendingStartError(ctx, item.reaction.ID, err)
+			if stop {
+				return false, termErr
 			}
-			if IsUnauthorized(err) || IsResetRequired(err) {
-				return false, err
-			}
-			if IsTransient(err) {
-				a.recordFailureBackoff(item.reaction.ID)
-				retryLater = true
-				continue
-			}
-			a.mu.Lock()
-			delete(a.pendingStarts, item.reaction.ID)
-			a.mu.Unlock()
-			a.clearBackoff(item.reaction.ID)
+			retryLater = retryLater || retry
 			continue
 		}
 		// Keep pendingStart (and its idempotency key) until live state verification
@@ -879,27 +1098,14 @@ func (a *Agent) flushPendingStarts(ctx context.Context) (bool, error) {
 			HasAttemptsLimit: true,
 		})
 		if err != nil {
-			if ctx.Err() != nil {
-				return false, nil
+			stop, retry, termErr := a.classifyPendingStartError(ctx, item.reaction.ID, err)
+			if stop {
+				return false, termErr
 			}
-			if IsUnauthorized(err) || IsResetRequired(err) {
-				return false, err
-			}
-			if IsTransient(err) {
-				a.recordFailureBackoff(item.reaction.ID)
-				retryLater = true
-				continue
-			}
-			a.mu.Lock()
-			delete(a.pendingStarts, item.reaction.ID)
-			a.mu.Unlock()
-			a.clearBackoff(item.reaction.ID)
+			retryLater = retryLater || retry
 			continue
 		}
-		a.mu.Lock()
-		delete(a.pendingStarts, item.reaction.ID)
-		a.mu.Unlock()
-		a.clearBackoff(item.reaction.ID)
+		a.deletePendingStart(item.reaction.ID)
 		if live.Reaction.State != domain.BlockReactionStateAnalyzing || live.Reaction.ActiveAttemptID != started.Attempt.ID {
 			continue
 		}
@@ -929,11 +1135,17 @@ func (a *Agent) flushPendingReports(ctx context.Context) (bool, error) {
 	for _, item := range items {
 		recorded, err := a.client.RecordAttempt(ctx, item.reaction.ID, item.attemptID, item.key, item.input)
 		if err != nil {
-			if ctx.Err() != nil {
-				return false, nil
-			}
 			if IsUnauthorized(err) || IsResetRequired(err) {
 				return false, err
+			}
+			if ctx.Err() != nil {
+				if isDefinitiveAPIError(err) {
+					a.mu.Lock()
+					delete(a.pendingReports, item.reaction.ID)
+					a.mu.Unlock()
+					a.clearBackoff(item.reaction.ID)
+				}
+				return false, nil
 			}
 			if IsTransient(err) {
 				a.recordFailureBackoff(item.reaction.ID)
