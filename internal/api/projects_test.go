@@ -542,19 +542,19 @@ func assertReadOnlyGitMetadataRejected(t *testing.T, s *store.Store, baseH http.
 	}
 }
 
-func setGitConfigValue(t *testing.T, repoDir, key, value string) {
+func setGitConfigValue(t *testing.T, repoDir, key string, value *string) {
 	t.Helper()
 	var args []string
-	if value == "" {
+	if value == nil {
 		args = []string{"-C", repoDir, "config", "--unset-all", key}
 	} else {
-		args = []string{"-C", repoDir, "config", key, value}
+		args = []string{"-C", repoDir, "config", key, *value}
 	}
 	// #nosec G204 -- Fixed local git binary on test-owned temp directory.
 	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + repoDir, "GIT_CONFIG_NOSYSTEM=1"}
 	out, err := cmd.CombinedOutput()
-	if err != nil && value != "" {
+	if err != nil && value != nil {
 		t.Fatalf("git %v: %v %s", args, err, out)
 	}
 }
@@ -581,17 +581,20 @@ func assertReadOnlyGitReflogPolicy(t *testing.T, s *store.Store, baseH http.Hand
 	}
 	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, paths, instance, true, cfg)))
 
+	strPtr := func(v string) *string { return &v }
 	// Unset (non-bare default), true, and always require writable logs/refs/heads/...;
-	// false disables reflog creation so read-only logs/refs/heads must not cause a false failure.
+	// false and explicit empty string disable reflog creation so read-only logs/refs/heads
+	// must not cause a false failure.
 	for _, tc := range []struct {
 		name      string
-		value     string
+		value     *string
 		wantReady bool
 	}{
-		{"unset_default", "", false},
-		{"true", "true", false},
-		{"always", "always", false},
-		{"false", "false", true},
+		{"unset_default", nil, false},
+		{"true", strPtr("true"), false},
+		{"always", strPtr("always"), false},
+		{"false", strPtr("false"), true},
+		{"explicit_empty", strPtr(""), true},
 	} {
 		setGitConfigValue(t, repo, "core.logAllRefUpdates", tc.value)
 		rep, body := fetchReadiness(t, h, p.ID)

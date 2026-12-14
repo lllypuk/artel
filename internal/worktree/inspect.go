@@ -309,23 +309,19 @@ func branchReflogEnabled(ctx context.Context, projectRoot string, addIssue func(
 		}
 		return false, false
 	}
-	switch strings.ToLower(strings.TrimSpace(out)) {
-	case "always", "true", "yes", "on", "1", "":
+	if strings.EqualFold(strings.TrimSpace(out), "always") {
 		return true, true
-	case "false", "no", "off", "0":
-		return false, true
-	default:
-		boolOut, _, boolErr := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "config", "--get", "--type=bool", "core.logAllRefUpdates")
-		if boolErr != nil {
-			if isContextErr(boolErr) {
-				addIssue("git_check_timeout", "git repository inspection timed out")
-			} else {
-				addIssue("git_config_invalid", "Git reflog configuration value is invalid")
-			}
-			return false, false
-		}
-		return strings.TrimSpace(boolOut) == "true", true
 	}
+	boolOut, _, boolErr := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "config", "--get", "--type=bool", "core.logAllRefUpdates")
+	if boolErr != nil {
+		if isContextErr(boolErr) {
+			addIssue("git_check_timeout", "git repository inspection timed out")
+		} else {
+			addIssue("git_config_invalid", "Git reflog configuration value is invalid")
+		}
+		return false, false
+	}
+	return strings.TrimSpace(boolOut) == "true", true
 }
 
 func inspectGitMetadataWritable(ctx context.Context, projectRoot, commonDir string, addIssue func(code, message string)) bool {
