@@ -588,10 +588,11 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert self.turns(choice_req) == ["coordinator", "coordinator", c1["id"], "coordinator", c2["id"], "coordinator"]
         choice_msgs = self.items("channel", choice_req)
         assert len(choice_msgs) == 2
+        chosen = choice_decs[0]["choice"]
         assert choice_msgs[0]["author"] == "coordinator" and choice_msgs[0]["recipient"] == c1["id"]
-        assert dec["id"] in choice_msgs[0]["text"] and "choice=detailed" in choice_msgs[0]["text"]
+        assert dec["id"] in choice_msgs[0]["text"] and chosen in choice_msgs[0]["text"] and dec["scope"] in choice_msgs[0]["text"]
         assert choice_msgs[1]["author"] == "coordinator" and choice_msgs[1]["recipient"] == c2["id"]
-        assert dec["id"] in choice_msgs[1]["text"] and "Reused owner decision" in choice_msgs[1]["text"]
+        assert dec["id"] in choice_msgs[1]["text"] and chosen in choice_msgs[1]["text"] and dec["scope"] in choice_msgs[1]["text"]
         choice_rev = choice_res["revision"]
         assert self.git("show", f"{choice_rev}:autonomy-core.txt") == "mode=detailed\n"
         assert self.git("show", f"{choice_rev}:autonomy-cli.txt") == "cli_mode=detailed\n"
