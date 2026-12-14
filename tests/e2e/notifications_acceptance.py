@@ -525,6 +525,24 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         self.config.write_text(json.dumps({"artelctl": str(BIN / "artelctl"), "projects": {self.project: profiles}}), encoding="utf-8")
         self.config.chmod(0o600)
 
+    def req_cli_text(self, command, *args):
+        return subprocess.check_output(
+            [BIN / "artelctl", "requests", command, "--endpoint", self.proxy.endpoint, "--token-file", self.token, *args],
+            env=self.env,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+
+    def notif_cli_text(self, command, *args):
+        return subprocess.check_output(
+            [BIN / "artelctl", "notifications", command, "--endpoint", self.proxy.endpoint, "--token-file", self.token, *args],
+            env=self.env,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+
     def req_cli(self, command, *args):
         out = subprocess.check_output(
             [BIN / "artelctl", "requests", command, "--endpoint", self.proxy.endpoint, "--token-file", self.token, *args],
@@ -847,17 +865,23 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
 
         completed_calls = self.agterm_entries_for(session_a, signal=sig_comp_a)
         assert len(completed_calls) == 1, completed_calls
-        assert "SECRET-VERIFICATION-PROSE-DO-NOT-LEAK" not in sig_comp_a and rev_a not in sig_comp_a
+        assert "SECRET-VERIFICATION-PROSE-DO-NOT-LEAK" not in sig_comp_a
+        assert "SECRET-SUMMARY-PROSE-DO-NOT-LEAK" not in sig_comp_a
+        assert rev_a not in sig_comp_a
         comp_details_a = self.notif_cli("details", "--notification", comp_notif_a["id"])
         assert comp_details_a["delivery_boundary"] == "local_git_revision_only", comp_details_a
         assert comp_details_a["outcome"]["result"]["revision"] == rev_a, comp_details_a
+        assert comp_details_a["outcome"]["result"]["summary"] == "SECRET-SUMMARY-PROSE-DO-NOT-LEAK", comp_details_a
 
         watch_a = [ev for ev in self.watch_proc.events() if ev["request_id"] == req_a]
         assert [ev["kind"] for ev in watch_a] == [
             "decision_requested", "decision_answered", "card_done", "request_completed",
         ], watch_a
         raw_watch_a = "\n".join(raw for raw, ev in self.watch_proc.records() if ev["request_id"] == req_a)
-        for secret_text in ("Choose output format?", "compact", "verbose", "SECRET-VERIFICATION-PROSE-DO-NOT-LEAK"):
+        for secret_text in (
+            "Choose output format?", "compact", "verbose",
+            "SECRET-VERIFICATION-PROSE-DO-NOT-LEAK", "SECRET-SUMMARY-PROSE-DO-NOT-LEAK",
+        ):
             assert secret_text not in raw_watch_a, (secret_text, raw_watch_a)
 
         inv_a = [e for e in self.read_invocations() if e["event"] == "prompt" and e["request_id"] == req_a]
@@ -1343,6 +1367,7 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
             "Notify answered before delivery",
             "Notify late bind open",
             "Notify quick complete",
+            "Notify multicard summary",
             "Choose output format?",
             "greeting-format",
             "compact",
@@ -1355,6 +1380,9 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
             "Select target mode?",
             "target-mode",
             "SECRET-VERIFICATION-PROSE-DO-NOT-LEAK",
+            "SECRET-SUMMARY-PROSE-DO-NOT-LEAK",
+            "SECRET-MULTICARD-VERIFICATION-PROSE",
+            "Итог по двум карточкам",
             "Resume and finish",
             "turn ended without a recorded handoff",
             "partial write",
@@ -1416,6 +1444,108 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         assert self.git("symbolic-ref", "--short", "HEAD").strip() == self.base_branch
         assert self.git("status", "--porcelain") == ""
 
+    def scenario_f_multicard_summary_completion(self):
+        session_mc = str(uuid.uuid4())
+        req_mc = self.req_cli("create", "--project", self.project, "--goal", "Notify multicard summary")["id"]
+        self.notif_cli("bind", "--request", req_mc, "--client", "agterm", "--session", session_mc)
+
+        done_mc = self.wait_until(
+            "REQ_MC multicard done",
+            lambda: (lambda r: r if r["state"] == "done" else None)(self.req_cli("show", "--request", req_mc)),
+            timeout=30,
+        )
+        assert len(done_mc["result"]["cards"]) == 2, done_mc
+        comp_notif_mc = self.wait_until(
+            "REQ_MC request_completed queued",
+            lambda: (
+                lambda items: items[0] if len(items) == 1 and items[0]["state"] == "queued" else None
+            )(self.notif_cli("list", "--request", req_mc, "--kind", "request_completed")["notifications"]),
+        )
+        sig_mc = f"artel:request_completed:{comp_notif_mc['id']}"
+        self.wait_until(
+            "REQ_MC request_completed delivered",
+            lambda: self.agterm_entries_for(session_mc, signal=sig_mc, exit_code=0),
+        )
+        assert len(self.agterm_entries_for(session_mc, signal=sig_mc)) == 1
+        assert SIGNAL_PATTERN.match(sig_mc), sig_mc
+        return req_mc, comp_notif_mc["id"], done_mc
+
+    def scenario_g_summary_restart_reread_no_models(self, req_mc, mc_notif_id, done_mc, decision_notif_id):
+        # Stop receiver/watch and restart daemon WITHOUT ACP config (zero models available).
+        self.stop_receive(check_rc=True)
+        self.stop_watch(check_rc=True)
+        inv_before = len(self.read_invocations())
+        self.stop_daemon(self.daemon_proc)
+        self.daemon_proc, host, port = self.start_daemon(configured=False)
+        self.proxy.set_upstream(host, port)
+
+        ws = done_mc["workspace"]
+        rev = done_mc["result"]["revision"]
+        expected_summary = (
+            "Итог по двум карточкам:\n"
+            "- Выполнены core и cli.\n"
+            "- Проверено локально.\n"
+            "Ограничения: только локальная ветка."
+        )
+
+        # Default JSON remains structured for agents and preserves summary, verification, cards, and workspace.
+        outcome_json = self.req_cli("result", "--request", req_mc)
+        assert outcome_json["result"]["summary"] == expected_summary, outcome_json
+        assert outcome_json["result"]["verification"] == "SECRET-MULTICARD-VERIFICATION-PROSE", outcome_json
+        assert len(outcome_json["result"]["cards"]) == 2, outcome_json
+        assert outcome_json["result"]["revision"] == rev and outcome_json["workspace"] == ws, outcome_json
+
+        details_json = self.notif_cli("details", "--notification", mc_notif_id)
+        assert details_json["delivery_boundary"] == "local_git_revision_only", details_json
+        assert details_json["outcome"] == outcome_json, details_json
+
+        # Text mode in requests result and notifications details match identically and repeat cleanly after restart.
+        result_text_1 = self.req_cli_text("result", "--request", req_mc, "--format", "text")
+        details_text_1 = self.notif_cli_text("details", "--notification", mc_notif_id, "--format", "text")
+        assert result_text_1 == details_text_1, (result_text_1, details_text_1)
+
+        for expected_part in (
+            expected_summary,
+            f"Проверенная ревизия: {rev}",
+            f"Ветка: {ws['branch']}",
+            f"Рабочая копия: {ws['path']}",
+            "Поставка: локальная ревизия Git, изменения не опубликованы.",
+        ):
+            assert expected_part in result_text_1, (expected_part, result_text_1)
+        assert "SECRET-MULTICARD-VERIFICATION-PROSE" not in result_text_1, result_text_1
+        for card in outcome_json["result"]["cards"]:
+            assert card["card_id"] not in result_text_1, (card["card_id"], result_text_1)
+
+        # Repeated reads produce identical output with zero model invocations.
+        result_text_2 = self.req_cli_text("result", "--request", req_mc, "--format", "text")
+        details_text_2 = self.notif_cli_text("details", "--notification", mc_notif_id, "--format", "text")
+        assert result_text_2 == result_text_1 and details_text_2 == details_text_1
+        assert len(self.read_invocations()) == inv_before, "re-reading summary must not invoke any adapter"
+
+        # Non-completion notifications reject --format text with a clear JSON hint while preserving default JSON.
+        dec_text = subprocess.run(
+            [
+                BIN / "artelctl", "notifications", "details",
+                "--endpoint", self.proxy.endpoint, "--token-file", self.token,
+                "--notification", decision_notif_id, "--format", "text",
+            ],
+            env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=5,
+        )
+        assert dec_text.returncode == 1, (dec_text.returncode, dec_text.stdout, dec_text.stderr)
+        assert "request_completed" in dec_text.stderr and "--format json" in dec_text.stderr, dec_text.stderr
+
+        # Scoped token stays rejected in text mode too.
+        scoped_token = self.root / "private/coord.token"
+        scoped_text = subprocess.run(
+            [
+                BIN / "artelctl", "notifications", "details",
+                "--endpoint", self.proxy.endpoint, "--token-file", str(scoped_token),
+                "--notification", mc_notif_id, "--format", "text",
+            ],
+            env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=5,
+        )
+        assert scoped_text.returncode == 1, (scoped_text.returncode, scoped_text.stderr)
+
     def run(self):
         self.bootstrap()
         self.daemon_proc, host, port = self.start_daemon(configured=True)
@@ -1425,7 +1555,9 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
             self.scenario_b_backoff_restart_unknown_block_and_recovery()
             self.scenario_c_answered_before_delivery_and_late_bindings()
             self.scenario_d_legacy_codex_and_rebind_safety()
+            req_mc, mc_notif_id, done_mc = self.scenario_f_multicard_summary_completion()
             self.scenario_e_auth_and_isolation(req_a, notif_a_id)
+            self.scenario_g_summary_restart_reread_no_models(req_mc, mc_notif_id, done_mc, notif_a_id)
         finally:
             self.stop_receive(check_rc=False)
             self.stop_watch(check_rc=False)

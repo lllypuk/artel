@@ -333,6 +333,10 @@ def notify_pilot():
             if goal == "Notify quick complete":
                 cli("add-card", "--title", "Quick change")
                 return
+            if goal == "Notify multicard summary":
+                c1 = cli("add-card", "--title", "Card 1: core")
+                cli("add-card", "--title", "Card 2: cli", "--depends-on", c1["id"])
+                return
             raise AssertionError(f"unexpected notify goal: {goal}")
 
         if not cards:
@@ -355,6 +359,28 @@ def notify_pilot():
                 cli("add-card", "--title", "Implement safe mode")
                 return
             raise AssertionError(f"unexpected notify goal with no cards: {goal}")
+
+        if goal == "Notify multicard summary":
+            for c in cards:
+                if c["state"] == "review":
+                    cli("move", "--card", c["id"], "--state", "done",
+                        "--expected-version", str(c["version"]), "--reason", f"Verified {c['title']}")
+            cards = cli("cards")["items"]
+            if all(c["state"] == "done" for c in cards):
+                card_ver_args = []
+                for c in cards:
+                    card_ver_args.extend(["--card-version", f"{c['id']}@{c['version']}"])
+                tip = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                summary = (
+                    "Итог по двум карточкам:\n"
+                    "- Выполнены core и cli.\n"
+                    "- Проверено локально.\n"
+                    "Ограничения: только локальная ветка."
+                )
+                cli("close", "--revision", tip,
+                    "--verification", "SECRET-MULTICARD-VERIFICATION-PROSE",
+                    "--summary", summary, *card_ver_args)
+            return
 
         card = cards[0]
         assert card["state"] == "review", card

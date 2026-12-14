@@ -47,10 +47,10 @@ var requestCommands = map[string]requestCommand{
 const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer|events|watch [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
-	method, path, endpoint, token, agentFile, key, output string
-	ids                                                   map[string]*string
-	body                                                  map[string]any
-	query                                                 url.Values
+	method, path, endpoint, token, agentFile, key, output, format string
+	ids                                                           map[string]*string
+	body                                                          map[string]any
+	query                                                         url.Values
 }
 
 func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
@@ -98,6 +98,9 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 	}
 	if command == "credential" {
 		fs.StringVar(&c.output, "output", "", "new private assignment credential file")
+	}
+	if command == "result" {
+		fs.StringVar(&c.format, "format", outputFormatJSON, "output format (json|text)")
 	}
 	for _, id := range []string{"request", "card", "decision", "participant", "review"} {
 		if strings.Contains(c.path, "{"+id+"}") {
@@ -148,6 +151,9 @@ func (c *requestCLI) prepare() error {
 func (c *requestCLI) validateOptions(command string) error {
 	if command == "credential" && local.ValidatePrivateFileDestination(c.output) != nil {
 		return errors.New("private output path required")
+	}
+	if command == "result" && !validOutputFormat(c.format) {
+		return errors.New("invalid --format (expected json or text)")
 	}
 	if local.Endpoint(c.endpoint) != nil {
 		return errors.New("invalid loopback endpoint")
@@ -225,6 +231,13 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 			return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+c.key)
 		}
 		return printCommittedResult(out, errOut, "requests", string(data), record.ID, c.key)
+	}
+	if command == "result" && c.format == outputFormatText {
+		var outcome domain.RequestOutcome
+		if err := decodeOutcomeJSON(data, &outcome); err != nil {
+			return resultFail(errOut, "requests", 1, "invalid API response")
+		}
+		return printOutput(out, formatRequestOutcomeText(&outcome))
 	}
 	return printOutput(out, string(data))
 }

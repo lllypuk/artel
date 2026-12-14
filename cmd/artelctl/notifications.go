@@ -34,6 +34,7 @@ type notificationsCLIOptions struct {
 	state            string
 	kind             string
 	action           string
+	format           string
 	requestKey       string
 	cursorFile       string
 	receiverID       string
@@ -417,6 +418,7 @@ func runNotificationsDetails(args []string, out, errOut io.Writer) int {
 	var opts notificationsCLIOptions
 	fs := newNotificationsFlagSet("details", &opts, "Owner-only full inspection of one notification UUID (request state, exact question/options/recommendation, block/completion metadata, recovery guidance, and exact follow-up commands).")
 	fs.StringVar(&opts.notificationID, "notification", "", "notification UUID (required)")
+	fs.StringVar(&opts.format, "format", outputFormatJSON, "output format (json|text; text applies to request_completed)")
 	if help, msg := parseNotificationsFlags(fs, args, &opts, out); help {
 		return 0
 	} else if msg != "" {
@@ -424,6 +426,9 @@ func runNotificationsDetails(args []string, out, errOut io.Writer) int {
 	}
 	if !validCanonicalID(opts.notificationID) {
 		return notificationsFail(errOut, 2, "canonical --notification UUID required")
+	}
+	if !validOutputFormat(opts.format) {
+		return notificationsFail(errOut, 2, "invalid --format (expected json or text)")
 	}
 	client, _, err := newOwnerNotificationClient(opts)
 	if err != nil {
@@ -434,6 +439,16 @@ func runNotificationsDetails(args []string, out, errOut io.Writer) int {
 	details, err := notifications.FetchNotificationDetails(context.Background(), client, opts.notificationID)
 	if err != nil {
 		return notificationsFail(errOut, 1, formatNotificationClientError(err, ""))
+	}
+	if opts.format == outputFormatText {
+		if details.Notification.Kind != domain.NotificationKindRequestCompleted {
+			kind := details.Notification.Kind
+			if !domain.ValidNotificationKind(kind) {
+				kind = "unsupported"
+			}
+			return notificationsFail(errOut, 1, fmt.Sprintf("--format text is only supported for request_completed notifications (got %s); use --format json", kind))
+		}
+		return printOutput(out, formatRequestOutcomeText(details.Outcome))
 	}
 	return printNotificationJSON(out, errOut, details, "", "")
 }

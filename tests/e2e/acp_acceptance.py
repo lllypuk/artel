@@ -642,8 +642,9 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert len(deg_notices) == 1 and "degraded sources: peer" in deg_notices[0]["text"], deg_notices
         assert str(self.root) not in deg_notices[0]["text"] and self.token.read_text().strip() not in deg_notices[0]["text"]
         assert len(self.revmux_calls(deg_req)) == 2
+        return clean_req
 
-    def verify_closed_visibility_after_project_upgrade(self):
+    def verify_closed_visibility_after_project_upgrade(self, clean_req):
         # Closed coordinator-mode requests keep review_required=false even after switching project to revmux.
         listed_before = self.cli("list", "--project", self.project)["items"]
         closed_coord_id = next(item["id"] for item in listed_before if item["state"] == "done" and item["review_required"] is False)
@@ -654,6 +655,29 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert listed_after[closed_coord_id]["review_required"] is False
         new_after = self.cli("create", "--project", self.project, "--goal", "Visibility check after upgrade")
         assert new_after["review_required"] is True
+
+        # Re-read the 3-card closed request summary in text and default JSON modes after restart without ACP config.
+        inv_before = len(self.invocations(clean_req))
+        clean_outcome = self.cli("result", "--request", clean_req)
+        assert len(clean_outcome["result"]["cards"]) == 3
+        assert clean_outcome["result"]["summary"].startswith("Completed Review clean 3-card:")
+        clean_text = subprocess.check_output(
+            [BIN / "artelctl", "requests", "result", "--endpoint", self.endpoint,
+             "--token-file", self.token, "--request", clean_req, "--format", "text"],
+            env=self.env, text=True, encoding="utf-8", timeout=15,
+        )
+        for expected in (
+            clean_outcome["result"]["summary"],
+            f"Проверенная ревизия: {clean_outcome['result']['revision']}",
+            f"Ветка: {clean_outcome['workspace']['branch']}",
+            f"Рабочая копия: {clean_outcome['workspace']['path']}",
+            "Поставка: локальная ревизия Git, изменения не опубликованы.",
+        ):
+            assert expected in clean_text, (expected, clean_text)
+        assert clean_outcome["result"]["verification"] not in clean_text, clean_text
+        for card in clean_outcome["result"]["cards"]:
+            assert card["card_id"] not in clean_text, (card["card_id"], clean_text)
+        assert len(self.invocations(clean_req)) == inv_before
 
     def run(self):
         self.bootstrap()
@@ -674,9 +698,9 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             loss = self.finish_worktree_interleaving_and_trigger_loss(state)
         with self.daemon():
             self.verify_after_loss_restart(state, loss)
-            self.verify_revmux_reviews()
+            clean_req = self.verify_revmux_reviews()
         with self.daemon(configured=False):
-            self.verify_closed_visibility_after_project_upgrade()
+            self.verify_closed_visibility_after_project_upgrade(clean_req)
 
 
 if __name__ == "__main__":
