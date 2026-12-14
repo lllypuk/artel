@@ -168,9 +168,11 @@ func TestConfigMaxConcurrentRequestsValidationAndDefaults(t *testing.T) {
 	}
 
 	for _, invalid := range []string{
+		`"max_concurrent_requests":null`,
 		`"max_concurrent_requests":0`,
 		`"max_concurrent_requests":-1`,
 		`"max_concurrent_requests":9`,
+		`"max_concurrent_requests":1.5`,
 		`"max_concurrent_requests":"2"`,
 	} {
 		if _, _, err := writeRaw(t, invalid); err == nil {

@@ -387,7 +387,10 @@ func (s *Store) StartACPPrompt(ctx context.Context, a *ACPAssignment, session, p
 }
 
 // StartACPPromptWithMeta transitions an assignment from setup to running and
-// records prompt start timing and confirmed adapter metadata.
+// records prompt start timing and confirmed adapter metadata. If the
+// assignment is no longer ready, StartACPPromptWithMeta returns
+// ErrACPNoLongerReady while leaving the setup claim intact so the caller can
+// confirm adapter and descendant cleanup before calling ReleaseACPSetup.
 func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, session, profileKey string, meta ACPTurnStart) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -407,14 +410,11 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 	if err != nil {
 		return err
 	}
-	now := s.acpNow()
-	nowStr := now.Format(time.RFC3339Nano)
 	if n != 1 {
-		if err = releaseACPSetup(ctx, tx, a, profileKey, meta, now); err != nil {
-			return err
-		}
 		return ErrACPNoLongerReady
 	}
+	now := s.acpNow()
+	nowStr := now.Format(time.RFC3339Nano)
 	if err = markACPTurnRunning(ctx, tx, a, profileKey, meta, now, nowStr); err != nil {
 		return err
 	}
@@ -423,6 +423,18 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 	}
 	a.PromptStartedAt = now
 	return nil
+}
+
+// ReleaseACPSetup releases a held setup claim back to idle and records the
+// turn as released/no_longer_ready at most once, after the caller has
+// confirmed that the adapter process and its descendants have exited.
+func (s *Store) ReleaseACPSetup(ctx context.Context, a *ACPAssignment, profileKey string, meta ACPTurnStart) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return releaseACPSetup(ctx, tx, a, profileKey, meta, s.acpNow())
 }
 
 const unknownACP = "turn outcome unknown; inspect the workspace, card, channel and any external outcome before resuming"
@@ -436,8 +448,16 @@ func (s *Store) FinishACP(ctx context.Context, a *ACPAssignment, setupReason str
 }
 
 func releaseACPSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment, profileKey string, meta ACPTurnStart, now time.Time) error {
-	if _, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='',setup_retry_count=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim); err != nil {
+	res, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='',setup_retry_count=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim)
+	if err != nil {
 		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return nil
 	}
 	if err := markACPTurnReleased(ctx, tx, a, profileKey, meta, now, now.Format(time.RFC3339Nano)); err != nil {
 		return err

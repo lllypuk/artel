@@ -194,10 +194,23 @@ func TestACPTurnsOpenLifecycleReopenAndReleased(t *testing.T) {
 	if _, err := s.db.ExecContext(t.Context(), `UPDATE request_cards SET record=json_set(record,'$.state','done') WHERE id=?`, cardID); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.StartACPPromptWithMeta(t.Context(), a2, "sess-2", "k-fallback", ACPTurnStart{
+	startMeta := ACPTurnStart{
 		Adapter: strPtr("agy"), AdapterVersion: strPtr("1.5.28"), SessionReused: boolPtr(true),
-	}); err != ErrACPNoLongerReady {
+	}
+	if err = s.StartACPPromptWithMeta(t.Context(), a2, "sess-2", "k-fallback", startMeta); err != ErrACPNoLongerReady {
 		t.Fatalf("expected ErrACPNoLongerReady, got %v", err)
+	}
+	// Setup claim must stay held until the caller finishes reaping and calls ReleaseACPSetup.
+	held, err := s.ACPTurn(t.Context(), a2.Claim)
+	if err != nil || held.Status != "open" || held.Phase != "setup" {
+		t.Fatalf("expected setup turn to stay open before ReleaseACPSetup, got %+v err=%v", held, err)
+	}
+	if err = s.ReleaseACPSetup(t.Context(), a2, "k-fallback", startMeta); err != nil {
+		t.Fatal(err)
+	}
+	// Calling ReleaseACPSetup again is a no-op.
+	if err = s.ReleaseACPSetup(t.Context(), a2, "k-fallback", startMeta); err != nil {
+		t.Fatal(err)
 	}
 	released, err := s.ACPTurn(t.Context(), a2.Claim)
 	if err != nil {
@@ -262,12 +275,16 @@ func assertArchivedProjectSetupRelease(t *testing.T, b workBoard) {
 	if _, err := b.db.ExecContext(t.Context(), `UPDATE projects SET archived=1 WHERE id=?`, b.project); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.StartACPPromptWithMeta(t.Context(), claim, "sess-arch", "fallback-ignored", ACPTurnStart{
+	archMeta := ACPTurnStart{
 		Adapter:        strPtr("codex"),
 		AdapterVersion: strPtr("2.13.0"),
 		SessionReused:  boolPtr(false),
-	}); err != ErrACPNoLongerReady {
+	}
+	if err := b.StartACPPromptWithMeta(t.Context(), claim, "sess-arch", "fallback-ignored", archMeta); err != ErrACPNoLongerReady {
 		t.Fatalf("expected ErrACPNoLongerReady, got %v", err)
+	}
+	if err := b.ReleaseACPSetup(t.Context(), claim, "fallback-ignored", archMeta); err != nil {
+		t.Fatal(err)
 	}
 	turn, err := b.ACPTurn(t.Context(), claim.Claim)
 	if err != nil {

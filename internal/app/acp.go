@@ -17,6 +17,8 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
+var runACP = acp.Run
+
 type ACPWorkers struct {
 	Config               acp.Config
 	Database             *store.Store
@@ -95,11 +97,15 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	}
 	workers, cancel := context.WithCancel(ctx)
 	defer cancel()
+	projectLimits := make(map[string]int, len(w.Config.Projects))
+	for id, p := range w.Config.Projects {
+		projectLimits[id] = p.EffectiveMaxConcurrentRequests()
+	}
 	var wg sync.WaitGroup
 	failed := make(chan error, len(w.Config.Projects))
 	for id, p := range w.Config.Projects {
 		wg.Go(func() {
-			if e := w.project(workers, instance, id, p, lock, workspaces); e != nil && workers.Err() == nil {
+			if e := w.project(workers, instance, id, p, projectLimits, lock, workspaces); e != nil && workers.Err() == nil {
 				failed <- e
 				cancel()
 			}
@@ -124,7 +130,7 @@ func signalSlotWake(wake chan<- struct{}) {
 	}
 }
 
-func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project, lock *os.File, workspaces *RequestWorkspaces) error {
+func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project, projectLimits map[string]int, lock *os.File, workspaces *RequestWorkspaces) error {
 	limit := p.EffectiveMaxConcurrentRequests()
 	profileResolver := func(participant, workspace string) store.ACPTurnProfile {
 		profile := p.Developer
@@ -140,7 +146,7 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 		}
 	}
 	if limit <= 1 {
-		return w.projectSlot(ctx, instance, id, p, 1, profileResolver, lock, workspaces, nil)
+		return w.projectSlot(ctx, instance, id, p, 1, projectLimits, profileResolver, lock, workspaces, nil)
 	}
 	slotCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -149,7 +155,7 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 	var wg sync.WaitGroup
 	for range limit {
 		wg.Go(func() {
-			if e := w.projectSlot(slotCtx, instance, id, p, limit, profileResolver, lock, workspaces, wake); e != nil && slotCtx.Err() == nil {
+			if e := w.projectSlot(slotCtx, instance, id, p, limit, projectLimits, profileResolver, lock, workspaces, wake); e != nil && slotCtx.Err() == nil {
 				failed <- e
 				cancel()
 			}
@@ -169,6 +175,7 @@ func (w *ACPWorkers) projectSlot(
 	instance, id string,
 	p acp.Project,
 	limit int,
+	projectLimits map[string]int,
 	profileResolver func(participant, workspace string) store.ACPTurnProfile,
 	lock *os.File,
 	workspaces *RequestWorkspaces,
@@ -179,6 +186,7 @@ func (w *ACPWorkers) projectSlot(
 	for ctx.Err() == nil {
 		work, err := w.Database.ClaimProjectWork(ctx, id, store.ProjectWorkClaimOptions{
 			MaxConcurrent:   limit,
+			ProjectLimits:   projectLimits,
 			ReviewMaxRounds: projectReviewMaxRounds(p),
 			Profile:         profileResolver,
 		})
@@ -207,13 +215,17 @@ func (w *ACPWorkers) projectSlot(
 			profile = p.Coordinator
 		}
 		turnCtx, cancel := context.WithTimeout(ctx, time.Duration(w.Config.TurnTimeoutSeconds)*time.Second)
-		reason, obs, err := w.turn(turnCtx, instance, a, profile, lock, workspaces)
+		reason, obs, releaseKey, releaseMeta, err := w.turn(turnCtx, instance, a, profile, lock, workspaces)
 		cancel()
 		// On daemon shutdown leave the exact durable phase for startup reconciliation.
 		if ctx.Err() != nil {
 			return nil
 		}
 		if errors.Is(err, store.ErrACPNoLongerReady) {
+			// Release only after runACP has returned with confirmed adapter/descendant cleanup.
+			if err = w.Database.ReleaseACPSetup(ctx, a, releaseKey, releaseMeta); err != nil {
+				return err
+			}
 			signalSlotWake(wake)
 			continue
 		}
@@ -305,32 +317,32 @@ func toStoreTurnFinish(obs acp.TurnObservation) store.ACPTurnFinish {
 	}
 }
 
-func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, error) {
+func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, string, store.ACPTurnStart, error) {
 	if !w.safeRoots(a.Workspace, p.Home) {
-		return "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		return "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}
 	info, err := os.Stat(w.Config.Artelctl)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		return "configured artelctl executable unavailable", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		return "configured artelctl executable unavailable", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}
 	verified, err := workspaces.Prepare(ctx, a.RequestID, a.Workspace)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "ACP turn timed out during workspace preparation", store.ACPTurnFinish{FailureKind: acp.FailureTimeout}, nil
+			return "ACP turn timed out during workspace preparation", store.ACPTurnFinish{FailureKind: acp.FailureTimeout}, "", store.ACPTurnStart{}, nil
 		}
 		if ctx.Err() != nil {
-			return "", store.ACPTurnFinish{}, nil
+			return "", store.ACPTurnFinish{}, "", store.ACPTurnStart{}, nil
 		}
-		return SafeWorkspaceReason(err), store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		return SafeWorkspaceReason(err), store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}
 	if !w.safeRoots(verified.Binding.WorktreePath, p.Home) {
-		return "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		return "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}
 	file := filepath.Join(w.grantDirectory(instance), a.Claim+".grant")
 	defer func() { _ = os.Remove(file) }()
 	grant, err := json.Marshal(NewClaimCredential(w.OwnerToken, instance, a.RequestID, a.Participant, a.Claim))
 	if err != nil || local.WritePrivateFile(file, grant, false) != nil {
-		return "could not publish assignment credential", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		return "could not publish assignment credential", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}
 	key := p.Key(a.Workspace)
 	session := ""
@@ -338,17 +350,19 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 		session = a.Session
 	}
 	var persistErr error
+	var startMeta store.ACPTurnStart
 	turn := acp.Turn{Profile: p, CleanupLock: lock, Workspace: verified.Binding.WorktreePath, Endpoint: w.Endpoint, Artelctl: w.Config.Artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: session, Prompt: assignmentPrompt(a, w.Config.Artelctl, w.Endpoint, file),
 		BeforePrompt: func(s string, info acp.SessionInfo) error {
 			reused := info.SessionReused
-			persistErr = w.Database.StartACPPromptWithMeta(ctx, a, s, key, store.ACPTurnStart{
+			startMeta = store.ACPTurnStart{
 				Adapter:        info.Adapter,
 				AdapterVersion: info.AdapterVersion,
 				SessionReused:  &reused,
-			})
+			}
+			persistErr = w.Database.StartACPPromptWithMeta(ctx, a, s, key, startMeta)
 			return persistErr
 		}}
-	runObs, err := acp.Run(ctx, turn)
+	runObs, err := runACP(ctx, turn)
 	obs := toStoreTurnFinish(runObs)
 	if err != nil {
 		reason, fErr := acpTurnFailure(err, persistErr, ctx.Err())
@@ -358,9 +372,9 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 		if persistErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			obs.FailureKind = acp.FailureTimeout
 		}
-		return reason, obs, fErr
+		return reason, obs, key, startMeta, fErr
 	}
-	return "", obs, nil
+	return "", obs, key, startMeta, nil
 }
 
 func acpTurnFailure(runErr, persistErr, ctxErr error) (string, error) {

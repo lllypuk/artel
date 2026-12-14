@@ -345,3 +345,167 @@ func TestClaimProjectWorkDuplicateRootSharesCapacityAndDistinctRootsStayParallel
 	// 3) Distinct root project runs in parallel unimpeded.
 	mustClaimACPWork(t, s, pOther, ProjectWorkClaimOptions{MaxConcurrent: 1}, rOther, domain.Coordinator)
 }
+
+func moveStoreProjectRoot(t *testing.T, s *Store, projectID, newRoot string) {
+	t.Helper()
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String()}, func(snap *Snapshot) (Result, *Event, error) {
+		for i := range snap.Projects {
+			if snap.Projects[i].ID == projectID {
+				snap.Projects[i].RootPath = newRoot
+				snap.Projects[i].Version++
+			}
+		}
+		return Result{Status: 200, Body: []byte(`{}`)}, &Event{
+			Action: "project.edit", ProjectID: projectID, Timestamp: "2026-12-14T00:02:00Z", Changes: []Change{},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startRequestWithReadyWorkspace(t *testing.T, s *Store, projectID, rootPath, goal string) string {
+	t.Helper()
+	reqID := createStoreRequest(t, s, projectID, goal)
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "start",
+	}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	baseRev := strings.Repeat("b", 40)
+	if _, _, err := s.PinRequestWorkspace(t.Context(), RequestWorkspace{
+		RequestID:     reqID,
+		ProjectRoot:   rootPath,
+		RepoCommonDir: rootPath + "/.git",
+		BaseRevision:  baseRev,
+		Branch:        RequestWorkspaceBranchPrefix + reqID,
+		WorktreePath:  rootPath + "/.wt/" + reqID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkRequestWorkspaceReady(t.Context(), reqID, RequestWorkspaceIdentity{
+		WorktreeDev: "1", WorktreeIno: "2", GitFileDev: "1", GitFileIno: "3",
+		AdminGitDir: rootPath + "/.git/worktrees/" + reqID, AdminMarker: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return reqID
+}
+
+func queueReadyReview(t *testing.T, s *Store, reqID, headRev string) {
+	t.Helper()
+	b := &reviewStoreBoard{t: t, s: s}
+	b.queuePendingReviewForRequest(reqID, headRev)
+}
+
+func TestClaimProjectWorkSharedMovedRootEnforcesStrictestActiveLimitRegardlessOfOrder(t *testing.T) {
+	s := openTest(t)
+	rootX := "/moved-root-x"
+	rootY := "/moved-root-y"
+
+	// Project A starts on X (limit 2), creates rA1 and rA1b pinned to X, then moves root_path to Y and creates rA2 pinned to Y.
+	projA := addStoreProject(t, s, rootX, domain.ReviewModeRevmux)
+	rA1 := startRequestWithReadyWorkspace(t, s, projA, rootX, "A1 on X")
+	rA1b := startRequestWithReadyWorkspace(t, s, projA, rootX, "A1b on X")
+	moveStoreProjectRoot(t, s, projA, rootY)
+	rA2 := startRequestWithReadyWorkspace(t, s, projA, rootY, "A2 on Y")
+
+	// Project B registers X with stricter limit 1.
+	projB := addStoreProject(t, s, rootX, domain.ReviewModeRevmux)
+	rB1 := startRequestWithReadyWorkspace(t, s, projB, rootX, "B1 on X")
+
+	limits := map[string]int{projA: 2, projB: 1}
+	optA := ProjectWorkClaimOptions{MaxConcurrent: 2, ProjectLimits: limits, ReviewMaxRounds: 3}
+	optB := ProjectWorkClaimOptions{MaxConcurrent: 1, ProjectLimits: limits, ReviewMaxRounds: 3}
+
+	// Order 1: B claims rB1 on X first -> A MUST NOT claim rA1/rA1b on X, but MUST still claim rA2 on independent root Y.
+	bTurn := mustClaimACPWork(t, s, projB, optB, rB1, domain.Coordinator)
+	aOnY := mustClaimACPWork(t, s, projA, optA, rA2, domain.Coordinator)
+	mustClaimNoWork(t, s, projA, optA, "A blocked on shared root X while B holds X")
+
+	// Release B on X -> A can now claim rA1 on X alongside active rA2 on Y (total 2 for A, 1 on X, 1 on Y).
+	mustStartAndFinishACP(t, s, bTurn, "sb1", func() {
+		queueReadyReview(t, s, rB1, strings.Repeat("c", 40))
+	})
+
+	// Order 2: A claims rA1 on X first -> B's pending revmux review on X waits, and A's sibling rA1b on X also waits.
+	aOnX := mustClaimACPWork(t, s, projA, optA, rA1, domain.Coordinator)
+	mustClaimNoWork(t, s, projB, optB, "B pending review blocked while A active on shared root X")
+	mustStartAndFinishACP(t, s, aOnY, "sa2", func() {
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: rA2, Actor: domain.Coordinator, Action: "message"}, uuid.NewV4().String(), RequestInput{
+			Recipient: domain.RequestOwner, Text: "y done step",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	mustClaimNoWork(t, s, projA, optA, "A cannot launch 2nd executor on X when B enforces limit 1 on X")
+
+	// Release A's turn on X (queueing a revmux review on rA1) -> B's pending review on X is now claimed, blocking A's review on X.
+	mustStartAndFinishACP(t, s, aOnX, "sa1", func() {
+		queueReadyReview(t, s, rA1, strings.Repeat("d", 40))
+	})
+	bRev := mustClaimReviewWork(t, s, projB, optB, rB1)
+	mustClaimNoWork(t, s, projA, optA, "A review and ACP on X blocked while B runs revmux on X")
+
+	// While B's revmux runs on X, wake rA2 on Y -> A still runs rA2 on Y in parallel without starvation!
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: rA2, Actor: domain.RequestOwner, Action: "message"}, uuid.NewV4().String(), RequestInput{
+		Recipient: domain.Coordinator, Text: "wake Y",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aOnY2 := mustClaimACPWork(t, s, projA, optA, rA2, domain.Coordinator)
+	mustStartAndFinishACP(t, s, aOnY2, "sa2b", func() {
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: rA2, Actor: domain.Coordinator, Action: "message"}, uuid.NewV4().String(), RequestInput{
+			Recipient: domain.RequestOwner, Text: "y step 2",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// Finish B's review on X -> A can now claim its queued work on X (either rA1b or rA1's review by fair order).
+	if _, err := s.FinishReview(t.Context(), bRev, ReviewFinish{
+		State:      domain.RequestReviewPassed,
+		GatePassed: true,
+		Sources:    &domain.RequestReviewSources{Expected: 1, Reported: 1, Degraded: []string{}},
+	}, 3); err != nil {
+		t.Fatal(err)
+	}
+	aNextX := mustClaimACPWork(t, s, projA, optA, rA1b, domain.Coordinator)
+	mustClaimNoWork(t, s, projA, optA, "A review on X still blocked while rA1b runs on X")
+	mustStartAndFinishACP(t, s, aNextX, "sa1b", func() {
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: rA1b, Actor: domain.Coordinator, Action: "message"}, uuid.NewV4().String(), RequestInput{
+			Recipient: domain.RequestOwner, Text: "x done step",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	mustClaimReviewWork(t, s, projA, optA, rA1)
+}
+
+func TestClaimProjectWorkPendingReviewWaitsWhenSlotsFilledByACP(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	r1 := b.startWithReadyWorkspace()
+	r2 := b.startWithReadyWorkspace()
+	r3 := b.startWithReadyWorkspace()
+
+	// Queue a ready pending review on r3 before claiming r1 and r2.
+	b.queuePendingReviewForRequest(r3, strings.Repeat("e", 40))
+
+	opt2 := ProjectWorkClaimOptions{MaxConcurrent: 2, ReviewMaxRounds: 3}
+	a1 := mustClaimACPWork(t, b.s, b.projectID, opt2, r1, domain.Coordinator)
+	a2 := mustClaimACPWork(t, b.s, b.projectID, opt2, r2, domain.Coordinator)
+
+	// Both slots are occupied by ACP turns on r1 and r2 -> r3's ready pending review must wait.
+	mustClaimNoWork(t, b.s, b.projectID, opt2, "pending revmux review must wait when all slots hold ACP turns")
+
+	// Free one ACP slot -> r3's pending review is admitted immediately alongside r1's running ACP turn.
+	mustStartAndFinishACP(t, b.s, a2, "s2", func() {
+		b.mutate(r2, domain.Coordinator, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "done"})
+	})
+	mustClaimReviewWork(t, b.s, b.projectID, opt2, r3)
+
+	// Finish r1 cleanly to verify no leftover state.
+	mustStartAndFinishACP(t, b.s, a1, "s1", func() {
+		b.mutate(r1, domain.Coordinator, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "done"})
+	})
+}

@@ -231,11 +231,12 @@ if "Review degraded retry:" in goal:
 
 if "ParallelSeq " in goal:
     req_id = task.removeprefix("artel-")
+    run_id = f"revmux-{{task}}-{{run_name}}-{{os.getpid()}}"
     with open({repr(str(self.parallel_timeline))}, "a", encoding="utf-8") as tl:
-        tl.write(json.dumps({{"event": "revmux_start", "request_id": req_id, "role": "revmux", "tag": "revmux", "ts": time.time()}}) + "\\n")
+        tl.write(json.dumps({{"event": "revmux_start", "turn_id": run_id, "request_id": req_id, "role": "revmux", "tag": "revmux", "ts": time.time()}}) + "\\n")
     time.sleep(0.15)
     with open({repr(str(self.parallel_timeline))}, "a", encoding="utf-8") as tl:
-        tl.write(json.dumps({{"event": "revmux_end", "request_id": req_id, "role": "revmux", "tag": "revmux", "ts": time.time()}}) + "\\n")
+        tl.write(json.dumps({{"event": "revmux_end", "turn_id": run_id, "request_id": req_id, "role": "revmux", "tag": "revmux", "ts": time.time()}}) + "\\n")
     print(json.dumps({{
         "scope": {{"task": task, "run": run_name}},
         "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
@@ -1123,24 +1124,30 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         }), encoding="utf-8")
         par_config.chmod(0o600)
 
-        def parse_intervals(req_ids, kill_ts=None):
+        def parse_intervals(req_ids):
             entries = [json.loads(line) for line in self.parallel_timeline.read_text(encoding="utf-8").splitlines() if line]
-            open_by_key = {}
+            open_by_id = {}
             intervals = []
             for ev in entries:
+                if ev["event"] == "daemon_kill":
+                    kill_ts = ev["ts"]
+                    for _tid, (start, rid, rrole) in open_by_id.items():
+                        intervals.append((start, max(start, kill_ts), rid, rrole))
+                    open_by_id.clear()
+                    continue
                 rid = ev["request_id"]
                 if rid not in req_ids:
                     continue
-                key = (rid, ev["role"])
+                tid = ev["turn_id"]
                 if ev["event"] in ("turn_start", "revmux_start"):
-                    open_by_key[key] = ev["ts"]
+                    assert tid not in open_by_id, f"duplicate open turn_id {tid}"
+                    open_by_id[tid] = (ev["ts"], rid, ev["role"])
                 elif ev["event"] in ("turn_end", "revmux_end"):
-                    start = open_by_key.pop(key, None)
-                    if start is not None:
-                        intervals.append((start, ev["ts"], rid, ev["role"]))
-            if kill_ts is not None:
-                for (rid, rrole), start in open_by_key.items():
-                    intervals.append((start, max(start, kill_ts), rid, rrole))
+                    opened = open_by_id.pop(tid, None)
+                    assert opened is not None, f"turn_end without matching start for {tid}"
+                    start, orid, orole = opened
+                    intervals.append((start, max(start, ev["ts"]), orid, orole))
+            assert not open_by_id, f"unclosed timeline intervals: {open_by_id}"
             return intervals
 
         def peak_concurrency(intervals):
@@ -1198,7 +1205,8 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 self.cli("answer", "--request", req_a, "--decision", dec_a["id"], "--choice", "safe")
                 proc1.kill()
                 proc1.wait(timeout=5)
-                kill_ts = time.time()
+                with open(self.parallel_timeline, "a", encoding="utf-8") as tl:
+                    tl.write(json.dumps({"event": "daemon_kill", "ts": time.time()}) + "\n")
 
             with self.daemon():
                 # 4) After restart: limit 2 is respected, no duplicate turns/commits/cards, all 3 finish cleanly.
@@ -1217,20 +1225,20 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 dev_groups = self.stats("agents", "--project", par_proj, "--role", "developer")["groups"]
                 assert len(coord_groups) == 1 and len(dev_groups) == 1, (coord_groups, dev_groups)
 
-                par_intervals = parse_intervals({req_a, req_b, req_c}, kill_ts=kill_ts)
+                par_intervals = parse_intervals({req_a, req_b, req_c})
                 assert peak_concurrency(par_intervals) == 2, par_intervals
                 for req_id in (req_a, req_b, req_c):
                     per_req = [iv for iv in par_intervals if iv[2] == req_id]
                     assert peak_concurrency(per_req) == 1, (req_id, per_req)
 
                 expected_payloads = {
-                    req_a: ("base\nparallel-a:safe\n", 4, {"decision_requested", "request_completed"}),
-                    req_b: ("base\nparallel-b\n", 3, {"request_completed"}),
-                    req_c: ("base\nparallel-c\n", 3, {"request_completed"}),
+                    req_a: ("Parallel A", "base\nparallel-a:safe\n", 4, {"decision_requested", "request_completed"}),
+                    req_b: ("Parallel B", "base\nparallel-b\n", 3, {"request_completed"}),
+                    req_c: ("Parallel C", "base\nparallel-c\n", 3, {"request_completed"}),
                 }
                 seen_revs = set()
                 seen_paths = set()
-                for req_id, (want_text, want_turns, want_notif_kinds) in expected_payloads.items():
+                for req_id, (tag, want_text, want_turns, want_notif_kinds) in expected_payloads.items():
                     outcome = self.cli("result", "--request", req_id)
                     ws = outcome["workspace"]
                     res = outcome["result"]
@@ -1243,6 +1251,14 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                     assert len(self.turns(req_id)) == want_turns, (req_id, self.turns(req_id))
                     assert self.git_in(par_repo, "rev-list", "--count", f"{par_base}..{res['revision']}").strip() == "1"
                     assert self.git_in(par_repo, "show", f"{res['revision']}:parallel-shared.txt") == want_text
+                    channel = self.items("channel", req_id)
+                    assert len(channel) == 1, (req_id, channel)
+                    assert channel[0]["request_id"] == req_id and channel[0]["author"] == "coordinator", channel[0]
+                    assert channel[0]["recipient"] == cards[0]["id"], (cards[0]["id"], channel[0])
+                    assert channel[0]["text"] == f"Channel note for {tag} ({req_id})", channel[0]
+                    for other_id, (other_tag, _, _, _) in expected_payloads.items():
+                        if other_id != req_id:
+                            assert other_id not in channel[0]["text"] and other_tag not in channel[0]["text"], channel[0]
                     decs = self.items("decisions", req_id)
                     if req_id == req_a:
                         assert len(decs) == 1 and decs[0]["choice"] == "safe" and decs[0]["request_id"] == req_a, decs

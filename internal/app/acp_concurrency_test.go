@@ -3,12 +3,14 @@ package app_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -442,5 +444,223 @@ func TestACPWorkersDistinctProjectsStillRunInParallel(t *testing.T) {
 	if !strings.HasPrefix(gitFixtureCmd(t, p1.RootPath, "rev-parse", "HEAD"), base1) ||
 		!strings.HasPrefix(gitFixtureCmd(t, p2.RootPath, "rev-parse", "HEAD"), base2) {
 		t.Fatal("main repos modified")
+	}
+}
+
+func prepareRequestForManualReview(t *testing.T, f *fixture, w app.ACPWorkers, projID, repoRoot string) (reqID, cardID, headRev string) {
+	t.Helper()
+	if _, err := f.s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+		snap.Projects[0].ReviewMode = domain.ReviewModeRevmux
+		snap.Projects[0].Version++
+		return store.Result{Status: 200, Body: []byte(`{}`)}, &store.Event{
+			Action: "project.edit", ProjectID: projID, Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Changes: []store.Change{},
+		}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reqID = decode[domain.Request](t, mustMutateReq(t, f.s, projID, "Setup fence revmux request")).ID
+	if _, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "start",
+	}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	verified, err := w.Workspaces.Prepare(t.Context(), reqID, repoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(verified.Binding.WorktreePath, "shared.txt"), []byte("base\nfence\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixtureCmd(t, verified.Binding.WorktreePath, "add", "shared.txt")
+	gitFixtureCmd(t, verified.Binding.WorktreePath, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fence commit", "--", "shared.txt")
+	headRev = gitFixtureCmd(t, verified.Binding.WorktreePath, "rev-parse", "HEAD")
+
+	cardRes, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "add-card",
+	}, uuid.NewV4().String(), store.RequestInput{Title: "Fence card"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := decode[domain.RequestCard](t, cardRes)
+	for _, step := range []struct {
+		actor string
+		in    store.RequestInput
+	}{
+		{card.ID, store.RequestInput{State: "development", ExpectedVersion: 1}},
+		{card.ID, store.RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}},
+		{domain.Coordinator, store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}},
+	} {
+		if _, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+			RequestID: reqID, Actor: step.actor, CardID: card.ID, Action: "move",
+		}, uuid.NewV4().String(), step.in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return reqID, card.ID, headRev
+}
+
+func queueManualRevmuxReview(t *testing.T, s *store.Store, reqID, cardID, headRev string) {
+	t.Helper()
+	if _, err := s.MutateRequestVerified(t.Context(), store.RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "request-review",
+	}, uuid.NewV4().String(), store.RequestInput{
+		Revision: headRev, Verification: "verified", CardVersions: []string{cardID + "@4"},
+	}, &store.RequestCommitGuard{
+		ReviewPolicy: &store.ReviewPolicy{InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 3},
+	}); err != nil {
+		t.Fatalf("queue manual request-review: %v", err)
+	}
+}
+
+func newSetupFenceWorker(t *testing.T, cli string) (*fixture, domain.Project, app.ACPWorkers) {
+	t.Helper()
+	f, p, _ := setupGitACPFixture(t)
+	coord := acp.Profile{Command: []string{"/bin/true"}, Home: t.TempDir(), Model: "m-coord"}
+	dev := acp.Profile{Command: []string{"/bin/true"}, Home: t.TempDir(), Model: "m-dev"}
+	revCfg := &acp.ReviewConfig{
+		Binary: "/bin/true", ConfigDir: t.TempDir(), Home: t.TempDir(),
+		TimeoutSeconds: 10, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 3, CodexSandbox: "read-only",
+	}
+	w := newParallelWorkerHarness(t, f, acp.Config{
+		Artelctl:           cli,
+		TurnTimeoutSeconds: 30,
+		Projects:           map[string]acp.Project{p.ID: {Coordinator: coord, Developer: dev, Review: revCfg, MaxConcurrentRequests: 2}},
+	}, "setup-fence-owner")
+	return f, p, w
+}
+
+func TestACPWorkersHoldsSetupClaimUntilCleanupBeforeRevmux(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	f, p, w := newSetupFenceWorker(t, cli)
+	reqID, cardID, headRev := prepareRequestForManualReview(t, f, w, p.ID, p.RootPath)
+
+	var revmuxStarted atomic.Bool
+	revmuxDone := make(chan struct{})
+	t.Cleanup(app.SetRunRevmuxForTest(func(_ context.Context, _ revmuxrun.Config, _ revmuxrun.RunInput) revmuxrun.RunResult {
+		revmuxStarted.Store(true)
+		defer close(revmuxDone)
+		return revmuxrun.RunResult{
+			Outcome:    revmuxrun.OutcomePassed,
+			ExitCode:   0,
+			GatePassed: true,
+			Sources:    &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+			Findings:   []domain.RequestReviewFinding{},
+		}
+	}))
+
+	setupEntered := make(chan struct{})
+	reviewQueued := make(chan struct{})
+	beforePromptReturned := make(chan struct{})
+	allowCleanupFinish := make(chan struct{})
+	var acpCalls atomic.Int32
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if acpCalls.Add(1) == 1 {
+			close(setupEntered)
+			<-reviewQueued
+			err := turn.BeforePrompt("sess-1", acp.SessionInfo{Adapter: ptr("agy"), AdapterVersion: ptr("1.0"), SessionReused: false})
+			close(beforePromptReturned)
+			<-allowCleanupFinish
+			return acp.TurnObservation{SessionInfo: acp.SessionInfo{Adapter: ptr("agy"), AdapterVersion: ptr("1.0")}}, err
+		}
+		// Post-review wake: start prompt and finish cleanly with an owner message.
+		if err := turn.BeforePrompt("sess-2", acp.SessionInfo{Adapter: ptr("agy"), AdapterVersion: ptr("1.0")}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		_, _ = f.s.MutateRequest(ctx, store.RequestTarget{
+			RequestID: turn.RequestID, Actor: domain.Coordinator, Action: "message",
+		}, uuid.NewV4().String(), store.RequestInput{Recipient: domain.RequestOwner, Text: "review checked"})
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, nil
+	}))
+
+	stop := startParallelWorkers(t, w)
+	<-setupEntered
+	queueManualRevmuxReview(t, f.s, reqID, cardID, headRev)
+	close(reviewQueued)
+	<-beforePromptReturned
+
+	// Worker slot 2 polls every 250ms; while cleanup is still running, revmux MUST NOT start and setup turn stays open.
+	time.Sleep(350 * time.Millisecond)
+	if revmuxStarted.Load() {
+		t.Fatal("revmux started before adapter cleanup completed after ErrACPNoLongerReady")
+	}
+	turns, err := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqID})
+	if err != nil || len(turns) != 1 || turns[0].Status != "open" || turns[0].Phase != "setup" {
+		t.Fatalf("expected setup claim held open during cleanup, got %+v err=%v", turns, err)
+	}
+
+	// Finish cleanup -> ReleaseACPSetup runs once -> revmux is claimed and completes.
+	close(allowCleanupFinish)
+	select {
+	case <-revmuxDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for revmux after setup cleanup completed")
+	}
+	acpEventually(t, func() bool {
+		revs, err := f.s.ListRequestReviews(t.Context(), reqID)
+		return err == nil && len(revs) == 1 && revs[0].State == domain.RequestReviewPassed
+	})
+	stop()
+
+	rep, err := f.s.AgentMetrics(t.Context(), store.AgentMetricsQuery{RequestID: reqID})
+	if err != nil || rep.Totals.Reliability.ReleasedTurns != 1 || rep.Totals.Reliability.ByFailureKind["no_longer_ready"] != 1 {
+		t.Fatalf("expected exactly one released no_longer_ready turn, got %+v err=%v", rep.Totals.Reliability, err)
+	}
+}
+
+func TestACPWorkersCleanupPendingKeepsSetupClaimFenced(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	f, p, w := newSetupFenceWorker(t, cli)
+	reqID, cardID, headRev := prepareRequestForManualReview(t, f, w, p.ID, p.RootPath)
+
+	var revmuxStarted atomic.Bool
+	t.Cleanup(app.SetRunRevmuxForTest(func(_ context.Context, _ revmuxrun.Config, _ revmuxrun.RunInput) revmuxrun.RunResult {
+		revmuxStarted.Store(true)
+		return revmuxrun.RunResult{Outcome: revmuxrun.OutcomePassed, GatePassed: true}
+	}))
+
+	setupEntered := make(chan struct{})
+	reviewQueued := make(chan struct{})
+	t.Cleanup(app.SetRunACPForTest(func(_ context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		close(setupEntered)
+		<-reviewQueued
+		_ = turn.BeforePrompt("sess-1", acp.SessionInfo{Adapter: ptr("agy"), AdapterVersion: ptr("1.0")})
+		return acp.TurnObservation{}, acp.ErrCleanupPending
+	}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- w.Run(ctx) }()
+
+	<-setupEntered
+	queueManualRevmuxReview(t, f.s, reqID, cardID, headRev)
+	close(reviewQueued)
+
+	var runErr error
+	select {
+	case runErr = <-runDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for ACPWorkers.Run to abort on ErrCleanupPending")
+	}
+	if !errors.Is(runErr, acp.ErrCleanupPending) {
+		t.Fatalf("expected ErrCleanupPending, got %v", runErr)
+	}
+	if revmuxStarted.Load() {
+		t.Fatal("revmux started despite ErrCleanupPending")
+	}
+	turns, err := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqID})
+	if err != nil || len(turns) != 1 || turns[0].Status != "open" || turns[0].Phase != "setup" {
+		t.Fatalf("expected setup turn to remain open/fenced on ErrCleanupPending, got %+v err=%v", turns, err)
+	}
+	if work, err := f.s.ClaimProjectWork(t.Context(), p.ID, store.ProjectWorkClaimOptions{MaxConcurrent: 2, ReviewMaxRounds: 3}); err != nil || work != nil {
+		t.Fatalf("expected fenced setup claim to keep blocking revmux, got %+v err=%v", work, err)
+	}
+	// Existing startup recovery policy reconciles the fenced setup claim safely.
+	if err := f.s.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	work, err := f.s.ClaimProjectWork(t.Context(), p.ID, store.ProjectWorkClaimOptions{MaxConcurrent: 2, ReviewMaxRounds: 3})
+	if err != nil || work == nil || work.Review == nil || work.Review.Review.RequestID != reqID {
+		t.Fatalf("expected pending revmux review claimable after RecoverACP, got %+v err=%v", work, err)
 	}
 }

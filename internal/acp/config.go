@@ -73,10 +73,10 @@ func (p Project) EffectiveMaxConcurrentRequests() int {
 }
 
 type rawProject struct {
-	Coordinator           Profile       `json:"coordinator"`
-	Developer             Profile       `json:"developer"`
-	Review                *ReviewConfig `json:"review,omitempty"`
-	MaxConcurrentRequests *int          `json:"max_concurrent_requests,omitempty"`
+	Coordinator           Profile         `json:"coordinator"`
+	Developer             Profile         `json:"developer"`
+	Review                *ReviewConfig   `json:"review,omitempty"`
+	MaxConcurrentRequests json.RawMessage `json:"max_concurrent_requests,omitempty"`
 }
 
 type rawConfig struct {
@@ -164,6 +164,25 @@ func (p Profile) Key(cwd string) string {
 	return fmt.Sprintf("%x", sha256.Sum256(append(append(data, 0), cwd...)))
 }
 
+func parseMaxConcurrentRequests(raw json.RawMessage) (int, error) {
+	if len(raw) == 0 {
+		return DefaultMaxConcurrentRequests, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, errors.New("invalid ACP project concurrency limit")
+	}
+	var limit int
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&limit); err != nil || dec.Decode(&struct{}{}) != io.EOF {
+		return 0, errors.New("invalid ACP project concurrency limit")
+	}
+	if limit < 1 || limit > MaxConcurrentRequestsLimit {
+		return 0, errors.New("invalid ACP project concurrency limit")
+	}
+	return limit, nil
+}
+
 func ReadConfig(path string) (Config, error) {
 	var c Config
 	data, err := local.ReadPrivateFile(path)
@@ -190,12 +209,9 @@ func ReadConfig(path string) (Config, error) {
 		if err != nil || parsed.String() != id || !rp.Coordinator.valid() || !rp.Developer.valid() || !rp.Review.normalizeAndValidate() {
 			return c, errors.New("invalid ACP project ID or role profile")
 		}
-		limit := DefaultMaxConcurrentRequests
-		if rp.MaxConcurrentRequests != nil {
-			limit = *rp.MaxConcurrentRequests
-			if limit < 1 || limit > MaxConcurrentRequestsLimit {
-				return c, errors.New("invalid ACP project concurrency limit")
-			}
+		limit, err := parseMaxConcurrentRequests(rp.MaxConcurrentRequests)
+		if err != nil {
+			return c, err
 		}
 		c.Projects[id] = Project{
 			Coordinator:           rp.Coordinator,

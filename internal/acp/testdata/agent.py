@@ -708,10 +708,13 @@ def parallel_e2e_pilot():
     decisions = cli("decisions")["items"]
     tag = goal.split(":", 1)[0]
 
+    turn_id = str(uuid.uuid4())
+
     def record(event):
         with open(timeline, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({
                 "event": event,
+                "turn_id": turn_id,
                 "request_id": req_id,
                 "role": role,
                 "tag": tag,
@@ -773,11 +776,13 @@ def parallel_e2e_pilot():
                         "--scope", "Parallel A output",
                         "--option", "fast", "--option", "safe", "--recommendation", "safe")
                 else:
-                    cli("add-card", "--title", f"Implement {tag}")
+                    card = cli("add-card", "--title", f"Implement {tag}")
+                    cli("message", "--recipient", card["id"], "--text", f"Channel note for {tag} ({req_id})")
                 return
             if not cards:
                 assert tag == "Parallel A" and len(decisions) == 1 and decisions[0]["choice"] == "safe", (tag, decisions)
-                cli("add-card", "--title", "Implement Parallel A")
+                card = cli("add-card", "--title", "Implement Parallel A")
+                cli("message", "--recipient", card["id"], "--text", f"Channel note for {tag} ({req_id})")
                 return
             card, = cards
             assert card["state"] == "review", card
