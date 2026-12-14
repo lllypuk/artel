@@ -414,11 +414,108 @@ def notify_pilot():
         "--expected-version", str(moved["version"]), "--revision", rev)
 
 
+def autonomy_pilot(request, cards, messages):
+    goal = request["goal"]
+    decisions = cli("decisions")["items"]
+
+    if role == "coordinator":
+        if goal.startswith("Autonomy direct CLI:"):
+            if request["state"] == "todo":
+                cli("start")
+                card = cli("add-card", "--title", "Apply agreed CLI contract")
+                cli("message", "--recipient", card["id"], "--text",
+                    "Applied agreed CLI contract from goal (projects readiness exit 3 when ready=false and 0 when ready=true; mandatory close summary); no owner decision required.")
+                return
+            card, = cards
+            assert card["state"] == "review" and decisions == [], (card, decisions)
+            rev = card["revision"]
+            content = subprocess.check_output(["git", "show", f"{rev}:autonomy-direct.txt"], text=True)
+            assert content == "readiness_exit_unready=3\nreadiness_exit_ready=0\nclose_summary=required\n", repr(content)
+            cli("move", "--card", card["id"], "--state", "done",
+                "--expected-version", str(card["version"]), "--reason", "Verified single-card agreed CLI change")
+            cli("close", "--revision", rev, "--verification", f"verified agreed CLI contract at {rev}",
+                "--summary", "Applied agreed CLI behavior in one card without unnecessary clarification or owner pause.")
+            return
+
+        if goal.startswith("Autonomy choice and reuse:"):
+            if request["state"] == "todo":
+                cli("start")
+                cli("ask",
+                    "--question", "Which public CLI output verbosity should this feature use?",
+                    "--scope", "Public output mode for core and CLI cards in this request",
+                    "--option", "compact", "--option", "detailed", "--recommendation", "compact")
+                return
+            assert len(decisions) == 1 and decisions[0]["choice"] == "detailed" and decisions[0]["answered_by"] == "owner", decisions
+            dec = decisions[0]
+            if not cards:
+                c1 = cli("add-card", "--title", "Autonomy Card 1: core output")
+                cli("add-card", "--title", "Autonomy Card 2: cli output", "--depends-on", c1["id"])
+                cli("message", "--recipient", c1["id"], "--text",
+                    f"Applied owner decision {dec['id']} (choice={dec['choice']}, scope={dec['scope']}) for {c1['title']}.")
+                return
+            c1, c2 = cards
+            if c1["state"] == "review":
+                assert c2["state"] == "planned", c2
+                rev1 = c1["revision"]
+                assert subprocess.check_output(["git", "show", f"{rev1}:autonomy-core.txt"], text=True) == f"mode={dec['choice']}\n"
+                cli("move", "--card", c1["id"], "--state", "done",
+                    "--expected-version", str(c1["version"]), "--reason", "Verified Card 1 with owner choice")
+                cli("message", "--recipient", c2["id"], "--text",
+                    f"Reused owner decision {dec['id']} (choice={dec['choice']}, scope={dec['scope']}) for {c2['title']} without asking again.")
+                return
+            assert c1["state"] == "done" and c2["state"] == "review", cards
+            rev2 = c2["revision"]
+            assert subprocess.check_output(["git", "show", f"{rev2}:autonomy-core.txt"], text=True) == f"mode={dec['choice']}\n"
+            assert subprocess.check_output(["git", "show", f"{rev2}:autonomy-cli.txt"], text=True) == f"cli_mode={dec['choice']}\n"
+            done_c2 = cli("move", "--card", c2["id"], "--state", "done",
+                          "--expected-version", str(c2["version"]), "--reason", "Verified Card 2 reusing owner choice")
+            cli("close", "--revision", rev2,
+                "--verification", f"verified core and CLI output using owner choice {dec['choice']} at {rev2}",
+                "--summary", f"Implemented core and CLI output in {dec['choice']} mode reusing the confirmed owner decision across both cards.",
+                "--card-version", f"{c1['id']}@{c1['version']}",
+                "--card-version", f"{done_c2['id']}@{done_c2['version']}")
+            return
+
+        raise AssertionError(f"unexpected autonomy goal: {goal}")
+
+    card, = cards
+    assert card["state"] == "planned", card
+    moved = cli("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
+    if goal.startswith("Autonomy direct CLI:"):
+        assert decisions == [], decisions
+        assert any(m["author"] == "coordinator" and m["recipient"] == role for m in messages), messages
+        filename = "autonomy-direct.txt"
+        Path(filename).write_text("readiness_exit_unready=3\nreadiness_exit_ready=0\nclose_summary=required\n", encoding="utf-8")
+    elif goal.startswith("Autonomy choice and reuse:"):
+        assert len(decisions) == 1 and decisions[0]["choice"] == "detailed", decisions
+        choice = decisions[0]["choice"]
+        if card["title"].startswith("Autonomy Card 1:"):
+            filename = "autonomy-core.txt"
+            Path(filename).write_text(f"mode={choice}\n", encoding="utf-8")
+        elif card["title"].startswith("Autonomy Card 2:"):
+            assert Path("autonomy-core.txt").read_text(encoding="utf-8") == f"mode={choice}\n"
+            filename = "autonomy-cli.txt"
+            Path(filename).write_text(f"cli_mode={choice}\n", encoding="utf-8")
+        else:
+            raise AssertionError(f"unexpected autonomy card: {card}")
+    else:
+        raise AssertionError(f"unexpected autonomy goal: {goal}")
+    subprocess.run(["git", "add", filename], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", f"implement {filename}", "--", filename], check=True)
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    cli("move", "--card", role, "--state", "review",
+        "--expected-version", str(moved["version"]), "--revision", rev)
+
+
 def pilot():
     request = cli("show")
     cards = cli("cards")["items"]
     messages = cli("channel")["items"]
     acceptance = mode == "acceptance"
+    if acceptance and request["goal"].startswith("Autonomy "):
+        autonomy_pilot(request, cards, messages)
+        return
     if acceptance and request["goal"].startswith("Worktree "):
         worktree_pilot(request, cards, messages)
         return

@@ -253,6 +253,11 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	if answered.AnsweredBy != "owner" || answered.Scope != "public flag" || answered.Author != "coordinator" || answered.Recipient != "owner" {
 		t.Fatal(answered)
 	}
+	otherCoord := credential(otherPath, domain.Coordinator)
+	f.call(otherCoord, "GET", path+"/decisions", "", nil, 401)
+	if otherDecs := workDecode[store.RequestPage](t, f.call(otherCoord, "GET", otherPath+"/decisions", "", nil, 200)); len(otherDecs.Items) != 0 {
+		t.Fatalf("same-project peer request leaked prior decisions: %+v", otherDecs)
+	}
 	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]string{"revision": oldSHA, "verification": "stale revision", "summary": "stale summary"}, 409)
 	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), closeBody, 200)
 	f.checkOutcome(path, card.ID, dev, integrated, closeBody["verification"].(string), closeBody["summary"].(string), started.Workspace)

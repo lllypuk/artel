@@ -527,6 +527,82 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert self.turns(other) == ["coordinator"] and self.items("decisions", other) == [untouched]
         assert self.items("cards", other) == []
 
+    def verify_coordinator_autonomy(self):
+        # 1) Substantive new public-behavior choice: coordinator asks owner with options and recommendation,
+        #    and waits without treating silence as consent or blocking another ready request.
+        choice_req = self.submit("Autonomy choice and reuse: add public output mode for core and CLI cards")
+        dec, = self.wait(choice_req, lambda: self.items("decisions", choice_req))
+        assert dec["request_id"] == choice_req and dec["choice"] == ""
+        assert dec["author"] == "coordinator" and dec["recipient"] == "owner"
+        assert dec["question"] == "Which public CLI output verbosity should this feature use?"
+        assert dec["scope"] == "Public output mode for core and CLI cards in this request"
+        assert dec["options"] == ["compact", "detailed"] and dec["recommendation"] == "compact"
+        self.wait_idle(choice_req)
+
+        # 2) While choice_req waits, an unambiguous single-card request with already-agreed CLI behavior
+        #    runs directly without an artificial developer clarification or extra turn.
+        direct_req = self.submit(
+            "Autonomy direct CLI: preserve agreed projects readiness exit codes (3 ready=false, 0 ready=true) and mandatory close summary"
+        )
+        direct_res = self.wait(direct_req, lambda: self.cli("result", "--request", direct_req)["result"])
+        self.wait_idle(direct_req)
+        direct_card, = self.items("cards", direct_req)
+        assert direct_card["state"] == "done"
+        assert self.items("decisions", direct_req) == []
+        assert self.turns(direct_req) == ["coordinator", direct_card["id"], "coordinator"]
+        direct_msgs = self.items("channel", direct_req)
+        assert len(direct_msgs) == 1
+        assert direct_msgs[0]["author"] == "coordinator" and direct_msgs[0]["recipient"] == direct_card["id"]
+        assert "projects readiness exit 3" in direct_msgs[0]["text"] and "mandatory close summary" in direct_msgs[0]["text"]
+        direct_hist = self.items("transitions", direct_req, "--card", direct_card["id"])
+        assert [(t["from"], t["to"], t["author"]) for t in direct_hist] == [
+            ("planned", "development", direct_card["id"]),
+            ("development", "review", direct_card["id"]),
+            ("review", "done", "coordinator"),
+        ]
+        direct_rev = direct_res["revision"]
+        assert self.git("show", f"{direct_rev}:autonomy-direct.txt") == (
+            "readiness_exit_unready=3\nreadiness_exit_ready=0\nclose_summary=required\n"
+        )
+        direct_stats = self.stats("request", "--request", direct_req)
+        assert direct_stats["autonomy"]["owner_decisions_asked"] == 0
+        assert direct_stats["autonomy"]["owner_messages"] == 0
+        assert direct_stats["autonomy"]["completed_without_recorded_owner_help"] is True
+        assert direct_stats["autonomy"]["decision_free"] is True
+
+        # choice_req remained waiting unanswered while direct_req finished.
+        assert self.turns(choice_req) == ["coordinator"]
+        assert self.items("cards", choice_req) == []
+        assert self.items("decisions", choice_req) == [dec]
+
+        # 3) Owner selects the non-recommended option; coordinator splits into 2 dependent cards,
+        #    applies the owner's decision to Card 1, and reuses the same answered decision on Card 2
+        #    without a second ask, recording rationale in the channel and completing without extra turns.
+        self.cli("answer", "--request", choice_req, "--decision", dec["id"], "--choice", "detailed")
+        choice_res = self.wait(choice_req, lambda: self.cli("result", "--request", choice_req)["result"])
+        self.wait_idle(choice_req)
+        choice_decs = self.items("decisions", choice_req)
+        assert len(choice_decs) == 1 and choice_decs[0]["choice"] == "detailed" and choice_decs[0]["answered_by"] == "owner"
+        c1, c2 = self.items("cards", choice_req)
+        assert c1["state"] == "done" and c2["state"] == "done" and c2["depends_on"] == [c1["id"]]
+        assert self.turns(choice_req) == ["coordinator", "coordinator", c1["id"], "coordinator", c2["id"], "coordinator"]
+        choice_msgs = self.items("channel", choice_req)
+        assert len(choice_msgs) == 2
+        assert choice_msgs[0]["author"] == "coordinator" and choice_msgs[0]["recipient"] == c1["id"]
+        assert dec["id"] in choice_msgs[0]["text"] and "choice=detailed" in choice_msgs[0]["text"]
+        assert choice_msgs[1]["author"] == "coordinator" and choice_msgs[1]["recipient"] == c2["id"]
+        assert dec["id"] in choice_msgs[1]["text"] and "Reused owner decision" in choice_msgs[1]["text"]
+        choice_rev = choice_res["revision"]
+        assert self.git("show", f"{choice_rev}:autonomy-core.txt") == "mode=detailed\n"
+        assert self.git("show", f"{choice_rev}:autonomy-cli.txt") == "cli_mode=detailed\n"
+        assert len(choice_res["cards"]) == 2
+        choice_stats = self.stats("request", "--request", choice_req)
+        assert choice_stats["autonomy"]["owner_decisions_asked"] == 1
+        assert choice_stats["autonomy"]["owner_decisions_answered"] == 1
+        assert choice_stats["autonomy"]["owner_decisions_open_at_end"] == 0
+        assert self.git("rev-parse", "HEAD").strip() == self.base_head
+        assert self.git("status", "--porcelain") == ""
+
     def start_worktree_interleaving(self):
         (self.repo / "README.txt").write_text(self.owner_dirty_readme, encoding="utf-8")
         (self.repo / "owner-untracked.txt").write_text(self.owner_untracked, encoding="utf-8")
@@ -827,6 +903,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         with self.daemon():
             assert self.verify(request, "orchard") == submitted["revision"]
             self.owner_questions()
+            self.verify_coordinator_autonomy()
             state = self.start_worktree_interleaving()
         with self.daemon():
             loss = self.finish_worktree_interleaving_and_trigger_loss(state)
