@@ -1029,19 +1029,21 @@ func TestClaimScopedCredentialRejectedAfterAttemptEndsOrRetries(t *testing.T) {
 	}
 	path := "/acp/v1/requests/" + req.ID
 
-	// Claim 1 active during setup: claim-scoped credential works.
+	// Claim 1 in phase='setup' (before StartACPPrompt): reads, writes, and replays MUST be rejected (HTTP 401).
 	c1, err := f.store.ClaimACP(t.Context(), f.project)
 	if err != nil || c1 == nil {
 		t.Fatalf("claim 1: %+v %v", c1, err)
 	}
 	cred1 := app.NewClaimCredential(f.owner.Token, instance, req.ID, domain.Coordinator, c1.Claim)
-	f.call(cred1, "GET", path, "", nil, 200)
+	f.call(cred1, "GET", path, "", nil, 401)
+	f.call(cred1, "POST", path+"/start", uuid.NewV4().String(), map[string]any{}, 401)
+	f.call(cred1, "POST", path+"/cards", uuid.NewV4().String(), map[string]string{"title": "too early"}, 401)
 
 	// Owner token must never accept X-Artel-Claim.
 	badOwner := app.RequestCredential{Token: f.owner.Token, Claim: c1.Claim}
 	f.call(badOwner, "GET", path, "", nil, 401)
 
-	// Attempt 1 fails transiently during setup -> claim 1 is immediately revoked.
+	// Attempt 1 fails transiently during setup -> claim 1 stays revoked.
 	if err := f.store.FinishACPWithObservation(t.Context(), c1, "invalid or interrupted ACP exchange", store.ACPTurnFinish{
 		FailureKind:    "init",
 		SetupRetryable: true,
@@ -1054,23 +1056,37 @@ func TestClaimScopedCredentialRejectedAfterAttemptEndsOrRetries(t *testing.T) {
 	stripped := app.RequestCredential{RequestID: req.ID, Participant: domain.Coordinator, Token: cred1.Token}
 	f.call(stripped, "GET", path, "", nil, 401)
 
-	// Claim 2 starts: cred2 works while cred1 remains rejected.
+	// Claim 2 in phase='setup' is also rejected until StartACPPrompt commits phase='running'.
 	c2, err := f.store.ClaimACP(t.Context(), f.project)
 	if err != nil || c2 == nil || c2.Claim == c1.Claim {
 		t.Fatalf("claim 2: %+v %v", c2, err)
 	}
 	cred2 := app.NewClaimCredential(f.owner.Token, instance, req.ID, domain.Coordinator, c2.Claim)
 	f.call(cred1, "GET", path, "", nil, 401)
-	f.call(cred2, "GET", path, "", nil, 200)
+	f.call(cred2, "GET", path, "", nil, 401)
 	if err := f.store.StartACPPrompt(t.Context(), c2, "sess-2", "prof-2"); err != nil {
 		t.Fatal(err)
 	}
-	f.call(cred2, "POST", path+"/start", uuid.NewV4().String(), map[string]any{}, 200)
+	// Once phase='running', cred2 reads, writes, and replays succeed while cred1 stays rejected.
+	f.call(cred1, "GET", path, "", nil, 401)
+	f.call(cred2, "GET", path, "", nil, 200)
+	startKey := uuid.NewV4().String()
+	startRaw := f.call(cred2, "POST", path+"/start", startKey, map[string]any{}, 200)
+	if replay := f.call(cred2, "POST", path+"/start", startKey, map[string]any{}, 200); !bytes.Equal(replay, startRaw) {
+		t.Fatalf("running claim replay mismatch: %s vs %s", replay, startRaw)
+	}
 	f.call(cred2, "POST", path+"/cards", uuid.NewV4().String(), map[string]string{"title": "card 1"}, 200)
 	if err := f.store.FinishACP(t.Context(), c2, ""); err != nil {
 		t.Fatal(err)
 	}
-	// Once attempt 2 finishes, cred2 is also revoked.
+	// Once attempt 2 finishes, cred2 is revoked for reads, writes, AND receipt replays.
 	f.call(cred2, "GET", path, "", nil, 401)
+	f.call(cred2, "POST", path+"/start", startKey, map[string]any{}, 401)
 	f.call(cred2, "POST", path+"/channel", uuid.NewV4().String(), map[string]string{"recipient": "owner", "text": "stale"}, 401)
+
+	// Manual owner-issued participant credential remains valid for explicit manual replay/reads.
+	manualCoord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/coordinator", "", nil, 200))
+	if replay := f.call(manualCoord, "POST", path+"/start", startKey, map[string]any{}, 200); !bytes.Equal(replay, startRaw) {
+		t.Fatalf("manual credential replay mismatch across Claim omission: %s vs %s", replay, startRaw)
+	}
 }

@@ -766,3 +766,49 @@ func TestACPWorkerPostPromptTimeoutNeverRetries(t *testing.T) {
 	}
 	assertMainRepoUntouched(t, p.RootPath, baseSHA)
 }
+
+func TestACPWorkerEarlyNonTempFailExitBlocksImmediately(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	for _, tc := range []struct {
+		mode, wantReason string
+	}{
+		{"setup-exit1-init", "adapter exited with code 1 before prompt"},
+		{"setup-exit78-init", "adapter exited with code 78 before prompt"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			f, p, baseSHA, _, _, _, w := setupACPWorker(t, tc.mode, cli)
+			f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 50 * time.Millisecond, MaxDelay: 100 * time.Millisecond})
+
+			created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+				Actor: domain.RequestOwner, Action: "create",
+			}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "early permanent exit must block immediately"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqID := decode[domain.Request](t, created).ID
+
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- w.Run(ctx); close(done) }()
+			t.Cleanup(func() {
+				cancel()
+				if runErr := <-done; runErr != nil {
+					t.Error(runErr)
+				}
+			})
+
+			waitForChannelNotice(t, f.s, reqID, tc.wantReason)
+			time.Sleep(150 * time.Millisecond)
+
+			rep, err := f.s.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: reqID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Reliability.TotalTurns != 1 || rep.Reliability.SetupOnlyAttempts != 1 || rep.Reliability.PromptedTurns != 0 ||
+				rep.Reliability.AutomaticSetupRetries != 0 || rep.Reliability.BlockedTurns != 1 {
+				t.Fatalf("early permanent exit must block without retry: %+v", rep.Reliability)
+			}
+			assertMainRepoUntouched(t, p.RootPath, baseSHA)
+		})
+	}
+}

@@ -12,6 +12,19 @@ import uuid
 mode = sys.argv[1]
 role = os.environ["ARTEL_ACP_PARTICIPANT"]
 invocation_log = sys.argv[2] if len(sys.argv) > 2 else ""
+scenario_map_path = sys.argv[3] if len(sys.argv) > 3 else ""
+EX_TEMPFAIL = 75
+
+
+def recovery_scenario():
+    pinned = Path("fixture-scenario")
+    if pinned.exists():
+        return pinned.read_text(encoding="utf-8").strip()
+    if scenario_map_path and Path(scenario_map_path).exists():
+        slug = Path(scenario_map_path).read_text(encoding="utf-8").strip()
+        pinned.write_text(slug, encoding="utf-8")
+        return slug
+    return ""
 
 
 def log_invocation(event):
@@ -510,6 +523,7 @@ def autonomy_pilot(request, cards, messages):
 
 def pilot():
     request = cli("show")
+    Path("fixture-goal").write_text(request["goal"], encoding="utf-8")
     cards = cli("cards")["items"]
     messages = cli("channel")["items"]
     acceptance = mode == "acceptance"
@@ -609,14 +623,11 @@ time.sleep(60)
         signal.pause()
 
 
-_stats_goal = None
-
-
 def stats_goal():
-    global _stats_goal
-    if _stats_goal is None:
-        _stats_goal = cli("show")["goal"]
-    return _stats_goal
+    goal_file = Path("fixture-goal")
+    if goal_file.exists():
+        return goal_file.read_text(encoding="utf-8")
+    return ""
 
 
 def save_stale_grant(name):
@@ -633,7 +644,15 @@ def save_stale_grant(name):
     dst.chmod(0o600)
 
 
-def spawn_detached_helper_and_exit():
+def assert_setup_grant_rejected():
+    res = subprocess.run(
+        [os.environ["ARTEL_ACP_CLI"], "requests", "show", "--endpoint", os.environ["ARTEL_ACP_ENDPOINT"]],
+        text=True, capture_output=True, timeout=15, check=False,
+    )
+    assert res.returncode == 1 and "HTTP 401" in res.stderr, (res.returncode, res.stdout, res.stderr)
+
+
+def spawn_detached_helper_and_exit(code=EX_TEMPFAIL):
     child = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
         start_new_session=True,
@@ -642,7 +661,7 @@ def spawn_detached_helper_and_exit():
         stderr=subprocess.DEVNULL,
     )
     Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}", encoding="utf-8")
-    sys.exit(1)
+    sys.exit(code)
 
 
 def recovery_pilot():
@@ -694,8 +713,16 @@ for line in sys.stdin:
     call = json.loads(line)
     method, params = call["method"], call["params"]
     if method == "initialize":
-        if mode == "setup-crash-init":
-            spawn_detached_helper_and_exit()
+        if mode == "setup-tempfail-init":
+            spawn_detached_helper_and_exit(EX_TEMPFAIL)
+        if mode == "setup-exit1-init":
+            sys.exit(1)
+        if mode == "setup-exit2-init":
+            sys.exit(2)
+        if mode == "setup-exit78-init":
+            sys.exit(78)
+        if mode == "setup-exit0-init":
+            sys.exit(0)
         if mode == "setup-malformed":
             print("not-valid-json", flush=True)
             sys.exit(1)
@@ -705,23 +732,29 @@ for line in sys.stdin:
         if mode == "setup-retry-once" and role == "coordinator":
             marker = Path("setup-failed-coordinator")
             if not marker.exists():
+                assert_setup_grant_rejected()
                 save_stale_grant("stale-grant-coordinator.json")
                 marker.touch()
-                spawn_detached_helper_and_exit()
+                spawn_detached_helper_and_exit(EX_TEMPFAIL)
         if mode == "recovery-e2e":
-            goal = stats_goal()
-            if goal.startswith("Recovery transient both roles:") and role == "coordinator":
+            scenario = recovery_scenario()
+            if scenario == "transient_both" and role == "coordinator":
                 marker = Path("setup-failed-coordinator")
                 if not marker.exists():
+                    assert_setup_grant_rejected()
                     save_stale_grant("stale-grant-coordinator.json")
                     marker.touch()
-                    spawn_detached_helper_and_exit()
-            elif goal.startswith("Recovery exhaust with restart:"):
+                    spawn_detached_helper_and_exit(EX_TEMPFAIL)
+            elif scenario == "exhaust_restart":
                 save_stale_grant("stale-grant-exhaust.json")
                 cnt_file = Path("exhaust-attempts")
                 cnt = int(cnt_file.read_text(encoding="utf-8")) if cnt_file.exists() else 0
                 cnt_file.write_text(str(cnt + 1), encoding="utf-8")
+                sys.exit(EX_TEMPFAIL)
+            elif scenario == "permanent_exit1":
                 sys.exit(1)
+            elif scenario == "permanent_exit78":
+                sys.exit(78)
         if mode == "hang":
             Path("fixture-adapter-pid").write_text(str(os.getpid()))
         assert params["protocolVersion"] == 1
@@ -741,14 +774,15 @@ for line in sys.stdin:
             else:
                 result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
     elif method in ("session/new", "session/load"):
-        if mode == "setup-crash-session":
-            sys.exit(1)
+        if mode == "setup-tempfail-session":
+            sys.exit(EX_TEMPFAIL)
         if mode == "setup-retry-once" and role != "coordinator":
             marker = Path("setup-failed-developer")
             if not marker.exists():
+                assert_setup_grant_rejected()
                 save_stale_grant("stale-grant-developer.json")
                 marker.touch()
-                sys.exit(1)
+                sys.exit(EX_TEMPFAIL)
         assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
         if method == "session/load":
             session_id = params["sessionId"]
@@ -775,21 +809,22 @@ for line in sys.stdin:
             session_id = role + "-" + str(uuid.uuid4())
             result = {"sessionId": session_id, "configOptions": options()}
     elif method == "session/set_config_option":
-        if mode == "setup-crash-config":
-            sys.exit(1)
+        if mode == "setup-tempfail-config":
+            sys.exit(EX_TEMPFAIL)
         if mode == "recovery-e2e":
-            goal = stats_goal()
-            if goal.startswith("Recovery transient both roles:") and role != "coordinator":
+            scenario = recovery_scenario()
+            if scenario == "transient_both" and role != "coordinator":
                 marker = Path("setup-failed-developer")
                 if not marker.exists():
+                    assert_setup_grant_rejected()
                     save_stale_grant("stale-grant-developer.json")
                     marker.touch()
-                    sys.exit(1)
+                    sys.exit(EX_TEMPFAIL)
         assert params["sessionId"] == session_id
         if params["configId"] == model_option:
             assert params["value"] == model
             substitute_model = mode == "substitute" or (
-                mode == "recovery-e2e" and stats_goal().startswith("Recovery permanent config:")
+                mode == "recovery-e2e" and recovery_scenario() == "permanent_config"
             )
             if not substitute_model:
                 model_value = model
@@ -813,6 +848,8 @@ for line in sys.stdin:
             turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
             signal.pause()
+        if mode == "setup-tempfail-post-prompt":
+            sys.exit(EX_TEMPFAIL)
         if mode == "group-exit":
             # Only terminate this fixture's own group. A detached helper must
             # still be reaped by the supervisor after the adapter exits.

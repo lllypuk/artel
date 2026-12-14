@@ -147,17 +147,23 @@ func TestSetupRetryClassificationAndDescendantReaping(t *testing.T) {
 		wantRetryable  bool
 		wantFailure    string
 		wantPrompted   bool
+		wantErrSubstr  string
 		checkReapedPID bool
 	}{
-		{name: "crash-during-init", mode: "setup-crash-init", wantRetryable: true, wantFailure: FailureInit, checkReapedPID: true},
-		{name: "crash-during-session-new", mode: "setup-crash-session", wantRetryable: true, wantFailure: FailureSession},
-		{name: "crash-during-session-load", mode: "setup-crash-session", prevSession: "developer-prev", wantRetryable: true, wantFailure: FailureSession},
-		{name: "crash-during-config", mode: "setup-crash-config", wantRetryable: true, wantFailure: FailureConfig},
-		{name: "permanent-bad-command", mode: "ok", badCommand: true, wantRetryable: false, wantFailure: FailureSpawn},
-		{name: "permanent-bad-version", mode: "setup-bad-version", wantRetryable: false, wantFailure: FailureInit},
+		{name: "tempfail-during-init", mode: "setup-tempfail-init", wantRetryable: true, wantFailure: FailureInit, checkReapedPID: true},
+		{name: "tempfail-during-session-new", mode: "setup-tempfail-session", wantRetryable: true, wantFailure: FailureSession},
+		{name: "tempfail-during-session-load", mode: "setup-tempfail-session", prevSession: "developer-prev", wantRetryable: true, wantFailure: FailureSession},
+		{name: "tempfail-during-config", mode: "setup-tempfail-config", wantRetryable: true, wantFailure: FailureConfig},
+		{name: "permanent-exit1-no-reply", mode: "setup-exit1-init", wantRetryable: false, wantFailure: FailureInit, wantErrSubstr: "exited with code 1"},
+		{name: "permanent-exit2-args", mode: "setup-exit2-init", wantRetryable: false, wantFailure: FailureInit, wantErrSubstr: "exited with code 2"},
+		{name: "permanent-exit78-config", mode: "setup-exit78-init", wantRetryable: false, wantFailure: FailureInit, wantErrSubstr: "exited with code 78"},
+		{name: "permanent-exit0-silent", mode: "setup-exit0-init", wantRetryable: false, wantFailure: FailureInit, wantErrSubstr: "exited before completing setup"},
+		{name: "permanent-bad-command", mode: "ok", badCommand: true, wantRetryable: false, wantFailure: FailureSpawn, wantErrSubstr: "command unavailable"},
+		{name: "permanent-bad-version", mode: "setup-bad-version", wantRetryable: false, wantFailure: FailureInit, wantErrSubstr: "ACP v1"},
 		{name: "permanent-malformed-json", mode: "setup-malformed", wantRetryable: false, wantFailure: FailureInit},
-		{name: "permanent-rpc-error", mode: "setup-rpc-error", wantRetryable: false, wantFailure: FailureInit},
-		{name: "permanent-model-substitute", mode: "substitute", wantRetryable: false, wantFailure: FailureConfig},
+		{name: "permanent-rpc-error", mode: "setup-rpc-error", wantRetryable: false, wantFailure: FailureInit, wantErrSubstr: "ACP code -32000"},
+		{name: "permanent-model-substitute", mode: "substitute", wantRetryable: false, wantFailure: FailureConfig, wantErrSubstr: "did not confirm"},
+		{name: "post-prompt-tempfail-never-retries", mode: "setup-tempfail-post-prompt", wantRetryable: false, wantFailure: FailureWireError, wantPrompted: true},
 		{name: "post-prompt-crash-never-retries", mode: "group-exit", wantRetryable: false, wantFailure: FailureWireError, wantPrompted: true},
 	}
 	for _, tc := range cases {
@@ -186,6 +192,9 @@ func TestSetupRetryClassificationAndDescendantReaping(t *testing.T) {
 			}
 			if obs.PromptStarted != tc.wantPrompted || beforePromptCalled != tc.wantPrompted {
 				t.Fatalf("prompted mismatch: obs.PromptStarted=%v beforePromptCalled=%v want %v", obs.PromptStarted, beforePromptCalled, tc.wantPrompted)
+			}
+			if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("err=%q want substring %q", err.Error(), tc.wantErrSubstr)
 			}
 			if tc.checkReapedPID {
 				data, readErr := os.ReadFile(filepath.Join(turn.Workspace, "fixture-child-pids")) // #nosec G304 -- Temp fixture.

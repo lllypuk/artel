@@ -72,6 +72,7 @@ type TurnObservation struct {
 	PrePromptSessionCost *Cost
 	SessionCost          *Cost
 	ExplicitTurnCost     bool
+	setupTransportClosed bool
 }
 
 // SafeMeta extracts only privacy-safe profile metadata for persistence.

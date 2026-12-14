@@ -212,7 +212,7 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 	}
 	if err := c.call("initialize", object{"protocolVersion": 1, "clientCapabilities": object{}, "clientInfo": object{"name": "arteld", "version": "1"}}, &init); err != nil {
 		c.obs.FailureKind = FailureInit
-		c.obs.SetupRetryable = errors.Is(err, errTransportClosed)
+		c.obs.setupTransportClosed = errors.Is(err, errTransportClosed)
 		return c.obs, err
 	}
 	if init.Version != 1 {
@@ -223,22 +223,22 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 	s, reused, err := c.session(t, init.Capabilities.Load)
 	if err != nil {
 		c.obs.FailureKind = FailureSession
-		c.obs.SetupRetryable = errors.Is(err, errTransportClosed)
+		c.obs.setupTransportClosed = errors.Is(err, errTransportClosed)
 		return c.obs, err
 	}
 	c.obs.SessionReused = reused
 	if err = c.configure(s, t.Profile); err != nil {
 		c.obs.FailureKind = FailureConfig
-		c.obs.SetupRetryable = errors.Is(err, errTransportClosed)
+		c.obs.setupTransportClosed = errors.Is(err, errTransportClosed)
 		return c.obs, err
 	}
 	if t.BeforePrompt != nil {
 		if err = t.BeforePrompt(s.ID, c.obs.SessionInfo); err != nil {
-			c.obs.SetupRetryable = false
+			c.obs.setupTransportClosed = false
 			return c.obs, err
 		}
 	}
-	c.obs.SetupRetryable = false
+	c.obs.setupTransportClosed = false
 	c.obs.PromptStarted = true
 	var response struct {
 		Stop  string          `json:"stopReason"`

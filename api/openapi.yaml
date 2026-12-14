@@ -61,7 +61,7 @@ paths:
     get:
       operationId: getWorkRequest
       description: Read the goal, lifecycle, stored workspace binding (if prepared), and accepted result.
-      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -77,7 +77,7 @@ paths:
         The coordinator starts the request. Prepares or verifies the pinned local Git branch and
         linked worktree before transitioning to in_progress (even without configured ACP workers),
         reuses an existing binding without repinning, and preserves exact receipt replay.
-      security: [{RequestBearer: [], RequestParticipant: []}]
+      security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
@@ -106,7 +106,7 @@ paths:
         summary alongside the verified revision. All cards must be done and owner decisions
         answered. When review_required is true, closure also requires a current passed revmux
         review matching the request, base/head revisions, and card versions.
-      security: [{RequestBearer: [], RequestParticipant: []}]
+      security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
@@ -140,7 +140,7 @@ paths:
       description: >-
         The coordinator requests an asynchronous revmux review round for the verified final or
         integrated revision after all cards are done and owner decisions are answered.
-      security: [{RequestBearer: [], RequestParticipant: []}]
+      security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
@@ -166,7 +166,7 @@ paths:
     get:
       operationId: listWorkReviews
       description: Owner and coordinator read revmux review history for the request in round order.
-      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {name: after, in: query, schema: {type: integer, minimum: 0}}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
@@ -182,7 +182,7 @@ paths:
     get:
       operationId: getWorkReview
       description: Owner and coordinator read one revmux review round, its findings, and stop reason.
-      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -195,7 +195,7 @@ paths:
     get:
       operationId: getWorkResult
       description: Read the stored workspace binding (if prepared) and the accepted result or null while open.
-      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -221,7 +221,7 @@ paths:
     post:
       operationId: createWorkCard
       description: The coordinator adds a planned card. Dependencies must already exist in the same request. The card ID is its stable developer address.
-      security: [{RequestBearer: [], RequestParticipant: []}]
+      security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
@@ -245,7 +245,7 @@ paths:
     get:
       operationId: listWorkCards
       description: Owner and coordinator read the board. A developer sees its assigned card.
-      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {name: after, in: query, schema: {type: integer, minimum: 0}}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
@@ -261,7 +261,7 @@ paths:
     get:
       operationId: getWorkCard
       description: Read a card within the assignment.
-      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -281,7 +281,7 @@ paths:
         return a card from review, an intermediate stage, or done back to development before the
         request is closed. Returning to development omits revision, clears the card's current
         submission revision, preserves transition history, and wakes the developer.
-      security: [{RequestBearer: [], RequestParticipant: []}]
+      security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
@@ -309,7 +309,7 @@ paths:
     get:
       operationId: listCardTransitions
       description: Read the immutable transitions, their authors and intervention reasons.
-      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {name: after, in: query, schema: {type: integer, minimum: 0}}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
@@ -325,7 +325,7 @@ paths:
     post:
       operationId: postWorkMessage
       description: Append an explicit message addressed to another participant of this request.
-      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
@@ -349,7 +349,7 @@ paths:
     get:
       operationId: listWorkMessages
       description: All participants can read the shared request channel in posting order.
-      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {name: after, in: query, schema: {type: integer, minimum: 0}}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
@@ -365,7 +365,7 @@ paths:
     post:
       operationId: askWorkDecision
       description: Coordinator presents the owner with options, a recommended choice and scope.
-      security: [{RequestBearer: [], RequestParticipant: []}]
+      security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
@@ -391,7 +391,7 @@ paths:
     get:
       operationId: listWorkDecisions
       description: Read owner decisions and their applicability. An empty choice is open.
-      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}]
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {name: after, in: query, schema: {type: integer, minimum: 0}}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
@@ -1333,7 +1333,7 @@ components:
       type: apiKey
       in: header
       name: X-Artel-Claim
-      description: Optional active ACP turn claim UUID paired with a claim-scoped assignment bearer token; rejected once the claim ends or retries.
+      description: Active ACP turn claim UUID paired with a claim-scoped assignment bearer token; authorized only while phase='running' (strictly after StartACPPrompt) and rejected during setup or once the claim ends or retries.
     OwnerBearer:
       type: http
       scheme: bearer

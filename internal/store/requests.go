@@ -55,9 +55,12 @@ type RequestInput struct {
 // RequestTarget selects an operation and its authenticated logical actor. The
 // developer's address is its immutable card ID, scoped to this request. When
 // Claim is non-empty, authorization requires that claim to be currently active
-// on acp_assignments inside the same SQLite transaction.
+// in phase='running' (strictly after StartACPPrompt) inside the same SQLite
+// transaction. Claim is excluded from JSON serialization so stored idempotency
+// receipt hashes remain byte-identical with pre-claim receipts.
 type RequestTarget struct {
-	Action, Actor, Claim, RequestID, CardID, DecisionID, ReviewID string
+	Action, Actor, RequestID, CardID, DecisionID, ReviewID string
+	Claim                                                  string `json:"-"`
 }
 
 type requestTx struct {
@@ -116,7 +119,7 @@ func (t *requestTx) authorizeClaim() error {
 		return nil
 	}
 	var active bool
-	err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND claim=? AND phase IN ('setup','running'))", t.RequestID, t.Actor, t.Claim).Scan(&active)
+	err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND claim=? AND phase='running')", t.RequestID, t.Actor, t.Claim).Scan(&active)
 	if err != nil {
 		return err
 	}
@@ -229,8 +232,6 @@ type RequestCommitGuard struct {
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
-	hashTarget := target
-	hashTarget.Claim = ""
 	return Mutation{
 		Key:    key,
 		Method: "ACP",
@@ -238,7 +239,7 @@ func requestMutation(target RequestTarget, key string, in RequestInput) Mutation
 		Hash: observerHash(struct {
 			Target RequestTarget
 			Input  RequestInput
-		}{hashTarget, in}),
+		}{target, in}),
 	}
 }
 

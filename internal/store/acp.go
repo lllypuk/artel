@@ -659,22 +659,25 @@ func (s *Store) recoverSetupACP(ctx context.Context) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	nowStr := s.acpNow().Format(time.RFC3339Nano)
+	now := s.acpNow()
+	nowStr := now.Format(time.RFC3339Nano)
 	policy := s.acpSetupRetryPolicy()
 	for _, r := range pending {
-		if err := reconcileSetupRowTx(ctx, tx, r.assign, r.setupRetryCount, hasTurns, policy, nowStr); err != nil {
+		if err := reconcileSetupRowTx(ctx, tx, r.assign, r.setupRetryCount, hasTurns, policy, now, nowStr); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func reconcileSetupRowTx(ctx context.Context, tx *sql.Tx, a ACPAssignment, setupRetryCount int, hasTurns bool, policy ACPSetupRetryPolicy, nowStr string) error {
+func reconcileSetupRowTx(ctx context.Context, tx *sql.Tx, a ACPAssignment, setupRetryCount int, hasTurns bool, policy ACPSetupRetryPolicy, now time.Time, nowStr string) error {
 	nextPhase := "idle"
 	nextRetry := setupRetryCount + 1
+	var nextRetryAfterMS any = now.Add(policy.delayForRetry(nextRetry)).UnixMilli()
 	blocked := 0
 	var recoveryMode any = ACPRecoveryModeRestartRequeue
 	if setupRetryCount >= policy.MaxRetries {
+		nextRetryAfterMS = nil
 		eligible, err := stillEligibleForSetup(ctx, tx, &a)
 		if err != nil {
 			return err
@@ -701,8 +704,8 @@ WHERE status='open' AND claim_id=?`, nowStr, blocked, recoveryMode, a.Claim); er
 			return err
 		}
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_retry_after_ms=NULL
- WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, a.RequestID, a.Participant)
+	_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_retry_after_ms=?
+ WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
 	return err
 }
 

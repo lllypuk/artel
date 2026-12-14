@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -408,6 +409,8 @@ func assertRecoveredTurn(t *testing.T, turn ACPTurn, wantPhase string, wantBlock
 
 func TestACPTurnsRecoveryAndUnblockTimestamp(t *testing.T) {
 	b := board(t)
+	now := time.Now().UTC()
+	b.SetACPClock(func() time.Time { return now })
 	r := b.create()
 
 	setupClaim, err := b.ClaimACP(t.Context(), b.project)
@@ -423,6 +426,7 @@ func TestACPTurnsRecoveryAndUnblockTimestamp(t *testing.T) {
 	}
 	assertRecoveredTurn(t, setupTurn, "setup", false)
 
+	now = now.Add(DefaultACPSetupRetryDelay)
 	coord := b.start(r, "coordinator")
 	b.act(r, "coordinator", "", "start", RequestInput{})
 	card := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Recoverable"})

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -24,6 +25,13 @@ const (
 	cleanupTimeout        = 5 * time.Second
 	defaultMaxCmdStdout   = 8 << 20
 	defaultMaxCmdStderr   = 64 << 10
+
+	// SetupTempFailExitCode (BSD EX_TEMPFAIL = 75) is the narrow positive exit
+	// signal an ACP adapter emits when setup fails due to a proven transient
+	// condition strictly before StartACPPrompt. Any other exit code (including
+	// generic exit 1, argument error exit 2, config error exit 78, exit 0, or
+	// signals) is treated as non-retryable and blocks fail-closed.
+	SetupTempFailExitCode = 75
 )
 
 var ErrCleanupPending = errors.New("ACP process cleanup still pending")
@@ -90,8 +98,9 @@ func AcquireCleanupLock(ctx context.Context, dataDir string) (*os.File, error) {
 
 // SupervisorEntrypoint handles a private re-exec of the running executable.
 // The adapter's stdin/stdout carry ACP. FD 3 reads EOF on daemon death, even
-// if the daemon was killed. FD 4 holds its cleanup lock out of the adapter for
-// ACP turns, or reports command exit status when running a supervised command.
+// if the daemon was killed. FD 4 reports the adapter/command exit status after
+// reaping descendants, and FD 5 holds the optional cleanup lock out of child
+// processes.
 func SupervisorEntrypoint() {
 	switch os.Args[0] {
 	case supervisorName:
@@ -104,10 +113,12 @@ func SupervisorEntrypoint() {
 func acpSupervisorEntrypoint() {
 	unix.CloseOnExec(3)
 	unix.CloseOnExec(4)
+	unix.CloseOnExec(5)
 	if _, err := os.Stat("/proc/thread-self/children"); err != nil || unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != nil {
 		os.Exit(126)
 	}
 	lifetime := os.NewFile(3, "turn lifetime")
+	statusOut := os.NewFile(4, "turn status")
 	// Only the explicitly configured absolute executable is valid. Give the
 	// adapter the three ACP streams, keeping supervisor descriptors private.
 	var command []string
@@ -121,17 +132,27 @@ func acpSupervisorEntrypoint() {
 	if err != nil {
 		os.Exit(127)
 	}
-	exited := make(chan struct{})
-	go func() { _, _ = adapter.Wait(); close(exited) }()
+	type waitOutcome struct {
+		state *os.ProcessState
+	}
+	exited := make(chan waitOutcome, 1)
+	go func() {
+		st, _ := adapter.Wait()
+		exited <- waitOutcome{state: st}
+	}()
 	stopped := make(chan struct{})
 	go func() { _, _ = io.Copy(io.Discard, lifetime); close(stopped) }()
+	status := supervisedStatus{ExitCode: -1, Signaled: true}
 	select {
 	case <-stopped:
 		_ = adapter.Kill()
 		<-exited
-	case <-exited:
+	case wo := <-exited:
+		status = processExitStatus(wo.state)
 	}
 	reapDescendants()
+	_ = json.NewEncoder(statusOut).Encode(status)
+	_ = statusOut.Close()
 	os.Exit(0)
 }
 
@@ -225,17 +246,45 @@ func reapDescendants() {
 	}
 }
 
+func classifySupervisedSetupExit(obs *TurnObservation, result *error, statusRes pipeReadResult, ctxErr error) {
+	obs.SetupRetryable = false
+	if ctxErr != nil || obs.PromptStarted || !obs.setupTransportClosed || *result == nil || !errors.Is(*result, errTransportClosed) {
+		return
+	}
+	var st supervisedStatus
+	if statusRes.err != nil || json.Unmarshal(statusRes.data, &st) != nil {
+		return
+	}
+	if !st.Signaled && st.ExitCode == SetupTempFailExitCode {
+		obs.SetupRetryable = true
+		return
+	}
+	switch {
+	case st.Signaled:
+		*result = fmt.Errorf("%w (adapter terminated by signal before prompt)", errWire)
+	case st.ExitCode != 0:
+		*result = fmt.Errorf("%w (adapter exited with code %d before prompt)", errWire, st.ExitCode)
+	default:
+		*result = fmt.Errorf("%w (adapter exited before completing setup)", errWire)
+	}
+}
+
 func runSupervised(ctx context.Context, t Turn) (obs TurnObservation, result error) {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return TurnObservation{FailureKind: FailureSpawn}, errWire
 	}
 	defer func() { _ = reader.Close(); _ = writer.Close() }()
+	statusR, statusW, err := os.Pipe()
+	if err != nil {
+		return TurnObservation{FailureKind: FailureSpawn}, errWire
+	}
+	defer func() { _ = statusR.Close(); _ = statusW.Close() }()
 	cmd := exec.Command("/proc/self/exe") //nolint:noctx // Close the lifetime writer to cancel; the supervisor must survive to reap children.
 	cmd.Args[0] = supervisorName
 	cmd.Dir, cmd.Env = t.Workspace, t.environment()
 	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
-	cmd.ExtraFiles = []*os.File{reader}
+	cmd.ExtraFiles = []*os.File{reader, statusW}
 	if t.CleanupLock != nil {
 		cmd.ExtraFiles = append(cmd.ExtraFiles, t.CleanupLock)
 	}
@@ -252,17 +301,23 @@ func runSupervised(ctx context.Context, t Turn) (obs TurnObservation, result err
 	if err = cmd.Start(); err != nil {
 		return TurnObservation{FailureKind: FailureSpawn}, errors.New("could not start ACP supervisor")
 	}
+	_ = reader.Close()
+	_ = statusW.Close()
+	statusCh := make(chan pipeReadResult, 1)
+	go func() { statusCh <- readBoundedPipe(statusR, 4096) }()
 	stop := func() { _ = writer.Close(); _ = out.Close(); _ = in.Close() }
 	cancel := context.AfterFunc(ctx, stop)
 	defer cancel()
 	defer func() {
 		stop()
+		cleaned := false
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
 		select {
 		case err := <-done:
 			var exit *exec.ExitError
-			if errors.As(err, &exit) {
+			switch {
+			case errors.As(err, &exit):
 				obs.SetupRetryable = false
 				switch exit.ExitCode() {
 				case 126:
@@ -274,19 +329,24 @@ func runSupervised(ctx context.Context, t Turn) (obs TurnObservation, result err
 				default:
 					result = ErrCleanupPending
 				}
-			} else if err != nil {
+			case err != nil:
 				obs.SetupRetryable = false
 				result = ErrCleanupPending
+			default:
+				cleaned = true
 			}
 		case <-time.After(cleanupTimeout):
 			obs.SetupRetryable = false
 			result = ErrCleanupPending
 		}
-		if ctx.Err() != nil {
+		if cleaned {
+			classifySupervisedSetupExit(&obs, &result, <-statusCh, ctx.Err())
+		} else {
 			obs.SetupRetryable = false
 		}
 		if result != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			obs.FailureKind = FailureTimeout
+			obs.SetupRetryable = false
 		}
 		if obs.PromptStarted {
 			obs.SetupRetryable = false

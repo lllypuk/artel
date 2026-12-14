@@ -198,13 +198,37 @@ func TestACPSetupRetryBackoffQueueFairnessRestartAndExhaustion(t *testing.T) {
 
 func TestACPSetupRestartLoopRespectsFiniteBudget(t *testing.T) {
 	b := board(t)
+	now := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+	b.SetACPClock(func() time.Time { return now })
 	req := b.create()
 
-	for attempt := 1; attempt <= DefaultACPSetupMaxRetries+1; attempt++ {
-		mustClaimSetupAttempt(t, b, req, "")
-		if err := b.RecoverACP(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+	// Attempt 1 interrupted by restart -> 2s backoff (no immediate retry).
+	mustClaimSetupAttempt(t, b, req, "")
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b.idle()
+	// A second restart while already in backoff must preserve the existing retry_after deadline.
+	now = now.Add(1 * time.Second)
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b.idle()
+
+	// Advance past 2s backoff -> attempt 2 interrupted by restart -> 4s backoff.
+	now = now.Add(1 * time.Second)
+	mustClaimSetupAttempt(t, b, req, "")
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(3 * time.Second)
+	b.idle()
+
+	// Advance past 4s backoff -> attempt 3 interrupted by restart -> budget exhausted -> block!
+	now = now.Add(1 * time.Second)
+	mustClaimSetupAttempt(t, b, req, "")
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	b.idle()
 	if n := countWorkBlockedEvents(t, b.Store, req); n != 1 {
@@ -213,7 +237,7 @@ func TestACPSetupRestartLoopRespectsFiniteBudget(t *testing.T) {
 	if msgs := channelItemCount(t, b.Store, req); len(msgs) != 1 || !strings.Contains(msgs[0], "interrupted by daemon restart; automatic retry budget exhausted") {
 		t.Fatalf("unexpected restart exhaustion notice: %v", msgs)
 	}
-	rep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: req})
+	rep, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: req, Period: MetricsPeriod{AsOf: now.Add(time.Second)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,6 +245,32 @@ func TestACPSetupRestartLoopRespectsFiniteBudget(t *testing.T) {
 		rep.Reliability.AutomaticSetupRequeues != 2 || rep.Reliability.BlockedTurns != 1 ||
 		rep.Reliability.ByRecoveryMode[ACPRecoveryModeRestartRequeue] != 2 {
 		t.Fatalf("unexpected restart exhaustion reliability: %+v", rep.Reliability)
+	}
+}
+
+func TestRequestMutationHashExcludesClaimField(t *testing.T) {
+	type legacyTarget struct {
+		Action, Actor, RequestID, CardID, DecisionID, ReviewID string
+	}
+	reqID := uuid.NewV4().String()
+	cardID := uuid.NewV4().String()
+	key := uuid.NewV4().String()
+	in := RequestInput{Title: "card"}
+	legacyHash := observerHash(struct {
+		Target legacyTarget
+		Input  RequestInput
+	}{
+		Target: legacyTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: reqID, CardID: cardID},
+		Input:  in,
+	})
+	withoutClaim := requestMutation(RequestTarget{
+		Action: "add-card", Actor: domain.Coordinator, RequestID: reqID, CardID: cardID,
+	}, key, in)
+	withClaim := requestMutation(RequestTarget{
+		Action: "add-card", Actor: domain.Coordinator, Claim: uuid.NewV4().String(), RequestID: reqID, CardID: cardID,
+	}, key, in)
+	if withoutClaim.Hash != legacyHash || withClaim.Hash != legacyHash {
+		t.Fatalf("Claim polluted mutation receipt hash: legacy=%s without=%s with=%s", legacyHash, withoutClaim.Hash, withClaim.Hash)
 	}
 }
 
@@ -262,6 +312,8 @@ func TestV16ToV17ACPRecoveryMigrationBackfillsRecoveryMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := workBoard{t, s, ""}
+	now := time.Now().UTC()
+	b.SetACPClock(func() time.Time { return now })
 	p, _ := seed(t, s)
 	b.project = p.ID
 	req := b.create()
@@ -270,6 +322,7 @@ func TestV16ToV17ACPRecoveryMigrationBackfillsRecoveryMode(t *testing.T) {
 	if err := b.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(DefaultACPSetupRetryDelay)
 	c2 := b.start(req, domain.Coordinator)
 	if err := b.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)

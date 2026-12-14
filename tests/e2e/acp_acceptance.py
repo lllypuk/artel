@@ -901,7 +901,9 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             rec_proj = self.projects_cli("register", "--name", "Recovery ACP pilot", "--root", str(rec_repo))["id"]
 
         rec_config = self.root / "private/acp-recovery.json"
-        rec_cmd = [sys.executable, "-B", str(AGENT), "recovery-e2e", str(self.invocation_log)]
+        scenario_path = self.root / "recovery-scenario.txt"
+        scenario_path.write_text("", encoding="utf-8")
+        rec_cmd = [sys.executable, "-B", str(AGENT), "recovery-e2e", str(self.invocation_log), str(scenario_path)]
         profiles = {
             role: {"command": rec_cmd, "home": str(self.root / role), "model": model}
             for role, model in (("coordinator", "gpt-6.2-astra"), ("developer", "gemini-pro-orchestrator-neon"))
@@ -931,11 +933,19 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 )
                 assert res.returncode == 1 and "HTTP 401" in res.stderr, (res.returncode, res.stdout, res.stderr)
 
+            def create_recovery_request(slug, goal):
+                tmp = scenario_path.with_suffix(".tmp")
+                tmp.write_text(slug, encoding="utf-8")
+                tmp.replace(scenario_path)
+                return self.cli("create", "--project", rec_proj, "--goal", goal)["id"]
+
             with self.daemon() as proc1:
-                # 1) Transient setup failure on both coordinator and developer -> 1 actual prompt per turn,
-                #    automatic recovery without restart, zero work_blocked, stale grants rejected.
-                req_ok = self.cli("create", "--project", rec_proj,
-                                  "--goal", "Recovery transient both roles: single actual task after setup interruption")["id"]
+                # 1) Transient EX_TEMPFAIL=75 on both coordinator and developer -> setup grant rejected 401,
+                #    detached child reaped, 1 actual prompt per turn, automatic recovery without restart, zero work_blocked.
+                req_ok = create_recovery_request(
+                    "transient_both",
+                    "Recovery transient both roles: single actual task after setup interruption",
+                )
                 ok_res = self.wait(req_ok, lambda: self.cli("result", "--request", req_ok)["result"], timeout=30)
                 self.wait_idle(req_ok)
                 assert "automatic setup recovery" in ok_res["summary"], ok_res
@@ -958,9 +968,11 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 assert ok_stats["autonomy"]["completed_without_recorded_owner_help"] is True, ok_stats["autonomy"]
                 assert ok_stats["waits"]["blocked_ms"] == 0, ok_stats["waits"]
 
-                # 2) Queue fairness + restart safety + exhaustion -> single work_blocked + stale grant rejected.
-                req_exhaust = self.cli("create", "--project", rec_proj,
-                                       "--goal", "Recovery exhaust with restart: stop after finite retries")["id"]
+                # 2) Queue fairness + restart safety + exhaustion (EX_TEMPFAIL=75) -> single work_blocked + stale grant rejected.
+                req_exhaust = create_recovery_request(
+                    "exhaust_restart",
+                    "Recovery exhaust with restart: stop after finite retries",
+                )
                 # Wait for attempt 1 backoff, verify stale grant is already rejected, and verify peer request runs immediately.
                 self.wait(req_exhaust, lambda: any(
                     q["queue_reason"] == "setup_retry_backoff" and q["setup_retry_count"] == 1 and q["retry_after"] is not None
@@ -970,8 +982,10 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 assert_stale_grant_rejected(ex_wt / "stale-grants/stale-grant-exhaust.json")
                 assert work_blocked_events(req_exhaust) == []
 
-                req_peer = self.cli("create", "--project", rec_proj,
-                                    "--goal", "Recovery peer while backing off: must not wait behind retry backoff")["id"]
+                req_peer = create_recovery_request(
+                    "peer",
+                    "Recovery peer while backing off: must not wait behind retry backoff",
+                )
                 self.wait(req_peer, lambda: self.cli("result", "--request", req_peer)["result"], timeout=20)
                 self.wait_idle(req_peer)
 
@@ -998,9 +1012,24 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 assert ex_rel["automatic_setup_retries"] == 2 and ex_rel["blocked_turns"] == 1, ex_rel
                 assert ex_rel["by_recovery_mode"] == {"automatic_setup_retry": 2}, ex_rel
 
-                # 3) Permanent config error -> immediate block on attempt 1 with 0 retries.
-                req_perm = self.cli("create", "--project", rec_proj,
-                                    "--goal", "Recovery permanent config: model substitution blocks immediately")["id"]
+                # 3) Early unexplained exit 1 & permanent exit 78 without reply -> immediate block on attempt 1 with 0 retries.
+                for slug, want_code in (("permanent_exit1", "code 1"), ("permanent_exit78", "code 78")):
+                    req_early = create_recovery_request(slug, f"Recovery early exit {slug}: blocks immediately")
+                    self.wait(req_early, lambda r=req_early: len(self.stats("request", "--request", r)["live"]["blocked"]) == 1, timeout=15)
+                    early_inv = self.invocations(req_early)
+                    assert len([i for i in early_inv if i["event"] == "spawn"]) == 1 and len([i for i in early_inv if i["event"] == "prompt"]) == 0, early_inv
+                    assert len(work_blocked_events(req_early)) == 1
+                    early_ch = self.items("channel", req_early)
+                    assert len(early_ch) == 1 and want_code in early_ch[0]["text"], early_ch
+                    early_rel = self.stats("request", "--request", req_early)["reliability"]
+                    assert early_rel["total_turns"] == 1 and early_rel["setup_only_attempts"] == 1 and early_rel["prompted_turns"] == 0, early_rel
+                    assert early_rel["automatic_setup_retries"] == 0 and early_rel["blocked_turns"] == 1, early_rel
+
+                # 4) Permanent config error (model substitution) -> immediate block on attempt 1 with 0 retries.
+                req_perm = create_recovery_request(
+                    "permanent_config",
+                    "Recovery permanent config: model substitution blocks immediately",
+                )
                 self.wait(req_perm, lambda: len(self.stats("request", "--request", req_perm)["live"]["blocked"]) == 1, timeout=15)
                 perm_inv = self.invocations(req_perm)
                 assert len([i for i in perm_inv if i["event"] == "spawn"]) == 1 and len([i for i in perm_inv if i["event"] == "prompt"]) == 0, perm_inv
@@ -1009,9 +1038,11 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 assert perm_rel["total_turns"] == 1 and perm_rel["setup_only_attempts"] == 1 and perm_rel["prompted_turns"] == 0, perm_rel
                 assert perm_rel["automatic_setup_retries"] == 0 and perm_rel["blocked_turns"] == 1, perm_rel
 
-                # 4) Post-prompt timeout (unknown outcome) -> immediate block with 0 retries and no duplicate prompt.
-                req_to = self.cli("create", "--project", rec_proj,
-                                  "--goal", "Recovery post-prompt timeout: unknown outcome must never auto-retry")["id"]
+                # 5) Post-prompt timeout (unknown outcome) -> immediate block with 0 retries and no duplicate prompt.
+                req_to = create_recovery_request(
+                    "post_prompt_timeout",
+                    "Recovery post-prompt timeout: unknown outcome must never auto-retry",
+                )
                 self.wait(req_to, lambda: len(self.stats("request", "--request", req_to)["live"]["blocked"]) == 1, timeout=15)
                 time.sleep(2.5)
                 to_inv = self.invocations(req_to)

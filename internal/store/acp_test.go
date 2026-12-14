@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -104,6 +105,8 @@ func TestACPProjectRoundRobinDependenciesAndAddressedWake(t *testing.T) {
 
 func TestACPRecoveryRequiresEvidenceOrExplicitOwnerInstruction(t *testing.T) {
 	b := board(t)
+	now := time.Now().UTC()
+	b.SetACPClock(func() time.Time { return now })
 	r := b.create()
 	a, err := b.ClaimACP(t.Context(), b.project)
 	if err != nil || a == nil {
@@ -112,6 +115,7 @@ func TestACPRecoveryRequiresEvidenceOrExplicitOwnerInstruction(t *testing.T) {
 	if err = b.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(DefaultACPSetupRetryDelay)
 	coord := b.start(r, "coordinator")
 	b.act(r, "coordinator", "", "start", RequestInput{})
 	id := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "inspect first"})

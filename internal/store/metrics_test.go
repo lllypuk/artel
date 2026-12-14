@@ -845,6 +845,8 @@ func setupQualityAutonomyFixture(t *testing.T, b workBoard) qualityAutonomyIDs {
 	stampTransitions(t, b.Store, cardDec, 55)
 
 	rRel := b.create()
+	relNow := time.Now().UTC()
+	b.SetACPClock(func() time.Time { return relNow })
 	setupCrash, err := b.ClaimACP(t.Context(), b.project)
 	if err != nil || setupCrash == nil || setupCrash.RequestID != rRel {
 		t.Fatalf("expected setup claim for rRel, got %+v %v", setupCrash, err)
@@ -852,6 +854,7 @@ func setupQualityAutonomyFixture(t *testing.T, b workBoard) qualityAutonomyIDs {
 	if err := b.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	relNow = relNow.Add(DefaultACPSetupRetryDelay)
 	runCrash := b.start(rRel, "coordinator")
 	if err := b.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
