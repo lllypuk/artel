@@ -505,13 +505,25 @@ func (r *ProjectReadiness) checkReviewsRoot(reviewsRoot, projectRoot, repoCommon
 		appendUniqueIssue(issues, "reviews_root_unsafe", "daemon reviews root must not traverse symlinks")
 		return false
 	}
-	if err := local.ValidatePrivateDir(reviewsRoot); err != nil && !errors.Is(err, os.ErrNotExist) {
+	err := local.ValidatePrivateDir(reviewsRoot)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if unix.Access(filepath.Dir(reviewsRoot), unix.W_OK|unix.X_OK) != nil {
+			appendUniqueIssue(issues, "reviews_root_not_writable", "daemon reviews root parent directory is not writable or traversable")
+			return false
+		}
+	case err != nil:
 		appendUniqueIssue(issues, "reviews_root_unsafe", "daemon reviews root must be a private 0700 directory without symlinks")
 		return false
-	}
-	if resolved, err := filepath.EvalSymlinks(reviewsRoot); err == nil && resolved != reviewsRoot {
-		appendUniqueIssue(issues, "reviews_root_unsafe", "daemon reviews root must be canonical")
-		return false
+	default:
+		if resolved, evalErr := filepath.EvalSymlinks(reviewsRoot); evalErr != nil || resolved != reviewsRoot {
+			appendUniqueIssue(issues, "reviews_root_unsafe", "daemon reviews root must be canonical")
+			return false
+		}
+		if unix.Access(reviewsRoot, unix.W_OK|unix.X_OK) != nil {
+			appendUniqueIssue(issues, "reviews_root_not_writable", "daemon reviews root directory is not writable or traversable")
+			return false
+		}
 	}
 	for _, other := range nonEmptyPaths(r.paths.DataDir, r.paths.TokenFile, projectRoot, repoCommonDir, worktreesRoot) {
 		if pathsOverlap(reviewsRoot, other) {

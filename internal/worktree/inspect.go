@@ -92,7 +92,7 @@ func (m Manager) InspectProject(ctx context.Context, projectRoot string) Project
 	}
 
 	worktreeListOK := inspectWorktreeListAndNamespace(ctx, projectRoot, addIssue)
-	metadataWritableOK := inspectGitMetadataWritable(repo.commonDir, addIssue)
+	metadataWritableOK := inspectGitMetadataWritable(ctx, projectRoot, repo.commonDir, addIssue)
 	res.WorktreeConstraintsOK = worktreesRootOK && overlapOK && worktreeListOK && metadataWritableOK
 	return res
 }
@@ -275,11 +275,39 @@ func inspectWorktreeListAndNamespace(ctx context.Context, projectRoot string, ad
 	return ok
 }
 
-func inspectGitMetadataWritable(commonDir string, addIssue func(code, message string)) bool {
+func detectGitRefFormat(ctx context.Context, projectRoot string, addIssue func(code, message string)) (string, bool) {
+	out, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--show-ref-format")
+	if err != nil {
+		if isContextErr(err) {
+			addIssue("git_check_timeout", "git repository inspection timed out")
+			return "", false
+		}
+		return "files", true
+	}
+	switch strings.TrimSpace(out) {
+	case "files", "reftable":
+		return strings.TrimSpace(out), true
+	case "", "--show-ref-format":
+		return "files", true
+	default:
+		addIssue("unsupported_ref_format", "Git repository reference format is unsupported")
+		return "", false
+	}
+}
+
+func inspectGitMetadataWritable(ctx context.Context, projectRoot, commonDir string, addIssue func(code, message string)) bool {
+	refFormat, ok := detectGitRefFormat(ctx, projectRoot, addIssue)
+	if !ok {
+		return false
+	}
 	prefix := strings.TrimSuffix(store.RequestWorkspaceBranchPrefix, "/")
+	refTarget := filepath.Join(commonDir, "refs", "heads", filepath.FromSlash(prefix))
+	if refFormat == "reftable" {
+		refTarget = filepath.Join(commonDir, "reftable")
+	}
 	targets := []string{
 		filepath.Join(commonDir, "worktrees"),
-		filepath.Join(commonDir, "refs", "heads", filepath.FromSlash(prefix)),
+		refTarget,
 	}
 	for _, target := range targets {
 		if !nearestExistingDirWritable(commonDir, target) {

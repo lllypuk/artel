@@ -21,6 +21,11 @@ import (
 
 func initTestGitRepo(t *testing.T, withCommit bool) (string, string) {
 	t.Helper()
+	return initTestGitRepoWithFormat(t, withCommit, "")
+}
+
+func initTestGitRepoWithFormat(t *testing.T, withCommit bool, refFormat string) (string, string) {
+	t.Helper()
 	dir := canonicalTempDir(t)
 	runGit := func(args ...string) string {
 		t.Helper()
@@ -41,7 +46,11 @@ func initTestGitRepo(t *testing.T, withCommit bool) (string, string) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	runGit("init")
+	initArgs := []string{"init"}
+	if refFormat != "" {
+		initArgs = append(initArgs, "--ref-format="+refFormat)
+	}
+	runGit(initArgs...)
 	if !withCommit {
 		return dir, ""
 	}
@@ -666,5 +675,141 @@ func assertRevmuxBinaryDirSeparatorRejected(t *testing.T, s *store.Store, paths 
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("readiness check executed revmux binary during path separator check")
+	}
+}
+
+func TestProjectReadinessGitReftableSupport(t *testing.T) {
+	s, dataDir, tokenFile, instance := openReadinessFixture(t)
+	reftableRepo, head := initTestGitRepoWithFormat(t, true, "reftable")
+	toolsRoot := canonicalTempDir(t)
+	marker := filepath.Join(toolsRoot, "marker")
+	artelctlBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "bin"), "artelctl", marker)
+	adapterBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "adapters"), "adapter", marker)
+	goodHome := canonicalTempDir(t)
+
+	baseH := New(t.Context(), s)
+	p := createTestProject(t, baseH, "ReftableRepo", reftableRepo, domain.ReviewModeCoordinator)
+	validProfile := acp.Profile{Command: []string{adapterBin}, Home: goodHome, Model: "m"}
+	cfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 600,
+		Projects: map[string]acp.Project{
+			p.ID: {Coordinator: validProfile, Developer: validProfile},
+		},
+	}
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, true, cfg)))
+
+	// Writable reftable repository passes readiness despite refs/heads being a stub file.
+	rep, _ := fetchReadiness(t, h, p.ID)
+	ws := rep.Checks.Workspace
+	if !rep.Ready || ws.Status != app.CheckPass || !ws.GitRepository || !ws.HeadCommitPresent || ws.HeadRevision == nil || *ws.HeadRevision != head || !ws.WorktreeConstraintsOK {
+		t.Fatalf("expected writable reftable repo ready=true, got ready=%v ws=%+v", rep.Ready, ws)
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only directory checks do not deny root")
+	}
+	// Read-only .git/reftable fails worktree_constraints_ok and ready while HEAD remains readable.
+	reftableDir := filepath.Join(reftableRepo, ".git", "reftable")
+	if err := os.Chmod(reftableDir, 0o500); err != nil { // #nosec G302 -- Read-only traversable directory for test.
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(reftableDir, 0o700) }) // #nosec G302 -- Restore owner directory mode for TempDir cleanup.
+
+	repRO, bodyRO := fetchReadiness(t, h, p.ID)
+	wsRO := repRO.Checks.Workspace
+	if repRO.Ready || !wsRO.GitRepository || !wsRO.HeadCommitPresent || wsRO.HeadRevision == nil || *wsRO.HeadRevision != head {
+		t.Fatalf("expected readable HEAD with ready=false for read-only reftable, got ready=%v ws=%+v", repRO.Ready, wsRO)
+	}
+	if wsRO.WorktreeConstraintsOK || wsRO.Status != app.CheckFail || !hasIssueCode(wsRO.Issues, "git_metadata_not_writable") {
+		t.Fatalf("expected git_metadata_not_writable for read-only reftable, got %+v", wsRO)
+	}
+	if strings.Contains(string(bodyRO), reftableDir) || strings.Contains(string(bodyRO), ".git") {
+		t.Fatalf("readiness response leaked reftable path: %s", string(bodyRO))
+	}
+}
+
+func TestProjectReadinessReviewsRootParentNotWritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only directory checks do not deny root")
+	}
+	// Pre-create data and .worktrees inside parentDir, leave .reviews absent,
+	// then make parentDir read-only to isolate the .reviews parent check from .worktrees.
+	parentDir := filepath.Join(canonicalTempDir(t), "daemon-parent")
+	dataDir := filepath.Join(parentDir, "data")
+	wtRoot := dataDir + ".worktrees"
+	reviewsRoot := dataDir + ".reviews"
+	for _, d := range []string{dataDir, wtRoot} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tokenFile := filepath.Join(canonicalTempDir(t), "token")
+	s, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	instance, err := s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo, _ := initTestGitRepo(t, true)
+	toolsRoot := canonicalTempDir(t)
+	marker := filepath.Join(toolsRoot, "never-ran.marker")
+	artelctlBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "bin"), "artelctl", marker)
+	adapterBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "adapters"), "adapter", marker)
+	revmuxBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "revbin"), "revmux", marker)
+	goodHome := canonicalTempDir(t)
+	revCfgDir := canonicalTempDir(t)
+	revHome := canonicalTempDir(t)
+
+	baseH := New(t.Context(), s)
+	p := createTestProject(t, baseH, "RevmuxParentRO", repo, domain.ReviewModeRevmux)
+	validProfile := acp.Profile{Command: []string{adapterBin}, Home: goodHome, Model: "m"}
+	cfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 600,
+		Projects: map[string]acp.Project{
+			p.ID: {
+				Coordinator: validProfile,
+				Developer:   validProfile,
+				Review: &acp.ReviewConfig{
+					Binary:    revmuxBin,
+					ConfigDir: revCfgDir,
+					Home:      revHome,
+				},
+			},
+		},
+	}
+
+	if err := os.Chmod(parentDir, 0o500); err != nil { // #nosec G302 -- Read-only traversable parent directory for test.
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parentDir, 0o700) }) // #nosec G302 -- Restore owner directory mode for TempDir cleanup.
+
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, true, cfg)))
+	rep, body := fetchReadiness(t, h, p.ID)
+
+	if rep.Checks.Workspace.Status != app.CheckPass || !rep.Checks.Workspace.WorktreeConstraintsOK {
+		t.Fatalf("expected pre-created .worktrees to pass workspace check, got %+v", rep.Checks.Workspace)
+	}
+	if rep.Checks.ACP.Status != app.CheckPass {
+		t.Fatalf("expected ACP check pass, got %+v", rep.Checks.ACP)
+	}
+	if rep.Ready || rep.Checks.Review.Status != app.CheckFail || rep.Checks.Review.ReviewsRootOK == nil || *rep.Checks.Review.ReviewsRootOK {
+		t.Fatalf("expected ready=false and reviews_root_ok=false, got ready=%v review=%+v", rep.Ready, rep.Checks.Review)
+	}
+	if !hasIssueCode(rep.Checks.Review.Issues, "reviews_root_not_writable") {
+		t.Fatalf("expected reviews_root_not_writable, got %+v", rep.Checks.Review.Issues)
+	}
+	if strings.Contains(string(body), parentDir) || strings.Contains(string(body), reviewsRoot) {
+		t.Fatalf("readiness response leaked reviews root path: %s", string(body))
+	}
+	for _, absent := range []string{reviewsRoot, marker} {
+		if _, err := os.Stat(absent); !os.IsNotExist(err) {
+			t.Fatalf("readiness unexpectedly created or executed %s", absent)
+		}
 	}
 }
