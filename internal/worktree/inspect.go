@@ -295,19 +295,57 @@ func detectGitRefFormat(ctx context.Context, projectRoot string, addIssue func(c
 	}
 }
 
+func branchReflogEnabled(ctx context.Context, projectRoot string, addIssue func(code, message string)) (bool, bool) {
+	out, code, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "config", "--get", "core.logAllRefUpdates")
+	if err != nil {
+		if code == 1 {
+			// In a non-bare working repository, Git enables branch reflogs by default when unset.
+			return true, true
+		}
+		if isContextErr(err) {
+			addIssue("git_check_timeout", "git repository inspection timed out")
+		} else {
+			addIssue("git_config_invalid", "Git reflog configuration could not be read")
+		}
+		return false, false
+	}
+	switch strings.ToLower(strings.TrimSpace(out)) {
+	case "always", "true", "yes", "on", "1", "":
+		return true, true
+	case "false", "no", "off", "0":
+		return false, true
+	default:
+		boolOut, _, boolErr := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "config", "--get", "--type=bool", "core.logAllRefUpdates")
+		if boolErr != nil {
+			if isContextErr(boolErr) {
+				addIssue("git_check_timeout", "git repository inspection timed out")
+			} else {
+				addIssue("git_config_invalid", "Git reflog configuration value is invalid")
+			}
+			return false, false
+		}
+		return strings.TrimSpace(boolOut) == "true", true
+	}
+}
+
 func inspectGitMetadataWritable(ctx context.Context, projectRoot, commonDir string, addIssue func(code, message string)) bool {
 	refFormat, ok := detectGitRefFormat(ctx, projectRoot, addIssue)
 	if !ok {
 		return false
 	}
 	prefix := strings.TrimSuffix(store.RequestWorkspaceBranchPrefix, "/")
-	refTarget := filepath.Join(commonDir, "refs", "heads", filepath.FromSlash(prefix))
+	targets := []string{filepath.Join(commonDir, "worktrees")}
 	if refFormat == "reftable" {
-		refTarget = filepath.Join(commonDir, "reftable")
-	}
-	targets := []string{
-		filepath.Join(commonDir, "worktrees"),
-		refTarget,
+		targets = append(targets, filepath.Join(commonDir, "reftable"))
+	} else {
+		targets = append(targets, filepath.Join(commonDir, "refs", "heads", filepath.FromSlash(prefix)))
+		reflogOn, cfgOK := branchReflogEnabled(ctx, projectRoot, addIssue)
+		if !cfgOK {
+			return false
+		}
+		if reflogOn {
+			targets = append(targets, filepath.Join(commonDir, "logs", "refs", "heads", filepath.FromSlash(prefix)))
+		}
 	}
 	for _, target := range targets {
 		if !nearestExistingDirWritable(commonDir, target) {

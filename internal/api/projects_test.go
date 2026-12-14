@@ -482,6 +482,7 @@ func TestProjectReadinessWorkspaceFailureModes(t *testing.T) {
 	_ = os.RemoveAll(wtRoot)
 
 	assertReadOnlyGitMetadataRejected(t, s, baseH, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, artelctlBin, validProfile)
+	assertReadOnlyGitReflogPolicy(t, s, baseH, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, artelctlBin, validProfile)
 }
 
 func assertReadOnlyGitMetadataRejected(t *testing.T, s *store.Store, baseH http.Handler, paths local.Paths, instance, artelctlBin string, profile acp.Profile) {
@@ -537,6 +538,78 @@ func assertReadOnlyGitMetadataRejected(t *testing.T, s *store.Store, baseH http.
 		}
 		if strings.Contains(string(body), tc.hiddenPath) || strings.Contains(string(body), ".git") {
 			t.Fatalf("%s: readiness response leaked git metadata path: %s", tc.name, string(body))
+		}
+	}
+}
+
+func setGitConfigValue(t *testing.T, repoDir, key, value string) {
+	t.Helper()
+	var args []string
+	if value == "" {
+		args = []string{"-C", repoDir, "config", "--unset-all", key}
+	} else {
+		args = []string{"-C", repoDir, "config", key, value}
+	}
+	// #nosec G204 -- Fixed local git binary on test-owned temp directory.
+	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + repoDir, "GIT_CONFIG_NOSYSTEM=1"}
+	out, err := cmd.CombinedOutput()
+	if err != nil && value != "" {
+		t.Fatalf("git %v: %v %s", args, err, out)
+	}
+}
+
+func assertReadOnlyGitReflogPolicy(t *testing.T, s *store.Store, baseH http.Handler, paths local.Paths, instance, artelctlBin string, profile acp.Profile) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only directory checks do not deny root")
+	}
+	repo, head := initTestGitRepo(t, true)
+	logsHeadsDir := filepath.Join(repo, ".git", "logs", "refs", "heads")
+	if err := os.Chmod(logsHeadsDir, 0o500); err != nil { // #nosec G302 -- Read-only traversable directory for test.
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(logsHeadsDir, 0o700) }) // #nosec G302 -- Restore owner directory mode for TempDir cleanup.
+
+	p := createTestProject(t, baseH, "LogsReadOnly", repo, domain.ReviewModeCoordinator)
+	cfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 600,
+		Projects: map[string]acp.Project{
+			p.ID: {Coordinator: profile, Developer: profile},
+		},
+	}
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, paths, instance, true, cfg)))
+
+	// Unset (non-bare default), true, and always require writable logs/refs/heads/...;
+	// false disables reflog creation so read-only logs/refs/heads must not cause a false failure.
+	for _, tc := range []struct {
+		name      string
+		value     string
+		wantReady bool
+	}{
+		{"unset_default", "", false},
+		{"true", "true", false},
+		{"always", "always", false},
+		{"false", "false", true},
+	} {
+		setGitConfigValue(t, repo, "core.logAllRefUpdates", tc.value)
+		rep, body := fetchReadiness(t, h, p.ID)
+		ws := rep.Checks.Workspace
+		if !ws.GitRepository || !ws.HeadCommitPresent || ws.HeadRevision == nil || *ws.HeadRevision != head {
+			t.Fatalf("reflog=%s: expected readable HEAD %s, got %+v", tc.name, head, ws)
+		}
+		if tc.wantReady {
+			if !rep.Ready || !ws.WorktreeConstraintsOK || ws.Status != app.CheckPass {
+				t.Fatalf("reflog=%s: expected ready=true without false failure, got ready=%v ws=%+v", tc.name, rep.Ready, ws)
+			}
+			continue
+		}
+		if rep.Ready || ws.WorktreeConstraintsOK || ws.Status != app.CheckFail || !hasIssueCode(ws.Issues, "git_metadata_not_writable") {
+			t.Fatalf("reflog=%s: expected git_metadata_not_writable and ready=false, got ready=%v ws=%+v", tc.name, rep.Ready, ws)
+		}
+		if strings.Contains(string(body), logsHeadsDir) || strings.Contains(string(body), ".git") || strings.Contains(string(body), "logAllRefUpdates") {
+			t.Fatalf("reflog=%s: readiness response leaked git config or path: %s", tc.name, string(body))
 		}
 	}
 }
