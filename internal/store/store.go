@@ -413,6 +413,66 @@ func (s *Store) Snapshot(ctx context.Context) (Snapshot, error) {
 	return snap, tx.Commit()
 }
 
+// ListProjects returns all registered projects ordered by ID without loading
+// tasks, queues, or other snapshot records.
+func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasReviewMode, err := hasColumn(ctx, tx, "projects", "review_mode")
+	if err != nil {
+		return nil, err
+	}
+	projects := []domain.Project{}
+	if err := loadProjects(ctx, tx, hasReviewMode, &projects); err != nil {
+		return nil, err
+	}
+	for i := range projects {
+		projects[i].ReviewMode = projects[i].EffectiveReviewMode()
+	}
+	return projects, tx.Commit()
+}
+
+// Project loads a single registered project by canonical ID.
+func (s *Store) Project(ctx context.Context, id string) (domain.Project, bool, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return domain.Project{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasReviewMode, err := hasColumn(ctx, tx, "projects", "review_mode")
+	if err != nil {
+		return domain.Project{}, false, err
+	}
+	var data, reviewMode string
+	if hasReviewMode {
+		err = tx.QueryRowContext(ctx, "SELECT record, review_mode FROM projects WHERE id=?", id).Scan(&data, &reviewMode)
+	} else {
+		err = tx.QueryRowContext(ctx, "SELECT record FROM projects WHERE id=?", id).Scan(&data)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Project{}, false, tx.Commit()
+	}
+	if err != nil {
+		return domain.Project{}, false, err
+	}
+	var p domain.Project
+	if err := json.Unmarshal([]byte(data), &p); err != nil {
+		return domain.Project{}, false, err
+	}
+	if p.ReviewMode == "" {
+		if reviewMode == string(domain.ReviewModeRevmux) {
+			p.ReviewMode = domain.ReviewModeRevmux
+		} else {
+			p.ReviewMode = domain.ReviewModeCoordinator
+		}
+	}
+	p.ReviewMode = p.EffectiveReviewMode()
+	return p, true, tx.Commit()
+}
+
 func load(ctx context.Context, tx *sql.Tx) (Snapshot, error) {
 	snap := Snapshot{Projects: []domain.Project{}, Tasks: []domain.Task{}, Queues: map[string][]string{}, currentResults: map[string]string{}}
 	if err := tx.QueryRowContext(ctx, "SELECT instance_id FROM metadata WHERE id=1").Scan(&snap.InstanceID); err != nil {

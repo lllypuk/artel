@@ -32,18 +32,22 @@ shell (not in a shared or production directory):
 ```sh
 ARTEL_TMP=$(mktemp -d)
 chmod 700 "$ARTEL_TMP"
+export ARTEL_TMP
 export HOME="$ARTEL_TMP/home"
 export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
 mkdir -m 700 "$HOME"
 export ARTELD="$PWD/build/bin/arteld" ARTELCTL="$PWD/build/bin/artelctl"
 export ARTEL_DATA="$ARTEL_TMP/data" ARTEL_TOKEN="$ARTEL_TMP/private/owner.token"
+printf 'ARTEL_TMP=%s\n' "$ARTEL_TMP"
 ```
 
-Run the first command below in that shell. It stays in the foreground and prints
-`arteld: listening 127.0.0.1:PORT` without the credential. In a second shell with
-the same exported variables, set `ARTEL_ENDPOINT=http://127.0.0.1:PORT` using the
-reported port, then run the two CLI commands. The test harness supplies these
-variables and captures the actual ephemeral port automatically.
+Run the first command below in Shell 1. It stays in the foreground and prints
+`arteld: listening 127.0.0.1:PORT` without the credential. In Shell 2 (the owner
+CLI shell), set `ARTEL_TMP` to the exact printed directory path (do not run
+`mktemp -d` again), export the same derived variables plus
+`ARTEL_ENDPOINT=http://127.0.0.1:PORT` using the reported port, and run the two
+CLI commands. The test harness supplies these variables and captures the actual
+ephemeral port automatically.
 
 <!-- smoke:temporary-cli -->
 ```sh
@@ -64,49 +68,93 @@ remove an existing data directory, or read another installation's token.
 
 ## Autonomous requests through ACP
 
-`make test-acp-e2e` builds the service and CLI and exercises them with two local fixture profiles, a temporary fake `revmux`, temporary Git repositories and private homes. It checks a review return, the corrected commit, a daemon killed during submission, an owner choice while another request takes the project's slot, isolated per-request worktrees across interleaved A/B requests editing the same file over a daemon restart while keeping dirty owner edits untouched, retained branches and results, unsplit role `profile_key` metrics, workspace loss without directory recreation or blind adapter retries across restart, and mandatory `revmux` review (three cards plus an integration commit reviewed in one `hybrid` minor-only exit-1 run, a `major` finding returning a card from `done` to `development` and confirming with `hybrid-final`, an explicit `--retry-of` after a `degraded` report, CLI role boundaries, and `review_required` visibility). This target runs as part of `make check`. It requires Git and the base toolchain. The live adapter versions and negotiated settings are recorded in the [profile experiment](experiments/acp-first-request/README.md).
+`make test-acp-e2e` builds the service and CLI and exercises them with two local fixture profiles, a temporary fake `revmux`, temporary Git repositories and private homes. It covers the full owner CLI onboarding path (`artelctl projects register` for both `coordinator` and `--review-mode revmux`, `projects list --root` ID lookup without `snapshot`, non-executing `projects readiness --project` exit `3` / `ready=false` before `--acp-config` and exit `0` / `ready=true` after daemon restart with zero adapter/revmux launches before `requests create`, zero config-secret leakage, and rejection of agent grants), a review return, the corrected commit, a daemon killed during submission, an owner choice while another request takes the project's slot, isolated per-request worktrees across interleaved A/B requests editing the same file over a daemon restart while keeping dirty owner edits untouched, retained branches and results, unsplit role `profile_key` metrics, workspace loss without directory recreation or blind adapter retries across restart, and mandatory `revmux` review (three cards plus an integration commit reviewed in one `hybrid` minor-only exit-1 run, a `major` finding returning a card from `done` to `development` and confirming with `hybrid-final`, an explicit `--retry-of` after a `degraded` report, CLI role boundaries, and `review_required` visibility). This target runs as part of `make check`. It requires Git and the base toolchain. The live adapter versions and negotiated settings are recorded in the [profile experiment](experiments/acp-first-request/README.md).
 
 ### Register the project and prepare profiles
 
-Start the isolated daemon from the CLI example above. Use its printed `ARTEL_ENDPOINT`, its owner credential path and an absolute canonical path `REPO` to a trusted local Git repository that already has a committed `HEAD` (an unborn repository or non-Git directory blocks request worktree preparation). Configure the repository's commit identity for the local developer. If the project already exists, read its UUID from `artelctl snapshot --json`. To register a new checkout from the second shell, use the owner API (`review_mode` defaults to `"coordinator"` and is always included in new `Project` responses and `artelctl snapshot --json`; pass `"review_mode": "revmux"` on `POST /v1/projects` or `PATCH /v1/projects/{id}` when enabling mandatory external review). This example passes the credential only in the loopback HTTP request.
+Start the isolated daemon in **Shell 1** from the [isolated CLI example](#isolated-cli-example) without `--acp-config` first:
 
 ```sh
-export REPO ARTEL_ENDPOINT ARTEL_TOKEN
-PROJECT=$(python3 - <<'PYTHON'
-import http.client, json, os, uuid
-from pathlib import Path
-conn = http.client.HTTPConnection(os.environ["ARTEL_ENDPOINT"].removeprefix("http://"), timeout=5)
-conn.request("POST", "/v1/projects", json.dumps({"name": "ACP pilot", "root_path": os.environ["REPO"]}),
-             {"Content-Type": "application/json", "Idempotency-Key": str(uuid.uuid4()),
-              "Authorization": "Bearer " + Path(os.environ["ARTEL_TOKEN"]).read_text().strip()})
-response = conn.getresponse()
-if response.status != 201:
-    raise SystemExit(f"project registration returned HTTP {response.status}")
-print(json.load(response)["id"])
-conn.close()
-PYTHON
-)
+# Shell 1 (daemon shell, using ARTEL_TMP from the isolated CLI example)
+"$ARTELD" --data-dir "$ARTEL_DATA" --token-file "$ARTEL_TOKEN" --listen 127.0.0.1:0
 ```
+
+In **Shell 2** (the owner CLI shell, from the repository root), set `ARTEL_TMP` to the **exact** absolute path printed by Shell 1 (never run `mktemp -d` a second time), derive the shared paths from it, and set `ARTEL_ENDPOINT=http://127.0.0.1:PORT` from Shell 1's `arteld: listening ...` line and `REPO` to an absolute path to a trusted local Git repository that already has a committed `HEAD` and local commit identity configured (an unborn repository or non-Git directory fails readiness and blocks request worktree preparation):
+
+```sh
+# Shell 2 (owner CLI shell — reuse the exact ARTEL_TMP printed by Shell 1)
+export ARTEL_TMP="<EXACT_ARTEL_TMP_FROM_SHELL_1>"
+export ARTELCTL="$PWD/build/bin/artelctl"
+export ARTEL_TOKEN="$ARTEL_TMP/private/owner.token"
+export ACP_CONFIG="$ARTEL_TMP/private/acp.json"
+export ARTEL_ENDPOINT="http://127.0.0.1:<PORT>"
+export REPO="/absolute/path/to/your/local-git-repo"
+```
+
+All `artelctl projects` commands are owner-only (`--token-file`; agent grants are rejected with exit `1` on HTTP `401`, and `--agent-file` is rejected with exit `2`) and output machine-readable JSON to stdout without direct HTTP calls, SQLite access, or UUID guessing.
+
+1. **Register the project once** with your chosen review mode (`REVIEW_MODE=coordinator` by default, or `REVIEW_MODE=revmux` to require external `revmux` review before request closure—see [Enable mandatory revmux review (Artel pilot)](#enable-mandatory-revmux-review-artel-pilot) for the `review` config block to add before restarting `arteld`). Do not register the same active `$REPO` path twice. Registration only creates the durable project record—it does not verify Git, ACP profiles, or `revmux` readiness. If a network error, HTTP `5xx`, or stdout write error leaves the outcome uncertain, retry with the `--request-id <UUID>` printed to stderr:
+
+```sh
+REVIEW_MODE=coordinator # or revmux for mandatory external review (configure review block below before restarting)
+REG_JSON=$("$ARTELCTL" projects register \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --name "ACP pilot" --root "$REPO" --review-mode "$REVIEW_MODE") && \
+  PROJECT=$(printf '%s\n' "$REG_JSON" | jq -r .id)
+```
+
+2. **Look up an existing or registered project ID** without loading `/v1/snapshot` via `artelctl projects list` (`--root`, `--name`, optional `--include-archived`; active projects only by default). `--root` resolves existing symlinks; if the local checkout directory later disappears, `--root` still matches by the stored canonical path or by a remaining symlink to the deleted checkout (a direct symlink with an absolute or relative target, or a symlinked parent directory; if the symlink itself was also removed, look up by the stored canonical path, `--name`, or unfiltered `projects list`):
+
+```sh
+LIST_JSON=$("$ARTELCTL" projects list \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --root "$REPO") && \
+  PROJECT=$(printf '%s\n' "$LIST_JSON" | jq -er 'if (.items | length) == 1 then .items[0].id else error("expected 1 project") end')
+```
+
+3. **Check pre-configuration readiness (read-only)**. `artelctl projects readiness` performs local read-only checks without launching adapters, models, `revmux`, or creating Git worktrees. When the project exists (HTTP `200`) and `ready=false`, it prints the full JSON report to stdout and exits `3` (stderr empty); when `ready=true`, it prints the full JSON report and exits `0`. API/auth/transport/404 errors exit `1`; invalid arguments exit `2`. Before `--acp-config` is loaded, exit `3` with `acp_config_not_loaded` is expected while `checks.workspace` already verifies Git, `HEAD`, and worktree constraints:
+
+```sh
+set +e
+PRE_JSON=$("$ARTELCTL" projects readiness \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --project "$PROJECT")
+PRE_RC=$?
+set -e
+printf 'pre-config readiness exit=%d\n' "$PRE_RC"
+case "$PRE_RC" in
+  0|3) printf '%s\n' "$PRE_JSON" | jq '{ready, project, configured, checks, unverified, delivery_boundary}' ;;
+  *)   echo "readiness check failed (exit $PRE_RC)" >&2; exit "$PRE_RC" ;;
+esac
+```
+
+Readiness reports keep declared settings (`configured`), locally verified facts (`checks`), explicitly unverified runtime conditions (`unverified`), and the local delivery boundary (`delivery_boundary`) separate:
+- `checks` inspects project archive status, read-only Git repository / `HEAD` / object format / worktree path constraints, `artelctl` and both ACP role `command[0]` executables plus canonical isolated `home` directories, and (for `revmux`) binary/config/home/`path_dirs`/optional `agy_bin`/`reviews_root` safety. When a role profile uses a wrapper such as `/usr/bin/env`, `checks.acp.<role>.executable_ok` only verifies `command[0]` (`/usr/bin/env`) and does not parse or verify target executables passed as arguments in `command[1:]`.
+- `unverified` explicitly lists `adapter_execution_not_run`, `adapter_auth_and_model_not_checked`, `live_session_not_checked`, `worktree_creation_not_executed` (plus `revmux_execution_not_run` when `revmux` applies). Local `ready=true` never proves provider sign-in, quotas, model availability, or a live session, and never triggers a paid model turn.
+- Output never discloses credentials, config file contents, channel dialogue, binary/HOME/config_dir/`path_dirs` paths, command arguments, `model`/`level`, or `revmux` profile names; failures return static sanitized codes and messages.
+- `delivery_boundary` states `scope: "local_verified_git_revision"`, `worktree_branch_prefix: "artel/request/"`, allowed local worktree commits/verification, and disallowed `git_push`, `remote_pull_request`, `publish`, `deploy`, and `network_delivery`.
 
 Choose separate, private profile homes outside the checkout and daemon directories. The daemon starts the configured local commands **as its own OS user**. An assignment credential limits Artel API operations to its request and role. A same-UID program can still access that user's files, credentials and processes under normal OS permissions. Only enable trusted adapter executables, configuration and checkout contents. Use a dedicated OS account or VM when a separate host trust boundary is required.
 
-The following example uses `jq` and the installed pilot executables on your PATH. Run the setup in the shell that holds `PROJECT`. Give the dedicated coordinator HOME a normal Codex CLI login and the developer HOME a normal agy login before starting workers. Run each login from a shell with `CODEX_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `XDG_RUNTIME_DIR` unset. Set `HOME="$COORD_HOME"` for `codex login` and `HOME="$DEV_HOME"` for the vendor's interactive agy sign-in. Use each profile's normal on-disk credential store. The worker starts with a fresh environment containing its HOME, a limited PATH (the CLI directory and standard binary directories), and Artel assignment variables. Parent API keys and custom XDG variables are omitted. Ensure dependencies such as Node are available on that PATH.
+The following example uses `jq` and the installed pilot executables on your PATH. Run the setup in **Shell 2** (which holds `ARTEL_TMP`, `ACP_CONFIG`, and `PROJECT`). Resolve and verify each executable path **before** generating `$ACP_CONFIG` so an empty `command -v` result cannot silently produce a broken wrapper profile (because `projects readiness` only checks `command[0]`, `/usr/bin/env` alone would still pass `executable_ok` even if `codex-acp` or `codex` were empty). Give the dedicated coordinator HOME a normal Codex CLI login and the developer HOME a normal agy login before starting workers. Run each login from a shell with `CODEX_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `XDG_RUNTIME_DIR` unset. Set `HOME="$COORD_HOME"` for `codex login` and `HOME="$DEV_HOME"` for the vendor's interactive agy sign-in. Use each profile's normal on-disk credential store. The worker starts with a fresh environment containing its HOME, a limited PATH (the CLI directory and standard binary directories), and Artel assignment variables. Parent API keys and custom XDG variables are omitted. Ensure dependencies such as Node are available on that PATH.
 
 ```sh
+# Shell 2 (uses ARTEL_TMP, ARTELCTL, ACP_CONFIG, and PROJECT)
 umask 077
 COORD_HOME="$ARTEL_TMP/coordinator-home"
 DEV_HOME="$ARTEL_TMP/developer-home"
-ACP_CONFIG="$ARTEL_TMP/private/acp.json"
 mkdir -m 700 "$COORD_HOME" "$DEV_HOME"
-jq -n --arg project "$PROJECT" --arg cli "$ARTELCTL" \
-  --arg adapter "$(command -v codex-acp)" --arg codex "$(command -v codex)" \
-  --arg agy "$(command -v agy)" --arg coord_home "$COORD_HOME" --arg dev_home "$DEV_HOME" \
-  '{artelctl:$cli, turn_timeout_seconds:900, projects:{($project):{
-    coordinator:{command:["/usr/bin/env",("CODEX_PATH="+$codex),$adapter], home:$coord_home,
-      model:"gpt-6.2-astra", level:{id:"reasoning_effort", value:"high"}},
-    developer:{command:[$agy,"acp","--sandbox","--disable-telemetry","--include-default-customizations=false"],
-      home:$dev_home, model:"gemini-pro-orchestrator-neon"}
-  }}}' > "$ACP_CONFIG"
+CODEX_ACP_BIN=$(command -v codex-acp) && \
+  CODEX_BIN=$(command -v codex) && \
+  AGY_BIN=$(command -v agy) && \
+  test -x "$CODEX_ACP_BIN" && test -x "$CODEX_BIN" && test -x "$AGY_BIN" && \
+  jq -n --arg project "$PROJECT" --arg cli "$ARTELCTL" \
+    --arg adapter "$CODEX_ACP_BIN" --arg codex "$CODEX_BIN" \
+    --arg agy "$AGY_BIN" --arg coord_home "$COORD_HOME" --arg dev_home "$DEV_HOME" \
+    '{artelctl:$cli, turn_timeout_seconds:900, projects:{($project):{
+      coordinator:{command:["/usr/bin/env",("CODEX_PATH="+$codex),$adapter], home:$coord_home,
+        model:"gpt-6.2-astra", level:{id:"reasoning_effort", value:"high"}},
+      developer:{command:[$agy,"acp","--sandbox","--disable-telemetry","--include-default-customizations=false"],
+        home:$dev_home, model:"gemini-pro-orchestrator-neon"}
+    }}}' > "$ACP_CONFIG"
 ```
 
 For a local pilot config containing the former `codex_path` field, move that path into the command as `CODEX_PATH` using the example above and remove the old field.
@@ -127,37 +175,45 @@ Either role accepts the same profile shape. The scheduler, assignment credential
 
 Install the tested pair in an adapter directory with `npm install --prefix /opt/artel/pi --ignore-scripts @openma/pi-acp@0.1.9 @earendil-works/pi-coding-agent@1.5.2`, choosing a writable path. Configure the provider under the dedicated HOME. Pi advertises model values as `provider/model-id` and uses `thinking` for the optional reasoning level on supported models. This ACP path works without the observer extension or an interactive Pi session. [Pi ACP adapter](https://github.com/openma-ai/pi-acp).
 
-After the profile logins, stop the bootstrap daemon. Start the configured daemon with the same private data directory and owner token. It reads profiles at startup. Update `ARTEL_ENDPOINT` in the owner shell to the newly printed port.
+After the profile logins—and, if you selected `REVIEW_MODE=revmux`, after adding the `review` block and provisioning its profiles from [Enable mandatory revmux review (Artel pilot)](#enable-mandatory-revmux-review-artel-pilot)—stop the bootstrap daemon in **Shell 1** with Ctrl+C, derive `ACP_CONFIG` from Shell 1's own `ARTEL_TMP`, and restart `arteld` with the same private data directory, owner token, and `--acp-config`:
 
 ```sh
+# Shell 1 (same ARTEL_TMP, ARTEL_DATA, ARTEL_TOKEN as initial startup)
+export ACP_CONFIG="$ARTEL_TMP/private/acp.json"
 "$ARTELD" --data-dir "$ARTEL_DATA" --token-file "$ARTEL_TOKEN" \
   --listen 127.0.0.1:0 --acp-config "$ACP_CONFIG"
+```
+
+In **Shell 2**, update `ARTEL_ENDPOINT` to the **new** ephemeral port printed by Shell 1, confirm `projects readiness` exits `0` (`ready=true`), and—when `REVIEW_MODE=revmux`—also assert `configured.review_required_for_new_requests == true` and `checks.review.status == "pass"` before creating the first authorized request. Capture `readiness` stdout into a variable before piping to `jq` so exit code `3` (or `1`/`2`) is never masked by `jq` and always stops before `requests create` even without `set -o pipefail`:
+
+```sh
+# Shell 2 (update ARTEL_ENDPOINT to the restarted daemon's new port)
+export ARTEL_ENDPOINT="http://127.0.0.1:<NEW_PORT>"
+READINESS=$("$ARTELCTL" projects readiness \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --project "$PROJECT") && \
+  printf '%s\n' "$READINESS" | jq '{ready, configured, checks, unverified, delivery_boundary}' && \
+  { [ "$REVIEW_MODE" != "revmux" ] || printf '%s\n' "$READINESS" | jq -e '.configured.review_required_for_new_requests == true and .checks.review.status == "pass"' >/dev/null; } && \
+  CREATE_JSON=$("$ARTELCTL" requests create \
+    --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+    --project "$PROJECT" --goal 'Add a local greeting and verify its output') && \
+  REQUEST=$(printf '%s\n' "$CREATE_JSON" | jq -r .id)
 ```
 
 #### Enable mandatory revmux review (Artel pilot)
 
 Projects default to `review_mode: "coordinator"`, where the coordinator's scenario verification and `close` complete the request without an external review. To require independent `revmux` review before request closure (as required for the Artel pilot):
 
-1. Set the project's `review_mode` to `"revmux"` through the owner API (`POST /v1/projects` or `PATCH /v1/projects/{id}` with `expected_version`; `"expected_version": 1` applies to a newly created project, while an existing project must use its current `version` from `artelctl snapshot --json`), then verify `"review_mode":"revmux"` in `artelctl snapshot --json`:
+1. For a **new** project, select `REVIEW_MODE=revmux` during the single `artelctl projects register` call in [Register the project and prepare profiles](#register-the-project-and-prepare-profiles) (do not register the same `$REPO` path a second time), then confirm `"review_mode":"revmux"` via `artelctl projects list --root "$REPO"`:
 
 ```sh
-ARTEL_ENDPOINT="$ARTEL_ENDPOINT" ARTEL_TOKEN="$ARTEL_TOKEN" PROJECT="$PROJECT" python3 - <<'PYTHON'
-import http.client, json, os, uuid
-from pathlib import Path
-conn = http.client.HTTPConnection(os.environ["ARTEL_ENDPOINT"].removeprefix("http://"), timeout=5)
-conn.request("PATCH", f"/v1/projects/{os.environ['PROJECT']}",
-             json.dumps({"review_mode": "revmux", "expected_version": 1}),
-             {"Content-Type": "application/json", "Idempotency-Key": str(uuid.uuid4()),
-              "Authorization": "Bearer " + Path(os.environ["ARTEL_TOKEN"]).read_text().strip()})
-response = conn.getresponse()
-if response.status != 200:
-    raise SystemExit(f"project update returned HTTP {response.status}")
-print(json.load(response)["review_mode"])
-conn.close()
-PYTHON
+LIST_JSON=$("$ARTELCTL" projects list \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --root "$REPO") && \
+  printf '%s\n' "$LIST_JSON" | jq .
 ```
 
-2. Add a `review` block under `projects.<project-id>` in the private `0600` `--acp-config` file and restart `arteld` with `--acp-config "$ACP_CONFIG"`. All paths must be canonical absolute paths outside the project checkout, daemon data dir, and `<canonical-data-dir>.reviews`; `revmux` runs with a stripped environment (`HOME`, isolated `TMPDIR`, `PATH`), `--no-tui`, `--codex-sandbox` (default `"read-only"`), and never `--force` or `--markdown`:
+To upgrade an **existing** project that was previously registered in `"coordinator"` mode, send an owner `PATCH /v1/projects/{id}` with its current `version` from `artelctl projects list --root "$REPO"` (`expected_version`), then confirm `"review_mode":"revmux"` in `artelctl projects list --root "$REPO"`.
+
+2. Before restarting `arteld` with `--acp-config "$ACP_CONFIG"`, add a `review` block under `projects.<project-id>` in the private `0600` `$ACP_CONFIG` file; after restarting and updating `ARTEL_ENDPOINT` to the new printed port, confirm `artelctl projects readiness --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --project "$PROJECT"` exits `0` with `ready: true`, `configured.review_required_for_new_requests: true`, and `checks.review.status: "pass"` before calling `requests create`. All paths must be canonical absolute paths outside the project checkout, daemon data dir, and `<canonical-data-dir>.reviews`; `revmux` runs with a stripped environment (`HOME`, isolated `TMPDIR`, `PATH`), `--no-tui`, `--codex-sandbox` (default `"read-only"`), and never `--force` or `--markdown`:
 
 ```json
 "review": {
@@ -189,9 +245,11 @@ PYTHON
 
 ### Submit, follow and recover a request
 
+Follow the `$REQUEST` created by the readiness-gated step above from **Shell 2** without creating a second request (for any later request, gate `requests create` on `projects readiness` the same way):
+
 ```sh
+# Shell 2 (uses PROJECT and REQUEST from the readiness-gated step above)
 requests() { "$ARTELCTL" requests "$@" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"; }
-REQUEST=$(requests create --project "$PROJECT" --goal 'Add a local greeting and verify its output' | jq -r .id)
 requests list --project "$PROJECT"
 requests show --request "$REQUEST"
 requests cards --request "$REQUEST"
@@ -652,7 +710,8 @@ the entry point when ralphex archives a plan.
 
 ## Implementation map and invariants
 
-- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP.
+- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness` (`cmd/artelctl/projects.go`).
+- `internal/app/project_readiness.go`: performs read-only owner project listing (`GET /v1/projects`) and non-executing local readiness diagnostics (`GET /v1/projects/{id}/readiness`) separating declared configuration, local Git/ACP/`revmux` checks, `unverified` conditions, and the local delivery boundary without leaking paths, config contents, or secrets.
 - `internal/app/acp.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree`, `internal/revmuxrun`: claim ready reviews and ACP assignments one slot at a time per configured project, serialize per-request Git branch and linked worktree preparation (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, and `request_reviews` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.

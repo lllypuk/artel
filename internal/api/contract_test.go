@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -42,8 +43,21 @@ func TestOpenAPIValid(t *testing.T) {
 	for _, p := range doc.Paths.Map() {
 		count += len(p.Operations())
 	}
-	if count != 66 {
+	if count != 68 {
 		t.Fatalf("operations: %d", count)
+	}
+	for _, check := range []struct{ schema, prop string }{
+		{"ProjectConfiguredSummary", "revmux_codex_sandbox"},
+		{"WorkspaceReadinessCheck", "object_format"},
+	} {
+		s := doc.Components.Schemas[check.schema]
+		if s == nil || s.Value == nil || s.Value.Properties[check.prop] == nil || s.Value.Properties[check.prop].Value == nil {
+			t.Fatalf("missing OpenAPI schema property %s.%s", check.schema, check.prop)
+		}
+		prop := s.Value.Properties[check.prop].Value
+		if !prop.Nullable || !slices.Contains(prop.Enum, nil) {
+			t.Fatalf("%s.%s must be nullable with unquoted YAML null in enum, got nullable=%v enum=%v", check.schema, check.prop, prop.Nullable, prop.Enum)
+		}
 	}
 }
 

@@ -12,8 +12,10 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/observerapi"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -31,6 +33,7 @@ type Option func(*serverConfig)
 
 type serverConfig struct {
 	workspaces *app.RequestWorkspaces
+	readiness  *app.ProjectReadiness
 }
 
 // WithRequestWorkspaces configures the shared serialized RequestWorkspaces
@@ -38,6 +41,14 @@ type serverConfig struct {
 func WithRequestWorkspaces(w *app.RequestWorkspaces) Option {
 	return func(c *serverConfig) {
 		c.workspaces = w
+	}
+}
+
+// WithProjectReadiness configures the read-only project diagnostics service
+// backed by daemon paths and loaded ACP configuration.
+func WithProjectReadiness(r *app.ProjectReadiness) Option {
+	return func(c *serverConfig) {
+		c.readiness = r
 	}
 }
 
@@ -52,6 +63,10 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	if cfg.workspaces == nil {
 		cfg.workspaces = app.NewRequestWorkspaces(s, s.DataDir())
 	}
+	if cfg.readiness == nil {
+		instance, _ := s.RequestInstance(ctx)
+		cfg.readiness = app.NewProjectReadiness(s, local.Paths{DataDir: s.DataDir()}, instance, false, acp.Config{})
+	}
 	a := &server{ctx: ctx, store: s, app: app.New(s)}
 	mux := http.NewServeMux()
 	observerapi.MountOwner(mux, s)
@@ -60,6 +75,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountTaskResults(mux, s)
 	mountRequests(ctx, mux, s, cfg.workspaces)
 	mountStats(mux, s)
+	mountProjects(mux, s, cfg.readiness)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)

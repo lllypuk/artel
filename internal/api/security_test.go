@@ -57,7 +57,8 @@ func TestEveryContractRouteRequiresOwner(t *testing.T) {
 	_, routes := fixture(t)
 	const host = "127.0.0.1:12345"
 	for _, route := range []struct{ method, path string }{
-		{"GET", "/v1/snapshot"}, {"POST", "/v1/projects"}, {"PATCH", "/v1/projects/id"},
+		{"GET", "/v1/snapshot"}, {"GET", "/v1/projects"}, {"POST", "/v1/projects"}, {"PATCH", "/v1/projects/id"},
+		{"GET", "/v1/projects/id/readiness"},
 		{"POST", "/v1/projects/id/tasks"}, {"PATCH", "/v1/tasks/id"}, {"POST", "/v1/tasks/id/transition"},
 		{"PUT", "/v1/projects/id/queue"}, {"GET", "/v1/events"}, {"GET", "/v1/stream"},
 		{"GET", "/v1/stats/projects/id"}, {"GET", "/v1/stats/requests/id"},
@@ -80,7 +81,7 @@ func TestEveryContractRouteRequiresOwner(t *testing.T) {
 			if authenticated {
 				req.Header.Set("Authorization", "Bearer owner")
 				expected = 400
-				if route.path == "/v1/snapshot" || route.path == "/v1/stats/agents" || route.path == "/acp/v1/events" || route.path == "/acp/v1/notifications" {
+				if route.path == "/v1/snapshot" || (route.method == "GET" && route.path == "/v1/projects") || route.path == "/v1/stats/agents" || route.path == "/acp/v1/events" || route.path == "/acp/v1/notifications" {
 					expected = 200
 				}
 			}
