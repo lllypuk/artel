@@ -528,6 +528,11 @@ func checkRevmuxBinary(path string, protected []string, issues *[]ReadinessIssue
 		appendUniqueIssue(issues, code, msg)
 		return false
 	}
+	ok := true
+	if strings.ContainsRune(filepath.Dir(path), os.PathListSeparator) {
+		ok = false
+		appendUniqueIssue(issues, "revmux_binary_path_invalid", "configured revmux binary directory contains a PATH separator")
+	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		appendUniqueIssue(issues, "revmux_binary_not_found", "configured revmux binary could not be resolved")
@@ -539,7 +544,7 @@ func checkRevmuxBinary(path string, protected []string, issues *[]ReadinessIssue
 			return false
 		}
 	}
-	return true
+	return ok
 }
 
 func checkRevmuxAgyBin(path string, protected []string, issues *[]ReadinessIssue) bool {

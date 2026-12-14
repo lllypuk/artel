@@ -564,7 +564,44 @@ func TestProjectReadinessProfileReviewAndErrorCodes(t *testing.T) {
 		t.Fatalf("expected revmux_path_overlap for binary dir containing dataDir, got %+v", rep.Checks.Review)
 	}
 
+	assertRevmuxBinaryDirSeparatorRejected(t, s, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, pBadRevmux.ID, artelctlBin, validProfile, revmuxCfg, revmuxHome, toolsRoot, marker)
+
 	request(t, h, "GET", "/v1/projects/"+uuid.NewV4().String()+"/readiness", "", "", 404)
 	request(t, h, "GET", "/v1/projects/not-a-uuid/readiness", "", "", 400)
 	request(t, h, "GET", "/v1/projects/"+pBadProfile.ID+"/readiness?extra=1", "", "", 400)
+}
+
+func assertRevmuxBinaryDirSeparatorRejected(t *testing.T, s *store.Store, paths local.Paths, instance, projectID, artelctlBin string, profile acp.Profile, revmuxCfg, revmuxHome, toolsRoot, marker string) {
+	t.Helper()
+	sepDir := filepath.Join(toolsRoot, "tools:pilot")
+	sepBin := writeSentinelExecutable(t, sepDir, "revmux", marker)
+	cfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 600,
+		Projects: map[string]acp.Project{
+			projectID: {
+				Coordinator: profile,
+				Developer:   profile,
+				Review: &acp.ReviewConfig{
+					Binary:    sepBin,
+					ConfigDir: revmuxCfg,
+					Home:      revmuxHome,
+				},
+			},
+		},
+	}
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, paths, instance, true, cfg)))
+	rep, body := fetchReadiness(t, h, projectID)
+	if rep.Ready || rep.Checks.Review.Status != app.CheckFail || rep.Checks.Review.BinaryOK == nil || *rep.Checks.Review.BinaryOK {
+		t.Fatalf("expected ready=false and binary_ok=false for revmux binary dir with PATH separator, got ready=%v review=%+v", rep.Ready, rep.Checks.Review)
+	}
+	if !hasIssueCode(rep.Checks.Review.Issues, "revmux_binary_path_invalid") {
+		t.Fatalf("expected revmux_binary_path_invalid, got %+v", rep.Checks.Review.Issues)
+	}
+	if strings.Contains(string(body), "tools:pilot") || strings.Contains(string(body), sepBin) {
+		t.Fatalf("readiness response leaked binary path: %s", string(body))
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("readiness check executed revmux binary during path separator check")
+	}
 }
