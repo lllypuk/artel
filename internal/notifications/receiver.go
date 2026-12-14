@@ -69,6 +69,12 @@ type backoffState struct {
 	sessionID   string
 }
 
+type pendingClaim struct {
+	notif  domain.RequestNotification
+	key    string
+	signal string
+}
+
 type pendingAttemptReport struct {
 	Notif     domain.RequestNotification
 	AttemptID string
@@ -106,6 +112,7 @@ type Receiver struct {
 	inFlightAttempt     map[string]struct{}
 	inFlightSession     map[string]struct{}
 	backoff             map[string]backoffState
+	pendingClaims       map[string]pendingClaim
 	pendingReports      map[string]pendingAttemptReport
 	surfacedRecovery    map[string]surfacedRecoveryEntry
 	surfacedUnsupported map[string]uint64
@@ -174,6 +181,7 @@ func NewReceiver(client *Client, eventClient *requestevents.Client, sender Sende
 		inFlightAttempt:     make(map[string]struct{}),
 		inFlightSession:     make(map[string]struct{}),
 		backoff:             make(map[string]backoffState),
+		pendingClaims:       make(map[string]pendingClaim),
 		pendingReports:      make(map[string]pendingAttemptReport),
 		surfacedRecovery:    make(map[string]surfacedRecoveryEntry),
 		surfacedUnsupported: make(map[string]uint64),
@@ -544,6 +552,16 @@ func (r *Receiver) dispatchPendingNotifications(ctx context.Context, cancel cont
 			unsupportedIDs[n.ID] = struct{}{}
 		}
 	}
+	// A committed claim is no longer listed as pending. Schedule receipt
+	// recovery through the same backoff, capacity and session checks.
+	r.mu.Lock()
+	for id, claim := range r.pendingClaims {
+		if _, listed := pendingIDs[id]; !listed {
+			items = append(items, claim.notif)
+			pendingIDs[id] = struct{}{}
+		}
+	}
+	r.mu.Unlock()
 	r.pruneStaleBackoff(pendingIDs, pruneEpoch, pruneBlockEpoch)
 	r.surfaceUnsupportedClients(cancel, fatalMu, fatalErr, unsupported, unsupportedIDs, pruneUnsupportedEpoch)
 
@@ -704,7 +722,7 @@ func recordFatalErr(cancel context.CancelFunc, errMu *sync.Mutex, fatalErr *erro
 }
 
 func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, n domain.RequestNotification, attemptID *string) {
-	signal, ok, err := r.prepareNotificationSignal(ctx, n)
+	claim, ok, err := r.prepareClaim(ctx, n)
 	if err != nil {
 		if IsUnauthorized(err) || IsResetRequired(err) {
 			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
@@ -738,14 +756,21 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 		return
 	}
 
-	// Never replay a saved claim key across failures; each attempt uses a fresh key.
-	claimKey := uuid.NewV4().String()
-	claimed, err := r.client.ClaimNotification(ctx, n.ID, claimKey, store.ClaimNotificationInput{
-		ExpectedVersion: n.Version,
-		BindingID:       n.BindingID,
-		SessionID:       n.SessionID,
+	claimed, err := r.client.ClaimNotification(ctx, n.ID, claim.key, store.ClaimNotificationInput{
+		ExpectedVersion: claim.notif.Version,
+		BindingID:       claim.notif.BindingID,
+		SessionID:       claim.notif.SessionID,
 		ReceiverID:      r.opts.ReceiverID,
 	})
+	// Only the claim is replayable here. Forget its key before invoking the
+	// sender, even if recording the subsequent delivery result fails.
+	r.mu.Lock()
+	if IsTransient(err) {
+		r.pendingClaims[n.ID] = claim
+	} else {
+		delete(r.pendingClaims, n.ID)
+	}
+	r.mu.Unlock()
 	if err != nil {
 		r.handleClaimError(ctx, cancel, fatalMu, fatalErr, n, err)
 		return
@@ -774,7 +799,7 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 		return
 	}
 
-	sendRes := r.sender.Send(ctx, claimed.Notification.SessionID, signal)
+	sendRes := r.sender.Send(ctx, claimed.Notification.SessionID, claim.signal)
 	r.recordAttemptOutcome(ctx, cancel, fatalMu, fatalErr, claimed, sendRes)
 }
 
@@ -853,6 +878,19 @@ func (r *Receiver) handleClaimError(ctx context.Context, cancel context.CancelFu
 			Message:        "claim outcome unknown or API unavailable; waiting for reconcile without invoking client adapter",
 		})
 	}
+}
+
+func (r *Receiver) prepareClaim(ctx context.Context, n domain.RequestNotification) (pendingClaim, bool, error) {
+	r.mu.Lock()
+	claim, retry := r.pendingClaims[n.ID]
+	r.mu.Unlock()
+	if retry {
+		// Recover the receipt even for a superseded question. The freshness
+		// check after claim will retire the attempt without sending.
+		return claim, true, nil
+	}
+	signal, ok, err := r.prepareNotificationSignal(ctx, n)
+	return pendingClaim{notif: n, key: uuid.NewV4().String(), signal: signal}, ok, err
 }
 
 func (r *Receiver) prepareNotificationSignal(ctx context.Context, n domain.RequestNotification) (string, bool, error) {
@@ -1188,6 +1226,9 @@ func (r *Receiver) isOwnLiveAttempt(n domain.RequestNotification) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.inFlightNotif[n.ID]; ok {
+		return true
+	}
+	if _, ok := r.pendingClaims[n.ID]; ok {
 		return true
 	}
 	if n.ActiveAttemptID != "" {

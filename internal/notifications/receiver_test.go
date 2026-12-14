@@ -524,6 +524,11 @@ func TestReceiverUnavailableSessionDoesNotBlockHealthyAndRetries(t *testing.T) {
 }
 
 func TestReceiverPreExecAnsweredDecisionSkipsClient(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { checkAnsweredDecision(t, false) })
+	t.Run("lost_claim_response", func(t *testing.T) { checkAnsweredDecision(t, true) })
+}
+
+func checkAnsweredDecision(t *testing.T, loseReceipt bool) {
 	h := newTestNotifHarness(t)
 	projID := createTestProject(t, h.store)
 	req := createStartedTestRequest(t, h.store, projID, "Req PreExec")
@@ -537,17 +542,25 @@ func TestReceiverPreExecAnsweredDecisionSkipsClient(t *testing.T) {
 	}
 	dec := askTestDecision(t, h.store, req.ID, "Race answer?")
 
-	// Answer the decision immediately after ClaimNotification returns 200 and before verifyPreExecFreshness runs.
-	var answeredOnce sync.Once
+	// Answer after the claim commits, before the receiver gets its receipt.
+	var firstClaim atomic.Bool
 	h.mu.Lock()
 	h.hook = func(w http.ResponseWriter, r *http.Request, next http.Handler) bool {
-		next.ServeHTTP(w, r)
-		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claim") {
-			answeredOnce.Do(func() {
-				_, _ = h.store.MutateRequest(r.Context(), store.RequestTarget{
-					Action: "answer", Actor: domain.RequestOwner, RequestID: req.ID, DecisionID: dec.ID,
-				}, uuid.NewV4().String(), store.RequestInput{Choice: "yes"})
-			})
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/claim") || firstClaim.Swap(true) {
+			return false
+		}
+		recorder := httptest.NewRecorder()
+		next.ServeHTTP(recorder, r)
+		if _, err := h.store.MutateRequest(r.Context(), store.RequestTarget{
+			Action: "answer", Actor: domain.RequestOwner, RequestID: req.ID, DecisionID: dec.ID,
+		}, uuid.NewV4().String(), store.RequestInput{Choice: "yes"}); err != nil {
+			t.Errorf("answer decision: %v", err)
+		}
+		if loseReceipt {
+			http.Error(w, "lost claim response", http.StatusBadGateway)
+		} else {
+			w.WriteHeader(recorder.Code)
+			_, _ = w.Write(recorder.Body.Bytes())
 		}
 		return true
 	}
@@ -559,6 +572,7 @@ func TestReceiverPreExecAnsweredDecisionSkipsClient(t *testing.T) {
 	var staleOnce sync.Once
 	rec, err := NewReceiver(client, h.eventClient(), sender, ReceiverOptions{
 		RetryInterval: 50 * time.Millisecond,
+		BackoffMin:    20 * time.Millisecond,
 		OnEvent: func(ev ReceiverEvent) error {
 			if ev.Type == "superseded_stale" {
 				staleOnce.Do(sawSupersededStale.Done)
@@ -620,12 +634,12 @@ func TestReceiverLostAttemptResponseRebindRecoveryAndRestart(t *testing.T) {
 	askTestDecision(t, h.store, reqLost.ID, "Lost response question")
 	askTestDecision(t, h.store, reqUnknown.ID, "Timeout question")
 
-	// Drop the HTTP response after the server commits the first /attempts/ POST on reqLost.
+	// Lose both receipts, first before sending, then after sending.
 	lostPage, err := client.ListNotifications(t.Context(), store.NotificationQuery{RequestID: reqLost.ID})
 	if err != nil || len(lostPage.Notifications) != 1 {
 		t.Fatalf("expected 1 notification for reqLost, got %+v err=%v", lostPage, err)
 	}
-	getKeys := installDropOnceAttemptHook(h, lostPage.Notifications[0].ID)
+	checkReceipts := installLostReceiptHook(h, lostPage.Notifications[0].ID)
 
 	sender := &fakeSender{
 		handler: func(sessionID, _ string, _ int) SendResult {
@@ -670,10 +684,7 @@ func TestReceiverLostAttemptResponseRebindRecoveryAndRestart(t *testing.T) {
 		t.Fatalf("expected exactly 1 sender call for unknown sessOld (no blind retry), got %d", len(sender.sessionCalls(sessOld)))
 	}
 
-	gotKeys := getKeys()
-	if len(gotKeys) != 2 || gotKeys[0] == "" || gotKeys[0] != gotKeys[1] {
-		t.Fatalf("expected 2 RecordAttempt calls for reqLost with identical Idempotency-Key, got %v", gotKeys)
-	}
+	checkReceipts(t)
 
 	cancel()
 	if err := <-done; err != nil {
@@ -683,34 +694,39 @@ func TestReceiverLostAttemptResponseRebindRecoveryAndRestart(t *testing.T) {
 	assertRebindRecoveryAndRestart(t, h, client, reqLost.ID, reqUnknown.ID, bOld.Version, sessNew)
 }
 
-func installDropOnceAttemptHook(h *testNotifHarness, notifID string) func() []string {
-	var dropOnce sync.Once
-	var lostKeys []string
+func installLostReceiptHook(h *testNotifHarness, notifID string) func(*testing.T) {
+	prefix := "/acp/v1/notifications/" + notifID
+	keys := make(map[string][]string)
 	var keysMu sync.Mutex
 	h.mu.Lock()
 	h.hook = func(w http.ResponseWriter, r *http.Request, next http.Handler) bool {
-		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/acp/v1/notifications/"+notifID+"/attempts/") {
-			keysMu.Lock()
-			lostKeys = append(lostKeys, r.Header.Get("Idempotency-Key"))
-			keysMu.Unlock()
-			dropped := false
-			dropOnce.Do(func() {
-				recW := httptest.NewRecorder()
-				next.ServeHTTP(recW, r)
-				http.Error(w, "lost response after commit", http.StatusInternalServerError)
-				dropped = true
-			})
-			if dropped {
-				return true
-			}
+		if r.Method != http.MethodPost || (r.URL.Path != prefix+"/claim" && !strings.HasPrefix(r.URL.Path, prefix+"/attempts/")) {
+			return false
 		}
-		return false
+		keysMu.Lock()
+		keys[r.URL.Path] = append(keys[r.URL.Path], r.Header.Get("Idempotency-Key"))
+		first := len(keys[r.URL.Path]) == 1
+		keysMu.Unlock()
+		if !first {
+			return false
+		}
+		next.ServeHTTP(httptest.NewRecorder(), r)
+		http.Error(w, "lost response after commit", http.StatusBadGateway)
+		return true
 	}
 	h.mu.Unlock()
-	return func() []string {
+	return func(t *testing.T) {
+		t.Helper()
 		keysMu.Lock()
 		defer keysMu.Unlock()
-		return append([]string(nil), lostKeys...)
+		if len(keys) != 2 {
+			t.Fatalf("expected one claim and one attempt path, got %v", keys)
+		}
+		for path, calls := range keys {
+			if len(calls) != 2 || calls[0] == "" || calls[0] != calls[1] {
+				t.Fatalf("expected one replay with the same idempotency key for %s, got %v", path, calls)
+			}
+		}
 	}
 }
 
