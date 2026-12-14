@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,6 +27,8 @@ const (
 	projectResponseLimit          = 4 * 1024 * 1024
 	projectDescriptionMaxBytes    = 16 * 1024
 	projectNotReadyExitCode       = 3
+	maxRootSymlinkHops            = 40
+	maxRootPathComponents         = 1024
 )
 
 const projectsUsage = `Usage: artelctl projects <register|list|readiness> [flags]
@@ -502,24 +505,64 @@ func resolveExistingPrefixSymlinks(p string) (string, bool) {
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		return filepath.Clean(resolved), true
 	}
-	cur := filepath.Clean(p)
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
+	if !filepath.IsAbs(p) {
+		return "", false
+	}
+	return resolveDanglingSymlinks(p)
+}
+
+func resolveDanglingSymlinks(absPath string) (string, bool) {
+	cur := filepath.VolumeName(absPath) + string(filepath.Separator)
+	remaining := splitPathComponents(strings.TrimPrefix(absPath, cur))
+	seen := make(map[string]struct{})
+	hops := 0
+
+	for len(remaining) > 0 {
+		part := remaining[0]
+		remaining = remaining[1:]
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, part)
+		info, err := os.Lstat(next)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		stateKey := next + "\x00" + strings.Join(remaining, string(filepath.Separator))
+		if _, dup := seen[stateKey]; dup || hops >= maxRootSymlinkHops {
 			return "", false
 		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, filepath.Clean(resolved))
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Clean(filepath.Join(parts...)), true
+		seen[stateKey] = struct{}{}
+		hops++
+		target, err := os.Readlink(next)
+		if err != nil || target == "" {
+			return "", false
 		}
+		var targetParts []string
+		if filepath.IsAbs(target) {
+			cur = filepath.VolumeName(target) + string(filepath.Separator)
+			targetParts = splitPathComponents(strings.TrimPrefix(target, cur))
+		} else {
+			targetParts = splitPathComponents(target)
+		}
+		if len(targetParts)+len(remaining) > maxRootPathComponents {
+			return "", false
+		}
+		remaining = append(targetParts, remaining...)
 	}
+	return filepath.Clean(cur), true
+}
+
+func splitPathComponents(rel string) []string {
+	if rel == "" {
+		return nil
+	}
+	return strings.Split(rel, string(filepath.Separator))
 }
 
 func validProjectReceipt(p domain.Project) bool {

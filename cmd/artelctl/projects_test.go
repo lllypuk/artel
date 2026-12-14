@@ -229,16 +229,61 @@ func TestProjectsCLIListFiltersAndDisappearedRoot(t *testing.T) {
 	if err := os.RemoveAll(repoB); err != nil {
 		t.Fatal(err)
 	}
-	for _, rootQuery := range []string{repoB, repoB + "/", repoBViaLink} {
-		found := env.listProjects(t, "--root", rootQuery)
-		if len(found) != 1 || found[0].ID != projB.ID {
-			t.Fatalf("list --root %s after directory removal: got %+v", rootQuery, found)
-		}
-	}
+	assertDisappearedRootSymlinkLookup(t, env, projB.ID, parentReal, repoB, repoBViaLink)
 
 	goneReport, goneOut := env.checkReadiness(t, projB.ID, 3)
 	if goneReport.Ready || !hasReadinessIssue(goneReport.Checks.Workspace.Issues, "root_not_found") || !hasReadinessIssue(goneReport.Checks.ACP.Issues, "acp_config_not_loaded") {
 		t.Fatalf("expected ready=false with root_not_found and acp_config_not_loaded, got %s", goneOut)
+	}
+}
+
+func assertDisappearedRootSymlinkLookup(t *testing.T, env *projectCLITestEnv, projectID, parentReal, repoB, repoBViaLink string) {
+	t.Helper()
+	linkBase := filepath.Dir(parentReal)
+	directAbsLink := filepath.Join(linkBase, "current-abs")
+	if err := os.Symlink(repoB, directAbsLink); err != nil {
+		t.Fatal(err)
+	}
+	relDir := filepath.Join(linkBase, "nested")
+	if err := os.MkdirAll(relDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	directRelLink := filepath.Join(relDir, "current-rel")
+	if err := os.Symlink(filepath.Join("..", "real-parent", "repo-b"), directRelLink); err != nil {
+		t.Fatal(err)
+	}
+	chainedLink := filepath.Join(relDir, "current-chain")
+	if err := os.Symlink("current-rel", chainedLink); err != nil {
+		t.Fatal(err)
+	}
+	directViaParent := filepath.Join(linkBase, "current-via-parent")
+	if err := os.Symlink(repoBViaLink, directViaParent); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rootQuery := range []string{repoB, repoB + "/", repoBViaLink, directAbsLink, directAbsLink + "/", directRelLink, chainedLink, directViaParent} {
+		found := env.listProjects(t, "--root", rootQuery)
+		if len(found) != 1 || found[0].ID != projectID {
+			t.Fatalf("list --root %s after directory removal: got %+v", rootQuery, found)
+		}
+	}
+
+	loopA := filepath.Join(linkBase, "loop-a")
+	loopB := filepath.Join(linkBase, "loop-b")
+	if err := os.Symlink("loop-b", loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("loop-a", loopB); err != nil {
+		t.Fatal(err)
+	}
+	growLoop := filepath.Join(linkBase, "grow-loop")
+	if err := os.Symlink("grow-loop/sub", growLoop); err != nil {
+		t.Fatal(err)
+	}
+	for _, cycleQuery := range []string{loopA, growLoop} {
+		if found := env.listProjects(t, "--root", cycleQuery); len(found) != 0 {
+			t.Fatalf("list --root %s on symlink cycle: expected empty, got %+v", cycleQuery, found)
+		}
 	}
 }
 
