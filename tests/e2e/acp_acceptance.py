@@ -232,21 +232,28 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
     def bootstrap(self):
         fake_revmux = self.write_fake_revmux()
         with self.daemon(configured=False):
-            status, proj1 = self.owner_http("POST", "/v1/projects", {"name": "ACP fixture", "root_path": str(self.repo)})
-            assert status == 201 and proj1["review_mode"] == "coordinator", (status, proj1)
-            self.project = proj1["id"]
+            reg1 = self.projects_cli("register", "--name", "ACP fixture", "--root", str(self.repo))
+            assert reg1["review_mode"] == "coordinator" and reg1["root_path"] == str(self.repo) and reg1["version"] == 1, reg1
 
-            status, proj2 = self.owner_http("POST", "/v1/projects", {"name": "ACP revmux fixture", "root_path": str(self.review_repo)})
-            assert status == 201 and proj2["review_mode"] == "coordinator", (status, proj2)
-            self.review_project = proj2["id"]
-            status, updated = self.owner_http("PATCH", f"/v1/projects/{self.review_project}", {"review_mode": "revmux", "expected_version": 1})
-            assert status == 200 and updated["version"] == 2 and updated["review_mode"] == "revmux", (status, updated)
+            reg2 = self.projects_cli("register", "--name", "ACP revmux fixture", "--root", str(self.review_repo),
+                                     "--review-mode", "revmux")
+            assert reg2["review_mode"] == "revmux" and reg2["root_path"] == str(self.review_repo) and reg2["version"] == 1, reg2
 
-            snap = json.loads(subprocess.check_output(
-                [BIN / "artelctl", "snapshot", "--json", "--endpoint", self.endpoint, "--token-file", self.token],
-                env=self.env, text=True, timeout=15))
-            modes = {p["id"]: p["review_mode"] for p in snap["projects"]}
+            found1, = self.projects_cli("list", "--root", str(self.repo))["items"]
+            found2, = self.projects_cli("list", "--root", str(self.review_repo))["items"]
+            assert found1["id"] == reg1["id"] and found1["review_mode"] == "coordinator", found1
+            assert found2["id"] == reg2["id"] and found2["review_mode"] == "revmux", found2
+            self.project = found1["id"]
+            self.review_project = found2["id"]
+
+            listed = self.projects_cli("list")["items"]
+            modes = {p["id"]: p["review_mode"] for p in listed}
             assert modes == {self.project: "coordinator", self.review_project: "revmux"}, modes
+
+            self.assert_readiness_before_config(self.project, "ACP fixture", self.repo, self.base_head, "coordinator")
+            self.assert_readiness_before_config(self.review_project, "ACP revmux fixture", self.review_repo,
+                                                self.review_base_head, "revmux")
+            self.assert_no_execution_before_first_request()
 
         command = [sys.executable, "-B", str(AGENT), "acceptance", str(self.invocation_log)]
         profiles = {role: {"command": command, "home": str(self.root / role), "model": model}
@@ -268,6 +275,122 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             "projects": {self.project: profiles, self.review_project: review_profiles},
         }))
         self.config.chmod(0o600)
+
+    def projects_cli_raw(self, cred_flag, cred_path, command, *args):
+        return subprocess.run(
+            [BIN / "artelctl", "projects", command, "--endpoint", self.endpoint, cred_flag, str(cred_path), *args],
+            env=self.env, text=True, capture_output=True, timeout=30, check=False,
+        )
+
+    def projects_cli(self, command, *args, expected_code=0):
+        res = self.projects_cli_raw("--token-file", self.token, command, *args)
+        assert res.returncode == expected_code, (command, args, res.returncode, res.stdout, res.stderr)
+        assert res.stderr == "", (command, args, res.stderr)
+        return json.loads(res.stdout)
+
+    def assert_no_execution_before_first_request(self):
+        assert not self.invocation_log.exists(), "readiness must not launch ACP adapters"
+        assert not self.revmux_log.exists(), "readiness must not launch revmux"
+        assert not (self.root / "db.worktrees").exists(), "readiness must not create git worktrees"
+
+    def _assert_readiness_common(self, report, project_id, name, root, head, review_mode):
+        assert report["project"] == {
+            "id": project_id,
+            "name": name,
+            "root_path": str(root),
+            "review_mode": review_mode,
+            "archived": False,
+            "version": 1,
+        }, report["project"]
+        assert report["configured"]["review_mode"] == review_mode, report["configured"]
+        assert report["configured"]["review_required_for_new_requests"] is (review_mode == "revmux"), report["configured"]
+        assert report["checks"]["project"]["status"] == "pass", report["checks"]["project"]
+        ws = report["checks"]["workspace"]
+        assert ws["status"] == "pass" and ws["git_repository"] is True, ws
+        assert ws["head_commit_present"] is True and ws["head_revision"] == head and ws["worktree_constraints_ok"] is True, ws
+        unverified_codes = {item["code"] for item in report["unverified"]}
+        expected_unverified = {
+            "adapter_execution_not_run",
+            "adapter_auth_and_model_not_checked",
+            "live_session_not_checked",
+            "worktree_creation_not_executed",
+        }
+        if review_mode == "revmux":
+            expected_unverified.add("revmux_execution_not_run")
+        assert expected_unverified.issubset(unverified_codes), (expected_unverified, unverified_codes)
+        boundary = report["delivery_boundary"]
+        assert boundary["scope"] == "local_verified_git_revision", boundary
+        assert boundary["worktree_branch_prefix"] == "artel/request/", boundary
+        assert "local_git_worktree_commits" in boundary["allowed"], boundary
+        assert "git_push" in boundary["disallowed"], boundary
+
+    def assert_readiness_before_config(self, project_id, name, root, head, review_mode):
+        report = self.projects_cli("readiness", "--project", project_id, expected_code=3)
+        assert report["ready"] is False, report
+        self._assert_readiness_common(report, project_id, name, root, head, review_mode)
+        cfg = report["configured"]
+        assert cfg["acp_config_loaded"] is False and cfg["acp_project_configured"] is False, cfg
+        assert cfg["coordinator_profile_configured"] is False and cfg["developer_profile_configured"] is False, cfg
+        assert cfg["revmux_configured"] is False, cfg
+        acp_check = report["checks"]["acp"]
+        assert acp_check["status"] == "fail" and acp_check["required"] is True, acp_check
+        assert "acp_config_not_loaded" in {i["code"] for i in acp_check["issues"]}, acp_check
+        rev_check = report["checks"]["review"]
+        assert rev_check["mode"] == review_mode, rev_check
+        if review_mode == "coordinator":
+            assert rev_check["status"] == "not_required" and rev_check["required"] is False, rev_check
+        else:
+            assert rev_check["status"] == "fail" and rev_check["required"] is True, rev_check
+            assert "acp_config_not_loaded" in {i["code"] for i in rev_check["issues"]}, rev_check
+
+    def assert_readiness_after_config(self, project_id, name, root, head, review_mode):
+        res = self.projects_cli_raw("--token-file", self.token, "readiness", "--project", project_id)
+        assert res.returncode == 0, (project_id, res.returncode, res.stdout, res.stderr)
+        assert res.stderr == "", (project_id, res.stderr)
+        token_secret = self.token.read_text().strip()
+        for sensitive in (
+            token_secret,
+            str(self.config),
+            str(self.root / "coordinator"),
+            str(self.root / "developer"),
+            str(self.root / "revmux-config"),
+            str(self.root / "revmux-home"),
+            "fake-revmux",
+            "gpt-6.2-astra",
+            "gemini-pro-orchestrator-neon",
+            "hybrid",
+            "hybrid-final",
+        ):
+            assert sensitive not in res.stdout, f"leaked {sensitive} in readiness output"
+        report = json.loads(res.stdout)
+        assert report["ready"] is True, report
+        self._assert_readiness_common(report, project_id, name, root, head, review_mode)
+        cfg = report["configured"]
+        assert cfg["acp_config_loaded"] is True and cfg["acp_project_configured"] is True, cfg
+        assert cfg["coordinator_profile_configured"] is True and cfg["developer_profile_configured"] is True, cfg
+        acp_check = report["checks"]["acp"]
+        assert acp_check["status"] == "pass" and acp_check["artelctl"]["status"] == "pass", acp_check
+        assert acp_check["coordinator"]["status"] == "pass" and acp_check["coordinator"]["executable_ok"] is True and acp_check["coordinator"]["home_ok"] is True, acp_check
+        assert acp_check["developer"]["status"] == "pass" and acp_check["developer"]["executable_ok"] is True and acp_check["developer"]["home_ok"] is True, acp_check
+        rev_check = report["checks"]["review"]
+        assert rev_check["mode"] == review_mode, rev_check
+        if review_mode == "coordinator":
+            assert cfg["revmux_configured"] is False, cfg
+            assert rev_check["status"] == "not_required" and rev_check["required"] is False, rev_check
+        else:
+            assert cfg["revmux_configured"] is True and cfg["revmux_max_rounds"] == 3 and cfg["revmux_timeout_seconds"] == 30, cfg
+            assert rev_check["status"] == "pass" and rev_check["required"] is True, rev_check
+            assert rev_check["binary_ok"] is True and rev_check["config_dir_ok"] is True and rev_check["home_ok"] is True, rev_check
+            assert rev_check["path_dirs_ok"] is True and rev_check["reviews_root_ok"] is True, rev_check
+
+    def verify_post_restart_projects_readiness(self):
+        found1, = self.projects_cli("list", "--root", str(self.repo))["items"]
+        found2, = self.projects_cli("list", "--root", str(self.review_repo))["items"]
+        assert found1["id"] == self.project and found2["id"] == self.review_project, (found1, found2)
+        self.assert_readiness_after_config(self.project, "ACP fixture", self.repo, self.base_head, "coordinator")
+        self.assert_readiness_after_config(self.review_project, "ACP revmux fixture", self.review_repo,
+                                           self.review_base_head, "revmux")
+        self.assert_no_execution_before_first_request()
 
     def cli(self, command, *args):
         # A fresh process exits after every call, including request creation.
@@ -606,6 +729,10 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert self.cli_raw("--agent-file", dev_cred, "review", "--review", cr["id"]).returncode == 1
         assert self.cli_raw("--token-file", self.token, "request-review", "--request", clean_req,
                             "--revision", clean_res["revision"], "--verification", "owner blocked").returncode == 1
+        assert self.projects_cli_raw("--token-file", dev_cred, "list").returncode == 1
+        assert self.projects_cli_raw("--token-file", dev_cred, "readiness", "--project", self.review_project).returncode == 1
+        assert self.projects_cli_raw("--agent-file", dev_cred, "list").returncode == 2
+        assert self.projects_cli_raw("--agent-file", dev_cred, "readiness", "--project", self.review_project).returncode == 2
 
         # 2) Major finding -> owner/coordinator inspect findings -> return done->dev -> fix -> hybrid-final close.
         rework_req = self.cli("create", "--project", self.review_project,
@@ -658,6 +785,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
     def run(self):
         self.bootstrap()
         with self.daemon() as process:
+            self.verify_post_restart_projects_readiness()
             self.verify(self.submit("Write a local label"), "orchard")
             request = self.submit("Recover the submitted label")
             ws = self.wait(request, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", request)["workspace"]))
@@ -683,4 +811,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="artel-acp-e2e-") as directory:
         os.umask(0o077)
         Acceptance(Path(directory).resolve()).run()
-    print("ACP CLI acceptance passed (review return, interrupted handoff, addressed owner decision, isolated request worktrees, restart, workspace loss, and mandatory revmux review)")
+    print("ACP CLI acceptance passed (projects register/list/readiness before and after restart, review return, interrupted handoff, addressed owner decision, isolated request worktrees, restart, workspace loss, and mandatory revmux review)")
