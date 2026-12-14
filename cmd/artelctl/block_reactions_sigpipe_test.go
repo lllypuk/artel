@@ -209,7 +209,7 @@ func setupSigpipePreAckedReaction(t *testing.T, endpoint, ownerTokenPath, reqID,
 	if err := json.Unmarshal([]byte(bindOut), &binding); err != nil {
 		t.Fatal(err)
 	}
-	bindingToken, err := local.ReadToken(bindingTokenPath)
+	bindingToken, err := local.ReadBlockReactionToken(bindingTokenPath)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -759,6 +759,7 @@ for raw in sys.stdin:
             b1 = json.loads(b1_stdout)
             b1_token = b1_token_file.read_text(encoding="utf-8").strip()
             assert (b1_token_file.stat().st_mode & 0o777) == 0o600
+            assert b1_token.startswith("artel_br1_") and len(b1_token) == 74, b1_token
             assert b1_token not in b1_stdout and b1_token not in b1_stderr
             assert "verifier" not in b1_stdout and "token" not in b1_stdout.lower()
 
@@ -889,7 +890,7 @@ for raw in sys.stdin:
                 expect_rc=1,
                 parse_json=False,
             )
-            assert "rejected or revoked" in agent_err, agent_err
+            assert "invalid format" in agent_err, agent_err
 
             # 5. Daemon SIGKILL during analyzing -> unknown (daemon_restart) -> no blind retry -> explicit owner resolve!
             b3_token_file = self.root / "private/binding-recovery.token"

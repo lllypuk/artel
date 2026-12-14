@@ -85,8 +85,41 @@ func privateDir(path string) error {
 	return privateInfo(info, true)
 }
 
-// ReadToken refuses symlinks and unsafe files before reading any credential.
-func ReadToken(path string) (string, error) {
+// BlockReactionTokenPrefix domain-separates per-binding block-reaction credentials
+// from bare 64-hex owner, ACP request grant, observer, and delivery tokens.
+// #nosec G101 -- Public non-secret format prefix, not a credential value.
+const BlockReactionTokenPrefix = "artel_br1_"
+
+const blockReactionTokenLen = len(BlockReactionTokenPrefix) + 64
+
+// ValidBlockReactionToken reports whether token matches the strict prefixed
+// block-reaction credential format: artel_br1_<64 lowercase hex>.
+func ValidBlockReactionToken(token string) bool {
+	if len(token) != blockReactionTokenLen || !strings.HasPrefix(token, BlockReactionTokenPrefix) {
+		return false
+	}
+	return isLowerHex64(token[len(BlockReactionTokenPrefix):])
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func validBareHexToken(token string) bool {
+	decoded, err := hex.DecodeString(token)
+	return err == nil && len(decoded) == 32
+}
+
+func readPrivateToken(path string, tokenLen int, valid func(string) bool) (string, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return "", errors.New("credential path must be absolute")
 	}
@@ -115,20 +148,30 @@ func ReadToken(path string) (string, error) {
 	if err = privateInfo(info, false); err != nil {
 		return "", err
 	}
-	if info.Size() != 65 {
+	if info.Size() != int64(tokenLen+1) {
 		return "", errors.New("invalid credential format")
 	}
-	buf := make([]byte, 65)
+	buf := make([]byte, tokenLen+1)
 	n, err := io.ReadFull(f, buf)
 	if err != nil || n != len(buf) {
 		return "", errors.New("credential read failed")
 	}
-	token := string(buf[:64])
-	decoded, err := hex.DecodeString(token)
-	if err != nil || len(decoded) != 32 || buf[64] != '\n' {
+	token := string(buf[:tokenLen])
+	if buf[tokenLen] != '\n' || !valid(token) {
 		return "", errors.New("invalid credential format")
 	}
 	return token, nil
+}
+
+// ReadToken refuses symlinks and unsafe files before reading any bare 64-hex credential.
+func ReadToken(path string) (string, error) {
+	return readPrivateToken(path, 64, validBareHexToken)
+}
+
+// ReadBlockReactionToken refuses symlinks, unsafe files, and bare 64-hex credentials;
+// it accepts only strict prefixed block-reaction tokens (artel_br1_<64 lowercase hex>).
+func ReadBlockReactionToken(path string) (string, error) {
+	return readPrivateToken(path, blockReactionTokenLen, ValidBlockReactionToken)
 }
 
 // ErrTokenExists indicates an exclusive credential publication lost to an
@@ -136,11 +179,7 @@ func ReadToken(path string) (string, error) {
 // an unconfirmed fresh creation.
 var ErrTokenExists = errors.New("credential already exists")
 
-// CreateTokenExclusive atomically generates and publishes a new private 0600
-// credential file without replacing or returning an existing file. Under
-// concurrent calls targeting the same path, at most one caller succeeds and
-// all losers receive ErrTokenExists.
-func CreateTokenExclusive(path string) (string, error) {
+func createTokenExclusive(path, prefix string) (string, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return "", errors.New("credential path must be absolute")
 	}
@@ -154,7 +193,7 @@ func CreateTokenExclusive(path string) (string, error) {
 	if _, err := rand.Read(bytes); err != nil {
 		return "", errors.New("credential generation failed")
 	}
-	token := hex.EncodeToString(bytes)
+	token := prefix + hex.EncodeToString(bytes)
 	f, err := os.CreateTemp(filepath.Dir(path), ".token-*")
 	if err != nil {
 		return "", errors.New("credential creation failed")
@@ -184,6 +223,22 @@ func CreateTokenExclusive(path string) (string, error) {
 		return "", errors.New("credential directory sync failed")
 	}
 	return token, nil
+}
+
+// CreateTokenExclusive atomically generates and publishes a new private 0600
+// bare 64-hex credential file without replacing or returning an existing file.
+// Under concurrent calls targeting the same path, at most one caller succeeds
+// and all losers receive ErrTokenExists.
+func CreateTokenExclusive(path string) (string, error) {
+	return createTokenExclusive(path, "")
+}
+
+// CreateBlockReactionTokenExclusive atomically generates and publishes a new
+// private 0600 prefixed block-reaction credential file (artel_br1_<64 lowercase hex>)
+// without replacing or returning an existing file. Under concurrent calls targeting
+// the same path, at most one caller succeeds and all losers receive ErrTokenExists.
+func CreateBlockReactionTokenExclusive(path string) (string, error) {
+	return createTokenExclusive(path, BlockReactionTokenPrefix)
 }
 
 // InitToken atomically publishes a complete credential and never replaces one.

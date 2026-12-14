@@ -224,7 +224,7 @@ func (e *testBlockEnv) createReviewBlockedRequest(goal string) (reqID, reviewID 
 
 func (e *testBlockEnv) bind(reqID, recipient string) (domain.BlockReactionBinding, *ScopedClient, string) {
 	e.t.Helper()
-	token := strings.ReplaceAll(uuid.NewV4().String()+uuid.NewV4().String(), "-", "")
+	token := local.BlockReactionTokenPrefix + strings.ReplaceAll(uuid.NewV4().String()+uuid.NewV4().String(), "-", "")
 	b, err := e.ownerClient.CreateBinding(e.t.Context(), reqID, uuid.NewV4().String(), store.CreateBlockReactionBindingInput{
 		RecipientID:   recipient,
 		TokenVerifier: local.TokenVerifier(token),
@@ -603,4 +603,24 @@ func TestScopedCursorPersistenceAndBindingMismatch(t *testing.T) {
 	if !errors.Is(err, ErrCursorMismatch) {
 		t.Fatalf("expected ErrCursorMismatch for foreign binding cursor, got %v", err)
 	}
+}
+
+func TestScopedClientRejectsNonPrefixedTokens(t *testing.T) {
+	bindingID := uuid.NewV4().String()
+	for _, bad := range []string{
+		"",
+		"   ",
+		strings.Repeat("a", 64),
+		local.BlockReactionTokenPrefix + strings.Repeat("A", 64),
+		"artel_br2_" + strings.Repeat("a", 64),
+	} {
+		if _, err := NewScopedClient("http://127.0.0.1:7331", bindingID, bad); err == nil {
+			t.Fatalf("NewScopedClient unexpectedly accepted invalid token %q", bad)
+		}
+	}
+	sc, err := NewScopedClient("http://127.0.0.1:7331", bindingID, local.BlockReactionTokenPrefix+strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatalf("NewScopedClient rejected valid prefixed token: %v", err)
+	}
+	sc.Close()
 }

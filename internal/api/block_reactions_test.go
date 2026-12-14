@@ -90,8 +90,8 @@ func TestBlockReactionsHTTPAuthIsolationAndValidation(t *testing.T) {
 	}
 
 	reqID, coord, dev, card, _, _ := seedBlockedReviewRequest(t, &f, "Auth isolation test")
-	handlerToken := strings.Repeat("c", 64)
-	otherHandlerToken := strings.Repeat("d", 64)
+	handlerToken := local.BlockReactionTokenPrefix + strings.Repeat("c", 64)
+	otherHandlerToken := local.BlockReactionTokenPrefix + strings.Repeat("d", 64)
 
 	// Reject registering owner's own credential verifier, invalid recipient/verifier, and unknown fields.
 	f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
@@ -252,7 +252,7 @@ func assertLiveStreamClosesOnRevokeAndResolveContract(t *testing.T, f *workAPI, 
 		t.Fatalf("completed recommendation lost after revoke: %+v", ownerAfterRevoke)
 	}
 
-	tok2 := strings.Repeat("9", 64)
+	tok2 := local.BlockReactionTokenPrefix + strings.Repeat("9", 64)
 	cred2 := app.RequestCredential{Token: tok2}
 	b2 := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+req2ID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
 		"recipient_id": "triage-req2", "token_verifier": local.TokenVerifier(tok2),
@@ -272,7 +272,7 @@ func assertLiveStreamClosesOnRevokeAndResolveContract(t *testing.T, f *workAPI, 
 	// Verify revoked->rebound explicit handoff returns replacement_reaction_id matching OpenAPI contract.
 	r2Start2 := workDecode[domain.BlockReactionStartResult](t, f.call(cred2, "POST", "/acp/v1/block-reaction-bindings/"+b2.ID+"/reactions/"+r2.ID+"/start", uuid.NewV4().String(), map[string]any{"expected_version": r2Requeued.Version}, 200))
 	callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/block-reaction-bindings/"+b2.ID+"?expected_version=1", "", uuid.NewV4().String(), 200)
-	tok2New := strings.Repeat("5", 64)
+	tok2New := local.BlockReactionTokenPrefix + strings.Repeat("5", 64)
 	cred2New := app.RequestCredential{Token: tok2New}
 	b2New := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+req2ID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
 		"recipient_id": "triage-req2", "token_verifier": local.TokenVerifier(tok2New),
@@ -362,7 +362,7 @@ func TestBlockReactionsHTTPStreamEventsRecoveryAndOpenAPIContract(t *testing.T) 
 		"client": "agterm", "session_id": uuid.NewV4().String(),
 	}, 200)
 
-	handlerToken := strings.Repeat("f", 64)
+	handlerToken := local.BlockReactionTokenPrefix + strings.Repeat("f", 64)
 	handlerCred := app.RequestCredential{Token: handlerToken}
 	binding := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+req1ID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
 		"recipient_id": "external-triage", "token_verifier": local.TokenVerifier(handlerToken),
@@ -434,7 +434,7 @@ func TestBlockReactionsOpenAPIOneOfAndUTF8ByteLimits(t *testing.T) {
 	}, 200)
 
 	reqID, _, _, _, _, _ := seedBlockedReviewRequest(t, &f, "OneOf and UTF-8 bytes")
-	tok := strings.Repeat("8", 64)
+	tok := local.BlockReactionTokenPrefix + strings.Repeat("8", 64)
 	cred := app.RequestCredential{Token: tok}
 	binding := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
 		"recipient_id": "schema-agent", "token_verifier": local.TokenVerifier(tok),
@@ -519,4 +519,108 @@ func TestBlockReactionsOpenAPIOneOfAndUTF8ByteLimits(t *testing.T) {
 			"options":            []map[string]string{{"label": exactOptLabel, "summary": exactOptSum}},
 		},
 	}, 200)
+}
+
+func assertScopedRoutesRejectCreds(t *testing.T, handler http.Handler, bindingID, reactionID string, creds []app.RequestCredential) {
+	t.Helper()
+	routes := []struct{ method, path string }{
+		{"GET", "/acp/v1/block-reaction-bindings/" + bindingID + "/events"},
+		{"GET", "/acp/v1/block-reaction-bindings/" + bindingID + "/stream"},
+		{"GET", "/acp/v1/block-reaction-bindings/" + bindingID + "/reactions"},
+		{"GET", "/acp/v1/block-reaction-bindings/" + bindingID + "/reactions/" + reactionID},
+		{"GET", "/acp/v1/block-reaction-bindings/" + bindingID + "/reactions/" + reactionID + "/context"},
+		{"POST", "/acp/v1/block-reaction-bindings/" + bindingID + "/reactions/" + reactionID + "/ack"},
+		{"POST", "/acp/v1/block-reaction-bindings/" + bindingID + "/reactions/" + reactionID + "/start"},
+		{"POST", "/acp/v1/block-reaction-bindings/" + bindingID + "/reactions/" + reactionID + "/attempts/" + uuid.NewV4().String()},
+	}
+	for _, rt := range routes {
+		for _, cred := range creds {
+			callOwnerRaw(t, handler, cred, rt.method, rt.path, "", uuid.NewV4().String(), 401)
+		}
+	}
+}
+
+func ownerReactionIDForBinding(t *testing.T, f *workAPI, reqID, bindingID string) string {
+	t.Helper()
+	page := workDecode[store.BlockReactionPage](t, f.call(f.owner, "GET", "/acp/v1/block-reactions?request_id="+reqID, "", nil, 200))
+	for _, rx := range page.Reactions {
+		if rx.BindingID == bindingID {
+			return rx.ID
+		}
+	}
+	t.Fatalf("no reaction found for binding %s in %+v", bindingID, page.Reactions)
+	return ""
+}
+
+func TestBlockReactionsRejectsRegisteredACPGrantAndBareTokens(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: strings.Repeat("a", 64)}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	f.project, _, _ = gitEventProject(t, f.store)
+	f.call(f.owner, "PATCH", "/v1/projects/"+f.project, uuid.NewV4().String(), map[string]any{
+		"review_mode": "revmux", "expected_version": 1,
+	}, 200)
+
+	reqID, coord, dev, card, _, _ := seedBlockedReviewRequest(t, &f, "ACP grant separation regression")
+	bareToken := strings.Repeat("4", 64)
+	validToken := local.BlockReactionTokenPrefix + strings.Repeat("3", 64)
+
+	bind := func(recipient, rawSecret string) domain.BlockReactionBinding {
+		return workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+			"recipient_id":   recipient,
+			"token_verifier": local.TokenVerifier(rawSecret),
+		}, 200))
+	}
+	bCoord := bind("acp-coord-hash", coord.Token)
+	bDev := bind("acp-dev-hash", dev.Token)
+	bBare := bind("bare-hex-hash", bareToken)
+	bValid := bind("valid-prefixed", validToken)
+
+	// Even when the owner registers SHA256(realACPGrant.Token) or SHA256(bare64Hex) as token_verifier,
+	// presenting the bare ACP grant or bare 64-hex token MUST fail with 401 on ALL 8 scoped routes (including /stream).
+	assertScopedRoutesRejectCreds(t, f.handler, bCoord.ID, ownerReactionIDForBinding(t, &f, reqID, bCoord.ID), []app.RequestCredential{
+		{Token: coord.Token},
+		coord,
+		{Token: local.BlockReactionTokenPrefix + coord.Token},
+	})
+	assertScopedRoutesRejectCreds(t, f.handler, bDev.ID, ownerReactionIDForBinding(t, &f, reqID, bDev.ID), []app.RequestCredential{
+		{Token: dev.Token},
+		dev,
+		{Token: local.BlockReactionTokenPrefix + dev.Token},
+	})
+	assertScopedRoutesRejectCreds(t, f.handler, bBare.ID, ownerReactionIDForBinding(t, &f, reqID, bBare.ID), []app.RequestCredential{
+		{Token: bareToken},
+		{Token: local.BlockReactionTokenPrefix + bareToken},
+	})
+
+	// Reverse isolation: valid prefixed block-reaction token MUST fail with 401 on ACP, owner, observer, and delivery routes.
+	validCred := app.RequestCredential{Token: validToken}
+	deliveryStatusPath := "/v1/observers/" + uuid.NewV4().String() + "/delivery/" + uuid.NewV4().String()
+	for _, cred := range []app.RequestCredential{
+		validCred,
+		{Token: validToken, Participant: domain.Coordinator},
+		{Token: validToken, Participant: card.ID},
+		{Token: local.BlockReactionTokenPrefix + coord.Token, Participant: domain.Coordinator},
+	} {
+		callOwnerRaw(t, f.handler, cred, "GET", "/acp/v1/requests/"+reqID, "", "", 401)
+		callOwnerRaw(t, f.handler, cred, "GET", "/acp/v1/requests/"+reqID+"/cards", "", "", 401)
+		callOwnerRaw(t, f.handler, cred, "GET", "/v1/snapshot", "", "", 401)
+		callOwnerRaw(t, f.handler, cred, "GET", "/v1/observers", "", "", 401)
+		callOwnerRaw(t, f.handler, cred, "GET", deliveryStatusPath, "", "", 401)
+	}
+
+	// Normal ACP grants remain intact and valid prefixed binding works until revoked.
+	f.call(coord, "GET", "/acp/v1/requests/"+reqID, "", nil, 200)
+	f.call(dev, "GET", "/acp/v1/requests/"+reqID, "", nil, 200)
+	validRxID := ownerReactionIDForBinding(t, &f, reqID, bValid.ID)
+	f.call(validCred, "GET", "/acp/v1/block-reaction-bindings/"+bValid.ID+"/events?after=0&limit=10", "", nil, 200)
+	rx := workDecode[domain.BlockReaction](t, f.call(validCred, "POST", "/acp/v1/block-reaction-bindings/"+bValid.ID+"/reactions/"+validRxID+"/ack", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "handler_id": "prefixed-worker",
+	}, 200))
+	if rx.State != domain.BlockReactionStateReceived {
+		t.Fatalf("expected received state, got %+v", rx)
+	}
+	f.call(validCred, "GET", "/acp/v1/block-reaction-bindings/"+bValid.ID+"/reactions/"+validRxID+"/context", "", nil, 200)
+	callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/block-reaction-bindings/"+bValid.ID+"?expected_version=1", "", uuid.NewV4().String(), 200)
+	assertScopedRoutesRejectCreds(t, f.handler, bValid.ID, validRxID, []app.RequestCredential{validCred})
 }

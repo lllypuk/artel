@@ -18,6 +18,7 @@ import (
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -692,7 +693,7 @@ func TestScopedClientListAllReactionsShrinksPageOnOversizedResponse(t *testing.T
 	}))
 	defer srv.Close()
 
-	sc, err := NewScopedClient(srv.URL, bindingID, strings.Repeat("e", 64))
+	sc, err := NewScopedClient(srv.URL, bindingID, local.BlockReactionTokenPrefix+strings.Repeat("e", 64))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -767,7 +768,7 @@ func TestScopedWatchDeduplicatesInjectedDuplicateFrameOnReconnect(t *testing.T) 
 	}))
 	defer srv.Close()
 
-	sc, err := NewScopedClient(srv.URL, bindingID, strings.Repeat("f", 64))
+	sc, err := NewScopedClient(srv.URL, bindingID, local.BlockReactionTokenPrefix+strings.Repeat("f", 64))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -76,7 +76,7 @@ func extractScopedBlockReactionVerifier(r *http.Request) (string, error) {
 		return "", denied
 	}
 	raw := auth[0][len(prefix):]
-	if subtle.ConstantTimeCompare([]byte(raw), []byte(ownerSecret)) == 1 {
+	if !local.ValidBlockReactionToken(raw) || subtle.ConstantTimeCompare([]byte(raw), []byte(ownerSecret)) == 1 {
 		return "", denied
 	}
 	return local.TokenVerifier(raw), nil

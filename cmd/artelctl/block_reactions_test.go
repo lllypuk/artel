@@ -68,8 +68,8 @@ func assertBlockReactionCLIReadsAndRevoke(t *testing.T, h *restartableEventHarne
 	// Agent subcommand rejects owner token with exit 1.
 	_, agentErr := callBlockReactionsCLI(t, 1, "agent",
 		"--endpoint", h.srv.URL, "--binding", binding.ID, "--binding-token-file", h.tokenPath)
-	if !strings.Contains(agentErr, "rejected or revoked") {
-		t.Fatalf("expected owner credential rejection on agent, got %q", agentErr)
+	if !strings.Contains(agentErr, "invalid format") {
+		t.Fatalf("expected owner credential format rejection on agent, got %q", agentErr)
 	}
 
 	// Revoke binding succeeds cleanly.
@@ -162,9 +162,12 @@ func TestBlockReactionsCLIBindCredentialSafetyAndOwnerFlow(t *testing.T) {
 		"--endpoint", h.srv.URL, "--token-file", h.tokenPath,
 		"--request", req.ID, "--recipient", "triage-a",
 		"--binding-token-file", bindingTokenPath, "--request-id", bindKey)
-	bindingToken, err := local.ReadToken(bindingTokenPath)
-	if err != nil {
-		t.Fatalf("expected valid 0600 binding token file: %v", err)
+	bindingToken, err := local.ReadBlockReactionToken(bindingTokenPath)
+	if err != nil || !local.ValidBlockReactionToken(bindingToken) {
+		t.Fatalf("expected valid 0600 prefixed binding token file: %v", err)
+	}
+	if _, err := local.ReadToken(bindingTokenPath); err == nil {
+		t.Fatal("bare ReadToken unexpectedly accepted prefixed binding token file")
 	}
 	if strings.Contains(bindOut, bindingToken) || strings.Contains(bindErr, bindingToken) ||
 		strings.Contains(bindOut, local.TokenVerifier(bindingToken)) {
@@ -198,6 +201,23 @@ func TestBlockReactionsCLIBindCredentialSafetyAndOwnerFlow(t *testing.T) {
 	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
 		t.Fatalf("expected orphan binding token file to be cleaned up on 4xx rejection, stat err=%v", err)
 	}
+
+	// 6. Bare 64-hex token files (e.g. observer/owner/ACP secrets) are rejected on both bind --request-id retry and agent.
+	bareTokenPath := filepath.Join(privDir, "bare.token")
+	bareSecret, err := local.CreateTokenExclusive(bareTokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callBlockReactionsCLI(t, 1, "bind",
+		"--endpoint", h.srv.URL, "--token-file", h.tokenPath,
+		"--request", req.ID, "--recipient", "triage-bare",
+		"--binding-token-file", bareTokenPath, "--request-id", uuid.NewV4().String())
+	if stillBare, err := local.ReadToken(bareTokenPath); err != nil || stillBare != bareSecret {
+		t.Fatalf("expected bare token file left untouched after rejected retry: %v", err)
+	}
+	callBlockReactionsCLI(t, 1, "agent",
+		"--endpoint", h.srv.URL, "--binding", binding.ID,
+		"--binding-token-file", bareTokenPath)
 
 	assertBlockReactionCLIReadsAndRevoke(t, h, req.ID, binding)
 }
@@ -251,7 +271,7 @@ func runConcurrentBindRace(t *testing.T, h *restartableEventHarness, reqID, toke
 		t.Fatalf("withDistinctKeys=%t: expected exactly 1 winning bind, got %d (results=%+v)", withDistinctKeys, successes, results)
 	}
 	// Winner's token file MUST still exist with mode 0600 and authenticate scoped API calls.
-	tok, err := local.ReadToken(tokenPath)
+	tok, err := local.ReadBlockReactionToken(tokenPath)
 	if err != nil {
 		t.Fatalf("withDistinctKeys=%t: winning binding token file damaged or deleted: %v", withDistinctKeys, err)
 	}

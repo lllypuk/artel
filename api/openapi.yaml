@@ -713,15 +713,19 @@ paths:
       operationId: createBlockReactionBinding
       description: >-
         Owner-only explicit opt-in binding between one open autonomous work request and one
-        external block-reaction recipient identified by recipient_id and a SHA-256 token_verifier.
+        external block-reaction recipient identified by recipient_id and a SHA-256 token_verifier
+        computed over the full domain-separated scoped credential (`artel_br1_<64 lowercase hex>`).
         Independent of passive agterm notification bindings. Rejects closed requests, archived
         projects, duplicate active (request_id, recipient_id) bindings, reused verifiers across
         block-reaction, observer, and delivery bindings (active or revoked), and the
-        owner credential verifier. Atomically materializes currently active unresolved work_blocked
-        blocks (without materializing cleared blocks or duplicating any block source that already
-        has a live, analyzing, unknown, recommended, or dismissed reaction for the same
-        (request_id, recipient_id, source_id) across prior bindings) and never exposes
-        token_verifier in responses.
+        owner credential verifier. Scoped block-reaction endpoints strictly enforce the
+        `artel_br1_<64 lowercase hex>` token grammar, so bare 64-hex credentials (including owner,
+        ACP participant grants, observer, and delivery tokens) are unconditionally rejected with
+        401 even if their SHA-256 hash was supplied as token_verifier. Atomically materializes
+        currently active unresolved work_blocked blocks (without materializing cleared blocks or
+        duplicating any block source that already has a live, analyzing, unknown, recommended, or
+        dismissed reaction for the same (request_id, recipient_id, source_id) across prior
+        bindings) and never exposes token_verifier in responses.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -1664,7 +1668,7 @@ components:
     BlockReactionBearer:
       type: http
       scheme: bearer
-      description: Per-binding scoped credential for one explicit block-reaction recipient on one request; never grants owner, ACP, observer, or cross-request permissions.
+      description: Per-binding scoped credential in strict `artel_br1_<64 lowercase hex>` format for one explicit block-reaction recipient on one request; SHA-256 `token_verifier` is computed over the full prefixed token; never accepts bare 64-hex credentials (owner, ACP grants, observer, delivery) and never grants owner, ACP, observer, or cross-request permissions.
   parameters:
     WorkRequestID: {name: request, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkCardID: {name: card, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -3435,7 +3439,10 @@ components:
       required: [recipient_id, token_verifier]
       properties:
         recipient_id: {$ref: '#/components/schemas/BlockReactionRecipientID'}
-        token_verifier: {type: string, pattern: '^[0-9a-f]{64}$'}
+        token_verifier:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Lowercase hex SHA-256 digest of the full prefixed `artel_br1_<64 lowercase hex>` scoped binding token.
     BlockReactionBinding:
       type: object
       additionalProperties: false

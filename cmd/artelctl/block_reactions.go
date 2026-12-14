@@ -197,16 +197,16 @@ func prepareBindingTokenFile(path, ownerTokenPath, ownerToken string, allowExist
 	if filepath.Clean(path) == filepath.Clean(ownerTokenPath) {
 		return "", errors.New("--binding-token-file must not reuse the owner credential path")
 	}
-	token, err = local.CreateTokenExclusive(path)
+	token, err = local.CreateBlockReactionTokenExclusive(path)
 	switch {
 	case err == nil:
 	case errors.Is(err, local.ErrTokenExists):
 		if !allowExisting {
 			return "", errors.New("--binding-token-file already exists; choose a new path or pass --request-id to retry")
 		}
-		token, err = local.ReadToken(path)
+		token, err = local.ReadBlockReactionToken(path)
 		if err != nil {
-			return "", errors.New("existing --binding-token-file is unavailable or unsafe")
+			return "", errors.New("existing --binding-token-file is unavailable, unsafe, or not a valid block-reaction credential")
 		}
 	default:
 		return "", errors.New("unable to create private --binding-token-file")
@@ -660,9 +660,9 @@ func runBlockReactionsAgent(ctx context.Context, args []string, out, errOut io.W
 	if err := validateBlockReactionAgentOptions(opts); err != nil {
 		return blockReactionsFail(errOut, 2, err.Error())
 	}
-	bindingToken, err := local.ReadToken(opts.bindingTokenFile)
+	bindingToken, err := local.ReadBlockReactionToken(opts.bindingTokenFile)
 	if err != nil {
-		return blockReactionsFail(errOut, 1, "binding credential unavailable or unsafe")
+		return blockReactionsFail(errOut, 1, "binding credential unavailable, unsafe, or invalid format")
 	}
 	client, err := blockreactions.NewScopedClient(opts.endpoint, opts.bindingID, bindingToken)
 	if err != nil {

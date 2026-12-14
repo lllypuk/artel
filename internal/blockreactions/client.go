@@ -333,8 +333,8 @@ func NewScopedClient(endpoint, bindingID, token string) (*ScopedClient, error) {
 	if !isCanonicalUUID(bindingID) {
 		return nil, validationError{"canonical binding UUID required"}
 	}
-	if strings.TrimSpace(token) == "" {
-		return nil, validationError{"binding credential required"}
+	if !local.ValidBlockReactionToken(token) {
+		return nil, validationError{"valid prefixed block-reaction credential required"}
 	}
 	return &ScopedClient{
 		endpoint:     endpoint,
