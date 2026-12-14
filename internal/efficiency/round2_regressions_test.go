@@ -48,7 +48,7 @@ func TestRound2SummaryFiveRoundsWithSingleReviewDetail(t *testing.T) {
 		t.Fatalf("expected 1 request, got %d", len(rep.Requests))
 	}
 	rv := rep.Requests[0].Reviews
-	if rv.RoundsRecorded != 5 || !rv.RoundsComplete || rv.DetailsComplete || len(rv.DetailedRounds) != 1 {
+	if rv.RoundsRecorded == nil || *rv.RoundsRecorded != 5 || !rv.RoundsComplete || rv.DetailsComplete || len(rv.DetailedRounds) != 1 {
 		t.Fatalf("summary 5 rounds + single detail corrupted: %+v", rv)
 	}
 }
@@ -156,8 +156,11 @@ func TestRound2ProjectOrAgentsPlusReviewsOnlyFallback(t *testing.T) {
 			if len(rep.Roles) != 2 || len(rep.Models) != 2 {
 				t.Fatalf("roles/models lost: roles=%d models=%d", len(rep.Roles), len(rep.Models))
 			}
-			if rep.ReviewSummary.TotalRounds != 2 {
+			if rep.ReviewSummary.TotalRounds == nil || *rep.ReviewSummary.TotalRounds != 2 {
 				t.Fatalf("reviews not aggregated independently: %+v", rep.ReviewSummary)
+			}
+			if rep.Totals.CardReturns != nil || rep.Totals.CardReturnsKnown != 0 || rep.Totals.CardReturnsComplete {
+				t.Fatalf("project/agents + reviews_only must keep card_returns unknown (nil), got %+v", rep.Totals)
 			}
 		})
 	}
@@ -198,7 +201,7 @@ func TestRound2PaginationStaleVsFreshAndRealChain(t *testing.T) {
 	writeJSONFile(t, filepath.Join(chainDir, "p2.json"), store.RequestPage{Items: []json.RawMessage{r3}, NextAfter: 0})
 	repChain := loadAndAnalyzeDir(t, chainDir)
 	rv := repChain.Requests[0].Reviews
-	if rv.PaginationIncomplete || !rv.RoundsComplete || !rv.DetailsComplete || rv.RoundsRecorded != 3 {
+	if rv.PaginationIncomplete || !rv.RoundsComplete || !rv.DetailsComplete || rv.RoundsRecorded == nil || *rv.RoundsRecorded != 3 {
 		t.Fatalf("valid 2-page review chain was not marked complete: %+v", rv)
 	}
 }
@@ -316,7 +319,7 @@ func TestRound2SingleRowRecommendationRationale(t *testing.T) {
 	if strings.Contains(rat, "основная концентрация") || strings.Contains(rat, "основная доля расхода") {
 		t.Fatalf("single 1-round row falsely claimed multi-round majority share: %q", rat)
 	}
-	if !strings.Contains(rat, "возвраты карточек (1)") || !strings.Contains(rat, "не доказаны") {
+	if !strings.Contains(rat, "возвратов карточек: 1") || !strings.Contains(rat, "не доказаны") {
 		t.Fatalf("expected honest observed return + unmeasured rework spend wording, got %q", rat)
 	}
 	// Verify JSON, text, and markdown all carry the same rationale consistently.
@@ -327,8 +330,125 @@ func TestRound2SingleRowRecommendationRationale(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, out := range []string{text, md, string(rawJSON)} {
-		if !strings.Contains(out, "возвраты карточек (1)") {
+		if !strings.Contains(out, "возвратов карточек: 1") {
 			t.Fatalf("output missing consistent rationale")
+		}
+	}
+}
+
+// TestRound2UnknownVsZeroAndPartialCoverageExamples verifies the three example
+// combinations checked by the coordinator:
+//  1. reviews-b.json alone: unknown ACP turns and unknown card returns (never 0)
+//  2. stats-request-a.json + reviews-b.json: explicit 1/2 partial coverage for
+//     usage, returns, and reviews, and unknown rounds in A's outlier observation
+//  3. stats-project.json + reviews-b.json: preserves 13 project turns in its
+//     separate project scope while keeping request-level card_returns unknown.
+func TestRound2UnknownVsZeroAndPartialCoverageExamples(t *testing.T) {
+	fullDir := filepath.Join(repoRoot(t), "docs/experiments/agent-efficiency/examples/full-telemetry")
+	reqA := filepath.Join(fullDir, "stats-request-a.json")
+	revB := filepath.Join(fullDir, "reviews-b.json")
+	proj := filepath.Join(fullDir, "stats-project.json")
+
+	t.Run("reviews_only_no_false_zeros", func(t *testing.T) {
+		checkReviewsOnlyNoFalseZeros(t, revB)
+	})
+	t.Run("request_a_plus_reviews_b_partial_coverage", func(t *testing.T) {
+		checkRequestAPlusReviewsBPartial(t, reqA, revB)
+	})
+	t.Run("project_plus_reviews_b_separate_scopes_unknown_returns", func(t *testing.T) {
+		checkProjectPlusReviewsBSeparateScopes(t, proj, revB)
+	})
+}
+
+func loadAndAnalyzeFiles(t *testing.T, files ...string) *efficiency.AnalysisReport {
+	t.Helper()
+	ds, err := efficiency.Load(efficiency.LoadOptions{Inputs: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := efficiency.Analyze(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rep
+}
+
+func checkReviewsOnlyNoFalseZeros(t *testing.T, revB string) {
+	t.Helper()
+	rep := loadAndAnalyzeFiles(t, revB)
+	if rep.Totals.UsageKnown || rep.Totals.ACPTurns != nil || rep.Totals.CardReturns != nil || rep.Completeness.TotalTurns != nil {
+		t.Fatalf("reviews_only must keep usage/turns/returns unknown (nil): totals=%+v comp=%+v", rep.Totals, rep.Completeness)
+	}
+	if len(rep.Roles) != 0 || rep.Requests[0].UsageKnown || rep.Requests[0].ACPTurns != nil {
+		t.Fatalf("reviews_only must not emit 0-turn roles/request usage: roles=%+v req=%+v", rep.Roles, rep.Requests[0])
+	}
+	text := efficiency.FormatText(rep)
+	md := efficiency.FormatMarkdown(rep)
+	rawJSON, err := efficiency.FormatJSON(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"ходы ACP=0", "ходов ACP=0", "всего ходов ACP: 0", "возвратов=0", "возвратов карточек: 0", "возвраты карточек (0)"} {
+		if strings.Contains(text, forbidden) || strings.Contains(md, forbidden) {
+			t.Fatalf("reviews_only output falsely reported zero %q:\nTEXT:\n%s\nMD:\n%s", forbidden, text, md)
+		}
+	}
+	for _, want := range []string{`"acp_turns": null`, `"card_returns": null`, `"usage_known": false`} {
+		if !strings.Contains(string(rawJSON), want) {
+			t.Fatalf("reviews_only JSON missing %s:\n%s", want, string(rawJSON))
+		}
+	}
+}
+
+func checkRequestAPlusReviewsBPartial(t *testing.T, reqA, revB string) {
+	t.Helper()
+	rep := loadAndAnalyzeFiles(t, reqA, revB)
+	tot := rep.Totals
+	if !tot.UsageKnown || tot.UsageKnownRequests != 1 || tot.UsageComplete || tot.ACPTurns == nil || *tot.ACPTurns != 4 {
+		t.Fatalf("unexpected partial usage totals: %+v", tot)
+	}
+	if tot.CardReturns == nil || *tot.CardReturns != 0 || tot.CardReturnsKnown != 1 || tot.CardReturnsComplete {
+		t.Fatalf("unexpected partial returns totals: %+v", tot)
+	}
+	if tot.RevmuxRounds == nil || *tot.RevmuxRounds != 2 || tot.RevmuxRoundsKnown != 1 || tot.RevmuxRoundsComplete {
+		t.Fatalf("unexpected partial reviews totals: %+v", tot)
+	}
+	if rep.Requests[0].Reviews.RoundsRecorded != nil || rep.Requests[0].Reviews.RoundsKnown {
+		t.Fatalf("request A must have nil/unknown revmux rounds: %+v", rep.Requests[0].Reviews)
+	}
+	assertOutputsContainAndExclude(t, rep,
+		[]string{"1/2 запр.", "охват 1 из 2 запросов", "раундов revmux: нет данных"},
+		[]string{"раундов revmux: 0", "всего ходов ACP: 4", "ходы ACP=0"},
+	)
+}
+
+func checkProjectPlusReviewsBSeparateScopes(t *testing.T, proj, revB string) {
+	t.Helper()
+	rep := loadAndAnalyzeFiles(t, proj, revB)
+	if rep.Scope.UsageSourceScope != "project_fallback" || !rep.Totals.UsageKnown || rep.Totals.ACPTurns == nil || *rep.Totals.ACPTurns != 13 {
+		t.Fatalf("project + reviews_b usage mismatch: scope=%q totals=%+v", rep.Scope.UsageSourceScope, rep.Totals)
+	}
+	if rep.Totals.CardReturns != nil || rep.Totals.CardReturnsKnown != 0 {
+		t.Fatalf("project + reviews_b returns must remain unknown: %+v", rep.Totals)
+	}
+	assertOutputsContainAndExclude(t, rep,
+		[]string{"stats project", "13", "возвратов карточек: нет данных"},
+		[]string{"возвратов=0", "возвратов карточек: 0", "ходы ACP=0"},
+	)
+}
+
+func assertOutputsContainAndExclude(t *testing.T, rep *efficiency.AnalysisReport, wants, forbiddens []string) {
+	t.Helper()
+	for _, out := range []string{efficiency.FormatText(rep), efficiency.FormatMarkdown(rep)} {
+		for _, f := range forbiddens {
+			if strings.Contains(out, f) {
+				t.Fatalf("output falsely contained %q:\n%s", f, out)
+			}
+		}
+		for _, w := range wants {
+			if !strings.Contains(out, w) {
+				t.Fatalf("output missing %q:\n%s", w, out)
+			}
 		}
 	}
 }

@@ -313,7 +313,7 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 	cardReturns := row.CardReturns
 
 	revView := RequestReviewView{
-		RoundsRecorded: row.RevmuxRounds,
+		RoundsRecorded: intPtr(row.RevmuxRounds),
 		RoundsKnown:    true,
 		RoundsComplete: true,
 		DetailedRounds: []ReviewRoundSummary{},
@@ -322,11 +322,11 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 		detailed := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages, true)
 		switch {
 		case detailed.DetailsComplete:
-			if detailed.RoundsRecorded != row.RevmuxRounds {
+			if intPtrVal(detailed.RoundsRecorded) != row.RevmuxRounds {
 				s.warnings = append(s.warnings, Warning{
 					Code:    "summary_review_count_mismatch",
 					Scope:   row.Label,
-					Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, а в полной истории reviews=%d; для итогового числа раундов использована доказанно полная история списка reviews.", row.Label, row.RevmuxRounds, detailed.RoundsRecorded),
+					Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, а в полной истории reviews=%d; для итогового числа раундов использована доказанно полная история списка reviews.", row.Label, row.RevmuxRounds, intPtrVal(detailed.RoundsRecorded)),
 				})
 			}
 			revView = detailed
@@ -342,7 +342,7 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 		default:
 			// Keep the known total round count from summary while marking detailed list incomplete.
 			revView = detailed
-			revView.RoundsRecorded = row.RevmuxRounds
+			revView.RoundsRecorded = intPtr(row.RevmuxRounds)
 			revView.RoundsKnown = true
 			revView.RoundsComplete = true
 			revView.DetailsComplete = false
@@ -356,10 +356,12 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 		Label:       row.Label,
 		SourceKind:  "summary_aggregate",
 		Outcome:     normalizeOutcome(row.Outcome),
+		UsageKnown:  true,
+		ACPTurns:    intPtr(totalUsage.ACPTurns),
 		Usage:       totalUsage,
 		Derived:     computeDerived(totalUsage),
-		Coordinator: RoleSnapshot{Usage: coordUsage, Derived: computeDerived(coordUsage)},
-		Developer:   RoleSnapshot{Usage: devUsage, Derived: computeDerived(devUsage)},
+		Coordinator: RoleSnapshot{UsageKnown: true, ACPTurns: intPtr(coordUsage.ACPTurns), Usage: coordUsage, Derived: computeDerived(coordUsage)},
+		Developer:   RoleSnapshot{UsageKnown: true, ACPTurns: intPtr(devUsage.ACPTurns), Usage: devUsage, Derived: computeDerived(devUsage)},
 		CardReturns: &cardReturns,
 		Cards:       []CardAnalysis{},
 		Reviews:     revView,
@@ -416,10 +418,12 @@ func (s *analysisState) analyzeCardOnlyBucket(b *requestBucket) RequestAnalysis 
 		SourceKind:        "stats_task_only",
 		Outcome:           "неизвестно (только карточки)",
 		Window:            &dedupCards[0].Window,
+		UsageKnown:        true,
+		ACPTurns:          intPtr(usage.ACPTurns),
 		Usage:             usage,
 		Derived:           computeDerived(usage),
-		Coordinator:       RoleSnapshot{Usage: emptyUsage(0), Derived: computeDerived(emptyUsage(0))},
-		Developer:         RoleSnapshot{Usage: usage, Derived: computeDerived(usage), Effort: &devEffort},
+		Coordinator:       RoleSnapshot{UsageKnown: false, Usage: emptyUsage(0), Derived: computeDerived(emptyUsage(0))},
+		Developer:         RoleSnapshot{UsageKnown: true, ACPTurns: intPtr(usage.ACPTurns), Usage: usage, Derived: computeDerived(usage), Effort: &devEffort},
 		CardReturns:       &totalReturns,
 		Cards:             cards,
 		Reviews:           revView,
@@ -443,10 +447,11 @@ func (s *analysisState) analyzeReviewsOnlyBucket(b *requestBucket) RequestAnalys
 		Label:       label,
 		SourceKind:  "reviews_only",
 		Outcome:     "неизвестно (только история ревью)",
+		UsageKnown:  false,
 		Usage:       emptyUsage(0),
 		Derived:     computeDerived(emptyUsage(0)),
-		Coordinator: RoleSnapshot{Usage: emptyUsage(0), Derived: computeDerived(emptyUsage(0))},
-		Developer:   RoleSnapshot{Usage: emptyUsage(0), Derived: computeDerived(emptyUsage(0))},
+		Coordinator: RoleSnapshot{UsageKnown: false, Usage: emptyUsage(0), Derived: computeDerived(emptyUsage(0))},
+		Developer:   RoleSnapshot{UsageKnown: false, Usage: emptyUsage(0), Derived: computeDerived(emptyUsage(0))},
 		Cards:       []CardAnalysis{},
 		Reviews:     revView,
 		ReworkAttribution: ReworkCostAttribution{
@@ -529,10 +534,12 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		PeriodSlices:      periodViews,
 		LeadTimeMS:        copyInt64Ptr(primary.Flow.LeadTimeMS),
 		OpenElapsedMS:     copyInt64Ptr(primary.Flow.OpenElapsedMS),
+		UsageKnown:        true,
+		ACPTurns:          intPtr(usage.ACPTurns),
 		Usage:             usage,
 		Derived:           computeDerived(usage),
-		Coordinator:       RoleSnapshot{Usage: coordUsage, Derived: computeDerived(coordUsage), Effort: &coordEff},
-		Developer:         RoleSnapshot{Usage: devUsage, Derived: computeDerived(devUsage), Effort: &devEff},
+		Coordinator:       RoleSnapshot{UsageKnown: true, ACPTurns: intPtr(coordUsage.ACPTurns), Usage: coordUsage, Derived: computeDerived(coordUsage), Effort: &coordEff},
+		Developer:         RoleSnapshot{UsageKnown: true, ACPTurns: intPtr(devUsage.ACPTurns), Usage: devUsage, Derived: computeDerived(devUsage), Effort: &devEff},
 		Effort:            &effort,
 		Waits:             &waits,
 		Quality:           &quality,
@@ -771,7 +778,7 @@ func (s *analysisState) analyzeReviews(requestID string, raw []RequestReview, pa
 		return view
 	}
 	dedup := s.deduplicateSortedReviews(requestID, raw)
-	view.RoundsRecorded = len(dedup)
+	view.RoundsRecorded = intPtr(len(dedup))
 	view.RoundsKnown = true
 	seenRounds := make(map[int]bool, len(dedup))
 	maxRound := 0
@@ -1132,11 +1139,10 @@ func detectMixedWindows(requests []RequestAnalysis) bool {
 	return false
 }
 
-func accumulateRequestReviewTotals(r RequestAnalysis, tot *AggregateTotals, revAgg *AggregateReviewView, execSum, wallSum *int64) {
+func accumulateRequestReviewTotals(r RequestAnalysis, tot *AggregateTotals, revAgg *AggregateReviewView, roundsSum *int, execSum, wallSum *int64) {
 	if r.Reviews.RoundsKnown {
-		tot.RevmuxRounds += r.Reviews.RoundsRecorded
+		*roundsSum += intPtrVal(r.Reviews.RoundsRecorded)
 		tot.RevmuxRoundsKnown++
-		revAgg.TotalRounds += r.Reviews.RoundsRecorded
 		revAgg.RequestsWithRoundCount++
 		if !r.Reviews.RoundsComplete {
 			revAgg.IncompleteRequests++
@@ -1163,25 +1169,29 @@ func accumulateRequestReviewTotals(r RequestAnalysis, tot *AggregateTotals, revA
 }
 
 type requestRollupAcc struct {
-	tot               AggregateTotals
-	revAgg            AggregateReviewView
-	coordUsage        UsageMetrics
-	devUsage          UsageMetrics
-	aggEffort         RoleEffortSummary
-	aggWaits          WaitMetric
-	aggRel            ReliabilityMetrics
-	hasEffort         bool
-	hasWaits          bool
-	hasRel            bool
-	hasTaskOnly       bool
-	hasRequestMetrics bool
-	execSum           int64
-	wallSum           int64
+	tot                AggregateTotals
+	revAgg             AggregateReviewView
+	coordUsage         UsageMetrics
+	devUsage           UsageMetrics
+	aggEffort          RoleEffortSummary
+	aggWaits           WaitMetric
+	aggRel             ReliabilityMetrics
+	hasEffort          bool
+	hasWaits           bool
+	hasRel             bool
+	hasTaskOnly        bool
+	hasRequestMetrics  bool
+	usageKnownRequests int
+	roundsSum          int
+	returnsSum         int
+	execSum            int64
+	wallSum            int64
 }
 
 func (acc *requestRollupAcc) addRequest(r RequestAnalysis) {
-	if r.SourceKind != "reviews_only" {
+	if r.UsageKnown {
 		acc.hasRequestMetrics = true
+		acc.usageKnownRequests++
 	}
 	if r.SourceKind == "stats_task_only" {
 		acc.hasTaskOnly = true
@@ -1194,14 +1204,16 @@ func (acc *requestRollupAcc) addRequest(r RequestAnalysis) {
 	default:
 		acc.tot.OtherRequests++
 	}
-	accumulateRequestReviewTotals(r, &acc.tot, &acc.revAgg, &acc.execSum, &acc.wallSum)
+	accumulateRequestReviewTotals(r, &acc.tot, &acc.revAgg, &acc.roundsSum, &acc.execSum, &acc.wallSum)
 	if r.CardReturns != nil {
-		acc.tot.CardReturns += *r.CardReturns
+		acc.returnsSum += *r.CardReturns
 		acc.tot.CardReturnsKnown++
 	}
-	acc.tot.Usage = mergeUsage(acc.tot.Usage, r.Usage)
-	acc.coordUsage = mergeUsage(acc.coordUsage, r.Coordinator.Usage)
-	acc.devUsage = mergeUsage(acc.devUsage, r.Developer.Usage)
+	if r.UsageKnown {
+		acc.tot.Usage = mergeUsage(acc.tot.Usage, r.Usage)
+		acc.coordUsage = mergeUsage(acc.coordUsage, r.Coordinator.Usage)
+		acc.devUsage = mergeUsage(acc.devUsage, r.Developer.Usage)
+	}
 	if r.Effort != nil {
 		acc.aggEffort = mergeRoleEffort(acc.aggEffort, *r.Effort, false)
 		acc.hasEffort = true
@@ -1213,6 +1225,29 @@ func (acc *requestRollupAcc) addRequest(r RequestAnalysis) {
 	if r.Reliability != nil {
 		acc.aggRel = mergeReliability(acc.aggRel, *r.Reliability)
 		acc.hasRel = true
+	}
+}
+
+func (acc *requestRollupAcc) finalizeReviewAndReturnTotals(reqCount int) {
+	if acc.tot.RevmuxRoundsKnown > 0 {
+		acc.tot.RevmuxRounds = intPtr(acc.roundsSum)
+		acc.revAgg.TotalRounds = intPtr(acc.roundsSum)
+	}
+	if acc.tot.CardReturnsKnown > 0 {
+		acc.tot.CardReturns = intPtr(acc.returnsSum)
+		if reqCount > 0 && acc.tot.CardReturnsKnown == reqCount {
+			acc.tot.CardReturnsComplete = true
+		}
+	}
+	if reqCount > 0 && acc.revAgg.RequestsWithRoundCount == reqCount && acc.revAgg.IncompleteRequests == 0 {
+		acc.revAgg.RoundsComplete = true
+		acc.tot.RevmuxRoundsComplete = true
+	}
+	if acc.revAgg.KnownExecDurationCnt > 0 {
+		acc.revAgg.TotalExecDurationMS = &acc.execSum
+	}
+	if acc.revAgg.KnownWallDurationCnt > 0 {
+		acc.revAgg.TotalWallDurationMS = &acc.wallSum
 	}
 }
 
@@ -1232,9 +1267,14 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 	for _, r := range report.Requests {
 		acc.addRequest(r)
 	}
+	acc.finalizeReviewAndReturnTotals(len(report.Requests))
 
 	if acc.hasRequestMetrics {
 		s.usageSourceScope = "requests"
+		acc.tot.UsageKnown = true
+		acc.tot.UsageKnownRequests = acc.usageKnownRequests
+		acc.tot.UsageComplete = len(report.Requests) > 0 && acc.usageKnownRequests == len(report.Requests) && !acc.hasTaskOnly
+		acc.tot.ACPTurns = intPtr(acc.tot.Usage.ACPTurns)
 		if len(s.selectedProjects) > 0 {
 			s.notDouble = append(s.notDouble, "Отчёты stats project не суммировались с отчётами stats request / сводками запросов.")
 		}
@@ -1248,17 +1288,6 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 		s.populateFallbackTotals(report, &acc.tot, &acc.coordUsage, &acc.devUsage, &acc.aggEffort, &acc.aggWaits, &acc.aggRel, &acc.hasEffort, &acc.hasWaits, &acc.hasRel)
 	}
 
-	// Both aggregate completeness flags require complete known review data for ALL requests.
-	if len(report.Requests) > 0 && acc.revAgg.RequestsWithRoundCount == len(report.Requests) && acc.revAgg.IncompleteRequests == 0 {
-		acc.revAgg.RoundsComplete = true
-		acc.tot.RevmuxRoundsComplete = true
-	}
-	if acc.revAgg.KnownExecDurationCnt > 0 {
-		acc.revAgg.TotalExecDurationMS = &acc.execSum
-	}
-	if acc.revAgg.KnownWallDurationCnt > 0 {
-		acc.revAgg.TotalWallDurationMS = &acc.wallSum
-	}
 	acc.tot.Derived = computeDerived(acc.tot.Usage)
 	if acc.hasEffort {
 		acc.tot.Effort = &acc.aggEffort
@@ -1280,7 +1309,7 @@ func (s *analysisState) finalizeRoleBreakdowns(
 	aggEffort RoleEffortSummary,
 	hasEffort, hasTaskOnly bool,
 ) {
-	if report.Totals.UnaggregatedReason != "" {
+	if report.Totals.UnaggregatedReason != "" || !report.Totals.UsageKnown {
 		report.Roles = []RoleBreakdown{}
 		return
 	}
@@ -1331,6 +1360,9 @@ func (s *analysisState) populateFallbackTotals(
 			*devUsage = mergeUsage(*devUsage, du)
 			s.primaryModel = append(s.primaryModel, p.Agents...)
 		}
+		tot.UsageKnown = true
+		tot.UsageComplete = len(report.Requests) == 0
+		tot.ACPTurns = intPtr(tot.Usage.ACPTurns)
 		return
 	}
 	if len(report.AgentSlices) == 1 {
@@ -1346,6 +1378,9 @@ func (s *analysisState) populateFallbackTotals(
 		*coordUsage = mergeUsage(*coordUsage, cu)
 		*devUsage = mergeUsage(*devUsage, du)
 		s.primaryModel = append(s.primaryModel, a.Groups...)
+		tot.UsageKnown = true
+		tot.UsageComplete = len(report.Requests) == 0
+		tot.ACPTurns = intPtr(tot.Usage.ACPTurns)
 		return
 	}
 	if len(report.AgentSlices) > 1 {
@@ -1590,15 +1625,20 @@ func (s *analysisState) aggregateCohortComparison(report *AnalysisReport) {
 	}
 	var closed1, blockedMulti, other []RequestAnalysis
 	excludedIncomplete := 0
+	excludedMissingUsage := 0
 	for _, r := range report.Requests {
+		if !r.UsageKnown {
+			excludedMissingUsage++
+			continue
+		}
 		if r.Reviews.RoundsKnown && !r.Reviews.RoundsComplete {
 			excludedIncomplete++
 			continue
 		}
 		switch {
-		case r.Outcome == "закрыт" && r.Reviews.RoundsKnown && r.Reviews.RoundsComplete && r.Reviews.RoundsRecorded == 1:
+		case r.Outcome == "закрыт" && r.Reviews.RoundsKnown && r.Reviews.RoundsComplete && intPtrVal(r.Reviews.RoundsRecorded) == 1:
 			closed1 = append(closed1, r)
-		case r.Outcome == "блокировка" || (r.Reviews.RoundsKnown && r.Reviews.RoundsComplete && r.Reviews.RoundsRecorded > 1):
+		case r.Outcome == "блокировка" || (r.Reviews.RoundsKnown && r.Reviews.RoundsComplete && intPtrVal(r.Reviews.RoundsRecorded) > 1):
 			blockedMulti = append(blockedMulti, r)
 		default:
 			other = append(other, r)
@@ -1611,10 +1651,14 @@ func (s *analysisState) aggregateCohortComparison(report *AnalysisReport) {
 	if excludedIncomplete > 0 {
 		caveat += fmt.Sprintf(" Исключено из когорт по числу раундов: %d запрос(а/ов) с неполной историей ревью (next_after>0, отдельные review detail или пропуски номеров раундов).", excludedIncomplete)
 	}
+	if excludedMissingUsage > 0 {
+		caveat += fmt.Sprintf(" Исключено из когорт из-за отсутствия метрик usage: %d запрос(а/ов).", excludedMissingUsage)
+	}
 	comp := &CohortComparison{
 		SingleRoundClosed:         buildCohortStats("Закрыты за 1 раунд revmux", closed1, report.Totals.Usage),
 		MultiRoundBlocked:         buildCohortStats("Многораундовые / блокировка", blockedMulti, report.Totals.Usage),
 		ExcludedIncompleteReviews: excludedIncomplete,
+		ExcludedMissingUsage:      excludedMissingUsage,
 		Caveat:                    caveat,
 	}
 	if len(other) > 0 {
@@ -1635,7 +1679,7 @@ func buildCohortStats(name string, reqs []RequestAnalysis, grandTotal UsageMetri
 	for _, r := range reqs {
 		cs.ACPTurns += r.Usage.ACPTurns
 		if r.Reviews.RoundsKnown {
-			cs.RevmuxRounds += r.Reviews.RoundsRecorded
+			cs.RevmuxRounds += intPtrVal(r.Reviews.RoundsRecorded)
 		}
 		if r.CardReturns != nil {
 			cs.CardReturns += *r.CardReturns

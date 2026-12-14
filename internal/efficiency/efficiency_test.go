@@ -188,14 +188,25 @@ func loadAndAnalyzePSV(t *testing.T, psvPath string) *efficiency.AnalysisReport 
 	return rep
 }
 
+func assertPilotHeaderCounts(t *testing.T, tot efficiency.AggregateTotals) {
+	t.Helper()
+	if tot.Requests != 4 || tot.ClosedRequests != 2 || tot.BlockedRequests != 2 {
+		t.Fatalf("unexpected request counts: %+v", tot)
+	}
+	if !tot.UsageKnown || !tot.UsageComplete || tot.ACPTurns == nil || *tot.ACPTurns != 80 || tot.Usage.ACPTurns != 80 {
+		t.Fatalf("unexpected usage turns: %+v", tot)
+	}
+	if tot.RevmuxRounds == nil || *tot.RevmuxRounds != 12 || !tot.RevmuxRoundsComplete {
+		t.Fatalf("unexpected revmux rounds: %+v", tot)
+	}
+	if tot.CardReturns == nil || *tot.CardReturns != 6 || !tot.CardReturnsComplete {
+		t.Fatalf("unexpected card returns: %+v", tot)
+	}
+}
+
 func assertPilotTotals(t *testing.T, rep *efficiency.AnalysisReport) {
 	t.Helper()
-	if rep.Totals.Requests != 4 || rep.Totals.ClosedRequests != 2 || rep.Totals.BlockedRequests != 2 {
-		t.Fatalf("unexpected request counts: %+v", rep.Totals)
-	}
-	if rep.Totals.Usage.ACPTurns != 80 || rep.Totals.RevmuxRounds != 12 || rep.Totals.CardReturns != 6 {
-		t.Fatalf("unexpected turns/rounds/returns: turns=%d rounds=%d returns=%d", rep.Totals.Usage.ACPTurns, rep.Totals.RevmuxRounds, rep.Totals.CardReturns)
-	}
+	assertPilotHeaderCounts(t, rep.Totals)
 	if rep.Totals.Usage.TotalTokens.Total == nil || *rep.Totals.Usage.TotalTokens.Total != 281676002 {
 		t.Fatalf("expected total_tokens=281676002, got %+v", rep.Totals.Usage.TotalTokens)
 	}

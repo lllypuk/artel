@@ -28,16 +28,9 @@ func buildCompleteness(report *AnalysisReport) {
 	}
 
 	comp := CompletenessReport{
-		TotalTurns:            u.ACPTurns,
-		ModelCallsCoverage:    counterCoverageString(u.ModelCalls),
-		InputTokensCoverage:   counterCoverageString(u.InputTokens),
-		OutputTokensCoverage:  counterCoverageString(u.OutputTokens),
-		CachedReadCoverage:    counterCoverageString(u.CachedReadTokens),
-		CachedWriteCoverage:   counterCoverageString(u.CachedWriteTokens),
-		ThoughtTokensCoverage: counterCoverageString(u.ThoughtTokens),
-		TotalTokensCoverage:   counterCoverageString(u.TotalTokens),
-		CostCoverage:          coverageString(u.Cost.ReportedTurns, u.Cost.TotalTurns, hasCostOverflow),
-		CurrenciesObserved:    currencies,
+		UsageKnown:            report.Totals.UsageKnown,
+		UsageKnownRequests:    report.Totals.UsageKnownRequests,
+		TotalRequests:         report.Totals.Requests,
 		HasEffortData:         report.Totals.Effort != nil,
 		HasWaitData:           report.Totals.Waits != nil,
 		HasStageTimeData:      len(report.Stages) > 0,
@@ -45,7 +38,29 @@ func buildCompleteness(report *AnalysisReport) {
 		HasReviewRoundDetails: report.ReviewSummary.RequestsWithDetail > 0,
 		HasReworkWindowSlices: hasReworkSlice,
 		HasOverflow:           hasOverflow,
+		CurrenciesObserved:    currencies,
 		Gaps:                  collectAttributionGaps(report, hasReworkSlice, hasOverflow),
+	}
+	if !report.Totals.UsageKnown {
+		const noStats = "нет данных (отчёты stats отсутствуют)"
+		comp.ModelCallsCoverage = noStats
+		comp.InputTokensCoverage = noStats
+		comp.OutputTokensCoverage = noStats
+		comp.CachedReadCoverage = noStats
+		comp.CachedWriteCoverage = noStats
+		comp.ThoughtTokensCoverage = noStats
+		comp.TotalTokensCoverage = noStats
+		comp.CostCoverage = noStats
+	} else {
+		comp.TotalTurns = intPtr(u.ACPTurns)
+		comp.ModelCallsCoverage = counterCoverageString(u.ModelCalls)
+		comp.InputTokensCoverage = counterCoverageString(u.InputTokens)
+		comp.OutputTokensCoverage = counterCoverageString(u.OutputTokens)
+		comp.CachedReadCoverage = counterCoverageString(u.CachedReadTokens)
+		comp.CachedWriteCoverage = counterCoverageString(u.CachedWriteTokens)
+		comp.ThoughtTokensCoverage = counterCoverageString(u.ThoughtTokens)
+		comp.TotalTokensCoverage = counterCoverageString(u.TotalTokens)
+		comp.CostCoverage = coverageString(u.Cost.ReportedTurns, u.Cost.TotalTurns, hasCostOverflow)
 	}
 	report.Completeness = comp
 }
@@ -101,14 +116,60 @@ func hasPartialTokenSplit(u UsageMetrics) bool {
 		u.ThoughtTokens.ReportedTurns < u.ThoughtTokens.TotalTurns
 }
 
-func collectAttributionGaps(report *AnalysisReport, hasReworkSlice, hasOverflow bool) []AttributionGap {
-	gaps := collectTokenUsageGaps(report.Totals.Usage)
+func collectScopeCoverageGaps(report *AnalysisReport) []AttributionGap {
+	var gaps []AttributionGap
+	tot := report.Totals
+	switch {
+	case !tot.UsageKnown && tot.Requests > 0:
+		gaps = append(gaps, AttributionGap{
+			Area:      "Метрики запросов (artelctl stats)",
+			Severity:  "high",
+			Gap:       fmt.Sprintf("Для %d из %d запросов передана только история ревью без отчётов artelctl stats request; ходы ACP, токены, стоимость и возвраты карточек неизвестны.", tot.Requests, tot.Requests),
+			Limit:     "Отсутствие отчётов stats нельзя трактовать как 0 ходов ACP, 0 токенов или 0 возвратов карточек.",
+			NextCheck: "Выгрузить artelctl stats request --request <UUID> и artelctl stats agents --request <UUID> для каждого запроса.",
+		})
+	case report.Scope.UsageSourceScope == "requests" && tot.UsageKnownRequests < tot.Requests:
+		missing := tot.Requests - tot.UsageKnownRequests
+		gaps = append(gaps, AttributionGap{
+			Area:      "Неполный охват запросов (stats request)",
+			Severity:  "high",
+			Gap:       fmt.Sprintf("Метрики usage, ходы ACP и возвраты карточек присутствуют только для %d из %d запросов; для остальных %d запросов передана только история ревью.", tot.UsageKnownRequests, tot.Requests, missing),
+			Limit:     "Наблюдаемые суммы ходов ACP, токенов, стоимости, возвратов и вклад ролей относятся только к охваченным запросам и не являются полным итогом всей выборки.",
+			NextCheck: "Выгрузить недостающие отчёты artelctl stats request --request <UUID> для всех запросов выборки.",
+		})
+	case (report.Scope.UsageSourceScope == "project_fallback" || report.Scope.UsageSourceScope == "agent_slice_fallback") && tot.Requests > 0:
+		gaps = append(gaps, AttributionGap{
+			Area:      "Метрики уровня отдельных запросов (stats request)",
+			Severity:  "medium",
+			Gap:       fmt.Sprintf("Для %d запроса(ов) с историей ревью отсутствуют индивидуальные отчёты stats request (возвраты карточек и расход конкретного запроса неизвестны); метрики usage взяты из отдельной области %s.", tot.Requests, report.Scope.UsageSourceScope),
+			Limit:     "Нельзя приписывать агрегаты проектного/агентского среза конкретному запросу и нельзя считать отсутствующие возвраты карточек нулём.",
+			NextCheck: "Выгрузить artelctl stats request --request <UUID> для каждого запроса с историей ревью.",
+		})
+	}
+	if tot.Requests > 0 && report.ReviewSummary.RequestsWithRoundCount < tot.Requests {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Охват истории раундов revmux",
+			Severity:  "medium",
+			Gap:       fmt.Sprintf("Число раундов revmux известно только для %d из %d запросов.", report.ReviewSummary.RequestsWithRoundCount, tot.Requests),
+			Limit:     "Суммарное число раундов revmux является наблюдаемой нижней оценкой по охваченным запросам; запросы без истории ревью не считаются имеющими 0 раундов.",
+			NextCheck: "Сохранять все страницы artelctl requests reviews --request <UUID> для каждого запроса выборки.",
+		})
+	}
+	return gaps
+}
 
-	if report.ReviewSummary.TotalRounds > 0 {
+func collectAttributionGaps(report *AnalysisReport, hasReworkSlice, hasOverflow bool) []AttributionGap {
+	var gaps []AttributionGap
+	gaps = append(gaps, collectScopeCoverageGaps(report)...)
+	if report.Totals.UsageKnown {
+		gaps = append(gaps, collectTokenUsageGaps(report.Totals.Usage)...)
+	}
+
+	if intPtrVal(report.ReviewSummary.TotalRounds) > 0 {
 		gaps = append(gaps, AttributionGap{
 			Area:      "Собственный расход revmux",
 			Severity:  "high",
-			Gap:       fmt.Sprintf("Зафиксировано раундов revmux: %d, но расход моделей внутри revmux не входит в artelctl stats.", report.ReviewSummary.TotalRounds),
+			Gap:       fmt.Sprintf("Зафиксировано раундов revmux: %d, но расход моделей внутри revmux не входит в artelctl stats.", intPtrVal(report.ReviewSummary.TotalRounds)),
 			Limit:     "Нельзя приписывать токены из artelctl stats самому revmux и нельзя оценить полную стоимость многораундового ревью без отдельной телеметрии revmux.",
 			NextCheck: "Собрать отдельно статистику запусков revmux по сохранённым архивам раундов или прогон-логам, не смешивая её с acp_turns Artel.",
 		})
@@ -122,7 +183,7 @@ func collectAttributionGaps(report *AnalysisReport, hasReworkSlice, hasOverflow 
 			NextCheck: "Сохранять все страницы artelctl requests reviews --request <UUID> (следуя next_after) вместе с artelctl stats request.",
 		})
 	}
-	if !hasReworkSlice && (report.Totals.CardReturns > 0 || report.ReviewSummary.TotalRounds > report.Totals.Requests) {
+	if !hasReworkSlice && (intPtrVal(report.Totals.CardReturns) > 0 || report.ReviewSummary.FailedRounds > 0 || intPtrVal(report.ReviewSummary.TotalRounds) > report.ReviewSummary.RequestsWithRoundCount) {
 		gaps = append(gaps, AttributionGap{
 			Area:      "Изолированный расход на исправления после ревью",
 			Severity:  "medium",
@@ -171,15 +232,26 @@ func buildInsights(report *AnalysisReport) {
 	report.Recommendations = collectRecommendations(report)
 }
 
-func formatTotalTokensObservation(tot AggregateTotals) (string, bool) {
+func formatTotalTokensObservation(tot AggregateTotals, usageScope string) (string, bool) {
+	if !tot.UsageKnown {
+		return "", false
+	}
 	u := tot.Usage
 	if u.TotalTokens.Overflow || u.TotalTokens.Total == nil {
 		return "", false
 	}
 	cov := fmt.Sprintf("%d/%d ходов", u.TotalTokens.ReportedTurns, u.TotalTokens.TotalTurns)
 	prefix := ""
+	switch {
+	case usageScope == "project_fallback" && tot.Requests > 0:
+		prefix = "По проектному срезу stats project (отдельно от истории ревью): "
+	case usageScope == "agent_slice_fallback" && tot.Requests > 0:
+		prefix = "По срезу stats agents (отдельно от истории ревью): "
+	case usageScope == "requests" && !tot.UsageComplete && tot.Requests > 0:
+		prefix = fmt.Sprintf("Наблюдаемо по %d из %d запросов (охват неполный): ", tot.UsageKnownRequests, tot.Requests)
+	}
 	if u.TotalTokens.MissingTurns > 0 {
-		prefix = "Нижняя оценка (неполное покрытие): "
+		prefix += "Нижняя оценка (неполное покрытие): "
 	}
 	line := fmt.Sprintf("%stotal_tokens = %s (покрытие %s)", prefix, formatInt64(*u.TotalTokens.Total), cov)
 	if !u.CachedReadTokens.Overflow && u.CachedReadTokens.Total != nil {
@@ -205,37 +277,86 @@ func formatTotalTokensObservation(tot AggregateTotals) (string, bool) {
 	return line, true
 }
 
+func formatSummaryTurnsPhrase(tot AggregateTotals, usageScope string) string {
+	switch {
+	case !tot.UsageKnown:
+		return "ходы ACP: нет данных (отчёты stats отсутствуют)"
+	case usageScope == "project_fallback" && tot.Requests > 0:
+		return fmt.Sprintf("ходы ACP (из stats project, отдельно от истории ревью): %d", tot.Usage.ACPTurns)
+	case usageScope == "agent_slice_fallback" && tot.Requests > 0:
+		return fmt.Sprintf("ходы ACP (из stats agents, отдельно от истории ревью): %d", tot.Usage.ACPTurns)
+	case usageScope == "requests" && !tot.UsageComplete:
+		return fmt.Sprintf("наблюдаемо ходов ACP: %d (охват %d из %d запросов)", tot.Usage.ACPTurns, tot.UsageKnownRequests, tot.Requests)
+	default:
+		return fmt.Sprintf("всего ходов ACP: %d", tot.Usage.ACPTurns)
+	}
+}
+
+func formatSummaryRoundsPhrase(tot AggregateTotals) string {
+	if tot.RevmuxRounds == nil {
+		return "раундов revmux: нет данных"
+	}
+	if !tot.RevmuxRoundsComplete {
+		return fmt.Sprintf("наблюдаемых раундов revmux: %d (охват %d из %d запросов; неполная история)", *tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.Requests)
+	}
+	return fmt.Sprintf("раундов revmux: %d", *tot.RevmuxRounds)
+}
+
+func formatCardReturnsPhrase(tot AggregateTotals) string {
+	if tot.CardReturns == nil {
+		return "возвратов карточек: нет данных"
+	}
+	if !tot.CardReturnsComplete && tot.Requests > 0 {
+		return fmt.Sprintf("наблюдаемых возвратов карточек: %d (охват %d из %d запросов)", *tot.CardReturns, tot.CardReturnsKnown, tot.Requests)
+	}
+	return fmt.Sprintf("возвратов карточек: %d", *tot.CardReturns)
+}
+
+func usageScopeQualifier(tot AggregateTotals, usageScope string) string {
+	switch {
+	case usageScope == "project_fallback" && tot.Requests > 0:
+		return " (по stats project)"
+	case usageScope == "agent_slice_fallback" && tot.Requests > 0:
+		return " (по stats agents)"
+	case usageScope == "requests" && !tot.UsageComplete && tot.Requests > 0:
+		return fmt.Sprintf(" (наблюдаемо по %d из %d запросов)", tot.UsageKnownRequests, tot.Requests)
+	default:
+		return ""
+	}
+}
+
 func collectObservations(report *AnalysisReport) []string {
 	var obs []string
 	tot := report.Totals
 	u := tot.Usage
+	usageScope := report.Scope.UsageSourceScope
 
 	if tot.UnaggregatedReason != "" {
 		obs = append(obs, tot.UnaggregatedReason)
 		return obs
 	}
 	if tot.Requests > 0 {
-		roundsLabel := fmt.Sprintf("раундов revmux: %d", tot.RevmuxRounds)
-		if !tot.RevmuxRoundsComplete {
-			roundsLabel = fmt.Sprintf("наблюдаемых раундов revmux: %d (охват %d из %d запросов; неполная история)", tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.Requests)
-		}
 		obs = append(obs, fmt.Sprintf(
-			"Проанализировано запросов: %d (закрыто: %d, блокировка: %d, прочие: %d); всего ходов ACP: %d, %s, возвратов карточек: %d.",
-			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.OtherRequests, u.ACPTurns, roundsLabel, tot.CardReturns,
+			"Проанализировано запросов: %d (закрыто: %d, блокировка: %d, прочие: %d); %s, %s, %s.",
+			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.OtherRequests,
+			formatSummaryTurnsPhrase(tot, usageScope),
+			formatSummaryRoundsPhrase(tot),
+			formatCardReturnsPhrase(tot),
 		))
 	}
-	if line, ok := formatTotalTokensObservation(tot); ok {
+	if line, ok := formatTotalTokensObservation(tot, usageScope); ok {
 		obs = append(obs, line)
 	}
 
 	coord, dev := findRole(report.Roles, "coordinator"), findRole(report.Roles, "developer")
-	if coord != nil && dev != nil && u.ACPTurns > 0 {
+	if coord != nil && dev != nil && tot.UsageKnown && u.ACPTurns > 0 {
 		coordAvg := formatOptionalFloat(coord.Derived.AvgTotalTokensPerTurn, 0)
 		devAvg := formatOptionalFloat(dev.Derived.AvgTotalTokensPerTurn, 0)
 		devShare := formatOptionalPercent(dev.TotalTokensShare)
 		coordShare := formatOptionalPercent(coord.TotalTokensShare)
 		obs = append(obs, fmt.Sprintf(
-			"Вклад ролей: разработчик — %d ходов (%s ходов), %s total_tokens (доля %s, среднее %s/ход); координатор — %d ходов (%s ходов), %s total_tokens (доля %s, среднее %s/ход).",
+			"Вклад ролей%s: разработчик — %d ходов (%s ходов), %s total_tokens (доля %s, среднее %s/ход); координатор — %d ходов (%s ходов), %s total_tokens (доля %s, среднее %s/ход).",
+			usageScopeQualifier(tot, usageScope),
 			dev.Usage.ACPTurns, formatOptionalPercent(dev.TurnShare), formatCounterShort(dev.Usage.TotalTokens), devShare, devAvg,
 			coord.Usage.ACPTurns, formatOptionalPercent(coord.TurnShare), formatCounterShort(coord.Usage.TotalTokens), coordShare, coordAvg,
 		))
@@ -260,16 +381,17 @@ func collectObservations(report *AnalysisReport) []string {
 	// Highlight highest per-turn developer outlier if present.
 	if outlier, ok := maxDevPerTurnRequest(report.Requests); ok {
 		obs = append(obs, fmt.Sprintf(
-			"Максимальный средний расход разработчика на один ход ACP зафиксирован в запросе «%s»: %s total_tokens/ход за %d ход(а/ов) (исход: %s, раундов revmux: %d, возвратов: %s).",
+			"Максимальный средний расход разработчика на один ход ACP зафиксирован в запросе «%s»: %s total_tokens/ход за %d ход(а/ов) (исход: %s, раундов revmux: %s, возвратов: %s).",
 			outlier.Label, formatOptionalFloat(outlier.Developer.Derived.AvgTotalTokensPerTurn, 0), outlier.Developer.Usage.ACPTurns,
-			outlier.Outcome, outlier.Reviews.RoundsRecorded, formatOptionalInt(outlier.CardReturns),
+			outlier.Outcome, formatRequestRoundsShort(outlier.Reviews), formatOptionalInt(outlier.CardReturns),
 		))
 	}
 
 	if report.ReviewSummary.RequestsWithDetail > 0 {
-		prefix := fmt.Sprintf("По детальной истории revmux (%d раундов)", report.ReviewSummary.TotalRounds)
+		totalRounds := intPtrVal(report.ReviewSummary.TotalRounds)
+		prefix := fmt.Sprintf("По детальной истории revmux (%d раундов)", totalRounds)
 		if !report.ReviewSummary.RoundsComplete {
-			prefix = fmt.Sprintf("По неполной детальной истории revmux (наблюдаемо %d раундов по %d из %d запросов, неполных запросов=%d)", report.ReviewSummary.TotalRounds, report.ReviewSummary.RequestsWithRoundCount, report.Totals.Requests, report.ReviewSummary.IncompleteRequests)
+			prefix = fmt.Sprintf("По неполной детальной истории revmux (наблюдаемо %d раундов по %d из %d запросов, неполных запросов=%d)", totalRounds, report.ReviewSummary.RequestsWithRoundCount, report.Totals.Requests, report.ReviewSummary.IncompleteRequests)
 		}
 		obs = append(obs, fmt.Sprintf(
 			"%s: passed=%d, failed=%d, degraded=%d, error/interrupted=%d, повторов (--retry-of)=%d, суммарно gating_count=%d, суммарная длительность выполнения=%s (известна для %d раундов).",
@@ -279,22 +401,22 @@ func collectObservations(report *AnalysisReport) []string {
 		))
 	}
 
-	if len(u.Cost.ByCurrency) > 0 {
+	if tot.UsageKnown && len(u.Cost.ByCurrency) > 0 {
 		parts := make([]string, 0, len(u.Cost.ByCurrency))
 		for _, c := range u.Cost.ByCurrency {
 			parts = append(parts, formatCurrencyCost(c))
 		}
-		obs = append(obs, fmt.Sprintf("Подтверждённая стоимость по валютам (покрытие %d/%d ходов): %s.", u.Cost.ReportedTurns, u.Cost.TotalTurns, strings.Join(parts, "; ")))
+		obs = append(obs, fmt.Sprintf("Подтверждённая стоимость по валютам%s (покрытие %d/%d ходов): %s.", usageScopeQualifier(tot, usageScope), u.Cost.ReportedTurns, u.Cost.TotalTurns, strings.Join(parts, "; ")))
 	}
 	return obs
 }
 
 func collectHypotheses(report *AnalysisReport) []string {
 	var hyps []string
-	if report.CohortCompare != nil || report.Totals.CardReturns > 0 || report.ReviewSummary.TotalRounds > report.Totals.Requests {
+	if report.CohortCompare != nil || intPtrVal(report.Totals.CardReturns) > 0 || report.ReviewSummary.FailedRounds > 0 || intPtrVal(report.ReviewSummary.TotalRounds) > report.ReviewSummary.RequestsWithRoundCount {
 		hyps = append(hyps, "Гипотеза (требует проверки на полных отчётах и оконных срезах): повторные раунды ревью и возвраты карточек добавляют дополнительные ходы обеих ролей, а часть длинных циклов завершается блокировкой на лимите раундов без закрытия.")
 	}
-	if report.Totals.Derived.CachedReadShareOfTotal != nil && *report.Totals.Derived.CachedReadShareOfTotal >= 0.85 {
+	if report.Totals.UsageKnown && report.Totals.Derived.CachedReadShareOfTotal != nil && *report.Totals.Derived.CachedReadShareOfTotal >= 0.85 {
 		covQual := ""
 		if !report.Totals.Derived.CachedReadCoverageKnown {
 			covQual = " при неизвестном покрытии cached_read по ходам"
@@ -323,9 +445,13 @@ func buildReworkRecommendationRationale(report *AnalysisReport) string {
 			)
 		}
 	}
+	roundsText := "раундов revmux: нет данных"
+	if report.ReviewSummary.TotalRounds != nil {
+		roundsText = fmt.Sprintf("наблюдаемых раундов: %d, failed: %d", *report.ReviewSummary.TotalRounds, report.ReviewSummary.FailedRounds)
+	}
 	return fmt.Sprintf(
-		"В выборке зафиксированы возвраты карточек (%d) и/или повторные/неудачные раунды revmux (наблюдаемых раундов: %d, failed: %d, блокировок: %d), однако изолированный расход на исправления и доля многораундовых циклов в общем расходе по этим данным не доказаны (внешний расход самого revmux в artelctl stats не входит).",
-		report.Totals.CardReturns, report.ReviewSummary.TotalRounds, report.ReviewSummary.FailedRounds, report.Totals.BlockedRequests,
+		"В выборке зафиксированы повторные/неудачные раунды revmux и/или возвраты карточек (%s, %s, блокировок: %d), однако изолированный расход на исправления и доля многораундовых циклов в общем расходе по этим данным не доказаны (внешний расход самого revmux в artelctl stats не входит).",
+		roundsText, formatCardReturnsPhrase(report.Totals), report.Totals.BlockedRequests,
 	)
 }
 
@@ -334,7 +460,7 @@ func collectRecommendations(report *AnalysisReport) []Recommendation {
 	nextPriority := 1
 
 	// Priority 1: Multi-round revmux / rework reduction when observed.
-	if report.Totals.BlockedRequests > 0 || report.Totals.CardReturns > 0 || report.ReviewSummary.FailedRounds > 0 || report.ReviewSummary.TotalRounds > report.Totals.Requests {
+	if report.Totals.BlockedRequests > 0 || intPtrVal(report.Totals.CardReturns) > 0 || report.ReviewSummary.FailedRounds > 0 || intPtrVal(report.ReviewSummary.TotalRounds) > report.ReviewSummary.RequestsWithRoundCount {
 		recs = append(recs, Recommendation{
 			Priority:   nextPriority,
 			Title:      "Сокращение повторных раундов revmux и возвратов карточек через пред-ревью чек-лист и узкий скоуп диффа",
@@ -390,7 +516,8 @@ func collectRecommendations(report *AnalysisReport) []Recommendation {
 
 	// Priority 3: Heavy developer turns / context & decomposition discipline.
 	if dev := findRole(report.Roles, "developer"); dev != nil && dev.TotalTokensShare != nil && *dev.TotalTokensShare >= 0.70 {
-		rationale := fmt.Sprintf("Разработчик формирует %.1f%% всех total_tokens при %.1f%% ходов ACP", 100**dev.TotalTokensShare, 100*derefFloat(dev.TurnShare))
+		scopeQual := usageScopeQualifier(report.Totals, report.Scope.UsageSourceScope)
+		rationale := fmt.Sprintf("Разработчик формирует %.1f%% total_tokens при %.1f%% ходов ACP%s", 100**dev.TotalTokensShare, 100*derefFloat(dev.TurnShare), scopeQual)
 		if outlier, ok := maxDevPerTurnRequest(report.Requests); ok {
 			rationale += fmt.Sprintf("; максимальный средний расход разработчика на один ход ACP — %s total_tokens/ход (запрос «%s»)", formatOptionalFloat(outlier.Developer.Derived.AvgTotalTokensPerTurn, 0), outlier.Label)
 		}
@@ -432,7 +559,7 @@ func maxDevPerTurnRequest(reqs []RequestAnalysis) (RequestAnalysis, bool) {
 	var best RequestAnalysis
 	found := false
 	for _, r := range reqs {
-		if r.Developer.Derived.AvgTotalTokensPerTurn == nil || r.Developer.Usage.ACPTurns == 0 {
+		if !r.Developer.UsageKnown || r.Developer.Derived.AvgTotalTokensPerTurn == nil || r.Developer.Usage.ACPTurns == 0 {
 			continue
 		}
 		if !found || *r.Developer.Derived.AvgTotalTokensPerTurn > *best.Developer.Derived.AvgTotalTokensPerTurn {

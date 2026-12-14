@@ -564,11 +564,16 @@ type AggregateTotals struct {
 	ClosedRequests       int                 `json:"closed_requests"`
 	BlockedRequests      int                 `json:"blocked_requests"`
 	OtherRequests        int                 `json:"other_requests"`
-	RevmuxRounds         int                 `json:"revmux_rounds"`
+	RevmuxRounds         *int                `json:"revmux_rounds"`
 	RevmuxRoundsKnown    int                 `json:"revmux_rounds_known_requests"`
 	RevmuxRoundsComplete bool                `json:"revmux_rounds_complete"`
-	CardReturns          int                 `json:"card_returns"`
+	CardReturns          *int                `json:"card_returns"`
 	CardReturnsKnown     int                 `json:"card_returns_known_requests"`
+	CardReturnsComplete  bool                `json:"card_returns_complete"`
+	UsageKnown           bool                `json:"usage_known"`
+	UsageKnownRequests   int                 `json:"usage_known_requests"`
+	UsageComplete        bool                `json:"usage_complete"`
+	ACPTurns             *int                `json:"acp_turns"`
 	Usage                UsageMetrics        `json:"usage"`
 	Derived              DerivedTokens       `json:"derived"`
 	Effort               *RoleEffortSummary  `json:"effort"`
@@ -630,7 +635,7 @@ type ReviewRoundSummary struct {
 
 // RequestReviewView aggregates revmux review rounds for one request.
 type RequestReviewView struct {
-	RoundsRecorded       int                  `json:"rounds_recorded"`
+	RoundsRecorded       *int                 `json:"rounds_recorded"`
 	RoundsKnown          bool                 `json:"rounds_known"`
 	RoundsComplete       bool                 `json:"rounds_complete"`
 	DetailsComplete      bool                 `json:"details_complete"`
@@ -674,6 +679,8 @@ type RequestAnalysis struct {
 	PeriodSlices      []PeriodSliceView       `json:"period_slices"`
 	LeadTimeMS        *int64                  `json:"lead_time_ms"`
 	OpenElapsedMS     *int64                  `json:"open_elapsed_ms"`
+	UsageKnown        bool                    `json:"usage_known"`
+	ACPTurns          *int                    `json:"acp_turns"`
 	Usage             UsageMetrics            `json:"usage"`
 	Derived           DerivedTokens           `json:"derived"`
 	Coordinator       RoleSnapshot            `json:"coordinator"`
@@ -695,9 +702,11 @@ type RequestAnalysis struct {
 
 // RoleSnapshot holds per-role figures for one request.
 type RoleSnapshot struct {
-	Usage   UsageMetrics  `json:"usage"`
-	Derived DerivedTokens `json:"derived"`
-	Effort  *EffortMetric `json:"effort"`
+	UsageKnown bool          `json:"usage_known"`
+	ACPTurns   *int          `json:"acp_turns"`
+	Usage      UsageMetrics  `json:"usage"`
+	Derived    DerivedTokens `json:"derived"`
+	Effort     *EffortMetric `json:"effort"`
 }
 
 // ProjectScopeView keeps `artelctl stats project` separate from request sums.
@@ -762,7 +771,7 @@ type StageSummary struct {
 
 // AggregateReviewView summarizes revmux rounds across all requests.
 type AggregateReviewView struct {
-	TotalRounds            int    `json:"total_rounds"`
+	TotalRounds            *int   `json:"total_rounds"`
 	RequestsWithRoundCount int    `json:"requests_with_round_count"`
 	RequestsWithDetail     int    `json:"requests_with_detail"`
 	RoundsComplete         bool   `json:"rounds_complete"`
@@ -801,6 +810,7 @@ type CohortComparison struct {
 	MultiRoundBlocked         CohortStats  `json:"multi_round_blocked"`
 	Other                     *CohortStats `json:"other,omitempty"`
 	ExcludedIncompleteReviews int          `json:"excluded_incomplete_reviews"`
+	ExcludedMissingUsage      int          `json:"excluded_missing_usage,omitempty"`
 	Caveat                    string       `json:"caveat"`
 }
 
@@ -817,7 +827,10 @@ type AttributionGap struct {
 // CompletenessReport summarizes telemetry coverage across counters, currencies,
 // review details, models, stages, and attribution gaps.
 type CompletenessReport struct {
-	TotalTurns            int              `json:"total_turns"`
+	UsageKnown            bool             `json:"usage_known"`
+	UsageKnownRequests    int              `json:"usage_known_requests"`
+	TotalRequests         int              `json:"total_requests"`
+	TotalTurns            *int             `json:"total_turns"`
 	ModelCallsCoverage    string           `json:"model_calls_coverage"`
 	InputTokensCoverage   string           `json:"input_tokens_coverage"`
 	OutputTokensCoverage  string           `json:"output_tokens_coverage"`
