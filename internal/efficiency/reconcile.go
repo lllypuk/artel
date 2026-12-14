@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 const maxEnumeratedMissingRounds = 32
@@ -402,4 +403,174 @@ func normalizeHistoricalState(state string) string {
 	default:
 		return strings.TrimSpace(state) + " (на конец периода)"
 	}
+}
+
+type agentValueKey struct {
+	role, adapter, profileKey, model, levelID, levelVal       string
+	hasAdapter, hasProfile, hasModel, hasLevelID, hasLevelVal bool
+}
+
+func makeAgentValueKey(k AgentGroupKey) agentValueKey {
+	var out agentValueKey
+	out.role = k.Role
+	if k.Adapter != nil {
+		out.hasAdapter, out.adapter = true, *k.Adapter
+	}
+	if k.ProfileKey != nil {
+		out.hasProfile, out.profileKey = true, *k.ProfileKey
+	}
+	if k.ConfiguredModel != nil {
+		out.hasModel, out.model = true, *k.ConfiguredModel
+	}
+	if k.ConfiguredLevelID != nil {
+		out.hasLevelID, out.levelID = true, *k.ConfiguredLevelID
+	}
+	if k.ConfiguredLevelValue != nil {
+		out.hasLevelVal, out.levelVal = true, *k.ConfiguredLevelValue
+	}
+	return out
+}
+
+// mergeRequestAgentsAcrossDisjointSlices merges AgentGroupStats belonging to
+// the same (role, adapter, profile, model, level) within one request's disjoint
+// chronological windows using mergeEffort(..., true) so clipped milliseconds
+// (including WallClockActiveMS) add cleanly while straddle-sensitive turn
+// counts are nulled rather than double-counted.
+func mergeRequestAgentsAcrossDisjointSlices(slices []*RequestMetricsReport) []AgentGroupStats {
+	byKey := make(map[agentValueKey]*AgentGroupStats)
+	var order []agentValueKey
+	for _, sl := range slices {
+		for _, g := range sl.Agents {
+			k := makeAgentValueKey(g.Key)
+			acc, ok := byKey[k]
+			if !ok {
+				copied := g
+				byKey[k] = &copied
+				order = append(order, k)
+				continue
+			}
+			acc.Usage = mergeUsage(acc.Usage, g.Usage)
+			acc.Effort = mergeEffort(acc.Effort, g.Effort, true)
+			acc.Reliability = mergeReliability(acc.Reliability, g.Reliability)
+		}
+	}
+	out := make([]AgentGroupStats, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byKey[k])
+	}
+	return out
+}
+
+type transitionPageSpan struct {
+	minVersion int64
+	maxVersion int64
+	nextAfter  int64
+}
+
+// evaluateTransitionPagination checks per-card pagination completeness on
+// `card_transitions` pages for requestID. Any page with next_after > 0 without
+// a continuation page at strictly higher card version marks the card's
+// transitions incomplete.
+func evaluateTransitionPagination(pages []LoadedArtifact, requestID string) (bool, []string) {
+	byCard := make(map[string][]transitionPageSpan)
+	maxByCard := make(map[string]int64)
+	for _, p := range pages {
+		if p.Kind != "card_transitions" {
+			continue
+		}
+		cardMin := make(map[string]int64)
+		cardMax := make(map[string]int64)
+		for _, tr := range p.Transitions {
+			if tr.RequestID != requestID {
+				continue
+			}
+			if prev, ok := cardMin[tr.CardID]; !ok || tr.Version < prev {
+				cardMin[tr.CardID] = tr.Version
+			}
+			if prev, ok := cardMax[tr.CardID]; !ok || tr.Version > prev {
+				cardMax[tr.CardID] = tr.Version
+			}
+		}
+		for cid, maxV := range cardMax {
+			byCard[cid] = append(byCard[cid], transitionPageSpan{
+				minVersion: cardMin[cid],
+				maxVersion: maxV,
+				nextAfter:  p.NextAfter,
+			})
+			if maxV > maxByCard[cid] {
+				maxByCard[cid] = maxV
+			}
+		}
+	}
+	var incompleteCards []string
+	for cid, spans := range byCard {
+		if !transitionSpansComplete(spans, maxByCard[cid]) {
+			incompleteCards = append(incompleteCards, cid)
+		}
+	}
+	sort.Strings(incompleteCards)
+	return len(incompleteCards) > 0, incompleteCards
+}
+
+func transitionSpansComplete(spans []transitionPageSpan, overallMax int64) bool {
+	if len(spans) == 0 {
+		return true
+	}
+	for _, sp := range spans {
+		if sp.nextAfter <= 0 {
+			continue
+		}
+		continued := false
+		for _, other := range spans {
+			if other.minVersion > sp.maxVersion {
+				continued = true
+				break
+			}
+		}
+		if !continued {
+			return false
+		}
+	}
+	for _, sp := range spans {
+		if sp.nextAfter == 0 && sp.maxVersion == overallMax {
+			return true
+		}
+	}
+	return false
+}
+
+// boundedCoversFullLifetime reports whether chronologically sorted bounded
+// slices form a proven, contiguous, non-overlapping partition covering at least
+// [request_start, latestFull.as_of) so they can safely supersede latestFull
+// without losing initial activity or double-counting.
+func boundedCoversFullLifetime(latestFull *RequestMetricsReport, bounded []*RequestMetricsReport) bool {
+	if len(bounded) < 2 || hasPairwiseReportWindowOverlap(bounded) {
+		return false
+	}
+	fullPW := parseWindow(latestFull.Window)
+	if !fullPW.valid {
+		return false
+	}
+	firstPW := parseWindow(bounded[0].Window)
+	lastPW := parseWindow(bounded[len(bounded)-1].Window)
+	if !firstPW.valid || !lastPW.valid {
+		return false
+	}
+	if firstPW.hasFrom {
+		created, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(latestFull.Flow.CreatedAt))
+		if err != nil || firstPW.from.After(created.UTC()) {
+			return false
+		}
+	}
+	if lastPW.effectiveEnd().Before(fullPW.asOf) {
+		return false
+	}
+	for i := 0; i+1 < len(bounded); i++ {
+		prevPW := parseWindow(bounded[i].Window)
+		nextPW := parseWindow(bounded[i+1].Window)
+		if !prevPW.valid || !nextPW.valid || !nextPW.hasFrom || nextPW.from.After(prevPW.effectiveEnd()) {
+			return false
+		}
+	}
+	return true
 }

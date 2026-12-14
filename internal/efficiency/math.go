@@ -23,6 +23,17 @@ var canonicalStages = []string{
 	"release",
 }
 
+func usagePtr(u UsageMetrics) *UsageMetrics {
+	return &u
+}
+
+func usageOrEmpty(u *UsageMetrics) UsageMetrics {
+	if u == nil {
+		return emptyUsage(0)
+	}
+	return *u
+}
+
 func intPtr(v int) *int {
 	return &v
 }

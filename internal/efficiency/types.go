@@ -560,27 +560,29 @@ type DerivedTokens struct {
 
 // AggregateTotals summarizes non-overlapping request-level totals across the dataset.
 type AggregateTotals struct {
-	Requests             int                 `json:"requests"`
-	ClosedRequests       int                 `json:"closed_requests"`
-	BlockedRequests      int                 `json:"blocked_requests"`
-	OtherRequests        int                 `json:"other_requests"`
-	RevmuxRounds         *int                `json:"revmux_rounds"`
-	RevmuxRoundsKnown    int                 `json:"revmux_rounds_known_requests"`
-	RevmuxRoundsComplete bool                `json:"revmux_rounds_complete"`
-	CardReturns          *int                `json:"card_returns"`
-	CardReturnsKnown     int                 `json:"card_returns_known_requests"`
-	CardReturnsComplete  bool                `json:"card_returns_complete"`
-	UsageKnown           bool                `json:"usage_known"`
-	UsageKnownRequests   int                 `json:"usage_known_requests"`
-	UsageComplete        bool                `json:"usage_complete"`
-	ACPTurns             *int                `json:"acp_turns"`
-	Usage                UsageMetrics        `json:"usage"`
-	Derived              DerivedTokens       `json:"derived"`
-	Effort               *RoleEffortSummary  `json:"effort"`
-	Waits                *WaitMetric         `json:"waits"`
-	Reliability          *ReliabilityMetrics `json:"reliability"`
-	RevmuxTokensNote     string              `json:"revmux_tokens_note"`
-	UnaggregatedReason   string              `json:"unaggregated_reason,omitempty"`
+	Requests                int                 `json:"requests"`
+	ClosedRequests          int                 `json:"closed_requests"`
+	BlockedRequests         int                 `json:"blocked_requests"`
+	OtherRequests           int                 `json:"other_requests"`
+	RevmuxRounds            *int                `json:"revmux_rounds"`
+	RevmuxRoundsKnown       int                 `json:"revmux_rounds_known_requests"`
+	RevmuxRoundsComplete    bool                `json:"revmux_rounds_complete"`
+	CardReturns             *int                `json:"card_returns"`
+	CardReturnsKnown        int                 `json:"card_returns_known_requests"`
+	CardReturnsComplete     bool                `json:"card_returns_complete"`
+	CardReturnsIncomplete   int                 `json:"card_returns_incomplete_requests,omitempty"`
+	UsageKnown              bool                `json:"usage_known"`
+	UsageKnownRequests      int                 `json:"usage_known_requests"`
+	UsageComplete           bool                `json:"usage_complete"`
+	CoordinatorScopeMissing int                 `json:"coordinator_scope_missing_requests,omitempty"`
+	ACPTurns                *int                `json:"acp_turns"`
+	Usage                   *UsageMetrics       `json:"usage"`
+	Derived                 DerivedTokens       `json:"derived"`
+	Effort                  *RoleEffortSummary  `json:"effort"`
+	Waits                   *WaitMetric         `json:"waits"`
+	Reliability             *ReliabilityMetrics `json:"reliability"`
+	RevmuxTokensNote        string              `json:"revmux_tokens_note"`
+	UnaggregatedReason      string              `json:"unaggregated_reason,omitempty"`
 }
 
 // PeriodSliceView describes one non-overlapping [from, to) slice of a request.
@@ -669,42 +671,45 @@ type ReworkCostAttribution struct {
 // RequestAnalysis represents one unified analyzed request (whether from full
 // `artelctl stats request` + `requests reviews` or compact summary input).
 type RequestAnalysis struct {
-	Key               string                  `json:"key"`
-	RequestID         string                  `json:"request_id,omitempty"`
-	ProjectID         string                  `json:"project_id,omitempty"`
-	Label             string                  `json:"label"`
-	SourceKind        string                  `json:"source_kind"`
-	Outcome           string                  `json:"outcome"`
-	Window            *MetricsWindow          `json:"window"`
-	PeriodSlices      []PeriodSliceView       `json:"period_slices"`
-	LeadTimeMS        *int64                  `json:"lead_time_ms"`
-	OpenElapsedMS     *int64                  `json:"open_elapsed_ms"`
-	UsageKnown        bool                    `json:"usage_known"`
-	ACPTurns          *int                    `json:"acp_turns"`
-	Usage             UsageMetrics            `json:"usage"`
-	Derived           DerivedTokens           `json:"derived"`
-	Coordinator       RoleSnapshot            `json:"coordinator"`
-	Developer         RoleSnapshot            `json:"developer"`
-	DevTokenShare     *float64                `json:"developer_total_tokens_share"`
-	Effort            *RoleEffortSummary      `json:"effort"`
-	Waits             *WaitMetric             `json:"waits"`
-	Quality           *QualityMetrics         `json:"quality"`
-	Autonomy          *RequestAutonomyMetrics `json:"autonomy"`
-	Reliability       *ReliabilityMetrics     `json:"reliability"`
-	CardReturns       *int                    `json:"card_returns"`
-	Cards             []CardAnalysis          `json:"cards"`
-	Reviews           RequestReviewView       `json:"reviews"`
-	ReworkAttribution ReworkCostAttribution   `json:"rework_attribution"`
-	TransitionCount   int                     `json:"transition_count"`
-	ReturnTransitions int                     `json:"return_transitions"`
-	Note              string                  `json:"note,omitempty"`
+	Key                   string                  `json:"key"`
+	RequestID             string                  `json:"request_id,omitempty"`
+	ProjectID             string                  `json:"project_id,omitempty"`
+	Label                 string                  `json:"label"`
+	SourceKind            string                  `json:"source_kind"`
+	Outcome               string                  `json:"outcome"`
+	Window                *MetricsWindow          `json:"window"`
+	PeriodSlices          []PeriodSliceView       `json:"period_slices"`
+	LeadTimeMS            *int64                  `json:"lead_time_ms"`
+	OpenElapsedMS         *int64                  `json:"open_elapsed_ms"`
+	UsageKnown            bool                    `json:"usage_known"`
+	UsageComplete         bool                    `json:"usage_complete"`
+	ACPTurns              *int                    `json:"acp_turns"`
+	Usage                 *UsageMetrics           `json:"usage"`
+	Derived               DerivedTokens           `json:"derived"`
+	Coordinator           RoleSnapshot            `json:"coordinator"`
+	Developer             RoleSnapshot            `json:"developer"`
+	DevTokenShare         *float64                `json:"developer_total_tokens_share"`
+	Effort                *RoleEffortSummary      `json:"effort"`
+	Waits                 *WaitMetric             `json:"waits"`
+	Quality               *QualityMetrics         `json:"quality"`
+	Autonomy              *RequestAutonomyMetrics `json:"autonomy"`
+	Reliability           *ReliabilityMetrics     `json:"reliability"`
+	CardReturns           *int                    `json:"card_returns"`
+	CardReturnsComplete   bool                    `json:"card_returns_complete"`
+	Cards                 []CardAnalysis          `json:"cards"`
+	Reviews               RequestReviewView       `json:"reviews"`
+	ReworkAttribution     ReworkCostAttribution   `json:"rework_attribution"`
+	TransitionCount       int                     `json:"transition_count"`
+	ReturnTransitions     int                     `json:"return_transitions"`
+	TransitionsIncomplete bool                    `json:"transitions_incomplete,omitempty"`
+	Note                  string                  `json:"note,omitempty"`
 }
 
 // RoleSnapshot holds per-role figures for one request.
 type RoleSnapshot struct {
 	UsageKnown bool          `json:"usage_known"`
 	ACPTurns   *int          `json:"acp_turns"`
-	Usage      UsageMetrics  `json:"usage"`
+	Usage      *UsageMetrics `json:"usage"`
 	Derived    DerivedTokens `json:"derived"`
 	Effort     *EffortMetric `json:"effort"`
 }
@@ -737,14 +742,18 @@ type AgentSliceView struct {
 
 // RoleBreakdown aggregates contribution across coordinator vs developer roles.
 type RoleBreakdown struct {
-	Role             string              `json:"role"`
-	TurnShare        *float64            `json:"turn_share"`
-	TotalTokensShare *float64            `json:"total_tokens_share"`
-	Usage            UsageMetrics        `json:"usage"`
-	Derived          DerivedTokens       `json:"derived"`
-	Effort           *EffortMetric       `json:"effort"`
-	Reliability      *ReliabilityMetrics `json:"reliability"`
-	Note             string              `json:"note,omitempty"`
+	Role               string              `json:"role"`
+	UsageKnown         bool                `json:"usage_known"`
+	UsageKnownRequests int                 `json:"usage_known_requests,omitempty"`
+	UsageComplete      bool                `json:"usage_complete"`
+	ACPTurns           *int                `json:"acp_turns"`
+	TurnShare          *float64            `json:"turn_share"`
+	TotalTokensShare   *float64            `json:"total_tokens_share"`
+	Usage              *UsageMetrics       `json:"usage"`
+	Derived            DerivedTokens       `json:"derived"`
+	Effort             *EffortMetric       `json:"effort"`
+	Reliability        *ReliabilityMetrics `json:"reliability"`
+	Note               string              `json:"note,omitempty"`
 }
 
 // ModelBreakdown aggregates contribution by (role, adapter, profile_key, model, level).
@@ -791,17 +800,21 @@ type AggregateReviewView struct {
 
 // CohortStats describes a subgroup of requests (e.g., 1-round closed vs multi-round blocked).
 type CohortStats struct {
-	Name             string       `json:"name"`
-	Requests         int          `json:"requests"`
-	RevmuxRounds     int          `json:"revmux_rounds"`
-	CardReturns      int          `json:"card_returns"`
-	ACPTurns         int          `json:"acp_turns"`
-	TurnShare        *float64     `json:"turn_share"`
-	TotalTokens      UsageCounter `json:"total_tokens"`
-	TotalTokensShare *float64     `json:"total_tokens_share"`
-	AvgTokensPerReq  *float64     `json:"avg_total_tokens_per_request"`
-	CoordAvgPerTurn  *float64     `json:"coordinator_avg_total_tokens_per_turn"`
-	DevAvgPerTurn    *float64     `json:"developer_avg_total_tokens_per_turn"`
+	Name                 string       `json:"name"`
+	Requests             int          `json:"requests"`
+	RevmuxRounds         *int         `json:"revmux_rounds"`
+	RevmuxRoundsKnown    int          `json:"revmux_rounds_known_requests"`
+	RevmuxRoundsComplete bool         `json:"revmux_rounds_complete"`
+	CardReturns          *int         `json:"card_returns"`
+	CardReturnsKnown     int          `json:"card_returns_known_requests"`
+	CardReturnsComplete  bool         `json:"card_returns_complete"`
+	ACPTurns             int          `json:"acp_turns"`
+	TurnShare            *float64     `json:"turn_share"`
+	TotalTokens          UsageCounter `json:"total_tokens"`
+	TotalTokensShare     *float64     `json:"total_tokens_share"`
+	AvgTokensPerReq      *float64     `json:"avg_total_tokens_per_request"`
+	CoordAvgPerTurn      *float64     `json:"coordinator_avg_total_tokens_per_turn"`
+	DevAvgPerTurn        *float64     `json:"developer_avg_total_tokens_per_turn"`
 }
 
 // CohortComparison compares closed low-round vs blocked/high-round requests.
@@ -827,27 +840,28 @@ type AttributionGap struct {
 // CompletenessReport summarizes telemetry coverage across counters, currencies,
 // review details, models, stages, and attribution gaps.
 type CompletenessReport struct {
-	UsageKnown            bool             `json:"usage_known"`
-	UsageKnownRequests    int              `json:"usage_known_requests"`
-	TotalRequests         int              `json:"total_requests"`
-	TotalTurns            *int             `json:"total_turns"`
-	ModelCallsCoverage    string           `json:"model_calls_coverage"`
-	InputTokensCoverage   string           `json:"input_tokens_coverage"`
-	OutputTokensCoverage  string           `json:"output_tokens_coverage"`
-	CachedReadCoverage    string           `json:"cached_read_coverage"`
-	CachedWriteCoverage   string           `json:"cached_write_coverage"`
-	ThoughtTokensCoverage string           `json:"thought_tokens_coverage"`
-	TotalTokensCoverage   string           `json:"total_tokens_coverage"`
-	CostCoverage          string           `json:"cost_coverage"`
-	CurrenciesObserved    []string         `json:"currencies_observed"`
-	HasEffortData         bool             `json:"has_effort_data"`
-	HasWaitData           bool             `json:"has_wait_data"`
-	HasStageTimeData      bool             `json:"has_stage_time_data"`
-	HasModelBreakdown     bool             `json:"has_model_breakdown"`
-	HasReviewRoundDetails bool             `json:"has_review_round_details"`
-	HasReworkWindowSlices bool             `json:"has_rework_window_slices"`
-	HasOverflow           bool             `json:"has_overflow"`
-	Gaps                  []AttributionGap `json:"gaps"`
+	UsageKnown              bool             `json:"usage_known"`
+	UsageKnownRequests      int              `json:"usage_known_requests"`
+	CoordinatorScopeMissing int              `json:"coordinator_scope_missing_requests,omitempty"`
+	TotalRequests           int              `json:"total_requests"`
+	TotalTurns              *int             `json:"total_turns"`
+	ModelCallsCoverage      string           `json:"model_calls_coverage"`
+	InputTokensCoverage     string           `json:"input_tokens_coverage"`
+	OutputTokensCoverage    string           `json:"output_tokens_coverage"`
+	CachedReadCoverage      string           `json:"cached_read_coverage"`
+	CachedWriteCoverage     string           `json:"cached_write_coverage"`
+	ThoughtTokensCoverage   string           `json:"thought_tokens_coverage"`
+	TotalTokensCoverage     string           `json:"total_tokens_coverage"`
+	CostCoverage            string           `json:"cost_coverage"`
+	CurrenciesObserved      []string         `json:"currencies_observed"`
+	HasEffortData           bool             `json:"has_effort_data"`
+	HasWaitData             bool             `json:"has_wait_data"`
+	HasStageTimeData        bool             `json:"has_stage_time_data"`
+	HasModelBreakdown       bool             `json:"has_model_breakdown"`
+	HasReviewRoundDetails   bool             `json:"has_review_round_details"`
+	HasReworkWindowSlices   bool             `json:"has_rework_window_slices"`
+	HasOverflow             bool             `json:"has_overflow"`
+	Gaps                    []AttributionGap `json:"gaps"`
 }
 
 // ExperimentCriteria defines how to test an optimization safely without automatic changes.

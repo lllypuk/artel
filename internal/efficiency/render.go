@@ -161,14 +161,25 @@ func writeRequestsSection(b *strings.Builder, report *AnalysisReport, md bool) {
 	fmt.Fprintf(b, "\nПримечание: %s\n", sanitizeInline(report.Totals.Derived.RemainderNote))
 }
 
+func formatRequestReturnsShort(r RequestAnalysis) string {
+	if r.CardReturns == nil {
+		return "нет данных"
+	}
+	if !r.CardReturnsComplete {
+		return fmt.Sprintf("наблюдаемо %d (неполн.)", *r.CardReturns)
+	}
+	return strconv.Itoa(*r.CardReturns)
+}
+
 func writeRequestsMarkdown(b *strings.Builder, report *AnalysisReport) {
 	fmt.Fprintln(b, "| Запрос | Исход | Раунды revmux | Возвраты | Ходы ACP (коорд./разраб.) | total_tokens | cached_read (% от total) | Разность (total - cached_read) | Доля разраб. (total) | Стоимость |")
 	fmt.Fprintln(b, "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
 	for _, r := range report.Requests {
 		roundsStr := formatRequestRoundsShort(r.Reviews)
-		if !r.UsageKnown {
+		returnsStr := formatRequestReturnsShort(r)
+		if !r.UsageKnown || r.Usage == nil {
 			fmt.Fprintf(b, "| %s | %s | %s | %s | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных |\n",
-				escapeMDCell(r.Label), escapeMDCell(r.Outcome), escapeMDCell(roundsStr), formatOptionalInt(r.CardReturns))
+				escapeMDCell(r.Label), escapeMDCell(r.Outcome), escapeMDCell(roundsStr), escapeMDCell(returnsStr))
 			continue
 		}
 		cachedCell := formatCounterShort(r.Usage.CachedReadTokens)
@@ -176,7 +187,7 @@ func writeRequestsMarkdown(b *strings.Builder, report *AnalysisReport) {
 			cachedCell = fmt.Sprintf("%s (%.2f%%)", cachedCell, 100**r.Derived.CachedReadShareOfTotal)
 		}
 		fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-			escapeMDCell(r.Label), escapeMDCell(r.Outcome), escapeMDCell(roundsStr), formatOptionalInt(r.CardReturns),
+			escapeMDCell(r.Label), escapeMDCell(r.Outcome), escapeMDCell(roundsStr), escapeMDCell(returnsStr),
 			escapeMDCell(formatRequestTurnsMD(r)),
 			formatCounterShort(r.Usage.TotalTokens), escapeMDCell(cachedCell), formatOptionalInt64(r.Derived.NonCachedReadRemainder),
 			formatOptionalPercent(r.DevTokenShare), escapeMDCell(formatCostInline(r.Usage.Cost)))
@@ -190,7 +201,7 @@ func writeTotalsMarkdownRow(b *strings.Builder, report *AnalysisReport) {
 	totRoundsStr := formatTotalRoundsShort(tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.Requests, tot.RevmuxRoundsComplete)
 	totReturnsStr := formatTotalReturnsShort(tot)
 	label := formatTotalsMDLabel(tot, scope)
-	if !tot.UsageKnown {
+	if !tot.UsageKnown || tot.Usage == nil {
 		fmt.Fprintf(b, "| %s | закрыто: %d, блок.: %d | %s | %s | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных |\n",
 			escapeMDCell(label), tot.ClosedRequests, tot.BlockedRequests, escapeMDCell(totRoundsStr), escapeMDCell(totReturnsStr))
 		return
@@ -200,17 +211,17 @@ func writeTotalsMarkdownRow(b *strings.Builder, report *AnalysisReport) {
 		totCached = fmt.Sprintf("%s (%.2f%%)", totCached, 100**tot.Derived.CachedReadShareOfTotal)
 	}
 	coord, dev := findRole(report.Roles, "coordinator"), findRole(report.Roles, "developer")
-	coordT, devT := 0, 0
+	var coordT, devT *int
 	var devShare *float64
-	if coord != nil {
-		coordT = coord.Usage.ACPTurns
+	if coord != nil && coord.UsageKnown {
+		coordT = coord.ACPTurns
 	}
-	if dev != nil {
-		devT = dev.Usage.ACPTurns
+	if dev != nil && dev.UsageKnown {
+		devT = dev.ACPTurns
 		devShare = dev.TotalTokensShare
 	}
 	totTokensCell := formatCounterShort(tot.Usage.TotalTokens)
-	if scope == "requests" && !tot.UsageComplete {
+	if (scope == "requests" && !tot.UsageComplete) || scope == "task_only" {
 		totTokensCell = "наблюдаемо " + totTokensCell
 	}
 	fmt.Fprintf(b, "| %s | закрыто: %d, блок.: %d | %s | %s | %s | %s | %s | %s | %s | %s |\n",
@@ -225,7 +236,7 @@ func writeTotalsTextLine(b *strings.Builder, report *AnalysisReport) {
 	scope := report.Scope.UsageSourceScope
 	totRoundsStr := formatTotalRoundsShort(tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.Requests, tot.RevmuxRoundsComplete)
 	totReturnsStr := formatTotalReturnsShort(tot)
-	if !tot.UsageKnown {
+	if !tot.UsageKnown || tot.Usage == nil {
 		fmt.Fprintf(b, "ИТОГО (%d запросов; закрыто=%d, блокировка=%d): ходов ACP=нет данных, раундов revmux=%s, возвратов=%s, total_tokens=нет данных, cached_read=нет данных, разность=нет данных, стоимость=нет данных.\n",
 			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, totRoundsStr, totReturnsStr)
 		return
@@ -237,8 +248,15 @@ func writeTotalsTextLine(b *strings.Builder, report *AnalysisReport) {
 		header = fmt.Sprintf("ИТОГО (запросов в списке: %d, закрыто=%d, блокировка=%d; usage из stats project отдельно от истории ревью)", tot.Requests, tot.ClosedRequests, tot.BlockedRequests)
 	case scope == "agent_slice_fallback" && tot.Requests > 0:
 		header = fmt.Sprintf("ИТОГО (запросов в списке: %d, закрыто=%d, блокировка=%d; usage из stats agents отдельно от истории ревью)", tot.Requests, tot.ClosedRequests, tot.BlockedRequests)
+	case scope == "task_only":
+		header = fmt.Sprintf("ИТОГО (%d запросов; закрыто=%d, блокировка=%d; только stats task — область координатора отсутствует)", tot.Requests, tot.ClosedRequests, tot.BlockedRequests)
+		totalFieldName = "наблюдаемо total_tokens"
 	case scope == "requests" && !tot.UsageComplete:
-		header = fmt.Sprintf("ИТОГО (%d запросов; закрыто=%d, блокировка=%d; неполный охват usage: %d/%d запр.)", tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.UsageKnownRequests, tot.Requests)
+		if tot.CoordinatorScopeMissing > 0 {
+			header = fmt.Sprintf("ИТОГО (%d запросов; закрыто=%d, блокировка=%d; неполный охват usage: %d/%d запр., %d только stats task)", tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.UsageKnownRequests, tot.Requests, tot.CoordinatorScopeMissing)
+		} else {
+			header = fmt.Sprintf("ИТОГО (%d запросов; закрыто=%d, блокировка=%d; неполный охват usage: %d/%d запр.)", tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.UsageKnownRequests, tot.Requests)
+		}
 		totalFieldName = "наблюдаемо total_tokens"
 	}
 	fmt.Fprintf(b, "%s: ходов ACP=%s, раундов revmux=%s, возвратов=%s, %s=%s, cached_read=%s (%s), разность=%s, стоимость=%s.\n",
@@ -254,6 +272,8 @@ func formatTotalsMDLabel(tot AggregateTotals, scope string) string {
 		return fmt.Sprintf("**Итого (%d запр.; usage: stats project)**", tot.Requests)
 	case scope == "agent_slice_fallback" && tot.Requests > 0:
 		return fmt.Sprintf("**Итого (%d запр.; usage: stats agents)**", tot.Requests)
+	case scope == "task_only":
+		return fmt.Sprintf("**Итого (%d; только stats task)**", tot.Requests)
 	case scope == "requests" && !tot.UsageComplete:
 		return fmt.Sprintf("**Итого (%d; usage %d/%d запр.)**", tot.Requests, tot.UsageKnownRequests, tot.Requests)
 	default:
@@ -262,27 +282,27 @@ func formatTotalsMDLabel(tot AggregateTotals, scope string) string {
 }
 
 func formatRequestTurnsMD(r RequestAnalysis) string {
-	if !r.UsageKnown {
+	if !r.UsageKnown || r.Usage == nil {
 		return "нет данных"
 	}
 	if !r.Coordinator.UsageKnown {
-		return fmt.Sprintf("наблюдаемо %d (нет данных / %d)", r.Usage.ACPTurns, r.Developer.Usage.ACPTurns)
+		return fmt.Sprintf("наблюдаемо %d (нет данных / %s)", r.Usage.ACPTurns, formatOptionalInt(r.Developer.ACPTurns))
 	}
-	return fmt.Sprintf("%d (%d / %d)", r.Usage.ACPTurns, r.Coordinator.Usage.ACPTurns, r.Developer.Usage.ACPTurns)
+	return fmt.Sprintf("%d (%s / %s)", r.Usage.ACPTurns, formatOptionalInt(r.Coordinator.ACPTurns), formatOptionalInt(r.Developer.ACPTurns))
 }
 
 func formatRequestTurnsText(r RequestAnalysis) string {
-	if !r.UsageKnown {
+	if !r.UsageKnown || r.Usage == nil {
 		return "нет данных (коорд.=нет данных, разраб.=нет данных)"
 	}
 	if !r.Coordinator.UsageKnown {
-		return fmt.Sprintf("наблюдаемо %d (коорд.=нет данных, разраб.=%d)", r.Usage.ACPTurns, r.Developer.Usage.ACPTurns)
+		return fmt.Sprintf("наблюдаемо %d (коорд.=нет данных, разраб.=%s)", r.Usage.ACPTurns, formatOptionalInt(r.Developer.ACPTurns))
 	}
-	return fmt.Sprintf("%d (коорд.=%d, разраб.=%d)", r.Usage.ACPTurns, r.Coordinator.Usage.ACPTurns, r.Developer.Usage.ACPTurns)
+	return fmt.Sprintf("%d (коорд.=%s, разраб.=%s)", r.Usage.ACPTurns, formatOptionalInt(r.Coordinator.ACPTurns), formatOptionalInt(r.Developer.ACPTurns))
 }
 
 func formatTotalTurnsText(tot AggregateTotals, scope string) string {
-	if !tot.UsageKnown {
+	if !tot.UsageKnown || tot.Usage == nil {
 		return "нет данных"
 	}
 	switch {
@@ -290,26 +310,34 @@ func formatTotalTurnsText(tot AggregateTotals, scope string) string {
 		return fmt.Sprintf("%d (stats project)", tot.Usage.ACPTurns)
 	case scope == "agent_slice_fallback" && tot.Requests > 0:
 		return fmt.Sprintf("%d (stats agents)", tot.Usage.ACPTurns)
+	case scope == "task_only":
+		return fmt.Sprintf("наблюдаемо %d (только разраб., %d/%d запр.)", tot.Usage.ACPTurns, tot.UsageKnownRequests, tot.Requests)
 	case scope == "requests" && !tot.UsageComplete:
+		if tot.CoordinatorScopeMissing > 0 {
+			return fmt.Sprintf("наблюдаемо %d (%d/%d запр.; без коорд. у %d)", tot.Usage.ACPTurns, tot.UsageKnownRequests, tot.Requests, tot.CoordinatorScopeMissing)
+		}
 		return fmt.Sprintf("наблюдаемо %d (%d/%d запр.)", tot.Usage.ACPTurns, tot.UsageKnownRequests, tot.Requests)
 	default:
 		return strconv.Itoa(tot.Usage.ACPTurns)
 	}
 }
 
-func formatTotalTurnsMD(tot AggregateTotals, scope string, coordT, devT int) string {
-	if !tot.UsageKnown {
+func formatTotalTurnsMD(tot AggregateTotals, scope string, coordT, devT *int) string {
+	if !tot.UsageKnown || tot.Usage == nil {
 		return "нет данных"
 	}
+	cStr, dStr := formatOptionalInt(coordT), formatOptionalInt(devT)
 	switch {
 	case scope == "project_fallback" && tot.Requests > 0:
-		return fmt.Sprintf("%d (%d / %d; stats project)", tot.Usage.ACPTurns, coordT, devT)
+		return fmt.Sprintf("%d (%s / %s; stats project)", tot.Usage.ACPTurns, cStr, dStr)
 	case scope == "agent_slice_fallback" && tot.Requests > 0:
-		return fmt.Sprintf("%d (%d / %d; stats agents)", tot.Usage.ACPTurns, coordT, devT)
+		return fmt.Sprintf("%d (%s / %s; stats agents)", tot.Usage.ACPTurns, cStr, dStr)
+	case scope == "task_only":
+		return fmt.Sprintf("наблюдаемо %d (нет данных / %s; только stats task)", tot.Usage.ACPTurns, dStr)
 	case scope == "requests" && !tot.UsageComplete:
-		return fmt.Sprintf("наблюдаемо %d (%d / %d; %d/%d запр.)", tot.Usage.ACPTurns, coordT, devT, tot.UsageKnownRequests, tot.Requests)
+		return fmt.Sprintf("наблюдаемо %d (%s / %s; %d/%d запр.)", tot.Usage.ACPTurns, cStr, dStr, tot.UsageKnownRequests, tot.Requests)
 	default:
-		return fmt.Sprintf("%d (%d / %d)", tot.Usage.ACPTurns, coordT, devT)
+		return fmt.Sprintf("%d (%s / %s)", tot.Usage.ACPTurns, cStr, dStr)
 	}
 }
 
@@ -318,6 +346,9 @@ func formatTotalReturnsShort(tot AggregateTotals) string {
 		return "нет данных"
 	}
 	if !tot.CardReturnsComplete && tot.Requests > 0 {
+		if tot.CardReturnsIncomplete > 0 && tot.CardReturnsKnown == tot.Requests {
+			return fmt.Sprintf("наблюдаемо %d (неполн., stats task)", *tot.CardReturns)
+		}
 		return fmt.Sprintf("наблюдаемо %d (%d/%d запр.)", *tot.CardReturns, tot.CardReturnsKnown, tot.Requests)
 	}
 	return strconv.Itoa(*tot.CardReturns)
@@ -353,10 +384,13 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 	}
 	fmt.Fprintf(b, "- %s [%s | %s]: ходы ACP=%s, раунды revmux=%s, возвраты=%s\n",
 		sanitizeInline(r.Label), sanitizeInline(r.Outcome), sanitizeInline(r.SourceKind),
-		formatRequestTurnsText(r), roundsStr, formatOptionalInt(r.CardReturns))
-	if !r.UsageKnown {
+		formatRequestTurnsText(r), roundsStr, formatRequestReturnsShort(r))
+	if !r.UsageKnown || r.Usage == nil {
 		fmt.Fprintln(b, "  токены: нет данных (отчёт stats request отсутствует)")
 		fmt.Fprintln(b, "  роли: коорд.=нет данных | разраб.=нет данных")
+		if r.TransitionsIncomplete {
+			fmt.Fprintf(b, "  переходы: наблюдаемо %d (возвратов по переходам: %d; история переходов неполная, next_after>0)\n", r.TransitionCount, r.ReturnTransitions)
+		}
 		return
 	}
 	fmt.Fprintf(b, "  токены: total=%s, cached_read=%s (%s), разность=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s\n",
@@ -365,10 +399,15 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 		formatCounterShort(r.Usage.InputTokens), formatCounterShort(r.Usage.OutputTokens),
 		formatCounterShort(r.Usage.CachedWriteTokens), formatCounterShort(r.Usage.ThoughtTokens),
 		formatCounterShort(r.Usage.ModelCalls), formatCostInline(r.Usage.Cost))
-	fmt.Fprintf(b, "  роли: коорд.=%s (%s/ход) | разраб.=%s (%s/ход, доля %s)\n",
-		formatCounterShort(r.Coordinator.Usage.TotalTokens), formatOptionalFloat(r.Coordinator.Derived.AvgTotalTokensPerTurn, 0),
-		formatCounterShort(r.Developer.Usage.TotalTokens), formatOptionalFloat(r.Developer.Derived.AvgTotalTokensPerTurn, 0),
-		formatOptionalPercent(r.DevTokenShare))
+	coordRoleText := "нет данных (область координатора отсутствует)"
+	if r.Coordinator.UsageKnown && r.Coordinator.Usage != nil {
+		coordRoleText = fmt.Sprintf("%s (%s/ход)", formatCounterShort(r.Coordinator.Usage.TotalTokens), formatOptionalFloat(r.Coordinator.Derived.AvgTotalTokensPerTurn, 0))
+	}
+	devRoleText := "нет данных"
+	if r.Developer.UsageKnown && r.Developer.Usage != nil {
+		devRoleText = fmt.Sprintf("%s (%s/ход, доля %s)", formatCounterShort(r.Developer.Usage.TotalTokens), formatOptionalFloat(r.Developer.Derived.AvgTotalTokensPerTurn, 0), formatOptionalPercent(r.DevTokenShare))
+	}
+	fmt.Fprintf(b, "  роли: коорд.=%s | разраб.=%s\n", coordRoleText, devRoleText)
 	if r.Effort != nil || r.Waits != nil {
 		fmt.Fprintf(b, "  время: lead_time=%s, активная работа(effort)=%s (коорд.=%s, разраб.=%s), ожидания людей=%s (owner=%s, blocked=%s, пересечение=%s)\n",
 			formatOptionalDurationMS(r.LeadTimeMS), formatEffortPtr(r.Effort),
@@ -379,6 +418,31 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 		rw := r.ReworkAttribution.ReworkWindowSliceUsage
 		fmt.Fprintf(b, "  оценка окна после раунда 1 (может включать и иные ходы): ходы=%d, total_tokens=%s, cached_read=%s, стоимость=%s\n",
 			rw.ACPTurns, formatCounterShort(rw.TotalTokens), formatCounterShort(rw.CachedReadTokens), formatCostInline(rw.Cost))
+	}
+	if r.TransitionsIncomplete {
+		fmt.Fprintf(b, "  переходы: наблюдаемо %d (возвратов по переходам: %d; история переходов неполная, next_after>0)\n", r.TransitionCount, r.ReturnTransitions)
+	}
+}
+
+func writeRolesScopeNote(b *strings.Builder, report *AnalysisReport, md bool) {
+	note := ""
+	switch {
+	case report.Scope.UsageSourceScope == "task_only":
+		note = "Примечание: переданы только отчёты stats task (уровень карточек разработчика); область координатора отсутствует, доли ролей не рассчитываются."
+	case report.Scope.UsageSourceScope == "requests" && report.Totals.CoordinatorScopeMissing > 0:
+		note = fmt.Sprintf("Примечание: для %d из %d запросов переданы только отчёты stats task без области координатора; вклад координатора неполный, доли ролей не рассчитываются.", report.Totals.CoordinatorScopeMissing, report.Totals.Requests)
+	case report.Scope.UsageSourceScope == "requests" && !report.Totals.UsageComplete && report.Totals.Requests > 0:
+		note = fmt.Sprintf("Примечание: вклад ролей рассчитан только по наблюдаемым запросам с метриками usage (%d из %d запросов).", report.Totals.UsageKnownRequests, report.Totals.Requests)
+	case report.Scope.UsageSourceScope == "project_fallback" && report.Totals.Requests > 0:
+		note = "Примечание: вклад ролей взят из проектного среза stats project (отдельно от истории ревью)."
+	case report.Scope.UsageSourceScope == "agent_slice_fallback" && report.Totals.Requests > 0:
+		note = "Примечание: вклад ролей взят из одиночного среза stats agents (отдельно от истории ревью)."
+	}
+	if note != "" {
+		fmt.Fprintln(b, note)
+		if md {
+			fmt.Fprintln(b)
+		}
 	}
 }
 
@@ -392,33 +456,25 @@ func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 		fmt.Fprintln(b, "Нет данных о вкладе ролей (в переданных файлах отсутствуют отчёты artelctl stats / сводки запросов).")
 		return
 	}
-	switch {
-	case report.Scope.UsageSourceScope == "requests" && !report.Totals.UsageComplete && report.Totals.Requests > 0:
-		fmt.Fprintf(b, "Примечание: вклад ролей рассчитан только по наблюдаемым запросам с метриками usage (%d из %d запросов).\n", report.Totals.UsageKnownRequests, report.Totals.Requests)
-		if md {
-			fmt.Fprintln(b)
-		}
-	case report.Scope.UsageSourceScope == "project_fallback" && report.Totals.Requests > 0:
-		fmt.Fprintln(b, "Примечание: вклад ролей взят из проектного среза stats project (отдельно от истории ревью).")
-		if md {
-			fmt.Fprintln(b)
-		}
-	case report.Scope.UsageSourceScope == "agent_slice_fallback" && report.Totals.Requests > 0:
-		fmt.Fprintln(b, "Примечание: вклад ролей взят из одиночного среза stats agents (отдельно от истории ревью).")
-		if md {
-			fmt.Fprintln(b)
-		}
-	}
+	writeRolesScopeNote(b, report, md)
 	if md {
 		fmt.Fprintln(b, "| Роль | Ходы ACP (доля) | model_calls | input | output | cached_read (% от total) | cached_write | thought | total_tokens (доля) | Разность (total - cached_read) | Среднее total/ход | Стоимость |")
 		fmt.Fprintln(b, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
 		for _, r := range report.Roles {
+			if !r.UsageKnown || r.Usage == nil {
+				fmt.Fprintf(b, "| %s | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных |\n", roleLabelRU(r.Role))
+				continue
+			}
 			cachedCell := formatCounterShort(r.Usage.CachedReadTokens)
 			if r.Derived.CachedReadShareOfTotal != nil {
 				cachedCell = fmt.Sprintf("%s (%.2f%%)", cachedCell, 100**r.Derived.CachedReadShareOfTotal)
 			}
-			fmt.Fprintf(b, "| %s | %d (%s) | %s | %s | %s | %s | %s | %s | %s (%s) | %s | %s | %s |\n",
-				roleLabelRU(r.Role), r.Usage.ACPTurns, formatOptionalPercent(r.TurnShare),
+			turnsCell := fmt.Sprintf("%d (%s)", r.Usage.ACPTurns, formatOptionalPercent(r.TurnShare))
+			if !r.UsageComplete && report.Totals.Requests > 0 && r.UsageKnownRequests > 0 {
+				turnsCell = fmt.Sprintf("наблюдаемо %d (%d/%d запр.)", r.Usage.ACPTurns, r.UsageKnownRequests, report.Totals.Requests)
+			}
+			fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s (%s) | %s | %s | %s |\n",
+				roleLabelRU(r.Role), escapeMDCell(turnsCell),
 				formatCounterShort(r.Usage.ModelCalls), formatCounterShort(r.Usage.InputTokens),
 				formatCounterShort(r.Usage.OutputTokens), cachedCell,
 				formatCounterShort(r.Usage.CachedWriteTokens), formatCounterShort(r.Usage.ThoughtTokens),
@@ -429,8 +485,20 @@ func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 		return
 	}
 	for _, r := range report.Roles {
+		if !r.UsageKnown || r.Usage == nil {
+			note := sanitizeInline(r.Note)
+			if note == "" {
+				note = "данные по роли отсутствуют"
+			}
+			fmt.Fprintf(b, "- %s: нет данных (%s)\n", roleLabelRU(r.Role), note)
+			continue
+		}
+		roleHeader := roleLabelRU(r.Role)
+		if !r.UsageComplete && report.Totals.Requests > 0 && r.UsageKnownRequests > 0 {
+			roleHeader = fmt.Sprintf("%s (наблюдаемо по %d/%d запр.)", roleHeader, r.UsageKnownRequests, report.Totals.Requests)
+		}
 		fmt.Fprintf(b, "- %s: ходы=%d (%s), total_tokens=%s (доля %s, среднее %s/ход), cached_read=%s (%s), разность=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s",
-			roleLabelRU(r.Role), r.Usage.ACPTurns, formatOptionalPercent(r.TurnShare),
+			roleHeader, r.Usage.ACPTurns, formatOptionalPercent(r.TurnShare),
 			formatCounterShort(r.Usage.TotalTokens), formatOptionalPercent(r.TotalTokensShare),
 			formatOptionalFloat(r.Derived.AvgTotalTokensPerTurn, 0), formatCounterShort(r.Usage.CachedReadTokens),
 			formatOptionalPercent(r.Derived.CachedReadShareOfTotal), formatOptionalInt64(r.Derived.NonCachedReadRemainder),
@@ -563,6 +631,26 @@ func writeStagesAndReviewsSection(b *strings.Builder, report *AnalysisReport, md
 	}
 }
 
+func formatCohortRoundsCell(c CohortStats) string {
+	if c.RevmuxRounds == nil {
+		return "нет данных"
+	}
+	if !c.RevmuxRoundsComplete {
+		return fmt.Sprintf("наблюдаемо %d (%d/%d запр.)", *c.RevmuxRounds, c.RevmuxRoundsKnown, c.Requests)
+	}
+	return strconv.Itoa(*c.RevmuxRounds)
+}
+
+func formatCohortReturnsCell(c CohortStats) string {
+	if c.CardReturns == nil {
+		return "нет данных"
+	}
+	if !c.CardReturnsComplete {
+		return fmt.Sprintf("наблюдаемо %d (%d/%d запр.)", *c.CardReturns, c.CardReturnsKnown, c.Requests)
+	}
+	return strconv.Itoa(*c.CardReturns)
+}
+
 func writeCohortSection(b *strings.Builder, report *AnalysisReport, md bool) {
 	if report.CohortCompare == nil {
 		return
@@ -576,8 +664,8 @@ func writeCohortSection(b *strings.Builder, report *AnalysisReport, md bool) {
 		fmt.Fprintln(b, "| Когорта | Запросов | Раундов revmux | Возвратов | Ходы ACP (доля) | total_tokens (доля) | Среднее total/запрос | Среднее коорд./ход | Среднее разраб./ход |")
 		fmt.Fprintln(b, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 		for _, c := range cohorts {
-			fmt.Fprintf(b, "| %s | %d | %d | %d | %d (%s) | %s (%s) | %s | %s | %s |\n",
-				escapeMDCell(c.Name), c.Requests, c.RevmuxRounds, c.CardReturns,
+			fmt.Fprintf(b, "| %s | %d | %s | %s | %d (%s) | %s (%s) | %s | %s | %s |\n",
+				escapeMDCell(c.Name), c.Requests, escapeMDCell(formatCohortRoundsCell(c)), escapeMDCell(formatCohortReturnsCell(c)),
 				c.ACPTurns, formatOptionalPercent(c.TurnShare),
 				formatCounterShort(c.TotalTokens), formatOptionalPercent(c.TotalTokensShare),
 				formatOptionalFloat(c.AvgTokensPerReq, 0), formatOptionalFloat(c.CoordAvgPerTurn, 0),
@@ -585,8 +673,8 @@ func writeCohortSection(b *strings.Builder, report *AnalysisReport, md bool) {
 		}
 	} else {
 		for _, c := range cohorts {
-			fmt.Fprintf(b, "- %s: запросов=%d, раундов=%d, возвратов=%d, ходы=%d (%s), total_tokens=%s (%s), среднее/запрос=%s, коорд./ход=%s, разраб./ход=%s\n",
-				sanitizeInline(c.Name), c.Requests, c.RevmuxRounds, c.CardReturns,
+			fmt.Fprintf(b, "- %s: запросов=%d, раундов=%s, возвратов=%s, ходы=%d (%s), total_tokens=%s (%s), среднее/запрос=%s, коорд./ход=%s, разраб./ход=%s\n",
+				sanitizeInline(c.Name), c.Requests, formatCohortRoundsCell(c), formatCohortReturnsCell(c),
 				c.ACPTurns, formatOptionalPercent(c.TurnShare),
 				formatCounterShort(c.TotalTokens), formatOptionalPercent(c.TotalTokensShare),
 				formatOptionalFloat(c.AvgTokensPerReq, 0), formatOptionalFloat(c.CoordAvgPerTurn, 0),
@@ -608,8 +696,14 @@ func writeCompletenessSection(b *strings.Builder, report *AnalysisReport, md boo
 		fmt.Fprintf(b, "- Покрытие счётчиков (ходов ACP=%d из stats project; отчёты stats request отсутствуют для %d запросов):\n", *c.TotalTurns, tot.Requests)
 	case scope == "agent_slice_fallback" && tot.Requests > 0:
 		fmt.Fprintf(b, "- Покрытие счётчиков (ходов ACP=%d из stats agents; отчёты stats request отсутствуют для %d запросов):\n", *c.TotalTurns, tot.Requests)
+	case scope == "task_only":
+		fmt.Fprintf(b, "- Покрытие счётчиков (наблюдаемо ходов ACP=%d только по карточкам разработчика stats task; область координатора отсутствует для %d запросов):\n", *c.TotalTurns, tot.CoordinatorScopeMissing)
 	case scope == "requests" && !tot.UsageComplete && tot.Requests > 0:
-		fmt.Fprintf(b, "- Покрытие счётчиков (наблюдаемо ходов ACP=%d по %d из %d запросов; отчёты stats отсутствуют для %d запросов):\n", *c.TotalTurns, tot.UsageKnownRequests, tot.Requests, tot.Requests-tot.UsageKnownRequests)
+		if tot.CoordinatorScopeMissing > 0 {
+			fmt.Fprintf(b, "- Покрытие счётчиков (наблюдаемо ходов ACP=%d по %d из %d запросов; для %d запросов отсутствует область координатора stats task):\n", *c.TotalTurns, tot.UsageKnownRequests, tot.Requests, tot.CoordinatorScopeMissing)
+		} else {
+			fmt.Fprintf(b, "- Покрытие счётчиков (наблюдаемо ходов ACP=%d по %d из %d запросов; отчёты stats отсутствуют для %d запросов):\n", *c.TotalTurns, tot.UsageKnownRequests, tot.Requests, tot.Requests-tot.UsageKnownRequests)
+		}
 	default:
 		fmt.Fprintf(b, "- Покрытие счётчиков (всего ходов ACP=%d):\n", *c.TotalTurns)
 	}
@@ -670,6 +764,8 @@ func usageSourceScopeLabel(scope string) string {
 	switch scope {
 	case "requests":
 		return "отчёты/сводки запросов"
+	case "task_only":
+		return "только карточки stats task (область координатора отсутствует)"
 	case "project_fallback":
 		return "stats project (история ревью агрегирована отдельно)"
 	case "agent_slice_fallback":

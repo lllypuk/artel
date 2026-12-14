@@ -246,14 +246,15 @@ func TestRound2UnboundedAsOfGapAndOverlap(t *testing.T) {
 		t.Fatalf("expected post-round-1 window estimate of 3 turns, got %+v", repDisj.Requests[0].ReworkAttribution)
 	}
 
-	// 2. Straddling window [10:30, 11:30) crossing earlySnap as_of=11:00 MUST NOT be summed!
+	// 2. Straddling window [10:30, 11:30) crossing earlySnap as_of=11:00 MUST NOT be summed
+	// and MUST preserve the full snapshot (2 turns) as base total while keeping the window separately!
 	straddleDir := t.TempDir()
 	straddleWin := makeMinimalRequestReport(reqID, "2026-12-14T10:30:00Z", "2026-12-14T11:30:00Z", "2026-12-14T12:00:00Z", 4, 4000)
 	writeJSONFile(t, filepath.Join(straddleDir, "early.json"), earlySnap)
 	writeJSONFile(t, filepath.Join(straddleDir, "straddle.json"), straddleWin)
 	repStrad := loadAndAnalyzeDir(t, straddleDir)
-	if !hasWarningCode(repStrad.Warnings, "scope_overlap") || repStrad.Totals.Usage.ACPTurns != 4 {
-		t.Fatalf("straddling window crossing as_of must warn scope_overlap and not sum: turns=%d warnings=%+v", repStrad.Totals.Usage.ACPTurns, repStrad.Warnings)
+	if !hasWarningCode(repStrad.Warnings, "scope_overlap") || repStrad.Totals.Usage.ACPTurns != 2 || len(repStrad.Requests[0].PeriodSlices) != 1 {
+		t.Fatalf("straddling window crossing as_of must warn scope_overlap, preserve full snapshot (2 turns), and keep bounded slice: turns=%d slices=%d warnings=%+v", repStrad.Totals.Usage.ACPTurns, len(repStrad.Requests[0].PeriodSlices), repStrad.Warnings)
 	}
 }
 

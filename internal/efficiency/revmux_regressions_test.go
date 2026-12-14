@@ -165,7 +165,7 @@ func TestRegressionMultipleStandaloneAgentSlicesNotSummed(t *testing.T) {
 	if !hasWarningCode(rep.Warnings, "unmergeable_agent_slices") {
 		t.Fatalf("expected unmergeable_agent_slices warning, got %+v", rep.Warnings)
 	}
-	if rep.Totals.UnaggregatedReason == "" || rep.Totals.Usage.ACPTurns != 0 || len(rep.Roles) != 0 || len(rep.Models) != 0 {
+	if rep.Totals.UnaggregatedReason == "" || rep.Totals.Usage != nil || rep.Totals.UsageKnown || len(rep.Roles) != 0 || len(rep.Models) != 0 {
 		t.Fatalf("multiple standalone stats agents must not be summed: totals=%+v roles=%d models=%d", rep.Totals, len(rep.Roles), len(rep.Models))
 	}
 	if len(rep.AgentSlices) != 2 {
