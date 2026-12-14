@@ -710,7 +710,7 @@ for raw in sys.stdin:
             "timeout_seconds": 30,
             "initial_profile": "hybrid",
             "confirm_profile": "hybrid-final",
-            "max_rounds": 2,
+            "max_rounds": 5,
         }
         cfg = {
             "artelctl": str(BIN / "artelctl"),
@@ -736,7 +736,7 @@ for raw in sys.stdin:
             self.write_acp_config(rev_proj["id"], acp_proj["id"])
             self.start_daemon(configured=True)
 
-            # 1. Primary scenario: exhausted revmux round limit (2 rounds) -> headless external agent.
+            # 1. Primary scenario: exhausted revmux round limit (5/5 hard ceiling) -> headless external agent.
             req1, _ = self.owner_cli("requests", "create", "--project", rev_proj["id"], "--goal", f"Review round limit pilot: {self.goal_canary}")
             req1_id = req1["id"]
 
@@ -763,23 +763,27 @@ for raw in sys.stdin:
             # Start headless external agent WITHOUT terminal or owner token.
             agent1 = self.start_headless_agent(b1["id"], b1_token_file, b1_cursor_file, "headless-review-triage")
 
-            # Wait until revmux round limit is reached and headless agent produces advisory recommendation.
+            # Wait until revmux 5/5 round limit is reached and headless agent produces advisory recommendation.
             def wait_req1_recommended():
                 page, _ = self.owner_cli("block-reactions", "list", "--request", req1_id)
                 items = page["reactions"]
                 return items[0] if items and items[0]["state"] == "recommended" else None
 
-            rx1 = wait_until(wait_req1_recommended, timeout=25.0, message="review round limit reaction did not reach recommended")
+            rx1 = wait_until(wait_req1_recommended, timeout=35.0, message="review 5/5 round limit reaction did not reach recommended")
             assert rx1["block_source"] == "review", rx1
             assert rx1["attempt_count"] == 1, rx1
             rec1 = rx1["recommendation"]
             assert rec1 is not None and rec1["advisory_only"] is True, rec1
             assert rec1["classification"] == "review_round_limit_failed", rec1
-            assert rec1["recommended_action"] == "increase_review_limit_or_fix_manually", rec1
-            assert "round 2 of 2" in rec1["cause_summary"].lower(), rec1
+            assert rec1["recommended_action"] == "inspect_review_findings", rec1
+            assert "round 5 of 5" in rec1["cause_summary"].lower(), rec1
             assert "gating_count=1" in rec1["cause_summary"], rec1
+            assert rx1["review_id"] in rec1["action_summary"], rec1
             assert len(rec1["options"]) >= 2, rec1
-            assert any(ref.startswith("review:") for ref in rec1["evidence_refs"]), rec1
+            assert any(ref == f"review:{rx1['review_id']}" for ref in rec1["evidence_refs"]), rec1
+            rec1_advice = (rec1["action_summary"] + " " + " ".join(o["label"] + " " + o["summary"] for o in rec1["options"])).lower()
+            for impossible in ("raise", "increase", "adjust the configured round limit", "adjust the round limit"):
+                assert impossible not in rec1_advice, f"5/5 recommendation must not suggest raising ceiling ({impossible!r}): {rec1}"
 
             # Verify stage separation in agent NDJSON events (received -> started -> recorded).
             a1_events = agent1.events()
@@ -791,7 +795,7 @@ for raw in sys.stdin:
             assert show1_json["reaction"]["id"] == rx1["id"]
             assert len(show1_json["attempts"]) == 1 and show1_json["attempts"][0]["state"] == "recommended"
             show1_text, _ = self.owner_cli("block-reactions", "show", "--reaction", rx1["id"], "--format", "text", parse_json=False)
-            assert "review_round_limit_failed" in show1_text and "Advisory only: true" in show1_text, show1_text
+            assert "review_round_limit_failed" in show1_text and "inspect_review_findings" in show1_text and "Advisory only: true" in show1_text, show1_text
 
             # Verify zero leakage of goal/channel/finding prose/tokens/paths into scoped context, recommendation, and NDJSON logs.
             st_ctx, ctx1 = self.http_call(b1_token, "GET", f"/acp/v1/block-reaction-bindings/{b1['id']}/reactions/{rx1['id']}/context")
@@ -800,12 +804,12 @@ for raw in sys.stdin:
             for forbidden in (self.goal_canary, self.channel_canary, self.finding_canary, self.owner_token(), b1_token, str(self.root)):
                 assert forbidden not in combined_external, f"leaked {forbidden!r} into external output"
 
-            # Verify underlying work was NOT mutated: request still in_progress, exactly 2 failed revmux rounds, no close/new commits.
+            # Verify underlying work was NOT mutated: request still in_progress, exactly 5 failed revmux rounds, no close/new commits.
             req1_after, _ = self.owner_cli("requests", "show", "--request", req1_id)
             assert req1_after["state"] == "in_progress" and req1_after["result"] is None, req1_after
             reviews1, _ = self.owner_cli("requests", "reviews", "--request", req1_id)
-            assert len(reviews1["items"]) == 2 and all(r["state"] == "failed" for r in reviews1["items"]), reviews1
-            assert len(self.revmux_log.read_text(encoding="utf-8").splitlines()) == 2
+            assert len(reviews1["items"]) == 5 and all(r["state"] == "failed" for r in reviews1["items"]), reviews1
+            assert len(self.revmux_log.read_text(encoding="utf-8").splitlines()) == 5
             # Verify agterm notification binding is still intact and separate.
             notif_b_after, _ = self.owner_cli("notifications", "binding", "--request", req1_id)
             assert notif_b_after["id"] == notif_binding["id"] and notif_b_after["status"] == "active"

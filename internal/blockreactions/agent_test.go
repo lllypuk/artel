@@ -254,8 +254,8 @@ func TestDeterministicAnalyzerClassifiesReviewAndACPCauses(t *testing.T) {
 		cause      string
 		wantAction string
 	}{
-		{domain.BlockCauseReviewRoundLimitFailed, domain.BlockActionIncreaseReviewLimitOrFixManually},
-		{domain.BlockCauseReviewRoundLimitDegraded, domain.BlockActionIncreaseReviewLimitOrFixManually},
+		{domain.BlockCauseReviewRoundLimitFailed, domain.BlockActionInspectReviewFindings},
+		{domain.BlockCauseReviewRoundLimitDegraded, domain.BlockActionManualOwnerDecision},
 		{domain.BlockCauseReviewDegraded, domain.BlockActionRetryDegradedReview},
 		{domain.BlockCauseReviewError, domain.BlockActionInspectReviewError},
 		{domain.BlockCauseReviewInterrupted, domain.BlockActionInspectReviewError},
@@ -290,6 +290,20 @@ func TestDeterministicAnalyzerClassifiesReviewAndACPCauses(t *testing.T) {
 		}
 		if res.Recommendation.Classification != tc.cause || res.Recommendation.RecommendedAction != tc.wantAction || !res.Recommendation.AdvisoryOnly {
 			t.Fatalf("%s: unexpected recommendation %+v", tc.cause, res.Recommendation)
+		}
+		if strings.Contains(tc.cause, "limit") {
+			if !strings.Contains(res.Recommendation.ActionSummary, rvID) {
+				t.Fatalf("%s: expected action_summary to cite exact review %s, got %q", tc.cause, rvID, res.Recommendation.ActionSummary)
+			}
+			combined := strings.ToLower(res.Recommendation.ActionSummary)
+			for _, opt := range res.Recommendation.Options {
+				combined += " " + strings.ToLower(opt.Label+" "+opt.Summary)
+			}
+			for _, forbidden := range []string{"raise", "increase", "adjust the configured round limit", "adjust the round limit"} {
+				if strings.Contains(combined, forbidden) {
+					t.Fatalf("%s at 5/5 must not suggest raising the hard round ceiling (%q in %q)", tc.cause, forbidden, combined)
+				}
+			}
 		}
 		if err := domain.NormalizeAndValidateBlockRecommendation(res.Recommendation); err != nil {
 			t.Fatalf("%s: invalid recommendation: %v", tc.cause, err)
@@ -534,18 +548,25 @@ func TestScopedCursorPersistenceAndBindingMismatch(t *testing.T) {
 
 	cursorPath := filepath.Join(t.TempDir(), "priv", "scoped.cursor.json")
 	watchCtx, cancel := context.WithCancel(t.Context())
-	var sawEvent atomic.Bool
+	defer cancel()
+	watchDone := make(chan error, 1)
 	go func() {
-		_ = sc1.WatchEvents(watchCtx, WatchOptions{
+		watchDone <- sc1.WatchEvents(watchCtx, WatchOptions{
 			CursorFile: cursorPath,
 			OnEvent: func(ev domain.RequestEvent) error {
-				sawEvent.Store(true)
 				cancel()
 				return nil
 			},
 		})
 	}()
-	waitCondition(t, 5*time.Second, sawEvent.Load, "sc1 did not receive work_blocked SSE event")
+	select {
+	case err := <-watchDone:
+		if err != nil {
+			t.Fatalf("sc1.WatchEvents failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sc1 did not receive work_blocked SSE event")
+	}
 
 	saved, exists, err := LoadCursor(cursorPath)
 	if err != nil || !exists || saved.BindingID != b1.ID || saved.LastSeq < 1 {

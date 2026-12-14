@@ -386,7 +386,7 @@ BINDING_JSON=$("$ARTELCTL" block-reactions bind \
 BINDING=$(printf '%s\n' "$BINDING_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 ```
 
-`block-reactions bind` generates a dedicated 32-byte random secret into `--binding-token-file` (`0600` inside a `0700` no-symlink directory, refusing existing files unless `--request-id` is passed for an idempotent retry, and refusing the owner token path), never prints the secret or its verifier to stdout/stderr, and sends only the SHA-256 `token_verifier` to `arteld`. On confirmed 4xx rejection it removes a freshly created token file; on a transient network error it preserves the file and prints the retry `--request-id`. Active unresolved `work_blocked` states on the request are materialized atomically on late bind; cleared or already-closed requests are not re-triggered. Inspect bindings with `block-reactions bindings --request "$REQUEST"` or `block-reactions binding --binding "$BINDING"`.
+`block-reactions bind` atomically publishes a dedicated 32-byte random secret into `--binding-token-file` (`0600` inside a `0700` no-symlink directory, refusing existing files unless `--request-id` is passed for an idempotent retry, refusing the owner token path, and never overwriting or unlinking an already-published credential file), never prints the secret or its verifier to stdout/stderr, and sends only the SHA-256 `token_verifier` to `arteld`. On a fresh bind it pre-checks owner auth, request existence, and duplicate active recipient before publishing a file; on a transient network error it preserves the file and prints the retry `--request-id`. Active unresolved `work_blocked` states on the request are materialized atomically on late bind; cleared or already-closed requests are not re-triggered. Inspect bindings with `block-reactions bindings --request "$REQUEST"` or `block-reactions binding --binding "$BINDING"`.
 
 2. **Run the long-lived headless external agent (no terminal, no owner credential)**:
 
@@ -415,18 +415,29 @@ BINDING=$(printf '%s\n' "$BINDING_JSON" | python3 -c 'import json,sys; print(jso
 4. **Recover stuck `analyzing` or `unknown` reactions and revoke bindings (owner-only)**:
 
 - On daemon restart while `analyzing` (`RecoverBlockReactions` -> `unknown`/`daemon_restart`) or on handler timeout/interruption (`unknown`), the agent never auto-retries blindly and emits one deduplicated `recovery_required` NDJSON event.
-- First confirm the external `block-reactions agent` process for that attempt has exited, inspect `block-reactions show --reaction "$REACTION"`, and then run:
+- First confirm the external `block-reactions agent` process for that attempt has exited, then read the current `reaction.version` from `block-reactions show` before each `resolve` call (for a first attempt, versions advance `pending` v1 -> `received` v2 -> `analyzing` v3 -> `unknown` v4 after fencing or restart):
 
 ```sh
-# Fence a stuck analyzing reaction to unknown:
+# 1. Inspect current state and version (e.g. analyzing at v3, or unknown at v4 after daemon_restart):
+VER=$("$ARTELCTL" block-reactions show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --reaction "$REACTION" | python3 -c 'import json,sys; print(json.load(sys.stdin)["reaction"]["version"])')
+
+# 2. If the reaction is stuck in analyzing (v3+), fence it to unknown first (after confirming handler exit):
 "$ARTELCTL" block-reactions resolve --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  --reaction "$REACTION" --action unknown --expected-version 2
-# Explicitly authorize one new analysis attempt (only while binding and block remain active):
+  --reaction "$REACTION" --action unknown --expected-version "$VER"
+
+# 3. Refresh reaction.version (now v4 after fencing analyzing -> unknown), then choose ONE alternative:
+VER=$("$ARTELCTL" block-reactions show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --reaction "$REACTION" | python3 -c 'import json,sys; print(json.load(sys.stdin)["reaction"]["version"])')
+
+# Alternative A: explicitly authorize one new analysis attempt (only while binding and block remain active).
+# If the external agent was stopped before fencing, start `artelctl block-reactions agent` again so it picks up `received`:
 "$ARTELCTL" block-reactions resolve --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  --reaction "$REACTION" --action received --expected-version 3
-# Or dismiss an unknown reaction without re-running analysis:
+  --reaction "$REACTION" --action received --expected-version "$VER"
+
+# Alternative B (instead of A): dismiss this unknown reaction without re-running analysis:
 "$ARTELCTL" block-reactions resolve --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  --reaction "$REACTION" --action dismissed --expected-version 3
+  --reaction "$REACTION" --action dismissed --expected-version "$VER"
 ```
 
 - Revoke an active binding at any time:
@@ -442,7 +453,7 @@ Revocation immediately closes the scoped SSE stream and causes all 8 scoped endp
 
 - **Strictly advisory and read-only toward request work**: The external handler receives only typed cause metadata (`block_source`: `review` vs `acp`, 10 typed `cause_code`s, round/finding/source counts or ACP turn phase/outcome/failure_kind) — never goal text, channel dialogue, decision prose, review finding bodies, file paths, profiles, or secrets. Submitting a recommendation (`advisory_only: true`) never mutates requests, cards, reviews, channel messages, assignments, or Git worktrees, never injects into Codex, never bypasses `revmux` round limits, and never auto-restarts development.
 - **Built-in analyzer and ACP boundary**: `block-reactions agent` ships with a deterministic rule-based analyzer over the real typed context (`DeterministicAnalyzer`) and spawns zero nested models. Any future automated model-backed triage stays on Artel's unified ACP path.
-- **Isolated acceptance**: `make test-block-reactions-e2e` exercises the full flow on isolated fake ACP/`revmux` substitutes and a loopback SSE proxy (exhausted revmux round limit `review_round_limit_failed` vs ACP stall `acp_turn_stalled`, zero work mutation and zero canary leakage, SSE drop + duplicate frame replay dedup, `SIGKILL` during `analyzing` -> `unknown`/`daemon_restart` -> owner `resolve`, cleared block -> `superseded` with zero attempts, full `401` auth isolation matrix, live revocation disconnect, and intact `agterm` notification binding). Live-pilot observation with real models remains a separate step.
+- **Isolated acceptance**: `make test-block-reactions-e2e` exercises the full flow on isolated fake ACP/`revmux` substitutes and a loopback SSE proxy (exhausted 5/5 revmux round limit `review_round_limit_failed` -> `inspect_review_findings` without suggesting raising the hard round ceiling vs ACP stall `acp_turn_stalled` -> `inspect_acp_block`, zero work mutation and zero canary leakage, SSE drop + duplicate frame replay dedup, `SIGKILL` during `analyzing` -> `unknown`/`daemon_restart` -> owner `resolve`, cleared block -> `superseded` with zero attempts, full `401` auth isolation matrix, live revocation disconnect, and intact `agterm` notification binding). Live-pilot observation with real models remains a separate step.
 
 ### Business metrics and live monitoring
 

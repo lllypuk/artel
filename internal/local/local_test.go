@@ -1,6 +1,7 @@
 package local
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -288,5 +289,48 @@ func TestPrivateDirValidationAndCreation(t *testing.T) {
 		if err := EnsurePrivateDir(bad); err == nil {
 			t.Fatalf("EnsurePrivateDir accepted %q", bad)
 		}
+	}
+}
+
+func TestCreateTokenExclusive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "priv", "scoped.token")
+	const workers = 12
+	start := make(chan struct{})
+	tokens := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			tokens[idx], errs[idx] = CreateTokenExclusive(path)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var winnerToken string
+	wins, existsCount := 0, 0
+	for i := range workers {
+		switch {
+		case errs[i] == nil:
+			wins++
+			winnerToken = tokens[i]
+		case errors.Is(errs[i], ErrTokenExists):
+			existsCount++
+			if tokens[i] != "" {
+				t.Fatalf("loser %d unexpectedly received token", i)
+			}
+		default:
+			t.Fatalf("worker %d unexpected error: %v", i, errs[i])
+		}
+	}
+	if wins != 1 || existsCount != workers-1 {
+		t.Fatalf("expected 1 winner and %d ErrTokenExists, got wins=%d exists=%d", workers-1, wins, existsCount)
+	}
+	stored, err := ReadToken(path)
+	if err != nil || stored != winnerToken {
+		t.Fatalf("stored token mismatch: stored=%q winner=%q err=%v", stored, winnerToken, err)
 	}
 }

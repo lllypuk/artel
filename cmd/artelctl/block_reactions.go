@@ -190,39 +190,31 @@ func printBlockReactionJSON(out, errOut io.Writer, value any, committedID, key s
 	return 0
 }
 
-func prepareBindingTokenFile(path, ownerTokenPath, ownerToken string, allowExisting bool) (token string, created bool, err error) {
+func prepareBindingTokenFile(path, ownerTokenPath, ownerToken string, allowExisting bool) (token string, err error) {
 	if err := local.CheckNoSymlinks(path); err != nil {
-		return "", false, errors.New("valid absolute non-symlink --binding-token-file required")
+		return "", errors.New("valid absolute non-symlink --binding-token-file required")
 	}
 	if filepath.Clean(path) == filepath.Clean(ownerTokenPath) {
-		return "", false, errors.New("--binding-token-file must not reuse the owner credential path")
+		return "", errors.New("--binding-token-file must not reuse the owner credential path")
 	}
-	_, statErr := os.Lstat(path)
+	token, err = local.CreateTokenExclusive(path)
 	switch {
-	case statErr == nil:
+	case err == nil:
+	case errors.Is(err, local.ErrTokenExists):
 		if !allowExisting {
-			return "", false, errors.New("--binding-token-file already exists; choose a new path or pass --request-id to retry")
+			return "", errors.New("--binding-token-file already exists; choose a new path or pass --request-id to retry")
 		}
 		token, err = local.ReadToken(path)
 		if err != nil {
-			return "", false, errors.New("existing --binding-token-file is unavailable or unsafe")
+			return "", errors.New("existing --binding-token-file is unavailable or unsafe")
 		}
-	case errors.Is(statErr, os.ErrNotExist):
-		token, err = local.InitToken(path)
-		if err != nil {
-			return "", false, errors.New("unable to create private --binding-token-file")
-		}
-		created = true
 	default:
-		return "", false, errors.New("unable to inspect --binding-token-file")
+		return "", errors.New("unable to create private --binding-token-file")
 	}
 	if subtle.ConstantTimeCompare([]byte(token), []byte(ownerToken)) == 1 {
-		if created {
-			_ = os.Remove(path)
-		}
-		return "", false, errors.New("binding credential must not match owner credential")
+		return "", errors.New("binding credential must not match owner credential")
 	}
-	return token, created, nil
+	return token, nil
 }
 
 func runBlockReactionsBind(args []string, out, errOut io.Writer) int {
@@ -257,7 +249,23 @@ func runBlockReactionsBind(args []string, out, errOut io.Writer) int {
 	}
 	defer client.Close()
 
-	bindingToken, created, err := prepareBindingTokenFile(opts.bindingTokenFile, ownerTokenPath, ownerToken, retryProvided)
+	// On a fresh bind, pre-check owner auth, request existence, and duplicate
+	// active recipient before publishing any credential file on disk.
+	if !retryProvided {
+		existing, err := client.ListBindings(context.Background(), opts.requestID, store.BlockReactionBindingQuery{
+			Status:      domain.BlockReactionBindingActive,
+			RecipientID: opts.recipientID,
+			Limit:       1,
+		})
+		if err != nil {
+			return blockReactionsFail(errOut, 1, formatBlockReactionClientError(err, "", ""))
+		}
+		if len(existing.Bindings) > 0 {
+			return blockReactionsFail(errOut, 1, "active block reaction binding already exists for recipient")
+		}
+	}
+
+	bindingToken, err := prepareBindingTokenFile(opts.bindingTokenFile, ownerTokenPath, ownerToken, retryProvided)
 	if err != nil {
 		return blockReactionsFail(errOut, 1, err.Error())
 	}
@@ -266,9 +274,6 @@ func runBlockReactionsBind(args []string, out, errOut io.Writer) int {
 		TokenVerifier: local.TokenVerifier(bindingToken),
 	})
 	if err != nil {
-		if created && !blockreactions.IsTransient(err) {
-			_ = os.Remove(opts.bindingTokenFile)
-		}
 		return blockReactionsFail(errOut, 1, formatBlockReactionClientError(err, key, "and the same --binding-token-file"))
 	}
 	return printBlockReactionJSON(out, errOut, binding, binding.ID, key)

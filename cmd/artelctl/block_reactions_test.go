@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"uuid"
 
@@ -90,7 +92,7 @@ func TestBlockReactionsCLITextSanitization(t *testing.T) {
 				AdvisoryOnly:      true,
 				Classification:    domain.BlockCauseReviewRoundLimitFailed,
 				CauseSummary:      "round 5\x1b[31m failed\x1b[0m",
-				RecommendedAction: domain.BlockActionIncreaseReviewLimitOrFixManually,
+				RecommendedAction: domain.BlockActionInspectReviewFindings,
 				ActionSummary:     "inspect\x1b]0;title\x07 findings",
 				Options:           []domain.BlockRecommendationOption{{Label: "Inspect", Summary: "Read review"}},
 				EvidenceRefs:      []string{"review:1"},
@@ -189,4 +191,102 @@ func TestBlockReactionsCLIBindCredentialSafetyAndOwnerFlow(t *testing.T) {
 	}
 
 	assertBlockReactionCLIReadsAndRevoke(t, h, req.ID, binding)
+}
+
+func runConcurrentBindRace(t *testing.T, h *restartableEventHarness, reqID, tokenPath string, withDistinctKeys bool) {
+	t.Helper()
+	const workers = 8
+	start := make(chan struct{})
+	type result struct {
+		code int
+		out  string
+		err  string
+	}
+	results := make([]result, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			args := []string{
+				"block-reactions", "bind",
+				"--endpoint", h.srv.URL,
+				"--token-file", h.tokenPath,
+				"--request", reqID,
+				"--recipient", fmt.Sprintf("racer-%t-%d", withDistinctKeys, idx),
+				"--binding-token-file", tokenPath,
+			}
+			if withDistinctKeys {
+				args = append(args, "--request-id", uuid.NewV4().String())
+			}
+			var out, errOut bytes.Buffer
+			code := run(args, &out, &errOut)
+			results[idx] = result{code: code, out: out.String(), err: errOut.String()}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var winner domain.BlockReactionBinding
+	successes := 0
+	for _, r := range results {
+		if r.code == 0 {
+			successes++
+			if err := json.Unmarshal([]byte(r.out), &winner); err != nil {
+				t.Fatalf("decode winning binding: %v: %s", err, r.out)
+			}
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("withDistinctKeys=%t: expected exactly 1 winning bind, got %d (results=%+v)", withDistinctKeys, successes, results)
+	}
+	// Winner's token file MUST still exist with mode 0600 and authenticate scoped API calls.
+	tok, err := local.ReadToken(tokenPath)
+	if err != nil {
+		t.Fatalf("withDistinctKeys=%t: winning binding token file damaged or deleted: %v", withDistinctKeys, err)
+	}
+	sc, err := blockreactions.NewScopedClient(h.srv.URL, winner.ID, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	if _, err := sc.ListReactions(t.Context(), store.BlockReactionQuery{}); err != nil {
+		t.Fatalf("withDistinctKeys=%t: winning binding scoped access failed after concurrent race: %v", withDistinctKeys, err)
+	}
+}
+
+func TestBlockReactionsCLIConcurrentBindPreservesWinnerSecret(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	h := newRestartableEventHarness(t)
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	if err := os.Mkdir(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initCLIGitRepo(t, repoDir)
+
+	projName := "Concurrent Bind Race"
+	mode := domain.ReviewModeRevmux
+	projRes, err := app.New(h.store).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action: app.CreateProject, Name: &projName, RootPath: &repoDir, ReviewMode: &mode,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+	reqOut, _ := callRequestsCLI(t, 0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--goal", "Concurrent bind race test")
+	var req domain.Request
+	if err := json.Unmarshal([]byte(reqOut), &req); err != nil {
+		t.Fatal(err)
+	}
+	privDir := filepath.Join(t.TempDir(), "priv")
+	if err := os.Mkdir(privDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	runConcurrentBindRace(t, h, req.ID, filepath.Join(privDir, "race-fresh.token"), false)
+	runConcurrentBindRace(t, h, req.ID, filepath.Join(privDir, "race-retry.token"), true)
 }

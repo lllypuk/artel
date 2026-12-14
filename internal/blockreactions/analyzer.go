@@ -162,20 +162,23 @@ func analyzeReviewBlock(reaction domain.BlockReaction, blockCtx domain.BlockReac
 				rv.Round, rv.TotalRounds, rv.Cycle, rv.GatePassed, rv.GatingCount, rv.FindingsCount, sevText,
 				rv.OpenQuestionsCount, rv.SourcesReported, rv.SourcesExpected, rv.SourcesDegradedCount, head,
 			),
-			RecommendedAction: domain.BlockActionIncreaseReviewLimitOrFixManually,
-			ActionSummary:     "Inspect the final revmux review findings, verify the remaining gating issues in the local request worktree, and decide whether to fix locally or explicitly adjust the review round limit before another review. Artel will not bypass revmux or restart development automatically.",
+			RecommendedAction: domain.BlockActionInspectReviewFindings,
+			ActionSummary: fmt.Sprintf(
+				"Inspect the final revmux review %s (%d gating finding(s) at round %d of %d) and the local request worktree, then choose the next safe owner step (such as fixing the remaining issue locally and starting a fresh follow-up request or handling manually). Artel enforces a hard review round ceiling and will not bypass revmux, auto-restart development, or close without a passing review.",
+				rv.ReviewID, rv.GatingCount, rv.Round, rv.TotalRounds,
+			),
 			Options: []domain.BlockRecommendationOption{
 				{
 					Label:   "Inspect final review findings",
-					Summary: fmt.Sprintf("Run artelctl requests review --request %s --review %s to inspect the %d gating finding(s) from round %d.", blockCtx.RequestID, rv.ReviewID, rv.GatingCount, rv.Round),
+					Summary: fmt.Sprintf("Run artelctl requests review --request %s --review %s to read the %d gating finding(s) from round %d.", blockCtx.RequestID, rv.ReviewID, rv.GatingCount, rv.Round),
 				},
 				{
-					Label:   "Fix locally in request worktree",
-					Summary: "Inspect the request branch and git diff locally, address the remaining finding manually, and verify before deciding on closure or re-review.",
+					Label:   "Inspect branch and fix locally",
+					Summary: "Inspect the local request worktree and git diff, fix the remaining blocking finding locally, and verify before deciding on a fresh follow-up.",
 				},
 				{
-					Label:   "Explicitly raise limit for another review",
-					Summary: "If another automated revmux cycle is appropriate, explicitly adjust the configured round limit and wake the coordinator with confirmed instructions.",
+					Label:   "Record an explicit owner decision",
+					Summary: "Keep this request blocked without bypassing revmux or closing unverified, and decide whether to continue via a new request or manual handling.",
 				},
 			},
 			EvidenceRefs: refs,
@@ -190,20 +193,23 @@ func analyzeReviewBlock(reaction domain.BlockReaction, blockCtx domain.BlockReac
 				rv.Round, rv.TotalRounds, rv.SourcesReported, rv.SourcesExpected, rv.SourcesDegradedCount,
 				rv.GatingCount, rv.FindingsCount, sevText, head,
 			),
-			RecommendedAction: domain.BlockActionIncreaseReviewLimitOrFixManually,
-			ActionSummary:     "Check why review sources degraded on the final round and inspect any recorded findings before deciding whether to explicitly adjust the round limit for a retry or resolve locally. Do not close on an incomplete review.",
+			RecommendedAction: domain.BlockActionManualOwnerDecision,
+			ActionSummary: fmt.Sprintf(
+				"Inspect the degraded final review %s (round %d of %d) and verify local review tooling health and worktree state, then decide the next safe owner step (such as resolving the tooling issue and opening a fresh follow-up request). Artel will not bypass revmux or close on an incomplete review.",
+				rv.ReviewID, rv.Round, rv.TotalRounds,
+			),
 			Options: []domain.BlockRecommendationOption{
 				{
-					Label:   "Inspect degraded review report",
-					Summary: fmt.Sprintf("Run artelctl requests review --request %s --review %s to inspect degraded sources and findings.", blockCtx.RequestID, rv.ReviewID),
+					Label:   "Inspect degraded final review",
+					Summary: fmt.Sprintf("Run artelctl requests review --request %s --review %s to inspect degraded sources and any recorded findings.", blockCtx.RequestID, rv.ReviewID),
 				},
 				{
-					Label:   "Restore review tooling and adjust limit",
-					Summary: "Confirm review adapters are healthy before raising the round limit or authorizing another review.",
+					Label:   "Check review tooling health",
+					Summary: fmt.Sprintf("Run artelctl projects readiness --project %s and verify local review adapters before planning any follow-up.", blockCtx.ProjectID),
 				},
 				{
-					Label:   "Verify locally before deciding",
-					Summary: "Inspect the request branch and test gates locally before taking a manual owner decision.",
+					Label:   "Record an explicit owner decision",
+					Summary: "Inspect the request worktree locally and decide whether to continue via a fresh follow-up request or manual handling without closing on an incomplete review.",
 				},
 			},
 			EvidenceRefs: refs,
