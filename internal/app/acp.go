@@ -114,9 +114,18 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	}
 }
 
+func signalSlotWake(wake chan<- struct{}) {
+	if wake == nil {
+		return
+	}
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
 func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project, lock *os.File, workspaces *RequestWorkspaces) error {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
+	limit := p.EffectiveMaxConcurrentRequests()
 	profileResolver := func(participant, workspace string) store.ACPTurnProfile {
 		profile := p.Developer
 		if participant == domain.Coordinator {
@@ -130,28 +139,69 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 			LevelValue: meta.LevelValue,
 		}
 	}
-	for ctx.Err() == nil {
-		rv, err := w.Database.ClaimReview(ctx, id, projectReviewMaxRounds(p))
-		if err != nil {
-			return err
-		}
-		if rv != nil {
-			if err = w.runReview(ctx, rv, p.Review, lock, workspaces); err != nil {
-				return err
+	if limit <= 1 {
+		return w.projectSlot(ctx, instance, id, p, 1, profileResolver, lock, workspaces, nil)
+	}
+	slotCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	wake := make(chan struct{}, 1)
+	failed := make(chan error, limit)
+	var wg sync.WaitGroup
+	for range limit {
+		wg.Go(func() {
+			if e := w.projectSlot(slotCtx, instance, id, p, limit, profileResolver, lock, workspaces, wake); e != nil && slotCtx.Err() == nil {
+				failed <- e
+				cancel()
 			}
-			continue
-		}
-		a, err := w.Database.ClaimACPWithProfile(ctx, id, profileResolver)
+		})
+	}
+	wg.Wait()
+	select {
+	case e := <-failed:
+		return e
+	default:
+		return nil
+	}
+}
+
+func (w *ACPWorkers) projectSlot(
+	ctx context.Context,
+	instance, id string,
+	p acp.Project,
+	limit int,
+	profileResolver func(participant, workspace string) store.ACPTurnProfile,
+	lock *os.File,
+	workspaces *RequestWorkspaces,
+	wake chan struct{},
+) error {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		work, err := w.Database.ClaimProjectWork(ctx, id, store.ProjectWorkClaimOptions{
+			MaxConcurrent:   limit,
+			ReviewMaxRounds: projectReviewMaxRounds(p),
+			Profile:         profileResolver,
+		})
 		if err != nil {
 			return err
 		}
-		if a == nil {
+		if work == nil {
 			select {
 			case <-ctx.Done():
+			case <-wake:
 			case <-ticker.C:
 			}
 			continue
 		}
+		signalSlotWake(wake)
+		if work.Review != nil {
+			if err = w.runReview(ctx, work.Review, p.Review, lock, workspaces); err != nil {
+				return err
+			}
+			signalSlotWake(wake)
+			continue
+		}
+		a := work.Assignment
 		profile := p.Developer
 		if a.Participant == domain.Coordinator {
 			profile = p.Coordinator
@@ -164,6 +214,7 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 			return nil
 		}
 		if errors.Is(err, store.ErrACPNoLongerReady) {
+			signalSlotWake(wake)
 			continue
 		}
 		if err != nil {
@@ -172,6 +223,7 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 		if err = w.Database.FinishACPWithObservation(ctx, a, reason, obs); err != nil {
 			return err
 		}
+		signalSlotWake(wake)
 	}
 	return nil
 }

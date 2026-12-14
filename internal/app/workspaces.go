@@ -156,6 +156,32 @@ func (w *RequestWorkspaces) VerifyReviewTarget(ctx context.Context, ws store.Req
 	return w.manager.ValidateCloseRevisions(ctx, ws, headRevision, cardRevs)
 }
 
+// FinishVerifiedReview serializes post-review target verification and
+// Git ref-locked store completion under the project lock so concurrent
+// worktree operations on the same project cannot collide with ref locks.
+func (w *RequestWorkspaces) FinishVerifiedReview(
+	ctx context.Context,
+	ws store.RequestWorkspace,
+	headRevision string,
+	cards []domain.VerifiedCard,
+	apply func() error,
+) (verifyErr, lockErr error) {
+	unlock, err := w.lockPath(ctx, ws.ProjectRoot)
+	if err != nil {
+		return err, nil
+	}
+	defer unlock()
+	cardRevs := make([]string, len(cards))
+	for i, c := range cards {
+		cardRevs[i] = c.Revision
+	}
+	verified, err := w.manager.ValidateCloseRevisions(ctx, ws, headRevision, cardRevs)
+	if err != nil {
+		return err, nil
+	}
+	return nil, verified.WithLockedTip(ctx, apply)
+}
+
 // MutateRequest executes a request API mutation, preserving authorization and
 // receipt replay before Git side effects and enforcing worktree preparation and
 // revision validation for start, move, request-review, and close.

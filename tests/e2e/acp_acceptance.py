@@ -27,10 +27,12 @@ class Acceptance:
         self.invocation_log = root / "adapter-invocations.jsonl"
         self.revmux_log = root / "revmux-invocations.jsonl"
         self.revmux_exec_log = root / "revmux-exec-marker.jsonl"
+        self.parallel_sync = root / "parallel-sync"
+        self.parallel_timeline = self.parallel_sync / "timeline.jsonl"
         self.owner_dirty_readme = "base\nowner-dirty-edit\n"
         self.owner_untracked = "owner-scratch\n"
         for name in ("repo", "review-repo", "private", "owner-home", "coordinator", "developer",
-                     "tmp", "bin", "revmux-config", "revmux-home"):
+                     "tmp", "bin", "revmux-config", "revmux-home", "parallel-sync"):
             (root / name).mkdir(mode=0o700)
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "owner-home"),
                     "TMPDIR": str(root / "tmp"), "GIT_CONFIG_NOSYSTEM": "1"}
@@ -92,7 +94,7 @@ class Acceptance:
     def write_fake_revmux(self):
         script_path = self.root / "bin/fake-revmux"
         script = f"""#!{sys.executable}
-import json, os, re, subprocess, sys
+import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 with open({repr(str(self.revmux_exec_log))}, "a", encoding="utf-8") as execf:
@@ -217,6 +219,23 @@ if "Review degraded retry:" in goal:
         }}))
         sys.exit(0)
     assert run_name == "02-retry", run_name
+    print(json.dumps({{
+        "scope": {{"task": task, "run": run_name}},
+        "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
+        "findings": [],
+        "open_questions": [],
+        "gate_passed": True,
+        "gating_count": 0,
+    }}))
+    sys.exit(0)
+
+if "ParallelSeq " in goal:
+    req_id = task.removeprefix("artel-")
+    with open({repr(str(self.parallel_timeline))}, "a", encoding="utf-8") as tl:
+        tl.write(json.dumps({{"event": "revmux_start", "request_id": req_id, "role": "revmux", "tag": "revmux", "ts": time.time()}}) + "\\n")
+    time.sleep(0.15)
+    with open({repr(str(self.parallel_timeline))}, "a", encoding="utf-8") as tl:
+        tl.write(json.dumps({{"event": "revmux_end", "request_id": req_id, "role": "revmux", "tag": "revmux", "ts": time.time()}}) + "\\n")
     print(json.dumps({{
         "scope": {{"task": task, "run": run_name}},
         "sources": {{"expected": 2, "reported": 2, "degraded": [], "agents": [{{"name": "reviewer", "degraded": False}}, {{"name": "peer", "degraded": False}}]}},
@@ -417,6 +436,10 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
     def stats(self, command, *args):
         return json.loads(subprocess.check_output([BIN / "artelctl", "stats", command, "--endpoint", self.endpoint,
                                                    "--token-file", self.token, *args], env=self.env, timeout=5))
+
+    def notif_cli(self, command, *args):
+        return json.loads(subprocess.check_output([BIN / "artelctl", "notifications", command, "--endpoint", self.endpoint,
+                                                   "--token-file", self.token, *args], env=self.env, timeout=15))
 
     def ready_workspace(self, request):
         ws = self.cli("show", "--request", request)["workspace"]
@@ -1056,6 +1079,204 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         finally:
             self.config = saved_config
 
+    def verify_parallel_project_requests(self):
+        par_repo = self.root / "parallel-repo"
+        seq_repo = self.root / "parallel-seq-revmux-repo"
+        for repo in (par_repo, seq_repo):
+            repo.mkdir(mode=0o700)
+            self.git_in(repo, "init", "-q")
+            (repo / "README.txt").write_text("base\n", encoding="utf-8")
+            self.git_in(repo, "add", "README.txt")
+            self.git_in(repo, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-qm", "base")
+        par_base = self.git_in(par_repo, "rev-parse", "HEAD").strip()
+        seq_base = self.git_in(seq_repo, "rev-parse", "HEAD").strip()
+
+        with self.daemon(configured=False):
+            par_proj = self.projects_cli("register", "--name", "Parallel limit 2", "--root", str(par_repo))["id"]
+            seq_proj = self.projects_cli("register", "--name", "Sequential revmux limit 1", "--root", str(seq_repo),
+                                         "--review-mode", "revmux")["id"]
+
+        par_config = self.root / "private/acp-parallel.json"
+        par_cmd = [sys.executable, "-B", str(AGENT), "parallel-e2e", str(self.invocation_log), str(self.parallel_sync)]
+        base_profiles = {
+            role: {"command": par_cmd, "home": str(self.root / role), "model": model}
+            for role, model in (("coordinator", "gpt-6.2-astra"), ("developer", "gemini-pro-orchestrator-neon"))
+        }
+        base_profiles["coordinator"]["level"] = {"id": "reasoning_effort", "value": "high"}
+        par_profiles = dict(base_profiles)
+        par_profiles["max_concurrent_requests"] = 2
+        seq_profiles = dict(base_profiles)
+        seq_profiles["review"] = {
+            "binary": str(self.root / "bin/fake-revmux"),
+            "config_dir": str(self.root / "revmux-config"),
+            "home": str(self.root / "revmux-home"),
+            "path_dirs": [str(Path(sys.executable).parent)],
+            "timeout_seconds": 30,
+            "initial_profile": "hybrid",
+            "confirm_profile": "hybrid-final",
+            "max_rounds": 3,
+        }
+        par_config.write_text(json.dumps({
+            "artelctl": str(BIN / "artelctl"),
+            "turn_timeout_seconds": 30,
+            "projects": {par_proj: par_profiles, seq_proj: seq_profiles},
+        }), encoding="utf-8")
+        par_config.chmod(0o600)
+
+        def parse_intervals(req_ids, kill_ts=None):
+            entries = [json.loads(line) for line in self.parallel_timeline.read_text(encoding="utf-8").splitlines() if line]
+            open_by_key = {}
+            intervals = []
+            for ev in entries:
+                rid = ev["request_id"]
+                if rid not in req_ids:
+                    continue
+                key = (rid, ev["role"])
+                if ev["event"] in ("turn_start", "revmux_start"):
+                    open_by_key[key] = ev["ts"]
+                elif ev["event"] in ("turn_end", "revmux_end"):
+                    start = open_by_key.pop(key, None)
+                    if start is not None:
+                        intervals.append((start, ev["ts"], rid, ev["role"]))
+            if kill_ts is not None:
+                for (rid, rrole), start in open_by_key.items():
+                    intervals.append((start, max(start, kill_ts), rid, rrole))
+            return intervals
+
+        def peak_concurrency(intervals):
+            points = []
+            for start, end, _rid, _rrole in intervals:
+                points.append((start, 1))
+                points.append((end, -1))
+            # Process ends before starts on exact timestamp ties.
+            points.sort(key=lambda item: (item[0], item[1]))
+            cur = peak = 0
+            for _ts, delta in points:
+                cur += delta
+                peak = max(peak, cur)
+            return peak
+
+        saved_config = self.config
+        self.config = par_config
+        try:
+            with self.daemon() as proc1:
+                req_a = self.cli("create", "--project", par_proj, "--goal", "Parallel A: asks owner then finishes")["id"]
+                req_b = self.cli("create", "--project", par_proj, "--goal", "Parallel B: overlaps A and C")["id"]
+                req_c = self.cli("create", "--project", par_proj, "--goal", "Parallel C: waits then takes A slot")["id"]
+                for req_id in (req_a, req_b, req_c):
+                    self.notif_cli("bind", "--request", req_id, "--client", "agterm", "--session", str(uuid.uuid4()))
+
+                # 1) Both A and B run concurrently while C waits in queued.
+                self.wait(req_a, lambda: (self.parallel_sync / "entered-Parallel A").exists() and (self.parallel_sync / "entered-Parallel B").exists(), timeout=20)
+                assert not (self.parallel_sync / "entered-Parallel C").exists(), "C started above limit 2"
+                live_ab = self.stats("project", "--project", par_proj)["live"]
+                assert live_ab["counts"]["running_assignments"] == 2, live_ab
+                assert {item["request_id"] for item in live_ab["running"]} == {req_a, req_b}, live_ab
+                assert live_ab["counts"]["queued_assignments"] == 1, live_ab
+                assert {item["request_id"] for item in live_ab["queued"]} == {req_c}, live_ab
+
+                # Keep A and B overlapping long enough to guarantee total_ms > wall_clock_active_ms.
+                time.sleep(0.25)
+                (self.parallel_sync / "release-Parallel A-coord").touch()
+
+                # 2) A asks owner and releases its slot; C immediately starts alongside B while A waits for owner.
+                dec_a, = self.wait(req_a, lambda: self.items("decisions", req_a), timeout=15)
+                assert dec_a["choice"] == "" and dec_a["options"] == ["fast", "safe"], dec_a
+                self.wait(req_c, lambda: (self.parallel_sync / "entered-Parallel C").exists(), timeout=15)
+                live_bc = self.stats("project", "--project", par_proj)["live"]
+                assert live_bc["counts"]["running_assignments"] == 2, live_bc
+                assert {item["request_id"] for item in live_bc["running"]} == {req_b, req_c}, live_bc
+                assert live_bc["counts"]["waiting_for_owner_requests"] == 1, live_bc
+                assert live_bc["waiting_for_owner"][0]["request_id"] == req_a, live_bc
+
+                # 3) Release B and C coordinators so B and C developers commit concurrently and hand off to review.
+                (self.parallel_sync / "release-Parallel B-coord").touch()
+                (self.parallel_sync / "release-Parallel C-coord").touch()
+                self.wait(req_b, lambda: (self.parallel_sync / "handed-off-Parallel B").exists() and (self.parallel_sync / "handed-off-Parallel C").exists(), timeout=20)
+
+                # Answer A's decision and hard-restart arteld while B and C developers are paused after durable handoff.
+                self.cli("answer", "--request", req_a, "--decision", dec_a["id"], "--choice", "safe")
+                proc1.kill()
+                proc1.wait(timeout=5)
+                kill_ts = time.time()
+
+            with self.daemon():
+                # 4) After restart: limit 2 is respected, no duplicate turns/commits/cards, all 3 finish cleanly.
+                for req_id in (req_a, req_b, req_c):
+                    self.wait(req_id, lambda r=req_id: self.cli("result", "--request", r)["result"], timeout=30)
+                self.wait(req_a, lambda: self.stats("project", "--project", par_proj)["live"]["counts"]["running_assignments"] == 0, timeout=15)
+
+                par_stats = self.stats("project", "--project", par_proj)
+                assert par_stats["flow"]["requests_completed"] == 3, par_stats["flow"]
+                assert par_stats["reliability"]["blocked_turns"] == 0, par_stats["reliability"]
+                total_ms = par_stats["effort"]["total"]["total_ms"]
+                wall_ms = par_stats["effort"]["total"]["wall_clock_active_ms"]
+                assert total_ms is not None and wall_ms is not None and total_ms > wall_ms, (total_ms, wall_ms)
+
+                coord_groups = self.stats("agents", "--project", par_proj, "--role", "coordinator")["groups"]
+                dev_groups = self.stats("agents", "--project", par_proj, "--role", "developer")["groups"]
+                assert len(coord_groups) == 1 and len(dev_groups) == 1, (coord_groups, dev_groups)
+
+                par_intervals = parse_intervals({req_a, req_b, req_c}, kill_ts=kill_ts)
+                assert peak_concurrency(par_intervals) == 2, par_intervals
+                for req_id in (req_a, req_b, req_c):
+                    per_req = [iv for iv in par_intervals if iv[2] == req_id]
+                    assert peak_concurrency(per_req) == 1, (req_id, per_req)
+
+                expected_payloads = {
+                    req_a: ("base\nparallel-a:safe\n", 4, {"decision_requested", "request_completed"}),
+                    req_b: ("base\nparallel-b\n", 3, {"request_completed"}),
+                    req_c: ("base\nparallel-c\n", 3, {"request_completed"}),
+                }
+                seen_revs = set()
+                seen_paths = set()
+                for req_id, (want_text, want_turns, want_notif_kinds) in expected_payloads.items():
+                    outcome = self.cli("result", "--request", req_id)
+                    ws = outcome["workspace"]
+                    res = outcome["result"]
+                    assert ws["base_revision"] == par_base and ws["branch"] == f"artel/request/{req_id}", ws
+                    assert ws["path"] not in seen_paths and res["revision"] not in seen_revs
+                    seen_paths.add(ws["path"])
+                    seen_revs.add(res["revision"])
+                    cards = self.items("cards", req_id)
+                    assert len(cards) == 1 and cards[0]["state"] == "done" and cards[0]["revision"] == res["revision"], cards
+                    assert len(self.turns(req_id)) == want_turns, (req_id, self.turns(req_id))
+                    assert self.git_in(par_repo, "rev-list", "--count", f"{par_base}..{res['revision']}").strip() == "1"
+                    assert self.git_in(par_repo, "show", f"{res['revision']}:parallel-shared.txt") == want_text
+                    decs = self.items("decisions", req_id)
+                    if req_id == req_a:
+                        assert len(decs) == 1 and decs[0]["choice"] == "safe" and decs[0]["request_id"] == req_a, decs
+                    else:
+                        assert decs == [], decs
+                    evs = self.cli("events", "--request", req_id, "--limit", "100")["events"]
+                    assert all(ev["request_id"] == req_id for ev in evs), evs
+                    assert any(ev["kind"] == "request_completed" for ev in evs), evs
+                    notifs = self.notif_cli("list", "--request", req_id)["notifications"]
+                    assert all(n["request_id"] == req_id for n in notifs), notifs
+                    assert {n["kind"] for n in notifs} == want_notif_kinds, (req_id, notifs)
+                assert self.git_in(par_repo, "rev-parse", "HEAD").strip() == par_base
+                assert self.git_in(par_repo, "status", "--porcelain") == ""
+
+                # 5) Limit 1 (default) with revmux: active ACP turns and revmux reviews never overlap.
+                seq1 = self.cli("create", "--project", seq_proj, "--goal", "ParallelSeq 1: first sequential revmux")["id"]
+                seq2 = self.cli("create", "--project", seq_proj, "--goal", "ParallelSeq 2: second sequential revmux")["id"]
+                for req_id in (seq1, seq2):
+                    self.wait(req_id, lambda r=req_id: self.cli("result", "--request", r)["result"], timeout=45)
+                self.wait(seq1, lambda: self.stats("project", "--project", seq_proj)["live"]["counts"]["running_assignments"] == 0, timeout=15)
+
+                for req_id in (seq1, seq2):
+                    revs = self.items("reviews", req_id)
+                    assert len(revs) == 1 and revs[0]["state"] == "passed", (req_id, revs)
+                seq_intervals = parse_intervals({seq1, seq2})
+                assert any(iv[3] == "revmux" for iv in seq_intervals), seq_intervals
+                assert peak_concurrency(seq_intervals) == 1, seq_intervals
+                seq_stats = self.stats("project", "--project", seq_proj)
+                assert seq_stats["effort"]["total"]["total_ms"] == seq_stats["effort"]["total"]["wall_clock_active_ms"], seq_stats["effort"]["total"]
+                assert self.git_in(seq_repo, "rev-parse", "HEAD").strip() == seq_base
+                assert self.git_in(seq_repo, "status", "--porcelain") == ""
+        finally:
+            self.config = saved_config
+
     def run(self):
         self.bootstrap()
         with self.daemon() as process:
@@ -1081,10 +1302,11 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         with self.daemon(configured=False):
             self.verify_closed_visibility_after_project_upgrade(clean_req)
         self.verify_setup_recovery()
+        self.verify_parallel_project_requests()
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="artel-acp-e2e-") as directory:
         os.umask(0o077)
         Acceptance(Path(directory).resolve()).run()
-    print("ACP CLI acceptance passed (projects register/list/readiness before and after restart, review return, interrupted handoff, addressed owner decision, isolated request worktrees, restart, workspace loss, mandatory revmux review, and bounded ACP setup retry recovery)")
+    print("ACP CLI acceptance passed (projects register/list/readiness before and after restart, review return, interrupted handoff, addressed owner decision, isolated request worktrees, restart, workspace loss, mandatory revmux review, bounded ACP setup retry recovery, and per-project parallel request scheduling)")

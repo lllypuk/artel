@@ -364,10 +364,8 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
 `+eligibleACP+`
  AND a.phase='idle'
  AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
- AND NOT EXISTS (SELECT 1 FROM acp_assignments busy JOIN acp_request_queue bq ON bq.request_id=busy.request_id
-                 WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND busy.phase IN ('setup','running'))
- AND NOT EXISTS (SELECT 1 FROM request_reviews rbusy JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
-                 WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND rbusy.state='running')
+ AND `+requestNoActiveExecutor+`
+ AND `+projectActiveSlotsCount+` < 1
  ORDER BY q.last_turn,q.served,r.rowid,(a.participant='coordinator') DESC,a.directed DESC,a.rowid LIMIT 1`, project, now.UnixMilli()).
 		Scan(&a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -376,19 +374,7 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
 	if err != nil {
 		return nil, err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='setup',claim=?,handed_off=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=?`, a.Claim, a.RequestID, a.Participant)
-	if err != nil {
-		return nil, err
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE acp_request_queue SET served=1,last_turn=1+(SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?) WHERE request_id=?`, project, a.RequestID)
-	if err != nil {
-		return nil, err
-	}
-	var profile ACPTurnProfile
-	if profileFn != nil {
-		profile = profileFn(a.Participant, a.Workspace)
-	}
-	if err = insertOpenACPTurn(ctx, tx, a, profile, now.Format(time.RFC3339Nano)); err != nil {
+	if err = claimSelectedACPTx(ctx, tx, project, a, now, profileFn); err != nil {
 		return nil, err
 	}
 	return &a, tx.Commit()

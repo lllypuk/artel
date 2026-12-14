@@ -127,3 +127,61 @@ func TestConfigReviewValidationAndDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigMaxConcurrentRequestsValidationAndDefaults(t *testing.T) {
+	writeRaw := func(t *testing.T, extra string) (Config, string, error) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "private")
+		path := filepath.Join(dir, "profiles.json")
+		id := uuid.NewV4().String()
+		projBody := `{"coordinator":{"command":["/test/adapter","acp"],"home":"/test/private","model":"exact-model"},"developer":{"command":["/test/adapter","acp"],"home":"/test/private","model":"exact-model"}`
+		if extra != "" {
+			projBody += "," + extra
+		}
+		projBody += "}"
+		raw := `{"artelctl":"/test/artelctl","projects":{"` + id + `":` + projBody + `}}`
+		if err := local.WritePrivateFile(path, []byte(raw), false); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := ReadConfig(path)
+		return cfg, id, err
+	}
+
+	// Omitted defaults to sequential (1).
+	cfg, id, err := writeRaw(t, "")
+	if err != nil || cfg.Projects[id].MaxConcurrentRequests != DefaultMaxConcurrentRequests || cfg.Projects[id].EffectiveMaxConcurrentRequests() != 1 {
+		t.Fatalf("expected default concurrency 1, got %+v err=%v", cfg.Projects[id], err)
+	}
+
+	for _, valid := range []struct {
+		raw  string
+		want int
+	}{
+		{`"max_concurrent_requests":1`, 1},
+		{`"max_concurrent_requests":2`, 2},
+		{`"max_concurrent_requests":8`, MaxConcurrentRequestsLimit},
+	} {
+		cfg, id, err = writeRaw(t, valid.raw)
+		if err != nil || cfg.Projects[id].MaxConcurrentRequests != valid.want || cfg.Projects[id].EffectiveMaxConcurrentRequests() != valid.want {
+			t.Fatalf("expected valid %s -> %d, got %+v err=%v", valid.raw, valid.want, cfg.Projects[id], err)
+		}
+	}
+
+	for _, invalid := range []string{
+		`"max_concurrent_requests":0`,
+		`"max_concurrent_requests":-1`,
+		`"max_concurrent_requests":9`,
+		`"max_concurrent_requests":"2"`,
+	} {
+		if _, _, err := writeRaw(t, invalid); err == nil {
+			t.Fatalf("accepted invalid concurrency config: %s", invalid)
+		}
+	}
+
+	if got := (Project{}).EffectiveMaxConcurrentRequests(); got != 1 {
+		t.Fatalf("zero Project effective limit: got %d want 1", got)
+	}
+	if got := (Project{MaxConcurrentRequests: 99}).EffectiveMaxConcurrentRequests(); got != MaxConcurrentRequestsLimit {
+		t.Fatalf("clamped Project effective limit: got %d want %d", got, MaxConcurrentRequestsLimit)
+	}
+}

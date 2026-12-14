@@ -177,7 +177,11 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 		return w.finishReviewDirect(ctx, claimed, finish, maxRounds)
 	}
 
-	verifiedAfter, verifyErr := workspaces.VerifyReviewTarget(ctx, claimed.Workspace, claimed.Review.HeadRevision, claimed.Review.Cards)
+	var storeErr error
+	verifyErr, lockErr := workspaces.FinishVerifiedReview(ctx, claimed.Workspace, claimed.Review.HeadRevision, claimed.Review.Cards, func() error {
+		_, storeErr = w.Database.FinishReview(ctx, claimed, finish, maxRounds)
+		return storeErr
+	})
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -188,15 +192,6 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 			Findings:   []domain.RequestReviewFinding{},
 			StopReason: SafeWorkspaceReason(verifyErr),
 		}, maxRounds)
-	}
-
-	var storeErr error
-	lockErr := verifiedAfter.WithLockedTip(ctx, func() error {
-		_, storeErr = w.Database.FinishReview(ctx, claimed, finish, maxRounds)
-		return storeErr
-	})
-	if ctx.Err() != nil {
-		return nil
 	}
 	if errors.Is(storeErr, store.ErrReviewClaimMismatch) {
 		return nil

@@ -669,36 +669,7 @@ type reviewCandidate struct {
 	requestGoal string
 }
 
-func loadReadyReviewCandidate(ctx context.Context, tx *sql.Tx, projectID string) (*reviewCandidate, error) {
-	var rawRV, rawReq []byte
-	var projID, projRoot string
-	err := tx.QueryRowContext(ctx, `SELECT rv.record, p.id, p.root_path, r.record
- FROM request_reviews rv
- JOIN work_requests r ON r.id=rv.request_id
- JOIN projects p ON p.id=r.project_id
- JOIN acp_request_queue q ON q.request_id=r.id
- WHERE p.id=? AND p.archived=0
-   AND json_extract(r.record,'$.state')='in_progress'
-   AND rv.state='pending'
-   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
-   AND NOT EXISTS (
-     SELECT 1 FROM acp_assignments busy
-     JOIN acp_request_queue bq ON bq.request_id=busy.request_id
-     WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND busy.phase IN ('setup','running')
-   )
-   AND NOT EXISTS (
-     SELECT 1 FROM request_reviews rbusy
-     JOIN acp_request_queue bq ON bq.request_id=rbusy.request_id
-     WHERE (bq.project_id=p.id OR bq.workspace=q.workspace) AND rbusy.state='running'
-   )
- ORDER BY q.last_turn, q.served, r.rowid, rv.round
- LIMIT 1`, projectID).Scan(&rawRV, &projID, &projRoot, &rawReq)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
+func decodeReviewCandidate(rawRV, rawReq []byte, projID, projRoot string) (*reviewCandidate, error) {
 	var rv domain.RequestReview
 	if err := json.Unmarshal(rawRV, &rv); err != nil {
 		return nil, err
@@ -713,6 +684,48 @@ func loadReadyReviewCandidate(ctx context.Context, tx *sql.Tx, projectID string)
 		projectRoot: projRoot,
 		requestGoal: req.Goal,
 	}, nil
+}
+
+func loadPendingReviewByIDTx(ctx context.Context, tx *sql.Tx, reviewID string) (*reviewCandidate, error) {
+	var rawRV, rawReq []byte
+	var projID, projRoot string
+	err := tx.QueryRowContext(ctx, `SELECT rv.record, p.id, p.root_path, r.record
+ FROM request_reviews rv
+ JOIN work_requests r ON r.id=rv.request_id
+ JOIN projects p ON p.id=r.project_id
+ WHERE rv.id=? AND rv.state='pending'`, reviewID).Scan(&rawRV, &projID, &projRoot, &rawReq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return decodeReviewCandidate(rawRV, rawReq, projID, projRoot)
+}
+
+func loadReadyReviewCandidate(ctx context.Context, tx *sql.Tx, projectID string) (*reviewCandidate, error) {
+	var rawRV, rawReq []byte
+	var projID, projRoot string
+	err := tx.QueryRowContext(ctx, `SELECT rv.record, p.id, p.root_path, r.record
+ FROM request_reviews rv
+ JOIN work_requests r ON r.id=rv.request_id
+ JOIN projects p ON p.id=r.project_id
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+   AND json_extract(r.record,'$.state')='in_progress'
+   AND rv.state='pending'
+   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+   AND `+requestNoActiveExecutor+`
+   AND `+projectActiveSlotsCount+` < 1
+ ORDER BY q.last_turn, q.served, r.rowid, rv.round
+ LIMIT 1`, projectID).Scan(&rawRV, &projID, &projRoot, &rawReq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return decodeReviewCandidate(rawRV, rawReq, projID, projRoot)
 }
 
 func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.RequestReview, maxRounds int) (RequestWorkspace, []string, string, error) {
@@ -741,6 +754,73 @@ func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.R
 	return ws, titles, "", nil
 }
 
+func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, projectID string, cand *reviewCandidate, maxRounds int) (*ClaimedReview, bool, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	ws, titles, staleReason, err := validatePendingReviewFreshness(ctx, tx, cand.review, maxRounds)
+	if err != nil {
+		return nil, false, err
+	}
+	if staleReason != "" {
+		cand.review.State = domain.RequestReviewError
+		cand.review.StopReason = staleReason
+		cand.review.FinishedAt = now
+		rec, err := json.Marshal(cand.review)
+		if err != nil {
+			return nil, false, err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='error', claim='', record=? WHERE id=? AND state='pending'", string(rec), cand.review.ID); err != nil {
+			return nil, false, err
+		}
+		if err := setCoordinatorReviewAssignment(ctx, tx, cand.review.RequestID, true); err != nil {
+			return nil, false, err
+		}
+		if err := postReviewOwnerNotice(ctx, tx, cand.review.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped before execution: %s. Inspect the request and send coordinator instructions to resume.", cand.review.Round, cand.review.ID, staleReason)); err != nil {
+			return nil, false, err
+		}
+		if err := insertReviewBlockedEventTx(ctx, tx, cand.review.RequestID, cand.projectID, now, cand.review.ID, domain.RequestReviewError, domain.Coordinator); err != nil {
+			return nil, false, err
+		}
+		return nil, true, nil
+	}
+
+	var priorEarlierCycles int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM request_reviews WHERE request_id=? AND cycle<?", cand.review.RequestID, cand.review.Cycle).Scan(&priorEarlierCycles); err != nil {
+		return nil, false, err
+	}
+	taskMaxRounds := max(1, maxRounds-priorEarlierCycles)
+	claim := uuid.NewV4().String()
+	cand.review.State = domain.RequestReviewRunning
+	cand.review.StartedAt = now
+	rec, err := json.Marshal(cand.review)
+	if err != nil {
+		return nil, false, err
+	}
+	res, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='running', claim=?, record=? WHERE id=? AND state='pending' AND claim=''", claim, string(rec), cand.review.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, err
+	}
+	if n != 1 {
+		return nil, false, nil
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE acp_request_queue SET served=1,last_turn=1+(SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?) WHERE request_id=?", projectID, cand.review.RequestID); err != nil {
+		return nil, false, err
+	}
+	return &ClaimedReview{
+		Review:        cand.review,
+		ProjectID:     cand.projectID,
+		ProjectRoot:   cand.projectRoot,
+		Workspace:     ws,
+		RequestGoal:   cand.requestGoal,
+		CardTitles:    titles,
+		Claim:         claim,
+		TaskMaxRounds: taskMaxRounds,
+	}, false, nil
+}
+
 // ClaimReview claims the next pending revmux review for projectID if the project
 // and workspace execution slot are free.
 func (s *Store) ClaimReview(ctx context.Context, projectID string, maxRounds int) (*ClaimedReview, error) {
@@ -754,73 +834,14 @@ func (s *Store) ClaimReview(ctx context.Context, projectID string, maxRounds int
 	if err != nil || cand == nil {
 		return nil, err
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	ws, titles, staleReason, err := validatePendingReviewFreshness(ctx, tx, cand.review, maxRounds)
+	claimed, _, err := claimReviewCandidateTx(ctx, tx, projectID, cand, maxRounds)
 	if err != nil {
-		return nil, err
-	}
-	if staleReason != "" {
-		cand.review.State = domain.RequestReviewError
-		cand.review.StopReason = staleReason
-		cand.review.FinishedAt = now
-		rec, err := json.Marshal(cand.review)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='error', claim='', record=? WHERE id=? AND state='pending'", string(rec), cand.review.ID); err != nil {
-			return nil, err
-		}
-		if err := setCoordinatorReviewAssignment(ctx, tx, cand.review.RequestID, true); err != nil {
-			return nil, err
-		}
-		if err := postReviewOwnerNotice(ctx, tx, cand.review.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped before execution: %s. Inspect the request and send coordinator instructions to resume.", cand.review.Round, cand.review.ID, staleReason)); err != nil {
-			return nil, err
-		}
-		if err := insertReviewBlockedEventTx(ctx, tx, cand.review.RequestID, cand.projectID, now, cand.review.ID, domain.RequestReviewError, domain.Coordinator); err != nil {
-			return nil, err
-		}
-		return nil, tx.Commit()
-	}
-
-	var priorEarlierCycles int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM request_reviews WHERE request_id=? AND cycle<?", cand.review.RequestID, cand.review.Cycle).Scan(&priorEarlierCycles); err != nil {
-		return nil, err
-	}
-	taskMaxRounds := max(1, maxRounds-priorEarlierCycles)
-	claim := uuid.NewV4().String()
-	cand.review.State = domain.RequestReviewRunning
-	cand.review.StartedAt = now
-	rec, err := json.Marshal(cand.review)
-	if err != nil {
-		return nil, err
-	}
-	res, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='running', claim=?, record=? WHERE id=? AND state='pending' AND claim=''", claim, string(rec), cand.review.ID)
-	if err != nil {
-		return nil, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if n != 1 {
-		return nil, nil
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE acp_request_queue SET served=1,last_turn=1+(SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?) WHERE request_id=?", projectID, cand.review.RequestID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &ClaimedReview{
-		Review:        cand.review,
-		ProjectID:     cand.projectID,
-		ProjectRoot:   cand.projectRoot,
-		Workspace:     ws,
-		RequestGoal:   cand.requestGoal,
-		CardTitles:    titles,
-		Claim:         claim,
-		TaskMaxRounds: taskMaxRounds,
-	}, nil
+	return claimed, nil
 }
 
 func verifyPassedReviewStillValid(ctx context.Context, tx *sql.Tx, rv domain.RequestReview, finish ReviewFinish) (bool, error) {

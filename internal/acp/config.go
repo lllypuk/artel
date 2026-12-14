@@ -15,13 +15,15 @@ import (
 )
 
 const (
-	DefaultReviewTimeoutSeconds = 900
-	MaxReviewTimeoutSeconds     = 3600
-	DefaultReviewMaxRounds      = 3
-	MaxReviewMaxRounds          = 5
-	DefaultReviewInitialProfile = "hybrid"
-	DefaultReviewConfirmProfile = "hybrid-final"
-	DefaultReviewCodexSandbox   = "read-only"
+	DefaultMaxConcurrentRequests = 1
+	MaxConcurrentRequestsLimit   = 8
+	DefaultReviewTimeoutSeconds  = 900
+	MaxReviewTimeoutSeconds      = 3600
+	DefaultReviewMaxRounds       = 3
+	MaxReviewMaxRounds           = 5
+	DefaultReviewInitialProfile  = "hybrid"
+	DefaultReviewConfirmProfile  = "hybrid-final"
+	DefaultReviewCodexSandbox    = "read-only"
 )
 
 type Level struct {
@@ -52,9 +54,35 @@ type ReviewConfig struct {
 }
 
 type Project struct {
-	Coordinator Profile       `json:"coordinator"`
-	Developer   Profile       `json:"developer"`
-	Review      *ReviewConfig `json:"review,omitempty"`
+	Coordinator           Profile       `json:"coordinator"`
+	Developer             Profile       `json:"developer"`
+	Review                *ReviewConfig `json:"review,omitempty"`
+	MaxConcurrentRequests int           `json:"max_concurrent_requests,omitempty"`
+}
+
+// EffectiveMaxConcurrentRequests returns the validated per-project concurrency
+// limit, defaulting to 1 (sequential) when unset.
+func (p Project) EffectiveMaxConcurrentRequests() int {
+	if p.MaxConcurrentRequests <= 0 {
+		return DefaultMaxConcurrentRequests
+	}
+	if p.MaxConcurrentRequests > MaxConcurrentRequestsLimit {
+		return MaxConcurrentRequestsLimit
+	}
+	return p.MaxConcurrentRequests
+}
+
+type rawProject struct {
+	Coordinator           Profile       `json:"coordinator"`
+	Developer             Profile       `json:"developer"`
+	Review                *ReviewConfig `json:"review,omitempty"`
+	MaxConcurrentRequests *int          `json:"max_concurrent_requests,omitempty"`
+}
+
+type rawConfig struct {
+	Artelctl           string                `json:"artelctl"`
+	TurnTimeoutSeconds int                   `json:"turn_timeout_seconds"`
+	Projects           map[string]rawProject `json:"projects"`
 }
 
 type Config struct {
@@ -142,23 +170,39 @@ func ReadConfig(path string) (Config, error) {
 	if err != nil {
 		return c, errors.New("ACP config must be a private absolute file")
 	}
+	var raw rawConfig
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
-	if err = d.Decode(&c); err != nil || d.Decode(&struct{}{}) != io.EOF {
+	if err = d.Decode(&raw); err != nil || d.Decode(&struct{}{}) != io.EOF {
 		return c, errors.New("invalid ACP config JSON")
 	}
+	c.Artelctl = raw.Artelctl
+	c.TurnTimeoutSeconds = raw.TurnTimeoutSeconds
 	if c.TurnTimeoutSeconds == 0 {
 		c.TurnTimeoutSeconds = 900
 	}
-	if !absolute(c.Artelctl) || c.TurnTimeoutSeconds < 1 || c.TurnTimeoutSeconds > 3600 || len(c.Projects) == 0 || len(c.Projects) > 64 {
+	if !absolute(c.Artelctl) || c.TurnTimeoutSeconds < 1 || c.TurnTimeoutSeconds > 3600 || len(raw.Projects) == 0 || len(raw.Projects) > 64 {
 		return c, errors.New("invalid ACP executable, project count or timeout")
 	}
-	for id, p := range c.Projects {
+	c.Projects = make(map[string]Project, len(raw.Projects))
+	for id, rp := range raw.Projects {
 		parsed, err := uuid.Parse(id)
-		if err != nil || parsed.String() != id || !p.Coordinator.valid() || !p.Developer.valid() || !p.Review.normalizeAndValidate() {
+		if err != nil || parsed.String() != id || !rp.Coordinator.valid() || !rp.Developer.valid() || !rp.Review.normalizeAndValidate() {
 			return c, errors.New("invalid ACP project ID or role profile")
 		}
-		c.Projects[id] = p
+		limit := DefaultMaxConcurrentRequests
+		if rp.MaxConcurrentRequests != nil {
+			limit = *rp.MaxConcurrentRequests
+			if limit < 1 || limit > MaxConcurrentRequestsLimit {
+				return c, errors.New("invalid ACP project concurrency limit")
+			}
+		}
+		c.Projects[id] = Project{
+			Coordinator:           rp.Coordinator,
+			Developer:             rp.Developer,
+			Review:                rp.Review,
+			MaxConcurrentRequests: limit,
+		}
 	}
 	return c, nil
 }

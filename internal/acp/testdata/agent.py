@@ -698,8 +698,126 @@ def recovery_pilot():
         "--expected-version", str(moved["version"]), "--revision", rev)
 
 
+def parallel_e2e_pilot():
+    sync_dir = Path(scenario_map_path)
+    timeline = sync_dir / "timeline.jsonl"
+    req_id = os.environ["ARTEL_ACP_REQUEST"]
+    request = cli("show")
+    goal = request["goal"]
+    cards = cli("cards")["items"]
+    decisions = cli("decisions")["items"]
+    tag = goal.split(":", 1)[0]
+
+    def record(event):
+        with open(timeline, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "event": event,
+                "request_id": req_id,
+                "role": role,
+                "tag": tag,
+                "ts": time.time(),
+            }) + "\n")
+
+    def wait_gate(name):
+        gate = sync_dir / name
+        deadline = time.monotonic() + 20
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert gate.exists(), f"timed out waiting for gate {name}"
+
+    record("turn_start")
+    try:
+        if goal.startswith("ParallelSeq "):
+            seq_id = tag.split()[-1]
+            if role == "coordinator":
+                if request["state"] == "todo":
+                    cli("start")
+                    time.sleep(0.05)
+                    cli("add-card", "--title", f"Seq card {seq_id}")
+                    return
+                card, = cards
+                if card["state"] == "review":
+                    done = cli("move", "--card", card["id"], "--state", "done",
+                               "--expected-version", str(card["version"]), "--reason", f"Verified seq {seq_id}")
+                    time.sleep(0.05)
+                    cli("request-review", "--revision", card["revision"],
+                        "--verification", f"verified seq {seq_id}",
+                        "--card-version", f"{card['id']}@{done['version']}")
+                    return
+                reviews = cli("reviews")["items"]
+                assert reviews and reviews[-1]["state"] == "passed", reviews
+                cli("close", "--revision", card["revision"],
+                    "--verification", f"verified seq {seq_id} after revmux",
+                    "--summary", f"Completed sequential revmux request {seq_id}",
+                    "--card-version", f"{card['id']}@{card['version']}")
+                return
+            card, = cards
+            mv = cli("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
+            time.sleep(0.06)
+            filename = f"seq-{seq_id}.txt"
+            Path(filename).write_text(f"seq-{seq_id}\n", encoding="utf-8")
+            subprocess.run(["git", "add", filename], check=True)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "-qm", f"commit {filename}", "--", filename], check=True)
+            rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            cli("move", "--card", role, "--state", "review", "--expected-version", str(mv["version"]), "--revision", rev)
+            return
+
+        if role == "coordinator":
+            if request["state"] == "todo":
+                cli("start")
+                (sync_dir / f"entered-{tag}").write_text(req_id, encoding="utf-8")
+                wait_gate(f"release-{tag}-coord")
+                if tag == "Parallel A":
+                    cli("ask", "--question", "Which execution profile for Parallel A?",
+                        "--scope", "Parallel A output",
+                        "--option", "fast", "--option", "safe", "--recommendation", "safe")
+                else:
+                    cli("add-card", "--title", f"Implement {tag}")
+                return
+            if not cards:
+                assert tag == "Parallel A" and len(decisions) == 1 and decisions[0]["choice"] == "safe", (tag, decisions)
+                cli("add-card", "--title", "Implement Parallel A")
+                return
+            card, = cards
+            assert card["state"] == "review", card
+            rev = card["revision"]
+            done = cli("move", "--card", card["id"], "--state", "done",
+                       "--expected-version", str(card["version"]), "--reason", f"Verified {tag}")
+            cli("close", "--revision", rev, "--verification", f"verified {tag} at {rev}",
+                "--summary", f"Completed {tag} in parallel project",
+                "--card-version", f"{card['id']}@{done['version']}")
+            return
+
+        card, = cards
+        assert card["state"] == "planned", card
+        mv = cli("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
+        if tag == "Parallel A":
+            assert len(decisions) == 1 and decisions[0]["choice"] == "safe", decisions
+            payload = "base\nparallel-a:safe\n"
+        elif tag == "Parallel B":
+            payload = "base\nparallel-b\n"
+        elif tag == "Parallel C":
+            payload = "base\nparallel-c\n"
+        else:
+            raise AssertionError(f"unexpected parallel tag: {tag}")
+        Path("parallel-shared.txt").write_text(payload, encoding="utf-8")
+        subprocess.run(["git", "add", "parallel-shared.txt"], check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", f"implement {tag}", "--", "parallel-shared.txt"], check=True)
+        rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        cli("move", "--card", role, "--state", "review", "--expected-version", str(mv["version"]), "--revision", rev)
+        if tag in ("Parallel B", "Parallel C"):
+            (sync_dir / f"handed-off-{tag}").write_text(rev, encoding="utf-8")
+            # Pause after durable submission so the acceptance harness can restart arteld mid-turn
+            # and verify zero duplicate developer turns or commits after recovery.
+            signal.pause()
+    finally:
+        record("turn_end")
+
+
 def count_role_turns():
-    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e") else "fixture-turns")
+    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns")
     if not log.exists():
         return 0
     return sum(1 for line in log.read_text().splitlines() if json.loads(line)[0] == role)
@@ -768,7 +886,7 @@ for line in sys.stdin:
             result["agentInfo"] = {"name": "/home/secret/bin/custom-agent", "version": "dev/../../bad"}
         elif mode == "non-end-turn":
             result["agentInfo"] = {"name": "openma-pi-acp", "version": "0.1.9"}
-        elif mode in ("pilot-usage", "stats-e2e", "notify-e2e", "setup-retry-once", "recovery-e2e"):
+        elif mode in ("pilot-usage", "stats-e2e", "notify-e2e", "setup-retry-once", "recovery-e2e", "parallel-e2e"):
             if role == "coordinator":
                 result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
             else:
@@ -843,7 +961,7 @@ for line in sys.stdin:
         assert params["sessionId"] == session_id
         log_invocation("prompt")
         prior = count_role_turns()
-        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e") else "fixture-turns"
+        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns"
         with open(log, "a", encoding="utf-8") as turns:
             turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
@@ -865,6 +983,8 @@ for line in sys.stdin:
             notify_pilot()
         elif mode in ("setup-retry-once", "recovery-e2e"):
             recovery_pilot()
+        elif mode == "parallel-e2e":
+            parallel_e2e_pilot()
         result = {"stopReason": "end_turn"}
         if mode == "usage-context-only":
             send_update({"sessionUpdate": "usage_update", "used": 1234, "size": 32000})
