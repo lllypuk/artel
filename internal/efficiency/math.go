@@ -1,0 +1,445 @@
+package efficiency
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	nonCachedRemainderNote = "Остаток total_tokens - cached_read_tokens может включать input_tokens, output_tokens, cached_write_tokens и thought_tokens; это не равно свежему вводу или стоимости."
+	revmuxExclusionNote    = "Отчёты artelctl stats учитывают только ходы ACP (координатор и разработчик) и не включают токены или стоимость моделей, запущенных внутри самого revmux."
+)
+
+var canonicalStages = []string{
+	"planned",
+	"development",
+	"review",
+	"testing",
+	"pull_request",
+	"release",
+}
+
+func int64Ptr(v int64) *int64 {
+	return &v
+}
+
+func float64Ptr(v float64) *float64 {
+	return &v
+}
+
+func addInt64Checked(a, b int64) (int64, bool) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, true
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return 0, true
+	}
+	return a + b, false
+}
+
+func addFloat64Checked(a, b float64) (float64, bool) {
+	if math.IsNaN(a) || math.IsInf(a, 0) || math.IsNaN(b) || math.IsInf(b, 0) {
+		return 0, true
+	}
+	sum := a + b
+	if math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return 0, true
+	}
+	return sum, false
+}
+
+func emptyCounter(turns int) UsageCounter {
+	return UsageCounter{
+		Total:         nil,
+		Overflow:      false,
+		ReportedTurns: 0,
+		MissingTurns:  turns,
+		TotalTurns:    turns,
+	}
+}
+
+func fullCounter(turns int, val *int64) UsageCounter {
+	if val == nil {
+		return emptyCounter(turns)
+	}
+	v := *val
+	return UsageCounter{
+		Total:         &v,
+		Overflow:      false,
+		ReportedTurns: turns,
+		MissingTurns:  0,
+		TotalTurns:    turns,
+	}
+}
+
+func emptyUsage(turns int) UsageMetrics {
+	return UsageMetrics{
+		ACPTurns:          turns,
+		ModelCalls:        emptyCounter(turns),
+		InputTokens:       emptyCounter(turns),
+		OutputTokens:      emptyCounter(turns),
+		CachedReadTokens:  emptyCounter(turns),
+		CachedWriteTokens: emptyCounter(turns),
+		ThoughtTokens:     emptyCounter(turns),
+		TotalTokens:       emptyCounter(turns),
+		Cost: UsageCostSummary{
+			ByCurrency:    []CurrencyCost{},
+			ReportedTurns: 0,
+			MissingTurns:  turns,
+			TotalTurns:    turns,
+		},
+	}
+}
+
+func mergeCounter(dst, src UsageCounter) UsageCounter {
+	out := UsageCounter{
+		ReportedTurns: dst.ReportedTurns + src.ReportedTurns,
+		MissingTurns:  dst.MissingTurns + src.MissingTurns,
+		TotalTurns:    dst.TotalTurns + src.TotalTurns,
+		Overflow:      dst.Overflow || src.Overflow,
+	}
+	if out.Overflow {
+		out.Total = nil
+		return out
+	}
+	switch {
+	case dst.Total != nil && src.Total != nil:
+		sum, ov := addInt64Checked(*dst.Total, *src.Total)
+		if ov {
+			out.Overflow = true
+			out.Total = nil
+		} else {
+			out.Total = &sum
+		}
+	case dst.Total != nil:
+		v := *dst.Total
+		out.Total = &v
+	case src.Total != nil:
+		v := *src.Total
+		out.Total = &v
+	default:
+		out.Total = nil
+	}
+	return out
+}
+
+func mergeCost(dst, src UsageCostSummary) UsageCostSummary {
+	byCur := make(map[string]CurrencyCost, len(dst.ByCurrency)+len(src.ByCurrency))
+	addEntry := func(entry CurrencyCost) {
+		cur := strings.ToUpper(strings.TrimSpace(entry.Currency))
+		if cur == "" {
+			cur = "UNK"
+		}
+		prev, ok := byCur[cur]
+		if !ok {
+			copied := CurrencyCost{
+				Currency:      cur,
+				Overflow:      entry.Overflow,
+				ReportedTurns: entry.ReportedTurns,
+			}
+			if !entry.Overflow && entry.Total != nil {
+				v := *entry.Total
+				copied.Total = &v
+			}
+			byCur[cur] = copied
+			return
+		}
+		prev.ReportedTurns += entry.ReportedTurns
+		prev.Overflow = prev.Overflow || entry.Overflow
+		switch {
+		case prev.Overflow:
+			prev.Total = nil
+		case prev.Total != nil && entry.Total != nil:
+			sum, ov := addFloat64Checked(*prev.Total, *entry.Total)
+			if ov {
+				prev.Overflow = true
+				prev.Total = nil
+			} else {
+				prev.Total = &sum
+			}
+		case entry.Total != nil:
+			v := *entry.Total
+			prev.Total = &v
+		}
+		byCur[cur] = prev
+	}
+	for _, c := range dst.ByCurrency {
+		addEntry(c)
+	}
+	for _, c := range src.ByCurrency {
+		addEntry(c)
+	}
+	keys := make([]string, 0, len(byCur))
+	for k := range byCur {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	list := make([]CurrencyCost, 0, len(keys))
+	for _, k := range keys {
+		list = append(list, byCur[k])
+	}
+	return UsageCostSummary{
+		ByCurrency:    list,
+		ReportedTurns: dst.ReportedTurns + src.ReportedTurns,
+		MissingTurns:  dst.MissingTurns + src.MissingTurns,
+		TotalTurns:    dst.TotalTurns + src.TotalTurns,
+	}
+}
+
+func mergeUsage(dst, src UsageMetrics) UsageMetrics {
+	return UsageMetrics{
+		ACPTurns:          dst.ACPTurns + src.ACPTurns,
+		ModelCalls:        mergeCounter(dst.ModelCalls, src.ModelCalls),
+		InputTokens:       mergeCounter(dst.InputTokens, src.InputTokens),
+		OutputTokens:      mergeCounter(dst.OutputTokens, src.OutputTokens),
+		CachedReadTokens:  mergeCounter(dst.CachedReadTokens, src.CachedReadTokens),
+		CachedWriteTokens: mergeCounter(dst.CachedWriteTokens, src.CachedWriteTokens),
+		ThoughtTokens:     mergeCounter(dst.ThoughtTokens, src.ThoughtTokens),
+		TotalTokens:       mergeCounter(dst.TotalTokens, src.TotalTokens),
+		Cost:              mergeCost(dst.Cost, src.Cost),
+	}
+}
+
+func mergeOptionalMS(a *int64, aKnown, aUnknown int, b *int64, bKnown, bUnknown int) *int64 {
+	totalKnown := aKnown + bKnown
+	totalUnknown := aUnknown + bUnknown
+	if totalKnown == 0 {
+		if totalUnknown > 0 {
+			return nil
+		}
+		return int64Ptr(0)
+	}
+	var sum int64
+	if a != nil {
+		sum += *a
+	}
+	if b != nil {
+		sum += *b
+	}
+	return &sum
+}
+
+func mergeEffort(dst, src EffortMetric) EffortMetric {
+	out := EffortMetric{
+		ClaimedTurns:         dst.ClaimedTurns + src.ClaimedTurns,
+		OverlappingTurns:     dst.OverlappingTurns + src.OverlappingTurns,
+		OpenTurns:            dst.OpenTurns + src.OpenTurns,
+		KnownDurationTurns:   dst.KnownDurationTurns + src.KnownDurationTurns,
+		UnknownDurationTurns: dst.UnknownDurationTurns + src.UnknownDurationTurns,
+		SetupKnownTurns:      dst.SetupKnownTurns + src.SetupKnownTurns,
+		SetupUnknownTurns:    dst.SetupUnknownTurns + src.SetupUnknownTurns,
+		PromptKnownTurns:     dst.PromptKnownTurns + src.PromptKnownTurns,
+		PromptUnknownTurns:   dst.PromptUnknownTurns + src.PromptUnknownTurns,
+	}
+	out.TotalMS = mergeOptionalMS(dst.TotalMS, dst.KnownDurationTurns, dst.UnknownDurationTurns, src.TotalMS, src.KnownDurationTurns, src.UnknownDurationTurns)
+	out.SetupMS = mergeOptionalMS(dst.SetupMS, dst.SetupKnownTurns, dst.SetupUnknownTurns, src.SetupMS, src.SetupKnownTurns, src.SetupUnknownTurns)
+	out.PromptMS = mergeOptionalMS(dst.PromptMS, dst.PromptKnownTurns, dst.PromptUnknownTurns, src.PromptMS, src.PromptKnownTurns, src.PromptUnknownTurns)
+	out.WallClockActiveMS = mergeOptionalMS(dst.WallClockActiveMS, dst.KnownDurationTurns, dst.UnknownDurationTurns, src.WallClockActiveMS, src.KnownDurationTurns, src.UnknownDurationTurns)
+	return out
+}
+
+func mergeRoleEffort(dst, src RoleEffortSummary) RoleEffortSummary {
+	return RoleEffortSummary{
+		Total:       mergeEffort(dst.Total, src.Total),
+		Coordinator: mergeEffort(dst.Coordinator, src.Coordinator),
+		Developer:   mergeEffort(dst.Developer, src.Developer),
+	}
+}
+
+func mergeReliability(dst, src ReliabilityMetrics) ReliabilityMetrics {
+	out := ReliabilityMetrics{
+		TotalTurns:                 dst.TotalTurns + src.TotalTurns,
+		SetupOnlyAttempts:          dst.SetupOnlyAttempts + src.SetupOnlyAttempts,
+		PromptedTurns:              dst.PromptedTurns + src.PromptedTurns,
+		OpenTurns:                  dst.OpenTurns + src.OpenTurns,
+		CompletedTurns:             dst.CompletedTurns + src.CompletedTurns,
+		StalledTurns:               dst.StalledTurns + src.StalledTurns,
+		FailedStarts:               dst.FailedStarts + src.FailedStarts,
+		Timeouts:                   dst.Timeouts + src.Timeouts,
+		Interruptions:              dst.Interruptions + src.Interruptions,
+		DaemonRestartInterruptions: dst.DaemonRestartInterruptions + src.DaemonRestartInterruptions,
+		ReleasedTurns:              dst.ReleasedTurns + src.ReleasedTurns,
+		BlockedTurns:               dst.BlockedTurns + src.BlockedTurns,
+		ByFailureKind:              mergeCountMap(dst.ByFailureKind, src.ByFailureKind),
+		ByRecoveryMode:             mergeCountMap(dst.ByRecoveryMode, src.ByRecoveryMode),
+		AutomaticSetupRetries:      dst.AutomaticSetupRetries + src.AutomaticSetupRetries,
+		AutomaticSetupRequeues:     dst.AutomaticSetupRequeues + src.AutomaticSetupRequeues,
+		ConfirmedOwnerUnblocks:     dst.ConfirmedOwnerUnblocks + src.ConfirmedOwnerUnblocks,
+		FollowUpTurnsAfterFailure:  dst.FollowUpTurnsAfterFailure + src.FollowUpTurnsAfterFailure,
+		FollowUpAfterSetupRetry:    dst.FollowUpAfterSetupRetry + src.FollowUpAfterSetupRetry,
+		FollowUpAfterAutoRequeue:   dst.FollowUpAfterAutoRequeue + src.FollowUpAfterAutoRequeue,
+		FollowUpAfterOwnerUnblock:  dst.FollowUpAfterOwnerUnblock + src.FollowUpAfterOwnerUnblock,
+	}
+	return out
+}
+
+func mergeCountMap(a, b map[string]int) map[string]int {
+	out := make(map[string]int, len(a)+len(b))
+	for k, v := range a {
+		out[k] += v
+	}
+	for k, v := range b {
+		out[k] += v
+	}
+	return out
+}
+
+func mergeWaitSum(dst, src WaitMetric) WaitMetric {
+	return WaitMetric{
+		OwnerDecisionWaitMS:   dst.OwnerDecisionWaitMS + src.OwnerDecisionWaitMS,
+		BlockedMS:             dst.BlockedMS + src.BlockedMS,
+		CombinedHumanWaitMS:   dst.CombinedHumanWaitMS + src.CombinedHumanWaitMS,
+		OverlapMS:             dst.OverlapMS + src.OverlapMS,
+		UnknownBlockIntervals: dst.UnknownBlockIntervals + src.UnknownBlockIntervals,
+	}
+}
+
+func mergeStageMetric(dst, src StageTimeMetric) StageTimeMetric {
+	known := dst.KnownCards + src.KnownCards
+	unknown := dst.UnknownCards + src.UnknownCards
+	return StageTimeMetric{
+		TotalMS:      mergeOptionalMS(dst.TotalMS, dst.KnownCards, dst.UnknownCards, src.TotalMS, src.KnownCards, src.UnknownCards),
+		KnownCards:   known,
+		UnknownCards: unknown,
+	}
+}
+
+// computeDerived calculates conservative derived ratios without double-counting
+// or fabricating missing data.
+func computeDerived(u UsageMetrics) DerivedTokens {
+	d := DerivedTokens{
+		RemainderNote: nonCachedRemainderNote,
+	}
+	if !u.TotalTokens.Overflow && u.TotalTokens.Total != nil && u.TotalTokens.ReportedTurns > 0 {
+		avg := float64(*u.TotalTokens.Total) / float64(u.TotalTokens.ReportedTurns)
+		d.AvgTotalTokensPerTurn = &avg
+	}
+	// Cached read share and non-cached-read remainder are computed only when
+	// both counters are valid, non-overflow, and have full coverage on the same
+	// turn set so we never divide mismatched subsets.
+	fullTotal := !u.TotalTokens.Overflow && u.TotalTokens.Total != nil &&
+		u.TotalTokens.MissingTurns == 0 && u.TotalTokens.TotalTurns > 0
+	fullCached := !u.CachedReadTokens.Overflow && u.CachedReadTokens.Total != nil &&
+		u.CachedReadTokens.MissingTurns == 0 && u.CachedReadTokens.TotalTurns == u.TotalTokens.TotalTurns
+	if fullTotal && fullCached {
+		tot := *u.TotalTokens.Total
+		cr := *u.CachedReadTokens.Total
+		if tot > 0 && cr >= 0 && cr <= tot {
+			share := float64(cr) / float64(tot)
+			d.CachedReadShareOfTotal = &share
+			rem := tot - cr
+			d.NonCachedReadRemainder = &rem
+		}
+	}
+	return d
+}
+
+func hasCompleteCounter(c UsageCounter) bool {
+	return !c.Overflow && c.Total != nil && c.MissingTurns == 0 && c.TotalTurns > 0
+}
+
+func coverageString(reported, total int, overflow bool) string {
+	if total == 0 {
+		return "0/0 ходов (нет ходов)"
+	}
+	base := fmt.Sprintf("%d/%d ходов (%.1f%%)", reported, total, 100*float64(reported)/float64(total))
+	if overflow {
+		return base + ", переполнение"
+	}
+	if reported == 0 {
+		return base + " — нет данных"
+	}
+	if reported < total {
+		return base + " — неполное покрытие"
+	}
+	return base + " — полное"
+}
+
+type parsedWindow struct {
+	hasFrom bool
+	hasTo   bool
+	from    time.Time
+	to      time.Time
+	asOf    time.Time
+	valid   bool
+}
+
+func parseWindow(w MetricsWindow) parsedWindow {
+	asOf, err := time.Parse(time.RFC3339Nano, w.AsOf)
+	if err != nil {
+		return parsedWindow{}
+	}
+	pw := parsedWindow{asOf: asOf.UTC(), valid: true}
+	if w.From != nil && *w.From != "" {
+		t, err := time.Parse(time.RFC3339Nano, *w.From)
+		if err != nil {
+			return parsedWindow{}
+		}
+		pw.from = t.UTC()
+		pw.hasFrom = true
+	}
+	if w.To != nil && *w.To != "" {
+		t, err := time.Parse(time.RFC3339Nano, *w.To)
+		if err != nil {
+			return parsedWindow{}
+		}
+		pw.to = t.UTC()
+		pw.hasTo = true
+	}
+	return pw
+}
+
+func (pw parsedWindow) effectiveEnd() time.Time {
+	if pw.hasTo && !pw.to.After(pw.asOf) {
+		return pw.to
+	}
+	return pw.asOf
+}
+
+// windowsOverlap reports whether two half-open windows [from, end) overlap.
+// Half-open adjacency [T0, T1) and [T1, T2) does NOT overlap.
+func windowsOverlap(a, b MetricsWindow) bool {
+	pa := parseWindow(a)
+	pb := parseWindow(b)
+	if !pa.valid || !pb.valid {
+		return true
+	}
+	aEnd := pa.effectiveEnd()
+	bEnd := pb.effectiveEnd()
+	if pa.hasFrom && !pa.from.Before(bEnd) {
+		return false
+	}
+	if pb.hasFrom && !pb.from.Before(aEnd) {
+		return false
+	}
+	return true
+}
+
+func sameWindowBounds(a, b MetricsWindow) bool {
+	strPtrEq := func(x, y *string) bool {
+		if x == nil && y == nil {
+			return true
+		}
+		if x == nil || y == nil {
+			return false
+		}
+		return *x == *y
+	}
+	return strPtrEq(a.From, b.From) && strPtrEq(a.To, b.To)
+}
+
+func parseTimestampPairMS(startRaw, endRaw string) *int64 {
+	if strings.TrimSpace(startRaw) == "" || strings.TrimSpace(endRaw) == "" {
+		return nil
+	}
+	startTS, err1 := time.Parse(time.RFC3339Nano, startRaw)
+	endTS, err2 := time.Parse(time.RFC3339Nano, endRaw)
+	if err1 != nil || err2 != nil || endTS.Before(startTS) {
+		return nil
+	}
+	ms := endTS.Sub(startTS).Milliseconds()
+	return &ms
+}

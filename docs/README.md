@@ -8,6 +8,7 @@
 | Подать запрос и следить за работой | [Настройка ACP](development.md#autonomous-requests-through-acp) · [Карточки, канал, решения и восстановление](development.md#submit-follow-and-recover-a-request) |
 | Слушать события и получать пассивные уведомления (`agterm`) | [SSE-события (`requests events\|watch`)](development.md#event-replay-and-live-sse-requests-events-requests-watch) · [Пассивные уведомления `agterm` (`notify_only`) и `notifications details`](development.md#first-run-passive-agterm-notify-only-setup-detail-lookup-and-confirmation) |
 | Смотреть метрики, живую очередь и статистику агентов | [Бизнес-метрики и API/CLI](metrics.md) · [Примеры `artelctl stats`](development.md#business-metrics-and-live-monitoring) |
+| Провести офлайн-анализ эффективности по сохранённым отчётам | [Офлайн-утилита `artel-efficiency`](development.md#offline-agent-efficiency-analysis-epic-12) · [Отчёт по четырём запросам пилота (эпик 12)](experiments/agent-efficiency/README.md) |
 | Подключить ранее запущенный Pi вручную | [Настройка наблюдения](development.md#opt-in-observer-operations) · [Доставка сообщений](development.md#opt-in-delivery-owner-commission-to-one-bound-pi-session) |
 | Найти реализацию или проверить контракт | [Компоненты и инварианты](development.md#implementation-map-and-invariants) · [HTTP API владельца](../api/openapi.yaml) |
 | Посмотреть, что уже проверено и что дальше | [Дорожная карта](roadmap.md) · [План по эпикам](plans/README.md) · [Завершённые планы](plans/completed/README.md) |

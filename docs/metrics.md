@@ -310,3 +310,7 @@ make test-notifications-e2e
 # Or after `make build`:
 python3 -B tests/e2e/notifications_acceptance.py
 ```
+
+## Offline Efficiency Analysis (`artel-efficiency`)
+
+To analyze saved `artelctl stats` JSON reports and `artelctl requests reviews|transitions` histories offline across one or more requests (without connecting to `arteld` or SQLite, while preserving all `null`/`0`/`overflow`, currency, scope, and window invariants above), use the standalone `artel-efficiency` CLI documented in [Offline agent efficiency analysis (Epic 12)](development.md#offline-agent-efficiency-analysis-epic-12) and the [Epic 12 pilot report](experiments/agent-efficiency/README.md).

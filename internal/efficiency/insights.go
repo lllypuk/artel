@@ -1,0 +1,391 @@
+package efficiency
+
+import (
+	"fmt"
+	"strings"
+)
+
+func buildCompleteness(report *AnalysisReport) {
+	u := report.Totals.Usage
+	currencies := make([]string, 0, len(u.Cost.ByCurrency))
+	hasCostOverflow := false
+	for _, c := range u.Cost.ByCurrency {
+		currencies = append(currencies, c.Currency)
+		if c.Overflow {
+			hasCostOverflow = true
+		}
+	}
+	hasOverflow := u.ModelCalls.Overflow || u.InputTokens.Overflow || u.OutputTokens.Overflow ||
+		u.CachedReadTokens.Overflow || u.CachedWriteTokens.Overflow || u.ThoughtTokens.Overflow ||
+		u.TotalTokens.Overflow || hasCostOverflow
+
+	hasReworkSlice := false
+	for _, r := range report.Requests {
+		if r.ReworkAttribution.ReworkWindowSliceUsage != nil {
+			hasReworkSlice = true
+			break
+		}
+	}
+
+	comp := CompletenessReport{
+		TotalTurns:            u.ACPTurns,
+		ModelCallsCoverage:    coverageString(u.ModelCalls.ReportedTurns, u.ModelCalls.TotalTurns, u.ModelCalls.Overflow),
+		InputTokensCoverage:   coverageString(u.InputTokens.ReportedTurns, u.InputTokens.TotalTurns, u.InputTokens.Overflow),
+		OutputTokensCoverage:  coverageString(u.OutputTokens.ReportedTurns, u.OutputTokens.TotalTurns, u.OutputTokens.Overflow),
+		CachedReadCoverage:    coverageString(u.CachedReadTokens.ReportedTurns, u.CachedReadTokens.TotalTurns, u.CachedReadTokens.Overflow),
+		CachedWriteCoverage:   coverageString(u.CachedWriteTokens.ReportedTurns, u.CachedWriteTokens.TotalTurns, u.CachedWriteTokens.Overflow),
+		ThoughtTokensCoverage: coverageString(u.ThoughtTokens.ReportedTurns, u.ThoughtTokens.TotalTurns, u.ThoughtTokens.Overflow),
+		TotalTokensCoverage:   coverageString(u.TotalTokens.ReportedTurns, u.TotalTokens.TotalTurns, u.TotalTokens.Overflow),
+		CostCoverage:          coverageString(u.Cost.ReportedTurns, u.Cost.TotalTurns, hasCostOverflow),
+		CurrenciesObserved:    currencies,
+		HasEffortData:         report.Totals.Effort != nil,
+		HasWaitData:           report.Totals.Waits != nil,
+		HasStageTimeData:      len(report.Stages) > 0,
+		HasModelBreakdown:     len(report.Models) > 0,
+		HasReviewRoundDetails: report.ReviewSummary.RequestsWithDetail > 0,
+		HasReworkWindowSlices: hasReworkSlice,
+		HasOverflow:           hasOverflow,
+		Gaps:                  collectAttributionGaps(report, hasReworkSlice, hasOverflow),
+	}
+	report.Completeness = comp
+}
+
+func collectTokenUsageGaps(u UsageMetrics) []AttributionGap {
+	var gaps []AttributionGap
+	if u.ACPTurns == 0 {
+		return gaps
+	}
+	if u.Cost.ReportedTurns < u.Cost.TotalTurns {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Стоимость в деньгах (cost.by_currency)",
+			Severity:  "high",
+			Gap:       fmt.Sprintf("Покрытие стоимости: %d/%d ходов.", u.Cost.ReportedTurns, u.Cost.TotalTurns),
+			Limit:     "Без данных о стоимости в валюте нельзя перевести total_tokens и cached_read_tokens в деньги; высокая доля cached_read_tokens не доказывает пропорциональный денежный расход.",
+			NextCheck: "Проверить, отдаёт ли адаптер per-turn cost в PromptResponse.usage, или сопоставлять отчёт с внешним биллингом по датам и ролям вне Artel.",
+		})
+	}
+	if u.ModelCalls.ReportedTurns < u.ModelCalls.TotalTurns {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Число обращений к модели (model_calls)",
+			Severity:  "high",
+			Gap:       fmt.Sprintf("Покрытие model_calls: %d/%d ходов.", u.ModelCalls.ReportedTurns, u.ModelCalls.TotalTurns),
+			Limit:     "Один ход ACP может содержать десятки вызовов модели с инструментами; без model_calls нельзя отличить длинную цепочку вызовов с перечитыванием кеша от чрезмерного контекста на один вызов.",
+			NextCheck: "Сохранять полные отчёты artelctl stats request/agents и отдельно оценивать поддержку model_calls конкретным адаптером (agy/Codex/Pi).",
+		})
+	}
+	if hasPartialTokenSplit(u) {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Разбивка токенов (input / output / cached_write / thought)",
+			Severity:  "high",
+			Gap:       fmt.Sprintf("input=%d/%d, output=%d/%d, cached_write=%d/%d, thought=%d/%d.", u.InputTokens.ReportedTurns, u.InputTokens.TotalTurns, u.OutputTokens.ReportedTurns, u.OutputTokens.TotalTurns, u.CachedWriteTokens.ReportedTurns, u.CachedWriteTokens.TotalTurns, u.ThoughtTokens.ReportedTurns, u.ThoughtTokens.TotalTurns),
+			Limit:     "Остаток total_tokens - cached_read_tokens объединяет свежий ввод, вывод, запись кеша и размышления; нельзя точно отделить дорогой output/thought от свежего ввода.",
+			NextCheck: "Выгружать полные JSON-отчёты artelctl stats request --request <UUID> и artelctl stats agents --request <UUID>, сохраняя все поля usage.",
+		})
+	}
+	return gaps
+}
+
+func hasPartialTokenSplit(u UsageMetrics) bool {
+	return u.InputTokens.ReportedTurns < u.InputTokens.TotalTurns ||
+		u.OutputTokens.ReportedTurns < u.OutputTokens.TotalTurns ||
+		u.CachedWriteTokens.ReportedTurns < u.CachedWriteTokens.TotalTurns ||
+		u.ThoughtTokens.ReportedTurns < u.ThoughtTokens.TotalTurns
+}
+
+func collectAttributionGaps(report *AnalysisReport, hasReworkSlice, hasOverflow bool) []AttributionGap {
+	gaps := collectTokenUsageGaps(report.Totals.Usage)
+
+	if report.ReviewSummary.TotalRounds > 0 {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Собственный расход revmux",
+			Severity:  "high",
+			Gap:       fmt.Sprintf("Зафиксировано раундов revmux: %d, но расход моделей внутри revmux не входит в artelctl stats.", report.ReviewSummary.TotalRounds),
+			Limit:     "Нельзя приписывать токены из artelctl stats самому revmux и нельзя оценить полную стоимость многораундового ревью без отдельной телеметрии revmux.",
+			NextCheck: "Собрать отдельно статистику запусков revmux по сохранённым архивам раундов или прогон-логам, не смешивая её с acp_turns Artel.",
+		})
+	}
+	if report.ReviewSummary.RequestsWithRoundCount > report.ReviewSummary.RequestsWithDetail {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Детали и длительность раундов revmux",
+			Severity:  "medium",
+			Gap:       fmt.Sprintf("Подробная история раундов есть только для %d из %d запросов с известным числом раундов.", report.ReviewSummary.RequestsWithDetail, report.ReviewSummary.RequestsWithRoundCount),
+			Limit:     "Без requests reviews неизвестны длительность каждого раунда, доля degraded/error-повторов, профили (hybrid vs hybrid-final) и классы блокирующих замечаний (gating_count).",
+			NextCheck: "Сохранять все страницы artelctl requests reviews --request <UUID> (следуя next_after) вместе с artelctl stats request.",
+		})
+	}
+	if !hasReworkSlice && (report.Totals.CardReturns > 0 || report.ReviewSummary.TotalRounds > report.Totals.Requests) {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Изолированный расход на исправления после ревью",
+			Severity:  "medium",
+			Gap:       "Отсутствуют оконные срезы stats request [from, to) по границе завершения первого раунда ревью / возврата карточки.",
+			Limit:     "Полные агрегаты запроса и карточки смешивают первичную реализацию и доработки после замечаний; доступна лишь межзапросная корреляция или верхняя оценка по возвращённым карточкам.",
+			NextCheck: "После ревью снимать два непересекающихся среза: artelctl stats request --request <UUID> --to <round1_finished_at> и --from <round1_finished_at>.",
+		})
+	}
+	if len(report.Models) == 0 || report.ModelsConfounded {
+		gapText := "Отсутствует разбивка по моделям, адаптерам и профилям (раздел agents)."
+		if report.ModelsConfounded {
+			gapText = "Разные модели закреплены строго за разными ролями (роль и модель полностью смешаны)."
+		}
+		gaps = append(gaps, AttributionGap{
+			Area:      "Атрибуция по моделям и профилям",
+			Severity:  "medium",
+			Gap:       gapText,
+			Limit:     "Нельзя делать вывод о превосходстве одной модели над другой, если они выполняли разные роли или их метаданные отсутствуют.",
+			NextCheck: "Для сравнения моделей проводить парные испытания в одной и той же роли на сопоставимых задачах с выгрузкой artelctl stats agents --request <UUID>.",
+		})
+	}
+	if report.Totals.Effort == nil || len(report.Stages) == 0 {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Время этапов, активная работа (effort) и ожидания (waits)",
+			Severity:  "medium",
+			Gap:       "В сводке отсутствуют effort, waits, reliability и card_stage_time.",
+			Limit:     "Нельзя отделить активную работу агентов от ожидания владельца, очередей, блокировок и автоповторов подготовки ACP.",
+			NextCheck: "Выгружать полный JSON artelctl stats request --request <UUID> и artelctl stats project --project <UUID>.",
+		})
+	}
+	if hasOverflow {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Переполнение счётчиков (overflow)",
+			Severity:  "high",
+			Gap:       "Как минимум один счётчик в исходных отчётах имеет флаг overflow=true (значение null).",
+			Limit:     "Переполненные счётчики исключены из сумм и долей; их нельзя трактовать как 0.",
+			NextCheck: "Разбить отчёт на более узкие периоды [from, to) или отдельные запросы/карточки через artelctl stats.",
+		})
+	}
+	return gaps
+}
+
+func buildInsights(report *AnalysisReport) {
+	report.Observations = collectObservations(report)
+	report.Hypotheses = collectHypotheses(report)
+	report.Recommendations = collectRecommendations(report)
+}
+
+func collectObservations(report *AnalysisReport) []string {
+	var obs []string
+	tot := report.Totals
+	u := tot.Usage
+
+	if tot.Requests > 0 {
+		obs = append(obs, fmt.Sprintf(
+			"Проанализировано запросов: %d (закрыто: %d, блокировка: %d, прочие: %d); всего ходов ACP: %d, раундов revmux: %d, возвратов карточек: %d.",
+			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.OtherRequests, u.ACPTurns, tot.RevmuxRounds, tot.CardReturns,
+		))
+	}
+	if !u.TotalTokens.Overflow && u.TotalTokens.Total != nil {
+		cov := fmt.Sprintf("%d/%d ходов", u.TotalTokens.ReportedTurns, u.TotalTokens.TotalTurns)
+		prefix := ""
+		if u.TotalTokens.MissingTurns > 0 {
+			prefix = "Нижняя оценка (неполное покрытие): "
+		}
+		line := fmt.Sprintf("%stotal_tokens = %s (покрытие %s)", prefix, formatInt64(*u.TotalTokens.Total), cov)
+		if !u.CachedReadTokens.Overflow && u.CachedReadTokens.Total != nil {
+			line += fmt.Sprintf(", cached_read_tokens = %s (%d/%d ходов)", formatInt64(*u.CachedReadTokens.Total), u.CachedReadTokens.ReportedTurns, u.CachedReadTokens.TotalTurns)
+		}
+		if tot.Derived.CachedReadShareOfTotal != nil && tot.Derived.NonCachedReadRemainder != nil {
+			line += fmt.Sprintf("; доля cached_read в total_tokens = %.2f%%, некешированный остаток (total_tokens - cached_read_tokens) = %s.",
+				100**tot.Derived.CachedReadShareOfTotal, formatInt64(*tot.Derived.NonCachedReadRemainder))
+		} else {
+			line += "."
+		}
+		obs = append(obs, line)
+	}
+
+	coord, dev := findRole(report.Roles, "coordinator"), findRole(report.Roles, "developer")
+	if coord != nil && dev != nil && u.ACPTurns > 0 {
+		coordAvg := formatOptionalFloat(coord.Derived.AvgTotalTokensPerTurn, 0)
+		devAvg := formatOptionalFloat(dev.Derived.AvgTotalTokensPerTurn, 0)
+		devShare := formatOptionalPercent(dev.TotalTokensShare)
+		coordShare := formatOptionalPercent(coord.TotalTokensShare)
+		obs = append(obs, fmt.Sprintf(
+			"Вклад ролей: разработчик — %d ходов (%s ходов), %s total_tokens (доля %s, среднее %s/ход); координатор — %d ходов (%s ходов), %s total_tokens (доля %s, среднее %s/ход).",
+			dev.Usage.ACPTurns, formatOptionalPercent(dev.TurnShare), formatCounterShort(dev.Usage.TotalTokens), devShare, devAvg,
+			coord.Usage.ACPTurns, formatOptionalPercent(coord.TurnShare), formatCounterShort(coord.Usage.TotalTokens), coordShare, coordAvg,
+		))
+	}
+
+	if report.CohortCompare != nil {
+		c1 := report.CohortCompare.SingleRoundClosed
+		cm := report.CohortCompare.MultiRoundBlocked
+		obs = append(obs, fmt.Sprintf(
+			"Концентрация в многораундовых/заблокированных запросах: %d запрос(а/ов) дали %d ходов (%s всех ходов), %s total_tokens (%s всех токенов), %d раундов revmux и %d возвратов карточек против %d закрытых за 1 раунд (%d ходов, %s total_tokens, %d возвратов).",
+			cm.Requests, cm.ACPTurns, formatOptionalPercent(cm.TurnShare), formatCounterShort(cm.TotalTokens), formatOptionalPercent(cm.TotalTokensShare), cm.RevmuxRounds, cm.CardReturns,
+			c1.Requests, c1.ACPTurns, formatCounterShort(c1.TotalTokens), c1.CardReturns,
+		))
+		if c1.CoordAvgPerTurn != nil && cm.CoordAvgPerTurn != nil && *c1.CoordAvgPerTurn > 0 {
+			obs = append(obs, fmt.Sprintf(
+				"Средний расход координатора на один ход ACP в многораундовых/заблокированных запросах составил %s total_tokens/ход против %s в закрытых за 1 раунд (рост в %.2fx при увеличении числа ходов).",
+				formatFloat0(*cm.CoordAvgPerTurn), formatFloat0(*c1.CoordAvgPerTurn), *cm.CoordAvgPerTurn / *c1.CoordAvgPerTurn,
+			))
+		}
+	}
+
+	// Highlight highest per-turn developer outlier if present.
+	if outlier, ok := maxDevPerTurnRequest(report.Requests); ok {
+		obs = append(obs, fmt.Sprintf(
+			"Максимальный средний расход разработчика на один ход ACP зафиксирован в запросе «%s»: %s total_tokens/ход за %d ход(а/ов) (исход: %s, раундов revmux: %d, возвратов: %s).",
+			outlier.Label, formatOptionalFloat(outlier.Developer.Derived.AvgTotalTokensPerTurn, 0), outlier.Developer.Usage.ACPTurns,
+			outlier.Outcome, outlier.Reviews.RoundsRecorded, formatOptionalInt(outlier.CardReturns),
+		))
+	}
+
+	if report.ReviewSummary.RequestsWithDetail > 0 {
+		obs = append(obs, fmt.Sprintf(
+			"По детальной истории revmux (%d раундов): passed=%d, failed=%d, degraded=%d, error/interrupted=%d, повторов (--retry-of)=%d, суммарно gating_count=%d, суммарная длительность выполнения=%s (известна для %d раундов).",
+			report.ReviewSummary.TotalRounds, report.ReviewSummary.PassedRounds, report.ReviewSummary.FailedRounds,
+			report.ReviewSummary.DegradedRounds, report.ReviewSummary.ErrorOrInterrupted, report.ReviewSummary.RetryRounds,
+			report.ReviewSummary.TotalGatingFindings, formatOptionalDurationMS(report.ReviewSummary.TotalExecDurationMS), report.ReviewSummary.KnownExecDurationCnt,
+		))
+	}
+
+	if len(u.Cost.ByCurrency) > 0 {
+		parts := make([]string, 0, len(u.Cost.ByCurrency))
+		for _, c := range u.Cost.ByCurrency {
+			parts = append(parts, formatCurrencyCost(c))
+		}
+		obs = append(obs, fmt.Sprintf("Подтверждённая стоимость по валютам (покрытие %d/%d ходов): %s.", u.Cost.ReportedTurns, u.Cost.TotalTurns, strings.Join(parts, "; ")))
+	}
+	return obs
+}
+
+func collectHypotheses(report *AnalysisReport) []string {
+	var hyps []string
+	if report.CohortCompare != nil || report.Totals.CardReturns > 0 || report.ReviewSummary.TotalRounds > report.Totals.Requests {
+		hyps = append(hyps, "Гипотеза (требует проверки на полных отчётах): многораундовые циклы ревью и возвраты карточек усиливают расход нелинейно — добавляют повторные ходы обеих ролей и удлиняют перечитываемый контекст сессии, при этом часть циклов упирается в лимит раундов без закрытия.")
+	}
+	if report.Totals.Derived.CachedReadShareOfTotal != nil && *report.Totals.Derived.CachedReadShareOfTotal >= 0.85 {
+		hyps = append(hyps, fmt.Sprintf("Гипотеза (требует проверки через model_calls и cost): очень высокая доля cached_read_tokens (%.2f%%) вероятнее отражает множество внутренних вызовов модели с инструментами в рамках одного хода ACP и повторное чтение стабильного префикса, а не автоматически «лишний контекст» или пропорциональную полную цену.", 100**report.Totals.Derived.CachedReadShareOfTotal))
+	}
+	if _, ok := maxDevPerTurnRequest(report.Requests); ok {
+		hyps = append(hyps, "Гипотеза (требует проверки через оконные срезы и stats task): крупные одиночные ходы разработчика (миллионы–десятки миллионов total_tokens за 1–2 хода ACP) могут возникать из-за широких задач без ранней локальной проверки (длинные циклы правок/тестов внутри одного хода) или большого числа проходов чтения репозитория.")
+	}
+	if report.Totals.Reliability != nil && (report.Totals.Reliability.SetupOnlyAttempts > 0 || report.Totals.Reliability.FollowUpTurnsAfterFailure > 0) {
+		hyps = append(hyps, "Гипотеза: сбои подготовки или прерванные ходы добавляют холостые попытки и повторные ходы после восстановления; их вклад следует отслеживать отдельно по setup_only_attempts и follow_up_turns_after_failure.")
+	}
+	if len(hyps) == 0 {
+		hyps = append(hyps, "Недостаточно сравнительных данных для содержательных гипотез: требуется выборка из нескольких запросов с полными отчётами artelctl stats request и requests reviews.")
+	}
+	return hyps
+}
+
+func collectRecommendations(report *AnalysisReport) []Recommendation {
+	var recs []Recommendation
+	nextPriority := 1
+
+	// Priority 1: Multi-round revmux / rework reduction when observed.
+	if report.Totals.BlockedRequests > 0 || report.Totals.CardReturns > 0 || report.ReviewSummary.FailedRounds > 0 || report.ReviewSummary.TotalRounds > report.Totals.Requests {
+		recs = append(recs, Recommendation{
+			Priority:   nextPriority,
+			Title:      "Сокращение повторных раундов revmux и возвратов карточек через пред-ревью чек-лист и узкий скоуп диффа",
+			Rationale:  "В выборке основная концентрация ходов ACP и токенов приходится на многораундовые запросы с возвратами карточек (а при исчерпании лимита раундов результат остаётся заблокированным, плюс внешние затраты самого revmux не видны в artelctl stats).",
+			Hypothesis: "Обязательная локальная самопроверка разработчика/координатора по типовым блокирующим классам замечаний (граничные случаи CLI/путей, контракты, гонки, полный прогон локальных гейтов до request-review) снизит среднее число раундов revmux и долю блокировок на лимите раундов.",
+			Action:     "Провести контролируемую серию из 4–6 сопоставимых запросов с единым пред-ревью чек-листом в задании запроса (без изменения ядра, планировщика, лимитов revmux и без автопереключения моделей), сохраняя после каждого запроса полный пакет отчётов.",
+			Criteria: ExperimentCriteria{
+				PrimaryMetrics: []string{
+					"Доля запросов, закрытых с 1-го раунда revmux (first-round close rate)",
+					"Среднее число раундов revmux и возвратов карточек (rework_returns) на запрос",
+					"Суммарные total_tokens, некешированный остаток (или input/output/thought) и число ходов ACP на закрытый запрос",
+				},
+				QualityGuardrail: []string{
+					"Ноль обходов revmux и сохранение текущего лимита раундов",
+					"Отсутствие роста числа дефектов, найденных после закрытия, и обязательное прохождение make check",
+					"Отсутствие искусственного дробления или снижения полноты тестов ради ускорения",
+				},
+				NextCheck:    "Сохранять для каждого запроса artelctl stats request, artelctl requests reviews (все страницы) и срез stats request --from <round1_finished_at> при любом возврате.",
+				NoAutoChange: "Ничего автоматически не менять в планировщике, лимитах revmux, промптах ядра или подборе моделей до подтверждения на контрольной серии.",
+			},
+		})
+		nextPriority++
+	}
+
+	// Priority 2: Instrumentation & telemetry completeness before touching models/prompts.
+	if len(report.Completeness.Gaps) > 0 {
+		areas := make([]string, 0, len(report.Completeness.Gaps))
+		for _, g := range report.Completeness.Gaps {
+			areas = append(areas, g.Area)
+		}
+		recs = append(recs, Recommendation{
+			Priority:   nextPriority,
+			Title:      "Закрытие пробелов атрибуции и сбор полного офлайн-пакета метрик до изменений моделей",
+			Rationale:  fmt.Sprintf("В текущем наборе зафиксированы пробелы атрибуции (%d): %s.", len(areas), strings.Join(areas, "; ")),
+			Hypothesis: "Регулярная выгрузка полного набора уже существующих отчётов Artel (и отдельной сводки revmux без смешения с acp_turns) позволит точнее атрибутировать расход по этапам, карточкам, валютам и периодам исправлений без изменения схемы SQLite, API или ACP.",
+			Action:     "Внедрить в ручной протокол пилота выгрузку комплекта JSON-отчётов после каждого запроса (stats request, stats agents, requests reviews со всеми страницами, при возвратах — парные окна --to/--from по finished_at раунда 1) и запускать artel-efficiency поверх сохранённого каталога.",
+			Criteria: ExperimentCriteria{
+				PrimaryMetrics: []string{
+					"Покрытие входных полей (input/output/cached_read/cached_write/thought/total_tokens, effort, waits, stage_time) = 100% ходов, где адаптер отдаёт поля",
+					"100% раундов revmux с сохранёнными timestamps, профилем, gating_count и статусом sources.degraded",
+					"Наличие непересекающихся окон [from, to) «до раунда 1» и «после раунда 1» для каждого запроса с возвратами",
+				},
+				QualityGuardrail: []string{
+					"Нулевое влияние на время выполнения и поведение агентов (выгрузка строго постфактум и офлайн)",
+					"Никаких диалогов, секретов, путей профилей или токенов авторизации в сохранённых аналитических пакетах",
+				},
+				NextCheck:    "Снять полный пакет на 2–3 новых пилотных запросах и повторно прогнать artel-efficiency --format markdown.",
+				NoAutoChange: "Не менять SQLite, HTTP API, адаптеры ACP или планировщик до оценки полных выгрузок уже существующих метрик.",
+			},
+		})
+		nextPriority++
+	}
+
+	// Priority 3: Heavy developer turns / context & decomposition discipline.
+	if dev := findRole(report.Roles, "developer"); dev != nil && dev.TotalTokensShare != nil && *dev.TotalTokensShare >= 0.70 {
+		rationale := fmt.Sprintf("Разработчик формирует %.1f%% всех total_tokens при %.1f%% ходов ACP", 100**dev.TotalTokensShare, 100*derefFloat(dev.TurnShare))
+		if outlier, ok := maxDevPerTurnRequest(report.Requests); ok {
+			rationale += fmt.Sprintf("; максимальный средний расход разработчика на один ход ACP — %s total_tokens/ход (запрос «%s»)", formatOptionalFloat(outlier.Developer.Derived.AvgTotalTokensPerTurn, 0), outlier.Label)
+		}
+		rationale += "."
+		recs = append(recs, Recommendation{
+			Priority:   nextPriority,
+			Title:      "Профилирование и ограничение разрастания «тяжёлых» ходов разработчика на сложных карточках",
+			Rationale:  rationale,
+			Hypothesis: "На сложных задачах разбиение на 2–3 независимые/последовательные проверяемые карточки с явными точками приёмки и точным указанием затрагиваемых файлов сократит число внутренних итераций поиска/пересборки внутри одного длинного хода ACP и уменьшит накопление кеш-чтений.",
+			Action:     "После сбора полных данных по model_calls/input/output/cost сравнить на парных сложных задачах 1 крупную карточку против 2–3 сфокусированных карточек с явным контрактом, не меняя модели и роли.",
+			Criteria: ExperimentCriteria{
+				PrimaryMetrics: []string{
+					"total_tokens и некешированный остаток (input + output + cached_write + thought) на закрытый запрос (суммарно по обеим ролям, чтобы учесть накладные расходы координатора)",
+					"Медиана и максимум total_tokens на один ход ACP разработчика",
+					"Активное время работы (effort.developer.total_ms) и общее lead_time_ms запроса",
+				},
+				QualityGuardrail: []string{
+					"Рост числа ходов координатора не должен съедать экономию разработчика или увеличивать число возвратов с ревью",
+					"Доля карточек, принятых с первого раза (first_pass_acceptance_rate), не снижается",
+				},
+				NextCheck:    "Сопоставить per-card stats task и stats request (общий итог обеих ролей) на 2 однокарточных и 2 многокарточных запросах сопоставимого размера.",
+				NoAutoChange: "Не внедрять жёстких лимитов токенов/ходов и не менять модели ролей автоматически до подтверждения снижения суммарного расхода и реальной цены.",
+			},
+		})
+	}
+	return recs
+}
+
+func findRole(roles []RoleBreakdown, name string) *RoleBreakdown {
+	for i := range roles {
+		if roles[i].Role == name {
+			return &roles[i]
+		}
+	}
+	return nil
+}
+
+func maxDevPerTurnRequest(reqs []RequestAnalysis) (RequestAnalysis, bool) {
+	var best RequestAnalysis
+	found := false
+	for _, r := range reqs {
+		if r.Developer.Derived.AvgTotalTokensPerTurn == nil || r.Developer.Usage.ACPTurns == 0 {
+			continue
+		}
+		if !found || *r.Developer.Derived.AvgTotalTokensPerTurn > *best.Developer.Derived.AvgTotalTokensPerTurn {
+			best = r
+			found = true
+		}
+	}
+	return best, found
+}
+
+func derefFloat(p *float64) float64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}

@@ -490,6 +490,53 @@ stats agents --project "$PROJECT" --role coordinator --adapter codex --profile "
 
 Isolated end-to-end verification (live work, completed work with review returns and partial usage, missing usage, agent `--profile` filtering, historical periods, and auth boundaries): `make test-stats-e2e`.
 
+### Offline agent efficiency analysis (Epic 12)
+
+`artel-efficiency` (`build/bin/artel-efficiency`, built by `make build`) is a standalone, strictly offline, read-only CLI utility for owners and calling agents to analyze saved `artelctl stats` JSON reports, `artelctl requests reviews|review|transitions` histories, JSON bundle manifests (`artel_efficiency_bundle_v1`), and pipe-delimited summary tables (`.psv`). It never connects to `arteld`, never opens SQLite, never reads credentials/env/dialogue, never launches models or `revmux`, and never mutates Artel state.
+
+```sh
+# 1. Build binaries (includes build/bin/artel-efficiency)
+make build
+
+# 2. Reproduce the Russian report over the four pilot request aggregates
+./build/bin/artel-efficiency \
+  --summary-table docs/experiments/agent-efficiency/pilot-four-requests.psv \
+  --format text
+
+# 3. Run on isolated synthetic examples (complete vs incomplete telemetry)
+./build/bin/artel-efficiency --input docs/experiments/agent-efficiency/examples/full-telemetry --format text
+./build/bin/artel-efficiency --input docs/experiments/agent-efficiency/examples/incomplete-telemetry --format markdown
+
+# 4. Machine-readable JSON output for calling agents or saved report files
+./build/bin/artel-efficiency \
+  --input docs/experiments/agent-efficiency/examples/full-telemetry \
+  --format json --output /tmp/artel-efficiency-sample.json
+```
+
+To analyze saved reports from an isolated Artel daemon run, export the JSON outputs to a private directory and run `artel-efficiency --input <DIR>` offline:
+
+```sh
+# Optional capture from an isolated daemon (using ARTELCTL, ARTEL_ENDPOINT, ARTEL_TOKEN, REQUEST)
+mkdir -p "$ARTEL_TMP/reports/$REQUEST"
+"$ARTELCTL" stats request --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  > "$ARTEL_TMP/reports/$REQUEST/stats-request.json"
+"$ARTELCTL" stats agents --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  > "$ARTEL_TMP/reports/$REQUEST/stats-agents.json"
+"$ARTELCTL" requests reviews --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  > "$ARTEL_TMP/reports/$REQUEST/reviews.json"
+# When revmux had >1 round, also capture a bounded rework slice starting at round 1 finished_at:
+# "$ARTELCTL" stats request --request "$REQUEST" --from "$ROUND1_FINISHED_AT" ... > stats-request-after-r1.json
+
+./build/bin/artel-efficiency --input "$ARTEL_TMP/reports/$REQUEST" --format text
+```
+
+Flags and exit codes:
+- `--input PATH` (repeatable): saved JSON report, `artel_efficiency_bundle_v1` manifest, `.psv`/`.txt` summary table, or directory (when a directory contains `bundle.json`, the manifest is loaded directly without double-reading referenced files).
+- `--summary-table PATH` (repeatable): explicit pipe-delimited summary table.
+- `--format text|markdown|json` (default `text`), `--title TEXT`, `--output PATH`, `--version`, `--help`.
+- Exit codes: `0` success, `1` file I/O or JSON/schema validation error, `2` invalid flags or arguments.
+- Semantics: never sums overlapping token counters or overlapping scopes (`project` / `request` / `task` / `agents` / overlapping windows), preserves `null` vs explicit `0` vs `overflow`, keeps `cost.by_currency` strictly per currency, excludes `revmux` model usage from `artelctl stats`, flags role-model confounding and incomplete `next_after` pagination, and separates verified observations from hypotheses, attribution gaps, and experiment criteria. See the [Epic 12 pilot report](experiments/agent-efficiency/README.md).
+
 ## Opt-in observer operations
 
 Keep the isolated variables above. Provisioning may precede listener activation.
@@ -813,7 +860,7 @@ the entry point when ralphex archives a plan.
 
 ## Implementation map and invariants
 
-- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness` (`cmd/artelctl/projects.go`).
+- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness` (`cmd/artelctl/projects.go`). `cmd/artel-efficiency` (`internal/efficiency`) is a standalone offline read-only analyzer over saved `artelctl stats` / `requests reviews|transitions` JSON reports and summary tables with zero daemon, SQLite, HTTP, or credential coupling.
 - `internal/app/project_readiness.go`: performs read-only owner project listing (`GET /v1/projects`) and non-executing local readiness diagnostics (`GET /v1/projects/{id}/readiness`) separating declared configuration, local Git/ACP/`revmux` checks, `unverified` conditions, and the local delivery boundary without leaking paths, config contents, or secrets.
 - `internal/app/acp.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree`, `internal/revmuxrun`: claim ready reviews and ACP assignments one slot at a time per configured project, serialize per-request Git branch and linked worktree preparation (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, and `request_reviews` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime

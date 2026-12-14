@@ -1,0 +1,688 @@
+package efficiency
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+var (
+	ansiOSC = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	ansiDCS = regexp.MustCompile(`\x1b[P^_X][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	ansiCSI = regexp.MustCompile(`(?:\x1b\[|\x{009b})[0-9;?]*[ -/]*[@-~]`)
+	ansiEsc = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+)
+
+func isStrippedRune(r rune) bool {
+	if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+		return true
+	}
+	switch {
+	case r == 0x061c, r == 0xfeff:
+		return true
+	case r >= 0x200b && r <= 0x200f:
+		return true
+	case r >= 0x202a && r <= 0x202e:
+		return true
+	case r >= 0x2066 && r <= 0x2069:
+		return true
+	default:
+		return unicode.Is(unicode.Cf, r) && r != 0x200d
+	}
+}
+
+func sanitizeInline(raw string) string {
+	s := strings.ToValidUTF8(raw, "\uFFFD")
+	s = ansiOSC.ReplaceAllString(s, "")
+	s = ansiDCS.ReplaceAllString(s, "")
+	s = ansiCSI.ReplaceAllString(s, "")
+	s = ansiEsc.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || r == '\u2028' || r == '\u2029':
+			b.WriteByte(' ')
+		case isStrippedRune(r):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func escapeMDCell(s string) string {
+	return strings.ReplaceAll(sanitizeInline(s), "|", `\|`)
+}
+
+// FormatJSON renders the structured AnalysisReport as deterministic indented JSON.
+func FormatJSON(report *AnalysisReport) ([]byte, error) {
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+// FormatText renders a terminal-safe Russian human-readable efficiency report.
+func FormatText(report *AnalysisReport) string {
+	return renderReport(report, false)
+}
+
+// FormatMarkdown renders a GitHub Flavored Markdown Russian efficiency report.
+func FormatMarkdown(report *AnalysisReport) string {
+	return renderReport(report, true)
+}
+
+func renderReport(report *AnalysisReport, md bool) string {
+	var b strings.Builder
+	writeHeader(&b, report, md)
+	writeScopeAndWarnings(&b, report, md)
+	writeRequestsSection(&b, report, md)
+	writeRolesSection(&b, report, md)
+	writeModelsSection(&b, report, md)
+	writeStagesAndReviewsSection(&b, report, md)
+	writeCohortSection(&b, report, md)
+	writeCompletenessSection(&b, report, md)
+	writeInsightsSection(&b, report, md)
+	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+func writeSectionHeading(b *strings.Builder, title string, md bool) {
+	if md {
+		fmt.Fprintf(b, "\n## %s\n\n", sanitizeInline(title))
+		return
+	}
+	fmt.Fprintf(b, "\n=== %s ===\n", sanitizeInline(title))
+}
+
+func writeHeader(b *strings.Builder, report *AnalysisReport, md bool) {
+	if md {
+		fmt.Fprintf(b, "# %s\n\n", sanitizeInline(report.Title))
+		fmt.Fprintf(b, "> %s\n", sanitizeInline(report.OfflineBoundary))
+		return
+	}
+	fmt.Fprintf(b, "%s\n%s\n", sanitizeInline(report.Title), sanitizeInline(report.OfflineBoundary))
+}
+
+func writeScopeAndWarnings(b *strings.Builder, report *AnalysisReport, md bool) {
+	writeSectionHeading(b, "1. Область анализа, периоды и защита от двойного счёта", md)
+	sc := report.Scope
+	fmt.Fprintf(b, "- Источников: %d (запросов: %d, проектных отчётов: %d, карточек stats task: %d, срезов stats agents: %d, раундов revmux: %d, переходов: %d, сводных строк: %d).\n",
+		sc.InputCount, sc.RequestCount, sc.ProjectReportCount, sc.CardReportCount, sc.AgentReportCount, sc.ReviewRoundCount, sc.TransitionCount, sc.SummaryRowCount)
+	fmt.Fprintf(b, "- Граница счётчиков: %s\n", sanitizeInline(report.Totals.RevmuxTokensNote))
+	fmt.Fprintf(b, "- Счётчики токенов (`input`, `output`, `cached_read`, `cached_write`, `thought`, `total`) никогда не складываются повторно друг с другом; `null` (нет данных) и `overflow` не подменяются нулём.\n")
+	for _, note := range sc.ScopesNotDoubleCount {
+		fmt.Fprintf(b, "- Исключение двойного счёта: %s\n", sanitizeInline(note))
+	}
+	if len(report.Warnings) > 0 {
+		fmt.Fprintln(b, "- Предупреждения по данным:")
+		for _, w := range report.Warnings {
+			fmt.Fprintf(b, "  - [%s | %s] %s\n", sanitizeInline(w.Code), sanitizeInline(w.Scope), sanitizeInline(w.Message))
+		}
+	}
+	writeStandaloneScopes(b, report)
+}
+
+func writeStandaloneScopes(b *strings.Builder, report *AnalysisReport) {
+	for _, p := range report.Projects {
+		fmt.Fprintf(b, "- Проектный срез (%s, окно %s): ходов ACP=%d, total_tokens=%s, ожидания wall_clock: owner=%s, blocked=%s, combined=%s (пересечение=%s). %s\n",
+			sanitizeInline(p.ProjectID), formatWindowShort(&p.Window), p.Usage.ACPTurns, formatCounterShort(p.Usage.TotalTokens),
+			formatDurationMS(p.Waits.WallClock.OwnerDecisionWaitMS), formatDurationMS(p.Waits.WallClock.BlockedMS),
+			formatDurationMS(p.Waits.WallClock.CombinedHumanWaitMS), formatDurationMS(p.Waits.WallClock.OverlapMS),
+			sanitizeInline(p.ScopeNote))
+	}
+	for _, a := range report.AgentSlices {
+		fmt.Fprintf(b, "- Срез stats agents (%s, окно %s): групп=%d, ходов ACP=%d, total_tokens=%s. %s\n",
+			sanitizeInline(a.Source), formatWindowShort(&a.Window), len(a.Groups), a.Totals.Usage.ACPTurns,
+			formatCounterShort(a.Totals.Usage.TotalTokens), sanitizeInline(a.ScopeNote))
+	}
+}
+
+func writeRequestsSection(b *strings.Builder, report *AnalysisReport, md bool) {
+	if len(report.Requests) == 0 {
+		return
+	}
+	writeSectionHeading(b, "2. Сводка по запросам", md)
+	if md {
+		fmt.Fprintln(b, "| Запрос | Исход | Раунды revmux | Возвраты | Ходы ACP (коорд./разраб.) | total_tokens | cached_read (% от total) | Остаток (total - cached_read) | Доля разраб. (total) | Стоимость |")
+		fmt.Fprintln(b, "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+		for _, r := range report.Requests {
+			roundsStr := "нет данных"
+			if r.Reviews.RoundsKnown {
+				roundsStr = strconv.Itoa(r.Reviews.RoundsRecorded)
+			}
+			cachedCell := formatCounterShort(r.Usage.CachedReadTokens)
+			if r.Derived.CachedReadShareOfTotal != nil {
+				cachedCell = fmt.Sprintf("%s (%.2f%%)", cachedCell, 100**r.Derived.CachedReadShareOfTotal)
+			}
+			fmt.Fprintf(b, "| %s | %s | %s | %s | %d (%d / %d) | %s | %s | %s | %s | %s |\n",
+				escapeMDCell(r.Label), escapeMDCell(r.Outcome), roundsStr, formatOptionalInt(r.CardReturns),
+				r.Usage.ACPTurns, r.Coordinator.Usage.ACPTurns, r.Developer.Usage.ACPTurns,
+				formatCounterShort(r.Usage.TotalTokens), cachedCell, formatOptionalInt64(r.Derived.NonCachedReadRemainder),
+				formatOptionalPercent(r.DevTokenShare), escapeMDCell(formatCostInline(r.Usage.Cost)))
+		}
+		tot := report.Totals
+		totCached := formatCounterShort(tot.Usage.CachedReadTokens)
+		if tot.Derived.CachedReadShareOfTotal != nil {
+			totCached = fmt.Sprintf("%s (%.2f%%)", totCached, 100**tot.Derived.CachedReadShareOfTotal)
+		}
+		coord, dev := findRole(report.Roles, "coordinator"), findRole(report.Roles, "developer")
+		coordT, devT := 0, 0
+		var devShare *float64
+		if coord != nil {
+			coordT = coord.Usage.ACPTurns
+		}
+		if dev != nil {
+			devT = dev.Usage.ACPTurns
+			devShare = dev.TotalTokensShare
+		}
+		fmt.Fprintf(b, "| **Итого (%d)** | закрыто: %d, блок.: %d | %d | %d | %d (%d / %d) | %s | %s | %s | %s | %s |\n",
+			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.RevmuxRounds, tot.CardReturns,
+			tot.Usage.ACPTurns, coordT, devT, formatCounterShort(tot.Usage.TotalTokens), totCached,
+			formatOptionalInt64(tot.Derived.NonCachedReadRemainder), formatOptionalPercent(devShare),
+			escapeMDCell(formatCostInline(tot.Usage.Cost)))
+	} else {
+		for _, r := range report.Requests {
+			writeRequestTextBlock(b, r)
+		}
+		tot := report.Totals
+		fmt.Fprintf(b, "ИТОГО (%d запросов; закрыто=%d, блокировка=%d): ходов ACP=%d, раундов revmux=%d, возвратов=%d, total_tokens=%s, cached_read=%s (%s), остаток=%s, стоимость=%s.\n",
+			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.Usage.ACPTurns, tot.RevmuxRounds, tot.CardReturns,
+			formatCounterShort(tot.Usage.TotalTokens), formatCounterShort(tot.Usage.CachedReadTokens),
+			formatOptionalPercent(tot.Derived.CachedReadShareOfTotal), formatOptionalInt64(tot.Derived.NonCachedReadRemainder),
+			formatCostInline(tot.Usage.Cost))
+	}
+	fmt.Fprintf(b, "\nПримечание: %s\n", nonCachedRemainderNote)
+}
+
+func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
+	roundsStr := "нет данных"
+	if r.Reviews.RoundsKnown {
+		roundsStr = strconv.Itoa(r.Reviews.RoundsRecorded)
+		if r.Reviews.TotalExecDurationMS != nil {
+			roundsStr += fmt.Sprintf(" (выполнение %s)", formatOptionalDurationMS(r.Reviews.TotalExecDurationMS))
+		}
+	}
+	fmt.Fprintf(b, "- %s [%s | %s]: ходы ACP=%d (коорд.=%d, разраб.=%d), раунды revmux=%s, возвраты=%s\n",
+		sanitizeInline(r.Label), sanitizeInline(r.Outcome), sanitizeInline(r.SourceKind),
+		r.Usage.ACPTurns, r.Coordinator.Usage.ACPTurns, r.Developer.Usage.ACPTurns,
+		roundsStr, formatOptionalInt(r.CardReturns))
+	fmt.Fprintf(b, "  токены: total=%s, cached_read=%s (%s), остаток=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s\n",
+		formatCounterShort(r.Usage.TotalTokens), formatCounterShort(r.Usage.CachedReadTokens),
+		formatOptionalPercent(r.Derived.CachedReadShareOfTotal), formatOptionalInt64(r.Derived.NonCachedReadRemainder),
+		formatCounterShort(r.Usage.InputTokens), formatCounterShort(r.Usage.OutputTokens),
+		formatCounterShort(r.Usage.CachedWriteTokens), formatCounterShort(r.Usage.ThoughtTokens),
+		formatCounterShort(r.Usage.ModelCalls), formatCostInline(r.Usage.Cost))
+	fmt.Fprintf(b, "  роли: коорд.=%s (%s/ход) | разраб.=%s (%s/ход, доля %s)\n",
+		formatCounterShort(r.Coordinator.Usage.TotalTokens), formatOptionalFloat(r.Coordinator.Derived.AvgTotalTokensPerTurn, 0),
+		formatCounterShort(r.Developer.Usage.TotalTokens), formatOptionalFloat(r.Developer.Derived.AvgTotalTokensPerTurn, 0),
+		formatOptionalPercent(r.DevTokenShare))
+	if r.Effort != nil || r.Waits != nil {
+		fmt.Fprintf(b, "  время: lead_time=%s, активная работа(effort)=%s (коорд.=%s, разраб.=%s), ожидания людей=%s (owner=%s, blocked=%s, пересечение=%s)\n",
+			formatOptionalDurationMS(r.LeadTimeMS), formatEffortPtr(r.Effort),
+			formatEffortSide(r.Effort, true), formatEffortSide(r.Effort, false),
+			formatWaitCombined(r.Waits), formatWaitField(r.Waits, "owner"), formatWaitField(r.Waits, "blocked"), formatWaitField(r.Waits, "overlap"))
+	}
+	if r.ReworkAttribution.ReworkWindowSliceUsage != nil {
+		rw := r.ReworkAttribution.ReworkWindowSliceUsage
+		fmt.Fprintf(b, "  период исправлений (оконный срез): ходы=%d, total_tokens=%s, cached_read=%s, стоимость=%s\n",
+			rw.ACPTurns, formatCounterShort(rw.TotalTokens), formatCounterShort(rw.CachedReadTokens), formatCostInline(rw.Cost))
+	}
+}
+
+func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
+	writeSectionHeading(b, "3. Вклад ролей (координатор vs разработчик)", md)
+	if md {
+		fmt.Fprintln(b, "| Роль | Ходы ACP (доля) | model_calls | input | output | cached_read (% от total) | cached_write | thought | total_tokens (доля) | Остаток (total - cached_read) | Среднее total/ход | Стоимость |")
+		fmt.Fprintln(b, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+		for _, r := range report.Roles {
+			cachedCell := formatCounterShort(r.Usage.CachedReadTokens)
+			if r.Derived.CachedReadShareOfTotal != nil {
+				cachedCell = fmt.Sprintf("%s (%.2f%%)", cachedCell, 100**r.Derived.CachedReadShareOfTotal)
+			}
+			fmt.Fprintf(b, "| %s | %d (%s) | %s | %s | %s | %s | %s | %s | %s (%s) | %s | %s | %s |\n",
+				roleLabelRU(r.Role), r.Usage.ACPTurns, formatOptionalPercent(r.TurnShare),
+				formatCounterShort(r.Usage.ModelCalls), formatCounterShort(r.Usage.InputTokens),
+				formatCounterShort(r.Usage.OutputTokens), cachedCell,
+				formatCounterShort(r.Usage.CachedWriteTokens), formatCounterShort(r.Usage.ThoughtTokens),
+				formatCounterShort(r.Usage.TotalTokens), formatOptionalPercent(r.TotalTokensShare),
+				formatOptionalInt64(r.Derived.NonCachedReadRemainder),
+				formatOptionalFloat(r.Derived.AvgTotalTokensPerTurn, 0), escapeMDCell(formatCostInline(r.Usage.Cost)))
+		}
+		return
+	}
+	for _, r := range report.Roles {
+		fmt.Fprintf(b, "- %s: ходы=%d (%s), total_tokens=%s (доля %s, среднее %s/ход), cached_read=%s (%s), остаток=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s",
+			roleLabelRU(r.Role), r.Usage.ACPTurns, formatOptionalPercent(r.TurnShare),
+			formatCounterShort(r.Usage.TotalTokens), formatOptionalPercent(r.TotalTokensShare),
+			formatOptionalFloat(r.Derived.AvgTotalTokensPerTurn, 0), formatCounterShort(r.Usage.CachedReadTokens),
+			formatOptionalPercent(r.Derived.CachedReadShareOfTotal), formatOptionalInt64(r.Derived.NonCachedReadRemainder),
+			formatCounterShort(r.Usage.InputTokens), formatCounterShort(r.Usage.OutputTokens),
+			formatCounterShort(r.Usage.CachedWriteTokens), formatCounterShort(r.Usage.ThoughtTokens),
+			formatCounterShort(r.Usage.ModelCalls), formatCostInline(r.Usage.Cost))
+		if r.Effort != nil {
+			fmt.Fprintf(b, ", effort=%s (setup=%s, prompt=%s)", formatOptionalDurationMS(r.Effort.TotalMS), formatOptionalDurationMS(r.Effort.SetupMS), formatOptionalDurationMS(r.Effort.PromptMS))
+		}
+		if r.Reliability != nil {
+			fmt.Fprintf(b, ", reliability: setup_only=%d, prompted=%d, auto_setup_retries=%d, blocked=%d, follow_up_after_failure=%d",
+				r.Reliability.SetupOnlyAttempts, r.Reliability.PromptedTurns, r.Reliability.AutomaticSetupRetries,
+				r.Reliability.BlockedTurns, r.Reliability.FollowUpTurnsAfterFailure)
+		}
+		fmt.Fprintln(b)
+	}
+}
+
+func writeModelsSection(b *strings.Builder, report *AnalysisReport, md bool) {
+	writeSectionHeading(b, "4. Вклад моделей, адаптеров и профилей", md)
+	fmt.Fprintf(b, "%s\n", sanitizeInline(report.ModelsNote))
+	if len(report.Models) == 0 {
+		return
+	}
+	if md {
+		fmt.Fprintln(b)
+		fmt.Fprintln(b, "| Роль | Адаптер | Модель | Уровень | Ходы ACP (setup_only / prompted) | model_calls | total_tokens | cached_read (% от total) | Активное время | Стоимость |")
+		fmt.Fprintln(b, "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |")
+		for _, m := range report.Models {
+			cachedCell := formatCounterShort(m.Usage.CachedReadTokens)
+			if m.Derived.CachedReadShareOfTotal != nil {
+				cachedCell = fmt.Sprintf("%s (%.2f%%)", cachedCell, 100**m.Derived.CachedReadShareOfTotal)
+			}
+			fmt.Fprintf(b, "| %s | %s | %s | %s | %d (%d / %d) | %s | %s | %s | %s | %s |\n",
+				roleLabelRU(m.Role), escapeMDCell(m.Adapter), escapeMDCell(m.ConfiguredModel), escapeMDCell(m.ConfiguredLevel),
+				m.Usage.ACPTurns, m.Reliability.SetupOnlyAttempts, m.Reliability.PromptedTurns,
+				formatCounterShort(m.Usage.ModelCalls), formatCounterShort(m.Usage.TotalTokens), cachedCell,
+				formatOptionalDurationMS(m.Effort.TotalMS), escapeMDCell(formatCostInline(m.Usage.Cost)))
+		}
+		return
+	}
+	for _, m := range report.Models {
+		fmt.Fprintf(b, "- %s | adapter=%s | model=%s (%s) | profile=%s: ходы=%d (setup_only=%d, prompted=%d), model_calls=%s, total=%s, cached_read=%s (%s), effort=%s, стоимость=%s\n",
+			roleLabelRU(m.Role), sanitizeInline(m.Adapter), sanitizeInline(m.ConfiguredModel), sanitizeInline(m.ConfiguredLevel),
+			sanitizeInline(m.ProfileKey), m.Usage.ACPTurns, m.Reliability.SetupOnlyAttempts, m.Reliability.PromptedTurns,
+			formatCounterShort(m.Usage.ModelCalls), formatCounterShort(m.Usage.TotalTokens),
+			formatCounterShort(m.Usage.CachedReadTokens), formatOptionalPercent(m.Derived.CachedReadShareOfTotal),
+			formatOptionalDurationMS(m.Effort.TotalMS), formatCostInline(m.Usage.Cost))
+	}
+}
+
+func writeStagesAndReviewsSection(b *strings.Builder, report *AnalysisReport, md bool) {
+	writeSectionHeading(b, "5. Этапы, возвраты, длительность раундов revmux и расходы на исправления", md)
+	if len(report.Stages) > 0 {
+		fmt.Fprintln(b, "Этапы карточек (card_stage_time):")
+		for _, st := range report.Stages {
+			line := fmt.Sprintf("- %s: %s (известно карточек=%d, неизвестно=%d)", st.Stage, formatOptionalDurationMS(st.TotalMS), st.KnownCards, st.UnknownCards)
+			if st.Note != "" {
+				line += " — " + sanitizeInline(st.Note)
+			}
+			fmt.Fprintln(b, line)
+		}
+	} else {
+		fmt.Fprintln(b, "- Этапы карточек (card_stage_time): нет данных в переданных файлах.")
+	}
+
+	rs := report.ReviewSummary
+	fmt.Fprintf(b, "- Раунды revmux: всего=%d (по %d запросам; подробная история есть по %d запросам), passed=%d, failed=%d, degraded=%d, error/interrupted=%d, повторы=%d, суммарно gating_count=%d, суммарная длительность выполнения=%s (известна для %d раундов).\n",
+		rs.TotalRounds, rs.RequestsWithRoundCount, rs.RequestsWithDetail, rs.PassedRounds, rs.FailedRounds,
+		rs.DegradedRounds, rs.ErrorOrInterrupted, rs.RetryRounds, rs.TotalGatingFindings,
+		formatOptionalDurationMS(rs.TotalExecDurationMS), rs.KnownExecDurationCnt)
+	fmt.Fprintf(b, "- %s\n", sanitizeInline(rs.RevmuxTokensNote))
+
+	for _, r := range report.Requests {
+		if len(r.Reviews.DetailedRounds) > 0 {
+			fmt.Fprintf(b, "  Раунды revmux для «%s»:\n", sanitizeInline(r.Label))
+			for _, rd := range r.Reviews.DetailedRounds {
+				fmt.Fprintf(b, "  - раунд %d (цикл %d, профиль %s): state=%s, gate_passed=%t, gating=%d, findings=%d (%s), очередь=%s, выполнение=%s, всего=%s",
+					rd.Round, rd.Cycle, sanitizeInline(rd.Profile), sanitizeInline(rd.State), rd.GatePassed,
+					rd.GatingCount, rd.FindingsCount, formatSeverityCounts(rd.SeverityCounts),
+					formatOptionalDurationMS(rd.QueueWaitMS), formatOptionalDurationMS(rd.ExecDurationMS), formatOptionalDurationMS(rd.TotalDurationMS))
+				if len(rd.DegradedSources) > 0 {
+					fmt.Fprintf(b, ", degraded=%s", sanitizeInline(strings.Join(rd.DegradedSources, ",")))
+				}
+				if rd.RetryOf != "" {
+					fmt.Fprintf(b, ", retry_of=%s", sanitizeInline(rd.RetryOf))
+				}
+				if rd.StopReason != "" {
+					fmt.Fprintf(b, ", stop_reason=%s", sanitizeInline(rd.StopReason))
+				}
+				fmt.Fprintln(b)
+			}
+		}
+		if r.ReworkAttribution.ReworkWindowSliceUsage != nil || r.ReworkAttribution.ReworkedCardCount > 0 {
+			fmt.Fprintf(b, "  Атрибуция исправлений для «%s»: %s\n", sanitizeInline(r.Label), sanitizeInline(r.ReworkAttribution.MethodNote))
+			if r.ReworkAttribution.ReworkWindowSliceUsage != nil {
+				rw := r.ReworkAttribution.ReworkWindowSliceUsage
+				fmt.Fprintf(b, "  - Оконный срез после раунда 1: ходы=%d, total_tokens=%s, cached_read=%s, стоимость=%s\n",
+					rw.ACPTurns, formatCounterShort(rw.TotalTokens), formatCounterShort(rw.CachedReadTokens), formatCostInline(rw.Cost))
+			}
+			if r.ReworkAttribution.ReworkedCardsDevUsage != nil {
+				rc := r.ReworkAttribution.ReworkedCardsDevUsage
+				fmt.Fprintf(b, "  - Карточки с возвратами (%d шт., разработчик, включая первичную разработку): ходы=%d, total_tokens=%s\n",
+					r.ReworkAttribution.ReworkedCardCount, rc.ACPTurns, formatCounterShort(rc.TotalTokens))
+			}
+			if r.ReworkAttribution.FirstPassCardsDevUsage != nil {
+				fc := r.ReworkAttribution.FirstPassCardsDevUsage
+				fmt.Fprintf(b, "  - Карточки с 1-го раза (%d шт., разработчик): ходы=%d, total_tokens=%s\n",
+					r.ReworkAttribution.FirstPassCardCount, fc.ACPTurns, formatCounterShort(fc.TotalTokens))
+			}
+		}
+	}
+}
+
+func writeCohortSection(b *strings.Builder, report *AnalysisReport, md bool) {
+	if report.CohortCompare == nil {
+		return
+	}
+	writeSectionHeading(b, "6. Сравнение когорт: закрытые за 1 раунд vs многораундовые/блокировка", md)
+	cohorts := []CohortStats{report.CohortCompare.SingleRoundClosed, report.CohortCompare.MultiRoundBlocked}
+	if report.CohortCompare.Other != nil {
+		cohorts = append(cohorts, *report.CohortCompare.Other)
+	}
+	if md {
+		fmt.Fprintln(b, "| Когорта | Запросов | Раундов revmux | Возвратов | Ходы ACP (доля) | total_tokens (доля) | Среднее total/запрос | Среднее коорд./ход | Среднее разраб./ход |")
+		fmt.Fprintln(b, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+		for _, c := range cohorts {
+			fmt.Fprintf(b, "| %s | %d | %d | %d | %d (%s) | %s (%s) | %s | %s | %s |\n",
+				escapeMDCell(c.Name), c.Requests, c.RevmuxRounds, c.CardReturns,
+				c.ACPTurns, formatOptionalPercent(c.TurnShare),
+				formatCounterShort(c.TotalTokens), formatOptionalPercent(c.TotalTokensShare),
+				formatOptionalFloat(c.AvgTokensPerReq, 0), formatOptionalFloat(c.CoordAvgPerTurn, 0),
+				formatOptionalFloat(c.DevAvgPerTurn, 0))
+		}
+	} else {
+		for _, c := range cohorts {
+			fmt.Fprintf(b, "- %s: запросов=%d, раундов=%d, возвратов=%d, ходы=%d (%s), total_tokens=%s (%s), среднее/запрос=%s, коорд./ход=%s, разраб./ход=%s\n",
+				sanitizeInline(c.Name), c.Requests, c.RevmuxRounds, c.CardReturns,
+				c.ACPTurns, formatOptionalPercent(c.TurnShare),
+				formatCounterShort(c.TotalTokens), formatOptionalPercent(c.TotalTokensShare),
+				formatOptionalFloat(c.AvgTokensPerReq, 0), formatOptionalFloat(c.CoordAvgPerTurn, 0),
+				formatOptionalFloat(c.DevAvgPerTurn, 0))
+		}
+	}
+	fmt.Fprintf(b, "\nОговорка: %s\n", sanitizeInline(report.CohortCompare.Caveat))
+}
+
+func writeCompletenessSection(b *strings.Builder, report *AnalysisReport, md bool) {
+	writeSectionHeading(b, "7. Полнота данных, неизвестные величины и пробелы атрибуции", md)
+	c := report.Completeness
+	fmt.Fprintf(b, "- Покрытие счётчиков (всего ходов ACP=%d):\n", c.TotalTurns)
+	fmt.Fprintf(b, "  - model_calls: %s\n", c.ModelCallsCoverage)
+	fmt.Fprintf(b, "  - input_tokens: %s\n", c.InputTokensCoverage)
+	fmt.Fprintf(b, "  - output_tokens: %s\n", c.OutputTokensCoverage)
+	fmt.Fprintf(b, "  - cached_read_tokens: %s\n", c.CachedReadCoverage)
+	fmt.Fprintf(b, "  - cached_write_tokens: %s\n", c.CachedWriteCoverage)
+	fmt.Fprintf(b, "  - thought_tokens: %s\n", c.ThoughtTokensCoverage)
+	fmt.Fprintf(b, "  - total_tokens: %s\n", c.TotalTokensCoverage)
+	fmt.Fprintf(b, "  - cost: %s (валюты: %s)\n", c.CostCoverage, formatCurrenciesList(c.CurrenciesObserved))
+	if len(c.Gaps) > 0 {
+		fmt.Fprintln(b, "- Пробелы атрибуции и следующие проверки:")
+		for _, g := range c.Gaps {
+			fmt.Fprintf(b, "  - [%s] %s: %s Предел вывода: %s Следующая проверка: %s\n",
+				sanitizeInline(g.Severity), sanitizeInline(g.Area), sanitizeInline(g.Gap),
+				sanitizeInline(g.Limit), sanitizeInline(g.NextCheck))
+		}
+	}
+}
+
+func writeInsightsSection(b *strings.Builder, report *AnalysisReport, md bool) {
+	writeSectionHeading(b, "8. Подтверждённые наблюдения (факты)", md)
+	for _, o := range report.Observations {
+		fmt.Fprintf(b, "- %s\n", sanitizeInline(o))
+	}
+
+	writeSectionHeading(b, "9. Гипотезы (требуют проверки на данных)", md)
+	for _, h := range report.Hypotheses {
+		fmt.Fprintf(b, "- %s\n", sanitizeInline(h))
+	}
+
+	writeSectionHeading(b, "10. Рекомендуемые оптимизации и критерии эксперимента (без автоизменений)", md)
+	for _, rec := range report.Recommendations {
+		fmt.Fprintf(b, "%d. **%s**\n", rec.Priority, sanitizeInline(rec.Title))
+		fmt.Fprintf(b, "   - Основание: %s\n", sanitizeInline(rec.Rationale))
+		fmt.Fprintf(b, "   - Гипотеза: %s\n", sanitizeInline(rec.Hypothesis))
+		fmt.Fprintf(b, "   - Действие: %s\n", sanitizeInline(rec.Action))
+		fmt.Fprintf(b, "   - Метрики успеха: %s\n", sanitizeInline(strings.Join(rec.Criteria.PrimaryMetrics, "; ")))
+		fmt.Fprintf(b, "   - Критерии контроля качества: %s\n", sanitizeInline(strings.Join(rec.Criteria.QualityGuardrail, "; ")))
+		fmt.Fprintf(b, "   - Следующая проверка: %s\n", sanitizeInline(rec.Criteria.NextCheck))
+		fmt.Fprintf(b, "   - Ограничение: %s\n", sanitizeInline(rec.Criteria.NoAutoChange))
+	}
+}
+
+func roleLabelRU(role string) string {
+	switch role {
+	case "coordinator":
+		return "координатор"
+	case "developer":
+		return "разработчик"
+	default:
+		return sanitizeInline(role)
+	}
+}
+
+func formatInt64(v int64) string {
+	neg := v < 0
+	s := strconv.FormatInt(v, 10)
+	if neg {
+		s = s[1:]
+	}
+	n := len(s)
+	if n <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var out strings.Builder
+	rem := n % 3
+	if neg {
+		out.WriteByte('-')
+	}
+	if rem > 0 {
+		out.WriteString(s[:rem])
+		if n > rem {
+			out.WriteByte(' ')
+		}
+	}
+	for i := rem; i < n; i += 3 {
+		out.WriteString(s[i : i+3])
+		if i+3 < n {
+			out.WriteByte(' ')
+		}
+	}
+	return out.String()
+}
+
+func formatFloat0(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "нет данных"
+	}
+	return formatInt64(int64(math.Round(v)))
+}
+
+func formatOptionalInt(p *int) string {
+	if p == nil {
+		return "нет данных"
+	}
+	return strconv.Itoa(*p)
+}
+
+func formatOptionalInt64(p *int64) string {
+	if p == nil {
+		return "нет данных"
+	}
+	return formatInt64(*p)
+}
+
+func formatOptionalFloat(p *float64, decimals int) string {
+	if p == nil || math.IsNaN(*p) || math.IsInf(*p, 0) {
+		return "нет данных"
+	}
+	if decimals == 0 {
+		return formatFloat0(*p)
+	}
+	return fmt.Sprintf("%.*f", decimals, *p)
+}
+
+func formatOptionalPercent(p *float64) string {
+	if p == nil || math.IsNaN(*p) || math.IsInf(*p, 0) {
+		return "нет данных"
+	}
+	return fmt.Sprintf("%.2f%%", 100**p)
+}
+
+func formatCounterShort(c UsageCounter) string {
+	if c.Overflow {
+		return fmt.Sprintf("переполнение (%d/%d)", c.ReportedTurns, c.TotalTurns)
+	}
+	if c.Total == nil {
+		if c.TotalTurns == 0 {
+			return "нет данных (0/0)"
+		}
+		return fmt.Sprintf("нет данных (0/%d)", c.TotalTurns)
+	}
+	val := formatInt64(*c.Total)
+	if c.MissingTurns > 0 {
+		return fmt.Sprintf("%s (неполн. %d/%d)", val, c.ReportedTurns, c.TotalTurns)
+	}
+	return val
+}
+
+func formatCurrencyCost(c CurrencyCost) string {
+	if c.Overflow {
+		return fmt.Sprintf("%s: переполнение (%d ходов)", sanitizeInline(c.Currency), c.ReportedTurns)
+	}
+	if c.Total == nil {
+		return fmt.Sprintf("%s: нет данных (%d ходов)", sanitizeInline(c.Currency), c.ReportedTurns)
+	}
+	return fmt.Sprintf("%s %.4f (%d ходов)", sanitizeInline(c.Currency), *c.Total, c.ReportedTurns)
+}
+
+func formatCostInline(cost UsageCostSummary) string {
+	if len(cost.ByCurrency) == 0 {
+		if cost.TotalTurns == 0 {
+			return "нет данных"
+		}
+		return fmt.Sprintf("нет данных (0/%d)", cost.TotalTurns)
+	}
+	parts := make([]string, 0, len(cost.ByCurrency))
+	for _, c := range cost.ByCurrency {
+		parts = append(parts, formatCurrencyCost(c))
+	}
+	res := strings.Join(parts, "; ")
+	if cost.MissingTurns > 0 {
+		res += fmt.Sprintf(" [покрытие %d/%d]", cost.ReportedTurns, cost.TotalTurns)
+	}
+	return res
+}
+
+func formatCurrenciesList(cur []string) string {
+	if len(cur) == 0 {
+		return "нет"
+	}
+	return strings.Join(cur, ", ")
+}
+
+func formatDurationMS(ms int64) string {
+	if ms < 0 {
+		return "нет данных"
+	}
+	if ms < 1000 {
+		return fmt.Sprintf("%d мс", ms)
+	}
+	secs := ms / 1000
+	if secs < 60 {
+		return fmt.Sprintf("%.1f с", float64(ms)/1000.0)
+	}
+	mins := secs / 60
+	remSecs := secs % 60
+	if mins < 60 {
+		return fmt.Sprintf("%d мин %d с", mins, remSecs)
+	}
+	hours := mins / 60
+	remMins := mins % 60
+	return fmt.Sprintf("%d ч %d мин %d с", hours, remMins, remSecs)
+}
+
+func formatOptionalDurationMS(p *int64) string {
+	if p == nil {
+		return "нет данных"
+	}
+	return formatDurationMS(*p)
+}
+
+func formatWindowShort(w *MetricsWindow) string {
+	if w == nil {
+		return "без окна"
+	}
+	from := "начало"
+	if w.From != nil && *w.From != "" {
+		from = *w.From
+	}
+	to := "as_of=" + w.AsOf
+	if w.To != nil && *w.To != "" {
+		to = *w.To
+	}
+	return fmt.Sprintf("[%s .. %s)", sanitizeInline(from), sanitizeInline(to))
+}
+
+func formatEffortPtr(e *RoleEffortSummary) string {
+	if e == nil {
+		return "нет данных"
+	}
+	return formatOptionalDurationMS(e.Total.TotalMS)
+}
+
+func formatEffortSide(e *RoleEffortSummary, isCoord bool) string {
+	if e == nil {
+		return "нет данных"
+	}
+	if isCoord {
+		return formatOptionalDurationMS(e.Coordinator.TotalMS)
+	}
+	return formatOptionalDurationMS(e.Developer.TotalMS)
+}
+
+func formatWaitCombined(w *WaitMetric) string {
+	if w == nil {
+		return "нет данных"
+	}
+	return formatDurationMS(w.CombinedHumanWaitMS)
+}
+
+func formatWaitField(w *WaitMetric, kind string) string {
+	if w == nil {
+		return "нет данных"
+	}
+	switch kind {
+	case "owner":
+		return formatDurationMS(w.OwnerDecisionWaitMS)
+	case "blocked":
+		return formatDurationMS(w.BlockedMS)
+	case "overlap":
+		return formatDurationMS(w.OverlapMS)
+	default:
+		return "нет данных"
+	}
+}
+
+func formatSeverityCounts(counts map[string]int) string {
+	if len(counts) == 0 {
+		return "нет"
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", sanitizeInline(k), counts[k]))
+	}
+	return strings.Join(parts, ", ")
+}
