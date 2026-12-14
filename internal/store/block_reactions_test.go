@@ -750,6 +750,142 @@ func TestBlockReactionsRecommendedMarkedStaleOnClearNewReviewAndClose(t *testing
 	assertRecommendedSupersededAndPreserved(t, bClose.s, reqClose, rClose.ID, domain.BlockReactionSupersededRequestClosed)
 }
 
+func assertBlockBindVerifierConflict(t *testing.T, s *Store, reqID, recipient, verifier string) {
+	t.Helper()
+	_, err := s.CreateBlockReactionBinding(t.Context(), reqID, uuid.NewV4().String(), CreateBlockReactionBindingInput{
+		RecipientID: recipient, TokenVerifier: verifier,
+	})
+	if err == nil {
+		t.Fatalf("expected block-reaction bind conflict for reused verifier on recipient %s", recipient)
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "token verifier already registered") || strings.Contains(msg, "observer") || strings.Contains(msg, "delivery") {
+		t.Fatalf("unexpected or leaky block-reaction conflict error: %v", err)
+	}
+}
+
+func assertObserverProvisionVerifierConflict(t *testing.T, s *Store, verifier string) {
+	t.Helper()
+	_, err := s.MutateObserver(t.Context(), ObserverOwnerMutation{
+		ObserverID: uuid.NewV4().String(), Key: uuid.NewV4().String(), Action: "provision", Label: "Cross", Verifier: verifier,
+	})
+	if !observerIs(err, "idempotency_conflict") {
+		t.Fatalf("expected observer idempotency_conflict for reused verifier, got %v", err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "block_reaction") {
+		t.Fatalf("observer conflict error leaked channel name: %v", err)
+	}
+}
+
+func assertDeliveryEnableVerifierConflict(t *testing.T, s *Store, env deliveryEnv, verifier string) {
+	t.Helper()
+	m := env.freshEnable(t, s)
+	m.Verifier = verifier
+	_, err := s.MutateDeliveryBinding(t.Context(), m)
+	if !observerIs(err, "idempotency_conflict") {
+		t.Fatalf("expected delivery idempotency_conflict for reused verifier, got %v", err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "block_reaction") {
+		t.Fatalf("delivery conflict error leaked channel name: %v", err)
+	}
+}
+
+func assertObserverBlockReactionVerifierPair(t *testing.T, b workBoard, reqID string) {
+	t.Helper()
+	obsKey := uuid.NewV4().String()
+	obsID := uuid.NewV4().String()
+	verObs := testTokenVerifier("cross-chan-observer-1")
+	obsProv := ObserverOwnerMutation{ObserverID: obsID, Key: obsKey, Action: "provision", Label: "Obs1", Verifier: verObs}
+	obsRec, err := b.MutateObserver(t.Context(), obsProv)
+	if err != nil {
+		t.Fatalf("provision observer: %v", err)
+	}
+	if replay, err := b.MutateObserver(t.Context(), obsProv); err != nil || replay.ObserverID != obsRec.ObserverID {
+		t.Fatalf("observer provision replay failed: %+v err=%v", replay, err)
+	}
+	assertBlockBindVerifierConflict(t, b.Store, reqID, "rec-obs-active", verObs)
+	if _, err := b.MutateObserver(t.Context(), ObserverOwnerMutation{
+		ObserverID: obsID, Key: uuid.NewV4().String(), Action: "revoke", ExpectedVersion: obsRec.Version,
+	}); err != nil {
+		t.Fatalf("revoke observer: %v", err)
+	}
+	assertBlockBindVerifierConflict(t, b.Store, reqID, "rec-obs-revoked", verObs)
+
+	brKey := uuid.NewV4().String()
+	verBR := testTokenVerifier("cross-chan-br-1")
+	brIn := CreateBlockReactionBindingInput{RecipientID: "rec-br-1", TokenVerifier: verBR}
+	brRes1, err := b.CreateBlockReactionBinding(t.Context(), reqID, brKey, brIn)
+	if err != nil {
+		t.Fatalf("create block binding: %v", err)
+	}
+	brRes2, err := b.CreateBlockReactionBinding(t.Context(), reqID, brKey, brIn)
+	if err != nil || string(brRes1.Body) != string(brRes2.Body) {
+		t.Fatalf("block binding idempotent replay failed: err=%v", err)
+	}
+	var brBind domain.BlockReactionBinding
+	if err := json.Unmarshal(brRes1.Body, &brBind); err != nil {
+		t.Fatal(err)
+	}
+	assertObserverProvisionVerifierConflict(t, b.Store, verBR)
+	if _, err := b.RevokeBlockReactionBinding(t.Context(), brBind.ID, uuid.NewV4().String(), &brBind.Version); err != nil {
+		t.Fatalf("revoke block binding: %v", err)
+	}
+	assertObserverProvisionVerifierConflict(t, b.Store, verBR)
+}
+
+func assertDeliveryBlockReactionVerifierPair(t *testing.T, b workBoard, reqID string) {
+	t.Helper()
+	env := mustDeliveryEnv(t, b.Store)
+	assertBlockBindVerifierConflict(t, b.Store, reqID, "rec-del-active", env.deliveryVerifier)
+	assertBlockBindVerifierConflict(t, b.Store, reqID, "rec-del-obs", env.observerVerifier)
+	if _, err := b.MutateDeliveryBinding(t.Context(), DeliveryOwnerMutation{
+		ObserverID: env.observer, Key: uuid.NewV4().String(), Action: "revoke",
+		ExpectedVer: observerView(t, b.Store).Version, BindingID: env.binding.ID,
+	}); err != nil {
+		t.Fatalf("revoke delivery binding: %v", err)
+	}
+	assertBlockBindVerifierConflict(t, b.Store, reqID, "rec-del-revoked", env.deliveryVerifier)
+
+	verBR2 := testTokenVerifier("cross-chan-br-2")
+	brBind2 := mustCreateBlockBinding(t, b.Store, reqID, "rec-br-2", verBR2)
+	assertDeliveryEnableVerifierConflict(t, b.Store, env, verBR2)
+	if _, err := b.RevokeBlockReactionBinding(t.Context(), brBind2.ID, uuid.NewV4().String(), &brBind2.Version); err != nil {
+		t.Fatalf("revoke block binding 2: %v", err)
+	}
+	assertDeliveryEnableVerifierConflict(t, b.Store, env, verBR2)
+
+	delEnable := env.freshEnable(t, b.Store)
+	delEnable.Verifier = testTokenVerifier("cross-chan-del-independent")
+	delBind, err := b.MutateDeliveryBinding(t.Context(), delEnable)
+	if err != nil {
+		t.Fatalf("independent delivery enable failed: %v", err)
+	}
+	if replayDel, err := b.MutateDeliveryBinding(t.Context(), delEnable); err != nil || replayDel.ID != delBind.ID {
+		t.Fatalf("delivery enable idempotent replay failed: %+v err=%v", replayDel, err)
+	}
+	verBR3 := testTokenVerifier("cross-chan-br-independent")
+	brBind3 := mustCreateBlockBinding(t, b.Store, reqID, "rec-br-3", verBR3)
+	if _, err := b.AuthenticateBlockReactionBinding(t.Context(), brBind3.ID, verBR3); err != nil {
+		t.Fatalf("independent block-reaction token failed auth: %v", err)
+	}
+	if _, err := b.AuthenticateBlockReactionBinding(t.Context(), brBind3.ID, delEnable.Verifier); err == nil {
+		t.Fatal("delivery verifier must not authenticate block-reaction binding")
+	}
+	if err := b.AuthenticateObserver(t.Context(), env.observerVerifier); err != nil {
+		t.Fatalf("independent observer token failed auth: %v", err)
+	}
+	if err := b.AuthenticateObserver(t.Context(), verBR3); err == nil {
+		t.Fatal("block-reaction verifier must not authenticate observer")
+	}
+}
+
+func TestBlockReactionsCrossChannelVerifierIsolation(t *testing.T) {
+	b := board(t)
+	reqID := b.create()
+	assertObserverBlockReactionVerifierPair(t, b, reqID)
+	assertDeliveryBlockReactionVerifierPair(t, b, reqID)
+}
+
 func TestBlockReactionsUnknownOutcomeRestartRecoveryAndRevocation(t *testing.T) {
 	b := board(t)
 	reqID := b.create()

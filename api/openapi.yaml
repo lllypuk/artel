@@ -715,7 +715,8 @@ paths:
         Owner-only explicit opt-in binding between one open autonomous work request and one
         external block-reaction recipient identified by recipient_id and a SHA-256 token_verifier.
         Independent of passive agterm notification bindings. Rejects closed requests, archived
-        projects, duplicate active (request_id, recipient_id) bindings, reused verifiers, and the
+        projects, duplicate active (request_id, recipient_id) bindings, reused verifiers across
+        block-reaction, observer, and delivery bindings (active or revoked), and the
         owner credential verifier. Atomically materializes currently active unresolved work_blocked
         blocks (without materializing cleared blocks or duplicating any block source that already
         has a live, analyzing, unknown, recommended, or dismissed reaction for the same

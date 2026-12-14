@@ -546,6 +546,38 @@ func validateCreateBlockReactionBinding(requestID, key string, in CreateBlockRea
 	return nil
 }
 
+// tokenVerifierRegisteredTx checks whether verifier is already recorded in any
+// credentialed channel table (active or revoked) inside the current immediate
+// transaction, enforcing "one credential, one channel" without reusing revoked
+// secrets or disclosing which channel owns the verifier.
+func tokenVerifierRegisteredTx(ctx context.Context, tx *sql.Tx, verifier string) (bool, error) {
+	checks := []struct {
+		table string
+		query string
+	}{
+		{"observers", "SELECT EXISTS(SELECT 1 FROM observers WHERE verifier=?)"},
+		{"delivery_bindings", "SELECT EXISTS(SELECT 1 FROM delivery_bindings WHERE verifier=?)"},
+		{"block_reaction_bindings", "SELECT EXISTS(SELECT 1 FROM block_reaction_bindings WHERE verifier=?)"},
+	}
+	for _, c := range checks {
+		exists, err := hasTable(ctx, tx, c.table)
+		if err != nil {
+			return false, err
+		}
+		if !exists {
+			continue
+		}
+		var used bool
+		if err := tx.QueryRowContext(ctx, c.query, verifier).Scan(&used); err != nil {
+			return false, err
+		}
+		if used {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // CreateBlockReactionBinding creates an explicit owner-approved opt-in binding
 // for one recipient on one open request and atomically materializes any
 // currently active unresolved blocks without duplicating cleared blocks.
@@ -585,10 +617,8 @@ func (s *Store) CreateBlockReactionBinding(ctx context.Context, requestID, key s
 	if activeExists {
 		return Result{}, domain.Conflict("active block reaction binding already exists for this recipient")
 	}
-	var verifierUsed bool
-	if err := tx.QueryRowContext(ctx,
-		"SELECT EXISTS(SELECT 1 FROM block_reaction_bindings WHERE verifier=?)",
-		in.TokenVerifier).Scan(&verifierUsed); err != nil {
+	verifierUsed, err := tokenVerifierRegisteredTx(ctx, tx, in.TokenVerifier)
+	if err != nil {
 		return Result{}, err
 	}
 	if verifierUsed {
