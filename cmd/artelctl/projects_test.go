@@ -188,6 +188,40 @@ func TestProjectsCLIRegisterIdempotencyAndConflicts(t *testing.T) {
 	}
 }
 
+func TestProjectsCLISymlinkBeforeParent(t *testing.T) {
+	env := newProjectCLITestEnv(t, false, nil)
+	base := canonicalProjectTempDir(t)
+	t.Chdir(base)
+	decoy, _ := newTempGitRepo(t, base, "app")
+	target, _ := newTempGitRepo(t, filepath.Join(base, "repos"), "app")
+	if err := os.Symlink(target, "current"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Joining these components with filepath.Join would erase the symlink.
+	relative := "current/../app"
+	absolute := base + "/" + relative
+	project := env.registerProject(t, "--name", "Target", "--root", absolute)
+	if project.RootPath != target {
+		t.Fatalf("registered %q, want %q", project.RootPath, target)
+	}
+	env.registerProject(t, "--name", "Decoy", "--root", decoy)
+	checkLookup := func() {
+		t.Helper()
+		for _, path := range []string{absolute, relative} {
+			got := env.listProjects(t, "--root", path)
+			if len(got) != 1 || got[0].ID != project.ID {
+				t.Fatalf("lookup %q: got %+v, want only %s", path, got, project.ID)
+			}
+		}
+	}
+	checkLookup()
+	if err := os.RemoveAll(target); err != nil {
+		t.Fatal(err)
+	}
+	checkLookup()
+}
+
 func TestProjectsCLIListFiltersAndDisappearedRoot(t *testing.T) {
 	env := newProjectCLITestEnv(t, false, nil)
 	repoA, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "repo-a")

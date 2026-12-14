@@ -102,7 +102,7 @@ func canonicalRoot(path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", domain.Invalid("root must be an absolute existing directory")
 	}
-	root, err := filepath.EvalSymlinks(filepath.Clean(path))
+	root, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return "", domain.Invalid("root directory unavailable")
 	}

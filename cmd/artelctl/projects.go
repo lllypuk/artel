@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -463,9 +462,13 @@ func validProjectPathArg(s string) bool {
 }
 
 func filterProjectSummaries(items []app.ProjectSummary, opts projectCLIOptions) []app.ProjectSummary {
-	var rootCandidates []string
+	var root string
 	if opts.root != "" {
-		rootCandidates = projectRootCandidates(opts.root)
+		var ok bool
+		root, ok = resolveProjectRoot(opts.root)
+		if !ok {
+			return []app.ProjectSummary{}
+		}
 	}
 	filtered := make([]app.ProjectSummary, 0, len(items))
 	for _, item := range items {
@@ -475,7 +478,7 @@ func filterProjectSummaries(items []app.ProjectSummary, opts projectCLIOptions) 
 		if opts.name != "" && item.Name != opts.name {
 			continue
 		}
-		if len(rootCandidates) > 0 && !slices.Contains(rootCandidates, filepath.Clean(item.RootPath)) {
+		if root != "" && root != item.RootPath {
 			continue
 		}
 		filtered = append(filtered, item)
@@ -483,29 +486,20 @@ func filterProjectSummaries(items []app.ProjectSummary, opts projectCLIOptions) 
 	return filtered
 }
 
-func projectRootCandidates(raw string) []string {
-	cleaned := filepath.Clean(raw)
-	candidates := []string{cleaned}
-	base := cleaned
-	if !filepath.IsAbs(cleaned) {
-		if abs, err := filepath.Abs(cleaned); err == nil {
-			base = filepath.Clean(abs)
-			if !slices.Contains(candidates, base) {
-				candidates = append(candidates, base)
-			}
-		}
-	}
-	if resolved, ok := resolveExistingPrefixSymlinks(base); ok && !slices.Contains(candidates, resolved) {
-		candidates = append(candidates, resolved)
-	}
-	return candidates
-}
-
-func resolveExistingPrefixSymlinks(p string) (string, bool) {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		return filepath.Clean(resolved), true
-	}
+func resolveProjectRoot(p string) (string, bool) {
 	if !filepath.IsAbs(p) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", false
+		}
+		// Abs and Join would collapse ".." before resolving preceding symlinks.
+		p = cwd + string(filepath.Separator) + p
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err == nil {
+		return resolved, true
+	}
+	if !errors.Is(err, os.ErrNotExist) {
 		return "", false
 	}
 	return resolveDanglingSymlinks(p)
@@ -529,6 +523,9 @@ func resolveDanglingSymlinks(absPath string) (string, bool) {
 		}
 		next := filepath.Join(cur, part)
 		info, err := os.Lstat(next)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
 		if err != nil || info.Mode()&os.ModeSymlink == 0 {
 			cur = next
 			continue
