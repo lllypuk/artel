@@ -467,12 +467,19 @@ type transitionPageSpan struct {
 	nextAfter  int64
 }
 
-// evaluateTransitionPagination checks per-card pagination completeness on
-// `card_transitions` pages for requestID. Any page with next_after > 0 without
-// a continuation page at strictly higher card version marks the card's
-// transitions incomplete.
+// evaluateTransitionPagination checks per-card pagination and chain continuity
+// on `card_transitions` pages for requestID. A complete card transition history
+// requires:
+//  1. Every page with next_after > 0 is immediately continued by a page starting
+//     at maxVersion+1 (and no page at overallMax has next_after > 0).
+//  2. overallMax is covered by a page with next_after == 0.
+//  3. Deduplicated transitions form a gap-free contiguous version and state
+//     chain (next.Version == prev.Version+1 and next.From == prev.To) starting
+//     from the initial "planned" state (proving no leading or middle page was
+//     omitted).
 func evaluateTransitionPagination(pages []LoadedArtifact, requestID string) (bool, []string) {
-	byCard := make(map[string][]transitionPageSpan)
+	byCardSpans := make(map[string][]transitionPageSpan)
+	byCardTrs := make(map[string][]CardTransition)
 	maxByCard := make(map[string]int64)
 	for _, p := range pages {
 		if p.Kind != "card_transitions" {
@@ -484,6 +491,7 @@ func evaluateTransitionPagination(pages []LoadedArtifact, requestID string) (boo
 			if tr.RequestID != requestID {
 				continue
 			}
+			byCardTrs[tr.CardID] = append(byCardTrs[tr.CardID], tr)
 			if prev, ok := cardMin[tr.CardID]; !ok || tr.Version < prev {
 				cardMin[tr.CardID] = tr.Version
 			}
@@ -492,7 +500,7 @@ func evaluateTransitionPagination(pages []LoadedArtifact, requestID string) (boo
 			}
 		}
 		for cid, maxV := range cardMax {
-			byCard[cid] = append(byCard[cid], transitionPageSpan{
+			byCardSpans[cid] = append(byCardSpans[cid], transitionPageSpan{
 				minVersion: cardMin[cid],
 				maxVersion: maxV,
 				nextAfter:  p.NextAfter,
@@ -503,8 +511,8 @@ func evaluateTransitionPagination(pages []LoadedArtifact, requestID string) (boo
 		}
 	}
 	var incompleteCards []string
-	for cid, spans := range byCard {
-		if !transitionSpansComplete(spans, maxByCard[cid]) {
+	for cid, spans := range byCardSpans {
+		if !transitionCardHistoryComplete(spans, byCardTrs[cid], maxByCard[cid]) {
 			incompleteCards = append(incompleteCards, cid)
 		}
 	}
@@ -512,17 +520,47 @@ func evaluateTransitionPagination(pages []LoadedArtifact, requestID string) (boo
 	return len(incompleteCards) > 0, incompleteCards
 }
 
-func transitionSpansComplete(spans []transitionPageSpan, overallMax int64) bool {
+func transitionCardHistoryComplete(spans []transitionPageSpan, raw []CardTransition, overallMax int64) bool {
 	if len(spans) == 0 {
 		return true
 	}
+	if !transitionSpansComplete(spans, overallMax) {
+		return false
+	}
+	dedup := deduplicateTransitions(raw)
+	if len(dedup) == 0 {
+		return false
+	}
+	sort.Slice(dedup, func(i, j int) bool {
+		if dedup[i].Version != dedup[j].Version {
+			return dedup[i].Version < dedup[j].Version
+		}
+		return compareInstants(dedup[i].CreatedAt, dedup[j].CreatedAt) < 0
+	})
+	// Every Artel card starts in "planned"; a history starting from a later state
+	// or version > 2 indicates missing earlier page(s).
+	if dedup[0].From != "planned" || dedup[0].Version <= 0 || dedup[0].Version > 2 {
+		return false
+	}
+	for i := 1; i < len(dedup); i++ {
+		if dedup[i].Version != dedup[i-1].Version+1 || dedup[i].From != dedup[i-1].To {
+			return false
+		}
+	}
+	return true
+}
+
+func transitionSpansComplete(spans []transitionPageSpan, overallMax int64) bool {
 	for _, sp := range spans {
 		if sp.nextAfter <= 0 {
 			continue
 		}
+		if sp.maxVersion == overallMax {
+			return false
+		}
 		continued := false
 		for _, other := range spans {
-			if other.minVersion > sp.maxVersion {
+			if other.minVersion <= sp.maxVersion+1 && other.maxVersion > sp.maxVersion {
 				continued = true
 				break
 			}
@@ -541,8 +579,9 @@ func transitionSpansComplete(spans []transitionPageSpan, overallMax int64) bool 
 
 // boundedCoversFullLifetime reports whether chronologically sorted bounded
 // slices form a proven, contiguous, non-overlapping partition covering at least
-// [request_start, latestFull.as_of) so they can safely supersede latestFull
-// without losing initial activity or double-counting.
+// [request_start, latestFull.as_of) AND every slice was exported at or after
+// latestFull.as_of (so no early slice could have missed turns claimed inside it
+// that finished before latestFull.as_of).
 func boundedCoversFullLifetime(latestFull *RequestMetricsReport, bounded []*RequestMetricsReport) bool {
 	if len(bounded) < 2 || hasPairwiseReportWindowOverlap(bounded) {
 		return false
@@ -551,11 +590,14 @@ func boundedCoversFullLifetime(latestFull *RequestMetricsReport, bounded []*Requ
 	if !fullPW.valid {
 		return false
 	}
+	for _, sl := range bounded {
+		slPW := parseWindow(sl.Window)
+		if !slPW.valid || slPW.asOf.Before(fullPW.asOf) {
+			return false
+		}
+	}
 	firstPW := parseWindow(bounded[0].Window)
 	lastPW := parseWindow(bounded[len(bounded)-1].Window)
-	if !firstPW.valid || !lastPW.valid {
-		return false
-	}
 	if firstPW.hasFrom {
 		created, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(latestFull.Flow.CreatedAt))
 		if err != nil || firstPW.from.After(created.UTC()) {
@@ -568,7 +610,7 @@ func boundedCoversFullLifetime(latestFull *RequestMetricsReport, bounded []*Requ
 	for i := 0; i+1 < len(bounded); i++ {
 		prevPW := parseWindow(bounded[i].Window)
 		nextPW := parseWindow(bounded[i+1].Window)
-		if !prevPW.valid || !nextPW.valid || !nextPW.hasFrom || nextPW.from.After(prevPW.effectiveEnd()) {
+		if !nextPW.hasFrom || nextPW.from.After(prevPW.effectiveEnd()) {
 			return false
 		}
 	}

@@ -87,7 +87,7 @@ func newAnalysisState() *analysisState {
 	}
 }
 
-func (s *analysisState) getBucket(key, requestID, label, outcomeHint, bundleEntryKey string) *requestBucket {
+func (s *analysisState) getBucket(key, requestID, label, outcomeHint, bundleEntryKey string, extraBundleKeys []string) *requestBucket {
 	b, ok := s.buckets[key]
 	if !ok {
 		b = &requestBucket{
@@ -106,6 +106,11 @@ func (s *analysisState) getBucket(key, requestID, label, outcomeHint, bundleEntr
 	if bundleEntryKey != "" {
 		s.bundleEntries[bundleEntryKey] = b
 	}
+	for _, k := range extraBundleKeys {
+		if k != "" {
+			s.bundleEntries[k] = b
+		}
+	}
 	return b
 }
 
@@ -122,16 +127,16 @@ func (s *analysisState) ingest(ds *Dataset) {
 		case "stats_agents":
 			s.agentReports = append(s.agentReports, art)
 		case "stats_request":
-			b := s.getBucket("req:"+art.Request.RequestID, art.Request.RequestID, art.Label, art.OutcomeHint, art.BundleEntryKey)
+			b := s.getBucket("req:"+art.Request.RequestID, art.Request.RequestID, art.Label, art.OutcomeHint, art.BundleEntryKey, art.BundleEntryKeys)
 			b.reqReports = append(b.reqReports, art)
 		case "stats_task":
 			s.cardReportCount++
-			b := s.getBucket("req:"+art.Card.RequestID, art.Card.RequestID, art.Label, "", art.BundleEntryKey)
+			b := s.getBucket("req:"+art.Card.RequestID, art.Card.RequestID, art.Label, "", art.BundleEntryKey, art.BundleEntryKeys)
 			b.cardReports = append(b.cardReports, art)
 		case "request_reviews", "request_review":
 			s.reviewRoundCount += len(art.Reviews)
 			for _, rev := range art.Reviews {
-				b := s.getBucket("req:"+rev.RequestID, rev.RequestID, art.Label, "", art.BundleEntryKey)
+				b := s.getBucket("req:"+rev.RequestID, rev.RequestID, art.Label, "", art.BundleEntryKey, art.BundleEntryKeys)
 				b.reviews = append(b.reviews, rev)
 				b.reviewPages = append(b.reviewPages, art)
 			}
@@ -139,7 +144,7 @@ func (s *analysisState) ingest(ds *Dataset) {
 			s.transitionCount += len(art.Transitions)
 			seenBuckets := make(map[string]bool)
 			for _, tr := range art.Transitions {
-				b := s.getBucket("req:"+tr.RequestID, tr.RequestID, art.Label, "", art.BundleEntryKey)
+				b := s.getBucket("req:"+tr.RequestID, tr.RequestID, art.Label, "", art.BundleEntryKey, art.BundleEntryKeys)
 				b.transitions = append(b.transitions, tr)
 				if !seenBuckets[b.key] {
 					seenBuckets[b.key] = true
@@ -207,7 +212,7 @@ func (s *analysisState) ingestSummaryRow(art LoadedArtifact) {
 		return
 	}
 	key := fmt.Sprintf("sum:%03d:%s", s.summaryRowCount, row.Label)
-	b := s.getBucket(key, "", row.Label, row.Outcome, art.BundleEntryKey)
+	b := s.getBucket(key, "", row.Label, row.Outcome, art.BundleEntryKey, art.BundleEntryKeys)
 	b.summary = &copied
 }
 
@@ -332,38 +337,7 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 		DetailedRounds: []ReviewRoundSummary{},
 	}
 	if len(b.reviews) > 0 {
-		detailed := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages, true)
-		detCount := intPtrVal(detailed.RoundsRecorded)
-		switch {
-		case detailed.DetailsComplete && detCount == row.RevmuxRounds:
-			revView = detailed
-		case detailed.DetailsComplete && detCount < row.RevmuxRounds:
-			s.warnings = append(s.warnings, Warning{
-				Code:    "summary_review_count_mismatch",
-				Scope:   row.Label,
-				Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, а в выгруженном списке reviews=%d (возможно, устаревший снимок с next_after=0); сохранено большее известное число (%d), полнота раундов и деталей не подтверждена.", row.Label, row.RevmuxRounds, detCount, row.RevmuxRounds),
-			})
-			revView = detailed
-			revView.RoundsRecorded = intPtr(row.RevmuxRounds)
-			revView.RoundsKnown = true
-			revView.RoundsComplete = false
-			revView.DetailsComplete = false
-		case detCount > row.RevmuxRounds:
-			s.warnings = append(s.warnings, Warning{
-				Code:    "summary_review_count_mismatch",
-				Scope:   row.Label,
-				Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, но в загруженных деталях наблюдается больше уникальных раундов (%d); сохранено большее известное число, полнота не подтверждена.", row.Label, row.RevmuxRounds, detCount),
-			})
-			revView = detailed
-			revView.RoundsComplete = false
-		default:
-			// Keep the known total round count from summary while marking detailed list incomplete.
-			revView = detailed
-			revView.RoundsRecorded = intPtr(row.RevmuxRounds)
-			revView.RoundsKnown = true
-			revView.RoundsComplete = true
-			revView.DetailsComplete = false
-		}
+		revView = s.reconcileSummaryReviews(row.Label, row.RevmuxRounds, b.requestID, b.reviews, b.reviewPages)
 	}
 
 	trCount, trReturns, trIncomplete := s.summarizeBucketTransitions(b.requestID, b.transitions, b.transitionPages)
@@ -394,6 +368,65 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 	}
 	ra.DevTokenShare = roleShareRatio(devUsage.TotalTokens, totalUsage.TotalTokens)
 	return ra
+}
+
+func (s *analysisState) reconcileSummaryReviews(label string, summaryRounds int, requestID string, raw []RequestReview, pages []LoadedArtifact) RequestReviewView {
+	detailed := s.analyzeReviews(requestID, raw, pages, true)
+	detCount := len(detailed.DetailedRounds)
+	maxRound := 0
+	for _, rd := range detailed.DetailedRounds {
+		if rd.Round > maxRound {
+			maxRound = rd.Round
+		}
+	}
+	provenLowerBound := detCount
+	if maxRound > provenLowerBound {
+		provenLowerBound = maxRound
+	}
+	switch {
+	case provenLowerBound > summaryRounds:
+		s.warnings = append(s.warnings, Warning{
+			Code:    "summary_review_count_mismatch",
+			Scope:   label,
+			Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, но загруженные детали доказывают не менее %d раундов (деталей=%d, макс. номер=%d); сохранена наибольшая доказанная нижняя граница (%d), полнота не подтверждена.", label, summaryRounds, provenLowerBound, detCount, maxRound, provenLowerBound),
+		})
+		detailed.RoundsRecorded = intPtr(provenLowerBound)
+		detailed.RoundsKnown = true
+		detailed.RoundsComplete = false
+		detailed.DetailsComplete = false
+		return detailed
+	case detailed.PaginationIncomplete && provenLowerBound >= summaryRounds:
+		s.warnings = append(s.warnings, Warning{
+			Code:    "summary_review_count_mismatch",
+			Scope:   label,
+			Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, но незакрытая страница reviews (next_after>0) уже покрывает не менее %d раундов; полнота числа раундов и деталей не подтверждена.", label, summaryRounds, provenLowerBound),
+		})
+		detailed.RoundsRecorded = intPtr(provenLowerBound)
+		detailed.RoundsKnown = true
+		detailed.RoundsComplete = false
+		detailed.DetailsComplete = false
+		return detailed
+	case detailed.DetailsComplete && detCount < summaryRounds:
+		s.warnings = append(s.warnings, Warning{
+			Code:    "summary_review_count_mismatch",
+			Scope:   label,
+			Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, а в выгруженном списке reviews=%d (возможно, устаревший снимок с next_after=0); сохранено большее известное число (%d), полнота раундов и деталей не подтверждена.", label, summaryRounds, detCount, summaryRounds),
+		})
+		detailed.RoundsRecorded = intPtr(summaryRounds)
+		detailed.RoundsKnown = true
+		detailed.RoundsComplete = false
+		detailed.DetailsComplete = false
+		return detailed
+	case detailed.DetailsComplete && detCount == summaryRounds && maxRound == summaryRounds:
+		return detailed
+	default:
+		// Keep the known total round count from summary while marking detailed list incomplete.
+		detailed.RoundsRecorded = intPtr(summaryRounds)
+		detailed.RoundsKnown = true
+		detailed.RoundsComplete = true
+		detailed.DetailsComplete = false
+		return detailed
+	}
 }
 
 func (s *analysisState) analyzeCardOnlyBucket(b *requestBucket) RequestAnalysis {
@@ -1234,9 +1267,13 @@ type requestRollupAcc struct {
 	coordUsage            UsageMetrics
 	devUsage              UsageMetrics
 	aggEffort             RoleEffortSummary
+	coordEffort           EffortMetric
+	devEffort             EffortMetric
 	aggWaits              WaitMetric
 	aggRel                ReliabilityMetrics
 	hasEffort             bool
+	hasCoordEffort        bool
+	hasDevEffort          bool
 	hasWaits              bool
 	hasRel                bool
 	hasRequestMetrics     bool
@@ -1249,6 +1286,26 @@ type requestRollupAcc struct {
 	returnsSum            int
 	execSum               int64
 	wallSum               int64
+}
+
+func (acc *requestRollupAcc) addRequestEffort(r RequestAnalysis) {
+	if r.Effort != nil {
+		acc.aggEffort = mergeRoleEffort(acc.aggEffort, *r.Effort, false)
+		acc.hasEffort = true
+		acc.coordEffort = mergeEffort(acc.coordEffort, r.Effort.Coordinator, false)
+		acc.hasCoordEffort = true
+		acc.devEffort = mergeEffort(acc.devEffort, r.Effort.Developer, false)
+		acc.hasDevEffort = true
+		return
+	}
+	if r.Coordinator.Effort != nil {
+		acc.coordEffort = mergeEffort(acc.coordEffort, *r.Coordinator.Effort, false)
+		acc.hasCoordEffort = true
+	}
+	if r.Developer.Effort != nil {
+		acc.devEffort = mergeEffort(acc.devEffort, *r.Developer.Effort, false)
+		acc.hasDevEffort = true
+	}
 }
 
 func (acc *requestRollupAcc) addRequest(r RequestAnalysis) {
@@ -1284,10 +1341,7 @@ func (acc *requestRollupAcc) addRequest(r RequestAnalysis) {
 			acc.cardReturnsIncomplete++
 		}
 	}
-	if r.Effort != nil {
-		acc.aggEffort = mergeRoleEffort(acc.aggEffort, *r.Effort, false)
-		acc.hasEffort = true
-	}
+	acc.addRequestEffort(r)
 	if r.Waits != nil {
 		acc.aggWaits = mergeWaitSum(acc.aggWaits, *r.Waits)
 		acc.hasWaits = true
@@ -1364,10 +1418,20 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 			s.notDouble = append(s.notDouble, "Срезы stats agents не суммировались с отчётами stats project.")
 		}
 		fallbackRolesKnown = s.populateFallbackTotals(report, &acc.tot, &acc.coordUsage, &acc.devUsage, &acc.aggEffort, &acc.aggWaits, &acc.aggRel, &acc.hasEffort, &acc.hasWaits, &acc.hasRel)
+		if acc.hasEffort {
+			acc.coordEffort = acc.aggEffort.Coordinator
+			acc.devEffort = acc.aggEffort.Developer
+			acc.hasCoordEffort = true
+			acc.hasDevEffort = true
+		}
 	}
 
 	acc.tot.Derived = computeDerived(usageOrEmpty(acc.tot.Usage))
 	if acc.hasEffort {
+		if acc.taskOnlyRequests > 0 && acc.hasDevEffort {
+			acc.aggEffort.Developer = acc.devEffort
+			acc.aggEffort.Total = mergeEffort(acc.coordEffort, acc.devEffort, false)
+		}
 		acc.tot.Effort = &acc.aggEffort
 	}
 	if acc.hasWaits {
@@ -1387,13 +1451,6 @@ func (s *analysisState) finalizeRoleBreakdowns(report *AnalysisReport, acc *requ
 		return
 	}
 	coordRel, devRel := splitReliabilityByRole(s.primaryModel)
-	var coordEffPtr, devEffPtr *EffortMetric
-	if acc.hasEffort {
-		ce := acc.aggEffort.Coordinator
-		de := acc.aggEffort.Developer
-		coordEffPtr = &ce
-		devEffPtr = &de
-	}
 
 	totalUsage := usageOrEmpty(report.Totals.Usage)
 	reqCount := len(report.Requests)
@@ -1401,6 +1458,16 @@ func (s *analysisState) finalizeRoleBreakdowns(report *AnalysisReport, acc *requ
 	devKnown := fallbackRolesKnown || acc.devKnownRequests > 0
 	coordComplete := fallbackRolesKnown || (reqCount > 0 && acc.coordKnownRequests == reqCount)
 	devComplete := fallbackRolesKnown || (reqCount > 0 && acc.devKnownRequests == reqCount)
+
+	var coordEffPtr, devEffPtr *EffortMetric
+	if acc.hasCoordEffort && coordKnown {
+		ce := acc.coordEffort
+		coordEffPtr = &ce
+	}
+	if acc.hasDevEffort && devKnown {
+		de := acc.devEffort
+		devEffPtr = &de
+	}
 
 	coordRole := buildRoleBreakdown("coordinator", coordKnown, acc.coordKnownRequests, coordComplete, acc.coordUsage, totalUsage, coordEffPtr, coordRel)
 	devRole := buildRoleBreakdown("developer", devKnown, acc.devKnownRequests, devComplete, acc.devUsage, totalUsage, devEffPtr, devRel)
@@ -1771,22 +1838,26 @@ func (s *analysisState) aggregateCohortComparison(report *AnalysisReport) {
 	if excludedMissingUsage > 0 {
 		caveat += fmt.Sprintf(" Исключено из когорт из-за отсутствия полных метрик usage: %d запрос(а/ов).", excludedMissingUsage)
 	}
+	if !report.Totals.UsageComplete {
+		caveat += " Доли когорт от всей выборки (turn_share, total_tokens_share) не рассчитываются, так как часть запросов выборки не имеет полных метрик usage."
+	}
 	grandTotal := usageOrEmpty(report.Totals.Usage)
+	totalsComplete := report.Totals.UsageComplete
 	comp := &CohortComparison{
-		SingleRoundClosed:         buildCohortStats("Закрыты за 1 раунд revmux", closed1, grandTotal),
-		MultiRoundBlocked:         buildCohortStats("Многораундовые / блокировка", blockedMulti, grandTotal),
+		SingleRoundClosed:         buildCohortStats("Закрыты за 1 раунд revmux", closed1, grandTotal, totalsComplete),
+		MultiRoundBlocked:         buildCohortStats("Многораундовые / блокировка", blockedMulti, grandTotal, totalsComplete),
 		ExcludedIncompleteReviews: excludedIncomplete,
 		ExcludedMissingUsage:      excludedMissingUsage,
 		Caveat:                    caveat,
 	}
 	if len(other) > 0 {
-		os := buildCohortStats("Прочие запросы", other, grandTotal)
+		os := buildCohortStats("Прочие запросы", other, grandTotal, totalsComplete)
 		comp.Other = &os
 	}
 	report.CohortCompare = comp
 }
 
-func buildCohortStats(name string, reqs []RequestAnalysis, grandTotal UsageMetrics) CohortStats {
+func buildCohortStats(name string, reqs []RequestAnalysis, grandTotal UsageMetrics, totalsComplete bool) CohortStats {
 	cs := CohortStats{
 		Name:        name,
 		Requests:    len(reqs),
@@ -1831,10 +1902,12 @@ func buildCohortStats(name string, reqs []RequestAnalysis, grandTotal UsageMetri
 		cs.CardReturnsKnown = returnsKnown
 		cs.CardReturnsComplete = returnsKnown == len(reqs) && returnsIncomplete == 0
 	}
-	if grandTotal.ACPTurns > 0 {
-		cs.TurnShare = float64Ptr(float64(cs.ACPTurns) / float64(grandTotal.ACPTurns))
+	if totalsComplete {
+		if grandTotal.ACPTurns > 0 {
+			cs.TurnShare = float64Ptr(float64(cs.ACPTurns) / float64(grandTotal.ACPTurns))
+		}
+		cs.TotalTokensShare = roleShareRatio(cs.TotalTokens, grandTotal.TotalTokens)
 	}
-	cs.TotalTokensShare = roleShareRatio(cs.TotalTokens, grandTotal.TotalTokens)
 	if hasCompleteCounter(cs.TotalTokens) && cs.Requests > 0 {
 		cs.AvgTokensPerReq = float64Ptr(float64(*cs.TotalTokens.Total) / float64(cs.Requests))
 	}

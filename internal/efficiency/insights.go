@@ -447,12 +447,21 @@ func collectObservations(report *AnalysisReport) []string {
 	if report.CohortCompare != nil {
 		c1 := report.CohortCompare.SingleRoundClosed
 		cm := report.CohortCompare.MultiRoundBlocked
-		obs = append(obs, fmt.Sprintf(
-			"Концентрация в многораундовых/заблокированных запросах: %d запрос(а/ов) дали %d ходов (%s всех ходов), %s total_tokens (%s всех токенов), %s и %s против %d закрытых за 1 раунд (%d ходов, %s total_tokens, %s).",
-			cm.Requests, cm.ACPTurns, formatOptionalPercent(cm.TurnShare), formatCounterShort(cm.TotalTokens), formatOptionalPercent(cm.TotalTokensShare),
-			formatCohortRoundsPhrase(cm), formatCohortReturnsPhrase(cm),
-			c1.Requests, c1.ACPTurns, formatCounterShort(c1.TotalTokens), formatCohortReturnsPhrase(c1),
-		))
+		if cm.TurnShare != nil || cm.TotalTokensShare != nil {
+			obs = append(obs, fmt.Sprintf(
+				"Концентрация в многораундовых/заблокированных запросах: %d запрос(а/ов) дали %d ходов (%s всех ходов), %s total_tokens (%s всех токенов), %s и %s против %d закрытых за 1 раунд (%d ходов, %s total_tokens, %s).",
+				cm.Requests, cm.ACPTurns, formatOptionalPercent(cm.TurnShare), formatCounterShort(cm.TotalTokens), formatOptionalPercent(cm.TotalTokensShare),
+				formatCohortRoundsPhrase(cm), formatCohortReturnsPhrase(cm),
+				c1.Requests, c1.ACPTurns, formatCounterShort(c1.TotalTokens), formatCohortReturnsPhrase(c1),
+			))
+		} else {
+			obs = append(obs, fmt.Sprintf(
+				"Сопоставление наблюдаемых когорт (доли от всей выборки не рассчитываются из-за неполного охвата usage): %d многораундовых/заблокированных запрос(а/ов) дали %d ходов, %s total_tokens, %s и %s против %d закрытых за 1 раунд (%d ходов, %s total_tokens, %s).",
+				cm.Requests, cm.ACPTurns, formatCounterShort(cm.TotalTokens),
+				formatCohortRoundsPhrase(cm), formatCohortReturnsPhrase(cm),
+				c1.Requests, c1.ACPTurns, formatCounterShort(c1.TotalTokens), formatCohortReturnsPhrase(c1),
+			))
+		}
 		if c1.CoordAvgPerTurn != nil && cm.CoordAvgPerTurn != nil && *c1.CoordAvgPerTurn > 0 {
 			obs = append(obs, fmt.Sprintf(
 				"По двум наблюдаемым группам среднее total_tokens/ход координатора составило %s в многораундовых/заблокированных запросах против %s в закрытых за 1 раунд (в %.2fx выше; наблюдение на малой выборке без доказательства характера зависимости).",

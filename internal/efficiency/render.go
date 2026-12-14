@@ -389,7 +389,7 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 		fmt.Fprintln(b, "  токены: нет данных (отчёт stats request отсутствует)")
 		fmt.Fprintln(b, "  роли: коорд.=нет данных | разраб.=нет данных")
 		if r.TransitionsIncomplete {
-			fmt.Fprintf(b, "  переходы: наблюдаемо %d (возвратов по переходам: %d; история переходов неполная, next_after>0)\n", r.TransitionCount, r.ReturnTransitions)
+			fmt.Fprintf(b, "  переходы: наблюдаемо %d (возвратов по переходам: %d; история переходов неполная: разрыв цепочки версий или next_after>0)\n", r.TransitionCount, r.ReturnTransitions)
 		}
 		return
 	}
@@ -420,7 +420,7 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 			rw.ACPTurns, formatCounterShort(rw.TotalTokens), formatCounterShort(rw.CachedReadTokens), formatCostInline(rw.Cost))
 	}
 	if r.TransitionsIncomplete {
-		fmt.Fprintf(b, "  переходы: наблюдаемо %d (возвратов по переходам: %d; история переходов неполная, next_after>0)\n", r.TransitionCount, r.ReturnTransitions)
+		fmt.Fprintf(b, "  переходы: наблюдаемо %d (возвратов по переходам: %d; история переходов неполная: разрыв цепочки версий или next_after>0)\n", r.TransitionCount, r.ReturnTransitions)
 	}
 }
 

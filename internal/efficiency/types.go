@@ -476,10 +476,11 @@ type Bundle struct {
 
 // LoadedArtifact records one loaded input source alongside its parsed kind.
 type LoadedArtifact struct {
-	Source         string
-	Kind           string
-	Label          string
-	BundleEntryKey string
+	Source          string
+	Kind            string
+	Label           string
+	BundleEntryKey  string
+	BundleEntryKeys []string
 	// OutcomeHint optionally carries a human-readable outcome label from a bundle.
 	OutcomeHint string
 

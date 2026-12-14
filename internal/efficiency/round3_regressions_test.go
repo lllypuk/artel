@@ -378,13 +378,19 @@ func TestRound3TransitionPaginationIncompletePerCard(t *testing.T) {
 	reqID := "66666666-1111-4111-8111-111111111111"
 	cardID := "66666666-aaaa-4111-8111-111111111111"
 	tr1Raw, err := json.Marshal(domain.CardTransition{
-		RequestID: reqID, CardID: cardID, From: "planned", To: "development", Version: 1, Author: "dev", CreatedAt: "2026-12-14T10:00:00Z",
+		RequestID: reqID, CardID: cardID, From: "planned", To: "development", Version: 2, Author: "dev", CreatedAt: "2026-12-14T10:00:00Z",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	tr2Raw, err := json.Marshal(domain.CardTransition{
-		RequestID: reqID, CardID: cardID, From: "review", To: "development", Version: 2, Author: "coord", CreatedAt: "2026-12-14T10:30:00Z",
+		RequestID: reqID, CardID: cardID, From: "development", To: "review", Version: 3, Author: "dev", CreatedAt: "2026-12-14T10:15:00Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr3Raw, err := json.Marshal(domain.CardTransition{
+		RequestID: reqID, CardID: cardID, From: "review", To: "development", Version: 4, Author: "coord", CreatedAt: "2026-12-14T10:30:00Z",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -401,8 +407,8 @@ func TestRound3TransitionPaginationIncompletePerCard(t *testing.T) {
 	}
 
 	dir2 := t.TempDir()
-	writeJSONFile(t, filepath.Join(dir2, "tr-p1.json"), store.RequestPage{Items: []json.RawMessage{tr1Raw}, NextAfter: 1})
-	writeJSONFile(t, filepath.Join(dir2, "tr-p2.json"), store.RequestPage{Items: []json.RawMessage{tr2Raw}, NextAfter: 0})
+	writeJSONFile(t, filepath.Join(dir2, "tr-p1.json"), store.RequestPage{Items: []json.RawMessage{tr1Raw, tr2Raw}, NextAfter: 2})
+	writeJSONFile(t, filepath.Join(dir2, "tr-p2.json"), store.RequestPage{Items: []json.RawMessage{tr3Raw}, NextAfter: 0})
 	rep2 := loadAndAnalyzeDir(t, dir2)
 	if rep2.Requests[0].TransitionsIncomplete || rep2.Requests[0].ReturnTransitions != 1 || hasWarningCode(rep2.Warnings, "incomplete_transition_pagination") {
 		t.Fatalf("complete 2-page transition chain falsely flagged: req=%+v warnings=%+v", rep2.Requests[0], rep2.Warnings)
