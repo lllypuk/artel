@@ -220,8 +220,8 @@ func TestRequestEventsReplayAndStreamGaplessHandoff(t *testing.T) {
 	// 3) Answer and close while disconnected, then reconnect with Last-Event-ID and verify replay + late start.
 	f.call(f.owner, "POST", "/acp/v1/requests/"+r1+"/decisions/"+dec1.ID+"/answer", uuid.NewV4().String(), map[string]string{"choice": "y"}, 200)
 	f.call(f.owner, "POST", "/acp/v1/requests/"+r2+"/decisions/"+dec2.ID+"/answer", uuid.NewV4().String(), map[string]string{"choice": "a"}, 200)
-	f.call(coord2, "POST", "/acp/v1/requests/"+r2+"/close", uuid.NewV4().String(), map[string]any{"revision": rev2, "verification": "r2 ok"}, 200)
-	f.call(coord1, "POST", "/acp/v1/requests/"+r1+"/close", uuid.NewV4().String(), map[string]any{"revision": rev1, "verification": "r1 ok"}, 200)
+	f.call(coord2, "POST", "/acp/v1/requests/"+r2+"/close", uuid.NewV4().String(), map[string]any{"revision": rev2, "verification": "r2 ok", "summary": "r2 summary"}, 200)
+	f.call(coord1, "POST", "/acp/v1/requests/"+r1+"/close", uuid.NewV4().String(), map[string]any{"revision": rev1, "verification": "r1 ok", "summary": "r1 summary"}, 200)
 
 	finalPage := workDecode[store.RequestEventPage](t, f.call(f.owner, "GET", "/acp/v1/events?request_id="+r1+"&after=0", "", nil, 200))
 	if len(finalPage.Events) != 4 {

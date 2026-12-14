@@ -215,7 +215,7 @@ func seedV10MetricsDB(t *testing.T, path string) (projectID, unblockMsg, otherMs
 	old.legacyAction(rDone, cDone, cDone, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	old.legacyAction(rDone, cDone, cDone, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
 	old.legacyAction(rDone, "coordinator", cDone, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
-	old.legacyAction(rDone, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok"})
+	old.legacyAction(rDone, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok", Summary: "ok"})
 	stampRequest(t, s, rDone, 0, nil, secPtr(60))
 	stampTransitions(t, s, cDone, 10, 20, 50)
 
@@ -503,7 +503,7 @@ func setupClippingFixture(t *testing.T, b workBoard) (r, c1, c2 string) {
 	coord3 := b.start(r, "coordinator")
 	b.act(r, "coordinator", c2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
 	b.act(r, "coordinator", "", "close", RequestInput{
-		Revision: strings.Repeat("b", 40), Verification: "ok",
+		Revision: strings.Repeat("b", 40), Verification: "ok", Summary: "ok",
 		CardVersions: []string{c1 + "@4", c2 + "@4"},
 	})
 	b.end(coord3)
@@ -807,7 +807,7 @@ func setupCleanQualityRequest(b workBoard) (rClean, cFirst, cRet, cDirect string
 	claims = append(claims, ca.Claim)
 	b.act(rClean, "coordinator", cRet, "move", RequestInput{State: "done", ExpectedVersion: 5, Reason: "pass"})
 	b.act(rClean, "coordinator", "", "close", RequestInput{
-		Revision: strings.Repeat("4", 40), Verification: "ok",
+		Revision: strings.Repeat("4", 40), Verification: "ok", Summary: "ok",
 		CardVersions: []string{cFirst + "@4", cRet + "@6", cDirect + "@2"},
 	})
 	b.end(ca)
@@ -837,7 +837,7 @@ func setupQualityAutonomyFixture(t *testing.T, b workBoard) qualityAutonomyIDs {
 	}
 	cDec = b.start(rDec, "coordinator")
 	seedLegacyCardTransition(b, rDec, "coordinator", cardDec, "done", strings.Repeat("5", 40), "done")
-	b.act(rDec, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("5", 40), Verification: "ok"})
+	b.act(rDec, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("5", 40), Verification: "ok", Summary: "ok"})
 	b.end(cDec)
 	stampRequest(t, b.Store, rDec, 14, secPtr(15), secPtr(60))
 	stampCard(t, b.Store, cardDec, 15)
@@ -862,7 +862,7 @@ func setupQualityAutonomyFixture(t *testing.T, b workBoard) qualityAutonomyIDs {
 	b.act(rRel, "coordinator", "", "start", RequestInput{})
 	cardRel := b.act(rRel, "coordinator", "", "add-card", RequestInput{Title: "rel card"})
 	seedLegacyCardTransition(b, rRel, "coordinator", cardRel, "done", strings.Repeat("6", 40), "done")
-	b.act(rRel, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("6", 40), Verification: "ok"})
+	b.act(rRel, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("6", 40), Verification: "ok", Summary: "ok"})
 	b.end(afterUnblock)
 
 	stampRequest(t, b.Store, rRel, 20, secPtr(32), secPtr(70))
@@ -1275,7 +1275,7 @@ func TestMetricsRequestNotCreatedAtOrAfterExclusiveTo(t *testing.T) {
 	b.act(rNew, cNew, cNew, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.act(rNew, cNew, cNew, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
 	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
-	b.act(rNew, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok"})
+	b.act(rNew, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok", Summary: "ok"})
 	b.end(ca)
 	stampRequest(t, b.Store, rNew, 50, secPtr(60), secPtr(80))
 	stampCard(t, b.Store, cNew, 62)
@@ -1451,6 +1451,7 @@ func assertLegacyHistoricalAt65(t *testing.T) {
 	b.act(rLegDone, "coordinator", "", "close", RequestInput{
 		Revision:     strings.Repeat("b", 40),
 		Verification: "ok",
+		Summary:      "ok",
 		CardVersions: []string{cFuture + "@2", cMid + "@3"},
 	})
 	b.end(ca1)
@@ -1532,7 +1533,7 @@ func TestMetricsBacklogAndCardFlowRespectAsOfAndExclusiveTo(t *testing.T) {
 	b.act(rNew, cNew, cNew, "move", RequestInput{State: "development", ExpectedVersion: 1})
 	b.act(rNew, cNew, cNew, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
 	b.act(rNew, "coordinator", cNew, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
-	b.act(rNew, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok"})
+	b.act(rNew, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("a", 40), Verification: "ok", Summary: "ok"})
 	b.end(ca)
 	stampRequest(t, b.Store, rNew, 50, secPtr(60), secPtr(80))
 	stampCard(t, b.Store, cNew, 62)
@@ -3028,7 +3029,7 @@ func TestMetricsDoneToDevelopmentCountsAsReworkReturn(t *testing.T) {
 	moveCard(b, r, "coordinator", card, "development", 4, "", "revmux major finding")
 	moveCard(b, r, card, card, "review", 5, sha2, "")
 	moveCard(b, r, "coordinator", card, "done", 6, "", "accepted after fix")
-	b.act(r, "coordinator", "", "close", RequestInput{Revision: sha2, Verification: "verified"})
+	b.act(r, "coordinator", "", "close", RequestInput{Revision: sha2, Verification: "verified", Summary: "ok"})
 
 	stampRequest(t, b.Store, r, 0, secPtr(5), secPtr(70))
 	stampCard(t, b.Store, card, 5)

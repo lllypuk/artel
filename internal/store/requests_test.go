@@ -95,10 +95,10 @@ func TestRequestClosePinsSingleCardRevision(t *testing.T) {
 	mutate("move", RequestInput{Reason: "observed completed work", ExpectedVersion: 3, State: "done"})
 	target.CardID = ""
 	target.Action = "close"
-	if _, err := s.MutateRequest(t.Context(), target, uuid.NewV4().String(), RequestInput{Revision: "1123456789012345678901234567890123456789", Verification: "old candidate"}); err == nil {
+	if _, err := s.MutateRequest(t.Context(), target, uuid.NewV4().String(), RequestInput{Revision: "1123456789012345678901234567890123456789", Verification: "old candidate", Summary: "old summary"}); err == nil {
 		t.Fatal("accepted mismatched single card")
 	}
-	if err := json.Unmarshal(mutate("close", RequestInput{Revision: sha, Verification: "scenario passed"}), &r); err != nil || r.Result == nil || len(r.Result.Cards) != 1 || r.Result.Cards[0].Revision != sha {
+	if err := json.Unmarshal(mutate("close", RequestInput{Revision: sha, Verification: "scenario passed", Summary: "single card summary"}), &r); err != nil || r.Result == nil || len(r.Result.Cards) != 1 || r.Result.Cards[0].Revision != sha || r.Result.Summary != "single card summary" {
 		t.Fatal(r, err)
 	}
 }
@@ -248,7 +248,7 @@ func assertMultiCardDoneReturnAndClose(t *testing.T, s *Store, reqID string, c1,
 	// Dependent c2 cannot resubmit while c1 is not done, and request cannot close.
 	storeMustFailMove(t, s, reqID, c2.ID, c2.ID, RequestInput{State: "review", ExpectedVersion: 5, Revision: sha3}, "conflict")
 	_, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{
-		Revision: sha2, Verification: "incomplete", CardVersions: []string{c1.ID + "@8", c2.ID + "@5"},
+		Revision: sha2, Verification: "incomplete", Summary: "incomplete summary", CardVersions: []string{c1.ID + "@8", c2.ID + "@5"},
 	})
 	assertStoreErrCode(t, err, "conflict")
 
@@ -276,11 +276,154 @@ func assertMultiCardDoneReturnAndClose(t *testing.T, s *Store, reqID string, c1,
 	}
 
 	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{
-		Revision: sha3, Verification: "all verified", CardVersions: []string{c1.ID + "@10", c2.ID + "@7"},
+		Revision: sha3, Verification: "all verified", Summary: "all cards verified", CardVersions: []string{c1.ID + "@10", c2.ID + "@7"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Closed request blocks returning any card from done.
 	storeMustFailMove(t, s, reqID, domain.Coordinator, c1.ID, RequestInput{State: "development", ExpectedVersion: 10, Reason: "after close"}, "conflict")
+}
+
+func seedReadyRequestForClose(t *testing.T, s *Store, projectID, sha string) (string, string) {
+	t.Helper()
+	var r domain.Request
+	res, err := s.MutateRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
+		ProjectID: projectID, Goal: "Подготовить итог запроса",
+	})
+	if err != nil || json.Unmarshal(res.Body, &r) != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: r.ID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	var c domain.RequestCard
+	cardRes, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: r.ID, Actor: domain.Coordinator, Action: "add-card"}, uuid.NewV4().String(), RequestInput{Title: "card"})
+	if err != nil || json.Unmarshal(cardRes.Body, &c) != nil {
+		t.Fatalf("add card: %v", err)
+	}
+	storeMutateCard(t, s, r.ID, c.ID, c.ID, RequestInput{State: "development", ExpectedVersion: 1})
+	storeMutateCard(t, s, r.ID, c.ID, c.ID, RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
+	storeMutateCard(t, s, r.ID, domain.Coordinator, c.ID, RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
+	return r.ID, c.ID
+}
+
+func assertLegacySummaryOmittedInStore(t *testing.T, s *Store, reqID string) {
+	t.Helper()
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE work_requests SET record=json_remove(record,'$.result.summary') WHERE id=?", reqID); err != nil {
+		t.Fatal(err)
+	}
+	showAny, err := s.ReadRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.RequestOwner, Action: "show"}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := showAny.(domain.Request)
+	if shown.Result == nil || shown.Result.Summary != "" {
+		t.Fatalf("expected legacy result with empty summary, got %+v", shown.Result)
+	}
+	rawShow, err := json.Marshal(shown.Result)
+	if err != nil || strings.Contains(string(rawShow), `"summary"`) {
+		t.Fatalf("expected legacy result JSON to omit summary, got %s (%v)", rawShow, err)
+	}
+	outAny, err := s.ReadRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.RequestOwner, Action: "result"}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome := outAny.(domain.RequestOutcome)
+	if outcome.Result == nil || outcome.Result.Summary != "" {
+		t.Fatalf("expected legacy outcome with empty summary, got %+v", outcome.Result)
+	}
+}
+
+func TestRequestCloseSummaryValidationIdempotencyAndLegacyRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "summary.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
+	p, _ := seed(t, s)
+	const sha = "0123456789012345678901234567890123456789"
+	reqID, _ := seedReadyRequestForClose(t, s, p.ID, sha)
+	closeTarget := RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "close"}
+
+	badSummaries := []string{
+		"",
+		" \t\n ",
+		"bad\x00summary",
+		string([]byte{0xff, 0xfe}),
+		strings.Repeat("ж", 4097), // 8194 UTF-8 bytes exceeds 8192-byte limit despite 4097 runes
+	}
+	for _, bad := range badSummaries {
+		in := RequestInput{Revision: sha, Verification: "verified", Summary: bad}
+		_, prepErr := s.PrepareRequestMutationWithPolicy(t.Context(), closeTarget, uuid.NewV4().String(), in, nil)
+		assertStoreErrCode(t, prepErr, "invalid_request")
+		_, mutErr := s.MutateRequest(t.Context(), closeTarget, uuid.NewV4().String(), in)
+		assertStoreErrCode(t, mutErr, "invalid_request")
+	}
+
+	// Failed close attempts must leave request open with nil Result.
+	openAny, err := s.ReadRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.RequestOwner, Action: "show"}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if openReq := openAny.(domain.Request); openReq.State != "in_progress" || openReq.Result != nil {
+		t.Fatalf("request mutated by invalid close: %+v", openReq)
+	}
+
+	// Exact 8192-byte multi-byte UTF-8 summary succeeds on a separate request.
+	reqMaxID, _ := seedReadyRequestForClose(t, s, p.ID, sha)
+	maxSummary := strings.Repeat("ж", 4096) // exactly 8192 UTF-8 bytes
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqMaxID, Actor: domain.Coordinator, Action: "close"}, uuid.NewV4().String(), RequestInput{
+		Revision: sha, Verification: "verified", Summary: maxSummary,
+	}); err != nil {
+		t.Fatalf("exact 8192 UTF-8 byte summary rejected: %v", err)
+	}
+
+	// Close with verbatim multi-line Cyrillic summary and test idempotency replay & conflict.
+	closeKey := uuid.NewV4().String()
+	wantSummary := "Изменено: добавлен обязательный итог при закрытии.\nПроверено: make lint test.\nОграничения: локальная ветка не опубликована."
+	validIn := RequestInput{Revision: sha, Verification: "verified", Summary: wantSummary}
+	closedRes, err := s.MutateRequest(t.Context(), closeTarget, closeKey, validIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffIn := RequestInput{Revision: sha, Verification: "verified", Summary: "Другой текст итога"}
+	_, prepConflict := s.PrepareRequestMutationWithPolicy(t.Context(), closeTarget, closeKey, diffIn, nil)
+	assertStoreErrCode(t, prepConflict, "conflict")
+	if !strings.Contains(prepConflict.Error(), "idempotency key reused") {
+		t.Fatalf("unexpected prepare conflict message: %v", prepConflict)
+	}
+	_, mutConflict := s.MutateRequest(t.Context(), closeTarget, closeKey, diffIn)
+	assertStoreErrCode(t, mutConflict, "conflict")
+	if !strings.Contains(mutConflict.Error(), "idempotency key reused") {
+		t.Fatalf("unexpected mutate conflict message: %v", mutConflict)
+	}
+
+	replay, err := s.MutateRequest(t.Context(), closeTarget, closeKey, validIn)
+	if err != nil || string(replay.Body) != string(closedRes.Body) {
+		t.Fatalf("idempotent close replay mismatch: err=%v", err)
+	}
+
+	// Reopen DB and verify durable read across show and result.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outAny, err := s.ReadRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.RequestOwner, Action: "result"}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome := outAny.(domain.RequestOutcome); outcome.Result == nil || outcome.Result.Summary != wantSummary || outcome.Result.Revision != sha {
+		t.Fatalf("unexpected durable outcome: %+v", outcome.Result)
+	}
+
+	assertLegacySummaryOmittedInStore(t, s, reqID)
 }

@@ -115,7 +115,8 @@ def review_pilot(request, cards, messages):
                 subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                                 "commit", "-qm", "integrate 3 cards", "--", "integration.txt"], check=True)
             tip = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-            cli_expect_fail("close", "--revision", tip, "--verification", "cannot close before revmux", *card_ver_args)
+            cli_expect_fail("close", "--revision", tip, "--verification", "cannot close before revmux",
+                            "--summary", "Attempted close before revmux", *card_ver_args)
             cli("request-review", "--revision", tip, "--verification", f"scenario verified at {tip}", *card_ver_args)
             return
 
@@ -123,7 +124,8 @@ def review_pilot(request, cards, messages):
         tip = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         if latest["state"] == "passed":
             assert latest["head_revision"] == tip
-            cli("close", "--revision", tip, "--verification", f"verified after revmux at {tip}", *card_ver_args)
+            cli("close", "--revision", tip, "--verification", f"verified after revmux at {tip}",
+                "--summary", f"Completed {goal} after revmux pass", *card_ver_args)
             return
         if latest["state"] == "failed":
             assert latest["findings"] and latest["findings"][0]["severity"] == "major"
@@ -132,7 +134,8 @@ def review_pilot(request, cards, messages):
                 assert Path("a.txt").read_text(encoding="utf-8") == "v2-fixed\n"
                 cli("request-review", "--revision", tip, "--verification", f"re-verified scenario at {tip}", *card_ver_args)
                 return
-            cli_expect_fail("close", "--revision", tip, "--verification", "cannot close on failed revmux", *card_ver_args)
+            cli_expect_fail("close", "--revision", tip, "--verification", "cannot close on failed revmux",
+                            "--summary", "Attempted close on failed revmux", *card_ver_args)
             card_a = next(c for c in cards if c["title"] == "Card A")
             assert card_a["state"] == "done"
             cli("move", "--card", card_a["id"], "--state", "development",
@@ -141,7 +144,8 @@ def review_pilot(request, cards, messages):
             return
         if latest["state"] == "degraded":
             assert latest["sources"]["degraded"] == ["peer"]
-            cli_expect_fail("close", "--revision", tip, "--verification", "cannot close on degraded revmux", *card_ver_args)
+            cli_expect_fail("close", "--revision", tip, "--verification", "cannot close on degraded revmux",
+                            "--summary", "Attempted close on degraded revmux", *card_ver_args)
             cli_expect_fail("request-review", "--revision", tip, "--verification", "blind retry blocked", *card_ver_args)
             cli("request-review", "--revision", tip, "--verification", f"explicit retry after degraded at {tip}",
                 "--retry-of", latest["id"], *card_ver_args)
@@ -218,7 +222,8 @@ def worktree_pilot(request, cards, messages):
                 assert content == f"base\nrequest-a-draft\nrequest-a-choice:{choice}\n"
                 cli("move", "--card", card["id"], "--state", "done",
                     "--expected-version", str(card["version"]), "--reason", "checked README.txt revision")
-                cli("close", "--revision", rev, "--verification", f"verified README.txt at {rev}")
+                cli("close", "--revision", rev, "--verification", f"verified README.txt at {rev}",
+                    "--summary", f"Updated README.txt with choice {choice}")
                 return
             raise AssertionError(f"unexpected card state for Worktree A coordinator: {card}")
 
@@ -239,7 +244,8 @@ def worktree_pilot(request, cards, messages):
                 assert content == f"base\n{prefix}:{value}\n"
                 cli("move", "--card", card["id"], "--state", "done",
                     "--expected-version", str(card["version"]), "--reason", "checked README.txt revision")
-                cli("close", "--revision", rev, "--verification", f"verified {prefix} at {rev}")
+                cli("close", "--revision", rev, "--verification", f"verified {prefix} at {rev}",
+                    "--summary", f"Updated README.txt for {prefix}")
                 return
             assert messages[-1]["recipient"] == role and messages[-1]["text"] == "What value?"
             cli("message", "--recipient", messages[-1]["author"], "--text", value)
@@ -327,6 +333,10 @@ def notify_pilot():
             if goal == "Notify quick complete":
                 cli("add-card", "--title", "Quick change")
                 return
+            if goal == "Notify multicard summary":
+                c1 = cli("add-card", "--title", "Card 1: core")
+                cli("add-card", "--title", "Card 2: cli", "--depends-on", c1["id"])
+                return
             raise AssertionError(f"unexpected notify goal: {goal}")
 
         if not cards:
@@ -350,23 +360,45 @@ def notify_pilot():
                 return
             raise AssertionError(f"unexpected notify goal with no cards: {goal}")
 
+        if goal == "Notify multicard summary":
+            for c in cards:
+                if c["state"] == "review":
+                    cli("move", "--card", c["id"], "--state", "done",
+                        "--expected-version", str(c["version"]), "--reason", f"Verified {c['title']}")
+            cards = cli("cards")["items"]
+            if all(c["state"] == "done" for c in cards):
+                card_ver_args = []
+                for c in cards:
+                    card_ver_args.extend(["--card-version", f"{c['id']}@{c['version']}"])
+                tip = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                summary = (
+                    "Итог по двум карточкам:\n"
+                    "- Выполнены core и cli.\n"
+                    "- Проверено локально.\n"
+                    "Ограничения: только локальная ветка."
+                )
+                cli("close", "--revision", tip,
+                    "--verification", "SECRET-MULTICARD-VERIFICATION-PROSE",
+                    "--summary", summary, *card_ver_args)
+            return
+
         card = cards[0]
         assert card["state"] == "review", card
         if goal == "Notify happy path":
-            reason, verification = "Verified greeting", "SECRET-VERIFICATION-PROSE-DO-NOT-LEAK"
+            reason, verification, summary = "Verified greeting", "SECRET-VERIFICATION-PROSE-DO-NOT-LEAK", "SECRET-SUMMARY-PROSE-DO-NOT-LEAK"
         elif goal == "Notify block and recovery":
-            reason, verification = "Verified retry", "verified after unblock"
+            reason, verification, summary = "Verified retry", "verified after unblock", "Implemented bounded retry after unblock"
         elif goal == "Notify answered before delivery":
-            reason, verification = "Verified cache", "verified cache"
+            reason, verification, summary = "Verified cache", "verified cache", "Implemented cache flag"
         elif goal == "Notify late bind open":
-            reason, verification = "Verified safe mode", "verified safe mode"
+            reason, verification, summary = "Verified safe mode", "verified safe mode", "Implemented safe mode"
         elif goal == "Notify quick complete":
-            reason, verification = "Verified quick", "verified quick"
+            reason, verification, summary = "Verified quick", "verified quick", "Completed quick notification request"
         else:
             raise AssertionError(f"unexpected notify review goal: {goal}")
         cli("move", "--card", card["id"], "--state", "done",
             "--expected-version", str(card["version"]), "--reason", reason)
-        cli("close", "--revision", card["revision"], "--verification", verification)
+        cli("close", "--revision", card["revision"], "--verification", verification, "--summary", summary)
         return
 
     card = cards[0]
@@ -430,7 +462,7 @@ def pilot():
             cli("move", "--card", card["id"], "--state", "done",
                 "--expected-version", str(card["version"]), "--reason", "checked submitted Git blob")
             proof = f"verified {value} plus newline at {rev}:{filename}" if review_return else "read orchard from fixture-result.txt"
-            cli("close", "--revision", rev, "--verification", proof)
+            cli("close", "--revision", rev, "--verification", proof, "--summary", f"Completed {request['goal']}")
         else:
             assert messages[-1]["recipient"] == role and messages[-1]["text"] == "What value?"
             cli("message", "--recipient", messages[-1]["author"], "--text", value)

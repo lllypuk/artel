@@ -102,7 +102,8 @@ paths:
         The coordinator verifies the sole card revision or an integrated revision with the full set
         of card UUID@version values against the ready request worktree (revision must equal the
         verified worktree HEAD and bound branch tip, strictly descend from base_revision, and every
-        card revision must lie in (base_revision, tip]). All cards must be done and owner decisions
+        card revision must lie in (base_revision, tip]) and atomically records the required owner
+        summary alongside the verified revision. All cards must be done and owner decisions
         answered. When review_required is true, closure also requires a current passed revmux
         review matching the request, base/head revisions, and card versions.
       security: [{RequestBearer: [], RequestParticipant: []}]
@@ -115,10 +116,15 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [revision, verification]
+              required: [revision, verification, summary]
               properties:
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
                 verification: {type: string}
+                summary:
+                  type: string
+                  minLength: 1
+                  maxLength: 8192
+                  description: Required non-empty valid UTF-8 owner summary authored by the coordinator on close, additionally limited to 8192 UTF-8 bytes, no NUL; preserved verbatim.
                 card_versions: {type: array, uniqueItems: true, items: {type: string}, description: Each entry is a card UUID followed by @ and its current decimal version. Required for multi-card acceptance.}
       responses:
         '200':
@@ -1411,6 +1417,11 @@ components:
       properties:
         revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
         verification: {type: string}
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 8192
+          description: Coordinator-authored owner summary stored atomically on close (non-empty valid UTF-8, at most 8192 UTF-8 bytes, no NUL). Optional on legacy results and receipts recorded before summaries were required.
         author: {type: string, enum: [coordinator]}
         created_at: {type: string, format: date-time}
         cards:

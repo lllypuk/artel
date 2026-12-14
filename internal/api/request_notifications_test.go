@@ -187,7 +187,7 @@ func TestRequestNotificationsHTTPEndToEndAndContract(t *testing.T) {
 	rev := commitWorktreeFile(t, started.Workspace.Path, "done.txt", "ok\n", "finish")
 	f.call(dev, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": rev}, 200)
 	f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "ok"}, 200)
-	f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/close", uuid.NewV4().String(), map[string]string{"revision": rev, "verification": "verified"}, 200)
+	f.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/close", uuid.NewV4().String(), map[string]string{"revision": rev, "verification": "verified", "summary": "completed notification test request"}, 200)
 
 	completedPage := workDecode[store.NotificationPage](t, f.call(f.owner, "GET", "/acp/v1/notifications?request_id="+req.ID+"&kind=request_completed", "", nil, 200))
 	if len(completedPage.Notifications) != 1 || completedPage.Notifications[0].Revision != rev {

@@ -206,7 +206,7 @@ func assertReviewAndACPBlockedEvents(t *testing.T, b *reviewStoreBoard, reqID, c
 		State: domain.RequestReviewPassed, ExitCode: &exit0, GatePassed: true,
 		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
 	})
-	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{Revision: rev3, Verification: "SENSITIVE_VERIFICATION", CardVersions: []string{cardID + "@10"}})
+	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{Revision: rev3, Verification: "SENSITIVE_VERIFICATION", Summary: "SENSITIVE_SUMMARY", CardVersions: []string{cardID + "@10"}})
 
 	// ACP block on a second request emits work_blocked with block_source="acp" and participant.
 	req2 := b.startWithReadyWorkspace()
@@ -407,7 +407,7 @@ func TestRequestEventsQueryPlansPaginationAndReset(t *testing.T) {
 		rev := strings.Repeat(shaChar, 40)
 		b.mutate(reqID, c.ID, c.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: rev})
 		b.mutate(reqID, domain.Coordinator, c.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "ok"})
-		b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{Revision: rev, Verification: "ok"})
+		b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{Revision: rev, Verification: "ok", Summary: "closed"})
 	}
 	addAndClose(r1, "1")
 	addAndClose(r2, "2")

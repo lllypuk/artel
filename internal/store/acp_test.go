@@ -143,7 +143,7 @@ func TestACPRecoveryRequiresEvidenceOrExplicitOwnerInstruction(t *testing.T) {
 	}
 	b.start(r, "coordinator")
 	b.act(r, "coordinator", id, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"})
-	b.act(r, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("d", 40), Verification: "checked"})
+	b.act(r, "coordinator", "", "close", RequestInput{Revision: strings.Repeat("d", 40), Verification: "checked", Summary: "closed after recovery"})
 	if err = b.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -368,6 +368,7 @@ func TestACPWakeOnCoordinatorReturnFromDoneAndIntermediate(t *testing.T) {
 	b.act(r, "coordinator", "", "close", RequestInput{
 		Revision:     strings.Repeat("3", 40),
 		Verification: "all cards verified",
+		Summary:      "all cards closed",
 		CardVersions: []string{c1 + "@8", c2 + "@4"},
 	})
 	b.end(coord)

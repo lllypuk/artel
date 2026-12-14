@@ -25,7 +25,7 @@ var requestRoutes = []requestRoute{
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},
-	{"POST", "/{request}/close", "close", "revision verification", "card_versions"},
+	{"POST", "/{request}/close", "close", "revision verification summary", "card_versions"},
 	{"POST", "/{request}/reviews", "request-review", "revision verification", "card_versions retry_of"},
 	{"GET", "/{request}/reviews", "reviews", "", ""},
 	{"GET", "/{request}/reviews/{review}", "review", "", ""},

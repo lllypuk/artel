@@ -601,7 +601,7 @@ func assertLateBindingReviewBlocksAndClosed(t *testing.T, b *reviewStoreBoard) {
 		State: domain.RequestReviewPassed, ExitCode: &exit0, GatePassed: true,
 		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
 	})
-	b.mutate(reqRev, domain.Coordinator, "", "close", RequestInput{Revision: rev, Verification: "verified", CardVersions: []string{card.ID + "@4"}})
+	b.mutate(reqRev, domain.Coordinator, "", "close", RequestInput{Revision: rev, Verification: "verified", Summary: "closed after review", CardVersions: []string{card.ID + "@4"}})
 
 	bindClosedLate := mustPutBinding(t, b.s, reqRev, uuid.NewV4().String(), &bindErrLate.Version)
 	pageClosed := mustListNotifs(t, b.s, NotificationQuery{BindingID: bindClosedLate.ID})

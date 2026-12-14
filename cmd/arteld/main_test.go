@@ -811,7 +811,7 @@ func TestStartupReconcilesUnservicedPendingReviews(t *testing.T) {
 	}
 	if _, err := db.MutateRequest(t.Context(), store.RequestTarget{
 		RequestID: unservicedReq, Actor: domain.Coordinator, Action: "close",
-	}, uuid.NewV4().String(), store.RequestInput{Revision: strings.Repeat("b", 40), Verification: "v1"}); err == nil {
+	}, uuid.NewV4().String(), store.RequestInput{Revision: strings.Repeat("b", 40), Verification: "v1", Summary: "s1"}); err == nil {
 		t.Fatal("expected close blocked after unserviced pending reconciliation")
 	}
 
