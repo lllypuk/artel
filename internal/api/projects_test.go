@@ -222,7 +222,7 @@ func TestProjectReadinessFirstStartNoACPConfig(t *testing.T) {
 	p := createTestProject(t, h, "CoordOnly", repo, domain.ReviewModeCoordinator)
 
 	rep, _ := fetchReadiness(t, h, p.ID)
-	if rep.Ready || rep.Configured.ACPConfigLoaded || rep.Configured.ACPProjectConfigured || rep.Configured.TurnTimeoutSeconds != nil {
+	if rep.Ready || rep.Configured.ACPConfigLoaded || rep.Configured.ACPProjectConfigured || rep.Configured.TurnTimeoutSeconds != nil || rep.Configured.RevmuxCodexSandbox != nil {
 		t.Fatalf("unexpected first-start readiness: %+v", rep)
 	}
 	if rep.Checks.Workspace.Status != app.CheckPass || rep.Checks.Workspace.HeadRevision == nil || *rep.Checks.Workspace.HeadRevision != head {
@@ -446,6 +446,9 @@ func TestProjectReadinessWorkspaceFailureModes(t *testing.T) {
 		if rep.Ready || !hasIssueCode(rep.Checks.Workspace.Issues, tc.code) {
 			t.Fatalf("project %s: expected %s, got ready=%v workspace=%+v", tc.project.Name, tc.code, rep.Ready, rep.Checks.Workspace)
 		}
+		if tc.code == "not_git_repository" && rep.Checks.Workspace.ObjectFormat != nil {
+			t.Fatalf("expected null object_format on Git failure, got %+v", rep.Checks.Workspace)
+		}
 	}
 	if rep, _ := fetchReadiness(t, h, pArchived.ID); rep.Ready || !hasIssueCode(rep.Checks.Project.Issues, "project_archived") {
 		t.Fatalf("expected project_archived, got %+v", rep.Checks.Project)
@@ -466,6 +469,66 @@ func TestProjectReadinessWorkspaceFailureModes(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(wtRoot) })
 	if rep, _ := fetchReadiness(t, h, pOverlap.ID); rep.Ready || !hasIssueCode(rep.Checks.Workspace.Issues, "worktrees_root_unsafe") {
 		t.Fatalf("expected worktrees_root_unsafe, got %+v", rep.Checks.Workspace)
+	}
+	_ = os.RemoveAll(wtRoot)
+
+	assertReadOnlyGitMetadataRejected(t, s, baseH, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, artelctlBin, validProfile)
+}
+
+func assertReadOnlyGitMetadataRejected(t *testing.T, s *store.Store, baseH http.Handler, paths local.Paths, instance, artelctlBin string, profile acp.Profile) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only directory checks do not deny root")
+	}
+	// Case 1: refs/heads is 0500 (HEAD remains readable, refs/heads/artel/request does not exist yet).
+	refsRORepo, refsHead := initTestGitRepo(t, true)
+	refsHeadsDir := filepath.Join(refsRORepo, ".git", "refs", "heads")
+	if err := os.Chmod(refsHeadsDir, 0o500); err != nil { // #nosec G302 -- Read-only traversable directory for test.
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(refsHeadsDir, 0o700) }) // #nosec G302 -- Restore owner directory mode for TempDir cleanup.
+
+	// Case 2: existing .git/worktrees is 0500 (HEAD and .git remain readable).
+	wtRORepo, wtHead := initTestGitRepo(t, true)
+	gitWorktreesDir := filepath.Join(wtRORepo, ".git", "worktrees")
+	if err := os.MkdirAll(gitWorktreesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(gitWorktreesDir, 0o500); err != nil { // #nosec G302 -- Read-only traversable directory for test.
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(gitWorktreesDir, 0o700) }) // #nosec G302 -- Restore owner directory mode for TempDir cleanup.
+
+	pRefsRO := createTestProject(t, baseH, "RefsReadOnly", refsRORepo, domain.ReviewModeCoordinator)
+	pWtRO := createTestProject(t, baseH, "WorktreesReadOnly", wtRORepo, domain.ReviewModeCoordinator)
+
+	cfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 600,
+		Projects: map[string]acp.Project{
+			pRefsRO.ID: {Coordinator: profile, Developer: profile},
+			pWtRO.ID:   {Coordinator: profile, Developer: profile},
+		},
+	}
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, paths, instance, true, cfg)))
+
+	for _, tc := range []struct {
+		name, id, head, hiddenPath string
+	}{
+		{"refs_heads_readonly", pRefsRO.ID, refsHead, refsHeadsDir},
+		{"git_worktrees_readonly", pWtRO.ID, wtHead, gitWorktreesDir},
+	} {
+		rep, body := fetchReadiness(t, h, tc.id)
+		ws := rep.Checks.Workspace
+		if rep.Ready || !ws.GitRepository || !ws.HeadCommitPresent || ws.HeadRevision == nil || *ws.HeadRevision != tc.head {
+			t.Fatalf("%s: expected readable HEAD with ready=false, got ready=%v ws=%+v", tc.name, rep.Ready, ws)
+		}
+		if ws.WorktreeConstraintsOK || ws.Status != app.CheckFail || !hasIssueCode(ws.Issues, "git_metadata_not_writable") {
+			t.Fatalf("%s: expected git_metadata_not_writable and worktree_constraints_ok=false, got %+v", tc.name, ws)
+		}
+		if strings.Contains(string(body), tc.hiddenPath) || strings.Contains(string(body), ".git") {
+			t.Fatalf("%s: readiness response leaked git metadata path: %s", tc.name, string(body))
+		}
 	}
 }
 

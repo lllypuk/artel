@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -90,7 +92,8 @@ func (m Manager) InspectProject(ctx context.Context, projectRoot string) Project
 	}
 
 	worktreeListOK := inspectWorktreeListAndNamespace(ctx, projectRoot, addIssue)
-	res.WorktreeConstraintsOK = worktreesRootOK && overlapOK && worktreeListOK
+	metadataWritableOK := inspectGitMetadataWritable(repo.commonDir, addIssue)
+	res.WorktreeConstraintsOK = worktreesRootOK && overlapOK && worktreeListOK && metadataWritableOK
 	return res
 }
 
@@ -100,8 +103,20 @@ func (m Manager) inspectWorktreesRoot(addIssue func(code, message string)) (stri
 		addIssue("worktrees_root_unsafe", "daemon worktrees root path is unsafe or non-canonical")
 		return "", false
 	}
-	if err := local.ValidatePrivateDir(worktreesRoot); err != nil && !errors.Is(err, os.ErrNotExist) {
+	err = local.ValidatePrivateDir(worktreesRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if unix.Access(filepath.Dir(worktreesRoot), unix.W_OK|unix.X_OK) != nil {
+				addIssue("worktrees_root_not_writable", "daemon worktrees root parent directory is not writable or traversable")
+				return worktreesRoot, false
+			}
+			return worktreesRoot, true
+		}
 		addIssue("worktrees_root_unsafe", "daemon worktrees root must be a private 0700 directory without symlinks")
+		return worktreesRoot, false
+	}
+	if unix.Access(worktreesRoot, unix.W_OK|unix.X_OK) != nil {
+		addIssue("worktrees_root_not_writable", "daemon worktrees root directory is not writable or traversable")
 		return worktreesRoot, false
 	}
 	return worktreesRoot, true
@@ -258,4 +273,48 @@ func inspectWorktreeListAndNamespace(ctx context.Context, projectRoot string, ad
 		}
 	}
 	return ok
+}
+
+func inspectGitMetadataWritable(commonDir string, addIssue func(code, message string)) bool {
+	prefix := strings.TrimSuffix(store.RequestWorkspaceBranchPrefix, "/")
+	targets := []string{
+		filepath.Join(commonDir, "worktrees"),
+		filepath.Join(commonDir, "refs", "heads", filepath.FromSlash(prefix)),
+	}
+	for _, target := range targets {
+		if !nearestExistingDirWritable(commonDir, target) {
+			addIssue("git_metadata_not_writable", "Git worktree or request branch metadata directory is not writable or traversable")
+			return false
+		}
+	}
+	return true
+}
+
+func nearestExistingDirWritable(root, target string) bool {
+	if !within(root, target) {
+		return false
+	}
+	for cur := target; ; {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return false
+			}
+			if local.CheckNoSymlinks(cur) != nil {
+				return false
+			}
+			return unix.Access(cur, unix.W_OK|unix.X_OK) == nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		if cur == root {
+			return false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || !within(root, parent) {
+			return false
+		}
+		cur = parent
+	}
 }
