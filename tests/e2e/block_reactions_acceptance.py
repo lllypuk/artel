@@ -788,9 +788,11 @@ for raw in sys.stdin:
                 assert impossible not in rec1_advice, f"5/5 recommendation must not suggest raising ceiling ({impossible!r}): {rec1}"
 
             # Verify stage separation in agent NDJSON events (received -> started -> recorded).
-            a1_events = agent1.events()
-            types = [e["type"] for e in a1_events if e.get("reaction_id") == rx1["id"]]
-            assert types == ["reaction_received", "analysis_started", "analysis_recorded"], types
+            wait_until(
+                lambda: [e["type"] for e in agent1.events() if e.get("reaction_id") == rx1["id"]] == ["reaction_received", "analysis_started", "analysis_recorded"],
+                timeout=5.0,
+                message=f"agent1 did not emit full stage sequence for {rx1['id']}: {[e['type'] for e in agent1.events() if e.get('reaction_id') == rx1['id']]}",
+            )
 
             # Verify owner CLI show in both JSON and human-readable text formats.
             show1_json, _ = self.owner_cli("block-reactions", "show", "--reaction", rx1["id"], "--format", "json")

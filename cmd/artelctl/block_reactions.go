@@ -688,6 +688,13 @@ func runBlockReactionsAgent(ctx context.Context, args []string, out, errOut io.W
 	if err != nil {
 		return blockReactionsFail(errOut, 1, err.Error())
 	}
+	// Subscribe to SIGPIPE on an isolated channel (never part of SIGINT/SIGTERM ctx)
+	// so writing NDJSON to a closed stdout pipe returns EPIPE instead of killing the
+	// process before executeStartedAttempt can release a pre-analysis attempt.
+	sigpipeCh := make(chan os.Signal, 1)
+	signal.Notify(sigpipeCh, syscall.SIGPIPE)
+	defer signal.Stop(sigpipeCh)
+
 	if err := agent.Run(ctx); err != nil {
 		if errors.Is(err, blockreactions.ErrResetRequired) {
 			return blockReactionsFail(errOut, 1, "event stream reset required (instance changed or cursor ahead of log)")
