@@ -313,13 +313,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	fatalMu.Lock()
 	err := fatalErr
 	fatalMu.Unlock()
+	return a.finalizeRun(ctx, err)
+}
 
-	if !IsUnauthorized(err) && !IsResetRequired(err) {
-		a.drainOnShutdown(ctx, err == nil)
+func (a *Agent) finalizeRun(ctx context.Context, fatalErr error) error {
+	if !IsUnauthorized(fatalErr) && !IsResetRequired(fatalErr) {
+		noPriorFatal := fatalErr == nil || errors.Is(fatalErr, context.Canceled)
+		if drainErr := a.drainOnShutdown(ctx, noPriorFatal); drainErr != nil && noPriorFatal {
+			fatalErr = drainErr
+		}
 	}
-
-	if err != nil && !errors.Is(err, context.Canceled) {
-		return err
+	if fatalErr != nil && !errors.Is(fatalErr, context.Canceled) {
+		return fatalErr
 	}
 	return nil
 }
@@ -370,7 +375,7 @@ func (a *Agent) savePendingRelease(started domain.BlockReactionStartResult) {
 	})
 }
 
-func (a *Agent) drainOnShutdown(ctx context.Context, emitAllowed bool) {
+func (a *Agent) drainOnShutdown(ctx context.Context, emitAllowed bool) error {
 	a.mu.Lock()
 	reports := make([]pendingReport, 0, len(a.pendingReports))
 	for _, item := range a.pendingReports {
@@ -383,16 +388,25 @@ func (a *Agent) drainOnShutdown(ctx context.Context, emitAllowed bool) {
 	a.mu.Unlock()
 
 	if len(reports) == 0 && len(starts) == 0 {
-		return
+		return nil
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.getShutdownTimeout())
-	defer cancel()
-
-	if !a.drainPendingReportsOnShutdown(shutdownCtx, reports, emitAllowed) {
-		return
+	recordedToEmit, continueDrain := a.drainPendingReportsOnShutdown(shutdownCtx, reports, emitAllowed)
+	if continueDrain {
+		a.drainPendingStartsOnShutdown(shutdownCtx, starts)
 	}
-	a.drainPendingStartsOnShutdown(shutdownCtx, starts)
+	cancel()
+
+	if !emitAllowed {
+		return nil
+	}
+	for _, recorded := range recordedToEmit {
+		if emitErr := a.onAttemptRecorded(recorded); emitErr != nil {
+			return emitErr
+		}
+	}
+	return nil
 }
 
 func (a *Agent) deletePendingStart(reactionID string) {
@@ -409,33 +423,28 @@ func (a *Agent) deletePendingReport(reactionID string) {
 	a.clearBackoff(reactionID)
 }
 
-func (a *Agent) drainPendingReportsOnShutdown(shutdownCtx context.Context, reports []pendingReport, emitAllowed bool) bool {
+func (a *Agent) drainPendingReportsOnShutdown(shutdownCtx context.Context, reports []pendingReport, collectForEmit bool) ([]domain.BlockReactionStartResult, bool) {
+	var recordedToEmit []domain.BlockReactionStartResult
 	for _, item := range reports {
 		if shutdownCtx.Err() != nil {
-			return false
+			return recordedToEmit, false
 		}
 		recorded, err := a.client.RecordAttempt(shutdownCtx, item.reaction.ID, item.attemptID, item.key, item.input)
 		if err != nil {
 			if IsUnauthorized(err) || IsResetRequired(err) {
-				return false
+				return recordedToEmit, false
 			}
 			if isDefinitiveAPIError(err) {
 				a.deletePendingReport(item.reaction.ID)
 			}
 			continue
 		}
-		a.mu.Lock()
-		delete(a.pendingReports, item.reaction.ID)
-		a.mu.Unlock()
-		if emitAllowed && !item.suppressEmit {
-			if emitErr := a.onAttemptRecorded(recorded); emitErr != nil {
-				emitAllowed = false
-			}
-		} else {
-			a.clearBackoff(item.reaction.ID)
+		a.deletePendingReport(item.reaction.ID)
+		if collectForEmit && !item.suppressEmit {
+			recordedToEmit = append(recordedToEmit, recorded)
 		}
 	}
-	return shutdownCtx.Err() == nil
+	return recordedToEmit, shutdownCtx.Err() == nil
 }
 
 func (a *Agent) drainPendingStartsOnShutdown(shutdownCtx context.Context, starts []pendingStart) {

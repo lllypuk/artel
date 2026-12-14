@@ -178,7 +178,7 @@ func TestAgentShutdownCancelAfterStartCommitBeforeResponseReleasesForNextInstanc
 	verifyNextHealthyAgentCompletes(t, env, b.ID, tok, rxID)
 }
 
-func runCancelDuringRecordAttemptCase(t *testing.T, name string, commitBeforeCancel bool) {
+func runCancelDuringRecordAttemptCase(t *testing.T, name string, commitBeforeCancel, failEmitOnRecorded bool) {
 	t.Helper()
 	env := newTestBlockEnv(t)
 	reqID, _ := env.createReviewBlockedRequest("Shutdown cancel during RecordAttempt " + name)
@@ -222,6 +222,8 @@ func runCancelDuringRecordAttemptCase(t *testing.T, name string, commitBeforeCan
 		},
 	}
 	var sawRecorded atomic.Bool
+	var emitFailed atomic.Bool
+	var emitAfterFailure atomic.Bool
 	agent, err := NewAgent(sc, analyzer, AgentOptions{
 		HandlerID:      "shutdown-record-handler",
 		RetryInterval:  40 * time.Millisecond,
@@ -229,8 +231,16 @@ func runCancelDuringRecordAttemptCase(t *testing.T, name string, commitBeforeCan
 		BackoffMax:     60 * time.Millisecond,
 		AnalyzeTimeout: 2 * time.Second,
 		OnEvent: func(ev AgentEvent) error {
+			if emitFailed.Load() {
+				emitAfterFailure.Store(true)
+				return io.ErrClosedPipe
+			}
 			if ev.Type == "analysis_recorded" && ev.State == domain.BlockReactionStateRecommended {
 				sawRecorded.Store(true)
+				if failEmitOnRecorded {
+					emitFailed.Store(true)
+					return io.ErrClosedPipe
+				}
 			}
 			return nil
 		},
@@ -239,18 +249,9 @@ func runCancelDuringRecordAttemptCase(t *testing.T, name string, commitBeforeCan
 		t.Fatal(err)
 	}
 
-	if runErr := agent.Run(runCtx); runErr != nil {
-		t.Fatalf("expected clean nil shutdown after RecordAttempt cancel, got %v", runErr)
-	}
-	if !cancelledOnce.Load() {
-		t.Fatal("expected transport hook to cancel during RecordAttempt")
-	}
-	if got := analyzer.calls.Load(); got != 1 {
-		t.Fatalf("expected exactly 1 Analyze call, got %d", got)
-	}
-	if !sawRecorded.Load() {
-		t.Fatal("expected agent to emit analysis_recorded(recommended) during shutdown drain")
-	}
+	runErr := agent.Run(runCtx)
+	assertCancelRecordAttemptOutcome(t, runErr, failEmitOnRecorded, &cancelledOnce, &sawRecorded, &emitAfterFailure, analyzer.calls.Load())
+
 	mu.Lock()
 	callsCopy := append([]capturedMutation(nil), recordCalls...)
 	mu.Unlock()
@@ -273,12 +274,41 @@ func runCancelDuringRecordAttemptCase(t *testing.T, name string, commitBeforeCan
 	verifyNextAgentRunsZeroAnalyses(t, env, b.ID, tok)
 }
 
+func assertCancelRecordAttemptOutcome(t *testing.T, runErr error, failEmitOnRecorded bool, cancelledOnce, sawRecorded, emitAfterFailure *atomic.Bool, analyzeCalls int32) {
+	t.Helper()
+	if failEmitOnRecorded {
+		if !errors.Is(runErr, io.ErrClosedPipe) {
+			t.Fatalf("expected io.ErrClosedPipe from shutdown analysis_recorded emit failure, got %v", runErr)
+		}
+		if emitAfterFailure.Load() {
+			t.Fatal("OnEvent must not be called again after returning io.ErrClosedPipe during shutdown")
+		}
+	} else if runErr != nil {
+		t.Fatalf("expected clean nil shutdown after RecordAttempt cancel, got %v", runErr)
+	}
+	if !cancelledOnce.Load() {
+		t.Fatal("expected transport hook to cancel during RecordAttempt")
+	}
+	if analyzeCalls != 1 {
+		t.Fatalf("expected exactly 1 Analyze call, got %d", analyzeCalls)
+	}
+	if !sawRecorded.Load() {
+		t.Fatal("expected agent to emit analysis_recorded(recommended) during shutdown drain")
+	}
+}
+
 func TestAgentShutdownCancelDuringRecordAttemptBeforeAndAfterCommit(t *testing.T) {
 	t.Run("before_commit", func(t *testing.T) {
-		runCancelDuringRecordAttemptCase(t, "before_commit", false)
+		runCancelDuringRecordAttemptCase(t, "before_commit", false, false)
 	})
 	t.Run("after_commit", func(t *testing.T) {
-		runCancelDuringRecordAttemptCase(t, "after_commit", true)
+		runCancelDuringRecordAttemptCase(t, "after_commit", true, false)
+	})
+	t.Run("before_commit_emit_closed_pipe", func(t *testing.T) {
+		runCancelDuringRecordAttemptCase(t, "before_commit_emit_closed_pipe", false, true)
+	})
+	t.Run("after_commit_emit_closed_pipe", func(t *testing.T) {
+		runCancelDuringRecordAttemptCase(t, "after_commit_emit_closed_pipe", true, true)
 	})
 }
 
