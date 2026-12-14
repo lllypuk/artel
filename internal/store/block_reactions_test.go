@@ -531,6 +531,225 @@ func assertRevocationFencingAndRebind(t *testing.T, b workBoard, reqID string, b
 	}
 }
 
+func assertACPBlockContext(t *testing.T, s *Store, b domain.BlockReactionBinding, ver, reactionID, wantCause string, wantActive bool, wantOutcome, wantFailure string) {
+	t.Helper()
+	got, err := s.GetScopedBlockReactionContext(t.Context(), b.ID, ver, reactionID)
+	if err != nil {
+		t.Fatalf("GetScopedBlockReactionContext: %v", err)
+	}
+	if got.CauseCode != wantCause || got.BlockActive != wantActive || got.ACP == nil {
+		t.Fatalf("context envelope mismatch: got=%+v wantCause=%s wantActive=%v", got, wantCause, wantActive)
+	}
+	if got.ACP.TurnOutcome != wantOutcome || got.ACP.FailureKind != wantFailure {
+		t.Fatalf("context ACP turn mismatch: got=%+v wantOutcome=%q wantFailure=%q", got.ACP, wantOutcome, wantFailure)
+	}
+}
+
+func TestBlockReactionsRevokeAndRebindPreventsDuplicateAnalysis(t *testing.T) {
+	b := board(t)
+	reqID := b.create()
+	ver1 := testTokenVerifier("rebind-tok-1")
+	ver2 := testTokenVerifier("rebind-tok-2")
+	verOther := testTokenVerifier("other-recipient-tok")
+	b1 := mustCreateBlockBinding(t, b.Store, reqID, "triage-same", ver1)
+
+	a, err := b.ClaimACP(t.Context(), b.project)
+	if err != nil || a == nil {
+		t.Fatal(err)
+	}
+	if err := b.FinishACPWithObservation(t.Context(), a, "spawn failed", ACPTurnFinish{FailureKind: "spawn"}); err != nil {
+		t.Fatal(err)
+	}
+
+	r1 := mustListScopedReactions(t, b.Store, b1.ID, ver1, BlockReactionQuery{ActiveOnly: true})[0]
+	r1Ack := mustAckBlockReaction(t, b.Store, b1, ver1, r1, "h1")
+	r1Start := mustStartBlockReaction(t, b.Store, b1, ver1, r1Ack, "h1")
+
+	if _, err := b.RevokeBlockReactionBinding(t.Context(), b1.ID, uuid.NewV4().String(), &b1.Version); err != nil {
+		t.Fatal(err)
+	}
+	b2 := mustCreateBlockBinding(t, b.Store, reqID, "triage-same", ver2)
+	if got := mustListScopedReactions(t, b.Store, b2.ID, ver2, BlockReactionQuery{}); len(got) != 0 {
+		t.Fatalf("re-binding same recipient while prior reaction is analyzing must not create duplicate: %+v", got)
+	}
+
+	bOther := mustCreateBlockBinding(t, b.Store, reqID, "triage-other", verOther)
+	if otherList := mustListScopedReactions(t, b.Store, bOther.ID, verOther, BlockReactionQuery{ActiveOnly: true}); len(otherList) != 1 || otherList[0].State != domain.BlockReactionStatePending {
+		t.Fatalf("independent recipient should receive its own reaction: %+v", otherList)
+	}
+
+	fenced := mustResolveBlockReaction(t, b.Store, r1.ID, r1Start.Reaction.Version+1, domain.BlockReactionResolveUnknown)
+	if fenced.State != domain.BlockReactionStateUnknown || fenced.SupersededReason != domain.BlockReactionSupersededBindingRevoked {
+		t.Fatalf("expected unknown with binding_revoked superseded_reason, got %+v", fenced)
+	}
+	handedOff := mustResolveBlockReaction(t, b.Store, r1.ID, fenced.Version, domain.BlockReactionResolveReceived)
+	if handedOff.State != domain.BlockReactionStateSuperseded || handedOff.Resolution != domain.BlockReactionResolveReceived || handedOff.ReplacementReactionID == "" {
+		t.Fatalf("expected superseded handoff with replacement_reaction_id, got %+v", handedOff)
+	}
+	b2List := mustListScopedReactions(t, b.Store, b2.ID, ver2, BlockReactionQuery{ActiveOnly: true})
+	if len(b2List) != 1 || b2List[0].ID != handedOff.ReplacementReactionID || b2List[0].State != domain.BlockReactionStatePending {
+		t.Fatalf("expected 1 handed-off pending reaction on b2, got %+v", b2List)
+	}
+	assertACPBlockContext(t, b.Store, b2, ver2, b2List[0].ID, domain.BlockCauseACPSetupFailed, true, "failed_start", "spawn")
+}
+
+func mustListScopedReactions(t *testing.T, s *Store, bindingID, verifier string, q BlockReactionQuery) []domain.BlockReaction {
+	t.Helper()
+	page, err := s.ListScopedBlockReactions(t.Context(), bindingID, verifier, q)
+	if err != nil {
+		t.Fatalf("ListScopedBlockReactions: %v", err)
+	}
+	return page.Reactions
+}
+
+func mustBlockACPTurn(t *testing.T, b workBoard, session, setupReason, failureKind string) {
+	t.Helper()
+	a, err := b.ClaimACP(t.Context(), b.project)
+	if err != nil || a == nil {
+		t.Fatalf("ClaimACP: %+v %v", a, err)
+	}
+	if err := b.StartACPPrompt(t.Context(), a, session, "p1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.FinishACPWithObservation(t.Context(), a, setupReason, ACPTurnFinish{FailureKind: failureKind}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBlockReactionsACPClaimIsolationAcrossTurns(t *testing.T) {
+	b := board(t)
+	reqID := b.create()
+	ver := testTokenVerifier("acp-claim-isolation-tok")
+	binding := mustCreateBlockBinding(t, b.Store, reqID, "acp-claim-agent", ver)
+
+	mustBlockACPTurn(t, b, "s1", "", "no_handoff")
+	r1 := mustListScopedReactions(t, b.Store, binding.ID, ver, BlockReactionQuery{})[0]
+
+	b.act(reqID, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "Resume"})
+	mustBlockACPTurn(t, b, "s2", "turn timed out", "timeout")
+
+	all := mustListScopedReactions(t, b.Store, binding.ID, ver, BlockReactionQuery{})
+	if len(all) != 2 {
+		t.Fatalf("expected 2 reactions across 2 ACP blocks, got %d", len(all))
+	}
+	r2 := all[1]
+
+	assertACPBlockContext(t, b.Store, binding, ver, r1.ID, domain.BlockCauseACPTurnStalled, false, "stalled", "no_handoff")
+	assertACPBlockContext(t, b.Store, binding, ver, r2.ID, domain.BlockCauseACPTurnTimeout, true, "timeout", "timeout")
+
+	if _, err := b.db.ExecContext(t.Context(), "UPDATE block_reactions SET acp_claim_id='' WHERE id=?", r1.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertACPBlockContext(t, b.Store, binding, ver, r1.ID, domain.BlockCauseACPBlockedUnknown, false, "", "")
+}
+
+func completeSampleRecommendation(t *testing.T, s *Store, binding domain.BlockReactionBinding, ver string, r domain.BlockReaction, cause, action string) domain.BlockReaction {
+	t.Helper()
+	ack := mustAckBlockReaction(t, s, binding, ver, r, "worker")
+	st := mustStartBlockReaction(t, s, binding, ver, ack, "worker")
+	fin := mustRecordBlockAttempt(t, s, binding, ver, r.ID, st.Attempt.ID, RecordBlockReactionAttemptInput{
+		Outcome: domain.BlockReactionAttemptRecommended,
+		Recommendation: &domain.BlockRecommendation{
+			Classification:    cause,
+			CauseSummary:      "Cause determined from typed block context.",
+			RecommendedAction: action,
+			ActionSummary:     "Owner reviews diagnostics and chooses next step.",
+		},
+	})
+	return fin.Reaction
+}
+
+func assertRecommendedSupersededAndPreserved(t *testing.T, s *Store, reqID, reactionID, wantReason string) {
+	t.Helper()
+	activePage, err := s.ListBlockReactions(t.Context(), BlockReactionQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range activePage.Reactions {
+		if r.ID == reactionID {
+			t.Fatalf("stale recommended reaction %s still returned by active_only=true: %+v", reactionID, r)
+		}
+	}
+	det, err := s.GetBlockReactionPage(t.Context(), reactionID, BlockReactionDetailQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if det.Reaction.State != domain.BlockReactionStateRecommended || det.Reaction.Recommendation == nil ||
+		det.Reaction.SupersededAt == nil || det.Reaction.SupersededReason != wantReason || len(det.Attempts) != 1 {
+		t.Fatalf("expected preserved recommended with superseded_reason=%s, got %+v", wantReason, det)
+	}
+}
+
+func TestBlockReactionsRecommendedMarkedStaleOnClearNewReviewAndClose(t *testing.T) {
+	// 1. ACP block clear marks recommended stale while preserving recommendation & attempts.
+	bACP := board(t)
+	reqACP := bACP.create()
+	verACP := testTokenVerifier("stale-acp-tok")
+	bindACP := mustCreateBlockBinding(t, bACP.Store, reqACP, "stale-agent", verACP)
+	a, err := bACP.ClaimACP(t.Context(), bACP.project)
+	if err != nil || a == nil {
+		t.Fatal(err)
+	}
+	if err := bACP.FinishACPWithObservation(t.Context(), a, "spawn failed", ACPTurnFinish{FailureKind: "spawn"}); err != nil {
+		t.Fatal(err)
+	}
+	rACP := mustListScopedReactions(t, bACP.Store, bindACP.ID, verACP, BlockReactionQuery{ActiveOnly: true})[0]
+	completeSampleRecommendation(t, bACP.Store, bindACP, verACP, rACP, domain.BlockCauseACPSetupFailed, domain.BlockActionInspectACPBlock)
+	bACP.act(reqACP, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "Cleared"})
+	assertRecommendedSupersededAndPreserved(t, bACP.Store, reqACP, rACP.ID, domain.BlockReactionSupersededBlockCleared)
+
+	// 2. New review round marks prior review recommended stale (review_superseded), and request close marks recommended stale (request_closed).
+	bRev := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqRev := bRev.startWithReadyWorkspace()
+	revSHA := strings.Repeat("c", 40)
+	bRev.addDoneCard(reqRev, revSHA)
+	verRev := testTokenVerifier("stale-rev-tok")
+	bindRev := mustCreateBlockBinding(t, bRev.s, reqRev, "stale-rev-agent", verRev)
+
+	// Round 1 degraded (below limit 3) -> recommended -> Round 2 requested -> Round 1 recommended gets review_superseded.
+	rv1 := mustRequestReview(t, bRev, reqRev, revSHA, "verified", "", nil)
+	c1 := mustClaimReview(t, bRev.s, bRev.projectID, 3)
+	mustFinishReview(t, bRev.s, c1, ReviewFinish{
+		State:   domain.RequestReviewDegraded,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"peer"}},
+	}, 3)
+	rRev1 := mustListScopedReactions(t, bRev.s, bindRev.ID, verRev, BlockReactionQuery{ActiveOnly: true})[0]
+	completeSampleRecommendation(t, bRev.s, bindRev, verRev, rRev1, domain.BlockCauseReviewDegraded, domain.BlockActionRetryDegradedReview)
+
+	mustRequestReview(t, bRev, reqRev, revSHA, "retry verified", rv1.ID, nil)
+	assertRecommendedSupersededAndPreserved(t, bRev.s, reqRev, rRev1.ID, domain.BlockReactionSupersededReviewSuperseded)
+
+	// Round 2 passes -> request closes -> any remaining active recommended (tested on a second non-revmux request closed after ACP block) gets request_closed.
+	c2 := mustClaimReview(t, bRev.s, bRev.projectID, 3)
+	mustFinishReview(t, bRev.s, c2, ReviewFinish{
+		State:      domain.RequestReviewPassed,
+		GatePassed: true,
+		Sources:    cleanSources(),
+	}, 3)
+
+	// Close a coordinator-mode request while a non-blocking degraded review recommendation is still active -> request_closed.
+	bClose := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	reqClose := bClose.startWithReadyWorkspace()
+	bClose.addDoneCard(reqClose, revSHA)
+	verClose := testTokenVerifier("stale-close-tok")
+	bindClose := mustCreateBlockBinding(t, bClose.s, reqClose, "stale-close-agent", verClose)
+	aClose, err := bClose.s.ClaimACP(t.Context(), bClose.projectID)
+	if err != nil || aClose == nil {
+		t.Fatal(err)
+	}
+	if err := bClose.s.FinishACPWithObservation(t.Context(), aClose, "spawn failed", ACPTurnFinish{FailureKind: "spawn"}); err != nil {
+		t.Fatal(err)
+	}
+	rClose := mustListScopedReactions(t, bClose.s, bindClose.ID, verClose, BlockReactionQuery{ActiveOnly: true})[0]
+	completeSampleRecommendation(t, bClose.s, bindClose, verClose, rClose, domain.BlockCauseACPSetupFailed, domain.BlockActionInspectACPBlock)
+	// Clear coordinator phase directly via DB only to simulate closing while reaction had not been cleared yet, verifying close hook itself marks recommended as request_closed.
+	if _, err := bClose.s.db.ExecContext(t.Context(), "UPDATE acp_assignments SET phase='idle' WHERE request_id=? AND participant='coordinator'", reqClose); err != nil {
+		t.Fatal(err)
+	}
+	bClose.mutate(reqClose, domain.Coordinator, "", "close", RequestInput{Revision: revSHA, Verification: "ok", Summary: "done"})
+	assertRecommendedSupersededAndPreserved(t, bClose.s, reqClose, rClose.ID, domain.BlockReactionSupersededRequestClosed)
+}
+
 func TestBlockReactionsUnknownOutcomeRestartRecoveryAndRevocation(t *testing.T) {
 	b := board(t)
 	reqID := b.create()

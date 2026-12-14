@@ -346,6 +346,7 @@ func recordACPBlockTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, reason,
 		BlockSource: domain.RequestBlockSourceACP,
 		Participant: a.Participant,
 		EventID:     eventID,
+		ACPClaimID:  a.Claim,
 	})
 }
 

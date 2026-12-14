@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS block_reactions (
  review_id TEXT NOT NULL DEFAULT '',
  review_state TEXT NOT NULL DEFAULT '',
  event_id TEXT NOT NULL DEFAULT '',
+ acp_claim_id TEXT NOT NULL DEFAULT '',
  state TEXT NOT NULL CHECK(state IN ('pending','received','analyzing','unknown','recommended','superseded','dismissed')),
  version INTEGER NOT NULL CHECK(version >= 1),
  attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
@@ -38,6 +39,7 @@ CREATE TABLE IF NOT EXISTS block_reactions (
  unknown_reason TEXT NOT NULL DEFAULT '',
  resolution TEXT NOT NULL DEFAULT '',
  superseded_reason TEXT NOT NULL DEFAULT '',
+ replacement_reaction_id TEXT NOT NULL DEFAULT '',
  recommendation_json TEXT CHECK(recommendation_json IS NULL OR json_valid(recommendation_json)),
  created_at TEXT NOT NULL,
  updated_at TEXT NOT NULL,
@@ -50,7 +52,7 @@ CREATE TABLE IF NOT EXISTS block_reactions (
  resolved_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS block_reactions_dedupe_live
- ON block_reactions(binding_id, source_id)
+ ON block_reactions(request_id, recipient_id, source_id)
  WHERE state IN ('pending','received','analyzing','unknown','recommended','dismissed');
 CREATE INDEX IF NOT EXISTS block_reactions_binding_seq ON block_reactions(binding_id, seq);
 CREATE INDEX IF NOT EXISTS block_reactions_request_seq ON block_reactions(request_id, seq);

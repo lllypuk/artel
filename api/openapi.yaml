@@ -717,7 +717,10 @@ paths:
         Independent of passive agterm notification bindings. Rejects closed requests, archived
         projects, duplicate active (request_id, recipient_id) bindings, reused verifiers, and the
         owner credential verifier. Atomically materializes currently active unresolved work_blocked
-        blocks (without materializing cleared blocks) and never exposes token_verifier in responses.
+        blocks (without materializing cleared blocks or duplicating any block source that already
+        has a live, analyzing, unknown, recommended, or dismissed reaction for the same
+        (request_id, recipient_id, source_id) across prior bindings) and never exposes
+        token_verifier in responses.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -786,7 +789,10 @@ paths:
       description: >-
         Owner-only chronological listing of durable block reactions and saved advisory
         recommendations across requests, with optional filters by request_id, project_id,
-        binding_id, recipient_id, state, and active_only.
+        binding_id, recipient_id, state, and active_only (active binding, superseded_at is null,
+        and state not superseded or dismissed; excludes recommended reactions once the underlying
+        block is cleared, superseded by a newer review round, or closed while preserving their
+        recommendation and history on unfiltered reads).
       security: [{owner: []}]
       parameters:
         - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
@@ -828,9 +834,14 @@ paths:
       operationId: resolveBlockReaction
       description: >-
         Owner-only explicit recovery for stuck analyzing (action="unknown" fences zombie attempt
-        completions) or unknown block reactions (action="received" only while the binding and
-        underlying block remain active and unsuperseded, or action="dismissed") without blind
-        automatic retries.
+        completions) or unknown block reactions without blind automatic retries. Action="dismissed"
+        terminates an unknown reaction. Action="received" requires that the underlying block is
+        still active and not superseded by block clearance, review supersession, or request close:
+        if the reaction's binding is still active it returns directly to received; if its binding
+        was revoked and a current active binding exists for the same (request_id, recipient_id)
+        without another live reaction for that source, it transitions the old reaction to
+        superseded (linked via replacement_reaction_id) and atomically creates one fresh pending
+        reaction on the active binding.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -3453,17 +3464,33 @@ components:
       additionalProperties: false
       required: [label, summary]
       properties:
-        label: {type: string, minLength: 1, maxLength: 120}
-        summary: {type: string, minLength: 1, maxLength: 512}
+        label:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 120 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 512 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
     BlockRecommendationInput:
       type: object
       additionalProperties: false
       required: [classification, cause_summary, recommended_action, action_summary]
       properties:
         classification: {$ref: '#/components/schemas/BlockCauseCode'}
-        cause_summary: {type: string, minLength: 1, maxLength: 2048}
+        cause_summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
         recommended_action: {$ref: '#/components/schemas/BlockRecommendedAction'}
-        action_summary: {type: string, minLength: 1, maxLength: 2048}
+        action_summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
         options:
           type: array
           maxItems: 5
@@ -3479,9 +3506,17 @@ components:
       properties:
         advisory_only: {type: boolean, enum: [true]}
         classification: {$ref: '#/components/schemas/BlockCauseCode'}
-        cause_summary: {type: string, minLength: 1, maxLength: 2048}
+        cause_summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
         recommended_action: {$ref: '#/components/schemas/BlockRecommendedAction'}
-        action_summary: {type: string, minLength: 1, maxLength: 2048}
+        action_summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
         options:
           type: array
           maxItems: 5
@@ -3512,11 +3547,12 @@ components:
         version: {$ref: '#/components/schemas/Version'}
         attempt_count: {type: integer, minimum: 0}
         active_attempt_id: {$ref: '#/components/schemas/UUID'}
-        received_by: {type: string, maxLength: 128}
+        received_by: {type: string, maxLength: 128, description: 'Optional valid UTF-8 handler identifier, limited to 128 UTF-8 bytes; no ASCII control characters.'}
         last_failure_reason: {type: string, enum: [handler_unavailable, analyzer_unavailable, temporary_error]}
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_outcome, handler_disconnected, daemon_restart, abandoned_attempt]}
         resolution: {type: string, enum: [received, dismissed]}
         superseded_reason: {type: string, enum: [block_cleared, review_superseded, request_closed, binding_revoked, source_inactive]}
+        replacement_reaction_id: {$ref: '#/components/schemas/UUID'}
         recommendation:
           type: object
           nullable: true
@@ -3525,9 +3561,17 @@ components:
           properties:
             advisory_only: {type: boolean, enum: [true]}
             classification: {$ref: '#/components/schemas/BlockCauseCode'}
-            cause_summary: {type: string, minLength: 1, maxLength: 2048}
+            cause_summary:
+              type: string
+              minLength: 1
+              maxLength: 2048
+              description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
             recommended_action: {$ref: '#/components/schemas/BlockRecommendedAction'}
-            action_summary: {type: string, minLength: 1, maxLength: 2048}
+            action_summary:
+              type: string
+              minLength: 1
+              maxLength: 2048
+              description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
             options:
               type: array
               maxItems: 5
@@ -3564,7 +3608,7 @@ components:
         reaction_id: {$ref: '#/components/schemas/UUID'}
         binding_id: {$ref: '#/components/schemas/UUID'}
         attempt_number: {type: integer, minimum: 1}
-        handler_id: {type: string, maxLength: 128}
+        handler_id: {type: string, maxLength: 128, description: 'Optional valid UTF-8 handler identifier, limited to 128 UTF-8 bytes; no ASCII control characters.'}
         state: {type: string, enum: [analyzing, retryable_failure, unknown, recommended, superseded]}
         failure_reason: {type: string, enum: [handler_unavailable, analyzer_unavailable, temporary_error]}
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_outcome, handler_disconnected, daemon_restart, abandoned_attempt]}
@@ -3594,23 +3638,40 @@ components:
       required: [expected_version]
       properties:
         expected_version: {$ref: '#/components/schemas/Version'}
-        handler_id: {type: string, maxLength: 128}
+        handler_id: {type: string, maxLength: 128, description: 'Optional valid UTF-8 handler identifier, limited to 128 UTF-8 bytes; no ASCII control characters.'}
     StartBlockReaction:
       type: object
       additionalProperties: false
       required: [expected_version]
       properties:
         expected_version: {$ref: '#/components/schemas/Version'}
-        handler_id: {type: string, maxLength: 128}
-    RecordBlockReactionAttempt:
+        handler_id: {type: string, maxLength: 128, description: 'Optional valid UTF-8 handler identifier, limited to 128 UTF-8 bytes; no ASCII control characters.'}
+    RecordBlockReactionAttemptRecommended:
+      type: object
+      additionalProperties: false
+      required: [outcome, recommendation]
+      properties:
+        outcome: {type: string, enum: [recommended]}
+        recommendation: {$ref: '#/components/schemas/BlockRecommendationInput'}
+    RecordBlockReactionAttemptRetryableFailure:
+      type: object
+      additionalProperties: false
+      required: [outcome, failure_reason]
+      properties:
+        outcome: {type: string, enum: [retryable_failure]}
+        failure_reason: {type: string, enum: [handler_unavailable, analyzer_unavailable, temporary_error]}
+    RecordBlockReactionAttemptUnknown:
       type: object
       additionalProperties: false
       required: [outcome]
       properties:
-        outcome: {type: string, enum: [recommended, retryable_failure, unknown]}
-        recommendation: {$ref: '#/components/schemas/BlockRecommendationInput'}
-        failure_reason: {type: string, enum: [handler_unavailable, analyzer_unavailable, temporary_error]}
+        outcome: {type: string, enum: [unknown]}
         unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_outcome, handler_disconnected]}
+    RecordBlockReactionAttempt:
+      oneOf:
+        - {$ref: '#/components/schemas/RecordBlockReactionAttemptRecommended'}
+        - {$ref: '#/components/schemas/RecordBlockReactionAttemptRetryableFailure'}
+        - {$ref: '#/components/schemas/RecordBlockReactionAttemptUnknown'}
     ResolveBlockReaction:
       type: object
       additionalProperties: false

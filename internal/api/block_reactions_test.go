@@ -2,8 +2,11 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,6 +15,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers/legacy"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
@@ -233,8 +238,14 @@ func assertLiveStreamClosesOnRevokeAndResolveContract(t *testing.T, f *workAPI, 
 	for {
 		_, readErr := reader.ReadString('\n')
 		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				t.Fatalf("expected server EOF after binding revoke before client timeout, got %v (ctxErr=%v)", readErr, liveCtx.Err())
+			}
 			break
 		}
+	}
+	if liveCtx.Err() != nil {
+		t.Fatalf("client timeout expired before server closed revoked SSE stream: %v", liveCtx.Err())
 	}
 	ownerAfterRevoke := workDecode[domain.BlockReactionDetail](t, f.call(f.owner, "GET", "/acp/v1/block-reactions/"+reactionID, "", nil, 200))
 	if ownerAfterRevoke.Reaction.State != domain.BlockReactionStateRecommended || ownerAfterRevoke.Reaction.Recommendation == nil {
@@ -257,6 +268,26 @@ func assertLiveStreamClosesOnRevokeAndResolveContract(t *testing.T, f *workAPI, 
 	}, 200))
 	if r2Requeued.State != domain.BlockReactionStateReceived {
 		t.Fatalf("expected resolved received, got %+v", r2Requeued)
+	}
+	// Verify revoked->rebound explicit handoff returns replacement_reaction_id matching OpenAPI contract.
+	r2Start2 := workDecode[domain.BlockReactionStartResult](t, f.call(cred2, "POST", "/acp/v1/block-reaction-bindings/"+b2.ID+"/reactions/"+r2.ID+"/start", uuid.NewV4().String(), map[string]any{"expected_version": r2Requeued.Version}, 200))
+	callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/block-reaction-bindings/"+b2.ID+"?expected_version=1", "", uuid.NewV4().String(), 200)
+	tok2New := strings.Repeat("5", 64)
+	cred2New := app.RequestCredential{Token: tok2New}
+	b2New := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+req2ID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+		"recipient_id": "triage-req2", "token_verifier": local.TokenVerifier(tok2New),
+	}, 200))
+	if emptyNew := workDecode[store.BlockReactionPage](t, f.call(cred2New, "GET", "/acp/v1/block-reaction-bindings/"+b2New.ID+"/reactions", "", nil, 200)); len(emptyNew.Reactions) != 0 {
+		t.Fatalf("expected zero duplicate reactions on re-bound b2New before resolve, got %+v", emptyNew)
+	}
+	r2Fenced := workDecode[domain.BlockReaction](t, f.call(f.owner, "POST", "/acp/v1/block-reactions/"+r2.ID+"/resolve", uuid.NewV4().String(), map[string]any{
+		"action": "unknown", "expected_version": r2Start2.Reaction.Version + 1,
+	}, 200))
+	r2Handoff := workDecode[domain.BlockReaction](t, f.call(f.owner, "POST", "/acp/v1/block-reactions/"+r2.ID+"/resolve", uuid.NewV4().String(), map[string]any{
+		"action": "received", "expected_version": r2Fenced.Version,
+	}, 200))
+	if r2Handoff.State != domain.BlockReactionStateSuperseded || r2Handoff.ReplacementReactionID == "" {
+		t.Fatalf("expected superseded handoff with replacement_reaction_id, got %+v", r2Handoff)
 	}
 }
 
@@ -368,4 +399,124 @@ func TestBlockReactionsHTTPStreamEventsRecoveryAndOpenAPIContract(t *testing.T) 
 
 	reactionID := assertHTTPReactionContextAndRecommendation(t, &f, binding, handlerCred, req1ID, rv1.ID)
 	assertLiveStreamClosesOnRevokeAndResolveContract(t, &f, binding, handlerToken, reactionID, evPage.NextAfter, req2ID)
+}
+
+func validateOpenAPIRequestError(t *testing.T, method, path, body string) error {
+	t.Helper()
+	r := httptest.NewRequestWithContext(t.Context(), method, "http://127.0.0.1:7331"+path, bytes.NewBufferString(body))
+	r.Host = "127.0.0.1:7331"
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Idempotency-Key", uuid.NewV4().String())
+	router, err := legacy.NewRouter(contract(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	route, params, err := router.FindRoute(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := &openapi3filter.RequestValidationInput{
+		Request:    r,
+		PathParams: params,
+		Route:      route,
+		Options:    &openapi3filter.Options{AuthenticationFunc: openapi3filter.NoopAuthenticationFunc},
+	}
+	return openapi3filter.ValidateRequest(t.Context(), input)
+}
+
+func TestBlockReactionsOpenAPIOneOfAndUTF8ByteLimits(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: strings.Repeat("7", 64)}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	f.project, _, _ = gitEventProject(t, f.store)
+	f.call(f.owner, "PATCH", "/v1/projects/"+f.project, uuid.NewV4().String(), map[string]any{
+		"review_mode": "revmux", "expected_version": 1,
+	}, 200)
+
+	reqID, _, _, _, _, _ := seedBlockedReviewRequest(t, &f, "OneOf and UTF-8 bytes")
+	tok := strings.Repeat("8", 64)
+	cred := app.RequestCredential{Token: tok}
+	binding := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+		"recipient_id": "schema-agent", "token_verifier": local.TokenVerifier(tok),
+	}, 200))
+	r := workDecode[store.BlockReactionPage](t, f.call(cred, "GET", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions", "", nil, 200)).Reactions[0]
+	acked := workDecode[domain.BlockReaction](t, f.call(cred, "POST", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions/"+r.ID+"/ack", uuid.NewV4().String(), map[string]any{
+		"expected_version": r.Version,
+	}, 200))
+	s1 := workDecode[domain.BlockReactionStartResult](t, f.call(cred, "POST", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions/"+r.ID+"/start", uuid.NewV4().String(), map[string]any{
+		"expected_version": acked.Version,
+	}, 200))
+	attemptPath := "/acp/v1/block-reaction-bindings/" + binding.ID + "/reactions/" + r.ID + "/attempts/" + s1.Attempt.ID
+
+	// 1. Cross-branch invalid payloads MUST be rejected by BOTH OpenAPI oneOf validation AND HTTP API (400).
+	validRec := map[string]any{
+		"classification":     domain.BlockCauseReviewRoundLimitFailed,
+		"cause_summary":      "ok",
+		"recommended_action": domain.BlockActionInspectReviewFindings,
+		"action_summary":     "ok",
+	}
+	invalidBranches := []map[string]any{
+		{"outcome": "recommended"},
+		{"outcome": "recommended", "recommendation": validRec, "failure_reason": "temporary_error"},
+		{"outcome": "recommended", "recommendation": validRec, "unknown_reason": "timeout"},
+		{"outcome": "retryable_failure"},
+		{"outcome": "retryable_failure", "failure_reason": "temporary_error", "recommendation": validRec},
+		{"outcome": "retryable_failure", "failure_reason": "temporary_error", "unknown_reason": "timeout"},
+		{"outcome": "unknown", "recommendation": validRec},
+		{"outcome": "unknown", "failure_reason": "temporary_error"},
+	}
+	for _, payload := range invalidBranches {
+		raw, _ := json.Marshal(payload)
+		if err := validateOpenAPIRequestError(t, "POST", attemptPath, string(raw)); err == nil {
+			t.Fatalf("OpenAPI oneOf unexpectedly accepted invalid payload %s", raw)
+		}
+		f.call(cred, "POST", attemptPath, uuid.NewV4().String(), payload, 400)
+	}
+
+	// 2. Valid retryable_failure and unknown branches pass both HTTP API and OpenAPI oneOf validation.
+	ret := workDecode[domain.BlockReactionStartResult](t, f.call(cred, "POST", attemptPath, uuid.NewV4().String(), map[string]any{
+		"outcome": "retryable_failure", "failure_reason": "temporary_error",
+	}, 200))
+	s2 := workDecode[domain.BlockReactionStartResult](t, f.call(cred, "POST", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions/"+r.ID+"/start", uuid.NewV4().String(), map[string]any{
+		"expected_version": ret.Reaction.Version,
+	}, 200))
+	unk := workDecode[domain.BlockReactionStartResult](t, f.call(cred, "POST", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions/"+r.ID+"/attempts/"+s2.Attempt.ID, uuid.NewV4().String(), map[string]any{
+		"outcome": "unknown", "unknown_reason": "timeout",
+	}, 200))
+	requeued := workDecode[domain.BlockReaction](t, f.call(f.owner, "POST", "/acp/v1/block-reactions/"+r.ID+"/resolve", uuid.NewV4().String(), map[string]any{
+		"action": "received", "expected_version": unk.Reaction.Version,
+	}, 200))
+	s3 := workDecode[domain.BlockReactionStartResult](t, f.call(cred, "POST", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions/"+r.ID+"/start", uuid.NewV4().String(), map[string]any{
+		"expected_version": requeued.Version,
+	}, 200))
+	attemptPath3 := "/acp/v1/block-reaction-bindings/" + binding.ID + "/reactions/" + r.ID + "/attempts/" + s3.Attempt.ID
+
+	// 3. Multi-byte UTF-8 (2-byte Cyrillic 'я') byte limits: over byte limit -> 400; exact byte limit -> 200 + OpenAPI valid.
+	overSummary := strings.Repeat("я", 1025)  // 1025 runes <= 2048, but 2050 UTF-8 bytes > 2048!
+	exactSummary := strings.Repeat("я", 1024) // 2048 UTF-8 bytes.
+	overOptLabel := strings.Repeat("я", 61)   // 122 UTF-8 bytes > 120.
+	exactOptLabel := strings.Repeat("я", 60)  // 120 UTF-8 bytes.
+	overOptSum := strings.Repeat("я", 257)    // 514 UTF-8 bytes > 512.
+	exactOptSum := strings.Repeat("я", 256)   // 512 UTF-8 bytes.
+
+	for _, badRec := range []map[string]any{
+		{"classification": domain.BlockCauseReviewRoundLimitFailed, "cause_summary": overSummary, "recommended_action": domain.BlockActionInspectReviewFindings, "action_summary": "ok"},
+		{"classification": domain.BlockCauseReviewRoundLimitFailed, "cause_summary": "ok", "recommended_action": domain.BlockActionInspectReviewFindings, "action_summary": overSummary},
+		{"classification": domain.BlockCauseReviewRoundLimitFailed, "cause_summary": "ok", "recommended_action": domain.BlockActionInspectReviewFindings, "action_summary": "ok", "options": []map[string]string{{"label": overOptLabel, "summary": "ok"}}},
+		{"classification": domain.BlockCauseReviewRoundLimitFailed, "cause_summary": "ok", "recommended_action": domain.BlockActionInspectReviewFindings, "action_summary": "ok", "options": []map[string]string{{"label": "ok", "summary": overOptSum}}},
+	} {
+		f.call(cred, "POST", attemptPath3, uuid.NewV4().String(), map[string]any{
+			"outcome": "recommended", "recommendation": badRec,
+		}, 400)
+	}
+	f.call(cred, "POST", attemptPath3, uuid.NewV4().String(), map[string]any{
+		"outcome": "recommended",
+		"recommendation": map[string]any{
+			"classification":     domain.BlockCauseReviewRoundLimitFailed,
+			"cause_summary":      exactSummary,
+			"recommended_action": domain.BlockActionInspectReviewFindings,
+			"action_summary":     exactSummary,
+			"options":            []map[string]string{{"label": exactOptLabel, "summary": exactOptSum}},
+		},
+	}, 200)
 }

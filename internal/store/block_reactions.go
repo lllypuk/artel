@@ -98,11 +98,17 @@ type blockReactionCandidate struct {
 	ReviewID    string
 	ReviewState string
 	EventID     string
+	ACPClaimID  string
+}
+
+type blockReactionRecord struct {
+	reaction   domain.BlockReaction
+	acpClaimID string
 }
 
 var blockReactionSchemaQueries = []string{
 	"SELECT seq,id,request_id,project_id,recipient_id,verifier,status,version,created_at,updated_at,revoked_at FROM block_reaction_bindings LIMIT 0",
-	"SELECT seq,id,request_id,project_id,binding_id,recipient_id,source_id,block_source,participant,review_id,review_state,event_id,state,version,attempt_count,active_attempt_id,received_by,last_failure_reason,unknown_reason,resolution,superseded_reason,recommendation_json,created_at,updated_at,received_at,analysis_started_at,last_attempt_at,recommended_at,superseded_at,dismissed_at,resolved_at FROM block_reactions LIMIT 0",
+	"SELECT seq,id,request_id,project_id,binding_id,recipient_id,source_id,block_source,participant,review_id,review_state,event_id,acp_claim_id,state,version,attempt_count,active_attempt_id,received_by,last_failure_reason,unknown_reason,resolution,superseded_reason,replacement_reaction_id,recommendation_json,created_at,updated_at,received_at,analysis_started_at,last_attempt_at,recommended_at,superseded_at,dismissed_at,resolved_at FROM block_reactions LIMIT 0",
 	"SELECT id,reaction_id,binding_id,attempt_number,handler_id,state,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at FROM block_reaction_attempts LIMIT 0",
 }
 
@@ -187,30 +193,31 @@ func (s *Store) AuthenticateBlockReactionBinding(ctx context.Context, bindingID,
 }
 
 const blockReactionCols = `r.seq,r.id,r.request_id,r.project_id,r.binding_id,r.recipient_id,r.source_id,
- r.block_source,r.participant,r.review_id,r.review_state,r.event_id,
+ r.block_source,r.participant,r.review_id,r.review_state,r.event_id,r.acp_claim_id,
  r.state,r.version,r.attempt_count,r.active_attempt_id,r.received_by,
- r.last_failure_reason,r.unknown_reason,r.resolution,r.superseded_reason,r.recommendation_json,
+ r.last_failure_reason,r.unknown_reason,r.resolution,r.superseded_reason,r.replacement_reaction_id,r.recommendation_json,
  r.created_at,r.updated_at,r.received_at,r.analysis_started_at,r.last_attempt_at,
  r.recommended_at,r.superseded_at,r.dismissed_at,r.resolved_at`
 
-func scanBlockReaction(row rowScanner) (domain.BlockReaction, error) {
-	var r domain.BlockReaction
+func scanBlockReactionRecord(row rowScanner) (blockReactionRecord, error) {
+	var recOut blockReactionRecord
+	r := &recOut.reaction
 	var recJSON, receivedAt, analysisStartedAt, lastAttemptAt, recommendedAt, supersededAt, dismissedAt, resolvedAt sql.NullString
 	err := row.Scan(
 		&r.Seq, &r.ID, &r.RequestID, &r.ProjectID, &r.BindingID, &r.RecipientID, &r.SourceID,
-		&r.BlockSource, &r.Participant, &r.ReviewID, &r.ReviewState, &r.EventID,
+		&r.BlockSource, &r.Participant, &r.ReviewID, &r.ReviewState, &r.EventID, &recOut.acpClaimID,
 		&r.State, &r.Version, &r.AttemptCount, &r.ActiveAttemptID, &r.ReceivedBy,
-		&r.LastFailureReason, &r.UnknownReason, &r.Resolution, &r.SupersededReason, &recJSON,
+		&r.LastFailureReason, &r.UnknownReason, &r.Resolution, &r.SupersededReason, &r.ReplacementReactionID, &recJSON,
 		&r.CreatedAt, &r.UpdatedAt, &receivedAt, &analysisStartedAt, &lastAttemptAt,
 		&recommendedAt, &supersededAt, &dismissedAt, &resolvedAt,
 	)
 	if err != nil {
-		return r, err
+		return recOut, err
 	}
 	if recJSON.Valid && recJSON.String != "" {
 		var rec domain.BlockRecommendation
 		if err := json.Unmarshal([]byte(recJSON.String), &rec); err != nil {
-			return r, err
+			return recOut, err
 		}
 		if rec.Options == nil {
 			rec.Options = []domain.BlockRecommendationOption{}
@@ -227,16 +234,26 @@ func scanBlockReaction(row rowScanner) (domain.BlockReaction, error) {
 	r.SupersededAt = nullStringPtr(supersededAt)
 	r.DismissedAt = nullStringPtr(dismissedAt)
 	r.ResolvedAt = nullStringPtr(resolvedAt)
-	return r, nil
+	return recOut, nil
+}
+
+func scanBlockReaction(row rowScanner) (domain.BlockReaction, error) {
+	rec, err := scanBlockReactionRecord(row)
+	return rec.reaction, err
+}
+
+func loadBlockReactionRecordByIDTx(ctx context.Context, tx *sql.Tx, reactionID string) (blockReactionRecord, error) {
+	rec, err := scanBlockReactionRecord(tx.QueryRowContext(ctx,
+		"SELECT "+blockReactionCols+" FROM block_reactions r WHERE r.id=?", reactionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return rec, &domain.Error{Code: "not_found", Message: "block reaction not found"}
+	}
+	return rec, err
 }
 
 func loadBlockReactionByIDTx(ctx context.Context, tx *sql.Tx, reactionID string) (domain.BlockReaction, error) {
-	r, err := scanBlockReaction(tx.QueryRowContext(ctx,
-		"SELECT "+blockReactionCols+" FROM block_reactions r WHERE r.id=?", reactionID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return r, &domain.Error{Code: "not_found", Message: "block reaction not found"}
-	}
-	return r, err
+	rec, err := loadBlockReactionRecordByIDTx(ctx, tx, reactionID)
+	return rec.reaction, err
 }
 
 func scanBlockReactionAttempt(row rowScanner) (domain.BlockReactionAttempt, error) {
@@ -307,30 +324,71 @@ func loadBlockReactionAttemptsPageTx(ctx context.Context, tx *sql.Tx, reactionID
 	return out, nextAfter, hasMore, nil
 }
 
-func insertBlockReactionIfAbsentTx(ctx context.Context, tx *sql.Tx, b domain.BlockReactionBinding, cand blockReactionCandidate, now string) error {
+func insertBlockReactionIfAbsentReturningIDTx(ctx context.Context, tx *sql.Tx, b domain.BlockReactionBinding, cand blockReactionCandidate, now string) (string, bool, error) {
 	var exists bool
 	if err := tx.QueryRowContext(ctx,
 		`SELECT EXISTS(
  SELECT 1 FROM block_reactions
- WHERE binding_id=? AND source_id=?
+ WHERE request_id=? AND recipient_id=? AND source_id=?
    AND state IN ('pending','received','analyzing','unknown','recommended','dismissed')
-)`, b.ID, cand.SourceID).Scan(&exists); err != nil {
-		return err
+)`, b.RequestID, b.RecipientID, cand.SourceID).Scan(&exists); err != nil {
+		return "", false, err
 	}
 	if exists {
-		return nil
+		return "", false, nil
 	}
 	id := uuid.NewV4().String()
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO block_reactions(
  id,request_id,project_id,binding_id,recipient_id,source_id,
- block_source,participant,review_id,review_state,event_id,
+ block_source,participant,review_id,review_state,event_id,acp_claim_id,
  state,version,attempt_count,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',1,0,?,?)`,
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',1,0,?,?)`,
 		id, b.RequestID, b.ProjectID, b.ID, b.RecipientID, cand.SourceID,
-		cand.BlockSource, cand.Participant, cand.ReviewID, cand.ReviewState, cand.EventID,
+		cand.BlockSource, cand.Participant, cand.ReviewID, cand.ReviewState, cand.EventID, cand.ACPClaimID,
 		now, now)
+	if err != nil {
+		return "", false, err
+	}
+	return id, true, nil
+}
+
+func insertBlockReactionIfAbsentTx(ctx context.Context, tx *sql.Tx, b domain.BlockReactionBinding, cand blockReactionCandidate, now string) error {
+	_, _, err := insertBlockReactionIfAbsentReturningIDTx(ctx, tx, b, cand, now)
 	return err
+}
+
+func resolveActiveACPClaimIDTx(ctx context.Context, tx *sql.Tx, requestID, participant string) (string, error) {
+	hasTurns, err := hasTable(ctx, tx, "acp_turns")
+	if err != nil || !hasTurns {
+		return "", err
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT claim_id FROM acp_turns
+ WHERE request_id=? AND participant=? AND blocked=1 AND unblocked_at IS NULL
+ ORDER BY rowid DESC LIMIT 2`,
+		requestID, participant)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = rows.Close() }()
+	var claimID string
+	count := 0
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			return "", err
+		}
+		claimID = c
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if count != 1 {
+		return "", nil
+	}
+	return claimID, nil
 }
 
 func loadActiveBlockReactionBindingsTx(ctx context.Context, tx *sql.Tx, requestID string) ([]domain.BlockReactionBinding, error) {
@@ -398,11 +456,16 @@ func materializeLateBlockReactionsTx(ctx context.Context, tx *sql.Tx, requestID 
 		if err != nil {
 			return err
 		}
+		acpClaimID, err := resolveActiveACPClaimIDTx(ctx, tx, requestID, participant)
+		if err != nil {
+			return err
+		}
 		if err := insertBlockReactionIfAbsentTx(ctx, tx, b, blockReactionCandidate{
 			SourceID:    sourceID,
 			BlockSource: domain.RequestBlockSourceACP,
 			Participant: participant,
 			EventID:     evID,
+			ACPClaimID:  acpClaimID,
 		}, now); err != nil {
 			return err
 		}
@@ -422,9 +485,10 @@ func supersedeParticipantBlockReactionsTx(ctx context.Context, tx *sql.Tx, reque
 		return err
 	}
 	_, err = tx.ExecContext(ctx,
-		`UPDATE block_reactions SET superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
- WHERE request_id=? AND participant=? AND state IN ('analyzing','unknown') AND superseded_at IS NULL`,
-		now, reason, now, requestID, participant)
+		`UPDATE block_reactions SET superseded_at=COALESCE(superseded_at,?), superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND participant=? AND state IN ('analyzing','unknown','recommended')
+   AND (superseded_at IS NULL OR superseded_reason=?)`,
+		now, reason, now, requestID, participant, domain.BlockReactionSupersededBindingRevoked)
 	return err
 }
 
@@ -440,9 +504,10 @@ func supersedeReviewBlockReactionsTx(ctx context.Context, tx *sql.Tx, requestID,
 		return err
 	}
 	_, err = tx.ExecContext(ctx,
-		`UPDATE block_reactions SET superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
- WHERE request_id=? AND block_source=? AND state IN ('analyzing','unknown') AND superseded_at IS NULL`,
-		now, reason, now, requestID, domain.RequestBlockSourceReview)
+		`UPDATE block_reactions SET superseded_at=COALESCE(superseded_at,?), superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND block_source=? AND state IN ('analyzing','unknown','recommended')
+   AND (superseded_at IS NULL OR superseded_reason=?)`,
+		now, reason, now, requestID, domain.RequestBlockSourceReview, domain.BlockReactionSupersededBindingRevoked)
 	return err
 }
 
@@ -458,9 +523,10 @@ func supersedeRequestBlockReactionsTx(ctx context.Context, tx *sql.Tx, requestID
 		return err
 	}
 	_, err = tx.ExecContext(ctx,
-		`UPDATE block_reactions SET superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
- WHERE request_id=? AND state IN ('analyzing','unknown') AND superseded_at IS NULL`,
-		now, reason, now, requestID)
+		`UPDATE block_reactions SET superseded_at=COALESCE(superseded_at,?), superseded_reason=?, version=version+1, updated_at=?
+ WHERE request_id=? AND state IN ('analyzing','unknown','recommended')
+   AND (superseded_at IS NULL OR superseded_reason=?)`,
+		now, reason, now, requestID, domain.BlockReactionSupersededBindingRevoked)
 	return err
 }
 
@@ -922,6 +988,44 @@ func (s *Store) GetScopedBlockReactionPage(ctx context.Context, bindingID, verif
 	}, nil
 }
 
+func hasBlockingPriorRecipientReactionTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (bool, error) {
+	var blocking bool
+	err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(
+ SELECT 1 FROM block_reactions
+ WHERE request_id=? AND recipient_id=? AND source_id=? AND id!=?
+   AND state IN ('analyzing','unknown')
+)`, r.RequestID, r.RecipientID, r.SourceID, r.ID).Scan(&blocking)
+	return blocking, err
+}
+
+func checkAckBlockReactionPreconditionsTx(ctx context.Context, tx *sql.Tx, b domain.BlockReactionBinding, r domain.BlockReaction, expectedVersion int64) error {
+	if r.BindingID != b.ID || r.RequestID != b.RequestID {
+		return &domain.Error{Code: "not_found", Message: "block reaction not found"}
+	}
+	if err := domain.CheckVersion(expectedVersion, r.Version); err != nil {
+		return err
+	}
+	if r.State != domain.BlockReactionStatePending || r.SupersededAt != nil {
+		return domain.Conflict("block reaction is not pending")
+	}
+	blocking, err := hasBlockingPriorRecipientReactionTx(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	if blocking {
+		return domain.Conflict("unresolved prior reaction exists for this recipient and block source")
+	}
+	active, err := workBlockReactionSourceActiveTx(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return domain.Conflict("block source is no longer active")
+	}
+	return nil
+}
+
 // AckBlockReaction records receipt of a pending work_blocked signal by the bound
 // external handler without starting analysis.
 func (s *Store) AckBlockReaction(ctx context.Context, bindingID, verifier, reactionID, key string, in AckBlockReactionInput) (Result, error) {
@@ -958,21 +1062,8 @@ func (s *Store) AckBlockReaction(ctx context.Context, bindingID, verifier, react
 	if err != nil {
 		return Result{}, err
 	}
-	if r.BindingID != b.ID || r.RequestID != b.RequestID {
-		return Result{}, &domain.Error{Code: "not_found", Message: "block reaction not found"}
-	}
-	if err := domain.CheckVersion(in.ExpectedVersion, r.Version); err != nil {
+	if err := checkAckBlockReactionPreconditionsTx(ctx, tx, b, r, in.ExpectedVersion); err != nil {
 		return Result{}, err
-	}
-	if r.State != domain.BlockReactionStatePending || r.SupersededAt != nil {
-		return Result{}, domain.Conflict("block reaction is not pending")
-	}
-	active, err := workBlockReactionSourceActiveTx(ctx, tx, r)
-	if err != nil {
-		return Result{}, err
-	}
-	if !active {
-		return Result{}, domain.Conflict("block source is no longer active")
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	r.State = domain.BlockReactionStateReceived
@@ -1013,6 +1104,13 @@ func checkStartBlockReactionPreconditionsTx(ctx context.Context, tx *sql.Tx, b d
 	}
 	if r.State != domain.BlockReactionStateReceived || r.SupersededAt != nil {
 		return domain.Conflict("block reaction must be received before starting analysis")
+	}
+	blocking, err := hasBlockingPriorRecipientReactionTx(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	if blocking {
+		return domain.Conflict("unresolved prior reaction exists for this recipient and block source")
 	}
 	active, err := workBlockReactionSourceActiveTx(ctx, tx, r)
 	if err != nil {
@@ -1269,10 +1367,11 @@ func (s *Store) ResolveBlockReaction(ctx context.Context, reactionID, key string
 	if res, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return res, err
 	}
-	r, err := loadBlockReactionByIDTx(ctx, tx, reactionID)
+	rec, err := loadBlockReactionRecordByIDTx(ctx, tx, reactionID)
 	if err != nil {
 		return Result{}, err
 	}
+	r := rec.reaction
 	if err := domain.CheckVersion(in.ExpectedVersion, r.Version); err != nil {
 		return Result{}, err
 	}
@@ -1283,7 +1382,7 @@ func (s *Store) ResolveBlockReaction(ctx context.Context, reactionID, key string
 			return Result{}, err
 		}
 	case domain.BlockReactionStateUnknown:
-		if err := resolveUnknownBlockReactionTx(ctx, tx, &r, in.Action, now); err != nil {
+		if err := resolveUnknownBlockReactionTx(ctx, tx, &r, rec.acpClaimID, in.Action, now); err != nil {
 			return Result{}, err
 		}
 	default:
@@ -1321,29 +1420,12 @@ func markUnknownBlockAttemptsResolvedTx(ctx context.Context, tx *sql.Tx, reactio
 	return err
 }
 
-func resolveUnknownBlockReactionTx(ctx context.Context, tx *sql.Tx, r *domain.BlockReaction, action, now string) error {
+func resolveUnknownBlockReactionTx(ctx context.Context, tx *sql.Tx, r *domain.BlockReaction, acpClaimID, action, now string) error {
 	switch action {
 	case domain.BlockReactionResolveUnknown:
 		return domain.Conflict("block reaction is already in unknown state")
 	case domain.BlockReactionResolveReceived:
-		if r.SupersededAt != nil {
-			return domain.Conflict("cannot requeue obsolete block reaction")
-		}
-		b, err := loadBlockReactionBindingByIDTx(ctx, tx, r.BindingID)
-		if err != nil {
-			return err
-		}
-		if b.Status != domain.BlockReactionBindingActive {
-			return domain.Conflict("block reaction binding is no longer active")
-		}
-		active, err := workBlockReactionSourceActiveTx(ctx, tx, *r)
-		if err != nil {
-			return err
-		}
-		if !active {
-			return domain.Conflict("block source is no longer active")
-		}
-		r.State = domain.BlockReactionStateReceived
+		return resolveUnknownBlockReactionReceivedTx(ctx, tx, r, acpClaimID, now)
 	case domain.BlockReactionResolveDismissed:
 		r.State = domain.BlockReactionStateDismissed
 		r.DismissedAt = &now
@@ -1363,6 +1445,116 @@ func resolveUnknownBlockReactionTx(ctx context.Context, tx *sql.Tx, r *domain.Bl
 		return err
 	}
 	return markUnknownBlockAttemptsResolvedTx(ctx, tx, r.ID, action, now)
+}
+
+func resolveUnknownBlockReactionReceivedTx(ctx context.Context, tx *sql.Tx, r *domain.BlockReaction, acpClaimID, now string) error {
+	if r.SupersededAt != nil && r.SupersededReason != domain.BlockReactionSupersededBindingRevoked {
+		return domain.Conflict("cannot requeue obsolete block reaction")
+	}
+	active, err := workBlockReactionSourceActiveTx(ctx, tx, *r)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return domain.Conflict("block source is no longer active")
+	}
+	b, err := loadBlockReactionBindingByIDTx(ctx, tx, r.BindingID)
+	if err != nil {
+		return err
+	}
+	if b.Status == domain.BlockReactionBindingActive {
+		if r.SupersededAt != nil {
+			return domain.Conflict("cannot requeue obsolete block reaction")
+		}
+		r.State = domain.BlockReactionStateReceived
+		r.UnknownReason = ""
+		r.Resolution = domain.BlockReactionResolveReceived
+		r.ResolvedAt = &now
+		r.Version++
+		r.UpdatedAt = now
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE block_reactions
+ SET state=?, unknown_reason='', resolution=?, resolved_at=?, version=?, updated_at=?
+ WHERE id=? AND state='unknown'`,
+			r.State, r.Resolution, now, r.Version, now, r.ID); err != nil {
+			return err
+		}
+		return markUnknownBlockAttemptsResolvedTx(ctx, tx, r.ID, domain.BlockReactionResolveReceived, now)
+	}
+	return resolveUnknownBlockReactionOnRevokedBindingTx(ctx, tx, r, acpClaimID, now)
+}
+
+func loadActiveBlockReactionBindingForRecipientTx(ctx context.Context, tx *sql.Tx, requestID, recipientID string) (domain.BlockReactionBinding, bool, error) {
+	b, err := scanBlockReactionBinding(tx.QueryRowContext(ctx,
+		"SELECT "+blockReactionBindingCols+" FROM block_reaction_bindings WHERE request_id=? AND recipient_id=? AND status='active' LIMIT 1",
+		requestID, recipientID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.BlockReactionBinding{}, false, nil
+	}
+	if err != nil {
+		return domain.BlockReactionBinding{}, false, err
+	}
+	return b, true, nil
+}
+
+func resolveUnknownBlockReactionOnRevokedBindingTx(ctx context.Context, tx *sql.Tx, r *domain.BlockReaction, acpClaimID, now string) error {
+	activeB, hasActive, err := loadActiveBlockReactionBindingForRecipientTx(ctx, tx, r.RequestID, r.RecipientID)
+	if err != nil {
+		return err
+	}
+	if !hasActive {
+		return domain.Conflict("no active block reaction binding for recipient")
+	}
+	var dupExists bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(
+ SELECT 1 FROM block_reactions
+ WHERE request_id=? AND recipient_id=? AND source_id=? AND id!=?
+   AND state IN ('pending','received','analyzing','unknown','recommended','dismissed')
+)`, r.RequestID, r.RecipientID, r.SourceID, r.ID).Scan(&dupExists); err != nil {
+		return err
+	}
+	if dupExists {
+		return domain.Conflict("another reaction already exists for this recipient and block source")
+	}
+	r.State = domain.BlockReactionStateSuperseded
+	r.UnknownReason = ""
+	r.Resolution = domain.BlockReactionResolveReceived
+	r.ResolvedAt = &now
+	if r.SupersededAt == nil {
+		r.SupersededAt = &now
+	}
+	r.SupersededReason = domain.BlockReactionSupersededBindingRevoked
+	r.Version++
+	r.UpdatedAt = now
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE block_reactions
+ SET state=?, unknown_reason='', resolution=?, resolved_at=?, superseded_at=?, superseded_reason=?, version=?, updated_at=?
+ WHERE id=? AND state='unknown'`,
+		r.State, r.Resolution, now, r.SupersededAt, r.SupersededReason, r.Version, now, r.ID); err != nil {
+		return err
+	}
+	if err := markUnknownBlockAttemptsResolvedTx(ctx, tx, r.ID, domain.BlockReactionResolveReceived, now); err != nil {
+		return err
+	}
+	repID, inserted, err := insertBlockReactionIfAbsentReturningIDTx(ctx, tx, activeB, blockReactionCandidate{
+		SourceID:    r.SourceID,
+		BlockSource: r.BlockSource,
+		Participant: r.Participant,
+		ReviewID:    r.ReviewID,
+		ReviewState: r.ReviewState,
+		EventID:     r.EventID,
+		ACPClaimID:  acpClaimID,
+	}, now)
+	if err != nil {
+		return err
+	}
+	if !inserted || repID == "" {
+		return domain.Conflict("another reaction already exists for this recipient and block source")
+	}
+	r.ReplacementReactionID = repID
+	_, err = tx.ExecContext(ctx, "UPDATE block_reactions SET replacement_reaction_id=? WHERE id=?", repID, r.ID)
+	return err
 }
 
 // RecoverBlockReactions reconciles any analyzing block reaction attempts left

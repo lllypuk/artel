@@ -199,7 +199,10 @@ func classifyACPBlockCause(turnPhase, outcome, failureKind string) string {
 	}
 }
 
-func loadACPTurnContextTx(ctx context.Context, tx *sql.Tx, requestID, participant string, out *domain.BlockReactionACPContext) error {
+func loadACPTurnContextTx(ctx context.Context, tx *sql.Tx, requestID, participant, acpClaimID string, out *domain.BlockReactionACPContext) error {
+	if acpClaimID == "" {
+		return nil
+	}
 	hasTurns, err := hasTable(ctx, tx, "acp_turns")
 	if err != nil || !hasTurns {
 		return err
@@ -209,9 +212,8 @@ func loadACPTurnContextTx(ctx context.Context, tx *sql.Tx, requestID, participan
 	err = tx.QueryRowContext(ctx,
 		`SELECT phase, outcome, failure_kind, stop_reason, handed_off, claimed_at, prompt_started_at, ended_at, reconciled_at
  FROM acp_turns
- WHERE request_id=? AND participant=? AND blocked=1
- ORDER BY (unblocked_at IS NULL) DESC, rowid DESC LIMIT 1`,
-		requestID, participant).Scan(&phase, &outcome, &failureKind, &stopReason, &handedOff, &claimedAt, &promptStartedAt, &endedAt, &reconciledAt)
+ WHERE claim_id=? AND request_id=? AND participant=?`,
+		acpClaimID, requestID, participant).Scan(&phase, &outcome, &failureKind, &stopReason, &handedOff, &claimedAt, &promptStartedAt, &endedAt, &reconciledAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -230,7 +232,7 @@ func loadACPTurnContextTx(ctx context.Context, tx *sql.Tx, requestID, participan
 	return nil
 }
 
-func buildACPBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (*domain.BlockReactionACPContext, string, error) {
+func buildACPBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction, acpClaimID string) (*domain.BlockReactionACPContext, string, error) {
 	role := "developer"
 	cardID := r.Participant
 	if r.Participant == domain.Coordinator {
@@ -259,7 +261,7 @@ func buildACPBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockReact
 		}
 		out.CardState = cardState
 	}
-	if err := loadACPTurnContextTx(ctx, tx, r.RequestID, r.Participant, out); err != nil {
+	if err := loadACPTurnContextTx(ctx, tx, r.RequestID, r.Participant, acpClaimID, out); err != nil {
 		return nil, "", err
 	}
 	return out, classifyACPBlockCause(out.TurnPhase, out.TurnOutcome, out.FailureKind), nil
@@ -300,10 +302,11 @@ func (s *Store) GetScopedBlockReactionContext(ctx context.Context, bindingID, ve
 	if err != nil {
 		return domain.BlockReactionContext{}, err
 	}
-	r, err := loadBlockReactionByIDTx(ctx, tx, reactionID)
+	rec, err := loadBlockReactionRecordByIDTx(ctx, tx, reactionID)
 	if err != nil {
 		return domain.BlockReactionContext{}, err
 	}
+	r := rec.reaction
 	if r.BindingID != b.ID || r.RequestID != b.RequestID {
 		return domain.BlockReactionContext{}, &domain.Error{Code: "not_found", Message: "block reaction not found"}
 	}
@@ -347,7 +350,7 @@ func (s *Store) GetScopedBlockReactionContext(ctx context.Context, bindingID, ve
 		out.Review = rvCtx
 		out.CauseCode = cause
 	case domain.RequestBlockSourceACP:
-		acpCtx, cause, err := buildACPBlockContextTx(ctx, tx, r)
+		acpCtx, cause, err := buildACPBlockContextTx(ctx, tx, r, rec.acpClaimID)
 		if err != nil {
 			return domain.BlockReactionContext{}, err
 		}

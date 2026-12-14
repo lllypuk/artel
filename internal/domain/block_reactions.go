@@ -63,12 +63,12 @@ const (
 	BlockActionInspectWorkspaceAndGit           = "inspect_workspace_and_git"
 	BlockActionManualOwnerDecision              = "manual_owner_decision"
 
-	maxBlockSummaryBytes     = 2048
-	maxBlockOptionLabelBytes = 120
-	maxBlockOptionSumBytes   = 512
-	maxBlockOptions          = 5
-	maxBlockEvidenceRefs     = 32
-	maxBlockEvidenceRefBytes = 128
+	MaxBlockSummaryBytes       = 2048
+	MaxBlockOptionLabelBytes   = 120
+	MaxBlockOptionSummaryBytes = 512
+	MaxBlockOptions            = 5
+	MaxBlockEvidenceRefs       = 32
+	MaxBlockEvidenceRefBytes   = 128
 )
 
 // BlockReactionBinding records an explicit owner-approved, revocable opt-in
@@ -109,37 +109,38 @@ type BlockRecommendation struct {
 // BlockReaction tracks durable, deduplicated reception, analysis start, and
 // advisory recommendation state for one work_blocked occurrence on one binding.
 type BlockReaction struct {
-	Seq               int64                `json:"seq"`
-	ID                string               `json:"id"`
-	RequestID         string               `json:"request_id"`
-	ProjectID         string               `json:"project_id"`
-	BindingID         string               `json:"binding_id"`
-	RecipientID       string               `json:"recipient_id"`
-	SourceID          string               `json:"source_id"`
-	BlockSource       string               `json:"block_source"`
-	Participant       string               `json:"participant,omitempty"`
-	ReviewID          string               `json:"review_id,omitempty"`
-	ReviewState       string               `json:"review_state,omitempty"`
-	EventID           string               `json:"event_id,omitempty"`
-	State             string               `json:"state"`
-	Version           int64                `json:"version"`
-	AttemptCount      int                  `json:"attempt_count"`
-	ActiveAttemptID   string               `json:"active_attempt_id,omitempty"`
-	ReceivedBy        string               `json:"received_by,omitempty"`
-	LastFailureReason string               `json:"last_failure_reason,omitempty"`
-	UnknownReason     string               `json:"unknown_reason,omitempty"`
-	Resolution        string               `json:"resolution,omitempty"`
-	SupersededReason  string               `json:"superseded_reason,omitempty"`
-	Recommendation    *BlockRecommendation `json:"recommendation"`
-	CreatedAt         string               `json:"created_at"`
-	UpdatedAt         string               `json:"updated_at"`
-	ReceivedAt        *string              `json:"received_at"`
-	AnalysisStartedAt *string              `json:"analysis_started_at"`
-	LastAttemptAt     *string              `json:"last_attempt_at"`
-	RecommendedAt     *string              `json:"recommended_at"`
-	SupersededAt      *string              `json:"superseded_at"`
-	DismissedAt       *string              `json:"dismissed_at"`
-	ResolvedAt        *string              `json:"resolved_at"`
+	Seq                   int64                `json:"seq"`
+	ID                    string               `json:"id"`
+	RequestID             string               `json:"request_id"`
+	ProjectID             string               `json:"project_id"`
+	BindingID             string               `json:"binding_id"`
+	RecipientID           string               `json:"recipient_id"`
+	SourceID              string               `json:"source_id"`
+	BlockSource           string               `json:"block_source"`
+	Participant           string               `json:"participant,omitempty"`
+	ReviewID              string               `json:"review_id,omitempty"`
+	ReviewState           string               `json:"review_state,omitempty"`
+	EventID               string               `json:"event_id,omitempty"`
+	State                 string               `json:"state"`
+	Version               int64                `json:"version"`
+	AttemptCount          int                  `json:"attempt_count"`
+	ActiveAttemptID       string               `json:"active_attempt_id,omitempty"`
+	ReceivedBy            string               `json:"received_by,omitempty"`
+	LastFailureReason     string               `json:"last_failure_reason,omitempty"`
+	UnknownReason         string               `json:"unknown_reason,omitempty"`
+	Resolution            string               `json:"resolution,omitempty"`
+	SupersededReason      string               `json:"superseded_reason,omitempty"`
+	ReplacementReactionID string               `json:"replacement_reaction_id,omitempty"`
+	Recommendation        *BlockRecommendation `json:"recommendation"`
+	CreatedAt             string               `json:"created_at"`
+	UpdatedAt             string               `json:"updated_at"`
+	ReceivedAt            *string              `json:"received_at"`
+	AnalysisStartedAt     *string              `json:"analysis_started_at"`
+	LastAttemptAt         *string              `json:"last_attempt_at"`
+	RecommendedAt         *string              `json:"recommended_at"`
+	SupersededAt          *string              `json:"superseded_at"`
+	DismissedAt           *string              `json:"dismissed_at"`
+	ResolvedAt            *string              `json:"resolved_at"`
 }
 
 // BlockReactionAttempt records one discrete analysis execution attempt.
@@ -379,7 +380,7 @@ func validBoundedUTF8Text(s string, maxBytes int) bool {
 }
 
 func validEvidenceRef(ref string) bool {
-	if len(ref) < 1 || len(ref) > maxBlockEvidenceRefBytes {
+	if len(ref) < 1 || len(ref) > MaxBlockEvidenceRefBytes {
 		return false
 	}
 	for i := range len(ref) {
@@ -405,24 +406,24 @@ func NormalizeAndValidateBlockRecommendation(rec *BlockRecommendation) error {
 	if !ValidBlockRecommendedAction(rec.RecommendedAction) {
 		return Invalid("invalid recommended_action")
 	}
-	if !validBoundedUTF8Text(rec.CauseSummary, maxBlockSummaryBytes) {
+	if !validBoundedUTF8Text(rec.CauseSummary, MaxBlockSummaryBytes) {
 		return Invalid("cause_summary must be non-empty UTF-8 up to 2048 bytes without NUL")
 	}
-	if !validBoundedUTF8Text(rec.ActionSummary, maxBlockSummaryBytes) {
+	if !validBoundedUTF8Text(rec.ActionSummary, MaxBlockSummaryBytes) {
 		return Invalid("action_summary must be non-empty UTF-8 up to 2048 bytes without NUL")
 	}
-	if len(rec.Options) > maxBlockOptions {
+	if len(rec.Options) > MaxBlockOptions {
 		return Invalid("recommendation options exceed limit")
 	}
 	if rec.Options == nil {
 		rec.Options = []BlockRecommendationOption{}
 	}
 	for _, opt := range rec.Options {
-		if !validBoundedUTF8Text(opt.Label, maxBlockOptionLabelBytes) || !validBoundedUTF8Text(opt.Summary, maxBlockOptionSumBytes) {
+		if !validBoundedUTF8Text(opt.Label, MaxBlockOptionLabelBytes) || !validBoundedUTF8Text(opt.Summary, MaxBlockOptionSummaryBytes) {
 			return Invalid("invalid recommendation option")
 		}
 	}
-	if len(rec.EvidenceRefs) > maxBlockEvidenceRefs {
+	if len(rec.EvidenceRefs) > MaxBlockEvidenceRefs {
 		return Invalid("recommendation evidence_refs exceed limit")
 	}
 	if rec.EvidenceRefs == nil {
