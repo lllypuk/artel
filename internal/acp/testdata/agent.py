@@ -298,6 +298,90 @@ def worktree_pilot(request, cards, messages):
     move("review", "--revision", rev)
 
 
+def notify_pilot():
+    request = cli("show")
+    cards = cli("cards")["items"]
+    messages = cli("channel")["items"]
+    decisions = cli("decisions")["items"]
+    goal = request["goal"]
+
+    if role == "coordinator":
+        if request["state"] == "todo":
+            cli("start")
+            if goal == "Notify happy path":
+                cli("ask", "--question", "Choose output format?", "--scope", "greeting-format",
+                    "--option", "compact", "--option", "verbose", "--recommendation", "compact")
+                return
+            if goal == "Notify block and recovery":
+                cli("ask", "--question", "Pick retry strategy?", "--scope", "retry-policy",
+                    "--option", "bounded", "--option", "manual", "--recommendation", "bounded")
+                return
+            if goal == "Notify answered before delivery":
+                cli("ask", "--question", "Use local cache?", "--scope", "cache-policy",
+                    "--option", "yes", "--option", "no", "--recommendation", "yes")
+                return
+            if goal == "Notify late bind open":
+                cli("ask", "--question", "Select target mode?", "--scope", "target-mode",
+                    "--option", "fast", "--option", "safe", "--recommendation", "safe")
+                return
+            if goal == "Notify quick complete":
+                cli("add-card", "--title", "Quick change")
+                return
+            raise AssertionError(f"unexpected notify goal: {goal}")
+
+        if not cards:
+            if goal == "Notify happy path":
+                assert len(decisions) == 1 and decisions[0]["choice"] == "compact", decisions
+                cli("add-card", "--title", "Implement greeting")
+                return
+            if goal == "Notify block and recovery":
+                assert len(decisions) == 1 and decisions[0]["choice"] == "bounded", decisions
+                if not any(m["author"] == "owner" and m["recipient"] == "coordinator" for m in messages):
+                    return
+                cli("add-card", "--title", "Implement bounded retry")
+                return
+            if goal == "Notify answered before delivery":
+                assert len(decisions) == 1 and decisions[0]["choice"] == "yes", decisions
+                cli("add-card", "--title", "Implement cache flag")
+                return
+            if goal == "Notify late bind open":
+                assert len(decisions) == 1 and decisions[0]["choice"] == "safe", decisions
+                cli("add-card", "--title", "Implement safe mode")
+                return
+            raise AssertionError(f"unexpected notify goal with no cards: {goal}")
+
+        card = cards[0]
+        assert card["state"] == "review", card
+        if goal == "Notify happy path":
+            reason, verification = "Verified greeting", "SECRET-VERIFICATION-PROSE-DO-NOT-LEAK"
+        elif goal == "Notify block and recovery":
+            reason, verification = "Verified retry", "verified after unblock"
+        elif goal == "Notify answered before delivery":
+            reason, verification = "Verified cache", "verified cache"
+        elif goal == "Notify late bind open":
+            reason, verification = "Verified safe mode", "verified safe mode"
+        elif goal == "Notify quick complete":
+            reason, verification = "Verified quick", "verified quick"
+        else:
+            raise AssertionError(f"unexpected notify review goal: {goal}")
+        cli("move", "--card", card["id"], "--state", "done",
+            "--expected-version", str(card["version"]), "--reason", reason)
+        cli("close", "--revision", card["revision"], "--verification", verification)
+        return
+
+    card = cards[0]
+    assert card["state"] == "planned", card
+    moved = cli("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
+    filename = f"card-{card['id']}.txt"
+    Path(filename).write_text(f"{goal}\n", encoding="utf-8")
+    subprocess.run(["git", "add", filename], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", f"implement {filename}", "--", filename], check=True)
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    cli("move", "--card", role, "--state", "review",
+        "--expected-version", str(moved["version"]), "--revision", rev)
+
+
 def pilot():
     request = cli("show")
     cards = cli("cards")["items"]
@@ -407,7 +491,7 @@ def stats_goal():
 
 
 def count_role_turns():
-    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e") else "fixture-turns")
+    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e") else "fixture-turns")
     if not log.exists():
         return 0
     return sum(1 for line in log.read_text().splitlines() if json.loads(line)[0] == role)
@@ -440,6 +524,11 @@ for line in sys.stdin:
             else:
                 result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
         elif mode == "stats-e2e":
+            if role == "coordinator":
+                result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
+            else:
+                result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
+        elif mode == "notify-e2e":
             if role == "coordinator":
                 result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
             else:
@@ -491,7 +580,7 @@ for line in sys.stdin:
         assert params["sessionId"] == session_id
         log_invocation("prompt")
         prior = count_role_turns()
-        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e") else "fixture-turns"
+        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e") else "fixture-turns"
         with open(log, "a", encoding="utf-8") as turns:
             turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
@@ -507,6 +596,8 @@ for line in sys.stdin:
             os.killpg(os.getpgrp(), signal.SIGTERM)
         if mode in ("pilot", "interrupt-result", "acceptance", "pilot-usage", "stats-e2e"):
             pilot()
+        elif mode == "notify-e2e":
+            notify_pilot()
         result = {"stopReason": "end_turn"}
         if mode == "usage-context-only":
             send_update({"sessionUpdate": "usage_update", "used": 1234, "size": 32000})

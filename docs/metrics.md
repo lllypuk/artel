@@ -70,6 +70,18 @@ At `as_of`, `live` exposes five operational queues/states plus summary counts:
 - `overlap_ms`: `owner_decision_wait_ms + blocked_ms - combined_human_wait_ms`.
 - `ProjectWaits` provides both `per_request_totals` (sum across requests) and `wall_clock` (union across all requests in the project).
 
+## Decision Delivery Latency (`decision_delivery`)
+
+`ProjectMetricsReport` and `RequestMetricsReport` include `decision_delivery` (`DecisionDeliveryMetrics`, backed by schema v16 `request_notifications` and `request_notification_attempts`) alongside unchanged `waits.owner_decision_wait_ms`. Counts are computed per owner decision, not per delivery attempt:
+
+- **Explicit confirmation boundary**: Only explicit confirmation (`confirmed_at <= answered_at` within the reporting boundary) produces confirmed durations (`time_to_confirmation` and `confirmation_to_answer`). External client acceptance (for example, `agtermctl notify` exit `0`, which records `queued`) and answering a decision directly without confirmation do not populate `confirmed_at`.
+- **Non-negative late confirmations**: If confirmation arrives after `answered_at`, the decision is classified as `answered_before_confirmation` (`unconfirmed_decisions`), avoiding negative `confirmation_to_answer` durations.
+- **Period attribution and `null` semantics**:
+  - Decisions created in `[from, to)` contribute to `total_decisions`, `confirmed_decisions` / `unconfirmed_decisions`, and `time_to_confirmation` (`known_count` / `unknown_count`, measuring `confirmed_at - decision.created_at`).
+  - Decisions answered in `[from, to)` contribute to `confirmation_to_answer` (`known_count` when confirmed at or before `answered_at`, measuring `answered_at - confirmed_at`; `unknown_count` when unconfirmed).
+  - `total_ms`, `avg_ms`, `min_ms`, and `max_ms` are `null` when `known_count == 0` (missing confirmation is never reported as `0`).
+- **Historical window stability**: For unconfirmed decisions created in the window, the breakdown (`queued_unconfirmed`, `pending`, `delivering`, `unknown_outcome`, `answered_before_confirmation`, `unbound`, `dismissed_or_superseded`) is reconstructed from notification creation, queued/confirmed/superseded/dismissed, and per-attempt `started_at` / `finished_at` / `resolved_at` timestamps at window end so later resolves or confirmations after `to` never mutate prior period reports.
+
 ## Quality (`quality`)
 
 - `review_submissions`: transitions with `to = 'review'` in the window.
@@ -257,6 +269,25 @@ Key JSON invariants:
 }
 ```
 
+Per-decision delivery confirmation and post-confirmation response latency (`decision_delivery` on `ProjectMetricsReport` and `RequestMetricsReport`):
+
+```json
+{
+  "total_decisions": 4,
+  "confirmed_decisions": 2,
+  "unconfirmed_decisions": 2,
+  "queued_unconfirmed": 1,
+  "pending": 0,
+  "delivering": 0,
+  "unknown_outcome": 0,
+  "answered_before_confirmation": 1,
+  "unbound": 0,
+  "dismissed_or_superseded": 0,
+  "time_to_confirmation": {"total_count": 4, "known_count": 2, "unknown_count": 2, "total_ms": 1500, "avg_ms": 750.0, "min_ms": 500, "max_ms": 1000},
+  "confirmation_to_answer": {"total_count": 3, "known_count": 2, "unknown_count": 1, "total_ms": 6000, "avg_ms": 3000.0, "min_ms": 2000, "max_ms": 4000}
+}
+```
+
 ## Isolated Verification Scenario
 
 Run the isolated end-to-end owner CLI scenario to verify live work (`running`, `queued`, `waiting_for_owner`), completed work with review returns and partial usage/cost deltas, 100% missing usage (`null`, never zero), `stats agents` `--profile` filtering, historical `[from, to)` windows, and strict owner auth:
@@ -265,4 +296,12 @@ Run the isolated end-to-end owner CLI scenario to verify live work (`running`, `
 make test-stats-e2e
 # Or after `make build`:
 python3 -B tests/e2e/stats_acceptance.py
+```
+
+To verify `decision_delivery` confirmation/answer latencies alongside unchanged `waits.owner_decision_wait_ms` across SSE notifications, retries, restart recovery, and answered-before-delivery decisions:
+
+```sh
+make test-notifications-e2e
+# Or after `make build`:
+python3 -B tests/e2e/notifications_acceptance.py
 ```

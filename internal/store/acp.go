@@ -138,6 +138,9 @@ func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 			}
 		}
 	}
+	if err := supersedeParticipantBlockNotificationsTx(t.ctx, t.tx, t.RequestID, recipient, t.now, domain.NotificationSupersededBlockCleared); err != nil {
+		return err
+	}
 	hasTurns, err := hasTable(t.ctx, t.tx, "acp_turns")
 	if err != nil || !hasTurns {
 		return err
@@ -308,6 +311,33 @@ func stillEligibleForSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment) (b
 	return eligible, err
 }
 
+func recordACPBlockTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, reason, nowStr string) error {
+	note := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: a.RequestID, Author: "arteld", Recipient: domain.RequestOwner, Text: fmt.Sprintf("ACP assignment %s blocked: %s. After checking, send this assignment an owner message with instructions to resume.", a.Participant, reason), CreatedAt: nowStr}
+	t := requestTx{ctx: ctx, tx: tx}
+	if err := t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", note, note.ID, a.RequestID); err != nil {
+		return err
+	}
+	eventID := uuid.NewV4().String()
+	if err := insertRequestEventTx(ctx, tx, domain.RequestEvent{
+		EventID:     eventID,
+		Kind:        domain.RequestEventWorkBlocked,
+		RequestID:   a.RequestID,
+		ProjectID:   a.ProjectID,
+		OccurredAt:  nowStr,
+		BlockSource: domain.RequestBlockSourceACP,
+		Participant: a.Participant,
+	}); err != nil {
+		return err
+	}
+	return materializeNotificationForActiveBindingTx(ctx, tx, a.RequestID, nowStr, notificationCandidate{
+		Kind:        domain.NotificationKindWorkBlocked,
+		SourceID:    "acp:" + eventID,
+		BlockSource: domain.RequestBlockSourceACP,
+		Participant: a.Participant,
+		EventID:     eventID,
+	})
+}
+
 // FinishACPWithObservation finishes or reconciles an ACP assignment and
 // persists the turn outcome, timing, and reported usage.
 func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, setupReason string, obs ACPTurnFinish) error {
@@ -350,9 +380,7 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 	nowStr := now.Format(time.RFC3339Nano)
 	if reason != "" {
 		next = "blocked"
-		note := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: a.RequestID, Author: "arteld", Recipient: domain.RequestOwner, Text: fmt.Sprintf("ACP assignment %s blocked: %s. After checking, send this assignment an owner message with instructions to resume.", a.Participant, reason), CreatedAt: nowStr}
-		t := requestTx{ctx: ctx, tx: tx}
-		if err := t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", note, note.ID, a.RequestID); err != nil {
+		if err := recordACPBlockTx(ctx, tx, a, reason, nowStr); err != nil {
 			return err
 		}
 	}
@@ -375,6 +403,9 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 // RecoverACP runs under the daemon's exclusive data lock before its workers.
 // A setup claim could never have received a prompt; it is safe to requeue.
 func (s *Store) RecoverACP(ctx context.Context) error {
+	if err := s.RecoverNotifications(ctx); err != nil {
+		return err
+	}
 	if err := s.recoverSetupACP(ctx); err != nil {
 		return err
 	}

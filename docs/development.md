@@ -17,7 +17,7 @@ API external. No runtime Pi/Node dependency is added to daemon/CLI.
 - After each code change: `make lint test`.
 - Task minimum: `make lint test build`, plus task-specific gates.
 - Full acceptance: `make check` (lint, Go and Python tests, race, build, observer lint/typecheck/
-  unit/public SDK/PTY, service/CLI recovery and ACP request acceptance).
+  unit/public SDK/PTY, service/CLI recovery, ACP request, stats, and notifications E2E acceptance).
 - Before commit: `git diff --check`, content review and secret/privacy review.
 
 `make test` includes documentation/CLI smoke tests. Tests build their own daemon
@@ -222,6 +222,88 @@ On restart, `arteld` reconciles interrupted assignments against durable handoffs
 requests message --request "$REQUEST" --recipient "$PARTICIPANT" \
   --text "Verified local commit $REV exists. Review it before taking further action."
 ```
+
+### Request events, SSE watch, and external notifications (`agterm`)
+
+Owner-only event streaming and external notify-only alerts allow the request initiator to close a local overlay and still receive passive alerts for owner decisions, work blocks, and completion without polling request state or injecting input into any AI session. All endpoints and commands below require the owner token (`--token-file`); assignment credentials (`--agent-file` / `ARTEL_REQUEST_CREDENTIAL_FILE`) are rejected or ignored, and manual Pi observation and delivery (`artelctl observer`, `artelctl delivery`) remain separate.
+
+#### Event replay and live SSE (`requests events`, `requests watch`)
+
+`GET /acp/v1/events` and `GET /acp/v1/stream` emit durable, privacy-safe lifecycle events (`decision_requested`, `decision_answered`, `work_blocked`, `request_completed`, `card_done`) scoped by the daemon's `instance_id`. Payloads carry only typed identifiers and state metadata (never question prose, options, channel dialogue, secrets, or tool output); fetch details separately with owner credentials via `requests decisions`, `requests review`, `requests result`, `requests channel`, or `notifications details`.
+
+```sh
+requests events --request "$REQUEST" --after 0 --limit 100
+"$ARTELCTL" requests watch --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --request "$REQUEST" --cursor-file "$ARTEL_TMP/private/watch.cursor.json"
+```
+
+Both commands accept `--request`, `--project`, `--instance-id`, and `--after`. `requests watch` writes NDJSON lines, deduplicates by `event_id`, reconnects across temporary disconnections, and atomically updates the `0600` `--cursor-file` bound to `instance_id` and active filters after each printed line (returning exit code `1` on cursor filter mismatch or `reset_required` when the database instance changes or a cursor is ahead of the log).
+
+#### First-run passive `agterm` notify-only setup, detail lookup, and confirmation
+
+The core event model, binding state machine, delivery receiver, and metrics are client-agnostic; `agterm` is the first pluggable passive notification adapter. Run `notifications receive` in the local environment that can reach the target `agterm` control socket (same local OS user, `--agterm-bin` or `PATH`, optional explicit `--agterm-socket`), using the owner `--endpoint`, `--token-file`, and a private `0600` `--cursor-file`, after explicitly binding the request via `notifications bind --client agterm --session <AGTERM_SESSION_UUID>`.
+
+- `--session` requires a full 36-character canonical `agterm` session UUID (case-insensitive, stored lowercase). Relative selectors such as `active`, short ID prefixes, and automatic selection from `AGTERM_SESSION_ID` are rejected.
+- Legacy `"codex"` bindings and notification records from pre-v16 pilot databases are rejected before delivery (never treated as `agterm` and never auto-resent); rebind to `agterm` (superseding unstarted `pending` items) or resolve/dismiss legacy records explicitly.
+
+1. **Bind an open (or already-closed) request explicitly to a full `agterm` session UUID**:
+
+```sh
+NOTIF_JSON=$("$ARTELCTL" notifications bind \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --request "$REQUEST" --client agterm --session "$AGTERM_SESSION_UUID")
+```
+
+Use `notifications binding --request "$REQUEST"` to inspect the current binding, `notifications bind ... --expected-version N` to rebind cleanly to another `agterm` session UUID (which supersedes unstarted `pending` items without redirecting `delivering`, `unknown`, `queued`, `confirmed`, or `dismissed` items), and `notifications unbind --request "$REQUEST" --expected-version N` to revoke it. Late binding atomically materializes open decisions, active blocks, or `request_completed` without recreating answered, cleared, or already-recorded items.
+
+2. **Run the long-lived passive receiver in a separate process/shell**:
+
+```sh
+"$ARTELCTL" notifications receive \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --cursor-file "$ARTEL_TMP/private/notify.cursor.json" \
+  --client agterm --agterm-bin "$(command -v agtermctl)" --notify-timeout 15s --retry-interval 5s
+```
+
+`notifications receive` also accepts `--agterm-socket <PATH>`, optional `--request` and `--project` filters, and an optional `--receiver-id` diagnostic label recorded on delivery attempts. It listens to `/acp/v1/stream` and reconciles all pages of `pending` active-binding notifications on startup, reconnect, relevant events, and `--retry-interval` (catching late bindings, retries, and manual resolutions without polling `/acp/v1/requests`). Each receiver process runs up to 4 concurrent workers across distinct sessions, while `arteld` enforces global `(client, session_id)` serialization across all requests (including after binding revocation/rebind or source obsolescence) for both active `delivering` attempts and unresolved `unknown` (`daemon_restart`) records until explicit owner resolution: `claim` returns HTTP `409` (`code="conflict"`, `blocking_notification_id` without disclosing other-request prose) and leaves `pending` unchanged. On persistent session reservation conflicts — including when `receive` is filtered to a single `--request` or `--project` — `receive` keeps backing off without auto-interrupting or auto-resolving the blocker and emits one deduplicated `session_blocked` NDJSON event carrying `blocking_notification_id` and `artelctl notifications show --notification <BLOCKING_ID>` (updating only if the blocker changes and clearing once released), while distinct sessions proceed independently. Unsupported legacy bindings emit one deduplicated `unsupported_client` NDJSON event without claiming or invoking any adapter.
+
+If the receiver loses a claim response before calling the adapter, it retries the same claim with its original idempotency key and backoff. The daemon can replay the committed receipt even after the notification leaves the pending list. The receiver checks the attempt, binding and question again before sending. This recovery applies while the receiver is running. After a receiver crash, inspect unresolved attempts before authorizing a retry.
+
+3. **Inspect full details by notification ID, confirm seen/delivery, and answer**:
+
+- From the opaque notification UUID delivered to `agterm`, read complete untruncated owner context (linked request metadata, exact decision question, every option verbatim, recommendation, block/completion metadata, and exact follow-up commands) via owner-only `notifications details`:
+
+```sh
+"$ARTELCTL" notifications details \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --notification "$NOTIFICATION"
+```
+
+- `agtermctl notify` exit `0` only records `queued` (accepted by client, not owner-seen); explicitly confirm before answering with `notifications confirm --notification "$NOTIFICATION" --expected-version N` so `decision_delivery` captures both `time_to_confirmation` and `confirmation_to_answer` in `artelctl stats project|request` (documented in [Business Metrics Semantics](metrics.md)). Neither `agtermctl notify` exit `0` nor answering a decision populates `confirmed_at` automatically: a `queued` notification that stays unconfirmed at the end of the report window counts as `queued_unconfirmed`, whereas a late confirmation recorded after `answered_at` is classified under `answered_before_confirmation` (excluded from `confirmation_to_answer` to prevent negative durations).
+- Answering via `requests answer --request "$REQUEST" --decision "$DECISION" --choice "$CHOICE"` resumes autonomous work and supersedes unstarted `pending` notifications.
+- Isolated end-to-end verification (SSE disconnect/replay dedup, opaque signal and child env zero-leakage checks, legacy `codex` rejection and safe rebinding, `busy` backoff, `SIGKILL` during `delivering` and `daemon_restart` recovery, `ambiguous_exit` `unknown` recovery, `work_blocked`, answer-before-delivery, late bindings, `notifications details`, `decision_delivery` metrics, and auth/manual-Pi isolation): `make test-notifications-e2e`.
+
+#### Passive `agtermctl notify` boundaries and zero-leakage guarantees
+
+- **Passive `notify_only` mode with opaque signals**: `notifications receive` invokes `<agterm-bin> notify <SIGNAL> --title Artel --target <CANONICAL_UUID> [--socket <SOCKET>]` directly without a shell, without `--window`, without terminal typing/input queueing, and without auto-resume. `<SIGNAL>` has the fixed opaque form `artel:<kind>:<notification_uuid>` — zero question text, options, recommendation, goals, stop reasons, file paths, or channel dialogue ever enter process arguments, OS banners, or public logs.
+- **Minimal environment allowlist and silent child streams**: Only a strict minimal OS environment allowlist (`PATH`, `HOME`, `XDG_DATA_HOME`, `XDG_RUNTIME_DIR`, `TMPDIR`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE`) is passed to `<agterm-bin>`; all `ARTEL_*`, all `AGTERM_*` (including `AGTERM_SESSION_ID` / `AGTERM_SOCKET`), and all other inherited variables are dropped. Child stdout and stderr are never leaked to NDJSON output or API errors.
+- **Acceptance (`exit 0`) does not prove seen/display**: `agtermctl notify` exit `0` only confirms the local `agterm` control socket accepted the notification request (even if banners are disabled in settings); owner confirmation remains explicit via `notifications confirm` or `notifications resolve`.
+
+#### Unavailability backoff, `unknown` outcomes, and recovery
+
+- **Proven pre-notify non-delivery (`pending` backoff)**: A missing/unlaunchable `--agterm-bin` or invalid `--agterm-socket` (`client_unavailable`) or an empty-stdout, single-line anchored pre-notify refusal (`session_busy`, `session_closed`, `session_unavailable`, `temporary_error`, including `agtermctl` missing/stopped socket errors) returns the notification to `pending` with per-notification exponential backoff. Arbitrary stderr substrings or multi-line output are never treated as proof of non-delivery.
+- **Uncertain outcomes (`unknown`) never auto-retry**: Timeouts (`timeout`), receiver interruption (`interrupted`), signaled/multi-line/unrecognized exits (`ambiguous_exit`), and daemon restarts while `delivering` (`daemon_restart`) move to `unknown` without blind retries. If `arteld` loses or rejects the attempt-outcome HTTP response after `agtermctl notify` ran, `receive` retries only `RecordAttempt` with the original `Idempotency-Key` and never re-invokes `agtermctl notify`.
+- **Inspect and recover explicitly**: `notifications receive` surfaces in-flight `delivering` attempts owned by another process/run and `unknown` records (including those on revoked/replaced bindings) as deduplicated `recovery_required` NDJSON events. `GET /acp/v1/notifications/{notification}` and `notifications show` return bounded chronological attempt pages (`--attempts-after`, `--attempts-limit` `0..500`, default `100`, with `--attempts-limit 0` omitting attempt rows and `next_attempts_after` / `has_more_attempts` paging long retry histories within wire limits). Inspect state, attempt history, full owner details, and safe recovery commands with:
+
+```sh
+"$ARTELCTL" notifications list --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --request "$REQUEST"
+"$ARTELCTL" notifications show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --notification "$NOTIFICATION" --attempts-after 0 --attempts-limit 100
+"$ARTELCTL" notifications details --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --notification "$NOTIFICATION"
+"$ARTELCTL" notifications resolve --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --notification "$NOTIFICATION" --action unknown --expected-version 2
+```
+
+When a notification is reported in `delivering` by another receiver or prior run — or in `unknown` after interruption or `daemon_restart` — or when a filtered receiver emits `session_blocked` pointing to a foreign `blocking_notification_id`, the original `artelctl notifications receive` process or its `agtermctl notify` child process may still be executing, and fencing or resolving does NOT stop a running process (if another healthy receiver is still delivering that blocker, wait for it to complete while `pending` retries automatically with backoff). **First confirm that the original `artelctl notifications receive` process and any `agtermctl notify` child for that attempt (or blocker inspected via `notifications show --notification <BLOCKING_ID>`) have exited** before running `resolve --action unknown`, before checking `agterm` session state, and before running `resolve --action pending` on either the same active binding or a rebound replacement binding. Next, inspect `agterm` session state and `notifications details`, refresh `notifications show`, and `resolve` to `queued`, `confirmed`, `dismissed`, or `pending` (which also releases any held `daemon_restart` session reservation). **Always verify that the notification was not already delivered before running `resolve --action pending`** (`--action pending` is rejected once the underlying source is inactive — for example, an answered decision, a cleared block, or a closed request for `decision_requested` / `work_blocked` — whereas an active `request_completed` notification on a closed request stays explicitly recoverable via `--action pending`; after unbind/rebind, first `bind` the active `agterm` session, confirm prior process exit and non-delivery, and then run `resolve --action pending` on the old `unknown` notification to supersede it and create one replacement on the active binding).
 
 ### Business metrics and live monitoring
 
@@ -574,9 +656,9 @@ the entry point when ralphex archives a plan.
 - `internal/app/acp.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree`, `internal/revmuxrun`: claim ready reviews and ACP assignments one slot at a time per configured project, serialize per-request Git branch and linked worktree preparation (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, and `request_reviews` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
-- `internal/domain`, `internal/app`, `internal/store`: validation and transactional
-  SQLite ownership (schema v13). Immediate transactions commit mutation, event and receipt
-  together. CAS protects task/project/queue versions; no-op does not append events.
+- `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`: validation and transactional
+  SQLite ownership (schema v16, with durable `request_events` and client-agnostic `request_notifications` / bindings / attempts alongside request and manual store state). Immediate transactions commit mutation, event and receipt
+  together. CAS protects task/project/queue/binding/notification versions; no-op does not append events.
   WAL/FULL and versioned migrations preserve confirmed state across restarts;
   incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
 - `internal/api`, `api/openapi.yaml`: authenticated CRUD/snapshot/history/SSE.
@@ -597,8 +679,7 @@ For an uncertain mutation, retry with its original idempotency key and payload. 
 For the private pilot, build from the checkout with `make build`. Run `build/bin/arteld` in the foreground and use `build/bin/artelctl` from a second shell. Manual Pi observation requires the separately built extension and a compatible Pi. An ACP role uses the adapter configured for that project.
 
 Run `make check` locally for full acceptance. The Go CI job checks formatting, lint, tests, races and compilation. Publication, installation and deployment require the owner's separate decision.
-The ACP pilot schedules local request assignments. macOS support, remote access,
-automatic MR verification and deployment remain outside the implemented contract.
+The ACP pilot schedules local request assignments. External passive notifications currently target `agterm` strictly in local `notify_only` mode via `artelctl notifications receive` (opaque signals via `agtermctl notify --target`, zero sensitive text in argv/banners/logs, exit `0` records `queued` rather than seen/confirmed, and live-session pilot evaluation remains separate). Remote access, automatic MR verification and deployment remain outside the implemented contract.
 Events/receipts are not pruned; snapshots are complete with a 32 MiB limit, and
 mutations currently load/persist the full store snapshot: this is not a large-scale
 or hardware-failure durability guarantee. External legacy installations/volumes

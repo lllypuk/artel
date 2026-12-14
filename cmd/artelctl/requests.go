@@ -44,7 +44,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer|events|watch [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output string
@@ -166,12 +166,22 @@ func requests(args []string, out, errOut io.Writer) int {
 	if command == "--help" || command == "-h" {
 		return printOutput(out, requestsUsage)
 	}
+	if command == "events" {
+		return requestEventsCommand(args[1:], out, errOut)
+	}
+	if command == "watch" {
+		return requestWatchCommand(args[1:], out, errOut)
+	}
+	return runRequestSpec(command, args[1:], out, errOut)
+}
+
+func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 	spec, ok := requestCommands[command]
 	if !ok {
 		return resultFail(errOut, "requests", 2, requestsUsage)
 	}
 	fs, c := requestFlags(command, spec, errOut)
-	if err := fs.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return 0
 	} else if err != nil || fs.NArg() != 0 {
 		return 2

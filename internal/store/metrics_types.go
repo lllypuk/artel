@@ -287,6 +287,23 @@ type ProjectWaits struct {
 	WallClock        WaitMetric `json:"wall_clock"`
 }
 
+// DecisionDeliveryMetrics reports per-decision delivery confirmation and
+// post-confirmation response times separately from waits.owner_decision_wait_ms.
+type DecisionDeliveryMetrics struct {
+	TotalDecisions             int             `json:"total_decisions"`
+	ConfirmedDecisions         int             `json:"confirmed_decisions"`
+	UnconfirmedDecisions       int             `json:"unconfirmed_decisions"`
+	QueuedUnconfirmed          int             `json:"queued_unconfirmed"`
+	Pending                    int             `json:"pending"`
+	Delivering                 int             `json:"delivering"`
+	UnknownOutcome             int             `json:"unknown_outcome"`
+	AnsweredBeforeConfirmation int             `json:"answered_before_confirmation"`
+	Unbound                    int             `json:"unbound"`
+	DismissedOrSuperseded      int             `json:"dismissed_or_superseded"`
+	TimeToConfirmation         DurationSummary `json:"time_to_confirmation"`
+	ConfirmationToAnswer       DurationSummary `json:"confirmation_to_answer"`
+}
+
 // QualityMetrics captures observable review submissions, returns, and first-pass acceptance.
 type QualityMetrics struct {
 	ReviewSubmissions            int      `json:"review_submissions"`
@@ -452,35 +469,37 @@ type RequestCardSummary struct {
 
 // ProjectMetricsReport is the SQLite projection returned by ProjectMetrics.
 type ProjectMetricsReport struct {
-	ProjectID   string             `json:"project_id"`
-	Archived    bool               `json:"archived"`
-	Window      MetricsWindow      `json:"window"`
-	Live        LiveMetrics        `json:"live"`
-	Flow        ProjectFlow        `json:"flow"`
-	Effort      RoleEffortSummary  `json:"effort"`
-	Waits       ProjectWaits       `json:"waits"`
-	Quality     QualityMetrics     `json:"quality"`
-	Autonomy    AutonomyMetrics    `json:"autonomy"`
-	Reliability ReliabilityMetrics `json:"reliability"`
-	Usage       UsageMetrics       `json:"usage"`
-	Agents      []AgentGroupStats  `json:"agents"`
+	ProjectID        string                  `json:"project_id"`
+	Archived         bool                    `json:"archived"`
+	Window           MetricsWindow           `json:"window"`
+	Live             LiveMetrics             `json:"live"`
+	Flow             ProjectFlow             `json:"flow"`
+	Effort           RoleEffortSummary       `json:"effort"`
+	Waits            ProjectWaits            `json:"waits"`
+	DecisionDelivery DecisionDeliveryMetrics `json:"decision_delivery"`
+	Quality          QualityMetrics          `json:"quality"`
+	Autonomy         AutonomyMetrics         `json:"autonomy"`
+	Reliability      ReliabilityMetrics      `json:"reliability"`
+	Usage            UsageMetrics            `json:"usage"`
+	Agents           []AgentGroupStats       `json:"agents"`
 }
 
 // RequestMetricsReport is the SQLite projection returned by RequestMetrics.
 type RequestMetricsReport struct {
-	ProjectID   string                 `json:"project_id"`
-	RequestID   string                 `json:"request_id"`
-	Window      MetricsWindow          `json:"window"`
-	Live        LiveMetrics            `json:"live"`
-	Flow        RequestFlow            `json:"flow"`
-	Effort      RoleEffortSummary      `json:"effort"`
-	Waits       WaitMetric             `json:"waits"`
-	Quality     QualityMetrics         `json:"quality"`
-	Autonomy    RequestAutonomyMetrics `json:"autonomy"`
-	Reliability ReliabilityMetrics     `json:"reliability"`
-	Usage       UsageMetrics           `json:"usage"`
-	Cards       []RequestCardSummary   `json:"cards"`
-	Agents      []AgentGroupStats      `json:"agents"`
+	ProjectID        string                  `json:"project_id"`
+	RequestID        string                  `json:"request_id"`
+	Window           MetricsWindow           `json:"window"`
+	Live             LiveMetrics             `json:"live"`
+	Flow             RequestFlow             `json:"flow"`
+	Effort           RoleEffortSummary       `json:"effort"`
+	Waits            WaitMetric              `json:"waits"`
+	DecisionDelivery DecisionDeliveryMetrics `json:"decision_delivery"`
+	Quality          QualityMetrics          `json:"quality"`
+	Autonomy         RequestAutonomyMetrics  `json:"autonomy"`
+	Reliability      ReliabilityMetrics      `json:"reliability"`
+	Usage            UsageMetrics            `json:"usage"`
+	Cards            []RequestCardSummary    `json:"cards"`
+	Agents           []AgentGroupStats       `json:"agents"`
 }
 
 // CardMetricsReport is the SQLite projection returned by CardMetrics.

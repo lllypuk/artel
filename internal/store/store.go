@@ -56,7 +56,13 @@ var requestWorkspacesSchema string
 //go:embed request_reviews_schema.sql
 var requestReviewsSchema string
 
-const schemaVersion = 13
+//go:embed request_events_schema.sql
+var requestEventsSchema string
+
+//go:embed request_notifications_schema.sql
+var requestNotificationsSchema string
+
+const schemaVersion = 16
 
 type Store struct {
 	db              *sql.DB
@@ -182,6 +188,45 @@ func requireSchemaQueries(ctx context.Context, tx *sql.Tx, queries []string, mes
 }
 
 func (s *Store) migrate(ctx context.Context) error {
+	needsFKOff, err := s.needsV15NotificationMigration(ctx)
+	if err != nil {
+		return err
+	}
+	if needsFKOff {
+		if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+			return fmt.Errorf("disable foreign keys for v16 migration: %w", err)
+		}
+		defer func() {
+			_, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON")
+		}()
+	}
+	if err := s.migrateTx(ctx); err != nil {
+		return err
+	}
+	if needsFKOff {
+		if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
+			return fmt.Errorf("re-enable foreign keys: %w", err)
+		}
+		var fk int
+		if err := s.db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
+			return errors.New("failed to restore foreign keys after migration")
+		}
+	}
+	return nil
+}
+
+func (s *Store) needsV15NotificationMigration(ctx context.Context) (bool, error) {
+	var version, applicationID int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return false, err
+	}
+	if err := s.db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&applicationID); err != nil {
+		return false, err
+	}
+	return version == 15 && applicationID == 1095914546, nil
+}
+
+func (s *Store) migrateTx(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin migration: %w", err)
@@ -328,6 +373,12 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		return err
 	}
 	if err := migrateRequestReviews(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateRequestEvents(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateRequestNotifications(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{

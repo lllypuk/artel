@@ -65,9 +65,10 @@ type Task struct {
 
 // Error is safe for transport: no SQL, credentials or filesystem paths.
 type Error struct {
-	Code           string `json:"code"`
-	Message        string `json:"message"`
-	CurrentVersion int64  `json:"current_version,omitempty"`
+	Code                   string `json:"code"`
+	Message                string `json:"message"`
+	CurrentVersion         int64  `json:"current_version,omitempty"`
+	BlockingNotificationID string `json:"blocking_notification_id,omitempty"`
 }
 
 func (e *Error) Error() string      { return e.Message }
