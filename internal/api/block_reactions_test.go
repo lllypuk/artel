@@ -1,0 +1,371 @@
+package api
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+func seedBlockedReviewRequest(t *testing.T, f *workAPI, goal string) (reqID string, coord, dev app.RequestCredential, card domain.RequestCard, rev string, rv domain.RequestReview) {
+	t.Helper()
+	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": f.project, "goal": goal,
+	}, 200))
+	reqID = req.ID
+	path := "/acp/v1/requests/" + reqID
+	coord = workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/coordinator", "", nil, 200))
+	started := workDecode[domain.Request](t, f.call(coord, "POST", path+"/start", uuid.NewV4().String(), map[string]any{}, 200))
+	card = workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewV4().String(), map[string]string{"title": "CONFIDENTIAL_CARD_TITLE"}, 200))
+	dev = workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/"+card.ID, "", nil, 200))
+	f.call(dev, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
+	rev = commitWorktreeFile(t, started.Workspace.Path, "work-"+reqID[:8]+".txt", "data\n", "commit "+reqID[:8])
+	f.call(dev, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": rev}, 200)
+	f.call(coord, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "accepted"}, 200)
+
+	// Enable revmux policy via direct store review request + failed final round hitting limit (1/1).
+	policy := &store.ReviewPolicy{InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 1}
+	res, err := f.store.MutateRequestVerified(t.Context(), store.RequestTarget{
+		Actor: domain.Coordinator, Action: "request-review", RequestID: reqID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		Revision: rev, Verification: "CONFIDENTIAL_VERIFICATION_TEXT",
+	}, &store.RequestCommitGuard{ReviewPolicy: policy})
+	if err != nil {
+		t.Fatalf("request-review: %v", err)
+	}
+	if err := json.Unmarshal(res.Body, &rv); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := f.store.ClaimReview(t.Context(), f.project, 1)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimReview: %+v %v", claimed, err)
+	}
+	exit1 := 1
+	rv, err = f.store.FinishReview(t.Context(), claimed, store.ReviewFinish{
+		State:       domain.RequestReviewFailed,
+		ExitCode:    &exit1,
+		GatePassed:  false,
+		GatingCount: 1,
+		Sources:     &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+		Findings: []domain.RequestReviewFinding{
+			{ID: "F1", File: "secret/file.go", Severity: "major", Title: "CONFIDENTIAL_FINDING_TITLE", Body: "CONFIDENTIAL_FINDING_BODY", Fix: "CONFIDENTIAL_FIX"},
+		},
+	}, 1)
+	if err != nil {
+		t.Fatalf("FinishReview: %v", err)
+	}
+	return reqID, coord, dev, card, rev, rv
+}
+
+func TestBlockReactionsHTTPAuthIsolationAndValidation(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: strings.Repeat("a", 64)}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	f.project, _, _ = gitEventProject(t, f.store)
+	f.call(f.owner, "PATCH", "/v1/projects/"+f.project, uuid.NewV4().String(), map[string]any{
+		"review_mode": "revmux", "expected_version": 1,
+	}, 200)
+
+	obsToken := strings.Repeat("b", 64)
+	if _, err := f.store.MutateObserver(t.Context(), store.ObserverOwnerMutation{
+		ObserverID: uuid.NewV4().String(), Key: uuid.NewV4().String(), Action: "provision", Label: "Obs", Verifier: local.TokenVerifier(obsToken),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqID, coord, dev, card, _, _ := seedBlockedReviewRequest(t, &f, "Auth isolation test")
+	handlerToken := strings.Repeat("c", 64)
+	otherHandlerToken := strings.Repeat("d", 64)
+
+	// Reject registering owner's own credential verifier, invalid recipient/verifier, and unknown fields.
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+		"recipient_id": "triage-1", "token_verifier": local.TokenVerifier(f.owner.Token),
+	}, 400)
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+		"recipient_id": "UPPER_INVALID", "token_verifier": local.TokenVerifier(handlerToken),
+	}, 400)
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+		"recipient_id": "triage-1", "token_verifier": "short",
+	}, 400)
+	f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+		"recipient_id": "triage-1", "token_verifier": local.TokenVerifier(handlerToken), "auto_resume": true,
+	}, 400)
+
+	b1 := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+		"recipient_id": "triage-1", "token_verifier": local.TokenVerifier(handlerToken),
+	}, 200))
+	b2 := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+reqID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+		"recipient_id": "triage-2", "token_verifier": local.TokenVerifier(otherHandlerToken),
+	}, 200))
+
+	handler1Cred := app.RequestCredential{Token: handlerToken}
+	handler2Cred := app.RequestCredential{Token: otherHandlerToken}
+	page1 := workDecode[store.BlockReactionPage](t, f.call(handler1Cred, "GET", "/acp/v1/block-reaction-bindings/"+b1.ID+"/reactions", "", nil, 200))
+	if len(page1.Reactions) != 1 {
+		t.Fatalf("expected 1 materialized reaction on b1, got %+v", page1)
+	}
+	r1 := page1.Reactions[0]
+
+	// 1. All 7 owner routes MUST reject non-owner credentials (including scoped handler tokens!) with 401.
+	ownerRoutes := []struct{ method, path string }{
+		{"POST", "/acp/v1/requests/" + reqID + "/block-reaction-bindings"},
+		{"GET", "/acp/v1/requests/" + reqID + "/block-reaction-bindings"},
+		{"GET", "/acp/v1/block-reaction-bindings/" + b1.ID},
+		{"DELETE", "/acp/v1/block-reaction-bindings/" + b1.ID},
+		{"GET", "/acp/v1/block-reactions"},
+		{"GET", "/acp/v1/block-reactions/" + r1.ID},
+		{"POST", "/acp/v1/block-reactions/" + r1.ID + "/resolve"},
+	}
+	badOwnerCreds := []app.RequestCredential{
+		{}, {Token: "wrong"}, {Token: obsToken}, coord, dev, handler1Cred, {Token: f.owner.Token, Participant: "coordinator"},
+	}
+	for _, rt := range ownerRoutes {
+		for _, cred := range badOwnerCreds {
+			callOwnerRaw(t, f.handler, cred, rt.method, rt.path, "", uuid.NewV4().String(), 401)
+		}
+	}
+
+	// 2. All 8 scoped handler routes MUST reject owner, ACP, observer, other-binding, and participant-header creds with 401.
+	scopedRoutes := []struct{ method, path string }{
+		{"GET", "/acp/v1/block-reaction-bindings/" + b1.ID + "/events"},
+		{"GET", "/acp/v1/block-reaction-bindings/" + b1.ID + "/stream"},
+		{"GET", "/acp/v1/block-reaction-bindings/" + b1.ID + "/reactions"},
+		{"GET", "/acp/v1/block-reaction-bindings/" + b1.ID + "/reactions/" + r1.ID},
+		{"GET", "/acp/v1/block-reaction-bindings/" + b1.ID + "/reactions/" + r1.ID + "/context"},
+		{"POST", "/acp/v1/block-reaction-bindings/" + b1.ID + "/reactions/" + r1.ID + "/ack"},
+		{"POST", "/acp/v1/block-reaction-bindings/" + b1.ID + "/reactions/" + r1.ID + "/start"},
+		{"POST", "/acp/v1/block-reaction-bindings/" + b1.ID + "/reactions/" + r1.ID + "/attempts/" + uuid.NewV4().String()},
+	}
+	badScopedCreds := []app.RequestCredential{
+		{}, {Token: "wrong"}, f.owner, {Token: obsToken}, coord, dev, handler2Cred, {Token: handlerToken, Participant: "coordinator"},
+	}
+	for _, rt := range scopedRoutes {
+		for _, cred := range badScopedCreds {
+			callOwnerRaw(t, f.handler, cred, rt.method, rt.path, "", uuid.NewV4().String(), 401)
+		}
+	}
+
+	// 3. Scoped handler token MUST NEVER grant access to owner, ACP request/mutation, notification, stats, or observer routes!
+	forbiddenForHandler := []struct{ method, path string }{
+		{"GET", "/v1/snapshot"},
+		{"GET", "/v1/projects"},
+		{"GET", "/v1/observers"},
+		{"GET", "/acp/v1/events"},
+		{"GET", "/acp/v1/stream"},
+		{"GET", "/acp/v1/notifications"},
+		{"GET", "/acp/v1/requests/" + reqID},
+		{"GET", "/acp/v1/requests/" + reqID + "/channel"},
+		{"GET", "/acp/v1/requests/" + reqID + "/decisions"},
+		{"GET", "/acp/v1/requests/" + reqID + "/reviews"},
+		{"POST", "/acp/v1/requests/" + reqID + "/channel"},
+		{"POST", "/acp/v1/requests/" + reqID + "/cards"},
+		{"POST", "/acp/v1/requests/" + reqID + "/cards/" + card.ID + "/transition"},
+		{"POST", "/acp/v1/requests/" + reqID + "/reviews"},
+		{"POST", "/acp/v1/requests/" + reqID + "/close"},
+		{"GET", "/v1/stats/requests/" + reqID},
+	}
+	for _, rt := range forbiddenForHandler {
+		callOwnerRaw(t, f.handler, handler1Cred, rt.method, rt.path, "", uuid.NewV4().String(), 401)
+	}
+
+	// 4. Strict query / body validation: reject non-empty DELETE body, unknown query params, and spoofed advisory_only=false.
+	callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/block-reaction-bindings/"+b2.ID, `{}`, uuid.NewV4().String(), 400)
+	f.call(f.owner, "GET", "/acp/v1/block-reactions?state=bogus", "", nil, 400)
+	f.call(handler1Cred, "GET", "/acp/v1/block-reaction-bindings/"+b1.ID+"/reactions?request_id="+reqID, "", nil, 400)
+	f.call(handler1Cred, "POST", "/acp/v1/block-reaction-bindings/"+b1.ID+"/reactions/"+r1.ID+"/ack", uuid.NewV4().String(), map[string]any{
+		"expected_version": r1.Version,
+	}, 200)
+	started := workDecode[domain.BlockReactionStartResult](t, f.call(handler1Cred, "POST", "/acp/v1/block-reaction-bindings/"+b1.ID+"/reactions/"+r1.ID+"/start", uuid.NewV4().String(), map[string]any{
+		"expected_version": r1.Version + 1,
+	}, 200))
+	f.call(handler1Cred, "POST", "/acp/v1/block-reaction-bindings/"+b1.ID+"/reactions/"+r1.ID+"/attempts/"+started.Attempt.ID, uuid.NewV4().String(), map[string]any{
+		"outcome": "recommended",
+		"recommendation": map[string]any{
+			"advisory_only":      false,
+			"classification":     domain.BlockCauseReviewRoundLimitFailed,
+			"cause_summary":      "x",
+			"recommended_action": domain.BlockActionInspectReviewFindings,
+			"action_summary":     "y",
+		},
+	}, 400)
+}
+
+func assertLiveStreamClosesOnRevokeAndResolveContract(t *testing.T, f *workAPI, binding domain.BlockReactionBinding, handlerToken string, reactionID string, afterSeq int64, req2ID string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Host = "127.0.0.1:7331"
+		f.handler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	liveCtx, liveCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer liveCancel()
+	liveReq, err := http.NewRequestWithContext(liveCtx, "GET", srv.URL+"/acp/v1/block-reaction-bindings/"+binding.ID+"/stream?after="+strconv.FormatInt(afterSeq, 10), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveReq.Header.Set("Authorization", "Bearer "+handlerToken)
+	resp, err := srv.Client().Do(liveReq)
+	if err != nil {
+		t.Fatalf("open live scoped stream: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	reader := bufio.NewReader(resp.Body)
+	line, err := reader.ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, ": connected") {
+		t.Fatalf("expected : connected frame, got %q err=%v", line, err)
+	}
+
+	revoked := workDecode[domain.BlockReactionBinding](t, callOwnerRaw(t, f.handler, f.owner, "DELETE", "/acp/v1/block-reaction-bindings/"+binding.ID+"?expected_version=1", "", uuid.NewV4().String(), 200))
+	if revoked.Status != domain.BlockReactionBindingRevoked {
+		t.Fatalf("expected revoked binding, got %+v", revoked)
+	}
+	for {
+		_, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			break
+		}
+	}
+	ownerAfterRevoke := workDecode[domain.BlockReactionDetail](t, f.call(f.owner, "GET", "/acp/v1/block-reactions/"+reactionID, "", nil, 200))
+	if ownerAfterRevoke.Reaction.State != domain.BlockReactionStateRecommended || ownerAfterRevoke.Reaction.Recommendation == nil {
+		t.Fatalf("completed recommendation lost after revoke: %+v", ownerAfterRevoke)
+	}
+
+	tok2 := strings.Repeat("9", 64)
+	cred2 := app.RequestCredential{Token: tok2}
+	b2 := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+req2ID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+		"recipient_id": "triage-req2", "token_verifier": local.TokenVerifier(tok2),
+	}, 200))
+	r2 := workDecode[store.BlockReactionPage](t, f.call(cred2, "GET", "/acp/v1/block-reaction-bindings/"+b2.ID+"/reactions", "", nil, 200)).Reactions[0]
+	r2Ack := workDecode[domain.BlockReaction](t, f.call(cred2, "POST", "/acp/v1/block-reaction-bindings/"+b2.ID+"/reactions/"+r2.ID+"/ack", uuid.NewV4().String(), map[string]any{"expected_version": r2.Version}, 200))
+	r2Start := workDecode[domain.BlockReactionStartResult](t, f.call(cred2, "POST", "/acp/v1/block-reaction-bindings/"+b2.ID+"/reactions/"+r2.ID+"/start", uuid.NewV4().String(), map[string]any{"expected_version": r2Ack.Version}, 200))
+	r2Unk := workDecode[domain.BlockReaction](t, f.call(f.owner, "POST", "/acp/v1/block-reactions/"+r2.ID+"/resolve", uuid.NewV4().String(), map[string]any{
+		"action": "unknown", "expected_version": r2Start.Reaction.Version,
+	}, 200))
+	r2Requeued := workDecode[domain.BlockReaction](t, f.call(f.owner, "POST", "/acp/v1/block-reactions/"+r2.ID+"/resolve", uuid.NewV4().String(), map[string]any{
+		"action": "received", "expected_version": r2Unk.Version,
+	}, 200))
+	if r2Requeued.State != domain.BlockReactionStateReceived {
+		t.Fatalf("expected resolved received, got %+v", r2Requeued)
+	}
+}
+
+func assertHTTPReactionContextAndRecommendation(t *testing.T, f *workAPI, binding domain.BlockReactionBinding, handlerCred app.RequestCredential, req1ID, rv1ID string) string {
+	t.Helper()
+	rPage := workDecode[store.BlockReactionPage](t, f.call(handlerCred, "GET", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions?active_only=true&after=0&limit=10", "", nil, 200))
+	if len(rPage.Reactions) != 1 {
+		t.Fatalf("expected 1 scoped reaction, got %+v", rPage)
+	}
+	r := rPage.Reactions[0]
+	acked := workDecode[domain.BlockReaction](t, f.call(handlerCred, "POST", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions/"+r.ID+"/ack", uuid.NewV4().String(), map[string]any{
+		"expected_version": r.Version, "handler_id": "external-triage-worker",
+	}, 200))
+	ctxBytes := f.call(handlerCred, "GET", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions/"+r.ID+"/context", "", nil, 200)
+	for _, secret := range []string{"CONFIDENTIAL_GOAL", "CONFIDENTIAL_CARD_TITLE", "CONFIDENTIAL_VERIFICATION", "CONFIDENTIAL_FINDING", "CONFIDENTIAL_FIX", "CONFIDENTIAL_DECISION", "secret/file.go"} {
+		if strings.Contains(string(ctxBytes), secret) {
+			t.Fatalf("HTTP context leaked %q: %s", secret, ctxBytes)
+		}
+	}
+	ctxData := workDecode[domain.BlockReactionContext](t, ctxBytes)
+	if ctxData.CauseCode != domain.BlockCauseReviewRoundLimitFailed || ctxData.Review == nil || !ctxData.Review.RoundLimitReached || ctxData.Review.GatingCount != 1 {
+		t.Fatalf("unexpected HTTP context: %+v", ctxData)
+	}
+	started := workDecode[domain.BlockReactionStartResult](t, f.call(handlerCred, "POST", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions/"+r.ID+"/start", uuid.NewV4().String(), map[string]any{
+		"expected_version": acked.Version, "handler_id": "external-triage-worker",
+	}, 200))
+	scopedDet := workDecode[domain.BlockReactionDetail](t, f.call(handlerCred, "GET", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions/"+r.ID+"?attempts_after=0&attempts_limit=10", "", nil, 200))
+	if len(scopedDet.Attempts) != 1 || scopedDet.Attempts[0].State != domain.BlockReactionAttemptAnalyzing {
+		t.Fatalf("unexpected scoped detail: %+v", scopedDet)
+	}
+	finished := workDecode[domain.BlockReactionStartResult](t, f.call(handlerCred, "POST", "/acp/v1/block-reaction-bindings/"+binding.ID+"/reactions/"+r.ID+"/attempts/"+started.Attempt.ID, uuid.NewV4().String(), map[string]any{
+		"outcome": "recommended",
+		"recommendation": map[string]any{
+			"classification":     domain.BlockCauseReviewRoundLimitFailed,
+			"cause_summary":      "Revmux round 1 reached the configured limit with 1 major finding.",
+			"recommended_action": domain.BlockActionIncreaseReviewLimitOrFixManually,
+			"action_summary":     "Inspect the finding via artelctl requests review and decide whether to fix locally or raise max_rounds.",
+			"options":            []map[string]string{{"label": "Inspect finding", "summary": "Read review details and inspect local worktree."}},
+			"evidence_refs":      []string{"review:" + rv1ID},
+		},
+	}, 200))
+	if finished.Reaction.State != domain.BlockReactionStateRecommended || finished.Reaction.Recommendation == nil || !finished.Reaction.Recommendation.AdvisoryOnly {
+		t.Fatalf("unexpected finished reaction: %+v", finished)
+	}
+	ownerList := workDecode[store.BlockReactionPage](t, f.call(f.owner, "GET", "/acp/v1/block-reactions?request_id="+req1ID+"&state=recommended", "", nil, 200))
+	if len(ownerList.Reactions) != 1 || ownerList.Reactions[0].Recommendation == nil {
+		t.Fatalf("unexpected owner reaction list: %+v", ownerList)
+	}
+	ownerDet := workDecode[domain.BlockReactionDetail](t, f.call(f.owner, "GET", "/acp/v1/block-reactions/"+r.ID, "", nil, 200))
+	if ownerDet.Reaction.Recommendation == nil || ownerDet.Reaction.Recommendation.RecommendedAction != domain.BlockActionIncreaseReviewLimitOrFixManually {
+		t.Fatalf("unexpected owner reaction detail: %+v", ownerDet)
+	}
+	return r.ID
+}
+
+func TestBlockReactionsHTTPStreamEventsRecoveryAndOpenAPIContract(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: strings.Repeat("e", 64)}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	f.project, _, _ = gitEventProject(t, f.store)
+	f.call(f.owner, "PATCH", "/v1/projects/"+f.project, uuid.NewV4().String(), map[string]any{
+		"review_mode": "revmux", "expected_version": 1,
+	}, 200)
+
+	req1ID, coord1, _, _, _, rv1 := seedBlockedReviewRequest(t, &f, "CONFIDENTIAL_GOAL_REQ1")
+	req2ID, _, _, _, _, _ := seedBlockedReviewRequest(t, &f, "CONFIDENTIAL_GOAL_REQ2")
+
+	f.call(coord1, "POST", "/acp/v1/requests/"+req1ID+"/decisions", uuid.NewV4().String(), map[string]any{
+		"question": "CONFIDENTIAL_DECISION_Q", "scope": "scope", "options": []string{"A", "B"}, "recommendation": "A",
+	}, 200)
+	f.call(f.owner, "PUT", "/acp/v1/requests/"+req1ID+"/notification-binding", uuid.NewV4().String(), map[string]any{
+		"client": "agterm", "session_id": uuid.NewV4().String(),
+	}, 200)
+
+	handlerToken := strings.Repeat("f", 64)
+	handlerCred := app.RequestCredential{Token: handlerToken}
+	binding := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "POST", "/acp/v1/requests/"+req1ID+"/block-reaction-bindings", uuid.NewV4().String(), map[string]any{
+		"recipient_id": "external-triage", "token_verifier": local.TokenVerifier(handlerToken),
+	}, 200))
+
+	bindListRaw := f.call(f.owner, "GET", "/acp/v1/requests/"+req1ID+"/block-reaction-bindings?status=active&after=0&limit=10", "", nil, 200)
+	if strings.Contains(string(bindListRaw), local.TokenVerifier(handlerToken)) || strings.Contains(string(bindListRaw), handlerToken) {
+		t.Fatalf("binding list leaked verifier/token: %s", bindListRaw)
+	}
+	gotBind := workDecode[domain.BlockReactionBinding](t, f.call(f.owner, "GET", "/acp/v1/block-reaction-bindings/"+binding.ID, "", nil, 200))
+	if gotBind.ID != binding.ID || gotBind.RecipientID != "external-triage" {
+		t.Fatalf("unexpected get binding: %+v", gotBind)
+	}
+
+	evPage := workDecode[store.RequestEventPage](t, f.call(handlerCred, "GET", "/acp/v1/block-reaction-bindings/"+binding.ID+"/events?after=0&limit=50", "", nil, 200))
+	if len(evPage.Events) != 1 || evPage.Events[0].Kind != domain.RequestEventWorkBlocked || evPage.Events[0].RequestID != req1ID || evPage.Events[0].ReviewID != rv1.ID {
+		t.Fatalf("scoped events leaked non-block or other-request events: %+v (req2=%s)", evPage, req2ID)
+	}
+	f.call(handlerCred, "GET", "/acp/v1/block-reaction-bindings/"+binding.ID+"/events?instance_id="+uuid.NewV4().String(), "", nil, 409)
+	f.call(handlerCred, "GET", "/acp/v1/block-reaction-bindings/"+binding.ID+"/events?after=9999", "", nil, 409)
+
+	streamCtx, cancelStream := context.WithCancel(t.Context())
+	defer cancelStream()
+	reqStream := httptest.NewRequestWithContext(streamCtx, "GET", "/acp/v1/block-reaction-bindings/"+binding.ID+"/stream?instance_id="+evPage.InstanceID+"&after=0", nil)
+	reqStream.Host = "127.0.0.1:7331"
+	reqStream.Header.Set("Authorization", "Bearer "+handlerToken)
+	reqStream.Header.Set("Last-Event-ID", "0")
+	rec := &flushCancelRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancelStream}
+	f.handler.ServeHTTP(rec, reqStream)
+	if rec.Code != 200 || rec.Header().Get("X-Artel-Instance-ID") != evPage.InstanceID || rec.Header().Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("scoped stream failed: code=%d headers=%v", rec.Code, rec.Header())
+	}
+	checkRequestContract(t, reqStream)
+
+	reactionID := assertHTTPReactionContextAndRecommendation(t, &f, binding, handlerCred, req1ID, rv1.ID)
+	assertLiveStreamClosesOnRevokeAndResolveContract(t, &f, binding, handlerToken, reactionID, evPage.NextAfter, req2ID)
+}

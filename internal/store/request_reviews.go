@@ -511,6 +511,9 @@ func (t *requestTx) requestReview(in RequestInput, guard *RequestCommitGuard) (d
 	if err := supersedeReviewBlockNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededReviewSuperseded); err != nil {
 		return domain.RequestReview{}, err
 	}
+	if err := supersedeReviewBlockReactionsTx(t.ctx, t.tx, t.RequestID, t.now, domain.BlockReactionSupersededReviewSuperseded); err != nil {
+		return domain.RequestReview{}, err
+	}
 	return rv, nil
 }
 
@@ -585,8 +588,18 @@ func insertReviewBlockedEventTx(ctx context.Context, tx *sql.Tx, requestID, proj
 	}); err != nil {
 		return err
 	}
-	return materializeNotificationForActiveBindingTx(ctx, tx, requestID, now, notificationCandidate{
+	if err := materializeNotificationForActiveBindingTx(ctx, tx, requestID, now, notificationCandidate{
 		Kind:        domain.NotificationKindWorkBlocked,
+		SourceID:    "review:" + reviewID,
+		BlockSource: domain.RequestBlockSourceReview,
+		Participant: participant,
+		ReviewID:    reviewID,
+		ReviewState: string(state),
+		EventID:     eventID,
+	}); err != nil {
+		return err
+	}
+	return materializeBlockReactionsForActiveBindingsTx(ctx, tx, requestID, now, blockReactionCandidate{
 		SourceID:    "review:" + reviewID,
 		BlockSource: domain.RequestBlockSourceReview,
 		Participant: participant,

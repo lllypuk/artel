@@ -62,7 +62,10 @@ var requestEventsSchema string
 //go:embed request_notifications_schema.sql
 var requestNotificationsSchema string
 
-const schemaVersion = 16
+//go:embed block_reactions_schema.sql
+var blockReactionsSchema string
+
+const schemaVersion = 17
 
 type Store struct {
 	db              *sql.DB
@@ -379,6 +382,9 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		return err
 	}
 	if err := migrateRequestNotifications(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateBlockReactions(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{

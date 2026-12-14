@@ -1,0 +1,587 @@
+package store
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+func testTokenVerifier(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	return hex.EncodeToString(sum[:])
+}
+
+func buildV16Database(t *testing.T, path string) Snapshot {
+	t.Helper()
+	before := buildV14Database(t, path)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(t.Context(), requestNotificationsSchema); err != nil {
+		t.Fatal(err)
+	}
+	return before
+}
+
+func mustCreateBlockBinding(t *testing.T, s *Store, reqID, recipient, verifier string) domain.BlockReactionBinding {
+	t.Helper()
+	res, err := s.CreateBlockReactionBinding(t.Context(), reqID, uuid.NewV4().String(), CreateBlockReactionBindingInput{
+		RecipientID:   recipient,
+		TokenVerifier: verifier,
+	})
+	if err != nil {
+		t.Fatalf("CreateBlockReactionBinding: %v", err)
+	}
+	var b domain.BlockReactionBinding
+	if err := json.Unmarshal(res.Body, &b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func mustAckBlockReaction(t *testing.T, s *Store, b domain.BlockReactionBinding, verifier string, r domain.BlockReaction, handlerID string) domain.BlockReaction {
+	t.Helper()
+	res, err := s.AckBlockReaction(t.Context(), b.ID, verifier, r.ID, uuid.NewV4().String(), AckBlockReactionInput{
+		ExpectedVersion: r.Version,
+		HandlerID:       handlerID,
+	})
+	if err != nil {
+		t.Fatalf("AckBlockReaction: %v", err)
+	}
+	var out domain.BlockReaction
+	if err := json.Unmarshal(res.Body, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func mustStartBlockReaction(t *testing.T, s *Store, b domain.BlockReactionBinding, verifier string, r domain.BlockReaction, handlerID string) domain.BlockReactionStartResult {
+	t.Helper()
+	res, err := s.StartBlockReactionAnalysis(t.Context(), b.ID, verifier, r.ID, uuid.NewV4().String(), StartBlockReactionInput{
+		ExpectedVersion: r.Version,
+		HandlerID:       handlerID,
+	})
+	if err != nil {
+		t.Fatalf("StartBlockReactionAnalysis: %v", err)
+	}
+	var out domain.BlockReactionStartResult
+	if err := json.Unmarshal(res.Body, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func mustRecordBlockAttempt(t *testing.T, s *Store, b domain.BlockReactionBinding, verifier, reactionID, attemptID string, in RecordBlockReactionAttemptInput) domain.BlockReactionStartResult {
+	t.Helper()
+	res, err := s.RecordBlockReactionAttempt(t.Context(), b.ID, verifier, reactionID, attemptID, uuid.NewV4().String(), in)
+	if err != nil {
+		t.Fatalf("RecordBlockReactionAttempt: %v", err)
+	}
+	var out domain.BlockReactionStartResult
+	if err := json.Unmarshal(res.Body, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func mustResolveBlockReaction(t *testing.T, s *Store, reactionID string, expectedVer int64, action string) domain.BlockReaction {
+	t.Helper()
+	res, err := s.ResolveBlockReaction(t.Context(), reactionID, uuid.NewV4().String(), ResolveBlockReactionInput{
+		Action:          action,
+		ExpectedVersion: expectedVer,
+	})
+	if err != nil {
+		t.Fatalf("ResolveBlockReaction(%s): %v", action, err)
+	}
+	var out domain.BlockReaction
+	if err := json.Unmarshal(res.Body, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestBlockReactionsMigrationFromV16(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v16.sqlite")
+	before := buildV16Database(t, path)
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 16 {
+		t.Fatalf("expected v16 fixture, got version=%d err=%v", version, err)
+	}
+	_ = db.Close()
+
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("Open v16->v17: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("upgraded version=%d want %d err=%v", version, schemaVersion, err)
+	}
+	after, err := s.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.InstanceID != before.InstanceID {
+		t.Fatalf("instance changed across v16->v17 migration: %s != %s", after.InstanceID, before.InstanceID)
+	}
+}
+
+func TestBlockReactionsOptInLateBindingAndAgtermIndependence(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startWithReadyWorkspace()
+	revSHA := strings.Repeat("a", 40)
+	b.addDoneCard(reqID, revSHA)
+
+	// Bind passive agterm notifications only — NO block-reaction binding yet.
+	agtermSession := uuid.NewV4().String()
+	mustPutBinding(t, b.s, reqID, agtermSession, nil)
+
+	// Exhaust 1-round review limit -> work_blocked emitted.
+	mustRequestReview(t, b, reqID, revSHA, "SENSITIVE_VERIFICATION", "", nil)
+	exit1 := 1
+	claimed := mustClaimReview(t, b.s, b.projectID, 1)
+	mustFinishReview(t, b.s, claimed, ReviewFinish{
+		State:       domain.RequestReviewFailed,
+		ExitCode:    &exit1,
+		GatePassed:  false,
+		GatingCount: 2,
+		Sources:     &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+		Findings: []domain.RequestReviewFinding{
+			{ID: "F1", Severity: "major", Title: "SENSITIVE_FINDING_TITLE", Body: "SENSITIVE_FINDING_BODY", Fix: "SENSITIVE_FIX"},
+			{ID: "F2", Severity: "CRITICAL", Title: "SENSITIVE_FINDING_2", Body: "SENSITIVE_BODY_2"},
+		},
+	}, 1)
+
+	// Passive agterm notification exists, while opt-in block_reactions has ZERO rows until explicitly bound.
+	notifs := mustListNotifs(t, b.s, NotificationQuery{RequestID: reqID, Kind: domain.NotificationKindWorkBlocked})
+	if len(notifs.Notifications) != 1 {
+		t.Fatalf("expected 1 agterm work_blocked notification, got %+v", notifs.Notifications)
+	}
+	emptyReactions, err := b.s.ListBlockReactions(t.Context(), BlockReactionQuery{RequestID: reqID})
+	if err != nil || len(emptyReactions.Reactions) != 0 {
+		t.Fatalf("expected zero block reactions before opt-in binding, got %+v err=%v", emptyReactions, err)
+	}
+
+	// Explicit opt-in late binding materializes the currently active review block without touching agterm notifications.
+	verA := testTokenVerifier("handler-token-a")
+	binding := mustCreateBlockBinding(t, b.s, reqID, "triage-agent-1", verA)
+	if binding.Status != domain.BlockReactionBindingActive || binding.Version != 1 || binding.RecipientID != "triage-agent-1" {
+		t.Fatalf("unexpected binding: %+v", binding)
+	}
+
+	// Duplicate active binding for same (request, recipient) and reused verifier are rejected.
+	if _, err := b.s.CreateBlockReactionBinding(t.Context(), reqID, uuid.NewV4().String(), CreateBlockReactionBindingInput{
+		RecipientID: "triage-agent-1", TokenVerifier: testTokenVerifier("different-token"),
+	}); err == nil {
+		t.Fatal("expected duplicate active (request, recipient) binding to fail")
+	}
+	if _, err := b.s.CreateBlockReactionBinding(t.Context(), reqID, uuid.NewV4().String(), CreateBlockReactionBindingInput{
+		RecipientID: "triage-agent-2", TokenVerifier: verA,
+	}); err == nil {
+		t.Fatal("expected duplicate verifier reuse to fail")
+	}
+
+	page, err := b.s.ListScopedBlockReactions(t.Context(), binding.ID, verA, BlockReactionQuery{ActiveOnly: true})
+	if err != nil || len(page.Reactions) != 1 {
+		t.Fatalf("expected 1 late-materialized review block reaction, got %+v err=%v", page, err)
+	}
+	r := page.Reactions[0]
+	if r.State != domain.BlockReactionStatePending || r.BlockSource != domain.RequestBlockSourceReview ||
+		r.ReviewState != string(domain.RequestReviewFailed) || r.Participant != domain.Coordinator {
+		t.Fatalf("unexpected materialized reaction: %+v", r)
+	}
+
+	// Clear the block via owner message -> pending reaction supersedes; late binding after clear materializes nothing.
+	b.mutate(reqID, domain.RequestOwner, "", "message", RequestInput{
+		Recipient: domain.Coordinator, Text: "Owner inspected and cleared block",
+	})
+	verB := testTokenVerifier("handler-token-b")
+	bindingB := mustCreateBlockBinding(t, b.s, reqID, "triage-agent-2", verB)
+	pageB, err := b.s.ListScopedBlockReactions(t.Context(), bindingB.ID, verB, BlockReactionQuery{})
+	if err != nil || len(pageB.Reactions) != 0 {
+		t.Fatalf("expected zero reactions materialized for already-cleared block, got %+v err=%v", pageB, err)
+	}
+
+	// Agterm notification binding stayed completely independent and untouched.
+	agBind, err := b.s.GetNotificationBinding(t.Context(), reqID)
+	if err != nil || agBind.Status != domain.NotificationBindingActive || agBind.SessionID != agtermSession {
+		t.Fatalf("agterm binding altered unexpectedly: %+v err=%v", agBind, err)
+	}
+}
+
+func assertReviewContextNoLeaks(t *testing.T, ctxData domain.BlockReactionContext) {
+	t.Helper()
+	if ctxData.BlockSource != domain.RequestBlockSourceReview ||
+		ctxData.CauseCode != domain.BlockCauseReviewRoundLimitFailed ||
+		!ctxData.BlockActive ||
+		ctxData.Review == nil ||
+		ctxData.ACP != nil {
+		t.Fatalf("unexpected review context envelope: %+v", ctxData)
+	}
+	rv := ctxData.Review
+	if !rv.RoundLimitReached || rv.Round != 1 || rv.GatingCount != 2 || rv.FindingsCount != 2 ||
+		rv.FindingSeverityCounts["major"] != 1 || rv.FindingSeverityCounts["other"] != 1 || rv.OpenQuestionsCount != 1 {
+		t.Fatalf("unexpected review context details: %+v", rv)
+	}
+	ctxJSON, err := json.Marshal(ctxData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{
+		"SECRET_VERIFICATION", "SECRET_TITLE", "SECRET_BODY",
+		"SECRET_FIX", "SECRET_REASON", "SECRET_SEVERITY_INJECTION", "SECRET_OPEN_QUESTION",
+		"secret/path.go", "Ship reviewed feature",
+	} {
+		if strings.Contains(string(ctxJSON), secret) {
+			t.Fatalf("context leaked sensitive string %q: %s", secret, ctxJSON)
+		}
+	}
+}
+
+func assertACPTimeoutBlockContext(t *testing.T) {
+	t.Helper()
+	b2 := board(t)
+	reqACP := b2.create()
+	verACP := testTokenVerifier("acp-handler-token")
+	bindACP := mustCreateBlockBinding(t, b2.Store, reqACP, "acp-triage", verACP)
+	a, err := b2.ClaimACP(t.Context(), b2.project)
+	if err != nil || a == nil {
+		t.Fatalf("ClaimACP: %+v %v", a, err)
+	}
+	if err := b2.StartACPPrompt(t.Context(), a, "sess-1", "prof-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b2.FinishACPWithObservation(t.Context(), a, "turn timed out", ACPTurnFinish{FailureKind: "timeout"}); err != nil {
+		t.Fatal(err)
+	}
+	acpReactions, err := b2.ListScopedBlockReactions(t.Context(), bindACP.ID, verACP, BlockReactionQuery{ActiveOnly: true})
+	if err != nil || len(acpReactions.Reactions) != 1 {
+		t.Fatalf("expected 1 ACP block reaction, got %+v err=%v", acpReactions, err)
+	}
+	acpCtx, err := b2.GetScopedBlockReactionContext(t.Context(), bindACP.ID, verACP, acpReactions.Reactions[0].ID)
+	if err != nil {
+		t.Fatalf("GetScopedBlockReactionContext(acp): %v", err)
+	}
+	if acpCtx.BlockSource != domain.RequestBlockSourceACP || acpCtx.CauseCode != domain.BlockCauseACPTurnTimeout ||
+		!acpCtx.BlockActive || acpCtx.Review != nil || acpCtx.ACP == nil {
+		t.Fatalf("unexpected ACP block context envelope: %+v", acpCtx)
+	}
+	if acpCtx.ACP.Role != domain.Coordinator || acpCtx.ACP.FailureKind != "timeout" || acpCtx.ACP.TurnOutcome != "timeout" {
+		t.Fatalf("unexpected ACP block details: %+v", acpCtx.ACP)
+	}
+	acpCtxJSON, _ := json.Marshal(acpCtx)
+	if strings.Contains(string(acpCtxJSON), "prof-1") || strings.Contains(string(acpCtxJSON), "sess-1") {
+		t.Fatalf("ACP context leaked profile/session: %s", acpCtxJSON)
+	}
+}
+
+func assertReviewRecommendationNoMutation(t *testing.T, b *reviewStoreBoard, reqID string, binding domain.BlockReactionBinding, ver string, received domain.BlockReaction, reviewID, eventID string) {
+	t.Helper()
+	reqBefore, err := b.s.ReadRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "show", RequestID: reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqBeforeJSON, _ := json.Marshal(reqBefore)
+
+	started := mustStartBlockReaction(t, b.s, binding, ver, received, "worker-1")
+	done := mustRecordBlockAttempt(t, b.s, binding, ver, received.ID, started.Attempt.ID, RecordBlockReactionAttemptInput{
+		Outcome: domain.BlockReactionAttemptRecommended,
+		Recommendation: &domain.BlockRecommendation{
+			Classification:    domain.BlockCauseReviewRoundLimitFailed,
+			CauseSummary:      "Final review round reached the configured round limit with 2 gating findings.",
+			RecommendedAction: domain.BlockActionIncreaseReviewLimitOrFixManually,
+			ActionSummary:     "Inspect the latest review findings via owner CLI, apply fixes or adjust max_rounds, then send coordinator an owner message.",
+			Options: []domain.BlockRecommendationOption{
+				{Label: "Inspect and fix locally", Summary: "Review the 2 gating findings and apply targeted fixes before resuming."},
+				{Label: "Raise review limit", Summary: "Increase configured max_rounds and explicitly wake coordinator."},
+			},
+			EvidenceRefs: []string{"review:" + reviewID, "event:" + eventID},
+		},
+	})
+	if done.Reaction.State != domain.BlockReactionStateRecommended || done.Reaction.Recommendation == nil || !done.Reaction.Recommendation.AdvisoryOnly {
+		t.Fatalf("unexpected recommended result: %+v", done)
+	}
+	ownerDetail, err := b.s.GetBlockReactionPage(t.Context(), received.ID, BlockReactionDetailQuery{})
+	if err != nil || ownerDetail.Reaction.State != domain.BlockReactionStateRecommended || len(ownerDetail.Attempts) != 1 {
+		t.Fatalf("unexpected owner detail: %+v err=%v", ownerDetail, err)
+	}
+	reqAfter, err := b.s.ReadRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "show", RequestID: reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqAfterJSON, _ := json.Marshal(reqAfter)
+	if string(reqBeforeJSON) != string(reqAfterJSON) {
+		t.Fatalf("advisory recommendation mutated underlying request:\nbefore=%s\nafter=%s", reqBeforeJSON, reqAfterJSON)
+	}
+	var coordPhase string
+	if err := b.s.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant='coordinator'", reqID).Scan(&coordPhase); err != nil || coordPhase != "blocked" {
+		t.Fatalf("coordinator should remain blocked after advisory recommendation, got phase=%q err=%v", coordPhase, err)
+	}
+}
+
+func TestBlockReactionsThreeStageLifecycleAndTypedContext(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
+	reqID := b.startWithReadyWorkspace()
+	revSHA := strings.Repeat("b", 40)
+	b.addDoneCard(reqID, revSHA)
+
+	ver := testTokenVerifier("triage-secret-token-1")
+	binding := mustCreateBlockBinding(t, b.s, reqID, "triage-agent", ver)
+
+	mustRequestReview(t, b, reqID, revSHA, "SECRET_VERIFICATION_PROSE", "", nil)
+	exit1 := 1
+	claimed := mustClaimReview(t, b.s, b.projectID, 1)
+	rv := mustFinishReview(t, b.s, claimed, ReviewFinish{
+		State:       domain.RequestReviewFailed,
+		ExitCode:    &exit1,
+		GatePassed:  false,
+		GatingCount: 2,
+		Sources:     &domain.RequestReviewSources{Expected: 3, Reported: 3, Degraded: []string{}},
+		Findings: []domain.RequestReviewFinding{
+			{ID: "F1", File: "secret/path.go", Severity: "major", Title: "SECRET_TITLE_1", Body: "SECRET_BODY_1", Fix: "SECRET_FIX_1", Reason: "SECRET_REASON_1"},
+			{ID: "F2", File: "secret/other.go", Severity: "SECRET_SEVERITY_INJECTION", Title: "SECRET_TITLE_2", Body: "SECRET_BODY_2"},
+		},
+		OpenQuestions: []domain.RequestReviewOpenQuestion{{Question: "SECRET_OPEN_QUESTION"}},
+	}, 1)
+
+	evPage, err := b.s.ScopedBlockReactionEvents(t.Context(), binding.ID, ver, ScopedBlockReactionEventQuery{})
+	if err != nil || len(evPage.Events) != 1 || evPage.Events[0].Kind != domain.RequestEventWorkBlocked || evPage.Events[0].ReviewID != rv.ID {
+		t.Fatalf("unexpected scoped events: %+v err=%v", evPage, err)
+	}
+	listPage, err := b.s.ListScopedBlockReactions(t.Context(), binding.ID, ver, BlockReactionQuery{ActiveOnly: true})
+	if err != nil || len(listPage.Reactions) != 1 {
+		t.Fatalf("expected 1 reaction, got %+v err=%v", listPage, err)
+	}
+	r := listPage.Reactions[0]
+
+	if _, err := b.s.StartBlockReactionAnalysis(t.Context(), binding.ID, ver, r.ID, uuid.NewV4().String(), StartBlockReactionInput{
+		ExpectedVersion: r.Version, HandlerID: "worker-1",
+	}); err == nil {
+		t.Fatal("expected start directly from pending to be rejected")
+	}
+
+	ackKey := uuid.NewV4().String()
+	ackRes1, err := b.s.AckBlockReaction(t.Context(), binding.ID, ver, r.ID, ackKey, AckBlockReactionInput{
+		ExpectedVersion: r.Version, HandlerID: "worker-1",
+	})
+	if err != nil {
+		t.Fatalf("AckBlockReaction: %v", err)
+	}
+	ackRes2, err := b.s.AckBlockReaction(t.Context(), binding.ID, ver, r.ID, ackKey, AckBlockReactionInput{
+		ExpectedVersion: r.Version, HandlerID: "worker-1",
+	})
+	if err != nil || string(ackRes1.Body) != string(ackRes2.Body) {
+		t.Fatalf("expected exact idempotent ack replay: err=%v", err)
+	}
+	var received domain.BlockReaction
+	if err := json.Unmarshal(ackRes1.Body, &received); err != nil {
+		t.Fatal(err)
+	}
+	if received.State != domain.BlockReactionStateReceived || received.ReceivedAt == nil || received.AnalysisStartedAt != nil || received.Recommendation != nil {
+		t.Fatalf("unexpected received state: %+v", received)
+	}
+
+	ctxData, err := b.s.GetScopedBlockReactionContext(t.Context(), binding.ID, ver, r.ID)
+	if err != nil {
+		t.Fatalf("GetScopedBlockReactionContext: %v", err)
+	}
+	assertReviewContextNoLeaks(t, ctxData)
+	assertReviewRecommendationNoMutation(t, b, reqID, binding, ver, received, rv.ID, evPage.Events[0].EventID)
+	assertACPTimeoutBlockContext(t)
+}
+
+func TestBlockReactionsConcurrencyDeduplicationAndClearedBlockGuards(t *testing.T) {
+	b := board(t)
+	reqID := b.create()
+	verA := testTokenVerifier("recipient-a-token")
+	verB := testTokenVerifier("recipient-b-token")
+	bindA := mustCreateBlockBinding(t, b.Store, reqID, "recipient-a", verA)
+	bindB := mustCreateBlockBinding(t, b.Store, reqID, "recipient-b", verB)
+
+	// Block coordinator via ACP stall.
+	a, err := b.ClaimACP(t.Context(), b.project)
+	if err != nil || a == nil {
+		t.Fatal(err)
+	}
+	if err := b.StartACPPrompt(t.Context(), a, "s1", "p1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.FinishACPWithObservation(t.Context(), a, "", ACPTurnFinish{FailureKind: "no_handoff"}); err != nil {
+		t.Fatal(err)
+	}
+
+	pageA, err := b.ListScopedBlockReactions(t.Context(), bindA.ID, verA, BlockReactionQuery{})
+	if err != nil || len(pageA.Reactions) != 1 {
+		t.Fatalf("expected 1 reaction for A, got %+v err=%v", pageA, err)
+	}
+	pageB, err := b.ListScopedBlockReactions(t.Context(), bindB.ID, verB, BlockReactionQuery{})
+	if err != nil || len(pageB.Reactions) != 1 {
+		t.Fatalf("expected 1 reaction for B, got %+v err=%v", pageB, err)
+	}
+	rA := pageA.Reactions[0]
+	rB := pageB.Reactions[0]
+
+	// Cross-recipient isolation: A cannot read, ack, or inspect context of B's reaction.
+	if _, err := b.GetScopedBlockReactionPage(t.Context(), bindA.ID, verA, rB.ID, BlockReactionDetailQuery{}); err == nil {
+		t.Fatal("expected cross-recipient GetScopedBlockReactionPage to fail")
+	}
+	if _, err := b.GetScopedBlockReactionContext(t.Context(), bindA.ID, verA, rB.ID); err == nil {
+		t.Fatal("expected cross-recipient GetScopedBlockReactionContext to fail")
+	}
+	if _, err := b.AckBlockReaction(t.Context(), bindA.ID, verA, rB.ID, uuid.NewV4().String(), AckBlockReactionInput{ExpectedVersion: rB.Version}); err == nil {
+		t.Fatal("expected cross-recipient AckBlockReaction to fail")
+	}
+
+	// Ack A, verify stale expected_version fails.
+	rAAck := mustAckBlockReaction(t, b.Store, bindA, verA, rA, "hA")
+	if _, err := b.AckBlockReaction(t.Context(), bindA.ID, verA, rA.ID, uuid.NewV4().String(), AckBlockReactionInput{ExpectedVersion: rA.Version}); err == nil {
+		t.Fatal("expected duplicate/stale ack to fail")
+	}
+	rAStart := mustStartBlockReaction(t, b.Store, bindA, verA, rAAck, "hA")
+	// Ack B so B is in received (not yet analyzing).
+	rBAck := mustAckBlockReaction(t, b.Store, bindB, verB, rB, "hB")
+
+	// Owner clears the coordinator block while A is analyzing and B is received.
+	b.act(reqID, domain.RequestOwner, "", "message", RequestInput{
+		Recipient: domain.Coordinator, Text: "Cleared block",
+	})
+
+	// B (received) MUST be immediately superseded and cannot start analysis!
+	detailB, err := b.GetBlockReactionPage(t.Context(), rB.ID, BlockReactionDetailQuery{})
+	if err != nil || detailB.Reaction.State != domain.BlockReactionStateSuperseded || detailB.Reaction.SupersededReason != domain.BlockReactionSupersededBlockCleared {
+		t.Fatalf("expected B to be superseded on block clear, got %+v err=%v", detailB.Reaction, err)
+	}
+	if _, err := b.StartBlockReactionAnalysis(t.Context(), bindB.ID, verB, rB.ID, uuid.NewV4().String(), StartBlockReactionInput{ExpectedVersion: rBAck.Version}); err == nil {
+		t.Fatal("expected start on cleared block to fail")
+	}
+
+	// A (analyzing) finishes concurrently with recommendation -> transitions cleanly to superseded without publishing stale recommendation!
+	finA := mustRecordBlockAttempt(t, b.Store, bindA, verA, rA.ID, rAStart.Attempt.ID, RecordBlockReactionAttemptInput{
+		Outcome: domain.BlockReactionAttemptRecommended,
+		Recommendation: &domain.BlockRecommendation{
+			Classification:    domain.BlockCauseACPTurnStalled,
+			CauseSummary:      "Stale summary after clear",
+			RecommendedAction: domain.BlockActionInspectACPBlock,
+			ActionSummary:     "Stale action",
+		},
+	})
+	if finA.Reaction.State != domain.BlockReactionStateSuperseded || finA.Reaction.Recommendation != nil || finA.Attempt.State != domain.BlockReactionAttemptSuperseded {
+		t.Fatalf("expected concurrent completion after block clear to become superseded without recommendation, got %+v", finA)
+	}
+}
+
+func assertRevocationFencingAndRebind(t *testing.T, b workBoard, reqID string, binding domain.BlockReactionBinding, ver string, reactionID string) {
+	t.Helper()
+	revRes, err := b.RevokeBlockReactionBinding(t.Context(), binding.ID, uuid.NewV4().String(), &binding.Version)
+	if err != nil {
+		t.Fatalf("RevokeBlockReactionBinding: %v", err)
+	}
+	var revoked domain.BlockReactionBinding
+	if err := json.Unmarshal(revRes.Body, &revoked); err != nil {
+		t.Fatal(err)
+	}
+	if revoked.Status != domain.BlockReactionBindingRevoked || revoked.RevokedAt == nil {
+		t.Fatalf("unexpected revoked binding: %+v", revoked)
+	}
+	if _, err := b.ListScopedBlockReactions(t.Context(), binding.ID, ver, BlockReactionQuery{}); err == nil {
+		t.Fatal("expected revoked binding scoped list to fail")
+	}
+	if _, err := b.ScopedBlockReactionEvents(t.Context(), binding.ID, ver, ScopedBlockReactionEventQuery{}); err == nil {
+		t.Fatal("expected revoked binding scoped events to fail")
+	}
+	if _, err := b.GetScopedBlockReactionContext(t.Context(), binding.ID, ver, reactionID); err == nil {
+		t.Fatal("expected revoked binding context read to fail")
+	}
+	afterRev, err := b.GetBlockReactionPage(t.Context(), reactionID, BlockReactionDetailQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ResolveBlockReaction(t.Context(), reactionID, uuid.NewV4().String(), ResolveBlockReactionInput{
+		Action: domain.BlockReactionResolveReceived, ExpectedVersion: afterRev.Reaction.Version,
+	}); err == nil {
+		t.Fatal("expected resolve(received) on revoked binding to fail")
+	}
+	dismissed := mustResolveBlockReaction(t, b.Store, reactionID, afterRev.Reaction.Version, domain.BlockReactionResolveDismissed)
+	if dismissed.State != domain.BlockReactionStateDismissed || dismissed.DismissedAt == nil {
+		t.Fatalf("expected dismissed state, got %+v", dismissed)
+	}
+	if _, err := b.CreateBlockReactionBinding(t.Context(), reqID, uuid.NewV4().String(), CreateBlockReactionBindingInput{
+		RecipientID: "recovery-agent", TokenVerifier: ver,
+	}); err == nil {
+		t.Fatal("expected reusing revoked token verifier to fail")
+	}
+	ver2 := testTokenVerifier("recovery-handler-token-2")
+	rebound := mustCreateBlockBinding(t, b.Store, reqID, "recovery-agent", ver2)
+	if rebound.ID == binding.ID || rebound.Status != domain.BlockReactionBindingActive {
+		t.Fatalf("expected fresh active binding after revoke, got %+v", rebound)
+	}
+}
+
+func TestBlockReactionsUnknownOutcomeRestartRecoveryAndRevocation(t *testing.T) {
+	b := board(t)
+	reqID := b.create()
+	ver := testTokenVerifier("recovery-handler-token")
+	binding := mustCreateBlockBinding(t, b.Store, reqID, "recovery-agent", ver)
+
+	a, err := b.ClaimACP(t.Context(), b.project)
+	if err != nil || a == nil {
+		t.Fatal(err)
+	}
+	if err := b.FinishACPWithObservation(t.Context(), a, "spawn failed", ACPTurnFinish{FailureKind: "spawn"}); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := b.ListScopedBlockReactions(t.Context(), binding.ID, ver, BlockReactionQuery{ActiveOnly: true})
+	if err != nil || len(page.Reactions) != 1 {
+		t.Fatalf("expected 1 reaction, got %+v err=%v", page, err)
+	}
+	r := mustAckBlockReaction(t, b.Store, binding, ver, page.Reactions[0], "h1")
+
+	s1 := mustStartBlockReaction(t, b.Store, binding, ver, r, "h1")
+	f1 := mustRecordBlockAttempt(t, b.Store, binding, ver, r.ID, s1.Attempt.ID, RecordBlockReactionAttemptInput{
+		Outcome:       domain.BlockReactionAttemptRetryableFailure,
+		FailureReason: domain.BlockReactionFailureAnalyzerUnavailable,
+	})
+	if f1.Reaction.State != domain.BlockReactionStateReceived || f1.Reaction.LastFailureReason != domain.BlockReactionFailureAnalyzerUnavailable {
+		t.Fatalf("expected retryable_failure -> received, got %+v", f1)
+	}
+
+	s2 := mustStartBlockReaction(t, b.Store, binding, ver, f1.Reaction, "h1")
+	if err := b.RecoverBlockReactions(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	afterRec, err := b.GetBlockReactionPage(t.Context(), r.ID, BlockReactionDetailQuery{})
+	if err != nil || afterRec.Reaction.State != domain.BlockReactionStateUnknown || afterRec.Reaction.UnknownReason != domain.BlockReactionUnknownDaemonRestart {
+		t.Fatalf("expected unknown(daemon_restart) after recovery, got %+v err=%v", afterRec, err)
+	}
+	if _, err := b.RecordBlockReactionAttempt(t.Context(), binding.ID, ver, r.ID, s2.Attempt.ID, uuid.NewV4().String(), RecordBlockReactionAttemptInput{
+		Outcome: domain.BlockReactionAttemptUnknown, UnknownReason: domain.BlockReactionUnknownTimeout,
+	}); err == nil {
+		t.Fatal("expected stale pre-restart attempt completion to fail")
+	}
+
+	requeued := mustResolveBlockReaction(t, b.Store, r.ID, afterRec.Reaction.Version, domain.BlockReactionResolveReceived)
+	if requeued.State != domain.BlockReactionStateReceived || requeued.Resolution != domain.BlockReactionResolveReceived {
+		t.Fatalf("expected resolved received, got %+v", requeued)
+	}
+	s3 := mustStartBlockReaction(t, b.Store, binding, ver, requeued, "h2")
+	fenced := mustResolveBlockReaction(t, b.Store, r.ID, s3.Reaction.Version, domain.BlockReactionResolveUnknown)
+	if fenced.State != domain.BlockReactionStateUnknown || fenced.UnknownReason != domain.BlockReactionUnknownAbandonedAttempt {
+		t.Fatalf("expected fenced unknown(abandoned_attempt), got %+v", fenced)
+	}
+	assertRevocationFencingAndRebind(t, b, reqID, binding, ver, r.ID)
+}
