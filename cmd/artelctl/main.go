@@ -19,7 +19,7 @@ func run(args []string, out, errOut io.Writer) int {
 	if len(args) == 1 {
 		switch args[0] {
 		case "--help", "-h":
-			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | notifications --help | stats project|request|task|agents [flags]")
+			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | notifications --help | block-reactions --help | stats project|request|task|agents [flags]")
 		case "--version":
 			return printOutput(out, "artelctl 0.1.0-dev")
 		}
@@ -32,6 +32,8 @@ func run(args []string, out, errOut io.Writer) int {
 			return requests(args[1:], out, errOut)
 		case "notifications":
 			return notificationsCmd(args[1:], out, errOut)
+		case "block-reactions":
+			return blockReactionsCmd(args[1:], out, errOut)
 		case "stats":
 			return stats(args[1:], out, errOut)
 		case "observer":
@@ -46,7 +48,7 @@ func run(args []string, out, errOut io.Writer) int {
 			return diagnostic(args, out, errOut)
 		}
 	}
-	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, status, snapshot, observer, delivery, results, reviews, projects, requests, notifications or stats")
+	_, _ = fmt.Fprintln(errOut, "artelctl: expected --help, --version, status, snapshot, observer, delivery, results, reviews, projects, requests, notifications, block-reactions or stats")
 	return 2
 }
 

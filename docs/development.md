@@ -370,6 +370,80 @@ If the receiver loses a claim response before calling the adapter, it retries th
 
 When a notification is reported in `delivering` by another receiver or prior run — or in `unknown` after interruption or `daemon_restart` — or when a filtered receiver emits `session_blocked` pointing to a foreign `blocking_notification_id`, the original `artelctl notifications receive` process or its `agtermctl notify` child process may still be executing, and fencing or resolving does NOT stop a running process (if another healthy receiver is still delivering that blocker, wait for it to complete while `pending` retries automatically with backoff). **First confirm that the original `artelctl notifications receive` process and any `agtermctl notify` child for that attempt (or blocker inspected via `notifications show --notification <BLOCKING_ID>`) have exited** before running `resolve --action unknown`, before checking `agterm` session state, and before running `resolve --action pending` on either the same active binding or a rebound replacement binding. Next, inspect `agterm` session state and `notifications details`, refresh `notifications show`, and `resolve` to `queued`, `confirmed`, `dismissed`, or `pending` (which also releases any held `daemon_restart` session reservation). **Always verify that the notification was not already delivered before running `resolve --action pending`** (`--action pending` is rejected once the underlying source is inactive — for example, an answered decision, a cleared block, or a closed request for `decision_requested` / `work_blocked` — whereas an active `request_completed` notification on a closed request stays explicitly recoverable via `--action pending`; after unbind/rebind, first `bind` the active `agterm` session, confirm prior process exit and non-delivery, and then run `resolve --action pending` on the old `unknown` notification to supersede it and create one replacement on the active binding).
 
+### Terminal-independent block reaction (Epic 4a)
+
+Because passive `agterm` `notify_only` alerts (`queued`) do not prove that a blocked request was inspected, Epic 4a provides a separate, explicit opt-in block-reaction channel for recorded unresolved `work_blocked` events (`artelctl block-reactions`). It operates independently of any terminal (`agterm`), preserves `notifications` (`notify_only`) and manual Pi completely untouched, and uses strictly scoped per-binding credentials instead of owner credentials.
+
+#### First-run setup and headless external agent
+
+1. **Bind one explicit external recipient to one open request (owner-only)**:
+
+```sh
+BINDING_JSON=$("$ARTELCTL" block-reactions bind \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --request "$REQUEST" --recipient external-triage \
+  --binding-token-file "$ARTEL_TMP/private/block-triage.token")
+BINDING=$(printf '%s\n' "$BINDING_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+```
+
+`block-reactions bind` generates a dedicated 32-byte random secret into `--binding-token-file` (`0600` inside a `0700` no-symlink directory, refusing existing files unless `--request-id` is passed for an idempotent retry, and refusing the owner token path), never prints the secret or its verifier to stdout/stderr, and sends only the SHA-256 `token_verifier` to `arteld`. On confirmed 4xx rejection it removes a freshly created token file; on a transient network error it preserves the file and prints the retry `--request-id`. Active unresolved `work_blocked` states on the request are materialized atomically on late bind; cleared or already-closed requests are not re-triggered. Inspect bindings with `block-reactions bindings --request "$REQUEST"` or `block-reactions binding --binding "$BINDING"`.
+
+2. **Run the long-lived headless external agent (no terminal, no owner credential)**:
+
+```sh
+"$ARTELCTL" block-reactions agent \
+  --endpoint "$ARTEL_ENDPOINT" \
+  --binding "$BINDING" \
+  --binding-token-file "$ARTEL_TMP/private/block-triage.token" \
+  --cursor-file "$ARTEL_TMP/private/block-triage.cursor.json" \
+  --handler-id external-triage \
+  --retry-interval 5s --analyze-timeout 15s
+```
+
+`block-reactions agent` accepts ONLY `--binding` and `--binding-token-file` (it rejects `--token-file`, has no XDG owner-token default, and requires no TTY, `TERM`, or `AGTERM_*`). It subscribes to the binding-scoped SSE stream `GET /acp/v1/block-reaction-bindings/{binding}/stream` with `Last-Event-ID` and a private `0600` cursor file bound to `(instance_id, binding_id)`, reconciles active reactions on startup, reconnect, and `--retry-interval`, and separates receipt (`ack`: `pending -> received`) from analysis (`start`: `received -> analyzing` + `DeterministicAnalyzer` + `attempts/{attempt}`). Before acknowledging or starting analysis it checks live `block_active` from the sanitized typed context endpoint (`/context`), skipping cleared blocks (`superseded`) and deduplicating SSE replays without extra calls. All NDJSON output is privacy-safe (identifiers, states, cause codes, and static recovery commands only).
+
+3. **Read status, attempt history, and the advisory recommendation (owner-only)**:
+
+```sh
+"$ARTELCTL" block-reactions list --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --request "$REQUEST"
+"$ARTELCTL" block-reactions show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --reaction "$REACTION"
+"$ARTELCTL" block-reactions show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --reaction "$REACTION" --format text
+```
+
+`block-reactions show` returns structured JSON by default (`--format json`, including bounded attempt pagination via `--attempts-after` / `--attempts-limit` and `recovery` guidance when `analyzing` or `unknown`) and a terminal-safe human-readable summary with `--format text` (classification, cause summary, recommended action, owner options, `evidence_refs`, and explicit `Advisory only: true` notice).
+
+4. **Recover stuck `analyzing` or `unknown` reactions and revoke bindings (owner-only)**:
+
+- On daemon restart while `analyzing` (`RecoverBlockReactions` -> `unknown`/`daemon_restart`) or on handler timeout/interruption (`unknown`), the agent never auto-retries blindly and emits one deduplicated `recovery_required` NDJSON event.
+- First confirm the external `block-reactions agent` process for that attempt has exited, inspect `block-reactions show --reaction "$REACTION"`, and then run:
+
+```sh
+# Fence a stuck analyzing reaction to unknown:
+"$ARTELCTL" block-reactions resolve --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --reaction "$REACTION" --action unknown --expected-version 2
+# Explicitly authorize one new analysis attempt (only while binding and block remain active):
+"$ARTELCTL" block-reactions resolve --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --reaction "$REACTION" --action received --expected-version 3
+# Or dismiss an unknown reaction without re-running analysis:
+"$ARTELCTL" block-reactions resolve --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --reaction "$REACTION" --action dismissed --expected-version 3
+```
+
+- Revoke an active binding at any time:
+
+```sh
+"$ARTELCTL" block-reactions revoke --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --binding "$BINDING" --expected-version 1
+```
+
+Revocation immediately closes the scoped SSE stream and causes all 8 scoped endpoints to return `401` (terminating the live agent cleanly), supersedes unstarted `pending`/`received` reactions, and keeps already-recorded `recommended` results readable by the owner.
+
+#### Block-reaction boundaries, verification, and remaining limitations
+
+- **Strictly advisory and read-only toward request work**: The external handler receives only typed cause metadata (`block_source`: `review` vs `acp`, 10 typed `cause_code`s, round/finding/source counts or ACP turn phase/outcome/failure_kind) — never goal text, channel dialogue, decision prose, review finding bodies, file paths, profiles, or secrets. Submitting a recommendation (`advisory_only: true`) never mutates requests, cards, reviews, channel messages, assignments, or Git worktrees, never injects into Codex, never bypasses `revmux` round limits, and never auto-restarts development.
+- **Built-in analyzer and ACP boundary**: `block-reactions agent` ships with a deterministic rule-based analyzer over the real typed context (`DeterministicAnalyzer`) and spawns zero nested models. Any future automated model-backed triage stays on Artel's unified ACP path.
+- **Isolated acceptance**: `make test-block-reactions-e2e` exercises the full flow on isolated fake ACP/`revmux` substitutes and a loopback SSE proxy (exhausted revmux round limit `review_round_limit_failed` vs ACP stall `acp_turn_stalled`, zero work mutation and zero canary leakage, SSE drop + duplicate frame replay dedup, `SIGKILL` during `analyzing` -> `unknown`/`daemon_restart` -> owner `resolve`, cleared block -> `superseded` with zero attempts, full `401` auth isolation matrix, live revocation disconnect, and intact `agterm` notification binding). Live-pilot observation with real models remains a separate step.
+
 ### Business metrics and live monitoring
 
 `artelctl stats` reads live operational state (running, queued, waiting for owner decisions, blocked assignments, dependency-waiting cards) alongside historical flow, quality, autonomy, reliability, and nullable usage/cost projections from the owner-only `/v1/stats/...` endpoints in [`api/openapi.yaml`](../api/openapi.yaml). Full metric definitions, period `[from, to)` rules, coverage fields, and JSON examples are documented in [Business Metrics Semantics](metrics.md).
@@ -722,9 +796,9 @@ the entry point when ralphex archives a plan.
 - `internal/app/acp.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree`, `internal/revmuxrun`: claim ready reviews and ACP assignments one slot at a time per configured project, serialize per-request Git branch and linked worktree preparation (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, and `request_reviews` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
-- `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`: validation and transactional
-  SQLite ownership (schema v16, with durable `request_events` and client-agnostic `request_notifications` / bindings / attempts alongside request and manual store state). Immediate transactions commit mutation, event and receipt
-  together. CAS protects task/project/queue/binding/notification versions; no-op does not append events.
+- `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`, `internal/blockreactions`: validation and transactional
+  SQLite ownership (schema v17, with durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, and isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts` alongside request and manual store state). Immediate transactions commit mutation, event and receipt
+  together. CAS protects task/project/queue/binding/notification/reaction versions; no-op does not append events.
   WAL/FULL and versioned migrations preserve confirmed state across restarts;
   incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
 - `internal/api`, `api/openapi.yaml`: authenticated CRUD/snapshot/history/SSE.
@@ -745,7 +819,7 @@ For an uncertain mutation, retry with its original idempotency key and payload. 
 For the private pilot, build from the checkout with `make build`. Run `build/bin/arteld` in the foreground and use `build/bin/artelctl` from a second shell. Manual Pi observation requires the separately built extension and a compatible Pi. An ACP role uses the adapter configured for that project.
 
 Run `make check` locally for full acceptance. The Go CI job checks formatting, lint, tests, races and compilation. Publication, installation and deployment require the owner's separate decision.
-The ACP pilot schedules local request assignments. External passive notifications currently target `agterm` strictly in local `notify_only` mode via `artelctl notifications receive` (opaque signals via `agtermctl notify --target`, zero sensitive text in argv/banners/logs, exit `0` records `queued` rather than seen/confirmed, and live-session pilot evaluation remains separate). Remote access, automatic MR verification and deployment remain outside the implemented contract.
+The ACP pilot schedules local request assignments. External passive notifications currently target `agterm` strictly in local `notify_only` mode via `artelctl notifications receive` (opaque signals via `agtermctl notify --target`, zero sensitive text in argv/banners/logs, exit `0` records `queued` rather than seen/confirmed, and live-session pilot evaluation remains separate). Terminal-independent block reaction (Epic 4a) runs opt-in scoped external agents via `artelctl block-reactions bind|agent|list|show|resolve|revoke` using deterministic advisory analysis over typed cause metadata (`make test-block-reactions-e2e`), without mutating underlying request work or bypassing `revmux` limits; live-pilot evaluation remains separate. Remote access, automatic MR verification and deployment remain outside the implemented contract.
 Events/receipts are not pruned; snapshots are complete with a 32 MiB limit, and
 mutations currently load/persist the full store snapshot: this is not a large-scale
 or hardware-failure durability guarantee. External legacy installations/volumes
