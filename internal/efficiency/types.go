@@ -472,9 +472,10 @@ type Bundle struct {
 
 // LoadedArtifact records one loaded input source alongside its parsed kind.
 type LoadedArtifact struct {
-	Source string
-	Kind   string
-	Label  string
+	Source         string
+	Kind           string
+	Label          string
+	BundleEntryKey string
 	// OutcomeHint optionally carries a human-readable outcome label from a bundle.
 	OutcomeHint string
 
@@ -569,6 +570,7 @@ type AggregateTotals struct {
 	Waits                *WaitMetric         `json:"waits"`
 	Reliability          *ReliabilityMetrics `json:"reliability"`
 	RevmuxTokensNote     string              `json:"revmux_tokens_note"`
+	UnaggregatedReason   string              `json:"unaggregated_reason,omitempty"`
 }
 
 // PeriodSliceView describes one non-overlapping [from, to) slice of a request.
@@ -600,24 +602,25 @@ type CardAnalysis struct {
 
 // ReviewRoundSummary describes one revmux round from saved review history.
 type ReviewRoundSummary struct {
-	ID              string         `json:"id"`
-	Round           int            `json:"round"`
-	Cycle           int            `json:"cycle"`
-	Profile         string         `json:"profile"`
-	State           string         `json:"state"`
-	GatePassed      bool           `json:"gate_passed"`
-	GatingCount     int            `json:"gating_count"`
-	FindingsCount   int            `json:"findings_count"`
-	SeverityCounts  map[string]int `json:"severity_counts"`
-	DegradedSources []string       `json:"degraded_sources"`
-	RetryOf         string         `json:"retry_of,omitempty"`
-	StopReason      string         `json:"stop_reason,omitempty"`
-	QueueWaitMS     *int64         `json:"queue_wait_ms"`
-	ExecDurationMS  *int64         `json:"exec_duration_ms"`
-	TotalDurationMS *int64         `json:"total_duration_ms"`
-	CreatedAt       string         `json:"created_at"`
-	StartedAt       string         `json:"started_at,omitempty"`
-	FinishedAt      string         `json:"finished_at,omitempty"`
+	ID                string         `json:"id"`
+	Round             int            `json:"round"`
+	Cycle             int            `json:"cycle"`
+	Profile           string         `json:"profile"`
+	State             string         `json:"state"`
+	GatePassed        bool           `json:"gate_passed"`
+	GatingCount       int            `json:"gating_count"`
+	FindingsCount     int            `json:"findings_count"`
+	FindingsTruncated bool           `json:"findings_truncated,omitempty"`
+	SeverityCounts    map[string]int `json:"severity_counts"`
+	DegradedSources   []string       `json:"degraded_sources"`
+	RetryOf           string         `json:"retry_of,omitempty"`
+	StopReason        string         `json:"stop_reason,omitempty"`
+	QueueWaitMS       *int64         `json:"queue_wait_ms"`
+	ExecDurationMS    *int64         `json:"exec_duration_ms"`
+	TotalDurationMS   *int64         `json:"total_duration_ms"`
+	CreatedAt         string         `json:"created_at"`
+	StartedAt         string         `json:"started_at,omitempty"`
+	FinishedAt        string         `json:"finished_at,omitempty"`
 }
 
 // RequestReviewView aggregates revmux review rounds for one request.
@@ -638,12 +641,14 @@ type RequestReviewView struct {
 	TotalWallDurationMS  *int64               `json:"total_wall_duration_ms"`
 	PaginationIncomplete bool                 `json:"pagination_incomplete"`
 	MissingRoundNumbers  []int                `json:"missing_round_numbers"`
+	MissingRoundCount    int                  `json:"missing_round_count,omitempty"`
 }
 
 // ReworkCostAttribution reports what can and cannot be attributed to rework.
 type ReworkCostAttribution struct {
 	ReworkedCardCount      int           `json:"reworked_card_count"`
 	FirstPassCardCount     int           `json:"first_pass_card_count"`
+	UnclassifiedCardCount  int           `json:"unclassified_card_count,omitempty"`
 	ReworkedCardsDevUsage  *UsageMetrics `json:"reworked_cards_dev_usage"`
 	FirstPassCardsDevUsage *UsageMetrics `json:"first_pass_cards_dev_usage"`
 	ReworkWindowSliceUsage *UsageMetrics `json:"rework_window_slice_usage"`
@@ -724,6 +729,7 @@ type RoleBreakdown struct {
 	Derived          DerivedTokens       `json:"derived"`
 	Effort           *EffortMetric       `json:"effort"`
 	Reliability      *ReliabilityMetrics `json:"reliability"`
+	Note             string              `json:"note,omitempty"`
 }
 
 // ModelBreakdown aggregates contribution by (role, adapter, profile_key, model, level).

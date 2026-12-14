@@ -61,30 +61,31 @@ type requestBucket struct {
 type analysisState struct {
 	inputCount       int
 	projectReports   []LoadedArtifact
+	selectedProjects []*ProjectMetricsReport
 	agentReports     []LoadedArtifact
 	cardReportCount  int
 	reviewRoundCount int
 	transitionCount  int
 	summaryRowCount  int
 
-	buckets      map[string]*requestBucket
-	bucketOrder  []string
-	seenSummary  map[string]SummaryRequestInput
-	primaryModel []AgentGroupStats
-	roleAgents   map[string][]AgentGroupStats
-	warnings     []Warning
-	notDouble    []string
+	buckets       map[string]*requestBucket
+	bucketOrder   []string
+	bundleEntries map[string]*requestBucket
+	seenSummary   map[string]SummaryRequestInput
+	primaryModel  []AgentGroupStats
+	warnings      []Warning
+	notDouble     []string
 }
 
 func newAnalysisState() *analysisState {
 	return &analysisState{
-		buckets:     make(map[string]*requestBucket),
-		seenSummary: make(map[string]SummaryRequestInput),
-		roleAgents:  make(map[string][]AgentGroupStats),
+		buckets:       make(map[string]*requestBucket),
+		bundleEntries: make(map[string]*requestBucket),
+		seenSummary:   make(map[string]SummaryRequestInput),
 	}
 }
 
-func (s *analysisState) getBucket(key, requestID, label, outcomeHint string) *requestBucket {
+func (s *analysisState) getBucket(key, requestID, label, outcomeHint, bundleEntryKey string) *requestBucket {
 	b, ok := s.buckets[key]
 	if !ok {
 		b = &requestBucket{
@@ -100,12 +101,17 @@ func (s *analysisState) getBucket(key, requestID, label, outcomeHint string) *re
 	if b.outcomeHint == "" && outcomeHint != "" {
 		b.outcomeHint = outcomeHint
 	}
+	if bundleEntryKey != "" {
+		s.bundleEntries[bundleEntryKey] = b
+	}
 	return b
 }
 
 func (s *analysisState) ingest(ds *Dataset) {
 	s.inputCount = len(ds.Artifacts)
 	s.notDouble = append(s.notDouble, ds.DedupNotes...)
+	// Pass 1: ingest structured reports, reviews, transitions, and empty pages.
+	var summaries []LoadedArtifact
 	for i := range ds.Artifacts {
 		art := ds.Artifacts[i]
 		switch art.Kind {
@@ -114,28 +120,40 @@ func (s *analysisState) ingest(ds *Dataset) {
 		case "stats_agents":
 			s.agentReports = append(s.agentReports, art)
 		case "stats_request":
-			b := s.getBucket("req:"+art.Request.RequestID, art.Request.RequestID, art.Label, art.OutcomeHint)
+			b := s.getBucket("req:"+art.Request.RequestID, art.Request.RequestID, art.Label, art.OutcomeHint, art.BundleEntryKey)
 			b.reqReports = append(b.reqReports, art)
 		case "stats_task":
 			s.cardReportCount++
-			b := s.getBucket("req:"+art.Card.RequestID, art.Card.RequestID, art.Label, "")
+			b := s.getBucket("req:"+art.Card.RequestID, art.Card.RequestID, art.Label, "", art.BundleEntryKey)
 			b.cardReports = append(b.cardReports, art)
 		case "request_reviews", "request_review":
 			s.reviewRoundCount += len(art.Reviews)
 			for _, rev := range art.Reviews {
-				b := s.getBucket("req:"+rev.RequestID, rev.RequestID, art.Label, "")
+				b := s.getBucket("req:"+rev.RequestID, rev.RequestID, art.Label, "", art.BundleEntryKey)
 				b.reviews = append(b.reviews, rev)
 				b.reviewPages = append(b.reviewPages, art)
 			}
 		case "card_transitions":
 			s.transitionCount += len(art.Transitions)
 			for _, tr := range art.Transitions {
-				b := s.getBucket("req:"+tr.RequestID, tr.RequestID, art.Label, "")
+				b := s.getBucket("req:"+tr.RequestID, tr.RequestID, art.Label, "", art.BundleEntryKey)
 				b.transitions = append(b.transitions, tr)
 			}
+		case "empty_page":
+			if art.NextAfter > 0 {
+				s.warnings = append(s.warnings, Warning{
+					Code:    "incomplete_empty_page_pagination",
+					Scope:   art.Source,
+					Message: fmt.Sprintf("Пустая страница %s содержит next_after=%d; выгрузка может быть неполной.", art.Source, art.NextAfter),
+				})
+			}
 		case "summary_row":
-			s.ingestSummaryRow(art)
+			summaries = append(summaries, art)
 		}
+	}
+	// Pass 2: attach summary rows (linking bundle-entry summaries with their reviews/transitions).
+	for _, art := range summaries {
+		s.ingestSummaryRow(art)
 	}
 }
 
@@ -161,9 +179,21 @@ func (s *analysisState) ingestSummaryRow(art LoadedArtifact) {
 	}
 	s.seenSummary[norm] = row
 	s.summaryRowCount++
-	key := fmt.Sprintf("sum:%03d:%s", s.summaryRowCount, row.Label)
-	b := s.getBucket(key, "", row.Label, row.Outcome)
 	copied := art
+	if art.BundleEntryKey != "" {
+		if existing, ok := s.bundleEntries[art.BundleEntryKey]; ok {
+			existing.summary = &copied
+			if existing.label == "" {
+				existing.label = row.Label
+			}
+			if existing.outcomeHint == "" {
+				existing.outcomeHint = row.Outcome
+			}
+			return
+		}
+	}
+	key := fmt.Sprintf("sum:%03d:%s", s.summaryRowCount, row.Label)
+	b := s.getBucket(key, "", row.Label, row.Outcome, art.BundleEntryKey)
 	b.summary = &copied
 }
 
@@ -206,7 +236,7 @@ func (s *analysisState) buildProjects(report *AnalysisReport) {
 		list := byProject[pid]
 		if len(list) > 1 {
 			sort.Slice(list, func(i, j int) bool {
-				return list[i].Project.Window.AsOf < list[j].Project.Window.AsOf
+				return compareInstants(list[i].Project.Window.AsOf, list[j].Project.Window.AsOf) < 0
 			})
 			s.warnings = append(s.warnings, Warning{
 				Code:    "project_scope_overlap",
@@ -215,6 +245,7 @@ func (s *analysisState) buildProjects(report *AnalysisReport) {
 			})
 		}
 		p := list[len(list)-1].Project
+		s.selectedProjects = append(s.selectedProjects, p)
 		report.Projects = append(report.Projects, ProjectScopeView{
 			ProjectID:   p.ProjectID,
 			Archived:    p.Archived,
@@ -286,8 +317,33 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 	totalUsage := mergeUsage(coordUsage, devUsage)
 	cardReturns := row.CardReturns
 
+	revView := RequestReviewView{
+		RoundsRecorded: row.RevmuxRounds,
+		RoundsKnown:    true,
+		RoundsComplete: true,
+		DetailedRounds: []ReviewRoundSummary{},
+	}
+	if len(b.reviews) > 0 {
+		detailed := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages, true)
+		if detailed.RoundsComplete && detailed.RoundsRecorded != row.RevmuxRounds {
+			s.warnings = append(s.warnings, Warning{
+				Code:    "summary_review_count_mismatch",
+				Scope:   row.Label,
+				Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, а в полной истории reviews=%d; для итогового числа раундов использована полная история reviews.", row.Label, row.RevmuxRounds, detailed.RoundsRecorded),
+			})
+			revView = detailed
+		} else {
+			revView = detailed
+			revView.RoundsRecorded = row.RevmuxRounds
+			revView.RoundsKnown = true
+			revView.RoundsComplete = true
+		}
+	}
+
+	transitions := deduplicateTransitions(b.transitions)
 	ra := RequestAnalysis{
 		Key:         b.key,
+		RequestID:   b.requestID,
 		Label:       row.Label,
 		SourceKind:  "summary_aggregate",
 		Outcome:     normalizeOutcome(row.Outcome),
@@ -297,16 +353,13 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 		Developer:   RoleSnapshot{Usage: devUsage, Derived: computeDerived(devUsage)},
 		CardReturns: &cardReturns,
 		Cards:       []CardAnalysis{},
-		Reviews: RequestReviewView{
-			RoundsRecorded: row.RevmuxRounds,
-			RoundsKnown:    true,
-			RoundsComplete: true,
-			DetailedRounds: []ReviewRoundSummary{},
-		},
+		Reviews:     revView,
 		ReworkAttribution: ReworkCostAttribution{
-			MethodNote: "Сводка содержит только общие агрегаты по ролям без разбивки по карточкам, раундам revmux и периодам [from, to); точная доля расходов на исправления по этому вводу не выделяется.",
+			MethodNote: "Сводка содержит только общие агрегаты по ролям без разбивки по карточкам и периодам [from, to); точная доля расходов на исправления по этому вводу не выделяется.",
 		},
-		Note: row.Note,
+		TransitionCount:   len(transitions),
+		ReturnTransitions: countReturnTransitions(transitions),
+		Note:              row.Note,
 	}
 	ra.DevTokenShare = roleShareRatio(devUsage.TotalTokens, totalUsage.TotalTokens)
 	return ra
@@ -324,16 +377,16 @@ func (s *analysisState) analyzeCardOnlyBucket(b *requestBucket) RequestAnalysis 
 	totalReturns := 0
 	for _, c := range dedupCards {
 		usage = mergeUsage(usage, c.Usage)
-		devEffort = mergeEffort(devEffort, c.DeveloperEffort)
+		devEffort = mergeEffort(devEffort, c.DeveloperEffort, false)
 		totalReturns += c.Quality.ReworkReturns
 		cards = append(cards, CardAnalysis{
 			CardID:                 c.CardID,
 			State:                  c.Flow.State,
-			LeadTimeMS:             c.Flow.LeadTimeMS,
+			LeadTimeMS:             copyInt64Ptr(c.Flow.LeadTimeMS),
 			ReviewSubmissions:      c.Quality.ReviewSubmissions,
 			ReviewReturns:          c.Quality.ReviewReturns,
 			ReworkReturns:          c.Quality.ReworkReturns,
-			FirstPassAccepted:      c.Quality.FirstPassAccepted,
+			FirstPassAccepted:      copyBoolPtr(c.Quality.FirstPassAccepted),
 			DeveloperEffort:        c.DeveloperEffort,
 			Usage:                  c.Usage,
 			Derived:                computeDerived(c.Usage),
@@ -343,8 +396,9 @@ func (s *analysisState) analyzeCardOnlyBucket(b *requestBucket) RequestAnalysis 
 		})
 		s.primaryModel = append(s.primaryModel, c.Agents...)
 	}
-	revView := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages)
-	reworkAttr := s.computeReworkAttribution(b.requestID, cards, nil, revView)
+	revView := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages, false)
+	reworkAttr := s.computeReworkAttribution(cards, nil, revView)
+	transitions := deduplicateTransitions(b.transitions)
 	return RequestAnalysis{
 		Key:               b.key,
 		RequestID:         b.requestID,
@@ -361,8 +415,8 @@ func (s *analysisState) analyzeCardOnlyBucket(b *requestBucket) RequestAnalysis 
 		Cards:             cards,
 		Reviews:           revView,
 		ReworkAttribution: reworkAttr,
-		TransitionCount:   len(b.transitions),
-		ReturnTransitions: countReturnTransitions(b.transitions),
+		TransitionCount:   len(transitions),
+		ReturnTransitions: countReturnTransitions(transitions),
 		Note:              "Входные данные содержат только отчёты stats task (усилия разработчика по карточкам); ходы координатора находятся на уровне запроса и здесь отсутствуют.",
 	}
 }
@@ -372,7 +426,8 @@ func (s *analysisState) analyzeReviewsOnlyBucket(b *requestBucket) RequestAnalys
 	if label == "" {
 		label = b.requestID
 	}
-	revView := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages)
+	revView := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages, false)
+	transitions := deduplicateTransitions(b.transitions)
 	return RequestAnalysis{
 		Key:         b.key,
 		RequestID:   b.requestID,
@@ -388,8 +443,8 @@ func (s *analysisState) analyzeReviewsOnlyBucket(b *requestBucket) RequestAnalys
 		ReworkAttribution: ReworkCostAttribution{
 			MethodNote: "Есть только история ревью без отчётов stats request; расход токенов и ходов ACP неизвестен.",
 		},
-		TransitionCount:   len(b.transitions),
-		ReturnTransitions: countReturnTransitions(b.transitions),
+		TransitionCount:   len(transitions),
+		ReturnTransitions: countReturnTransitions(transitions),
 	}
 }
 
@@ -409,26 +464,21 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 	var quality QualityMetrics
 	var reliability ReliabilityMetrics
 	var agents []AgentGroupStats
+	var cards []CardAnalysis
+	var winCopy MetricsWindow
 
 	if len(slices) > 0 {
 		usage = emptyUsage(0)
 		for _, sl := range slices {
 			usage = mergeUsage(usage, sl.Usage)
-			effort = mergeRoleEffort(effort, sl.Effort)
+			effort = mergeRoleEffort(effort, sl.Effort, true)
 			waits = mergeWaitSum(waits, sl.Waits)
-			quality.ReviewSubmissions += sl.Quality.ReviewSubmissions
-			quality.ReviewReturns += sl.Quality.ReviewReturns
-			quality.ReworkReturns += sl.Quality.ReworkReturns
 			reliability = mergeReliability(reliability, sl.Reliability)
 			agents = append(agents, sl.Agents...)
 		}
-		quality.CompletedCards = primary.Quality.CompletedCards
-		quality.ReviewedCompletedCards = primary.Quality.ReviewedCompletedCards
-		quality.UnreviewedCompletedCards = primary.Quality.UnreviewedCompletedCards
-		quality.FirstPassAcceptedCards = primary.Quality.FirstPassAcceptedCards
-		quality.FirstPassAcceptanceRate = primary.Quality.FirstPassAcceptanceRate
-		quality.CompletedReviewIterations = primary.Quality.CompletedReviewIterations
-		quality.AvgIterationsPerReviewedCard = primary.Quality.AvgIterationsPerReviewedCard
+		quality = mergeQualityAcrossDisjointSlices(slices)
+		cards = mergeCardsAcrossDisjointSlices(slices)
+		winCopy = combinedWindowSpan(slices)
 	} else {
 		usage = primary.Usage
 		effort = primary.Effort
@@ -436,6 +486,11 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		quality = primary.Quality
 		reliability = primary.Reliability
 		agents = primary.Agents
+		cards = make([]CardAnalysis, 0, len(primary.Cards))
+		for _, c := range primary.Cards {
+			cards = append(cards, cardSummaryToAnalysis(c))
+		}
+		winCopy = primary.Window
 	}
 
 	s.primaryModel = append(s.primaryModel, agents...)
@@ -443,32 +498,13 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 	coordEff := effort.Coordinator
 	devEff := effort.Developer
 
-	cards := make([]CardAnalysis, 0, len(primary.Cards))
-	for _, c := range primary.Cards {
-		cards = append(cards, CardAnalysis{
-			CardID:                 c.CardID,
-			State:                  c.State,
-			LeadTimeMS:             c.LeadTimeMS,
-			ReviewSubmissions:      c.Quality.ReviewSubmissions,
-			ReviewReturns:          c.Quality.ReviewReturns,
-			ReworkReturns:          c.Quality.ReworkReturns,
-			FirstPassAccepted:      c.Quality.FirstPassAccepted,
-			DeveloperEffort:        c.DeveloperEffort,
-			Usage:                  c.Usage,
-			Derived:                computeDerived(c.Usage),
-			StageTime:              c.StageTime,
-			QueueTimeInPeriod:      c.QueueTimeInPeriod,
-			DependencyWaitInPeriod: c.DependencyWaitInPeriod,
-		})
-	}
-
-	revView := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages)
+	revView := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages, false)
 	periodViews := buildPeriodSliceViews(slices, subWindows)
-	reworkAttr := s.computeReworkAttribution(b.requestID, cards, periodViews, revView)
+	reworkAttr := s.computeReworkAttribution(cards, periodViews, revView)
+	transitions := deduplicateTransitions(b.transitions)
 
 	returns := quality.ReworkReturns
-	outcome := deriveRequestOutcome(primary, b.outcomeHint, revView)
-	winCopy := primary.Window
+	outcome := deriveRequestOutcome(primary, b.outcomeHint)
 
 	ra := RequestAnalysis{
 		Key:               b.key,
@@ -479,8 +515,8 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		Outcome:           outcome,
 		Window:            &winCopy,
 		PeriodSlices:      periodViews,
-		LeadTimeMS:        primary.Flow.LeadTimeMS,
-		OpenElapsedMS:     primary.Flow.OpenElapsedMS,
+		LeadTimeMS:        copyInt64Ptr(primary.Flow.LeadTimeMS),
+		OpenElapsedMS:     copyInt64Ptr(primary.Flow.OpenElapsedMS),
 		Usage:             usage,
 		Derived:           computeDerived(usage),
 		Coordinator:       RoleSnapshot{Usage: coordUsage, Derived: computeDerived(coordUsage), Effort: &coordEff},
@@ -494,23 +530,28 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		Cards:             cards,
 		Reviews:           revView,
 		ReworkAttribution: reworkAttr,
-		TransitionCount:   len(b.transitions),
-		ReturnTransitions: countReturnTransitions(b.transitions),
+		TransitionCount:   len(transitions),
+		ReturnTransitions: countReturnTransitions(transitions),
 	}
 	ra.DevTokenShare = roleShareRatio(devUsage.TotalTokens, usage.TotalTokens)
 	return ra
 }
 
 // reconcileRequestWindows resolves multiple RequestMetricsReports for one request:
-//   - 1 report -> returns it directly.
-//   - 1 full-lifetime report + bounded [from, to) sub-window(s) -> uses full-lifetime
-//     as primary and keeps bounded slices strictly for rework attribution without summing.
-//   - All pairwise non-overlapping [from, to) slices -> returns all slices for additive
-//     summation plus latest slice for snapshot context.
+//   - 1 report -> if bounded [from, to), also exposes it in subWindows so post-round-1
+//     window estimation works without double-counting totals.
+//   - Full-lifetime report + bounded [from, to) sub-window(s) -> uses latest full-lifetime
+//     as primary and keeps deduplicated bounded slices strictly for window attribution.
+//   - All pairwise non-overlapping [from, to) slices -> chronologically sorted slices for
+//     additive summation, with the latest period as primary snapshot context.
 //   - Overlapping/duplicate snapshots -> emits scope_overlap warning and picks latest as_of.
 func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedArtifact) (*RequestMetricsReport, []*RequestMetricsReport, []*RequestMetricsReport) {
 	if len(arts) == 1 {
-		return arts[0].Request, nil, nil
+		r := arts[0].Request
+		if r.Window.From != nil || r.Window.To != nil {
+			return r, nil, []*RequestMetricsReport{r}
+		}
+		return r, nil, nil
 	}
 	var fullLifetime []*RequestMetricsReport
 	var bounded []*RequestMetricsReport
@@ -521,24 +562,9 @@ func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedA
 			bounded = append(bounded, a.Request)
 		}
 	}
-	sortByAsOf := func(list []*RequestMetricsReport) {
-		sort.Slice(list, func(i, j int) bool {
-			return list[i].Window.AsOf < list[j].Window.AsOf
-		})
-	}
-	sortByWindowStart := func(list []*RequestMetricsReport) {
-		sort.Slice(list, func(i, j int) bool {
-			pi := parseWindow(list[i].Window)
-			pj := parseWindow(list[j].Window)
-			if pi.hasFrom && pj.hasFrom && !pi.from.Equal(pj.from) {
-				return pi.from.Before(pj.from)
-			}
-			return list[i].Window.AsOf < list[j].Window.AsOf
-		})
-	}
 
 	if len(fullLifetime) > 0 {
-		sortByAsOf(fullLifetime)
+		sortReportsByAsOf(fullLifetime)
 		if len(fullLifetime) > 1 {
 			s.warnings = append(s.warnings, Warning{
 				Code:    "scope_overlap",
@@ -548,7 +574,7 @@ func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedA
 		}
 		if len(bounded) > 0 {
 			bounded = s.deduplicateBoundedSubWindows(requestID, bounded)
-			sortByWindowStart(bounded)
+			sortReportsByPeriod(bounded)
 			if hasPairwiseReportWindowOverlap(bounded) {
 				s.warnings = append(s.warnings, Warning{
 					Code:    "scope_overlap",
@@ -562,11 +588,11 @@ func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedA
 	}
 
 	bounded = s.deduplicateBoundedSubWindows(requestID, bounded)
-	sortByWindowStart(bounded)
+	sortReportsByPeriod(bounded)
 	if !hasPairwiseReportWindowOverlap(bounded) {
 		return bounded[len(bounded)-1], bounded, nil
 	}
-	sortByAsOf(bounded)
+	sortReportsByAsOf(bounded)
 	s.warnings = append(s.warnings, Warning{
 		Code:    "scope_overlap",
 		Scope:   requestID,
@@ -585,7 +611,7 @@ func (s *analysisState) deduplicateBoundedSubWindows(requestID string, list []*R
 		matched := false
 		for i, prev := range unique {
 			if sameWindowBounds(prev.Window, item.Window) {
-				if item.Window.AsOf > prev.Window.AsOf {
+				if compareInstants(item.Window.AsOf, prev.Window.AsOf) > 0 {
 					unique[i] = item
 				}
 				dups++
@@ -644,7 +670,7 @@ func (s *analysisState) deduplicateCardReports(arts []LoadedArtifact, requestID 
 	for _, cid := range ids {
 		list := byCard[cid]
 		sort.Slice(list, func(i, j int) bool {
-			return list[i].Window.AsOf < list[j].Window.AsOf
+			return compareInstants(list[i].Window.AsOf, list[j].Window.AsOf) < 0
 		})
 		if len(list) > 1 {
 			s.warnings = append(s.warnings, Warning{
@@ -658,35 +684,14 @@ func (s *analysisState) deduplicateCardReports(arts []LoadedArtifact, requestID 
 	return out
 }
 
-func deduplicateSortedReviews(raw []RequestReview) []RequestReview {
-	byID := make(map[string]RequestReview, len(raw))
-	for _, rev := range raw {
-		byID[rev.ID] = rev
-	}
-	dedup := make([]RequestReview, 0, len(byID))
-	for _, rev := range byID {
-		dedup = append(dedup, rev)
-	}
-	sort.Slice(dedup, func(i, j int) bool {
-		if dedup[i].Round != dedup[j].Round {
-			return dedup[i].Round < dedup[j].Round
-		}
-		if dedup[i].CreatedAt != dedup[j].CreatedAt {
-			return dedup[i].CreatedAt < dedup[j].CreatedAt
-		}
-		return dedup[i].ID < dedup[j].ID
-	})
-	return dedup
-}
-
-func (s *analysisState) analyzeReviews(requestID string, raw []RequestReview, pages []LoadedArtifact) RequestReviewView {
+func (s *analysisState) analyzeReviews(requestID string, raw []RequestReview, pages []LoadedArtifact, hasIndependentTotal bool) RequestReviewView {
 	view := RequestReviewView{
 		DetailedRounds: []ReviewRoundSummary{},
 	}
 	if len(raw) == 0 {
 		return view
 	}
-	dedup := deduplicateSortedReviews(raw)
+	dedup := s.deduplicateSortedReviews(requestID, raw)
 	view.RoundsRecorded = len(dedup)
 	view.RoundsKnown = true
 	seenRounds := make(map[int]bool, len(dedup))
@@ -704,6 +709,13 @@ func (s *analysisState) analyzeReviews(requestID string, raw []RequestReview, pa
 		if rev.RetryOf != "" {
 			view.RetryRounds++
 		}
+		if rev.FindingsTruncated {
+			s.warnings = append(s.warnings, Warning{
+				Code:    "truncated_review_findings",
+				Scope:   requestID + "/" + rev.ID,
+				Message: fmt.Sprintf("В раунде %d ревью запроса %s список замечаний усечён (findings_truncated=true); число findings является нижней оценкой.", rev.Round, requestID),
+			})
+		}
 		tallyReviewState(&view, rev.State)
 		if rs.ExecDurationMS != nil {
 			view.KnownExecDurationCnt++
@@ -720,7 +732,7 @@ func (s *analysisState) analyzeReviews(requestID string, raw []RequestReview, pa
 	if view.KnownWallDurationCnt > 0 {
 		view.TotalWallDurationMS = &wallSum
 	}
-	s.checkReviewCompleteness(requestID, &view, seenRounds, maxRound, pages)
+	s.checkReviewCompleteness(requestID, &view, seenRounds, maxRound, pages, hasIndependentTotal)
 	return view
 }
 
@@ -737,17 +749,19 @@ func tallyReviewState(view *RequestReviewView, state string) {
 	}
 }
 
-func (s *analysisState) checkReviewCompleteness(requestID string, view *RequestReviewView, seenRounds map[int]bool, maxRound int, pages []LoadedArtifact) {
-	for r := 1; r <= maxRound; r++ {
-		if !seenRounds[r] {
-			view.MissingRoundNumbers = append(view.MissingRoundNumbers, r)
+func (s *analysisState) checkReviewCompleteness(requestID string, view *RequestReviewView, seenRounds map[int]bool, maxRound int, pages []LoadedArtifact, hasIndependentTotal bool) {
+	listed, missingCount := computeMissingRounds(seenRounds, maxRound)
+	view.MissingRoundNumbers = listed
+	view.MissingRoundCount = missingCount
+	if missingCount > 0 {
+		suffix := ""
+		if missingCount > len(listed) {
+			suffix = fmt.Sprintf(" (показаны первые %d из %d)", len(listed), missingCount)
 		}
-	}
-	if len(view.MissingRoundNumbers) > 0 {
 		s.warnings = append(s.warnings, Warning{
 			Code:    "missing_review_rounds",
 			Scope:   requestID,
-			Message: fmt.Sprintf("В истории ревью запроса %s отсутствуют номера раундов %v (возможна неполная выгрузка страниц).", requestID, view.MissingRoundNumbers),
+			Message: fmt.Sprintf("В истории ревью запроса %s отсутствуют номера раундов %v%s (возможна неполная выгрузка страниц).", requestID, listed, suffix),
 		})
 	}
 	if hasUnclosedPagination(pages) {
@@ -758,7 +772,15 @@ func (s *analysisState) checkReviewCompleteness(requestID string, view *RequestR
 			Message: fmt.Sprintf("Выгрузка requests reviews для запроса %s содержит next_after > 0 без завершающей страницы (next_after=0); число наблюдаемых раундов неполно.", requestID),
 		})
 	}
-	view.RoundsComplete = !view.PaginationIncomplete && len(view.MissingRoundNumbers) == 0
+	terminatedList := hasTerminatedReviewList(pages)
+	if !terminatedList && !hasIndependentTotal {
+		s.warnings = append(s.warnings, Warning{
+			Code:    "single_review_detail_incomplete",
+			Scope:   requestID,
+			Message: fmt.Sprintf("Для запроса %s загружены только отдельные записи requests review без завершённого списка requests reviews (next_after=0); полнота истории раундов не подтверждена.", requestID),
+		})
+	}
+	view.RoundsComplete = (terminatedList || hasIndependentTotal) && !view.PaginationIncomplete && missingCount == 0
 }
 
 func hasUnclosedPagination(pages []LoadedArtifact) bool {
@@ -791,24 +813,25 @@ func summarizeReviewRound(rev RequestReview) ReviewRoundSummary {
 		degraded = append([]string(nil), rev.Sources.Degraded...)
 	}
 	return ReviewRoundSummary{
-		ID:              rev.ID,
-		Round:           rev.Round,
-		Cycle:           rev.Cycle,
-		Profile:         rev.Profile,
-		State:           rev.State,
-		GatePassed:      rev.GatePassed,
-		GatingCount:     rev.GatingCount,
-		FindingsCount:   len(rev.Findings),
-		SeverityCounts:  sev,
-		DegradedSources: degraded,
-		RetryOf:         rev.RetryOf,
-		StopReason:      rev.StopReason,
-		QueueWaitMS:     parseTimestampPairMS(rev.CreatedAt, rev.StartedAt),
-		ExecDurationMS:  parseTimestampPairMS(rev.StartedAt, rev.FinishedAt),
-		TotalDurationMS: parseTimestampPairMS(rev.CreatedAt, rev.FinishedAt),
-		CreatedAt:       rev.CreatedAt,
-		StartedAt:       rev.StartedAt,
-		FinishedAt:      rev.FinishedAt,
+		ID:                rev.ID,
+		Round:             rev.Round,
+		Cycle:             rev.Cycle,
+		Profile:           rev.Profile,
+		State:             rev.State,
+		GatePassed:        rev.GatePassed,
+		GatingCount:       rev.GatingCount,
+		FindingsCount:     len(rev.Findings),
+		FindingsTruncated: rev.FindingsTruncated,
+		SeverityCounts:    sev,
+		DegradedSources:   degraded,
+		RetryOf:           rev.RetryOf,
+		StopReason:        rev.StopReason,
+		QueueWaitMS:       parseTimestampPairMS(rev.CreatedAt, rev.StartedAt),
+		ExecDurationMS:    parseTimestampPairMS(rev.StartedAt, rev.FinishedAt),
+		TotalDurationMS:   parseTimestampPairMS(rev.CreatedAt, rev.FinishedAt),
+		CreatedAt:         rev.CreatedAt,
+		StartedAt:         rev.StartedAt,
+		FinishedAt:        rev.FinishedAt,
 	}
 }
 
@@ -843,12 +866,12 @@ func findRoundOne(rounds []ReviewRoundSummary) (*ReviewRoundSummary, bool) {
 	return nil, false
 }
 
-func (s *analysisState) computeReworkAttribution(requestID string, cards []CardAnalysis, slices []PeriodSliceView, revView RequestReviewView) ReworkCostAttribution {
+func (s *analysisState) computeReworkAttribution(cards []CardAnalysis, slices []PeriodSliceView, revView RequestReviewView) ReworkCostAttribution {
 	attr := ReworkCostAttribution{}
 	tallyReworkCards(&attr, cards)
 
 	if len(slices) > 0 && len(revView.DetailedRounds) > 0 {
-		s.attributePostRoundOneWindow(requestID, &attr, slices, revView)
+		attributePostRoundOneWindow(&attr, slices, revView)
 		if attr.MethodNote != "" {
 			return attr
 		}
@@ -868,12 +891,15 @@ func tallyReworkCards(attr *ReworkCostAttribution, cards []CardAnalysis) {
 	reworked := emptyUsage(0)
 	firstPass := emptyUsage(0)
 	for _, c := range cards {
-		if c.ReworkReturns > 0 || c.ReviewReturns > 0 {
+		switch {
+		case c.ReworkReturns > 0 || c.ReviewReturns > 0 || (c.FirstPassAccepted != nil && !*c.FirstPassAccepted):
 			attr.ReworkedCardCount++
 			reworked = mergeUsage(reworked, c.Usage)
-		} else {
+		case c.FirstPassAccepted != nil && *c.FirstPassAccepted:
 			attr.FirstPassCardCount++
 			firstPass = mergeUsage(firstPass, c.Usage)
+		default:
+			attr.UnclassifiedCardCount++
 		}
 	}
 	if attr.ReworkedCardCount > 0 {
@@ -884,7 +910,7 @@ func tallyReworkCards(attr *ReworkCostAttribution, cards []CardAnalysis) {
 	}
 }
 
-func (s *analysisState) attributePostRoundOneWindow(requestID string, attr *ReworkCostAttribution, slices []PeriodSliceView, revView RequestReviewView) {
+func attributePostRoundOneWindow(attr *ReworkCostAttribution, slices []PeriodSliceView, revView RequestReviewView) {
 	r1, ok := findRoundOne(revView.DetailedRounds)
 	if !ok {
 		attr.MethodNote = "В загруженной истории ревью отсутствует раунд 1 (round=1); оконные срезы после более поздних раундов не трактуются как оценка расхода после первого ревью."
@@ -926,7 +952,6 @@ func (s *analysisState) attributePostRoundOneWindow(requestID string, attr *Rewo
 		attr.MethodNote = fmt.Sprintf("Оценка расхода в непересекающемся окне после завершения раунда 1 revmux (state=failed, from >= %s): включает ходы после возврата, но может также включать координацию, проверку, закрытие и иные ходы запроса; не суммируется повторно с полным итогом.", r1.FinishedAt)
 		return
 	}
-	_ = requestID
 	attr.MethodNote = fmt.Sprintf("Оценка расхода в непересекающемся окне после раунда 1 revmux (state=%s, from >= %s): может включать повтор ревью и восстановление, а не только исправления кода; не суммируется повторно с полным итогом.", r1.State, r1.FinishedAt)
 }
 
@@ -973,14 +998,17 @@ func normalizeOutcome(raw string) string {
 	}
 }
 
-func deriveRequestOutcome(rep *RequestMetricsReport, hint string, rev RequestReviewView) string {
+func deriveRequestOutcome(rep *RequestMetricsReport, hint string) string {
 	if hint != "" {
 		return normalizeOutcome(hint)
+	}
+	if isHistoricalWindow(rep.Window) {
+		return normalizeHistoricalState(rep.Flow.State)
 	}
 	if rep.Flow.State == "done" {
 		return "закрыт"
 	}
-	if rep.Reliability.BlockedTurns > 0 || rev.ErrorOrInterrupted > 0 || rev.DegradedRounds > 0 || (rev.FailedRounds > 0 && rev.PassedRounds == 0) {
+	if blocked := parseLiveBlockedRequests(rep.Live); blocked != nil && *blocked > 0 {
 		return "блокировка"
 	}
 	return normalizeOutcome(rep.Flow.State)
@@ -995,6 +1023,11 @@ func roleShareRatio(part, total UsageCounter) *float64 {
 }
 
 func (s *analysisState) buildAggregates(report *AnalysisReport) {
+	s.aggregateRequestsAndRoles(report)
+	s.aggregateModels(report)
+	s.aggregateStages(report)
+	s.aggregateCohortComparison(report)
+
 	report.Warnings = append(report.Warnings, s.warnings...)
 	report.Scope = ScopeSummary{
 		InputCount:           s.inputCount,
@@ -1015,11 +1048,6 @@ func (s *analysisState) buildAggregates(report *AnalysisReport) {
 			Message: "Запросы в выборке имеют разные отчётные окна [from, to) (например, полный срок vs ограниченный период); сравнение между ними требует учёта границ периода.",
 		})
 	}
-
-	s.aggregateRequestsAndRoles(report)
-	s.aggregateModels(report)
-	s.aggregateStages(report)
-	s.aggregateCohortComparison(report)
 }
 
 func detectMixedWindows(requests []RequestAnalysis) bool {
@@ -1084,9 +1112,13 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 	var aggWaits WaitMetric
 	var aggRel ReliabilityMetrics
 	hasEffort, hasWaits, hasRel := false, false, false
+	hasTaskOnly := false
 	var execSum, wallSum int64
 
 	for _, r := range report.Requests {
+		if r.SourceKind == "stats_task_only" {
+			hasTaskOnly = true
+		}
 		switch r.Outcome {
 		case "закрыт":
 			tot.ClosedRequests++
@@ -1104,7 +1136,7 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 		coordUsage = mergeUsage(coordUsage, r.Coordinator.Usage)
 		devUsage = mergeUsage(devUsage, r.Developer.Usage)
 		if r.Effort != nil {
-			aggEffort = mergeRoleEffort(aggEffort, *r.Effort)
+			aggEffort = mergeRoleEffort(aggEffort, *r.Effort, false)
 			hasEffort = true
 		}
 		if r.Waits != nil {
@@ -1117,13 +1149,12 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 		}
 	}
 
-	// If no request-level inputs exist, fall back to ProjectScopeView or AgentSliceView
-	// so standalone `stats project` or `stats agents` reports still produce complete analysis.
 	if len(report.Requests) == 0 {
 		s.populateFallbackTotals(report, &tot, &coordUsage, &devUsage, &aggEffort, &aggWaits, &aggRel, &hasEffort, &hasWaits, &hasRel)
 	}
 
-	if revAgg.RequestsWithRoundCount > 0 && revAgg.IncompleteRequests == 0 {
+	// Both aggregate completeness flags require complete known review data for ALL requests.
+	if len(report.Requests) > 0 && revAgg.RequestsWithRoundCount == len(report.Requests) && revAgg.IncompleteRequests == 0 {
 		revAgg.RoundsComplete = true
 		tot.RevmuxRoundsComplete = true
 	}
@@ -1145,7 +1176,19 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 	}
 	report.Totals = tot
 	report.ReviewSummary = revAgg
+	s.finalizeRoleBreakdowns(report, coordUsage, devUsage, aggEffort, hasEffort, hasTaskOnly)
+}
 
+func (s *analysisState) finalizeRoleBreakdowns(
+	report *AnalysisReport,
+	coordUsage, devUsage UsageMetrics,
+	aggEffort RoleEffortSummary,
+	hasEffort, hasTaskOnly bool,
+) {
+	if report.Totals.UnaggregatedReason != "" {
+		report.Roles = []RoleBreakdown{}
+		return
+	}
 	coordRel, devRel := splitReliabilityByRole(s.primaryModel)
 	var coordEffPtr, devEffPtr *EffortMetric
 	if hasEffort {
@@ -1154,10 +1197,18 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 		coordEffPtr = &ce
 		devEffPtr = &de
 	}
-	report.Roles = []RoleBreakdown{
-		buildRoleBreakdown("coordinator", coordUsage, tot.Usage, coordEffPtr, coordRel),
-		buildRoleBreakdown("developer", devUsage, tot.Usage, devEffPtr, devRel),
+	coordRole := buildRoleBreakdown("coordinator", coordUsage, report.Totals.Usage, coordEffPtr, coordRel)
+	devRole := buildRoleBreakdown("developer", devUsage, report.Totals.Usage, devEffPtr, devRel)
+	if hasTaskOnly {
+		coordRole.TurnShare = nil
+		coordRole.TotalTokensShare = nil
+		devRole.TurnShare = nil
+		devRole.TotalTokensShare = nil
+		note := "В выборке присутствуют отчёты stats task без stats request (ходы координатора неизвестны); доли ролей не рассчитываются."
+		coordRole.Note = note
+		devRole.Note = note
 	}
+	report.Roles = []RoleBreakdown{coordRole, devRole}
 }
 
 func (s *analysisState) populateFallbackTotals(
@@ -1169,23 +1220,22 @@ func (s *analysisState) populateFallbackTotals(
 	aggRel *ReliabilityMetrics,
 	hasEffort, hasWaits, hasRel *bool,
 ) {
-	if len(report.Projects) > 0 {
-		for _, p := range report.Projects {
+	if len(s.selectedProjects) > 0 {
+		for _, p := range s.selectedProjects {
 			tot.Usage = mergeUsage(tot.Usage, p.Usage)
-			*aggEffort = mergeRoleEffort(*aggEffort, p.Effort)
+			*aggEffort = mergeRoleEffort(*aggEffort, p.Effort, false)
 			*aggWaits = mergeWaitSum(*aggWaits, p.Waits.WallClock)
 			*aggRel = mergeReliability(*aggRel, p.Reliability)
 			*hasEffort, *hasWaits, *hasRel = true, true, true
-		}
-		for _, art := range s.projectReports {
-			cu, du := splitUsageByRole(art.Project.Agents, art.Project.Usage)
+			cu, du := splitUsageByRole(p.Agents, p.Usage)
 			*coordUsage = mergeUsage(*coordUsage, cu)
 			*devUsage = mergeUsage(*devUsage, du)
-			s.primaryModel = append(s.primaryModel, art.Project.Agents...)
+			s.primaryModel = append(s.primaryModel, p.Agents...)
 		}
 		return
 	}
-	for _, a := range report.AgentSlices {
+	if len(report.AgentSlices) == 1 {
+		a := report.AgentSlices[0]
 		tot.Usage = mergeUsage(tot.Usage, a.Totals.Usage)
 		*aggRel = mergeReliability(*aggRel, a.Totals.Reliability)
 		*hasRel = true
@@ -1193,6 +1243,17 @@ func (s *analysisState) populateFallbackTotals(
 		*coordUsage = mergeUsage(*coordUsage, cu)
 		*devUsage = mergeUsage(*devUsage, du)
 		s.primaryModel = append(s.primaryModel, a.Groups...)
+		return
+	}
+	if len(report.AgentSlices) > 1 {
+		reason := fmt.Sprintf("Передано %d самостоятельных отчётов stats agents без идентичности фильтров (project/request/card/role/adapter/profile/model); независимость срезов не доказана, поэтому общий итог и суммарные разбивки по ролям и моделям не строятся — каждый срез показан отдельно.", len(report.AgentSlices))
+		tot.UnaggregatedReason = reason
+		s.warnings = append(s.warnings, Warning{
+			Code:    "unmergeable_agent_slices",
+			Scope:   "stats_agents",
+			Message: reason,
+		})
+		s.notDouble = append(s.notDouble, reason)
 	}
 }
 
@@ -1260,6 +1321,10 @@ func formatLevel(id, val *string) string {
 }
 
 func (s *analysisState) aggregateModels(report *AnalysisReport) {
+	if report.Totals.UnaggregatedReason != "" {
+		report.ModelsNote = report.Totals.UnaggregatedReason
+		return
+	}
 	if len(s.primaryModel) == 0 {
 		report.ModelsNote = "В переданных данных нет группировки по моделям, адаптерам и профилям (раздел agents отсутствует)."
 		return
@@ -1270,6 +1335,7 @@ func (s *analysisState) aggregateModels(report *AnalysisReport) {
 	agg := make(map[modelKey]*ModelBreakdown)
 	keys := make([]modelKey, 0)
 	modelRoles := make(map[string]map[string]bool)
+	roleModels := make(map[string]map[string]bool)
 
 	for _, g := range s.primaryModel {
 		k := modelKey{
@@ -1293,14 +1359,18 @@ func (s *analysisState) aggregateModels(report *AnalysisReport) {
 			keys = append(keys, k)
 		}
 		item.Usage = mergeUsage(item.Usage, g.Usage)
-		item.Effort = mergeEffort(item.Effort, g.Effort)
+		item.Effort = mergeEffort(item.Effort, g.Effort, false)
 		item.Reliability = mergeReliability(item.Reliability, g.Reliability)
 
-		if k.model != "unknown" {
+		if k.model != "unknown" && k.role != "" {
 			if modelRoles[k.model] == nil {
 				modelRoles[k.model] = make(map[string]bool)
 			}
 			modelRoles[k.model][k.role] = true
+			if roleModels[k.role] == nil {
+				roleModels[k.role] = make(map[string]bool)
+			}
+			roleModels[k.role][k.model] = true
 		}
 	}
 
@@ -1310,6 +1380,9 @@ func (s *analysisState) aggregateModels(report *AnalysisReport) {
 		}
 		if keys[i].model != keys[j].model {
 			return keys[i].model < keys[j].model
+		}
+		if keys[i].level != keys[j].level {
+			return keys[i].level < keys[j].level
 		}
 		if keys[i].adapter != keys[j].adapter {
 			return keys[i].adapter < keys[j].adapter
@@ -1323,20 +1396,29 @@ func (s *analysisState) aggregateModels(report *AnalysisReport) {
 		report.Models = append(report.Models, *item)
 	}
 
-	distinctModels := len(modelRoles)
-	allSingleRole := distinctModels >= 2
+	if isBijectiveModelRoleConfounding(modelRoles, roleModels) {
+		report.ModelsConfounded = true
+		report.ModelsNote = "Внимание: разные модели использовались строго в разных ролях при взаимно однозначном соответствии (роль и модель полностью смешаны). Сравнение моделей с разными ролями не доказывает превосходство одной модели над другой."
+	} else {
+		report.ModelsNote = "Сравнение моделей корректно только внутри сопоставимых ролей и сопоставимого объёма задач; модели из разных ролей напрямую несопоставимы."
+	}
+}
+
+func isBijectiveModelRoleConfounding(modelRoles, roleModels map[string]map[string]bool) bool {
+	if len(roleModels) < 2 || len(modelRoles) < 2 || len(roleModels) != len(modelRoles) {
+		return false
+	}
 	for _, roles := range modelRoles {
-		if len(roles) > 1 {
-			allSingleRole = false
-			break
+		if len(roles) != 1 {
+			return false
 		}
 	}
-	if allSingleRole {
-		report.ModelsConfounded = true
-		report.ModelsNote = "Внимание: разные модели использовались строго в разных ролях (роль и модель полностью смешаны). Сравнение моделей с разными ролями не доказывает превосходство одной модели над другой."
-	} else {
-		report.ModelsNote = "Сравнение моделей корректно только внутри сопоставимых ролей и сопоставимого объёма задач."
+	for _, models := range roleModels {
+		if len(models) != 1 {
+			return false
+		}
 	}
+	return true
 }
 
 func (s *analysisState) aggregateStages(report *AnalysisReport) {
@@ -1406,7 +1488,7 @@ func (s *analysisState) aggregateCohortComparison(report *AnalysisReport) {
 			continue
 		}
 		switch {
-		case r.Outcome == "закрыт" && r.Reviews.RoundsKnown && r.Reviews.RoundsComplete && r.Reviews.RoundsRecorded <= 1:
+		case r.Outcome == "закрыт" && r.Reviews.RoundsKnown && r.Reviews.RoundsComplete && r.Reviews.RoundsRecorded == 1:
 			closed1 = append(closed1, r)
 		case r.Outcome == "блокировка" || (r.Reviews.RoundsKnown && r.Reviews.RoundsComplete && r.Reviews.RoundsRecorded > 1):
 			blockedMulti = append(blockedMulti, r)
@@ -1419,7 +1501,7 @@ func (s *analysisState) aggregateCohortComparison(report *AnalysisReport) {
 	}
 	caveat := "Наблюдаемое сопоставление двух групп на малой выборке: многораундовые заблокированные запросы могли быть изначально сложнее по объёму изменений, поэтому разница между группами не доказывает единственную причину и не задаёт форму зависимости без поэтапных данных."
 	if excludedIncomplete > 0 {
-		caveat += fmt.Sprintf(" Исключено из когорт по числу раундов: %d запрос(а/ов) с неполной историей ревью (next_after>0 или пропуски номеров раундов).", excludedIncomplete)
+		caveat += fmt.Sprintf(" Исключено из когорт по числу раундов: %d запрос(а/ов) с неполной историей ревью (next_after>0, отдельные review detail или пропуски номеров раундов).", excludedIncomplete)
 	}
 	comp := &CohortComparison{
 		SingleRoundClosed:         buildCohortStats("Закрыты за 1 раунд revmux", closed1, report.Totals.Usage),

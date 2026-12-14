@@ -180,7 +180,7 @@ func writeRequestsSection(b *strings.Builder, report *AnalysisReport, md bool) {
 			devT = dev.Usage.ACPTurns
 			devShare = dev.TotalTokensShare
 		}
-		totRoundsStr := formatTotalRoundsShort(tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.RevmuxRoundsComplete)
+		totRoundsStr := formatTotalRoundsShort(tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.Requests, tot.RevmuxRoundsComplete)
 		fmt.Fprintf(b, "| **Итого (%d)** | закрыто: %d, блок.: %d | %s | %d | %d (%d / %d) | %s | %s | %s | %s | %s |\n",
 			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, escapeMDCell(totRoundsStr), tot.CardReturns,
 			tot.Usage.ACPTurns, coordT, devT, formatCounterShort(tot.Usage.TotalTokens), escapeMDCell(totCached),
@@ -191,7 +191,7 @@ func writeRequestsSection(b *strings.Builder, report *AnalysisReport, md bool) {
 			writeRequestTextBlock(b, r)
 		}
 		tot := report.Totals
-		totRoundsStr := formatTotalRoundsShort(tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.RevmuxRoundsComplete)
+		totRoundsStr := formatTotalRoundsShort(tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.Requests, tot.RevmuxRoundsComplete)
 		fmt.Fprintf(b, "ИТОГО (%d запросов; закрыто=%d, блокировка=%d): ходов ACP=%d, раундов revmux=%s, возвратов=%d, total_tokens=%s, cached_read=%s (%s), разность=%s, стоимость=%s.\n",
 			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.Usage.ACPTurns, totRoundsStr, tot.CardReturns,
 			formatCounterShort(tot.Usage.TotalTokens), formatCounterShort(tot.Usage.CachedReadTokens),
@@ -211,11 +211,14 @@ func formatRequestRoundsShort(rv RequestReviewView) string {
 	return strconv.Itoa(rv.RoundsRecorded)
 }
 
-func formatTotalRoundsShort(total, known int, complete bool) string {
+func formatTotalRoundsShort(total, known, totalReqs int, complete bool) string {
 	if known == 0 {
 		return "нет данных"
 	}
 	if !complete {
+		if totalReqs > 0 && known < totalReqs {
+			return fmt.Sprintf("наблюдаемо %d (%d/%d запр., неполн.)", total, known, totalReqs)
+		}
 		return fmt.Sprintf("наблюдаемо %d (неполн.)", total)
 	}
 	return strconv.Itoa(total)
@@ -255,6 +258,10 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 
 func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 	writeSectionHeading(b, "3. Вклад ролей (координатор vs разработчик)", md)
+	if report.Totals.UnaggregatedReason != "" {
+		fmt.Fprintf(b, "%s\n", sanitizeInline(report.Totals.UnaggregatedReason))
+		return
+	}
 	if md {
 		fmt.Fprintln(b, "| Роль | Ходы ACP (доля) | model_calls | input | output | cached_read (% от total) | cached_write | thought | total_tokens (доля) | Разность (total - cached_read) | Среднее total/ход | Стоимость |")
 		fmt.Fprintln(b, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
@@ -345,8 +352,8 @@ func writeStagesAndReviewsSection(b *strings.Builder, report *AnalysisReport, md
 
 	rs := report.ReviewSummary
 	roundsHeader := fmt.Sprintf("всего=%d", rs.TotalRounds)
-	if !rs.RoundsComplete && rs.RequestsWithRoundCount > 0 {
-		roundsHeader = fmt.Sprintf("наблюдаемо=%d (неполная выгрузка по %d из %d запросов)", rs.TotalRounds, rs.IncompleteRequests, rs.RequestsWithRoundCount)
+	if !rs.RoundsComplete && (rs.RequestsWithRoundCount > 0 || report.Totals.Requests > 0) {
+		roundsHeader = fmt.Sprintf("наблюдаемо=%d (охват %d из %d запросов; неполных=%d)", rs.TotalRounds, rs.RequestsWithRoundCount, report.Totals.Requests, rs.IncompleteRequests)
 	}
 	fmt.Fprintf(b, "- Раунды revmux: %s (по %d запросам; подробная история есть по %d запросам), passed=%d, failed=%d, degraded=%d, error/interrupted=%d, повторы=%d, суммарно gating_count=%d, суммарная длительность выполнения=%s (известна для %d раундов).\n",
 		roundsHeader, rs.RequestsWithRoundCount, rs.RequestsWithDetail, rs.PassedRounds, rs.FailedRounds,
@@ -362,6 +369,9 @@ func writeStagesAndReviewsSection(b *strings.Builder, report *AnalysisReport, md
 					rd.Round, rd.Cycle, sanitizeInline(rd.Profile), sanitizeInline(rd.State), rd.GatePassed,
 					rd.GatingCount, rd.FindingsCount, formatSeverityCounts(rd.SeverityCounts),
 					formatOptionalDurationMS(rd.QueueWaitMS), formatOptionalDurationMS(rd.ExecDurationMS), formatOptionalDurationMS(rd.TotalDurationMS))
+				if rd.FindingsTruncated {
+					fmt.Fprint(b, ", findings_truncated=true")
+				}
 				if len(rd.DegradedSources) > 0 {
 					fmt.Fprintf(b, ", degraded=%s", sanitizeInline(strings.Join(rd.DegradedSources, ",")))
 				}

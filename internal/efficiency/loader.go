@@ -474,7 +474,7 @@ func rejectSymlinkComponents(root *os.Root, cleanRel string) error {
 	return nil
 }
 
-func (l *loaderState) loadBundleDataRef(root *os.Root, bundleDir string, bundleInfo os.FileInfo, rel, label, outcomeHint, expectedKind string) error {
+func (l *loaderState) loadBundleDataRef(root *os.Root, bundleDir string, bundleInfo os.FileInfo, rel, label, outcomeHint, expectedKind, entryKey string) error {
 	data, display, skipped, err := l.readBundleDataFile(root, bundleDir, bundleInfo, rel)
 	if err != nil || skipped {
 		return err
@@ -483,7 +483,14 @@ func (l *loaderState) loadBundleDataRef(root *os.Root, bundleDir string, bundleI
 	if err != nil {
 		return err
 	}
-	return l.classifyAndAppendDataJSON(display, trimmed, keys, label, outcomeHint, expectedKind)
+	before := len(l.ds.Artifacts)
+	if err := l.classifyAndAppendDataJSON(display, trimmed, keys, label, outcomeHint, expectedKind); err != nil {
+		return err
+	}
+	for i := before; i < len(l.ds.Artifacts); i++ {
+		l.ds.Artifacts[i].BundleEntryKey = entryKey
+	}
+	return nil
 }
 
 func (l *loaderState) loadBundleJSON(path string, bundleInfo os.FileInfo, raw []byte) error {
@@ -509,7 +516,7 @@ func (l *loaderState) loadBundleJSON(path string, bundleInfo os.FileInfo, raw []
 	if err := l.loadBundleGlobals(root, bundleDir, bundleInfo, bundle); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	if err := l.loadBundleRequests(root, bundleDir, bundleInfo, bundle.Requests); err != nil {
+	if err := l.loadBundleRequests(root, path, bundleDir, bundleInfo, bundle.Requests); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	for i := range bundle.SummaryRows {
@@ -529,66 +536,76 @@ func (l *loaderState) loadBundleJSON(path string, bundleInfo os.FileInfo, raw []
 
 func (l *loaderState) loadBundleGlobals(root *os.Root, bundleDir string, bundleInfo os.FileInfo, bundle Bundle) error {
 	for _, rel := range bundle.StatsProjects {
-		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, "", "", "stats_project"); err != nil {
+		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, "", "", "stats_project", ""); err != nil {
 			return err
 		}
 	}
 	for _, rel := range bundle.StatsAgents {
-		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, "", "", "stats_agents"); err != nil {
+		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, "", "", "stats_agents", ""); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (l *loaderState) loadBundleRequests(root *os.Root, bundleDir string, bundleInfo os.FileInfo, entries []BundleRequestEntry) error {
-	for _, entry := range entries {
+func (l *loaderState) loadBundleRequests(root *os.Root, bundlePath, bundleDir string, bundleInfo os.FileInfo, entries []BundleRequestEntry) error {
+	for idx, entry := range entries {
+		entryKey := fmt.Sprintf("%s#%d", bundlePath, idx)
+		hasDetailed := entry.StatsRequest != "" || len(entry.StatsWindows) > 0 || len(entry.StatsTasks) > 0
 		if entry.StatsRequest != "" {
-			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, entry.StatsRequest, entry.Label, entry.Outcome, "stats_request"); err != nil {
+			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, entry.StatsRequest, entry.Label, entry.Outcome, "stats_request", entryKey); err != nil {
 				return err
 			}
 		}
 		for _, rel := range entry.StatsWindows {
-			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, entry.Outcome, "stats_request"); err != nil {
+			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, entry.Outcome, "stats_request", entryKey); err != nil {
 				return err
 			}
 		}
 		for _, rel := range entry.StatsTasks {
-			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, "", "stats_task"); err != nil {
+			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, "", "stats_task", entryKey); err != nil {
 				return err
 			}
 		}
 		if entry.StatsAgents != "" {
-			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, entry.StatsAgents, entry.Label, "", "stats_agents"); err != nil {
+			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, entry.StatsAgents, entry.Label, "", "stats_agents", entryKey); err != nil {
 				return err
 			}
 		}
-		if err := l.loadBundleRequestHistory(root, bundleDir, bundleInfo, entry); err != nil {
+		if err := l.loadBundleRequestHistory(root, bundleDir, bundleInfo, entry, entryKey); err != nil {
 			return err
 		}
-		if err := l.appendBundleSummaryFallback(bundleDir, entry); err != nil {
+		if err := l.handleBundleSummaryFallback(bundlePath, entry, entryKey, hasDetailed); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (l *loaderState) loadBundleRequestHistory(root *os.Root, bundleDir string, bundleInfo os.FileInfo, entry BundleRequestEntry) error {
+func (l *loaderState) loadBundleRequestHistory(root *os.Root, bundleDir string, bundleInfo os.FileInfo, entry BundleRequestEntry, entryKey string) error {
 	for _, rel := range entry.Reviews {
-		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, "", "reviews"); err != nil {
+		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, "", "reviews", entryKey); err != nil {
 			return err
 		}
 	}
 	for _, rel := range entry.Transitions {
-		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, "", "transitions"); err != nil {
+		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, "", "transitions", entryKey); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (l *loaderState) appendBundleSummaryFallback(bundleDir string, entry BundleRequestEntry) error {
+func (l *loaderState) handleBundleSummaryFallback(bundlePath string, entry BundleRequestEntry, entryKey string, hasDetailed bool) error {
 	if entry.SummaryFallback == nil {
+		return nil
+	}
+	label := entry.SummaryFallback.Label
+	if label == "" {
+		label = entry.Label
+	}
+	if hasDetailed {
+		l.ds.DedupNotes = append(l.ds.DedupNotes, fmt.Sprintf("Резервная сводка summary для записи bundle «%s» пропущена: используются подробные отчёты stats.", label))
 		return nil
 	}
 	row := *entry.SummaryFallback
@@ -602,10 +619,11 @@ func (l *loaderState) appendBundleSummaryFallback(bundleDir string, entry Bundle
 		return err
 	}
 	l.ds.Artifacts = append(l.ds.Artifacts, LoadedArtifact{
-		Source:  bundleDir,
-		Kind:    "summary_row",
-		Label:   row.Label,
-		Summary: &row,
+		Source:         bundlePath,
+		Kind:           "summary_row",
+		Label:          row.Label,
+		BundleEntryKey: entryKey,
+		Summary:        &row,
 	})
 	return nil
 }
@@ -639,12 +657,14 @@ func ParseSummaryTable(r io.Reader) ([]SummaryRequestInput, error) {
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var rows []SummaryRequestInput
 	lineNo := 0
+	nonCommentLine := 0
 	for scanner.Scan() {
 		lineNo++
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+		nonCommentLine++
 		parts := strings.Split(line, "|")
 		if len(parts) != 6 {
 			return nil, fmt.Errorf("line %d: expected 6 pipe-separated columns, got %d", lineNo, len(parts))
@@ -652,7 +672,7 @@ func ParseSummaryTable(r io.Reader) ([]SummaryRequestInput, error) {
 		for i := range parts {
 			parts[i] = strings.TrimSpace(parts[i])
 		}
-		if lineNo == 1 && isSummaryHeader(parts) {
+		if nonCommentLine == 1 && isSummaryHeader(parts) {
 			continue
 		}
 		row, err := parseSummaryRowParts(parts, lineNo)

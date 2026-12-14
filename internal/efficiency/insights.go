@@ -183,9 +183,12 @@ func formatTotalTokensObservation(tot AggregateTotals) (string, bool) {
 	}
 	line := fmt.Sprintf("%stotal_tokens = %s (покрытие %s)", prefix, formatInt64(*u.TotalTokens.Total), cov)
 	if !u.CachedReadTokens.Overflow && u.CachedReadTokens.Total != nil {
-		if u.CachedReadTokens.CoverageUnknown {
+		switch {
+		case u.CachedReadTokens.CoverageUnknown:
 			line += fmt.Sprintf(", cached_read_tokens = %s (покрытие ходов неизвестно)", formatInt64(*u.CachedReadTokens.Total))
-		} else {
+		case u.CachedReadTokens.MissingTurns > 0:
+			line += fmt.Sprintf(", cached_read_tokens = %s (неполное покрытие %d/%d ходов)", formatInt64(*u.CachedReadTokens.Total), u.CachedReadTokens.ReportedTurns, u.CachedReadTokens.TotalTurns)
+		default:
 			line += fmt.Sprintf(", cached_read_tokens = %s (%d/%d ходов)", formatInt64(*u.CachedReadTokens.Total), u.CachedReadTokens.ReportedTurns, u.CachedReadTokens.TotalTurns)
 		}
 	}
@@ -207,10 +210,14 @@ func collectObservations(report *AnalysisReport) []string {
 	tot := report.Totals
 	u := tot.Usage
 
+	if tot.UnaggregatedReason != "" {
+		obs = append(obs, tot.UnaggregatedReason)
+		return obs
+	}
 	if tot.Requests > 0 {
 		roundsLabel := fmt.Sprintf("раундов revmux: %d", tot.RevmuxRounds)
-		if !tot.RevmuxRoundsComplete && tot.RevmuxRoundsKnown > 0 {
-			roundsLabel = fmt.Sprintf("наблюдаемых раундов revmux: %d (неполная выгрузка — есть next_after>0 или пропуски)", tot.RevmuxRounds)
+		if !tot.RevmuxRoundsComplete {
+			roundsLabel = fmt.Sprintf("наблюдаемых раундов revmux: %d (охват %d из %d запросов; неполная история)", tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.Requests)
 		}
 		obs = append(obs, fmt.Sprintf(
 			"Проанализировано запросов: %d (закрыто: %d, блокировка: %d, прочие: %d); всего ходов ACP: %d, %s, возвратов карточек: %d.",
@@ -262,7 +269,7 @@ func collectObservations(report *AnalysisReport) []string {
 	if report.ReviewSummary.RequestsWithDetail > 0 {
 		prefix := fmt.Sprintf("По детальной истории revmux (%d раундов)", report.ReviewSummary.TotalRounds)
 		if !report.ReviewSummary.RoundsComplete {
-			prefix = fmt.Sprintf("По неполной детальной истории revmux (наблюдаемо %d раундов, неполных запросов=%d)", report.ReviewSummary.TotalRounds, report.ReviewSummary.IncompleteRequests)
+			prefix = fmt.Sprintf("По неполной детальной истории revmux (наблюдаемо %d раундов по %d из %d запросов, неполных запросов=%d)", report.ReviewSummary.TotalRounds, report.ReviewSummary.RequestsWithRoundCount, report.Totals.Requests, report.ReviewSummary.IncompleteRequests)
 		}
 		obs = append(obs, fmt.Sprintf(
 			"%s: passed=%d, failed=%d, degraded=%d, error/interrupted=%d, повторов (--retry-of)=%d, суммарно gating_count=%d, суммарная длительность выполнения=%s (известна для %d раундов).",

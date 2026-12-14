@@ -239,7 +239,18 @@ func mergeOptionalMS(a *int64, aKnown, aUnknown int, b *int64, bKnown, bUnknown 
 	return &sum
 }
 
-func mergeEffort(dst, src EffortMetric) EffortMetric {
+func effortHasActivity(e EffortMetric) bool {
+	if e.ClaimedTurns > 0 || e.OverlappingTurns > 0 || e.KnownDurationTurns > 0 || e.UnknownDurationTurns > 0 {
+		return true
+	}
+	return e.WallClockActiveMS != nil && *e.WallClockActiveMS > 0
+}
+
+// mergeEffort combines two EffortMetric values. total_ms, setup_ms, and
+// prompt_ms are additive across turns; wall_clock_active_ms is a merged union
+// of intervals and is only summed when provenDisjoint is true (e.g. non-overlapping
+// half-open windows of the same request) or when at most one side has activity.
+func mergeEffort(dst, src EffortMetric, provenDisjoint bool) EffortMetric {
 	out := EffortMetric{
 		ClaimedTurns:         dst.ClaimedTurns + src.ClaimedTurns,
 		OverlappingTurns:     dst.OverlappingTurns + src.OverlappingTurns,
@@ -254,15 +265,43 @@ func mergeEffort(dst, src EffortMetric) EffortMetric {
 	out.TotalMS = mergeOptionalMS(dst.TotalMS, dst.KnownDurationTurns, dst.UnknownDurationTurns, src.TotalMS, src.KnownDurationTurns, src.UnknownDurationTurns)
 	out.SetupMS = mergeOptionalMS(dst.SetupMS, dst.SetupKnownTurns, dst.SetupUnknownTurns, src.SetupMS, src.SetupKnownTurns, src.SetupUnknownTurns)
 	out.PromptMS = mergeOptionalMS(dst.PromptMS, dst.PromptKnownTurns, dst.PromptUnknownTurns, src.PromptMS, src.PromptKnownTurns, src.PromptUnknownTurns)
-	out.WallClockActiveMS = mergeOptionalMS(dst.WallClockActiveMS, dst.KnownDurationTurns, dst.UnknownDurationTurns, src.WallClockActiveMS, src.KnownDurationTurns, src.UnknownDurationTurns)
+
+	dstActive := effortHasActivity(dst)
+	srcActive := effortHasActivity(src)
+	switch {
+	case !dstActive && !srcActive:
+		out.WallClockActiveMS = mergeOptionalMS(dst.WallClockActiveMS, dst.KnownDurationTurns, dst.UnknownDurationTurns, src.WallClockActiveMS, src.KnownDurationTurns, src.UnknownDurationTurns)
+	case dstActive && !srcActive:
+		out.WallClockActiveMS = copyInt64Ptr(dst.WallClockActiveMS)
+	case !dstActive && srcActive:
+		out.WallClockActiveMS = copyInt64Ptr(src.WallClockActiveMS)
+	case provenDisjoint:
+		if dst.WallClockActiveMS != nil && src.WallClockActiveMS != nil {
+			sum := *dst.WallClockActiveMS + *src.WallClockActiveMS
+			out.WallClockActiveMS = &sum
+		} else {
+			out.WallClockActiveMS = nil
+		}
+	default:
+		// Without proven interval disjointness or raw intervals, wall-clock union is unknown.
+		out.WallClockActiveMS = nil
+	}
 	return out
 }
 
-func mergeRoleEffort(dst, src RoleEffortSummary) RoleEffortSummary {
+func copyInt64Ptr(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func mergeRoleEffort(dst, src RoleEffortSummary, provenDisjoint bool) RoleEffortSummary {
 	return RoleEffortSummary{
-		Total:       mergeEffort(dst.Total, src.Total),
-		Coordinator: mergeEffort(dst.Coordinator, src.Coordinator),
-		Developer:   mergeEffort(dst.Developer, src.Developer),
+		Total:       mergeEffort(dst.Total, src.Total, provenDisjoint),
+		Coordinator: mergeEffort(dst.Coordinator, src.Coordinator, provenDisjoint),
+		Developer:   mergeEffort(dst.Developer, src.Developer, provenDisjoint),
 	}
 }
 
@@ -463,17 +502,65 @@ func windowsOverlap(a, b MetricsWindow) bool {
 	return true
 }
 
-func sameWindowBounds(a, b MetricsWindow) bool {
-	strPtrEq := func(x, y *string) bool {
-		if x == nil && y == nil {
-			return true
-		}
-		if x == nil || y == nil {
-			return false
-		}
-		return *x == *y
+func parseInstant(raw string) (time.Time, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return time.Time{}, false
 	}
-	return strPtrEq(a.From, b.From) && strPtrEq(a.To, b.To)
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
+// compareInstants compares two RFC3339Nano timestamps as instants in UTC,
+// handling fractional seconds (.1Z vs .100001Z) and timezone offsets accurately.
+func compareInstants(a, b string) int {
+	ta, oka := parseInstant(a)
+	tb, okb := parseInstant(b)
+	switch {
+	case oka && okb:
+		if ta.Before(tb) {
+			return -1
+		}
+		if ta.After(tb) {
+			return 1
+		}
+		return 0
+	case oka && !okb:
+		return 1
+	case !oka && okb:
+		return -1
+	default:
+		return strings.Compare(a, b)
+	}
+}
+
+func sameInstantPtr(a, b *string) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	ta, oka := parseInstant(*a)
+	tb, okb := parseInstant(*b)
+	if oka && okb {
+		return ta.Equal(tb)
+	}
+	return *a == *b
+}
+
+func sameWindowBounds(a, b MetricsWindow) bool {
+	return sameInstantPtr(a.From, b.From) && sameInstantPtr(a.To, b.To)
+}
+
+func isHistoricalWindow(w MetricsWindow) bool {
+	pw := parseWindow(w)
+	if !pw.valid || !pw.hasTo {
+		return false
+	}
+	return pw.to.Before(pw.asOf)
 }
 
 func parseTimestampPairMS(startRaw, endRaw string) *int64 {
