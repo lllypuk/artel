@@ -88,6 +88,7 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 	forbidden := app.WorkspaceForbiddenRoots(paths, instance, config)
 	workspaces := app.NewRequestWorkspaces(database, paths.DataDir, forbidden...)
 	workspaces.SetReviewPolicies(app.ReviewPoliciesFromACP(config))
+	readiness := app.NewProjectReadiness(database, paths, instance, *acpPath != "", config)
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", *address)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot bind local API")
@@ -103,7 +104,7 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 		workers := app.ACPWorkers{Config: config, Database: database, Paths: paths, OwnerToken: token, Endpoint: "http://" + listener.Addr().String(), CleanupLock: cleanupLock, Workspaces: workspaces}
 		go func() { e := workers.Run(workerCtx); done <- e; cancel() }()
 	}
-	err = serveListeners(workerCtx, listener, database, workspaces, token, *observerPath, out, startWorkers)
+	err = serveListeners(workerCtx, listener, database, workspaces, readiness, token, *observerPath, out, startWorkers)
 	cancel()
 	if done != nil {
 		if workerErr := <-done; workerErr != nil {
@@ -147,7 +148,7 @@ func startupACPError(err error) string {
 	return "ACP assignment storage unavailable"
 }
 
-func serveListeners(ctx context.Context, listener net.Listener, database *store.Store, workspaces *app.RequestWorkspaces, token, observerPath string, out io.Writer, startWorkers func()) error {
+func serveListeners(ctx context.Context, listener net.Listener, database *store.Store, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, token, observerPath string, out io.Writer, startWorkers func()) error {
 	var err error
 	var observerServer *http.Server
 	var observerListener *local.ObserverSocket
@@ -160,7 +161,7 @@ func serveListeners(ctx context.Context, listener net.Listener, database *store.
 		defer func() { _ = observerListener.Close() }()
 		observerServer = &http.Server{Handler: observerapi.New(database), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 16 * 1024}
 	}
-	server := &http.Server{Handler: api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithRequestWorkspaces(workspaces))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
+	server := &http.Server{Handler: api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	observerDone := make(chan error, 1)
 	if observerServer != nil {
 		go func() {

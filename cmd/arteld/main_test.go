@@ -825,3 +825,208 @@ func TestStartupReconcilesUnservicedPendingReviews(t *testing.T) {
 		t.Fatalf("expected worker-free startup to error remaining pending review, got %+v %v", histS, err)
 	}
 }
+
+func startInProcessDaemon(t *testing.T, args []string) (string, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	pr, pw := io.Pipe()
+	var errBuf bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		code := serve(ctx, args, pw, &errBuf)
+		_ = pw.Close()
+		done <- code
+	}()
+	scanner := bufio.NewScanner(pr)
+	if !scanner.Scan() {
+		cancel()
+		code := <-done
+		t.Fatalf("daemon did not report listening address (code=%d stderr=%s)", code, errBuf.String())
+	}
+	line := strings.TrimSpace(scanner.Text())
+	addr, ok := strings.CutPrefix(line, "arteld: listening ")
+	if !ok || addr == "" {
+		cancel()
+		<-done
+		t.Fatalf("unexpected daemon startup line: %q", line)
+	}
+	stop := func() {
+		cancel()
+		_ = pr.Close()
+		if code := <-done; code != 0 {
+			t.Fatalf("daemon exited with code %d: %s", code, errBuf.String())
+		}
+	}
+	return addr, stop
+}
+
+func daemonJSON(t *testing.T, method, addr, path, token, idempotencyKey, body string, wantStatus int) []byte {
+	t.Helper()
+	if err := local.ListenAddress(addr); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, "http://"+addr+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	// #nosec G704 -- Test-owned ephemeral loopback daemon listener validated above.
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("%s %s: got %d want %d: %s", method, path, resp.StatusCode, wantStatus, string(data))
+	}
+	return data
+}
+
+func initDaemonTestRepo(t *testing.T, repoDir string) {
+	t.Helper()
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		// #nosec G204 -- Fixed git binary on test-owned temp directory.
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + repoDir,
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=Artel Test",
+			"GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Artel Test",
+			"GIT_COMMITTER_EMAIL=test@example.invalid",
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+}
+
+func writeDaemonTestACPConfig(t *testing.T, base, projectID, marker string) (acpCfgPath, toolsDir string) {
+	t.Helper()
+	toolsDir = filepath.Join(base, "tools")
+	coordHome := filepath.Join(base, "coord-home")
+	devHome := filepath.Join(base, "dev-home")
+	for _, d := range []string{toolsDir, coordHome, devHome} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeExec := func(name string) string {
+		p := filepath.Join(toolsDir, name)
+		// #nosec G306 -- Test-owned executable script fixture.
+		if err := os.WriteFile(p, []byte("#!/bin/sh\necho ran >> '"+marker+"'\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	acpCfg := acp.Config{
+		Artelctl:           writeExec("artelctl"),
+		TurnTimeoutSeconds: 600,
+		Projects: map[string]acp.Project{
+			projectID: {
+				Coordinator: acp.Profile{Command: []string{writeExec("coord-adapter")}, Home: coordHome, Model: "secret-coord-model"},
+				Developer:   acp.Profile{Command: []string{writeExec("dev-adapter")}, Home: devHome, Model: "secret-dev-model"},
+			},
+		},
+	}
+	cfgBytes, err := json.Marshal(acpCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acpCfgPath = filepath.Join(base, "private", "acp.json")
+	if err := local.WritePrivateFile(acpCfgPath, cfgBytes, false); err != nil {
+		t.Fatal(err)
+	}
+	return acpCfgPath, toolsDir
+}
+
+func TestServeProjectReadinessWiring(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(base, "data")
+	tokenFile := filepath.Join(base, "private", "owner.token")
+	repoDir := filepath.Join(base, "repo")
+	initDaemonTestRepo(t, repoDir)
+
+	// 1. First start without --acp-config: register project, list via /v1/projects,
+	// verify readiness reports acp_config_loaded=false and ready=false.
+	addr, stop := startInProcessDaemon(t, []string{"--listen", "127.0.0.1:0", "--data-dir", dataDir, "--token-file", tokenFile})
+	token, err := local.ReadToken(tokenFile)
+	if err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	createBody, _ := json.Marshal(map[string]any{"name": "PilotRepo", "root_path": repoDir, "review_mode": "coordinator"})
+	created := daemonJSON(t, http.MethodPost, addr, "/v1/projects", token, uuid.NewV4().String(), string(createBody), http.StatusCreated)
+	var proj domain.Project
+	if err := json.Unmarshal(created, &proj); err != nil {
+		stop()
+		t.Fatal(err)
+	}
+
+	listBody := daemonJSON(t, http.MethodGet, addr, "/v1/projects", token, "", "", http.StatusOK)
+	var list struct {
+		Items []app.ProjectSummary `json:"items"`
+	}
+	if err := json.Unmarshal(listBody, &list); err != nil || len(list.Items) != 1 || list.Items[0].ID != proj.ID {
+		stop()
+		t.Fatalf("unexpected /v1/projects response: %s %v", string(listBody), err)
+	}
+
+	readinessBody := daemonJSON(t, http.MethodGet, addr, "/v1/projects/"+proj.ID+"/readiness", token, "", "", http.StatusOK)
+	var rep app.ProjectReadinessReport
+	if err := json.Unmarshal(readinessBody, &rep); err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	if rep.Ready || rep.Configured.ACPConfigLoaded || rep.Checks.Workspace.Status != app.CheckPass {
+		stop()
+		t.Fatalf("unexpected first-start readiness: %+v", rep)
+	}
+	stop()
+
+	// 2. Write private --acp-config and restart daemon: readiness now reports ready=true
+	// without executing any configured adapter or artelctl.
+	marker := filepath.Join(base, "executed.marker")
+	acpCfgPath, toolsDir := writeDaemonTestACPConfig(t, base, proj.ID, marker)
+	addr2, stop2 := startInProcessDaemon(t, []string{"--listen", "127.0.0.1:0", "--data-dir", dataDir, "--token-file", tokenFile, "--acp-config", acpCfgPath})
+	defer stop2()
+
+	readinessBody2 := daemonJSON(t, http.MethodGet, addr2, "/v1/projects/"+proj.ID+"/readiness", token, "", "", http.StatusOK)
+	var rep2 app.ProjectReadinessReport
+	if err := json.Unmarshal(readinessBody2, &rep2); err != nil {
+		t.Fatal(err)
+	}
+	if !rep2.Ready || !rep2.Configured.ACPConfigLoaded || !rep2.Configured.ACPProjectConfigured ||
+		rep2.Checks.ACP.Status != app.CheckPass || rep2.Checks.Review.Status != app.CheckNotRequired {
+		t.Fatalf("expected ready=true after restart with --acp-config, got %+v", rep2)
+	}
+	if strings.Contains(string(readinessBody2), "secret-coord-model") || strings.Contains(string(readinessBody2), toolsDir) {
+		t.Fatalf("daemon readiness leaked private config details: %s", string(readinessBody2))
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("daemon readiness executed a configured binary")
+	}
+}

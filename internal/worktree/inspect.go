@@ -1,0 +1,261 @@
+package worktree
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+// ProjectInspectionIssue describes a sanitized local Git or worktree constraint
+// failure discovered during read-only project inspection.
+type ProjectInspectionIssue struct {
+	Code    string
+	Message string
+}
+
+// ProjectInspection reports read-only Git, HEAD, and worktree constraint checks
+// for a registered project without creating branches, worktrees, or files.
+type ProjectInspection struct {
+	GitRepository         bool
+	HeadCommitPresent     bool
+	HeadRevision          string
+	ObjectFormat          string
+	RepoCommonDir         string
+	WorktreesRoot         string
+	WorktreeConstraintsOK bool
+	Issues                []ProjectInspectionIssue
+}
+
+// InspectProject checks local Git repository validity, committed HEAD, and
+// worktree path/namespace constraints without mutating disk or Git state.
+func (m Manager) InspectProject(ctx context.Context, projectRoot string) ProjectInspection {
+	res := ProjectInspection{Issues: []ProjectInspectionIssue{}}
+	addIssue := func(code, message string) {
+		for _, existing := range res.Issues {
+			if existing.Code == code {
+				return
+			}
+		}
+		res.Issues = append(res.Issues, ProjectInspectionIssue{Code: code, Message: message})
+	}
+
+	worktreesRoot, worktreesRootOK := m.inspectWorktreesRoot(addIssue)
+	res.WorktreesRoot = worktreesRoot
+
+	projectRootOK := inspectProjectRoot(projectRoot, addIssue)
+	if !projectRootOK {
+		return res
+	}
+
+	overlapOK := true
+	if worktreesRootOK && rejectPathOverlaps(worktreesRoot, worktreesRoot, m.DataDir, projectRoot, "", m.ForbiddenRoots) != nil {
+		overlapOK = false
+		addIssue("workspace_path_overlap", "project root or worktrees root overlaps daemon state or protected paths")
+	}
+
+	if _, err := exec.LookPath("git"); err != nil {
+		addIssue("git_unavailable", "git executable is not available in daemon PATH")
+		return res
+	}
+
+	repo, repoOK := inspectGitIdentityReadOnly(ctx, projectRoot, addIssue)
+	if !repoOK {
+		return res
+	}
+	res.GitRepository = true
+	res.ObjectFormat = repo.objectFormat
+	res.RepoCommonDir = repo.commonDir
+
+	if worktreesRootOK && overlapOK && rejectPathOverlaps(worktreesRoot, worktreesRoot, m.DataDir, projectRoot, repo.commonDir, m.ForbiddenRoots) != nil {
+		overlapOK = false
+		addIssue("workspace_path_overlap", "project Git common directory or worktrees root overlaps daemon state or protected paths")
+	}
+
+	sha, err := resolveHeadCommit(ctx, defaultGitTimeout, projectRoot, repo.objectFormat)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			addIssue("git_check_timeout", "git repository inspection timed out")
+		} else {
+			addIssue("head_commit_missing", "Git repository has no committed HEAD to pin as request base")
+		}
+	} else {
+		res.HeadCommitPresent = true
+		res.HeadRevision = sha
+	}
+
+	worktreeListOK := inspectWorktreeListAndNamespace(ctx, projectRoot, addIssue)
+	res.WorktreeConstraintsOK = worktreesRootOK && overlapOK && worktreeListOK
+	return res
+}
+
+func (m Manager) inspectWorktreesRoot(addIssue func(code, message string)) (string, bool) {
+	worktreesRoot, err := worktreesRootPath(m.DataDir)
+	if err != nil {
+		addIssue("worktrees_root_unsafe", "daemon worktrees root path is unsafe or non-canonical")
+		return "", false
+	}
+	if err := local.ValidatePrivateDir(worktreesRoot); err != nil && !errors.Is(err, os.ErrNotExist) {
+		addIssue("worktrees_root_unsafe", "daemon worktrees root must be a private 0700 directory without symlinks")
+		return worktreesRoot, false
+	}
+	return worktreesRoot, true
+}
+
+func inspectProjectRoot(projectRoot string, addIssue func(code, message string)) bool {
+	if projectRoot == "" || !filepath.IsAbs(projectRoot) || filepath.Clean(projectRoot) != projectRoot {
+		addIssue("root_unsafe_path", "project root must be a clean canonical absolute directory")
+		return false
+	}
+	if err := local.CheckNoSymlinks(projectRoot); err != nil {
+		addIssue("root_unsafe_path", "project root must not traverse symlinks")
+		return false
+	}
+	info, err := os.Lstat(projectRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		addIssue("root_not_found", "project root directory does not exist")
+		return false
+	}
+	if err != nil || !info.IsDir() {
+		addIssue("root_not_directory", "project root is not an accessible directory")
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(projectRoot)
+	if err != nil || resolved != projectRoot {
+		addIssue("root_unsafe_path", "project root must be a canonical directory without symlinks")
+		return false
+	}
+	return true
+}
+
+func isContextErr(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+func inspectGitIdentityReadOnly(ctx context.Context, projectRoot string, addIssue func(code, message string)) (repoIdentity, bool) {
+	if !inspectGitWorktreeRoot(ctx, projectRoot, addIssue) {
+		return repoIdentity{}, false
+	}
+	objectFormat, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--show-object-format=storage")
+	if err != nil || (objectFormat != "sha1" && objectFormat != "sha256") {
+		if isContextErr(err) {
+			addIssue("git_check_timeout", "git repository inspection timed out")
+		} else {
+			addIssue("unsupported_object_format", "Git repository object format is unsupported")
+		}
+		return repoIdentity{}, false
+	}
+	commonDir, ok := inspectGitCommonDir(ctx, projectRoot, addIssue)
+	if !ok {
+		return repoIdentity{}, false
+	}
+	return repoIdentity{commonDir: commonDir, objectFormat: objectFormat}, true
+}
+
+func inspectGitWorktreeRoot(ctx context.Context, projectRoot string, addIssue func(code, message string)) bool {
+	isBare, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--is-bare-repository")
+	if err != nil {
+		if isContextErr(err) {
+			addIssue("git_check_timeout", "git repository inspection timed out")
+		} else {
+			addIssue("not_git_repository", "project root is not a valid local Git repository")
+		}
+		return false
+	}
+	if isBare == "true" {
+		addIssue("bare_repository", "project root must be a non-bare Git working tree")
+		return false
+	}
+	if isBare != "false" {
+		addIssue("not_git_repository", "project root is not a valid local Git repository")
+		return false
+	}
+
+	topLevel, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	if err != nil {
+		if isContextErr(err) {
+			addIssue("git_check_timeout", "git repository inspection timed out")
+		} else {
+			addIssue("not_git_repository", "Git repository top-level directory could not be resolved")
+		}
+		return false
+	}
+	if err := local.CheckNoSymlinks(topLevel); err != nil {
+		addIssue("root_unsafe_path", "Git repository top-level path must not traverse symlinks")
+		return false
+	}
+	resolvedTop, err := filepath.EvalSymlinks(topLevel)
+	if err != nil || resolvedTop != projectRoot {
+		addIssue("not_git_toplevel", "project root must be the top-level directory of a Git working tree")
+		return false
+	}
+	return true
+}
+
+func inspectGitCommonDir(ctx context.Context, projectRoot string, addIssue func(code, message string)) (string, bool) {
+	commonDir, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		if isContextErr(err) {
+			addIssue("git_check_timeout", "git repository inspection timed out")
+		} else {
+			addIssue("not_git_repository", "Git common directory could not be resolved")
+		}
+		return "", false
+	}
+	if err := local.CheckNoSymlinks(commonDir); err != nil {
+		addIssue("git_common_dir_unsafe", "Git common directory must not traverse symlinks")
+		return "", false
+	}
+	info, err := os.Lstat(commonDir)
+	if err != nil || !info.IsDir() {
+		addIssue("git_common_dir_unsafe", "Git common directory is missing or not a directory")
+		return "", false
+	}
+	resolvedCommon, err := filepath.EvalSymlinks(commonDir)
+	if err != nil || resolvedCommon != commonDir {
+		addIssue("git_common_dir_unsafe", "Git common directory must be canonical")
+		return "", false
+	}
+	return commonDir, true
+}
+
+func inspectWorktreeListAndNamespace(ctx context.Context, projectRoot string, addIssue func(code, message string)) bool {
+	ok := true
+	if _, err := listWorktrees(ctx, defaultGitTimeout, projectRoot); err != nil {
+		ok = false
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			addIssue("git_check_timeout", "git repository inspection timed out")
+		} else {
+			addIssue("worktree_list_failed", "Git worktree metadata could not be inspected")
+		}
+	}
+	prefix := strings.TrimSuffix(store.RequestWorkspaceBranchPrefix, "/")
+	root, _, _ := strings.Cut(prefix, "/")
+	out, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "for-each-ref", "--format=%(refname)", "--", "refs/heads/"+root)
+	if err != nil {
+		ok = false
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			addIssue("git_check_timeout", "git repository inspection timed out")
+		} else {
+			addIssue("branch_namespace_check_failed", "Git request branch namespace could not be inspected")
+		}
+		return ok
+	}
+	blockedExact := map[string]bool{
+		"refs/heads/" + root:   true,
+		"refs/heads/" + prefix: true,
+	}
+	for name := range strings.SplitSeq(out, "\n") {
+		if blockedExact[name] {
+			ok = false
+			addIssue("branch_namespace_blocked", "Git branch namespace artel/request/ is blocked by an existing branch ref")
+			break
+		}
+	}
+	return ok
+}

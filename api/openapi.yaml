@@ -894,6 +894,16 @@ paths:
         '413': {$ref: '#/components/responses/TooLarge'}
         default: {$ref: '#/components/responses/Error'}
   /v1/projects:
+    get:
+      operationId: listProjects
+      summary: List registered projects for owner lookup without loading tasks or queues
+      responses:
+        '200':
+          description: Registered project summaries ordered by project ID
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectList'}
+        default: {$ref: '#/components/responses/Error'}
     post:
       operationId: createProject
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
@@ -925,6 +935,18 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProjectReceipt'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/projects/{id}/readiness:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      operationId: getProjectReadiness
+      summary: Inspect non-executing local readiness for a registered project (owner only)
+      responses:
+        '200':
+          description: Project readiness diagnostics separating configured settings, local read-only checks, unverified runtime conditions, and local delivery boundary
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectReadiness'}
         default: {$ref: '#/components/responses/Error'}
   /v1/projects/{id}/tasks:
     parameters: [{$ref: '#/components/parameters/ID'}]
@@ -2188,6 +2210,161 @@ components:
         - $ref: '#/components/schemas/ProjectReceipt'
         - type: object
           required: [review_mode]
+    ProjectSummary:
+      type: object
+      additionalProperties: false
+      required: [id, name, root_path, review_mode, archived, version]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        name: {type: string, minLength: 1, maxLength: 120}
+        root_path: {type: string, minLength: 1}
+        review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        archived: {type: boolean}
+        version: {$ref: '#/components/schemas/Version'}
+    ProjectList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ProjectSummary'}
+    ReadinessCheckStatus:
+      type: string
+      enum: [pass, fail, not_checked, not_required]
+    ReadinessIssue:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: {type: string, minLength: 1, pattern: '^[a-z0-9_]+$'}
+        message: {type: string, minLength: 1}
+    ReadinessUnverifiedItem:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: {type: string, minLength: 1, pattern: '^[a-z0-9_]+$'}
+        message: {type: string, minLength: 1}
+    DeliveryBoundary:
+      type: object
+      additionalProperties: false
+      required: [scope, worktree_branch_prefix, allowed, disallowed]
+      properties:
+        scope: {type: string, enum: [local_verified_git_revision]}
+        worktree_branch_prefix: {type: string, enum: ['artel/request/']}
+        allowed:
+          type: array
+          items: {type: string, enum: [local_git_worktree_commits, local_revision_verification]}
+        disallowed:
+          type: array
+          items: {type: string, enum: [git_push, remote_pull_request, publish, deploy, network_delivery]}
+    ProjectConfiguredSummary:
+      type: object
+      additionalProperties: false
+      required: [review_mode, review_required_for_new_requests, acp_config_loaded, turn_timeout_seconds, acp_project_configured, coordinator_profile_configured, developer_profile_configured, revmux_configured, revmux_max_rounds, revmux_timeout_seconds, revmux_codex_sandbox]
+      properties:
+        review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        review_required_for_new_requests: {type: boolean}
+        acp_config_loaded: {type: boolean}
+        turn_timeout_seconds: {type: integer, minimum: 1, maximum: 3600, nullable: true}
+        acp_project_configured: {type: boolean}
+        coordinator_profile_configured: {type: boolean}
+        developer_profile_configured: {type: boolean}
+        revmux_configured: {type: boolean}
+        revmux_max_rounds: {type: integer, minimum: 1, maximum: 5, nullable: true}
+        revmux_timeout_seconds: {type: integer, minimum: 1, maximum: 3600, nullable: true}
+        revmux_codex_sandbox: {type: string, enum: [read-only, workspace-write, danger-full-access], nullable: true}
+    BasicReadinessCheck:
+      type: object
+      additionalProperties: false
+      required: [status, required, issues]
+      properties:
+        status: {$ref: '#/components/schemas/ReadinessCheckStatus'}
+        required: {type: boolean}
+        issues:
+          type: array
+          items: {$ref: '#/components/schemas/ReadinessIssue'}
+    WorkspaceReadinessCheck:
+      type: object
+      additionalProperties: false
+      required: [status, required, git_repository, head_commit_present, head_revision, object_format, worktree_constraints_ok, issues]
+      properties:
+        status: {$ref: '#/components/schemas/ReadinessCheckStatus'}
+        required: {type: boolean}
+        git_repository: {type: boolean}
+        head_commit_present: {type: boolean}
+        head_revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$', nullable: true}
+        object_format: {type: string, enum: [sha1, sha256], nullable: true}
+        worktree_constraints_ok: {type: boolean}
+        issues:
+          type: array
+          items: {$ref: '#/components/schemas/ReadinessIssue'}
+    RoleReadinessCheck:
+      type: object
+      additionalProperties: false
+      required: [status, required, executable_ok, home_ok, issues]
+      properties:
+        status: {$ref: '#/components/schemas/ReadinessCheckStatus'}
+        required: {type: boolean}
+        executable_ok: {type: boolean, nullable: true}
+        home_ok: {type: boolean, nullable: true}
+        issues:
+          type: array
+          items: {$ref: '#/components/schemas/ReadinessIssue'}
+    ACPReadinessCheck:
+      type: object
+      additionalProperties: false
+      required: [status, required, artelctl, coordinator, developer, issues]
+      properties:
+        status: {$ref: '#/components/schemas/ReadinessCheckStatus'}
+        required: {type: boolean}
+        artelctl: {$ref: '#/components/schemas/BasicReadinessCheck'}
+        coordinator: {$ref: '#/components/schemas/RoleReadinessCheck'}
+        developer: {$ref: '#/components/schemas/RoleReadinessCheck'}
+        issues:
+          type: array
+          items: {$ref: '#/components/schemas/ReadinessIssue'}
+    ReviewReadinessCheck:
+      type: object
+      additionalProperties: false
+      required: [status, required, mode, binary_ok, config_dir_ok, home_ok, path_dirs_ok, agy_bin_configured, agy_bin_ok, reviews_root_ok, issues]
+      properties:
+        status: {$ref: '#/components/schemas/ReadinessCheckStatus'}
+        required: {type: boolean}
+        mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        binary_ok: {type: boolean, nullable: true}
+        config_dir_ok: {type: boolean, nullable: true}
+        home_ok: {type: boolean, nullable: true}
+        path_dirs_ok: {type: boolean, nullable: true}
+        agy_bin_configured: {type: boolean}
+        agy_bin_ok: {type: boolean, nullable: true}
+        reviews_root_ok: {type: boolean, nullable: true}
+        issues:
+          type: array
+          items: {$ref: '#/components/schemas/ReadinessIssue'}
+    ProjectReadinessChecks:
+      type: object
+      additionalProperties: false
+      required: [project, workspace, acp, review]
+      properties:
+        project: {$ref: '#/components/schemas/BasicReadinessCheck'}
+        workspace: {$ref: '#/components/schemas/WorkspaceReadinessCheck'}
+        acp: {$ref: '#/components/schemas/ACPReadinessCheck'}
+        review: {$ref: '#/components/schemas/ReviewReadinessCheck'}
+    ProjectReadiness:
+      type: object
+      additionalProperties: false
+      required: [ready, project, configured, checks, unverified, delivery_boundary]
+      properties:
+        ready: {type: boolean}
+        project: {$ref: '#/components/schemas/ProjectSummary'}
+        configured: {$ref: '#/components/schemas/ProjectConfiguredSummary'}
+        checks: {$ref: '#/components/schemas/ProjectReadinessChecks'}
+        unverified:
+          type: array
+          items: {$ref: '#/components/schemas/ReadinessUnverifiedItem'}
+        delivery_boundary: {$ref: '#/components/schemas/DeliveryBoundary'}
     CreateTask:
       type: object
       additionalProperties: false

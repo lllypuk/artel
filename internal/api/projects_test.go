@@ -1,0 +1,570 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+func initTestGitRepo(t *testing.T, withCommit bool) (string, string) {
+	t.Helper()
+	dir := canonicalTempDir(t)
+	runGit := func(args ...string) string {
+		t.Helper()
+		// #nosec G204 -- Fixed local git binary on test-owned temp directory.
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + dir,
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=Artel Test",
+			"GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Artel Test",
+			"GIT_COMMITTER_EMAIL=test@example.invalid",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init")
+	if !withCommit {
+		return dir, ""
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "initial")
+	head := runGit("rev-parse", "HEAD")
+	return dir, head
+}
+
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	resolved, err := filepath.EvalSymlinks(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func writeSentinelExecutable(t *testing.T, dir, name, marker string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
+	script := "#!/bin/sh\necho executed >> '" + marker + "'\nexit 0\n"
+	// #nosec G306 -- Test-owned executable sentinel fixture.
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func createTestProject(t *testing.T, h http.Handler, name, root string, reviewMode domain.ReviewMode) domain.Project {
+	t.Helper()
+	payload := map[string]any{"name": name, "root_path": root}
+	if reviewMode != "" {
+		payload["review_mode"] = reviewMode
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := request(t, h, "POST", "/v1/projects", string(data), uuid.NewV4().String(), 201)
+	var p domain.Project
+	if err := json.Unmarshal(body, &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func fetchReadiness(t *testing.T, h http.Handler, projectID string) (app.ProjectReadinessReport, []byte) {
+	t.Helper()
+	body := request(t, h, "GET", "/v1/projects/"+projectID+"/readiness", "", "", 200)
+	var rep app.ProjectReadinessReport
+	if err := json.Unmarshal(body, &rep); err != nil {
+		t.Fatal(err)
+	}
+	return rep, body
+}
+
+func hasIssueCode(issues []app.ReadinessIssue, code string) bool {
+	for _, iss := range issues {
+		if iss.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnverifiedCode(items []app.UnverifiedItem, code string) bool {
+	for _, it := range items {
+		if it.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+func openReadinessFixture(t *testing.T) (s *store.Store, dataDir, tokenFile, instance string) {
+	t.Helper()
+	dataDir = canonicalTempDir(t)
+	tokenFile = filepath.Join(canonicalTempDir(t), "canary-owner-token-file")
+	var err error
+	s, err = store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	instance, err = s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, dataDir, tokenFile, instance
+}
+
+func TestListProjectsOwnerOnlyAndLightweight(t *testing.T) {
+	s, _, _, instance := openReadinessFixture(t)
+	h := New(t.Context(), s)
+
+	// Empty list returns [] and validates against OpenAPI.
+	emptyBody := request(t, h, "GET", "/v1/projects", "", "", 200)
+	var list projectListDTO
+	if err := json.Unmarshal(emptyBody, &list); err != nil || len(list.Items) != 0 {
+		t.Fatalf("expected empty project list, got %s %v", string(emptyBody), err)
+	}
+
+	repoA, _ := initTestGitRepo(t, true)
+	repoB, _ := initTestGitRepo(t, true)
+	pA := createTestProject(t, h, "Alpha", repoA, domain.ReviewModeCoordinator)
+	pB := createTestProject(t, h, "Beta", repoB, domain.ReviewModeRevmux)
+
+	// Seed large tasks exceeding MaxSnapshot so /v1/snapshot fails with 413,
+	// proving GET /v1/projects does not load tasks or queues.
+	_, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String(), Method: "fixture", Path: "fixture", Hash: "fixture"}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		for range 520 {
+			snap.Tasks = append(snap.Tasks, domain.Task{
+				ID: uuid.NewV4().String(), ProjectID: pA.ID, Title: "Large",
+				Description: strings.Repeat("x", 65536), State: domain.Backlog, Version: 1, CreatedAt: now, UpdatedAt: now,
+			})
+		}
+		return store.Result{Status: 200, Body: []byte(`{}`)}, &store.Event{Action: "fixture", ProjectID: pA.ID, Source: "owner_manual", Timestamp: now, Changes: []store.Change{}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(t, h, "GET", "/v1/snapshot", "", "", 413)
+
+	body := request(t, h, "GET", "/v1/projects", "", "", 200)
+	if err := json.Unmarshal(body, &list); err != nil || len(list.Items) != 2 {
+		t.Fatalf("expected 2 projects, got %s %v", string(body), err)
+	}
+	byID := map[string]app.ProjectSummary{list.Items[0].ID: list.Items[0], list.Items[1].ID: list.Items[1]}
+	if byID[pA.ID].Name != "Alpha" || byID[pA.ID].ReviewMode != domain.ReviewModeCoordinator || byID[pA.ID].RootPath != repoA {
+		t.Fatalf("unexpected project A summary: %+v", byID[pA.ID])
+	}
+	if byID[pB.ID].Name != "Beta" || byID[pB.ID].ReviewMode != domain.ReviewModeRevmux || byID[pB.ID].RootPath != repoB {
+		t.Fatalf("unexpected project B summary: %+v", byID[pB.ID])
+	}
+
+	request(t, h, "GET", "/v1/projects?name=Alpha", "", "", 400)
+	assertAgentGrantsRejected(t, h, instance, pA.ID)
+}
+
+func assertAgentGrantsRejected(t *testing.T, h http.Handler, instance, projectID string) {
+	t.Helper()
+	const ownerToken = "owner-secret-token"
+	const host = "127.0.0.1:12345"
+	reqID := uuid.NewV4().String()
+	grants := []app.RequestCredential{
+		app.NewRequestCredential(ownerToken, instance, reqID, domain.Coordinator),
+		app.NewRequestCredential(ownerToken, instance, reqID, uuid.NewV4().String()),
+	}
+	protected := Protect(ownerToken, host, h)
+	for _, grant := range grants {
+		for _, path := range []string{"/v1/projects", "/v1/projects/" + projectID + "/readiness"} {
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+			r.Host = host
+			r.Header.Set("Authorization", "Bearer "+grant.Token)
+			r.Header.Set("X-Artel-Participant", grant.Participant)
+			w := httptest.NewRecorder()
+			protected.ServeHTTP(w, r)
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("agent grant %s on %s: got %d want 401: %s", grant.Participant, path, w.Code, w.Body)
+			}
+		}
+	}
+}
+
+func TestProjectReadinessFirstStartNoACPConfig(t *testing.T) {
+	s, dataDir, tokenFile, instance := openReadinessFixture(t)
+	repo, head := initTestGitRepo(t, true)
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, false, acp.Config{})))
+	p := createTestProject(t, h, "CoordOnly", repo, domain.ReviewModeCoordinator)
+
+	rep, _ := fetchReadiness(t, h, p.ID)
+	if rep.Ready || rep.Configured.ACPConfigLoaded || rep.Configured.ACPProjectConfigured || rep.Configured.TurnTimeoutSeconds != nil {
+		t.Fatalf("unexpected first-start readiness: %+v", rep)
+	}
+	if rep.Checks.Workspace.Status != app.CheckPass || rep.Checks.Workspace.HeadRevision == nil || *rep.Checks.Workspace.HeadRevision != head {
+		t.Fatalf("expected passing workspace check with HEAD %s, got %+v", head, rep.Checks.Workspace)
+	}
+	if rep.Checks.ACP.Status != app.CheckFail || !hasIssueCode(rep.Checks.ACP.Issues, "acp_config_not_loaded") {
+		t.Fatalf("expected acp_config_not_loaded, got %+v", rep.Checks.ACP)
+	}
+	if rep.Checks.ACP.Coordinator.Status != app.CheckNotChecked || rep.Checks.ACP.Developer.Status != app.CheckNotChecked {
+		t.Fatalf("expected roles not_checked without acp-config, got %+v", rep.Checks.ACP)
+	}
+	if rep.Checks.Review.Status != app.CheckNotRequired || rep.Checks.Review.Required {
+		t.Fatalf("expected review not_required for coordinator mode, got %+v", rep.Checks.Review)
+	}
+}
+
+func TestProjectReadinessUnconfiguredProjectInLoadedACPConfig(t *testing.T) {
+	s, dataDir, tokenFile, instance := openReadinessFixture(t)
+	repo, _ := initTestGitRepo(t, true)
+	marker := filepath.Join(canonicalTempDir(t), "ran.marker")
+	artelctlBin := writeSentinelExecutable(t, filepath.Join(canonicalTempDir(t), "bin"), "artelctl", marker)
+	cfgOther := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 600,
+		Projects: map[string]acp.Project{
+			uuid.NewV4().String(): {
+				Coordinator: acp.Profile{Command: []string{artelctlBin}, Home: canonicalTempDir(t), Model: "m"},
+				Developer:   acp.Profile{Command: []string{artelctlBin}, Home: canonicalTempDir(t), Model: "m"},
+			},
+		},
+	}
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, true, cfgOther)))
+	p := createTestProject(t, h, "RevmuxMissing", repo, domain.ReviewModeRevmux)
+
+	rep, _ := fetchReadiness(t, h, p.ID)
+	if rep.Ready || !rep.Configured.ACPConfigLoaded || rep.Configured.ACPProjectConfigured {
+		t.Fatalf("unexpected configured flags: %+v", rep.Configured)
+	}
+	if rep.Checks.ACP.Artelctl.Status != app.CheckPass || !hasIssueCode(rep.Checks.ACP.Issues, "acp_project_not_configured") {
+		t.Fatalf("unexpected ACP check: %+v", rep.Checks.ACP)
+	}
+	if rep.Checks.Review.Status != app.CheckFail || !rep.Checks.Review.Required || !hasIssueCode(rep.Checks.Review.Issues, "revmux_not_configured") {
+		t.Fatalf("expected revmux_not_configured, got %+v", rep.Checks.Review)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("readiness check must never execute configured binaries")
+	}
+}
+
+func buildReadyCanaryConfig(t *testing.T, coordID, revmuxID, marker string) (acp.Config, string) {
+	t.Helper()
+	toolsRoot := canonicalTempDir(t)
+	artelctlBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "canary-artelctl-dir"), "canary-artelctl-bin", marker)
+	coordBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "canary-coord-bin-dir"), "canary-coord-adapter", marker)
+	devBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "canary-dev-bin-dir"), "canary-dev-adapter", marker)
+	revmuxBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "canary-revmux-bin-dir"), "canary-revmux-bin", marker)
+	agyBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "canary-agy-bin-dir"), "canary-agy-bin", marker)
+	coordHome := filepath.Join(toolsRoot, "canary-coord-home")
+	devHome := filepath.Join(toolsRoot, "canary-dev-home")
+	revmuxCfgDir := filepath.Join(toolsRoot, "canary-revmux-config-dir")
+	revmuxHome := filepath.Join(toolsRoot, "canary-revmux-home")
+	revmuxPathDir := filepath.Join(toolsRoot, "canary-revmux-path-dir")
+	for _, dir := range []string{coordHome, devHome, revmuxCfgDir, revmuxHome, revmuxPathDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	coordProf := acp.Profile{Command: []string{coordBin, "--canary-coord-arg"}, Home: coordHome, Model: "CANARY-COORD-MODEL", Level: &acp.Level{ID: "canary_level_id", Value: "canary_level_val"}}
+	devProf := acp.Profile{Command: []string{devBin, "--canary-dev-arg"}, Home: devHome, Model: "CANARY-DEV-MODEL"}
+	return acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 750,
+		Projects: map[string]acp.Project{
+			coordID: {Coordinator: coordProf, Developer: devProf},
+			revmuxID: {
+				Coordinator: coordProf,
+				Developer:   devProf,
+				Review: &acp.ReviewConfig{
+					Binary:         revmuxBin,
+					ConfigDir:      revmuxCfgDir,
+					Home:           revmuxHome,
+					PathDirs:       []string{revmuxPathDir},
+					TimeoutSeconds: 420,
+					InitialProfile: "canary_initial_profile",
+					ConfirmProfile: "canary_confirm_profile",
+					MaxRounds:      4,
+					AgyBin:         agyBin,
+					CodexSandbox:   "read-only",
+				},
+			},
+		},
+	}, toolsRoot
+}
+
+func assertNoCanaryLeakage(t *testing.T, raw, dataDir, toolsRoot, tokenDir string) {
+	t.Helper()
+	for _, forbidden := range []string{
+		"CANARY-COORD-MODEL", "CANARY-DEV-MODEL",
+		"canary_level_id", "canary_level_val",
+		"--canary-coord-arg", "--canary-dev-arg",
+		"canary_initial_profile", "canary_confirm_profile",
+		"canary-artelctl", "canary-coord-", "canary-dev-",
+		"canary-revmux-", "canary-agy-", "canary-owner-token-file",
+		dataDir, toolsRoot, tokenDir,
+	} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("readiness response leaked forbidden token %q:\n%s", forbidden, raw)
+		}
+	}
+}
+
+func assertReadyRevmuxReport(t *testing.T, revRep app.ProjectReadinessReport, headRevmux string) {
+	t.Helper()
+	if !revRep.Ready || revRep.Checks.Workspace.HeadRevision == nil || *revRep.Checks.Workspace.HeadRevision != headRevmux {
+		t.Fatalf("unexpected ready revmux report: %+v", revRep)
+	}
+	if revRep.Configured.RevmuxMaxRounds == nil || *revRep.Configured.RevmuxMaxRounds != 4 ||
+		revRep.Configured.RevmuxTimeoutSeconds == nil || *revRep.Configured.RevmuxTimeoutSeconds != 420 ||
+		revRep.Configured.RevmuxCodexSandbox == nil || *revRep.Configured.RevmuxCodexSandbox != "read-only" {
+		t.Fatalf("unexpected revmux configured summary: %+v", revRep.Configured)
+	}
+	if revRep.Checks.Review.Status != app.CheckPass || !revRep.Checks.Review.AgyBinConfigured || revRep.Checks.Review.AgyBinOK == nil || !*revRep.Checks.Review.AgyBinOK {
+		t.Fatalf("unexpected revmux review check: %+v", revRep.Checks.Review)
+	}
+	for _, code := range []string{"adapter_execution_not_run", "adapter_auth_and_model_not_checked", "live_session_not_checked", "worktree_creation_not_executed", "revmux_execution_not_run"} {
+		if !hasUnverifiedCode(revRep.Unverified, code) {
+			t.Fatalf("missing unverified item %s in %+v", code, revRep.Unverified)
+		}
+	}
+	if revRep.DeliveryBoundary.Scope != "local_verified_git_revision" || revRep.DeliveryBoundary.WorktreeBranchPrefix != "artel/request/" {
+		t.Fatalf("unexpected delivery boundary: %+v", revRep.DeliveryBoundary)
+	}
+}
+
+func TestProjectReadinessReadyModesNonExecutionAndZeroLeakage(t *testing.T) {
+	s, dataDir, tokenFile, instance := openReadinessFixture(t)
+	repoCoord, _ := initTestGitRepo(t, true)
+	repoRevmux, headRevmux := initTestGitRepo(t, true)
+	baseH := New(t.Context(), s)
+	pCoord := createTestProject(t, baseH, "CoordReady", repoCoord, domain.ReviewModeCoordinator)
+	pRevmux := createTestProject(t, baseH, "RevmuxReady", repoRevmux, domain.ReviewModeRevmux)
+
+	marker := filepath.Join(canonicalTempDir(t), "never-executed.marker")
+	cfg, toolsRoot := buildReadyCanaryConfig(t, pCoord.ID, pRevmux.ID, marker)
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, true, cfg)))
+
+	coordRep, coordBody := fetchReadiness(t, h, pCoord.ID)
+	if !coordRep.Ready || coordRep.Checks.Review.Status != app.CheckNotRequired || coordRep.Configured.RevmuxConfigured || hasUnverifiedCode(coordRep.Unverified, "revmux_execution_not_run") {
+		t.Fatalf("unexpected ready coordinator report: %+v", coordRep)
+	}
+
+	revRep, revBody := fetchReadiness(t, h, pRevmux.ID)
+	assertReadyRevmuxReport(t, revRep, headRevmux)
+
+	for _, absent := range []string{marker, dataDir + ".worktrees", dataDir + ".reviews"} {
+		if _, err := os.Stat(absent); !os.IsNotExist(err) {
+			t.Fatalf("readiness check unexpectedly created or executed %s", absent)
+		}
+	}
+	assertNoCanaryLeakage(t, string(coordBody)+"\n"+string(revBody), dataDir, toolsRoot, filepath.Dir(tokenFile))
+}
+
+func TestProjectReadinessWorkspaceFailureModes(t *testing.T) {
+	s, dataDir, tokenFile, instance := openReadinessFixture(t)
+	toolsRoot := canonicalTempDir(t)
+	marker := filepath.Join(toolsRoot, "marker")
+	artelctlBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "bin"), "artelctl", marker)
+	goodBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "adapters"), "adapter", marker)
+	goodHome := canonicalTempDir(t)
+	validProfile := acp.Profile{Command: []string{goodBin}, Home: goodHome, Model: "m"}
+
+	nonGitDir := canonicalTempDir(t)
+	unbornRepo, _ := initTestGitRepo(t, false)
+	parentRepo, _ := initTestGitRepo(t, true)
+	subDir := filepath.Join(parentRepo, "sub")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bareRepo := canonicalTempDir(t)
+	// #nosec G204 -- Fixed local git binary on test-owned temp directory.
+	if out, err := exec.CommandContext(t.Context(), "git", "init", "--bare", bareRepo).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v %s", err, out)
+	}
+	blockedNSRepo, _ := initTestGitRepo(t, true)
+	// #nosec G204 -- Fixed local git binary on test-owned temp directory.
+	if out, err := exec.CommandContext(t.Context(), "git", "-C", blockedNSRepo, "branch", "artel").CombinedOutput(); err != nil {
+		t.Fatalf("git branch artel: %v %s", err, out)
+	}
+	archivedRepo, _ := initTestGitRepo(t, true)
+	overlapRepo, _ := initTestGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(overlapRepo, "nested-token"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	baseH := New(t.Context(), s)
+	projects := map[string]acp.Project{}
+	addProj := func(name, root string) domain.Project {
+		p := createTestProject(t, baseH, name, root, domain.ReviewModeCoordinator)
+		projects[p.ID] = acp.Project{Coordinator: validProfile, Developer: validProfile}
+		return p
+	}
+	cases := []struct {
+		project domain.Project
+		code    string
+	}{
+		{addProj("NonGit", nonGitDir), "not_git_repository"},
+		{addProj("Unborn", unbornRepo), "head_commit_missing"},
+		{addProj("SubDir", subDir), "not_git_toplevel"},
+		{addProj("Bare", bareRepo), "bare_repository"},
+		{addProj("BlockedNS", blockedNSRepo), "branch_namespace_blocked"},
+	}
+	pArchived := addProj("Archived", archivedRepo)
+	request(t, baseH, "PATCH", "/v1/projects/"+pArchived.ID, `{"archived":true,"expected_version":1}`, uuid.NewV4().String(), 200)
+	pOverlap := addProj("OverlapToken", overlapRepo)
+
+	cfg := acp.Config{Artelctl: artelctlBin, TurnTimeoutSeconds: 600, Projects: projects}
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, true, cfg)))
+
+	for _, tc := range cases {
+		rep, _ := fetchReadiness(t, h, tc.project.ID)
+		if rep.Ready || !hasIssueCode(rep.Checks.Workspace.Issues, tc.code) {
+			t.Fatalf("project %s: expected %s, got ready=%v workspace=%+v", tc.project.Name, tc.code, rep.Ready, rep.Checks.Workspace)
+		}
+	}
+	if rep, _ := fetchReadiness(t, h, pArchived.ID); rep.Ready || !hasIssueCode(rep.Checks.Project.Issues, "project_archived") {
+		t.Fatalf("expected project_archived, got %+v", rep.Checks.Project)
+	}
+
+	hOverlap := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, local.Paths{DataDir: dataDir, TokenFile: filepath.Join(overlapRepo, "nested-token")}, instance, true, cfg)))
+	if rep, _ := fetchReadiness(t, hOverlap, pOverlap.ID); rep.Ready || !hasIssueCode(rep.Checks.Workspace.Issues, "workspace_path_overlap") {
+		t.Fatalf("expected workspace_path_overlap, got %+v", rep.Checks.Workspace)
+	}
+
+	wtRoot := dataDir + ".worktrees"
+	if err := os.Mkdir(wtRoot, 0o755); err != nil { // #nosec G301 -- Intentional unsafe mode for test.
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wtRoot, 0o755); err != nil { // #nosec G302 -- Intentional unsafe mode for test.
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(wtRoot) })
+	if rep, _ := fetchReadiness(t, h, pOverlap.ID); rep.Ready || !hasIssueCode(rep.Checks.Workspace.Issues, "worktrees_root_unsafe") {
+		t.Fatalf("expected worktrees_root_unsafe, got %+v", rep.Checks.Workspace)
+	}
+}
+
+func TestProjectReadinessProfileReviewAndErrorCodes(t *testing.T) {
+	s, dataDir, tokenFile, instance := openReadinessFixture(t)
+	toolsRoot := canonicalTempDir(t)
+	marker := filepath.Join(toolsRoot, "marker")
+	artelctlBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "bin"), "artelctl", marker)
+	goodBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "adapters"), "adapter", marker)
+	nonExecFile := filepath.Join(toolsRoot, "adapters", "not-exec")
+	if err := os.WriteFile(nonExecFile, []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	goodHome := canonicalTempDir(t)
+	symlinkHome := filepath.Join(toolsRoot, "home-link")
+	if err := os.Symlink(goodHome, symlinkHome); err != nil {
+		t.Fatal(err)
+	}
+	revmuxCfg := canonicalTempDir(t)
+	revmuxHome := canonicalTempDir(t)
+	symlinkCfg := filepath.Join(toolsRoot, "revcfg-link")
+	if err := os.Symlink(revmuxCfg, symlinkCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	baseH := New(t.Context(), s)
+	repo1, _ := initTestGitRepo(t, true)
+	repo2, _ := initTestGitRepo(t, true)
+	repo3, _ := initTestGitRepo(t, true)
+	pBadProfile := createTestProject(t, baseH, "BadProfile", repo1, domain.ReviewModeCoordinator)
+	pBadRevmux := createTestProject(t, baseH, "BadRevmux", repo2, domain.ReviewModeRevmux)
+	pOptBadRevmux := createTestProject(t, baseH, "OptBadRevmux", repo3, domain.ReviewModeCoordinator)
+
+	validProfile := acp.Profile{Command: []string{goodBin}, Home: goodHome, Model: "m"}
+	cfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 600,
+		Projects: map[string]acp.Project{
+			pBadProfile.ID: {
+				Coordinator: acp.Profile{Command: []string{nonExecFile}, Home: symlinkHome, Model: "m"},
+				Developer:   acp.Profile{Command: []string{filepath.Join(toolsRoot, "missing-bin")}, Home: dataDir, Model: "m"},
+			},
+			pBadRevmux.ID: {
+				Coordinator: validProfile,
+				Developer:   validProfile,
+				Review:      &acp.ReviewConfig{Binary: nonExecFile, ConfigDir: symlinkCfg, Home: dataDir},
+			},
+			pOptBadRevmux.ID: {
+				Coordinator: validProfile,
+				Developer:   validProfile,
+				Review:      &acp.ReviewConfig{Binary: nonExecFile, ConfigDir: revmuxCfg, Home: revmuxHome},
+			},
+		},
+	}
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, true, cfg)))
+
+	repProf, _ := fetchReadiness(t, h, pBadProfile.ID)
+	if repProf.Ready || !hasIssueCode(repProf.Checks.ACP.Coordinator.Issues, "executable_not_executable") ||
+		!hasIssueCode(repProf.Checks.ACP.Coordinator.Issues, "home_not_canonical") ||
+		!hasIssueCode(repProf.Checks.ACP.Developer.Issues, "executable_not_found") ||
+		!hasIssueCode(repProf.Checks.ACP.Developer.Issues, "home_overlaps_daemon_state") {
+		t.Fatalf("unexpected bad profile report: %+v", repProf.Checks.ACP)
+	}
+
+	repRev, _ := fetchReadiness(t, h, pBadRevmux.ID)
+	for _, want := range []string{"revmux_binary_not_executable", "revmux_config_dir_not_canonical", "revmux_path_overlap"} {
+		if repRev.Ready || !hasIssueCode(repRev.Checks.Review.Issues, want) {
+			t.Fatalf("missing revmux issue %s in %+v", want, repRev.Checks.Review)
+		}
+	}
+
+	// Coordinator mode with broken optional revmux stays ready=true while surfacing required=false fail.
+	repOpt, _ := fetchReadiness(t, h, pOptBadRevmux.ID)
+	if !repOpt.Ready || repOpt.Checks.Review.Required || repOpt.Checks.Review.Status != app.CheckFail {
+		t.Fatalf("expected ready=true with optional revmux fail, got ready=%v review=%+v", repOpt.Ready, repOpt.Checks.Review)
+	}
+
+	// Revmux binary placed directly in parent of dataDir overlaps protected daemon state.
+	revmuxOverlapCfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 600,
+		Projects: map[string]acp.Project{
+			pBadRevmux.ID: {
+				Coordinator: validProfile,
+				Developer:   validProfile,
+				Review: &acp.ReviewConfig{
+					Binary:    writeSentinelExecutable(t, filepath.Dir(dataDir), "revmux-overlap", marker),
+					ConfigDir: revmuxCfg,
+					Home:      revmuxHome,
+				},
+			},
+		},
+	}
+	hRevOverlap := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, true, revmuxOverlapCfg)))
+	if rep, _ := fetchReadiness(t, hRevOverlap, pBadRevmux.ID); rep.Ready || !hasIssueCode(rep.Checks.Review.Issues, "revmux_path_overlap") {
+		t.Fatalf("expected revmux_path_overlap for binary dir containing dataDir, got %+v", rep.Checks.Review)
+	}
+
+	request(t, h, "GET", "/v1/projects/"+uuid.NewV4().String()+"/readiness", "", "", 404)
+	request(t, h, "GET", "/v1/projects/not-a-uuid/readiness", "", "", 400)
+	request(t, h, "GET", "/v1/projects/"+pBadProfile.ID+"/readiness?extra=1", "", "", 400)
+}
