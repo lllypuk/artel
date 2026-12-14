@@ -713,10 +713,129 @@ func TestProjectReadinessProfileReviewAndErrorCodes(t *testing.T) {
 	}
 
 	assertRevmuxBinaryDirSeparatorRejected(t, s, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, pBadRevmux.ID, artelctlBin, validProfile, revmuxCfg, revmuxHome, toolsRoot, marker)
+	assertProfileHomeProjectOverlap(t, s, baseH, local.Paths{DataDir: dataDir, TokenFile: tokenFile}, instance, artelctlBin, goodBin)
 
 	request(t, h, "GET", "/v1/projects/"+uuid.NewV4().String()+"/readiness", "", "", 404)
 	request(t, h, "GET", "/v1/projects/not-a-uuid/readiness", "", "", 400)
 	request(t, h, "GET", "/v1/projects/"+pBadProfile.ID+"/readiness?extra=1", "", "", 400)
+}
+
+func assertProfileHomeProjectOverlap(t *testing.T, s *store.Store, baseH http.Handler, paths local.Paths, instance, artelctlBin, goodBin string) {
+	t.Helper()
+	// Place repo and sibling HOME directories under a shared parent so we can test
+	// nested, equal, parent, and sibling HOME placements for both roles.
+	parent := canonicalTempDir(t)
+	repo := filepath.Join(parent, "repo")
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initGitAtDir(t, repo)
+
+	nestedCoordHome := filepath.Join(repo, ".coordinator-home")
+	siblingCoordHome := filepath.Join(parent, "sibling-coord-home")
+	siblingDevHome := filepath.Join(parent, "sibling-dev-home")
+	for _, d := range []string{nestedCoordHome, siblingCoordHome, siblingDevHome} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Linked worktree checkout whose separate Git common dir lives inside mainRepo/.git.
+	mainRepo, _ := initTestGitRepo(t, true)
+	linkedDir := filepath.Join(canonicalTempDir(t), "linked-checkout")
+	// #nosec G204 -- Fixed local git binary on test-owned temp directories.
+	if out, err := exec.CommandContext(t.Context(), "git", "-C", mainRepo, "worktree", "add", "-b", "feature/linked", linkedDir).CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add: %v %s", err, out)
+	}
+	commonDirHome := filepath.Join(mainRepo, ".git", "canary-common-home")
+	if err := os.MkdirAll(commonDirHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	pMain := createTestProject(t, baseH, "HomeOverlapMain", repo, domain.ReviewModeCoordinator)
+	pLinked := createTestProject(t, baseH, "HomeOverlapLinked", linkedDir, domain.ReviewModeCoordinator)
+
+	runCheck := func(projectID, coordHome, devHome string) (app.ProjectReadinessReport, []byte) {
+		cfg := acp.Config{
+			Artelctl:           artelctlBin,
+			TurnTimeoutSeconds: 600,
+			Projects: map[string]acp.Project{
+				projectID: {
+					Coordinator: acp.Profile{Command: []string{goodBin}, Home: coordHome, Model: "m"},
+					Developer:   acp.Profile{Command: []string{goodBin}, Home: devHome, Model: "m"},
+				},
+			},
+		}
+		h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, paths, instance, true, cfg)))
+		return fetchReadiness(t, h, projectID)
+	}
+
+	for _, tc := range []struct {
+		name, projectID, coordHome, devHome, role, hidden string
+	}{
+		{"coord_nested_in_repo", pMain.ID, nestedCoordHome, siblingDevHome, "coordinator", ".coordinator-home"},
+		{"dev_equal_repo", pMain.ID, siblingCoordHome, repo, "developer", ""},
+		{"coord_parent_of_repo", pMain.ID, parent, siblingDevHome, "coordinator", ""},
+		{"dev_inside_linked_common_dir", pLinked.ID, siblingCoordHome, commonDirHome, "developer", "canary-common-home"},
+		{"coord_parent_of_linked_common_dir", pLinked.ID, mainRepo, siblingDevHome, "coordinator", mainRepo},
+	} {
+		rep, body := runCheck(tc.projectID, tc.coordHome, tc.devHome)
+		roleCheck := rep.Checks.ACP.Coordinator
+		if tc.role == "developer" {
+			roleCheck = rep.Checks.ACP.Developer
+		}
+		if rep.Ready || rep.Checks.ACP.Status != app.CheckFail || roleCheck.Status != app.CheckFail || roleCheck.HomeOK == nil || *roleCheck.HomeOK {
+			t.Fatalf("%s: expected home_ok=false, role/ACP fail, ready=false; got ready=%v acp=%+v", tc.name, rep.Ready, rep.Checks.ACP)
+		}
+		if !hasIssueCode(roleCheck.Issues, "home_overlaps_project_root") {
+			t.Fatalf("%s: expected home_overlaps_project_root, got %+v", tc.name, roleCheck.Issues)
+		}
+		if tc.hidden != "" && strings.Contains(string(body), tc.hidden) {
+			t.Fatalf("%s: readiness leaked HOME token %q: %s", tc.name, tc.hidden, string(body))
+		}
+	}
+
+	// Sibling HOME directories outside the repo and common dir pass readiness cleanly.
+	assertSiblingHomesReady(t, runCheck, []string{pMain.ID, pLinked.ID}, siblingCoordHome, siblingDevHome)
+}
+
+func assertSiblingHomesReady(t *testing.T, runCheck func(projectID, coordHome, devHome string) (app.ProjectReadinessReport, []byte), projectIDs []string, coordHome, devHome string) {
+	t.Helper()
+	for _, projectID := range projectIDs {
+		rep, _ := runCheck(projectID, coordHome, devHome)
+		if !rep.Ready || rep.Checks.ACP.Status != app.CheckPass ||
+			rep.Checks.ACP.Coordinator.HomeOK == nil || !*rep.Checks.ACP.Coordinator.HomeOK ||
+			rep.Checks.ACP.Developer.HomeOK == nil || !*rep.Checks.ACP.Developer.HomeOK {
+			t.Fatalf("project %s with sibling HOME dirs: expected ready=true, got ready=%v acp=%+v", projectID, rep.Ready, rep.Checks.ACP)
+		}
+	}
+}
+
+func initGitAtDir(t *testing.T, dir string) {
+	t.Helper()
+	runGit := func(args ...string) {
+		t.Helper()
+		// #nosec G204 -- Fixed local git binary on test-owned temp directory.
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + dir,
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=Artel Test",
+			"GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Artel Test",
+			"GIT_COMMITTER_EMAIL=test@example.invalid",
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "initial")
 }
 
 func assertRevmuxBinaryDirSeparatorRejected(t *testing.T, s *store.Store, paths local.Paths, instance, projectID, artelctlBin string, profile acp.Profile, revmuxCfg, revmuxHome, toolsRoot, marker string) {

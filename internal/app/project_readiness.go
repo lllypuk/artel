@@ -214,7 +214,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	projectCheck := checkProjectActive(p)
 	wsInspect := r.manager.InspectProject(ctx, p.RootPath)
 	wsCheck := r.buildWorkspaceCheck(p.RootPath, wsInspect)
-	acpCheck := r.buildACPCheck(hasACPProj, acpProj, wsInspect.WorktreesRoot)
+	acpCheck := r.buildACPCheck(hasACPProj, acpProj, p.RootPath, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot)
 	reviewCheck := r.buildReviewCheck(summary.ReviewMode, hasACPProj, acpProj.Review, p.RootPath, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot)
 
 	ready := projectCheck.Status == CheckPass &&
@@ -333,7 +333,7 @@ func (r *ProjectReadiness) buildWorkspaceCheck(projectRoot string, inspect workt
 	return check
 }
 
-func (r *ProjectReadiness) buildACPCheck(hasACPProj bool, proj acp.Project, worktreesRoot string) ACPReadinessCheck {
+func (r *ProjectReadiness) buildACPCheck(hasACPProj bool, proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string) ACPReadinessCheck {
 	out := ACPReadinessCheck{
 		Required: true,
 		Artelctl: BasicCheck{Status: CheckNotChecked, Required: true, Issues: []ReadinessIssue{}},
@@ -368,8 +368,8 @@ func (r *ProjectReadiness) buildACPCheck(hasACPProj bool, proj acp.Project, work
 		return out
 	}
 
-	out.Coordinator = r.checkRoleProfile(proj.Coordinator, worktreesRoot)
-	out.Developer = r.checkRoleProfile(proj.Developer, worktreesRoot)
+	out.Coordinator = r.checkRoleProfile(proj.Coordinator, projectRoot, repoCommonDir, worktreesRoot)
+	out.Developer = r.checkRoleProfile(proj.Developer, projectRoot, repoCommonDir, worktreesRoot)
 	if out.Artelctl.Status == CheckPass && out.Coordinator.Status == CheckPass && out.Developer.Status == CheckPass && len(out.Issues) == 0 {
 		out.Status = CheckPass
 	} else {
@@ -389,7 +389,7 @@ func checkArtelctlExecutable(path string) BasicCheck {
 	return check
 }
 
-func (r *ProjectReadiness) checkRoleProfile(profile acp.Profile, worktreesRoot string) RoleReadinessCheck {
+func (r *ProjectReadiness) checkRoleProfile(profile acp.Profile, projectRoot, repoCommonDir, worktreesRoot string) RoleReadinessCheck {
 	out := RoleReadinessCheck{Required: true, Issues: []ReadinessIssue{}}
 	if len(profile.Command) == 0 || profile.Home == "" || profile.Model == "" {
 		execOK := false
@@ -419,6 +419,10 @@ func (r *ProjectReadiness) checkRoleProfile(profile acp.Profile, worktreesRoot s
 	if homeOverlapsDaemon(profile.Home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot) {
 		homeOK = false
 		appendUniqueIssue(&out.Issues, "home_overlaps_daemon_state", "profile HOME overlaps daemon data, credential, or worktrees state")
+	}
+	if homeOverlapsProject(profile.Home, projectRoot, repoCommonDir) {
+		homeOK = false
+		appendUniqueIssue(&out.Issues, "home_overlaps_project_root", "profile HOME overlaps registered project repository or Git common directory")
 	}
 	out.HomeOK = &homeOK
 
@@ -680,6 +684,24 @@ func homeOverlapsDaemon(home, dataDir, tokenFile, worktreesRoot string) bool {
 	for _, protected := range nonEmptyPaths(dataDir, tokenFile, worktreesRoot) {
 		if pathsOverlap(home, protected) {
 			return true
+		}
+	}
+	return false
+}
+
+func homeOverlapsProject(home, projectRoot, repoCommonDir string) bool {
+	if home == "" {
+		return false
+	}
+	candidates := []string{home}
+	if resolved, err := filepath.EvalSymlinks(home); err == nil && resolved != home {
+		candidates = append(candidates, resolved)
+	}
+	for _, candidate := range candidates {
+		for _, protected := range nonEmptyPaths(projectRoot, repoCommonDir) {
+			if pathsOverlap(candidate, protected) {
+				return true
+			}
 		}
 	}
 	return false
