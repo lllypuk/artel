@@ -1,6 +1,7 @@
 package local
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -288,5 +289,127 @@ func TestPrivateDirValidationAndCreation(t *testing.T) {
 		if err := EnsurePrivateDir(bad); err == nil {
 			t.Fatalf("EnsurePrivateDir accepted %q", bad)
 		}
+	}
+}
+
+func TestCreateTokenExclusive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "priv", "scoped.token")
+	const workers = 12
+	start := make(chan struct{})
+	tokens := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			tokens[idx], errs[idx] = CreateTokenExclusive(path)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var winnerToken string
+	wins, existsCount := 0, 0
+	for i := range workers {
+		switch {
+		case errs[i] == nil:
+			wins++
+			winnerToken = tokens[i]
+		case errors.Is(errs[i], ErrTokenExists):
+			existsCount++
+			if tokens[i] != "" {
+				t.Fatalf("loser %d unexpectedly received token", i)
+			}
+		default:
+			t.Fatalf("worker %d unexpected error: %v", i, errs[i])
+		}
+	}
+	if wins != 1 || existsCount != workers-1 {
+		t.Fatalf("expected 1 winner and %d ErrTokenExists, got wins=%d exists=%d", workers-1, wins, existsCount)
+	}
+	stored, err := ReadToken(path)
+	if err != nil || stored != winnerToken {
+		t.Fatalf("stored token mismatch: stored=%q winner=%q err=%v", stored, winnerToken, err)
+	}
+}
+
+func TestBlockReactionTokenValidationAndExclusiveLifecycle(t *testing.T) {
+	valid := BlockReactionTokenPrefix + strings.Repeat("a", 64)
+	if !ValidBlockReactionToken(valid) {
+		t.Fatalf("expected valid prefixed token to pass")
+	}
+	for _, bad := range []string{
+		"",
+		strings.Repeat("a", 64),
+		BlockReactionTokenPrefix + strings.Repeat("A", 64),
+		BlockReactionTokenPrefix + strings.Repeat("a", 63),
+		BlockReactionTokenPrefix + strings.Repeat("a", 65),
+		"artel_br2_" + strings.Repeat("a", 64),
+		BlockReactionTokenPrefix + strings.Repeat("g", 64),
+		valid + "\n",
+	} {
+		if ValidBlockReactionToken(bad) {
+			t.Fatalf("unexpectedly accepted invalid block-reaction token %q", bad)
+		}
+	}
+
+	dir := filepath.Join(t.TempDir(), "priv")
+	path := filepath.Join(dir, "binding.token")
+	const workers = 12
+	start := make(chan struct{})
+	tokens := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			tokens[idx], errs[idx] = CreateBlockReactionTokenExclusive(path)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var winner string
+	wins, existsCount := 0, 0
+	for i := range workers {
+		switch {
+		case errs[i] == nil:
+			wins++
+			winner = tokens[i]
+		case errors.Is(errs[i], ErrTokenExists):
+			existsCount++
+		default:
+			t.Fatalf("worker %d unexpected error: %v", i, errs[i])
+		}
+	}
+	if wins != 1 || existsCount != workers-1 || !ValidBlockReactionToken(winner) {
+		t.Fatalf("unexpected concurrent create result: wins=%d exists=%d winner=%q", wins, existsCount, winner)
+	}
+	got, err := ReadBlockReactionToken(path)
+	if err != nil || got != winner {
+		t.Fatalf("ReadBlockReactionToken mismatch: got=%q winner=%q err=%v", got, winner, err)
+	}
+	if _, err := ReadToken(path); err == nil {
+		t.Fatal("ReadToken unexpectedly accepted prefixed block-reaction token file")
+	}
+
+	// Bare 64-hex token file (e.g., owner/observer/delivery) MUST be rejected without auto-prefixing.
+	barePath := filepath.Join(dir, "bare.token")
+	if _, err := CreateTokenExclusive(barePath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadBlockReactionToken(barePath); err == nil {
+		t.Fatal("ReadBlockReactionToken unexpectedly accepted bare 64-hex token file")
+	}
+	upperPath := filepath.Join(dir, "upper.token")
+	if err := os.WriteFile(upperPath, []byte(BlockReactionTokenPrefix+strings.Repeat("A", 64)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadBlockReactionToken(upperPath); err == nil {
+		t.Fatal("ReadBlockReactionToken unexpectedly accepted uppercase hex token")
 	}
 }

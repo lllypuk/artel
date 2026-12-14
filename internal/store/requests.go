@@ -675,6 +675,9 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	if err := supersedeRequestOpenNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededRequestClosed); err != nil {
 		return nil, err
 	}
+	if err := supersedeRequestBlockReactionsTx(t.ctx, t.tx, t.RequestID, t.now, domain.BlockReactionSupersededRequestClosed); err != nil {
+		return nil, err
+	}
 	if err := materializeNotificationForActiveBindingTx(t.ctx, t.tx, t.RequestID, t.now, notificationCandidate{
 		Kind:     domain.NotificationKindRequestCompleted,
 		SourceID: "request:" + t.RequestID,

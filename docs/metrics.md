@@ -140,13 +140,14 @@ Attributed strictly once per turn by `claimed_at` in the window:
   - **agy** (`agy 1.5.28` local ACP probe): schema supports `PromptResponse.usage` token fields (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`) and context occupancy updates (`used`/`size`), without ACP `currency` or `modelCalls` fields; live authenticated prompts were not run without real credentials.
   - **Codex / Pi**: `codex-acp` and `openma-pi-acp` were not on PATH during Card 1 local probing, so adapter-reported usage fields remain optional and adapter-dependent (`null` with `missing_turns` coverage whenever absent).
 
-## Schema v11–v17 and Known Limitations
+## Schema v11–v18 and Known Limitations
 
 - Schema v11 (`internal/store/metrics_schema.sql`) adds three internal columns without altering `/acp/v1/requests` wire JSON:
   - `work_requests.started_at` (set on `start`)
   - `request_cards.created_at` (set on `add-card`)
   - `request_channel.released_block` (set on owner unblock recovery; backfilled from v10 `acp_turns.unblocked_at` during migration)
 - Schema v17 (`migrateACPRecovery` in `internal/store/acp.go`) adds bounded pre-prompt retry state (`acp_assignments.setup_retry_count`, `acp_assignments.setup_retry_after_ms`) and durable recovery attribution (`acp_turns.recovery_mode`, backfilling historical `automatic_restart_requeue` and `owner_unblock` rows).
+- Schema v18 adds block reaction bindings, reactions and analysis attempts. A transient setup retry does not create a block reaction.
 - Pre-v11 legacy rows retain `NULL` for missing `started_at`/`created_at`; projections never synthesize missing timestamps and instead surface explicit unknown coverage counts.
 - **Live-only assignment history**: `acp_assignments` stores current assignment state only, so historical queued-for-slot snapshots at arbitrary past timestamps are not available.
 

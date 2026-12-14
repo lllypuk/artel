@@ -283,6 +283,9 @@ func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 	if err := supersedeParticipantBlockNotificationsTx(t.ctx, t.tx, t.RequestID, recipient, t.now, domain.NotificationSupersededBlockCleared); err != nil {
 		return err
 	}
+	if err := supersedeParticipantBlockReactionsTx(t.ctx, t.tx, t.RequestID, recipient, t.now, domain.BlockReactionSupersededBlockCleared); err != nil {
+		return err
+	}
 	hasTurns, err := hasTable(t.ctx, t.tx, "acp_turns")
 	if err != nil || !hasTurns {
 		return err
@@ -481,12 +484,21 @@ func recordACPBlockTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, reason,
 	}); err != nil {
 		return err
 	}
-	return materializeNotificationForActiveBindingTx(ctx, tx, a.RequestID, nowStr, notificationCandidate{
+	if err := materializeNotificationForActiveBindingTx(ctx, tx, a.RequestID, nowStr, notificationCandidate{
 		Kind:        domain.NotificationKindWorkBlocked,
 		SourceID:    "acp:" + eventID,
 		BlockSource: domain.RequestBlockSourceACP,
 		Participant: a.Participant,
 		EventID:     eventID,
+	}); err != nil {
+		return err
+	}
+	return materializeBlockReactionsForActiveBindingsTx(ctx, tx, a.RequestID, nowStr, blockReactionCandidate{
+		SourceID:    "acp:" + eventID,
+		BlockSource: domain.RequestBlockSourceACP,
+		Participant: a.Participant,
+		EventID:     eventID,
+		ACPClaimID:  a.Claim,
 	})
 }
 
@@ -598,6 +610,9 @@ func resolveACPFinishTransition(
 // A setup claim could never have received a prompt; it is safe to requeue.
 func (s *Store) RecoverACP(ctx context.Context) error {
 	if err := s.RecoverNotifications(ctx); err != nil {
+		return err
+	}
+	if err := s.RecoverBlockReactions(ctx); err != nil {
 		return err
 	}
 	if err := s.recoverSetupACP(ctx); err != nil {

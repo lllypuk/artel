@@ -137,6 +137,8 @@ func TestACPSetupRetryBackoffQueueFairnessRestartAndExhaustion(t *testing.T) {
 
 	reqA := b.create()
 	reqB := b.create()
+	verifier := testTokenVerifier("setup-retry")
+	binding := mustCreateBlockBinding(t, b.Store, reqA, "setup-retry-agent", verifier)
 
 	// Attempt 1 on reqA fails transiently during setup before StartACPPrompt.
 	a1 := mustClaimSetupAttempt(t, b, reqA, "")
@@ -169,6 +171,9 @@ func TestACPSetupRetryBackoffQueueFairnessRestartAndExhaustion(t *testing.T) {
 	if n := countWorkBlockedEvents(t, b.Store, reqA); n != 0 {
 		t.Fatalf("retry 2 must not emit work_blocked, got %d", n)
 	}
+	if reactions := mustListScopedReactions(t, b.Store, binding.ID, verifier, BlockReactionQuery{}); len(reactions) != 0 {
+		t.Fatalf("premature block reactions during backoff: %d", len(reactions))
+	}
 	now = now.Add(3 * time.Second)
 	b.idle()
 
@@ -183,6 +188,12 @@ func TestACPSetupRetryBackoffQueueFairnessRestartAndExhaustion(t *testing.T) {
 		t.Fatalf("unexpected exhaustion block notice: %v", msgs)
 	}
 	b.idle()
+
+	reactions := mustListScopedReactions(t, b.Store, binding.ID, verifier, BlockReactionQuery{})
+	if len(reactions) != 1 {
+		t.Fatalf("expected one block reaction after exhaustion, got %d", len(reactions))
+	}
+	assertACPBlockContext(t, b.Store, binding, verifier, reactions[0].ID, domain.BlockCauseACPSetupFailed, true, "failed_start", "config")
 
 	// Owner unblock resets retry budget and records owner_unblock recovery mode.
 	now = now.Add(1 * time.Second)

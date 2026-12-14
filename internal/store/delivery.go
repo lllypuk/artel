@@ -281,19 +281,14 @@ func (s *Store) deliveryEnableApply(ctx context.Context, tx *sql.Tx, o observerR
 	if count >= 1 {
 		return result, observerError("slot_occupied")
 	}
-	var existing int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM delivery_bindings WHERE verifier=?", m.Verifier).Scan(&existing); err != nil {
+	// One credential, one channel: a verifier registered in delivery, observer,
+	// or block-reaction bindings (active or revoked) must never be reused across
+	// channels, or one token could pass multiple auth paths.
+	verifierUsed, err := tokenVerifierRegisteredTx(ctx, tx, m.Verifier)
+	if err != nil {
 		return result, err
 	}
-	if existing != 0 {
-		return result, observerError("idempotency_conflict")
-	}
-	// One credential, one channel: an observer verifier must never double as
-	// a delivery credential, or the same token would pass both auths.
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM observers WHERE verifier=?", m.Verifier).Scan(&existing); err != nil {
-		return result, err
-	}
-	if existing != 0 {
+	if verifierUsed {
 		return result, observerError("idempotency_conflict")
 	}
 	if err := deliveryObserverAssignment(ctx, tx, o.ID, m.RuntimeID, m.ProjectID, m.PiSessionID, o.Generation); err != nil {

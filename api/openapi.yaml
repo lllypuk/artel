@@ -707,6 +707,330 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/RequestNotification'}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/block-reaction-bindings:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    post:
+      operationId: createBlockReactionBinding
+      description: >-
+        Owner-only explicit opt-in binding between one open autonomous work request and one
+        external block-reaction recipient identified by recipient_id and a SHA-256 token_verifier
+        computed over the full domain-separated scoped credential (`artel_br1_<64 lowercase hex>`).
+        Independent of passive agterm notification bindings. Rejects closed requests, archived
+        projects, duplicate active (request_id, recipient_id) bindings, reused verifiers across
+        block-reaction, observer, and delivery bindings (active or revoked), and the
+        owner credential verifier. Scoped block-reaction endpoints strictly enforce the
+        `artel_br1_<64 lowercase hex>` token grammar, so bare 64-hex credentials (including owner,
+        ACP participant grants, observer, and delivery tokens) are unconditionally rejected with
+        401 even if their SHA-256 hash was supplied as token_verifier. Atomically materializes
+        currently active unresolved work_blocked blocks (without materializing cleared blocks or
+        duplicating any block source that already has a live, analyzing, unknown, recommended, or
+        dismissed reaction for the same (request_id, recipient_id, source_id) across prior
+        bindings) and never exposes token_verifier in responses.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateBlockReactionBinding'}
+      responses:
+        '200':
+          description: Active block-reaction binding or exact idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionBinding'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listBlockReactionBindings
+      description: Owner-only chronological listing of block-reaction bindings for a request.
+      security: [{owner: []}]
+      parameters:
+        - {name: status, in: query, schema: {type: string, enum: [active, revoked]}}
+        - {name: recipient_id, in: query, schema: {$ref: '#/components/schemas/BlockReactionRecipientID'}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Bounded chronological page of block-reaction bindings
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionBindingPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reaction-bindings/{binding}:
+    parameters: [{$ref: '#/components/parameters/BlockReactionBindingID'}]
+    get:
+      operationId: getBlockReactionBinding
+      description: Owner-only read of one block-reaction binding without disclosing its token verifier.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Block-reaction binding record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionBinding'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: revokeBlockReactionBinding
+      description: >-
+        Owner-only revocation of an active block-reaction binding. Immediately fences all scoped
+        recipient access (including SSE streams and receipt replay), supersedes unstarted pending
+        and received reactions, stamps superseded_at on analyzing/unknown reactions, and preserves
+        completed advisory recommendations for owner inspection.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: expected_version, in: query, schema: {$ref: '#/components/schemas/Version'}}
+      responses:
+        '200':
+          description: Revoked block-reaction binding or exact idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionBinding'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reactions:
+    get:
+      operationId: listBlockReactions
+      description: >-
+        Owner-only chronological listing of durable block reactions and saved advisory
+        recommendations across requests, with optional filters by request_id, project_id,
+        binding_id, recipient_id, state, and active_only (active binding, superseded_at is null,
+        and state not superseded or dismissed; excludes recommended reactions once the underlying
+        block is cleared, superseded by a newer review round, or closed while preserving their
+        recommendation and history on unfiltered reads).
+      security: [{owner: []}]
+      parameters:
+        - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: project_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: binding_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: recipient_id, in: query, schema: {$ref: '#/components/schemas/BlockReactionRecipientID'}}
+        - {name: state, in: query, schema: {$ref: '#/components/schemas/BlockReactionState'}}
+        - {name: active_only, in: query, schema: {type: boolean}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Bounded chronological page of block reactions
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reactions/{reaction}:
+    parameters: [{$ref: '#/components/parameters/BlockReactionID'}]
+    get:
+      operationId: getBlockReaction
+      description: >-
+        Owner-only read of one block reaction, its saved advisory recommendation (if any), and a
+        bounded chronological page of analysis attempts.
+      security: [{owner: []}]
+      parameters:
+        - {name: attempts_after, in: query, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: attempts_limit, in: query, schema: {type: integer, minimum: 0, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Block reaction status, recommendation, and attempt history page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reactions/{reaction}/resolve:
+    parameters: [{$ref: '#/components/parameters/BlockReactionID'}]
+    post:
+      operationId: resolveBlockReaction
+      description: >-
+        Owner-only explicit recovery for stuck analyzing (action="unknown" fences zombie attempt
+        completions) or unknown block reactions without blind automatic retries. Action="dismissed"
+        terminates an unknown reaction. Action="received" requires that the underlying block is
+        still active and not superseded by block clearance, review supersession, or request close:
+        if the reaction's binding is still active it returns directly to received; if its binding
+        was revoked and a current active binding exists for the same (request_id, recipient_id)
+        without another live reaction for that source, it transitions the old reaction to
+        superseded (linked via replacement_reaction_id) and atomically creates one fresh pending
+        reaction on the active binding.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveBlockReaction'}
+      responses:
+        '200':
+          description: Resolved block reaction record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReaction'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reaction-bindings/{binding}/events:
+    parameters: [{$ref: '#/components/parameters/BlockReactionBindingID'}]
+    get:
+      operationId: listScopedBlockReactionEvents
+      description: >-
+        Binding-scoped replay of work_blocked lifecycle events strictly for the active binding's
+        request. Rejects owner, ACP participant, observer, other-binding, and revoked credentials.
+        Returns 409 reset_required on instance_id mismatch or ahead-of-log cursor.
+      security: [{BlockReactionBearer: []}]
+      parameters:
+        - {name: instance_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Bounded chronological page of work_blocked events for the bound request
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkRequestEventPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reaction-bindings/{binding}/stream:
+    parameters: [{$ref: '#/components/parameters/BlockReactionBindingID'}]
+    get:
+      operationId: streamScopedBlockReactionEvents
+      description: >-
+        Binding-scoped SSE stream of work_blocked events strictly for the active binding's request.
+        Supports cursor recovery via after/Last-Event-ID and instance_id verification, and closes
+        when the binding is revoked.
+      security: [{BlockReactionBearer: []}]
+      parameters:
+        - {name: instance_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: Last-Event-ID, in: header, schema: {type: integer, format: int64, minimum: 0}}
+      responses:
+        '200':
+          description: Scoped SSE stream of work_blocked events for the bound request
+          headers:
+            X-Artel-Instance-ID:
+              required: true
+              schema: {$ref: '#/components/schemas/UUID'}
+          content:
+            text/event-stream:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reaction-bindings/{binding}/reactions:
+    parameters: [{$ref: '#/components/parameters/BlockReactionBindingID'}]
+    get:
+      operationId: listScopedBlockReactions
+      description: >-
+        Binding-scoped chronological listing of durable block reactions strictly belonging to the
+        authenticated active binding. Used for late-binding reconciliation and disconnect recovery.
+      security: [{BlockReactionBearer: []}]
+      parameters:
+        - {name: state, in: query, schema: {$ref: '#/components/schemas/BlockReactionState'}}
+        - {name: active_only, in: query, schema: {type: boolean}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Bounded chronological page of scoped block reactions
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reaction-bindings/{binding}/reactions/{reaction}:
+    parameters: [{$ref: '#/components/parameters/BlockReactionBindingID'}, {$ref: '#/components/parameters/BlockReactionID'}]
+    get:
+      operationId: getScopedBlockReaction
+      description: >-
+        Binding-scoped read of one reaction belonging to the authenticated active binding together
+        with a bounded page of its attempt history. Returns 404 for reactions of other bindings.
+      security: [{BlockReactionBearer: []}]
+      parameters:
+        - {name: attempts_after, in: query, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: attempts_limit, in: query, schema: {type: integer, minimum: 0, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Scoped block reaction detail and attempt history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reaction-bindings/{binding}/reactions/{reaction}/context:
+    parameters: [{$ref: '#/components/parameters/BlockReactionBindingID'}, {$ref: '#/components/parameters/BlockReactionID'}]
+    get:
+      operationId: getScopedBlockReactionContext
+      description: >-
+        Binding-scoped read of minimal typed cause metadata for one work_blocked occurrence
+        (distinguishing review round-limit/degraded/error/interrupted blocks from ACP
+        setup/timeout/stalled/interrupted blocks) without exposing request goals, card titles,
+        channel dialogue, owner decisions, review prose, tool output, workspace paths, or secrets.
+      security: [{BlockReactionBearer: []}]
+      responses:
+        '200':
+          description: Sanitized typed block cause context
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionContext'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reaction-bindings/{binding}/reactions/{reaction}/ack:
+    parameters: [{$ref: '#/components/parameters/BlockReactionBindingID'}, {$ref: '#/components/parameters/BlockReactionID'}]
+    post:
+      operationId: ackScopedBlockReaction
+      description: >-
+        Binding-scoped acknowledgment of signal reception (pending -> received) separate from
+        starting analysis. Requires expected_version, active binding, and live active block source.
+      security: [{BlockReactionBearer: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AckBlockReaction'}
+      responses:
+        '200':
+          description: Acknowledged block reaction record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReaction'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reaction-bindings/{binding}/reactions/{reaction}/start:
+    parameters: [{$ref: '#/components/parameters/BlockReactionBindingID'}, {$ref: '#/components/parameters/BlockReactionID'}]
+    post:
+      operationId: startScopedBlockReactionAnalysis
+      description: >-
+        Binding-scoped atomic start of analysis (received -> analyzing), creating a unique attempt
+        record. Requires prior signal reception, expected_version, active binding, and live active
+        block source so cleared blocks never trigger new analysis.
+      security: [{BlockReactionBearer: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/StartBlockReaction'}
+      responses:
+        '200':
+          description: Analyzing block reaction and newly created attempt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionStartResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/block-reaction-bindings/{binding}/reactions/{reaction}/attempts/{attempt}:
+    parameters: [{$ref: '#/components/parameters/BlockReactionBindingID'}, {$ref: '#/components/parameters/BlockReactionID'}, {$ref: '#/components/parameters/BlockReactionAttemptID'}]
+    post:
+      operationId: recordScopedBlockReactionAttempt
+      description: >-
+        Binding-scoped completion of an active analyzing attempt with a strictly advisory
+        recommendation (never mutating underlying request/cards/reviews/assignments), a proven
+        pre-analysis retryable_failure (returning to received only while the block remains active),
+        or an unknown outcome (never auto-retried). If the block cleared concurrently during
+        analysis, transitions cleanly to superseded without publishing a stale recommendation.
+      security: [{BlockReactionBearer: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordBlockReactionAttempt'}
+      responses:
+        '200':
+          description: Updated block reaction and completed attempt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlockReactionStartResult'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/observers:
     $ref: './observer-openapi.yaml#/paths/~1v1~1observers'
   /v1/observers/{observer_id}:
@@ -1346,6 +1670,10 @@ components:
       type: http
       scheme: bearer
       description: Delivery-only credential on the private Unix socket; never interchangeable with owner or observer credentials.
+    BlockReactionBearer:
+      type: http
+      scheme: bearer
+      description: Per-binding scoped credential in strict `artel_br1_<64 lowercase hex>` format for one explicit block-reaction recipient on one request; SHA-256 `token_verifier` is computed over the full prefixed token; never accepts bare 64-hex credentials (owner, ACP grants, observer, delivery) and never grants owner, ACP, observer, or cross-request permissions.
   parameters:
     WorkRequestID: {name: request, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkCardID: {name: card, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -1353,6 +1681,9 @@ components:
     WorkReviewID: {name: review, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkNotificationID: {name: notification, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkNotificationAttemptID: {name: attempt, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    BlockReactionBindingID: {name: binding, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    BlockReactionID: {name: reaction, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    BlockReactionAttemptID: {name: attempt, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkParticipantID: {name: participant, in: path, required: true, schema: {type: string, description: 'owner, coordinator or an assigned card UUID'}}
     ID: {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     TaskID: {name: task_id, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -3083,3 +3414,355 @@ components:
         window: {$ref: '#/components/schemas/MetricsWindow'}
         totals: {$ref: '#/components/schemas/AgentTotals'}
         groups: {type: array, items: {$ref: '#/components/schemas/AgentGroupStats'}}
+    BlockReactionRecipientID:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[a-z0-9][a-z0-9._:-]{0,127}$'
+    BlockReactionState:
+      type: string
+      enum: [pending, received, analyzing, unknown, recommended, superseded, dismissed]
+    BlockCauseCode:
+      type: string
+      enum:
+        - review_round_limit_failed
+        - review_round_limit_degraded
+        - review_degraded
+        - review_error
+        - review_interrupted
+        - acp_setup_failed
+        - acp_turn_stalled
+        - acp_turn_timeout
+        - acp_turn_interrupted
+        - acp_blocked_unknown
+    BlockRecommendedAction:
+      type: string
+      enum:
+        - inspect_review_findings
+        - increase_review_limit_or_fix_manually
+        - retry_degraded_review
+        - inspect_review_error
+        - inspect_acp_block
+        - inspect_workspace_and_git
+        - manual_owner_decision
+    CreateBlockReactionBinding:
+      type: object
+      additionalProperties: false
+      required: [recipient_id, token_verifier]
+      properties:
+        recipient_id: {$ref: '#/components/schemas/BlockReactionRecipientID'}
+        token_verifier:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Lowercase hex SHA-256 digest of the full prefixed `artel_br1_<64 lowercase hex>` scoped binding token.
+    BlockReactionBinding:
+      type: object
+      additionalProperties: false
+      required: [seq, id, request_id, project_id, recipient_id, status, version, created_at, updated_at, revoked_at]
+      properties:
+        seq: {type: integer, format: int64, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        recipient_id: {$ref: '#/components/schemas/BlockReactionRecipientID'}
+        status: {type: string, enum: [active, revoked]}
+        version: {$ref: '#/components/schemas/Version'}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        revoked_at: {$ref: '#/components/schemas/NullableDateTime'}
+    BlockReactionBindingPage:
+      type: object
+      additionalProperties: false
+      required: [instance_id, bindings, next_after, has_more]
+      properties:
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        bindings: {type: array, items: {$ref: '#/components/schemas/BlockReactionBinding'}}
+        next_after: {type: integer, format: int64, minimum: 0}
+        has_more: {type: boolean}
+    BlockRecommendationOption:
+      type: object
+      additionalProperties: false
+      required: [label, summary]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 120 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 512 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
+    BlockRecommendationInput:
+      type: object
+      additionalProperties: false
+      required: [classification, cause_summary, recommended_action, action_summary]
+      properties:
+        classification: {$ref: '#/components/schemas/BlockCauseCode'}
+        cause_summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
+        recommended_action: {$ref: '#/components/schemas/BlockRecommendedAction'}
+        action_summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
+        options:
+          type: array
+          maxItems: 5
+          items: {$ref: '#/components/schemas/BlockRecommendationOption'}
+        evidence_refs:
+          type: array
+          maxItems: 32
+          items: {type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:/-]+$'}
+    BlockRecommendation:
+      type: object
+      additionalProperties: false
+      required: [advisory_only, classification, cause_summary, recommended_action, action_summary, options, evidence_refs]
+      properties:
+        advisory_only: {type: boolean, enum: [true]}
+        classification: {$ref: '#/components/schemas/BlockCauseCode'}
+        cause_summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
+        recommended_action: {$ref: '#/components/schemas/BlockRecommendedAction'}
+        action_summary:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
+        options:
+          type: array
+          maxItems: 5
+          items: {$ref: '#/components/schemas/BlockRecommendationOption'}
+        evidence_refs:
+          type: array
+          maxItems: 32
+          items: {type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:/-]+$'}
+        created_at: {type: string, format: date-time}
+    BlockReaction:
+      type: object
+      additionalProperties: false
+      required: [seq, id, request_id, project_id, binding_id, recipient_id, source_id, block_source, state, version, attempt_count, recommendation, created_at, updated_at, received_at, analysis_started_at, last_attempt_at, recommended_at, superseded_at, dismissed_at, resolved_at]
+      properties:
+        seq: {type: integer, format: int64, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        binding_id: {$ref: '#/components/schemas/UUID'}
+        recipient_id: {$ref: '#/components/schemas/BlockReactionRecipientID'}
+        source_id: {type: string, minLength: 1}
+        block_source: {type: string, enum: [acp, review]}
+        participant: {type: string}
+        review_id: {$ref: '#/components/schemas/UUID'}
+        review_state: {type: string, enum: [failed, degraded, error, interrupted]}
+        event_id: {$ref: '#/components/schemas/UUID'}
+        state: {$ref: '#/components/schemas/BlockReactionState'}
+        version: {$ref: '#/components/schemas/Version'}
+        attempt_count: {type: integer, minimum: 0}
+        active_attempt_id: {$ref: '#/components/schemas/UUID'}
+        received_by: {type: string, maxLength: 128, description: 'Optional valid UTF-8 handler identifier, limited to 128 UTF-8 bytes; no ASCII control characters.'}
+        last_failure_reason: {type: string, enum: [handler_unavailable, analyzer_unavailable, temporary_error]}
+        unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_outcome, handler_disconnected, daemon_restart, abandoned_attempt]}
+        resolution: {type: string, enum: [received, dismissed]}
+        superseded_reason: {type: string, enum: [block_cleared, review_superseded, request_closed, binding_revoked, source_inactive]}
+        replacement_reaction_id: {$ref: '#/components/schemas/UUID'}
+        recommendation:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [advisory_only, classification, cause_summary, recommended_action, action_summary, options, evidence_refs]
+          properties:
+            advisory_only: {type: boolean, enum: [true]}
+            classification: {$ref: '#/components/schemas/BlockCauseCode'}
+            cause_summary:
+              type: string
+              minLength: 1
+              maxLength: 2048
+              description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
+            recommended_action: {$ref: '#/components/schemas/BlockRecommendedAction'}
+            action_summary:
+              type: string
+              minLength: 1
+              maxLength: 2048
+              description: Non-empty after trimming, valid UTF-8, strictly limited to 2048 UTF-8 bytes (maxLength is only the code-point upper bound); no NUL.
+            options:
+              type: array
+              maxItems: 5
+              items: {$ref: '#/components/schemas/BlockRecommendationOption'}
+            evidence_refs:
+              type: array
+              maxItems: 32
+              items: {type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:/-]+$'}
+            created_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        received_at: {$ref: '#/components/schemas/NullableDateTime'}
+        analysis_started_at: {$ref: '#/components/schemas/NullableDateTime'}
+        last_attempt_at: {$ref: '#/components/schemas/NullableDateTime'}
+        recommended_at: {$ref: '#/components/schemas/NullableDateTime'}
+        superseded_at: {$ref: '#/components/schemas/NullableDateTime'}
+        dismissed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
+    BlockReactionPage:
+      type: object
+      additionalProperties: false
+      required: [instance_id, reactions, next_after, has_more]
+      properties:
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        reactions: {type: array, items: {$ref: '#/components/schemas/BlockReaction'}}
+        next_after: {type: integer, format: int64, minimum: 0}
+        has_more: {type: boolean}
+    BlockReactionAttempt:
+      type: object
+      additionalProperties: false
+      required: [id, reaction_id, binding_id, attempt_number, state, started_at, finished_at, resolved_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        reaction_id: {$ref: '#/components/schemas/UUID'}
+        binding_id: {$ref: '#/components/schemas/UUID'}
+        attempt_number: {type: integer, minimum: 1}
+        handler_id: {type: string, maxLength: 128, description: 'Optional valid UTF-8 handler identifier, limited to 128 UTF-8 bytes; no ASCII control characters.'}
+        state: {type: string, enum: [analyzing, retryable_failure, unknown, recommended, superseded]}
+        failure_reason: {type: string, enum: [handler_unavailable, analyzer_unavailable, temporary_error]}
+        unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_outcome, handler_disconnected, daemon_restart, abandoned_attempt]}
+        started_at: {type: string, format: date-time}
+        finished_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolution: {type: string, enum: [received, dismissed]}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
+    BlockReactionDetail:
+      type: object
+      additionalProperties: false
+      required: [reaction, attempts, next_attempts_after, has_more_attempts]
+      properties:
+        reaction: {$ref: '#/components/schemas/BlockReaction'}
+        attempts: {type: array, items: {$ref: '#/components/schemas/BlockReactionAttempt'}}
+        next_attempts_after: {type: integer, minimum: 0}
+        has_more_attempts: {type: boolean}
+    BlockReactionStartResult:
+      type: object
+      additionalProperties: false
+      required: [reaction, attempt]
+      properties:
+        reaction: {$ref: '#/components/schemas/BlockReaction'}
+        attempt: {$ref: '#/components/schemas/BlockReactionAttempt'}
+    AckBlockReaction:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+        handler_id: {type: string, maxLength: 128, description: 'Optional valid UTF-8 handler identifier, limited to 128 UTF-8 bytes; no ASCII control characters.'}
+    StartBlockReaction:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+        handler_id: {type: string, maxLength: 128, description: 'Optional valid UTF-8 handler identifier, limited to 128 UTF-8 bytes; no ASCII control characters.'}
+    RecordBlockReactionAttemptRecommended:
+      type: object
+      additionalProperties: false
+      required: [outcome, recommendation]
+      properties:
+        outcome: {type: string, enum: [recommended]}
+        recommendation: {$ref: '#/components/schemas/BlockRecommendationInput'}
+    RecordBlockReactionAttemptRetryableFailure:
+      type: object
+      additionalProperties: false
+      required: [outcome, failure_reason]
+      properties:
+        outcome: {type: string, enum: [retryable_failure]}
+        failure_reason: {type: string, enum: [handler_unavailable, analyzer_unavailable, temporary_error]}
+    RecordBlockReactionAttemptUnknown:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {type: string, enum: [unknown]}
+        unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_outcome, handler_disconnected]}
+    RecordBlockReactionAttempt:
+      oneOf:
+        - {$ref: '#/components/schemas/RecordBlockReactionAttemptRecommended'}
+        - {$ref: '#/components/schemas/RecordBlockReactionAttemptRetryableFailure'}
+        - {$ref: '#/components/schemas/RecordBlockReactionAttemptUnknown'}
+    ResolveBlockReaction:
+      type: object
+      additionalProperties: false
+      required: [action, expected_version]
+      properties:
+        action: {type: string, enum: [unknown, received, dismissed]}
+        expected_version: {$ref: '#/components/schemas/Version'}
+    BlockReactionReviewContext:
+      type: object
+      additionalProperties: false
+      required: [review_id, round, cycle, total_rounds, state, round_limit_reached, base_revision, head_revision, gate_passed, gating_count, sources_expected, sources_reported, sources_degraded_count, findings_count, findings_truncated, finding_severity_counts, open_questions_count, created_at]
+      properties:
+        review_id: {$ref: '#/components/schemas/UUID'}
+        round: {type: integer, minimum: 1}
+        cycle: {type: integer, minimum: 1}
+        total_rounds: {type: integer, minimum: 1}
+        state: {type: string, enum: [failed, degraded, error, interrupted]}
+        round_limit_reached: {type: boolean}
+        base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        head_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        gate_passed: {type: boolean}
+        gating_count: {type: integer, minimum: 0}
+        sources_expected: {type: integer, minimum: 0}
+        sources_reported: {type: integer, minimum: 0}
+        sources_degraded_count: {type: integer, minimum: 0}
+        findings_count: {type: integer, minimum: 0}
+        findings_truncated: {type: boolean}
+        finding_severity_counts:
+          type: object
+          additionalProperties: {type: integer, minimum: 0}
+        open_questions_count: {type: integer, minimum: 0}
+        retry_of: {$ref: '#/components/schemas/UUID'}
+        created_at: {type: string, format: date-time}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
+    BlockReactionACPContext:
+      type: object
+      additionalProperties: false
+      required: [participant, role, assignment_phase, handed_off, claimed_at, prompt_started_at, ended_at, reconciled_at]
+      properties:
+        participant: {type: string}
+        role: {type: string, enum: [coordinator, developer]}
+        card_id: {$ref: '#/components/schemas/UUID'}
+        card_state: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
+        assignment_phase: {type: string, enum: [idle, setup, running, blocked]}
+        turn_phase: {type: string, enum: [setup, running]}
+        turn_outcome: {type: string, enum: [completed, stalled, failed_start, timeout, interrupted, released]}
+        failure_kind: {type: string, enum: [preflight, spawn, init, session, config, timeout, non_end_turn, rpc_error, wire_error, no_handoff, no_longer_ready, daemon_restart]}
+        stop_reason: {type: string, enum: [end_turn, max_tokens, max_turn_requests, refusal, cancelled]}
+        handed_off: {type: integer, minimum: 0, maximum: 2}
+        claimed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        prompt_started_at: {$ref: '#/components/schemas/NullableDateTime'}
+        ended_at: {$ref: '#/components/schemas/NullableDateTime'}
+        reconciled_at: {$ref: '#/components/schemas/NullableDateTime'}
+    BlockReactionContext:
+      type: object
+      additionalProperties: false
+      required: [reaction_id, binding_id, request_id, project_id, recipient_id, request_state, review_required, block_active, block_source, cause_code, occurred_at]
+      properties:
+        reaction_id: {$ref: '#/components/schemas/UUID'}
+        binding_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        recipient_id: {$ref: '#/components/schemas/BlockReactionRecipientID'}
+        request_state: {type: string, enum: [todo, in_progress, done]}
+        review_required: {type: boolean}
+        block_active: {type: boolean}
+        block_source: {type: string, enum: [acp, review]}
+        cause_code: {$ref: '#/components/schemas/BlockCauseCode'}
+        participant: {type: string}
+        event_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
+        review: {$ref: '#/components/schemas/BlockReactionReviewContext'}
+        acp: {$ref: '#/components/schemas/BlockReactionACPContext'}

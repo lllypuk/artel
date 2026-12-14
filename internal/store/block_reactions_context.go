@@ -1,0 +1,454 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+func workBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (bool, error) {
+	req, err := loadWorkRequestTx(ctx, tx, r.RequestID)
+	if err != nil {
+		return false, err
+	}
+	if req.State == "done" {
+		return false, nil
+	}
+	switch r.BlockSource {
+	case domain.RequestBlockSourceACP:
+		return acpBlockReactionSourceActiveTx(ctx, tx, r)
+	case domain.RequestBlockSourceReview:
+		return reviewBlockReactionSourceActiveTx(ctx, tx, r)
+	default:
+		return false, nil
+	}
+}
+
+func acpBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (bool, error) {
+	var blocked bool
+	if err := tx.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
+		r.RequestID, r.Participant).Scan(&blocked); err != nil || !blocked {
+		return false, err
+	}
+	if r.EventID == "" {
+		return true, nil
+	}
+	hasEv, err := hasTable(ctx, tx, "request_events")
+	if err != nil || !hasEv {
+		return true, err
+	}
+	var latestEventID, latestSource string
+	err = tx.QueryRowContext(ctx,
+		`SELECT event_id, coalesce(json_extract(record,'$.block_source'),'')
+ FROM request_events
+ WHERE request_id=? AND kind='work_blocked' AND json_extract(record,'$.participant')=?
+ ORDER BY seq DESC LIMIT 1`,
+		r.RequestID, r.Participant).Scan(&latestEventID, &latestSource)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return latestSource == domain.RequestBlockSourceACP && latestEventID == r.EventID, nil
+}
+
+func reviewBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (bool, error) {
+	hasReviews, err := hasTable(ctx, tx, "request_reviews")
+	if err != nil || !hasReviews {
+		return false, err
+	}
+	var latestID, latestState string
+	err = tx.QueryRowContext(ctx, "SELECT id, state FROM request_reviews WHERE request_id=? ORDER BY round DESC LIMIT 1", r.RequestID).Scan(&latestID, &latestState)
+	if errors.Is(err, sql.ErrNoRows) || latestID != r.ReviewID {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !domain.ValidRequestBlockReviewState(latestState) {
+		return false, nil
+	}
+	if r.Participant != domain.Coordinator {
+		return latestState == string(domain.RequestReviewDegraded), nil
+	}
+	var blocked bool
+	if err := tx.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND phase='blocked')",
+		r.RequestID, domain.Coordinator).Scan(&blocked); err != nil || !blocked {
+		return false, err
+	}
+	origin, err := lookupLatestCoordinatorBlockOriginTx(ctx, tx, r.RequestID)
+	if err != nil {
+		return false, err
+	}
+	if origin.Known {
+		return origin.BlockSource == domain.RequestBlockSourceReview && origin.ReviewID == r.ReviewID, nil
+	}
+	return true, nil
+}
+
+func reviewRoundLimitReached(rv domain.RequestReview, participant string) bool {
+	if strings.Contains(rv.StopReason, "review round limit") {
+		return true
+	}
+	if participant == domain.Coordinator && (rv.State == domain.RequestReviewFailed || rv.State == domain.RequestReviewDegraded) {
+		return true
+	}
+	return false
+}
+
+func classifyReviewBlockCause(rv domain.RequestReview, limitReached bool) string {
+	switch rv.State {
+	case domain.RequestReviewFailed:
+		if limitReached {
+			return domain.BlockCauseReviewRoundLimitFailed
+		}
+		return domain.BlockCauseReviewError
+	case domain.RequestReviewDegraded:
+		if limitReached {
+			return domain.BlockCauseReviewRoundLimitDegraded
+		}
+		return domain.BlockCauseReviewDegraded
+	case domain.RequestReviewInterrupted:
+		return domain.BlockCauseReviewInterrupted
+	default:
+		return domain.BlockCauseReviewError
+	}
+}
+
+func sanitizeFindingSeverityCounts(findings []domain.RequestReviewFinding) map[string]int {
+	counts := map[string]int{}
+	for _, f := range findings {
+		sev := strings.ToLower(strings.TrimSpace(f.Severity))
+		switch sev {
+		case "critical", "major", "minor", "nit", "info":
+			counts[sev]++
+		default:
+			counts["other"]++
+		}
+	}
+	return counts
+}
+
+func buildReviewBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (*domain.BlockReactionReviewContext, string, error) {
+	var raw []byte
+	err := tx.QueryRowContext(ctx, "SELECT record FROM request_reviews WHERE request_id=? AND id=?", r.RequestID, r.ReviewID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.BlockCauseReviewError, nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var rv domain.RequestReview
+	if err := json.Unmarshal(raw, &rv); err != nil {
+		return nil, "", err
+	}
+	var totalRounds int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM request_reviews WHERE request_id=?", r.RequestID).Scan(&totalRounds); err != nil {
+		return nil, "", err
+	}
+	limitReached := reviewRoundLimitReached(rv, r.Participant)
+	causeCode := classifyReviewBlockCause(rv, limitReached)
+	ctxOut := &domain.BlockReactionReviewContext{
+		ReviewID:              rv.ID,
+		Round:                 rv.Round,
+		Cycle:                 rv.Cycle,
+		TotalRounds:           totalRounds,
+		State:                 string(rv.State),
+		RoundLimitReached:     limitReached,
+		BaseRevision:          rv.BaseRevision,
+		HeadRevision:          rv.HeadRevision,
+		GatePassed:            rv.GatePassed,
+		GatingCount:           rv.GatingCount,
+		FindingsCount:         len(rv.Findings),
+		FindingsTruncated:     rv.FindingsTruncated,
+		FindingSeverityCounts: sanitizeFindingSeverityCounts(rv.Findings),
+		OpenQuestionsCount:    len(rv.OpenQuestions),
+		RetryOf:               rv.RetryOf,
+		CreatedAt:             rv.CreatedAt,
+		StartedAt:             rv.StartedAt,
+		FinishedAt:            rv.FinishedAt,
+	}
+	if rv.Sources != nil {
+		ctxOut.SourcesExpected = rv.Sources.Expected
+		ctxOut.SourcesReported = rv.Sources.Reported
+		ctxOut.SourcesDegradedCount = len(rv.Sources.Degraded)
+	}
+	return ctxOut, causeCode, nil
+}
+
+func classifyACPBlockCause(turnPhase, outcome, failureKind string) string {
+	switch {
+	case outcome == "timeout" || failureKind == "timeout":
+		return domain.BlockCauseACPTurnTimeout
+	case outcome == "stalled" || failureKind == "no_handoff":
+		return domain.BlockCauseACPTurnStalled
+	case outcome == "failed_start" || turnPhase == "setup" ||
+		failureKind == "preflight" || failureKind == "spawn" || failureKind == "init" || failureKind == "session" || failureKind == "config":
+		return domain.BlockCauseACPSetupFailed
+	case outcome == "interrupted" || failureKind == "daemon_restart":
+		return domain.BlockCauseACPTurnInterrupted
+	default:
+		return domain.BlockCauseACPBlockedUnknown
+	}
+}
+
+func loadACPTurnContextTx(ctx context.Context, tx *sql.Tx, requestID, participant, acpClaimID string, out *domain.BlockReactionACPContext) error {
+	if acpClaimID == "" {
+		return nil
+	}
+	hasTurns, err := hasTable(ctx, tx, "acp_turns")
+	if err != nil || !hasTurns {
+		return err
+	}
+	var phase, outcome, failureKind, stopReason, claimedAt, promptStartedAt, endedAt, reconciledAt sql.NullString
+	var handedOff int
+	err = tx.QueryRowContext(ctx,
+		`SELECT phase, outcome, failure_kind, stop_reason, handed_off, claimed_at, prompt_started_at, ended_at, reconciled_at
+ FROM acp_turns
+ WHERE claim_id=? AND request_id=? AND participant=?`,
+		acpClaimID, requestID, participant).Scan(&phase, &outcome, &failureKind, &stopReason, &handedOff, &claimedAt, &promptStartedAt, &endedAt, &reconciledAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	out.TurnPhase = phase.String
+	out.TurnOutcome = outcome.String
+	out.FailureKind = failureKind.String
+	out.StopReason = stopReason.String
+	out.HandedOff = handedOff
+	out.ClaimedAt = nullStringPtr(claimedAt)
+	out.PromptStartedAt = nullStringPtr(promptStartedAt)
+	out.EndedAt = nullStringPtr(endedAt)
+	out.ReconciledAt = nullStringPtr(reconciledAt)
+	return nil
+}
+
+func buildACPBlockContextTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction, acpClaimID string) (*domain.BlockReactionACPContext, string, error) {
+	role := "developer"
+	cardID := r.Participant
+	if r.Participant == domain.Coordinator {
+		role = domain.Coordinator
+		cardID = ""
+	}
+	out := &domain.BlockReactionACPContext{
+		Participant: r.Participant,
+		Role:        role,
+		CardID:      cardID,
+	}
+	var assignPhase string
+	err := tx.QueryRowContext(ctx, "SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?", r.RequestID, r.Participant).Scan(&assignPhase)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, "", err
+	}
+	if assignPhase == "" {
+		assignPhase = "idle"
+	}
+	out.AssignmentPhase = assignPhase
+	if cardID != "" {
+		var cardState string
+		err = tx.QueryRowContext(ctx, "SELECT coalesce(json_extract(record,'$.state'),'') FROM request_cards WHERE request_id=? AND id=?", r.RequestID, cardID).Scan(&cardState)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, "", err
+		}
+		out.CardState = cardState
+	}
+	if err := loadACPTurnContextTx(ctx, tx, r.RequestID, r.Participant, acpClaimID, out); err != nil {
+		return nil, "", err
+	}
+	return out, classifyACPBlockCause(out.TurnPhase, out.TurnOutcome, out.FailureKind), nil
+}
+
+func lookupReactionOccurredAtTx(ctx context.Context, tx *sql.Tx, r domain.BlockReaction) (string, error) {
+	if r.EventID != "" {
+		hasEv, err := hasTable(ctx, tx, "request_events")
+		if err != nil {
+			return "", err
+		}
+		if hasEv {
+			var occurredAt string
+			err = tx.QueryRowContext(ctx, "SELECT occurred_at FROM request_events WHERE event_id=? AND request_id=?", r.EventID, r.RequestID).Scan(&occurredAt)
+			if err == nil && occurredAt != "" {
+				return occurredAt, nil
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return "", err
+			}
+		}
+	}
+	return r.CreatedAt, nil
+}
+
+// GetScopedBlockReactionContext returns strictly sanitized, minimal typed cause
+// metadata for one block reaction, authenticated to the active binding.
+func (s *Store) GetScopedBlockReactionContext(ctx context.Context, bindingID, verifier, reactionID string) (domain.BlockReactionContext, error) {
+	if !observerUUID(bindingID) || !observerUUID(reactionID) {
+		return domain.BlockReactionContext{}, domain.Invalid("canonical binding and reaction UUIDs required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return domain.BlockReactionContext{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	b, err := authBlockReactionBindingTx(ctx, tx, bindingID, verifier)
+	if err != nil {
+		return domain.BlockReactionContext{}, err
+	}
+	rec, err := loadBlockReactionRecordByIDTx(ctx, tx, reactionID)
+	if err != nil {
+		return domain.BlockReactionContext{}, err
+	}
+	r := rec.reaction
+	if r.BindingID != b.ID || r.RequestID != b.RequestID {
+		return domain.BlockReactionContext{}, &domain.Error{Code: "not_found", Message: "block reaction not found"}
+	}
+	req, err := loadWorkRequestTx(ctx, tx, r.RequestID)
+	if err != nil {
+		return domain.BlockReactionContext{}, err
+	}
+	t := requestTx{ctx: ctx, tx: tx, RequestID: req.ID, request: req}
+	reviewRequired, err := t.effectiveReviewRequired()
+	if err != nil {
+		return domain.BlockReactionContext{}, err
+	}
+	active, err := workBlockReactionSourceActiveTx(ctx, tx, r)
+	if err != nil {
+		return domain.BlockReactionContext{}, err
+	}
+	occurredAt, err := lookupReactionOccurredAtTx(ctx, tx, r)
+	if err != nil {
+		return domain.BlockReactionContext{}, err
+	}
+	out := domain.BlockReactionContext{
+		ReactionID:     r.ID,
+		BindingID:      b.ID,
+		RequestID:      r.RequestID,
+		ProjectID:      r.ProjectID,
+		RecipientID:    b.RecipientID,
+		RequestState:   req.State,
+		ReviewRequired: reviewRequired,
+		BlockActive:    active,
+		BlockSource:    r.BlockSource,
+		Participant:    r.Participant,
+		EventID:        r.EventID,
+		OccurredAt:     occurredAt,
+	}
+	switch r.BlockSource {
+	case domain.RequestBlockSourceReview:
+		rvCtx, cause, err := buildReviewBlockContextTx(ctx, tx, r)
+		if err != nil {
+			return domain.BlockReactionContext{}, err
+		}
+		out.Review = rvCtx
+		out.CauseCode = cause
+	case domain.RequestBlockSourceACP:
+		acpCtx, cause, err := buildACPBlockContextTx(ctx, tx, r, rec.acpClaimID)
+		if err != nil {
+			return domain.BlockReactionContext{}, err
+		}
+		out.ACP = acpCtx
+		out.CauseCode = cause
+	default:
+		out.CauseCode = domain.BlockCauseACPBlockedUnknown
+	}
+	return out, nil
+}
+
+// ScopedBlockReactionEventQuery filters work_blocked events for one active binding.
+type ScopedBlockReactionEventQuery struct {
+	InstanceID string
+	After      int64
+	Limit      int
+}
+
+func validateScopedBlockEventQuery(q *ScopedBlockReactionEventQuery) error {
+	if q.Limit == 0 {
+		q.Limit = 100
+	}
+	if q.After < 0 || q.Limit < 1 || q.Limit > 500 {
+		return domain.Invalid("invalid event cursor or limit")
+	}
+	if q.InstanceID != "" && !observerUUID(q.InstanceID) {
+		return domain.Invalid("canonical instance UUID required")
+	}
+	return nil
+}
+
+// ScopedBlockReactionEvents returns a bounded chronological page of work_blocked
+// events strictly scoped to the authenticated active binding's request.
+func (s *Store) ScopedBlockReactionEvents(ctx context.Context, bindingID, verifier string, q ScopedBlockReactionEventQuery) (RequestEventPage, error) {
+	page := RequestEventPage{Events: []domain.RequestEvent{}, NextAfter: q.After}
+	if !observerUUID(bindingID) {
+		return page, domain.Invalid("canonical binding UUID required")
+	}
+	if err := validateScopedBlockEventQuery(&q); err != nil {
+		return page, err
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return page, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	b, err := authBlockReactionBindingTx(ctx, tx, bindingID, verifier)
+	if err != nil {
+		return page, err
+	}
+	var high int64
+	if err = tx.QueryRowContext(ctx,
+		"SELECT instance_id,(SELECT coalesce(max(seq),0) FROM request_events WHERE request_id=? AND kind='work_blocked') FROM metadata WHERE id=1",
+		b.RequestID).Scan(&page.InstanceID, &high); err != nil {
+		return page, err
+	}
+	if (q.InstanceID != "" && q.InstanceID != page.InstanceID) || q.After > high {
+		return page, &domain.Error{Code: "reset_required", Message: "event stream reset required"}
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT seq,event_id,request_id,project_id,kind,occurred_at,record
+ FROM request_events WHERE request_id=? AND kind='work_blocked' AND seq>? ORDER BY seq LIMIT ?`,
+		b.RequestID, q.After, q.Limit+1)
+	if err != nil {
+		return page, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		if len(page.Events) == q.Limit {
+			page.HasMore = true
+			break
+		}
+		var ev domain.RequestEvent
+		var raw string
+		if err = rows.Scan(&ev.Seq, &ev.EventID, &ev.RequestID, &ev.ProjectID, &ev.Kind, &ev.OccurredAt, &raw); err != nil {
+			return page, err
+		}
+		var payload requestEventPayload
+		if err = json.Unmarshal([]byte(raw), &payload); err != nil {
+			return page, err
+		}
+		ev.InstanceID = page.InstanceID
+		ev.BlockSource = payload.BlockSource
+		ev.Participant = payload.Participant
+		ev.ReviewID = payload.ReviewID
+		ev.ReviewState = payload.ReviewState
+		page.Events = append(page.Events, ev)
+	}
+	if err = rows.Err(); err != nil {
+		return page, err
+	}
+	if err = rows.Close(); err != nil {
+		return page, err
+	}
+	if page.HasMore {
+		page.NextAfter = page.Events[len(page.Events)-1].Seq
+	} else {
+		page.NextAfter = max(q.After, high)
+	}
+	return page, nil
+}
