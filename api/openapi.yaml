@@ -1323,12 +1323,17 @@ components:
     RequestBearer:
       type: http
       scheme: bearer
-      description: Private token bound to the current database, request and logical assignment.
+      description: Private token bound to the current database, request, logical assignment, and (for ACP turns) active claim ID.
     RequestParticipant:
       type: apiKey
       in: header
       name: X-Artel-Participant
       description: The participant address paired with the assignment bearer token.
+    RequestClaim:
+      type: apiKey
+      in: header
+      name: X-Artel-Claim
+      description: Optional active ACP turn claim UUID paired with a claim-scoped assignment bearer token; rejected once the claim ends or retries.
     OwnerBearer:
       type: http
       scheme: bearer
@@ -2564,7 +2569,7 @@ components:
     LiveQueuedItem:
       type: object
       additionalProperties: false
-      required: [project_id, request_id, card_id, participant, role, request_state, card_stage, queue_reason, queued_since, elapsed_ms]
+      required: [project_id, request_id, card_id, participant, role, request_state, card_stage, queue_reason, queued_since, elapsed_ms, retry_after, setup_retry_count]
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
@@ -2573,9 +2578,11 @@ components:
         role: {type: string, enum: [coordinator, developer]}
         request_state: {type: string, enum: [todo, in_progress, done]}
         card_stage: {$ref: '#/components/schemas/NullableString'}
-        queue_reason: {type: string, enum: [directed_message, ready_for_slot]}
+        queue_reason: {type: string, enum: [directed_message, ready_for_slot, setup_retry_backoff]}
         queued_since: {$ref: '#/components/schemas/NullableDateTime'}
         elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
+        retry_after: {$ref: '#/components/schemas/NullableDateTime'}
+        setup_retry_count: {type: integer, minimum: 0}
     LiveOwnerWaitItem:
       type: object
       additionalProperties: false
@@ -2874,9 +2881,11 @@ components:
     ReliabilityMetrics:
       type: object
       additionalProperties: false
-      required: [total_turns, open_turns, completed_turns, stalled_turns, failed_starts, timeouts, interruptions, daemon_restart_interruptions, released_turns, blocked_turns, by_failure_kind, automatic_setup_requeues, confirmed_owner_unblocks, follow_up_turns_after_failure, follow_up_after_auto_requeue, follow_up_after_owner_unblock]
+      required: [total_turns, setup_only_attempts, prompted_turns, open_turns, completed_turns, stalled_turns, failed_starts, timeouts, interruptions, daemon_restart_interruptions, released_turns, blocked_turns, by_failure_kind, by_recovery_mode, automatic_setup_retries, automatic_setup_requeues, confirmed_owner_unblocks, follow_up_turns_after_failure, follow_up_after_setup_retry, follow_up_after_auto_requeue, follow_up_after_owner_unblock]
       properties:
         total_turns: {type: integer, minimum: 0}
+        setup_only_attempts: {type: integer, minimum: 0}
+        prompted_turns: {type: integer, minimum: 0}
         open_turns: {type: integer, minimum: 0}
         completed_turns: {type: integer, minimum: 0}
         stalled_turns: {type: integer, minimum: 0}
@@ -2887,9 +2896,12 @@ components:
         released_turns: {type: integer, minimum: 0}
         blocked_turns: {type: integer, minimum: 0}
         by_failure_kind: {type: object, additionalProperties: {type: integer, minimum: 0}}
+        by_recovery_mode: {type: object, additionalProperties: {type: integer, minimum: 0}}
+        automatic_setup_retries: {type: integer, minimum: 0}
         automatic_setup_requeues: {type: integer, minimum: 0}
         confirmed_owner_unblocks: {type: integer, minimum: 0}
         follow_up_turns_after_failure: {type: integer, minimum: 0}
+        follow_up_after_setup_retry: {type: integer, minimum: 0}
         follow_up_after_auto_requeue: {type: integer, minimum: 0}
         follow_up_after_owner_unblock: {type: integer, minimum: 0}
     UsageCounter:

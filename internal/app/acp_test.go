@@ -624,3 +624,145 @@ func gitFixtureOutput(t *testing.T, dir string, args ...string) (string, error) 
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
+
+func assertStaleGrantsRejected(t *testing.T, cli, endpoint, wtDir string, names ...string) {
+	t.Helper()
+	for _, grantName := range names {
+		grantPath := filepath.Join(wtDir, "stale-grants", grantName)
+		if _, statErr := os.Stat(grantPath); statErr != nil {
+			t.Fatalf("missing saved stale grant %s: %v", grantName, statErr)
+		}
+		// #nosec G204 -- Fixed local fixture artelctl binary and temp grant path.
+		cmd := exec.CommandContext(t.Context(), cli, "requests", "show", "--endpoint", endpoint, "--agent-file", grantPath)
+		out, runErr := cmd.CombinedOutput()
+		if runErr == nil || !strings.Contains(string(out), "HTTP 401") {
+			t.Fatalf("stale grant %s must be rejected with HTTP 401, got err=%v out=%s", grantName, runErr, string(out))
+		}
+	}
+}
+
+func assertNoWorkBlockedOrChannelNotices(t *testing.T, s *store.Store, reqID string) {
+	t.Helper()
+	evPage, err := s.RequestEvents(t.Context(), store.RequestEventQuery{RequestID: reqID, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range evPage.Events {
+		if ev.Kind == domain.RequestEventWorkBlocked {
+			t.Fatalf("unexpected work_blocked event during transient setup recovery: %+v", ev)
+		}
+	}
+	chVal, err := s.ReadRequest(t.Context(), store.RequestTarget{Action: "channel", Actor: domain.RequestOwner, RequestID: reqID}, store.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chVal.(store.RequestPage).Items) != 0 {
+		t.Fatalf("unexpected channel block notices: %+v", chVal)
+	}
+}
+
+func assertRecoveryRequestMetrics(t *testing.T, s *store.Store, reqID string) {
+	t.Helper()
+	rep, err := s.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: reqID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel := rep.Reliability
+	if rel.TotalTurns != 5 || rel.SetupOnlyAttempts != 2 || rel.PromptedTurns != 3 ||
+		rel.AutomaticSetupRetries != 2 || rel.BlockedTurns != 0 ||
+		rel.ByRecoveryMode[store.ACPRecoveryModeSetupRetry] != 2 ||
+		rel.FollowUpAfterSetupRetry != 2 {
+		t.Fatalf("unexpected recovery reliability metrics: %+v", rel)
+	}
+	if rep.Autonomy.CompletedWithoutRecordedOwnerHelp == nil || !*rep.Autonomy.CompletedWithoutRecordedOwnerHelp {
+		t.Fatalf("expected completed_without_recorded_owner_help=true, got %+v", rep.Autonomy)
+	}
+}
+
+func TestACPWorkerTransientSetupRecoveryBothRolesAndStaleGrantRejection(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	f, p, baseSHA, _, _, _, w := setupACPWorker(t, "setup-retry-once", cli)
+	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 50 * time.Millisecond, MaxDelay: 100 * time.Millisecond})
+
+	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+		Actor: domain.RequestOwner, Action: "create",
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "recover setup for coordinator and developer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqID := decode[domain.Request](t, created).ID
+	wtDir := requestWorktreePath(w, reqID)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		if runErr := <-done; runErr != nil {
+			t.Error(runErr)
+		}
+	})
+
+	finished := waitForRequestDone(t, f.s, reqID)
+	if finished.Result == nil || !strings.Contains(finished.Result.Summary, "automatic setup recovery") {
+		t.Fatalf("unexpected finished request: %+v", finished)
+	}
+	assertNoWorkBlockedOrChannelNotices(t, f.s, reqID)
+	turnData, err := os.ReadFile(filepath.Join(wtDir, "fixture-turns")) // #nosec G304 -- Temp worktree fixture.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if promptLines := strings.Split(strings.TrimSpace(string(turnData)), "\n"); len(promptLines) != 3 {
+		t.Fatalf("expected exactly 3 prompted turns across request, got %d: %s", len(promptLines), string(turnData))
+	}
+	assertStaleGrantsRejected(t, cli, w.Endpoint, wtDir, "stale-grant-coordinator.json", "stale-grant-developer.json")
+	assertRecoveryRequestMetrics(t, f.s, reqID)
+	assertMainRepoUntouched(t, p.RootPath, baseSHA)
+}
+
+func TestACPWorkerPostPromptTimeoutNeverRetries(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	f, p, baseSHA, _, _, _, w := setupACPWorker(t, "hang", cli)
+	w.Config.TurnTimeoutSeconds = 1
+	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 50 * time.Millisecond, MaxDelay: 100 * time.Millisecond})
+
+	created, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+		Actor: domain.RequestOwner, Action: "create",
+	}, uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "post-prompt timeout must never retry"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqID := decode[domain.Request](t, created).ID
+	wtDir := requestWorktreePath(w, reqID)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		if runErr := <-done; runErr != nil {
+			t.Error(runErr)
+		}
+	})
+
+	waitForChannelNotice(t, f.s, reqID, "turn outcome unknown")
+	// Give the worker loop a short grace window to prove no retry fires after blocking.
+	time.Sleep(200 * time.Millisecond)
+
+	turnData, err := os.ReadFile(filepath.Join(wtDir, "fixture-turns")) // #nosec G304 -- Temp worktree fixture.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(turnData)), "\n"); len(lines) != 1 {
+		t.Fatalf("post-prompt timeout retried prompt! got %d lines: %s", len(lines), string(turnData))
+	}
+	rep, err := f.s.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: reqID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Reliability.TotalTurns != 1 || rep.Reliability.SetupOnlyAttempts != 0 || rep.Reliability.PromptedTurns != 1 ||
+		rep.Reliability.AutomaticSetupRetries != 0 || rep.Reliability.BlockedTurns != 1 || rep.Reliability.Timeouts != 1 {
+		t.Fatalf("unexpected post-prompt timeout reliability metrics: %+v", rep.Reliability)
+	}
+	assertMainRepoUntouched(t, p.RootPath, baseSHA)
+}

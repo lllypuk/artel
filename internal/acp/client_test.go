@@ -137,3 +137,68 @@ func TestAdapterGroupExitReapsDetachedChild(t *testing.T) {
 		}
 	}
 }
+
+func TestSetupRetryClassificationAndDescendantReaping(t *testing.T) {
+	cases := []struct {
+		name           string
+		mode           string
+		prevSession    string
+		badCommand     bool
+		wantRetryable  bool
+		wantFailure    string
+		wantPrompted   bool
+		checkReapedPID bool
+	}{
+		{name: "crash-during-init", mode: "setup-crash-init", wantRetryable: true, wantFailure: FailureInit, checkReapedPID: true},
+		{name: "crash-during-session-new", mode: "setup-crash-session", wantRetryable: true, wantFailure: FailureSession},
+		{name: "crash-during-session-load", mode: "setup-crash-session", prevSession: "developer-prev", wantRetryable: true, wantFailure: FailureSession},
+		{name: "crash-during-config", mode: "setup-crash-config", wantRetryable: true, wantFailure: FailureConfig},
+		{name: "permanent-bad-command", mode: "ok", badCommand: true, wantRetryable: false, wantFailure: FailureSpawn},
+		{name: "permanent-bad-version", mode: "setup-bad-version", wantRetryable: false, wantFailure: FailureInit},
+		{name: "permanent-malformed-json", mode: "setup-malformed", wantRetryable: false, wantFailure: FailureInit},
+		{name: "permanent-rpc-error", mode: "setup-rpc-error", wantRetryable: false, wantFailure: FailureInit},
+		{name: "permanent-model-substitute", mode: "substitute", wantRetryable: false, wantFailure: FailureConfig},
+		{name: "post-prompt-crash-never-retries", mode: "group-exit", wantRetryable: false, wantFailure: FailureWireError, wantPrompted: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := fixtureTurn(t, tc.mode, "developer")
+			turn.PreviousSession = tc.prevSession
+			if tc.badCommand {
+				turn.Profile.Command = []string{filepath.Join(t.TempDir(), "missing-adapter")}
+			}
+			var beforePromptCalled bool
+			turn.BeforePrompt = func(string, SessionInfo) error {
+				beforePromptCalled = true
+				return nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			obs, err := Run(ctx, turn)
+			if err == nil {
+				t.Fatalf("expected failure for %s, got nil", tc.name)
+			}
+			if obs.SetupRetryable != tc.wantRetryable {
+				t.Fatalf("SetupRetryable=%v want %v (obs=%+v err=%v)", obs.SetupRetryable, tc.wantRetryable, obs, err)
+			}
+			if obs.FailureKind != tc.wantFailure {
+				t.Fatalf("FailureKind=%q want %q (err=%v)", obs.FailureKind, tc.wantFailure, err)
+			}
+			if obs.PromptStarted != tc.wantPrompted || beforePromptCalled != tc.wantPrompted {
+				t.Fatalf("prompted mismatch: obs.PromptStarted=%v beforePromptCalled=%v want %v", obs.PromptStarted, beforePromptCalled, tc.wantPrompted)
+			}
+			if tc.checkReapedPID {
+				data, readErr := os.ReadFile(filepath.Join(turn.Workspace, "fixture-child-pids")) // #nosec G304 -- Temp fixture.
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				for _, field := range strings.Fields(string(data)) {
+					pid, convErr := strconv.Atoi(field)
+					if convErr != nil || pid <= 0 || !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+						t.Fatalf("setup child process %q survived cleanup", field)
+					}
+				}
+			}
+		})
+	}
+}

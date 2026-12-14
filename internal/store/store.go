@@ -62,7 +62,7 @@ var requestEventsSchema string
 //go:embed request_notifications_schema.sql
 var requestNotificationsSchema string
 
-const schemaVersion = 16
+const schemaVersion = 17
 
 type Store struct {
 	db              *sql.DB
@@ -73,6 +73,9 @@ type Store struct {
 	deliveryMu      sync.Mutex
 	deliveryReadyMu sync.Mutex
 	deliveryReady   map[string]time.Time
+	acpMu           sync.Mutex
+	acpClock        func() time.Time
+	acpRetryPolicy  ACPSetupRetryPolicy
 }
 
 type Snapshot struct {
@@ -134,7 +137,15 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, dataDir: filepath.Dir(absolute), observerClock: time.Now, observerSeen: make(map[string]time.Time), deliveryReady: make(map[string]time.Time)}
+	s := &Store{
+		db:             db,
+		dataDir:        filepath.Dir(absolute),
+		observerClock:  time.Now,
+		observerSeen:   make(map[string]time.Time),
+		deliveryReady:  make(map[string]time.Time),
+		acpClock:       time.Now,
+		acpRetryPolicy: DefaultACPSetupRetryPolicy(),
+	}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -379,6 +390,9 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		return err
 	}
 	if err := migrateRequestNotifications(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateACPRecovery(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{

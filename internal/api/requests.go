@@ -113,10 +113,11 @@ func requestIdentity(r *http.Request, s *store.Store, action string) (store.Requ
 		}
 	}
 	headers := r.Header.Values("X-Artel-Participant")
+	claimHeaders := r.Header.Values("X-Artel-Claim")
 	owner := subtle.ConstantTimeCompare([]byte(bearer), []byte(secret)) == 1
 	actor := r.Header.Get("X-Artel-Participant")
 	if owner {
-		if len(headers) != 0 {
+		if len(headers) != 0 || len(claimHeaders) != 0 {
 			return t, grant, denied
 		}
 		t.Actor = domain.RequestOwner
@@ -124,7 +125,7 @@ func requestIdentity(r *http.Request, s *store.Store, action string) (store.Requ
 			return t, grant, nil
 		}
 		actor = r.PathValue("participant")
-	} else if len(headers) != 1 || t.RequestID == "" {
+	} else if len(headers) != 1 || len(claimHeaders) > 1 || t.RequestID == "" {
 		return t, grant, denied
 	}
 	if actor != domain.Coordinator && !validUUID(actor) {
@@ -134,7 +135,24 @@ func requestIdentity(r *http.Request, s *store.Store, action string) (store.Requ
 	if err != nil {
 		return t, grant, err
 	}
-	grant = app.NewRequestCredential(secret, instance, t.RequestID, actor)
+	return resolveRequestCredential(t, secret, instance, actor, bearer, claimHeaders, owner, denied)
+}
+
+func resolveRequestCredential(t store.RequestTarget, secret, instance, actor, bearer string, claimHeaders []string, owner bool, denied error) (store.RequestTarget, app.RequestCredential, error) {
+	if !owner && len(claimHeaders) == 1 {
+		claim := claimHeaders[0]
+		if !validUUID(claim) {
+			return t, app.RequestCredential{}, denied
+		}
+		grant := app.NewClaimCredential(secret, instance, t.RequestID, actor, claim)
+		if subtle.ConstantTimeCompare([]byte(grant.Token), []byte(bearer)) != 1 {
+			return t, grant, denied
+		}
+		t.Actor = actor
+		t.Claim = claim
+		return t, grant, nil
+	}
+	grant := app.NewRequestCredential(secret, instance, t.RequestID, actor)
 	if !owner {
 		if subtle.ConstantTimeCompare([]byte(grant.Token), []byte(bearer)) != 1 {
 			return t, grant, denied

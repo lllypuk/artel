@@ -93,16 +93,18 @@ type loadedDecisionNotification struct {
 }
 
 type loadedAssignment struct {
-	RowID       int64
-	ProjectID   string
-	RequestID   string
-	Participant string
-	Wake        int64
-	Consumed    int64
-	Directed    bool
-	Phase       string
-	Claim       string
-	ProfileKey  string
+	RowID           int64
+	ProjectID       string
+	RequestID       string
+	Participant     string
+	Wake            int64
+	Consumed        int64
+	Directed        bool
+	Phase           string
+	Claim           string
+	ProfileKey      string
+	SetupRetryCount int
+	SetupRetryAfter *time.Time
 }
 
 type loadedTurn struct {
@@ -125,6 +127,7 @@ type loadedTurn struct {
 	HandedOff            int
 	Blocked              bool
 	UnblockedAt          *time.Time
+	RecoveryMode         *string
 	Adapter              *string
 	AdapterVersion       *string
 	ProfileKey           *string
@@ -133,6 +136,7 @@ type loadedTurn struct {
 	ConfiguredLevelValue *string
 	Usage                ACPTurnUsage
 	AfterFailure         bool
+	AfterSetupRetry      bool
 	AfterAutoRequeue     bool
 	AfterOwnerUnblock    bool
 }
@@ -531,7 +535,7 @@ func loadDecisionsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID
 func loadAssignmentsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) ([]loadedAssignment, error) {
 	var rows *sql.Rows
 	var err error
-	const cols = `SELECT a.rowid, r.project_id, a.request_id, a.participant, a.wake, a.consumed, a.directed, a.phase, a.claim, a.profile_key
+	const cols = `SELECT a.rowid, r.project_id, a.request_id, a.participant, a.wake, a.consumed, a.directed, a.phase, a.claim, a.profile_key, a.setup_retry_count, a.setup_retry_after_ms
  FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id`
 	switch {
 	case requestID != "":
@@ -549,10 +553,15 @@ func loadAssignmentsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 	for rows.Next() {
 		var a loadedAssignment
 		var directed int
-		if err := rows.Scan(&a.RowID, &a.ProjectID, &a.RequestID, &a.Participant, &a.Wake, &a.Consumed, &directed, &a.Phase, &a.Claim, &a.ProfileKey); err != nil {
+		var retryAfterMS sql.NullInt64
+		if err := rows.Scan(&a.RowID, &a.ProjectID, &a.RequestID, &a.Participant, &a.Wake, &a.Consumed, &directed, &a.Phase, &a.Claim, &a.ProfileKey, &a.SetupRetryCount, &retryAfterMS); err != nil {
 			return nil, err
 		}
 		a.Directed = directed != 0
+		if retryAfterMS.Valid {
+			ts := time.UnixMilli(retryAfterMS.Int64).UTC()
+			a.SetupRetryAfter = &ts
+		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -604,6 +613,7 @@ func scanLoadedTurn(row rowScanner) (loadedTurn, error) {
 		HandedOff:            raw.HandedOff,
 		Blocked:              raw.Blocked,
 		UnblockedAt:          unblockedTime,
+		RecoveryMode:         raw.RecoveryMode,
 		Adapter:              raw.Adapter,
 		AdapterVersion:       raw.AdapterVersion,
 		ProfileKey:           raw.ProfileKey,
@@ -670,10 +680,12 @@ func computeTurnPredecessors(turns []loadedTurn) {
 		if prev, ok := lastByPart[key]; ok {
 			if prev.Status == "closed" && prev.Outcome != nil && *prev.Outcome != "completed" {
 				turns[i].AfterFailure = true
-				if prev.Phase == "setup" && *prev.Outcome == "interrupted" && prev.FailureKind != nil && *prev.FailureKind == "daemon_restart" {
+				switch effectiveRecoveryMode(prev) {
+				case ACPRecoveryModeSetupRetry:
+					turns[i].AfterSetupRetry = true
+				case ACPRecoveryModeRestartRequeue:
 					turns[i].AfterAutoRequeue = true
-				}
-				if prev.Blocked && prev.UnblockedAt != nil {
+				case ACPRecoveryModeOwnerUnblock:
 					turns[i].AfterOwnerUnblock = true
 				}
 			}

@@ -615,6 +615,12 @@ func buildLiveQueuedItem(
 	if a.Directed {
 		reason = "directed_message"
 	}
+	var retryAfter *string
+	if a.SetupRetryAfter != nil && a.SetupRetryAfter.After(asOf) {
+		reason = "setup_retry_backoff"
+		s := a.SetupRetryAfter.Format(time.RFC3339Nano)
+		retryAfter = &s
+	}
 	since := resolveQueuedSince(a, req, ds, timelines, idx.byAssign[a.RequestID+"\x00"+a.Participant], asOf)
 	var sinceStr *string
 	var elapsed *int64
@@ -629,16 +635,18 @@ func buildLiveQueuedItem(
 		elapsed = &ms
 	}
 	return LiveQueuedItem{
-		ProjectID:    a.ProjectID,
-		RequestID:    a.RequestID,
-		CardID:       cardID,
-		Participant:  a.Participant,
-		Role:         role,
-		RequestState: req.State,
-		CardStage:    cardStage,
-		QueueReason:  reason,
-		QueuedSince:  sinceStr,
-		ElapsedMS:    elapsed,
+		ProjectID:       a.ProjectID,
+		RequestID:       a.RequestID,
+		CardID:          cardID,
+		Participant:     a.Participant,
+		Role:            role,
+		RequestState:    req.State,
+		CardStage:       cardStage,
+		QueueReason:     reason,
+		QueuedSince:     sinceStr,
+		ElapsedMS:       elapsed,
+		RetryAfter:      retryAfter,
+		SetupRetryCount: a.SetupRetryCount,
 	}, true
 }
 
@@ -2549,10 +2557,24 @@ type reliabilityAccumulator struct {
 	metrics ReliabilityMetrics
 }
 
+func effectiveRecoveryMode(t loadedTurn) string {
+	if t.RecoveryMode != nil && *t.RecoveryMode != "" {
+		return *t.RecoveryMode
+	}
+	if t.Blocked && t.UnblockedAt != nil {
+		return ACPRecoveryModeOwnerUnblock
+	}
+	if t.Phase == "setup" && t.Outcome != nil && *t.Outcome == "interrupted" && t.FailureKind != nil && *t.FailureKind == "daemon_restart" && !t.Blocked {
+		return ACPRecoveryModeRestartRequeue
+	}
+	return ""
+}
+
 func newReliabilityAccumulator() reliabilityAccumulator {
 	return reliabilityAccumulator{
 		metrics: ReliabilityMetrics{
-			ByFailureKind: make(map[string]int),
+			ByFailureKind:  make(map[string]int),
+			ByRecoveryMode: make(map[string]int),
 		},
 	}
 }
@@ -2575,7 +2597,7 @@ func (r *reliabilityAccumulator) recordClosedOutcome(t loadedTurn) {
 		m.Interruptions++
 		if t.FailureKind != nil && *t.FailureKind == "daemon_restart" {
 			m.DaemonRestartInterruptions++
-			if t.Phase == "setup" {
+			if t.Phase == "setup" && !t.Blocked {
 				m.AutomaticSetupRequeues++
 			}
 		}
@@ -2587,6 +2609,11 @@ func (r *reliabilityAccumulator) recordClosedOutcome(t loadedTurn) {
 func (r *reliabilityAccumulator) addTurn(t loadedTurn) {
 	m := &r.metrics
 	m.TotalTurns++
+	if t.Phase == "setup" && t.PromptStartedAt == nil {
+		m.SetupOnlyAttempts++
+	} else {
+		m.PromptedTurns++
+	}
 	if t.Status == "open" {
 		m.OpenTurns++
 	} else {
@@ -2594,6 +2621,12 @@ func (r *reliabilityAccumulator) addTurn(t loadedTurn) {
 	}
 	if t.FailureKind != nil && *t.FailureKind != "" {
 		m.ByFailureKind[*t.FailureKind]++
+	}
+	if mode := effectiveRecoveryMode(t); mode != "" {
+		m.ByRecoveryMode[mode]++
+		if mode == ACPRecoveryModeSetupRetry {
+			m.AutomaticSetupRetries++
+		}
 	}
 	if t.Blocked {
 		m.BlockedTurns++
@@ -2603,6 +2636,9 @@ func (r *reliabilityAccumulator) addTurn(t loadedTurn) {
 	}
 	if t.AfterFailure {
 		m.FollowUpTurnsAfterFailure++
+	}
+	if t.AfterSetupRetry {
+		m.FollowUpAfterSetupRetry++
 	}
 	if t.AfterAutoRequeue {
 		m.FollowUpAfterAutoRequeue++

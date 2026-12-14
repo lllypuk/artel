@@ -15,6 +15,13 @@ import (
 // untrusted and may contain private content. Return only local diagnostics.
 var errWire = errors.New("invalid or interrupted ACP exchange")
 
+type transportClosedError struct{}
+
+func (transportClosedError) Error() string { return errWire.Error() }
+func (transportClosedError) Unwrap() error { return errWire }
+
+var errTransportClosed error = transportClosedError{}
+
 type rpc struct {
 	in        *json.Encoder
 	out       *bufio.Scanner
@@ -49,7 +56,7 @@ func (c *rpc) call(method string, params object, result any) error {
 	defer func() { c.method = "" }()
 	c.sequence++
 	if err := c.in.Encode(object{"jsonrpc": "2.0", "id": c.sequence, "method": method, "params": params}); err != nil {
-		return errWire
+		return errTransportClosed
 	}
 	for c.out.Scan() {
 		var f frame
@@ -72,6 +79,9 @@ func (c *rpc) call(method string, params object, result any) error {
 			return errWire
 		}
 		return nil
+	}
+	if c.out.Err() == nil {
+		return errTransportClosed
 	}
 	return errWire
 }
@@ -99,7 +109,7 @@ func (c *rpc) incoming(f frame) error {
 		reply["error"] = object{"code": -32601, "message": "Unsupported client method"}
 	}
 	if c.in.Encode(reply) != nil {
-		return errWire
+		return errTransportClosed
 	}
 	return nil
 }
@@ -202,6 +212,7 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 	}
 	if err := c.call("initialize", object{"protocolVersion": 1, "clientCapabilities": object{}, "clientInfo": object{"name": "arteld", "version": "1"}}, &init); err != nil {
 		c.obs.FailureKind = FailureInit
+		c.obs.SetupRetryable = errors.Is(err, errTransportClosed)
 		return c.obs, err
 	}
 	if init.Version != 1 {
@@ -212,18 +223,22 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 	s, reused, err := c.session(t, init.Capabilities.Load)
 	if err != nil {
 		c.obs.FailureKind = FailureSession
+		c.obs.SetupRetryable = errors.Is(err, errTransportClosed)
 		return c.obs, err
 	}
 	c.obs.SessionReused = reused
 	if err = c.configure(s, t.Profile); err != nil {
 		c.obs.FailureKind = FailureConfig
+		c.obs.SetupRetryable = errors.Is(err, errTransportClosed)
 		return c.obs, err
 	}
 	if t.BeforePrompt != nil {
 		if err = t.BeforePrompt(s.ID, c.obs.SessionInfo); err != nil {
+			c.obs.SetupRetryable = false
 			return c.obs, err
 		}
 	}
+	c.obs.SetupRetryable = false
 	c.obs.PromptStarted = true
 	var response struct {
 		Stop  string          `json:"stopReason"`
@@ -255,9 +270,13 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 	if load && t.PreviousSession != "" {
 		params["sessionId"] = t.PreviousSession
 		c.sessionID = t.PreviousSession
-		if c.call("session/load", params, &s) == nil && len(s.Options) > 0 {
+		err := c.call("session/load", params, &s)
+		if err == nil && len(s.Options) > 0 {
 			s.ID = t.PreviousSession
 			return s, true, nil
+		}
+		if errors.Is(err, errTransportClosed) {
+			return s, false, err
 		}
 		c.sessionID = ""
 		c.obs.PrePromptSessionCost = nil

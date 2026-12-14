@@ -619,8 +619,68 @@ def stats_goal():
     return _stats_goal
 
 
+def save_stale_grant(name):
+    src = os.environ.get("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+    if not src or not Path(src).exists():
+        return
+    priv = Path("stale-grants")
+    priv.mkdir(mode=0o700, exist_ok=True)
+    priv.chmod(0o700)
+    dst = priv / name
+    if dst.exists():
+        return
+    dst.write_bytes(Path(src).read_bytes())
+    dst.chmod(0o600)
+
+
+def spawn_detached_helper_and_exit():
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    Path("fixture-child-pids").write_text(f"{os.getpid()} {child.pid}", encoding="utf-8")
+    sys.exit(1)
+
+
+def recovery_pilot():
+    request = cli("show")
+    cards = cli("cards")["items"]
+    goal = request["goal"]
+    if goal.startswith("Recovery post-prompt timeout:"):
+        Path("prompt-started").touch()
+        signal.pause()
+        return
+    if role == "coordinator":
+        if request["state"] == "todo":
+            cli("start")
+            cli("add-card", "--title", f"Implement {goal}")
+            return
+        card, = cards
+        assert card["state"] == "review", card
+        rev = card["revision"]
+        cli("move", "--card", card["id"], "--state", "done",
+            "--expected-version", str(card["version"]), "--reason", "Verified recovered revision")
+        cli("close", "--revision", rev, "--verification", f"verified recovery at {rev}",
+            "--summary", f"Completed {goal} after automatic setup recovery")
+        return
+    card, = cards
+    assert card["state"] == "planned", card
+    moved = cli("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
+    filename = f"recovery-{card['id']}.txt"
+    Path(filename).write_text(f"{goal}\n", encoding="utf-8")
+    subprocess.run(["git", "add", filename], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", f"implement {filename}", "--", filename], check=True)
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    cli("move", "--card", role, "--state", "review",
+        "--expected-version", str(moved["version"]), "--revision", rev)
+
+
 def count_role_turns():
-    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e") else "fixture-turns")
+    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e") else "fixture-turns")
     if not log.exists():
         return 0
     return sum(1 for line in log.read_text().splitlines() if json.loads(line)[0] == role)
@@ -634,11 +694,39 @@ for line in sys.stdin:
     call = json.loads(line)
     method, params = call["method"], call["params"]
     if method == "initialize":
+        if mode == "setup-crash-init":
+            spawn_detached_helper_and_exit()
+        if mode == "setup-malformed":
+            print("not-valid-json", flush=True)
+            sys.exit(1)
+        if mode == "setup-rpc-error":
+            send({"id": call["id"], "error": {"code": -32000, "message": "auth required"}})
+            continue
+        if mode == "setup-retry-once" and role == "coordinator":
+            marker = Path("setup-failed-coordinator")
+            if not marker.exists():
+                save_stale_grant("stale-grant-coordinator.json")
+                marker.touch()
+                spawn_detached_helper_and_exit()
+        if mode == "recovery-e2e":
+            goal = stats_goal()
+            if goal.startswith("Recovery transient both roles:") and role == "coordinator":
+                marker = Path("setup-failed-coordinator")
+                if not marker.exists():
+                    save_stale_grant("stale-grant-coordinator.json")
+                    marker.touch()
+                    spawn_detached_helper_and_exit()
+            elif goal.startswith("Recovery exhaust with restart:"):
+                save_stale_grant("stale-grant-exhaust.json")
+                cnt_file = Path("exhaust-attempts")
+                cnt = int(cnt_file.read_text(encoding="utf-8")) if cnt_file.exists() else 0
+                cnt_file.write_text(str(cnt + 1), encoding="utf-8")
+                sys.exit(1)
         if mode == "hang":
             Path("fixture-adapter-pid").write_text(str(os.getpid()))
         assert params["protocolVersion"] == 1
         assert "ARTEL_OWNER_TOKEN" not in os.environ
-        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+        result = {"protocolVersion": 2 if mode == "setup-bad-version" else 1, "agentCapabilities": {"loadSession": True}}
         if mode == "usage-context-only":
             result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
         elif mode == "usage-partial":
@@ -647,22 +735,20 @@ for line in sys.stdin:
             result["agentInfo"] = {"name": "/home/secret/bin/custom-agent", "version": "dev/../../bad"}
         elif mode == "non-end-turn":
             result["agentInfo"] = {"name": "openma-pi-acp", "version": "0.1.9"}
-        elif mode == "pilot-usage":
-            if role == "coordinator":
-                result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
-            else:
-                result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
-        elif mode == "stats-e2e":
-            if role == "coordinator":
-                result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
-            else:
-                result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
-        elif mode == "notify-e2e":
+        elif mode in ("pilot-usage", "stats-e2e", "notify-e2e", "setup-retry-once", "recovery-e2e"):
             if role == "coordinator":
                 result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
             else:
                 result["agentInfo"] = {"name": "Antigravity ACP Server", "version": "1.5.28"}
     elif method in ("session/new", "session/load"):
+        if mode == "setup-crash-session":
+            sys.exit(1)
+        if mode == "setup-retry-once" and role != "coordinator":
+            marker = Path("setup-failed-developer")
+            if not marker.exists():
+                save_stale_grant("stale-grant-developer.json")
+                marker.touch()
+                sys.exit(1)
         assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
         if method == "session/load":
             session_id = params["sessionId"]
@@ -689,10 +775,23 @@ for line in sys.stdin:
             session_id = role + "-" + str(uuid.uuid4())
             result = {"sessionId": session_id, "configOptions": options()}
     elif method == "session/set_config_option":
+        if mode == "setup-crash-config":
+            sys.exit(1)
+        if mode == "recovery-e2e":
+            goal = stats_goal()
+            if goal.startswith("Recovery transient both roles:") and role != "coordinator":
+                marker = Path("setup-failed-developer")
+                if not marker.exists():
+                    save_stale_grant("stale-grant-developer.json")
+                    marker.touch()
+                    sys.exit(1)
         assert params["sessionId"] == session_id
         if params["configId"] == model_option:
             assert params["value"] == model
-            if mode != "substitute":
+            substitute_model = mode == "substitute" or (
+                mode == "recovery-e2e" and stats_goal().startswith("Recovery permanent config:")
+            )
+            if not substitute_model:
                 model_value = model
         else:
             assert params["configId"] == "reasoning_effort" and params["value"] == "high"
@@ -709,7 +808,7 @@ for line in sys.stdin:
         assert params["sessionId"] == session_id
         log_invocation("prompt")
         prior = count_role_turns()
-        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e") else "fixture-turns"
+        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e") else "fixture-turns"
         with open(log, "a", encoding="utf-8") as turns:
             turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
@@ -727,6 +826,8 @@ for line in sys.stdin:
             pilot()
         elif mode == "notify-e2e":
             notify_pilot()
+        elif mode in ("setup-retry-once", "recovery-e2e"):
+            recovery_pilot()
         result = {"stopReason": "end_turn"}
         if mode == "usage-context-only":
             send_update({"sessionUpdate": "usage_update", "used": 1234, "size": 32000})

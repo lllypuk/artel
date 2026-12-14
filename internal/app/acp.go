@@ -233,6 +233,7 @@ func toStoreTurnFinish(obs acp.TurnObservation) store.ACPTurnFinish {
 		Adapter:        obs.Adapter,
 		AdapterVersion: obs.AdapterVersion,
 		FailureKind:    obs.FailureKind,
+		SetupRetryable: obs.SetupRetryable && !obs.PromptStarted,
 		StopReason:     obs.StopReason,
 		SessionReused:  obs.SessionReused,
 		PromptFinished: obs.PromptFinished,
@@ -275,7 +276,7 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 	}
 	file := filepath.Join(w.grantDirectory(instance), a.Claim+".grant")
 	defer func() { _ = os.Remove(file) }()
-	grant, err := json.Marshal(NewRequestCredential(w.OwnerToken, instance, a.RequestID, a.Participant))
+	grant, err := json.Marshal(NewClaimCredential(w.OwnerToken, instance, a.RequestID, a.Participant, a.Claim))
 	if err != nil || local.WritePrivateFile(file, grant, false) != nil {
 		return "could not publish assignment credential", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
 	}
@@ -299,6 +300,9 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 	obs := toStoreTurnFinish(runObs)
 	if err != nil {
 		reason, fErr := acpTurnFailure(err, persistErr, ctx.Err())
+		if persistErr != nil || ctx.Err() != nil {
+			obs.SetupRetryable = false
+		}
 		if persistErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			obs.FailureKind = acp.FailureTimeout
 		}

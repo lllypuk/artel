@@ -263,6 +263,7 @@ func runSupervised(ctx context.Context, t Turn) (obs TurnObservation, result err
 		case err := <-done:
 			var exit *exec.ExitError
 			if errors.As(err, &exit) {
+				obs.SetupRetryable = false
 				switch exit.ExitCode() {
 				case 126:
 					obs.FailureKind = FailureSpawn
@@ -274,13 +275,21 @@ func runSupervised(ctx context.Context, t Turn) (obs TurnObservation, result err
 					result = ErrCleanupPending
 				}
 			} else if err != nil {
+				obs.SetupRetryable = false
 				result = ErrCleanupPending
 			}
 		case <-time.After(cleanupTimeout):
+			obs.SetupRetryable = false
 			result = ErrCleanupPending
+		}
+		if ctx.Err() != nil {
+			obs.SetupRetryable = false
 		}
 		if result != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			obs.FailureKind = FailureTimeout
+		}
+		if obs.PromptStarted {
+			obs.SetupRetryable = false
 		}
 	}()
 	if err := json.NewEncoder(writer).Encode(t.Profile.Command); err != nil {

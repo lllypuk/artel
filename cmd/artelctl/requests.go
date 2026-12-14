@@ -119,7 +119,7 @@ func (c *requestCLI) client() (resultOwnerClient, error) {
 	}
 	var grant app.RequestCredential
 	data, err := local.ReadPrivateFile(c.agentFile)
-	if err != nil || json.Unmarshal(data, &grant) != nil || !validCanonicalID(grant.RequestID) || len(grant.Token) != 64 || grant.Participant != domain.Coordinator && !validCanonicalID(grant.Participant) {
+	if err != nil || json.Unmarshal(data, &grant) != nil || !validCanonicalID(grant.RequestID) || len(grant.Token) != 64 || grant.Participant != domain.Coordinator && !validCanonicalID(grant.Participant) || grant.Claim != "" && !validCanonicalID(grant.Claim) {
 		return resultOwnerClient{}, errors.New("invalid assignment credential")
 	}
 	if id, ok := c.ids["request"]; ok && *id == "" {
@@ -127,6 +127,7 @@ func (c *requestCLI) client() (resultOwnerClient, error) {
 	}
 	client := newAuthenticatedClient(c.endpoint, grant.Token)
 	client.participant = grant.Participant
+	client.claim = grant.Claim
 	return client, nil
 }
 

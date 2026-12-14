@@ -889,6 +889,142 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             assert card["card_id"] not in clean_text, (card["card_id"], clean_text)
         assert len(self.invocations(clean_req)) == inv_before
 
+    def verify_setup_recovery(self):
+        rec_repo = self.root / "recovery-repo"
+        rec_repo.mkdir(mode=0o700)
+        self.git_in(rec_repo, "init", "-q")
+        (rec_repo / "README.txt").write_text("base\n", encoding="utf-8")
+        self.git_in(rec_repo, "add", "README.txt")
+        self.git_in(rec_repo, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-qm", "base")
+
+        with self.daemon(configured=False):
+            rec_proj = self.projects_cli("register", "--name", "Recovery ACP pilot", "--root", str(rec_repo))["id"]
+
+        rec_config = self.root / "private/acp-recovery.json"
+        rec_cmd = [sys.executable, "-B", str(AGENT), "recovery-e2e", str(self.invocation_log)]
+        profiles = {
+            role: {"command": rec_cmd, "home": str(self.root / role), "model": model}
+            for role, model in (("coordinator", "gpt-6.2-astra"), ("developer", "gemini-pro-orchestrator-neon"))
+        }
+        profiles["coordinator"]["level"] = {"id": "reasoning_effort", "value": "high"}
+        rec_config.write_text(json.dumps({
+            "artelctl": str(BIN / "artelctl"),
+            "turn_timeout_seconds": 3,
+            "projects": {rec_proj: profiles},
+        }), encoding="utf-8")
+        rec_config.chmod(0o600)
+
+        saved_config = self.config
+        self.config = rec_config
+        try:
+            def events_for(req_id):
+                return self.cli("events", "--request", req_id, "--limit", "100")["events"]
+
+            def work_blocked_events(req_id):
+                return [ev for ev in events_for(req_id) if ev["kind"] == "work_blocked"]
+
+            def assert_stale_grant_rejected(grant_path):
+                assert grant_path.exists(), f"missing stale grant {grant_path}"
+                res = subprocess.run(
+                    [BIN / "artelctl", "requests", "show", "--endpoint", self.endpoint, "--agent-file", str(grant_path)],
+                    env=self.env, capture_output=True, text=True, timeout=10, check=False,
+                )
+                assert res.returncode == 1 and "HTTP 401" in res.stderr, (res.returncode, res.stdout, res.stderr)
+
+            with self.daemon() as proc1:
+                # 1) Transient setup failure on both coordinator and developer -> 1 actual prompt per turn,
+                #    automatic recovery without restart, zero work_blocked, stale grants rejected.
+                req_ok = self.cli("create", "--project", rec_proj,
+                                  "--goal", "Recovery transient both roles: single actual task after setup interruption")["id"]
+                ok_res = self.wait(req_ok, lambda: self.cli("result", "--request", req_ok)["result"], timeout=30)
+                self.wait_idle(req_ok)
+                assert "automatic setup recovery" in ok_res["summary"], ok_res
+                ok_wt = Path(self.cli("show", "--request", req_ok)["workspace"]["path"])
+                for pid in (ok_wt / "fixture-child-pids").read_text(encoding="utf-8").split():
+                    assert not Path("/proc", pid).exists(), f"setup child {pid} survived cleanup"
+                ok_inv = self.invocations(req_ok)
+                assert len([i for i in ok_inv if i["event"] == "prompt"]) == 3, ok_inv
+                assert len([i for i in ok_inv if i["event"] == "spawn"]) == 5, ok_inv
+                assert work_blocked_events(req_ok) == []
+                assert self.items("channel", req_ok) == []
+                assert_stale_grant_rejected(ok_wt / "stale-grants/stale-grant-coordinator.json")
+                assert_stale_grant_rejected(ok_wt / "stale-grants/stale-grant-developer.json")
+                ok_stats = self.stats("request", "--request", req_ok)
+                rel = ok_stats["reliability"]
+                assert rel["total_turns"] == 5 and rel["setup_only_attempts"] == 2 and rel["prompted_turns"] == 3, rel
+                assert rel["automatic_setup_retries"] == 2 and rel["blocked_turns"] == 0, rel
+                assert rel["by_recovery_mode"] == {"automatic_setup_retry": 2}, rel
+                assert rel["follow_up_after_setup_retry"] == 2, rel
+                assert ok_stats["autonomy"]["completed_without_recorded_owner_help"] is True, ok_stats["autonomy"]
+                assert ok_stats["waits"]["blocked_ms"] == 0, ok_stats["waits"]
+
+                # 2) Queue fairness + restart safety + exhaustion -> single work_blocked + stale grant rejected.
+                req_exhaust = self.cli("create", "--project", rec_proj,
+                                       "--goal", "Recovery exhaust with restart: stop after finite retries")["id"]
+                # Wait for attempt 1 backoff, verify stale grant is already rejected, and verify peer request runs immediately.
+                self.wait(req_exhaust, lambda: any(
+                    q["queue_reason"] == "setup_retry_backoff" and q["setup_retry_count"] == 1 and q["retry_after"] is not None
+                    for q in self.stats("request", "--request", req_exhaust)["live"]["queued"]
+                ), timeout=15)
+                ex_wt = Path(self.cli("show", "--request", req_exhaust)["workspace"]["path"])
+                assert_stale_grant_rejected(ex_wt / "stale-grants/stale-grant-exhaust.json")
+                assert work_blocked_events(req_exhaust) == []
+
+                req_peer = self.cli("create", "--project", rec_proj,
+                                    "--goal", "Recovery peer while backing off: must not wait behind retry backoff")["id"]
+                self.wait(req_peer, lambda: self.cli("result", "--request", req_peer)["result"], timeout=20)
+                self.wait_idle(req_peer)
+
+                # Wait for attempt 2 backoff (4s window), then restart arteld mid-backoff to verify durable budget preservation.
+                self.wait(req_exhaust, lambda: any(
+                    q["queue_reason"] == "setup_retry_backoff" and q["setup_retry_count"] == 2 and q["retry_after"] is not None
+                    for q in self.stats("request", "--request", req_exhaust)["live"]["queued"]
+                ), timeout=15)
+                proc1.terminate()
+                proc1.wait(timeout=10)
+
+            with self.daemon():
+                # Post-restart: budget was preserved at 2 retries used, so only attempt 3 runs and then blocks cleanly.
+                self.wait(req_exhaust, lambda: len(self.stats("request", "--request", req_exhaust)["live"]["blocked"]) == 1, timeout=15)
+                assert (ex_wt / "exhaust-attempts").read_text(encoding="utf-8").strip() == "3"
+                ex_inv = self.invocations(req_exhaust)
+                assert len([i for i in ex_inv if i["event"] == "prompt"]) == 0, ex_inv
+                assert len([i for i in ex_inv if i["event"] == "spawn"]) == 3, ex_inv
+                assert len(work_blocked_events(req_exhaust)) == 1
+                ex_ch = self.items("channel", req_exhaust)
+                assert len(ex_ch) == 1 and "automatic retry budget exhausted (2 retries after 3 attempts)" in ex_ch[0]["text"], ex_ch
+                ex_rel = self.stats("request", "--request", req_exhaust)["reliability"]
+                assert ex_rel["total_turns"] == 3 and ex_rel["setup_only_attempts"] == 3 and ex_rel["prompted_turns"] == 0, ex_rel
+                assert ex_rel["automatic_setup_retries"] == 2 and ex_rel["blocked_turns"] == 1, ex_rel
+                assert ex_rel["by_recovery_mode"] == {"automatic_setup_retry": 2}, ex_rel
+
+                # 3) Permanent config error -> immediate block on attempt 1 with 0 retries.
+                req_perm = self.cli("create", "--project", rec_proj,
+                                    "--goal", "Recovery permanent config: model substitution blocks immediately")["id"]
+                self.wait(req_perm, lambda: len(self.stats("request", "--request", req_perm)["live"]["blocked"]) == 1, timeout=15)
+                perm_inv = self.invocations(req_perm)
+                assert len([i for i in perm_inv if i["event"] == "spawn"]) == 1 and len([i for i in perm_inv if i["event"] == "prompt"]) == 0, perm_inv
+                assert len(work_blocked_events(req_perm)) == 1
+                perm_rel = self.stats("request", "--request", req_perm)["reliability"]
+                assert perm_rel["total_turns"] == 1 and perm_rel["setup_only_attempts"] == 1 and perm_rel["prompted_turns"] == 0, perm_rel
+                assert perm_rel["automatic_setup_retries"] == 0 and perm_rel["blocked_turns"] == 1, perm_rel
+
+                # 4) Post-prompt timeout (unknown outcome) -> immediate block with 0 retries and no duplicate prompt.
+                req_to = self.cli("create", "--project", rec_proj,
+                                  "--goal", "Recovery post-prompt timeout: unknown outcome must never auto-retry")["id"]
+                self.wait(req_to, lambda: len(self.stats("request", "--request", req_to)["live"]["blocked"]) == 1, timeout=15)
+                time.sleep(2.5)
+                to_inv = self.invocations(req_to)
+                assert len([i for i in to_inv if i["event"] == "spawn"]) == 1 and len([i for i in to_inv if i["event"] == "prompt"]) == 1, to_inv
+                assert len(work_blocked_events(req_to)) == 1
+                to_ch = self.items("channel", req_to)
+                assert len(to_ch) == 1 and "turn outcome unknown" in to_ch[0]["text"], to_ch
+                to_rel = self.stats("request", "--request", req_to)["reliability"]
+                assert to_rel["total_turns"] == 1 and to_rel["setup_only_attempts"] == 0 and to_rel["prompted_turns"] == 1, to_rel
+                assert to_rel["timeouts"] == 1 and to_rel["automatic_setup_retries"] == 0 and to_rel["blocked_turns"] == 1, to_rel
+        finally:
+            self.config = saved_config
+
     def run(self):
         self.bootstrap()
         with self.daemon() as process:
@@ -913,10 +1049,11 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             clean_req = self.verify_revmux_reviews()
         with self.daemon(configured=False):
             self.verify_closed_visibility_after_project_upgrade(clean_req)
+        self.verify_setup_recovery()
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="artel-acp-e2e-") as directory:
         os.umask(0o077)
         Acceptance(Path(directory).resolve()).run()
-    print("ACP CLI acceptance passed (projects register/list/readiness before and after restart, review return, interrupted handoff, addressed owner decision, isolated request worktrees, restart, workspace loss, and mandatory revmux review)")
+    print("ACP CLI acceptance passed (projects register/list/readiness before and after restart, review return, interrupted handoff, addressed owner decision, isolated request worktrees, restart, workspace loss, mandatory revmux review, and bounded ACP setup retry recovery)")

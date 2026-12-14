@@ -27,6 +27,7 @@ import (
 type resultOwnerClient struct {
 	endpoint, token string
 	participant     string
+	claim           string
 	client          *http.Client
 }
 
@@ -53,6 +54,9 @@ func (c resultOwnerClient) request(method, path, key string, body, result any, r
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	if c.participant != "" {
 		req.Header.Set("X-Artel-Participant", c.participant)
+	}
+	if c.claim != "" {
+		req.Header.Set("X-Artel-Claim", c.claim)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if key != "" {

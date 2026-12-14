@@ -120,6 +120,9 @@ func (f *workAPI) call(who app.RequestCredential, method, path, key string, body
 		if who.Participant != "" {
 			r.Header.Set("X-Artel-Participant", who.Participant)
 		}
+		if who.Claim != "" {
+			r.Header.Set("X-Artel-Claim", who.Claim)
+		}
 		f.handler.ServeHTTP(w, r)
 	})
 	return request(f.t, h, method, path, string(data), key, status)
@@ -1007,4 +1010,67 @@ func TestRequestCloseSummaryAPIAndLegacyContract(t *testing.T) {
 			t.Fatalf("expected legacy response to omit summary, got %s", raw)
 		}
 	}
+}
+
+func TestClaimScopedCredentialRejectedAfterAttemptEndsOrRetries(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: strings.Repeat("b", 64)}}
+	f.reopen()
+	defer func() { _ = f.store.Close() }()
+	f.project, _, _ = gitEventProject(t, f.store)
+	f.store.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 0})
+
+	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": f.project,
+		"goal":       "verify claim-scoped credentials",
+	}, 200))
+	instance, err := f.store.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/acp/v1/requests/" + req.ID
+
+	// Claim 1 active during setup: claim-scoped credential works.
+	c1, err := f.store.ClaimACP(t.Context(), f.project)
+	if err != nil || c1 == nil {
+		t.Fatalf("claim 1: %+v %v", c1, err)
+	}
+	cred1 := app.NewClaimCredential(f.owner.Token, instance, req.ID, domain.Coordinator, c1.Claim)
+	f.call(cred1, "GET", path, "", nil, 200)
+
+	// Owner token must never accept X-Artel-Claim.
+	badOwner := app.RequestCredential{Token: f.owner.Token, Claim: c1.Claim}
+	f.call(badOwner, "GET", path, "", nil, 401)
+
+	// Attempt 1 fails transiently during setup -> claim 1 is immediately revoked.
+	if err := f.store.FinishACPWithObservation(t.Context(), c1, "invalid or interrupted ACP exchange", store.ACPTurnFinish{
+		FailureKind:    "init",
+		SetupRetryable: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.call(cred1, "GET", path, "", nil, 401)
+	f.call(cred1, "POST", path+"/start", uuid.NewV4().String(), map[string]any{}, 401)
+	// Stripping X-Artel-Claim must still fail because HMAC domain differs from manual participant tokens.
+	stripped := app.RequestCredential{RequestID: req.ID, Participant: domain.Coordinator, Token: cred1.Token}
+	f.call(stripped, "GET", path, "", nil, 401)
+
+	// Claim 2 starts: cred2 works while cred1 remains rejected.
+	c2, err := f.store.ClaimACP(t.Context(), f.project)
+	if err != nil || c2 == nil || c2.Claim == c1.Claim {
+		t.Fatalf("claim 2: %+v %v", c2, err)
+	}
+	cred2 := app.NewClaimCredential(f.owner.Token, instance, req.ID, domain.Coordinator, c2.Claim)
+	f.call(cred1, "GET", path, "", nil, 401)
+	f.call(cred2, "GET", path, "", nil, 200)
+	if err := f.store.StartACPPrompt(t.Context(), c2, "sess-2", "prof-2"); err != nil {
+		t.Fatal(err)
+	}
+	f.call(cred2, "POST", path+"/start", uuid.NewV4().String(), map[string]any{}, 200)
+	f.call(cred2, "POST", path+"/cards", uuid.NewV4().String(), map[string]string{"title": "card 1"}, 200)
+	if err := f.store.FinishACP(t.Context(), c2, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Once attempt 2 finishes, cred2 is also revoked.
+	f.call(cred2, "GET", path, "", nil, 401)
+	f.call(cred2, "POST", path+"/channel", uuid.NewV4().String(), map[string]string{"recipient": "owner", "text": "stale"}, 401)
 }

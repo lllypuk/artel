@@ -53,9 +53,11 @@ type RequestInput struct {
 }
 
 // RequestTarget selects an operation and its authenticated logical actor. The
-// developer's address is its immutable card ID, scoped to this request.
+// developer's address is its immutable card ID, scoped to this request. When
+// Claim is non-empty, authorization requires that claim to be currently active
+// on acp_assignments inside the same SQLite transaction.
 type RequestTarget struct {
-	Action, Actor, RequestID, CardID, DecisionID, ReviewID string
+	Action, Actor, Claim, RequestID, CardID, DecisionID, ReviewID string
 }
 
 type requestTx struct {
@@ -109,7 +111,25 @@ func (t *requestTx) participant(actor string) error {
 	return err
 }
 
+func (t *requestTx) authorizeClaim() error {
+	if t.Claim == "" {
+		return nil
+	}
+	var active bool
+	err := t.tx.QueryRowContext(t.ctx, "SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant=? AND claim=? AND phase IN ('setup','running'))", t.RequestID, t.Actor, t.Claim).Scan(&active)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return &domain.Error{Code: "unauthorized", Message: "valid request credential required"}
+	}
+	return nil
+}
+
 func (t *requestTx) authorize() error {
+	if err := t.authorizeClaim(); err != nil {
+		return err
+	}
 	if t.Action == "create" || t.Action == "list" {
 		if t.Actor != domain.RequestOwner {
 			return requestDenied()
@@ -124,6 +144,10 @@ func (t *requestTx) authorize() error {
 	if err != nil {
 		return err
 	}
+	return t.authorizeAction()
+}
+
+func (t *requestTx) authorizeAction() error {
 	switch t.Action {
 	case "start", "close", "request-review", "add-card", "ask":
 		if t.Actor != domain.Coordinator {
@@ -160,6 +184,10 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 		query = "SELECT count(*) FROM pragma_table_info('request_cards') WHERE name=?"
 	case "request_channel":
 		query = "SELECT count(*) FROM pragma_table_info('request_channel') WHERE name=?"
+	case "acp_assignments":
+		query = "SELECT count(*) FROM pragma_table_info('acp_assignments') WHERE name=?"
+	case "acp_turns":
+		query = "SELECT count(*) FROM pragma_table_info('acp_turns') WHERE name=?"
 	default:
 		return false, errors.New("unknown table")
 	}
@@ -201,6 +229,8 @@ type RequestCommitGuard struct {
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
+	hashTarget := target
+	hashTarget.Claim = ""
 	return Mutation{
 		Key:    key,
 		Method: "ACP",
@@ -208,7 +238,7 @@ func requestMutation(target RequestTarget, key string, in RequestInput) Mutation
 		Hash: observerHash(struct {
 			Target RequestTarget
 			Input  RequestInput
-		}{target, in}),
+		}{hashTarget, in}),
 	}
 }
 

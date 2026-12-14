@@ -84,18 +84,21 @@ type LiveRunningItem struct {
 	PromptElapsedMS      *int64  `json:"prompt_elapsed_ms"`
 }
 
-// LiveQueuedItem describes an idle assignment eligible for the ACP slot at as_of.
+// LiveQueuedItem describes an idle assignment eligible for the ACP slot at as_of,
+// including assignments waiting in bounded pre-prompt setup retry backoff.
 type LiveQueuedItem struct {
-	ProjectID    string  `json:"project_id"`
-	RequestID    string  `json:"request_id"`
-	CardID       *string `json:"card_id"`
-	Participant  string  `json:"participant"`
-	Role         string  `json:"role"`
-	RequestState string  `json:"request_state"`
-	CardStage    *string `json:"card_stage"`
-	QueueReason  string  `json:"queue_reason"`
-	QueuedSince  *string `json:"queued_since"`
-	ElapsedMS    *int64  `json:"elapsed_ms"`
+	ProjectID       string  `json:"project_id"`
+	RequestID       string  `json:"request_id"`
+	CardID          *string `json:"card_id"`
+	Participant     string  `json:"participant"`
+	Role            string  `json:"role"`
+	RequestState    string  `json:"request_state"`
+	CardStage       *string `json:"card_stage"`
+	QueueReason     string  `json:"queue_reason"`
+	QueuedSince     *string `json:"queued_since"`
+	ElapsedMS       *int64  `json:"elapsed_ms"`
+	RetryAfter      *string `json:"retry_after"`
+	SetupRetryCount int     `json:"setup_retry_count"`
 }
 
 // LiveOwnerWaitItem describes an unanswered owner decision at as_of.
@@ -367,9 +370,13 @@ type CardAutonomyMetrics struct {
 	RequestOwnerDecisionsAnsweredContext int `json:"request_owner_decisions_answered_context"`
 }
 
-// ReliabilityMetrics reports observable turn outcomes, failures, and recoveries.
+// ReliabilityMetrics reports observable turn outcomes, failures, and recoveries,
+// distinguishing setup-only attempts from prompted work turns and breaking down
+// recoveries by durable recovery mode.
 type ReliabilityMetrics struct {
 	TotalTurns                 int            `json:"total_turns"`
+	SetupOnlyAttempts          int            `json:"setup_only_attempts"`
+	PromptedTurns              int            `json:"prompted_turns"`
 	OpenTurns                  int            `json:"open_turns"`
 	CompletedTurns             int            `json:"completed_turns"`
 	StalledTurns               int            `json:"stalled_turns"`
@@ -380,9 +387,12 @@ type ReliabilityMetrics struct {
 	ReleasedTurns              int            `json:"released_turns"`
 	BlockedTurns               int            `json:"blocked_turns"`
 	ByFailureKind              map[string]int `json:"by_failure_kind"`
+	ByRecoveryMode             map[string]int `json:"by_recovery_mode"`
+	AutomaticSetupRetries      int            `json:"automatic_setup_retries"`
 	AutomaticSetupRequeues     int            `json:"automatic_setup_requeues"`
 	ConfirmedOwnerUnblocks     int            `json:"confirmed_owner_unblocks"`
 	FollowUpTurnsAfterFailure  int            `json:"follow_up_turns_after_failure"`
+	FollowUpAfterSetupRetry    int            `json:"follow_up_after_setup_retry"`
 	FollowUpAfterAutoRequeue   int            `json:"follow_up_after_auto_requeue"`
 	FollowUpAfterOwnerUnblock  int            `json:"follow_up_after_owner_unblock"`
 }

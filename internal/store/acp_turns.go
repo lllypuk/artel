@@ -50,6 +50,7 @@ type ACPTurnFinish struct {
 	Adapter              *string
 	AdapterVersion       *string
 	FailureKind          string
+	SetupRetryable       bool
 	StopReason           *string
 	SessionReused        bool
 	PromptFinished       bool
@@ -83,6 +84,7 @@ type ACPTurn struct {
 	HandedOff            int
 	Blocked              bool
 	UnblockedAt          *string
+	RecoveryMode         *string
 	SessionReused        *bool
 	Adapter              *string
 	AdapterVersion       *string
@@ -394,7 +396,7 @@ func finishACPTurnTiming(a *ACPAssignment, phase string, obs ACPTurnFinish, now 
 	return nowStr, nil, durOut, setupOut, promptOut
 }
 
-func finishACPTurn(ctx context.Context, tx *sql.Tx, a *ACPAssignment, phase string, handedOff int, sessionID, setupReason, next string, obs ACPTurnFinish, now time.Time, nowStr string) error {
+func finishACPTurn(ctx context.Context, tx *sql.Tx, a *ACPAssignment, phase string, handedOff int, sessionID, setupReason, next, recoveryMode string, obs ACPTurnFinish, now time.Time, nowStr string) error {
 	var claimedAt string
 	var promptStarted sql.NullString
 	var setupMS, storedReused sql.NullInt64
@@ -424,7 +426,7 @@ func finishACPTurn(ctx context.Context, tx *sql.Tx, a *ACPAssignment, phase stri
  status='closed', ended_at=?, reconciled_at=?,
  duration_ms=?, setup_ms=?, prompt_ms=?,
  outcome=?, failure_kind=?, stop_reason=?,
- handed_off=?, blocked=?,
+ handed_off=?, blocked=?, recovery_mode=?,
  adapter=coalesce(adapter, ?), adapter_version=coalesce(adapter_version, ?),
  usage_model_calls=?, usage_input_tokens=?, usage_output_tokens=?,
  usage_cached_read_tokens=?, usage_cached_write_tokens=?, usage_thought_tokens=?, usage_total_tokens=?,
@@ -433,7 +435,7 @@ WHERE claim_id=?`,
 		endedAt, reconciledAt,
 		nullableInt64Ptr(durOut), nullableInt64Ptr(setupOut), nullableInt64Ptr(promptOut),
 		outcome, nullable(failureKind), nullableStrPtr(obs.StopReason),
-		handedOff, blocked,
+		handedOff, blocked, nullable(recoveryMode),
 		nullableStrPtr(obs.Adapter), nullableStrPtr(obs.AdapterVersion),
 		nullableInt64Ptr(usage.ModelCalls), nullableInt64Ptr(usage.InputTokens), nullableInt64Ptr(usage.OutputTokens),
 		nullableInt64Ptr(usage.CachedReadTokens), nullableInt64Ptr(usage.CachedWriteTokens), nullableInt64Ptr(usage.ThoughtTokens), nullableInt64Ptr(usage.TotalTokens),
@@ -443,7 +445,7 @@ WHERE claim_id=?`,
 
 const acpTurnCoreColumns = `claim_id,project_id,request_id,participant,role,card_id,status,phase,
  claimed_at,prompt_started_at,ended_at,reconciled_at,
- outcome,failure_kind,stop_reason,handed_off,blocked,unblocked_at,
+ outcome,failure_kind,stop_reason,handed_off,blocked,unblocked_at,recovery_mode,
  adapter,adapter_version,profile_key,configured_model,configured_level_id,configured_level_value,
  usage_model_calls,usage_input_tokens,usage_output_tokens,usage_cached_read_tokens,
  usage_cached_write_tokens,usage_thought_tokens,usage_total_tokens,usage_cost_amount,usage_cost_currency`
@@ -481,7 +483,7 @@ type rowScanner interface {
 func scanACPTurnCore(row rowScanner, prefix, suffix []any) (ACPTurn, error) {
 	var t ACPTurn
 	var cardID, promptStarted, endedAt, reconciledAt sql.NullString
-	var outcome, failureKind, stopReason, unblockedAt sql.NullString
+	var outcome, failureKind, stopReason, unblockedAt, recoveryMode sql.NullString
 	var blocked int
 	var adapter, adapterVersion, profileKey, cfgModel, cfgLevelID, cfgLevelVal sql.NullString
 	var calls, inTok, outTok, readTok, writeTok, thoughtTok, totalTok sql.NullInt64
@@ -491,7 +493,7 @@ func scanACPTurnCore(row rowScanner, prefix, suffix []any) (ACPTurn, error) {
 	core := []any{
 		&t.ClaimID, &t.ProjectID, &t.RequestID, &t.Participant, &t.Role, &cardID, &t.Status, &t.Phase,
 		&t.ClaimedAt, &promptStarted, &endedAt, &reconciledAt,
-		&outcome, &failureKind, &stopReason, &t.HandedOff, &blocked, &unblockedAt,
+		&outcome, &failureKind, &stopReason, &t.HandedOff, &blocked, &unblockedAt, &recoveryMode,
 		&adapter, &adapterVersion, &profileKey, &cfgModel, &cfgLevelID, &cfgLevelVal,
 		&calls, &inTok, &outTok, &readTok, &writeTok, &thoughtTok, &totalTok, &costAmt, &costCurr,
 	}
@@ -511,6 +513,7 @@ func scanACPTurnCore(row rowScanner, prefix, suffix []any) (ACPTurn, error) {
 	t.StopReason = nullStrToPtr(stopReason)
 	t.Blocked = blocked != 0
 	t.UnblockedAt = nullStrToPtr(unblockedAt)
+	t.RecoveryMode = nullStrToPtr(recoveryMode)
 	t.Adapter = nullStrToPtr(adapter)
 	t.AdapterVersion = nullStrToPtr(adapterVersion)
 	t.ProfileKey = nullStrToPtr(profileKey)

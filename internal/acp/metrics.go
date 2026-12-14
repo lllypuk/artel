@@ -65,6 +65,7 @@ type TurnObservation struct {
 	SessionInfo
 	StopReason           *string
 	FailureKind          string
+	SetupRetryable       bool
 	PromptStarted        bool
 	PromptFinished       bool
 	Usage                Usage
