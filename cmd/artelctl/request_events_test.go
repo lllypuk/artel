@@ -253,7 +253,7 @@ func assertCLIWatchResumeAndShutdown(t *testing.T, h *restartableEventHarness, r
 	}
 
 	// Close req1 while connected -> request_completed.
-	h.callCLI(0, "close", "--endpoint", h.srv.URL, "--agent-file", coord1, "--revision", rev1, "--verification", "verified")
+	h.callCLI(0, "close", "--endpoint", h.srv.URL, "--agent-file", coord1, "--revision", rev1, "--verification", "verified", "--summary", "closed req1")
 	ev4 := readCLIEventLine(t, reader)
 	if ev4.Kind != domain.RequestEventRequestCompleted || ev4.Revision != rev1 {
 		t.Fatalf("expected request_completed, got %+v", ev4)

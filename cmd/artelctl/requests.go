@@ -26,7 +26,7 @@ var requestCommands = map[string]requestCommand{
 	"list":           {"GET", "", "project_id after limit"},
 	"show":           {"GET", "/{request}", ""},
 	"start":          {"POST", "/{request}/start", ""},
-	"close":          {"POST", "/{request}/close", "revision verification card_versions"},
+	"close":          {"POST", "/{request}/close", "revision verification summary card_versions"},
 	"request-review": {"POST", "/{request}/reviews", "revision verification card_versions retry_of"},
 	"reviews":        {"GET", "/{request}/reviews", "after limit"},
 	"review":         {"GET", "/{request}/reviews/{review}", ""},

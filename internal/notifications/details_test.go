@@ -177,7 +177,7 @@ func assertCompletedRequestDetails(t *testing.T, h *testNotifHarness, client *Cl
 	if _, err := h.store.MutateRequest(t.Context(), store.RequestTarget{
 		Action: "close", Actor: domain.Coordinator, RequestID: reqDone.ID,
 	}, uuid.NewV4().String(), store.RequestInput{
-		Revision: sha, Verification: "passed locally", CardVersions: []string{card.ID + "@4"},
+		Revision: sha, Verification: "passed locally", Summary: "Итог завершённого запроса", CardVersions: []string{card.ID + "@4"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -187,6 +187,7 @@ func assertCompletedRequestDetails(t *testing.T, h *testNotifHarness, client *Cl
 	}
 	detComp, err := FetchNotificationDetails(t.Context(), client, pageComp.Notifications[0].ID)
 	if err != nil || detComp.Outcome == nil || detComp.Outcome.Result == nil || detComp.Outcome.Result.Revision != sha ||
+		detComp.Outcome.Result.Summary != "Итог завершённого запроса" ||
 		detComp.DeliveryBoundary != "local_git_revision_only" || detComp.Commands.ShowResult == "" {
 		t.Fatalf("unexpected request_completed details: %+v err=%v", detComp, err)
 	}

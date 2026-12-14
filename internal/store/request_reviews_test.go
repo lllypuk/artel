@@ -220,7 +220,7 @@ func TestRequestReviewModeLatchesAndEnforcesClose(t *testing.T) {
 	if err != nil || !req {
 		t.Fatalf("expected latched review required=true after downgrade, got %v %v", req, err)
 	}
-	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha, Verification: "verified"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha, Verification: "verified", Summary: "s"}, "conflict")
 
 	// Request started under coordinator becomes mandatory if project upgrades to revmux.
 	b2 := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
@@ -230,7 +230,7 @@ func TestRequestReviewModeLatchesAndEnforcesClose(t *testing.T) {
 		t.Fatalf("expected review required=false initially, got %v %v", req, err)
 	}
 	b2.setProjectReviewMode(domain.ReviewModeRevmux)
-	b2.mutateExpectErr(req2, domain.Coordinator, "", "close", RequestInput{Revision: sha, Verification: "verified"}, "conflict")
+	b2.mutateExpectErr(req2, domain.Coordinator, "", "close", RequestInput{Revision: sha, Verification: "verified", Summary: "s"}, "conflict")
 }
 
 func TestRequestReviewAuthorizationAndActiveGuards(t *testing.T) {
@@ -260,7 +260,7 @@ func TestRequestReviewAuthorizationAndActiveGuards(t *testing.T) {
 	// Pending review blocks add-card, move, close, duplicate request-review, and ACP turns.
 	b.mutateExpectErr(reqID, domain.Coordinator, "", "add-card", RequestInput{Title: "new"}, "conflict")
 	b.mutateExpectErr(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "development", ExpectedVersion: card.Version, Reason: "rework"}, "conflict")
-	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha, Verification: "v"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha, Verification: "v", Summary: "s"}, "conflict")
 	b.mutateExpectErr(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha, Verification: "v"}, "conflict")
 	if a, err := b.s.ClaimACP(t.Context(), b.projectID); err != nil || a != nil {
 		t.Fatalf("expected ClaimACP blocked while review pending, got %+v %v", a, err)
@@ -330,7 +330,7 @@ func TestRequestReviewDegradedAndBlockedRetries(t *testing.T) {
 	}, 5); err != nil {
 		t.Fatal(err)
 	}
-	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1", Summary: "s1"}, "conflict")
 	b.mutateExpectErr(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha1, Verification: "v1"}, "conflict")
 
 	// Explicit retry_of succeeds without owner intervention and keeps initial profile.
@@ -357,7 +357,7 @@ func TestRequestReviewDegradedAndBlockedRetries(t *testing.T) {
 	if _, err := b.s.FinishReview(t.Context(), c3, ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources()}, 5); err != nil {
 		t.Fatal(err)
 	}
-	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1"})
+	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1", Summary: "s1"})
 }
 
 func mustClaimReview(t *testing.T, s *Store, projectID string, maxRounds int) *ClaimedReview {
@@ -410,7 +410,7 @@ func TestRequestReviewReworkReopenCycleAndLimits(t *testing.T) {
 
 	// Post-pass reopen done -> development EVEN WITH SAME SHA invalidates confirmation & bumps Cycle.
 	b.reworkAndAccept(reqID, card, sha2, "reopen")
-	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha2, Verification: "v2"}, "conflict")
+	b.mutateExpectErr(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha2, Verification: "v2", Summary: "s2"}, "conflict")
 
 	// Round 3 (default maxRounds=3): Cycle 2 (new --task), confirm profile, TaskMaxRounds = 3 - 2 = 1.
 	r3 := decodeReview(t, b.mutate(reqID, domain.Coordinator, "", "request-review", RequestInput{Revision: sha2, Verification: "v3"}))
@@ -507,7 +507,7 @@ func TestRequestReviewBlocksSameSHARetryAfterBlockingFindings(t *testing.T) {
 	c2 := mustClaimReview(t, b.s, b.projectID, 3)
 	zero := 0
 	mustFinishReview(t, b.s, c2, ReviewFinish{State: domain.RequestReviewPassed, ExitCode: &zero, GatePassed: true, Sources: cleanSources()}, 3)
-	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha2, Verification: "v3"})
+	b.mutate(reqID, domain.Coordinator, "", "close", RequestInput{Revision: sha2, Verification: "v3", Summary: "s3"})
 
 	// Degraded round still requires explicit retry_of even if card versions bump on same SHA.
 	reqDeg := b.startWithReadyWorkspace()
@@ -554,7 +554,7 @@ func TestRequestReviewUnavailablePolicyAndStartupReconcile(t *testing.T) {
 	}
 
 	// Seed pending review on b1 (req1); also check separate pending review reconciliation.
-	b1.mutateExpectErr(req1, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1"}, "conflict")
+	b1.mutateExpectErr(req1, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1", Summary: "s1"}, "conflict")
 	if err := b1.s.ReconcileUnservicedReviews(t.Context(), map[string]bool{b2.projectID: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -566,5 +566,5 @@ func TestRequestReviewUnavailablePolicyAndStartupReconcile(t *testing.T) {
 	if err := b1.s.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant='coordinator'", req1).Scan(&phase); err != nil || phase != "blocked" {
 		t.Fatalf("expected coordinator blocked after unserviced reconcile, got %q %v", phase, err)
 	}
-	b1.mutateExpectErr(req1, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1"}, "conflict")
+	b1.mutateExpectErr(req1, domain.Coordinator, "", "close", RequestInput{Revision: sha1, Verification: "v1", Summary: "s1"}, "conflict")
 }

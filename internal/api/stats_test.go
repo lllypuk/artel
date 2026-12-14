@@ -151,7 +151,7 @@ func (sf *statsFixture) seedCompletedRequest(t *testing.T) {
 		"state": "done", "expected_version": 5, "reason": "verified",
 	}, 200)
 	sf.call(coord, "POST", "/acp/v1/requests/"+sf.reqDone+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": sha2, "verification": "verified local commit",
+		"revision": sha2, "verification": "verified local commit", "summary": "completed stats fixture request",
 	}, 200)
 
 	// Capture an exclusive boundary right after reqDone finishes so live requests created next are outside [fromTS, toTS).

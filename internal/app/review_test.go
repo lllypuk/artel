@@ -602,7 +602,7 @@ func TestReviewThreeCardsSingleRunAndCloseProtection(t *testing.T) {
 	noPolicyWS := app.NewRequestWorkspaces(env.f.s, filepath.Dir(env.f.path))
 	noPolicyHandler := api.Protect(env.ownerToken, "127.0.0.1:7331", api.New(t.Context(), env.f.s, api.WithRequestWorkspaces(noPolicyWS)))
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequestWithContext(t.Context(), "POST", "/acp/v1/requests/"+reqID+"/close", strings.NewReader(`{"revision":"`+tipSHA+`","verification":"all ok","card_versions":`+mustJSON(t, cardVersions)+`}`))
+	req := httptest.NewRequestWithContext(t.Context(), "POST", "/acp/v1/requests/"+reqID+"/close", strings.NewReader(`{"revision":"`+tipSHA+`","verification":"all ok","summary":"summary before review","card_versions":`+mustJSON(t, cardVersions)+`}`))
 	req.Host = "127.0.0.1:7331"
 	req.Header.Set("Authorization", "Bearer "+coord.Token)
 	req.Header.Set("X-Artel-Participant", coord.Participant)
@@ -627,7 +627,7 @@ func TestReviewThreeCardsSingleRunAndCloseProtection(t *testing.T) {
 	}
 
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": tipSHA, "verification": "all 3 cards verified with integration commit", "card_versions": cardVersions,
+		"revision": tipSHA, "verification": "all 3 cards verified with integration commit", "summary": "completed 3 cards", "card_versions": cardVersions,
 	}, 200)
 }
 
@@ -647,7 +647,7 @@ func TestReviewBlockingFindingsReworkAndHybridFinalConfirm(t *testing.T) {
 		t.Fatalf("expected round 1 failed with 1 major finding, got %+v", r1)
 	}
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": tip1, "verification": "initial check",
+		"revision": tip1, "verification": "initial check", "summary": "initial summary",
 	}, 409)
 
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/cards/"+cardIDs[0]+"/transition", uuid.NewV4().String(), map[string]any{
@@ -671,7 +671,7 @@ func TestReviewBlockingFindingsReworkAndHybridFinalConfirm(t *testing.T) {
 		t.Fatalf("expected round 2 hybrid-final pass on same task, got %+v", r2)
 	}
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": tip2, "verification": "rechecked after fix", "card_versions": cv2,
+		"revision": tip2, "verification": "rechecked after fix", "summary": "fixed major finding", "card_versions": cv2,
 	}, 200)
 	hist, err := env.f.s.ListRequestReviews(t.Context(), reqID)
 	if err != nil || len(hist) != 2 || hist[0].HeadRevision != tip1 || hist[1].HeadRevision != tip2 {
@@ -733,7 +733,7 @@ func TestReviewDegradedRetryAndPostPassReopenCycle(t *testing.T) {
 	cv2 := []string{cardIDs[0] + "@7"}
 
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": tip2, "verification": "v2",
+		"revision": tip2, "verification": "v2", "summary": "s2",
 	}, 409)
 	env.requestReview(reqID, tip2, "v2", "", cv2)
 	r3 := env.runWorkerUntilReviewRound(reqID, 3, env.defaultReviewConfig(3, 5*time.Second))
@@ -745,7 +745,7 @@ func TestReviewDegradedRetryAndPostPassReopenCycle(t *testing.T) {
 		t.Fatalf("expected cycle 2 task max_rounds=1, got %+v", calls)
 	}
 	env.httpCall(coord, "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": tip2, "verification": "v2", "card_versions": cv2,
+		"revision": tip2, "verification": "v2", "summary": "s2 final", "card_versions": cv2,
 	}, 200)
 }
 
@@ -774,7 +774,7 @@ func assertUnservicedRejectsReviewAndClose(t *testing.T, env *reviewAppEnv, reqI
 		t.Fatalf("expected no pending review inserted, before=%d after=%d err=%v", len(before), len(after), err)
 	}
 	env.httpCall(env.coordCred(reqID), "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": tip, "verification": "v", "card_versions": cv,
+		"revision": tip, "verification": "v", "summary": "s", "card_versions": cv,
 	}, 409)
 }
 
@@ -900,7 +900,7 @@ func TestReviewFailClosedMissingConfigExit2AndTimeout(t *testing.T) {
 			t.Fatalf("expected missing config error without invoking binary, got %+v", rv)
 		}
 		env.httpCall(env.coordCred(reqID), "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
-			"revision": tip, "verification": "v",
+			"revision": tip, "verification": "v", "summary": "s",
 		}, 409)
 	})
 
@@ -1022,7 +1022,7 @@ func TestCoordinatorOnlyProjectClosesWithoutRevmux(t *testing.T) {
 	env := setupReviewEnv(t, cli, domain.ReviewModeCoordinator, true, 3)
 	reqID, _, tip, _, cv := env.prepareCards(1, false)
 	env.httpCall(env.coordCred(reqID), "POST", "/acp/v1/requests/"+reqID+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": tip, "verification": "manual coordinator check", "card_versions": cv,
+		"revision": tip, "verification": "manual coordinator check", "summary": "coordinator-only summary", "card_versions": cv,
 	}, 200)
 	if len(env.readCallLog()) != 0 {
 		t.Fatal("revmux ran for coordinator-mode project")
@@ -1049,7 +1049,7 @@ func assertSlotFencedUntilUnlock(t *testing.T, env *reviewAppEnv, req1, req2, ti
 	})
 	assertConflictMutation(t, err, "already pending or running")
 	env.httpCall(env.coordCred(req1), "POST", "/acp/v1/requests/"+req1+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": tip1, "verification": "v1", "card_versions": cv1,
+		"revision": tip1, "verification": "v1", "summary": "s1", "card_versions": cv1,
 	}, 409)
 
 	// Closing daemon's lock while heldDup remains open must still fence recovery.

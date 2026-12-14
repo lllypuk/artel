@@ -40,6 +40,7 @@ type RequestInput struct {
 	ExpectedVersion int64    `json:"expected_version,omitempty"`
 	Revision        string   `json:"revision,omitempty"`
 	Verification    string   `json:"verification,omitempty"`
+	Summary         string   `json:"summary,omitempty"`
 	RetryOf         string   `json:"retry_of,omitempty"`
 	Reason          string   `json:"reason,omitempty"`
 	Recipient       string   `json:"recipient,omitempty"`
@@ -327,8 +328,8 @@ func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws Requ
 	if t.request.State != "in_progress" {
 		return RequestMutationPlan{}, domain.Conflict("request must be in progress")
 	}
-	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) {
-		return RequestMutationPlan{}, domain.Invalid("exact revision and verification required")
+	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
+		return RequestMutationPlan{}, domain.Invalid("exact revision, verification and summary required")
 	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
@@ -593,8 +594,8 @@ func (t *requestTx) hasUnresolvedDecisions() (bool, error) {
 }
 
 func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, error) {
-	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) {
-		return nil, domain.Invalid("exact revision and verification required")
+	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
+		return nil, domain.Invalid("exact revision, verification and summary required")
 	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
@@ -625,7 +626,7 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	t.request.State = "done"
 	t.request.ReviewRequired = required
 	t.request.Workspace = ws
-	t.request.Result = &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Author: t.Actor, CreatedAt: t.now}
+	t.request.Result = &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Summary: in.Summary, Author: t.Actor, CreatedAt: t.now}
 	if err := t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID); err != nil {
 		return nil, err
 	}

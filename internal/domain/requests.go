@@ -41,6 +41,7 @@ type RequestResult struct {
 	Cards        []VerifiedCard `json:"cards"`
 	Revision     string         `json:"revision"`
 	Verification string         `json:"verification"`
+	Summary      string         `json:"summary,omitempty"`
 	Author       string         `json:"author"`
 	CreatedAt    string         `json:"created_at"`
 }

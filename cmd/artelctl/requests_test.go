@@ -72,25 +72,44 @@ func assertCLICloseAndOutcome(t *testing.T, h *cliResultHarness, baseSHA string,
 		t.Fatalf("expected developer self-accept to fail, got code=%d out=%s err=%s", code, badOut.String(), badErr.String())
 	}
 	runAgent("move", "--card", card.ID, "--state", "done", "--expected-version", "3", "--reason", "verified commit")
-	var stdout, stderr bytes.Buffer
-	if code := run([]string{"requests", "close", "--endpoint", h.endpoint, "--revision", baseSHA, "--verification", "base only"}, &stdout, &stderr); code != 1 {
-		t.Fatalf("expected close on baseSHA to fail, got code=%d out=%s err=%s", code, stdout.String(), stderr.String())
-	}
-	closedJSON := runAgent("close", "--revision", commitSHA, "--verification", "verified via CLI")
-	var closed domain.Request
-	if err := json.Unmarshal([]byte(closedJSON), &closed); err != nil || closed.Workspace == nil || closed.Result == nil || closed.Result.Revision != commitSHA {
-		t.Fatalf("unexpected closed request: %s (%v)", closedJSON, err)
-	}
-	outcomeJSON := runAgent("result")
-	var outcome domain.RequestOutcome
-	if err := json.Unmarshal([]byte(outcomeJSON), &outcome); err != nil || outcome.Workspace == nil || *outcome.Workspace != *started.Workspace || outcome.Result == nil || outcome.Result.Revision != commitSHA {
-		t.Fatalf("unexpected outcome after close: %s (%v)", outcomeJSON, err)
-	}
+	assertCLICloseSummaryContract(t, h, baseSHA, commitSHA, started, runAgent)
 	if head := runCLIGit(t, h.project.RootPath, "rev-parse", "HEAD"); head != baseSHA {
 		t.Fatalf("project root HEAD changed: got %s want %s", head, baseSHA)
 	}
 	if status := runCLIGit(t, h.project.RootPath, "status", "--porcelain"); status != "" {
 		t.Fatalf("project root dirtied: %q", status)
+	}
+}
+
+func assertCLICloseSummaryContract(t *testing.T, h *cliResultHarness, baseSHA, commitSHA string, started domain.Request, runAgent func(...string) string) {
+	t.Helper()
+	expectFail := func(label string, args ...string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		full := append([]string{"requests", "close", "--endpoint", h.endpoint}, args...)
+		if code := run(full, &stdout, &stderr); code != 1 {
+			t.Fatalf("expected %s to fail, got code=%d out=%s err=%s", label, code, stdout.String(), stderr.String())
+		}
+	}
+	expectFail("close on baseSHA", "--revision", baseSHA, "--verification", "base only", "--summary", "attempt base only")
+	expectFail("close without --summary", "--revision", commitSHA, "--verification", "missing summary")
+	expectFail("close with blank --summary", "--revision", commitSHA, "--verification", "blank summary", "--summary", "   \n  ")
+
+	closeKey := uuid.NewV4().String()
+	wantSummary := "Изменено: добавлен локальный файл.\nПроверено: CLI тест."
+	closedJSON := runAgent("close", "--request-id", closeKey, "--revision", commitSHA, "--verification", "verified via CLI", "--summary", wantSummary)
+	var closed domain.Request
+	if err := json.Unmarshal([]byte(closedJSON), &closed); err != nil || closed.Workspace == nil || closed.Result == nil || closed.Result.Revision != commitSHA || closed.Result.Summary != wantSummary {
+		t.Fatalf("unexpected closed request: %s (%v)", closedJSON, err)
+	}
+	expectFail("close key reuse with different --summary", "--request-id", closeKey, "--revision", commitSHA, "--verification", "verified via CLI", "--summary", "другой итог")
+	if replayJSON := runAgent("close", "--request-id", closeKey, "--revision", commitSHA, "--verification", "verified via CLI", "--summary", wantSummary); replayJSON != closedJSON {
+		t.Fatalf("expected identical close replay, got %s vs %s", replayJSON, closedJSON)
+	}
+	outcomeJSON := runAgent("result")
+	var outcome domain.RequestOutcome
+	if err := json.Unmarshal([]byte(outcomeJSON), &outcome); err != nil || outcome.Workspace == nil || *outcome.Workspace != *started.Workspace || outcome.Result == nil || outcome.Result.Revision != commitSHA || outcome.Result.Summary != wantSummary {
+		t.Fatalf("unexpected outcome after close: %s (%v)", outcomeJSON, err)
 	}
 }
 
@@ -351,5 +370,5 @@ func assertCLIReviewPagesAndClose(t *testing.T, h *cliReviewHarness, reqID, coor
 	if coordSingle := h.runAgent(t, coordFile, 0, "review", "--review", rr1ID); !strings.Contains(coordSingle, `"state":"degraded"`) {
 		t.Fatalf("unexpected coord single review: %s", coordSingle)
 	}
-	h.runAgent(t, coordFile, 0, "close", "--revision", tipSHA, "--verification", "verified after revmux pass")
+	h.runAgent(t, coordFile, 0, "close", "--revision", tipSHA, "--verification", "verified after revmux pass", "--summary", "Completed after revmux pass")
 }

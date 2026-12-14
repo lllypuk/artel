@@ -240,7 +240,7 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	trans(coord, dep.ID, "done", 3, map[string]string{"reason": "swap sha", "revision": oldSHA}, 409)
 	trans(coord, dep.ID, "done", 3, map[string]string{"reason": "Verified the fixture against the card"}, 200)
 	decision := workDecode[domain.RequestDecision](t, f.call(coord, "POST", path+"/decisions", uuid.NewV4().String(), map[string]any{"question": "Which spelling?", "options": []string{"one", "two"}, "recommendation": "one", "scope": "public flag"}, 200))
-	closeBody := map[string]any{"revision": integrated, "verification": "CLI scenario passed on this revision", "card_versions": []string{card.ID + "@6", dep.ID + "@4"}}
+	closeBody := map[string]any{"revision": integrated, "verification": "CLI scenario passed on this revision", "summary": "Итог по двум карточкам в локальной ветке", "card_versions": []string{card.ID + "@6", dep.ID + "@4"}}
 	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), closeBody, 409)
 	f.reopen()
 	if replay := f.call(dev, "POST", path+"/channel", key, message, 200); !bytes.Equal(replay, first) {
@@ -253,9 +253,9 @@ func TestRequestRoleLifecycleAndRestart(t *testing.T) {
 	if answered.AnsweredBy != "owner" || answered.Scope != "public flag" || answered.Author != "coordinator" || answered.Recipient != "owner" {
 		t.Fatal(answered)
 	}
-	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]string{"revision": oldSHA, "verification": "stale revision"}, 409)
+	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]string{"revision": oldSHA, "verification": "stale revision", "summary": "stale summary"}, 409)
 	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), closeBody, 200)
-	f.checkOutcome(path, card.ID, dev, integrated, closeBody["verification"].(string), started.Workspace)
+	f.checkOutcome(path, card.ID, dev, integrated, closeBody["verification"].(string), closeBody["summary"].(string), started.Workspace)
 	if head := runGitTest(t, repoDir, "rev-parse", "HEAD"); head != baseSHA {
 		t.Fatalf("main repo HEAD changed: got %s want %s", head, baseSHA)
 	}
@@ -280,16 +280,18 @@ func (f *workAPI) checkChannelPage(path string, reader app.RequestCredential, re
 	}
 }
 
-func (f *workAPI) checkOutcome(path, cardID string, dev app.RequestCredential, integrated, verification string, wantWS *domain.RequestWorkspace) {
+func (f *workAPI) checkOutcome(path, cardID string, dev app.RequestCredential, integrated, verification, summary string, wantWS *domain.RequestWorkspace) {
 	t := f.t
 	t.Helper()
 	result := workDecode[domain.Request](t, f.call(dev, "GET", path, "", nil, 200))
 	if result.State != "done" || result.Workspace == nil || *result.Workspace != *wantWS ||
-		result.Result == nil || len(result.Result.Cards) != 2 || result.Result.Revision != integrated || result.Result.Verification != verification {
+		result.Result == nil || len(result.Result.Cards) != 2 || result.Result.Revision != integrated ||
+		result.Result.Verification != verification || result.Result.Summary != summary {
 		t.Fatal(result)
 	}
 	outcome := workDecode[domain.RequestOutcome](t, f.call(dev, "GET", path+"/result", "", nil, 200))
-	if outcome.Workspace == nil || *outcome.Workspace != *wantWS || outcome.Result == nil || outcome.Result.Revision != integrated {
+	if outcome.Workspace == nil || *outcome.Workspace != *wantWS || outcome.Result == nil ||
+		outcome.Result.Revision != integrated || outcome.Result.Summary != summary {
 		t.Fatal(outcome)
 	}
 	audit := workDecode[store.RequestPage](t, f.call(f.owner, "GET", path+"/cards/"+cardID+"/transitions", "", nil, 200))
@@ -394,19 +396,19 @@ func TestRequestDirectStartValidationAndReceiptReplayAfterLoss(t *testing.T) {
 	// Close rejects non-tip commit1, foreign otherSHA, and baseSHA; accepts commit2 with exact versions.
 	for _, badClose := range []string{baseSHA, otherSHA, mainSHA, commit1} {
 		f.call(coord1, "POST", p1+"/close", uuid.NewV4().String(), map[string]any{
-			"revision": badClose, "verification": "bad", "card_versions": []string{c1.ID + "@4", c2.ID + "@4"},
+			"revision": badClose, "verification": "bad", "summary": "bad close summary", "card_versions": []string{c1.ID + "@4", c2.ID + "@4"},
 		}, 409)
 	}
 	// A valid branch tip can still exclude one of the completed cards.
 	runGitTest(t, started1.Workspace.Path, "reset", "--soft", commit1)
 	f.call(coord1, "POST", p1+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": commit1, "verification": "missing card 1", "card_versions": []string{c1.ID + "@4", c2.ID + "@4"},
+		"revision": commit1, "verification": "missing card 1", "summary": "missing card summary", "card_versions": []string{c1.ID + "@4", c2.ID + "@4"},
 	}, 409)
 	// Closing with the restored tip must still succeed at the same card versions.
 	runGitTest(t, started1.Workspace.Path, "reset", "--soft", commit2)
 	closeKey1 := uuid.NewV4().String()
 	closeBody1 := f.call(coord1, "POST", p1+"/close", closeKey1, map[string]any{
-		"revision": commit2, "verification": "verified commit2", "card_versions": []string{c1.ID + "@4", c2.ID + "@4"},
+		"revision": commit2, "verification": "verified commit2", "summary": "verified commit2 summary", "card_versions": []string{c1.ID + "@4", c2.ID + "@4"},
 	}, 200)
 
 	// 4) Unready ("binding") workspace blocks revision-bearing move and close without unbound fallback.
@@ -475,7 +477,7 @@ func assertLostWorktreeAndReplay(f *workAPI, createReq func(string) (domain.Requ
 	if got := f.call(dev1, "POST", p1+"/cards/"+c1ID+"/transition", moveKey1, map[string]any{"state": "review", "expected_version": 2, "revision": commit2}, 200); !bytes.Equal(got, moveBody1) {
 		f.t.Fatal("move receipt replay differed after worktree removal")
 	}
-	if got := f.call(coord1, "POST", p1+"/close", closeKey1, map[string]any{"revision": commit2, "verification": "verified commit2", "card_versions": []string{c1ID + "@4", c2ID + "@4"}}, 200); !bytes.Equal(got, closeBody1) {
+	if got := f.call(coord1, "POST", p1+"/close", closeKey1, map[string]any{"revision": commit2, "verification": "verified commit2", "summary": "verified commit2 summary", "card_versions": []string{c1ID + "@4", c2ID + "@4"}}, 200); !bytes.Equal(got, closeBody1) {
 		f.t.Fatal("close receipt replay differed after worktree removal")
 	}
 }
@@ -554,14 +556,14 @@ func TestRequestCardAcceptanceReturnFromDoneAndBypassProtection(t *testing.T) {
 		t.Fatalf("expected cleared revision after done return: %+v", card)
 	}
 	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": sha2, "verification": "stale close", "card_versions": []string{card.ID + "@" + strconv.FormatInt(card.Version, 10)},
+		"revision": sha2, "verification": "stale close", "summary": "stale close summary", "card_versions": []string{card.ID + "@" + strconv.FormatInt(card.Version, 10)},
 	}, 409)
 
 	sha3 := commitWorktreeFile(t, started.Workspace.Path, "feature.txt", "v3\n", "third submission")
 	card = move(dev, "review", card.Version, map[string]string{"revision": sha3}, 200)
 	card = move(coord, "done", card.Version, map[string]string{"reason": "verified final fix"}, 200)
 	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": sha3, "verification": "verified sha3", "card_versions": []string{card.ID + "@" + strconv.FormatInt(card.Version, 10)},
+		"revision": sha3, "verification": "verified sha3", "summary": "verified sha3 summary", "card_versions": []string{card.ID + "@" + strconv.FormatInt(card.Version, 10)},
 	}, 200)
 
 	// Returning a card from done after close is rejected.
@@ -676,7 +678,7 @@ func createHTTPRequestAndVerifyReviewVisibility(t *testing.T, f *workAPI, baseSH
 	f.call(devClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/cards/"+cardClosed.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": closedSHA}, 200)
 	f.call(coordClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/cards/"+cardClosed.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "ok"}, 200)
 	closedRes := workDecode[domain.Request](t, f.call(coordClosed, "POST", "/acp/v1/requests/"+rClosed.ID+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": closedSHA, "verification": "verified",
+		"revision": closedSHA, "verification": "verified", "summary": "quick summary",
 	}, 200))
 	if closedRes.ReviewRequired {
 		t.Fatalf("expected closed coordinator request review_required=false")
@@ -865,7 +867,7 @@ func retryDegradedAndCloseHTTPReview(t *testing.T, f *workAPI, path, reviewsPath
 		t.Fatalf("unexpected page 2: %+v", page2)
 	}
 	closed := workDecode[domain.Request](t, f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]any{
-		"revision": tip2, "verification": "verified after hybrid-final", "card_versions": cardVersions2,
+		"revision": tip2, "verification": "verified after hybrid-final", "summary": "verified after hybrid-final summary", "card_versions": cardVersions2,
 	}, 200))
 	if !closed.ReviewRequired || closed.Result == nil || closed.Result.Revision != tip2 {
 		t.Fatalf("unexpected closed request: %+v", closed)
@@ -905,5 +907,99 @@ func assertPreV13WorkRequestReceiptReplay(t *testing.T, f *workAPI, key, rawBody
 	got := f.call(f.owner, "POST", "/acp/v1/requests", key, json.RawMessage(rawBody), 200)
 	if !bytes.Equal(got, stripped) {
 		t.Fatalf("expected byte-exact pre-v13 WorkRequestReceipt replay, got %s", got)
+	}
+}
+
+func TestRequestCloseSummaryAPIAndLegacyContract(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: "test-owner"}}
+	f.reopen()
+	t.Cleanup(func() {
+		if f.store != nil {
+			_ = f.store.Close()
+		}
+	})
+	f.project, _, _ = gitEventProject(t, f.store)
+
+	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": f.project, "goal": "Собрать понятный итог для владельца",
+	}, 200))
+	path := "/acp/v1/requests/" + req.ID
+	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/coordinator", "", nil, 200))
+	started := workDecode[domain.Request](t, f.call(coord, "POST", path+"/start", uuid.NewV4().String(), map[string]any{}, 200))
+	card := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewV4().String(), map[string]string{"title": "Work"}, 200))
+	dev := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/"+card.ID, "", nil, 200))
+	f.call(dev, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "development", "expected_version": 1}, 200)
+	sha := commitWorktreeFile(t, started.Workspace.Path, "summary.txt", "ok\n", "work")
+	f.call(dev, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "review", "expected_version": 2, "revision": sha}, 200)
+	f.call(coord, "POST", path+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{"state": "done", "expected_version": 3, "reason": "ok"}, 200)
+
+	// request-review does not accept summary.
+	f.call(coord, "POST", path+"/reviews", uuid.NewV4().String(), map[string]any{
+		"revision": sha, "verification": "ok", "summary": "not allowed on request-review",
+	}, 400)
+
+	// Negative close validation: missing, whitespace, oversized multi-byte UTF-8, and non-coordinator actors.
+	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": sha, "verification": "ok",
+	}, 400)
+	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": sha, "verification": "ok", "summary": "  \n\t ",
+	}, 400)
+	f.call(coord, "POST", path+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": sha, "verification": "ok", "summary": strings.Repeat("ж", 4097),
+	}, 400)
+	f.call(f.owner, "POST", path+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": sha, "verification": "ok", "summary": "owner forbidden",
+	}, 403)
+	f.call(dev, "POST", path+"/close", uuid.NewV4().String(), map[string]any{
+		"revision": sha, "verification": "ok", "summary": "dev forbidden",
+	}, 403)
+
+	// Valid close persists verbatim summary, enforces idempotency key mismatch, and replays identically.
+	wantSummary := "Что изменилось: добавлен обязательный итог.\nКак проверить: artelctl requests result."
+	closeKey := uuid.NewV4().String()
+	closePayload := map[string]any{"revision": sha, "verification": "make lint test", "summary": wantSummary}
+	closedRaw := f.call(coord, "POST", path+"/close", closeKey, closePayload, 200)
+	f.call(coord, "POST", path+"/close", closeKey, map[string]any{
+		"revision": sha, "verification": "make lint test", "summary": "Изменённый итог",
+	}, 409)
+	if replay := f.call(coord, "POST", path+"/close", closeKey, closePayload, 200); !bytes.Equal(replay, closedRaw) {
+		t.Fatalf("close replay mismatch: %s vs %s", replay, closedRaw)
+	}
+
+	f.reopen()
+	shown := workDecode[domain.Request](t, f.call(f.owner, "GET", path, "", nil, 200))
+	if shown.Result == nil || shown.Result.Summary != wantSummary {
+		t.Fatalf("unexpected shown summary after reopen: %+v", shown.Result)
+	}
+	outcome := workDecode[domain.RequestOutcome](t, f.call(f.owner, "GET", path+"/result", "", nil, 200))
+	if outcome.Result == nil || outcome.Result.Summary != wantSummary {
+		t.Fatalf("unexpected outcome summary after reopen: %+v", outcome.Result)
+	}
+
+	// Legacy closed record without summary continues to pass OpenAPI validation on show, result, and list.
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.store = nil
+	db, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), "UPDATE work_requests SET record=json_remove(record,'$.result.summary') WHERE id=?", req.ID); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.reopen()
+	legacyShowRaw := f.call(f.owner, "GET", path, "", nil, 200)
+	legacyResultRaw := f.call(f.owner, "GET", path+"/result", "", nil, 200)
+	legacyListRaw := f.call(f.owner, "GET", "/acp/v1/requests?project_id="+f.project, "", nil, 200)
+	for _, raw := range [][]byte{legacyShowRaw, legacyResultRaw, legacyListRaw} {
+		if bytes.Contains(raw, []byte(`"summary"`)) {
+			t.Fatalf("expected legacy response to omit summary, got %s", raw)
+		}
 	}
 }
