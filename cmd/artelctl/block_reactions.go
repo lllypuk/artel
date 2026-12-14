@@ -514,6 +514,12 @@ func formatBlockReactionText(view blockReactionShowOutput) string {
 	if r.SupersededReason != "" {
 		lines = append(lines, fmt.Sprintf("Superseded reason: %s", sanitizeOutcomeInline(r.SupersededReason)))
 	}
+	if r.ReplacementReactionID != "" {
+		lines = append(lines, fmt.Sprintf("Replacement reaction: %s", sanitizeOutcomeInline(r.ReplacementReactionID)))
+	}
+	if r.State == domain.BlockReactionStateRecommended && r.SupersededAt != nil {
+		lines = append(lines, "Block status: no longer active (recommendation preserved for history; excluded from --active-only)")
+	}
 	if r.UnknownReason != "" {
 		lines = append(lines, fmt.Sprintf("Unknown reason: %s", sanitizeOutcomeInline(r.UnknownReason)))
 	}
@@ -566,7 +572,7 @@ func formatBlockReactionText(view blockReactionShowOutput) string {
 
 func runBlockReactionsResolve(args []string, out, errOut io.Writer) int {
 	var opts blockReactionsCLIOptions
-	fs := newBlockReactionsOwnerFlagSet("resolve", &opts, "Owner-only explicit recovery for analyzing or unknown block reactions (confirm the external handler exited before fencing analyzing or requeuing unknown to received).")
+	fs := newBlockReactionsOwnerFlagSet("resolve", &opts, "Owner-only explicit recovery for analyzing or unknown block reactions (confirm the external handler exited first; --action received returns directly to received on an active binding, or supersedes an unknown binding_revoked reaction with replacement_reaction_id and creates one pending reaction on a rebound active binding for the same recipient while the block remains active).")
 	fs.StringVar(&opts.reactionID, "reaction", "", "reaction UUID (required)")
 	fs.StringVar(&opts.action, "action", "", "target action (unknown|received|dismissed)")
 	fs.Int64Var(&opts.expectedVersion, "expected-version", 0, "positive reaction version (required)")
@@ -642,8 +648,8 @@ func runBlockReactionsAgent(ctx context.Context, args []string, out, errOut io.W
 	fs.DurationVar(&opts.analyzeTimeout, "analyze-timeout", 15*time.Second, "per-attempt analysis timeout")
 	fs.Usage = func() {
 		w := fs.Output()
-		_, _ = fmt.Fprintln(w, "Usage: artelctl block-reactions agent [flags]")
-		_, _ = fmt.Fprintln(w, "Long-lived terminal-independent scoped block-reaction agent (NDJSON; uses only the dedicated binding token, never owner credentials).")
+		_, _ = fmt.Fprintln(w, "Usage: artelctl block-reactions agent --binding <UUID> --binding-token-file <ABS_PATH> [optional flags]")
+		_, _ = fmt.Fprintln(w, "Long-lived terminal-independent scoped block-reaction agent (NDJSON; required: --binding, --binding-token-file; optional: --endpoint, --cursor-file, --handler-id, --retry-interval, --analyze-timeout; never accepts owner credentials).")
 		fs.PrintDefaults()
 	}
 	if help, msg := parseBlockReactionsFlags(fs, args, &opts, out); help {

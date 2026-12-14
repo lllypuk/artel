@@ -40,6 +40,9 @@ func TestBlockReactionsCLIFlagsAndHelp(t *testing.T) {
 		if !strings.Contains(out, "Usage: artelctl block-reactions "+sub) {
 			t.Fatalf("unexpected help for %s: %q", sub, out)
 		}
+		if sub == "agent" && (!strings.Contains(out, "required: --binding, --binding-token-file") || !strings.Contains(out, "--cursor-file")) {
+			t.Fatalf("agent --help must document required flags and optional --cursor-file: %q", out)
+		}
 	}
 	// Agent subcommand MUST NOT accept --token-file (owner token flag).
 	callBlockReactionsCLI(t, 2, "agent", "--binding", uuid.NewV4().String(), "--token-file", "/tmp/owner.token")
@@ -80,14 +83,19 @@ func assertBlockReactionCLIReadsAndRevoke(t *testing.T, h *restartableEventHarne
 }
 
 func TestBlockReactionsCLITextSanitization(t *testing.T) {
+	now := "2026-12-14T15:00:00Z"
+	repID := uuid.NewV4().String()
 	rendered := formatBlockReactionText(blockReactionShowOutput{
 		Reaction: domain.BlockReaction{
-			ID:          uuid.NewV4().String(),
-			RequestID:   uuid.NewV4().String(),
-			RecipientID: "triage-a",
-			BlockSource: domain.RequestBlockSourceReview,
-			State:       domain.BlockReactionStateRecommended,
-			Version:     3,
+			ID:                    uuid.NewV4().String(),
+			RequestID:             uuid.NewV4().String(),
+			RecipientID:           "triage-a",
+			BlockSource:           domain.RequestBlockSourceReview,
+			State:                 domain.BlockReactionStateRecommended,
+			Version:               3,
+			SupersededAt:          &now,
+			SupersededReason:      domain.BlockReactionSupersededBlockCleared,
+			ReplacementReactionID: repID,
 			Recommendation: &domain.BlockRecommendation{
 				AdvisoryOnly:      true,
 				Classification:    domain.BlockCauseReviewRoundLimitFailed,
@@ -103,7 +111,8 @@ func TestBlockReactionsCLITextSanitization(t *testing.T) {
 	if strings.Contains(rendered, "\x1b") {
 		t.Fatalf("ANSI escape leaked in text view: %q", rendered)
 	}
-	if !strings.Contains(rendered, "Advisory only: true") || !strings.Contains(rendered, "review_round_limit_failed") {
+	if !strings.Contains(rendered, "Advisory only: true") || !strings.Contains(rendered, "review_round_limit_failed") ||
+		!strings.Contains(rendered, repID) || !strings.Contains(rendered, "excluded from --active-only") {
 		t.Fatalf("missing expected fields in text view: %q", rendered)
 	}
 }

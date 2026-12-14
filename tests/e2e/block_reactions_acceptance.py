@@ -48,6 +48,7 @@ class LoopbackProxy:
         self._upstream = (upstream_host, upstream_port)
         self._stream_conns = []
         self._dup_frames = []
+        self.injected_dup_count = 0
         self._active_socks = set()
         self._closed = False
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -207,6 +208,7 @@ class LoopbackProxy:
                     self._stream_conns.append(stream_pair)
                     if self._dup_frames:
                         dup = self._dup_frames.pop(0)
+                        self.injected_dup_count += 1
                         if b"\r\ntransfer-encoding: chunked" in resp_head.lower():
                             dup_wire = f"{len(dup):x}\r\n".encode("ascii") + dup + b"\r\n"
                         else:
@@ -828,8 +830,11 @@ for raw in sys.stdin:
                 message="agent1 did not reconnect after stream drop",
             )
             time.sleep(0.4)
+            assert self.proxy.injected_dup_count == 1, f"expected duplicate SSE frame to be injected on reconnect, got {self.proxy.injected_dup_count}"
             show1_after_replay, _ = self.owner_cli("block-reactions", "show", "--reaction", rx1["id"])
             assert show1_after_replay["reaction"]["attempt_count"] == 1, show1_after_replay
+            types_after_replay = [e["type"] for e in agent1.events() if e.get("reaction_id") == rx1["id"]]
+            assert types_after_replay == ["reaction_received", "analysis_started", "analysis_recorded"], types_after_replay
             assert (b1_cursor_file.stat().st_mode & 0o777) == 0o600
 
             # 3. Separate ACP failure scenario -> distinct classification & recommendation.
@@ -941,7 +946,7 @@ for raw in sys.stdin:
             assert done3["reaction"]["attempt_count"] == 2, done3
             assert done3["reaction"]["recommendation"]["classification"] == "review_round_limit_failed", done3
 
-            # Also verify owner fencing stuck analyzing -> unknown -> dismissed on a fresh binding.
+            # Also verify revoke + rebind dedupe + resolve unknown -> received -> replacement_reaction_id!
             b4_token_file = self.root / "private/binding-fence.token"
             b4, _ = self.owner_cli("block-reactions", "bind", "--request", req1_id, "--recipient", "fence-triage", "--binding-token-file", str(b4_token_file))
             b4_token = b4_token_file.read_text(encoding="utf-8").strip()
@@ -951,10 +956,27 @@ for raw in sys.stdin:
                                    {"expected_version": rx4["version"]}, str(uuid.uuid4()))
             _, s4 = self.http_call(b4_token, "POST", f"/acp/v1/block-reaction-bindings/{b4['id']}/reactions/{rx4['id']}/start",
                                    {"expected_version": a4["version"]}, str(uuid.uuid4()))
-            fenced4, _ = self.owner_cli("block-reactions", "resolve", "--reaction", rx4["id"], "--action", "unknown", "--expected-version", str(s4["reaction"]["version"]))
-            assert fenced4["state"] == "unknown" and fenced4["unknown_reason"] == "abandoned_attempt", fenced4
-            dismissed4, _ = self.owner_cli("block-reactions", "resolve", "--reaction", rx4["id"], "--action", "dismissed", "--expected-version", str(fenced4["version"]))
-            assert dismissed4["state"] == "dismissed", dismissed4
+            # Revoke b4 while rx4 is analyzing, fence to unknown, then rebind same recipient_id -> must NOT auto-duplicate!
+            self.owner_cli("block-reactions", "revoke", "--binding", b4["id"], "--expected-version", str(b4["version"]))
+            fenced4, _ = self.owner_cli("block-reactions", "resolve", "--reaction", rx4["id"], "--action", "unknown", "--expected-version", str(s4["reaction"]["version"] + 1))
+            assert fenced4["state"] == "unknown" and fenced4["superseded_reason"] == "binding_revoked", fenced4
+            b4_new_token_file = self.root / "private/binding-fence-v2.token"
+            b4_new_cursor_file = self.root / "private/binding-fence-v2.cursor.json"
+            b4_new, _ = self.owner_cli("block-reactions", "bind", "--request", req1_id, "--recipient", "fence-triage", "--binding-token-file", str(b4_new_token_file))
+            b4_new_token = b4_new_token_file.read_text(encoding="utf-8").strip()
+            _, r4_new_before = self.http_call(b4_new_token, "GET", f"/acp/v1/block-reaction-bindings/{b4_new['id']}/reactions?active_only=true")
+            assert len(r4_new_before["reactions"]) == 0, r4_new_before
+            # Explicit resolve unknown -> received supersedes old reaction with replacement_reaction_id and creates 1 fresh pending on b4_new!
+            migrated4, _ = self.owner_cli("block-reactions", "resolve", "--reaction", rx4["id"], "--action", "received", "--expected-version", str(fenced4["version"]))
+            assert migrated4["state"] == "superseded" and migrated4["replacement_reaction_id"], migrated4
+            rep_id = migrated4["replacement_reaction_id"]
+            agent4 = self.start_headless_agent(b4_new["id"], b4_new_token_file, b4_new_cursor_file, "rebound-agent")
+            wait_until(
+                lambda: self.owner_cli("block-reactions", "show", "--reaction", rep_id)[0]["reaction"]["state"] == "recommended",
+                timeout=10.0,
+                message="replacement reaction on rebound binding did not reach recommended",
+            )
+            agent4.stop(check_rc=True)
 
             # 6. Cleared block -> superseded with zero analysis attempts!
             req3, _ = self.owner_cli("requests", "create", "--project", acp_proj["id"], "--goal", "CLEARED_BLOCK_SCENARIO")

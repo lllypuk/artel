@@ -400,7 +400,7 @@ BINDING=$(printf '%s\n' "$BINDING_JSON" | python3 -c 'import json,sys; print(jso
   --retry-interval 5s --analyze-timeout 15s
 ```
 
-`block-reactions agent` accepts ONLY `--binding` and `--binding-token-file` (it rejects `--token-file`, has no XDG owner-token default, and requires no TTY, `TERM`, or `AGTERM_*`). It subscribes to the binding-scoped SSE stream `GET /acp/v1/block-reaction-bindings/{binding}/stream` with `Last-Event-ID` and a private `0600` cursor file bound to `(instance_id, binding_id)`, reconciles active reactions on startup, reconnect, and `--retry-interval`, and separates receipt (`ack`: `pending -> received`) from analysis (`start`: `received -> analyzing` + `DeterministicAnalyzer` + `attempts/{attempt}`). Before acknowledging or starting analysis it checks live `block_active` from the sanitized typed context endpoint (`/context`), skipping cleared blocks (`superseded`) and deduplicating SSE replays without extra calls. All NDJSON output is privacy-safe (identifiers, states, cause codes, and static recovery commands only).
+`block-reactions agent` requires `--binding` and `--binding-token-file`; `--endpoint`, `--cursor-file`, `--handler-id`, `--retry-interval`, and `--analyze-timeout` are optional (it rejects `--token-file`, has no XDG owner-token default, and requires no TTY, `TERM`, or `AGTERM_*`). It subscribes to the binding-scoped SSE stream `GET /acp/v1/block-reaction-bindings/{binding}/stream` with `Last-Event-ID` and optional private `0600` cursor file bound to `(instance_id, binding_id)`, reconciles active reactions on startup, reconnect, and `--retry-interval`, and separates receipt (`ack`: `pending -> received`) from analysis (`start`: `received -> analyzing` + `DeterministicAnalyzer` + `attempts/{attempt}`). Before acknowledging or starting analysis it checks live `block_active` from the sanitized typed context endpoint (`/context`), skipping cleared blocks (`superseded`) and deduplicating SSE replays without extra calls. All NDJSON output is privacy-safe (identifiers, states, cause codes, and static recovery commands only).
 
 3. **Read status, attempt history, and the advisory recommendation (owner-only)**:
 
@@ -410,11 +410,12 @@ BINDING=$(printf '%s\n' "$BINDING_JSON" | python3 -c 'import json,sys; print(jso
 "$ARTELCTL" block-reactions show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --reaction "$REACTION" --format text
 ```
 
-`block-reactions show` returns structured JSON by default (`--format json`, including bounded attempt pagination via `--attempts-after` / `--attempts-limit` and `recovery` guidance when `analyzing` or `unknown`) and a terminal-safe human-readable summary with `--format text` (classification, cause summary, recommended action, owner options, `evidence_refs`, and explicit `Advisory only: true` notice).
+`block-reactions show` returns structured JSON by default (`--format json`, including bounded attempt pagination via `--attempts-after` / `--attempts-limit` and `recovery` guidance when `analyzing` or `unknown`) and a terminal-safe human-readable summary with `--format text` (classification, cause summary, recommended action, owner options, `evidence_refs`, `replacement_reaction_id` if replaced across a rebind, and explicit `Advisory only: true` notice). When an already-`recommended` block is later cleared, superseded by a newer review round, or closed, its recommendation and attempt history remain readable on unfiltered `list` and `show` with `superseded_at` and `superseded_reason` set, while `--active-only` excludes it.
 
-4. **Recover stuck `analyzing` or `unknown` reactions and revoke bindings (owner-only)**:
+4. **Recover stuck `analyzing` or `unknown` reactions, rebind across revocations, and revoke bindings (owner-only)**:
 
 - On daemon restart while `analyzing` (`RecoverBlockReactions` -> `unknown`/`daemon_restart`) or on handler timeout/interruption (`unknown`), the agent never auto-retries blindly and emits one deduplicated `recovery_required` NDJSON event.
+- If a binding is revoked while an attempt is `analyzing` or `unknown` (`superseded_reason=binding_revoked`), rebinding the same `(request_id, recipient_id)` does **not** automatically materialize a duplicate reaction for that block source while the prior reaction remains unresolved. Distinguish `binding_revoked` (the underlying block may still be active and eligible for replacement on a new active binding) from a cleared/superseded/closed block (`block_cleared`, `review_superseded`, `request_closed`, `source_inactive`, where only `--action dismissed` is allowed).
 - First confirm the external `block-reactions agent` process for that attempt has exited, then read the current `reaction.version` from `block-reactions show` before each `resolve` call (for a first attempt, versions advance `pending` v1 -> `received` v2 -> `analyzing` v3 -> `unknown` v4 after fencing or restart):
 
 ```sh
@@ -430,12 +431,18 @@ VER=$("$ARTELCTL" block-reactions show --endpoint "$ARTEL_ENDPOINT" --token-file
 VER=$("$ARTELCTL" block-reactions show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
   --reaction "$REACTION" | python3 -c 'import json,sys; print(json.load(sys.stdin)["reaction"]["version"])')
 
-# Alternative A: explicitly authorize one new analysis attempt (only while binding and block remain active).
-# If the external agent was stopped before fencing, start `artelctl block-reactions agent` again so it picks up `received`:
+# Alternative A: explicitly authorize one new analysis attempt while the underlying block remains active.
+# - On an active binding: transitions directly back to `received`.
+# - On a revoked binding (`binding_revoked`): first bind a new active binding for the same (request, recipient),
+#   then run `--action received` on the old unknown reaction — arteld marks the old reaction `superseded`,
+#   populates `replacement_reaction_id`, and atomically creates one fresh `pending` reaction on the active binding.
+# If the external agent was stopped before fencing (or you rebound to a new binding), start `artelctl block-reactions agent`
+# so it picks up the `received` or replacement `pending` reaction:
 "$ARTELCTL" block-reactions resolve --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
   --reaction "$REACTION" --action received --expected-version "$VER"
 
-# Alternative B (instead of A): dismiss this unknown reaction without re-running analysis:
+# Alternative B (instead of A, and the only option when the underlying block was cleared/superseded/closed):
+# dismiss this unknown reaction without re-running analysis:
 "$ARTELCTL" block-reactions resolve --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
   --reaction "$REACTION" --action dismissed --expected-version "$VER"
 ```

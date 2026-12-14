@@ -321,6 +321,7 @@ func TestDeterministicAnalyzerClassifiesReviewAndACPCauses(t *testing.T) {
 		{domain.BlockCauseACPBlockedUnknown, domain.BlockActionManualOwnerDecision},
 	}
 	for _, tc := range acpCases {
+		promptTS := time.Now().UTC().Format(time.RFC3339Nano)
 		res := analyzer.Analyze(t.Context(), baseReaction, domain.BlockReactionContext{
 			ReactionID:  rxID,
 			RequestID:   reqID,
@@ -339,6 +340,7 @@ func TestDeterministicAnalyzerClassifiesReviewAndACPCauses(t *testing.T) {
 				TurnPhase:       "prompt",
 				TurnOutcome:     "stalled",
 				FailureKind:     "no_handoff",
+				PromptStartedAt: &promptTS,
 			},
 		})
 		if res.Outcome != domain.BlockReactionAttemptRecommended || res.Recommendation == nil {
@@ -363,15 +365,24 @@ func (f *funcAnalyzer) Analyze(ctx context.Context, r domain.BlockReaction, bloc
 	return f.fn(ctx, n, r, blockCtx)
 }
 
-type dropOnceRoundTripper struct {
+type dropAfterCommitAttemptRoundTripper struct {
 	base    http.RoundTripper
-	pathSub string
+	mu      sync.Mutex
+	keys    []string
 	dropped atomic.Bool
 }
 
-func (d *dropOnceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if strings.Contains(req.URL.Path, d.pathSub) && d.dropped.CompareAndSwap(false, true) {
-		return nil, errors.New("simulated transport drop after response")
+func (d *dropAfterCommitAttemptRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.Contains(req.URL.Path, "/attempts/") {
+		d.mu.Lock()
+		d.keys = append(d.keys, req.Header.Get("Idempotency-Key"))
+		count := len(d.keys)
+		d.mu.Unlock()
+		// Let attempt 1 (retryable_failure) pass; on attempt 2 (recommended), actually commit
+		// on the server and then drop the HTTP 200 response!
+		if count == 2 && d.dropped.CompareAndSwap(false, true) {
+			return nil, dropAfterCommit(req, d.base, http.StatusOK)
+		}
 	}
 	return d.base.RoundTrip(req)
 }
@@ -393,11 +404,10 @@ func TestAgentRetryableFailureLostReportRecoveryAndRevocation(t *testing.T) {
 	reqID, _ := env.createReviewBlockedRequest("Goal must not leak")
 	b, sc, _ := env.bind(reqID, "triage-worker-1")
 
-	// Drop the first RecordAttempt transport call so Agent must retry ONLY RecordAttempt
-	// with the same idempotency key and NEVER re-invoke Analyzer.
-	dropper := &dropOnceRoundTripper{
-		base:    sc.pageClient.Transport,
-		pathSub: "/attempts/",
+	// Drop the committed HTTP 200 response on the recommended RecordAttempt so Agent must
+	// replay ONLY RecordAttempt with the exact same Idempotency-Key and NEVER re-invoke Analyzer.
+	dropper := &dropAfterCommitAttemptRoundTripper{
+		base: sc.pageClient.Transport,
 	}
 	sc.pageClient.Transport = dropper
 
@@ -441,15 +451,27 @@ func TestAgentRetryableFailureLostReportRecoveryAndRevocation(t *testing.T) {
 	go func() { done <- agent.Run(runCtx) }()
 
 	waitCondition(t, 5*time.Second, func() bool {
-		page, err := env.ownerClient.ListReactions(t.Context(), store.BlockReactionQuery{RequestID: reqID})
-		return err == nil && len(page.Reactions) == 1 && page.Reactions[0].State == domain.BlockReactionStateRecommended
-	}, "agent did not reach recommended after retryable_failure and lost report")
+		mu.Lock()
+		defer mu.Unlock()
+		for _, ev := range events {
+			if ev.Type == "analysis_recorded" && ev.State == domain.BlockReactionStateRecommended {
+				return true
+			}
+		}
+		return false
+	}, "agent did not complete idempotent replay and emit analysis_recorded(recommended)")
 
 	if got := analyzer.calls.Load(); got != 2 {
 		t.Fatalf("expected exactly 2 analyzer calls (1 retryable_failure + 1 recommended without re-run on lost report), got %d", got)
 	}
 	if !dropper.dropped.Load() {
-		t.Fatal("expected simulated drop on first RecordAttempt")
+		t.Fatal("expected simulated post-commit response drop on recommended RecordAttempt")
+	}
+	dropper.mu.Lock()
+	keysCopy := append([]string(nil), dropper.keys...)
+	dropper.mu.Unlock()
+	if len(keysCopy) != 3 || keysCopy[1] == "" || keysCopy[1] != keysCopy[2] {
+		t.Fatalf("expected 3 RecordAttempt calls (retryable_failure + committed drop + same-key replay), got keys=%v", keysCopy)
 	}
 
 	// Revoking the binding must immediately terminate the live Agent with ErrUnauthorized.

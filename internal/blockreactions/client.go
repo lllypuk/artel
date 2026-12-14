@@ -19,7 +19,10 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
-const defaultHTTPTimeout = 10 * time.Second
+const (
+	defaultHTTPTimeout      = 10 * time.Second
+	defaultReactionPageSize = 100
+)
 
 func newJSONHTTPClient() *http.Client {
 	transport := &http.Transport{Proxy: nil}
@@ -394,16 +397,22 @@ func (c *ScopedClient) ListReactions(ctx context.Context, q store.BlockReactionQ
 	return page, err
 }
 
-// ListAllReactions paginates through every matching reaction page scoped to this binding.
+// ListAllReactions paginates through every matching reaction page scoped to this
+// binding, bounding page size and halving limit on the same cursor if a page
+// exceeds maxResponseBytes.
 func (c *ScopedClient) ListAllReactions(ctx context.Context, q store.BlockReactionQuery) ([]domain.BlockReaction, string, error) {
-	if q.Limit == 0 {
-		q.Limit = maxListPageSize
+	if q.Limit <= 0 || q.Limit > defaultReactionPageSize {
+		q.Limit = defaultReactionPageSize
 	}
 	var all []domain.BlockReaction
 	var instanceID string
 	for {
 		page, err := c.ListReactions(ctx, q)
 		if err != nil {
+			if errors.Is(err, ErrResponseTooLarge) && q.Limit > 1 {
+				q.Limit = max(1, q.Limit/2)
+				continue
+			}
 			return nil, "", err
 		}
 		if !isCanonicalUUID(page.InstanceID) {

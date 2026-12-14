@@ -19,6 +19,11 @@ type AnalyzeResult struct {
 
 // Analyzer inspects strictly sanitized, typed block context and returns a
 // strictly advisory recommendation or explicit failure/unknown outcome.
+//
+// Analyze is invoked synchronously by Agent with a context carrying both
+// AnalyzeTimeout and agent shutdown cancellation; implementations MUST observe
+// ctx.Done() promptly so timeouts and graceful shutdown (SIGINT/SIGTERM) cannot
+// block or outlive the attempt.
 type Analyzer interface {
 	Analyze(ctx context.Context, reaction domain.BlockReaction, blockCtx domain.BlockReactionContext) AnalyzeResult
 }
@@ -93,11 +98,11 @@ func buildEvidenceRefs(reaction domain.BlockReaction, blockCtx domain.BlockReact
 	refs := make([]string, 0, 8)
 	add := func(prefix, val string) {
 		val = strings.TrimSpace(val)
-		if val == "" {
+		if val == "" || len(refs) >= domain.MaxBlockEvidenceRefs {
 			return
 		}
 		ref := prefix + ":" + val
-		if len(ref) <= 128 {
+		if len(ref) <= domain.MaxBlockEvidenceRefBytes {
 			refs = append(refs, ref)
 		}
 	}
@@ -368,6 +373,34 @@ func analyzeACPBlock(reaction domain.BlockReaction, blockCtx domain.BlockReactio
 		}
 
 	case domain.BlockCauseACPTurnTimeout:
+		promptStarted := acp.PromptStartedAt != nil && strings.TrimSpace(*acp.PromptStartedAt) != "" && acp.TurnPhase != "setup"
+		if !promptStarted {
+			return domain.BlockRecommendation{
+				AdvisoryOnly:   true,
+				Classification: classification,
+				CauseSummary: fmt.Sprintf(
+					"ACP setup timed out for %s before prompt delivery (assignment_phase=%s, turn_phase=%s, outcome=%s, failure_kind=%s%s); no prompt start was recorded.",
+					target, acp.AssignmentPhase, acp.TurnPhase, acp.TurnOutcome, acp.FailureKind, cardDetail,
+				),
+				RecommendedAction: domain.BlockActionInspectACPBlock,
+				ActionSummary:     "Check project readiness, ACP adapter startup configuration, and request channel diagnostics before explicitly waking the blocked participant. Because no prompt start was recorded, do not assume local edits began without verifying.",
+				Options: []domain.BlockRecommendationOption{
+					{
+						Label:   "Check project readiness",
+						Summary: fmt.Sprintf("Run artelctl projects readiness --project %s to verify local Git, ACP adapter, and profile preconditions.", blockCtx.ProjectID),
+					},
+					{
+						Label:   "Inspect request channel",
+						Summary: fmt.Sprintf("Run artelctl requests channel --request %s to review the daemon's recorded setup timeout notice.", blockCtx.RequestID),
+					},
+					{
+						Label:   "Wake explicitly after verifying setup",
+						Summary: fmt.Sprintf("Once adapter startup is confirmed healthy, send an explicit owner message to %s via artelctl requests message.", acp.Participant),
+					},
+				},
+				EvidenceRefs: refs,
+			}
+		}
 		return domain.BlockRecommendation{
 			AdvisoryOnly:   true,
 			Classification: classification,
@@ -395,11 +428,35 @@ func analyzeACPBlock(reaction domain.BlockReaction, blockCtx domain.BlockReactio
 		}
 
 	case domain.BlockCauseACPTurnInterrupted:
+		promptStarted := acp.PromptStartedAt != nil && strings.TrimSpace(*acp.PromptStartedAt) != "" && acp.TurnPhase != "setup"
+		if !promptStarted {
+			return domain.BlockRecommendation{
+				AdvisoryOnly:   true,
+				Classification: classification,
+				CauseSummary: fmt.Sprintf(
+					"ACP setup for %s was interrupted before prompt delivery (assignment_phase=%s, turn_phase=%s, outcome=%s, failure_kind=%s%s); no prompt start was recorded.",
+					target, acp.AssignmentPhase, acp.TurnPhase, acp.TurnOutcome, acp.FailureKind, cardDetail,
+				),
+				RecommendedAction: domain.BlockActionInspectACPBlock,
+				ActionSummary:     "Inspect project readiness, request status, and channel diagnostics before sending an explicit follow-up message. Do not assume workspace edits started without checking.",
+				Options: []domain.BlockRecommendationOption{
+					{
+						Label:   "Inspect request channel and readiness",
+						Summary: fmt.Sprintf("Run artelctl requests channel --request %s and artelctl projects readiness --project %s.", blockCtx.RequestID, blockCtx.ProjectID),
+					},
+					{
+						Label:   "Send explicit owner follow-up",
+						Summary: fmt.Sprintf("After confirming setup health, message %s explicitly via artelctl requests message.", acp.Participant),
+					},
+				},
+				EvidenceRefs: refs,
+			}
+		}
 		return domain.BlockRecommendation{
 			AdvisoryOnly:   true,
 			Classification: classification,
 			CauseSummary: fmt.Sprintf(
-				"ACP turn for %s was interrupted with an uncertain execution outcome (assignment_phase=%s, outcome=%s, failure_kind=%s, handed_off=%d%s).",
+				"ACP turn for %s was interrupted after prompt start with an uncertain execution outcome (assignment_phase=%s, outcome=%s, failure_kind=%s, handed_off=%d%s).",
 				target, acp.AssignmentPhase, acp.TurnOutcome, acp.FailureKind, acp.HandedOff, cardDetail,
 			),
 			RecommendedAction: domain.BlockActionInspectWorkspaceAndGit,
