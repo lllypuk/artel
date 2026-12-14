@@ -337,6 +337,155 @@ func TestAgentFatalOnEventErrorsPropagateFromAllFlushPaths(t *testing.T) {
 	}
 }
 
+func verifyNextHealthyAgentCompletes(t *testing.T, env *testBlockEnv, bindingID, token, rxID string) {
+	t.Helper()
+	sc2, err := NewScopedClient(env.srv.URL, bindingID, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc2.Close()
+	agent2, err := NewAgent(sc2, DeterministicAnalyzer{}, AgentOptions{
+		HandlerID:      "healthy-replacement-agent",
+		RetryInterval:  40 * time.Millisecond,
+		BackoffMin:     20 * time.Millisecond,
+		BackoffMax:     60 * time.Millisecond,
+		AnalyzeTimeout: 2 * time.Second,
+		OnEvent:        func(AgentEvent) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() { done2 <- agent2.Run(runCtx2) }()
+
+	waitCondition(t, 5*time.Second, func() bool {
+		d, err := env.ownerClient.GetReactionPage(t.Context(), rxID, store.BlockReactionDetailQuery{})
+		return err == nil && d.Reaction.State == domain.BlockReactionStateRecommended && d.Reaction.AttemptCount == 2
+	}, "next healthy agent instance did not automatically analyze released reaction")
+
+	cancel2()
+	if err := <-done2; err != nil {
+		t.Fatalf("unexpected agent2 cancel error: %v", err)
+	}
+}
+
+func wrapEmitFailureTransport(base http.RoundTripper, dropStartResponse, failReleaseCall bool) (http.RoundTripper, *atomic.Bool, *atomic.Bool) {
+	var droppedStart atomic.Bool
+	var releaseAttempted atomic.Bool
+	tr := &scriptedRoundTripper{
+		base: base,
+		fn: func(req *http.Request, inner http.RoundTripper) (*http.Response, error) {
+			if dropStartResponse && req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/start") && droppedStart.CompareAndSwap(false, true) {
+				return nil, dropAfterCommit(req, inner, http.StatusOK)
+			}
+			if req.Method == http.MethodPost && strings.Contains(req.URL.Path, "/attempts/") {
+				releaseAttempted.Store(true)
+				if failReleaseCall {
+					return nil, errors.New("simulated release RecordAttempt failure")
+				}
+			}
+			return inner.RoundTrip(req)
+		},
+	}
+	return tr, &droppedStart, &releaseAttempted
+}
+
+func assertReactionReleasedPreAnalysis(t *testing.T, env *testBlockEnv, rxID string) {
+	t.Helper()
+	detail, err := env.ownerClient.GetReactionPage(t.Context(), rxID, store.BlockReactionDetailQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Reaction.State != domain.BlockReactionStateReceived || detail.Reaction.ActiveAttemptID != "" ||
+		detail.Reaction.LastFailureReason != domain.BlockReactionFailureHandlerUnavailable {
+		t.Fatalf("expected reaction released to received/handler_unavailable, got %+v", detail.Reaction)
+	}
+	if len(detail.Attempts) != 1 || detail.Attempts[0].State != domain.BlockReactionAttemptRetryableFailure ||
+		detail.Attempts[0].FailureReason != domain.BlockReactionFailureHandlerUnavailable {
+		t.Fatalf("expected attempt 1 recorded as retryable_failure/handler_unavailable, got %+v", detail.Attempts)
+	}
+}
+
+func runAnalysisStartedEmitFailureCase(t *testing.T, name string, dropStartResponse, failReleaseCall bool) {
+	t.Helper()
+	env := newTestBlockEnv(t)
+	reqID, _ := env.createReviewBlockedRequest("Emit failure release " + name)
+	b, sc1, tok := env.bind(reqID, "emit-release-"+strings.ReplaceAll(name, "_", "-"))
+
+	tr, droppedStart, releaseAttempted := wrapEmitFailureTransport(sc1.pageClient.Transport, dropStartResponse, failReleaseCall)
+	sc1.pageClient.Transport = tr
+
+	analyzer1 := &funcAnalyzer{
+		fn: func(ctx context.Context, _ int32, r domain.BlockReaction, blockCtx domain.BlockReactionContext) AnalyzeResult {
+			return DeterministicAnalyzer{}.Analyze(ctx, r, blockCtx)
+		},
+	}
+	var emitFailed atomic.Bool
+	var emitAfterFailure atomic.Bool
+	agent1, err := NewAgent(sc1, analyzer1, AgentOptions{
+		HandlerID:      "broken-output-agent",
+		RetryInterval:  40 * time.Millisecond,
+		BackoffMin:     20 * time.Millisecond,
+		BackoffMax:     60 * time.Millisecond,
+		AnalyzeTimeout: 2 * time.Second,
+		OnEvent: func(ev AgentEvent) error {
+			if emitFailed.Load() {
+				emitAfterFailure.Store(true)
+				return io.ErrClosedPipe
+			}
+			if ev.Type == "analysis_started" {
+				emitFailed.Store(true)
+				return io.ErrClosedPipe
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx1, cancel1 := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel1()
+	if runErr := agent1.Run(runCtx1); !errors.Is(runErr, io.ErrClosedPipe) {
+		t.Fatalf("expected original io.ErrClosedPipe, got %v", runErr)
+	}
+	if dropStartResponse && !droppedStart.Load() {
+		t.Fatal("expected post-commit drop on Start to exercise flushPendingStarts")
+	}
+	if !releaseAttempted.Load() || analyzer1.calls.Load() != 0 || emitAfterFailure.Load() {
+		t.Fatalf("releaseAttempted=%v analyzeCalls=%d emitAfterFailure=%v", releaseAttempted.Load(), analyzer1.calls.Load(), emitAfterFailure.Load())
+	}
+
+	page, err := env.ownerClient.ListReactions(t.Context(), store.BlockReactionQuery{RequestID: reqID})
+	if err != nil || len(page.Reactions) != 1 {
+		t.Fatalf("list reactions: %+v err=%v", page, err)
+	}
+	rxID := page.Reactions[0].ID
+	if failReleaseCall {
+		return
+	}
+	assertReactionReleasedPreAnalysis(t, env, rxID)
+	verifyNextHealthyAgentCompletes(t, env, b.ID, tok, rxID)
+}
+
+func TestAgentAnalysisStartedEmitFailureReleasesAttemptForNextInstance(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		dropStartResponse bool
+		failReleaseCall   bool
+	}{
+		{name: "normal_start_releases_for_next_instance", dropStartResponse: false, failReleaseCall: false},
+		{name: "replayed_start_releases_for_next_instance", dropStartResponse: true, failReleaseCall: false},
+		{name: "normal_start_preserves_emit_err_when_release_fails", dropStartResponse: false, failReleaseCall: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runAnalysisStartedEmitFailureCase(t, tc.name, tc.dropStartResponse, tc.failReleaseCall)
+		})
+	}
+}
+
 func TestClientAndAgentEnforceUTF8ByteLimitsWithoutStuckAnalyzing(t *testing.T) {
 	// 1100 Cyrillic runes = 2200 UTF-8 bytes (> domain.MaxBlockSummaryBytes=2048, < 2048 runes).
 	oversizedUTF8 := strings.Repeat("б", 1100)

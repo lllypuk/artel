@@ -616,7 +616,7 @@ func (a *Agent) executeStartedAttempt(ctx context.Context, started domain.BlockR
 		}
 	}
 
-	if err := a.emit(AgentEvent{
+	if emitErr := a.emit(AgentEvent{
 		Type:          "analysis_started",
 		RequestID:     started.Reaction.RequestID,
 		ReactionID:    started.Reaction.ID,
@@ -625,8 +625,17 @@ func (a *Agent) executeStartedAttempt(ctx context.Context, started domain.BlockR
 		BlockSource:   started.Reaction.BlockSource,
 		CauseCode:     blockCtx.CauseCode,
 		State:         started.Reaction.State,
-	}); err != nil {
-		return false, err
+	}); emitErr != nil {
+		// Analyze has not been invoked yet, so release the server-side analyzing
+		// attempt with a bounded pre-analysis retryable_failure without calling the
+		// broken OnEvent callback again, and always return the original emitErr.
+		releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), recordShutdownTimeout)
+		_, _ = a.client.RecordAttempt(releaseCtx, started.Reaction.ID, started.Attempt.ID, uuid.NewV4().String(), store.RecordBlockReactionAttemptInput{
+			Outcome:       domain.BlockReactionAttemptRetryableFailure,
+			FailureReason: domain.BlockReactionFailureHandlerUnavailable,
+		})
+		cancelRelease()
+		return false, emitErr
 	}
 
 	if !blockCtx.BlockActive {
