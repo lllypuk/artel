@@ -155,13 +155,15 @@ type ReliabilityMetrics struct {
 	FollowUpAfterOwnerUnblock  int            `json:"follow_up_after_owner_unblock"`
 }
 
-// UsageCounter mirrors store.UsageCounter.
+// UsageCounter mirrors store.UsageCounter, with optional CoverageUnknown when
+// an offline summary aggregate provides a numeric total without turn-level coverage.
 type UsageCounter struct {
-	Total         *int64 `json:"total"`
-	Overflow      bool   `json:"overflow"`
-	ReportedTurns int    `json:"reported_turns"`
-	MissingTurns  int    `json:"missing_turns"`
-	TotalTurns    int    `json:"total_turns"`
+	Total           *int64 `json:"total"`
+	Overflow        bool   `json:"overflow"`
+	ReportedTurns   int    `json:"reported_turns"`
+	MissingTurns    int    `json:"missing_turns"`
+	TotalTurns      int    `json:"total_turns"`
+	CoverageUnknown bool   `json:"coverage_unknown,omitempty"`
 }
 
 // CurrencyCost mirrors store.CurrencyCost.
@@ -488,9 +490,10 @@ type LoadedArtifact struct {
 
 // Dataset collects all artifacts loaded for a single offline analysis run.
 type Dataset struct {
-	Title     string
-	Notes     []string
-	Artifacts []LoadedArtifact
+	Title      string
+	Notes      []string
+	DedupNotes []string
+	Artifacts  []LoadedArtifact
 }
 
 // AnalysisReport is the unified structured output produced by Analyze for both
@@ -539,31 +542,33 @@ type Warning struct {
 	Message string `json:"message"`
 }
 
-// DerivedTokens separates non-cached-read remainder and cached-read share while
-// strictly refusing to synthesize overlapping counters.
+// DerivedTokens separates non-cached-read difference and cached-read share while
+// strictly refusing to synthesize overlapping counters or claim unverified coverage.
 type DerivedTokens struct {
-	CachedReadShareOfTotal *float64 `json:"cached_read_share_of_total"`
-	NonCachedReadRemainder *int64   `json:"non_cached_read_remainder"`
-	AvgTotalTokensPerTurn  *float64 `json:"avg_total_tokens_per_turn"`
-	RemainderNote          string   `json:"remainder_note"`
+	CachedReadShareOfTotal  *float64 `json:"cached_read_share_of_total"`
+	CachedReadCoverageKnown bool     `json:"cached_read_coverage_known"`
+	NonCachedReadRemainder  *int64   `json:"non_cached_read_remainder"`
+	AvgTotalTokensPerTurn   *float64 `json:"avg_total_tokens_per_turn"`
+	RemainderNote           string   `json:"remainder_note"`
 }
 
 // AggregateTotals summarizes non-overlapping request-level totals across the dataset.
 type AggregateTotals struct {
-	Requests          int                 `json:"requests"`
-	ClosedRequests    int                 `json:"closed_requests"`
-	BlockedRequests   int                 `json:"blocked_requests"`
-	OtherRequests     int                 `json:"other_requests"`
-	RevmuxRounds      int                 `json:"revmux_rounds"`
-	RevmuxRoundsKnown int                 `json:"revmux_rounds_known_requests"`
-	CardReturns       int                 `json:"card_returns"`
-	CardReturnsKnown  int                 `json:"card_returns_known_requests"`
-	Usage             UsageMetrics        `json:"usage"`
-	Derived           DerivedTokens       `json:"derived"`
-	Effort            *RoleEffortSummary  `json:"effort"`
-	Waits             *WaitMetric         `json:"waits"`
-	Reliability       *ReliabilityMetrics `json:"reliability"`
-	RevmuxTokensNote  string              `json:"revmux_tokens_note"`
+	Requests             int                 `json:"requests"`
+	ClosedRequests       int                 `json:"closed_requests"`
+	BlockedRequests      int                 `json:"blocked_requests"`
+	OtherRequests        int                 `json:"other_requests"`
+	RevmuxRounds         int                 `json:"revmux_rounds"`
+	RevmuxRoundsKnown    int                 `json:"revmux_rounds_known_requests"`
+	RevmuxRoundsComplete bool                `json:"revmux_rounds_complete"`
+	CardReturns          int                 `json:"card_returns"`
+	CardReturnsKnown     int                 `json:"card_returns_known_requests"`
+	Usage                UsageMetrics        `json:"usage"`
+	Derived              DerivedTokens       `json:"derived"`
+	Effort               *RoleEffortSummary  `json:"effort"`
+	Waits                *WaitMetric         `json:"waits"`
+	Reliability          *ReliabilityMetrics `json:"reliability"`
+	RevmuxTokensNote     string              `json:"revmux_tokens_note"`
 }
 
 // PeriodSliceView describes one non-overlapping [from, to) slice of a request.
@@ -619,6 +624,7 @@ type ReviewRoundSummary struct {
 type RequestReviewView struct {
 	RoundsRecorded       int                  `json:"rounds_recorded"`
 	RoundsKnown          bool                 `json:"rounds_known"`
+	RoundsComplete       bool                 `json:"rounds_complete"`
 	DetailedRounds       []ReviewRoundSummary `json:"detailed_rounds"`
 	PassedRounds         int                  `json:"passed_rounds"`
 	FailedRounds         int                  `json:"failed_rounds"`
@@ -747,6 +753,8 @@ type AggregateReviewView struct {
 	TotalRounds            int    `json:"total_rounds"`
 	RequestsWithRoundCount int    `json:"requests_with_round_count"`
 	RequestsWithDetail     int    `json:"requests_with_detail"`
+	RoundsComplete         bool   `json:"rounds_complete"`
+	IncompleteRequests     int    `json:"incomplete_requests"`
 	PassedRounds           int    `json:"passed_rounds"`
 	FailedRounds           int    `json:"failed_rounds"`
 	DegradedRounds         int    `json:"degraded_rounds"`
@@ -777,10 +785,11 @@ type CohortStats struct {
 
 // CohortComparison compares closed low-round vs blocked/high-round requests.
 type CohortComparison struct {
-	SingleRoundClosed CohortStats  `json:"single_round_closed"`
-	MultiRoundBlocked CohortStats  `json:"multi_round_blocked"`
-	Other             *CohortStats `json:"other,omitempty"`
-	Caveat            string       `json:"caveat"`
+	SingleRoundClosed         CohortStats  `json:"single_round_closed"`
+	MultiRoundBlocked         CohortStats  `json:"multi_round_blocked"`
+	Other                     *CohortStats `json:"other,omitempty"`
+	ExcludedIncompleteReviews int          `json:"excluded_incomplete_reviews"`
+	Caveat                    string       `json:"caveat"`
 }
 
 // AttributionGap documents a missing/partial telemetry dimension and the concrete

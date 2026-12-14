@@ -23,6 +23,22 @@ type LoadOptions struct {
 	Title         string
 }
 
+type loaderState struct {
+	ds        *Dataset
+	seenFiles []os.FileInfo
+}
+
+func (l *loaderState) markFileSeen(info os.FileInfo, path string) bool {
+	for _, prev := range l.seenFiles {
+		if os.SameFile(prev, info) {
+			l.ds.DedupNotes = append(l.ds.DedupNotes, fmt.Sprintf("Повторно переданный файл %s пропущен без двойного учёта.", path))
+			return true
+		}
+	}
+	l.seenFiles = append(l.seenFiles, info)
+	return false
+}
+
 // Load reads all configured offline inputs (files, directories, bundles, and
 // pipe-delimited summary tables) into a single Dataset without network or
 // daemon access.
@@ -30,68 +46,78 @@ func Load(opts LoadOptions) (*Dataset, error) {
 	if len(opts.Inputs) == 0 && len(opts.SummaryTables) == 0 {
 		return nil, errors.New("at least one --input or --summary-table is required")
 	}
-	ds := &Dataset{Title: strings.TrimSpace(opts.Title)}
+	l := &loaderState{
+		ds: &Dataset{Title: strings.TrimSpace(opts.Title)},
+	}
 	for _, path := range opts.Inputs {
-		if err := loadInputPath(ds, path); err != nil {
+		if err := l.loadInputPath(path); err != nil {
 			return nil, err
 		}
 	}
 	for _, path := range opts.SummaryTables {
-		if err := loadSummaryTableFile(ds, path); err != nil {
+		if err := l.loadSummaryTableFile(path); err != nil {
 			return nil, err
 		}
 	}
-	if len(ds.Artifacts) == 0 {
+	if len(l.ds.Artifacts) == 0 {
 		return nil, errors.New("no analyzable reports or summary rows found in inputs")
 	}
-	return ds, nil
+	return l.ds, nil
 }
 
-func readBoundedRegularFile(path string) ([]byte, error) {
+func (l *loaderState) readBoundedRegularFile(path string) ([]byte, os.FileInfo, bool, error) {
 	clean := filepath.Clean(path)
 	info, err := os.Stat(clean)
 	if err != nil {
-		return nil, fmt.Errorf("stat %s: %w", clean, err)
+		return nil, nil, false, fmt.Errorf("stat %s: %w", clean, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s: expected regular file", clean)
+		return nil, nil, false, fmt.Errorf("%s: expected regular file", clean)
 	}
 	if info.Size() > maxInputBytes {
-		return nil, fmt.Errorf("%s: file exceeds %d byte limit", clean, maxInputBytes)
+		return nil, nil, false, fmt.Errorf("%s: file exceeds %d byte limit", clean, maxInputBytes)
+	}
+	if l.markFileSeen(info, clean) {
+		return nil, info, true, nil
 	}
 	// #nosec G304 -- Offline CLI intentionally reads user-supplied local report files.
 	f, err := os.Open(clean)
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", clean, err)
+		return nil, nil, false, fmt.Errorf("open %s: %w", clean, err)
 	}
 	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(io.LimitReader(f, maxInputBytes+1))
+	data, err := readBoundedReader(f, clean)
+	return data, info, false, err
+}
+
+func readBoundedReader(r io.Reader, name string) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxInputBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", clean, err)
+		return nil, fmt.Errorf("read %s: %w", name, err)
 	}
 	if len(data) > maxInputBytes {
-		return nil, fmt.Errorf("%s: file exceeds %d byte limit", clean, maxInputBytes)
+		return nil, fmt.Errorf("%s: file exceeds %d byte limit", name, maxInputBytes)
 	}
 	return data, nil
 }
 
-func loadInputPath(ds *Dataset, path string) error {
+func (l *loaderState) loadInputPath(path string) error {
 	clean := filepath.Clean(path)
 	info, err := os.Stat(clean)
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", clean, err)
 	}
 	if info.IsDir() {
-		return loadDirectory(ds, clean)
+		return l.loadDirectory(clean)
 	}
 	ext := strings.ToLower(filepath.Ext(clean))
 	if ext == ".psv" || ext == ".txt" {
-		return loadSummaryTableFile(ds, clean)
+		return l.loadSummaryTableFile(clean)
 	}
-	return loadJSONFile(ds, clean, "", "")
+	return l.loadTopLevelJSONFile(clean)
 }
 
-func loadDirectory(ds *Dataset, dir string) error {
+func (l *loaderState) loadDirectory(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read dir %s: %w", dir, err)
@@ -111,12 +137,11 @@ func loadDirectory(ds *Dataset, dir string) error {
 	// to avoid double-loading files referenced by the manifest.
 	for _, name := range names {
 		if name == "bundle.json" {
-			return loadJSONFile(ds, filepath.Join(dir, name), "", "")
+			return l.loadTopLevelJSONFile(filepath.Join(dir, name))
 		}
 	}
 	for _, name := range names {
-		full := filepath.Join(dir, name)
-		if err := loadInputPath(ds, full); err != nil {
+		if err := l.loadInputPath(filepath.Join(dir, name)); err != nil {
 			return err
 		}
 	}
@@ -136,45 +161,93 @@ func decodeStrictJSON[T any](data []byte) (T, error) {
 	return target, nil
 }
 
-func loadJSONFile(ds *Dataset, path, label, outcomeHint string) error {
-	data, err := readBoundedRegularFile(path)
-	if err != nil {
-		return err
-	}
+func parseJSONObjectKeys(path string, data []byte) ([]byte, map[string]json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return fmt.Errorf("%s: expected JSON object", path)
+		return nil, nil, fmt.Errorf("%s: expected JSON object", path)
 	}
 	var keys map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &keys); err != nil {
-		return fmt.Errorf("%s: invalid JSON: %w", path, err)
+		return nil, nil, fmt.Errorf("%s: invalid JSON: %w", path, err)
 	}
-	return classifyAndAppendJSON(ds, path, trimmed, keys, label, outcomeHint)
+	return trimmed, keys, nil
 }
 
-func classifyAndAppendJSON(ds *Dataset, path string, raw []byte, keys map[string]json.RawMessage, label, outcomeHint string) error {
-	if _, hasSchema := keys["schema"]; hasSchema {
-		return loadBundleJSON(ds, path, raw)
+func (l *loaderState) loadTopLevelJSONFile(path string) error {
+	data, info, skipped, err := l.readBoundedRegularFile(path)
+	if err != nil || skipped {
+		return err
 	}
+	trimmed, keys, err := parseJSONObjectKeys(path, data)
+	if err != nil {
+		return err
+	}
+	if _, hasSchema := keys["schema"]; hasSchema {
+		return l.loadBundleJSON(path, info, trimmed)
+	}
+	return l.classifyAndAppendDataJSON(path, trimmed, keys, "", "", "")
+}
+
+func (l *loaderState) classifyAndAppendDataJSON(path string, raw []byte, keys map[string]json.RawMessage, label, outcomeHint, expectedKind string) error {
+	if _, hasSchema := keys["schema"]; hasSchema {
+		return fmt.Errorf("%s: nested bundle manifests are not allowed inside bundle data references", path)
+	}
+	detected := detectDataJSONKind(keys)
+	if detected == "" {
+		return fmt.Errorf("%s: unrecognized Artel JSON report shape", path)
+	}
+	if expectedKind != "" && !matchesExpectedKind(expectedKind, detected) {
+		return fmt.Errorf("%s: expected %s data file, got %s", path, expectedKind, detected)
+	}
+	switch detected {
+	case "stats_task":
+		return loadCardReport(l.ds, path, raw, label)
+	case "request_review":
+		return loadSingleReview(l.ds, path, raw, label)
+	case "stats_request":
+		return loadRequestReport(l.ds, path, raw, label, outcomeHint)
+	case "stats_project":
+		return loadProjectReport(l.ds, path, raw)
+	case "stats_agents":
+		return loadAgentReport(l.ds, path, raw, label)
+	case "page":
+		return loadPageJSON(l.ds, path, raw, label, expectedKind)
+	default:
+		return fmt.Errorf("%s: unsupported Artel JSON report shape", path)
+	}
+}
+
+func detectDataJSONKind(keys map[string]json.RawMessage) string {
 	if _, hasCardID := keys["card_id"]; hasCardID {
-		return loadCardReport(ds, path, raw, label)
+		return "stats_task"
 	}
 	if _, hasRequestID := keys["request_id"]; hasRequestID {
 		if _, hasRound := keys["round"]; hasRound {
-			return loadSingleReview(ds, path, raw, label)
+			return "request_review"
 		}
-		return loadRequestReport(ds, path, raw, label, outcomeHint)
+		return "stats_request"
 	}
 	if _, hasProjectID := keys["project_id"]; hasProjectID {
-		return loadProjectReport(ds, path, raw)
+		return "stats_project"
 	}
 	if _, hasGroups := keys["groups"]; hasGroups {
-		return loadAgentReport(ds, path, raw, label)
+		return "stats_agents"
 	}
 	if _, hasItems := keys["items"]; hasItems {
-		return loadPageJSON(ds, path, raw, label)
+		return "page"
 	}
-	return fmt.Errorf("%s: unrecognized Artel JSON report shape", path)
+	return ""
+}
+
+func matchesExpectedKind(expected, detected string) bool {
+	switch expected {
+	case "reviews":
+		return detected == "request_review" || detected == "page"
+	case "transitions":
+		return detected == "page"
+	default:
+		return detected == expected
+	}
 }
 
 func loadProjectReport(ds *Dataset, path string, raw []byte) error {
@@ -262,7 +335,7 @@ func loadSingleReview(ds *Dataset, path string, raw []byte, label string) error 
 	return nil
 }
 
-func loadPageJSON(ds *Dataset, path string, raw []byte, label string) error {
+func loadPageJSON(ds *Dataset, path string, raw []byte, label, expectedKind string) error {
 	page, err := decodeStrictJSON[RequestPage](raw)
 	if err != nil {
 		return fmt.Errorf("%s: invalid paginated list JSON: %w", path, err)
@@ -281,10 +354,16 @@ func loadPageJSON(ds *Dataset, path string, raw []byte, label string) error {
 		return fmt.Errorf("%s: invalid page item JSON: %w", path, err)
 	}
 	if _, hasRound := firstKeys["round"]; hasRound {
+		if expectedKind == "transitions" {
+			return fmt.Errorf("%s: expected transitions page, got reviews page", path)
+		}
 		return decodeReviewPage(ds, path, page, label)
 	}
 	if _, hasFrom := firstKeys["from"]; hasFrom {
 		if _, hasTo := firstKeys["to"]; hasTo {
+			if expectedKind == "reviews" {
+				return fmt.Errorf("%s: expected reviews page, got transitions page", path)
+			}
 			return decodeTransitionPage(ds, path, page, label)
 		}
 	}
@@ -335,29 +414,79 @@ func decodeTransitionPage(ds *Dataset, path string, page RequestPage, label stri
 	return nil
 }
 
-func resolveBundleRelativePath(bundleDir, rel string) (string, error) {
+func (l *loaderState) readBundleDataFile(root *os.Root, bundleDir string, bundleInfo os.FileInfo, rel string) ([]byte, string, bool, error) {
 	if strings.TrimSpace(rel) == "" {
-		return "", errors.New("empty path in bundle")
+		return nil, "", false, errors.New("empty path in bundle")
 	}
 	if filepath.IsAbs(rel) {
-		return "", fmt.Errorf("bundle path %q must be relative to bundle directory", rel)
+		return nil, "", false, fmt.Errorf("bundle path %q must be relative to bundle directory", rel)
 	}
 	clean := filepath.Clean(rel)
-	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("bundle path %q escapes bundle directory", rel)
+	if !filepath.IsLocal(clean) || clean == "." {
+		return nil, "", false, fmt.Errorf("bundle path %q escapes bundle directory", rel)
 	}
-	full := filepath.Join(bundleDir, clean)
-	linfo, err := os.Lstat(full)
+	if err := rejectSymlinkComponents(root, clean); err != nil {
+		return nil, "", false, fmt.Errorf("bundle path %q: %w", rel, err)
+	}
+	f, err := root.Open(clean)
 	if err != nil {
-		return "", fmt.Errorf("bundle path %q: %w", rel, err)
+		return nil, "", false, fmt.Errorf("bundle path %q: %w", rel, err)
 	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("bundle path %q must be a regular file, not a symlink", rel)
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, "", false, fmt.Errorf("bundle path %q: %w", rel, err)
 	}
-	return full, nil
+	if bundleInfo != nil && os.SameFile(bundleInfo, info) {
+		return nil, "", false, fmt.Errorf("bundle path %q cannot reference the bundle manifest itself", rel)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", false, fmt.Errorf("bundle path %q must be a regular file", rel)
+	}
+	if info.Size() > maxInputBytes {
+		return nil, "", false, fmt.Errorf("bundle path %q exceeds %d byte limit", rel, maxInputBytes)
+	}
+	display := filepath.Join(bundleDir, clean)
+	if l.markFileSeen(info, display) {
+		return nil, display, true, nil
+	}
+	data, err := readBoundedReader(f, display)
+	return data, display, false, err
 }
 
-func loadBundleJSON(ds *Dataset, path string, raw []byte) error {
+func rejectSymlinkComponents(root *os.Root, cleanRel string) error {
+	parts := strings.Split(cleanRel, string(filepath.Separator))
+	prefix := ""
+	for i, part := range parts {
+		if i == 0 {
+			prefix = part
+		} else {
+			prefix = filepath.Join(prefix, part)
+		}
+		linfo, err := root.Lstat(prefix)
+		if err != nil {
+			return err
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink component %q is not allowed inside bundle", prefix)
+		}
+	}
+	return nil
+}
+
+func (l *loaderState) loadBundleDataRef(root *os.Root, bundleDir string, bundleInfo os.FileInfo, rel, label, outcomeHint, expectedKind string) error {
+	data, display, skipped, err := l.readBundleDataFile(root, bundleDir, bundleInfo, rel)
+	if err != nil || skipped {
+		return err
+	}
+	trimmed, keys, err := parseJSONObjectKeys(display, data)
+	if err != nil {
+		return err
+	}
+	return l.classifyAndAppendDataJSON(display, trimmed, keys, label, outcomeHint, expectedKind)
+}
+
+func (l *loaderState) loadBundleJSON(path string, bundleInfo os.FileInfo, raw []byte) error {
 	bundle, err := decodeStrictJSON[Bundle](raw)
 	if err != nil {
 		return fmt.Errorf("%s: invalid efficiency bundle: %w", path, err)
@@ -365,15 +494,22 @@ func loadBundleJSON(ds *Dataset, path string, raw []byte) error {
 	if bundle.Schema != BundleSchemaVersion {
 		return fmt.Errorf("%s: unsupported bundle schema %q (expected %q)", path, bundle.Schema, BundleSchemaVersion)
 	}
-	if ds.Title == "" && bundle.Title != "" {
-		ds.Title = bundle.Title
+	if l.ds.Title == "" && bundle.Title != "" {
+		l.ds.Title = bundle.Title
 	}
-	ds.Notes = append(ds.Notes, bundle.Notes...)
+	l.ds.Notes = append(l.ds.Notes, bundle.Notes...)
+
 	bundleDir := filepath.Dir(path)
-	if err := loadBundleGlobals(ds, bundleDir, bundle); err != nil {
+	root, err := os.OpenRoot(bundleDir)
+	if err != nil {
+		return fmt.Errorf("%s: open bundle directory: %w", path, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := l.loadBundleGlobals(root, bundleDir, bundleInfo, bundle); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	if err := loadBundleRequests(ds, bundleDir, bundle.Requests); err != nil {
+	if err := l.loadBundleRequests(root, bundleDir, bundleInfo, bundle.Requests); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	for i := range bundle.SummaryRows {
@@ -381,7 +517,7 @@ func loadBundleJSON(ds *Dataset, path string, raw []byte) error {
 		if err := validateSummaryRow(&row); err != nil {
 			return fmt.Errorf("%s: summary_rows[%d]: %w", path, i, err)
 		}
-		ds.Artifacts = append(ds.Artifacts, LoadedArtifact{
+		l.ds.Artifacts = append(l.ds.Artifacts, LoadedArtifact{
 			Source:  path,
 			Kind:    "summary_row",
 			Label:   row.Label,
@@ -391,116 +527,92 @@ func loadBundleJSON(ds *Dataset, path string, raw []byte) error {
 	return nil
 }
 
-func loadBundleGlobals(ds *Dataset, bundleDir string, bundle Bundle) error {
+func (l *loaderState) loadBundleGlobals(root *os.Root, bundleDir string, bundleInfo os.FileInfo, bundle Bundle) error {
 	for _, rel := range bundle.StatsProjects {
-		full, err := resolveBundleRelativePath(bundleDir, rel)
-		if err != nil {
-			return err
-		}
-		if err := loadJSONFile(ds, full, "", ""); err != nil {
+		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, "", "", "stats_project"); err != nil {
 			return err
 		}
 	}
 	for _, rel := range bundle.StatsAgents {
-		full, err := resolveBundleRelativePath(bundleDir, rel)
-		if err != nil {
-			return err
-		}
-		if err := loadJSONFile(ds, full, "", ""); err != nil {
+		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, "", "", "stats_agents"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func loadBundleRequests(ds *Dataset, bundleDir string, entries []BundleRequestEntry) error {
+func (l *loaderState) loadBundleRequests(root *os.Root, bundleDir string, bundleInfo os.FileInfo, entries []BundleRequestEntry) error {
 	for _, entry := range entries {
 		if entry.StatsRequest != "" {
-			full, err := resolveBundleRelativePath(bundleDir, entry.StatsRequest)
-			if err != nil {
-				return err
-			}
-			if err := loadJSONFile(ds, full, entry.Label, entry.Outcome); err != nil {
+			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, entry.StatsRequest, entry.Label, entry.Outcome, "stats_request"); err != nil {
 				return err
 			}
 		}
 		for _, rel := range entry.StatsWindows {
-			full, err := resolveBundleRelativePath(bundleDir, rel)
-			if err != nil {
-				return err
-			}
-			if err := loadJSONFile(ds, full, entry.Label, entry.Outcome); err != nil {
+			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, entry.Outcome, "stats_request"); err != nil {
 				return err
 			}
 		}
 		for _, rel := range entry.StatsTasks {
-			full, err := resolveBundleRelativePath(bundleDir, rel)
-			if err != nil {
-				return err
-			}
-			if err := loadJSONFile(ds, full, entry.Label, ""); err != nil {
+			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, "", "stats_task"); err != nil {
 				return err
 			}
 		}
 		if entry.StatsAgents != "" {
-			full, err := resolveBundleRelativePath(bundleDir, entry.StatsAgents)
-			if err != nil {
-				return err
-			}
-			if err := loadJSONFile(ds, full, entry.Label, ""); err != nil {
+			if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, entry.StatsAgents, entry.Label, "", "stats_agents"); err != nil {
 				return err
 			}
 		}
-		if err := loadBundleRequestHistory(ds, bundleDir, entry); err != nil {
+		if err := l.loadBundleRequestHistory(root, bundleDir, bundleInfo, entry); err != nil {
 			return err
 		}
-		if entry.SummaryFallback != nil {
-			row := *entry.SummaryFallback
-			if row.Label == "" {
-				row.Label = entry.Label
-			}
-			if row.Outcome == "" {
-				row.Outcome = entry.Outcome
-			}
-			if err := validateSummaryRow(&row); err != nil {
-				return err
-			}
-			ds.Artifacts = append(ds.Artifacts, LoadedArtifact{
-				Source:  bundleDir,
-				Kind:    "summary_row",
-				Label:   row.Label,
-				Summary: &row,
-			})
+		if err := l.appendBundleSummaryFallback(bundleDir, entry); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func loadBundleRequestHistory(ds *Dataset, bundleDir string, entry BundleRequestEntry) error {
+func (l *loaderState) loadBundleRequestHistory(root *os.Root, bundleDir string, bundleInfo os.FileInfo, entry BundleRequestEntry) error {
 	for _, rel := range entry.Reviews {
-		full, err := resolveBundleRelativePath(bundleDir, rel)
-		if err != nil {
-			return err
-		}
-		if err := loadJSONFile(ds, full, entry.Label, ""); err != nil {
+		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, "", "reviews"); err != nil {
 			return err
 		}
 	}
 	for _, rel := range entry.Transitions {
-		full, err := resolveBundleRelativePath(bundleDir, rel)
-		if err != nil {
-			return err
-		}
-		if err := loadJSONFile(ds, full, entry.Label, ""); err != nil {
+		if err := l.loadBundleDataRef(root, bundleDir, bundleInfo, rel, entry.Label, "", "transitions"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func loadSummaryTableFile(ds *Dataset, path string) error {
-	data, err := readBoundedRegularFile(path)
-	if err != nil {
+func (l *loaderState) appendBundleSummaryFallback(bundleDir string, entry BundleRequestEntry) error {
+	if entry.SummaryFallback == nil {
+		return nil
+	}
+	row := *entry.SummaryFallback
+	if row.Label == "" {
+		row.Label = entry.Label
+	}
+	if row.Outcome == "" {
+		row.Outcome = entry.Outcome
+	}
+	if err := validateSummaryRow(&row); err != nil {
+		return err
+	}
+	l.ds.Artifacts = append(l.ds.Artifacts, LoadedArtifact{
+		Source:  bundleDir,
+		Kind:    "summary_row",
+		Label:   row.Label,
+		Summary: &row,
+	})
+	return nil
+}
+
+func (l *loaderState) loadSummaryTableFile(path string) error {
+	data, _, skipped, err := l.readBoundedRegularFile(path)
+	if err != nil || skipped {
 		return err
 	}
 	rows, err := ParseSummaryTable(bytes.NewReader(data))
@@ -509,7 +621,7 @@ func loadSummaryTableFile(ds *Dataset, path string) error {
 	}
 	for i := range rows {
 		row := rows[i]
-		ds.Artifacts = append(ds.Artifacts, LoadedArtifact{
+		l.ds.Artifacts = append(l.ds.Artifacts, LoadedArtifact{
 			Source:  path,
 			Kind:    "summary_row",
 			Label:   row.Label,
@@ -540,7 +652,6 @@ func ParseSummaryTable(r io.Reader) ([]SummaryRequestInput, error) {
 		for i := range parts {
 			parts[i] = strings.TrimSpace(parts[i])
 		}
-		// Skip optional header row.
 		if lineNo == 1 && isSummaryHeader(parts) {
 			continue
 		}

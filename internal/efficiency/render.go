@@ -151,21 +151,18 @@ func writeRequestsSection(b *strings.Builder, report *AnalysisReport, md bool) {
 	}
 	writeSectionHeading(b, "2. Сводка по запросам", md)
 	if md {
-		fmt.Fprintln(b, "| Запрос | Исход | Раунды revmux | Возвраты | Ходы ACP (коорд./разраб.) | total_tokens | cached_read (% от total) | Остаток (total - cached_read) | Доля разраб. (total) | Стоимость |")
+		fmt.Fprintln(b, "| Запрос | Исход | Раунды revmux | Возвраты | Ходы ACP (коорд./разраб.) | total_tokens | cached_read (% от total) | Разность (total - cached_read) | Доля разраб. (total) | Стоимость |")
 		fmt.Fprintln(b, "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
 		for _, r := range report.Requests {
-			roundsStr := "нет данных"
-			if r.Reviews.RoundsKnown {
-				roundsStr = strconv.Itoa(r.Reviews.RoundsRecorded)
-			}
+			roundsStr := formatRequestRoundsShort(r.Reviews)
 			cachedCell := formatCounterShort(r.Usage.CachedReadTokens)
 			if r.Derived.CachedReadShareOfTotal != nil {
 				cachedCell = fmt.Sprintf("%s (%.2f%%)", cachedCell, 100**r.Derived.CachedReadShareOfTotal)
 			}
 			fmt.Fprintf(b, "| %s | %s | %s | %s | %d (%d / %d) | %s | %s | %s | %s | %s |\n",
-				escapeMDCell(r.Label), escapeMDCell(r.Outcome), roundsStr, formatOptionalInt(r.CardReturns),
+				escapeMDCell(r.Label), escapeMDCell(r.Outcome), escapeMDCell(roundsStr), formatOptionalInt(r.CardReturns),
 				r.Usage.ACPTurns, r.Coordinator.Usage.ACPTurns, r.Developer.Usage.ACPTurns,
-				formatCounterShort(r.Usage.TotalTokens), cachedCell, formatOptionalInt64(r.Derived.NonCachedReadRemainder),
+				formatCounterShort(r.Usage.TotalTokens), escapeMDCell(cachedCell), formatOptionalInt64(r.Derived.NonCachedReadRemainder),
 				formatOptionalPercent(r.DevTokenShare), escapeMDCell(formatCostInline(r.Usage.Cost)))
 		}
 		tot := report.Totals
@@ -183,9 +180,10 @@ func writeRequestsSection(b *strings.Builder, report *AnalysisReport, md bool) {
 			devT = dev.Usage.ACPTurns
 			devShare = dev.TotalTokensShare
 		}
-		fmt.Fprintf(b, "| **Итого (%d)** | закрыто: %d, блок.: %d | %d | %d | %d (%d / %d) | %s | %s | %s | %s | %s |\n",
-			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.RevmuxRounds, tot.CardReturns,
-			tot.Usage.ACPTurns, coordT, devT, formatCounterShort(tot.Usage.TotalTokens), totCached,
+		totRoundsStr := formatTotalRoundsShort(tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.RevmuxRoundsComplete)
+		fmt.Fprintf(b, "| **Итого (%d)** | закрыто: %d, блок.: %d | %s | %d | %d (%d / %d) | %s | %s | %s | %s | %s |\n",
+			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, escapeMDCell(totRoundsStr), tot.CardReturns,
+			tot.Usage.ACPTurns, coordT, devT, formatCounterShort(tot.Usage.TotalTokens), escapeMDCell(totCached),
 			formatOptionalInt64(tot.Derived.NonCachedReadRemainder), formatOptionalPercent(devShare),
 			escapeMDCell(formatCostInline(tot.Usage.Cost)))
 	} else {
@@ -193,28 +191,46 @@ func writeRequestsSection(b *strings.Builder, report *AnalysisReport, md bool) {
 			writeRequestTextBlock(b, r)
 		}
 		tot := report.Totals
-		fmt.Fprintf(b, "ИТОГО (%d запросов; закрыто=%d, блокировка=%d): ходов ACP=%d, раундов revmux=%d, возвратов=%d, total_tokens=%s, cached_read=%s (%s), остаток=%s, стоимость=%s.\n",
-			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.Usage.ACPTurns, tot.RevmuxRounds, tot.CardReturns,
+		totRoundsStr := formatTotalRoundsShort(tot.RevmuxRounds, tot.RevmuxRoundsKnown, tot.RevmuxRoundsComplete)
+		fmt.Fprintf(b, "ИТОГО (%d запросов; закрыто=%d, блокировка=%d): ходов ACP=%d, раундов revmux=%s, возвратов=%d, total_tokens=%s, cached_read=%s (%s), разность=%s, стоимость=%s.\n",
+			tot.Requests, tot.ClosedRequests, tot.BlockedRequests, tot.Usage.ACPTurns, totRoundsStr, tot.CardReturns,
 			formatCounterShort(tot.Usage.TotalTokens), formatCounterShort(tot.Usage.CachedReadTokens),
 			formatOptionalPercent(tot.Derived.CachedReadShareOfTotal), formatOptionalInt64(tot.Derived.NonCachedReadRemainder),
 			formatCostInline(tot.Usage.Cost))
 	}
-	fmt.Fprintf(b, "\nПримечание: %s\n", nonCachedRemainderNote)
+	fmt.Fprintf(b, "\nПримечание: %s\n", sanitizeInline(report.Totals.Derived.RemainderNote))
+}
+
+func formatRequestRoundsShort(rv RequestReviewView) string {
+	if !rv.RoundsKnown {
+		return "нет данных"
+	}
+	if !rv.RoundsComplete {
+		return fmt.Sprintf("наблюдаемо %d (неполн.)", rv.RoundsRecorded)
+	}
+	return strconv.Itoa(rv.RoundsRecorded)
+}
+
+func formatTotalRoundsShort(total, known int, complete bool) string {
+	if known == 0 {
+		return "нет данных"
+	}
+	if !complete {
+		return fmt.Sprintf("наблюдаемо %d (неполн.)", total)
+	}
+	return strconv.Itoa(total)
 }
 
 func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
-	roundsStr := "нет данных"
-	if r.Reviews.RoundsKnown {
-		roundsStr = strconv.Itoa(r.Reviews.RoundsRecorded)
-		if r.Reviews.TotalExecDurationMS != nil {
-			roundsStr += fmt.Sprintf(" (выполнение %s)", formatOptionalDurationMS(r.Reviews.TotalExecDurationMS))
-		}
+	roundsStr := formatRequestRoundsShort(r.Reviews)
+	if r.Reviews.RoundsKnown && r.Reviews.TotalExecDurationMS != nil {
+		roundsStr += fmt.Sprintf(" (выполнение %s)", formatOptionalDurationMS(r.Reviews.TotalExecDurationMS))
 	}
 	fmt.Fprintf(b, "- %s [%s | %s]: ходы ACP=%d (коорд.=%d, разраб.=%d), раунды revmux=%s, возвраты=%s\n",
 		sanitizeInline(r.Label), sanitizeInline(r.Outcome), sanitizeInline(r.SourceKind),
 		r.Usage.ACPTurns, r.Coordinator.Usage.ACPTurns, r.Developer.Usage.ACPTurns,
 		roundsStr, formatOptionalInt(r.CardReturns))
-	fmt.Fprintf(b, "  токены: total=%s, cached_read=%s (%s), остаток=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s\n",
+	fmt.Fprintf(b, "  токены: total=%s, cached_read=%s (%s), разность=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s\n",
 		formatCounterShort(r.Usage.TotalTokens), formatCounterShort(r.Usage.CachedReadTokens),
 		formatOptionalPercent(r.Derived.CachedReadShareOfTotal), formatOptionalInt64(r.Derived.NonCachedReadRemainder),
 		formatCounterShort(r.Usage.InputTokens), formatCounterShort(r.Usage.OutputTokens),
@@ -232,7 +248,7 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 	}
 	if r.ReworkAttribution.ReworkWindowSliceUsage != nil {
 		rw := r.ReworkAttribution.ReworkWindowSliceUsage
-		fmt.Fprintf(b, "  период исправлений (оконный срез): ходы=%d, total_tokens=%s, cached_read=%s, стоимость=%s\n",
+		fmt.Fprintf(b, "  оценка окна после раунда 1 (может включать и иные ходы): ходы=%d, total_tokens=%s, cached_read=%s, стоимость=%s\n",
 			rw.ACPTurns, formatCounterShort(rw.TotalTokens), formatCounterShort(rw.CachedReadTokens), formatCostInline(rw.Cost))
 	}
 }
@@ -240,7 +256,7 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 	writeSectionHeading(b, "3. Вклад ролей (координатор vs разработчик)", md)
 	if md {
-		fmt.Fprintln(b, "| Роль | Ходы ACP (доля) | model_calls | input | output | cached_read (% от total) | cached_write | thought | total_tokens (доля) | Остаток (total - cached_read) | Среднее total/ход | Стоимость |")
+		fmt.Fprintln(b, "| Роль | Ходы ACP (доля) | model_calls | input | output | cached_read (% от total) | cached_write | thought | total_tokens (доля) | Разность (total - cached_read) | Среднее total/ход | Стоимость |")
 		fmt.Fprintln(b, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
 		for _, r := range report.Roles {
 			cachedCell := formatCounterShort(r.Usage.CachedReadTokens)
@@ -259,7 +275,7 @@ func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 		return
 	}
 	for _, r := range report.Roles {
-		fmt.Fprintf(b, "- %s: ходы=%d (%s), total_tokens=%s (доля %s, среднее %s/ход), cached_read=%s (%s), остаток=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s",
+		fmt.Fprintf(b, "- %s: ходы=%d (%s), total_tokens=%s (доля %s, среднее %s/ход), cached_read=%s (%s), разность=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s",
 			roleLabelRU(r.Role), r.Usage.ACPTurns, formatOptionalPercent(r.TurnShare),
 			formatCounterShort(r.Usage.TotalTokens), formatOptionalPercent(r.TotalTokensShare),
 			formatOptionalFloat(r.Derived.AvgTotalTokensPerTurn, 0), formatCounterShort(r.Usage.CachedReadTokens),
@@ -328,8 +344,12 @@ func writeStagesAndReviewsSection(b *strings.Builder, report *AnalysisReport, md
 	}
 
 	rs := report.ReviewSummary
-	fmt.Fprintf(b, "- Раунды revmux: всего=%d (по %d запросам; подробная история есть по %d запросам), passed=%d, failed=%d, degraded=%d, error/interrupted=%d, повторы=%d, суммарно gating_count=%d, суммарная длительность выполнения=%s (известна для %d раундов).\n",
-		rs.TotalRounds, rs.RequestsWithRoundCount, rs.RequestsWithDetail, rs.PassedRounds, rs.FailedRounds,
+	roundsHeader := fmt.Sprintf("всего=%d", rs.TotalRounds)
+	if !rs.RoundsComplete && rs.RequestsWithRoundCount > 0 {
+		roundsHeader = fmt.Sprintf("наблюдаемо=%d (неполная выгрузка по %d из %d запросов)", rs.TotalRounds, rs.IncompleteRequests, rs.RequestsWithRoundCount)
+	}
+	fmt.Fprintf(b, "- Раунды revmux: %s (по %d запросам; подробная история есть по %d запросам), passed=%d, failed=%d, degraded=%d, error/interrupted=%d, повторы=%d, суммарно gating_count=%d, суммарная длительность выполнения=%s (известна для %d раундов).\n",
+		roundsHeader, rs.RequestsWithRoundCount, rs.RequestsWithDetail, rs.PassedRounds, rs.FailedRounds,
 		rs.DegradedRounds, rs.ErrorOrInterrupted, rs.RetryRounds, rs.TotalGatingFindings,
 		formatOptionalDurationMS(rs.TotalExecDurationMS), rs.KnownExecDurationCnt)
 	fmt.Fprintf(b, "- %s\n", sanitizeInline(rs.RevmuxTokensNote))
@@ -358,7 +378,7 @@ func writeStagesAndReviewsSection(b *strings.Builder, report *AnalysisReport, md
 			fmt.Fprintf(b, "  Атрибуция исправлений для «%s»: %s\n", sanitizeInline(r.Label), sanitizeInline(r.ReworkAttribution.MethodNote))
 			if r.ReworkAttribution.ReworkWindowSliceUsage != nil {
 				rw := r.ReworkAttribution.ReworkWindowSliceUsage
-				fmt.Fprintf(b, "  - Оконный срез после раунда 1: ходы=%d, total_tokens=%s, cached_read=%s, стоимость=%s\n",
+				fmt.Fprintf(b, "  - Оценка окна после раунда 1 (может включать и иные ходы): ходы=%d, total_tokens=%s, cached_read=%s, стоимость=%s\n",
 					rw.ACPTurns, formatCounterShort(rw.TotalTokens), formatCounterShort(rw.CachedReadTokens), formatCostInline(rw.Cost))
 			}
 			if r.ReworkAttribution.ReworkedCardsDevUsage != nil {
@@ -547,6 +567,9 @@ func formatCounterShort(c UsageCounter) string {
 		return fmt.Sprintf("нет данных (0/%d)", c.TotalTurns)
 	}
 	val := formatInt64(*c.Total)
+	if c.CoverageUnknown {
+		return fmt.Sprintf("%s (покр. неизв.)", val)
+	}
 	if c.MissingTurns > 0 {
 		return fmt.Sprintf("%s (неполн. %d/%d)", val, c.ReportedTurns, c.TotalTurns)
 	}

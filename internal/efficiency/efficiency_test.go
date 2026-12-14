@@ -202,6 +202,16 @@ func assertPilotTotals(t *testing.T, rep *efficiency.AnalysisReport) {
 	if rep.Totals.Usage.CachedReadTokens.Total == nil || *rep.Totals.Usage.CachedReadTokens.Total != 274712287 {
 		t.Fatalf("expected cached_read_tokens=274712287, got %+v", rep.Totals.Usage.CachedReadTokens)
 	}
+	// Goal guarantees full coverage ONLY for total_tokens; cached_read_tokens coverage must remain explicitly unknown.
+	if !rep.Totals.Usage.CachedReadTokens.CoverageUnknown || rep.Totals.Usage.CachedReadTokens.ReportedTurns != 0 {
+		t.Fatalf("cached_read_tokens must not claim 80/80 coverage: %+v", rep.Totals.Usage.CachedReadTokens)
+	}
+	if rep.Totals.Derived.CachedReadCoverageKnown {
+		t.Fatalf("expected Derived.CachedReadCoverageKnown=false on pilot summary")
+	}
+	if strings.Contains(rep.Completeness.CachedReadCoverage, "80/80") || !strings.Contains(rep.Completeness.CachedReadCoverage, "неизвестно") {
+		t.Fatalf("Completeness.CachedReadCoverage must report unknown coverage, got %q", rep.Completeness.CachedReadCoverage)
+	}
 	if rep.Totals.Derived.NonCachedReadRemainder == nil || *rep.Totals.Derived.NonCachedReadRemainder != 6963715 {
 		t.Fatalf("expected remainder=6963715, got %+v", rep.Totals.Derived.NonCachedReadRemainder)
 	}
@@ -283,7 +293,92 @@ func assertPilotRepeatability(t *testing.T, psvPath string, rep *efficiency.Anal
 // turns or tokens, while adjacent non-overlapping windows sum exactly once.
 func TestAntiDoubleCountingAcrossScopesAndWindows(t *testing.T) {
 	assertFullExampleNoDoubleCount(t)
+	assertRepeatedReworkFileAndSummaryDedup(t)
+	assertPartialSubWindowOverlapRefused(t)
 	assertWindowOverlapAndAdjacency(t)
+}
+
+func assertRepeatedReworkFileAndSummaryDedup(t *testing.T) {
+	t.Helper()
+	// 1. Passing both bundle dir and one of its referenced sub-window files must NOT double rework usage.
+	fullDir := filepath.Join(repoRoot(t), "docs/experiments/agent-efficiency/examples/full-telemetry")
+	reworkFile := filepath.Join(fullDir, "stats-request-b-rework.json")
+	ds, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{fullDir, reworkFile}})
+	if err != nil {
+		t.Fatalf("Load duplicate rework input failed: %v", err)
+	}
+	rep, err := efficiency.Analyze(ds)
+	if err != nil {
+		t.Fatalf("Analyze duplicate rework input failed: %v", err)
+	}
+	var reqB *efficiency.RequestAnalysis
+	for i := range rep.Requests {
+		if rep.Requests[i].RequestID == "33333333-3333-4333-8333-333333333333" {
+			reqB = &rep.Requests[i]
+		}
+	}
+	if reqB == nil || reqB.ReworkAttribution.ReworkWindowSliceUsage == nil {
+		t.Fatalf("expected rework window attribution on request B")
+	}
+	rw := reqB.ReworkAttribution.ReworkWindowSliceUsage
+	if rw.ACPTurns != 3 || *rw.TotalTokens.Total != 3270000 || len(rw.Cost.ByCurrency) != 1 || math.Abs(*rw.Cost.ByCurrency[0].Total-1.45) > 1e-9 {
+		t.Fatalf("duplicate rework file doubled window usage: turns=%d total=%+v cost=%+v", rw.ACPTurns, rw.TotalTokens, rw.Cost)
+	}
+
+	// 2. Passing the same --summary-table twice (and a separate copied file with the same rows) must stay at 4 requests / 281,676,002.
+	psvPath := filepath.Join(repoRoot(t), "docs/experiments/agent-efficiency/pilot-four-requests.psv")
+	psvBytes, err := os.ReadFile(psvPath) // #nosec G304 -- Checked-in fixture path from repoRoot.
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyPSV := filepath.Join(t.TempDir(), "pilot-copy.psv")
+	if err := os.WriteFile(copyPSV, psvBytes, 0o600); err != nil { // #nosec G703 -- Isolated test path inside t.TempDir().
+		t.Fatal(err)
+	}
+	dsDup, err := efficiency.Load(efficiency.LoadOptions{SummaryTables: []string{psvPath, psvPath, copyPSV}})
+	if err != nil {
+		t.Fatalf("Load duplicate summary tables failed: %v", err)
+	}
+	repDup, err := efficiency.Analyze(dsDup)
+	if err != nil {
+		t.Fatalf("Analyze duplicate summary tables failed: %v", err)
+	}
+	if repDup.Totals.Requests != 4 || repDup.Totals.Usage.ACPTurns != 80 || *repDup.Totals.Usage.TotalTokens.Total != 281676002 {
+		t.Fatalf("duplicate summary table doubled totals: reqs=%d turns=%d total=%+v", repDup.Totals.Requests, repDup.Totals.Usage.ACPTurns, repDup.Totals.Usage.TotalTokens)
+	}
+	if !hasWarningCode(repDup.Warnings, "duplicate_summary_input") {
+		t.Fatalf("expected duplicate_summary_input warning for copied summary table, got %+v", repDup.Warnings)
+	}
+}
+
+func assertPartialSubWindowOverlapRefused(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	reqID := "77777777-7777-4777-8777-777777777777"
+	full := makeMinimalRequestReport(reqID, "", "", "2026-12-14T13:00:00Z", 8, 8000)
+	full.Window.From = nil
+	full.Window.To = nil
+	sub1 := makeMinimalRequestReport(reqID, "2026-12-14T11:05:00Z", "2026-12-14T11:20:00Z", "2026-12-14T13:00:00Z", 2, 2000)
+	sub2 := makeMinimalRequestReport(reqID, "2026-12-14T11:10:00Z", "2026-12-14T11:30:00Z", "2026-12-14T13:00:00Z", 3, 3000)
+	rev := domain.RequestReview{
+		ID: "eeee1111-1111-4111-8111-111111111111", RequestID: reqID, Round: 1, Cycle: 1,
+		RevmuxTask: "t", RevmuxRun: "r", Profile: "hybrid", State: domain.RequestReviewFailed,
+		BaseRevision: "0001", HeadRevision: "0002", Cards: []domain.VerifiedCard{}, Verification: "v",
+		RequestedBy: "coordinator", GatingCount: 1, Findings: []domain.RequestReviewFinding{},
+		CreatedAt: "2026-12-14T11:00:00Z", StartedAt: "2026-12-14T11:00:10Z", FinishedAt: "2026-12-14T11:05:00Z",
+	}
+	writeJSONFile(t, filepath.Join(dir, "full.json"), full)
+	writeJSONFile(t, filepath.Join(dir, "sub1.json"), sub1)
+	writeJSONFile(t, filepath.Join(dir, "sub2.json"), sub2)
+	writeJSONFile(t, filepath.Join(dir, "rev1.json"), rev)
+
+	rep := loadAndAnalyzeDir(t, dir)
+	if !hasWarningCode(rep.Warnings, "scope_overlap") {
+		t.Fatalf("expected scope_overlap warning for overlapping sub-windows, got %+v", rep.Warnings)
+	}
+	if len(rep.Requests) != 1 || rep.Requests[0].ReworkAttribution.ReworkWindowSliceUsage != nil {
+		t.Fatalf("partially overlapping post-round-1 sub-windows must not be summed: %+v", rep.Requests[0].ReworkAttribution)
+	}
 }
 
 func assertFullExampleNoDoubleCount(t *testing.T) {
@@ -387,20 +482,85 @@ func TestIncompleteTelemetryOverflowCurrenciesAndPagination(t *testing.T) {
 		rep.Totals.Usage.Cost.ByCurrency[1].Currency != "USD" {
 		t.Fatalf("currencies not separated cleanly: %+v", rep.Totals.Usage.Cost.ByCurrency)
 	}
-	// Truncated pagination warning (next_after=2) must be emitted.
+	// Truncated pagination warning (next_after=2) must be emitted and mark reviews incomplete.
 	if !hasWarningCode(rep.Warnings, "incomplete_review_pagination") {
 		t.Fatalf("expected incomplete_review_pagination warning, got %+v", rep.Warnings)
+	}
+	if rep.ReviewSummary.RoundsComplete || rep.Totals.RevmuxRoundsComplete || rep.ReviewSummary.IncompleteRequests != 1 {
+		t.Fatalf("truncated review pagination must not be marked complete: summary=%+v totals=%+v", rep.ReviewSummary, rep.Totals)
 	}
 	// Degraded round + retry_of must be counted.
 	if rep.ReviewSummary.DegradedRounds != 1 || rep.ReviewSummary.RetryRounds != 1 {
 		t.Fatalf("unexpected review summary: %+v", rep.ReviewSummary)
 	}
-	// Rendered output must distinguish explicit 0 cached_write from null thought_tokens and show EUR and USD separately.
+	// Rendered output must distinguish explicit 0 cached_write from null thought_tokens, show EUR and USD separately, and mark incomplete observed rounds.
 	text := efficiency.FormatText(rep)
-	for _, want := range []string{"переполнение", "EUR 0.4500", "USD 1.8000", "cached_write=0 (неполн. 1/6)", "thought=нет данных (0/6)", "incomplete_review_pagination"} {
+	for _, want := range []string{"переполнение", "EUR 0.4500", "USD 1.8000", "cached_write=0 (неполн. 1/6)", "thought=нет данных (0/6)", "incomplete_review_pagination", "наблюдаемо 2 (неполн.)"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("rendered text missing %q:\n%s", want, text)
 		}
+	}
+}
+
+// TestRoundOneBoundaryAndIncompleteCohorts verifies that post-round-1 window
+// attribution requires a real round 1 (not round 2 or a passed round 1), and
+// requests with incomplete review history are excluded from exact round cohorts.
+func TestRoundOneBoundaryAndIncompleteCohorts(t *testing.T) {
+	// 1. Only round 2 present (round 1 missing) -> must NOT attribute window after round 2 as post-round-1 rework.
+	dirMissingR1 := t.TempDir()
+	reqID1 := "88888888-8888-4888-8888-888888888881"
+	full1 := makeMinimalRequestReport(reqID1, "", "", "2026-12-14T13:00:00Z", 5, 5000)
+	full1.Window.From, full1.Window.To = nil, nil
+	subAfterR2 := makeMinimalRequestReport(reqID1, "2026-12-14T11:20:00Z", "2026-12-14T11:40:00Z", "2026-12-14T13:00:00Z", 2, 2000)
+	rev2Only := domain.RequestReview{
+		ID: "ffff2222-2222-4222-8222-222222222222", RequestID: reqID1, Round: 2, Cycle: 2,
+		RevmuxTask: "t", RevmuxRun: "r2", Profile: "hybrid-final", State: domain.RequestReviewFailed,
+		BaseRevision: "0001", HeadRevision: "0002", Cards: []domain.VerifiedCard{}, Verification: "v",
+		RequestedBy: "coordinator", GatingCount: 1, Findings: []domain.RequestReviewFinding{},
+		CreatedAt: "2026-12-14T11:10:00Z", StartedAt: "2026-12-14T11:10:10Z", FinishedAt: "2026-12-14T11:20:00Z",
+	}
+	writeJSONFile(t, filepath.Join(dirMissingR1, "full.json"), full1)
+	writeJSONFile(t, filepath.Join(dirMissingR1, "sub.json"), subAfterR2)
+	writeJSONFile(t, filepath.Join(dirMissingR1, "rev2.json"), rev2Only)
+	repMissing := loadAndAnalyzeDir(t, dirMissingR1)
+	if repMissing.Requests[0].ReworkAttribution.ReworkWindowSliceUsage != nil {
+		t.Fatalf("must not attribute window after round 2 when round 1 is missing: %+v", repMissing.Requests[0].ReworkAttribution)
+	}
+	if repMissing.Requests[0].Reviews.RoundsComplete {
+		t.Fatalf("missing round 1 must mark RoundsComplete=false")
+	}
+
+	// 2. Round 1 passed -> must NOT attribute subsequent window as rework after review rejection.
+	dirPassedR1 := t.TempDir()
+	reqID2 := "88888888-8888-4888-8888-888888888882"
+	full2 := makeMinimalRequestReport(reqID2, "", "", "2026-12-14T13:00:00Z", 4, 4000)
+	full2.Window.From, full2.Window.To = nil, nil
+	full2.Flow.State = "done"
+	subAfterPass := makeMinimalRequestReport(reqID2, "2026-12-14T11:05:00Z", "2026-12-14T11:10:00Z", "2026-12-14T13:00:00Z", 1, 500)
+	rev1Pass := domain.RequestReview{
+		ID: "ffff1111-1111-4111-8111-111111111111", RequestID: reqID2, Round: 1, Cycle: 1,
+		RevmuxTask: "t", RevmuxRun: "r1", Profile: "hybrid", State: domain.RequestReviewPassed,
+		BaseRevision: "0001", HeadRevision: "0002", Cards: []domain.VerifiedCard{}, Verification: "v",
+		RequestedBy: "coordinator", GatePassed: true, Findings: []domain.RequestReviewFinding{},
+		CreatedAt: "2026-12-14T11:00:00Z", StartedAt: "2026-12-14T11:00:05Z", FinishedAt: "2026-12-14T11:05:00Z",
+	}
+	writeJSONFile(t, filepath.Join(dirPassedR1, "full.json"), full2)
+	writeJSONFile(t, filepath.Join(dirPassedR1, "sub.json"), subAfterPass)
+	writeJSONFile(t, filepath.Join(dirPassedR1, "rev1.json"), rev1Pass)
+	repPass := loadAndAnalyzeDir(t, dirPassedR1)
+	if repPass.Requests[0].ReworkAttribution.ReworkWindowSliceUsage != nil {
+		t.Fatalf("must not attribute window after passed round 1 as rework: %+v", repPass.Requests[0].ReworkAttribution)
+	}
+
+	// 3. Combining closed 1-round request with an incomplete-review request must exclude the incomplete request from exact cohorts (so CohortCompare stays nil).
+	dirMixed := t.TempDir()
+	writeJSONFile(t, filepath.Join(dirMixed, "req1.json"), full2)
+	writeJSONFile(t, filepath.Join(dirMixed, "rev1.json"), rev1Pass)
+	writeJSONFile(t, filepath.Join(dirMixed, "req2.json"), full1)
+	writeJSONFile(t, filepath.Join(dirMixed, "rev2.json"), rev2Only)
+	repMixed := loadAndAnalyzeDir(t, dirMixed)
+	if repMixed.CohortCompare != nil {
+		t.Fatalf("incomplete-review request must not populate exact multi-round cohort: %+v", repMixed.CohortCompare)
 	}
 }
 
@@ -426,16 +586,8 @@ func TestEdgeCasesOverflowPathTraversalAndStandaloneScopes(t *testing.T) {
 		t.Fatalf("expected int64 overflow protection, got %+v", rep.Totals.Usage.TotalTokens)
 	}
 
-	// 2. Bundle path traversal outside bundle directory must be rejected.
-	travDir := t.TempDir()
-	badBundle := efficiency.Bundle{
-		Schema:        efficiency.BundleSchemaVersion,
-		StatsProjects: []string{"../escape.json"},
-	}
-	writeJSONFile(t, filepath.Join(travDir, "bundle.json"), badBundle)
-	if _, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{filepath.Join(travDir, "bundle.json")}}); err == nil {
-		t.Fatalf("expected error on bundle path traversal")
-	}
+	// 2. Bundle path traversal, self-recursion, nested bundles, wrong kind, and intermediate directory symlinks must all be rejected.
+	assertBundleSecurityGuards(t)
 
 	// 3. Standalone stats agents report must analyze cleanly without request files.
 	agentFile := filepath.Join(repoRoot(t), "docs/experiments/agent-efficiency/examples/full-telemetry/stats-agents.json")
@@ -449,6 +601,63 @@ func TestEdgeCasesOverflowPathTraversalAndStandaloneScopes(t *testing.T) {
 	}
 	if repAgent.Totals.Usage.ACPTurns != 13 || len(repAgent.Models) != 2 || !repAgent.ModelsConfounded {
 		t.Fatalf("standalone stats agents analysis mismatch: turns=%d models=%d confounded=%v", repAgent.Totals.Usage.ACPTurns, len(repAgent.Models), repAgent.ModelsConfounded)
+	}
+}
+
+func assertBundleSecurityGuards(t *testing.T) {
+	t.Helper()
+	// a) Relative path traversal outside bundle directory.
+	travDir := t.TempDir()
+	writeJSONFile(t, filepath.Join(travDir, "bundle.json"), efficiency.Bundle{
+		Schema:        efficiency.BundleSchemaVersion,
+		StatsProjects: []string{"../escape.json"},
+	})
+	if _, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{filepath.Join(travDir, "bundle.json")}}); err == nil {
+		t.Fatalf("expected error on bundle path traversal")
+	}
+
+	// b) Self-recursive bundle reference via stats_request must fail explicitly even when other valid entries exist.
+	recDir := t.TempDir()
+	writeJSONFile(t, filepath.Join(recDir, "bundle.json"), efficiency.Bundle{
+		Schema:   efficiency.BundleSchemaVersion,
+		Requests: []efficiency.BundleRequestEntry{{Label: "self", StatsRequest: "bundle.json"}},
+		SummaryRows: []efficiency.SummaryRequestInput{{
+			Label:       "valid",
+			Outcome:     "закрыт",
+			Coordinator: efficiency.SummaryRoleInput{ACPTurns: 1, TotalTokens: int64Ptr(100)},
+			Developer:   efficiency.SummaryRoleInput{ACPTurns: 1, TotalTokens: int64Ptr(200)},
+		}},
+	})
+	if _, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{filepath.Join(recDir, "bundle.json")}}); err == nil || !strings.Contains(err.Error(), "itself") {
+		t.Fatalf("expected explicit self-reference error on recursive bundle, got %v", err)
+	}
+
+	// c) Nested secondary bundle referenced as stats_request must be rejected.
+	nestedDir := t.TempDir()
+	writeJSONFile(t, filepath.Join(nestedDir, "other.json"), efficiency.Bundle{Schema: efficiency.BundleSchemaVersion})
+	writeJSONFile(t, filepath.Join(nestedDir, "bundle.json"), efficiency.Bundle{
+		Schema:   efficiency.BundleSchemaVersion,
+		Requests: []efficiency.BundleRequestEntry{{Label: "nested", StatsRequest: "other.json"}},
+	})
+	if _, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{filepath.Join(nestedDir, "bundle.json")}}); err == nil {
+		t.Fatalf("expected error on nested bundle inside stats_request")
+	}
+
+	// d) Intermediate directory symlink escaping bundle directory must be rejected.
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "req.json")
+	r := makeMinimalRequestReport("99999999-9999-4999-8999-999999999999", "2026-12-14T10:00:00Z", "2026-12-14T11:00:00Z", "2026-12-14T12:00:00Z", 1, 100)
+	writeJSONFile(t, outsideFile, r)
+	symBundleDir := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(symBundleDir, "linkdir")); err != nil {
+		t.Fatalf("create dir symlink: %v", err)
+	}
+	writeJSONFile(t, filepath.Join(symBundleDir, "bundle.json"), efficiency.Bundle{
+		Schema:   efficiency.BundleSchemaVersion,
+		Requests: []efficiency.BundleRequestEntry{{Label: "escape", StatsRequest: "linkdir/req.json"}},
+	})
+	if _, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{filepath.Join(symBundleDir, "bundle.json")}}); err == nil {
+		t.Fatalf("expected error on intermediate directory symlink escape inside bundle")
 	}
 }
 

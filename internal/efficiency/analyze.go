@@ -69,6 +69,7 @@ type analysisState struct {
 
 	buckets      map[string]*requestBucket
 	bucketOrder  []string
+	seenSummary  map[string]SummaryRequestInput
 	primaryModel []AgentGroupStats
 	roleAgents   map[string][]AgentGroupStats
 	warnings     []Warning
@@ -77,8 +78,9 @@ type analysisState struct {
 
 func newAnalysisState() *analysisState {
 	return &analysisState{
-		buckets:    make(map[string]*requestBucket),
-		roleAgents: make(map[string][]AgentGroupStats),
+		buckets:     make(map[string]*requestBucket),
+		seenSummary: make(map[string]SummaryRequestInput),
+		roleAgents:  make(map[string][]AgentGroupStats),
 	}
 }
 
@@ -103,6 +105,7 @@ func (s *analysisState) getBucket(key, requestID, label, outcomeHint string) *re
 
 func (s *analysisState) ingest(ds *Dataset) {
 	s.inputCount = len(ds.Artifacts)
+	s.notDouble = append(s.notDouble, ds.DedupNotes...)
 	for i := range ds.Artifacts {
 		art := ds.Artifacts[i]
 		switch art.Kind {
@@ -131,13 +134,58 @@ func (s *analysisState) ingest(ds *Dataset) {
 				b.transitions = append(b.transitions, tr)
 			}
 		case "summary_row":
-			s.summaryRowCount++
-			key := fmt.Sprintf("sum:%03d:%s", s.summaryRowCount, art.Summary.Label)
-			b := s.getBucket(key, "", art.Summary.Label, art.Summary.Outcome)
-			copied := art
-			b.summary = &copied
+			s.ingestSummaryRow(art)
 		}
 	}
+}
+
+func (s *analysisState) ingestSummaryRow(art LoadedArtifact) {
+	row := *art.Summary
+	norm := strings.ToLower(strings.TrimSpace(row.Label))
+	if prev, exists := s.seenSummary[norm]; exists {
+		if equalSummaryRow(prev, row) {
+			s.notDouble = append(s.notDouble, fmt.Sprintf("Повторная строка сводки «%s» пропущена без двойного учёта.", row.Label))
+			s.warnings = append(s.warnings, Warning{
+				Code:    "duplicate_summary_input",
+				Scope:   row.Label,
+				Message: fmt.Sprintf("Строка сводки «%s» встретилась повторно с теми же данными; дубликат пропущен без суммирования.", row.Label),
+			})
+		} else {
+			s.warnings = append(s.warnings, Warning{
+				Code:    "duplicate_summary_conflict",
+				Scope:   row.Label,
+				Message: fmt.Sprintf("Строка сводки «%s» встретилась повторно с отличающимися значениями; сохранена первая запись без суммирования.", row.Label),
+			})
+		}
+		return
+	}
+	s.seenSummary[norm] = row
+	s.summaryRowCount++
+	key := fmt.Sprintf("sum:%03d:%s", s.summaryRowCount, row.Label)
+	b := s.getBucket(key, "", row.Label, row.Outcome)
+	copied := art
+	b.summary = &copied
+}
+
+func equalSummaryRow(a, b SummaryRequestInput) bool {
+	eqPtr := func(x, y *int64) bool {
+		if x == nil && y == nil {
+			return true
+		}
+		if x == nil || y == nil {
+			return false
+		}
+		return *x == *y
+	}
+	return normalizeOutcome(a.Outcome) == normalizeOutcome(b.Outcome) &&
+		a.RevmuxRounds == b.RevmuxRounds &&
+		a.CardReturns == b.CardReturns &&
+		a.Coordinator.ACPTurns == b.Coordinator.ACPTurns &&
+		eqPtr(a.Coordinator.TotalTokens, b.Coordinator.TotalTokens) &&
+		eqPtr(a.Coordinator.CachedReadTokens, b.Coordinator.CachedReadTokens) &&
+		a.Developer.ACPTurns == b.Developer.ACPTurns &&
+		eqPtr(a.Developer.TotalTokens, b.Developer.TotalTokens) &&
+		eqPtr(a.Developer.CachedReadTokens, b.Developer.CachedReadTokens)
 }
 
 func (s *analysisState) buildProjects(report *AnalysisReport) {
@@ -229,11 +277,11 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 	row := b.summary.Summary
 	coordUsage := emptyUsage(row.Coordinator.ACPTurns)
 	coordUsage.TotalTokens = fullCounter(row.Coordinator.ACPTurns, row.Coordinator.TotalTokens)
-	coordUsage.CachedReadTokens = fullCounter(row.Coordinator.ACPTurns, row.Coordinator.CachedReadTokens)
+	coordUsage.CachedReadTokens = unknownCoverageCounter(row.Coordinator.ACPTurns, row.Coordinator.CachedReadTokens)
 
 	devUsage := emptyUsage(row.Developer.ACPTurns)
 	devUsage.TotalTokens = fullCounter(row.Developer.ACPTurns, row.Developer.TotalTokens)
-	devUsage.CachedReadTokens = fullCounter(row.Developer.ACPTurns, row.Developer.CachedReadTokens)
+	devUsage.CachedReadTokens = unknownCoverageCounter(row.Developer.ACPTurns, row.Developer.CachedReadTokens)
 
 	totalUsage := mergeUsage(coordUsage, devUsage)
 	cardReturns := row.CardReturns
@@ -252,6 +300,7 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 		Reviews: RequestReviewView{
 			RoundsRecorded: row.RevmuxRounds,
 			RoundsKnown:    true,
+			RoundsComplete: true,
 			DetailedRounds: []ReviewRoundSummary{},
 		},
 		ReworkAttribution: ReworkCostAttribution{
@@ -295,7 +344,7 @@ func (s *analysisState) analyzeCardOnlyBucket(b *requestBucket) RequestAnalysis 
 		s.primaryModel = append(s.primaryModel, c.Agents...)
 	}
 	revView := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages)
-	reworkAttr := computeReworkAttribution(cards, nil, revView)
+	reworkAttr := s.computeReworkAttribution(b.requestID, cards, nil, revView)
 	return RequestAnalysis{
 		Key:               b.key,
 		RequestID:         b.requestID,
@@ -415,7 +464,7 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 
 	revView := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages)
 	periodViews := buildPeriodSliceViews(slices, subWindows)
-	reworkAttr := computeReworkAttribution(cards, periodViews, revView)
+	reworkAttr := s.computeReworkAttribution(b.requestID, cards, periodViews, revView)
 
 	returns := quality.ReworkReturns
 	outcome := deriveRequestOutcome(primary, b.outcomeHint, revView)
@@ -498,23 +547,23 @@ func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedA
 			})
 		}
 		if len(bounded) > 0 {
+			bounded = s.deduplicateBoundedSubWindows(requestID, bounded)
 			sortByWindowStart(bounded)
+			if hasPairwiseReportWindowOverlap(bounded) {
+				s.warnings = append(s.warnings, Warning{
+					Code:    "scope_overlap",
+					Scope:   requestID,
+					Message: fmt.Sprintf("Частично пересекающиеся подокна [from, to) для запроса %s (%d шт.) не будут суммироваться при оценке окна после ревью.", requestID, len(bounded)),
+				})
+			}
 			s.notDouble = append(s.notDouble, fmt.Sprintf("Оконные срезы [from, to) для запроса %s (%d шт.) использованы только для атрибуции периодов и не суммировались с полным отчётом запроса.", requestID, len(bounded)))
 		}
 		return fullLifetime[len(fullLifetime)-1], nil, bounded
 	}
 
+	bounded = s.deduplicateBoundedSubWindows(requestID, bounded)
 	sortByWindowStart(bounded)
-	hasOverlap := false
-	for i := 0; i < len(bounded); i++ {
-		for j := i + 1; j < len(bounded); j++ {
-			if windowsOverlap(bounded[i].Window, bounded[j].Window) {
-				hasOverlap = true
-				break
-			}
-		}
-	}
-	if !hasOverlap {
+	if !hasPairwiseReportWindowOverlap(bounded) {
 		return bounded[len(bounded)-1], bounded, nil
 	}
 	sortByAsOf(bounded)
@@ -524,6 +573,60 @@ func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedA
 		Message: fmt.Sprintf("Пересекающиеся окна stats request для запроса %s (%d отчётов); для итогов взят последний снимок (as_of=%s) без двойного счёта.", requestID, len(bounded), bounded[len(bounded)-1].Window.AsOf),
 	})
 	return bounded[len(bounded)-1], nil, nil
+}
+
+func (s *analysisState) deduplicateBoundedSubWindows(requestID string, list []*RequestMetricsReport) []*RequestMetricsReport {
+	if len(list) <= 1 {
+		return list
+	}
+	var unique []*RequestMetricsReport
+	dups := 0
+	for _, item := range list {
+		matched := false
+		for i, prev := range unique {
+			if sameWindowBounds(prev.Window, item.Window) {
+				if item.Window.AsOf > prev.Window.AsOf {
+					unique[i] = item
+				}
+				dups++
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			unique = append(unique, item)
+		}
+	}
+	if dups > 0 {
+		s.warnings = append(s.warnings, Warning{
+			Code:    "scope_overlap",
+			Scope:   requestID,
+			Message: fmt.Sprintf("Повторяющиеся подокна с одинаковыми границами [from, to) для запроса %s (%d дубл.) дедуплицированы без двойного счёта.", requestID, dups),
+		})
+	}
+	return unique
+}
+
+func hasPairwiseReportWindowOverlap(list []*RequestMetricsReport) bool {
+	for i := 0; i < len(list); i++ {
+		for j := i + 1; j < len(list); j++ {
+			if windowsOverlap(list[i].Window, list[j].Window) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasPairwiseSliceWindowOverlap(list []PeriodSliceView) bool {
+	for i := 0; i < len(list); i++ {
+		for j := i + 1; j < len(list); j++ {
+			if windowsOverlap(list[i].Window, list[j].Window) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *analysisState) deduplicateCardReports(arts []LoadedArtifact, requestID string) []*CardMetricsReport {
@@ -652,9 +755,10 @@ func (s *analysisState) checkReviewCompleteness(requestID string, view *RequestR
 		s.warnings = append(s.warnings, Warning{
 			Code:    "incomplete_review_pagination",
 			Scope:   requestID,
-			Message: fmt.Sprintf("Выгрузка requests reviews для запроса %s содержит next_after > 0 без завершающей страницы (next_after=0); история раундов может быть неполной.", requestID),
+			Message: fmt.Sprintf("Выгрузка requests reviews для запроса %s содержит next_after > 0 без завершающей страницы (next_after=0); число наблюдаемых раундов неполно.", requestID),
 		})
 	}
+	view.RoundsComplete = !view.PaginationIncomplete && len(view.MissingRoundNumbers) == 0
 }
 
 func hasUnclosedPagination(pages []LoadedArtifact) bool {
@@ -730,54 +834,100 @@ func buildPeriodSliceViews(disjoint, subWindows []*RequestMetricsReport) []Perio
 	return out
 }
 
-func computeReworkAttribution(cards []CardAnalysis, slices []PeriodSliceView, revView RequestReviewView) ReworkCostAttribution {
+func findRoundOne(rounds []ReviewRoundSummary) (*ReviewRoundSummary, bool) {
+	for i := range rounds {
+		if rounds[i].Round == 1 {
+			return &rounds[i], true
+		}
+	}
+	return nil, false
+}
+
+func (s *analysisState) computeReworkAttribution(requestID string, cards []CardAnalysis, slices []PeriodSliceView, revView RequestReviewView) ReworkCostAttribution {
 	attr := ReworkCostAttribution{}
-	if len(cards) > 0 {
-		reworked := emptyUsage(0)
-		firstPass := emptyUsage(0)
-		for _, c := range cards {
-			if c.ReworkReturns > 0 || c.ReviewReturns > 0 {
-				attr.ReworkedCardCount++
-				reworked = mergeUsage(reworked, c.Usage)
-			} else {
-				attr.FirstPassCardCount++
-				firstPass = mergeUsage(firstPass, c.Usage)
-			}
-		}
-		if attr.ReworkedCardCount > 0 {
-			attr.ReworkedCardsDevUsage = &reworked
-		}
-		if attr.FirstPassCardCount > 0 {
-			attr.FirstPassCardsDevUsage = &firstPass
+	tallyReworkCards(&attr, cards)
+
+	if len(slices) > 0 && len(revView.DetailedRounds) > 0 {
+		s.attributePostRoundOneWindow(requestID, &attr, slices, revView)
+		if attr.MethodNote != "" {
+			return attr
 		}
 	}
-	// Check if any windowed slice starts at or after round 1 finished_at.
-	if len(slices) > 0 && len(revView.DetailedRounds) > 0 && revView.DetailedRounds[0].FinishedAt != "" {
-		r1End, err := time.Parse(time.RFC3339Nano, revView.DetailedRounds[0].FinishedAt)
-		if err == nil {
-			reworkSlice := emptyUsage(0)
-			matched := 0
-			for _, sl := range slices {
-				pw := parseWindow(sl.Window)
-				if pw.valid && pw.hasFrom && !pw.from.Before(r1End.UTC()) {
-					reworkSlice = mergeUsage(reworkSlice, sl.Usage)
-					matched++
-				}
-			}
-			if matched > 0 {
-				attr.ReworkWindowSliceUsage = &reworkSlice
-			}
-		}
-	}
-	switch {
-	case attr.ReworkWindowSliceUsage != nil:
-		attr.MethodNote = "Доступен оконный срез stats request после завершения раунда 1 revmux: показаны прямые расходы периода исправлений (без повторного сложения с полным итогом запроса)."
-	case attr.ReworkedCardCount > 0:
-		attr.MethodNote = "Карточки с возвратами включают и первичную разработку, и исправления; без оконного среза [from, to) по времени возврата это верхняя оценка расходов разработчика на исправления, а не чистая стоимость доработок."
-	default:
-		attr.MethodNote = "Явного оконного среза периода исправлений нет; возвраты карточек и раунды revmux сопоставляются на уровне запроса."
+	if attr.ReworkedCardCount > 0 {
+		attr.MethodNote = "Карточки с возвратами включают и первичную разработку, и исправления; без оконного среза [from, to) от завершения раунда 1 это верхняя оценка расходов разработчика, а не чистая стоимость доработок."
+	} else {
+		attr.MethodNote = "Оконный срез периода после раунда 1 revmux отсутствует; возвраты карточек и раунды revmux сопоставляются на уровне запроса."
 	}
 	return attr
+}
+
+func tallyReworkCards(attr *ReworkCostAttribution, cards []CardAnalysis) {
+	if len(cards) == 0 {
+		return
+	}
+	reworked := emptyUsage(0)
+	firstPass := emptyUsage(0)
+	for _, c := range cards {
+		if c.ReworkReturns > 0 || c.ReviewReturns > 0 {
+			attr.ReworkedCardCount++
+			reworked = mergeUsage(reworked, c.Usage)
+		} else {
+			attr.FirstPassCardCount++
+			firstPass = mergeUsage(firstPass, c.Usage)
+		}
+	}
+	if attr.ReworkedCardCount > 0 {
+		attr.ReworkedCardsDevUsage = &reworked
+	}
+	if attr.FirstPassCardCount > 0 {
+		attr.FirstPassCardsDevUsage = &firstPass
+	}
+}
+
+func (s *analysisState) attributePostRoundOneWindow(requestID string, attr *ReworkCostAttribution, slices []PeriodSliceView, revView RequestReviewView) {
+	r1, ok := findRoundOne(revView.DetailedRounds)
+	if !ok {
+		attr.MethodNote = "В загруженной истории ревью отсутствует раунд 1 (round=1); оконные срезы после более поздних раундов не трактуются как оценка расхода после первого ревью."
+		return
+	}
+	if r1.State == "passed" {
+		attr.MethodNote = "Раунд 1 revmux завершился со статусом passed; последующие оконные срезы не относятся к исправлениям после отказа ревью."
+		return
+	}
+	if r1.FinishedAt == "" {
+		attr.MethodNote = fmt.Sprintf("У раунда 1 revmux (state=%s) отсутствует finished_at; граница начала окна после раунда 1 не определена.", r1.State)
+		return
+	}
+	r1End, err := time.Parse(time.RFC3339Nano, r1.FinishedAt)
+	if err != nil {
+		attr.MethodNote = "Некорректный формат finished_at у раунда 1 revmux; граница окна после раунда 1 не определена."
+		return
+	}
+	var matched []PeriodSliceView
+	for _, sl := range slices {
+		pw := parseWindow(sl.Window)
+		if pw.valid && pw.hasFrom && !pw.from.Before(r1End.UTC()) {
+			matched = append(matched, sl)
+		}
+	}
+	if len(matched) == 0 {
+		return
+	}
+	if hasPairwiseSliceWindowOverlap(matched) {
+		attr.MethodNote = "Оконные срезы после раунда 1 revmux частично пересекаются и не суммированы во избежание двойного счёта (см. предупреждение scope_overlap)."
+		return
+	}
+	reworkSlice := emptyUsage(0)
+	for _, sl := range matched {
+		reworkSlice = mergeUsage(reworkSlice, sl.Usage)
+	}
+	attr.ReworkWindowSliceUsage = &reworkSlice
+	if r1.State == "failed" {
+		attr.MethodNote = fmt.Sprintf("Оценка расхода в непересекающемся окне после завершения раунда 1 revmux (state=failed, from >= %s): включает ходы после возврата, но может также включать координацию, проверку, закрытие и иные ходы запроса; не суммируется повторно с полным итогом.", r1.FinishedAt)
+		return
+	}
+	_ = requestID
+	attr.MethodNote = fmt.Sprintf("Оценка расхода в непересекающемся окне после раунда 1 revmux (state=%s, from >= %s): может включать повтор ревью и восстановление, а не только исправления кода; не суммируется повторно с полным итогом.", r1.State, r1.FinishedAt)
 }
 
 func splitUsageByRole(agents []AgentGroupStats, fallbackTotal UsageMetrics) (UsageMetrics, UsageMetrics) {
@@ -889,6 +1039,36 @@ func detectMixedWindows(requests []RequestAnalysis) bool {
 	return false
 }
 
+func accumulateRequestReviewTotals(r RequestAnalysis, tot *AggregateTotals, revAgg *AggregateReviewView, execSum, wallSum *int64) {
+	if r.Reviews.RoundsKnown {
+		tot.RevmuxRounds += r.Reviews.RoundsRecorded
+		tot.RevmuxRoundsKnown++
+		revAgg.TotalRounds += r.Reviews.RoundsRecorded
+		revAgg.RequestsWithRoundCount++
+		if !r.Reviews.RoundsComplete {
+			revAgg.IncompleteRequests++
+		}
+	}
+	if len(r.Reviews.DetailedRounds) == 0 {
+		return
+	}
+	revAgg.RequestsWithDetail++
+	revAgg.PassedRounds += r.Reviews.PassedRounds
+	revAgg.FailedRounds += r.Reviews.FailedRounds
+	revAgg.DegradedRounds += r.Reviews.DegradedRounds
+	revAgg.ErrorOrInterrupted += r.Reviews.ErrorOrInterrupted
+	revAgg.RetryRounds += r.Reviews.RetryRounds
+	revAgg.TotalGatingFindings += r.Reviews.TotalGatingFindings
+	revAgg.KnownExecDurationCnt += r.Reviews.KnownExecDurationCnt
+	revAgg.KnownWallDurationCnt += r.Reviews.KnownWallDurationCnt
+	if r.Reviews.TotalExecDurationMS != nil {
+		*execSum += *r.Reviews.TotalExecDurationMS
+	}
+	if r.Reviews.TotalWallDurationMS != nil {
+		*wallSum += *r.Reviews.TotalWallDurationMS
+	}
+}
+
 func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 	tot := AggregateTotals{
 		Requests:         len(report.Requests),
@@ -915,29 +1095,7 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 		default:
 			tot.OtherRequests++
 		}
-		if r.Reviews.RoundsKnown {
-			tot.RevmuxRounds += r.Reviews.RoundsRecorded
-			tot.RevmuxRoundsKnown++
-			revAgg.TotalRounds += r.Reviews.RoundsRecorded
-			revAgg.RequestsWithRoundCount++
-		}
-		if len(r.Reviews.DetailedRounds) > 0 {
-			revAgg.RequestsWithDetail++
-			revAgg.PassedRounds += r.Reviews.PassedRounds
-			revAgg.FailedRounds += r.Reviews.FailedRounds
-			revAgg.DegradedRounds += r.Reviews.DegradedRounds
-			revAgg.ErrorOrInterrupted += r.Reviews.ErrorOrInterrupted
-			revAgg.RetryRounds += r.Reviews.RetryRounds
-			revAgg.TotalGatingFindings += r.Reviews.TotalGatingFindings
-			revAgg.KnownExecDurationCnt += r.Reviews.KnownExecDurationCnt
-			revAgg.KnownWallDurationCnt += r.Reviews.KnownWallDurationCnt
-			if r.Reviews.TotalExecDurationMS != nil {
-				execSum += *r.Reviews.TotalExecDurationMS
-			}
-			if r.Reviews.TotalWallDurationMS != nil {
-				wallSum += *r.Reviews.TotalWallDurationMS
-			}
-		}
+		accumulateRequestReviewTotals(r, &tot, &revAgg, &execSum, &wallSum)
 		if r.CardReturns != nil {
 			tot.CardReturns += *r.CardReturns
 			tot.CardReturnsKnown++
@@ -965,6 +1123,10 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 		s.populateFallbackTotals(report, &tot, &coordUsage, &devUsage, &aggEffort, &aggWaits, &aggRel, &hasEffort, &hasWaits, &hasRel)
 	}
 
+	if revAgg.RequestsWithRoundCount > 0 && revAgg.IncompleteRequests == 0 {
+		revAgg.RoundsComplete = true
+		tot.RevmuxRoundsComplete = true
+	}
 	if revAgg.KnownExecDurationCnt > 0 {
 		revAgg.TotalExecDurationMS = &execSum
 	}
@@ -1237,11 +1399,16 @@ func (s *analysisState) aggregateCohortComparison(report *AnalysisReport) {
 		return
 	}
 	var closed1, blockedMulti, other []RequestAnalysis
+	excludedIncomplete := 0
 	for _, r := range report.Requests {
+		if r.Reviews.RoundsKnown && !r.Reviews.RoundsComplete {
+			excludedIncomplete++
+			continue
+		}
 		switch {
-		case r.Outcome == "закрыт" && r.Reviews.RoundsKnown && r.Reviews.RoundsRecorded <= 1:
+		case r.Outcome == "закрыт" && r.Reviews.RoundsKnown && r.Reviews.RoundsComplete && r.Reviews.RoundsRecorded <= 1:
 			closed1 = append(closed1, r)
-		case r.Outcome == "блокировка" || (r.Reviews.RoundsKnown && r.Reviews.RoundsRecorded > 1):
+		case r.Outcome == "блокировка" || (r.Reviews.RoundsKnown && r.Reviews.RoundsComplete && r.Reviews.RoundsRecorded > 1):
 			blockedMulti = append(blockedMulti, r)
 		default:
 			other = append(other, r)
@@ -1250,10 +1417,15 @@ func (s *analysisState) aggregateCohortComparison(report *AnalysisReport) {
 	if len(closed1) == 0 || len(blockedMulti) == 0 {
 		return
 	}
+	caveat := "Наблюдаемое сопоставление двух групп на малой выборке: многораундовые заблокированные запросы могли быть изначально сложнее по объёму изменений, поэтому разница между группами не доказывает единственную причину и не задаёт форму зависимости без поэтапных данных."
+	if excludedIncomplete > 0 {
+		caveat += fmt.Sprintf(" Исключено из когорт по числу раундов: %d запрос(а/ов) с неполной историей ревью (next_after>0 или пропуски номеров раундов).", excludedIncomplete)
+	}
 	comp := &CohortComparison{
-		SingleRoundClosed: buildCohortStats("Закрыты за 1 раунд revmux", closed1, report.Totals.Usage),
-		MultiRoundBlocked: buildCohortStats("Многораундовые / блокировка", blockedMulti, report.Totals.Usage),
-		Caveat:            "Наблюдаемая корреляция на малой выборке: заблокированные многораундовые запросы могли быть изначально сложнее по объёму изменений, поэтому разница в расходе не доказывает единственную причину без разбивки по раундам и сложности.",
+		SingleRoundClosed:         buildCohortStats("Закрыты за 1 раунд revmux", closed1, report.Totals.Usage),
+		MultiRoundBlocked:         buildCohortStats("Многораундовые / блокировка", blockedMulti, report.Totals.Usage),
+		ExcludedIncompleteReviews: excludedIncomplete,
+		Caveat:                    caveat,
 	}
 	if len(other) > 0 {
 		os := buildCohortStats("Прочие запросы", other, report.Totals.Usage)

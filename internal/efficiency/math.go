@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	nonCachedRemainderNote = "Остаток total_tokens - cached_read_tokens может включать input_tokens, output_tokens, cached_write_tokens и thought_tokens; это не равно свежему вводу или стоимости."
-	revmuxExclusionNote    = "Отчёты artelctl stats учитывают только ходы ACP (координатор и разработчик) и не включают токены или стоимость моделей, запущенных внутри самого revmux."
+	nonCachedRemainderNote           = "Разность total_tokens - cached_read_tokens приведена как сравнение переданных счётчиков; без отдельных полей input_tokens, output_tokens, cached_write_tokens и thought_tokens её состав и денежная стоимость неизвестны."
+	nonCachedRemainderUnknownCovNote = "Разность total_tokens - cached_read_tokens и доля cached_read приведены как сравнение переданных агрегатов при неизвестном покрытии cached_read_tokens по ходам; состав разности и денежная стоимость неизвестны."
+	revmuxExclusionNote              = "Отчёты artelctl stats учитывают только ходы ACP (координатор и разработчик) и не включают токены или стоимость моделей, запущенных внутри самого revmux."
 )
 
 var canonicalStages = []string{
@@ -75,6 +76,21 @@ func fullCounter(turns int, val *int64) UsageCounter {
 	}
 }
 
+func unknownCoverageCounter(turns int, val *int64) UsageCounter {
+	if val == nil {
+		return emptyCounter(turns)
+	}
+	v := *val
+	return UsageCounter{
+		Total:           &v,
+		Overflow:        false,
+		ReportedTurns:   0,
+		MissingTurns:    0,
+		TotalTurns:      turns,
+		CoverageUnknown: true,
+	}
+}
+
 func emptyUsage(turns int) UsageMetrics {
 	return UsageMetrics{
 		ACPTurns:          turns,
@@ -96,10 +112,11 @@ func emptyUsage(turns int) UsageMetrics {
 
 func mergeCounter(dst, src UsageCounter) UsageCounter {
 	out := UsageCounter{
-		ReportedTurns: dst.ReportedTurns + src.ReportedTurns,
-		MissingTurns:  dst.MissingTurns + src.MissingTurns,
-		TotalTurns:    dst.TotalTurns + src.TotalTurns,
-		Overflow:      dst.Overflow || src.Overflow,
+		ReportedTurns:   dst.ReportedTurns + src.ReportedTurns,
+		MissingTurns:    dst.MissingTurns + src.MissingTurns,
+		TotalTurns:      dst.TotalTurns + src.TotalTurns,
+		Overflow:        dst.Overflow || src.Overflow,
+		CoverageUnknown: dst.CoverageUnknown || src.CoverageUnknown,
 	}
 	if out.Overflow {
 		out.Total = nil
@@ -307,6 +324,22 @@ func mergeStageMetric(dst, src StageTimeMetric) StageTimeMetric {
 	}
 }
 
+func canComputeCachedReadShare(u UsageMetrics) (fullCached bool, ok bool) {
+	if u.TotalTokens.Overflow || u.TotalTokens.Total == nil || u.TotalTokens.CoverageUnknown || u.TotalTokens.MissingTurns != 0 || u.TotalTokens.TotalTurns <= 0 {
+		return false, false
+	}
+	if u.CachedReadTokens.Overflow || u.CachedReadTokens.Total == nil || u.CachedReadTokens.TotalTurns != u.TotalTokens.TotalTurns {
+		return false, false
+	}
+	if u.CachedReadTokens.CoverageUnknown {
+		return false, true
+	}
+	if u.CachedReadTokens.MissingTurns != 0 {
+		return false, false
+	}
+	return true, true
+}
+
 // computeDerived calculates conservative derived ratios without double-counting
 // or fabricating missing data.
 func computeDerived(u UsageMetrics) DerivedTokens {
@@ -317,28 +350,40 @@ func computeDerived(u UsageMetrics) DerivedTokens {
 		avg := float64(*u.TotalTokens.Total) / float64(u.TotalTokens.ReportedTurns)
 		d.AvgTotalTokensPerTurn = &avg
 	}
-	// Cached read share and non-cached-read remainder are computed only when
-	// both counters are valid, non-overflow, and have full coverage on the same
-	// turn set so we never divide mismatched subsets.
-	fullTotal := !u.TotalTokens.Overflow && u.TotalTokens.Total != nil &&
-		u.TotalTokens.MissingTurns == 0 && u.TotalTokens.TotalTurns > 0
-	fullCached := !u.CachedReadTokens.Overflow && u.CachedReadTokens.Total != nil &&
-		u.CachedReadTokens.MissingTurns == 0 && u.CachedReadTokens.TotalTurns == u.TotalTokens.TotalTurns
-	if fullTotal && fullCached {
-		tot := *u.TotalTokens.Total
-		cr := *u.CachedReadTokens.Total
-		if tot > 0 && cr >= 0 && cr <= tot {
-			share := float64(cr) / float64(tot)
-			d.CachedReadShareOfTotal = &share
-			rem := tot - cr
-			d.NonCachedReadRemainder = &rem
+	fullCached, ok := canComputeCachedReadShare(u)
+	if !ok {
+		return d
+	}
+	tot := *u.TotalTokens.Total
+	cr := *u.CachedReadTokens.Total
+	if tot > 0 && cr >= 0 && cr <= tot {
+		share := float64(cr) / float64(tot)
+		d.CachedReadShareOfTotal = &share
+		rem := tot - cr
+		d.NonCachedReadRemainder = &rem
+		d.CachedReadCoverageKnown = fullCached
+		if !fullCached {
+			d.RemainderNote = nonCachedRemainderUnknownCovNote
 		}
 	}
 	return d
 }
 
 func hasCompleteCounter(c UsageCounter) bool {
-	return !c.Overflow && c.Total != nil && c.MissingTurns == 0 && c.TotalTurns > 0
+	return !c.Overflow && !c.CoverageUnknown && c.Total != nil && c.MissingTurns == 0 && c.TotalTurns > 0
+}
+
+func counterCoverageString(c UsageCounter) string {
+	if c.CoverageUnknown {
+		if c.Overflow {
+			return fmt.Sprintf("покрытие ходов неизвестно (всего ходов: %d), переполнение", c.TotalTurns)
+		}
+		if c.Total != nil {
+			return fmt.Sprintf("покрытие ходов неизвестно (передан агрегат; всего ходов: %d)", c.TotalTurns)
+		}
+		return fmt.Sprintf("покрытие ходов неизвестно (нет значения; всего ходов: %d)", c.TotalTurns)
+	}
+	return coverageString(c.ReportedTurns, c.TotalTurns, c.Overflow)
 }
 
 func coverageString(reported, total int, overflow bool) string {
