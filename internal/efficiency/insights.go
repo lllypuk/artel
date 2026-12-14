@@ -313,6 +313,22 @@ func collectHypotheses(report *AnalysisReport) []string {
 	return hyps
 }
 
+func buildReworkRecommendationRationale(report *AnalysisReport) string {
+	if report.CohortCompare != nil {
+		cm := report.CohortCompare.MultiRoundBlocked
+		if cm.TotalTokensShare != nil && *cm.TotalTokensShare > 0.50 && cm.TurnShare != nil && *cm.TurnShare > 0.50 {
+			return fmt.Sprintf(
+				"По измеренным данным на многораундовые/заблокированные запросы (%d шт.) пришлась основная доля расхода: %.2f%% total_tokens и %.2f%% ходов ACP (%d раундов revmux, %d возвратов карточек; внешний расход самого revmux в artelctl stats не входит).",
+				cm.Requests, 100**cm.TotalTokensShare, 100**cm.TurnShare, cm.RevmuxRounds, cm.CardReturns,
+			)
+		}
+	}
+	return fmt.Sprintf(
+		"В выборке зафиксированы возвраты карточек (%d) и/или повторные/неудачные раунды revmux (наблюдаемых раундов: %d, failed: %d, блокировок: %d), однако изолированный расход на исправления и доля многораундовых циклов в общем расходе по этим данным не доказаны (внешний расход самого revmux в artelctl stats не входит).",
+		report.Totals.CardReturns, report.ReviewSummary.TotalRounds, report.ReviewSummary.FailedRounds, report.Totals.BlockedRequests,
+	)
+}
+
 func collectRecommendations(report *AnalysisReport) []Recommendation {
 	var recs []Recommendation
 	nextPriority := 1
@@ -322,8 +338,8 @@ func collectRecommendations(report *AnalysisReport) []Recommendation {
 		recs = append(recs, Recommendation{
 			Priority:   nextPriority,
 			Title:      "Сокращение повторных раундов revmux и возвратов карточек через пред-ревью чек-лист и узкий скоуп диффа",
-			Rationale:  "В выборке основная концентрация ходов ACP и токенов приходится на многораундовые запросы с возвратами карточек (а при исчерпании лимита раундов результат остаётся заблокированным, плюс внешние затраты самого revmux не видны в artelctl stats).",
-			Hypothesis: "Обязательная локальная самопроверка разработчика/координатора по типовым блокирующим классам замечаний (граничные случаи CLI/путей, контракты, гонки, полный прогон локальных гейтов до request-review) снизит среднее число раундов revmux и долю блокировок на лимите раундов.",
+			Rationale:  buildReworkRecommendationRationale(report),
+			Hypothesis: "Обязательная локальная самопроверка разработчика/координатора по типовым блокирующим классам замечаний (граничные случаи CLI/путей, контракты, гонки, полный прогон локальных гейтов до request-review) снизит среднее число раундов revmux и возвратов карточек.",
 			Action:     "Провести контролируемую серию из 4–6 сопоставимых запросов с единым пред-ревью чек-листом в задании запроса (без изменения ядра, планировщика, лимитов revmux и без автопереключения моделей), сохраняя после каждого запроса полный пакет отчётов.",
 			Criteria: ExperimentCriteria{
 				PrimaryMetrics: []string{

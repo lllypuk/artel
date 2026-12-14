@@ -57,5 +57,38 @@
     "total_tokens": {"total": 12030000, "overflow": false, "reported_turns": 13, "missing_turns": 0, "total_turns": 13},
     "cost": {"by_currency": [{"currency": "USD", "total": 5.35, "overflow": false, "reported_turns": 13}], "reported_turns": 13, "missing_turns": 0, "total_turns": 13}
   },
-  "agents": []
+  "agents": [
+    {
+      "key": {"role": "coordinator", "adapter": "codex", "profile_key": "prof-coord-synth", "configured_model": "synth-coord-model", "configured_level_id": "reasoning_effort", "configured_level_value": "high"},
+      "effort": {"claimed_turns": 8, "overlapping_turns": 8, "open_turns": 0, "known_duration_turns": 8, "unknown_duration_turns": 0, "total_ms": 600000, "setup_known_turns": 8, "setup_unknown_turns": 0, "setup_ms": 18000, "prompt_known_turns": 8, "prompt_unknown_turns": 0, "prompt_ms": 582000, "wall_clock_active_ms": 600000},
+      "reliability": {"total_turns": 8, "setup_only_attempts": 0, "prompted_turns": 8, "open_turns": 0, "completed_turns": 8, "stalled_turns": 0, "failed_starts": 0, "timeouts": 0, "interruptions": 0, "daemon_restart_interruptions": 0, "released_turns": 0, "blocked_turns": 0, "by_failure_kind": {}, "by_recovery_mode": {}, "automatic_setup_retries": 0, "automatic_setup_requeues": 0, "confirmed_owner_unblocks": 0, "follow_up_turns_after_failure": 0, "follow_up_after_setup_retry": 0, "follow_up_after_auto_requeue": 0, "follow_up_after_owner_unblock": 0},
+      "usage": {
+        "acp_turns": 8,
+        "model_calls": {"total": 16, "overflow": false, "reported_turns": 8, "missing_turns": 0, "total_turns": 8},
+        "input_tokens": {"total": 90000, "overflow": false, "reported_turns": 8, "missing_turns": 0, "total_turns": 8},
+        "output_tokens": {"total": 14000, "overflow": false, "reported_turns": 8, "missing_turns": 0, "total_turns": 8},
+        "cached_read_tokens": {"total": 1450000, "overflow": false, "reported_turns": 8, "missing_turns": 0, "total_turns": 8},
+        "cached_write_tokens": {"total": 30000, "overflow": false, "reported_turns": 8, "missing_turns": 0, "total_turns": 8},
+        "thought_tokens": {"total": 16000, "overflow": false, "reported_turns": 8, "missing_turns": 0, "total_turns": 8},
+        "total_tokens": {"total": 1600000, "overflow": false, "reported_turns": 8, "missing_turns": 0, "total_turns": 8},
+        "cost": {"by_currency": [{"currency": "USD", "total": 0.90, "overflow": false, "reported_turns": 8}], "reported_turns": 8, "missing_turns": 0, "total_turns": 8}
+      }
+    },
+    {
+      "key": {"role": "developer", "adapter": "agy", "profile_key": "prof-dev-synth", "configured_model": "synth-dev-model", "configured_level_id": null, "configured_level_value": null},
+      "effort": {"claimed_turns": 5, "overlapping_turns": 5, "open_turns": 0, "known_duration_turns": 5, "unknown_duration_turns": 0, "total_ms": 2340000, "setup_known_turns": 5, "setup_unknown_turns": 0, "setup_ms": 12000, "prompt_known_turns": 4, "prompt_unknown_turns": 0, "prompt_ms": 2328000, "wall_clock_active_ms": 2340000},
+      "reliability": {"total_turns": 5, "setup_only_attempts": 1, "prompted_turns": 4, "open_turns": 0, "completed_turns": 4, "stalled_turns": 0, "failed_starts": 1, "timeouts": 0, "interruptions": 0, "daemon_restart_interruptions": 0, "released_turns": 0, "blocked_turns": 0, "by_failure_kind": {"tempfail": 1}, "by_recovery_mode": {"automatic_setup_retry": 1}, "automatic_setup_retries": 1, "automatic_setup_requeues": 0, "confirmed_owner_unblocks": 0, "follow_up_turns_after_failure": 1, "follow_up_after_setup_retry": 1, "follow_up_after_auto_requeue": 0, "follow_up_after_owner_unblock": 0},
+      "usage": {
+        "acp_turns": 5,
+        "model_calls": {"total": 80, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "input_tokens": {"total": 340000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "output_tokens": {"total": 56000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "cached_read_tokens": {"total": 9850000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "cached_write_tokens": {"total": 135000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "thought_tokens": {"total": 49000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "total_tokens": {"total": 10430000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "cost": {"by_currency": [{"currency": "USD", "total": 4.45, "overflow": false, "reported_turns": 5}], "reported_turns": 5, "missing_turns": 0, "total_turns": 5}
+      }
+    }
+  ]
 }

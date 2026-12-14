@@ -239,43 +239,98 @@ func mergeOptionalMS(a *int64, aKnown, aUnknown int, b *int64, bKnown, bUnknown 
 	return &sum
 }
 
-func effortHasActivity(e EffortMetric) bool {
-	if e.ClaimedTurns > 0 || e.OverlappingTurns > 0 || e.KnownDurationTurns > 0 || e.UnknownDurationTurns > 0 {
-		return true
+func intPtrVal(p *int) int {
+	if p == nil {
+		return 0
 	}
-	return e.WallClockActiveMS != nil && *e.WallClockActiveMS > 0
+	return *p
 }
 
-// mergeEffort combines two EffortMetric values. total_ms, setup_ms, and
-// prompt_ms are additive across turns; wall_clock_active_ms is a merged union
-// of intervals and is only summed when provenDisjoint is true (e.g. non-overlapping
-// half-open windows of the same request) or when at most one side has activity.
-func mergeEffort(dst, src EffortMetric, provenDisjoint bool) EffortMetric {
-	out := EffortMetric{
-		ClaimedTurns:         dst.ClaimedTurns + src.ClaimedTurns,
-		OverlappingTurns:     dst.OverlappingTurns + src.OverlappingTurns,
-		OpenTurns:            dst.OpenTurns + src.OpenTurns,
-		KnownDurationTurns:   dst.KnownDurationTurns + src.KnownDurationTurns,
-		UnknownDurationTurns: dst.UnknownDurationTurns + src.UnknownDurationTurns,
-		SetupKnownTurns:      dst.SetupKnownTurns + src.SetupKnownTurns,
-		SetupUnknownTurns:    dst.SetupUnknownTurns + src.SetupUnknownTurns,
-		PromptKnownTurns:     dst.PromptKnownTurns + src.PromptKnownTurns,
-		PromptUnknownTurns:   dst.PromptUnknownTurns + src.PromptUnknownTurns,
+func addOptIntPtr(a, b *int) *int {
+	if a == nil && b == nil {
+		return nil
 	}
-	out.TotalMS = mergeOptionalMS(dst.TotalMS, dst.KnownDurationTurns, dst.UnknownDurationTurns, src.TotalMS, src.KnownDurationTurns, src.UnknownDurationTurns)
-	out.SetupMS = mergeOptionalMS(dst.SetupMS, dst.SetupKnownTurns, dst.SetupUnknownTurns, src.SetupMS, src.SetupKnownTurns, src.SetupUnknownTurns)
-	out.PromptMS = mergeOptionalMS(dst.PromptMS, dst.PromptKnownTurns, dst.PromptUnknownTurns, src.PromptMS, src.PromptKnownTurns, src.PromptUnknownTurns)
+	v := intPtrVal(a) + intPtrVal(b)
+	return &v
+}
 
+func effortHasActivity(e EffortMetric) bool {
+	if e.ClaimedTurns > 0 || intPtrVal(e.OverlappingTurns) > 0 || intPtrVal(e.KnownDurationTurns) > 0 || intPtrVal(e.UnknownDurationTurns) > 0 {
+		return true
+	}
+	return (e.TotalMS != nil && *e.TotalMS > 0) || (e.WallClockActiveMS != nil && *e.WallClockActiveMS > 0)
+}
+
+func mergeClippedDurationMS(a *int64, aKnown, aUnknown int, b *int64, bKnown, bUnknown int) *int64 {
+	if aUnknown > 0 || bUnknown > 0 {
+		if aKnown+bKnown == 0 {
+			return nil
+		}
+	}
+	return mergeOptionalMS(a, aKnown, aUnknown, b, bKnown, bUnknown)
+}
+
+func durationPresenceCounts(ms *int64, knownPtr, unknownPtr *int, countsCleared bool) (int, int) {
+	if !countsCleared {
+		return intPtrVal(knownPtr), intPtrVal(unknownPtr)
+	}
+	if ms != nil {
+		return 1, 0
+	}
+	return 0, 1
+}
+
+// mergeEffort combines two EffortMetric values.
+//   - When sameRequestDisjointSlices is true (disjoint half-open windows of ONE
+//     request): ClaimedTurns and clipped milliseconds (TotalMS, SetupMS, PromptMS,
+//     WallClockActiveMS) are additive, whereas straddle-sensitive turn counts
+//     (OverlappingTurns, OpenTurns, Known/UnknownDurationTurns, Setup/Prompt turn
+//     counts) are NOT additive and become nil when both slices have activity.
+//   - When sameRequestDisjointSlices is false (distinct requests/projects/models):
+//     turn counts and TotalMS/SetupMS/PromptMS are additive across distinct turns,
+//     whereas WallClockActiveMS becomes nil when both sides have activity.
+func mergeEffort(dst, src EffortMetric, sameRequestDisjointSlices bool) EffortMetric {
 	dstActive := effortHasActivity(dst)
 	srcActive := effortHasActivity(src)
+
+	dstTotK, dstTotU := durationPresenceCounts(dst.TotalMS, dst.KnownDurationTurns, dst.UnknownDurationTurns, dst.NonAdditiveTurnCountsUnknown)
+	srcTotK, srcTotU := durationPresenceCounts(src.TotalMS, src.KnownDurationTurns, src.UnknownDurationTurns, src.NonAdditiveTurnCountsUnknown)
+	dstSetK, dstSetU := durationPresenceCounts(dst.SetupMS, dst.SetupKnownTurns, dst.SetupUnknownTurns, dst.NonAdditiveTurnCountsUnknown)
+	srcSetK, srcSetU := durationPresenceCounts(src.SetupMS, src.SetupKnownTurns, src.SetupUnknownTurns, src.NonAdditiveTurnCountsUnknown)
+	dstPrmK, dstPrmU := durationPresenceCounts(dst.PromptMS, dst.PromptKnownTurns, dst.PromptUnknownTurns, dst.NonAdditiveTurnCountsUnknown)
+	srcPrmK, srcPrmU := durationPresenceCounts(src.PromptMS, src.PromptKnownTurns, src.PromptUnknownTurns, src.NonAdditiveTurnCountsUnknown)
+
+	out := EffortMetric{
+		ClaimedTurns: dst.ClaimedTurns + src.ClaimedTurns,
+		TotalMS:      mergeClippedDurationMS(dst.TotalMS, dstTotK, dstTotU, src.TotalMS, srcTotK, srcTotU),
+		SetupMS:      mergeClippedDurationMS(dst.SetupMS, dstSetK, dstSetU, src.SetupMS, srcSetK, srcSetU),
+		PromptMS:     mergeClippedDurationMS(dst.PromptMS, dstPrmK, dstPrmU, src.PromptMS, srcPrmK, srcPrmU),
+	}
+
+	switch {
+	case sameRequestDisjointSlices && dstActive && srcActive:
+		out.NonAdditiveTurnCountsUnknown = true
+	case !dst.NonAdditiveTurnCountsUnknown && !src.NonAdditiveTurnCountsUnknown:
+		out.OverlappingTurns = addOptIntPtr(dst.OverlappingTurns, src.OverlappingTurns)
+		out.OpenTurns = addOptIntPtr(dst.OpenTurns, src.OpenTurns)
+		out.KnownDurationTurns = addOptIntPtr(dst.KnownDurationTurns, src.KnownDurationTurns)
+		out.UnknownDurationTurns = addOptIntPtr(dst.UnknownDurationTurns, src.UnknownDurationTurns)
+		out.SetupKnownTurns = addOptIntPtr(dst.SetupKnownTurns, src.SetupKnownTurns)
+		out.SetupUnknownTurns = addOptIntPtr(dst.SetupUnknownTurns, src.SetupUnknownTurns)
+		out.PromptKnownTurns = addOptIntPtr(dst.PromptKnownTurns, src.PromptKnownTurns)
+		out.PromptUnknownTurns = addOptIntPtr(dst.PromptUnknownTurns, src.PromptUnknownTurns)
+	default:
+		out.NonAdditiveTurnCountsUnknown = true
+	}
+
 	switch {
 	case !dstActive && !srcActive:
-		out.WallClockActiveMS = mergeOptionalMS(dst.WallClockActiveMS, dst.KnownDurationTurns, dst.UnknownDurationTurns, src.WallClockActiveMS, src.KnownDurationTurns, src.UnknownDurationTurns)
+		out.WallClockActiveMS = mergeOptionalMS(dst.WallClockActiveMS, dstTotK, dstTotU, src.WallClockActiveMS, srcTotK, srcTotU)
 	case dstActive && !srcActive:
 		out.WallClockActiveMS = copyInt64Ptr(dst.WallClockActiveMS)
 	case !dstActive && srcActive:
 		out.WallClockActiveMS = copyInt64Ptr(src.WallClockActiveMS)
-	case provenDisjoint:
+	case sameRequestDisjointSlices:
 		if dst.WallClockActiveMS != nil && src.WallClockActiveMS != nil {
 			sum := *dst.WallClockActiveMS + *src.WallClockActiveMS
 			out.WallClockActiveMS = &sum
@@ -283,7 +338,6 @@ func mergeEffort(dst, src EffortMetric, provenDisjoint bool) EffortMetric {
 			out.WallClockActiveMS = nil
 		}
 	default:
-		// Without proven interval disjointness or raw intervals, wall-clock union is unknown.
 		out.WallClockActiveMS = nil
 	}
 	return out
@@ -297,11 +351,11 @@ func copyInt64Ptr(p *int64) *int64 {
 	return &v
 }
 
-func mergeRoleEffort(dst, src RoleEffortSummary, provenDisjoint bool) RoleEffortSummary {
+func mergeRoleEffort(dst, src RoleEffortSummary, sameRequestDisjointSlices bool) RoleEffortSummary {
 	return RoleEffortSummary{
-		Total:       mergeEffort(dst.Total, src.Total, provenDisjoint),
-		Coordinator: mergeEffort(dst.Coordinator, src.Coordinator, provenDisjoint),
-		Developer:   mergeEffort(dst.Developer, src.Developer, provenDisjoint),
+		Total:       mergeEffort(dst.Total, src.Total, sameRequestDisjointSlices),
+		Coordinator: mergeEffort(dst.Coordinator, src.Coordinator, sameRequestDisjointSlices),
+		Developer:   mergeEffort(dst.Developer, src.Developer, sameRequestDisjointSlices),
 	}
 }
 
@@ -360,6 +414,39 @@ func mergeStageMetric(dst, src StageTimeMetric) StageTimeMetric {
 		TotalMS:      mergeOptionalMS(dst.TotalMS, dst.KnownCards, dst.UnknownCards, src.TotalMS, src.KnownCards, src.UnknownCards),
 		KnownCards:   known,
 		UnknownCards: unknown,
+	}
+}
+
+// mergeSameCardStageMetric merges two disjoint windows of the SAME card.
+// A single card is counted at most once (1 unknown with nil TotalMS if either
+// window has unknown duration; 1 known with summed TotalMS if known in at least
+// one window and unknown in neither; 0/0 with 0 TotalMS if untouched in both).
+func mergeSameCardStageMetric(dst, src StageTimeMetric) StageTimeMetric {
+	if dst.UnknownCards > 0 || src.UnknownCards > 0 {
+		return StageTimeMetric{
+			TotalMS:      nil,
+			KnownCards:   0,
+			UnknownCards: 1,
+		}
+	}
+	if dst.KnownCards > 0 || src.KnownCards > 0 {
+		var sum int64
+		if dst.TotalMS != nil {
+			sum += *dst.TotalMS
+		}
+		if src.TotalMS != nil {
+			sum += *src.TotalMS
+		}
+		return StageTimeMetric{
+			TotalMS:      &sum,
+			KnownCards:   1,
+			UnknownCards: 0,
+		}
+	}
+	return StageTimeMetric{
+		TotalMS:      int64Ptr(0),
+		KnownCards:   0,
+		UnknownCards: 0,
 	}
 }
 

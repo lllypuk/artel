@@ -118,20 +118,67 @@ func computeMissingRounds(seenRounds map[int]bool, maxRound int) ([]int, int) {
 	return listed, missingCount
 }
 
-func hasTerminatedReviewList(pages []LoadedArtifact) bool {
-	hasNonZero := false
-	hasZeroPage := false
+type reviewPageSpan struct {
+	minRound  int
+	maxRound  int
+	nextAfter int64
+}
+
+// evaluateReviewPagination proves whether paginated `request_reviews` pages for
+// requestID form a genuinely terminated chain. A stale page with next_after=0
+// alongside a fresher page with next_after>0 covering the same rounds is treated
+// as unclosed because no continuation page exists strictly beyond the cursor.
+func evaluateReviewPagination(pages []LoadedArtifact, requestID string) (terminated bool, unclosed bool) {
+	var spans []reviewPageSpan
+	overallMax := 0
 	for _, p := range pages {
 		if p.Kind != "request_reviews" {
 			continue
 		}
-		if p.NextAfter > 0 {
-			hasNonZero = true
-		} else {
-			hasZeroPage = true
+		minR, maxR := 0, 0
+		for _, rev := range p.Reviews {
+			if rev.RequestID != requestID {
+				continue
+			}
+			if minR == 0 || rev.Round < minR {
+				minR = rev.Round
+			}
+			if rev.Round > maxR {
+				maxR = rev.Round
+			}
+		}
+		if maxR == 0 {
+			continue
+		}
+		if maxR > overallMax {
+			overallMax = maxR
+		}
+		spans = append(spans, reviewPageSpan{minRound: minR, maxRound: maxR, nextAfter: p.NextAfter})
+	}
+	if len(spans) == 0 {
+		return false, false
+	}
+	for _, sp := range spans {
+		if sp.nextAfter <= 0 {
+			continue
+		}
+		continued := false
+		for _, other := range spans {
+			if other.minRound > sp.maxRound {
+				continued = true
+				break
+			}
+		}
+		if !continued {
+			return false, true
 		}
 	}
-	return hasZeroPage && (!hasNonZero || hasZeroPage)
+	for _, sp := range spans {
+		if sp.nextAfter == 0 && sp.maxRound == overallMax {
+			return true, false
+		}
+	}
+	return false, true
 }
 
 func deduplicateTransitions(raw []CardTransition) []CardTransition {
@@ -227,13 +274,12 @@ func cardSummaryToAnalysis(c RequestCardSummary) CardAnalysis {
 }
 
 func mergeCardAnalysis(acc *CardAnalysis, c RequestCardSummary) {
+	// For a chronologically later slice where the card exists, overwrite state,
+	// lead_time_ms, and first_pass_accepted unconditionally (even when nil, e.g.
+	// after a done -> development reopen).
 	if c.State != "" && c.State != "not_created" {
 		acc.State = c.State
-	}
-	if c.LeadTimeMS != nil {
 		acc.LeadTimeMS = copyInt64Ptr(c.LeadTimeMS)
-	}
-	if c.Quality.FirstPassAccepted != nil {
 		acc.FirstPassAccepted = copyBoolPtr(c.Quality.FirstPassAccepted)
 	}
 	acc.ReviewSubmissions += c.Quality.ReviewSubmissions
@@ -246,11 +292,29 @@ func mergeCardAnalysis(acc *CardAnalysis, c RequestCardSummary) {
 	}
 	for _, st := range canonicalStages {
 		if m, ok := c.StageTime[st]; ok {
-			acc.StageTime[st] = mergeStageMetric(acc.StageTime[st], m)
+			acc.StageTime[st] = mergeSameCardStageMetric(acc.StageTime[st], m)
 		}
 	}
-	acc.QueueTimeInPeriod = mergeStageMetric(acc.QueueTimeInPeriod, c.QueueTimeInPeriod)
-	acc.DependencyWaitInPeriod = mergeStageMetric(acc.DependencyWaitInPeriod, c.DependencyWaitInPeriod)
+	acc.QueueTimeInPeriod = mergeSameCardStageMetric(acc.QueueTimeInPeriod, c.QueueTimeInPeriod)
+	acc.DependencyWaitInPeriod = mergeSameCardStageMetric(acc.DependencyWaitInPeriod, c.DependencyWaitInPeriod)
+}
+
+func mergeRequestAutonomyAcrossDisjointSlices(slices []*RequestMetricsReport) RequestAutonomyMetrics {
+	last := slices[len(slices)-1].Autonomy
+	out := RequestAutonomyMetrics{
+		OwnerDecisionsOpenAtEnd:           last.OwnerDecisionsOpenAtEnd,
+		CompletedWithoutRecordedOwnerHelp: copyBoolPtr(last.CompletedWithoutRecordedOwnerHelp),
+		DecisionFree:                      copyBoolPtr(last.DecisionFree),
+		ConfirmedRecoveryFree:             copyBoolPtr(last.ConfirmedRecoveryFree),
+	}
+	for _, sl := range slices {
+		out.OwnerDecisionsAsked += sl.Autonomy.OwnerDecisionsAsked
+		out.OwnerDecisionsAnswered += sl.Autonomy.OwnerDecisionsAnswered
+		out.OwnerMessages += sl.Autonomy.OwnerMessages
+		out.ConfirmedOperationalRecoveries += sl.Autonomy.ConfirmedOperationalRecoveries
+		out.OtherOwnerContactMessages += sl.Autonomy.OtherOwnerContactMessages
+	}
+	return out
 }
 
 func copyBoolPtr(p *bool) *bool {

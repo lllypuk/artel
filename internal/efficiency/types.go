@@ -37,21 +37,25 @@ type StageTimeMetric struct {
 	UnknownCards int    `json:"unknown_cards"`
 }
 
-// EffortMetric mirrors store.EffortMetric.
+// EffortMetric mirrors store.EffortMetric. Turn-overlap counts are nullable so
+// merging disjoint adjacent windows of one request can mark straddle-sensitive
+// counts as null (unknown union across window boundary) while keeping exact
+// per-slice counts in PeriodSlices and exact additive ClaimedTurns / milliseconds.
 type EffortMetric struct {
-	ClaimedTurns         int    `json:"claimed_turns"`
-	OverlappingTurns     int    `json:"overlapping_turns"`
-	OpenTurns            int    `json:"open_turns"`
-	KnownDurationTurns   int    `json:"known_duration_turns"`
-	UnknownDurationTurns int    `json:"unknown_duration_turns"`
-	TotalMS              *int64 `json:"total_ms"`
-	SetupKnownTurns      int    `json:"setup_known_turns"`
-	SetupUnknownTurns    int    `json:"setup_unknown_turns"`
-	SetupMS              *int64 `json:"setup_ms"`
-	PromptKnownTurns     int    `json:"prompt_known_turns"`
-	PromptUnknownTurns   int    `json:"prompt_unknown_turns"`
-	PromptMS             *int64 `json:"prompt_ms"`
-	WallClockActiveMS    *int64 `json:"wall_clock_active_ms"`
+	ClaimedTurns                 int    `json:"claimed_turns"`
+	OverlappingTurns             *int   `json:"overlapping_turns"`
+	OpenTurns                    *int   `json:"open_turns"`
+	KnownDurationTurns           *int   `json:"known_duration_turns"`
+	UnknownDurationTurns         *int   `json:"unknown_duration_turns"`
+	TotalMS                      *int64 `json:"total_ms"`
+	SetupKnownTurns              *int   `json:"setup_known_turns"`
+	SetupUnknownTurns            *int   `json:"setup_unknown_turns"`
+	SetupMS                      *int64 `json:"setup_ms"`
+	PromptKnownTurns             *int   `json:"prompt_known_turns"`
+	PromptUnknownTurns           *int   `json:"prompt_unknown_turns"`
+	PromptMS                     *int64 `json:"prompt_ms"`
+	WallClockActiveMS            *int64 `json:"wall_clock_active_ms"`
+	NonAdditiveTurnCountsUnknown bool   `json:"non_additive_turn_counts_unknown,omitempty"`
 }
 
 // RoleEffortSummary mirrors store.RoleEffortSummary.
@@ -532,6 +536,7 @@ type ScopeSummary struct {
 	ReviewRoundCount     int      `json:"review_round_count"`
 	TransitionCount      int      `json:"transition_count"`
 	SummaryRowCount      int      `json:"summary_row_count"`
+	UsageSourceScope     string   `json:"usage_source_scope"`
 	MixedWindows         bool     `json:"mixed_windows"`
 	ScopesNotDoubleCount []string `json:"scopes_not_double_counted"`
 }
@@ -628,6 +633,7 @@ type RequestReviewView struct {
 	RoundsRecorded       int                  `json:"rounds_recorded"`
 	RoundsKnown          bool                 `json:"rounds_known"`
 	RoundsComplete       bool                 `json:"rounds_complete"`
+	DetailsComplete      bool                 `json:"details_complete"`
 	DetailedRounds       []ReviewRoundSummary `json:"detailed_rounds"`
 	PassedRounds         int                  `json:"passed_rounds"`
 	FailedRounds         int                  `json:"failed_rounds"`

@@ -62,6 +62,7 @@ type analysisState struct {
 	inputCount       int
 	projectReports   []LoadedArtifact
 	selectedProjects []*ProjectMetricsReport
+	usageSourceScope string
 	agentReports     []LoadedArtifact
 	cardReportCount  int
 	reviewRoundCount int
@@ -261,9 +262,6 @@ func (s *analysisState) buildProjects(report *AnalysisReport) {
 			ScopeNote:   "Проектная сводка показана отдельно и не суммируется с отчётами по отдельным запросам.",
 		})
 	}
-	if len(s.buckets) > 0 {
-		s.notDouble = append(s.notDouble, "Отчёты stats project не суммировались с отчётами stats request / сводками запросов.")
-	}
 }
 
 func (s *analysisState) buildAgentSlices(report *AnalysisReport) {
@@ -277,9 +275,6 @@ func (s *analysisState) buildAgentSlices(report *AnalysisReport) {
 			Groups:    a.Groups,
 			ScopeNote: "Срез stats agents показан отдельно и не суммируется с отчётами stats request или stats project.",
 		})
-	}
-	if len(s.agentReports) > 0 && (len(s.buckets) > 0 || len(s.projectReports) > 0) {
-		s.notDouble = append(s.notDouble, "Срезы stats agents не суммировались с отчётами stats request / stats project.")
 	}
 }
 
@@ -325,18 +320,32 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 	}
 	if len(b.reviews) > 0 {
 		detailed := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages, true)
-		if detailed.RoundsComplete && detailed.RoundsRecorded != row.RevmuxRounds {
+		switch {
+		case detailed.DetailsComplete:
+			if detailed.RoundsRecorded != row.RevmuxRounds {
+				s.warnings = append(s.warnings, Warning{
+					Code:    "summary_review_count_mismatch",
+					Scope:   row.Label,
+					Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, а в полной истории reviews=%d; для итогового числа раундов использована доказанно полная история списка reviews.", row.Label, row.RevmuxRounds, detailed.RoundsRecorded),
+				})
+			}
+			revView = detailed
+		case len(detailed.DetailedRounds) > row.RevmuxRounds:
 			s.warnings = append(s.warnings, Warning{
 				Code:    "summary_review_count_mismatch",
 				Scope:   row.Label,
-				Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, а в полной истории reviews=%d; для итогового числа раундов использована полная история reviews.", row.Label, row.RevmuxRounds, detailed.RoundsRecorded),
+				Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, но в загруженных деталях наблюдается больше уникальных раундов (%d); полнота числа раундов не подтверждена.", row.Label, row.RevmuxRounds, len(detailed.DetailedRounds)),
 			})
 			revView = detailed
-		} else {
+			revView.RoundsComplete = false
+			revView.DetailsComplete = false
+		default:
+			// Keep the known total round count from summary while marking detailed list incomplete.
 			revView = detailed
 			revView.RoundsRecorded = row.RevmuxRounds
 			revView.RoundsKnown = true
 			revView.RoundsComplete = true
+			revView.DetailsComplete = false
 		}
 	}
 
@@ -462,6 +471,7 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 	var effort RoleEffortSummary
 	var waits WaitMetric
 	var quality QualityMetrics
+	var autonomy RequestAutonomyMetrics
 	var reliability ReliabilityMetrics
 	var agents []AgentGroupStats
 	var cards []CardAnalysis
@@ -477,6 +487,7 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 			agents = append(agents, sl.Agents...)
 		}
 		quality = mergeQualityAcrossDisjointSlices(slices)
+		autonomy = mergeRequestAutonomyAcrossDisjointSlices(slices)
 		cards = mergeCardsAcrossDisjointSlices(slices)
 		winCopy = combinedWindowSpan(slices)
 	} else {
@@ -484,6 +495,7 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		effort = primary.Effort
 		waits = primary.Waits
 		quality = primary.Quality
+		autonomy = primary.Autonomy
 		reliability = primary.Reliability
 		agents = primary.Agents
 		cards = make([]CardAnalysis, 0, len(primary.Cards))
@@ -524,7 +536,7 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		Effort:            &effort,
 		Waits:             &waits,
 		Quality:           &quality,
-		Autonomy:          &primary.Autonomy,
+		Autonomy:          &autonomy,
 		Reliability:       &reliability,
 		CardReturns:       &returns,
 		Cards:             cards,
@@ -564,32 +576,13 @@ func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedA
 	}
 
 	if len(fullLifetime) > 0 {
-		sortReportsByAsOf(fullLifetime)
-		if len(fullLifetime) > 1 {
-			s.warnings = append(s.warnings, Warning{
-				Code:    "scope_overlap",
-				Scope:   requestID,
-				Message: fmt.Sprintf("Найдено %d полных снимков stats request для запроса %s; взят последний (as_of=%s), дубликаты не суммировались.", len(fullLifetime), requestID, fullLifetime[len(fullLifetime)-1].Window.AsOf),
-			})
-		}
-		if len(bounded) > 0 {
-			bounded = s.deduplicateBoundedSubWindows(requestID, bounded)
-			sortReportsByPeriod(bounded)
-			if hasPairwiseReportWindowOverlap(bounded) {
-				s.warnings = append(s.warnings, Warning{
-					Code:    "scope_overlap",
-					Scope:   requestID,
-					Message: fmt.Sprintf("Частично пересекающиеся подокна [from, to) для запроса %s (%d шт.) не будут суммироваться при оценке окна после ревью.", requestID, len(bounded)),
-				})
-			}
-			s.notDouble = append(s.notDouble, fmt.Sprintf("Оконные срезы [from, to) для запроса %s (%d шт.) использованы только для атрибуции периодов и не суммировались с полным отчётом запроса.", requestID, len(bounded)))
-		}
-		return fullLifetime[len(fullLifetime)-1], nil, bounded
+		return s.reconcileWithUnboundedSnapshots(requestID, fullLifetime, bounded)
 	}
 
 	bounded = s.deduplicateBoundedSubWindows(requestID, bounded)
 	sortReportsByPeriod(bounded)
 	if !hasPairwiseReportWindowOverlap(bounded) {
+		s.warnDisjointWindowGaps(requestID, bounded)
 		return bounded[len(bounded)-1], bounded, nil
 	}
 	sortReportsByAsOf(bounded)
@@ -599,6 +592,92 @@ func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedA
 		Message: fmt.Sprintf("Пересекающиеся окна stats request для запроса %s (%d отчётов); для итогов взят последний снимок (as_of=%s) без двойного счёта.", requestID, len(bounded), bounded[len(bounded)-1].Window.AsOf),
 	})
 	return bounded[len(bounded)-1], nil, nil
+}
+
+// reconcileWithUnboundedSnapshots respects that a snapshot without from/to is
+// still bounded above by its own as_of:
+//   - Bounded reports with effectiveEnd <= latestFull.as_of are true sub-windows
+//     (used strictly for window attribution, never summed into latestFull).
+//   - Bounded reports with from >= latestFull.as_of are proven disjoint periods
+//     after latestFull (combined chronologically with explicit gap warnings).
+//   - Any bounded report straddling latestFull.as_of overlaps it and is never summed.
+func (s *analysisState) reconcileWithUnboundedSnapshots(requestID string, fullLifetime, bounded []*RequestMetricsReport) (*RequestMetricsReport, []*RequestMetricsReport, []*RequestMetricsReport) {
+	sortReportsByAsOf(fullLifetime)
+	latestFull := fullLifetime[len(fullLifetime)-1]
+	if len(fullLifetime) > 1 {
+		s.warnings = append(s.warnings, Warning{
+			Code:    "scope_overlap",
+			Scope:   requestID,
+			Message: fmt.Sprintf("Найдено %d полных снимков stats request для запроса %s; взят последний (as_of=%s), дубликаты не суммировались.", len(fullLifetime), requestID, latestFull.Window.AsOf),
+		})
+	}
+	if len(bounded) == 0 {
+		return latestFull, nil, nil
+	}
+	bounded = s.deduplicateBoundedSubWindows(requestID, bounded)
+	sortReportsByPeriod(bounded)
+	fullPW := parseWindow(latestFull.Window)
+
+	var contained, afterFull, straddling []*RequestMetricsReport
+	for _, b := range bounded {
+		bpw := parseWindow(b.Window)
+		if !fullPW.valid || !bpw.valid {
+			straddling = append(straddling, b)
+			continue
+		}
+		switch {
+		case !bpw.effectiveEnd().After(fullPW.asOf):
+			contained = append(contained, b)
+		case bpw.hasFrom && !bpw.from.Before(fullPW.asOf):
+			afterFull = append(afterFull, b)
+		default:
+			straddling = append(straddling, b)
+		}
+	}
+
+	if len(afterFull) == 0 && len(straddling) == 0 {
+		if hasPairwiseReportWindowOverlap(contained) {
+			s.warnings = append(s.warnings, Warning{
+				Code:    "scope_overlap",
+				Scope:   requestID,
+				Message: fmt.Sprintf("Частично пересекающиеся подокна [from, to) для запроса %s (%d шт.) не будут суммироваться при оценке окна после ревью.", requestID, len(contained)),
+			})
+		}
+		s.notDouble = append(s.notDouble, fmt.Sprintf("Оконные срезы [from, to) для запроса %s (%d шт.) использованы только для атрибуции периодов и не суммировались с полным отчётом запроса.", requestID, len(contained)))
+		return latestFull, nil, contained
+	}
+
+	if len(straddling) == 0 && len(contained) == 0 && !hasPairwiseReportWindowOverlap(afterFull) {
+		combined := make([]*RequestMetricsReport, 0, 1+len(afterFull))
+		combined = append(combined, latestFull)
+		combined = append(combined, afterFull...)
+		s.warnDisjointWindowGaps(requestID, combined)
+		return combined[len(combined)-1], combined, nil
+	}
+
+	all := append([]*RequestMetricsReport{latestFull}, bounded...)
+	sortReportsByAsOf(all)
+	chosen := all[len(all)-1]
+	s.warnings = append(s.warnings, Warning{
+		Code:    "scope_overlap",
+		Scope:   requestID,
+		Message: fmt.Sprintf("Снимок stats request без from/to (ограничен as_of=%s) перекрывается с более поздним или пересекающимся окном для запроса %s; периоды не суммировались, взят последний снимок (as_of=%s).", latestFull.Window.AsOf, requestID, chosen.Window.AsOf),
+	})
+	return chosen, nil, nil
+}
+
+func (s *analysisState) warnDisjointWindowGaps(requestID string, ordered []*RequestMetricsReport) {
+	for i := 0; i+1 < len(ordered); i++ {
+		prevEnd := parseWindow(ordered[i].Window).effectiveEnd()
+		nextPW := parseWindow(ordered[i+1].Window)
+		if nextPW.valid && nextPW.hasFrom && nextPW.from.After(prevEnd) {
+			s.warnings = append(s.warnings, Warning{
+				Code:    "window_gap",
+				Scope:   requestID,
+				Message: fmt.Sprintf("Между непересекающимися окнами запроса %s имеется непокрытый интервал (%s .. %s); события в этом промежутке не вошли в итог.", requestID, prevEnd.Format(time.RFC3339Nano), nextPW.from.Format(time.RFC3339Nano)),
+			})
+		}
+	}
 }
 
 func (s *analysisState) deduplicateBoundedSubWindows(requestID string, list []*RequestMetricsReport) []*RequestMetricsReport {
@@ -764,39 +843,24 @@ func (s *analysisState) checkReviewCompleteness(requestID string, view *RequestR
 			Message: fmt.Sprintf("В истории ревью запроса %s отсутствуют номера раундов %v%s (возможна неполная выгрузка страниц).", requestID, listed, suffix),
 		})
 	}
-	if hasUnclosedPagination(pages) {
+	terminatedList, unclosed := evaluateReviewPagination(pages, requestID)
+	if unclosed {
 		view.PaginationIncomplete = true
 		s.warnings = append(s.warnings, Warning{
 			Code:    "incomplete_review_pagination",
 			Scope:   requestID,
-			Message: fmt.Sprintf("Выгрузка requests reviews для запроса %s содержит next_after > 0 без завершающей страницы (next_after=0); число наблюдаемых раундов неполно.", requestID),
+			Message: fmt.Sprintf("Выгрузка requests reviews для запроса %s содержит next_after > 0 без доказанного продолжения за курсором и завершающей страницы (next_after=0); число наблюдаемых раундов неполно.", requestID),
 		})
 	}
-	terminatedList := hasTerminatedReviewList(pages)
-	if !terminatedList && !hasIndependentTotal {
+	if !terminatedList && !unclosed && !hasIndependentTotal {
 		s.warnings = append(s.warnings, Warning{
 			Code:    "single_review_detail_incomplete",
 			Scope:   requestID,
 			Message: fmt.Sprintf("Для запроса %s загружены только отдельные записи requests review без завершённого списка requests reviews (next_after=0); полнота истории раундов не подтверждена.", requestID),
 		})
 	}
-	view.RoundsComplete = (terminatedList || hasIndependentTotal) && !view.PaginationIncomplete && missingCount == 0
-}
-
-func hasUnclosedPagination(pages []LoadedArtifact) bool {
-	hasNonZero := false
-	hasZeroPage := false
-	for _, p := range pages {
-		if p.Kind != "request_reviews" {
-			continue
-		}
-		if p.NextAfter > 0 {
-			hasNonZero = true
-		} else {
-			hasZeroPage = true
-		}
-	}
-	return hasNonZero && !hasZeroPage
+	view.DetailsComplete = terminatedList && !view.PaginationIncomplete && missingCount == 0
+	view.RoundsComplete = view.DetailsComplete || (hasIndependentTotal && !view.PaginationIncomplete)
 }
 
 func summarizeReviewRound(rev RequestReview) ReviewRoundSummary {
@@ -1038,6 +1102,7 @@ func (s *analysisState) buildAggregates(report *AnalysisReport) {
 		ReviewRoundCount:     s.reviewRoundCount,
 		TransitionCount:      s.transitionCount,
 		SummaryRowCount:      s.summaryRowCount,
+		UsageSourceScope:     s.usageSourceScope,
 		MixedWindows:         detectMixedWindows(report.Requests),
 		ScopesNotDoubleCount: s.notDouble,
 	}
@@ -1097,86 +1162,116 @@ func accumulateRequestReviewTotals(r RequestAnalysis, tot *AggregateTotals, revA
 	}
 }
 
+type requestRollupAcc struct {
+	tot               AggregateTotals
+	revAgg            AggregateReviewView
+	coordUsage        UsageMetrics
+	devUsage          UsageMetrics
+	aggEffort         RoleEffortSummary
+	aggWaits          WaitMetric
+	aggRel            ReliabilityMetrics
+	hasEffort         bool
+	hasWaits          bool
+	hasRel            bool
+	hasTaskOnly       bool
+	hasRequestMetrics bool
+	execSum           int64
+	wallSum           int64
+}
+
+func (acc *requestRollupAcc) addRequest(r RequestAnalysis) {
+	if r.SourceKind != "reviews_only" {
+		acc.hasRequestMetrics = true
+	}
+	if r.SourceKind == "stats_task_only" {
+		acc.hasTaskOnly = true
+	}
+	switch r.Outcome {
+	case "закрыт":
+		acc.tot.ClosedRequests++
+	case "блокировка":
+		acc.tot.BlockedRequests++
+	default:
+		acc.tot.OtherRequests++
+	}
+	accumulateRequestReviewTotals(r, &acc.tot, &acc.revAgg, &acc.execSum, &acc.wallSum)
+	if r.CardReturns != nil {
+		acc.tot.CardReturns += *r.CardReturns
+		acc.tot.CardReturnsKnown++
+	}
+	acc.tot.Usage = mergeUsage(acc.tot.Usage, r.Usage)
+	acc.coordUsage = mergeUsage(acc.coordUsage, r.Coordinator.Usage)
+	acc.devUsage = mergeUsage(acc.devUsage, r.Developer.Usage)
+	if r.Effort != nil {
+		acc.aggEffort = mergeRoleEffort(acc.aggEffort, *r.Effort, false)
+		acc.hasEffort = true
+	}
+	if r.Waits != nil {
+		acc.aggWaits = mergeWaitSum(acc.aggWaits, *r.Waits)
+		acc.hasWaits = true
+	}
+	if r.Reliability != nil {
+		acc.aggRel = mergeReliability(acc.aggRel, *r.Reliability)
+		acc.hasRel = true
+	}
+}
+
 func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
-	tot := AggregateTotals{
-		Requests:         len(report.Requests),
-		Usage:            emptyUsage(0),
-		RevmuxTokensNote: revmuxExclusionNote,
+	acc := requestRollupAcc{
+		tot: AggregateTotals{
+			Requests:         len(report.Requests),
+			Usage:            emptyUsage(0),
+			RevmuxTokensNote: revmuxExclusionNote,
+		},
+		revAgg: AggregateReviewView{
+			RevmuxTokensNote: revmuxExclusionNote,
+		},
+		coordUsage: emptyUsage(0),
+		devUsage:   emptyUsage(0),
 	}
-	revAgg := AggregateReviewView{
-		RevmuxTokensNote: revmuxExclusionNote,
-	}
-	coordUsage := emptyUsage(0)
-	devUsage := emptyUsage(0)
-	var aggEffort RoleEffortSummary
-	var aggWaits WaitMetric
-	var aggRel ReliabilityMetrics
-	hasEffort, hasWaits, hasRel := false, false, false
-	hasTaskOnly := false
-	var execSum, wallSum int64
-
 	for _, r := range report.Requests {
-		if r.SourceKind == "stats_task_only" {
-			hasTaskOnly = true
-		}
-		switch r.Outcome {
-		case "закрыт":
-			tot.ClosedRequests++
-		case "блокировка":
-			tot.BlockedRequests++
-		default:
-			tot.OtherRequests++
-		}
-		accumulateRequestReviewTotals(r, &tot, &revAgg, &execSum, &wallSum)
-		if r.CardReturns != nil {
-			tot.CardReturns += *r.CardReturns
-			tot.CardReturnsKnown++
-		}
-		tot.Usage = mergeUsage(tot.Usage, r.Usage)
-		coordUsage = mergeUsage(coordUsage, r.Coordinator.Usage)
-		devUsage = mergeUsage(devUsage, r.Developer.Usage)
-		if r.Effort != nil {
-			aggEffort = mergeRoleEffort(aggEffort, *r.Effort, false)
-			hasEffort = true
-		}
-		if r.Waits != nil {
-			aggWaits = mergeWaitSum(aggWaits, *r.Waits)
-			hasWaits = true
-		}
-		if r.Reliability != nil {
-			aggRel = mergeReliability(aggRel, *r.Reliability)
-			hasRel = true
-		}
+		acc.addRequest(r)
 	}
 
-	if len(report.Requests) == 0 {
-		s.populateFallbackTotals(report, &tot, &coordUsage, &devUsage, &aggEffort, &aggWaits, &aggRel, &hasEffort, &hasWaits, &hasRel)
+	if acc.hasRequestMetrics {
+		s.usageSourceScope = "requests"
+		if len(s.selectedProjects) > 0 {
+			s.notDouble = append(s.notDouble, "Отчёты stats project не суммировались с отчётами stats request / сводками запросов.")
+		}
+		if len(s.agentReports) > 0 {
+			s.notDouble = append(s.notDouble, "Срезы stats agents не суммировались с отчётами stats request / stats project.")
+		}
+	} else {
+		if len(s.selectedProjects) > 0 && len(s.agentReports) > 0 {
+			s.notDouble = append(s.notDouble, "Срезы stats agents не суммировались с отчётами stats project.")
+		}
+		s.populateFallbackTotals(report, &acc.tot, &acc.coordUsage, &acc.devUsage, &acc.aggEffort, &acc.aggWaits, &acc.aggRel, &acc.hasEffort, &acc.hasWaits, &acc.hasRel)
 	}
 
 	// Both aggregate completeness flags require complete known review data for ALL requests.
-	if len(report.Requests) > 0 && revAgg.RequestsWithRoundCount == len(report.Requests) && revAgg.IncompleteRequests == 0 {
-		revAgg.RoundsComplete = true
-		tot.RevmuxRoundsComplete = true
+	if len(report.Requests) > 0 && acc.revAgg.RequestsWithRoundCount == len(report.Requests) && acc.revAgg.IncompleteRequests == 0 {
+		acc.revAgg.RoundsComplete = true
+		acc.tot.RevmuxRoundsComplete = true
 	}
-	if revAgg.KnownExecDurationCnt > 0 {
-		revAgg.TotalExecDurationMS = &execSum
+	if acc.revAgg.KnownExecDurationCnt > 0 {
+		acc.revAgg.TotalExecDurationMS = &acc.execSum
 	}
-	if revAgg.KnownWallDurationCnt > 0 {
-		revAgg.TotalWallDurationMS = &wallSum
+	if acc.revAgg.KnownWallDurationCnt > 0 {
+		acc.revAgg.TotalWallDurationMS = &acc.wallSum
 	}
-	tot.Derived = computeDerived(tot.Usage)
-	if hasEffort {
-		tot.Effort = &aggEffort
+	acc.tot.Derived = computeDerived(acc.tot.Usage)
+	if acc.hasEffort {
+		acc.tot.Effort = &acc.aggEffort
 	}
-	if hasWaits {
-		tot.Waits = &aggWaits
+	if acc.hasWaits {
+		acc.tot.Waits = &acc.aggWaits
 	}
-	if hasRel {
-		tot.Reliability = &aggRel
+	if acc.hasRel {
+		acc.tot.Reliability = &acc.aggRel
 	}
-	report.Totals = tot
-	report.ReviewSummary = revAgg
-	s.finalizeRoleBreakdowns(report, coordUsage, devUsage, aggEffort, hasEffort, hasTaskOnly)
+	report.Totals = acc.tot
+	report.ReviewSummary = acc.revAgg
+	s.finalizeRoleBreakdowns(report, acc.coordUsage, acc.devUsage, acc.aggEffort, acc.hasEffort, acc.hasTaskOnly)
 }
 
 func (s *analysisState) finalizeRoleBreakdowns(
@@ -1221,6 +1316,10 @@ func (s *analysisState) populateFallbackTotals(
 	hasEffort, hasWaits, hasRel *bool,
 ) {
 	if len(s.selectedProjects) > 0 {
+		s.usageSourceScope = "project_fallback"
+		if len(report.Requests) > 0 {
+			s.notDouble = append(s.notDouble, "В запросах присутствует только история ревью без stats request; источником метрик usage/effort/roles/models выступает stats project, а история ревью агрегирована отдельно.")
+		}
 		for _, p := range s.selectedProjects {
 			tot.Usage = mergeUsage(tot.Usage, p.Usage)
 			*aggEffort = mergeRoleEffort(*aggEffort, p.Effort, false)
@@ -1235,6 +1334,10 @@ func (s *analysisState) populateFallbackTotals(
 		return
 	}
 	if len(report.AgentSlices) == 1 {
+		s.usageSourceScope = "agent_slice_fallback"
+		if len(report.Requests) > 0 {
+			s.notDouble = append(s.notDouble, "В запросах присутствует только история ревью без stats request; источником метрик usage/roles/models выступает одиночный срез stats agents, а история ревью агрегирована отдельно.")
+		}
 		a := report.AgentSlices[0]
 		tot.Usage = mergeUsage(tot.Usage, a.Totals.Usage)
 		*aggRel = mergeReliability(*aggRel, a.Totals.Reliability)
@@ -1246,6 +1349,7 @@ func (s *analysisState) populateFallbackTotals(
 		return
 	}
 	if len(report.AgentSlices) > 1 {
+		s.usageSourceScope = "unmergeable_agent_slices"
 		reason := fmt.Sprintf("Передано %d самостоятельных отчётов stats agents без идентичности фильтров (project/request/card/role/adapter/profile/model); независимость срезов не доказана, поэтому общий итог и суммарные разбивки по ролям и моделям не строятся — каждый срез показан отдельно.", len(report.AgentSlices))
 		tot.UnaggregatedReason = reason
 		s.warnings = append(s.warnings, Warning{
@@ -1254,6 +1358,10 @@ func (s *analysisState) populateFallbackTotals(
 			Message: reason,
 		})
 		s.notDouble = append(s.notDouble, reason)
+		return
+	}
+	if len(report.Requests) > 0 {
+		s.usageSourceScope = "reviews_only"
 	}
 }
 

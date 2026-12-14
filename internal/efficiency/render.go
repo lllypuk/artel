@@ -114,8 +114,8 @@ func writeHeader(b *strings.Builder, report *AnalysisReport, md bool) {
 func writeScopeAndWarnings(b *strings.Builder, report *AnalysisReport, md bool) {
 	writeSectionHeading(b, "1. Область анализа, периоды и защита от двойного счёта", md)
 	sc := report.Scope
-	fmt.Fprintf(b, "- Источников: %d (запросов: %d, проектных отчётов: %d, карточек stats task: %d, срезов stats agents: %d, раундов revmux: %d, переходов: %d, сводных строк: %d).\n",
-		sc.InputCount, sc.RequestCount, sc.ProjectReportCount, sc.CardReportCount, sc.AgentReportCount, sc.ReviewRoundCount, sc.TransitionCount, sc.SummaryRowCount)
+	fmt.Fprintf(b, "- Источников: %d (запросов: %d, проектных отчётов: %d, карточек stats task: %d, срезов stats agents: %d, раундов revmux: %d, переходов: %d, сводных строк: %d); источник метрик usage: %s.\n",
+		sc.InputCount, sc.RequestCount, sc.ProjectReportCount, sc.CardReportCount, sc.AgentReportCount, sc.ReviewRoundCount, sc.TransitionCount, sc.SummaryRowCount, usageSourceScopeLabel(sc.UsageSourceScope))
 	fmt.Fprintf(b, "- Граница счётчиков: %s\n", sanitizeInline(report.Totals.RevmuxTokensNote))
 	fmt.Fprintf(b, "- Счётчики токенов (`input`, `output`, `cached_read`, `cached_write`, `thought`, `total`) никогда не складываются повторно друг с другом; `null` (нет данных) и `overflow` не подменяются нулём.\n")
 	for _, note := range sc.ScopesNotDoubleCount {
@@ -492,6 +492,23 @@ func roleLabelRU(role string) string {
 		return "разработчик"
 	default:
 		return sanitizeInline(role)
+	}
+}
+
+func usageSourceScopeLabel(scope string) string {
+	switch scope {
+	case "requests":
+		return "отчёты/сводки запросов"
+	case "project_fallback":
+		return "stats project (история ревью агрегирована отдельно)"
+	case "agent_slice_fallback":
+		return "одиночный срез stats agents (история ревью агрегирована отдельно)"
+	case "unmergeable_agent_slices":
+		return "несуммируемые срезы stats agents (показаны раздельно)"
+	case "reviews_only":
+		return "только история ревью (метрики usage отсутствуют)"
+	default:
+		return "не определён"
 	}
 }
 
