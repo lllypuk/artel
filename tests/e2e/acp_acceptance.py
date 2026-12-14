@@ -26,6 +26,7 @@ class Acceptance:
         self.config = root / "private/acp.json"
         self.invocation_log = root / "adapter-invocations.jsonl"
         self.revmux_log = root / "revmux-invocations.jsonl"
+        self.revmux_exec_log = root / "revmux-exec-marker.jsonl"
         self.owner_dirty_readme = "base\nowner-dirty-edit\n"
         self.owner_untracked = "owner-scratch\n"
         for name in ("repo", "review-repo", "private", "owner-home", "coordinator", "developer",
@@ -93,6 +94,9 @@ class Acceptance:
         script = f"""#!{sys.executable}
 import json, os, re, subprocess, sys
 from pathlib import Path
+
+with open({repr(str(self.revmux_exec_log))}, "a", encoding="utf-8") as execf:
+    execf.write(json.dumps({{"argv": sys.argv[1:]}}) + "\\n")
 
 argv = sys.argv[1:]
 def flag_val(prefix):
@@ -290,7 +294,8 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
 
     def assert_no_execution_before_first_request(self):
         assert not self.invocation_log.exists(), "readiness must not launch ACP adapters"
-        assert not self.revmux_log.exists(), "readiness must not launch revmux"
+        assert not self.revmux_exec_log.exists(), "readiness must not launch revmux"
+        assert not self.revmux_log.exists(), "readiness must not record revmux rounds"
         assert not (self.root / "db.worktrees").exists(), "readiness must not create git worktrees"
 
     def _assert_readiness_common(self, report, project_id, name, root, head, review_mode):
@@ -769,6 +774,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert len(deg_notices) == 1 and "degraded sources: peer" in deg_notices[0]["text"], deg_notices
         assert str(self.root) not in deg_notices[0]["text"] and self.token.read_text().strip() not in deg_notices[0]["text"]
         assert len(self.revmux_calls(deg_req)) == 2
+        assert self.revmux_exec_log.exists() and self.revmux_exec_log.read_text(encoding="utf-8").strip() != ""
 
     def verify_closed_visibility_after_project_upgrade(self):
         # Closed coordinator-mode requests keep review_required=false even after switching project to revmux.
