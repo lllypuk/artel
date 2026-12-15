@@ -45,12 +45,18 @@ type DeliverySourceMember struct {
 
 // AssembleDeliveryUnitInput specifies isolated local Git preparation for one
 // delivery unit. TargetBranch is read-only and never mutated.
+// ExpectedPreviousRevision must match the unit's previously recorded direct
+// delivery branch tip (or be empty for first preparation / conflict state where
+// no foreign branch may already exist). When ResolvedRevision is supplied,
+// ExpectedConflictBase must match the live target branch tip.
 type AssembleDeliveryUnitInput struct {
-	ProjectRoot      string
-	TargetBranch     string
-	DeliveryBranch   string
-	Members          []DeliverySourceMember
-	ResolvedRevision string
+	ProjectRoot              string
+	TargetBranch             string
+	DeliveryBranch           string
+	ExpectedPreviousRevision string
+	ExpectedConflictBase     string
+	Members                  []DeliverySourceMember
+	ResolvedRevision         string
 }
 
 // AssembleDeliveryUnitResult holds the outcome of local Git preparation.
@@ -111,7 +117,7 @@ func (m Manager) LookupTargetBranchHead(ctx context.Context, projectRoot, target
 	if err != nil {
 		return "", err
 	}
-	sha, exists, err := lookupBranchRef(ctx, defaultGitTimeout, projectRoot, targetBranch, repo.objectFormat)
+	sha, exists, err := lookupDirectBranchRef(ctx, defaultGitTimeout, projectRoot, targetBranch, repo.objectFormat)
 	if err != nil {
 		return "", err
 	}
@@ -134,7 +140,7 @@ func (m Manager) InspectDeliveryUnitGit(ctx context.Context, projectRoot, target
 	if err != nil {
 		return DeliveryUnitGitStatus{}, err
 	}
-	targetHead, exists, err := lookupBranchRef(ctx, defaultGitTimeout, projectRoot, targetBranch, repo.objectFormat)
+	targetHead, exists, err := lookupDirectBranchRef(ctx, defaultGitTimeout, projectRoot, targetBranch, repo.objectFormat)
 	if err != nil {
 		return DeliveryUnitGitStatus{}, err
 	}
@@ -146,8 +152,13 @@ func (m Manager) InspectDeliveryUnitGit(ctx context.Context, projectRoot, target
 		BaseDrifted:      recordedBase != "" && targetHead != recordedBase,
 	}
 	if deliveryBranch != "" && domain.ValidDeliveryBranchName(deliveryBranch) {
-		head, ok, err := lookupBranchRef(ctx, defaultGitTimeout, projectRoot, deliveryBranch, repo.objectFormat)
+		head, ok, err := lookupDirectBranchRef(ctx, defaultGitTimeout, projectRoot, deliveryBranch, repo.objectFormat)
 		if err != nil {
+			if errors.Is(err, ErrBranchMismatch) {
+				status.DeliveryBranchExists = true
+				status.DeliveryBranchMatches = false
+				return status, nil
+			}
 			return DeliveryUnitGitStatus{}, err
 		}
 		status.DeliveryBranchExists = ok
@@ -242,7 +253,7 @@ func (m Manager) VerifyDeliveryUnit(
 	if !validSHAForFormat(expectedBase, repo.objectFormat) || !validSHAForFormat(expectedHead, repo.objectFormat) {
 		return VerifiedDeliveryUnitGit{}, fmt.Errorf("%w: canonical base and assembled SHAs required", ErrInvalidInput)
 	}
-	actualBase, baseExists, err := lookupBranchRef(ctx, defaultGitTimeout, projectRoot, targetBranch, repo.objectFormat)
+	actualBase, baseExists, err := lookupDirectBranchRef(ctx, defaultGitTimeout, projectRoot, targetBranch, repo.objectFormat)
 	if err != nil {
 		return VerifiedDeliveryUnitGit{}, err
 	}
@@ -252,7 +263,7 @@ func (m Manager) VerifyDeliveryUnit(
 	if actualBase != expectedBase {
 		return VerifiedDeliveryUnitGit{}, fmt.Errorf("%w: target branch %s moved from %s to %s", ErrBaseRevisionChanged, targetBranch, expectedBase, actualBase)
 	}
-	actualHead, headExists, err := lookupBranchRef(ctx, defaultGitTimeout, projectRoot, deliveryBranch, repo.objectFormat)
+	actualHead, headExists, err := lookupDirectBranchRef(ctx, defaultGitTimeout, projectRoot, deliveryBranch, repo.objectFormat)
 	if err != nil {
 		return VerifiedDeliveryUnitGit{}, err
 	}
@@ -340,7 +351,7 @@ func (v VerifiedDeliveryUnitGit) WithLockedRefs(ctx context.Context, apply func(
 	defer done()
 	stop := context.AfterFunc(prepareCtx, cancel)
 	defer stop()
-	txScript := fmt.Sprintf("start\nverify refs/heads/%s %s\nverify refs/heads/%s %s\nprepare\n",
+	txScript := fmt.Sprintf("start\noption no-deref\nverify refs/heads/%s %s\nverify refs/heads/%s %s\nprepare\n",
 		v.TargetBranch, v.BaseRevision, v.DeliveryBranch, v.AssembledRevision)
 	if _, err = io.WriteString(in, txScript); err != nil {
 		return gitFailure(prepareCtx.Err(), ErrRevisionMismatch)
@@ -348,10 +359,16 @@ func (v VerifiedDeliveryUnitGit) WithLockedRefs(ctx context.Context, apply func(
 	scanner := bufio.NewScanner(out)
 	if !scanner.Scan() || scanner.Text() != "start: ok" || !scanner.Scan() || scanner.Text() != "prepare: ok" || !stop() {
 		// Distinguish base branch drift from delivery branch movement for clearer diagnostics.
-		if curBase, ok, baseErr := lookupBranchRef(context.WithoutCancel(ctx), defaultGitTimeout, v.ProjectRoot, v.TargetBranch, v.ObjectFormat); baseErr == nil && ok && curBase != v.BaseRevision {
+		if curBase, ok, baseErr := lookupDirectBranchRef(context.WithoutCancel(ctx), defaultGitTimeout, v.ProjectRoot, v.TargetBranch, v.ObjectFormat); baseErr == nil && ok && curBase != v.BaseRevision {
 			return gitFailure(prepareCtx.Err(), ErrBaseRevisionChanged)
 		}
 		return gitFailure(prepareCtx.Err(), ErrRevisionMismatch)
+	}
+	if err := ensureDirectBranchRef(ctx, v.ProjectRoot, v.TargetBranch); err != nil {
+		return err
+	}
+	if err := ensureDirectBranchRef(ctx, v.ProjectRoot, v.DeliveryBranch); err != nil {
+		return err
 	}
 	return apply()
 }
@@ -380,7 +397,7 @@ func (m Manager) validateAssemblyInputs(ctx context.Context, in AssembleDelivery
 	if err != nil {
 		return repoIdentity{}, "", "", false, err
 	}
-	targetBaseRev, targetExists, err := lookupBranchRef(ctx, defaultGitTimeout, in.ProjectRoot, in.TargetBranch, repo.objectFormat)
+	targetBaseRev, targetExists, err := lookupDirectBranchRef(ctx, defaultGitTimeout, in.ProjectRoot, in.TargetBranch, repo.objectFormat)
 	if err != nil {
 		return repoIdentity{}, "", "", false, err
 	}
@@ -390,11 +407,78 @@ func (m Manager) validateAssemblyInputs(ctx context.Context, in AssembleDelivery
 	if err := checkDeliveryBranchAvailable(ctx, in.ProjectRoot, in.DeliveryBranch); err != nil {
 		return repoIdentity{}, "", "", false, err
 	}
-	prevBranchRev, prevBranchExists, err := lookupBranchRef(ctx, defaultGitTimeout, in.ProjectRoot, in.DeliveryBranch, repo.objectFormat)
+	prevBranchRev, prevBranchExists, err := lookupDirectBranchRef(ctx, defaultGitTimeout, in.ProjectRoot, in.DeliveryBranch, repo.objectFormat)
 	if err != nil {
 		return repoIdentity{}, "", "", false, err
 	}
+	if err := verifyDeliveryBranchOwnership(in.DeliveryBranch, in.ExpectedPreviousRevision, prevBranchRev, prevBranchExists, repo.objectFormat); err != nil {
+		return repoIdentity{}, "", "", false, err
+	}
 	return repo, targetBaseRev, prevBranchRev, prevBranchExists, nil
+}
+
+func verifyDeliveryBranchOwnership(branch, expectedPrev, actualPrev string, exists bool, objectFormat string) error {
+	if expectedPrev == "" {
+		if exists {
+			return fmt.Errorf("%w: delivery branch %s already exists with unexpected commit %s", ErrBranchCollision, branch, actualPrev)
+		}
+		return nil
+	}
+	if !validSHAForFormat(expectedPrev, objectFormat) {
+		return fmt.Errorf("%w: invalid expected previous delivery branch SHA", ErrInvalidInput)
+	}
+	if !exists || actualPrev != expectedPrev {
+		return fmt.Errorf("%w: delivery branch %s tip %q does not match recorded owner revision %s", ErrBranchMismatch, branch, actualPrev, expectedPrev)
+	}
+	return nil
+}
+
+func ensureDirectBranchRef(ctx context.Context, projectRoot, branch string) error {
+	ref := "refs/heads/" + branch
+	sym, code, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "symbolic-ref", "--no-recurse", "-q", ref)
+	if err == nil && code == 0 && sym != "" {
+		return fmt.Errorf("%w: branch %s must not be a symbolic ref", ErrBranchMismatch, branch)
+	}
+	if err != nil && code != 1 {
+		return gitFailure(err, fmt.Errorf("%w: cannot verify direct branch ref %s", ErrBranchMismatch, branch))
+	}
+	return nil
+}
+
+func lookupDirectBranchRef(ctx context.Context, timeout time.Duration, repoDir, branch, objectFormat string) (string, bool, error) {
+	if err := ensureDirectBranchRef(ctx, repoDir, branch); err != nil {
+		return "", true, err
+	}
+	ref := "refs/heads/" + branch
+	out, _, err := gitRunString(ctx, timeout, repoDir, true, "for-each-ref", "--format=%(refname)\t%(symref)\t%(objectname)", "--", ref)
+	if err != nil {
+		return "", false, err
+	}
+	if out == "" {
+		return "", false, nil
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		parts := strings.Split(line, "\t")
+		if len(parts) != 3 || parts[0] != ref {
+			continue
+		}
+		if parts[1] != "" {
+			return "", true, fmt.Errorf("%w: branch %s must not be a symbolic ref", ErrBranchMismatch, branch)
+		}
+		sha := parts[2]
+		if !validSHAForFormat(sha, objectFormat) {
+			return "", true, fmt.Errorf("%w: invalid branch commit SHA for %s", ErrBranchMismatch, branch)
+		}
+		commitOK, err := isCommitObject(ctx, timeout, repoDir, sha, objectFormat)
+		if err != nil {
+			return "", true, err
+		}
+		if !commitOK {
+			return "", true, fmt.Errorf("%w: branch %s does not point to a commit", ErrBranchMismatch, branch)
+		}
+		return sha, true, nil
+	}
+	return "", false, nil
 }
 
 func checkDeliveryBranchAvailable(ctx context.Context, projectRoot, deliveryBranch string) error {
@@ -469,6 +553,12 @@ func validateResolvedUnitRevision(
 	repo repoIdentity,
 	targetBaseRev string,
 ) (AssembleDeliveryUnitResult, error) {
+	if !validSHAForFormat(in.ExpectedConflictBase, repo.objectFormat) {
+		return AssembleDeliveryUnitResult{}, fmt.Errorf("%w: recorded conflict base_revision required for resolved_revision", ErrInvalidInput)
+	}
+	if targetBaseRev != in.ExpectedConflictBase {
+		return AssembleDeliveryUnitResult{}, fmt.Errorf("%w: target branch %s moved from conflict base %s to %s", ErrBaseRevisionChanged, in.TargetBranch, in.ExpectedConflictBase, targetBaseRev)
+	}
 	if !validSHAForFormat(in.ResolvedRevision, repo.objectFormat) {
 		return AssembleDeliveryUnitResult{}, fmt.Errorf("%w: canonical resolved_revision SHA required", ErrInvalidInput)
 	}
@@ -488,6 +578,18 @@ func validateResolvedUnitRevision(
 	}
 	if !descends {
 		return AssembleDeliveryUnitResult{}, fmt.Errorf("%w: resolved_revision %s does not descend from target base %s", ErrAncestryViolation, in.ResolvedRevision, targetBaseRev)
+	}
+	for _, member := range in.Members {
+		if in.ResolvedRevision == member.VerifiedRevision {
+			return AssembleDeliveryUnitResult{}, fmt.Errorf("%w: resolved_revision must be a resolved commit distinct from unmerged member %s", ErrAncestryViolation, member.RequestID)
+		}
+		includesMember, err := isAncestor(ctx, defaultGitTimeout, in.ProjectRoot, member.VerifiedRevision, in.ResolvedRevision)
+		if err != nil {
+			return AssembleDeliveryUnitResult{}, err
+		}
+		if !includesMember {
+			return AssembleDeliveryUnitResult{}, fmt.Errorf("%w: resolved_revision %s does not descend from member %s revision %s", ErrAncestryViolation, in.ResolvedRevision, member.RequestID, member.VerifiedRevision)
+		}
 	}
 	return AssembleDeliveryUnitResult{
 		Outcome:           domain.DeliveryUnitAssemblyOutcomeAssembled,
@@ -708,12 +810,18 @@ func zeroSHAForFormat(objectFormat string) string {
 }
 
 func publishBranchRefAtomic(ctx context.Context, projectRoot, objectFormat, branch, newRev, prevRev string, prevExists bool) error {
+	if !strings.HasPrefix(branch, DeliveryUnitBranchPrefix) {
+		return fmt.Errorf("%w: refusing to update non-delivery branch %s", ErrInvalidInput, branch)
+	}
+	if err := ensureDirectBranchRef(ctx, projectRoot, branch); err != nil {
+		return err
+	}
 	oldRev := zeroSHAForFormat(objectFormat)
 	if prevExists {
 		oldRev = prevRev
 	}
 	_, _, err := gitRunDelivery(ctx, defaultGitTimeout, projectRoot, "",
-		"update-ref", "refs/heads/"+branch, newRev, oldRev)
+		"update-ref", "--no-deref", "refs/heads/"+branch, newRev, oldRev)
 	if err != nil {
 		return gitFailure(err, fmt.Errorf("%w: cannot update delivery branch %s", ErrBranchCollision, branch))
 	}
@@ -721,20 +829,32 @@ func publishBranchRefAtomic(ctx context.Context, projectRoot, objectFormat, bran
 }
 
 func deleteBranchRefIfMatch(ctx context.Context, projectRoot, branch, expectRev string) error {
+	if !strings.HasPrefix(branch, DeliveryUnitBranchPrefix) {
+		return fmt.Errorf("%w: refusing to delete non-delivery branch %s", ErrInvalidInput, branch)
+	}
+	if err := ensureDirectBranchRef(ctx, projectRoot, branch); err != nil {
+		return err
+	}
 	_, _, err := gitRunDelivery(ctx, defaultGitTimeout, projectRoot, "",
-		"update-ref", "-d", "refs/heads/"+branch, expectRev)
+		"update-ref", "--no-deref", "-d", "refs/heads/"+branch, expectRev)
 	return err
 }
 
 func rollbackBranchRef(projectRoot, branch, createdRev, prevRev string, prevExists bool) {
+	if !strings.HasPrefix(branch, DeliveryUnitBranchPrefix) {
+		return
+	}
 	rbCtx, cancel := context.WithTimeout(context.Background(), defaultGitTimeout)
 	defer cancel()
+	if err := ensureDirectBranchRef(rbCtx, projectRoot, branch); err != nil {
+		return
+	}
 	if !prevExists {
 		_ = deleteBranchRefIfMatch(rbCtx, projectRoot, branch, createdRev)
 		return
 	}
 	_, _, _ = gitRunDelivery(rbCtx, defaultGitTimeout, projectRoot, "",
-		"update-ref", "refs/heads/"+branch, prevRev, createdRev)
+		"update-ref", "--no-deref", "refs/heads/"+branch, prevRev, createdRev)
 }
 
 func deliveryGitEnv(committerDate string) []string {

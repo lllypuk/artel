@@ -763,7 +763,44 @@ func TestDeliveryGroupConflictBaseChangeAndBranchTamperBlockDelivery(t *testing.
 		app.WithDeliveryUnitReviewRunner(passingReviewRunner()),
 	)
 	verifyConflictAndResolution(t, env, svc, recipient, base0, reqA, reqB)
-	verifyBaseDriftAndTamper(t, env, svc, recipient, base0, reqA)
+	reqFresh := env.createAndCloseRequest("Fresh for base drift", "fresh.txt", "fresh\n")
+	verifyBaseDriftAndTamper(t, env, svc, recipient, base0, reqFresh)
+}
+
+func createMergeResolvedCommit(t *testing.T, repoDir, baseRev string, memberRevs []string, resolvedFile, resolvedContent string) string {
+	t.Helper()
+	tmpBranch := "manual-resolve-" + uuid.NewV4().String()[:8]
+	runDeliveryGit(t, repoDir, "checkout", "-b", tmpBranch, baseRev)
+	for _, rev := range memberRevs {
+		// #nosec G204 -- Fixed test helper invokes git merge on temp repo.
+		cmd := exec.CommandContext(t.Context(), "git", "-C", repoDir, "merge", "--no-ff", "--no-commit", rev)
+		cmd.Env = isolatedGitEnv(t)
+		_, _ = cmd.CombinedOutput()
+		if err := os.WriteFile(filepath.Join(repoDir, resolvedFile), []byte(resolvedContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runDeliveryGit(t, repoDir, "add", "--", resolvedFile)
+		runDeliveryGit(t, repoDir, "commit", "-m", "merge resolved "+rev[:8])
+	}
+	resolved := runDeliveryGit(t, repoDir, "rev-parse", "HEAD")
+	runDeliveryGit(t, repoDir, "checkout", "main")
+	runDeliveryGit(t, repoDir, "branch", "-D", tmpBranch)
+	return resolved
+}
+
+func createStandaloneCommitOnBase(t *testing.T, repoDir, baseRev, rel, content, msg string) string {
+	t.Helper()
+	tmpBranch := "standalone-" + uuid.NewV4().String()[:8]
+	runDeliveryGit(t, repoDir, "checkout", "-b", tmpBranch, baseRev)
+	if err := os.WriteFile(filepath.Join(repoDir, rel), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runDeliveryGit(t, repoDir, "add", "--", rel)
+	runDeliveryGit(t, repoDir, "commit", "-m", msg)
+	sha := runDeliveryGit(t, repoDir, "rev-parse", "HEAD")
+	runDeliveryGit(t, repoDir, "checkout", "main")
+	runDeliveryGit(t, repoDir, "branch", "-D", tmpBranch)
+	return sha
 }
 
 func verifyConflictAndResolution(t *testing.T, env *groupTestEnv, svc *app.DeliveryGroupService, recipient *recordingUnitTestRecipient, base0 string, reqA, reqB closedGroupReq) {
@@ -772,6 +809,16 @@ func verifyConflictAndResolution(t *testing.T, env *groupTestEnv, svc *app.Deliv
 		{RequestID: reqA.requestID},
 		{RequestID: reqB.requestID},
 	})
+
+	// 1. Passing resolved_revision BEFORE any conflict must fail closed.
+	unrelatedRev := createStandaloneCommitOnBase(t, env.repoDir, base0, "shared.txt", "unrelated\n", "unrelated commit")
+	_, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: conflictGroup.Group.ID, UnitID: conflictGroup.Units[0].Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: conflictGroup.Units[0].Unit.Version, ResolvedRevision: unrelatedRev,
+	})
+	assertDomainErrCode(t, err, "conflict")
+
+	// 2. Normal preparation detects real Git merge conflict on shared.txt and leaves main/worktrees clean.
 	prepRes := mustPrepareGroup(t, svc, conflictGroup.Group.ID)
 	u := prepRes.Group.Units[0]
 	if u.Unit.AssemblyState != domain.DeliveryUnitAssemblyConflict || !strings.Contains(u.Unit.ConflictSummary, "shared.txt") {
@@ -784,20 +831,31 @@ func verifyConflictAndResolution(t *testing.T, env *groupTestEnv, svc *app.Deliv
 		t.Fatalf("expected staging worktree cleaned up, got:\n%s", wtList)
 	}
 
-	// Create a manually conflict-resolved commit descending from base0.
-	runDeliveryGit(t, env.repoDir, "checkout", "-b", "manual-resolve-tmp", base0)
-	if err := os.WriteFile(filepath.Join(env.repoDir, "shared.txt"), []byte("line 1 from A + B\n"), 0o600); err != nil {
-		t.Fatal(err)
+	// 3. Unrelated commit or partial merge (only A without B) must be rejected as conflict resolution.
+	onlyAMerge := createMergeResolvedCommit(t, env.repoDir, base0, []string{reqA.verifiedRev}, "shared.txt", "only A\n")
+	for _, badRev := range []string{unrelatedRev, reqA.verifiedRev, onlyAMerge} {
+		_, err = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+			Actor: domain.RequestOwner, GroupID: conflictGroup.Group.ID, UnitID: u.Unit.ID,
+			IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version, ResolvedRevision: badRev,
+		})
+		assertDomainErrCode(t, err, "conflict")
 	}
-	runDeliveryGit(t, env.repoDir, "add", "shared.txt")
-	runDeliveryGit(t, env.repoDir, "commit", "-m", "resolve A+B conflict")
-	resolvedRev := runDeliveryGit(t, env.repoDir, "rev-parse", "HEAD")
-	runDeliveryGit(t, env.repoDir, "checkout", "main")
-	runDeliveryGit(t, env.repoDir, "branch", "-D", "manual-resolve-tmp")
 
-	u, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+	// 4. Advance main -> base0-based merge resolution must be rejected until unit is re-prepared on base1.
+	resolvedOnBase0 := createMergeResolvedCommit(t, env.repoDir, base0, []string{reqA.verifiedRev, reqB.verifiedRev}, "shared.txt", "line 1 from A + B\n")
+	base1 := env.commitOnMain("before-resolve.txt", "main moved before resolve\n", "advance main before conflict resolve")
+	_, err = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
 		Actor: domain.RequestOwner, GroupID: conflictGroup.Group.ID, UnitID: u.Unit.ID,
-		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version, ResolvedRevision: resolvedRev,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version, ResolvedRevision: resolvedOnBase0,
+	})
+	assertDomainErrCode(t, err, "conflict")
+
+	// 5. Re-prepare on base1 (still conflicts), then supply valid merge-parent resolution descending from base1 + A + B.
+	u = mustPrepareGroup(t, svc, conflictGroup.Group.ID).Group.Units[0]
+	resolvedOnBase1 := createMergeResolvedCommit(t, env.repoDir, base1, []string{reqA.verifiedRev, reqB.verifiedRev}, "shared.txt", "line 1 from A + B on base1\n")
+	u, err = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: conflictGroup.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version, ResolvedRevision: resolvedOnBase1,
 	})
 	if err != nil || u.Unit.AssemblyKind != domain.DeliveryUnitAssemblyKindConflictResolved || !u.Unit.HadConflict || u.Verification.Satisfied {
 		t.Fatalf("conflict_resolved unit must await fresh verification, got %+v err=%v", u, err)
@@ -876,10 +934,27 @@ func verifyBaseDriftAndTamper(t *testing.T, env *groupTestEnv, svc *app.Delivery
 	if err != nil || !uA.Verification.Satisfied {
 		t.Fatalf("verify on latest main: %+v err=%v", uA, err)
 	}
+	// Tamper delivery_branch to point to foreign tip -> both DeliverUnit AND PrepareGroup must reject without overwriting it.
 	runDeliveryGit(t, env.repoDir, "update-ref", "refs/heads/"+uA.Unit.DeliveryBranch, base0)
 	mustDeliverUnitErrCode(t, svc, sepGroup.Group.ID, uA.Unit, domain.DeliveryActionCreatePullRequest, "conflict")
-	if recipient.count() != 1 {
-		t.Fatalf("tampered delivery branch must make 0 extra calls, got %d", recipient.count())
+	_, err = svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: sepGroup.Group.ID, IdempotencyKey: uuid.NewV4().String(),
+	})
+	assertDomainErrCode(t, err, "conflict")
+	if got := runDeliveryGit(t, env.repoDir, "rev-parse", "refs/heads/"+uA.Unit.DeliveryBranch); got != base0 {
+		t.Fatalf("PrepareGroup must not overwrite tampered delivery branch: got %s want %s", got, base0)
+	}
+
+	// Replace delivery_branch with symbolic ref to main -> PrepareGroup and DeliverUnit must reject and preserve main.
+	mainBeforeSym := env.mainHead()
+	runDeliveryGit(t, env.repoDir, "symbolic-ref", "refs/heads/"+uA.Unit.DeliveryBranch, "refs/heads/main")
+	_, err = svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: sepGroup.Group.ID, IdempotencyKey: uuid.NewV4().String(),
+	})
+	assertDomainErrCode(t, err, "conflict")
+	mustDeliverUnitErrCode(t, svc, sepGroup.Group.ID, uA.Unit, domain.DeliveryActionCreatePullRequest, "conflict")
+	if env.mainHead() != mainBeforeSym || recipient.count() != 1 {
+		t.Fatalf("symbolic delivery ref must preserve main and make 0 extra calls: main=%s calls=%d", env.mainHead(), recipient.count())
 	}
 }
 
@@ -1140,8 +1215,18 @@ func verifyConfirmNotAppliedAndWireReceipt(t *testing.T, env *groupTestEnv, reqA
 	if err != nil || string(resReplay.Body) != string(res1.Body) || recipient.count() != 1 {
 		t.Fatalf("expected verbatim idempotent wire replay without extra call, calls=%d err=%v", recipient.count(), err)
 	}
+	// Replaying the same key via Go DeliverUnit must preserve the unknown error (not nil) with 0 extra calls.
+	replayedUnk, err := svc.DeliverUnit(t.Context(), app.DeliverDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: key, Action: domain.DeliveryActionCreatePullRequest,
+		BaseRevision: u.Unit.BaseRevision, AssembledRevision: u.Unit.AssembledRevision,
+	})
+	var uncertain *app.DeliveryUnitUncertainError
+	if !errors.As(err, &uncertain) || replayedUnk.State != domain.RevisionDeliveryStateUnknown || recipient.count() != 1 {
+		t.Fatalf("expected DeliverUnit replay to preserve unknown error without extra call, state=%s calls=%d err=%v", replayedUnk.State, recipient.count(), err)
+	}
 
-	// Read-only inspector proves PR was absent -> resolves to not_applied -> fresh key succeeds cleanly.
+	// Read-only inspector proves PR was absent -> resolves to not_applied.
 	recipient.deliverHook = nil
 	rec, err := svc.ReconcileGroup(t.Context(), app.ReconcileDeliveryGroupInput{
 		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: uuid.NewV4().String(),
@@ -1149,13 +1234,45 @@ func verifyConfirmNotAppliedAndWireReceipt(t *testing.T, env *groupTestEnv, reqA
 	if err != nil || len(rec.Reconciled) != 1 || rec.Reconciled[0].Delivery.State != domain.RevisionDeliveryStateNotApplied {
 		t.Fatalf("expected reconciled not_applied, got %+v err=%v", rec, err)
 	}
+
+	// Repeating DeliverGroup with the SAME key after DeliveryNotAppliedError must report not_applied (never succeeded) with 0 extra calls.
+	verifyNotAppliedGroupReplay(t, svc, recipient, group.Group.ID)
+
+	// Fresh key after not_applied succeeds cleanly.
+	recipient.deliverHook = nil
 	res2, err := svc.DeliverUnitResult(t.Context(), app.DeliverDeliveryUnitInput{
 		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: u.Unit.ID,
 		IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionCreatePullRequest,
 		BaseRevision: u.Unit.BaseRevision, AssembledRevision: u.Unit.AssembledRevision,
 	})
-	if err != nil || res2.Status != 200 || recipient.count() != 2 {
-		t.Fatalf("expected fresh delivery after confirm_not_applied, calls=%d err=%v", recipient.count(), err)
+	if err != nil || res2.Status != 200 || recipient.count() != 3 {
+		t.Fatalf("expected fresh delivery after not_applied, calls=%d err=%v", recipient.count(), err)
+	}
+}
+
+func verifyNotAppliedGroupReplay(t *testing.T, svc *app.DeliveryGroupService, recipient *recordingUnitTestRecipient, groupID string) {
+	t.Helper()
+	recipient.deliverHook = func(_ context.Context, _ app.DeliveryUnitTargetRequest, _ func() app.DeliveryTargetReceipt) (app.DeliveryTargetReceipt, error) {
+		return app.DeliveryTargetReceipt{}, &app.DeliveryNotAppliedError{Reason: "rejected before remote PR creation"}
+	}
+	groupKey := uuid.NewV4().String()
+	rep1, err := svc.DeliverGroup(t.Context(), app.DeliverDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: groupID,
+		IdempotencyKey: groupKey, Action: domain.DeliveryActionCreatePullRequest,
+	})
+	if err != nil || len(rep1.Units) != 1 || rep1.Units[0].Outcome != "not_applied" || rep1.Units[0].Delivery == nil || rep1.Units[0].Delivery.State != domain.RevisionDeliveryStateNotApplied {
+		t.Fatalf("expected first not_applied outcome, got %+v err=%v", rep1.Units, err)
+	}
+	callsAfterFirst := recipient.count()
+	rep2, err := svc.DeliverGroup(t.Context(), app.DeliverDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: groupID,
+		IdempotencyKey: groupKey, Action: domain.DeliveryActionCreatePullRequest,
+	})
+	if err != nil || len(rep2.Units) != 1 || rep2.Units[0].Outcome != "not_applied" || rep2.Units[0].Delivery == nil || rep2.Units[0].Delivery.State != domain.RevisionDeliveryStateNotApplied {
+		t.Fatalf("same-key DeliverGroup replay after not_applied must report not_applied (not succeeded), got %+v err=%v", rep2.Units, err)
+	}
+	if recipient.count() != callsAfterFirst {
+		t.Fatalf("same-key DeliverGroup replay must not invoke recipient again: before=%d after=%d", callsAfterFirst, recipient.count())
 	}
 }
 

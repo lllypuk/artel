@@ -448,6 +448,10 @@ func (s *DeliveryGroupService) PrepareUnit(ctx context.Context, in PrepareDelive
 	if err := validateUnitReadyForPreparation(sources); err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
+	expectedConflictBase, err := validateConflictResolutionPreconditions(sources, in.ResolvedRevision)
+	if err != nil {
+		return domain.DeliveryUnitDetail{}, err
+	}
 	wtMembers, err := toWorktreeDeliveryMembers(sources.Members)
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
@@ -456,14 +460,20 @@ func (s *DeliveryGroupService) PrepareUnit(ctx context.Context, in PrepareDelive
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, MapWorkspaceAPIError(err)
 	}
+	expectedPrevRev, err := expectedPreviousUnitRevision(sources.UnitDetail.Unit, deliveryBranch)
+	if err != nil {
+		return domain.DeliveryUnitDetail{}, err
+	}
 
 	var updated domain.DeliveryUnitDetail
 	_, err = s.workspaces.AssembleDeliveryUnit(ctx, worktree.AssembleDeliveryUnitInput{
-		ProjectRoot:      sources.ProjectRoot,
-		TargetBranch:     sources.UnitDetail.Unit.TargetBranch,
-		DeliveryBranch:   deliveryBranch,
-		Members:          wtMembers,
-		ResolvedRevision: in.ResolvedRevision,
+		ProjectRoot:              sources.ProjectRoot,
+		TargetBranch:             sources.UnitDetail.Unit.TargetBranch,
+		DeliveryBranch:           deliveryBranch,
+		ExpectedPreviousRevision: expectedPrevRev,
+		ExpectedConflictBase:     expectedConflictBase,
+		Members:                  wtMembers,
+		ResolvedRevision:         in.ResolvedRevision,
 	}, func(asmRes worktree.AssembleDeliveryUnitResult) error {
 		storeIn := store.RecordDeliveryUnitAssemblyInput{
 			Actor:             in.Actor,
@@ -740,9 +750,28 @@ func (s *DeliveryGroupService) DeliverUnit(ctx context.Context, in DeliverDelive
 		if unmarshalErr := json.Unmarshal(res.Body, &replayed); unmarshalErr != nil {
 			return domain.DeliveryUnitDelivery{}, unmarshalErr
 		}
-		return replayed, nil
+		return replayed, deliveryOutcomeError(replayed)
 	}
 	return delivery, err
+}
+
+func deliveryOutcomeError(d domain.DeliveryUnitDelivery) error {
+	switch d.State {
+	case domain.RevisionDeliveryStateSucceeded:
+		return nil
+	case domain.RevisionDeliveryStateUnknown:
+		reason := d.UnknownReason
+		if reason == "" {
+			reason = domain.RevisionDeliveryUnknownAmbiguousError
+		}
+		return &DeliveryUnitUncertainError{Delivery: d, Reason: reason}
+	case domain.RevisionDeliveryStateNotApplied:
+		return &DeliveryNotAppliedError{Reason: d.FailureReason}
+	case domain.RevisionDeliveryStateInProgress:
+		return domain.Conflict("delivery action is already in progress for this delivery unit")
+	default:
+		return domain.Conflict("unexpected delivery unit outcome state")
+	}
 }
 
 // DeliverUnitResult executes DeliverUnit and returns the wire HTTP receipt,
@@ -1020,30 +1049,44 @@ func (s *DeliveryGroupService) deliverGroupUnitStep(
 		BaseRevision:      u.Unit.BaseRevision,
 		AssembledRevision: u.Unit.AssembledRevision,
 	})
-	if err == nil {
-		cp := delivery
-		return DeliverDeliveryUnitOutcome{
-			UnitID: u.Unit.ID, UnitKey: u.Unit.UnitKey, Outcome: "succeeded", Delivery: &cp,
-		}, nil
-	}
+	return classifyDeliverUnitStepResult(u.Unit, delivery, err)
+}
+
+func classifyDeliverUnitStepResult(u domain.DeliveryUnit, delivery domain.DeliveryUnitDelivery, err error) (DeliverDeliveryUnitOutcome, error) {
 	var uncertain *DeliveryUnitUncertainError
-	if errors.As(err, &uncertain) {
+	if errors.As(err, &uncertain) || delivery.State == domain.RevisionDeliveryStateUnknown {
 		cp := delivery
+		if uncertain == nil {
+			uncertain = &DeliveryUnitUncertainError{Delivery: cp, Reason: cp.UnknownReason}
+		}
 		return DeliverDeliveryUnitOutcome{
-			UnitID: u.Unit.ID, UnitKey: u.Unit.UnitKey, Outcome: "unknown", Delivery: &cp,
+			UnitID: u.ID, UnitKey: u.UnitKey, Outcome: "unknown", Delivery: &cp,
 			ErrorCode: "unknown", ErrorMessage: uncertain.Error(),
 		}, uncertain
 	}
 	var notApplied *DeliveryNotAppliedError
-	if errors.As(err, &notApplied) {
+	if errors.As(err, &notApplied) || delivery.State == domain.RevisionDeliveryStateNotApplied {
 		cp := delivery
+		msg := cp.FailureReason
+		if notApplied != nil {
+			msg = notApplied.Error()
+		}
 		return DeliverDeliveryUnitOutcome{
-			UnitID: u.Unit.ID, UnitKey: u.Unit.UnitKey, Outcome: "not_applied", Delivery: &cp,
-			ErrorCode: "not_applied", ErrorMessage: notApplied.Error(),
+			UnitID: u.ID, UnitKey: u.UnitKey, Outcome: "not_applied", Delivery: &cp,
+			ErrorCode: "not_applied", ErrorMessage: msg,
 		}, nil
 	}
+	if err == nil && delivery.State == domain.RevisionDeliveryStateSucceeded {
+		cp := delivery
+		return DeliverDeliveryUnitOutcome{
+			UnitID: u.ID, UnitKey: u.UnitKey, Outcome: "succeeded", Delivery: &cp,
+		}, nil
+	}
+	if err == nil {
+		err = deliveryOutcomeError(delivery)
+	}
 	return DeliverDeliveryUnitOutcome{
-		UnitID: u.Unit.ID, UnitKey: u.Unit.UnitKey, Outcome: "error",
+		UnitID: u.ID, UnitKey: u.UnitKey, Outcome: "error",
 		ErrorCode: domainErrorCode(err), ErrorMessage: err.Error(),
 	}, nil
 }
@@ -1335,6 +1378,46 @@ func validateUnitReadyForPreparation(sources store.DeliveryUnitSources) error {
 		return domain.Conflict(msg)
 	}
 	return nil
+}
+
+func validateConflictResolutionPreconditions(sources store.DeliveryUnitSources, resolvedRevision string) (string, error) {
+	if resolvedRevision == "" {
+		return "", nil
+	}
+	u := sources.UnitDetail.Unit
+	if u.AssemblyState != domain.DeliveryUnitAssemblyConflict || u.BaseRevision == "" {
+		return "", domain.Conflict("resolved_revision is only allowed for a delivery unit in conflict state")
+	}
+	if len(sources.UnitDetail.Members) == 0 || len(sources.UnitDetail.Members) != len(sources.Members) {
+		return "", domain.Conflict("delivery unit member composition does not match recorded conflict")
+	}
+	srcByReq := make(map[string]store.DeliveryUnitMemberSource, len(sources.Members))
+	for _, m := range sources.Members {
+		srcByReq[m.RequestID] = m
+	}
+	for _, recorded := range sources.UnitDetail.Members {
+		live, ok := srcByReq[recorded.RequestID]
+		if !ok || recorded.SourceBaseRevision == "" || recorded.SourceVerifiedRevision == "" {
+			return "", domain.Conflict("recorded conflict provenance is incomplete for member " + recorded.RequestID)
+		}
+		if live.Workspace.BaseRevision != recorded.SourceBaseRevision || live.VerifiedRevision != recorded.SourceVerifiedRevision {
+			return "", domain.Conflict("member " + recorded.RequestID + " provenance changed since conflict was recorded")
+		}
+	}
+	return u.BaseRevision, nil
+}
+
+func expectedPreviousUnitRevision(u domain.DeliveryUnit, deliveryBranch string) (string, error) {
+	if u.AssemblyState != domain.DeliveryUnitAssemblyAssembled {
+		return "", nil
+	}
+	if u.DeliveryBranch != "" && u.DeliveryBranch != deliveryBranch {
+		return "", domain.Conflict("recorded delivery branch name mismatch")
+	}
+	if u.AssembledRevision == "" {
+		return "", domain.Conflict("assembled delivery unit is missing recorded assembled_revision")
+	}
+	return u.AssembledRevision, nil
 }
 
 func isUnreadyForAssembly(readiness string) bool {
