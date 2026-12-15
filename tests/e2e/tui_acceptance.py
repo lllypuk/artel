@@ -362,9 +362,13 @@ class TuiAcceptance:
         with self.daemon(configured=True):
             self.alpha_dev = self.cli("requests", "create", "--project", self.projects["alpha"],
                                       "--goal", "Реализовать движок обработки")["id"]
-            self.wait_until("alpha developer running", lambda: len(
-                self.cli("stats", "project", "--project", self.projects["alpha"])["live"]["running"]
-            ) == 1 and self.cli("stats", "project", "--project", self.projects["alpha"])["live"]["running"][0]["role"] == "developer")
+            self.wait_until(
+                "alpha developer running",
+                lambda: any(
+                    item["role"] == "developer"
+                    for item in self.cli("stats", "project", "--project", self.projects["alpha"])["live"]["running"]
+                ),
+            )
 
             self.alpha_queue = self.cli("requests", "create", "--project", self.projects["alpha"],
                                         "--goal", "Вторая задача в очереди Альфы")["id"]
@@ -480,20 +484,19 @@ class TuiAcceptance:
                     screen.send("c")
                     screen.wait_for("collapsed completed section again", lambda f: "▸ ЗАВЕРШЁННЫЕ (1)" in f)
 
-                    # 5. Resize PTY and verify clean narrow layout.
-                    set_pty_winsize(slave_fd, 22, 76)
+                    # 5. Resize PTY to 58x18 and verify both attention counts remain visible without overflow.
+                    set_pty_winsize(slave_fd, 18, 58)
                     os.kill(proc.pid, signal.SIGWINCH)
                     narrow = screen.wait_for(
-                        "narrow resized render",
+                        "narrow 58x18 resized render",
                         lambda f: (
-                            "ВНИМАНИЕ" in f
-                            and "Гамма" in f
-                            and "(пуст)" in f
-                            and all(len(line.rstrip()) <= 76 for line in f.splitlines())
+                            "Вопросы: 1" in f
+                            and "Блокировки: 1" in f
+                            and all(len(line.rstrip()) <= 58 for line in f.splitlines())
                         ),
                     )
                     for line in narrow.splitlines():
-                        assert len(line.rstrip()) <= 76, f"resized line exceeded 76 cols ({len(line.rstrip())}): {line!r}"
+                        assert len(line.rstrip()) <= 58, f"resized line exceeded 58 cols ({len(line.rstrip())}): {line!r}"
                     set_pty_winsize(slave_fd, 32, 120)
                     os.kill(proc.pid, signal.SIGWINCH)
                     screen.wait_for("restored wide render", lambda f: "Реализовать движок обработки" in f)

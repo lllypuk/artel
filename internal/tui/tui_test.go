@@ -253,8 +253,18 @@ func TestRenderStatesAndResize(t *testing.T) {
 		}
 	}
 	joined := strings.Join(narrowLines, "\n")
-	if !strings.Contains(joined, "неполн.") || !strings.Contains(joined, "ВНИМАНИЕ") || !strings.Contains(joined, "Гамма (пуст)") {
-		t.Fatalf("expected incomplete indicator, attention block, and empty project in narrow view, got:\n%s", joined)
+	if !strings.Contains(joined, "неполн.") || !strings.Contains(joined, "Вопросы: 1") || !strings.Contains(joined, "Блокировки: 1") || !strings.Contains(joined, "Гамма (пуст)") {
+		t.Fatalf("expected incomplete indicator, both attention counts, and empty project in narrow 58x18 view, got:\n%s", joined)
+	}
+	veryNarrow := RenderPlainLines(s, 36, 14, now)
+	for i, line := range veryNarrow {
+		if DisplayWidth(line) > 36 {
+			t.Fatalf("line %d exceeded width 36 (%d): %q", i, DisplayWidth(line), line)
+		}
+	}
+	veryNarrowText := strings.Join(veryNarrow, "\n")
+	if !strings.Contains(veryNarrowText, "вопр 1") || !strings.Contains(veryNarrowText, "блок 1") {
+		t.Fatalf("expected compact question and blocker counts at 36x14, got:\n%s", veryNarrowText)
 	}
 
 	// 4. Connection loss keeps prior data visible while showing disconnect banner.

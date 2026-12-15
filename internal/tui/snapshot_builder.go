@@ -23,6 +23,16 @@ type projectFetchResult struct {
 	err              error
 }
 
+type pendingRequestItem struct {
+	req     domain.Request
+	running []store.LiveRunningItem
+	queued  []store.LiveQueuedItem
+	blocked []store.LiveBlockedItem
+	waiting []store.LiveOwnerWaitItem
+	pName   string
+	active  bool
+}
+
 // FetchOverview loads a bounded, consistent read-only overview across all active projects.
 func (c *Client) FetchOverview(ctx context.Context) (OverviewSnapshot, error) {
 	projects, err := c.ListProjects(ctx)
@@ -158,27 +168,30 @@ func collectLiveRequestIDs(live store.LiveMetrics) []string {
 
 func (c *Client) assembleOverview(ctx context.Context, results []projectFetchResult) OverviewSnapshot {
 	snap := OverviewSnapshot{
-		FetchedAt: time.Now(),
-		Projects:  make([]ProjectOverview, 0, len(results)),
+		FetchedAt:                time.Now(),
+		Projects:                 make([]ProjectOverview, 0, len(results)),
+		FailedProjectIDs:         make(map[string]bool),
+		RequestsFailedProjectIDs: make(map[string]bool),
 	}
-	reqMetricsBudget := maxLiveRequestMetrics
-	reqMetricsMap := make(map[string]*store.RequestMetricsReport)
-	projectNames := make(map[string]string, len(results))
+	var openItems []pendingRequestItem
 
 	for _, r := range results {
 		pName := SanitizeInline(r.project.Name)
 		if pName == "" {
 			pName = ShortID(r.project.ID)
 		}
-		projectNames[r.project.ID] = pName
 		if r.err != nil {
 			snap.IncompleteMetrics = true
-			snap.PartialWarnings = append(snap.PartialWarnings, fmt.Sprintf("проект %s: не удалось загрузить", pName))
+			snap.AttentionUncertain = true
+			snap.FailedProjectIDs[r.project.ID] = true
+			snap.RequestsFailedProjectIDs[r.project.ID] = true
+			snap.PartialWarnings = append(snap.PartialWarnings, fmt.Sprintf("%s: список запросов недоступен", pName))
 			snap.Projects = append(snap.Projects, ProjectOverview{
-				ID:            r.project.ID,
-				Name:          pName,
-				ReviewMode:    string(r.project.ReviewMode),
-				MetricsFailed: true,
+				ID:             r.project.ID,
+				Name:           pName,
+				ReviewMode:     string(r.project.ReviewMode),
+				MetricsFailed:  true,
+				RequestsFailed: true,
 			})
 			continue
 		}
@@ -187,26 +200,27 @@ func (c *Client) assembleOverview(ctx context.Context, results []projectFetchRes
 		}
 		if r.metricsFailed {
 			snap.IncompleteMetrics = true
-			snap.PartialWarnings = append(snap.PartialWarnings, fmt.Sprintf("проект %s: метрики недоступны", pName))
+			snap.AttentionUncertain = true
+			snap.FailedProjectIDs[r.project.ID] = true
+			snap.PartialWarnings = append(snap.PartialWarnings, fmt.Sprintf("%s: метрики/внимание недоступны", pName))
 		}
 		if r.metrics != nil && snap.ServerAsOf == "" {
 			snap.ServerAsOf = r.metrics.Window.AsOf
 		}
-		c.collectProjectData(ctx, r, pName, &snap, reqMetricsMap, &reqMetricsBudget)
+		openItems = append(openItems, c.collectProjectPhaseA(ctx, r, pName, &snap)...)
 	}
 
+	c.populateOpenRequestRows(ctx, openItems, &snap)
 	sortOverview(&snap)
 	return snap
 }
 
-func (c *Client) collectProjectData(
+func (c *Client) collectProjectPhaseA(
 	ctx context.Context,
 	r projectFetchResult,
 	pName string,
 	snap *OverviewSnapshot,
-	reqMetricsMap map[string]*store.RequestMetricsReport,
-	metricsBudget *int,
-) {
+) []pendingRequestItem {
 	reqByID := make(map[string]domain.Request, len(r.requests))
 	for _, req := range r.requests {
 		reqByID[req.ID] = req
@@ -238,34 +252,140 @@ func (c *Client) collectProjectData(
 		po.BlockerCount++
 	}
 
+	var open []pendingRequestItem
 	for _, req := range r.requests {
-		var rep *store.RequestMetricsReport
-		if req.State != "done" && *metricsBudget > 0 {
-			*metricsBudget--
-			if m, err := c.RequestMetrics(ctx, req.ID); err == nil {
-				rep = &m
-				reqMetricsMap[req.ID] = rep
-			} else {
-				snap.IncompleteMetrics = true
-			}
+		if req.State == "done" {
+			row := c.buildRequestRow(ctx, pName, req, nil, nil, nil, nil, nil, false)
+			snap.DoneRequests = append(snap.DoneRequests, row)
+			po.DoneCount++
+			continue
 		}
-		row := c.buildRequestRow(ctx, pName, req, runningByReq[req.ID], queuedByReq[req.ID], blockedByReq[req.ID], waitByReq[req.ID], rep)
+		run := runningByReq[req.ID]
+		que := queuedByReq[req.ID]
+		blk := blockedByReq[req.ID]
+		wt := waitByReq[req.ID]
+		isActive := req.State != "todo" || len(run) > 0 || len(blk) > 0 || len(wt) > 0
+		if isActive {
+			po.ActiveCount++
+		} else {
+			po.QueuedCount++
+		}
+		open = append(open, pendingRequestItem{
+			req:     req,
+			running: run,
+			queued:  que,
+			blocked: blk,
+			waiting: wt,
+			pName:   pName,
+			active:  isActive,
+		})
+	}
+	snap.Projects = append(snap.Projects, po)
+	return open
+}
+
+func (c *Client) populateOpenRequestRows(ctx context.Context, items []pendingRequestItem, snap *OverviewSnapshot) {
+	var activeItems, queuedItems []pendingRequestItem
+	for _, it := range items {
+		if it.active {
+			activeItems = append(activeItems, it)
+		} else {
+			queuedItems = append(queuedItems, it)
+		}
+	}
+	// Stable deterministic order across projects so rotation covers every active request fairly.
+	sortPendingItems(activeItems)
+	sortPendingItems(queuedItems)
+
+	budget := maxLiveRequestMetrics
+	metricsByReq, skipped := c.fetchPrioritizedMetrics(ctx, activeItems, queuedItems, budget)
+	if skipped > 0 {
+		snap.MetricsSkippedCount = skipped
+		snap.IncompleteMetrics = true
+		snap.PartialWarnings = append(snap.PartialWarnings, fmt.Sprintf("лимит метрик за цикл: пропущено %d активн.", skipped))
+	}
+
+	for _, it := range activeItems {
+		res := metricsByReq[it.req.ID]
+		row := c.buildRequestRow(ctx, it.pName, it.req, it.running, it.queued, it.blocked, it.waiting, res.report, res.incomplete)
 		if row.TokensIncomplete || row.DurationIncomplete {
 			snap.IncompleteMetrics = true
 		}
-		switch {
-		case req.State == "done":
-			snap.DoneRequests = append(snap.DoneRequests, row)
-			po.DoneCount++
-		case req.State == "todo" && len(runningByReq[req.ID]) == 0 && len(blockedByReq[req.ID]) == 0 && len(waitByReq[req.ID]) == 0:
-			snap.QueuedRequests = append(snap.QueuedRequests, row)
-			po.QueuedCount++
-		default:
-			snap.ActiveRequests = append(snap.ActiveRequests, row)
-			po.ActiveCount++
+		snap.ActiveRequests = append(snap.ActiveRequests, row)
+	}
+	for _, it := range queuedItems {
+		res := metricsByReq[it.req.ID]
+		row := c.buildRequestRow(ctx, it.pName, it.req, it.running, it.queued, it.blocked, it.waiting, res.report, res.incomplete)
+		snap.QueuedRequests = append(snap.QueuedRequests, row)
+	}
+}
+
+type metricsFetchOutcome struct {
+	report     *store.RequestMetricsReport
+	incomplete bool
+}
+
+func sortPendingItems(items []pendingRequestItem) {
+	slices.SortFunc(items, func(a, b pendingRequestItem) int {
+		_, pa := classifyRequestDisplayState(a.req.State, a.running, a.queued, a.blocked, a.waiting)
+		_, pb := classifyRequestDisplayState(b.req.State, b.running, b.queued, b.blocked, b.waiting)
+		if pa != pb {
+			return pa - pb
+		}
+		if a.req.CreatedAt != b.req.CreatedAt {
+			return strings.Compare(a.req.CreatedAt, b.req.CreatedAt)
+		}
+		return strings.Compare(a.req.ID, b.req.ID)
+	})
+}
+
+func (c *Client) fetchPrioritizedMetrics(
+	ctx context.Context,
+	activeItems, queuedItems []pendingRequestItem,
+	budget int,
+) (map[string]metricsFetchOutcome, int) {
+	out := make(map[string]metricsFetchOutcome, len(activeItems)+len(queuedItems))
+	skippedActive := 0
+
+	// Active requests ALWAYS get priority over queued (todo) requests.
+	// When active requests exceed budget, rotate start index so none starve permanently.
+	activeStart := c.nextMetricsRotation(len(activeItems), budget)
+	for offset := 0; offset < len(activeItems); offset++ {
+		it := activeItems[(activeStart+offset)%len(activeItems)]
+		if budget > 0 {
+			budget--
+			if m, err := c.RequestMetrics(ctx, it.req.ID); err == nil {
+				c.setRequestMetricsCache(it.req.ID, m)
+				out[it.req.ID] = metricsFetchOutcome{report: &m}
+				continue
+			}
+			if cached, ok := c.cachedRequestMetrics(it.req.ID); ok {
+				out[it.req.ID] = metricsFetchOutcome{report: &cached, incomplete: true}
+			} else {
+				out[it.req.ID] = metricsFetchOutcome{incomplete: true}
+			}
+			continue
+		}
+		skippedActive++
+		if cached, ok := c.cachedRequestMetrics(it.req.ID); ok {
+			out[it.req.ID] = metricsFetchOutcome{report: &cached, incomplete: true}
+		} else {
+			out[it.req.ID] = metricsFetchOutcome{incomplete: true}
 		}
 	}
-	snap.Projects = append(snap.Projects, po)
+
+	// Only spend leftover budget on queued (todo) requests after all active requests.
+	for _, it := range queuedItems {
+		if budget <= 0 {
+			break
+		}
+		budget--
+		if m, err := c.RequestMetrics(ctx, it.req.ID); err == nil {
+			c.setRequestMetricsCache(it.req.ID, m)
+			out[it.req.ID] = metricsFetchOutcome{report: &m}
+		}
+	}
+	return out, skippedActive
 }
 
 func indexLiveByRequest(live store.LiveMetrics) (
@@ -311,16 +431,11 @@ func (c *Client) resolveDecisionPreview(ctx context.Context, requestID, decision
 	if d, ok := c.cachedDecision(requestID, decisionID); ok && d.Question != "" {
 		return SanitizeInline(d.Question)
 	}
-	decs, _, err := c.ListDecisionsBounded(ctx, requestID)
-	if err != nil {
+	dec, _, err := c.FindDecisionBounded(ctx, requestID, decisionID)
+	if err != nil || dec == nil {
 		return ""
 	}
-	for _, d := range decs {
-		if d.ID == decisionID {
-			return SanitizeInline(d.Question)
-		}
-	}
-	return ""
+	return SanitizeInline(dec.Question)
 }
 
 func (c *Client) buildQuestionAttention(ctx context.Context, projectName string, req domain.Request, w store.LiveOwnerWaitItem) AttentionItem {
@@ -374,6 +489,7 @@ func (c *Client) buildRequestRow(
 	blocked []store.LiveBlockedItem,
 	waiting []store.LiveOwnerWaitItem,
 	rep *store.RequestMetricsReport,
+	forceIncomplete bool,
 ) RequestRow {
 	row := RequestRow{
 		Key:            "req:" + req.ID,
@@ -392,7 +508,7 @@ func (c *Client) buildRequestRow(
 	}
 	row.DisplayState, row.Priority = classifyRequestDisplayState(req.State, running, queued, blocked, waiting)
 	row.CurrentTask, row.AgentLabel = c.describeActiveWork(ctx, req, running, queued, blocked, rep)
-	applyRequestRowMetrics(&row, running, blocked, waiting, rep)
+	applyRequestRowMetrics(&row, running, blocked, waiting, rep, forceIncomplete)
 	return row
 }
 
@@ -502,6 +618,7 @@ func applyRequestRowMetrics(
 	blocked []store.LiveBlockedItem,
 	waiting []store.LiveOwnerWaitItem,
 	rep *store.RequestMetricsReport,
+	forceIncomplete bool,
 ) {
 	if rep != nil {
 		if rep.Flow.OpenElapsedMS != nil {
@@ -520,10 +637,13 @@ func applyRequestRowMetrics(
 			row.TokensTotal = &v
 			row.TokensKnown = true
 		}
-		if tok.MissingTurns > 0 {
+		if tok.MissingTurns > 0 || forceIncomplete {
 			row.TokensIncomplete = true
 		}
 		return
+	}
+	if forceIncomplete {
+		row.TokensIncomplete = true
 	}
 	switch {
 	case len(running) > 0 && running[0].ElapsedMS != nil:
@@ -587,27 +707,26 @@ func (c *Client) FetchAttentionDetail(ctx context.Context, item AttentionItem) A
 		Loaded: true,
 	}
 	if item.Kind == AttentionQuestion {
-		decs, clipped, err := c.ListDecisionsBounded(ctx, item.RequestID)
+		dec, clipped, err := c.FindDecisionBounded(ctx, item.RequestID, item.DecisionID)
 		if err != nil {
 			detail.LoadError = formatLoadErrorRU(err)
 			return detail
 		}
 		detail.HistoryClipped = clipped
-		for i := range decs {
-			if decs[i].ID == item.DecisionID {
-				d := decs[i]
-				detail.Decision = &d
-				detail.Resolved = strings.TrimSpace(d.Choice) != ""
-				break
-			}
+		if dec != nil {
+			detail.Decision = dec
+			detail.Resolved = strings.TrimSpace(dec.Choice) != ""
+			return detail
 		}
-		if detail.Decision == nil {
-			detail.LoadError = "Вопрос не найден в ограниченной выборке решений запроса"
+		if clipped {
+			detail.ScanningHistory = true
+			return detail
 		}
+		detail.LoadError = "Вопрос не найден в списке решений запроса"
 		return detail
 	}
 
-	// Blocker detail: refresh request metrics, bounded channel notices, and bounded reviews.
+	// Blocker detail: refresh request metrics, advancing bounded channel notices, and bounded reviews.
 	if rep, err := c.RequestMetrics(ctx, item.RequestID); err == nil {
 		stillBlocked := false
 		for _, b := range rep.Live.Blocked {
@@ -627,11 +746,13 @@ func (c *Client) FetchAttentionDetail(ctx context.Context, item AttentionItem) A
 	} else {
 		detail.LoadError = formatLoadErrorRU(err)
 	}
-	if msgs, clipped, err := c.ListChannelBounded(ctx, item.RequestID); err == nil {
-		if clipped {
+	if msgs, caughtUp, err := c.FetchChannelNoticesBounded(ctx, item.RequestID); err == nil {
+		if caughtUp {
+			detail.ChannelNotice = latestArteldNotice(msgs, item.Participant)
+		} else {
+			detail.ChannelTruncated = true
 			detail.HistoryClipped = true
 		}
-		detail.ChannelNotice = latestArteldNotice(msgs, item.Participant)
 	}
 	if reviews, clipped, err := c.ListReviewsBounded(ctx, item.RequestID); err == nil {
 		if clipped {
@@ -661,32 +782,42 @@ func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName 
 
 	if rep, err := c.RequestMetrics(ctx, requestID); err == nil {
 		detail.Metrics = &rep
+	} else {
+		detail.MetricsFailed = true
 	}
 	if cards, clipped, err := c.ListCardsBounded(ctx, requestID); err == nil {
 		detail.Cards = cards
 		if clipped {
 			detail.HistoryClipped = true
 		}
+	} else {
+		detail.CardsFailed = true
 	}
 	if decs, clipped, err := c.ListDecisionsBounded(ctx, requestID); err == nil {
 		detail.Decisions = decs
 		if clipped {
 			detail.HistoryClipped = true
 		}
+	} else {
+		detail.DecisionsFailed = true
 	}
 	if reviews, clipped, err := c.ListReviewsBounded(ctx, requestID); err == nil {
 		detail.Reviews = reviews
 		if clipped {
 			detail.HistoryClipped = true
 		}
+	} else {
+		detail.ReviewsFailed = true
 	}
 	hasBlock := detail.Metrics != nil && len(detail.Metrics.Live.Blocked) > 0
 	if hasBlock || len(detail.Reviews) > 0 {
-		if msgs, clipped, err := c.ListChannelBounded(ctx, requestID); err == nil {
-			if clipped {
+		if msgs, caughtUp, err := c.FetchChannelNoticesBounded(ctx, requestID); err == nil {
+			if caughtUp {
+				detail.ChannelNotice = latestArteldNotice(msgs, "")
+			} else {
+				detail.ChannelTruncated = true
 				detail.HistoryClipped = true
 			}
-			detail.ChannelNotice = latestArteldNotice(msgs, "")
 		}
 	}
 	return detail

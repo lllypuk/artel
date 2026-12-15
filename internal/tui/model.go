@@ -82,16 +82,17 @@ type Action struct {
 
 // ProjectOverview summarizes one active project, including empty ones.
 type ProjectOverview struct {
-	ID            string
-	Name          string
-	ReviewMode    string
-	ActiveCount   int
-	QueuedCount   int
-	DoneCount     int
-	QuestionCount int
-	BlockerCount  int
-	Empty         bool
-	MetricsFailed bool
+	ID             string
+	Name           string
+	ReviewMode     string
+	ActiveCount    int
+	QueuedCount    int
+	DoneCount      int
+	QuestionCount  int
+	BlockerCount   int
+	Empty          bool
+	MetricsFailed  bool
+	RequestsFailed bool
 }
 
 // AttentionItem represents one open owner question or active blocker across all projects.
@@ -113,6 +114,7 @@ type AttentionItem struct {
 	Blocker         *store.LiveBlocker
 	ElapsedMS       *int64
 	Since           string
+	Stale           bool
 }
 
 // RequestRow represents one compact row in the unified cross-project request feed.
@@ -143,45 +145,59 @@ type RequestRow struct {
 
 // OverviewSnapshot holds one coherent read-only snapshot across all active projects.
 type OverviewSnapshot struct {
-	FetchedAt         time.Time
-	ServerAsOf        string
-	Projects          []ProjectOverview
-	Attention         []AttentionItem
-	ActiveRequests    []RequestRow
-	QueuedRequests    []RequestRow
-	DoneRequests      []RequestRow
-	TotalQuestions    int
-	TotalBlockers     int
-	IncompleteMetrics bool
-	HistoryTruncated  bool
-	PartialWarnings   []string
+	FetchedAt                time.Time
+	ServerAsOf               string
+	Projects                 []ProjectOverview
+	Attention                []AttentionItem
+	ActiveRequests           []RequestRow
+	QueuedRequests           []RequestRow
+	DoneRequests             []RequestRow
+	TotalQuestions           int
+	TotalBlockers            int
+	IncompleteMetrics        bool
+	HistoryTruncated         bool
+	AttentionUncertain       bool
+	MetricsSkippedCount      int
+	FailedProjectIDs         map[string]bool
+	RequestsFailedProjectIDs map[string]bool
+	PartialWarnings          []string
 }
 
 // AttentionDetail holds full on-demand details for a selected question or blocker.
 type AttentionDetail struct {
-	Item           AttentionItem
-	Loaded         bool
-	LoadError      string
-	Decision       *domain.RequestDecision
-	Resolved       bool
-	ChannelNotice  string
-	LatestReview   *domain.RequestReview
-	HistoryClipped bool
+	Item             AttentionItem
+	Loaded           bool
+	LoadError        string
+	RefreshError     string
+	Stale            bool
+	Decision         *domain.RequestDecision
+	Resolved         bool
+	ChannelNotice    string
+	ChannelTruncated bool
+	ScanningHistory  bool
+	LatestReview     *domain.RequestReview
+	HistoryClipped   bool
 }
 
 // RequestDetail holds full on-demand details for one selected request.
 type RequestDetail struct {
-	RequestID      string
-	ProjectName    string
-	Loaded         bool
-	LoadError      string
-	Request        *domain.Request
-	Metrics        *store.RequestMetricsReport
-	Cards          []domain.RequestCard
-	Decisions      []domain.RequestDecision
-	Reviews        []domain.RequestReview
-	ChannelNotice  string
-	HistoryClipped bool
+	RequestID        string
+	ProjectName      string
+	Loaded           bool
+	LoadError        string
+	RefreshError     string
+	Request          *domain.Request
+	Metrics          *store.RequestMetricsReport
+	MetricsFailed    bool
+	Cards            []domain.RequestCard
+	CardsFailed      bool
+	Decisions        []domain.RequestDecision
+	DecisionsFailed  bool
+	Reviews          []domain.RequestReview
+	ReviewsFailed    bool
+	ChannelNotice    string
+	ChannelTruncated bool
+	HistoryClipped   bool
 }
 
 // ViewFrame is one entry on the navigation stack, preserving return context.
@@ -312,7 +328,8 @@ func (s *State) ReconcileSelection() {
 	s.LastMainIndex = idx
 }
 
-// ApplySnapshot updates the overview snapshot while preserving selection and open details.
+// ApplySnapshot updates the overview snapshot while preserving selection,
+// open details, and last known data for any project that suffered a partial HTTP failure.
 func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 	if err != nil {
 		if err == ErrUnauthorized || strings.Contains(err.Error(), ErrUnauthorized.Error()) {
@@ -324,6 +341,9 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 		}
 		return
 	}
+	if s.HasSnapshot && (len(snap.FailedProjectIDs) > 0 || len(snap.RequestsFailedProjectIDs) > 0) {
+		mergeFailedProjectContext(&snap, s.Snapshot)
+	}
 	s.Snapshot = snap
 	s.HasSnapshot = true
 	s.Status = StatusFresh
@@ -332,21 +352,124 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 	s.syncOpenDetailsWithSnapshot()
 }
 
+func mergeFailedProjectContext(next *OverviewSnapshot, prev OverviewSnapshot) {
+	// Retain previously known attention items for projects whose metrics/requests failed.
+	if len(next.FailedProjectIDs) > 0 {
+		haveAttn := make(map[string]bool, len(next.Attention))
+		for _, a := range next.Attention {
+			haveAttn[a.Key] = true
+		}
+		for _, old := range prev.Attention {
+			if next.FailedProjectIDs[old.ProjectID] && !haveAttn[old.Key] {
+				retained := old
+				retained.Stale = true
+				next.Attention = append(next.Attention, retained)
+				haveAttn[retained.Key] = true
+			}
+		}
+		next.TotalQuestions = 0
+		next.TotalBlockers = 0
+		for _, a := range next.Attention {
+			if a.Kind == AttentionQuestion {
+				next.TotalQuestions++
+			} else {
+				next.TotalBlockers++
+			}
+		}
+	}
+	// Retain previously known requests for projects whose request list failed.
+	if len(next.RequestsFailedProjectIDs) > 0 {
+		next.ActiveRequests = retainFailedRequests(next.ActiveRequests, prev.ActiveRequests, next.RequestsFailedProjectIDs)
+		next.QueuedRequests = retainFailedRequests(next.QueuedRequests, prev.QueuedRequests, next.RequestsFailedProjectIDs)
+		next.DoneRequests = retainFailedRequests(next.DoneRequests, prev.DoneRequests, next.RequestsFailedProjectIDs)
+		recountProjectOverviewCounts(next)
+	}
+	sortOverview(next)
+}
+
+func retainFailedRequests(cur, prev []RequestRow, failed map[string]bool) []RequestRow {
+	have := make(map[string]bool, len(cur))
+	for _, r := range cur {
+		have[r.RequestID] = true
+	}
+	for _, old := range prev {
+		if failed[old.ProjectID] && !have[old.RequestID] {
+			cur = append(cur, old)
+			have[old.RequestID] = true
+		}
+	}
+	return cur
+}
+
+func isFailedProject(snap *OverviewSnapshot, projectID string) bool {
+	return snap.FailedProjectIDs[projectID] || snap.RequestsFailedProjectIDs[projectID]
+}
+
+func recountProjectOverviewCounts(snap *OverviewSnapshot) {
+	idxByProj := make(map[string]int, len(snap.Projects))
+	for i := range snap.Projects {
+		p := &snap.Projects[i]
+		idxByProj[p.ID] = i
+		if isFailedProject(snap, p.ID) {
+			p.ActiveCount, p.QueuedCount, p.DoneCount, p.QuestionCount, p.BlockerCount = 0, 0, 0, 0, 0
+		}
+	}
+	bump := func(projectID string, apply func(*ProjectOverview)) {
+		if i, ok := idxByProj[projectID]; ok && isFailedProject(snap, projectID) {
+			apply(&snap.Projects[i])
+		}
+	}
+	for _, r := range snap.ActiveRequests {
+		bump(r.ProjectID, func(p *ProjectOverview) { p.ActiveCount++ })
+	}
+	for _, r := range snap.QueuedRequests {
+		bump(r.ProjectID, func(p *ProjectOverview) { p.QueuedCount++ })
+	}
+	for _, r := range snap.DoneRequests {
+		bump(r.ProjectID, func(p *ProjectOverview) { p.DoneCount++ })
+	}
+	for _, a := range snap.Attention {
+		bump(a.ProjectID, func(p *ProjectOverview) {
+			if a.Kind == AttentionQuestion {
+				p.QuestionCount++
+			} else {
+				p.BlockerCount++
+			}
+		})
+	}
+	for i := range snap.Projects {
+		p := &snap.Projects[i]
+		if isFailedProject(snap, p.ID) {
+			p.Empty = p.ActiveCount == 0 && p.QueuedCount == 0 && p.DoneCount == 0 && !p.RequestsFailed
+		}
+	}
+}
+
 func (s *State) syncOpenDetailsWithSnapshot() {
 	for i := range s.Views {
 		frame := &s.Views[i]
 		if frame.Kind == ViewAttention && frame.Attention != nil {
+			projFailed := s.Snapshot.FailedProjectIDs[frame.Attention.Item.ProjectID]
 			found := false
 			for _, item := range s.Snapshot.Attention {
 				if item.Key == frame.Attention.Item.Key {
 					frame.Attention.Item = item
-					frame.Attention.Resolved = false
+					frame.Attention.Stale = item.Stale || projFailed
+					if !item.Stale && !projFailed {
+						frame.Attention.Resolved = false
+					}
 					found = true
 					break
 				}
 			}
 			if !found {
-				frame.Attention.Resolved = true
+				if projFailed {
+					// Never mark resolved when the project's live metrics/requests failed.
+					frame.Attention.Stale = true
+				} else {
+					frame.Attention.Resolved = true
+					frame.Attention.Stale = false
+				}
 			}
 		}
 		if frame.Kind == ViewRequest && frame.Request != nil {
@@ -373,37 +496,83 @@ func (s *State) findProjectNameByRequest(requestID string) string {
 	return ""
 }
 
-// ApplyAttentionDetail updates any matching open ViewAttention frame in place.
+// ApplyAttentionDetail updates any matching open ViewAttention frame in place
+// without wiping already-loaded content on transient child fetch errors.
 func (s *State) ApplyAttentionDetail(detail AttentionDetail) {
 	for i := range s.Views {
 		frame := &s.Views[i]
-		if frame.Kind == ViewAttention && frame.Attention != nil && frame.Attention.Item.Key == detail.Item.Key {
-			if detail.Item.ProjectName == "" {
-				detail.Item.ProjectName = frame.Attention.Item.ProjectName
-			}
-			if detail.Item.RequestGoal == "" {
-				detail.Item.RequestGoal = frame.Attention.Item.RequestGoal
-			}
-			if detail.Decision != nil && detail.Decision.Choice != "" {
-				detail.Resolved = true
-			}
-			copyDetail := detail
-			frame.Attention = &copyDetail
+		if frame.Kind != ViewAttention || frame.Attention == nil || frame.Attention.Item.Key != detail.Item.Key {
+			continue
 		}
+		prev := frame.Attention
+		if prev.Loaded && detail.LoadError != "" && hasLoadedAttentionContent(prev) {
+			prev.RefreshError = detail.LoadError
+			prev.Stale = true
+			continue
+		}
+		if detail.Item.ProjectName == "" {
+			detail.Item.ProjectName = prev.Item.ProjectName
+		}
+		if detail.Item.RequestGoal == "" {
+			detail.Item.RequestGoal = prev.Item.RequestGoal
+		}
+		if detail.Decision != nil && detail.Decision.Choice != "" {
+			detail.Resolved = true
+		}
+		if detail.ChannelTruncated && detail.ChannelNotice == "" && prev.ChannelNotice != "" {
+			// Channel is still catching up; do not overwrite with stale notice either.
+			detail.ChannelNotice = ""
+		}
+		copyDetail := detail
+		frame.Attention = &copyDetail
 	}
 }
 
-// ApplyRequestDetail updates any matching open ViewRequest frame in place.
+func hasLoadedAttentionContent(d *AttentionDetail) bool {
+	if d.Item.Kind == AttentionQuestion {
+		return d.Decision != nil
+	}
+	return d.Item.Blocker != nil || d.ChannelNotice != "" || d.LatestReview != nil
+}
+
+// ApplyRequestDetail updates any matching open ViewRequest frame in place
+// without wiping already-loaded request, cards, decisions, or metrics on transient errors.
 func (s *State) ApplyRequestDetail(detail RequestDetail) {
 	for i := range s.Views {
 		frame := &s.Views[i]
-		if frame.Kind == ViewRequest && frame.Request != nil && frame.Request.RequestID == detail.RequestID {
-			if detail.ProjectName == "" {
-				detail.ProjectName = frame.Request.ProjectName
-			}
-			copyDetail := detail
-			frame.Request = &copyDetail
+		if frame.Kind != ViewRequest || frame.Request == nil || frame.Request.RequestID != detail.RequestID {
+			continue
 		}
+		prev := frame.Request
+		if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
+			prev.RefreshError = detail.LoadError
+			continue
+		}
+		if detail.ProjectName == "" {
+			detail.ProjectName = prev.ProjectName
+		}
+		var partialErrs []string
+		if detail.MetricsFailed && prev.Metrics != nil {
+			detail.Metrics = prev.Metrics
+			partialErrs = append(partialErrs, "метрики")
+		}
+		if detail.CardsFailed && len(prev.Cards) > 0 {
+			detail.Cards = prev.Cards
+			partialErrs = append(partialErrs, "карточки")
+		}
+		if detail.DecisionsFailed && len(prev.Decisions) > 0 {
+			detail.Decisions = prev.Decisions
+			partialErrs = append(partialErrs, "решения")
+		}
+		if detail.ReviewsFailed && len(prev.Reviews) > 0 {
+			detail.Reviews = prev.Reviews
+			partialErrs = append(partialErrs, "ревью")
+		}
+		if len(partialErrs) > 0 {
+			detail.RefreshError = "не удалось обновить: " + strings.Join(partialErrs, ", ") + " (показаны прежние данные)"
+		}
+		copyDetail := detail
+		frame.Request = &copyDetail
 	}
 }
 

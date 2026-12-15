@@ -46,6 +46,12 @@ var (
 	ErrUnavailable = errors.New("local API unavailable")
 )
 
+type channelTailState struct {
+	after    int64
+	notices  []domain.ChannelMessage
+	caughtUp bool
+}
+
 // Client is a strictly read-only HTTP observer for arteld.
 // It only issues GET requests and never mutates daemon state.
 type Client struct {
@@ -54,9 +60,14 @@ type Client struct {
 	http     *http.Client
 	events   *requestevents.Client
 
-	mu            sync.Mutex
-	cardTitles    map[string]string
-	decisionCache map[string]domain.RequestDecision
+	mu                sync.Mutex
+	cardTitles        map[string]string
+	decisionCache     map[string]domain.RequestDecision
+	decisionPageAfter map[string]int64
+	decisionScanAfter map[string]int64
+	channelTails      map[string]*channelTailState
+	reqMetricsCache   map[string]store.RequestMetricsReport
+	metricsRotation   int
 }
 
 // NewClient constructs a validated read-only HTTP client for a loopback arteld.
@@ -82,9 +93,13 @@ func NewClient(endpoint, token string) (*Client, error) {
 				return http.ErrUseLastResponse
 			},
 		},
-		events:        evClient,
-		cardTitles:    make(map[string]string),
-		decisionCache: make(map[string]domain.RequestDecision),
+		events:            evClient,
+		cardTitles:        make(map[string]string),
+		decisionCache:     make(map[string]domain.RequestDecision),
+		decisionPageAfter: make(map[string]int64),
+		decisionScanAfter: make(map[string]int64),
+		channelTails:      make(map[string]*channelTailState),
+		reqMetricsCache:   make(map[string]store.RequestMetricsReport),
 	}, nil
 }
 
@@ -237,7 +252,7 @@ func (c *Client) cachedDecision(requestID, decisionID string) (domain.RequestDec
 	return d, ok
 }
 
-func (c *Client) cacheDecision(d domain.RequestDecision) {
+func (c *Client) cacheDecision(d domain.RequestDecision, pageAfter int64) {
 	if d.RequestID == "" || d.ID == "" {
 		return
 	}
@@ -245,8 +260,62 @@ func (c *Client) cacheDecision(d domain.RequestDecision) {
 	defer c.mu.Unlock()
 	if len(c.decisionCache) > 1024 {
 		c.decisionCache = make(map[string]domain.RequestDecision)
+		c.decisionPageAfter = make(map[string]int64)
 	}
-	c.decisionCache[d.RequestID+"\x00"+d.ID] = d
+	key := d.RequestID + "\x00" + d.ID
+	c.decisionCache[key] = d
+	if pageAfter >= 0 {
+		c.decisionPageAfter[key] = pageAfter
+	}
+}
+
+func (c *Client) cachedDecisionPageAfter(requestID, decisionID string) (int64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	after, ok := c.decisionPageAfter[requestID+"\x00"+decisionID]
+	return after, ok
+}
+
+func (c *Client) getDecisionScanAfter(requestID string) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.decisionScanAfter[requestID]
+}
+
+func (c *Client) setDecisionScanAfter(requestID string, after int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.decisionScanAfter) > 512 {
+		c.decisionScanAfter = make(map[string]int64)
+	}
+	c.decisionScanAfter[requestID] = after
+}
+
+func (c *Client) cachedRequestMetrics(requestID string) (store.RequestMetricsReport, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rep, ok := c.reqMetricsCache[requestID]
+	return rep, ok
+}
+
+func (c *Client) setRequestMetricsCache(requestID string, rep store.RequestMetricsReport) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.reqMetricsCache) > 512 {
+		c.reqMetricsCache = make(map[string]store.RequestMetricsReport)
+	}
+	c.reqMetricsCache[requestID] = rep
+}
+
+func (c *Client) nextMetricsRotation(total, budget int) int {
+	if total <= budget || budget <= 0 {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	start := c.metricsRotation % total
+	c.metricsRotation = (start + budget) % total
+	return start
 }
 
 // ListRequestsBounded fetches up to maxRequestPages pages of requests for a project.
@@ -319,6 +388,25 @@ func (c *Client) ListCardsBounded(ctx context.Context, requestID string) ([]doma
 	return all, true, nil
 }
 
+func (c *Client) fetchDecisionPage(ctx context.Context, requestID string, after int64) ([]domain.RequestDecision, int64, error) {
+	v := url.Values{}
+	v.Set("limit", strconv.Itoa(pageSize))
+	if after > 0 {
+		v.Set("after", strconv.FormatInt(after, 10))
+	}
+	var page struct {
+		Items     []domain.RequestDecision `json:"items"`
+		NextAfter int64                    `json:"next_after"`
+	}
+	if err := c.getJSON(ctx, "/acp/v1/requests/"+requestID+"/decisions?"+v.Encode(), &page); err != nil {
+		return nil, 0, err
+	}
+	for _, d := range page.Items {
+		c.cacheDecision(d, after)
+	}
+	return page.Items, page.NextAfter, nil
+}
+
 // ListDecisionsBounded fetches up to maxDecisionPages pages of decisions for a request.
 func (c *Client) ListDecisionsBounded(ctx context.Context, requestID string) ([]domain.RequestDecision, bool, error) {
 	if !isCanonicalUUID(requestID) {
@@ -327,40 +415,103 @@ func (c *Client) ListDecisionsBounded(ctx context.Context, requestID string) ([]
 	var all []domain.RequestDecision
 	var after int64
 	for pageNum := 0; pageNum < maxDecisionPages; pageNum++ {
-		v := url.Values{}
-		v.Set("limit", strconv.Itoa(pageSize))
-		if after > 0 {
-			v.Set("after", strconv.FormatInt(after, 10))
-		}
-		var page struct {
-			Items     []domain.RequestDecision `json:"items"`
-			NextAfter int64                    `json:"next_after"`
-		}
-		if err := c.getJSON(ctx, "/acp/v1/requests/"+requestID+"/decisions?"+v.Encode(), &page); err != nil {
+		items, nextAfter, err := c.fetchDecisionPage(ctx, requestID, after)
+		if err != nil {
 			return nil, false, err
 		}
-		for _, d := range page.Items {
-			c.cacheDecision(d)
-		}
-		all = append(all, page.Items...)
-		if page.NextAfter <= 0 {
+		all = append(all, items...)
+		if nextAfter <= 0 {
 			return all, false, nil
 		}
-		if page.NextAfter <= after {
+		if nextAfter <= after {
 			return all, true, nil
 		}
-		after = page.NextAfter
+		after = nextAfter
 	}
 	return all, true, nil
 }
 
-// ListChannelBounded fetches up to maxChannelPages pages of channel messages for a request.
-func (c *Client) ListChannelBounded(ctx context.Context, requestID string) ([]domain.ChannelMessage, bool, error) {
+// FindDecisionBounded locates decisionID within requestID using a bounded number
+// of pages per call while advancing a per-request scan cursor across calls so
+// open decisions beyond page maxDecisionPages are always reached without
+// rescanning earlier history from zero.
+func (c *Client) FindDecisionBounded(ctx context.Context, requestID, decisionID string) (*domain.RequestDecision, bool, error) {
+	if !isCanonicalUUID(requestID) || !isCanonicalUUID(decisionID) {
+		return nil, false, fmt.Errorf("%w: invalid decision id", ErrUnavailable)
+	}
+	// Fast O(1) refresh if we already know the exact page containing decisionID.
+	if pageAfter, ok := c.cachedDecisionPageAfter(requestID, decisionID); ok {
+		items, _, err := c.fetchDecisionPage(ctx, requestID, pageAfter)
+		if err != nil {
+			return nil, false, err
+		}
+		for i := range items {
+			if items[i].ID == decisionID {
+				d := items[i]
+				return &d, false, nil
+			}
+		}
+	}
+	return c.scanDecisionBounded(ctx, requestID, decisionID)
+}
+
+func (c *Client) scanDecisionBounded(ctx context.Context, requestID, decisionID string) (*domain.RequestDecision, bool, error) {
+	after := c.getDecisionScanAfter(requestID)
+	for pageNum := 0; pageNum < maxDecisionPages; pageNum++ {
+		items, nextAfter, err := c.fetchDecisionPage(ctx, requestID, after)
+		if err != nil {
+			return nil, false, err
+		}
+		for i := range items {
+			if items[i].ID == decisionID {
+				if nextAfter > after {
+					c.setDecisionScanAfter(requestID, nextAfter)
+				} else {
+					c.setDecisionScanAfter(requestID, after)
+				}
+				d := items[i]
+				return &d, false, nil
+			}
+		}
+		if nextAfter <= 0 {
+			c.setDecisionScanAfter(requestID, after)
+			if after > 0 {
+				// Reached tail without finding it; reset cursor so a subsequent call can re-check from 0 if needed.
+				c.setDecisionScanAfter(requestID, 0)
+			}
+			return nil, false, nil
+		}
+		if nextAfter <= after {
+			return nil, true, nil
+		}
+		after = nextAfter
+		c.setDecisionScanAfter(requestID, after)
+	}
+	return nil, true, nil
+}
+
+// FetchChannelNoticesBounded advances a bounded per-request channel cursor
+// toward the tail without rescanning from zero. It reports caughtUp=true only
+// when the actual tail (next_after == 0) was reached so callers never present
+// an older notice from a truncated prefix as the current block cause.
+func (c *Client) FetchChannelNoticesBounded(ctx context.Context, requestID string) ([]domain.ChannelMessage, bool, error) {
 	if !isCanonicalUUID(requestID) {
 		return nil, false, fmt.Errorf("%w: invalid request id", ErrUnavailable)
 	}
-	var all []domain.ChannelMessage
-	var after int64
+	c.mu.Lock()
+	st, ok := c.channelTails[requestID]
+	if !ok {
+		if len(c.channelTails) > 256 {
+			c.channelTails = make(map[string]*channelTailState)
+		}
+		st = &channelTailState{}
+		c.channelTails[requestID] = st
+	}
+	after := st.after
+	c.mu.Unlock()
+
+	var found []domain.ChannelMessage
+	caughtUp := false
 	for pageNum := 0; pageNum < maxChannelPages; pageNum++ {
 		v := url.Values{}
 		v.Set("limit", strconv.Itoa(pageSize))
@@ -374,16 +525,62 @@ func (c *Client) ListChannelBounded(ctx context.Context, requestID string) ([]do
 		if err := c.getJSON(ctx, "/acp/v1/requests/"+requestID+"/channel?"+v.Encode(), &page); err != nil {
 			return nil, false, err
 		}
-		all = append(all, page.Items...)
+		for _, m := range page.Items {
+			if m.Author == "arteld" {
+				found = append(found, m)
+			}
+		}
 		if page.NextAfter <= 0 {
-			return all, false, nil
+			caughtUp = true
+			break
 		}
 		if page.NextAfter <= after {
-			return all, true, nil
+			break
 		}
 		after = page.NextAfter
 	}
-	return all, true, nil
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st = c.channelTails[requestID]
+	if st == nil {
+		st = &channelTailState{}
+		c.channelTails[requestID] = st
+	}
+	st.after = after
+	st.caughtUp = caughtUp
+	st.notices = mergeChannelNotices(st.notices, found)
+	out := make([]domain.ChannelMessage, len(st.notices))
+	copy(out, st.notices)
+	return out, caughtUp, nil
+}
+
+func mergeChannelNotices(existing, incoming []domain.ChannelMessage) []domain.ChannelMessage {
+	if len(incoming) == 0 {
+		return existing
+	}
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	merged := make([]domain.ChannelMessage, 0, len(existing)+len(incoming))
+	for _, m := range existing {
+		if m.ID != "" {
+			seen[m.ID] = struct{}{}
+		}
+		merged = append(merged, m)
+	}
+	for _, m := range incoming {
+		if m.ID != "" {
+			if _, dup := seen[m.ID]; dup {
+				continue
+			}
+			seen[m.ID] = struct{}{}
+		}
+		merged = append(merged, m)
+	}
+	const maxStoredNotices = 16
+	if len(merged) > maxStoredNotices {
+		merged = merged[len(merged)-maxStoredNotices:]
+	}
+	return merged
 }
 
 // ListReviewsBounded fetches up to maxReviewPages pages of revmux reviews for a request.

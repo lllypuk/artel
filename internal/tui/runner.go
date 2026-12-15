@@ -17,6 +17,7 @@ type overviewResult struct {
 }
 
 type detailResult struct {
+	seq       uint64
 	attention *AttentionDetail
 	request   *RequestDetail
 }
@@ -32,6 +33,12 @@ type runner struct {
 	authErrCh      chan struct{}
 	fetchInFlight  bool
 	pendingRefresh bool
+
+	detailSeq      uint64
+	detailInFlight bool
+	detailTarget   string
+	detailCancel   context.CancelFunc
+	detailPending  *Action
 }
 
 // Run executes the read-only interactive TUI event loop until the user quits,
@@ -56,6 +63,7 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 		wakeCh:     make(chan struct{}, 1),
 		authErrCh:  make(chan struct{}, 1),
 	}
+	defer r.cancelDetailFetch()
 	r.renderNow()
 	r.startWatcher()
 	r.startOverviewFetch()
@@ -127,31 +135,70 @@ func (r *runner) startOverviewFetch() {
 	}()
 }
 
-func (r *runner) startDetailFetch(action Action) {
+func actionTargetKey(action Action) string {
 	switch action.View {
 	case ViewAttention:
-		if action.Attention == nil {
-			return
+		if action.Attention != nil {
+			return "attn:" + action.Attention.Key
 		}
+	case ViewRequest:
+		if action.RequestID != "" {
+			return "req:" + action.RequestID
+		}
+	}
+	return ""
+}
+
+func (r *runner) cancelDetailFetch() {
+	if r.detailCancel != nil {
+		r.detailCancel()
+		r.detailCancel = nil
+	}
+	r.detailInFlight = false
+	r.detailPending = nil
+	r.detailTarget = ""
+	r.detailSeq++
+}
+
+func (r *runner) startDetailFetch(action Action) {
+	target := actionTargetKey(action)
+	if target == "" {
+		return
+	}
+	if r.detailInFlight && r.detailTarget == target {
+		copyAct := action
+		r.detailPending = &copyAct
+		return
+	}
+	if r.detailCancel != nil {
+		r.detailCancel()
+	}
+	r.detailSeq++
+	seq := r.detailSeq
+	r.detailTarget = target
+	r.detailInFlight = true
+	r.detailPending = nil
+	detCtx, cancel := context.WithCancel(r.ctx)
+	r.detailCancel = cancel
+
+	switch action.View {
+	case ViewAttention:
 		item := *action.Attention
 		go func() {
-			det := r.client.FetchAttentionDetail(r.ctx, item)
+			det := r.client.FetchAttentionDetail(detCtx, item)
 			select {
-			case r.detailCh <- detailResult{attention: &det}:
-			case <-r.ctx.Done():
+			case r.detailCh <- detailResult{seq: seq, attention: &det}:
+			case <-detCtx.Done():
 			}
 		}()
 	case ViewRequest:
-		if action.RequestID == "" {
-			return
-		}
 		reqID := action.RequestID
 		pName := r.state.findProjectNameByRequest(reqID)
 		go func() {
-			det := r.client.FetchRequestDetail(r.ctx, reqID, pName)
+			det := r.client.FetchRequestDetail(detCtx, reqID, pName)
 			select {
-			case r.detailCh <- detailResult{request: &det}:
-			case <-r.ctx.Done():
+			case r.detailCh <- detailResult{seq: seq, request: &det}:
+			case <-detCtx.Done():
 			}
 		}()
 	}
@@ -169,6 +216,10 @@ func (r *runner) refreshOpenDetail() {
 		if cur.Request != nil {
 			r.startDetailFetch(Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: cur.Request.RequestID})
 		}
+	default:
+		if r.detailInFlight {
+			r.cancelDetailFetch()
+		}
 	}
 }
 
@@ -185,6 +236,14 @@ func (r *runner) handleOverviewResult(res overviewResult) {
 }
 
 func (r *runner) handleDetailResult(det detailResult) {
+	if det.seq != r.detailSeq {
+		return
+	}
+	r.detailInFlight = false
+	if r.detailCancel != nil {
+		r.detailCancel()
+		r.detailCancel = nil
+	}
 	if det.attention != nil {
 		r.state.ApplyAttentionDetail(*det.attention)
 	}
@@ -192,10 +251,16 @@ func (r *runner) handleDetailResult(det detailResult) {
 		r.state.ApplyRequestDetail(*det.request)
 	}
 	r.renderNow()
+	if r.detailPending != nil {
+		next := *r.detailPending
+		r.detailPending = nil
+		r.startDetailFetch(next)
+	}
 }
 
 func (r *runner) handleKeyEvent(k Key) (quit bool) {
 	_, h := r.screen.Size()
+	prevView := r.state.CurrentView().Kind
 	action := r.state.HandleKey(k, h)
 	switch action.Kind {
 	case ActionQuit:
@@ -205,6 +270,10 @@ func (r *runner) handleKeyEvent(k Key) (quit bool) {
 		r.refreshOpenDetail()
 	case ActionFetchDetail:
 		r.startDetailFetch(action)
+	default:
+		if r.state.CurrentView().Kind == ViewMain && prevView != ViewMain {
+			r.cancelDetailFetch()
+		}
 	}
 	r.renderNow()
 	return false

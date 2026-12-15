@@ -134,6 +134,9 @@ func renderHeader(s *State, width int, now time.Time) []styledLine {
 			banner += fmt.Sprintf(" (показаны прежние данные от %s)", s.Snapshot.FetchedAt.Format("15:04:05"))
 		}
 		lines = append(lines, styledLine{text: " ! " + banner, style: ansiBoldRed})
+	} else if s.HasSnapshot && len(s.Snapshot.PartialWarnings) > 0 {
+		warn := " ! Неполные данные: " + strings.Join(s.Snapshot.PartialWarnings, "; ")
+		lines = append(lines, styledLine{text: warn, style: ansiBoldYel})
 	}
 	return lines
 }
@@ -232,18 +235,49 @@ func renderMainBody(s *State, width, bodyHeight int) []styledLine {
 	return out
 }
 
+func formatAttentionHeader(s *State, width int) string {
+	q := s.Snapshot.TotalQuestions
+	b := s.Snapshot.TotalBlockers
+	uncertain := s.Snapshot.AttentionUncertain
+	candidates := []string{
+		fmt.Sprintf(" ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ — Вопросы владельцу: %d | Блокировки: %d", q, b),
+		fmt.Sprintf(" ВНИМАНИЕ — Вопросы: %d | Блокировки: %d", q, b),
+		fmt.Sprintf(" ВНИМАНИЕ: вопр %d | блок %d", q, b),
+	}
+	if uncertain {
+		candidates = []string{
+			fmt.Sprintf(" ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ — Вопросы владельцу: %d | Блокировки: %d (неполн.)", q, b),
+			fmt.Sprintf(" ВНИМАНИЕ — Вопросы: %d | Блокировки: %d (неполн.)", q, b),
+			fmt.Sprintf(" ВНИМАНИЕ (неполн.): вопр %d | блок %d", q, b),
+			fmt.Sprintf(" ВНИМАНИЕ: вопр %d? | блок %d?", q, b),
+		}
+	}
+	for _, c := range candidates {
+		if DisplayWidth(c) <= width {
+			return c
+		}
+	}
+	return candidates[len(candidates)-1]
+}
+
 func renderPinnedAttention(s *State, width, bodyHeight int) []styledLine {
-	hdr := fmt.Sprintf(" ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ — Вопросы владельцу: %d | Блокировки: %d",
-		s.Snapshot.TotalQuestions, s.Snapshot.TotalBlockers)
+	hdr := formatAttentionHeader(s, width)
 	hdrStyle := ansiBoldCyn
 	if s.Snapshot.TotalBlockers > 0 {
 		hdrStyle = ansiBoldRed
-	} else if s.Snapshot.TotalQuestions > 0 {
+	} else if s.Snapshot.TotalQuestions > 0 || s.Snapshot.AttentionUncertain {
 		hdrStyle = ansiBoldYel
 	}
 	lines := []styledLine{{text: hdr, style: hdrStyle}}
 	if len(s.Snapshot.Attention) == 0 {
-		lines = append(lines, styledLine{text: "  Вопросов владельцу и блокировок нет.", style: ansiDim})
+		if s.Snapshot.AttentionUncertain {
+			lines = append(lines, styledLine{
+				text:  "  Неполные данные внимания — часть проектов не ответила (состояние неизвестно).",
+				style: ansiYellow,
+			})
+		} else {
+			lines = append(lines, styledLine{text: "  Вопросов владельцу и блокировок нет.", style: ansiDim})
+		}
 		return lines
 	}
 
@@ -297,6 +331,9 @@ func formatAttentionLine(item AttentionItem, selected bool, width int) styledLin
 	}
 	dur := FormatDurationMS(item.ElapsedMS)
 	right := " · " + dur
+	if item.Stale {
+		right += " (прежние)"
+	}
 	leftBase := fmt.Sprintf("%s%s [%s] ", prefix, tag, item.ProjectName)
 	avail := width - DisplayWidth(leftBase) - DisplayWidth(right)
 	if avail < 10 {
@@ -316,6 +353,10 @@ func renderProjectsStrip(s *State, width int) []styledLine {
 	parts := make([]string, 0, len(s.Snapshot.Projects))
 	emptyCount := 0
 	for _, p := range s.Snapshot.Projects {
+		if p.RequestsFailed && p.ActiveCount == 0 && p.QueuedCount == 0 && p.DoneCount == 0 {
+			parts = append(parts, fmt.Sprintf("%s (ошибка)", p.Name))
+			continue
+		}
 		if p.Empty {
 			emptyCount++
 			parts = append(parts, fmt.Sprintf("%s (пуст)", p.Name))
@@ -581,20 +622,31 @@ func renderAttentionDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) 
 func buildQuestionDetailLines(d *AttentionDetail, width int) []styledLine {
 	status := "Ожидает ответа владельца"
 	statusStyle := ansiBoldYel
-	if d.Resolved {
+	switch {
+	case d.Resolved:
 		status = "Ответ записан"
 		statusStyle = ansiBoldGrn
+	case d.Stale:
+		status = "Прежние данные (нет свежего ответа по проекту)"
+		statusStyle = ansiBoldYel
 	}
 	lines := []styledLine{
 		{text: " ВОПРОС ВЛАДЕЛЬЦУ — " + status, style: statusStyle},
 		{text: fmt.Sprintf(" Проект: %s · Запрос: %s · Автор: %s · Ожидание: %s",
 			d.Item.ProjectName, ShortID(d.Item.RequestID), d.Item.Author, FormatDurationMS(d.Item.ElapsedMS)), style: ansiCyan},
 	}
+	if d.RefreshError != "" {
+		lines = append(lines, styledLine{text: " ! Обновление не удалось: " + d.RefreshError + " (показаны прежние данные)", style: ansiYellow})
+	}
 	if d.Item.RequestGoal != "" {
 		lines = appendWrappedSection(lines, "Цель запроса:", d.Item.RequestGoal, width, "")
 	}
 	if !d.Loaded {
 		lines = append(lines, styledLine{}, styledLine{text: "  Загрузка полного текста вопроса…", style: ansiYellow})
+		return lines
+	}
+	if d.ScanningHistory {
+		lines = append(lines, styledLine{}, styledLine{text: "  Вопрос находится за пределами первого окна истории — чтение продолжается…", style: ansiYellow})
 		return lines
 	}
 	if d.LoadError != "" {
@@ -640,14 +692,21 @@ func buildQuestionDetailLines(d *AttentionDetail, width int) []styledLine {
 func buildBlockerDetailLines(d *AttentionDetail, width int) []styledLine {
 	status := "Активная блокировка"
 	statusStyle := ansiBoldRed
-	if d.Resolved {
+	switch {
+	case d.Resolved:
 		status = "Блокировка снята"
 		statusStyle = ansiBoldGrn
+	case d.Stale:
+		status = "Прежние данные (нет свежего ответа по проекту)"
+		statusStyle = ansiBoldYel
 	}
 	lines := []styledLine{
 		{text: " БЛОКИРОВКА — " + status, style: statusStyle},
 		{text: fmt.Sprintf(" Проект: %s · Запрос: %s · Участник: %s · Длительность: %s",
 			d.Item.ProjectName, ShortID(d.Item.RequestID), d.Item.Role, FormatDurationMS(d.Item.ElapsedMS)), style: ansiCyan},
+	}
+	if d.RefreshError != "" {
+		lines = append(lines, styledLine{text: " ! Обновление не удалось: " + d.RefreshError + " (показаны прежние данные)", style: ansiYellow})
 	}
 	if d.Item.CardTitle != "" {
 		lines = append(lines, styledLine{text: " Карточка: " + d.Item.CardTitle})
@@ -692,7 +751,12 @@ func appendBlockerBodyLines(lines []styledLine, d *AttentionDetail, width int) [
 	if d.LoadError != "" {
 		lines = append(lines, styledLine{}, styledLine{text: "  Предупреждение: " + d.LoadError, style: ansiYellow})
 	}
-	if d.ChannelNotice != "" {
+	if d.ChannelTruncated {
+		lines = append(lines, styledLine{}, styledLine{
+			text:  " Сообщение демона в канале: канал обрезан окном чтения — актуальная запись ещё дочитывается…",
+			style: ansiYellow,
+		})
+	} else if d.ChannelNotice != "" {
 		lines = appendWrappedSection(lines, "Сообщение демона в канале:", d.ChannelNotice, width, "")
 	}
 	if d.LatestReview != nil {
@@ -725,6 +789,9 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []
 	d := cur.Request
 	lines := []styledLine{
 		{text: fmt.Sprintf(" ДЕТАЛИ ЗАПРОСА %s — Проект: %s", ShortID(d.RequestID), d.ProjectName), style: ansiBoldCyn},
+	}
+	if d.RefreshError != "" {
+		lines = append(lines, styledLine{text: " ! " + d.RefreshError, style: ansiYellow})
 	}
 	if !d.Loaded {
 		lines = append(lines, styledLine{}, styledLine{text: "  Загрузка данных запроса…", style: ansiYellow})
@@ -805,8 +872,12 @@ func appendRequestAttentionLines(lines []styledLine, s *State, d *RequestDetail,
 			lines = appendWrappedSection(lines, "  Открытый вопрос:", dec.Question, width, ansiYellow)
 		}
 	}
-	if d.ChannelNotice != "" && blockedCount > 0 {
-		lines = appendWrappedSection(lines, "  Причина блокировки:", d.ChannelNotice, width, ansiRed)
+	if blockedCount > 0 {
+		if d.ChannelTruncated {
+			lines = append(lines, styledLine{text: "   Причина блокировки: канал обрезан — актуальное сообщение демона дочитывается…", style: ansiYellow})
+		} else if d.ChannelNotice != "" {
+			lines = appendWrappedSection(lines, "  Причина блокировки:", d.ChannelNotice, width, ansiRed)
+		}
 	}
 	_ = s
 	return lines
