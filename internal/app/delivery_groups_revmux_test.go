@@ -2,12 +2,15 @@ package app_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -535,72 +538,148 @@ func verifyPrerequisiteBaseMismatchBlocksDependent(t *testing.T, env *groupTestE
 
 func TestDeliveryUnitRefIntentCrashRecoveryAndConflictDeleteLock(t *testing.T) {
 	// Observable failures (adversarial-2, arch+quality-5):
-	// 1) Crashing after update-ref and before SQLite commit permanently bricked
-	//    future preparation with ErrBranchCollision instead of rolling back the
-	//    exact intended ref while still protecting foreign tips.
+	// 1) Abruptly terminating a daemon process between real git update-ref and
+	//    SQLite commit left an uncommitted delivery branch while SQLite stayed
+	//    pending, permanently bricking retry with ErrBranchCollision unless the
+	//    exact persisted publish intent is reconciled without touching foreign tips.
 	// 2) Ignoring deleteBranchRefIfMatch failure on conflict left a stale branch
 	//    that permanently bricked retry after the ref lock was cleared.
+	verifyRealProcessCrashBetweenUpdateRefAndSQLite(t)
+
 	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{
 		"shared.txt": "base\n",
 	})
 	reqA := env.createAndCloseRequest("Intent A", "shared.txt", "from A\n")
-
-	verifyForwardPublishIntentRecovery(t, env, reqA)
 	verifyConflictDeleteLockAndRecovery(t, env, reqA)
 }
 
-func verifyForwardPublishIntentRecovery(t *testing.T, env *groupTestEnv, reqA closedGroupReq) {
+func TestDeliveryGroupCrashSubprocessHelper(t *testing.T) {
+	mode := os.Getenv("ARTEL_CRASH_HELPER_MODE")
+	if mode == "" {
+		return
+	}
+	dbPath := os.Getenv("ARTEL_CRASH_DB")
+	dataDir := os.Getenv("ARTEL_CRASH_DATA_DIR")
+	groupID := os.Getenv("ARTEL_CRASH_GROUP_ID")
+	unitID := os.Getenv("ARTEL_CRASH_UNIT_ID")
+	key := os.Getenv("ARTEL_CRASH_KEY")
+	expectedVer, _ := strconv.ParseInt(os.Getenv("ARTEL_CRASH_EXPECTED_VER"), 10, 64)
+
+	s, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatalf("crash helper open store: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	ws := app.NewRequestWorkspaces(s, dataDir)
+	svc := app.NewDeliveryGroupService(s, ws)
+
+	switch mode {
+	case "prepare-unit-after-ref":
+		svc.SetPrepareHooksForTest(nil, func(string) {
+			os.Exit(99)
+		})
+		_, _ = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+			Actor: domain.RequestOwner, GroupID: groupID, UnitID: unitID,
+			IdempotencyKey: key, ExpectedVersion: expectedVer,
+		})
+		t.Fatal("prepare-unit-after-ref helper did not hit crash point")
+	case "prepare-group-after-step0":
+		svc.SetPrepareGroupStepHookForTest(func(stepIndex int, _ app.PrepareDeliveryUnitOutcome) error {
+			if stepIndex == 0 {
+				os.Exit(99)
+			}
+			return nil
+		})
+		_, _ = svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+			Actor: domain.RequestOwner, GroupID: groupID, IdempotencyKey: key,
+		})
+		t.Fatal("prepare-group-after-step0 helper did not hit crash point")
+	default:
+		t.Fatalf("unknown crash helper mode: %s", mode)
+	}
+}
+
+func runCrashHelperSubprocess(t *testing.T, mode, dbPath, dataDir, groupID, unitID, key string, expectedVer int64) {
 	t.Helper()
-	svc := app.NewDeliveryGroupService(env.store, env.workspaces)
-	group := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{
+	// #nosec G204 G702 -- Re-executes current test binary in isolated temp workspace to exercise real process crash recovery.
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDeliveryGroupCrashSubprocessHelper$")
+	cmd.Env = append(os.Environ(),
+		"ARTEL_CRASH_HELPER_MODE="+mode,
+		"ARTEL_CRASH_DB="+dbPath,
+		"ARTEL_CRASH_DATA_DIR="+dataDir,
+		"ARTEL_CRASH_GROUP_ID="+groupID,
+		"ARTEL_CRASH_UNIT_ID="+unitID,
+		"ARTEL_CRASH_KEY="+key,
+		"ARTEL_CRASH_EXPECTED_VER="+strconv.FormatInt(expectedVer, 10),
+	)
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 99 {
+		t.Fatalf("expected crash helper %s to exit 99, got err=%v output=%s", mode, err, out)
+	}
+}
+
+func verifyRealProcessCrashBetweenUpdateRefAndSQLite(t *testing.T) {
+	t.Helper()
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{
+		"shared.txt": "base\n",
+	})
+	reqA := env.createAndCloseRequest("Real Crash A", "shared.txt", "from A\n")
+	g1 := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{
 		{RequestID: reqA.requestID},
 	})
-	u := group.Units[0]
-	branch := "artel/delivery/" + group.Group.ID + "/" + u.Unit.UnitKey
+	gForeign := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{
+		{RequestID: reqA.requestID},
+	})
+	u1 := g1.Units[0]
+	uF := gForeign.Units[0]
+	branch1 := "artel/delivery/" + g1.Group.ID + "/" + u1.Unit.UnitKey
+	foreignBranch := "artel/delivery/" + gForeign.Group.ID + "/" + uF.Unit.UnitKey
 
-	// Simulate real crash right after update-ref created `branch -> reqA.verifiedRev`
-	// while SQLite unit is still `pending`, with write-ahead publish intent persisted.
-	if err := env.store.SaveDeliveryUnitRefIntent(t.Context(), store.DeliveryUnitRefIntent{
-		UnitID: u.Unit.ID, GroupID: group.Group.ID, DeliveryBranch: branch,
-		Operation: store.DeliveryUnitRefIntentPublish, PreviousRevision: "", TargetRevision: reqA.verifiedRev,
-	}); err != nil {
+	// Close parent DB handle so only the child process owns SQLite during the crash.
+	if err := env.store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	runDeliveryGit(t, env.repoDir, "update-ref", "refs/heads/"+branch, reqA.verifiedRev)
+	runCrashHelperSubprocess(t, "prepare-unit-after-ref", env.dbPath, env.dataDir, g1.Group.ID, u1.Unit.ID, uuid.NewV4().String(), u1.Unit.Version)
+	runCrashHelperSubprocess(t, "prepare-unit-after-ref", env.dbPath, env.dataDir, gForeign.Group.ID, uF.Unit.ID, uuid.NewV4().String(), uF.Unit.Version)
 
-	// Reopen store + RecoverACP, then retry PrepareUnit -> reconciles exact interrupted intent and succeeds!
+	// Verify the child's real git update-ref actually published branch1 before dying.
+	crashedTip := runDeliveryGit(t, env.repoDir, "rev-parse", "refs/heads/"+branch1)
+
+	// Reopen store after child termination (single active connection) and verify
+	// SQLite still has unit pending + real publish RefIntent pointing to crashedTip.
 	restarted, err := store.Open(t.Context(), env.dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = restarted.Close() }()
+	t.Cleanup(func() { _ = restarted.Close() })
+	srcBefore, err := restarted.DeliveryUnitSources(t.Context(), g1.Group.ID, u1.Unit.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srcBefore.UnitDetail.Unit.AssemblyState != domain.DeliveryUnitAssemblyPending ||
+		srcBefore.RefIntent == nil ||
+		srcBefore.RefIntent.Operation != store.DeliveryUnitRefIntentPublish ||
+		srcBefore.RefIntent.TargetRevision != crashedTip {
+		t.Fatalf("expected pending unit with real publish ref intent=%s after crash, got unit=%+v intent=%+v", crashedTip, srcBefore.UnitDetail.Unit, srcBefore.RefIntent)
+	}
 	if err := restarted.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	restartedSvc := app.NewDeliveryGroupService(restarted, app.NewRequestWorkspaces(restarted, env.dataDir))
 	prepared, err := restartedSvc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
-		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: u.Unit.ID,
-		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version,
+		Actor: domain.RequestOwner, GroupID: g1.Group.ID, UnitID: u1.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u1.Unit.Version,
 	})
 	if err != nil || prepared.Unit.AssemblyState != domain.DeliveryUnitAssemblyAssembled {
-		t.Fatalf("expected clean recovery after interrupted publish intent, got %+v err=%v", prepared.Unit, err)
+		t.Fatalf("expected clean recovery after real child crash between update-ref and SQLite, got %+v err=%v", prepared.Unit, err)
 	}
 
-	// Verify foreign tip is STILL protected even when a publish intent exists.
-	gForeign := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{
-		{RequestID: reqA.requestID},
-	})
-	uF := gForeign.Units[0]
-	foreignBranch := "artel/delivery/" + gForeign.Group.ID + "/" + uF.Unit.UnitKey
+	// On gForeign (also crashed after real update-ref), an external actor replaces
+	// the branch with a foreign commit -> recovery MUST fail closed and keep foreignTip.
 	foreignTip := createStandaloneCommitOnBase(t, env.repoDir, reqA.baseRev, "foreign.txt", "keep\n", "foreign")
-	if err := env.store.SaveDeliveryUnitRefIntent(t.Context(), store.DeliveryUnitRefIntent{
-		UnitID: uF.Unit.ID, GroupID: gForeign.Group.ID, DeliveryBranch: foreignBranch,
-		Operation: store.DeliveryUnitRefIntentPublish, PreviousRevision: "", TargetRevision: reqA.verifiedRev,
-	}); err != nil {
-		t.Fatal(err)
-	}
 	runDeliveryGit(t, env.repoDir, "update-ref", "refs/heads/"+foreignBranch, foreignTip)
-	_, err = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+	_, err = restartedSvc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
 		Actor: domain.RequestOwner, GroupID: gForeign.Group.ID, UnitID: uF.Unit.ID,
 		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: uF.Unit.Version,
 	})
@@ -705,4 +784,319 @@ func TestDeliveryUnitCheckoutCleanupSkipsUnlockedOnLockTimeout(t *testing.T) {
 	}
 	heldUnlock()
 	_ = os.RemoveAll(observedWorkdir)
+}
+
+func TestDeliveryUnitConcurrentPreparePreservesWinnerBranchAndReceipt(t *testing.T) {
+	// Observable failure: a concurrent PrepareUnit B reading RefIntent before
+	// acquiring the project lock waited until winner A committed and cleared its
+	// intent, then executed stale reconcilePublishIntent and deleted A's branch.
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{
+		"shared.txt": "base\n",
+	})
+	reqA := env.createAndCloseRequest("Race A", "shared.txt", "from A\n")
+	group := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{
+		{RequestID: reqA.requestID},
+	})
+	u := group.Units[0]
+
+	aPublished := make(chan struct{})
+	allowACommit := make(chan struct{})
+	bSawIntentPreLock := make(chan struct{})
+
+	svcA := app.NewDeliveryGroupService(env.store, env.workspaces)
+	svcA.SetPrepareHooksForTest(nil, func(string) {
+		close(aPublished)
+		<-allowACommit
+	})
+	svcB := app.NewDeliveryGroupService(env.store, env.workspaces)
+	svcB.SetPrepareHooksForTest(func(unitID string) {
+		src, srcErr := env.store.DeliveryUnitSources(t.Context(), group.Group.ID, unitID)
+		if srcErr != nil || src.RefIntent == nil || src.RefIntent.Operation != store.DeliveryUnitRefIntentPublish {
+			t.Errorf("expected competitor B to observe A's in-flight publish RefIntent before lock, got %+v err=%v", src.RefIntent, srcErr)
+		}
+		close(bSawIntentPreLock)
+	}, nil)
+
+	keyA := uuid.NewV4().String()
+	keyB := uuid.NewV4().String()
+	var (
+		wg         sync.WaitGroup
+		resA       domain.DeliveryUnitDetail
+		errA, errB error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		resA, errA = svcA.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+			Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: u.Unit.ID,
+			IdempotencyKey: keyA, ExpectedVersion: u.Unit.Version,
+		})
+	}()
+
+	<-aPublished
+	go func() {
+		defer wg.Done()
+		_, errB = svcB.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+			Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: u.Unit.ID,
+			IdempotencyKey: keyB, ExpectedVersion: u.Unit.Version,
+		})
+	}()
+
+	<-bSawIntentPreLock
+	// Give B a brief moment to enter WithProjectLock wait queue before A commits.
+	time.Sleep(25 * time.Millisecond)
+	close(allowACommit)
+	wg.Wait()
+
+	if errA != nil || resA.Unit.AssemblyState != domain.DeliveryUnitAssemblyAssembled {
+		t.Fatalf("expected winner A to succeed, got %+v err=%v", resA.Unit, errA)
+	}
+	assertDomainErrCode(t, errB, "conflict")
+
+	// Winner A's branch, SQLite state, and idempotency receipt must all stay intact.
+	liveTip := runDeliveryGit(t, env.repoDir, "rev-parse", "refs/heads/"+resA.Unit.DeliveryBranch)
+	if liveTip != resA.Unit.AssembledRevision {
+		t.Fatalf("competitor B must not roll back winner A's branch: live=%s want=%s", liveTip, resA.Unit.AssembledRevision)
+	}
+	liveSrc, err := env.store.DeliveryUnitSources(t.Context(), group.Group.ID, u.Unit.ID)
+	if err != nil || liveSrc.RefIntent != nil || liveSrc.UnitDetail.Unit.Version != resA.Unit.Version ||
+		liveSrc.UnitDetail.Unit.AssembledRevision != resA.Unit.AssembledRevision {
+		t.Fatalf("expected winner state preserved with no intent, got unit=%+v intent=%+v err=%v", liveSrc.UnitDetail.Unit, liveSrc.RefIntent, err)
+	}
+	svcReplay := app.NewDeliveryGroupService(env.store, env.workspaces)
+	replayed, err := svcReplay.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: keyA, ExpectedVersion: u.Unit.Version,
+	})
+	if err != nil || replayed.Unit.Version != resA.Unit.Version || replayed.Unit.AssembledRevision != resA.Unit.AssembledRevision {
+		t.Fatalf("expected winner A receipt replay intact, got %+v err=%v", replayed.Unit, err)
+	}
+}
+
+func TestDeliveryGroupPrepareMidBatchCrashAndFailureReplayWithoutCollision(t *testing.T) {
+	// Observable failure (bugs+impl-2 after partial batch failure/crash):
+	// When PrepareGroup committed conflict on Unit 1 (v1->v2) and then failed or
+	// crashed before writing the final group receipt, deleting the group
+	// reservation caused retrying with the same key to re-derive Unit 1's key
+	// with v2 (409 collision) or assemble previously skipped units.
+	verifyPrepareGroupRealCrashRecovery(t)
+	verifyPrepareGroupInProcessFailureRecovery(t)
+}
+
+func setupThreeUnitConflictSkipReadyGroup(t *testing.T, env *groupTestEnv) (domain.DeliveryGroupDetail, string) {
+	t.Helper()
+	reqA := env.createAndCloseRequest("Mid A", "shared.txt", "from A\n")
+	reqB := env.createAndCloseRequest("Mid B", "shared.txt", "from B\n")
+	pendingC := env.createPendingRequest("Mid Pending C")
+	reqD := env.createAndCloseRequest("Mid D", "d.txt", "from D\n")
+	group := env.createGroup(domain.DeliveryGroupingModeAuto, []domain.DeliveryGroupMemberSpec{
+		{RequestID: reqA.requestID},
+		{RequestID: reqB.requestID},
+		{RequestID: pendingC},
+		{RequestID: reqD.requestID},
+	})
+	if _, err := env.store.RecordDeliveryGroupDecision(t.Context(), group.Group.ID, uuid.NewV4().String(), store.RecordDeliveryGroupDecisionInput{
+		Actor: domain.RequestOwner, ExpectedVersion: group.Group.Version,
+		DecidedBy: domain.DeliveryDecisionSourceOwner, Strategy: domain.DeliveryGroupingStrategyPartitioned,
+		Explanation: "Conflict A+B, pending C, independent D",
+		Units: []domain.DeliveryUnitPartitionSpec{
+			{UnitKey: "pr-1", RequestIDs: []string{reqA.requestID, reqB.requestID}},
+			{UnitKey: "pr-2", RequestIDs: []string{pendingC}},
+			{UnitKey: "pr-3", RequestIDs: []string{reqD.requestID}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := env.store.DeliveryGroupDetail(t.Context(), group.Group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return detail, pendingC
+}
+
+func verifyPrepareGroupRealCrashRecovery(t *testing.T) {
+	t.Helper()
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{
+		"shared.txt": "base\n",
+	})
+	base0 := env.mainHead()
+	group, pendingC := setupThreeUnitConflictSkipReadyGroup(t, env)
+	prepKey := uuid.NewV4().String()
+
+	// Close parent DB handle before spawning child process that crashes after Step 0 (conflict).
+	if err := env.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runCrashHelperSubprocess(t, "prepare-group-after-step0", env.dbPath, env.dataDir, group.Group.ID, "", prepKey, 0)
+
+	// Reopen fresh store after child exit, run RecoverACP, advance main AND finish pending C.
+	restarted, err := store.Open(t.Context(), env.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	if err := restarted.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	env.store = restarted
+	env.workspaces = app.NewRequestWorkspaces(restarted, env.dataDir)
+	env.commitOnMain("later.txt", "base1\n", "advance main after crash")
+	env.finishPendingRequest(pendingC, "c.txt", "C done after crash\n")
+
+	svc := app.NewDeliveryGroupService(restarted, env.workspaces)
+	rep, err := svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: prepKey,
+	})
+	if err != nil {
+		t.Fatalf("PrepareGroup retry after mid-batch crash must succeed without 409 collision: %v", err)
+	}
+	if len(rep.Units) != 3 || rep.Units[0].Outcome != "conflict" || rep.Units[1].Outcome != "skipped_not_ready" || rep.Units[2].Outcome != "assembled" {
+		t.Fatalf("unexpected resumed outcomes after crash: %+v", rep.Units)
+	}
+	live, err := restarted.DeliveryGroupDetail(t.Context(), group.Group.ID)
+	if err != nil || live.Units[0].Unit.BaseRevision != base0 || live.Units[1].Unit.AssemblyState != domain.DeliveryUnitAssemblyPending {
+		t.Fatalf("resumed PrepareGroup must keep Unit 1 on base0 and leave skipped Unit 2 pending: %+v err=%v", live.Units, err)
+	}
+	// Reusing prepKey for DeliverGroup must still fail 409.
+	_, err = svc.DeliverGroup(t.Context(), app.DeliverDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: prepKey,
+		Action: domain.DeliveryActionCreatePullRequest,
+	})
+	assertDomainErrCode(t, err, "conflict")
+}
+
+func verifyPrepareGroupInProcessFailureRecovery(t *testing.T) {
+	t.Helper()
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{
+		"shared.txt": "base\n",
+	})
+	base0 := env.mainHead()
+	group, pendingC := setupThreeUnitConflictSkipReadyGroup(t, env)
+	prepKey := uuid.NewV4().String()
+
+	svc := app.NewDeliveryGroupService(env.store, env.workspaces)
+	svc.SetPrepareGroupStepHookForTest(func(stepIndex int, _ app.PrepareDeliveryUnitOutcome) error {
+		if stepIndex == 0 {
+			return errors.New("injected transient mid-batch failure")
+		}
+		return nil
+	})
+	if _, err := svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: prepKey,
+	}); err == nil {
+		t.Fatal("expected injected mid-batch error")
+	}
+
+	// Advance main and make previously skipped Unit 2 ready, then clear hook and retry same key.
+	env.commitOnMain("later2.txt", "base1\n", "advance main after failure")
+	env.finishPendingRequest(pendingC, "c2.txt", "C done\n")
+	svc.SetPrepareGroupStepHookForTest(nil)
+
+	rep, err := svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: prepKey,
+	})
+	if err != nil {
+		t.Fatalf("PrepareGroup retry after mid-batch error must resume cleanly: %v", err)
+	}
+	if len(rep.Units) != 3 || rep.Units[0].Outcome != "conflict" || rep.Units[1].Outcome != "skipped_not_ready" || rep.Units[2].Outcome != "assembled" {
+		t.Fatalf("unexpected resumed outcomes after in-process failure: %+v", rep.Units)
+	}
+	live, err := env.store.DeliveryGroupDetail(t.Context(), group.Group.ID)
+	if err != nil || live.Units[0].Unit.BaseRevision != base0 || live.Units[1].Unit.AssemblyState != domain.DeliveryUnitAssemblyPending {
+		t.Fatalf("resumed PrepareGroup must keep Unit 1 on base0 and leave skipped Unit 2 pending: %+v err=%v", live.Units, err)
+	}
+}
+
+func execSQLiteTestStmt(t *testing.T, dbPath, query string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite %s: %v", dbPath, err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(t.Context(), query); err != nil {
+		t.Fatalf("exec sqlite stmt: %v", err)
+	}
+}
+
+func TestDeliveryGroupDeliverReceiptPersistFailurePreservesFence(t *testing.T) {
+	// Observable failure: ignoring CompleteDeliveryGroupOperation errors in
+	// persistDeliverGroupReceipt reported batch receipt success on DB failure,
+	// and releasing the reservation dropped duplicate-dispatch protection on retry.
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, nil)
+	env.enableProjectPRPolicy(true, true)
+	req1 := env.createAndCloseRequest("Deliver Fault 1", "f1.txt", "1\n")
+	pending2 := env.createPendingRequest("Deliver Fault Pending 2")
+	group := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{
+		{RequestID: req1.requestID},
+		{RequestID: pending2},
+	})
+	recipient := newRecordingUnitTestRecipient()
+	svc := app.NewDeliveryGroupService(env.store, env.workspaces, app.WithDeliveryUnitTarget(recipient))
+	mustPrepareGroup(t, svc, group.Group.ID)
+
+	// Inject a trigger that fails ONLY the final DeliverGroup receipt UPDATE
+	// (CompleteDeliveryGroupOperation) right after Unit 1 succeeds.
+	execSQLiteTestStmt(t, env.dbPath, `CREATE TRIGGER fail_deliver_group_receipt_complete
+ BEFORE UPDATE ON mutation_receipts
+ WHEN NEW.method='DELIVERY_GROUP_OP' AND NEW.path LIKE '%/deliver' AND NEW.status=200
+ BEGIN SELECT RAISE(ABORT,'injected deliver receipt persist fault'); END`)
+
+	delKey := uuid.NewV4().String()
+	_, err := svc.DeliverGroup(t.Context(), app.DeliverDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: delKey,
+		Action: domain.DeliveryActionCreatePullRequest,
+	})
+	if err == nil {
+		t.Fatal("DeliverGroup must return error when CompleteDeliveryGroupOperation fails")
+	}
+	if recipient.count() != 1 {
+		t.Fatalf("expected Unit 1 delivered once before receipt persist fault, got calls=%d", recipient.count())
+	}
+
+	// Remove the trigger and make Unit 2 ready. Retrying delKey MUST remain
+	// fenced (409 conflict, 0 extra calls) instead of releasing protection.
+	execSQLiteTestStmt(t, env.dbPath, `DROP TRIGGER fail_deliver_group_receipt_complete`)
+	env.finishPendingRequest(pending2, "f2.txt", "2\n")
+	mustPrepareGroup(t, svc, group.Group.ID)
+
+	_, err = svc.DeliverGroup(t.Context(), app.DeliverDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: delKey,
+		Action: domain.DeliveryActionCreatePullRequest,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	if recipient.count() != 1 {
+		t.Fatalf("retrying fenced delKey must make 0 extra calls, got %d", recipient.count())
+	}
+
+	// After restart + RecoverACP, delKey stays permanently fenced as 409 (0 calls),
+	// while a conscious new key skips Unit 1 (already_succeeded) and delivers Unit 2 once.
+	if err := env.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := store.Open(t.Context(), env.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	if err := restarted.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restartedSvc := app.NewDeliveryGroupService(restarted, app.NewRequestWorkspaces(restarted, env.dataDir), app.WithDeliveryUnitTarget(recipient))
+	_, err = restartedSvc.DeliverGroup(t.Context(), app.DeliverDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: delKey,
+		Action: domain.DeliveryActionCreatePullRequest,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	if recipient.count() != 1 {
+		t.Fatalf("post-restart retry of interrupted delKey must make 0 extra calls, got %d", recipient.count())
+	}
+
+	repNext, err := restartedSvc.DeliverGroup(t.Context(), app.DeliverDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest,
+	})
+	if err != nil || repNext.Units[0].Outcome != "already_succeeded" || repNext.Units[1].Outcome != "succeeded" || recipient.count() != 2 {
+		t.Fatalf("conscious new key should skip Unit 1 and deliver Unit 2 once, got %+v calls=%d err=%v", repNext.Units, recipient.count(), err)
+	}
 }

@@ -251,6 +251,35 @@ func (w *RequestWorkspaces) InspectDeliveryUnitGit(
 	return status, MapWorkspaceAPIError(err)
 }
 
+// WithProjectLock serializes a multi-step local Git + SQLite preparation
+// sequence (such as re-reading/reconciling crash-recovery ref intents and
+// assembling a delivery unit) under one continuous per-project workspace lock.
+func (w *RequestWorkspaces) WithProjectLock(ctx context.Context, projectRoot string, fn func() error) error {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	return fn()
+}
+
+// AssembleDeliveryUnitLocked runs worktree.Manager.AssembleDeliveryUnit while
+// the caller already holds the project workspace lock via WithProjectLock.
+func (w *RequestWorkspaces) AssembleDeliveryUnitLocked(
+	ctx context.Context,
+	in worktree.AssembleDeliveryUnitInput,
+	commit func(worktree.AssembleDeliveryUnitResult) error,
+) (worktree.AssembleDeliveryUnitResult, error) {
+	res, err := w.manager.AssembleDeliveryUnit(ctx, in, commit)
+	return res, MapWorkspaceAPIError(err)
+}
+
+// ReconcileDeliveryUnitRefIntentLocked reconciles a persisted crash-recovery
+// ref transition intent while the caller already holds WithProjectLock.
+func (w *RequestWorkspaces) ReconcileDeliveryUnitRefIntentLocked(ctx context.Context, projectRoot string, intent store.DeliveryUnitRefIntent) error {
+	return MapWorkspaceAPIError(w.manager.ReconcileDeliveryUnitRefIntent(ctx, projectRoot, intent))
+}
+
 // AssembleDeliveryUnit serializes isolated local Git preparation for one
 // delivery unit under the project lock and commits SQLite state under Git
 // verify-only ref locks.
@@ -259,13 +288,13 @@ func (w *RequestWorkspaces) AssembleDeliveryUnit(
 	in worktree.AssembleDeliveryUnitInput,
 	commit func(worktree.AssembleDeliveryUnitResult) error,
 ) (worktree.AssembleDeliveryUnitResult, error) {
-	unlock, err := w.lockPath(ctx, in.ProjectRoot)
-	if err != nil {
-		return worktree.AssembleDeliveryUnitResult{}, MapWorkspaceAPIError(err)
-	}
-	defer unlock()
-	res, err := w.manager.AssembleDeliveryUnit(ctx, in, commit)
-	return res, MapWorkspaceAPIError(err)
+	var res worktree.AssembleDeliveryUnitResult
+	err := w.WithProjectLock(ctx, in.ProjectRoot, func() error {
+		var asmErr error
+		res, asmErr = w.AssembleDeliveryUnitLocked(ctx, in, commit)
+		return asmErr
+	})
+	return res, err
 }
 
 // VerifyDeliveryUnit serializes live Git validation of target branch base,
@@ -289,12 +318,9 @@ func (w *RequestWorkspaces) VerifyDeliveryUnit(
 // transition intent under the project workspace lock without touching foreign
 // branch tips or symbolic refs.
 func (w *RequestWorkspaces) ReconcileDeliveryUnitRefIntent(ctx context.Context, projectRoot string, intent store.DeliveryUnitRefIntent) error {
-	unlock, err := w.lockPath(ctx, projectRoot)
-	if err != nil {
-		return MapWorkspaceAPIError(err)
-	}
-	defer unlock()
-	return MapWorkspaceAPIError(w.manager.ReconcileDeliveryUnitRefIntent(ctx, projectRoot, intent))
+	return w.WithProjectLock(ctx, projectRoot, func() error {
+		return w.ReconcileDeliveryUnitRefIntentLocked(ctx, projectRoot, intent)
+	})
 }
 
 // WithVerifiedDeliveryUnit serializes live delivery unit Git verification under

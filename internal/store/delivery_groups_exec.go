@@ -22,9 +22,10 @@ type DeliveryGroupOperationReceipt struct {
 }
 
 const (
-	deliveryGroupOpMethod        = "DELIVERY_GROUP_OP"
-	DeliveryUnitRefIntentPublish = "publish"
-	DeliveryUnitRefIntentDelete  = "delete"
+	deliveryGroupOpMethod          = "DELIVERY_GROUP_OP"
+	deliveryReceiptResumableStatus = -1
+	DeliveryUnitRefIntentPublish   = "publish"
+	DeliveryUnitRefIntentDelete    = "delete"
 )
 
 // DeliveryUnitRefIntent records a crash-recoverable Git ref transition intent
@@ -843,8 +844,18 @@ func recoverDeliveryGroupOpReceiptsTx(ctx context.Context, tx *sql.Tx) error {
 		interruptedBody, deliveryGroupOpMethod, deliveryReceiptPendingStatus); err != nil {
 		return err
 	}
-	// Release interrupted local-only prepare/verify reservations so retries can
-	// run after delivery_unit_ref_intents reconciliation.
+	// Preserve interrupted PrepareGroup checkpoints as resumable (-1) so retrying
+	// with the same idempotency key replays already-committed units with their
+	// original expected versions and never touches previously skipped units.
+	if _, err := tx.ExecContext(ctx, `UPDATE mutation_receipts
+ SET status=?
+ WHERE method=? AND status=? AND path LIKE '/acp/v1/delivery-groups/%/prepare' AND path NOT LIKE '%/units/%'
+   AND json_extract(body,'$.checkpoint') IS NOT NULL`,
+		deliveryReceiptResumableStatus, deliveryGroupOpMethod, deliveryReceiptPendingStatus); err != nil {
+		return err
+	}
+	// Release interrupted local-only reservations without checkpoints so retries
+	// can run cleanly after delivery_unit_ref_intents reconciliation.
 	_, err = tx.ExecContext(ctx, `DELETE FROM mutation_receipts
  WHERE method=? AND status=? AND path NOT LIKE '%/deliver'`,
 		deliveryGroupOpMethod, deliveryReceiptPendingStatus)
@@ -1537,6 +1548,148 @@ func (s *Store) ReserveDeliveryGroupOperation(ctx context.Context, key, path, ha
 	return nil, token, tx.Commit()
 }
 
+type deliveryGroupOpPendingEnvelope struct {
+	OpToken    string          `json:"op_token"`
+	Checkpoint json.RawMessage `json:"checkpoint,omitempty"`
+}
+
+func marshalDeliveryGroupOpEnvelope(token string, checkpoint []byte) ([]byte, error) {
+	env := deliveryGroupOpPendingEnvelope{OpToken: token}
+	if len(checkpoint) > 0 {
+		env.Checkpoint = json.RawMessage(checkpoint)
+	}
+	return json.Marshal(env)
+}
+
+// ReserveOrResumeDeliveryGroupOperation atomically checks for an existing
+// completed receipt, resumes a suspended/interrupted checkpoint (status=-1)
+// under a fresh owner token, or inserts a new status=0 reservation.
+func (s *Store) ReserveOrResumeDeliveryGroupOperation(ctx context.Context, key, path, hash string) (*Result, string, []byte, error) {
+	if !observerUUID(key) {
+		return nil, "", nil, domain.Invalid("canonical idempotency UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var method, recPath, recHash string
+	var status int
+	var body []byte
+	err = tx.QueryRowContext(ctx,
+		"SELECT method,path,payload_hash,status,body FROM mutation_receipts WHERE key=?",
+		key,
+	).Scan(&method, &recPath, &recHash, &status, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		token, insertErr := insertFreshDeliveryGroupOpTx(ctx, tx, key, path, hash)
+		if insertErr != nil {
+			return nil, "", nil, insertErr
+		}
+		return nil, token, nil, tx.Commit()
+	}
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if method != deliveryGroupOpMethod || recPath != path || recHash != hash {
+		return nil, "", nil, domain.Conflict("idempotency key reused for a different request")
+	}
+	if status == deliveryReceiptPendingStatus {
+		return nil, "", nil, domain.Conflict("delivery group operation is already in progress")
+	}
+	if status == deliveryReceiptResumableStatus {
+		token, cp, resumeErr := resumeDeliveryGroupOpTx(ctx, tx, key, path, hash, body)
+		if resumeErr != nil {
+			return nil, "", nil, resumeErr
+		}
+		return nil, token, cp, tx.Commit()
+	}
+	res := Result{Status: status, Body: body}
+	return &res, "", nil, tx.Commit()
+}
+
+func insertFreshDeliveryGroupOpTx(ctx context.Context, tx *sql.Tx, key, path, hash string) (string, error) {
+	token := uuid.NewV4().String()
+	pendingBody, err := marshalDeliveryGroupOpEnvelope(token, nil)
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,?,?,?,?,?)",
+		key, deliveryGroupOpMethod, path, hash, deliveryReceiptPendingStatus, pendingBody,
+	); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return "", domain.Conflict("idempotency key reused for a different request")
+		}
+		return "", err
+	}
+	return token, nil
+}
+
+func resumeDeliveryGroupOpTx(ctx context.Context, tx *sql.Tx, key, path, hash string, prevBody []byte) (string, []byte, error) {
+	var env deliveryGroupOpPendingEnvelope
+	if err := json.Unmarshal(prevBody, &env); err != nil {
+		return "", nil, err
+	}
+	token := uuid.NewV4().String()
+	nextBody, err := marshalDeliveryGroupOpEnvelope(token, env.Checkpoint)
+	if err != nil {
+		return "", nil, err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE mutation_receipts
+ SET status=?, body=?
+ WHERE key=? AND method=? AND path=? AND payload_hash=? AND status=?`,
+		deliveryReceiptPendingStatus, nextBody, key, deliveryGroupOpMethod, path, hash, deliveryReceiptResumableStatus)
+	if err != nil {
+		return "", nil, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return "", nil, err
+	}
+	if affected != 1 {
+		return "", nil, domain.Conflict("delivery group operation reservation already claimed")
+	}
+	return token, append([]byte(nil), env.Checkpoint...), nil
+}
+
+// SaveDeliveryGroupOperationCheckpoint durably updates the progress checkpoint
+// stored on an active status=0 DELIVERY_GROUP_OP reservation owned by rec.
+func (s *Store) SaveDeliveryGroupOperationCheckpoint(ctx context.Context, rec DeliveryGroupOperationReceipt, checkpoint []byte) error {
+	body, err := marshalDeliveryGroupOpEnvelope(rec.Token, checkpoint)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := finalizeDeliveryGroupOpReceiptTx(ctx, tx, rec, deliveryReceiptPendingStatus, body); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SuspendDeliveryGroupOperation transitions an active status=0 checkpointed
+// reservation owned by rec to resumable status=-1 so retries with the same key
+// resume from the exact persisted step plan and outcomes instead of colliding.
+func (s *Store) SuspendDeliveryGroupOperation(ctx context.Context, rec DeliveryGroupOperationReceipt, checkpoint []byte) error {
+	body, err := marshalDeliveryGroupOpEnvelope(rec.Token, checkpoint)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := finalizeDeliveryGroupOpReceiptTx(ctx, tx, rec, deliveryReceiptResumableStatus, body); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // CompleteDeliveryGroupOperation finalizes a pre-reserved DELIVERY_GROUP_OP
 // receipt with its durable status and JSON body.
 func (s *Store) CompleteDeliveryGroupOperation(ctx context.Context, rec DeliveryGroupOperationReceipt, status int, body []byte) error {
@@ -1587,6 +1740,9 @@ func lookupDeliveryGroupOpReceiptTx(ctx context.Context, tx *sql.Tx, key, path, 
 	}
 	if status == deliveryReceiptPendingStatus {
 		return Result{}, false, domain.Conflict("delivery group operation is already in progress")
+	}
+	if status == deliveryReceiptResumableStatus {
+		return Result{}, false, nil
 	}
 	return Result{Status: status, Body: body}, true, nil
 }

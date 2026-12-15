@@ -20,6 +20,19 @@ func (w *RequestWorkspaces) LockProjectRootForTest(ctx context.Context, projectR
 	return w.lockPath(ctx, projectRoot)
 }
 
+// SetPrepareHooksForTest installs deterministic synchronization/crash hooks
+// around PrepareUnit's project-lock entry and post-update-ref commit boundary.
+func (s *DeliveryGroupService) SetPrepareHooksForTest(beforeLock, afterRefPublish func(unitID string)) {
+	s.beforePrepareLockHook = beforeLock
+	s.afterPrepareRefPublishHook = afterRefPublish
+}
+
+// SetPrepareGroupStepHookForTest installs a deterministic test hook invoked
+// right after each PrepareGroup unit step is checkpointed.
+func (s *DeliveryGroupService) SetPrepareGroupStepHookForTest(fn func(stepIndex int, outcome PrepareDeliveryUnitOutcome) error) {
+	s.afterPrepareGroupStepHook = fn
+}
+
 // SetRunRevmuxForTest replaces the revmux runner hook used by ACPWorkers for the
 // duration of a test and returns a restore function.
 func SetRunRevmuxForTest(fn func(context.Context, revmuxrun.Config, revmuxrun.RunInput) revmuxrun.RunResult) func() {

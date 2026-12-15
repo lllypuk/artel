@@ -192,12 +192,15 @@ func WithDeliveryUnitReviewRunner(runner DeliveryUnitReviewRunner) DeliveryGroup
 // fenced delivery dispatch, and post-failure reconciliation for Epic 8a
 // delivery groups.
 type DeliveryGroupService struct {
-	store        *store.Store
-	workspaces   *RequestWorkspaces
-	target       DeliveryUnitTarget
-	inspector    DeliveryUnitTargetInspector
-	checkRunner  DeliveryUnitCheckRunner
-	reviewRunner DeliveryUnitReviewRunner
+	store                      *store.Store
+	workspaces                 *RequestWorkspaces
+	target                     DeliveryUnitTarget
+	inspector                  DeliveryUnitTargetInspector
+	checkRunner                DeliveryUnitCheckRunner
+	reviewRunner               DeliveryUnitReviewRunner
+	beforePrepareLockHook      func(unitID string)
+	afterPrepareRefPublishHook func(unitID string)
+	afterPrepareGroupStepHook  func(stepIndex int, outcome PrepareDeliveryUnitOutcome) error
 }
 
 // NewDeliveryGroupService constructs a DeliveryGroupService. With no target
@@ -833,7 +836,10 @@ func (s *DeliveryGroupService) InspectGroupGit(ctx context.Context, actor, group
 // current target branch tip without modifying the target branch, and persists
 // the resulting assembly state (assembled or conflict) via
 // Store.RecordDeliveryUnitAssembly. Idempotency receipts are keyed strictly by
-// caller inputs (group, unit, expected_version, resolved_revision).
+// caller inputs (group, unit, expected_version, resolved_revision). Re-reading
+// and reconciling any crash-recovery ref intent, version checking, Git assembly,
+// and SQLite commit all execute under one continuous per-project lock so a
+// concurrent competitor can never roll back a freshly committed branch tip.
 func (s *DeliveryGroupService) PrepareUnit(ctx context.Context, in PrepareDeliveryUnitInput) (domain.DeliveryUnitDetail, error) {
 	if err := validatePrepareUnitInput(in); err != nil {
 		return domain.DeliveryUnitDetail{}, err
@@ -842,29 +848,31 @@ func (s *DeliveryGroupService) PrepareUnit(ctx context.Context, in PrepareDelive
 	if replayed, found, err := s.lookupUnitDetailReceipt(ctx, in.IdempotencyKey, opPath, opHash); err != nil || found {
 		return replayed, err
 	}
-	sources, err := s.loadAndReconcileUnitSources(ctx, in.GroupID, in.UnitID)
+	initialSources, err := s.store.DeliveryUnitSources(ctx, in.GroupID, in.UnitID)
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
-	if err := domain.CheckVersion(in.ExpectedVersion, sources.UnitDetail.Unit.Version); err != nil {
-		return domain.DeliveryUnitDetail{}, err
+	if s.beforePrepareLockHook != nil {
+		s.beforePrepareLockHook(in.UnitID)
 	}
-	if err := validateUnitReadyForPreparation(sources); err != nil {
-		return domain.DeliveryUnitDetail{}, err
+	var result domain.DeliveryUnitDetail
+	err = s.workspaces.WithProjectLock(ctx, initialSources.ProjectRoot, func() error {
+		var prepErr error
+		result, prepErr = s.prepareUnitLocked(ctx, in, opPath, opHash)
+		return prepErr
+	})
+	return result, err
+}
+
+func (s *DeliveryGroupService) prepareUnitLocked(ctx context.Context, in PrepareDeliveryUnitInput, opPath, opHash string) (domain.DeliveryUnitDetail, error) {
+	if replayed, found, err := s.lookupUnitDetailReceipt(ctx, in.IdempotencyKey, opPath, opHash); err != nil || found {
+		return replayed, err
 	}
-	expectedConflictBase, err := validateConflictResolutionPreconditions(sources, in.ResolvedRevision)
+	sources, err := s.loadAndReconcileUnitSourcesLocked(ctx, in.GroupID, in.UnitID)
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
-	wtMembers, err := toWorktreeDeliveryMembers(sources.Members)
-	if err != nil {
-		return domain.DeliveryUnitDetail{}, err
-	}
-	deliveryBranch, err := worktree.DeliveryUnitBranchName(in.GroupID, sources.UnitDetail.Unit.UnitKey)
-	if err != nil {
-		return domain.DeliveryUnitDetail{}, MapWorkspaceAPIError(err)
-	}
-	expectedPrevRev, err := expectedPreviousUnitRevision(sources.UnitDetail.Unit, deliveryBranch)
+	prep, err := buildUnitAssemblyPlan(in, sources)
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
@@ -884,7 +892,7 @@ func (s *DeliveryGroupService) PrepareUnit(ctx context.Context, in PrepareDelive
 		}
 	}()
 
-	updated, deferredOpCommit, err := s.executeUnitAssembly(ctx, in, sources, wtMembers, deliveryBranch, expectedPrevRev, expectedConflictBase, opRec)
+	updated, deferredOpCommit, err := s.executeUnitAssemblyLocked(ctx, in, sources, prep, opRec)
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
@@ -903,12 +911,49 @@ func (s *DeliveryGroupService) PrepareUnit(ctx context.Context, in PrepareDelive
 	return updated, nil
 }
 
-func (s *DeliveryGroupService) executeUnitAssembly(
+type unitAssemblyPlan struct {
+	wtMembers            []worktree.DeliverySourceMember
+	deliveryBranch       string
+	expectedPrevRev      string
+	expectedConflictBase string
+}
+
+func buildUnitAssemblyPlan(in PrepareDeliveryUnitInput, sources store.DeliveryUnitSources) (unitAssemblyPlan, error) {
+	if err := domain.CheckVersion(in.ExpectedVersion, sources.UnitDetail.Unit.Version); err != nil {
+		return unitAssemblyPlan{}, err
+	}
+	if err := validateUnitReadyForPreparation(sources); err != nil {
+		return unitAssemblyPlan{}, err
+	}
+	expectedConflictBase, err := validateConflictResolutionPreconditions(sources, in.ResolvedRevision)
+	if err != nil {
+		return unitAssemblyPlan{}, err
+	}
+	wtMembers, err := toWorktreeDeliveryMembers(sources.Members)
+	if err != nil {
+		return unitAssemblyPlan{}, err
+	}
+	deliveryBranch, err := worktree.DeliveryUnitBranchName(in.GroupID, sources.UnitDetail.Unit.UnitKey)
+	if err != nil {
+		return unitAssemblyPlan{}, MapWorkspaceAPIError(err)
+	}
+	expectedPrevRev, err := expectedPreviousUnitRevision(sources.UnitDetail.Unit, deliveryBranch)
+	if err != nil {
+		return unitAssemblyPlan{}, err
+	}
+	return unitAssemblyPlan{
+		wtMembers:            wtMembers,
+		deliveryBranch:       deliveryBranch,
+		expectedPrevRev:      expectedPrevRev,
+		expectedConflictBase: expectedConflictBase,
+	}, nil
+}
+
+func (s *DeliveryGroupService) executeUnitAssemblyLocked(
 	ctx context.Context,
 	in PrepareDeliveryUnitInput,
 	sources store.DeliveryUnitSources,
-	wtMembers []worktree.DeliverySourceMember,
-	deliveryBranch, expectedPrevRev, expectedConflictBase string,
+	plan unitAssemblyPlan,
 	opRec store.DeliveryGroupOperationReceipt,
 ) (domain.DeliveryUnitDetail, bool, error) {
 	var (
@@ -916,19 +961,19 @@ func (s *DeliveryGroupService) executeUnitAssembly(
 		deferredOpCommit bool
 	)
 	storeKey := deriveUnitIdempotencyKey(in.IdempotencyKey, "record-assembly", in.UnitID)
-	_, err := s.workspaces.AssembleDeliveryUnit(ctx, worktree.AssembleDeliveryUnitInput{
+	_, err := s.workspaces.AssembleDeliveryUnitLocked(ctx, worktree.AssembleDeliveryUnitInput{
 		ProjectRoot:              sources.ProjectRoot,
 		TargetBranch:             sources.UnitDetail.Unit.TargetBranch,
-		DeliveryBranch:           deliveryBranch,
-		ExpectedPreviousRevision: expectedPrevRev,
-		ExpectedConflictBase:     expectedConflictBase,
-		Members:                  wtMembers,
+		DeliveryBranch:           plan.deliveryBranch,
+		ExpectedPreviousRevision: plan.expectedPrevRev,
+		ExpectedConflictBase:     plan.expectedConflictBase,
+		Members:                  plan.wtMembers,
 		ResolvedRevision:         in.ResolvedRevision,
 		SavePublishIntent: func(prevRev, targetRev string) error {
 			return s.store.SaveDeliveryUnitRefIntent(ctx, store.DeliveryUnitRefIntent{
 				UnitID:           in.UnitID,
 				GroupID:          in.GroupID,
-				DeliveryBranch:   deliveryBranch,
+				DeliveryBranch:   plan.deliveryBranch,
 				Operation:        store.DeliveryUnitRefIntentPublish,
 				PreviousRevision: prevRev,
 				TargetRevision:   targetRev,
@@ -945,6 +990,9 @@ func (s *DeliveryGroupService) executeUnitAssembly(
 			return s.store.ClearDeliveryUnitRefIntent(cleanCtx, in.UnitID, store.DeliveryUnitRefIntentDelete, prevRev, "")
 		},
 	}, func(asmRes worktree.AssembleDeliveryUnitResult) error {
+		if s.afterPrepareRefPublishHook != nil {
+			s.afterPrepareRefPublishHook(in.UnitID)
+		}
 		storeIn := store.RecordDeliveryUnitAssemblyInput{
 			Actor:             in.Actor,
 			ExpectedVersion:   in.ExpectedVersion,
@@ -958,7 +1006,7 @@ func (s *DeliveryGroupService) executeUnitAssembly(
 		// When conflict requires deleting an existing delivery branch after SQLite
 		// commits, defer finalizing opRec until deleteBranchRefIfMatch succeeds so
 		// a locked-ref failure cannot bypass delete-intent recovery on retry.
-		if asmRes.Outcome == domain.DeliveryUnitAssemblyOutcomeConflict && expectedPrevRev != "" {
+		if asmRes.Outcome == domain.DeliveryUnitAssemblyOutcomeConflict && plan.expectedPrevRev != "" {
 			deferredOpCommit = true
 		} else {
 			storeIn.ReceiptOverride = &opRec
@@ -972,7 +1020,7 @@ func (s *DeliveryGroupService) executeUnitAssembly(
 	return updated, deferredOpCommit, err
 }
 
-func (s *DeliveryGroupService) loadAndReconcileUnitSources(ctx context.Context, groupID, unitID string) (store.DeliveryUnitSources, error) {
+func (s *DeliveryGroupService) loadAndReconcileUnitSourcesLocked(ctx context.Context, groupID, unitID string) (store.DeliveryUnitSources, error) {
 	sources, err := s.store.DeliveryUnitSources(ctx, groupID, unitID)
 	if err != nil {
 		return store.DeliveryUnitSources{}, err
@@ -980,22 +1028,48 @@ func (s *DeliveryGroupService) loadAndReconcileUnitSources(ctx context.Context, 
 	if sources.RefIntent == nil {
 		return sources, nil
 	}
-	if err := s.workspaces.ReconcileDeliveryUnitRefIntent(ctx, sources.ProjectRoot, *sources.RefIntent); err != nil {
-		return store.DeliveryUnitSources{}, err
+	intent := *sources.RefIntent
+	u := sources.UnitDetail.Unit
+	// Never roll back a publish intent whose target revision is already durably
+	// committed as the live assembled revision for this unit.
+	alreadyCommitted := intent.Operation == store.DeliveryUnitRefIntentPublish &&
+		u.AssemblyState == domain.DeliveryUnitAssemblyAssembled &&
+		u.DeliveryBranch == intent.DeliveryBranch &&
+		u.AssembledRevision == intent.TargetRevision
+	if !alreadyCommitted {
+		if err := s.workspaces.ReconcileDeliveryUnitRefIntentLocked(ctx, sources.ProjectRoot, intent); err != nil {
+			return store.DeliveryUnitSources{}, err
+		}
 	}
 	if err := s.store.ClearDeliveryUnitRefIntent(
-		ctx, sources.RefIntent.UnitID, sources.RefIntent.Operation,
-		sources.RefIntent.PreviousRevision, sources.RefIntent.TargetRevision,
+		ctx, intent.UnitID, intent.Operation, intent.PreviousRevision, intent.TargetRevision,
 	); err != nil {
 		return store.DeliveryUnitSources{}, err
 	}
 	return s.store.DeliveryUnitSources(ctx, groupID, unitID)
 }
 
+type prepareGroupCheckpoint struct {
+	TargetHead string                 `json:"target_head"`
+	Steps      []prepareGroupStepPlan `json:"steps"`
+}
+
+type prepareGroupStepPlan struct {
+	UnitID         string                      `json:"unit_id"`
+	UnitKey        string                      `json:"unit_key"`
+	InitialVersion int64                       `json:"initial_version"`
+	Planned        bool                        `json:"planned"`
+	Done           bool                        `json:"done"`
+	Outcome        *PrepareDeliveryUnitOutcome `json:"outcome,omitempty"`
+}
+
 // PrepareGroup prepares all eligible pending, conflicted, or base-drifted units
 // of a delivery group in topological merge order while cleanly skipping units
 // blocked on unfinished/blocked members, dependencies, or existing deliveries.
-// Caller idempotency keys are reserved and finalized with the exact step report.
+// Caller idempotency keys are reserved with a durable step checkpoint before
+// mutating any unit so mid-batch failures or restarts resume with the original
+// unit versions and skipped outcomes instead of colliding or touching skipped
+// units.
 func (s *DeliveryGroupService) PrepareGroup(ctx context.Context, in PrepareDeliveryGroupInput) (PrepareDeliveryGroupReport, error) {
 	if err := domain.AuthorizeDeliveryGroupActor(in.Actor); err != nil {
 		return PrepareDeliveryGroupReport{}, err
@@ -1011,15 +1085,8 @@ func (s *DeliveryGroupService) PrepareGroup(ctx context.Context, in PrepareDeliv
 	if err != nil {
 		return PrepareDeliveryGroupReport{}, err
 	}
-	if err := validateGroupOperable(initial); err != nil {
-		return PrepareDeliveryGroupReport{}, err
-	}
-	targetHead, err := s.workspaces.LookupTargetBranchHead(ctx, projectRoot, initial.Group.TargetBranch)
-	if err != nil {
-		return PrepareDeliveryGroupReport{}, err
-	}
 
-	replay, token, err := s.store.ReserveDeliveryGroupOperation(ctx, in.IdempotencyKey, opPath, opHash)
+	replay, token, savedCP, err := s.store.ReserveOrResumeDeliveryGroupOperation(ctx, in.IdempotencyKey, opPath, opHash)
 	if err != nil {
 		return PrepareDeliveryGroupReport{}, err
 	}
@@ -1027,20 +1094,253 @@ func (s *DeliveryGroupService) PrepareGroup(ctx context.Context, in PrepareDeliv
 		return decodePrepareGroupResult(*replay)
 	}
 	opRec := store.DeliveryGroupOperationReceipt{Key: in.IdempotencyKey, Path: opPath, Hash: opHash, Token: token}
-	committedOp := false
+	return s.runCheckpointedPrepareGroup(ctx, in, initial, projectRoot, opRec, savedCP)
+}
+
+func (s *DeliveryGroupService) runCheckpointedPrepareGroup(
+	ctx context.Context,
+	in PrepareDeliveryGroupInput,
+	initial domain.DeliveryGroupDetail,
+	projectRoot string,
+	opRec store.DeliveryGroupOperationReceipt,
+	savedCP []byte,
+) (PrepareDeliveryGroupReport, error) {
+	var (
+		cp            prepareGroupCheckpoint
+		latestCPBytes []byte
+		hasCheckpoint bool
+		committedOp   bool
+	)
 	defer func() {
-		if !committedOp {
-			s.releaseOpReceipt(opRec)
+		if committedOp {
+			return
 		}
+		if hasCheckpoint {
+			s.suspendOpReceipt(opRec, latestCPBytes)
+			return
+		}
+		s.releaseOpReceipt(opRec)
 	}()
 
-	outcomes := make([]PrepareDeliveryUnitOutcome, 0, len(initial.Units))
-	for _, initUnit := range initial.Units {
-		outcome, err := s.prepareGroupUnit(ctx, in, projectRoot, targetHead, initUnit.Unit.ID)
+	if len(savedCP) > 0 {
+		if err := json.Unmarshal(savedCP, &cp); err != nil {
+			return PrepareDeliveryGroupReport{}, err
+		}
+		latestCPBytes = savedCP
+		hasCheckpoint = true
+	} else {
+		var err error
+		cp, latestCPBytes, err = s.initPrepareGroupCheckpoint(ctx, in.GroupID, initial, projectRoot, opRec)
 		if err != nil {
 			return PrepareDeliveryGroupReport{}, err
 		}
-		outcomes = append(outcomes, outcome)
+		hasCheckpoint = true
+	}
+
+	for i := range cp.Steps {
+		if cp.Steps[i].Done && cp.Steps[i].Outcome != nil {
+			continue
+		}
+		var err error
+		latestCPBytes, err = s.advancePrepareGroupStep(ctx, in, projectRoot, opRec, &cp, i, latestCPBytes)
+		if err != nil {
+			return PrepareDeliveryGroupReport{}, err
+		}
+	}
+
+	return s.finalizePrepareGroupReport(ctx, in, opRec, cp, &committedOp)
+}
+
+func (s *DeliveryGroupService) advancePrepareGroupStep(
+	ctx context.Context,
+	in PrepareDeliveryGroupInput,
+	projectRoot string,
+	opRec store.DeliveryGroupOperationReceipt,
+	cp *prepareGroupCheckpoint,
+	idx int,
+	latestCPBytes []byte,
+) ([]byte, error) {
+	if !cp.Steps[idx].Planned {
+		planned, err := s.planPrepareGroupUnit(ctx, in.GroupID, projectRoot, cp.TargetHead, cp.Steps[idx].UnitID, false)
+		if err != nil {
+			return latestCPBytes, err
+		}
+		cp.Steps[idx] = planned
+		nextBytes, err := s.savePrepareGroupCheckpoint(opRec, *cp)
+		if err != nil {
+			return latestCPBytes, err
+		}
+		latestCPBytes = nextBytes
+		if cp.Steps[idx].Done && cp.Steps[idx].Outcome != nil {
+			if s.afterPrepareGroupStepHook != nil {
+				if hookErr := s.afterPrepareGroupStepHook(idx, *cp.Steps[idx].Outcome); hookErr != nil {
+					return latestCPBytes, hookErr
+				}
+			}
+			return latestCPBytes, nil
+		}
+	}
+	outcome, err := s.executePlannedPrepareStep(ctx, in, cp.Steps[idx])
+	if err != nil {
+		return latestCPBytes, err
+	}
+	cp.Steps[idx].Done = true
+	cp.Steps[idx].Outcome = &outcome
+	nextBytes, err := s.savePrepareGroupCheckpoint(opRec, *cp)
+	if err != nil {
+		return latestCPBytes, err
+	}
+	latestCPBytes = nextBytes
+	if s.afterPrepareGroupStepHook != nil {
+		if hookErr := s.afterPrepareGroupStepHook(idx, outcome); hookErr != nil {
+			return latestCPBytes, hookErr
+		}
+	}
+	return latestCPBytes, nil
+}
+
+func (s *DeliveryGroupService) initPrepareGroupCheckpoint(
+	ctx context.Context,
+	groupID string,
+	initial domain.DeliveryGroupDetail,
+	projectRoot string,
+	opRec store.DeliveryGroupOperationReceipt,
+) (prepareGroupCheckpoint, []byte, error) {
+	if err := validateGroupOperable(initial); err != nil {
+		return prepareGroupCheckpoint{}, nil, err
+	}
+	targetHead, err := s.workspaces.LookupTargetBranchHead(ctx, projectRoot, initial.Group.TargetBranch)
+	if err != nil {
+		return prepareGroupCheckpoint{}, nil, err
+	}
+	cp := prepareGroupCheckpoint{
+		TargetHead: targetHead,
+		Steps:      make([]prepareGroupStepPlan, 0, len(initial.Units)),
+	}
+	for _, initUnit := range initial.Units {
+		step, err := s.planPrepareGroupUnit(ctx, groupID, projectRoot, targetHead, initUnit.Unit.ID, true)
+		if err != nil {
+			return prepareGroupCheckpoint{}, nil, err
+		}
+		cp.Steps = append(cp.Steps, step)
+	}
+	cpBytes, err := s.savePrepareGroupCheckpoint(opRec, cp)
+	if err != nil {
+		return prepareGroupCheckpoint{}, nil, err
+	}
+	return cp, cpBytes, nil
+}
+
+func (s *DeliveryGroupService) planPrepareGroupUnit(
+	ctx context.Context,
+	groupID, projectRoot, targetHead, unitID string,
+	deferWaitingDependency bool,
+) (prepareGroupStepPlan, error) {
+	sources, err := s.store.DeliveryUnitSources(ctx, groupID, unitID)
+	if err != nil {
+		return prepareGroupStepPlan{}, err
+	}
+	u := sources.UnitDetail
+	base := prepareGroupStepPlan{
+		UnitID:         u.Unit.ID,
+		UnitKey:        u.Unit.UnitKey,
+		InitialVersion: u.Unit.Version,
+		Planned:        true,
+	}
+	if state := activeOrFinalDeliveryState(u.Deliveries); state != "" {
+		base.Done = true
+		base.Outcome = &PrepareDeliveryUnitOutcome{
+			UnitID: u.Unit.ID, UnitKey: u.Unit.UnitKey, Outcome: "skipped_delivered", ReadinessState: u.ReadinessState,
+		}
+		return base, nil
+	}
+	if deferWaitingDependency && u.ReadinessState == domain.DeliveryUnitReadinessWaitingDependency {
+		// Prerequisite units earlier in merge order may be assembled during this
+		// same PrepareGroup call; defer final classification until their turn.
+		base.Planned = false
+		return base, nil
+	}
+	if isUnreadyForAssembly(u.ReadinessState) {
+		base.Done = true
+		base.Outcome = &PrepareDeliveryUnitOutcome{
+			UnitID: u.Unit.ID, UnitKey: u.Unit.UnitKey, Outcome: "skipped_not_ready",
+			ReadinessState: u.ReadinessState, BlockingReasons: append([]string{}, u.BlockingReasons...),
+		}
+		return base, nil
+	}
+	if sources.RefIntent == nil && u.Unit.AssemblyState == domain.DeliveryUnitAssemblyAssembled && u.Unit.BaseRevision == targetHead {
+		gitStatus, err := s.workspaces.InspectDeliveryUnitGit(
+			ctx, projectRoot, u.Unit.TargetBranch, u.Unit.DeliveryBranch, u.Unit.BaseRevision, u.Unit.AssembledRevision,
+		)
+		if err != nil {
+			return prepareGroupStepPlan{}, err
+		}
+		if !gitStatus.BaseDrifted && gitStatus.DeliveryBranchMatches {
+			base.Done = true
+			base.Outcome = &PrepareDeliveryUnitOutcome{
+				UnitID: u.Unit.ID, UnitKey: u.Unit.UnitKey, Outcome: "up_to_date", ReadinessState: u.ReadinessState,
+			}
+			return base, nil
+		}
+	}
+	return base, nil
+}
+
+func (s *DeliveryGroupService) executePlannedPrepareStep(
+	ctx context.Context,
+	in PrepareDeliveryGroupInput,
+	step prepareGroupStepPlan,
+) (PrepareDeliveryUnitOutcome, error) {
+	unitKey := deriveUnitIdempotencyKey(in.IdempotencyKey, "prepare", step.UnitID)
+	updated, err := s.PrepareUnit(ctx, PrepareDeliveryUnitInput{
+		Actor:           in.Actor,
+		GroupID:         in.GroupID,
+		UnitID:          step.UnitID,
+		IdempotencyKey:  unitKey,
+		ExpectedVersion: step.InitialVersion,
+	})
+	if err != nil {
+		return PrepareDeliveryUnitOutcome{}, err
+	}
+	outcome := "assembled"
+	if updated.Unit.AssemblyState == domain.DeliveryUnitAssemblyConflict {
+		outcome = "conflict"
+	}
+	return PrepareDeliveryUnitOutcome{
+		UnitID:          updated.Unit.ID,
+		UnitKey:         updated.Unit.UnitKey,
+		Outcome:         outcome,
+		ReadinessState:  updated.ReadinessState,
+		ConflictSummary: updated.Unit.ConflictSummary,
+		BlockingReasons: append([]string{}, updated.BlockingReasons...),
+	}, nil
+}
+
+func (s *DeliveryGroupService) savePrepareGroupCheckpoint(opRec store.DeliveryGroupOperationReceipt, cp prepareGroupCheckpoint) ([]byte, error) {
+	cpBytes, err := json.Marshal(cp)
+	if err != nil {
+		return nil, err
+	}
+	persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.store.SaveDeliveryGroupOperationCheckpoint(persistCtx, opRec, cpBytes); err != nil {
+		return nil, err
+	}
+	return cpBytes, nil
+}
+
+func (s *DeliveryGroupService) finalizePrepareGroupReport(
+	ctx context.Context,
+	in PrepareDeliveryGroupInput,
+	opRec store.DeliveryGroupOperationReceipt,
+	cp prepareGroupCheckpoint,
+	committedOp *bool,
+) (PrepareDeliveryGroupReport, error) {
+	outcomes := make([]PrepareDeliveryUnitOutcome, 0, len(cp.Steps))
+	for _, step := range cp.Steps {
+		if step.Outcome != nil {
+			outcomes = append(outcomes, *step.Outcome)
+		}
 	}
 	finalDetail, err := s.store.DeliveryGroupDetail(ctx, in.GroupID)
 	if err != nil {
@@ -1059,77 +1359,8 @@ func (s *DeliveryGroupService) PrepareGroup(ctx context.Context, in PrepareDeliv
 	if err := s.store.CompleteDeliveryGroupOperation(persistCtx, opRec, 200, body); err != nil {
 		return PrepareDeliveryGroupReport{}, err
 	}
-	committedOp = true
+	*committedOp = true
 	return report, nil
-}
-
-func (s *DeliveryGroupService) prepareGroupUnit(
-	ctx context.Context,
-	in PrepareDeliveryGroupInput,
-	projectRoot, targetHead, unitID string,
-) (PrepareDeliveryUnitOutcome, error) {
-	sources, err := s.store.DeliveryUnitSources(ctx, in.GroupID, unitID)
-	if err != nil {
-		return PrepareDeliveryUnitOutcome{}, err
-	}
-	u := sources.UnitDetail
-	if state := activeOrFinalDeliveryState(u.Deliveries); state != "" {
-		return PrepareDeliveryUnitOutcome{
-			UnitID:         u.Unit.ID,
-			UnitKey:        u.Unit.UnitKey,
-			Outcome:        "skipped_delivered",
-			ReadinessState: u.ReadinessState,
-		}, nil
-	}
-	if isUnreadyForAssembly(u.ReadinessState) {
-		return PrepareDeliveryUnitOutcome{
-			UnitID:          u.Unit.ID,
-			UnitKey:         u.Unit.UnitKey,
-			Outcome:         "skipped_not_ready",
-			ReadinessState:  u.ReadinessState,
-			BlockingReasons: append([]string{}, u.BlockingReasons...),
-		}, nil
-	}
-	if sources.RefIntent == nil && u.Unit.AssemblyState == domain.DeliveryUnitAssemblyAssembled && u.Unit.BaseRevision == targetHead {
-		gitStatus, err := s.workspaces.InspectDeliveryUnitGit(
-			ctx, projectRoot, u.Unit.TargetBranch, u.Unit.DeliveryBranch, u.Unit.BaseRevision, u.Unit.AssembledRevision,
-		)
-		if err != nil {
-			return PrepareDeliveryUnitOutcome{}, err
-		}
-		if !gitStatus.BaseDrifted && gitStatus.DeliveryBranchMatches {
-			return PrepareDeliveryUnitOutcome{
-				UnitID:         u.Unit.ID,
-				UnitKey:        u.Unit.UnitKey,
-				Outcome:        "up_to_date",
-				ReadinessState: u.ReadinessState,
-			}, nil
-		}
-	}
-
-	unitKey := deriveUnitIdempotencyKey(in.IdempotencyKey, "prepare", u.Unit.ID)
-	updated, err := s.PrepareUnit(ctx, PrepareDeliveryUnitInput{
-		Actor:           in.Actor,
-		GroupID:         in.GroupID,
-		UnitID:          u.Unit.ID,
-		IdempotencyKey:  unitKey,
-		ExpectedVersion: u.Unit.Version,
-	})
-	if err != nil {
-		return PrepareDeliveryUnitOutcome{}, err
-	}
-	outcome := "assembled"
-	if updated.Unit.AssemblyState == domain.DeliveryUnitAssemblyConflict {
-		outcome = "conflict"
-	}
-	return PrepareDeliveryUnitOutcome{
-		UnitID:          updated.Unit.ID,
-		UnitKey:         updated.Unit.UnitKey,
-		Outcome:         outcome,
-		ReadinessState:  updated.ReadinessState,
-		ConflictSummary: updated.Unit.ConflictSummary,
-		BlockingReasons: append([]string{}, updated.BlockingReasons...),
-	}, nil
 }
 
 // VerifyUnit runs trusted daemon-configured checks (and, when mandatory,
@@ -1565,9 +1796,9 @@ func (s *DeliveryGroupService) deliverGroupUnits(
 	outcomes := make([]DeliverDeliveryUnitOutcome, 0, len(initial.Units))
 	lastKnown := initial
 	var counts deliverGroupCounters
-	committedOp := false
+	keepReservation := false
 	defer func() {
-		if !committedOp {
+		if !keepReservation {
 			s.releaseOpReceipt(opRec)
 		}
 	}()
@@ -1576,30 +1807,32 @@ func (s *DeliveryGroupService) deliverGroupUnits(
 		curDetail, err := s.store.DeliveryGroupDetail(ctx, in.GroupID)
 		if err != nil {
 			if len(outcomes) > 0 {
-				report := s.buildResilientDeliverGroupReport(in.Actor, in.GroupID, lastKnown, outcomes)
-				s.persistDeliverGroupReceipt(opRec, report, err)
-				committedOp = true
-				return report, err
+				keepReservation = true
+				return s.finishDeliverGroupBatch(in, lastKnown, outcomes, opRec, err)
 			}
 			return DeliverDeliveryGroupReport{}, err
 		}
 		lastKnown = curDetail
 		u, ok := findUnitDetail(curDetail, initUnit.Unit.ID)
 		if !ok {
-			return DeliverDeliveryGroupReport{}, &domain.Error{Code: "not_found", Message: "delivery unit not found"}
+			notFoundErr := &domain.Error{Code: "not_found", Message: "delivery unit not found"}
+			if len(outcomes) > 0 {
+				keepReservation = true
+				return s.finishDeliverGroupBatch(in, lastKnown, outcomes, opRec, notFoundErr)
+			}
+			return DeliverDeliveryGroupReport{}, notFoundErr
 		}
+		// Keep the top-level reservation intact once any unit step starts so a
+		// receipt persistence failure can never drop duplicate-dispatch protection.
+		keepReservation = true
 		step, stopErr := s.deliverGroupUnitStep(ctx, in, u)
 		outcomes = append(outcomes, step)
 		counts.record(step.Outcome)
 		if stopErr != nil {
-			report := s.buildResilientDeliverGroupReport(in.Actor, in.GroupID, lastKnown, outcomes)
-			s.persistDeliverGroupReceipt(opRec, report, stopErr)
-			committedOp = true
-			return report, stopErr
+			return s.finishDeliverGroupBatch(in, lastKnown, outcomes, opRec, stopErr)
 		}
 	}
 
-	report := s.buildResilientDeliverGroupReport(in.Actor, in.GroupID, lastKnown, outcomes)
 	var finalErr error
 	if counts.attempted == 0 && counts.alreadySucceeded == 0 && counts.forbiddenCount > 0 && counts.skippedNotReady == 0 {
 		finalErr = &domain.Error{
@@ -1607,9 +1840,26 @@ func (s *DeliveryGroupService) deliverGroupUnits(
 			Message: "delivery action is disallowed by current effective policy for this delivery group",
 		}
 	}
-	s.persistDeliverGroupReceipt(opRec, report, finalErr)
-	committedOp = true
-	return report, finalErr
+	keepReservation = true
+	return s.finishDeliverGroupBatch(in, lastKnown, outcomes, opRec, finalErr)
+}
+
+func (s *DeliveryGroupService) finishDeliverGroupBatch(
+	in DeliverDeliveryGroupInput,
+	lastKnown domain.DeliveryGroupDetail,
+	outcomes []DeliverDeliveryUnitOutcome,
+	opRec store.DeliveryGroupOperationReceipt,
+	callErr error,
+) (DeliverDeliveryGroupReport, error) {
+	report := s.buildResilientDeliverGroupReport(in.Actor, in.GroupID, lastKnown, outcomes)
+	if persistErr := s.persistDeliverGroupReceipt(opRec, report, callErr); persistErr != nil {
+		wrapped := fmt.Errorf("persist delivery group receipt: %w", persistErr)
+		if callErr != nil {
+			return report, errors.Join(callErr, wrapped)
+		}
+		return report, wrapped
+	}
+	return report, callErr
 }
 
 // buildResilientDeliverGroupReport reloads live group detail using a bounded
@@ -1984,6 +2234,12 @@ func (s *DeliveryGroupService) releaseOpReceipt(rec store.DeliveryGroupOperation
 	_ = s.store.ReleaseDeliveryGroupOperation(relCtx, rec)
 }
 
+func (s *DeliveryGroupService) suspendOpReceipt(rec store.DeliveryGroupOperationReceipt, checkpoint []byte) {
+	suspCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.store.SuspendDeliveryGroupOperation(suspCtx, rec, checkpoint)
+}
+
 func (s *DeliveryGroupService) lookupUnitDetailReceipt(ctx context.Context, key, path, hash string) (domain.DeliveryUnitDetail, bool, error) {
 	res, found, err := s.store.LookupDeliveryGroupOperationReceipt(ctx, key, path, hash)
 	if err != nil || !found {
@@ -2058,7 +2314,7 @@ func decodeDeliverGroupResult(res store.Result) (DeliverDeliveryGroupReport, err
 	return saved.Report, nil
 }
 
-func (s *DeliveryGroupService) persistDeliverGroupReceipt(opRec store.DeliveryGroupOperationReceipt, report DeliverDeliveryGroupReport, callErr error) {
+func (s *DeliveryGroupService) persistDeliverGroupReceipt(opRec store.DeliveryGroupOperationReceipt, report DeliverDeliveryGroupReport, callErr error) error {
 	payload := deliverGroupReceiptPayload{Report: report}
 	status := 200
 	if callErr != nil {
@@ -2084,11 +2340,11 @@ func (s *DeliveryGroupService) persistDeliverGroupReceipt(opRec store.DeliveryGr
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return err
 	}
 	persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = s.store.CompleteDeliveryGroupOperation(persistCtx, opRec, status, body)
+	return s.store.CompleteDeliveryGroupOperation(persistCtx, opRec, status, body)
 }
 
 func (s *DeliveryGroupService) recordUnitTargetOutcome(
