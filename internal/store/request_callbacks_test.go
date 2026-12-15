@@ -735,6 +735,13 @@ func assertStoreNonUUIDRoomLifecycle(t *testing.T, s *Store, reqRoom string) {
 	}); err == nil {
 		t.Fatal("testchat must reject UUID not matching room:<slug>")
 	}
+	for _, badRaw := range []string{"room:\u212a", " room:alpha-42 ", "room:" + strings.Repeat("a", 252)} {
+		if _, err := s.PutCallbackBinding(t.Context(), reqRoom, uuid.NewV4().String(), PutCallbackBindingInput{
+			Client: "testchat", ConversationID: badRaw,
+		}); err == nil {
+			t.Fatalf("PutCallbackBinding(testchat) must reject unsafe raw input %q", badRaw)
+		}
+	}
 	bRoom := mustPutCallbackBindingForClient(t, s, reqRoom, "testchat", "ROOM:Alpha-42", nil)
 	if bRoom.Client != "testchat" || bRoom.ConversationID != "room:alpha-42" {
 		t.Fatalf("unexpected normalized binding: %+v", bRoom)
@@ -745,6 +752,11 @@ func assertStoreNonUUIDRoomLifecycle(t *testing.T, s *Store, reqRoom string) {
 	cbRoom := mustSingleActiveCallback(t, s, reqRoom)
 	if cbRoom.Client != "testchat" || cbRoom.ConversationID != "room:alpha-42" {
 		t.Fatalf("unexpected materialized callback: %+v", cbRoom)
+	}
+	if _, err := s.ClaimCallback(t.Context(), cbRoom.ID, uuid.NewV4().String(), ClaimCallbackInput{
+		ExpectedVersion: cbRoom.Version, BindingID: cbRoom.BindingID, ConversationID: "room:\u212a", ReceiverID: "testchat-recv",
+	}); err == nil {
+		t.Fatal("ClaimCallback(testchat) must reject non-ASCII U+212A raw input")
 	}
 	claimKey := uuid.NewV4().String()
 	claimRes, err := s.ClaimCallback(t.Context(), cbRoom.ID, claimKey, ClaimCallbackInput{

@@ -123,13 +123,18 @@ func (a *testMemAdapter) dispatchCount() int {
 }
 
 func TestRegistryDefaultsRoutingAndValidation(t *testing.T) {
-	// Visible failure: production registry enables unconfirmed clients, routes a
-	// second adapter to Codex, accepts --codex-socket for non-codex clients, or
-	// allows mismatched adapter.Client().
+	// Visible failure: production registry maintains a second independent client
+	// list that drifts from domain/store/arteld, enables unconfirmed clients,
+	// routes a second adapter to Codex, accepts --codex-socket for non-codex
+	// clients, or allows mismatched adapter.Client().
 	def := DefaultRegistry()
+	if def.Clients() != domain.DefaultCallbackClientRegistry() {
+		t.Fatal("DefaultRegistry().Clients() must share the exact domain.DefaultCallbackClientRegistry() instance")
+	}
 	if got := def.SupportedClients(); !slices.Equal(got, []string{domain.CallbackClientCodex}) {
 		t.Fatalf("DefaultRegistry supported clients = %v, want [codex]", got)
 	}
+	assertRegistryCompletenessChecks(t)
 	for _, unreg := range []string{"agterm", "claude", "agy", "testchat"} {
 		if def.Supports(unreg) {
 			t.Fatalf("DefaultRegistry must not support %q", unreg)
@@ -185,6 +190,39 @@ func TestRegistryDefaultsRoutingAndValidation(t *testing.T) {
 	}
 	if _, err := badReg.BuildAdapter("misrouted", AdapterConfig{}); err == nil {
 		t.Fatal("expected adapter client mismatch to fail")
+	}
+}
+
+func assertRegistryCompletenessChecks(t *testing.T) {
+	t.Helper()
+	extClients, err := domain.DefaultCallbackClientRegistry().With(domain.CallbackClientSpec{
+		Name:                    "testchat",
+		NormalizeConversationID: testNormalizeRoomAddr,
+	})
+	if err != nil {
+		t.Fatalf("With(testchat): %v", err)
+	}
+	// Missing builder for a client present in domain must fail.
+	if _, err := newRegistryForClients(extClients, defaultAdapterBuilders()); err == nil {
+		t.Fatal("expected missing adapter builder for domain client to fail completeness check")
+	}
+	// Extra builder for a client absent from domain must fail.
+	extraBuilders := defaultAdapterBuilders()
+	extraBuilders["ghost"] = func(AdapterConfig) (Adapter, error) { return nil, nil }
+	if _, err := newRegistryForClients(domain.DefaultCallbackClientRegistry(), extraBuilders); err == nil {
+		t.Fatal("expected extra adapter builder outside domain client registry to fail completeness check")
+	}
+	// Matching builders bind directly to extClients without creating a second copy.
+	matchedBuilders := defaultAdapterBuilders()
+	matchedBuilders["testchat"] = func(AdapterConfig) (Adapter, error) {
+		return &testMemAdapter{client: "testchat", normalizer: testNormalizeRoomAddr}, nil
+	}
+	bound, err := newRegistryForClients(extClients, matchedBuilders)
+	if err != nil {
+		t.Fatalf("newRegistryForClients(matched): %v", err)
+	}
+	if bound.Clients() != extClients {
+		t.Fatal("newRegistryForClients must retain exact domain CallbackClientRegistry pointer")
 	}
 }
 

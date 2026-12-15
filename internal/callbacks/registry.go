@@ -81,16 +81,49 @@ func buildCodexAdapter(cfg AdapterConfig) (Adapter, error) {
 	}, nil
 }
 
+// newRegistryForClients binds adapter builders onto an existing domain
+// CallbackClientRegistry, enforcing strict bidirectional completeness: every
+// client in clients must have a non-nil builder and no extra builder may be
+// registered outside clients. The resulting Registry shares the exact same
+// *domain.CallbackClientRegistry instance without rebuilding a second copy.
+func newRegistryForClients(clients *domain.CallbackClientRegistry, builders map[string]func(AdapterConfig) (Adapter, error)) (*Registry, error) {
+	if clients == nil {
+		return nil, errors.New("callback client registry required")
+	}
+	names := clients.Clients()
+	entries := make(map[string]AdapterRegistration, len(names))
+	for _, name := range names {
+		spec, ok := clients.Lookup(name)
+		if !ok {
+			return nil, fmt.Errorf("missing callback client spec for %q", name)
+		}
+		build := builders[name]
+		if build == nil {
+			return nil, fmt.Errorf("missing callback adapter builder for registered client %q", name)
+		}
+		entries[name] = AdapterRegistration{Spec: spec, Build: build}
+	}
+	for name := range builders {
+		if !clients.Supports(name) {
+			return nil, fmt.Errorf("callback adapter builder registered for unknown client %q", name)
+		}
+	}
+	return &Registry{
+		clients: clients,
+		entries: entries,
+	}, nil
+}
+
+func defaultAdapterBuilders() map[string]func(AdapterConfig) (Adapter, error) {
+	return map[string]func(AdapterConfig) (Adapter, error){
+		domain.CallbackClientCodex: buildCodexAdapter,
+	}
+}
+
 var defaultRegistry = mustNewDefaultRegistry()
 
 func mustNewDefaultRegistry() *Registry {
-	reg, err := NewRegistry(AdapterRegistration{
-		Spec: domain.CallbackClientSpec{
-			Name:                    domain.CallbackClientCodex,
-			NormalizeConversationID: domain.NormalizeCodexConversationID,
-		},
-		Build: buildCodexAdapter,
-	})
+	reg, err := newRegistryForClients(domain.DefaultCallbackClientRegistry(), defaultAdapterBuilders())
 	if err != nil {
 		panic(err)
 	}

@@ -84,7 +84,7 @@ func assertExtendedCallbackRegistry(t *testing.T, def *domain.CallbackClientRegi
 	if ext.IsCanonicalConversationID("testchat", "ROOM:Alpha-42") || !ext.IsCanonicalConversationID("testchat", "room:alpha-42") {
 		t.Fatal("testchat canonical check mismatch")
 	}
-	for _, bad := range []string{"", "latest", uuid.NewV4().String(), "room:", "room:bad space", "room:bad\nline"} {
+	for _, bad := range []string{"", "latest", uuid.NewV4().String(), "room:", "room:bad space", "room:bad\nline", "room:\u212a", " room:alpha-42 "} {
 		if _, ok := ext.NormalizeConversationID("testchat", bad); ok {
 			t.Fatalf("testchat must reject %q", bad)
 		}
@@ -108,12 +108,26 @@ func TestCallbackClientRegistryRejectsInvalidSpecsAndUnsafeNormalizers(t *testin
 		t.Fatal("expected duplicate client registration to fail")
 	}
 
-	// Unsafe (whitespace/control) and non-idempotent normalizers must be rejected fail-closed.
+	// Unsafe raw inputs (non-ASCII U+212A, whitespace, control, >256 bytes) must be
+	// rejected BEFORE calling the client normalizer, even if the normalizer would
+	// case-fold, trim, or truncate them into valid ASCII.
+	var invoked bool
 	unsafeReg, err := domain.NewCallbackClientRegistry(
 		domain.CallbackClientSpec{
-			Name: "unsafe_ws",
+			Name: "masking_norm",
 			NormalizeConversationID: func(raw string) (string, bool) {
-				return raw, true
+				invoked = true
+				trimmed := strings.ToLower(strings.TrimSpace(raw))
+				if len(trimmed) > 32 {
+					trimmed = trimmed[:32]
+				}
+				return trimmed, true
+			},
+		},
+		domain.CallbackClientSpec{
+			Name: "unsafe_result",
+			NormalizeConversationID: func(string) (string, bool) {
+				return "bad space", true
 			},
 		},
 		domain.CallbackClientSpec{
@@ -126,10 +140,17 @@ func TestCallbackClientRegistryRejectsInvalidSpecsAndUnsafeNormalizers(t *testin
 	if err != nil {
 		t.Fatalf("NewCallbackClientRegistry: %v", err)
 	}
-	for _, bad := range []string{"has space", "has\nnewline", "has\x1besc", strings.Repeat("a", 257)} {
-		if _, ok := unsafeReg.NormalizeConversationID("unsafe_ws", bad); ok {
-			t.Fatalf("expected universal safety guard to reject %q", bad)
+	for _, bad := range []string{"room:\u212a", " room:ok ", "has space", "has\nnewline", "has\x1besc", strings.Repeat("a", 257)} {
+		invoked = false
+		if _, ok := unsafeReg.NormalizeConversationID("masking_norm", bad); ok || invoked {
+			t.Fatalf("expected raw safety guard to reject %q before normalizer (ok=%v invoked=%v)", bad, ok, invoked)
 		}
+	}
+	if norm, ok := unsafeReg.NormalizeConversationID("masking_norm", "ROOM:Alpha-42"); !ok || norm != "room:alpha-42" {
+		t.Fatalf("expected valid uppercase ASCII to normalize, got ok=%v norm=%q", ok, norm)
+	}
+	if _, ok := unsafeReg.NormalizeConversationID("unsafe_result", "abc"); ok {
+		t.Fatal("expected unsafe normalizer result to be rejected")
 	}
 	if _, ok := unsafeReg.NormalizeConversationID("non_idempotent", "abc"); ok {
 		t.Fatal("expected non-idempotent normalizer output to be rejected")

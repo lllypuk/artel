@@ -227,7 +227,7 @@ func ValidCallbackConversationID(raw string) bool {
 // NormalizeCodexConversationID validates and canonicalizes a Codex external
 // conversation/thread UUID (full 36-char hyphenated non-nil UUID, lowercase).
 func NormalizeCodexConversationID(raw string) (string, bool) {
-	if len(raw) != 36 {
+	if !ValidCallbackConversationID(raw) || len(raw) != 36 {
 		return "", false
 	}
 	lower := strings.ToLower(raw)
@@ -315,11 +315,15 @@ func (r *CallbackClientRegistry) Clients() []string {
 	return slices.Clone(r.effective().names)
 }
 
-// NormalizeConversationID validates and normalizes raw using the registered
-// rules for client, enforcing universal printable-ASCII safety and idempotency.
+// NormalizeConversationID validates universal safety bounds on raw (printable
+// non-whitespace ASCII, 1..256 bytes) before invoking the client normalizer,
+// then enforces universal safety and idempotency on the normalized result.
 func (r *CallbackClientRegistry) NormalizeConversationID(client, raw string) (string, bool) {
 	spec, ok := r.Lookup(client)
 	if !ok {
+		return "", false
+	}
+	if !ValidCallbackConversationID(raw) {
 		return "", false
 	}
 	norm, ok := spec.NormalizeConversationID(raw)

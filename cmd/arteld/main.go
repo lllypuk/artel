@@ -18,12 +18,21 @@ import (
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/callbacks"
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/observerapi"
 	"github.com/lllypuk/artel/internal/store"
 )
 
 func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
+	return serveWithCallbackClients(ctx, args, out, errOut, callbacks.DefaultRegistry().Clients())
+}
+
+func serveWithCallbackClients(ctx context.Context, args []string, out, errOut io.Writer, callbackClients *domain.CallbackClientRegistry) int {
+	if callbackClients == nil {
+		callbackClients = callbacks.DefaultRegistry().Clients()
+	}
 	flags := flag.NewFlagSet("arteld", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	data := flags.String("data-dir", "", "private data directory")
@@ -66,7 +75,7 @@ func serve(ctx context.Context, args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintln(errOut, "arteld:", err)
 		return 1
 	}
-	database, err := store.Open(ctx, filepath.Join(paths.DataDir, "artel.sqlite"))
+	database, err := store.OpenWithCallbackClients(ctx, filepath.Join(paths.DataDir, "artel.sqlite"), callbackClients)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot initialize database")
 		return 1

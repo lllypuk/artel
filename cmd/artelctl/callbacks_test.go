@@ -245,6 +245,13 @@ func assertCLIMultiClientCheckAndBind(t *testing.T, env cliMultiClientEnv) {
 	if code, _, _ := env.run(t.Context(), "check", "--client", "testchat", "--codex-socket", filepath.Join(env.dir, "x.sock"), "--conversation", "room:alpha-42"); code != 2 {
 		t.Fatalf("expected exit 2 for --codex-socket on testchat, got %d", code)
 	}
+	// Non-ASCII U+212A (folds to 'k' under strings.ToLower) must be rejected consistently in check and bind.
+	if code, _, _ := env.run(t.Context(), "check", "--client", "testchat", "--conversation", "room:\u212a"); code != 2 {
+		t.Fatalf("expected exit 2 for non-ASCII U+212A in check, got %d", code)
+	}
+	if code, _, _ := env.run(t.Context(), "bind", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--request", env.reqID, "--client", "testchat", "--conversation", "room:\u212a"); code != 2 {
+		t.Fatalf("expected exit 2 for non-ASCII U+212A in bind, got %d", code)
+	}
 
 	code, outStr, errStr = env.run(t.Context(), "bind", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--request", env.reqID, "--client", "testchat", "--conversation", "ROOM:Alpha-42")
 	if code != 0 || errStr != "" {
