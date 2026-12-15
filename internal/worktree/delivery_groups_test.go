@@ -13,6 +13,7 @@ import (
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 func TestDeliveryUnitAssemblyRollbackAndRefLock(t *testing.T) {
@@ -340,6 +341,246 @@ func TestDeliveryUnitCheckoutCleanupPreservesUnrelatedPrunableWorktree(t *testin
 	}
 	if _, err := os.Stat(filepath.Join(adminDir, unrelatedAdminName)); err != nil {
 		t.Fatalf("unrelated prunable worktree admin entry %s was pruned: %v", unrelatedAdminName, err)
+	}
+}
+
+func openCheckedOutOwnerWorktree(t *testing.T, f *gitFixture, branch string) (string, string, func()) {
+	t.Helper()
+	ownerDir := filepath.Join(t.TempDir(), "owner-checkout")
+	f.git(f.repo, "worktree", "add", "-q", ownerDir, branch)
+	head := f.git(ownerDir, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(ownerDir, "staged.txt"), []byte("owner staged\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(ownerDir, "add", "--", "staged.txt")
+	if err := os.WriteFile(filepath.Join(ownerDir, "dirty.txt"), []byte("owner unstaged\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	detach := func() {
+		f.git(f.repo, "worktree", "remove", "--force", ownerDir)
+	}
+	return ownerDir, head, detach
+}
+
+func assertOwnerCheckoutIntact(t *testing.T, f *gitFixture, ownerDir, branch, wantHead string) {
+	t.Helper()
+	if got := f.git(f.repo, "rev-parse", "refs/heads/"+branch); got != wantHead {
+		t.Fatalf("checked-out branch %s mutated: got %s want %s", branch, got, wantHead)
+	}
+	if got := f.git(ownerDir, "rev-parse", "HEAD"); got != wantHead {
+		t.Fatalf("owner worktree HEAD mutated: got %s want %s", got, wantHead)
+	}
+	status := f.git(ownerDir, "status", "--porcelain")
+	if !strings.Contains(status, "A  staged.txt") || !strings.Contains(status, "?? dirty.txt") {
+		t.Fatalf("owner worktree staged/unstaged state corrupted: status=%q", status)
+	}
+	// #nosec G304 -- Temporary test worktree path created by t.TempDir().
+	raw, err := os.ReadFile(filepath.Join(ownerDir, "dirty.txt"))
+	if err != nil || string(raw) != "owner unstaged\n" {
+		t.Fatalf("owner unstaged file altered: content=%q err=%v", string(raw), err)
+	}
+}
+
+func TestDeliveryUnitCheckedOutBranchBlockedAtPublishRollbackAndDelete(t *testing.T) {
+	// Observable failure (adversarial-1): validateAssemblyInputs only checked
+	// checkDeliveryBranchAvailable before staging assembly. If the owner opened
+	// an existing delivery branch in another worktree while assembly ran (without
+	// changing its SHA), publishBranchRefAtomic moved refs/heads/<branch> anyway,
+	// shifting the owner's HEAD under their staged index and files.
+	// Coverage gap: prior tests only checked worktree checkout before recovery or
+	// before validateAssemblyInputs, never between validateAssemblyInputs and
+	// publishBranchRefAtomic / rollbackBranchRef / deleteBranchRefIfMatch.
+	verifyCheckedOutBetweenPrecheckAndPublish(t)
+	verifyCheckedOutBlocksCommitRollbackAndConflictDelete(t)
+}
+
+func verifyCheckedOutBetweenPrecheckAndPublish(t *testing.T) {
+	t.Helper()
+	f := newGitFixture(t)
+	f.commitFile(f.repo, "shared.txt", "base\n", "initial commit")
+	reqID := f.createRequest(f.project, "Replace checked-out branch")
+	ws, err := f.manager.Prepare(t.Context(), reqID, f.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := f.commitFile(ws.Binding.WorktreePath, "feature.txt", "A\n", "commit A")
+	branch, _ := DeliveryUnitBranchName(uuid.NewV4().String(), "pr-1")
+	member := DeliverySourceMember{
+		RequestID: reqID, Workspace: ws.Binding, VerifiedRevision: rev,
+		Cards: []domain.VerifiedCard{{CardID: uuid.NewV4().String(), Revision: rev, Version: 4}},
+	}
+
+	// Initial assembly publishes branch at oldHead.
+	res1, err := f.manager.AssembleDeliveryUnit(t.Context(), AssembleDeliveryUnitInput{
+		ProjectRoot: f.repo, ExpectedRepoCommonDir: ws.Binding.RepoCommonDir,
+		TargetBranch: "main", DeliveryBranch: branch, Members: []DeliverySourceMember{member},
+	}, nil)
+	if err != nil {
+		t.Fatalf("initial assembly: %v", err)
+	}
+	oldHead := res1.AssembledRevision
+	f.commitFile(f.repo, "unrelated.txt", "main moved\n", "advance main")
+
+	// 1. Owner opens branch in a linked worktree AFTER validateAssemblyInputs
+	// (deterministically inside SavePublishIntent) without changing oldHead.
+	var (
+		ownerDir     string
+		ownerHead    string
+		detachOwner  func()
+		savedIntent  bool
+		clearedCount int
+	)
+	_, err = f.manager.AssembleDeliveryUnit(t.Context(), AssembleDeliveryUnitInput{
+		ProjectRoot: f.repo, ExpectedRepoCommonDir: ws.Binding.RepoCommonDir,
+		TargetBranch: "main", DeliveryBranch: branch, ExpectedPreviousRevision: oldHead,
+		Members: []DeliverySourceMember{member},
+		SavePublishIntent: func(prevRev, targetRev string) error {
+			savedIntent = prevRev == oldHead && targetRev != "" && targetRev != oldHead
+			ownerDir, ownerHead, detachOwner = openCheckedOutOwnerWorktree(t, f, branch)
+			return nil
+		},
+		ClearPublishIntent: func(prevRev, targetRev string) error {
+			if prevRev == oldHead && targetRev != "" {
+				clearedCount++
+			}
+			return nil
+		},
+	}, nil)
+	if !errors.Is(err, ErrBranchCollision) {
+		t.Fatalf("expected ErrBranchCollision when branch is checked out before publishBranchRefAtomic, got %v", err)
+	}
+	if !savedIntent || clearedCount != 1 {
+		t.Fatalf("expected unapplied publish intent saved and cleanly cleared (saved=%v cleared=%d)", savedIntent, clearedCount)
+	}
+	assertOwnerCheckoutIntact(t, f, ownerDir, branch, ownerHead)
+
+	// 2. Prove maybeClearUnappliedPublishIntent does NOT clear when branch moved away from oldHead.
+	notClearedCount := 0
+	foreignRev := f.commitFile(f.repo, "other.txt", "other\n", "other commit on main")
+	f.git(ownerDir, "commit", "-q", "-m", "owner local commit on checked-out branch")
+	ownerMovedHead := f.git(ownerDir, "rev-parse", "HEAD")
+	f.manager.maybeClearUnappliedPublishIntent(AssembleDeliveryUnitInput{
+		ProjectRoot: f.repo, DeliveryBranch: branch,
+		ClearPublishIntent: func(_, _ string) error {
+			notClearedCount++
+			return nil
+		},
+	}, "sha1", oldHead, true, foreignRev)
+	if notClearedCount != 0 {
+		t.Fatalf("maybeClearUnappliedPublishIntent must not clear when live tip (%s) != oldHead (%s)", ownerMovedHead, oldHead)
+	}
+	f.git(ownerDir, "reset", "--hard", oldHead)
+
+	// 3. After owner releases the branch, re-assembly succeeds cleanly.
+	detachOwner()
+	res2, err := f.manager.AssembleDeliveryUnit(t.Context(), AssembleDeliveryUnitInput{
+		ProjectRoot: f.repo, ExpectedRepoCommonDir: ws.Binding.RepoCommonDir,
+		TargetBranch: "main", DeliveryBranch: branch, ExpectedPreviousRevision: oldHead,
+		Members: []DeliverySourceMember{member},
+	}, nil)
+	if err != nil || res2.AssembledRevision == oldHead {
+		t.Fatalf("expected replacement assembly to succeed after owner detaches worktree, got %+v err=%v", res2, err)
+	}
+}
+
+func verifyCheckedOutBlocksCommitRollbackAndConflictDelete(t *testing.T) {
+	t.Helper()
+	f := newGitFixture(t)
+	f.commitFile(f.repo, "shared.txt", "base\n", "initial commit")
+	reqID := f.createRequest(f.project, "Rollback and conflict delete checked-out branch")
+	ws, err := f.manager.Prepare(t.Context(), reqID, f.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := f.commitFile(ws.Binding.WorktreePath, "shared.txt", "from request\n", "commit request")
+	groupID := uuid.NewV4().String()
+	unitID := uuid.NewV4().String()
+	branch, _ := DeliveryUnitBranchName(groupID, "pr-1")
+	member := DeliverySourceMember{
+		RequestID: reqID, Workspace: ws.Binding, VerifiedRevision: rev,
+		Cards: []domain.VerifiedCard{{CardID: uuid.NewV4().String(), Revision: rev, Version: 4}},
+	}
+	res1, err := f.manager.AssembleDeliveryUnit(t.Context(), AssembleDeliveryUnitInput{
+		ProjectRoot: f.repo, ExpectedRepoCommonDir: ws.Binding.RepoCommonDir,
+		TargetBranch: "main", DeliveryBranch: branch, Members: []DeliverySourceMember{member},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldHead := res1.AssembledRevision
+	f.commitFile(f.repo, "unrelated.txt", "clean advance\n", "clean advance")
+
+	// 1. Adjacent rollback path: publish succeeds, SQLite fails/crashes leaving a
+	// pending publish intent, owner opens branch in a linked worktree before
+	// rollback runs -> rollbackBranchRefErr & ReconcileDeliveryUnitRefIntentVerified
+	// refuse to move the checked-out branch, then succeed cleanly after detach.
+	var newTargetRev string
+	_, err = f.manager.AssembleDeliveryUnit(t.Context(), AssembleDeliveryUnitInput{
+		ProjectRoot: f.repo, ExpectedRepoCommonDir: ws.Binding.RepoCommonDir,
+		TargetBranch: "main", DeliveryBranch: branch, ExpectedPreviousRevision: oldHead,
+		Members: []DeliverySourceMember{member},
+		SavePublishIntent: func(_, targetRev string) error {
+			newTargetRev = targetRev
+			return nil
+		},
+	}, nil)
+	if err != nil || newTargetRev == "" || newTargetRev == oldHead {
+		t.Fatalf("publish replacement for rollback test failed: target=%s err=%v", newTargetRev, err)
+	}
+	ownerDir, ownerHead, detachOwner := openCheckedOutOwnerWorktree(t, f, branch)
+	if rbErr := rollbackBranchRefErr(t.Context(), f.repo, branch, newTargetRev, oldHead, true); !errors.Is(rbErr, ErrBranchCollision) {
+		t.Fatalf("expected ErrBranchCollision from rollbackBranchRefErr while branch is checked out, got %v", rbErr)
+	}
+	assertOwnerCheckoutIntact(t, f, ownerDir, branch, ownerHead)
+	if recErr := f.manager.ReconcileDeliveryUnitRefIntentVerified(t.Context(), f.repo, ws.Binding.RepoCommonDir, []DeliverySourceMember{member}, store.DeliveryUnitRefIntent{
+		UnitID: unitID, GroupID: groupID, DeliveryBranch: branch,
+		Operation: store.DeliveryUnitRefIntentPublish, PreviousRevision: oldHead, TargetRevision: newTargetRev,
+	}); !errors.Is(recErr, ErrBranchCollision) {
+		t.Fatalf("expected ErrBranchCollision from publish intent reconcile while branch is checked out, got %v", recErr)
+	}
+	assertOwnerCheckoutIntact(t, f, ownerDir, branch, ownerHead)
+	detachOwner()
+	if err := f.manager.ReconcileDeliveryUnitRefIntentVerified(t.Context(), f.repo, ws.Binding.RepoCommonDir, []DeliverySourceMember{member}, store.DeliveryUnitRefIntent{
+		UnitID: unitID, GroupID: groupID, DeliveryBranch: branch,
+		Operation: store.DeliveryUnitRefIntentPublish, PreviousRevision: oldHead, TargetRevision: newTargetRev,
+	}); err != nil {
+		t.Fatalf("expected publish intent rollback to succeed after detach: %v", err)
+	}
+	if got := f.git(f.repo, "rev-parse", "refs/heads/"+branch); got != oldHead {
+		t.Fatalf("expected branch rolled back to oldHead=%s, got %s", oldHead, got)
+	}
+
+	// 2. Adjacent conflict-deletion path: owner opens branch inside conflict commit before deleteBranchRefIfMatch.
+	f.commitFile(f.repo, "shared.txt", "conflicting main\n", "conflict on main")
+	clearedDel := 0
+	_, err = f.manager.AssembleDeliveryUnit(t.Context(), AssembleDeliveryUnitInput{
+		ProjectRoot: f.repo, ExpectedRepoCommonDir: ws.Binding.RepoCommonDir,
+		TargetBranch: "main", DeliveryBranch: branch, ExpectedPreviousRevision: oldHead,
+		Members: []DeliverySourceMember{member},
+		ClearDeleteIntent: func(_ string) error {
+			clearedDel++
+			return nil
+		},
+	}, func(res AssembleDeliveryUnitResult) error {
+		if res.Outcome != domain.DeliveryUnitAssemblyOutcomeConflict {
+			t.Fatalf("expected conflict outcome, got %+v", res)
+		}
+		ownerDir, ownerHead, detachOwner = openCheckedOutOwnerWorktree(t, f, branch)
+		return nil
+	})
+	if !errors.Is(err, ErrBranchCollision) || clearedDel != 0 {
+		t.Fatalf("expected ErrBranchCollision on checked-out conflict delete with delete intent retained, err=%v cleared=%d", err, clearedDel)
+	}
+	assertOwnerCheckoutIntact(t, f, ownerDir, branch, ownerHead)
+	detachOwner()
+	if err := f.manager.ReconcileDeliveryUnitRefIntentVerified(t.Context(), f.repo, ws.Binding.RepoCommonDir, []DeliverySourceMember{member}, store.DeliveryUnitRefIntent{
+		UnitID: unitID, GroupID: groupID, DeliveryBranch: branch,
+		Operation: store.DeliveryUnitRefIntentDelete, PreviousRevision: oldHead,
+	}); err != nil {
+		t.Fatalf("expected delete intent reconciliation to succeed after detach: %v", err)
+	}
+	if deliveryRefExists(t, f.repo, "refs/heads/"+branch) {
+		t.Fatalf("expected stale branch %s deleted after detach", branch)
 	}
 }
 

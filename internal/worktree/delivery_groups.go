@@ -1284,6 +1284,9 @@ func publishBranchRefAtomic(ctx context.Context, projectRoot, objectFormat, bran
 	if err := ensureDirectBranchRef(ctx, projectRoot, branch); err != nil {
 		return err
 	}
+	if err := checkDeliveryBranchAvailable(ctx, projectRoot, branch); err != nil {
+		return err
+	}
 	oldRev := zeroSHAForFormat(objectFormat)
 	if prevExists {
 		oldRev = prevRev
