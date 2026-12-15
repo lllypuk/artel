@@ -1350,6 +1350,23 @@ func findUnitInGroupDetail(detail domain.DeliveryGroupDetail, unitID string) (do
 	return domain.DeliveryUnitDetail{}, false
 }
 
+// DeliveryGroupProjectRoot returns the registered local project root path for
+// groupID without reloading the full delivery group snapshot.
+func (s *Store) DeliveryGroupProjectRoot(ctx context.Context, groupID string) (string, error) {
+	if !observerUUID(groupID) {
+		return "", domain.Invalid("canonical group UUID required")
+	}
+	var projectRoot string
+	err := s.db.QueryRowContext(ctx, `SELECT p.root_path
+ FROM delivery_groups g
+ JOIN projects p ON p.id=g.project_id
+ WHERE g.id=?`, groupID).Scan(&projectRoot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", &domain.Error{Code: "not_found", Message: "delivery group not found"}
+	}
+	return projectRoot, err
+}
+
 // DeliveryGroupWorkspaceContext returns the live DeliveryGroupDetail alongside
 // its project's canonical root_path in one consistent read-only transaction.
 func (s *Store) DeliveryGroupWorkspaceContext(ctx context.Context, groupID string) (domain.DeliveryGroupDetail, string, error) {

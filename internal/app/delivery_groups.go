@@ -201,6 +201,7 @@ type DeliveryGroupService struct {
 	beforePrepareLockHook      func(unitID string)
 	afterPrepareRefPublishHook func(unitID string)
 	afterPrepareGroupStepHook  func(stepIndex int, outcome PrepareDeliveryUnitOutcome) error
+	beforeLiveGitEnrichHook    func(detail domain.DeliveryGroupDetail)
 }
 
 // NewDeliveryGroupService constructs a DeliveryGroupService. With no target
@@ -638,9 +639,12 @@ func buildOverlappingFiles(fileOwners map[string][]string) []domain.DeliveryGrou
 	return out
 }
 
+const maxShowGroupLiveGitRetries = 2
+
 // ShowGroup returns the full live view of a delivery group, enriching stored
-// state with read-only live Git inspection (InspectGroupGit) so stale bases or
-// tampered delivery branches are never reported as ready or verified.
+// state with read-only live Git inspection against the exact loaded snapshot so
+// stale bases, tampered branches, or concurrent re-assemblies are never
+// reported as ready or verified alongside mismatched live SHAs.
 func (s *DeliveryGroupService) ShowGroup(ctx context.Context, actor, groupID string) (domain.DeliveryGroupDetail, error) {
 	if err := domain.AuthorizeDeliveryGroupActor(actor); err != nil {
 		return domain.DeliveryGroupDetail{}, err
@@ -648,11 +652,25 @@ func (s *DeliveryGroupService) ShowGroup(ctx context.Context, actor, groupID str
 	if !validCanonicalUUID(groupID) {
 		return domain.DeliveryGroupDetail{}, domain.Invalid("canonical group UUID required")
 	}
-	detail, err := s.store.DeliveryGroupDetail(ctx, groupID)
-	if err != nil {
-		return domain.DeliveryGroupDetail{}, err
+	for attempt := range maxShowGroupLiveGitRetries {
+		detail, projectRoot, err := s.store.DeliveryGroupWorkspaceContext(ctx, groupID)
+		if err != nil {
+			return domain.DeliveryGroupDetail{}, err
+		}
+		if s.beforeLiveGitEnrichHook != nil {
+			s.beforeLiveGitEnrichHook(detail)
+		}
+		insp, gitErr := s.inspectDetailGit(ctx, detail, projectRoot)
+		enriched := applyLiveGitInspection(detail, insp, gitErr)
+		if gitErr != nil || !hasLiveGitUnitDrift(enriched) || attempt+1 >= maxShowGroupLiveGitRetries {
+			return enriched, nil
+		}
+		latest, _, latestErr := s.store.DeliveryGroupWorkspaceContext(ctx, groupID)
+		if latestErr != nil || sameGroupUnitSnapshots(detail, latest) {
+			return enriched, nil
+		}
 	}
-	return s.enrichGroupWithLiveGit(ctx, actor, detail), nil
+	return domain.DeliveryGroupDetail{}, domain.Invalid("unable to load delivery group")
 }
 
 // ShowUnit returns the live view of one delivery unit within a group,
@@ -675,8 +693,47 @@ func (s *DeliveryGroupService) ShowUnit(ctx context.Context, actor, groupID, uni
 }
 
 func (s *DeliveryGroupService) enrichGroupWithLiveGit(ctx context.Context, actor string, detail domain.DeliveryGroupDetail) domain.DeliveryGroupDetail {
-	insp, err := s.InspectGroupGit(ctx, actor, detail.Group.ID)
-	return applyLiveGitInspection(detail, insp, err)
+	if err := domain.AuthorizeDeliveryGroupActor(actor); err != nil {
+		return applyLiveGitInspection(detail, DeliveryGroupGitInspection{}, err)
+	}
+	if s.beforeLiveGitEnrichHook != nil {
+		s.beforeLiveGitEnrichHook(detail)
+	}
+	projectRoot, err := s.store.DeliveryGroupProjectRoot(ctx, detail.Group.ID)
+	if err != nil {
+		return applyLiveGitInspection(detail, DeliveryGroupGitInspection{}, err)
+	}
+	insp, gitErr := s.inspectDetailGit(ctx, detail, projectRoot)
+	return applyLiveGitInspection(detail, insp, gitErr)
+}
+
+func hasLiveGitUnitDrift(detail domain.DeliveryGroupDetail) bool {
+	for _, u := range detail.Units {
+		if u.Git == nil {
+			continue
+		}
+		if u.Git.BaseDrifted || (u.Unit.AssemblyState == domain.DeliveryUnitAssemblyAssembled && !u.Git.DeliveryBranchMatches) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameGroupUnitSnapshots(a, b domain.DeliveryGroupDetail) bool {
+	if a.Group.Version != b.Group.Version || len(a.Units) != len(b.Units) {
+		return false
+	}
+	for i := range a.Units {
+		ua, ub := a.Units[i].Unit, b.Units[i].Unit
+		if ua.ID != ub.ID || ua.Version != ub.Version ||
+			ua.AssemblyState != ub.AssemblyState ||
+			ua.DeliveryBranch != ub.DeliveryBranch ||
+			ua.BaseRevision != ub.BaseRevision ||
+			ua.AssembledRevision != ub.AssembledRevision {
+			return false
+		}
+	}
+	return true
 }
 
 func applyLiveGitInspection(detail domain.DeliveryGroupDetail, insp DeliveryGroupGitInspection, gitErr error) domain.DeliveryGroupDetail {
@@ -715,22 +772,55 @@ func applyLiveGitInspection(detail domain.DeliveryGroupDetail, insp DeliveryGrou
 	readinessByUnit := make(map[string]string, len(detail.Units))
 	for i := range detail.Units {
 		u := &detail.Units[i]
-		if ug, ok := gitByUnit[u.Unit.ID]; ok {
+		ug, ok := gitByUnit[u.Unit.ID]
+		if !ok {
+			msg := "delivery unit snapshot changed during live git inspection"
 			u.Git = &domain.DeliveryUnitGitStatus{
-				LiveTargetHead:        ug.LiveTargetHead,
-				LiveDeliveryHead:      ug.LiveDeliveryHead,
-				DeliveryBranchExists:  ug.DeliveryBranchExists,
-				DeliveryBranchMatches: ug.DeliveryBranchMatches,
-				BaseDrifted:           ug.BaseDrifted,
-				NeedsReassembly:       ug.NeedsReassembly,
+				LiveTargetHead:  insp.LiveTargetHead,
+				NeedsReassembly: true,
+				Error:           msg,
 			}
-			applyLiveGitToUnit(u, ug)
+			applyGitInspectionFailureToUnit(u, msg)
+		} else {
+			reconciled := reconcileUnitGitAgainstSnapshot(u.Unit, ug)
+			u.Git = &domain.DeliveryUnitGitStatus{
+				LiveTargetHead:        reconciled.LiveTargetHead,
+				LiveDeliveryHead:      reconciled.LiveDeliveryHead,
+				DeliveryBranchExists:  reconciled.DeliveryBranchExists,
+				DeliveryBranchMatches: reconciled.DeliveryBranchMatches,
+				BaseDrifted:           reconciled.BaseDrifted,
+				NeedsReassembly:       reconciled.NeedsReassembly,
+			}
+			applyLiveGitToUnit(u, reconciled)
 		}
 		propagatePrerequisiteDrift(u, readinessByUnit)
 		readinessByUnit[u.Unit.ID] = u.ReadinessState
 	}
 	detail.Status, detail.BlockingReasons = domain.ComputeDeliveryGroupStatus(detail.Group, detail.ModeAllowedNow, detail.Units)
 	return detail
+}
+
+// reconcileUnitGitAgainstSnapshot cross-checks live Git heads directly against
+// the exact unit snapshot being rendered so mismatched flags from another
+// snapshot can never claim a stale revision is verified or ready.
+func reconcileUnitGitAgainstSnapshot(u domain.DeliveryUnit, ug DeliveryUnitGitInspection) DeliveryUnitGitInspection {
+	out := ug
+	out.RecordedBaseRevision = u.BaseRevision
+	out.RecordedHeadRevision = u.AssembledRevision
+	out.BaseDrifted = u.BaseRevision != "" && ug.LiveTargetHead != u.BaseRevision
+	if u.DeliveryBranch == "" {
+		out.DeliveryBranchMatches = false
+	} else {
+		out.DeliveryBranchMatches = ug.DeliveryBranch == u.DeliveryBranch &&
+			ug.DeliveryBranchExists &&
+			ug.DeliveryBranchMatches &&
+			u.AssembledRevision != "" &&
+			ug.LiveDeliveryHead == u.AssembledRevision
+	}
+	out.NeedsReassembly = u.AssemblyState != domain.DeliveryUnitAssemblyAssembled ||
+		out.BaseDrifted ||
+		!out.DeliveryBranchMatches
+	return out
 }
 
 func applyGitInspectionFailureToUnit(u *domain.DeliveryUnitDetail, msg string) {
@@ -834,38 +924,50 @@ func (s *DeliveryGroupService) InspectGroupGit(ctx context.Context, actor, group
 	if err != nil {
 		return DeliveryGroupGitInspection{}, err
 	}
-	targetHead, err := s.workspaces.LookupTargetBranchHead(ctx, projectRoot, detail.Group.TargetBranch)
+	return s.inspectDetailGit(ctx, detail, projectRoot)
+}
+
+func (s *DeliveryGroupService) inspectDetailGit(ctx context.Context, detail domain.DeliveryGroupDetail, projectRoot string) (DeliveryGroupGitInspection, error) {
+	var out DeliveryGroupGitInspection
+	err := s.workspaces.WithProjectLock(ctx, projectRoot, func() error {
+		targetHead, err := s.workspaces.LookupTargetBranchHeadLocked(ctx, projectRoot, detail.Group.TargetBranch)
+		if err != nil {
+			return err
+		}
+		insp := DeliveryGroupGitInspection{
+			GroupID:        detail.Group.ID,
+			TargetBranch:   detail.Group.TargetBranch,
+			LiveTargetHead: targetHead,
+			Units:          make([]DeliveryUnitGitInspection, 0, len(detail.Units)),
+		}
+		for _, u := range detail.Units {
+			gitStatus, err := s.workspaces.InspectDeliveryUnitGitLocked(
+				ctx, projectRoot, u.Unit.TargetBranch, u.Unit.DeliveryBranch, u.Unit.BaseRevision, u.Unit.AssembledRevision,
+			)
+			if err != nil {
+				return err
+			}
+			needsReassembly := u.Unit.AssemblyState != domain.DeliveryUnitAssemblyAssembled ||
+				gitStatus.BaseDrifted || !gitStatus.DeliveryBranchMatches
+			insp.Units = append(insp.Units, DeliveryUnitGitInspection{
+				UnitID:                u.Unit.ID,
+				UnitKey:               u.Unit.UnitKey,
+				DeliveryBranch:        u.Unit.DeliveryBranch,
+				RecordedBaseRevision:  u.Unit.BaseRevision,
+				RecordedHeadRevision:  u.Unit.AssembledRevision,
+				LiveTargetHead:        gitStatus.TargetBranchHead,
+				LiveDeliveryHead:      gitStatus.DeliveryBranchHead,
+				DeliveryBranchExists:  gitStatus.DeliveryBranchExists,
+				DeliveryBranchMatches: gitStatus.DeliveryBranchMatches,
+				BaseDrifted:           gitStatus.BaseDrifted,
+				NeedsReassembly:       needsReassembly,
+			})
+		}
+		out = insp
+		return nil
+	})
 	if err != nil {
 		return DeliveryGroupGitInspection{}, err
-	}
-	out := DeliveryGroupGitInspection{
-		GroupID:        detail.Group.ID,
-		TargetBranch:   detail.Group.TargetBranch,
-		LiveTargetHead: targetHead,
-		Units:          make([]DeliveryUnitGitInspection, 0, len(detail.Units)),
-	}
-	for _, u := range detail.Units {
-		gitStatus, err := s.workspaces.InspectDeliveryUnitGit(
-			ctx, projectRoot, u.Unit.TargetBranch, u.Unit.DeliveryBranch, u.Unit.BaseRevision, u.Unit.AssembledRevision,
-		)
-		if err != nil {
-			return DeliveryGroupGitInspection{}, err
-		}
-		needsReassembly := u.Unit.AssemblyState != domain.DeliveryUnitAssemblyAssembled ||
-			gitStatus.BaseDrifted || !gitStatus.DeliveryBranchMatches
-		out.Units = append(out.Units, DeliveryUnitGitInspection{
-			UnitID:                u.Unit.ID,
-			UnitKey:               u.Unit.UnitKey,
-			DeliveryBranch:        u.Unit.DeliveryBranch,
-			RecordedBaseRevision:  u.Unit.BaseRevision,
-			RecordedHeadRevision:  u.Unit.AssembledRevision,
-			LiveTargetHead:        gitStatus.TargetBranchHead,
-			LiveDeliveryHead:      gitStatus.DeliveryBranchHead,
-			DeliveryBranchExists:  gitStatus.DeliveryBranchExists,
-			DeliveryBranchMatches: gitStatus.DeliveryBranchMatches,
-			BaseDrifted:           gitStatus.BaseDrifted,
-			NeedsReassembly:       needsReassembly,
-		})
 	}
 	return out, nil
 }

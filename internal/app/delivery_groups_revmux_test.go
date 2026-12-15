@@ -1449,3 +1449,206 @@ func TestDeliveryGroupAutoDecisionBlockedDuringPendingRefIntentAfterRealCrash(t 
 		t.Fatalf("expected original preparation to recover cleanly after restart, got %+v err=%v", rep, err)
 	}
 }
+
+// Observable failure & coverage gap (revmux 02 adversarial-3):
+// Previously enrichGroupWithLiveGit called InspectGroupGit, which reloaded a
+// newer SQLite snapshot after a concurrent re-assembly onto base2/rev2 and
+// attached base_drifted=false/delivery_branch_matches=true by unit ID onto the
+// older base1/rev1 snapshot, falsely showing verified/ready alongside different
+// live SHAs. Existing drift tests only advanced main sequentially without a
+// concurrent re-assembly interleaving between snapshot load and live Git check.
+func TestDeliveryGroupLiveGitConcurrentReassemblyNeverMixesSnapshots(t *testing.T) {
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, nil)
+	reqA := env.createAndCloseRequest("Feature A", "a.txt", "alpha\n")
+	reqB := env.createAndCloseRequest("Feature B", "b.txt", "beta\n")
+	grp := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{
+		{RequestID: reqA.requestID},
+		{RequestID: reqB.requestID, DependsOn: []string{reqA.requestID}},
+	})
+	verifier := funcCheckRunner{fn: func(_ context.Context, _ app.DeliveryUnitVerifyRequest) (app.DeliveryUnitCheckOutcome, error) {
+		return app.DeliveryUnitCheckOutcome{Passed: true, Summary: "unit checks passed"}, nil
+	}}
+	svc := app.NewDeliveryGroupService(env.store, env.workspaces, app.WithDeliveryUnitCheckRunner(verifier))
+	helperSvc := app.NewDeliveryGroupService(env.store, env.workspaces, app.WithDeliveryUnitCheckRunner(verifier))
+
+	prep0, err := svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: grp.Group.ID, IdempotencyKey: uuid.NewV4().String(),
+	})
+	if err != nil || prep0.Group.Status != domain.DeliveryGroupStatusReady {
+		t.Fatalf("initial prepare failed: %+v %v", prep0.Group.Status, err)
+	}
+	unitAID := prep0.Group.Units[0].Unit.ID
+
+	reassembleAOnNewMain := func(tag string) (newBase, newHead string) {
+		t.Helper()
+		newBase = env.commitOnMain("main-"+tag+".txt", "advance "+tag+"\n", "advance "+tag)
+		curA, err := env.store.DeliveryUnitDetail(t.Context(), grp.Group.ID, unitAID)
+		if err != nil {
+			t.Fatalf("load unit A before reassembly %s: %v", tag, err)
+		}
+		updatedA, err := helperSvc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+			Actor: domain.RequestOwner, GroupID: grp.Group.ID, UnitID: unitAID,
+			IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: curA.Unit.Version,
+		})
+		if err != nil {
+			t.Fatalf("concurrent PrepareUnit(%s) failed: %v", tag, err)
+		}
+		return newBase, updatedA.Unit.AssembledRevision
+	}
+
+	verifyShowGroupConcurrentReassembly(t, svc, grp.Group.ID, reassembleAOnNewMain)
+	verifyShowUnitDoubleConcurrentReassembly(t, env, svc, helperSvc, grp.Group.ID, unitAID, reassembleAOnNewMain)
+	verifyReportPathConcurrentReassembly(t, env, svc, helperSvc, grp.Group.ID, unitAID, reassembleAOnNewMain)
+}
+
+func verifyShowGroupConcurrentReassembly(
+	t *testing.T,
+	svc *app.DeliveryGroupService,
+	groupID string,
+	reassembleA func(tag string) (string, string),
+) {
+	t.Helper()
+	var triggered bool
+	var base2, head2 string
+	svc.SetBeforeLiveGitEnrichHookForTest(func(detail domain.DeliveryGroupDetail) {
+		if triggered {
+			return
+		}
+		triggered = true
+		base2, head2 = reassembleA("show-group")
+	})
+	defer svc.SetBeforeLiveGitEnrichHookForTest(nil)
+
+	shown, err := svc.ShowGroup(t.Context(), domain.RequestOwner, groupID)
+	if err != nil {
+		t.Fatalf("ShowGroup failed: %v", err)
+	}
+	u0 := shown.Units[0]
+	if shown.Status == domain.DeliveryGroupStatusReady || u0.ReadinessState == domain.DeliveryUnitReadinessReady || u0.Verification.Satisfied {
+		t.Fatalf("ShowGroup must never report ready/verified after concurrent re-assembly: status=%s unit0=%+v", shown.Status, u0)
+	}
+	if u0.Unit.BaseRevision != base2 || u0.Unit.AssembledRevision != head2 ||
+		u0.Git == nil || u0.Git.LiveTargetHead != base2 || u0.Git.LiveDeliveryHead != head2 ||
+		u0.Git.BaseDrifted || !u0.Git.DeliveryBranchMatches ||
+		u0.Verification.State != domain.DeliveryUnitVerificationAwaiting {
+		t.Fatalf("ShowGroup should reload coherent reassembled snapshot (base2=%s head2=%s), got unit=%+v git=%+v ver=%+v",
+			base2, head2, u0.Unit, u0.Git, u0.Verification)
+	}
+	if shown.Units[1].ReadinessState != domain.DeliveryUnitReadinessWaitingDependency {
+		t.Fatalf("dependent unit B should wait on reassembled unverified A, got %s", shown.Units[1].ReadinessState)
+	}
+}
+
+func verifyShowUnitDoubleConcurrentReassembly(
+	t *testing.T,
+	env *groupTestEnv,
+	svc, helperSvc *app.DeliveryGroupService,
+	groupID, unitAID string,
+	reassembleA func(tag string) (string, string),
+) {
+	t.Helper()
+	// Verify current unit A so it starts verified/ready before the double-interleave test.
+	curA, err := env.store.DeliveryUnitDetail(t.Context(), groupID, unitAID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := helperSvc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: unitAID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: curA.Unit.Version,
+	}); err != nil {
+		t.Fatalf("verify unit A before ShowUnit test: %v", err)
+	}
+
+	calls := 0
+	var lastBase, lastHead string
+	svc.SetBeforeLiveGitEnrichHookForTest(func(detail domain.DeliveryGroupDetail) {
+		calls++
+		lastBase, lastHead = reassembleA("show-unit-" + strconv.Itoa(calls))
+	})
+	defer svc.SetBeforeLiveGitEnrichHookForTest(nil)
+
+	u, err := svc.ShowUnit(t.Context(), domain.RequestOwner, groupID, unitAID)
+	if err != nil {
+		t.Fatalf("ShowUnit failed: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 ShowGroup attempts before safe downgrade fallback, got %d", calls)
+	}
+	if u.ReadinessState == domain.DeliveryUnitReadinessReady || u.Verification.Satisfied || u.Verification.State != domain.DeliveryUnitVerificationStale {
+		t.Fatalf("ShowUnit must safely downgrade mismatched snapshot on continuous re-assembly: %+v", u)
+	}
+	if u.Git == nil || u.Git.LiveTargetHead != lastBase || u.Git.LiveDeliveryHead != lastHead ||
+		!u.Git.BaseDrifted || u.Git.DeliveryBranchMatches {
+		t.Fatalf("ShowUnit live Git flags must reflect mismatch against rendered unit SHAs: unit=%+v git=%+v", u.Unit, u.Git)
+	}
+}
+
+func verifyReportPathConcurrentReassembly(
+	t *testing.T,
+	env *groupTestEnv,
+	svc, helperSvc *app.DeliveryGroupService,
+	groupID, unitAID string,
+	reassembleA func(tag string) (string, string),
+) {
+	t.Helper()
+	// Bring both units to verified/ready on current main (verify A first, then prepare+verify dependent B),
+	// then interleave concurrent re-assembly right before enrichGroupWithLiveGit runs on the report.
+	curA, err := env.store.DeliveryUnitDetail(t.Context(), groupID, unitAID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := helperSvc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: unitAID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: curA.Unit.Version,
+	}); err != nil {
+		t.Fatalf("verify pr-1: %v", err)
+	}
+	prepClean, err := helperSvc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: groupID, IdempotencyKey: uuid.NewV4().String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uB := prepClean.Group.Units[1]
+	if !uB.Verification.Satisfied {
+		if _, err := helperSvc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
+			Actor: domain.RequestOwner, GroupID: groupID, UnitID: uB.Unit.ID,
+			IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: uB.Unit.Version,
+		}); err != nil {
+			t.Fatalf("verify pr-2: %v", err)
+		}
+	}
+
+	var triggered bool
+	var baseNext, headNext string
+	svc.SetBeforeLiveGitEnrichHookForTest(func(detail domain.DeliveryGroupDetail) {
+		if triggered {
+			return
+		}
+		triggered = true
+		baseNext, headNext = reassembleA("report-path")
+	})
+	defer svc.SetBeforeLiveGitEnrichHookForTest(nil)
+
+	rep, err := svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: groupID, IdempotencyKey: uuid.NewV4().String(),
+	})
+	if err != nil {
+		t.Fatalf("PrepareGroup failed: %v", err)
+	}
+	if !triggered {
+		t.Fatal("expected enrichGroupWithLiveGit hook to trigger on PrepareGroup report")
+	}
+	u0 := rep.Group.Units[0]
+	if rep.Group.Status == domain.DeliveryGroupStatusReady || u0.ReadinessState != domain.DeliveryUnitReadinessGitDrift ||
+		u0.Verification.Satisfied || u0.Verification.State != domain.DeliveryUnitVerificationStale {
+		t.Fatalf("report path must safely downgrade stale snapshot on concurrent re-assembly: status=%s unit0=%+v", rep.Group.Status, u0)
+	}
+	if u0.Git == nil || u0.Git.LiveTargetHead != baseNext || u0.Git.LiveDeliveryHead != headNext ||
+		!u0.Git.BaseDrifted || u0.Git.DeliveryBranchMatches {
+		t.Fatalf("report path Git flags must match rendered snapshot vs live heads: unit=%+v git=%+v", u0.Unit, u0.Git)
+	}
+	if rep.Group.Units[1].ReadinessState != domain.DeliveryUnitReadinessBlockedDependency {
+		t.Fatalf("dependent unit B in report must propagate blocked_dependency, got %s", rep.Group.Units[1].ReadinessState)
+	}
+}

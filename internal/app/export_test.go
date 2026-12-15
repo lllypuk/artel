@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/revmuxrun"
 )
 
@@ -31,6 +32,13 @@ func (s *DeliveryGroupService) SetPrepareHooksForTest(beforeLock, afterRefPublis
 // right after each PrepareGroup unit step is checkpointed.
 func (s *DeliveryGroupService) SetPrepareGroupStepHookForTest(fn func(stepIndex int, outcome PrepareDeliveryUnitOutcome) error) {
 	s.afterPrepareGroupStepHook = fn
+}
+
+// SetBeforeLiveGitEnrichHookForTest installs a deterministic test hook invoked
+// after a delivery group snapshot is loaded and immediately before live Git
+// inspection runs, allowing tests to interleave concurrent re-assembly.
+func (s *DeliveryGroupService) SetBeforeLiveGitEnrichHookForTest(fn func(detail domain.DeliveryGroupDetail)) {
+	s.beforeLiveGitEnrichHook = fn
 }
 
 // SetRunRevmuxForTest replaces the revmux runner hook used by ACPWorkers for the

@@ -224,6 +224,13 @@ func (w *RequestWorkspaces) LookupTargetBranchHead(ctx context.Context, projectR
 	return sha, MapWorkspaceAPIError(err)
 }
 
+// LookupTargetBranchHeadLocked reads the current target branch commit SHA
+// while the caller already holds the project workspace lock.
+func (w *RequestWorkspaces) LookupTargetBranchHeadLocked(ctx context.Context, projectRoot, targetBranch string) (string, error) {
+	sha, err := w.manager.LookupTargetBranchHead(ctx, projectRoot, targetBranch)
+	return sha, MapWorkspaceAPIError(err)
+}
+
 // ListDeliveryRevisionChangedFiles returns sorted repository-relative paths
 // modified in baseRev..headRev under the project workspace lock.
 func (w *RequestWorkspaces) ListDeliveryRevisionChangedFiles(ctx context.Context, projectRoot, baseRev, headRev string) ([]string, error) {
@@ -272,6 +279,16 @@ func (w *RequestWorkspaces) InspectDeliveryUnitGit(
 		return worktree.DeliveryUnitGitStatus{}, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
+	status, err := w.manager.InspectDeliveryUnitGit(ctx, projectRoot, targetBranch, deliveryBranch, recordedBase, recordedHead)
+	return status, MapWorkspaceAPIError(err)
+}
+
+// InspectDeliveryUnitGitLocked performs read-only live Git drift inspection
+// for one delivery unit while the caller already holds the project lock.
+func (w *RequestWorkspaces) InspectDeliveryUnitGitLocked(
+	ctx context.Context,
+	projectRoot, targetBranch, deliveryBranch, recordedBase, recordedHead string,
+) (worktree.DeliveryUnitGitStatus, error) {
 	status, err := w.manager.InspectDeliveryUnitGit(ctx, projectRoot, targetBranch, deliveryBranch, recordedBase, recordedHead)
 	return status, MapWorkspaceAPIError(err)
 }
