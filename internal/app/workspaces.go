@@ -211,6 +211,118 @@ func (w *RequestWorkspaces) WithVerifiedDeliveryTarget(
 	}))
 }
 
+// LookupTargetBranchHead reads the current target branch commit SHA under the
+// project lock without mutating repository state.
+func (w *RequestWorkspaces) LookupTargetBranchHead(ctx context.Context, projectRoot, targetBranch string) (string, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return "", MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	sha, err := w.manager.LookupTargetBranchHead(ctx, projectRoot, targetBranch)
+	return sha, MapWorkspaceAPIError(err)
+}
+
+// InspectDeliveryUnitGit performs read-only live Git drift inspection for one
+// delivery unit under the project lock.
+func (w *RequestWorkspaces) InspectDeliveryUnitGit(
+	ctx context.Context,
+	projectRoot, targetBranch, deliveryBranch, recordedBase, recordedHead string,
+) (worktree.DeliveryUnitGitStatus, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return worktree.DeliveryUnitGitStatus{}, MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	status, err := w.manager.InspectDeliveryUnitGit(ctx, projectRoot, targetBranch, deliveryBranch, recordedBase, recordedHead)
+	return status, MapWorkspaceAPIError(err)
+}
+
+// AssembleDeliveryUnit serializes isolated local Git preparation for one
+// delivery unit under the project lock and commits SQLite state under Git
+// verify-only ref locks.
+func (w *RequestWorkspaces) AssembleDeliveryUnit(
+	ctx context.Context,
+	in worktree.AssembleDeliveryUnitInput,
+	commit func(worktree.AssembleDeliveryUnitResult) error,
+) (worktree.AssembleDeliveryUnitResult, error) {
+	unlock, err := w.lockPath(ctx, in.ProjectRoot)
+	if err != nil {
+		return worktree.AssembleDeliveryUnitResult{}, MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	res, err := w.manager.AssembleDeliveryUnit(ctx, in, commit)
+	return res, MapWorkspaceAPIError(err)
+}
+
+// VerifyDeliveryUnit serializes live Git validation of target branch base,
+// delivery branch tip, ancestry, and member request worktrees under the
+// project lock.
+func (w *RequestWorkspaces) VerifyDeliveryUnit(
+	ctx context.Context,
+	projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead string,
+	members []worktree.DeliverySourceMember,
+) (worktree.VerifiedDeliveryUnitGit, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return worktree.VerifiedDeliveryUnitGit{}, MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	verified, err := w.manager.VerifyDeliveryUnit(ctx, projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead, members)
+	return verified, MapWorkspaceAPIError(err)
+}
+
+// WithVerifiedDeliveryUnit serializes live delivery unit Git verification under
+// the project lock and invokes apply while holding verify-only Git ref locks on
+// both target_branch and delivery_branch.
+func (w *RequestWorkspaces) WithVerifiedDeliveryUnit(
+	ctx context.Context,
+	projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead string,
+	members []worktree.DeliverySourceMember,
+	apply func(worktree.VerifiedDeliveryUnitGit) error,
+) error {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	verified, err := w.manager.VerifyDeliveryUnit(ctx, projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead, members)
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	return MapWorkspaceAPIError(verified.WithLockedRefs(ctx, func() error {
+		return apply(verified)
+	}))
+}
+
+// WithDeliveryUnitCheckout creates a clean ephemeral detached checkout for
+// running verification checks/review without holding the project lock while
+// checks execute, serializing only worktree creation and cleanup.
+func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
+	ctx context.Context,
+	verified worktree.VerifiedDeliveryUnitGit,
+	fn func(workdir string) error,
+) error {
+	unlock, err := w.lockPath(ctx, verified.ProjectRoot)
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	workdir, cleanup, err := w.manager.CreateDeliveryUnitCheckout(ctx, verified)
+	unlock()
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if relock, lockErr := w.lockPath(cleanCtx, verified.ProjectRoot); lockErr == nil {
+			defer relock()
+		}
+		cleanup()
+	}()
+	return fn(workdir)
+}
+
 // MutateRequest executes a request API mutation, preserving authorization and
 // receipt replay before Git side effects and enforcing worktree preparation and
 // revision validation for start, move, request-review, and close.
@@ -323,6 +435,7 @@ var workspaceErrorMappings = []struct {
 	{worktree.ErrWorkspaceReplaced, false, "request worktree was replaced or tampered with"},
 	{worktree.ErrBranchMismatch, false, "request worktree is not on its bound git branch"},
 	{worktree.ErrAncestryViolation, false, "submitted revision does not belong to the request base ancestry"},
+	{worktree.ErrBaseRevisionChanged, false, "target branch base revision changed; re-prepare and re-verify delivery unit"},
 	{worktree.ErrRevisionMismatch, false, "submitted revision does not match the verified request branch tip"},
 	{worktree.ErrWorkspaceNotReady, false, "request workspace is not ready"},
 }

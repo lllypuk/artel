@@ -84,6 +84,26 @@ type ClaimedDeliveryUnitDelivery struct {
 	UnitDetail domain.DeliveryUnitDetail
 }
 
+// DeliveryUnitMemberSource pairs one unit member request with its durable
+// workspace binding and closed verified revision/cards for live Git checks.
+type DeliveryUnitMemberSource struct {
+	RequestID        string
+	Workspace        RequestWorkspace
+	HasWorkspace     bool
+	VerifiedRevision string
+	Cards            []domain.VerifiedCard
+}
+
+// DeliveryUnitSources provides a consistent read-only snapshot of a delivery
+// group, one target unit, its project root, and each member's verified source
+// workspace metadata for isolated Git assembly and verification.
+type DeliveryUnitSources struct {
+	GroupDetail domain.DeliveryGroupDetail
+	UnitDetail  domain.DeliveryUnitDetail
+	ProjectRoot string
+	Members     []DeliveryUnitMemberSource
+}
+
 // ResolveDeliveryUnitDeliveryInput records an owner's explicit reconciliation of
 // an unknown unit delivery outcome after verifying external state.
 type ResolveDeliveryUnitDeliveryInput struct {
@@ -1120,4 +1140,81 @@ func findUnitInGroupDetail(detail domain.DeliveryGroupDetail, unitID string) (do
 		}
 	}
 	return domain.DeliveryUnitDetail{}, false
+}
+
+// DeliveryGroupWorkspaceContext returns the live DeliveryGroupDetail alongside
+// its project's canonical root_path in one consistent read-only transaction.
+func (s *Store) DeliveryGroupWorkspaceContext(ctx context.Context, groupID string) (domain.DeliveryGroupDetail, string, error) {
+	if !observerUUID(groupID) {
+		return domain.DeliveryGroupDetail{}, "", domain.Invalid("canonical group UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return domain.DeliveryGroupDetail{}, "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	detail, err := loadDeliveryGroupDetailTx(ctx, tx, groupID)
+	if err != nil {
+		return domain.DeliveryGroupDetail{}, "", err
+	}
+	var projectRoot string
+	if err := tx.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id=?", detail.Group.ProjectID).Scan(&projectRoot); err != nil {
+		return domain.DeliveryGroupDetail{}, "", err
+	}
+	return detail, projectRoot, tx.Commit()
+}
+
+// DeliveryUnitSources loads a consistent read-only snapshot of one delivery
+// unit, its parent group, project root, and member source workspaces/cards
+// for isolated local Git assembly and live tip verification.
+func (s *Store) DeliveryUnitSources(ctx context.Context, groupID, unitID string) (DeliveryUnitSources, error) {
+	if !observerUUID(groupID) || !observerUUID(unitID) {
+		return DeliveryUnitSources{}, domain.Invalid("canonical group and unit UUIDs required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return DeliveryUnitSources{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	detail, err := loadDeliveryGroupDetailTx(ctx, tx, groupID)
+	if err != nil {
+		return DeliveryUnitSources{}, err
+	}
+	unitDetail, ok := findUnitInGroupDetail(detail, unitID)
+	if !ok {
+		return DeliveryUnitSources{}, &domain.Error{Code: "not_found", Message: "delivery unit not found"}
+	}
+	var projectRoot string
+	if err := tx.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id=?", detail.Group.ProjectID).Scan(&projectRoot); err != nil {
+		return DeliveryUnitSources{}, err
+	}
+	members := make([]DeliveryUnitMemberSource, 0, len(unitDetail.Members))
+	for _, m := range unitDetail.Members {
+		req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", m.RequestID))
+		if err != nil {
+			return DeliveryUnitSources{}, err
+		}
+		ws, hasWS, err := loadRequestWorkspace(ctx, tx, m.RequestID)
+		if err != nil {
+			return DeliveryUnitSources{}, err
+		}
+		src := DeliveryUnitMemberSource{
+			RequestID:    m.RequestID,
+			Workspace:    ws,
+			HasWorkspace: hasWS,
+		}
+		if req.Result != nil {
+			src.VerifiedRevision = req.Result.Revision
+			src.Cards = append([]domain.VerifiedCard{}, req.Result.Cards...)
+		}
+		members = append(members, src)
+	}
+	return DeliveryUnitSources{
+		GroupDetail: detail,
+		UnitDetail:  unitDetail,
+		ProjectRoot: projectRoot,
+		Members:     members,
+	}, tx.Commit()
 }
