@@ -998,13 +998,13 @@ func (s *DeliveryGroupService) PrepareUnit(ctx context.Context, in PrepareDelive
 	var result domain.DeliveryUnitDetail
 	err = s.workspaces.WithProjectLock(ctx, initialSources.ProjectRoot, func() error {
 		var prepErr error
-		result, prepErr = s.prepareUnitLocked(ctx, in, opPath, opHash)
+		result, prepErr = s.prepareUnitLocked(ctx, in, initialSources.ProjectRoot, opPath, opHash)
 		return prepErr
 	})
 	return result, err
 }
 
-func (s *DeliveryGroupService) prepareUnitLocked(ctx context.Context, in PrepareDeliveryUnitInput, opPath, opHash string) (domain.DeliveryUnitDetail, error) {
+func (s *DeliveryGroupService) prepareUnitLocked(ctx context.Context, in PrepareDeliveryUnitInput, lockedProjectRoot, opPath, opHash string) (domain.DeliveryUnitDetail, error) {
 	replay, token, savedCP, err := s.store.ReserveOrResumeDeliveryGroupOperation(ctx, in.IdempotencyKey, opPath, opHash)
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
@@ -1014,7 +1014,7 @@ func (s *DeliveryGroupService) prepareUnitLocked(ctx context.Context, in Prepare
 	}
 	opRec := store.DeliveryGroupOperationReceipt{Key: in.IdempotencyKey, Path: opPath, Hash: opHash, Token: token}
 	if len(savedCP) > 0 {
-		return s.completeDeferredPrepareUnitDeleteLocked(ctx, in, opRec, savedCP)
+		return s.completeDeferredPrepareUnitDeleteLocked(ctx, in, lockedProjectRoot, opRec, savedCP)
 	}
 
 	persistedOp := false
@@ -1024,7 +1024,7 @@ func (s *DeliveryGroupService) prepareUnitLocked(ctx context.Context, in Prepare
 		}
 	}()
 
-	sources, err := s.loadAndReconcileUnitSourcesLocked(ctx, in.GroupID, in.UnitID)
+	sources, err := s.loadAndReconcileUnitSourcesLocked(ctx, in.GroupID, in.UnitID, lockedProjectRoot)
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
@@ -1057,6 +1057,7 @@ func (s *DeliveryGroupService) prepareUnitLocked(ctx context.Context, in Prepare
 func (s *DeliveryGroupService) completeDeferredPrepareUnitDeleteLocked(
 	ctx context.Context,
 	in PrepareDeliveryUnitInput,
+	lockedProjectRoot string,
 	opRec store.DeliveryGroupOperationReceipt,
 	savedCP []byte,
 ) (domain.DeliveryUnitDetail, error) {
@@ -1074,13 +1075,20 @@ func (s *DeliveryGroupService) completeDeferredPrepareUnitDeleteLocked(
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
+	if sources.ProjectRoot != lockedProjectRoot {
+		return domain.DeliveryUnitDetail{}, domain.Conflict("project repository identity changed")
+	}
+	readyMembers := readyWorktreeDeliveryMembers(sources.Members)
+	if err := s.workspaces.VerifyDeliveryGroupRepoLocked(ctx, sources.ProjectRoot, sources.RepoCommonDir, readyMembers); err != nil {
+		return domain.DeliveryUnitDetail{}, err
+	}
 	// Complete only the deferred delete belonging to this exact committed
 	// conflict receipt; never touch a newer branch tip assembled by another request.
 	if sources.RefIntent != nil &&
 		sources.RefIntent.Operation == store.DeliveryUnitRefIntentDelete &&
 		sources.RefIntent.DeliveryBranch == cp.DeliveryBranch &&
 		sources.RefIntent.PreviousRevision == cp.DeletePreviousRevision {
-		if err := s.workspaces.ReconcileDeliveryUnitRefIntentLocked(ctx, sources.ProjectRoot, *sources.RefIntent); err != nil {
+		if err := s.workspaces.ReconcileDeliveryUnitRefIntentLocked(ctx, sources.ProjectRoot, sources.RepoCommonDir, readyMembers, *sources.RefIntent); err != nil {
 			return domain.DeliveryUnitDetail{}, err
 		}
 		if err := s.store.ClearDeliveryUnitRefIntent(
@@ -1155,6 +1163,7 @@ func (s *DeliveryGroupService) executeUnitAssemblyLocked(
 	storeKey := deriveUnitIdempotencyKey(in.IdempotencyKey, "record-assembly", in.UnitID)
 	_, err := s.workspaces.AssembleDeliveryUnitLocked(ctx, worktree.AssembleDeliveryUnitInput{
 		ProjectRoot:              sources.ProjectRoot,
+		ExpectedRepoCommonDir:    sources.RepoCommonDir,
 		TargetBranch:             sources.UnitDetail.Unit.TargetBranch,
 		DeliveryBranch:           plan.deliveryBranch,
 		ExpectedPreviousRevision: plan.expectedPrevRev,
@@ -1207,9 +1216,16 @@ func (s *DeliveryGroupService) executeUnitAssemblyLocked(
 	return updated, deferredDelete, committedInSQLite, err
 }
 
-func (s *DeliveryGroupService) loadAndReconcileUnitSourcesLocked(ctx context.Context, groupID, unitID string) (store.DeliveryUnitSources, error) {
+func (s *DeliveryGroupService) loadAndReconcileUnitSourcesLocked(ctx context.Context, groupID, unitID, lockedProjectRoot string) (store.DeliveryUnitSources, error) {
 	sources, err := s.store.DeliveryUnitSources(ctx, groupID, unitID)
 	if err != nil {
+		return store.DeliveryUnitSources{}, err
+	}
+	if sources.ProjectRoot != lockedProjectRoot {
+		return store.DeliveryUnitSources{}, domain.Conflict("project repository identity changed")
+	}
+	readyMembers := readyWorktreeDeliveryMembers(sources.Members)
+	if err := s.workspaces.VerifyDeliveryGroupRepoLocked(ctx, sources.ProjectRoot, sources.RepoCommonDir, readyMembers); err != nil {
 		return store.DeliveryUnitSources{}, err
 	}
 	if sources.RefIntent == nil {
@@ -1224,7 +1240,7 @@ func (s *DeliveryGroupService) loadAndReconcileUnitSourcesLocked(ctx context.Con
 		u.DeliveryBranch == intent.DeliveryBranch &&
 		u.AssembledRevision == intent.TargetRevision
 	if !alreadyCommitted {
-		if err := s.workspaces.ReconcileDeliveryUnitRefIntentLocked(ctx, sources.ProjectRoot, intent); err != nil {
+		if err := s.workspaces.ReconcileDeliveryUnitRefIntentLocked(ctx, sources.ProjectRoot, sources.RepoCommonDir, readyMembers, intent); err != nil {
 			return store.DeliveryUnitSources{}, err
 		}
 	}
@@ -1268,7 +1284,7 @@ func (s *DeliveryGroupService) PrepareGroup(ctx context.Context, in PrepareDeliv
 	if replayed, found, err := s.lookupPrepareGroupReceipt(ctx, in.IdempotencyKey, opPath, opHash); err != nil || found {
 		return replayed, err
 	}
-	initial, projectRoot, err := s.store.DeliveryGroupWorkspaceContext(ctx, in.GroupID)
+	initial, binding, err := s.store.DeliveryGroupRepoContext(ctx, in.GroupID)
 	if err != nil {
 		return PrepareDeliveryGroupReport{}, err
 	}
@@ -1281,14 +1297,14 @@ func (s *DeliveryGroupService) PrepareGroup(ctx context.Context, in PrepareDeliv
 		return decodePrepareGroupResult(*replay)
 	}
 	opRec := store.DeliveryGroupOperationReceipt{Key: in.IdempotencyKey, Path: opPath, Hash: opHash, Token: token}
-	return s.runCheckpointedPrepareGroup(ctx, in, initial, projectRoot, opRec, savedCP)
+	return s.runCheckpointedPrepareGroup(ctx, in, initial, binding, opRec, savedCP)
 }
 
 func (s *DeliveryGroupService) runCheckpointedPrepareGroup(
 	ctx context.Context,
 	in PrepareDeliveryGroupInput,
 	initial domain.DeliveryGroupDetail,
-	projectRoot string,
+	binding store.DeliveryGroupRepoBinding,
 	opRec store.DeliveryGroupOperationReceipt,
 	savedCP []byte,
 ) (PrepareDeliveryGroupReport, error) {
@@ -1317,7 +1333,7 @@ func (s *DeliveryGroupService) runCheckpointedPrepareGroup(
 		hasCheckpoint = true
 	} else {
 		var err error
-		cp, latestCPBytes, err = s.initPrepareGroupCheckpoint(ctx, in.GroupID, initial, projectRoot, opRec)
+		cp, latestCPBytes, err = s.initPrepareGroupCheckpoint(ctx, in.GroupID, initial, binding, opRec)
 		if err != nil {
 			return PrepareDeliveryGroupReport{}, err
 		}
@@ -1329,7 +1345,7 @@ func (s *DeliveryGroupService) runCheckpointedPrepareGroup(
 			continue
 		}
 		var err error
-		latestCPBytes, err = s.advancePrepareGroupStep(ctx, in, projectRoot, opRec, &cp, i, latestCPBytes)
+		latestCPBytes, err = s.advancePrepareGroupStep(ctx, in, binding, opRec, &cp, i, latestCPBytes)
 		if err != nil {
 			return PrepareDeliveryGroupReport{}, err
 		}
@@ -1341,14 +1357,14 @@ func (s *DeliveryGroupService) runCheckpointedPrepareGroup(
 func (s *DeliveryGroupService) advancePrepareGroupStep(
 	ctx context.Context,
 	in PrepareDeliveryGroupInput,
-	projectRoot string,
+	binding store.DeliveryGroupRepoBinding,
 	opRec store.DeliveryGroupOperationReceipt,
 	cp *prepareGroupCheckpoint,
 	idx int,
 	latestCPBytes []byte,
 ) ([]byte, error) {
 	if !cp.Steps[idx].Planned {
-		planned, err := s.planPrepareGroupUnit(ctx, in.GroupID, projectRoot, cp.TargetHead, cp.Steps[idx].UnitID, nil)
+		planned, err := s.planPrepareGroupUnit(ctx, in.GroupID, binding, cp.TargetHead, cp.Steps[idx].UnitID, nil)
 		if err != nil {
 			return latestCPBytes, err
 		}
@@ -1390,13 +1406,13 @@ func (s *DeliveryGroupService) initPrepareGroupCheckpoint(
 	ctx context.Context,
 	groupID string,
 	initial domain.DeliveryGroupDetail,
-	projectRoot string,
+	binding store.DeliveryGroupRepoBinding,
 	opRec store.DeliveryGroupOperationReceipt,
 ) (prepareGroupCheckpoint, []byte, error) {
 	if err := validateGroupOperable(initial); err != nil {
 		return prepareGroupCheckpoint{}, nil, err
 	}
-	targetHead, err := s.workspaces.LookupTargetBranchHead(ctx, projectRoot, initial.Group.TargetBranch)
+	targetHead, err := s.workspaces.LookupTargetBranchHeadVerified(ctx, binding.ProjectRoot, binding.RepoCommonDir, initial.Group.TargetBranch)
 	if err != nil {
 		return prepareGroupCheckpoint{}, nil, err
 	}
@@ -1406,7 +1422,7 @@ func (s *DeliveryGroupService) initPrepareGroupCheckpoint(
 	}
 	unfinishedUnits := make(map[string]bool, len(initial.Units))
 	for _, initUnit := range initial.Units {
-		step, err := s.planPrepareGroupUnit(ctx, groupID, projectRoot, targetHead, initUnit.Unit.ID, unfinishedUnits)
+		step, err := s.planPrepareGroupUnit(ctx, groupID, binding, targetHead, initUnit.Unit.ID, unfinishedUnits)
 		if err != nil {
 			return prepareGroupCheckpoint{}, nil, err
 		}
@@ -1441,12 +1457,21 @@ func hasUnfinishedPrerequisite(sources store.DeliveryUnitSources, unfinishedUnit
 
 func (s *DeliveryGroupService) planPrepareGroupUnit(
 	ctx context.Context,
-	groupID, projectRoot, targetHead, unitID string,
+	groupID string,
+	binding store.DeliveryGroupRepoBinding,
+	targetHead, unitID string,
 	unfinishedUnits map[string]bool,
 ) (prepareGroupStepPlan, error) {
 	sources, err := s.store.DeliveryUnitSources(ctx, groupID, unitID)
 	if err != nil {
 		return prepareGroupStepPlan{}, err
+	}
+	if sources.ProjectRoot != binding.ProjectRoot {
+		return prepareGroupStepPlan{}, domain.Conflict("project repository identity changed")
+	}
+	expectedCommonDir := sources.RepoCommonDir
+	if expectedCommonDir == "" {
+		expectedCommonDir = binding.RepoCommonDir
 	}
 	u := sources.UnitDetail
 	base := prepareGroupStepPlan{
@@ -1486,8 +1511,8 @@ func (s *DeliveryGroupService) planPrepareGroupUnit(
 		return base, nil
 	}
 	if sources.RefIntent == nil && u.Unit.AssemblyState == domain.DeliveryUnitAssemblyAssembled && u.Unit.BaseRevision == targetHead {
-		gitStatus, err := s.workspaces.InspectDeliveryUnitGit(
-			ctx, projectRoot, u.Unit.TargetBranch, u.Unit.DeliveryBranch, u.Unit.BaseRevision, u.Unit.AssembledRevision,
+		gitStatus, err := s.workspaces.InspectDeliveryUnitGitVerified(
+			ctx, sources.ProjectRoot, expectedCommonDir, u.Unit.TargetBranch, u.Unit.DeliveryBranch, u.Unit.BaseRevision, u.Unit.AssembledRevision,
 		)
 		if err != nil {
 			return prepareGroupStepPlan{}, err
@@ -1606,8 +1631,8 @@ func (s *DeliveryGroupService) VerifyUnit(ctx context.Context, in VerifyDelivery
 		return domain.DeliveryUnitDetail{}, err
 	}
 	u := sources.UnitDetail.Unit
-	verifiedGit, err := s.workspaces.VerifyDeliveryUnit(
-		ctx, sources.ProjectRoot, u.TargetBranch, u.DeliveryBranch, u.BaseRevision, u.AssembledRevision, wtMembers,
+	verifiedGit, err := s.workspaces.VerifyDeliveryUnitWithBinding(
+		ctx, sources.ProjectRoot, sources.RepoCommonDir, u.TargetBranch, u.DeliveryBranch, u.BaseRevision, u.AssembledRevision, wtMembers,
 	)
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
@@ -1635,8 +1660,8 @@ func (s *DeliveryGroupService) VerifyUnit(ctx context.Context, in VerifyDelivery
 
 	var updated domain.DeliveryUnitDetail
 	storeKey := deriveUnitIdempotencyKey(in.IdempotencyKey, "record-verify", in.UnitID)
-	err = s.workspaces.WithVerifiedDeliveryUnit(
-		ctx, sources.ProjectRoot, u.TargetBranch, u.DeliveryBranch, u.BaseRevision, u.AssembledRevision, wtMembers,
+	err = s.workspaces.WithVerifiedDeliveryUnitWithBinding(
+		ctx, sources.ProjectRoot, sources.RepoCommonDir, u.TargetBranch, u.DeliveryBranch, u.BaseRevision, u.AssembledRevision, wtMembers, nil,
 		func(_ worktree.VerifiedDeliveryUnitGit) error {
 			res, recErr := s.store.RecordDeliveryUnitVerification(ctx, in.GroupID, in.UnitID, storeKey, store.RecordDeliveryUnitVerificationInput{
 				Actor:           in.Actor,
@@ -1846,13 +1871,21 @@ func (s *DeliveryGroupService) executeLockedUnitDelivery(
 		outErr   error
 	)
 	u := plan.UnitDetail.Unit
+	if plan.ProjectRoot != sources.ProjectRoot ||
+		(plan.RepoCommonDir != "" && sources.RepoCommonDir != "" && plan.RepoCommonDir != sources.RepoCommonDir) {
+		return nil, domain.DeliveryUnitDelivery{}, domain.Conflict("project repository identity changed")
+	}
+	expectedCommonDir := plan.RepoCommonDir
+	if expectedCommonDir == "" {
+		expectedCommonDir = sources.RepoCommonDir
+	}
 	// Lock order matches RevisionDeliveryService:
 	// 1) project workspace lock -> 2) Git verify-only ref locks on target_branch,
 	// delivery_branch, AND all transitive prerequisite delivery branches ->
 	// 3) per-project delivery policy lock.
 	// BeginDeliveryUnitAction commits and closes SQLite before target I/O.
-	lockErr := s.workspaces.WithVerifiedDeliveryUnitAndPrerequisites(
-		ctx, plan.ProjectRoot, u.TargetBranch, u.DeliveryBranch, u.BaseRevision, u.AssembledRevision, wtMembers, wtPrereqs,
+	lockErr := s.workspaces.WithVerifiedDeliveryUnitWithBinding(
+		ctx, plan.ProjectRoot, expectedCommonDir, u.TargetBranch, u.DeliveryBranch, u.BaseRevision, u.AssembledRevision, wtMembers, wtPrereqs,
 		func(_ worktree.VerifiedDeliveryUnitGit) error {
 			return s.store.WithDeliveryPolicyLock(ctx, plan.Group.ProjectID, func() error {
 				claimed, beginErr := s.store.BeginDeliveryUnitAction(ctx, store.BeginDeliveryUnitActionInput{
@@ -2750,6 +2783,22 @@ func findUnitDeliveryForAction(u domain.DeliveryUnitDetail, action domain.Delive
 		}
 	}
 	return domain.DeliveryUnitDelivery{}, false
+}
+
+func readyWorktreeDeliveryMembers(members []store.DeliveryUnitMemberSource) []worktree.DeliverySourceMember {
+	out := make([]worktree.DeliverySourceMember, 0, len(members))
+	for _, m := range members {
+		if !m.HasWorkspace || m.Workspace.State != store.RequestWorkspaceReady {
+			continue
+		}
+		out = append(out, worktree.DeliverySourceMember{
+			RequestID:        m.RequestID,
+			Workspace:        m.Workspace,
+			VerifiedRevision: m.VerifiedRevision,
+			Cards:            m.Cards,
+		})
+	}
+	return out
 }
 
 func toWorktreeDeliveryMembers(members []store.DeliveryUnitMemberSource) ([]worktree.DeliverySourceMember, error) {

@@ -215,19 +215,33 @@ func (w *RequestWorkspaces) WithVerifiedDeliveryTarget(
 // LookupTargetBranchHead reads the current target branch commit SHA under the
 // project lock without mutating repository state.
 func (w *RequestWorkspaces) LookupTargetBranchHead(ctx context.Context, projectRoot, targetBranch string) (string, error) {
+	return w.LookupTargetBranchHeadVerified(ctx, projectRoot, "", targetBranch)
+}
+
+// LookupTargetBranchHeadVerified verifies the pinned source repository
+// common-dir and reads the current target branch commit SHA under the project
+// lock without mutating repository state.
+func (w *RequestWorkspaces) LookupTargetBranchHeadVerified(ctx context.Context, projectRoot, expectedCommonDir, targetBranch string) (string, error) {
 	unlock, err := w.lockPath(ctx, projectRoot)
 	if err != nil {
 		return "", MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	sha, err := w.manager.LookupTargetBranchHead(ctx, projectRoot, targetBranch)
+	sha, err := w.manager.LookupTargetBranchHeadVerified(ctx, projectRoot, expectedCommonDir, targetBranch)
 	return sha, MapWorkspaceAPIError(err)
 }
 
 // LookupTargetBranchHeadLocked reads the current target branch commit SHA
 // while the caller already holds the project workspace lock.
 func (w *RequestWorkspaces) LookupTargetBranchHeadLocked(ctx context.Context, projectRoot, targetBranch string) (string, error) {
-	sha, err := w.manager.LookupTargetBranchHead(ctx, projectRoot, targetBranch)
+	return w.LookupTargetBranchHeadVerifiedLocked(ctx, projectRoot, "", targetBranch)
+}
+
+// LookupTargetBranchHeadVerifiedLocked verifies the pinned source repository
+// common-dir and reads the current target branch commit SHA while the caller
+// already holds the project workspace lock.
+func (w *RequestWorkspaces) LookupTargetBranchHeadVerifiedLocked(ctx context.Context, projectRoot, expectedCommonDir, targetBranch string) (string, error) {
+	sha, err := w.manager.LookupTargetBranchHeadVerified(ctx, projectRoot, expectedCommonDir, targetBranch)
 	return sha, MapWorkspaceAPIError(err)
 }
 
@@ -274,12 +288,22 @@ func (w *RequestWorkspaces) InspectDeliveryUnitGit(
 	ctx context.Context,
 	projectRoot, targetBranch, deliveryBranch, recordedBase, recordedHead string,
 ) (worktree.DeliveryUnitGitStatus, error) {
+	return w.InspectDeliveryUnitGitVerified(ctx, projectRoot, "", targetBranch, deliveryBranch, recordedBase, recordedHead)
+}
+
+// InspectDeliveryUnitGitVerified verifies the pinned source repository
+// common-dir and performs read-only live Git drift inspection for one delivery
+// unit under the project lock.
+func (w *RequestWorkspaces) InspectDeliveryUnitGitVerified(
+	ctx context.Context,
+	projectRoot, expectedCommonDir, targetBranch, deliveryBranch, recordedBase, recordedHead string,
+) (worktree.DeliveryUnitGitStatus, error) {
 	unlock, err := w.lockPath(ctx, projectRoot)
 	if err != nil {
 		return worktree.DeliveryUnitGitStatus{}, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	status, err := w.manager.InspectDeliveryUnitGit(ctx, projectRoot, targetBranch, deliveryBranch, recordedBase, recordedHead)
+	status, err := w.manager.InspectDeliveryUnitGitVerified(ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, recordedBase, recordedHead)
 	return status, MapWorkspaceAPIError(err)
 }
 
@@ -289,8 +313,29 @@ func (w *RequestWorkspaces) InspectDeliveryUnitGitLocked(
 	ctx context.Context,
 	projectRoot, targetBranch, deliveryBranch, recordedBase, recordedHead string,
 ) (worktree.DeliveryUnitGitStatus, error) {
-	status, err := w.manager.InspectDeliveryUnitGit(ctx, projectRoot, targetBranch, deliveryBranch, recordedBase, recordedHead)
+	return w.InspectDeliveryUnitGitVerifiedLocked(ctx, projectRoot, "", targetBranch, deliveryBranch, recordedBase, recordedHead)
+}
+
+// InspectDeliveryUnitGitVerifiedLocked verifies the pinned source repository
+// common-dir and performs read-only live Git drift inspection while the caller
+// already holds the project lock.
+func (w *RequestWorkspaces) InspectDeliveryUnitGitVerifiedLocked(
+	ctx context.Context,
+	projectRoot, expectedCommonDir, targetBranch, deliveryBranch, recordedBase, recordedHead string,
+) (worktree.DeliveryUnitGitStatus, error) {
+	status, err := w.manager.InspectDeliveryUnitGitVerified(ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, recordedBase, recordedHead)
 	return status, MapWorkspaceAPIError(err)
+}
+
+// VerifyDeliveryGroupRepoLocked checks that projectRoot's canonical Git
+// common-dir matches expectedCommonDir (when non-empty) and matches every
+// ready member's pinned workspace identity while holding WithProjectLock.
+func (w *RequestWorkspaces) VerifyDeliveryGroupRepoLocked(
+	ctx context.Context,
+	projectRoot, expectedCommonDir string,
+	members []worktree.DeliverySourceMember,
+) error {
+	return MapWorkspaceAPIError(w.manager.VerifyDeliveryGroupRepoIdentity(ctx, projectRoot, expectedCommonDir, members))
 }
 
 // WithProjectLock serializes a multi-step local Git + SQLite preparation
@@ -316,10 +361,16 @@ func (w *RequestWorkspaces) AssembleDeliveryUnitLocked(
 	return res, MapWorkspaceAPIError(err)
 }
 
-// ReconcileDeliveryUnitRefIntentLocked reconciles a persisted crash-recovery
-// ref transition intent while the caller already holds WithProjectLock.
-func (w *RequestWorkspaces) ReconcileDeliveryUnitRefIntentLocked(ctx context.Context, projectRoot string, intent store.DeliveryUnitRefIntent) error {
-	return MapWorkspaceAPIError(w.manager.ReconcileDeliveryUnitRefIntent(ctx, projectRoot, intent))
+// ReconcileDeliveryUnitRefIntentLocked verifies the pinned source repository
+// identity and reconciles a persisted crash-recovery ref transition intent
+// while the caller already holds WithProjectLock.
+func (w *RequestWorkspaces) ReconcileDeliveryUnitRefIntentLocked(
+	ctx context.Context,
+	projectRoot, expectedCommonDir string,
+	members []worktree.DeliverySourceMember,
+	intent store.DeliveryUnitRefIntent,
+) error {
+	return MapWorkspaceAPIError(w.manager.ReconcileDeliveryUnitRefIntentVerified(ctx, projectRoot, expectedCommonDir, members, intent))
 }
 
 // AssembleDeliveryUnit serializes isolated local Git preparation for one
@@ -347,12 +398,23 @@ func (w *RequestWorkspaces) VerifyDeliveryUnit(
 	projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead string,
 	members []worktree.DeliverySourceMember,
 ) (worktree.VerifiedDeliveryUnitGit, error) {
+	return w.VerifyDeliveryUnitWithBinding(ctx, projectRoot, "", targetBranch, deliveryBranch, expectedBase, expectedHead, members)
+}
+
+// VerifyDeliveryUnitWithBinding verifies the pinned source repository
+// common-dir and validates target branch base, delivery branch tip, ancestry,
+// and member request worktrees under the project lock.
+func (w *RequestWorkspaces) VerifyDeliveryUnitWithBinding(
+	ctx context.Context,
+	projectRoot, expectedCommonDir, targetBranch, deliveryBranch, expectedBase, expectedHead string,
+	members []worktree.DeliverySourceMember,
+) (worktree.VerifiedDeliveryUnitGit, error) {
 	unlock, err := w.lockPath(ctx, projectRoot)
 	if err != nil {
 		return worktree.VerifiedDeliveryUnitGit{}, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	verified, err := w.manager.VerifyDeliveryUnit(ctx, projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead, members)
+	verified, err := w.manager.VerifyDeliveryUnitWithBinding(ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, expectedBase, expectedHead, members, nil)
 	return verified, MapWorkspaceAPIError(err)
 }
 
@@ -361,7 +423,7 @@ func (w *RequestWorkspaces) VerifyDeliveryUnit(
 // branch tips or symbolic refs.
 func (w *RequestWorkspaces) ReconcileDeliveryUnitRefIntent(ctx context.Context, projectRoot string, intent store.DeliveryUnitRefIntent) error {
 	return w.WithProjectLock(ctx, projectRoot, func() error {
-		return w.ReconcileDeliveryUnitRefIntentLocked(ctx, projectRoot, intent)
+		return w.ReconcileDeliveryUnitRefIntentLocked(ctx, projectRoot, "", nil, intent)
 	})
 }
 
@@ -374,8 +436,8 @@ func (w *RequestWorkspaces) WithVerifiedDeliveryUnit(
 	members []worktree.DeliverySourceMember,
 	apply func(worktree.VerifiedDeliveryUnitGit) error,
 ) error {
-	return w.WithVerifiedDeliveryUnitAndPrerequisites(
-		ctx, projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead, members, nil, apply,
+	return w.WithVerifiedDeliveryUnitWithBinding(
+		ctx, projectRoot, "", targetBranch, deliveryBranch, expectedBase, expectedHead, members, nil, apply,
 	)
 }
 
@@ -390,13 +452,30 @@ func (w *RequestWorkspaces) WithVerifiedDeliveryUnitAndPrerequisites(
 	prereqs []worktree.DeliveryUnitPrerequisiteRef,
 	apply func(worktree.VerifiedDeliveryUnitGit) error,
 ) error {
+	return w.WithVerifiedDeliveryUnitWithBinding(
+		ctx, projectRoot, "", targetBranch, deliveryBranch, expectedBase, expectedHead, members, prereqs, apply,
+	)
+}
+
+// WithVerifiedDeliveryUnitWithBinding verifies the pinned source repository
+// common-dir and serializes live Git verification of the target unit AND its
+// entire transitive prerequisite dependency chain under the project lock,
+// invoking apply while holding verify-only Git ref locks on target_branch,
+// delivery_branch, and every prerequisite delivery branch.
+func (w *RequestWorkspaces) WithVerifiedDeliveryUnitWithBinding(
+	ctx context.Context,
+	projectRoot, expectedCommonDir, targetBranch, deliveryBranch, expectedBase, expectedHead string,
+	members []worktree.DeliverySourceMember,
+	prereqs []worktree.DeliveryUnitPrerequisiteRef,
+	apply func(worktree.VerifiedDeliveryUnitGit) error,
+) error {
 	unlock, err := w.lockPath(ctx, projectRoot)
 	if err != nil {
 		return MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	verified, err := w.manager.VerifyDeliveryUnitWithPrerequisites(
-		ctx, projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead, members, prereqs,
+	verified, err := w.manager.VerifyDeliveryUnitWithBinding(
+		ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, expectedBase, expectedHead, members, prereqs,
 	)
 	if err != nil {
 		return MapWorkspaceAPIError(err)

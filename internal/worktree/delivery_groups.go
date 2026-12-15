@@ -53,6 +53,7 @@ type DeliverySourceMember struct {
 // ExpectedConflictBase must match the live target branch tip.
 type AssembleDeliveryUnitInput struct {
 	ProjectRoot              string
+	ExpectedRepoCommonDir    string
 	TargetBranch             string
 	DeliveryBranch           string
 	ExpectedPreviousRevision string
@@ -121,16 +122,93 @@ func DeliveryUnitBranchName(groupID, unitKey string) (string, error) {
 	return name, nil
 }
 
+// VerifyDeliveryGroupRepoIdentity verifies that projectRoot is a canonical,
+// non-symlink Git checkout whose canonical common-dir matches expectedCommonDir
+// (when non-empty) and matches every ready member's pinned workspace identity
+// and recorded commit objects. Errors wrap ErrRepositoryMismatch/ErrInvalidRepository
+// without exposing host filesystem paths.
+func (m Manager) VerifyDeliveryGroupRepoIdentity(
+	ctx context.Context,
+	projectRoot, expectedCommonDir string,
+	members []DeliverySourceMember,
+) error {
+	_, err := verifyPinnedRepoIdentity(ctx, projectRoot, expectedCommonDir, members)
+	return err
+}
+
+func verifyPinnedRepoIdentity(
+	ctx context.Context,
+	projectRoot, expectedCommonDir string,
+	members []DeliverySourceMember,
+) (repoIdentity, error) {
+	if err := validateProjectRootPath(projectRoot); err != nil {
+		return repoIdentity{}, err
+	}
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	if err != nil {
+		return repoIdentity{}, err
+	}
+	if expectedCommonDir != "" {
+		if err := local.CheckNoSymlinks(expectedCommonDir); err != nil || repo.commonDir != expectedCommonDir {
+			return repoIdentity{}, fmt.Errorf("%w: pinned source repository common-dir mismatch", ErrRepositoryMismatch)
+		}
+	}
+	for _, member := range members {
+		if err := verifyMemberRepoIdentity(ctx, projectRoot, expectedCommonDir, repo, member); err != nil {
+			return repoIdentity{}, err
+		}
+	}
+	return repo, nil
+}
+
+func verifyMemberRepoIdentity(
+	ctx context.Context,
+	projectRoot, expectedCommonDir string,
+	repo repoIdentity,
+	member DeliverySourceMember,
+) error {
+	if member.Workspace.ProjectRoot != "" && member.Workspace.ProjectRoot != projectRoot {
+		return fmt.Errorf("%w: member workspace belongs to a different source repository", ErrRepositoryMismatch)
+	}
+	if member.Workspace.RepoCommonDir != "" {
+		if member.Workspace.RepoCommonDir != repo.commonDir || (expectedCommonDir != "" && member.Workspace.RepoCommonDir != expectedCommonDir) {
+			return fmt.Errorf("%w: member workspace common-dir does not match pinned source repository", ErrRepositoryMismatch)
+		}
+	}
+	if member.Workspace.BaseRevision != "" {
+		ok, err := isCommitObject(ctx, defaultGitTimeout, projectRoot, member.Workspace.BaseRevision, repo.objectFormat)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: pinned source repository is missing member base revision", ErrRepositoryMismatch)
+		}
+	}
+	if member.VerifiedRevision != "" {
+		ok, err := isCommitObject(ctx, defaultGitTimeout, projectRoot, member.VerifiedRevision, repo.objectFormat)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: pinned source repository is missing member verified revision", ErrRepositoryMismatch)
+		}
+	}
+	return nil
+}
+
 // LookupTargetBranchHead reads the current commit SHA of refs/heads/<branch>
 // without mutating repository state.
 func (m Manager) LookupTargetBranchHead(ctx context.Context, projectRoot, targetBranch string) (string, error) {
+	return m.LookupTargetBranchHeadVerified(ctx, projectRoot, "", targetBranch)
+}
+
+// LookupTargetBranchHeadVerified verifies the pinned repository common-dir and
+// reads the current commit SHA of refs/heads/<branch> without mutating state.
+func (m Manager) LookupTargetBranchHeadVerified(ctx context.Context, projectRoot, expectedCommonDir, targetBranch string) (string, error) {
 	if !domain.ValidDeliveryBranchName(targetBranch) {
 		return "", fmt.Errorf("%w: invalid target branch name", ErrInvalidInput)
 	}
-	if err := validateProjectRootPath(projectRoot); err != nil {
-		return "", err
-	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	repo, err := verifyPinnedRepoIdentity(ctx, projectRoot, expectedCommonDir, nil)
 	if err != nil {
 		return "", err
 	}
@@ -270,13 +348,23 @@ func parseNameStatusZPaths(out []byte) []string {
 // transition intent against the live direct Git ref without touching any
 // foreign tip or symbolic ref.
 func (m Manager) ReconcileDeliveryUnitRefIntent(ctx context.Context, projectRoot string, intent store.DeliveryUnitRefIntent) error {
+	return m.ReconcileDeliveryUnitRefIntentVerified(ctx, projectRoot, "", nil, intent)
+}
+
+// ReconcileDeliveryUnitRefIntentVerified verifies the pinned source repository
+// identity and ready member bindings before reading or reconciling a persisted
+// crash-recovery ref transition intent, refusing any ref mutation if the
+// repository was replaced or the branch is checked out in a worktree.
+func (m Manager) ReconcileDeliveryUnitRefIntentVerified(
+	ctx context.Context,
+	projectRoot, expectedCommonDir string,
+	members []DeliverySourceMember,
+	intent store.DeliveryUnitRefIntent,
+) error {
 	if !strings.HasPrefix(intent.DeliveryBranch, DeliveryUnitBranchPrefix) || !domain.ValidDeliveryBranchName(intent.DeliveryBranch) {
 		return fmt.Errorf("%w: invalid delivery branch in ref intent", ErrInvalidInput)
 	}
-	if err := validateProjectRootPath(projectRoot); err != nil {
-		return err
-	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	repo, err := verifyPinnedRepoIdentity(ctx, projectRoot, expectedCommonDir, members)
 	if err != nil {
 		return err
 	}
@@ -320,13 +408,16 @@ func reconcileDeleteIntent(ctx context.Context, projectRoot string, intent store
 // InspectDeliveryUnitGit performs read-only inspection of live target and
 // delivery branch refs to detect base drift or branch tampering.
 func (m Manager) InspectDeliveryUnitGit(ctx context.Context, projectRoot, targetBranch, deliveryBranch, recordedBase, recordedHead string) (DeliveryUnitGitStatus, error) {
+	return m.InspectDeliveryUnitGitVerified(ctx, projectRoot, "", targetBranch, deliveryBranch, recordedBase, recordedHead)
+}
+
+// InspectDeliveryUnitGitVerified verifies the pinned repository common-dir and
+// performs read-only inspection of live target and delivery branch refs.
+func (m Manager) InspectDeliveryUnitGitVerified(ctx context.Context, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, recordedBase, recordedHead string) (DeliveryUnitGitStatus, error) {
 	if !domain.ValidDeliveryBranchName(targetBranch) {
 		return DeliveryUnitGitStatus{}, fmt.Errorf("%w: invalid target branch name", ErrInvalidInput)
 	}
-	if err := validateProjectRootPath(projectRoot); err != nil {
-		return DeliveryUnitGitStatus{}, err
-	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	repo, err := verifyPinnedRepoIdentity(ctx, projectRoot, expectedCommonDir, nil)
 	if err != nil {
 		return DeliveryUnitGitStatus{}, err
 	}
@@ -470,18 +561,32 @@ func (m Manager) VerifyDeliveryUnitWithPrerequisites(
 	members []DeliverySourceMember,
 	prereqs []DeliveryUnitPrerequisiteRef,
 ) (VerifiedDeliveryUnitGit, error) {
+	return m.VerifyDeliveryUnitWithBinding(ctx, projectRoot, "", targetBranch, deliveryBranch, expectedBase, expectedHead, members, prereqs)
+}
+
+// VerifyDeliveryUnitWithBinding verifies the pinned repository common-dir and
+// validates the target delivery unit AND every transitive prerequisite delivery
+// unit in its dependency chain.
+func (m Manager) VerifyDeliveryUnitWithBinding(
+	ctx context.Context,
+	projectRoot, expectedCommonDir, targetBranch, deliveryBranch, expectedBase, expectedHead string,
+	members []DeliverySourceMember,
+	prereqs []DeliveryUnitPrerequisiteRef,
+) (VerifiedDeliveryUnitGit, error) {
 	if err := validateDeliveryBranchPair(targetBranch, deliveryBranch); err != nil {
 		return VerifiedDeliveryUnitGit{}, err
 	}
 	if len(members) == 0 {
 		return VerifiedDeliveryUnitGit{}, fmt.Errorf("%w: at least one unit member required", ErrInvalidInput)
 	}
-	if err := validateProjectRootPath(projectRoot); err != nil {
-		return VerifiedDeliveryUnitGit{}, err
-	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	repo, err := verifyPinnedRepoIdentity(ctx, projectRoot, expectedCommonDir, members)
 	if err != nil {
 		return VerifiedDeliveryUnitGit{}, err
+	}
+	for _, p := range prereqs {
+		if _, err := verifyPinnedRepoIdentity(ctx, projectRoot, expectedCommonDir, p.Members); err != nil {
+			return VerifiedDeliveryUnitGit{}, err
+		}
 	}
 	if !validSHAForFormat(expectedBase, repo.objectFormat) || !validSHAForFormat(expectedHead, repo.objectFormat) {
 		return VerifiedDeliveryUnitGit{}, fmt.Errorf("%w: canonical base and assembled SHAs required", ErrInvalidInput)
@@ -701,10 +806,7 @@ func (m Manager) validateAssemblyInputs(ctx context.Context, in AssembleDelivery
 	if len(in.Members) == 0 {
 		return repoIdentity{}, "", "", false, fmt.Errorf("%w: at least one member request required", ErrInvalidInput)
 	}
-	if err := validateProjectRootPath(in.ProjectRoot); err != nil {
-		return repoIdentity{}, "", "", false, err
-	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, in.ProjectRoot)
+	repo, err := verifyPinnedRepoIdentity(ctx, in.ProjectRoot, in.ExpectedRepoCommonDir, in.Members)
 	if err != nil {
 		return repoIdentity{}, "", "", false, err
 	}
@@ -1188,6 +1290,9 @@ func deleteBranchRefIfMatch(ctx context.Context, projectRoot, branch, expectRev 
 	if err := ensureDirectBranchRef(ctx, projectRoot, branch); err != nil {
 		return err
 	}
+	if err := checkDeliveryBranchAvailable(ctx, projectRoot, branch); err != nil {
+		return err
+	}
 	_, _, err := gitRunDelivery(ctx, defaultGitTimeout, projectRoot, "",
 		"update-ref", "--no-deref", "-d", "refs/heads/"+branch, expectRev)
 	return err
@@ -1204,6 +1309,9 @@ func rollbackBranchRefErr(ctx context.Context, projectRoot, branch, createdRev, 
 		return fmt.Errorf("%w: refusing to rollback non-delivery branch %s", ErrInvalidInput, branch)
 	}
 	if err := ensureDirectBranchRef(ctx, projectRoot, branch); err != nil {
+		return err
+	}
+	if err := checkDeliveryBranchAvailable(ctx, projectRoot, branch); err != nil {
 		return err
 	}
 	if !prevExists {

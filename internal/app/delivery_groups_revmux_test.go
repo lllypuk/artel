@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1447,6 +1448,481 @@ func TestDeliveryGroupAutoDecisionBlockedDuringPendingRefIntentAfterRealCrash(t 
 	})
 	if err != nil || len(rep.Units) != 2 || rep.Units[0].Outcome != "assembled" || rep.Units[1].Outcome != "assembled" {
 		t.Fatalf("expected original preparation to recover cleanly after restart, got %+v err=%v", rep, err)
+	}
+}
+
+func initSeparateGitRepo(t *testing.T, dir, fileName, content string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDeliveryGit(t, dir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, fileName), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runDeliveryGit(t, dir, "add", "--", fileName)
+	runDeliveryGit(t, dir, "commit", "-m", "init "+fileName)
+	return runDeliveryGit(t, dir, "rev-parse", "refs/heads/main")
+}
+
+func TestDeliveryGroupPinnedSourceRepoRecoveryDeliveryAndTamperRejection(t *testing.T) {
+	// Observable failures (adversarial-1):
+	// 1) After changing project root_path from X to Y, crash recovery or ordinary
+	//    preparation/delivery read mutable projects.root_path (Y) instead of the
+	//    group's pinned source repo (X), risking clearing intents from Y's view or
+	//    mutating Y while leaving crashed refs stranded in X.
+	// 2) Replacing directory X on disk with a different Git repository was not
+	//    rejected before reconciling/clearing delivery_unit_ref_intents, or leaked
+	//    host filesystem paths in error messages.
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{
+		"shared.txt": "base in X\n",
+	})
+	env.enableProjectPRPolicy(true, true)
+	reqA := env.createAndCloseRequest("Pinned X A", "a.txt", "from X\n")
+
+	gCrash := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{{RequestID: reqA.requestID}})
+	gNormal := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{{RequestID: reqA.requestID}})
+	gTamper := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{{RequestID: reqA.requestID}})
+
+	uCrash := gCrash.Units[0]
+	uTamper := gTamper.Units[0]
+	branchCrash := "artel/delivery/" + gCrash.Group.ID + "/" + uCrash.Unit.UnitKey
+	branchTamper := "artel/delivery/" + gTamper.Group.ID + "/" + uTamper.Unit.UnitKey
+
+	// Close parent DB and crash real child processes after update-ref in X.
+	if err := env.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runCrashHelperSubprocess(t, "prepare-unit-after-ref", env.dbPath, env.dataDir, gCrash.Group.ID, uCrash.Unit.ID, uuid.NewV4().String(), uCrash.Unit.Version)
+	runCrashHelperSubprocess(t, "prepare-unit-after-ref", env.dbPath, env.dataDir, gTamper.Group.ID, uTamper.Unit.ID, uuid.NewV4().String(), uTamper.Unit.Version)
+
+	// Create a distinct temp Git repository Y and switch project root_path from X -> Y.
+	repoY := filepath.Join(t.TempDir(), "repo-y")
+	initSeparateGitRepo(t, repoY, "y.txt", "repo Y\n")
+	refsYBefore := runDeliveryGit(t, repoY, "show-ref")
+
+	restarted, err := store.Open(t.Context(), env.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	if err := restarted.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.New(restarted).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+env.projectID, app.Command{
+		Action:          app.EditProject,
+		ProjectID:       env.projectID,
+		ExpectedVersion: 1,
+		RootPath:        &repoY,
+	}); err != nil {
+		t.Fatalf("update project root_path X -> Y: %v", err)
+	}
+
+	recipient := newRecordingUnitTestRecipient()
+	ws := app.NewRequestWorkspaces(restarted, env.dataDir)
+	svc := app.NewDeliveryGroupService(restarted, ws, app.WithDeliveryUnitTarget(recipient))
+
+	// 1. Crash recovery on gCrash MUST run in pinned X while leaving Y untouched.
+	recovered, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: gCrash.Group.ID, UnitID: uCrash.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: uCrash.Unit.Version,
+	})
+	if err != nil || recovered.Unit.AssemblyState != domain.DeliveryUnitAssemblyAssembled {
+		t.Fatalf("expected crash recovery in pinned X after root_path changed to Y, got %+v err=%v", recovered.Unit, err)
+	}
+	if got := runDeliveryGit(t, env.repoDir, "rev-parse", "refs/heads/"+branchCrash); got != recovered.Unit.AssembledRevision {
+		t.Fatalf("expected recovered branch in X at %s, got %s", recovered.Unit.AssembledRevision, got)
+	}
+
+	// 2. Ordinary PrepareGroup + DeliverGroup on gNormal MUST run in X and invoke test recipient, leaving Y untouched.
+	mustPrepareGroup(t, svc, gNormal.Group.ID)
+	delRep, err := svc.DeliverGroup(t.Context(), app.DeliverDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: gNormal.Group.ID,
+		IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionCreatePullRequest,
+	})
+	if err != nil || len(delRep.Units) != 1 || delRep.Units[0].Outcome != "succeeded" || recipient.count() != 1 {
+		t.Fatalf("expected normal delivery in pinned X after root_path changed to Y, got %+v calls=%d err=%v", delRep.Units, recipient.count(), err)
+	}
+	if refsYAfter := runDeliveryGit(t, repoY, "show-ref"); refsYAfter != refsYBefore {
+		t.Fatalf("Y repository must remain untouched: before=%q after=%q", refsYBefore, refsYAfter)
+	}
+
+	// 3. Tamper with X on disk: move X aside and place a distinct Git repo at path X.
+	// Recovery MUST fail closed without mutating Git, without clearing RefIntent, and without leaking paths.
+	verifyTamperedRepoXRejectedWithoutMutationOrIntentClear(t, restarted, svc, env.repoDir, repoY, gTamper.Group.ID, uTamper, branchTamper)
+}
+
+func verifyTamperedRepoXRejectedWithoutMutationOrIntentClear(
+	t *testing.T,
+	restarted *store.Store,
+	svc *app.DeliveryGroupService,
+	repoX, repoY, groupID string,
+	uTamper domain.DeliveryUnitDetail,
+	branchTamper string,
+) {
+	t.Helper()
+	backupX := repoX + ".orig"
+	if err := os.Rename(repoX, backupX); err != nil {
+		t.Fatal(err)
+	}
+	restored := false
+	t.Cleanup(func() {
+		if !restored {
+			_ = os.RemoveAll(repoX)
+			_ = os.Rename(backupX, repoX)
+		}
+	})
+	initSeparateGitRepo(t, repoX, "impostor.txt", "impostor\n")
+	impostorRefsBefore := runDeliveryGit(t, repoX, "show-ref")
+
+	_, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: uTamper.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: uTamper.Unit.Version,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	if strings.Contains(err.Error(), repoX) || strings.Contains(err.Error(), repoY) || strings.Contains(err.Error(), ".git") {
+		t.Fatalf("repo mismatch error must not leak host filesystem paths: %q", err.Error())
+	}
+	if impostorRefsAfter := runDeliveryGit(t, repoX, "show-ref"); impostorRefsAfter != impostorRefsBefore {
+		t.Fatalf("impostor repo at X must not be mutated: before=%q after=%q", impostorRefsBefore, impostorRefsAfter)
+	}
+	srcStillPending, err := restarted.DeliveryUnitSources(t.Context(), groupID, uTamper.Unit.ID)
+	if err != nil || srcStillPending.RefIntent == nil || srcStillPending.RefIntent.Operation != store.DeliveryUnitRefIntentPublish {
+		t.Fatalf("tampered X must never clear delivery_unit_ref_intents, got %+v err=%v", srcStillPending.RefIntent, err)
+	}
+
+	// Restore real X -> recovery on gTamper now completes cleanly.
+	if err := os.RemoveAll(repoX); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(backupX, repoX); err != nil {
+		t.Fatal(err)
+	}
+	restored = true
+	tamperRecovered, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: uTamper.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: uTamper.Unit.Version,
+	})
+	if err != nil || tamperRecovered.Unit.AssemblyState != domain.DeliveryUnitAssemblyAssembled {
+		t.Fatalf("expected recovery after restoring real X, got %+v err=%v", tamperRecovered.Unit, err)
+	}
+	if got := runDeliveryGit(t, repoX, "rev-parse", "refs/heads/"+branchTamper); got != tamperRecovered.Unit.AssembledRevision {
+		t.Fatalf("expected recovered tamper branch in X at %s, got %s", tamperRecovered.Unit.AssembledRevision, got)
+	}
+}
+
+func attachOwnerWorktreeWithStagedChange(t *testing.T, repoDir, branch string) (string, string, func()) {
+	t.Helper()
+	ownerDir := filepath.Join(t.TempDir(), "owner-wt")
+	runDeliveryGit(t, repoDir, "worktree", "add", ownerDir, branch)
+	head := runDeliveryGit(t, ownerDir, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(ownerDir, "owner-wip.txt"), []byte("staged wip\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runDeliveryGit(t, ownerDir, "add", "--", "owner-wip.txt")
+	detach := func() {
+		runDeliveryGit(t, repoDir, "worktree", "remove", "--force", ownerDir)
+	}
+	return ownerDir, head, detach
+}
+
+func assertOwnerWorktreePreserved(t *testing.T, repoDir, ownerDir, branch, wantHead string) {
+	t.Helper()
+	if got := runDeliveryGit(t, ownerDir, "rev-parse", "HEAD"); got != wantHead {
+		t.Fatalf("owner worktree HEAD mutated: got %s want %s", got, wantHead)
+	}
+	if got := runDeliveryGit(t, repoDir, "rev-parse", "refs/heads/"+branch); got != wantHead {
+		t.Fatalf("checked-out branch %s mutated: got %s want %s", branch, got, wantHead)
+	}
+	status := runDeliveryGit(t, ownerDir, "status", "--porcelain")
+	if !strings.Contains(status, "A  owner-wip.txt") {
+		t.Fatalf("owner worktree staged index lost: status=%q", status)
+	}
+}
+
+func TestDeliveryUnitRecoveryAndDeferredDeletePreserveOwnerCheckedOutWorktree(t *testing.T) {
+	// Observable failure (adversarial-4): reconcilePublishIntent,
+	// reconcileDeleteIntent, rollbackBranchRefErr, and deleteBranchRefIfMatch did
+	// not check checkDeliveryBranchAvailable before update-ref; if an owner opened
+	// the delivery branch in a linked worktree after a crash (first write,
+	// replacement, or conflict deletion), recovery silently mutated/deleted the
+	// checked-out branch and corrupted the owner's HEAD and staged index.
+	verifyCheckedOutWorktreeBlocksFirstWriteRecovery(t)
+	verifyCheckedOutWorktreeBlocksReplacementRecovery(t)
+	verifyCheckedOutWorktreeBlocksDeferredConflictDelete(t)
+}
+
+func verifyCheckedOutWorktreeBlocksFirstWriteRecovery(t *testing.T) {
+	t.Helper()
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{"shared.txt": "base\n"})
+	reqA := env.createAndCloseRequest("CheckedOut First A", "a.txt", "A\n")
+	g := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{{RequestID: reqA.requestID}})
+	u := g.Units[0]
+	branch := "artel/delivery/" + g.Group.ID + "/" + u.Unit.UnitKey
+
+	if err := env.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runCrashHelperSubprocess(t, "prepare-unit-after-ref", env.dbPath, env.dataDir, g.Group.ID, u.Unit.ID, uuid.NewV4().String(), u.Unit.Version)
+
+	restarted, err := store.Open(t.Context(), env.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	if err := restarted.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	svc := app.NewDeliveryGroupService(restarted, app.NewRequestWorkspaces(restarted, env.dataDir))
+
+	ownerDir, crashedHead, detach := attachOwnerWorktreeWithStagedChange(t, env.repoDir, branch)
+	_, err = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: g.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	assertOwnerWorktreePreserved(t, env.repoDir, ownerDir, branch, crashedHead)
+	src, err := restarted.DeliveryUnitSources(t.Context(), g.Group.ID, u.Unit.ID)
+	if err != nil || src.RefIntent == nil || src.RefIntent.Operation != store.DeliveryUnitRefIntentPublish {
+		t.Fatalf("first-write publish intent must stay preserved while branch is checked out, got %+v err=%v", src.RefIntent, err)
+	}
+
+	detach()
+	recovered, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: g.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version,
+	})
+	if err != nil || recovered.Unit.AssemblyState != domain.DeliveryUnitAssemblyAssembled {
+		t.Fatalf("first-write recovery should succeed once owner worktree detaches, got %+v err=%v", recovered.Unit, err)
+	}
+}
+
+func verifyCheckedOutWorktreeBlocksReplacementRecovery(t *testing.T) {
+	t.Helper()
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{"shared.txt": "base\n"})
+	reqA := env.createAndCloseRequest("CheckedOut Replace A", "a.txt", "A\n")
+	svc := app.NewDeliveryGroupService(env.store, env.workspaces)
+	g := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{{RequestID: reqA.requestID}})
+	u := mustPrepareGroup(t, svc, g.Group.ID).Group.Units[0]
+	branch := u.Unit.DeliveryBranch
+	base1 := env.commitOnMain("unrelated.txt", "main moved\n", "advance main")
+
+	if err := env.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runCrashHelperSubprocess(t, "prepare-unit-after-ref", env.dbPath, env.dataDir, g.Group.ID, u.Unit.ID, uuid.NewV4().String(), u.Unit.Version)
+
+	restarted, err := store.Open(t.Context(), env.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	if err := restarted.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restartedSvc := app.NewDeliveryGroupService(restarted, app.NewRequestWorkspaces(restarted, env.dataDir))
+
+	ownerDir, crashedNewHead, detach := attachOwnerWorktreeWithStagedChange(t, env.repoDir, branch)
+	_, err = restartedSvc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: g.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	assertOwnerWorktreePreserved(t, env.repoDir, ownerDir, branch, crashedNewHead)
+	src, err := restarted.DeliveryUnitSources(t.Context(), g.Group.ID, u.Unit.ID)
+	if err != nil || src.RefIntent == nil || src.RefIntent.Operation != store.DeliveryUnitRefIntentPublish || src.RefIntent.PreviousRevision != u.Unit.AssembledRevision {
+		t.Fatalf("replacement publish intent must stay preserved while branch is checked out, got %+v err=%v", src.RefIntent, err)
+	}
+
+	detach()
+	recovered, err := restartedSvc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: g.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version,
+	})
+	if err != nil || recovered.Unit.AssemblyState != domain.DeliveryUnitAssemblyAssembled || recovered.Unit.BaseRevision != base1 {
+		t.Fatalf("replacement recovery should succeed on base1 once owner worktree detaches, got %+v err=%v", recovered.Unit, err)
+	}
+}
+
+func verifyCheckedOutWorktreeBlocksDeferredConflictDelete(t *testing.T) {
+	t.Helper()
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{"shared.txt": "base\n"})
+	reqA := env.createAndCloseRequest("CheckedOut Conflict A", "shared.txt", "from A\n")
+	svc := app.NewDeliveryGroupService(env.store, env.workspaces)
+	g := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{{RequestID: reqA.requestID}})
+	u := mustPrepareGroup(t, svc, g.Group.ID).Group.Units[0]
+	branch := u.Unit.DeliveryBranch
+	oldHead := u.Unit.AssembledRevision
+	origVer := u.Unit.Version
+
+	env.commitOnMain("shared.txt", "conflicting main\n", "conflict on main")
+	lockPath := createRefLockFile(t, env.repoDir, branch)
+	prepKey := uuid.NewV4().String()
+	_, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: g.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: prepKey, ExpectedVersion: origVer,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner opens the stale branch in a linked worktree before deferred delete runs.
+	ownerDir, checkedOutHead, detach := attachOwnerWorktreeWithStagedChange(t, env.repoDir, branch)
+	_, err = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: g.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: prepKey, ExpectedVersion: origVer,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	assertOwnerWorktreePreserved(t, env.repoDir, ownerDir, branch, checkedOutHead)
+	src, err := env.store.DeliveryUnitSources(t.Context(), g.Group.ID, u.Unit.ID)
+	if err != nil || src.RefIntent == nil || src.RefIntent.Operation != store.DeliveryUnitRefIntentDelete {
+		t.Fatalf("conflict delete intent must stay preserved while branch is checked out, got %+v err=%v", src.RefIntent, err)
+	}
+
+	detach()
+	repaired, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: g.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: prepKey, ExpectedVersion: origVer,
+	})
+	if err != nil || repaired.Unit.AssemblyState != domain.DeliveryUnitAssemblyConflict || repaired.Unit.Version != origVer+1 {
+		t.Fatalf("deferred conflict delete should succeed without version bump once owner worktree detaches, got %+v err=%v", repaired.Unit, err)
+	}
+	assertBranchDeleted(t, env.repoDir, branch, oldHead)
+}
+
+func TestDeliveryUnitModeRevokedBetweenPrecheckAndCommitRollsBackRefAndAllowsAutoReplacement(t *testing.T) {
+	// Observable failure (adversarial-3): if project grouping policy revokes a
+	// mode deterministically between PrepareUnit's precheck and
+	// RecordDeliveryUnitAssembly (after git update-ref already created or
+	// replaced the delivery branch), the newly created branch must be deleted, a
+	// replaced branch must be restored to its prior tip, SQLite state and ref
+	// intents must stay clean, and an auto group must allow replacing its
+	// decision with a still-permitted shape.
+	verifyModeRevokedRollsBackNewAutoBranchAndAllowsReplacement(t)
+	verifyModeRevokedRollsBackReplacedBranch(t)
+}
+
+func verifyModeRevokedRollsBackNewAutoBranchAndAllowsReplacement(t *testing.T) {
+	t.Helper()
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{"shared.txt": "base\n"})
+	reqA := env.createAndCloseRequest("Revoke Auto A", "a.txt", "A\n")
+	reqB := env.createAndCloseRequest("Revoke Auto B", "b.txt", "B\n")
+	g := env.createGroup(domain.DeliveryGroupingModeAuto, []domain.DeliveryGroupMemberSpec{
+		{RequestID: reqA.requestID},
+		{RequestID: reqB.requestID},
+	})
+	if _, err := env.store.RecordDeliveryGroupDecision(t.Context(), g.Group.ID, uuid.NewV4().String(), store.RecordDeliveryGroupDecisionInput{
+		Actor: domain.RequestOwner, ExpectedVersion: g.Group.Version,
+		DecidedBy: domain.DeliveryDecisionSourceOwner, Strategy: domain.DeliveryGroupingStrategySinglePR,
+		Explanation: "Combined single PR before policy revocation",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	decided, err := env.store.DeliveryGroupDetail(t.Context(), g.Group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := decided.Units[0]
+	branch := "artel/delivery/" + g.Group.ID + "/" + u.Unit.UnitKey
+
+	svc := app.NewDeliveryGroupService(env.store, env.workspaces)
+	revokedInHook := false
+	svc.SetPrepareHooksForTest(nil, func(string) {
+		// Confirm the new delivery branch was already published before revocation.
+		_ = runDeliveryGit(t, env.repoDir, "rev-parse", "refs/heads/"+branch)
+		if _, polErr := env.store.SetProjectDeliveryGroupingPolicy(t.Context(), env.projectID, uuid.NewV4().String(), store.SetProjectDeliveryGroupingPolicyInput{
+			Actor:           domain.RequestOwner,
+			ExpectedVersion: 0,
+			DefaultMode:     domain.DeliveryGroupingModeSeparatePRs,
+			AllowedModes:    []domain.DeliveryGroupingMode{domain.DeliveryGroupingModeSeparatePRs, domain.DeliveryGroupingModeAuto},
+		}); polErr != nil {
+			t.Errorf("revoke single_pr policy in hook: %v", polErr)
+			return
+		}
+		revokedInHook = true
+	})
+
+	_, err = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: g.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	if !revokedInHook {
+		t.Fatal("expected policy revocation hook to execute after ref publish")
+	}
+
+	// New branch must be rolled back (deleted) and DB/ref intent must stay cleanly pending.
+	assertBranchDeleted(t, env.repoDir, branch, "newly-published")
+	src, err := env.store.DeliveryUnitSources(t.Context(), g.Group.ID, u.Unit.ID)
+	if err != nil || src.RefIntent != nil || src.UnitDetail.Unit.AssemblyState != domain.DeliveryUnitAssemblyPending ||
+		src.UnitDetail.Unit.Version != u.Unit.Version || src.UnitDetail.Unit.DeliveryBranch != "" {
+		t.Fatalf("expected clean pending DB state and cleared intent after rollback, got unit=%+v intent=%+v err=%v", src.UnitDetail.Unit, src.RefIntent, err)
+	}
+
+	// Replacing the auto decision to the still-permitted separate_prs shape must succeed and prepare cleanly.
+	svc.SetPrepareHooksForTest(nil, nil)
+	if _, err := env.store.RecordDeliveryGroupDecision(t.Context(), g.Group.ID, uuid.NewV4().String(), store.RecordDeliveryGroupDecisionInput{
+		Actor: domain.RequestOwner, ExpectedVersion: decided.Group.Version,
+		DecidedBy: domain.DeliveryDecisionSourceOwner, Strategy: domain.DeliveryGroupingStrategySeparatePRs,
+		Explanation: "Switch to allowed separate PRs after single_pr was revoked",
+	}); err != nil {
+		t.Fatalf("expected valid auto decision replacement after rollback, got %v", err)
+	}
+	rep := mustPrepareGroup(t, svc, g.Group.ID)
+	if len(rep.Units) != 2 || rep.Units[0].Outcome != "assembled" || rep.Units[1].Outcome != "assembled" {
+		t.Fatalf("expected replacement separate PR units to assemble cleanly, got %+v", rep.Units)
+	}
+}
+
+func verifyModeRevokedRollsBackReplacedBranch(t *testing.T) {
+	t.Helper()
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{"shared.txt": "base\n"})
+	reqA := env.createAndCloseRequest("Revoke Replace A", "a.txt", "A\n")
+	svc := app.NewDeliveryGroupService(env.store, env.workspaces)
+	g := env.createGroup(domain.DeliveryGroupingModeSinglePR, []domain.DeliveryGroupMemberSpec{{RequestID: reqA.requestID}})
+	u := mustPrepareGroup(t, svc, g.Group.ID).Group.Units[0]
+	oldHead := u.Unit.AssembledRevision
+	oldBase := u.Unit.BaseRevision
+	branch := u.Unit.DeliveryBranch
+
+	env.commitOnMain("unrelated.txt", "main moved\n", "advance main")
+	revokedInHook := false
+	svc.SetPrepareHooksForTest(nil, func(string) {
+		curTip := runDeliveryGit(t, env.repoDir, "rev-parse", "refs/heads/"+branch)
+		if curTip == oldHead {
+			t.Errorf("expected branch %s to have been replaced before RecordDeliveryUnitAssembly", branch)
+		}
+		if _, polErr := env.store.SetProjectDeliveryGroupingPolicy(t.Context(), env.projectID, uuid.NewV4().String(), store.SetProjectDeliveryGroupingPolicyInput{
+			Actor:           domain.RequestOwner,
+			ExpectedVersion: 0,
+			DefaultMode:     domain.DeliveryGroupingModeSeparatePRs,
+			AllowedModes:    []domain.DeliveryGroupingMode{domain.DeliveryGroupingModeSeparatePRs, domain.DeliveryGroupingModeAuto},
+		}); polErr != nil {
+			t.Errorf("revoke single_pr policy in hook: %v", polErr)
+			return
+		}
+		revokedInHook = true
+	})
+
+	_, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: g.Group.ID, UnitID: u.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: u.Unit.Version,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	if !revokedInHook {
+		t.Fatal("expected policy revocation hook to execute after replaced ref publish")
+	}
+
+	// Replaced branch must be restored to oldHead and DB state/intent must stay intact at oldBase/oldHead.
+	if got := runDeliveryGit(t, env.repoDir, "rev-parse", "refs/heads/"+branch); got != oldHead {
+		t.Fatalf("replaced branch must roll back to oldHead=%s, got %s", oldHead, got)
+	}
+	src, err := env.store.DeliveryUnitSources(t.Context(), g.Group.ID, u.Unit.ID)
+	if err != nil || src.RefIntent != nil || src.UnitDetail.Unit.Version != u.Unit.Version ||
+		src.UnitDetail.Unit.BaseRevision != oldBase || src.UnitDetail.Unit.AssembledRevision != oldHead {
+		t.Fatalf("expected DB unit restored intact at v=%d base=%s head=%s with nil intent, got unit=%+v intent=%+v err=%v",
+			u.Unit.Version, oldBase, oldHead, src.UnitDetail.Unit, src.RefIntent, err)
 	}
 }
 
