@@ -27,6 +27,7 @@ type requestEventCLIOptions struct {
 	hasAfter   bool
 	limit      int
 	cursorFile string
+	until      string
 }
 
 func configureRequestEventFlags(command string, opts *requestEventCLIOptions) *flag.FlagSet {
@@ -42,6 +43,7 @@ func configureRequestEventFlags(command string, opts *requestEventCLIOptions) *f
 		fs.IntVar(&opts.limit, "limit", 100, "maximum events per page (1..500)")
 	} else {
 		fs.StringVar(&opts.cursorFile, "cursor-file", "", "private cursor file for resume")
+		fs.StringVar(&opts.until, "until", "", "stop after first matching event (attention)")
 	}
 	fs.Usage = func() {
 		w := fs.Output()
@@ -101,10 +103,28 @@ func validateRequestEventOptions(command string, opts requestEventCLIOptions) er
 		if opts.limit < 1 || opts.limit > 500 {
 			return errors.New("limit must be between 1 and 500")
 		}
-	} else if opts.cursorFile != "" {
+		return nil
+	}
+	return validateWatchModeOptions(opts)
+}
+
+func validateWatchModeOptions(opts requestEventCLIOptions) error {
+	if opts.cursorFile != "" {
 		if err := local.CheckNoSymlinks(opts.cursorFile); err != nil {
 			return err
 		}
+	}
+	if opts.until == "" {
+		return nil
+	}
+	if opts.until != requestevents.WatchUntilAttention {
+		return errors.New("invalid --until mode (expected attention)")
+	}
+	if opts.requestID == "" {
+		return errors.New("--until attention requires --request")
+	}
+	if opts.cursorFile == "" {
+		return errors.New("--until attention requires --cursor-file")
 	}
 	return nil
 }
@@ -131,6 +151,10 @@ func formatRequestEventError(err error) string {
 		return "cursor file does not match watch options"
 	case errors.Is(err, requestevents.ErrRejected):
 		return err.Error()
+	case errors.Is(err, context.Canceled):
+		return "watch canceled before matching event"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "watch timed out before matching event"
 	default:
 		return err.Error()
 	}
@@ -200,6 +224,7 @@ func runRequestWatch(ctx context.Context, args []string, out, errOut io.Writer) 
 		After:      opts.after,
 		HasAfter:   opts.hasAfter,
 		CursorFile: opts.cursorFile,
+		Until:      opts.until,
 		OnEvent: func(ev domain.RequestEvent) error {
 			line, err := json.Marshal(ev)
 			if err != nil {

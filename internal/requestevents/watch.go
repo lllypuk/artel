@@ -28,7 +28,25 @@ const (
 	maxPageBytes        = 4 * 1024 * 1024
 	maxSSELineBytes     = 256 * 1024
 	dedupCapacity       = 4096
+
+	// WatchUntilAttention stops Watch after writing and persisting the cursor
+	// for the first attention-requiring event (decision_requested, work_blocked,
+	// or request_completed).
+	WatchUntilAttention = "attention"
 )
+
+// IsAttentionEventKind reports whether kind requires initiator attention or
+// signals terminal request completion.
+func IsAttentionEventKind(kind string) bool {
+	switch kind {
+	case domain.RequestEventDecisionRequested,
+		domain.RequestEventWorkBlocked,
+		domain.RequestEventRequestCompleted:
+		return true
+	default:
+		return false
+	}
+}
 
 var (
 	// ErrResetRequired indicates an instance mismatch or cursor ahead of the server log.
@@ -39,6 +57,8 @@ var (
 	ErrRejected = errors.New("event request rejected")
 	// ErrCursorMismatch indicates saved cursor filters/instance conflict with watch options.
 	ErrCursorMismatch = errors.New("cursor file does not match watch options")
+
+	errWatchSatisfied = errors.New("watch condition satisfied")
 )
 
 // Client queries and subscribes to the owner-only /acp/v1/events and /acp/v1/stream APIs.
@@ -58,6 +78,7 @@ type WatchOptions struct {
 	After        int64
 	HasAfter     bool
 	CursorFile   string
+	Until        string
 	ReconnectMin time.Duration
 	ReconnectMax time.Duration
 	IdleTimeout  time.Duration
@@ -281,12 +302,39 @@ type watchState struct {
 	dedup             *eventDedup
 }
 
-func initWatchState(opts *WatchOptions) (watchState, error) {
+func validateWatchOptions(opts WatchOptions) error {
 	if err := validateEventFilters(opts.InstanceID, opts.RequestID, opts.ProjectID, opts.After); err != nil {
-		return watchState{}, err
+		return err
 	}
 	if opts.OnEvent == nil {
-		return watchState{}, errors.New("OnEvent callback required")
+		return errors.New("OnEvent callback required")
+	}
+	switch opts.Until {
+	case "":
+		return nil
+	case WatchUntilAttention:
+		if opts.RequestID == "" {
+			return errors.New("until attention requires request_id")
+		}
+		if opts.CursorFile == "" {
+			return errors.New("until attention requires cursor file")
+		}
+		return nil
+	default:
+		return errors.New("unsupported watch until mode")
+	}
+}
+
+func watchCanceledError(ctx context.Context, opts WatchOptions) error {
+	if opts.Until == "" {
+		return nil
+	}
+	return ctx.Err()
+}
+
+func initWatchState(opts *WatchOptions) (watchState, error) {
+	if err := validateWatchOptions(*opts); err != nil {
+		return watchState{}, err
 	}
 	if opts.ReconnectMin <= 0 {
 		opts.ReconnectMin = defaultReconnectMin
@@ -330,17 +378,29 @@ func initWatchState(opts *WatchOptions) (watchState, error) {
 }
 
 // Watch subscribes to GET /acp/v1/stream with automatic reconnect, optional
-// durable cursor persistence, and sequence/ID deduplication until ctx is done
-// or a terminal error occurs.
+// durable cursor persistence, and sequence/ID deduplication until ctx is done,
+// opts.Until is satisfied, or a terminal error occurs.
 func (c *Client) Watch(ctx context.Context, opts WatchOptions) error {
 	st, err := initWatchState(&opts)
 	if err != nil {
 		return err
 	}
+	if ctx.Err() != nil {
+		return watchCanceledError(ctx, opts)
+	}
 	backoff := opts.ReconnectMin
 	for {
 		connected, err := c.watchAttempt(ctx, opts, &st)
+		if errors.Is(err, errWatchSatisfied) {
+			return nil
+		}
 		if err == nil {
+			if opts.Until != "" {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return io.ErrUnexpectedEOF
+			}
 			return nil
 		}
 		var term terminalError
@@ -348,7 +408,7 @@ func (c *Client) Watch(ctx context.Context, opts WatchOptions) error {
 			return term.err
 		}
 		if ctx.Err() != nil {
-			return nil
+			return watchCanceledError(ctx, opts)
 		}
 		if connected {
 			backoff = opts.ReconnectMin
@@ -357,7 +417,7 @@ func (c *Client) Watch(ctx context.Context, opts WatchOptions) error {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil
+			return watchCanceledError(ctx, opts)
 		case <-timer.C:
 		}
 		backoff = min(backoff*2, opts.ReconnectMax)
@@ -384,7 +444,7 @@ func (c *Client) watchAttempt(ctx context.Context, opts WatchOptions, st *watchS
 	resp, err := c.streamClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, nil
+			return false, ctx.Err()
 		}
 		return false, err
 	}
@@ -453,6 +513,9 @@ func readSSEStream(outerCtx, attemptCtx context.Context, body io.Reader, idleTim
 		line := strings.TrimSuffix(scanner.Text(), "\r")
 		if line == "" {
 			if len(frame.data) > 0 {
+				if outerCtx.Err() != nil {
+					break
+				}
 				if err := dispatchSSEFrame(frame, opts, st); err != nil {
 					return err
 				}
@@ -466,7 +529,7 @@ func readSSEStream(outerCtx, attemptCtx context.Context, body io.Reader, idleTim
 		parseSSEField(line, &frame)
 	}
 	if outerCtx.Err() != nil {
-		return nil
+		return watchCanceledError(outerCtx, opts)
 	}
 	if err := scanner.Err(); err != nil {
 		return err
@@ -497,31 +560,42 @@ func parseSSEField(line string, frame *sseFrame) {
 	}
 }
 
-func dispatchSSEFrame(frame sseFrame, opts WatchOptions, st *watchState) error {
+func decodeAndValidateSSEEvent(frame sseFrame, opts WatchOptions, st *watchState) (domain.RequestEvent, error) {
 	payload := strings.Join(frame.data, "\n")
 	var ev domain.RequestEvent
 	dec := json.NewDecoder(strings.NewReader(payload))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&ev); err != nil || dec.Decode(new(any)) != io.EOF {
-		return terminalError{fmt.Errorf("%w: malformed SSE event payload", ErrRejected)}
+		return ev, terminalError{fmt.Errorf("%w: malformed SSE event payload", ErrRejected)}
 	}
 	if err := ev.Validate(); err != nil {
-		return terminalError{fmt.Errorf("%w: %w", ErrRejected, err)}
+		return ev, terminalError{fmt.Errorf("%w: %w", ErrRejected, err)}
 	}
 	if ev.InstanceID != st.instanceID {
-		return terminalError{ErrResetRequired}
+		return ev, terminalError{ErrResetRequired}
 	}
 	if (frame.hasID && frame.id != strconv.FormatInt(ev.Seq, 10)) || (frame.hasEvent && frame.event != ev.Kind) {
-		return terminalError{fmt.Errorf("%w: SSE frame metadata mismatch", ErrRejected)}
+		return ev, terminalError{fmt.Errorf("%w: SSE frame metadata mismatch", ErrRejected)}
 	}
 	if (opts.RequestID != "" && ev.RequestID != opts.RequestID) || (opts.ProjectID != "" && ev.ProjectID != opts.ProjectID) {
-		return terminalError{fmt.Errorf("%w: unexpected event outside filter", ErrRejected)}
+		return ev, terminalError{fmt.Errorf("%w: unexpected event outside filter", ErrRejected)}
+	}
+	return ev, nil
+}
+
+func dispatchSSEFrame(frame sseFrame, opts WatchOptions, st *watchState) error {
+	ev, err := decodeAndValidateSSEEvent(frame, opts, st)
+	if err != nil {
+		return err
 	}
 	if ev.Seq <= st.lastSeq || (st.lastEventID != "" && ev.EventID == st.lastEventID) || st.dedup.has(ev.EventID) {
 		return nil
 	}
-	if err := opts.OnEvent(ev); err != nil {
-		return terminalError{err}
+	emit := opts.Until == "" || IsAttentionEventKind(ev.Kind)
+	if emit {
+		if err := opts.OnEvent(ev); err != nil {
+			return terminalError{err}
+		}
 	}
 	st.lastSeq = ev.Seq
 	st.lastEventID = ev.EventID
@@ -530,6 +604,9 @@ func dispatchSSEFrame(frame sseFrame, opts WatchOptions, st *watchState) error {
 		if err := saveWatchCursor(opts, st); err != nil {
 			return terminalError{err}
 		}
+	}
+	if emit && opts.Until == WatchUntilAttention {
+		return errWatchSatisfied
 	}
 	return nil
 }

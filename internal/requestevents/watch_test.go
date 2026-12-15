@@ -71,6 +71,15 @@ func TestCursorLoadSaveAndValidation(t *testing.T) {
 			t.Fatalf("expected ErrCursorMismatch for %+v, got %v", opts, err)
 		}
 	}
+	for _, opts := range []WatchOptions{
+		{Until: "bogus", RequestID: reqID, CursorFile: cursorPath, OnEvent: func(domain.RequestEvent) error { return nil }},
+		{Until: WatchUntilAttention, CursorFile: cursorPath, OnEvent: func(domain.RequestEvent) error { return nil }},
+		{Until: WatchUntilAttention, RequestID: reqID, OnEvent: func(domain.RequestEvent) error { return nil }},
+	} {
+		if err := client.Watch(t.Context(), opts); err == nil {
+			t.Fatalf("expected validation error for %+v", opts)
+		}
+	}
 }
 
 func TestWatchReconnectDedupTruncatedFrameAndReset(t *testing.T) {
@@ -261,5 +270,304 @@ func assertWatchFailResetAndFetchError(t *testing.T, client *Client, inst, reqID
 	defer c500.Close()
 	if _, err := c500.FetchPage(t.Context(), store.RequestEventQuery{}); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 		t.Fatalf("expected non-nil HTTP 500 error from FetchPage, got %v", err)
+	}
+}
+
+func makeAttentionFixtureEvents(inst, reqID, projID string) []domain.RequestEvent {
+	cardID := uuid.NewV4().String()
+	decID := uuid.NewV4().String()
+	rev := strings.Repeat("a", 40)
+	return []domain.RequestEvent{
+		{
+			EventID: uuid.NewV4().String(), Seq: 1, InstanceID: inst,
+			Kind: domain.RequestEventCardDone, RequestID: reqID, ProjectID: projID,
+			OccurredAt: "2026-12-15T01:00:01Z", CardID: cardID, CardVersion: 3, Revision: rev,
+		},
+		{
+			EventID: uuid.NewV4().String(), Seq: 2, InstanceID: inst,
+			Kind: domain.RequestEventDecisionRequested, RequestID: reqID, ProjectID: projID,
+			OccurredAt: "2026-12-15T01:00:02Z", DecisionID: decID,
+		},
+		{
+			EventID: uuid.NewV4().String(), Seq: 3, InstanceID: inst,
+			Kind: domain.RequestEventDecisionAnswered, RequestID: reqID, ProjectID: projID,
+			OccurredAt: "2026-12-15T01:00:03Z", DecisionID: decID,
+		},
+		{
+			EventID: uuid.NewV4().String(), Seq: 4, InstanceID: inst,
+			Kind: domain.RequestEventWorkBlocked, RequestID: reqID, ProjectID: projID,
+			OccurredAt: "2026-12-15T01:00:04Z", BlockSource: domain.RequestBlockSourceACP, Participant: domain.Coordinator,
+		},
+		{
+			EventID: uuid.NewV4().String(), Seq: 5, InstanceID: inst,
+			Kind: domain.RequestEventRequestCompleted, RequestID: reqID, ProjectID: projID,
+			OccurredAt: "2026-12-15T01:00:05Z", Revision: rev,
+		},
+	}
+}
+
+func writeSSEEvent(w http.ResponseWriter, ev domain.RequestEvent) {
+	b, _ := json.Marshal(ev)
+	_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Kind, b)
+}
+
+func TestWatchUntilAttention(t *testing.T) {
+	inst := uuid.NewV4().String()
+	reqID := uuid.NewV4().String()
+	projID := uuid.NewV4().String()
+	events := makeAttentionFixtureEvents(inst, reqID, projID)
+
+	cursorPath := filepath.Join(t.TempDir(), "att-priv", "watch.cursor")
+	assertWatchUntilAttentionSequenceAndReconnect(t, inst, reqID, cursorPath, events)
+	assertWatchUntilAttentionCancel(t, inst, reqID, projID, cursorPath)
+	assertWatchUntilAttentionErrors(t, inst, reqID, projID, events)
+}
+
+func assertWatchUntilAttentionSequenceAndReconnect(t *testing.T, inst, reqID, cursorPath string, events []domain.RequestEvent) {
+	t.Helper()
+	var mu sync.Mutex
+	var attempts int
+	var lastIDs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		attempt := attempts
+		lastIDs = append(lastIDs, r.Header.Get("Last-Event-ID"))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Artel-Instance-ID", inst)
+		flusher, _ := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		switch attempt {
+		case 1:
+			// Deliver skipped card_done (seq 1) then disconnect before attention event.
+			writeSSEEvent(w, events[0])
+			flusher.Flush()
+		case 2:
+			// Replay duplicate card_done (seq 1 and higher seq 9), then burst remaining events.
+			dupHigher := events[0]
+			dupHigher.Seq = 9
+			writeSSEEvent(w, events[0])
+			writeSSEEvent(w, dupHigher)
+			writeSSEEvent(w, events[1])
+			writeSSEEvent(w, events[2])
+			writeSSEEvent(w, events[3])
+			flusher.Flush()
+			<-r.Context().Done()
+		case 3:
+			// Second invocation resumes from seq 2; replay dup ev2, skipped decision_answered, then work_blocked + completed.
+			writeSSEEvent(w, events[1])
+			writeSSEEvent(w, events[2])
+			writeSSEEvent(w, events[3])
+			writeSSEEvent(w, events[4])
+			flusher.Flush()
+			<-r.Context().Done()
+		default:
+			// Third invocation resumes from seq 4 and receives request_completed.
+			writeSSEEvent(w, events[4])
+			flusher.Flush()
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, "owner-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	wantEvents := []domain.RequestEvent{events[1], events[3], events[4]}
+	for i, want := range wantEvents {
+		var got []domain.RequestEvent
+		err := client.Watch(t.Context(), WatchOptions{
+			RequestID:    reqID,
+			CursorFile:   cursorPath,
+			Until:        WatchUntilAttention,
+			ReconnectMin: 10 * time.Millisecond,
+			ReconnectMax: 20 * time.Millisecond,
+			OnEvent: func(ev domain.RequestEvent) error {
+				got = append(got, ev)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("run %d failed: %v", i+1, err)
+		}
+		if len(got) != 1 || got[0].EventID != want.EventID || got[0].Kind != want.Kind {
+			t.Fatalf("run %d got=%+v want=%+v", i+1, got, want)
+		}
+		saved, exists, err := LoadCursor(cursorPath)
+		if err != nil || !exists || saved.LastSeq != want.Seq || saved.LastEventID != want.EventID {
+			t.Fatalf("run %d cursor=%+v exists=%v err=%v", i+1, saved, exists, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	wantIDs := []string{"", "1", "2", "4"}
+	if len(lastIDs) != len(wantIDs) {
+		t.Fatalf("lastIDs=%v want=%v", lastIDs, wantIDs)
+	}
+	for i := range wantIDs {
+		if lastIDs[i] != wantIDs[i] {
+			t.Fatalf("lastIDs=%v want=%v", lastIDs, wantIDs)
+		}
+	}
+}
+
+func assertWatchUntilAttentionCancel(t *testing.T, inst, reqID, projID, cursorPath string) {
+	t.Helper()
+	// Connected stream with no attention event: cancel returns context.Canceled in --until attention, nil in endless mode.
+	idleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Artel-Instance-ID", inst)
+		flusher, _ := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		flusher.Flush()
+		<-r.Context().Done()
+	}))
+	defer idleSrv.Close()
+	idleClient, err := NewClient(idleSrv.URL, "owner-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idleClient.Close()
+
+	connCtx, cancelConn := context.WithCancel(t.Context())
+	var gotCount int
+	err = idleClient.Watch(connCtx, WatchOptions{
+		RequestID:  reqID,
+		CursorFile: cursorPath,
+		Until:      WatchUntilAttention,
+		OnConnect:  func(string) { cancelConn() },
+		OnEvent: func(domain.RequestEvent) error {
+			gotCount++
+			return nil
+		},
+	})
+	if !errors.Is(err, context.Canceled) || gotCount != 0 {
+		t.Fatalf("connected cancel in until attention: err=%v got=%d", err, gotCount)
+	}
+
+	endlessCtx, cancelEndless := context.WithCancel(t.Context())
+	if err := idleClient.Watch(endlessCtx, WatchOptions{
+		RequestID:  reqID,
+		CursorFile: cursorPath,
+		OnConnect:  func(string) { cancelEndless() },
+		OnEvent:    func(domain.RequestEvent) error { return nil },
+	}); err != nil {
+		t.Fatalf("endless watch cancel should return nil, got %v", err)
+	}
+
+	// Reconnect backoff (server returns 503): cancel returns context.Canceled in --until attention.
+	reconnHit := make(chan struct{}, 1)
+	downSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case reconnHit <- struct{}{}:
+		default:
+		}
+		http.Error(w, "restarting", http.StatusServiceUnavailable)
+	}))
+	defer downSrv.Close()
+	downClient, err := NewClient(downSrv.URL, "owner-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer downClient.Close()
+
+	reconnCtx, cancelReconn := context.WithCancel(t.Context())
+	go func() {
+		<-reconnHit
+		time.Sleep(15 * time.Millisecond)
+		cancelReconn()
+	}()
+	err = downClient.Watch(reconnCtx, WatchOptions{
+		RequestID:    reqID,
+		ProjectID:    "",
+		CursorFile:   cursorPath,
+		Until:        WatchUntilAttention,
+		ReconnectMin: 100 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+		OnEvent:      func(domain.RequestEvent) error { return nil },
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("reconnect cancel in until attention: err=%v (proj=%s)", err, projID)
+	}
+}
+
+func assertWatchUntilAttentionErrors(t *testing.T, inst, reqID, projID string, events []domain.RequestEvent) {
+	t.Helper()
+	// Foreign request event injected on stream must fail with ErrRejected without emitting or advancing cursor.
+	foreignEv := events[1]
+	foreignEv.RequestID = uuid.NewV4().String()
+	foreignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Artel-Instance-ID", inst)
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		writeSSEEvent(w, foreignEv)
+	}))
+	defer foreignSrv.Close()
+	foreignClient, err := NewClient(foreignSrv.URL, "owner-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer foreignClient.Close()
+
+	foreignCursor := filepath.Join(t.TempDir(), "foreign-priv", "cursor.json")
+	var foreignEmitted int
+	if err := foreignClient.Watch(t.Context(), WatchOptions{
+		RequestID:  reqID,
+		CursorFile: foreignCursor,
+		Until:      WatchUntilAttention,
+		OnEvent: func(domain.RequestEvent) error {
+			foreignEmitted++
+			return nil
+		},
+	}); !errors.Is(err, ErrRejected) || foreignEmitted != 0 {
+		t.Fatalf("foreign event: err=%v emitted=%d", err, foreignEmitted)
+	}
+	savedForeign, exists, err := LoadCursor(foreignCursor)
+	if err != nil || !exists || savedForeign.LastSeq != 0 {
+		t.Fatalf("foreign cursor advanced: %+v exists=%v err=%v", savedForeign, exists, err)
+	}
+
+	// Cursor save failure after OnEvent returns an error (no false nil confirmation) and leaves on-disk cursor unadvanced.
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Artel-Instance-ID", inst)
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		writeSSEEvent(w, events[1])
+	}))
+	defer okSrv.Close()
+	okClient, err := NewClient(okSrv.URL, "owner-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer okClient.Close()
+
+	sabDir := filepath.Join(t.TempDir(), "sab-priv")
+	sabCursor := filepath.Join(sabDir, "cursor.json")
+	t.Cleanup(func() { _ = os.Chmod(sabDir, 0o700) }) // #nosec G302 -- Restore owner directory mode for TempDir cleanup.
+	var emitted domain.RequestEvent
+	err = okClient.Watch(t.Context(), WatchOptions{
+		RequestID:  reqID,
+		CursorFile: sabCursor,
+		Until:      WatchUntilAttention,
+		OnEvent: func(ev domain.RequestEvent) error {
+			emitted = ev
+			return os.Chmod(sabDir, 0o500) // #nosec G302 -- Read-only private directory in test to fail cursor write.
+		},
+	})
+	if err == nil || emitted.EventID != events[1].EventID {
+		t.Fatalf("expected cursor save error after emitting ev, got err=%v emitted=%+v (proj=%s)", err, emitted, projID)
+	}
+	// #nosec G302 -- Restore owner directory mode to inspect unadvanced cursor file.
+	if err := os.Chmod(sabDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	savedSab, exists, err := LoadCursor(sabCursor)
+	if err != nil || !exists || savedSab.LastSeq != 0 {
+		t.Fatalf("cursor advanced despite save failure: %+v exists=%v err=%v", savedSab, exists, err)
 	}
 }
