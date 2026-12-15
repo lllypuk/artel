@@ -2,6 +2,8 @@
 
 Этот отчёт воспроизводится офлайн из сохранённой таблицы агрегатов [pilot-four-requests.psv](pilot-four-requests.psv) с помощью отдельной утилиты [`artel-efficiency`](../../../cmd/artel-efficiency/main.go) без подключения к демону `arteld`, SQLite, сети, секретам, живым профилям, моделям или `revmux`. Та же утилита и тот же формат анализа работают с полными и неполными JSON-выгрузками `artelctl stats project|request|task|agents` и `artelctl requests reviews|review|transitions`.
 
+[Следующая серия из восьми запросов](20261215/README.md) содержит данные по отдельным раундам revmux и по работе агентов между ними.
+
 ## Воспроизведение отчёта офлайн
 
 ```sh
