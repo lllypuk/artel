@@ -1,0 +1,873 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+func mustCreateClosedRequestInProject(
+	t *testing.T,
+	s *Store,
+	projectID, projectRoot, goal, baseRev, headRev string,
+) (requestID string, cardID string) {
+	t.Helper()
+	res, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: projectID,
+		Goal:      goal,
+	})
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(res.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.PinRequestWorkspace(t.Context(), RequestWorkspace{
+		RequestID:     req.ID,
+		ProjectRoot:   projectRoot,
+		RepoCommonDir: filepath.Join(projectRoot, ".git"),
+		BaseRevision:  baseRev,
+		Branch:        RequestWorkspaceBranchPrefix + req.ID,
+		WorktreePath:  filepath.Join(projectRoot, ".wt", req.ID),
+		State:         RequestWorkspaceBinding,
+	}); err != nil {
+		t.Fatalf("pin workspace: %v", err)
+	}
+	if _, err := s.MarkRequestWorkspaceReady(t.Context(), req.ID, RequestWorkspaceIdentity{
+		WorktreeDev: "1", WorktreeIno: "2", GitFileDev: "1", GitFileIno: "3",
+		AdminGitDir: filepath.Join(projectRoot, ".git", "worktrees", req.ID), AdminMarker: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatalf("mark workspace ready: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatalf("start request: %v", err)
+	}
+	cardRes, err := s.MutateRequest(t.Context(), RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{Title: "Work item"})
+	if err != nil {
+		t.Fatalf("add card: %v", err)
+	}
+	var card domain.RequestCard
+	if err := json.Unmarshal(cardRes.Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: 1}); err != nil {
+		t.Fatalf("move dev: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}); err != nil {
+		t.Fatalf("move review: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "done", ExpectedVersion: 3, Reason: "accepted"}); err != nil {
+		t.Fatalf("move done: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{
+		Revision:     headRev,
+		Verification: "tests passed",
+		Summary:      "Verified local change.",
+	}); err != nil {
+		t.Fatalf("close request: %v", err)
+	}
+	return req.ID, card.ID
+}
+
+func mustCreateBlockedRequestInProject(t *testing.T, s *Store, projectID, projectRoot, goal, baseRev string, byDecision bool) string {
+	t.Helper()
+	res, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: projectID,
+		Goal:      goal,
+	})
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(res.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.PinRequestWorkspace(t.Context(), RequestWorkspace{
+		RequestID:     req.ID,
+		ProjectRoot:   projectRoot,
+		RepoCommonDir: filepath.Join(projectRoot, ".git"),
+		BaseRevision:  baseRev,
+		Branch:        RequestWorkspaceBranchPrefix + req.ID,
+		WorktreePath:  filepath.Join(projectRoot, ".wt", req.ID),
+		State:         RequestWorkspaceBinding,
+	}); err != nil {
+		t.Fatalf("pin workspace: %v", err)
+	}
+	if _, err := s.MarkRequestWorkspaceReady(t.Context(), req.ID, RequestWorkspaceIdentity{
+		WorktreeDev: "1", WorktreeIno: "2", GitFileDev: "1", GitFileIno: "3",
+		AdminGitDir: filepath.Join(projectRoot, ".git", "worktrees", req.ID), AdminMarker: uuid.NewV4().String(),
+	}); err != nil {
+		t.Fatalf("mark workspace ready: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatalf("start request: %v", err)
+	}
+	if byDecision {
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "ask", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{
+			Question:       "Choose product behavior",
+			Options:        []string{"Option A", "Option B"},
+			Recommendation: "Option A",
+			Scope:          "product",
+		}); err != nil {
+			t.Fatalf("ask decision: %v", err)
+		}
+		return req.ID
+	}
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE acp_assignments SET phase='blocked' WHERE request_id=? AND participant='coordinator'", req.ID); err != nil {
+		t.Fatalf("block assignment: %v", err)
+	}
+	return req.ID
+}
+
+func assertDeliveryGroupErrCode(t *testing.T, err error, wantCode string) {
+	t.Helper()
+	var dErr *domain.Error
+	if !errors.As(err, &dErr) || dErr.Code != wantCode {
+		t.Fatalf("expected domain error %q, got %v", wantCode, err)
+	}
+}
+
+func decodeGroupDetail(t *testing.T, res Result) domain.DeliveryGroupDetail {
+	t.Helper()
+	var out domain.DeliveryGroupDetail
+	if err := json.Unmarshal(res.Body, &out); err != nil {
+		t.Fatalf("decode DeliveryGroupDetail: %v", err)
+	}
+	return out
+}
+
+func decodeUnitDetail(t *testing.T, res Result) domain.DeliveryUnitDetail {
+	t.Helper()
+	var out domain.DeliveryUnitDetail
+	if err := json.Unmarshal(res.Body, &out); err != nil {
+		t.Fatalf("decode DeliveryUnitDetail: %v", err)
+	}
+	return out
+}
+
+func TestDeliveryGroupModesAutoExplanationAndGrantIsolation(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	proj, _ := seed(t, s)
+	projB := seedSecondProject(t, s)
+	base := strings.Repeat("1", 40)
+	reqA, cardA := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Task A", base, strings.Repeat("a", 40))
+	reqB, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Task B", base, strings.Repeat("b", 40))
+	projBRec, ok, err := s.Project(t.Context(), projB)
+	if err != nil || !ok {
+		t.Fatalf("load project B: %v %v", ok, err)
+	}
+	reqOtherProj, _ := mustCreateClosedRequestInProject(t, s, projB, projBRec.RootPath, "Foreign task", base, strings.Repeat("c", 40))
+
+	// Coordinator and developer grants are strictly isolated and rejected from delivery group mutations.
+	for _, actor := range []string{domain.Coordinator, cardA} {
+		_, err := s.SetProjectDeliveryGroupingPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryGroupingPolicyInput{
+			Actor: actor, ExpectedVersion: 0, DefaultMode: domain.DeliveryGroupingModeSinglePR,
+			AllowedModes: []domain.DeliveryGroupingMode{domain.DeliveryGroupingModeSinglePR},
+		})
+		assertDeliveryGroupErrCode(t, err, "forbidden")
+
+		_, err = s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+			Actor: actor, ProjectID: proj.ID, SelectionKind: domain.DeliveryGroupSelectionRequestList,
+			Members: []domain.DeliveryGroupMemberSpec{{RequestID: reqA}},
+		})
+		assertDeliveryGroupErrCode(t, err, "forbidden")
+	}
+
+	// Cross-project request inclusion is rejected (no implicit cross-project grouping).
+	_, err = s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: proj.ID, SelectionKind: domain.DeliveryGroupSelectionGoal,
+		Goal: "Explicit shared goal",
+		Members: []domain.DeliveryGroupMemberSpec{
+			{RequestID: reqA},
+			{RequestID: reqOtherProj},
+		},
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	// Restrict project to auto + separate_prs (disallowing single_pr combining).
+	if _, err := s.SetProjectDeliveryGroupingPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryGroupingPolicyInput{
+		Actor:           domain.RequestOwner,
+		ExpectedVersion: 0,
+		DefaultMode:     domain.DeliveryGroupingModeAuto,
+		AllowedModes:    []domain.DeliveryGroupingMode{domain.DeliveryGroupingModeAuto, domain.DeliveryGroupingModeSeparatePRs},
+	}); err != nil {
+		t.Fatalf("set grouping policy: %v", err)
+	}
+
+	// Requesting disallowed single_pr mode is rejected.
+	_, err = s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: proj.ID, SelectionKind: domain.DeliveryGroupSelectionGoal,
+		Goal: "Disallowed single PR", RequestedMode: domain.DeliveryGroupingModeSinglePR,
+		Members: []domain.DeliveryGroupMemberSpec{{RequestID: reqA}, {RequestID: reqB}},
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	// Auto group starts in awaiting_decision (no implicit time-based guessing).
+	createRes, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: proj.ID, SelectionKind: domain.DeliveryGroupSelectionGoal,
+		Goal: "Ship A and B cleanly", RequestedMode: domain.DeliveryGroupingModeAuto,
+		Members: []domain.DeliveryGroupMemberSpec{{RequestID: reqA}, {RequestID: reqB}},
+	})
+	if err != nil {
+		t.Fatalf("create auto group: %v", err)
+	}
+	group := decodeGroupDetail(t, createRes)
+	if group.Status != domain.DeliveryGroupStatusAwaitingDecision || len(group.Units) != 0 {
+		t.Fatalf("expected awaiting_decision with 0 units, got status=%s units=%d", group.Status, len(group.Units))
+	}
+
+	// Auto decision without explanation is rejected; combining into single_pr is rejected by project policy.
+	_, err = s.RecordDeliveryGroupDecision(t.Context(), group.Group.ID, uuid.NewV4().String(), RecordDeliveryGroupDecisionInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1, DecidedBy: domain.DeliveryDecisionSourceAgent,
+		Strategy: domain.DeliveryGroupingStrategySeparatePRs, Explanation: "   ",
+	})
+	assertDeliveryGroupErrCode(t, err, "invalid_request")
+
+	_, err = s.RecordDeliveryGroupDecision(t.Context(), group.Group.ID, uuid.NewV4().String(), RecordDeliveryGroupDecisionInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1, DecidedBy: domain.DeliveryDecisionSourceAgent,
+		AgentLabel: "coordinator", Strategy: domain.DeliveryGroupingStrategySinglePR,
+		Explanation: "Attempt to combine despite project disallowing single_pr",
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	// Agent decision choosing separate_prs with explanation succeeds and records rationale.
+	decRes, err := s.RecordDeliveryGroupDecision(t.Context(), group.Group.ID, uuid.NewV4().String(), RecordDeliveryGroupDecisionInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1, DecidedBy: domain.DeliveryDecisionSourceAgent,
+		AgentLabel: "coordinator", Strategy: domain.DeliveryGroupingStrategySeparatePRs,
+		Explanation: "A and B touch independent modules and can be verified and rolled back separately.",
+	})
+	if err != nil {
+		t.Fatalf("record agent decision: %v", err)
+	}
+	decided := decodeGroupDetail(t, decRes)
+	if decided.Group.DecisionState != domain.DeliveryGroupDecisionDecided ||
+		decided.Group.DecisionSource != domain.DeliveryDecisionSourceAgent ||
+		decided.Group.DecisionExplanation == "" ||
+		len(decided.Units) != 2 {
+		t.Fatalf("unexpected decided group: %+v", decided.Group)
+	}
+}
+
+func TestDeliveryGroupBlockedBAllowsIndependentAAndEnforcesOrder(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	proj, _ := seed(t, s)
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	base := strings.Repeat("1", 40)
+	revA := strings.Repeat("a", 40)
+	reqA, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Independent A", base, revA)
+	reqB := mustCreateBlockedRequestInProject(t, s, proj.ID, proj.RootPath, "Blocked B", base, true)
+
+	verifySeparatePRsIndependentAWithBlockedB(t, s, proj.ID, reqA, reqB, base, revA)
+	verifySinglePRBlockedByB(t, s, proj.ID, reqA, reqB, base)
+	verifyDependentSeparatePRsOrder(t, s, proj.ID, proj.RootPath, reqA, base, revA)
+}
+
+func verifySeparatePRsIndependentAWithBlockedB(t *testing.T, s *Store, projectID, reqA, reqB, base, revA string) {
+	t.Helper()
+	sepRes, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: projectID, SelectionKind: domain.DeliveryGroupSelectionRequestList,
+		RequestedMode: domain.DeliveryGroupingModeSeparatePRs,
+		Members:       []domain.DeliveryGroupMemberSpec{{RequestID: reqA}, {RequestID: reqB}},
+	})
+	if err != nil {
+		t.Fatalf("create separate_prs group: %v", err)
+	}
+	sep := decodeGroupDetail(t, sepRes)
+	if sep.Status != domain.DeliveryGroupStatusPartialReady {
+		t.Fatalf("expected partial_ready when A is ready and B is blocked, got %s", sep.Status)
+	}
+	unitA, unitB := sep.Units[0], sep.Units[1]
+	if unitA.ReadinessState != domain.DeliveryUnitReadinessReadyToAssemble {
+		t.Fatalf("expected independent unit A ready_to_assemble, got %s", unitA.ReadinessState)
+	}
+	if unitB.ReadinessState != domain.DeliveryUnitReadinessBlockedMember || len(unitB.BlockingReasons) == 0 {
+		t.Fatalf("expected unit B blocked_member with reasons, got %s %v", unitB.ReadinessState, unitB.BlockingReasons)
+	}
+
+	asmARes, err := s.RecordDeliveryUnitAssembly(t.Context(), sep.Group.ID, unitA.Unit.ID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+		BaseRevision: base, AssembledRevision: revA, DeliveryBranch: RequestWorkspaceBranchPrefix + reqA,
+	})
+	if err != nil {
+		t.Fatalf("assemble A: %v", err)
+	}
+	asmA := decodeUnitDetail(t, asmARes)
+	if !asmA.Verification.Satisfied || asmA.ReadinessState != domain.DeliveryUnitReadinessReady {
+		t.Fatalf("direct unchanged A should be verified & ready, got %+v", asmA)
+	}
+	claimedA, err := s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: sep.Group.ID, UnitID: unitA.Unit.ID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	})
+	if err != nil {
+		t.Fatalf("begin PR for A: %v", err)
+	}
+	if _, err := s.FinishDeliveryUnitAction(t.Context(), claimedA.Delivery.ID, claimedA.Attempt.ID, FinishRevisionDeliveryInput{
+		State: domain.RevisionDeliveryStateSucceeded, ExternalRef: "pr:test-101", OutcomeSummary: "PR opened for A",
+	}); err != nil {
+		t.Fatalf("finish PR for A: %v", err)
+	}
+	updatedUnitA, err := s.DeliveryUnitDetail(t.Context(), sep.Group.ID, unitA.Unit.ID)
+	if err != nil || len(updatedUnitA.Links) != 1 || updatedUnitA.Links[0].ExternalRef != "pr:test-101" {
+		t.Fatalf("expected real confirmed PR link for A, got %+v err=%v", updatedUnitA.Links, err)
+	}
+}
+
+func verifySinglePRBlockedByB(t *testing.T, s *Store, projectID, reqA, reqB, base string) {
+	t.Helper()
+	singleRes, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: projectID, SelectionKind: domain.DeliveryGroupSelectionGoal,
+		Goal: "Combined PR", RequestedMode: domain.DeliveryGroupingModeSinglePR,
+		Members: []domain.DeliveryGroupMemberSpec{{RequestID: reqA}, {RequestID: reqB}},
+	})
+	if err != nil {
+		t.Fatalf("create single_pr group: %v", err)
+	}
+	single := decodeGroupDetail(t, singleRes)
+	if single.Status != domain.DeliveryGroupStatusBlocked || single.Units[0].ReadinessState != domain.DeliveryUnitReadinessBlockedMember {
+		t.Fatalf("expected single_pr blocked when B is blocked, got status=%s unit=%s", single.Status, single.Units[0].ReadinessState)
+	}
+	_, err = s.RecordDeliveryUnitAssembly(t.Context(), single.Group.ID, single.Units[0].Unit.ID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+		BaseRevision: base, AssembledRevision: strings.Repeat("d", 40), DeliveryBranch: "artel/delivery/g/pr-1",
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+}
+
+func verifyDependentSeparatePRsOrder(t *testing.T, s *Store, projectID, projectRoot, reqA, base, revA string) {
+	t.Helper()
+	revC := strings.Repeat("c", 40)
+	reqC, _ := mustCreateClosedRequestInProject(t, s, projectID, projectRoot, "Dependent C", base, revC)
+	depRes, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: projectID, SelectionKind: domain.DeliveryGroupSelectionRequestList,
+		RequestedMode: domain.DeliveryGroupingModeSeparatePRs,
+		Members: []domain.DeliveryGroupMemberSpec{
+			{RequestID: reqC, DependsOn: []string{reqA}},
+			{RequestID: reqA},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create dependent separate_prs group: %v", err)
+	}
+	depGroup := decodeGroupDetail(t, depRes)
+	uFirst, uSecond := depGroup.Units[0], depGroup.Units[1]
+	if uFirst.Members[0].RequestID != reqA || uSecond.Members[0].RequestID != reqC || uFirst.Unit.MergeOrder != 1 || uSecond.Unit.MergeOrder != 2 || !slices.Equal(uSecond.Unit.DependsOnUnits, []string{uFirst.Unit.ID}) {
+		t.Fatalf("unexpected topological dependency order: first=%+v second=%+v", uFirst.Unit, uSecond.Unit)
+	}
+	for _, item := range []struct{ unitID, rev, branch string }{
+		{uFirst.Unit.ID, revA, RequestWorkspaceBranchPrefix + reqA},
+		{uSecond.Unit.ID, revC, RequestWorkspaceBranchPrefix + reqC},
+	} {
+		if _, err := s.RecordDeliveryUnitAssembly(t.Context(), depGroup.Group.ID, item.unitID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+			Actor: domain.RequestOwner, ExpectedVersion: 1, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+			BaseRevision: base, AssembledRevision: item.rev, DeliveryBranch: item.branch,
+		}); err != nil {
+			t.Fatalf("assemble %s: %v", item.unitID, err)
+		}
+	}
+	_, err = s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: depGroup.Group.ID, UnitID: uSecond.Unit.ID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revC,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	cl1, err := s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: depGroup.Group.ID, UnitID: uFirst.Unit.ID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	})
+	if err != nil {
+		t.Fatalf("begin A: %v", err)
+	}
+	if _, err := s.FinishDeliveryUnitAction(t.Context(), cl1.Delivery.ID, cl1.Attempt.ID, FinishRevisionDeliveryInput{
+		State: domain.RevisionDeliveryStateSucceeded, ExternalRef: "pr:dep-1",
+	}); err != nil {
+		t.Fatalf("finish A: %v", err)
+	}
+	cl2, err := s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: depGroup.Group.ID, UnitID: uSecond.Unit.ID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revC,
+	})
+	if err != nil {
+		t.Fatalf("begin C after A succeeded: %v", err)
+	}
+	if _, err := s.FinishDeliveryUnitAction(t.Context(), cl2.Delivery.ID, cl2.Attempt.ID, FinishRevisionDeliveryInput{
+		State: domain.RevisionDeliveryStateSucceeded, ExternalRef: "pr:dep-2",
+	}); err != nil {
+		t.Fatalf("finish C: %v", err)
+	}
+}
+
+func TestDeliveryGroupCombinedBaseChangeConflictAndExactVerification(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	proj, _ := seed(t, s)
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base1 := strings.Repeat("1", 40)
+	base2 := strings.Repeat("2", 40)
+	revA := strings.Repeat("a", 40)
+	revB := strings.Repeat("b", 40)
+	combined1 := strings.Repeat("e", 40)
+	combined2 := strings.Repeat("f", 40)
+
+	reqA, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Part A", base1, revA)
+	reqB, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Part B", base1, revB)
+
+	// Enable revmux review_mode on project so combined PR requires fresh checks + revmux review.
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE projects SET review_mode='revmux' WHERE id=?", proj.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	groupRes, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: proj.ID, SelectionKind: domain.DeliveryGroupSelectionGoal,
+		Goal: "Combined A+B", RequestedMode: domain.DeliveryGroupingModeSinglePR,
+		Members: []domain.DeliveryGroupMemberSpec{{RequestID: reqA}, {RequestID: reqB}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := decodeGroupDetail(t, groupRes)
+	unitID := group.Units[0].Unit.ID
+
+	// 1. Assembly conflict puts unit into conflict state and blocks delivery.
+	confRes, err := s.RecordDeliveryUnitAssembly(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1, Outcome: domain.DeliveryUnitAssemblyOutcomeConflict,
+		BaseRevision: base1, ConflictSummary: "merge conflict in internal/app/app.go",
+	})
+	if err != nil {
+		t.Fatalf("record conflict: %v", err)
+	}
+	confUnit := decodeUnitDetail(t, confRes)
+	if confUnit.ReadinessState != domain.DeliveryUnitReadinessConflict || !confUnit.Unit.HadConflict {
+		t.Fatalf("expected conflict state, got %+v", confUnit)
+	}
+
+	// 2. Resolving conflict & assembling combined1 MUST NOT inherit individual request reviews -> awaiting_verification.
+	asm1Res, err := s.RecordDeliveryUnitAssembly(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: confUnit.Unit.Version, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+		BaseRevision: base1, AssembledRevision: combined1, DeliveryBranch: "artel/delivery/combined/pr-1",
+		HadConflict: true, ConflictSummary: "resolved app.go conflict",
+	})
+	if err != nil {
+		t.Fatalf("assemble combined1: %v", err)
+	}
+	asm1 := decodeUnitDetail(t, asm1Res)
+	if asm1.Verification.Satisfied || asm1.Verification.State != domain.DeliveryUnitVerificationAwaiting ||
+		asm1.ReadinessState != domain.DeliveryUnitReadinessAwaitingVerification ||
+		asm1.Unit.AssemblyKind != domain.DeliveryUnitAssemblyKindConflictResolved {
+		t.Fatalf("combined conflict-resolved unit must await fresh verification, got %+v", asm1)
+	}
+	// Attempting delivery without verification evidence fails conflict.
+	_, err = s.PrepareDeliveryUnitAction(t.Context(), PrepareDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base1, ExpectedRevision: combined1,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	// 3. Evidence for mismatched base/head is rejected.
+	_, err = s.RecordDeliveryUnitVerification(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitVerificationInput{
+		Actor: domain.RequestOwner, ExpectedVersion: asm1.Unit.Version,
+		BaseRevision: base2, HeadRevision: combined1, ChecksPassed: true, ChecksSummary: "make check",
+		ReviewPassed: true, ReviewRef: "revmux:wrong-base",
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	// 4. Checks-only without mandatory revmux review keeps unit awaiting_verification.
+	v1Res, err := s.RecordDeliveryUnitVerification(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitVerificationInput{
+		Actor: domain.RequestOwner, ExpectedVersion: asm1.Unit.Version,
+		BaseRevision: base1, HeadRevision: combined1, ChecksPassed: true, ChecksSummary: "make lint test build passed",
+	})
+	if err != nil {
+		t.Fatalf("record checks-only: %v", err)
+	}
+	v1 := decodeUnitDetail(t, v1Res)
+	if v1.Verification.Satisfied || v1.Verification.State != domain.DeliveryUnitVerificationAwaiting {
+		t.Fatalf("checks without mandatory review must stay awaiting_verification, got %+v", v1.Verification)
+	}
+
+	// 5. Real checks + revmux review for exact (base1, combined1) satisfies verification.
+	v2Res, err := s.RecordDeliveryUnitVerification(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitVerificationInput{
+		Actor: domain.RequestOwner, ExpectedVersion: v1.Unit.Version,
+		BaseRevision: base1, HeadRevision: combined1, ChecksPassed: true, ChecksSummary: "make check passed",
+		ReviewPassed: true, ReviewRef: "revmux:run-1",
+	})
+	if err != nil {
+		t.Fatalf("record full verification: %v", err)
+	}
+	v2 := decodeUnitDetail(t, v2Res)
+	if !v2.Verification.Satisfied || v2.ReadinessState != domain.DeliveryUnitReadinessReady {
+		t.Fatalf("expected verified & ready after exact checks+review, got %+v", v2)
+	}
+
+	verifyCombinedBaseChangeInvalidation(t, s, group.Group.ID, unitID, v2.Unit.Version, base2, combined2)
+}
+
+func verifyCombinedBaseChangeInvalidation(t *testing.T, s *Store, groupID, unitID string, unitVersion int64, base2, combined2 string) {
+	t.Helper()
+	asm2Res, err := s.RecordDeliveryUnitAssembly(t.Context(), groupID, unitID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: unitVersion, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+		BaseRevision: base2, AssembledRevision: combined2, DeliveryBranch: "artel/delivery/combined/pr-1",
+	})
+	if err != nil {
+		t.Fatalf("re-assemble onto base2: %v", err)
+	}
+	asm2 := decodeUnitDetail(t, asm2Res)
+	if asm2.Verification.Satisfied || asm2.Verification.State != domain.DeliveryUnitVerificationStale || !asm2.Unit.BaseChanged {
+		t.Fatalf("base change must invalidate prior verification as stale, got %+v", asm2)
+	}
+	_, err = s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base2, ExpectedRevision: combined2,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	v3Res, err := s.RecordDeliveryUnitVerification(t.Context(), groupID, unitID, uuid.NewV4().String(), RecordDeliveryUnitVerificationInput{
+		Actor: domain.RequestOwner, ExpectedVersion: asm2.Unit.Version,
+		BaseRevision: base2, HeadRevision: combined2, ChecksPassed: true, ChecksSummary: "make check passed on base2",
+		ReviewPassed: true, ReviewRef: "revmux:run-2",
+	})
+	if err != nil {
+		t.Fatalf("record base2 verification: %v", err)
+	}
+	v3 := decodeUnitDetail(t, v3Res)
+	if !v3.Verification.Satisfied {
+		t.Fatalf("expected verified on base2, got %+v", v3.Verification)
+	}
+	if _, err := s.PrepareDeliveryUnitAction(t.Context(), PrepareDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base2, ExpectedRevision: combined2,
+	}); err != nil {
+		t.Fatalf("expected prepare allowed after exact base2 verification, got %v", err)
+	}
+}
+
+func TestDeliveryGroupPermissionIntersectionAndLiveRevocation(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	proj, _ := seed(t, s)
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base := strings.Repeat("1", 40)
+	revA := strings.Repeat("a", 40)
+	revB := strings.Repeat("b", 40)
+	combined := strings.Repeat("e", 40)
+	reqA, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Push, open PR and merge to main", base, revA)
+	reqB, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Push, open PR and merge to main", base, revB)
+
+	// Narrow request B to disallow create_pull_request while keeping publish_branch allowed.
+	if _, err := s.SetRequestDeliveryPolicy(t.Context(), reqB, uuid.NewV4().String(), SetRequestDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	groupRes, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: proj.ID, SelectionKind: domain.DeliveryGroupSelectionGoal,
+		Goal: "Open PR and merge to main immediately", RequestedMode: domain.DeliveryGroupingModeSinglePR,
+		Members: []domain.DeliveryGroupMemberSpec{{RequestID: reqA}, {RequestID: reqB}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := decodeGroupDetail(t, groupRes)
+	unitID := group.Units[0].Unit.ID
+	if !group.Permissions.Effective.PublishBranch || group.Permissions.Effective.CreatePullRequest || group.Permissions.Effective.MergeTargetBranch {
+		t.Fatalf("unexpected intersected permissions: %+v", group.Permissions)
+	}
+
+	// Assemble & verify combined unit.
+	asmRes, err := s.RecordDeliveryUnitAssembly(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+		BaseRevision: base, AssembledRevision: combined, DeliveryBranch: "artel/delivery/perm/pr-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm := decodeUnitDetail(t, asmRes)
+	if _, err := s.RecordDeliveryUnitVerification(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitVerificationInput{
+		Actor: domain.RequestOwner, ExpectedVersion: asm.Unit.Version,
+		BaseRevision: base, HeadRevision: combined, ChecksPassed: true, ChecksSummary: "make check",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// create_pull_request and merge_target_branch are forbidden; publish_branch is allowed.
+	for _, forbiddenAction := range []domain.DeliveryAction{domain.DeliveryActionCreatePullRequest, domain.DeliveryActionMergeTargetBranch, domain.DeliveryActionRelease} {
+		_, err = s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+			Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+			Action: forbiddenAction, ExpectedBaseRevision: base, ExpectedRevision: combined,
+		})
+		assertDeliveryGroupErrCode(t, err, "forbidden")
+	}
+	if _, err := s.PrepareDeliveryUnitAction(t.Context(), PrepareDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionPublishBranch, ExpectedBaseRevision: base, ExpectedRevision: combined,
+	}); err != nil {
+		t.Fatalf("publish_branch should be allowed before project revocation: %v", err)
+	}
+
+	// Revoking publish_branch on the project immediately blocks the unit too.
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 1, PublishBranch: boolVal(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionPublishBranch, ExpectedBaseRevision: base, ExpectedRevision: combined,
+	})
+	assertDeliveryGroupErrCode(t, err, "forbidden")
+}
+
+func TestDeliveryUnitRestartRecoveryUnknownFenceAndReconciliation(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "artel.sqlite")
+	s, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proj, _ := seed(t, s)
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base := strings.Repeat("1", 40)
+	revA := strings.Repeat("a", 40)
+	reqA, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Recoverable A", base, revA)
+
+	groupRes, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: proj.ID, SelectionKind: domain.DeliveryGroupSelectionRequestList,
+		RequestedMode: domain.DeliveryGroupingModeSeparatePRs,
+		Members:       []domain.DeliveryGroupMemberSpec{{RequestID: reqA}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := decodeGroupDetail(t, groupRes)
+	unitID := group.Units[0].Unit.ID
+	if _, err := s.RecordDeliveryUnitAssembly(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+		BaseRevision: base, AssembledRevision: revA, DeliveryBranch: RequestWorkspaceBranchPrefix + reqA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	firstKey := uuid.NewV4().String()
+	claimed, err := s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unitID, IdempotencyKey: firstKey,
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	})
+	if err != nil {
+		t.Fatalf("begin unit PR: %v", err)
+	}
+	// Reusing the in-flight key on another mutation is rejected globally.
+	_, err = s.SetProjectDeliveryPolicy(t.Context(), proj.ID, firstKey, SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 1, Release: boolVal(false),
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	// Simulate daemon crash/restart during in_progress delivery.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restarted.Close() }()
+	if err := restarted.RecoverACP(t.Context()); err != nil {
+		t.Fatalf("RecoverACP: %v", err)
+	}
+
+	verifyRestartUnitReconciliation(t, restarted, group.Group.ID, unitID, claimed.Delivery.ID, firstKey, base, revA)
+}
+
+func verifyRestartUnitReconciliation(t *testing.T, restarted *Store, groupID, unitID, firstDeliveryID, firstKey, base, revA string) {
+	t.Helper()
+	det, err := restarted.DeliveryUnitDeliveryDetail(t.Context(), groupID, unitID, firstDeliveryID)
+	if err != nil || det.Delivery.State != domain.RevisionDeliveryStateUnknown || det.Delivery.UnknownReason != domain.RevisionDeliveryUnknownDaemonRestart || det.Recovery == nil {
+		t.Fatalf("expected unknown/daemon_restart with recovery guide after restart, got %+v err=%v", det, err)
+	}
+	unitAfterRestart, err := restarted.DeliveryUnitDetail(t.Context(), groupID, unitID)
+	if err != nil || len(unitAfterRestart.Links) != 0 {
+		t.Fatalf("unknown delivery must not expose fake links: %+v err=%v", unitAfterRestart.Links, err)
+	}
+	replayPlan, err := restarted.PrepareDeliveryUnitAction(t.Context(), PrepareDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: unitID, IdempotencyKey: firstKey,
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	})
+	if err != nil || replayPlan.Replay == nil || replayPlan.Replay.Status != 200 {
+		t.Fatalf("expected 200 replay for original key after restart, got %+v err=%v", replayPlan, err)
+	}
+	_, err = restarted.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	if _, err := restarted.ResolveDeliveryUnitDelivery(t.Context(), groupID, unitID, firstDeliveryID, uuid.NewV4().String(), ResolveDeliveryUnitDeliveryInput{
+		Actor: domain.RequestOwner, ExpectedVersion: det.Delivery.Version,
+		Resolution: domain.RevisionDeliveryResolveConfirmNotApplied, Reason: "Verified no PR exists on target",
+	}); err != nil {
+		t.Fatalf("resolve confirm_not_applied: %v", err)
+	}
+	second, err := restarted.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	})
+	if err != nil {
+		t.Fatalf("second attempt after confirm_not_applied: %v", err)
+	}
+	if _, err := restarted.FinishDeliveryUnitAction(t.Context(), second.Delivery.ID, second.Attempt.ID, FinishRevisionDeliveryInput{
+		State: domain.RevisionDeliveryStateUnknown, UnknownReason: domain.RevisionDeliveryUnknownResponseLost,
+	}); err != nil {
+		t.Fatalf("finish unknown: %v", err)
+	}
+	secondDet, err := restarted.DeliveryUnitDeliveryDetail(t.Context(), groupID, unitID, second.Delivery.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.ResolveDeliveryUnitDelivery(t.Context(), groupID, unitID, second.Delivery.ID, uuid.NewV4().String(), ResolveDeliveryUnitDeliveryInput{
+		Actor: domain.RequestOwner, ExpectedVersion: secondDet.Delivery.Version,
+		Resolution: domain.RevisionDeliveryResolveConfirmSucceeded, ExternalRef: "pr:reconciled-42",
+		Reason: "Confirmed PR #42 exists on target with exact SHA",
+	}); err != nil {
+		t.Fatalf("resolve confirm_succeeded: %v", err)
+	}
+	_, err = restarted.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+	finalUnit, err := restarted.DeliveryUnitDetail(t.Context(), groupID, unitID)
+	if err != nil || len(finalUnit.Links) != 1 || finalUnit.Links[0].ExternalRef != "pr:reconciled-42" {
+		t.Fatalf("expected reconciled PR link, got %+v err=%v", finalUnit.Links, err)
+	}
+}
+
+func TestDeliveryGroupsV19MigrationPreservesDataAndRollsBackFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v19.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, _ := seed(t, s)
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	downgradeDeliveryGroupsToV19(t, path)
+
+	// Failed v20 migration rolls back cleanly without altering user_version or v19 data.
+	orig := deliveryGroupsSchema
+	deliveryGroupsSchema = orig + "\nTHIS IS AN INJECTED V20 MIGRATION ERROR;"
+	bad, err := Open(t.Context(), path)
+	deliveryGroupsSchema = orig
+	if err == nil {
+		_ = bad.Close()
+		t.Fatal("injected v20 migration error unexpectedly succeeded")
+	}
+	assertV19StateAfterRollback(t, path)
+
+	// Clean v19 -> v20 upgrade preserves existing v19 policy and enables delivery groups.
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("upgrade v19 -> v20: %v", err)
+	}
+	defer func() { _ = upgraded.Close() }()
+	pol, err := upgraded.ProjectDeliveryPolicy(t.Context(), proj.ID)
+	if err != nil || !pol.Permissions.PublishBranch || pol.Version != 1 {
+		t.Fatalf("existing v19 project delivery policy changed after upgrade: %+v err=%v", pol, err)
+	}
+	page, err := upgraded.ListDeliveryGroups(t.Context(), proj.ID, 0, 10)
+	if err != nil || len(page.Groups) != 0 {
+		t.Fatalf("expected empty delivery groups page after v20 upgrade, got %+v err=%v", page, err)
+	}
+}
+
+func downgradeDeliveryGroupsToV19(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		"DROP TABLE delivery_unit_delivery_attempts",
+		"DROP TABLE delivery_unit_deliveries",
+		"DROP TABLE delivery_unit_verifications",
+		"DROP TABLE delivery_unit_members",
+		"DROP TABLE delivery_units",
+		"DROP TABLE delivery_group_members",
+		"DROP TABLE delivery_groups",
+		"DROP TABLE project_delivery_group_policies",
+		"PRAGMA user_version=19",
+	} {
+		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertV19StateAfterRollback(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ver, v20Tables int
+	if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 19 {
+		t.Fatalf("expected user_version=19 after rollback, got %d err=%v", ver, err)
+	}
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name='delivery_groups'").Scan(&v20Tables); err != nil || v20Tables != 0 {
+		t.Fatalf("expected no partial v20 tables after rollback, got %d err=%v", v20Tables, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -71,7 +71,10 @@ var requestCallbacksSchema string
 //go:embed delivery_policy_schema.sql
 var deliveryPolicySchema string
 
-const schemaVersion = 19
+//go:embed delivery_groups_schema.sql
+var deliveryGroupsSchema string
+
+const schemaVersion = 20
 
 type Store struct {
 	db                  *sql.DB
@@ -416,6 +419,9 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		return err
 	}
 	if err := migrateDeliveryPolicy(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateDeliveryGroups(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{
