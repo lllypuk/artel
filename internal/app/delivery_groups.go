@@ -408,40 +408,50 @@ func (s *DeliveryGroupService) BuildDecisionPacket(ctx context.Context, actor, g
 	if !validCanonicalUUID(groupID) {
 		return domain.DeliveryGroupDecisionPacket{}, domain.Invalid("canonical group UUID required")
 	}
-	detail, projectRoot, err := s.store.DeliveryGroupWorkspaceContext(ctx, groupID)
+	detail, binding, err := s.store.DeliveryGroupRepoContext(ctx, groupID)
 	if err != nil {
 		return domain.DeliveryGroupDecisionPacket{}, err
 	}
 	if err := validateGroupEligibleForDecisionPacket(detail); err != nil {
 		return domain.DeliveryGroupDecisionPacket{}, err
 	}
-	liveTargetHead, err := s.workspaces.LookupTargetBranchHead(ctx, projectRoot, detail.Group.TargetBranch)
+	var packet domain.DeliveryGroupDecisionPacket
+	readyMembers := readyWorktreeDeliveryMembers(binding.Members)
+	err = s.workspaces.WithProjectLock(ctx, binding.ProjectRoot, func() error {
+		if err := s.workspaces.VerifyDeliveryGroupRepoLocked(ctx, binding.ProjectRoot, binding.RepoCommonDir, readyMembers); err != nil {
+			return err
+		}
+		liveTargetHead, err := s.workspaces.LookupTargetBranchHeadVerifiedLocked(ctx, binding.ProjectRoot, binding.RepoCommonDir, detail.Group.TargetBranch)
+		if err != nil {
+			return err
+		}
+		pkt, err := s.buildDecisionPacketFromDetailLocked(ctx, detail, binding, liveTargetHead)
+		if err != nil {
+			return err
+		}
+		packet = pkt
+		return nil
+	})
 	if err != nil {
 		return domain.DeliveryGroupDecisionPacket{}, err
 	}
-	return s.buildDecisionPacketFromDetail(ctx, detail, projectRoot, liveTargetHead, false)
+	return packet, nil
 }
 
-func (s *DeliveryGroupService) buildDecisionPacketFromDetail(
+func (s *DeliveryGroupService) buildDecisionPacketFromDetailLocked(
 	ctx context.Context,
 	detail domain.DeliveryGroupDetail,
-	projectRoot, liveTargetHead string,
-	projectLocked bool,
+	binding store.DeliveryGroupRepoBinding,
+	liveTargetHead string,
 ) (domain.DeliveryGroupDecisionPacket, error) {
 	members := make([]domain.DeliveryGroupDecisionPacketMember, 0, len(detail.Members))
 	fileOwners := map[string][]string{}
 	for _, m := range detail.Members {
 		files := []string{}
 		if m.Readiness == domain.DeliveryMemberReadinessReady && m.BaseRevision != "" && m.VerifiedRevision != "" {
-			var (
-				listed  []string
-				diffErr error
+			listed, diffErr := s.workspaces.ListDeliveryRevisionChangedFilesVerifiedLocked(
+				ctx, binding.ProjectRoot, binding.RepoCommonDir, m.BaseRevision, m.VerifiedRevision,
 			)
-			if projectLocked {
-				listed, diffErr = s.workspaces.ListDeliveryRevisionChangedFilesLocked(ctx, projectRoot, m.BaseRevision, m.VerifiedRevision)
-			} else {
-				listed, diffErr = s.workspaces.ListDeliveryRevisionChangedFiles(ctx, projectRoot, m.BaseRevision, m.VerifiedRevision)
-			}
 			if diffErr != nil {
 				return domain.DeliveryGroupDecisionPacket{}, diffErr
 			}
@@ -527,7 +537,7 @@ func (s *DeliveryGroupService) ImportAgentDecision(ctx context.Context, in Impor
 		return s.enrichGroupWithLiveGit(ctx, in.Actor, out), nil
 	}
 
-	curDetail, projectRoot, err := s.store.DeliveryGroupWorkspaceContext(ctx, in.GroupID)
+	curDetail, binding, err := s.store.DeliveryGroupRepoContext(ctx, in.GroupID)
 	if err != nil {
 		return domain.DeliveryGroupDetail{}, err
 	}
@@ -536,28 +546,32 @@ func (s *DeliveryGroupService) ImportAgentDecision(ctx context.Context, in Impor
 	}
 
 	var committedRes store.Result
-	lockErr := s.workspaces.WithLockedDeliveryTargetBranch(ctx, projectRoot, curDetail.Group.TargetBranch, func(lockedTargetHead string) error {
-		lockedIn := storeIn
-		lockedIn.ValidateLiveDetail = func(txDetail domain.DeliveryGroupDetail) error {
-			if err := validateGroupEligibleForDecisionPacket(txDetail); err != nil {
-				return err
+	readyMembers := readyWorktreeDeliveryMembers(binding.Members)
+	lockErr := s.workspaces.WithLockedDeliveryTargetBranchVerified(
+		ctx, binding.ProjectRoot, binding.RepoCommonDir, curDetail.Group.TargetBranch, readyMembers,
+		func(lockedTargetHead string) error {
+			lockedIn := storeIn
+			lockedIn.ValidateLiveDetail = func(txDetail domain.DeliveryGroupDetail) error {
+				if err := validateGroupEligibleForDecisionPacket(txDetail); err != nil {
+					return err
+				}
+				if txDetail.Group.Version != resp.GroupVersion || txDetail.GroupingPolicy.Version != resp.GroupingPolicyVersion {
+					return domain.Conflict("agent decision response is stale or does not match current group decision packet")
+				}
+				livePacket, pktErr := s.buildDecisionPacketFromDetailLocked(ctx, txDetail, binding, lockedTargetHead)
+				if pktErr != nil {
+					return pktErr
+				}
+				if livePacket.PacketDigest != resp.PacketDigest {
+					return domain.Conflict("agent decision response is stale or does not match current group decision packet")
+				}
+				return nil
 			}
-			if txDetail.Group.Version != resp.GroupVersion || txDetail.GroupingPolicy.Version != resp.GroupingPolicyVersion {
-				return domain.Conflict("agent decision response is stale or does not match current group decision packet")
-			}
-			livePacket, pktErr := s.buildDecisionPacketFromDetail(ctx, txDetail, projectRoot, lockedTargetHead, true)
-			if pktErr != nil {
-				return pktErr
-			}
-			if livePacket.PacketDigest != resp.PacketDigest {
-				return domain.Conflict("agent decision response is stale or does not match current group decision packet")
-			}
-			return nil
-		}
-		var recErr error
-		committedRes, recErr = s.store.RecordDeliveryGroupDecision(ctx, in.GroupID, in.IdempotencyKey, lockedIn)
-		return recErr
-	})
+			var recErr error
+			committedRes, recErr = s.store.RecordDeliveryGroupDecision(ctx, in.GroupID, in.IdempotencyKey, lockedIn)
+			return recErr
+		},
+	)
 	if lockErr != nil {
 		return domain.DeliveryGroupDetail{}, lockErr
 	}
@@ -653,19 +667,19 @@ func (s *DeliveryGroupService) ShowGroup(ctx context.Context, actor, groupID str
 		return domain.DeliveryGroupDetail{}, domain.Invalid("canonical group UUID required")
 	}
 	for attempt := range maxShowGroupLiveGitRetries {
-		detail, projectRoot, err := s.store.DeliveryGroupWorkspaceContext(ctx, groupID)
+		detail, binding, err := s.store.DeliveryGroupRepoContext(ctx, groupID)
 		if err != nil {
 			return domain.DeliveryGroupDetail{}, err
 		}
 		if s.beforeLiveGitEnrichHook != nil {
 			s.beforeLiveGitEnrichHook(detail)
 		}
-		insp, gitErr := s.inspectDetailGit(ctx, detail, projectRoot)
+		insp, gitErr := s.inspectDetailGit(ctx, detail, binding)
 		enriched := applyLiveGitInspection(detail, insp, gitErr)
 		if gitErr != nil || !hasLiveGitUnitDrift(enriched) || attempt+1 >= maxShowGroupLiveGitRetries {
 			return enriched, nil
 		}
-		latest, _, latestErr := s.store.DeliveryGroupWorkspaceContext(ctx, groupID)
+		latest, _, latestErr := s.store.DeliveryGroupRepoContext(ctx, groupID)
 		if latestErr != nil || sameGroupUnitSnapshots(detail, latest) {
 			return enriched, nil
 		}
@@ -699,11 +713,11 @@ func (s *DeliveryGroupService) enrichGroupWithLiveGit(ctx context.Context, actor
 	if s.beforeLiveGitEnrichHook != nil {
 		s.beforeLiveGitEnrichHook(detail)
 	}
-	projectRoot, err := s.store.DeliveryGroupProjectRoot(ctx, detail.Group.ID)
+	binding, err := s.store.DeliveryGroupRepoBinding(ctx, detail.Group.ID)
 	if err != nil {
 		return applyLiveGitInspection(detail, DeliveryGroupGitInspection{}, err)
 	}
-	insp, gitErr := s.inspectDetailGit(ctx, detail, projectRoot)
+	insp, gitErr := s.inspectDetailGit(ctx, detail, binding)
 	return applyLiveGitInspection(detail, insp, gitErr)
 }
 
@@ -920,17 +934,25 @@ func (s *DeliveryGroupService) InspectGroupGit(ctx context.Context, actor, group
 	if err := domain.AuthorizeDeliveryGroupActor(actor); err != nil {
 		return DeliveryGroupGitInspection{}, err
 	}
-	detail, projectRoot, err := s.store.DeliveryGroupWorkspaceContext(ctx, groupID)
+	detail, binding, err := s.store.DeliveryGroupRepoContext(ctx, groupID)
 	if err != nil {
 		return DeliveryGroupGitInspection{}, err
 	}
-	return s.inspectDetailGit(ctx, detail, projectRoot)
+	return s.inspectDetailGit(ctx, detail, binding)
 }
 
-func (s *DeliveryGroupService) inspectDetailGit(ctx context.Context, detail domain.DeliveryGroupDetail, projectRoot string) (DeliveryGroupGitInspection, error) {
+func (s *DeliveryGroupService) inspectDetailGit(
+	ctx context.Context,
+	detail domain.DeliveryGroupDetail,
+	binding store.DeliveryGroupRepoBinding,
+) (DeliveryGroupGitInspection, error) {
 	var out DeliveryGroupGitInspection
-	err := s.workspaces.WithProjectLock(ctx, projectRoot, func() error {
-		targetHead, err := s.workspaces.LookupTargetBranchHeadLocked(ctx, projectRoot, detail.Group.TargetBranch)
+	readyMembers := readyWorktreeDeliveryMembers(binding.Members)
+	err := s.workspaces.WithProjectLock(ctx, binding.ProjectRoot, func() error {
+		if err := s.workspaces.VerifyDeliveryGroupRepoLocked(ctx, binding.ProjectRoot, binding.RepoCommonDir, readyMembers); err != nil {
+			return err
+		}
+		targetHead, err := s.workspaces.LookupTargetBranchHeadVerifiedLocked(ctx, binding.ProjectRoot, binding.RepoCommonDir, detail.Group.TargetBranch)
 		if err != nil {
 			return err
 		}
@@ -941,8 +963,8 @@ func (s *DeliveryGroupService) inspectDetailGit(ctx context.Context, detail doma
 			Units:          make([]DeliveryUnitGitInspection, 0, len(detail.Units)),
 		}
 		for _, u := range detail.Units {
-			gitStatus, err := s.workspaces.InspectDeliveryUnitGitLocked(
-				ctx, projectRoot, u.Unit.TargetBranch, u.Unit.DeliveryBranch, u.Unit.BaseRevision, u.Unit.AssembledRevision,
+			gitStatus, err := s.workspaces.InspectDeliveryUnitGitVerifiedLocked(
+				ctx, binding.ProjectRoot, binding.RepoCommonDir, u.Unit.TargetBranch, u.Unit.DeliveryBranch, u.Unit.BaseRevision, u.Unit.AssembledRevision,
 			)
 			if err != nil {
 				return err
@@ -1412,7 +1434,7 @@ func (s *DeliveryGroupService) initPrepareGroupCheckpoint(
 	if err := validateGroupOperable(initial); err != nil {
 		return prepareGroupCheckpoint{}, nil, err
 	}
-	targetHead, err := s.workspaces.LookupTargetBranchHeadVerified(ctx, binding.ProjectRoot, binding.RepoCommonDir, initial.Group.TargetBranch)
+	targetHead, err := s.lookupVerifiedGroupTargetHead(ctx, binding, initial.Group.TargetBranch)
 	if err != nil {
 		return prepareGroupCheckpoint{}, nil, err
 	}
@@ -1511,13 +1533,11 @@ func (s *DeliveryGroupService) planPrepareGroupUnit(
 		return base, nil
 	}
 	if sources.RefIntent == nil && u.Unit.AssemblyState == domain.DeliveryUnitAssemblyAssembled && u.Unit.BaseRevision == targetHead {
-		gitStatus, err := s.workspaces.InspectDeliveryUnitGitVerified(
-			ctx, sources.ProjectRoot, expectedCommonDir, u.Unit.TargetBranch, u.Unit.DeliveryBranch, u.Unit.BaseRevision, u.Unit.AssembledRevision,
-		)
+		upToDate, err := s.isUnitGitUpToDate(ctx, sources, expectedCommonDir)
 		if err != nil {
 			return prepareGroupStepPlan{}, err
 		}
-		if !gitStatus.BaseDrifted && gitStatus.DeliveryBranchMatches {
+		if upToDate {
 			base.Done = true
 			base.Outcome = &PrepareDeliveryUnitOutcome{
 				UnitID: u.Unit.ID, UnitKey: u.Unit.UnitKey, Outcome: "up_to_date", ReadinessState: u.ReadinessState,
@@ -1526,6 +1546,51 @@ func (s *DeliveryGroupService) planPrepareGroupUnit(
 		}
 	}
 	return base, nil
+}
+
+func (s *DeliveryGroupService) lookupVerifiedGroupTargetHead(
+	ctx context.Context,
+	binding store.DeliveryGroupRepoBinding,
+	targetBranch string,
+) (string, error) {
+	var targetHead string
+	readyMembers := readyWorktreeDeliveryMembers(binding.Members)
+	err := s.workspaces.WithProjectLock(ctx, binding.ProjectRoot, func() error {
+		if err := s.workspaces.VerifyDeliveryGroupRepoLocked(ctx, binding.ProjectRoot, binding.RepoCommonDir, readyMembers); err != nil {
+			return err
+		}
+		head, err := s.workspaces.LookupTargetBranchHeadVerifiedLocked(ctx, binding.ProjectRoot, binding.RepoCommonDir, targetBranch)
+		if err != nil {
+			return err
+		}
+		targetHead = head
+		return nil
+	})
+	return targetHead, err
+}
+
+func (s *DeliveryGroupService) isUnitGitUpToDate(
+	ctx context.Context,
+	sources store.DeliveryUnitSources,
+	expectedCommonDir string,
+) (bool, error) {
+	var upToDate bool
+	u := sources.UnitDetail.Unit
+	readyMembers := readyWorktreeDeliveryMembers(sources.Members)
+	err := s.workspaces.WithProjectLock(ctx, sources.ProjectRoot, func() error {
+		if err := s.workspaces.VerifyDeliveryGroupRepoLocked(ctx, sources.ProjectRoot, expectedCommonDir, readyMembers); err != nil {
+			return err
+		}
+		gitStatus, err := s.workspaces.InspectDeliveryUnitGitVerifiedLocked(
+			ctx, sources.ProjectRoot, expectedCommonDir, u.TargetBranch, u.DeliveryBranch, u.BaseRevision, u.AssembledRevision,
+		)
+		if err != nil {
+			return err
+		}
+		upToDate = !gitStatus.BaseDrifted && gitStatus.DeliveryBranchMatches
+		return nil
+	})
+	return upToDate, err
 }
 
 func (s *DeliveryGroupService) executePlannedPrepareStep(

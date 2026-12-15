@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
@@ -583,5 +584,245 @@ func assertCLIConfirmedLinksAndManualResolve(t *testing.T, f *deliveryGroupsCLIF
 	)
 	if resolved.State != domain.RevisionDeliveryStateSucceeded || resolved.ExternalRef != "branch:"+u1.DeliveryBranch {
 		t.Fatalf("unexpected manual resolve result: %+v", resolved)
+	}
+}
+
+// Observable failure & coverage gap (adversarial-1, CLI boundary):
+// Previously, no CLI test exercised changing projects.root_path X->Y,
+// rejecting mixed X+Y delivery group creation, or replacing directory X on disk
+// with an impostor repo at the exact same path across show/unit/git/prepare/
+// decision-packet/decide-import while verifying path-free errors and grant isolation.
+func TestDeliveryGroupsCLIPinnedSourceRepoRootChangeAndSubstitution(t *testing.T) {
+	f := setupDeliveryGroupsCLIFixture(t, false, false)
+	repoX := f.repo
+	mainX := runDeliveryPolicyGit(t, repoX, "rev-parse", "refs/heads/main")
+	reqA, _ := f.createAcceptedRequest("CLI Task A", "a.txt", "alpha\n")
+	reqB, _ := f.createAcceptedRequest("CLI Task B", "b.txt", "beta\n")
+
+	group := mustCLIJSON[domain.DeliveryGroupDetail](t, 0,
+		"delivery-groups", "create", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--project", f.projectID, "--selection", "request_list", "--mode", "auto",
+		"--request", reqA, "--request", reqB,
+	)
+
+	// Switch project root_path from X to a separate temporary repository Y.
+	repoY := initCLITempGitRepo(t, "y-only.txt", "from Y\n")
+	mainY := runDeliveryPolicyGit(t, repoY, "rev-parse", "refs/heads/main")
+	if _, err := app.New(f.store).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+f.projectID, app.Command{
+		Action:          app.EditProject,
+		ProjectID:       f.projectID,
+		ExpectedVersion: 1,
+		RootPath:        &repoY,
+	}); err != nil {
+		t.Fatalf("update project root_path X->Y: %v", err)
+	}
+
+	// Mixing a request from X with a newly created request on Y MUST exit 1 without leaking paths.
+	reqY := mustCLIJSON[domain.Request](t, 0,
+		"requests", "create", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--project", f.projectID, "--goal", "CLI Task Y",
+	)
+	code, out, stderr := runCLI("delivery-groups", "create", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--project", f.projectID, "--selection", "request_list", "--mode", "separate_prs",
+		"--request", reqA, "--request", reqY.ID)
+	if code != 1 {
+		t.Fatalf("expected exit 1 rejecting mixed X+Y group, got code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	assertCLINoPathLeak(t, out+stderr, repoX, repoY)
+
+	// Pinned group on X must work end-to-end via CLI after X->Y root change, leaving Y untouched.
+	unitAID := verifyCLIPinnedGroupOnXAfterRootChange(t, f, group.Group.ID, mainX, mainY, repoX, repoY)
+
+	// Create a second undecided auto group pinned to X with a valid exported packet+response for substitution checks.
+	autoGroup := mustCLIJSON[domain.DeliveryGroupDetail](t, 0,
+		"delivery-groups", "create", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--project", f.projectID, "--selection", "request_list", "--mode", "auto",
+		"--request", reqA, "--request", reqB,
+	)
+	autoPktPath := filepath.Join(f.privateDir, "auto-pinned-packet.json")
+	autoRespPath := filepath.Join(f.privateDir, "auto-pinned-response.json")
+	mustCLIJSON[domain.DeliveryGroupDecisionPacket](t, 0,
+		"delivery-groups", "decision-packet", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--group", autoGroup.Group.ID, "--output", autoPktPath,
+	)
+	runCLIIsolatedTestAgent(t, autoPktPath, autoRespPath)
+
+	// Grant isolation: --agent-file must still fail with exit 2.
+	if code, _, _ := runCLI("delivery-groups", "show", "--endpoint", f.endpoint, "--agent-file", "/tmp/x", "--group", group.Group.ID); code != 2 {
+		t.Fatalf("expected exit 2 refusing --agent-file on delivery-groups show, got %d", code)
+	}
+
+	verifyCLIImpostorRepoSubstitution(t, f, group.Group.ID, unitAID, autoGroup.Group.ID, autoRespPath, mainX, repoX, repoY)
+}
+
+func initCLITempGitRepo(t *testing.T, fileName, content string) string {
+	t.Helper()
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDeliveryPolicyGit(t, repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, fileName), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runDeliveryPolicyGit(t, repo, "add", fileName)
+	runDeliveryPolicyGit(t, repo, "commit", "-m", "init "+fileName)
+	return repo
+}
+
+func verifyCLIPinnedGroupOnXAfterRootChange(
+	t *testing.T,
+	f *deliveryGroupsCLIFixture,
+	groupID, mainX, mainY, repoX, repoY string,
+) string {
+	t.Helper()
+	pktPath := filepath.Join(f.privateDir, "x-packet.json")
+	respPath := filepath.Join(f.privateDir, "x-response.json")
+	pkt := mustCLIJSON[domain.DeliveryGroupDecisionPacket](t, 0,
+		"delivery-groups", "decision-packet", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--group", groupID, "--output", pktPath,
+	)
+	if pkt.LiveTargetHead != mainX {
+		t.Fatalf("CLI decision-packet expected mainX=%s, got %s", mainX, pkt.LiveTargetHead)
+	}
+	runCLIIsolatedTestAgent(t, pktPath, respPath)
+	decided := mustCLIJSON[domain.DeliveryGroupDetail](t, 0,
+		"delivery-groups", "decide-import", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--group", groupID, "--file", respPath,
+	)
+	if decided.Git == nil || !decided.Git.Healthy || decided.Git.LiveTargetHead != mainX {
+		t.Fatalf("CLI decide-import expected healthy mainX=%s, got %+v", mainX, decided.Git)
+	}
+	prep := mustCLIJSON[app.PrepareDeliveryGroupReport](t, 0,
+		"delivery-groups", "prepare", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--group", groupID,
+	)
+	if prep.Group.Status != domain.DeliveryGroupStatusReady || prep.Group.Git == nil || prep.Group.Git.LiveTargetHead != mainX {
+		t.Fatalf("CLI prepare expected ready on mainX=%s, got status=%s git=%+v", mainX, prep.Group.Status, prep.Group.Git)
+	}
+	unitAID := prep.Group.Units[0].Unit.ID
+	unitDetail := mustCLIJSON[domain.DeliveryUnitDetail](t, 0,
+		"delivery-groups", "unit", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--group", groupID, "--unit", unitAID,
+	)
+	if unitDetail.ReadinessState != domain.DeliveryUnitReadinessReady || unitDetail.Git == nil || unitDetail.Git.LiveTargetHead != mainX {
+		t.Fatalf("CLI unit expected ready on mainX=%s, got %+v", mainX, unitDetail)
+	}
+	if gotMainY := runDeliveryPolicyGit(t, repoY, "rev-parse", "refs/heads/main"); gotMainY != mainY {
+		t.Fatalf("repoY main changed: %s -> %s", mainY, gotMainY)
+	}
+	if refsY := runDeliveryPolicyGit(t, repoY, "for-each-ref", "refs/heads/artel/delivery"); refsY != "" {
+		t.Fatalf("repoY must stay untouched, got refs %q", refsY)
+	}
+	return unitAID
+}
+
+func verifyCLIImpostorRepoSubstitution(
+	t *testing.T,
+	f *deliveryGroupsCLIFixture,
+	groupID, unitAID, autoGroupID, autoRespPath, mainX, repoX, repoY string,
+) {
+	t.Helper()
+	impostor, backupX, restore := swapCLIRepoWithImpostor(t, repoX)
+	defer restore()
+
+	secretPaths := []string{repoX, repoY, backupX, impostor}
+	assertCLIShowAndUnitDegradedOnImpostor(t, f, groupID, unitAID, secretPaths...)
+	assertCLIMutationsFailOnImpostor(t, f, groupID, autoGroupID, autoRespPath, secretPaths...)
+
+	restore()
+
+	recovered := mustCLIJSON[domain.DeliveryGroupDetail](t, 0,
+		"delivery-groups", "show", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--group", groupID,
+	)
+	if recovered.Status != domain.DeliveryGroupStatusReady || recovered.Git == nil || !recovered.Git.Healthy || recovered.Git.LiveTargetHead != mainX {
+		t.Fatalf("CLI show must recover to ready once repo X is restored, got status=%s git=%+v", recovered.Status, recovered.Git)
+	}
+}
+
+func swapCLIRepoWithImpostor(t *testing.T, repoX string) (impostor, backupX string, restore func()) {
+	t.Helper()
+	impostor = initCLITempGitRepo(t, "impostor.txt", "spoofed\n")
+	backupX = filepath.Join(filepath.Dir(repoX), "backup-cli-x")
+	if err := os.Rename(repoX, backupX); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(impostor, repoX); err != nil {
+		_ = os.Rename(backupX, repoX)
+		t.Fatal(err)
+	}
+	restored := false
+	restore = func() {
+		if restored {
+			return
+		}
+		restored = true
+		if err := os.Rename(repoX, impostor); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(backupX, repoX); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return impostor, backupX, restore
+}
+
+func assertCLIShowAndUnitDegradedOnImpostor(t *testing.T, f *deliveryGroupsCLIFixture, groupID, unitAID string, secretPaths ...string) {
+	t.Helper()
+	code, showOut, showErr := runCLI("delivery-groups", "show", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--group", groupID)
+	if code != 0 || showErr != "" {
+		t.Fatalf("CLI show on substituted repo: code=%d stderr=%q", code, showErr)
+	}
+	assertCLINoPathLeak(t, showOut+showErr, secretPaths...)
+	var show domain.DeliveryGroupDetail
+	if err := json.Unmarshal([]byte(showOut), &show); err != nil {
+		t.Fatal(err)
+	}
+	if show.Status != domain.DeliveryGroupStatusBlocked || show.Git == nil || show.Git.Healthy ||
+		show.Git.LiveTargetHead != "" || !strings.Contains(show.Git.Error, "project repository identity changed") ||
+		show.Units[0].ReadinessState != domain.DeliveryUnitReadinessGitDrift {
+		t.Fatalf("CLI show must degrade safely on substituted repo X, got status=%s git=%+v unit0=%+v", show.Status, show.Git, show.Units[0])
+	}
+
+	code, textOut, textErr := runCLI("delivery-groups", "show", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--group", groupID, "--format", "text")
+	if code != 0 || textErr != "" || !strings.Contains(textOut, "project repository identity changed") {
+		t.Fatalf("CLI show --format text expected path-free identity error, got code=%d stderr=%q out=%q", code, textErr, textOut)
+	}
+	assertCLINoPathLeak(t, textOut+textErr, secretPaths...)
+
+	unitDetail := mustCLIJSON[domain.DeliveryUnitDetail](t, 0,
+		"delivery-groups", "unit", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--group", groupID, "--unit", unitAID,
+	)
+	if unitDetail.ReadinessState != domain.DeliveryUnitReadinessGitDrift || unitDetail.Git == nil ||
+		!strings.Contains(unitDetail.Git.Error, "project repository identity changed") {
+		t.Fatalf("CLI unit must degrade safely on substituted repo X, got %+v", unitDetail)
+	}
+}
+
+func assertCLIMutationsFailOnImpostor(t *testing.T, f *deliveryGroupsCLIFixture, groupID, autoGroupID, autoRespPath string, secretPaths ...string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"delivery-groups", "git", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--group", groupID},
+		{"delivery-groups", "decision-packet", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--group", autoGroupID},
+		{"delivery-groups", "decide-import", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--group", autoGroupID, "--file", autoRespPath},
+		{"delivery-groups", "prepare", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--group", groupID},
+	} {
+		code, out, errText := runCLI(args...)
+		if code != 1 || !strings.Contains(errText, "project repository identity changed") {
+			t.Fatalf("CLI %v expected exit 1 with repository identity error, got code=%d out=%q err=%q", args[:2], code, out, errText)
+		}
+		assertCLINoPathLeak(t, out+errText, secretPaths...)
+	}
+}
+
+func assertCLINoPathLeak(t *testing.T, text string, paths ...string) {
+	t.Helper()
+	for _, p := range paths {
+		if p != "" && strings.Contains(text, p) {
+			t.Fatalf("CLI output leaked internal path %q: %s", p, text)
+		}
+	}
+	if strings.Contains(text, "/.git") {
+		t.Fatalf("CLI output leaked internal .git path: %s", text)
 	}
 }

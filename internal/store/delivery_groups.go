@@ -74,11 +74,13 @@ type DeliveryUnitDeliveryDetail struct {
 }
 
 // DeliveryGroupRepoBinding holds the pinned local source repository identity
-// shared by all member requests in a delivery group. It is internal to store
-// and app Git operations and is never exposed in public API responses.
+// shared by all member requests in a delivery group, along with loaded member
+// workspace bindings for live Git identity verification. It is internal to
+// store and app Git operations and is never exposed in public API responses.
 type DeliveryGroupRepoBinding struct {
 	ProjectRoot   string
 	RepoCommonDir string
+	Members       []DeliveryUnitMemberSource
 }
 
 var deliveryGroupsSchemaQueries = []string{
@@ -676,6 +678,9 @@ func (s *Store) RecordDeliveryGroupDecision(ctx context.Context, groupID, key st
 		return replay, tx.Commit()
 	}
 	if in.ValidateLiveDetail != nil {
+		if _, err := resolveAndVerifyGroupRepoBindingTx(ctx, tx, groupID); err != nil {
+			return Result{}, err
+		}
 		liveDetail, err := loadDeliveryGroupDetailTx(ctx, tx, groupID)
 		if err != nil {
 			return Result{}, err

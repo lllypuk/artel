@@ -261,7 +261,17 @@ func (w *RequestWorkspaces) ListDeliveryRevisionChangedFiles(ctx context.Context
 // paths modified in baseRev..headRev while the caller already holds the project
 // workspace lock.
 func (w *RequestWorkspaces) ListDeliveryRevisionChangedFilesLocked(ctx context.Context, projectRoot, baseRev, headRev string) ([]string, error) {
-	files, err := w.manager.ListRevisionChangedFiles(ctx, projectRoot, baseRev, headRev)
+	return w.ListDeliveryRevisionChangedFilesVerifiedLocked(ctx, projectRoot, "", baseRev, headRev)
+}
+
+// ListDeliveryRevisionChangedFilesVerifiedLocked verifies the pinned source
+// repository common-dir and returns sorted repository-relative paths modified
+// in baseRev..headRev while the caller already holds the project lock.
+func (w *RequestWorkspaces) ListDeliveryRevisionChangedFilesVerifiedLocked(
+	ctx context.Context,
+	projectRoot, expectedCommonDir, baseRev, headRev string,
+) ([]string, error) {
+	files, err := w.manager.ListRevisionChangedFilesVerified(ctx, projectRoot, expectedCommonDir, baseRev, headRev)
 	return files, MapWorkspaceAPIError(err)
 }
 
@@ -273,12 +283,24 @@ func (w *RequestWorkspaces) WithLockedDeliveryTargetBranch(
 	projectRoot, targetBranch string,
 	apply func(liveTargetHead string) error,
 ) error {
+	return w.WithLockedDeliveryTargetBranchVerified(ctx, projectRoot, "", targetBranch, nil, apply)
+}
+
+// WithLockedDeliveryTargetBranchVerified serializes under the project lock,
+// verifies the pinned source repository identity and ready member bindings, and
+// holds Git's verify-only ref lock on refs/heads/<targetBranch> while apply runs.
+func (w *RequestWorkspaces) WithLockedDeliveryTargetBranchVerified(
+	ctx context.Context,
+	projectRoot, expectedCommonDir, targetBranch string,
+	members []worktree.DeliverySourceMember,
+	apply func(liveTargetHead string) error,
+) error {
 	unlock, err := w.lockPath(ctx, projectRoot)
 	if err != nil {
 		return MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	err = w.manager.WithLockedTargetBranchRef(ctx, projectRoot, targetBranch, apply)
+	err = w.manager.WithLockedTargetBranchRefVerified(ctx, projectRoot, expectedCommonDir, targetBranch, members, apply)
 	return MapWorkspaceAPIError(err)
 }
 

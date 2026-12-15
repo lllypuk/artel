@@ -1435,6 +1435,11 @@ func (s *Store) DeliveryGroupRepoBinding(ctx context.Context, groupID string) (D
 	if err != nil {
 		return DeliveryGroupRepoBinding{}, err
 	}
+	members, err := loadGroupMemberSourcesTx(ctx, tx, groupID)
+	if err != nil {
+		return DeliveryGroupRepoBinding{}, err
+	}
+	binding.Members = members
 	return binding, tx.Commit()
 }
 
@@ -1468,6 +1473,11 @@ func (s *Store) DeliveryGroupRepoContext(ctx context.Context, groupID string) (d
 	if err != nil {
 		return domain.DeliveryGroupDetail{}, DeliveryGroupRepoBinding{}, err
 	}
+	members, err := loadGroupMemberSourcesTx(ctx, tx, groupID)
+	if err != nil {
+		return domain.DeliveryGroupDetail{}, DeliveryGroupRepoBinding{}, err
+	}
+	binding.Members = members
 	return detail, binding, tx.Commit()
 }
 
@@ -1544,19 +1554,39 @@ func (s *Store) DeliveryUnitSources(ctx context.Context, groupID, unitID string)
 	}, tx.Commit()
 }
 
+func loadGroupMemberSourcesTx(ctx context.Context, tx *sql.Tx, groupID string) ([]DeliveryUnitMemberSource, error) {
+	specs, err := loadDeliveryGroupMemberSpecsTx(ctx, tx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	reqIDs := make([]string, 0, len(specs))
+	for _, s := range specs {
+		reqIDs = append(reqIDs, s.RequestID)
+	}
+	return loadMemberSourcesByRequestIDsTx(ctx, tx, reqIDs)
+}
+
 func loadUnitMemberSourcesTx(ctx context.Context, tx *sql.Tx, unitMembers []domain.DeliveryUnitMember) ([]DeliveryUnitMemberSource, error) {
-	members := make([]DeliveryUnitMemberSource, 0, len(unitMembers))
+	reqIDs := make([]string, 0, len(unitMembers))
 	for _, m := range unitMembers {
-		req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", m.RequestID))
+		reqIDs = append(reqIDs, m.RequestID)
+	}
+	return loadMemberSourcesByRequestIDsTx(ctx, tx, reqIDs)
+}
+
+func loadMemberSourcesByRequestIDsTx(ctx context.Context, tx *sql.Tx, requestIDs []string) ([]DeliveryUnitMemberSource, error) {
+	members := make([]DeliveryUnitMemberSource, 0, len(requestIDs))
+	for _, requestID := range requestIDs {
+		req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", requestID))
 		if err != nil {
 			return nil, err
 		}
-		ws, hasWS, err := loadRequestWorkspace(ctx, tx, m.RequestID)
+		ws, hasWS, err := loadRequestWorkspace(ctx, tx, requestID)
 		if err != nil {
 			return nil, err
 		}
 		src := DeliveryUnitMemberSource{
-			RequestID:    m.RequestID,
+			RequestID:    requestID,
 			Workspace:    ws,
 			HasWorkspace: hasWS,
 		}

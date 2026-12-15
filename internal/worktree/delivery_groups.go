@@ -226,13 +226,22 @@ func (m Manager) LookupTargetBranchHeadVerified(ctx context.Context, projectRoot
 // and locks it under Git's own verify-only ref transaction while apply runs,
 // then always aborts the transaction without mutating any ref.
 func (m Manager) WithLockedTargetBranchRef(ctx context.Context, projectRoot, targetBranch string, apply func(liveTargetHead string) error) error {
+	return m.WithLockedTargetBranchRefVerified(ctx, projectRoot, "", targetBranch, nil, apply)
+}
+
+// WithLockedTargetBranchRefVerified verifies the pinned source repository
+// identity and ready member bindings before resolving and locking the direct
+// refs/heads/<targetBranch> head under Git's verify-only ref transaction.
+func (m Manager) WithLockedTargetBranchRefVerified(
+	ctx context.Context,
+	projectRoot, expectedCommonDir, targetBranch string,
+	members []DeliverySourceMember,
+	apply func(liveTargetHead string) error,
+) error {
 	if !domain.ValidDeliveryBranchName(targetBranch) {
 		return fmt.Errorf("%w: invalid target branch name", ErrInvalidInput)
 	}
-	if err := validateProjectRootPath(projectRoot); err != nil {
-		return err
-	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	repo, err := verifyPinnedRepoIdentity(ctx, projectRoot, expectedCommonDir, members)
 	if err != nil {
 		return err
 	}
@@ -290,10 +299,14 @@ func (m Manager) WithLockedTargetBranchRef(ctx context.Context, projectRoot, tar
 // Both old and new paths are included for renames and copies, and stderr is
 // kept strictly separate from machine-readable stdout.
 func (m Manager) ListRevisionChangedFiles(ctx context.Context, projectRoot, baseRev, headRev string) ([]string, error) {
-	if err := validateProjectRootPath(projectRoot); err != nil {
-		return nil, err
-	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	return m.ListRevisionChangedFilesVerified(ctx, projectRoot, "", baseRev, headRev)
+}
+
+// ListRevisionChangedFilesVerified verifies the pinned repository common-dir
+// and returns the sorted unique list of repository-relative file paths changed
+// in baseRev..headRev without mutating repository state.
+func (m Manager) ListRevisionChangedFilesVerified(ctx context.Context, projectRoot, expectedCommonDir, baseRev, headRev string) ([]string, error) {
+	repo, err := verifyPinnedRepoIdentity(ctx, projectRoot, expectedCommonDir, nil)
 	if err != nil {
 		return nil, err
 	}

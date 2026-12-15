@@ -1017,3 +1017,330 @@ func closeOpenRequestForTest(
 	doAPIRequestWithAuth(t, env.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/close",
 		`{"revision":"`+rev+`","verification":"ok","summary":"closed"}`, uuid.NewV4().String(), coordCred.Token, coordCred.Participant, 200)
 }
+
+// Observable failure & coverage gap (adversarial-1):
+// Previously, ShowGroup/ShowUnit, InspectGroupGit, report enrichment,
+// BuildDecisionPacket, and ImportAgentDecision did not verify ready-member
+// workspace bindings and commit objects against the group's pinned source
+// repository (X) before trusting Git data. Changing projects.root_path X->Y or
+// replacing directory X on disk with another Git repo at the exact same path
+// (same common-dir string X/.git) could leak host paths, trust impostor Git
+// heads as healthy/ready, or accept decision packets against a substituted repo.
+// No existing HTTP test changed projects.root_path X->Y, attempted mixing X+Y
+// members via HTTP, or replaced directory X on disk at the same path.
+func TestDeliveryGroupsPinnedSourceRepoRootChangeMixAndSubstitutionOverHTTP(t *testing.T) {
+	env := newAPIDeliveryGroupEnv(t, false, false)
+	repoX := env.repo
+	mainX := env.mainHead()
+	reqA, _ := env.createAcceptedRequest("Task A on X", "a.txt", "alpha\n")
+	reqB, _ := env.createAcceptedRequest("Task B on X", "b.txt", "beta\n")
+
+	var grp domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/projects/"+env.projectID+"/delivery-groups",
+		`{"selection_kind":"request_list","requested_mode":"auto","members":[{"request_id":"`+reqA+`"},{"request_id":"`+reqB+`"}]}`,
+		uuid.NewV4().String(), 200), &grp)
+
+	// Switch the project's root_path from X to a distinct temporary repository Y.
+	repoY := initAPIGitRepo(t)
+	if err := os.WriteFile(filepath.Join(repoY, "y-only.txt"), []byte("from Y\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runAPIGit(t, repoY, "add", "y-only.txt")
+	runAPIGit(t, repoY, "commit", "-m", "commit on Y")
+	mainY := runAPIGit(t, repoY, "rev-parse", "refs/heads/main")
+	if mainY == mainX {
+		t.Fatal("expected repoY main head to differ from repoX")
+	}
+	env.ownerDo(http.MethodPatch, "/v1/projects/"+env.projectID,
+		`{"root_path":"`+repoY+`","expected_version":1}`, uuid.NewV4().String(), 200)
+
+	// Mixing a request from X with a newly created request on Y MUST fail 409 without leaking host paths.
+	var reqY domain.Request
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/requests",
+		`{"project_id":"`+env.projectID+`","goal":"Task on Y"}`, uuid.NewV4().String(), 200), &reqY)
+	mixErr := env.ownerDo(http.MethodPost, "/acp/v1/projects/"+env.projectID+"/delivery-groups",
+		`{"selection_kind":"request_list","requested_mode":"separate_prs","members":[{"request_id":"`+reqA+`"},{"request_id":"`+reqY.ID+`"}]}`,
+		uuid.NewV4().String(), 409)
+	assertNoRepoPathLeak(t, mixErr, repoX, repoY)
+
+	// Pinned group on X must keep reading, deciding, and preparing against X while Y stays untouched.
+	unitAID, importKey, importResp := verifyPinnedGroupWorksOnXAfterRootChangeOverHTTP(t, env, grp.Group.ID, mainX, mainY, repoX, repoY)
+
+	// Export a valid packet+agent response on a second undecided auto group pinned to X
+	// so we can verify decision-packet and decide-import fail closed upon on-disk substitution.
+	var grpAuto domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/projects/"+env.projectID+"/delivery-groups",
+		`{"selection_kind":"request_list","requested_mode":"auto","members":[{"request_id":"`+reqA+`"},{"request_id":"`+reqB+`"}]}`,
+		uuid.NewV4().String(), 200), &grpAuto)
+	pktAutoRaw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grpAuto.Group.ID+"/decision-packet", "", "", 200)
+	assertNoRepoPathLeak(t, pktAutoRaw, repoX, repoY)
+	respAuto := runIsolatedTestGroupingAgent(pktAutoRaw, "pinned-agent")
+
+	// Grant isolation still blocks request-scoped agent credentials after X->Y root change.
+	verifyGrantIsolationOnPinnedGroupEndpoints(t, env, reqA, grp.Group.ID, unitAID, grpAuto.Group.ID, respAuto, repoX, repoY)
+
+	// Replace directory X on disk with an impostor repo at the EXACT same path X (same X/.git path string!).
+	verifyImpostorRepoSubstitutionAtSamePathOverHTTP(t, env, grp.Group.ID, unitAID, importKey, importResp, grpAuto.Group.ID, respAuto, mainX, repoX, repoY)
+}
+
+func verifyPinnedGroupWorksOnXAfterRootChangeOverHTTP(
+	t *testing.T,
+	env *apiDeliveryGroupEnv,
+	groupID, mainX, mainY, repoX, repoY string,
+) (unitAID, importKey string, agentResp []byte) {
+	t.Helper()
+	showRaw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+groupID, "", "", 200)
+	assertNoRepoPathLeak(t, showRaw, repoX, repoY)
+	var show domain.DeliveryGroupDetail
+	env.mustDecode(showRaw, &show)
+	if show.Git == nil || !show.Git.Healthy || show.Git.LiveTargetHead != mainX {
+		t.Fatalf("ShowGroup must inspect pinned repo X (%s), got %+v", mainX, show.Git)
+	}
+
+	gitRaw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+groupID+"/git", "", "", 200)
+	assertNoRepoPathLeak(t, gitRaw, repoX, repoY)
+	var gitInsp app.DeliveryGroupGitInspection
+	env.mustDecode(gitRaw, &gitInsp)
+	if gitInsp.LiveTargetHead != mainX {
+		t.Fatalf("GET /git must inspect pinned repo X (%s), got %+v", mainX, gitInsp)
+	}
+
+	pktRaw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+groupID+"/decision-packet", "", "", 200)
+	assertNoRepoPathLeak(t, pktRaw, repoX, repoY)
+	var pkt domain.DeliveryGroupDecisionPacket
+	env.mustDecode(pktRaw, &pkt)
+	if pkt.LiveTargetHead != mainX || len(pkt.Members) != 2 || !slices.Equal(pkt.Members[0].ChangedFiles, []string{"a.txt"}) {
+		t.Fatalf("decision-packet must use pinned repo X (%s), got %+v", mainX, pkt)
+	}
+
+	agentResp = runIsolatedTestGroupingAgent(pktRaw, "agent-on-x")
+	importKey = uuid.NewV4().String()
+	impRaw := env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+groupID+"/decision/import", string(agentResp), importKey, 200)
+	assertNoRepoPathLeak(t, impRaw, repoX, repoY)
+	var decided domain.DeliveryGroupDetail
+	env.mustDecode(impRaw, &decided)
+	if decided.Git == nil || !decided.Git.Healthy || decided.Git.LiveTargetHead != mainX {
+		t.Fatalf("ImportAgentDecision must enrich against pinned repo X (%s), got %+v", mainX, decided.Git)
+	}
+
+	prepRaw := env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+groupID+"/prepare", `{}`, uuid.NewV4().String(), 200)
+	assertNoRepoPathLeak(t, prepRaw, repoX, repoY)
+	var prep app.PrepareDeliveryGroupReport
+	env.mustDecode(prepRaw, &prep)
+	if prep.Group.Status != domain.DeliveryGroupStatusReady || prep.Group.Git == nil || !prep.Group.Git.Healthy || prep.Group.Git.LiveTargetHead != mainX {
+		t.Fatalf("PrepareGroup must assemble and report against pinned repo X (%s), got status=%s git=%+v", mainX, prep.Group.Status, prep.Group.Git)
+	}
+	unitAID = prep.Group.Units[0].Unit.ID
+	unitRaw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+groupID+"/units/"+unitAID, "", "", 200)
+	assertNoRepoPathLeak(t, unitRaw, repoX, repoY)
+	var unitDetail domain.DeliveryUnitDetail
+	env.mustDecode(unitRaw, &unitDetail)
+	if unitDetail.ReadinessState != domain.DeliveryUnitReadinessReady || unitDetail.Git == nil ||
+		unitDetail.Git.LiveTargetHead != mainX || !unitDetail.Git.DeliveryBranchMatches {
+		t.Fatalf("ShowUnit must reflect pinned repo X (%s), got %+v", mainX, unitDetail)
+	}
+
+	// Repo Y must remain completely untouched (same main, zero artel/delivery refs).
+	assertAPIRepoUntouched(t, repoY, mainY)
+	return unitAID, importKey, agentResp
+}
+
+func assertAPIRepoUntouched(t *testing.T, repo, expectedMain string) {
+	t.Helper()
+	if got := runAPIGit(t, repo, "rev-parse", "refs/heads/main"); got != expectedMain {
+		t.Fatalf("repo main changed: %s -> %s", expectedMain, got)
+	}
+	if refs := runAPIGit(t, repo, "for-each-ref", "refs/heads/artel/delivery"); refs != "" {
+		t.Fatalf("repo must not receive delivery branches, got %q", refs)
+	}
+}
+
+func verifyGrantIsolationOnPinnedGroupEndpoints(
+	t *testing.T,
+	env *apiDeliveryGroupEnv,
+	reqID, groupID, unitID, autoGroupID string,
+	agentResp []byte,
+	repoX, repoY string,
+) {
+	t.Helper()
+	cred := env.issueCredential(reqID, "coordinator")
+	checks := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/acp/v1/delivery-groups/" + groupID, ""},
+		{http.MethodGet, "/acp/v1/delivery-groups/" + groupID + "/units/" + unitID, ""},
+		{http.MethodGet, "/acp/v1/delivery-groups/" + groupID + "/git", ""},
+		{http.MethodGet, "/acp/v1/delivery-groups/" + autoGroupID + "/decision-packet", ""},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + autoGroupID + "/decision/import", string(agentResp)},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/prepare", `{}`},
+	}
+	for _, tc := range checks {
+		key := ""
+		if tc.method == http.MethodPost {
+			key = uuid.NewV4().String()
+		}
+		raw := doAPIRequestWithAuth(t, env.handler, tc.method, tc.path, tc.body, key, cred.Token, cred.Participant, 401)
+		assertNoRepoPathLeak(t, raw, repoX, repoY)
+	}
+}
+
+func verifyImpostorRepoSubstitutionAtSamePathOverHTTP(
+	t *testing.T,
+	env *apiDeliveryGroupEnv,
+	groupID, unitAID, importKey string,
+	importResp []byte,
+	autoGroupID string,
+	respAuto []byte,
+	mainX, repoX, repoY string,
+) {
+	t.Helper()
+	impostor, impostorHead, backupX, restore := swapAPIRepoWithImpostor(t, repoX)
+	defer restore()
+
+	assertSubstitutedGroupAndUnitDegradedOverHTTP(t, env, groupID, unitAID, importKey, importResp, impostorHead, repoX, repoY, backupX, impostor)
+	assertSubstitutedMutationsRejectedOverHTTP(t, env, groupID, autoGroupID, respAuto, repoX, repoY, backupX, impostor)
+
+	restore()
+
+	var recovered domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+groupID, "", "", 200), &recovered)
+	if recovered.Status != domain.DeliveryGroupStatusReady || recovered.Git == nil || !recovered.Git.Healthy || recovered.Git.LiveTargetHead != mainX {
+		t.Fatalf("expected ShowGroup to recover to ready on restored repo X, got status=%s git=%+v", recovered.Status, recovered.Git)
+	}
+	var imported domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+autoGroupID+"/decision/import",
+		string(respAuto), uuid.NewV4().String(), 200), &imported)
+	if imported.Group.DecisionState != domain.DeliveryGroupDecisionDecided || imported.Git == nil || !imported.Git.Healthy {
+		t.Fatalf("expected decide-import to succeed once real repo X is restored, got %+v", imported)
+	}
+}
+
+func swapAPIRepoWithImpostor(t *testing.T, repoX string) (impostor, impostorHead, backupX string, restore func()) {
+	t.Helper()
+	impostor = initAPIGitRepo(t)
+	if err := os.WriteFile(filepath.Join(impostor, "impostor.txt"), []byte("spoofed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runAPIGit(t, impostor, "add", "impostor.txt")
+	runAPIGit(t, impostor, "commit", "-m", "impostor commit")
+	impostorHead = runAPIGit(t, impostor, "rev-parse", "refs/heads/main")
+	backupX = filepath.Join(filepath.Dir(repoX), "backup-repo-x")
+	if err := os.Rename(repoX, backupX); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(impostor, repoX); err != nil {
+		_ = os.Rename(backupX, repoX)
+		t.Fatal(err)
+	}
+	restored := false
+	restore = func() {
+		if restored {
+			return
+		}
+		restored = true
+		if err := os.Rename(repoX, impostor); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(backupX, repoX); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return impostor, impostorHead, backupX, restore
+}
+
+func assertSubstitutedGroupAndUnitDegradedOverHTTP(
+	t *testing.T,
+	env *apiDeliveryGroupEnv,
+	groupID, unitAID, importKey string,
+	importResp []byte,
+	impostorHead string,
+	secretPaths ...string,
+) {
+	t.Helper()
+	showRaw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+groupID, "", "", 200)
+	assertNoRepoPathLeak(t, showRaw, secretPaths...)
+	var show domain.DeliveryGroupDetail
+	env.mustDecode(showRaw, &show)
+	assertDegradedIdentityGroup(t, show, impostorHead)
+	if show.Units[0].ReadinessState != domain.DeliveryUnitReadinessGitDrift ||
+		show.Units[0].Verification.State != domain.DeliveryUnitVerificationStale ||
+		show.Units[0].Verification.Satisfied {
+		t.Fatalf("ShowGroup unit must downgrade to git_drift+stale on substituted repo X, got %+v", show.Units[0])
+	}
+
+	unitRaw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+groupID+"/units/"+unitAID, "", "", 200)
+	assertNoRepoPathLeak(t, unitRaw, secretPaths...)
+	var unitDetail domain.DeliveryUnitDetail
+	env.mustDecode(unitRaw, &unitDetail)
+	if unitDetail.ReadinessState != domain.DeliveryUnitReadinessGitDrift ||
+		unitDetail.Verification.State != domain.DeliveryUnitVerificationStale ||
+		unitDetail.Git == nil || unitDetail.Git.LiveTargetHead != "" ||
+		!strings.Contains(unitDetail.Git.Error, "project repository identity changed") {
+		t.Fatalf("ShowUnit must fail closed on substituted repo X, got %+v", unitDetail)
+	}
+
+	replayRaw := env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+groupID+"/decision/import", string(importResp), importKey, 200)
+	assertNoRepoPathLeak(t, replayRaw, secretPaths...)
+	var replayed domain.DeliveryGroupDetail
+	env.mustDecode(replayRaw, &replayed)
+	assertDegradedIdentityGroup(t, replayed, impostorHead)
+}
+
+func assertDegradedIdentityGroup(t *testing.T, detail domain.DeliveryGroupDetail, impostorHead string) {
+	t.Helper()
+	if detail.Status == domain.DeliveryGroupStatusReady || detail.Git == nil || detail.Git.Healthy ||
+		detail.Git.LiveTargetHead != "" || detail.Git.LiveTargetHead == impostorHead ||
+		!strings.Contains(detail.Git.Error, "project repository identity changed") {
+		t.Fatalf("group view must fail closed on substituted repo X, got status=%s git=%+v", detail.Status, detail.Git)
+	}
+}
+
+func assertSubstitutedMutationsRejectedOverHTTP(
+	t *testing.T,
+	env *apiDeliveryGroupEnv,
+	groupID, autoGroupID string,
+	respAuto []byte,
+	repoX string,
+	otherPaths ...string,
+) {
+	t.Helper()
+	secretPaths := append([]string{repoX}, otherPaths...)
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/acp/v1/delivery-groups/" + groupID + "/git", ""},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/prepare", `{}`},
+		{http.MethodGet, "/acp/v1/delivery-groups/" + autoGroupID + "/decision-packet", ""},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + autoGroupID + "/decision/import", string(respAuto)},
+	} {
+		key := ""
+		if tc.method == http.MethodPost {
+			key = uuid.NewV4().String()
+		}
+		errRaw := env.ownerDo(tc.method, tc.path, tc.body, key, 409)
+		assertNoRepoPathLeak(t, errRaw, secretPaths...)
+		if !strings.Contains(string(errRaw), "project repository identity changed") {
+			t.Fatalf("%s %s expected repository identity mismatch error, got %s", tc.method, tc.path, string(errRaw))
+		}
+	}
+	if refsImp := runAPIGit(t, repoX, "for-each-ref", "refs/heads/artel/delivery"); refsImp != "" {
+		t.Fatalf("impostor repo must not be mutated, got refs %q", refsImp)
+	}
+}
+
+func assertNoRepoPathLeak(t *testing.T, body []byte, paths ...string) {
+	t.Helper()
+	text := string(body)
+	for _, p := range paths {
+		if p != "" && strings.Contains(text, p) {
+			t.Fatalf("response leaked internal path %q: %s", p, text)
+		}
+	}
+	if strings.Contains(text, "/.git") {
+		t.Fatalf("response leaked internal .git path: %s", text)
+	}
+}
