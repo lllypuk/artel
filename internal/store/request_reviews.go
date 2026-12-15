@@ -78,6 +78,7 @@ type ReviewFinish struct {
 	Findings          []domain.RequestReviewFinding
 	OpenQuestions     []domain.RequestReviewOpenQuestion
 	FindingsTruncated bool
+	Telemetry         *domain.RequestReviewTelemetry
 	StopReason        string
 }
 
@@ -785,6 +786,9 @@ func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain.Cal
 		if _, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='error', claim='', record=? WHERE id=? AND state='pending'", string(rec), cand.review.ID); err != nil {
 			return nil, false, err
 		}
+		if err := insertRequestReviewMetricsTx(ctx, tx, cand.review, nil, now); err != nil {
+			return nil, false, err
+		}
 		if err := setCoordinatorReviewAssignment(ctx, tx, cand.review.RequestID, true); err != nil {
 			return nil, false, err
 		}
@@ -1042,6 +1046,9 @@ func (s *Store) FinishReview(ctx context.Context, claimed *ClaimedReview, finish
 	if n != 1 {
 		return domain.RequestReview{}, ErrReviewClaimMismatch
 	}
+	if err := insertRequestReviewMetricsTx(ctx, tx, rv, finish.Telemetry, now); err != nil {
+		return domain.RequestReview{}, err
+	}
 	return rv, tx.Commit()
 }
 
@@ -1168,6 +1175,9 @@ func (s *Store) ReconcileUnservicedReviews(ctx context.Context, servicedProjects
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE request_reviews SET state='error', claim='', record=? WHERE id=? AND state='pending'", string(rec), rv.ID); err != nil {
+			return err
+		}
+		if err := insertRequestReviewMetricsTx(ctx, tx, rv, nil, now); err != nil {
 			return err
 		}
 		if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {

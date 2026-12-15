@@ -95,3 +95,79 @@ type RequestReview struct {
 	StartedAt         string                      `json:"started_at,omitempty"`
 	FinishedAt        string                      `json:"finished_at,omitempty"`
 }
+
+// RequestReviewTelemetryStatus classifies the completeness of stored revmux
+// run-level telemetry for a review round.
+type RequestReviewTelemetryStatus string
+
+const (
+	RequestReviewTelemetryComplete    RequestReviewTelemetryStatus = "complete"
+	RequestReviewTelemetryPartial     RequestReviewTelemetryStatus = "partial"
+	RequestReviewTelemetryUnavailable RequestReviewTelemetryStatus = "unavailable"
+	RequestReviewTelemetryUnknown     RequestReviewTelemetryStatus = "unknown"
+)
+
+// ValidRequestReviewTelemetryStatus reports whether s is a supported telemetry status.
+func ValidRequestReviewTelemetryStatus(s RequestReviewTelemetryStatus) bool {
+	switch s {
+	case RequestReviewTelemetryComplete,
+		RequestReviewTelemetryPartial,
+		RequestReviewTelemetryUnavailable,
+		RequestReviewTelemetryUnknown:
+		return true
+	}
+	return false
+}
+
+// RequestReviewTelemetrySource identifies which verified revmux artifact(s)
+// supplied a round's run-level telemetry.
+type RequestReviewTelemetrySource string
+
+const (
+	RequestReviewTelemetrySourceNone              RequestReviewTelemetrySource = "none"
+	RequestReviewTelemetrySourceReport            RequestReviewTelemetrySource = "report"
+	RequestReviewTelemetrySourceManifest          RequestReviewTelemetrySource = "manifest"
+	RequestReviewTelemetrySourceReportAndManifest RequestReviewTelemetrySource = "report_and_manifest"
+)
+
+// ValidRequestReviewTelemetrySource reports whether s is a supported telemetry source.
+func ValidRequestReviewTelemetrySource(s RequestReviewTelemetrySource) bool {
+	switch s {
+	case RequestReviewTelemetrySourceNone,
+		RequestReviewTelemetrySourceReport,
+		RequestReviewTelemetrySourceManifest,
+		RequestReviewTelemetrySourceReportAndManifest:
+		return true
+	}
+	return false
+}
+
+// RequestReviewTelemetry holds safe, whole-run revmux aggregates captured by
+// the daemon for one review round. It never stores prompts, paths, dialogue,
+// logs, tool payloads, or re-summed stage/agent totals.
+//
+// Nil DurationMS or Tokens means missing/unknown, never zero; an explicit 0 is
+// represented by a non-nil pointer to 0.
+type RequestReviewTelemetry struct {
+	Status           RequestReviewTelemetryStatus `json:"status"`
+	Source           RequestReviewTelemetrySource `json:"source"`
+	DurationMS       *int64                       `json:"duration_ms"`
+	Tokens           *int64                       `json:"tokens"`
+	RevmuxStartedAt  *string                      `json:"revmux_started_at"`
+	RevmuxFinishedAt *string                      `json:"revmux_finished_at"`
+	RecordedAt       *string                      `json:"recorded_at"`
+}
+
+// RequestReviewMetricsRecord binds one round's revmux telemetry to its
+// canonical Artel review round identity.
+type RequestReviewMetricsRecord struct {
+	ReviewID     string                 `json:"review_id"`
+	RequestID    string                 `json:"request_id"`
+	Round        int                    `json:"round"`
+	Cycle        int                    `json:"cycle"`
+	RevmuxTask   string                 `json:"revmux_task"`
+	RevmuxRun    string                 `json:"revmux_run"`
+	BaseRevision string                 `json:"base_revision"`
+	HeadRevision string                 `json:"head_revision"`
+	Telemetry    RequestReviewTelemetry `json:"telemetry"`
+}
