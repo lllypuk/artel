@@ -69,6 +69,7 @@ type Error struct {
 	Message                string `json:"message"`
 	CurrentVersion         int64  `json:"current_version,omitempty"`
 	BlockingNotificationID string `json:"blocking_notification_id,omitempty"`
+	BlockingCallbackID     string `json:"blocking_callback_id,omitempty"`
 }
 
 func (e *Error) Error() string      { return e.Message }

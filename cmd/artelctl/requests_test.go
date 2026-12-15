@@ -372,3 +372,98 @@ func assertCLIReviewPagesAndClose(t *testing.T, h *cliReviewHarness, reqID, coor
 	}
 	h.runAgent(t, coordFile, 0, "close", "--revision", tipSHA, "--verification", "verified after revmux pass", "--summary", "Completed after revmux pass")
 }
+
+func runCLIWithWant(t *testing.T, want int, args ...string) (string, string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	if code := run(args, &out, &errOut); code != want {
+		t.Fatalf("artelctl %v: exit=%d want=%d stdout=%s stderr=%s", args, code, want, out.String(), errOut.String())
+	}
+	return out.String(), errOut.String()
+}
+
+func TestRequestsCLIOwnerEnvDefaultsAndAgentGrantIsolation(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	t.Setenv("ARTEL_ENDPOINT", "")
+	t.Setenv("ARTEL_TOKEN_FILE", "")
+	h := newCLIReviewHarness(t)
+
+	var req domain.Request
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--goal", "Env context test")), &req); err != nil {
+		t.Fatal(err)
+	}
+	coordFile := filepath.Join(h.priv, "coord-env.grant")
+	h.runOwner(t, 0, "credential", "--request", req.ID, "--participant", "coordinator", "--output", coordFile)
+	h.runAgent(t, coordFile, 0, "start")
+	h.runAgent(t, coordFile, 0, "message", "--recipient", "owner", "--text", "Blocked on isolated daemon")
+	var dec domain.RequestDecision
+	if err := json.Unmarshal([]byte(h.runAgent(t, coordFile, 0, "ask", "--question", "Pick one", "--scope", "cli", "--option", "a", "--option", "b", "--recommendation", "a")), &dec); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Owner context via ARTEL_ENDPOINT + ARTEL_TOKEN_FILE executes generated details commands without flags.
+	t.Setenv("ARTEL_ENDPOINT", h.endpoint)
+	t.Setenv("ARTEL_TOKEN_FILE", h.tokenPath)
+	outShow, _ := runCLIWithWant(t, 0, "requests", "show", "--request", req.ID)
+	if !strings.Contains(outShow, req.ID) {
+		t.Fatalf("unexpected show output: %s", outShow)
+	}
+	outChan, _ := runCLIWithWant(t, 0, "requests", "channel", "--request", req.ID)
+	if !strings.Contains(outChan, "Blocked on isolated daemon") {
+		t.Fatalf("unexpected channel output: %s", outChan)
+	}
+	outDec, _ := runCLIWithWant(t, 0, "requests", "decisions", "--request", req.ID)
+	if !strings.Contains(outDec, dec.ID) {
+		t.Fatalf("unexpected decisions output: %s", outDec)
+	}
+	outAns, _ := runCLIWithWant(t, 0, "requests", "answer", "--request", req.ID, "--decision", dec.ID, "--choice", "a")
+	if !strings.Contains(outAns, `"choice":"a"`) {
+		t.Fatalf("unexpected answer output: %s", outAns)
+	}
+	outRes, _ := runCLIWithWant(t, 0, "requests", "result", "--request", req.ID)
+	if !strings.Contains(outRes, req.ID) {
+		t.Fatalf("unexpected result output: %s", outRes)
+	}
+
+	// 2. Explicit --endpoint / --token-file override ambient env; non-loopback ARTEL_ENDPOINT fails with exit 2.
+	t.Setenv("ARTEL_ENDPOINT", "http://example.com:7331")
+	t.Setenv("ARTEL_TOKEN_FILE", filepath.Join(h.priv, "nonexistent.token"))
+	runCLIWithWant(t, 2, "requests", "show", "--request", req.ID)
+	runCLIWithWant(t, 0, "requests", "show", "--request", req.ID, "--endpoint", h.endpoint, "--token-file", h.tokenPath)
+
+	// 3. Explicit --agent-file is strictly isolated from owner env defaults (ARTEL_ENDPOINT & ARTEL_TOKEN_FILE):
+	// succeeds on allowed agent route without "choose one credential", NEVER escalates to owner token on owner-only answer.
+	t.Setenv("ARTEL_ENDPOINT", "http://example.com:7331")
+	t.Setenv("ARTEL_TOKEN_FILE", h.tokenPath)
+	runCLIWithWant(t, 0, "requests", "show", "--endpoint", h.endpoint, "--agent-file", coordFile)
+	_, errAns := runCLIWithWant(t, 1, "requests", "answer", "--endpoint", h.endpoint, "--agent-file", coordFile, "--decision", dec.ID, "--choice", "b")
+	if !strings.Contains(errAns, "HTTP 403") {
+		t.Fatalf("expected coordinator grant rejected with 403 even with ARTEL_TOKEN_FILE set, got %q", errAns)
+	}
+	// Without --endpoint, --agent-file does NOT inherit non-loopback ARTEL_ENDPOINT (would fail exit 2 if it did;
+	// instead targets loopback 7331 / unavailable -> exit 1, not exit 2 invalid loopback endpoint).
+	_, errNoEp := runCLIWithWant(t, 1, "requests", "show", "--agent-file", coordFile)
+	if strings.Contains(errNoEp, "invalid loopback endpoint") {
+		t.Fatalf("--agent-file must ignore ARTEL_ENDPOINT, got %q", errNoEp)
+	}
+
+	// 4. ARTEL_REQUEST_CREDENTIAL_FILE + ARTEL_TOKEN_FILE together without explicit credential flag -> exit 2 (no silent mixing).
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", coordFile)
+	t.Setenv("ARTEL_TOKEN_FILE", h.tokenPath)
+	_, errMix := runCLIWithWant(t, 2, "requests", "show", "--endpoint", h.endpoint)
+	if !strings.Contains(errMix, "choose one credential") {
+		t.Fatalf("expected choose one credential when both env vars set, got %q", errMix)
+	}
+	// Explicit --token-file + ARTEL_REQUEST_CREDENTIAL_FILE still fails closed with exit 2.
+	_, errMixFlag := runCLIWithWant(t, 2, "requests", "show", "--endpoint", h.endpoint, "--token-file", h.tokenPath)
+	if !strings.Contains(errMixFlag, "choose one credential") {
+		t.Fatalf("expected choose one credential for --token-file + ARTEL_REQUEST_CREDENTIAL_FILE, got %q", errMixFlag)
+	}
+	// ARTEL_REQUEST_CREDENTIAL_FILE alone ignores non-loopback ARTEL_ENDPOINT and enforces grant boundaries.
+	t.Setenv("ARTEL_TOKEN_FILE", "")
+	runCLIWithWant(t, 0, "requests", "show", "--endpoint", h.endpoint)
+	_, errEnvAgent := runCLIWithWant(t, 1, "requests", "answer", "--endpoint", h.endpoint, "--decision", dec.ID, "--choice", "b")
+	if !strings.Contains(errEnvAgent, "HTTP 403") {
+		t.Fatalf("expected ARTEL_REQUEST_CREDENTIAL_FILE grant boundary (403), got %q", errEnvAgent)
+	}
+}

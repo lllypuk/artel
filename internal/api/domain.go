@@ -32,8 +32,9 @@ type server struct {
 type Option func(*serverConfig)
 
 type serverConfig struct {
-	workspaces *app.RequestWorkspaces
-	readiness  *app.ProjectReadiness
+	workspaces       *app.RequestWorkspaces
+	readiness        *app.ProjectReadiness
+	revisionDelivery *app.RevisionDeliveryService
 }
 
 // WithRequestWorkspaces configures the shared serialized RequestWorkspaces
@@ -67,6 +68,9 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 		instance, _ := s.RequestInstance(ctx)
 		cfg.readiness = app.NewProjectReadiness(s, local.Paths{DataDir: s.DataDir()}, instance, false, acp.Config{})
 	}
+	if cfg.revisionDelivery == nil {
+		cfg.revisionDelivery = app.NewRevisionDeliveryService(s, cfg.workspaces, nil)
+	}
 	a := &server{ctx: ctx, store: s, app: app.New(s)}
 	mux := http.NewServeMux()
 	observerapi.MountOwner(mux, s)
@@ -76,6 +80,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountRequests(ctx, mux, s, cfg.workspaces)
 	mountStats(mux, s)
 	mountProjects(mux, s, cfg.readiness)
+	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)

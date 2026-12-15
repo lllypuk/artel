@@ -286,6 +286,9 @@ func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 	if err := supersedeParticipantBlockReactionsTx(t.ctx, t.tx, t.RequestID, recipient, t.now, domain.BlockReactionSupersededBlockCleared); err != nil {
 		return err
 	}
+	if err := supersedeParticipantBlockCallbacksTx(t.ctx, t.tx, t.RequestID, recipient, t.now, domain.CallbackSupersededBlockCleared); err != nil {
+		return err
+	}
 	hasTurns, err := hasTable(t.ctx, t.tx, "acp_turns")
 	if err != nil || !hasTurns {
 		return err
@@ -507,6 +510,15 @@ func recordACPBlockTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, reason,
 	}); err != nil {
 		return err
 	}
+	if err := materializeCallbackForActiveBindingTx(ctx, tx, a.RequestID, nowStr, callbackCandidate{
+		Kind:        domain.CallbackKindWorkBlocked,
+		SourceID:    "acp:" + eventID,
+		BlockSource: domain.RequestBlockSourceACP,
+		Participant: a.Participant,
+		EventID:     eventID,
+	}); err != nil {
+		return err
+	}
 	return materializeBlockReactionsForActiveBindingsTx(ctx, tx, a.RequestID, nowStr, blockReactionCandidate{
 		SourceID:    "acp:" + eventID,
 		BlockSource: domain.RequestBlockSourceACP,
@@ -629,6 +641,12 @@ func (s *Store) RecoverACP(ctx context.Context) error {
 		return err
 	}
 	if err := s.RecoverBlockReactions(ctx); err != nil {
+		return err
+	}
+	if err := s.RecoverCallbacks(ctx); err != nil {
+		return err
+	}
+	if err := s.RecoverRevisionDeliveries(ctx); err != nil {
 		return err
 	}
 	if err := s.recoverSetupACP(ctx); err != nil {

@@ -34,6 +34,7 @@ paths:
               properties:
                 project_id: {$ref: '#/components/schemas/UUID'}
                 goal: {type: string}
+                delivery_limit: {$ref: '#/components/schemas/RequestDeliveryLimit'}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -202,6 +203,104 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/WorkOutcome'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/delivery-policy:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: getRequestDeliveryPolicy
+      description: Owner-only diagnostics for a request's effective delivery policy (live project policy intersected with request narrowing bounds and clamped stale permissions).
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Effective request delivery policy diagnostics
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestDeliveryPolicy'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: setRequestDeliveryPolicy
+      description: Owner-only narrowing of per-request delivery bounds. Cannot expand current project permissions.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SetDeliveryPolicyRequest'}
+      responses:
+        '200':
+          description: Updated effective request delivery policy
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestDeliveryPolicy'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/deliveries:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: listRevisionDeliveries
+      description: Owner-only paginated list of durable revision delivery outcomes for a request.
+      security: [{owner: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+      responses:
+        '200':
+          description: Durable revision delivery page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RevisionDeliveryPage'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: deliverRequestRevision
+      description: Owner-only delivery gate for a closed request's verified Git revision. Re-checks live effective policy, verified revision integrity, and duplicate/unknown fences while holding project, Git tip, and policy locks through target dispatch, and persists the Idempotency-Key and request identity before invocation and its receipt with the outcome (replaying identical retries for succeeded, unknown, and not_applied including across restarts, and returning 409 on key reuse with a different payload). Fails closed in local-only mode when no external target is enabled.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeliverRevisionRequest'}
+      responses:
+        '200':
+          description: Recorded durable revision delivery outcome
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RevisionDelivery'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/deliveries/{delivery}:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/RevisionDeliveryID'}]
+    get:
+      operationId: getRevisionDelivery
+      description: Owner-only inspection of one durable revision delivery record, its attempts, and recovery guide when uncertain.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Revision delivery details and attempts
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RevisionDeliveryDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/deliveries/{delivery}/resolve:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/RevisionDeliveryID'}]
+    post:
+      operationId: resolveRevisionDelivery
+      description: Owner-only manual reconciliation of an unknown revision delivery outcome after external verification.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveRevisionDeliveryRequest'}
+      responses:
+        '200':
+          description: Reconciled revision delivery record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RevisionDelivery'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/credentials/{participant}:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkParticipantID'}]
@@ -706,6 +805,215 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/RequestNotification'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/callback-binding:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    put:
+      operationId: putWorkRequestCallbackBinding
+      description: >-
+        Owner-only explicit post-turn initiator callback binding between one autonomous work
+        request and one exact external conversation/thread UUID (first adapter: client="codex").
+        Atomically materializes open owner decisions, active blocks, or request_completed without
+        duplicating live callbacks.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PutCallbackBinding'}
+      responses:
+        '200':
+          description: Active callback binding or exact idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CallbackBinding'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: getWorkRequestCallbackBinding
+      description: Owner-only read of the latest explicit callback binding (active or revoked) for a request.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Latest callback binding for the request
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CallbackBinding'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: deleteWorkRequestCallbackBinding
+      description: >-
+        Owner-only revocation of the active callback binding for a request. Supersedes unstarted
+        pending callbacks while preserving accepted, processing, replied, unknown, or dismissed history.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: expected_version, in: query, schema: {$ref: '#/components/schemas/Version'}}
+      responses:
+        '200':
+          description: Revoked callback binding or exact idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CallbackBinding'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/callbacks:
+    get:
+      operationId: listWorkRequestCallbacks
+      description: >-
+        Owner-only chronological listing of durable initiator callback records strictly after the
+        sequence cursor, with optional request_id, project_id, binding_id, state, kind, and
+        active_only filters. Contains only privacy-safe metadata without prose or secrets.
+      security: [{owner: []}]
+      parameters:
+        - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: project_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: binding_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
+        - {name: state, in: query, schema: {type: string, enum: [pending, dispatching, unknown, accepted, processing, replied, superseded, dismissed]}}
+        - {name: kind, in: query, schema: {type: string, enum: [decision_requested, work_blocked, request_completed]}}
+        - {name: active_only, in: query, schema: {type: boolean}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Bounded chronological page of durable callbacks
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestCallbackPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/callbacks/{callback}:
+    parameters: [{$ref: '#/components/parameters/WorkCallbackID'}]
+    get:
+      operationId: getWorkRequestCallback
+      description: >-
+        Owner-only read of one callback record together with a bounded chronological page of its
+        dispatch attempts and nullable milestone timing intervals.
+      security: [{owner: []}]
+      parameters:
+        - {name: attempts_after, in: query, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: attempts_limit, in: query, schema: {type: integer, minimum: 0, maximum: 500, default: 100}}
+      responses:
+        '200':
+          description: Callback state, bounded attempt history, and timing intervals
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestCallbackDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/callbacks/{callback}/claim:
+    parameters: [{$ref: '#/components/parameters/WorkCallbackID'}]
+    post:
+      operationId: claimWorkRequestCallback
+      description: >-
+        Owner-only atomic claim of one pending callback for dispatch, enforcing global
+        (client, conversation_id) serialization while dispatching or unresolved daemon_restart.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ClaimCallback'}
+      responses:
+        '200':
+          description: Claimed callback and newly created dispatching attempt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CallbackClaimResult'}
+        '409':
+          description: >-
+            Version/binding/state/source/idempotency conflict, or active conversation reservation
+            conflict carrying blocking_callback_id.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CallbackClaimConflictError'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/callbacks/{callback}/attempts/{attempt}:
+    parameters: [{$ref: '#/components/parameters/WorkCallbackID'}, {$ref: '#/components/parameters/WorkCallbackAttemptID'}]
+    post:
+      operationId: recordWorkRequestCallbackAttempt
+      description: >-
+        Owner-only recording of the outcome for the active dispatching attempt. Accepted records
+        accepted_at only and never populates processing_confirmed_at or replied_at.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordCallbackAttempt'}
+      responses:
+        '200':
+          description: Updated callback and completed attempt record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CallbackClaimResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/callbacks/{callback}/ack:
+    parameters: [{$ref: '#/components/parameters/WorkCallbackID'}]
+    post:
+      operationId: ackWorkRequestCallback
+      description: >-
+        Owner-only explicit confirmation from the initiator that processing of an accepted
+        callback has started (accepted -> processing, recording processing_confirmed_at).
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AckCallback'}
+      responses:
+        '200':
+          description: Callback in processing state or exact idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestCallback'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/callbacks/{callback}/confirm-reply:
+    parameters: [{$ref: '#/components/parameters/WorkCallbackID'}]
+    post:
+      operationId: confirmWorkRequestCallbackReply
+      description: >-
+        Owner-only explicit confirmation from the initiator that one concise reply has been
+        delivered in the original dialogue (processing or accepted -> replied, recording replied_at).
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConfirmCallbackReply'}
+      responses:
+        '200':
+          description: Callback in terminal replied state or exact idempotent replay
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestCallback'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/callbacks/{callback}/resolve:
+    parameters: [{$ref: '#/components/parameters/WorkCallbackID'}]
+    post:
+      operationId: resolveWorkRequestCallback
+      description: >-
+        Owner-only explicit recovery for dispatching or unknown callbacks without automatic blind retries.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveCallback'}
+      responses:
+        '200':
+          description: Resolved callback record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestCallback'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/block-reaction-bindings:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
@@ -1278,6 +1586,35 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProjectReadiness'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/projects/{id}/delivery-policy:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      operationId: getProjectDeliveryPolicy
+      summary: Inspect owner-configured project delivery boundary permissions (owner only)
+      responses:
+        '200':
+          description: Project delivery policy (local-only by default)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectDeliveryPolicy'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: setProjectDeliveryPolicy
+      summary: Update owner-configured project delivery boundary permissions (owner only)
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SetDeliveryPolicyRequest'}
+      responses:
+        '200':
+          description: Updated project delivery policy
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectDeliveryPolicy'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects/{id}/tasks:
     parameters: [{$ref: '#/components/parameters/ID'}]
     post:
@@ -1679,8 +2016,11 @@ components:
     WorkCardID: {name: card, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkDecisionID: {name: decision, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkReviewID: {name: review, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    RevisionDeliveryID: {name: delivery, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkNotificationID: {name: notification, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkNotificationAttemptID: {name: attempt, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    WorkCallbackID: {name: callback, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    WorkCallbackAttemptID: {name: attempt, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     BlockReactionBindingID: {name: binding, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     BlockReactionID: {name: reaction, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     BlockReactionAttemptID: {name: attempt, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -2258,6 +2598,203 @@ components:
       required: [action, expected_version]
       properties:
         action: {type: string, enum: [unknown, pending, queued, confirmed, dismissed]}
+        expected_version: {$ref: '#/components/schemas/Version'}
+    PutCallbackBinding:
+      type: object
+      additionalProperties: false
+      required: [client, conversation_id]
+      properties:
+        client: {type: string, enum: [codex]}
+        conversation_id: {$ref: '#/components/schemas/UUID'}
+        expected_version: {type: integer, format: int64, minimum: 0}
+    CallbackBinding:
+      type: object
+      additionalProperties: false
+      required: [id, request_id, project_id, client, conversation_id, status, version, created_at, updated_at, revoked_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        client: {type: string, minLength: 1, pattern: '^[a-z][a-z0-9_-]*$'}
+        conversation_id: {$ref: '#/components/schemas/UUID'}
+        status: {type: string, enum: [active, revoked]}
+        version: {$ref: '#/components/schemas/Version'}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        revoked_at: {$ref: '#/components/schemas/NullableDateTime'}
+    RequestCallback:
+      type: object
+      additionalProperties: false
+      required: [seq, id, request_id, project_id, binding_id, binding_version, client, conversation_id, kind, source_id, state, version, attempt_count, created_at, updated_at, last_attempt_at, accepted_at, processing_confirmed_at, replied_at, superseded_at, dismissed_at, resolved_at]
+      properties:
+        seq: {type: integer, format: int64, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        binding_id: {$ref: '#/components/schemas/UUID'}
+        binding_version: {$ref: '#/components/schemas/Version'}
+        client: {type: string, minLength: 1, pattern: '^[a-z][a-z0-9_-]*$'}
+        conversation_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [decision_requested, work_blocked, request_completed]}
+        source_id: {type: string, minLength: 1}
+        state: {type: string, enum: [pending, dispatching, unknown, accepted, processing, replied, superseded, dismissed]}
+        version: {$ref: '#/components/schemas/Version'}
+        attempt_count: {type: integer, minimum: 0}
+        active_attempt_id: {$ref: '#/components/schemas/UUID'}
+        decision_id: {$ref: '#/components/schemas/UUID'}
+        block_source: {type: string, enum: [acp, review]}
+        participant: {type: string}
+        review_id: {$ref: '#/components/schemas/UUID'}
+        review_state: {type: string, enum: [failed, degraded, error, interrupted]}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        event_id: {$ref: '#/components/schemas/UUID'}
+        event_seq: {type: integer, format: int64, minimum: 1}
+        event_created_at: {type: string, format: date-time}
+        client_ref: {type: string, maxLength: 128}
+        last_failure_reason: {type: string, enum: [session_busy, session_closed, session_unavailable, client_unavailable, unsupported_client, temporary_error]}
+        unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_response, transport_disconnected, daemon_restart, abandoned_attempt]}
+        resolution: {type: string, enum: [pending, accepted, processing, replied, dismissed]}
+        superseded_reason: {type: string, enum: [decision_answered, block_cleared, review_superseded, request_closed, binding_revoked, binding_changed, source_inactive]}
+        replacement_callback_id: {$ref: '#/components/schemas/UUID'}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        last_attempt_at: {$ref: '#/components/schemas/NullableDateTime'}
+        accepted_at: {$ref: '#/components/schemas/NullableDateTime'}
+        processing_confirmed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        replied_at: {$ref: '#/components/schemas/NullableDateTime'}
+        superseded_at: {$ref: '#/components/schemas/NullableDateTime'}
+        dismissed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
+    CallbackAttempt:
+      type: object
+      additionalProperties: false
+      required: [id, callback_id, binding_id, conversation_id, attempt_number, state, started_at, finished_at, resolved_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        callback_id: {$ref: '#/components/schemas/UUID'}
+        binding_id: {$ref: '#/components/schemas/UUID'}
+        conversation_id: {$ref: '#/components/schemas/UUID'}
+        attempt_number: {type: integer, minimum: 1}
+        receiver_id: {type: string, maxLength: 128}
+        state: {type: string, enum: [dispatching, retryable_failure, unsupported_client, unknown, accepted]}
+        client_ref: {type: string, maxLength: 128}
+        failure_reason: {type: string, enum: [session_busy, session_closed, session_unavailable, client_unavailable, unsupported_client, temporary_error]}
+        unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_response, transport_disconnected, daemon_restart, abandoned_attempt]}
+        started_at: {type: string, format: date-time}
+        finished_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolution: {type: string, enum: [pending, accepted, processing, replied, dismissed]}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
+    CallbackTiming:
+      type: object
+      additionalProperties: false
+      required: [event_to_saved_ms, event_to_accepted_ms, event_to_processing_ms, event_to_replied_ms, accepted_to_processing_ms, processing_to_replied_ms, accepted_to_replied_ms]
+      properties:
+        event_to_saved_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+        event_to_accepted_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+        event_to_processing_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+        event_to_replied_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+        accepted_to_processing_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+        processing_to_replied_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+        accepted_to_replied_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+    RequestCallbackPage:
+      type: object
+      additionalProperties: false
+      required: [instance_id, callbacks, next_after, has_more]
+      properties:
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        callbacks: {type: array, items: {$ref: '#/components/schemas/RequestCallback'}}
+        next_after: {type: integer, format: int64, minimum: 0}
+        has_more: {type: boolean}
+    RequestCallbackDetail:
+      type: object
+      additionalProperties: false
+      required: [callback, attempts, next_attempts_after, has_more_attempts, timing]
+      properties:
+        callback: {$ref: '#/components/schemas/RequestCallback'}
+        attempts: {type: array, items: {$ref: '#/components/schemas/CallbackAttempt'}}
+        next_attempts_after: {type: integer, minimum: 0}
+        has_more_attempts: {type: boolean}
+        timing: {$ref: '#/components/schemas/CallbackTiming'}
+    ClaimCallback:
+      type: object
+      additionalProperties: false
+      required: [expected_version, binding_id, conversation_id]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+        binding_id: {$ref: '#/components/schemas/UUID'}
+        conversation_id: {$ref: '#/components/schemas/UUID'}
+        receiver_id: {type: string, maxLength: 128}
+    CallbackClaimResult:
+      type: object
+      additionalProperties: false
+      required: [callback, attempt]
+      properties:
+        callback: {$ref: '#/components/schemas/RequestCallback'}
+        attempt: {$ref: '#/components/schemas/CallbackAttempt'}
+    CallbackClaimConversationBlockedError:
+      type: object
+      additionalProperties: false
+      required: [code, message, blocking_callback_id]
+      properties:
+        code: {type: string, enum: [conflict]}
+        message: {type: string}
+        blocking_callback_id: {type: string, format: uuid, minLength: 36, maxLength: 36, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'}
+    CallbackClaimConflictError:
+      oneOf:
+        - {$ref: '#/components/schemas/CallbackClaimConversationBlockedError'}
+        - {$ref: '#/components/schemas/Error'}
+    RecordCallbackAttemptRetryableFailure:
+      type: object
+      additionalProperties: false
+      required: [outcome, failure_reason]
+      properties:
+        outcome: {type: string, enum: [retryable_failure]}
+        failure_reason: {type: string, enum: [session_busy, session_closed, session_unavailable, client_unavailable, unsupported_client, temporary_error]}
+    RecordCallbackAttemptUnsupportedClient:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {type: string, enum: [unsupported_client]}
+        failure_reason: {type: string, enum: [unsupported_client]}
+    RecordCallbackAttemptUnknown:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {type: string, enum: [unknown]}
+        unknown_reason: {type: string, enum: [timeout, interrupted, ambiguous_response, transport_disconnected]}
+    RecordCallbackAttemptAccepted:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {type: string, enum: [accepted]}
+        client_ref: {type: string, maxLength: 128}
+    RecordCallbackAttempt:
+      oneOf:
+        - {$ref: '#/components/schemas/RecordCallbackAttemptRetryableFailure'}
+        - {$ref: '#/components/schemas/RecordCallbackAttemptUnsupportedClient'}
+        - {$ref: '#/components/schemas/RecordCallbackAttemptUnknown'}
+        - {$ref: '#/components/schemas/RecordCallbackAttemptAccepted'}
+    AckCallback:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+    ConfirmCallbackReply:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+    ResolveCallback:
+      type: object
+      additionalProperties: false
+      required: [action, expected_version]
+      properties:
+        action: {type: string, enum: [unknown, pending, accepted, processing, replied, dismissed]}
         expected_version: {$ref: '#/components/schemas/Version'}
     UUID: {type: string, format: uuid}
     ExpectedResultID:
@@ -3766,3 +4303,157 @@ components:
         occurred_at: {type: string, format: date-time}
         review: {$ref: '#/components/schemas/BlockReactionReviewContext'}
         acp: {$ref: '#/components/schemas/BlockReactionACPContext'}
+    DeliveryAction:
+      type: string
+      enum: [publish_branch, create_pull_request, merge_target_branch, release]
+    DeliveryPermissions:
+      type: object
+      additionalProperties: false
+      required: [publish_branch, create_pull_request, merge_target_branch, release]
+      properties:
+        publish_branch: {type: boolean}
+        create_pull_request: {type: boolean}
+        merge_target_branch: {type: boolean}
+        release: {type: boolean}
+    RequestDeliveryLimit:
+      type: object
+      additionalProperties: false
+      properties:
+        publish_branch: {type: boolean}
+        create_pull_request: {type: boolean}
+        merge_target_branch: {type: boolean}
+        release: {type: boolean}
+    SetDeliveryPolicyRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {type: integer, minimum: 0}
+        publish_branch: {type: boolean}
+        create_pull_request: {type: boolean}
+        merge_target_branch: {type: boolean}
+        release: {type: boolean}
+    ProjectDeliveryPolicy:
+      type: object
+      additionalProperties: false
+      required: [project_id, permissions, version, runtime_external_delivery_enabled, runtime_delivery_scope]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        permissions: {$ref: '#/components/schemas/DeliveryPermissions'}
+        version: {type: integer, minimum: 0}
+        updated_at: {type: string, format: date-time}
+        runtime_external_delivery_enabled: {type: boolean}
+        runtime_delivery_scope: {type: string, enum: [local_verified_git_revision]}
+    RequestDeliveryPolicy:
+      type: object
+      additionalProperties: false
+      required: [request_id, project_id, project_policy, project_policy_version, request_limit, request_limit_version, effective, clamped_by_project, runtime_external_delivery_enabled, runtime_delivery_scope]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        project_policy: {$ref: '#/components/schemas/DeliveryPermissions'}
+        project_policy_version: {type: integer, minimum: 0}
+        request_limit: {$ref: '#/components/schemas/RequestDeliveryLimit'}
+        request_limit_version: {type: integer, minimum: 0}
+        effective: {$ref: '#/components/schemas/DeliveryPermissions'}
+        clamped_by_project:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryAction'}
+        updated_at: {type: string, format: date-time}
+        runtime_external_delivery_enabled: {type: boolean}
+        runtime_delivery_scope: {type: string, enum: [local_verified_git_revision]}
+    DeliverRevisionRequest:
+      type: object
+      additionalProperties: false
+      required: [action, revision]
+      properties:
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    ResolveRevisionDeliveryRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version, resolution, reason]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+        resolution: {type: string, enum: [confirm_succeeded, confirm_not_applied]}
+        reason: {type: string, minLength: 1, maxLength: 1024, description: Non-empty verification evidence (at most 1024 UTF-8 bytes).}
+        external_ref: {type: string, maxLength: 256, description: Optional sanitized external reference for confirm_succeeded (at most 256 UTF-8 bytes).}
+    RevisionDelivery:
+      type: object
+      additionalProperties: false
+      required: [seq, id, request_id, project_id, action, verified_revision, base_revision, branch, state, version, attempt_count, project_policy_version, request_limit_version, created_at, updated_at, finished_at, resolved_at]
+      properties:
+        seq: {type: integer, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+        verified_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        branch: {type: string, minLength: 1}
+        state: {type: string, enum: [in_progress, succeeded, unknown, not_applied]}
+        version: {$ref: '#/components/schemas/Version'}
+        attempt_count: {type: integer, minimum: 0}
+        active_attempt_id: {$ref: '#/components/schemas/UUID'}
+        project_policy_version: {type: integer, minimum: 0}
+        request_limit_version: {type: integer, minimum: 0}
+        external_ref: {type: string}
+        outcome_summary: {type: string}
+        unknown_reason: {type: string, enum: [response_lost, timeout, interrupted, daemon_restart, ambiguous_error]}
+        failure_reason: {type: string}
+        resolution: {type: string, enum: [confirm_succeeded, confirm_not_applied]}
+        resolution_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        finished_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
+    RevisionDeliveryAttempt:
+      type: object
+      additionalProperties: false
+      required: [id, delivery_id, attempt_number, state, started_at, finished_at, resolved_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        delivery_id: {$ref: '#/components/schemas/UUID'}
+        attempt_number: {type: integer, minimum: 1}
+        state: {type: string, enum: [in_progress, succeeded, unknown, not_applied]}
+        external_ref: {type: string}
+        failure_reason: {type: string}
+        unknown_reason: {type: string, enum: [response_lost, timeout, interrupted, daemon_restart, ambiguous_error]}
+        started_at: {type: string, format: date-time}
+        finished_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolution: {type: string, enum: [confirm_succeeded, confirm_not_applied]}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
+    RevisionDeliveryRecoveryGuide:
+      type: object
+      additionalProperties: false
+      required: [state, action, verify_revision, verify_branch, steps]
+      properties:
+        state: {type: string, enum: [in_progress, unknown]}
+        unknown_reason: {type: string}
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+        verify_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        verify_branch: {type: string}
+        steps:
+          type: array
+          items: {type: string}
+    RevisionDeliveryDetail:
+      type: object
+      additionalProperties: false
+      required: [delivery, attempts]
+      properties:
+        delivery: {$ref: '#/components/schemas/RevisionDelivery'}
+        attempts:
+          type: array
+          items: {$ref: '#/components/schemas/RevisionDeliveryAttempt'}
+        recovery: {$ref: '#/components/schemas/RevisionDeliveryRecoveryGuide'}
+    RevisionDeliveryPage:
+      type: object
+      additionalProperties: false
+      required: [instance_id, deliveries, next_after, has_more]
+      properties:
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        deliveries:
+          type: array
+          items: {$ref: '#/components/schemas/RevisionDelivery'}
+        next_after: {type: integer, minimum: 0}
+        has_more: {type: boolean}

@@ -44,7 +44,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer|events|watch [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -90,9 +90,9 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 	fs := flag.NewFlagSet("artelctl requests "+command, flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	c := &requestCLI{method: spec.method, path: "/acp/v1/requests" + spec.path, ids: map[string]*string{}, body: map[string]any{}, query: url.Values{}}
-	fs.StringVar(&c.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
-	fs.StringVar(&c.token, "token-file", "", "private owner credential")
-	fs.StringVar(&c.agentFile, "agent-file", os.Getenv("ARTEL_REQUEST_CREDENTIAL_FILE"), "private assignment credential")
+	fs.StringVar(&c.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL (owner mode defaults to ARTEL_ENDPOINT or http://127.0.0.1:7331)")
+	fs.StringVar(&c.token, "token-file", "", "private owner credential (owner mode defaults to ARTEL_TOKEN_FILE or XDG owner token)")
+	fs.StringVar(&c.agentFile, "agent-file", "", "private assignment credential (defaults to ARTEL_REQUEST_CREDENTIAL_FILE)")
 	if c.method == "POST" {
 		fs.StringVar(&c.key, "request-id", "", "idempotency UUID for this mutation")
 	}
@@ -149,7 +149,46 @@ func (c *requestCLI) prepare() error {
 	return nil
 }
 
-func (c *requestCLI) validateOptions(command string) error {
+func (c *requestCLI) resolveAuthAndEndpoint(fs *flag.FlagSet) error {
+	var endpointSet, tokenSet, agentSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "endpoint":
+			endpointSet = true
+		case "token-file":
+			tokenSet = true
+		case "agent-file":
+			agentSet = true
+		}
+	})
+	envToken := strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE"))
+	envEndpoint := strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT"))
+	if !agentSet {
+		c.agentFile = strings.TrimSpace(os.Getenv("ARTEL_REQUEST_CREDENTIAL_FILE"))
+	}
+	if c.agentFile != "" {
+		if tokenSet && c.token != "" {
+			return errors.New("choose one credential")
+		}
+		if !agentSet && !tokenSet && envToken != "" {
+			return errors.New("choose one credential")
+		}
+		// Keep --agent-file and ARTEL_REQUEST_CREDENTIAL_FILE isolated from owner env defaults.
+		return nil
+	}
+	if !tokenSet && envToken != "" {
+		c.token = envToken
+	}
+	if !endpointSet && envEndpoint != "" {
+		c.endpoint = envEndpoint
+	}
+	return nil
+}
+
+func (c *requestCLI) validateOptions(command string, fs *flag.FlagSet) error {
+	if err := c.resolveAuthAndEndpoint(fs); err != nil {
+		return err
+	}
 	if command == "credential" && local.ValidatePrivateFileDestination(c.output) != nil {
 		return errors.New("private output path required")
 	}
@@ -179,6 +218,18 @@ func requests(args []string, out, errOut io.Writer) int {
 	if command == "watch" {
 		return requestWatchCommand(args[1:], out, errOut)
 	}
+	if command == "delivery-policy" {
+		return runRequestsDeliveryPolicy(args[1:], out, errOut)
+	}
+	if command == "deliveries" {
+		return runRequestsDeliveries(args[1:], out, errOut)
+	}
+	if command == "delivery" {
+		return runRequestsDeliveryShow(args[1:], out, errOut)
+	}
+	if command == "delivery-resolve" {
+		return runRequestsDeliveryResolve(args[1:], out, errOut)
+	}
 	return runRequestSpec(command, args[1:], out, errOut)
 }
 
@@ -193,7 +244,7 @@ func runRequestSpec(command string, args []string, out, errOut io.Writer) int {
 	} else if err != nil || fs.NArg() != 0 {
 		return 2
 	}
-	if err := c.validateOptions(command); err != nil {
+	if err := c.validateOptions(command, fs); err != nil {
 		return resultFail(errOut, "requests", 2, err.Error())
 	}
 	client, err := c.client()
