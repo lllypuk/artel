@@ -10,6 +10,7 @@ build: preflight
 	mkdir -p build/bin
 	go build -o build/bin/arteld ./cmd/arteld
 	go build -o build/bin/artelctl ./cmd/artelctl
+	go build -o build/bin/artel-efficiency ./cmd/artel-efficiency
 
 lint: preflight
 	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }

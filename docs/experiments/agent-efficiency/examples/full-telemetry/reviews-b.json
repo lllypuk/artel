@@ -1,0 +1,67 @@
+{
+  "items": [
+    {
+      "id": "bbbbbbbb-1111-4111-8111-111111111111",
+      "request_id": "33333333-3333-4333-8333-333333333333",
+      "round": 1,
+      "cycle": 1,
+      "revmux_task": "task-b-r1",
+      "revmux_run": "run-b-r1",
+      "profile": "hybrid",
+      "state": "failed",
+      "base_revision": "0000000000000000000000000000000000000010",
+      "head_revision": "0000000000000000000000000000000000000011",
+      "cards": [],
+      "verification": "synthetic checks before round 1",
+      "requested_by": "coordinator",
+      "exit_code": 1,
+      "gate_passed": false,
+      "gating_count": 1,
+      "sources": {"expected": 4, "reported": 4, "degraded": []},
+      "findings": [
+        {
+          "id": "f-b-1",
+          "file": "internal/example/b.go",
+          "line": 42,
+          "end_line": 48,
+          "severity": "major",
+          "confidence": 92,
+          "title": "Synthetic edge case missing",
+          "body": "Handle boundary condition",
+          "fix": "Add boundary check",
+          "verdict": "major",
+          "reason": "blocks merge",
+          "sources": ["pi-1", "agy-1"],
+          "lenses": ["correctness"]
+        }
+      ],
+      "created_at": "2026-12-14T11:00:00Z",
+      "started_at": "2026-12-14T11:00:10Z",
+      "finished_at": "2026-12-14T11:05:00Z"
+    },
+    {
+      "id": "bbbbbbbb-2222-4222-8222-222222222222",
+      "request_id": "33333333-3333-4333-8333-333333333333",
+      "round": 2,
+      "cycle": 2,
+      "revmux_task": "task-b-r1",
+      "revmux_run": "run-b-r2",
+      "profile": "hybrid-final",
+      "state": "passed",
+      "base_revision": "0000000000000000000000000000000000000010",
+      "head_revision": "0000000000000000000000000000000000000012",
+      "cards": [],
+      "verification": "synthetic checks after rework",
+      "requested_by": "coordinator",
+      "exit_code": 0,
+      "gate_passed": true,
+      "gating_count": 0,
+      "sources": {"expected": 4, "reported": 4, "degraded": []},
+      "findings": [],
+      "created_at": "2026-12-14T11:22:00Z",
+      "started_at": "2026-12-14T11:22:05Z",
+      "finished_at": "2026-12-14T11:25:05Z"
+    }
+  ],
+  "next_after": 0
+}

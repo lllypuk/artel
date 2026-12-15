@@ -1,0 +1,240 @@
+{
+  "project_id": "11111111-1111-4111-8111-111111111111",
+  "request_id": "33333333-3333-4333-8333-333333333333",
+  "window": {
+    "as_of": "2026-12-14T12:00:00Z",
+    "from": null,
+    "to": null
+  },
+  "live": {},
+  "flow": {
+    "state": "done",
+    "created_at": "2026-12-14T10:30:00Z",
+    "started_at": "2026-12-14T10:30:20Z",
+    "completed_at": "2026-12-14T11:30:00Z",
+    "lead_time_ms": 3600000,
+    "open_elapsed_ms": null,
+    "queue_time_total_ms": 20000,
+    "queue_time_in_period_ms": 20000,
+    "cards_incoming": 2,
+    "cards_incoming_unknown_created": 0,
+    "cards_completed": 2,
+    "cards_completed_unknown_time": 0,
+    "cards_backlog": {"total": 0, "by_stage": {"planned": 0, "development": 0, "review": 0, "testing": 0, "pull_request": 0, "release": 0}, "unknown_created_at_cards": 0, "unknown_existence_cards": 0},
+    "completed_card_lead_time": {"total_count": 2, "known_count": 2, "unknown_count": 0, "total_ms": 2700000, "avg_ms": 1350000, "min_ms": 600000, "max_ms": 2100000},
+    "open_card_elapsed": {"total_count": 0, "known_count": 0, "unknown_count": 0, "total_ms": null, "avg_ms": null, "min_ms": null, "max_ms": null},
+    "card_queue_time_in_period": {"total_count": 2, "known_count": 2, "unknown_count": 0, "total_ms": 60000, "avg_ms": 30000, "min_ms": 20000, "max_ms": 40000},
+    "card_dependency_wait_in_period": {"total_count": 2, "known_count": 2, "unknown_count": 0, "total_ms": 300000, "avg_ms": 150000, "min_ms": 0, "max_ms": 300000},
+    "card_stage_time": {
+      "planned": {"total_ms": 360000, "known_cards": 2, "unknown_cards": 0},
+      "development": {"total_ms": 1800000, "known_cards": 2, "unknown_cards": 0},
+      "review": {"total_ms": 540000, "known_cards": 2, "unknown_cards": 0},
+      "testing": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0},
+      "pull_request": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0},
+      "release": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0}
+    }
+  },
+  "effort": {
+    "total": {"claimed_turns": 9, "overlapping_turns": 9, "open_turns": 0, "known_duration_turns": 9, "unknown_duration_turns": 0, "total_ms": 2160000, "setup_known_turns": 9, "setup_unknown_turns": 0, "setup_ms": 22000, "prompt_known_turns": 8, "prompt_unknown_turns": 0, "prompt_ms": 2138000, "wall_clock_active_ms": 2160000},
+    "coordinator": {"claimed_turns": 5, "overlapping_turns": 5, "open_turns": 0, "known_duration_turns": 5, "unknown_duration_turns": 0, "total_ms": 420000, "setup_known_turns": 5, "setup_unknown_turns": 0, "setup_ms": 12000, "prompt_known_turns": 5, "prompt_unknown_turns": 0, "prompt_ms": 408000, "wall_clock_active_ms": 420000},
+    "developer": {"claimed_turns": 4, "overlapping_turns": 4, "open_turns": 0, "known_duration_turns": 4, "unknown_duration_turns": 0, "total_ms": 1740000, "setup_known_turns": 4, "setup_unknown_turns": 0, "setup_ms": 10000, "prompt_known_turns": 3, "prompt_unknown_turns": 0, "prompt_ms": 1730000, "wall_clock_active_ms": 1740000}
+  },
+  "waits": {
+    "owner_decision_wait_ms": 180000,
+    "blocked_ms": 60000,
+    "combined_human_wait_ms": 210000,
+    "overlap_ms": 30000,
+    "unknown_block_intervals": 0
+  },
+  "decision_delivery": {},
+  "quality": {
+    "review_submissions": 3,
+    "review_returns": 0,
+    "rework_returns": 1,
+    "completed_cards": 2,
+    "reviewed_completed_cards": 2,
+    "unreviewed_completed_cards": 0,
+    "first_pass_accepted_cards": 1,
+    "first_pass_acceptance_rate": 0.5,
+    "completed_review_iterations": 3,
+    "avg_iterations_per_reviewed_card": 1.5
+  },
+  "autonomy": {
+    "owner_decisions_asked": 1,
+    "owner_decisions_answered": 1,
+    "owner_decisions_open_at_end": 0,
+    "owner_messages": 0,
+    "confirmed_operational_recoveries": 0,
+    "other_owner_contact_messages": 0,
+    "completed_without_recorded_owner_help": false,
+    "decision_free": false,
+    "confirmed_recovery_free": true
+  },
+  "reliability": {
+    "total_turns": 9,
+    "setup_only_attempts": 1,
+    "prompted_turns": 8,
+    "open_turns": 0,
+    "completed_turns": 8,
+    "stalled_turns": 0,
+    "failed_starts": 1,
+    "timeouts": 0,
+    "interruptions": 0,
+    "daemon_restart_interruptions": 0,
+    "released_turns": 0,
+    "blocked_turns": 0,
+    "by_failure_kind": {"tempfail": 1},
+    "by_recovery_mode": {"automatic_setup_retry": 1},
+    "automatic_setup_retries": 1,
+    "automatic_setup_requeues": 0,
+    "confirmed_owner_unblocks": 0,
+    "follow_up_turns_after_failure": 1,
+    "follow_up_after_setup_retry": 1,
+    "follow_up_after_auto_requeue": 0,
+    "follow_up_after_owner_unblock": 0
+  },
+  "usage": {
+    "acp_turns": 9,
+    "model_calls": {"total": 70, "overflow": false, "reported_turns": 9, "missing_turns": 0, "total_turns": 9},
+    "input_tokens": {"total": 310000, "overflow": false, "reported_turns": 9, "missing_turns": 0, "total_turns": 9},
+    "output_tokens": {"total": 52000, "overflow": false, "reported_turns": 9, "missing_turns": 0, "total_turns": 9},
+    "cached_read_tokens": {"total": 9100000, "overflow": false, "reported_turns": 9, "missing_turns": 0, "total_turns": 9},
+    "cached_write_tokens": {"total": 120000, "overflow": false, "reported_turns": 9, "missing_turns": 0, "total_turns": 9},
+    "thought_tokens": {"total": 48000, "overflow": false, "reported_turns": 9, "missing_turns": 0, "total_turns": 9},
+    "total_tokens": {"total": 9630000, "overflow": false, "reported_turns": 9, "missing_turns": 0, "total_turns": 9},
+    "cost": {
+      "by_currency": [{"currency": "USD", "total": 4.20, "overflow": false, "reported_turns": 9}],
+      "reported_turns": 9,
+      "missing_turns": 0,
+      "total_turns": 9
+    }
+  },
+  "cards": [
+    {
+      "card_id": "33333333-aaaa-4333-8333-333333333331",
+      "state": "done",
+      "depends_on": [],
+      "created_at": "2026-12-14T10:31:00Z",
+      "completed_at": "2026-12-14T10:41:00Z",
+      "lead_time_ms": 600000,
+      "open_elapsed_ms": null,
+      "stage_time": {
+        "planned": {"total_ms": 20000, "known_cards": 1, "unknown_cards": 0},
+        "development": {"total_ms": 480000, "known_cards": 1, "unknown_cards": 0},
+        "review": {"total_ms": 100000, "known_cards": 1, "unknown_cards": 0},
+        "testing": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0},
+        "pull_request": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0},
+        "release": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0}
+      },
+      "queue_time_in_period": {"total_ms": 20000, "known_cards": 1, "unknown_cards": 0},
+      "dependency_wait_in_period": {"total_ms": 0, "known_cards": 1, "unknown_cards": 0},
+      "quality": {
+        "review_submissions": 1,
+        "review_returns": 0,
+        "rework_returns": 0,
+        "lifetime_review_submissions": 1,
+        "lifetime_rework_returns": 0,
+        "first_pass_accepted": true
+      },
+      "developer_effort": {"claimed_turns": 1, "overlapping_turns": 1, "open_turns": 0, "known_duration_turns": 1, "unknown_duration_turns": 0, "total_ms": 460000, "setup_known_turns": 1, "setup_unknown_turns": 0, "setup_ms": 2000, "prompt_known_turns": 1, "prompt_unknown_turns": 0, "prompt_ms": 458000, "wall_clock_active_ms": 460000},
+      "usage": {
+        "acp_turns": 1,
+        "model_calls": {"total": 16, "overflow": false, "reported_turns": 1, "missing_turns": 0, "total_turns": 1},
+        "input_tokens": {"total": 70000, "overflow": false, "reported_turns": 1, "missing_turns": 0, "total_turns": 1},
+        "output_tokens": {"total": 11000, "overflow": false, "reported_turns": 1, "missing_turns": 0, "total_turns": 1},
+        "cached_read_tokens": {"total": 1800000, "overflow": false, "reported_turns": 1, "missing_turns": 0, "total_turns": 1},
+        "cached_write_tokens": {"total": 25000, "overflow": false, "reported_turns": 1, "missing_turns": 0, "total_turns": 1},
+        "thought_tokens": {"total": 9000, "overflow": false, "reported_turns": 1, "missing_turns": 0, "total_turns": 1},
+        "total_tokens": {"total": 1915000, "overflow": false, "reported_turns": 1, "missing_turns": 0, "total_turns": 1},
+        "cost": {"by_currency": [{"currency": "USD", "total": 0.85, "overflow": false, "reported_turns": 1}], "reported_turns": 1, "missing_turns": 0, "total_turns": 1}
+      }
+    },
+    {
+      "card_id": "33333333-bbbb-4333-8333-333333333332",
+      "state": "done",
+      "depends_on": ["33333333-aaaa-4333-8333-333333333331"],
+      "created_at": "2026-12-14T10:31:00Z",
+      "completed_at": "2026-12-14T11:20:00Z",
+      "lead_time_ms": 2100000,
+      "open_elapsed_ms": null,
+      "stage_time": {
+        "planned": {"total_ms": 340000, "known_cards": 1, "unknown_cards": 0},
+        "development": {"total_ms": 1320000, "known_cards": 1, "unknown_cards": 0},
+        "review": {"total_ms": 440000, "known_cards": 1, "unknown_cards": 0},
+        "testing": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0},
+        "pull_request": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0},
+        "release": {"total_ms": 0, "known_cards": 0, "unknown_cards": 0}
+      },
+      "queue_time_in_period": {"total_ms": 40000, "known_cards": 1, "unknown_cards": 0},
+      "dependency_wait_in_period": {"total_ms": 300000, "known_cards": 1, "unknown_cards": 0},
+      "quality": {
+        "review_submissions": 2,
+        "review_returns": 0,
+        "rework_returns": 1,
+        "lifetime_review_submissions": 2,
+        "lifetime_rework_returns": 1,
+        "first_pass_accepted": false
+      },
+      "developer_effort": {"claimed_turns": 3, "overlapping_turns": 3, "open_turns": 0, "known_duration_turns": 3, "unknown_duration_turns": 0, "total_ms": 1280000, "setup_known_turns": 3, "setup_unknown_turns": 0, "setup_ms": 8000, "prompt_known_turns": 2, "prompt_unknown_turns": 0, "prompt_ms": 1272000, "wall_clock_active_ms": 1280000},
+      "usage": {
+        "acp_turns": 3,
+        "model_calls": {"total": 44, "overflow": false, "reported_turns": 3, "missing_turns": 0, "total_turns": 3},
+        "input_tokens": {"total": 180000, "overflow": false, "reported_turns": 3, "missing_turns": 0, "total_turns": 3},
+        "output_tokens": {"total": 31000, "overflow": false, "reported_turns": 3, "missing_turns": 0, "total_turns": 3},
+        "cached_read_tokens": {"total": 6200000, "overflow": false, "reported_turns": 3, "missing_turns": 0, "total_turns": 3},
+        "cached_write_tokens": {"total": 75000, "overflow": false, "reported_turns": 3, "missing_turns": 0, "total_turns": 3},
+        "thought_tokens": {"total": 29000, "overflow": false, "reported_turns": 3, "missing_turns": 0, "total_turns": 3},
+        "total_tokens": {"total": 6515000, "overflow": false, "reported_turns": 3, "missing_turns": 0, "total_turns": 3},
+        "cost": {"by_currency": [{"currency": "USD", "total": 2.70, "overflow": false, "reported_turns": 3}], "reported_turns": 3, "missing_turns": 0, "total_turns": 3}
+      }
+    }
+  ],
+  "agents": [
+    {
+      "key": {
+        "role": "coordinator",
+        "adapter": "codex",
+        "profile_key": "prof-coord-synth",
+        "configured_model": "synth-coord-model",
+        "configured_level_id": "reasoning_effort",
+        "configured_level_value": "high"
+      },
+      "effort": {"claimed_turns": 5, "overlapping_turns": 5, "open_turns": 0, "known_duration_turns": 5, "unknown_duration_turns": 0, "total_ms": 420000, "setup_known_turns": 5, "setup_unknown_turns": 0, "setup_ms": 12000, "prompt_known_turns": 5, "prompt_unknown_turns": 0, "prompt_ms": 408000, "wall_clock_active_ms": 420000},
+      "reliability": {"total_turns": 5, "setup_only_attempts": 0, "prompted_turns": 5, "open_turns": 0, "completed_turns": 5, "stalled_turns": 0, "failed_starts": 0, "timeouts": 0, "interruptions": 0, "daemon_restart_interruptions": 0, "released_turns": 0, "blocked_turns": 0, "by_failure_kind": {}, "by_recovery_mode": {}, "automatic_setup_retries": 0, "automatic_setup_requeues": 0, "confirmed_owner_unblocks": 0, "follow_up_turns_after_failure": 0, "follow_up_after_setup_retry": 0, "follow_up_after_auto_requeue": 0, "follow_up_after_owner_unblock": 0},
+      "usage": {
+        "acp_turns": 5,
+        "model_calls": {"total": 10, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "input_tokens": {"total": 60000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "output_tokens": {"total": 10000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "cached_read_tokens": {"total": 1100000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "cached_write_tokens": {"total": 20000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "thought_tokens": {"total": 10000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "total_tokens": {"total": 1200000, "overflow": false, "reported_turns": 5, "missing_turns": 0, "total_turns": 5},
+        "cost": {"by_currency": [{"currency": "USD", "total": 0.65, "overflow": false, "reported_turns": 5}], "reported_turns": 5, "missing_turns": 0, "total_turns": 5}
+      }
+    },
+    {
+      "key": {
+        "role": "developer",
+        "adapter": "agy",
+        "profile_key": "prof-dev-synth",
+        "configured_model": "synth-dev-model",
+        "configured_level_id": null,
+        "configured_level_value": null
+      },
+      "effort": {"claimed_turns": 4, "overlapping_turns": 4, "open_turns": 0, "known_duration_turns": 4, "unknown_duration_turns": 0, "total_ms": 1740000, "setup_known_turns": 4, "setup_unknown_turns": 0, "setup_ms": 10000, "prompt_known_turns": 3, "prompt_unknown_turns": 0, "prompt_ms": 1730000, "wall_clock_active_ms": 1740000},
+      "reliability": {"total_turns": 4, "setup_only_attempts": 1, "prompted_turns": 3, "open_turns": 0, "completed_turns": 3, "stalled_turns": 0, "failed_starts": 1, "timeouts": 0, "interruptions": 0, "daemon_restart_interruptions": 0, "released_turns": 0, "blocked_turns": 0, "by_failure_kind": {"tempfail": 1}, "by_recovery_mode": {"automatic_setup_retry": 1}, "automatic_setup_retries": 1, "automatic_setup_requeues": 0, "confirmed_owner_unblocks": 0, "follow_up_turns_after_failure": 1, "follow_up_after_setup_retry": 1, "follow_up_after_auto_requeue": 0, "follow_up_after_owner_unblock": 0},
+      "usage": {
+        "acp_turns": 4,
+        "model_calls": {"total": 60, "overflow": false, "reported_turns": 4, "missing_turns": 0, "total_turns": 4},
+        "input_tokens": {"total": 250000, "overflow": false, "reported_turns": 4, "missing_turns": 0, "total_turns": 4},
+        "output_tokens": {"total": 42000, "overflow": false, "reported_turns": 4, "missing_turns": 0, "total_turns": 4},
+        "cached_read_tokens": {"total": 8000000, "overflow": false, "reported_turns": 4, "missing_turns": 0, "total_turns": 4},
+        "cached_write_tokens": {"total": 100000, "overflow": false, "reported_turns": 4, "missing_turns": 0, "total_turns": 4},
+        "thought_tokens": {"total": 38000, "overflow": false, "reported_turns": 4, "missing_turns": 0, "total_turns": 4},
+        "total_tokens": {"total": 8430000, "overflow": false, "reported_turns": 4, "missing_turns": 0, "total_turns": 4},
+        "cost": {"by_currency": [{"currency": "USD", "total": 3.55, "overflow": false, "reported_turns": 4}], "reported_turns": 4, "missing_turns": 0, "total_turns": 4}
+      }
+    }
+  ]
+}

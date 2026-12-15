@@ -1,0 +1,17 @@
+{
+  "schema": "artel_efficiency_bundle_v1",
+  "title": "Изолированный пример: неполная телеметрия, overflow, две валюты и degraded revmux",
+  "notes": [
+    "Синтетический пример проверяет корректность обработки null vs 0, неполного покрытия, overflow, разделения валют EUR/USD и неполной пагинации reviews."
+  ],
+  "requests": [
+    {
+      "label": "Синтетический запрос C (неполная телеметрия)",
+      "outcome": "блокировка",
+      "stats_request": "stats-request-c.json",
+      "reviews": [
+        "reviews-c-page1.json"
+      ]
+    }
+  ]
+}

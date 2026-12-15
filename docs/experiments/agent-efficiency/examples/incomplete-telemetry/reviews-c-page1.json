@@ -1,0 +1,82 @@
+{
+  "items": [
+    {
+      "id": "cccccccc-1111-4111-8111-111111111111",
+      "request_id": "44444444-4444-4444-8444-444444444444",
+      "round": 1,
+      "cycle": 1,
+      "revmux_task": "task-c-r1",
+      "revmux_run": "run-c-r1",
+      "profile": "hybrid",
+      "state": "degraded",
+      "base_revision": "0000000000000000000000000000000000000020",
+      "head_revision": "0000000000000000000000000000000000000021",
+      "cards": [],
+      "verification": "synthetic checks",
+      "requested_by": "coordinator",
+      "gate_passed": false,
+      "gating_count": 0,
+      "sources": {"expected": 4, "reported": 3, "degraded": ["reviewer-b"]},
+      "findings": [],
+      "stop_reason": "degraded_sources",
+      "created_at": "2026-12-14T14:00:00Z",
+      "started_at": "2026-12-14T14:00:05Z"
+    },
+    {
+      "id": "cccccccc-2222-4222-8222-222222222222",
+      "request_id": "44444444-4444-4444-8444-444444444444",
+      "round": 2,
+      "cycle": 1,
+      "revmux_task": "task-c-r2",
+      "revmux_run": "run-c-r2",
+      "profile": "hybrid",
+      "state": "failed",
+      "base_revision": "0000000000000000000000000000000000000020",
+      "head_revision": "0000000000000000000000000000000000000021",
+      "cards": [],
+      "verification": "synthetic checks retry",
+      "requested_by": "coordinator",
+      "retry_of": "cccccccc-1111-4111-8111-111111111111",
+      "exit_code": 1,
+      "gate_passed": false,
+      "gating_count": 2,
+      "sources": {"expected": 4, "reported": 4, "degraded": []},
+      "findings": [
+        {
+          "id": "f-c-1",
+          "file": "internal/example/c.go",
+          "line": 10,
+          "end_line": 12,
+          "severity": "major",
+          "confidence": 90,
+          "title": "Synthetic blocking issue 1",
+          "body": "Details",
+          "fix": "",
+          "verdict": "major",
+          "reason": "",
+          "sources": ["pi-1"],
+          "lenses": ["correctness"]
+        },
+        {
+          "id": "f-c-2",
+          "file": "internal/example/c.go",
+          "line": 30,
+          "end_line": 35,
+          "severity": "critical",
+          "confidence": 95,
+          "title": "Synthetic blocking issue 2",
+          "body": "Details",
+          "fix": "",
+          "verdict": "critical",
+          "reason": "",
+          "sources": ["agy-1"],
+          "lenses": ["security"]
+        }
+      ],
+      "created_at": "2026-12-14T14:10:00Z",
+      "started_at": "2026-12-14T14:10:10Z",
+      "finished_at": "2026-12-14T14:16:10Z"
+    }
+  ],
+  "next_after": 2
+}

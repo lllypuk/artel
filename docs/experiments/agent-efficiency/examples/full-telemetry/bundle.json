@@ -1,0 +1,40 @@
+{
+  "schema": "artel_efficiency_bundle_v1",
+  "title": "Изолированный пример: полная телеметрия (синтетические данные)",
+  "notes": [
+    "Все UUID, метки, модели и числа в этом каталоге синтетические; реальные данные пилотов и живые демоны не используются."
+  ],
+  "stats_projects": [
+    "stats-project.json"
+  ],
+  "stats_agents": [
+    "stats-agents.json"
+  ],
+  "requests": [
+    {
+      "label": "Синтетический запрос A (1 раунд, закрыт)",
+      "outcome": "закрыт",
+      "stats_request": "stats-request-a.json",
+      "reviews": [
+        "reviews-a.json"
+      ]
+    },
+    {
+      "label": "Синтетический запрос B (возврат + hybrid-final, закрыт)",
+      "outcome": "закрыт",
+      "stats_request": "stats-request-b.json",
+      "stats_windows": [
+        "stats-request-b-rework.json"
+      ],
+      "stats_tasks": [
+        "stats-task-b-card2.json"
+      ],
+      "reviews": [
+        "reviews-b.json"
+      ],
+      "transitions": [
+        "transitions-b-card2.json"
+      ]
+    }
+  ]
+}
