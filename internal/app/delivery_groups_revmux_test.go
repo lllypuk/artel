@@ -689,55 +689,211 @@ func verifyRealProcessCrashBetweenUpdateRefAndSQLite(t *testing.T) {
 	}
 }
 
-func verifyConflictDeleteLockAndRecovery(t *testing.T, env *groupTestEnv, reqA closedGroupReq) {
+func createRefLockFile(t *testing.T, repoDir, branch string) string {
 	t.Helper()
-	svc := app.NewDeliveryGroupService(env.store, env.workspaces)
-	group := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{
-		{RequestID: reqA.requestID},
-	})
-	u := mustPrepareGroup(t, svc, group.Group.ID).Group.Units[0]
-	oldHead := u.Unit.AssembledRevision
-	branch := u.Unit.DeliveryBranch
-
-	// Move main to a conflicting change on shared.txt.
-	env.commitOnMain("shared.txt", "conflicting main\n", "conflict on main")
-
-	// Hold a real Git ref lockfile on refs/heads/<branch>.lock so deleteBranchRefIfMatch fails!
-	lockPath := filepath.Join(env.repoDir, ".git", "refs", "heads", filepath.FromSlash(branch)+".lock")
+	lockPath := filepath.Join(repoDir, ".git", "refs", "heads", filepath.FromSlash(branch)+".lock")
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(lockPath, []byte{}, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return lockPath
+}
 
+func assertBranchDeleted(t *testing.T, repoDir, branch, oldHead string) {
+	t.Helper()
+	// #nosec G204 -- Fixed git check on temporary test repository.
+	checkCmd := exec.CommandContext(t.Context(), "git", "-C", repoDir, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	if checkCmd.Run() == nil {
+		t.Fatalf("expected stale delivery branch %s (was %s) deleted after recovery", branch, oldHead)
+	}
+}
+
+func verifyConflictDeleteLockAndRecovery(t *testing.T, env *groupTestEnv, reqA closedGroupReq) {
+	t.Helper()
+	// Observable failure: when conflict committed in SQLite (v2->v3) and
+	// deleteBranchRefIfMatch failed on a temporary ref lock, PrepareUnit lacked a
+	// durable resumable receipt tied to the original request, so retrying
+	// PrepareUnit(same key, old expected_version) or PrepareGroup(same key) after
+	// releasing the lock permanently failed with 409 version_conflict.
+	svc := app.NewDeliveryGroupService(env.store, env.workspaces)
+	reqB := env.createAndCloseRequest("Intent B", "other-b.txt", "from B\n")
+
+	// Prepare three groups on base0 before moving main to a conflicting commit:
+	// gUnit (single PrepareUnit retry), gBatch (PrepareGroup retry + remaining unit),
+	// gNewer (newer branch must not be touched by retrying the older conflict key).
+	gUnit := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{{RequestID: reqA.requestID}})
+	uUnit := mustPrepareGroup(t, svc, gUnit.Group.ID).Group.Units[0]
+
+	gBatch := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{
+		{RequestID: reqA.requestID},
+		{RequestID: reqB.requestID},
+	})
+	uBatch1, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: gBatch.Group.ID, UnitID: gBatch.Units[0].Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: gBatch.Units[0].Unit.Version,
+	})
+	if err != nil {
+		t.Fatalf("initial prepare gBatch unit 1: %v", err)
+	}
+
+	gNewer := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{{RequestID: reqA.requestID}})
+	uNewer := mustPrepareGroup(t, svc, gNewer.Group.ID).Group.Units[0]
+
+	// Advance main with a conflicting change on shared.txt.
+	conflictBase := env.commitOnMain("shared.txt", "conflicting main\n", "conflict on main")
+
+	verifySinglePrepareUnitConflictDeleteRetry(t, env, svc, gUnit.Group.ID, uUnit)
+	verifyPrepareGroupConflictDeleteRetry(t, env, svc, gBatch.Group.ID, uBatch1)
+	verifyConflictDeleteRetryProtectsNewerBranch(t, env, svc, gNewer.Group.ID, uNewer, reqA, conflictBase)
+}
+
+func verifySinglePrepareUnitConflictDeleteRetry(t *testing.T, env *groupTestEnv, svc *app.DeliveryGroupService, groupID string, u domain.DeliveryUnitDetail) {
+	t.Helper()
+	oldHead := u.Unit.AssembledRevision
+	branch := u.Unit.DeliveryBranch
+	origVer := u.Unit.Version
+
+	lockPath := createRefLockFile(t, env.repoDir, branch)
 	prepKey := uuid.NewV4().String()
 	_, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
-		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: u.Unit.ID,
-		IdempotencyKey: prepKey, ExpectedVersion: u.Unit.Version,
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: u.Unit.ID,
+		IdempotencyKey: prepKey, ExpectedVersion: origVer,
 	})
 	assertDomainErrCode(t, err, "conflict")
 
-	// Release lockfile and retry with current version -> pending delete intent cleans stale ref and records conflict cleanly!
+	afterLock, err := env.store.DeliveryUnitDetail(t.Context(), groupID, u.Unit.ID)
+	if err != nil || afterLock.Unit.AssemblyState != domain.DeliveryUnitAssemblyConflict || afterLock.Unit.Version != origVer+1 {
+		t.Fatalf("expected conflict at v=%d persisted with pending delete intent, got %+v err=%v", origVer+1, afterLock.Unit, err)
+	}
+
+	// While ref lock is still held: retrying with SAME key & origVer must still fail 409 (cleanup not done),
+	// and reusing prepKey with DIFFERENT parameters (expected_version=v+1) must fail 409 conflict.
+	_, err = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: u.Unit.ID,
+		IdempotencyKey: prepKey, ExpectedVersion: origVer,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	_, err = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: u.Unit.ID,
+		IdempotencyKey: prepKey, ExpectedVersion: afterLock.Unit.Version,
+	})
+	assertDomainErrCode(t, err, "conflict")
+
+	// Release lockfile and retry with ORIGINAL prepKey and ORIGINAL origVer:
+	// must complete deferred delete, return v3 conflict WITHOUT another version bump, and delete oldHead.
 	if err := os.Remove(lockPath); err != nil {
 		t.Fatal(err)
 	}
-	afterLock, err := env.store.DeliveryUnitDetail(t.Context(), group.Group.ID, u.Unit.ID)
-	if err != nil || afterLock.Unit.AssemblyState != domain.DeliveryUnitAssemblyConflict {
-		t.Fatalf("expected conflict persisted with pending delete intent, got %+v err=%v", afterLock.Unit, err)
-	}
 	repaired, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
-		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: u.Unit.ID,
-		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: afterLock.Unit.Version,
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: u.Unit.ID,
+		IdempotencyKey: prepKey, ExpectedVersion: origVer,
 	})
-	if err != nil || repaired.Unit.AssemblyState != domain.DeliveryUnitAssemblyConflict {
-		t.Fatalf("expected clean retry after ref lock removal, got %+v err=%v", repaired.Unit, err)
+	if err != nil || repaired.Unit.AssemblyState != domain.DeliveryUnitAssemblyConflict || repaired.Unit.Version != afterLock.Unit.Version {
+		t.Fatalf("expected clean retry with original key/version without version bump (want v=%d), got %+v err=%v", afterLock.Unit.Version, repaired.Unit, err)
 	}
-	// Stale pre-conflict branch ref must now be deleted!
-	// #nosec G204 -- Fixed git check on temporary test repository.
-	checkCmd := exec.CommandContext(t.Context(), "git", "-C", env.repoDir, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
-	if checkCmd.Run() == nil {
-		t.Fatalf("expected stale delivery branch %s (was %s) deleted after recovery", branch, oldHead)
+	assertBranchDeleted(t, env.repoDir, branch, oldHead)
+
+	// Replaying prepKey again returns the exact promoted HTTP 200 receipt; mismatched params still fail 409.
+	replayed, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: u.Unit.ID,
+		IdempotencyKey: prepKey, ExpectedVersion: origVer,
+	})
+	if err != nil || replayed.Unit.Version != afterLock.Unit.Version {
+		t.Fatalf("expected idempotent replay after recovery, got %+v err=%v", replayed.Unit, err)
+	}
+	_, err = svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: u.Unit.ID,
+		IdempotencyKey: prepKey, ExpectedVersion: afterLock.Unit.Version,
+	})
+	assertDomainErrCode(t, err, "conflict")
+}
+
+func verifyPrepareGroupConflictDeleteRetry(t *testing.T, env *groupTestEnv, svc *app.DeliveryGroupService, groupID string, u1 domain.DeliveryUnitDetail) {
+	t.Helper()
+	oldHead := u1.Unit.AssembledRevision
+	branch := u1.Unit.DeliveryBranch
+	origVer := u1.Unit.Version
+
+	lockPath := createRefLockFile(t, env.repoDir, branch)
+	groupKey := uuid.NewV4().String()
+	_, err := svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: groupID, IdempotencyKey: groupKey,
+	})
+	assertDomainErrCode(t, err, "conflict")
+
+	// Unit 1 committed conflict (v+1); Unit 2 was not prepared yet.
+	mid, err := env.store.DeliveryGroupDetail(t.Context(), groupID)
+	if err != nil || mid.Units[0].Unit.Version != origVer+1 || mid.Units[0].Unit.AssemblyState != domain.DeliveryUnitAssemblyConflict ||
+		mid.Units[1].Unit.AssemblyState != domain.DeliveryUnitAssemblyPending {
+		t.Fatalf("expected Unit 1 conflict (v=%d) and Unit 2 pending after lock failure, got %+v err=%v", origVer+1, mid.Units, err)
+	}
+
+	// Remove lock and retry the SAME PrepareGroup with the SAME groupKey:
+	// must complete Unit 1's deferred delete without bumping version, delete oldHead, and assemble Unit 2!
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: groupID, IdempotencyKey: groupKey,
+	})
+	if err != nil {
+		t.Fatalf("PrepareGroup retry with same key after lock release must succeed: %v", err)
+	}
+	if len(rep.Units) != 2 || rep.Units[0].Outcome != "conflict" || rep.Units[1].Outcome != "assembled" {
+		t.Fatalf("expected conflict + assembled on resumed PrepareGroup, got %+v", rep.Units)
+	}
+	after, err := env.store.DeliveryGroupDetail(t.Context(), groupID)
+	if err != nil || after.Units[0].Unit.Version != origVer+1 {
+		t.Fatalf("Unit 1 version must not bump again on resumed PrepareGroup (want v=%d), got %+v err=%v", origVer+1, after.Units[0].Unit, err)
+	}
+	assertBranchDeleted(t, env.repoDir, branch, oldHead)
+
+	// Reusing groupKey for DeliverGroup must still fail 409.
+	_, err = svc.DeliverGroup(t.Context(), app.DeliverDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: groupID, IdempotencyKey: groupKey,
+		Action: domain.DeliveryActionCreatePullRequest,
+	})
+	assertDomainErrCode(t, err, "conflict")
+}
+
+func verifyConflictDeleteRetryProtectsNewerBranch(t *testing.T, env *groupTestEnv, svc *app.DeliveryGroupService, groupID string, u domain.DeliveryUnitDetail, reqA closedGroupReq, conflictBase string) {
+	t.Helper()
+	branch := u.Unit.DeliveryBranch
+	origVer := u.Unit.Version
+
+	lockPath := createRefLockFile(t, env.repoDir, branch)
+	oldKey := uuid.NewV4().String()
+	_, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: u.Unit.ID,
+		IdempotencyKey: oldKey, ExpectedVersion: origVer,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another request resolves the conflict onto a newer branch tip (v+2).
+	resolvedNew := createMergeResolvedCommit(t, env.repoDir, conflictBase, []string{reqA.verifiedRev}, "shared.txt", "resolved newer\n")
+	newer, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: u.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: origVer + 1, ResolvedRevision: resolvedNew,
+	})
+	if err != nil || newer.Unit.AssemblyState != domain.DeliveryUnitAssemblyAssembled || newer.Unit.AssembledRevision != resolvedNew {
+		t.Fatalf("expected newer resolution to succeed, got %+v err=%v", newer.Unit, err)
+	}
+
+	// Retrying oldKey returns oldKey's committed conflict (v+1) and MUST NOT delete or touch newer branch tip!
+	oldReplay, err := svc.PrepareUnit(t.Context(), app.PrepareDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: u.Unit.ID,
+		IdempotencyKey: oldKey, ExpectedVersion: origVer,
+	})
+	if err != nil || oldReplay.Unit.AssemblyState != domain.DeliveryUnitAssemblyConflict || oldReplay.Unit.Version != origVer+1 {
+		t.Fatalf("expected oldKey to return its own committed conflict receipt (v=%d), got %+v err=%v", origVer+1, oldReplay.Unit, err)
+	}
+	if got := runDeliveryGit(t, env.repoDir, "rev-parse", "refs/heads/"+branch); got != resolvedNew {
+		t.Fatalf("retrying old conflict key must never touch newer branch tip: got %s want %s", got, resolvedNew)
 	}
 }
 

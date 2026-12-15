@@ -23,10 +23,19 @@ type DeliveryGroupOperationReceipt struct {
 
 const (
 	deliveryGroupOpMethod          = "DELIVERY_GROUP_OP"
-	deliveryReceiptResumableStatus = -1
+	DeliveryReceiptResumableStatus = -1
 	DeliveryUnitRefIntentPublish   = "publish"
 	DeliveryUnitRefIntentDelete    = "delete"
 )
+
+// DeliveryUnitDeferredDeleteCheckpoint binds a committed conflict assembly
+// result to the exact pre-conflict delivery branch tip that still requires
+// deletion under the project lock before promoting the receipt to HTTP 200.
+type DeliveryUnitDeferredDeleteCheckpoint struct {
+	DeliveryBranch         string                    `json:"delivery_branch"`
+	DeletePreviousRevision string                    `json:"delete_previous_revision"`
+	Unit                   domain.DeliveryUnitDetail `json:"unit"`
+}
 
 // DeliveryUnitRefIntent records a crash-recoverable Git ref transition intent
 // for one delivery unit so restarts or locked-ref errors recover deterministically
@@ -273,9 +282,49 @@ func (s *Store) RecordDeliveryUnitAssembly(ctx context.Context, groupID, unitID,
 		return Result{}, &domain.Error{Code: "not_found", Message: "delivery unit not found"}
 	}
 	if in.ReceiptOverride != nil {
-		return commitDeliveryGroupOpReceiptTx(ctx, tx, *in.ReceiptOverride, 200, unitDetail)
+		return commitAssemblyOpReceiptTx(ctx, tx, *in.ReceiptOverride, unit, in.Outcome, unitDetail)
 	}
 	return commitDeliveryGroupReceiptTx(ctx, tx, m, 200, unitDetail)
+}
+
+func needsDeferredConflictRefDelete(prevUnit domain.DeliveryUnit, outcome domain.DeliveryUnitAssemblyOutcome) bool {
+	return outcome == domain.DeliveryUnitAssemblyOutcomeConflict &&
+		prevUnit.AssemblyState == domain.DeliveryUnitAssemblyAssembled &&
+		prevUnit.AssembledRevision != "" &&
+		prevUnit.DeliveryBranch != ""
+}
+
+func commitAssemblyOpReceiptTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	rec DeliveryGroupOperationReceipt,
+	prevUnit domain.DeliveryUnit,
+	outcome domain.DeliveryUnitAssemblyOutcome,
+	unitDetail domain.DeliveryUnitDetail,
+) (Result, error) {
+	if !needsDeferredConflictRefDelete(prevUnit, outcome) {
+		return commitDeliveryGroupOpReceiptTx(ctx, tx, rec, 200, unitDetail)
+	}
+	unitBody, err := json.Marshal(unitDetail)
+	if err != nil {
+		return Result{}, err
+	}
+	cpBytes, err := json.Marshal(DeliveryUnitDeferredDeleteCheckpoint{
+		DeliveryBranch:         prevUnit.DeliveryBranch,
+		DeletePreviousRevision: prevUnit.AssembledRevision,
+		Unit:                   unitDetail,
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	envBody, err := marshalDeliveryGroupOpEnvelope(rec.Token, cpBytes)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := finalizeDeliveryGroupOpReceiptTx(ctx, tx, rec, DeliveryReceiptResumableStatus, envBody); err != nil {
+		return Result{}, err
+	}
+	return Result{Status: DeliveryReceiptResumableStatus, Body: unitBody}, tx.Commit()
 }
 
 func loadUnitForAssemblyTx(ctx context.Context, tx *sql.Tx, groupID, unitID string, expectedVersion int64) (domain.DeliveryUnit, []liveMemberEval, error) {
@@ -304,10 +353,7 @@ func loadUnitForAssemblyTx(ctx context.Context, tx *sql.Tx, groupID, unitID stri
 }
 
 func syncUnitRefIntentAfterAssemblyTx(ctx context.Context, tx *sql.Tx, prevUnit domain.DeliveryUnit, outcome domain.DeliveryUnitAssemblyOutcome, now string) error {
-	if outcome == domain.DeliveryUnitAssemblyOutcomeConflict &&
-		prevUnit.AssemblyState == domain.DeliveryUnitAssemblyAssembled &&
-		prevUnit.AssembledRevision != "" &&
-		prevUnit.DeliveryBranch != "" {
+	if needsDeferredConflictRefDelete(prevUnit, outcome) {
 		return upsertDeliveryUnitRefIntentTx(ctx, tx, DeliveryUnitRefIntent{
 			UnitID:           prevUnit.ID,
 			GroupID:          prevUnit.GroupID,
@@ -844,14 +890,14 @@ func recoverDeliveryGroupOpReceiptsTx(ctx context.Context, tx *sql.Tx) error {
 		interruptedBody, deliveryGroupOpMethod, deliveryReceiptPendingStatus); err != nil {
 		return err
 	}
-	// Preserve interrupted PrepareGroup checkpoints as resumable (-1) so retrying
-	// with the same idempotency key replays already-committed units with their
-	// original expected versions and never touches previously skipped units.
+	// Preserve interrupted local checkpoints (PrepareGroup batch checkpoints and
+	// PrepareUnit deferred conflict-delete checkpoints) as resumable (-1) so
+	// retries with the same idempotency key complete cleanly without colliding.
 	if _, err := tx.ExecContext(ctx, `UPDATE mutation_receipts
  SET status=?
- WHERE method=? AND status=? AND path LIKE '/acp/v1/delivery-groups/%/prepare' AND path NOT LIKE '%/units/%'
+ WHERE method=? AND status=? AND path NOT LIKE '%/deliver'
    AND json_extract(body,'$.checkpoint') IS NOT NULL`,
-		deliveryReceiptResumableStatus, deliveryGroupOpMethod, deliveryReceiptPendingStatus); err != nil {
+		DeliveryReceiptResumableStatus, deliveryGroupOpMethod, deliveryReceiptPendingStatus); err != nil {
 		return err
 	}
 	// Release interrupted local-only reservations without checkpoints so retries
@@ -1597,7 +1643,7 @@ func (s *Store) ReserveOrResumeDeliveryGroupOperation(ctx context.Context, key, 
 	if status == deliveryReceiptPendingStatus {
 		return nil, "", nil, domain.Conflict("delivery group operation is already in progress")
 	}
-	if status == deliveryReceiptResumableStatus {
+	if status == DeliveryReceiptResumableStatus {
 		token, cp, resumeErr := resumeDeliveryGroupOpTx(ctx, tx, key, path, hash, body)
 		if resumeErr != nil {
 			return nil, "", nil, resumeErr
@@ -1639,7 +1685,7 @@ func resumeDeliveryGroupOpTx(ctx context.Context, tx *sql.Tx, key, path, hash st
 	res, err := tx.ExecContext(ctx, `UPDATE mutation_receipts
  SET status=?, body=?
  WHERE key=? AND method=? AND path=? AND payload_hash=? AND status=?`,
-		deliveryReceiptPendingStatus, nextBody, key, deliveryGroupOpMethod, path, hash, deliveryReceiptResumableStatus)
+		deliveryReceiptPendingStatus, nextBody, key, deliveryGroupOpMethod, path, hash, DeliveryReceiptResumableStatus)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1684,8 +1730,34 @@ func (s *Store) SuspendDeliveryGroupOperation(ctx context.Context, rec DeliveryG
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := finalizeDeliveryGroupOpReceiptTx(ctx, tx, rec, deliveryReceiptResumableStatus, body); err != nil {
+	if err := finalizeDeliveryGroupOpReceiptTx(ctx, tx, rec, DeliveryReceiptResumableStatus, body); err != nil {
 		return err
+	}
+	return tx.Commit()
+}
+
+// CompleteResumableDeliveryGroupOperation promotes a resumable (status=-1)
+// DELIVERY_GROUP_OP receipt owned by rec.Token to its final HTTP status/body
+// once post-commit local Git cleanup completes.
+func (s *Store) CompleteResumableDeliveryGroupOperation(ctx context.Context, rec DeliveryGroupOperationReceipt, status int, body []byte) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE mutation_receipts
+ SET status=?, body=?
+ WHERE key=? AND method=? AND path=? AND payload_hash=? AND status=? AND json_extract(body,'$.op_token')=?`,
+		status, body, rec.Key, deliveryGroupOpMethod, rec.Path, rec.Hash, DeliveryReceiptResumableStatus, rec.Token)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return domain.Conflict("delivery group resumable reservation missing or owned by another operation")
 	}
 	return tx.Commit()
 }
@@ -1741,7 +1813,7 @@ func lookupDeliveryGroupOpReceiptTx(ctx context.Context, tx *sql.Tx, key, path, 
 	if status == deliveryReceiptPendingStatus {
 		return Result{}, false, domain.Conflict("delivery group operation is already in progress")
 	}
-	if status == deliveryReceiptResumableStatus {
+	if status == DeliveryReceiptResumableStatus {
 		return Result{}, false, nil
 	}
 	return Result{Status: status, Body: body}, true, nil

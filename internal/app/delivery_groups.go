@@ -865,9 +865,25 @@ func (s *DeliveryGroupService) PrepareUnit(ctx context.Context, in PrepareDelive
 }
 
 func (s *DeliveryGroupService) prepareUnitLocked(ctx context.Context, in PrepareDeliveryUnitInput, opPath, opHash string) (domain.DeliveryUnitDetail, error) {
-	if replayed, found, err := s.lookupUnitDetailReceipt(ctx, in.IdempotencyKey, opPath, opHash); err != nil || found {
-		return replayed, err
+	replay, token, savedCP, err := s.store.ReserveOrResumeDeliveryGroupOperation(ctx, in.IdempotencyKey, opPath, opHash)
+	if err != nil {
+		return domain.DeliveryUnitDetail{}, err
 	}
+	if replay != nil {
+		return decodeUnitDetailResult(*replay)
+	}
+	opRec := store.DeliveryGroupOperationReceipt{Key: in.IdempotencyKey, Path: opPath, Hash: opHash, Token: token}
+	if len(savedCP) > 0 {
+		return s.completeDeferredPrepareUnitDeleteLocked(ctx, in, opRec, savedCP)
+	}
+
+	persistedOp := false
+	defer func() {
+		if !persistedOp {
+			s.releaseOpReceipt(opRec)
+		}
+	}()
+
 	sources, err := s.loadAndReconcileUnitSourcesLocked(ctx, in.GroupID, in.UnitID)
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
@@ -877,38 +893,73 @@ func (s *DeliveryGroupService) prepareUnitLocked(ctx context.Context, in Prepare
 		return domain.DeliveryUnitDetail{}, err
 	}
 
-	replay, token, err := s.store.ReserveDeliveryGroupOperation(ctx, in.IdempotencyKey, opPath, opHash)
+	updated, deferredDelete, committedInSQLite, err := s.executeUnitAssemblyLocked(ctx, in, sources, prep, opRec)
+	if committedInSQLite {
+		persistedOp = true
+	}
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
-	if replay != nil {
-		return decodeUnitDetailResult(*replay)
-	}
-	opRec := store.DeliveryGroupOperationReceipt{Key: in.IdempotencyKey, Path: opPath, Hash: opHash, Token: token}
-	committedOp := false
-	defer func() {
-		if !committedOp {
-			s.releaseOpReceipt(opRec)
-		}
-	}()
-
-	updated, deferredOpCommit, err := s.executeUnitAssemblyLocked(ctx, in, sources, prep, opRec)
-	if err != nil {
-		return domain.DeliveryUnitDetail{}, err
-	}
-	if deferredOpCommit {
+	if deferredDelete {
 		body, marshalErr := json.Marshal(updated)
 		if marshalErr != nil {
 			return domain.DeliveryUnitDetail{}, marshalErr
 		}
 		persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := s.store.CompleteDeliveryGroupOperation(persistCtx, opRec, 200, body); err != nil {
+		if err := s.store.CompleteResumableDeliveryGroupOperation(persistCtx, opRec, 200, body); err != nil {
 			return domain.DeliveryUnitDetail{}, err
 		}
 	}
-	committedOp = true
 	return updated, nil
+}
+
+func (s *DeliveryGroupService) completeDeferredPrepareUnitDeleteLocked(
+	ctx context.Context,
+	in PrepareDeliveryUnitInput,
+	opRec store.DeliveryGroupOperationReceipt,
+	savedCP []byte,
+) (domain.DeliveryUnitDetail, error) {
+	completed := false
+	defer func() {
+		if !completed {
+			s.suspendOpReceipt(opRec, savedCP)
+		}
+	}()
+	var cp store.DeliveryUnitDeferredDeleteCheckpoint
+	if err := json.Unmarshal(savedCP, &cp); err != nil {
+		return domain.DeliveryUnitDetail{}, err
+	}
+	sources, err := s.store.DeliveryUnitSources(ctx, in.GroupID, in.UnitID)
+	if err != nil {
+		return domain.DeliveryUnitDetail{}, err
+	}
+	// Complete only the deferred delete belonging to this exact committed
+	// conflict receipt; never touch a newer branch tip assembled by another request.
+	if sources.RefIntent != nil &&
+		sources.RefIntent.Operation == store.DeliveryUnitRefIntentDelete &&
+		sources.RefIntent.DeliveryBranch == cp.DeliveryBranch &&
+		sources.RefIntent.PreviousRevision == cp.DeletePreviousRevision {
+		if err := s.workspaces.ReconcileDeliveryUnitRefIntentLocked(ctx, sources.ProjectRoot, *sources.RefIntent); err != nil {
+			return domain.DeliveryUnitDetail{}, err
+		}
+		if err := s.store.ClearDeliveryUnitRefIntent(
+			ctx, in.UnitID, store.DeliveryUnitRefIntentDelete, cp.DeletePreviousRevision, "",
+		); err != nil {
+			return domain.DeliveryUnitDetail{}, err
+		}
+	}
+	body, err := json.Marshal(cp.Unit)
+	if err != nil {
+		return domain.DeliveryUnitDetail{}, err
+	}
+	persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.store.CompleteDeliveryGroupOperation(persistCtx, opRec, 200, body); err != nil {
+		return domain.DeliveryUnitDetail{}, err
+	}
+	completed = true
+	return cp.Unit, nil
 }
 
 type unitAssemblyPlan struct {
@@ -955,10 +1006,11 @@ func (s *DeliveryGroupService) executeUnitAssemblyLocked(
 	sources store.DeliveryUnitSources,
 	plan unitAssemblyPlan,
 	opRec store.DeliveryGroupOperationReceipt,
-) (domain.DeliveryUnitDetail, bool, error) {
+) (domain.DeliveryUnitDetail, bool, bool, error) {
 	var (
-		updated          domain.DeliveryUnitDetail
-		deferredOpCommit bool
+		updated           domain.DeliveryUnitDetail
+		deferredDelete    bool
+		committedInSQLite bool
 	)
 	storeKey := deriveUnitIdempotencyKey(in.IdempotencyKey, "record-assembly", in.UnitID)
 	_, err := s.workspaces.AssembleDeliveryUnitLocked(ctx, worktree.AssembleDeliveryUnitInput{
@@ -1002,22 +1054,17 @@ func (s *DeliveryGroupService) executeUnitAssemblyLocked(
 			DeliveryBranch:    asmRes.DeliveryBranch,
 			HadConflict:       asmRes.HadConflict,
 			ConflictSummary:   asmRes.ConflictSummary,
-		}
-		// When conflict requires deleting an existing delivery branch after SQLite
-		// commits, defer finalizing opRec until deleteBranchRefIfMatch succeeds so
-		// a locked-ref failure cannot bypass delete-intent recovery on retry.
-		if asmRes.Outcome == domain.DeliveryUnitAssemblyOutcomeConflict && plan.expectedPrevRev != "" {
-			deferredOpCommit = true
-		} else {
-			storeIn.ReceiptOverride = &opRec
+			ReceiptOverride:   &opRec,
 		}
 		res, recErr := s.store.RecordDeliveryUnitAssembly(ctx, in.GroupID, in.UnitID, storeKey, storeIn)
 		if recErr != nil {
 			return recErr
 		}
+		committedInSQLite = true
+		deferredDelete = res.Status == store.DeliveryReceiptResumableStatus
 		return json.Unmarshal(res.Body, &updated)
 	})
-	return updated, deferredOpCommit, err
+	return updated, deferredDelete, committedInSQLite, err
 }
 
 func (s *DeliveryGroupService) loadAndReconcileUnitSourcesLocked(ctx context.Context, groupID, unitID string) (store.DeliveryUnitSources, error) {
