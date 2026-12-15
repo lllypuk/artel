@@ -75,6 +75,7 @@ func (c *Client) fetchOverviewPaginated(ctx context.Context) (store.OverviewRepo
 			if pages > 0 {
 				merged.OpenTruncated = true
 				merged.AttentionTruncated = true
+				merged.ActiveTruncated = true
 				return merged, nil
 			}
 			return store.OverviewReport{}, err
@@ -92,15 +93,17 @@ func (c *Client) fetchOverviewPaginated(ctx context.Context) (store.OverviewRepo
 		if page.OpenNextAfter == openAfter {
 			merged.OpenTruncated = true
 			merged.AttentionTruncated = true
+			merged.ActiveTruncated = true
 			return merged, nil
 		}
-		if !page.AttentionTruncated && len(merged.OpenRequests) >= store.DefaultOverviewOpenLimit {
+		needMorePriority := page.AttentionTruncated || page.ActiveTruncated
+		if !needMorePriority && len(merged.OpenRequests) >= store.DefaultOverviewOpenLimit {
 			return merged, nil
 		}
-		if page.AttentionTruncated && pages >= maxOverviewAttentionPages {
+		if needMorePriority && pages >= maxOverviewAttentionPages {
 			return merged, nil
 		}
-		if !page.AttentionTruncated && pages >= maxOverviewPages {
+		if !needMorePriority && pages >= maxOverviewPages {
 			return merged, nil
 		}
 		openAfter = page.OpenNextAfter
@@ -166,6 +169,7 @@ func mergeOverviewPage(
 	}
 	merged.OpenTruncated = page.OpenTruncated
 	merged.AttentionTruncated = page.AttentionTruncated
+	merged.ActiveTruncated = page.ActiveTruncated
 	merged.OpenNextAfter = page.OpenNextAfter
 }
 
@@ -879,14 +883,7 @@ func (c *Client) fetchBlockerDetail(ctx context.Context, detail AttentionDetail)
 		for _, b := range rep.Live.Blocked {
 			if b.Participant == item.Participant {
 				stillBlocked = true
-				bc := b.Blocker
-				bc.StopReason = redactStringPtr(b.Blocker.StopReason, c.secret())
-				if item.BlockSource != domain.RequestBlockSourceReview {
-					detail.Item.Blocker = &bc
-					detail.Item.BlockerKind = blockerKindRU(b.Blocker.Kind)
-					detail.Item.ElapsedMS = b.ElapsedMS
-					detail.Item.Since = derefString(b.BlockedSince)
-				}
+				applyLiveBlockerRefresh(&detail.Item, b, c.secret())
 				break
 			}
 		}
@@ -897,10 +894,6 @@ func (c *Client) fetchBlockerDetail(ctx context.Context, detail AttentionDetail)
 		detail.LoadError = formatLoadErrorRU(err)
 	}
 
-	reviewID := ""
-	if item.Review != nil {
-		reviewID = item.Review.ID
-	}
 	if reviews, clipped, err := c.ListReviewsBounded(ctx, item.RequestID); err == nil {
 		if clipped {
 			detail.HistoryClipped = true
@@ -909,17 +902,30 @@ func (c *Client) fetchBlockerDetail(ctx context.Context, detail AttentionDetail)
 			rv := reviews[len(reviews)-1]
 			rv.StopReason = RedactSecret(rv.StopReason, c.secret())
 			detail.LatestReview = &rv
-			if reviewID == "" && domain.ValidRequestBlockReviewState(string(rv.State)) {
-				reviewID = rv.ID
-			}
 		}
 	} else {
 		detail.ReviewFailed = true
 	}
 
+	resolvedSource, reviewID := resolveBlockerTarget(
+		detail.Item.Participant,
+		detail.Item.BlockSource,
+		detail.Item.Since,
+		detail.Item.Review,
+		detail.LatestReview,
+		hasACPBlockerMetadata(detail.Item.Blocker),
+	)
+	if resolvedSource == domain.RequestBlockSourceReview && detail.LatestReview != nil && detail.Item.BlockSource != domain.RequestBlockSourceReview {
+		detail.Item.BlockSource = domain.RequestBlockSourceReview
+		detail.Item.BlockerKind = blockerKindRU("review_" + string(detail.LatestReview.State))
+		if rvTime, ok := reviewTimestamp(detail.LatestReview); ok {
+			detail.Item.Since = rvTime.Format(time.RFC3339Nano)
+		}
+	}
+
 	if msgs, caughtUp, err := c.FetchChannelNoticesBounded(ctx, item.RequestID); err == nil {
 		if caughtUp {
-			detail.ChannelNotice = latestArteldNotice(msgs, item.Participant, reviewID, item.BlockSource, item.Since, c.secret())
+			detail.ChannelNotice = latestArteldNotice(msgs, detail.Item.Participant, reviewID, resolvedSource, detail.Item.Since, c.secret())
 		} else {
 			detail.ChannelTruncated = true
 			detail.HistoryClipped = true
@@ -928,6 +934,26 @@ func (c *Client) fetchBlockerDetail(ctx context.Context, detail AttentionDetail)
 		detail.ChannelFailed = true
 	}
 	return detail
+}
+
+func applyLiveBlockerRefresh(item *AttentionItem, b store.LiveBlockedItem, secret string) {
+	bc := b.Blocker
+	bc.StopReason = redactStringPtr(b.Blocker.StopReason, secret)
+	acpSince := derefString(b.BlockedSince)
+	if item.BlockSource == domain.RequestBlockSourceReview {
+		// Only supersede a known review blocker if a newer ACP turn blocked after that review.
+		acpT, okACP := parseRFC3339Time(acpSince)
+		revT, okRev := overviewReviewTimestamp(item.Review)
+		if !okACP || !okRev || !acpT.After(revT) {
+			return
+		}
+		item.BlockSource = domain.RequestBlockSourceACP
+		item.Review = nil
+	}
+	item.Blocker = &bc
+	item.BlockerKind = blockerKindRU(b.Blocker.Kind)
+	item.ElapsedMS = b.ElapsedMS
+	item.Since = acpSince
 }
 
 // FetchRequestDetail loads full on-demand details for one request (cards, decisions, metrics, summary).
@@ -984,19 +1010,10 @@ func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName 
 		detail.ReviewsFailed = true
 	}
 	hasBlock := detail.Metrics != nil && len(detail.Metrics.Live.Blocked) > 0
-	if hasBlock || len(detail.Reviews) > 0 {
+	if hasBlock {
 		if msgs, caughtUp, err := c.FetchChannelNoticesBounded(ctx, requestID); err == nil {
 			if caughtUp {
-				revID := ""
-				src := ""
-				if len(detail.Reviews) > 0 {
-					last := detail.Reviews[len(detail.Reviews)-1]
-					if domain.ValidRequestBlockReviewState(string(last.State)) {
-						revID = last.ID
-						src = domain.RequestBlockSourceReview
-					}
-				}
-				detail.ChannelNotice = latestArteldNotice(msgs, "", revID, src, "", c.secret())
+				populateRequestBlockerNotices(&detail, msgs, c.secret())
 			} else {
 				detail.ChannelTruncated = true
 				detail.HistoryClipped = true
@@ -1008,44 +1025,254 @@ func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName 
 	return detail
 }
 
+func populateRequestBlockerNotices(detail *RequestDetail, msgs []domain.ChannelMessage, secret string) {
+	if detail.Metrics == nil || len(detail.Metrics.Live.Blocked) == 0 {
+		return
+	}
+	cardTitles := make(map[string]string, len(detail.Cards))
+	for _, card := range detail.Cards {
+		cardTitles[card.ID] = SanitizeInline(RedactSecret(card.Title, secret))
+	}
+	var latestRev *domain.RequestReview
+	if len(detail.Reviews) > 0 {
+		rv := detail.Reviews[len(detail.Reviews)-1]
+		latestRev = &rv
+	}
+	for _, b := range detail.Metrics.Live.Blocked {
+		blockedSince := derefString(b.BlockedSince)
+		src, revID := resolveBlockerTarget(b.Participant, "", blockedSince, nil, latestRev, hasACPBlockerMetadata(&b.Blocker))
+		notice := latestArteldNotice(msgs, b.Participant, revID, src, blockedSince, secret)
+		kind := blockerKindRU(b.Blocker.Kind)
+		if src == domain.RequestBlockSourceReview && latestRev != nil {
+			kind = blockerKindRU("review_" + string(latestRev.State))
+		}
+		detail.BlockerNotices = append(detail.BlockerNotices, RequestBlockerNotice{
+			Participant: b.Participant,
+			Role:        roleLabelRU(b.Role),
+			CardTitle:   cardTitles[derefString(b.CardID)],
+			BlockSource: src,
+			BlockerKind: kind,
+			Notice:      notice,
+		})
+		if detail.ChannelNotice == "" && notice != "" {
+			detail.ChannelNotice = notice
+		}
+	}
+}
+
+func parseRFC3339Time(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func reviewTimestamp(rv *domain.RequestReview) (time.Time, bool) {
+	if rv == nil {
+		return time.Time{}, false
+	}
+	if rv.FinishedAt != "" {
+		return parseRFC3339Time(rv.FinishedAt)
+	}
+	return parseRFC3339Time(rv.CreatedAt)
+}
+
+func overviewReviewTimestamp(rv *store.OverviewReview) (time.Time, bool) {
+	if rv == nil {
+		return time.Time{}, false
+	}
+	if rv.FinishedAt != "" {
+		return parseRFC3339Time(rv.FinishedAt)
+	}
+	return parseRFC3339Time(rv.CreatedAt)
+}
+
+func hasACPBlockerMetadata(b *store.LiveBlocker) bool {
+	if b == nil {
+		return false
+	}
+	return b.Outcome != nil || b.FailureKind != nil || b.TurnPhase != nil
+}
+
+func isReviewNotBeforeBlock(rv *domain.RequestReview, blockedSince string, hasACPMeta bool) bool {
+	if rv == nil || !domain.ValidRequestBlockReviewState(string(rv.State)) {
+		return false
+	}
+	rvTime, okRev := reviewTimestamp(rv)
+	if !okRev {
+		return false
+	}
+	if blockedSince == "" {
+		return !hasACPMeta
+	}
+	blkTime, okBlk := parseRFC3339Time(blockedSince)
+	if !okBlk {
+		return false
+	}
+	return !rvTime.Before(blkTime)
+}
+
+// resolveBlockerTarget determines the effective block source and review ID for
+// channel-notice matching. Only coordinator blockers can be linked to a review,
+// and only when the review is confirmed to be the current blocking cause (not an
+// older degraded/failed review superseded by a newer ACP turn block).
+func resolveBlockerTarget(
+	participant, knownSource, blockedSince string,
+	itemReview *store.OverviewReview,
+	latestReview *domain.RequestReview,
+	hasACPMeta bool,
+) (source, reviewID string) {
+	if participant != domain.Coordinator {
+		return domain.RequestBlockSourceACP, ""
+	}
+	switch knownSource {
+	case domain.RequestBlockSourceReview:
+		if latestReview != nil && domain.ValidRequestBlockReviewState(string(latestReview.State)) {
+			if itemReview == nil {
+				return domain.RequestBlockSourceReview, latestReview.ID
+			}
+			if lt, okL := reviewTimestamp(latestReview); okL {
+				if it, okI := overviewReviewTimestamp(itemReview); !okI || !lt.Before(it) {
+					return domain.RequestBlockSourceReview, latestReview.ID
+				}
+			}
+		}
+		if itemReview != nil {
+			return domain.RequestBlockSourceReview, itemReview.ID
+		}
+		return domain.RequestBlockSourceReview, ""
+	case domain.RequestBlockSourceACP:
+		if latestReview != nil && domain.ValidRequestBlockReviewState(string(latestReview.State)) {
+			rvTime, okR := reviewTimestamp(latestReview)
+			blkTime, okB := parseRFC3339Time(blockedSince)
+			if okR && okB && rvTime.After(blkTime) {
+				return domain.RequestBlockSourceReview, latestReview.ID
+			}
+		}
+		return domain.RequestBlockSourceACP, ""
+	default:
+		if isReviewNotBeforeBlock(latestReview, blockedSince, hasACPMeta) {
+			return domain.RequestBlockSourceReview, latestReview.ID
+		}
+		return domain.RequestBlockSourceACP, ""
+	}
+}
+
+func isACPNoticeForOtherParticipant(clean, participant string) bool {
+	if participant == "" {
+		return false
+	}
+	rest, ok := strings.CutPrefix(clean, "ACP assignment ")
+	if !ok {
+		return false
+	}
+	target, _, _ := strings.Cut(rest, " ")
+	return target != "" && target != participant
+}
+
+func isReviewChannelNotice(clean string) bool {
+	return strings.Contains(clean, "Request review round ")
+}
+
 // latestArteldNotice selects the most relevant recent arteld channel notice
-// linked to the active blocker or review round so an older coordinator notice
-// never overrides a newer review-limit or block notice (adversarial-4).
+// strictly scoped to the active blocker's source, participant, review ID, and
+// block time so an older review notice or another participant's ACP block never
+// overrides the current cause (bugs+impl-1 / adversarial-4).
 func latestArteldNotice(msgs []domain.ChannelMessage, participant, reviewID, blockSource, blockedSince, secret string) string {
-	var newestNotice string
+	blkTime, hasBlkTime := parseRFC3339Time(blockedSince)
+	if blockSource == domain.RequestBlockSourceReview {
+		return latestReviewArteldNotice(msgs, reviewID, blkTime, hasBlkTime, secret)
+	}
+	if blockSource == domain.RequestBlockSourceACP {
+		return latestACPArteldNotice(msgs, participant, blkTime, hasBlkTime, secret)
+	}
+	return latestUnknownSourceArteldNotice(msgs, participant, blkTime, hasBlkTime, secret)
+}
+
+func latestReviewArteldNotice(msgs []domain.ChannelMessage, reviewID string, blkTime time.Time, hasBlkTime bool, secret string) string {
+	var fallback string
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := msgs[i]
 		if m.Author != "arteld" {
 			continue
 		}
 		clean := SanitizeMultiline(RedactSecret(m.Text, secret))
-		if clean == "" {
+		if clean == "" || !isReviewChannelNotice(clean) {
 			continue
 		}
-		if newestNotice == "" {
-			newestNotice = clean
-		}
-		if blockSource == domain.RequestBlockSourceReview || reviewID != "" {
-			if reviewID != "" && strings.Contains(clean, reviewID) {
-				return clean
-			}
-			if strings.Contains(clean, "Request review round ") {
-				return clean
-			}
-			continue
-		}
-		if participant == domain.Coordinator && strings.Contains(clean, "Request review round ") && strings.Contains(clean, "blocked") {
-			// A newer review block notice for the request takes precedence over an older coordinator ACP notice.
+		if reviewID != "" && strings.Contains(clean, reviewID) {
 			return clean
 		}
+		if fallback == "" {
+			if msgTime, ok := parseRFC3339Time(m.CreatedAt); !hasBlkTime || !ok || !msgTime.Before(blkTime.Add(-2*time.Second)) {
+				fallback = clean
+			}
+		}
+	}
+	return fallback
+}
+
+func latestACPArteldNotice(msgs []domain.ChannelMessage, participant string, blkTime time.Time, hasBlkTime bool, secret string) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Author != "arteld" {
+			continue
+		}
+		clean := SanitizeMultiline(RedactSecret(m.Text, secret))
+		if clean == "" || isReviewChannelNotice(clean) || isACPNoticeForOtherParticipant(clean, participant) {
+			continue
+		}
+		if hasBlkTime {
+			if msgTime, ok := parseRFC3339Time(m.CreatedAt); ok && msgTime.Before(blkTime.Add(-2*time.Second)) {
+				continue
+			}
+		}
+		if participant == "" || strings.Contains(clean, participant) {
+			return clean
+		}
+	}
+	return ""
+}
+
+func latestUnknownSourceArteldNotice(msgs []domain.ChannelMessage, participant string, blkTime time.Time, hasBlkTime bool, secret string) string {
+	var newestUnscoped string
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Author != "arteld" {
+			continue
+		}
+		clean := SanitizeMultiline(RedactSecret(m.Text, secret))
+		if clean == "" || isACPNoticeForOtherParticipant(clean, participant) {
+			continue
+		}
+		if newestUnscoped == "" {
+			newestUnscoped = clean
+		}
+		if isReviewChannelNotice(clean) {
+			if participant == domain.Coordinator && strings.Contains(clean, "blocked") {
+				if msgTime, ok := parseRFC3339Time(m.CreatedAt); !hasBlkTime || (ok && !msgTime.Before(blkTime)) {
+					return clean
+				}
+			}
+			continue
+		}
 		if participant != "" && strings.Contains(clean, participant) {
-			if blockedSince != "" && m.CreatedAt != "" && m.CreatedAt < blockedSince && newestNotice != clean {
-				return newestNotice
+			if hasBlkTime {
+				if msgTime, ok := parseRFC3339Time(m.CreatedAt); ok && msgTime.Before(blkTime.Add(-2*time.Second)) {
+					continue
+				}
 			}
 			return clean
 		}
 	}
-	return newestNotice
+	if participant == "" {
+		return newestUnscoped
+	}
+	return ""
 }
 
 func formatLoadErrorRU(err error) string {

@@ -426,14 +426,15 @@ class TuiAcceptance:
                         lambda f: (
                             "ВОПРОС ВЛАДЕЛЬЦУ" in f
                             and "Какой формат отчёта использовать?" in f
-                            and "1. Компактный JSON [рекомендовано]" in f
-                            and "2. Подробный Markdown" in f
+                            and 'Внешние кавычки "…" обозначают точные границы значения' in f
+                            and '1. "Компактный JSON" [рекомендовано]' in f
+                            and '2. "Подробный Markdown"' in f
                             and "Рекомендация:" in f
                         ),
                     )
                     rec_idx = q_frame.index("Рекомендация:")
                     rec_section = q_frame[rec_idx:rec_idx + 200]
-                    assert "Компактный JSON" in rec_section, f"recommendation text missing under Рекомендация::\n{rec_section}"
+                    assert '"Компактный JSON"' in rec_section, f"recommendation text missing under Рекомендация::\n{rec_section}"
                     screen.send("\r")
                     screen.wait_for(
                         "linked request detail from question",

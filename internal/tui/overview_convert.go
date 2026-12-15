@@ -48,11 +48,14 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 		DoneTruncated:            rep.DoneTruncated,
 		HistoryTruncated:         rep.OpenTruncated || rep.DoneTruncated,
 		AttentionUncertain:       rep.AttentionTruncated,
+		IncompleteMetrics:        rep.ActiveTruncated,
 		FailedProjectIDs:         make(map[string]bool),
 		RequestsFailedProjectIDs: make(map[string]bool),
 	}
 	if rep.AttentionTruncated {
 		snap.PartialWarnings = append(snap.PartialWarnings, "показана часть вопросов и блокировок")
+	} else if rep.ActiveTruncated {
+		snap.PartialWarnings = append(snap.PartialWarnings, "показана часть активных исполнителей")
 	}
 
 	projNames := make(map[string]string, len(rep.Projects))

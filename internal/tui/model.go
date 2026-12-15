@@ -189,6 +189,17 @@ type AttentionDetail struct {
 	HistoryClipped   bool
 }
 
+// RequestBlockerNotice binds one active blocker in RequestDetail to its own
+// participant- and source-matched channel notice.
+type RequestBlockerNotice struct {
+	Participant string
+	Role        string
+	CardTitle   string
+	BlockSource string
+	BlockerKind string
+	Notice      string
+}
+
 // RequestDetail holds full on-demand details for one selected request.
 type RequestDetail struct {
 	RequestID        string
@@ -206,6 +217,7 @@ type RequestDetail struct {
 	Reviews          []domain.RequestReview
 	ReviewsFailed    bool
 	ChannelNotice    string
+	BlockerNotices   []RequestBlockerNotice
 	ChannelTruncated bool
 	ChannelFailed    bool
 	HistoryClipped   bool
@@ -618,42 +630,46 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 		if frame.Kind != ViewRequest || frame.Request == nil || frame.Request.RequestID != detail.RequestID {
 			continue
 		}
-		prev := frame.Request
-		if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
-			prev.RefreshError = detail.LoadError
-			continue
-		}
-		if detail.ProjectName == "" {
-			detail.ProjectName = prev.ProjectName
-		}
-		var partialErrs []string
-		if detail.MetricsFailed && prev.Metrics != nil {
-			detail.Metrics = prev.Metrics
-			partialErrs = append(partialErrs, "метрики")
-		}
-		if detail.CardsFailed && len(prev.Cards) > 0 {
-			detail.Cards = prev.Cards
-			partialErrs = append(partialErrs, "карточки")
-		}
-		if detail.DecisionsFailed && len(prev.Decisions) > 0 {
-			detail.Decisions = prev.Decisions
-			partialErrs = append(partialErrs, "решения")
-		}
-		if detail.ReviewsFailed && len(prev.Reviews) > 0 {
-			detail.Reviews = prev.Reviews
-			partialErrs = append(partialErrs, "ревью")
-		}
-		if detail.ChannelFailed && prev.ChannelNotice != "" {
-			detail.ChannelNotice = prev.ChannelNotice
-			detail.ChannelTruncated = prev.ChannelTruncated
-			partialErrs = append(partialErrs, "канал")
-		}
-		if len(partialErrs) > 0 {
-			detail.RefreshError = "не удалось обновить: " + strings.Join(partialErrs, ", ") + " (показаны прежние данные)"
-		}
-		copyDetail := detail
-		frame.Request = &copyDetail
+		frame.Request = mergeRequestDetailFrame(frame.Request, detail)
 	}
+}
+
+func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *RequestDetail {
+	if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
+		prev.RefreshError = detail.LoadError
+		return prev
+	}
+	if detail.ProjectName == "" {
+		detail.ProjectName = prev.ProjectName
+	}
+	var partialErrs []string
+	if detail.MetricsFailed && prev.Metrics != nil {
+		detail.Metrics = prev.Metrics
+		partialErrs = append(partialErrs, "метрики")
+	}
+	if detail.CardsFailed && len(prev.Cards) > 0 {
+		detail.Cards = prev.Cards
+		partialErrs = append(partialErrs, "карточки")
+	}
+	if detail.DecisionsFailed && len(prev.Decisions) > 0 {
+		detail.Decisions = prev.Decisions
+		partialErrs = append(partialErrs, "решения")
+	}
+	if detail.ReviewsFailed && len(prev.Reviews) > 0 {
+		detail.Reviews = prev.Reviews
+		partialErrs = append(partialErrs, "ревью")
+	}
+	if detail.ChannelFailed && (prev.ChannelNotice != "" || len(prev.BlockerNotices) > 0) {
+		detail.ChannelNotice = prev.ChannelNotice
+		detail.BlockerNotices = prev.BlockerNotices
+		detail.ChannelTruncated = prev.ChannelTruncated
+		partialErrs = append(partialErrs, "канал")
+	}
+	if len(partialErrs) > 0 {
+		detail.RefreshError = "не удалось обновить: " + strings.Join(partialErrs, ", ") + " (показаны прежние данные)"
+	}
+	copyDetail := detail
+	return &copyDetail
 }
 
 func matchRune(k Key, runes string) bool {

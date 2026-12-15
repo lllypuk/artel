@@ -723,30 +723,18 @@ func appendQuestionDecisionBody(lines []styledLine, s *State, d *AttentionDetail
 	}
 	lines = appendWrappedSection(lines, "Вопрос:", dec.Question, width, ansiBold, sec)
 
-	sanitizedCounts := make(map[string]int, len(dec.Options))
-	for _, opt := range dec.Options {
-		sanitizedCounts[SanitizeInline(RedactSecret(opt, sec))]++
-	}
-	formatOptionText := func(raw string) (string, bool) {
-		if NeedsExactRepr(raw) || sanitizedCounts[SanitizeInline(RedactSecret(raw, sec))] > 1 {
-			return FormatExactRepr(raw, sec), true
-		}
-		return RedactSecret(raw, sec), false
-	}
-
 	lines = append(lines, styledLine{}, styledLine{text: " Варианты:", style: ansiBoldCyn})
+	quoteNote := "Внешние кавычки \"…\" обозначают точные границы значения; кавычки, \\, спецсимволы и значимые пробелы экранированы."
+	for _, wl := range WrapText(quoteNote, max(10, width-2)) {
+		lines = append(lines, styledLine{text: "  " + wl, style: ansiDim})
+	}
 	for i, opt := range dec.Options {
 		prefix := fmt.Sprintf("  %d. ", i+1)
-		display, exact := formatOptionText(opt)
+		display := FormatExactRepr(opt, sec)
 		if opt == dec.Recommendation {
 			display += " [рекомендовано]"
 		}
-		var wrapped []string
-		if exact {
-			wrapped = WrapPreservingSpaces(display, max(10, width-DisplayWidth(prefix)))
-		} else {
-			wrapped = WrapText(display, max(10, width-DisplayWidth(prefix)))
-		}
+		wrapped := WrapPreservingSpaces(display, max(10, width-DisplayWidth(prefix)))
 		for j, wl := range wrapped {
 			if j == 0 {
 				lines = append(lines, styledLine{text: prefix + wl})
@@ -756,23 +744,15 @@ func appendQuestionDecisionBody(lines []styledLine, s *State, d *AttentionDetail
 		}
 	}
 	if dec.Recommendation != "" {
-		recText, exact := formatOptionText(dec.Recommendation)
-		if exact {
-			lines = appendExactSection(lines, "Рекомендация:", recText, width, ansiBoldGrn, sec)
-		} else {
-			lines = appendWrappedSection(lines, "Рекомендация:", recText, width, ansiBoldGrn, sec)
-		}
+		recText := FormatExactRepr(dec.Recommendation, sec)
+		lines = appendExactSection(lines, "Рекомендация:", recText, width, ansiBoldGrn, sec)
 	}
 	if dec.Choice != "" {
-		choiceText, exact := formatOptionText(dec.Choice)
-		if exact {
-			lines = appendExactSection(lines, "Записанный выбор владельца:", choiceText, width, ansiBoldGrn, sec)
-		} else {
-			lines = appendWrappedSection(lines, "Записанный выбор владельца:", choiceText, width, ansiBoldGrn, sec)
-		}
+		choiceText := FormatExactRepr(dec.Choice, sec)
+		lines = appendExactSection(lines, "Записанный выбор владельца:", choiceText, width, ansiBoldGrn, sec)
 	} else if !d.Resolved {
-		lines = append(lines, styledLine{}, styledLine{text: " Ответ выполняется вне TUI через CLI:", style: ansiDim})
-		cmd := fmt.Sprintf("artelctl requests answer --request %s --decision %s --choice \"<вариант>\"", dec.RequestID, dec.ID)
+		lines = append(lines, styledLine{}, styledLine{text: " Ответ выполняется вне TUI через CLI (передайте значение внутри внешних кавычек):", style: ansiDim})
+		cmd := fmt.Sprintf("artelctl requests answer --request %s --decision %s --choice \"<значение>\"", dec.RequestID, dec.ID)
 		for _, wl := range WrapText(cmd, max(10, width-3)) {
 			lines = append(lines, styledLine{text: "   " + wl, style: ansiDim})
 		}
@@ -977,9 +957,23 @@ func appendRequestAttentionLines(lines []styledLine, s *State, d *RequestDetail,
 		}
 	}
 	if blockedCount > 0 {
-		if d.ChannelTruncated {
+		switch {
+		case d.ChannelTruncated:
 			lines = append(lines, styledLine{text: "   Причина блокировки: канал обрезан — актуальное сообщение демона дочитывается…", style: ansiYellow})
-		} else if d.ChannelNotice != "" {
+		case len(d.BlockerNotices) > 0:
+			for _, bn := range d.BlockerNotices {
+				who := bn.Role
+				if bn.CardTitle != "" {
+					who = bn.CardTitle
+				}
+				label := fmt.Sprintf("  Причина блокировки (%s):", who)
+				body := bn.Notice
+				if body == "" {
+					body = bn.BlockerKind
+				}
+				lines = appendWrappedSection(lines, label, body, width, ansiRed, s.Secret)
+			}
+		case d.ChannelNotice != "":
 			lines = appendWrappedSection(lines, "  Причина блокировки:", d.ChannelNotice, width, ansiRed, s.Secret)
 		}
 	}

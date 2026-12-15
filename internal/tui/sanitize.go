@@ -18,30 +18,47 @@ func RedactSecret(raw, secret string) string {
 	return strings.ReplaceAll(raw, secret, "[СКРЫТО]")
 }
 
-// NeedsExactRepr reports whether raw contains leading/trailing spaces, repeated
-// spaces, tabs, newlines, or stripped control/escape/BiDi characters that could
-// make two distinct CLI option strings look identical after inline sanitization.
-func NeedsExactRepr(raw string) bool {
-	if raw == "" {
-		return true
-	}
-	if strings.HasPrefix(raw, " ") || strings.HasSuffix(raw, " ") || strings.Contains(raw, "  ") {
-		return true
-	}
-	for _, r := range raw {
-		if r == '\t' || r == '\n' || r == '\r' || isStrippedRune(r) {
-			return true
-		}
-	}
-	return false
-}
-
-// FormatExactRepr produces a single-line unambiguous graphic-escaped string
-// (after secret redaction) suitable for distinguishing options that differ only
-// by whitespace or control sequences without emitting raw terminal escapes.
+// FormatExactRepr produces a single-line, strictly injective quoted representation
+// (after secret redaction) suitable for displaying exact CLI option values,
+// recommendations, and recorded choices without ambiguity or raw terminal escapes.
+// Outer double quotes delimit the value; literal quotes, backslashes, control/BiDi
+// runes, non-ASCII spaces, and leading/trailing/repeated ASCII spaces are Go-escaped
+// so distinct values never collide and strconv.Unquote recovers the exact value.
 func FormatExactRepr(raw, secret string) string {
 	redacted := RedactSecret(raw, secret)
-	return strconv.QuoteToGraphic(redacted)
+	runes := []rune(redacted)
+	var b strings.Builder
+	b.Grow(len(redacted) + 2)
+	b.WriteByte('"')
+	for i, r := range runes {
+		switch {
+		case r == '"':
+			b.WriteString(`\"`)
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == ' ':
+			prevSpace := i > 0 && runes[i-1] == ' '
+			nextSpace := i+1 < len(runes) && runes[i+1] == ' '
+			if i == 0 || i == len(runes)-1 || prevSpace || nextSpace {
+				b.WriteString(`\x20`)
+			} else {
+				b.WriteByte(' ')
+			}
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case unicode.IsSpace(r), r < 0x20, isStrippedRune(r), !unicode.IsGraphic(r):
+			quoted := strconv.QuoteRuneToASCII(r)
+			b.WriteString(quoted[1 : len(quoted)-1])
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 var (

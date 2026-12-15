@@ -58,6 +58,53 @@ func seedOverviewTodoRequests(t *testing.T, st *Store, projID, now string, count
 	return ids
 }
 
+func seedOverviewInProgressRequests(t *testing.T, st *Store, projID, now string, count int) []string {
+	t.Helper()
+	tx, err := st.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, count)
+	for i := range count {
+		rid := uuid.NewV4().String()
+		ids = append(ids, rid)
+		rec, _ := json.Marshal(domain.Request{
+			ID: rid, ProjectID: projID, Goal: fmt.Sprintf("Idle in_progress %d", i), State: "in_progress", Coordinator: domain.Coordinator, CreatedAt: now,
+		})
+		if _, err := tx.ExecContext(t.Context(), "INSERT INTO work_requests(id,project_id,record,review_required) VALUES(?,?,?,0)", rid, projID, string(rec)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(t.Context(), "INSERT INTO acp_assignments(request_id,participant,wake,consumed,phase) VALUES(?, 'coordinator', 1, 1, 'idle')", rid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+func seedOverviewRunningACPRequest(t *testing.T, st *Store, projID, now string) string {
+	t.Helper()
+	reqID := uuid.NewV4().String()
+	claimID := uuid.NewV4().String()
+	rec, _ := json.Marshal(domain.Request{
+		ID: reqID, ProjectID: projID, Goal: "Older running ACP agent", State: "in_progress", Coordinator: domain.Coordinator, CreatedAt: now,
+	})
+	if _, err := st.db.ExecContext(t.Context(), "INSERT INTO work_requests(id,project_id,record,review_required) VALUES(?,?,?,0)", reqID, projID, string(rec)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(t.Context(), "INSERT INTO acp_assignments(request_id,participant,wake,consumed,phase,claim) VALUES(?, 'coordinator', 1, 1, 'running', ?)", reqID, claimID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(t.Context(), `INSERT INTO acp_turns(claim_id,project_id,request_id,participant,role,status,phase,claimed_at,adapter,configured_model)
+		VALUES(?,?,?,?,?,'open','running',?,'codex','gpt-6.2-astra')`,
+		claimID, projID, reqID, domain.Coordinator, domain.Coordinator, now); err != nil {
+		t.Fatal(err)
+	}
+	return reqID
+}
+
 func seedOverviewRunningReviewRequest(t *testing.T, st *Store, projID, now string) (reqID, revID string) {
 	t.Helper()
 	reqID = uuid.NewV4().String()
@@ -220,22 +267,25 @@ func TestOverviewPrioritizesAttentionAndActiveOverNewerTodos(t *testing.T) {
 	betaID := seedOverviewProject(t, st, "Beta", domain.ReviewModeRevmux)
 	alphaID := seedOverviewProject(t, st, "Alpha", domain.ReviewModeCoordinator)
 
-	// Seed OLDER attention & active review items in Beta first (lowest rowids).
+	// Seed OLDER attention & live-executor items in Beta first (lowest rowids).
 	qReqID, decID := seedOverviewQuestionRequest(t, st, betaID, now)
 	blkReqID, _ := seedOverviewReviewBlockedRequest(t, st, betaID)
+	runReqID := seedOverviewRunningACPRequest(t, st, betaID, now)
 	revReqID, _ := seedOverviewRunningReviewRequest(t, st, betaID, now)
 
-	// Seed 15 NEWER todo requests in Alpha (highest rowids).
-	seedOverviewTodoRequests(t, st, alphaID, now, 15)
+	// Seed 10 NEWER idle in_progress requests + 10 NEWER todo requests in Alpha (highest rowids).
+	seedOverviewInProgressRequests(t, st, alphaID, now, 10)
+	seedOverviewTodoRequests(t, st, alphaID, now, 10)
 
-	// With open_limit=5, all 3 older Beta items must appear on page 1 before Alpha's todos.
+	// With open_limit=5, all 4 older Beta items (2 Tier-1 attention + 2 Tier-2 live executors)
+	// must appear on page 1 ahead of Alpha's 10 newer in_progress and 10 newer todo requests.
 	p1, err := st.Overview(ctx, OverviewQuery{OpenLimit: 5, DoneLimit: 0})
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
-	if !p1.OpenTruncated || p1.AttentionTruncated || p1.OpenNextAfter == "" {
-		t.Fatalf("expected open_truncated=true attention_truncated=false with cursor, got trunc=%v attnTrunc=%v cursor=%q",
-			p1.OpenTruncated, p1.AttentionTruncated, p1.OpenNextAfter)
+	if !p1.OpenTruncated || p1.AttentionTruncated || p1.ActiveTruncated || p1.OpenNextAfter == "" {
+		t.Fatalf("expected open_truncated=true attention_truncated=false active_truncated=false with cursor, got trunc=%v attnTrunc=%v activeTrunc=%v cursor=%q",
+			p1.OpenTruncated, p1.AttentionTruncated, p1.ActiveTruncated, p1.OpenNextAfter)
 	}
 	if len(p1.OpenQuestions) != 1 || p1.OpenQuestions[0].DecisionID != decID {
 		t.Fatalf("older Beta question crowded out: %+v", p1.OpenQuestions)
@@ -247,15 +297,15 @@ func TestOverviewPrioritizesAttentionAndActiveOverNewerTodos(t *testing.T) {
 	for _, r := range p1.OpenRequests {
 		gotIDs[r.ID] = true
 	}
-	for _, want := range []string{qReqID, blkReqID, revReqID} {
+	for _, want := range []string{qReqID, blkReqID, runReqID, revReqID} {
 		if !gotIDs[want] {
 			t.Fatalf("missing prioritized Beta request %s on page 1 (got %v)", want, gotIDs)
 		}
 	}
 
-	// Paginate through all remaining pages and confirm total 18 unique open requests.
-	assertOverviewPaginationComplete(t, st, p1.OpenNextAfter, gotIDs, 18)
-	assertOverviewTier1Truncation(t, st)
+	// Paginate through all remaining pages and confirm total 24 unique open requests.
+	assertOverviewPaginationComplete(t, st, p1.OpenNextAfter, gotIDs, 24)
+	assertOverviewTier1AndTier2Boundary(t, st, runReqID, revReqID)
 }
 
 func assertOverviewPaginationComplete(t *testing.T, st *Store, cursor string, gotIDs map[string]bool, wantTotal int) {
@@ -281,23 +331,32 @@ func assertOverviewPaginationComplete(t *testing.T, st *Store, cursor string, go
 	}
 }
 
-func assertOverviewTier1Truncation(t *testing.T, st *Store) {
+func assertOverviewTier1AndTier2Boundary(t *testing.T, st *Store, runReqID, revReqID string) {
 	t.Helper()
-	// With open_limit=1 when 2 Tier-1 attention requests exist, attention_truncated must be true on page 1
-	// and false once Tier 1 finishes on page 2.
-	t1, err := st.Overview(t.Context(), OverviewQuery{OpenLimit: 1, DoneLimit: 0})
+	// Exact boundary: 2 Tier-1 attention requests with open_limit=2 must return
+	// attention_truncated=false AND active_truncated=true so client fetches Tier 2 live executors!
+	b1, err := st.Overview(t.Context(), OverviewQuery{OpenLimit: 2, DoneLimit: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !t1.AttentionTruncated || !t1.OpenTruncated || !strings.HasPrefix(t1.OpenNextAfter, "1:") {
-		t.Fatalf("expected attention_truncated=true with tier-1 cursor, got %+v", t1)
+	if !b1.OpenTruncated || b1.AttentionTruncated || !b1.ActiveTruncated || !strings.HasPrefix(b1.OpenNextAfter, "1:") {
+		t.Fatalf("exact tier-1 boundary must signal active_truncated=true: open=%v attn=%v active=%v cursor=%q",
+			b1.OpenTruncated, b1.AttentionTruncated, b1.ActiveTruncated, b1.OpenNextAfter)
 	}
-	t2, err := st.Overview(t.Context(), OverviewQuery{OpenLimit: 1, DoneLimit: 0, OpenAfter: t1.OpenNextAfter})
+	b2, err := st.Overview(t.Context(), OverviewQuery{OpenLimit: 2, DoneLimit: 0, OpenAfter: b1.OpenNextAfter})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if t2.AttentionTruncated || !t2.OpenTruncated {
-		t.Fatalf("expected attention_truncated=false after finishing tier-1, got attnTrunc=%v openTrunc=%v", t2.AttentionTruncated, t2.OpenTruncated)
+	if b2.AttentionTruncated || b2.ActiveTruncated || !b2.OpenTruncated {
+		t.Fatalf("page 2 should finish all tier-2 live executors: open=%v attn=%v active=%v",
+			b2.OpenTruncated, b2.AttentionTruncated, b2.ActiveTruncated)
+	}
+	seen := map[string]bool{}
+	for _, r := range b2.OpenRequests {
+		seen[r.ID] = true
+	}
+	if !seen[runReqID] || !seen[revReqID] {
+		t.Fatalf("expected both live executors (%s, %s) on page 2, got %v", runReqID, revReqID, seen)
 	}
 }
 

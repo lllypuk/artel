@@ -1549,7 +1549,7 @@ paths:
         - name: open_after
           in: query
           required: false
-          schema: {type: string, pattern: '^[123]:[1-9][0-9]*$'}
+          schema: {type: string, pattern: '^[1234]:[1-9][0-9]*$'}
       responses:
         '200':
           description: Current-state overview across active projects
@@ -5489,7 +5489,7 @@ components:
     OverviewReport:
       type: object
       additionalProperties: false
-      required: [as_of, projects, open_requests, done_requests, open_questions, blockers, open_truncated, attention_truncated, done_truncated]
+      required: [as_of, projects, open_requests, done_requests, open_questions, blockers, open_truncated, attention_truncated, active_truncated, done_truncated]
       properties:
         as_of: {type: string, format: date-time}
         projects:
@@ -5509,5 +5509,6 @@ components:
           items: {$ref: '#/components/schemas/OverviewBlocker'}
         open_truncated: {type: boolean}
         attention_truncated: {type: boolean}
-        open_next_after: {type: string, pattern: '^[123]:[1-9][0-9]*$'}
+        active_truncated: {type: boolean}
+        open_next_after: {type: string, pattern: '^[1234]:[1-9][0-9]*$'}
         done_truncated: {type: boolean}

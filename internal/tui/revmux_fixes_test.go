@@ -171,29 +171,73 @@ func TestOverviewPathNoFullStatsScanAndShowsActiveReview(t *testing.T) {
 	}
 }
 
-// TestBlockerChannelNoticeDoesNotOverrideNewerReviewLimit covers adversarial-4:
-// an older coordinator ACP notice must never replace a newer review-limit block notice
-// that does not contain the word "coordinator".
+// TestBlockerChannelNoticeDoesNotOverrideNewerReviewLimit covers adversarial-4 and bugs+impl-1:
+// an older coordinator ACP notice must not replace a newer review-limit block notice,
+// while a newer coordinator ACP block after an older degraded review must not be replaced
+// by the old review notice, and two blocked developers must never cross-contaminate.
 func TestBlockerChannelNoticeDoesNotOverrideNewerReviewLimit(t *testing.T) {
-	msgs := []domain.ChannelMessage{
+	// Direction 1: old ACP block -> newer failed review block.
+	msgsRevNewer := []domain.ChannelMessage{
 		{ID: "m1", Author: "arteld", Recipient: "owner", Text: "ACP assignment coordinator blocked: stalled.", CreatedAt: "2026-12-15T19:00:00Z"},
 		{ID: "m2", Author: "arteld", Recipient: "owner", Text: "Request review round 5 (rev-555) blocked: max review rounds reached.", CreatedAt: "2026-12-15T19:10:00Z"},
 	}
-	gotRev := latestArteldNotice(msgs, domain.Coordinator, "rev-555", domain.RequestBlockSourceReview, "2026-12-15T19:10:00Z", "")
+	gotRev := latestArteldNotice(msgsRevNewer, domain.Coordinator, "rev-555", domain.RequestBlockSourceReview, "2026-12-15T19:10:00Z", "")
 	if !strings.Contains(gotRev, "max review rounds reached") {
 		t.Fatalf("review blocker picked wrong notice: %q", gotRev)
 	}
-	gotACP := latestArteldNotice(msgs, domain.Coordinator, "", domain.RequestBlockSourceACP, "2026-12-15T19:10:00Z", "")
-	if !strings.Contains(gotACP, "max review rounds reached") {
-		t.Fatalf("newer review-block notice was overridden by older coordinator notice: %q", gotACP)
+	gotUnknownRevNewer := latestArteldNotice(msgsRevNewer, domain.Coordinator, "", "", "2026-12-15T19:00:00Z", "")
+	if !strings.Contains(gotUnknownRevNewer, "max review rounds reached") {
+		t.Fatalf("unknown-source coordinator blocker should pick newer review notice: %q", gotUnknownRevNewer)
+	}
+
+	// Direction 2: old degraded review woke coordinator -> newer ACP turn blocked coordinator.
+	msgsACPNewer := []domain.ChannelMessage{
+		{ID: "m1", Author: "arteld", Recipient: "owner", Text: "Request review round 1 (rev-111) returned an incomplete report (degraded sources: peer). Close remains blocked; coordinator has been woken.", CreatedAt: "2026-12-15T19:00:00Z"},
+		{ID: "m2", Author: "arteld", Recipient: "owner", Text: "ACP assignment coordinator blocked: timeout.", CreatedAt: "2026-12-15T19:05:00Z"},
+	}
+	gotACP := latestArteldNotice(msgsACPNewer, domain.Coordinator, "", domain.RequestBlockSourceACP, "2026-12-15T19:05:00Z", "")
+	if !strings.Contains(gotACP, "ACP assignment coordinator blocked: timeout") {
+		t.Fatalf("newer ACP block was overridden by old degraded review: %q", gotACP)
+	}
+
+	// Two blocked developers: dev-1 must never receive dev-2's notice even if dev-2 is newer.
+	const dev1 = "11111111-1111-4111-8111-111111111111"
+	const dev2 = "22222222-2222-4222-8222-222222222222"
+	msgsTwoDevs := []domain.ChannelMessage{
+		{ID: "m1", Author: "arteld", Recipient: "owner", Text: "ACP assignment " + dev1 + " blocked: timeout.", CreatedAt: "2026-12-15T19:00:00Z"},
+		{ID: "m2", Author: "arteld", Recipient: "owner", Text: "ACP assignment " + dev2 + " blocked: stalled.", CreatedAt: "2026-12-15T19:05:00Z"},
+	}
+	if n1 := latestArteldNotice(msgsTwoDevs, dev1, "", domain.RequestBlockSourceACP, "2026-12-15T19:00:00Z", ""); !strings.Contains(n1, dev1) || strings.Contains(n1, dev2) {
+		t.Fatalf("dev1 got wrong notice: %q", n1)
+	}
+	// If dev-1 has no notice for its newer block time, must return "" rather than dev-2's notice.
+	if nMissing := latestArteldNotice(msgsTwoDevs, dev1, "", domain.RequestBlockSourceACP, "2026-12-15T19:06:00Z", ""); nMissing != "" {
+		t.Fatalf("dev1 without matching notice must not steal dev2 notice, got: %q", nMissing)
 	}
 }
 
-// TestOptionDisambiguationAndPreWrapSecretRedaction covers adversarial-5 and adversarial-9:
-// options differing only in whitespace/controls remain unambiguous, and a known owner
-// token embedded in untrusted text is redacted BEFORE line wrapping or truncation.
+// TestOptionDisambiguationAndPreWrapSecretRedaction covers adversarial-3/5/9:
+// ALL options, recommendations, and recorded choices use a single unambiguous quoted
+// format (injective via strconv.Unquote) so "yes " vs "\"yes \"" and whitespace/control
+// variants never collide, quote semantics are explained, and secrets are redacted first.
 func TestOptionDisambiguationAndPreWrapSecretRedaction(t *testing.T) {
 	const synthSecret = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	opts := []string{"yes", "yes ", `"yes "`, "foo bar", "foo  bar", "foo\tbar", "a\\b", "foo\u00a0bar"}
+
+	// Verify strict injectivity (zero collisions + exact strconv.Unquote recovery).
+	seenFormatted := make(map[string]string, len(opts))
+	for _, opt := range opts {
+		formatted := FormatExactRepr(opt, synthSecret)
+		if prev, dup := seenFormatted[formatted]; dup {
+			t.Fatalf("collision between %q and %q -> %s", prev, opt, formatted)
+		}
+		seenFormatted[formatted] = opt
+		recovered, err := strconv.Unquote(formatted)
+		if err != nil || recovered != opt {
+			t.Fatalf("FormatExactRepr(%q)=%s failed exact Unquote: got %q err=%v", opt, formatted, recovered, err)
+		}
+	}
+
 	s := NewState("http://127.0.0.1:7331")
 	s.Secret = synthSecret
 	s.Views = append(s.Views, ViewFrame{
@@ -208,14 +252,15 @@ func TestOptionDisambiguationAndPreWrapSecretRedaction(t *testing.T) {
 				ID:             "d1",
 				RequestID:      "r1",
 				Question:       "Утечка токена " + synthSecret + " в длинном тексте",
-				Options:        []string{"foo bar", "foo  bar", "foo\tbar"},
-				Recommendation: "foo  bar",
+				Options:        opts,
+				Recommendation: "yes ",
+				Choice:         `"yes "`,
 			},
 		},
 	})
 
 	// Narrow width 36 forces hard wrapping right through the 64-char token if it weren't redacted first!
-	lines := RenderPlainLines(s, 36, 30, time.Now())
+	lines := RenderPlainLines(s, 36, 40, time.Now())
 	joined := strings.Join(lines, "\n")
 	if strings.Contains(joined, synthSecret) || strings.Contains(joined, synthSecret[:16]) || strings.Contains(joined, synthSecret[48:]) {
 		t.Fatalf("secret fragment leaked into wrapped output:\n%s", joined)
@@ -223,9 +268,26 @@ func TestOptionDisambiguationAndPreWrapSecretRedaction(t *testing.T) {
 	if !strings.Contains(joined, "[СКРЫТО]") {
 		t.Fatalf("expected [СКРЫТО] redaction marker:\n%s", joined)
 	}
-	wide := strings.Join(RenderPlainLines(s, 96, 30, time.Now()), "\n")
-	if !strings.Contains(wide, `1. "foo bar"`) || !strings.Contains(wide, `2. "foo  bar" [рекомендовано]`) || !strings.Contains(wide, `3. "foo\tbar"`) {
-		t.Fatalf("options differing by whitespace/tab were not disambiguated:\n%s", wide)
+	wide := strings.Join(RenderPlainLines(s, 110, 40, time.Now()), "\n")
+	for _, want := range []string{
+		`Внешние кавычки "…" обозначают точные границы значения`,
+		`1. "yes"`,
+		`2. "yes\x20" [рекомендовано]`,
+		`3. "\"yes \""`,
+		`4. "foo bar"`,
+		`5. "foo\x20\x20bar"`,
+		`6. "foo\tbar"`,
+		`7. "a\\b"`,
+		`8. "foo\u00a0bar"`,
+	} {
+		if !strings.Contains(wide, want) {
+			t.Fatalf("expected %q in rendered question detail:\n%s", want, wide)
+		}
+	}
+	recIdx := strings.Index(wide, "Рекомендация:")
+	choiceIdx := strings.Index(wide, "Записанный выбор владельца:")
+	if recIdx < 0 || choiceIdx < 0 || !strings.Contains(wide[recIdx:choiceIdx], `"yes\x20"`) || !strings.Contains(wide[choiceIdx:], `"\"yes \""`) {
+		t.Fatalf("recommendation or recorded choice missing unified exact quoting:\n%s", wide)
 	}
 }
 
@@ -459,5 +521,237 @@ func TestAttentionTruncatedSetsUncertainAndPreventsFalseResolved(t *testing.T) {
 	att := s.Views[len(s.Views)-1].Attention
 	if att.Resolved || !att.Stale {
 		t.Fatalf("truncated attention must keep open detail Stale=true and Resolved=false, got resolved=%v stale=%v", att.Resolved, att.Stale)
+	}
+}
+
+type blockerFixtureScenario struct {
+	reqID   string
+	blocked []store.LiveBlockedItem
+	cards   []domain.RequestCard
+	reviews []domain.RequestReview
+	channel []domain.ChannelMessage
+}
+
+func startBlockerDetailFixtureServer(t *testing.T, sc blockerFixtureScenario) *Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/acp/v1/requests/" + sc.reqID:
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: sc.reqID, ProjectID: "11111111-1111-4111-8111-111111111111", Goal: "Blocker check", State: "in_progress"})
+		case "/v1/stats/requests/" + sc.reqID:
+			_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{Live: store.LiveMetrics{Blocked: sc.blocked}})
+		case "/acp/v1/requests/" + sc.reqID + "/cards":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": sc.cards, "next_after": 0})
+		case "/acp/v1/requests/" + sc.reqID + "/decisions":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []domain.RequestDecision{}, "next_after": 0})
+		case "/acp/v1/requests/" + sc.reqID + "/reviews":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": sc.reviews, "next_after": 0})
+		case "/acp/v1/requests/" + sc.reqID + "/channel":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": sc.channel, "next_after": 0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	return client
+}
+
+// TestBlockerDetailAndRequestDetailCauseAttributionAndMultiDev covers bugs+impl-1:
+// 1. Degraded review -> coordinator woken -> newer ACP block: both FetchAttentionDetail
+// and FetchRequestDetail show the newer ACP notice (never the older degraded review).
+// 2. Old ACP block -> newer failed review: both views link to the newer review notice.
+// 3. Two blocked developers: each developer gets strictly its own ACP notice even when
+// a newer review or newer other-developer notice exists in the channel.
+func TestBlockerDetailAndRequestDetailCauseAttributionAndMultiDev(t *testing.T) {
+	const (
+		reqID  = "22222222-2222-4222-8222-222222222222"
+		revID1 = "33333333-3333-4333-8333-333333333333"
+		revID2 = "44444444-4444-4444-8444-444444444444"
+		dev1   = "55555555-5555-4555-8555-555555555555"
+		dev2   = "66666666-6666-4666-8666-666666666666"
+	)
+	strPtr := func(v string) *string { return &v }
+
+	// Direction A: degraded review at 19:00 -> newer coordinator ACP timeout at 19:05.
+	cA := startBlockerDetailFixtureServer(t, blockerFixtureScenario{
+		reqID: reqID,
+		blocked: []store.LiveBlockedItem{{
+			RequestID: reqID, Participant: domain.Coordinator, Role: domain.Coordinator,
+			BlockedSince: strPtr("2026-12-15T19:05:00Z"),
+			Blocker:      store.LiveBlocker{Kind: "timeout", Outcome: strPtr("timeout"), TurnPhase: strPtr("running")},
+		}},
+		reviews: []domain.RequestReview{{
+			ID: revID1, RequestID: reqID, Round: 1, Profile: "hybrid",
+			State: domain.RequestReviewDegraded, CreatedAt: "2026-12-15T18:59:00Z", FinishedAt: "2026-12-15T19:00:00Z",
+		}},
+		channel: []domain.ChannelMessage{
+			{ID: "m1", Author: "arteld", Recipient: "owner", Text: "Request review round 1 (" + revID1 + ") returned an incomplete report (degraded).", CreatedAt: "2026-12-15T19:00:00Z"},
+			{ID: "m2", Author: "arteld", Recipient: "owner", Text: "ACP assignment coordinator blocked: timeout.", CreatedAt: "2026-12-15T19:05:00Z"},
+		},
+	})
+	attA := cA.FetchAttentionDetail(context.Background(), AttentionItem{
+		Key: "attn:blocker:" + reqID + ":coordinator", Kind: AttentionBlocker, RequestID: reqID,
+		Participant: domain.Coordinator, Role: "Координатор", BlockSource: domain.RequestBlockSourceACP, Since: "2026-12-15T19:05:00Z",
+	})
+	if !strings.Contains(attA.ChannelNotice, "ACP assignment coordinator blocked: timeout") {
+		t.Fatalf("Direction A FetchAttentionDetail picked stale degraded review: %q", attA.ChannelNotice)
+	}
+	reqA := cA.FetchRequestDetail(context.Background(), reqID, "Альфа")
+	if !strings.Contains(reqA.ChannelNotice, "ACP assignment coordinator blocked: timeout") {
+		t.Fatalf("Direction A FetchRequestDetail picked stale degraded review: %q", reqA.ChannelNotice)
+	}
+
+	// Direction B: old coordinator ACP block at 19:00 -> newer failed review at 19:10 (even with unknown BlockSource).
+	cB := startBlockerDetailFixtureServer(t, blockerFixtureScenario{
+		reqID: reqID,
+		blocked: []store.LiveBlockedItem{{
+			RequestID: reqID, Participant: domain.Coordinator, Role: domain.Coordinator,
+			BlockedSince: strPtr("2026-12-15T19:00:00Z"),
+			Blocker:      store.LiveBlocker{Kind: "stalled", Outcome: strPtr("stalled"), TurnPhase: strPtr("running")},
+		}},
+		reviews: []domain.RequestReview{{
+			ID: revID2, RequestID: reqID, Round: 5, Profile: "hybrid-final",
+			State: domain.RequestReviewFailed, StopReason: "max review rounds reached",
+			CreatedAt: "2026-12-15T19:09:00Z", FinishedAt: "2026-12-15T19:10:00Z",
+		}},
+		channel: []domain.ChannelMessage{
+			{ID: "m1", Author: "arteld", Recipient: "owner", Text: "ACP assignment coordinator blocked: stalled.", CreatedAt: "2026-12-15T19:00:00Z"},
+			{ID: "m2", Author: "arteld", Recipient: "owner", Text: "Request review round 5 (" + revID2 + ") blocked: max review rounds reached.", CreatedAt: "2026-12-15T19:10:00Z"},
+		},
+	})
+	attB := cB.FetchAttentionDetail(context.Background(), AttentionItem{
+		Key: "attn:blocker:" + reqID + ":coordinator", Kind: AttentionBlocker, RequestID: reqID,
+		Participant: domain.Coordinator, Role: "Координатор", BlockSource: "", Since: "2026-12-15T19:00:00Z",
+	})
+	if !strings.Contains(attB.ChannelNotice, "max review rounds reached") {
+		t.Fatalf("Direction B FetchAttentionDetail missed newer failed review: %q", attB.ChannelNotice)
+	}
+	reqB := cB.FetchRequestDetail(context.Background(), reqID, "Альфа")
+	if !strings.Contains(reqB.ChannelNotice, "max review rounds reached") {
+		t.Fatalf("Direction B FetchRequestDetail missed newer failed review: %q", reqB.ChannelNotice)
+	}
+
+	// Multi-developer case: dev1 and dev2 both blocked, plus a failed review at 19:10.
+	cDev := startBlockerDetailFixtureServer(t, blockerFixtureScenario{
+		reqID: reqID,
+		cards: []domain.RequestCard{
+			{ID: dev1, RequestID: reqID, Title: "Карточка 1", State: "development"},
+			{ID: dev2, RequestID: reqID, Title: "Карточка 2", State: "development"},
+		},
+		blocked: []store.LiveBlockedItem{
+			{RequestID: reqID, Participant: dev1, Role: "developer", CardID: strPtr(dev1), BlockedSince: strPtr("2026-12-15T19:00:00Z"), Blocker: store.LiveBlocker{Kind: "timeout", Outcome: strPtr("timeout")}},
+			{RequestID: reqID, Participant: dev2, Role: "developer", CardID: strPtr(dev2), BlockedSince: strPtr("2026-12-15T19:05:00Z"), Blocker: store.LiveBlocker{Kind: "stalled", Outcome: strPtr("stalled")}},
+		},
+		reviews: []domain.RequestReview{{
+			ID: revID2, RequestID: reqID, Round: 2, Profile: "hybrid", State: domain.RequestReviewDegraded,
+			CreatedAt: "2026-12-15T19:09:00Z", FinishedAt: "2026-12-15T19:10:00Z",
+		}},
+		channel: []domain.ChannelMessage{
+			{ID: "m1", Author: "arteld", Recipient: "owner", Text: "ACP assignment " + dev1 + " blocked: timeout.", CreatedAt: "2026-12-15T19:00:00Z"},
+			{ID: "m2", Author: "arteld", Recipient: "owner", Text: "ACP assignment " + dev2 + " blocked: stalled.", CreatedAt: "2026-12-15T19:05:00Z"},
+			{ID: "m3", Author: "arteld", Recipient: "owner", Text: "Request review round 2 (" + revID2 + ") returned an incomplete report (degraded).", CreatedAt: "2026-12-15T19:10:00Z"},
+		},
+	})
+	attDev1 := cDev.FetchAttentionDetail(context.Background(), AttentionItem{
+		Key: "attn:blocker:" + reqID + ":" + dev1, Kind: AttentionBlocker, RequestID: reqID,
+		Participant: dev1, Role: "Разработчик", BlockSource: "", Since: "2026-12-15T19:00:00Z",
+	})
+	if !strings.Contains(attDev1.ChannelNotice, dev1) || strings.Contains(attDev1.ChannelNotice, dev2) || strings.Contains(attDev1.ChannelNotice, revID2) {
+		t.Fatalf("dev1 FetchAttentionDetail contaminated: %q", attDev1.ChannelNotice)
+	}
+	reqDev := cDev.FetchRequestDetail(context.Background(), reqID, "Альфа")
+	if len(reqDev.BlockerNotices) != 2 || !strings.Contains(reqDev.BlockerNotices[0].Notice, dev1) || !strings.Contains(reqDev.BlockerNotices[1].Notice, dev2) {
+		t.Fatalf("multi-developer FetchRequestDetail notices wrong: %+v", reqDev.BlockerNotices)
+	}
+}
+
+// TestOverviewContinuesPastExactQuestionPageBoundaryForLiveExecutor covers adversarial-2:
+// when page 1 has exactly DefaultOverviewOpenLimit (200) Tier-1 questions
+// (open_truncated=true, attention_truncated=false, active_truncated=true),
+// FetchOverview MUST still fetch page 2 so a live running agent is never hidden.
+func TestOverviewContinuesPastExactQuestionPageBoundaryForLiveExecutor(t *testing.T) {
+	const (
+		projID = "11111111-1111-4111-8111-111111111111"
+		runReq = "99999999-9999-4999-8999-999999999999"
+	)
+	page1Reqs := make([]store.OverviewOpenRequest, store.DefaultOverviewOpenLimit)
+	page1Qs := make([]store.OverviewQuestion, store.DefaultOverviewOpenLimit)
+	for i := range store.DefaultOverviewOpenLimit {
+		rid := "00000000-0000-4000-8000-" + strings.Repeat("0", 12-len(strconv.Itoa(i+1))) + strconv.Itoa(i+1)
+		did := "10000000-0000-4000-8000-" + strings.Repeat("0", 12-len(strconv.Itoa(i+1))) + strconv.Itoa(i+1)
+		page1Reqs[i] = store.OverviewOpenRequest{ID: rid, ProjectID: projID, Goal: "Q", State: "in_progress", CreatedAt: "2026-12-15T19:00:00Z", OpenQuestions: 1}
+		page1Qs[i] = store.OverviewQuestion{DecisionID: did, ProjectID: projID, RequestID: rid, RequestGoal: "Q", Author: domain.Coordinator, Question: "?", Options: []string{"A", "B"}, Recommendation: "A", CreatedAt: "2026-12-15T19:00:00Z"}
+	}
+	var page2Hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		after := r.URL.Query().Get("open_after")
+		if after == "" {
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf:               "2026-12-15T20:00:00Z",
+				Projects:           []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: store.DefaultOverviewOpenLimit + 1}},
+				OpenRequests:       page1Reqs,
+				OpenQuestions:      page1Qs,
+				DoneRequests:       []store.OverviewDoneRequest{},
+				Blockers:           []store.OverviewBlocker{},
+				OpenTruncated:      true,
+				AttentionTruncated: false,
+				ActiveTruncated:    true,
+				OpenNextAfter:      "1:50",
+			})
+			return
+		}
+		if after == "1:50" {
+			page2Hits.Add(1)
+			model := "gpt-6.2-astra"
+			adapter := "codex"
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf:     "2026-12-15T20:00:01Z",
+				Projects: []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: store.DefaultOverviewOpenLimit + 1}},
+				OpenRequests: []store.OverviewOpenRequest{{
+					ID: runReq, ProjectID: projID, Goal: "Работающий агент на 2-й странице", State: "in_progress", CreatedAt: "2026-12-15T18:00:00Z",
+					Running: &store.OverviewRunning{Participant: domain.Coordinator, Role: domain.Coordinator, TurnPhase: "running", Adapter: &adapter, ConfiguredModel: &model},
+				}},
+				OpenQuestions:      []store.OverviewQuestion{},
+				DoneRequests:       []store.OverviewDoneRequest{},
+				Blockers:           []store.OverviewBlocker{},
+				OpenTruncated:      false,
+				AttentionTruncated: false,
+				ActiveTruncated:    false,
+			})
+			return
+		}
+		http.Error(w, "unexpected cursor", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	snap, err := client.FetchOverview(context.Background())
+	if err != nil {
+		t.Fatalf("FetchOverview: %v", err)
+	}
+	if page2Hits.Load() != 1 {
+		t.Fatalf("expected page 2 fetch past exact 200-question boundary, got %d hits", page2Hits.Load())
+	}
+	foundRunner := false
+	for _, r := range snap.ActiveRequests {
+		if r.RequestID == runReq && r.DisplayState == "В работе" {
+			foundRunner = true
+			break
+		}
+	}
+	if !foundRunner {
+		t.Fatalf("live running agent on page 2 was hidden past exact 200-question boundary")
 	}
 }

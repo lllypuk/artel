@@ -173,6 +173,7 @@ type OverviewReport struct {
 	Blockers           []OverviewBlocker     `json:"blockers"`
 	OpenTruncated      bool                  `json:"open_truncated"`
 	AttentionTruncated bool                  `json:"attention_truncated"`
+	ActiveTruncated    bool                  `json:"active_truncated"`
 	OpenNextAfter      string                `json:"open_next_after,omitempty"`
 	DoneTruncated      bool                  `json:"done_truncated"`
 }
@@ -244,7 +245,7 @@ func parseOverviewCursor(raw string) (overviewCursor, error) {
 	if !ok || strings.Contains(rowStr, ":") {
 		return overviewCursor{}, domain.Invalid("invalid open_after cursor")
 	}
-	if tierStr != "1" && tierStr != "2" && tierStr != "3" {
+	if tierStr != "1" && tierStr != "2" && tierStr != "3" && tierStr != "4" {
 		return overviewCursor{}, domain.Invalid("invalid open_after cursor")
 	}
 	rowid, err := strconv.ParseInt(rowStr, 10, 64)
@@ -299,12 +300,13 @@ func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, 
 		return OverviewReport{}, err
 	}
 
-	openReqs, openTrunc, attnTrunc, nextAfter, err := loadOverviewOpenRequests(ctx, tx, openLimit, cur)
+	openReqs, openTrunc, attnTrunc, activeTrunc, nextAfter, err := loadOverviewOpenRequests(ctx, tx, openLimit, cur)
 	if err != nil {
 		return OverviewReport{}, err
 	}
 	report.OpenTruncated = openTrunc
 	report.AttentionTruncated = attnTrunc
+	report.ActiveTruncated = activeTrunc
 	report.OpenNextAfter = nextAfter
 
 	doneReqs, doneTrunc, err := loadOverviewDoneRequests(ctx, tx, doneLimit)
@@ -417,70 +419,90 @@ func loadOverviewProjectOpenCounts(ctx context.Context, tx *sql.Tx, report *Over
 	return rows.Err()
 }
 
-func loadOverviewOpenRequests(ctx context.Context, tx *sql.Tx, limit int, cur overviewCursor) (reqs []domain.Request, openTrunc, attnTrunc bool, nextAfter string, err error) {
-	picked, openTrunc, attnTrunc, nextAfter, err := selectOverviewOpenRowIDs(ctx, tx, limit, cur)
+func loadOverviewOpenRequests(ctx context.Context, tx *sql.Tx, limit int, cur overviewCursor) (reqs []domain.Request, openTrunc, attnTrunc, activeTrunc bool, nextAfter string, err error) {
+	picked, openTrunc, attnTrunc, activeTrunc, nextAfter, err := selectOverviewOpenRowIDs(ctx, tx, limit, cur)
 	if err != nil || len(picked) == 0 {
-		return nil, openTrunc, attnTrunc, nextAfter, err
+		return nil, openTrunc, attnTrunc, activeTrunc, nextAfter, err
 	}
 	reqs, err = loadOverviewRequestsByRowIDs(ctx, tx, picked)
 	if err != nil {
-		return nil, false, false, "", err
+		return nil, false, false, false, "", err
 	}
-	return reqs, openTrunc, attnTrunc, nextAfter, nil
+	return reqs, openTrunc, attnTrunc, activeTrunc, nextAfter, nil
 }
 
-func selectOverviewOpenRowIDs(ctx context.Context, tx *sql.Tx, limit int, cur overviewCursor) (picked []ovPickedRow, openTrunc, attnTrunc bool, nextAfter string, err error) {
+// selectOverviewOpenRowIDs partitions open requests into 4 disjoint priority tiers:
+//
+//	tier 1: attention (unanswered owner decisions or blocked ACP assignments)
+//	tier 2: live executors (setup/running ACP turns or pending/running revmux reviews)
+//	tier 3: other in_progress requests
+//	tier 4: remaining todo requests
+//
+// ActiveTruncated is true whenever tier 1 or tier 2 still has unreturned items beyond limit.
+func appendOverviewPickedTier(picked []ovPickedRow, tier int, rowIDs []int64, limit int) []ovPickedRow {
+	for _, rid := range rowIDs {
+		picked = append(picked, ovPickedRow{tier: tier, rowid: rid})
+		if len(picked) > limit {
+			break
+		}
+	}
+	return picked
+}
+
+func selectOverviewTier2RowIDs(tier1Set, tier2LiveSet map[int64]bool, cur overviewCursor) []int64 {
+	tier2Only := make(map[int64]bool, len(tier2LiveSet))
+	for rid := range tier2LiveSet {
+		if !tier1Set[rid] {
+			tier2Only[rid] = true
+		}
+	}
+	return sortedRowIDsDescAfter(tier2Only, cur, 2)
+}
+
+func selectOverviewOpenRowIDs(ctx context.Context, tx *sql.Tx, limit int, cur overviewCursor) (picked []ovPickedRow, openTrunc, attnTrunc, activeTrunc bool, nextAfter string, err error) {
 	tier1Set, err := loadOverviewTier1RowIDs(ctx, tx)
 	if err != nil {
-		return nil, false, false, "", err
+		return nil, false, false, false, "", err
 	}
 
 	if !cur.active || cur.tier == 1 {
-		tier1 := sortedRowIDsDescAfter(tier1Set, cur, 1)
-		if len(tier1) > limit {
-			picked = make([]ovPickedRow, limit)
-			for i := range limit {
-				picked[i] = ovPickedRow{tier: 1, rowid: tier1[i]}
-			}
-			return picked, true, true, formatOverviewCursor(picked[limit-1]), nil
-		}
-		for _, rid := range tier1 {
-			picked = append(picked, ovPickedRow{tier: 1, rowid: rid})
-		}
+		picked = appendOverviewPickedTier(picked, 1, sortedRowIDsDescAfter(tier1Set, cur, 1), limit)
 	}
 
-	tier2LiveSet, err := loadOverviewTier2LiveRowIDs(ctx, tx)
-	if err != nil {
-		return nil, false, false, "", err
+	var tier2LiveSet map[int64]bool
+	if len(picked) <= limit {
+		tier2LiveSet, err = loadOverviewTier2LiveRowIDs(ctx, tx)
+		if err != nil {
+			return nil, false, false, false, "", err
+		}
 	}
 
 	if len(picked) <= limit && (!cur.active || cur.tier <= 2) {
-		need := (limit + 1) - len(picked)
-		tier2, err := loadOverviewTier2RowIDs(ctx, tx, need, cur, tier1Set, tier2LiveSet)
+		picked = appendOverviewPickedTier(picked, 2, selectOverviewTier2RowIDs(tier1Set, tier2LiveSet, cur), limit)
+	}
+
+	if len(picked) <= limit && (!cur.active || cur.tier <= 3) {
+		tier3, err := loadOverviewTier3InProgressRowIDs(ctx, tx, (limit+1)-len(picked), cur, tier1Set, tier2LiveSet)
 		if err != nil {
-			return nil, false, false, "", err
+			return nil, false, false, false, "", err
 		}
-		for _, rid := range tier2 {
-			picked = append(picked, ovPickedRow{tier: 2, rowid: rid})
-		}
+		picked = appendOverviewPickedTier(picked, 3, tier3, limit)
 	}
 
 	if len(picked) <= limit {
-		need := (limit + 1) - len(picked)
-		tier3, err := loadOverviewTier3RowIDs(ctx, tx, need, cur, tier1Set, tier2LiveSet)
+		tier4, err := loadOverviewTier4QueuedRowIDs(ctx, tx, (limit+1)-len(picked), cur, tier1Set, tier2LiveSet)
 		if err != nil {
-			return nil, false, false, "", err
+			return nil, false, false, false, "", err
 		}
-		for _, rid := range tier3 {
-			picked = append(picked, ovPickedRow{tier: 3, rowid: rid})
-		}
+		picked = appendOverviewPickedTier(picked, 4, tier4, limit)
 	}
 
 	if len(picked) > limit {
+		overflow := picked[limit]
 		picked = picked[:limit]
-		return picked, true, false, formatOverviewCursor(picked[limit-1]), nil
+		return picked, true, overflow.tier == 1, overflow.tier <= 2, formatOverviewCursor(picked[limit-1]), nil
 	}
-	return picked, false, false, "", nil
+	return picked, false, false, false, "", nil
 }
 
 func formatOverviewCursor(row ovPickedRow) string {
@@ -599,24 +621,13 @@ func loadOverviewTier2LiveRowIDs(ctx context.Context, tx *sql.Tx) (map[int64]boo
 	return set, nil
 }
 
-func loadOverviewTier2RowIDs(ctx context.Context, tx *sql.Tx, need int, cur overviewCursor, tier1Set, tier2LiveSet map[int64]bool) ([]int64, error) {
+func loadOverviewTier3InProgressRowIDs(ctx context.Context, tx *sql.Tx, need int, cur overviewCursor, tier1Set, tier2LiveSet map[int64]bool) ([]int64, error) {
 	if need <= 0 {
 		return nil, nil
 	}
-	candidates := make(map[int64]bool)
-	for rid := range tier2LiveSet {
-		if tier1Set[rid] {
-			continue
-		}
-		if cur.active && cur.tier == 2 && rid >= cur.rowid {
-			continue
-		}
-		candidates[rid] = true
-	}
-
 	var rows *sql.Rows
 	var err error
-	if cur.active && cur.tier == 2 {
+	if cur.active && cur.tier == 3 {
 		rows, err = tx.QueryContext(ctx, `
 			SELECT r.rowid
 			FROM work_requests r
@@ -640,39 +651,30 @@ func loadOverviewTier2RowIDs(ctx context.Context, tx *sql.Tx, need int, cur over
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	inProgCollected := 0
+	var out []int64
 	for rows.Next() {
 		var rid int64
 		if err := rows.Scan(&rid); err != nil {
 			return nil, err
 		}
-		if tier1Set[rid] {
+		if tier1Set[rid] || tier2LiveSet[rid] {
 			continue
 		}
-		candidates[rid] = true
-		inProgCollected++
-		if inProgCollected >= need {
+		out = append(out, rid)
+		if len(out) >= need {
 			break
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	sorted := sortedRowIDsDescAfter(candidates, overviewCursor{}, 0)
-	if len(sorted) > need {
-		sorted = sorted[:need]
-	}
-	return sorted, nil
+	return out, rows.Err()
 }
 
-func loadOverviewTier3RowIDs(ctx context.Context, tx *sql.Tx, need int, cur overviewCursor, tier1Set, tier2LiveSet map[int64]bool) ([]int64, error) {
+func loadOverviewTier4QueuedRowIDs(ctx context.Context, tx *sql.Tx, need int, cur overviewCursor, tier1Set, tier2LiveSet map[int64]bool) ([]int64, error) {
 	if need <= 0 {
 		return nil, nil
 	}
 	var rows *sql.Rows
 	var err error
-	if cur.active && cur.tier == 3 {
+	if cur.active && cur.tier == 4 {
 		rows, err = tx.QueryContext(ctx, `
 			SELECT r.rowid
 			FROM work_requests r

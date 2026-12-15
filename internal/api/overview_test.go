@@ -107,7 +107,7 @@ func assertOverviewPagination(t *testing.T, raw, protected http.Handler, ownerTo
 	if err := json.Unmarshal(page1Body, &p1Rep); err != nil {
 		t.Fatalf("decode page1: %v", err)
 	}
-	if !p1Rep.OpenTruncated || p1Rep.AttentionTruncated || p1Rep.OpenNextAfter == "" || len(p1Rep.OpenRequests) != 1 || p1Rep.OpenRequests[0].ID != r1 {
+	if !p1Rep.OpenTruncated || p1Rep.AttentionTruncated || p1Rep.ActiveTruncated || p1Rep.OpenNextAfter == "" || len(p1Rep.OpenRequests) != 1 || p1Rep.OpenRequests[0].ID != r1 {
 		t.Fatalf("unexpected page1 overview: %+v", p1Rep)
 	}
 	page2Body := request(t, raw, http.MethodGet, "/v1/overview?open_limit=1&done_limit=0&open_after="+p1Rep.OpenNextAfter, "", "", http.StatusOK)
@@ -115,7 +115,7 @@ func assertOverviewPagination(t *testing.T, raw, protected http.Handler, ownerTo
 	if err := json.Unmarshal(page2Body, &p2Rep); err != nil {
 		t.Fatalf("decode page2: %v", err)
 	}
-	if p2Rep.OpenTruncated || len(p2Rep.OpenRequests) != 1 || p2Rep.OpenRequests[0].ID == r1 {
+	if p2Rep.OpenTruncated || p2Rep.ActiveTruncated || len(p2Rep.OpenRequests) != 1 || p2Rep.OpenRequests[0].ID == r1 {
 		t.Fatalf("unexpected page2 overview: %+v", p2Rep)
 	}
 }
