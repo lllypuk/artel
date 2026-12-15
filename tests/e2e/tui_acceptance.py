@@ -419,19 +419,21 @@ class TuiAcceptance:
                     )
                     assert "Подготовить базовый модуль" not in frame, "completed requests must be collapsed by default"
 
-                    # 2. Open question -> verify options & recommendation -> jump to request -> return preserving context.
+                    # 2. Open question -> verify options & exact recommendation inside its section -> jump to request -> return preserving context.
                     screen.send("\r")
-                    screen.wait_for(
+                    q_frame = screen.wait_for(
                         "question detail with options and recommendation",
                         lambda f: (
                             "ВОПРОС ВЛАДЕЛЬЦУ" in f
                             and "Какой формат отчёта использовать?" in f
-                            and "1. Компактный JSON" in f
+                            and "1. Компактный JSON [рекомендовано]" in f
                             and "2. Подробный Markdown" in f
                             and "Рекомендация:" in f
-                            and "Компактный JSON" in f
                         ),
                     )
+                    rec_idx = q_frame.index("Рекомендация:")
+                    rec_section = q_frame[rec_idx:rec_idx + 200]
+                    assert "Компактный JSON" in rec_section, f"recommendation text missing under Рекомендация::\n{rec_section}"
                     screen.send("\r")
                     screen.wait_for(
                         "linked request detail from question",
@@ -540,10 +542,7 @@ class TuiAcceptance:
                     assert secret_token.encode("utf-8") not in raw_bytes, "owner bearer token leaked to PTY"
 
                     restored_termios = termios.tcgetattr(slave_fd)
-                    assert (restored_termios[3] & termios.ICANON) == (orig_termios[3] & termios.ICANON), "ICANON not restored"
-                    assert (restored_termios[3] & termios.ECHO) == (orig_termios[3] & termios.ECHO), "ECHO not restored"
-                    assert (restored_termios[3] & termios.ISIG) == (orig_termios[3] & termios.ISIG), "ISIG not restored"
-                    assert (restored_termios[1] & termios.OPOST) == (orig_termios[1] & termios.OPOST), "OPOST not restored"
+                    assert restored_termios == orig_termios, f"full termios not restored:\norig={orig_termios}\nrestored={restored_termios}"
 
                     # Queue & active work on arteld remain completely unaffected after arteltui exits.
                     alpha_stats = self.cli("stats", "project", "--project", self.projects["alpha"])

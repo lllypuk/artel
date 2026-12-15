@@ -910,7 +910,7 @@ the entry point when ralphex archives a plan.
 
 ## Read-only multi-project TUI (`arteltui`)
 
-`arteltui` is a standalone Go terminal overview binary with a Russian UI for watching all active projects served by one local `arteld` instance (Epic 9, step 1). It is strictly read-only: it issues only authenticated HTTP `GET` requests (including `/acp/v1/stream` SSE wakeups after bounded tail catch-up), never opens SQLite directly, never mutates daemon state, and has no `agterm` or external terminal dependency. All owner actions (answers, unblock messages, request creation) stay in `artelctl`.
+`arteltui` is a standalone Go terminal overview binary with a Russian UI for watching all active projects served by one local `arteld` instance (Epic 9, step 1). It is strictly read-only: it reads bounded current-state snapshots via owner-only `GET /v1/overview` (without scanning closed request history), on-demand detail `GET` endpoints, and live `/acp/v1/stream` SSE wakeups after a bounded tail catch-up (falling back to periodic polling when historical events exceed the catch-up window). It never opens SQLite directly, never mutates daemon state, and has no `agterm` or external terminal dependency. All owner actions (answers, unblock messages, request creation) stay in `artelctl`.
 
 ### Build and run
 
@@ -922,30 +922,24 @@ Build with `make build`, which produces `build/bin/arteltui` alongside `arteld` 
 
 Options and defaults:
 - `--endpoint URL`: numeric IPv4 loopback daemon URL (defaults to `ARTEL_ENDPOINT` or `http://127.0.0.1:7331`).
-- `--token-file PATH`: private owner token file (defaults to `ARTEL_TOKEN_FILE` or the XDG owner token path). Token contents are never displayed or logged.
-- `--refresh DURATION`: background HTTP refresh cadence between `100ms` and `60s` (default `2s`; live SSE events trigger immediate refreshes without waiting for the next tick).
+- `--token-file PATH`: private owner token file (defaults to `ARTEL_TOKEN_FILE` or the XDG owner token path). Token contents are never displayed or logged, and any occurrence of the known owner token in untrusted daemon text is redacted (`[СКРЫТО]`) before wrapping or truncation.
+- `--refresh DURATION`: background HTTP refresh cadence between `100ms` and `60s` (default `2s`; live SSE events trigger immediate refreshes when caught up, and periodic polling continues automatically if SSE catch-up is bounded out or disconnected).
 - `--help` / `-h` and `--version` exit `0`; invalid options exit `2`; missing/unsafe credentials or non-TTY execution exit `1` without touching terminal modes.
 
 ### Layout and keyboard controls
 
 The main screen stays anchored to one compact cross-project layout:
-- **Status header**: distinguishes `Загрузка…`, `Свежие`, `Нет данных`, `неполные метрики`, `показана часть истории`, `Ошибка доступа 401`, and `Связь потеряна` (retaining last known data and recovering automatically when `arteld` returns).
-- **Pinned attention block**: always visible at the top across all projects with total counts of open owner questions (`Вопросы владельцу`) and active blockers (`Блокировки`).
-- **Active projects strip**: lists every active project, explicitly marking projects with zero requests as `(пуст)`.
-- **Unified request feed**: active and attention-requiring requests at the top (showing project name, current task, agent/model, state, elapsed time, and tokens with explicit completeness/missing indicators), queued `todo` requests below, and completed requests collapsed by default (`▸ ЗАВЕРШЁННЫЕ (N)`).
+- **Status header**: distinguishes `Загрузка…`, `Свежие`, `Нет данных`, `неполные метрики`, `показана часть истории`, `Ошибка доступа 401`, and `Связь потеряна` (retaining last known data and recovering automatically when `arteld` returns), keeping the status badge visible even on narrow terminals.
+- **Pinned attention block**: always visible at the top across all projects with total counts of open owner questions and active blockers (adapting header phrasing on narrow terminals so both counts remain visible).
+- **Active projects strip**: displays up to two wrapped lines summarizing active projects along with the total active and empty-project counters (`Проекты (N, пустых: M)`), marking empty projects with `(пуст)`.
+- **Unified request feed**: active, review-in-progress (`Ревью: выполняется` / `Ревью: в очереди`), waiting, and blocked requests at the top (showing project name, current task, verified current agent/model or `revmux` / `н/д`, state, elapsed time, and tokens with explicit completeness/missing indicators), queued `todo` requests below, and recent completed requests collapsed by default (`▸ ЗАВЕРШЁННЫЕ (N)`).
 
 Keyboard shortcuts:
-- `↑` / `↓` (or `j` / `k`), `PgUp` / `PgDn`, `Home`/`g`, `End`/`G`: navigate attention items and feed rows or scroll detail views.
-- `Tab`: jump directly between the pinned attention block and the request feed.
-- `Enter` (or `Space` on main): open a full owner question (with scope, options, and recommendation), a blocker reason (with structured diagnostics, `arteld` channel notice, and latest review status), or request details (cards, metrics, and `Краткий итог` when present). From a question or blocker view, `Enter` (or `d`) jumps directly to the linked request's details.
-- `o`: from request details, open that request's active question or blocker.
-- `c`: expand or collapse completed requests on the main feed.
-- `Esc` / `Backspace`: return to the previous view preserving selection and scroll context.
-- `r`: force an immediate HTTP refresh.
-- `?`: open or close the in-app keybinding help.
-- `q` or `Ctrl+C`: exit cleanly, restoring the alternate screen, cursor visibility, and original TTY `termios` without affecting the daemon queue or running agents.
+- Main screen: `↑`/`↓` or `j`/`k` (move selection), `PgUp`/`PgDn` (page), `Home`/`g` and `End`/`G` (top/bottom), `Tab` (switch between attention block and feed), `Enter` or `Space` (open question, blocker, request details, or toggle completed header), `c` (expand/collapse completed requests).
+- Detail views (question, blocker, request): `↑`/`↓` or `j`/`k` (scroll), `PgUp`/`PgDn` (page scroll), `Home` (top), `Enter` or `d` (from question or blocker, open linked request details), `o` (from request details, open an active question or blocker when available), `Esc` or `Backspace` (return to the previous view preserving selection context and refreshing the revealed detail view).
+- Global: `r` (force refresh), `?` (toggle in-app keybinding help; `Esc`/`Backspace`/`Enter`/`?`/`h` closes help), `q` or `Ctrl+C` (exit cleanly, restoring alternate screen, cursor visibility, and full TTY `termios` without affecting the daemon queue or running agents).
 
-Untrusted text from daemon responses is sanitized against ANSI CSI/OSC/DCS/ESC, C0/C1 control, and BiDi override sequences before rendering. Request, card, decision, channel, review, and event catch-up queries use strict page caps while ensuring live active/waiting/blocked requests remain visible past history limits.
+Untrusted text from daemon responses is sanitized against ANSI CSI/OSC/DCS/ESC, C0/C1 control, and BiDi override sequences before rendering; decision options and recommendations that differ only by whitespace or control characters are displayed in unambiguous quoted form with an explicit `[рекомендовано]` marker. Request, card, decision, channel, and review reads use bounded pages with advancing cursors and automatic page-size backoff on oversized responses.
 
 Run isolated PTY end-to-end acceptance (no live agents or global settings) with `make test-tui-e2e`.
 

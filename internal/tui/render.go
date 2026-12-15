@@ -28,14 +28,15 @@ type styledLine struct {
 }
 
 // Render renders the complete screen frame with ANSI escape codes clipped strictly
-// to width x height terminal cells.
+// to width x height terminal cells, redacting any known secret before truncation.
 func Render(s *State, width, height int, now time.Time) string {
 	lines := buildScreenLines(s, width, height, now)
 	var b strings.Builder
 	b.Grow(len(lines) * (width + 16))
 	b.WriteString("\x1b[H")
 	for i, line := range lines {
-		fitted := PadRight(SanitizePreservingSpaces(line.text), width)
+		safe := SanitizePreservingSpaces(RedactSecret(line.text, s.Secret))
+		fitted := PadRight(safe, width)
 		if line.style != "" {
 			b.WriteString(line.style)
 			b.WriteString(fitted)
@@ -56,7 +57,8 @@ func RenderPlainLines(s *State, width, height int, now time.Time) []string {
 	lines := buildScreenLines(s, width, height, now)
 	out := make([]string, len(lines))
 	for i, line := range lines {
-		out[i] = strings.TrimRight(Truncate(SanitizePreservingSpaces(line.text), width), " ")
+		safe := SanitizePreservingSpaces(RedactSecret(line.text, s.Secret))
+		out[i] = strings.TrimRight(Truncate(safe, width), " ")
 	}
 	return out
 }
@@ -65,11 +67,20 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 	if width < 20 {
 		width = 20
 	}
-	if height < 8 {
-		height = 8
+	if height < 1 {
+		height = 1
 	}
 	header := renderHeader(s, width, now)
 	footer := renderFooter(s)
+	if height == 1 {
+		return header[:1]
+	}
+	if height == 2 {
+		return []styledLine{header[0], footer}
+	}
+	if len(header) > height-2 {
+		header = header[:height-2]
+	}
 	bodyHeight := height - len(header) - 1
 	if bodyHeight < 1 {
 		bodyHeight = 1
@@ -98,17 +109,34 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 	}
 	out = append(out, body...)
 	out = append(out, footer)
+	if len(out) > height {
+		out = out[:height]
+	}
 	return out
 }
 
 func renderHeader(s *State, width int, now time.Time) []styledLine {
-	title := "Artel — обзор всех проектов"
 	badge, badgeStyle := headerStatusBadge(s, now)
-	gap := width - DisplayWidth(title) - DisplayWidth(badge)
-	if gap < 1 {
-		gap = 1
+	badgeW := DisplayWidth(badge)
+	title := "Artel — обзор всех проектов"
+	if badgeW >= width {
+		badge = Truncate(badge, width)
+		title = ""
+	} else {
+		titleBudget := width - badgeW - 1
+		if titleBudget <= 0 {
+			title = ""
+		} else {
+			title = Truncate(title, titleBudget)
+		}
 	}
-	line1 := title + strings.Repeat(" ", gap) + badge
+	var line1 string
+	if title == "" {
+		line1 = badge
+	} else {
+		gap := max(1, width-DisplayWidth(title)-DisplayWidth(badge))
+		line1 = title + strings.Repeat(" ", gap) + badge
+	}
 
 	metaParts := []string{
 		"только наблюдение",
@@ -468,6 +496,9 @@ func formatActiveRequestLines(r RequestRow, selected bool, width int) []styledLi
 		prefix = "> "
 	}
 	stateBadge := "[" + r.DisplayState + "]"
+	if r.Stale {
+		stateBadge = "[" + r.DisplayState + " · прежние]"
+	}
 	right := " " + stateBadge
 	leftHead := fmt.Sprintf("%s[%s] ", prefix, r.ProjectName)
 	avail := width - DisplayWidth(leftHead) - DisplayWidth(right)
@@ -612,14 +643,14 @@ func renderAttentionDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) 
 	d := cur.Attention
 	var lines []styledLine
 	if d.Item.Kind == AttentionQuestion {
-		lines = buildQuestionDetailLines(d, width)
+		lines = buildQuestionDetailLines(s, d, width)
 	} else {
-		lines = buildBlockerDetailLines(d, width)
+		lines = buildBlockerDetailLines(s, d, width)
 	}
 	return sliceScrolledLines(lines, cur, bodyHeight)
 }
 
-func buildQuestionDetailLines(d *AttentionDetail, width int) []styledLine {
+func buildQuestionDetailLines(s *State, d *AttentionDetail, width int) []styledLine {
 	status := "Ожидает ответа владельца"
 	statusStyle := ansiBoldYel
 	switch {
@@ -639,7 +670,7 @@ func buildQuestionDetailLines(d *AttentionDetail, width int) []styledLine {
 		lines = append(lines, styledLine{text: " ! Обновление не удалось: " + d.RefreshError + " (показаны прежние данные)", style: ansiYellow})
 	}
 	if d.Item.RequestGoal != "" {
-		lines = appendWrappedSection(lines, "Цель запроса:", d.Item.RequestGoal, width, "")
+		lines = appendWrappedSection(lines, "Цель запроса:", d.Item.RequestGoal, width, "", s.Secret)
 	}
 	if !d.Loaded {
 		lines = append(lines, styledLine{}, styledLine{text: "  Загрузка полного текста вопроса…", style: ansiYellow})
@@ -656,15 +687,41 @@ func buildQuestionDetailLines(d *AttentionDetail, width int) []styledLine {
 	if d.Decision == nil {
 		return lines
 	}
+	return appendQuestionDecisionBody(lines, s, d, width)
+}
+
+func appendQuestionDecisionBody(lines []styledLine, s *State, d *AttentionDetail, width int) []styledLine {
 	dec := d.Decision
+	sec := s.Secret
 	if dec.Scope != "" {
-		lines = appendWrappedSection(lines, "Область решения:", dec.Scope, width, "")
+		lines = appendWrappedSection(lines, "Область решения:", dec.Scope, width, "", sec)
 	}
-	lines = appendWrappedSection(lines, "Вопрос:", dec.Question, width, ansiBold)
+	lines = appendWrappedSection(lines, "Вопрос:", dec.Question, width, ansiBold, sec)
+
+	sanitizedCounts := make(map[string]int, len(dec.Options))
+	for _, opt := range dec.Options {
+		sanitizedCounts[SanitizeInline(RedactSecret(opt, sec))]++
+	}
+	formatOptionText := func(raw string) (string, bool) {
+		if NeedsExactRepr(raw) || sanitizedCounts[SanitizeInline(RedactSecret(raw, sec))] > 1 {
+			return FormatExactRepr(raw, sec), true
+		}
+		return RedactSecret(raw, sec), false
+	}
+
 	lines = append(lines, styledLine{}, styledLine{text: " Варианты:", style: ansiBoldCyn})
 	for i, opt := range dec.Options {
 		prefix := fmt.Sprintf("  %d. ", i+1)
-		wrapped := WrapText(opt, max(10, width-DisplayWidth(prefix)))
+		display, exact := formatOptionText(opt)
+		if opt == dec.Recommendation {
+			display += " [рекомендовано]"
+		}
+		var wrapped []string
+		if exact {
+			wrapped = WrapPreservingSpaces(display, max(10, width-DisplayWidth(prefix)))
+		} else {
+			wrapped = WrapText(display, max(10, width-DisplayWidth(prefix)))
+		}
 		for j, wl := range wrapped {
 			if j == 0 {
 				lines = append(lines, styledLine{text: prefix + wl})
@@ -674,11 +731,21 @@ func buildQuestionDetailLines(d *AttentionDetail, width int) []styledLine {
 		}
 	}
 	if dec.Recommendation != "" {
-		lines = appendWrappedSection(lines, "Рекомендация:", dec.Recommendation, width, ansiBoldGrn)
+		recText, exact := formatOptionText(dec.Recommendation)
+		if exact {
+			lines = appendExactSection(lines, "Рекомендация:", recText, width, ansiBoldGrn, sec)
+		} else {
+			lines = appendWrappedSection(lines, "Рекомендация:", recText, width, ansiBoldGrn, sec)
+		}
 	}
 	if dec.Choice != "" {
-		lines = appendWrappedSection(lines, "Записанный выбор владельца:", dec.Choice, width, ansiBoldGrn)
-	} else {
+		choiceText, exact := formatOptionText(dec.Choice)
+		if exact {
+			lines = appendExactSection(lines, "Записанный выбор владельца:", choiceText, width, ansiBoldGrn, sec)
+		} else {
+			lines = appendWrappedSection(lines, "Записанный выбор владельца:", choiceText, width, ansiBoldGrn, sec)
+		}
+	} else if !d.Resolved {
 		lines = append(lines, styledLine{}, styledLine{text: " Ответ выполняется вне TUI через CLI:", style: ansiDim})
 		cmd := fmt.Sprintf("artelctl requests answer --request %s --decision %s --choice \"<вариант>\"", dec.RequestID, dec.ID)
 		for _, wl := range WrapText(cmd, max(10, width-3)) {
@@ -689,7 +756,7 @@ func buildQuestionDetailLines(d *AttentionDetail, width int) []styledLine {
 	return lines
 }
 
-func buildBlockerDetailLines(d *AttentionDetail, width int) []styledLine {
+func buildBlockerDetailLines(s *State, d *AttentionDetail, width int) []styledLine {
 	status := "Активная блокировка"
 	statusStyle := ansiBoldRed
 	switch {
@@ -712,17 +779,17 @@ func buildBlockerDetailLines(d *AttentionDetail, width int) []styledLine {
 		lines = append(lines, styledLine{text: " Карточка: " + d.Item.CardTitle})
 	}
 	if d.Item.RequestGoal != "" {
-		lines = appendWrappedSection(lines, "Цель запроса:", d.Item.RequestGoal, width, "")
+		lines = appendWrappedSection(lines, "Цель запроса:", d.Item.RequestGoal, width, "", s.Secret)
 	}
 	lines = append(lines, styledLine{}, styledLine{text: " Причина блокировки: " + d.Item.BlockerKind, style: ansiBoldRed})
-	lines = appendBlockerMetadataLines(lines, d, width)
+	lines = appendBlockerMetadataLines(lines, d, width, s.Secret)
 	if !d.Loaded {
 		return append(lines, styledLine{}, styledLine{text: "  Загрузка подробностей блокировки…", style: ansiYellow})
 	}
-	return appendBlockerBodyLines(lines, d, width)
+	return appendBlockerBodyLines(lines, d, width, s.Secret)
 }
 
-func appendBlockerMetadataLines(lines []styledLine, d *AttentionDetail, width int) []styledLine {
+func appendBlockerMetadataLines(lines []styledLine, d *AttentionDetail, width int, secret string) []styledLine {
 	if d.Item.Blocker == nil {
 		return lines
 	}
@@ -730,7 +797,7 @@ func appendBlockerMetadataLines(lines []styledLine, d *AttentionDetail, width in
 	var details []string
 	appendField := func(name string, val *string) {
 		if val != nil && *val != "" {
-			details = append(details, name+"="+SanitizeInline(*val))
+			details = append(details, name+"="+SanitizeInline(RedactSecret(*val, secret)))
 		}
 	}
 	appendField("исход", b.Outcome)
@@ -738,7 +805,7 @@ func appendBlockerMetadataLines(lines []styledLine, d *AttentionDetail, width in
 	appendField("фаза", b.TurnPhase)
 	appendField("остановка", b.StopReason)
 	if len(details) > 0 {
-		lines = appendWrappedSection(lines, "Диагностика:", strings.Join(details, " · "), width, "")
+		lines = appendWrappedSection(lines, "Диагностика:", strings.Join(details, " · "), width, "", secret)
 	}
 	agent := formatAgentSpec(d.Item.Role, b.Adapter, b.ConfiguredModel)
 	if agent != "" && agent != "—" {
@@ -747,7 +814,7 @@ func appendBlockerMetadataLines(lines []styledLine, d *AttentionDetail, width in
 	return lines
 }
 
-func appendBlockerBodyLines(lines []styledLine, d *AttentionDetail, width int) []styledLine {
+func appendBlockerBodyLines(lines []styledLine, d *AttentionDetail, width int, secret string) []styledLine {
 	if d.LoadError != "" {
 		lines = append(lines, styledLine{}, styledLine{text: "  Предупреждение: " + d.LoadError, style: ansiYellow})
 	}
@@ -757,16 +824,16 @@ func appendBlockerBodyLines(lines []styledLine, d *AttentionDetail, width int) [
 			style: ansiYellow,
 		})
 	} else if d.ChannelNotice != "" {
-		lines = appendWrappedSection(lines, "Сообщение демона в канале:", d.ChannelNotice, width, "")
+		lines = appendWrappedSection(lines, "Сообщение демона в канале:", d.ChannelNotice, width, "", secret)
 	}
 	if d.LatestReview != nil {
 		rv := d.LatestReview
 		rvSummary := fmt.Sprintf("Раунд %d (%s): %s, блок. замечаний: %d",
 			rv.Round, SanitizeInline(rv.Profile), reviewStateRU(rv.State), rv.GatingCount)
 		if rv.StopReason != "" {
-			rvSummary += " · " + SanitizeInline(rv.StopReason)
+			rvSummary += " · " + SanitizeInline(RedactSecret(rv.StopReason, secret))
 		}
-		lines = appendWrappedSection(lines, "Последнее ревью:", rvSummary, width, "")
+		lines = appendWrappedSection(lines, "Последнее ревью:", rvSummary, width, "", secret)
 	}
 	if !d.Resolved {
 		lines = append(lines, styledLine{}, styledLine{text: " Разбор и возобновление выполняются вне TUI через CLI:", style: ansiDim})
@@ -810,20 +877,20 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []
 		lines = append(lines, styledLine{
 			text: fmt.Sprintf(" Состояние: %s · Внешнее ревью: %s · ID: %s", requestStateRU(req.State), revReq, req.ID),
 		})
-		lines = appendWrappedSection(lines, "Цель:", req.Goal, width, ansiBold)
+		lines = appendWrappedSection(lines, "Цель:", req.Goal, width, ansiBold, s.Secret)
 	}
 
-	lines = appendRequestMetricsLines(lines, d, width)
+	lines = appendRequestMetricsLines(lines, d, width, s.Secret)
 	lines = appendRequestAttentionLines(lines, s, d, width)
-	lines = appendRequestCardsLines(lines, d, width)
-	lines = appendRequestSummaryLines(lines, d, width)
+	lines = appendRequestCardsLines(lines, d, width, s.Secret)
+	lines = appendRequestSummaryLines(lines, d, width, s.Secret)
 	if d.HistoryClipped {
 		lines = append(lines, styledLine{}, styledLine{text: "  Примечание: часть длинной истории ограничена окном чтения.", style: ansiDim})
 	}
 	return sliceScrolledLines(lines, cur, bodyHeight)
 }
 
-func appendRequestMetricsLines(lines []styledLine, d *RequestDetail, width int) []styledLine {
+func appendRequestMetricsLines(lines []styledLine, d *RequestDetail, width int, secret string) []styledLine {
 	if d.Metrics == nil {
 		return append(lines, styledLine{}, styledLine{text: " Метрики: н/д (неполные данные)", style: ansiYellow})
 	}
@@ -840,11 +907,16 @@ func appendRequestMetricsLines(lines []styledLine, d *RequestDetail, width int) 
 	}
 	summary := fmt.Sprintf("Время: %s · Активно: %s · Ходы ACP: %d · Токены: %s",
 		FormatDurationMS(elapsed), activeStr, m.Usage.ACPTurns, tokStr)
-	lines = appendWrappedSection(lines, "Метрики:", summary, width, "")
+	lines = appendWrappedSection(lines, "Метрики:", summary, width, "", secret)
 	if len(m.Live.Running) > 0 {
 		r := m.Live.Running[0]
 		liveText := fmt.Sprintf("%s (%s) · %s", formatAgentSpec(r.Role, r.Adapter, r.ConfiguredModel), r.TurnPhase, FormatDurationMS(r.ElapsedMS))
-		lines = appendWrappedSection(lines, "Сейчас выполняется:", liveText, width, ansiGreen)
+		lines = appendWrappedSection(lines, "Сейчас выполняется:", liveText, width, ansiGreen, secret)
+	}
+	if len(d.Reviews) > 0 {
+		rv := d.Reviews[len(d.Reviews)-1]
+		rvText := fmt.Sprintf("Раунд %d (%s): %s", rv.Round, SanitizeInline(rv.Profile), reviewStateRU(rv.State))
+		lines = appendWrappedSection(lines, "Ревью:", rvText, width, ansiCyan, secret)
 	}
 	return lines
 }
@@ -856,6 +928,9 @@ func appendRequestAttentionLines(lines []styledLine, s *State, d *RequestDetail,
 			openQ++
 		}
 	}
+	if d.Metrics != nil && (d.DecisionsFailed || d.HistoryClipped || len(d.Metrics.Live.WaitingForOwner) > openQ) {
+		openQ = max(openQ, len(d.Metrics.Live.WaitingForOwner))
+	}
 	blockedCount := 0
 	if d.Metrics != nil {
 		blockedCount = len(d.Metrics.Live.Blocked)
@@ -863,27 +938,34 @@ func appendRequestAttentionLines(lines []styledLine, s *State, d *RequestDetail,
 	if openQ == 0 && blockedCount == 0 {
 		return lines
 	}
+	hint := ""
+	if _, ok := s.findAttentionForRequest(d.RequestID); ok {
+		hint = " (нажмите o чтобы открыть)"
+	}
 	lines = append(lines, styledLine{}, styledLine{
-		text:  fmt.Sprintf(" Требует внимания: вопросов владельцу — %d, блокировок — %d (нажмите o чтобы открыть)", openQ, blockedCount),
+		text:  fmt.Sprintf(" Требует внимания: вопросов владельцу — %d, блокировок — %d%s", openQ, blockedCount, hint),
 		style: ansiBoldYel,
 	})
 	for _, dec := range d.Decisions {
 		if strings.TrimSpace(dec.Choice) == "" {
-			lines = appendWrappedSection(lines, "  Открытый вопрос:", dec.Question, width, ansiYellow)
+			lines = appendWrappedSection(lines, "  Открытый вопрос:", dec.Question, width, ansiYellow, s.Secret)
 		}
 	}
 	if blockedCount > 0 {
 		if d.ChannelTruncated {
 			lines = append(lines, styledLine{text: "   Причина блокировки: канал обрезан — актуальное сообщение демона дочитывается…", style: ansiYellow})
 		} else if d.ChannelNotice != "" {
-			lines = appendWrappedSection(lines, "  Причина блокировки:", d.ChannelNotice, width, ansiRed)
+			lines = appendWrappedSection(lines, "  Причина блокировки:", d.ChannelNotice, width, ansiRed, s.Secret)
 		}
 	}
-	_ = s
 	return lines
 }
 
-func appendRequestCardsLines(lines []styledLine, d *RequestDetail, width int) []styledLine {
+func appendRequestCardsLines(lines []styledLine, d *RequestDetail, width int, secret string) []styledLine {
+	if d.CardsFailed && len(d.Cards) == 0 {
+		lines = append(lines, styledLine{}, styledLine{text: " Карточки: недоступны (ошибка загрузки)", style: ansiYellow})
+		return lines
+	}
 	lines = append(lines, styledLine{}, styledLine{
 		text:  fmt.Sprintf(" Карточки (%d):", len(d.Cards)),
 		style: ansiBoldCyn,
@@ -900,7 +982,7 @@ func appendRequestCardsLines(lines []styledLine, d *RequestDetail, width int) []
 		if card.Revision != "" {
 			extra += " · " + ShortID(card.Revision)
 		}
-		row := fmt.Sprintf("  [%s] %s%s", stage, SanitizeInline(card.Title), extra)
+		row := fmt.Sprintf("  [%s] %s%s", stage, SanitizeInline(RedactSecret(card.Title, secret)), extra)
 		style := ""
 		switch card.State {
 		case "done":
@@ -915,14 +997,14 @@ func appendRequestCardsLines(lines []styledLine, d *RequestDetail, width int) []
 	return lines
 }
 
-func appendRequestSummaryLines(lines []styledLine, d *RequestDetail, width int) []styledLine {
+func appendRequestSummaryLines(lines []styledLine, d *RequestDetail, width int, secret string) []styledLine {
 	lines = append(lines, styledLine{}, styledLine{text: " Краткий итог и результат:", style: ansiBoldCyn})
 	if d.Request == nil || d.Request.Result == nil {
 		return append(lines, styledLine{text: "  Краткий итог пока отсутствует (запрос не завершён).", style: ansiDim})
 	}
 	res := d.Request.Result
 	if strings.TrimSpace(res.Summary) != "" {
-		lines = appendWrappedSection(lines, "  Итог:", res.Summary, width, ansiBoldGrn)
+		lines = appendWrappedSection(lines, "  Итог:", res.Summary, width, ansiBoldGrn, secret)
 	} else {
 		lines = append(lines, styledLine{text: "  Текст краткого итога не записан.", style: ansiDim})
 	}
@@ -930,7 +1012,7 @@ func appendRequestSummaryLines(lines []styledLine, d *RequestDetail, width int) 
 		lines = append(lines, styledLine{text: "  Проверенная ревизия: " + SanitizeInline(res.Revision)})
 	}
 	if res.Verification != "" {
-		lines = appendWrappedSection(lines, "  Проверка:", res.Verification, width, "")
+		lines = appendWrappedSection(lines, "  Проверка:", res.Verification, width, "", secret)
 	}
 	if d.Request.Workspace != nil {
 		ws := d.Request.Workspace
@@ -942,9 +1024,19 @@ func appendRequestSummaryLines(lines []styledLine, d *RequestDetail, width int) 
 	return lines
 }
 
-func appendWrappedSection(lines []styledLine, label, text string, width int, bodyStyle string) []styledLine {
+func appendWrappedSection(lines []styledLine, label, text string, width int, bodyStyle, secret string) []styledLine {
 	lines = append(lines, styledLine{}, styledLine{text: " " + label, style: ansiBoldCyn})
-	for _, wl := range WrapText(text, max(10, width-2)) {
+	redacted := RedactSecret(text, secret)
+	for _, wl := range WrapText(redacted, max(10, width-2)) {
+		lines = append(lines, styledLine{text: "  " + wl, style: bodyStyle})
+	}
+	return lines
+}
+
+func appendExactSection(lines []styledLine, label, text string, width int, bodyStyle, secret string) []styledLine {
+	lines = append(lines, styledLine{}, styledLine{text: " " + label, style: ansiBoldCyn})
+	redacted := RedactSecret(text, secret)
+	for _, wl := range WrapPreservingSpaces(redacted, max(10, width-2)) {
 		lines = append(lines, styledLine{text: "  " + wl, style: bodyStyle})
 	}
 	return lines

@@ -109,7 +109,7 @@ func TestPartialFailureRetentionAndDetailSequencing(t *testing.T) {
 		Resolved: true,
 		Decision: &domain.RequestDecision{ID: "d1", RequestID: "r2", Question: "Какой режим выбрать?", Choice: "A"},
 	})
-	r.handleDetailResult(detailResult{
+	if err := r.handleDetailResult(detailResult{
 		seq: 4,
 		attention: &AttentionDetail{
 			Item:     healthy.Attention[0],
@@ -117,7 +117,9 @@ func TestPartialFailureRetentionAndDetailSequencing(t *testing.T) {
 			Resolved: false,
 			Decision: &domain.RequestDecision{ID: "d1", RequestID: "r2", Question: "Какой режим выбрать?", Choice: ""},
 		},
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if s.Views[1].Attention.Decision == nil || s.Views[1].Attention.Decision.Choice != "A" || !s.Views[1].Attention.Resolved {
 		t.Fatalf("stale out-of-order detail result overwrote answered decision: %+v", s.Views[1].Attention)
 	}

@@ -109,9 +109,13 @@ type AttentionItem struct {
 	CardID          string
 	CardTitle       string
 	Author          string
+	AuthorModel     *string
 	QuestionPreview string
+	Decision        *domain.RequestDecision
+	BlockSource     string
 	BlockerKind     string
 	Blocker         *store.LiveBlocker
+	Review          *store.OverviewReview
 	ElapsedMS       *int64
 	Since           string
 	Stale           bool
@@ -138,9 +142,11 @@ type RequestRow struct {
 	DurationIncomplete bool
 	OpenQuestions      int
 	ActiveBlockers     int
+	ReviewActive       bool
 	HasSummary         bool
 	SummaryPreview     string
 	CreatedAt          string
+	Stale              bool
 }
 
 // OverviewSnapshot holds one coherent read-only snapshot across all active projects.
@@ -174,8 +180,10 @@ type AttentionDetail struct {
 	Resolved         bool
 	ChannelNotice    string
 	ChannelTruncated bool
+	ChannelFailed    bool
 	ScanningHistory  bool
 	LatestReview     *domain.RequestReview
+	ReviewFailed     bool
 	HistoryClipped   bool
 }
 
@@ -197,6 +205,7 @@ type RequestDetail struct {
 	ReviewsFailed    bool
 	ChannelNotice    string
 	ChannelTruncated bool
+	ChannelFailed    bool
 	HistoryClipped   bool
 }
 
@@ -219,6 +228,7 @@ type SelectableRow struct {
 // State holds the entire pure UI state machine for arteltui.
 type State struct {
 	Endpoint      string
+	Secret        string // known owner token strictly for pre-render redaction; never displayed
 	Status        ConnectionStatus
 	LastError     string
 	Snapshot      OverviewSnapshot
@@ -353,38 +363,84 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 }
 
 func mergeFailedProjectContext(next *OverviewSnapshot, prev OverviewSnapshot) {
-	// Retain previously known attention items for projects whose metrics/requests failed.
 	if len(next.FailedProjectIDs) > 0 {
-		haveAttn := make(map[string]bool, len(next.Attention))
-		for _, a := range next.Attention {
-			haveAttn[a.Key] = true
-		}
-		for _, old := range prev.Attention {
-			if next.FailedProjectIDs[old.ProjectID] && !haveAttn[old.Key] {
-				retained := old
-				retained.Stale = true
-				next.Attention = append(next.Attention, retained)
-				haveAttn[retained.Key] = true
-			}
-		}
-		next.TotalQuestions = 0
-		next.TotalBlockers = 0
-		for _, a := range next.Attention {
-			if a.Kind == AttentionQuestion {
-				next.TotalQuestions++
-			} else {
-				next.TotalBlockers++
-			}
-		}
+		retainFailedAttention(next, prev)
+		retainFailedActiveRows(next, prev)
 	}
-	// Retain previously known requests for projects whose request list failed.
 	if len(next.RequestsFailedProjectIDs) > 0 {
 		next.ActiveRequests = retainFailedRequests(next.ActiveRequests, prev.ActiveRequests, next.RequestsFailedProjectIDs)
 		next.QueuedRequests = retainFailedRequests(next.QueuedRequests, prev.QueuedRequests, next.RequestsFailedProjectIDs)
 		next.DoneRequests = retainFailedRequests(next.DoneRequests, prev.DoneRequests, next.RequestsFailedProjectIDs)
+	}
+	if len(next.FailedProjectIDs) > 0 || len(next.RequestsFailedProjectIDs) > 0 {
 		recountProjectOverviewCounts(next)
 	}
 	sortOverview(next)
+}
+
+func retainFailedAttention(next *OverviewSnapshot, prev OverviewSnapshot) {
+	haveAttn := make(map[string]bool, len(next.Attention))
+	for _, a := range next.Attention {
+		haveAttn[a.Key] = true
+	}
+	for _, old := range prev.Attention {
+		if next.FailedProjectIDs[old.ProjectID] && !haveAttn[old.Key] {
+			retained := old
+			retained.Stale = true
+			next.Attention = append(next.Attention, retained)
+			haveAttn[retained.Key] = true
+		}
+	}
+	next.TotalQuestions = 0
+	next.TotalBlockers = 0
+	for _, a := range next.Attention {
+		if a.Kind == AttentionQuestion {
+			next.TotalQuestions++
+		} else {
+			next.TotalBlockers++
+		}
+	}
+}
+
+// retainFailedActiveRows ensures that when a project's stats fail while its request
+// list succeeded, previously active/blocked/waiting requests (including blocked todo
+// rows and previously rescued active rows beyond page caps) remain in ActiveRequests
+// marked Stale rather than being dropped or demoted to QueuedRequests.
+func retainFailedActiveRows(next *OverviewSnapshot, prev OverviewSnapshot) {
+	activeByID := make(map[string]int, len(next.ActiveRequests))
+	for i, r := range next.ActiveRequests {
+		activeByID[r.RequestID] = i
+	}
+	doneIDs := make(map[string]bool, len(next.DoneRequests))
+	for _, r := range next.DoneRequests {
+		doneIDs[r.RequestID] = true
+	}
+	retainedIDs := make(map[string]bool)
+	for _, old := range prev.ActiveRequests {
+		if !next.FailedProjectIDs[old.ProjectID] || doneIDs[old.RequestID] {
+			continue
+		}
+		retained := old
+		retained.Stale = true
+		if idx, exists := activeByID[old.RequestID]; exists {
+			// Preserve prior active live classification/metrics when new row lost stats.
+			next.ActiveRequests[idx] = retained
+		} else {
+			activeByID[old.RequestID] = len(next.ActiveRequests)
+			next.ActiveRequests = append(next.ActiveRequests, retained)
+		}
+		retainedIDs[old.RequestID] = true
+	}
+	if len(retainedIDs) == 0 {
+		return
+	}
+	filteredQueued := next.QueuedRequests[:0]
+	for _, q := range next.QueuedRequests {
+		if !retainedIDs[q.RequestID] {
+			filteredQueued = append(filteredQueued, q)
+		}
+	}
+	next.QueuedRequests = filteredQueued
 }
 
 func retainFailedRequests(cur, prev []RequestRow, failed map[string]bool) []RequestRow {
@@ -394,7 +450,9 @@ func retainFailedRequests(cur, prev []RequestRow, failed map[string]bool) []Requ
 	}
 	for _, old := range prev {
 		if failed[old.ProjectID] && !have[old.RequestID] {
-			cur = append(cur, old)
+			retained := old
+			retained.Stale = true
+			cur = append(cur, retained)
 			have[old.RequestID] = true
 		}
 	}
@@ -504,28 +562,43 @@ func (s *State) ApplyAttentionDetail(detail AttentionDetail) {
 		if frame.Kind != ViewAttention || frame.Attention == nil || frame.Attention.Item.Key != detail.Item.Key {
 			continue
 		}
-		prev := frame.Attention
-		if prev.Loaded && detail.LoadError != "" && hasLoadedAttentionContent(prev) {
-			prev.RefreshError = detail.LoadError
-			prev.Stale = true
-			continue
-		}
-		if detail.Item.ProjectName == "" {
-			detail.Item.ProjectName = prev.Item.ProjectName
-		}
-		if detail.Item.RequestGoal == "" {
-			detail.Item.RequestGoal = prev.Item.RequestGoal
-		}
-		if detail.Decision != nil && detail.Decision.Choice != "" {
-			detail.Resolved = true
-		}
-		if detail.ChannelTruncated && detail.ChannelNotice == "" && prev.ChannelNotice != "" {
-			// Channel is still catching up; do not overwrite with stale notice either.
-			detail.ChannelNotice = ""
-		}
-		copyDetail := detail
-		frame.Attention = &copyDetail
+		frame.Attention = mergeAttentionDetailFrame(frame.Attention, detail)
 	}
+}
+
+func mergeAttentionDetailFrame(prev *AttentionDetail, detail AttentionDetail) *AttentionDetail {
+	if prev.Loaded && detail.LoadError != "" && hasLoadedAttentionContent(prev) {
+		prev.RefreshError = detail.LoadError
+		prev.Stale = true
+		return prev
+	}
+	if detail.Item.ProjectName == "" {
+		detail.Item.ProjectName = prev.Item.ProjectName
+	}
+	if detail.Item.RequestGoal == "" {
+		detail.Item.RequestGoal = prev.Item.RequestGoal
+	}
+	if detail.Decision != nil && detail.Decision.Choice != "" {
+		detail.Resolved = true
+	}
+	var partialErrs []string
+	if detail.ChannelFailed && prev.ChannelNotice != "" {
+		detail.ChannelNotice = prev.ChannelNotice
+		detail.ChannelTruncated = prev.ChannelTruncated
+		partialErrs = append(partialErrs, "канал")
+	}
+	if detail.ReviewFailed && prev.LatestReview != nil {
+		detail.LatestReview = prev.LatestReview
+		partialErrs = append(partialErrs, "ревью")
+	}
+	if len(partialErrs) > 0 && detail.RefreshError == "" {
+		detail.RefreshError = "не удалось обновить: " + strings.Join(partialErrs, ", ") + " (показаны прежние данные)"
+	}
+	if detail.ChannelTruncated && !detail.ChannelFailed && detail.ChannelNotice == "" && prev.ChannelNotice != "" {
+		detail.ChannelNotice = ""
+	}
+	copyDetail := detail
+	return &copyDetail
 }
 
 func hasLoadedAttentionContent(d *AttentionDetail) bool {
@@ -567,6 +640,11 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 		if detail.ReviewsFailed && len(prev.Reviews) > 0 {
 			detail.Reviews = prev.Reviews
 			partialErrs = append(partialErrs, "ревью")
+		}
+		if detail.ChannelFailed && prev.ChannelNotice != "" {
+			detail.ChannelNotice = prev.ChannelNotice
+			detail.ChannelTruncated = prev.ChannelTruncated
+			partialErrs = append(partialErrs, "канал")
 		}
 		if len(partialErrs) > 0 {
 			detail.RefreshError = "не удалось обновить: " + strings.Join(partialErrs, ", ") + " (показаны прежние данные)"
@@ -734,11 +812,16 @@ func (s *State) activateMainRow(row SelectableRow) Action {
 			return Action{Kind: ActionNone}
 		}
 		item := *row.Attention
+		det := &AttentionDetail{Item: item}
+		if item.Kind == AttentionQuestion && item.Decision != nil {
+			dCopy := *item.Decision
+			det.Decision = &dCopy
+			det.Loaded = true
+			det.Resolved = strings.TrimSpace(dCopy.Choice) != ""
+		}
 		s.Views = append(s.Views, ViewFrame{
-			Kind: ViewAttention,
-			Attention: &AttentionDetail{
-				Item: item,
-			},
+			Kind:      ViewAttention,
+			Attention: det,
 		})
 		return Action{Kind: ActionFetchDetail, View: ViewAttention, Attention: &item}
 	case "request":
@@ -759,11 +842,27 @@ func (s *State) activateMainRow(row SelectableRow) Action {
 	}
 }
 
+func (s *State) refreshActionForCurrentView() Action {
+	cur := s.CurrentView()
+	switch cur.Kind {
+	case ViewAttention:
+		if cur.Attention != nil {
+			item := cur.Attention.Item
+			return Action{Kind: ActionFetchDetail, View: ViewAttention, Attention: &item}
+		}
+	case ViewRequest:
+		if cur.Request != nil && cur.Request.RequestID != "" {
+			return Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: cur.Request.RequestID}
+		}
+	}
+	return Action{Kind: ActionNone}
+}
+
 func (s *State) handleAttentionKey(k Key, pageHeight int) Action {
 	cur := s.CurrentView()
 	if isBackKey(k) {
 		s.popView()
-		return Action{Kind: ActionNone}
+		return s.refreshActionForCurrentView()
 	}
 	if applyDetailScrollKey(cur, k, pageHeight) {
 		return Action{Kind: ActionNone}
@@ -800,7 +899,7 @@ func (s *State) handleRequestKey(k Key, pageHeight int) Action {
 	cur := s.CurrentView()
 	if isBackKey(k) {
 		s.popView()
-		return Action{Kind: ActionNone}
+		return s.refreshActionForCurrentView()
 	}
 	if applyDetailScrollKey(cur, k, pageHeight) {
 		return Action{Kind: ActionNone}

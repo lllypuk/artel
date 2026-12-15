@@ -3,9 +3,46 @@ package tui
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
+
+// RedactSecret replaces every occurrence of a known non-empty credential before
+// sanitization, line wrapping, or truncation so secret fragments never appear
+// even if untrusted text echoed the owner token.
+func RedactSecret(raw, secret string) string {
+	if secret == "" || raw == "" || !strings.Contains(raw, secret) {
+		return raw
+	}
+	return strings.ReplaceAll(raw, secret, "[СКРЫТО]")
+}
+
+// NeedsExactRepr reports whether raw contains leading/trailing spaces, repeated
+// spaces, tabs, newlines, or stripped control/escape/BiDi characters that could
+// make two distinct CLI option strings look identical after inline sanitization.
+func NeedsExactRepr(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if strings.HasPrefix(raw, " ") || strings.HasSuffix(raw, " ") || strings.Contains(raw, "  ") {
+		return true
+	}
+	for _, r := range raw {
+		if r == '\t' || r == '\n' || r == '\r' || isStrippedRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// FormatExactRepr produces a single-line unambiguous graphic-escaped string
+// (after secret redaction) suitable for distinguishing options that differ only
+// by whitespace or control sequences without emitting raw terminal escapes.
+func FormatExactRepr(raw, secret string) string {
+	redacted := RedactSecret(raw, secret)
+	return strconv.QuoteToGraphic(redacted)
+}
 
 var (
 	ansiOSCPattern = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?`)
@@ -173,6 +210,19 @@ func PadRight(s string, width int) string {
 		return t
 	}
 	return t + strings.Repeat(" ", rem)
+}
+
+// WrapPreservingSpaces wraps sanitized text into lines of at most width columns
+// without collapsing repeated spaces (used for exact option/recommendation strings).
+func WrapPreservingSpaces(text string, width int) []string {
+	if width <= 0 {
+		return nil
+	}
+	clean := SanitizePreservingSpaces(text)
+	if clean == "" {
+		return []string{""}
+	}
+	return splitHardWord(clean, width)
 }
 
 // WrapText wraps sanitized multi-line text so every output line fits within width columns.

@@ -44,6 +44,8 @@ var (
 	ErrNotFound = errors.New("resource not found")
 	// ErrUnavailable indicates a transport, timeout, or server-side failure.
 	ErrUnavailable = errors.New("local API unavailable")
+	// ErrResponseTooLarge indicates a single HTTP response exceeded maxResponseBytes.
+	ErrResponseTooLarge = errors.New("API response exceeded maximum size")
 )
 
 type channelTailState struct {
@@ -111,6 +113,13 @@ func (c *Client) Endpoint() string {
 	return c.endpoint
 }
 
+func (c *Client) secret() string {
+	if c == nil {
+		return ""
+	}
+	return c.token
+}
+
 // Close releases idle HTTP connections held by the client.
 func (c *Client) Close() {
 	if c == nil {
@@ -148,8 +157,11 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil || len(data) > maxResponseBytes {
-		return fmt.Errorf("%w: invalid response size", ErrUnavailable)
+	if err != nil {
+		return fmt.Errorf("%w: read failed", ErrUnavailable)
+	}
+	if len(data) > maxResponseBytes {
+		return ErrResponseTooLarge
 	}
 	if resp.StatusCode != http.StatusOK {
 		return classifyHTTPStatus(resp.StatusCode)
@@ -170,6 +182,25 @@ func classifyHTTPStatus(status int) error {
 	default:
 		return fmt.Errorf("%w (HTTP %d)", ErrUnavailable, status)
 	}
+}
+
+// GetOverview fetches the bounded current-state overview via GET /v1/overview
+// without scanning closed request history.
+func (c *Client) GetOverview(ctx context.Context, openLimit, doneLimit int) (store.OverviewReport, error) {
+	var rep store.OverviewReport
+	v := url.Values{}
+	if openLimit > 0 {
+		v.Set("open_limit", strconv.Itoa(openLimit))
+	}
+	if doneLimit >= 0 {
+		v.Set("done_limit", strconv.Itoa(doneLimit))
+	}
+	path := "/v1/overview"
+	if encoded := v.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	err := c.getJSON(ctx, path, &rep)
+	return rep, err
 }
 
 // ListProjects fetches all registered projects via GET /v1/projects.
@@ -261,6 +292,7 @@ func (c *Client) cacheDecision(d domain.RequestDecision, pageAfter int64) {
 	if len(c.decisionCache) > 1024 {
 		c.decisionCache = make(map[string]domain.RequestDecision)
 		c.decisionPageAfter = make(map[string]int64)
+		c.decisionScanAfter = make(map[string]int64)
 	}
 	key := d.RequestID + "\x00" + d.ID
 	c.decisionCache[key] = d
@@ -318,6 +350,17 @@ func (c *Client) nextMetricsRotation(total, budget int) int {
 	return start
 }
 
+func (c *Client) getPagedWithBackoff(ctx context.Context, buildPath func(limit int) string, out any) error {
+	limit := pageSize
+	for {
+		err := c.getJSON(ctx, buildPath(limit), out)
+		if !errors.Is(err, ErrResponseTooLarge) || limit <= 1 {
+			return err
+		}
+		limit = max(1, limit/2)
+	}
+}
+
 // ListRequestsBounded fetches up to maxRequestPages pages of requests for a project.
 func (c *Client) ListRequestsBounded(ctx context.Context, projectID string) ([]domain.Request, bool, error) {
 	if !isCanonicalUUID(projectID) {
@@ -326,17 +369,20 @@ func (c *Client) ListRequestsBounded(ctx context.Context, projectID string) ([]d
 	var all []domain.Request
 	var after int64
 	for pageNum := 0; pageNum < maxRequestPages; pageNum++ {
-		v := url.Values{}
-		v.Set("project_id", projectID)
-		v.Set("limit", strconv.Itoa(pageSize))
-		if after > 0 {
-			v.Set("after", strconv.FormatInt(after, 10))
-		}
 		var page struct {
 			Items     []domain.Request `json:"items"`
 			NextAfter int64            `json:"next_after"`
 		}
-		if err := c.getJSON(ctx, "/acp/v1/requests?"+v.Encode(), &page); err != nil {
+		err := c.getPagedWithBackoff(ctx, func(limit int) string {
+			v := url.Values{}
+			v.Set("project_id", projectID)
+			v.Set("limit", strconv.Itoa(limit))
+			if after > 0 {
+				v.Set("after", strconv.FormatInt(after, 10))
+			}
+			return "/acp/v1/requests?" + v.Encode()
+		}, &page)
+		if err != nil {
 			return nil, false, err
 		}
 		all = append(all, page.Items...)
@@ -359,16 +405,19 @@ func (c *Client) ListCardsBounded(ctx context.Context, requestID string) ([]doma
 	var all []domain.RequestCard
 	var after int64
 	for pageNum := 0; pageNum < maxCardPages; pageNum++ {
-		v := url.Values{}
-		v.Set("limit", strconv.Itoa(pageSize))
-		if after > 0 {
-			v.Set("after", strconv.FormatInt(after, 10))
-		}
 		var page struct {
 			Items     []domain.RequestCard `json:"items"`
 			NextAfter int64                `json:"next_after"`
 		}
-		if err := c.getJSON(ctx, "/acp/v1/requests/"+requestID+"/cards?"+v.Encode(), &page); err != nil {
+		err := c.getPagedWithBackoff(ctx, func(limit int) string {
+			v := url.Values{}
+			v.Set("limit", strconv.Itoa(limit))
+			if after > 0 {
+				v.Set("after", strconv.FormatInt(after, 10))
+			}
+			return "/acp/v1/requests/" + requestID + "/cards?" + v.Encode()
+		}, &page)
+		if err != nil {
 			return nil, false, err
 		}
 		for _, card := range page.Items {
@@ -389,16 +438,19 @@ func (c *Client) ListCardsBounded(ctx context.Context, requestID string) ([]doma
 }
 
 func (c *Client) fetchDecisionPage(ctx context.Context, requestID string, after int64) ([]domain.RequestDecision, int64, error) {
-	v := url.Values{}
-	v.Set("limit", strconv.Itoa(pageSize))
-	if after > 0 {
-		v.Set("after", strconv.FormatInt(after, 10))
-	}
 	var page struct {
 		Items     []domain.RequestDecision `json:"items"`
 		NextAfter int64                    `json:"next_after"`
 	}
-	if err := c.getJSON(ctx, "/acp/v1/requests/"+requestID+"/decisions?"+v.Encode(), &page); err != nil {
+	err := c.getPagedWithBackoff(ctx, func(limit int) string {
+		v := url.Values{}
+		v.Set("limit", strconv.Itoa(limit))
+		if after > 0 {
+			v.Set("after", strconv.FormatInt(after, 10))
+		}
+		return "/acp/v1/requests/" + requestID + "/decisions?" + v.Encode()
+	}, &page)
+	if err != nil {
 		return nil, 0, err
 	}
 	for _, d := range page.Items {
@@ -456,7 +508,8 @@ func (c *Client) FindDecisionBounded(ctx context.Context, requestID, decisionID 
 }
 
 func (c *Client) scanDecisionBounded(ctx context.Context, requestID, decisionID string) (*domain.RequestDecision, bool, error) {
-	after := c.getDecisionScanAfter(requestID)
+	startAfter := c.getDecisionScanAfter(requestID)
+	after := startAfter
 	for pageNum := 0; pageNum < maxDecisionPages; pageNum++ {
 		items, nextAfter, err := c.fetchDecisionPage(ctx, requestID, after)
 		if err != nil {
@@ -474,11 +527,13 @@ func (c *Client) scanDecisionBounded(ctx context.Context, requestID, decisionID 
 			}
 		}
 		if nextAfter <= 0 {
-			c.setDecisionScanAfter(requestID, after)
-			if after > 0 {
-				// Reached tail without finding it; reset cursor so a subsequent call can re-check from 0 if needed.
+			if startAfter > 0 {
+				// Only checked the tail starting at startAfter; wrap to 0 and mark clipped
+				// so caller does not falsely declare the decision missing before scanning prefix.
 				c.setDecisionScanAfter(requestID, 0)
+				return nil, true, nil
 			}
+			c.setDecisionScanAfter(requestID, after)
 			return nil, false, nil
 		}
 		if nextAfter <= after {
@@ -513,16 +568,19 @@ func (c *Client) FetchChannelNoticesBounded(ctx context.Context, requestID strin
 	var found []domain.ChannelMessage
 	caughtUp := false
 	for pageNum := 0; pageNum < maxChannelPages; pageNum++ {
-		v := url.Values{}
-		v.Set("limit", strconv.Itoa(pageSize))
-		if after > 0 {
-			v.Set("after", strconv.FormatInt(after, 10))
-		}
 		var page struct {
 			Items     []domain.ChannelMessage `json:"items"`
 			NextAfter int64                   `json:"next_after"`
 		}
-		if err := c.getJSON(ctx, "/acp/v1/requests/"+requestID+"/channel?"+v.Encode(), &page); err != nil {
+		err := c.getPagedWithBackoff(ctx, func(limit int) string {
+			v := url.Values{}
+			v.Set("limit", strconv.Itoa(limit))
+			if after > 0 {
+				v.Set("after", strconv.FormatInt(after, 10))
+			}
+			return "/acp/v1/requests/" + requestID + "/channel?" + v.Encode()
+		}, &page)
+		if err != nil {
 			return nil, false, err
 		}
 		for _, m := range page.Items {
@@ -591,16 +649,19 @@ func (c *Client) ListReviewsBounded(ctx context.Context, requestID string) ([]do
 	var all []domain.RequestReview
 	var after int64
 	for pageNum := 0; pageNum < maxReviewPages; pageNum++ {
-		v := url.Values{}
-		v.Set("limit", strconv.Itoa(pageSize))
-		if after > 0 {
-			v.Set("after", strconv.FormatInt(after, 10))
-		}
 		var page struct {
 			Items     []domain.RequestReview `json:"items"`
 			NextAfter int64                  `json:"next_after"`
 		}
-		if err := c.getJSON(ctx, "/acp/v1/requests/"+requestID+"/reviews?"+v.Encode(), &page); err != nil {
+		err := c.getPagedWithBackoff(ctx, func(limit int) string {
+			v := url.Values{}
+			v.Set("limit", strconv.Itoa(limit))
+			if after > 0 {
+				v.Set("after", strconv.FormatInt(after, 10))
+			}
+			return "/acp/v1/requests/" + requestID + "/reviews?" + v.Encode()
+		}, &page)
+		if err != nil {
 			return nil, false, err
 		}
 		all = append(all, page.Items...)

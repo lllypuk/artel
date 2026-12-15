@@ -1533,6 +1533,26 @@ paths:
               schema: {$ref: '#/components/schemas/Snapshot'}
         '413': {$ref: '#/components/responses/TooLarge'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/overview:
+    get:
+      operationId: getOverview
+      summary: Bounded current-state read-only overview across all active projects without scanning closed request history
+      parameters:
+        - name: open_limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 500}
+        - name: done_limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0, maximum: 200}
+      responses:
+        '200':
+          description: Current-state overview across active projects
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OverviewReport'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects:
     get:
       operationId: listProjects
@@ -5323,3 +5343,165 @@ components:
         units:
           type: array
           items: {$ref: '#/components/schemas/DeliveryUnitPartitionSpec'}
+    OverviewProject:
+      type: object
+      additionalProperties: false
+      required: [id, name, review_mode, open_count, done_count]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        name: {type: string, minLength: 1}
+        review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        open_count: {type: integer, minimum: 0}
+        done_count: {type: integer, minimum: 0}
+    OverviewRunning:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [participant, role, card_id, card_title, card_stage, turn_phase, adapter, configured_model, elapsed_ms]
+      properties:
+        participant: {type: string, minLength: 1}
+        role: {type: string, enum: [coordinator, developer]}
+        card_id: {type: string, nullable: true}
+        card_title: {type: string, nullable: true}
+        card_stage: {type: string, nullable: true}
+        turn_phase: {type: string, enum: [setup, running]}
+        adapter: {type: string, nullable: true}
+        configured_model: {type: string, nullable: true}
+        elapsed_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+    OverviewQueued:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [participant, role, card_id, card_title, card_stage, queue_reason, setup_retry_count]
+      properties:
+        participant: {type: string, minLength: 1}
+        role: {type: string, enum: [coordinator, developer]}
+        card_id: {type: string, nullable: true}
+        card_title: {type: string, nullable: true}
+        card_stage: {type: string, nullable: true}
+        queue_reason: {type: string, minLength: 1}
+        setup_retry_count: {type: integer, minimum: 0}
+    OverviewReview:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [id, round, profile, state, gating_count, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        round: {type: integer, minimum: 1}
+        profile: {type: string}
+        state: {type: string, enum: [pending, running, passed, failed, degraded, error, interrupted]}
+        gating_count: {type: integer, minimum: 0}
+        stop_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
+    OverviewUsage:
+      type: object
+      additionalProperties: false
+      required: [acp_turns, total_tokens, reported_turns, missing_turns, overflow, active_ms, unknown_duration_turns]
+      properties:
+        acp_turns: {type: integer, minimum: 0}
+        total_tokens: {type: integer, format: int64, nullable: true, minimum: 0}
+        reported_turns: {type: integer, minimum: 0}
+        missing_turns: {type: integer, minimum: 0}
+        overflow: {type: boolean}
+        active_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+        unknown_duration_turns: {type: integer, minimum: 0}
+    OverviewOpenRequest:
+      type: object
+      additionalProperties: false
+      required: [id, project_id, goal, state, review_required, created_at, elapsed_ms, cards_total, cards_done, running, queued, active_review, latest_review, usage, open_questions, active_blockers]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        goal: {type: string}
+        state: {type: string, enum: [todo, in_progress]}
+        review_required: {type: boolean}
+        created_at: {type: string, format: date-time}
+        elapsed_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+        cards_total: {type: integer, minimum: 0}
+        cards_done: {type: integer, minimum: 0}
+        running: {$ref: '#/components/schemas/OverviewRunning'}
+        queued: {$ref: '#/components/schemas/OverviewQueued'}
+        active_review: {$ref: '#/components/schemas/OverviewReview'}
+        latest_review: {$ref: '#/components/schemas/OverviewReview'}
+        usage: {$ref: '#/components/schemas/OverviewUsage'}
+        open_questions: {type: integer, minimum: 0}
+        active_blockers: {type: integer, minimum: 0}
+    OverviewDoneRequest:
+      type: object
+      additionalProperties: false
+      required: [id, project_id, goal, state, has_summary, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        goal: {type: string}
+        state: {type: string, enum: [done]}
+        has_summary: {type: boolean}
+        created_at: {type: string, format: date-time}
+    OverviewQuestion:
+      type: object
+      additionalProperties: false
+      required: [decision_id, project_id, request_id, request_goal, author, author_model, question, scope, options, recommendation, created_at, elapsed_ms]
+      properties:
+        decision_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        request_goal: {type: string}
+        author: {type: string, minLength: 1}
+        author_model: {type: string, nullable: true}
+        question: {type: string}
+        scope: {type: string}
+        options:
+          type: array
+          items: {type: string}
+        recommendation: {type: string}
+        created_at: {type: string, format: date-time}
+        elapsed_ms: {type: integer, format: int64, minimum: 0}
+    OverviewBlocker:
+      type: object
+      additionalProperties: false
+      required: [project_id, request_id, request_goal, participant, role, card_id, card_title, block_source, blocker_kind, outcome, failure_kind, stop_reason, turn_phase, adapter, configured_model, review, blocked_since, elapsed_ms]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        request_goal: {type: string}
+        participant: {type: string, minLength: 1}
+        role: {type: string, enum: [coordinator, developer]}
+        card_id: {type: string, nullable: true}
+        card_title: {type: string, nullable: true}
+        block_source: {type: string, enum: [acp, review]}
+        blocker_kind: {type: string, minLength: 1}
+        outcome: {type: string, nullable: true}
+        failure_kind: {type: string, nullable: true}
+        stop_reason: {type: string, nullable: true}
+        turn_phase: {type: string, nullable: true}
+        adapter: {type: string, nullable: true}
+        configured_model: {type: string, nullable: true}
+        review: {$ref: '#/components/schemas/OverviewReview'}
+        blocked_since: {type: string, format: date-time, nullable: true}
+        elapsed_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+    OverviewReport:
+      type: object
+      additionalProperties: false
+      required: [as_of, projects, open_requests, done_requests, open_questions, blockers, open_truncated, done_truncated]
+      properties:
+        as_of: {type: string, format: date-time}
+        projects:
+          type: array
+          items: {$ref: '#/components/schemas/OverviewProject'}
+        open_requests:
+          type: array
+          items: {$ref: '#/components/schemas/OverviewOpenRequest'}
+        done_requests:
+          type: array
+          items: {$ref: '#/components/schemas/OverviewDoneRequest'}
+        open_questions:
+          type: array
+          items: {$ref: '#/components/schemas/OverviewQuestion'}
+        blockers:
+          type: array
+          items: {$ref: '#/components/schemas/OverviewBlocker'}
+        open_truncated: {type: boolean}
+        done_truncated: {type: boolean}

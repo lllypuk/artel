@@ -53,56 +53,77 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	st := NewState(client.Endpoint())
+	st.Secret = client.secret()
 	r := &runner{
 		ctx:        runCtx,
 		client:     client,
 		screen:     screen,
-		state:      NewState(client.Endpoint()),
+		state:      st,
 		overviewCh: make(chan overviewResult, 2),
 		detailCh:   make(chan detailResult, 4),
 		wakeCh:     make(chan struct{}, 1),
 		authErrCh:  make(chan struct{}, 1),
 	}
 	defer r.cancelDetailFetch()
-	r.renderNow()
+	if err := r.renderNow(); err != nil {
+		return err
+	}
 	r.startWatcher()
 	r.startOverviewFetch()
+	return r.eventLoop(keys, resize, cfg.RefreshInterval)
+}
 
-	refreshTicker := time.NewTicker(cfg.RefreshInterval)
+func (r *runner) eventLoop(keys <-chan Key, resize <-chan os.Signal, refreshInterval time.Duration) error {
+	refreshTicker := time.NewTicker(refreshInterval)
 	defer refreshTicker.Stop()
 	clockTicker := time.NewTicker(time.Second)
 	defer clockTicker.Stop()
 
 	for {
 		select {
-		case <-runCtx.Done():
+		case <-r.ctx.Done():
 			return nil
 		case <-resize:
-			r.renderNow()
+			if err := r.renderNow(); err != nil {
+				return err
+			}
 		case <-clockTicker.C:
-			r.renderNow()
+			if err := r.renderNow(); err != nil {
+				return err
+			}
 		case <-refreshTicker.C:
 			r.startOverviewFetch()
 		case <-r.wakeCh:
 			r.startOverviewFetch()
 		case <-r.authErrCh:
 			r.state.ApplySnapshot(OverviewSnapshot{}, ErrUnauthorized)
-			r.renderNow()
+			if err := r.renderNow(); err != nil {
+				return err
+			}
 		case res := <-r.overviewCh:
-			r.handleOverviewResult(res)
+			if err := r.handleOverviewResult(res); err != nil {
+				return err
+			}
 		case det := <-r.detailCh:
-			r.handleDetailResult(det)
+			if err := r.handleDetailResult(det); err != nil {
+				return err
+			}
 		case k, ok := <-keys:
-			if !ok || r.handleKeyEvent(k) {
+			if !ok {
 				return nil
+			}
+			quit, err := r.handleKeyEvent(k)
+			if err != nil || quit {
+				return err
 			}
 		}
 	}
 }
 
-func (r *runner) renderNow() {
+func (r *runner) renderNow() error {
 	w, h := r.screen.Size()
-	_ = r.screen.WriteFrame(Render(r.state, w, h, time.Now()))
+	return r.screen.WriteFrame(Render(r.state, w, h, time.Now()))
 }
 
 func (r *runner) startWatcher() {
@@ -223,21 +244,24 @@ func (r *runner) refreshOpenDetail() {
 	}
 }
 
-func (r *runner) handleOverviewResult(res overviewResult) {
+func (r *runner) handleOverviewResult(res overviewResult) error {
 	r.fetchInFlight = false
 	r.state.ApplySnapshot(res.snap, res.err)
 	if res.err == nil {
 		r.refreshOpenDetail()
 	}
-	r.renderNow()
+	if err := r.renderNow(); err != nil {
+		return err
+	}
 	if r.pendingRefresh {
 		r.startOverviewFetch()
 	}
+	return nil
 }
 
-func (r *runner) handleDetailResult(det detailResult) {
+func (r *runner) handleDetailResult(det detailResult) error {
 	if det.seq != r.detailSeq {
-		return
+		return nil
 	}
 	r.detailInFlight = false
 	if r.detailCancel != nil {
@@ -250,21 +274,24 @@ func (r *runner) handleDetailResult(det detailResult) {
 	if det.request != nil {
 		r.state.ApplyRequestDetail(*det.request)
 	}
-	r.renderNow()
+	if err := r.renderNow(); err != nil {
+		return err
+	}
 	if r.detailPending != nil {
 		next := *r.detailPending
 		r.detailPending = nil
 		r.startDetailFetch(next)
 	}
+	return nil
 }
 
-func (r *runner) handleKeyEvent(k Key) (quit bool) {
+func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 	_, h := r.screen.Size()
 	prevView := r.state.CurrentView().Kind
 	action := r.state.HandleKey(k, h)
 	switch action.Kind {
 	case ActionQuit:
-		return true
+		return true, nil
 	case ActionRefresh:
 		r.startOverviewFetch()
 		r.refreshOpenDetail()
@@ -275,6 +302,5 @@ func (r *runner) handleKeyEvent(k Key) (quit bool) {
 			r.cancelDetailFetch()
 		}
 	}
-	r.renderNow()
-	return false
+	return false, r.renderNow()
 }

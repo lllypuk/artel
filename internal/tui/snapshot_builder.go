@@ -34,7 +34,21 @@ type pendingRequestItem struct {
 }
 
 // FetchOverview loads a bounded, consistent read-only overview across all active projects.
+// It uses GET /v1/overview (bounded current-state read without scanning closed history)
+// and falls back to per-project bounded reads only when talking to an older server
+// that returns HTTP 404 for /v1/overview.
 func (c *Client) FetchOverview(ctx context.Context) (OverviewSnapshot, error) {
+	rep, err := c.GetOverview(ctx, store.DefaultOverviewOpenLimit, store.DefaultOverviewDoneLimit)
+	if err == nil {
+		return c.snapshotFromOverviewReport(rep), nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return OverviewSnapshot{}, err
+	}
+	return c.fetchOverviewLegacy(ctx)
+}
+
+func (c *Client) fetchOverviewLegacy(ctx context.Context) (OverviewSnapshot, error) {
 	projects, err := c.ListProjects(ctx)
 	if err != nil {
 		return OverviewSnapshot{}, err
@@ -46,8 +60,8 @@ func (c *Client) FetchOverview(ctx context.Context) (OverviewSnapshot, error) {
 		}
 	}
 	slices.SortFunc(activeProjects, func(a, b app.ProjectSummary) int {
-		na := strings.ToLower(SanitizeInline(a.Name))
-		nb := strings.ToLower(SanitizeInline(b.Name))
+		na := strings.ToLower(c.redactInline(a.Name))
+		nb := strings.ToLower(c.redactInline(b.Name))
 		if na != nb {
 			return strings.Compare(na, nb)
 		}
@@ -114,17 +128,22 @@ func (c *Client) fetchOneProject(ctx context.Context, proj app.ProjectSummary) p
 	res.metrics = &metrics
 
 	if truncated {
-		res.requests = c.ensureLiveRequestsPresent(ctx, res.requests, metrics.Live)
+		var missingLive bool
+		res.requests, missingLive = c.ensureLiveRequestsPresent(ctx, res.requests, metrics.Live)
+		if missingLive {
+			res.metricsFailed = true
+		}
 	}
 	return res
 }
 
-func (c *Client) ensureLiveRequestsPresent(ctx context.Context, reqs []domain.Request, live store.LiveMetrics) []domain.Request {
+func (c *Client) ensureLiveRequestsPresent(ctx context.Context, reqs []domain.Request, live store.LiveMetrics) ([]domain.Request, bool) {
 	have := make(map[string]bool, len(reqs))
 	for _, r := range reqs {
 		have[r.ID] = true
 	}
 	needed := collectLiveRequestIDs(live)
+	anyFailed := false
 	for _, id := range needed {
 		if have[id] {
 			continue
@@ -133,9 +152,11 @@ func (c *Client) ensureLiveRequestsPresent(ctx context.Context, reqs []domain.Re
 		if err == nil {
 			reqs = append(reqs, r)
 			have[id] = true
+		} else {
+			anyFailed = true
 		}
 	}
-	return reqs
+	return reqs, anyFailed
 }
 
 func collectLiveRequestIDs(live store.LiveMetrics) []string {
@@ -176,7 +197,7 @@ func (c *Client) assembleOverview(ctx context.Context, results []projectFetchRes
 	var openItems []pendingRequestItem
 
 	for _, r := range results {
-		pName := SanitizeInline(r.project.Name)
+		pName := c.redactInline(r.project.Name)
 		if pName == "" {
 			pName = ShortID(r.project.ID)
 		}
@@ -418,24 +439,24 @@ func (c *Client) resolveCardTitle(ctx context.Context, requestID string, cardID 
 		return ""
 	}
 	if title, ok := c.cachedCardTitle(requestID, *cardID); ok {
-		return SanitizeInline(title)
+		return c.redactInline(title)
 	}
 	card, err := c.GetCard(ctx, requestID, *cardID)
 	if err != nil || card.Title == "" {
 		return "карточка " + ShortID(*cardID)
 	}
-	return SanitizeInline(card.Title)
+	return c.redactInline(card.Title)
 }
 
 func (c *Client) resolveDecisionPreview(ctx context.Context, requestID, decisionID string) string {
 	if d, ok := c.cachedDecision(requestID, decisionID); ok && d.Question != "" {
-		return SanitizeInline(d.Question)
+		return c.redactInline(d.Question)
 	}
 	dec, _, err := c.FindDecisionBounded(ctx, requestID, decisionID)
 	if err != nil || dec == nil {
 		return ""
 	}
-	return SanitizeInline(dec.Question)
+	return c.redactInline(dec.Question)
 }
 
 func (c *Client) buildQuestionAttention(ctx context.Context, projectName string, req domain.Request, w store.LiveOwnerWaitItem) AttentionItem {
@@ -446,7 +467,7 @@ func (c *Client) buildQuestionAttention(ctx context.Context, projectName string,
 		ProjectID:       w.ProjectID,
 		ProjectName:     projectName,
 		RequestID:       w.RequestID,
-		RequestGoal:     SanitizeInline(req.Goal),
+		RequestGoal:     c.redactInline(req.Goal),
 		DecisionID:      w.DecisionID,
 		Author:          roleLabelRU(w.Author),
 		QuestionPreview: c.resolveDecisionPreview(ctx, w.RequestID, w.DecisionID),
@@ -457,6 +478,7 @@ func (c *Client) buildQuestionAttention(ctx context.Context, projectName string,
 
 func (c *Client) buildBlockerAttention(ctx context.Context, projectName string, req domain.Request, b store.LiveBlockedItem) AttentionItem {
 	blockerCopy := b.Blocker
+	blockerCopy.StopReason = redactStringPtr(b.Blocker.StopReason, c.secret())
 	cardID := ""
 	if b.CardID != nil {
 		cardID = *b.CardID
@@ -468,11 +490,12 @@ func (c *Client) buildBlockerAttention(ctx context.Context, projectName string, 
 		ProjectID:   b.ProjectID,
 		ProjectName: projectName,
 		RequestID:   b.RequestID,
-		RequestGoal: SanitizeInline(req.Goal),
+		RequestGoal: c.redactInline(req.Goal),
 		Participant: b.Participant,
 		Role:        roleLabelRU(b.Role),
 		CardID:      cardID,
 		CardTitle:   cardTitle,
+		BlockSource: domain.RequestBlockSourceACP,
 		BlockerKind: blockerKindRU(b.Blocker.Kind),
 		Blocker:     &blockerCopy,
 		ElapsedMS:   b.ElapsedMS,
@@ -496,7 +519,7 @@ func (c *Client) buildRequestRow(
 		ProjectID:      req.ProjectID,
 		ProjectName:    projectName,
 		RequestID:      req.ID,
-		Goal:           SanitizeInline(req.Goal),
+		Goal:           c.redactInline(req.Goal),
 		State:          req.State,
 		OpenQuestions:  len(waiting),
 		ActiveBlockers: len(blocked),
@@ -504,10 +527,10 @@ func (c *Client) buildRequestRow(
 	}
 	if req.Result != nil && strings.TrimSpace(req.Result.Summary) != "" {
 		row.HasSummary = true
-		row.SummaryPreview = SanitizeInline(req.Result.Summary)
+		row.SummaryPreview = c.redactInline(req.Result.Summary)
 	}
 	row.DisplayState, row.Priority = classifyRequestDisplayState(req.State, running, queued, blocked, waiting)
-	row.CurrentTask, row.AgentLabel = c.describeActiveWork(ctx, req, running, queued, blocked, rep)
+	row.CurrentTask, row.AgentLabel = c.describeActiveWork(ctx, req, running, queued, blocked, waiting, rep)
 	applyRequestRowMetrics(&row, running, blocked, waiting, rep, forceIncomplete)
 	return row
 }
@@ -555,6 +578,7 @@ func (c *Client) describeActiveWork(
 	running []store.LiveRunningItem,
 	queued []store.LiveQueuedItem,
 	blocked []store.LiveBlockedItem,
+	waiting []store.LiveOwnerWaitItem,
 	rep *store.RequestMetricsReport,
 ) (taskLabel, agentLabel string) {
 	if len(running) > 0 {
@@ -568,6 +592,9 @@ func (c *Client) describeActiveWork(
 		taskLabel = c.taskLabelForParticipant(ctx, req.ID, b.Role, b.CardID, b.CardStage)
 		agentLabel = formatAgentSpec(b.Role, b.Blocker.Adapter, b.Blocker.ConfiguredModel)
 		return taskLabel, agentLabel
+	}
+	if len(waiting) > 0 {
+		return "Вопрос владельцу", roleLabelRU(waiting[0].Author)
 	}
 	if len(queued) > 0 {
 		q := queued[0]
@@ -589,13 +616,7 @@ func (c *Client) describeActiveWork(
 	default:
 		taskLabel = "—"
 	}
-	if rep != nil && len(rep.Agents) > 0 {
-		g := rep.Agents[len(rep.Agents)-1]
-		agentLabel = formatAgentSpec(g.Key.Role, g.Key.Adapter, g.Key.ConfiguredModel)
-	} else {
-		agentLabel = "—"
-	}
-	return taskLabel, agentLabel
+	return taskLabel, "н/д"
 }
 
 func (c *Client) taskLabelForParticipant(ctx context.Context, reqID, role string, cardID, cardStage *string) string {
@@ -714,8 +735,9 @@ func (c *Client) FetchAttentionDetail(ctx context.Context, item AttentionItem) A
 		}
 		detail.HistoryClipped = clipped
 		if dec != nil {
-			detail.Decision = dec
-			detail.Resolved = strings.TrimSpace(dec.Choice) != ""
+			redacted := c.redactDecision(*dec)
+			detail.Decision = &redacted
+			detail.Resolved = strings.TrimSpace(redacted.Choice) != ""
 			return detail
 		}
 		if clipped {
@@ -726,17 +748,24 @@ func (c *Client) FetchAttentionDetail(ctx context.Context, item AttentionItem) A
 		return detail
 	}
 
-	// Blocker detail: refresh request metrics, advancing bounded channel notices, and bounded reviews.
+	return c.fetchBlockerDetail(ctx, detail)
+}
+
+func (c *Client) fetchBlockerDetail(ctx context.Context, detail AttentionDetail) AttentionDetail {
+	item := detail.Item
 	if rep, err := c.RequestMetrics(ctx, item.RequestID); err == nil {
 		stillBlocked := false
 		for _, b := range rep.Live.Blocked {
 			if b.Participant == item.Participant {
 				stillBlocked = true
 				bc := b.Blocker
-				detail.Item.Blocker = &bc
-				detail.Item.BlockerKind = blockerKindRU(b.Blocker.Kind)
-				detail.Item.ElapsedMS = b.ElapsedMS
-				detail.Item.Since = derefString(b.BlockedSince)
+				bc.StopReason = redactStringPtr(b.Blocker.StopReason, c.secret())
+				if item.BlockSource != domain.RequestBlockSourceReview {
+					detail.Item.Blocker = &bc
+					detail.Item.BlockerKind = blockerKindRU(b.Blocker.Kind)
+					detail.Item.ElapsedMS = b.ElapsedMS
+					detail.Item.Since = derefString(b.BlockedSince)
+				}
 				break
 			}
 		}
@@ -746,13 +775,10 @@ func (c *Client) FetchAttentionDetail(ctx context.Context, item AttentionItem) A
 	} else {
 		detail.LoadError = formatLoadErrorRU(err)
 	}
-	if msgs, caughtUp, err := c.FetchChannelNoticesBounded(ctx, item.RequestID); err == nil {
-		if caughtUp {
-			detail.ChannelNotice = latestArteldNotice(msgs, item.Participant)
-		} else {
-			detail.ChannelTruncated = true
-			detail.HistoryClipped = true
-		}
+
+	reviewID := ""
+	if item.Review != nil {
+		reviewID = item.Review.ID
 	}
 	if reviews, clipped, err := c.ListReviewsBounded(ctx, item.RequestID); err == nil {
 		if clipped {
@@ -760,8 +786,25 @@ func (c *Client) FetchAttentionDetail(ctx context.Context, item AttentionItem) A
 		}
 		if len(reviews) > 0 {
 			rv := reviews[len(reviews)-1]
+			rv.StopReason = RedactSecret(rv.StopReason, c.secret())
 			detail.LatestReview = &rv
+			if reviewID == "" && domain.ValidRequestBlockReviewState(string(rv.State)) {
+				reviewID = rv.ID
+			}
 		}
+	} else {
+		detail.ReviewFailed = true
+	}
+
+	if msgs, caughtUp, err := c.FetchChannelNoticesBounded(ctx, item.RequestID); err == nil {
+		if caughtUp {
+			detail.ChannelNotice = latestArteldNotice(msgs, item.Participant, reviewID, item.BlockSource, item.Since, c.secret())
+		} else {
+			detail.ChannelTruncated = true
+			detail.HistoryClipped = true
+		}
+	} else {
+		detail.ChannelFailed = true
 	}
 	return detail
 }
@@ -778,7 +821,8 @@ func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName 
 		detail.LoadError = formatLoadErrorRU(err)
 		return detail
 	}
-	detail.Request = &req
+	redactedReq := c.redactRequest(req)
+	detail.Request = &redactedReq
 
 	if rep, err := c.RequestMetrics(ctx, requestID); err == nil {
 		detail.Metrics = &rep
@@ -786,6 +830,9 @@ func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName 
 		detail.MetricsFailed = true
 	}
 	if cards, clipped, err := c.ListCardsBounded(ctx, requestID); err == nil {
+		for i := range cards {
+			cards[i].Title = RedactSecret(cards[i].Title, c.secret())
+		}
 		detail.Cards = cards
 		if clipped {
 			detail.HistoryClipped = true
@@ -794,6 +841,9 @@ func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName 
 		detail.CardsFailed = true
 	}
 	if decs, clipped, err := c.ListDecisionsBounded(ctx, requestID); err == nil {
+		for i := range decs {
+			decs[i] = c.redactDecision(decs[i])
+		}
 		detail.Decisions = decs
 		if clipped {
 			detail.HistoryClipped = true
@@ -802,6 +852,9 @@ func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName 
 		detail.DecisionsFailed = true
 	}
 	if reviews, clipped, err := c.ListReviewsBounded(ctx, requestID); err == nil {
+		for i := range reviews {
+			reviews[i].StopReason = RedactSecret(reviews[i].StopReason, c.secret())
+		}
 		detail.Reviews = reviews
 		if clipped {
 			detail.HistoryClipped = true
@@ -813,35 +866,65 @@ func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName 
 	if hasBlock || len(detail.Reviews) > 0 {
 		if msgs, caughtUp, err := c.FetchChannelNoticesBounded(ctx, requestID); err == nil {
 			if caughtUp {
-				detail.ChannelNotice = latestArteldNotice(msgs, "")
+				revID := ""
+				src := ""
+				if len(detail.Reviews) > 0 {
+					last := detail.Reviews[len(detail.Reviews)-1]
+					if domain.ValidRequestBlockReviewState(string(last.State)) {
+						revID = last.ID
+						src = domain.RequestBlockSourceReview
+					}
+				}
+				detail.ChannelNotice = latestArteldNotice(msgs, "", revID, src, "", c.secret())
 			} else {
 				detail.ChannelTruncated = true
 				detail.HistoryClipped = true
 			}
+		} else {
+			detail.ChannelFailed = true
 		}
 	}
 	return detail
 }
 
-func latestArteldNotice(msgs []domain.ChannelMessage, participant string) string {
-	fallback := ""
+// latestArteldNotice selects the most relevant recent arteld channel notice
+// linked to the active blocker or review round so an older coordinator notice
+// never overrides a newer review-limit or block notice (adversarial-4).
+func latestArteldNotice(msgs []domain.ChannelMessage, participant, reviewID, blockSource, blockedSince, secret string) string {
+	var newestNotice string
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := msgs[i]
 		if m.Author != "arteld" {
 			continue
 		}
-		clean := SanitizeMultiline(m.Text)
+		clean := SanitizeMultiline(RedactSecret(m.Text, secret))
 		if clean == "" {
 			continue
 		}
-		if fallback == "" {
-			fallback = clean
+		if newestNotice == "" {
+			newestNotice = clean
+		}
+		if blockSource == domain.RequestBlockSourceReview || reviewID != "" {
+			if reviewID != "" && strings.Contains(clean, reviewID) {
+				return clean
+			}
+			if strings.Contains(clean, "Request review round ") {
+				return clean
+			}
+			continue
+		}
+		if participant == domain.Coordinator && strings.Contains(clean, "Request review round ") && strings.Contains(clean, "blocked") {
+			// A newer review block notice for the request takes precedence over an older coordinator ACP notice.
+			return clean
 		}
 		if participant != "" && strings.Contains(clean, participant) {
+			if blockedSince != "" && m.CreatedAt != "" && m.CreatedAt < blockedSince && newestNotice != clean {
+				return newestNotice
+			}
 			return clean
 		}
 	}
-	return fallback
+	return newestNotice
 }
 
 func formatLoadErrorRU(err error) string {
@@ -948,6 +1031,14 @@ func blockerKindRU(kind string) string {
 		return "перезапуск демона во время хода"
 	case "assignment_blocked":
 		return "назначение заблокировано"
+	case "review_failed":
+		return "ревью: блокирующие замечания или лимит раундов"
+	case "review_degraded":
+		return "ревью: неполный отчёт источников"
+	case "review_error":
+		return "ревью: ошибка выполнения revmux"
+	case "review_interrupted":
+		return "ревью: прервано"
 	default:
 		s := SanitizeInline(kind)
 		if s == "" {
