@@ -17,7 +17,7 @@ API external. No runtime Pi/Node dependency is added to daemon/CLI.
 - After each code change: `make lint test`.
 - Task minimum: `make lint test build`, plus task-specific gates.
 - Full acceptance: `make check` (lint, Go and Python tests, race, build, observer lint/typecheck/
-  unit/public SDK/PTY, service/CLI recovery, ACP request, stats, and notifications E2E acceptance).
+  unit/public SDK/PTY, service/CLI recovery, ACP request, stats, notifications, callbacks, block-reactions, and TUI PTY E2E acceptance).
 - Before commit: `git diff --check`, content review and secret/privacy review.
 
 `make test` includes documentation/CLI smoke tests. Tests build their own daemon
@@ -908,9 +908,50 @@ and its storage/http/extension/desktop/navigation/recovery records. Completed pl
 are historical evidence, not active runtime instructions; this stable page remains
 the entry point when ralphex archives a plan.
 
+## Read-only multi-project TUI (`arteltui`)
+
+`arteltui` is a standalone Go terminal overview binary with a Russian UI for watching all active projects served by one local `arteld` instance (Epic 9, step 1). It is strictly read-only: it issues only authenticated HTTP `GET` requests (including `/acp/v1/stream` SSE wakeups after bounded tail catch-up), never opens SQLite directly, never mutates daemon state, and has no `agterm` or external terminal dependency. All owner actions (answers, unblock messages, request creation) stay in `artelctl`.
+
+### Build and run
+
+Build with `make build`, which produces `build/bin/arteltui` alongside `arteld` and `artelctl`. Launch in any standard interactive terminal (TTY):
+
+```sh
+./build/bin/arteltui --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+```
+
+Options and defaults:
+- `--endpoint URL`: numeric IPv4 loopback daemon URL (defaults to `ARTEL_ENDPOINT` or `http://127.0.0.1:7331`).
+- `--token-file PATH`: private owner token file (defaults to `ARTEL_TOKEN_FILE` or the XDG owner token path). Token contents are never displayed or logged.
+- `--refresh DURATION`: background HTTP refresh cadence between `100ms` and `60s` (default `2s`; live SSE events trigger immediate refreshes without waiting for the next tick).
+- `--help` / `-h` and `--version` exit `0`; invalid options exit `2`; missing/unsafe credentials or non-TTY execution exit `1` without touching terminal modes.
+
+### Layout and keyboard controls
+
+The main screen stays anchored to one compact cross-project layout:
+- **Status header**: distinguishes `Загрузка…`, `Свежие`, `Нет данных`, `неполные метрики`, `показана часть истории`, `Ошибка доступа 401`, and `Связь потеряна` (retaining last known data and recovering automatically when `arteld` returns).
+- **Pinned attention block**: always visible at the top across all projects with total counts of open owner questions (`Вопросы владельцу`) and active blockers (`Блокировки`).
+- **Active projects strip**: lists every active project, explicitly marking projects with zero requests as `(пуст)`.
+- **Unified request feed**: active and attention-requiring requests at the top (showing project name, current task, agent/model, state, elapsed time, and tokens with explicit completeness/missing indicators), queued `todo` requests below, and completed requests collapsed by default (`▸ ЗАВЕРШЁННЫЕ (N)`).
+
+Keyboard shortcuts:
+- `↑` / `↓` (or `j` / `k`), `PgUp` / `PgDn`, `Home`/`g`, `End`/`G`: navigate attention items and feed rows or scroll detail views.
+- `Tab`: jump directly between the pinned attention block and the request feed.
+- `Enter` (or `Space` on main): open a full owner question (with scope, options, and recommendation), a blocker reason (with structured diagnostics, `arteld` channel notice, and latest review status), or request details (cards, metrics, and `Краткий итог` when present). From a question or blocker view, `Enter` (or `d`) jumps directly to the linked request's details.
+- `o`: from request details, open that request's active question or blocker.
+- `c`: expand or collapse completed requests on the main feed.
+- `Esc` / `Backspace`: return to the previous view preserving selection and scroll context.
+- `r`: force an immediate HTTP refresh.
+- `?`: open or close the in-app keybinding help.
+- `q` or `Ctrl+C`: exit cleanly, restoring the alternate screen, cursor visibility, and original TTY `termios` without affecting the daemon queue or running agents.
+
+Untrusted text from daemon responses is sanitized against ANSI CSI/OSC/DCS/ESC, C0/C1 control, and BiDi override sequences before rendering. Request, card, decision, channel, review, and event catch-up queries use strict page caps while ensuring live active/waiting/blocked requests remain visible past history limits.
+
+Run isolated PTY end-to-end acceptance (no live agents or global settings) with `make test-tui-e2e`.
+
 ## Implementation map and invariants
 
-- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness` (`cmd/artelctl/projects.go`). `cmd/artel-efficiency` (`internal/efficiency`) is a standalone offline read-only analyzer over saved `artelctl stats` / `requests reviews|transitions` JSON reports and summary tables with zero daemon, SQLite, HTTP, or credential coupling.
+- `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness` (`cmd/artelctl/projects.go`). `cmd/arteltui` (`internal/tui`) is a standalone read-only Russian TUI over authenticated loopback HTTP (`GET` + bounded `/acp/v1/stream` SSE wakeups) with zero SQLite or write coupling. `cmd/artel-efficiency` (`internal/efficiency`) is a standalone offline read-only analyzer over saved `artelctl stats` / `requests reviews|transitions` JSON reports and summary tables with zero daemon, SQLite, HTTP, or credential coupling.
 - `internal/app/project_readiness.go`: performs read-only owner project listing (`GET /v1/projects`) and non-executing local readiness diagnostics (`GET /v1/projects/{id}/readiness`) separating declared configuration, local Git/ACP/`revmux` checks, `unverified` conditions, and the local delivery boundary without leaking paths, config contents, or secrets.
 - `internal/app/acp.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree`, `internal/revmuxrun`: run up to `max_concurrent_requests` (default `1`, max `8`) worker slots per configured project backed by unified fair ACP/`revmux` claiming (`store.ClaimProjectWork`) with strict single-executor exclusivity per request and shared root capacity across re-registrations, serialize per-request Git branch and linked worktree preparation and verified review tip-locked commits (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, and `request_reviews` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime

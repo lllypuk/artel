@@ -1,0 +1,261 @@
+// Package tui implements the read-only Russian terminal overview for Artel.
+package tui
+
+import (
+	"regexp"
+	"strings"
+	"unicode"
+)
+
+var (
+	ansiOSCPattern = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?`)
+	ansiDCSPattern = regexp.MustCompile(`\x1b[PX^_][^\x1b]*(?:\x1b\\)?`)
+	ansiCSIPattern = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	ansiEscPattern = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+)
+
+func isStrippedRune(r rune) bool {
+	if r == 0x1b || r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+		return true
+	}
+	switch {
+	case r == 0x061c, r == 0xfeff:
+		return true
+	case r >= 0x200b && r <= 0x200f:
+		return true
+	case r >= 0x202a && r <= 0x202e:
+		return true
+	case r >= 0x2066 && r <= 0x2069:
+		return true
+	default:
+		return unicode.Is(unicode.Cf, r)
+	}
+}
+
+func stripEscapeSequences(raw string) string {
+	if !strings.ContainsRune(raw, 0x1b) {
+		return raw
+	}
+	s := ansiOSCPattern.ReplaceAllString(raw, "")
+	s = ansiDCSPattern.ReplaceAllString(s, "")
+	s = ansiCSIPattern.ReplaceAllString(s, "")
+	s = ansiEscPattern.ReplaceAllString(s, "")
+	return strings.ReplaceAll(s, "\x1b", "")
+}
+
+// SanitizePreservingSpaces strips escape sequences, control characters, and
+// BiDi overrides while keeping intentional layout spaces intact.
+func SanitizePreservingSpaces(raw string) string {
+	s := stripEscapeSequences(strings.ToValidUTF8(raw, " "))
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case isStrippedRune(r):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// SanitizeInline neutralizes ANSI/OSC/DCS escape sequences, control characters,
+// BiDi overrides, and line breaks for safe single-line terminal rendering.
+func SanitizeInline(raw string) string {
+	return strings.Join(strings.Fields(SanitizePreservingSpaces(raw)), " ")
+}
+
+// SanitizeMultiline neutralizes ANSI/control/BiDi sequences while preserving
+// clean newline-delimited paragraphs for detail views.
+func SanitizeMultiline(raw string) string {
+	s := stripEscapeSequences(strings.ToValidUTF8(raw, " "))
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n':
+			b.WriteByte('\n')
+		case r == '\t':
+			b.WriteString("  ")
+		case isStrippedRune(r):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimRight(b.String(), " \n")
+}
+
+// RuneWidth returns the approximate monospace terminal column width of r.
+func RuneWidth(r rune) int {
+	if isStrippedRune(r) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+		return 0
+	}
+	if isWideRune(r) {
+		return 2
+	}
+	return 1
+}
+
+var wideRuneRanges = [][2]rune{
+	{0x1100, 0x115f},
+	{0x2329, 0x232a},
+	{0x2e80, 0x303e},
+	{0x3040, 0xa4cf},
+	{0xac00, 0xd7a3},
+	{0xf900, 0xfaff},
+	{0xfe10, 0xfe19},
+	{0xfe30, 0xfe6f},
+	{0xff00, 0xff60},
+	{0xffe0, 0xffe6},
+	{0x1f300, 0x1faff},
+	{0x20000, 0x3fffd},
+}
+
+func isWideRune(r rune) bool {
+	for _, span := range wideRuneRanges {
+		if r >= span[0] && r <= span[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// DisplayWidth returns the monospace column width of a sanitized string.
+func DisplayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += RuneWidth(r)
+	}
+	return w
+}
+
+// Truncate fits s into at most maxWidth terminal columns, appending an ellipsis
+// when truncation occurs.
+func Truncate(s string, maxWidth int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	if DisplayWidth(s) <= maxWidth {
+		return s
+	}
+	if maxWidth == 1 {
+		return "…"
+	}
+	limit := maxWidth - 1
+	var b strings.Builder
+	w := 0
+	for _, r := range s {
+		rw := RuneWidth(r)
+		if w+rw > limit {
+			break
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	b.WriteRune('…')
+	return b.String()
+}
+
+// PadRight truncates or space-pads s to exactly width terminal columns.
+func PadRight(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	t := Truncate(s, width)
+	rem := width - DisplayWidth(t)
+	if rem <= 0 {
+		return t
+	}
+	return t + strings.Repeat(" ", rem)
+}
+
+// WrapText wraps sanitized multi-line text so every output line fits within width columns.
+func WrapText(text string, width int) []string {
+	if width <= 0 {
+		return nil
+	}
+	clean := SanitizeMultiline(text)
+	if clean == "" {
+		return []string{""}
+	}
+	paragraphs := strings.Split(clean, "\n")
+	lines := make([]string, 0, len(paragraphs))
+	for _, para := range paragraphs {
+		if strings.TrimSpace(para) == "" {
+			lines = append(lines, "")
+			continue
+		}
+		lines = append(lines, wrapParagraph(para, width)...)
+	}
+	return lines
+}
+
+func wrapParagraph(para string, width int) []string {
+	words := strings.Fields(para)
+	if len(words) == 0 {
+		return []string{""}
+	}
+	var out []string
+	var cur strings.Builder
+	curW := 0
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+			curW = 0
+		}
+	}
+	for _, word := range words {
+		ww := DisplayWidth(word)
+		if ww > width {
+			flush()
+			out = append(out, splitHardWord(word, width)...)
+			continue
+		}
+		if curW == 0 {
+			cur.WriteString(word)
+			curW = ww
+			continue
+		}
+		if curW+1+ww <= width {
+			cur.WriteByte(' ')
+			cur.WriteString(word)
+			curW += 1 + ww
+			continue
+		}
+		flush()
+		cur.WriteString(word)
+		curW = ww
+	}
+	flush()
+	return out
+}
+
+func splitHardWord(word string, width int) []string {
+	var out []string
+	var cur strings.Builder
+	curW := 0
+	for _, r := range word {
+		rw := RuneWidth(r)
+		if rw > width {
+			rw = 1
+		}
+		if curW > 0 && curW+rw > width {
+			out = append(out, cur.String())
+			cur.Reset()
+			curW = 0
+		}
+		cur.WriteRune(r)
+		curW += rw
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}

@@ -24,7 +24,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         # GNU Make 4.3 can print "target ... does not exist" for phony targets.
         scheduled = set(re.findall(r"(?m)^[^:\n]+:\d+: (?:update )?target '([^'\n]+)'", result.stdout))
-        required = {"lint", "test", "test-race", "build", "observer-check", "test-e2e", "test-acp-e2e", "test-stats-e2e", "test-notifications-e2e"}
+        required = {"lint", "test", "test-race", "build", "observer-check", "test-e2e", "test-acp-e2e", "test-stats-e2e", "test-notifications-e2e", "test-tui-e2e"}
         self.assertEqual(sorted(required - scheduled), [], result.stdout)
 
     def test_go_ci_lists_test_race_and_build_commands(self):

@@ -1,0 +1,848 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+type projectFetchResult struct {
+	project          app.ProjectSummary
+	metrics          *store.ProjectMetricsReport
+	requests         []domain.Request
+	historyTruncated bool
+	metricsFailed    bool
+	err              error
+}
+
+// FetchOverview loads a bounded, consistent read-only overview across all active projects.
+func (c *Client) FetchOverview(ctx context.Context) (OverviewSnapshot, error) {
+	projects, err := c.ListProjects(ctx)
+	if err != nil {
+		return OverviewSnapshot{}, err
+	}
+	activeProjects := make([]app.ProjectSummary, 0, len(projects))
+	for _, p := range projects {
+		if !p.Archived {
+			activeProjects = append(activeProjects, p)
+		}
+	}
+	slices.SortFunc(activeProjects, func(a, b app.ProjectSummary) int {
+		na := strings.ToLower(SanitizeInline(a.Name))
+		nb := strings.ToLower(SanitizeInline(b.Name))
+		if na != nb {
+			return strings.Compare(na, nb)
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	results, fatalErr := c.fetchProjectsParallel(ctx, activeProjects)
+	if fatalErr != nil {
+		return OverviewSnapshot{}, fatalErr
+	}
+	return c.assembleOverview(ctx, results), nil
+}
+
+func (c *Client) fetchProjectsParallel(ctx context.Context, projects []app.ProjectSummary) ([]projectFetchResult, error) {
+	results := make([]projectFetchResult, len(projects))
+	if len(projects) == 0 {
+		return results, nil
+	}
+	sem := make(chan struct{}, projectFetchWorkers)
+	var wg sync.WaitGroup
+	for i, proj := range projects {
+		wg.Add(1)
+		go func(idx int, p app.ProjectSummary) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = projectFetchResult{project: p, err: ctx.Err()}
+				return
+			}
+			results[idx] = c.fetchOneProject(ctx, p)
+		}(i, proj)
+	}
+	wg.Wait()
+
+	for _, r := range results {
+		if errors.Is(r.err, ErrUnauthorized) || errors.Is(r.err, context.Canceled) {
+			return nil, r.err
+		}
+	}
+	return results, nil
+}
+
+func (c *Client) fetchOneProject(ctx context.Context, proj app.ProjectSummary) projectFetchResult {
+	res := projectFetchResult{project: proj}
+	reqs, truncated, reqErr := c.ListRequestsBounded(ctx, proj.ID)
+	if reqErr != nil {
+		res.err = reqErr
+		return res
+	}
+	res.requests = reqs
+	res.historyTruncated = truncated
+
+	metrics, mErr := c.ProjectMetrics(ctx, proj.ID)
+	if mErr != nil {
+		if errors.Is(mErr, ErrUnauthorized) || errors.Is(mErr, context.Canceled) {
+			res.err = mErr
+			return res
+		}
+		res.metricsFailed = true
+		return res
+	}
+	res.metrics = &metrics
+
+	if truncated {
+		res.requests = c.ensureLiveRequestsPresent(ctx, res.requests, metrics.Live)
+	}
+	return res
+}
+
+func (c *Client) ensureLiveRequestsPresent(ctx context.Context, reqs []domain.Request, live store.LiveMetrics) []domain.Request {
+	have := make(map[string]bool, len(reqs))
+	for _, r := range reqs {
+		have[r.ID] = true
+	}
+	needed := collectLiveRequestIDs(live)
+	for _, id := range needed {
+		if have[id] {
+			continue
+		}
+		r, err := c.GetRequest(ctx, id)
+		if err == nil {
+			reqs = append(reqs, r)
+			have[id] = true
+		}
+	}
+	return reqs
+}
+
+func collectLiveRequestIDs(live store.LiveMetrics) []string {
+	seen := make(map[string]struct{})
+	var ids []string
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, x := range live.Running {
+		add(x.RequestID)
+	}
+	for _, x := range live.WaitingForOwner {
+		add(x.RequestID)
+	}
+	for _, x := range live.Blocked {
+		add(x.RequestID)
+	}
+	for _, x := range live.Queued {
+		add(x.RequestID)
+	}
+	return ids
+}
+
+func (c *Client) assembleOverview(ctx context.Context, results []projectFetchResult) OverviewSnapshot {
+	snap := OverviewSnapshot{
+		FetchedAt: time.Now(),
+		Projects:  make([]ProjectOverview, 0, len(results)),
+	}
+	reqMetricsBudget := maxLiveRequestMetrics
+	reqMetricsMap := make(map[string]*store.RequestMetricsReport)
+	projectNames := make(map[string]string, len(results))
+
+	for _, r := range results {
+		pName := SanitizeInline(r.project.Name)
+		if pName == "" {
+			pName = ShortID(r.project.ID)
+		}
+		projectNames[r.project.ID] = pName
+		if r.err != nil {
+			snap.IncompleteMetrics = true
+			snap.PartialWarnings = append(snap.PartialWarnings, fmt.Sprintf("проект %s: не удалось загрузить", pName))
+			snap.Projects = append(snap.Projects, ProjectOverview{
+				ID:            r.project.ID,
+				Name:          pName,
+				ReviewMode:    string(r.project.ReviewMode),
+				MetricsFailed: true,
+			})
+			continue
+		}
+		if r.historyTruncated {
+			snap.HistoryTruncated = true
+		}
+		if r.metricsFailed {
+			snap.IncompleteMetrics = true
+			snap.PartialWarnings = append(snap.PartialWarnings, fmt.Sprintf("проект %s: метрики недоступны", pName))
+		}
+		if r.metrics != nil && snap.ServerAsOf == "" {
+			snap.ServerAsOf = r.metrics.Window.AsOf
+		}
+		c.collectProjectData(ctx, r, pName, &snap, reqMetricsMap, &reqMetricsBudget)
+	}
+
+	sortOverview(&snap)
+	return snap
+}
+
+func (c *Client) collectProjectData(
+	ctx context.Context,
+	r projectFetchResult,
+	pName string,
+	snap *OverviewSnapshot,
+	reqMetricsMap map[string]*store.RequestMetricsReport,
+	metricsBudget *int,
+) {
+	reqByID := make(map[string]domain.Request, len(r.requests))
+	for _, req := range r.requests {
+		reqByID[req.ID] = req
+	}
+	po := ProjectOverview{
+		ID:            r.project.ID,
+		Name:          pName,
+		ReviewMode:    string(r.project.ReviewMode),
+		MetricsFailed: r.metricsFailed,
+		Empty:         len(r.requests) == 0,
+	}
+
+	live := store.LiveMetrics{}
+	if r.metrics != nil {
+		live = r.metrics.Live
+	}
+	runningByReq, queuedByReq, blockedByReq, waitByReq := indexLiveByRequest(live)
+
+	for _, w := range live.WaitingForOwner {
+		item := c.buildQuestionAttention(ctx, pName, reqByID[w.RequestID], w)
+		snap.Attention = append(snap.Attention, item)
+		snap.TotalQuestions++
+		po.QuestionCount++
+	}
+	for _, b := range live.Blocked {
+		item := c.buildBlockerAttention(ctx, pName, reqByID[b.RequestID], b)
+		snap.Attention = append(snap.Attention, item)
+		snap.TotalBlockers++
+		po.BlockerCount++
+	}
+
+	for _, req := range r.requests {
+		var rep *store.RequestMetricsReport
+		if req.State != "done" && *metricsBudget > 0 {
+			*metricsBudget--
+			if m, err := c.RequestMetrics(ctx, req.ID); err == nil {
+				rep = &m
+				reqMetricsMap[req.ID] = rep
+			} else {
+				snap.IncompleteMetrics = true
+			}
+		}
+		row := c.buildRequestRow(ctx, pName, req, runningByReq[req.ID], queuedByReq[req.ID], blockedByReq[req.ID], waitByReq[req.ID], rep)
+		if row.TokensIncomplete || row.DurationIncomplete {
+			snap.IncompleteMetrics = true
+		}
+		switch {
+		case req.State == "done":
+			snap.DoneRequests = append(snap.DoneRequests, row)
+			po.DoneCount++
+		case req.State == "todo" && len(runningByReq[req.ID]) == 0 && len(blockedByReq[req.ID]) == 0 && len(waitByReq[req.ID]) == 0:
+			snap.QueuedRequests = append(snap.QueuedRequests, row)
+			po.QueuedCount++
+		default:
+			snap.ActiveRequests = append(snap.ActiveRequests, row)
+			po.ActiveCount++
+		}
+	}
+	snap.Projects = append(snap.Projects, po)
+}
+
+func indexLiveByRequest(live store.LiveMetrics) (
+	running map[string][]store.LiveRunningItem,
+	queued map[string][]store.LiveQueuedItem,
+	blocked map[string][]store.LiveBlockedItem,
+	waiting map[string][]store.LiveOwnerWaitItem,
+) {
+	running = make(map[string][]store.LiveRunningItem)
+	queued = make(map[string][]store.LiveQueuedItem)
+	blocked = make(map[string][]store.LiveBlockedItem)
+	waiting = make(map[string][]store.LiveOwnerWaitItem)
+	for _, x := range live.Running {
+		running[x.RequestID] = append(running[x.RequestID], x)
+	}
+	for _, x := range live.Queued {
+		queued[x.RequestID] = append(queued[x.RequestID], x)
+	}
+	for _, x := range live.Blocked {
+		blocked[x.RequestID] = append(blocked[x.RequestID], x)
+	}
+	for _, x := range live.WaitingForOwner {
+		waiting[x.RequestID] = append(waiting[x.RequestID], x)
+	}
+	return running, queued, blocked, waiting
+}
+
+func (c *Client) resolveCardTitle(ctx context.Context, requestID string, cardID *string) string {
+	if cardID == nil || *cardID == "" {
+		return ""
+	}
+	if title, ok := c.cachedCardTitle(requestID, *cardID); ok {
+		return SanitizeInline(title)
+	}
+	card, err := c.GetCard(ctx, requestID, *cardID)
+	if err != nil || card.Title == "" {
+		return "карточка " + ShortID(*cardID)
+	}
+	return SanitizeInline(card.Title)
+}
+
+func (c *Client) resolveDecisionPreview(ctx context.Context, requestID, decisionID string) string {
+	if d, ok := c.cachedDecision(requestID, decisionID); ok && d.Question != "" {
+		return SanitizeInline(d.Question)
+	}
+	decs, _, err := c.ListDecisionsBounded(ctx, requestID)
+	if err != nil {
+		return ""
+	}
+	for _, d := range decs {
+		if d.ID == decisionID {
+			return SanitizeInline(d.Question)
+		}
+	}
+	return ""
+}
+
+func (c *Client) buildQuestionAttention(ctx context.Context, projectName string, req domain.Request, w store.LiveOwnerWaitItem) AttentionItem {
+	el := w.ElapsedMS
+	return AttentionItem{
+		Key:             "attn:question:" + w.DecisionID,
+		Kind:            AttentionQuestion,
+		ProjectID:       w.ProjectID,
+		ProjectName:     projectName,
+		RequestID:       w.RequestID,
+		RequestGoal:     SanitizeInline(req.Goal),
+		DecisionID:      w.DecisionID,
+		Author:          roleLabelRU(w.Author),
+		QuestionPreview: c.resolveDecisionPreview(ctx, w.RequestID, w.DecisionID),
+		ElapsedMS:       &el,
+		Since:           w.CreatedAt,
+	}
+}
+
+func (c *Client) buildBlockerAttention(ctx context.Context, projectName string, req domain.Request, b store.LiveBlockedItem) AttentionItem {
+	blockerCopy := b.Blocker
+	cardID := ""
+	if b.CardID != nil {
+		cardID = *b.CardID
+	}
+	cardTitle := c.resolveCardTitle(ctx, b.RequestID, b.CardID)
+	return AttentionItem{
+		Key:         "attn:blocker:" + b.RequestID + ":" + b.Participant,
+		Kind:        AttentionBlocker,
+		ProjectID:   b.ProjectID,
+		ProjectName: projectName,
+		RequestID:   b.RequestID,
+		RequestGoal: SanitizeInline(req.Goal),
+		Participant: b.Participant,
+		Role:        roleLabelRU(b.Role),
+		CardID:      cardID,
+		CardTitle:   cardTitle,
+		BlockerKind: blockerKindRU(b.Blocker.Kind),
+		Blocker:     &blockerCopy,
+		ElapsedMS:   b.ElapsedMS,
+		Since:       derefString(b.BlockedSince),
+	}
+}
+
+func (c *Client) buildRequestRow(
+	ctx context.Context,
+	projectName string,
+	req domain.Request,
+	running []store.LiveRunningItem,
+	queued []store.LiveQueuedItem,
+	blocked []store.LiveBlockedItem,
+	waiting []store.LiveOwnerWaitItem,
+	rep *store.RequestMetricsReport,
+) RequestRow {
+	row := RequestRow{
+		Key:            "req:" + req.ID,
+		ProjectID:      req.ProjectID,
+		ProjectName:    projectName,
+		RequestID:      req.ID,
+		Goal:           SanitizeInline(req.Goal),
+		State:          req.State,
+		OpenQuestions:  len(waiting),
+		ActiveBlockers: len(blocked),
+		CreatedAt:      req.CreatedAt,
+	}
+	if req.Result != nil && strings.TrimSpace(req.Result.Summary) != "" {
+		row.HasSummary = true
+		row.SummaryPreview = SanitizeInline(req.Result.Summary)
+	}
+	row.DisplayState, row.Priority = classifyRequestDisplayState(req.State, running, queued, blocked, waiting)
+	row.CurrentTask, row.AgentLabel = c.describeActiveWork(ctx, req, running, queued, blocked, rep)
+	applyRequestRowMetrics(&row, running, blocked, waiting, rep)
+	return row
+}
+
+func classifyRequestDisplayState(
+	state string,
+	running []store.LiveRunningItem,
+	queued []store.LiveQueuedItem,
+	blocked []store.LiveBlockedItem,
+	waiting []store.LiveOwnerWaitItem,
+) (label string, priority int) {
+	if state == "done" {
+		return "Завершён", 50
+	}
+	if len(blocked) > 0 {
+		return "Заблокирован", 10
+	}
+	if len(waiting) > 0 {
+		return "Ждёт ответа", 20
+	}
+	if len(running) > 0 {
+		if running[0].TurnPhase == "setup" {
+			return "Подготовка", 30
+		}
+		return "В работе", 25
+	}
+	if len(queued) > 0 {
+		if queued[0].QueueReason == "setup_retry_backoff" {
+			return "Повтор подготовки", 35
+		}
+		if state == "todo" {
+			return "В очереди", 40
+		}
+		return "Ожидает слот", 36
+	}
+	if state == "todo" {
+		return "В очереди", 45
+	}
+	return "В работе", 38
+}
+
+func (c *Client) describeActiveWork(
+	ctx context.Context,
+	req domain.Request,
+	running []store.LiveRunningItem,
+	queued []store.LiveQueuedItem,
+	blocked []store.LiveBlockedItem,
+	rep *store.RequestMetricsReport,
+) (taskLabel, agentLabel string) {
+	if len(running) > 0 {
+		r := running[0]
+		taskLabel = c.taskLabelForParticipant(ctx, req.ID, r.Role, r.CardID, r.CardStage)
+		agentLabel = formatAgentSpec(r.Role, r.Adapter, r.ConfiguredModel)
+		return taskLabel, agentLabel
+	}
+	if len(blocked) > 0 {
+		b := blocked[0]
+		taskLabel = c.taskLabelForParticipant(ctx, req.ID, b.Role, b.CardID, b.CardStage)
+		agentLabel = formatAgentSpec(b.Role, b.Blocker.Adapter, b.Blocker.ConfiguredModel)
+		return taskLabel, agentLabel
+	}
+	if len(queued) > 0 {
+		q := queued[0]
+		taskLabel = c.taskLabelForParticipant(ctx, req.ID, q.Role, q.CardID, q.CardStage)
+		agentLabel = roleLabelRU(q.Role)
+		return taskLabel, agentLabel
+	}
+	switch {
+	case rep != nil && len(rep.Cards) > 0:
+		done := 0
+		for _, card := range rep.Cards {
+			if card.State == "done" {
+				done++
+			}
+		}
+		taskLabel = fmt.Sprintf("Карточки: %d/%d", done, len(rep.Cards))
+	case req.State == "todo":
+		taskLabel = "Ожидает запуска"
+	default:
+		taskLabel = "—"
+	}
+	if rep != nil && len(rep.Agents) > 0 {
+		g := rep.Agents[len(rep.Agents)-1]
+		agentLabel = formatAgentSpec(g.Key.Role, g.Key.Adapter, g.Key.ConfiguredModel)
+	} else {
+		agentLabel = "—"
+	}
+	return taskLabel, agentLabel
+}
+
+func (c *Client) taskLabelForParticipant(ctx context.Context, reqID, role string, cardID, cardStage *string) string {
+	if cardID != nil && *cardID != "" {
+		title := c.resolveCardTitle(ctx, reqID, cardID)
+		if cardStage != nil && *cardStage != "" {
+			return fmt.Sprintf("%s (%s)", title, cardStageRU(*cardStage))
+		}
+		return title
+	}
+	if role == domain.Coordinator {
+		return "Координатор"
+	}
+	return "—"
+}
+
+func applyRequestRowMetrics(
+	row *RequestRow,
+	running []store.LiveRunningItem,
+	blocked []store.LiveBlockedItem,
+	waiting []store.LiveOwnerWaitItem,
+	rep *store.RequestMetricsReport,
+) {
+	if rep != nil {
+		if rep.Flow.OpenElapsedMS != nil {
+			row.ElapsedMS = rep.Flow.OpenElapsedMS
+		} else if rep.Flow.LeadTimeMS != nil {
+			row.ElapsedMS = rep.Flow.LeadTimeMS
+		}
+		row.ActiveMS = rep.Effort.Total.TotalMS
+		if rep.Effort.Total.UnknownDurationTurns > 0 {
+			row.DurationIncomplete = true
+		}
+		tok := rep.Usage.TotalTokens
+		row.TokensOverflow = tok.Overflow
+		if tok.Total != nil {
+			v := *tok.Total
+			row.TokensTotal = &v
+			row.TokensKnown = true
+		}
+		if tok.MissingTurns > 0 {
+			row.TokensIncomplete = true
+		}
+		return
+	}
+	switch {
+	case len(running) > 0 && running[0].ElapsedMS != nil:
+		row.ElapsedMS = running[0].ElapsedMS
+	case len(blocked) > 0 && blocked[0].ElapsedMS != nil:
+		row.ElapsedMS = blocked[0].ElapsedMS
+	case len(waiting) > 0:
+		el := waiting[0].ElapsedMS
+		row.ElapsedMS = &el
+	}
+}
+
+func sortOverview(snap *OverviewSnapshot) {
+	slices.SortFunc(snap.Attention, func(a, b AttentionItem) int {
+		if a.Kind != b.Kind {
+			if a.Kind == AttentionQuestion {
+				return -1
+			}
+			return 1
+		}
+		ea := int64(-1)
+		eb := int64(-1)
+		if a.ElapsedMS != nil {
+			ea = *a.ElapsedMS
+		}
+		if b.ElapsedMS != nil {
+			eb = *b.ElapsedMS
+		}
+		if ea != eb {
+			if ea > eb {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Key, b.Key)
+	})
+
+	sortReqRows := func(rows []RequestRow, newestFirst bool) {
+		slices.SortFunc(rows, func(a, b RequestRow) int {
+			if !newestFirst && a.Priority != b.Priority {
+				return a.Priority - b.Priority
+			}
+			if a.CreatedAt != b.CreatedAt {
+				if newestFirst {
+					return strings.Compare(b.CreatedAt, a.CreatedAt)
+				}
+				return strings.Compare(a.CreatedAt, b.CreatedAt)
+			}
+			return strings.Compare(a.RequestID, b.RequestID)
+		})
+	}
+	sortReqRows(snap.ActiveRequests, false)
+	sortReqRows(snap.QueuedRequests, false)
+	sortReqRows(snap.DoneRequests, true)
+}
+
+// FetchAttentionDetail loads full on-demand details for a selected question or blocker.
+func (c *Client) FetchAttentionDetail(ctx context.Context, item AttentionItem) AttentionDetail {
+	detail := AttentionDetail{
+		Item:   item,
+		Loaded: true,
+	}
+	if item.Kind == AttentionQuestion {
+		decs, clipped, err := c.ListDecisionsBounded(ctx, item.RequestID)
+		if err != nil {
+			detail.LoadError = formatLoadErrorRU(err)
+			return detail
+		}
+		detail.HistoryClipped = clipped
+		for i := range decs {
+			if decs[i].ID == item.DecisionID {
+				d := decs[i]
+				detail.Decision = &d
+				detail.Resolved = strings.TrimSpace(d.Choice) != ""
+				break
+			}
+		}
+		if detail.Decision == nil {
+			detail.LoadError = "Вопрос не найден в ограниченной выборке решений запроса"
+		}
+		return detail
+	}
+
+	// Blocker detail: refresh request metrics, bounded channel notices, and bounded reviews.
+	if rep, err := c.RequestMetrics(ctx, item.RequestID); err == nil {
+		stillBlocked := false
+		for _, b := range rep.Live.Blocked {
+			if b.Participant == item.Participant {
+				stillBlocked = true
+				bc := b.Blocker
+				detail.Item.Blocker = &bc
+				detail.Item.BlockerKind = blockerKindRU(b.Blocker.Kind)
+				detail.Item.ElapsedMS = b.ElapsedMS
+				detail.Item.Since = derefString(b.BlockedSince)
+				break
+			}
+		}
+		if !stillBlocked {
+			detail.Resolved = true
+		}
+	} else {
+		detail.LoadError = formatLoadErrorRU(err)
+	}
+	if msgs, clipped, err := c.ListChannelBounded(ctx, item.RequestID); err == nil {
+		if clipped {
+			detail.HistoryClipped = true
+		}
+		detail.ChannelNotice = latestArteldNotice(msgs, item.Participant)
+	}
+	if reviews, clipped, err := c.ListReviewsBounded(ctx, item.RequestID); err == nil {
+		if clipped {
+			detail.HistoryClipped = true
+		}
+		if len(reviews) > 0 {
+			rv := reviews[len(reviews)-1]
+			detail.LatestReview = &rv
+		}
+	}
+	return detail
+}
+
+// FetchRequestDetail loads full on-demand details for one request (cards, decisions, metrics, summary).
+func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName string) RequestDetail {
+	detail := RequestDetail{
+		RequestID:   requestID,
+		ProjectName: projectName,
+		Loaded:      true,
+	}
+	req, err := c.GetRequest(ctx, requestID)
+	if err != nil {
+		detail.LoadError = formatLoadErrorRU(err)
+		return detail
+	}
+	detail.Request = &req
+
+	if rep, err := c.RequestMetrics(ctx, requestID); err == nil {
+		detail.Metrics = &rep
+	}
+	if cards, clipped, err := c.ListCardsBounded(ctx, requestID); err == nil {
+		detail.Cards = cards
+		if clipped {
+			detail.HistoryClipped = true
+		}
+	}
+	if decs, clipped, err := c.ListDecisionsBounded(ctx, requestID); err == nil {
+		detail.Decisions = decs
+		if clipped {
+			detail.HistoryClipped = true
+		}
+	}
+	if reviews, clipped, err := c.ListReviewsBounded(ctx, requestID); err == nil {
+		detail.Reviews = reviews
+		if clipped {
+			detail.HistoryClipped = true
+		}
+	}
+	hasBlock := detail.Metrics != nil && len(detail.Metrics.Live.Blocked) > 0
+	if hasBlock || len(detail.Reviews) > 0 {
+		if msgs, clipped, err := c.ListChannelBounded(ctx, requestID); err == nil {
+			if clipped {
+				detail.HistoryClipped = true
+			}
+			detail.ChannelNotice = latestArteldNotice(msgs, "")
+		}
+	}
+	return detail
+}
+
+func latestArteldNotice(msgs []domain.ChannelMessage, participant string) string {
+	fallback := ""
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Author != "arteld" {
+			continue
+		}
+		clean := SanitizeMultiline(m.Text)
+		if clean == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = clean
+		}
+		if participant != "" && strings.Contains(clean, participant) {
+			return clean
+		}
+	}
+	return fallback
+}
+
+func formatLoadErrorRU(err error) string {
+	switch {
+	case errors.Is(err, ErrUnauthorized):
+		return "Ошибка авторизации (HTTP 401): проверьте --token-file"
+	case errors.Is(err, ErrNotFound):
+		return "Запись не найдена на сервере (HTTP 404)"
+	default:
+		return "Не удалось загрузить данные с arteld"
+	}
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func formatAgentSpec(role string, adapter, model *string) string {
+	r := roleLabelRU(role)
+	ad := SanitizeInline(derefString(adapter))
+	mo := SanitizeInline(derefString(model))
+	switch {
+	case ad != "" && mo != "":
+		return fmt.Sprintf("%s · %s/%s", r, ad, mo)
+	case mo != "":
+		return fmt.Sprintf("%s · %s", r, mo)
+	case ad != "":
+		return fmt.Sprintf("%s · %s", r, ad)
+	case r != "":
+		return r
+	default:
+		return "—"
+	}
+}
+
+func roleLabelRU(role string) string {
+	switch role {
+	case domain.Coordinator:
+		return "коорд"
+	case "developer":
+		return "разраб"
+	case domain.RequestOwner:
+		return "владелец"
+	default:
+		if isCanonicalUUID(role) {
+			return "разраб " + ShortID(role)
+		}
+		s := SanitizeInline(role)
+		if s == "" {
+			return "агент"
+		}
+		return s
+	}
+}
+
+func cardStageRU(stage string) string {
+	switch stage {
+	case "planned":
+		return "запланирована"
+	case "development":
+		return "разработка"
+	case "review":
+		return "ревью"
+	case "testing":
+		return "проверка"
+	case "pull_request":
+		return "PR"
+	case "release":
+		return "релиз"
+	case "done":
+		return "готова"
+	default:
+		return SanitizeInline(stage)
+	}
+}
+
+func requestStateRU(state string) string {
+	switch state {
+	case "todo":
+		return "в очереди"
+	case "in_progress":
+		return "в работе"
+	case "done":
+		return "завершён"
+	default:
+		return SanitizeInline(state)
+	}
+}
+
+func blockerKindRU(kind string) string {
+	switch kind {
+	case "timeout":
+		return "таймаут хода агента"
+	case "setup_failure":
+		return "ошибка подготовки адаптера"
+	case "stalled":
+		return "агент завис без прогресса"
+	case "turn_interrupted":
+		return "ход прерван"
+	case "daemon_restart":
+		return "перезапуск демона во время хода"
+	case "assignment_blocked":
+		return "назначение заблокировано"
+	default:
+		s := SanitizeInline(kind)
+		if s == "" {
+			return "блокировка"
+		}
+		return s
+	}
+}
+
+func reviewStateRU(state domain.RequestReviewState) string {
+	switch state {
+	case domain.RequestReviewPending:
+		return "в очереди"
+	case domain.RequestReviewRunning:
+		return "выполняется"
+	case domain.RequestReviewPassed:
+		return "пройдено"
+	case domain.RequestReviewFailed:
+		return "есть замечания"
+	case domain.RequestReviewDegraded:
+		return "неполный отчёт"
+	case domain.RequestReviewError:
+		return "ошибка ревью"
+	case domain.RequestReviewInterrupted:
+		return "ревью прервано"
+	default:
+		return SanitizeInline(string(state))
+	}
+}

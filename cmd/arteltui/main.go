@@ -1,0 +1,178 @@
+// arteltui is a standalone read-only Russian terminal overview for Artel.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/tui"
+)
+
+const (
+	defaultEndpoint   = "http://127.0.0.1:7331"
+	defaultRefresh    = 2 * time.Second
+	minRefresh        = 100 * time.Millisecond
+	maxRefresh        = 60 * time.Second
+	arteltuiVersion   = "arteltui 0.1.0-dev"
+	arteltuiUsageText = `Использование: arteltui [--endpoint URL] [--token-file PATH] [--refresh DURATION] | --help | --version
+
+Общий TUI-обзор всех проектов одного локального arteld (только наблюдение по HTTP).
+Управление запросами, ответы владельца и разблокировка остаются в artelctl.
+
+Флаги:
+  --endpoint URL       Адрес локального arteld (по умолчанию ARTEL_ENDPOINT или http://127.0.0.1:7331)
+  --token-file PATH    Файл токена владельца (по умолчанию ARTEL_TOKEN_FILE или XDG owner token)
+  --refresh DURATION   Период автообновления от 100ms до 60s (по умолчанию 2s)
+  --help, -h           Показать эту справку
+  --version            Показать версию
+
+Клавиши:
+  ↑ / ↓, j / k         Выбор элемента или прокрутка деталей
+  Tab                  Переход между блоком внимания и лентой запросов
+  Enter                Открыть вопрос/блокировку/запрос; из вопроса или блокировки перейти к запросу
+  c                    Раскрыть или свернуть завершённые запросы
+  o                    Из деталей запроса открыть его открытый вопрос или блокировку
+  Esc / Backspace      Вернуться назад с сохранением контекста
+  r                    Принудительно обновить данные
+  ?                    Справка по клавишам
+  q / Ctrl+C           Выход с восстановлением терминала (очередь и агенты продолжают работу)`
+)
+
+type cliOptions struct {
+	endpoint  string
+	tokenFile string
+	refresh   time.Duration
+}
+
+func parseArgs(args []string, out io.Writer) (opts cliOptions, handled bool, code int, errMsg string) {
+	if len(args) == 1 {
+		switch args[0] {
+		case "--help", "-h":
+			_, _ = fmt.Fprintln(out, arteltuiUsageText)
+			return opts, true, 0, ""
+		case "--version":
+			_, _ = fmt.Fprintln(out, arteltuiVersion)
+			return opts, true, 0, ""
+		}
+	}
+
+	opts = cliOptions{
+		endpoint: defaultEndpoint,
+		refresh:  defaultRefresh,
+	}
+	fs := flag.NewFlagSet("arteltui", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&opts.endpoint, "endpoint", defaultEndpoint, "local daemon URL")
+	fs.StringVar(&opts.tokenFile, "token-file", "", "private owner credential file")
+	fs.DurationVar(&opts.refresh, "refresh", defaultRefresh, "refresh interval")
+
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		_, _ = fmt.Fprintln(out, arteltuiUsageText)
+		return opts, true, 0, ""
+	} else if err != nil || fs.NArg() != 0 {
+		return opts, false, 2, "некорректные аргументы (используйте --help)"
+	}
+
+	var endpointSet, tokenSet bool
+	var emptyFlag string
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "endpoint":
+			endpointSet = true
+		case "token-file":
+			tokenSet = true
+		}
+		if emptyFlag == "" && f.Value.String() == "" {
+			emptyFlag = f.Name
+		}
+	})
+	if emptyFlag != "" {
+		return opts, false, 2, "флаг --" + emptyFlag + " требует непустое значение"
+	}
+
+	if !endpointSet {
+		if env := strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")); env != "" {
+			opts.endpoint = env
+		}
+	}
+	if !tokenSet {
+		if env := strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE")); env != "" {
+			opts.tokenFile = env
+		}
+	}
+
+	if local.Endpoint(opts.endpoint) != nil {
+		return opts, false, 2, "некорректный --endpoint (ожидается http://127.0.0.1:<port>)"
+	}
+	if opts.refresh < minRefresh || opts.refresh > maxRefresh {
+		return opts, false, 2, "некорректный --refresh (допустимо от 100ms до 60s)"
+	}
+	return opts, false, 0, ""
+}
+
+func run(args []string, in, out *os.File, errOut io.Writer) int {
+	opts, handled, code, errMsg := parseArgs(args, out)
+	if handled {
+		return code
+	}
+	if errMsg != "" {
+		_, _ = fmt.Fprintln(errOut, "arteltui:", errMsg)
+		return code
+	}
+
+	paths, err := local.Resolve("", opts.tokenFile)
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, "arteltui: локальные пути недоступны")
+		return 1
+	}
+	token, err := local.ReadToken(paths.TokenFile)
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, "arteltui: файл токена владельца недоступен или небезопасен")
+		return 1
+	}
+
+	client, err := tui.NewClient(opts.endpoint, token)
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, "arteltui: не удалось создать HTTP-клиент")
+		return 1
+	}
+	defer client.Close()
+
+	term, err := tui.OpenTerminal(in, out)
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, "arteltui:", err.Error())
+		return 1
+	}
+	defer func() {
+		_ = term.Restore()
+	}()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+
+	resizeCh := make(chan os.Signal, 4)
+	signal.Notify(resizeCh, syscall.SIGWINCH)
+	defer signal.Stop(resizeCh)
+
+	keys := tui.StartKeyReader(in)
+	if err := tui.Run(ctx, client, term, keys, resizeCh, tui.RunConfig{
+		RefreshInterval: opts.refresh,
+	}); err != nil {
+		_, _ = fmt.Fprintln(errOut, "arteltui:", err.Error())
+		return 1
+	}
+	return 0
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}

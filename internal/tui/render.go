@@ -1,0 +1,931 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	ansiReset   = "\x1b[0m"
+	ansiBold    = "\x1b[1m"
+	ansiDim     = "\x1b[2m"
+	ansiReverse = "\x1b[7m"
+	ansiRed     = "\x1b[31m"
+	ansiGreen   = "\x1b[32m"
+	ansiYellow  = "\x1b[33m"
+	ansiCyan    = "\x1b[36m"
+	ansiBoldRed = "\x1b[1;31m"
+	ansiBoldYel = "\x1b[1;33m"
+	ansiBoldCyn = "\x1b[1;36m"
+	ansiBoldGrn = "\x1b[1;32m"
+)
+
+type styledLine struct {
+	text  string
+	style string
+	key   string
+}
+
+// Render renders the complete screen frame with ANSI escape codes clipped strictly
+// to width x height terminal cells.
+func Render(s *State, width, height int, now time.Time) string {
+	lines := buildScreenLines(s, width, height, now)
+	var b strings.Builder
+	b.Grow(len(lines) * (width + 16))
+	b.WriteString("\x1b[H")
+	for i, line := range lines {
+		fitted := PadRight(SanitizePreservingSpaces(line.text), width)
+		if line.style != "" {
+			b.WriteString(line.style)
+			b.WriteString(fitted)
+			b.WriteString(ansiReset)
+		} else {
+			b.WriteString(fitted)
+		}
+		if i < len(lines)-1 {
+			b.WriteString("\r\n")
+		}
+	}
+	return b.String()
+}
+
+// RenderPlainLines renders the screen without ANSI color sequences for
+// deterministic assertions in tests.
+func RenderPlainLines(s *State, width, height int, now time.Time) []string {
+	lines := buildScreenLines(s, width, height, now)
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		out[i] = strings.TrimRight(Truncate(SanitizePreservingSpaces(line.text), width), " ")
+	}
+	return out
+}
+
+func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
+	if width < 20 {
+		width = 20
+	}
+	if height < 8 {
+		height = 8
+	}
+	header := renderHeader(s, width, now)
+	footer := renderFooter(s)
+	bodyHeight := height - len(header) - 1
+	if bodyHeight < 1 {
+		bodyHeight = 1
+	}
+
+	cur := s.CurrentView()
+	var body []styledLine
+	switch cur.Kind {
+	case ViewHelp:
+		body = renderHelpBody(width, bodyHeight)
+	case ViewAttention:
+		body = renderAttentionDetailBody(s, cur, width, bodyHeight)
+	case ViewRequest:
+		body = renderRequestDetailBody(s, cur, width, bodyHeight)
+	default:
+		body = renderMainBody(s, width, bodyHeight)
+	}
+
+	out := make([]styledLine, 0, height)
+	out = append(out, header...)
+	for len(body) < bodyHeight {
+		body = append(body, styledLine{})
+	}
+	if len(body) > bodyHeight {
+		body = body[:bodyHeight]
+	}
+	out = append(out, body...)
+	out = append(out, footer)
+	return out
+}
+
+func renderHeader(s *State, width int, now time.Time) []styledLine {
+	title := "Artel — обзор всех проектов"
+	badge, badgeStyle := headerStatusBadge(s, now)
+	gap := width - DisplayWidth(title) - DisplayWidth(badge)
+	if gap < 1 {
+		gap = 1
+	}
+	line1 := title + strings.Repeat(" ", gap) + badge
+
+	metaParts := []string{
+		"только наблюдение",
+		"HTTP: " + SanitizeInline(s.Endpoint),
+	}
+	if s.HasSnapshot {
+		if s.Snapshot.IncompleteMetrics {
+			metaParts = append(metaParts, "неполные метрики")
+		}
+		if s.Snapshot.HistoryTruncated {
+			metaParts = append(metaParts, "показана часть истории")
+		}
+	}
+	line2 := strings.Join(metaParts, " · ")
+
+	lines := []styledLine{
+		{text: line1, style: badgeStyle},
+		{text: line2, style: ansiDim},
+	}
+	if s.Status == StatusDisconnected || s.Status == StatusAuthError {
+		banner := s.LastError
+		if s.HasSnapshot && !s.Snapshot.FetchedAt.IsZero() && s.Status == StatusDisconnected {
+			banner += fmt.Sprintf(" (показаны прежние данные от %s)", s.Snapshot.FetchedAt.Format("15:04:05"))
+		}
+		lines = append(lines, styledLine{text: " ! " + banner, style: ansiBoldRed})
+	}
+	return lines
+}
+
+func headerStatusBadge(s *State, now time.Time) (string, string) {
+	switch s.Status {
+	case StatusLoading:
+		return "[Загрузка…]", ansiBoldYel
+	case StatusAuthError:
+		return "[Ошибка доступа 401]", ansiBoldRed
+	case StatusDisconnected:
+		return "[Связь потеряна]", ansiBoldRed
+	case StatusFresh:
+		if !s.HasSnapshot {
+			return "[Ожидание данных]", ansiBoldYel
+		}
+		totalReqs := len(s.Snapshot.ActiveRequests) + len(s.Snapshot.QueuedRequests) + len(s.Snapshot.DoneRequests)
+		ts := s.Snapshot.FetchedAt.Format("15:04:05")
+		age := ""
+		if !s.Snapshot.FetchedAt.IsZero() && now.After(s.Snapshot.FetchedAt) {
+			sec := int(now.Sub(s.Snapshot.FetchedAt).Seconds())
+			if sec >= 1 {
+				age = fmt.Sprintf(" (%dс)", sec)
+			}
+		}
+		if len(s.Snapshot.Projects) == 0 || totalReqs == 0 {
+			return fmt.Sprintf("[Нет данных · %s%s]", ts, age), ansiBoldCyn
+		}
+		if s.Snapshot.IncompleteMetrics {
+			return fmt.Sprintf("[Свежие · неполн. · %s%s]", ts, age), ansiBoldYel
+		}
+		return fmt.Sprintf("[Свежие · %s%s]", ts, age), ansiBoldGrn
+	default:
+		return "[Загрузка…]", ansiBoldYel
+	}
+}
+
+func renderFooter(s *State) styledLine {
+	cur := s.CurrentView()
+	switch cur.Kind {
+	case ViewHelp:
+		return styledLine{text: " Esc/Enter закрыть справку · q выход", style: ansiReverse}
+	case ViewAttention:
+		return styledLine{text: " ↑/↓ прокрутка · Enter детали запроса · Esc назад · r обновить · q выход", style: ansiReverse}
+	case ViewRequest:
+		extra := ""
+		if cur.Request != nil {
+			if _, ok := s.findAttentionForRequest(cur.Request.RequestID); ok {
+				extra = " · o вопрос/блок"
+			}
+		}
+		return styledLine{text: " ↑/↓ прокрутка" + extra + " · Esc назад · r обновить · q выход", style: ansiReverse}
+	default:
+		return styledLine{text: " ↑/↓ выбор · Tab внимание/лента · Enter открыть · c завершённые · r обновить · ? справка · q выход", style: ansiReverse}
+	}
+}
+
+func renderMainBody(s *State, width, bodyHeight int) []styledLine {
+	if s.Status == StatusLoading && !s.HasSnapshot {
+		return []styledLine{
+			{},
+			{text: "  Загрузка состояния проектов и запросов с arteld…", style: ansiYellow},
+			{text: "  Режим наблюдения: изменения выполняются через artelctl.", style: ansiDim},
+		}
+	}
+	if !s.HasSnapshot {
+		return []styledLine{
+			{},
+			{text: "  Нет данных от arteld. Ожидание автоматического восстановления связи…", style: ansiRed},
+		}
+	}
+
+	pinned := renderPinnedAttention(s, width, bodyHeight)
+	projStrip := renderProjectsStrip(s, width)
+	sep := styledLine{text: strings.Repeat("─", width), style: ansiDim}
+
+	topLines := make([]styledLine, 0, len(pinned)+len(projStrip)+1)
+	topLines = append(topLines, pinned...)
+	topLines = append(topLines, sep)
+	topLines = append(topLines, projStrip...)
+
+	feedHeight := bodyHeight - len(topLines)
+	if feedHeight < 2 {
+		if len(topLines) > bodyHeight-2 && bodyHeight >= 4 {
+			topLines = topLines[:bodyHeight-2]
+			feedHeight = 2
+		} else {
+			return topLines
+		}
+	}
+
+	feedLines := renderFeedSection(s, width, feedHeight)
+	out := make([]styledLine, 0, len(topLines)+len(feedLines))
+	out = append(out, topLines...)
+	out = append(out, feedLines...)
+	return out
+}
+
+func renderPinnedAttention(s *State, width, bodyHeight int) []styledLine {
+	hdr := fmt.Sprintf(" ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ — Вопросы владельцу: %d | Блокировки: %d",
+		s.Snapshot.TotalQuestions, s.Snapshot.TotalBlockers)
+	hdrStyle := ansiBoldCyn
+	if s.Snapshot.TotalBlockers > 0 {
+		hdrStyle = ansiBoldRed
+	} else if s.Snapshot.TotalQuestions > 0 {
+		hdrStyle = ansiBoldYel
+	}
+	lines := []styledLine{{text: hdr, style: hdrStyle}}
+	if len(s.Snapshot.Attention) == 0 {
+		lines = append(lines, styledLine{text: "  Вопросов владельцу и блокировок нет.", style: ansiDim})
+		return lines
+	}
+
+	maxItems := min(5, max(1, bodyHeight/3))
+	selectedIdx := -1
+	for i, item := range s.Snapshot.Attention {
+		if item.Key == s.SelectedKey {
+			selectedIdx = i
+			break
+		}
+	}
+	start := 0
+	if selectedIdx >= maxItems {
+		start = selectedIdx - maxItems + 1
+	}
+	end := min(len(s.Snapshot.Attention), start+maxItems)
+
+	for i := start; i < end; i++ {
+		item := s.Snapshot.Attention[i]
+		selected := item.Key == s.SelectedKey
+		lines = append(lines, formatAttentionLine(item, selected, width))
+	}
+	if end < len(s.Snapshot.Attention) || start > 0 {
+		lines = append(lines, styledLine{
+			text:  fmt.Sprintf("  … показаны %d–%d из %d (используйте ↑/↓ или Tab)", start+1, end, len(s.Snapshot.Attention)),
+			style: ansiDim,
+		})
+	}
+	return lines
+}
+
+func formatAttentionLine(item AttentionItem, selected bool, width int) styledLine {
+	prefix := "  "
+	if selected {
+		prefix = "> "
+	}
+	tag := "[Вопрос]"
+	style := ansiYellow
+	summary := item.QuestionPreview
+	if summary == "" {
+		summary = item.RequestGoal
+	}
+	if item.Kind == AttentionBlocker {
+		tag = "[Блокировка]"
+		style = ansiRed
+		target := item.Role
+		if item.CardTitle != "" {
+			target = item.CardTitle
+		}
+		summary = fmt.Sprintf("%s: %s", target, item.BlockerKind)
+	}
+	dur := FormatDurationMS(item.ElapsedMS)
+	right := " · " + dur
+	leftBase := fmt.Sprintf("%s%s [%s] ", prefix, tag, item.ProjectName)
+	avail := width - DisplayWidth(leftBase) - DisplayWidth(right)
+	if avail < 10 {
+		avail = 10
+	}
+	text := leftBase + Truncate(summary, avail) + right
+	if selected {
+		style = ansiReverse
+	}
+	return styledLine{text: text, style: style, key: item.Key}
+}
+
+func renderProjectsStrip(s *State, width int) []styledLine {
+	if len(s.Snapshot.Projects) == 0 {
+		return []styledLine{{text: " Проекты (0): активных проектов нет (добавьте через artelctl projects register)", style: ansiDim}}
+	}
+	parts := make([]string, 0, len(s.Snapshot.Projects))
+	emptyCount := 0
+	for _, p := range s.Snapshot.Projects {
+		if p.Empty {
+			emptyCount++
+			parts = append(parts, fmt.Sprintf("%s (пуст)", p.Name))
+			continue
+		}
+		var flags []string
+		if p.ActiveCount > 0 {
+			flags = append(flags, fmt.Sprintf("акт:%d", p.ActiveCount))
+		}
+		if p.QueuedCount > 0 {
+			flags = append(flags, fmt.Sprintf("оч:%d", p.QueuedCount))
+		}
+		if p.QuestionCount > 0 {
+			flags = append(flags, fmt.Sprintf("вопр:%d", p.QuestionCount))
+		}
+		if p.BlockerCount > 0 {
+			flags = append(flags, fmt.Sprintf("блок:%d", p.BlockerCount))
+		}
+		if len(flags) == 0 && p.DoneCount > 0 {
+			flags = append(flags, fmt.Sprintf("заверш:%d", p.DoneCount))
+		}
+		if p.MetricsFailed {
+			flags = append(flags, "метрики н/д")
+		}
+		parts = append(parts, fmt.Sprintf("%s (%s)", p.Name, strings.Join(flags, ", ")))
+	}
+	head := fmt.Sprintf(" Проекты (%d", len(s.Snapshot.Projects))
+	if emptyCount > 0 {
+		head += fmt.Sprintf(", пустых: %d", emptyCount)
+	}
+	head += "): "
+	full := head + strings.Join(parts, " · ")
+	wrapped := WrapText(full, width)
+	if len(wrapped) > 2 {
+		wrapped = []string{wrapped[0], Truncate(wrapped[1], width-1) + "…"}
+	}
+	out := make([]styledLine, len(wrapped))
+	for i, w := range wrapped {
+		out[i] = styledLine{text: w, style: ansiCyan}
+	}
+	return out
+}
+
+func renderFeedSection(s *State, width, feedHeight int) []styledLine {
+	var all []styledLine
+	totalReqs := len(s.Snapshot.ActiveRequests) + len(s.Snapshot.QueuedRequests) + len(s.Snapshot.DoneRequests)
+	if totalReqs == 0 {
+		all = append(all, styledLine{text: " ЛЕНТА ЗАПРОСОВ", style: ansiBold})
+		all = append(all, styledLine{text: "  Запросов нет. Создайте запрос через artelctl requests create.", style: ansiDim})
+		return all
+	}
+
+	all = append(all, styledLine{
+		text:  fmt.Sprintf(" АКТИВНЫЕ (%d)", len(s.Snapshot.ActiveRequests)),
+		style: ansiBoldGrn,
+	})
+	if len(s.Snapshot.ActiveRequests) == 0 {
+		all = append(all, styledLine{text: "  Нет активных запросов.", style: ansiDim})
+	} else {
+		for _, r := range s.Snapshot.ActiveRequests {
+			all = append(all, formatActiveRequestLines(r, r.Key == s.SelectedKey, width)...)
+		}
+	}
+
+	all = append(all, styledLine{
+		text:  fmt.Sprintf(" ОЧЕРЕДЬ (%d)", len(s.Snapshot.QueuedRequests)),
+		style: ansiBoldCyn,
+	})
+	if len(s.Snapshot.QueuedRequests) == 0 {
+		all = append(all, styledLine{text: "  Очередь пуста.", style: ansiDim})
+	} else {
+		for _, r := range s.Snapshot.QueuedRequests {
+			all = append(all, formatCompactRequestLine(r, r.Key == s.SelectedKey, width))
+		}
+	}
+
+	if len(s.Snapshot.DoneRequests) > 0 {
+		marker := "▸"
+		hint := "Enter/c — раскрыть"
+		if s.DoneExpanded {
+			marker = "▾"
+			hint = "Enter/c — свернуть"
+		}
+		sel := s.SelectedKey == "toggle:done"
+		prefix := " "
+		style := ansiDim
+		if sel {
+			prefix = ">"
+			style = ansiReverse
+		}
+		all = append(all, styledLine{
+			text:  fmt.Sprintf("%s %s ЗАВЕРШЁННЫЕ (%d) — %s", prefix, marker, len(s.Snapshot.DoneRequests), hint),
+			style: style,
+			key:   "toggle:done",
+		})
+		if s.DoneExpanded {
+			for _, r := range s.Snapshot.DoneRequests {
+				all = append(all, formatDoneRequestLine(r, r.Key == s.SelectedKey, width))
+			}
+		}
+	}
+
+	return clipToSelectedWindow(all, s.SelectedKey, feedHeight)
+}
+
+func formatActiveRequestLines(r RequestRow, selected bool, width int) []styledLine {
+	prefix := "  "
+	if selected {
+		prefix = "> "
+	}
+	stateBadge := "[" + r.DisplayState + "]"
+	right := " " + stateBadge
+	leftHead := fmt.Sprintf("%s[%s] ", prefix, r.ProjectName)
+	avail := width - DisplayWidth(leftHead) - DisplayWidth(right)
+	if avail < 10 {
+		avail = 10
+	}
+	line1Text := leftHead + Truncate(r.Goal, avail) + right
+
+	style1 := requestRowStyle(r)
+	if selected {
+		style1 = ansiReverse
+	}
+
+	timeText := FormatDurationMS(r.ElapsedMS)
+	if r.DurationIncomplete {
+		timeText += "*"
+	}
+	tokText := FormatTokens(r.TokensTotal, r.TokensKnown, r.TokensIncomplete, r.TokensOverflow)
+	metricsTail := fmt.Sprintf(" · %s · ток:%s", timeText, tokText)
+	leftBudget := width - 4 - DisplayWidth(metricsTail)
+	var line2Text string
+	if leftBudget >= 24 {
+		rawTask := "Задача: " + r.CurrentTask
+		rawAgent := "Агент: " + r.AgentLabel
+		avail := leftBudget - 3 // separator " · "
+		taskW := DisplayWidth(rawTask)
+		agentW := DisplayWidth(rawAgent)
+		if taskW+agentW <= avail {
+			line2Text = "    " + rawTask + " · " + rawAgent + metricsTail
+		} else {
+			half := avail / 2
+			taskBudget := min(taskW, half)
+			agentBudget := avail - taskBudget
+			if agentW < agentBudget {
+				agentBudget = agentW
+				taskBudget = avail - agentBudget
+			}
+			line2Text = "    " + Truncate(rawTask, max(8, taskBudget)) + " · " + Truncate(rawAgent, max(8, agentBudget)) + metricsTail
+		}
+	} else {
+		line2Text = fmt.Sprintf("    %s · %s · %s", r.CurrentTask, timeText, tokText)
+	}
+
+	return []styledLine{
+		{text: line1Text, style: style1, key: r.Key},
+		{text: line2Text, style: ansiDim, key: r.Key},
+	}
+}
+
+func formatCompactRequestLine(r RequestRow, selected bool, width int) styledLine {
+	prefix := "  "
+	if selected {
+		prefix = "> "
+	}
+	right := fmt.Sprintf(" [%s · %s]", r.DisplayState, FormatDurationMS(r.ElapsedMS))
+	left := fmt.Sprintf("%s[%s] ", prefix, r.ProjectName)
+	avail := width - DisplayWidth(left) - DisplayWidth(right)
+	if avail < 10 {
+		avail = 10
+	}
+	style := ""
+	if selected {
+		style = ansiReverse
+	}
+	return styledLine{
+		text:  left + Truncate(r.Goal, avail) + right,
+		style: style,
+		key:   r.Key,
+	}
+}
+
+func formatDoneRequestLine(r RequestRow, selected bool, width int) styledLine {
+	prefix := "  "
+	if selected {
+		prefix = "> "
+	}
+	summaryTag := "без итога"
+	if r.HasSummary {
+		summaryTag = "итог"
+	}
+	right := fmt.Sprintf(" [Завершён · %s]", summaryTag)
+	left := fmt.Sprintf("%s[%s] ", prefix, r.ProjectName)
+	avail := width - DisplayWidth(left) - DisplayWidth(right)
+	if avail < 10 {
+		avail = 10
+	}
+	style := ansiDim
+	if selected {
+		style = ansiReverse
+	}
+	return styledLine{
+		text:  left + Truncate(r.Goal, avail) + right,
+		style: style,
+		key:   r.Key,
+	}
+}
+
+func requestRowStyle(r RequestRow) string {
+	switch {
+	case r.ActiveBlockers > 0:
+		return ansiRed
+	case r.OpenQuestions > 0:
+		return ansiYellow
+	case r.State == "in_progress":
+		return ansiGreen
+	default:
+		return ""
+	}
+}
+
+func clipToSelectedWindow(lines []styledLine, selectedKey string, height int) []styledLine {
+	if len(lines) <= height {
+		return lines
+	}
+	selFirst := -1
+	selLast := -1
+	for i, l := range lines {
+		if l.key != "" && l.key == selectedKey {
+			if selFirst == -1 {
+				selFirst = i
+			}
+			selLast = i
+		}
+	}
+	start := 0
+	if selLast >= height {
+		start = selLast - height + 1
+	}
+	if selFirst >= 0 && selFirst < start {
+		start = selFirst
+	}
+	if start+height > len(lines) {
+		start = max(0, len(lines)-height)
+	}
+	return lines[start : start+height]
+}
+
+func renderAttentionDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLine {
+	if cur.Attention == nil {
+		return []styledLine{{text: "  Нет выбранного элемента внимания.", style: ansiDim}}
+	}
+	d := cur.Attention
+	var lines []styledLine
+	if d.Item.Kind == AttentionQuestion {
+		lines = buildQuestionDetailLines(d, width)
+	} else {
+		lines = buildBlockerDetailLines(d, width)
+	}
+	return sliceScrolledLines(lines, cur, bodyHeight)
+}
+
+func buildQuestionDetailLines(d *AttentionDetail, width int) []styledLine {
+	status := "Ожидает ответа владельца"
+	statusStyle := ansiBoldYel
+	if d.Resolved {
+		status = "Ответ записан"
+		statusStyle = ansiBoldGrn
+	}
+	lines := []styledLine{
+		{text: " ВОПРОС ВЛАДЕЛЬЦУ — " + status, style: statusStyle},
+		{text: fmt.Sprintf(" Проект: %s · Запрос: %s · Автор: %s · Ожидание: %s",
+			d.Item.ProjectName, ShortID(d.Item.RequestID), d.Item.Author, FormatDurationMS(d.Item.ElapsedMS)), style: ansiCyan},
+	}
+	if d.Item.RequestGoal != "" {
+		lines = appendWrappedSection(lines, "Цель запроса:", d.Item.RequestGoal, width, "")
+	}
+	if !d.Loaded {
+		lines = append(lines, styledLine{}, styledLine{text: "  Загрузка полного текста вопроса…", style: ansiYellow})
+		return lines
+	}
+	if d.LoadError != "" {
+		lines = append(lines, styledLine{}, styledLine{text: "  Ошибка: " + d.LoadError, style: ansiRed})
+		return lines
+	}
+	if d.Decision == nil {
+		return lines
+	}
+	dec := d.Decision
+	if dec.Scope != "" {
+		lines = appendWrappedSection(lines, "Область решения:", dec.Scope, width, "")
+	}
+	lines = appendWrappedSection(lines, "Вопрос:", dec.Question, width, ansiBold)
+	lines = append(lines, styledLine{}, styledLine{text: " Варианты:", style: ansiBoldCyn})
+	for i, opt := range dec.Options {
+		prefix := fmt.Sprintf("  %d. ", i+1)
+		wrapped := WrapText(opt, max(10, width-DisplayWidth(prefix)))
+		for j, wl := range wrapped {
+			if j == 0 {
+				lines = append(lines, styledLine{text: prefix + wl})
+			} else {
+				lines = append(lines, styledLine{text: "     " + wl})
+			}
+		}
+	}
+	if dec.Recommendation != "" {
+		lines = appendWrappedSection(lines, "Рекомендация:", dec.Recommendation, width, ansiBoldGrn)
+	}
+	if dec.Choice != "" {
+		lines = appendWrappedSection(lines, "Записанный выбор владельца:", dec.Choice, width, ansiBoldGrn)
+	} else {
+		lines = append(lines, styledLine{}, styledLine{text: " Ответ выполняется вне TUI через CLI:", style: ansiDim})
+		cmd := fmt.Sprintf("artelctl requests answer --request %s --decision %s --choice \"<вариант>\"", dec.RequestID, dec.ID)
+		for _, wl := range WrapText(cmd, max(10, width-3)) {
+			lines = append(lines, styledLine{text: "   " + wl, style: ansiDim})
+		}
+	}
+	lines = append(lines, styledLine{}, styledLine{text: " Нажмите Enter чтобы перейти в детали связанного запроса, Esc — вернуться.", style: ansiCyan})
+	return lines
+}
+
+func buildBlockerDetailLines(d *AttentionDetail, width int) []styledLine {
+	status := "Активная блокировка"
+	statusStyle := ansiBoldRed
+	if d.Resolved {
+		status = "Блокировка снята"
+		statusStyle = ansiBoldGrn
+	}
+	lines := []styledLine{
+		{text: " БЛОКИРОВКА — " + status, style: statusStyle},
+		{text: fmt.Sprintf(" Проект: %s · Запрос: %s · Участник: %s · Длительность: %s",
+			d.Item.ProjectName, ShortID(d.Item.RequestID), d.Item.Role, FormatDurationMS(d.Item.ElapsedMS)), style: ansiCyan},
+	}
+	if d.Item.CardTitle != "" {
+		lines = append(lines, styledLine{text: " Карточка: " + d.Item.CardTitle})
+	}
+	if d.Item.RequestGoal != "" {
+		lines = appendWrappedSection(lines, "Цель запроса:", d.Item.RequestGoal, width, "")
+	}
+	lines = append(lines, styledLine{}, styledLine{text: " Причина блокировки: " + d.Item.BlockerKind, style: ansiBoldRed})
+	lines = appendBlockerMetadataLines(lines, d, width)
+	if !d.Loaded {
+		return append(lines, styledLine{}, styledLine{text: "  Загрузка подробностей блокировки…", style: ansiYellow})
+	}
+	return appendBlockerBodyLines(lines, d, width)
+}
+
+func appendBlockerMetadataLines(lines []styledLine, d *AttentionDetail, width int) []styledLine {
+	if d.Item.Blocker == nil {
+		return lines
+	}
+	b := d.Item.Blocker
+	var details []string
+	appendField := func(name string, val *string) {
+		if val != nil && *val != "" {
+			details = append(details, name+"="+SanitizeInline(*val))
+		}
+	}
+	appendField("исход", b.Outcome)
+	appendField("сбой", b.FailureKind)
+	appendField("фаза", b.TurnPhase)
+	appendField("остановка", b.StopReason)
+	if len(details) > 0 {
+		lines = appendWrappedSection(lines, "Диагностика:", strings.Join(details, " · "), width, "")
+	}
+	agent := formatAgentSpec(d.Item.Role, b.Adapter, b.ConfiguredModel)
+	if agent != "" && agent != "—" {
+		lines = append(lines, styledLine{text: " Агент/модель: " + agent})
+	}
+	return lines
+}
+
+func appendBlockerBodyLines(lines []styledLine, d *AttentionDetail, width int) []styledLine {
+	if d.LoadError != "" {
+		lines = append(lines, styledLine{}, styledLine{text: "  Предупреждение: " + d.LoadError, style: ansiYellow})
+	}
+	if d.ChannelNotice != "" {
+		lines = appendWrappedSection(lines, "Сообщение демона в канале:", d.ChannelNotice, width, "")
+	}
+	if d.LatestReview != nil {
+		rv := d.LatestReview
+		rvSummary := fmt.Sprintf("Раунд %d (%s): %s, блок. замечаний: %d",
+			rv.Round, SanitizeInline(rv.Profile), reviewStateRU(rv.State), rv.GatingCount)
+		if rv.StopReason != "" {
+			rvSummary += " · " + SanitizeInline(rv.StopReason)
+		}
+		lines = appendWrappedSection(lines, "Последнее ревью:", rvSummary, width, "")
+	}
+	if !d.Resolved {
+		lines = append(lines, styledLine{}, styledLine{text: " Разбор и возобновление выполняются вне TUI через CLI:", style: ansiDim})
+		cmd1 := fmt.Sprintf("artelctl requests channel --request %s", d.Item.RequestID)
+		cmd2 := fmt.Sprintf("artelctl requests message --request %s --recipient %s --text \"<инструкция>\"", d.Item.RequestID, SanitizeInline(d.Item.Participant))
+		for _, c := range []string{cmd1, cmd2} {
+			for _, wl := range WrapText(c, max(10, width-3)) {
+				lines = append(lines, styledLine{text: "   " + wl, style: ansiDim})
+			}
+		}
+	}
+	lines = append(lines, styledLine{}, styledLine{text: " Нажмите Enter чтобы перейти в детали связанного запроса, Esc — вернуться.", style: ansiCyan})
+	return lines
+}
+
+func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLine {
+	if cur.Request == nil {
+		return []styledLine{{text: "  Нет выбранного запроса.", style: ansiDim}}
+	}
+	d := cur.Request
+	lines := []styledLine{
+		{text: fmt.Sprintf(" ДЕТАЛИ ЗАПРОСА %s — Проект: %s", ShortID(d.RequestID), d.ProjectName), style: ansiBoldCyn},
+	}
+	if !d.Loaded {
+		lines = append(lines, styledLine{}, styledLine{text: "  Загрузка данных запроса…", style: ansiYellow})
+		return sliceScrolledLines(lines, cur, bodyHeight)
+	}
+	if d.LoadError != "" {
+		lines = append(lines, styledLine{}, styledLine{text: "  Ошибка: " + d.LoadError, style: ansiRed})
+		return sliceScrolledLines(lines, cur, bodyHeight)
+	}
+	if d.Request != nil {
+		req := d.Request
+		revReq := "нет"
+		if req.ReviewRequired {
+			revReq = "обязательно (revmux)"
+		}
+		lines = append(lines, styledLine{
+			text: fmt.Sprintf(" Состояние: %s · Внешнее ревью: %s · ID: %s", requestStateRU(req.State), revReq, req.ID),
+		})
+		lines = appendWrappedSection(lines, "Цель:", req.Goal, width, ansiBold)
+	}
+
+	lines = appendRequestMetricsLines(lines, d, width)
+	lines = appendRequestAttentionLines(lines, s, d, width)
+	lines = appendRequestCardsLines(lines, d, width)
+	lines = appendRequestSummaryLines(lines, d, width)
+	if d.HistoryClipped {
+		lines = append(lines, styledLine{}, styledLine{text: "  Примечание: часть длинной истории ограничена окном чтения.", style: ansiDim})
+	}
+	return sliceScrolledLines(lines, cur, bodyHeight)
+}
+
+func appendRequestMetricsLines(lines []styledLine, d *RequestDetail, width int) []styledLine {
+	if d.Metrics == nil {
+		return append(lines, styledLine{}, styledLine{text: " Метрики: н/д (неполные данные)", style: ansiYellow})
+	}
+	m := d.Metrics
+	elapsed := m.Flow.OpenElapsedMS
+	if elapsed == nil {
+		elapsed = m.Flow.LeadTimeMS
+	}
+	tok := m.Usage.TotalTokens
+	tokStr := FormatTokens(tok.Total, tok.Total != nil, tok.MissingTurns > 0, tok.Overflow)
+	activeStr := FormatDurationMS(m.Effort.Total.TotalMS)
+	if m.Effort.Total.UnknownDurationTurns > 0 {
+		activeStr += " (неполн.)"
+	}
+	summary := fmt.Sprintf("Время: %s · Активно: %s · Ходы ACP: %d · Токены: %s",
+		FormatDurationMS(elapsed), activeStr, m.Usage.ACPTurns, tokStr)
+	lines = appendWrappedSection(lines, "Метрики:", summary, width, "")
+	if len(m.Live.Running) > 0 {
+		r := m.Live.Running[0]
+		liveText := fmt.Sprintf("%s (%s) · %s", formatAgentSpec(r.Role, r.Adapter, r.ConfiguredModel), r.TurnPhase, FormatDurationMS(r.ElapsedMS))
+		lines = appendWrappedSection(lines, "Сейчас выполняется:", liveText, width, ansiGreen)
+	}
+	return lines
+}
+
+func appendRequestAttentionLines(lines []styledLine, s *State, d *RequestDetail, width int) []styledLine {
+	openQ := 0
+	for _, dec := range d.Decisions {
+		if strings.TrimSpace(dec.Choice) == "" {
+			openQ++
+		}
+	}
+	blockedCount := 0
+	if d.Metrics != nil {
+		blockedCount = len(d.Metrics.Live.Blocked)
+	}
+	if openQ == 0 && blockedCount == 0 {
+		return lines
+	}
+	lines = append(lines, styledLine{}, styledLine{
+		text:  fmt.Sprintf(" Требует внимания: вопросов владельцу — %d, блокировок — %d (нажмите o чтобы открыть)", openQ, blockedCount),
+		style: ansiBoldYel,
+	})
+	for _, dec := range d.Decisions {
+		if strings.TrimSpace(dec.Choice) == "" {
+			lines = appendWrappedSection(lines, "  Открытый вопрос:", dec.Question, width, ansiYellow)
+		}
+	}
+	if d.ChannelNotice != "" && blockedCount > 0 {
+		lines = appendWrappedSection(lines, "  Причина блокировки:", d.ChannelNotice, width, ansiRed)
+	}
+	_ = s
+	return lines
+}
+
+func appendRequestCardsLines(lines []styledLine, d *RequestDetail, width int) []styledLine {
+	lines = append(lines, styledLine{}, styledLine{
+		text:  fmt.Sprintf(" Карточки (%d):", len(d.Cards)),
+		style: ansiBoldCyn,
+	})
+	if len(d.Cards) == 0 {
+		return append(lines, styledLine{text: "  Карточек пока нет.", style: ansiDim})
+	}
+	for _, card := range d.Cards {
+		stage := cardStageRU(card.State)
+		extra := ""
+		if len(card.DependsOn) > 0 {
+			extra += fmt.Sprintf(" · завис:%d", len(card.DependsOn))
+		}
+		if card.Revision != "" {
+			extra += " · " + ShortID(card.Revision)
+		}
+		row := fmt.Sprintf("  [%s] %s%s", stage, SanitizeInline(card.Title), extra)
+		style := ""
+		switch card.State {
+		case "done":
+			style = ansiDim
+		case "development", "review":
+			style = ansiGreen
+		}
+		for _, wl := range WrapText(row, max(10, width)) {
+			lines = append(lines, styledLine{text: wl, style: style})
+		}
+	}
+	return lines
+}
+
+func appendRequestSummaryLines(lines []styledLine, d *RequestDetail, width int) []styledLine {
+	lines = append(lines, styledLine{}, styledLine{text: " Краткий итог и результат:", style: ansiBoldCyn})
+	if d.Request == nil || d.Request.Result == nil {
+		return append(lines, styledLine{text: "  Краткий итог пока отсутствует (запрос не завершён).", style: ansiDim})
+	}
+	res := d.Request.Result
+	if strings.TrimSpace(res.Summary) != "" {
+		lines = appendWrappedSection(lines, "  Итог:", res.Summary, width, ansiBoldGrn)
+	} else {
+		lines = append(lines, styledLine{text: "  Текст краткого итога не записан.", style: ansiDim})
+	}
+	if res.Revision != "" {
+		lines = append(lines, styledLine{text: "  Проверенная ревизия: " + SanitizeInline(res.Revision)})
+	}
+	if res.Verification != "" {
+		lines = appendWrappedSection(lines, "  Проверка:", res.Verification, width, "")
+	}
+	if d.Request.Workspace != nil {
+		ws := d.Request.Workspace
+		lines = append(lines, styledLine{
+			text:  fmt.Sprintf("  Локальная ветка: %s (%s) · только локальная поставка", SanitizeInline(ws.Branch), SanitizeInline(ws.State)),
+			style: ansiDim,
+		})
+	}
+	return lines
+}
+
+func appendWrappedSection(lines []styledLine, label, text string, width int, bodyStyle string) []styledLine {
+	lines = append(lines, styledLine{}, styledLine{text: " " + label, style: ansiBoldCyn})
+	for _, wl := range WrapText(text, max(10, width-2)) {
+		lines = append(lines, styledLine{text: "  " + wl, style: bodyStyle})
+	}
+	return lines
+}
+
+func sliceScrolledLines(lines []styledLine, cur *ViewFrame, bodyHeight int) []styledLine {
+	maxScroll := max(0, len(lines)-bodyHeight)
+	if cur.Scroll > maxScroll {
+		cur.Scroll = maxScroll
+	}
+	if cur.Scroll < 0 {
+		cur.Scroll = 0
+	}
+	end := min(len(lines), cur.Scroll+bodyHeight)
+	return lines[cur.Scroll:end]
+}
+
+func renderHelpBody(width, bodyHeight int) []styledLine {
+	entries := []string{
+		"СПРАВКА ПО УПРАВЛЕНИЮ (ARTELTUI — ТОЛЬКО НАБЛЮДЕНИЕ)",
+		"",
+		"На главном экране:",
+		"  ↑ / ↓ или j / k    — выбор вопроса, блокировки или запроса",
+		"  Tab                — быстрый переход между блоком внимания и лентой",
+		"  Enter или Пробел   — открыть выбранный вопрос, блокировку или запрос",
+		"  c                  — раскрыть или свернуть завершённые запросы",
+		"  PgUp / PgDn        — быстрая прокрутка списка",
+		"  r                  — принудительное обновление данных",
+		"  ?                  — открыть или закрыть эту справку",
+		"  q или Ctrl+C       — безопасный выход (не влияет на очередь и агентов)",
+		"",
+		"В деталях вопроса / блокировки / запроса:",
+		"  ↑ / ↓ или PgUp/Dn  — прокрутка содержимого",
+		"  Enter или d        — из вопроса/блокировки перейти в детали запроса",
+		"  o                  — из деталей запроса открыть его вопрос или блокировку",
+		"  Esc или Backspace  — вернуться назад с сохранением контекста",
+		"",
+		"Важно: arteltui только читает состояние по авторизованному HTTP.",
+		"Ответы на вопросы и управление выполняются через artelctl.",
+	}
+	var lines []styledLine
+	for i, e := range entries {
+		style := ""
+		if i == 0 {
+			style = ansiBoldCyn
+		}
+		for _, wl := range WrapText(e, max(10, width-2)) {
+			lines = append(lines, styledLine{text: " " + wl, style: style})
+		}
+	}
+	if len(lines) > bodyHeight {
+		return lines[:bodyHeight]
+	}
+	return lines
+}
