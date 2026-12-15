@@ -68,8 +68,9 @@ type requestTx struct {
 	ctx context.Context
 	tx  *sql.Tx
 	RequestTarget
-	request domain.Request
-	now     string
+	request         domain.Request
+	now             string
+	callbackClients *domain.CallbackClientRegistry
 }
 
 func (s *Store) RequestInstance(ctx context.Context) (string, error) {
@@ -431,7 +432,7 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 		return Result{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: time.Now().UTC().Format(time.RFC3339Nano)}
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: time.Now().UTC().Format(time.RFC3339Nano), callbackClients: s.CallbackClients()}
 	if err = t.authorize(); err != nil {
 		return Result{}, err
 	}
@@ -700,7 +701,7 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	}); err != nil {
 		return nil, err
 	}
-	if err := materializeCallbackForActiveBindingTx(t.ctx, t.tx, t.RequestID, t.now, callbackCandidate{
+	if err := materializeCallbackForActiveBindingTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.now, callbackCandidate{
 		Kind:     domain.CallbackKindRequestCompleted,
 		SourceID: "request:" + t.RequestID,
 		Revision: in.Revision,
@@ -957,7 +958,7 @@ func (t *requestTx) ask(in RequestInput) (any, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if err := materializeCallbackForActiveBindingTx(t.ctx, t.tx, t.RequestID, t.now, callbackCandidate{
+	if err := materializeCallbackForActiveBindingTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.now, callbackCandidate{
 		Kind:       domain.CallbackKindDecisionRequested,
 		SourceID:   "decision:" + d.ID,
 		DecisionID: d.ID,

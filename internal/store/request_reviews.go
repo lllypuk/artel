@@ -576,7 +576,7 @@ func (t *requestTx) validateCloseReview(ws RequestWorkspace, hasWS bool, revisio
 	return reviewMatchesCloseTarget(latest, t.RequestID, ws.BaseRevision, revision, cards)
 }
 
-func insertReviewBlockedEventTx(ctx context.Context, tx *sql.Tx, requestID, projectID, now, reviewID string, state domain.RequestReviewState, participant string) error {
+func insertReviewBlockedEventTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, requestID, projectID, now, reviewID string, state domain.RequestReviewState, participant string) error {
 	eventID := uuid.NewV4().String()
 	if err := insertRequestEventTx(ctx, tx, domain.RequestEvent{
 		EventID:     eventID,
@@ -602,7 +602,7 @@ func insertReviewBlockedEventTx(ctx context.Context, tx *sql.Tx, requestID, proj
 	}); err != nil {
 		return err
 	}
-	if err := materializeCallbackForActiveBindingTx(ctx, tx, requestID, now, callbackCandidate{
+	if err := materializeCallbackForActiveBindingTx(ctx, tx, clients, requestID, now, callbackCandidate{
 		Kind:        domain.CallbackKindWorkBlocked,
 		SourceID:    "review:" + reviewID,
 		BlockSource: domain.RequestBlockSourceReview,
@@ -768,7 +768,7 @@ func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.R
 	return ws, titles, "", nil
 }
 
-func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, projectID string, cand *reviewCandidate, maxRounds int) (*ClaimedReview, bool, error) {
+func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, projectID string, cand *reviewCandidate, maxRounds int) (*ClaimedReview, bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	ws, titles, staleReason, err := validatePendingReviewFreshness(ctx, tx, cand.review, maxRounds)
 	if err != nil {
@@ -791,7 +791,7 @@ func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, projectID string, c
 		if err := postReviewOwnerNotice(ctx, tx, cand.review.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped before execution: %s. Inspect the request and send coordinator instructions to resume.", cand.review.Round, cand.review.ID, staleReason)); err != nil {
 			return nil, false, err
 		}
-		if err := insertReviewBlockedEventTx(ctx, tx, cand.review.RequestID, cand.projectID, now, cand.review.ID, domain.RequestReviewError, domain.Coordinator); err != nil {
+		if err := insertReviewBlockedEventTx(ctx, tx, clients, cand.review.RequestID, cand.projectID, now, cand.review.ID, domain.RequestReviewError, domain.Coordinator); err != nil {
 			return nil, false, err
 		}
 		return nil, true, nil
@@ -848,7 +848,7 @@ func (s *Store) ClaimReview(ctx context.Context, projectID string, maxRounds int
 	if err != nil || cand == nil {
 		return nil, err
 	}
-	claimed, _, err := claimReviewCandidateTx(ctx, tx, projectID, cand, maxRounds)
+	claimed, _, err := claimReviewCandidateTx(ctx, tx, s.CallbackClients(), projectID, cand, maxRounds)
 	if err != nil {
 		return nil, err
 	}
@@ -894,20 +894,20 @@ func verifyPassedReviewStillValid(ctx context.Context, tx *sql.Tx, rv domain.Req
 	return !unresolved, nil
 }
 
-func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, rv *domain.RequestReview, maxRounds int, now string) error {
+func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, rv *domain.RequestReview, maxRounds int, now string) error {
 	switch rv.State {
 	case domain.RequestReviewPassed:
 		return setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, false)
 	case domain.RequestReviewFailed:
 		if rv.Round >= maxRounds {
 			rv.StopReason = fmt.Sprintf("review round limit (%d) reached with %d gating finding(s)", maxRounds, rv.GatingCount)
-			return stopReviewRound(ctx, tx, rv, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason), domain.RequestReviewFailed)
+			return stopReviewRound(ctx, tx, clients, rv, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason), domain.RequestReviewFailed)
 		}
 		return setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, false)
 	case domain.RequestReviewDegraded:
 		if rv.Round >= maxRounds {
 			rv.StopReason = fmt.Sprintf("review round limit (%d) reached after incomplete report", maxRounds)
-			return stopReviewRound(ctx, tx, rv, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason), domain.RequestReviewDegraded)
+			return stopReviewRound(ctx, tx, clients, rv, now, fmt.Sprintf("Request review round %d (%s) stopped: %s.", rv.Round, rv.ID, rv.StopReason), domain.RequestReviewDegraded)
 		}
 		degraded := "unknown"
 		if rv.Sources != nil && len(rv.Sources.Degraded) > 0 {
@@ -919,7 +919,7 @@ func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, rv *domain.Reque
 		if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, false); err != nil {
 			return err
 		}
-		return insertReviewBlockedEventTx(ctx, tx, rv.RequestID, "", now, rv.ID, domain.RequestReviewDegraded, "")
+		return insertReviewBlockedEventTx(ctx, tx, clients, rv.RequestID, "", now, rv.ID, domain.RequestReviewDegraded, "")
 	default:
 		if rv.StopReason == "" {
 			rv.StopReason = "revmux review failed"
@@ -931,18 +931,18 @@ func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, rv *domain.Reque
 		if rv.State == domain.RequestReviewInterrupted {
 			state = domain.RequestReviewInterrupted
 		}
-		return stopReviewRound(ctx, tx, rv, now, fmt.Sprintf("Request review round %d (%s) blocked: %s. After checking, send coordinator an owner message with instructions to resume.", rv.Round, rv.ID, rv.StopReason), state)
+		return stopReviewRound(ctx, tx, clients, rv, now, fmt.Sprintf("Request review round %d (%s) blocked: %s. After checking, send coordinator an owner message with instructions to resume.", rv.Round, rv.ID, rv.StopReason), state)
 	}
 }
 
-func stopReviewRound(ctx context.Context, tx *sql.Tx, rv *domain.RequestReview, now, notice string, eventState domain.RequestReviewState) error {
+func stopReviewRound(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, rv *domain.RequestReview, now, notice string, eventState domain.RequestReviewState) error {
 	if err := setCoordinatorReviewAssignment(ctx, tx, rv.RequestID, true); err != nil {
 		return err
 	}
 	if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, notice); err != nil {
 		return err
 	}
-	return insertReviewBlockedEventTx(ctx, tx, rv.RequestID, "", now, rv.ID, eventState, domain.Coordinator)
+	return insertReviewBlockedEventTx(ctx, tx, clients, rv.RequestID, "", now, rv.ID, eventState, domain.Coordinator)
 }
 
 func normalizeReviewFindings(in []domain.RequestReviewFinding) []domain.RequestReviewFinding {
@@ -1024,7 +1024,7 @@ func (s *Store) FinishReview(ctx context.Context, claimed *ClaimedReview, finish
 	rv.StopReason = finish.StopReason
 	rv.FinishedAt = now
 
-	if err := applyReviewOutcomeEffects(ctx, tx, &rv, maxRounds, now); err != nil {
+	if err := applyReviewOutcomeEffects(ctx, tx, s.CallbackClients(), &rv, maxRounds, now); err != nil {
 		return domain.RequestReview{}, err
 	}
 	updated, err := json.Marshal(rv)
@@ -1102,7 +1102,7 @@ func (s *Store) RecoverReviews(ctx context.Context) error {
 		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) interrupted by daemon restart; outcome unknown. Inspect request and send coordinator an owner message before resuming.", rv.Round, rv.ID)); err != nil {
 			return err
 		}
-		if err := insertReviewBlockedEventTx(ctx, tx, rv.RequestID, "", now, rv.ID, domain.RequestReviewInterrupted, domain.Coordinator); err != nil {
+		if err := insertReviewBlockedEventTx(ctx, tx, s.CallbackClients(), rv.RequestID, "", now, rv.ID, domain.RequestReviewInterrupted, domain.Coordinator); err != nil {
 			return err
 		}
 	}
@@ -1176,7 +1176,7 @@ func (s *Store) ReconcileUnservicedReviews(ctx context.Context, servicedProjects
 		if err := postReviewOwnerNotice(ctx, tx, rv.RequestID, now, fmt.Sprintf("Request review round %d (%s) stopped on daemon startup: trusted revmux review worker is not configured for project. Configure revmux for this project and send coordinator an owner message before resuming.", rv.Round, rv.ID)); err != nil {
 			return err
 		}
-		if err := insertReviewBlockedEventTx(ctx, tx, rv.RequestID, "", now, rv.ID, domain.RequestReviewError, domain.Coordinator); err != nil {
+		if err := insertReviewBlockedEventTx(ctx, tx, s.CallbackClients(), rv.RequestID, "", now, rv.ID, domain.RequestReviewError, domain.Coordinator); err != nil {
 			return err
 		}
 	}

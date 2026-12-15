@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"uuid"
 
@@ -641,4 +642,258 @@ func assertUnknownBindingChangeAndRevokedAckGuard(t *testing.T, s *Store, reqID 
 	}); err != nil {
 		t.Fatalf("resolve obsolete unknown -> dismissed: %v", err)
 	}
+}
+
+func testRoomAddressNormalizer(raw string) (string, bool) {
+	lower := strings.ToLower(raw)
+	if !strings.HasPrefix(lower, "room:") {
+		return "", false
+	}
+	slug := strings.TrimPrefix(lower, "room:")
+	if len(slug) == 0 || len(slug) > 64 {
+		return "", false
+	}
+	for i := range len(slug) {
+		c := slug[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return "", false
+		}
+	}
+	return "room:" + slug, true
+}
+
+func mustMultiClientTestRegistry(t *testing.T) *domain.CallbackClientRegistry {
+	t.Helper()
+	reg, err := domain.DefaultCallbackClientRegistry().With(
+		domain.CallbackClientSpec{
+			Name:                    "testchat",
+			NormalizeConversationID: testRoomAddressNormalizer,
+		},
+		domain.CallbackClientSpec{
+			Name: "altclient",
+			NormalizeConversationID: func(raw string) (string, bool) {
+				lower := strings.ToLower(raw)
+				if !domain.ValidCallbackConversationID(lower) {
+					return "", false
+				}
+				return lower, true
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("build test callback registry: %v", err)
+	}
+	return reg
+}
+
+func mustPutCallbackBindingForClient(t *testing.T, s *Store, reqID, client, convID string, expectedVer *int64) domain.CallbackBinding {
+	t.Helper()
+	res, err := s.PutCallbackBinding(t.Context(), reqID, uuid.NewV4().String(), PutCallbackBindingInput{
+		Client:          client,
+		ConversationID:  convID,
+		ExpectedVersion: expectedVer,
+	})
+	if err != nil {
+		t.Fatalf("PutCallbackBinding(%s, %s): %v", client, convID, err)
+	}
+	var b domain.CallbackBinding
+	if err := json.Unmarshal(res.Body, &b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func mustStartCallbackRequest(t *testing.T, s *Store, projID, goal string) string {
+	t.Helper()
+	r := mustMutateCallbackRequest[domain.Request](t, s, RequestTarget{Action: "create", Actor: domain.RequestOwner}, RequestInput{
+		ProjectID: projID, Goal: goal,
+	})
+	mustMutateCallbackRequest[domain.Request](t, s, RequestTarget{Action: "start", RequestID: r.ID, Actor: domain.Coordinator}, RequestInput{})
+	return r.ID
+}
+
+func assertStoreNonUUIDRoomLifecycle(t *testing.T, s *Store, reqRoom string) {
+	t.Helper()
+	// Production default registry rejects unregistered testchat/claude/agy.
+	for _, unreg := range []string{"testchat", "claude", "agy", "agterm"} {
+		if _, err := s.PutCallbackBinding(t.Context(), reqRoom, uuid.NewV4().String(), PutCallbackBindingInput{
+			Client: unreg, ConversationID: "room:alpha-42",
+		}); err == nil {
+			t.Fatalf("default production registry must reject client %q", unreg)
+		}
+	}
+	// Enable test-only multi-client registry on this store instance.
+	s.SetCallbackClients(mustMultiClientTestRegistry(t))
+
+	if _, err := s.PutCallbackBinding(t.Context(), reqRoom, uuid.NewV4().String(), PutCallbackBindingInput{
+		Client: domain.CallbackClientCodex, ConversationID: "room:alpha-42",
+	}); err == nil {
+		t.Fatal("codex must still reject non-UUID room address")
+	}
+	if _, err := s.PutCallbackBinding(t.Context(), reqRoom, uuid.NewV4().String(), PutCallbackBindingInput{
+		Client: "testchat", ConversationID: uuid.NewV4().String(),
+	}); err == nil {
+		t.Fatal("testchat must reject UUID not matching room:<slug>")
+	}
+	bRoom := mustPutCallbackBindingForClient(t, s, reqRoom, "testchat", "ROOM:Alpha-42", nil)
+	if bRoom.Client != "testchat" || bRoom.ConversationID != "room:alpha-42" {
+		t.Fatalf("unexpected normalized binding: %+v", bRoom)
+	}
+	mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{Action: "ask", RequestID: reqRoom, Actor: domain.Coordinator}, RequestInput{
+		Question: "Pick format", Scope: "api", Options: []string{"a", "b"}, Recommendation: "a",
+	})
+	cbRoom := mustSingleActiveCallback(t, s, reqRoom)
+	if cbRoom.Client != "testchat" || cbRoom.ConversationID != "room:alpha-42" {
+		t.Fatalf("unexpected materialized callback: %+v", cbRoom)
+	}
+	claimKey := uuid.NewV4().String()
+	claimRes, err := s.ClaimCallback(t.Context(), cbRoom.ID, claimKey, ClaimCallbackInput{
+		ExpectedVersion: cbRoom.Version, BindingID: cbRoom.BindingID, ConversationID: "ROOM:Alpha-42", ReceiverID: "testchat-recv",
+	})
+	if err != nil {
+		t.Fatalf("ClaimCallback with unnormalized room address: %v", err)
+	}
+	claimReplay, err := s.ClaimCallback(t.Context(), cbRoom.ID, claimKey, ClaimCallbackInput{
+		ExpectedVersion: cbRoom.Version, BindingID: cbRoom.BindingID, ConversationID: "room:alpha-42", ReceiverID: "testchat-recv",
+	})
+	if err != nil || !reflect.DeepEqual(claimRes, claimReplay) {
+		t.Fatalf("expected idempotent claim replay across normalized form, err=%v", err)
+	}
+	var claimedRoom domain.CallbackClaimResult
+	if err := json.Unmarshal(claimRes.Body, &claimedRoom); err != nil {
+		t.Fatal(err)
+	}
+	accRoom := mustRecordCallbackAttempt(t, s, cbRoom.ID, claimedRoom.Attempt.ID, RecordCallbackAttemptInput{
+		Outcome: domain.CallbackAttemptAccepted, ClientRef: "msg-42",
+	})
+	assertAckAndConfirmReply(t, s, accRoom.Callback)
+	assertCallbackTimingComplete(t, s, cbRoom.ID)
+}
+
+func assertStoreBlockingConflict(t *testing.T, err error, wantBlockingID string) {
+	t.Helper()
+	var domErr *domain.Error
+	if !errors.As(err, &domErr) || domErr.Code != "conflict" || domErr.BlockingCallbackID != wantBlockingID {
+		t.Fatalf("expected conflict blocked by %s, got %v", wantBlockingID, err)
+	}
+}
+
+func assertStoreCrossClientIsolation(t *testing.T, s *Store, projID string) (string, string, domain.RequestCallback) {
+	t.Helper()
+	sharedAddr := uuid.NewV4().String()
+	reqCodex1 := mustStartCallbackRequest(t, s, projID, "Codex req 1")
+	reqCodex2 := mustStartCallbackRequest(t, s, projID, "Codex req 2")
+	reqAlt := mustStartCallbackRequest(t, s, projID, "AltClient same-address req")
+	mustPutCallbackBindingForClient(t, s, reqCodex1, domain.CallbackClientCodex, sharedAddr, nil)
+	mustPutCallbackBindingForClient(t, s, reqCodex2, domain.CallbackClientCodex, sharedAddr, nil)
+	mustPutCallbackBindingForClient(t, s, reqAlt, "altclient", sharedAddr, nil)
+	for _, rID := range []string{reqCodex1, reqCodex2, reqAlt} {
+		mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{Action: "ask", RequestID: rID, Actor: domain.Coordinator}, RequestInput{
+			Question: "Isolate", Scope: "cb", Options: []string{"yes", "no"}, Recommendation: "yes",
+		})
+	}
+	cbCodex1 := mustSingleActiveCallback(t, s, reqCodex1)
+	cbCodex2 := mustSingleActiveCallback(t, s, reqCodex2)
+	cbAlt := mustSingleActiveCallback(t, s, reqAlt)
+
+	mustClaimCallback(t, s, cbCodex1, "codex-recv-1")
+	_, err := s.ClaimCallback(t.Context(), cbCodex2.ID, uuid.NewV4().String(), ClaimCallbackInput{
+		ExpectedVersion: cbCodex2.Version, BindingID: cbCodex2.BindingID, ConversationID: cbCodex2.ConversationID,
+	})
+	assertStoreBlockingConflict(t, err, cbCodex1.ID)
+	claimedAlt := mustClaimCallback(t, s, cbAlt, "alt-recv-1")
+	if claimedAlt.Callback.Client != "altclient" || claimedAlt.Callback.ConversationID != sharedAddr {
+		t.Fatalf("altclient claim on shared address failed: %+v", claimedAlt.Callback)
+	}
+
+	if err := s.RecoverCallbacks(t.Context()); err != nil {
+		t.Fatalf("RecoverCallbacks: %v", err)
+	}
+	altAfterRec, err := s.GetCallbackPage(t.Context(), cbAlt.ID, CallbackDetailQuery{})
+	if err != nil || altAfterRec.Callback.State != domain.CallbackStateUnknown || altAfterRec.Callback.UnknownReason != domain.CallbackUnknownDaemonRestart {
+		t.Fatalf("expected altclient daemon_restart unknown, got %+v err=%v", altAfterRec.Callback, err)
+	}
+	resAlt, err := s.ResolveCallback(t.Context(), cbAlt.ID, uuid.NewV4().String(), ResolveCallbackInput{
+		Action: domain.CallbackResolvePending, ExpectedVersion: altAfterRec.Callback.Version,
+	})
+	if err != nil {
+		t.Fatalf("resolve altclient daemon_restart -> pending: %v", err)
+	}
+	var altPending domain.RequestCallback
+	if err := json.Unmarshal(resAlt.Body, &altPending); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimCallback(t, s, altPending, "alt-recv-2")
+	_, err = s.ClaimCallback(t.Context(), cbCodex2.ID, uuid.NewV4().String(), ClaimCallbackInput{
+		ExpectedVersion: cbCodex2.Version, BindingID: cbCodex2.BindingID, ConversationID: cbCodex2.ConversationID,
+	})
+	assertStoreBlockingConflict(t, err, cbCodex1.ID)
+	return reqCodex1, sharedAddr, cbCodex1
+}
+
+func assertStoreCrossClientRebindAndRevert(t *testing.T, s *Store, reqRoom, reqCodex1, sharedAddr string, cbCodex1 domain.RequestCallback) {
+	t.Helper()
+	codex1Rec, err := s.GetCallbackPage(t.Context(), cbCodex1.ID, CallbackDetailQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bCodex1, err := s.GetCallbackBinding(t.Context(), reqCodex1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bSwitched := mustPutCallbackBindingForClient(t, s, reqCodex1, "altclient", sharedAddr, &bCodex1.Version)
+	resSwitch, err := s.ResolveCallback(t.Context(), cbCodex1.ID, uuid.NewV4().String(), ResolveCallbackInput{
+		Action: domain.CallbackResolvePending, ExpectedVersion: codex1Rec.Callback.Version,
+	})
+	if err != nil {
+		t.Fatalf("resolve unknown->pending across client switch on same address: %v", err)
+	}
+	var switchedOld domain.RequestCallback
+	if err := json.Unmarshal(resSwitch.Body, &switchedOld); err != nil {
+		t.Fatal(err)
+	}
+	if switchedOld.State != domain.CallbackStateSuperseded || switchedOld.SupersededReason != domain.CallbackSupersededBindingChanged || switchedOld.ReplacementCallbackID == "" {
+		t.Fatalf("expected binding_changed supersession with replacement, got %+v", switchedOld)
+	}
+	repSwitch, err := s.GetCallbackPage(t.Context(), switchedOld.ReplacementCallbackID, CallbackDetailQuery{})
+	if err != nil || repSwitch.Callback.Client != "altclient" || repSwitch.Callback.BindingID != bSwitched.ID {
+		t.Fatalf("unexpected switched replacement callback: %+v err=%v", repSwitch.Callback, err)
+	}
+
+	s.SetCallbackClients(nil)
+	_, err = s.ClaimCallback(t.Context(), repSwitch.Callback.ID, uuid.NewV4().String(), ClaimCallbackInput{
+		ExpectedVersion: repSwitch.Callback.Version, BindingID: repSwitch.Callback.BindingID, ConversationID: repSwitch.Callback.ConversationID,
+	})
+	assertStoreConflict(t, "claim unregistered client after reverting to default registry", err)
+	beforePage, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqRoom})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{Action: "ask", RequestID: reqRoom, Actor: domain.Coordinator}, RequestInput{
+		Question: "Unregistered client skip", Scope: "api", Options: []string{"x", "y"}, Recommendation: "x",
+	})
+	afterPage, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqRoom})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterPage.Callbacks) != len(beforePage.Callbacks) {
+		t.Fatalf("unregistered binding must not materialize callbacks: before=%d after=%d", len(beforePage.Callbacks), len(afterPage.Callbacks))
+	}
+}
+
+func TestRequestCallbacksMultiClientNonUUIDAndCrossClientIsolation(t *testing.T) {
+	// Visible failure: a second registered client with a non-UUID address is rejected
+	// during bind/materialize/claim/recovery, or two clients sharing the exact same
+	// conversation address collide on global reservation or misclassify client switches.
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "multi-callbacks.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	proj, _ := seed(t, s)
+
+	reqRoom := mustStartCallbackRequest(t, s, proj.ID, "Non-UUID testchat lifecycle")
+	assertStoreNonUUIDRoomLifecycle(t, s, reqRoom)
+	reqCodex1, sharedAddr, cbCodex1 := assertStoreCrossClientIsolation(t, s, proj.ID)
+	assertStoreCrossClientRebindAndRevert(t, s, reqRoom, reqCodex1, sharedAddr, cbCodex1)
 }

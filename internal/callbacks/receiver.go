@@ -27,6 +27,7 @@ const (
 // support checking, and reconciliation for one explicitly bound request.
 type ReceiverOptions struct {
 	Client        string
+	Clients       *domain.CallbackClientRegistry
 	RequestID     string
 	CursorFile    string
 	ReceiverID    string
@@ -102,6 +103,7 @@ type Receiver struct {
 	client      *Client
 	eventClient *requestevents.Client
 	adapter     Adapter
+	clients     *domain.CallbackClientRegistry
 	clientName  string
 	opts        ReceiverOptions
 
@@ -132,14 +134,19 @@ func NewReceiver(client *Client, eventClient *requestevents.Client, adapter Adap
 	if client == nil || eventClient == nil || adapter == nil {
 		return nil, validationError{"client, event client, and adapter required"}
 	}
+	clients := opts.Clients
+	if clients == nil {
+		clients = domain.DefaultCallbackClientRegistry()
+	}
 	adapterClient := adapter.Client()
-	if !domain.ValidCallbackClient(adapterClient) {
+	if !clients.Supports(adapterClient) {
 		return nil, validationError{"unsupported callback adapter client"}
 	}
 	if opts.Client != "" && opts.Client != adapterClient {
 		return nil, validationError{"receiver client does not match adapter"}
 	}
 	opts.Client = adapterClient
+	opts.Clients = clients
 	if !isCanonicalUUID(opts.RequestID) {
 		return nil, validationError{"canonical request UUID required"}
 	}
@@ -157,6 +164,7 @@ func NewReceiver(client *Client, eventClient *requestevents.Client, adapter Adap
 		client:              client,
 		eventClient:         eventClient,
 		adapter:             adapter,
+		clients:             clients,
 		clientName:          adapterClient,
 		opts:                opts,
 		inFlightCallback:    make(map[string]struct{}),
@@ -348,6 +356,9 @@ func (r *Receiver) verifyStartupBindingAndClient(ctx context.Context) error {
 	}
 	if b.Client != r.clientName {
 		return fmt.Errorf("%w: binding targets %q, receiver configured for %q", ErrUnsupportedClient, b.Client, r.clientName)
+	}
+	if !r.clients.IsCanonicalConversationID(b.Client, b.ConversationID) {
+		return validationError{"callback binding conversation_id is invalid for client"}
 	}
 	report := r.adapter.Check(ctx, b.ConversationID)
 	supported := report.Supported
@@ -639,6 +650,10 @@ func (r *Receiver) dispatchPendingCallbacks(ctx context.Context, cancel context.
 	return false, nil
 }
 
+func callbackConvKey(client, convID string) string {
+	return client + "\x00" + convID
+}
+
 func (r *Receiver) tryReserveCallback(cb domain.RequestCallback, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -651,18 +666,19 @@ func (r *Receiver) tryReserveCallback(cb domain.RequestCallback, now time.Time) 
 	if st, ok := r.backoff[cb.ID]; ok && now.Before(st.nextAttempt) {
 		return false
 	}
-	if _, convBusy := r.inFlightConv[cb.ConversationID]; convBusy {
+	convKey := callbackConvKey(cb.Client, cb.ConversationID)
+	if _, convBusy := r.inFlightConv[convKey]; convBusy {
 		return false
 	}
 	r.inFlightCallback[cb.ID] = struct{}{}
-	r.inFlightConv[cb.ConversationID] = struct{}{}
+	r.inFlightConv[convKey] = struct{}{}
 	return true
 }
 
-func (r *Receiver) releaseCallback(cbID, convID, attemptID string) {
+func (r *Receiver) releaseCallback(cbID, client, convID, attemptID string) {
 	r.mu.Lock()
 	delete(r.inFlightCallback, cbID)
-	delete(r.inFlightConv, convID)
+	delete(r.inFlightConv, callbackConvKey(client, convID))
 	if attemptID != "" {
 		delete(r.inFlightAttempt, attemptID)
 	}
@@ -673,7 +689,7 @@ func (r *Receiver) releaseCallback(cbID, convID, attemptID string) {
 func (r *Receiver) runWorker(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, cb domain.RequestCallback) {
 	attemptID := ""
 	defer func() {
-		r.releaseCallback(cb.ID, cb.ConversationID, attemptID)
+		r.releaseCallback(cb.ID, cb.Client, cb.ConversationID, attemptID)
 		r.wg.Done()
 	}()
 	r.deliverOne(ctx, cancel, fatalMu, fatalErr, cb, &attemptID)
@@ -819,7 +835,7 @@ func (r *Receiver) prepareClaim(ctx context.Context, cb domain.RequestCallback) 
 }
 
 func (r *Receiver) prepareCallbackPayload(ctx context.Context, cb domain.RequestCallback) (string, bool, error) {
-	if !domain.ValidCallbackClient(cb.Client) || cb.Client != r.clientName {
+	if cb.Client != r.clientName || !r.clients.IsCanonicalConversationID(cb.Client, cb.ConversationID) {
 		return "", false, nil
 	}
 	b, err := r.client.GetBinding(ctx, cb.RequestID)
@@ -829,7 +845,7 @@ func (r *Receiver) prepareCallbackPayload(ctx context.Context, cb domain.Request
 		}
 		return "", false, err
 	}
-	if b.Status != domain.CallbackBindingActive || b.ID != cb.BindingID || b.Client != r.clientName || b.ConversationID != cb.ConversationID {
+	if b.Status != domain.CallbackBindingActive || b.ID != cb.BindingID || b.Client != r.clientName || b.ConversationID != cb.ConversationID || !r.clients.IsCanonicalConversationID(b.Client, b.ConversationID) {
 		return "", false, nil
 	}
 	if cb.Kind == domain.CallbackKindDecisionRequested {
@@ -853,7 +869,7 @@ func (r *Receiver) verifyPreExecFreshness(ctx context.Context, claimed domain.Ca
 	if cur.State != domain.CallbackStateDispatching || cur.ActiveAttemptID != claimed.Attempt.ID {
 		return false, false, nil
 	}
-	if cur.SupersededAt != nil || !domain.ValidCallbackClient(cur.Client) || cur.Client != r.clientName {
+	if cur.SupersededAt != nil || cur.Client != r.clientName || !r.clients.IsCanonicalConversationID(cur.Client, cur.ConversationID) {
 		return false, true, errors.New("callback superseded or unsupported before dispatch")
 	}
 	b, err := r.client.GetBinding(ctx, cur.RequestID)
@@ -863,7 +879,7 @@ func (r *Receiver) verifyPreExecFreshness(ctx context.Context, claimed domain.Ca
 		}
 		return false, false, err
 	}
-	if b.Status != domain.CallbackBindingActive || b.ID != cur.BindingID || b.Client != cur.Client || b.ConversationID != cur.ConversationID {
+	if b.Status != domain.CallbackBindingActive || b.ID != cur.BindingID || b.Client != cur.Client || b.ConversationID != cur.ConversationID || !r.clients.IsCanonicalConversationID(b.Client, b.ConversationID) {
 		return false, true, errors.New("binding changed before dispatch")
 	}
 	if cur.Kind == domain.CallbackKindDecisionRequested {
@@ -949,7 +965,7 @@ func (r *Receiver) recordAttemptOutcome(ctx context.Context, cancel context.Canc
 			State:          claimed.Callback.State,
 			FailureReason:  res.FailureReason,
 			UnknownReason:  res.UnknownReason,
-			Recovery:       BuildRecoveryGuide(claimed.Callback),
+			Recovery:       BuildRecoveryGuideWithRegistry(r.clients, claimed.Callback),
 			Message:        "callback dispatch finished but recording attempt outcome failed transiently; retrying only attempt report with same idempotency key",
 		})
 		return
@@ -1034,7 +1050,7 @@ func (r *Receiver) handleRecordedOutcome(cancel context.CancelFunc, fatalMu *syn
 			Kind:           cb.Kind,
 			State:          cb.State,
 			UnknownReason:  cb.UnknownReason,
-			Recovery:       BuildRecoveryGuide(cb),
+			Recovery:       BuildRecoveryGuideWithRegistry(r.clients, cb),
 			Message:        "callback dispatch outcome unknown; automatic retry halted to prevent duplicate replies",
 		})
 	}
@@ -1090,7 +1106,7 @@ func (r *Receiver) handleClaimError(ctx context.Context, cancel context.CancelFu
 				ConversationID:     cb.ConversationID,
 				Kind:               cb.Kind,
 				State:              cb.State,
-				Recovery:           BuildConversationBlockedRecovery(cb, blockingID),
+				Recovery:           BuildConversationBlockedRecoveryWithRegistry(r.clients, cb, blockingID),
 				Message:            fmt.Sprintf("target conversation reservation is held by callback %s; inspect with artelctl callbacks show --callback %s", blockingID, blockingID),
 			})
 		}
@@ -1201,7 +1217,7 @@ func (r *Receiver) surfaceRecoveryCallbacks(ctx context.Context, cancel context.
 			Kind:           cb.Kind,
 			State:          cb.State,
 			UnknownReason:  cb.UnknownReason,
-			Recovery:       BuildRecoveryGuide(cb),
+			Recovery:       BuildRecoveryGuideWithRegistry(r.clients, cb),
 			Message:        msg,
 		})
 	}

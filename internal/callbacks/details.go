@@ -38,9 +38,16 @@ type CallbackDetails struct {
 }
 
 // FetchCallbackDetails resolves one callback UUID into full owner-only context
-// (request, decision/options/recommendation, block/review, outcome, timing, and
-// exact follow-up CLI commands).
+// using the default production callback client registry.
 func FetchCallbackDetails(ctx context.Context, client *Client, callbackID string) (CallbackDetails, error) {
+	return FetchCallbackDetailsWithRegistry(ctx, client, nil, callbackID)
+}
+
+// FetchCallbackDetailsWithRegistry resolves one callback UUID into full
+// owner-only context (request, decision/options/recommendation, block/review,
+// outcome, timing, recovery guidance validated by clients, and exact follow-up
+// CLI commands).
+func FetchCallbackDetailsWithRegistry(ctx context.Context, client *Client, clients *domain.CallbackClientRegistry, callbackID string) (CallbackDetails, error) {
 	var out CallbackDetails
 	if client == nil {
 		return out, validationError{"callback client required"}
@@ -54,7 +61,7 @@ func FetchCallbackDetails(ctx context.Context, client *Client, callbackID string
 	}
 	out.Callback = cb
 	out.Timing = timing
-	out.Recovery = BuildRecoveryGuide(cb)
+	out.Recovery = BuildRecoveryGuideWithRegistry(clients, cb)
 	out.Commands = buildDetailsCommands(cb)
 
 	req, err := client.GetRequest(ctx, cb.RequestID)

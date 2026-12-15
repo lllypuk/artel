@@ -87,6 +87,8 @@ type Store struct {
 	acpRetryPolicy      ACPSetupRetryPolicy
 	deliveryPolicyMu    sync.Mutex
 	deliveryPolicyLocks map[string]chan struct{}
+	callbackClientsMu   sync.RWMutex
+	callbackClients     *domain.CallbackClientRegistry
 }
 
 type Snapshot struct {
@@ -157,6 +159,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		acpClock:            time.Now,
 		acpRetryPolicy:      DefaultACPSetupRetryPolicy(),
 		deliveryPolicyLocks: make(map[string]chan struct{}),
+		callbackClients:     domain.DefaultCallbackClientRegistry(),
 	}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()

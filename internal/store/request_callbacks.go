@@ -213,19 +213,42 @@ func scanCallbackAttempt(row rowScanner) (domain.CallbackAttempt, error) {
 	return a, nil
 }
 
-func validatePutCallbackBinding(requestID, key string, in *PutCallbackBindingInput) error {
+// CallbackClients returns the store's active callback client registry,
+// defaulting to the production registry when unset.
+func (s *Store) CallbackClients() *domain.CallbackClientRegistry {
+	s.callbackClientsMu.RLock()
+	reg := s.callbackClients
+	s.callbackClientsMu.RUnlock()
+	if reg == nil {
+		return domain.DefaultCallbackClientRegistry()
+	}
+	return reg
+}
+
+// SetCallbackClients sets the callback client registry used by this store.
+// Passing nil restores the default production registry.
+func (s *Store) SetCallbackClients(reg *domain.CallbackClientRegistry) {
+	if reg == nil {
+		reg = domain.DefaultCallbackClientRegistry()
+	}
+	s.callbackClientsMu.Lock()
+	s.callbackClients = reg
+	s.callbackClientsMu.Unlock()
+}
+
+func validatePutCallbackBinding(clients *domain.CallbackClientRegistry, requestID, key string, in *PutCallbackBindingInput) error {
 	if !observerUUID(key) {
 		return domain.Invalid("canonical idempotency UUID required")
 	}
 	if !observerUUID(requestID) {
 		return domain.Invalid("canonical request UUID required")
 	}
-	if !domain.ValidCallbackClient(in.Client) {
+	if !clients.Supports(in.Client) {
 		return domain.Invalid("unsupported callback client")
 	}
-	canonicalConv, ok := domain.NormalizeCallbackConversationID(in.ConversationID)
+	canonicalConv, ok := clients.NormalizeConversationID(in.Client, in.ConversationID)
 	if !ok {
-		return domain.Invalid("canonical conversation_id UUID required")
+		return domain.Invalid("invalid conversation_id for callback client")
 	}
 	in.ConversationID = canonicalConv
 	if in.ExpectedVersion != nil && *in.ExpectedVersion < 0 {
@@ -350,10 +373,12 @@ func applyCallbackBindingPutTx(ctx context.Context, tx *sql.Tx, req domain.Reque
 }
 
 // PutCallbackBinding creates or updates an explicit post-turn callback binding
-// from requestID to a concrete external conversation UUID and atomically
-// materializes any currently open attention items (or completion) without duplicates.
+// from requestID to a concrete external conversation address validated by the
+// registered client and atomically materializes any currently open attention
+// items (or completion) without duplicates.
 func (s *Store) PutCallbackBinding(ctx context.Context, requestID, key string, in PutCallbackBindingInput) (Result, error) {
-	if err := validatePutCallbackBinding(requestID, key, &in); err != nil {
+	clients := s.CallbackClients()
+	if err := validatePutCallbackBinding(clients, requestID, key, &in); err != nil {
 		return Result{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -388,7 +413,7 @@ func (s *Store) PutCallbackBinding(ctx context.Context, requestID, key string, i
 	if err != nil {
 		return Result{}, err
 	}
-	if err := materializeLateCallbackBindingTx(ctx, tx, req, binding, now); err != nil {
+	if err := materializeLateCallbackBindingTx(ctx, tx, clients, req, binding, now); err != nil {
 		return Result{}, err
 	}
 	if hasLatest && latest.ID != binding.ID {
@@ -567,13 +592,13 @@ func insertCallbackIfAbsentTx(ctx context.Context, tx *sql.Tx, b domain.Callback
 	return err
 }
 
-func materializeCallbackForActiveBindingTx(ctx context.Context, tx *sql.Tx, requestID, now string, cand callbackCandidate) error {
+func materializeCallbackForActiveBindingTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, requestID, now string, cand callbackCandidate) error {
 	exists, err := hasTable(ctx, tx, "request_callbacks")
 	if err != nil || !exists {
 		return err
 	}
 	b, found, err := loadActiveCallbackBindingTx(ctx, tx, requestID)
-	if err != nil || !found || !domain.ValidCallbackClient(b.Client) {
+	if err != nil || !found || !clients.IsCanonicalConversationID(b.Client, b.ConversationID) {
 		return err
 	}
 	return insertCallbackIfAbsentTx(ctx, tx, b, cand, now)
@@ -677,8 +702,8 @@ func materializeLateCallbackBlocksTx(ctx context.Context, tx *sql.Tx, requestID 
 	return nil
 }
 
-func materializeLateCallbackBindingTx(ctx context.Context, tx *sql.Tx, req domain.Request, b domain.CallbackBinding, now string) error {
-	if !domain.ValidCallbackClient(b.Client) {
+func materializeLateCallbackBindingTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, req domain.Request, b domain.CallbackBinding, now string) error {
+	if !clients.IsCanonicalConversationID(b.Client, b.ConversationID) {
 		return nil
 	}
 	if req.State == "done" {
@@ -950,18 +975,16 @@ func validateClaimCallbackInput(callbackID, key string, in *ClaimCallbackInput) 
 	if !observerUUID(in.BindingID) {
 		return domain.Invalid("canonical binding_id UUID required")
 	}
-	canonicalConv, ok := domain.NormalizeCallbackConversationID(in.ConversationID)
-	if !ok {
-		return domain.Invalid("canonical conversation_id UUID required")
+	if !domain.ValidCallbackConversationID(in.ConversationID) {
+		return domain.Invalid("invalid conversation_id")
 	}
-	in.ConversationID = canonicalConv
 	if !domain.ValidReceiverID(in.ReceiverID) {
 		return domain.Invalid("invalid receiver_id")
 	}
 	return nil
 }
 
-func checkCallbackClaimEligibilityTx(ctx context.Context, tx *sql.Tx, c domain.RequestCallback, in ClaimCallbackInput) error {
+func checkCallbackClaimEligibilityTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, c domain.RequestCallback, in ClaimCallbackInput) error {
 	if err := domain.CheckVersion(in.ExpectedVersion, c.Version); err != nil {
 		return err
 	}
@@ -971,8 +994,11 @@ func checkCallbackClaimEligibilityTx(ctx context.Context, tx *sql.Tx, c domain.R
 	if c.SupersededAt != nil {
 		return domain.Conflict("callback is already superseded")
 	}
-	if !domain.ValidCallbackClient(c.Client) {
+	if !clients.Supports(c.Client) {
 		return domain.Conflict("unsupported callback client")
+	}
+	if !clients.IsCanonicalConversationID(c.Client, c.ConversationID) {
+		return domain.Conflict("invalid conversation_id for callback client")
 	}
 	if c.BindingID != in.BindingID || c.ConversationID != in.ConversationID {
 		return domain.Conflict("callback binding target mismatch")
@@ -981,7 +1007,7 @@ func checkCallbackClaimEligibilityTx(ctx context.Context, tx *sql.Tx, c domain.R
 	if err != nil {
 		return err
 	}
-	if !found || b.Status != domain.CallbackBindingActive || b.Client != c.Client || b.ConversationID != c.ConversationID {
+	if !found || b.Status != domain.CallbackBindingActive || b.Client != c.Client || b.ConversationID != c.ConversationID || !clients.IsCanonicalConversationID(b.Client, b.ConversationID) {
 		return domain.Conflict("callback binding is no longer active")
 	}
 	active, err := callbackSourceActiveTx(ctx, tx, c)
@@ -1016,11 +1042,20 @@ func (s *Store) ClaimCallback(ctx context.Context, callbackID, key string, in Cl
 	if err := validateClaimCallbackInput(callbackID, key, &in); err != nil {
 		return Result{}, err
 	}
+	clients := s.CallbackClients()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Result{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	c, loadErr := loadCallbackByIDTx(ctx, tx, callbackID)
+	if loadErr == nil && clients.Supports(c.Client) {
+		canonicalConv, ok := clients.NormalizeConversationID(c.Client, in.ConversationID)
+		if !ok {
+			return Result{}, domain.Invalid("invalid conversation_id for callback client")
+		}
+		in.ConversationID = canonicalConv
+	}
 	m := callbackMutation("claim", key, struct {
 		CallbackID string
 		Input      ClaimCallbackInput
@@ -1028,11 +1063,10 @@ func (s *Store) ClaimCallback(ctx context.Context, callbackID, key string, in Cl
 	if res, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return res, err
 	}
-	c, err := loadCallbackByIDTx(ctx, tx, callbackID)
-	if err != nil {
-		return Result{}, err
+	if loadErr != nil {
+		return Result{}, loadErr
 	}
-	if err := checkCallbackClaimEligibilityTx(ctx, tx, c, in); err != nil {
+	if err := checkCallbackClaimEligibilityTx(ctx, tx, clients, c, in); err != nil {
 		return Result{}, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -1168,13 +1202,13 @@ func (s *Store) RecordCallbackAttempt(ctx context.Context, callbackID, attemptID
 		attempt.State, attempt.ClientRef, attempt.FailureReason, attempt.UnknownReason, now, attempt.ID, c.ID); err != nil {
 		return Result{}, err
 	}
-	if err := applyCallbackAttemptOutcomeTx(ctx, tx, &c, in, now); err != nil {
+	if err := applyCallbackAttemptOutcomeTx(ctx, tx, s.CallbackClients(), &c, in, now); err != nil {
 		return Result{}, err
 	}
 	return commitNotificationResult(ctx, tx, m, 200, domain.CallbackClaimResult{Callback: c, Attempt: attempt})
 }
 
-func applyCallbackAttemptOutcomeTx(ctx context.Context, tx *sql.Tx, c *domain.RequestCallback, in RecordCallbackAttemptInput, now string) error {
+func applyCallbackAttemptOutcomeTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, c *domain.RequestCallback, in RecordCallbackAttemptInput, now string) error {
 	c.ActiveAttemptID = ""
 	c.Version++
 	c.UpdatedAt = now
@@ -1191,7 +1225,7 @@ func applyCallbackAttemptOutcomeTx(ctx context.Context, tx *sql.Tx, c *domain.Re
 		c.UnknownReason = in.UnknownReason
 	case domain.CallbackAttemptRetryableFailure, domain.CallbackAttemptUnsupportedClient:
 		var err error
-		handoffToActive, err = transitionCallbackRetryableFailureTx(ctx, tx, c, in.FailureReason, now)
+		handoffToActive, err = transitionCallbackRetryableFailureTx(ctx, tx, clients, c, in.FailureReason, now)
 		if err != nil {
 			return err
 		}
@@ -1208,17 +1242,18 @@ func applyCallbackAttemptOutcomeTx(ctx context.Context, tx *sql.Tx, c *domain.Re
 	if !handoffToActive {
 		return nil
 	}
-	return handoffSupersededCallbackToActiveTx(ctx, tx, c, now)
+	return handoffSupersededCallbackToActiveTx(ctx, tx, clients, c, now)
 }
 
-func transitionCallbackRetryableFailureTx(ctx context.Context, tx *sql.Tx, c *domain.RequestCallback, failureReason, now string) (bool, error) {
+func transitionCallbackRetryableFailureTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, c *domain.RequestCallback, failureReason, now string) (bool, error) {
 	c.LastFailureReason = failureReason
 	b, found, err := loadCallbackBindingByIDTx(ctx, tx, c.BindingID)
 	if err != nil {
 		return false, err
 	}
-	bindingActive := found && b.Status == domain.CallbackBindingActive && b.ConversationID == c.ConversationID &&
-		domain.ValidCallbackClient(c.Client) && domain.ValidCallbackClient(b.Client) && b.Client == c.Client
+	bindingActive := found && b.Status == domain.CallbackBindingActive &&
+		b.Client == c.Client && b.ConversationID == c.ConversationID &&
+		clients.IsCanonicalConversationID(c.Client, c.ConversationID)
 	sourceActive, err := callbackSourceActiveTx(ctx, tx, *c)
 	if err != nil {
 		return false, err
@@ -1243,17 +1278,17 @@ func transitionCallbackRetryableFailureTx(ctx context.Context, tx *sql.Tx, c *do
 	}
 	c.State = domain.CallbackStateSuperseded
 	c.SupersededAt = &now
-	if hasActive && activeB.ConversationID != c.ConversationID {
+	if hasActive && (activeB.Client != c.Client || activeB.ConversationID != c.ConversationID) {
 		c.SupersededReason = domain.CallbackSupersededBindingChanged
 	} else {
 		c.SupersededReason = domain.CallbackSupersededBindingRevoked
 	}
-	return hasActive && domain.ValidCallbackClient(activeB.Client), nil
+	return hasActive && clients.IsCanonicalConversationID(activeB.Client, activeB.ConversationID), nil
 }
 
-func handoffSupersededCallbackToActiveTx(ctx context.Context, tx *sql.Tx, c *domain.RequestCallback, now string) error {
+func handoffSupersededCallbackToActiveTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, c *domain.RequestCallback, now string) error {
 	activeB, hasActive, err := loadActiveCallbackBindingTx(ctx, tx, c.RequestID)
-	if err != nil || !hasActive || !domain.ValidCallbackClient(activeB.Client) {
+	if err != nil || !hasActive || !clients.IsCanonicalConversationID(activeB.Client, activeB.ConversationID) {
 		return err
 	}
 	repID, inserted, err := insertCallbackIfAbsentReturningIDTx(ctx, tx, activeB, candidateFromCallback(*c), now)
@@ -1265,12 +1300,12 @@ func handoffSupersededCallbackToActiveTx(ctx context.Context, tx *sql.Tx, c *dom
 	return err
 }
 
-func checkCallbackBindingStillActiveTx(ctx context.Context, tx *sql.Tx, c domain.RequestCallback) error {
+func checkCallbackBindingStillActiveTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, c domain.RequestCallback) error {
 	b, found, err := loadCallbackBindingByIDTx(ctx, tx, c.BindingID)
 	if err != nil {
 		return err
 	}
-	if !found || b.Status != domain.CallbackBindingActive || b.Client != c.Client || b.ConversationID != c.ConversationID {
+	if !found || b.Status != domain.CallbackBindingActive || b.Client != c.Client || b.ConversationID != c.ConversationID || !clients.IsCanonicalConversationID(b.Client, b.ConversationID) {
 		return domain.Conflict("callback binding is no longer active")
 	}
 	return nil
@@ -1313,7 +1348,7 @@ func (s *Store) AckCallbackProcessing(ctx context.Context, callbackID, key strin
 	if c.SupersededAt != nil {
 		return Result{}, domain.Conflict("callback is already superseded")
 	}
-	if err := checkCallbackBindingStillActiveTx(ctx, tx, c); err != nil {
+	if err := checkCallbackBindingStillActiveTx(ctx, tx, s.CallbackClients(), c); err != nil {
 		return Result{}, err
 	}
 	active, err := callbackSourceActiveTx(ctx, tx, c)
@@ -1375,7 +1410,7 @@ func (s *Store) ConfirmCallbackReply(ctx context.Context, callbackID, key string
 		if c.SupersededAt != nil {
 			return Result{}, domain.Conflict("callback is already superseded")
 		}
-		if err := checkCallbackBindingStillActiveTx(ctx, tx, c); err != nil {
+		if err := checkCallbackBindingStillActiveTx(ctx, tx, s.CallbackClients(), c); err != nil {
 			return Result{}, err
 		}
 	}
@@ -1433,7 +1468,7 @@ func (s *Store) ResolveCallback(ctx context.Context, callbackID, key string, in 
 			return Result{}, err
 		}
 	case domain.CallbackStateUnknown:
-		if err := resolveUnknownCallbackTx(ctx, tx, &c, in.Action, now); err != nil {
+		if err := resolveUnknownCallbackTx(ctx, tx, s.CallbackClients(), &c, in.Action, now); err != nil {
 			return Result{}, err
 		}
 	default:
@@ -1473,11 +1508,11 @@ func markUnknownCallbackAttemptsResolvedTx(ctx context.Context, tx *sql.Tx, call
 	return err
 }
 
-func checkCallbackResolvableToAcceptedTx(ctx context.Context, tx *sql.Tx, c domain.RequestCallback) error {
+func checkCallbackResolvableToAcceptedTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, c domain.RequestCallback) error {
 	if c.SupersededAt != nil {
 		return domain.Conflict("cannot resolve obsolete callback to accepted")
 	}
-	if err := checkCallbackBindingStillActiveTx(ctx, tx, c); err != nil {
+	if err := checkCallbackBindingStillActiveTx(ctx, tx, clients, c); err != nil {
 		return err
 	}
 	active, err := callbackSourceActiveTx(ctx, tx, c)
@@ -1490,14 +1525,14 @@ func checkCallbackResolvableToAcceptedTx(ctx context.Context, tx *sql.Tx, c doma
 	return nil
 }
 
-func resolveUnknownCallbackTx(ctx context.Context, tx *sql.Tx, c *domain.RequestCallback, action, now string) error {
+func resolveUnknownCallbackTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, c *domain.RequestCallback, action, now string) error {
 	switch action {
 	case domain.CallbackResolveUnknown:
 		return domain.Conflict("callback is already in unknown state")
 	case domain.CallbackResolvePending:
-		return resolveUnknownCallbackPendingTx(ctx, tx, c, now)
+		return resolveUnknownCallbackPendingTx(ctx, tx, clients, c, now)
 	case domain.CallbackResolveAccepted:
-		if err := checkCallbackResolvableToAcceptedTx(ctx, tx, *c); err != nil {
+		if err := checkCallbackResolvableToAcceptedTx(ctx, tx, clients, *c); err != nil {
 			return err
 		}
 		c.State = domain.CallbackStateAccepted
@@ -1535,7 +1570,7 @@ func resolveUnknownCallbackTx(ctx context.Context, tx *sql.Tx, c *domain.Request
 	return markUnknownCallbackAttemptsResolvedTx(ctx, tx, c.ID, action, now)
 }
 
-func resolveUnknownCallbackPendingTx(ctx context.Context, tx *sql.Tx, c *domain.RequestCallback, now string) error {
+func resolveUnknownCallbackPendingTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, c *domain.RequestCallback, now string) error {
 	if c.SupersededAt != nil {
 		return domain.Conflict("cannot requeue obsolete callback")
 	}
@@ -1550,9 +1585,9 @@ func resolveUnknownCallbackPendingTx(ctx context.Context, tx *sql.Tx, c *domain.
 	if err != nil {
 		return err
 	}
-	if found && origB.Status == domain.CallbackBindingActive && origB.ConversationID == c.ConversationID {
-		if !domain.ValidCallbackClient(c.Client) || !domain.ValidCallbackClient(origB.Client) || origB.Client != c.Client {
-			return domain.Conflict("unsupported callback client; rebind to a supported client first")
+	if found && origB.Status == domain.CallbackBindingActive && origB.Client == c.Client && origB.ConversationID == c.ConversationID {
+		if !clients.IsCanonicalConversationID(c.Client, c.ConversationID) {
+			return domain.Conflict("unsupported callback client or invalid conversation_id; rebind to a supported client first")
 		}
 		c.State = domain.CallbackStatePending
 		c.UnknownReason = ""
@@ -1569,10 +1604,10 @@ func resolveUnknownCallbackPendingTx(ctx context.Context, tx *sql.Tx, c *domain.
 		}
 		return markUnknownCallbackAttemptsResolvedTx(ctx, tx, c.ID, domain.CallbackResolvePending, now)
 	}
-	return resolveUnknownCallbackOnRevokedBindingTx(ctx, tx, c, now)
+	return resolveUnknownCallbackOnRevokedBindingTx(ctx, tx, clients, c, now)
 }
 
-func resolveUnknownCallbackOnRevokedBindingTx(ctx context.Context, tx *sql.Tx, c *domain.RequestCallback, now string) error {
+func resolveUnknownCallbackOnRevokedBindingTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, c *domain.RequestCallback, now string) error {
 	activeB, hasActive, err := loadActiveCallbackBindingTx(ctx, tx, c.RequestID)
 	if err != nil {
 		return err
@@ -1580,8 +1615,11 @@ func resolveUnknownCallbackOnRevokedBindingTx(ctx context.Context, tx *sql.Tx, c
 	if !hasActive {
 		return domain.Conflict("no active callback binding for request")
 	}
-	if !domain.ValidCallbackClient(activeB.Client) {
+	if !clients.Supports(activeB.Client) {
 		return domain.Conflict("active callback binding uses unsupported client")
+	}
+	if !clients.IsCanonicalConversationID(activeB.Client, activeB.ConversationID) {
+		return domain.Conflict("active callback binding has invalid conversation_id")
 	}
 	var dupExists bool
 	if err := tx.QueryRowContext(ctx,
@@ -1596,7 +1634,7 @@ func resolveUnknownCallbackOnRevokedBindingTx(ctx context.Context, tx *sql.Tx, c
 		return domain.Conflict("another callback already exists for this source")
 	}
 	reason := domain.CallbackSupersededBindingRevoked
-	if activeB.ConversationID != c.ConversationID {
+	if activeB.Client != c.Client || activeB.ConversationID != c.ConversationID {
 		reason = domain.CallbackSupersededBindingChanged
 	}
 	c.State = domain.CallbackStateSuperseded
