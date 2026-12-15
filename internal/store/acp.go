@@ -646,6 +646,9 @@ func (s *Store) RecoverACP(ctx context.Context) error {
 	if err := s.RecoverCallbacks(ctx); err != nil {
 		return err
 	}
+	if err := s.RecoverRevisionDeliveries(ctx); err != nil {
+		return err
+	}
 	if err := s.recoverSetupACP(ctx); err != nil {
 		return err
 	}

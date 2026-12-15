@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -73,6 +74,28 @@ func validateResultNestedObjects(fields map[string]json.RawMessage) error {
 					return domain.Invalid("required JSON field missing")
 				}
 			}
+		}
+	}
+	return validateNestedDeliveryLimit(fields)
+}
+
+func validateNestedDeliveryLimit(fields map[string]json.RawMessage) error {
+	raw, ok := fields["delivery_limit"]
+	if !ok {
+		return nil
+	}
+	nested, err := decodeObject(raw)
+	if err != nil {
+		return err
+	}
+	allowed := []string{"publish_branch", "create_pull_request", "merge_target_branch", "release"}
+	for name, value := range nested {
+		if !slices.Contains(allowed, name) {
+			return domain.Invalid("unknown JSON field")
+		}
+		trimmed := bytes.TrimSpace(value)
+		if !bytes.Equal(trimmed, []byte("true")) && !bytes.Equal(trimmed, []byte("false")) {
+			return domain.Invalid("invalid field type")
 		}
 	}
 	return nil

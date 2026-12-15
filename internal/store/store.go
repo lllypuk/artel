@@ -68,20 +68,25 @@ var blockReactionsSchema string
 //go:embed request_callbacks_schema.sql
 var requestCallbacksSchema string
 
+//go:embed delivery_policy_schema.sql
+var deliveryPolicySchema string
+
 const schemaVersion = 19
 
 type Store struct {
-	db              *sql.DB
-	dataDir         string
-	observerMu      sync.Mutex
-	observerClock   func() time.Time
-	observerSeen    map[string]time.Time
-	deliveryMu      sync.Mutex
-	deliveryReadyMu sync.Mutex
-	deliveryReady   map[string]time.Time
-	acpMu           sync.Mutex
-	acpClock        func() time.Time
-	acpRetryPolicy  ACPSetupRetryPolicy
+	db                  *sql.DB
+	dataDir             string
+	observerMu          sync.Mutex
+	observerClock       func() time.Time
+	observerSeen        map[string]time.Time
+	deliveryMu          sync.Mutex
+	deliveryReadyMu     sync.Mutex
+	deliveryReady       map[string]time.Time
+	acpMu               sync.Mutex
+	acpClock            func() time.Time
+	acpRetryPolicy      ACPSetupRetryPolicy
+	deliveryPolicyMu    sync.Mutex
+	deliveryPolicyLocks map[string]chan struct{}
 }
 
 type Snapshot struct {
@@ -144,13 +149,14 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{
-		db:             db,
-		dataDir:        filepath.Dir(absolute),
-		observerClock:  time.Now,
-		observerSeen:   make(map[string]time.Time),
-		deliveryReady:  make(map[string]time.Time),
-		acpClock:       time.Now,
-		acpRetryPolicy: DefaultACPSetupRetryPolicy(),
+		db:                  db,
+		dataDir:             filepath.Dir(absolute),
+		observerClock:       time.Now,
+		observerSeen:        make(map[string]time.Time),
+		deliveryReady:       make(map[string]time.Time),
+		acpClock:            time.Now,
+		acpRetryPolicy:      DefaultACPSetupRetryPolicy(),
+		deliveryPolicyLocks: make(map[string]chan struct{}),
 	}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
@@ -404,7 +410,12 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 	if err := migrateBlockReactions(ctx, tx, version); err != nil {
 		return err
 	}
+	// Both sets of tables belong to v19. The delivery schema advances
+	// user_version after the callback tables are in the same transaction.
 	if err := migrateRequestCallbacks(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateDeliveryPolicy(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{
@@ -630,6 +641,9 @@ func (s *Store) Apply(ctx context.Context, m Mutation, fn func(*Snapshot) (Resul
 	if err == nil {
 		if method != m.Method || path != m.Path || hash != m.Hash {
 			return Result{}, domain.Conflict("idempotency key reused for a different request")
+		}
+		if result.Status == 0 {
+			return Result{}, domain.Conflict("operation with this idempotency key is already in progress")
 		}
 		return result, tx.Commit()
 	}

@@ -87,7 +87,7 @@ func TestRequestCallbacksV18UpgradePreservesData(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate an existing v18 database before request_callbacks tables existed.
+	// Simulate v18, before either half of the v19 migration existed.
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +96,10 @@ func TestRequestCallbacksV18UpgradePreservesData(t *testing.T) {
 		"DROP TABLE request_callback_attempts",
 		"DROP TABLE request_callbacks",
 		"DROP TABLE request_callback_bindings",
+		"DROP TABLE request_delivery_attempts",
+		"DROP TABLE request_deliveries",
+		"DROP TABLE request_delivery_policies",
+		"DROP TABLE project_delivery_policies",
 		"PRAGMA user_version=18",
 	} {
 		if _, err := db.ExecContext(t.Context(), stmt); err != nil {

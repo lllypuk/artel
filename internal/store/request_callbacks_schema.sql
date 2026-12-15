@@ -88,5 +88,3 @@ CREATE UNIQUE INDEX IF NOT EXISTS request_callback_attempts_one_dispatching
  ON request_callback_attempts(callback_id) WHERE state='dispatching';
 CREATE INDEX IF NOT EXISTS request_callback_attempts_callback
  ON request_callback_attempts(callback_id, attempt_number);
-
-PRAGMA user_version=19;

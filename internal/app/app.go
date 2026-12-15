@@ -61,9 +61,23 @@ func (s *Service) Execute(ctx context.Context, key, method, path string, c Comma
 		return store.Result{}, err
 	}
 	hash := sha256.Sum256(payload)
-	return s.store.Apply(ctx, store.Mutation{Key: key, Method: method, Path: path, Hash: hex.EncodeToString(hash[:])}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
-		return execute(snap, c)
-	})
+	apply := func() (store.Result, error) {
+		return s.store.Apply(ctx, store.Mutation{Key: key, Method: method, Path: path, Hash: hex.EncodeToString(hash[:])}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+			return execute(snap, c)
+		})
+	}
+	if c.Action == EditProject && c.Archived != nil && c.ProjectID != "" {
+		var result store.Result
+		var applyErr error
+		if lockErr := s.store.WithDeliveryPolicyLock(ctx, c.ProjectID, func() error {
+			result, applyErr = apply()
+			return nil
+		}); lockErr != nil {
+			return store.Result{}, MapWorkspaceAPIError(lockErr)
+		}
+		return result, applyErr
+	}
+	return apply()
 }
 
 func execute(snap *store.Snapshot, c Command) (store.Result, *store.Event, error) {

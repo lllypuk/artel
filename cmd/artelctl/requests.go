@@ -44,7 +44,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer|events|watch [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -217,6 +217,18 @@ func requests(args []string, out, errOut io.Writer) int {
 	}
 	if command == "watch" {
 		return requestWatchCommand(args[1:], out, errOut)
+	}
+	if command == "delivery-policy" {
+		return runRequestsDeliveryPolicy(args[1:], out, errOut)
+	}
+	if command == "deliveries" {
+		return runRequestsDeliveries(args[1:], out, errOut)
+	}
+	if command == "delivery" {
+		return runRequestsDeliveryShow(args[1:], out, errOut)
+	}
+	if command == "delivery-resolve" {
+		return runRequestsDeliveryResolve(args[1:], out, errOut)
 	}
 	return runRequestSpec(command, args[1:], out, errOut)
 }
