@@ -1301,6 +1301,88 @@ def main():
             assert blk_after_kill["callback"]["state"] == "unknown"
             assert blk_after_kill["callback"]["unknown_reason"] == "daemon_restart"
 
+            # Rebind req2 to a new conversation while cb_blk_id is unknown -> zero auto-dispatch,
+            # resolve --action accepted on revoked binding fails (409) leaving unknown intact,
+            # and explicit resolve --action pending cleanly hands off to the new binding!
+            thread_d = str(uuid.uuid4())
+            fake_codex.add_thread(thread_d)
+            b_req2_new = json.loads(
+                run_cli(
+                    env,
+                    [
+                        "callbacks",
+                        "bind",
+                        *owner_flags,
+                        "--request",
+                        req2_id,
+                        "--client",
+                        "codex",
+                        "--conversation",
+                        thread_d,
+                        "--expected-version",
+                        "1",
+                    ],
+                ).stdout
+            )
+            assert len(json.loads(run_cli(env, ["callbacks", "list", *owner_flags, "--request", req2_id, "--binding", b_req2_new["id"]]).stdout)["callbacks"]) == 0
+            res_acc_revoked = run_cli(
+                initiator_env,
+                [
+                    "callbacks",
+                    "resolve",
+                    "--callback",
+                    cb_blk_id,
+                    "--action",
+                    "accepted",
+                    "--expected-version",
+                    str(blk_after_kill["callback"]["version"]),
+                ],
+                expect_rc=1,
+            )
+            assert "409" in res_acc_revoked.stderr or "conflict" in res_acc_revoked.stderr.lower(), res_acc_revoked.stderr
+            res_pend_key = str(uuid.uuid4())
+            res_pend = json.loads(
+                run_cli(
+                    initiator_env,
+                    [
+                        "callbacks",
+                        "resolve",
+                        "--callback",
+                        cb_blk_id,
+                        "--action",
+                        "pending",
+                        "--expected-version",
+                        str(blk_after_kill["callback"]["version"]),
+                        "--request-id",
+                        res_pend_key,
+                    ],
+                ).stdout
+            )
+            assert res_pend["state"] == "superseded" and res_pend["replacement_callback_id"]
+            # Idempotent replay of resolve --action pending returns identical receipt.
+            res_pend_replay = json.loads(
+                run_cli(
+                    initiator_env,
+                    [
+                        "callbacks",
+                        "resolve",
+                        "--callback",
+                        cb_blk_id,
+                        "--action",
+                        "pending",
+                        "--expected-version",
+                        str(blk_after_kill["callback"]["version"]),
+                        "--request-id",
+                        res_pend_key,
+                    ],
+                ).stdout
+            )
+            assert res_pend_replay["replacement_callback_id"] == res_pend["replacement_callback_id"]
+            listed_d = json.loads(
+                run_cli(env, ["callbacks", "list", *owner_flags, "--request", req2_id, "--binding", b_req2_new["id"]]).stdout
+            )
+            assert len(listed_d["callbacks"]) == 1 and listed_d["callbacks"][0]["id"] == res_pend["replacement_callback_id"]
+
             # Scenario 5: Binding revoke/replace race during held thread/resume -> 409 conflict;
             # unacked accepted superseded & handed off to new conversation; old fresh ack rejected (409);
             # committed ack replay succeeds after unbind and produces zero duplicates on rebind.

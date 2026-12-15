@@ -562,7 +562,7 @@ func assertProcessingBindingChangeAndReplay(t *testing.T, s *Store, reqID string
 
 func assertUnknownBindingChangeAndRevokedAckGuard(t *testing.T, s *Store, reqID string, b4 domain.CallbackBinding) {
 	t.Helper()
-	mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{Action: "ask", RequestID: reqID, Actor: domain.Coordinator}, RequestInput{
+	decUnk := mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{Action: "ask", RequestID: reqID, Actor: domain.Coordinator}, RequestInput{
 		Question: "Unknown guard", Scope: "cli", Options: []string{"1", "2"}, Recommendation: "1",
 	})
 	cb4 := mustSingleActiveCallback(t, s, reqID)
@@ -570,21 +570,71 @@ func assertUnknownBindingChangeAndRevokedAckGuard(t *testing.T, s *Store, reqID 
 	unk4 := mustRecordCallbackAttempt(t, s, cb4.ID, cl4.Attempt.ID, RecordCallbackAttemptInput{
 		Outcome: domain.CallbackAttemptUnknown, UnknownReason: domain.CallbackUnknownTransportDisconnected,
 	})
-	b5 := mustPutCallbackBinding(t, s, reqID, uuid.NewV4().String(), &b4.Version)
+	convE := uuid.NewV4().String()
+	b5 := mustPutCallbackBinding(t, s, reqID, convE, &b4.Version)
+	// Unknown callback MUST NOT auto-materialize on b5 before explicit owner resolution.
 	p5, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, BindingID: b5.ID})
 	if err != nil || len(p5.Callbacks) != 0 {
 		t.Fatalf("unknown callback must NOT auto-materialize on b5, got %+v err=%v", p5, err)
 	}
-	resAcc, err := s.ResolveCallback(t.Context(), cb4.ID, uuid.NewV4().String(), ResolveCallbackInput{
+	// Resolve unknown -> accepted on a revoked binding MUST fail with 409 without leaving unknown!
+	_, err = s.ResolveCallback(t.Context(), cb4.ID, uuid.NewV4().String(), ResolveCallbackInput{
 		Action: domain.CallbackResolveAccepted, ExpectedVersion: unk4.Callback.Version,
 	})
-	if err != nil {
-		t.Fatalf("resolve unknown -> accepted: %v", err)
+	assertStoreConflict(t, "resolve unknown->accepted on revoked binding", err)
+	stillUnk, err := s.GetCallbackPage(t.Context(), cb4.ID, CallbackDetailQuery{})
+	if err != nil || stillUnk.Callback.State != domain.CallbackStateUnknown || stillUnk.Callback.Version != unk4.Callback.Version {
+		t.Fatalf("expected cb4 to remain unknown after rejected resolve accepted, got %+v err=%v", stillUnk.Callback, err)
 	}
-	var accFromUnk domain.RequestCallback
-	if err := json.Unmarshal(resAcc.Body, &accFromUnk); err != nil {
+	// Explicit owner resolve unknown -> pending now cleanly supersedes cb4 and creates ONE replacement on b5!
+	resolveKey := uuid.NewV4().String()
+	resolveIn := ResolveCallbackInput{Action: domain.CallbackResolvePending, ExpectedVersion: unk4.Callback.Version}
+	resPending, err := s.ResolveCallback(t.Context(), cb4.ID, resolveKey, resolveIn)
+	if err != nil {
+		t.Fatalf("resolve unknown->pending after rejected accepted: %v", err)
+	}
+	// Idempotent replay of resolve unknown->pending returns exact saved receipt.
+	resReplay, err := s.ResolveCallback(t.Context(), cb4.ID, resolveKey, resolveIn)
+	if err != nil || !reflect.DeepEqual(resPending, resReplay) {
+		t.Fatalf("expected idempotent resolve pending replay, err=%v", err)
+	}
+	var resolvedOld domain.RequestCallback
+	if err := json.Unmarshal(resPending.Body, &resolvedOld); err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.AckCallbackProcessing(t.Context(), cb4.ID, uuid.NewV4().String(), AckCallbackInput{ExpectedVersion: accFromUnk.Version})
-	assertStoreConflict(t, "fresh ack on accepted callback whose binding was revoked", err)
+	if resolvedOld.State != domain.CallbackStateSuperseded || resolvedOld.ReplacementCallbackID == "" {
+		t.Fatalf("expected superseded cb4 with replacement on b5, got %+v", resolvedOld)
+	}
+	// Fresh ack on old cb4 stays rejected (409), while replacement cb5 on b5 can complete normally.
+	_, err = s.AckCallbackProcessing(t.Context(), cb4.ID, uuid.NewV4().String(), AckCallbackInput{ExpectedVersion: resolvedOld.Version})
+	assertStoreConflict(t, "fresh ack on superseded old unknown cb4", err)
+	cb5 := mustSingleActiveCallback(t, s, reqID)
+	if cb5.ID != resolvedOld.ReplacementCallbackID || cb5.BindingID != b5.ID || cb5.ConversationID != convE {
+		t.Fatalf("expected replacement cb5 on b5, got %+v", cb5)
+	}
+	// Also verify resolve unknown -> accepted fails with 409 when source becomes obsolete even on active binding!
+	cl5 := mustClaimCallback(t, s, cb5, "recv-5")
+	unk5 := mustRecordCallbackAttempt(t, s, cb5.ID, cl5.Attempt.ID, RecordCallbackAttemptInput{
+		Outcome: domain.CallbackAttemptUnknown, UnknownReason: domain.CallbackUnknownAmbiguousResponse,
+	})
+	mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{
+		Action: "answer", RequestID: reqID, DecisionID: decUnk.ID, Actor: domain.RequestOwner,
+	}, RequestInput{Choice: "1"})
+	d5, err := s.GetCallbackPage(t.Context(), cb5.ID, CallbackDetailQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.ResolveCallback(t.Context(), cb5.ID, uuid.NewV4().String(), ResolveCallbackInput{
+		Action: domain.CallbackResolveAccepted, ExpectedVersion: d5.Callback.Version,
+	})
+	assertStoreConflict(t, "resolve unknown->accepted on obsolete answered decision", err)
+	// Still stays unknown (can cleanly resolve to dismissed).
+	if d5.Callback.State != domain.CallbackStateUnknown || unk5.Callback.State != domain.CallbackStateUnknown {
+		t.Fatalf("expected cb5 unknown before dismiss, got %+v", d5.Callback)
+	}
+	if _, err := s.ResolveCallback(t.Context(), cb5.ID, uuid.NewV4().String(), ResolveCallbackInput{
+		Action: domain.CallbackResolveDismissed, ExpectedVersion: d5.Callback.Version,
+	}); err != nil {
+		t.Fatalf("resolve obsolete unknown -> dismissed: %v", err)
+	}
 }

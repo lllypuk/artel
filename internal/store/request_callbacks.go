@@ -1473,6 +1473,23 @@ func markUnknownCallbackAttemptsResolvedTx(ctx context.Context, tx *sql.Tx, call
 	return err
 }
 
+func checkCallbackResolvableToAcceptedTx(ctx context.Context, tx *sql.Tx, c domain.RequestCallback) error {
+	if c.SupersededAt != nil {
+		return domain.Conflict("cannot resolve obsolete callback to accepted")
+	}
+	if err := checkCallbackBindingStillActiveTx(ctx, tx, c); err != nil {
+		return err
+	}
+	active, err := callbackSourceActiveTx(ctx, tx, c)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return domain.Conflict("callback source is no longer active")
+	}
+	return nil
+}
+
 func resolveUnknownCallbackTx(ctx context.Context, tx *sql.Tx, c *domain.RequestCallback, action, now string) error {
 	switch action {
 	case domain.CallbackResolveUnknown:
@@ -1480,6 +1497,9 @@ func resolveUnknownCallbackTx(ctx context.Context, tx *sql.Tx, c *domain.Request
 	case domain.CallbackResolvePending:
 		return resolveUnknownCallbackPendingTx(ctx, tx, c, now)
 	case domain.CallbackResolveAccepted:
+		if err := checkCallbackResolvableToAcceptedTx(ctx, tx, *c); err != nil {
+			return err
+		}
 		c.State = domain.CallbackStateAccepted
 		if c.AcceptedAt == nil {
 			c.AcceptedAt = &now

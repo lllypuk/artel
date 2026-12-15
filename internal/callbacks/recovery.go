@@ -44,12 +44,12 @@ func buildDispatchingRecovery(cb domain.RequestCallback, inspect string) *Recove
 		State:          cb.State,
 		Reason:         "in_flight_attempt",
 		Obsolete:       cb.SupersededAt != nil,
-		Warning:        fmt.Sprintf("Callback dispatch %s is still marked dispatching and may be executing in another receiver for conversation %s. Confirm the original receiver has exited before fencing to unknown; never resend blindly.", attemptLabel, cb.ConversationID),
+		Warning:        fmt.Sprintf("Callback dispatch %s is still marked dispatching and may be executing in another receiver for conversation %s. Confirm the original receiver has exited before fencing to unknown (resolve --action unknown does NOT terminate a live receiver or close its active socket); never resend blindly.", attemptLabel, cb.ConversationID),
 		InspectCommand: inspect,
 		Steps: []string{
-			fmt.Sprintf("1. Inspect (%s) and confirm the original artelctl callbacks receive process for %s has exited.", inspect, attemptLabel),
+			fmt.Sprintf("1. Inspect (%s) and stop or confirm the original artelctl callbacks receive process for %s has exited (resolve does not interrupt a live socket).", inspect, attemptLabel),
 			fmt.Sprintf("2. Fence the attempt to unknown: artelctl callbacks resolve --callback %s --action unknown --expected-version %d", cb.ID, cb.Version),
-			fmt.Sprintf("3. Inspect conversation %s to verify whether a turn or reply already occurred, then resolve to accepted, processing, replied, dismissed, or (ONLY after confirming non-delivery) pending.", cb.ConversationID),
+			fmt.Sprintf("3. Inspect conversation %s to verify whether a turn or reply already occurred, then resolve to processing, replied, dismissed, accepted (only while this binding and source remain active), or (ONLY after confirming non-delivery) pending.", cb.ConversationID),
 		},
 	}
 }
@@ -72,8 +72,9 @@ func buildUnknownRecovery(cb domain.RequestCallback, inspect string) *RecoveryGu
 		steps = []string{
 			fmt.Sprintf("Inspect full owner details safely: artelctl callbacks details --callback %s", cb.ID),
 			fmt.Sprintf("Confirm the original receiver exited (inspect %s) and verify whether conversation %s already received the callback turn.", inspect, cb.ConversationID),
-			fmt.Sprintf("ONLY after confirming non-delivery: artelctl callbacks resolve --callback %s --action pending --expected-version %d", cb.ID, cb.Version),
-			fmt.Sprintf("If verified accepted by client: artelctl callbacks resolve --callback %s --action accepted --expected-version %d", cb.ID, cb.Version),
+			fmt.Sprintf("ONLY after confirming non-delivery in conversation %s (moves to the current active binding if rebound): artelctl callbacks resolve --callback %s --action pending --expected-version %d", cb.ConversationID, cb.ID, cb.Version),
+			fmt.Sprintf("If verified accepted by client (only while this binding and source are still active): artelctl callbacks resolve --callback %s --action accepted --expected-version %d", cb.ID, cb.Version),
+			fmt.Sprintf("If verified processing in dialogue: artelctl callbacks resolve --callback %s --action processing --expected-version %d", cb.ID, cb.Version),
 			fmt.Sprintf("If verified replied in dialogue: artelctl callbacks resolve --callback %s --action replied --expected-version %d", cb.ID, cb.Version),
 			fmt.Sprintf("To dismiss without retrying: artelctl callbacks resolve --callback %s --action dismissed --expected-version %d", cb.ID, cb.Version),
 		}
