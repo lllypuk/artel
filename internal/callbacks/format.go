@@ -33,7 +33,7 @@ func FormatCallbackPayload(cb domain.RequestCallback) (string, error) {
 		evLine = cb.EventID
 	}
 	return fmt.Sprintf(
-		"%s\ncallback_id=%s\nrequest_id=%s\nevent_id=%s\nkind=%s\naction=Прочитай детали через авторизованный CLI (artelctl callbacks details --callback %s), подтверди обработку (artelctl callbacks ack --callback %s --expected-version <VER>), дай один краткий ответ на русском в этом диалоге (при выборе укажи варианты и рекомендацию), затем подтверди ответ (artelctl callbacks confirm-reply --callback %s --expected-version <NEXT_VER>).",
+		"%s\ncallback_id=%s\nrequest_id=%s\nevent_id=%s\nkind=%s\naction=Прочитай состояние и детали через авторизованный CLI (artelctl callbacks details --callback %s). Если статус dispatching, дождись перехода в accepted. Подтверди обработку только из accepted (artelctl callbacks ack --callback %s --expected-version <VER>). Публикуй один краткий ответ на русском в этом диалоге (при выборе укажи варианты и рекомендацию) только после успешного собственного ack; при дубле, конфликте или статусе unknown/processing/replied повторно не отвечай. После ответа подтверди его (artelctl callbacks confirm-reply --callback %s --expected-version <NEXT_VER>).",
 		callbackPayloadHeader,
 		cb.ID,
 		cb.RequestID,

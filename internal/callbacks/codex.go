@@ -56,7 +56,7 @@ type jsonRPCResponse struct {
 	Error   *jsonRPCError   `json:"error,omitempty"`
 }
 
-type codexThreadReadResult struct {
+type codexThreadResponse struct {
 	Thread *struct {
 		ID     string          `json:"id"`
 		Status json.RawMessage `json:"status"`
@@ -66,7 +66,9 @@ type codexThreadReadResult struct {
 type codexTurnStartResult struct {
 	TurnID string `json:"turnId"`
 	Turn   *struct {
-		ID string `json:"id"`
+		ID       string `json:"id"`
+		ThreadID string `json:"threadId"`
+		Status   string `json:"status"`
 	} `json:"turn"`
 }
 
@@ -174,36 +176,63 @@ func wsReadResponse(ctx context.Context, ws *unixWSConn, wantID int64) (json.Raw
 	return nil, nil, fmt.Errorf("%w: exceeded notification skip limit", errWSProtocol)
 }
 
-func parseThreadStatus(raw json.RawMessage) string {
+const (
+	threadCatReady  = "ready"
+	threadCatBusy   = "busy"
+	threadCatClosed = "closed"
+)
+
+func parseKnownThreadStatus(raw json.RawMessage) (status string, category string) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
-		return ""
+		return "", ""
 	}
 	var asStr string
 	if json.Unmarshal(raw, &asStr) == nil && asStr != "" {
-		return strings.ToLower(strings.TrimSpace(asStr))
+		status = strings.ToLower(strings.TrimSpace(asStr))
+	} else {
+		var asObj struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(raw, &asObj) == nil && asObj.Type != "" {
+			status = strings.ToLower(strings.TrimSpace(asObj.Type))
+		}
 	}
-	var asObj struct {
-		Type string `json:"type"`
-	}
-	if json.Unmarshal(raw, &asObj) == nil && asObj.Type != "" {
-		return strings.ToLower(strings.TrimSpace(asObj.Type))
-	}
-	return ""
-}
-
-func classifyThreadStatus(status string) (busy bool, closed bool) {
 	switch status {
+	case "idle", "notloaded", "not_loaded":
+		return status, threadCatReady
 	case "active", "running", "busy", "in_progress", "inprogress":
-		return true, false
+		return status, threadCatBusy
 	case "closed", "ended", "systemerror", "system_error":
-		return false, true
+		return status, threadCatClosed
 	default:
-		return false, false
+		return status, ""
 	}
 }
 
-func classifyCodexRPCError(rpcErr jsonRPCError) (outcome, reason string) {
+func validateCodexThreadResponse(raw json.RawMessage, canonicalConv, method string) (status, category, reason, diag string) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", "", domain.CallbackFailureUnsupportedClient, fmt.Sprintf("codex %s returned empty or null result", method)
+	}
+	var parsed codexThreadResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Thread == nil {
+		return "", "", domain.CallbackFailureUnsupportedClient, fmt.Sprintf("codex %s result did not contain a valid thread object", method)
+	}
+	gotID, ok := domain.NormalizeCallbackConversationID(parsed.Thread.ID)
+	if !ok || gotID != canonicalConv {
+		return "", "", domain.CallbackFailureSessionUnavailable, fmt.Sprintf("codex %s returned a different or invalid thread identifier", method)
+	}
+	status, category = parseKnownThreadStatus(parsed.Thread.Status)
+	if category == "" {
+		return status, "", domain.CallbackFailureUnsupportedClient, fmt.Sprintf("codex %s did not report a recognized thread status; cannot reliably verify active-turn safety", method)
+	}
+	return status, category, "", ""
+}
+
+// classifyPreStartRPCError classifies RPC errors returned strictly BEFORE turn/start
+// is written (initialize, thread/read, thread/resume). Never use this after turn/start.
+func classifyPreStartRPCError(rpcErr jsonRPCError) (outcome, reason string) {
 	if rpcErr.Code == jsonRPCMethodNotFound || rpcErr.Code == jsonRPCInvalidRequest {
 		return domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient
 	}
@@ -223,8 +252,9 @@ func classifyCodexRPCError(rpcErr jsonRPCError) (outcome, reason string) {
 }
 
 // Check connects to the explicit Codex App Server Unix WebSocket, runs
-// initialize + thread/read(includeTurns:false) for conversationID, and returns
-// an explicit support/availability diagnostic without starting any turn.
+// initialize + thread/read(includeTurns:false) for conversationID, validates
+// that the thread ID matches and carries a recognized status so active-turn
+// safety can be verified reliably, and returns an explicit diagnostic.
 func (a CodexAppServerAdapter) Check(ctx context.Context, conversationID string) CapabilityReport {
 	report := CapabilityReport{
 		Client:         domain.CallbackClientCodex,
@@ -261,7 +291,7 @@ func (a CodexAppServerAdapter) Check(ctx context.Context, conversationID string)
 		return report
 	}
 	if rpcErr != nil {
-		_, reason := classifyCodexRPCError(*rpcErr)
+		_, reason := classifyPreStartRPCError(*rpcErr)
 		if reason == "" {
 			reason = domain.CallbackFailureUnsupportedClient
 		}
@@ -289,27 +319,31 @@ func classifyCheckInitError(report CapabilityReport, err error) CapabilityReport
 }
 
 func evaluateThreadReadCheck(report CapabilityReport, canonicalConv string, raw json.RawMessage) CapabilityReport {
-	var parsed codexThreadReadResult
-	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Thread == nil {
-		report.Reason = domain.CallbackFailureUnsupportedClient
-		report.Diagnostic = "codex thread/read result did not contain a thread object"
+	status, category, reason, diag := validateCodexThreadResponse(raw, canonicalConv, "thread/read")
+	if reason != "" {
+		report.Reason = reason
+		report.TargetState = status
+		report.Diagnostic = diag
 		return report
 	}
-	gotID, ok := domain.NormalizeCallbackConversationID(parsed.Thread.ID)
-	if !ok || gotID != canonicalConv {
-		report.Reason = domain.CallbackFailureSessionUnavailable
-		report.Diagnostic = "codex thread/read returned a different thread identifier"
+	if category == threadCatClosed {
+		report.Reason = domain.CallbackFailureSessionClosed
+		report.TargetState = status
+		report.Diagnostic = "codex bound conversation is closed or in error state"
 		return report
 	}
 	report.Supported = true
-	report.TargetState = parseThreadStatus(parsed.Thread.Status)
-	report.Diagnostic = "codex App Server supports thread/read for bound conversation"
+	report.TargetState = status
+	report.Diagnostic = "codex App Server supports thread/read and reports recognized thread status for bound conversation"
 	return report
 }
 
 // Dispatch executes thread/read(includeTurns:false) -> thread/resume(excludeTurns:true)
 // -> turn/start with the fixed service payload and zero permission overrides.
-// Any ambiguous failure after turn/start is written returns unknown without blind retry.
+// Both thread/read and thread/resume must confirm the exact bound thread and a ready
+// (non-active) status before turn/start is sent. Once turn/start is written, only a
+// positive turn launch receipt yields accepted and only -32601 yields unsupported_client;
+// any other error, empty/null result, or transport failure resolves to unknown without retry.
 func (a CodexAppServerAdapter) Dispatch(ctx context.Context, conversationID, payload string) DispatchResult {
 	canonicalConv, ok := domain.NormalizeCallbackConversationID(conversationID)
 	if !ok || !IsFixedCallbackPayload(payload) {
@@ -328,10 +362,16 @@ func (a CodexAppServerAdapter) Dispatch(ctx context.Context, conversationID, pay
 	}
 	defer func() { _ = ws.Close() }()
 
-	if res, failed := codexVerifyThreadReady(callCtx, ws, canonicalConv); failed {
+	if res, failed := codexCheckThreadStage(callCtx, ws, 2, "thread/read", map[string]any{
+		"threadId":     canonicalConv,
+		"includeTurns": false,
+	}, canonicalConv); failed {
 		return res
 	}
-	if res, failed := codexResumeThread(callCtx, ws, canonicalConv); failed {
+	if res, failed := codexCheckThreadStage(callCtx, ws, 3, "thread/resume", map[string]any{
+		"threadId":     canonicalConv,
+		"excludeTurns": true,
+	}, canonicalConv); failed {
 		return res
 	}
 	return codexStartTurn(ctx, callCtx, ws, canonicalConv, payload)
@@ -341,7 +381,7 @@ func classifyPreStartError(err error) DispatchResult {
 	var rpcErr *codexRPCError
 	switch {
 	case errors.As(err, &rpcErr):
-		outcome, reason := classifyCodexRPCError(rpcErr.err)
+		outcome, reason := classifyPreStartRPCError(rpcErr.err)
 		if outcome == domain.CallbackAttemptUnsupportedClient {
 			return DispatchResult{
 				Outcome:       domain.CallbackAttemptUnsupportedClient,
@@ -370,16 +410,14 @@ func classifyPreStartError(err error) DispatchResult {
 	}
 }
 
-func codexVerifyThreadReady(ctx context.Context, ws *unixWSConn, canonicalConv string) (DispatchResult, bool) {
-	raw, rpcErr, err := wsCall(ctx, ws, 2, "thread/read", map[string]any{
-		"threadId":     canonicalConv,
-		"includeTurns": false,
-	})
+func codexCheckThreadStage(ctx context.Context, ws *unixWSConn, rpcID int64, method string, params map[string]any, canonicalConv string) (DispatchResult, bool) {
+	raw, rpcErr, err := wsCall(ctx, ws, rpcID, method, params)
 	if err != nil {
 		if errors.Is(err, errWSProtocol) {
 			return DispatchResult{
 				Outcome:       domain.CallbackAttemptUnsupportedClient,
 				FailureReason: domain.CallbackFailureUnsupportedClient,
+				Diagnostic:    fmt.Sprintf("codex %s returned invalid protocol frame", method),
 			}, true
 		}
 		return DispatchResult{
@@ -388,69 +426,41 @@ func codexVerifyThreadReady(ctx context.Context, ws *unixWSConn, canonicalConv s
 		}, true
 	}
 	if rpcErr != nil {
-		outcome, reason := classifyCodexRPCError(*rpcErr)
+		outcome, reason := classifyPreStartRPCError(*rpcErr)
 		if outcome == "" {
 			outcome = domain.CallbackAttemptRetryableFailure
 			reason = domain.CallbackFailureTemporaryError
 		}
 		return DispatchResult{Outcome: outcome, FailureReason: reason}, true
 	}
-	var parsed codexThreadReadResult
-	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Thread == nil {
-		return DispatchResult{
-			Outcome:       domain.CallbackAttemptUnsupportedClient,
-			FailureReason: domain.CallbackFailureUnsupportedClient,
-		}, true
+	_, category, reason, diag := validateCodexThreadResponse(raw, canonicalConv, method)
+	if reason != "" {
+		outcome := domain.CallbackAttemptRetryableFailure
+		if reason == domain.CallbackFailureUnsupportedClient {
+			outcome = domain.CallbackAttemptUnsupportedClient
+		}
+		return DispatchResult{Outcome: outcome, FailureReason: reason, Diagnostic: diag}, true
 	}
-	gotID, ok := domain.NormalizeCallbackConversationID(parsed.Thread.ID)
-	if !ok || gotID != canonicalConv {
-		return DispatchResult{
-			Outcome:       domain.CallbackAttemptRetryableFailure,
-			FailureReason: domain.CallbackFailureSessionUnavailable,
-		}, true
-	}
-	busy, closed := classifyThreadStatus(parseThreadStatus(parsed.Thread.Status))
-	if busy {
+	switch category {
+	case threadCatReady:
+		return DispatchResult{}, false
+	case threadCatBusy:
 		return DispatchResult{
 			Outcome:       domain.CallbackAttemptRetryableFailure,
 			FailureReason: domain.CallbackFailureSessionBusy,
 		}, true
-	}
-	if closed {
+	case threadCatClosed:
 		return DispatchResult{
 			Outcome:       domain.CallbackAttemptRetryableFailure,
 			FailureReason: domain.CallbackFailureSessionClosed,
 		}, true
-	}
-	return DispatchResult{}, false
-}
-
-func codexResumeThread(ctx context.Context, ws *unixWSConn, canonicalConv string) (DispatchResult, bool) {
-	_, rpcErr, err := wsCall(ctx, ws, 3, "thread/resume", map[string]any{
-		"threadId":     canonicalConv,
-		"excludeTurns": true,
-	})
-	if err != nil {
-		if errors.Is(err, errWSProtocol) {
-			return DispatchResult{
-				Outcome:       domain.CallbackAttemptUnsupportedClient,
-				FailureReason: domain.CallbackFailureUnsupportedClient,
-			}, true
-		}
+	default:
 		return DispatchResult{
-			Outcome:       domain.CallbackAttemptRetryableFailure,
-			FailureReason: domain.CallbackFailureTemporaryError,
+			Outcome:       domain.CallbackAttemptUnsupportedClient,
+			FailureReason: domain.CallbackFailureUnsupportedClient,
+			Diagnostic:    fmt.Sprintf("codex %s reported unsupported thread state", method),
 		}, true
 	}
-	if rpcErr != nil {
-		outcome, reason := classifyCodexRPCError(*rpcErr)
-		if outcome == "" {
-			outcome = domain.CallbackAttemptRetryableFailure
-			reason = domain.CallbackFailureTemporaryError
-		}
-		return DispatchResult{Outcome: outcome, FailureReason: reason}, true
-	}
-	return DispatchResult{}, false
 }
 
 func codexStartTurn(parentCtx, callCtx context.Context, ws *unixWSConn, canonicalConv, payload string) DispatchResult {
@@ -479,7 +489,6 @@ func codexStartTurn(parentCtx, callCtx context.Context, ws *unixWSConn, canonica
 		}
 	}
 	if err := ws.WriteText(raw); err != nil {
-		// Write itself may have partially delivered to kernel socket buffer; classify as unknown to avoid duplicate turn.
 		return classifyPostStartError(parentCtx, callCtx, err)
 	}
 	resRaw, rpcErr, err := wsReadResponse(callCtx, ws, reqID)
@@ -487,18 +496,32 @@ func codexStartTurn(parentCtx, callCtx context.Context, ws *unixWSConn, canonica
 		return classifyPostStartError(parentCtx, callCtx, err)
 	}
 	if rpcErr != nil {
-		outcome, reason := classifyCodexRPCError(*rpcErr)
-		if outcome != "" {
-			return DispatchResult{Outcome: outcome, FailureReason: reason}
+		// Once turn/start has been sent, never infer retryability from error text.
+		// Only JSON-RPC -32601 (Method not found) proves the method does not exist.
+		if rpcErr.Code == jsonRPCMethodNotFound {
+			return DispatchResult{
+				Outcome:       domain.CallbackAttemptUnsupportedClient,
+				FailureReason: domain.CallbackFailureUnsupportedClient,
+				Diagnostic:    "codex endpoint does not implement turn/start",
+			}
 		}
 		return DispatchResult{
 			Outcome:       domain.CallbackAttemptUnknown,
 			UnknownReason: domain.CallbackUnknownAmbiguousResponse,
+			Diagnostic:    fmt.Sprintf("ambiguous RPC error after turn/start (code %d); auto-retry halted", rpcErr.Code),
+		}
+	}
+	ref, ok := extractValidatedTurnReceipt(resRaw, canonicalConv)
+	if !ok {
+		return DispatchResult{
+			Outcome:       domain.CallbackAttemptUnknown,
+			UnknownReason: domain.CallbackUnknownAmbiguousResponse,
+			Diagnostic:    "turn/start result lacked a valid turn launch receipt; auto-retry halted",
 		}
 	}
 	return DispatchResult{
 		Outcome:   domain.CallbackAttemptAccepted,
-		ClientRef: extractTurnClientRef(resRaw),
+		ClientRef: ref,
 	}
 }
 
@@ -534,17 +557,36 @@ func classifyPostStartError(parentCtx, callCtx context.Context, err error) Dispa
 	}
 }
 
-func extractTurnClientRef(raw json.RawMessage) string {
+// extractValidatedTurnReceipt requires a positive turn launch receipt (a non-empty,
+// sanitized turn.id or turnId without failed/rejected status or mismatched threadId)
+// so result:null, {}, or arbitrary objects are never recorded as accepted.
+func extractValidatedTurnReceipt(raw json.RawMessage, canonicalConv string) (string, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || !strings.HasPrefix(trimmed, "{") {
+		return "", false
+	}
 	var parsed codexTurnStartResult
 	if json.Unmarshal(raw, &parsed) != nil {
-		return ""
+		return "", false
+	}
+	if parsed.Turn != nil {
+		if parsed.Turn.ThreadID != "" {
+			gotThread, ok := domain.NormalizeCallbackConversationID(parsed.Turn.ThreadID)
+			if !ok || gotThread != canonicalConv {
+				return "", false
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(parsed.Turn.Status)) {
+		case "failed", "error", "rejected", "cancelled", "canceled":
+			return "", false
+		}
 	}
 	ref := strings.TrimSpace(parsed.TurnID)
 	if ref == "" && parsed.Turn != nil {
 		ref = strings.TrimSpace(parsed.Turn.ID)
 	}
-	if !domain.ValidCallbackClientRef(ref) {
-		return ""
+	if ref == "" || !domain.ValidCallbackClientRef(ref) {
+		return "", false
 	}
-	return ref
+	return ref, true
 }

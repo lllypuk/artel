@@ -30,7 +30,13 @@ type fakeCodexBehavior struct {
 	dropAfterTurnStart   bool
 	wrongThreadID        bool
 	missingThread        bool
-	threadStatus         string
+	threadStatus         string // default "idle"; use "OMIT" to omit status field
+	resumeStatus         string // defaults to threadStatus; use "OMIT" to omit status
+	resumeWrongThread    bool
+	resumeEmptyResult    bool
+	turnStartErrCode     int
+	turnStartErrMsg      string
+	turnStartRawResult   json.RawMessage
 	sendNotifyBeforeResp bool
 }
 
@@ -169,6 +175,17 @@ func (s *fakeCodexServer) handleConn(conn net.Conn) {
 	}
 }
 
+func threadResultObj(id, status string) map[string]any {
+	obj := map[string]any{"id": id}
+	if status == "" {
+		status = "idle"
+	}
+	if status != "OMIT" {
+		obj["status"] = map[string]any{"type": status}
+	}
+	return map[string]any{"thread": obj}
+}
+
 func (s *fakeCodexServer) replyRPC(conn net.Conn, id json.RawMessage, method string, params map[string]any, beh fakeCodexBehavior, threadID string) bool {
 	writeResult := func(result any) bool {
 		raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
@@ -185,52 +202,72 @@ func (s *fakeCodexServer) replyRPC(conn net.Conn, id json.RawMessage, method str
 		}
 		return writeResult(map[string]any{"userAgent": "codex-fake/0.177.4"})
 	case "thread/read":
-		if beh.unsupportedRead {
-			return writeErr(jsonRPCMethodNotFound, "Method not found")
-		}
-		if beh.missingThread {
-			return writeErr(-32004, "thread not found")
-		}
-		gotThread := threadID
-		if beh.wrongThreadID {
-			gotThread = uuid.NewV4().String()
-		}
-		status := beh.threadStatus
-		if status == "" {
-			status = "idle"
-		}
-		return writeResult(map[string]any{
-			"thread": map[string]any{
-				"id":     gotThread,
-				"status": map[string]any{"type": status},
-			},
-		})
+		return replyFakeThreadRead(writeResult, writeErr, beh, threadID)
 	case "thread/resume":
 		s.mu.Lock()
 		s.resumeParams = append(s.resumeParams, params)
 		s.mu.Unlock()
-		if beh.unsupportedResume {
-			return writeErr(jsonRPCMethodNotFound, "Method not found")
-		}
-		return writeResult(map[string]any{"thread": map[string]any{"id": threadID}})
+		return replyFakeThreadResume(writeResult, writeErr, beh, threadID)
 	case "turn/start":
 		s.mu.Lock()
 		s.turnParams = append(s.turnParams, params)
 		s.turnCount++
 		n := s.turnCount
 		s.mu.Unlock()
-		if beh.unsupportedTurnStart {
-			return writeErr(jsonRPCMethodNotFound, "Method not found")
-		}
-		if beh.dropAfterTurnStart {
-			return false
-		}
-		return writeResult(map[string]any{
-			"turn": map[string]any{"id": "turn-" + time.Now().Format("150405") + "-" + strconv.Itoa(n)},
-		})
+		return replyFakeTurnStart(writeResult, writeErr, beh, n)
 	default:
 		return writeErr(jsonRPCMethodNotFound, "Method not found")
 	}
+}
+
+func replyFakeThreadRead(writeResult func(any) bool, writeErr func(int, string) bool, beh fakeCodexBehavior, threadID string) bool {
+	if beh.unsupportedRead {
+		return writeErr(jsonRPCMethodNotFound, "Method not found")
+	}
+	if beh.missingThread {
+		return writeErr(-32004, "thread not found")
+	}
+	gotThread := threadID
+	if beh.wrongThreadID {
+		gotThread = uuid.NewV4().String()
+	}
+	return writeResult(threadResultObj(gotThread, beh.threadStatus))
+}
+
+func replyFakeThreadResume(writeResult func(any) bool, writeErr func(int, string) bool, beh fakeCodexBehavior, threadID string) bool {
+	if beh.unsupportedResume {
+		return writeErr(jsonRPCMethodNotFound, "Method not found")
+	}
+	if beh.resumeEmptyResult {
+		return writeResult(map[string]any{})
+	}
+	gotThread := threadID
+	if beh.resumeWrongThread {
+		gotThread = uuid.NewV4().String()
+	}
+	st := beh.resumeStatus
+	if st == "" {
+		st = beh.threadStatus
+	}
+	return writeResult(threadResultObj(gotThread, st))
+}
+
+func replyFakeTurnStart(writeResult func(any) bool, writeErr func(int, string) bool, beh fakeCodexBehavior, n int) bool {
+	if beh.unsupportedTurnStart {
+		return writeErr(jsonRPCMethodNotFound, "Method not found")
+	}
+	if beh.turnStartErrCode != 0 {
+		return writeErr(beh.turnStartErrCode, beh.turnStartErrMsg)
+	}
+	if beh.dropAfterTurnStart {
+		return false
+	}
+	if len(beh.turnStartRawResult) > 0 {
+		return writeResult(beh.turnStartRawResult)
+	}
+	return writeResult(map[string]any{
+		"turn": map[string]any{"id": "turn-" + time.Now().Format("150405") + "-" + strconv.Itoa(n)},
+	})
 }
 
 func readServerWSFrame(br *bufio.Reader) (byte, []byte, error) {
@@ -318,6 +355,9 @@ func TestFormatCallbackPayloadStrictValidation(t *testing.T) {
 	if !IsFixedCallbackPayload(payload) {
 		t.Fatalf("expected valid payload: %q", payload)
 	}
+	if !strings.Contains(payload, "dispatching") || !strings.Contains(payload, "ack") {
+		t.Fatalf("expected payload to instruct waiting for accepted and acking before reply: %q", payload)
+	}
 	if IsFixedCallbackPayload(payload + "\nsecret=leaked") {
 		t.Fatal("expected appended text to be rejected")
 	}
@@ -334,37 +374,46 @@ func TestCodexAdapterCheckScenarios(t *testing.T) {
 	})
 	adapter := CodexAppServerAdapter{Socket: srv.socketPath, Timeout: 5 * time.Second}
 
-	rep := adapter.Check(t.Context(), threadID)
-	if !rep.Supported || rep.TargetState != "idle" {
+	if rep := adapter.Check(t.Context(), threadID); !rep.Supported || rep.TargetState != "idle" {
 		t.Fatalf("expected supported idle check, got %+v", rep)
 	}
 
+	// Missing or unrecognized status must fail Check (cannot reliably detect active turns).
+	for _, st := range []string{"OMIT", "mystery_state"} {
+		srv.setBehavior(fakeCodexBehavior{threadStatus: st})
+		if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureUnsupportedClient {
+			t.Fatalf("status=%q: expected unsupported_client, got %+v", st, rep)
+		}
+	}
+
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "closed"})
+	if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureSessionClosed {
+		t.Fatalf("expected session_closed on closed thread, got %+v", rep)
+	}
+
 	srv.setBehavior(fakeCodexBehavior{nonWS: true})
-	if rep = adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureUnsupportedClient {
+	if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureUnsupportedClient {
 		t.Fatalf("expected unsupported_client on non-WS, got %+v", rep)
 	}
 
 	srv.setBehavior(fakeCodexBehavior{unsupportedRead: true})
-	if rep = adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureUnsupportedClient {
+	if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureUnsupportedClient {
 		t.Fatalf("expected unsupported_client on missing thread/read, got %+v", rep)
 	}
 
 	srv.setBehavior(fakeCodexBehavior{missingThread: true})
-	if rep = adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureSessionUnavailable {
+	if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureSessionUnavailable {
 		t.Fatalf("expected session_unavailable on missing thread, got %+v", rep)
 	}
 
 	srv.stop()
-	if rep = adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureClientUnavailable {
+	if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureClientUnavailable {
 		t.Fatalf("expected client_unavailable on stopped server, got %+v", rep)
 	}
 }
 
-func TestCodexAdapterDispatchScenarios(t *testing.T) {
-	threadID := uuid.NewV4().String()
-	srv := startFakeCodexServer(t, threadID, fakeCodexBehavior{threadStatus: "active"})
-	adapter := CodexAppServerAdapter{Socket: srv.socketPath, Timeout: 5 * time.Second}
-
+func makeTestPayload(t *testing.T) string {
+	t.Helper()
 	payload, err := FormatCallbackPayload(domain.RequestCallback{
 		ID:        uuid.NewV4().String(),
 		RequestID: uuid.NewV4().String(),
@@ -374,8 +423,16 @@ func TestCodexAdapterDispatchScenarios(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return payload
+}
 
-	// Active turn -> session_busy BEFORE calling thread/resume or turn/start.
+func TestCodexAdapterPreStartValidationRefusesUnsafeTurnLaunch(t *testing.T) {
+	threadID := uuid.NewV4().String()
+	payload := makeTestPayload(t)
+	srv := startFakeCodexServer(t, threadID, fakeCodexBehavior{threadStatus: "active"})
+	adapter := CodexAppServerAdapter{Socket: srv.socketPath, Timeout: 5 * time.Second}
+
+	// Active turn on thread/read -> session_busy, 0 resume, 0 turn/start.
 	res := adapter.Dispatch(t.Context(), threadID, payload)
 	if res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureSessionBusy {
 		t.Fatalf("expected session_busy while active, got %+v", res)
@@ -385,9 +442,51 @@ func TestCodexAdapterDispatchScenarios(t *testing.T) {
 		t.Fatalf("active turn must not call resume/turn/start: turns=%d resumes=%d", turns, len(resumes))
 	}
 
-	// Turn finishes (idle) -> thread/resume(excludeTurns:true) + turn/start with zero permission overrides.
-	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", sendNotifyBeforeResp: true})
-	res = adapter.Dispatch(t.Context(), threadID, payload)
+	// Missing/unknown status on thread/read -> unsupported_client, 0 turn/start.
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "OMIT"})
+	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnsupportedClient {
+		t.Fatalf("missing read status must fail unsupported_client, got %+v", res)
+	}
+
+	// thread/read says idle, but thread/resume observes active -> session_busy, 0 turn/start!
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeStatus: "active"})
+	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureSessionBusy {
+		t.Fatalf("resume becoming active must return session_busy without turn/start, got %+v", res)
+	}
+
+	// thread/resume returns mismatched thread ID -> session_unavailable, 0 turn/start!
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeWrongThread: true})
+	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureSessionUnavailable {
+		t.Fatalf("resume wrong thread must return session_unavailable without turn/start, got %+v", res)
+	}
+
+	// thread/resume returns empty {} or omitted status -> unsupported_client, 0 turn/start!
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeEmptyResult: true})
+	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnsupportedClient {
+		t.Fatalf("empty resume result must return unsupported_client without turn/start, got %+v", res)
+	}
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeStatus: "OMIT"})
+	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnsupportedClient {
+		t.Fatalf("omitted resume status must return unsupported_client without turn/start, got %+v", res)
+	}
+
+	_, turns, _, _ = srv.snapshot()
+	if turns != 0 {
+		t.Fatalf("expected 0 turn/start calls across all unsafe pre-start cases, got %d", turns)
+	}
+}
+
+func TestCodexAdapterPostStartAmbiguityAndReceiptValidation(t *testing.T) {
+	threadID := uuid.NewV4().String()
+	payload := makeTestPayload(t)
+	srv := startFakeCodexServer(t, threadID, fakeCodexBehavior{
+		threadStatus:         "idle",
+		sendNotifyBeforeResp: true,
+	})
+	adapter := CodexAppServerAdapter{Socket: srv.socketPath, Timeout: 5 * time.Second}
+
+	// Valid positive turn launch receipt -> accepted with client_ref and zero permission overrides.
+	res := adapter.Dispatch(t.Context(), threadID, payload)
 	if res.Outcome != domain.CallbackAttemptAccepted || res.ClientRef == "" {
 		t.Fatalf("expected accepted with client_ref, got %+v", res)
 	}
@@ -396,16 +495,46 @@ func TestCodexAdapterDispatchScenarios(t *testing.T) {
 		t.Fatalf("unexpected call counts: turns=%d resumes=%d", turns, len(resumes))
 	}
 	if len(resumes[0]) != 2 || resumes[0]["threadId"] != threadID || resumes[0]["excludeTurns"] != true {
-		t.Fatalf("unexpected thread/resume params (must have zero permission overrides): %+v", resumes[0])
+		t.Fatalf("unexpected thread/resume params: %+v", resumes[0])
 	}
 	if len(turnParams[0]) != 2 || turnParams[0]["threadId"] != threadID {
-		t.Fatalf("unexpected turn/start params (must have zero permission overrides): %+v", turnParams[0])
+		t.Fatalf("unexpected turn/start params: %+v", turnParams[0])
 	}
 
-	// Socket drop after turn/start written -> unknown (NEVER retryable!).
+	// Post-turn/start RPC error containing "closed" MUST resolve to unknown (NEVER retryable_failure)!
+	srv.setBehavior(fakeCodexBehavior{
+		threadStatus:     "idle",
+		turnStartErrCode: -32603,
+		turnStartErrMsg:  "connection closed after submitting turn",
+	})
+	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != domain.CallbackUnknownAmbiguousResponse {
+		t.Fatalf("ambiguous RPC error after turn/start must be unknown/ambiguous_response, got %+v", res)
+	}
+
+	// Confirmed -32601 on turn/start is diagnosed separately as unsupported_client.
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", unsupportedTurnStart: true})
+	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnsupportedClient || res.FailureReason != domain.CallbackFailureUnsupportedClient {
+		t.Fatalf("-32601 on turn/start must be unsupported_client, got %+v", res)
+	}
+
+	// Missing/null/empty/failed turn/start results MUST resolve to unknown (NEVER false accepted)!
+	for _, raw := range []string{
+		`null`,
+		`{}`,
+		`{"ok":true}`,
+		`{"turn":{}}`,
+		`{"turn":{"id":"t1","status":"failed"}}`,
+		`{"turn":{"id":"t1","threadId":"` + uuid.NewV4().String() + `"}}`,
+	} {
+		srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", turnStartRawResult: json.RawMessage(raw)})
+		if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != domain.CallbackUnknownAmbiguousResponse {
+			t.Fatalf("result %s must be unknown/ambiguous_response (never accepted), got %+v", raw, res)
+		}
+	}
+
+	// Socket drop after turn/start -> unknown/transport_disconnected.
 	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", dropAfterTurnStart: true})
-	res = adapter.Dispatch(t.Context(), threadID, payload)
-	if res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != domain.CallbackUnknownTransportDisconnected {
+	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != domain.CallbackUnknownTransportDisconnected {
 		t.Fatalf("expected unknown/transport_disconnected after drop, got %+v", res)
 	}
 }

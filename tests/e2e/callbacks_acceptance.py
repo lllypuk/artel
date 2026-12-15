@@ -12,7 +12,6 @@ import signal
 import socket
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -30,8 +29,11 @@ class FakeCodexAppServer:
         self.socket_path = socket_path
         self.thread_id = thread_id
         self._lock = threading.Lock()
-        self._mode = "normal"  # normal | non_ws | unsupported_read | drop_after_turn_start | delay_turn_start
+        # Modes: normal | non_ws | unsupported_read | omit_status | drop_after_turn_start |
+        #        delay_turn_start | turn_start_err_closed | turn_start_empty_result
+        self._mode = "normal"
         self._thread_status = "idle"
+        self._resume_status = None  # defaults to _thread_status when None
         self._delay_event = threading.Event()
         self.turn_started_event = threading.Event()
         self.methods = []
@@ -43,12 +45,14 @@ class FakeCodexAppServer:
         self._thread = None
         self._running = False
 
-    def set_state(self, mode=None, thread_status=None):
+    def set_state(self, mode=None, thread_status=None, resume_status="KEEP"):
         with self._lock:
             if mode is not None:
                 self._mode = mode
             if thread_status is not None:
                 self._thread_status = thread_status
+            if resume_status != "KEEP":
+                self._resume_status = resume_status
 
     def release_delay(self):
         self._delay_event.set()
@@ -159,9 +163,10 @@ class FakeCodexAppServer:
                     self.methods.append(method)
                     mode = self._mode
                     status = self._thread_status
+                    res_status = self._resume_status
                 if rpc_id is None:
                     continue
-                if not self._reply(conn, rpc_id, method, params, mode, status):
+                if not self._reply(conn, rpc_id, method, params, mode, status, res_status):
                     return
         except OSError:
             return
@@ -171,7 +176,7 @@ class FakeCodexAppServer:
             except OSError:
                 pass
 
-    def _reply(self, conn, rpc_id, method, params, mode, status):
+    def _reply(self, conn, rpc_id, method, params, mode, status, res_status):
         def send_result(res):
             raw = json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": res}).encode("utf-8")
             _write_ws_frame(conn, 0x1, raw)
@@ -189,16 +194,23 @@ class FakeCodexAppServer:
                 return send_err(-32601, "Method not found")
             if params.get("threadId") != self.thread_id:
                 return send_err(-32004, "thread not found")
+            if mode == "omit_status":
+                return send_result({"thread": {"id": self.thread_id}})
             return send_result({"thread": {"id": self.thread_id, "status": {"type": status}}})
         if method == "thread/resume":
             with self._lock:
                 self.resume_params.append(params)
-            return send_result({"thread": {"id": self.thread_id}})
+            eff_status = res_status if res_status is not None else status
+            return send_result({"thread": {"id": self.thread_id, "status": {"type": eff_status}}})
         if method == "turn/start":
             with self._lock:
                 self.turn_params.append(params)
                 idx = len(self.turn_params)
             self.turn_started_event.set()
+            if mode == "turn_start_err_closed":
+                return send_err(-32603, "connection closed after submitting turn")
+            if mode == "turn_start_empty_result":
+                return send_result({})
             if mode == "drop_after_turn_start":
                 return False
             if mode == "delay_turn_start":
@@ -255,13 +267,12 @@ def _write_ws_frame(conn, op, payload):
 
 
 class SimpleSSEProxy:
-    """Loopback TCP/HTTP proxy supporting mid-stream SSE drops and duplicate frame injection."""
+    """Loopback TCP/HTTP proxy supporting mid-stream SSE drops."""
 
     def __init__(self, upstream_host, upstream_port):
         self._lock = threading.Lock()
         self._upstream = (upstream_host, upstream_port)
         self._stream_conns = []
-        self._dup_frames = []
         self._active = set()
         self._closed = False
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -335,7 +346,6 @@ class SimpleSSEProxy:
             upstream = socket.create_connection((host, port), timeout=5)
             with self._lock:
                 self._active.add(upstream)
-            # Read full HTTP request headers so we can rewrite Host to upstream port and detect SSE stream.
             buf = b""
             while b"\r\n\r\n" not in buf:
                 chunk = client.recv(8192)
@@ -403,7 +413,7 @@ def run_cli(env, args, expect_rc=0):
         text=True,
         timeout=20,
     )
-    if proc.returncode != expect_rc:
+    if expect_rc is not None and proc.returncode != expect_rc:
         raise AssertionError(
             f"artelctl {args} exited {proc.returncode}, want {expect_rc}\nstdout={proc.stdout}\nstderr={proc.stderr}"
         )
@@ -456,9 +466,85 @@ def init_git_repo(repo_dir: Path, env):
     subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo_dir, env=env, check=True)
 
 
-def write_grant(path: Path, grant_json: dict):
-    path.write_text(json.dumps(grant_json))
-    os.chmod(path, 0o600)
+def parse_callback_id_from_turn_payload(payload_text: str) -> str:
+    m = re.search(r"^callback_id=([0-9a-f-]{36})$", payload_text, re.MULTILINE)
+    assert m is not None, f"turn/start payload missing callback_id: {payload_text!r}"
+    return m.group(1)
+
+
+def fake_initiator_handle_turn(env, owner_flags, fake_codex, turn_payload_text, ack_key=None, rep_key=None):
+    """Simulate the initiator executing the fixed service instruction from turn/start.
+
+    Reads callback_id strictly from the delivered turn/start payload, waits briefly if
+    state is still dispatching, claims processing via ack before posting a reply, never
+    posts on duplicate/conflict/unknown, and confirms the reply via confirm-reply.
+    """
+    cb_id = parse_callback_id_from_turn_payload(turn_payload_text)
+    details = None
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        details = json.loads(run_cli(env, ["callbacks", "details", *owner_flags, "--callback", cb_id]).stdout)
+        if details["callback"]["state"] != "dispatching":
+            break
+        time.sleep(0.05)
+
+    cb = details["callback"]
+    if cb["state"] != "accepted":
+        return False, details, None, None
+
+    ack_req_id = ack_key or str(uuid.uuid4())
+    ack_proc = run_cli(
+        env,
+        [
+            "callbacks",
+            "ack",
+            *owner_flags,
+            "--callback",
+            cb_id,
+            "--expected-version",
+            str(cb["version"]),
+            "--request-id",
+            ack_req_id,
+        ],
+        expect_rc=None,
+    )
+    if ack_proc.returncode != 0:
+        # Conflict or failure on ack: MUST NOT publish a reply!
+        return False, details, None, None
+    proc_cb = json.loads(ack_proc.stdout)
+
+    # Publish one concise Russian reply in the original dialogue ONLY after own ack succeeded.
+    kind = cb["kind"]
+    if kind == "decision_requested" and details.get("decision"):
+        d = details["decision"]
+        opts = ", ".join(d["options"])
+        fake_codex.dialogue_replies.append(
+            f"Требуется решение по запросу {cb['request_id']}: {d['question']} Варианты: {opts}. Рекомендация: {d['recommendation']}."
+        )
+    elif kind == "request_completed":
+        text = run_cli(env, ["callbacks", "details", *owner_flags, "--callback", cb_id, "--format", "text"]).stdout.strip()
+        fake_codex.dialogue_replies.append(f"Запрос {cb['request_id']} завершён локально.\n{text}")
+    else:
+        fake_codex.dialogue_replies.append(f"Запрос {cb['request_id']} заблокирован ({cb.get('block_source', 'unknown')}).")
+
+    rep_req_id = rep_key or str(uuid.uuid4())
+    rep_cb = json.loads(
+        run_cli(
+            env,
+            [
+                "callbacks",
+                "confirm-reply",
+                *owner_flags,
+                "--callback",
+                cb_id,
+                "--expected-version",
+                str(proc_cb["version"]),
+                "--request-id",
+                rep_req_id,
+            ],
+        ).stdout
+    )
+    return True, details, proc_cb, rep_cb
 
 
 class ReceiverRunner:
@@ -496,7 +582,9 @@ class ReceiverRunner:
             except queue.Empty:
                 if self.proc.poll() is not None:
                     break
-        raise AssertionError(f"timed out waiting for receiver event; seen={seen} stderr={self.proc.stderr.read() if self.proc.poll() is not None else ''}")
+        raise AssertionError(
+            f"timed out waiting for receiver event; seen={seen} stderr={self.proc.stderr.read() if self.proc.poll() is not None else ''}"
+        )
 
     def stop(self):
         stop_proc(self.proc, signal.SIGTERM)
@@ -521,7 +609,6 @@ def main():
         env["XDG_DATA_HOME"] = str(home / "data")
         init_git_repo(repo_dir, env)
 
-        # Tiny failing fake ACP adapter to trigger a real work_blocked event cleanly.
         fail_acp = priv / "fail-acp.py"
         fail_acp.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
         os.chmod(fail_acp, 0o700)
@@ -540,22 +627,13 @@ def main():
             endpoint = proxy.endpoint
             owner_flags = ["--endpoint", endpoint, "--token-file", str(token_file)]
 
-            # Register project & create request 1.
             proj = json.loads(
                 run_cli(env, ["projects", "register", *owner_flags, "--name", "CB Pilot", "--root", str(repo_dir)]).stdout
             )
             req1 = json.loads(
                 run_cli(
                     env,
-                    [
-                        "requests",
-                        "create",
-                        *owner_flags,
-                        "--project",
-                        proj["id"],
-                        "--goal",
-                        "SECRET_GOAL_CANARY_E2E",
-                    ],
+                    ["requests", "create", *owner_flags, "--project", proj["id"], "--goal", "SECRET_GOAL_CANARY_E2E"],
                 ).stdout
             )
             req1_id = req1["id"]
@@ -577,14 +655,14 @@ def main():
             coord1_grant = json.loads(coord1_file.read_text())
             run_cli(env, ["requests", "start", "--endpoint", endpoint, "--agent-file", str(coord1_file)])
 
-            # Verify agent grant is rejected by callbacks CLI (--agent-file exit 2) and API (HTTP 401).
+            # Auth isolation: agent grant rejected by CLI (exit 2) and HTTP API (401).
             run_cli(env, ["callbacks", "list", "--endpoint", endpoint, "--agent-file", str(coord1_file)], expect_rc=2)
             conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
             conn.request("GET", "/acp/v1/callbacks", headers={"Authorization": "Bearer " + coord1_grant["token"]})
             assert conn.getresponse().status == 401
             conn.close()
 
-            # Scenario 1: Explicit client support check diagnostics at connect time.
+            # Scenario 1: Connect-time client support diagnostics (agterm, non-WS, omit_status, unsupported_read).
             res_ag = run_cli(env, ["callbacks", "check", "--client", "agterm", "--conversation", thread_id], expect_rc=3)
             rep_ag = json.loads(res_ag.stdout)
             assert not rep_ag["supported"] and rep_ag["reason"] == "unsupported_client", rep_ag
@@ -598,7 +676,15 @@ def main():
             )
             assert json.loads(res_nws.stdout)["reason"] == "unsupported_client"
 
-            # Explicit bind to codex conversation + separate passive agterm notification binding (untouched!).
+            # Missing status on thread/read must be diagnosed as unsupported_client at connect time!
+            fake_codex.set_state(mode="omit_status")
+            res_omit = run_cli(
+                env,
+                ["callbacks", "check", "--client", "codex", "--codex-socket", str(codex_sock), "--conversation", thread_id],
+                expect_rc=3,
+            )
+            assert json.loads(res_omit.stdout)["reason"] == "unsupported_client"
+
             run_cli(env, ["callbacks", "bind", *owner_flags, "--request", req1_id, "--client", "codex", "--conversation", thread_id])
             agterm_session = str(uuid.uuid4())
             agterm_bind = json.loads(
@@ -609,7 +695,6 @@ def main():
             )
             assert agterm_bind["delivery_mode"] == "notify_only"
 
-            # Unsupported thread/read fails both check (exit 3) and receive (exit 3, zero dispatches).
             fake_codex.set_state(mode="unsupported_read")
             res_unsup = run_cli(
                 env,
@@ -641,15 +726,15 @@ def main():
             assert "client_unsupported" in rec_bad.stdout
             assert len(fake_codex.turn_params) == 0
 
-            # Scenario 2: Active turn -> turn ends -> decision_requested -> one concise Russian reply + dedup.
-            fake_codex.set_state(mode="normal", thread_status="active")
+            # Scenario 2: Active turn (on read AND when resume observes active after idle read) -> turn ends ->
+            # single reply driven by delivered turn/start payload + duplicate delivery produces zero second reply!
+            fake_codex.set_state(mode="normal", thread_status="idle", resume_status="active")
             res_ok = run_cli(
                 env,
                 ["callbacks", "check", *owner_flags, "--request", req1_id, "--client", "codex", "--codex-socket", str(codex_sock)],
                 expect_rc=0,
             )
-            rep_ok = json.loads(res_ok.stdout)
-            assert rep_ok["supported"] and rep_ok["target_state"] == "active", rep_ok
+            assert json.loads(res_ok.stdout)["supported"]
 
             receiver = ReceiverRunner(
                 env,
@@ -694,19 +779,18 @@ def main():
                     ],
                 ).stdout
             )
-            # While initiator turn is active, receiver sees session_busy and makes ZERO turn/start calls.
+            # Even though thread/read returned idle, thread/resume observed active -> MUST refuse turn/start!
             receiver.wait_for(lambda e: e.get("type") == "retryable_failure" and e.get("failure_reason") == "session_busy")
-            assert len(fake_codex.turn_params) == 0 and len(fake_codex.resume_params) == 0
+            assert len(fake_codex.resume_params) >= 1 and len(fake_codex.turn_params) == 0
 
-            # Initiator turn finishes -> thread becomes idle -> receiver resumes and dispatches ONCE.
-            fake_codex.set_state(thread_status="idle")
+            # Turn finishes (both read and resume see idle) -> receiver dispatches turn/start ONCE.
+            fake_codex.set_state(thread_status="idle", resume_status=None)
             acc_ev = receiver.wait_for(lambda e: e.get("type") == "accepted")
-            cb1_id = acc_ev["callback_id"]
-            assert len(fake_codex.resume_params) == 1 and fake_codex.resume_params[0] == {
-                "threadId": thread_id,
-                "excludeTurns": True,
-            }
-            assert len(fake_codex.turn_params) == 1 and set(fake_codex.turn_params[0].keys()) == {"threadId", "input"}
+            assert len(fake_codex.turn_params) == 1
+            assert set(fake_codex.turn_params[0].keys()) == {"threadId", "input"}
+            delivered_payload = fake_codex.turn_params[0]["input"][0]["text"]
+            cb1_id = parse_callback_id_from_turn_payload(delivered_payload)
+            assert cb1_id == acc_ev["callback_id"]
 
             # Verify zero canary/secret/path leakage in WebSocket frames and receiver NDJSON.
             owner_secret = token_file.read_text().strip()
@@ -722,43 +806,61 @@ def main():
             ):
                 assert canary not in all_wire, f"canary leaked: {canary}"
 
-            # Verify accepted alone does NOT prove processing or reply.
+            # Accepted alone does NOT prove processing or reply.
             show_acc = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb1_id]).stdout)
             assert show_acc["callback"]["state"] == "accepted"
             assert show_acc["callback"]["accepted_at"] is not None
             assert show_acc["callback"]["processing_confirmed_at"] is None
             assert show_acc["callback"]["replied_at"] is None
 
-            # Fake initiator wakes up in the dialogue: reads authorized details, acks, posts concise Russian reply, confirms reply.
-            details1 = json.loads(run_cli(env, ["callbacks", "details", *owner_flags, "--callback", cb1_id]).stdout)
-            assert details1["decision"]["id"] == dec["id"]
-            assert details1["decision"]["recommendation"] == "SECRET_OPT_JSON"
-
+            # Fake initiator processes strictly from the delivered turn/start payload!
             ack_key = str(uuid.uuid4())
-            ack_v = str(show_acc["callback"]["version"])
-            proc_cb = json.loads(
-                run_cli(env, ["callbacks", "ack", *owner_flags, "--callback", cb1_id, "--expected-version", ack_v, "--request-id", ack_key]).stdout
-            )
-            assert proc_cb["state"] == "processing" and proc_cb["processing_confirmed_at"] is not None and proc_cb["replied_at"] is None
-            # Lost ack confirmation replay with same request-id returns exact committed state.
-            proc_replay = json.loads(
-                run_cli(env, ["callbacks", "ack", *owner_flags, "--callback", cb1_id, "--expected-version", ack_v, "--request-id", ack_key]).stdout
-            )
-            assert proc_replay["version"] == proc_cb["version"]
-
-            # Initiator posts ONE concise Russian reply with recommendation into original dialogue.
-            fake_codex.dialogue_replies.append(
-                f"Требуется решение по запросу {req1_id}: выбрать формат? Варианты: SECRET_OPT_JSON, SECRET_OPT_TEXT. Рекомендация: SECRET_OPT_JSON."
-            )
             rep_key = str(uuid.uuid4())
-            rep_v = str(proc_cb["version"])
-            replied_cb = json.loads(
-                run_cli(env, ["callbacks", "confirm-reply", *owner_flags, "--callback", cb1_id, "--expected-version", rep_v, "--request-id", rep_key]).stdout
+            replied, details1, proc_cb, replied_cb = fake_initiator_handle_turn(
+                env, owner_flags, fake_codex, delivered_payload, ack_key=ack_key, rep_key=rep_key
             )
+            assert replied and details1["decision"]["id"] == dec["id"]
+            assert proc_cb["state"] == "processing" and proc_cb["processing_confirmed_at"] is not None
             assert replied_cb["state"] == "replied" and replied_cb["replied_at"] is not None
-            # Lost confirm-reply replay succeeds; duplicate with new key fails (409).
+            assert len(fake_codex.dialogue_replies) == 1 and "Рекомендация: SECRET_OPT_JSON" in fake_codex.dialogue_replies[0]
+
+            # Re-delivering the exact same turn/start payload to the fake initiator MUST NOT publish a second reply!
+            dup_replied, _, _, _ = fake_initiator_handle_turn(env, owner_flags, fake_codex, delivered_payload)
+            assert not dup_replied and len(fake_codex.dialogue_replies) == 1
+
+            # Lost ack & confirm-reply replays succeed with original request-id; duplicate with new key fails (409).
+            ack_replay = json.loads(
+                run_cli(
+                    env,
+                    [
+                        "callbacks",
+                        "ack",
+                        *owner_flags,
+                        "--callback",
+                        cb1_id,
+                        "--expected-version",
+                        str(show_acc["callback"]["version"]),
+                        "--request-id",
+                        ack_key,
+                    ],
+                ).stdout
+            )
+            assert ack_replay["version"] == proc_cb["version"]
             rep_replay = json.loads(
-                run_cli(env, ["callbacks", "confirm-reply", *owner_flags, "--callback", cb1_id, "--expected-version", rep_v, "--request-id", rep_key]).stdout
+                run_cli(
+                    env,
+                    [
+                        "callbacks",
+                        "confirm-reply",
+                        *owner_flags,
+                        "--callback",
+                        cb1_id,
+                        "--expected-version",
+                        str(proc_cb["version"]),
+                        "--request-id",
+                        rep_key,
+                    ],
+                ).stdout
             )
             assert rep_replay["version"] == replied_cb["version"]
             run_cli(
@@ -804,10 +906,8 @@ def main():
             time.sleep(0.3)
             assert len(fake_codex.turn_params) == 1 and len(fake_codex.dialogue_replies) == 1
 
-            # Owner answers decision; close request 1 after simulating client disconnect + reconnect!
+            # Answer decision, disconnect client during request_completed, reconnect -> delivered once!
             run_cli(env, ["requests", "answer", *owner_flags, "--request", req1_id, "--decision", dec["id"], "--choice", "SECRET_OPT_JSON"])
-
-            # Scenario 3: Client closed/disconnected during request_completed -> event saved -> client reconnects -> delivered!
             fake_codex.stop()
             card1 = json.loads(
                 run_cli(env, ["requests", "add-card", "--endpoint", endpoint, "--agent-file", str(coord1_file), "--title", "C1"]).stdout
@@ -855,30 +955,124 @@ def main():
             )
             receiver.wait_for(lambda e: e.get("type") == "retryable_failure" and e.get("failure_reason") == "client_unavailable")
 
-            # Client reconnects -> saved completion event delivered once!
-            fake_codex.set_state(mode="normal", thread_status="idle")
+            # Reconnect client -> saved completion event delivered once and handled from turn/start payload!
+            fake_codex.set_state(mode="normal", thread_status="idle", resume_status=None)
             fake_codex.start()
-            comp_ev = receiver.wait_for(lambda e: e.get("type") == "accepted" and e.get("kind") == "request_completed")
-            cb_comp_id = comp_ev["callback_id"]
+            receiver.wait_for(lambda e: e.get("type") == "accepted" and e.get("kind") == "request_completed")
             assert len(fake_codex.turn_params) == 2
-
-            # Verify callbacks details --format text matches requests result --format text!
+            comp_payload = fake_codex.turn_params[1]["input"][0]["text"]
+            cb_comp_id = parse_callback_id_from_turn_payload(comp_payload)
             cb_text = run_cli(env, ["callbacks", "details", *owner_flags, "--callback", cb_comp_id, "--format", "text"]).stdout
             res_text = run_cli(env, ["requests", "result", *owner_flags, "--request", req1_id, "--format", "text"]).stdout
             assert cb_text == res_text and "SECRET_SUMMARY_E2E" in cb_text
             assert "SECRET_SUMMARY_E2E" not in "\n".join(fake_codex.raw_frames)
             assert "SECRET_VERIF_E2E" not in "\n".join(fake_codex.raw_frames)
-
-            # Confirm processing and reply for completion.
-            comp_show = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb_comp_id]).stdout)
-            comp_proc = json.loads(
-                run_cli(env, ["callbacks", "ack", *owner_flags, "--callback", cb_comp_id, "--expected-version", str(comp_show["callback"]["version"])]).stdout
-            )
-            run_cli(env, ["callbacks", "confirm-reply", *owner_flags, "--callback", cb_comp_id, "--expected-version", str(comp_proc["version"])])
+            comp_ok, _, _, _ = fake_initiator_handle_turn(env, owner_flags, fake_codex, comp_payload)
+            assert comp_ok and len(fake_codex.dialogue_replies) == 2
             receiver.stop()
             receiver = None
 
-            # Scenario 4: Unknown outcome on post-turn/start drop + work_blocked via real ACP failure + SIGKILL recovery.
+            # Scenario 3: Ambiguous post-turn/start RPC error ({-32603, "connection closed after submitting turn"})
+            # AND empty result:{} on turn/start -> MUST become unknown (accepted_at=None) with ZERO second turn/start!
+            req_amb = json.loads(
+                run_cli(env, ["requests", "create", *owner_flags, "--project", proj["id"], "--goal", "Ambiguous turn/start checks"]).stdout
+            )
+            req_amb_id = req_amb["id"]
+            coord_amb_file = priv / "coord-amb.grant"
+            run_cli(env, ["requests", "credential", *owner_flags, "--request", req_amb_id, "--participant", "coordinator", "--output", str(coord_amb_file)])
+            run_cli(env, ["requests", "start", "--endpoint", endpoint, "--agent-file", str(coord_amb_file)])
+            run_cli(env, ["callbacks", "bind", *owner_flags, "--request", req_amb_id, "--client", "codex", "--conversation", thread_id])
+            run_cli(
+                env,
+                [
+                    "requests",
+                    "ask",
+                    "--endpoint",
+                    endpoint,
+                    "--agent-file",
+                    str(coord_amb_file),
+                    "--question",
+                    "Ambiguous error test",
+                    "--scope",
+                    "cli",
+                    "--option",
+                    "a",
+                    "--option",
+                    "b",
+                    "--recommendation",
+                    "a",
+                ],
+            )
+            fake_codex.set_state(mode="turn_start_err_closed", thread_status="idle", resume_status=None)
+            turns_before = len(fake_codex.turn_params)
+            cursor_amb = priv / "cb-amb.cursor.json"
+            receiver = ReceiverRunner(
+                env,
+                [
+                    "callbacks",
+                    "receive",
+                    *owner_flags,
+                    "--request",
+                    req_amb_id,
+                    "--client",
+                    "codex",
+                    "--codex-socket",
+                    str(codex_sock),
+                    "--cursor-file",
+                    str(cursor_amb),
+                    "--retry-interval",
+                    "100ms",
+                ],
+            )
+            amb_ev = receiver.wait_for(lambda e: e.get("type") == "unknown")
+            cb_amb_id = amb_ev["callback_id"]
+            assert amb_ev["unknown_reason"] == "ambiguous_response"
+            time.sleep(0.35)
+            # Zero automatic second turn/start and zero false accepted_at!
+            assert len(fake_codex.turn_params) == turns_before + 1
+            amb_show = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb_amb_id]).stdout)
+            assert amb_show["callback"]["state"] == "unknown" and amb_show["callback"]["accepted_at"] is None
+            receiver.stop()
+
+            # Explicitly resolve unknown -> pending, now return empty result:{} on turn/start -> MUST NOT record accepted_at!
+            run_cli(
+                env,
+                ["callbacks", "resolve", *owner_flags, "--callback", cb_amb_id, "--action", "pending", "--expected-version", str(amb_show["callback"]["version"])],
+            )
+            fake_codex.set_state(mode="turn_start_empty_result", thread_status="idle", resume_status=None)
+            turns_before = len(fake_codex.turn_params)
+            receiver = ReceiverRunner(
+                env,
+                [
+                    "callbacks",
+                    "receive",
+                    *owner_flags,
+                    "--request",
+                    req_amb_id,
+                    "--client",
+                    "codex",
+                    "--codex-socket",
+                    str(codex_sock),
+                    "--cursor-file",
+                    str(cursor_amb),
+                    "--retry-interval",
+                    "100ms",
+                ],
+            )
+            empty_ev = receiver.wait_for(lambda e: e.get("type") == "unknown")
+            assert empty_ev["unknown_reason"] == "ambiguous_response"
+            time.sleep(0.35)
+            assert len(fake_codex.turn_params) == turns_before + 1
+            empty_show = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb_amb_id]).stdout)
+            assert empty_show["callback"]["state"] == "unknown" and empty_show["callback"]["accepted_at"] is None
+            receiver.stop()
+            receiver = None
+            run_cli(
+                env,
+                ["callbacks", "resolve", *owner_flags, "--callback", cb_amb_id, "--action", "dismissed", "--expected-version", str(empty_show["callback"]["version"])],
+            )
+
+            # Scenario 4: Real work_blocked + socket drop after turn/start + daemon SIGKILL during dispatching.
             acp_cfg = priv / "acp.json"
             acp_cfg.write_text(
                 json.dumps(
@@ -905,8 +1099,7 @@ def main():
             req2_id = req2["id"]
             run_cli(env, ["callbacks", "bind", *owner_flags, "--request", req2_id, "--client", "codex", "--conversation", thread_id])
 
-            # Drop socket immediately after turn/start -> unknown (NO blind retry!).
-            fake_codex.set_state(mode="drop_after_turn_start", thread_status="idle")
+            fake_codex.set_state(mode="drop_after_turn_start", thread_status="idle", resume_status=None)
             cursor2 = priv / "cb2.cursor.json"
             receiver = ReceiverRunner(
                 env,
@@ -932,7 +1125,6 @@ def main():
             turns_before_restart = len(fake_codex.turn_params)
             receiver.stop()
 
-            # Restart receiver -> recovery_required emitted, ZERO blind retry!
             receiver = ReceiverRunner(
                 env,
                 [
@@ -957,14 +1149,13 @@ def main():
             receiver.stop()
             receiver = None
 
-            # Explicit owner resolve unknown -> pending, then simulate daemon SIGKILL during dispatching!
             blk_show = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb_blk_id]).stdout)
             run_cli(
                 env,
                 ["callbacks", "resolve", *owner_flags, "--callback", cb_blk_id, "--action", "pending", "--expected-version", str(blk_show["callback"]["version"])],
             )
             fake_codex.reset_delay()
-            fake_codex.set_state(mode="delay_turn_start", thread_status="idle")
+            fake_codex.set_state(mode="delay_turn_start", thread_status="idle", resume_status=None)
             receiver = ReceiverRunner(
                 env,
                 [
@@ -989,14 +1180,12 @@ def main():
             receiver.stop()
             receiver = None
 
-            # Restart daemon (without ACP config so no new ACP attempts run) -> RecoverCallbacks sets unknown/daemon_restart!
             daemon, port = start_daemon(env, data_dir, token_file)
             proxy.set_upstream("127.0.0.1", port)
             blk_after_kill = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb_blk_id]).stdout)
             assert blk_after_kill["callback"]["state"] == "unknown"
             assert blk_after_kill["callback"]["unknown_reason"] == "daemon_restart"
 
-            # Verify passive agterm notification binding remained intact & notify_only.
             ag_after = json.loads(run_cli(env, ["notifications", "binding", *owner_flags, "--request", req1_id]).stdout)
             assert ag_after["client"] == "agterm" and ag_after["delivery_mode"] == "notify_only"
 
