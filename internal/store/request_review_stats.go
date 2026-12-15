@@ -30,13 +30,12 @@ type RevmuxCounter struct {
 	TotalRounds    int    `json:"total_rounds"`
 }
 
-// RequestReviewSourcesSummary reports structured source completeness and
-// degradation identifiers for one review round without private text or paths.
+// RequestReviewSourcesSummary reports aggregated source completeness counts for
+// one review round without exposing arbitrary source strings or private paths.
 type RequestReviewSourcesSummary struct {
-	Expected      int      `json:"expected"`
-	Reported      int      `json:"reported"`
-	DegradedCount int      `json:"degraded_count"`
-	Degraded      []string `json:"degraded"`
+	Expected      int `json:"expected"`
+	Reported      int `json:"reported"`
+	DegradedCount int `json:"degraded_count"`
 }
 
 // RequestReviewRoundMetrics reports canonical Artel round identity, outcome,
@@ -308,15 +307,13 @@ func reviewRoundOutcomeFields(rv domain.RequestReview) (gatePassed *bool, gating
 		gatingCount = &gc
 	}
 	if rv.Sources != nil {
-		degList := make([]string, len(rv.Sources.Degraded))
-		copy(degList, rv.Sources.Degraded)
+		degradedCount := len(rv.Sources.Degraded)
 		sources = &RequestReviewSourcesSummary{
 			Expected:      rv.Sources.Expected,
 			Reported:      rv.Sources.Reported,
-			DegradedCount: len(degList),
-			Degraded:      degList,
+			DegradedCount: degradedCount,
 		}
-		d := rv.State == domain.RequestReviewDegraded || len(degList) > 0 || rv.Sources.Reported < rv.Sources.Expected
+		d := rv.State == domain.RequestReviewDegraded || degradedCount > 0 || rv.Sources.Reported < rv.Sources.Expected
 		degraded = &d
 		return gatePassed, gatingCount, degraded, sources
 	}

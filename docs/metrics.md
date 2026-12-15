@@ -146,7 +146,7 @@ Attributed strictly once per turn by `claimed_at` in the window:
 `Store.RequestReviewsMetrics` (`GET /v1/stats/requests/{request}/reviews`, `artelctl stats reviews --request REQUEST_UUID`) joins `request_reviews`, schema v21 `request_review_metrics` (via `loadRequestReviewMetricsTx`), and `acp_turns` inside one `ReadOnly` SQLite transaction at a single server-captured `window.as_of`:
 
 - **Strict separation of `revmux` vs ACP**:
-  - `revmux` (`RequestReviewRevmuxSummary`) and `rounds[]` (`RequestReviewRoundMetrics`) report per-round canonical Artel identity (`review_id`, `round`, `cycle`, `revmux_task`, `revmux_run`, `base_revision`, `head_revision`, `retry_of`, `profile`), outcome (`state`, `exit_code`, nullable `gate_passed`, nullable `gating_count`, nullable `degraded`, nullable `sources`), daemon timing (`created_at`, `started_at`, `finished_at`, `queue_wait_ms`, nullable `daemon_duration_ms`), and whole-run `revmux` telemetry (`status`: `complete` | `partial` | `unavailable` | `unknown`, `source`: `none` | `report` | `manifest` | `report_and_manifest`, nullable `duration_ms`, nullable `tokens`, `revmux_started_at`, `revmux_finished_at`, `recorded_at`). Stage and per-agent token breakdowns are never re-summed.
+  - `revmux` (`RequestReviewRevmuxSummary`) and `rounds[]` (`RequestReviewRoundMetrics`) report per-round canonical Artel identity (`review_id`, `round`, `cycle`, `revmux_task`, `revmux_run`, `base_revision`, `head_revision`, `retry_of`, `profile`), outcome (`state`, `exit_code`, nullable `gate_passed`, nullable `gating_count`, nullable `degraded`, nullable aggregated `sources`: `{expected, reported, degraded_count}` without raw degraded source strings), daemon timing (`created_at`, `started_at`, `finished_at`, `queue_wait_ms`, nullable `daemon_duration_ms`), and whole-run `revmux` telemetry (`status`: `complete` | `partial` | `unavailable` | `unknown`, `source`: `none` | `report` | `manifest` | `report_and_manifest`, nullable `duration_ms`, nullable `tokens`, `revmux_started_at`, `revmux_finished_at`, `recorded_at`). Stage and per-agent token breakdowns are never re-summed.
   - `revmux.duration_ms`, `revmux.tokens`, and `revmux.daemon_duration_ms` use `RevmuxCounter` (`{total, overflow, reported_rounds, missing_rounds, total_rounds}`), matching `UsageCounter` semantics: `total` is `null` when `reported_rounds == 0` or `overflow == true`, whereas an explicit `0` reported by `revmux` increments `reported_rounds` and sums as `0`.
   - Unknown vs incomplete vs zero across states: legacy pre-v21 rounds, active `pending`/`running` rounds, and restart-`interrupted` rounds (no `request_review_metrics` row) report `revmux.status: "unknown"` with `duration_ms: null` and `tokens: null`; pre-execution failures or missing/defective telemetry report `status: "unavailable"`; single-field or degraded/drift telemetry reports `status: "partial"`. For `pending`, `running`, `error`, and `interrupted` rounds, `gate_passed` and `gating_count` are `null` (never synthesized as `0` blocking findings); for `interrupted`, `daemon_duration_ms` is `null` (never treating restart reconciliation time as run duration).
 - **Non-overlapping `[from, to)` ACP timeline partition (`acp.intervals` and `acp.totals`)**:
@@ -156,7 +156,7 @@ Attributed strictly once per turn by `claimed_at` in the window:
     - `between_reviews`: work between round `i` finishing and round `i+1` starting (open at `as_of` if round `i+1` is `pending`).
     - `after_last_review`: work after the last finished round up to `as_of`.
   - Each interval reports `effort` (`RoleEffortSummary`: `total`, `coordinator`, `developer`), `reliability`, and `usage` using the exact same `[from, to)` rules as `RequestMetrics`: active durations clip to each overlapping interval, while `claimed_turns`, `reliability`, and `usage` attribute strictly once by `claimed_at`. Because `after_last_review` is labeled factually and split by role, post-pass close overhead is never misattributed to developer rework.
-  - **Privacy**: never includes goal text, card titles, channel dialogue, review finding bodies/fixes, verification prose, prompts, secrets, `scope_path`, or worktree paths.
+  - **Privacy**: never includes goal text, card titles, channel dialogue, review finding bodies/fixes, verification prose, raw degraded source strings, prompts, secrets, `scope_path`, or worktree paths.
 
 ## Schema v11–v21 and Known Limitations
 
@@ -340,7 +340,7 @@ Per-round `revmux` telemetry alongside non-overlapping `[from, to)` ACP interval
       "review_id": "...", "round": 1, "cycle": 1, "revmux_task": "artel-...", "revmux_run": "01-initial",
       "base_revision": "...", "head_revision": "...", "retry_of": null, "profile": "hybrid",
       "state": "failed", "exit_code": 1, "gate_passed": false, "gating_count": 1, "degraded": false,
-      "sources": {"expected": 2, "reported": 2, "degraded_count": 0, "degraded": []},
+      "sources": {"expected": 2, "reported": 2, "degraded_count": 0},
       "created_at": "2026-12-15T12:00:00Z", "started_at": "2026-12-15T12:00:00.1Z", "finished_at": "2026-12-15T12:00:04.3Z",
       "queue_wait_ms": 100, "daemon_duration_ms": 4200,
       "revmux": {"status": "complete", "source": "report", "duration_ms": 4100, "tokens": 12000, "revmux_started_at": "2026-12-15T12:00:00Z", "revmux_finished_at": "2026-12-15T12:00:04.1Z", "recorded_at": "2026-12-15T12:00:04.3Z"}
@@ -349,7 +349,7 @@ Per-round `revmux` telemetry alongside non-overlapping `[from, to)` ACP interval
       "review_id": "...", "round": 2, "cycle": 1, "revmux_task": "artel-...", "revmux_run": "02-after-fix",
       "base_revision": "...", "head_revision": "...", "retry_of": null, "profile": "hybrid-final",
       "state": "passed", "exit_code": 0, "gate_passed": true, "gating_count": 0, "degraded": false,
-      "sources": {"expected": 2, "reported": 2, "degraded_count": 0, "degraded": []},
+      "sources": {"expected": 2, "reported": 2, "degraded_count": 0},
       "created_at": "2026-12-15T12:05:00Z", "started_at": "2026-12-15T12:05:00.1Z", "finished_at": "2026-12-15T12:05:02.5Z",
       "queue_wait_ms": 100, "daemon_duration_ms": 2400,
       "revmux": {"status": "complete", "source": "manifest", "duration_ms": 2300, "tokens": 6500, "revmux_started_at": "2026-12-15T12:05:00Z", "revmux_finished_at": "2026-12-15T12:05:02.3Z", "recorded_at": "2026-12-15T12:05:02.5Z"}

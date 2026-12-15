@@ -383,7 +383,7 @@ func seedMixedReviewStates(t *testing.T, b *reviewStoreBoard, reqID string, t0 t
 		RevmuxTask: "artel-" + reqID + "-c3", RevmuxRun: "01-retry", Profile: "hybrid-final",
 		State: domain.RequestReviewDegraded, BaseRevision: b.baseSHA, HeadRevision: strings.Repeat("c", 40),
 		ExitCode: zeroIntPtr(), GatePassed: false, GatingCount: 0,
-		Sources:   &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"peer"}},
+		Sources:   &domain.RequestReviewSources{Expected: 2, Reported: 1, Degraded: []string{"/private/SECRET_CANARY.log"}},
 		CreatedAt: ts(39).Format(time.RFC3339Nano), StartedAt: ts(40).Format(time.RFC3339Nano), FinishedAt: ts(42).Format(time.RFC3339Nano),
 	}, &domain.RequestReviewTelemetry{
 		Status: domain.RequestReviewTelemetryPartial, Source: domain.RequestReviewTelemetrySourceManifest, DurationMS: i64(1200),
@@ -428,7 +428,7 @@ func assertMixedStateRounds(t *testing.T, rounds []RequestReviewRoundMetrics) {
 	assertBoolPtrEq(t, "r4.degraded", r4.Degraded, &tVal)
 	assertBoolPtrEq(t, "r4.gate", r4.GatePassed, &fVal)
 	assertIntPtrEq(t, "r4.gating", r4.GatingCount, &zeroVal)
-	if r4.Sources == nil || r4.Sources.DegradedCount != 1 || r4.Sources.Degraded[0] != "peer" ||
+	if r4.Sources == nil || r4.Sources.Expected != 2 || r4.Sources.Reported != 1 || r4.Sources.DegradedCount != 1 ||
 		r4.Revmux.Status != domain.RequestReviewTelemetryPartial || r4.Revmux.Tokens != nil {
 		t.Fatalf("unexpected r4: %+v", r4)
 	}
@@ -452,6 +452,13 @@ func TestRequestReviewsMetricsUnknownPartialZeroFailuresAndStates(t *testing.T) 
 		t.Fatal(err)
 	}
 	assertMixedStateRounds(t, rep.Rounds)
+	rawJSON, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawJSON), "/private/SECRET_CANARY.log") || strings.Contains(string(rawJSON), "SECRET_CANARY") {
+		t.Fatalf("degraded source canary leaked into review stats JSON: %s", rawJSON)
+	}
 
 	i64 := func(v int64) *int64 { return &v }
 	if rep.Revmux.ByTelemetryStatus["complete"] != 1 || rep.Revmux.ByTelemetryStatus["partial"] != 1 ||

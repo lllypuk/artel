@@ -4319,12 +4319,11 @@ components:
       type: object
       nullable: true
       additionalProperties: false
-      required: [expected, reported, degraded_count, degraded]
+      required: [expected, reported, degraded_count]
       properties:
         expected: {type: integer, minimum: 0}
         reported: {type: integer, minimum: 0}
         degraded_count: {type: integer, minimum: 0}
-        degraded: {type: array, items: {type: string}}
     RequestReviewRoundMetrics:
       type: object
       additionalProperties: false
