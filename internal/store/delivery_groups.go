@@ -73,10 +73,18 @@ type DeliveryUnitDeliveryDetail struct {
 	Recovery *domain.RevisionDeliveryRecoveryGuide `json:"recovery,omitempty"`
 }
 
+// DeliveryGroupRepoBinding holds the pinned local source repository identity
+// shared by all member requests in a delivery group. It is internal to store
+// and app Git operations and is never exposed in public API responses.
+type DeliveryGroupRepoBinding struct {
+	ProjectRoot   string
+	RepoCommonDir string
+}
+
 var deliveryGroupsSchemaQueries = []string{
 	"SELECT project_id,default_mode,allowed_modes_json,version,updated_at FROM project_delivery_group_policies LIMIT 0",
-	"SELECT seq,id,project_id,selection_kind,goal_id,goal,requested_mode,target_branch,decision_state,resolved_strategy,decision_source,decision_agent_label,decision_explanation,decided_at,version,created_at,updated_at FROM delivery_groups LIMIT 0",
-	"SELECT group_id,request_id,position,depends_on_json FROM delivery_group_members LIMIT 0",
+	"SELECT seq,id,project_id,selection_kind,goal_id,goal,requested_mode,target_branch,source_project_root,source_repo_common_dir,decision_state,resolved_strategy,decision_source,decision_agent_label,decision_explanation,decided_at,version,created_at,updated_at FROM delivery_groups LIMIT 0",
+	"SELECT group_id,request_id,position,depends_on_json,review_required FROM delivery_group_members LIMIT 0",
 	"SELECT id,group_id,project_id,unit_key,merge_order,depends_on_units_json,target_branch,delivery_branch,base_revision,assembled_revision,assembly_state,assembly_kind,had_conflict,conflict_summary,base_changed,version,created_at,updated_at FROM delivery_units LIMIT 0",
 	"SELECT unit_id,group_id,request_id,position,source_base_revision,source_verified_revision,source_branch,source_review_required,source_review_id FROM delivery_unit_members LIMIT 0",
 	"SELECT seq,id,unit_id,base_revision,head_revision,checks_passed,checks_summary,review_passed,review_ref,created_at FROM delivery_unit_verifications LIMIT 0",
@@ -91,21 +99,47 @@ func migrateDeliveryGroups(ctx context.Context, tx *sql.Tx, version int) error {
 			return fmt.Errorf("upgrade delivery groups schema: %w", err)
 		}
 	}
-	hasGoalID, err := hasColumn(ctx, tx, "delivery_groups", "goal_id")
-	if err != nil {
+	if err := ensureDeliveryGroupColumnsTx(ctx, tx); err != nil {
 		return err
 	}
-	if !hasGoalID {
-		if _, err := tx.ExecContext(ctx, "ALTER TABLE delivery_groups ADD COLUMN goal_id TEXT NOT NULL DEFAULT ''"); err != nil {
-			return fmt.Errorf("upgrade delivery_groups.goal_id: %w", err)
+	if err := ensureDeliveryUnitRefIntentsTableTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := backfillDeliveryGroupMigrationsTx(ctx, tx); err != nil {
+		return err
+	}
+	return requireSchemaQueries(ctx, tx, deliveryGroupsSchemaQueries, "invalid delivery groups schema")
+}
+
+func ensureDeliveryGroupColumnsTx(ctx context.Context, tx *sql.Tx) error {
+	cols := []struct {
+		table, column, ddl string
+	}{
+		{"delivery_groups", "goal_id", "ALTER TABLE delivery_groups ADD COLUMN goal_id TEXT NOT NULL DEFAULT ''"},
+		{"delivery_groups", "source_project_root", "ALTER TABLE delivery_groups ADD COLUMN source_project_root TEXT NOT NULL DEFAULT ''"},
+		{"delivery_groups", "source_repo_common_dir", "ALTER TABLE delivery_groups ADD COLUMN source_repo_common_dir TEXT NOT NULL DEFAULT ''"},
+		{"delivery_group_members", "review_required", "ALTER TABLE delivery_group_members ADD COLUMN review_required INTEGER NOT NULL DEFAULT 0 CHECK(review_required IN (0,1))"},
+	}
+	for _, c := range cols {
+		ok, err := hasColumn(ctx, tx, c.table, c.column)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if _, err := tx.ExecContext(ctx, c.ddl); err != nil {
+				return fmt.Errorf("upgrade %s.%s: %w", c.table, c.column, err)
+			}
 		}
 	}
+	return nil
+}
+
+func ensureDeliveryUnitRefIntentsTableTx(ctx context.Context, tx *sql.Tx) error {
 	hasIntents, err := hasTable(ctx, tx, "delivery_unit_ref_intents")
-	if err != nil {
+	if err != nil || hasIntents {
 		return err
 	}
-	if !hasIntents {
-		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS delivery_unit_ref_intents (
+	_, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS delivery_unit_ref_intents (
  unit_id TEXT PRIMARY KEY REFERENCES delivery_units(id),
  group_id TEXT NOT NULL REFERENCES delivery_groups(id),
  delivery_branch TEXT NOT NULL,
@@ -113,11 +147,59 @@ func migrateDeliveryGroups(ctx context.Context, tx *sql.Tx, version int) error {
  previous_revision TEXT NOT NULL DEFAULT '',
  target_revision TEXT NOT NULL DEFAULT '',
  updated_at TEXT NOT NULL
-)`); err != nil {
-			return fmt.Errorf("upgrade delivery_unit_ref_intents: %w", err)
+)`)
+	if err != nil {
+		return fmt.Errorf("upgrade delivery_unit_ref_intents: %w", err)
+	}
+	return nil
+}
+
+func backfillDeliveryGroupMigrationsTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE delivery_group_members
+ SET review_required=1
+ WHERE review_required=0 AND (
+  EXISTS (SELECT 1 FROM delivery_unit_members um WHERE um.group_id=delivery_group_members.group_id AND um.request_id=delivery_group_members.request_id AND um.source_review_required=1)
+  OR EXISTS (SELECT 1 FROM work_requests r WHERE r.id=delivery_group_members.request_id AND r.review_required=1)
+ )`); err != nil {
+		return fmt.Errorf("backfill delivery_group_members.review_required: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT id,project_id FROM delivery_groups WHERE source_project_root=''")
+	if err != nil {
+		return err
+	}
+	type pendingGroup struct{ id, projectID string }
+	var groups []pendingGroup
+	for rows.Next() {
+		var g pendingGroup
+		if err := rows.Scan(&g.id, &g.projectID); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		groups = append(groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, g := range groups {
+		specs, err := loadDeliveryGroupMemberSpecsTx(ctx, tx, g.id)
+		if err != nil || len(specs) == 0 {
+			continue
+		}
+		binding, err := resolveMembersRepoBindingTx(ctx, tx, g.projectID, specs)
+		if err != nil || binding.ProjectRoot == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE delivery_groups
+ SET source_project_root=?, source_repo_common_dir=?
+ WHERE id=? AND source_project_root=''`, binding.ProjectRoot, binding.RepoCommonDir, g.id); err != nil {
+			return fmt.Errorf("backfill delivery_groups repo binding: %w", err)
 		}
 	}
-	return requireSchemaQueries(ctx, tx, deliveryGroupsSchemaQueries, "invalid delivery groups schema")
+	return nil
 }
 
 // ProjectDeliveryGroupingPolicy returns the current PR grouping mode policy
@@ -363,6 +445,10 @@ func insertDeliveryGroupTx(ctx context.Context, tx *sql.Tx, in CreateDeliveryGro
 	if err := ensureGroupMembersBelongToProjectTx(ctx, tx, in.ProjectID, members); err != nil {
 		return "", err
 	}
+	repoBinding, err := resolveMembersRepoBindingTx(ctx, tx, in.ProjectID, members)
+	if err != nil {
+		return "", err
+	}
 
 	groupID := uuid.NewV4().String()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -379,18 +465,19 @@ func insertDeliveryGroupTx(ctx context.Context, tx *sql.Tx, in CreateDeliveryGro
 	}
 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO delivery_groups(
- id,project_id,selection_kind,goal_id,goal,requested_mode,target_branch,decision_state,resolved_strategy,
- version,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,1,?,?)`,
+ id,project_id,selection_kind,goal_id,goal,requested_mode,target_branch,source_project_root,source_repo_common_dir,
+ decision_state,resolved_strategy,version,created_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
 		groupID, in.ProjectID, string(in.SelectionKind), in.GoalID, in.Goal, string(requestedMode),
-		targetBranch, decisionState, string(resolvedStrategy), now, now); err != nil {
+		targetBranch, repoBinding.ProjectRoot, repoBinding.RepoCommonDir,
+		decisionState, string(resolvedStrategy), now, now); err != nil {
 		return "", err
 	}
-	if err := insertGroupMembersTx(ctx, tx, groupID, members); err != nil {
+	if err := insertGroupMembersTx(ctx, tx, groupID, in.ProjectID, members); err != nil {
 		return "", err
 	}
 	if len(planned) > 0 {
-		if err := insertPlannedDeliveryUnitsTx(ctx, tx, groupID, in.ProjectID, targetBranch, planned, now); err != nil {
+		if err := insertPlannedDeliveryUnitsTx(ctx, tx, groupID, in.ProjectID, targetBranch, planned, nil, now); err != nil {
 			return "", err
 		}
 	}
@@ -442,14 +529,26 @@ func resolveGroupMembersTx(ctx context.Context, tx *sql.Tx, in CreateDeliveryGro
 	return in.Members, nil
 }
 
-func insertGroupMembersTx(ctx context.Context, tx *sql.Tx, groupID string, members []domain.DeliveryGroupMemberSpec) error {
+func insertGroupMembersTx(ctx context.Context, tx *sql.Tx, groupID, projectID string, members []domain.DeliveryGroupMemberSpec) error {
+	projReviewMode, err := projectReviewModeTx(ctx, tx, projectID)
+	if err != nil {
+		return err
+	}
 	for i, member := range members {
 		depsJSON, err := json.Marshal(nonNilStrings(member.DependsOn))
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO delivery_group_members(group_id,request_id,position,depends_on_json)
- VALUES(?,?,?,?)`, groupID, member.RequestID, i, string(depsJSON)); err != nil {
+		reqRevReq := projReviewMode == domain.ReviewModeRevmux
+		if !reqRevReq {
+			var latched int
+			if err := tx.QueryRowContext(ctx, "SELECT review_required FROM work_requests WHERE id=?", member.RequestID).Scan(&latched); err != nil {
+				return err
+			}
+			reqRevReq = latched == 1
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO delivery_group_members(group_id,request_id,position,depends_on_json,review_required)
+ VALUES(?,?,?,?,?)`, groupID, member.RequestID, i, string(depsJSON), boolToInt(reqRevReq)); err != nil {
 			return err
 		}
 	}
@@ -613,6 +712,13 @@ func applyDeliveryGroupDecisionTx(ctx context.Context, tx *sql.Tx, groupID strin
 	if err := ensureGroupDecisionMutableTx(ctx, tx, groupID); err != nil {
 		return err
 	}
+	binding, err := resolveAndVerifyGroupRepoBindingTx(ctx, tx, groupID)
+	if err != nil {
+		return err
+	}
+	if err := latchGroupRepoCommonDirTx(ctx, tx, groupID, binding.RepoCommonDir); err != nil {
+		return err
+	}
 
 	members, err := loadDeliveryGroupMemberSpecsTx(ctx, tx, groupID)
 	if err != nil {
@@ -634,11 +740,15 @@ func applyDeliveryGroupDecisionTx(ctx context.Context, tx *sql.Tx, groupID strin
 	if !groupingPolicy.AllowsAutoOutcome(hasCombined, hasMultiple) {
 		return domain.Conflict("grouping decision exceeds project allowed grouping modes")
 	}
+	priorReviewRequired, err := loadLatchedGroupMemberReviewRequiredTx(ctx, tx, groupID)
+	if err != nil {
+		return err
+	}
 	if err := clearDeliveryGroupUnitsTx(ctx, tx, groupID); err != nil {
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if err := insertPlannedDeliveryUnitsTx(ctx, tx, groupID, group.ProjectID, group.TargetBranch, planned, now); err != nil {
+	if err := insertPlannedDeliveryUnitsTx(ctx, tx, groupID, group.ProjectID, group.TargetBranch, planned, priorReviewRequired, now); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE delivery_groups
@@ -866,6 +976,7 @@ func insertPlannedDeliveryUnitsTx(
 	tx *sql.Tx,
 	groupID, projectID, targetBranch string,
 	planned []domain.PlannedDeliveryUnit,
+	priorReviewRequired map[string]bool,
 	now string,
 ) error {
 	projReviewMode, err := projectReviewModeTx(ctx, tx, projectID)
@@ -894,7 +1005,7 @@ func insertPlannedDeliveryUnitsTx(
 			return err
 		}
 		for pos, reqID := range p.RequestIDs {
-			reqRevReq := projReviewMode == domain.ReviewModeRevmux
+			reqRevReq := priorReviewRequired[reqID] || projReviewMode == domain.ReviewModeRevmux
 			if !reqRevReq {
 				var latched int
 				if err := tx.QueryRowContext(ctx, "SELECT review_required FROM work_requests WHERE id=?", reqID).Scan(&latched); err != nil {
@@ -907,9 +1018,156 @@ func insertPlannedDeliveryUnitsTx(
 ) VALUES(?,?,?,?,?)`, unitID, groupID, reqID, pos, boolToInt(reqRevReq)); err != nil {
 				return err
 			}
+			if reqRevReq {
+				if _, err := tx.ExecContext(ctx, "UPDATE delivery_group_members SET review_required=1 WHERE group_id=? AND request_id=?", groupID, reqID); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
+}
+
+func loadLatchedGroupMemberReviewRequiredTx(ctx context.Context, tx *sql.Tx, groupID string) (map[string]bool, error) {
+	latched := map[string]bool{}
+	for _, query := range []string{
+		"SELECT request_id FROM delivery_group_members WHERE group_id=? AND review_required=1",
+		"SELECT request_id FROM delivery_unit_members WHERE group_id=? AND source_review_required=1",
+	} {
+		rows, err := tx.QueryContext(ctx, query, groupID)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var reqID string
+			if err := rows.Scan(&reqID); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			latched[reqID] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return latched, nil
+}
+
+func resolveMembersRepoBindingTx(ctx context.Context, tx *sql.Tx, projectID string, members []domain.DeliveryGroupMemberSpec) (DeliveryGroupRepoBinding, error) {
+	if len(members) == 0 {
+		return DeliveryGroupRepoBinding{}, domain.Invalid("delivery group requires at least one explicit request")
+	}
+	var fallbackProjectRoot string
+	if err := tx.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id=?", projectID).Scan(&fallbackProjectRoot); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return DeliveryGroupRepoBinding{}, &domain.Error{Code: "not_found", Message: "project not found"}
+		}
+		return DeliveryGroupRepoBinding{}, err
+	}
+
+	var commonRoot, commonDir string
+	for _, m := range members {
+		root, dir, err := resolveSingleMemberRepoBindingTx(ctx, tx, m.RequestID, fallbackProjectRoot)
+		if err != nil {
+			return DeliveryGroupRepoBinding{}, err
+		}
+		if commonRoot == "" {
+			commonRoot = root
+		} else if commonRoot != root {
+			return DeliveryGroupRepoBinding{}, domain.Conflict("delivery group members belong to different source repositories")
+		}
+		if dir != "" {
+			if commonDir == "" {
+				commonDir = dir
+			} else if commonDir != dir {
+				return DeliveryGroupRepoBinding{}, domain.Conflict("delivery group members have incompatible source repository identities")
+			}
+		}
+	}
+	return DeliveryGroupRepoBinding{
+		ProjectRoot:   commonRoot,
+		RepoCommonDir: commonDir,
+	}, nil
+}
+
+func resolveSingleMemberRepoBindingTx(ctx context.Context, tx *sql.Tx, requestID, fallbackProjectRoot string) (projectRoot, repoCommonDir string, err error) {
+	ws, hasWS, err := loadRequestWorkspace(ctx, tx, requestID)
+	if err != nil {
+		return "", "", err
+	}
+	var queuedWorkspace string
+	if hasQueue, qErr := hasTable(ctx, tx, "acp_request_queue"); qErr != nil {
+		return "", "", qErr
+	} else if hasQueue {
+		scanErr := tx.QueryRowContext(ctx, "SELECT workspace FROM acp_request_queue WHERE request_id=?", requestID).Scan(&queuedWorkspace)
+		if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+			return "", "", scanErr
+		}
+	}
+	if hasWS {
+		if ws.ProjectRoot == "" || ws.RepoCommonDir == "" {
+			return "", "", domain.Conflict("delivery group member has incomplete source repository binding")
+		}
+		if queuedWorkspace != "" && queuedWorkspace != ws.ProjectRoot {
+			return "", "", domain.Conflict("delivery group member workspace does not match its queued repository binding")
+		}
+		return ws.ProjectRoot, ws.RepoCommonDir, nil
+	}
+	if queuedWorkspace != "" {
+		return queuedWorkspace, "", nil
+	}
+	return fallbackProjectRoot, "", nil
+}
+
+func resolveAndVerifyGroupRepoBindingTx(ctx context.Context, tx *sql.Tx, groupID string) (DeliveryGroupRepoBinding, error) {
+	var projectID, storedRoot, storedDir string
+	err := tx.QueryRowContext(ctx, `SELECT project_id,source_project_root,source_repo_common_dir
+ FROM delivery_groups WHERE id=?`, groupID).Scan(&projectID, &storedRoot, &storedDir)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeliveryGroupRepoBinding{}, &domain.Error{Code: "not_found", Message: "delivery group not found"}
+	}
+	if err != nil {
+		return DeliveryGroupRepoBinding{}, err
+	}
+	specs, err := loadDeliveryGroupMemberSpecsTx(ctx, tx, groupID)
+	if err != nil {
+		return DeliveryGroupRepoBinding{}, err
+	}
+	memberBinding, err := resolveMembersRepoBindingTx(ctx, tx, projectID, specs)
+	if err != nil {
+		return DeliveryGroupRepoBinding{}, err
+	}
+	if storedRoot != "" && memberBinding.ProjectRoot != storedRoot {
+		return DeliveryGroupRepoBinding{}, domain.Conflict("delivery group member repository does not match group source repository")
+	}
+	if storedDir != "" && memberBinding.RepoCommonDir != "" && memberBinding.RepoCommonDir != storedDir {
+		return DeliveryGroupRepoBinding{}, domain.Conflict("delivery group member repository identity does not match group source repository")
+	}
+	out := DeliveryGroupRepoBinding{
+		ProjectRoot:   storedRoot,
+		RepoCommonDir: storedDir,
+	}
+	if out.ProjectRoot == "" {
+		out.ProjectRoot = memberBinding.ProjectRoot
+	}
+	if out.RepoCommonDir == "" {
+		out.RepoCommonDir = memberBinding.RepoCommonDir
+	}
+	return out, nil
+}
+
+func latchGroupRepoCommonDirTx(ctx context.Context, tx *sql.Tx, groupID, repoCommonDir string) error {
+	if repoCommonDir == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE delivery_groups
+ SET source_repo_common_dir=?
+ WHERE id=? AND source_repo_common_dir=''`, repoCommonDir, groupID)
+	return err
 }
 
 func ensureGroupDecisionMutableTx(ctx context.Context, tx *sql.Tx, groupID string) error {

@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS delivery_groups (
  goal TEXT NOT NULL DEFAULT '',
  requested_mode TEXT NOT NULL CHECK(requested_mode IN ('single_pr','separate_prs','auto')),
  target_branch TEXT NOT NULL,
+ source_project_root TEXT NOT NULL DEFAULT '',
+ source_repo_common_dir TEXT NOT NULL DEFAULT '',
  decision_state TEXT NOT NULL CHECK(decision_state IN ('fixed','awaiting_decision','decided')),
  resolved_strategy TEXT NOT NULL DEFAULT '' CHECK(resolved_strategy IN ('','single_pr','separate_prs','partitioned')),
  decision_source TEXT NOT NULL DEFAULT '' CHECK(decision_source IN ('','agent','owner')),
@@ -33,6 +35,7 @@ CREATE TABLE IF NOT EXISTS delivery_group_members (
  request_id TEXT NOT NULL REFERENCES work_requests(id),
  position INTEGER NOT NULL CHECK(position >= 0),
  depends_on_json TEXT NOT NULL DEFAULT '[]',
+ review_required INTEGER NOT NULL DEFAULT 0 CHECK(review_required IN (0,1)),
  PRIMARY KEY (group_id, request_id)
 );
 CREATE INDEX IF NOT EXISTS delivery_group_members_group_pos

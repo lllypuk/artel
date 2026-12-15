@@ -101,11 +101,12 @@ type PrepareDeliveryUnitActionInput struct {
 // DeliveryUnitDeliveryPlan carries verified database preconditions into live
 // Git verification and locked dispatch for a DeliveryUnit.
 type DeliveryUnitDeliveryPlan struct {
-	Replay      *Result
-	Group       domain.DeliveryGroup
-	UnitDetail  domain.DeliveryUnitDetail
-	ProjectRoot string
-	Action      domain.DeliveryAction
+	Replay        *Result
+	Group         domain.DeliveryGroup
+	UnitDetail    domain.DeliveryUnitDetail
+	ProjectRoot   string
+	RepoCommonDir string
+	Action        domain.DeliveryAction
 }
 
 // BeginDeliveryUnitActionInput re-verifies all preconditions and commits a
@@ -148,12 +149,14 @@ type DeliveryUnitPrerequisiteSource struct {
 }
 
 // DeliveryUnitSources provides a consistent read-only snapshot of a delivery
-// group, one target unit, its project root, each member's verified source
-// workspace metadata, transitive prerequisite units, and any pending ref intent.
+// group, one target unit, its pinned source repository root/common-dir, each
+// member's verified source workspace metadata, transitive prerequisite units,
+// and any pending ref intent.
 type DeliveryUnitSources struct {
 	GroupDetail   domain.DeliveryGroupDetail
 	UnitDetail    domain.DeliveryUnitDetail
 	ProjectRoot   string
+	RepoCommonDir string
 	Members       []DeliveryUnitMemberSource
 	Prerequisites []DeliveryUnitPrerequisiteSource
 	RefIntent     *DeliveryUnitRefIntent
@@ -254,7 +257,7 @@ func (s *Store) RecordDeliveryUnitAssembly(ctx context.Context, groupID, unitID,
 		return Result{}, err
 	}
 
-	if err := snapshotUnitMemberProvenanceTx(ctx, tx, unitID, memberEvals); err != nil {
+	if err := snapshotUnitMemberProvenanceTx(ctx, tx, groupID, unitID, memberEvals); err != nil {
 		return Result{}, err
 	}
 
@@ -335,6 +338,16 @@ func loadUnitForAssemblyTx(ctx context.Context, tx *sql.Tx, groupID, unitID stri
 	if err := ensureWritableProjectTx(ctx, tx, unit.ProjectID); err != nil {
 		return domain.DeliveryUnit{}, nil, err
 	}
+	if err := ensureGroupModeAllowedForAssemblyTx(ctx, tx, groupID); err != nil {
+		return domain.DeliveryUnit{}, nil, err
+	}
+	binding, err := resolveAndVerifyGroupRepoBindingTx(ctx, tx, groupID)
+	if err != nil {
+		return domain.DeliveryUnit{}, nil, err
+	}
+	if err := latchGroupRepoCommonDirTx(ctx, tx, groupID, binding.RepoCommonDir); err != nil {
+		return domain.DeliveryUnit{}, nil, err
+	}
 	if err := domain.CheckVersion(expectedVersion, unit.Version); err != nil {
 		return domain.DeliveryUnit{}, nil, err
 	}
@@ -350,6 +363,54 @@ func loadUnitForAssemblyTx(ctx context.Context, tx *sql.Tx, groupID, unitID stri
 		return domain.DeliveryUnit{}, nil, err
 	}
 	return unit, memberEvals, nil
+}
+
+func ensureGroupModeAllowedForAssemblyTx(ctx context.Context, tx *sql.Tx, groupID string) error {
+	group, err := loadDeliveryGroupTx(ctx, tx, groupID)
+	if err != nil {
+		return err
+	}
+	if group.DecisionState == domain.DeliveryGroupDecisionAwaiting {
+		return domain.Conflict("auto delivery group requires an explained grouping decision before assembly")
+	}
+	groupingPolicy, err := loadProjectDeliveryGroupingPolicyTx(ctx, tx, group.ProjectID)
+	if err != nil {
+		return err
+	}
+	if !groupingPolicy.AllowsMode(group.RequestedMode) {
+		return domain.Conflict("delivery group mode is disallowed by current project grouping policy")
+	}
+	if group.RequestedMode != domain.DeliveryGroupingModeAuto {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT count(m.request_id)
+ FROM delivery_units u
+ LEFT JOIN delivery_unit_members m ON m.unit_id=u.id
+ WHERE u.group_id=?
+ GROUP BY u.id`, groupID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	unitCount := 0
+	hasCombined := false
+	for rows.Next() {
+		var memberCount int
+		if err := rows.Scan(&memberCount); err != nil {
+			return err
+		}
+		unitCount++
+		if memberCount > 1 {
+			hasCombined = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !groupingPolicy.AllowsAutoOutcome(hasCombined, unitCount > 1) {
+		return domain.Conflict("delivery group mode is disallowed by current project grouping policy")
+	}
+	return nil
 }
 
 func syncUnitRefIntentAfterAssemblyTx(ctx context.Context, tx *sql.Tx, prevUnit domain.DeliveryUnit, outcome domain.DeliveryUnitAssemblyOutcome, now string) error {
@@ -433,7 +494,7 @@ func loadAndRequireReadyUnitMembersTx(
 	return evals, nil
 }
 
-func snapshotUnitMemberProvenanceTx(ctx context.Context, tx *sql.Tx, unitID string, evals []liveMemberEval) error {
+func snapshotUnitMemberProvenanceTx(ctx context.Context, tx *sql.Tx, groupID, unitID string, evals []liveMemberEval) error {
 	for _, ev := range evals {
 		if _, err := tx.ExecContext(ctx, `UPDATE delivery_unit_members
  SET source_base_revision=?, source_verified_revision=?, source_branch=?,
@@ -444,6 +505,12 @@ func snapshotUnitMemberProvenanceTx(ctx context.Context, tx *sql.Tx, unitID stri
 			boolToInt(ev.Status.ReviewRequired), ev.ReviewID,
 			unitID, ev.Status.RequestID); err != nil {
 			return err
+		}
+		if ev.Status.ReviewRequired {
+			if _, err := tx.ExecContext(ctx, `UPDATE delivery_group_members
+ SET review_required=1 WHERE group_id=? AND request_id=?`, groupID, ev.Status.RequestID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1028,15 +1095,16 @@ func validateDeliveryUnitActionPreconditionsTx(
 		return DeliveryUnitDeliveryPlan{}, err
 	}
 
-	var projectRoot string
-	if err := tx.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id=?", groupDetail.Group.ProjectID).Scan(&projectRoot); err != nil {
+	binding, err := resolveAndVerifyGroupRepoBindingTx(ctx, tx, groupID)
+	if err != nil {
 		return DeliveryUnitDeliveryPlan{}, err
 	}
 	return DeliveryUnitDeliveryPlan{
-		Group:       groupDetail.Group,
-		UnitDetail:  unitDetail,
-		ProjectRoot: projectRoot,
-		Action:      action,
+		Group:         groupDetail.Group,
+		UnitDetail:    unitDetail,
+		ProjectRoot:   binding.ProjectRoot,
+		RepoCommonDir: binding.RepoCommonDir,
+		Action:        action,
 	}, nil
 }
 
@@ -1350,49 +1418,72 @@ func findUnitInGroupDetail(detail domain.DeliveryGroupDetail, unitID string) (do
 	return domain.DeliveryUnitDetail{}, false
 }
 
-// DeliveryGroupProjectRoot returns the registered local project root path for
-// groupID without reloading the full delivery group snapshot.
-func (s *Store) DeliveryGroupProjectRoot(ctx context.Context, groupID string) (string, error) {
+// DeliveryGroupRepoBinding returns the pinned local source repository binding
+// (ProjectRoot and RepoCommonDir) shared by all requests in groupID, rejecting
+// mixed or incompatible member repository identities without falling back to a
+// mutated projects.root_path.
+func (s *Store) DeliveryGroupRepoBinding(ctx context.Context, groupID string) (DeliveryGroupRepoBinding, error) {
 	if !observerUUID(groupID) {
-		return "", domain.Invalid("canonical group UUID required")
-	}
-	var projectRoot string
-	err := s.db.QueryRowContext(ctx, `SELECT p.root_path
- FROM delivery_groups g
- JOIN projects p ON p.id=g.project_id
- WHERE g.id=?`, groupID).Scan(&projectRoot)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", &domain.Error{Code: "not_found", Message: "delivery group not found"}
-	}
-	return projectRoot, err
-}
-
-// DeliveryGroupWorkspaceContext returns the live DeliveryGroupDetail alongside
-// its project's canonical root_path in one consistent read-only transaction.
-func (s *Store) DeliveryGroupWorkspaceContext(ctx context.Context, groupID string) (domain.DeliveryGroupDetail, string, error) {
-	if !observerUUID(groupID) {
-		return domain.DeliveryGroupDetail{}, "", domain.Invalid("canonical group UUID required")
+		return DeliveryGroupRepoBinding{}, domain.Invalid("canonical group UUID required")
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return domain.DeliveryGroupDetail{}, "", err
+		return DeliveryGroupRepoBinding{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	binding, err := resolveAndVerifyGroupRepoBindingTx(ctx, tx, groupID)
+	if err != nil {
+		return DeliveryGroupRepoBinding{}, err
+	}
+	return binding, tx.Commit()
+}
+
+// DeliveryGroupProjectRoot returns the pinned local source repository root
+// path for groupID without falling back to a mutated projects.root_path.
+func (s *Store) DeliveryGroupProjectRoot(ctx context.Context, groupID string) (string, error) {
+	binding, err := s.DeliveryGroupRepoBinding(ctx, groupID)
+	if err != nil {
+		return "", err
+	}
+	return binding.ProjectRoot, nil
+}
+
+// DeliveryGroupRepoContext returns the live DeliveryGroupDetail alongside its
+// verified pinned source repository binding in one consistent read-only tx.
+func (s *Store) DeliveryGroupRepoContext(ctx context.Context, groupID string) (domain.DeliveryGroupDetail, DeliveryGroupRepoBinding, error) {
+	if !observerUUID(groupID) {
+		return domain.DeliveryGroupDetail{}, DeliveryGroupRepoBinding{}, domain.Invalid("canonical group UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return domain.DeliveryGroupDetail{}, DeliveryGroupRepoBinding{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	detail, err := loadDeliveryGroupDetailTx(ctx, tx, groupID)
 	if err != nil {
+		return domain.DeliveryGroupDetail{}, DeliveryGroupRepoBinding{}, err
+	}
+	binding, err := resolveAndVerifyGroupRepoBindingTx(ctx, tx, groupID)
+	if err != nil {
+		return domain.DeliveryGroupDetail{}, DeliveryGroupRepoBinding{}, err
+	}
+	return detail, binding, tx.Commit()
+}
+
+// DeliveryGroupWorkspaceContext returns the live DeliveryGroupDetail alongside
+// its pinned source repository root path in one consistent read-only tx.
+func (s *Store) DeliveryGroupWorkspaceContext(ctx context.Context, groupID string) (domain.DeliveryGroupDetail, string, error) {
+	detail, binding, err := s.DeliveryGroupRepoContext(ctx, groupID)
+	if err != nil {
 		return domain.DeliveryGroupDetail{}, "", err
 	}
-	var projectRoot string
-	if err := tx.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id=?", detail.Group.ProjectID).Scan(&projectRoot); err != nil {
-		return domain.DeliveryGroupDetail{}, "", err
-	}
-	return detail, projectRoot, tx.Commit()
+	return detail, binding.ProjectRoot, nil
 }
 
 // DeliveryUnitSources loads a consistent read-only snapshot of one delivery
-// unit, its parent group, project root, and member source workspaces/cards
-// for isolated local Git assembly and live tip verification.
+// unit, its parent group, pinned source repository binding, and member source
+// workspaces/cards for isolated local Git assembly and live tip verification.
 func (s *Store) DeliveryUnitSources(ctx context.Context, groupID, unitID string) (DeliveryUnitSources, error) {
 	if !observerUUID(groupID) || !observerUUID(unitID) {
 		return DeliveryUnitSources{}, domain.Invalid("canonical group and unit UUIDs required")
@@ -1411,8 +1502,8 @@ func (s *Store) DeliveryUnitSources(ctx context.Context, groupID, unitID string)
 	if !ok {
 		return DeliveryUnitSources{}, &domain.Error{Code: "not_found", Message: "delivery unit not found"}
 	}
-	var projectRoot string
-	if err := tx.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id=?", detail.Group.ProjectID).Scan(&projectRoot); err != nil {
+	binding, err := resolveAndVerifyGroupRepoBindingTx(ctx, tx, groupID)
+	if err != nil {
 		return DeliveryUnitSources{}, err
 	}
 	members, err := loadUnitMemberSourcesTx(ctx, tx, unitDetail.Members)
@@ -1445,7 +1536,8 @@ func (s *Store) DeliveryUnitSources(ctx context.Context, groupID, unitID string)
 	return DeliveryUnitSources{
 		GroupDetail:   detail,
 		UnitDetail:    unitDetail,
-		ProjectRoot:   projectRoot,
+		ProjectRoot:   binding.ProjectRoot,
+		RepoCommonDir: binding.RepoCommonDir,
 		Members:       members,
 		Prerequisites: prereqs,
 		RefIntent:     intentPtr,

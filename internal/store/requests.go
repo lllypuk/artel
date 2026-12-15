@@ -195,6 +195,8 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 		query = "SELECT count(*) FROM pragma_table_info('acp_turns') WHERE name=?"
 	case "delivery_groups":
 		query = "SELECT count(*) FROM pragma_table_info('delivery_groups') WHERE name=?"
+	case "delivery_group_members":
+		query = "SELECT count(*) FROM pragma_table_info('delivery_group_members') WHERE name=?"
 	default:
 		return false, errors.New("unknown table")
 	}
