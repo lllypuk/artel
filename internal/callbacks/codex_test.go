@@ -26,6 +26,10 @@ type fakeCodexBehavior struct {
 	nonWS                  bool
 	closeDuringUpgrade     bool
 	rejectInit             bool
+	overloadInit           bool
+	overloadInitMsg        string
+	overloadRead           bool
+	overloadResume         bool
 	unsupportedRead        bool
 	unsupportedResume      bool
 	unsupportedTurnStart   bool
@@ -214,6 +218,13 @@ func (s *fakeCodexServer) replyRPC(conn net.Conn, id json.RawMessage, method str
 	}
 	switch method {
 	case "initialize":
+		if beh.overloadInit {
+			msg := beh.overloadInitMsg
+			if msg == "" {
+				msg = "Server overloaded; retry later."
+			}
+			return writeErr(jsonRPCOverloaded, msg)
+		}
 		if beh.rejectInit {
 			return writeErr(jsonRPCMethodNotFound, "Method not found")
 		}
@@ -258,6 +269,9 @@ func (s *fakeCodexServer) replyRPC(conn net.Conn, id json.RawMessage, method str
 }
 
 func replyFakeThreadRead(writeResult func(any) bool, writeErr func(int, string) bool, beh fakeCodexBehavior, threadID string) bool {
+	if beh.overloadRead {
+		return writeErr(jsonRPCOverloaded, "Server overloaded; retry later.")
+	}
 	if beh.unsupportedRead {
 		return writeErr(jsonRPCMethodNotFound, "Method not found")
 	}
@@ -272,6 +286,9 @@ func replyFakeThreadRead(writeResult func(any) bool, writeErr func(int, string) 
 }
 
 func replyFakeThreadResume(writeResult func(any) bool, writeErr func(int, string) bool, beh fakeCodexBehavior, threadID string) bool {
+	if beh.overloadResume {
+		return writeErr(jsonRPCOverloaded, "Server overloaded; retry later.")
+	}
 	if beh.unsupportedResume {
 		return writeErr(jsonRPCMethodNotFound, "Method not found")
 	}
@@ -437,6 +454,9 @@ func TestCodexAdapterCheckScenarios(t *testing.T) {
 		{"omit_status", fakeCodexBehavior{threadStatus: "OMIT"}, domain.CallbackFailureUnsupportedClient},
 		{"unknown_status", fakeCodexBehavior{threadStatus: "mystery_state"}, domain.CallbackFailureUnsupportedClient},
 		{"upgrade_eof", fakeCodexBehavior{closeDuringUpgrade: true}, domain.CallbackFailureClientUnavailable},
+		{"overload_init", fakeCodexBehavior{overloadInit: true, overloadInitMsg: "unsupported queue overloaded"}, domain.CallbackFailureClientUnavailable},
+		{"overload_read", fakeCodexBehavior{overloadRead: true}, domain.CallbackFailureClientUnavailable},
+		{"reject_init", fakeCodexBehavior{rejectInit: true}, domain.CallbackFailureUnsupportedClient},
 		{"result_and_error", fakeCodexBehavior{readBothResultAndError: true}, domain.CallbackFailureUnsupportedClient},
 		{"non_ws", fakeCodexBehavior{nonWS: true}, domain.CallbackFailureUnsupportedClient},
 		{"unsupported_read", fakeCodexBehavior{unsupportedRead: true}, domain.CallbackFailureUnsupportedClient},
@@ -495,32 +515,26 @@ func TestCodexAdapterPreStartValidationRefusesUnsafeTurnLaunch(t *testing.T) {
 		t.Fatalf("active turn must not call resume/turn/start: turns=%d resumes=%d", turns, len(resumes))
 	}
 
-	// Missing/unknown status on thread/read -> unsupported_client, 0 turn/start.
-	srv.setBehavior(fakeCodexBehavior{threadStatus: "OMIT"})
-	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptUnsupportedClient {
-		t.Fatalf("missing read status must fail unsupported_client, got %+v", res)
-	}
-
-	// thread/read says idle, but thread/resume observes active -> session_busy, 0 turn/start!
-	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeStatus: "active"})
-	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureSessionBusy {
-		t.Fatalf("resume becoming active must return session_busy without turn/start, got %+v", res)
-	}
-
-	// thread/resume returns mismatched thread ID -> session_unavailable, 0 turn/start!
-	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeWrongThread: true})
-	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureSessionUnavailable {
-		t.Fatalf("resume wrong thread must return session_unavailable without turn/start, got %+v", res)
-	}
-
-	// thread/resume returns empty {} or omitted status -> unsupported_client, 0 turn/start!
-	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeEmptyResult: true})
-	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptUnsupportedClient {
-		t.Fatalf("empty resume result must return unsupported_client without turn/start, got %+v", res)
-	}
-	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeStatus: "OMIT"})
-	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptUnsupportedClient {
-		t.Fatalf("omitted resume status must return unsupported_client without turn/start, got %+v", res)
+	// Pre-start protocol/state/overload refusals MUST NOT call turn/start.
+	for _, tc := range []struct {
+		name    string
+		beh     fakeCodexBehavior
+		outcome string
+		reason  string
+	}{
+		{"omit_read_status", fakeCodexBehavior{threadStatus: "OMIT"}, domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient},
+		{"resume_active", fakeCodexBehavior{threadStatus: "idle", resumeStatus: "active"}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionBusy},
+		{"resume_wrong_thread", fakeCodexBehavior{threadStatus: "idle", resumeWrongThread: true}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionUnavailable},
+		{"resume_empty_result", fakeCodexBehavior{threadStatus: "idle", resumeEmptyResult: true}, domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient},
+		{"resume_omit_status", fakeCodexBehavior{threadStatus: "idle", resumeStatus: "OMIT"}, domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient},
+		{"overload_init", fakeCodexBehavior{overloadInit: true, overloadInitMsg: "unsupported text should not override -32001"}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureClientUnavailable},
+		{"overload_read", fakeCodexBehavior{overloadRead: true}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureClientUnavailable},
+		{"overload_resume", fakeCodexBehavior{threadStatus: "idle", overloadResume: true}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureClientUnavailable},
+	} {
+		srv.setBehavior(tc.beh)
+		if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != tc.outcome || res.FailureReason != tc.reason {
+			t.Fatalf("%s: got %+v, want outcome=%s reason=%s", tc.name, res, tc.outcome, tc.reason)
+		}
 	}
 
 	// Failing pre-send guard after thread/resume succeeds MUST abort BEFORE writing turn/start!
@@ -586,6 +600,7 @@ func TestCodexAdapterPostStartAmbiguityAndReceiptValidation(t *testing.T) {
 		reason string
 	}{
 		{"rpc_error_closed", fakeCodexBehavior{threadStatus: "idle", turnStartErrCode: -32603, turnStartErrMsg: "connection closed after submitting turn"}, domain.CallbackUnknownAmbiguousResponse},
+		{"rpc_error_overloaded_after_start", fakeCodexBehavior{threadStatus: "idle", turnStartErrCode: jsonRPCOverloaded, turnStartErrMsg: "Server overloaded; retry later."}, domain.CallbackUnknownAmbiguousResponse},
 		{"result_and_error", fakeCodexBehavior{threadStatus: "idle", turnBothResultAndError: true}, domain.CallbackUnknownAmbiguousResponse},
 		{"drop_after_turn_start", fakeCodexBehavior{threadStatus: "idle", dropAfterTurnStart: true}, domain.CallbackUnknownTransportDisconnected},
 	}

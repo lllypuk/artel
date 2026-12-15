@@ -31,8 +31,8 @@ class FakeCodexAppServer:
         self.thread_id = thread_id
         self.known_threads = {thread_id}
         self._lock = threading.Lock()
-        # Modes: normal | non_ws | unsupported_read | omit_status | drop_after_turn_start |
-        #        delay_turn_start | hold_turn_start_response | hold_resume |
+        # Modes: normal | non_ws | unsupported_read | omit_status | overload_init | overload_read |
+        #        drop_after_turn_start | delay_turn_start | hold_turn_start_response | hold_resume |
         #        turn_start_err_closed | turn_start_empty_result
         self._mode = "normal"
         self._thread_status = "idle"
@@ -205,8 +205,12 @@ class FakeCodexAppServer:
             return True
 
         if method == "initialize":
+            if mode == "overload_init":
+                return send_err(-32001, "Server overloaded; retry later.")
             return send_result({"userAgent": "codex-fake/0.177.4"})
         if method == "thread/read":
+            if mode == "overload_read":
+                return send_err(-32001, "Server overloaded; retry later.")
             if mode == "unsupported_read":
                 return send_err(-32601, "Method not found")
             tid = params.get("threadId")
@@ -1797,6 +1801,128 @@ def main():
             assert len(fake_codex.turn_params) == turns_before_down
             cb5_after = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb5_id]).stdout)
             assert cb5_after["callback"]["state"] == "unknown" and cb5_after["callback"]["unknown_reason"] == "daemon_restart"
+            receiver.stop()
+            receiver = None
+
+            # Scenario 7: Codex App Server temporary overload (-32001) on initialize AND thread/read ->
+            # check reports client_unavailable (exit 3), receive stays running with backoff (NOT exit 3),
+            # and delivers ONCE automatically when overload clears without restarting receive!
+            thread_h = str(uuid.uuid4())
+            fake_codex.add_thread(thread_h)
+            req6 = json.loads(
+                run_cli(env, ["requests", "create", *owner_flags, "--project", proj["id"], "--goal", "Overload -32001 recovery"]).stdout
+            )
+            req6_id = req6["id"]
+            coord6_file = priv / "coord6.grant"
+            run_cli(env, ["requests", "credential", *owner_flags, "--request", req6_id, "--participant", "coordinator", "--output", str(coord6_file)])
+            run_cli(env, ["requests", "start", "--endpoint", endpoint, "--agent-file", str(coord6_file)])
+            run_cli(env, ["callbacks", "bind", *owner_flags, "--request", req6_id, "--client", "codex", "--conversation", thread_h])
+            run_cli(
+                env,
+                [
+                    "requests",
+                    "ask",
+                    "--endpoint",
+                    endpoint,
+                    "--agent-file",
+                    str(coord6_file),
+                    "--question",
+                    "Recover after -32001 overload",
+                    "--scope",
+                    "cli",
+                    "--option",
+                    "ok",
+                    "--option",
+                    "wait",
+                    "--recommendation",
+                    "ok",
+                ],
+            )
+            turns_before_s7 = len(fake_codex.turn_params)
+
+            # Phase 1: -32001 on initialize -> check reports client_unavailable, receive stays alive with backoff!
+            fake_codex.set_state(mode="overload_init", thread_status="idle", resume_status=None)
+            chk_ov_init = run_cli(
+                env,
+                ["callbacks", "check", *owner_flags, "--request", req6_id, "--client", "codex", "--codex-socket", str(codex_sock)],
+                expect_rc=3,
+            )
+            rep_ov_init = json.loads(chk_ov_init.stdout)
+            assert not rep_ov_init["supported"] and rep_ov_init["reason"] == "client_unavailable", rep_ov_init
+
+            cursor6 = priv / "cb6.cursor.json"
+            receiver = ReceiverRunner(
+                env,
+                [
+                    "callbacks",
+                    "receive",
+                    *owner_flags,
+                    "--request",
+                    req6_id,
+                    "--client",
+                    "codex",
+                    "--codex-socket",
+                    str(codex_sock),
+                    "--cursor-file",
+                    str(cursor6),
+                    "--retry-interval",
+                    "100ms",
+                ],
+            )
+            chk_ev_init = receiver.wait_for(lambda e: e.get("type") == "client_check")
+            assert chk_ev_init["failure_reason"] == "client_unavailable", chk_ev_init
+            receiver.wait_for(lambda e: e.get("type") == "stream_connected")
+            receiver.wait_for(lambda e: e.get("type") == "retryable_failure" and e.get("failure_reason") == "client_unavailable")
+            assert receiver.proc.poll() is None, "receive must NOT exit on -32001 overload during initialize"
+            assert len(fake_codex.turn_params) == turns_before_s7
+
+            # Phase 2: -32001 on thread/read -> check reports client_unavailable, fresh receive also stays alive,
+            # and existing receive continues backing off without exiting!
+            fake_codex.set_state(mode="overload_read", thread_status="idle", resume_status=None)
+            chk_ov_read = run_cli(
+                env,
+                ["callbacks", "check", *owner_flags, "--request", req6_id, "--client", "codex", "--codex-socket", str(codex_sock)],
+                expect_rc=3,
+            )
+            rep_ov_read = json.loads(chk_ov_read.stdout)
+            assert not rep_ov_read["supported"] and rep_ov_read["reason"] == "client_unavailable", rep_ov_read
+
+            receiver_probe = ReceiverRunner(
+                env,
+                [
+                    "callbacks",
+                    "receive",
+                    *owner_flags,
+                    "--request",
+                    req6_id,
+                    "--client",
+                    "codex",
+                    "--codex-socket",
+                    str(codex_sock),
+                    "--cursor-file",
+                    str(priv / "cb6-probe.cursor.json"),
+                    "--retry-interval",
+                    "100ms",
+                ],
+            )
+            try:
+                chk_ev_read = receiver_probe.wait_for(lambda e: e.get("type") == "client_check")
+                assert chk_ev_read["failure_reason"] == "client_unavailable", chk_ev_read
+                receiver_probe.wait_for(lambda e: e.get("type") == "stream_connected")
+                assert receiver_probe.proc.poll() is None, "receive must NOT exit on -32001 overload during thread/read"
+            finally:
+                receiver_probe.stop()
+
+            receiver.wait_for(lambda e: e.get("type") == "retryable_failure" and e.get("failure_reason") == "client_unavailable")
+            assert len(fake_codex.turn_params) == turns_before_s7
+
+            # Phase 3: Overload clears -> existing receive delivers ONCE without restart!
+            fake_codex.set_state(mode="normal", thread_status="idle", resume_status=None)
+            acc_ov = receiver.wait_for(lambda e: e.get("type") == "accepted")
+            assert acc_ov["conversation_id"] == thread_h
+            time.sleep(0.25)
+            assert len(fake_codex.turn_params) == turns_before_s7 + 1
+            assert fake_codex.turn_params[-1]["threadId"] == thread_h
             receiver.stop()
             receiver = None
 

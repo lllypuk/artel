@@ -18,8 +18,10 @@ const (
 	defaultCodexTimeout     = 15 * time.Second
 	codexClientName         = "artel-callback-receiver"
 	codexClientVersion      = "0.1.0"
+	jsonRPCOverloaded       = -32001
 	jsonRPCMethodNotFound   = -32601
 	jsonRPCInvalidRequest   = -32600
+	jsonRPCInvalidParams    = -32602
 	maxCodexSkipNotifyCount = 256
 )
 
@@ -236,8 +238,13 @@ func validateCodexThreadResponse(raw json.RawMessage, canonicalConv, method stri
 
 // classifyPreStartRPCError classifies RPC errors returned strictly BEFORE turn/start
 // is written (initialize, thread/read, thread/resume). Never use this after turn/start.
+// Numeric JSON-RPC codes (-32001 overloaded, -32601/-32600/-32602 protocol mismatch)
+// take precedence over text heuristics.
 func classifyPreStartRPCError(rpcErr jsonRPCError) (outcome, reason string) {
-	if rpcErr.Code == jsonRPCMethodNotFound || rpcErr.Code == jsonRPCInvalidRequest {
+	switch rpcErr.Code {
+	case jsonRPCOverloaded:
+		return domain.CallbackAttemptRetryableFailure, domain.CallbackFailureClientUnavailable
+	case jsonRPCMethodNotFound, jsonRPCInvalidRequest, jsonRPCInvalidParams:
 		return domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient
 	}
 	msg := strings.ToLower(strings.TrimSpace(rpcErr.Message))
@@ -295,23 +302,30 @@ func (a CodexAppServerAdapter) Check(ctx context.Context, conversationID string)
 		return report
 	}
 	if rpcErr != nil {
-		_, reason := classifyPreStartRPCError(*rpcErr)
-		if reason == "" {
-			reason = domain.CallbackFailureUnsupportedClient
-		}
-		report.Reason = reason
-		report.Diagnostic = fmt.Sprintf("codex thread/read rejected (code %d)", rpcErr.Code)
-		return report
+		return classifyCheckRPCError(report, "thread/read", *rpcErr)
 	}
 	return evaluateThreadReadCheck(report, canonicalConv, res)
+}
+
+func classifyCheckRPCError(report CapabilityReport, method string, rpcErr jsonRPCError) CapabilityReport {
+	_, reason := classifyPreStartRPCError(rpcErr)
+	if reason == "" {
+		reason = domain.CallbackFailureUnsupportedClient
+	}
+	report.Reason = reason
+	if rpcErr.Code == jsonRPCOverloaded {
+		report.Diagnostic = fmt.Sprintf("codex %s temporarily overloaded (code %d)", method, rpcErr.Code)
+	} else {
+		report.Diagnostic = fmt.Sprintf("codex %s rejected (code %d)", method, rpcErr.Code)
+	}
+	return report
 }
 
 func classifyCheckInitError(report CapabilityReport, err error) CapabilityReport {
 	var rpcErr *codexRPCError
 	switch {
 	case errors.As(err, &rpcErr):
-		report.Reason = domain.CallbackFailureUnsupportedClient
-		report.Diagnostic = fmt.Sprintf("codex initialize rejected (code %d)", rpcErr.err.Code)
+		return classifyCheckRPCError(report, "initialize", rpcErr.err)
 	case errors.Is(err, errWSProtocol):
 		report.Reason = domain.CallbackFailureUnsupportedClient
 		report.Diagnostic = "endpoint does not support Codex App Server Unix WebSocket protocol"
