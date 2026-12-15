@@ -42,6 +42,12 @@ func TestEmptyBundleReviewPage(t *testing.T) {
 	if v := loadAndAnalyzeFiles(t, manifest).Requests[0].Reviews; !v.PaginationIncomplete || v.RoundsComplete {
 		t.Errorf("unclosed empty review page: %+v", v)
 	}
+	for _, invalid := range []string{`{"items":null,"next_after":0}`, `{"items":[]}`, `{"items":[],"next_after":null}`, `{"items":[],"next_after":-1}`} {
+		writeJSONFile(t, page, json.RawMessage(invalid))
+		if _, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{manifest}}); err == nil {
+			t.Errorf("accepted malformed page %s", invalid)
+		}
+	}
 }
 
 func TestAdjacentExportFreshness(t *testing.T) {
@@ -138,5 +144,68 @@ func TestBundleRejectsNamedPipeWithoutWriter(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("loader blocked opening pipe")
+	}
+}
+
+func TestRoleClaimsWithPartialUsage(t *testing.T) {
+	dir := filepath.Join(repoRoot(t), "docs/experiments/agent-efficiency/examples/full-telemetry")
+	first := filepath.Join(dir, "stats-request-a.json")
+	rep := loadAndAnalyzeFiles(t, first, filepath.Join(dir, "stats-request-b-rework.json"))
+	for i, role := range rep.Roles {
+		want := []int{5, 2}[i]
+		if role.ACPTurns == nil || *role.ACPTurns != want || role.UsageComplete || role.UsageKnownRequests != 1 || role.Usage.ACPTurns != []int{3, 1}[i] || role.TotalTokensShare != nil {
+			t.Errorf("claims or usage coverage: %+v", role)
+		}
+	}
+	if !strings.Contains(efficiency.FormatMarkdown(rep), "7 (5 / 2)") || !strings.Contains(strings.Join(rep.Observations, " "), "1 из 2 запросов") {
+		t.Error("role split or coverage missing")
+	}
+	missing := makeMinimalRequestReport(exportRequest, "", "", "2026-12-14T12:00:00Z", 3, 300)
+	missing.Window.From, missing.Window.To = nil, nil
+	file := filepath.Join(t.TempDir(), "missing.json")
+	writeJSONFile(t, file, missing)
+	rep = loadAndAnalyzeFiles(t, first, file)
+	if strings.Contains(efficiency.FormatMarkdown(rep), "7 (3 / 1)") {
+		t.Error("partial split paired with full count")
+	}
+}
+
+func TestRefreshedFallbackIdentity(t *testing.T) {
+	dir := t.TempDir()
+	files := []string{}
+	for i, k := range []string{"older", "newer"} {
+		n := 4 + 2*i
+		label := "same"
+		r := makeMinimalRequestReport(exportRequest, "", "", []string{"2026-12-14T10:00:00Z", "2026-12-14T11:00:00Z"}[i], n, 100)
+		r.Window.From, r.Window.To = nil, nil
+		writeJSONFile(t, filepath.Join(dir, k+".json"), r)
+		row := efficiency.SummaryRequestInput{Label: label, Outcome: "закрыт", Developer: efficiency.SummaryRoleInput{ACPTurns: n, TotalTokens: int64Ptr(100)}}
+		path := filepath.Join(dir, k+"-bundle.json")
+		writeJSONFile(t, path, efficiency.Bundle{Schema: efficiency.BundleSchemaVersion, Requests: []efficiency.BundleRequestEntry{{Label: label, StatsRequest: k + ".json", SummaryFallback: &row}}})
+		files = append(files, path)
+		if i == 1 {
+			writeJSONFile(t, filepath.Join(dir, "table.json"), efficiency.Bundle{Schema: efficiency.BundleSchemaVersion, SummaryRows: []efficiency.SummaryRequestInput{row}})
+		}
+	}
+	for _, order := range [][]string{{files[0], files[1]}, {files[1], files[0]}} {
+		rep := loadAndAnalyzeFiles(t, append(order, filepath.Join(dir, "table.json"))...)
+		if len(rep.Requests) != 1 || *rep.Totals.ACPTurns != 6 || hasWarningCode(rep.Warnings, "ambiguous_summary_input") {
+			t.Errorf("duplicate request with refreshed fallback: %+v", rep.Scope)
+		}
+	}
+}
+
+func TestRefreshFromSingleCoveringExport(t *testing.T) {
+	dir := t.TempDir()
+	early := makeMinimalRequestReport(exportRequest, "", "", "2026-12-14T10:00:00Z", 1, 0)
+	early.Window.From, early.Window.To = nil, nil
+	early.Reliability.OpenTurns, early.Reliability.CompletedTurns = 1, 0
+	later := makeMinimalRequestReport(exportRequest, "", "2026-12-14T11:00:00Z", "2026-12-14T11:00:00Z", 1, 123)
+	later.Window.From = nil
+	writeJSONFile(t, filepath.Join(dir, "early.json"), early)
+	writeJSONFile(t, filepath.Join(dir, "later.json"), later)
+	r := loadAndAnalyzeDir(t, dir).Requests[0]
+	if *r.Usage.TotalTokens.Total != 123 || len(r.PeriodSlices) != 1 || !r.UsageComplete {
+		t.Errorf("ignored refreshed snapshot: %+v", r.Window)
 	}
 }

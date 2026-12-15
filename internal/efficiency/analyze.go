@@ -180,41 +180,39 @@ func (s *analysisState) ingest(ds *Dataset) {
 
 // Resolve UUIDs first so a table row can match a bundle in either order.
 func (s *analysisState) ingestSummaries(summaries []LoadedArtifact) {
-	linkedByLabel := make(map[string][]string)
+	// Every snapshot is a potential alias, even when its counters are
+	// superseded by a detailed report. An empty key marks distinct UUIDs.
+	linked := make(map[summaryIdentity]string)
 	for _, art := range summaries {
-		if b := s.bundleEntries[art.BundleEntryKey]; b != nil && b.requestID != "" {
-			key := "req:" + b.requestID
-			if _, seen := s.seenSummary[key]; !seen {
-				label := summaryLabel(art)
-				linkedByLabel[label] = append(linkedByLabel[label], key)
-			}
-			s.ingestSummaryRow(art, b, key)
+		b := s.bundleEntries[art.BundleEntryKey]
+		if b == nil || b.requestID == "" {
+			continue
+		}
+		id := identityOf(*art.Summary)
+		if prev, seen := linked[id]; seen && prev != b.key {
+			linked[id] = ""
+		} else {
+			linked[id] = b.key
+		}
+		if len(b.reqReports) == 0 && len(b.cardReports) == 0 {
+			s.ingestSummaryRow(art, b, b.key)
 		}
 	}
 	for _, art := range summaries {
 		if b := s.bundleEntries[art.BundleEntryKey]; b != nil && b.requestID != "" {
 			continue
 		}
-		label := summaryLabel(art)
-		key := ""
-		ambiguous := false
-		for _, candidate := range linkedByLabel[label] {
-			if equalSummaryRow(s.seenSummary[candidate], *art.Summary) {
-				if key != "" {
-					ambiguous = true
-					break
-				}
-				key = candidate
-			}
-		}
-		if ambiguous {
+		key, matched := linked[identityOf(*art.Summary)]
+		switch {
+		case matched && key == "":
 			s.warnings = append(s.warnings, Warning{Code: "ambiguous_summary_input", Scope: art.Summary.Label, Message: "Строка совпала с несколькими UUID. Запросы сохранены отдельно, строка без UUID исключена из суммы."})
 			continue
+		case matched:
+			s.warnings = append(s.warnings, Warning{Code: "duplicate_summary_input", Scope: art.Summary.Label, Message: "Сводка совпала с выгрузкой по UUID и не суммируется повторно."})
+		default:
+			key = "label:" + summaryLabel(art)
+			s.ingestSummaryRow(art, nil, key)
 		}
-		if key == "" {
-			key = "label:" + label
-		}
-		s.ingestSummaryRow(art, nil, key)
 		if art.BundleEntryKey != "" {
 			s.bundleEntries[art.BundleEntryKey] = s.buckets[key]
 		}
@@ -228,7 +226,7 @@ func summaryLabel(art LoadedArtifact) string {
 func (s *analysisState) ingestSummaryRow(art LoadedArtifact, linked *requestBucket, dedupKey string) {
 	row := *art.Summary
 	if prev, exists := s.seenSummary[dedupKey]; exists {
-		if equalSummaryRow(prev, row) {
+		if identityOf(prev) == identityOf(row) {
 			s.notDouble = append(s.notDouble, fmt.Sprintf("Повторная строка сводки «%s» пропущена без двойного учёта.", row.Label))
 			s.warnings = append(s.warnings, Warning{
 				Code:    "duplicate_summary_input",
@@ -245,11 +243,6 @@ func (s *analysisState) ingestSummaryRow(art LoadedArtifact, linked *requestBuck
 		return
 	}
 	s.seenSummary[dedupKey] = row
-	// A detailed export supersedes the fallback, but a separate table may
-	// still repeat that row. Keep its identity without adding its counters.
-	if linked != nil && (len(linked.reqReports) > 0 || len(linked.cardReports) > 0) {
-		return
-	}
 	s.summaryRowCount++
 	copied := art
 	if linked != nil {
@@ -268,25 +261,27 @@ func (s *analysisState) ingestSummaryRow(art LoadedArtifact, linked *requestBuck
 	b.summary = &copied
 }
 
-func equalSummaryRow(a, b SummaryRequestInput) bool {
-	eqPtr := func(x, y *int64) bool {
-		if x == nil && y == nil {
-			return true
+// summaryIdentity compares optional measurements by value. Valid token
+// counts are nonnegative, so -1 is distinct from a measured zero.
+type summaryIdentity struct {
+	label, outcome                               string
+	rounds, returns, coordTurns, devTurns        int
+	coordTotal, coordCached, devTotal, devCached int64
+}
+
+func identityOf(r SummaryRequestInput) summaryIdentity {
+	value := func(p *int64) int64 {
+		if p == nil {
+			return -1
 		}
-		if x == nil || y == nil {
-			return false
-		}
-		return *x == *y
+		return *p
 	}
-	return normalizeOutcome(a.Outcome) == normalizeOutcome(b.Outcome) &&
-		a.RevmuxRounds == b.RevmuxRounds &&
-		a.CardReturns == b.CardReturns &&
-		a.Coordinator.ACPTurns == b.Coordinator.ACPTurns &&
-		eqPtr(a.Coordinator.TotalTokens, b.Coordinator.TotalTokens) &&
-		eqPtr(a.Coordinator.CachedReadTokens, b.Coordinator.CachedReadTokens) &&
-		a.Developer.ACPTurns == b.Developer.ACPTurns &&
-		eqPtr(a.Developer.TotalTokens, b.Developer.TotalTokens) &&
-		eqPtr(a.Developer.CachedReadTokens, b.Developer.CachedReadTokens)
+	return summaryIdentity{
+		label: strings.ToLower(strings.TrimSpace(r.Label)), outcome: normalizeOutcome(r.Outcome),
+		rounds: r.RevmuxRounds, returns: r.CardReturns, coordTurns: r.Coordinator.ACPTurns, devTurns: r.Developer.ACPTurns,
+		coordTotal: value(r.Coordinator.TotalTokens), coordCached: value(r.Coordinator.CachedReadTokens),
+		devTotal: value(r.Developer.TotalTokens), devCached: value(r.Developer.CachedReadTokens),
+	}
 }
 
 func (s *analysisState) buildProjects(report *AnalysisReport) {
@@ -1363,31 +1358,32 @@ func accumulateRequestReviewTotals(r RequestAnalysis, tot *AggregateTotals, revA
 }
 
 type requestRollupAcc struct {
-	tot                   AggregateTotals
-	revAgg                AggregateReviewView
-	totalUsage            UsageMetrics
-	coordUsage            UsageMetrics
-	devUsage              UsageMetrics
-	aggEffort             RoleEffortSummary
-	coordEffort           EffortMetric
-	devEffort             EffortMetric
-	aggWaits              WaitMetric
-	aggRel                ReliabilityMetrics
-	hasEffort             bool
-	hasCoordEffort        bool
-	hasDevEffort          bool
-	hasWaits              bool
-	hasRel                bool
-	hasRequestMetrics     bool
-	usageKnownRequests    int
-	coordKnownRequests    int
-	devKnownRequests      int
-	taskOnlyRequests      int
-	cardReturnsIncomplete int
-	roundsSum             int
-	returnsSum            int
-	execSum               int64
-	wallSum               int64
+	coordClaims, devClaims *int
+	tot                    AggregateTotals
+	revAgg                 AggregateReviewView
+	totalUsage             UsageMetrics
+	coordUsage             UsageMetrics
+	devUsage               UsageMetrics
+	aggEffort              RoleEffortSummary
+	coordEffort            EffortMetric
+	devEffort              EffortMetric
+	aggWaits               WaitMetric
+	aggRel                 ReliabilityMetrics
+	hasEffort              bool
+	hasCoordEffort         bool
+	hasDevEffort           bool
+	hasWaits               bool
+	hasRel                 bool
+	hasRequestMetrics      bool
+	usageKnownRequests     int
+	coordKnownRequests     int
+	devKnownRequests       int
+	taskOnlyRequests       int
+	cardReturnsIncomplete  int
+	roundsSum              int
+	returnsSum             int
+	execSum                int64
+	wallSum                int64
 }
 
 func (acc *requestRollupAcc) addRequestEffort(r RequestAnalysis) {
@@ -1413,6 +1409,8 @@ func (acc *requestRollupAcc) addRequestEffort(r RequestAnalysis) {
 func (acc *requestRollupAcc) addRequest(r RequestAnalysis) {
 	if r.UsageKnown {
 		acc.hasRequestMetrics = true
+		acc.coordClaims = addOptIntPtr(acc.coordClaims, r.Coordinator.ACPTurns)
+		acc.devClaims = addOptIntPtr(acc.devClaims, r.Developer.ACPTurns)
 		acc.usageKnownRequests++
 		acc.totalUsage = mergeUsage(acc.totalUsage, usageOrEmpty(r.Usage))
 	}
@@ -1578,7 +1576,10 @@ func (s *analysisState) finalizeRoleBreakdowns(report *AnalysisReport, acc *requ
 	coordRole := buildRoleBreakdown("coordinator", coordKnown, acc.coordKnownRequests, coordComplete, acc.coordUsage, totalUsage, coordEffPtr, coordRel)
 	devRole := buildRoleBreakdown("developer", devKnown, acc.devKnownRequests, devComplete, acc.devUsage, totalUsage, devEffPtr, devRel)
 
-	if !coordKnown && !devKnown && acc.hasEffort && acc.coordEffort.ClaimedTurns+acc.devEffort.ClaimedTurns == totalUsage.ACPTurns {
+	if acc.hasRequestMetrics {
+		coordRole.ACPTurns = acc.coordClaims
+		devRole.ACPTurns = acc.devClaims
+	} else if !coordKnown && !devKnown && acc.hasEffort && acc.coordEffort.ClaimedTurns+acc.devEffort.ClaimedTurns == totalUsage.ACPTurns {
 		coordRole.ACPTurns = intPtr(acc.coordEffort.ClaimedTurns)
 		devRole.ACPTurns = intPtr(acc.devEffort.ClaimedTurns)
 	}

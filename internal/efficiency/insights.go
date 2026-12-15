@@ -382,6 +382,23 @@ func usageScopeQualifier(tot AggregateTotals, usageScope string) string {
 	}
 }
 
+// Claims can be measured by effort for more requests than reported token usage.
+func roleCoverageNote(report *AnalysisReport) string {
+	if report.Scope.UsageSourceScope != "requests" {
+		return ""
+	}
+	var parts []string
+	for _, role := range report.Roles {
+		if role.UsageKnownRequests < report.Totals.Requests {
+			parts = append(parts, fmt.Sprintf("%s — %d из %d запросов", roleLabelRU(role.Role), role.UsageKnownRequests, report.Totals.Requests))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Охват расхода по ролям (" + strings.Join(parts, ", ") + "). Средние рассчитаны по ходам с данными."
+}
+
 func formatRoleObservation(report *AnalysisReport) (string, bool) {
 	tot := report.Totals
 	if !tot.UsageKnown || tot.Usage == nil || tot.Usage.ACPTurns == 0 {
@@ -402,6 +419,9 @@ func formatRoleObservation(report *AnalysisReport) (string, bool) {
 	}
 	coordAvg := formatOptionalFloat(coord.Derived.AvgTotalTokensPerTurn, 0)
 	devAvg := formatOptionalFloat(dev.Derived.AvgTotalTokensPerTurn, 0)
+	if note := roleCoverageNote(report); note != "" && tot.CoordinatorScopeMissing == 0 {
+		return fmt.Sprintf("%s У координатора ходов ACP — %s, total_tokens — %s (ходов с разбивкой — %d). У разработчика ходов ACP — %s, total_tokens — %s (ходов с разбивкой — %d).", note, formatOptionalInt(coord.ACPTurns), formatCounterShort(coord.Usage.TotalTokens), coord.Usage.ACPTurns, formatOptionalInt(dev.ACPTurns), formatCounterShort(dev.Usage.TotalTokens), dev.Usage.ACPTurns), true
+	}
 	if tot.CoordinatorScopeMissing > 0 {
 		return fmt.Sprintf(
 			"Вклад ролей (неполный охват координатора: %d из %d запросов; доли ролей не рассчитываются): разработчик — %d ходов, %s total_tokens (среднее %s/ход); координатор — наблюдаемо %d ходов, %s total_tokens (среднее %s/ход; для %d запросов переданы только stats task).",

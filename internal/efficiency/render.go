@@ -329,6 +329,9 @@ func formatTotalTurnsMD(tot AggregateTotals, scope string, coordT, devT *int) st
 	if !tot.UsageKnown || tot.Usage == nil {
 		return "нет данных"
 	}
+	if scope != "task_only" && (coordT == nil || devT == nil || *coordT+*devT != tot.Usage.ACPTurns) {
+		coordT, devT = nil, nil
+	}
 	cStr, dStr := formatOptionalInt(coordT), formatOptionalInt(devT)
 	switch {
 	case scope == "project_fallback" && tot.Requests > 0:
@@ -441,6 +444,9 @@ func writeRolesScopeNote(b *strings.Builder, report *AnalysisReport, md bool) {
 	case report.Scope.UsageSourceScope == "agent_slice_fallback" && report.Totals.Requests > 0:
 		note = "Примечание: вклад ролей взят из одиночного среза stats agents (отдельно от истории ревью)."
 	}
+	if coverage := roleCoverageNote(report); coverage != "" {
+		note = strings.TrimSpace(note + " " + coverage)
+	}
 	if note != "" {
 		fmt.Fprintln(b, note)
 		if md {
@@ -472,9 +478,9 @@ func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 			if r.Derived.CachedReadShareOfTotal != nil {
 				cachedCell = fmt.Sprintf("%s (%.2f%%)", cachedCell, 100**r.Derived.CachedReadShareOfTotal)
 			}
-			turnsCell := fmt.Sprintf("%d (%s)", r.Usage.ACPTurns, formatOptionalPercent(r.TurnShare))
+			turnsCell := fmt.Sprintf("%s (%s)", formatOptionalInt(r.ACPTurns), formatOptionalPercent(r.TurnShare))
 			if !r.UsageComplete && report.Totals.Requests > 0 && r.UsageKnownRequests > 0 {
-				turnsCell = fmt.Sprintf("наблюдаемо %d (%d/%d запр.)", r.Usage.ACPTurns, r.UsageKnownRequests, report.Totals.Requests)
+				turnsCell = fmt.Sprintf("%s (ходов с расходом — %d, %d/%d запр.)", formatOptionalInt(r.ACPTurns), r.Usage.ACPTurns, r.UsageKnownRequests, report.Totals.Requests)
 			}
 			fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s (%s) | %s | %s | %s |\n",
 				roleLabelRU(r.Role), escapeMDCell(turnsCell),
@@ -498,10 +504,10 @@ func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 		}
 		roleHeader := roleLabelRU(r.Role)
 		if !r.UsageComplete && report.Totals.Requests > 0 && r.UsageKnownRequests > 0 {
-			roleHeader = fmt.Sprintf("%s (наблюдаемо по %d/%d запр.)", roleHeader, r.UsageKnownRequests, report.Totals.Requests)
+			roleHeader = fmt.Sprintf("%s (ходов с расходом — %d, %d/%d запр.)", roleHeader, r.Usage.ACPTurns, r.UsageKnownRequests, report.Totals.Requests)
 		}
-		fmt.Fprintf(b, "- %s: ходы=%d (%s), total_tokens=%s (доля %s, среднее %s/ход), cached_read=%s (%s), разность=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s",
-			roleHeader, r.Usage.ACPTurns, formatOptionalPercent(r.TurnShare),
+		fmt.Fprintf(b, "- %s: ходы=%s (%s), total_tokens=%s (доля %s, среднее %s/ход), cached_read=%s (%s), разность=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s",
+			roleHeader, formatOptionalInt(r.ACPTurns), formatOptionalPercent(r.TurnShare),
 			formatCounterShort(r.Usage.TotalTokens), formatOptionalPercent(r.TotalTokensShare),
 			formatOptionalFloat(r.Derived.AvgTotalTokensPerTurn, 0), formatCounterShort(r.Usage.CachedReadTokens),
 			formatOptionalPercent(r.Derived.CachedReadShareOfTotal), formatOptionalInt64(r.Derived.NonCachedReadRemainder),

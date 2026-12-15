@@ -240,6 +240,9 @@ func (l *loaderState) classifyAndAppendDataJSON(path string, raw []byte, keys ma
 	case "stats_agents":
 		return loadAgentReport(l.ds, path, raw, keys, label)
 	case "page":
+		if err := requireNonNegIntField(keys, "next_after", path, "page"); err != nil {
+			return err
+		}
 		return loadPageJSON(l.ds, path, raw, label, expectedKind)
 	default:
 		return fmt.Errorf("%s: unsupported Artel JSON report shape", path)
@@ -504,6 +507,9 @@ func loadPageJSON(ds *Dataset, path string, raw []byte, label, expectedKind stri
 	page, err := decodeStrictJSON[RequestPage](raw)
 	if err != nil {
 		return fmt.Errorf("%s: invalid paginated list JSON: %w", path, err)
+	}
+	if page.Items == nil {
+		return fmt.Errorf("%s: items must be a non-null array", path)
 	}
 	if len(page.Items) == 0 {
 		ds.Artifacts = append(ds.Artifacts, LoadedArtifact{

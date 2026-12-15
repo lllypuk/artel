@@ -547,7 +547,7 @@ func transitionSpansComplete(spans []transitionPageSpan, overallMax int64) bool 
 // latestFull.as_of (so no early slice could have missed turns claimed inside it
 // that finished before latestFull.as_of).
 func boundedCoversFullLifetime(latestFull *RequestMetricsReport, bounded []*RequestMetricsReport) bool {
-	if len(bounded) < 2 || hasPairwiseReportWindowOverlap(bounded) {
+	if len(bounded) == 0 || hasPairwiseReportWindowOverlap(bounded) {
 		return false
 	}
 	fullPW := parseWindow(latestFull.Window)
