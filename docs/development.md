@@ -506,6 +506,7 @@ Revocation immediately closes the scoped SSE stream and causes all 8 scoped endp
 
 `artelctl stats` reads live operational state (running, queued, waiting for owner decisions, blocked assignments, dependency-waiting cards) alongside historical flow, quality, autonomy, reliability, and nullable usage/cost projections from the owner-only `/v1/stats/...` endpoints in [`api/openapi.yaml`](../api/openapi.yaml). Full metric definitions, period `[from, to)` rules, coverage fields, and JSON examples are documented in [Business Metrics Semantics](metrics.md).
 
+- `stats reviews` reads a single-snapshot breakdown of per-round `revmux` telemetry (profile, outcome, gate, blocking count, degradation, duration, and tokens kept strictly separate from ACP) alongside non-overlapping `[from, to)` ACP intervals (`before_first_review`, `during_review`, `between_reviews`, `after_last_review`) by `--request` UUID, surviving daemon restarts without manual artifact inspection.
 - `stats task` targets an autonomous work request card via `--card` (the same card UUID used by `artelctl requests card --card`).
 - `stats agents` groups effort, reliability, and usage by role, adapter, `profile_key`, and configured model, and filters before aggregation (`--profile` takes an exact `profile_key` or `unknown`).
 - `--from` / `--to` accept RFC3339 timestamps (optional fractional seconds) for historical periods; `live` views always evaluate at server-observed `as_of`.
@@ -515,6 +516,7 @@ stats() { "$ARTELCTL" stats "$@" --endpoint "$ARTEL_ENDPOINT" --token-file "$ART
 stats project --project "$PROJECT"
 stats project --project "$PROJECT" --from 2026-12-12T09:00:00Z --to 2026-12-12T10:00:00Z
 stats request --request "$REQUEST"
+stats reviews --request "$REQUEST"
 stats task --card "$CARD" --request "$REQUEST"
 stats agents --project "$PROJECT" --role coordinator --adapter codex --profile "$PROFILE_KEY"
 ```
@@ -524,7 +526,7 @@ stats agents --project "$PROJECT" --role coordinator --adapter codex --profile "
 "$ARTELCTL" stats agents --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
 ```
 
-Isolated end-to-end verification (live work, completed work with review returns and partial usage, missing usage, agent `--profile` filtering, historical periods, and auth boundaries): `make test-stats-e2e`.
+Isolated end-to-end verification (live work, completed work with review returns and partial usage, mandatory `revmux` `major -> rework -> pass` review-round metrics across repeated reads and daemon restart without artifact reading, missing usage, agent `--profile` filtering, historical periods, and auth boundaries): `make test-stats-e2e`.
 
 ### Offline agent efficiency analysis (Epic 12)
 

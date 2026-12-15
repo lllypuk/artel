@@ -79,6 +79,8 @@ func assertStatsCLISubcommands(t *testing.T, h *cliResultHarness, req domain.Req
 		t.Fatalf("unexpected request report: %+v", reqRep)
 	}
 
+	assertStatsCLIReviewsSubcommand(t, h, req)
+
 	taskOut, _ := h.call(t, 0, "stats", "task", "--card", card.ID)
 	var taskRep store.CardMetricsReport
 	if err := json.Unmarshal([]byte(taskOut), &taskRep); err != nil {
@@ -100,6 +102,21 @@ func assertStatsCLISubcommands(t *testing.T, h *cliResultHarness, req domain.Req
 	}
 	if agentsRep.Window.AsOf == "" || agentsRep.Groups == nil {
 		t.Fatalf("unexpected agents report: %+v", agentsRep)
+	}
+}
+
+func assertStatsCLIReviewsSubcommand(t *testing.T, h *cliResultHarness, req domain.Request) {
+	t.Helper()
+	revOut, revErr := h.call(t, 0, "stats", "reviews", "--request", req.ID, "--json")
+	if revErr != "" {
+		t.Fatalf("unexpected stderr for stats reviews: %s", revErr)
+	}
+	var revRep store.RequestReviewsMetricsReport
+	if err := json.Unmarshal([]byte(revOut), &revRep); err != nil {
+		t.Fatalf("invalid reviews stats JSON: %v: %s", err, revOut)
+	}
+	if revRep.RequestID != req.ID || revRep.RequestState != "in_progress" || len(revRep.Rounds) != 0 || len(revRep.ACP.Intervals) != 1 {
+		t.Fatalf("unexpected reviews report: %+v", revRep)
 	}
 }
 
@@ -134,6 +151,11 @@ func assertStatsCLIAuthDenied(t *testing.T, h *cliResultHarness, coordGrantPath 
 	if code := run([]string{"stats", "agents", "--endpoint", h.endpoint, "--token-file", rawCoordTokenPath}, &outBuf, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "HTTP 401") {
 		t.Fatalf("assignment token exit=%d stderr=%s", code, errBuf.String())
 	}
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := run([]string{"stats", "reviews", "--request", uuid.NewV4().String(), "--endpoint", h.endpoint, "--token-file", rawCoordTokenPath}, &outBuf, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "HTTP 401") {
+		t.Fatalf("assignment token reviews exit=%d stderr=%s", code, errBuf.String())
+	}
 }
 
 func TestStatsCLISubcommandsAndAuthBoundaries(t *testing.T) {
@@ -151,6 +173,7 @@ func TestStatsCLIHelpAndSyntaxValidation(t *testing.T) {
 		{"stats", "-h"},
 		{"stats", "project", "--help"},
 		{"stats", "request", "--help"},
+		{"stats", "reviews", "--help"},
 		{"stats", "task", "--help"},
 		{"stats", "agents", "--help"},
 	} {
@@ -182,6 +205,12 @@ func TestStatsCLIHelpAndSyntaxValidation(t *testing.T) {
 		{"stats", "project", "--project", validID, "--agent-file", "/tmp/x"},
 		{"stats", "request"},
 		{"stats", "request", "--request", badID},
+		{"stats", "reviews"},
+		{"stats", "reviews", "--request", badID},
+		{"stats", "reviews", "--request", validID, "--from", t0},
+		{"stats", "reviews", "--request", validID, "--to", t1},
+		{"stats", "reviews", "--request", validID, "--as-of", t1},
+		{"stats", "reviews", "--request", validID, "--agent-file", "/tmp/x"},
 		{"stats", "task"},
 		{"stats", "task", "--task", validID},
 		{"stats", "task", "--card", badID},
@@ -210,6 +239,7 @@ type statsValidationBaselines struct {
 	cardID          string
 	projectJSON     []byte
 	requestJSON     []byte
+	reviewsJSON     []byte
 	taskJSON        []byte
 	agentsEmptyJSON []byte
 	agentsGroupJSON []byte
@@ -301,6 +331,10 @@ func seedStatsValidationBaselines(t *testing.T) statsValidationBaselines {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reviewsRep, err := s.RequestReviewsMetrics(t.Context(), store.RequestReviewsMetricsQuery{RequestID: req.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
 	cardRep, err := s.CardMetrics(t.Context(), store.CardMetricsQuery{CardID: card.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -322,6 +356,7 @@ func seedStatsValidationBaselines(t *testing.T) statsValidationBaselines {
 		cardID:          card.ID,
 		projectJSON:     mustStatsJSON(t, projRep),
 		requestJSON:     mustStatsJSON(t, reqRep),
+		reviewsJSON:     mustStatsJSON(t, reviewsRep),
 		taskJSON:        mustStatsJSON(t, cardRep),
 		agentsEmptyJSON: mustStatsJSON(t, agentsEmptyRep),
 		agentsGroupJSON: mustStatsJSON(t, agentsGroupRep),
@@ -430,6 +465,7 @@ func TestStatsCLIResponseValidation(t *testing.T) {
 
 	projArgs := []string{"stats", "project", "--project", b.projectID}
 	reqArgs := []string{"stats", "request", "--request", b.requestID}
+	revArgs := []string{"stats", "reviews", "--request", b.requestID}
 	taskArgs := []string{"stats", "task", "--card", b.cardID}
 	agentsArgs := []string{"stats", "agents"}
 	zeroStageTime := map[string]any{"total_ms": 0, "known_cards": 0, "unknown_cards": 0}
@@ -442,6 +478,7 @@ func TestStatsCLIResponseValidation(t *testing.T) {
 	}{
 		{"project baseline", projArgs, b.projectJSON},
 		{"request fractional window baseline", reqArgs, b.requestJSON},
+		{"reviews baseline", revArgs, b.reviewsJSON},
 		{"task zero-blocked baseline", taskArgs, b.taskJSON},
 		{"agents empty-groups zero/null baseline", agentsArgs, b.agentsEmptyJSON},
 		{"agents populated-group fractional baseline", agentsArgs, b.agentsGroupJSON},
@@ -467,6 +504,13 @@ func TestStatsCLIResponseValidation(t *testing.T) {
 		{"agents empty to", agentsArgs, mutateStatsJSON(t, b.agentsGroupJSON, false, "", "window", "to")},
 		{"project non-rfc3339 as_of", projArgs, mutateStatsJSON(t, b.projectJSON, false, "2026-12-12", "window", "as_of")},
 		{"request invalid as_of", reqArgs, mutateStatsJSON(t, b.requestJSON, false, "invalid", "window", "as_of")},
+		{"reviews invalid as_of", revArgs, mutateStatsJSON(t, b.reviewsJSON, false, "invalid", "window", "as_of")},
+		{"reviews invalid request_state", revArgs, mutateStatsJSON(t, b.reviewsJSON, false, "unknown_state", "request_state")},
+		{"reviews null rounds", revArgs, mutateStatsJSON(t, b.reviewsJSON, false, nil, "rounds")},
+		{"reviews missing revmux.by_state key", revArgs, mutateStatsJSON(t, b.reviewsJSON, true, nil, "revmux", "by_state", "degraded")},
+		{"reviews missing revmux.by_telemetry_status key", revArgs, mutateStatsJSON(t, b.reviewsJSON, true, nil, "revmux", "by_telemetry_status", "partial")},
+		{"reviews invalid interval kind", revArgs, mutateStatsJSON(t, b.reviewsJSON, false, "rework_only", "acp", "intervals", "0", "kind")},
+		{"reviews unknown field", revArgs, mutateStatsJSON(t, b.reviewsJSON, false, 1, "extra")},
 		{"task invalid as_of", taskArgs, mutateStatsJSON(t, b.taskJSON, false, "invalid", "window", "as_of")},
 
 		// Omitted required metrics and non-nullable nulls with valid timestamps intact.

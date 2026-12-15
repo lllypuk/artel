@@ -20,15 +20,17 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
-const statsUsage = `Usage: artelctl stats <project|request|task|agents> [flags]
+const statsUsage = `Usage: artelctl stats <project|request|reviews|task|agents> [flags]
 
 Views:
   project  Live monitoring and historical metrics for one project (--project UUID)
   request  Live monitoring and historical metrics for one request (--request UUID)
+  reviews  Per-round revmux telemetry and ACP intervals for one request (--request UUID)
   task     Live monitoring and historical metrics for one autonomous work request card (--card UUID)
   agents   Grouped effort, reliability, and reported usage across agent slices
 
 Notes:
+  - stats reviews returns a single-snapshot breakdown of revmux rounds and non-overlapping [from, to) ACP intervals.
   - stats task targets an autonomous work request card via --card (not a manual queue task).
   - stats agents supports --card and --profile (exact opaque profile_key or "unknown").
   - --from and --to accept RFC3339 timestamps (optional fractional seconds) for historical periods;
@@ -60,16 +62,16 @@ func statsFail(errOut io.Writer, code int, message string) int {
 
 func stats(args []string, out, errOut io.Writer) int {
 	if len(args) < 1 {
-		return statsFail(errOut, 2, "expected project, request, task or agents")
+		return statsFail(errOut, 2, "expected project, request, reviews, task or agents")
 	}
 	command := args[0]
 	if command == "--help" || command == "-h" {
 		return printOutput(out, statsUsage)
 	}
 	switch command {
-	case "project", "request", "task", "agents":
+	case "project", "request", "reviews", "task", "agents":
 	default:
-		return statsFail(errOut, 2, "expected project, request, task or agents")
+		return statsFail(errOut, 2, "expected project, request, reviews, task or agents")
 	}
 
 	opts, helpShown, errMsg := parseStatsFlags(command, args[1:], out)
@@ -105,12 +107,14 @@ func configureStatsFlagSet(command string, opts *statsOptions) *flag.FlagSet {
 	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
 	_ = fs.Bool("json", false, "JSON output (always enabled)")
-	fs.StringVar(&opts.from, "from", "", "inclusive RFC3339 period start")
-	fs.StringVar(&opts.to, "to", "", "exclusive RFC3339 period end")
+	if command != "reviews" {
+		fs.StringVar(&opts.from, "from", "", "inclusive RFC3339 period start")
+		fs.StringVar(&opts.to, "to", "", "exclusive RFC3339 period end")
+	}
 	switch command {
 	case "project":
 		fs.StringVar(&opts.projectID, "project", "", "project UUID (required)")
-	case "request":
+	case "request", "reviews":
 		fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
 	case "task":
 		fs.StringVar(&opts.cardID, "card", "", "autonomous work request card UUID (required)")
@@ -128,6 +132,8 @@ func configureStatsFlagSet(command string, opts *statsOptions) *flag.FlagSet {
 		w := fs.Output()
 		_, _ = fmt.Fprintf(w, "Usage: artelctl stats %s [flags]\n", command)
 		switch command {
+		case "reviews":
+			_, _ = fmt.Fprintln(w, "Reads per-round revmux telemetry and non-overlapping ACP intervals for one request selected by --request UUID.")
 		case "task":
 			_, _ = fmt.Fprintln(w, "Reads metrics for an autonomous work request card selected by --card UUID.")
 		case "agents":
@@ -197,7 +203,7 @@ func validateStatsScopeOptions(opts statsOptions) error {
 		if !validCanonicalID(opts.projectID) {
 			return errors.New("valid --project UUID required")
 		}
-	case "request":
+	case "request", "reviews":
 		if !validCanonicalID(opts.requestID) {
 			return errors.New("valid --request UUID required")
 		}
@@ -284,6 +290,8 @@ func buildStatsPath(opts statsOptions) string {
 		path = "/v1/stats/projects/" + opts.projectID
 	case "request":
 		path = "/v1/stats/requests/" + opts.requestID
+	case "reviews":
+		path = "/v1/stats/requests/" + opts.requestID + "/reviews"
 	case "task":
 		path = "/v1/stats/tasks/" + opts.cardID
 		if opts.requestID != "" {
@@ -356,10 +364,31 @@ var requiredCardStageKeys = []string{
 	"release",
 }
 
+var requiredReviewStateKeys = []string{
+	"pending",
+	"running",
+	"passed",
+	"failed",
+	"degraded",
+	"error",
+	"interrupted",
+}
+
+var requiredReviewTelemetryStatusKeys = []string{
+	"complete",
+	"partial",
+	"unavailable",
+	"unknown",
+}
+
 func requiredStatsMapKeys(fieldName string) []string {
 	switch fieldName {
 	case "by_stage", "card_stage_time", "stage_time":
 		return requiredCardStageKeys
+	case "by_state":
+		return requiredReviewStateKeys
+	case "by_telemetry_status":
+		return requiredReviewTelemetryStatusKeys
 	default:
 		return nil
 	}
@@ -506,6 +535,61 @@ func decodeStrictStats[T any](body []byte) (T, bool) {
 	return target, true
 }
 
+func validOptStatsTimestamp(raw *string) bool {
+	return raw == nil || validStatsTimestamp(*raw)
+}
+
+func validOptStatsUUID(raw *string) bool {
+	return raw == nil || validCanonicalID(*raw)
+}
+
+func validReviewStatsRound(rd store.RequestReviewRoundMetrics) bool {
+	return validCanonicalID(rd.ReviewID) &&
+		validOptStatsUUID(rd.RetryOf) &&
+		domain.ValidRequestReviewState(rd.State) &&
+		domain.ValidRequestReviewTelemetryStatus(rd.Revmux.Status) &&
+		domain.ValidRequestReviewTelemetrySource(rd.Revmux.Source) &&
+		validStatsTimestamp(rd.CreatedAt) &&
+		validOptStatsTimestamp(rd.StartedAt) &&
+		validOptStatsTimestamp(rd.FinishedAt) &&
+		validOptStatsTimestamp(rd.Revmux.RevmuxStartedAt) &&
+		validOptStatsTimestamp(rd.Revmux.RevmuxFinishedAt) &&
+		validOptStatsTimestamp(rd.Revmux.RecordedAt)
+}
+
+func validReviewStatsInterval(iv store.RequestReviewACPInterval) bool {
+	return store.ValidRequestReviewACPIntervalKind(iv.Kind) &&
+		validStatsWindow(iv.Window) &&
+		validOptStatsUUID(iv.ReviewID) &&
+		validOptStatsUUID(iv.AfterReviewID) &&
+		validOptStatsUUID(iv.BeforeReviewID)
+}
+
+func validReviewsReport(r store.RequestReviewsMetricsReport) bool {
+	if !validCanonicalID(r.ProjectID) || !validCanonicalID(r.RequestID) || !validStatsWindow(r.Window) {
+		return false
+	}
+	switch r.RequestState {
+	case "todo", "in_progress", "done":
+	default:
+		return false
+	}
+	if r.Rounds == nil || r.ACP.Intervals == nil {
+		return false
+	}
+	for _, rd := range r.Rounds {
+		if !validReviewStatsRound(rd) {
+			return false
+		}
+	}
+	for _, iv := range r.ACP.Intervals {
+		if !validReviewStatsInterval(iv) {
+			return false
+		}
+	}
+	return true
+}
+
 func validStatsReport(command string, body []byte) bool {
 	switch command {
 	case "project":
@@ -514,6 +598,9 @@ func validStatsReport(command string, body []byte) bool {
 	case "request":
 		r, ok := decodeStrictStats[store.RequestMetricsReport](body)
 		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validStatsWindow(r.Window)
+	case "reviews":
+		r, ok := decodeStrictStats[store.RequestReviewsMetricsReport](body)
+		return ok && validReviewsReport(r)
 	case "task":
 		r, ok := decodeStrictStats[store.CardMetricsReport](body)
 		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validCanonicalID(r.CardID) && validStatsWindow(r.Window)

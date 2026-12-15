@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -350,10 +351,16 @@ func TestStatsEndpointsValidationAndAuthBoundaries(t *testing.T) {
 	for _, path := range []string{
 		"/v1/stats/projects/" + sf.project + "?as_of=" + sf.toTS,
 		"/v1/stats/requests/" + sf.reqDone + "?as_of=" + sf.toTS,
+		"/v1/stats/requests/" + sf.reqDone + "/reviews?as_of=" + sf.toTS,
+		"/v1/stats/requests/" + sf.reqDone + "/reviews?from=" + sf.fromTS,
+		"/v1/stats/requests/" + sf.reqDone + "/reviews?unknown=1",
+		"/v1/stats/requests/" + sf.reqDone + "/reviews?a=1;b=2",
 		"/v1/stats/tasks/" + sf.cardDone + "?as_of=" + sf.toTS,
 		"/v1/stats/agents?as_of=" + sf.toTS,
 		"/v1/stats/projects/not-a-uuid",
 		"/v1/stats/requests/00000000-0000-0000-0000-000000000000",
+		"/v1/stats/requests/not-a-uuid/reviews",
+		"/v1/stats/requests/00000000-0000-0000-0000-000000000000/reviews",
 		"/v1/stats/tasks/" + sf.cardDone + "?request_id=bad",
 		"/v1/stats/projects/" + sf.project + "?from=not-rfc3339",
 		"/v1/stats/projects/" + sf.project + "?from=" + sf.toTS + "&to=" + sf.fromTS,
@@ -375,6 +382,7 @@ func TestStatsEndpointsValidationAndAuthBoundaries(t *testing.T) {
 	otherProj := eventProject(t, sf.store)
 	sf.call(sf.owner, "GET", "/v1/stats/projects/"+missingID, "", nil, 404)
 	sf.call(sf.owner, "GET", "/v1/stats/requests/"+missingID, "", nil, 404)
+	sf.call(sf.owner, "GET", "/v1/stats/requests/"+missingID+"/reviews", "", nil, 404)
 	sf.call(sf.owner, "GET", "/v1/stats/tasks/"+missingID, "", nil, 404)
 	sf.call(sf.owner, "GET", "/v1/stats/tasks/"+sf.cardDone+"?request_id="+sf.reqLive, "", nil, 404)
 	sf.call(sf.owner, "GET", "/v1/stats/agents?project_id="+missingID, "", nil, 404)
@@ -392,6 +400,7 @@ func TestStatsEndpointsValidationAndAuthBoundaries(t *testing.T) {
 	statsPaths := []string{
 		"/v1/stats/projects/" + sf.project,
 		"/v1/stats/requests/" + sf.reqDone,
+		"/v1/stats/requests/" + sf.reqDone + "/reviews",
 		"/v1/stats/tasks/" + sf.cardDone,
 		"/v1/stats/agents",
 	}
@@ -531,4 +540,179 @@ func TestStatsHTTPDefaultAsOfWaitsBehindWriter(t *testing.T) {
 	if len(reqRep.Cards) != 1 || reqRep.Cards[0].CardID != card.ID || reqRep.Cards[0].DeveloperEffort.ClaimedTurns != 1 {
 		t.Fatalf("unexpected request card effort after concurrent claim: %+v", reqRep.Cards)
 	}
+}
+
+func runRecordedACPTurn(t *testing.T, s *store.Store, proj, sess, prof, adapter string, inTok, outTok int64, body func()) {
+	t.Helper()
+	claim, err := s.ClaimACP(t.Context(), proj)
+	if err != nil || claim == nil {
+		t.Fatalf("claim %s: %+v %v", sess, claim, err)
+	}
+	if err := s.StartACPPromptWithMeta(t.Context(), claim, sess, prof, store.ACPTurnStart{Adapter: &adapter}); err != nil {
+		t.Fatal(err)
+	}
+	body()
+	endTurn := "end_turn"
+	if err := s.FinishACPWithObservation(t.Context(), claim, "", store.ACPTurnFinish{
+		Adapter: &adapter, PromptFinished: true, StopReason: &endTurn,
+		Usage: store.ACPTurnUsage{InputTokens: &inTok, OutputTokens: &outTok},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runRecordedReviewRound(t *testing.T, s *store.Store, proj string, finish store.ReviewFinish) {
+	t.Helper()
+	time.Sleep(2 * time.Millisecond)
+	claimed, err := s.ClaimReview(t.Context(), proj, 3)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim review: %+v %v", claimed, err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if _, err := s.FinishReview(t.Context(), claimed, finish, 3); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertReviewStatsHTTPResult(t *testing.T, raw []byte, worktreePath string) {
+	t.Helper()
+	bodyText := string(raw)
+	for _, secret := range []string{
+		"PRIVATE_GOAL_MUST_NOT_LEAK", "PRIVATE_CARD_TITLE_MUST_NOT_LEAK",
+		"PRIVATE_VERIFICATION_MUST_NOT_LEAK", "PRIVATE_FINDING_TITLE",
+		"PRIVATE_FINDING_BODY", "PRIVATE_FIX", "PRIVATE_CLOSE_SUMMARY",
+		worktreePath,
+	} {
+		if strings.Contains(bodyText, secret) {
+			t.Fatalf("review stats leaked private content %q: %s", secret, bodyText)
+		}
+	}
+	rep := workDecode[store.RequestReviewsMetricsReport](t, raw)
+	if rep.RequestState != "done" || !rep.ReviewRequired || len(rep.Rounds) != 2 || len(rep.ACP.Intervals) != 5 {
+		t.Fatalf("unexpected report shape: %+v", rep)
+	}
+	if rep.Revmux.DurationMS.Total == nil || *rep.Revmux.DurationMS.Total != 6400 ||
+		rep.Revmux.Tokens.Total == nil || *rep.Revmux.Tokens.Total != 18500 {
+		t.Fatalf("unexpected revmux totals: %+v", rep.Revmux)
+	}
+	if rep.ACP.Totals.Usage.ACPTurns != 4 || rep.ACP.Totals.Usage.InputTokens.Total == nil || *rep.ACP.Totals.Usage.InputTokens.Total != 650 {
+		t.Fatalf("unexpected ACP totals: %+v", rep.ACP.Totals)
+	}
+	if rep.ACP.Intervals[0].Usage.ACPTurns != 2 || rep.ACP.Intervals[2].Usage.ACPTurns != 1 || rep.ACP.Intervals[4].Usage.ACPTurns != 1 ||
+		rep.ACP.Intervals[4].Effort.Developer.ClaimedTurns != 0 {
+		t.Fatalf("unexpected ACP interval attribution: %+v", rep.ACP.Intervals)
+	}
+}
+
+func TestRequestReviewsStatsEndpointMajorReworkPassAndPrivacy(t *testing.T) {
+	sf := workAPI{
+		t:     t,
+		path:  privateDBPath(t),
+		owner: app.RequestCredential{Token: strings.Repeat("f", 64)},
+	}
+	s, err := store.Open(t.Context(), sf.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf.store = s
+	t.Cleanup(func() { _ = sf.store.Close() })
+	ws := app.NewRequestWorkspaces(sf.store, filepath.Dir(sf.path))
+	sf.handler = Protect(sf.owner.Token, "127.0.0.1:7331", New(t.Context(), sf.store, WithRequestWorkspaces(ws)))
+	proj, _, _ := gitEventProject(t, sf.store)
+	sf.project = proj
+	ws.SetReviewPolicies(map[string]store.ReviewPolicy{proj: {MaxRounds: 3}})
+	sf.call(sf.owner, "PATCH", "/v1/projects/"+proj, uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "review_mode": "revmux",
+	}, 200)
+
+	req := workDecode[domain.Request](t, sf.call(sf.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": proj,
+		"goal":       "PRIVATE_GOAL_MUST_NOT_LEAK",
+	}, 200))
+	coord := workDecode[app.RequestCredential](t, sf.call(sf.owner, "GET", "/acp/v1/requests/"+req.ID+"/credentials/coordinator", "", nil, 200))
+
+	var started domain.Request
+	var card domain.RequestCard
+	runRecordedACPTurn(t, sf.store, proj, "sess-c1", "coord-prof", "codex", 100, 25, func() {
+		started = workDecode[domain.Request](t, sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/start", uuid.NewV4().String(), map[string]any{}, 200))
+		card = workDecode[domain.RequestCard](t, sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/cards", uuid.NewV4().String(), map[string]string{
+			"title": "PRIVATE_CARD_TITLE_MUST_NOT_LEAK",
+		}, 200))
+	})
+
+	dev := workDecode[app.RequestCredential](t, sf.call(sf.owner, "GET", "/acp/v1/requests/"+req.ID+"/credentials/"+card.ID, "", nil, 200))
+	var sha1 string
+	runRecordedACPTurn(t, sf.store, proj, "sess-d1", "dev-prof", "agy", 200, 40, func() {
+		sha1 = commitWorktreeFile(t, started.Workspace.Path, "f.txt", "v1\n", "v1")
+		sf.call(dev, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
+			"state": "development", "expected_version": 1,
+		}, 200)
+		sf.call(dev, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
+			"state": "review", "expected_version": 2, "revision": sha1,
+		}, 200)
+	})
+
+	sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "done", "expected_version": 3, "reason": "verified v1",
+	}, 200)
+	sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/reviews", uuid.NewV4().String(), map[string]any{
+		"revision": sha1, "verification": "PRIVATE_VERIFICATION_MUST_NOT_LEAK",
+		"card_versions": []string{card.ID + "@4"},
+	}, 200)
+
+	ec1, dur1, tok1 := 1, int64(4100), int64(12000)
+	runRecordedReviewRound(t, sf.store, proj, store.ReviewFinish{
+		State: domain.RequestReviewFailed, ExitCode: &ec1, GatePassed: false, GatingCount: 1,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+		Findings: []domain.RequestReviewFinding{{
+			ID: "m1", File: "f.txt", Line: 1, Severity: "major", Confidence: 95,
+			Title: "PRIVATE_FINDING_TITLE", Body: "PRIVATE_FINDING_BODY", Fix: "PRIVATE_FIX",
+			Verdict: "confirmed", Sources: []string{"reviewer"}, Lenses: []string{"bugs"},
+		}},
+		Telemetry: &domain.RequestReviewTelemetry{
+			Status: domain.RequestReviewTelemetryComplete, Source: domain.RequestReviewTelemetrySourceReport,
+			DurationMS: &dur1, Tokens: &tok1,
+		},
+	})
+
+	time.Sleep(2 * time.Millisecond)
+	sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 4, "reason": "fix major",
+	}, 200)
+	var sha2 string
+	runRecordedACPTurn(t, sf.store, proj, "sess-c3", "coord-prof", "codex", 300, 60, func() {
+		sha2 = commitWorktreeFile(t, started.Workspace.Path, "f.txt", "v2\n", "v2")
+		sf.call(dev, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
+			"state": "review", "expected_version": 5, "revision": sha2,
+		}, 200)
+		sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition", uuid.NewV4().String(), map[string]any{
+			"state": "done", "expected_version": 6, "reason": "verified v2",
+		}, 200)
+	})
+
+	sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/reviews", uuid.NewV4().String(), map[string]any{
+		"revision": sha2, "verification": "PRIVATE_VERIF_R2",
+		"card_versions": []string{card.ID + "@7"},
+	}, 200)
+
+	ec0, dur2, tok2 := 0, int64(2300), int64(6500)
+	runRecordedReviewRound(t, sf.store, proj, store.ReviewFinish{
+		State: domain.RequestReviewPassed, ExitCode: &ec0, GatePassed: true, GatingCount: 0,
+		Sources: &domain.RequestReviewSources{Expected: 2, Reported: 2, Degraded: []string{}},
+		Telemetry: &domain.RequestReviewTelemetry{
+			Status: domain.RequestReviewTelemetryComplete, Source: domain.RequestReviewTelemetrySourceManifest,
+			DurationMS: &dur2, Tokens: &tok2,
+		},
+	})
+
+	time.Sleep(2 * time.Millisecond)
+	runRecordedACPTurn(t, sf.store, proj, "sess-c4", "coord-prof", "codex", 50, 10, func() {
+		sf.call(coord, "POST", "/acp/v1/requests/"+req.ID+"/close", uuid.NewV4().String(), map[string]any{
+			"revision": sha2, "verification": "PRIVATE_CLOSE_VERIF", "summary": "PRIVATE_CLOSE_SUMMARY",
+			"card_versions": []string{card.ID + "@7"},
+		}, 200)
+	})
+
+	raw := sf.call(sf.owner, "GET", "/v1/stats/requests/"+req.ID+"/reviews", "", nil, 200)
+	assertReviewStatsHTTPResult(t, raw, started.Workspace.Path)
 }

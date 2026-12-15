@@ -533,7 +533,7 @@ def pilot():
     if acceptance and request["goal"].startswith("Worktree "):
         worktree_pilot(request, cards, messages)
         return
-    if acceptance and request["goal"].startswith("Review "):
+    if (acceptance or mode == "stats-e2e") and request["goal"].startswith("Review "):
         review_pilot(request, cards, messages)
         return
     stats_e2e = mode == "stats-e2e"
@@ -1033,7 +1033,8 @@ for line in sys.stdin:
                 else:
                     result["usage"] = {"inputTokens": 110, "outputTokens": 35, "cachedReadTokens": 10}
         elif mode == "stats-e2e":
-            if stats_goal() == "Completed with partial usage":
+            goal = stats_goal()
+            if goal == "Completed with partial usage":
                 if role == "coordinator":
                     if prior == 0:
                         send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.10, "currency": "USD"}})
@@ -1055,6 +1056,14 @@ for line in sys.stdin:
                         result["usage"] = {"inputTokens": 110, "outputTokens": 35, "cachedReadTokens": 10}
                     else:
                         result["usage"] = {"inputTokens": 70, "outputTokens": 20, "cachedReadTokens": 5}
+            elif goal.startswith("Review rework major:"):
+                if role == "coordinator":
+                    usage = {"inputTokens": 100, "outputTokens": 25, "modelCalls": 1}
+                    if prior == 0:
+                        usage["cachedReadTokens"] = 0
+                    result["usage"] = usage
+                else:
+                    result["usage"] = {"inputTokens": 200, "outputTokens": 50}
             else:
                 send_update({"sessionUpdate": "usage_update", "used": 400, "size": 16000})
     else:
