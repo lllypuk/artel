@@ -60,12 +60,14 @@ func (in SetRequestDeliveryPolicyInput) Patch() domain.DeliveryPermissionsPatch 
 // PrepareRevisionDeliveryInput validates delivery preconditions before live Git verification.
 type PrepareRevisionDeliveryInput struct {
 	RequestID        string
+	IdempotencyKey   string
 	Action           domain.DeliveryAction
 	ExpectedRevision string
 }
 
 // RevisionDeliveryPlan carries verified database preconditions into live Git verification.
 type RevisionDeliveryPlan struct {
+	Replay           *Result
 	RequestID        string
 	ProjectID        string
 	ProjectRoot      string
@@ -80,6 +82,7 @@ type RevisionDeliveryPlan struct {
 // delivery claim atomically before invoking any external target.
 type BeginRevisionDeliveryInput struct {
 	RequestID         string
+	IdempotencyKey    string
 	Action            domain.DeliveryAction
 	ExpectedRevision  string
 	ExpectedWorkspace RequestWorkspace
@@ -87,6 +90,7 @@ type BeginRevisionDeliveryInput struct {
 
 // ClaimedRevisionDelivery is the committed write-ahead claim returned before target invocation.
 type ClaimedRevisionDelivery struct {
+	Replay   *Result
 	Delivery domain.RevisionDelivery
 	Attempt  domain.RevisionDeliveryAttempt
 	Cards    []domain.VerifiedCard
@@ -121,8 +125,39 @@ type RevisionDeliveryPage struct {
 var deliveryPolicySchemaQueries = []string{
 	"SELECT project_id,publish_branch,create_pull_request,merge_target_branch,allow_release,version,updated_at FROM project_delivery_policies LIMIT 0",
 	"SELECT request_id,project_id,publish_branch,create_pull_request,merge_target_branch,allow_release,version,updated_at FROM request_delivery_policies LIMIT 0",
-	"SELECT seq,id,request_id,project_id,action,verified_revision,base_revision,branch,state,version,attempt_count,active_attempt_id,project_policy_version,request_limit_version,external_ref,outcome_summary,unknown_reason,failure_reason,resolution,resolution_reason,created_at,updated_at,finished_at,resolved_at FROM request_deliveries LIMIT 0",
+	"SELECT seq,id,request_id,project_id,idempotency_key,request_path,request_hash,action,verified_revision,base_revision,branch,state,version,attempt_count,active_attempt_id,project_policy_version,request_limit_version,external_ref,outcome_summary,unknown_reason,failure_reason,resolution,resolution_reason,created_at,updated_at,finished_at,resolved_at FROM request_deliveries LIMIT 0",
 	"SELECT id,delivery_id,attempt_number,state,external_ref,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at FROM request_delivery_attempts LIMIT 0",
+}
+
+func (s *Store) lockDeliveryPolicy(ctx context.Context, projectID string) (func(), error) {
+	s.deliveryPolicyMu.Lock()
+	if s.deliveryPolicyLocks == nil {
+		s.deliveryPolicyLocks = make(map[string]chan struct{})
+	}
+	slot := s.deliveryPolicyLocks[projectID]
+	if slot == nil {
+		slot = make(chan struct{}, 1)
+		s.deliveryPolicyLocks[projectID] = slot
+	}
+	s.deliveryPolicyMu.Unlock()
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// WithDeliveryPolicyLock serializes final delivery authorization and target
+// dispatch with project and request delivery-policy mutations for projectID
+// without holding an open SQLite transaction while fn runs.
+func (s *Store) WithDeliveryPolicyLock(ctx context.Context, projectID string, fn func() error) error {
+	unlock, err := s.lockDeliveryPolicy(ctx, projectID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
 }
 
 func migrateDeliveryPolicy(ctx context.Context, tx *sql.Tx, version int) error {
@@ -171,6 +206,12 @@ func (s *Store) SetProjectDeliveryPolicy(ctx context.Context, projectID, key str
 	if patch.IsEmpty() {
 		return Result{}, domain.Invalid("at least one delivery permission field required")
 	}
+
+	unlock, err := s.lockDeliveryPolicy(ctx, projectID)
+	if err != nil {
+		return Result{}, err
+	}
+	defer unlock()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -255,22 +296,43 @@ func (s *Store) RequestDeliveryPolicy(ctx context.Context, requestID string) (do
 	return policy, tx.Commit()
 }
 
-// SetRequestDeliveryPolicy updates per-request delivery narrowing. Any attempt
-// to allow an action currently disallowed by the project is rejected.
-func (s *Store) SetRequestDeliveryPolicy(ctx context.Context, requestID, key string, in SetRequestDeliveryPolicyInput) (Result, error) {
+func validateSetRequestDeliveryPolicyInput(requestID, key string, in SetRequestDeliveryPolicyInput) (domain.DeliveryPermissionsPatch, error) {
 	if !observerUUID(requestID) {
-		return Result{}, domain.Invalid("canonical request UUID required")
+		return domain.DeliveryPermissionsPatch{}, domain.Invalid("canonical request UUID required")
 	}
 	if !observerUUID(key) {
-		return Result{}, domain.Invalid("canonical idempotency UUID required")
+		return domain.DeliveryPermissionsPatch{}, domain.Invalid("canonical idempotency UUID required")
 	}
 	if in.ExpectedVersion < 0 {
-		return Result{}, domain.Invalid("non-negative expected_version required")
+		return domain.DeliveryPermissionsPatch{}, domain.Invalid("non-negative expected_version required")
 	}
 	patch := in.Patch()
 	if patch.IsEmpty() {
-		return Result{}, domain.Invalid("at least one delivery permission field required")
+		return domain.DeliveryPermissionsPatch{}, domain.Invalid("at least one delivery permission field required")
 	}
+	return patch, nil
+}
+
+// SetRequestDeliveryPolicy updates per-request delivery narrowing. Any attempt
+// to allow an action currently disallowed by the project is rejected.
+func (s *Store) SetRequestDeliveryPolicy(ctx context.Context, requestID, key string, in SetRequestDeliveryPolicyInput) (Result, error) {
+	patch, err := validateSetRequestDeliveryPolicyInput(requestID, key, in)
+	if err != nil {
+		return Result{}, err
+	}
+
+	var projectID string
+	if err := s.db.QueryRowContext(ctx, "SELECT project_id FROM work_requests WHERE id=?", requestID).Scan(&projectID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Result{}, &domain.Error{Code: "not_found", Message: "request resource not found"}
+		}
+		return Result{}, err
+	}
+	unlock, err := s.lockDeliveryPolicy(ctx, projectID)
+	if err != nil {
+		return Result{}, err
+	}
+	defer unlock()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -349,11 +411,46 @@ func (s *Store) SetRequestDeliveryPolicy(ctx context.Context, requestID, key str
 	return res, tx.Commit()
 }
 
-// PrepareRevisionDelivery validates policy, verified-result binding, review
-// satisfaction, and absence of active/unknown/completed delivery records before
-// acquiring Git locks or calling any target.
+func revisionDeliveryMutation(requestID, key string, action domain.DeliveryAction, revision string) Mutation {
+	return Mutation{
+		Key:    key,
+		Method: revisionDeliveryMethod,
+		Path:   "/acp/v1/requests/" + requestID + "/deliveries",
+		Hash: observerHash(struct {
+			RequestID string                `json:"request_id"`
+			Action    domain.DeliveryAction `json:"action"`
+			Revision  string                `json:"revision"`
+		}{RequestID: requestID, Action: action, Revision: revision}),
+	}
+}
+
+func checkDeliveryIdempotencyTx(ctx context.Context, tx *sql.Tx, m Mutation) (Result, bool, error) {
+	replay, found, err := resultReplay(ctx, tx, m, false)
+	if err != nil || found {
+		return replay, found, err
+	}
+	var reqPath, reqHash, state string
+	err = tx.QueryRowContext(ctx, "SELECT request_path,request_hash,state FROM request_deliveries WHERE idempotency_key=?", m.Key).Scan(&reqPath, &reqHash, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Result{}, false, nil
+	}
+	if err != nil {
+		return Result{}, false, err
+	}
+	if reqPath != m.Path || reqHash != m.Hash {
+		return Result{}, false, domain.Conflict("idempotency key reused for a different request")
+	}
+	if state == domain.RevisionDeliveryStateInProgress {
+		return Result{}, false, domain.Conflict("delivery action is already in progress")
+	}
+	return Result{}, false, domain.Conflict("idempotency key already used")
+}
+
+// PrepareRevisionDelivery validates idempotency, policy, verified-result
+// binding, review satisfaction, and absence of active/unknown/completed
+// delivery records before acquiring Git locks or calling any target.
 func (s *Store) PrepareRevisionDelivery(ctx context.Context, in PrepareRevisionDeliveryInput) (RevisionDeliveryPlan, error) {
-	if err := validateDeliveryInputIDs(in.RequestID, in.Action, in.ExpectedRevision); err != nil {
+	if err := validateDeliveryInputIDs(in.RequestID, in.IdempotencyKey, in.Action, in.ExpectedRevision); err != nil {
 		return RevisionDeliveryPlan{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -362,6 +459,13 @@ func (s *Store) PrepareRevisionDelivery(ctx context.Context, in PrepareRevisionD
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	m := revisionDeliveryMutation(in.RequestID, in.IdempotencyKey, in.Action, in.ExpectedRevision)
+	if replay, found, err := checkDeliveryIdempotencyTx(ctx, tx, m); err != nil {
+		return RevisionDeliveryPlan{}, err
+	} else if found {
+		return RevisionDeliveryPlan{Replay: &replay}, tx.Commit()
+	}
+
 	plan, err := validateRevisionDeliveryPreconditionsTx(ctx, tx, in.RequestID, in.Action, in.ExpectedRevision, nil)
 	if err != nil {
 		return RevisionDeliveryPlan{}, err
@@ -369,12 +473,12 @@ func (s *Store) PrepareRevisionDelivery(ctx context.Context, in PrepareRevisionD
 	return plan, tx.Commit()
 }
 
-// BeginRevisionDelivery re-verifies all delivery policy, verified-revision,
-// workspace, review, and deduplication invariants inside one immediate SQLite
-// transaction and durably commits an in_progress delivery and attempt before
-// any external target is invoked.
+// BeginRevisionDelivery re-verifies idempotency and all delivery policy,
+// verified-revision, workspace, review, and deduplication invariants inside one
+// immediate SQLite transaction and durably commits an in_progress delivery,
+// request identity, and attempt before any external target is invoked.
 func (s *Store) BeginRevisionDelivery(ctx context.Context, in BeginRevisionDeliveryInput) (ClaimedRevisionDelivery, error) {
-	if err := validateDeliveryInputIDs(in.RequestID, in.Action, in.ExpectedRevision); err != nil {
+	if err := validateDeliveryInputIDs(in.RequestID, in.IdempotencyKey, in.Action, in.ExpectedRevision); err != nil {
 		return ClaimedRevisionDelivery{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -382,6 +486,13 @@ func (s *Store) BeginRevisionDelivery(ctx context.Context, in BeginRevisionDeliv
 		return ClaimedRevisionDelivery{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	m := revisionDeliveryMutation(in.RequestID, in.IdempotencyKey, in.Action, in.ExpectedRevision)
+	if replay, found, err := checkDeliveryIdempotencyTx(ctx, tx, m); err != nil {
+		return ClaimedRevisionDelivery{}, err
+	} else if found {
+		return ClaimedRevisionDelivery{Replay: &replay}, tx.Commit()
+	}
 
 	plan, err := validateRevisionDeliveryPreconditionsTx(ctx, tx, in.RequestID, in.Action, in.ExpectedRevision, &in.ExpectedWorkspace)
 	if err != nil {
@@ -393,11 +504,11 @@ func (s *Store) BeginRevisionDelivery(ctx context.Context, in BeginRevisionDeliv
 	attemptID := uuid.NewV4().String()
 
 	res, err := tx.ExecContext(ctx, `INSERT INTO request_deliveries(
- id,request_id,project_id,action,verified_revision,base_revision,branch,
+ id,request_id,project_id,idempotency_key,request_path,request_hash,action,verified_revision,base_revision,branch,
  state,version,attempt_count,active_attempt_id,project_policy_version,request_limit_version,
  created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,'in_progress',1,1,?,?,?,?,?)`,
-		deliveryID, plan.RequestID, plan.ProjectID, string(plan.Action),
+) VALUES(?,?,?,?,?,?,?,?,?,?,'in_progress',1,1,?,?,?,?,?)`,
+		deliveryID, plan.RequestID, plan.ProjectID, m.Key, m.Path, m.Hash, string(plan.Action),
 		plan.VerifiedRevision, plan.Workspace.BaseRevision, plan.Workspace.Branch,
 		attemptID, plan.Policy.ProjectPolicyVersion, plan.Policy.RequestLimitVersion,
 		now, now)
@@ -454,7 +565,8 @@ func (s *Store) BeginRevisionDelivery(ctx context.Context, in BeginRevisionDeliv
 	}, nil
 }
 
-// FinishRevisionDelivery records the outcome of a fenced in_progress attempt.
+// FinishRevisionDelivery records the outcome of a fenced in_progress attempt
+// and atomically persists its idempotency receipt.
 func (s *Store) FinishRevisionDelivery(ctx context.Context, deliveryID, attemptID string, in FinishRevisionDeliveryInput) (domain.RevisionDelivery, error) {
 	if !observerUUID(deliveryID) || !observerUUID(attemptID) {
 		return domain.RevisionDelivery{}, domain.Invalid("canonical delivery and attempt UUIDs required")
@@ -505,12 +617,46 @@ func (s *Store) FinishRevisionDelivery(ctx context.Context, deliveryID, attemptI
 	if err != nil {
 		return domain.RevisionDelivery{}, err
 	}
+	if err := saveDeliveryOutcomeReceiptTx(ctx, tx, deliveryID, updated); err != nil {
+		return domain.RevisionDelivery{}, err
+	}
 	return updated, tx.Commit()
+}
+
+func saveDeliveryOutcomeReceiptTx(ctx context.Context, tx *sql.Tx, deliveryID string, delivery domain.RevisionDelivery) error {
+	var key, reqPath, reqHash string
+	if err := tx.QueryRowContext(ctx, "SELECT idempotency_key,request_path,request_hash FROM request_deliveries WHERE id=?", deliveryID).Scan(&key, &reqPath, &reqHash); err != nil {
+		return err
+	}
+	body, err := json.Marshal(delivery)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,?,?,?,?,?)",
+		key, revisionDeliveryMethod, reqPath, reqHash, 200, body)
+	return err
+}
+
+func loadInProgressDeliveryIDsTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT id FROM request_deliveries WHERE state='in_progress' ORDER BY seq ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // RecoverRevisionDeliveries reconciles any in_progress revision delivery
 // attempts left open across a daemon crash or restart into unknown without
-// ever performing blind retries.
+// ever performing blind retries, and persists their idempotency receipts.
 func (s *Store) RecoverRevisionDeliveries(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -521,6 +667,14 @@ func (s *Store) RecoverRevisionDeliveries(ctx context.Context) error {
 	if err != nil || !exists {
 		return err
 	}
+	ids, err := loadInProgressDeliveryIDsTx(ctx, tx)
+	if err != nil || len(ids) == 0 {
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.ExecContext(ctx, `UPDATE request_delivery_attempts
  SET state='unknown', unknown_reason=?, finished_at=?
@@ -531,6 +685,15 @@ func (s *Store) RecoverRevisionDeliveries(ctx context.Context) error {
  SET state='unknown', active_attempt_id='', unknown_reason=?, version=version+1, updated_at=?, finished_at=?
  WHERE state='in_progress'`, domain.RevisionDeliveryUnknownDaemonRestart, now, now); err != nil {
 		return err
+	}
+	for _, id := range ids {
+		updated, err := loadRevisionDeliveryByIDTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if err := saveDeliveryOutcomeReceiptTx(ctx, tx, id, updated); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -576,6 +739,7 @@ func (s *Store) ListRevisionDeliveries(ctx context.Context, requestID string, af
 	page := RevisionDeliveryPage{
 		InstanceID: instanceID,
 		Deliveries: []domain.RevisionDelivery{},
+		NextAfter:  after,
 	}
 	for rows.Next() {
 		d, err := scanRevisionDelivery(rows)
@@ -719,9 +883,12 @@ func (s *Store) ResolveRevisionDelivery(ctx context.Context, requestID, delivery
 	return res, tx.Commit()
 }
 
-func validateDeliveryInputIDs(requestID string, action domain.DeliveryAction, expectedRevision string) error {
+func validateDeliveryInputIDs(requestID, idempotencyKey string, action domain.DeliveryAction, expectedRevision string) error {
 	if !observerUUID(requestID) {
 		return domain.Invalid("canonical request UUID required")
+	}
+	if !observerUUID(idempotencyKey) {
+		return domain.Invalid("canonical idempotency UUID required")
 	}
 	if !domain.ValidDeliveryAction(action) {
 		return domain.Invalid("unsupported delivery action")

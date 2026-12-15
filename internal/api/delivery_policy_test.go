@@ -57,15 +57,21 @@ func (r *apiTestDeliveryRecipient) setFail(err error) {
 
 func runAPIGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
+	gitHome := t.TempDir()
 	// #nosec G204 -- Test helper invokes git with fixed subcommands against a temporary repository.
 	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + gitHome,
+		"XDG_CONFIG_HOME=" + filepath.Join(gitHome, "config"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_AUTHOR_NAME=Artel Test",
 		"GIT_AUTHOR_EMAIL=artel-test@example.invalid",
 		"GIT_COMMITTER_NAME=Artel Test",
 		"GIT_COMMITTER_EMAIL=artel-test@example.invalid",
-	)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -320,5 +326,176 @@ func verifyHTTPLostResponseAndProductionLocalOnly(
 		doAPIRequestWithAuth(t, prodH, http.MethodGet, "/v1/projects/"+projectID+"/readiness", "", "", deliveryTestOwnerToken, "", http.StatusOK))
 	if report.DeliveryBoundary.Scope != domain.RuntimeDeliveryScopeLocal || !slices.Contains(report.DeliveryBoundary.Disallowed, "git_push") {
 		t.Fatalf("readiness must truthfully report local-only runtime delivery boundary: %+v", report.DeliveryBoundary)
+	}
+}
+
+func TestDeliveryPolicyHTTPIdempotencyReplayConflictsAndConcurrency(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dataDir, "artel.sqlite")
+	s, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ws := app.NewRequestWorkspaces(s, dataDir)
+	recipient := &apiTestDeliveryRecipient{}
+	h := Protect(deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, WithRequestWorkspaces(ws), WithRevisionDelivery(app.NewRevisionDeliveryService(s, ws, recipient))))
+	projectID, requestID, _, verifiedRev, _ := setupClosedAPIRequest(t, s, h, initAPIGitRepo(t), "Test HTTP idempotency")
+
+	doAPIRequestWithAuth(t, h, http.MethodPut, "/v1/projects/"+projectID+"/delivery-policy",
+		`{"expected_version":0,"publish_branch":true,"create_pull_request":true,"merge_target_branch":true}`,
+		uuid.NewV4().String(), deliveryTestOwnerToken, "", http.StatusOK)
+
+	// 1. not_applied: same key replays saved not_applied receipt with 0 extra calls;
+	// reusing key for another allowed action gives 409; new key executes and succeeds.
+	notAppliedKey := uuid.NewV4().String()
+	recipient.setFail(&app.DeliveryNotAppliedError{Reason: "pre_dispatch_rejected"})
+	pubBody := `{"action":"publish_branch","revision":` + jsonQuote(t, verifiedRev) + `}`
+	firstNA := doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries", pubBody, notAppliedKey, deliveryTestOwnerToken, "", http.StatusOK)
+	recipient.setFail(nil)
+	replayNA := doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries", pubBody, notAppliedKey, deliveryTestOwnerToken, "", http.StatusOK)
+	if string(replayNA) != string(firstNA) || mustUnmarshalJSON[domain.RevisionDelivery](t, replayNA).State != domain.RevisionDeliveryStateNotApplied || recipient.count() != 1 {
+		t.Fatalf("expected verbatim not_applied replay with count=1, got %s count=%d", replayNA, recipient.count())
+	}
+	doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries",
+		`{"action":"create_pull_request","revision":`+jsonQuote(t, verifiedRev)+`}`, notAppliedKey, deliveryTestOwnerToken, "", http.StatusConflict)
+	if recipient.count() != 1 {
+		t.Fatalf("mismatched body on reused key must make 0 calls, got %d", recipient.count())
+	}
+
+	// 2. succeeded: new key runs publish_branch, same key replays succeeded verbatim,
+	// different body with same key gives 409.
+	succKey := uuid.NewV4().String()
+	firstSucc := doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries", pubBody, succKey, deliveryTestOwnerToken, "", http.StatusOK)
+	replaySucc := doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries", pubBody, succKey, deliveryTestOwnerToken, "", http.StatusOK)
+	if string(replaySucc) != string(firstSucc) || mustUnmarshalJSON[domain.RevisionDelivery](t, replaySucc).State != domain.RevisionDeliveryStateSucceeded || recipient.count() != 2 {
+		t.Fatalf("expected verbatim succeeded replay with count=2, got %s count=%d", replaySucc, recipient.count())
+	}
+	doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries",
+		`{"action":"create_pull_request","revision":`+jsonQuote(t, verifiedRev)+`}`, succKey, deliveryTestOwnerToken, "", http.StatusConflict)
+
+	// 3. unknown + restart: same key replays unknown verbatim across daemon restart,
+	// different allowed action with same key gives 409.
+	verifyHTTPUnknownIdempotencyAcrossRestartAndConcurrency(t, s, dbPath, dataDir, h, recipient, requestID, verifiedRev)
+}
+
+func verifyHTTPUnknownIdempotencyAcrossRestartAndConcurrency(
+	t *testing.T,
+	s *store.Store,
+	dbPath, dataDir string,
+	h http.Handler,
+	recipient *apiTestDeliveryRecipient,
+	requestID, verifiedRev string,
+) {
+	t.Helper()
+	unkKey := uuid.NewV4().String()
+	prBody := `{"action":"create_pull_request","revision":` + jsonQuote(t, verifiedRev) + `}`
+	recipient.setFail(app.ErrDeliveryResponseLost)
+	firstUnk := doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries", prBody, unkKey, deliveryTestOwnerToken, "", http.StatusOK)
+	recipient.setFail(nil)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restarted.Close() }()
+	if err := restarted.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ws2 := app.NewRequestWorkspaces(restarted, dataDir)
+	h2 := Protect(deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), restarted, WithRequestWorkspaces(ws2), WithRevisionDelivery(app.NewRevisionDeliveryService(restarted, ws2, recipient))))
+
+	replayUnk := doAPIRequestWithAuth(t, h2, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries", prBody, unkKey, deliveryTestOwnerToken, "", http.StatusOK)
+	if string(replayUnk) != string(firstUnk) || recipient.count() != 3 {
+		t.Fatalf("expected verbatim unknown replay across restart with count=3, got %s count=%d", replayUnk, recipient.count())
+	}
+	doAPIRequestWithAuth(t, h2, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries",
+		`{"action":"merge_target_branch","revision":`+jsonQuote(t, verifiedRev)+`}`, unkKey, deliveryTestOwnerToken, "", http.StatusConflict)
+
+	// 4. Concurrent HTTP requests on merge_target_branch (same key) execute target strictly once.
+	mergeKey := uuid.NewV4().String()
+	mergeBody := `{"action":"merge_target_branch","revision":` + jsonQuote(t, verifiedRev) + `}`
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries", bytes.NewBufferString(mergeBody))
+			req.Host = "127.0.0.1:7331"
+			req.Header.Set("Authorization", "Bearer "+deliveryTestOwnerToken)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", mergeKey)
+			w := httptest.NewRecorder()
+			h2.ServeHTTP(w, req)
+			codes[idx] = w.Code
+		}(i)
+	}
+	wg.Wait()
+	if recipient.count() != 4 {
+		t.Fatalf("concurrent same-key deliveries must invoke target strictly once (total count=4), got %d codes=%v", recipient.count(), codes)
+	}
+	for _, c := range codes {
+		if c != http.StatusOK && c != http.StatusConflict {
+			t.Fatalf("unexpected concurrent HTTP status %d (codes=%v)", c, codes)
+		}
+	}
+}
+
+func TestCreateRequestStrictNestedDeliveryLimit(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	ws := app.NewRequestWorkspaces(s, dataDir)
+	h := Protect(deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, WithRequestWorkspaces(ws)))
+	repoDir := initAPIGitRepo(t)
+	proj := mustUnmarshalJSON[domain.Project](t, doAPIRequestWithAuth(t, h, http.MethodPost, "/v1/projects",
+		`{"name":"StrictLimit","root_path":`+jsonQuote(t, repoDir)+`}`, uuid.NewV4().String(), deliveryTestOwnerToken, "", http.StatusCreated))
+	doAPIRequestWithAuth(t, h, http.MethodPut, "/v1/projects/"+proj.ID+"/delivery-policy",
+		`{"expected_version":0,"publish_branch":true,"create_pull_request":true}`, uuid.NewV4().String(), deliveryTestOwnerToken, "", http.StatusOK)
+
+	badLimits := []string{
+		`{"publish_branch":false,"publish_branch":true}`,
+		`{"PUBLISH_BRANCH":true}`,
+		`{"publish_branch":false,"PUBLISH_BRANCH":true}`,
+		`{"publish_branch":null}`,
+		`{"unknown_flag":true}`,
+		`{"publish_branch":"true"}`,
+		`{"publish_branch":1}`,
+		`[]`,
+		`true`,
+		`null`,
+	}
+	for _, bad := range badLimits {
+		body := `{"project_id":` + jsonQuote(t, proj.ID) + `,"goal":"Strict JSON check","delivery_limit":` + bad + `}`
+		doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests", body, uuid.NewV4().String(), deliveryTestOwnerToken, "", http.StatusBadRequest)
+	}
+
+	// Confirm ZERO requests were created by any rejected payload.
+	listRaw := doAPIRequestWithAuth(t, h, http.MethodGet, "/acp/v1/requests?project_id="+proj.ID, "", "", deliveryTestOwnerToken, "", http.StatusOK)
+	var page store.RequestPage
+	if err := json.Unmarshal(listRaw, &page); err != nil || len(page.Items) != 0 {
+		t.Fatalf("rejected delivery_limit payloads must create 0 requests, got %s err=%v", listRaw, err)
+	}
+
+	// Valid strict narrowing succeeds and applies cleanly.
+	validBody := `{"project_id":` + jsonQuote(t, proj.ID) + `,"goal":"Valid narrowing","delivery_limit":{"publish_branch":true,"create_pull_request":false}}`
+	req := mustUnmarshalJSON[domain.Request](t, doAPIRequestWithAuth(t, h, http.MethodPost, "/acp/v1/requests", validBody, uuid.NewV4().String(), deliveryTestOwnerToken, "", http.StatusOK))
+	pol := mustUnmarshalJSON[domain.RequestDeliveryPolicy](t, doAPIRequestWithAuth(t, h, http.MethodGet, "/acp/v1/requests/"+req.ID+"/delivery-policy", "", "", deliveryTestOwnerToken, "", http.StatusOK))
+	if !pol.Effective.PublishBranch || pol.Effective.CreatePullRequest {
+		t.Fatalf("expected valid delivery_limit narrowing applied, got %+v", pol)
 	}
 }

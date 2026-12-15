@@ -71,17 +71,19 @@ var deliveryPolicySchema string
 const schemaVersion = 19
 
 type Store struct {
-	db              *sql.DB
-	dataDir         string
-	observerMu      sync.Mutex
-	observerClock   func() time.Time
-	observerSeen    map[string]time.Time
-	deliveryMu      sync.Mutex
-	deliveryReadyMu sync.Mutex
-	deliveryReady   map[string]time.Time
-	acpMu           sync.Mutex
-	acpClock        func() time.Time
-	acpRetryPolicy  ACPSetupRetryPolicy
+	db                  *sql.DB
+	dataDir             string
+	observerMu          sync.Mutex
+	observerClock       func() time.Time
+	observerSeen        map[string]time.Time
+	deliveryMu          sync.Mutex
+	deliveryReadyMu     sync.Mutex
+	deliveryReady       map[string]time.Time
+	acpMu               sync.Mutex
+	acpClock            func() time.Time
+	acpRetryPolicy      ACPSetupRetryPolicy
+	deliveryPolicyMu    sync.Mutex
+	deliveryPolicyLocks map[string]chan struct{}
 }
 
 type Snapshot struct {
@@ -144,13 +146,14 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{
-		db:             db,
-		dataDir:        filepath.Dir(absolute),
-		observerClock:  time.Now,
-		observerSeen:   make(map[string]time.Time),
-		deliveryReady:  make(map[string]time.Time),
-		acpClock:       time.Now,
-		acpRetryPolicy: DefaultACPSetupRetryPolicy(),
+		db:                  db,
+		dataDir:             filepath.Dir(absolute),
+		observerClock:       time.Now,
+		observerSeen:        make(map[string]time.Time),
+		deliveryReady:       make(map[string]time.Time),
+		acpClock:            time.Now,
+		acpRetryPolicy:      DefaultACPSetupRetryPolicy(),
+		deliveryPolicyLocks: make(map[string]chan struct{}),
 	}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()

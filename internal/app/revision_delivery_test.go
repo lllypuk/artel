@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
@@ -54,17 +55,28 @@ func (r *recordingTestRecipient) snapshot() []app.DeliveryTargetRequest {
 	return slices.Clone(r.calls)
 }
 
+func isolatedGitEnv(t *testing.T) []string {
+	t.Helper()
+	gitHome := t.TempDir()
+	return []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + gitHome,
+		"XDG_CONFIG_HOME=" + filepath.Join(gitHome, "config"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_AUTHOR_NAME=Artel Test",
+		"GIT_AUTHOR_EMAIL=artel-test@example.invalid",
+		"GIT_COMMITTER_NAME=Artel Test",
+		"GIT_COMMITTER_EMAIL=artel-test@example.invalid",
+	}
+}
+
 func runDeliveryGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	// #nosec G204 -- Test helper invokes git with fixed arguments against temporary test repositories.
 	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME=Artel Test",
-		"GIT_AUTHOR_EMAIL=artel-test@example.invalid",
-		"GIT_COMMITTER_NAME=Artel Test",
-		"GIT_COMMITTER_EMAIL=artel-test@example.invalid",
-	)
+	cmd.Env = isolatedGitEnv(t)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
@@ -221,6 +233,9 @@ func boolPtr(v bool) *bool { return &v }
 
 func assertDeliverError(t *testing.T, svc *app.RevisionDeliveryService, in app.DeliverRevisionInput, wantCode string) {
 	t.Helper()
+	if in.IdempotencyKey == "" {
+		in.IdempotencyKey = uuid.NewV4().String()
+	}
 	_, err := svc.Deliver(t.Context(), in)
 	var dErr *domain.Error
 	if !errors.As(err, &dErr) || dErr.Code != wantCode {
@@ -275,7 +290,7 @@ func TestRevisionDeliveryPolicyBoundariesAndTestRecipient(t *testing.T) {
 
 	// 5. Allowed publish_branch succeeds once with exact verified revision binding.
 	rec, err := deliverySvc.Deliver(t.Context(), app.DeliverRevisionInput{
-		Actor: domain.RequestOwner, RequestID: env.requestID, Action: domain.DeliveryActionPublishBranch, Revision: env.verifiedRev,
+		Actor: domain.RequestOwner, RequestID: env.requestID, IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionPublishBranch, Revision: env.verifiedRev,
 	})
 	if err != nil {
 		t.Fatalf("allowed publish_branch failed: %v", err)
@@ -325,30 +340,17 @@ func TestRevisionDeliveryRevocationAndTamperRefuseWithZeroCalls(t *testing.T) {
 	}
 
 	// Stale request permission must NOT expand revoked project policy -> 0 calls.
-	_, err := deliverySvc.Deliver(t.Context(), app.DeliverRevisionInput{
-		Actor:     domain.RequestOwner,
-		RequestID: env.requestID,
-		Action:    domain.DeliveryActionPublishBranch,
-		Revision:  env.verifiedRev,
-	})
-	var dErr *domain.Error
-	if !errors.As(err, &dErr) || dErr.Code != "forbidden" {
-		t.Fatalf("expected forbidden after revocation, got %v", err)
-	}
+	assertDeliverError(t, deliverySvc, app.DeliverRevisionInput{
+		Actor: domain.RequestOwner, RequestID: env.requestID, Action: domain.DeliveryActionPublishBranch, Revision: env.verifiedRev,
+	}, "forbidden")
 	if recipient.count() != 0 {
 		t.Fatalf("revoked policy must make 0 recipient calls, got %d", recipient.count())
 	}
 
 	// Wrong revision SHA for allowed create_pull_request -> conflict, 0 calls.
-	_, err = deliverySvc.Deliver(t.Context(), app.DeliverRevisionInput{
-		Actor:     domain.RequestOwner,
-		RequestID: env.requestID,
-		Action:    domain.DeliveryActionCreatePullRequest,
-		Revision:  strings.Repeat("a", 40),
-	})
-	if !errors.As(err, &dErr) || dErr.Code != "conflict" {
-		t.Fatalf("expected conflict on substituted revision SHA, got %v", err)
-	}
+	assertDeliverError(t, deliverySvc, app.DeliverRevisionInput{
+		Actor: domain.RequestOwner, RequestID: env.requestID, Action: domain.DeliveryActionCreatePullRequest, Revision: strings.Repeat("a", 40),
+	}, "conflict")
 	if recipient.count() != 0 {
 		t.Fatalf("substituted SHA must make 0 recipient calls, got %d", recipient.count())
 	}
@@ -362,15 +364,9 @@ func TestRevisionDeliveryRevocationAndTamperRefuseWithZeroCalls(t *testing.T) {
 
 	// Even when caller passes the original verifiedRev, live Git verification
 	// detects branch substitution and refuses BEFORE calling recipient -> 0 calls!
-	_, err = deliverySvc.Deliver(t.Context(), app.DeliverRevisionInput{
-		Actor:     domain.RequestOwner,
-		RequestID: env.requestID,
-		Action:    domain.DeliveryActionCreatePullRequest,
-		Revision:  env.verifiedRev,
-	})
-	if !errors.As(err, &dErr) || dErr.Code != "conflict" {
-		t.Fatalf("expected conflict after post-close branch tamper, got %v", err)
-	}
+	assertDeliverError(t, deliverySvc, app.DeliverRevisionInput{
+		Actor: domain.RequestOwner, RequestID: env.requestID, Action: domain.DeliveryActionCreatePullRequest, Revision: env.verifiedRev,
+	}, "conflict")
 	if recipient.count() != 0 {
 		t.Fatalf("post-close tampered branch must make 0 recipient calls, got %d", recipient.count())
 	}
@@ -389,8 +385,9 @@ func TestRevisionDeliveryLostResponseAndRestartPreventDuplicates(t *testing.T) {
 			return app.DeliveryTargetReceipt{}, app.ErrDeliveryResponseLost
 		},
 	}
+	pubKey := uuid.NewV4().String()
 	rec, err := app.NewRevisionDeliveryService(env.store, env.workspaces, recipient).Deliver(t.Context(), app.DeliverRevisionInput{
-		Actor: domain.RequestOwner, RequestID: env.requestID, Action: domain.DeliveryActionPublishBranch, Revision: env.verifiedRev,
+		Actor: domain.RequestOwner, RequestID: env.requestID, IdempotencyKey: pubKey, Action: domain.DeliveryActionPublishBranch, Revision: env.verifiedRev,
 	})
 	var uncertain *app.DeliveryUncertainError
 	if !errors.As(err, &uncertain) || rec.State != domain.RevisionDeliveryStateUnknown || rec.UnknownReason != domain.RevisionDeliveryUnknownResponseLost {
@@ -404,8 +401,9 @@ func TestRevisionDeliveryLostResponseAndRestartPreventDuplicates(t *testing.T) {
 			return app.DeliveryTargetReceipt{ExternalRef: "pr-42"}, nil
 		},
 	}
+	prKey := uuid.NewV4().String()
 	_, _ = app.NewRevisionDeliveryService(env.store, env.workspaces, prRecipient).Deliver(t.Context(), app.DeliverRevisionInput{
-		Actor: domain.RequestOwner, RequestID: env.requestID, Action: domain.DeliveryActionCreatePullRequest, Revision: env.verifiedRev,
+		Actor: domain.RequestOwner, RequestID: env.requestID, IdempotencyKey: prKey, Action: domain.DeliveryActionCreatePullRequest, Revision: env.verifiedRev,
 	})
 	if recipient.count() != 1 || prRecipient.count() != 1 {
 		t.Fatalf("expected 1 call each before restart, got pub=%d pr=%d", recipient.count(), prRecipient.count())
@@ -482,10 +480,11 @@ func TestLocalOnlyModeAndReadinessRemainTruthfulWhenPolicyEnabled(t *testing.T) 
 		t.Fatal("production service must not report an enabled external target")
 	}
 	_, err := prodSvc.Deliver(t.Context(), app.DeliverRevisionInput{
-		Actor:     domain.RequestOwner,
-		RequestID: env.requestID,
-		Action:    domain.DeliveryActionPublishBranch,
-		Revision:  env.verifiedRev,
+		Actor:          domain.RequestOwner,
+		RequestID:      env.requestID,
+		IdempotencyKey: uuid.NewV4().String(),
+		Action:         domain.DeliveryActionPublishBranch,
+		Revision:       env.verifiedRev,
 	})
 	var dErr *domain.Error
 	if !errors.As(err, &dErr) || dErr.Code != "conflict" {
@@ -510,5 +509,87 @@ func TestLocalOnlyModeAndReadinessRemainTruthfulWhenPolicyEnabled(t *testing.T) 
 		if !slices.Contains(report.DeliveryBoundary.Disallowed, disallowed) {
 			t.Fatalf("readiness must still report %q disallowed in local pilot, got %+v", disallowed, report.DeliveryBoundary)
 		}
+	}
+}
+
+func TestRevisionDeliverySerializationAgainstConcurrentRevocationAndBranchMove(t *testing.T) {
+	env := setupVerifiedClosedRequest(t, "Verify locks held through target dispatch without open SQLite tx")
+	if _, err := env.store.SetProjectDeliveryPolicy(t.Context(), env.projectID, uuid.NewV4().String(), store.SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolPtr(true), CreatePullRequest: boolPtr(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	recipient := &recordingTestRecipient{
+		hook: func(_ context.Context, req app.DeliveryTargetRequest) (app.DeliveryTargetReceipt, error) {
+			close(entered)
+			<-release
+			return app.DeliveryTargetReceipt{ExternalRef: "branch:" + req.VerifiedRevision[:12]}, nil
+		},
+	}
+	deliverySvc := app.NewRevisionDeliveryService(env.store, env.workspaces, recipient)
+
+	deliverDone := make(chan error, 1)
+	go func() {
+		_, err := deliverySvc.Deliver(t.Context(), app.DeliverRevisionInput{
+			Actor:          domain.RequestOwner,
+			RequestID:      env.requestID,
+			IdempotencyKey: uuid.NewV4().String(),
+			Action:         domain.DeliveryActionPublishBranch,
+			Revision:       env.verifiedRev,
+		})
+		deliverDone <- err
+	}()
+	<-entered
+
+	// 1. SQLite must NOT hold an open write transaction while recipient runs.
+	page, err := env.store.ListRevisionDeliveries(t.Context(), env.requestID, 0, 10)
+	if err != nil || len(page.Deliveries) != 1 || page.Deliveries[0].State != domain.RevisionDeliveryStateInProgress {
+		t.Fatalf("expected readable in_progress record during target call, got %+v err=%v", page, err)
+	}
+
+	// 2. Concurrent Git branch movement MUST fail because WithLockedTip holds the ref lock.
+	if err := os.WriteFile(filepath.Join(env.worktreeDir, "race.txt"), []byte("race\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runDeliveryGit(t, env.worktreeDir, "add", "race.txt")
+	// #nosec G204 -- Test invokes git commit with fixed args to verify WithLockedTip ref lock.
+	raceCommit := exec.CommandContext(t.Context(), "git", "commit", "-m", "concurrent move during delivery")
+	raceCommit.Dir = env.worktreeDir
+	raceCommit.Env = isolatedGitEnv(t)
+	if out, commitErr := raceCommit.CombinedOutput(); commitErr == nil {
+		t.Fatalf("expected git commit to fail while WithLockedTip holds ref lock, output=%s", out)
+	}
+
+	// 3. Concurrent policy revocation MUST wait until target.Deliver finishes.
+	revokeDone := make(chan error, 1)
+	go func() {
+		_, revErr := env.store.SetProjectDeliveryPolicy(t.Context(), env.projectID, uuid.NewV4().String(), store.SetProjectDeliveryPolicyInput{
+			ExpectedVersion: 1, CreatePullRequest: boolPtr(false),
+		})
+		revokeDone <- revErr
+	}()
+	select {
+	case revErr := <-revokeDone:
+		t.Fatalf("policy revocation finished while delivery target was still executing (err=%v)", revErr)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-deliverDone; err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+	if err := <-revokeDone; err != nil {
+		t.Fatalf("revocation failed after delivery release: %v", err)
+	}
+
+	// Subsequent delivery of revoked create_pull_request fails forbidden with 0 calls.
+	assertDeliverError(t, deliverySvc, app.DeliverRevisionInput{
+		Actor: domain.RequestOwner, RequestID: env.requestID, Action: domain.DeliveryActionCreatePullRequest, Revision: env.verifiedRev,
+	}, "forbidden")
+	if recipient.count() != 1 {
+		t.Fatalf("expected exactly 1 call total, got %d", recipient.count())
 	}
 }

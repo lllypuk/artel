@@ -2,8 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -164,7 +162,8 @@ func handleListRevisionDeliveries(w http.ResponseWriter, r *http.Request, s *sto
 }
 
 func handleDeliverRevision(w http.ResponseWriter, r *http.Request, svc *app.RevisionDeliveryService) {
-	if _, ok := requireOwnerNoQueryMutation(w, r); !ok {
+	m, ok := requireOwnerNoQueryMutation(w, r)
+	if !ok {
 		return
 	}
 	reqID := r.PathValue("request")
@@ -180,28 +179,14 @@ func handleDeliverRevision(w http.ResponseWriter, r *http.Request, svc *app.Revi
 	defer cancel()
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
 
-	delivery, err := svc.Deliver(ctx, app.DeliverRevisionInput{
-		Actor:     domain.RequestOwner,
-		RequestID: reqID,
-		Action:    dto.Action,
-		Revision:  dto.Revision,
+	res, err := svc.DeliverResult(ctx, app.DeliverRevisionInput{
+		Actor:          domain.RequestOwner,
+		RequestID:      reqID,
+		IdempotencyKey: m.Key,
+		Action:         dto.Action,
+		Revision:       dto.Revision,
 	})
-	if err != nil {
-		var uncertain *app.DeliveryUncertainError
-		var notApplied *app.DeliveryNotAppliedError
-		if errors.As(err, &uncertain) || errors.As(err, &notApplied) {
-			data, marshalErr := json.Marshal(delivery)
-			if marshalErr != nil {
-				publicError(w, marshalErr)
-				return
-			}
-			send(w, http.StatusOK, data)
-			return
-		}
-		publicError(w, err)
-		return
-	}
-	sendJSONValue(w, delivery, nil)
+	sendStoreResult(w, res, err)
 }
 
 func handleGetRevisionDelivery(w http.ResponseWriter, r *http.Request, s *store.Store) {

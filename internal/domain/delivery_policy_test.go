@@ -2,6 +2,7 @@ package domain
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -67,5 +68,36 @@ func TestDeliveryPermissionsDefaultAndNarrowing(t *testing.T) {
 	}
 	if !slices.Equal(clampedAfterRevoke, []DeliveryAction{DeliveryActionPublishBranch}) {
 		t.Fatalf("expected publish_branch clamped after project revocation, got %v", clampedAfterRevoke)
+	}
+}
+
+func TestBuildRevisionDeliveryRecoveryGuideDistinguishesInProgressAndUnknown(t *testing.T) {
+	inProg := BuildRevisionDeliveryRecoveryGuide(RevisionDelivery{
+		ID:               "11111111-1111-4111-8111-111111111111",
+		RequestID:        "22222222-2222-4222-8222-222222222222",
+		Action:           DeliveryActionPublishBranch,
+		VerifiedRevision: strings.Repeat("a", 40),
+		Branch:           "artel/request/22222222-2222-4222-8222-222222222222",
+		State:            RevisionDeliveryStateInProgress,
+	})
+	if inProg == nil || inProg.State != RevisionDeliveryStateInProgress {
+		t.Fatalf("expected in_progress guide, got %+v", inProg)
+	}
+	joinedInProg := strings.Join(inProg.Steps, "\n")
+	if !strings.Contains(joinedInProg, "only permitted once the delivery state is unknown") || strings.Contains(joinedInProg, "confirm_succeeded") {
+		t.Fatalf("in_progress guide should instruct waiting and not offer resolve actions: %+v", inProg.Steps)
+	}
+
+	unknown := BuildRevisionDeliveryRecoveryGuide(RevisionDelivery{
+		ID:               "11111111-1111-4111-8111-111111111111",
+		RequestID:        "22222222-2222-4222-8222-222222222222",
+		Action:           DeliveryActionPublishBranch,
+		VerifiedRevision: strings.Repeat("a", 40),
+		Branch:           "artel/request/22222222-2222-4222-8222-222222222222",
+		State:            RevisionDeliveryStateUnknown,
+		UnknownReason:    RevisionDeliveryUnknownResponseLost,
+	})
+	if unknown == nil || !strings.Contains(strings.Join(unknown.Steps, "\n"), "confirm_succeeded") {
+		t.Fatalf("unknown guide must include reconciliation commands: %+v", unknown)
 	}
 }

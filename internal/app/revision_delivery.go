@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -81,10 +82,11 @@ type DeliveryTarget interface {
 // DeliverRevisionInput specifies one owner-initiated delivery request for a
 // closed request's verified revision.
 type DeliverRevisionInput struct {
-	Actor     string
-	RequestID string
-	Action    domain.DeliveryAction
-	Revision  string
+	Actor          string
+	RequestID      string
+	IdempotencyKey string
+	Action         domain.DeliveryAction
+	Revision       string
 }
 
 // RevisionDeliveryService enforces project/request delivery boundaries,
@@ -116,68 +118,147 @@ func (s *RevisionDeliveryService) HasExternalTarget() bool {
 }
 
 // Deliver evaluates fresh permissions and verified-revision integrity, commits
-// a write-ahead in_progress record under the verified Git tip lock, invokes the
-// configured target once, and persists the resulting durable outcome.
+// a write-ahead in_progress record under the project lock, Git tip lock, and
+// per-project policy lock (with no SQLite transaction open during target work),
+// invokes the configured target once while holding those locks, and persists
+// the resulting durable outcome and idempotency receipt.
 func (s *RevisionDeliveryService) Deliver(ctx context.Context, in DeliverRevisionInput) (domain.RevisionDelivery, error) {
+	res, delivery, err := s.deliver(ctx, in)
+	if res != nil {
+		var replayed domain.RevisionDelivery
+		if unmarshalErr := json.Unmarshal(res.Body, &replayed); unmarshalErr != nil {
+			return domain.RevisionDelivery{}, unmarshalErr
+		}
+		return replayed, nil
+	}
+	return delivery, err
+}
+
+// DeliverResult executes Deliver and returns the wire HTTP receipt (preserving
+// verbatim bytes on idempotent replay and returning HTTP 200 with the durable
+// RevisionDelivery record on succeeded, unknown, or not_applied outcomes).
+func (s *RevisionDeliveryService) DeliverResult(ctx context.Context, in DeliverRevisionInput) (store.Result, error) {
+	replay, delivery, err := s.deliver(ctx, in)
+	if replay != nil {
+		return *replay, nil
+	}
+	if err != nil {
+		var uncertain *DeliveryUncertainError
+		var notApplied *DeliveryNotAppliedError
+		if !errors.As(err, &uncertain) && !errors.As(err, &notApplied) {
+			return store.Result{}, err
+		}
+	}
+	body, marshalErr := json.Marshal(delivery)
+	if marshalErr != nil {
+		return store.Result{}, marshalErr
+	}
+	return store.Result{Status: 200, Body: body}, nil
+}
+
+func (s *RevisionDeliveryService) deliver(ctx context.Context, in DeliverRevisionInput) (*store.Result, domain.RevisionDelivery, error) {
 	if in.Actor != domain.RequestOwner {
-		return domain.RevisionDelivery{}, &domain.Error{
+		return nil, domain.RevisionDelivery{}, &domain.Error{
 			Code:    "forbidden",
 			Message: "owner credential required for revision delivery",
 		}
 	}
 	plan, err := s.store.PrepareRevisionDelivery(ctx, store.PrepareRevisionDeliveryInput{
 		RequestID:        in.RequestID,
+		IdempotencyKey:   in.IdempotencyKey,
 		Action:           in.Action,
 		ExpectedRevision: in.Revision,
 	})
 	if err != nil {
-		return domain.RevisionDelivery{}, err
+		return nil, domain.RevisionDelivery{}, err
+	}
+	if plan.Replay != nil {
+		return plan.Replay, domain.RevisionDelivery{}, nil
 	}
 	if s.target == nil {
-		return domain.RevisionDelivery{}, domain.Conflict("external delivery is disabled in local-only mode")
+		return nil, domain.RevisionDelivery{}, domain.Conflict("external delivery is disabled in local-only mode")
 	}
 
-	var claimed store.ClaimedRevisionDelivery
-	err = s.workspaces.WithVerifiedDeliveryTarget(ctx, plan.Workspace, plan.VerifiedRevision, plan.Cards, func(verified worktree.VerifiedWorkspace) error {
-		var beginErr error
-		claimed, beginErr = s.store.BeginRevisionDelivery(ctx, store.BeginRevisionDeliveryInput{
-			RequestID:         in.RequestID,
-			Action:            in.Action,
-			ExpectedRevision:  in.Revision,
-			ExpectedWorkspace: verified.Binding,
+	return s.executeLockedDelivery(ctx, in, plan)
+}
+
+func (s *RevisionDeliveryService) executeLockedDelivery(
+	ctx context.Context,
+	in DeliverRevisionInput,
+	plan store.RevisionDeliveryPlan,
+) (*store.Result, domain.RevisionDelivery, error) {
+	var (
+		replayed *store.Result
+		outcome  domain.RevisionDelivery
+		outErr   error
+	)
+
+	// Hold the project workspace lock, Git ref tip lock, and per-project policy
+	// mutation lock through BeginRevisionDelivery, target dispatch, and outcome
+	// persistence so neither a concurrent policy revocation nor a branch move
+	// can race with delivery, and concurrent same-key callers see the committed
+	// receipt. BeginRevisionDelivery commits and closes its SQLite transaction
+	// before s.target.Deliver runs, avoiding any open SQLite transaction during I/O.
+	lockErr := s.workspaces.WithVerifiedDeliveryTarget(ctx, plan.Workspace, plan.VerifiedRevision, plan.Cards, func(verified worktree.VerifiedWorkspace) error {
+		return s.store.WithDeliveryPolicyLock(ctx, plan.ProjectID, func() error {
+			claimed, beginErr := s.store.BeginRevisionDelivery(ctx, store.BeginRevisionDeliveryInput{
+				RequestID:         in.RequestID,
+				IdempotencyKey:    in.IdempotencyKey,
+				Action:            in.Action,
+				ExpectedRevision:  in.Revision,
+				ExpectedWorkspace: verified.Binding,
+			})
+			if beginErr != nil {
+				return beginErr
+			}
+			if claimed.Replay != nil {
+				replayed = claimed.Replay
+				return nil
+			}
+			if ctx.Err() != nil {
+				updated, finErr := s.finishPersist(claimed.Delivery.ID, claimed.Attempt.ID, store.FinishRevisionDeliveryInput{
+					State:         domain.RevisionDeliveryStateNotApplied,
+					FailureReason: "cancelled_before_dispatch",
+				})
+				if finErr != nil {
+					outcome, outErr = claimed.Delivery, finErr
+					return nil
+				}
+				outcome, outErr = updated, &DeliveryNotAppliedError{Reason: "cancelled_before_dispatch", Err: ctx.Err()}
+				return nil
+			}
+			targetReq := DeliveryTargetRequest{
+				DeliveryID:       claimed.Delivery.ID,
+				AttemptID:        claimed.Attempt.ID,
+				ProjectID:        claimed.Delivery.ProjectID,
+				RequestID:        claimed.Delivery.RequestID,
+				Action:           claimed.Delivery.Action,
+				BaseRevision:     claimed.Delivery.BaseRevision,
+				VerifiedRevision: claimed.Delivery.VerifiedRevision,
+				Branch:           claimed.Delivery.Branch,
+				WorktreePath:     plan.Workspace.WorktreePath,
+				VerifiedCards:    claimed.Cards,
+				EffectivePolicy:  claimed.Policy.Effective,
+			}
+			receipt, callErr := s.target.Deliver(ctx, targetReq)
+			outcome, outErr = s.recordTargetOutcome(claimed, receipt, callErr)
+			return nil
 		})
-		return beginErr
 	})
-	if err != nil {
-		return domain.RevisionDelivery{}, err
+	if lockErr != nil {
+		return nil, domain.RevisionDelivery{}, lockErr
 	}
-
-	if ctx.Err() != nil {
-		updated, finErr := s.finishPersist(claimed.Delivery.ID, claimed.Attempt.ID, store.FinishRevisionDeliveryInput{
-			State:         domain.RevisionDeliveryStateNotApplied,
-			FailureReason: "cancelled_before_dispatch",
-		})
-		if finErr != nil {
-			return claimed.Delivery, finErr
-		}
-		return updated, ctx.Err()
+	if replayed != nil {
+		return replayed, domain.RevisionDelivery{}, nil
 	}
+	return nil, outcome, outErr
+}
 
-	targetReq := DeliveryTargetRequest{
-		DeliveryID:       claimed.Delivery.ID,
-		AttemptID:        claimed.Attempt.ID,
-		ProjectID:        claimed.Delivery.ProjectID,
-		RequestID:        claimed.Delivery.RequestID,
-		Action:           claimed.Delivery.Action,
-		BaseRevision:     claimed.Delivery.BaseRevision,
-		VerifiedRevision: claimed.Delivery.VerifiedRevision,
-		Branch:           claimed.Delivery.Branch,
-		WorktreePath:     plan.Workspace.WorktreePath,
-		VerifiedCards:    claimed.Cards,
-		EffectivePolicy:  claimed.Policy.Effective,
-	}
-
-	receipt, callErr := s.target.Deliver(ctx, targetReq)
+func (s *RevisionDeliveryService) recordTargetOutcome(
+	claimed store.ClaimedRevisionDelivery,
+	receipt DeliveryTargetReceipt,
+	callErr error,
+) (domain.RevisionDelivery, error) {
 	if callErr == nil {
 		updated, finErr := s.finishPersist(claimed.Delivery.ID, claimed.Attempt.ID, store.FinishRevisionDeliveryInput{
 			State:          domain.RevisionDeliveryStateSucceeded,

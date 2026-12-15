@@ -82,6 +82,7 @@ func assertPrepareForbidden(t *testing.T, s *Store, requestID, verifiedRev strin
 	for _, action := range actions {
 		_, err := s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
 			RequestID:        requestID,
+			IdempotencyKey:   uuid.NewV4().String(),
 			Action:           action,
 			ExpectedRevision: verifiedRev,
 		})
@@ -159,6 +160,7 @@ func TestDeliveryPolicyDefaultsNarrowingAndRevocationClamping(t *testing.T) {
 	}
 	if _, err := s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
 		RequestID:        requestID,
+		IdempotencyKey:   uuid.NewV4().String(),
 		Action:           domain.DeliveryActionPublishBranch,
 		ExpectedRevision: verifiedRev,
 	}); err != nil {
@@ -199,19 +201,23 @@ func TestRevisionDeliveryRecoveryFenceAndReconciliation(t *testing.T) {
 	}
 
 	assertBeginRejected(t, s, BeginRevisionDeliveryInput{
-		RequestID: requestID, Action: domain.DeliveryActionPublishBranch,
+		RequestID: requestID, IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionPublishBranch,
 		ExpectedRevision: "3333333333333333333333333333333333333333", ExpectedWorkspace: ws,
 	}, "conflict")
 
+	firstKey := uuid.NewV4().String()
 	validIn := BeginRevisionDeliveryInput{
-		RequestID: requestID, Action: domain.DeliveryActionPublishBranch,
+		RequestID: requestID, IdempotencyKey: firstKey, Action: domain.DeliveryActionPublishBranch,
 		ExpectedRevision: verifiedRev, ExpectedWorkspace: ws,
 	}
 	claimed, err := s.BeginRevisionDelivery(t.Context(), validIn)
 	if err != nil {
 		t.Fatalf("begin delivery: %v", err)
 	}
-	assertBeginRejected(t, s, validIn, "conflict")
+	assertBeginRejected(t, s, BeginRevisionDeliveryInput{
+		RequestID: requestID, IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionPublishBranch,
+		ExpectedRevision: verifiedRev, ExpectedWorkspace: ws,
+	}, "conflict")
 
 	// Simulate daemon crash/restart while in_progress.
 	if err := s.Close(); err != nil {
@@ -233,21 +239,40 @@ func TestRevisionDeliveryRecoveryFenceAndReconciliation(t *testing.T) {
 	if detail.Recovery == nil || detail.Recovery.VerifyRevision != verifiedRev {
 		t.Fatalf("expected recovery guide with verified revision, got %+v", detail.Recovery)
 	}
-	assertBeginRejected(t, restarted, validIn, "conflict")
 
-	if _, err := restarted.ResolveRevisionDelivery(t.Context(), requestID, claimed.Delivery.ID, uuid.NewV4().String(), ResolveRevisionDeliveryInput{
-		ExpectedVersion: detail.Delivery.Version,
+	// Same key after restart replays recovered unknown receipt; new key is blocked.
+	replayed, err := restarted.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
+		RequestID: requestID, IdempotencyKey: firstKey, Action: domain.DeliveryActionPublishBranch, ExpectedRevision: verifiedRev,
+	})
+	if err != nil || replayed.Replay == nil {
+		t.Fatalf("expected recovered unknown receipt replay for original key, got %+v err=%v", replayed, err)
+	}
+	assertBeginRejected(t, restarted, BeginRevisionDeliveryInput{
+		RequestID: requestID, IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionPublishBranch,
+		ExpectedRevision: verifiedRev, ExpectedWorkspace: ws,
+	}, "conflict")
+
+	verifyReconcileAndPaginationAfterRestart(t, restarted, requestID, claimed.Delivery.ID, detail.Delivery.Version, verifiedRev, ws)
+}
+
+func verifyReconcileAndPaginationAfterRestart(t *testing.T, s *Store, requestID, deliveryID string, version int64, verifiedRev string, ws RequestWorkspace) {
+	t.Helper()
+	if _, err := s.ResolveRevisionDelivery(t.Context(), requestID, deliveryID, uuid.NewV4().String(), ResolveRevisionDeliveryInput{
+		ExpectedVersion: version,
 		Resolution:      domain.RevisionDeliveryResolveConfirmNotApplied,
 		Reason:          "Verified remote repository does not contain the branch",
 	}); err != nil {
 		t.Fatalf("resolve confirm_not_applied: %v", err)
 	}
 
-	second, err := restarted.BeginRevisionDelivery(t.Context(), validIn)
+	second, err := s.BeginRevisionDelivery(t.Context(), BeginRevisionDeliveryInput{
+		RequestID: requestID, IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionPublishBranch,
+		ExpectedRevision: verifiedRev, ExpectedWorkspace: ws,
+	})
 	if err != nil {
 		t.Fatalf("second begin after confirm_not_applied: %v", err)
 	}
-	done, err := restarted.FinishRevisionDelivery(t.Context(), second.Delivery.ID, second.Attempt.ID, FinishRevisionDeliveryInput{
+	done, err := s.FinishRevisionDelivery(t.Context(), second.Delivery.ID, second.Attempt.ID, FinishRevisionDeliveryInput{
 		State:          domain.RevisionDeliveryStateSucceeded,
 		ExternalRef:    "refs/heads/artel/request/" + requestID,
 		OutcomeSummary: "published verified revision",
@@ -255,10 +280,53 @@ func TestRevisionDeliveryRecoveryFenceAndReconciliation(t *testing.T) {
 	if err != nil || done.State != domain.RevisionDeliveryStateSucceeded {
 		t.Fatalf("finish delivery: %+v err=%v", done, err)
 	}
-	assertBeginRejected(t, restarted, validIn, "conflict")
+	assertBeginRejected(t, s, BeginRevisionDeliveryInput{
+		RequestID: requestID, IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionPublishBranch,
+		ExpectedRevision: verifiedRev, ExpectedWorkspace: ws,
+	}, "conflict")
 
-	page, err := restarted.ListRevisionDeliveries(t.Context(), requestID, 0, 10)
+	page, err := s.ListRevisionDeliveries(t.Context(), requestID, 0, 10)
 	if err != nil || len(page.Deliveries) != 2 {
 		t.Fatalf("expected 2 delivery records, got %+v err=%v", page, err)
+	}
+	emptyPage, err := s.ListRevisionDeliveries(t.Context(), requestID, page.NextAfter, 10)
+	if err != nil || len(emptyPage.Deliveries) != 0 || emptyPage.NextAfter != page.NextAfter || emptyPage.HasMore {
+		t.Fatalf("empty page must preserve NextAfter=%d, got %+v err=%v", page.NextAfter, emptyPage, err)
+	}
+}
+
+func TestBeginRevisionDeliveryRejectsWithoutRowAfterRevocationBetweenPrepareAndBegin(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	projectID, requestID, verifiedRev, ws := setupClosedDeliveryRequest(t, s, "Revoke between prepare and begin")
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), projectID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	key := uuid.NewV4().String()
+	if _, err := s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
+		RequestID: requestID, IdempotencyKey: key, Action: domain.DeliveryActionPublishBranch, ExpectedRevision: verifiedRev,
+	}); err != nil {
+		t.Fatalf("prepare should succeed before revocation: %v", err)
+	}
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), projectID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 1, PublishBranch: boolVal(false),
+	}); err != nil {
+		t.Fatalf("revoke policy: %v", err)
+	}
+
+	assertBeginRejected(t, s, BeginRevisionDeliveryInput{
+		RequestID: requestID, IdempotencyKey: key, Action: domain.DeliveryActionPublishBranch,
+		ExpectedRevision: verifiedRev, ExpectedWorkspace: ws,
+	}, "forbidden")
+
+	page, err := s.ListRevisionDeliveries(t.Context(), requestID, 0, 10)
+	if err != nil || len(page.Deliveries) != 0 {
+		t.Fatalf("revoked BeginRevisionDelivery must not persist any row, got %+v err=%v", page, err)
 	}
 }

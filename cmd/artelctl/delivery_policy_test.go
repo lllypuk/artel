@@ -44,15 +44,21 @@ func (r *cliTestDeliveryRecipient) Deliver(_ context.Context, req app.DeliveryTa
 
 func runDeliveryPolicyGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
+	gitHome := t.TempDir()
 	// #nosec G204 -- Test helper invokes git with fixed subcommands against a temporary repository.
 	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + gitHome,
+		"XDG_CONFIG_HOME=" + filepath.Join(gitHome, "config"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_AUTHOR_NAME=Artel Test",
 		"GIT_AUTHOR_EMAIL=artel-test@example.invalid",
 		"GIT_COMMITTER_NAME=Artel Test",
 		"GIT_COMMITTER_EMAIL=artel-test@example.invalid",
-	)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -259,7 +265,7 @@ func verifyCLIUnknownReconciliationAndRevocation(t *testing.T, f *deliveryPolicy
 	t.Helper()
 	f.recipient.fail = app.ErrDeliveryResponseLost
 	unknownDel, _ := f.deliverySvc.Deliver(t.Context(), app.DeliverRevisionInput{
-		Actor: domain.RequestOwner, RequestID: requestID, Action: domain.DeliveryActionPublishBranch, Revision: verifiedRev,
+		Actor: domain.RequestOwner, RequestID: requestID, IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionPublishBranch, Revision: verifiedRev,
 	})
 	if unknownDel.State != domain.RevisionDeliveryStateUnknown {
 		t.Fatalf("expected unknown delivery, got %+v", unknownDel)

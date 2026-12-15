@@ -38,8 +38,8 @@
 2. **Актуальная политика из SQLite:** проект активен (не в архиве), `effective.Allows(action) == true` по текущим таблицам `project_delivery_policies` и `request_delivery_policies`. При запрете или отзыве — `forbidden`, ноль вызовов получателя.
 3. **Привязка к закрытому проверенному результату:** запрос в состоянии `done`, имеет `Result` с валидным SHA `Result.Revision`, переданный `revision` точно равен `Result.Revision`; при `review_required=true` последний раунд `request_reviews` имеет статус `passed` для этого запроса, `base_revision`, `Result.Revision` и версий всех карточек.
 4. **Наличие исполнителя:** при `target == nil` (штатный режим закрытого пилота) выполнение завершается fail-closed (`conflict`, ноль вызовов).
-5. **Живая проверка Git и удержание блокировки ветки:** через [`RequestWorkspaces.WithVerifiedDeliveryTarget`](../../internal/app/workspaces.go) под блокировкой корня проекта проверяется целостность worktree (inode/device/admin marker), совпадение `HEAD` и вершины ветки `artel/request/<id>` строго с `Result.Revision`, строгая принадлежность истории после `base_revision` и достижимость всех принятых карточек. Подмена SHA или несанкционированный коммит/amend после закрытия запроса отклоняются до вызова получателя (ноль вызовов).
-6. **Атомарная повторная проверка и write-ahead фиксация:** удерживая `WithLockedTip`, [`Store.BeginRevisionDelivery`](../../internal/store/delivery_policy.go) в одной немедленной транзакции SQLite заново проверяет права, результат, привязку worktree, ревью и отсутствие конкурирующей/неизвестной/завершённой поставки и фиксирует запись `in_progress` на диск **до** вызова `DeliveryTarget.Deliver`.
+5. **Живая проверка Git и удержание блокировок до завершения вызова:** через [`RequestWorkspaces.WithVerifiedDeliveryTarget`](../../internal/app/workspaces.go) под блокировкой корня проекта и блокировкой ссылки `WithLockedTip` проверяется целостность worktree (inode/device/admin marker), совпадение `HEAD` и вершины ветки `artel/request/<id>` строго с `Result.Revision`, строгая принадлежность истории после `base_revision` и достижимость всех принятых карточек. Подмена SHA или несанкционированный коммит/amend после закрытия запроса отклоняются до вызова получателя (ноль вызовов).
+6. **Сериализация политик и write-ahead фиксация без открытой SQLite-транзакции на время I/O:** внутри `WithVerifiedDeliveryTarget` и блокировки политик проекта [`Store.WithDeliveryPolicyLock`](../../internal/store/delivery_policy.go) (сериализующей `SetProjectDeliveryPolicy` и `SetRequestDeliveryPolicy`) вызывается [`Store.BeginRevisionDelivery`](../../internal/store/delivery_policy.go). Он в одной немедленной транзакции SQLite заново проверяет идемпотентность, актуальные права, результат, привязку worktree, ревью и отсутствие конкурирующей/неизвестной/завершённой поставки, фиксирует запись `in_progress` вместе с `idempotency_key`, `request_path` и `request_hash` и **закрывает транзакцию SQLite до вызова** `DeliveryTarget.Deliver`. Все три блокировки (корень проекта, Git tip `WithLockedTip`, блокировка политик проекта) удерживаются на всё время вызова получателя и фиксации исхода.
 
 ## Как хранится исход поставки
 
@@ -47,8 +47,10 @@
 
 - `project_delivery_policies` — текущие 4 разрешения проекта, `version`, `updated_at`.
 - `request_delivery_policies` — сужения на уровне запроса (`NULL` — следовать проекту, `0` — запрещено, `1` — разрешено в пределах текущей политики проекта), `version`, `updated_at`.
-- `request_deliveries` — долговечный журнал поставок проверенной ревизии (`id`, `request_id`, `project_id`, `action`, `verified_revision`, `base_revision`, `branch`, `state`, `version`, `attempt_count`, `active_attempt_id`, `project_policy_version`, `request_limit_version`, `external_ref`, `outcome_summary`, `unknown_reason`, `failure_reason`, `resolution`, `resolution_reason`, метки времени).
+- `request_deliveries` — долговечный журнал поставок проверенной ревизии (`id`, `request_id`, `project_id`, `idempotency_key`, `request_path`, `request_hash`, `action`, `verified_revision`, `base_revision`, `branch`, `state`, `version`, `attempt_count`, `active_attempt_id`, `project_policy_version`, `request_limit_version`, `external_ref`, `outcome_summary`, `unknown_reason`, `failure_reason`, `resolution`, `resolution_reason`, метки времени).
 - `request_delivery_attempts` — журнал попыток для каждой записи поставки (`id`, `delivery_id`, `attempt_number`, `state`, `external_ref`, `failure_reason`, `unknown_reason`, `started_at`, `finished_at`, `resolution`, `resolved_at`).
+
+**Идемпотентность `POST /acp/v1/requests/{request}/deliveries`:** ключ `Idempotency-Key` и идентичность запроса (`request_path`, `request_hash`) сохраняются в `request_deliveries` атомарно до вызова получателя, а итоговая квитанция (`mutation_receipts`) — атомарно с исходом в `FinishRevisionDelivery` или при восстановлении в `RecoverRevisionDeliveries`. Повтор с тем же ключом и телом возвращает сохранённый результат (`succeeded`, `unknown` или `not_applied`, в том числе после рестарта) без нового вызова получателя. Повторное использование ключа с другим телом (даже для другого разрешённого действия) отклоняется с `HTTP 409`. Для новой попытки после `not_applied` требуется новый `Idempotency-Key`.
 
 Состояния записи `request_deliveries`:
 
@@ -63,7 +65,7 @@
 
 При старте `arteld` функция [`RecoverACP`](../../internal/store/acp.go) вызывает [`RecoverRevisionDeliveries`](../../internal/store/delivery_policy.go), переводя все незавершённые `in_progress` записи и попытки в `unknown` с причиной `daemon_restart` без автоматических повторов. Любой повторный запуск того же `(request_id, action)` при состоянии `unknown` отклоняется с `HTTP 409 conflict` и **нулём вызовов** получателя.
 
-Порядок ручной сверки владельцем:
+Порядок ручной сверки владельцем (**сверка через `delivery-resolve` допустима только в состоянии `unknown`**; для активной записи `in_progress` нужно дождаться её завершения либо перевода в `unknown` при восстановлении после рестарта демона, не повторяя действие):
 
 1. Просмотреть список поставок запроса и детали конкретной записи (включая `recovery`-подсказку с точными `action`, `verify_branch` и `verify_revision`):
    ```sh

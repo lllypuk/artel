@@ -253,7 +253,7 @@ paths:
         default: {$ref: '#/components/responses/Error'}
     post:
       operationId: deliverRequestRevision
-      description: Owner-only delivery gate for a closed request's verified Git revision. Re-checks live effective policy, verified revision integrity, and duplicate/unknown fences immediately before target invocation; fails closed in local-only mode when no external target is enabled.
+      description: Owner-only delivery gate for a closed request's verified Git revision. Re-checks live effective policy, verified revision integrity, and duplicate/unknown fences while holding project, Git tip, and policy locks through target dispatch, and persists the Idempotency-Key and request identity before invocation and its receipt with the outcome (replaying identical retries for succeeded, unknown, and not_applied including across restarts, and returning 409 on key reuse with a different payload). Fails closed in local-only mode when no external target is enabled.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -3968,8 +3968,8 @@ components:
       properties:
         expected_version: {$ref: '#/components/schemas/Version'}
         resolution: {type: string, enum: [confirm_succeeded, confirm_not_applied]}
-        reason: {type: string, minLength: 1, maxLength: 1024}
-        external_ref: {type: string, maxLength: 256}
+        reason: {type: string, minLength: 1, maxLength: 1024, description: Non-empty verification evidence (at most 1024 UTF-8 bytes).}
+        external_ref: {type: string, maxLength: 256, description: Optional sanitized external reference for confirm_succeeded (at most 256 UTF-8 bytes).}
     RevisionDelivery:
       type: object
       additionalProperties: false

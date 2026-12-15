@@ -319,7 +319,20 @@ type RevisionDeliveryDetail struct {
 // BuildRevisionDeliveryRecoveryGuide constructs actionable reconciliation steps
 // when a delivery is in unknown or in_progress state.
 func BuildRevisionDeliveryRecoveryGuide(d RevisionDelivery) *RevisionDeliveryRecoveryGuide {
-	if d.State != RevisionDeliveryStateUnknown && d.State != RevisionDeliveryStateInProgress {
+	if d.State == RevisionDeliveryStateInProgress {
+		return &RevisionDeliveryRecoveryGuide{
+			State:          d.State,
+			Action:         string(d.Action),
+			VerifyRevision: d.VerifiedRevision,
+			VerifyBranch:   d.Branch,
+			Steps: []string{
+				"An attempt is currently in_progress; do not repeat this delivery action.",
+				"Wait for the active attempt to complete, or wait for daemon restart recovery to transition an interrupted in_progress record to unknown.",
+				"Owner reconciliation via artelctl requests delivery-resolve is only permitted once the delivery state is unknown.",
+			},
+		}
+	}
+	if d.State != RevisionDeliveryStateUnknown {
 		return nil
 	}
 	steps := []string{

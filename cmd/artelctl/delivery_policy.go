@@ -378,7 +378,7 @@ func runRequestsDeliveryShow(args []string, out, errOut io.Writer) int {
 	fs := newDeliveryPolicyFlagSet(
 		"artelctl requests delivery",
 		&opts,
-		"Owner-only: inspect one durable revision delivery record, its attempts, and unknown-outcome recovery guidance.",
+		"Owner-only: inspect one durable revision delivery record, its attempts, and recovery guidance (wait for in_progress; reconcile only unknown via delivery-resolve).",
 	)
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
 	fs.StringVar(&opts.deliveryID, "delivery", "", "delivery UUID (required)")
@@ -410,7 +410,7 @@ func runRequestsDeliveryResolve(args []string, out, errOut io.Writer) int {
 	fs := newDeliveryPolicyFlagSet(
 		"artelctl requests delivery-resolve",
 		&opts,
-		"Owner-only: reconcile an unknown revision delivery outcome after external verification.",
+		"Owner-only: reconcile an unknown revision delivery outcome after external verification (only state=unknown is reconcilable; wait for in_progress attempts or daemon restart recovery first).",
 	)
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
 	fs.StringVar(&opts.deliveryID, "delivery", "", "delivery UUID (required)")

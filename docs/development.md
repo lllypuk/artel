@@ -912,7 +912,7 @@ the entry point when ralphex archives a plan.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
 - `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`, `internal/blockreactions`: validation and transactional
-  SQLite ownership (schema v18, with durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, and isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts` alongside request and manual store state). Immediate transactions commit mutation, event and receipt
+  SQLite ownership (schema v19, with durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts`, and [delivery boundaries](architecture/delivery-boundaries.md) `project_delivery_policies` / `request_delivery_policies` / `request_deliveries` / `request_delivery_attempts` alongside request and manual store state). Immediate transactions commit mutation, event and receipt
   together. CAS protects task/project/queue/binding/notification/reaction versions; no-op does not append events.
   WAL/FULL and versioned migrations preserve confirmed state across restarts;
   incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
