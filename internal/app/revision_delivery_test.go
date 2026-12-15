@@ -593,3 +593,108 @@ func TestRevisionDeliverySerializationAgainstConcurrentRevocationAndBranchMove(t
 		t.Fatalf("expected exactly 1 call total, got %d", recipient.count())
 	}
 }
+
+func TestRevisionDeliverySerializationAgainstProjectArchive(t *testing.T) {
+	// Order 1: archiving through app.Service.Execute while publish_branch is in flight
+	// waits until target dispatch and outcome persistence finish, then blocks a separate
+	// allowed action (create_pull_request) before calling the recipient (0 calls).
+	env := setupVerifiedClosedRequest(t, "Verify archive waits for active delivery")
+	if _, err := env.store.SetProjectDeliveryPolicy(t.Context(), env.projectID, uuid.NewV4().String(), store.SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolPtr(true), CreatePullRequest: boolPtr(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	recipient := &recordingTestRecipient{
+		hook: func(_ context.Context, req app.DeliveryTargetRequest) (app.DeliveryTargetReceipt, error) {
+			close(entered)
+			<-release
+			return app.DeliveryTargetReceipt{ExternalRef: "branch:" + req.VerifiedRevision[:12]}, nil
+		},
+	}
+	deliverySvc := app.NewRevisionDeliveryService(env.store, env.workspaces, recipient)
+	manualSvc := app.New(env.store)
+
+	deliverDone := make(chan error, 1)
+	go func() {
+		_, err := deliverySvc.Deliver(t.Context(), app.DeliverRevisionInput{
+			Actor: domain.RequestOwner, RequestID: env.requestID, IdempotencyKey: uuid.NewV4().String(),
+			Action: domain.DeliveryActionPublishBranch, Revision: env.verifiedRev,
+		})
+		deliverDone <- err
+	}()
+	<-entered
+
+	// SQLite must remain readable during target I/O (no open write transaction).
+	if page, err := env.store.ListRevisionDeliveries(t.Context(), env.requestID, 0, 10); err != nil || len(page.Deliveries) != 1 || page.Deliveries[0].State != domain.RevisionDeliveryStateInProgress {
+		t.Fatalf("expected readable in_progress record while target runs, got %+v err=%v", page, err)
+	}
+
+	archiveKey := uuid.NewV4().String()
+	archiveCmd := app.Command{
+		Action: app.EditProject, ProjectID: env.projectID, Archived: boolPtr(true), ExpectedVersion: 1,
+	}
+	archiveDone := make(chan error, 1)
+	go func() {
+		_, err := manualSvc.Execute(t.Context(), archiveKey, "PATCH", "/v1/projects/"+env.projectID, archiveCmd)
+		archiveDone <- err
+	}()
+	select {
+	case err := <-archiveDone:
+		t.Fatalf("project archive completed while delivery target was still executing (err=%v)", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-deliverDone; err != nil {
+		t.Fatalf("in-flight publish_branch failed: %v", err)
+	}
+	if err := <-archiveDone; err != nil {
+		t.Fatalf("project archive failed after delivery finished: %v", err)
+	}
+
+	// Idempotent replay of archive returns archived project cleanly.
+	if replay, err := manualSvc.Execute(t.Context(), archiveKey, "PATCH", "/v1/projects/"+env.projectID, archiveCmd); err != nil || replay.Status != 200 {
+		t.Fatalf("archive idempotent replay failed: %+v err=%v", replay, err)
+	}
+
+	// Separate allowed action (create_pull_request) is now rejected due to archive with 0 calls.
+	assertDeliverError(t, deliverySvc, app.DeliverRevisionInput{
+		Actor: domain.RequestOwner, RequestID: env.requestID, Action: domain.DeliveryActionCreatePullRequest, Revision: env.verifiedRev,
+	}, "conflict")
+	if recipient.count() != 1 {
+		t.Fatalf("archived project must reject separate allowed action with 0 extra calls, got %d", recipient.count())
+	}
+
+	// Order 2: fresh project archived before any delivery starts rejects publish_branch with 0 calls and 0 rows.
+	verifyArchivedProjectBlocksFreshDelivery(t)
+}
+
+func verifyArchivedProjectBlocksFreshDelivery(t *testing.T) {
+	t.Helper()
+	env := setupVerifiedClosedRequest(t, "Verify archived project blocks fresh delivery")
+	if _, err := env.store.SetProjectDeliveryPolicy(t.Context(), env.projectID, uuid.NewV4().String(), store.SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolPtr(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.New(env.store).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+env.projectID, app.Command{
+		Action: app.EditProject, ProjectID: env.projectID, Archived: boolPtr(true), ExpectedVersion: 1,
+	}); err != nil {
+		t.Fatalf("archive fresh project: %v", err)
+	}
+
+	recipient := &recordingTestRecipient{}
+	deliverySvc := app.NewRevisionDeliveryService(env.store, env.workspaces, recipient)
+	assertDeliverError(t, deliverySvc, app.DeliverRevisionInput{
+		Actor: domain.RequestOwner, RequestID: env.requestID, Action: domain.DeliveryActionPublishBranch, Revision: env.verifiedRev,
+	}, "conflict")
+	if recipient.count() != 0 {
+		t.Fatalf("archived project must make 0 recipient calls, got %d", recipient.count())
+	}
+	if page, err := env.store.ListRevisionDeliveries(t.Context(), env.requestID, 0, 10); err != nil || len(page.Deliveries) != 0 {
+		t.Fatalf("archived rejection must persist 0 delivery rows, got %+v err=%v", page, err)
+	}
+}
