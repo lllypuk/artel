@@ -1246,7 +1246,7 @@ func (s *DeliveryGroupService) advancePrepareGroupStep(
 	latestCPBytes []byte,
 ) ([]byte, error) {
 	if !cp.Steps[idx].Planned {
-		planned, err := s.planPrepareGroupUnit(ctx, in.GroupID, projectRoot, cp.TargetHead, cp.Steps[idx].UnitID, false)
+		planned, err := s.planPrepareGroupUnit(ctx, in.GroupID, projectRoot, cp.TargetHead, cp.Steps[idx].UnitID, nil)
 		if err != nil {
 			return latestCPBytes, err
 		}
@@ -1302,10 +1302,14 @@ func (s *DeliveryGroupService) initPrepareGroupCheckpoint(
 		TargetHead: targetHead,
 		Steps:      make([]prepareGroupStepPlan, 0, len(initial.Units)),
 	}
+	unfinishedUnits := make(map[string]bool, len(initial.Units))
 	for _, initUnit := range initial.Units {
-		step, err := s.planPrepareGroupUnit(ctx, groupID, projectRoot, targetHead, initUnit.Unit.ID, true)
+		step, err := s.planPrepareGroupUnit(ctx, groupID, projectRoot, targetHead, initUnit.Unit.ID, unfinishedUnits)
 		if err != nil {
 			return prepareGroupCheckpoint{}, nil, err
+		}
+		if !step.Done {
+			unfinishedUnits[step.UnitID] = true
 		}
 		cp.Steps = append(cp.Steps, step)
 	}
@@ -1316,10 +1320,27 @@ func (s *DeliveryGroupService) initPrepareGroupCheckpoint(
 	return cp, cpBytes, nil
 }
 
+func hasUnfinishedPrerequisite(sources store.DeliveryUnitSources, unfinishedUnits map[string]bool) bool {
+	if len(unfinishedUnits) == 0 {
+		return false
+	}
+	for _, depID := range sources.UnitDetail.Unit.DependsOnUnits {
+		if unfinishedUnits[depID] {
+			return true
+		}
+	}
+	for _, prereq := range sources.Prerequisites {
+		if unfinishedUnits[prereq.Unit.ID] {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *DeliveryGroupService) planPrepareGroupUnit(
 	ctx context.Context,
 	groupID, projectRoot, targetHead, unitID string,
-	deferWaitingDependency bool,
+	unfinishedUnits map[string]bool,
 ) (prepareGroupStepPlan, error) {
 	sources, err := s.store.DeliveryUnitSources(ctx, groupID, unitID)
 	if err != nil {
@@ -1339,9 +1360,18 @@ func (s *DeliveryGroupService) planPrepareGroupUnit(
 		}
 		return base, nil
 	}
-	if deferWaitingDependency && u.ReadinessState == domain.DeliveryUnitReadinessWaitingDependency {
-		// Prerequisite units earlier in merge order may be assembled during this
-		// same PrepareGroup call; defer final classification until their turn.
+	if u.ReadinessState == domain.DeliveryUnitReadinessBlockedMember || u.ReadinessState == domain.DeliveryUnitReadinessWaitingMembers {
+		base.Done = true
+		base.Outcome = &PrepareDeliveryUnitOutcome{
+			UnitID: u.Unit.ID, UnitKey: u.Unit.UnitKey, Outcome: "skipped_not_ready",
+			ReadinessState: u.ReadinessState, BlockingReasons: append([]string{}, u.BlockingReasons...),
+		}
+		return base, nil
+	}
+	if unfinishedUnits != nil && (hasUnfinishedPrerequisite(sources, unfinishedUnits) || u.ReadinessState == domain.DeliveryUnitReadinessWaitingDependency) {
+		// Any direct or transitive prerequisite scheduled for preparation in this
+		// batch may change readiness (e.g. awaiting_verification or conflict);
+		// defer final classification until its turn in merge order.
 		base.Planned = false
 		return base, nil
 	}

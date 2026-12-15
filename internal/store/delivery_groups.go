@@ -610,27 +610,8 @@ func applyDeliveryGroupDecisionTx(ctx context.Context, tx *sql.Tx, groupID strin
 	if group.RequestedMode != domain.DeliveryGroupingModeAuto {
 		return domain.Conflict("grouping decision is only allowed for auto-mode delivery groups")
 	}
-	var existingDeliveries int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM delivery_unit_deliveries WHERE group_id=?", groupID).Scan(&existingDeliveries); err != nil {
+	if err := ensureGroupDecisionMutableTx(ctx, tx, groupID); err != nil {
 		return err
-	}
-	if existingDeliveries > 0 {
-		return domain.Conflict("cannot replace grouping decision after delivery attempts have started")
-	}
-	var startedUnits int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM delivery_units
- WHERE group_id=? AND (assembly_state != 'pending' OR delivery_branch != '' OR base_revision != '' OR assembled_revision != '' OR had_conflict = 1)`, groupID).Scan(&startedUnits); err != nil {
-		return err
-	}
-	if startedUnits > 0 {
-		return domain.Conflict("cannot replace grouping decision after unit assembly has started")
-	}
-	var existingVerifications int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM delivery_unit_verifications WHERE unit_id IN (SELECT id FROM delivery_units WHERE group_id=?)", groupID).Scan(&existingVerifications); err != nil {
-		return err
-	}
-	if existingVerifications > 0 {
-		return domain.Conflict("cannot replace grouping decision after unit verification has been recorded")
 	}
 
 	members, err := loadDeliveryGroupMemberSpecsTx(ctx, tx, groupID)
@@ -931,8 +912,53 @@ func insertPlannedDeliveryUnitsTx(
 	return nil
 }
 
+func ensureGroupDecisionMutableTx(ctx context.Context, tx *sql.Tx, groupID string) error {
+	var existingDeliveries int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM delivery_unit_deliveries WHERE group_id=?", groupID).Scan(&existingDeliveries); err != nil {
+		return err
+	}
+	if existingDeliveries > 0 {
+		return domain.Conflict("cannot replace grouping decision after delivery attempts have started")
+	}
+	var startedUnits int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM delivery_units
+ WHERE group_id=? AND (assembly_state != 'pending' OR delivery_branch != '' OR base_revision != '' OR assembled_revision != '' OR had_conflict = 1)`, groupID).Scan(&startedUnits); err != nil {
+		return err
+	}
+	if startedUnits > 0 {
+		return domain.Conflict("cannot replace grouping decision after unit assembly has started")
+	}
+	if err := ensureNoPendingGroupRefIntentsTx(ctx, tx, groupID); err != nil {
+		return err
+	}
+	var existingVerifications int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM delivery_unit_verifications WHERE unit_id IN (SELECT id FROM delivery_units WHERE group_id=?)", groupID).Scan(&existingVerifications); err != nil {
+		return err
+	}
+	if existingVerifications > 0 {
+		return domain.Conflict("cannot replace grouping decision after unit verification has been recorded")
+	}
+	return nil
+}
+
+func ensureNoPendingGroupRefIntentsTx(ctx context.Context, tx *sql.Tx, groupID string) error {
+	has, err := hasTable(ctx, tx, "delivery_unit_ref_intents")
+	if err != nil || !has {
+		return err
+	}
+	var pendingIntents int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM delivery_unit_ref_intents
+ WHERE group_id=? OR unit_id IN (SELECT id FROM delivery_units WHERE group_id=?)`, groupID, groupID).Scan(&pendingIntents); err != nil {
+		return err
+	}
+	if pendingIntents > 0 {
+		return domain.Conflict("cannot replace grouping decision while a delivery unit ref transition intent is pending; recover preparation first")
+	}
+	return nil
+}
+
 func clearDeliveryGroupUnitsTx(ctx context.Context, tx *sql.Tx, groupID string) error {
-	if _, err := tx.ExecContext(ctx, "DELETE FROM delivery_unit_ref_intents WHERE group_id=?", groupID); err != nil {
+	if err := ensureNoPendingGroupRefIntentsTx(ctx, tx, groupID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM delivery_unit_verifications WHERE unit_id IN (SELECT id FROM delivery_units WHERE group_id=?)", groupID); err != nil {

@@ -1256,3 +1256,196 @@ func TestDeliveryGroupDeliverReceiptPersistFailurePreservesFence(t *testing.T) {
 		t.Fatalf("conscious new key should skip Unit 1 and deliver Unit 2 once, got %+v calls=%d err=%v", repNext.Units, recipient.count(), err)
 	}
 }
+
+func TestDeliveryGroupPrepareBaseChangeDefersDependentChainAndCompletesIndependent(t *testing.T) {
+	// Observable failure (bugs+impl-1): when A, dependent B (depends on A),
+	// transitive dependent C (depends on B), and independent V were already ready
+	// on base0, advancing main caused PrepareGroup to freeze B/C as planned;
+	// reassembling A moved A to awaiting_verification or conflict, making B/C
+	// waiting_dependency/blocked_dependency so PrepareUnit(B) failed 409, lost A's
+	// report, never prepared V, and left retries with the same key stuck.
+	verifyBaseChangeDependentDeferral(t, false)
+	verifyBaseChangeDependentDeferral(t, true)
+}
+
+func verifyBaseChangeDependentDeferral(t *testing.T, conflictOnA bool) {
+	t.Helper()
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{
+		"shared.txt": "base\n",
+	})
+	svc := app.NewDeliveryGroupService(env.store, env.workspaces)
+
+	reqA := env.createAndCloseRequest("Chain A", "shared.txt", "A change\n")
+	reqB := env.createAndCloseRequest("Chain B", "b.txt", "B change\n")
+	reqC := env.createAndCloseRequest("Chain C", "c.txt", "C change\n")
+	reqV := env.createAndCloseRequest("Independent V", "v.txt", "V change\n")
+	pendingS := env.createPendingRequest("Independent Pending S")
+
+	group := env.createGroup(domain.DeliveryGroupingModeSeparatePRs, []domain.DeliveryGroupMemberSpec{
+		{RequestID: reqA.requestID},
+		{RequestID: reqB.requestID, DependsOn: []string{reqA.requestID}},
+		{RequestID: reqC.requestID, DependsOn: []string{reqB.requestID}},
+		{RequestID: reqV.requestID},
+		{RequestID: pendingS},
+	})
+	initRep := mustPrepareGroup(t, svc, group.Group.ID)
+	if len(initRep.Units) != 5 || initRep.Units[0].Outcome != "assembled" || initRep.Units[1].Outcome != "assembled" ||
+		initRep.Units[2].Outcome != "assembled" || initRep.Units[3].Outcome != "assembled" || initRep.Units[4].Outcome != "skipped_not_ready" {
+		t.Fatalf("expected A,B,C,V assembled and S skipped_not_ready on base0, got %+v", initRep.Units)
+	}
+
+	var base1 string
+	if conflictOnA {
+		base1 = env.commitOnMain("shared.txt", "conflicting main\n", "conflicting advance on main")
+	} else {
+		base1 = env.commitOnMain("unrelated.txt", "clean main move\n", "non-conflicting advance on main")
+	}
+
+	prepKey := uuid.NewV4().String()
+	rep, err := svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: prepKey,
+	})
+	if err != nil {
+		t.Fatalf("PrepareGroup after base change (conflictOnA=%v) must not fail 409: %v", conflictOnA, err)
+	}
+	assertBaseChangeDependentReport(t, rep, conflictOnA, base1)
+
+	// Finish independent pending S so S becomes ready, then replay with prepKey:
+	// must return exact original report without touching previously skipped S.
+	env.finishPendingRequest(pendingS, "s.txt", "S finished\n")
+	replayed, err := svc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: prepKey,
+	})
+	if err != nil {
+		t.Fatalf("PrepareGroup replay after base change failed: %v", err)
+	}
+	assertBaseChangeDependentReport(t, replayed, conflictOnA, base1)
+	live, err := env.store.DeliveryGroupDetail(t.Context(), group.Group.ID)
+	if err != nil || live.Units[4].Unit.AssemblyState != domain.DeliveryUnitAssemblyPending {
+		t.Fatalf("replay must not assemble previously skipped independent S: %+v err=%v", live.Units[4].Unit, err)
+	}
+}
+
+func assertBaseChangeDependentReport(t *testing.T, rep app.PrepareDeliveryGroupReport, conflictOnA bool, base1 string) {
+	t.Helper()
+	if len(rep.Units) != 5 {
+		t.Fatalf("expected 5 unit outcomes, got %+v", rep.Units)
+	}
+	wantA := "assembled"
+	wantDepReadiness := domain.DeliveryUnitReadinessWaitingDependency
+	if conflictOnA {
+		wantA = "conflict"
+		wantDepReadiness = domain.DeliveryUnitReadinessBlockedDependency
+	}
+	if rep.Units[0].Outcome != wantA {
+		t.Fatalf("expected A outcome=%s, got %+v", wantA, rep.Units[0])
+	}
+	for _, idx := range []int{1, 2} {
+		u := rep.Units[idx]
+		if u.Outcome != "skipped_not_ready" || u.ReadinessState != wantDepReadiness || len(u.BlockingReasons) == 0 {
+			t.Fatalf("expected dependent step %d skipped_not_ready (%s) with blocking reasons, got %+v", idx, wantDepReadiness, u)
+		}
+	}
+	if rep.Units[3].Outcome != "assembled" || rep.Group.Units[3].Unit.BaseRevision != base1 {
+		t.Fatalf("expected independent V assembled on base1=%s, got outcome=%+v unit=%+v", base1, rep.Units[3], rep.Group.Units[3].Unit)
+	}
+	if rep.Units[4].Outcome != "skipped_not_ready" {
+		t.Fatalf("expected independent pending S skipped_not_ready, got %+v", rep.Units[4])
+	}
+}
+
+func TestDeliveryGroupAutoDecisionBlockedDuringPendingRefIntentAfterRealCrash(t *testing.T) {
+	// Observable failure (adversarial-1): if a daemon process crashed in an auto
+	// group right after git update-ref for pr-1 and before SQLite commit, unit
+	// remained pending while delivery_unit_ref_intents recorded the live branch.
+	// Replacing the decision (owner or agent import) succeeded and blindly wiped
+	// delivery_unit_ref_intents and units, stranding pr-1 and bricking recovery.
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, map[string]string{
+		"shared.txt": "base\n",
+	})
+	reqA := env.createAndCloseRequest("Auto Crash A", "a.txt", "A\n")
+	reqB := env.createAndCloseRequest("Auto Crash B", "b.txt", "B\n")
+	group := env.createGroup(domain.DeliveryGroupingModeAuto, []domain.DeliveryGroupMemberSpec{
+		{RequestID: reqA.requestID},
+		{RequestID: reqB.requestID},
+	})
+	if _, err := env.store.RecordDeliveryGroupDecision(t.Context(), group.Group.ID, uuid.NewV4().String(), store.RecordDeliveryGroupDecisionInput{
+		Actor: domain.RequestOwner, ExpectedVersion: group.Group.Version,
+		DecidedBy: domain.DeliveryDecisionSourceOwner, Strategy: domain.DeliveryGroupingStrategySeparatePRs,
+		Explanation: "Initial separate PRs decision before preparation",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc := app.NewDeliveryGroupService(env.store, env.workspaces)
+	decided, err := env.store.DeliveryGroupDetail(t.Context(), group.Group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Export a valid agent decision packet BEFORE preparation starts so we test
+	// that transactional import rejects replacement once a crash leaves a ref intent.
+	packet, err := svc.BuildDecisionPacket(t.Context(), domain.RequestOwner, group.Group.ID)
+	if err != nil {
+		t.Fatalf("build decision packet: %v", err)
+	}
+	u1 := decided.Units[0]
+	branch1 := "artel/delivery/" + group.Group.ID + "/" + u1.Unit.UnitKey
+
+	// Close parent DB handle and crash a real child process between update-ref and SQLite commit.
+	if err := env.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runCrashHelperSubprocess(t, "prepare-unit-after-ref", env.dbPath, env.dataDir, group.Group.ID, u1.Unit.ID, uuid.NewV4().String(), u1.Unit.Version)
+	crashedTip := runDeliveryGit(t, env.repoDir, "rev-parse", "refs/heads/"+branch1)
+
+	restarted, err := store.Open(t.Context(), env.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	if err := restarted.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restartedSvc := app.NewDeliveryGroupService(restarted, app.NewRequestWorkspaces(restarted, env.dataDir))
+
+	// 1. Owner decision replacement MUST fail 409 without deleting intents or units.
+	_, err = restarted.RecordDeliveryGroupDecision(t.Context(), group.Group.ID, uuid.NewV4().String(), store.RecordDeliveryGroupDecisionInput{
+		Actor: domain.RequestOwner, ExpectedVersion: decided.Group.Version,
+		DecidedBy: domain.DeliveryDecisionSourceOwner, Strategy: domain.DeliveryGroupingStrategySinglePR,
+		Explanation: "Attempted replacement during pending ref intent",
+	})
+	assertDomainErrCode(t, err, "conflict")
+
+	// 2. Agent decision import using the pre-exported valid packet MUST also fail 409.
+	_, err = restartedSvc.ImportAgentDecision(t.Context(), app.ImportDeliveryGroupDecisionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: uuid.NewV4().String(),
+		Response: domain.DeliveryGroupDecisionResponse{
+			SchemaVersion:         domain.DeliveryGroupDecisionResponseSchema,
+			GroupID:               packet.GroupID,
+			GroupVersion:          packet.GroupVersion,
+			GroupingPolicyVersion: packet.GroupingPolicy.Version,
+			PacketDigest:          packet.PacketDigest,
+			AgentLabel:            "planner-agent",
+			Strategy:              domain.DeliveryGroupingStrategySinglePR,
+			Explanation:           "Attempted agent replacement during pending ref intent",
+		},
+	})
+	assertDomainErrCode(t, err, "conflict")
+
+	// 3. Original units, ref intent, and Git branch must all stay intact.
+	srcAfterReject, err := restarted.DeliveryUnitSources(t.Context(), group.Group.ID, u1.Unit.ID)
+	if err != nil || srcAfterReject.RefIntent == nil || srcAfterReject.RefIntent.TargetRevision != crashedTip ||
+		len(srcAfterReject.GroupDetail.Units) != 2 || srcAfterReject.GroupDetail.Group.Version != decided.Group.Version {
+		t.Fatalf("expected original units and ref intent preserved after rejected decision replacement, got src=%+v err=%v", srcAfterReject, err)
+	}
+	if got := runDeliveryGit(t, env.repoDir, "rev-parse", "refs/heads/"+branch1); got != crashedTip {
+		t.Fatalf("rejected decision replacement must not touch live branch: got %s want %s", got, crashedTip)
+	}
+
+	// 4. Resuming original preparation reconciles the crashed ref intent and completes both units cleanly.
+	rep, err := restartedSvc.PrepareGroup(t.Context(), app.PrepareDeliveryGroupInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, IdempotencyKey: uuid.NewV4().String(),
+	})
+	if err != nil || len(rep.Units) != 2 || rep.Units[0].Outcome != "assembled" || rep.Units[1].Outcome != "assembled" {
+		t.Fatalf("expected original preparation to recover cleanly after restart, got %+v err=%v", rep, err)
+	}
+}
