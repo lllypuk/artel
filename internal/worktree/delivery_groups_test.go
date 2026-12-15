@@ -109,6 +109,49 @@ func TestDeliveryUnitAssemblyRollbackAndRefLock(t *testing.T) {
 	}
 }
 
+func TestDeliveryUnitAssemblyPreservesOtherMembersWhenAFileIsReverted(t *testing.T) {
+	f := newGitFixture(t)
+	f.commitFile(f.repo, "README.md", "base\n", "base")
+	prepare := func(name string) DeliverySourceMember {
+		t.Helper()
+		id := f.createRequest(f.project, name)
+		ws, err := f.manager.Prepare(t.Context(), id, f.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return DeliverySourceMember{RequestID: id, Workspace: ws.Binding}
+	}
+	a, b := prepare("A"), prepare("B")
+	a.VerifiedRevision = f.commitFile(a.Workspace.WorktreePath, "shared.txt", "shared\n", "keep shared file")
+
+	// B's accepted change is only b.txt. Its intermediate shared.txt is identical
+	// to A's, so replaying the deletion can silently discard A's work.
+	dir := b.Workspace.WorktreePath
+	mustWriteFixture(t, filepath.Join(dir, "shared.txt"), "shared\n")
+	f.git(dir, "add", "shared.txt")
+	f.commitFile(dir, "b.txt", "B\n", "add both files")
+	f.git(dir, "rm", "shared.txt")
+	f.git(dir, "commit", "-qm", "drop temporary file")
+	b.VerifiedRevision = f.git(dir, "rev-parse", "HEAD")
+	members := []DeliverySourceMember{a, b}
+	for i := range members {
+		members[i].Cards = []domain.VerifiedCard{{CardID: uuid.NewV4().String(), Revision: members[i].VerifiedRevision, Version: 4}}
+	}
+	branch, err := DeliveryUnitBranchName(uuid.NewV4().String(), "pr-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.manager.AssembleDeliveryUnit(t.Context(), AssembleDeliveryUnitInput{
+		ProjectRoot: f.repo, TargetBranch: "main", DeliveryBranch: branch, Members: members,
+	}, nil)
+	if err != nil || res.Outcome != domain.DeliveryUnitAssemblyOutcomeAssembled {
+		t.Fatalf("assemble disjoint changes: %+v, %v", res, err)
+	}
+	if got := f.git(f.repo, "diff", "--name-status", "main", branch); got != "A\tb.txt\nA\tshared.txt" {
+		t.Fatalf("expected both accepted additions, got %q", got)
+	}
+}
+
 func TestDeliveryUnitAssemblyProtectsMainAndForeignRefs(t *testing.T) {
 	// Observable failure: a symbolic delivery ref pointing to main could overwrite
 	// or delete main on assembly/conflict, and a pre-existing or tampered direct

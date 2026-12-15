@@ -1143,62 +1143,62 @@ func applyMemberInStaging(
 	member DeliverySourceMember,
 ) (string, error) {
 	revRange := member.Workspace.BaseRevision + ".." + member.VerifiedRevision
-	mergesOut, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-list", "--merges", revRange)
+	mergesOut, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-list", "--merges", "--max-count=1", revRange)
 	if err != nil {
 		return "", gitFailure(err, fmt.Errorf("%w: cannot inspect member commit range", ErrInvalidRepository))
 	}
 	if strings.TrimSpace(mergesOut) != "" {
 		return mergeMemberInStaging(ctx, projectRoot, stagingPath, targetBranch, targetBaseRev, member)
 	}
-	commitsOut, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "rev-list", "--reverse", revRange)
+	metadata, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "show", "-s", "--format=%cI%n%P", member.VerifiedRevision)
 	if err != nil {
-		return "", gitFailure(err, fmt.Errorf("%w: cannot list member commits", ErrInvalidRepository))
+		return "", gitFailure(err, fmt.Errorf("%w: cannot inspect commit metadata", ErrInvalidRepository))
 	}
-	commits := strings.Fields(commitsOut)
-	if len(commits) == 0 {
-		return "", fmt.Errorf("%w: %w", ErrAncestryViolation, ErrNoSubmittedWork)
+	committerDate, parent, ok := strings.Cut(metadata, "\n")
+	if !ok || !validAnyCommitSHA(parent) {
+		return "", fmt.Errorf("%w: expected a single parent for a linear request", ErrInvalidRepository)
 	}
-	for _, commitSHA := range commits {
-		committerDate, _, err := gitRunString(ctx, defaultGitTimeout, projectRoot, true, "show", "-s", "--format=%cI", commitSHA)
-		if err != nil {
-			return "", gitFailure(err, fmt.Errorf("%w: cannot inspect commit metadata", ErrInvalidRepository))
-		}
-		_, _, cpErr := gitRunDelivery(ctx, time.Minute, stagingPath, committerDate, "cherry-pick", "--no-edit", commitSHA)
-		if cpErr == nil {
-			continue
-		}
-		summary, handled, handleErr := handleCherryPickFailure(ctx, stagingPath, targetBranch, member.RequestID, cpErr)
-		if handleErr != nil {
-			return "", handleErr
-		}
-		if handled {
-			return summary, nil
+	pick := member.VerifiedRevision
+	if parent != member.Workspace.BaseRevision {
+		// Replay only the accepted tree delta. A temporary addition followed by
+		// a deletion could otherwise erase another member's identical addition.
+		// commit-tree writes an object without moving the request branch or HEAD.
+		out, _, err := gitRunDeliveryAuthored(ctx, defaultGitTimeout, stagingPath, committerDate,
+			"commit-tree", member.VerifiedRevision+"^{tree}", "-p", member.Workspace.BaseRevision,
+			"-m", "Assemble delivery request "+member.RequestID+" at "+member.VerifiedRevision)
+		pick = strings.TrimSpace(string(out))
+		if err != nil || !validAnyCommitSHA(pick) {
+			return "", gitFailure(err, fmt.Errorf("%w: cannot prepare verified request delta", ErrInvalidRepository))
 		}
 	}
-	return "", nil
+	_, _, cpErr := gitRunDelivery(ctx, time.Minute, stagingPath, committerDate, "cherry-pick", "--no-edit", pick)
+	if cpErr == nil {
+		return "", nil
+	}
+	return handleCherryPickFailure(ctx, stagingPath, targetBranch, member.RequestID, cpErr)
 }
 
-func handleCherryPickFailure(ctx context.Context, stagingPath, targetBranch, requestID string, cpErr error) (string, bool, error) {
+func handleCherryPickFailure(ctx context.Context, stagingPath, targetBranch, requestID string, cpErr error) (string, error) {
 	unmerged, _, _ := gitRunString(ctx, defaultGitTimeout, stagingPath, true, "diff", "--name-only", "--diff-filter=U")
 	_, cpHeadCode, cpHeadErr := gitRun(ctx, defaultGitTimeout, stagingPath, true, "rev-parse", "--verify", "-q", "CHERRY_PICK_HEAD")
 	hasCPHead := cpHeadErr == nil && cpHeadCode == 0
 
 	if strings.TrimSpace(unmerged) != "" {
 		_, _, _ = gitRunDelivery(ctx, defaultGitTimeout, stagingPath, "", "cherry-pick", "--abort")
-		return formatConflictSummary(requestID, targetBranch, unmerged), true, nil
+		return formatConflictSummary(requestID, targetBranch, unmerged), nil
 	}
 	if hasCPHead {
 		// Empty cherry-pick occurs when target_branch already contains the exact commit diff.
 		statusOut, _, statusErr := gitRunString(ctx, defaultGitTimeout, stagingPath, true, "status", "--porcelain")
 		if statusErr == nil && strings.TrimSpace(statusOut) == "" {
 			if _, _, skipErr := gitRunDelivery(ctx, defaultGitTimeout, stagingPath, "", "cherry-pick", "--skip"); skipErr == nil {
-				return "", false, nil
+				return "", nil
 			}
 		}
 		_, _, _ = gitRunDelivery(ctx, defaultGitTimeout, stagingPath, "", "cherry-pick", "--abort")
-		return formatConflictSummary(requestID, targetBranch, ""), true, nil
+		return formatConflictSummary(requestID, targetBranch, ""), nil
 	}
-	return "", false, gitFailure(cpErr, fmt.Errorf("%w: %w", ErrInvalidRepository, cpErr))
+	return "", gitFailure(cpErr, fmt.Errorf("%w: %w", ErrInvalidRepository, cpErr))
 }
 
 func mergeMemberInStaging(
@@ -1217,7 +1217,7 @@ func mergeMemberInStaging(
 	if err != nil {
 		return "", gitFailure(err, fmt.Errorf("%w: cannot inspect commit metadata", ErrInvalidRepository))
 	}
-	_, _, mergeErr := gitRunDeliveryMerge(ctx, time.Minute, stagingPath, committerDate,
+	_, _, mergeErr := gitRunDeliveryAuthored(ctx, time.Minute, stagingPath, committerDate,
 		"merge", "--no-ff", "--no-edit", "-m", "Assemble delivery request "+member.RequestID, member.VerifiedRevision)
 	if mergeErr == nil {
 		return "", nil
@@ -1381,7 +1381,7 @@ func gitRunDelivery(ctx context.Context, timeout time.Duration, dir, committerDa
 	return gitRunDeliveryEnv(ctx, timeout, dir, committerDate, false, args...)
 }
 
-func gitRunDeliveryMerge(ctx context.Context, timeout time.Duration, dir, committerDate string, args ...string) ([]byte, int, error) {
+func gitRunDeliveryAuthored(ctx context.Context, timeout time.Duration, dir, committerDate string, args ...string) ([]byte, int, error) {
 	return gitRunDeliveryEnv(ctx, timeout, dir, committerDate, true, args...)
 }
 
