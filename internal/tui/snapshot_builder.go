@@ -34,11 +34,11 @@ type pendingRequestItem struct {
 }
 
 // FetchOverview loads a bounded, consistent read-only overview across all active projects.
-// It uses GET /v1/overview (bounded current-state read without scanning closed history)
-// and falls back to per-project bounded reads only when talking to an older server
-// that returns HTTP 404 for /v1/overview.
+// It uses GET /v1/overview with size-limit backoff and cursor pagination so valid
+// multi-megabyte payloads never cause permanent disconnection, and falls back to
+// per-project bounded reads only when talking to an older server returning HTTP 404.
 func (c *Client) FetchOverview(ctx context.Context) (OverviewSnapshot, error) {
-	rep, err := c.GetOverview(ctx, store.DefaultOverviewOpenLimit, store.DefaultOverviewDoneLimit)
+	rep, err := c.fetchOverviewPaginated(ctx)
 	if err == nil {
 		return c.snapshotFromOverviewReport(rep), nil
 	}
@@ -46,6 +46,127 @@ func (c *Client) FetchOverview(ctx context.Context) (OverviewSnapshot, error) {
 		return OverviewSnapshot{}, err
 	}
 	return c.fetchOverviewLegacy(ctx)
+}
+
+const (
+	maxOverviewPages          = 32
+	maxOverviewAttentionPages = 64
+)
+
+func (c *Client) fetchOverviewPaginated(ctx context.Context) (store.OverviewReport, error) {
+	openLimit := store.DefaultOverviewOpenLimit
+	doneLimit := store.DefaultOverviewDoneLimit
+	openAfter := ""
+	pages := 0
+
+	var merged store.OverviewReport
+	seenOpen := make(map[string]bool)
+	seenQ := make(map[string]bool)
+	seenBlk := make(map[string]bool)
+
+	for {
+		page, err := c.GetOverview(ctx, openLimit, doneLimit, openAfter)
+		if errors.Is(err, ErrResponseTooLarge) {
+			nextOpen, nextDone, shrunk := shrinkOverviewPageLimits(openLimit, doneLimit)
+			if shrunk {
+				openLimit, doneLimit = nextOpen, nextDone
+				continue
+			}
+			if pages > 0 {
+				merged.OpenTruncated = true
+				merged.AttentionTruncated = true
+				return merged, nil
+			}
+			return store.OverviewReport{}, err
+		}
+		if err != nil {
+			return store.OverviewReport{}, err
+		}
+
+		mergeOverviewPage(&merged, page, pages == 0, doneLimit == 0, seenOpen, seenQ, seenBlk)
+		pages++
+
+		if !page.OpenTruncated || page.OpenNextAfter == "" {
+			return merged, nil
+		}
+		if page.OpenNextAfter == openAfter {
+			merged.OpenTruncated = true
+			merged.AttentionTruncated = true
+			return merged, nil
+		}
+		if !page.AttentionTruncated && len(merged.OpenRequests) >= store.DefaultOverviewOpenLimit {
+			return merged, nil
+		}
+		if page.AttentionTruncated && pages >= maxOverviewAttentionPages {
+			return merged, nil
+		}
+		if !page.AttentionTruncated && pages >= maxOverviewPages {
+			return merged, nil
+		}
+		openAfter = page.OpenNextAfter
+		doneLimit = 0
+	}
+}
+
+func shrinkOverviewPageLimits(openLimit, doneLimit int) (nextOpen, nextDone int, shrunk bool) {
+	nextOpen, nextDone = openLimit, doneLimit
+	if openLimit > 1 {
+		nextOpen = max(1, openLimit/2)
+		shrunk = true
+	}
+	if doneLimit > 0 && (doneLimit > 10 || openLimit <= 10) {
+		if doneLimit == 1 {
+			nextDone = 0
+		} else {
+			nextDone = doneLimit / 2
+		}
+		shrunk = true
+	}
+	return nextOpen, nextDone, shrunk
+}
+
+func mergeOverviewPage(
+	merged *store.OverviewReport,
+	page store.OverviewReport,
+	firstPage, droppedDone bool,
+	seenOpen, seenQ, seenBlk map[string]bool,
+) {
+	if firstPage {
+		merged.AsOf = page.AsOf
+		merged.Projects = page.Projects
+		merged.DoneRequests = page.DoneRequests
+		merged.DoneTruncated = page.DoneTruncated
+		if droppedDone {
+			for _, p := range page.Projects {
+				if p.HasRequests {
+					merged.DoneTruncated = true
+					break
+				}
+			}
+		}
+	}
+	for _, r := range page.OpenRequests {
+		if !seenOpen[r.ID] {
+			seenOpen[r.ID] = true
+			merged.OpenRequests = append(merged.OpenRequests, r)
+		}
+	}
+	for _, q := range page.OpenQuestions {
+		if !seenQ[q.DecisionID] {
+			seenQ[q.DecisionID] = true
+			merged.OpenQuestions = append(merged.OpenQuestions, q)
+		}
+	}
+	for _, b := range page.Blockers {
+		key := b.RequestID + ":" + b.Participant
+		if !seenBlk[key] {
+			seenBlk[key] = true
+			merged.Blockers = append(merged.Blockers, b)
+		}
+	}
+	merged.OpenTruncated = page.OpenTruncated
+	merged.AttentionTruncated = page.AttentionTruncated
+	merged.OpenNextAfter = page.OpenNextAfter
 }
 
 func (c *Client) fetchOverviewLegacy(ctx context.Context) (OverviewSnapshot, error) {

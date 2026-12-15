@@ -1546,6 +1546,10 @@ paths:
           in: query
           required: false
           schema: {type: integer, minimum: 0, maximum: 200}
+        - name: open_after
+          in: query
+          required: false
+          schema: {type: string, pattern: '^[123]:[1-9][0-9]*$'}
       responses:
         '200':
           description: Current-state overview across active projects
@@ -5346,13 +5350,13 @@ components:
     OverviewProject:
       type: object
       additionalProperties: false
-      required: [id, name, review_mode, open_count, done_count]
+      required: [id, name, review_mode, has_requests, open_count]
       properties:
         id: {$ref: '#/components/schemas/UUID'}
         name: {type: string, minLength: 1}
         review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+        has_requests: {type: boolean}
         open_count: {type: integer, minimum: 0}
-        done_count: {type: integer, minimum: 0}
     OverviewRunning:
       type: object
       nullable: true
@@ -5485,7 +5489,7 @@ components:
     OverviewReport:
       type: object
       additionalProperties: false
-      required: [as_of, projects, open_requests, done_requests, open_questions, blockers, open_truncated, done_truncated]
+      required: [as_of, projects, open_requests, done_requests, open_questions, blockers, open_truncated, attention_truncated, done_truncated]
       properties:
         as_of: {type: string, format: date-time}
         projects:
@@ -5504,4 +5508,6 @@ components:
           type: array
           items: {$ref: '#/components/schemas/OverviewBlocker'}
         open_truncated: {type: boolean}
+        attention_truncated: {type: boolean}
+        open_next_after: {type: string, pattern: '^[123]:[1-9][0-9]*$'}
         done_truncated: {type: boolean}

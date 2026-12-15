@@ -182,6 +182,13 @@ func headerStatusBadge(s *State, now time.Time) (string, string) {
 			return "[Ожидание данных]", ansiBoldYel
 		}
 		totalReqs := len(s.Snapshot.ActiveRequests) + len(s.Snapshot.QueuedRequests) + len(s.Snapshot.DoneRequests)
+		anyNonEmpty := false
+		for _, p := range s.Snapshot.Projects {
+			if !p.Empty {
+				anyNonEmpty = true
+				break
+			}
+		}
 		ts := s.Snapshot.FetchedAt.Format("15:04:05")
 		age := ""
 		if !s.Snapshot.FetchedAt.IsZero() && now.After(s.Snapshot.FetchedAt) {
@@ -190,7 +197,7 @@ func headerStatusBadge(s *State, now time.Time) (string, string) {
 				age = fmt.Sprintf(" (%dс)", sec)
 			}
 		}
-		if len(s.Snapshot.Projects) == 0 || totalReqs == 0 {
+		if len(s.Snapshot.Projects) == 0 || (totalReqs == 0 && !anyNonEmpty) {
 			return fmt.Sprintf("[Нет данных · %s%s]", ts, age), ansiBoldCyn
 		}
 		if s.Snapshot.IncompleteMetrics {
@@ -300,7 +307,7 @@ func renderPinnedAttention(s *State, width, bodyHeight int) []styledLine {
 	if len(s.Snapshot.Attention) == 0 {
 		if s.Snapshot.AttentionUncertain {
 			lines = append(lines, styledLine{
-				text:  "  Неполные данные внимания — часть проектов не ответила (состояние неизвестно).",
+				text:  "  Неполные данные внимания — часть данных недоступна или усечена (состояние неполное).",
 				style: ansiYellow,
 			})
 		} else {
@@ -381,35 +388,11 @@ func renderProjectsStrip(s *State, width int) []styledLine {
 	parts := make([]string, 0, len(s.Snapshot.Projects))
 	emptyCount := 0
 	for _, p := range s.Snapshot.Projects {
-		if p.RequestsFailed && p.ActiveCount == 0 && p.QueuedCount == 0 && p.DoneCount == 0 {
-			parts = append(parts, fmt.Sprintf("%s (ошибка)", p.Name))
-			continue
-		}
-		if p.Empty {
+		entry, isEmpty := formatProjectStripEntry(p, s.Snapshot.DoneTruncated)
+		if isEmpty {
 			emptyCount++
-			parts = append(parts, fmt.Sprintf("%s (пуст)", p.Name))
-			continue
 		}
-		var flags []string
-		if p.ActiveCount > 0 {
-			flags = append(flags, fmt.Sprintf("акт:%d", p.ActiveCount))
-		}
-		if p.QueuedCount > 0 {
-			flags = append(flags, fmt.Sprintf("оч:%d", p.QueuedCount))
-		}
-		if p.QuestionCount > 0 {
-			flags = append(flags, fmt.Sprintf("вопр:%d", p.QuestionCount))
-		}
-		if p.BlockerCount > 0 {
-			flags = append(flags, fmt.Sprintf("блок:%d", p.BlockerCount))
-		}
-		if len(flags) == 0 && p.DoneCount > 0 {
-			flags = append(flags, fmt.Sprintf("заверш:%d", p.DoneCount))
-		}
-		if p.MetricsFailed {
-			flags = append(flags, "метрики н/д")
-		}
-		parts = append(parts, fmt.Sprintf("%s (%s)", p.Name, strings.Join(flags, ", ")))
+		parts = append(parts, entry)
 	}
 	head := fmt.Sprintf(" Проекты (%d", len(s.Snapshot.Projects))
 	if emptyCount > 0 {
@@ -426,6 +409,48 @@ func renderProjectsStrip(s *State, width int) []styledLine {
 		out[i] = styledLine{text: w, style: ansiCyan}
 	}
 	return out
+}
+
+func formatProjectStripEntry(p ProjectOverview, doneTruncated bool) (string, bool) {
+	if p.RequestsFailed && p.ActiveCount == 0 && p.QueuedCount == 0 && p.DoneCount == 0 {
+		return fmt.Sprintf("%s (ошибка)", p.Name), false
+	}
+	if p.Empty {
+		return fmt.Sprintf("%s (пуст)", p.Name), true
+	}
+	var flags []string
+	if p.ActiveCount > 0 {
+		flags = append(flags, fmt.Sprintf("акт:%d", p.ActiveCount))
+	}
+	if p.QueuedCount > 0 {
+		if p.OpenCount > p.ActiveCount+p.QueuedCount {
+			flags = append(flags, fmt.Sprintf("оч:%d+", p.QueuedCount))
+		} else {
+			flags = append(flags, fmt.Sprintf("оч:%d", p.QueuedCount))
+		}
+	} else if p.OpenCount > p.ActiveCount {
+		flags = append(flags, fmt.Sprintf("откр:%d", p.OpenCount))
+	}
+	if p.QuestionCount > 0 {
+		flags = append(flags, fmt.Sprintf("вопр:%d", p.QuestionCount))
+	}
+	if p.BlockerCount > 0 {
+		flags = append(flags, fmt.Sprintf("блок:%d", p.BlockerCount))
+	}
+	if len(flags) == 0 {
+		switch {
+		case p.DoneCount > 0 && doneTruncated:
+			flags = append(flags, fmt.Sprintf("заверш:%d+", p.DoneCount))
+		case p.DoneCount > 0:
+			flags = append(flags, fmt.Sprintf("заверш:%d", p.DoneCount))
+		default:
+			flags = append(flags, "есть заверш.")
+		}
+	}
+	if p.MetricsFailed {
+		flags = append(flags, "метрики н/д")
+	}
+	return fmt.Sprintf("%s (%s)", p.Name, strings.Join(flags, ", ")), false
 }
 
 func renderFeedSection(s *State, width, feedHeight int) []styledLine {

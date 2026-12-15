@@ -47,6 +47,7 @@ func TestOverviewContractAndBoundaries(t *testing.T) {
 	// Invalid query parameters -> 400 (validated through checkContract).
 	request(t, raw, http.MethodGet, "/v1/overview?open_limit=0", "", "", http.StatusBadRequest)
 	request(t, raw, http.MethodGet, "/v1/overview?done_limit=201", "", "", http.StatusBadRequest)
+	request(t, raw, http.MethodGet, "/v1/overview?open_after=bad", "", "", http.StatusBadRequest)
 	request(t, raw, http.MethodGet, "/v1/overview?unknown=1", "", "", http.StatusBadRequest)
 
 	// Create two active projects: one empty, one with an open request + open question.
@@ -85,12 +86,37 @@ func TestOverviewContractAndBoundaries(t *testing.T) {
 	}
 	foundEmpty := false
 	for _, p := range rep.Projects {
-		if p.ID == p2 && p.OpenCount == 0 && p.DoneCount == 0 {
+		if p.ID == p2 && !p.HasRequests && p.OpenCount == 0 {
 			foundEmpty = true
 		}
 	}
 	if !foundEmpty {
 		t.Fatalf("expected empty active project %s in overview, got %+v", p2, rep.Projects)
+	}
+
+	// Add a second request to exercise open_limit=1 + open_after pagination under OpenAPI validation.
+	assertOverviewPagination(t, raw, protected, ownerTok, p1, r1)
+}
+
+func assertOverviewPagination(t *testing.T, raw, protected http.Handler, ownerTok, p1, r1 string) {
+	t.Helper()
+	_ = overviewIDFromBody(t, reqWithAuth(t, protected, ownerTok, http.MethodPost, "/acp/v1/requests",
+		`{"project_id":"`+p1+`","goal":"Second queued request"}`, uuid.NewV4().String(), http.StatusOK))
+	page1Body := request(t, raw, http.MethodGet, "/v1/overview?open_limit=1&done_limit=0", "", "", http.StatusOK)
+	var p1Rep store.OverviewReport
+	if err := json.Unmarshal(page1Body, &p1Rep); err != nil {
+		t.Fatalf("decode page1: %v", err)
+	}
+	if !p1Rep.OpenTruncated || p1Rep.AttentionTruncated || p1Rep.OpenNextAfter == "" || len(p1Rep.OpenRequests) != 1 || p1Rep.OpenRequests[0].ID != r1 {
+		t.Fatalf("unexpected page1 overview: %+v", p1Rep)
+	}
+	page2Body := request(t, raw, http.MethodGet, "/v1/overview?open_limit=1&done_limit=0&open_after="+p1Rep.OpenNextAfter, "", "", http.StatusOK)
+	var p2Rep store.OverviewReport
+	if err := json.Unmarshal(page2Body, &p2Rep); err != nil {
+		t.Fatalf("decode page2: %v", err)
+	}
+	if p2Rep.OpenTruncated || len(p2Rep.OpenRequests) != 1 || p2Rep.OpenRequests[0].ID == r1 {
+		t.Fatalf("unexpected page2 overview: %+v", p2Rep)
 	}
 }
 

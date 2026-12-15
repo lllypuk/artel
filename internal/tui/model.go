@@ -85,6 +85,7 @@ type ProjectOverview struct {
 	ID             string
 	Name           string
 	ReviewMode     string
+	OpenCount      int
 	ActiveCount    int
 	QueuedCount    int
 	DoneCount      int
@@ -161,6 +162,7 @@ type OverviewSnapshot struct {
 	TotalQuestions           int
 	TotalBlockers            int
 	IncompleteMetrics        bool
+	DoneTruncated            bool
 	HistoryTruncated         bool
 	AttentionUncertain       bool
 	MetricsSkippedCount      int
@@ -521,8 +523,8 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 				}
 			}
 			if !found {
-				if projFailed {
-					// Never mark resolved when the project's live metrics/requests failed.
+				if projFailed || s.Snapshot.AttentionUncertain {
+					// Never mark resolved when attention data is incomplete or uncertain.
 					frame.Attention.Stale = true
 				} else {
 					frame.Attention.Resolved = true

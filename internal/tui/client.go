@@ -179,14 +179,16 @@ func classifyHTTPStatus(status int) error {
 		return ErrUnauthorized
 	case http.StatusNotFound:
 		return ErrNotFound
+	case http.StatusRequestEntityTooLarge:
+		return ErrResponseTooLarge
 	default:
 		return fmt.Errorf("%w (HTTP %d)", ErrUnavailable, status)
 	}
 }
 
-// GetOverview fetches the bounded current-state overview via GET /v1/overview
+// GetOverview fetches one bounded page of the current-state overview via GET /v1/overview
 // without scanning closed request history.
-func (c *Client) GetOverview(ctx context.Context, openLimit, doneLimit int) (store.OverviewReport, error) {
+func (c *Client) GetOverview(ctx context.Context, openLimit, doneLimit int, openAfter string) (store.OverviewReport, error) {
 	var rep store.OverviewReport
 	v := url.Values{}
 	if openLimit > 0 {
@@ -194,6 +196,9 @@ func (c *Client) GetOverview(ctx context.Context, openLimit, doneLimit int) (sto
 	}
 	if doneLimit >= 0 {
 		v.Set("done_limit", strconv.Itoa(doneLimit))
+	}
+	if openAfter != "" {
+		v.Set("open_after", openAfter)
 	}
 	path := "/v1/overview"
 	if encoded := v.Encode(); encoded != "" {

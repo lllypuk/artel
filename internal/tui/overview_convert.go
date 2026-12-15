@@ -45,9 +45,14 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 		FetchedAt:                time.Now(),
 		ServerAsOf:               rep.AsOf,
 		Projects:                 make([]ProjectOverview, 0, len(rep.Projects)),
+		DoneTruncated:            rep.DoneTruncated,
 		HistoryTruncated:         rep.OpenTruncated || rep.DoneTruncated,
+		AttentionUncertain:       rep.AttentionTruncated,
 		FailedProjectIDs:         make(map[string]bool),
 		RequestsFailedProjectIDs: make(map[string]bool),
+	}
+	if rep.AttentionTruncated {
+		snap.PartialWarnings = append(snap.PartialWarnings, "показана часть вопросов и блокировок")
 	}
 
 	projNames := make(map[string]string, len(rep.Projects))
@@ -63,40 +68,12 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 			ID:         p.ID,
 			Name:       name,
 			ReviewMode: string(p.ReviewMode),
-			DoneCount:  p.DoneCount,
-			Empty:      p.OpenCount == 0 && p.DoneCount == 0,
+			OpenCount:  p.OpenCount,
+			Empty:      !p.HasRequests,
 		})
 	}
 
-	qByReq := make(map[string][]store.OverviewQuestion)
-	for _, q := range rep.OpenQuestions {
-		qByReq[q.RequestID] = append(qByReq[q.RequestID], q)
-		pName := projNames[q.ProjectID]
-		if pName == "" {
-			pName = ShortID(q.ProjectID)
-		}
-		item := c.overviewQuestionToAttention(pName, q)
-		snap.Attention = append(snap.Attention, item)
-		snap.TotalQuestions++
-		if idx, ok := projIdx[q.ProjectID]; ok {
-			snap.Projects[idx].QuestionCount++
-		}
-	}
-
-	bByReq := make(map[string][]store.OverviewBlocker)
-	for _, b := range rep.Blockers {
-		bByReq[b.RequestID] = append(bByReq[b.RequestID], b)
-		pName := projNames[b.ProjectID]
-		if pName == "" {
-			pName = ShortID(b.ProjectID)
-		}
-		item := c.overviewBlockerToAttention(pName, b)
-		snap.Attention = append(snap.Attention, item)
-		snap.TotalBlockers++
-		if idx, ok := projIdx[b.ProjectID]; ok {
-			snap.Projects[idx].BlockerCount++
-		}
-	}
+	qByReq, bByReq := c.collectOverviewAttention(rep, projNames, projIdx, &snap)
 
 	for _, r := range rep.OpenRequests {
 		pName := projNames[r.ProjectID]
@@ -125,6 +102,9 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 		if pName == "" {
 			pName = ShortID(d.ProjectID)
 		}
+		if idx, ok := projIdx[d.ProjectID]; ok {
+			snap.Projects[idx].DoneCount++
+		}
 		snap.DoneRequests = append(snap.DoneRequests, RequestRow{
 			Key:          "req:" + d.ID,
 			ProjectID:    d.ProjectID,
@@ -141,6 +121,42 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 
 	sortOverview(&snap)
 	return snap
+}
+
+func (c *Client) collectOverviewAttention(
+	rep store.OverviewReport,
+	projNames map[string]string,
+	projIdx map[string]int,
+	snap *OverviewSnapshot,
+) (map[string][]store.OverviewQuestion, map[string][]store.OverviewBlocker) {
+	qByReq := make(map[string][]store.OverviewQuestion)
+	for _, q := range rep.OpenQuestions {
+		qByReq[q.RequestID] = append(qByReq[q.RequestID], q)
+		pName := projNames[q.ProjectID]
+		if pName == "" {
+			pName = ShortID(q.ProjectID)
+		}
+		snap.Attention = append(snap.Attention, c.overviewQuestionToAttention(pName, q))
+		snap.TotalQuestions++
+		if idx, ok := projIdx[q.ProjectID]; ok {
+			snap.Projects[idx].QuestionCount++
+		}
+	}
+
+	bByReq := make(map[string][]store.OverviewBlocker)
+	for _, b := range rep.Blockers {
+		bByReq[b.RequestID] = append(bByReq[b.RequestID], b)
+		pName := projNames[b.ProjectID]
+		if pName == "" {
+			pName = ShortID(b.ProjectID)
+		}
+		snap.Attention = append(snap.Attention, c.overviewBlockerToAttention(pName, b))
+		snap.TotalBlockers++
+		if idx, ok := projIdx[b.ProjectID]; ok {
+			snap.Projects[idx].BlockerCount++
+		}
+	}
+	return qByReq, bByReq
 }
 
 func (c *Client) overviewQuestionToAttention(pName string, q store.OverviewQuestion) AttentionItem {

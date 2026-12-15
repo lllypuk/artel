@@ -74,7 +74,10 @@ var deliveryPolicySchema string
 //go:embed delivery_groups_schema.sql
 var deliveryGroupsSchema string
 
-const schemaVersion = 20
+//go:embed overview_indexes_schema.sql
+var overviewIndexesSchema string
+
+const schemaVersion = 21
 
 type Store struct {
 	db                  *sql.DB
@@ -435,6 +438,9 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		return err
 	}
 	if err := migrateDeliveryGroups(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateOverviewIndexes(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{

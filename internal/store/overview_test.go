@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 	"uuid"
@@ -29,6 +30,32 @@ func seedOverviewDoneRequests(t *testing.T, st *Store, projID, now string, count
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func seedOverviewTodoRequests(t *testing.T, st *Store, projID, now string, count int) []string {
+	t.Helper()
+	tx, err := st.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, count)
+	for i := range count {
+		rid := uuid.NewV4().String()
+		ids = append(ids, rid)
+		rec, _ := json.Marshal(domain.Request{
+			ID: rid, ProjectID: projID, Goal: fmt.Sprintf("Queued todo %d", i), State: "todo", Coordinator: domain.Coordinator, CreatedAt: now,
+		})
+		if _, err := tx.ExecContext(t.Context(), "INSERT INTO work_requests(id,project_id,record,review_required) VALUES(?,?,?,0)", rid, projID, string(rec)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(t.Context(), "INSERT INTO acp_assignments(request_id,participant,wake,consumed,phase) VALUES(?, 'coordinator', 1, 0, 'idle')", rid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return ids
 }
 
 func seedOverviewRunningReviewRequest(t *testing.T, st *Store, projID, now string) (reqID, revID string) {
@@ -91,11 +118,46 @@ func seedOverviewReviewBlockedRequest(t *testing.T, st *Store, projID string) (r
 	return reqID, revID
 }
 
+func seedOverviewQuestionRequest(t *testing.T, st *Store, projID, now string) (reqID, decID string) {
+	t.Helper()
+	reqID = uuid.NewV4().String()
+	decID = uuid.NewV4().String()
+	rec, _ := json.Marshal(domain.Request{
+		ID: reqID, ProjectID: projID, Goal: "Older open question", State: "in_progress", Coordinator: domain.Coordinator, CreatedAt: now,
+	})
+	if _, err := st.db.ExecContext(t.Context(), "INSERT INTO work_requests(id,project_id,record,review_required) VALUES(?,?,?,0)", reqID, projID, string(rec)); err != nil {
+		t.Fatal(err)
+	}
+	decRec, _ := json.Marshal(domain.RequestDecision{
+		ID: decID, RequestID: reqID, Author: domain.Coordinator, Recipient: domain.RequestOwner,
+		Question: "Choose option?", Scope: "API", Options: []string{"A", "B"}, Recommendation: "A", CreatedAt: now,
+	})
+	if _, err := st.db.ExecContext(t.Context(), "INSERT INTO request_decisions(id,request_id,record) VALUES(?,?,?)", decID, reqID, string(decRec)); err != nil {
+		t.Fatal(err)
+	}
+	return reqID, decID
+}
+
+func seedOverviewProject(t *testing.T, st *Store, name string, mode domain.ReviewMode) string {
+	t.Helper()
+	projID := uuid.NewV4().String()
+	projJSON, _ := json.Marshal(domain.Project{
+		ID: projID, Name: name, RootPath: t.TempDir(), ReviewMode: mode, Version: 1,
+	})
+	if _, err := st.db.ExecContext(t.Context(), "INSERT INTO projects(id,root_path,archived,record,review_mode) VALUES(?,?,0,?,?)",
+		projID, "/tmp/"+projID, string(projJSON), string(mode)); err != nil {
+		t.Fatal(err)
+	}
+	return projID
+}
+
 // TestOverviewBoundedAndReviewAttribution verifies:
 // 1. An open request with a pending/running revmux review (and no active ACP turn)
 // is returned even behind >400 completed requests, with done_requests bounded.
 // 2. A review-blocked coordinator assignment reports block_source="review" linked
 // to the blocking review round even if an older blocked ACP turn existed.
+// 3. Empty vs non-empty projects are distinguished via indexed has_requests without
+// full-history done_count scans.
 func TestOverviewBoundedAndReviewAttribution(t *testing.T) {
 	ctx := t.Context()
 	st, err := Open(ctx, filepath.Join(t.TempDir(), "overview.sqlite"))
@@ -104,16 +166,13 @@ func TestOverviewBoundedAndReviewAttribution(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	projID := uuid.NewV4().String()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	projJSON, _ := json.Marshal(domain.Project{
-		ID: projID, Name: "ReviewProj", RootPath: t.TempDir(), ReviewMode: domain.ReviewModeRevmux, Version: 1,
-	})
-	if _, err := st.db.ExecContext(ctx, "INSERT INTO projects(id,root_path,archived,record,review_mode) VALUES(?,?,0,?,?)",
-		projID, "/tmp/revproj", string(projJSON), string(domain.ReviewModeRevmux)); err != nil {
-		t.Fatal(err)
-	}
+	projID := seedOverviewProject(t, st, "ReviewProj", domain.ReviewModeRevmux)
+	doneOnlyProj := seedOverviewProject(t, st, "DoneOnlyProj", domain.ReviewModeCoordinator)
+	emptyProj := seedOverviewProject(t, st, "EmptyProj", domain.ReviewModeCoordinator)
 
+	// Older done requests in DoneOnlyProj are outside global done_limit=10, yet HasRequests must stay true.
+	seedOverviewDoneRequests(t, st, doneOnlyProj, now, 3)
 	seedOverviewDoneRequests(t, st, projID, now, 420)
 	revReqID, revID := seedOverviewRunningReviewRequest(t, st, projID, now)
 	_, blkRevID := seedOverviewReviewBlockedRequest(t, st, projID)
@@ -125,14 +184,296 @@ func TestOverviewBoundedAndReviewAttribution(t *testing.T) {
 	if !rep.DoneTruncated || len(rep.DoneRequests) != 10 {
 		t.Fatalf("expected bounded 10 done requests with done_truncated=true, got len=%d trunc=%v", len(rep.DoneRequests), rep.DoneTruncated)
 	}
-	if len(rep.Projects) != 1 || rep.Projects[0].DoneCount != 420 || rep.Projects[0].OpenCount != 2 {
-		t.Fatalf("unexpected project counts: %+v", rep.Projects)
+	projByID := make(map[string]OverviewProject, len(rep.Projects))
+	for _, p := range rep.Projects {
+		projByID[p.ID] = p
+	}
+	if p := projByID[projID]; !p.HasRequests || p.OpenCount != 2 {
+		t.Fatalf("unexpected ReviewProj summary: %+v", p)
+	}
+	if p := projByID[doneOnlyProj]; !p.HasRequests || p.OpenCount != 0 {
+		t.Fatalf("DoneOnlyProj with older done requests must report HasRequests=true: %+v", p)
+	}
+	if p := projByID[emptyProj]; p.HasRequests || p.OpenCount != 0 {
+		t.Fatalf("EmptyProj must report HasRequests=false: %+v", p)
 	}
 	if len(rep.OpenRequests) != 2 {
 		t.Fatalf("expected both open requests past 420 done requests, got %d", len(rep.OpenRequests))
 	}
 
 	assertOverviewReviewReport(t, rep, revReqID, revID, blkRevID)
+}
+
+// TestOverviewPrioritizesAttentionAndActiveOverNewerTodos verifies:
+// Older open question, blocker, and active review in Project Beta are never crowded
+// out by newer queued todo requests in Project Alpha under a small open_limit, and
+// cursor pagination via open_after visits all remaining open requests without duplicates.
+func TestOverviewPrioritizesAttentionAndActiveOverNewerTodos(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "overview_prio.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	betaID := seedOverviewProject(t, st, "Beta", domain.ReviewModeRevmux)
+	alphaID := seedOverviewProject(t, st, "Alpha", domain.ReviewModeCoordinator)
+
+	// Seed OLDER attention & active review items in Beta first (lowest rowids).
+	qReqID, decID := seedOverviewQuestionRequest(t, st, betaID, now)
+	blkReqID, _ := seedOverviewReviewBlockedRequest(t, st, betaID)
+	revReqID, _ := seedOverviewRunningReviewRequest(t, st, betaID, now)
+
+	// Seed 15 NEWER todo requests in Alpha (highest rowids).
+	seedOverviewTodoRequests(t, st, alphaID, now, 15)
+
+	// With open_limit=5, all 3 older Beta items must appear on page 1 before Alpha's todos.
+	p1, err := st.Overview(ctx, OverviewQuery{OpenLimit: 5, DoneLimit: 0})
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if !p1.OpenTruncated || p1.AttentionTruncated || p1.OpenNextAfter == "" {
+		t.Fatalf("expected open_truncated=true attention_truncated=false with cursor, got trunc=%v attnTrunc=%v cursor=%q",
+			p1.OpenTruncated, p1.AttentionTruncated, p1.OpenNextAfter)
+	}
+	if len(p1.OpenQuestions) != 1 || p1.OpenQuestions[0].DecisionID != decID {
+		t.Fatalf("older Beta question crowded out: %+v", p1.OpenQuestions)
+	}
+	if len(p1.Blockers) != 1 || p1.Blockers[0].RequestID != blkReqID {
+		t.Fatalf("older Beta blocker crowded out: %+v", p1.Blockers)
+	}
+	gotIDs := make(map[string]bool)
+	for _, r := range p1.OpenRequests {
+		gotIDs[r.ID] = true
+	}
+	for _, want := range []string{qReqID, blkReqID, revReqID} {
+		if !gotIDs[want] {
+			t.Fatalf("missing prioritized Beta request %s on page 1 (got %v)", want, gotIDs)
+		}
+	}
+
+	// Paginate through all remaining pages and confirm total 18 unique open requests.
+	assertOverviewPaginationComplete(t, st, p1.OpenNextAfter, gotIDs, 18)
+	assertOverviewTier1Truncation(t, st)
+}
+
+func assertOverviewPaginationComplete(t *testing.T, st *Store, cursor string, gotIDs map[string]bool, wantTotal int) {
+	t.Helper()
+	for range 10 {
+		if cursor == "" {
+			break
+		}
+		pg, err := st.Overview(t.Context(), OverviewQuery{OpenLimit: 5, DoneLimit: 0, OpenAfter: cursor})
+		if err != nil {
+			t.Fatalf("page cursor=%s: %v", cursor, err)
+		}
+		for _, r := range pg.OpenRequests {
+			if gotIDs[r.ID] {
+				t.Fatalf("duplicate open request %s across overview pages", r.ID)
+			}
+			gotIDs[r.ID] = true
+		}
+		cursor = pg.OpenNextAfter
+	}
+	if cursor != "" || len(gotIDs) != wantTotal {
+		t.Fatalf("pagination incomplete: cursor=%q unique=%d want %d", cursor, len(gotIDs), wantTotal)
+	}
+}
+
+func assertOverviewTier1Truncation(t *testing.T, st *Store) {
+	t.Helper()
+	// With open_limit=1 when 2 Tier-1 attention requests exist, attention_truncated must be true on page 1
+	// and false once Tier 1 finishes on page 2.
+	t1, err := st.Overview(t.Context(), OverviewQuery{OpenLimit: 1, DoneLimit: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !t1.AttentionTruncated || !t1.OpenTruncated || !strings.HasPrefix(t1.OpenNextAfter, "1:") {
+		t.Fatalf("expected attention_truncated=true with tier-1 cursor, got %+v", t1)
+	}
+	t2, err := st.Overview(t.Context(), OverviewQuery{OpenLimit: 1, DoneLimit: 0, OpenAfter: t1.OpenNextAfter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if t2.AttentionTruncated || !t2.OpenTruncated {
+		t.Fatalf("expected attention_truncated=false after finishing tier-1, got attnTrunc=%v openTrunc=%v", t2.AttentionTruncated, t2.OpenTruncated)
+	}
+}
+
+// TestOverviewQueryPlansUsePartialIndexes verifies that refresh queries do not
+// perform full-table scans of historical done rows in work_requests or closed decisions.
+func TestOverviewQueryPlansUsePartialIndexes(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "overview_plan.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	checks := []struct {
+		name      string
+		query     string
+		wantIndex string
+	}{
+		{
+			name: "open_counts_by_project",
+			query: `SELECT r.project_id, count(*)
+				FROM work_requests r CROSS JOIN projects p ON p.id=r.project_id
+				WHERE p.archived=0 AND json_extract(r.record,'$.state')!='done'
+				GROUP BY r.project_id`,
+			wantIndex: "work_requests_open_project",
+		},
+		{
+			name: "tier1_open_decisions",
+			query: `SELECT DISTINCT r.rowid
+				FROM request_decisions d JOIN work_requests r ON r.id=d.request_id JOIN projects p ON p.id=r.project_id
+				WHERE coalesce(json_extract(d.record,'$.choice'),'')='' AND p.archived=0 AND json_extract(r.record,'$.state')!='done'`,
+			wantIndex: "request_decisions_open",
+		},
+		{
+			name: "tier1_blocked_acp",
+			query: `SELECT DISTINCT r.rowid
+				FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id JOIN projects p ON p.id=r.project_id
+				WHERE a.phase!='idle' AND a.phase='blocked' AND p.archived=0 AND json_extract(r.record,'$.state')!='done'`,
+			wantIndex: "acp_assignments_active_phase",
+		},
+		{
+			name: "tier2_active_acp",
+			query: `SELECT DISTINCT r.rowid
+				FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id JOIN projects p ON p.id=r.project_id
+				WHERE a.phase!='idle' AND a.phase IN ('setup','running') AND p.archived=0 AND json_extract(r.record,'$.state')!='done'`,
+			wantIndex: "acp_assignments_active_phase",
+		},
+		{
+			name: "tier2_active_reviews",
+			query: `SELECT DISTINCT r.rowid
+				FROM request_reviews rv JOIN work_requests r ON r.id=rv.request_id JOIN projects p ON p.id=r.project_id
+				WHERE rv.state IN ('pending','running') AND p.archived=0 AND json_extract(r.record,'$.state')!='done'`,
+			wantIndex: "request_reviews_active",
+		},
+		{
+			name: "tier2_in_progress",
+			query: `SELECT r.rowid
+				FROM work_requests r CROSS JOIN projects p ON p.id=r.project_id
+				WHERE (json_extract(r.record,'$.state')='in_progress')=1 AND json_extract(r.record,'$.state')='in_progress' AND p.archived=0
+				ORDER BY r.rowid DESC`,
+			wantIndex: "work_requests_in_progress_row",
+		},
+		{
+			name: "tier3_open_tail",
+			query: `SELECT r.rowid
+				FROM work_requests r CROSS JOIN projects p ON p.id=r.project_id
+				WHERE (json_extract(r.record,'$.state')!='done')=1 AND json_extract(r.record,'$.state')!='done' AND json_extract(r.record,'$.state')!='in_progress' AND p.archived=0
+				ORDER BY r.rowid DESC`,
+			wantIndex: "work_requests_open_row",
+		},
+		{
+			name: "done_tail",
+			query: `SELECT r.record
+				FROM work_requests r CROSS JOIN projects p ON p.id=r.project_id
+				WHERE (json_extract(r.record,'$.state')='done')=1 AND json_extract(r.record,'$.state')='done' AND p.archived=0
+				ORDER BY r.rowid DESC LIMIT 51`,
+			wantIndex: "work_requests_done_row",
+		},
+	}
+
+	for _, tc := range checks {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rows.Close() }()
+			var details []string
+			for rows.Next() {
+				var id, parent, unused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				details = append(details, detail)
+			}
+			joined := strings.Join(details, " | ")
+			if !strings.Contains(joined, tc.wantIndex) {
+				t.Fatalf("expected index %s in plan, got: %s", tc.wantIndex, joined)
+			}
+		})
+	}
+}
+
+// TestOverviewQueuedRespectsCardDependenciesAndDirectedException verifies that
+// isOverviewQueued aligns with eligibleACP (internal/store/acp.go:332-344):
+// a planned card waiting on an unfinished dependency is not queued unless directed=1,
+// and becomes queued once its dependency reaches done.
+func TestOverviewQueuedRespectsCardDependenciesAndDirectedException(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "overview_deps.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	projID := seedOverviewProject(t, st, "DepsProj", domain.ReviewModeCoordinator)
+	reqID := uuid.NewV4().String()
+	card1ID := uuid.NewV4().String()
+	card2ID := uuid.NewV4().String()
+
+	reqRec, _ := json.Marshal(domain.Request{
+		ID: reqID, ProjectID: projID, Goal: "Dependent cards", State: "in_progress", Coordinator: domain.Coordinator, CreatedAt: now,
+	})
+	if _, err := st.db.ExecContext(ctx, "INSERT INTO work_requests(id,project_id,record,review_required) VALUES(?,?,?,0)", reqID, projID, string(reqRec)); err != nil {
+		t.Fatal(err)
+	}
+	c1Rec, _ := json.Marshal(domain.RequestCard{ID: card1ID, RequestID: reqID, Title: "Card 1", State: "review", Version: 2})
+	c2Rec, _ := json.Marshal(domain.RequestCard{ID: card2ID, RequestID: reqID, Title: "Card 2", State: "planned", DependsOn: []string{card1ID}, Version: 1})
+	if _, err := st.db.ExecContext(ctx, "INSERT INTO request_cards(id,request_id,record) VALUES(?,?,?),(?,?,?)",
+		card1ID, reqID, string(c1Rec), card2ID, reqID, string(c2Rec)); err != nil {
+		t.Fatal(err)
+	}
+	// Card 2 has wake=1 from add-card, coordinator is caught up (wake=1, consumed=1).
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO acp_assignments(request_id,participant,wake,consumed,directed,phase)
+		VALUES(?, 'coordinator', 1, 1, 0, 'idle'), (?, ?, 1, 0, 0, 'idle')`, reqID, reqID, card2ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Dependency Card 1 is still in review -> Card 2 must NOT be reported as queued.
+	rep, err := st.Overview(ctx, OverviewQuery{OpenLimit: 10, DoneLimit: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.OpenRequests) != 1 || rep.OpenRequests[0].Queued != nil {
+		t.Fatalf("card with unfinished depends_on must not be queued, got %+v", rep.OpenRequests)
+	}
+
+	// 2. Directed message to Card 2 bypasses depends_on per eligibleACP -> MUST be queued.
+	if _, err := st.db.ExecContext(ctx, "UPDATE acp_assignments SET directed=1 WHERE request_id=? AND participant=?", reqID, card2ID); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = st.Overview(ctx, OverviewQuery{OpenLimit: 10, DoneLimit: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.OpenRequests[0].Queued == nil || rep.OpenRequests[0].Queued.Participant != card2ID {
+		t.Fatalf("directed card should be queued even with unfinished depends_on, got %+v", rep.OpenRequests[0].Queued)
+	}
+
+	// 3. Clear directed and finish Card 1 -> Card 2 is now ready_for_slot.
+	c1Done, _ := json.Marshal(domain.RequestCard{ID: card1ID, RequestID: reqID, Title: "Card 1", State: "done", Version: 3})
+	if _, err := st.db.ExecContext(ctx, "UPDATE acp_assignments SET directed=0 WHERE request_id=? AND participant=?", reqID, card2ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, "UPDATE request_cards SET record=? WHERE id=?", string(c1Done), card1ID); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = st.Overview(ctx, OverviewQuery{OpenLimit: 10, DoneLimit: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.OpenRequests[0].Queued == nil || rep.OpenRequests[0].Queued.Participant != card2ID || rep.OpenRequests[0].Queued.QueueReason != "ready_for_slot" {
+		t.Fatalf("card with satisfied depends_on should be ready_for_slot, got %+v", rep.OpenRequests[0].Queued)
+	}
 }
 
 func assertOverviewReviewReport(t *testing.T, rep OverviewReport, revReqID, revID, blkRevID string) {

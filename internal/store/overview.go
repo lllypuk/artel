@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,20 +21,30 @@ const (
 	MaxOverviewDoneLimit     = 200
 )
 
+func migrateOverviewIndexes(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 21 {
+		if _, err := tx.ExecContext(ctx, overviewIndexesSchema); err != nil {
+			return fmt.Errorf("upgrade overview indexes schema: %w", err)
+		}
+	}
+	return nil
+}
+
 // OverviewQuery bounds the current-state owner overview read.
 type OverviewQuery struct {
 	OpenLimit int
 	DoneLimit int
+	OpenAfter string
 	AsOf      time.Time
 }
 
-// OverviewProject summarizes one active project and its request counts.
+// OverviewProject summarizes one active project without scanning closed history.
 type OverviewProject struct {
-	ID         string            `json:"id"`
-	Name       string            `json:"name"`
-	ReviewMode domain.ReviewMode `json:"review_mode"`
-	OpenCount  int               `json:"open_count"`
-	DoneCount  int               `json:"done_count"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	ReviewMode  domain.ReviewMode `json:"review_mode"`
+	HasRequests bool              `json:"has_requests"`
+	OpenCount   int               `json:"open_count"`
 }
 
 // OverviewRunning describes an active ACP turn on an open request.
@@ -152,19 +165,33 @@ type OverviewBlocker struct {
 
 // OverviewReport is the bounded current-state projection served by GET /v1/overview.
 type OverviewReport struct {
-	AsOf          string                `json:"as_of"`
-	Projects      []OverviewProject     `json:"projects"`
-	OpenRequests  []OverviewOpenRequest `json:"open_requests"`
-	DoneRequests  []OverviewDoneRequest `json:"done_requests"`
-	OpenQuestions []OverviewQuestion    `json:"open_questions"`
-	Blockers      []OverviewBlocker     `json:"blockers"`
-	OpenTruncated bool                  `json:"open_truncated"`
-	DoneTruncated bool                  `json:"done_truncated"`
+	AsOf               string                `json:"as_of"`
+	Projects           []OverviewProject     `json:"projects"`
+	OpenRequests       []OverviewOpenRequest `json:"open_requests"`
+	DoneRequests       []OverviewDoneRequest `json:"done_requests"`
+	OpenQuestions      []OverviewQuestion    `json:"open_questions"`
+	Blockers           []OverviewBlocker     `json:"blockers"`
+	OpenTruncated      bool                  `json:"open_truncated"`
+	AttentionTruncated bool                  `json:"attention_truncated"`
+	OpenNextAfter      string                `json:"open_next_after,omitempty"`
+	DoneTruncated      bool                  `json:"done_truncated"`
+}
+
+type overviewCursor struct {
+	tier   int
+	rowid  int64
+	active bool
+}
+
+type ovPickedRow struct {
+	tier  int
+	rowid int64
 }
 
 type ovCardInfo struct {
-	title string
-	state string
+	title     string
+	state     string
+	dependsOn []string
 }
 
 type ovAssignment struct {
@@ -200,10 +227,44 @@ type ovTurn struct {
 	totalTokens     *int64
 }
 
+// ValidOverviewCursor reports whether raw is a valid canonical open_after cursor ("<tier>:<rowid>").
+func ValidOverviewCursor(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	_, err := parseOverviewCursor(raw)
+	return err == nil
+}
+
+func parseOverviewCursor(raw string) (overviewCursor, error) {
+	if raw == "" {
+		return overviewCursor{}, nil
+	}
+	tierStr, rowStr, ok := strings.Cut(raw, ":")
+	if !ok || strings.Contains(rowStr, ":") {
+		return overviewCursor{}, domain.Invalid("invalid open_after cursor")
+	}
+	if tierStr != "1" && tierStr != "2" && tierStr != "3" {
+		return overviewCursor{}, domain.Invalid("invalid open_after cursor")
+	}
+	rowid, err := strconv.ParseInt(rowStr, 10, 64)
+	if err != nil || rowid < 1 || strconv.FormatInt(rowid, 10) != rowStr {
+		return overviewCursor{}, domain.Invalid("invalid open_after cursor")
+	}
+	return overviewCursor{
+		tier:   int(tierStr[0] - '0'),
+		rowid:  rowid,
+		active: true,
+	}, nil
+}
+
 // Overview computes a bounded current-state overview across all active projects
-// without scanning closed requests' turn, transition, decision, or channel history.
+// using indexed lookups so refresh cost never grows with closed request history.
+// Attention requests (open questions and blockers) and active work (running ACP,
+// active revmux reviews, in_progress requests) are always prioritized ahead of
+// queued todo requests and support cursor pagination via OpenAfter/OpenNextAfter.
 func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, error) {
-	openLimit, doneLimit, err := normalizeOverviewLimits(q)
+	openLimit, doneLimit, cur, err := normalizeOverviewQuery(q)
 	if err != nil {
 		return OverviewReport{}, err
 	}
@@ -234,11 +295,17 @@ func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, 
 		return report, nil
 	}
 
-	openReqs, openTrunc, err := loadOverviewOpenRequests(ctx, tx, openLimit)
+	if err := loadOverviewProjectOpenCounts(ctx, tx, &report, projIndex); err != nil {
+		return OverviewReport{}, err
+	}
+
+	openReqs, openTrunc, attnTrunc, nextAfter, err := loadOverviewOpenRequests(ctx, tx, openLimit, cur)
 	if err != nil {
 		return OverviewReport{}, err
 	}
 	report.OpenTruncated = openTrunc
+	report.AttentionTruncated = attnTrunc
+	report.OpenNextAfter = nextAfter
 
 	doneReqs, doneTrunc, err := loadOverviewDoneRequests(ctx, tx, doneLimit)
 	if err != nil {
@@ -247,9 +314,6 @@ func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, 
 	report.DoneRequests = doneReqs
 	report.DoneTruncated = doneTrunc
 
-	if err := countOverviewRequestsByProject(ctx, tx, &report, projIndex); err != nil {
-		return OverviewReport{}, err
-	}
 	if len(openReqs) == 0 {
 		return report, nil
 	}
@@ -259,19 +323,23 @@ func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, 
 	return report, nil
 }
 
-func normalizeOverviewLimits(q OverviewQuery) (openLimit, doneLimit int, err error) {
+func normalizeOverviewQuery(q OverviewQuery) (openLimit, doneLimit int, cur overviewCursor, err error) {
 	openLimit = q.OpenLimit
 	if openLimit == 0 {
 		openLimit = DefaultOverviewOpenLimit
 	}
 	if openLimit < 1 || openLimit > MaxOverviewOpenLimit {
-		return 0, 0, domain.Invalid("open_limit must be between 1 and 500")
+		return 0, 0, overviewCursor{}, domain.Invalid("open_limit must be between 1 and 500")
 	}
 	doneLimit = q.DoneLimit
 	if doneLimit < 0 || doneLimit > MaxOverviewDoneLimit {
-		return 0, 0, domain.Invalid("done_limit must be between 0 and 200")
+		return 0, 0, overviewCursor{}, domain.Invalid("done_limit must be between 0 and 200")
 	}
-	return openLimit, doneLimit, nil
+	cur, err = parseOverviewCursor(q.OpenAfter)
+	if err != nil {
+		return 0, 0, overviewCursor{}, err
+	}
+	return openLimit, doneLimit, cur, nil
 }
 
 func loadOverviewProjects(ctx context.Context, tx *sql.Tx, report *OverviewReport) (map[string]int, error) {
@@ -279,9 +347,17 @@ func loadOverviewProjects(ctx context.Context, tx *sql.Tx, report *OverviewRepor
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT id, record, 'coordinator' FROM projects WHERE archived=0 ORDER BY lower(coalesce(json_extract(record,'$.name'),'')), id"
+	query := `SELECT p.id, p.record, 'coordinator',
+		       EXISTS(SELECT 1 FROM work_requests r WHERE r.project_id=p.id)
+		FROM projects p
+		WHERE p.archived=0
+		ORDER BY lower(coalesce(json_extract(p.record,'$.name'),'')), p.id`
 	if hasMode {
-		query = "SELECT id, record, review_mode FROM projects WHERE archived=0 ORDER BY lower(coalesce(json_extract(record,'$.name'),'')), id"
+		query = `SELECT p.id, p.record, p.review_mode,
+			       EXISTS(SELECT 1 FROM work_requests r WHERE r.project_id=p.id)
+			FROM projects p
+			WHERE p.archived=0
+			ORDER BY lower(coalesce(json_extract(p.record,'$.name'),'')), p.id`
 	}
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
@@ -292,7 +368,8 @@ func loadOverviewProjects(ctx context.Context, tx *sql.Tx, report *OverviewRepor
 	for rows.Next() {
 		var id, mode string
 		var raw []byte
-		if err := rows.Scan(&id, &raw, &mode); err != nil {
+		var hasReqs bool
+		if err := rows.Scan(&id, &raw, &mode, &hasReqs); err != nil {
 			return nil, err
 		}
 		var proj domain.Project
@@ -305,22 +382,23 @@ func loadOverviewProjects(ctx context.Context, tx *sql.Tx, report *OverviewRepor
 		}
 		idx[id] = len(report.Projects)
 		report.Projects = append(report.Projects, OverviewProject{
-			ID:         id,
-			Name:       proj.Name,
-			ReviewMode: rm,
+			ID:          id,
+			Name:        proj.Name,
+			ReviewMode:  rm,
+			HasRequests: hasReqs,
 		})
 	}
 	return idx, rows.Err()
 }
 
-func countOverviewRequestsByProject(ctx context.Context, tx *sql.Tx, report *OverviewReport, idx map[string]int) error {
+// loadOverviewProjectOpenCounts counts open requests per active project using the
+// partial covering index work_requests_open_project without touching closed rows.
+func loadOverviewProjectOpenCounts(ctx context.Context, tx *sql.Tx, report *OverviewReport, idx map[string]int) error {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT r.project_id,
-		       SUM(CASE WHEN json_extract(r.record,'$.state')='done' THEN 0 ELSE 1 END),
-		       SUM(CASE WHEN json_extract(r.record,'$.state')='done' THEN 1 ELSE 0 END)
+		SELECT r.project_id, count(*)
 		FROM work_requests r
-		JOIN projects p ON p.id=r.project_id
-		WHERE p.archived=0
+		CROSS JOIN projects p ON p.id=r.project_id
+		WHERE p.archived=0 AND json_extract(r.record,'$.state')!='done'
 		GROUP BY r.project_id`)
 	if err != nil {
 		return err
@@ -328,67 +406,384 @@ func countOverviewRequestsByProject(ctx context.Context, tx *sql.Tx, report *Ove
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var pid string
-		var openCount, doneCount int
-		if err := rows.Scan(&pid, &openCount, &doneCount); err != nil {
+		var openCount int
+		if err := rows.Scan(&pid, &openCount); err != nil {
 			return err
 		}
 		if i, ok := idx[pid]; ok {
 			report.Projects[i].OpenCount = openCount
-			report.Projects[i].DoneCount = doneCount
 		}
 	}
 	return rows.Err()
 }
 
-func loadOverviewOpenRequests(ctx context.Context, tx *sql.Tx, limit int) ([]domain.Request, bool, error) {
+func loadOverviewOpenRequests(ctx context.Context, tx *sql.Tx, limit int, cur overviewCursor) (reqs []domain.Request, openTrunc, attnTrunc bool, nextAfter string, err error) {
+	picked, openTrunc, attnTrunc, nextAfter, err := selectOverviewOpenRowIDs(ctx, tx, limit, cur)
+	if err != nil || len(picked) == 0 {
+		return nil, openTrunc, attnTrunc, nextAfter, err
+	}
+	reqs, err = loadOverviewRequestsByRowIDs(ctx, tx, picked)
+	if err != nil {
+		return nil, false, false, "", err
+	}
+	return reqs, openTrunc, attnTrunc, nextAfter, nil
+}
+
+func selectOverviewOpenRowIDs(ctx context.Context, tx *sql.Tx, limit int, cur overviewCursor) (picked []ovPickedRow, openTrunc, attnTrunc bool, nextAfter string, err error) {
+	tier1Set, err := loadOverviewTier1RowIDs(ctx, tx)
+	if err != nil {
+		return nil, false, false, "", err
+	}
+
+	if !cur.active || cur.tier == 1 {
+		tier1 := sortedRowIDsDescAfter(tier1Set, cur, 1)
+		if len(tier1) > limit {
+			picked = make([]ovPickedRow, limit)
+			for i := range limit {
+				picked[i] = ovPickedRow{tier: 1, rowid: tier1[i]}
+			}
+			return picked, true, true, formatOverviewCursor(picked[limit-1]), nil
+		}
+		for _, rid := range tier1 {
+			picked = append(picked, ovPickedRow{tier: 1, rowid: rid})
+		}
+	}
+
+	tier2LiveSet, err := loadOverviewTier2LiveRowIDs(ctx, tx)
+	if err != nil {
+		return nil, false, false, "", err
+	}
+
+	if len(picked) <= limit && (!cur.active || cur.tier <= 2) {
+		need := (limit + 1) - len(picked)
+		tier2, err := loadOverviewTier2RowIDs(ctx, tx, need, cur, tier1Set, tier2LiveSet)
+		if err != nil {
+			return nil, false, false, "", err
+		}
+		for _, rid := range tier2 {
+			picked = append(picked, ovPickedRow{tier: 2, rowid: rid})
+		}
+	}
+
+	if len(picked) <= limit {
+		need := (limit + 1) - len(picked)
+		tier3, err := loadOverviewTier3RowIDs(ctx, tx, need, cur, tier1Set, tier2LiveSet)
+		if err != nil {
+			return nil, false, false, "", err
+		}
+		for _, rid := range tier3 {
+			picked = append(picked, ovPickedRow{tier: 3, rowid: rid})
+		}
+	}
+
+	if len(picked) > limit {
+		picked = picked[:limit]
+		return picked, true, false, formatOverviewCursor(picked[limit-1]), nil
+	}
+	return picked, false, false, "", nil
+}
+
+func formatOverviewCursor(row ovPickedRow) string {
+	return fmt.Sprintf("%d:%d", row.tier, row.rowid)
+}
+
+func sortedRowIDsDescAfter(set map[int64]bool, cur overviewCursor, tier int) []int64 {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(set))
+	for rid := range set {
+		if cur.active && cur.tier == tier && rid >= cur.rowid {
+			continue
+		}
+		out = append(out, rid)
+	}
+	slices.SortFunc(out, func(a, b int64) int {
+		switch {
+		case a > b:
+			return -1
+		case a < b:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return out
+}
+
+func scanRowIDSet(ctx context.Context, tx *sql.Tx, query string, dst map[int64]bool, args ...any) error {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var rid int64
+		if err := rows.Scan(&rid); err != nil {
+			return err
+		}
+		dst[rid] = true
+	}
+	return rows.Err()
+}
+
+// loadOverviewTier1RowIDs finds all open requests in active projects with either
+// an unanswered owner decision or a blocked ACP assignment, using partial indexes.
+func loadOverviewTier1RowIDs(ctx context.Context, tx *sql.Tx) (map[int64]bool, error) {
+	set := make(map[int64]bool)
+	if err := scanRowIDSet(ctx, tx, `
+		SELECT DISTINCT r.rowid
+		FROM request_decisions d
+		JOIN work_requests r ON r.id=d.request_id
+		JOIN projects p ON p.id=r.project_id
+		WHERE coalesce(json_extract(d.record,'$.choice'),'')=''
+		  AND p.archived=0
+		  AND json_extract(r.record,'$.state')!='done'`, set); err != nil {
+		return nil, err
+	}
+	hasACP, err := hasTable(ctx, tx, "acp_assignments")
+	if err != nil {
+		return nil, err
+	}
+	if hasACP {
+		if err := scanRowIDSet(ctx, tx, `
+			SELECT DISTINCT r.rowid
+			FROM acp_assignments a
+			JOIN work_requests r ON r.id=a.request_id
+			JOIN projects p ON p.id=r.project_id
+			WHERE a.phase!='idle' AND a.phase='blocked'
+			  AND p.archived=0
+			  AND json_extract(r.record,'$.state')!='done'`, set); err != nil {
+			return nil, err
+		}
+	}
+	return set, nil
+}
+
+// loadOverviewTier2LiveRowIDs finds open requests with an active ACP turn
+// (setup/running) or an active revmux review (pending/running) via partial indexes.
+func loadOverviewTier2LiveRowIDs(ctx context.Context, tx *sql.Tx) (map[int64]bool, error) {
+	set := make(map[int64]bool)
+	hasACP, err := hasTable(ctx, tx, "acp_assignments")
+	if err != nil {
+		return nil, err
+	}
+	if hasACP {
+		if err := scanRowIDSet(ctx, tx, `
+			SELECT DISTINCT r.rowid
+			FROM acp_assignments a
+			JOIN work_requests r ON r.id=a.request_id
+			JOIN projects p ON p.id=r.project_id
+			WHERE a.phase!='idle' AND a.phase IN ('setup','running')
+			  AND p.archived=0
+			  AND json_extract(r.record,'$.state')!='done'`, set); err != nil {
+			return nil, err
+		}
+	}
+	hasRev, err := hasTable(ctx, tx, "request_reviews")
+	if err != nil {
+		return nil, err
+	}
+	if hasRev {
+		if err := scanRowIDSet(ctx, tx, `
+			SELECT DISTINCT r.rowid
+			FROM request_reviews rv
+			JOIN work_requests r ON r.id=rv.request_id
+			JOIN projects p ON p.id=r.project_id
+			WHERE rv.state IN ('pending','running')
+			  AND p.archived=0
+			  AND json_extract(r.record,'$.state')!='done'`, set); err != nil {
+			return nil, err
+		}
+	}
+	return set, nil
+}
+
+func loadOverviewTier2RowIDs(ctx context.Context, tx *sql.Tx, need int, cur overviewCursor, tier1Set, tier2LiveSet map[int64]bool) ([]int64, error) {
+	if need <= 0 {
+		return nil, nil
+	}
+	candidates := make(map[int64]bool)
+	for rid := range tier2LiveSet {
+		if tier1Set[rid] {
+			continue
+		}
+		if cur.active && cur.tier == 2 && rid >= cur.rowid {
+			continue
+		}
+		candidates[rid] = true
+	}
+
+	var rows *sql.Rows
+	var err error
+	if cur.active && cur.tier == 2 {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT r.rowid
+			FROM work_requests r
+			CROSS JOIN projects p ON p.id=r.project_id
+			WHERE (json_extract(r.record,'$.state')='in_progress')=1
+			  AND json_extract(r.record,'$.state')='in_progress'
+			  AND p.archived=0
+			  AND r.rowid < ?
+			ORDER BY r.rowid DESC`, cur.rowid)
+	} else {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT r.rowid
+			FROM work_requests r
+			CROSS JOIN projects p ON p.id=r.project_id
+			WHERE (json_extract(r.record,'$.state')='in_progress')=1
+			  AND json_extract(r.record,'$.state')='in_progress'
+			  AND p.archived=0
+			ORDER BY r.rowid DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	inProgCollected := 0
+	for rows.Next() {
+		var rid int64
+		if err := rows.Scan(&rid); err != nil {
+			return nil, err
+		}
+		if tier1Set[rid] {
+			continue
+		}
+		candidates[rid] = true
+		inProgCollected++
+		if inProgCollected >= need {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	sorted := sortedRowIDsDescAfter(candidates, overviewCursor{}, 0)
+	if len(sorted) > need {
+		sorted = sorted[:need]
+	}
+	return sorted, nil
+}
+
+func loadOverviewTier3RowIDs(ctx context.Context, tx *sql.Tx, need int, cur overviewCursor, tier1Set, tier2LiveSet map[int64]bool) ([]int64, error) {
+	if need <= 0 {
+		return nil, nil
+	}
+	var rows *sql.Rows
+	var err error
+	if cur.active && cur.tier == 3 {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT r.rowid
+			FROM work_requests r
+			CROSS JOIN projects p ON p.id=r.project_id
+			WHERE (json_extract(r.record,'$.state')!='done')=1
+			  AND json_extract(r.record,'$.state')!='done'
+			  AND json_extract(r.record,'$.state')!='in_progress'
+			  AND p.archived=0
+			  AND r.rowid < ?
+			ORDER BY r.rowid DESC`, cur.rowid)
+	} else {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT r.rowid
+			FROM work_requests r
+			CROSS JOIN projects p ON p.id=r.project_id
+			WHERE (json_extract(r.record,'$.state')!='done')=1
+			  AND json_extract(r.record,'$.state')!='done'
+			  AND json_extract(r.record,'$.state')!='in_progress'
+			  AND p.archived=0
+			ORDER BY r.rowid DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []int64
+	for rows.Next() {
+		var rid int64
+		if err := rows.Scan(&rid); err != nil {
+			return nil, err
+		}
+		if tier1Set[rid] || tier2LiveSet[rid] {
+			continue
+		}
+		out = append(out, rid)
+		if len(out) >= need {
+			break
+		}
+	}
+	return out, rows.Err()
+}
+
+func sqlInt64InClause(ids []int64) (string, []any) {
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	return "(" + strings.Join(placeholders, ",") + ")", args
+}
+
+func loadOverviewRequestsByRowIDs(ctx context.Context, tx *sql.Tx, picked []ovPickedRow) ([]domain.Request, error) {
 	hasReqCol, err := hasColumn(ctx, tx, "work_requests", "review_required")
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	hasProjMode, err := hasColumn(ctx, tx, "projects", "review_mode")
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	query := `SELECT r.record, 0, 'coordinator'
+	rowIDs := make([]int64, len(picked))
+	for i, p := range picked {
+		rowIDs[i] = p.rowid
+	}
+	inSQL, args := sqlInt64InClause(rowIDs)
+	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
+	query := `SELECT r.rowid, r.record, 0, 'coordinator'
 		FROM work_requests r
 		JOIN projects p ON p.id=r.project_id
-		WHERE p.archived=0 AND json_extract(r.record,'$.state')!='done'
-		ORDER BY r.rowid DESC LIMIT ?`
+		WHERE r.rowid IN ` + inSQL
 	if hasReqCol && hasProjMode {
-		query = `SELECT r.record, r.review_required, p.review_mode
+		// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
+		query = `SELECT r.rowid, r.record, r.review_required, p.review_mode
 			FROM work_requests r
 			JOIN projects p ON p.id=r.project_id
-			WHERE p.archived=0 AND json_extract(r.record,'$.state')!='done'
-			ORDER BY r.rowid DESC LIMIT ?`
+			WHERE r.rowid IN ` + inSQL
 	}
-	rows, err := tx.QueryContext(ctx, query, limit+1)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var out []domain.Request
-	truncated := false
+	byRowID := make(map[int64]domain.Request, len(picked))
 	for rows.Next() {
-		if len(out) == limit {
-			truncated = true
-			break
-		}
+		var rid int64
 		var raw []byte
 		var reqRequired bool
 		var projMode string
-		if err := rows.Scan(&raw, &reqRequired, &projMode); err != nil {
-			return nil, false, err
+		if err := rows.Scan(&rid, &raw, &reqRequired, &projMode); err != nil {
+			return nil, err
 		}
 		var req domain.Request
 		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if hasReqCol && hasProjMode {
 			req.ReviewRequired = reqRequired || projMode == string(domain.ReviewModeRevmux)
 		}
-		out = append(out, req)
+		byRowID[rid] = req
 	}
-	return out, truncated, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]domain.Request, 0, len(picked))
+	for _, p := range picked {
+		if req, ok := byRowID[p.rowid]; ok {
+			out = append(out, req)
+		}
+	}
+	return out, nil
 }
 
 func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]OverviewDoneRequest, bool, error) {
@@ -398,9 +793,12 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 	rows, err := tx.QueryContext(ctx, `
 		SELECT r.record
 		FROM work_requests r
-		JOIN projects p ON p.id=r.project_id
-		WHERE p.archived=0 AND json_extract(r.record,'$.state')='done'
-		ORDER BY r.rowid DESC LIMIT ?`, limit+1)
+		CROSS JOIN projects p ON p.id=r.project_id
+		WHERE (json_extract(r.record,'$.state')='done')=1
+		  AND json_extract(r.record,'$.state')='done'
+		  AND p.archived=0
+		ORDER BY r.rowid DESC
+		LIMIT ?`, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
@@ -445,10 +843,8 @@ func sqlInClause(ids []string) (string, []any) {
 
 func enrichOverviewOpenRequests(ctx context.Context, tx *sql.Tx, asOf time.Time, reqs []domain.Request, report *OverviewReport) error {
 	ids := make([]string, len(reqs))
-	reqByID := make(map[string]domain.Request, len(reqs))
 	for i, r := range reqs {
 		ids[i] = r.ID
-		reqByID[r.ID] = r
 	}
 	cardsByReq, cardTotals, cardDone, err := loadOverviewCards(ctx, tx, ids)
 	if err != nil {
@@ -476,7 +872,6 @@ func enrichOverviewOpenRequests(ctx context.Context, tx *sql.Tx, asOf time.Time,
 			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], decsByReq[req.ID], report)
 		report.OpenRequests = append(report.OpenRequests, or)
 	}
-	_ = reqByID
 	return nil
 }
 
@@ -484,7 +879,7 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 	inSQL, args := sqlInClause(ids)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
 	rows, err := tx.QueryContext(ctx,
-		"SELECT request_id, id, coalesce(json_extract(record,'$.title'),''), coalesce(json_extract(record,'$.state'),'') FROM request_cards WHERE request_id IN "+inSQL,
+		"SELECT request_id, id, coalesce(json_extract(record,'$.title'),''), coalesce(json_extract(record,'$.state'),''), coalesce(json_extract(record,'$.depends_on'),'[]') FROM request_cards WHERE request_id IN "+inSQL,
 		args...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -494,14 +889,18 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 	totals := make(map[string]int)
 	done := make(map[string]int)
 	for rows.Next() {
-		var rid, cid, title, state string
-		if err := rows.Scan(&rid, &cid, &title, &state); err != nil {
+		var rid, cid, title, state, depsRaw string
+		if err := rows.Scan(&rid, &cid, &title, &state, &depsRaw); err != nil {
 			return nil, nil, nil, err
+		}
+		var deps []string
+		if depsRaw != "" && depsRaw != "[]" {
+			_ = json.Unmarshal([]byte(depsRaw), &deps)
 		}
 		if byReq[rid] == nil {
 			byReq[rid] = make(map[string]ovCardInfo)
 		}
-		byReq[rid][cid] = ovCardInfo{title: title, state: state}
+		byReq[rid][cid] = ovCardInfo{title: title, state: state, dependsOn: deps}
 		totals[rid]++
 		if state == "done" {
 			done[rid]++
@@ -773,13 +1172,45 @@ func buildOverviewOpenRequest(
 			or.ActiveBlockers++
 			blk := buildOverviewBlocker(req, a, turns, cards, latestRev, asOf)
 			report.Blockers = append(report.Blockers, blk)
-		case "idle":
-			if or.Queued == nil && !hasBlocked && len(openDecs) == 0 && isOverviewQueued(a, req.State, cards) {
-				or.Queued = buildOverviewQueued(a, cards)
-			}
 		}
 	}
+	if !hasBlocked && or.Running == nil && activeRev == nil {
+		or.Queued = selectOverviewQueued(assigns, req.State, cards, len(openDecs), asOf)
+	}
 	return or
+}
+
+func selectOverviewQueued(assigns []ovAssignment, reqState string, cards map[string]ovCardInfo, openDecCount int, asOf time.Time) *OverviewQueued {
+	var best *ovAssignment
+	bestRank := -1
+	for i := range assigns {
+		a := assigns[i]
+		if a.phase != "idle" || !isOverviewQueued(a, reqState, cards, openDecCount) {
+			continue
+		}
+		rank := overviewQueueRank(a)
+		if best == nil || rank > bestRank {
+			cp := a
+			best = &cp
+			bestRank = rank
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	return buildOverviewQueued(*best, cards, asOf)
+}
+
+// overviewQueueRank matches ClaimACPWithProfile ordering: coordinator first, then directed, then rowid order.
+func overviewQueueRank(a ovAssignment) int {
+	rank := 0
+	if a.participant == domain.Coordinator {
+		rank += 2
+	}
+	if a.directed {
+		rank++
+	}
+	return rank
 }
 
 func computeOverviewUsage(turns []ovTurn, asOf time.Time) OverviewUsage {
@@ -862,10 +1293,10 @@ func buildOverviewRunning(a ovAssignment, turn ovTurn, cards map[string]ovCardIn
 	return r
 }
 
-func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo) *OverviewQueued {
+func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo, asOf time.Time) *OverviewQueued {
 	role, cardID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
 	reason := "ready_for_slot"
-	if a.setupRetryAfter != nil {
+	if a.setupRetryAfter != nil && *a.setupRetryAfter > asOf.UnixMilli() {
 		reason = "setup_retry_backoff"
 	}
 	return &OverviewQueued{
@@ -879,11 +1310,13 @@ func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo) *OverviewQ
 	}
 }
 
-func isOverviewQueued(a ovAssignment, reqState string, cards map[string]ovCardInfo) bool {
-	if a.setupRetryAfter != nil {
-		return true
-	}
+// isOverviewQueued matches eligibleACP in internal/store/acp.go:332-344,
+// including card depends_on readiness and the directed-message exception.
+func isOverviewQueued(a ovAssignment, reqState string, cards map[string]ovCardInfo, openDecCount int) bool {
 	if a.participant == domain.Coordinator {
+		if openDecCount > 0 {
+			return false
+		}
 		return a.directed || a.wake > a.consumed
 	}
 	if reqState != "in_progress" {
@@ -893,7 +1326,22 @@ func isOverviewQueued(a ovAssignment, reqState string, cards map[string]ovCardIn
 	if !ok {
 		return false
 	}
-	return a.directed || (a.wake > a.consumed && (c.state == "planned" || c.state == "development"))
+	if a.directed {
+		return true
+	}
+	if a.wake <= a.consumed || (c.state != "planned" && c.state != "development") {
+		return false
+	}
+	return cardDependenciesReady(c, cards)
+}
+
+func cardDependenciesReady(c ovCardInfo, cards map[string]ovCardInfo) bool {
+	for _, depID := range c.dependsOn {
+		if dep, ok := cards[depID]; ok && dep.state != "done" {
+			return false
+		}
+	}
+	return true
 }
 
 func buildOverviewBlocker(

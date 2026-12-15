@@ -110,7 +110,7 @@ func TestOverviewPathNoFullStatsScanAndShowsActiveReview(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(store.OverviewReport{
 			AsOf: "2026-12-15T20:00:00Z",
 			Projects: []store.OverviewProject{
-				{ID: projID, Name: "Проект", ReviewMode: domain.ReviewModeRevmux, OpenCount: 3, DoneCount: 500},
+				{ID: projID, Name: "Проект", ReviewMode: domain.ReviewModeRevmux, HasRequests: true, OpenCount: 3},
 			},
 			OpenRequests: []store.OverviewOpenRequest{
 				{
@@ -332,3 +332,132 @@ type failingWriteScreen struct {
 func (f *failingWriteScreen) Size() (int, int)        { return f.w, f.h }
 func (f *failingWriteScreen) WriteFrame(string) error { return errors.New("broken tty") }
 func (f *failingWriteScreen) Restore() error          { f.restored = true; return nil }
+
+// TestOverviewBackoffAndPaginationRecoverFromOversizedPayload verifies that
+// GET /v1/overview payloads exceeding maxResponseBytes (4 MiB) do not cause a
+// permanent "Связь потеряна" failure: FetchOverview halves limits and paginates
+// via open_after until attention and bounded open items are merged.
+func TestOverviewBackoffAndPaginationRecoverFromOversizedPayload(t *testing.T) {
+	const (
+		projID = "11111111-1111-4111-8111-111111111111"
+		req1   = "22222222-2222-4222-8222-222222222222"
+		req2   = "33333333-3333-4333-8333-333333333333"
+		dec1   = "44444444-4444-4444-8444-444444444444"
+		dec2   = "55555555-5555-4555-8555-555555555555"
+	)
+	var oversizedHits, page2Hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/overview" {
+			http.NotFound(w, r)
+			return
+		}
+		openLim, _ := strconv.Atoi(r.URL.Query().Get("open_limit"))
+		after := r.URL.Query().Get("open_after")
+		if openLim > 25 {
+			oversizedHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(make([]byte, maxResponseBytes+16))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if after == "" {
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf: "2026-12-15T20:00:00Z",
+				Projects: []store.OverviewProject{
+					{ID: projID, Name: "Проект", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 2},
+				},
+				OpenRequests: []store.OverviewOpenRequest{
+					{ID: req1, ProjectID: projID, Goal: "Первый вопрос", State: "in_progress", CreatedAt: "2026-12-15T19:00:00Z", OpenQuestions: 1},
+				},
+				OpenQuestions: []store.OverviewQuestion{
+					{DecisionID: dec1, ProjectID: projID, RequestID: req1, RequestGoal: "Первый вопрос", Author: domain.Coordinator, Question: "Q1?", Options: []string{"A", "B"}, Recommendation: "A", CreatedAt: "2026-12-15T19:01:00Z"},
+				},
+				DoneRequests:       []store.OverviewDoneRequest{},
+				Blockers:           []store.OverviewBlocker{},
+				OpenTruncated:      true,
+				AttentionTruncated: true,
+				OpenNextAfter:      "1:10",
+			})
+			return
+		}
+		if after == "1:10" {
+			page2Hits.Add(1)
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf: "2026-12-15T20:00:01Z",
+				Projects: []store.OverviewProject{
+					{ID: projID, Name: "Проект", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 2},
+				},
+				OpenRequests: []store.OverviewOpenRequest{
+					{ID: req2, ProjectID: projID, Goal: "Второй вопрос", State: "in_progress", CreatedAt: "2026-12-15T18:00:00Z", OpenQuestions: 1},
+				},
+				OpenQuestions: []store.OverviewQuestion{
+					{DecisionID: dec2, ProjectID: projID, RequestID: req2, RequestGoal: "Второй вопрос", Author: domain.Coordinator, Question: "Q2?", Options: []string{"X", "Y"}, Recommendation: "X", CreatedAt: "2026-12-15T18:01:00Z"},
+				},
+				DoneRequests:       []store.OverviewDoneRequest{},
+				Blockers:           []store.OverviewBlocker{},
+				OpenTruncated:      false,
+				AttentionTruncated: false,
+			})
+			return
+		}
+		http.Error(w, "unexpected cursor", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	snap, err := client.FetchOverview(context.Background())
+	if err != nil {
+		t.Fatalf("FetchOverview should recover from >4 MiB via backoff+pagination, got: %v", err)
+	}
+	if oversizedHits.Load() == 0 || page2Hits.Load() != 1 {
+		t.Fatalf("expected backoff and page 2 fetch, got oversized=%d page2=%d", oversizedHits.Load(), page2Hits.Load())
+	}
+	if snap.TotalQuestions != 2 || len(snap.ActiveRequests) != 2 || snap.AttentionUncertain {
+		t.Fatalf("expected merged 2 questions and 2 active requests with AttentionUncertain=false, got q=%d active=%d uncertain=%v",
+			snap.TotalQuestions, len(snap.ActiveRequests), snap.AttentionUncertain)
+	}
+}
+
+// TestAttentionTruncatedSetsUncertainAndPreventsFalseResolved verifies that when
+// AttentionTruncated is true in OverviewReport, the snapshot marks AttentionUncertain
+// and syncOpenDetailsWithSnapshot does not falsely mark an open question Resolved.
+func TestAttentionTruncatedSetsUncertainAndPreventsFalseResolved(t *testing.T) {
+	c := &Client{token: testSecretToken}
+	snap := c.snapshotFromOverviewReport(store.OverviewReport{
+		AsOf: "2026-12-15T20:00:00Z",
+		Projects: []store.OverviewProject{
+			{ID: "p1", Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 5},
+		},
+		OpenRequests:       []store.OverviewOpenRequest{},
+		DoneRequests:       []store.OverviewDoneRequest{},
+		OpenQuestions:      []store.OverviewQuestion{},
+		Blockers:           []store.OverviewBlocker{},
+		OpenTruncated:      true,
+		AttentionTruncated: true,
+	})
+	if !snap.AttentionUncertain || len(snap.PartialWarnings) == 0 {
+		t.Fatalf("expected AttentionUncertain=true and warning when AttentionTruncated=true, got %+v", snap)
+	}
+
+	s := NewState("http://127.0.0.1:7331")
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewAttention,
+		Attention: &AttentionDetail{
+			Item: AttentionItem{
+				Key: "attn:question:d-older", Kind: AttentionQuestion,
+				ProjectID: "p1", ProjectName: "Альфа", RequestID: "r-older", DecisionID: "d-older",
+			},
+			Loaded: true,
+		},
+	})
+	s.ApplySnapshot(snap, nil)
+	att := s.Views[len(s.Views)-1].Attention
+	if att.Resolved || !att.Stale {
+		t.Fatalf("truncated attention must keep open detail Stale=true and Resolved=false, got resolved=%v stale=%v", att.Resolved, att.Stale)
+	}
+}

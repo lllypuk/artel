@@ -910,7 +910,7 @@ the entry point when ralphex archives a plan.
 
 ## Read-only multi-project TUI (`arteltui`)
 
-`arteltui` is a standalone Go terminal overview binary with a Russian UI for watching all active projects served by one local `arteld` instance (Epic 9, step 1). It is strictly read-only: it reads bounded current-state snapshots via owner-only `GET /v1/overview` (without scanning closed request history), on-demand detail `GET` endpoints, and live `/acp/v1/stream` SSE wakeups after a bounded tail catch-up (falling back to periodic polling when historical events exceed the catch-up window). It never opens SQLite directly, never mutates daemon state, and has no `agterm` or external terminal dependency. All owner actions (answers, unblock messages, request creation) stay in `artelctl`.
+`arteltui` is a standalone Go terminal overview binary with a Russian UI for watching all active projects served by one local `arteld` instance (Epic 9, step 1). It is strictly read-only: it reads bounded current-state snapshots via owner-only `GET /v1/overview` (using partial SQLite indexes without scanning closed request history, prioritizing open questions, blockers, active ACP turns, and active `revmux` reviews ahead of queued `todo` requests, with `open_after` cursor pagination and response-size backoff), on-demand detail `GET` endpoints, and live `/acp/v1/stream` SSE wakeups after a bounded tail catch-up (falling back to periodic polling when historical events exceed the catch-up window). It never opens SQLite directly, never mutates daemon state, and has no `agterm` or external terminal dependency. All owner actions (answers, unblock messages, request creation) stay in `artelctl`.
 
 ### Build and run
 

@@ -17,6 +17,14 @@ func mountOverview(mux *http.ServeMux, s *store.Store) {
 	})
 }
 
+func parseOverviewIntParam(raw string, minVal, maxVal int, errMsg string) (int, error) {
+	v, err := strconv.Atoi(raw)
+	if err != nil || strconv.Itoa(v) != raw || v < minVal || v > maxVal {
+		return 0, domain.Invalid(errMsg)
+	}
+	return v, nil
+}
+
 func parseOverviewQuery(r *http.Request) (store.OverviewQuery, error) {
 	var q store.OverviewQuery
 	if len(r.Header.Values("X-Artel-Participant")) != 0 || len(r.Header.Values("X-Artel-Claim")) != 0 {
@@ -35,17 +43,22 @@ func parseOverviewQuery(r *http.Request) (store.OverviewQuery, error) {
 		}
 		switch name {
 		case "open_limit":
-			v, parseErr := strconv.Atoi(values[0])
-			if parseErr != nil || strconv.Itoa(v) != values[0] || v < 1 || v > store.MaxOverviewOpenLimit {
-				return q, domain.Invalid("open_limit must be between 1 and 500")
+			v, parseErr := parseOverviewIntParam(values[0], 1, store.MaxOverviewOpenLimit, "open_limit must be between 1 and 500")
+			if parseErr != nil {
+				return q, parseErr
 			}
 			q.OpenLimit = v
 		case "done_limit":
-			v, parseErr := strconv.Atoi(values[0])
-			if parseErr != nil || strconv.Itoa(v) != values[0] || v < 0 || v > store.MaxOverviewDoneLimit {
-				return q, domain.Invalid("done_limit must be between 0 and 200")
+			v, parseErr := parseOverviewIntParam(values[0], 0, store.MaxOverviewDoneLimit, "done_limit must be between 0 and 200")
+			if parseErr != nil {
+				return q, parseErr
 			}
 			q.DoneLimit = v
+		case "open_after":
+			if !store.ValidOverviewCursor(values[0]) {
+				return q, domain.Invalid("invalid open_after cursor")
+			}
+			q.OpenAfter = values[0]
 		default:
 			return q, domain.Invalid("unknown overview query parameter")
 		}
