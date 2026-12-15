@@ -382,7 +382,7 @@ func assertRunningTimeoutNotice(t *testing.T, msg domain.ChannelMessage, partici
 	t.Helper()
 	for _, want := range []string{
 		"ACP assignment " + participant + " blocked:",
-		"ACP turn timed out in running phase after prompt delivery started (prompt start does not prove instructions were executed)",
+		"ACP turn timed out in running phase (prompt delivery and execution unconfirmed)",
 		wantHandoff,
 		"turn outcome unknown",
 		"inspect the card, channel, workspace and any external actions before resuming",

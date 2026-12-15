@@ -43,7 +43,7 @@ func configureRequestEventFlags(command string, opts *requestEventCLIOptions) *f
 		fs.IntVar(&opts.limit, "limit", 100, "maximum events per page (1..500)")
 	} else {
 		fs.StringVar(&opts.cursorFile, "cursor-file", "", "private cursor file for resume")
-		fs.StringVar(&opts.until, "until", "", "stop after first matching event (attention)")
+		fs.StringVar(&opts.until, "until", "", "attention requires --request and --cursor-file and stops after decision_requested, work_blocked or request_completed")
 	}
 	fs.Usage = func() {
 		w := fs.Output()
@@ -149,12 +149,6 @@ func formatRequestEventError(err error) string {
 		return "owner credential rejected"
 	case errors.Is(err, requestevents.ErrCursorMismatch):
 		return "cursor file does not match watch options"
-	case errors.Is(err, requestevents.ErrRejected):
-		return err.Error()
-	case errors.Is(err, context.Canceled):
-		return "watch canceled before matching event"
-	case errors.Is(err, context.DeadlineExceeded):
-		return "watch timed out before matching event"
 	default:
 		return err.Error()
 	}
@@ -236,6 +230,14 @@ func runRequestWatch(ctx context.Context, args []string, out, errOut io.Writer) 
 		},
 	})
 	if err != nil {
+		if opts.until == requestevents.WatchUntilAttention {
+			switch err {
+			case context.Canceled:
+				return resultFail(errOut, "requests", 1, "watch canceled before matching event")
+			case context.DeadlineExceeded:
+				return resultFail(errOut, "requests", 1, "watch timed out before matching event")
+			}
+		}
 		return resultFail(errOut, "requests", 1, formatRequestEventError(err))
 	}
 	return 0

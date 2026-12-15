@@ -1067,7 +1067,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 def assert_running_timeout_notice_text(text, participant, want_handoff, forbid_handoff):
                     for expected in (
                         f"ACP assignment {participant} blocked:",
-                        "ACP turn timed out in running phase after prompt delivery started (prompt start does not prove instructions were executed)",
+                        "ACP turn timed out in running phase (prompt delivery and execution unconfirmed)",
                         want_handoff,
                         "turn outcome unknown",
                         "inspect the card, channel, workspace and any external actions before resuming",
@@ -1098,7 +1098,12 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                     "dev_post_prompt_timeout",
                     "Recovery dev post-prompt timeout: preserve worktree edit without retrying developer",
                 )
-                self.wait(req_dev_to, lambda: len(self.stats("request", "--request", req_dev_to)["live"]["blocked"]) == 1, timeout=20)
+                cursor = self.root / "private" / "developer-timeout.cursor"
+                watched = self.cli("watch", "--request", req_dev_to, "--until", "attention", "--cursor-file", cursor)
+                assert watched["request_id"] == req_dev_to and watched["kind"] == "work_blocked", watched
+                saved = json.loads(cursor.read_text(encoding="utf-8"))
+                assert saved["request_id"] == req_dev_to and saved["instance_id"] == watched["instance_id"], saved
+                assert saved["last_seq"] == watched["seq"] and saved["last_event_id"] == watched["event_id"], saved
                 time.sleep(2.5)
                 dev_card, = self.items("cards", req_dev_to)
                 dev_id = dev_card["id"]
@@ -1123,7 +1128,9 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
 
                 dev_wb = work_blocked_events(req_dev_to)
                 assert len(dev_wb) == 1 and dev_wb[0]["block_source"] == "acp" and dev_wb[0]["participant"] == dev_id, dev_wb
-                assert "developer-timeout-edit" not in json.dumps(dev_wb), dev_wb
+                assert watched == dev_wb[0], (watched, dev_wb)
+                for private in ("developer-timeout-edit", "turn outcome unknown", str(self.root), self.token.read_text().strip()):
+                    assert private not in json.dumps(watched), watched
                 dev_ch = self.items("channel", req_dev_to)
                 assert len(dev_ch) == 1 and dev_ch[0]["author"] == "arteld" and dev_ch[0]["recipient"] == "owner", dev_ch
                 assert_running_timeout_notice_text(dev_ch[0]["text"], dev_id, "no handoff recorded", "interim handoff")

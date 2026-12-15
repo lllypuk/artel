@@ -333,9 +333,6 @@ func watchCanceledError(ctx context.Context, opts WatchOptions) error {
 }
 
 func initWatchState(opts *WatchOptions) (watchState, error) {
-	if err := validateWatchOptions(*opts); err != nil {
-		return watchState{}, err
-	}
 	if opts.ReconnectMin <= 0 {
 		opts.ReconnectMin = defaultReconnectMin
 	}
@@ -379,8 +376,21 @@ func initWatchState(opts *WatchOptions) (watchState, error) {
 
 // Watch subscribes to GET /acp/v1/stream with automatic reconnect, optional
 // durable cursor persistence, and sequence/ID deduplication until ctx is done,
-// opts.Until is satisfied, or a terminal error occurs.
+// opts.Until is satisfied, or a terminal error occurs. Cancellation returns nil
+// for continuous subscriptions and ctx.Err() before an attention match.
+// If saving the cursor fails after OnEvent succeeds, the event may replay.
+// Only one Watch may own a given cursor path at a time.
 func (c *Client) Watch(ctx context.Context, opts WatchOptions) error {
+	if err := validateWatchOptions(opts); err != nil {
+		return err
+	}
+	if opts.CursorFile != "" {
+		lock, err := local.AcquireFileLock(opts.CursorFile)
+		if err != nil {
+			return fmt.Errorf("cursor file busy or unsafe: %w", err)
+		}
+		defer func() { _ = lock.Close() }()
+	}
 	st, err := initWatchState(&opts)
 	if err != nil {
 		return err

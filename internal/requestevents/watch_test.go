@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"uuid"
 
@@ -319,7 +320,7 @@ func TestWatchUntilAttention(t *testing.T) {
 
 	cursorPath := filepath.Join(t.TempDir(), "att-priv", "watch.cursor")
 	assertWatchUntilAttentionSequenceAndReconnect(t, inst, reqID, cursorPath, events)
-	assertWatchUntilAttentionCancel(t, inst, reqID, projID, cursorPath)
+	assertWatchUntilAttentionCancel(t, inst, reqID, cursorPath)
 	assertWatchUntilAttentionErrors(t, inst, reqID, projID, events)
 }
 
@@ -381,7 +382,8 @@ func assertWatchUntilAttentionSequenceAndReconnect(t *testing.T, inst, reqID, cu
 	wantEvents := []domain.RequestEvent{events[1], events[3], events[4]}
 	for i, want := range wantEvents {
 		var got []domain.RequestEvent
-		err := client.Watch(t.Context(), WatchOptions{
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		err := client.Watch(ctx, WatchOptions{
 			RequestID:    reqID,
 			CursorFile:   cursorPath,
 			Until:        WatchUntilAttention,
@@ -392,6 +394,7 @@ func assertWatchUntilAttentionSequenceAndReconnect(t *testing.T, inst, reqID, cu
 				return nil
 			},
 		})
+		cancel()
 		if err != nil {
 			t.Fatalf("run %d failed: %v", i+1, err)
 		}
@@ -416,7 +419,7 @@ func assertWatchUntilAttentionSequenceAndReconnect(t *testing.T, inst, reqID, cu
 	}
 }
 
-func assertWatchUntilAttentionCancel(t *testing.T, inst, reqID, projID, cursorPath string) {
+func assertWatchUntilAttentionCancel(t *testing.T, inst, reqID, cursorPath string) {
 	t.Helper()
 	// Connected stream with no attention event: cancel returns context.Canceled in --until attention, nil in endless mode.
 	idleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -440,7 +443,20 @@ func assertWatchUntilAttentionCancel(t *testing.T, inst, reqID, projID, cursorPa
 		RequestID:  reqID,
 		CursorFile: cursorPath,
 		Until:      WatchUntilAttention,
-		OnConnect:  func(string) { cancelConn() },
+		OnConnect: func(string) {
+			defer cancelConn()
+			// A concurrent stream must fail before touching the cursor, even for
+			// identical filters. The subsequent endless watch must be able to resume.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			duplicate := idleClient.Watch(ctx, WatchOptions{
+				RequestID: reqID, CursorFile: cursorPath, OnEvent: func(domain.RequestEvent) error { return nil },
+				OnConnect: func(string) { cancel() },
+			})
+			if duplicate == nil || errors.Is(duplicate, context.DeadlineExceeded) {
+				t.Errorf("concurrent cursor writer was not rejected: %v", duplicate)
+			}
+		},
 		OnEvent: func(domain.RequestEvent) error {
 			gotCount++
 			return nil
@@ -459,41 +475,36 @@ func assertWatchUntilAttentionCancel(t *testing.T, inst, reqID, projID, cursorPa
 	}); err != nil {
 		t.Fatalf("endless watch cancel should return nil, got %v", err)
 	}
+}
 
-	// Reconnect backoff (server returns 503): cancel returns context.Canceled in --until attention.
-	reconnHit := make(chan struct{}, 1)
-	downSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		select {
-		case reconnHit <- struct{}{}:
-		default:
+// A synthetic 503 avoids real sockets, so synctest.Wait can only return
+// after the failed request has finished and Watch is in its retry delay.
+type unavailableStream struct{}
+
+func (unavailableStream) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+}
+
+func TestAttentionCancelDuringBackoff(t *testing.T) {
+	cursor := filepath.Join(t.TempDir(), "private", "cursor")
+	synctest.Test(t, func(t *testing.T) {
+		client, err := NewClient("http://127.0.0.1:1234", "owner-secret")
+		if err != nil {
+			t.Fatal(err)
 		}
-		http.Error(w, "restarting", http.StatusServiceUnavailable)
-	}))
-	defer downSrv.Close()
-	downClient, err := NewClient(downSrv.URL, "owner-secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer downClient.Close()
-
-	reconnCtx, cancelReconn := context.WithCancel(t.Context())
-	go func() {
-		<-reconnHit
-		time.Sleep(15 * time.Millisecond)
-		cancelReconn()
-	}()
-	err = downClient.Watch(reconnCtx, WatchOptions{
-		RequestID:    reqID,
-		ProjectID:    "",
-		CursorFile:   cursorPath,
-		Until:        WatchUntilAttention,
-		ReconnectMin: 100 * time.Millisecond,
-		ReconnectMax: 200 * time.Millisecond,
-		OnEvent:      func(domain.RequestEvent) error { return nil },
+		defer client.Close()
+		client.streamClient.Transport = unavailableStream{}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		opts := WatchOptions{RequestID: uuid.NewV4().String(), CursorFile: cursor, Until: WatchUntilAttention, OnEvent: func(domain.RequestEvent) error { return nil }}
+		go func() { done <- client.Watch(ctx, opts) }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel during reconnect: %v", err)
+		}
 	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("reconnect cancel in until attention: err=%v (proj=%s)", err, projID)
-	}
 }
 
 func assertWatchUntilAttentionErrors(t *testing.T, inst, reqID, projID string, events []domain.RequestEvent) {

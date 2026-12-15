@@ -445,7 +445,7 @@ func runningTimeoutACPReason(handedOff int) string {
 	if handedOff == 1 {
 		handoffStatus = "interim handoff recorded without confirmed completion"
 	}
-	return fmt.Sprintf("ACP turn timed out in running phase after prompt delivery started (prompt start does not prove instructions were executed); %s; turn outcome unknown; inspect the card, channel, workspace and any external actions before resuming", handoffStatus)
+	return fmt.Sprintf("ACP turn timed out in running phase (prompt delivery and execution unconfirmed); %s; turn outcome unknown; inspect the card, channel, workspace and any external actions before resuming", handoffStatus)
 }
 
 // FinishACP uses the same durable evidence for a lost prompt response and for

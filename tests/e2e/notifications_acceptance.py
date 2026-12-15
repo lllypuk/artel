@@ -46,6 +46,7 @@ class LoopbackProxy:
         self._upstream = (upstream_host, upstream_port)
         self._stream_conns = []
         self._dup_frames = []
+        self.duplicate_sent = threading.Event()
         self._active_socks = set()
         self._accept_count = 0
         self._closed = False
@@ -65,6 +66,7 @@ class LoopbackProxy:
 
     def arm_duplicate_sse_frame(self, raw_sse_bytes, count=1):
         with self._lock:
+            self.duplicate_sent.clear()
             for _ in range(count):
                 self._dup_frames.append(raw_sse_bytes)
 
@@ -223,6 +225,8 @@ class LoopbackProxy:
                         else:
                             dup_wire = dup
             client_sock.sendall(resp_head + dup_wire + resp_rest)
+            if dup_wire:
+                self.duplicate_sent.set()
             while True:
                 data = upstream_sock.recv(65536)
                 if not data:
@@ -1513,6 +1517,7 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         assert saved1["last_seq"] == ev1["seq"] and saved1["last_event_id"] == ev1["event_id"], saved1
 
         # Run 2: reconnects across proxy drop with duplicate ev1 replay, skips decision_answered, returns work_blocked.
+        self.wait_until("attention watch run 1 closed", lambda: self.proxy.stream_count() == 0)
         proc2 = subprocess.Popen(base_cmd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             self.wait_until("attention watch run 2 connected", lambda: self.proxy.stream_count() == 1)
@@ -1520,7 +1525,7 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
             self.proxy.arm_duplicate_sse_frame(dup_frame, count=1)
             self.proxy.drop_streams()
             self.wait_until("attention watch run 2 reconnected", lambda: self.proxy.stream_count() == 1)
-            time.sleep(0.15)
+            self.wait_until("duplicate sent on reconnected stream", self.proxy.duplicate_sent.is_set)
             assert proc2.poll() is None, "duplicate replayed decision_requested must not satisfy run 2"
 
             # Initiator reads current state via authenticated CLI before answering.
@@ -1545,6 +1550,7 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         chan = self.req_cli("channel", "--request", req_att)["items"]
         assert chan, chan
         self.req_cli("message", "--request", req_att, "--recipient", "coordinator", "--text", "Resume and finish")
+        self.wait_until("attention watch run 2 closed", lambda: self.proxy.stream_count() == 0)
         res3 = subprocess.run(base_cmd, env=self.env, capture_output=True, text=True, timeout=20)
         assert res3.returncode == 0, (res3.returncode, res3.stdout, res3.stderr)
         lines3 = [line for line in res3.stdout.splitlines() if line.strip()]
@@ -1554,6 +1560,7 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         saved3 = json.loads(att_cursor.read_text(encoding="utf-8"))
         assert saved3["last_seq"] == ev3["seq"] and saved3["last_event_id"] == ev3["event_id"], saved3
 
+        self.wait_until("attention watch run 3 closed", lambda: self.proxy.stream_count() == 0)
         # SIGINT and SIGTERM while connected before any new event must exit non-zero with empty stdout.
         for sig in (signal.SIGINT, signal.SIGTERM):
             proc = subprocess.Popen(base_cmd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

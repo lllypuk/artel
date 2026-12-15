@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -124,6 +125,13 @@ func (h *restartableEventHarness) callCLI(want int, args ...string) string {
 		h.t.Fatalf("requests %v exit=%d want=%d stderr=%s", args, code, want, errOut.String())
 	}
 	return out.String()
+}
+
+func TestEventReplayTimeout(t *testing.T) {
+	err := fmt.Errorf("local API unavailable: %w", context.DeadlineExceeded)
+	if got := formatRequestEventError(err); got != err.Error() {
+		t.Fatalf("events lost API failure: %s", got)
+	}
 }
 
 func TestRequestsEventsAndWatchCLI(t *testing.T) {

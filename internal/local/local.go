@@ -3,6 +3,7 @@ package local
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -287,11 +288,21 @@ func InitToken(path string) (string, error) {
 	return ReadToken(path)
 }
 
-// Lock is held for the entire daemon lifetime. The lock file is never unlinked.
+// Lock holds an advisory file lock until Close. The lock file is never unlinked.
 type Lock struct{ file *os.File }
 
 // Acquire refuses a second daemon using the same data directory.
 func Acquire(dir string) (*Lock, error) { return acquire(dir, "daemon.lock") }
+
+// AcquireFileLock serializes writers to a private file across atomic renames.
+// Hashing the base name keeps the sibling lock name within filesystem limits.
+func AcquireFileLock(path string) (*Lock, error) {
+	if err := ValidatePrivateFileDestination(path); err != nil {
+		return nil, err
+	}
+	name := sha256.Sum256([]byte(filepath.Base(path)))
+	return acquire(filepath.Dir(path), ".artel-"+hex.EncodeToString(name[:])+".lock")
+}
 
 func acquire(dir, name string) (*Lock, error) {
 	if !filepath.IsAbs(dir) {
