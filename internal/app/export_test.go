@@ -2,10 +2,23 @@ package app
 
 import (
 	"context"
+	"time"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/revmuxrun"
 )
+
+// SetCheckoutCleanupLockTimeoutForTest overrides the project-lock wait timeout
+// used during WithDeliveryUnitCheckout cleanup for a test.
+func (w *RequestWorkspaces) SetCheckoutCleanupLockTimeoutForTest(d time.Duration) {
+	w.checkoutCleanupLockTimeout = d
+}
+
+// LockProjectRootForTest acquires the per-project workspace lock directly so
+// tests can deterministically exercise lock-contention and timeout behavior.
+func (w *RequestWorkspaces) LockProjectRootForTest(ctx context.Context, projectRoot string) (func(), error) {
+	return w.lockPath(ctx, projectRoot)
+}
 
 // SetRunRevmuxForTest replaces the revmux runner hook used by ACPWorkers for the
 // duration of a test and returns a restore function.

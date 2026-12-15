@@ -150,4 +150,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS delivery_unit_delivery_attempts_one_active
 CREATE INDEX IF NOT EXISTS delivery_unit_delivery_attempts_delivery
  ON delivery_unit_delivery_attempts(delivery_id, attempt_number);
 
+CREATE TABLE IF NOT EXISTS delivery_unit_ref_intents (
+ unit_id TEXT PRIMARY KEY REFERENCES delivery_units(id),
+ group_id TEXT NOT NULL REFERENCES delivery_groups(id),
+ delivery_branch TEXT NOT NULL,
+ operation TEXT NOT NULL CHECK(operation IN ('publish','delete')),
+ previous_revision TEXT NOT NULL DEFAULT '',
+ target_revision TEXT NOT NULL DEFAULT '',
+ updated_at TEXT NOT NULL
+);
+
 PRAGMA user_version=20;

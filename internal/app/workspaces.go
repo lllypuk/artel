@@ -22,12 +22,13 @@ import (
 // revision-checked mutations for per-request Git worktrees across ACP workers
 // and the local HTTP API.
 type RequestWorkspaces struct {
-	store          *store.Store
-	manager        worktree.Manager
-	mu             sync.Mutex
-	locks          map[string]chan struct{}
-	policiesMu     sync.RWMutex
-	reviewPolicies map[string]store.ReviewPolicy
+	store                      *store.Store
+	manager                    worktree.Manager
+	mu                         sync.Mutex
+	locks                      map[string]chan struct{}
+	policiesMu                 sync.RWMutex
+	reviewPolicies             map[string]store.ReviewPolicy
+	checkoutCleanupLockTimeout time.Duration
 }
 
 // NewRequestWorkspaces constructs a RequestWorkspaces backed by s and dataDir.
@@ -284,6 +285,18 @@ func (w *RequestWorkspaces) VerifyDeliveryUnit(
 	return verified, MapWorkspaceAPIError(err)
 }
 
+// ReconcileDeliveryUnitRefIntent reconciles a persisted crash-recovery ref
+// transition intent under the project workspace lock without touching foreign
+// branch tips or symbolic refs.
+func (w *RequestWorkspaces) ReconcileDeliveryUnitRefIntent(ctx context.Context, projectRoot string, intent store.DeliveryUnitRefIntent) error {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	return MapWorkspaceAPIError(w.manager.ReconcileDeliveryUnitRefIntent(ctx, projectRoot, intent))
+}
+
 // WithVerifiedDeliveryUnit serializes live delivery unit Git verification under
 // the project lock and invokes apply while holding verify-only Git ref locks on
 // both target_branch and delivery_branch.
@@ -293,12 +306,30 @@ func (w *RequestWorkspaces) WithVerifiedDeliveryUnit(
 	members []worktree.DeliverySourceMember,
 	apply func(worktree.VerifiedDeliveryUnitGit) error,
 ) error {
+	return w.WithVerifiedDeliveryUnitAndPrerequisites(
+		ctx, projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead, members, nil, apply,
+	)
+}
+
+// WithVerifiedDeliveryUnitAndPrerequisites serializes live Git verification of
+// the target unit AND its entire transitive prerequisite dependency chain under
+// the project lock and invokes apply while holding verify-only Git ref locks on
+// target_branch, delivery_branch, and every prerequisite delivery branch.
+func (w *RequestWorkspaces) WithVerifiedDeliveryUnitAndPrerequisites(
+	ctx context.Context,
+	projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead string,
+	members []worktree.DeliverySourceMember,
+	prereqs []worktree.DeliveryUnitPrerequisiteRef,
+	apply func(worktree.VerifiedDeliveryUnitGit) error,
+) error {
 	unlock, err := w.lockPath(ctx, projectRoot)
 	if err != nil {
 		return MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	verified, err := w.manager.VerifyDeliveryUnit(ctx, projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead, members)
+	verified, err := w.manager.VerifyDeliveryUnitWithPrerequisites(
+		ctx, projectRoot, targetBranch, deliveryBranch, expectedBase, expectedHead, members, prereqs,
+	)
 	if err != nil {
 		return MapWorkspaceAPIError(err)
 	}
@@ -309,7 +340,9 @@ func (w *RequestWorkspaces) WithVerifiedDeliveryUnit(
 
 // WithDeliveryUnitCheckout creates a clean ephemeral detached checkout for
 // running verification checks/review without holding the project lock while
-// checks execute, serializing only worktree creation and cleanup.
+// checks execute, serializing both checkout creation and owned cleanup strictly
+// under the project lock. If re-acquiring the project lock times out, cleanup
+// is skipped rather than running unlocked.
 func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
 	ctx context.Context,
 	verified worktree.VerifiedDeliveryUnitGit,
@@ -325,11 +358,17 @@ func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
 		return MapWorkspaceAPIError(err)
 	}
 	defer func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if relock, lockErr := w.lockPath(cleanCtx, verified.ProjectRoot); lockErr == nil {
-			defer relock()
+		timeout := w.checkoutCleanupLockTimeout
+		if timeout <= 0 {
+			timeout = 15 * time.Second
 		}
+		cleanCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		relock, lockErr := w.lockPath(cleanCtx, verified.ProjectRoot)
+		if lockErr != nil {
+			return
+		}
+		defer relock()
 		cleanup()
 	}()
 	return fn(workdir)

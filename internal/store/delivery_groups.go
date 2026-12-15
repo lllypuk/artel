@@ -80,6 +80,7 @@ var deliveryGroupsSchemaQueries = []string{
 	"SELECT seq,id,unit_id,base_revision,head_revision,checks_passed,checks_summary,review_passed,review_ref,created_at FROM delivery_unit_verifications LIMIT 0",
 	"SELECT seq,id,group_id,unit_id,project_id,idempotency_key,request_path,request_hash,action,target_branch,delivery_branch,base_revision,assembled_revision,state,version,attempt_count,active_attempt_id,project_policy_version,external_ref,outcome_summary,unknown_reason,failure_reason,resolution,resolution_reason,created_at,updated_at,finished_at,resolved_at FROM delivery_unit_deliveries LIMIT 0",
 	"SELECT id,delivery_id,attempt_number,state,external_ref,failure_reason,unknown_reason,started_at,finished_at,resolution,resolved_at FROM delivery_unit_delivery_attempts LIMIT 0",
+	"SELECT unit_id,group_id,delivery_branch,operation,previous_revision,target_revision,updated_at FROM delivery_unit_ref_intents LIMIT 0",
 }
 
 func migrateDeliveryGroups(ctx context.Context, tx *sql.Tx, version int) error {
@@ -95,6 +96,23 @@ func migrateDeliveryGroups(ctx context.Context, tx *sql.Tx, version int) error {
 	if !hasGoalID {
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE delivery_groups ADD COLUMN goal_id TEXT NOT NULL DEFAULT ''"); err != nil {
 			return fmt.Errorf("upgrade delivery_groups.goal_id: %w", err)
+		}
+	}
+	hasIntents, err := hasTable(ctx, tx, "delivery_unit_ref_intents")
+	if err != nil {
+		return err
+	}
+	if !hasIntents {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS delivery_unit_ref_intents (
+ unit_id TEXT PRIMARY KEY REFERENCES delivery_units(id),
+ group_id TEXT NOT NULL REFERENCES delivery_groups(id),
+ delivery_branch TEXT NOT NULL,
+ operation TEXT NOT NULL CHECK(operation IN ('publish','delete')),
+ previous_revision TEXT NOT NULL DEFAULT '',
+ target_revision TEXT NOT NULL DEFAULT '',
+ updated_at TEXT NOT NULL
+)`); err != nil {
+			return fmt.Errorf("upgrade delivery_unit_ref_intents: %w", err)
 		}
 	}
 	return requireSchemaQueries(ctx, tx, deliveryGroupsSchemaQueries, "invalid delivery groups schema")
@@ -849,6 +867,9 @@ func insertPlannedDeliveryUnitsTx(
 }
 
 func clearDeliveryGroupUnitsTx(ctx context.Context, tx *sql.Tx, groupID string) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM delivery_unit_ref_intents WHERE group_id=?", groupID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM delivery_unit_verifications WHERE unit_id IN (SELECT id FROM delivery_units WHERE group_id=?)", groupID); err != nil {
 		return err
 	}

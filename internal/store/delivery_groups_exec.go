@@ -12,11 +12,46 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 )
 
+// DeliveryGroupOperationReceipt identifies a pre-reserved top-level
+// DELIVERY_GROUP_OP idempotency receipt keyed solely by caller inputs.
+type DeliveryGroupOperationReceipt struct {
+	Key   string
+	Path  string
+	Hash  string
+	Token string
+}
+
+const (
+	deliveryGroupOpMethod        = "DELIVERY_GROUP_OP"
+	DeliveryUnitRefIntentPublish = "publish"
+	DeliveryUnitRefIntentDelete  = "delete"
+)
+
+// DeliveryUnitRefIntent records a crash-recoverable Git ref transition intent
+// for one delivery unit so restarts or locked-ref errors recover deterministically
+// without touching foreign tips or target_branch.
+type DeliveryUnitRefIntent struct {
+	UnitID           string `json:"unit_id"`
+	GroupID          string `json:"group_id"`
+	DeliveryBranch   string `json:"delivery_branch"`
+	Operation        string `json:"operation"`
+	PreviousRevision string `json:"previous_revision,omitempty"`
+	TargetRevision   string `json:"target_revision,omitempty"`
+	UpdatedAt        string `json:"updated_at"`
+}
+
+// HashDeliveryGroupPayload computes a canonical SHA-256 fingerprint for a
+// delivery group operation's caller inputs.
+func HashDeliveryGroupPayload(v any) string {
+	return observerHash(v)
+}
+
 // RecordDeliveryUnitAssemblyInput records the outcome of isolated local Git
 // preparation (direct branch, combined branch, rebased branch, or conflict)
 // for a single DeliveryUnit.
 type RecordDeliveryUnitAssemblyInput struct {
 	Actor             string                             `json:"-"`
+	ReceiptOverride   *DeliveryGroupOperationReceipt     `json:"-"`
 	ExpectedVersion   int64                              `json:"expected_version"`
 	Outcome           domain.DeliveryUnitAssemblyOutcome `json:"outcome"`
 	BaseRevision      string                             `json:"base_revision"`
@@ -30,14 +65,15 @@ type RecordDeliveryUnitAssemblyInput struct {
 // revmux review evidence bound strictly to one exact (base_revision,
 // head_revision) pair of an assembled DeliveryUnit.
 type RecordDeliveryUnitVerificationInput struct {
-	Actor           string `json:"-"`
-	ExpectedVersion int64  `json:"expected_version"`
-	BaseRevision    string `json:"base_revision"`
-	HeadRevision    string `json:"head_revision"`
-	ChecksPassed    bool   `json:"checks_passed"`
-	ChecksSummary   string `json:"checks_summary"`
-	ReviewPassed    bool   `json:"review_passed,omitempty"`
-	ReviewRef       string `json:"review_ref,omitempty"`
+	Actor           string                         `json:"-"`
+	ReceiptOverride *DeliveryGroupOperationReceipt `json:"-"`
+	ExpectedVersion int64                          `json:"expected_version"`
+	BaseRevision    string                         `json:"base_revision"`
+	HeadRevision    string                         `json:"head_revision"`
+	ChecksPassed    bool                           `json:"checks_passed"`
+	ChecksSummary   string                         `json:"checks_summary"`
+	ReviewPassed    bool                           `json:"review_passed,omitempty"`
+	ReviewRef       string                         `json:"review_ref,omitempty"`
 }
 
 // PrepareDeliveryUnitActionInput validates preconditions for executing one
@@ -94,14 +130,23 @@ type DeliveryUnitMemberSource struct {
 	Cards            []domain.VerifiedCard
 }
 
+// DeliveryUnitPrerequisiteSource pairs one transitive prerequisite unit with
+// its member workspace bindings for live Git verification and multi-ref locking.
+type DeliveryUnitPrerequisiteSource struct {
+	Unit    domain.DeliveryUnit
+	Members []DeliveryUnitMemberSource
+}
+
 // DeliveryUnitSources provides a consistent read-only snapshot of a delivery
-// group, one target unit, its project root, and each member's verified source
-// workspace metadata for isolated Git assembly and verification.
+// group, one target unit, its project root, each member's verified source
+// workspace metadata, transitive prerequisite units, and any pending ref intent.
 type DeliveryUnitSources struct {
-	GroupDetail domain.DeliveryGroupDetail
-	UnitDetail  domain.DeliveryUnitDetail
-	ProjectRoot string
-	Members     []DeliveryUnitMemberSource
+	GroupDetail   domain.DeliveryGroupDetail
+	UnitDetail    domain.DeliveryUnitDetail
+	ProjectRoot   string
+	Members       []DeliveryUnitMemberSource
+	Prerequisites []DeliveryUnitPrerequisiteSource
+	RefIntent     *DeliveryUnitRefIntent
 }
 
 // ResolveDeliveryUnitDeliveryInput records an owner's explicit reconciliation of
@@ -185,32 +230,16 @@ func (s *Store) RecordDeliveryUnitAssembly(ctx context.Context, groupID, unitID,
 		Path:   "/acp/v1/delivery-groups/" + groupID + "/units/" + unitID + "/assembly",
 		Hash:   observerHash(in),
 	}
-	if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
-		if err != nil {
-			return Result{}, err
+	if in.ReceiptOverride == nil {
+		if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
+			if err != nil {
+				return Result{}, err
+			}
+			return replay, tx.Commit()
 		}
-		return replay, tx.Commit()
 	}
 
-	unit, err := loadDeliveryUnitByIDTx(ctx, tx, groupID, unitID)
-	if err != nil {
-		return Result{}, err
-	}
-	if err := ensureWritableProjectTx(ctx, tx, unit.ProjectID); err != nil {
-		return Result{}, err
-	}
-	if err := domain.CheckVersion(in.ExpectedVersion, unit.Version); err != nil {
-		return Result{}, err
-	}
-	if err := ensureUnitMutableForAssemblyTx(ctx, tx, unitID); err != nil {
-		return Result{}, err
-	}
-
-	projReviewMode, err := projectReviewModeTx(ctx, tx, unit.ProjectID)
-	if err != nil {
-		return Result{}, err
-	}
-	memberEvals, err := loadAndRequireReadyUnitMembersTx(ctx, tx, groupID, unitID, unit.ProjectID, projReviewMode)
+	unit, memberEvals, err := loadUnitForAssemblyTx(ctx, tx, groupID, unitID, in.ExpectedVersion)
 	if err != nil {
 		return Result{}, err
 	}
@@ -230,6 +259,9 @@ func (s *Store) RecordDeliveryUnitAssembly(ctx context.Context, groupID, unitID,
 		unitID, groupID, unit.Version); err != nil {
 		return Result{}, err
 	}
+	if err := syncUnitRefIntentAfterAssemblyTx(ctx, tx, unit, in.Outcome, now); err != nil {
+		return Result{}, err
+	}
 
 	groupDetail, err := loadDeliveryGroupDetailTx(ctx, tx, groupID)
 	if err != nil {
@@ -239,7 +271,53 @@ func (s *Store) RecordDeliveryUnitAssembly(ctx context.Context, groupID, unitID,
 	if !ok {
 		return Result{}, &domain.Error{Code: "not_found", Message: "delivery unit not found"}
 	}
+	if in.ReceiptOverride != nil {
+		return commitDeliveryGroupOpReceiptTx(ctx, tx, *in.ReceiptOverride, 200, unitDetail)
+	}
 	return commitDeliveryGroupReceiptTx(ctx, tx, m, 200, unitDetail)
+}
+
+func loadUnitForAssemblyTx(ctx context.Context, tx *sql.Tx, groupID, unitID string, expectedVersion int64) (domain.DeliveryUnit, []liveMemberEval, error) {
+	unit, err := loadDeliveryUnitByIDTx(ctx, tx, groupID, unitID)
+	if err != nil {
+		return domain.DeliveryUnit{}, nil, err
+	}
+	if err := ensureWritableProjectTx(ctx, tx, unit.ProjectID); err != nil {
+		return domain.DeliveryUnit{}, nil, err
+	}
+	if err := domain.CheckVersion(expectedVersion, unit.Version); err != nil {
+		return domain.DeliveryUnit{}, nil, err
+	}
+	if err := ensureUnitMutableForAssemblyTx(ctx, tx, unitID); err != nil {
+		return domain.DeliveryUnit{}, nil, err
+	}
+	projReviewMode, err := projectReviewModeTx(ctx, tx, unit.ProjectID)
+	if err != nil {
+		return domain.DeliveryUnit{}, nil, err
+	}
+	memberEvals, err := loadAndRequireReadyUnitMembersTx(ctx, tx, groupID, unitID, unit.ProjectID, projReviewMode)
+	if err != nil {
+		return domain.DeliveryUnit{}, nil, err
+	}
+	return unit, memberEvals, nil
+}
+
+func syncUnitRefIntentAfterAssemblyTx(ctx context.Context, tx *sql.Tx, prevUnit domain.DeliveryUnit, outcome domain.DeliveryUnitAssemblyOutcome, now string) error {
+	if outcome == domain.DeliveryUnitAssemblyOutcomeConflict &&
+		prevUnit.AssemblyState == domain.DeliveryUnitAssemblyAssembled &&
+		prevUnit.AssembledRevision != "" &&
+		prevUnit.DeliveryBranch != "" {
+		return upsertDeliveryUnitRefIntentTx(ctx, tx, DeliveryUnitRefIntent{
+			UnitID:           prevUnit.ID,
+			GroupID:          prevUnit.GroupID,
+			DeliveryBranch:   prevUnit.DeliveryBranch,
+			Operation:        DeliveryUnitRefIntentDelete,
+			PreviousRevision: prevUnit.AssembledRevision,
+			UpdatedAt:        now,
+		})
+	}
+	_, err := tx.ExecContext(ctx, "DELETE FROM delivery_unit_ref_intents WHERE unit_id=?", prevUnit.ID)
+	return err
 }
 
 func ensureUnitMutableForAssemblyTx(ctx context.Context, tx *sql.Tx, unitID string) error {
@@ -410,11 +488,13 @@ func (s *Store) RecordDeliveryUnitVerification(ctx context.Context, groupID, uni
 		Path:   "/acp/v1/delivery-groups/" + groupID + "/units/" + unitID + "/verifications",
 		Hash:   observerHash(in),
 	}
-	if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
-		if err != nil {
-			return Result{}, err
+	if in.ReceiptOverride == nil {
+		if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
+			if err != nil {
+				return Result{}, err
+			}
+			return replay, tx.Commit()
 		}
-		return replay, tx.Commit()
 	}
 
 	unit, err := loadDeliveryUnitByIDTx(ctx, tx, groupID, unitID)
@@ -455,6 +535,9 @@ func (s *Store) RecordDeliveryUnitVerification(ctx context.Context, groupID, uni
 	unitDetail, ok := findUnitInGroupDetail(groupDetail, unitID)
 	if !ok {
 		return Result{}, &domain.Error{Code: "not_found", Message: "delivery unit not found"}
+	}
+	if in.ReceiptOverride != nil {
+		return commitDeliveryGroupOpReceiptTx(ctx, tx, *in.ReceiptOverride, 200, unitDetail)
 	}
 	return commitDeliveryGroupReceiptTx(ctx, tx, m, 200, unitDetail)
 }
@@ -708,34 +791,64 @@ func (s *Store) RecoverDeliveryUnitDeliveries(ctx context.Context) error {
 		return err
 	}
 	ids, err := loadInProgressUnitDeliveryIDsTx(ctx, tx)
-	if err != nil || len(ids) == 0 {
-		if err != nil {
-			return err
-		}
-		return tx.Commit()
+	if err != nil {
+		return err
 	}
-
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if _, err := tx.ExecContext(ctx, `UPDATE delivery_unit_delivery_attempts
+	if len(ids) > 0 {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := tx.ExecContext(ctx, `UPDATE delivery_unit_delivery_attempts
  SET state='unknown', unknown_reason=?, finished_at=?
  WHERE state='in_progress'`, domain.RevisionDeliveryUnknownDaemonRestart, now); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE delivery_unit_deliveries
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE delivery_unit_deliveries
  SET state='unknown', active_attempt_id='', unknown_reason=?, version=version+1, updated_at=?, finished_at=?
  WHERE state='in_progress'`, domain.RevisionDeliveryUnknownDaemonRestart, now, now); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			updated, err := loadDeliveryUnitDeliveryByIDTx(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if err := saveUnitDeliveryOutcomeReceiptTx(ctx, tx, id, updated); err != nil {
+				return err
+			}
+		}
+	}
+	if err := recoverDeliveryGroupOpReceiptsTx(ctx, tx); err != nil {
 		return err
 	}
-	for _, id := range ids {
-		updated, err := loadDeliveryUnitDeliveryByIDTx(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if err := saveUnitDeliveryOutcomeReceiptTx(ctx, tx, id, updated); err != nil {
-			return err
-		}
-	}
 	return tx.Commit()
+}
+
+func recoverDeliveryGroupOpReceiptsTx(ctx context.Context, tx *sql.Tx) error {
+	interruptedBody, err := json.Marshal(struct {
+		Interrupted bool   `json:"interrupted"`
+		ErrorCode   string `json:"error_code"`
+		ErrorMsg    string `json:"error_message"`
+	}{
+		Interrupted: true,
+		ErrorCode:   "conflict",
+		ErrorMsg:    "delivery group operation interrupted by daemon restart; inspect group state and reconcile before starting a new operation",
+	})
+	if err != nil {
+		return err
+	}
+	// Mark interrupted DeliverGroup reservations as conflict receipts so reusing
+	// the interrupted key cannot re-dispatch or run a different action.
+	if _, err := tx.ExecContext(ctx, `UPDATE mutation_receipts
+ SET status=409, body=?
+ WHERE method=? AND status=? AND path LIKE '%/deliver'`,
+		interruptedBody, deliveryGroupOpMethod, deliveryReceiptPendingStatus); err != nil {
+		return err
+	}
+	// Release interrupted local-only prepare/verify reservations so retries can
+	// run after delivery_unit_ref_intents reconciliation.
+	_, err = tx.ExecContext(ctx, `DELETE FROM mutation_receipts
+ WHERE method=? AND status=? AND path NOT LIKE '%/deliver'`,
+		deliveryGroupOpMethod, deliveryReceiptPendingStatus)
+	return err
 }
 
 func validateResolveUnitDeliveryInput(groupID, unitID, deliveryID, key string, in ResolveDeliveryUnitDeliveryInput) error {
@@ -902,20 +1015,58 @@ func validateUnitDeliveryReadinessAndPolicyTx(
 	if unitDetail.ReadinessState != domain.DeliveryUnitReadinessReady {
 		return domain.Conflict("delivery unit is not ready (" + unitDetail.ReadinessState + ")")
 	}
-	if err := ensurePrerequisiteUnitsDeliveredTx(ctx, tx, groupDetail, u.DependsOnUnits, action); err != nil {
+	if err := ensurePrerequisiteUnitsDeliveredTx(ctx, tx, groupDetail, unitDetail, action); err != nil {
 		return err
 	}
 	return ensureNoBlockingUnitDeliveryTx(ctx, tx, u.ID, action)
 }
 
-func ensurePrerequisiteUnitsDeliveredTx(ctx context.Context, tx *sql.Tx, groupDetail domain.DeliveryGroupDetail, depUnitIDs []string, action domain.DeliveryAction) error {
-	for _, depID := range depUnitIDs {
-		depUnit, ok := findUnitInGroupDetail(groupDetail, depID)
-		if !ok {
-			return domain.Conflict("prerequisite delivery unit " + depID + " not found")
+func collectTransitivePrerequisiteUnits(groupDetail domain.DeliveryGroupDetail, unitID string) ([]domain.DeliveryUnitDetail, error) {
+	byID := make(map[string]domain.DeliveryUnitDetail, len(groupDetail.Units))
+	for _, u := range groupDetail.Units {
+		byID[u.Unit.ID] = u
+	}
+	target, ok := byID[unitID]
+	if !ok {
+		return nil, &domain.Error{Code: "not_found", Message: "delivery unit not found"}
+	}
+	needed := make(map[string]bool)
+	stack := append([]string{}, target.Unit.DependsOnUnits...)
+	for len(stack) > 0 {
+		depID := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if needed[depID] {
+			continue
 		}
+		depUnit, exists := byID[depID]
+		if !exists {
+			return nil, domain.Conflict("prerequisite delivery unit " + depID + " not found")
+		}
+		needed[depID] = true
+		stack = append(stack, depUnit.Unit.DependsOnUnits...)
+	}
+	// Preserve deterministic topological merge_order from groupDetail.Units.
+	out := make([]domain.DeliveryUnitDetail, 0, len(needed))
+	for _, u := range groupDetail.Units {
+		if needed[u.Unit.ID] {
+			out = append(out, u)
+		}
+	}
+	return out, nil
+}
+
+func ensurePrerequisiteUnitsDeliveredTx(ctx context.Context, tx *sql.Tx, groupDetail domain.DeliveryGroupDetail, unitDetail domain.DeliveryUnitDetail, action domain.DeliveryAction) error {
+	prereqs, err := collectTransitivePrerequisiteUnits(groupDetail, unitDetail.Unit.ID)
+	if err != nil {
+		return err
+	}
+	for _, depUnit := range prereqs {
+		depID := depUnit.Unit.ID
 		if depUnit.ReadinessState != domain.DeliveryUnitReadinessReady || !depUnit.Verification.Satisfied {
 			return domain.Conflict("prerequisite delivery unit " + depID + " is not currently ready (" + depUnit.ReadinessState + ")")
+		}
+		if depUnit.Unit.BaseRevision != unitDetail.Unit.BaseRevision {
+			return domain.Conflict("prerequisite delivery unit " + depID + " was delivered on a different base revision than " + unitDetail.Unit.ID)
 		}
 		var done bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
@@ -1190,15 +1341,53 @@ func (s *Store) DeliveryUnitSources(ctx context.Context, groupID, unitID string)
 	if err := tx.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id=?", detail.Group.ProjectID).Scan(&projectRoot); err != nil {
 		return DeliveryUnitSources{}, err
 	}
-	members := make([]DeliveryUnitMemberSource, 0, len(unitDetail.Members))
-	for _, m := range unitDetail.Members {
-		req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", m.RequestID))
+	members, err := loadUnitMemberSourcesTx(ctx, tx, unitDetail.Members)
+	if err != nil {
+		return DeliveryUnitSources{}, err
+	}
+	prereqUnits, err := collectTransitivePrerequisiteUnits(detail, unitID)
+	if err != nil {
+		return DeliveryUnitSources{}, err
+	}
+	prereqs := make([]DeliveryUnitPrerequisiteSource, 0, len(prereqUnits))
+	for _, pu := range prereqUnits {
+		pMembers, err := loadUnitMemberSourcesTx(ctx, tx, pu.Members)
 		if err != nil {
 			return DeliveryUnitSources{}, err
 		}
+		prereqs = append(prereqs, DeliveryUnitPrerequisiteSource{
+			Unit:    pu.Unit,
+			Members: pMembers,
+		})
+	}
+	intent, hasIntent, err := loadDeliveryUnitRefIntentTx(ctx, tx, unitID)
+	if err != nil {
+		return DeliveryUnitSources{}, err
+	}
+	var intentPtr *DeliveryUnitRefIntent
+	if hasIntent {
+		intentPtr = &intent
+	}
+	return DeliveryUnitSources{
+		GroupDetail:   detail,
+		UnitDetail:    unitDetail,
+		ProjectRoot:   projectRoot,
+		Members:       members,
+		Prerequisites: prereqs,
+		RefIntent:     intentPtr,
+	}, tx.Commit()
+}
+
+func loadUnitMemberSourcesTx(ctx context.Context, tx *sql.Tx, unitMembers []domain.DeliveryUnitMember) ([]DeliveryUnitMemberSource, error) {
+	members := make([]DeliveryUnitMemberSource, 0, len(unitMembers))
+	for _, m := range unitMembers {
+		req, err := requestRecord[domain.Request](tx.QueryRowContext(ctx, "SELECT record FROM work_requests WHERE id=?", m.RequestID))
+		if err != nil {
+			return nil, err
+		}
 		ws, hasWS, err := loadRequestWorkspace(ctx, tx, m.RequestID)
 		if err != nil {
-			return DeliveryUnitSources{}, err
+			return nil, err
 		}
 		src := DeliveryUnitMemberSource{
 			RequestID:    m.RequestID,
@@ -1211,10 +1400,222 @@ func (s *Store) DeliveryUnitSources(ctx context.Context, groupID, unitID string)
 		}
 		members = append(members, src)
 	}
-	return DeliveryUnitSources{
-		GroupDetail: detail,
-		UnitDetail:  unitDetail,
-		ProjectRoot: projectRoot,
-		Members:     members,
-	}, tx.Commit()
+	return members, nil
+}
+
+// SaveDeliveryUnitRefIntent durably records a write-ahead Git ref transition
+// intent for unitID before updating refs/heads/<delivery_branch>.
+func (s *Store) SaveDeliveryUnitRefIntent(ctx context.Context, intent DeliveryUnitRefIntent) error {
+	if !observerUUID(intent.UnitID) || !observerUUID(intent.GroupID) {
+		return domain.Invalid("canonical unit and group UUIDs required")
+	}
+	if intent.Operation != DeliveryUnitRefIntentPublish && intent.Operation != DeliveryUnitRefIntentDelete {
+		return domain.Invalid("invalid delivery unit ref intent operation")
+	}
+	if !domain.ValidDeliveryBranchName(intent.DeliveryBranch) {
+		return domain.Invalid("valid delivery_branch required")
+	}
+	if intent.UpdatedAt == "" {
+		intent.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := upsertDeliveryUnitRefIntentTx(ctx, tx, intent); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ClearDeliveryUnitRefIntent removes a matching ref transition intent once
+// live Git state has been reconciled or rolled back cleanly.
+func (s *Store) ClearDeliveryUnitRefIntent(ctx context.Context, unitID, operation, expectedPrev, expectedTarget string) error {
+	if !observerUUID(unitID) {
+		return domain.Invalid("canonical unit UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM delivery_unit_ref_intents
+ WHERE unit_id=? AND operation=? AND previous_revision=? AND target_revision=?`,
+		unitID, operation, expectedPrev, expectedTarget); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upsertDeliveryUnitRefIntentTx(ctx context.Context, tx *sql.Tx, intent DeliveryUnitRefIntent) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO delivery_unit_ref_intents(
+ unit_id,group_id,delivery_branch,operation,previous_revision,target_revision,updated_at
+) VALUES(?,?,?,?,?,?,?)
+ON CONFLICT(unit_id) DO UPDATE SET
+ group_id=excluded.group_id,
+ delivery_branch=excluded.delivery_branch,
+ operation=excluded.operation,
+ previous_revision=excluded.previous_revision,
+ target_revision=excluded.target_revision,
+ updated_at=excluded.updated_at`,
+		intent.UnitID, intent.GroupID, intent.DeliveryBranch, intent.Operation,
+		intent.PreviousRevision, intent.TargetRevision, intent.UpdatedAt)
+	return err
+}
+
+func loadDeliveryUnitRefIntentTx(ctx context.Context, tx *sql.Tx, unitID string) (DeliveryUnitRefIntent, bool, error) {
+	has, err := hasTable(ctx, tx, "delivery_unit_ref_intents")
+	if err != nil || !has {
+		return DeliveryUnitRefIntent{}, false, err
+	}
+	var out DeliveryUnitRefIntent
+	err = tx.QueryRowContext(ctx, `SELECT unit_id,group_id,delivery_branch,operation,previous_revision,target_revision,updated_at
+ FROM delivery_unit_ref_intents WHERE unit_id=?`, unitID).Scan(
+		&out.UnitID, &out.GroupID, &out.DeliveryBranch, &out.Operation,
+		&out.PreviousRevision, &out.TargetRevision, &out.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeliveryUnitRefIntent{}, false, nil
+	}
+	if err != nil {
+		return DeliveryUnitRefIntent{}, false, err
+	}
+	return out, true, nil
+}
+
+// LookupDeliveryGroupOperationReceipt checks mutation_receipts for a top-level
+// delivery group operation keyed strictly by caller inputs.
+func (s *Store) LookupDeliveryGroupOperationReceipt(ctx context.Context, key, path, hash string) (Result, bool, error) {
+	if !observerUUID(key) {
+		return Result{}, false, domain.Invalid("canonical idempotency UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Result{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	replay, found, err := lookupDeliveryGroupOpReceiptTx(ctx, tx, key, path, hash)
+	if err != nil || !found {
+		return Result{}, false, err
+	}
+	return replay, true, tx.Commit()
+}
+
+// ReserveDeliveryGroupOperation atomically checks for an existing receipt or
+// reserves key in mutation_receipts with status=0 before executing side effects.
+func (s *Store) ReserveDeliveryGroupOperation(ctx context.Context, key, path, hash string) (*Result, string, error) {
+	if !observerUUID(key) {
+		return nil, "", domain.Invalid("canonical idempotency UUID required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if replay, found, err := lookupDeliveryGroupOpReceiptTx(ctx, tx, key, path, hash); err != nil {
+		return nil, "", err
+	} else if found {
+		return &replay, "", tx.Commit()
+	}
+	token := uuid.NewV4().String()
+	pendingBody, err := json.Marshal(struct {
+		OpToken string `json:"op_token"`
+	}{OpToken: token})
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,?,?,?,?,?)",
+		key, deliveryGroupOpMethod, path, hash, deliveryReceiptPendingStatus, pendingBody,
+	); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return nil, "", domain.Conflict("idempotency key reused for a different request")
+		}
+		return nil, "", err
+	}
+	return nil, token, tx.Commit()
+}
+
+// CompleteDeliveryGroupOperation finalizes a pre-reserved DELIVERY_GROUP_OP
+// receipt with its durable status and JSON body.
+func (s *Store) CompleteDeliveryGroupOperation(ctx context.Context, rec DeliveryGroupOperationReceipt, status int, body []byte) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := finalizeDeliveryGroupOpReceiptTx(ctx, tx, rec, status, body); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ReleaseDeliveryGroupOperation deletes an uncommitted status=0 reservation
+// owned by rec when preconditions fail before any durable side effect occurs.
+func (s *Store) ReleaseDeliveryGroupOperation(ctx context.Context, rec DeliveryGroupOperationReceipt) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `DELETE FROM mutation_receipts
+ WHERE key=? AND method=? AND path=? AND payload_hash=? AND status=? AND json_extract(body,'$.op_token')=?`,
+		rec.Key, deliveryGroupOpMethod, rec.Path, rec.Hash, deliveryReceiptPendingStatus, rec.Token)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func lookupDeliveryGroupOpReceiptTx(ctx context.Context, tx *sql.Tx, key, path, hash string) (Result, bool, error) {
+	var method, recPath, recHash string
+	var status int
+	var body []byte
+	err := tx.QueryRowContext(ctx,
+		"SELECT method,path,payload_hash,status,body FROM mutation_receipts WHERE key=?",
+		key,
+	).Scan(&method, &recPath, &recHash, &status, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Result{}, false, nil
+	}
+	if err != nil {
+		return Result{}, false, err
+	}
+	if method != deliveryGroupOpMethod || recPath != path || recHash != hash {
+		return Result{}, false, domain.Conflict("idempotency key reused for a different request")
+	}
+	if status == deliveryReceiptPendingStatus {
+		return Result{}, false, domain.Conflict("delivery group operation is already in progress")
+	}
+	return Result{Status: status, Body: body}, true, nil
+}
+
+func commitDeliveryGroupOpReceiptTx(ctx context.Context, tx *sql.Tx, rec DeliveryGroupOperationReceipt, status int, out any) (Result, error) {
+	body, err := json.Marshal(out)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := finalizeDeliveryGroupOpReceiptTx(ctx, tx, rec, status, body); err != nil {
+		return Result{}, err
+	}
+	return Result{Status: status, Body: body}, tx.Commit()
+}
+
+func finalizeDeliveryGroupOpReceiptTx(ctx context.Context, tx *sql.Tx, rec DeliveryGroupOperationReceipt, status int, body []byte) error {
+	res, err := tx.ExecContext(ctx, `UPDATE mutation_receipts
+ SET status=?, body=?
+ WHERE key=? AND method=? AND path=? AND payload_hash=? AND status=? AND json_extract(body,'$.op_token')=?`,
+		status, body, rec.Key, deliveryGroupOpMethod, rec.Path, rec.Hash, deliveryReceiptPendingStatus, rec.Token)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return domain.Conflict("delivery group operation reservation missing or owned by another operation")
+	}
+	return nil
 }
