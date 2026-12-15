@@ -559,6 +559,12 @@ Bundle summaries in `summary_rows` and `requests[].summary` require explicit non
 
 In JSON, `review_summary.detailed_round_count` counts exported rounds. When `details_complete` is false, outcome totals such as `failed_rounds` are null. The optional `observed_outcomes` covers only exported details. Across disjoint request windows only transition counts are additive. Completion cohorts and lifetime quality figures remain available per window and are null in the combined quality object. Known gaps in cached reads suppress the derived share and remainder even if other rows lack per-turn coverage.
 
+A terminal empty review page bound to a request confirms zero rounds. The terminal list must cover the last observed detail. A larger replacement page may close an earlier partial page. The `notes` array from a bundle is included in the output.
+
+For requests assembled from separate periods, the last chronological period defines the end of the combined window. If an earlier export still had an open claim, refresh that export to obtain the outcome and usage. Until then `stale_open_claims` marks the request, `usage_complete` is false, and `reliability.open_turns` is null with `outcomes_incomplete` set. The latest snapshot supplies the count of unresolved blocks. Project fallback uses `per_request_totals` for aggregate waits and preserves the wall-clock union in the project view.
+
+Role claim counts may be known from effort even when the groups omit usage. Check `usage_known` before using role counters and `usage_complete` before comparing roles. Task-only reports cannot prove complete developer coverage. When card windows differ, the request has no single window and the report sets `mixed_windows`.
+
 ## Opt-in observer operations
 
 Keep the isolated variables above. Provisioning may precede listener activation.

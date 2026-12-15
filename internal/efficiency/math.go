@@ -276,15 +276,6 @@ func effortHasActivity(e EffortMetric) bool {
 	return (e.TotalMS != nil && *e.TotalMS > 0) || (e.WallClockActiveMS != nil && *e.WallClockActiveMS > 0)
 }
 
-func mergeClippedDurationMS(a *int64, aKnown, aUnknown int, b *int64, bKnown, bUnknown int) *int64 {
-	if aUnknown > 0 || bUnknown > 0 {
-		if aKnown+bKnown == 0 {
-			return nil
-		}
-	}
-	return mergeOptionalMS(a, aKnown, aUnknown, b, bKnown, bUnknown)
-}
-
 func durationPresenceCounts(ms *int64, knownPtr, unknownPtr *int, countsCleared bool) (int, int) {
 	if !countsCleared {
 		return intPtrVal(knownPtr), intPtrVal(unknownPtr)
@@ -317,9 +308,9 @@ func mergeEffort(dst, src EffortMetric, sameRequestDisjointSlices bool) EffortMe
 
 	out := EffortMetric{
 		ClaimedTurns: dst.ClaimedTurns + src.ClaimedTurns,
-		TotalMS:      mergeClippedDurationMS(dst.TotalMS, dstTotK, dstTotU, src.TotalMS, srcTotK, srcTotU),
-		SetupMS:      mergeClippedDurationMS(dst.SetupMS, dstSetK, dstSetU, src.SetupMS, srcSetK, srcSetU),
-		PromptMS:     mergeClippedDurationMS(dst.PromptMS, dstPrmK, dstPrmU, src.PromptMS, srcPrmK, srcPrmU),
+		TotalMS:      mergeOptionalMS(dst.TotalMS, dstTotK, dstTotU, src.TotalMS, srcTotK, srcTotU),
+		SetupMS:      mergeOptionalMS(dst.SetupMS, dstSetK, dstSetU, src.SetupMS, srcSetK, srcSetU),
+		PromptMS:     mergeOptionalMS(dst.PromptMS, dstPrmK, dstPrmU, src.PromptMS, srcPrmK, srcPrmU),
 	}
 
 	switch {
@@ -379,7 +370,8 @@ func mergeReliability(dst, src ReliabilityMetrics) ReliabilityMetrics {
 		TotalTurns:                 dst.TotalTurns + src.TotalTurns,
 		SetupOnlyAttempts:          dst.SetupOnlyAttempts + src.SetupOnlyAttempts,
 		PromptedTurns:              dst.PromptedTurns + src.PromptedTurns,
-		OpenTurns:                  dst.OpenTurns + src.OpenTurns,
+		OpenTurns:                  addOptIntPtr(dst.OpenTurns, src.OpenTurns),
+		OutcomesIncomplete:         dst.OutcomesIncomplete || src.OutcomesIncomplete,
 		CompletedTurns:             dst.CompletedTurns + src.CompletedTurns,
 		StalledTurns:               dst.StalledTurns + src.StalledTurns,
 		FailedStarts:               dst.FailedStarts + src.FailedStarts,
@@ -397,6 +389,9 @@ func mergeReliability(dst, src ReliabilityMetrics) ReliabilityMetrics {
 		FollowUpAfterSetupRetry:    dst.FollowUpAfterSetupRetry + src.FollowUpAfterSetupRetry,
 		FollowUpAfterAutoRequeue:   dst.FollowUpAfterAutoRequeue + src.FollowUpAfterAutoRequeue,
 		FollowUpAfterOwnerUnblock:  dst.FollowUpAfterOwnerUnblock + src.FollowUpAfterOwnerUnblock,
+	}
+	if out.OutcomesIncomplete {
+		out.OpenTurns = nil
 	}
 	return out
 }

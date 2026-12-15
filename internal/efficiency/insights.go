@@ -499,7 +499,7 @@ func hasReviewRework(report *AnalysisReport) bool {
 		return true
 	}
 	for _, r := range report.Requests {
-		if intPtrVal(r.Reviews.RoundsRecorded) > 1 || r.ReturnTransitions > 0 {
+		if (!r.Reviews.DetailsComplete && intPtrVal(r.Reviews.RoundsRecorded) > 1) || r.ReturnTransitions > 0 {
 			return true
 		}
 	}
@@ -518,8 +518,8 @@ func collectHypotheses(report *AnalysisReport) []string {
 		}
 		hyps = append(hyps, fmt.Sprintf("Гипотеза (требует проверки через model_calls и cost): высокое отношение cached_read_tokens / total_tokens (%.2f%%%s) может отражать многократное перечитывание кешируемого префикса в серии внутренних вызовов модели внутри хода ACP, а не автоматически «лишний контекст» или пропорциональную полную цену.", 100**report.Totals.Derived.CachedReadShareOfTotal, covQual))
 	}
-	if _, ok := maxDevPerTurnRequest(report.Requests); ok {
-		hyps = append(hyps, "Гипотеза (требует проверки через оконные срезы и stats task): крупные одиночные ходы разработчика (миллионы–десятки миллионов total_tokens за 1–2 хода ACP) могут возникать из-за широких задач без ранней локальной проверки (длинные циклы правок/тестов внутри одного хода) или большого числа проходов чтения репозитория.")
+	if r, ok := maxDevPerTurnRequest(report.Requests); ok && *r.Developer.Derived.AvgTotalTokensPerTurn >= 1_000_000 && hasCompleteCounter(r.Developer.Usage.TotalTokens) {
+		hyps = append(hyps, fmt.Sprintf("В запросе «%s» разработчик за %d ходов ACP расходовал в среднем %s total_tokens за ход. Проверьте по stats task и срезам времени, повлияли ли размер задания и повторные чтения репозитория.", r.Label, r.Developer.Usage.ACPTurns, formatOptionalFloat(r.Developer.Derived.AvgTotalTokensPerTurn, 0)))
 	}
 	if report.Totals.Reliability != nil && (report.Totals.Reliability.SetupOnlyAttempts > 0 || report.Totals.Reliability.FollowUpTurnsAfterFailure > 0 || report.Totals.Reliability.FailedStarts > 0 || report.Totals.Reliability.Timeouts > 0 || report.Totals.Reliability.Interruptions > 0) {
 		hyps = append(hyps, "Гипотеза: сбои подготовки или прерванные ходы добавляют холостые попытки и повторные ходы после восстановления; их вклад следует отслеживать отдельно по setup_only_attempts и follow_up_turns_after_failure.")

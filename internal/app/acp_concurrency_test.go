@@ -139,8 +139,13 @@ func startParallelWorkers(t *testing.T, w app.ACPWorkers) func() {
 	stop := func() {
 		once.Do(func() {
 			cancel()
-			if err := <-done; err != nil {
-				t.Error(err)
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("worker shutdown timed out")
 			}
 		})
 	}
@@ -529,6 +534,15 @@ func newSetupFenceWorker(t *testing.T, cli string) (*fixture, domain.Project, ap
 	return f, p, w
 }
 
+func waitFenceSignal(t *testing.T, signal <-chan struct{}, name string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", name)
+	}
+}
+
 func TestACPWorkersHoldsSetupClaimUntilCleanupBeforeRevmux(t *testing.T) {
 	cli := buildFixtureCLI(t)
 	f, p, w := newSetupFenceWorker(t, cli)
@@ -556,10 +570,18 @@ func TestACPWorkersHoldsSetupClaimUntilCleanupBeforeRevmux(t *testing.T) {
 	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
 		if acpCalls.Add(1) == 1 {
 			close(setupEntered)
-			<-reviewQueued
+			select {
+			case <-reviewQueued:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
 			err := turn.BeforePrompt("sess-1", acp.SessionInfo{Adapter: ptr("agy"), AdapterVersion: ptr("1.0"), SessionReused: false})
 			close(beforePromptReturned)
-			<-allowCleanupFinish
+			select {
+			case <-allowCleanupFinish:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
 			return acp.TurnObservation{SessionInfo: acp.SessionInfo{Adapter: ptr("agy"), AdapterVersion: ptr("1.0")}}, err
 		}
 		// Post-review wake: start prompt and finish cleanly with an owner message.
@@ -573,10 +595,10 @@ func TestACPWorkersHoldsSetupClaimUntilCleanupBeforeRevmux(t *testing.T) {
 	}))
 
 	stop := startParallelWorkers(t, w)
-	<-setupEntered
+	waitFenceSignal(t, setupEntered, "setupEntered")
 	queueManualRevmuxReview(t, f.s, reqID, cardID, headRev)
 	close(reviewQueued)
-	<-beforePromptReturned
+	waitFenceSignal(t, beforePromptReturned, "beforePromptReturned")
 
 	// Worker slot 2 polls every 250ms; while cleanup is still running, revmux MUST NOT start and setup turn stays open.
 	time.Sleep(350 * time.Millisecond)
@@ -590,11 +612,7 @@ func TestACPWorkersHoldsSetupClaimUntilCleanupBeforeRevmux(t *testing.T) {
 
 	// Finish cleanup -> ReleaseACPSetup runs once -> revmux is claimed and completes.
 	close(allowCleanupFinish)
-	select {
-	case <-revmuxDone:
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for revmux after setup cleanup completed")
-	}
+	waitFenceSignal(t, revmuxDone, "revmux after setup cleanup")
 	acpEventually(t, func() bool {
 		revs, err := f.s.ListRequestReviews(t.Context(), reqID)
 		return err == nil && len(revs) == 1 && revs[0].State == domain.RequestReviewPassed
@@ -620,9 +638,13 @@ func TestACPWorkersCleanupPendingKeepsSetupClaimFenced(t *testing.T) {
 
 	setupEntered := make(chan struct{})
 	reviewQueued := make(chan struct{})
-	t.Cleanup(app.SetRunACPForTest(func(_ context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
 		close(setupEntered)
-		<-reviewQueued
+		select {
+		case <-reviewQueued:
+		case <-ctx.Done():
+			return acp.TurnObservation{}, ctx.Err()
+		}
 		_ = turn.BeforePrompt("sess-1", acp.SessionInfo{Adapter: ptr("agy"), AdapterVersion: ptr("1.0")})
 		return acp.TurnObservation{}, acp.ErrCleanupPending
 	}))
@@ -632,7 +654,7 @@ func TestACPWorkersCleanupPendingKeepsSetupClaimFenced(t *testing.T) {
 	runDone := make(chan error, 1)
 	go func() { runDone <- w.Run(ctx) }()
 
-	<-setupEntered
+	waitFenceSignal(t, setupEntered, "setupEntered")
 	queueManualRevmuxReview(t, f.s, reqID, cardID, headRev)
 	close(reviewQueued)
 

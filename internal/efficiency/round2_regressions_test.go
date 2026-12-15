@@ -213,6 +213,15 @@ func TestRound2PaginationStaleVsFreshAndRealChain(t *testing.T) {
 	if rv.PaginationIncomplete || !rv.RoundsComplete || !rv.DetailsComplete || rv.RoundsRecorded == nil || *rv.RoundsRecorded != 3 {
 		t.Fatalf("valid 2-page review chain was not marked complete: %+v", rv)
 	}
+	replacement := filepath.Join(staleDir, "p_full.json")
+	writeJSONFile(t, replacement, store.RequestPage{Items: []json.RawMessage{r1, r2}})
+	if got := loadAndAnalyzeDir(t, staleDir).ReviewSummary; !got.DetailsComplete || got.DetailedRoundCount != 2 {
+		t.Errorf("replacement page did not close the list: %+v", got)
+	}
+	writeJSONFile(t, filepath.Join(staleDir, "r3.json"), r3)
+	if got := loadAndAnalyzeDir(t, staleDir).ReviewSummary; got.DetailsComplete || got.FailedRounds != nil {
+		t.Errorf("older terminal page certifies newer rounds: %+v", got)
+	}
 }
 
 // TestRound2UnboundedAsOfGapAndOverlap covers adversarial-4.

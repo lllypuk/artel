@@ -25,6 +25,7 @@ func TestRegressionProjectOnlyDedupAndInstants(t *testing.T) {
 		return store.ProjectMetricsReport{
 			ProjectID: projID,
 			Window:    store.MetricsWindow{AsOf: asOf},
+			Waits:     store.ProjectWaits{PerRequestTotals: store.WaitMetric{OwnerDecisionWaitMS: 1200}, WallClock: store.WaitMetric{OwnerDecisionWaitMS: 600}},
 			Live:      store.LiveMetrics{Running: []store.LiveRunningItem{}, Queued: []store.LiveQueuedItem{}, WaitingForOwner: []store.LiveOwnerWaitItem{}, Blocked: []store.LiveBlockedItem{}, DependencyWaiting: []store.LiveDependencyWaitItem{}},
 			Flow:      store.ProjectFlow{CardStageTime: map[string]store.StageTimeMetric{"planned": {}, "development": {}, "review": {}, "testing": {}, "pull_request": {}, "release": {}}},
 			Reliability: store.ReliabilityMetrics{
@@ -52,6 +53,9 @@ func TestRegressionProjectOnlyDedupAndInstants(t *testing.T) {
 	writeJSONFile(t, filepath.Join(dir, "p2.json"), makeProj("2026-12-14T12:00:00.100001Z", 10, 1000))
 
 	rep := loadAndAnalyzeDir(t, dir)
+	if rep.Totals.Waits == nil || rep.Totals.Waits.OwnerDecisionWaitMS != 1200 || rep.Projects[0].Waits.WallClock.OwnerDecisionWaitMS != 600 {
+		t.Fatalf("project wait aggregation: %+v", rep.Totals.Waits)
+	}
 	if rep.Totals.Usage.ACPTurns != 10 || *rep.Totals.Usage.TotalTokens.Total != 1000 {
 		t.Fatalf("expected latest project instant (.100001Z) with 10 turns / 1000 tokens, got turns=%d total=%+v", rep.Totals.Usage.ACPTurns, rep.Totals.Usage.TotalTokens)
 	}
@@ -117,8 +121,8 @@ func TestRegressionBundleSummaryFallbackAndLinkedHistory(t *testing.T) {
 			},
 		},
 	}
+	bundle.SummaryRows = []efficiency.SummaryRequestInput{*bundle.Requests[0].SummaryFallback}
 	writeJSONFile(t, filepath.Join(dir, "bundle.json"), bundle)
-
 	rep := loadAndAnalyzeDir(t, dir)
 	if rep.Totals.Requests != 2 || rep.Totals.Usage.ACPTurns != 6 || *rep.Totals.Usage.TotalTokens.Total != 6000 {
 		t.Fatalf("bundle fallback created duplicate request: reqs=%d turns=%d total=%+v", rep.Totals.Requests, rep.Totals.Usage.ACPTurns, rep.Totals.Usage.TotalTokens)
@@ -186,6 +190,8 @@ func TestRegressionDisjointWindowsSpanCardsAndQuality(t *testing.T) {
 	early := makeMinimalRequestReport(reqID, "", "2026-12-14T11:00:00Z", "2026-12-14T12:00:00Z", 2, 2000)
 	early.Window.From = nil
 	early.Flow.State = "in_progress"
+	early.Waits.UnknownBlockIntervals = 1
+
 	early.Effort.Total = store.EffortMetric{ClaimedTurns: 2, KnownDurationTurns: 2, TotalMS: int64Ptr(100000), WallClockActiveMS: int64Ptr(100000)}
 	early.Quality = store.QualityMetrics{ReviewSubmissions: 1, ReworkReturns: 1}
 	early.Cards = []store.RequestCardSummary{{
@@ -198,6 +204,7 @@ func TestRegressionDisjointWindowsSpanCardsAndQuality(t *testing.T) {
 	// Later slice [11:00, 12:00) completing card1 and closing request.
 	late := makeMinimalRequestReport(reqID, "2026-12-14T11:00:00Z", "2026-12-14T12:00:00Z", "2026-12-14T12:05:00Z", 3, 3000)
 	late.Flow.State = "done"
+	late.Waits.UnknownBlockIntervals = 1
 	late.Flow.LeadTimeMS = int64Ptr(3600000)
 	late.Effort.Total = store.EffortMetric{ClaimedTurns: 3, KnownDurationTurns: 3, TotalMS: int64Ptr(150000), WallClockActiveMS: int64Ptr(150000)}
 	late.Quality = store.QualityMetrics{ReviewSubmissions: 1, CompletedCards: 1, ReviewedCompletedCards: 1, CompletedReviewIterations: 2}
@@ -217,6 +224,9 @@ func TestRegressionDisjointWindowsSpanCardsAndQuality(t *testing.T) {
 		t.Fatalf("expected 1 request, got %d", len(rep.Requests))
 	}
 	r := rep.Requests[0]
+	if r.Waits.UnknownBlockIntervals != 1 || rep.Totals.Waits.UnknownBlockIntervals != 1 {
+		t.Errorf("same block counted twice: %+v", r.Waits)
+	}
 	if r.Outcome != "закрыт" || r.LeadTimeMS == nil || *r.LeadTimeMS != 3600000 {
 		t.Fatalf("expected latest period state/lead_time, got outcome=%q lead=%+v", r.Outcome, r.LeadTimeMS)
 	}

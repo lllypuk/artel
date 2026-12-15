@@ -113,6 +113,9 @@ func writeHeader(b *strings.Builder, report *AnalysisReport, md bool) {
 
 func writeScopeAndWarnings(b *strings.Builder, report *AnalysisReport, md bool) {
 	writeSectionHeading(b, "1. Область анализа, периоды и защита от двойного счёта", md)
+	for _, note := range report.Notes {
+		fmt.Fprintf(b, "- %s\n", sanitizeInline(note))
+	}
 	sc := report.Scope
 	fmt.Fprintf(b, "- Источников: %d (запросов: %d, проектных отчётов: %d, карточек stats task: %d, срезов stats agents: %d, раундов revmux: %d, переходов: %d, сводных строк: %d); источник метрик usage: %s.\n",
 		sc.InputCount, sc.RequestCount, sc.ProjectReportCount, sc.CardReportCount, sc.AgentReportCount, sc.ReviewRoundCount, sc.TransitionCount, sc.SummaryRowCount, usageSourceScopeLabel(sc.UsageSourceScope))
@@ -213,10 +216,10 @@ func writeTotalsMarkdownRow(b *strings.Builder, report *AnalysisReport) {
 	coord, dev := findRole(report.Roles, "coordinator"), findRole(report.Roles, "developer")
 	var coordT, devT *int
 	var devShare *float64
-	if coord != nil && coord.UsageKnown {
+	if coord != nil {
 		coordT = coord.ACPTurns
 	}
-	if dev != nil && dev.UsageKnown {
+	if dev != nil {
 		devT = dev.ACPTurns
 		devShare = dev.TotalTokensShare
 	}
@@ -285,7 +288,7 @@ func formatRequestTurnsMD(r RequestAnalysis) string {
 	if !r.UsageKnown || r.Usage == nil {
 		return "нет данных"
 	}
-	if !r.Coordinator.UsageKnown {
+	if r.Coordinator.ACPTurns == nil {
 		return fmt.Sprintf("наблюдаемо %d (нет данных / %s)", r.Usage.ACPTurns, formatOptionalInt(r.Developer.ACPTurns))
 	}
 	return fmt.Sprintf("%d (%s / %s)", r.Usage.ACPTurns, formatOptionalInt(r.Coordinator.ACPTurns), formatOptionalInt(r.Developer.ACPTurns))
@@ -295,7 +298,7 @@ func formatRequestTurnsText(r RequestAnalysis) string {
 	if !r.UsageKnown || r.Usage == nil {
 		return "нет данных (коорд.=нет данных, разраб.=нет данных)"
 	}
-	if !r.Coordinator.UsageKnown {
+	if r.Coordinator.ACPTurns == nil {
 		return fmt.Sprintf("наблюдаемо %d (коорд.=нет данных, разраб.=%s)", r.Usage.ACPTurns, formatOptionalInt(r.Developer.ACPTurns))
 	}
 	return fmt.Sprintf("%d (коорд.=%s, разраб.=%s)", r.Usage.ACPTurns, formatOptionalInt(r.Coordinator.ACPTurns), formatOptionalInt(r.Developer.ACPTurns))
@@ -399,7 +402,7 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 		formatCounterShort(r.Usage.InputTokens), formatCounterShort(r.Usage.OutputTokens),
 		formatCounterShort(r.Usage.CachedWriteTokens), formatCounterShort(r.Usage.ThoughtTokens),
 		formatCounterShort(r.Usage.ModelCalls), formatCostInline(r.Usage.Cost))
-	coordRoleText := "нет данных (область координатора отсутствует)"
+	coordRoleText := "нет данных"
 	if r.Coordinator.UsageKnown && r.Coordinator.Usage != nil {
 		coordRoleText = fmt.Sprintf("%s (%s/ход)", formatCounterShort(r.Coordinator.Usage.TotalTokens), formatOptionalFloat(r.Coordinator.Derived.AvgTotalTokensPerTurn, 0))
 	}
@@ -462,7 +465,7 @@ func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 		fmt.Fprintln(b, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
 		for _, r := range report.Roles {
 			if !r.UsageKnown || r.Usage == nil {
-				fmt.Fprintf(b, "| %s | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных |\n", roleLabelRU(r.Role))
+				fmt.Fprintf(b, "| %s | %s | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных |\n", roleLabelRU(r.Role), formatOptionalInt(r.ACPTurns))
 				continue
 			}
 			cachedCell := formatCounterShort(r.Usage.CachedReadTokens)
@@ -488,9 +491,9 @@ func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 		if !r.UsageKnown || r.Usage == nil {
 			note := sanitizeInline(r.Note)
 			if note == "" {
-				note = "данные по роли отсутствуют"
+				note = "нет полной разбивки расхода по ролям"
 			}
-			fmt.Fprintf(b, "- %s: нет данных (%s)\n", roleLabelRU(r.Role), note)
+			fmt.Fprintf(b, "- %s: ходы=%s, расход неизвестен (%s)\n", roleLabelRU(r.Role), formatOptionalInt(r.ACPTurns), note)
 			continue
 		}
 		roleHeader := roleLabelRU(r.Role)

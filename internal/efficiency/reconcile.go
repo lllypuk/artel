@@ -119,67 +119,35 @@ func computeMissingRounds(seenRounds map[int]bool, maxRound int) ([]int, int) {
 	return listed, missingCount
 }
 
-type reviewPageSpan struct {
-	minRound  int
-	maxRound  int
-	nextAfter int64
-}
-
-// evaluateReviewPagination proves whether paginated `request_reviews` pages for
-// requestID form a genuinely terminated chain. A stale page with next_after=0
-// alongside a fresher page with next_after>0 covering the same rounds is treated
-// as unclosed because no continuation page exists strictly beyond the cursor.
-func evaluateReviewPagination(pages []LoadedArtifact, requestID string) (terminated bool, unclosed bool) {
-	var spans []reviewPageSpan
-	overallMax := 0
+// An overlapping replacement may close an older partial export. A terminal
+// page must reach the highest known round, including individually saved details,
+// and advance past every open page. Numbering gaps are checked separately.
+func evaluateReviewPagination(pages []LoadedArtifact, requestID string, highest int) (terminated, unclosed bool) {
+	terminal, partial := -1, -1
 	for _, p := range pages {
 		if p.Kind != "request_reviews" {
 			continue
 		}
-		minR, maxR := 0, 0
+		end := 0
 		for _, rev := range p.Reviews {
-			if rev.RequestID != requestID {
-				continue
-			}
-			if minR == 0 || rev.Round < minR {
-				minR = rev.Round
-			}
-			if rev.Round > maxR {
-				maxR = rev.Round
+			if rev.RequestID == requestID {
+				end = max(end, rev.Round)
 			}
 		}
-		if maxR == 0 {
+		if end == 0 && len(p.Reviews) > 0 {
 			continue
 		}
-		if maxR > overallMax {
-			overallMax = maxR
+		if p.NextAfter > 0 {
+			partial = max(partial, end)
+		} else {
+			terminal = max(terminal, end)
 		}
-		spans = append(spans, reviewPageSpan{minRound: minR, maxRound: maxR, nextAfter: p.NextAfter})
 	}
-	if len(spans) == 0 {
+	if terminal < 0 && partial < 0 {
 		return false, false
 	}
-	for _, sp := range spans {
-		if sp.nextAfter <= 0 {
-			continue
-		}
-		continued := false
-		for _, other := range spans {
-			if other.minRound > sp.maxRound {
-				continued = true
-				break
-			}
-		}
-		if !continued {
-			return false, true
-		}
-	}
-	for _, sp := range spans {
-		if sp.nextAfter == 0 && sp.maxRound == overallMax {
-			return true, false
-		}
-	}
-	return false, true
+	closed := terminal >= highest && terminal > partial
+	return closed, !closed
 }
 
 func deduplicateTransitions(raw []CardTransition) []CardTransition {
@@ -338,17 +306,21 @@ func mergeQualityAcrossDisjointSlices(slices []*RequestMetricsReport) QualityMet
 	return q
 }
 
+// Outcomes and token counts belong to the claim window. A later slice can
+// include the end of the effort interval without refreshing the original claim.
+func snapshotReliability(rel ReliabilityMetrics, source, last MetricsWindow) ReliabilityMetrics {
+	if intPtrVal(rel.OpenTurns) > 0 && compareInstants(source.AsOf, last.AsOf) < 0 {
+		rel.OutcomesIncomplete = true
+		rel.OpenTurns = nil
+	}
+	return rel
+}
+
 func combinedWindowSpan(slices []*RequestMetricsReport) MetricsWindow {
 	first := slices[0].Window
 	last := slices[len(slices)-1].Window
-	maxAsOf := first.AsOf
-	for _, sl := range slices[1:] {
-		if compareInstants(sl.Window.AsOf, maxAsOf) > 0 {
-			maxAsOf = sl.Window.AsOf
-		}
-	}
 	return MetricsWindow{
-		AsOf: maxAsOf,
+		AsOf: last.AsOf,
 		From: first.From,
 		To:   last.To,
 	}
@@ -432,6 +404,7 @@ func mergeRequestAgentsAcrossDisjointSlices(slices []*RequestMetricsReport) []Ag
 	var order []agentValueKey
 	for _, sl := range slices {
 		for _, g := range sl.Agents {
+			g.Reliability = snapshotReliability(g.Reliability, sl.Window, slices[len(slices)-1].Window)
 			k := makeAgentValueKey(g.Key)
 			acc, ok := byKey[k]
 			if !ok {

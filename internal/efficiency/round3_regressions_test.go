@@ -187,6 +187,9 @@ func checkPureTaskOnly(t *testing.T, cardReport store.CardMetricsReport) {
 	if rep.Requests[0].CardReturnsComplete || rep.Requests[0].Coordinator.UsageKnown || rep.Requests[0].Coordinator.Usage != nil {
 		t.Fatalf("task_only request must keep coordinator nil and card_returns_complete=false: %+v", rep.Requests[0])
 	}
+	if rep.Roles[1].UsageComplete {
+		t.Error("one card does not prove complete developer coverage")
+	}
 	coord := rep.Roles[0]
 	if coord.Role != "coordinator" || coord.UsageKnown || coord.Usage != nil || coord.ACPTurns != nil {
 		t.Fatalf("task_only coordinator role must be unknown/nil: %+v", coord)
@@ -201,6 +204,13 @@ func checkPureTaskOnly(t *testing.T, cardReport store.CardMetricsReport) {
 	}
 	if !strings.Contains(string(rawJSON), `"usage_source_scope": "task_only"`) || !strings.Contains(string(rawJSON), `"card_returns_complete": false`) {
 		t.Fatalf("task_only JSON missing scope/completeness flags:\n%s", string(rawJSON))
+	}
+	cardReport.CardID = "62626262-3333-4333-8111-111111111111"
+	cardReport.Window.From = strPtr("2026-12-14T11:00:00Z")
+	writeJSONFile(t, filepath.Join(dir, "bounded.json"), cardReport)
+	mixed := loadAndAnalyzeDir(t, dir)
+	if !mixed.Scope.MixedWindows || !hasWarningCode(mixed.Warnings, "mixed_windows") || mixed.Requests[0].Window != nil {
+		t.Error("mixed card windows silently unified")
 	}
 }
 
@@ -219,6 +229,9 @@ func checkMixedRequestAndTaskOnly(t *testing.T, cardReport store.CardMetricsRepo
 	rep := loadAndAnalyzeDir(t, dir)
 	if rep.Scope.UsageSourceScope != "requests" || rep.Totals.CoordinatorScopeMissing != 1 || rep.Totals.UsageComplete || rep.Totals.CardReturnsComplete {
 		t.Fatalf("mixed sample must mark partial coordinator and incomplete returns: scope=%q totals=%+v", rep.Scope.UsageSourceScope, rep.Totals)
+	}
+	if rep.Roles[1].UsageComplete {
+		t.Error("one card does not prove complete developer coverage")
 	}
 	coord := rep.Roles[0]
 	if !coord.UsageKnown || coord.UsageComplete || coord.UsageKnownRequests != 1 || coord.ACPTurns == nil || *coord.ACPTurns != 3 || coord.TurnShare != nil {

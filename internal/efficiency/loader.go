@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 const maxInputBytes = 32 * 1024 * 1024
@@ -96,11 +98,18 @@ func (l *loaderState) readBoundedRegularFile(path string) ([]byte, os.FileInfo, 
 		return nil, info, fileIdx, true, nil
 	}
 	// #nosec G304 -- Offline CLI intentionally reads user-supplied local report files.
-	f, err := os.Open(clean)
+	f, err := os.OpenFile(clean, os.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, -1, false, fmt.Errorf("open %s: %w", clean, err)
 	}
 	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, nil, -1, false, err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return nil, nil, -1, false, fmt.Errorf("%s: expected unchanged regular file", clean)
+	}
 	data, err := readBoundedReader(f, clean)
 	return data, info, fileIdx, false, err
 }
@@ -584,7 +593,7 @@ func (l *loaderState) readBundleDataFile(root *os.Root, bundleDir string, bundle
 	if err := rejectSymlinkComponents(root, clean); err != nil {
 		return nil, "", -1, false, fmt.Errorf("bundle path %q: %w", rel, err)
 	}
-	f, err := root.Open(clean)
+	f, err := root.OpenFile(clean, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, "", -1, false, fmt.Errorf("bundle path %q: %w", rel, err)
 	}
@@ -624,6 +633,9 @@ func rejectSymlinkComponents(root *os.Root, cleanRel string) error {
 		if err != nil {
 			return err
 		}
+		if i == len(parts)-1 && !linfo.Mode().IsRegular() && linfo.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("%q must be a regular file", prefix)
+		}
 		if linfo.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("symlink component %q is not allowed inside bundle", prefix)
 		}
@@ -631,7 +643,7 @@ func rejectSymlinkComponents(root *os.Root, cleanRel string) error {
 	return nil
 }
 
-func attachBundleEntryKey(art *LoadedArtifact, entryKey, label, outcomeHint string) {
+func attachBundleEntryKey(art *LoadedArtifact, entryKey, label, outcomeHint, expectedKind string) {
 	if art.Label == "" && label != "" {
 		art.Label = label
 	}
@@ -640,6 +652,11 @@ func attachBundleEntryKey(art *LoadedArtifact, entryKey, label, outcomeHint stri
 	}
 	if entryKey == "" {
 		return
+	}
+	// An empty page has no request ID or item type. Retain its typed
+	// references even when the file was already loaded by a different path.
+	if art.Kind == "empty_page" && expectedKind == "reviews" {
+		art.EmptyReviewKeys = append(art.EmptyReviewKeys, entryKey)
 	}
 	if art.BundleEntryKey == "" {
 		art.BundleEntryKey = entryKey
@@ -664,7 +681,7 @@ func (l *loaderState) loadBundleDataRef(root *os.Root, bundleDir string, bundleI
 				if expectedKind != "" && !artifactMatchesExpectedKind(expectedKind, art.Kind) {
 					return fmt.Errorf("%s: expected %s data file, got %s", display, expectedKind, art.Kind)
 				}
-				attachBundleEntryKey(art, entryKey, label, outcomeHint)
+				attachBundleEntryKey(art, entryKey, label, outcomeHint, expectedKind)
 			}
 		}
 		return nil
@@ -679,7 +696,7 @@ func (l *loaderState) loadBundleDataRef(root *os.Root, bundleDir string, bundleI
 	}
 	l.recordFileArtifacts(fileIdx, before)
 	for i := before; i < len(l.ds.Artifacts); i++ {
-		attachBundleEntryKey(&l.ds.Artifacts[i], entryKey, label, outcomeHint)
+		attachBundleEntryKey(&l.ds.Artifacts[i], entryKey, label, outcomeHint, expectedKind)
 	}
 	return nil
 }
@@ -826,8 +843,7 @@ func (l *loaderState) handleBundleSummaryFallback(bundlePath string, entry Bundl
 		label = entry.Label
 	}
 	if hasDetailed {
-		l.ds.DedupNotes = append(l.ds.DedupNotes, fmt.Sprintf("Резервная сводка summary для записи bundle «%s» пропущена: используются подробные отчёты stats.", label))
-		return nil
+		l.ds.DedupNotes = append(l.ds.DedupNotes, fmt.Sprintf("Резервная сводка summary для записи bundle «%s» использована только для сопоставления с подробным отчётом.", label))
 	}
 	row := *entry.SummaryFallback
 	if row.Label == "" {

@@ -17,6 +17,7 @@ func Analyze(ds *Dataset) (*AnalysisReport, error) {
 
 	report := &AnalysisReport{
 		Title:           ds.Title,
+		Notes:           append([]string(nil), ds.Notes...),
 		OfflineBoundary: "Только офлайн-анализ сохранённых отчётов и сводок: без подключения к демону, SQLite, сети, секретам, запусков моделей и revmux; без автоматических изменений конфигурации или планировщика.",
 		Warnings:        []Warning{},
 		Requests:        []RequestAnalysis{},
@@ -164,6 +165,17 @@ func (s *analysisState) ingest(ds *Dataset) {
 		}
 	}
 	s.ingestSummaries(summaries)
+	// Empty pages can precede both the metrics report and its fallback summary.
+	for _, art := range ds.Artifacts {
+		for _, key := range art.EmptyReviewKeys {
+			b := s.bundleEntries[key]
+			if b == nil {
+				b = s.getBucket(fmt.Sprintf("bundle:%03d", len(s.bucketOrder)+1), "", art.Label, "", key, nil)
+			}
+			art.Kind = "request_reviews"
+			b.reviewPages = append(b.reviewPages, art)
+		}
+	}
 }
 
 // Resolve UUIDs first so a table row can match a bundle in either order.
@@ -203,6 +215,9 @@ func (s *analysisState) ingestSummaries(summaries []LoadedArtifact) {
 			key = "label:" + label
 		}
 		s.ingestSummaryRow(art, nil, key)
+		if art.BundleEntryKey != "" {
+			s.bundleEntries[art.BundleEntryKey] = s.buckets[key]
+		}
 	}
 }
 
@@ -230,6 +245,11 @@ func (s *analysisState) ingestSummaryRow(art LoadedArtifact, linked *requestBuck
 		return
 	}
 	s.seenSummary[dedupKey] = row
+	// A detailed export supersedes the fallback, but a separate table may
+	// still repeat that row. Keep its identity without adding its counters.
+	if linked != nil && (len(linked.reqReports) > 0 || len(linked.cardReports) > 0) {
+		return
+	}
 	s.summaryRowCount++
 	copied := art
 	if linked != nil {
@@ -244,6 +264,7 @@ func (s *analysisState) ingestSummaryRow(art LoadedArtifact, linked *requestBuck
 	}
 	key := fmt.Sprintf("sum:%03d:%s", s.summaryRowCount, row.Label)
 	b := s.getBucket(key, "", row.Label, row.Outcome, art.BundleEntryKey, art.BundleEntryKeys)
+	s.buckets[dedupKey] = b
 	b.summary = &copied
 }
 
@@ -371,7 +392,7 @@ func (s *analysisState) analyzeSummaryBucket(b *requestBucket) RequestAnalysis {
 		DetailsComplete: row.RevmuxRounds == 0,
 		DetailedRounds:  []ReviewRoundSummary{},
 	}
-	if len(b.reviews) > 0 {
+	if len(b.reviewPages) > 0 || len(b.reviews) > 0 {
 		revView = s.reconcileSummaryReviews(row.Label, row.RevmuxRounds, b.requestID, b.reviews, b.reviewPages)
 	}
 
@@ -434,7 +455,7 @@ func (s *analysisState) reconcileSummaryReviews(label string, summaryRounds int,
 		s.warnings = append(s.warnings, Warning{
 			Code:    "summary_review_count_mismatch",
 			Scope:   label,
-			Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, но незакрытая страница reviews (next_after>0) уже покрывает не менее %d раундов; полнота числа раундов и деталей не подтверждена.", label, summaryRounds, provenLowerBound),
+			Message: fmt.Sprintf("В сводке «%s» указано раундов revmux=%d, но список reviews с неподтверждённым окончанием уже покрывает не менее %d раундов; полнота числа раундов и деталей не подтверждена.", label, summaryRounds, provenLowerBound),
 		})
 		detailed.RoundsRecorded = intPtr(provenLowerBound)
 		detailed.RoundsKnown = true
@@ -472,10 +493,14 @@ func (s *analysisState) analyzeCardOnlyBucket(b *requestBucket) RequestAnalysis 
 	dedupCards := s.deduplicateCardReports(b.cardReports, b.requestID)
 	usage := emptyUsage(0)
 	var devEffort EffortMetric
+	window := &dedupCards[0].Window
 	var reliability ReliabilityMetrics
 	cards := make([]CardAnalysis, 0, len(dedupCards))
 	totalReturns := 0
 	for _, c := range dedupCards {
+		if window != nil && !sameWindowBounds(*window, c.Window) {
+			window = nil
+		}
 		usage = mergeUsage(usage, c.Usage)
 		devEffort = mergeEffort(devEffort, c.DeveloperEffort, false)
 		reliability = mergeReliability(reliability, c.Reliability)
@@ -508,7 +533,7 @@ func (s *analysisState) analyzeCardOnlyBucket(b *requestBucket) RequestAnalysis 
 		SourceKind:            "stats_task_only",
 		Reliability:           &reliability,
 		Outcome:               "неизвестно (только карточки)",
-		Window:                &dedupCards[0].Window,
+		Window:                window,
 		UsageKnown:            true,
 		UsageComplete:         false,
 		ACPTurns:              intPtr(usage.ACPTurns),
@@ -583,11 +608,20 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 
 	if len(slices) > 0 {
 		usage = emptyUsage(0)
+		latest := primary
 		for _, sl := range slices {
+			if compareInstants(sl.Window.AsOf, latest.Window.AsOf) > 0 {
+				latest = sl
+			}
 			usage = mergeUsage(usage, sl.Usage)
 			effort = mergeRoleEffort(effort, sl.Effort, true)
 			waits = mergeWaitSum(waits, sl.Waits)
-			reliability = mergeReliability(reliability, sl.Reliability)
+			reliability = mergeReliability(reliability, snapshotReliability(sl.Reliability, sl.Window, primary.Window))
+		}
+		// Outstanding assignments are a snapshot, not an interval count.
+		waits.UnknownBlockIntervals = latest.Waits.UnknownBlockIntervals
+		if reliability.OutcomesIncomplete {
+			s.warnings = append(s.warnings, Warning{Code: "stale_open_claims", Scope: b.requestID, Message: "В ранней выгрузке остались открытые ходы. Их исходы, токены и стоимость могут отсутствовать. Обновите выгрузку за период назначения этих ходов."})
 		}
 		agents = mergeRequestAgentsAcrossDisjointSlices(slices)
 		quality = mergeQualityAcrossDisjointSlices(slices)
@@ -610,9 +644,11 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 	}
 
 	s.primaryModel = append(s.primaryModel, agents...)
-	coordUsage, devUsage := splitUsageByRole(agents, usage)
-	coordEff := effort.Coordinator
-	devEff := effort.Developer
+	coordUsage, devUsage, covered := splitUsageByRole(agents, usage.ACPTurns)
+	claimsKnown := effort.Coordinator.ClaimedTurns+effort.Developer.ClaimedTurns == usage.ACPTurns
+	if !covered {
+		s.warnings = append(s.warnings, Warning{Code: "incomplete_role_usage", Scope: b.requestID, Message: "Группы агентов не покрывают ходы запроса. Для числа ходов по ролям доступны только подтверждённые назначения."})
+	}
 
 	revView := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages, false)
 	periodViews := buildPeriodSliceViews(slices, subWindows)
@@ -634,12 +670,12 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		LeadTimeMS:            copyInt64Ptr(primary.Flow.LeadTimeMS),
 		OpenElapsedMS:         copyInt64Ptr(primary.Flow.OpenElapsedMS),
 		UsageKnown:            true,
-		UsageComplete:         true,
+		UsageComplete:         !reliability.OutcomesIncomplete,
 		ACPTurns:              intPtr(usage.ACPTurns),
 		Usage:                 usagePtr(usage),
 		Derived:               computeDerived(usage),
-		Coordinator:           RoleSnapshot{UsageKnown: true, ACPTurns: intPtr(coordUsage.ACPTurns), Usage: usagePtr(coordUsage), Derived: computeDerived(coordUsage), Effort: &coordEff},
-		Developer:             RoleSnapshot{UsageKnown: true, ACPTurns: intPtr(devUsage.ACPTurns), Usage: usagePtr(devUsage), Derived: computeDerived(devUsage), Effort: &devEff},
+		Coordinator:           requestRole(coordUsage, effort.Coordinator, covered, claimsKnown),
+		Developer:             requestRole(devUsage, effort.Developer, covered, claimsKnown),
 		Effort:                &effort,
 		Waits:                 &waits,
 		Quality:               &quality,
@@ -654,18 +690,16 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		ReturnTransitions:     trReturns,
 		TransitionsIncomplete: trIncomplete,
 	}
-	ra.DevTokenShare = roleShareRatio(devUsage.TotalTokens, usage.TotalTokens)
+	if covered && ra.UsageComplete {
+		ra.DevTokenShare = roleShareRatio(devUsage.TotalTokens, usage.TotalTokens)
+	}
 	return ra
 }
 
-// reconcileRequestWindows resolves multiple RequestMetricsReports for one request:
-//   - 1 report -> if bounded [from, to), also exposes it in subWindows so post-round-1
-//     window estimation works without double-counting totals.
-//   - Full-lifetime report + bounded [from, to) sub-window(s) -> uses latest full-lifetime
-//     as primary and keeps deduplicated bounded slices strictly for window attribution.
-//   - All pairwise non-overlapping [from, to) slices -> chronologically sorted slices for
-//     additive summation, with the latest period as primary snapshot context.
-//   - Overlapping/duplicate snapshots -> emits scope_overlap warning and picks latest as_of.
+// reconcileRequestWindows selects a snapshot, additive periods and attribution
+// windows. Contained windows only refine attribution. Disjoint continuations
+// extend a snapshot, and a complete partition may replace it. Overlapping
+// attribution windows must never be summed.
 func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedArtifact) (*RequestMetricsReport, []*RequestMetricsReport, []*RequestMetricsReport) {
 	if len(arts) == 1 {
 		r := arts[0].Request
@@ -689,6 +723,9 @@ func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedA
 	}
 
 	bounded = s.deduplicateBoundedSubWindows(requestID, bounded)
+	if len(bounded) == 1 {
+		return bounded[0], nil, bounded
+	}
 	sortReportsByPeriod(bounded)
 	if !hasPairwiseReportWindowOverlap(bounded) {
 		s.warnDisjointWindowGaps(requestID, bounded)
@@ -768,6 +805,9 @@ func (s *analysisState) reconcileWithUnboundedSnapshots(requestID string, fullLi
 	}
 
 	if boundedCoversFullLifetime(latestFull, bounded) {
+		if len(bounded) == 1 {
+			return bounded[0], nil, bounded
+		}
 		s.notDouble = append(s.notDouble, fmt.Sprintf("Непересекающееся разбиение окон [from, to) для запроса %s (%d шт.) покрывает полный период запроса до as_of>=полного снимка; полный снимок не суммировался с ними.", requestID, len(bounded)))
 		return bounded[len(bounded)-1], bounded, nil
 	}
@@ -882,6 +922,13 @@ func (s *analysisState) analyzeReviews(requestID string, raw []RequestReview, pa
 		DetailedRounds: []ReviewRoundSummary{},
 	}
 	if len(raw) == 0 {
+		if len(pages) > 0 {
+			s.checkReviewCompleteness(requestID, &view, nil, 0, pages, hasIndependentTotal)
+			if view.DetailsComplete {
+				view.RoundsRecorded = intPtr(0)
+				view.RoundsKnown = true
+			}
+		}
 		return view
 	}
 	dedup := s.deduplicateSortedReviews(requestID, raw)
@@ -957,13 +1004,13 @@ func (s *analysisState) checkReviewCompleteness(requestID string, view *RequestR
 			Message: fmt.Sprintf("В истории ревью запроса %s отсутствуют номера раундов %v%s (возможна неполная выгрузка страниц).", requestID, listed, suffix),
 		})
 	}
-	terminatedList, unclosed := evaluateReviewPagination(pages, requestID)
+	terminatedList, unclosed := evaluateReviewPagination(pages, requestID, maxRound)
 	if unclosed {
 		view.PaginationIncomplete = true
 		s.warnings = append(s.warnings, Warning{
 			Code:    "incomplete_review_pagination",
 			Scope:   requestID,
-			Message: fmt.Sprintf("Выгрузка requests reviews для запроса %s содержит next_after > 0 без доказанного продолжения за курсором и завершающей страницы (next_after=0); число наблюдаемых раундов неполно.", requestID),
+			Message: fmt.Sprintf("Выгрузка requests reviews для запроса %s не подтверждает конец истории на последнем известном раунде.", requestID),
 		})
 	}
 	if !terminatedList && !unclosed && !hasIndependentTotal {
@@ -1156,7 +1203,20 @@ func attributePostRoundOneWindow(attr *ReworkCostAttribution, slices []PeriodSli
 	attr.MethodNote = fmt.Sprintf("Оценка расхода в непересекающемся окне после раунда 1 revmux (state=%s, from >= %s): может включать повтор ревью и восстановление, а не только исправления кода; не суммируется повторно с полным итогом.", r1.State, r1.FinishedAt)
 }
 
-func splitUsageByRole(agents []AgentGroupStats, fallbackTotal UsageMetrics) (UsageMetrics, UsageMetrics) {
+func requestRole(usage UsageMetrics, effort EffortMetric, covered, claimsKnown bool) RoleSnapshot {
+	snapshot := RoleSnapshot{Effort: &effort}
+	if covered {
+		snapshot.UsageKnown = true
+		snapshot.Usage = usagePtr(usage)
+		snapshot.Derived = computeDerived(usage)
+		snapshot.ACPTurns = intPtr(usage.ACPTurns)
+	} else if claimsKnown {
+		snapshot.ACPTurns = intPtr(effort.ClaimedTurns)
+	}
+	return snapshot
+}
+
+func splitUsageByRole(agents []AgentGroupStats, turns int) (UsageMetrics, UsageMetrics, bool) {
 	coord := emptyUsage(0)
 	dev := emptyUsage(0)
 	for _, g := range agents {
@@ -1167,10 +1227,7 @@ func splitUsageByRole(agents []AgentGroupStats, fallbackTotal UsageMetrics) (Usa
 			dev = mergeUsage(dev, g.Usage)
 		}
 	}
-	if len(agents) == 0 && fallbackTotal.ACPTurns == 0 {
-		return coord, dev
-	}
-	return coord, dev
+	return coord, dev, coord.ACPTurns+dev.ACPTurns == turns
 }
 
 func countReturnTransitions(transitions []CardTransition) int {
@@ -1247,7 +1304,7 @@ func (s *analysisState) buildAggregates(report *AnalysisReport) {
 		report.Warnings = append(report.Warnings, Warning{
 			Code:    "mixed_windows",
 			Scope:   "requests",
-			Message: "Запросы в выборке имеют разные отчётные окна [from, to) (например, полный срок vs ограниченный период); сравнение между ними требует учёта границ периода.",
+			Message: "Для запросов или карточек использованы разные отчётные окна [from, to). Учитывайте границы периодов при сравнении.",
 		})
 	}
 }
@@ -1255,6 +1312,9 @@ func (s *analysisState) buildAggregates(report *AnalysisReport) {
 func detectMixedWindows(requests []RequestAnalysis) bool {
 	var first *MetricsWindow
 	for i := range requests {
+		if requests[i].Window == nil && requests[i].SourceKind == "stats_task_only" {
+			return true
+		}
 		if requests[i].Window == nil {
 			continue
 		}
@@ -1450,7 +1510,7 @@ func (s *analysisState) aggregateRequestsAndRoles(report *AnalysisReport) {
 		acc.tot.UsageKnown = true
 		acc.tot.UsageKnownRequests = acc.usageKnownRequests
 		acc.tot.CoordinatorScopeMissing = acc.taskOnlyRequests
-		acc.tot.UsageComplete = len(report.Requests) > 0 && acc.usageKnownRequests == len(report.Requests) && acc.taskOnlyRequests == 0
+		acc.tot.UsageComplete = len(report.Requests) > 0 && acc.usageKnownRequests == len(report.Requests) && acc.taskOnlyRequests == 0 && !acc.aggRel.OutcomesIncomplete
 		acc.tot.Usage = usagePtr(acc.totalUsage)
 		acc.tot.ACPTurns = intPtr(acc.totalUsage.ACPTurns)
 		if len(s.selectedProjects) > 0 {
@@ -1502,15 +1562,15 @@ func (s *analysisState) finalizeRoleBreakdowns(report *AnalysisReport, acc *requ
 	reqCount := len(report.Requests)
 	coordKnown := fallbackRolesKnown || acc.coordKnownRequests > 0
 	devKnown := fallbackRolesKnown || acc.devKnownRequests > 0
-	coordComplete := fallbackRolesKnown || (reqCount > 0 && acc.coordKnownRequests == reqCount)
-	devComplete := fallbackRolesKnown || (reqCount > 0 && acc.devKnownRequests == reqCount)
+	coordComplete := fallbackRolesKnown || (report.Totals.UsageComplete && reqCount > 0 && acc.coordKnownRequests == reqCount)
+	devComplete := fallbackRolesKnown || (report.Totals.UsageComplete && reqCount > 0 && acc.devKnownRequests == reqCount)
 
 	var coordEffPtr, devEffPtr *EffortMetric
-	if acc.hasCoordEffort && coordKnown {
+	if acc.hasCoordEffort {
 		ce := acc.coordEffort
 		coordEffPtr = &ce
 	}
-	if acc.hasDevEffort && devKnown {
+	if acc.hasDevEffort {
 		de := acc.devEffort
 		devEffPtr = &de
 	}
@@ -1518,11 +1578,11 @@ func (s *analysisState) finalizeRoleBreakdowns(report *AnalysisReport, acc *requ
 	coordRole := buildRoleBreakdown("coordinator", coordKnown, acc.coordKnownRequests, coordComplete, acc.coordUsage, totalUsage, coordEffPtr, coordRel)
 	devRole := buildRoleBreakdown("developer", devKnown, acc.devKnownRequests, devComplete, acc.devUsage, totalUsage, devEffPtr, devRel)
 
+	if !coordKnown && !devKnown && acc.hasEffort && acc.coordEffort.ClaimedTurns+acc.devEffort.ClaimedTurns == totalUsage.ACPTurns {
+		coordRole.ACPTurns = intPtr(acc.coordEffort.ClaimedTurns)
+		devRole.ACPTurns = intPtr(acc.devEffort.ClaimedTurns)
+	}
 	if acc.taskOnlyRequests > 0 {
-		coordRole.TurnShare = nil
-		coordRole.TotalTokensShare = nil
-		devRole.TurnShare = nil
-		devRole.TotalTokensShare = nil
 		if !coordKnown {
 			coordRole.Note = "Область координатора отсутствует: переданы только отчёты stats task (уровень карточек разработчика)."
 			devRole.Note = "Доли ролей не рассчитываются: область координатора отсутствует (переданы только отчёты stats task)."
@@ -1549,13 +1609,15 @@ func (s *analysisState) populateFallbackTotals(
 			s.notDouble = append(s.notDouble, "В запросах присутствует только история ревью без stats request; источником метрик usage/effort/roles/models выступает stats project, а история ревью агрегирована отдельно.")
 		}
 		merged := emptyUsage(0)
+		covered := true
 		for _, p := range s.selectedProjects {
 			merged = mergeUsage(merged, p.Usage)
 			*aggEffort = mergeRoleEffort(*aggEffort, p.Effort, false)
-			*aggWaits = mergeWaitSum(*aggWaits, p.Waits.WallClock)
+			*aggWaits = mergeWaitSum(*aggWaits, p.Waits.PerRequestTotals)
 			*aggRel = mergeReliability(*aggRel, p.Reliability)
 			*hasEffort, *hasWaits, *hasRel = true, true, true
-			cu, du := splitUsageByRole(p.Agents, p.Usage)
+			cu, du, ok := splitUsageByRole(p.Agents, p.Usage.ACPTurns)
+			covered = covered && ok
 			*coordUsage = mergeUsage(*coordUsage, cu)
 			*devUsage = mergeUsage(*devUsage, du)
 			s.primaryModel = append(s.primaryModel, p.Agents...)
@@ -1564,7 +1626,7 @@ func (s *analysisState) populateFallbackTotals(
 		tot.UsageKnown = true
 		tot.UsageComplete = len(report.Requests) == 0
 		tot.ACPTurns = intPtr(merged.ACPTurns)
-		return true
+		return covered
 	}
 	if len(report.AgentSlices) == 1 {
 		s.usageSourceScope = "agent_slice_fallback"
@@ -1585,7 +1647,7 @@ func (s *analysisState) populateFallbackTotals(
 		*hasEffort = true
 		*aggRel = mergeReliability(*aggRel, a.Totals.Reliability)
 		*hasRel = true
-		cu, du := splitUsageByRole(a.Groups, a.Totals.Usage)
+		cu, du, covered := splitUsageByRole(a.Groups, a.Totals.Usage.ACPTurns)
 		*coordUsage = mergeUsage(*coordUsage, cu)
 		*devUsage = mergeUsage(*devUsage, du)
 		s.primaryModel = append(s.primaryModel, a.Groups...)
@@ -1593,7 +1655,7 @@ func (s *analysisState) populateFallbackTotals(
 		tot.UsageKnown = true
 		tot.UsageComplete = len(report.Requests) == 0
 		tot.ACPTurns = intPtr(merged.ACPTurns)
-		return true
+		return covered
 	}
 	if len(report.AgentSlices) > 1 {
 		s.usageSourceScope = "unmergeable_agent_slices"
@@ -1643,6 +1705,8 @@ func buildRoleBreakdown(role string, known bool, knownReqs int, complete bool, r
 	if !known {
 		return RoleBreakdown{
 			Role:          role,
+			Effort:        eff,
+			Reliability:   rel,
 			UsageKnown:    false,
 			UsageComplete: false,
 			ACPTurns:      nil,
@@ -1650,8 +1714,9 @@ func buildRoleBreakdown(role string, known bool, knownReqs int, complete bool, r
 			Derived:       computeDerived(emptyUsage(0)),
 		}
 	}
-	var turnShare *float64
-	if totalUsage.ACPTurns > 0 {
+	var turnShare, tokenShare *float64
+	if complete && totalUsage.ACPTurns > 0 {
+		tokenShare = roleShareRatio(roleUsage.TotalTokens, totalUsage.TotalTokens)
 		v := float64(roleUsage.ACPTurns) / float64(totalUsage.ACPTurns)
 		turnShare = &v
 	}
@@ -1662,7 +1727,7 @@ func buildRoleBreakdown(role string, known bool, knownReqs int, complete bool, r
 		UsageComplete:      complete,
 		ACPTurns:           intPtr(roleUsage.ACPTurns),
 		TurnShare:          turnShare,
-		TotalTokensShare:   roleShareRatio(roleUsage.TotalTokens, totalUsage.TotalTokens),
+		TotalTokensShare:   tokenShare,
 		Usage:              usagePtr(roleUsage),
 		Derived:            computeDerived(roleUsage),
 		Effort:             eff,

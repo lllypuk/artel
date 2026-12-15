@@ -139,7 +139,8 @@ type ReliabilityMetrics struct {
 	TotalTurns                 int            `json:"total_turns"`
 	SetupOnlyAttempts          int            `json:"setup_only_attempts"`
 	PromptedTurns              int            `json:"prompted_turns"`
-	OpenTurns                  int            `json:"open_turns"`
+	OpenTurns                  *int           `json:"open_turns"`
+	OutcomesIncomplete         bool           `json:"outcomes_incomplete,omitempty"`
 	CompletedTurns             int            `json:"completed_turns"`
 	StalledTurns               int            `json:"stalled_turns"`
 	FailedStarts               int            `json:"failed_starts"`
@@ -481,6 +482,7 @@ type LoadedArtifact struct {
 	Label           string
 	BundleEntryKey  string
 	BundleEntryKeys []string
+	EmptyReviewKeys []string
 	// OutcomeHint optionally carries a human-readable outcome label from a bundle.
 	OutcomeHint string
 
@@ -505,6 +507,7 @@ type Dataset struct {
 // AnalysisReport is the unified structured output produced by Analyze for both
 // complete and incomplete telemetry inputs.
 type AnalysisReport struct {
+	Notes            []string            `json:"notes,omitempty"`
 	Title            string              `json:"title"`
 	OfflineBoundary  string              `json:"offline_boundary"`
 	Scope            ScopeSummary        `json:"scope"`
@@ -586,7 +589,8 @@ type AggregateTotals struct {
 	UnaggregatedReason      string              `json:"unaggregated_reason,omitempty"`
 }
 
-// PeriodSliceView describes one non-overlapping [from, to) slice of a request.
+// PeriodSliceView describes one attribution window. Windows may overlap.
+// Use the reconciled request totals instead of summing period_slices.
 type PeriodSliceView struct {
 	Window      MetricsWindow      `json:"window"`
 	Usage       UsageMetrics       `json:"usage"`
