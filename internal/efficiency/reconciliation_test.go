@@ -3,6 +3,7 @@ package efficiency_test
 import (
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -289,5 +290,59 @@ func TestRefreshFromSingleCoveringExport(t *testing.T) {
 		if *rep.Totals.Usage.TotalTokens.Total != 123 || !rep.Totals.UsageComplete || hasWarningCode(rep.Warnings, "stale_open_claims") {
 			t.Errorf("lost refresh ending at snapshot (with continuation %t)", extend)
 		}
+	}
+}
+
+func TestRefreshWithAttributionAndGaps(t *testing.T) {
+	dir := t.TempDir()
+	save := func(name string, r store.RequestMetricsReport) string {
+		path := filepath.Join(dir, name+".json")
+		writeJSONFile(t, path, r)
+		return path
+	}
+	early := makeMinimalRequestReport(exportRequest, "", "", "2026-12-14T10:00:00Z", 1, 0)
+	early.Window.From, early.Window.To = nil, nil
+	early.Reliability.OpenTurns, early.Reliability.CompletedTurns = 1, 0
+	start := save("early", early)
+	nested := save("nested", makeMinimalRequestReport(exportRequest, "2026-12-14T09:30:00Z", early.Window.AsOf, "2026-12-14T11:00:00Z", 1, 123))
+	tail := save("tail", makeMinimalRequestReport(exportRequest, "2026-12-14T11:00:00Z", "2026-12-14T12:00:00Z", "2026-12-14T12:00:00Z", 1, 50))
+	for _, end := range []string{early.Window.AsOf, "2026-12-14T10:30:00Z"} {
+		refresh := makeMinimalRequestReport(exportRequest, "", end, "2026-12-14T11:00:00Z", 1, 123)
+		refresh.Window.From = nil
+		updated := save("updated", refresh)
+		for _, files := range [][]string{{start, updated, nested}, {start, tail, updated}, {nested, updated, tail, start}} {
+			rep := loadAndAnalyzeFiles(t, files...)
+			gap := slices.Contains(files, tail)
+			want := int64(123)
+			if gap {
+				want += 50
+			}
+			if *rep.Totals.Usage.TotalTokens.Total != want || hasWarningCode(rep.Warnings, "window_gap") != gap || hasWarningCode(rep.Warnings, "stale_open_claims") || len(rep.Requests[0].PeriodSlices) != len(files)-1 {
+				t.Errorf("wrong refresh through %s for %d files (gap %t), tokens=%d", end, len(files), gap, *rep.Totals.Usage.TotalTokens.Total)
+			}
+		}
+	}
+}
+
+func TestCohortRoleAverageRequiresFullCoverage(t *testing.T) {
+	dir := t.TempDir()
+	for i, id := range []string{exportRequest, "30303030-1111-4111-8111-111111111112", "30303030-1111-4111-8111-111111111113"} {
+		r := makeMinimalRequestReport(id, "", "", "2026-12-14T10:00:00Z", 1, 1000)
+		r.Window.From, r.Window.To = nil, nil
+		if i == 0 {
+			r.Flow.State = "done"
+			writeJSONFile(t, filepath.Join(dir, "reviews.json"), store.RequestPage{Items: []json.RawMessage{makePassedRound1Raw(t, id)}})
+		} else {
+			r.Live.Counts.BlockedRequests = 1
+		}
+		if i != 2 {
+			r.Agents = []store.AgentGroupStats{{Key: store.AgentGroupKey{Role: "coordinator"}, Usage: r.Usage}}
+		}
+		writeJSONFile(t, filepath.Join(dir, id+".json"), r)
+	}
+	rep := loadAndAnalyzeDir(t, dir)
+	c := rep.CohortCompare
+	if c == nil || c.SingleRoundClosed.CoordAvgPerTurn == nil || c.MultiRoundBlocked.Requests != 2 || c.MultiRoundBlocked.CoordAvgPerTurn != nil || strings.Contains(strings.Join(rep.Observations, " "), "среднее total_tokens/ход координатора составило") {
+		t.Error("a single measured role was compared as an entire cohort")
 	}
 }

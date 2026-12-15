@@ -557,7 +557,7 @@ Flags and exit codes:
 
 Each bundle request entry must reference a single request UUID across metrics, reviews and transitions. Conflicts report both source paths and IDs. Only the selected snapshot supplies the outcome hint. Conflicting hints for the same window and observation time produce `conflicting_outcome_hints` and the exported state takes precedence.
 
-In request rollups, `roles[].claims_known_requests` counts requests contributing to the role's ACP turn count. `usage_known_requests` measures coverage of the role's usage breakdown separately. A task export covers only the supplied developer cards.
+In request rollups, `roles[].claims_known_requests` counts requests contributing to the role's ACP turn count. `usage_known_requests` measures coverage of the role's usage breakdown separately. A task export covers only the supplied developer cards. Each cohort reports `coordinator_usage_known_requests` and `developer_usage_known_requests`. A role average requires coverage of every request in that cohort and a total token count for each turn.
 
 Bundle summaries in `summary_rows` and `requests[].summary` require explicit nonnegative `revmux_rounds`, `card_returns`, `coordinator.acp_turns` and `developer.acp_turns`. A table row matching a UUID-linked summary by label and measurements counts once. If several distinct UUIDs match, each UUID counts once and the unlinked copy produces an `ambiguous_summary_input` warning.
 
@@ -565,7 +565,7 @@ In JSON, `review_summary.detailed_round_count` counts exported rounds. When `det
 
 A terminal empty review page bound to a request confirms zero rounds. The terminal list must cover the last observed detail. A larger replacement page may close an earlier partial page. The `notes` array from a bundle is included in the output.
 
-For requests assembled from separate periods, the last chronological period defines the end of the combined window. A newer export covering the lifetime through the original snapshot’s exact end can refresh claims in that period. If an earlier export still had an open claim, refresh that export to obtain the outcome and usage. Until then `stale_open_claims` marks the request, `usage_complete` is false, and `reliability.open_turns` is null with `outcomes_incomplete` set. The latest snapshot supplies the count of unresolved blocks. Project fallback uses `per_request_totals` for aggregate waits and preserves the wall-clock union in the project view.
+For requests assembled from separate periods, the last chronological period defines the end of the combined window. A newer export covering the lifetime through the original snapshot’s exact end can refresh claims in that period. Nested attribution windows do not contribute twice. A gap after the refreshed period preserves both disjoint totals and emits `window_gap`. If an earlier export still had an open claim, refresh that export to obtain the outcome and usage. Until then `stale_open_claims` marks the request, `usage_complete` is false, and `reliability.open_turns` is null with `outcomes_incomplete` set. The latest snapshot supplies the count of unresolved blocks. Project fallback uses `per_request_totals` for aggregate waits and preserves the wall-clock union in the project view.
 
 Role claim counts may be known from effort even when the groups omit usage. Check `usage_known` before using role counters and `usage_complete` before comparing roles. Task-only reports cannot prove complete developer coverage. When card windows differ, the request has no single window and the report sets `mixed_windows`.
 

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 )
 
 const maxEnumeratedMissingRounds = 32
@@ -541,47 +540,61 @@ func transitionSpansComplete(spans []transitionPageSpan, overallMax int64) bool 
 	return false
 }
 
-// boundedCoversFullLifetime reports whether chronologically sorted bounded
-// slices form a proven, contiguous, non-overlapping partition covering at least
-// [request_start, latestFull.as_of) AND every slice was exported at or after
-// latestFull.as_of (so no early slice could have missed turns claimed inside it
-// that finished before latestFull.as_of). At least one export must be newer.
-func boundedCoversFullLifetime(latestFull *RequestMetricsReport, bounded []*RequestMetricsReport) bool {
-	if len(bounded) == 0 || hasPairwiseReportWindowOverlap(bounded) {
-		return false
+// replacementWindows selects non-overlapping exports for totals. A nested
+// period remains available to attribution through the original bounded list.
+// sortReportsByPeriod orders equal starts by end, then observation time.
+func replacementWindows(full *RequestMetricsReport, bounded []*RequestMetricsReport) []*RequestMetricsReport {
+	snapshot := parseWindow(full.Window)
+	if !snapshot.valid {
+		return nil
 	}
-	fullPW := parseWindow(latestFull.Window)
-	if !fullPW.valid {
-		return false
-	}
-	newer := false
+	var outer []*RequestMetricsReport
 	for _, sl := range bounded {
-		slPW := parseWindow(sl.Window)
-		newer = newer || slPW.asOf.After(fullPW.asOf)
-		if !slPW.valid || slPW.asOf.Before(fullPW.asOf) {
+		w := parseWindow(sl.Window)
+		if !w.valid {
+			return nil
+		}
+		if w.asOf.Before(snapshot.asOf) {
+			continue
+		}
+		if len(outer) > 0 {
+			last := outer[len(outer)-1]
+			if sameInstantPtr(last.Window.From, sl.Window.From) {
+				outer[len(outer)-1] = sl
+				continue
+			}
+			if !w.effectiveEnd().After(parseWindow(last.Window).effectiveEnd()) {
+				continue
+			}
+			if windowsOverlap(last.Window, sl.Window) {
+				return nil
+			}
+		}
+		outer = append(outer, sl)
+	}
+	if !coversSnapshot(full, outer) {
+		return nil
+	}
+	return outer
+}
+
+// Only the prefix replacing the old snapshot needs continuous coverage.
+// Disjoint later periods are additive and retain their gap warnings.
+func coversSnapshot(full *RequestMetricsReport, ordered []*RequestMetricsReport) bool {
+	cutoff := parseWindow(full.Window).asOf
+	created, knownStart := parseInstant(full.Flow.CreatedAt)
+	end := created
+	newer := false
+	for i, sl := range ordered {
+		w := parseWindow(sl.Window)
+		if w.hasFrom && ((i == 0 && !knownStart) || w.from.After(end)) {
 			return false
 		}
-	}
-	if !newer {
-		return false
-	}
-	firstPW := parseWindow(bounded[0].Window)
-	lastPW := parseWindow(bounded[len(bounded)-1].Window)
-	if firstPW.hasFrom {
-		created, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(latestFull.Flow.CreatedAt))
-		if err != nil || firstPW.from.After(created.UTC()) {
-			return false
+		newer = newer || w.asOf.After(cutoff)
+		end = w.effectiveEnd()
+		if !end.Before(cutoff) {
+			return newer
 		}
 	}
-	if lastPW.effectiveEnd().Before(fullPW.asOf) {
-		return false
-	}
-	for i := 0; i+1 < len(bounded); i++ {
-		prevPW := parseWindow(bounded[i].Window)
-		nextPW := parseWindow(bounded[i+1].Window)
-		if !nextPW.hasFrom || nextPW.from.After(prevPW.effectiveEnd()) {
-			return false
-		}
-	}
-	return true
+	return false
 }

@@ -828,21 +828,23 @@ type AggregateReviewView struct {
 
 // CohortStats describes a subgroup of requests (e.g., 1-round closed vs multi-round blocked).
 type CohortStats struct {
-	Name                 string       `json:"name"`
-	Requests             int          `json:"requests"`
-	RevmuxRounds         *int         `json:"revmux_rounds"`
-	RevmuxRoundsKnown    int          `json:"revmux_rounds_known_requests"`
-	RevmuxRoundsComplete bool         `json:"revmux_rounds_complete"`
-	CardReturns          *int         `json:"card_returns"`
-	CardReturnsKnown     int          `json:"card_returns_known_requests"`
-	CardReturnsComplete  bool         `json:"card_returns_complete"`
-	ACPTurns             int          `json:"acp_turns"`
-	TurnShare            *float64     `json:"turn_share"`
-	TotalTokens          UsageCounter `json:"total_tokens"`
-	TotalTokensShare     *float64     `json:"total_tokens_share"`
-	AvgTokensPerReq      *float64     `json:"avg_total_tokens_per_request"`
-	CoordAvgPerTurn      *float64     `json:"coordinator_avg_total_tokens_per_turn"`
-	DevAvgPerTurn        *float64     `json:"developer_avg_total_tokens_per_turn"`
+	CoordUsageKnownRequests int          `json:"coordinator_usage_known_requests"`
+	DevUsageKnownRequests   int          `json:"developer_usage_known_requests"`
+	Name                    string       `json:"name"`
+	Requests                int          `json:"requests"`
+	RevmuxRounds            *int         `json:"revmux_rounds"`
+	RevmuxRoundsKnown       int          `json:"revmux_rounds_known_requests"`
+	RevmuxRoundsComplete    bool         `json:"revmux_rounds_complete"`
+	CardReturns             *int         `json:"card_returns"`
+	CardReturnsKnown        int          `json:"card_returns_known_requests"`
+	CardReturnsComplete     bool         `json:"card_returns_complete"`
+	ACPTurns                int          `json:"acp_turns"`
+	TurnShare               *float64     `json:"turn_share"`
+	TotalTokens             UsageCounter `json:"total_tokens"`
+	TotalTokensShare        *float64     `json:"total_tokens_share"`
+	AvgTokensPerReq         *float64     `json:"avg_total_tokens_per_request"`
+	CoordAvgPerTurn         *float64     `json:"coordinator_avg_total_tokens_per_turn"`
+	DevAvgPerTurn           *float64     `json:"developer_avg_total_tokens_per_turn"`
 }
 
 // CohortComparison compares closed low-round vs blocked/high-round requests.

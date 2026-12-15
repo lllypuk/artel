@@ -765,6 +765,28 @@ func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedA
 	return bounded[len(bounded)-1], nil, nil
 }
 
+func classifySnapshotWindows(latestFull *RequestMetricsReport, bounded []*RequestMetricsReport) (contained, afterFull, straddling []*RequestMetricsReport) {
+	fullPW := parseWindow(latestFull.Window)
+
+	for _, b := range bounded {
+		bpw := parseWindow(b.Window)
+		if !fullPW.valid || !bpw.valid {
+			straddling = append(straddling, b)
+			continue
+		}
+		switch {
+		case !bpw.effectiveEnd().After(fullPW.asOf):
+			contained = append(contained, b)
+		case bpw.hasFrom && !bpw.from.Before(fullPW.asOf):
+			afterFull = append(afterFull, b)
+		default:
+			straddling = append(straddling, b)
+		}
+	}
+
+	return contained, afterFull, straddling
+}
+
 // reconcileWithUnboundedSnapshots respects that a snapshot without from/to is
 // still bounded above by its own as_of. A newer partition covering its
 // lifetime can replace it, even at the exact same end time. Otherwise:
@@ -788,33 +810,19 @@ func (s *analysisState) reconcileWithUnboundedSnapshots(requestID string, fullLi
 	}
 	bounded = s.deduplicateBoundedSubWindows(requestID, bounded)
 	sortReportsByPeriod(bounded)
-	fullPW := parseWindow(latestFull.Window)
-
-	var contained, afterFull, straddling []*RequestMetricsReport
-	for _, b := range bounded {
-		bpw := parseWindow(b.Window)
-		if !fullPW.valid || !bpw.valid {
-			straddling = append(straddling, b)
-			continue
+	if replacement := replacementWindows(latestFull, bounded); len(replacement) > 0 {
+		if len(replacement) < len(bounded) && hasPairwiseReportWindowOverlap(bounded) {
+			s.warnings = append(s.warnings, Warning{Code: "scope_overlap", Scope: requestID, Message: "Вложенные окна сохранены для атрибуции и исключены из суммы."})
 		}
-		switch {
-		case !bpw.effectiveEnd().After(fullPW.asOf):
-			contained = append(contained, b)
-		case bpw.hasFrom && !bpw.from.Before(fullPW.asOf):
-			afterFull = append(afterFull, b)
-		default:
-			straddling = append(straddling, b)
+		if len(replacement) == 1 {
+			return replacement[0], nil, bounded
 		}
+		s.warnDisjointWindowGaps(requestID, replacement)
+		s.notDouble = append(s.notDouble, fmt.Sprintf("Обновлённые окна запроса %s покрывают период полного снимка. Снимок не суммировался с ними.", requestID))
+		return replacement[len(replacement)-1], replacement, bounded
 	}
 
-	if boundedCoversFullLifetime(latestFull, bounded) {
-		if len(bounded) == 1 {
-			return bounded[0], nil, bounded
-		}
-		s.notDouble = append(s.notDouble, fmt.Sprintf("Непересекающееся разбиение окон [from, to) для запроса %s (%d шт.) покрывает полный период запроса до as_of>=полного снимка; полный снимок не суммировался с ними.", requestID, len(bounded)))
-		return bounded[len(bounded)-1], bounded, nil
-	}
-
+	contained, afterFull, straddling := classifySnapshotWindows(latestFull, bounded)
 	if len(straddling) == 0 && len(afterFull) == 0 {
 		if hasPairwiseReportWindowOverlap(contained) {
 			s.warnings = append(s.warnings, Warning{
@@ -2067,10 +2075,12 @@ func buildCohortStats(name string, reqs []RequestAnalysis, grandTotal UsageMetri
 			}
 		}
 		cs.TotalTokens = mergeCounter(cs.TotalTokens, ru.TotalTokens)
-		if r.Coordinator.UsageKnown {
+		if r.Coordinator.UsageKnown && r.Coordinator.Usage != nil {
+			cs.CoordUsageKnownRequests++
 			coordUsage = mergeUsage(coordUsage, usageOrEmpty(r.Coordinator.Usage))
 		}
-		if r.Developer.UsageKnown {
+		if r.Developer.UsageKnown && r.Developer.Usage != nil {
+			cs.DevUsageKnownRequests++
 			devUsage = mergeUsage(devUsage, usageOrEmpty(r.Developer.Usage))
 		}
 	}
@@ -2093,7 +2103,14 @@ func buildCohortStats(name string, reqs []RequestAnalysis, grandTotal UsageMetri
 	if hasCompleteCounter(cs.TotalTokens) && cs.Requests > 0 {
 		cs.AvgTokensPerReq = float64Ptr(float64(*cs.TotalTokens.Total) / float64(cs.Requests))
 	}
-	cs.CoordAvgPerTurn = computeDerived(coordUsage).AvgTotalTokensPerTurn
-	cs.DevAvgPerTurn = computeDerived(devUsage).AvgTotalTokensPerTurn
+	cs.CoordAvgPerTurn = cohortRoleAverage(coordUsage, cs.CoordUsageKnownRequests, cs.Requests)
+	cs.DevAvgPerTurn = cohortRoleAverage(devUsage, cs.DevUsageKnownRequests, cs.Requests)
 	return cs
+}
+
+func cohortRoleAverage(u UsageMetrics, known, requests int) *float64 {
+	if known != requests || !hasCompleteCounter(u.TotalTokens) || u.TotalTokens.ReportedTurns != u.ACPTurns {
+		return nil
+	}
+	return computeDerived(u).AvgTotalTokensPerTurn
 }
