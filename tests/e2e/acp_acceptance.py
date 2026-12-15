@@ -920,6 +920,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         (rec_repo / "README.txt").write_text("base\n", encoding="utf-8")
         self.git_in(rec_repo, "add", "README.txt")
         self.git_in(rec_repo, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-qm", "base")
+        rec_base = self.git_in(rec_repo, "rev-parse", "HEAD").strip()
 
         with self.daemon(configured=False):
             rec_proj = self.projects_cli("register", "--name", "Recovery ACP pilot", "--root", str(rec_repo))["id"]
@@ -1021,7 +1022,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 proc1.terminate()
                 proc1.wait(timeout=10)
 
-            with self.daemon():
+            with self.daemon() as proc2:
                 # Post-restart: budget was preserved at 2 retries used, so only attempt 3 runs and then blocks cleanly.
                 self.wait(req_exhaust, lambda: len(self.stats("request", "--request", req_exhaust)["live"]["blocked"]) == 1, timeout=15)
                 assert (ex_wt / "exhaust-attempts").read_text(encoding="utf-8").strip() == "3"
@@ -1062,7 +1063,20 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 assert perm_rel["total_turns"] == 1 and perm_rel["setup_only_attempts"] == 1 and perm_rel["prompted_turns"] == 0, perm_rel
                 assert perm_rel["automatic_setup_retries"] == 0 and perm_rel["blocked_turns"] == 1, perm_rel
 
-                # 5) Post-prompt timeout (unknown outcome) -> immediate block with 0 retries and no duplicate prompt.
+                # 5) Post-prompt timeout (coordinator before card creation) -> immediate block with 0 retries and no duplicate prompt.
+                def assert_running_timeout_notice_text(text, participant, want_handoff, forbid_handoff):
+                    for expected in (
+                        f"ACP assignment {participant} blocked:",
+                        "ACP turn timed out in running phase after prompt delivery started (prompt start does not prove instructions were executed)",
+                        want_handoff,
+                        "turn outcome unknown",
+                        "inspect the card, channel, workspace and any external actions before resuming",
+                    ):
+                        assert expected in text, (expected, text)
+                    assert forbid_handoff not in text, (forbid_handoff, text)
+                    for secret in (str(self.root), str(rec_repo), self.token.read_text().strip(), "developer-timeout-edit"):
+                        assert secret not in text, (secret, text)
+
                 req_to = create_recovery_request(
                     "post_prompt_timeout",
                     "Recovery post-prompt timeout: unknown outcome must never auto-retry",
@@ -1073,10 +1087,126 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                 assert len([i for i in to_inv if i["event"] == "spawn"]) == 1 and len([i for i in to_inv if i["event"] == "prompt"]) == 1, to_inv
                 assert len(work_blocked_events(req_to)) == 1
                 to_ch = self.items("channel", req_to)
-                assert len(to_ch) == 1 and "turn outcome unknown" in to_ch[0]["text"], to_ch
+                assert len(to_ch) == 1, to_ch
+                assert_running_timeout_notice_text(to_ch[0]["text"], "coordinator", "no handoff recorded", "interim handoff")
                 to_rel = self.stats("request", "--request", req_to)["reliability"]
                 assert to_rel["total_turns"] == 1 and to_rel["setup_only_attempts"] == 0 and to_rel["prompted_turns"] == 1, to_rel
                 assert to_rel["timeouts"] == 1 and to_rel["automatic_setup_retries"] == 0 and to_rel["blocked_turns"] == 1, to_rel
+
+                # 6) Developer running timeout after editing worktree file before handoff -> preserves edit, 1 dev attempt, 1 block.
+                req_dev_to = create_recovery_request(
+                    "dev_post_prompt_timeout",
+                    "Recovery dev post-prompt timeout: preserve worktree edit without retrying developer",
+                )
+                self.wait(req_dev_to, lambda: len(self.stats("request", "--request", req_dev_to)["live"]["blocked"]) == 1, timeout=20)
+                time.sleep(2.5)
+                dev_card, = self.items("cards", req_dev_to)
+                dev_id = dev_card["id"]
+                assert dev_card["state"] == "development" and dev_card["revision"] == "", dev_card
+                dev_ws = self.workspace(req_dev_to)
+                dev_wt = Path(dev_ws["path"])
+                assert (dev_wt / "README.txt").read_text(encoding="utf-8") == "base\ndeveloper-timeout-edit\n"
+                assert self.git_in(dev_wt, "status", "--porcelain", "--", "README.txt") == " M README.txt\n"
+                assert self.git_in(rec_repo, "rev-parse", "HEAD").strip() == rec_base
+                assert self.git_in(rec_repo, "status", "--porcelain") == ""
+                assert (rec_repo / "README.txt").read_text(encoding="utf-8") == "base\n"
+
+                dev_inv = self.invocations(req_dev_to)
+                coord_dev_inv = [i for i in dev_inv if i["role"] == "coordinator"]
+                worker_dev_inv = [i for i in dev_inv if i["role"] == dev_id]
+                assert len([i for i in coord_dev_inv if i["event"] == "spawn"]) == 1, coord_dev_inv
+                assert len([i for i in coord_dev_inv if i["event"] == "prompt"]) == 1, coord_dev_inv
+                assert len([i for i in worker_dev_inv if i["event"] == "spawn"]) == 1, worker_dev_inv
+                assert len([i for i in worker_dev_inv if i["event"] == "prompt"]) == 1, worker_dev_inv
+                assert len(dev_inv) == 4, dev_inv
+                assert self.turns(req_dev_to) == ["coordinator", dev_id]
+
+                dev_wb = work_blocked_events(req_dev_to)
+                assert len(dev_wb) == 1 and dev_wb[0]["block_source"] == "acp" and dev_wb[0]["participant"] == dev_id, dev_wb
+                assert "developer-timeout-edit" not in json.dumps(dev_wb), dev_wb
+                dev_ch = self.items("channel", req_dev_to)
+                assert len(dev_ch) == 1 and dev_ch[0]["author"] == "arteld" and dev_ch[0]["recipient"] == "owner", dev_ch
+                assert_running_timeout_notice_text(dev_ch[0]["text"], dev_id, "no handoff recorded", "interim handoff")
+                dev_stats = self.stats("request", "--request", req_dev_to)
+                assert dev_stats["live"]["running"] == [] and dev_stats["live"]["queued"] == [], dev_stats["live"]
+                assert len(dev_stats["live"]["blocked"]) == 1 and dev_stats["live"]["blocked"][0]["participant"] == dev_id, dev_stats["live"]
+                dev_rel = dev_stats["reliability"]
+                assert dev_rel["total_turns"] == 2 and dev_rel["setup_only_attempts"] == 0 and dev_rel["prompted_turns"] == 2, dev_rel
+                assert dev_rel["timeouts"] == 1 and dev_rel["automatic_setup_retries"] == 0 and dev_rel["blocked_turns"] == 1, dev_rel
+
+                # 7) Interim action (card creation) without confirmed completion before timeout -> blocks with interim handoff status.
+                req_interim = create_recovery_request(
+                    "interim_card_timeout",
+                    "Recovery interim card timeout: interim handoff without completion must block",
+                )
+                self.wait(req_interim, lambda: len(self.stats("request", "--request", req_interim)["live"]["blocked"]) == 1, timeout=15)
+                interim_cards = self.items("cards", req_interim)
+                assert len(interim_cards) == 1 and interim_cards[0]["state"] == "planned", interim_cards
+                interim_inv = self.invocations(req_interim)
+                assert len([i for i in interim_inv if i["role"] == "coordinator" and i["event"] == "prompt"]) == 1, interim_inv
+                assert [i for i in interim_inv if i["role"] != "coordinator"] == [], interim_inv
+                assert len(work_blocked_events(req_interim)) == 1
+                interim_ch = self.items("channel", req_interim)
+                assert len(interim_ch) == 1, interim_ch
+                assert_running_timeout_notice_text(
+                    interim_ch[0]["text"],
+                    "coordinator",
+                    "interim handoff recorded without confirmed completion",
+                    "no handoff recorded",
+                )
+
+                # 8) Confirmed handoff (move to review) before prompt timeout -> submission preserved without block or duplicate developer prompt.
+                req_confirmed = create_recovery_request(
+                    "confirmed_handoff_timeout",
+                    "Recovery confirmed handoff timeout: lost response after review submission must finish cleanly",
+                )
+                conf_res = self.wait(req_confirmed, lambda: self.cli("result", "--request", req_confirmed)["result"], timeout=25)
+                self.wait_idle(req_confirmed)
+                conf_card, = self.items("cards", req_confirmed)
+                assert conf_card["state"] == "done" and conf_card["revision"] == conf_res["revision"], (conf_card, conf_res)
+                assert work_blocked_events(req_confirmed) == []
+                assert self.items("channel", req_confirmed) == []
+                conf_inv = self.invocations(req_confirmed)
+                assert len([i for i in conf_inv if i["role"] == conf_card["id"] and i["event"] == "prompt"]) == 1, conf_inv
+                assert len([i for i in conf_inv if i["role"] == "coordinator" and i["event"] == "prompt"]) == 2, conf_inv
+                conf_rel = self.stats("request", "--request", req_confirmed)["reliability"]
+                assert conf_rel["total_turns"] == 3 and conf_rel["prompted_turns"] == 3 and conf_rel["timeouts"] == 1 and conf_rel["blocked_turns"] == 0, conf_rel
+                assert self.git_in(rec_repo, "show", f"{conf_res['revision']}:recovery-{conf_card['id']}.txt").startswith("Recovery confirmed handoff timeout:")
+
+                proc2.terminate()
+                proc2.wait(timeout=10)
+
+            with self.daemon():
+                # 9) After daemon restart: peer work proceeds normally, while prior running-timeout blocks never resume or duplicate,
+                #    and the developer's uncommitted worktree edit remains intact.
+                req_peer_after = create_recovery_request(
+                    "peer_after_timeout",
+                    "Recovery peer after timeout restart: scheduler skips existing blocks",
+                )
+                self.wait(req_peer_after, lambda: self.cli("result", "--request", req_peer_after)["result"], timeout=20)
+                self.wait_idle(req_peer_after)
+
+                assert (dev_wt / "README.txt").read_text(encoding="utf-8") == "base\ndeveloper-timeout-edit\n"
+                assert self.git_in(dev_wt, "status", "--porcelain", "--", "README.txt") == " M README.txt\n"
+                assert self.git_in(rec_repo, "rev-parse", "HEAD").strip() == rec_base
+                assert self.git_in(rec_repo, "status", "--porcelain") == ""
+                assert (rec_repo / "README.txt").read_text(encoding="utf-8") == "base\n"
+                assert self.invocations(req_dev_to) == dev_inv
+                assert self.turns(req_dev_to) == ["coordinator", dev_id]
+                assert len(work_blocked_events(req_dev_to)) == 1
+                assert self.items("channel", req_dev_to) == dev_ch
+                dev_stats_after = self.stats("request", "--request", req_dev_to)
+                assert dev_stats_after["live"]["running"] == [] and dev_stats_after["live"]["queued"] == [], dev_stats_after["live"]
+                assert len(dev_stats_after["live"]["blocked"]) == 1 and dev_stats_after["live"]["blocked"][0]["participant"] == dev_id, dev_stats_after["live"]
+                assert dev_stats_after["reliability"] == dev_rel, (dev_stats_after["reliability"], dev_rel)
+
+                assert self.invocations(req_to) == to_inv
+                assert len(work_blocked_events(req_to)) == 1
+                assert self.items("channel", req_to) == to_ch
+
+                assert self.invocations(req_interim) == interim_inv
+                assert len(work_blocked_events(req_interim)) == 1
+                assert self.items("channel", req_interim) == interim_ch
         finally:
             self.config = saved_config
 
