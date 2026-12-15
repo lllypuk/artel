@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"uuid"
 
@@ -107,6 +109,8 @@ type deliveryGroupsCLIFixture struct {
 
 func setupDeliveryGroupsCLIFixture(t *testing.T, withTestTarget, withVerifier bool) *deliveryGroupsCLIFixture {
 	t.Helper()
+	t.Setenv("ARTEL_ENDPOINT", "")
+	t.Setenv("ARTEL_TOKEN_FILE", "")
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
@@ -824,5 +828,263 @@ func assertCLINoPathLeak(t *testing.T, text string, paths ...string) {
 	}
 	if strings.Contains(text, "/.git") {
 		t.Fatalf("CLI output leaked internal .git path: %s", text)
+	}
+}
+
+type endpointProbeServer struct {
+	srv   *httptest.Server
+	hits  atomic.Int64
+	mu    sync.Mutex
+	auths []string
+	paths []string
+}
+
+func newEndpointProbeServer(t *testing.T, projectID, expectedToken string) *endpointProbeServer {
+	t.Helper()
+	p := &endpointProbeServer{}
+	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.hits.Add(1)
+		p.mu.Lock()
+		p.auths = append(p.auths, r.Header.Get("Authorization"))
+		p.paths = append(p.paths, r.URL.Path)
+		p.mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized","message":"invalid token"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/acp/v1/projects/" + projectID + "/delivery-groups":
+			_, _ = w.Write([]byte(`{"instance_id":"` + projectID + `","groups":[],"next_after":0,"has_more":false}`))
+		case "/v1/projects/" + projectID + "/delivery-grouping-policy":
+			_, _ = w.Write([]byte(`{"project_id":"` + projectID + `","default_mode":"auto","allowed_modes":["auto","separate_prs"],"version":1,"runtime_external_delivery_enabled":false,"runtime_delivery_scope":"local_verified_git_revision"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not_found","message":"unknown route"}`))
+		}
+	}))
+	t.Cleanup(p.srv.Close)
+	return p
+}
+
+func (p *endpointProbeServer) count() int64 { return p.hits.Load() }
+
+// Observable failure & coverage gap (adversarial-2, Revmux 04):
+// Previously, newDeliveryGroupFlagSet hardcoded --endpoint to
+// http://127.0.0.1:7331 while loadDeliveryGroupOwnerToken read ARTEL_TOKEN_FILE,
+// so setting ARTEL_ENDPOINT + ARTEL_TOKEN_FILE without --endpoint sent the
+// owner's bearer token to port 7331 instead of the selected daemon. All prior
+// delivery-groups CLI tests passed an explicit --endpoint and never tested
+// ARTEL_ENDPOINT routing, explicit --endpoint override, whitespace fallback,
+// invalid ARTEL_ENDPOINT rejection, or agent-grant isolation with env set.
+func TestDeliveryGroupsCLIEndpointPrecedenceAndSafety(t *testing.T) {
+	if deliveryGroupDefaultEndpoint != "http://127.0.0.1:7331" {
+		t.Fatalf("expected production default endpoint http://127.0.0.1:7331, got %q", deliveryGroupDefaultEndpoint)
+	}
+	t.Setenv("ARTEL_ENDPOINT", "")
+	if got := defaultDeliveryGroupEndpoint(); got != "http://127.0.0.1:7331" {
+		t.Fatalf("empty ARTEL_ENDPOINT: got %q want http://127.0.0.1:7331", got)
+	}
+	t.Setenv("ARTEL_ENDPOINT", "  \t  ")
+	if got := defaultDeliveryGroupEndpoint(); got != "http://127.0.0.1:7331" {
+		t.Fatalf("whitespace ARTEL_ENDPOINT: got %q want http://127.0.0.1:7331", got)
+	}
+
+	// Isolate HOME/XDG and redirect the fallback default endpoint to an ephemeral
+	// local probe server so even a regression can never contact real port 7331.
+	isoHome := t.TempDir()
+	privateDir := filepath.Join(isoHome, "private")
+	if err := os.MkdirAll(privateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", isoHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(isoHome, ".config"))
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+
+	projectID := uuid.NewV4().String()
+	tokDefaultFile := filepath.Join(privateDir, "default.token")
+	tokEnvFile := filepath.Join(privateDir, "env.token")
+	tokFlagFile := filepath.Join(privateDir, "flag.token")
+	tokDefault, err := local.InitToken(tokDefaultFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokEnv, err := local.InitToken(tokEnvFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokFlag, err := local.InitToken(tokFlagFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defaultSrv := newEndpointProbeServer(t, projectID, tokDefault)
+	envSrv := newEndpointProbeServer(t, projectID, tokEnv)
+	flagSrv := newEndpointProbeServer(t, projectID, tokFlag)
+
+	origDefault := deliveryGroupDefaultEndpoint
+	deliveryGroupDefaultEndpoint = defaultSrv.srv.URL
+	t.Cleanup(func() { deliveryGroupDefaultEndpoint = origDefault })
+
+	assertCLIEndpointEnvRouting(t, projectID, tokEnvFile, envSrv, flagSrv, defaultSrv)
+	assertCLIEndpointFlagOverridesEnv(t, projectID, tokEnvFile, tokFlagFile, envSrv, flagSrv, defaultSrv)
+	assertCLIEndpointFallbackAndInvalidRejection(t, projectID, tokDefaultFile, tokEnvFile, envSrv, flagSrv, defaultSrv)
+	assertCLIEndpointGrantIsolationWithEnv(t, projectID, privateDir, tokEnvFile, envSrv, flagSrv, defaultSrv)
+}
+
+func assertCLIEndpointEnvRouting(
+	t *testing.T,
+	projectID, tokEnvFile string,
+	envSrv, flagSrv, defaultSrv *endpointProbeServer,
+) {
+	t.Helper()
+	t.Setenv("ARTEL_ENDPOINT", "  "+envSrv.srv.URL+"  ")
+	t.Setenv("ARTEL_TOKEN_FILE", tokEnvFile)
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+
+	for _, args := range [][]string{
+		{"delivery-groups", "list", "--project", projectID},
+		{"projects", "delivery-grouping-policy", "show", "--project", projectID},
+	} {
+		code, _, stderr := runCLI(args...)
+		if code != 0 {
+			t.Fatalf("ARTEL_ENDPOINT routing %v failed: code=%d stderr=%q", args[:2], code, stderr)
+		}
+	}
+	if envSrv.count() != 2 || flagSrv.count() != 0 || defaultSrv.count() != 0 {
+		t.Fatalf("expected 2 hits on envSrv and 0 on flagSrv/defaultSrv, got env=%d flag=%d default=%d",
+			envSrv.count(), flagSrv.count(), defaultSrv.count())
+	}
+}
+
+func assertCLIEndpointFlagOverridesEnv(
+	t *testing.T,
+	projectID, tokEnvFile, tokFlagFile string,
+	envSrv, flagSrv, defaultSrv *endpointProbeServer,
+) {
+	t.Helper()
+	envBefore := envSrv.count()
+	// Even when ARTEL_ENDPOINT is another valid server or an invalid non-loopback
+	// URL, explicit --endpoint must take precedence.
+	for _, envVal := range []string{envSrv.srv.URL, "http://example.com:7331"} {
+		t.Setenv("ARTEL_ENDPOINT", envVal)
+		t.Setenv("ARTEL_TOKEN_FILE", tokEnvFile)
+		t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+		for _, args := range [][]string{
+			{"delivery-groups", "list", "--endpoint", flagSrv.srv.URL, "--token-file", tokFlagFile, "--project", projectID},
+			{"projects", "delivery-grouping-policy", "show", "--endpoint", flagSrv.srv.URL, "--token-file", tokFlagFile, "--project", projectID},
+		} {
+			code, _, stderr := runCLI(args...)
+			if code != 0 {
+				t.Fatalf("explicit --endpoint override (%q) %v failed: code=%d stderr=%q", envVal, args[:2], code, stderr)
+			}
+		}
+	}
+	if envSrv.count() != envBefore || flagSrv.count() != 4 || defaultSrv.count() != 0 {
+		t.Fatalf("expected flagSrv=4, envSrv=%d, defaultSrv=0, got flag=%d env=%d default=%d",
+			envBefore, flagSrv.count(), envSrv.count(), defaultSrv.count())
+	}
+}
+
+func assertCLIEndpointFallbackAndInvalidRejection(
+	t *testing.T,
+	projectID, tokDefaultFile, tokEnvFile string,
+	envSrv, flagSrv, defaultSrv *endpointProbeServer,
+) {
+	t.Helper()
+	// Whitespace-only ARTEL_ENDPOINT falls back to deliveryGroupDefaultEndpoint (ephemeral defaultSrv, never real 7331).
+	t.Setenv("ARTEL_ENDPOINT", "   \t  ")
+	t.Setenv("ARTEL_TOKEN_FILE", tokDefaultFile)
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	for _, args := range [][]string{
+		{"delivery-groups", "list", "--project", projectID},
+		{"projects", "delivery-grouping-policy", "show", "--project", projectID},
+	} {
+		code, _, stderr := runCLI(args...)
+		if code != 0 {
+			t.Fatalf("whitespace ARTEL_ENDPOINT fallback %v failed: code=%d stderr=%q", args[:2], code, stderr)
+		}
+	}
+	if defaultSrv.count() != 2 {
+		t.Fatalf("expected 2 fallback hits on defaultSrv, got %d", defaultSrv.count())
+	}
+
+	// Non-loopback, non-HTTP, path-bearing, or malformed ARTEL_ENDPOINT and explicit
+	// invalid --endpoint must all exit 2 with zero HTTP calls.
+	envBefore, flagBefore, defBefore := envSrv.count(), flagSrv.count(), defaultSrv.count()
+	t.Setenv("ARTEL_TOKEN_FILE", tokEnvFile)
+	for _, bad := range []string{
+		"http://example.com:7331",
+		"https://127.0.0.1:7331",
+		"http://127.0.0.1:7331/extra",
+		"not-a-url",
+	} {
+		t.Setenv("ARTEL_ENDPOINT", bad)
+		for _, args := range [][]string{
+			{"delivery-groups", "list", "--project", projectID},
+			{"projects", "delivery-grouping-policy", "show", "--project", projectID},
+		} {
+			code, _, stderr := runCLI(args...)
+			if code != 2 || !strings.Contains(stderr, "invalid loopback endpoint") {
+				t.Fatalf("bad ARTEL_ENDPOINT=%q %v: got code=%d stderr=%q want exit 2", bad, args[:2], code, stderr)
+			}
+		}
+	}
+	t.Setenv("ARTEL_ENDPOINT", envSrv.srv.URL)
+	for _, badFlag := range []string{"", "http://example.com:7331"} {
+		for _, args := range [][]string{
+			{"delivery-groups", "list", "--endpoint", badFlag, "--project", projectID},
+			{"projects", "delivery-grouping-policy", "show", "--endpoint", badFlag, "--project", projectID},
+		} {
+			code, _, stderr := runCLI(args...)
+			if code != 2 || !strings.Contains(stderr, "invalid loopback endpoint") {
+				t.Fatalf("bad --endpoint=%q %v: got code=%d stderr=%q want exit 2", badFlag, args[:2], code, stderr)
+			}
+		}
+	}
+	if envSrv.count() != envBefore || flagSrv.count() != flagBefore || defaultSrv.count() != defBefore {
+		t.Fatalf("invalid endpoint must not send HTTP requests: env=%d->%d flag=%d->%d default=%d->%d",
+			envBefore, envSrv.count(), flagBefore, flagSrv.count(), defBefore, defaultSrv.count())
+	}
+}
+
+func assertCLIEndpointGrantIsolationWithEnv(
+	t *testing.T,
+	projectID, privateDir, tokEnvFile string,
+	envSrv, flagSrv, defaultSrv *endpointProbeServer,
+) {
+	t.Helper()
+	envBefore, flagBefore, defBefore := envSrv.count(), flagSrv.count(), defaultSrv.count()
+	grantPath := filepath.Join(privateDir, "agent.grant")
+
+	// ARTEL_REQUEST_CREDENTIAL_FILE must be refused even when ARTEL_ENDPOINT and ARTEL_TOKEN_FILE are valid.
+	t.Setenv("ARTEL_ENDPOINT", envSrv.srv.URL)
+	t.Setenv("ARTEL_TOKEN_FILE", tokEnvFile)
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", grantPath)
+	for _, args := range [][]string{
+		{"delivery-groups", "list", "--project", projectID},
+		{"projects", "delivery-grouping-policy", "show", "--project", projectID},
+	} {
+		code, _, stderr := runCLI(args...)
+		if code != 2 || !strings.Contains(stderr, "ARTEL_REQUEST_CREDENTIAL_FILE") {
+			t.Fatalf("expected exit 2 refusing ARTEL_REQUEST_CREDENTIAL_FILE on %v, got code=%d stderr=%q", args[:2], code, stderr)
+		}
+	}
+
+	// Explicit --agent-file must also be refused with zero HTTP calls.
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	for _, args := range [][]string{
+		{"delivery-groups", "list", "--agent-file", grantPath, "--project", projectID},
+		{"projects", "delivery-grouping-policy", "show", "--agent-file", grantPath, "--project", projectID},
+	} {
+		code, _, _ := runCLI(args...)
+		if code != 2 {
+			t.Fatalf("expected exit 2 refusing --agent-file on %v, got code=%d", args[:2], code)
+		}
+	}
+	if envSrv.count() != envBefore || flagSrv.count() != flagBefore || defaultSrv.count() != defBefore {
+		t.Fatalf("grant rejection must not send HTTP requests: env=%d->%d flag=%d->%d default=%d->%d",
+			envBefore, envSrv.count(), flagBefore, flagSrv.count(), defBefore, defaultSrv.count())
 	}
 }

@@ -160,11 +160,20 @@ func deliveryGroupFail(errOut io.Writer, code int, message string) int {
 	return resultFail(errOut, "delivery-groups", code, message)
 }
 
+var deliveryGroupDefaultEndpoint = "http://127.0.0.1:7331"
+
+func defaultDeliveryGroupEndpoint() string {
+	if envEndpoint := strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")); envEndpoint != "" {
+		return envEndpoint
+	}
+	return deliveryGroupDefaultEndpoint
+}
+
 func newDeliveryGroupFlagSet(prefix string, opts *deliveryGroupCLIOptions, usageDesc string) *flag.FlagSet {
 	fs := flag.NewFlagSet(prefix, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
-	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
+	fs.StringVar(&opts.endpoint, "endpoint", defaultDeliveryGroupEndpoint(), "local daemon URL (defaults to ARTEL_ENDPOINT or http://127.0.0.1:7331)")
+	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential (defaults to ARTEL_TOKEN_FILE or XDG owner token)")
 	_ = fs.Bool("json", false, "JSON output (default)")
 	fs.Usage = func() {
 		w := fs.Output()
