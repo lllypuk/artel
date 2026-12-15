@@ -45,17 +45,21 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 		FetchedAt:                time.Now(),
 		ServerAsOf:               rep.AsOf,
 		Projects:                 make([]ProjectOverview, 0, len(rep.Projects)),
+		QueuedTruncated:          rep.QueuedTruncated,
 		DoneTruncated:            rep.DoneTruncated,
-		HistoryTruncated:         rep.OpenTruncated || rep.DoneTruncated,
-		AttentionUncertain:       rep.AttentionTruncated,
+		HistoryTruncated:         rep.OpenTruncated || rep.QueuedTruncated || rep.DoneTruncated,
+		AttentionUncertain:       rep.AttentionTruncated || rep.QuestionsTruncated,
 		IncompleteMetrics:        rep.ActiveTruncated,
 		FailedProjectIDs:         make(map[string]bool),
 		RequestsFailedProjectIDs: make(map[string]bool),
 	}
-	if rep.AttentionTruncated {
+	if rep.AttentionTruncated || rep.QuestionsTruncated {
 		snap.PartialWarnings = append(snap.PartialWarnings, "показана часть вопросов и блокировок")
 	} else if rep.ActiveTruncated {
 		snap.PartialWarnings = append(snap.PartialWarnings, "показана часть активных исполнителей")
+	}
+	if rep.QueuedTruncated {
+		snap.PartialWarnings = append(snap.PartialWarnings, "показана часть очереди")
 	}
 
 	projNames := make(map[string]string, len(rep.Projects))
@@ -68,37 +72,20 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 		projNames[p.ID] = name
 		projIdx[p.ID] = len(snap.Projects)
 		snap.Projects = append(snap.Projects, ProjectOverview{
-			ID:         p.ID,
-			Name:       name,
-			ReviewMode: string(p.ReviewMode),
-			OpenCount:  p.OpenCount,
-			Empty:      !p.HasRequests,
+			ID:            p.ID,
+			Name:          name,
+			ReviewMode:    string(p.ReviewMode),
+			OpenCount:     p.OpenCount,
+			QuestionCount: p.OpenQuestionCount,
+			Empty:         !p.HasRequests,
 		})
 	}
 
 	qByReq, bByReq := c.collectOverviewAttention(rep, projNames, projIdx, &snap)
-
-	for _, r := range rep.OpenRequests {
-		pName := projNames[r.ProjectID]
-		if pName == "" {
-			pName = ShortID(r.ProjectID)
-		}
-		row, isActive := c.overviewOpenRequestToRow(pName, r, qByReq[r.ID], bByReq[r.ID])
-		if row.TokensIncomplete || row.DurationIncomplete {
-			snap.IncompleteMetrics = true
-		}
-		if isActive {
-			snap.ActiveRequests = append(snap.ActiveRequests, row)
-			if idx, ok := projIdx[r.ProjectID]; ok {
-				snap.Projects[idx].ActiveCount++
-			}
-		} else {
-			snap.QueuedRequests = append(snap.QueuedRequests, row)
-			if idx, ok := projIdx[r.ProjectID]; ok {
-				snap.Projects[idx].QueuedCount++
-			}
-		}
+	if rep.TotalOpenQuestions > snap.TotalQuestions {
+		snap.TotalQuestions = rep.TotalOpenQuestions
 	}
+	c.appendOverviewOpenAndQueued(rep, projNames, projIdx, qByReq, bByReq, &snap)
 
 	for _, d := range rep.DoneRequests {
 		pName := projNames[d.ProjectID]
@@ -126,6 +113,57 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 	return snap
 }
 
+func (c *Client) appendOverviewOpenAndQueued(
+	rep store.OverviewReport,
+	projNames map[string]string,
+	projIdx map[string]int,
+	qByReq map[string][]store.OverviewQuestion,
+	bByReq map[string][]store.OverviewBlocker,
+	snap *OverviewSnapshot,
+) {
+	seenReq := make(map[string]bool, len(rep.OpenRequests)+len(rep.QueuedRequests))
+	for _, r := range rep.OpenRequests {
+		seenReq[r.ID] = true
+		pName := projNames[r.ProjectID]
+		if pName == "" {
+			pName = ShortID(r.ProjectID)
+		}
+		row, isActive := c.overviewOpenRequestToRow(pName, r, qByReq[r.ID], bByReq[r.ID])
+		if row.TokensIncomplete || row.DurationIncomplete {
+			snap.IncompleteMetrics = true
+		}
+		if isActive {
+			snap.ActiveRequests = append(snap.ActiveRequests, row)
+			if idx, ok := projIdx[r.ProjectID]; ok {
+				snap.Projects[idx].ActiveCount++
+			}
+		} else {
+			snap.QueuedRequests = append(snap.QueuedRequests, row)
+			if idx, ok := projIdx[r.ProjectID]; ok {
+				snap.Projects[idx].QueuedCount++
+			}
+		}
+	}
+	for _, r := range rep.QueuedRequests {
+		if seenReq[r.ID] {
+			continue
+		}
+		seenReq[r.ID] = true
+		pName := projNames[r.ProjectID]
+		if pName == "" {
+			pName = ShortID(r.ProjectID)
+		}
+		row, _ := c.overviewOpenRequestToRow(pName, r, qByReq[r.ID], bByReq[r.ID])
+		if row.TokensIncomplete || row.DurationIncomplete {
+			snap.IncompleteMetrics = true
+		}
+		snap.QueuedRequests = append(snap.QueuedRequests, row)
+		if idx, ok := projIdx[r.ProjectID]; ok {
+			snap.Projects[idx].QueuedCount++
+		}
+	}
+}
+
 func (c *Client) collectOverviewAttention(
 	rep store.OverviewReport,
 	projNames map[string]string,
@@ -133,6 +171,7 @@ func (c *Client) collectOverviewAttention(
 	snap *OverviewSnapshot,
 ) (map[string][]store.OverviewQuestion, map[string][]store.OverviewBlocker) {
 	qByReq := make(map[string][]store.OverviewQuestion)
+	qCountByProj := make(map[string]int)
 	for _, q := range rep.OpenQuestions {
 		qByReq[q.RequestID] = append(qByReq[q.RequestID], q)
 		pName := projNames[q.ProjectID]
@@ -141,8 +180,11 @@ func (c *Client) collectOverviewAttention(
 		}
 		snap.Attention = append(snap.Attention, c.overviewQuestionToAttention(pName, q))
 		snap.TotalQuestions++
-		if idx, ok := projIdx[q.ProjectID]; ok {
-			snap.Projects[idx].QuestionCount++
+		qCountByProj[q.ProjectID]++
+	}
+	for pid, cnt := range qCountByProj {
+		if idx, ok := projIdx[pid]; ok && cnt > snap.Projects[idx].QuestionCount {
+			snap.Projects[idx].QuestionCount = cnt
 		}
 	}
 
@@ -164,17 +206,7 @@ func (c *Client) collectOverviewAttention(
 
 func (c *Client) overviewQuestionToAttention(pName string, q store.OverviewQuestion) AttentionItem {
 	el := q.ElapsedMS
-	dec := c.redactDecision(domain.RequestDecision{
-		ID:             q.DecisionID,
-		RequestID:      q.RequestID,
-		Author:         q.Author,
-		Recipient:      domain.RequestOwner,
-		Question:       q.Question,
-		Options:        q.Options,
-		Recommendation: q.Recommendation,
-		Scope:          q.Scope,
-		CreatedAt:      q.CreatedAt,
-	})
+	qText := RedactSecret(q.Question, c.secret())
 	return AttentionItem{
 		Key:             "attn:question:" + q.DecisionID,
 		Kind:            AttentionQuestion,
@@ -185,8 +217,7 @@ func (c *Client) overviewQuestionToAttention(pName string, q store.OverviewQuest
 		DecisionID:      q.DecisionID,
 		Author:          roleLabelRU(q.Author),
 		AuthorModel:     q.AuthorModel,
-		QuestionPreview: SanitizeInline(dec.Question),
-		Decision:        &dec,
+		QuestionPreview: SanitizeInline(qText),
 		ElapsedMS:       &el,
 		Since:           q.CreatedAt,
 	}

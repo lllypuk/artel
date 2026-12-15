@@ -474,12 +474,24 @@ func renderFeedSection(s *State, width, feedHeight int) []styledLine {
 		}
 	}
 
+	queueHeader := fmt.Sprintf(" ОЧЕРЕДЬ (%d)", len(s.Snapshot.QueuedRequests))
+	if s.Snapshot.QueuedTruncated {
+		if len(s.Snapshot.QueuedRequests) > 0 {
+			queueHeader = fmt.Sprintf(" ОЧЕРЕДЬ (%d+, показана часть)", len(s.Snapshot.QueuedRequests))
+		} else {
+			queueHeader = " ОЧЕРЕДЬ (усечена)"
+		}
+	}
 	all = append(all, styledLine{
-		text:  fmt.Sprintf(" ОЧЕРЕДЬ (%d)", len(s.Snapshot.QueuedRequests)),
+		text:  queueHeader,
 		style: ansiBoldCyn,
 	})
 	if len(s.Snapshot.QueuedRequests) == 0 {
-		all = append(all, styledLine{text: "  Очередь пуста.", style: ansiDim})
+		if s.Snapshot.QueuedTruncated {
+			all = append(all, styledLine{text: "  Очередь усечена ограничением выборки (есть невыведенные запросы).", style: ansiYellow})
+		} else {
+			all = append(all, styledLine{text: "  Очередь пуста.", style: ansiDim})
+		}
 	} else {
 		for _, r := range s.Snapshot.QueuedRequests {
 			all = append(all, formatCompactRequestLine(r, r.Key == s.SelectedKey, width))
@@ -724,7 +736,7 @@ func appendQuestionDecisionBody(lines []styledLine, s *State, d *AttentionDetail
 	lines = appendWrappedSection(lines, "Вопрос:", dec.Question, width, ansiBold, sec)
 
 	lines = append(lines, styledLine{}, styledLine{text: " Варианты:", style: ansiBoldCyn})
-	quoteNote := "Внешние кавычки \"…\" обозначают точные границы значения; кавычки, \\, спецсимволы и значимые пробелы экранированы."
+	quoteNote := "Отображение: внешние кавычки \"…\" и экранирование — только для различения на экране; для ввода в bash используйте строку «bash: --choice=...»."
 	for _, wl := range WrapText(quoteNote, max(10, width-2)) {
 		lines = append(lines, styledLine{text: "  " + wl, style: ansiDim})
 	}
@@ -742,6 +754,12 @@ func appendQuestionDecisionBody(lines []styledLine, s *State, d *AttentionDetail
 				lines = append(lines, styledLine{text: "     " + wl})
 			}
 		}
+		if !d.Resolved && dec.Choice == "" {
+			bashLine := "bash: --choice=" + FormatBashArg(opt, sec)
+			for _, wl := range WrapPreservingSpaces(bashLine, max(10, width-5)) {
+				lines = append(lines, styledLine{text: "     " + wl, style: ansiDim})
+			}
+		}
 	}
 	if dec.Recommendation != "" {
 		recText := FormatExactRepr(dec.Recommendation, sec)
@@ -751,8 +769,8 @@ func appendQuestionDecisionBody(lines []styledLine, s *State, d *AttentionDetail
 		choiceText := FormatExactRepr(dec.Choice, sec)
 		lines = appendExactSection(lines, "Записанный выбор владельца:", choiceText, width, ansiBoldGrn, sec)
 	} else if !d.Resolved {
-		lines = append(lines, styledLine{}, styledLine{text: " Ответ выполняется вне TUI через CLI (передайте значение внутри внешних кавычек):", style: ansiDim})
-		cmd := fmt.Sprintf("artelctl requests answer --request %s --decision %s --choice \"<значение>\"", dec.RequestID, dec.ID)
+		lines = append(lines, styledLine{}, styledLine{text: " Ответ выполняется вне TUI через CLI (для оболочки bash; подставьте «--choice=...» выбранного варианта):", style: ansiDim})
+		cmd := fmt.Sprintf("artelctl requests answer --request %s --decision %s --choice=<значение_из_строки_bash>", dec.RequestID, dec.ID)
 		for _, wl := range WrapText(cmd, max(10, width-3)) {
 			lines = append(lines, styledLine{text: "   " + wl, style: ansiDim})
 		}

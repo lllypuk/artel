@@ -162,6 +162,7 @@ type OverviewSnapshot struct {
 	TotalQuestions           int
 	TotalBlockers            int
 	IncompleteMetrics        bool
+	QueuedTruncated          bool
 	DoneTruncated            bool
 	HistoryTruncated         bool
 	AttentionUncertain       bool

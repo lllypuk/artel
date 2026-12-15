@@ -51,32 +51,42 @@ func (c *Client) FetchOverview(ctx context.Context) (OverviewSnapshot, error) {
 const (
 	maxOverviewPages          = 32
 	maxOverviewAttentionPages = 64
+	maxOverviewQuestionPages  = 32
 )
 
 func (c *Client) fetchOverviewPaginated(ctx context.Context) (store.OverviewReport, error) {
 	openLimit := store.DefaultOverviewOpenLimit
+	queueLimit := store.DefaultOverviewQueueLimit
 	doneLimit := store.DefaultOverviewDoneLimit
+	questionLimit := store.DefaultOverviewQuestionLimit
 	openAfter := ""
 	pages := 0
 
 	var merged store.OverviewReport
 	seenOpen := make(map[string]bool)
+	seenQueued := make(map[string]bool)
 	seenQ := make(map[string]bool)
 	seenBlk := make(map[string]bool)
 
 	for {
-		page, err := c.GetOverview(ctx, openLimit, doneLimit, openAfter)
+		page, err := c.GetOverview(ctx, OverviewFetchParams{
+			OpenLimit:     openLimit,
+			QueueLimit:    queueLimit,
+			DoneLimit:     doneLimit,
+			QuestionLimit: questionLimit,
+			OpenAfter:     openAfter,
+		})
 		if errors.Is(err, ErrResponseTooLarge) {
-			nextOpen, nextDone, shrunk := shrinkOverviewPageLimits(openLimit, doneLimit)
+			nextOpen, nextQueue, nextDone, nextQ, shrunk := shrinkOverviewPageLimits(openLimit, queueLimit, doneLimit, questionLimit)
 			if shrunk {
-				openLimit, doneLimit = nextOpen, nextDone
+				openLimit, queueLimit, doneLimit, questionLimit = nextOpen, nextQueue, nextDone, nextQ
 				continue
 			}
 			if pages > 0 {
 				merged.OpenTruncated = true
 				merged.AttentionTruncated = true
 				merged.ActiveTruncated = true
-				return merged, nil
+				break
 			}
 			return store.OverviewReport{}, err
 		}
@@ -84,37 +94,103 @@ func (c *Client) fetchOverviewPaginated(ctx context.Context) (store.OverviewRepo
 			return store.OverviewReport{}, err
 		}
 
-		mergeOverviewPage(&merged, page, pages == 0, doneLimit == 0, seenOpen, seenQ, seenBlk)
+		mergeOverviewPage(&merged, page, pages == 0, queueLimit == 0, doneLimit == 0, seenOpen, seenQueued, seenQ, seenBlk)
 		pages++
 
 		if !page.OpenTruncated || page.OpenNextAfter == "" {
-			return merged, nil
+			break
 		}
 		if page.OpenNextAfter == openAfter {
 			merged.OpenTruncated = true
 			merged.AttentionTruncated = true
 			merged.ActiveTruncated = true
-			return merged, nil
+			break
 		}
 		needMorePriority := page.AttentionTruncated || page.ActiveTruncated
 		if !needMorePriority && len(merged.OpenRequests) >= store.DefaultOverviewOpenLimit {
-			return merged, nil
+			break
 		}
 		if needMorePriority && pages >= maxOverviewAttentionPages {
-			return merged, nil
+			break
 		}
 		if !needMorePriority && pages >= maxOverviewPages {
-			return merged, nil
+			break
 		}
 		openAfter = page.OpenNextAfter
+		queueLimit = 0
 		doneLimit = 0
+		questionLimit = 0
 	}
+
+	if merged.QuestionsTruncated && merged.QuestionNextAfter > 0 {
+		if err := c.fetchOverviewQuestionPages(ctx, &merged, seenQ); err != nil {
+			return store.OverviewReport{}, err
+		}
+	}
+	return merged, nil
 }
 
-func shrinkOverviewPageLimits(openLimit, doneLimit int) (nextOpen, nextDone int, shrunk bool) {
-	nextOpen, nextDone = openLimit, doneLimit
+func (c *Client) fetchOverviewQuestionPages(ctx context.Context, merged *store.OverviewReport, seenQ map[string]bool) error {
+	qLimit := store.DefaultOverviewQuestionLimit
+	qAfter := merged.QuestionNextAfter
+	for pages := 0; pages < maxOverviewQuestionPages && merged.QuestionsTruncated && qAfter > 0; {
+		page, err := c.GetOverview(ctx, OverviewFetchParams{
+			OpenLimit:     1,
+			QueueLimit:    0,
+			DoneLimit:     0,
+			QuestionLimit: qLimit,
+			QuestionAfter: qAfter,
+		})
+		if errors.Is(err, ErrResponseTooLarge) {
+			if qLimit > 1 {
+				qLimit = max(1, qLimit/2)
+				continue
+			}
+			merged.QuestionsTruncated = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, q := range page.OpenQuestions {
+			if !seenQ[q.DecisionID] {
+				seenQ[q.DecisionID] = true
+				merged.OpenQuestions = append(merged.OpenQuestions, q)
+			}
+		}
+		merged.QuestionsTruncated = page.QuestionsTruncated
+		merged.QuestionNextAfter = page.QuestionNextAfter
+		if page.TotalOpenQuestions > merged.TotalOpenQuestions {
+			merged.TotalOpenQuestions = page.TotalOpenQuestions
+		}
+		pages++
+		if !page.QuestionsTruncated || page.QuestionNextAfter <= qAfter {
+			if page.QuestionsTruncated && page.QuestionNextAfter <= qAfter {
+				merged.QuestionsTruncated = true
+			}
+			return nil
+		}
+		qAfter = page.QuestionNextAfter
+	}
+	return nil
+}
+
+func shrinkOverviewPageLimits(openLimit, queueLimit, doneLimit, questionLimit int) (nextOpen, nextQueue, nextDone, nextQ int, shrunk bool) {
+	nextOpen, nextQueue, nextDone, nextQ = openLimit, queueLimit, doneLimit, questionLimit
 	if openLimit > 1 {
 		nextOpen = max(1, openLimit/2)
+		shrunk = true
+	}
+	if questionLimit > 1 {
+		nextQ = max(1, questionLimit/2)
+		shrunk = true
+	}
+	if queueLimit > 0 && (queueLimit > 10 || openLimit <= 10) {
+		if queueLimit == 1 {
+			nextQueue = 0
+		} else {
+			nextQueue = queueLimit / 2
+		}
 		shrunk = true
 	}
 	if doneLimit > 0 && (doneLimit > 10 || openLimit <= 10) {
@@ -125,20 +201,38 @@ func shrinkOverviewPageLimits(openLimit, doneLimit int) (nextOpen, nextDone int,
 		}
 		shrunk = true
 	}
-	return nextOpen, nextDone, shrunk
+	return nextOpen, nextQueue, nextDone, nextQ, shrunk
 }
 
 func mergeOverviewPage(
 	merged *store.OverviewReport,
 	page store.OverviewReport,
-	firstPage, droppedDone bool,
-	seenOpen, seenQ, seenBlk map[string]bool,
+	firstPage, droppedQueue, droppedDone bool,
+	seenOpen, seenQueued, seenQ, seenBlk map[string]bool,
 ) {
 	if firstPage {
 		merged.AsOf = page.AsOf
 		merged.Projects = page.Projects
+		merged.TotalOpenQuestions = page.TotalOpenQuestions
+		merged.QuestionsTruncated = page.QuestionsTruncated
+		merged.QuestionNextAfter = page.QuestionNextAfter
+		merged.QueuedTruncated = page.QueuedTruncated
 		merged.DoneRequests = page.DoneRequests
 		merged.DoneTruncated = page.DoneTruncated
+		for _, r := range page.QueuedRequests {
+			if !seenQueued[r.ID] {
+				seenQueued[r.ID] = true
+				merged.QueuedRequests = append(merged.QueuedRequests, r)
+			}
+		}
+		if droppedQueue {
+			for _, p := range page.Projects {
+				if p.OpenCount > 0 {
+					merged.QueuedTruncated = true
+					break
+				}
+			}
+		}
 		if droppedDone {
 			for _, p := range page.Projects {
 				if p.HasRequests {

@@ -15,10 +15,17 @@ import (
 )
 
 const (
-	DefaultOverviewOpenLimit = 200
-	MaxOverviewOpenLimit     = 500
-	DefaultOverviewDoneLimit = 50
-	MaxOverviewDoneLimit     = 200
+	DefaultOverviewOpenLimit     = 200
+	MaxOverviewOpenLimit         = 500
+	DefaultOverviewQueueLimit    = 50
+	MaxOverviewQueueLimit        = 200
+	DefaultOverviewDoneLimit     = 50
+	MaxOverviewDoneLimit         = 200
+	DefaultOverviewQuestionLimit = 200
+	MaxOverviewQuestionLimit     = 500
+
+	overviewGoalPreviewRunes     = 512
+	overviewQuestionPreviewRunes = 256
 )
 
 func migrateOverviewIndexes(ctx context.Context, tx *sql.Tx, version int) error {
@@ -32,19 +39,25 @@ func migrateOverviewIndexes(ctx context.Context, tx *sql.Tx, version int) error 
 
 // OverviewQuery bounds the current-state owner overview read.
 type OverviewQuery struct {
-	OpenLimit int
-	DoneLimit int
-	OpenAfter string
-	AsOf      time.Time
+	OpenLimit     int
+	QueueLimit    int
+	OmitQueue     bool
+	DoneLimit     int
+	QuestionLimit int
+	OmitQuestions bool
+	OpenAfter     string
+	QuestionAfter int64
+	AsOf          time.Time
 }
 
 // OverviewProject summarizes one active project without scanning closed history.
 type OverviewProject struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	ReviewMode  domain.ReviewMode `json:"review_mode"`
-	HasRequests bool              `json:"has_requests"`
-	OpenCount   int               `json:"open_count"`
+	ID                string            `json:"id"`
+	Name              string            `json:"name"`
+	ReviewMode        domain.ReviewMode `json:"review_mode"`
+	HasRequests       bool              `json:"has_requests"`
+	OpenCount         int               `json:"open_count"`
+	OpenQuestionCount int               `json:"open_question_count"`
 }
 
 // OverviewRunning describes an active ACP turn on an open request.
@@ -125,20 +138,20 @@ type OverviewDoneRequest struct {
 	CreatedAt  string `json:"created_at"`
 }
 
-// OverviewQuestion describes an unanswered owner decision on an open request.
+// OverviewQuestion is a compact summary of one unanswered owner decision on an
+// open request. Full options, scope, and recommendation are loaded on demand
+// via GET /acp/v1/requests/{id}/decisions so many large decisions on one request
+// can never overflow the overview response cap.
 type OverviewQuestion struct {
-	DecisionID     string   `json:"decision_id"`
-	ProjectID      string   `json:"project_id"`
-	RequestID      string   `json:"request_id"`
-	RequestGoal    string   `json:"request_goal"`
-	Author         string   `json:"author"`
-	AuthorModel    *string  `json:"author_model"`
-	Question       string   `json:"question"`
-	Scope          string   `json:"scope"`
-	Options        []string `json:"options"`
-	Recommendation string   `json:"recommendation"`
-	CreatedAt      string   `json:"created_at"`
-	ElapsedMS      int64    `json:"elapsed_ms"`
+	DecisionID  string  `json:"decision_id"`
+	ProjectID   string  `json:"project_id"`
+	RequestID   string  `json:"request_id"`
+	RequestGoal string  `json:"request_goal"`
+	Author      string  `json:"author"`
+	AuthorModel *string `json:"author_model"`
+	Question    string  `json:"question"`
+	CreatedAt   string  `json:"created_at"`
+	ElapsedMS   int64   `json:"elapsed_ms"`
 }
 
 // OverviewBlocker describes an active ACP or revmux review blocker on an open request.
@@ -168,13 +181,18 @@ type OverviewReport struct {
 	AsOf               string                `json:"as_of"`
 	Projects           []OverviewProject     `json:"projects"`
 	OpenRequests       []OverviewOpenRequest `json:"open_requests"`
+	QueuedRequests     []OverviewOpenRequest `json:"queued_requests"`
 	DoneRequests       []OverviewDoneRequest `json:"done_requests"`
 	OpenQuestions      []OverviewQuestion    `json:"open_questions"`
 	Blockers           []OverviewBlocker     `json:"blockers"`
+	TotalOpenQuestions int                   `json:"total_open_questions"`
 	OpenTruncated      bool                  `json:"open_truncated"`
 	AttentionTruncated bool                  `json:"attention_truncated"`
 	ActiveTruncated    bool                  `json:"active_truncated"`
+	QuestionsTruncated bool                  `json:"questions_truncated"`
+	QueuedTruncated    bool                  `json:"queued_truncated"`
 	OpenNextAfter      string                `json:"open_next_after,omitempty"`
+	QuestionNextAfter  int64                 `json:"question_next_after,omitempty"`
 	DoneTruncated      bool                  `json:"done_truncated"`
 }
 
@@ -228,6 +246,23 @@ type ovTurn struct {
 	totalTokens     *int64
 }
 
+type ovRawQuestion struct {
+	rowid       int64
+	requestID   string
+	projectID   string
+	requestGoal string
+	decision    domain.RequestDecision
+}
+
+type normalizedOverviewQuery struct {
+	openLimit     int
+	queueLimit    int
+	doneLimit     int
+	questionLimit int
+	cur           overviewCursor
+	questionAfter int64
+}
+
 // ValidOverviewCursor reports whether raw is a valid canonical open_after cursor ("<tier>:<rowid>").
 func ValidOverviewCursor(raw string) bool {
 	if raw == "" {
@@ -245,7 +280,7 @@ func parseOverviewCursor(raw string) (overviewCursor, error) {
 	if !ok || strings.Contains(rowStr, ":") {
 		return overviewCursor{}, domain.Invalid("invalid open_after cursor")
 	}
-	if tierStr != "1" && tierStr != "2" && tierStr != "3" && tierStr != "4" {
+	if tierStr != "1" && tierStr != "2" && tierStr != "3" {
 		return overviewCursor{}, domain.Invalid("invalid open_after cursor")
 	}
 	rowid, err := strconv.ParseInt(rowStr, 10, 64)
@@ -259,13 +294,29 @@ func parseOverviewCursor(raw string) (overviewCursor, error) {
 	}, nil
 }
 
+func truncateOverviewPreview(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx] + "…"
+		}
+		count++
+	}
+	return s
+}
+
 // Overview computes a bounded current-state overview across all active projects
-// using indexed lookups so refresh cost never grows with closed request history.
-// Attention requests (open questions and blockers) and active work (running ACP,
-// active revmux reviews, in_progress requests) are always prioritized ahead of
-// queued todo requests and support cursor pagination via OpenAfter/OpenNextAfter.
+// using partial indexes so refresh cost never grows with closed request history.
+// Open requests (tiers 1..3: attention, live executors, other in_progress),
+// queued todo requests (independent reserved slice), compact open questions
+// (independent cursor pagination), and recent done requests are each bounded
+// independently so neither many questions on one request nor many in_progress
+// items can hide live executors, other projects, or queued todo items.
 func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, error) {
-	openLimit, doneLimit, cur, err := normalizeOverviewQuery(q)
+	nq, err := normalizeOverviewQuery(q)
 	if err != nil {
 		return OverviewReport{}, err
 	}
@@ -280,12 +331,13 @@ func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, 
 		asOf = time.Now().UTC()
 	}
 	report := OverviewReport{
-		AsOf:          asOf.Format(time.RFC3339Nano),
-		Projects:      []OverviewProject{},
-		OpenRequests:  []OverviewOpenRequest{},
-		DoneRequests:  []OverviewDoneRequest{},
-		OpenQuestions: []OverviewQuestion{},
-		Blockers:      []OverviewBlocker{},
+		AsOf:           asOf.Format(time.RFC3339Nano),
+		Projects:       []OverviewProject{},
+		OpenRequests:   []OverviewOpenRequest{},
+		QueuedRequests: []OverviewOpenRequest{},
+		DoneRequests:   []OverviewDoneRequest{},
+		OpenQuestions:  []OverviewQuestion{},
+		Blockers:       []OverviewBlocker{},
 	}
 
 	projIndex, err := loadOverviewProjects(ctx, tx, &report)
@@ -300,7 +352,18 @@ func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, 
 		return OverviewReport{}, err
 	}
 
-	openReqs, openTrunc, attnTrunc, activeTrunc, nextAfter, err := loadOverviewOpenRequests(ctx, tx, openLimit, cur)
+	openQByReq, totalOpenQ, err := loadOverviewOpenQuestionCounts(ctx, tx, &report, projIndex)
+	if err != nil {
+		return OverviewReport{}, err
+	}
+	report.TotalOpenQuestions = totalOpenQ
+
+	tier1Set, tier2LiveSet, err := loadOverviewPrioritySets(ctx, tx)
+	if err != nil {
+		return OverviewReport{}, err
+	}
+
+	openReqs, openTrunc, attnTrunc, activeTrunc, nextAfter, err := loadOverviewOpenRequests(ctx, tx, nq.openLimit, nq.cur, tier1Set, tier2LiveSet)
 	if err != nil {
 		return OverviewReport{}, err
 	}
@@ -309,39 +372,77 @@ func (s *Store) Overview(ctx context.Context, q OverviewQuery) (OverviewReport, 
 	report.ActiveTruncated = activeTrunc
 	report.OpenNextAfter = nextAfter
 
-	doneReqs, doneTrunc, err := loadOverviewDoneRequests(ctx, tx, doneLimit)
+	queuedReqs, queuedTrunc, err := loadOverviewQueuedRequests(ctx, tx, nq.queueLimit, tier1Set, tier2LiveSet)
+	if err != nil {
+		return OverviewReport{}, err
+	}
+	report.QueuedTruncated = queuedTrunc
+
+	rawQuestions, qTrunc, qNextAfter, err := loadOverviewOpenQuestionsPage(ctx, tx, nq.questionLimit, nq.questionAfter)
+	if err != nil {
+		return OverviewReport{}, err
+	}
+	report.QuestionsTruncated = qTrunc
+	report.QuestionNextAfter = qNextAfter
+
+	doneReqs, doneTrunc, err := loadOverviewDoneRequests(ctx, tx, nq.doneLimit)
 	if err != nil {
 		return OverviewReport{}, err
 	}
 	report.DoneRequests = doneReqs
 	report.DoneTruncated = doneTrunc
 
-	if len(openReqs) == 0 {
-		return report, nil
-	}
-	if err := enrichOverviewOpenRequests(ctx, tx, asOf, openReqs, &report); err != nil {
+	if err := enrichOverviewSections(ctx, tx, asOf, openReqs, queuedReqs, rawQuestions, openQByReq, &report); err != nil {
 		return OverviewReport{}, err
 	}
 	return report, nil
 }
 
-func normalizeOverviewQuery(q OverviewQuery) (openLimit, doneLimit int, cur overviewCursor, err error) {
-	openLimit = q.OpenLimit
+func normalizeOverviewQuery(q OverviewQuery) (normalizedOverviewQuery, error) {
+	openLimit := q.OpenLimit
 	if openLimit == 0 {
 		openLimit = DefaultOverviewOpenLimit
 	}
 	if openLimit < 1 || openLimit > MaxOverviewOpenLimit {
-		return 0, 0, overviewCursor{}, domain.Invalid("open_limit must be between 1 and 500")
+		return normalizedOverviewQuery{}, domain.Invalid("open_limit must be between 1 and 500")
 	}
-	doneLimit = q.DoneLimit
+	queueLimit := q.QueueLimit
+	if q.OmitQueue {
+		queueLimit = 0
+	} else if queueLimit == 0 {
+		queueLimit = DefaultOverviewQueueLimit
+	}
+	if queueLimit < 0 || queueLimit > MaxOverviewQueueLimit {
+		return normalizedOverviewQuery{}, domain.Invalid("queue_limit must be between 0 and 200")
+	}
+	doneLimit := q.DoneLimit
 	if doneLimit < 0 || doneLimit > MaxOverviewDoneLimit {
-		return 0, 0, overviewCursor{}, domain.Invalid("done_limit must be between 0 and 200")
+		return normalizedOverviewQuery{}, domain.Invalid("done_limit must be between 0 and 200")
 	}
-	cur, err = parseOverviewCursor(q.OpenAfter)
+	questionLimit := q.QuestionLimit
+	if q.OmitQuestions {
+		questionLimit = 0
+	} else if questionLimit == 0 {
+		questionLimit = DefaultOverviewQuestionLimit
+	}
+	if questionLimit < 0 || questionLimit > MaxOverviewQuestionLimit {
+		return normalizedOverviewQuery{}, domain.Invalid("question_limit must be between 0 and 500")
+	}
+	if q.QuestionAfter < 0 {
+		return normalizedOverviewQuery{}, domain.Invalid("invalid question_after cursor")
+	}
+	cur, err := parseOverviewCursor(q.OpenAfter)
 	if err != nil {
-		return 0, 0, overviewCursor{}, err
+		return normalizedOverviewQuery{}, err
 	}
-	return openLimit, doneLimit, cur, nil
+	return normalizedOverviewQuery{
+		openLimit:     openLimit,
+		queueLimit:    queueLimit,
+		doneLimit:     doneLimit,
+		questionLimit: questionLimit,
+		cur:           cur,
+		questionAfter: q.QuestionAfter,
+	}, nil
 }
 
 func loadOverviewProjects(ctx context.Context, tx *sql.Tx, report *OverviewReport) (map[string]int, error) {
@@ -419,8 +520,59 @@ func loadOverviewProjectOpenCounts(ctx context.Context, tx *sql.Tx, report *Over
 	return rows.Err()
 }
 
-func loadOverviewOpenRequests(ctx context.Context, tx *sql.Tx, limit int, cur overviewCursor) (reqs []domain.Request, openTrunc, attnTrunc, activeTrunc bool, nextAfter string, err error) {
-	picked, openTrunc, attnTrunc, activeTrunc, nextAfter, err := selectOverviewOpenRowIDs(ctx, tx, limit, cur)
+// loadOverviewOpenQuestionCounts counts unanswered decisions per open request
+// and per active project via partial index request_decisions_open.
+func loadOverviewOpenQuestionCounts(ctx context.Context, tx *sql.Tx, report *OverviewReport, idx map[string]int) (map[string]int, int, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT d.request_id, r.project_id, count(*)
+		FROM request_decisions d
+		JOIN work_requests r ON r.id=d.request_id
+		JOIN projects p ON p.id=r.project_id
+		WHERE coalesce(json_extract(d.record,'$.choice'),'')=''
+		  AND p.archived=0
+		  AND json_extract(r.record,'$.state')!='done'
+		GROUP BY d.request_id, r.project_id`)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	byReq := make(map[string]int)
+	total := 0
+	for rows.Next() {
+		var rid, pid string
+		var cnt int
+		if err := rows.Scan(&rid, &pid, &cnt); err != nil {
+			return nil, 0, err
+		}
+		byReq[rid] = cnt
+		total += cnt
+		if i, ok := idx[pid]; ok {
+			report.Projects[i].OpenQuestionCount += cnt
+		}
+	}
+	return byReq, total, rows.Err()
+}
+
+func loadOverviewPrioritySets(ctx context.Context, tx *sql.Tx) (tier1Set, tier2LiveSet map[int64]bool, err error) {
+	tier1Set, err = loadOverviewTier1RowIDs(ctx, tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	tier2LiveSet, err = loadOverviewTier2LiveRowIDs(ctx, tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tier1Set, tier2LiveSet, nil
+}
+
+func loadOverviewOpenRequests(
+	ctx context.Context,
+	tx *sql.Tx,
+	limit int,
+	cur overviewCursor,
+	tier1Set, tier2LiveSet map[int64]bool,
+) (reqs []domain.Request, openTrunc, attnTrunc, activeTrunc bool, nextAfter string, err error) {
+	picked, openTrunc, attnTrunc, activeTrunc, nextAfter, err := selectOverviewOpenRowIDs(ctx, tx, limit, cur, tier1Set, tier2LiveSet)
 	if err != nil || len(picked) == 0 {
 		return nil, openTrunc, attnTrunc, activeTrunc, nextAfter, err
 	}
@@ -431,14 +583,38 @@ func loadOverviewOpenRequests(ctx context.Context, tx *sql.Tx, limit int, cur ov
 	return reqs, openTrunc, attnTrunc, activeTrunc, nextAfter, nil
 }
 
-// selectOverviewOpenRowIDs partitions open requests into 4 disjoint priority tiers:
-//
-//	tier 1: attention (unanswered owner decisions or blocked ACP assignments)
-//	tier 2: live executors (setup/running ACP turns or pending/running revmux reviews)
-//	tier 3: other in_progress requests
-//	tier 4: remaining todo requests
-//
-// ActiveTruncated is true whenever tier 1 or tier 2 still has unreturned items beyond limit.
+func loadOverviewQueuedRequests(
+	ctx context.Context,
+	tx *sql.Tx,
+	limit int,
+	tier1Set, tier2LiveSet map[int64]bool,
+) ([]domain.Request, bool, error) {
+	if limit == 0 {
+		return nil, false, nil
+	}
+	rowIDs, err := loadOverviewQueuedRowIDs(ctx, tx, limit+1, tier1Set, tier2LiveSet)
+	if err != nil {
+		return nil, false, err
+	}
+	truncated := false
+	if len(rowIDs) > limit {
+		truncated = true
+		rowIDs = rowIDs[:limit]
+	}
+	if len(rowIDs) == 0 {
+		return nil, false, nil
+	}
+	picked := make([]ovPickedRow, len(rowIDs))
+	for i, rid := range rowIDs {
+		picked[i] = ovPickedRow{tier: 4, rowid: rid}
+	}
+	reqs, err := loadOverviewRequestsByRowIDs(ctx, tx, picked)
+	if err != nil {
+		return nil, false, err
+	}
+	return reqs, truncated, nil
+}
+
 func appendOverviewPickedTier(picked []ovPickedRow, tier int, rowIDs []int64, limit int) []ovPickedRow {
 	for _, rid := range rowIDs {
 		picked = append(picked, ovPickedRow{tier: tier, rowid: rid})
@@ -459,22 +635,23 @@ func selectOverviewTier2RowIDs(tier1Set, tier2LiveSet map[int64]bool, cur overvi
 	return sortedRowIDsDescAfter(tier2Only, cur, 2)
 }
 
-func selectOverviewOpenRowIDs(ctx context.Context, tx *sql.Tx, limit int, cur overviewCursor) (picked []ovPickedRow, openTrunc, attnTrunc, activeTrunc bool, nextAfter string, err error) {
-	tier1Set, err := loadOverviewTier1RowIDs(ctx, tx)
-	if err != nil {
-		return nil, false, false, false, "", err
-	}
-
+// selectOverviewOpenRowIDs partitions active/attention open requests into 3 disjoint priority tiers:
+//
+//	tier 1: attention (unanswered owner decisions or blocked ACP assignments)
+//	tier 2: live executors (setup/running ACP turns or pending/running revmux reviews)
+//	tier 3: other in_progress requests
+//
+// Plain queued todo requests are served in a separate reserved slice (queued_requests).
+// ActiveTruncated is true whenever tier 1 or tier 2 still has unreturned items beyond limit.
+func selectOverviewOpenRowIDs(
+	ctx context.Context,
+	tx *sql.Tx,
+	limit int,
+	cur overviewCursor,
+	tier1Set, tier2LiveSet map[int64]bool,
+) (picked []ovPickedRow, openTrunc, attnTrunc, activeTrunc bool, nextAfter string, err error) {
 	if !cur.active || cur.tier == 1 {
 		picked = appendOverviewPickedTier(picked, 1, sortedRowIDsDescAfter(tier1Set, cur, 1), limit)
-	}
-
-	var tier2LiveSet map[int64]bool
-	if len(picked) <= limit {
-		tier2LiveSet, err = loadOverviewTier2LiveRowIDs(ctx, tx)
-		if err != nil {
-			return nil, false, false, false, "", err
-		}
 	}
 
 	if len(picked) <= limit && (!cur.active || cur.tier <= 2) {
@@ -487,14 +664,6 @@ func selectOverviewOpenRowIDs(ctx context.Context, tx *sql.Tx, limit int, cur ov
 			return nil, false, false, false, "", err
 		}
 		picked = appendOverviewPickedTier(picked, 3, tier3, limit)
-	}
-
-	if len(picked) <= limit {
-		tier4, err := loadOverviewTier4QueuedRowIDs(ctx, tx, (limit+1)-len(picked), cur, tier1Set, tier2LiveSet)
-		if err != nil {
-			return nil, false, false, false, "", err
-		}
-		picked = appendOverviewPickedTier(picked, 4, tier4, limit)
 	}
 
 	if len(picked) > limit {
@@ -668,34 +837,19 @@ func loadOverviewTier3InProgressRowIDs(ctx context.Context, tx *sql.Tx, need int
 	return out, rows.Err()
 }
 
-func loadOverviewTier4QueuedRowIDs(ctx context.Context, tx *sql.Tx, need int, cur overviewCursor, tier1Set, tier2LiveSet map[int64]bool) ([]int64, error) {
+func loadOverviewQueuedRowIDs(ctx context.Context, tx *sql.Tx, need int, tier1Set, tier2LiveSet map[int64]bool) ([]int64, error) {
 	if need <= 0 {
 		return nil, nil
 	}
-	var rows *sql.Rows
-	var err error
-	if cur.active && cur.tier == 4 {
-		rows, err = tx.QueryContext(ctx, `
-			SELECT r.rowid
-			FROM work_requests r
-			CROSS JOIN projects p ON p.id=r.project_id
-			WHERE (json_extract(r.record,'$.state')!='done')=1
-			  AND json_extract(r.record,'$.state')!='done'
-			  AND json_extract(r.record,'$.state')!='in_progress'
-			  AND p.archived=0
-			  AND r.rowid < ?
-			ORDER BY r.rowid DESC`, cur.rowid)
-	} else {
-		rows, err = tx.QueryContext(ctx, `
-			SELECT r.rowid
-			FROM work_requests r
-			CROSS JOIN projects p ON p.id=r.project_id
-			WHERE (json_extract(r.record,'$.state')!='done')=1
-			  AND json_extract(r.record,'$.state')!='done'
-			  AND json_extract(r.record,'$.state')!='in_progress'
-			  AND p.archived=0
-			ORDER BY r.rowid DESC`)
-	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT r.rowid
+		FROM work_requests r
+		CROSS JOIN projects p ON p.id=r.project_id
+		WHERE (json_extract(r.record,'$.state')!='done')=1
+		  AND json_extract(r.record,'$.state')!='done'
+		  AND json_extract(r.record,'$.state')!='in_progress'
+		  AND p.archived=0
+		ORDER BY r.rowid DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -715,6 +869,74 @@ func loadOverviewTier4QueuedRowIDs(ctx context.Context, tx *sql.Tx, need int, cu
 		}
 	}
 	return out, rows.Err()
+}
+
+func loadOverviewOpenQuestionsPage(ctx context.Context, tx *sql.Tx, limit int, after int64) ([]ovRawQuestion, bool, int64, error) {
+	if limit == 0 {
+		return nil, false, 0, nil
+	}
+	var rows *sql.Rows
+	var err error
+	if after > 0 {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT d.rowid, d.request_id, r.project_id,
+			       coalesce(json_extract(r.record,'$.goal'),''),
+			       d.record
+			FROM request_decisions d
+			JOIN work_requests r ON r.id=d.request_id
+			JOIN projects p ON p.id=r.project_id
+			WHERE coalesce(json_extract(d.record,'$.choice'),'')=''
+			  AND p.archived=0
+			  AND json_extract(r.record,'$.state')!='done'
+			  AND d.rowid > ?
+			ORDER BY d.rowid ASC
+			LIMIT ?`, after, limit+1)
+	} else {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT d.rowid, d.request_id, r.project_id,
+			       coalesce(json_extract(r.record,'$.goal'),''),
+			       d.record
+			FROM request_decisions d
+			JOIN work_requests r ON r.id=d.request_id
+			JOIN projects p ON p.id=r.project_id
+			WHERE coalesce(json_extract(d.record,'$.choice'),'')=''
+			  AND p.archived=0
+			  AND json_extract(r.record,'$.state')!='done'
+			ORDER BY d.rowid ASC
+			LIMIT ?`, limit+1)
+	}
+	if err != nil {
+		return nil, false, 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ovRawQuestion
+	truncated := false
+	for rows.Next() {
+		var item ovRawQuestion
+		var raw []byte
+		if err := rows.Scan(&item.rowid, &item.requestID, &item.projectID, &item.requestGoal, &raw); err != nil {
+			return nil, false, 0, err
+		}
+		if err := json.Unmarshal(raw, &item.decision); err != nil {
+			return nil, false, 0, err
+		}
+		if strings.TrimSpace(item.decision.Choice) != "" {
+			continue
+		}
+		if len(out) == limit {
+			truncated = true
+			break
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, 0, err
+	}
+	var nextAfter int64
+	if truncated && len(out) > 0 {
+		nextAfter = out[len(out)-1].rowid
+	}
+	return out, truncated, nextAfter, nil
 }
 
 func sqlInt64InClause(ids []int64) (string, []any) {
@@ -824,7 +1046,7 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 		out = append(out, OverviewDoneRequest{
 			ID:         req.ID,
 			ProjectID:  req.ProjectID,
-			Goal:       req.Goal,
+			Goal:       truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
 			State:      req.State,
 			HasSummary: hasSummary,
 			CreatedAt:  req.CreatedAt,
@@ -843,36 +1065,95 @@ func sqlInClause(ids []string) (string, []any) {
 	return "(" + strings.Join(placeholders, ",") + ")", args
 }
 
-func enrichOverviewOpenRequests(ctx context.Context, tx *sql.Tx, asOf time.Time, reqs []domain.Request, report *OverviewReport) error {
-	ids := make([]string, len(reqs))
-	for i, r := range reqs {
-		ids[i] = r.ID
+func enrichOverviewSections(
+	ctx context.Context,
+	tx *sql.Tx,
+	asOf time.Time,
+	openReqs, queuedReqs []domain.Request,
+	rawQuestions []ovRawQuestion,
+	openQByReq map[string]int,
+	report *OverviewReport,
+) error {
+	reqIDSet := make(map[string]bool, len(openReqs)+len(queuedReqs))
+	reqIDs := make([]string, 0, len(openReqs)+len(queuedReqs))
+	for _, list := range [][]domain.Request{openReqs, queuedReqs} {
+		for _, r := range list {
+			if !reqIDSet[r.ID] {
+				reqIDSet[r.ID] = true
+				reqIDs = append(reqIDs, r.ID)
+			}
+		}
 	}
-	cardsByReq, cardTotals, cardDone, err := loadOverviewCards(ctx, tx, ids)
-	if err != nil {
-		return err
+	turnIDSet := make(map[string]bool, len(reqIDs)+len(rawQuestions))
+	turnIDs := make([]string, 0, len(reqIDs)+len(rawQuestions))
+	for _, id := range reqIDs {
+		turnIDSet[id] = true
+		turnIDs = append(turnIDs, id)
 	}
-	assignsByReq, err := loadOverviewAssignments(ctx, tx, ids)
-	if err != nil {
-		return err
-	}
-	turnsByReq, err := loadOverviewTurns(ctx, tx, ids)
-	if err != nil {
-		return err
-	}
-	activeRevByReq, latestRevByReq, err := loadOverviewReviews(ctx, tx, ids)
-	if err != nil {
-		return err
-	}
-	decsByReq, err := loadOverviewOpenDecisions(ctx, tx, ids)
-	if err != nil {
-		return err
+	for _, q := range rawQuestions {
+		if !turnIDSet[q.requestID] {
+			turnIDSet[q.requestID] = true
+			turnIDs = append(turnIDs, q.requestID)
+		}
 	}
 
-	for _, req := range reqs {
+	var (
+		cardsByReq     map[string]map[string]ovCardInfo
+		cardTotals     map[string]int
+		cardDone       map[string]int
+		assignsByReq   map[string][]ovAssignment
+		activeRevByReq map[string]*OverviewReview
+		latestRevByReq map[string]*OverviewReview
+		turnsByReq     map[string][]ovTurn
+		err            error
+	)
+	if len(reqIDs) > 0 {
+		cardsByReq, cardTotals, cardDone, err = loadOverviewCards(ctx, tx, reqIDs)
+		if err != nil {
+			return err
+		}
+		assignsByReq, err = loadOverviewAssignments(ctx, tx, reqIDs)
+		if err != nil {
+			return err
+		}
+		activeRevByReq, latestRevByReq, err = loadOverviewReviews(ctx, tx, reqIDs)
+		if err != nil {
+			return err
+		}
+	}
+	if len(turnIDs) > 0 {
+		turnsByReq, err = loadOverviewTurns(ctx, tx, turnIDs)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, req := range openReqs {
 		or := buildOverviewOpenRequest(req, asOf, cardsByReq[req.ID], cardTotals[req.ID], cardDone[req.ID],
-			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], decsByReq[req.ID], report)
+			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], openQByReq[req.ID], report)
 		report.OpenRequests = append(report.OpenRequests, or)
+	}
+	for _, req := range queuedReqs {
+		or := buildOverviewOpenRequest(req, asOf, cardsByReq[req.ID], cardTotals[req.ID], cardDone[req.ID],
+			assignsByReq[req.ID], turnsByReq[req.ID], activeRevByReq[req.ID], latestRevByReq[req.ID], openQByReq[req.ID], nil)
+		report.QueuedRequests = append(report.QueuedRequests, or)
+	}
+	for _, rq := range rawQuestions {
+		el := int64(0)
+		if created, parseErr := time.Parse(time.RFC3339Nano, rq.decision.CreatedAt); parseErr == nil {
+			el = max(int64(0), asOf.Sub(created).Milliseconds())
+		}
+		report.OpenQuestions = append(report.OpenQuestions, OverviewQuestion{
+			DecisionID:  rq.decision.ID,
+			ProjectID:   rq.projectID,
+			RequestID:   rq.requestID,
+			RequestGoal: truncateOverviewPreview(rq.requestGoal, overviewQuestionPreviewRunes),
+			Author:      rq.decision.Author,
+			AuthorModel: unambiguousAuthorModel(turnsByReq[rq.requestID], rq.decision.Author),
+			Question:    truncateOverviewPreview(rq.decision.Question, overviewQuestionPreviewRunes),
+			CreatedAt:   rq.decision.CreatedAt,
+			ElapsedMS:   el,
+		})
 	}
 	return nil
 }
@@ -1058,7 +1339,7 @@ func loadOverviewReviews(ctx context.Context, tx *sql.Tx, ids []string) (active,
 			Profile:     rv.Profile,
 			State:       rv.State,
 			GatingCount: rv.GatingCount,
-			StopReason:  rv.StopReason,
+			StopReason:  truncateOverviewPreview(rv.StopReason, overviewQuestionPreviewRunes),
 			CreatedAt:   rv.CreatedAt,
 			StartedAt:   rv.StartedAt,
 			FinishedAt:  rv.FinishedAt,
@@ -1071,35 +1352,6 @@ func loadOverviewReviews(ctx context.Context, tx *sql.Tx, ids []string) (active,
 	return active, latest, rows.Err()
 }
 
-func loadOverviewOpenDecisions(ctx context.Context, tx *sql.Tx, ids []string) (map[string][]domain.RequestDecision, error) {
-	inSQL, args := sqlInClause(ids)
-	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
-	rows, err := tx.QueryContext(ctx,
-		"SELECT request_id, record FROM request_decisions WHERE request_id IN "+inSQL+" AND coalesce(json_extract(record,'$.choice'),'')='' ORDER BY rowid ASC",
-		args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	byReq := make(map[string][]domain.RequestDecision)
-	for rows.Next() {
-		var rid string
-		var raw []byte
-		if err := rows.Scan(&rid, &raw); err != nil {
-			return nil, err
-		}
-		var dec domain.RequestDecision
-		if err := json.Unmarshal(raw, &dec); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(dec.Choice) != "" {
-			continue
-		}
-		byReq[rid] = append(byReq[rid], dec)
-	}
-	return byReq, rows.Err()
-}
-
 func buildOverviewOpenRequest(
 	req domain.Request,
 	asOf time.Time,
@@ -1108,13 +1360,13 @@ func buildOverviewOpenRequest(
 	assigns []ovAssignment,
 	turns []ovTurn,
 	activeRev, latestRev *OverviewReview,
-	openDecs []domain.RequestDecision,
+	openDecCount int,
 	report *OverviewReport,
 ) OverviewOpenRequest {
 	or := OverviewOpenRequest{
 		ID:             req.ID,
 		ProjectID:      req.ProjectID,
-		Goal:           req.Goal,
+		Goal:           truncateOverviewPreview(req.Goal, overviewGoalPreviewRunes),
 		State:          req.State,
 		ReviewRequired: req.ReviewRequired,
 		CreatedAt:      req.CreatedAt,
@@ -1123,7 +1375,7 @@ func buildOverviewOpenRequest(
 		ActiveReview:   activeRev,
 		LatestReview:   latestRev,
 		Usage:          computeOverviewUsage(turns, asOf),
-		OpenQuestions:  len(openDecs),
+		OpenQuestions:  openDecCount,
 	}
 	if createdAt, err := time.Parse(time.RFC3339Nano, req.CreatedAt); err == nil {
 		el := max(int64(0), asOf.Sub(createdAt).Milliseconds())
@@ -1137,31 +1389,6 @@ func buildOverviewOpenRequest(
 		}
 	}
 
-	for _, dec := range openDecs {
-		el := int64(0)
-		if created, err := time.Parse(time.RFC3339Nano, dec.CreatedAt); err == nil {
-			el = max(int64(0), asOf.Sub(created).Milliseconds())
-		}
-		opts := dec.Options
-		if opts == nil {
-			opts = []string{}
-		}
-		report.OpenQuestions = append(report.OpenQuestions, OverviewQuestion{
-			DecisionID:     dec.ID,
-			ProjectID:      req.ProjectID,
-			RequestID:      req.ID,
-			RequestGoal:    req.Goal,
-			Author:         dec.Author,
-			AuthorModel:    unambiguousAuthorModel(turns, dec.Author),
-			Question:       dec.Question,
-			Scope:          dec.Scope,
-			Options:        opts,
-			Recommendation: dec.Recommendation,
-			CreatedAt:      dec.CreatedAt,
-			ElapsedMS:      el,
-		})
-	}
-
 	hasBlocked := false
 	for _, a := range assigns {
 		switch a.phase {
@@ -1172,12 +1399,14 @@ func buildOverviewOpenRequest(
 		case "blocked":
 			hasBlocked = true
 			or.ActiveBlockers++
-			blk := buildOverviewBlocker(req, a, turns, cards, latestRev, asOf)
-			report.Blockers = append(report.Blockers, blk)
+			if report != nil {
+				blk := buildOverviewBlocker(req, a, turns, cards, latestRev, asOf)
+				report.Blockers = append(report.Blockers, blk)
+			}
 		}
 	}
 	if !hasBlocked && or.Running == nil && activeRev == nil {
-		or.Queued = selectOverviewQueued(assigns, req.State, cards, len(openDecs), asOf)
+		or.Queued = selectOverviewQueued(assigns, req.State, cards, openDecCount, asOf)
 	}
 	return or
 }
@@ -1367,7 +1596,7 @@ func buildOverviewBlocker(
 	b := OverviewBlocker{
 		ProjectID:   req.ProjectID,
 		RequestID:   req.ID,
-		RequestGoal: req.Goal,
+		RequestGoal: truncateOverviewPreview(req.Goal, overviewQuestionPreviewRunes),
 		Participant: a.participant,
 		Role:        role,
 		CardID:      cardID,
@@ -1402,7 +1631,10 @@ func buildOverviewBlocker(
 		b.BlockerKind = classifyOverviewBlockerKind(blkTurn)
 		b.Outcome = blkTurn.outcome
 		b.FailureKind = blkTurn.failureKind
-		b.StopReason = blkTurn.stopReason
+		if blkTurn.stopReason != nil {
+			sr := truncateOverviewPreview(*blkTurn.stopReason, overviewQuestionPreviewRunes)
+			b.StopReason = &sr
+		}
 		ph := blkTurn.phase
 		b.TurnPhase = &ph
 		b.Adapter = blkTurn.adapter
@@ -1473,7 +1705,7 @@ func overviewRoleCard(participant string, cards map[string]ovCardInfo) (role str
 	var title, stage *string
 	if c, ok := cards[participant]; ok {
 		if c.title != "" {
-			t := c.title
+			t := truncateOverviewPreview(c.title, overviewQuestionPreviewRunes)
 			title = &t
 		}
 		if c.state != "" {

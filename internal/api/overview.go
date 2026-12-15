@@ -25,8 +25,66 @@ func parseOverviewIntParam(raw string, minVal, maxVal int, errMsg string) (int, 
 	return v, nil
 }
 
+func parseOverviewInt64Cursor(raw, errMsg string) (int64, error) {
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 1 || strconv.FormatInt(v, 10) != raw {
+		return 0, domain.Invalid(errMsg)
+	}
+	return v, nil
+}
+
+func applyOverviewQueryParam(q *store.OverviewQuery, name, val string) error {
+	switch name {
+	case "open_limit":
+		v, err := parseOverviewIntParam(val, 1, store.MaxOverviewOpenLimit, "open_limit must be between 1 and 500")
+		if err != nil {
+			return err
+		}
+		q.OpenLimit = v
+	case "queue_limit":
+		v, err := parseOverviewIntParam(val, 0, store.MaxOverviewQueueLimit, "queue_limit must be between 0 and 200")
+		if err != nil {
+			return err
+		}
+		q.QueueLimit = v
+		q.OmitQueue = v == 0
+	case "done_limit":
+		v, err := parseOverviewIntParam(val, 0, store.MaxOverviewDoneLimit, "done_limit must be between 0 and 200")
+		if err != nil {
+			return err
+		}
+		q.DoneLimit = v
+	case "question_limit":
+		v, err := parseOverviewIntParam(val, 0, store.MaxOverviewQuestionLimit, "question_limit must be between 0 and 500")
+		if err != nil {
+			return err
+		}
+		q.QuestionLimit = v
+		q.OmitQuestions = v == 0
+	case "open_after":
+		if !store.ValidOverviewCursor(val) {
+			return domain.Invalid("invalid open_after cursor")
+		}
+		q.OpenAfter = val
+	case "question_after":
+		v, err := parseOverviewInt64Cursor(val, "invalid question_after cursor")
+		if err != nil {
+			return err
+		}
+		q.QuestionAfter = v
+	default:
+		return domain.Invalid("unknown overview query parameter")
+	}
+	return nil
+}
+
 func parseOverviewQuery(r *http.Request) (store.OverviewQuery, error) {
-	var q store.OverviewQuery
+	q := store.OverviewQuery{
+		OpenLimit:     store.DefaultOverviewOpenLimit,
+		QueueLimit:    store.DefaultOverviewQueueLimit,
+		DoneLimit:     store.DefaultOverviewDoneLimit,
+		QuestionLimit: store.DefaultOverviewQuestionLimit,
+	}
 	if len(r.Header.Values("X-Artel-Participant")) != 0 || len(r.Header.Values("X-Artel-Claim")) != 0 {
 		return q, &domain.Error{Code: "unauthorized", Message: "owner credential required"}
 	}
@@ -41,26 +99,8 @@ func parseOverviewQuery(r *http.Request) (store.OverviewQuery, error) {
 		if len(values) != 1 || values[0] == "" {
 			return q, domain.Invalid("invalid overview query parameter")
 		}
-		switch name {
-		case "open_limit":
-			v, parseErr := parseOverviewIntParam(values[0], 1, store.MaxOverviewOpenLimit, "open_limit must be between 1 and 500")
-			if parseErr != nil {
-				return q, parseErr
-			}
-			q.OpenLimit = v
-		case "done_limit":
-			v, parseErr := parseOverviewIntParam(values[0], 0, store.MaxOverviewDoneLimit, "done_limit must be between 0 and 200")
-			if parseErr != nil {
-				return q, parseErr
-			}
-			q.DoneLimit = v
-		case "open_after":
-			if !store.ValidOverviewCursor(values[0]) {
-				return q, domain.Invalid("invalid open_after cursor")
-			}
-			q.OpenAfter = values[0]
-		default:
-			return q, domain.Invalid("unknown overview query parameter")
+		if err := applyOverviewQueryParam(&q, name, values[0]); err != nil {
+			return q, err
 		}
 	}
 	return q, nil

@@ -2,10 +2,12 @@
 package tui
 
 import (
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // RedactSecret replaces every occurrence of a known non-empty credential before
@@ -59,6 +61,76 @@ func FormatExactRepr(raw, secret string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
+}
+
+// FormatBashArg returns a Bash-safe literal token ('...' or ANSI-C $'...') that
+// passes the exact UTF-8 bytes of the redacted value to a CLI flag in bash without
+// variable expansion, command substitution, globbing, or trailing-newline stripping.
+func FormatBashArg(raw, secret string) string {
+	redacted := RedactSecret(raw, secret)
+	if !needsBashANSIC(redacted) {
+		return "'" + redacted + "'"
+	}
+	runes := []rune(redacted)
+	var b strings.Builder
+	b.Grow(len(redacted) + 4)
+	b.WriteString("$'")
+	for i, r := range runes {
+		switch {
+		case r == '\'':
+			b.WriteString(`\'`)
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == ' ':
+			prevSpace := i > 0 && runes[i-1] == ' '
+			nextSpace := i+1 < len(runes) && runes[i+1] == ' '
+			if i == 0 || i == len(runes)-1 || prevSpace || nextSpace {
+				b.WriteString(`\x20`)
+			} else {
+				b.WriteByte(' ')
+			}
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case unicode.IsSpace(r), r < 0x20, isStrippedRune(r), !unicode.IsGraphic(r):
+			var buf [utf8.UTFMax]byte
+			n := utf8.EncodeRune(buf[:], r)
+			for j := range n {
+				fmt.Fprintf(&b, `\x%02x`, buf[j])
+			}
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+func needsBashANSIC(s string) bool {
+	if s == "" {
+		return false
+	}
+	runes := []rune(s)
+	for i, r := range runes {
+		switch {
+		case r == '\'':
+			return true
+		case r == ' ':
+			prevSpace := i > 0 && runes[i-1] == ' '
+			nextSpace := i+1 < len(runes) && runes[i+1] == ' '
+			if i == 0 || i == len(runes)-1 || prevSpace || nextSpace {
+				return true
+			}
+		case r == '\n', r == '\r', r == '\t':
+			return true
+		case unicode.IsSpace(r), r < 0x20, isStrippedRune(r), !unicode.IsGraphic(r):
+			return true
+		}
+	}
+	return false
 }
 
 var (

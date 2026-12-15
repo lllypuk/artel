@@ -186,19 +186,38 @@ func classifyHTTPStatus(status int) error {
 	}
 }
 
+// OverviewFetchParams controls bounded pagination for GET /v1/overview.
+type OverviewFetchParams struct {
+	OpenLimit     int
+	QueueLimit    int
+	DoneLimit     int
+	QuestionLimit int
+	OpenAfter     string
+	QuestionAfter int64
+}
+
 // GetOverview fetches one bounded page of the current-state overview via GET /v1/overview
 // without scanning closed request history.
-func (c *Client) GetOverview(ctx context.Context, openLimit, doneLimit int, openAfter string) (store.OverviewReport, error) {
+func (c *Client) GetOverview(ctx context.Context, p OverviewFetchParams) (store.OverviewReport, error) {
 	var rep store.OverviewReport
 	v := url.Values{}
-	if openLimit > 0 {
-		v.Set("open_limit", strconv.Itoa(openLimit))
+	if p.OpenLimit > 0 {
+		v.Set("open_limit", strconv.Itoa(p.OpenLimit))
 	}
-	if doneLimit >= 0 {
-		v.Set("done_limit", strconv.Itoa(doneLimit))
+	if p.QueueLimit >= 0 {
+		v.Set("queue_limit", strconv.Itoa(p.QueueLimit))
 	}
-	if openAfter != "" {
-		v.Set("open_after", openAfter)
+	if p.DoneLimit >= 0 {
+		v.Set("done_limit", strconv.Itoa(p.DoneLimit))
+	}
+	if p.QuestionLimit >= 0 {
+		v.Set("question_limit", strconv.Itoa(p.QuestionLimit))
+	}
+	if p.OpenAfter != "" {
+		v.Set("open_after", p.OpenAfter)
+	}
+	if p.QuestionAfter > 0 {
+		v.Set("question_after", strconv.FormatInt(p.QuestionAfter, 10))
 	}
 	path := "/v1/overview"
 	if encoded := v.Encode(); encoded != "" {

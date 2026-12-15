@@ -278,8 +278,9 @@ func TestOverviewPrioritizesAttentionAndActiveOverNewerTodos(t *testing.T) {
 	seedOverviewTodoRequests(t, st, alphaID, now, 10)
 
 	// With open_limit=5, all 4 older Beta items (2 Tier-1 attention + 2 Tier-2 live executors)
-	// must appear on page 1 ahead of Alpha's 10 newer in_progress and 10 newer todo requests.
-	p1, err := st.Overview(ctx, OverviewQuery{OpenLimit: 5, DoneLimit: 0})
+	// must appear on page 1 ahead of Alpha's 10 newer in_progress requests, while Alpha's
+	// 10 newer todo requests are served independently in the reserved queued_requests slice.
+	p1, err := st.Overview(ctx, OverviewQuery{OpenLimit: 5, QueueLimit: 4, DoneLimit: 0})
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
@@ -287,8 +288,11 @@ func TestOverviewPrioritizesAttentionAndActiveOverNewerTodos(t *testing.T) {
 		t.Fatalf("expected open_truncated=true attention_truncated=false active_truncated=false with cursor, got trunc=%v attnTrunc=%v activeTrunc=%v cursor=%q",
 			p1.OpenTruncated, p1.AttentionTruncated, p1.ActiveTruncated, p1.OpenNextAfter)
 	}
-	if len(p1.OpenQuestions) != 1 || p1.OpenQuestions[0].DecisionID != decID {
-		t.Fatalf("older Beta question crowded out: %+v", p1.OpenQuestions)
+	if !p1.QueuedTruncated || len(p1.QueuedRequests) != 4 {
+		t.Fatalf("expected reserved queued_requests len=4 with queued_truncated=true, got len=%d trunc=%v", len(p1.QueuedRequests), p1.QueuedTruncated)
+	}
+	if len(p1.OpenQuestions) != 1 || p1.OpenQuestions[0].DecisionID != decID || p1.TotalOpenQuestions != 1 {
+		t.Fatalf("older Beta question crowded out: %+v total=%d", p1.OpenQuestions, p1.TotalOpenQuestions)
 	}
 	if len(p1.Blockers) != 1 || p1.Blockers[0].RequestID != blkReqID {
 		t.Fatalf("older Beta blocker crowded out: %+v", p1.Blockers)
@@ -303,9 +307,173 @@ func TestOverviewPrioritizesAttentionAndActiveOverNewerTodos(t *testing.T) {
 		}
 	}
 
-	// Paginate through all remaining pages and confirm total 24 unique open requests.
-	assertOverviewPaginationComplete(t, st, p1.OpenNextAfter, gotIDs, 24)
+	// Paginate through all remaining open_requests (4 Beta + 10 Alpha in_progress = 14 unique).
+	assertOverviewPaginationComplete(t, st, p1.OpenNextAfter, gotIDs, 14)
 	assertOverviewTier1AndTier2Boundary(t, st, runReqID, revReqID)
+}
+
+func seedMaximalOpenQuestions(t *testing.T, st *Store, projID, now string, count int) {
+	t.Helper()
+	ctx := t.Context()
+	bigReqID := uuid.NewV4().String()
+	bigReqRec, _ := json.Marshal(domain.Request{
+		ID: bigReqID, ProjectID: projID, Goal: strings.Repeat("G", 16000), State: "in_progress", Coordinator: domain.Coordinator, CreatedAt: now,
+	})
+	if _, err := st.db.ExecContext(ctx, "INSERT INTO work_requests(id,project_id,record,review_required) VALUES(?,?,?,0)", bigReqID, projID, string(bigReqRec)); err != nil {
+		t.Fatal(err)
+	}
+	opts := make([]string, 32)
+	for i := range opts {
+		opts[i] = fmt.Sprintf("opt-%02d-%s", i, strings.Repeat("O", 1000))
+	}
+	bigQuestion := strings.Repeat("Q", 4096)
+	bigScope := strings.Repeat("S", 4096)
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range count {
+		did := uuid.NewV4().String()
+		decRec, _ := json.Marshal(domain.RequestDecision{
+			ID: did, RequestID: bigReqID, Author: domain.Coordinator, Recipient: domain.RequestOwner,
+			Question: bigQuestion, Scope: bigScope, Options: opts, Recommendation: opts[0], CreatedAt: now,
+		})
+		if _, err := tx.ExecContext(ctx, "INSERT INTO request_decisions(id,request_id,record) VALUES(?,?,?)", did, bigReqID, string(decRec)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertOverviewQuestionPaginationComplete(t *testing.T, st *Store, p1 OverviewReport, wantTotal int, wantDecID string) {
+	t.Helper()
+	seenQ := make(map[string]bool, wantTotal)
+	for _, q := range p1.OpenQuestions {
+		seenQ[q.DecisionID] = true
+	}
+	cursor := p1.QuestionNextAfter
+	for range 10 {
+		if cursor == 0 {
+			break
+		}
+		pg, err := st.Overview(t.Context(), OverviewQuery{OpenLimit: 1, OmitQueue: true, DoneLimit: 0, QuestionLimit: 50, QuestionAfter: cursor})
+		if err != nil {
+			t.Fatalf("question page after=%d: %v", cursor, err)
+		}
+		for _, q := range pg.OpenQuestions {
+			if seenQ[q.DecisionID] {
+				t.Fatalf("duplicate question %s across question_after pages", q.DecisionID)
+			}
+			seenQ[q.DecisionID] = true
+		}
+		cursor = pg.QuestionNextAfter
+	}
+	if cursor != 0 || len(seenQ) != wantTotal || !seenQ[wantDecID] {
+		t.Fatalf("question pagination incomplete: cursor=%d unique=%d hasWant=%v", cursor, len(seenQ), seenQ[wantDecID])
+	}
+}
+
+// TestOverviewManyMaximalQuestionsOnOneRequestStayCompactAndPaginate covers adversarial-2:
+// 105 maximal ~42 KiB open decisions on one request (>4.4 MiB raw) must never blow up
+// GET /v1/overview even with small open_limit, must keep other projects visible, report
+// exact open-question counts, and paginate cleanly via question_after.
+func TestOverviewManyMaximalQuestionsOnOneRequestStayCompactAndPaginate(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "overview_many_q.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	alphaID := seedOverviewProject(t, st, "Alpha", domain.ReviewModeCoordinator)
+	betaID := seedOverviewProject(t, st, "Beta", domain.ReviewModeCoordinator)
+
+	seedMaximalOpenQuestions(t, st, alphaID, now, 105)
+	_, betaDecID := seedOverviewQuestionRequest(t, st, betaID, now)
+	betaRunReqID := seedOverviewRunningACPRequest(t, st, betaID, now)
+
+	p1, err := st.Overview(ctx, OverviewQuery{OpenLimit: 1, OmitQueue: true, DoneLimit: 0, QuestionLimit: 50})
+	if err != nil {
+		t.Fatalf("Overview page 1: %v", err)
+	}
+	encoded, err := json.Marshal(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encoded) > 256*1024 {
+		t.Fatalf("compact overview with 50/106 maximal questions should stay tiny (<256 KiB), got %d bytes", len(encoded))
+	}
+	if p1.TotalOpenQuestions != 106 || !p1.QuestionsTruncated || p1.QuestionNextAfter <= 0 {
+		t.Fatalf("expected total=106 truncated=true next_after>0, got total=%d trunc=%v next=%d", p1.TotalOpenQuestions, p1.QuestionsTruncated, p1.QuestionNextAfter)
+	}
+
+	assertOverviewQuestionPaginationComplete(t, st, p1, 106, betaDecID)
+
+	full, err := st.Overview(ctx, OverviewQuery{OpenLimit: 10, QueueLimit: 10, DoneLimit: 0, QuestionLimit: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullBytes, _ := json.Marshal(full)
+	if len(fullBytes) > 256*1024 {
+		t.Fatalf("full 106-question compact overview should stay <256 KiB, got %d bytes", len(fullBytes))
+	}
+	foundBetaRun := false
+	for _, r := range full.OpenRequests {
+		if r.ID == betaRunReqID && r.Running != nil {
+			foundBetaRun = true
+		}
+	}
+	if !foundBetaRun {
+		t.Fatalf("Beta running agent missing when Alpha has 105 maximal open questions")
+	}
+}
+
+// TestOverviewReservedQueueIndependentOfQuestionsAndInProgress covers adversarial-3:
+// even when open_limit is completely filled by open-question requests (or in_progress
+// requests), queued_requests returns the reserved slice of todo requests with honest
+// queued_truncated rather than hiding the queue behind open_limit.
+func TestOverviewReservedQueueIndependentOfQuestionsAndInProgress(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "overview_queue.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	projID := seedOverviewProject(t, st, "QueueProj", domain.ReviewModeCoordinator)
+	for range 5 {
+		seedOverviewQuestionRequest(t, st, projID, now)
+	}
+	todoIDs := seedOverviewTodoRequests(t, st, projID, now, 1)
+	seedOverviewDoneRequests(t, st, projID, now, 1)
+
+	rep, err := st.Overview(ctx, OverviewQuery{OpenLimit: 5, QueueLimit: 10, DoneLimit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.OpenRequests) != 5 || rep.OpenTruncated {
+		t.Fatalf("expected 5 question open_requests with open_truncated=false, got len=%d trunc=%v", len(rep.OpenRequests), rep.OpenTruncated)
+	}
+	if len(rep.QueuedRequests) != 1 || rep.QueuedRequests[0].ID != todoIDs[0] || rep.QueuedTruncated {
+		t.Fatalf("expected 1 reserved queued todo request with queued_truncated=false, got %+v trunc=%v", rep.QueuedRequests, rep.QueuedTruncated)
+	}
+
+	// Add 10 in_progress and 4 more todo requests: open_limit=5 is saturated, yet queue_limit=3
+	// returns 3 todos with queued_truncated=true.
+	seedOverviewInProgressRequests(t, st, projID, now, 10)
+	seedOverviewTodoRequests(t, st, projID, now, 4)
+	rep2, err := st.Overview(ctx, OverviewQuery{OpenLimit: 5, QueueLimit: 3, DoneLimit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep2.OpenTruncated || len(rep2.QueuedRequests) != 3 || !rep2.QueuedTruncated {
+		t.Fatalf("expected open_truncated=true and 3 queued todos with queued_truncated=true, got openTrunc=%v qLen=%d qTrunc=%v",
+			rep2.OpenTruncated, len(rep2.QueuedRequests), rep2.QueuedTruncated)
+	}
 }
 
 func assertOverviewPaginationComplete(t *testing.T, st *Store, cursor string, gotIDs map[string]bool, wantTotal int) {
@@ -314,7 +482,7 @@ func assertOverviewPaginationComplete(t *testing.T, st *Store, cursor string, go
 		if cursor == "" {
 			break
 		}
-		pg, err := st.Overview(t.Context(), OverviewQuery{OpenLimit: 5, DoneLimit: 0, OpenAfter: cursor})
+		pg, err := st.Overview(t.Context(), OverviewQuery{OpenLimit: 5, OmitQueue: true, DoneLimit: 0, OmitQuestions: true, OpenAfter: cursor})
 		if err != nil {
 			t.Fatalf("page cursor=%s: %v", cursor, err)
 		}

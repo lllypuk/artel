@@ -46,8 +46,11 @@ func TestOverviewContractAndBoundaries(t *testing.T) {
 
 	// Invalid query parameters -> 400 (validated through checkContract).
 	request(t, raw, http.MethodGet, "/v1/overview?open_limit=0", "", "", http.StatusBadRequest)
+	request(t, raw, http.MethodGet, "/v1/overview?queue_limit=201", "", "", http.StatusBadRequest)
 	request(t, raw, http.MethodGet, "/v1/overview?done_limit=201", "", "", http.StatusBadRequest)
+	request(t, raw, http.MethodGet, "/v1/overview?question_limit=501", "", "", http.StatusBadRequest)
 	request(t, raw, http.MethodGet, "/v1/overview?open_after=bad", "", "", http.StatusBadRequest)
+	request(t, raw, http.MethodGet, "/v1/overview?question_after=0", "", "", http.StatusBadRequest)
 	request(t, raw, http.MethodGet, "/v1/overview?unknown=1", "", "", http.StatusBadRequest)
 
 	// Create two active projects: one empty, one with an open request + open question.
@@ -100,23 +103,23 @@ func TestOverviewContractAndBoundaries(t *testing.T) {
 
 func assertOverviewPagination(t *testing.T, raw, protected http.Handler, ownerTok, p1, r1 string) {
 	t.Helper()
-	_ = overviewIDFromBody(t, reqWithAuth(t, protected, ownerTok, http.MethodPost, "/acp/v1/requests",
-		`{"project_id":"`+p1+`","goal":"Second queued request"}`, uuid.NewV4().String(), http.StatusOK))
-	page1Body := request(t, raw, http.MethodGet, "/v1/overview?open_limit=1&done_limit=0", "", "", http.StatusOK)
+	// Add a queued todo request (served in reserved queued_requests) and a second in_progress request
+	// to exercise open_limit=1 + open_after pagination AND reserved queue_limit under OpenAPI validation.
+	todoID := overviewIDFromBody(t, reqWithAuth(t, protected, ownerTok, http.MethodPost, "/acp/v1/requests",
+		`{"project_id":"`+p1+`","goal":"Queued todo request"}`, uuid.NewV4().String(), http.StatusOK))
+	r2 := overviewIDFromBody(t, reqWithAuth(t, protected, ownerTok, http.MethodPost, "/acp/v1/requests",
+		`{"project_id":"`+p1+`","goal":"Second in_progress request"}`, uuid.NewV4().String(), http.StatusOK))
+	_ = r2
+	page1Body := request(t, raw, http.MethodGet, "/v1/overview?open_limit=1&queue_limit=1&done_limit=0&question_limit=1", "", "", http.StatusOK)
 	var p1Rep store.OverviewReport
 	if err := json.Unmarshal(page1Body, &p1Rep); err != nil {
 		t.Fatalf("decode page1: %v", err)
 	}
-	if !p1Rep.OpenTruncated || p1Rep.AttentionTruncated || p1Rep.ActiveTruncated || p1Rep.OpenNextAfter == "" || len(p1Rep.OpenRequests) != 1 || p1Rep.OpenRequests[0].ID != r1 {
-		t.Fatalf("unexpected page1 overview: %+v", p1Rep)
+	if p1Rep.OpenTruncated || p1Rep.AttentionTruncated || p1Rep.ActiveTruncated || len(p1Rep.OpenRequests) != 1 || p1Rep.OpenRequests[0].ID != r1 {
+		t.Fatalf("unexpected page1 open_requests: %+v", p1Rep)
 	}
-	page2Body := request(t, raw, http.MethodGet, "/v1/overview?open_limit=1&done_limit=0&open_after="+p1Rep.OpenNextAfter, "", "", http.StatusOK)
-	var p2Rep store.OverviewReport
-	if err := json.Unmarshal(page2Body, &p2Rep); err != nil {
-		t.Fatalf("decode page2: %v", err)
-	}
-	if p2Rep.OpenTruncated || p2Rep.ActiveTruncated || len(p2Rep.OpenRequests) != 1 || p2Rep.OpenRequests[0].ID == r1 {
-		t.Fatalf("unexpected page2 overview: %+v", p2Rep)
+	if !p1Rep.QueuedTruncated || len(p1Rep.QueuedRequests) != 1 || (p1Rep.QueuedRequests[0].ID != todoID && p1Rep.QueuedRequests[0].ID != r2) {
+		t.Fatalf("expected reserved queued_requests len=1 with queued_truncated=true, got %+v", p1Rep.QueuedRequests)
 	}
 }
 

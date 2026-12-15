@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -132,8 +133,8 @@ func TestOverviewPathNoFullStatsScanAndShowsActiveReview(t *testing.T) {
 			OpenQuestions: []store.OverviewQuestion{
 				{
 					DecisionID: decID, ProjectID: projID, RequestID: askReq, RequestGoal: "Ждёт решения",
-					Author: domain.Coordinator, AuthorModel: nil, Question: "Выбор?", Scope: "UI",
-					Options: []string{"A", "B"}, Recommendation: "A", CreatedAt: "2026-12-15T19:58:10Z", ElapsedMS: 10_000,
+					Author: domain.Coordinator, AuthorModel: nil, Question: "Выбор?",
+					CreatedAt: "2026-12-15T19:58:10Z", ElapsedMS: 10_000,
 				},
 			},
 			DoneRequests:  []store.OverviewDoneRequest{},
@@ -270,7 +271,7 @@ func TestOptionDisambiguationAndPreWrapSecretRedaction(t *testing.T) {
 	}
 	wide := strings.Join(RenderPlainLines(s, 110, 40, time.Now()), "\n")
 	for _, want := range []string{
-		`Внешние кавычки "…" обозначают точные границы значения`,
+		`Отображение: внешние кавычки "…"`,
 		`1. "yes"`,
 		`2. "yes\x20" [рекомендовано]`,
 		`3. "\"yes \""`,
@@ -432,7 +433,7 @@ func TestOverviewBackoffAndPaginationRecoverFromOversizedPayload(t *testing.T) {
 					{ID: req1, ProjectID: projID, Goal: "Первый вопрос", State: "in_progress", CreatedAt: "2026-12-15T19:00:00Z", OpenQuestions: 1},
 				},
 				OpenQuestions: []store.OverviewQuestion{
-					{DecisionID: dec1, ProjectID: projID, RequestID: req1, RequestGoal: "Первый вопрос", Author: domain.Coordinator, Question: "Q1?", Options: []string{"A", "B"}, Recommendation: "A", CreatedAt: "2026-12-15T19:01:00Z"},
+					{DecisionID: dec1, ProjectID: projID, RequestID: req1, RequestGoal: "Первый вопрос", Author: domain.Coordinator, Question: "Q1?", CreatedAt: "2026-12-15T19:01:00Z"},
 				},
 				DoneRequests:       []store.OverviewDoneRequest{},
 				Blockers:           []store.OverviewBlocker{},
@@ -453,7 +454,7 @@ func TestOverviewBackoffAndPaginationRecoverFromOversizedPayload(t *testing.T) {
 					{ID: req2, ProjectID: projID, Goal: "Второй вопрос", State: "in_progress", CreatedAt: "2026-12-15T18:00:00Z", OpenQuestions: 1},
 				},
 				OpenQuestions: []store.OverviewQuestion{
-					{DecisionID: dec2, ProjectID: projID, RequestID: req2, RequestGoal: "Второй вопрос", Author: domain.Coordinator, Question: "Q2?", Options: []string{"X", "Y"}, Recommendation: "X", CreatedAt: "2026-12-15T18:01:00Z"},
+					{DecisionID: dec2, ProjectID: projID, RequestID: req2, RequestGoal: "Второй вопрос", Author: domain.Coordinator, Question: "Q2?", CreatedAt: "2026-12-15T18:01:00Z"},
 				},
 				DoneRequests:       []store.OverviewDoneRequest{},
 				Blockers:           []store.OverviewBlocker{},
@@ -686,7 +687,7 @@ func TestOverviewContinuesPastExactQuestionPageBoundaryForLiveExecutor(t *testin
 		rid := "00000000-0000-4000-8000-" + strings.Repeat("0", 12-len(strconv.Itoa(i+1))) + strconv.Itoa(i+1)
 		did := "10000000-0000-4000-8000-" + strings.Repeat("0", 12-len(strconv.Itoa(i+1))) + strconv.Itoa(i+1)
 		page1Reqs[i] = store.OverviewOpenRequest{ID: rid, ProjectID: projID, Goal: "Q", State: "in_progress", CreatedAt: "2026-12-15T19:00:00Z", OpenQuestions: 1}
-		page1Qs[i] = store.OverviewQuestion{DecisionID: did, ProjectID: projID, RequestID: rid, RequestGoal: "Q", Author: domain.Coordinator, Question: "?", Options: []string{"A", "B"}, Recommendation: "A", CreatedAt: "2026-12-15T19:00:00Z"}
+		page1Qs[i] = store.OverviewQuestion{DecisionID: did, ProjectID: projID, RequestID: rid, RequestGoal: "Q", Author: domain.Coordinator, Question: "?", CreatedAt: "2026-12-15T19:00:00Z"}
 	}
 	var page2Hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -753,5 +754,147 @@ func TestOverviewContinuesPastExactQuestionPageBoundaryForLiveExecutor(t *testin
 	}
 	if !foundRunner {
 		t.Fatalf("live running agent on page 2 was hidden past exact 200-question boundary")
+	}
+}
+
+// TestFormatBashArgExactBytesInRealBash covers adversarial-1:
+// verifies by invoking actual bash that FormatBashArg passes the exact original bytes
+// as a CLI argument for trailing/leading/repeated spaces, literal escape sequences
+// (like "yes\x20"), quotes, backslashes, trailing newlines, shell metacharacters
+// ($HOME, $(...), backticks, globs) without executing them, NBSP, dashes, and Cyrillic,
+// while still redacting a known owner secret.
+func TestFormatBashArgExactBytesInRealBash(t *testing.T) {
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available in PATH")
+	}
+	cases := []string{
+		"yes",
+		"yes ",
+		" yes",
+		`yes\x20`,
+		`yes\x20 `,
+		`"yes "`,
+		`"yes " `,
+		"foo bar",
+		"foo  bar",
+		"foo\tbar",
+		"line1\nline2\n",
+		"it's $HOME $(echo PWNED) `echo PWNED` *",
+		`a\b\n\t`,
+		"foo\u00a0bar",
+		"-n",
+		"--help",
+		"Компактный JSON",
+	}
+	for _, want := range cases {
+		arg := FormatBashArg(want, "")
+		// #nosec G204 -- Intentional bash evaluation of generated --choice=<arg> literal in isolated test.
+		cmd := exec.CommandContext(t.Context(), bashPath, "-c", `printf -- '%s' --choice=`+arg)
+		out, runErr := cmd.Output()
+		if runErr != nil {
+			t.Fatalf("bash failed for %q (arg=%s): %v", want, arg, runErr)
+		}
+		got, hasPrefix := strings.CutPrefix(string(out), "--choice=")
+		if !hasPrefix || got != want {
+			t.Fatalf("bash bytes mismatch for %q (arg=%s): got %x (%q), want %x (%q)", want, arg, []byte(got), got, []byte(want), want)
+		}
+	}
+
+	const secret = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	redactedArg := FormatBashArg("prefix "+secret+" ", secret)
+	if strings.Contains(redactedArg, secret) || !strings.Contains(redactedArg, "[СКРЫТО]") {
+		t.Fatalf("FormatBashArg leaked secret: %q", redactedArg)
+	}
+}
+
+// TestOverviewQuestionPaginationAndReservedQueuePast200Questions covers adversarial-2
+// and adversarial-3 on the TUI client and renderer:
+// 1. FetchOverview paginates question_after across pages and merges all open questions.
+// 2. Reserved queued_requests stays visible even when 200 questions fill open_requests.
+// 3. QueuedTruncated renders honest truncation labels and never false "ОЧЕРЕДЬ (0)" / "Очередь пуста.".
+func TestOverviewQuestionPaginationAndReservedQueuePast200Questions(t *testing.T) {
+	const (
+		projID  = "11111111-1111-4111-8111-111111111111"
+		todoReq = "77777777-7777-4777-8777-777777777777"
+		q2ID    = "88888888-8888-4888-8888-888888888888"
+	)
+	page1Reqs := make([]store.OverviewOpenRequest, store.DefaultOverviewOpenLimit)
+	for i := range store.DefaultOverviewOpenLimit {
+		rid := "00000000-0000-4000-8000-" + strings.Repeat("0", 12-len(strconv.Itoa(i+1))) + strconv.Itoa(i+1)
+		page1Reqs[i] = store.OverviewOpenRequest{ID: rid, ProjectID: projID, Goal: "Q", State: "in_progress", CreatedAt: "2026-12-15T19:00:00Z", OpenQuestions: 1}
+	}
+	var qPage2Hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		qAfter := r.URL.Query().Get("question_after")
+		if qAfter == "" {
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf:               "2026-12-15T20:00:00Z",
+				Projects:           []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 201, OpenQuestionCount: 2}},
+				OpenRequests:       page1Reqs,
+				QueuedRequests:     []store.OverviewOpenRequest{{ID: todoReq, ProjectID: projID, Goal: "Задача в очереди за 200 вопросами", State: "todo", CreatedAt: "2026-12-15T18:00:00Z"}},
+				DoneRequests:       []store.OverviewDoneRequest{{ID: "66666666-6666-4666-8666-666666666666", ProjectID: projID, Goal: "Готово", State: "done", CreatedAt: "2026-12-15T17:00:00Z"}},
+				OpenQuestions:      []store.OverviewQuestion{{DecisionID: "55555555-5555-4555-8555-555555555555", ProjectID: projID, RequestID: page1Reqs[0].ID, RequestGoal: "Q", Author: domain.Coordinator, Question: "Q1?", CreatedAt: "2026-12-15T19:00:00Z"}},
+				Blockers:           []store.OverviewBlocker{},
+				TotalOpenQuestions: 2,
+				QuestionsTruncated: true,
+				QuestionNextAfter:  42,
+				QueuedTruncated:    true,
+			})
+			return
+		}
+		if qAfter == "42" {
+			qPage2Hits.Add(1)
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf:               "2026-12-15T20:00:01Z",
+				Projects:           []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 201, OpenQuestionCount: 2}},
+				OpenRequests:       []store.OverviewOpenRequest{},
+				QueuedRequests:     []store.OverviewOpenRequest{},
+				DoneRequests:       []store.OverviewDoneRequest{},
+				OpenQuestions:      []store.OverviewQuestion{{DecisionID: q2ID, ProjectID: projID, RequestID: page1Reqs[1].ID, RequestGoal: "Q", Author: domain.Coordinator, Question: "Q2?", CreatedAt: "2026-12-15T19:01:00Z"}},
+				Blockers:           []store.OverviewBlocker{},
+				TotalOpenQuestions: 2,
+				QuestionsTruncated: false,
+			})
+			return
+		}
+		http.Error(w, "unexpected question_after", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	snap, err := client.FetchOverview(context.Background())
+	if err != nil {
+		t.Fatalf("FetchOverview: %v", err)
+	}
+	if qPage2Hits.Load() != 1 || snap.TotalQuestions != 2 || len(snap.Attention) != 2 {
+		t.Fatalf("expected question_after page 2 merged into 2 questions, got hits=%d total=%d attn=%d", qPage2Hits.Load(), snap.TotalQuestions, len(snap.Attention))
+	}
+	if len(snap.QueuedRequests) != 1 || snap.QueuedRequests[0].RequestID != todoReq || !snap.QueuedTruncated {
+		t.Fatalf("reserved todo behind 200 questions lost: %+v trunc=%v", snap.QueuedRequests, snap.QueuedTruncated)
+	}
+
+	// Render with QueuedTruncated=true and 1 visible row -> must show "ОЧЕРЕДЬ (1+, показана часть)".
+	s := NewState(srv.URL)
+	s.ApplySnapshot(snap, nil)
+	s.SelectedKey = "req:" + todoReq
+	rendered := strings.Join(RenderPlainLines(s, 100, 30, time.Now()), "\n")
+	if !strings.Contains(rendered, "ОЧЕРЕДЬ (1+, показана часть)") || !strings.Contains(rendered, "Задача в очереди за 200 вопросами") {
+		t.Fatalf("expected truncated queue header and todo row:\n%s", rendered)
+	}
+
+	// Render with QueuedTruncated=true and 0 visible rows -> must NOT show false "ОЧЕРЕДЬ (0)" or "Очередь пуста.".
+	snap.QueuedRequests = nil
+	s.ApplySnapshot(snap, nil)
+	s.SelectedKey = "toggle:done"
+	renderedEmptyTrunc := strings.Join(RenderPlainLines(s, 100, 30, time.Now()), "\n")
+	if strings.Contains(renderedEmptyTrunc, "ОЧЕРЕДЬ (0)") || strings.Contains(renderedEmptyTrunc, "Очередь пуста.") || !strings.Contains(renderedEmptyTrunc, "ОЧЕРЕДЬ (усечена)") {
+		t.Fatalf("truncated empty queue showed false zero:\n%s", renderedEmptyTrunc)
 	}
 }
