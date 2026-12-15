@@ -31,25 +31,26 @@ func migrateRequests(ctx context.Context, tx *sql.Tx, version int) error {
 }
 
 type RequestInput struct {
-	CardVersions    []string `json:"card_versions,omitempty"`
-	ProjectID       string   `json:"project_id,omitempty"`
-	Goal            string   `json:"goal,omitempty"`
-	Title           string   `json:"title,omitempty"`
-	DependsOn       []string `json:"depends_on,omitempty"`
-	State           string   `json:"state,omitempty"`
-	ExpectedVersion int64    `json:"expected_version,omitempty"`
-	Revision        string   `json:"revision,omitempty"`
-	Verification    string   `json:"verification,omitempty"`
-	Summary         string   `json:"summary,omitempty"`
-	RetryOf         string   `json:"retry_of,omitempty"`
-	Reason          string   `json:"reason,omitempty"`
-	Recipient       string   `json:"recipient,omitempty"`
-	Text            string   `json:"text,omitempty"`
-	Question        string   `json:"question,omitempty"`
-	Options         []string `json:"options,omitempty"`
-	Recommendation  string   `json:"recommendation,omitempty"`
-	Scope           string   `json:"scope,omitempty"`
-	Choice          string   `json:"choice,omitempty"`
+	CardVersions    []string                     `json:"card_versions,omitempty"`
+	ProjectID       string                       `json:"project_id,omitempty"`
+	Goal            string                       `json:"goal,omitempty"`
+	Title           string                       `json:"title,omitempty"`
+	DependsOn       []string                     `json:"depends_on,omitempty"`
+	State           string                       `json:"state,omitempty"`
+	ExpectedVersion int64                        `json:"expected_version,omitempty"`
+	Revision        string                       `json:"revision,omitempty"`
+	Verification    string                       `json:"verification,omitempty"`
+	Summary         string                       `json:"summary,omitempty"`
+	RetryOf         string                       `json:"retry_of,omitempty"`
+	Reason          string                       `json:"reason,omitempty"`
+	Recipient       string                       `json:"recipient,omitempty"`
+	Text            string                       `json:"text,omitempty"`
+	Question        string                       `json:"question,omitempty"`
+	Options         []string                     `json:"options,omitempty"`
+	Recommendation  string                       `json:"recommendation,omitempty"`
+	Scope           string                       `json:"scope,omitempty"`
+	Choice          string                       `json:"choice,omitempty"`
+	DeliveryLimit   *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
 }
 
 // RequestTarget selects an operation and its authenticated logical actor. The
@@ -511,28 +512,38 @@ func (t *requestTx) mutate(in RequestInput) (any, error) {
 	return t.mutateWithGuard(in, nil)
 }
 
+func (t *requestTx) createRequest(in RequestInput) (any, error) {
+	if !observerUUID(in.ProjectID) || !validResultText(in.Goal, 16384, true) {
+		return nil, domain.Invalid("project and goal required")
+	}
+	if err := t.writableProject(in.ProjectID); err != nil {
+		return nil, err
+	}
+	mode, err := projectReviewModeTx(t.ctx, t.tx, in.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	r := domain.Request{
+		ID:             uuid.NewV4().String(),
+		ProjectID:      in.ProjectID,
+		Goal:           in.Goal,
+		State:          "todo",
+		Coordinator:    domain.Coordinator,
+		ReviewRequired: mode == domain.ReviewModeRevmux,
+		CreatedAt:      t.now,
+	}
+	if err := t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID); err != nil {
+		return nil, err
+	}
+	if err := applyCreateRequestDeliveryLimitTx(t.ctx, t.tx, r.ID, r.ProjectID, in.DeliveryLimit, t.now); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
 func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if t.Action == "create" {
-		if !observerUUID(in.ProjectID) || !validResultText(in.Goal, 16384, true) {
-			return nil, domain.Invalid("project and goal required")
-		}
-		if err := t.writableProject(in.ProjectID); err != nil {
-			return nil, err
-		}
-		mode, err := projectReviewModeTx(t.ctx, t.tx, in.ProjectID)
-		if err != nil {
-			return nil, err
-		}
-		r := domain.Request{
-			ID:             uuid.NewV4().String(),
-			ProjectID:      in.ProjectID,
-			Goal:           in.Goal,
-			State:          "todo",
-			Coordinator:    domain.Coordinator,
-			ReviewRequired: mode == domain.ReviewModeRevmux,
-			CreatedAt:      t.now,
-		}
-		return r, t.write("INSERT INTO work_requests(record,id,project_id) VALUES(?,?,?)", r, r.ID, r.ProjectID)
+		return t.createRequest(in)
 	}
 	if err := t.writableProject(t.request.ProjectID); err != nil {
 		return nil, err

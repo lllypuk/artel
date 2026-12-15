@@ -182,6 +182,35 @@ func (w *RequestWorkspaces) FinishVerifiedReview(
 	return nil, verified.WithLockedTip(ctx, apply)
 }
 
+// WithVerifiedDeliveryTarget serializes live Git worktree and verified-revision
+// validation under the project lock and invokes apply while holding the branch
+// tip lock so the revision cannot change between verification and write-ahead
+// persistence.
+func (w *RequestWorkspaces) WithVerifiedDeliveryTarget(
+	ctx context.Context,
+	ws store.RequestWorkspace,
+	headRevision string,
+	cards []domain.VerifiedCard,
+	apply func(worktree.VerifiedWorkspace) error,
+) error {
+	unlock, err := w.lockPath(ctx, ws.ProjectRoot)
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	cardRevs := make([]string, len(cards))
+	for i, c := range cards {
+		cardRevs[i] = c.Revision
+	}
+	verified, err := w.manager.ValidateCloseRevisions(ctx, ws, headRevision, cardRevs)
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	return MapWorkspaceAPIError(verified.WithLockedTip(ctx, func() error {
+		return apply(verified)
+	}))
+}
+
 // MutateRequest executes a request API mutation, preserving authorization and
 // receipt replay before Git side effects and enforcing worktree preparation and
 // revision validation for start, move, request-review, and close.

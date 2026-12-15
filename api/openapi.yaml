@@ -34,6 +34,7 @@ paths:
               properties:
                 project_id: {$ref: '#/components/schemas/UUID'}
                 goal: {type: string}
+                delivery_limit: {$ref: '#/components/schemas/RequestDeliveryLimit'}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -202,6 +203,104 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/WorkOutcome'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/delivery-policy:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: getRequestDeliveryPolicy
+      description: Owner-only diagnostics for a request's effective delivery policy (live project policy intersected with request narrowing bounds and clamped stale permissions).
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Effective request delivery policy diagnostics
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestDeliveryPolicy'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: setRequestDeliveryPolicy
+      description: Owner-only narrowing of per-request delivery bounds. Cannot expand current project permissions.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SetDeliveryPolicyRequest'}
+      responses:
+        '200':
+          description: Updated effective request delivery policy
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestDeliveryPolicy'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/deliveries:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: listRevisionDeliveries
+      description: Owner-only paginated list of durable revision delivery outcomes for a request.
+      security: [{owner: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+      responses:
+        '200':
+          description: Durable revision delivery page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RevisionDeliveryPage'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: deliverRequestRevision
+      description: Owner-only delivery gate for a closed request's verified Git revision. Re-checks live effective policy, verified revision integrity, and duplicate/unknown fences immediately before target invocation; fails closed in local-only mode when no external target is enabled.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeliverRevisionRequest'}
+      responses:
+        '200':
+          description: Recorded durable revision delivery outcome
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RevisionDelivery'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/deliveries/{delivery}:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/RevisionDeliveryID'}]
+    get:
+      operationId: getRevisionDelivery
+      description: Owner-only inspection of one durable revision delivery record, its attempts, and recovery guide when uncertain.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Revision delivery details and attempts
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RevisionDeliveryDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/deliveries/{delivery}/resolve:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/RevisionDeliveryID'}]
+    post:
+      operationId: resolveRevisionDelivery
+      description: Owner-only manual reconciliation of an unknown revision delivery outcome after external verification.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveRevisionDeliveryRequest'}
+      responses:
+        '200':
+          description: Reconciled revision delivery record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RevisionDelivery'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/credentials/{participant}:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}, {$ref: '#/components/parameters/WorkParticipantID'}]
@@ -1278,6 +1377,35 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProjectReadiness'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/projects/{id}/delivery-policy:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      operationId: getProjectDeliveryPolicy
+      summary: Inspect owner-configured project delivery boundary permissions (owner only)
+      responses:
+        '200':
+          description: Project delivery policy (local-only by default)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectDeliveryPolicy'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: setProjectDeliveryPolicy
+      summary: Update owner-configured project delivery boundary permissions (owner only)
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SetDeliveryPolicyRequest'}
+      responses:
+        '200':
+          description: Updated project delivery policy
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectDeliveryPolicy'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects/{id}/tasks:
     parameters: [{$ref: '#/components/parameters/ID'}]
     post:
@@ -1679,6 +1807,7 @@ components:
     WorkCardID: {name: card, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkDecisionID: {name: decision, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkReviewID: {name: review, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    RevisionDeliveryID: {name: delivery, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkNotificationID: {name: notification, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkNotificationAttemptID: {name: attempt, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     BlockReactionBindingID: {name: binding, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -3766,3 +3895,157 @@ components:
         occurred_at: {type: string, format: date-time}
         review: {$ref: '#/components/schemas/BlockReactionReviewContext'}
         acp: {$ref: '#/components/schemas/BlockReactionACPContext'}
+    DeliveryAction:
+      type: string
+      enum: [publish_branch, create_pull_request, merge_target_branch, release]
+    DeliveryPermissions:
+      type: object
+      additionalProperties: false
+      required: [publish_branch, create_pull_request, merge_target_branch, release]
+      properties:
+        publish_branch: {type: boolean}
+        create_pull_request: {type: boolean}
+        merge_target_branch: {type: boolean}
+        release: {type: boolean}
+    RequestDeliveryLimit:
+      type: object
+      additionalProperties: false
+      properties:
+        publish_branch: {type: boolean}
+        create_pull_request: {type: boolean}
+        merge_target_branch: {type: boolean}
+        release: {type: boolean}
+    SetDeliveryPolicyRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {type: integer, minimum: 0}
+        publish_branch: {type: boolean}
+        create_pull_request: {type: boolean}
+        merge_target_branch: {type: boolean}
+        release: {type: boolean}
+    ProjectDeliveryPolicy:
+      type: object
+      additionalProperties: false
+      required: [project_id, permissions, version, runtime_external_delivery_enabled, runtime_delivery_scope]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        permissions: {$ref: '#/components/schemas/DeliveryPermissions'}
+        version: {type: integer, minimum: 0}
+        updated_at: {type: string, format: date-time}
+        runtime_external_delivery_enabled: {type: boolean}
+        runtime_delivery_scope: {type: string, enum: [local_verified_git_revision]}
+    RequestDeliveryPolicy:
+      type: object
+      additionalProperties: false
+      required: [request_id, project_id, project_policy, project_policy_version, request_limit, request_limit_version, effective, clamped_by_project, runtime_external_delivery_enabled, runtime_delivery_scope]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        project_policy: {$ref: '#/components/schemas/DeliveryPermissions'}
+        project_policy_version: {type: integer, minimum: 0}
+        request_limit: {$ref: '#/components/schemas/RequestDeliveryLimit'}
+        request_limit_version: {type: integer, minimum: 0}
+        effective: {$ref: '#/components/schemas/DeliveryPermissions'}
+        clamped_by_project:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryAction'}
+        updated_at: {type: string, format: date-time}
+        runtime_external_delivery_enabled: {type: boolean}
+        runtime_delivery_scope: {type: string, enum: [local_verified_git_revision]}
+    DeliverRevisionRequest:
+      type: object
+      additionalProperties: false
+      required: [action, revision]
+      properties:
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    ResolveRevisionDeliveryRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version, resolution, reason]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+        resolution: {type: string, enum: [confirm_succeeded, confirm_not_applied]}
+        reason: {type: string, minLength: 1, maxLength: 1024}
+        external_ref: {type: string, maxLength: 256}
+    RevisionDelivery:
+      type: object
+      additionalProperties: false
+      required: [seq, id, request_id, project_id, action, verified_revision, base_revision, branch, state, version, attempt_count, project_policy_version, request_limit_version, created_at, updated_at, finished_at, resolved_at]
+      properties:
+        seq: {type: integer, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+        verified_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        branch: {type: string, minLength: 1}
+        state: {type: string, enum: [in_progress, succeeded, unknown, not_applied]}
+        version: {$ref: '#/components/schemas/Version'}
+        attempt_count: {type: integer, minimum: 0}
+        active_attempt_id: {$ref: '#/components/schemas/UUID'}
+        project_policy_version: {type: integer, minimum: 0}
+        request_limit_version: {type: integer, minimum: 0}
+        external_ref: {type: string}
+        outcome_summary: {type: string}
+        unknown_reason: {type: string, enum: [response_lost, timeout, interrupted, daemon_restart, ambiguous_error]}
+        failure_reason: {type: string}
+        resolution: {type: string, enum: [confirm_succeeded, confirm_not_applied]}
+        resolution_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        finished_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
+    RevisionDeliveryAttempt:
+      type: object
+      additionalProperties: false
+      required: [id, delivery_id, attempt_number, state, started_at, finished_at, resolved_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        delivery_id: {$ref: '#/components/schemas/UUID'}
+        attempt_number: {type: integer, minimum: 1}
+        state: {type: string, enum: [in_progress, succeeded, unknown, not_applied]}
+        external_ref: {type: string}
+        failure_reason: {type: string}
+        unknown_reason: {type: string, enum: [response_lost, timeout, interrupted, daemon_restart, ambiguous_error]}
+        started_at: {type: string, format: date-time}
+        finished_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolution: {type: string, enum: [confirm_succeeded, confirm_not_applied]}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
+    RevisionDeliveryRecoveryGuide:
+      type: object
+      additionalProperties: false
+      required: [state, action, verify_revision, verify_branch, steps]
+      properties:
+        state: {type: string, enum: [in_progress, unknown]}
+        unknown_reason: {type: string}
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+        verify_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        verify_branch: {type: string}
+        steps:
+          type: array
+          items: {type: string}
+    RevisionDeliveryDetail:
+      type: object
+      additionalProperties: false
+      required: [delivery, attempts]
+      properties:
+        delivery: {$ref: '#/components/schemas/RevisionDelivery'}
+        attempts:
+          type: array
+          items: {$ref: '#/components/schemas/RevisionDeliveryAttempt'}
+        recovery: {$ref: '#/components/schemas/RevisionDeliveryRecoveryGuide'}
+    RevisionDeliveryPage:
+      type: object
+      additionalProperties: false
+      required: [instance_id, deliveries, next_after, has_more]
+      properties:
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        deliveries:
+          type: array
+          items: {$ref: '#/components/schemas/RevisionDelivery'}
+        next_after: {type: integer, minimum: 0}
+        has_more: {type: boolean}

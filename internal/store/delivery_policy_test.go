@@ -1,0 +1,264 @@
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"slices"
+	"testing"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+func boolVal(v bool) *bool { return &v }
+
+func setupClosedDeliveryRequest(t *testing.T, s *Store, goal string) (projectID, requestID, verifiedRev string, ws RequestWorkspace) {
+	t.Helper()
+	proj, _ := seed(t, s)
+	projectID = proj.ID
+	res, err := s.MutateRequest(t.Context(), RequestTarget{Action: "create", Actor: domain.RequestOwner}, uuid.NewV4().String(), RequestInput{
+		ProjectID: projectID,
+		Goal:      goal,
+	})
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(res.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	baseRev := "1111111111111111111111111111111111111111"
+	verifiedRev = "2222222222222222222222222222222222222222"
+	if _, _, err = s.PinRequestWorkspace(t.Context(), RequestWorkspace{
+		RequestID:     req.ID,
+		ProjectRoot:   proj.RootPath,
+		RepoCommonDir: filepath.Join(proj.RootPath, ".git"),
+		BaseRevision:  baseRev,
+		Branch:        RequestWorkspaceBranchPrefix + req.ID,
+		WorktreePath:  "/tmp/worktrees/" + req.ID,
+		State:         RequestWorkspaceBinding,
+	}); err != nil {
+		t.Fatalf("pin workspace: %v", err)
+	}
+	ws, err = s.MarkRequestWorkspaceReady(t.Context(), req.ID, RequestWorkspaceIdentity{
+		WorktreeDev: "1", WorktreeIno: "2", GitFileDev: "1", GitFileIno: "3", AdminGitDir: filepath.Join(proj.RootPath, ".git", "worktrees", req.ID), AdminMarker: uuid.NewV4().String(),
+	})
+	if err != nil {
+		t.Fatalf("mark workspace ready: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "start", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatalf("start request: %v", err)
+	}
+	cardRes, err := s.MutateRequest(t.Context(), RequestTarget{Action: "add-card", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{Title: "Implement change"})
+	if err != nil {
+		t.Fatalf("add card: %v", err)
+	}
+	var card domain.RequestCard
+	if err := json.Unmarshal(cardRes.Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: 1}); err != nil {
+		t.Fatalf("dev start: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: card.ID, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "review", ExpectedVersion: 2, Revision: verifiedRev}); err != nil {
+		t.Fatalf("dev submit: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "move", Actor: domain.Coordinator, RequestID: req.ID, CardID: card.ID}, uuid.NewV4().String(), RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified"}); err != nil {
+		t.Fatalf("coord accept: %v", err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{Action: "close", Actor: domain.Coordinator, RequestID: req.ID}, uuid.NewV4().String(), RequestInput{
+		Revision:     verifiedRev,
+		Verification: "all tests pass",
+		Summary:      "Implemented verified local revision.",
+	}); err != nil {
+		t.Fatalf("close request: %v", err)
+	}
+	return projectID, req.ID, verifiedRev, ws
+}
+
+func assertPrepareForbidden(t *testing.T, s *Store, requestID, verifiedRev string, actions ...domain.DeliveryAction) {
+	t.Helper()
+	for _, action := range actions {
+		_, err := s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
+			RequestID:        requestID,
+			Action:           action,
+			ExpectedRevision: verifiedRev,
+		})
+		var dErr *domain.Error
+		if !errors.As(err, &dErr) || dErr.Code != "forbidden" {
+			t.Fatalf("action %s: expected forbidden, got %v", action, err)
+		}
+	}
+}
+
+func assertBeginRejected(t *testing.T, s *Store, in BeginRevisionDeliveryInput, wantCode string) {
+	t.Helper()
+	_, err := s.BeginRevisionDelivery(t.Context(), in)
+	var dErr *domain.Error
+	if !errors.As(err, &dErr) || dErr.Code != wantCode {
+		t.Fatalf("begin %s: expected %s, got %v", in.Action, wantCode, err)
+	}
+}
+
+func TestDeliveryPolicyDefaultsNarrowingAndRevocationClamping(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Goal text explicitly asking for push/PR/merge/release must never widen permissions.
+	projectID, requestID, verifiedRev, _ := setupClosedDeliveryRequest(t, s, "Push branch, open PR, merge to main and publish release immediately")
+
+	projPol, err := s.ProjectDeliveryPolicy(t.Context(), projectID)
+	if err != nil || !projPol.Permissions.IsLocalOnly() || projPol.Version != 0 || projPol.RuntimeExternalDeliveryEnabled {
+		t.Fatalf("expected local-only default project policy, got %+v err=%v", projPol, err)
+	}
+	reqPol, err := s.RequestDeliveryPolicy(t.Context(), requestID)
+	if err != nil || !reqPol.Effective.IsLocalOnly() {
+		t.Fatalf("goal text must not widen effective permissions: %+v err=%v", reqPol, err)
+	}
+
+	assertPrepareForbidden(t, s, requestID, verifiedRev, domain.AllDeliveryActions()...)
+
+	// Attempting to widen request beyond project policy fails conflict.
+	if _, err := s.SetRequestDeliveryPolicy(t.Context(), requestID, uuid.NewV4().String(), SetRequestDeliveryPolicyInput{
+		ExpectedVersion: 0,
+		PublishBranch:   boolVal(true),
+	}); err == nil {
+		t.Fatal("widening request policy beyond project policy must fail")
+	}
+
+	// Owner enables publish_branch and create_pull_request on project (leaving merge & release false).
+	projKey := uuid.NewV4().String()
+	res, err := s.SetProjectDeliveryPolicy(t.Context(), projectID, projKey, SetProjectDeliveryPolicyInput{
+		ExpectedVersion:   0,
+		PublishBranch:     boolVal(true),
+		CreatePullRequest: boolVal(true),
+	})
+	if err != nil {
+		t.Fatalf("set project policy: %v", err)
+	}
+	replay, err := s.SetProjectDeliveryPolicy(t.Context(), projectID, projKey, SetProjectDeliveryPolicyInput{
+		ExpectedVersion:   0,
+		PublishBranch:     boolVal(true),
+		CreatePullRequest: boolVal(true),
+	})
+	if err != nil || string(replay.Body) != string(res.Body) {
+		t.Fatalf("expected idempotent replay, got %v %s", err, replay.Body)
+	}
+
+	// Request narrows create_pull_request to false while keeping publish_branch true.
+	if _, err := s.SetRequestDeliveryPolicy(t.Context(), requestID, uuid.NewV4().String(), SetRequestDeliveryPolicyInput{
+		ExpectedVersion:   0,
+		PublishBranch:     boolVal(true),
+		CreatePullRequest: boolVal(false),
+	}); err != nil {
+		t.Fatalf("set request policy: %v", err)
+	}
+	if _, err := s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
+		RequestID:        requestID,
+		Action:           domain.DeliveryActionPublishBranch,
+		ExpectedRevision: verifiedRev,
+	}); err != nil {
+		t.Fatalf("expected publish_branch allowed, got %v", err)
+	}
+	assertPrepareForbidden(t, s, requestID, verifiedRev,
+		domain.DeliveryActionCreatePullRequest,
+		domain.DeliveryActionMergeTargetBranch,
+		domain.DeliveryActionRelease,
+	)
+
+	// Owner revokes publish_branch on project -> stale request publish_branch=true is immediately clamped.
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), projectID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 1,
+		PublishBranch:   boolVal(false),
+	}); err != nil {
+		t.Fatalf("revoke project publish_branch: %v", err)
+	}
+	afterRevoke, err := s.RequestDeliveryPolicy(t.Context(), requestID)
+	if err != nil || !afterRevoke.Effective.IsLocalOnly() || !slices.Equal(afterRevoke.ClampedByProject, []domain.DeliveryAction{domain.DeliveryActionPublishBranch}) {
+		t.Fatalf("expected publish_branch clamped after revocation, got %+v err=%v", afterRevoke, err)
+	}
+	assertPrepareForbidden(t, s, requestID, verifiedRev, domain.DeliveryActionPublishBranch)
+}
+
+func TestRevisionDeliveryRecoveryFenceAndReconciliation(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "artel.sqlite")
+	s, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID, requestID, verifiedRev, ws := setupClosedDeliveryRequest(t, s, "Deliver verified commit")
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), projectID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0,
+		PublishBranch:   boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertBeginRejected(t, s, BeginRevisionDeliveryInput{
+		RequestID: requestID, Action: domain.DeliveryActionPublishBranch,
+		ExpectedRevision: "3333333333333333333333333333333333333333", ExpectedWorkspace: ws,
+	}, "conflict")
+
+	validIn := BeginRevisionDeliveryInput{
+		RequestID: requestID, Action: domain.DeliveryActionPublishBranch,
+		ExpectedRevision: verifiedRev, ExpectedWorkspace: ws,
+	}
+	claimed, err := s.BeginRevisionDelivery(t.Context(), validIn)
+	if err != nil {
+		t.Fatalf("begin delivery: %v", err)
+	}
+	assertBeginRejected(t, s, validIn, "conflict")
+
+	// Simulate daemon crash/restart while in_progress.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restarted.Close() }()
+	if err := restarted.RecoverACP(t.Context()); err != nil {
+		t.Fatalf("RecoverACP: %v", err)
+	}
+
+	detail, err := restarted.RevisionDeliveryDetail(t.Context(), requestID, claimed.Delivery.ID)
+	if err != nil || detail.Delivery.State != domain.RevisionDeliveryStateUnknown || detail.Delivery.UnknownReason != domain.RevisionDeliveryUnknownDaemonRestart {
+		t.Fatalf("expected unknown/daemon_restart after restart, got %+v err=%v", detail, err)
+	}
+	if detail.Recovery == nil || detail.Recovery.VerifyRevision != verifiedRev {
+		t.Fatalf("expected recovery guide with verified revision, got %+v", detail.Recovery)
+	}
+	assertBeginRejected(t, restarted, validIn, "conflict")
+
+	if _, err := restarted.ResolveRevisionDelivery(t.Context(), requestID, claimed.Delivery.ID, uuid.NewV4().String(), ResolveRevisionDeliveryInput{
+		ExpectedVersion: detail.Delivery.Version,
+		Resolution:      domain.RevisionDeliveryResolveConfirmNotApplied,
+		Reason:          "Verified remote repository does not contain the branch",
+	}); err != nil {
+		t.Fatalf("resolve confirm_not_applied: %v", err)
+	}
+
+	second, err := restarted.BeginRevisionDelivery(t.Context(), validIn)
+	if err != nil {
+		t.Fatalf("second begin after confirm_not_applied: %v", err)
+	}
+	done, err := restarted.FinishRevisionDelivery(t.Context(), second.Delivery.ID, second.Attempt.ID, FinishRevisionDeliveryInput{
+		State:          domain.RevisionDeliveryStateSucceeded,
+		ExternalRef:    "refs/heads/artel/request/" + requestID,
+		OutcomeSummary: "published verified revision",
+	})
+	if err != nil || done.State != domain.RevisionDeliveryStateSucceeded {
+		t.Fatalf("finish delivery: %+v err=%v", done, err)
+	}
+	assertBeginRejected(t, restarted, validIn, "conflict")
+
+	page, err := restarted.ListRevisionDeliveries(t.Context(), requestID, 0, 10)
+	if err != nil || len(page.Deliveries) != 2 {
+		t.Fatalf("expected 2 delivery records, got %+v err=%v", page, err)
+	}
+}
