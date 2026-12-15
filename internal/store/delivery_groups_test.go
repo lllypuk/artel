@@ -1099,6 +1099,116 @@ func TestDeliveryGroupDependentBlockedOnUnreadyPrerequisiteWhileIndependentProce
 	}
 }
 
+func TestDeliveryGroupPolicyRevocationAndRestorationStatus(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	proj, _ := seed(t, s)
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base := strings.Repeat("1", 40)
+	revA := strings.Repeat("a", 40)
+	reqA, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Ready A", base, revA)
+	reqB := mustCreateBlockedRequestInProject(t, s, proj.ID, proj.RootPath, "Blocked B", base, true)
+
+	// 1. Ready separate_prs group, partial_ready separate_prs group, completed group, and unknown group.
+	readyGroup := mustCreateSeparatePRGroup(t, s, proj.ID, []domain.DeliveryGroupMemberSpec{{RequestID: reqA}})
+	partialGroup := mustCreateSeparatePRGroup(t, s, proj.ID, []domain.DeliveryGroupMemberSpec{{RequestID: reqA}, {RequestID: reqB}})
+	completedGroup := mustCreateSeparatePRGroup(t, s, proj.ID, []domain.DeliveryGroupMemberSpec{{RequestID: reqA}})
+	unknownGroup := mustCreateSeparatePRGroup(t, s, proj.ID, []domain.DeliveryGroupMemberSpec{{RequestID: reqA}})
+
+	for _, g := range []domain.DeliveryGroupDetail{readyGroup, partialGroup, completedGroup, unknownGroup} {
+		if _, err := s.RecordDeliveryUnitAssembly(t.Context(), g.Group.ID, g.Units[0].Unit.ID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+			Actor: domain.RequestOwner, ExpectedVersion: 1, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+			BaseRevision: base, AssembledRevision: revA, DeliveryBranch: RequestWorkspaceBranchPrefix + reqA,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustFinishSingleUnitPR(t, s, completedGroup.Group.ID, completedGroup.Units[0].Unit.ID, base, revA, FinishRevisionDeliveryInput{
+		State: domain.RevisionDeliveryStateSucceeded, ExternalRef: "pr:done-1",
+	})
+	mustFinishSingleUnitPR(t, s, unknownGroup.Group.ID, unknownGroup.Units[0].Unit.ID, base, revA, FinishRevisionDeliveryInput{
+		State: domain.RevisionDeliveryStateUnknown, UnknownReason: domain.RevisionDeliveryUnknownResponseLost,
+	})
+
+	assertGroupStatusAndModeAllowed(t, s, readyGroup.Group.ID, domain.DeliveryGroupStatusReady, true)
+	assertGroupStatusAndModeAllowed(t, s, partialGroup.Group.ID, domain.DeliveryGroupStatusPartialReady, true)
+	assertGroupStatusAndModeAllowed(t, s, completedGroup.Group.ID, domain.DeliveryGroupStatusCompleted, true)
+	assertGroupStatusAndModeAllowed(t, s, unknownGroup.Group.ID, domain.DeliveryGroupStatusUnknown, true)
+
+	// Revoke separate_prs on project: ready and partial_ready MUST become blocked; completed and unknown stay visible.
+	if _, err := s.SetProjectDeliveryGroupingPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryGroupingPolicyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 0,
+		DefaultMode:  domain.DeliveryGroupingModeSinglePR,
+		AllowedModes: []domain.DeliveryGroupingMode{domain.DeliveryGroupingModeSinglePR},
+	}); err != nil {
+		t.Fatalf("revoke separate_prs: %v", err)
+	}
+	assertGroupStatusAndModeAllowed(t, s, readyGroup.Group.ID, domain.DeliveryGroupStatusBlocked, false)
+	assertGroupStatusAndModeAllowed(t, s, partialGroup.Group.ID, domain.DeliveryGroupStatusBlocked, false)
+	assertGroupStatusAndModeAllowed(t, s, completedGroup.Group.ID, domain.DeliveryGroupStatusCompleted, false)
+	assertGroupStatusAndModeAllowed(t, s, unknownGroup.Group.ID, domain.DeliveryGroupStatusUnknown, false)
+
+	// Restore separate_prs on project: ready and partial_ready recover cleanly.
+	if _, err := s.SetProjectDeliveryGroupingPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryGroupingPolicyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1,
+		DefaultMode:  domain.DeliveryGroupingModeAuto,
+		AllowedModes: domain.AllDeliveryGroupingModes(),
+	}); err != nil {
+		t.Fatalf("restore separate_prs: %v", err)
+	}
+	assertGroupStatusAndModeAllowed(t, s, readyGroup.Group.ID, domain.DeliveryGroupStatusReady, true)
+	assertGroupStatusAndModeAllowed(t, s, partialGroup.Group.ID, domain.DeliveryGroupStatusPartialReady, true)
+}
+
+func mustCreateSeparatePRGroup(t *testing.T, s *Store, projectID string, members []domain.DeliveryGroupMemberSpec) domain.DeliveryGroupDetail {
+	t.Helper()
+	res, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: projectID, SelectionKind: domain.DeliveryGroupSelectionRequestList,
+		RequestedMode: domain.DeliveryGroupingModeSeparatePRs, Members: members,
+	})
+	if err != nil {
+		t.Fatalf("create separate_prs group: %v", err)
+	}
+	return decodeGroupDetail(t, res)
+}
+
+func mustFinishSingleUnitPR(t *testing.T, s *Store, groupID, unitID, base, rev string, finish FinishRevisionDeliveryInput) {
+	t.Helper()
+	cl, err := s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: groupID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: rev,
+	})
+	if err != nil {
+		t.Fatalf("begin PR: %v", err)
+	}
+	if _, err := s.FinishDeliveryUnitAction(t.Context(), cl.Delivery.ID, cl.Attempt.ID, finish); err != nil {
+		t.Fatalf("finish PR: %v", err)
+	}
+}
+
+func assertGroupStatusAndModeAllowed(t *testing.T, s *Store, groupID, wantStatus string, wantModeAllowed bool) {
+	t.Helper()
+	det, err := s.DeliveryGroupDetail(t.Context(), groupID)
+	if err != nil {
+		t.Fatalf("load group %s: %v", groupID, err)
+	}
+	if det.Status != wantStatus || det.ModeAllowedNow != wantModeAllowed {
+		t.Fatalf("group %s: status=%s (want %s) mode_allowed_now=%t (want %t) reasons=%v",
+			groupID, det.Status, wantStatus, det.ModeAllowedNow, wantModeAllowed, det.BlockingReasons)
+	}
+	if !wantModeAllowed && !slices.Contains(det.BlockingReasons, "group mode is currently disallowed by project grouping policy") {
+		t.Fatalf("group %s: missing revoked-mode blocking reason in %v", groupID, det.BlockingReasons)
+	}
+}
+
 func downgradeDeliveryGroupsToV19(t *testing.T, path string) {
 	t.Helper()
 	db, err := sql.Open("sqlite", path)

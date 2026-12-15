@@ -1022,7 +1022,10 @@ type deliveryGroupStatusCounts struct {
 
 // ComputeDeliveryGroupStatus rolls up group status and blocking reasons from
 // decision state, live project grouping policy, unit readiness, and delivery
-// states.
+// states. When modeAllowed is false, non-terminal delivery readiness (including
+// ready, partial_ready, waiting, and awaiting_decision) is reported as blocked,
+// while unknown, in-progress (delivering), and fully confirmed (completed)
+// delivery outcomes remain visible.
 func ComputeDeliveryGroupStatus(group DeliveryGroup, modeAllowed bool, units []DeliveryUnitDetail) (string, []string) {
 	blocking := []string{}
 	if !modeAllowed {
@@ -1030,9 +1033,15 @@ func ComputeDeliveryGroupStatus(group DeliveryGroup, modeAllowed bool, units []D
 	}
 	if group.DecisionState == DeliveryGroupDecisionAwaiting {
 		blocking = append(blocking, "awaiting explicit grouping decision with explanation for auto mode")
+		if !modeAllowed {
+			return DeliveryGroupStatusBlocked, blocking
+		}
 		return DeliveryGroupStatusAwaitingDecision, blocking
 	}
 	if len(units) == 0 {
+		if !modeAllowed {
+			return DeliveryGroupStatusBlocked, blocking
+		}
 		return DeliveryGroupStatusWaiting, blocking
 	}
 
@@ -1045,6 +1054,8 @@ func ComputeDeliveryGroupStatus(group DeliveryGroup, modeAllowed bool, units []D
 		return DeliveryGroupStatusDelivering, blocking
 	case c.deliveredCount == len(units):
 		return DeliveryGroupStatusCompleted, blocking
+	case !modeAllowed:
+		return DeliveryGroupStatusBlocked, blocking
 	case c.hasReadyOrDone && (c.hasBlocked || c.hasWaiting):
 		return DeliveryGroupStatusPartialReady, blocking
 	case c.hasBlocked:

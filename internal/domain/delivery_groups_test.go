@@ -287,3 +287,103 @@ func TestAuthorizeDeliveryGroupActorAndBranchValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestComputeDeliveryGroupStatusWhenModeRevokedPreservesDeliveryOutcomes(t *testing.T) {
+	decided := DeliveryGroup{DecisionState: DeliveryGroupDecisionDecided}
+	awaiting := DeliveryGroup{DecisionState: DeliveryGroupDecisionAwaiting}
+
+	cases := []struct {
+		name             string
+		group            DeliveryGroup
+		units            []DeliveryUnitDetail
+		wantAllowed      string
+		wantRevoked      string
+		wantReasonOnDeny bool
+	}{
+		{
+			name:             "ready becomes blocked when mode revoked",
+			group:            decided,
+			units:            []DeliveryUnitDetail{{ReadinessState: DeliveryUnitReadinessReady}},
+			wantAllowed:      DeliveryGroupStatusReady,
+			wantRevoked:      DeliveryGroupStatusBlocked,
+			wantReasonOnDeny: true,
+		},
+		{
+			name:  "partial_ready (ready + blocked) becomes blocked when mode revoked",
+			group: decided,
+			units: []DeliveryUnitDetail{
+				{ReadinessState: DeliveryUnitReadinessReady},
+				{ReadinessState: DeliveryUnitReadinessBlockedMember, BlockingReasons: []string{"member B blocked"}},
+			},
+			wantAllowed:      DeliveryGroupStatusPartialReady,
+			wantRevoked:      DeliveryGroupStatusBlocked,
+			wantReasonOnDeny: true,
+		},
+		{
+			name:  "partial_ready (delivered + waiting) becomes blocked when mode revoked",
+			group: decided,
+			units: []DeliveryUnitDetail{
+				{ReadinessState: DeliveryUnitReadinessReady, Deliveries: []DeliveryUnitDelivery{{State: RevisionDeliveryStateSucceeded}}},
+				{ReadinessState: DeliveryUnitReadinessWaitingMembers, BlockingReasons: []string{"member B pending"}},
+			},
+			wantAllowed:      DeliveryGroupStatusPartialReady,
+			wantRevoked:      DeliveryGroupStatusBlocked,
+			wantReasonOnDeny: true,
+		},
+		{
+			name:             "awaiting_decision becomes blocked when auto revoked",
+			group:            awaiting,
+			wantAllowed:      DeliveryGroupStatusAwaitingDecision,
+			wantRevoked:      DeliveryGroupStatusBlocked,
+			wantReasonOnDeny: true,
+		},
+		{
+			name:  "unknown outcome stays visible when mode revoked",
+			group: decided,
+			units: []DeliveryUnitDetail{
+				{ReadinessState: DeliveryUnitReadinessReady, Deliveries: []DeliveryUnitDelivery{{State: RevisionDeliveryStateUnknown}}},
+				{ReadinessState: DeliveryUnitReadinessReady},
+			},
+			wantAllowed:      DeliveryGroupStatusUnknown,
+			wantRevoked:      DeliveryGroupStatusUnknown,
+			wantReasonOnDeny: true,
+		},
+		{
+			name:  "in_progress delivery stays delivering when mode revoked",
+			group: decided,
+			units: []DeliveryUnitDetail{
+				{ReadinessState: DeliveryUnitReadinessReady, Deliveries: []DeliveryUnitDelivery{{State: RevisionDeliveryStateInProgress}}},
+				{ReadinessState: DeliveryUnitReadinessReady},
+			},
+			wantAllowed:      DeliveryGroupStatusDelivering,
+			wantRevoked:      DeliveryGroupStatusDelivering,
+			wantReasonOnDeny: true,
+		},
+		{
+			name:  "fully confirmed group stays completed when mode revoked",
+			group: decided,
+			units: []DeliveryUnitDetail{
+				{ReadinessState: DeliveryUnitReadinessReady, Deliveries: []DeliveryUnitDelivery{{State: RevisionDeliveryStateSucceeded}}},
+			},
+			wantAllowed:      DeliveryGroupStatusCompleted,
+			wantRevoked:      DeliveryGroupStatusCompleted,
+			wantReasonOnDeny: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAllowed, _ := ComputeDeliveryGroupStatus(tc.group, true, tc.units)
+			if gotAllowed != tc.wantAllowed {
+				t.Fatalf("modeAllowed=true: got %s want %s", gotAllowed, tc.wantAllowed)
+			}
+			gotRevoked, reasons := ComputeDeliveryGroupStatus(tc.group, false, tc.units)
+			if gotRevoked != tc.wantRevoked {
+				t.Fatalf("modeAllowed=false: got %s want %s (reasons=%v)", gotRevoked, tc.wantRevoked, reasons)
+			}
+			if tc.wantReasonOnDeny && !slices.Contains(reasons, "group mode is currently disallowed by project grouping policy") {
+				t.Fatalf("expected policy disallow reason in %v", reasons)
+			}
+		})
+	}
+}
