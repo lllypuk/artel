@@ -69,6 +69,7 @@ type Client struct {
 	decisionScanAfter map[string]int64
 	channelTails      map[string]*channelTailState
 	reqMetricsCache   map[string]store.RequestMetricsReport
+	doneRequestCache  map[string]RequestDetail
 	metricsRotation   int
 }
 
@@ -102,6 +103,7 @@ func NewClient(endpoint, token string) (*Client, error) {
 		decisionScanAfter: make(map[string]int64),
 		channelTails:      make(map[string]*channelTailState),
 		reqMetricsCache:   make(map[string]store.RequestMetricsReport),
+		doneRequestCache:  make(map[string]RequestDetail),
 	}, nil
 }
 

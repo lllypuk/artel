@@ -10,14 +10,72 @@ import (
 	"unicode/utf8"
 )
 
-// RedactSecret replaces every occurrence of a known non-empty credential before
-// sanitization, line wrapping, or truncation so secret fragments never appear
-// even if untrusted text echoed the owner token.
+const minTruncatedSecretPrefixRunes = 4
+
+// RedactSecret replaces every occurrence of a known non-empty credential — as
+// well as any credential prefix truncated at a preview ellipsis ('…') — before
+// sanitization, line wrapping, or terminal truncation so neither full tokens
+// nor boundary-sliced prefixes from overview previews can ever reach the TTY.
 func RedactSecret(raw, secret string) string {
-	if secret == "" || raw == "" || !strings.Contains(raw, secret) {
+	if secret == "" || raw == "" {
 		return raw
 	}
-	return strings.ReplaceAll(raw, secret, "[СКРЫТО]")
+	out := strings.ReplaceAll(raw, secret, "[СКРЫТО]")
+	if !strings.ContainsRune(out, '…') {
+		return out
+	}
+	return redactTruncatedSecretPrefixes(out, secret)
+}
+
+func redactTruncatedSecretPrefixes(s, secret string) string {
+	secretRunes := []rune(secret)
+	if len(secretRunes) < 2 {
+		return s
+	}
+	minPrefix := min(minTruncatedSecretPrefixRunes, len(secretRunes))
+	prefixByteLens := make([]int, 0, len(secretRunes)-minPrefix)
+	bytePos := 0
+	for i, r := range secretRunes {
+		bytePos += utf8.RuneLen(r)
+		runeCount := i + 1
+		if runeCount >= minPrefix && runeCount < len(secretRunes) {
+			prefixByteLens = append(prefixByteLens, bytePos)
+		}
+	}
+	if len(prefixByteLens) == 0 {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for idx := 0; idx < len(s); {
+		pos := strings.IndexRune(s[idx:], '…')
+		if pos < 0 {
+			b.WriteString(s[last:])
+			break
+		}
+		ellIdx := idx + pos
+		seg := s[last:ellIdx]
+		matched := 0
+		for j := len(prefixByteLens) - 1; j >= 0; j-- {
+			plen := prefixByteLens[j]
+			if plen <= len(seg) && strings.HasSuffix(seg, secret[:plen]) {
+				matched = plen
+				break
+			}
+		}
+		if matched > 0 {
+			b.WriteString(seg[:len(seg)-matched])
+			b.WriteString("[СКРЫТО]…")
+		} else {
+			b.WriteString(seg)
+			b.WriteRune('…')
+		}
+		last = ellIdx + utf8.RuneLen('…')
+		idx = last
+	}
+	return b.String()
 }
 
 // FormatExactRepr produces a single-line, strictly injective quoted representation

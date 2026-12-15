@@ -1,18 +1,23 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
+	"github.com/lllypuk/artel/internal/api"
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -896,5 +901,425 @@ func TestOverviewQuestionPaginationAndReservedQueuePast200Questions(t *testing.T
 	renderedEmptyTrunc := strings.Join(RenderPlainLines(s, 100, 30, time.Now()), "\n")
 	if strings.Contains(renderedEmptyTrunc, "ОЧЕРЕДЬ (0)") || strings.Contains(renderedEmptyTrunc, "Очередь пуста.") || !strings.Contains(renderedEmptyTrunc, "ОЧЕРЕДЬ (усечена)") {
 		t.Fatalf("truncated empty queue showed false zero:\n%s", renderedEmptyTrunc)
+	}
+}
+
+// TestOverviewPreviewBoundarySecretRedactionEndToEnd covers adversarial-2:
+// when server overview previews truncate at 256 or 512 runes right across a
+// 64-char owner token (leaving 4..63 chars + '…'), client ingestion and Render
+// must redact the truncated prefix across goals, questions, card titles,
+// blocker/review stop reasons, and completed requests with zero raw-output leaks.
+func TestOverviewPreviewBoundarySecretRedactionEndToEnd(t *testing.T) {
+	// Synthetic 64-hex test credential (not a real token).
+	synthSecret := strings.Repeat("7f8e9d0c1b2a3948", 4)
+	// First verify the 100% REAL store.Overview -> HTTP API -> Client.FetchOverview -> Render
+	// path where Store.Overview truncates 193 chars + 64-char token at 256 runes (leaving 63 chars + '…')
+	// and 449 chars + 64-char token at 512 runes!
+	assertRealStoreOverviewBoundaryRedaction(t, synthSecret)
+
+	// Also verify all overview preview field shapes across varying prefix lengths (4, 12, 30, 40, 63 chars).
+	goal256Cut63 := strings.Repeat("A", 193) + synthSecret[:63] + "…"
+	q256Cut12 := strings.Repeat("Q", 244) + synthSecret[:12] + "…"
+	card256Cut4 := strings.Repeat("C", 252) + synthSecret[:4] + "…"
+	stop256Cut40 := strings.Repeat("S", 216) + synthSecret[:40] + "…"
+	goal512Cut63 := strings.Repeat("G", 449) + synthSecret[:63] + "…"
+	done512Cut30 := strings.Repeat("D", 482) + synthSecret[:30] + "…"
+
+	const (
+		projID = "11111111-1111-4111-8111-111111111111"
+		qReqID = "22222222-2222-4222-8222-222222222222"
+		bReqID = "33333333-3333-4333-8333-333333333333"
+		dReqID = "44444444-4444-4444-8444-444444444444"
+		decID  = "55555555-5555-4555-8555-555555555555"
+		cardID = "66666666-6666-4666-8666-666666666666"
+		revID  = "77777777-7777-4777-8777-777777777777"
+	)
+	strPtr := func(v string) *string { return &v }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(store.OverviewReport{
+			AsOf:     "2026-12-15T20:00:00Z",
+			Projects: []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeRevmux, HasRequests: true, OpenCount: 2, OpenQuestionCount: 1}},
+			OpenRequests: []store.OverviewOpenRequest{
+				{ID: qReqID, ProjectID: projID, Goal: goal512Cut63, State: "in_progress", CreatedAt: "2026-12-15T19:00:00Z", OpenQuestions: 1},
+				{ID: bReqID, ProjectID: projID, Goal: goal512Cut63, State: "in_progress", CreatedAt: "2026-12-15T19:01:00Z", ActiveBlockers: 1},
+			},
+			QueuedRequests: []store.OverviewOpenRequest{},
+			DoneRequests:   []store.OverviewDoneRequest{{ID: dReqID, ProjectID: projID, Goal: done512Cut30, State: "done", CreatedAt: "2026-12-15T18:00:00Z"}},
+			OpenQuestions: []store.OverviewQuestion{{
+				DecisionID: decID, ProjectID: projID, RequestID: qReqID, RequestGoal: goal256Cut63,
+				Author: domain.Coordinator, Question: q256Cut12, CreatedAt: "2026-12-15T19:00:10Z",
+			}},
+			Blockers: []store.OverviewBlocker{{
+				ProjectID: projID, RequestID: bReqID, RequestGoal: goal256Cut63,
+				Participant: cardID, Role: "developer", CardID: strPtr(cardID), CardTitle: strPtr(card256Cut4),
+				BlockSource: domain.RequestBlockSourceACP, BlockerKind: "timeout",
+				StopReason: strPtr(stop256Cut40),
+				Review: &store.OverviewReview{
+					ID: revID, Round: 1, Profile: "hybrid", State: domain.RequestReviewFailed,
+					StopReason: stop256Cut40, CreatedAt: "2026-12-15T19:01:00Z",
+				},
+			}},
+			TotalOpenQuestions: 1,
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, synthSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	snap, err := client.FetchOverview(context.Background())
+	if err != nil {
+		t.Fatalf("FetchOverview: %v", err)
+	}
+
+	assertNoTokenPrefix := func(label, raw string) {
+		t.Helper()
+		for _, n := range []int{4, 8, 12, 30, 40, 63, 64} {
+			if strings.Contains(raw, synthSecret[:n]) {
+				t.Fatalf("%s leaked %d-char secret prefix %q in:\n%s", label, n, synthSecret[:n], raw)
+			}
+		}
+	}
+
+	// Verify ingested snapshot fields themselves already replaced every truncated secret prefix.
+	for _, a := range snap.Attention {
+		assertNoTokenPrefix("attention.RequestGoal", a.RequestGoal)
+		assertNoTokenPrefix("attention.QuestionPreview", a.QuestionPreview)
+		assertNoTokenPrefix("attention.CardTitle", a.CardTitle)
+		if a.Blocker != nil && a.Blocker.StopReason != nil {
+			assertNoTokenPrefix("blocker.StopReason", *a.Blocker.StopReason)
+		}
+		if a.Review != nil {
+			assertNoTokenPrefix("blocker.Review.StopReason", a.Review.StopReason)
+		}
+	}
+	for _, r := range snap.ActiveRequests {
+		assertNoTokenPrefix("active.Goal", r.Goal)
+	}
+	for _, d := range snap.DoneRequests {
+		assertNoTokenPrefix("done.Goal", d.Goal)
+	}
+
+	// Verify raw ANSI Render output across main screen, question detail, and blocker detail!
+	s := NewState(srv.URL)
+	s.Secret = synthSecret
+	s.DoneExpanded = true
+	s.ApplySnapshot(snap, nil)
+
+	rawMain := Render(s, 600, 40, time.Now())
+	assertNoTokenPrefix("raw main Render", rawMain)
+	if !strings.Contains(rawMain, "[СКРЫТО]") {
+		t.Fatalf("expected [СКРЫТО] marker in raw main Render")
+	}
+
+	// Open question detail -> raw Render must show [СКРЫТО] in goal with zero secret prefix.
+	qItem := snap.Attention[0]
+	s.Views = append(s.Views, ViewFrame{Kind: ViewAttention, Attention: &AttentionDetail{Item: qItem, Loaded: true}})
+	rawQ := Render(s, 300, 40, time.Now())
+	assertNoTokenPrefix("raw question detail Render", rawQ)
+	if !strings.Contains(rawQ, "[СКРЫТО]") {
+		t.Fatalf("expected [СКРЫТО] marker in question detail Render")
+	}
+
+	// Open blocker detail -> raw Render must show [СКРЫТО] in goal/card/stop_reason with zero secret prefix.
+	bItem := snap.Attention[1]
+	s.Views[len(s.Views)-1] = ViewFrame{Kind: ViewAttention, Attention: &AttentionDetail{Item: bItem, Loaded: true}}
+	rawB := Render(s, 300, 40, time.Now())
+	assertNoTokenPrefix("raw blocker detail Render", rawB)
+	if !strings.Contains(rawB, "[СКРЫТО]") {
+		t.Fatalf("expected [СКРЫТО] marker in blocker detail Render")
+	}
+}
+
+func assertRealStoreOverviewBoundaryRedaction(t *testing.T, synthTok string) {
+	t.Helper()
+	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "real_redact.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rawAPI := api.New(t.Context(), st)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api.Protect(synthTok, strings.TrimPrefix(srv.URL, "http://"), rawAPI).ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	postJSON := func(token, participant, path string, payload any) []byte {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+path, bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", uuid.NewV4().String())
+		if participant != "" {
+			req.Header.Set("X-Artel-Participant", participant)
+		}
+		// #nosec G704 -- Local httptest.Server loopback URL in unit test.
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST %s -> HTTP %d", path, resp.StatusCode)
+		}
+		var out bytes.Buffer
+		_, _ = out.ReadFrom(resp.Body)
+		return out.Bytes()
+	}
+
+	repoDir := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "init"},
+	} {
+		// #nosec G204 -- Isolated local git init in t.TempDir() for unit test.
+		c := exec.CommandContext(t.Context(), "git", args...)
+		c.Dir = repoDir
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+
+	var proj struct{ ID string }
+	_ = json.Unmarshal(postJSON(synthTok, "", "/v1/projects", map[string]any{"name": "Альфа", "root_path": repoDir}), &proj)
+	var req256 struct{ ID string }
+	_ = json.Unmarshal(postJSON(synthTok, "", "/acp/v1/requests", map[string]any{
+		"project_id": proj.ID,
+		"goal":       strings.Repeat("A", 193) + synthTok, // 256-rune preview in OverviewQuestion.RequestGoal slices at 63 chars!
+	}), &req256)
+	var req512 struct{ ID string }
+	_ = json.Unmarshal(postJSON(synthTok, "", "/acp/v1/requests", map[string]any{
+		"project_id": proj.ID,
+		"goal":       strings.Repeat("B", 449) + synthTok, // 512-rune preview in OverviewOpenRequest.Goal slices at 63 chars!
+	}), &req512)
+
+	inst, err := st.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := app.NewRequestCredential(synthTok, inst, req256.ID, domain.Coordinator)
+	postJSON(grant.Token, domain.Coordinator, "/acp/v1/requests/"+req256.ID+"/start", map[string]any{})
+	postJSON(grant.Token, domain.Coordinator, "/acp/v1/requests/"+req256.ID+"/decisions", map[string]any{
+		"question":       strings.Repeat("Q", 193) + synthTok,
+		"scope":          "UX",
+		"options":        []string{"A", "B"},
+		"recommendation": "A",
+	})
+
+	client, err := NewClient(srv.URL, synthTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	snap, err := client.FetchOverview(context.Background())
+	if err != nil {
+		t.Fatalf("real Store.Overview FetchOverview: %v", err)
+	}
+	s := NewState(srv.URL)
+	s.Secret = synthTok
+	s.ApplySnapshot(snap, nil)
+
+	rawMain := Render(s, 600, 40, time.Now())
+	s.Views = append(s.Views, ViewFrame{Kind: ViewAttention, Attention: &AttentionDetail{Item: snap.Attention[0], Loaded: true}})
+	rawQ := Render(s, 300, 40, time.Now())
+
+	for _, out := range []string{rawMain, rawQ} {
+		for _, n := range []int{4, 16, 63, 64} {
+			if strings.Contains(out, synthTok[:n]) {
+				t.Fatalf("real store overview leaked %d-char secret prefix:\n%s", n, out)
+			}
+		}
+		if !strings.Contains(out, "[СКРЫТО]") {
+			t.Fatalf("expected [СКРЫТО] marker in real store overview output:\n%s", out)
+		}
+	}
+}
+
+type recordingScreen struct {
+	w, h int
+}
+
+func (s *recordingScreen) Size() (int, int)        { return s.w, s.h }
+func (s *recordingScreen) WriteFrame(string) error { return nil }
+func (s *recordingScreen) Restore() error          { return nil }
+
+// TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans covers adversarial-1:
+// verifies by counting real HTTP calls to /v1/stats/requests/{id} across multiple
+// automatic overview ticks (with advancing as_of and ElapsedMS) that:
+//  1. Open ViewAttention (blocker) does NOT repeat RequestMetrics on unchanged ticks,
+//     while manual 'r' explicitly refreshes.
+//  2. Open ViewRequest (active) does NOT repeat RequestMetrics on unchanged ticks,
+//     refreshes once when material state changes (e.g. ACPTurns/CardsDone), and stops again.
+//  3. Open ViewRequest (done) caches immutable completed details across ticks and re-opens,
+//     only re-fetching on manual 'r'.
+func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T) {
+	const (
+		projID  = "11111111-1111-4111-8111-111111111111"
+		openReq = "22222222-2222-4222-8222-222222222222"
+		doneReq = "33333333-3333-4333-8333-333333333333"
+	)
+	var (
+		overviewHits    atomic.Int32
+		openMetricsHits atomic.Int32
+		doneMetricsHits atomic.Int32
+		materialBump    atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/acp/v1/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			<-r.Context().Done()
+			return
+		case "/v1/overview":
+			tick := int64(overviewHits.Add(1))
+			turns := 1 + int(materialBump.Load())
+			el := 10_000 + tick*1000 // advances every tick!
+			since := "2026-12-15T19:00:00Z"
+			asOf := time.Date(2026, 12, 15, 20, 0, int(tick%60), 0, time.UTC).Format(time.RFC3339Nano)
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf:     asOf,
+				Projects: []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 1}},
+				OpenRequests: []store.OverviewOpenRequest{{
+					ID: openReq, ProjectID: projID, Goal: "Активный с блокировкой", State: "in_progress",
+					CreatedAt: since, ElapsedMS: &el, ActiveBlockers: 1,
+					Usage: store.OverviewUsage{ACPTurns: turns, ActiveMS: &el},
+				}},
+				QueuedRequests: []store.OverviewOpenRequest{},
+				DoneRequests: []store.OverviewDoneRequest{{
+					ID: doneReq, ProjectID: projID, Goal: "Завершённый запрос", State: "done", HasSummary: true, CreatedAt: "2026-12-15T18:00:00Z",
+				}},
+				OpenQuestions: []store.OverviewQuestion{},
+				Blockers: []store.OverviewBlocker{{
+					ProjectID: projID, RequestID: openReq, RequestGoal: "Активный с блокировкой",
+					Participant: domain.Coordinator, Role: domain.Coordinator,
+					BlockSource: domain.RequestBlockSourceACP, BlockerKind: "timeout",
+					BlockedSince: &since, ElapsedMS: &el,
+				}},
+			})
+		case "/v1/stats/requests/" + openReq:
+			openMetricsHits.Add(1)
+			since := "2026-12-15T19:00:00Z"
+			_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
+				Live: store.LiveMetrics{Blocked: []store.LiveBlockedItem{{
+					RequestID: openReq, Participant: domain.Coordinator, Role: domain.Coordinator,
+					BlockedSince: &since, Blocker: store.LiveBlocker{Kind: "timeout"},
+				}}},
+			})
+		case "/v1/stats/requests/" + doneReq:
+			doneMetricsHits.Add(1)
+			_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{})
+		case "/acp/v1/requests/" + openReq:
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: openReq, ProjectID: projID, Goal: "Активный с блокировкой", State: "in_progress"})
+		case "/acp/v1/requests/" + doneReq:
+			_ = json.NewEncoder(w).Encode(domain.Request{
+				ID: doneReq, ProjectID: projID, Goal: "Завершённый запрос", State: "done",
+				Result: &domain.RequestResult{Summary: "Готово", Revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			})
+		case "/acp/v1/requests/" + openReq + "/cards", "/acp/v1/requests/" + doneReq + "/cards",
+			"/acp/v1/requests/" + openReq + "/decisions", "/acp/v1/requests/" + doneReq + "/decisions",
+			"/acp/v1/requests/" + openReq + "/reviews", "/acp/v1/requests/" + doneReq + "/reviews",
+			"/acp/v1/requests/" + openReq + "/channel", "/acp/v1/requests/" + doneReq + "/channel":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "next_after": 0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	waitUntil := func(label string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s (overview=%d openMetrics=%d doneMetrics=%d)",
+			label, overviewHits.Load(), openMetricsHits.Load(), doneMetricsHits.Load())
+	}
+
+	keys := make(chan Key, 32)
+	runDone := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		runDone <- Run(ctx, client, &recordingScreen{w: 100, h: 30}, keys, nil, RunConfig{RefreshInterval: 40 * time.Millisecond})
+	}()
+
+	// 1. Wait for initial overview, open blocker (top attention item) -> exactly 1 RequestMetrics call across >=4 ticks.
+	waitUntil("initial overview", func() bool { return overviewHits.Load() >= 1 })
+	keys <- Key{Code: KeyEnter}
+	waitUntil("initial blocker metrics", func() bool { return openMetricsHits.Load() == 1 })
+	baseOv := overviewHits.Load()
+	waitUntil("4+ auto overview ticks while blocker open", func() bool { return overviewHits.Load() >= baseOv+4 })
+	if got := openMetricsHits.Load(); got != 1 {
+		t.Fatalf("blocker auto-refresh repeated RequestMetrics on unchanged ticks: got %d want 1", got)
+	}
+
+	// 2. Press Enter from blocker to open active RequestDetail -> +1 call (total 2), stays 2 across >=4 unchanged ticks.
+	keys <- Key{Code: KeyEnter}
+	waitUntil("initial open request metrics", func() bool { return openMetricsHits.Load() == 2 })
+	baseOv = overviewHits.Load()
+	waitUntil("4+ auto overview ticks while open request unchanged", func() bool { return overviewHits.Load() >= baseOv+4 })
+	if got := openMetricsHits.Load(); got != 2 {
+		t.Fatalf("open request auto-refresh repeated RequestMetrics on unchanged ticks: got %d want 2", got)
+	}
+
+	// 3. Trigger a material change (ACPTurns increments) -> auto-refresh updates once (total 3), then stays 3!
+	materialBump.Store(1)
+	waitUntil("material change refresh", func() bool { return openMetricsHits.Load() == 3 })
+	baseOv = overviewHits.Load()
+	waitUntil("3+ unchanged ticks after material change", func() bool { return overviewHits.Load() >= baseOv+3 })
+	if got := openMetricsHits.Load(); got != 3 {
+		t.Fatalf("open request kept polling RequestMetrics after material change settled: got %d want 3", got)
+	}
+
+	// 4. Return to main (Esc, Esc), expand Done ('c'), jump to bottom ('G'), open Done request (Enter) ->
+	//    loads once (doneMetricsHits==1), stays 1 across >=4 ticks AND across Esc + re-open!
+	keys <- Key{Code: KeyEsc}
+	keys <- Key{Code: KeyEsc}
+	keys <- Key{Code: KeyRune, Rune: 'c'}
+	keys <- Key{Code: KeyRune, Rune: 'G'}
+	keys <- Key{Code: KeyEnter}
+	waitUntil("initial done request metrics", func() bool { return doneMetricsHits.Load() == 1 })
+	baseOv = overviewHits.Load()
+	waitUntil("4+ auto overview ticks while done request open", func() bool { return overviewHits.Load() >= baseOv+4 })
+	if got := doneMetricsHits.Load(); got != 1 {
+		t.Fatalf("done request auto-refresh repeated RequestMetrics: got %d want 1", got)
+	}
+	keys <- Key{Code: KeyEsc}
+	keys <- Key{Code: KeyEnter}
+	baseOv = overviewHits.Load()
+	waitUntil("2+ ticks after cached done re-open", func() bool { return overviewHits.Load() >= baseOv+2 })
+	if got := doneMetricsHits.Load(); got != 1 {
+		t.Fatalf("re-opening cached done request re-scanned RequestMetrics: got %d want 1", got)
+	}
+
+	// 5. Manual 'r' on done request MUST explicitly refresh (doneMetricsHits -> 2).
+	keys <- Key{Code: KeyRune, Rune: 'r'}
+	waitUntil("manual r refresh on done request", func() bool { return doneMetricsHits.Load() == 2 })
+
+	keys <- Key{Code: KeyRune, Rune: 'q'}
+	if err := <-runDone; err != nil {
+		t.Fatalf("Run returned error: %v", err)
 	}
 }

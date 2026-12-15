@@ -940,8 +940,20 @@ func sortOverview(snap *OverviewSnapshot) {
 	sortReqRows(snap.DoneRequests, true)
 }
 
-// FetchAttentionDetail loads full on-demand details for a selected question or blocker.
+// FetchAttentionDetail loads full on-demand details for a selected question or blocker
+// (used on explicit user open and manual 'r' refresh).
 func (c *Client) FetchAttentionDetail(ctx context.Context, item AttentionItem) AttentionDetail {
+	return c.fetchAttentionDetail(ctx, item, true)
+}
+
+// FetchAttentionDetailAuto refreshes an open attention detail on automatic ticks
+// without re-scanning full RequestMetrics history when live blocker state is
+// already supplied by GET /v1/overview.
+func (c *Client) FetchAttentionDetailAuto(ctx context.Context, item AttentionItem) AttentionDetail {
+	return c.fetchAttentionDetail(ctx, item, item.BlockSource == "")
+}
+
+func (c *Client) fetchAttentionDetail(ctx context.Context, item AttentionItem, includeMetrics bool) AttentionDetail {
 	detail := AttentionDetail{
 		Item:   item,
 		Loaded: true,
@@ -967,25 +979,27 @@ func (c *Client) FetchAttentionDetail(ctx context.Context, item AttentionItem) A
 		return detail
 	}
 
-	return c.fetchBlockerDetail(ctx, detail)
+	return c.fetchBlockerDetail(ctx, detail, includeMetrics)
 }
 
-func (c *Client) fetchBlockerDetail(ctx context.Context, detail AttentionDetail) AttentionDetail {
+func (c *Client) fetchBlockerDetail(ctx context.Context, detail AttentionDetail, includeMetrics bool) AttentionDetail {
 	item := detail.Item
-	if rep, err := c.RequestMetrics(ctx, item.RequestID); err == nil {
-		stillBlocked := false
-		for _, b := range rep.Live.Blocked {
-			if b.Participant == item.Participant {
-				stillBlocked = true
-				applyLiveBlockerRefresh(&detail.Item, b, c.secret())
-				break
+	if includeMetrics {
+		if rep, err := c.RequestMetrics(ctx, item.RequestID); err == nil {
+			stillBlocked := false
+			for _, b := range rep.Live.Blocked {
+				if b.Participant == item.Participant {
+					stillBlocked = true
+					applyLiveBlockerRefresh(&detail.Item, b, c.secret())
+					break
+				}
 			}
+			if !stillBlocked {
+				detail.Resolved = true
+			}
+		} else {
+			detail.LoadError = formatLoadErrorRU(err)
 		}
-		if !stillBlocked {
-			detail.Resolved = true
-		}
-	} else {
-		detail.LoadError = formatLoadErrorRU(err)
 	}
 
 	if reviews, clipped, err := c.ListReviewsBounded(ctx, item.RequestID); err == nil {
@@ -1050,8 +1064,63 @@ func applyLiveBlockerRefresh(item *AttentionItem, b store.LiveBlockedItem, secre
 	item.Since = acpSince
 }
 
-// FetchRequestDetail loads full on-demand details for one request (cards, decisions, metrics, summary).
+const maxDoneDetailCache = 32
+
+func isImmutableDoneRequestDetail(d RequestDetail) bool {
+	return d.Loaded && d.LoadError == "" && d.RefreshError == "" &&
+		!d.MetricsFailed && !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed &&
+		d.Request != nil && d.Request.State == "done"
+}
+
+func (c *Client) cachedDoneRequestDetail(requestID, projectName string) (RequestDetail, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.doneRequestCache == nil {
+		return RequestDetail{}, false
+	}
+	d, ok := c.doneRequestCache[requestID]
+	if !ok {
+		return RequestDetail{}, false
+	}
+	if projectName != "" {
+		d.ProjectName = projectName
+	}
+	if d.Metrics != nil {
+		mCopy := *d.Metrics
+		d.Metrics = &mCopy
+	}
+	return d, true
+}
+
+func (c *Client) storeDoneRequestDetail(d RequestDetail) {
+	if !isImmutableDoneRequestDetail(d) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.doneRequestCache == nil {
+		c.doneRequestCache = make(map[string]RequestDetail)
+	}
+	if len(c.doneRequestCache) >= maxDoneDetailCache {
+		for k := range c.doneRequestCache {
+			delete(c.doneRequestCache, k)
+			break
+		}
+	}
+	c.doneRequestCache[d.RequestID] = d
+}
+
+// FetchRequestDetail loads full on-demand details for one request (cards, decisions,
+// metrics, summary), returning the cached immutable result for completed requests.
 func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName string) RequestDetail {
+	if cached, ok := c.cachedDoneRequestDetail(requestID, projectName); ok {
+		return cached
+	}
+	return c.FetchRequestDetailForce(ctx, requestID, projectName)
+}
+
+// FetchRequestDetailForce bypasses the completed-request cache (used on manual 'r').
+func (c *Client) FetchRequestDetailForce(ctx context.Context, requestID, projectName string) RequestDetail {
 	detail := RequestDetail{
 		RequestID:   requestID,
 		ProjectName: projectName,
@@ -1116,6 +1185,7 @@ func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName 
 			detail.ChannelFailed = true
 		}
 	}
+	c.storeDoneRequestDetail(detail)
 	return detail
 }
 

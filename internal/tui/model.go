@@ -143,6 +143,12 @@ type RequestRow struct {
 	DurationIncomplete bool
 	OpenQuestions      int
 	ActiveBlockers     int
+	CardsTotal         int
+	CardsDone          int
+	ACPTurns           int
+	LatestReviewID     string
+	LatestReviewState  string
+	RunningElapsedMS   *int64
 	ReviewActive       bool
 	HasSummary         bool
 	SummaryPreview     string
@@ -546,10 +552,44 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 			}
 		}
 		if frame.Kind == ViewRequest && frame.Request != nil {
-			if pname := s.findProjectNameByRequest(frame.Request.RequestID); pname != "" {
+			if row, ok := s.findRequestRow(frame.Request.RequestID); ok {
+				if row.ProjectName != "" {
+					frame.Request.ProjectName = row.ProjectName
+				}
+				syncRequestDetailLiveTimers(frame.Request, row)
+			} else if pname := s.findProjectNameByRequest(frame.Request.RequestID); pname != "" {
 				frame.Request.ProjectName = pname
 			}
 		}
+	}
+}
+
+func (s *State) findRequestRow(requestID string) (RequestRow, bool) {
+	for _, list := range [][]RequestRow{s.Snapshot.ActiveRequests, s.Snapshot.QueuedRequests, s.Snapshot.DoneRequests} {
+		for _, r := range list {
+			if r.RequestID == requestID {
+				return r, true
+			}
+		}
+	}
+	return RequestRow{}, false
+}
+
+func syncRequestDetailLiveTimers(d *RequestDetail, row RequestRow) {
+	if d == nil || !d.Loaded || d.Metrics == nil {
+		return
+	}
+	if row.State != "done" && row.ElapsedMS != nil {
+		v := *row.ElapsedMS
+		d.Metrics.Flow.OpenElapsedMS = &v
+	}
+	if row.ActiveMS != nil {
+		v := *row.ActiveMS
+		d.Metrics.Effort.Total.TotalMS = &v
+	}
+	if row.RunningElapsedMS != nil && len(d.Metrics.Live.Running) > 0 {
+		v := *row.RunningElapsedMS
+		d.Metrics.Live.Running[0].ElapsedMS = &v
 	}
 }
 

@@ -233,8 +233,8 @@ func (c *Client) overviewBlockerToAttention(pName string, b store.OverviewBlocke
 		FailureKind:     b.FailureKind,
 		StopReason:      redactStringPtr(b.StopReason, sec),
 		TurnPhase:       b.TurnPhase,
-		Adapter:         b.Adapter,
-		ConfiguredModel: b.ConfiguredModel,
+		Adapter:         redactStringPtr(b.Adapter, sec),
+		ConfiguredModel: redactStringPtr(b.ConfiguredModel, sec),
 	}
 	var revCopy *store.OverviewReview
 	if b.Review != nil {
@@ -292,8 +292,19 @@ func (c *Client) overviewOpenRequestToRow(
 		DurationIncomplete: r.Usage.UnknownDurationTurns > 0,
 		OpenQuestions:      r.OpenQuestions,
 		ActiveBlockers:     r.ActiveBlockers,
+		CardsTotal:         r.CardsTotal,
+		CardsDone:          r.CardsDone,
+		ACPTurns:           r.Usage.ACPTurns,
 		ReviewActive:       r.ActiveReview != nil,
 		CreatedAt:          r.CreatedAt,
+	}
+	if r.LatestReview != nil {
+		row.LatestReviewID = r.LatestReview.ID
+		row.LatestReviewState = string(r.LatestReview.State)
+	}
+	if r.Running != nil && r.Running.ElapsedMS != nil {
+		v := *r.Running.ElapsedMS
+		row.RunningElapsedMS = &v
 	}
 	row.DisplayState, row.Priority = classifyOverviewRowState(r)
 	row.CurrentTask, row.AgentLabel = c.describeOverviewExecutor(r, openQs, blockers)
