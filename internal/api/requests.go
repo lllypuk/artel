@@ -51,6 +51,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 		handleRequestStream(serverCtx, w, r, s)
 	})
 	mountRequestNotifications(mux, s)
+	mountRequestCallbacks(mux, s)
 	mountBlockReactions(serverCtx, mux, s)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {

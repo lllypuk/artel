@@ -678,8 +678,19 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	if err := supersedeRequestBlockReactionsTx(t.ctx, t.tx, t.RequestID, t.now, domain.BlockReactionSupersededRequestClosed); err != nil {
 		return nil, err
 	}
+	if err := supersedeRequestOpenCallbacksTx(t.ctx, t.tx, t.RequestID, t.now, domain.CallbackSupersededRequestClosed); err != nil {
+		return nil, err
+	}
 	if err := materializeNotificationForActiveBindingTx(t.ctx, t.tx, t.RequestID, t.now, notificationCandidate{
 		Kind:     domain.NotificationKindRequestCompleted,
+		SourceID: "request:" + t.RequestID,
+		Revision: in.Revision,
+		EventID:  eventID,
+	}); err != nil {
+		return nil, err
+	}
+	if err := materializeCallbackForActiveBindingTx(t.ctx, t.tx, t.RequestID, t.now, callbackCandidate{
+		Kind:     domain.CallbackKindRequestCompleted,
 		SourceID: "request:" + t.RequestID,
 		Revision: in.Revision,
 		EventID:  eventID,
@@ -935,6 +946,14 @@ func (t *requestTx) ask(in RequestInput) (any, error) {
 	}); err != nil {
 		return nil, err
 	}
+	if err := materializeCallbackForActiveBindingTx(t.ctx, t.tx, t.RequestID, t.now, callbackCandidate{
+		Kind:       domain.CallbackKindDecisionRequested,
+		SourceID:   "decision:" + d.ID,
+		DecisionID: d.ID,
+		EventID:    eventID,
+	}); err != nil {
+		return nil, err
+	}
 	return d, nil
 }
 
@@ -965,6 +984,9 @@ func (t *requestTx) answer(in RequestInput) (any, error) {
 		return nil, err
 	}
 	if err := supersedeDecisionNotificationsTx(t.ctx, t.tx, t.RequestID, d.ID, t.now, domain.NotificationSupersededDecisionAnswered); err != nil {
+		return nil, err
+	}
+	if err := supersedeDecisionCallbacksTx(t.ctx, t.tx, t.RequestID, d.ID, t.now, domain.CallbackSupersededDecisionAnswered); err != nil {
 		return nil, err
 	}
 	return d, nil
