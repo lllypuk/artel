@@ -653,8 +653,13 @@ func attachBundleEntryKey(art *LoadedArtifact, entryKey, label, outcomeHint, exp
 	if art.Label == "" && label != "" {
 		art.Label = label
 	}
-	if art.OutcomeHint == "" && outcomeHint != "" {
-		art.OutcomeHint = outcomeHint
+	if outcomeHint != "" && !art.conflictingHints {
+		if art.OutcomeHint != "" && normalizeOutcome(art.OutcomeHint) != normalizeOutcome(outcomeHint) {
+			art.OutcomeHint = ""
+			art.conflictingHints = true
+		} else {
+			art.OutcomeHint = outcomeHint
+		}
 	}
 	if entryKey == "" {
 		return

@@ -3,6 +3,7 @@ package efficiency_test
 import (
 	"encoding/json"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +169,51 @@ func TestRoleClaimsWithPartialUsage(t *testing.T) {
 	if strings.Contains(efficiency.FormatMarkdown(rep), "7 (3 / 1)") {
 		t.Error("partial split paired with full count")
 	}
+	rework := filepath.Join(dir, "stats-request-b-rework.json")
+	for _, files := range [][]string{{rework, file}, {first, rework, file}} {
+		rep = loadAndAnalyzeFiles(t, files...)
+		want := []string{"2 (по 1 из 2 запросов)", "1 (по 1 из 2 запросов)"}
+		if len(files) == 3 {
+			want = []string{"5 (по 2 из 3 запросов)", "2 (по 2 из 3 запросов)"}
+		}
+		raw, err := efficiency.FormatJSON(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(string(raw), `"claims_known_requests": `+strconv.Itoa(len(files)-1)) != 2 {
+			t.Error("missing JSON role claim coverage")
+		}
+		for _, out := range []string{efficiency.FormatMarkdown(rep), efficiency.FormatText(rep), strings.Join(rep.Observations, " ")} {
+			for _, part := range want {
+				if !strings.Contains(out, part) {
+					t.Errorf("partial count lacks coverage %q", part)
+				}
+			}
+		}
+	}
+}
+
+func TestConflictingBundleRequests(t *testing.T) {
+	dir := t.TempDir()
+	req := makeMinimalRequestReport(exportRequest, "", "", "2026-12-14T12:00:00Z", 1, 120)
+	req.Window.From, req.Window.To = nil, nil
+	other := "30303030-1111-4111-8111-111111111112"
+	writeJSONFile(t, filepath.Join(dir, "stats.json"), req)
+	page := filepath.Join(dir, "reviews.json")
+	writeJSONFile(t, page, store.RequestPage{Items: []json.RawMessage{makeFailedRound1Raw(t, other, "2026-12-14T11:05:00Z")}})
+	manifest := filepath.Join(dir, "bundle.json")
+	writeJSONFile(t, manifest, efficiency.Bundle{Schema: efficiency.BundleSchemaVersion, Requests: []efficiency.BundleRequestEntry{{Label: "A", StatsRequest: "stats.json", Reviews: []string{"reviews.json"}}}})
+	for _, order := range [][]string{{manifest}, {page, manifest}} {
+		ds, err := efficiency.Load(efficiency.LoadOptions{Inputs: order})
+		if err == nil {
+			_, err = efficiency.Analyze(ds)
+		}
+		for _, detail := range []string{"stats.json", "reviews.json", exportRequest, other} {
+			if err == nil || !strings.Contains(err.Error(), detail) {
+				t.Fatalf("expected conflicting request IDs and paths, got %v", err)
+			}
+		}
+	}
 }
 
 func TestRefreshedFallbackIdentity(t *testing.T) {
@@ -181,7 +227,7 @@ func TestRefreshedFallbackIdentity(t *testing.T) {
 		writeJSONFile(t, filepath.Join(dir, k+".json"), r)
 		row := efficiency.SummaryRequestInput{Label: label, Outcome: "закрыт", Developer: efficiency.SummaryRoleInput{ACPTurns: n, TotalTokens: int64Ptr(100)}}
 		path := filepath.Join(dir, k+"-bundle.json")
-		writeJSONFile(t, path, efficiency.Bundle{Schema: efficiency.BundleSchemaVersion, Requests: []efficiency.BundleRequestEntry{{Label: label, StatsRequest: k + ".json", SummaryFallback: &row}}})
+		writeJSONFile(t, path, efficiency.Bundle{Schema: efficiency.BundleSchemaVersion, Requests: []efficiency.BundleRequestEntry{{Label: label, Outcome: []string{"blocked", "done"}[i], StatsRequest: k + ".json", SummaryFallback: &row}}})
 		files = append(files, path)
 		if i == 1 {
 			writeJSONFile(t, filepath.Join(dir, "table.json"), efficiency.Bundle{Schema: efficiency.BundleSchemaVersion, SummaryRows: []efficiency.SummaryRequestInput{row}})
@@ -189,8 +235,31 @@ func TestRefreshedFallbackIdentity(t *testing.T) {
 	}
 	for _, order := range [][]string{{files[0], files[1]}, {files[1], files[0]}} {
 		rep := loadAndAnalyzeFiles(t, append(order, filepath.Join(dir, "table.json"))...)
-		if len(rep.Requests) != 1 || *rep.Totals.ACPTurns != 6 || hasWarningCode(rep.Warnings, "ambiguous_summary_input") {
+		if rep.Totals.ClosedRequests != 1 || len(rep.Requests) != 1 || *rep.Totals.ACPTurns != 6 || hasWarningCode(rep.Warnings, "ambiguous_summary_input") {
 			t.Errorf("duplicate request with refreshed fallback: %+v", rep.Scope)
+		}
+	}
+}
+
+func TestConflictingOutcomeHints(t *testing.T) {
+	dir := t.TempDir()
+	req := makeMinimalRequestReport(exportRequest, "", "", "2026-12-14T10:00:00Z", 1, 100)
+	req.Window.From, req.Window.To = nil, nil
+	for _, file := range []string{"a.json", "b.json"} {
+		writeJSONFile(t, filepath.Join(dir, file), req)
+	}
+	for _, file := range []string{"a.json", "b.json"} {
+		paths := []string{}
+		for i, hint := range []string{"blocked", "done"} {
+			manifest := filepath.Join(dir, hint+".json")
+			writeJSONFile(t, manifest, efficiency.Bundle{Schema: efficiency.BundleSchemaVersion, Requests: []efficiency.BundleRequestEntry{{Label: "A", StatsRequest: []string{"a.json", file}[i], Outcome: hint}}})
+			paths = append(paths, manifest)
+		}
+		for _, order := range [][]string{paths, {paths[1], paths[0]}} {
+			rep := loadAndAnalyzeFiles(t, order...)
+			if rep.Requests[0].Outcome != "в работе" || !hasWarningCode(rep.Warnings, "conflicting_outcome_hints") {
+				t.Errorf("conflicting hints overrode the report: %s", rep.Requests[0].Outcome)
+			}
 		}
 	}
 }
@@ -207,5 +276,18 @@ func TestRefreshFromSingleCoveringExport(t *testing.T) {
 	r := loadAndAnalyzeDir(t, dir).Requests[0]
 	if *r.Usage.TotalTokens.Total != 123 || len(r.PeriodSlices) != 1 || !r.UsageComplete {
 		t.Errorf("ignored refreshed snapshot: %+v", r.Window)
+	}
+	later.Window.To = &early.Window.AsOf
+	writeJSONFile(t, filepath.Join(dir, "later.json"), later)
+	for _, extend := range []bool{false, true} {
+		if extend {
+			tail := makeMinimalRequestReport(exportRequest, early.Window.AsOf, "", later.Window.AsOf, 0, 0)
+			tail.Window.To = nil
+			writeJSONFile(t, filepath.Join(dir, "tail.json"), tail)
+		}
+		rep := loadAndAnalyzeDir(t, dir)
+		if *rep.Totals.Usage.TotalTokens.Total != 123 || !rep.Totals.UsageComplete || hasWarningCode(rep.Warnings, "stale_open_claims") {
+			t.Errorf("lost refresh ending at snapshot (with continuation %t)", extend)
+		}
 	}
 }

@@ -217,10 +217,14 @@ func writeTotalsMarkdownRow(b *strings.Builder, report *AnalysisReport) {
 	var coordT, devT *int
 	var devShare *float64
 	if coord != nil {
-		coordT = coord.ACPTurns
+		if scope != "requests" || coord.ClaimsKnownRequests == tot.Requests {
+			coordT = coord.ACPTurns
+		}
 	}
 	if dev != nil {
-		devT = dev.ACPTurns
+		if scope != "requests" || dev.ClaimsKnownRequests == tot.Requests {
+			devT = dev.ACPTurns
+		}
 		devShare = dev.TotalTokensShare
 	}
 	totTokensCell := formatCounterShort(tot.Usage.TotalTokens)
@@ -471,16 +475,16 @@ func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 		fmt.Fprintln(b, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
 		for _, r := range report.Roles {
 			if !r.UsageKnown || r.Usage == nil {
-				fmt.Fprintf(b, "| %s | %s | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных |\n", roleLabelRU(r.Role), formatOptionalInt(r.ACPTurns))
+				fmt.Fprintf(b, "| %s | %s | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных |\n", roleLabelRU(r.Role), formatRoleClaims(r, report.Totals.Requests))
 				continue
 			}
 			cachedCell := formatCounterShort(r.Usage.CachedReadTokens)
 			if r.Derived.CachedReadShareOfTotal != nil {
 				cachedCell = fmt.Sprintf("%s (%.2f%%)", cachedCell, 100**r.Derived.CachedReadShareOfTotal)
 			}
-			turnsCell := fmt.Sprintf("%s (%s)", formatOptionalInt(r.ACPTurns), formatOptionalPercent(r.TurnShare))
+			turnsCell := fmt.Sprintf("%s (%s)", formatRoleClaims(r, report.Totals.Requests), formatOptionalPercent(r.TurnShare))
 			if !r.UsageComplete && report.Totals.Requests > 0 && r.UsageKnownRequests > 0 {
-				turnsCell = fmt.Sprintf("%s (ходов с расходом — %d, %d/%d запр.)", formatOptionalInt(r.ACPTurns), r.Usage.ACPTurns, r.UsageKnownRequests, report.Totals.Requests)
+				turnsCell = fmt.Sprintf("%s (ходов с расходом — %d, %d/%d запр.)", formatRoleClaims(r, report.Totals.Requests), r.Usage.ACPTurns, r.UsageKnownRequests, report.Totals.Requests)
 			}
 			fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s (%s) | %s | %s | %s |\n",
 				roleLabelRU(r.Role), escapeMDCell(turnsCell),
@@ -499,7 +503,7 @@ func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 			if note == "" {
 				note = "нет полной разбивки расхода по ролям"
 			}
-			fmt.Fprintf(b, "- %s: ходы=%s, расход неизвестен (%s)\n", roleLabelRU(r.Role), formatOptionalInt(r.ACPTurns), note)
+			fmt.Fprintf(b, "- %s: ходы=%s, расход неизвестен (%s)\n", roleLabelRU(r.Role), formatRoleClaims(r, report.Totals.Requests), note)
 			continue
 		}
 		roleHeader := roleLabelRU(r.Role)
@@ -507,7 +511,7 @@ func writeRolesSection(b *strings.Builder, report *AnalysisReport, md bool) {
 			roleHeader = fmt.Sprintf("%s (ходов с расходом — %d, %d/%d запр.)", roleHeader, r.Usage.ACPTurns, r.UsageKnownRequests, report.Totals.Requests)
 		}
 		fmt.Fprintf(b, "- %s: ходы=%s (%s), total_tokens=%s (доля %s, среднее %s/ход), cached_read=%s (%s), разность=%s, input=%s, output=%s, cached_write=%s, thought=%s, model_calls=%s, стоимость=%s",
-			roleHeader, formatOptionalInt(r.ACPTurns), formatOptionalPercent(r.TurnShare),
+			roleHeader, formatRoleClaims(r, report.Totals.Requests), formatOptionalPercent(r.TurnShare),
 			formatCounterShort(r.Usage.TotalTokens), formatOptionalPercent(r.TotalTokensShare),
 			formatOptionalFloat(r.Derived.AvgTotalTokensPerTurn, 0), formatCounterShort(r.Usage.CachedReadTokens),
 			formatOptionalPercent(r.Derived.CachedReadShareOfTotal), formatOptionalInt64(r.Derived.NonCachedReadRemainder),

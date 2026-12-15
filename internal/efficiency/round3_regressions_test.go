@@ -241,6 +241,21 @@ func checkMixedRequestAndTaskOnly(t *testing.T, cardReport store.CardMetricsRepo
 		[]string{"1 из 2 запросов", "stats task"},
 		[]string{"координатор — 0 ходов"},
 	)
+	examples := filepath.Join(repoRoot(t), "docs/experiments/agent-efficiency/examples/full-telemetry")
+	files := []string{filepath.Join(dir, "task-b.json"), filepath.Join(examples, "stats-request-b-rework.json")}
+	for _, want := range [][]string{
+		{"координатор — 0 из 2 запросов", "разработчик — 1 из 2 запросов", "ходов ACP — 2 (по 1 из 2 запросов)", "ходов ACP — 3", "ходов с разбивкой — 2"},
+		{"координатор — 1 из 3 запросов", "разработчик — 2 из 3 запросов", "ходов ACP — 5 (по 2 из 3 запросов)", "ходов ACP — 4", "ходов с разбивкой — 3"},
+	} {
+		mixed := loadAndAnalyzeFiles(t, files...)
+		obs := strings.Join(mixed.Observations, " ")
+		for _, part := range append(want, "stats task") {
+			if !strings.Contains(obs, part) {
+				t.Errorf("missing %q for %d files", part, len(files))
+			}
+		}
+		files = append(files, filepath.Join(examples, "stats-request-a.json"))
+	}
 }
 
 // TestRound3SummaryFiveRoundsWithStaleTerminatedList covers adversarial-4:

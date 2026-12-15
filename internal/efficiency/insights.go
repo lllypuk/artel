@@ -382,9 +382,25 @@ func usageScopeQualifier(tot AggregateTotals, usageScope string) string {
 	}
 }
 
+func formatRoleClaims(role RoleBreakdown, requests int) string {
+	count := formatOptionalInt(role.ACPTurns)
+	if role.ACPTurns != nil && role.ClaimsKnownRequests > 0 && role.ClaimsKnownRequests < requests {
+		return fmt.Sprintf("%s (по %d из %d запросов)", count, role.ClaimsKnownRequests, requests)
+	}
+	return count
+}
+
+func partialRoleObservation(role *RoleBreakdown, requests int) string {
+	claims := formatRoleClaims(*role, requests)
+	if !role.UsageKnown || role.Usage == nil {
+		return fmt.Sprintf("ходов ACP — %s, расход неизвестен.", claims)
+	}
+	return fmt.Sprintf("ходов ACP — %s, total_tokens — %s (ходов с разбивкой — %d).", claims, formatCounterShort(role.Usage.TotalTokens), role.Usage.ACPTurns)
+}
+
 // Claims can be measured by effort for more requests than reported token usage.
 func roleCoverageNote(report *AnalysisReport) string {
-	if report.Scope.UsageSourceScope != "requests" {
+	if report.Scope.UsageSourceScope != "requests" && report.Scope.UsageSourceScope != "task_only" {
 		return ""
 	}
 	var parts []string
@@ -396,7 +412,7 @@ func roleCoverageNote(report *AnalysisReport) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return "Охват расхода по ролям (" + strings.Join(parts, ", ") + "). Средние рассчитаны по ходам с данными."
+	return "Охват расхода по ролям (" + strings.Join(parts, ", ") + ")."
 }
 
 func formatRoleObservation(report *AnalysisReport) (string, bool) {
@@ -408,28 +424,17 @@ func formatRoleObservation(report *AnalysisReport) (string, bool) {
 	if coord == nil || dev == nil {
 		return "", false
 	}
-	if !coord.UsageKnown && dev.UsageKnown && dev.Usage != nil {
-		return fmt.Sprintf(
-			"Вклад ролей (только разработчик из stats task; область координатора отсутствует): разработчик — %d ходов, %s total_tokens (среднее %s/ход); координатор — нет данных (доли ролей не рассчитываются).",
-			dev.Usage.ACPTurns, formatCounterShort(dev.Usage.TotalTokens), formatOptionalFloat(dev.Derived.AvgTotalTokensPerTurn, 0),
-		), true
+	if note := roleCoverageNote(report); note != "" {
+		if tot.CoordinatorScopeMissing > 0 {
+			note += fmt.Sprintf(" Для %d запросов есть только stats task без данных координатора. Доли ролей не рассчитываются.", tot.CoordinatorScopeMissing)
+		}
+		return fmt.Sprintf("%s У координатора %s У разработчика %s", note, partialRoleObservation(coord, tot.Requests), partialRoleObservation(dev, tot.Requests)), true
 	}
 	if !coord.UsageKnown || coord.Usage == nil || !dev.UsageKnown || dev.Usage == nil {
 		return "", false
 	}
 	coordAvg := formatOptionalFloat(coord.Derived.AvgTotalTokensPerTurn, 0)
 	devAvg := formatOptionalFloat(dev.Derived.AvgTotalTokensPerTurn, 0)
-	if note := roleCoverageNote(report); note != "" && tot.CoordinatorScopeMissing == 0 {
-		return fmt.Sprintf("%s У координатора ходов ACP — %s, total_tokens — %s (ходов с разбивкой — %d). У разработчика ходов ACP — %s, total_tokens — %s (ходов с разбивкой — %d).", note, formatOptionalInt(coord.ACPTurns), formatCounterShort(coord.Usage.TotalTokens), coord.Usage.ACPTurns, formatOptionalInt(dev.ACPTurns), formatCounterShort(dev.Usage.TotalTokens), dev.Usage.ACPTurns), true
-	}
-	if tot.CoordinatorScopeMissing > 0 {
-		return fmt.Sprintf(
-			"Вклад ролей (неполный охват координатора: %d из %d запросов; доли ролей не рассчитываются): разработчик — %d ходов, %s total_tokens (среднее %s/ход); координатор — наблюдаемо %d ходов, %s total_tokens (среднее %s/ход; для %d запросов переданы только stats task).",
-			coord.UsageKnownRequests, tot.Requests,
-			dev.Usage.ACPTurns, formatCounterShort(dev.Usage.TotalTokens), devAvg,
-			coord.Usage.ACPTurns, formatCounterShort(coord.Usage.TotalTokens), coordAvg, tot.CoordinatorScopeMissing,
-		), true
-	}
 	return fmt.Sprintf(
 		"Вклад ролей%s: разработчик — %d ходов (%s ходов), %s total_tokens (доля %s, среднее %s/ход); координатор — %d ходов (%s ходов), %s total_tokens (доля %s, среднее %s/ход).",
 		usageScopeQualifier(tot, report.Scope.UsageSourceScope),

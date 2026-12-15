@@ -35,7 +35,9 @@ func Analyze(ds *Dataset) (*AnalysisReport, error) {
 	}
 
 	state := newAnalysisState()
-	state.ingest(ds)
+	if err := state.ingest(ds); err != nil {
+		return nil, err
+	}
 	state.buildProjects(report)
 	state.buildAgentSlices(report)
 	state.buildRequests(report)
@@ -50,7 +52,6 @@ type requestBucket struct {
 	key             string
 	requestID       string
 	label           string
-	outcomeHint     string
 	reqReports      []LoadedArtifact
 	cardReports     []LoadedArtifact
 	reviews         []RequestReview
@@ -88,7 +89,7 @@ func newAnalysisState() *analysisState {
 	}
 }
 
-func (s *analysisState) getBucket(key, requestID, label, outcomeHint, bundleEntryKey string, extraBundleKeys []string) *requestBucket {
+func (s *analysisState) getBucket(key, requestID, label, bundleEntryKey string, extraBundleKeys []string) *requestBucket {
 	b, ok := s.buckets[key]
 	if !ok {
 		b = &requestBucket{
@@ -101,9 +102,6 @@ func (s *analysisState) getBucket(key, requestID, label, outcomeHint, bundleEntr
 	if b.label == "" && label != "" {
 		b.label = label
 	}
-	if b.outcomeHint == "" && outcomeHint != "" {
-		b.outcomeHint = outcomeHint
-	}
 	if bundleEntryKey != "" {
 		s.bundleEntries[bundleEntryKey] = b
 	}
@@ -115,7 +113,23 @@ func (s *analysisState) getBucket(key, requestID, label, outcomeHint, bundleEntr
 	return b
 }
 
-func (s *analysisState) ingest(ds *Dataset) {
+// A deduplicated file can belong to several manifest entries. Check every
+// binding before attaching fallback summaries or unlabelled empty pages.
+func (s *analysisState) bindRequest(sources map[string]string, art LoadedArtifact, id string) (*requestBucket, error) {
+	for _, key := range append([]string{art.BundleEntryKey}, art.BundleEntryKeys...) {
+		if key == "" {
+			continue
+		}
+		if prev := s.bundleEntries[key]; prev != nil && prev.requestID != id {
+			return nil, fmt.Errorf("%s: conflicting request IDs in %s (%s) and %s (%s)", key, sources[key], prev.requestID, art.Source, id)
+		}
+		sources[key] = art.Source
+	}
+	return s.getBucket("req:"+id, id, art.Label, art.BundleEntryKey, art.BundleEntryKeys), nil
+}
+
+func (s *analysisState) ingest(ds *Dataset) error {
+	sources := make(map[string]string)
 	s.inputCount = len(ds.Artifacts)
 	s.notDouble = append(s.notDouble, ds.DedupNotes...)
 	// Pass 1: ingest structured reports, reviews, transitions, and empty pages.
@@ -128,16 +142,25 @@ func (s *analysisState) ingest(ds *Dataset) {
 		case "stats_agents":
 			s.agentReports = append(s.agentReports, art)
 		case "stats_request":
-			b := s.getBucket("req:"+art.Request.RequestID, art.Request.RequestID, art.Label, art.OutcomeHint, art.BundleEntryKey, art.BundleEntryKeys)
+			b, err := s.bindRequest(sources, art, art.Request.RequestID)
+			if err != nil {
+				return err
+			}
 			b.reqReports = append(b.reqReports, art)
 		case "stats_task":
 			s.cardReportCount++
-			b := s.getBucket("req:"+art.Card.RequestID, art.Card.RequestID, art.Label, "", art.BundleEntryKey, art.BundleEntryKeys)
+			b, err := s.bindRequest(sources, art, art.Card.RequestID)
+			if err != nil {
+				return err
+			}
 			b.cardReports = append(b.cardReports, art)
 		case "request_reviews", "request_review":
 			s.reviewRoundCount += len(art.Reviews)
 			for _, rev := range art.Reviews {
-				b := s.getBucket("req:"+rev.RequestID, rev.RequestID, art.Label, "", art.BundleEntryKey, art.BundleEntryKeys)
+				b, err := s.bindRequest(sources, art, rev.RequestID)
+				if err != nil {
+					return err
+				}
 				b.reviews = append(b.reviews, rev)
 				b.reviewPages = append(b.reviewPages, art)
 			}
@@ -145,7 +168,10 @@ func (s *analysisState) ingest(ds *Dataset) {
 			s.transitionCount += len(art.Transitions)
 			seenBuckets := make(map[string]bool)
 			for _, tr := range art.Transitions {
-				b := s.getBucket("req:"+tr.RequestID, tr.RequestID, art.Label, "", art.BundleEntryKey, art.BundleEntryKeys)
+				b, err := s.bindRequest(sources, art, tr.RequestID)
+				if err != nil {
+					return err
+				}
 				b.transitions = append(b.transitions, tr)
 				if !seenBuckets[b.key] {
 					seenBuckets[b.key] = true
@@ -165,12 +191,17 @@ func (s *analysisState) ingest(ds *Dataset) {
 		}
 	}
 	s.ingestSummaries(summaries)
+	s.attachEmptyReviewPages(ds)
+	return nil
+}
+
+func (s *analysisState) attachEmptyReviewPages(ds *Dataset) {
 	// Empty pages can precede both the metrics report and its fallback summary.
 	for _, art := range ds.Artifacts {
 		for _, key := range art.EmptyReviewKeys {
 			b := s.bundleEntries[key]
 			if b == nil {
-				b = s.getBucket(fmt.Sprintf("bundle:%03d", len(s.bucketOrder)+1), "", art.Label, "", key, nil)
+				b = s.getBucket(fmt.Sprintf("bundle:%03d", len(s.bucketOrder)+1), "", art.Label, key, nil)
 			}
 			art.Kind = "request_reviews"
 			b.reviewPages = append(b.reviewPages, art)
@@ -250,13 +281,10 @@ func (s *analysisState) ingestSummaryRow(art LoadedArtifact, linked *requestBuck
 		if linked.label == "" {
 			linked.label = row.Label
 		}
-		if linked.outcomeHint == "" {
-			linked.outcomeHint = row.Outcome
-		}
 		return
 	}
 	key := fmt.Sprintf("sum:%03d:%s", s.summaryRowCount, row.Label)
-	b := s.getBucket(key, "", row.Label, row.Outcome, art.BundleEntryKey, art.BundleEntryKeys)
+	b := s.getBucket(key, "", row.Label, art.BundleEntryKey, art.BundleEntryKeys)
 	s.buckets[dedupKey] = b
 	b.summary = &copied
 }
@@ -586,6 +614,8 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 	if label == "" {
 		label = b.requestID
 	}
+	// Stabilize selection between simultaneous exports with identical bounds.
+	sort.SliceStable(b.reqReports, func(i, j int) bool { return b.reqReports[i].Source < b.reqReports[j].Source })
 	primary, slices, subWindows := s.reconcileRequestWindows(b.requestID, b.reqReports)
 	if len(b.cardReports) > 0 {
 		s.notDouble = append(s.notDouble, fmt.Sprintf("Отчёты stats task для запроса %s не суммировались с stats request (карточки уже входят в stats request).", label))
@@ -651,7 +681,7 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 	trCount, trReturns, trIncomplete := s.summarizeBucketTransitions(b.requestID, b.transitions, b.transitionPages)
 
 	returns := quality.ReworkReturns
-	outcome := deriveRequestOutcome(primary, b.outcomeHint)
+	outcome := s.snapshotOutcome(primary, b.reqReports)
 
 	ra := RequestAnalysis{
 		Key:                   b.key,
@@ -736,7 +766,8 @@ func (s *analysisState) reconcileRequestWindows(requestID string, arts []LoadedA
 }
 
 // reconcileWithUnboundedSnapshots respects that a snapshot without from/to is
-// still bounded above by its own as_of:
+// still bounded above by its own as_of. A newer partition covering its
+// lifetime can replace it, even at the exact same end time. Otherwise:
 //   - Bounded reports with effectiveEnd <= latestFull.as_of are true sub-windows
 //     (used strictly for window attribution, never summed into latestFull).
 //   - Bounded reports with from >= latestFull.as_of are proven disjoint periods
@@ -776,6 +807,14 @@ func (s *analysisState) reconcileWithUnboundedSnapshots(requestID string, fullLi
 		}
 	}
 
+	if boundedCoversFullLifetime(latestFull, bounded) {
+		if len(bounded) == 1 {
+			return bounded[0], nil, bounded
+		}
+		s.notDouble = append(s.notDouble, fmt.Sprintf("Непересекающееся разбиение окон [from, to) для запроса %s (%d шт.) покрывает полный период запроса до as_of>=полного снимка; полный снимок не суммировался с ними.", requestID, len(bounded)))
+		return bounded[len(bounded)-1], bounded, nil
+	}
+
 	if len(straddling) == 0 && len(afterFull) == 0 {
 		if hasPairwiseReportWindowOverlap(contained) {
 			s.warnings = append(s.warnings, Warning{
@@ -797,14 +836,6 @@ func (s *analysisState) reconcileWithUnboundedSnapshots(requestID string, fullLi
 			s.notDouble = append(s.notDouble, fmt.Sprintf("Вложенные подокна [from, to) для запроса %s (%d шт.) сохранены для атрибуции периодов и не суммировались с полным снимком.", requestID, len(contained)))
 		}
 		return combined[len(combined)-1], combined, contained
-	}
-
-	if boundedCoversFullLifetime(latestFull, bounded) {
-		if len(bounded) == 1 {
-			return bounded[0], nil, bounded
-		}
-		s.notDouble = append(s.notDouble, fmt.Sprintf("Непересекающееся разбиение окон [from, to) для запроса %s (%d шт.) покрывает полный период запроса до as_of>=полного снимка; полный снимок не суммировался с ними.", requestID, len(bounded)))
-		return bounded[len(bounded)-1], bounded, nil
 	}
 
 	s.warnings = append(s.warnings, Warning{
@@ -1251,6 +1282,26 @@ func normalizeOutcome(raw string) string {
 	}
 }
 
+// Only annotations of the selected snapshot apply. In case of disagreement
+// the exported state is authoritative, regardless of manifest loading order.
+func (s *analysisState) snapshotOutcome(primary *RequestMetricsReport, arts []LoadedArtifact) string {
+	hint := ""
+	for _, a := range arts {
+		if !sameWindowBounds(primary.Window, a.Request.Window) || compareInstants(primary.Window.AsOf, a.Request.Window.AsOf) != 0 {
+			continue
+		}
+		h := normalizeOutcome(a.OutcomeHint)
+		if a.conflictingHints || (h != "" && hint != "" && h != hint) {
+			s.warnings = append(s.warnings, Warning{Code: "conflicting_outcome_hints", Scope: primary.RequestID, Message: "Манифесты указывают разные исходы одного снимка. Использовано состояние из отчёта."})
+			return deriveRequestOutcome(primary, "")
+		}
+		if h != "" {
+			hint = h
+		}
+	}
+	return deriveRequestOutcome(primary, hint)
+}
+
 func deriveRequestOutcome(rep *RequestMetricsReport, hint string) string {
 	if hint != "" {
 		return normalizeOutcome(hint)
@@ -1358,32 +1409,33 @@ func accumulateRequestReviewTotals(r RequestAnalysis, tot *AggregateTotals, revA
 }
 
 type requestRollupAcc struct {
-	coordClaims, devClaims *int
-	tot                    AggregateTotals
-	revAgg                 AggregateReviewView
-	totalUsage             UsageMetrics
-	coordUsage             UsageMetrics
-	devUsage               UsageMetrics
-	aggEffort              RoleEffortSummary
-	coordEffort            EffortMetric
-	devEffort              EffortMetric
-	aggWaits               WaitMetric
-	aggRel                 ReliabilityMetrics
-	hasEffort              bool
-	hasCoordEffort         bool
-	hasDevEffort           bool
-	hasWaits               bool
-	hasRel                 bool
-	hasRequestMetrics      bool
-	usageKnownRequests     int
-	coordKnownRequests     int
-	devKnownRequests       int
-	taskOnlyRequests       int
-	cardReturnsIncomplete  int
-	roundsSum              int
-	returnsSum             int
-	execSum                int64
-	wallSum                int64
+	coordClaims, devClaims               *int
+	coordClaimRequests, devClaimRequests int
+	tot                                  AggregateTotals
+	revAgg                               AggregateReviewView
+	totalUsage                           UsageMetrics
+	coordUsage                           UsageMetrics
+	devUsage                             UsageMetrics
+	aggEffort                            RoleEffortSummary
+	coordEffort                          EffortMetric
+	devEffort                            EffortMetric
+	aggWaits                             WaitMetric
+	aggRel                               ReliabilityMetrics
+	hasEffort                            bool
+	hasCoordEffort                       bool
+	hasDevEffort                         bool
+	hasWaits                             bool
+	hasRel                               bool
+	hasRequestMetrics                    bool
+	usageKnownRequests                   int
+	coordKnownRequests                   int
+	devKnownRequests                     int
+	taskOnlyRequests                     int
+	cardReturnsIncomplete                int
+	roundsSum                            int
+	returnsSum                           int
+	execSum                              int64
+	wallSum                              int64
 }
 
 func (acc *requestRollupAcc) addRequestEffort(r RequestAnalysis) {
@@ -1409,8 +1461,14 @@ func (acc *requestRollupAcc) addRequestEffort(r RequestAnalysis) {
 func (acc *requestRollupAcc) addRequest(r RequestAnalysis) {
 	if r.UsageKnown {
 		acc.hasRequestMetrics = true
-		acc.coordClaims = addOptIntPtr(acc.coordClaims, r.Coordinator.ACPTurns)
-		acc.devClaims = addOptIntPtr(acc.devClaims, r.Developer.ACPTurns)
+		if r.Coordinator.ACPTurns != nil {
+			acc.coordClaimRequests++
+			acc.coordClaims = addOptIntPtr(acc.coordClaims, r.Coordinator.ACPTurns)
+		}
+		if r.Developer.ACPTurns != nil {
+			acc.devClaimRequests++
+			acc.devClaims = addOptIntPtr(acc.devClaims, r.Developer.ACPTurns)
+		}
 		acc.usageKnownRequests++
 		acc.totalUsage = mergeUsage(acc.totalUsage, usageOrEmpty(r.Usage))
 	}
@@ -1577,6 +1635,8 @@ func (s *analysisState) finalizeRoleBreakdowns(report *AnalysisReport, acc *requ
 	devRole := buildRoleBreakdown("developer", devKnown, acc.devKnownRequests, devComplete, acc.devUsage, totalUsage, devEffPtr, devRel)
 
 	if acc.hasRequestMetrics {
+		coordRole.ClaimsKnownRequests = acc.coordClaimRequests
+		devRole.ClaimsKnownRequests = acc.devClaimRequests
 		coordRole.ACPTurns = acc.coordClaims
 		devRole.ACPTurns = acc.devClaims
 	} else if !coordKnown && !devKnown && acc.hasEffort && acc.coordEffort.ClaimedTurns+acc.devEffort.ClaimedTurns == totalUsage.ACPTurns {
@@ -1584,11 +1644,11 @@ func (s *analysisState) finalizeRoleBreakdowns(report *AnalysisReport, acc *requ
 		devRole.ACPTurns = intPtr(acc.devEffort.ClaimedTurns)
 	}
 	if acc.taskOnlyRequests > 0 {
-		if !coordKnown {
+		if acc.taskOnlyRequests == acc.usageKnownRequests {
 			coordRole.Note = "Область координатора отсутствует: переданы только отчёты stats task (уровень карточек разработчика)."
 			devRole.Note = "Доли ролей не рассчитываются: область координатора отсутствует (переданы только отчёты stats task)."
 		} else {
-			coordRole.Note = fmt.Sprintf("Наблюдаемо по %d из %d запросов: для %d запросов переданы только отчёты stats task без области координатора; доли ролей не рассчитываются.", acc.coordKnownRequests, reqCount, acc.taskOnlyRequests)
+			coordRole.Note = fmt.Sprintf("Расход известен по %d из %d запросов. Для %d запросов переданы только отчёты stats task без области координатора. Доли ролей не рассчитываются.", acc.coordKnownRequests, reqCount, acc.taskOnlyRequests)
 			devRole.Note = fmt.Sprintf("Доли ролей не рассчитываются: для %d из %d запросов переданы только отчёты stats task без области координатора.", acc.taskOnlyRequests, reqCount)
 		}
 	}

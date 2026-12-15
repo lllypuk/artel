@@ -484,7 +484,8 @@ type LoadedArtifact struct {
 	BundleEntryKeys []string
 	EmptyReviewKeys []string
 	// OutcomeHint optionally carries a human-readable outcome label from a bundle.
-	OutcomeHint string
+	OutcomeHint      string
+	conflictingHints bool
 
 	Project     *ProjectMetricsReport
 	Request     *RequestMetricsReport
@@ -770,18 +771,19 @@ type AgentSliceView struct {
 
 // RoleBreakdown aggregates contribution across coordinator vs developer roles.
 type RoleBreakdown struct {
-	Role               string              `json:"role"`
-	UsageKnown         bool                `json:"usage_known"`
-	UsageKnownRequests int                 `json:"usage_known_requests,omitempty"`
-	UsageComplete      bool                `json:"usage_complete"`
-	ACPTurns           *int                `json:"acp_turns"`
-	TurnShare          *float64            `json:"turn_share"`
-	TotalTokensShare   *float64            `json:"total_tokens_share"`
-	Usage              *UsageMetrics       `json:"usage"`
-	Derived            DerivedTokens       `json:"derived"`
-	Effort             *EffortMetric       `json:"effort"`
-	Reliability        *ReliabilityMetrics `json:"reliability"`
-	Note               string              `json:"note,omitempty"`
+	ClaimsKnownRequests int                 `json:"claims_known_requests"`
+	Role                string              `json:"role"`
+	UsageKnown          bool                `json:"usage_known"`
+	UsageKnownRequests  int                 `json:"usage_known_requests,omitempty"`
+	UsageComplete       bool                `json:"usage_complete"`
+	ACPTurns            *int                `json:"acp_turns"`
+	TurnShare           *float64            `json:"turn_share"`
+	TotalTokensShare    *float64            `json:"total_tokens_share"`
+	Usage               *UsageMetrics       `json:"usage"`
+	Derived             DerivedTokens       `json:"derived"`
+	Effort              *EffortMetric       `json:"effort"`
+	Reliability         *ReliabilityMetrics `json:"reliability"`
+	Note                string              `json:"note,omitempty"`
 }
 
 // ModelBreakdown aggregates contribution by (role, adapter, profile_key, model, level).

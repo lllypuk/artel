@@ -545,7 +545,7 @@ func transitionSpansComplete(spans []transitionPageSpan, overallMax int64) bool 
 // slices form a proven, contiguous, non-overlapping partition covering at least
 // [request_start, latestFull.as_of) AND every slice was exported at or after
 // latestFull.as_of (so no early slice could have missed turns claimed inside it
-// that finished before latestFull.as_of).
+// that finished before latestFull.as_of). At least one export must be newer.
 func boundedCoversFullLifetime(latestFull *RequestMetricsReport, bounded []*RequestMetricsReport) bool {
 	if len(bounded) == 0 || hasPairwiseReportWindowOverlap(bounded) {
 		return false
@@ -554,11 +554,16 @@ func boundedCoversFullLifetime(latestFull *RequestMetricsReport, bounded []*Requ
 	if !fullPW.valid {
 		return false
 	}
+	newer := false
 	for _, sl := range bounded {
 		slPW := parseWindow(sl.Window)
+		newer = newer || slPW.asOf.After(fullPW.asOf)
 		if !slPW.valid || slPW.asOf.Before(fullPW.asOf) {
 			return false
 		}
+	}
+	if !newer {
+		return false
 	}
 	firstPW := parseWindow(bounded[0].Window)
 	lastPW := parseWindow(bounded[len(bounded)-1].Window)
