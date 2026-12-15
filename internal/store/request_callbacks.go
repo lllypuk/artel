@@ -1246,6 +1246,16 @@ func (s *Store) AckCallbackProcessing(ctx context.Context, callbackID, key strin
 	if c.State != domain.CallbackStateAccepted {
 		return Result{}, domain.Conflict("only accepted callbacks can be acknowledged for processing")
 	}
+	if c.SupersededAt != nil {
+		return Result{}, domain.Conflict("callback is already superseded")
+	}
+	active, err := callbackSourceActiveTx(ctx, tx, c)
+	if err != nil {
+		return Result{}, err
+	}
+	if !active {
+		return Result{}, domain.Conflict("callback source is no longer active")
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	c.State = domain.CallbackStateProcessing
 	c.Version++

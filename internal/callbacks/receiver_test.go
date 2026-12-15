@@ -191,6 +191,41 @@ func assertNoCallbackCanaryLeak(t *testing.T, payload, dir string) {
 	}
 }
 
+func runReceiverReplayBriefly(t *testing.T, cbClient *callbacks.Client, evClient *requestevents.Client, adapter *stubAdapter, reqID, cursorPath string) {
+	t.Helper()
+	connected := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	rec, err := callbacks.NewReceiver(cbClient, evClient, adapter, callbacks.ReceiverOptions{
+		Client:        domain.CallbackClientCodex,
+		RequestID:     reqID,
+		CursorFile:    cursorPath,
+		RetryInterval: 50 * time.Millisecond,
+		OnConnect: func(string) {
+			select {
+			case connected <- struct{}{}:
+			default:
+			}
+		},
+		OnEvent: func(callbacks.ReceiverEvent) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- rec.Run(ctx) }()
+	select {
+	case <-connected:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for replay receiver connect")
+	}
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("replay receiver Run failed: %v", err)
+	}
+}
+
 func assertConfirmedCallbackNoReplay(t *testing.T, cbClient *callbacks.Client, evClient *requestevents.Client, adapter *stubAdapter, reqID, cbID, cursorPath, dir string) {
 	t.Helper()
 	savedCursor, exists, err := requestevents.LoadCursor(cursorPath)
@@ -213,19 +248,7 @@ func assertConfirmedCallbackNoReplay(t *testing.T, cbClient *callbacks.Client, e
 		t.Fatalf("ConfirmReply: %+v err=%v", rep, err)
 	}
 	beforeCount := adapter.count()
-	ctx2, cancel2 := context.WithTimeout(t.Context(), 250*time.Millisecond)
-	defer cancel2()
-	rec2, err := callbacks.NewReceiver(cbClient, evClient, adapter, callbacks.ReceiverOptions{
-		Client:        domain.CallbackClientCodex,
-		RequestID:     reqID,
-		CursorFile:    filepath.Join(dir, "cb-replay.cursor.json"),
-		RetryInterval: 50 * time.Millisecond,
-		OnEvent:       func(callbacks.ReceiverEvent) error { return nil },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = rec2.Run(ctx2)
+	runReceiverReplayBriefly(t, cbClient, evClient, adapter, reqID, filepath.Join(dir, "cb-replay.cursor.json"))
 	if adapter.count() != beforeCount {
 		t.Fatalf("expected zero duplicate dispatches on replay, before=%d after=%d", beforeCount, adapter.count())
 	}
@@ -380,8 +403,7 @@ func TestReceiverHaltsAutoRetryOnUnknownOutcomeAcrossRestart(t *testing.T) {
 
 	// Restart receiver: must emit recovery_required and NEVER re-dispatch.
 	recoveryCh := make(chan callbacks.ReceiverEvent, 2)
-	ctx2, cancel2 := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel2()
+	ctx2, cancel2 := context.WithCancel(t.Context())
 	rec2, err := callbacks.NewReceiver(cbClient, evClient, adapter, callbacks.ReceiverOptions{
 		Client:        domain.CallbackClientCodex,
 		RequestID:     reqID,
@@ -397,16 +419,23 @@ func TestReceiverHaltsAutoRetryOnUnknownOutcomeAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = rec2.Run(ctx2)
-	if adapter.count() != 1 {
-		t.Fatalf("unknown callback was blindly retried after restart: count=%d", adapter.count())
-	}
+	done2 := make(chan error, 1)
+	go func() { done2 <- rec2.Run(ctx2) }()
 	select {
 	case ev := <-recoveryCh:
 		if ev.State != domain.CallbackStateUnknown || ev.Recovery == nil {
+			cancel2()
 			t.Fatalf("unexpected recovery_required event: %+v", ev)
 		}
-	default:
-		t.Fatal("expected recovery_required event after restart")
+	case <-time.After(3 * time.Second):
+		cancel2()
+		t.Fatal("timed out waiting for recovery_required event after restart")
+	}
+	cancel2()
+	if err := <-done2; err != nil {
+		t.Fatalf("restart receiver Run failed: %v", err)
+	}
+	if adapter.count() != 1 {
+		t.Fatalf("unknown callback was blindly retried after restart: count=%d", adapter.count())
 	}
 }

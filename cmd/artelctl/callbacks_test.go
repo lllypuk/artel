@@ -60,4 +60,20 @@ func TestCallbacksCLIValidationAndUnsupportedCheckExit3(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &rep); err != nil || rep.Supported || rep.Reason != domain.CallbackFailureClientUnavailable {
 		t.Fatalf("unexpected missing socket report: %q err=%v", out.String(), err)
 	}
+
+	// Pre-configured initiator CLI context via ARTEL_ENDPOINT / ARTEL_TOKEN_FILE:
+	// non-loopback ARTEL_ENDPOINT is rejected with exit 2; explicit --endpoint overrides env.
+	t.Setenv("ARTEL_ENDPOINT", "http://example.com:7331")
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"callbacks", "list"}, &out, &errOut); code != 2 {
+		t.Fatalf("non-loopback ARTEL_ENDPOINT: got exit %d want 2 (err=%q)", code, errOut.String())
+	}
+	t.Setenv("ARTEL_ENDPOINT", "http://127.0.0.1:7331")
+	t.Setenv("ARTEL_TOKEN_FILE", filepath.Join(t.TempDir(), "missing.token"))
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"callbacks", "list"}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "owner credential unavailable or unsafe") {
+		t.Fatalf("missing ARTEL_TOKEN_FILE: got exit %d err=%q", code, errOut.String())
+	}
 }

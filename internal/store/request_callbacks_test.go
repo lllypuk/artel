@@ -356,3 +356,77 @@ func TestRequestCallbacksRecoveryReservationAndLateBinding(t *testing.T) {
 	// Reservation released -> req2 can now claim cleanly.
 	mustClaimCallback(t, s, p2.Callbacks[0], "recv-ok")
 }
+
+func TestRequestCallbacksRejectFreshAckAfterObsoleteWhilePreservingReplay(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "ack-obsolete.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	proj, _ := seed(t, s)
+	req := mustMutateCallbackRequest[domain.Request](t, s, RequestTarget{Action: "create", Actor: domain.RequestOwner}, RequestInput{
+		ProjectID: proj.ID,
+		Goal:      "Obsolete ack guard",
+	})
+	mustMutateCallbackRequest[domain.Request](t, s, RequestTarget{Action: "start", RequestID: req.ID, Actor: domain.Coordinator}, RequestInput{})
+	mustPutCallbackBinding(t, s, req.ID, uuid.NewV4().String(), nil)
+
+	// Case A: fresh ack AFTER decision is answered MUST fail with 409 conflict even with current version.
+	dec1 := mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{Action: "ask", RequestID: req.ID, Actor: domain.Coordinator}, RequestInput{
+		Question: "Q1", Scope: "cli", Options: []string{"a", "b"}, Recommendation: "a",
+	})
+	p1, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: req.ID, ActiveOnly: true})
+	if err != nil || len(p1.Callbacks) != 1 {
+		t.Fatalf("list callbacks: %+v err=%v", p1, err)
+	}
+	cl1 := mustClaimCallback(t, s, p1.Callbacks[0], "recv-1")
+	mustRecordCallbackAttempt(t, s, p1.Callbacks[0].ID, cl1.Attempt.ID, RecordCallbackAttemptInput{
+		Outcome: domain.CallbackAttemptAccepted, ClientRef: "turn-1",
+	})
+	mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{
+		Action: "answer", RequestID: req.ID, DecisionID: dec1.ID, Actor: domain.RequestOwner,
+	}, RequestInput{Choice: "a"})
+
+	d1, err := s.GetCallbackPage(t.Context(), p1.Callbacks[0].ID, CallbackDetailQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d1.Callback.SupersededAt == nil {
+		t.Fatalf("expected superseded_at after decision answered: %+v", d1.Callback)
+	}
+	_, err = s.AckCallbackProcessing(t.Context(), d1.Callback.ID, uuid.NewV4().String(), AckCallbackInput{
+		ExpectedVersion: d1.Callback.Version,
+	})
+	var domErr *domain.Error
+	if !errors.As(err, &domErr) || domErr.Code != "conflict" {
+		t.Fatalf("expected conflict for fresh ack after decision answered, got %v", err)
+	}
+
+	// Case B: idempotent replay of an ALREADY committed ack still succeeds even after decision is answered.
+	dec2 := mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{Action: "ask", RequestID: req.ID, Actor: domain.Coordinator}, RequestInput{
+		Question: "Q2", Scope: "cli", Options: []string{"x", "y"}, Recommendation: "x",
+	})
+	p2, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: req.ID, ActiveOnly: true})
+	if err != nil || len(p2.Callbacks) != 1 {
+		t.Fatalf("list active callbacks: %+v err=%v", p2, err)
+	}
+	cl2 := mustClaimCallback(t, s, p2.Callbacks[0], "recv-2")
+	acc2 := mustRecordCallbackAttempt(t, s, p2.Callbacks[0].ID, cl2.Attempt.ID, RecordCallbackAttemptInput{
+		Outcome: domain.CallbackAttemptAccepted, ClientRef: "turn-2",
+	})
+	ackKey := uuid.NewV4().String()
+	ackIn := AckCallbackInput{ExpectedVersion: acc2.Callback.Version}
+	firstAck, err := s.AckCallbackProcessing(t.Context(), acc2.Callback.ID, ackKey, ackIn)
+	if err != nil {
+		t.Fatalf("initial ack failed: %v", err)
+	}
+	mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{
+		Action: "answer", RequestID: req.ID, DecisionID: dec2.ID, Actor: domain.RequestOwner,
+	}, RequestInput{Choice: "x"})
+
+	replayedAck, err := s.AckCallbackProcessing(t.Context(), acc2.Callback.ID, ackKey, ackIn)
+	if err != nil || !reflect.DeepEqual(firstAck, replayedAck) {
+		t.Fatalf("expected idempotent replay of committed ack after answer, got err=%v", err)
+	}
+}

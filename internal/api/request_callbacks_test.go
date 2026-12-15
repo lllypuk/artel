@@ -91,10 +91,13 @@ func TestRequestCallbacksAPILifecycleAndAuthBoundaries(t *testing.T) {
 	}
 	cb := page.Callbacks[0]
 
-	// Claim -> Accepted -> Ack -> ConfirmReply -> Get detail (all validated against OpenAPI!).
+	// Claim -> reject explicitly empty failure_reason on unsupported_client -> Accepted -> Ack -> ConfirmReply -> Get detail.
 	claimed := workDecode[domain.CallbackClaimResult](t, f.call(f.owner, "POST", "/acp/v1/callbacks/"+cb.ID+"/claim", uuid.NewV4().String(), map[string]any{
 		"expected_version": cb.Version, "binding_id": cb.BindingID, "conversation_id": cb.ConversationID, "receiver_id": "test-recv",
 	}, 200))
+	f.call(f.owner, "POST", "/acp/v1/callbacks/"+cb.ID+"/attempts/"+claimed.Attempt.ID, uuid.NewV4().String(), map[string]any{
+		"outcome": "unsupported_client", "failure_reason": "",
+	}, 400)
 	acc := workDecode[domain.CallbackClaimResult](t, f.call(f.owner, "POST", "/acp/v1/callbacks/"+cb.ID+"/attempts/"+claimed.Attempt.ID, uuid.NewV4().String(), map[string]any{
 		"outcome": "accepted", "client_ref": "turn-123",
 	}, 200))

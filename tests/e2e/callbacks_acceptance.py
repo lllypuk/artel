@@ -8,6 +8,7 @@ from pathlib import Path
 import queue
 import re
 import select
+import shlex
 import signal
 import socket
 import struct
@@ -30,7 +31,7 @@ class FakeCodexAppServer:
         self.thread_id = thread_id
         self._lock = threading.Lock()
         # Modes: normal | non_ws | unsupported_read | omit_status | drop_after_turn_start |
-        #        delay_turn_start | turn_start_err_closed | turn_start_empty_result
+        #        delay_turn_start | hold_turn_start_response | turn_start_err_closed | turn_start_empty_result
         self._mode = "normal"
         self._thread_status = "idle"
         self._resume_status = None  # defaults to _thread_status when None
@@ -216,6 +217,9 @@ class FakeCodexAppServer:
             if mode == "delay_turn_start":
                 self._delay_event.wait(timeout=10)
                 return False
+            if mode == "hold_turn_start_response":
+                self._delay_event.wait(timeout=10)
+                return send_result({"turn": {"id": f"fake-turn-{idx}"}})
             return send_result({"turn": {"id": f"fake-turn-{idx}"}})
         return send_err(-32601, "Method not found")
 
@@ -472,42 +476,65 @@ def parse_callback_id_from_turn_payload(payload_text: str) -> str:
     return m.group(1)
 
 
-def fake_initiator_handle_turn(env, owner_flags, fake_codex, turn_payload_text, ack_key=None, rep_key=None):
-    """Simulate the initiator executing the fixed service instruction from turn/start.
+def parse_commands_from_turn_payload(payload_text: str):
+    """Extract callback_id and the exact CLI commands embedded in artel_callback_v1."""
+    cb_id = parse_callback_id_from_turn_payload(payload_text)
+    m_det = re.search(r"\((artelctl callbacks details --callback [0-9a-f-]{36})\)", payload_text)
+    m_ack = re.search(r"\((artelctl callbacks ack --callback [0-9a-f-]{36} --expected-version <VER>)\)", payload_text)
+    m_rep = re.search(
+        r"\((artelctl callbacks confirm-reply --callback [0-9a-f-]{36} --expected-version <NEXT_VER>)\)",
+        payload_text,
+    )
+    assert m_det and m_ack and m_rep, f"missing expected CLI commands in payload: {payload_text!r}"
+    return cb_id, m_det.group(1), m_ack.group(1), m_rep.group(1)
 
-    Reads callback_id strictly from the delivered turn/start payload, waits briefly if
-    state is still dispatching, claims processing via ack before posting a reply, never
-    posts on duplicate/conflict/unknown, and confirms the reply via confirm-reply.
+
+def run_verbatim_cmd(env, cmd_str, extra_args=(), expect_rc=0):
+    argv = shlex.split(cmd_str)
+    assert argv and argv[0] == "artelctl", f"unexpected command: {argv!r}"
+    proc = subprocess.run(
+        [*argv, *extra_args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if expect_rc is not None and proc.returncode != expect_rc:
+        raise AssertionError(
+            f"{argv} {extra_args} exited {proc.returncode}, want {expect_rc}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+    return proc
+
+
+def fake_initiator_handle_turn(
+    initiator_env, fake_codex, turn_payload_text, ack_key=None, rep_key=None, saw_dispatching=None
+):
+    """Simulate the initiator executing the exact verbatim CLI commands from turn/start.
+
+    Uses ONLY the initiator's ambient ARTEL_ENDPOINT / ARTEL_TOKEN_FILE / PATH (zero
+    harness-injected endpoint or token flags), waits while state is dispatching, claims
+    processing via ack before posting a reply, never posts on duplicate/conflict/unknown,
+    and confirms the reply via confirm-reply.
     """
-    cb_id = parse_callback_id_from_turn_payload(turn_payload_text)
+    cb_id, det_cmd, ack_cmd_tpl, rep_cmd_tpl = parse_commands_from_turn_payload(turn_payload_text)
     details = None
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
-        details = json.loads(run_cli(env, ["callbacks", "details", *owner_flags, "--callback", cb_id]).stdout)
-        if details["callback"]["state"] != "dispatching":
-            break
-        time.sleep(0.05)
+        details = json.loads(run_verbatim_cmd(initiator_env, det_cmd).stdout)
+        if details["callback"]["state"] == "dispatching":
+            if saw_dispatching is not None:
+                saw_dispatching.set()
+            time.sleep(0.05)
+            continue
+        break
 
     cb = details["callback"]
     if cb["state"] != "accepted":
         return False, details, None, None
 
     ack_req_id = ack_key or str(uuid.uuid4())
-    ack_proc = run_cli(
-        env,
-        [
-            "callbacks",
-            "ack",
-            *owner_flags,
-            "--callback",
-            cb_id,
-            "--expected-version",
-            str(cb["version"]),
-            "--request-id",
-            ack_req_id,
-        ],
-        expect_rc=None,
-    )
+    ack_cmd = ack_cmd_tpl.replace("<VER>", str(cb["version"]))
+    ack_proc = run_verbatim_cmd(initiator_env, ack_cmd, extra_args=("--request-id", ack_req_id), expect_rc=None)
     if ack_proc.returncode != 0:
         # Conflict or failure on ack: MUST NOT publish a reply!
         return False, details, None, None
@@ -522,28 +549,14 @@ def fake_initiator_handle_turn(env, owner_flags, fake_codex, turn_payload_text, 
             f"Требуется решение по запросу {cb['request_id']}: {d['question']} Варианты: {opts}. Рекомендация: {d['recommendation']}."
         )
     elif kind == "request_completed":
-        text = run_cli(env, ["callbacks", "details", *owner_flags, "--callback", cb_id, "--format", "text"]).stdout.strip()
+        text = run_verbatim_cmd(initiator_env, det_cmd, extra_args=("--format", "text")).stdout.strip()
         fake_codex.dialogue_replies.append(f"Запрос {cb['request_id']} завершён локально.\n{text}")
     else:
         fake_codex.dialogue_replies.append(f"Запрос {cb['request_id']} заблокирован ({cb.get('block_source', 'unknown')}).")
 
     rep_req_id = rep_key or str(uuid.uuid4())
-    rep_cb = json.loads(
-        run_cli(
-            env,
-            [
-                "callbacks",
-                "confirm-reply",
-                *owner_flags,
-                "--callback",
-                cb_id,
-                "--expected-version",
-                str(proc_cb["version"]),
-                "--request-id",
-                rep_req_id,
-            ],
-        ).stdout
-    )
+    rep_cmd = rep_cmd_tpl.replace("<NEXT_VER>", str(proc_cb["version"]))
+    rep_cb = json.loads(run_verbatim_cmd(initiator_env, rep_cmd, extra_args=("--request-id", rep_req_id)).stdout)
     return True, details, proc_cb, rep_cb
 
 
@@ -626,6 +639,14 @@ def main():
         try:
             endpoint = proxy.endpoint
             owner_flags = ["--endpoint", endpoint, "--token-file", str(token_file)]
+            # Ambient initiator CLI context: allows verbatim commands from artel_callback_v1
+            # to target the isolated daemon without embedding paths or secrets in payloads.
+            initiator_env = dict(
+                env,
+                ARTEL_ENDPOINT=endpoint,
+                ARTEL_TOKEN_FILE=str(token_file),
+                PATH=f"{BIN}:{env.get('PATH', '')}",
+            )
 
             proj = json.loads(
                 run_cli(env, ["projects", "register", *owner_flags, "--name", "CB Pilot", "--root", str(repo_dir)]).stdout
@@ -783,14 +804,50 @@ def main():
             receiver.wait_for(lambda e: e.get("type") == "retryable_failure" and e.get("failure_reason") == "session_busy")
             assert len(fake_codex.resume_params) >= 1 and len(fake_codex.turn_params) == 0
 
-            # Turn finishes (both read and resume see idle) -> receiver dispatches turn/start ONCE.
-            fake_codex.set_state(thread_status="idle", resume_status=None)
-            acc_ev = receiver.wait_for(lambda e: e.get("type") == "accepted")
+            # Turn finishes (both read and resume see idle) -> hold turn/start receipt to exercise the
+            # real dispatching -> accepted race window before the initiator executes verbatim CLI commands!
+            fake_codex.reset_delay()
+            fake_codex.set_state(mode="hold_turn_start_response", thread_status="idle", resume_status=None)
+            assert fake_codex.turn_started_event.wait(timeout=10), "expected held turn/start to arrive"
             assert len(fake_codex.turn_params) == 1
             assert set(fake_codex.turn_params[0].keys()) == {"threadId", "input"}
             delivered_payload = fake_codex.turn_params[0]["input"][0]["text"]
             cb1_id = parse_callback_id_from_turn_payload(delivered_payload)
+
+            # Start the fake initiator BEFORE turn/start response returns to callbacks receive!
+            ack_key = str(uuid.uuid4())
+            rep_key = str(uuid.uuid4())
+            saw_dispatching = threading.Event()
+            init_out = {}
+
+            def _run_initiator():
+                init_out["res"] = fake_initiator_handle_turn(
+                    initiator_env,
+                    fake_codex,
+                    delivered_payload,
+                    ack_key=ack_key,
+                    rep_key=rep_key,
+                    saw_dispatching=saw_dispatching,
+                )
+
+            init_thread = threading.Thread(target=_run_initiator, daemon=True)
+            init_thread.start()
+            assert saw_dispatching.wait(timeout=5), "expected initiator to observe dispatching before turn/start receipt"
+            time.sleep(0.2)
+            # While dispatching, the initiator MUST wait with ZERO ack and ZERO dialogue reply!
+            assert len(fake_codex.dialogue_replies) == 0
+            show_disp = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb1_id]).stdout)
+            assert show_disp["callback"]["state"] == "dispatching"
+            assert show_disp["callback"]["accepted_at"] is None
+            assert show_disp["callback"]["processing_confirmed_at"] is None
+            assert show_disp["callback"]["replied_at"] is None
+
+            # Now release the turn/start receipt -> receiver records accepted -> initiator completes single reply!
+            fake_codex.release_delay()
+            acc_ev = receiver.wait_for(lambda e: e.get("type") == "accepted")
             assert cb1_id == acc_ev["callback_id"]
+            init_thread.join(timeout=10)
+            assert not init_thread.is_alive(), "initiator thread did not complete after accepted"
 
             # Verify zero canary/secret/path leakage in WebSocket frames and receiver NDJSON.
             owner_secret = token_file.read_text().strip()
@@ -806,26 +863,14 @@ def main():
             ):
                 assert canary not in all_wire, f"canary leaked: {canary}"
 
-            # Accepted alone does NOT prove processing or reply.
-            show_acc = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb1_id]).stdout)
-            assert show_acc["callback"]["state"] == "accepted"
-            assert show_acc["callback"]["accepted_at"] is not None
-            assert show_acc["callback"]["processing_confirmed_at"] is None
-            assert show_acc["callback"]["replied_at"] is None
-
-            # Fake initiator processes strictly from the delivered turn/start payload!
-            ack_key = str(uuid.uuid4())
-            rep_key = str(uuid.uuid4())
-            replied, details1, proc_cb, replied_cb = fake_initiator_handle_turn(
-                env, owner_flags, fake_codex, delivered_payload, ack_key=ack_key, rep_key=rep_key
-            )
+            replied, details1, proc_cb, replied_cb = init_out["res"]
             assert replied and details1["decision"]["id"] == dec["id"]
             assert proc_cb["state"] == "processing" and proc_cb["processing_confirmed_at"] is not None
             assert replied_cb["state"] == "replied" and replied_cb["replied_at"] is not None
             assert len(fake_codex.dialogue_replies) == 1 and "Рекомендация: SECRET_OPT_JSON" in fake_codex.dialogue_replies[0]
 
             # Re-delivering the exact same turn/start payload to the fake initiator MUST NOT publish a second reply!
-            dup_replied, _, _, _ = fake_initiator_handle_turn(env, owner_flags, fake_codex, delivered_payload)
+            dup_replied, _, _, _ = fake_initiator_handle_turn(initiator_env, fake_codex, delivered_payload)
             assert not dup_replied and len(fake_codex.dialogue_replies) == 1
 
             # Lost ack & confirm-reply replays succeed with original request-id; duplicate with new key fails (409).
@@ -839,7 +884,7 @@ def main():
                         "--callback",
                         cb1_id,
                         "--expected-version",
-                        str(show_acc["callback"]["version"]),
+                        str(details1["callback"]["version"]),
                         "--request-id",
                         ack_key,
                     ],
@@ -962,12 +1007,19 @@ def main():
             assert len(fake_codex.turn_params) == 2
             comp_payload = fake_codex.turn_params[1]["input"][0]["text"]
             cb_comp_id = parse_callback_id_from_turn_payload(comp_payload)
+            # Accepted alone does NOT prove processing or reply!
+            show_comp_acc = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb_comp_id]).stdout)
+            assert show_comp_acc["callback"]["state"] == "accepted"
+            assert show_comp_acc["callback"]["accepted_at"] is not None
+            assert show_comp_acc["callback"]["processing_confirmed_at"] is None
+            assert show_comp_acc["callback"]["replied_at"] is None
+
             cb_text = run_cli(env, ["callbacks", "details", *owner_flags, "--callback", cb_comp_id, "--format", "text"]).stdout
             res_text = run_cli(env, ["requests", "result", *owner_flags, "--request", req1_id, "--format", "text"]).stdout
             assert cb_text == res_text and "SECRET_SUMMARY_E2E" in cb_text
             assert "SECRET_SUMMARY_E2E" not in "\n".join(fake_codex.raw_frames)
             assert "SECRET_VERIF_E2E" not in "\n".join(fake_codex.raw_frames)
-            comp_ok, _, _, _ = fake_initiator_handle_turn(env, owner_flags, fake_codex, comp_payload)
+            comp_ok, _, _, _ = fake_initiator_handle_turn(initiator_env, fake_codex, comp_payload)
             assert comp_ok and len(fake_codex.dialogue_replies) == 2
             receiver.stop()
             receiver = None

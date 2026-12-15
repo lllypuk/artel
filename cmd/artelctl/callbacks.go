@@ -105,8 +105,13 @@ func callbacksCmd(args []string, out, errOut io.Writer) int {
 func newCallbacksFlagSet(sub string, opts *callbacksCLIOptions, usageDesc string) *flag.FlagSet {
 	fs := flag.NewFlagSet("artelctl callbacks "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
-	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
+	defaultEndpoint := "http://127.0.0.1:7331"
+	if envEndpoint := strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")); envEndpoint != "" {
+		defaultEndpoint = envEndpoint
+	}
+	defaultToken := strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE"))
+	fs.StringVar(&opts.endpoint, "endpoint", defaultEndpoint, "local daemon URL (defaults to ARTEL_ENDPOINT or http://127.0.0.1:7331)")
+	fs.StringVar(&opts.tokenPath, "token-file", defaultToken, "private owner credential (defaults to ARTEL_TOKEN_FILE or XDG owner token)")
 	fs.Usage = func() {
 		w := fs.Output()
 		_, _ = fmt.Fprintf(w, "Usage: artelctl callbacks %s [flags]\n", sub)

@@ -16,7 +16,7 @@
 
 1. **`codex queue --thread UUID --message TEXT --resume`** — проще на вид, но по `codex queue --help` при неудаче возобновления команда может завершиться с кодом `0` и предупреждением, а также не имеет read-only проверки поддержки и состояния конкретного диалога на этапе подключения.
 2. **Локальный управляемый Codex App Server по Unix WebSocket (`thread/read` + `thread/resume` + `turn/start`)** — выбран как минимальный надёжный путь:
-   - **Явная проверка поддержки при подключении (`artelctl callbacks check` и старт `receive`)**: клиент открывает явный Unix-сокет (`--codex-socket`), выполняет RFC 6455 WebSocket handshake и JSON-RPC `initialize` + `initialized` + `thread/read` (`{"threadId": "<UUID>", "includeTurns": false}`), проверяя совпадение `thread.id` и наличие **распознанного** `thread.status` (`idle`/`notLoaded`/`active`). Неподдерживаемый транспорт (не-WebSocket HTTP, не сокет), отсутствие методов (`-32601`), отсутствие или нераспознанное значение `thread.status` (при котором нельзя надёжно исключить активный ход), отсутствие привязанного диалога или недоступность сокета диагностируются явно с кодом выхода `3` и структурированным JSON `CapabilityReport`.
+   - **Явная проверка поддержки при подключении (`artelctl callbacks check` и старт `receive`)**: клиент открывает явный Unix-сокет (`--codex-socket`), выполняет RFC 6455 WebSocket handshake и JSON-RPC `initialize` + `initialized` + `thread/read` (`{"threadId": "<UUID>", "includeTurns": false}`), проверяя совпадение `thread.id` и наличие **распознанного** `thread.status` (`idle`/`notLoaded`/`active`). Неподдерживаемый транспорт (не-WebSocket HTTP, не сокет), отсутствие методов (`-32601`), отсутствие или нераспознанное значение `thread.status` (при котором нельзя надёжно исключить активный ход) классифицируются как `unsupported_client`, а временные сбои соединения/обрыв сокета при upgrade, отсутствие/закрытие диалога — как `client_unavailable` / `session_unavailable` / `session_closed`. Команда `artelctl callbacks check` возвращает структурированный JSON `CapabilityReport` и код выхода `3` при любом `supported=false` (включая временную недоступность). Долгоживущий `artelctl callbacks receive` немедленно завершается с кодом `3` и событием `client_unsupported` только при `unsupported_client`, а при временной недоступности клиента/сессии остаётся работать с SSE, `0600`-курсором и backoff, чтобы автоматически доставить сохранённое событие после переподключения.
    - **Учёт активного хода инициатора на обеих стадиях (`thread/read` и `thread/resume`)**: если `thread/read` **или** ответ `thread/resume` сообщает активный ход (`active` / `running` / `busy`), несовпадение `thread.id` или невалидный/отсутствующий `status`, адаптер отказывается от вызова `turn/start` и возвращает `retryable_failure` (`session_busy`/`session_unavailable`) либо `unsupported_client`.
    - **Без переопределения полномочий и fail-closed после `turn/start`**: `thread/resume` передаёт только `{"threadId": "<UUID>", "excludeTurns": true}`, а `turn/start` — только `{"threadId": "<UUID>", "input": [{"type": "text", "text": "<FIXED_PAYLOAD>"}]}` без параметров `approvalPolicy`, `sandbox`, `model` и без изменения настроек клиента. После отправки `turn/start` статус `accepted` фиксируется **только** при положительной квитанции запуска с валидным идентификатором хода (`turn.id` / `turnId` без отказанного статуса и без чужого `threadId`); `result: null`, `{}` и произвольные объекты без квитанции, а также любая ошибка RPC после записи `turn/start` (кроме однозначного `-32601 Method not found` -> `unsupported_client`) переводятся в `unknown` (`ambiguous_response`) без автоповтора.
 
@@ -43,7 +43,7 @@
 
 ### Минимальные фиксированные служебные данные без утечек
 
-В `turn/start` передаётся строго фиксированный пакет `artel_callback_v1` (проверяемый `IsFixedCallbackPayload`), содержащий только канонические идентификаторы (`callback_id`, `request_id`, `event_id`, `kind`) и статическую инструкцию на русском: прочитать состояние и детали через авторизованный CLI (`artelctl callbacks details --callback <ID>`), при статусе `dispatching` дождаться перехода в `accepted`, подтвердить обработку только из `accepted` (`ack`), публиковать один краткий ответ на русском (при выборе с вариантами и рекомендацией) **только после успешного собственного `ack`**, не отвечать повторно при дубле/конфликте или статусе `unknown`/`processing`/`replied`, и после публикации подтвердить ответ (`confirm-reply`). Цель запроса, тексты вопросов, варианты, рекомендация, переписка канала, текст итога/проверки, пути файловой системы и секреты никогда не попадают в WebSocket-фреймы и NDJSON-логи получателя.
+В `turn/start` передаётся строго фиксированный пакет `artel_callback_v1` (проверяемый `IsFixedCallbackPayload`), содержащий только канонические идентификаторы (`callback_id`, `request_id`, `event_id`, `kind`) и статическую инструкцию на русском: прочитать состояние и детали через авторизованный CLI (`artelctl callbacks details --callback <ID>`), при статусе `dispatching` дождаться перехода в `accepted`, подтвердить обработку только из `accepted` (`ack`), публиковать один краткий ответ на русском (при выборе с вариантами и рекомендацией) **только после успешного собственного `ack`**, не отвечать повторно при дубле/конфликте или статусе `unknown`/`processing`/`replied`, и после публикации подтвердить ответ (`confirm-reply`). Чтобы эти команды без встроенных путей и секретов работали с изолированным демоном, все подкоманды `artelctl callbacks` читают адрес и файл токена владельца из флагов `--endpoint` / `--token-file` либо из окружения `ARTEL_ENDPOINT` / `ARTEL_TOKEN_FILE` (с запасным переходом на `http://127.0.0.1:7331` и XDG-путь по умолчанию). Цель запроса, тексты вопросов, варианты, рекомендация, переписка канала, текст итога/проверки, пути файловой системы и секреты никогда не попадают в WebSocket-фреймы и NDJSON-логи получателя.
 
 ### Сохранение события, восстановление и запрет слепого повтора
 
@@ -62,30 +62,34 @@ make test-callbacks-e2e
 
 Сценарий [`tests/e2e/callbacks_acceptance.py`](../../tests/e2e/callbacks_acceptance.py) поднимает временный `arteld`, loopback SSE-прокси, локальный подставной Codex App Server по Unix WebSocket и проверяет:
 
-1. Явную диагностику неподдерживаемых клиентов (`agterm`, не-WebSocket HTTP, отсутствие `thread/read` `-32601` -> код выхода `3` и `client_unsupported`, 0 вызовов `turn/start`).
-2. Активный ход (`status: active` -> `session_busy`, 0 вызовов `thread/resume`/`turn/start`) -> завершение хода (`idle`) -> `thread/resume(excludeTurns:true)` + `turn/start` без переопределения полномочий и без утечек секретов, путей и текстов события.
-3. Разделение `accepted_at`, `processing_confirmed_at` и `replied_at`, проверку `timing`, повтор после потери подтверждения с тем же `--request-id`, отказ на дубле с новым ключом, обрыв SSE и перезапуск получателя без повторного ответа.
+1. Явную диагностику неподдерживаемых клиентов (`agterm`, не-WebSocket HTTP, отсутствие `status` или `thread/read` `-32601` -> код выхода `3` и `client_unsupported`, 0 вызовов `turn/start`).
+2. Активный ход (включая случай, когда `thread/read` видит `idle`, а `thread/resume` — `active` -> `session_busy`, 0 вызовов `turn/start`) -> завершение хода (`idle`) -> `thread/resume(excludeTurns:true)` + `turn/start` без переопределения полномочий и без утечек секретов, путей и текстов события.
+3. Окно гонки `dispatching -> accepted` (инициатор запускается из доставленного пакета `turn/start` до возврата квитанции `turn/start` получателю, наблюдает `dispatching`, ждёт без `ack` и без ответа, а после фиксации `accepted` исполняет дословные команды `artelctl callbacks details|ack|confirm-reply` из пакета через `ARTEL_ENDPOINT` / `ARTEL_TOKEN_FILE`), разделение `accepted_at`, `processing_confirmed_at` и `replied_at`, проверку `timing`, отказ на дубле доставки и на новом ключе, повтор после потери подтверждения с тем же `--request-id`, обрыв SSE и перезапуск получателя без повторного ответа.
 4. Отключение подставного клиента на время `request_completed` -> сохранение события и backoff `client_unavailable` -> переподключение -> однократную доставку и совпадение `callbacks details --format text` с `requests result --format text`.
-5. Реальную блокировку `work_blocked`, обрыв после `turn/start` (`unknown` / `transport_disconnected`) без слепого автоповтора при рестарте получателя, `SIGKILL` демона во время `dispatching` (`unknown` / `daemon_restart`), границы авторизации (`401`) и нетронутую пассивную привязку `agterm` (`notify_only`).
+5. Неоднозначные ответы после `turn/start` (RPC error и пустой `result:{}` -> `unknown` / `ambiguous_response` без автоповтора), реальную блокировку `work_blocked`, обрыв после `turn/start` (`unknown` / `transport_disconnected`) без слепого автоповтора при рестарте получателя, `SIGKILL` демона во время `dispatching` (`unknown` / `daemon_restart`), границы авторизации (`401`) и нетронутую пассивную привязку `agterm` (`notify_only`).
 
 ### Порядок закрытого живого пилота (только после отдельного разрешения владельца)
 
-1. Запустить изолированный `arteld`, зарегистрировать проект, создать запрос и получить `REQUEST` и канонический `THREAD_UUID` исходного диалога Codex.
+1. Запустить изолированный `arteld`, зарегистрировать проект, создать запрос и получить `REQUEST` и канонический `THREAD_UUID` исходного диалога Codex. В локальном окружении процесса, где инициатор запускает `artelctl`, заранее экспортировать `ARTEL_ENDPOINT` и `ARTEL_TOKEN_FILE` (и при необходимости добавить каталог бинарников в `PATH`), чтобы дословные команды `artelctl callbacks details|ack|confirm-reply` из пакета `artel_callback_v1` обращались к изолированному демону без передачи путей и секретов в WebSocket-фреймах:
+   ```sh
+   export ARTEL_ENDPOINT="http://127.0.0.1:<PORT>"
+   export ARTEL_TOKEN_FILE="$ARTEL_TMP/private/owner.token"
+   ```
 2. Запустить локальный управляемый Codex App Server на приватном Unix-сокете `CODEX_SOCKET` и проверить поддержку до привязки:
    ```sh
    "$ARTELCTL" callbacks check --client codex --codex-socket "$CODEX_SOCKET" --conversation "$THREAD_UUID"
    ```
 3. Явно привязать запрос к исходному диалогу и запустить получатель в отдельном процессе:
    ```sh
-   "$ARTELCTL" callbacks bind --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+   "$ARTELCTL" callbacks bind --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN_FILE" \
      --request "$REQUEST" --client codex --conversation "$THREAD_UUID"
 
-   "$ARTELCTL" callbacks receive --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+   "$ARTELCTL" callbacks receive --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN_FILE" \
      --request "$REQUEST" --client codex --codex-socket "$CODEX_SOCKET" \
      --cursor-file "$ARTEL_TMP/private/callback-$REQUEST.cursor.json"
    ```
 4. Завершить ход инициатора в диалоге. После события `decision_requested`, `work_blocked` или `request_completed` инициатор возобновляется в том же диалоге, вызывает `artelctl callbacks details`, `ack`, публикует один краткий ответ на русском (при выборе — с рекомендацией) и вызывает `confirm-reply`.
-5. Проверить хронологию и интервалы через `artelctl callbacks show --callback <CB_ID>` и при необходимости снять привязку через `artelctl callbacks unbind`.
+5. Проверить хронологию и интервалы через `artelctl callbacks show --callback <CB_ID>` и при необходимости снять привязку через `artelctl callbacks unbind --request "$REQUEST"`.
 
 ## Ограничения
 

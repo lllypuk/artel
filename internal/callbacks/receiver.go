@@ -403,34 +403,19 @@ func (r *Receiver) ensureEventPersisted(ctx context.Context, ev domain.RequestEv
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		items, instID, err := r.client.ListAllCallbacks(ctx, store.CallbackQuery{
+		// arteld materializes request_callbacks in the same SQLite transaction as
+		// request_events whenever an active binding exists. Querying ListAllCallbacks
+		// (across all states, including superseded) verifies durable server visibility
+		// and instance_id before Watch advances the cursor; if no row exists, the
+		// event predated or occurred without an active binding and is safe to advance.
+		_, instID, err := r.client.ListAllCallbacks(ctx, store.CallbackQuery{
 			RequestID: ev.RequestID,
 			Kind:      ev.Kind,
 		})
 		if err == nil {
-			if err := r.verifyInstanceID(instID); err != nil {
-				return err
-			}
-			for _, cb := range items {
-				if cb.EventID == ev.EventID || matchesEventSource(cb, ev) {
-					return nil
-				}
-			}
-			// No callback row for this event: confirm binding was inactive or superseded
-			// before allowing the cursor to advance.
-			b, bErr := r.client.GetBinding(ctx, ev.RequestID)
-			if IsNotFound(bErr) || (bErr == nil && b.Status != domain.CallbackBindingActive) {
-				return nil
-			}
-			if bErr != nil && (IsUnauthorized(bErr) || IsResetRequired(bErr)) {
-				return wrapResetRequired(bErr)
-			}
-			if bErr == nil {
-				// Active binding exists but event was not materialized (e.g., already superseded);
-				// allow cursor advance and let reconcile inspect current state.
-				return nil
-			}
-		} else if IsUnauthorized(err) || IsResetRequired(err) {
+			return r.verifyInstanceID(instID)
+		}
+		if IsUnauthorized(err) || IsResetRequired(err) {
 			return wrapResetRequired(err)
 		}
 		timer := time.NewTimer(eventPersistRetryDelay)
@@ -440,22 +425,6 @@ func (r *Receiver) ensureEventPersisted(ctx context.Context, ev domain.RequestEv
 			return ctx.Err()
 		case <-timer.C:
 		}
-	}
-}
-
-func matchesEventSource(cb domain.RequestCallback, ev domain.RequestEvent) bool {
-	switch ev.Kind {
-	case domain.RequestEventDecisionRequested:
-		return ev.DecisionID != "" && cb.DecisionID == ev.DecisionID
-	case domain.RequestEventRequestCompleted:
-		return cb.SourceID == "request:"+ev.RequestID
-	case domain.RequestEventWorkBlocked:
-		if ev.BlockSource == domain.RequestBlockSourceReview && ev.ReviewID != "" {
-			return cb.SourceID == "review:"+ev.ReviewID
-		}
-		return cb.SourceID == "acp:"+ev.EventID
-	default:
-		return false
 	}
 }
 

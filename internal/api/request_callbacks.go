@@ -268,6 +268,16 @@ func handleClaimCallback(w http.ResponseWriter, r *http.Request, s *store.Store)
 	sendStoreResult(w, res, err)
 }
 
+func parseOptionalNonEmptyField(val *string, name string) (string, error) {
+	if val == nil {
+		return "", nil
+	}
+	if *val == "" {
+		return "", domain.Invalid("invalid " + name)
+	}
+	return *val, nil
+}
+
 func parseRecordCallbackAttemptJSON(w http.ResponseWriter, r *http.Request) (store.RecordCallbackAttemptInput, bool) {
 	var raw struct {
 		Outcome       string  `json:"outcome"`
@@ -279,43 +289,37 @@ func parseRecordCallbackAttemptJSON(w http.ResponseWriter, r *http.Request) (sto
 		return store.RecordCallbackAttemptInput{}, false
 	}
 	in := store.RecordCallbackAttemptInput{Outcome: raw.Outcome}
+	var err error
 	switch raw.Outcome {
 	case domain.CallbackAttemptRetryableFailure:
 		if raw.FailureReason == nil || raw.UnknownReason != nil || raw.ClientRef != nil {
-			publicError(w, domain.Invalid("failure_reason required and other fields invalid for retryable_failure"))
-			return store.RecordCallbackAttemptInput{}, false
+			err = domain.Invalid("failure_reason required and other fields invalid for retryable_failure")
+		} else {
+			in.FailureReason = *raw.FailureReason
 		}
-		in.FailureReason = *raw.FailureReason
 	case domain.CallbackAttemptUnsupportedClient:
 		if raw.UnknownReason != nil || raw.ClientRef != nil {
-			publicError(w, domain.Invalid("unknown_reason and client_ref are invalid for unsupported_client"))
-			return store.RecordCallbackAttemptInput{}, false
-		}
-		if raw.FailureReason != nil {
-			in.FailureReason = *raw.FailureReason
+			err = domain.Invalid("unknown_reason and client_ref are invalid for unsupported_client")
+		} else {
+			in.FailureReason, err = parseOptionalNonEmptyField(raw.FailureReason, "failure_reason")
 		}
 	case domain.CallbackAttemptUnknown:
 		if raw.FailureReason != nil || raw.ClientRef != nil {
-			publicError(w, domain.Invalid("failure_reason and client_ref are invalid for unknown outcome"))
-			return store.RecordCallbackAttemptInput{}, false
-		}
-		if raw.UnknownReason != nil {
-			if *raw.UnknownReason == "" {
-				publicError(w, domain.Invalid("invalid unknown_reason"))
-				return store.RecordCallbackAttemptInput{}, false
-			}
-			in.UnknownReason = *raw.UnknownReason
+			err = domain.Invalid("failure_reason and client_ref are invalid for unknown outcome")
+		} else {
+			in.UnknownReason, err = parseOptionalNonEmptyField(raw.UnknownReason, "unknown_reason")
 		}
 	case domain.CallbackAttemptAccepted:
 		if raw.FailureReason != nil || raw.UnknownReason != nil {
-			publicError(w, domain.Invalid("failure_reason and unknown_reason are invalid for accepted outcome"))
-			return store.RecordCallbackAttemptInput{}, false
-		}
-		if raw.ClientRef != nil {
+			err = domain.Invalid("failure_reason and unknown_reason are invalid for accepted outcome")
+		} else if raw.ClientRef != nil {
 			in.ClientRef = *raw.ClientRef
 		}
 	default:
-		publicError(w, domain.Invalid("invalid attempt outcome"))
+		err = domain.Invalid("invalid attempt outcome")
+	}
+	if err != nil {
+		publicError(w, err)
 		return store.RecordCallbackAttemptInput{}, false
 	}
 	return in, true

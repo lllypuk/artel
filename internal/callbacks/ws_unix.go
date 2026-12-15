@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -38,9 +39,12 @@ var (
 )
 
 type unixWSConn struct {
-	conn net.Conn
-	br   *bufio.Reader
-	bw   *bufio.Writer
+	conn       net.Conn
+	br         *bufio.Reader
+	bw         *bufio.Writer
+	stopCancel func() bool
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 func validateUnixSocketPath(socketPath string) (string, error) {
@@ -96,19 +100,47 @@ func dialUnixWebSocket(ctx context.Context, socketPath string) (*unixWSConn, err
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
+	// Abort blocked socket reads/writes promptly on context cancellation across the
+	// entire lifetime of the connection without overwriting deadlines later.
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
 	ws := &unixWSConn{
-		conn: conn,
-		br:   bufio.NewReaderSize(conn, 16*1024),
-		bw:   bufio.NewWriterSize(conn, 16*1024),
+		conn:       conn,
+		br:         bufio.NewReaderSize(conn, 16*1024),
+		bw:         bufio.NewWriterSize(conn, 16*1024),
+		stopCancel: stopCancel,
 	}
-	if err := ws.handshake(); err != nil {
-		_ = conn.Close()
+	if err := ws.handshake(ctx); err != nil {
+		_ = ws.Close()
 		return nil, err
 	}
 	return ws, nil
 }
 
-func (c *unixWSConn) handshake() error {
+func classifyUpgradeReadError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: %w", errWSUnavailable, ctx.Err())
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%w: %w", errWSUnavailable, err)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return fmt.Errorf("%w: %w", errWSUnavailable, err)
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return fmt.Errorf("%w: %w", errWSUnavailable, err)
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return fmt.Errorf("%w: %w", errWSUnavailable, err)
+	}
+	return fmt.Errorf("%w: invalid HTTP upgrade response: %w", errWSProtocol, err)
+}
+
+func (c *unixWSConn) handshake(ctx context.Context) error {
 	var rawKey [16]byte
 	if _, err := rand.Read(rawKey[:]); err != nil {
 		return err
@@ -121,14 +153,14 @@ func (c *unixWSConn) handshake() error {
 		"Sec-WebSocket-Key: " + key + "\r\n" +
 		"Sec-WebSocket-Version: 13\r\n\r\n"
 	if _, err := c.bw.WriteString(reqText); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errWSUnavailable, err)
 	}
 	if err := c.bw.Flush(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errWSUnavailable, err)
 	}
 	resp, err := http.ReadResponse(c.br, &http.Request{Method: http.MethodGet})
 	if err != nil {
-		return fmt.Errorf("%w: invalid HTTP upgrade response", errWSProtocol)
+		return classifyUpgradeReadError(ctx, err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusSwitchingProtocols {
@@ -158,13 +190,15 @@ func headerContainsToken(header, token string) bool {
 	return false
 }
 
-func (c *unixWSConn) SetDeadline(t time.Time) {
-	_ = c.conn.SetDeadline(t)
-}
-
 func (c *unixWSConn) Close() error {
-	_ = c.writeFrame(wsOpClose, nil)
-	return c.conn.Close()
+	c.closeOnce.Do(func() {
+		if c.stopCancel != nil {
+			c.stopCancel()
+		}
+		_ = c.writeFrame(wsOpClose, nil)
+		c.closeErr = c.conn.Close()
+	})
+	return c.closeErr
 }
 
 func (c *unixWSConn) WriteText(payload []byte) error {

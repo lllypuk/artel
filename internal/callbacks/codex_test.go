@@ -2,6 +2,7 @@ package callbacks
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha1" // #nosec G505 -- Test RFC 6455 WebSocket server requires SHA-1 by spec.
 	"encoding/base64"
 	"encoding/binary"
@@ -22,22 +23,29 @@ import (
 )
 
 type fakeCodexBehavior struct {
-	nonWS                bool
-	rejectInit           bool
-	unsupportedRead      bool
-	unsupportedResume    bool
-	unsupportedTurnStart bool
-	dropAfterTurnStart   bool
-	wrongThreadID        bool
-	missingThread        bool
-	threadStatus         string // default "idle"; use "OMIT" to omit status field
-	resumeStatus         string // defaults to threadStatus; use "OMIT" to omit status
-	resumeWrongThread    bool
-	resumeEmptyResult    bool
-	turnStartErrCode     int
-	turnStartErrMsg      string
-	turnStartRawResult   json.RawMessage
-	sendNotifyBeforeResp bool
+	nonWS                  bool
+	closeDuringUpgrade     bool
+	rejectInit             bool
+	unsupportedRead        bool
+	unsupportedResume      bool
+	unsupportedTurnStart   bool
+	dropAfterTurnStart     bool
+	hangOnRead             bool
+	hangOnTurnStart        bool
+	sendServerReqBefore    bool
+	readBothResultAndError bool
+	turnBothResultAndError bool
+	onResumeReplied        func()
+	wrongThreadID          bool
+	missingThread          bool
+	threadStatus           string // default "idle"; use "OMIT" to omit status field
+	resumeStatus           string // defaults to threadStatus; use "OMIT" to omit status
+	resumeWrongThread      bool
+	resumeEmptyResult      bool
+	turnStartErrCode       int
+	turnStartErrMsg        string
+	turnStartRawResult     json.RawMessage
+	sendNotifyBeforeResp   bool
 }
 
 type fakeCodexServer struct {
@@ -125,7 +133,11 @@ func (s *fakeCodexServer) handleConn(conn net.Conn) {
 	}
 	s.mu.Lock()
 	nonWS := s.behavior.nonWS
+	closeUpgrade := s.behavior.closeDuringUpgrade
 	s.mu.Unlock()
+	if closeUpgrade {
+		return
+	}
 	if nonWS {
 		_, _ = conn.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))
 		return
@@ -169,6 +181,11 @@ func (s *fakeCodexServer) handleConn(conn net.Conn) {
 		if beh.sendNotifyBeforeResp {
 			_ = writeServerWSFrame(conn, wsOpText, []byte(`{"jsonrpc":"2.0","method":"thread/status/changed","params":{}}`))
 		}
+		if beh.sendServerReqBefore {
+			// Server-initiated RPC request carrying the same id AND a method field; must be skipped.
+			raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "method": "client/ping", "params": map[string]any{}})
+			_ = writeServerWSFrame(conn, wsOpText, raw)
+		}
 		if !s.replyRPC(conn, rpc.ID, rpc.Method, rpc.Params, beh, threadID) {
 			return
 		}
@@ -202,18 +219,38 @@ func (s *fakeCodexServer) replyRPC(conn net.Conn, id json.RawMessage, method str
 		}
 		return writeResult(map[string]any{"userAgent": "codex-fake/0.177.4"})
 	case "thread/read":
+		if beh.hangOnRead {
+			time.Sleep(5 * time.Second)
+			return false
+		}
+		if beh.readBothResultAndError {
+			raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": threadResultObj(threadID, "idle"), "error": map[string]any{"code": -32000, "message": "err"}})
+			return writeServerWSFrame(conn, wsOpText, raw) == nil
+		}
 		return replyFakeThreadRead(writeResult, writeErr, beh, threadID)
 	case "thread/resume":
 		s.mu.Lock()
 		s.resumeParams = append(s.resumeParams, params)
 		s.mu.Unlock()
-		return replyFakeThreadResume(writeResult, writeErr, beh, threadID)
+		ok := replyFakeThreadResume(writeResult, writeErr, beh, threadID)
+		if beh.onResumeReplied != nil {
+			beh.onResumeReplied()
+		}
+		return ok
 	case "turn/start":
 		s.mu.Lock()
 		s.turnParams = append(s.turnParams, params)
 		s.turnCount++
 		n := s.turnCount
 		s.mu.Unlock()
+		if beh.hangOnTurnStart {
+			time.Sleep(5 * time.Second)
+			return false
+		}
+		if beh.turnBothResultAndError {
+			raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turnId": "t-1"}, "error": map[string]any{"code": -32000, "message": "err"}})
+			return writeServerWSFrame(conn, wsOpText, raw) == nil
+		}
 		return replyFakeTurnStart(writeResult, writeErr, beh, n)
 	default:
 		return writeErr(jsonRPCMethodNotFound, "Method not found")
@@ -366,6 +403,14 @@ func TestFormatCallbackPayloadStrictValidation(t *testing.T) {
 	}
 }
 
+func assertCheckFailure(t *testing.T, adapter CodexAppServerAdapter, threadID, wantReason string) {
+	t.Helper()
+	rep := adapter.Check(t.Context(), threadID)
+	if rep.Supported || rep.Reason != wantReason || rep.TargetState != "" {
+		t.Fatalf("expected unsupported reason=%q empty TargetState, got %+v", wantReason, rep)
+	}
+}
+
 func TestCodexAdapterCheckScenarios(t *testing.T) {
 	threadID := uuid.NewV4().String()
 	srv := startFakeCodexServer(t, threadID, fakeCodexBehavior{
@@ -378,12 +423,30 @@ func TestCodexAdapterCheckScenarios(t *testing.T) {
 		t.Fatalf("expected supported idle check, got %+v", rep)
 	}
 
-	// Missing or unrecognized status must fail Check (cannot reliably detect active turns).
-	for _, st := range []string{"OMIT", "mystery_state"} {
-		srv.setBehavior(fakeCodexBehavior{threadStatus: st})
-		if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureUnsupportedClient {
-			t.Fatalf("status=%q: expected unsupported_client, got %+v", st, rep)
-		}
+	// Server-initiated request with method + matching ID must be skipped cleanly.
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", sendServerReqBefore: true})
+	if rep := adapter.Check(t.Context(), threadID); !rep.Supported || rep.TargetState != "idle" {
+		t.Fatalf("expected server request skip to succeed, got %+v", rep)
+	}
+
+	cases := []struct {
+		name       string
+		beh        fakeCodexBehavior
+		wantReason string
+	}{
+		{"omit_status", fakeCodexBehavior{threadStatus: "OMIT"}, domain.CallbackFailureUnsupportedClient},
+		{"unknown_status", fakeCodexBehavior{threadStatus: "mystery_state"}, domain.CallbackFailureUnsupportedClient},
+		{"upgrade_eof", fakeCodexBehavior{closeDuringUpgrade: true}, domain.CallbackFailureClientUnavailable},
+		{"result_and_error", fakeCodexBehavior{readBothResultAndError: true}, domain.CallbackFailureUnsupportedClient},
+		{"non_ws", fakeCodexBehavior{nonWS: true}, domain.CallbackFailureUnsupportedClient},
+		{"unsupported_read", fakeCodexBehavior{unsupportedRead: true}, domain.CallbackFailureUnsupportedClient},
+		{"missing_thread", fakeCodexBehavior{missingThread: true}, domain.CallbackFailureSessionUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv.setBehavior(tc.beh)
+			assertCheckFailure(t, adapter, threadID, tc.wantReason)
+		})
 	}
 
 	srv.setBehavior(fakeCodexBehavior{threadStatus: "closed"})
@@ -391,25 +454,8 @@ func TestCodexAdapterCheckScenarios(t *testing.T) {
 		t.Fatalf("expected session_closed on closed thread, got %+v", rep)
 	}
 
-	srv.setBehavior(fakeCodexBehavior{nonWS: true})
-	if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureUnsupportedClient {
-		t.Fatalf("expected unsupported_client on non-WS, got %+v", rep)
-	}
-
-	srv.setBehavior(fakeCodexBehavior{unsupportedRead: true})
-	if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureUnsupportedClient {
-		t.Fatalf("expected unsupported_client on missing thread/read, got %+v", rep)
-	}
-
-	srv.setBehavior(fakeCodexBehavior{missingThread: true})
-	if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureSessionUnavailable {
-		t.Fatalf("expected session_unavailable on missing thread, got %+v", rep)
-	}
-
 	srv.stop()
-	if rep := adapter.Check(t.Context(), threadID); rep.Supported || rep.Reason != domain.CallbackFailureClientUnavailable {
-		t.Fatalf("expected client_unavailable on stopped server, got %+v", rep)
-	}
+	assertCheckFailure(t, adapter, threadID, domain.CallbackFailureClientUnavailable)
 }
 
 func makeTestPayload(t *testing.T) string {
@@ -476,6 +522,14 @@ func TestCodexAdapterPreStartValidationRefusesUnsafeTurnLaunch(t *testing.T) {
 	}
 }
 
+func assertPostStartUnknown(t *testing.T, adapter CodexAppServerAdapter, threadID, payload, wantReason string) {
+	t.Helper()
+	res := adapter.Dispatch(t.Context(), threadID, payload)
+	if res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != wantReason {
+		t.Fatalf("expected unknown/%s, got %+v", wantReason, res)
+	}
+}
+
 func TestCodexAdapterPostStartAmbiguityAndReceiptValidation(t *testing.T) {
 	threadID := uuid.NewV4().String()
 	payload := makeTestPayload(t)
@@ -501,40 +555,89 @@ func TestCodexAdapterPostStartAmbiguityAndReceiptValidation(t *testing.T) {
 		t.Fatalf("unexpected turn/start params: %+v", turnParams[0])
 	}
 
-	// Post-turn/start RPC error containing "closed" MUST resolve to unknown (NEVER retryable_failure)!
-	srv.setBehavior(fakeCodexBehavior{
-		threadStatus:     "idle",
-		turnStartErrCode: -32603,
-		turnStartErrMsg:  "connection closed after submitting turn",
-	})
-	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != domain.CallbackUnknownAmbiguousResponse {
-		t.Fatalf("ambiguous RPC error after turn/start must be unknown/ambiguous_response, got %+v", res)
-	}
-
 	// Confirmed -32601 on turn/start is diagnosed separately as unsupported_client.
 	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", unsupportedTurnStart: true})
 	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnsupportedClient || res.FailureReason != domain.CallbackFailureUnsupportedClient {
 		t.Fatalf("-32601 on turn/start must be unsupported_client, got %+v", res)
 	}
 
-	// Missing/null/empty/failed turn/start results MUST resolve to unknown (NEVER false accepted)!
+	// Post-turn/start RPC error, missing/contradictory receipts, result+error, and drops -> unknown (NEVER accepted/retryable)!
+	unknownCases := []struct {
+		name   string
+		beh    fakeCodexBehavior
+		reason string
+	}{
+		{"rpc_error_closed", fakeCodexBehavior{threadStatus: "idle", turnStartErrCode: -32603, turnStartErrMsg: "connection closed after submitting turn"}, domain.CallbackUnknownAmbiguousResponse},
+		{"result_and_error", fakeCodexBehavior{threadStatus: "idle", turnBothResultAndError: true}, domain.CallbackUnknownAmbiguousResponse},
+		{"drop_after_turn_start", fakeCodexBehavior{threadStatus: "idle", dropAfterTurnStart: true}, domain.CallbackUnknownTransportDisconnected},
+	}
 	for _, raw := range []string{
 		`null`,
 		`{}`,
 		`{"ok":true}`,
 		`{"turn":{}}`,
 		`{"turn":{"id":"t1","status":"failed"}}`,
+		`{"turn":{"id":"t1","status":"unrecognized_status"}}`,
+		`{"turnId":"t1","turn":{"id":"t2"}}`,
+		`{"turnId":"t1","status":"queued","turn":{"id":"t1","status":"running"}}`,
+		`{"turnId":"t1","threadId":"` + uuid.NewV4().String() + `"}`,
 		`{"turn":{"id":"t1","threadId":"` + uuid.NewV4().String() + `"}}`,
 	} {
-		srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", turnStartRawResult: json.RawMessage(raw)})
-		if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != domain.CallbackUnknownAmbiguousResponse {
-			t.Fatalf("result %s must be unknown/ambiguous_response (never accepted), got %+v", raw, res)
-		}
+		unknownCases = append(unknownCases, struct {
+			name   string
+			beh    fakeCodexBehavior
+			reason string
+		}{raw, fakeCodexBehavior{threadStatus: "idle", turnStartRawResult: json.RawMessage(raw)}, domain.CallbackUnknownAmbiguousResponse})
+	}
+	for _, tc := range unknownCases {
+		srv.setBehavior(tc.beh)
+		assertPostStartUnknown(t, adapter, threadID, payload, tc.reason)
+	}
+}
+
+func TestCodexAdapterCancellationAbortsBlockedIOAndPreventsTurnStart(t *testing.T) {
+	threadID := uuid.NewV4().String()
+	payload := makeTestPayload(t)
+	srv := startFakeCodexServer(t, threadID, fakeCodexBehavior{hangOnRead: true})
+	adapter := CodexAppServerAdapter{Socket: srv.socketPath, Timeout: 10 * time.Second}
+
+	// 1. Cancel while blocked reading thread/read aborts promptly (not waiting 10s).
+	ctx1, cancel1 := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer cancel1()
+	start := time.Now()
+	rep := adapter.Check(ctx1, threadID)
+	if rep.Supported || rep.Reason != domain.CallbackFailureClientUnavailable || time.Since(start) > 2*time.Second {
+		t.Fatalf("blocked Check did not abort promptly on cancel: rep=%+v elapsed=%v", rep, time.Since(start))
 	}
 
-	// Socket drop after turn/start -> unknown/transport_disconnected.
-	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", dropAfterTurnStart: true})
-	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != domain.CallbackUnknownTransportDisconnected {
-		t.Fatalf("expected unknown/transport_disconnected after drop, got %+v", res)
+	// 2. Cancel during thread/resume prevents writing turn/start altogether.
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	srv.setBehavior(fakeCodexBehavior{
+		threadStatus: "idle",
+		onResumeReplied: func() {
+			cancel2()
+		},
+	})
+	res := adapter.Dispatch(ctx2, threadID, payload)
+	if res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureTemporaryError {
+		t.Fatalf("cancel before turn/start must return retryable_failure/temporary_error, got %+v", res)
+	}
+	_, turns, _, _ := srv.snapshot()
+	if turns != 0 {
+		t.Fatalf("expected 0 turn/start calls when canceled during resume, got %d", turns)
+	}
+
+	// 3. Cancel while blocked waiting for turn/start response aborts promptly as unknown/interrupted.
+	ctx3, cancel3 := context.WithCancel(t.Context())
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", hangOnTurnStart: true})
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		cancel3()
+	}()
+	start = time.Now()
+	res = adapter.Dispatch(ctx3, threadID, payload)
+	if res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != domain.CallbackUnknownInterrupted || time.Since(start) > 2*time.Second {
+		t.Fatalf("blocked turn/start did not abort promptly as unknown/interrupted: res=%+v elapsed=%v", res, time.Since(start))
 	}
 }

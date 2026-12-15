@@ -1,6 +1,7 @@
 package callbacks
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -64,8 +65,10 @@ type codexThreadResponse struct {
 }
 
 type codexTurnStartResult struct {
-	TurnID string `json:"turnId"`
-	Turn   *struct {
+	TurnID   string `json:"turnId"`
+	ThreadID string `json:"threadId"`
+	Status   string `json:"status"`
+	Turn     *struct {
 		ID       string `json:"id"`
 		ThreadID string `json:"threadId"`
 		Status   string `json:"status"`
@@ -125,9 +128,6 @@ func wsNotify(ws *unixWSConn, method string, params any) error {
 }
 
 func wsCall(ctx context.Context, ws *unixWSConn, id int64, method string, params any) (json.RawMessage, *jsonRPCError, error) {
-	if deadline, ok := ctx.Deadline(); ok {
-		ws.SetDeadline(deadline)
-	}
 	reqID := id
 	raw, err := json.Marshal(jsonRPCRequest{
 		JSONRPC: "2.0",
@@ -157,18 +157,22 @@ func wsReadResponse(ctx context.Context, ws *unixWSConn, wantID int64) (json.Raw
 		if err := json.Unmarshal(data, &resp); err != nil {
 			return nil, nil, fmt.Errorf("%w: malformed JSON-RPC frame", errWSProtocol)
 		}
-		if len(resp.ID) == 0 || string(resp.ID) == "null" {
-			// Server-initiated notification; ignore while waiting for our RPC response.
+		if resp.Method != "" || len(resp.ID) == 0 || string(resp.ID) == "null" {
+			// Server-initiated notification or server-initiated request; never confuse with our response.
 			continue
 		}
 		var gotID int64
 		if err := json.Unmarshal(resp.ID, &gotID); err != nil || gotID != wantID {
 			continue
 		}
+		hasResult := len(bytes.TrimSpace(resp.Result)) > 0
+		if resp.Error != nil && hasResult {
+			return nil, nil, fmt.Errorf("%w: JSON-RPC response contains both result and error", errWSProtocol)
+		}
 		if resp.Error != nil {
 			return nil, resp.Error, nil
 		}
-		if len(resp.Result) == 0 {
+		if !hasResult {
 			return nil, nil, fmt.Errorf("%w: empty JSON-RPC result", errWSProtocol)
 		}
 		return resp.Result, nil, nil
@@ -322,7 +326,10 @@ func evaluateThreadReadCheck(report CapabilityReport, canonicalConv string, raw 
 	status, category, reason, diag := validateCodexThreadResponse(raw, canonicalConv, "thread/read")
 	if reason != "" {
 		report.Reason = reason
-		report.TargetState = status
+		// Never leak arbitrary/unrecognized server status strings into TargetState.
+		if category != "" {
+			report.TargetState = status
+		}
 		report.Diagnostic = diag
 		return report
 	}
@@ -464,9 +471,6 @@ func codexCheckThreadStage(ctx context.Context, ws *unixWSConn, rpcID int64, met
 }
 
 func codexStartTurn(parentCtx, callCtx context.Context, ws *unixWSConn, canonicalConv, payload string) DispatchResult {
-	if deadline, ok := callCtx.Deadline(); ok {
-		ws.SetDeadline(deadline)
-	}
 	reqID := int64(4)
 	raw, err := json.Marshal(jsonRPCRequest{
 		JSONRPC: "2.0",
@@ -483,6 +487,14 @@ func codexStartTurn(parentCtx, callCtx context.Context, ws *unixWSConn, canonica
 		},
 	})
 	if err != nil {
+		return DispatchResult{
+			Outcome:       domain.CallbackAttemptRetryableFailure,
+			FailureReason: domain.CallbackFailureTemporaryError,
+		}
+	}
+	// Check cancellation/deadline right before writing turn/start: nothing has been
+	// sent yet, so refusing here avoids launching a turn on an already-canceled call.
+	if parentCtx.Err() != nil || callCtx.Err() != nil {
 		return DispatchResult{
 			Outcome:       domain.CallbackAttemptRetryableFailure,
 			FailureReason: domain.CallbackFailureTemporaryError,
@@ -557,9 +569,44 @@ func classifyPostStartError(parentCtx, callCtx context.Context, err error) Dispa
 	}
 }
 
-// extractValidatedTurnReceipt requires a positive turn launch receipt (a non-empty,
-// sanitized turn.id or turnId without failed/rejected status or mismatched threadId)
-// so result:null, {}, or arbitrary objects are never recorded as accepted.
+func validTurnLaunchStatus(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "queued", "pending", "started", "running", "active", "in_progress", "inprogress", "completed":
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeConsistentReceiptField(a, b string) (string, bool) {
+	if a != "" && b != "" && a != b {
+		return "", false
+	}
+	if a != "" {
+		return a, true
+	}
+	return b, true
+}
+
+func validateReceiptThreads(canonicalConv string, tids ...string) bool {
+	for _, tid := range tids {
+		if tid == "" {
+			continue
+		}
+		gotThread, ok := domain.NormalizeCallbackConversationID(tid)
+		if !ok || gotThread != canonicalConv {
+			return false
+		}
+	}
+	return true
+}
+
+// extractValidatedTurnReceipt requires a positive, non-contradictory turn launch
+// receipt (matching flat/nested turn IDs, thread IDs, and allowed statuses) so
+// null, {}, or conflicting/ambiguous objects never produce a false accepted state.
 func extractValidatedTurnReceipt(raw json.RawMessage, canonicalConv string) (string, bool) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" || !strings.HasPrefix(trimmed, "{") {
@@ -569,23 +616,24 @@ func extractValidatedTurnReceipt(raw json.RawMessage, canonicalConv string) (str
 	if json.Unmarshal(raw, &parsed) != nil {
 		return "", false
 	}
+	flatID := strings.TrimSpace(parsed.TurnID)
+	flatThread := strings.TrimSpace(parsed.ThreadID)
+	flatStatus := strings.ToLower(strings.TrimSpace(parsed.Status))
+	nestedID, nestedThread, nestedStatus := "", "", ""
 	if parsed.Turn != nil {
-		if parsed.Turn.ThreadID != "" {
-			gotThread, ok := domain.NormalizeCallbackConversationID(parsed.Turn.ThreadID)
-			if !ok || gotThread != canonicalConv {
-				return "", false
-			}
-		}
-		switch strings.ToLower(strings.TrimSpace(parsed.Turn.Status)) {
-		case "failed", "error", "rejected", "cancelled", "canceled":
-			return "", false
-		}
+		nestedID = strings.TrimSpace(parsed.Turn.ID)
+		nestedThread = strings.TrimSpace(parsed.Turn.ThreadID)
+		nestedStatus = strings.ToLower(strings.TrimSpace(parsed.Turn.Status))
 	}
-	ref := strings.TrimSpace(parsed.TurnID)
-	if ref == "" && parsed.Turn != nil {
-		ref = strings.TrimSpace(parsed.Turn.ID)
+	ref, ok := mergeConsistentReceiptField(flatID, nestedID)
+	if !ok || ref == "" || !domain.ValidCallbackClientRef(ref) {
+		return "", false
 	}
-	if ref == "" || !domain.ValidCallbackClientRef(ref) {
+	if !validateReceiptThreads(canonicalConv, flatThread, nestedThread) {
+		return "", false
+	}
+	status, ok := mergeConsistentReceiptField(flatStatus, nestedStatus)
+	if !ok || !validTurnLaunchStatus(status) {
 		return "", false
 	}
 	return ref, true
