@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1147,12 +1148,24 @@ func assertRealStoreOverviewBoundaryRedaction(t *testing.T, synthTok string) {
 }
 
 type recordingScreen struct {
-	w, h int
+	w, h  int
+	mu    sync.Mutex
+	frame string
 }
 
-func (s *recordingScreen) Size() (int, int)        { return s.w, s.h }
-func (s *recordingScreen) WriteFrame(string) error { return nil }
-func (s *recordingScreen) Restore() error          { return nil }
+func (s *recordingScreen) Size() (int, int) { return s.w, s.h }
+func (s *recordingScreen) WriteFrame(frame string) error {
+	s.mu.Lock()
+	s.frame = frame
+	s.mu.Unlock()
+	return nil
+}
+func (s *recordingScreen) Restore() error { return nil }
+func (s *recordingScreen) LastFrame() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.frame
+}
 
 // TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans covers adversarial-1:
 // verifies by counting real HTTP calls to /v1/stats/requests/{id} across multiple
@@ -1322,4 +1335,491 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 	if err := <-runDone; err != nil {
 		t.Fatalf("Run returned error: %v", err)
 	}
+}
+
+type partialRetryFixture struct {
+	srv             *httptest.Server
+	overviewHits    atomic.Int32
+	openMetricsHits atomic.Int32
+	openCardsHits   atomic.Int32
+	openCardsFail   atomic.Bool
+	openSlowOnce    atomic.Bool
+	doneMetricsHits atomic.Int32
+	doneCardsHits   atomic.Int32
+	doneCardsFail   atomic.Bool
+	failMetricsHits atomic.Int32
+	failMetrics503  atomic.Bool
+}
+
+func newPartialRetryFixture(projID, openReq, doneReq, failReq string) *partialRetryFixture {
+	f := &partialRetryFixture{}
+	f.openCardsFail.Store(true)
+	f.openSlowOnce.Store(true)
+	f.doneCardsFail.Store(true)
+	f.failMetrics503.Store(true)
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.serve(w, r, projID, openReq, doneReq, failReq)
+	}))
+	return f
+}
+
+func (f *partialRetryFixture) serve(w http.ResponseWriter, r *http.Request, projID, openReq, doneReq, failReq string) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.URL.Path {
+	case "/acp/v1/stream":
+		w.Header().Set("Content-Type", "text/event-stream")
+		<-r.Context().Done()
+	case "/v1/overview":
+		f.serveOverview(w, projID, openReq, doneReq, failReq)
+	case "/v1/stats/requests/" + openReq:
+		f.openMetricsHits.Add(1)
+		if f.openSlowOnce.CompareAndSwap(true, false) {
+			time.Sleep(110 * time.Millisecond)
+		}
+		since := "2026-12-15T19:00:00Z"
+		_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
+			Live: store.LiveMetrics{Blocked: []store.LiveBlockedItem{{
+				RequestID: openReq, Participant: domain.Coordinator, Role: domain.Coordinator,
+				BlockedSince: &since, Blocker: store.LiveBlocker{Kind: "timeout"},
+			}}},
+		})
+	case "/v1/stats/requests/" + doneReq:
+		f.doneMetricsHits.Add(1)
+		_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{})
+	case "/v1/stats/requests/" + failReq:
+		f.failMetricsHits.Add(1)
+		if f.failMetrics503.Load() {
+			http.Error(w, "metrics unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		tok := int64(4321)
+		_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
+			Usage: store.UsageMetrics{
+				ACPTurns:    1,
+				TotalTokens: store.UsageCounter{Total: &tok, ReportedTurns: 1, TotalTurns: 1},
+			},
+		})
+	case "/acp/v1/requests/" + openReq:
+		_ = json.NewEncoder(w).Encode(domain.Request{ID: openReq, ProjectID: projID, Goal: "Открытый с хвостом канала", State: "in_progress"})
+	case "/acp/v1/requests/" + doneReq:
+		_ = json.NewEncoder(w).Encode(domain.Request{
+			ID: doneReq, ProjectID: projID, Goal: "Завершённый с 503 карточек", State: "done",
+			Result: &domain.RequestResult{Summary: "Итог done", Revision: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		})
+	case "/acp/v1/requests/" + failReq:
+		_ = json.NewEncoder(w).Encode(domain.Request{ID: failReq, ProjectID: projID, Goal: "Запрос с 503 метрик", State: "in_progress"})
+	case "/acp/v1/requests/" + openReq + "/cards":
+		f.serveCards(w, &f.openCardsHits, &f.openCardsFail, openReq, "c1", "Восстановленная карточка", "development")
+	case "/acp/v1/requests/" + doneReq + "/cards":
+		f.serveCards(w, &f.doneCardsHits, &f.doneCardsFail, doneReq, "c2", "Готовая карточка", "done")
+	case "/acp/v1/requests/" + openReq + "/channel":
+		serveSixPageChannel(w, r)
+	default:
+		if strings.HasSuffix(r.URL.Path, "/channel") || strings.HasSuffix(r.URL.Path, "/cards") ||
+			strings.HasSuffix(r.URL.Path, "/decisions") || strings.HasSuffix(r.URL.Path, "/reviews") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "next_after": 0})
+			return
+		}
+		http.NotFound(w, r)
+	}
+}
+
+func (f *partialRetryFixture) serveOverview(w http.ResponseWriter, projID, openReq, doneReq, failReq string) {
+	tick := int64(f.overviewHits.Add(1))
+	el := 10_000 + tick*1000
+	since := "2026-12-15T19:00:00Z"
+	asOf := time.Date(2026, 12, 15, 20, 0, int(tick%60), 0, time.UTC).Format(time.RFC3339Nano)
+	_ = json.NewEncoder(w).Encode(store.OverviewReport{
+		AsOf:     asOf,
+		Projects: []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 2}},
+		OpenRequests: []store.OverviewOpenRequest{
+			{
+				ID: openReq, ProjectID: projID, Goal: "Открытый с хвостом канала", State: "in_progress",
+				CreatedAt: since, ElapsedMS: &el, ActiveBlockers: 1,
+				Usage: store.OverviewUsage{ACPTurns: 1, ActiveMS: &el},
+			},
+			{
+				ID: failReq, ProjectID: projID, Goal: "Запрос с 503 метрик", State: "in_progress",
+				CreatedAt: "2026-12-15T18:50:00Z", ElapsedMS: &el,
+				Usage: store.OverviewUsage{ACPTurns: 1, ActiveMS: &el},
+			},
+		},
+		QueuedRequests: []store.OverviewOpenRequest{},
+		DoneRequests: []store.OverviewDoneRequest{{
+			ID: doneReq, ProjectID: projID, Goal: "Завершённый с 503 карточек", State: "done", HasSummary: true, CreatedAt: "2026-12-15T18:00:00Z",
+		}},
+		OpenQuestions: []store.OverviewQuestion{},
+		Blockers:      []store.OverviewBlocker{},
+	})
+}
+
+func (f *partialRetryFixture) serveCards(w http.ResponseWriter, hits *atomic.Int32, fail *atomic.Bool, reqID, cardID, title, state string) {
+	hits.Add(1)
+	if fail.Load() {
+		http.Error(w, "cards 503", http.StatusServiceUnavailable)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"items":      []domain.RequestCard{{ID: cardID, RequestID: reqID, Title: title, State: state}},
+		"next_after": 0,
+	})
+}
+
+func serveSixPageChannel(w http.ResponseWriter, r *http.Request) {
+	after, _ := strconv.Atoi(r.URL.Query().Get("after"))
+	if after < 5 {
+		next := after + 1
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items":      []domain.ChannelMessage{{ID: "m" + strconv.Itoa(next), Author: domain.Coordinator, Recipient: "owner", Text: "filler", CreatedAt: "2026-12-15T19:00:00Z"}},
+			"next_after": next,
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"items":      []domain.ChannelMessage{{ID: "m6", Author: "arteld", Recipient: "owner", Text: "ACP assignment coordinator blocked: page6-tail-notice.", CreatedAt: "2026-12-15T19:01:00Z"}},
+		"next_after": 0,
+	})
+}
+
+func waitUntilCond(t *testing.T, label string, cond func() bool, diag func() string) {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s: %s", label, diag())
+}
+
+// TestRunnerPartialChildRetrySlowLoadChannelCatchupAndMetricsBackoff verifies:
+//  1. Slow initial detail load (> 1 overview tick) does NOT queue a duplicate pending fetch.
+//  2. Persistent 503 on /cards (for both open and done requests) retries /cards without
+//     repeating full RequestMetrics history scans; once /cards recovers on done, detail caches cleanly.
+//  3. ChannelTruncated (>5 pages) in ViewRequest advances the channel tail on subsequent ticks
+//     without re-calling RequestMetrics, rendering the page-6 blocker notice on screen.
+//  4. Persistent 503 on RequestMetrics uses bounded retries with backoff/pause instead of
+//     re-scanning every overview tick, while manual 'r' immediately retries and recovers.
+func TestRunnerPartialChildRetrySlowLoadChannelCatchupAndMetricsBackoff(t *testing.T) {
+	const (
+		projID  = "11111111-1111-4111-8111-111111111111"
+		openReq = "22222222-2222-4222-8222-222222222222"
+		doneReq = "33333333-3333-4333-8333-333333333333"
+		failReq = "44444444-4444-4444-8444-444444444444"
+	)
+	fx := newPartialRetryFixture(projID, openReq, doneReq, failReq)
+	defer fx.srv.Close()
+
+	client, err := NewClient(fx.srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	screen := &recordingScreen{w: 110, h: 35}
+	diag := func() string {
+		return "ov=" + strconv.Itoa(int(fx.overviewHits.Load())) +
+			" openM=" + strconv.Itoa(int(fx.openMetricsHits.Load())) +
+			" openC=" + strconv.Itoa(int(fx.openCardsHits.Load())) +
+			" doneM=" + strconv.Itoa(int(fx.doneMetricsHits.Load())) +
+			" doneC=" + strconv.Itoa(int(fx.doneCardsHits.Load())) +
+			" failM=" + strconv.Itoa(int(fx.failMetricsHits.Load())) +
+			"\n" + screen.LastFrame()
+	}
+
+	keys := make(chan Key, 32)
+	runDone := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		runDone <- Run(ctx, client, screen, keys, nil, RunConfig{
+			RefreshInterval:   25 * time.Millisecond,
+			MetricsRetryDelay: 80 * time.Millisecond,
+		})
+	}()
+
+	// 1. Slow initial load + /cards 503 + 6-page channel tail on openReq.
+	waitUntilCond(t, "initial overview", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+	keys <- Key{Code: KeyEnter}
+	waitUntilCond(t, "page 6 channel notice rendered + cards retried", func() bool {
+		return fx.openCardsHits.Load() >= 3 && strings.Contains(screen.LastFrame(), "page6-tail-notice")
+	}, diag)
+	if got := fx.openMetricsHits.Load(); got != 1 {
+		t.Fatalf("slow initial load / cards 503 / channel catch-up re-called RequestMetrics: got %d want 1", got)
+	}
+	fx.openCardsFail.Store(false)
+	waitUntilCond(t, "recovered open card rendered", func() bool {
+		return strings.Contains(screen.LastFrame(), "Восстановленная карточка")
+	}, diag)
+	cardsAfterRecovery := fx.openCardsHits.Load()
+	baseOv := fx.overviewHits.Load()
+	waitUntilCond(t, "3+ clean ticks after open recovery", func() bool { return fx.overviewHits.Load() >= baseOv+3 }, diag)
+	if fx.openMetricsHits.Load() != 1 || fx.openCardsHits.Load() != cardsAfterRecovery {
+		t.Fatalf("unexpected open polling after recovery: metrics=%d cards=%d (want 1, %d)",
+			fx.openMetricsHits.Load(), fx.openCardsHits.Load(), cardsAfterRecovery)
+	}
+
+	// 2. Persistent /cards 503 on doneReq -> RequestMetrics stays 1, caches cleanly on recovery.
+	keys <- Key{Code: KeyEsc}
+	keys <- Key{Code: KeyRune, Rune: 'c'}
+	keys <- Key{Code: KeyRune, Rune: 'G'}
+	keys <- Key{Code: KeyEnter}
+	waitUntilCond(t, "done /cards retried during 503", func() bool { return fx.doneCardsHits.Load() >= 3 }, diag)
+	if got := fx.doneMetricsHits.Load(); got != 1 {
+		t.Fatalf("done request repeated RequestMetrics during /cards 503: got %d want 1", got)
+	}
+	fx.doneCardsFail.Store(false)
+	waitUntilCond(t, "done card rendered after recovery", func() bool {
+		return strings.Contains(screen.LastFrame(), "Готовая карточка")
+	}, diag)
+	doneCardsAfterRecovery := fx.doneCardsHits.Load()
+	baseOv = fx.overviewHits.Load()
+	waitUntilCond(t, "3+ clean ticks after done recovery", func() bool { return fx.overviewHits.Load() >= baseOv+3 }, diag)
+	if fx.doneMetricsHits.Load() != 1 || fx.doneCardsHits.Load() != doneCardsAfterRecovery {
+		t.Fatalf("unexpected done polling after caching: metrics=%d cards=%d (want 1, %d)",
+			fx.doneMetricsHits.Load(), fx.doneCardsHits.Load(), doneCardsAfterRecovery)
+	}
+
+	// 3. Persistent 503 on RequestMetrics -> bounded retries/pause, manual 'r' recovers immediately.
+	keys <- Key{Code: KeyEsc}
+	keys <- Key{Code: KeyRune, Rune: 'g'}
+	keys <- Key{Code: KeyDown}
+	keys <- Key{Code: KeyEnter}
+	waitUntilCond(t, "failReq reached auto retry cap", func() bool { return fx.failMetricsHits.Load() == maxAutoMetricsRetries }, diag)
+	baseOv = fx.overviewHits.Load()
+	waitUntilCond(t, "5+ ticks after retry cap", func() bool { return fx.overviewHits.Load() >= baseOv+5 }, diag)
+	if got := fx.failMetricsHits.Load(); got != maxAutoMetricsRetries {
+		t.Fatalf("MetricsFailed auto-retries exceeded cap %d: got %d", maxAutoMetricsRetries, got)
+	}
+	fx.failMetrics503.Store(false)
+	keys <- Key{Code: KeyRune, Rune: 'r'}
+	waitUntilCond(t, "manual r recovered failReq metrics", func() bool {
+		return fx.failMetricsHits.Load() == maxAutoMetricsRetries+1 && strings.Contains(screen.LastFrame(), "Токены: 4.3k")
+	}, diag)
+
+	keys <- Key{Code: KeyRune, Rune: 'q'}
+	if err := <-runDone; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+}
+
+const (
+	blockerMode1         = 0
+	blockerModeUncertain = 1
+	blockerModeCleared   = 2
+	blockerMode2         = 3
+)
+
+type blockerLifecycleFixture struct {
+	srv          *httptest.Server
+	overviewHits atomic.Int32
+	metricsHits  atomic.Int32
+	mode         atomic.Int32
+}
+
+func newBlockerLifecycleFixture(projID, reqID string) *blockerLifecycleFixture {
+	f := &blockerLifecycleFixture{}
+	f.mode.Store(blockerMode1)
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.serve(w, r, projID, reqID)
+	}))
+	return f
+}
+
+func (f *blockerLifecycleFixture) serve(w http.ResponseWriter, r *http.Request, projID, reqID string) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.URL.Path {
+	case "/acp/v1/stream":
+		w.Header().Set("Content-Type", "text/event-stream")
+		<-r.Context().Done()
+	case "/v1/overview":
+		f.serveOverview(w, projID, reqID)
+	case "/v1/stats/requests/" + reqID:
+		f.metricsHits.Add(1)
+		since := "2026-12-15T19:00:00Z"
+		_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
+			Live: store.LiveMetrics{Blocked: []store.LiveBlockedItem{{
+				RequestID: reqID, Participant: domain.Coordinator, Role: domain.Coordinator,
+				BlockedSince: &since, Blocker: store.LiveBlocker{Kind: "timeout"},
+			}}},
+		})
+	case "/acp/v1/requests/" + reqID + "/channel":
+		msgs := []domain.ChannelMessage{{
+			ID: "m1", Author: "arteld", Recipient: "owner",
+			Text: "ACP assignment coordinator blocked: old-blocker-notice.", CreatedAt: "2026-12-15T19:00:01Z",
+		}}
+		if f.mode.Load() == blockerMode2 {
+			msgs = append(msgs, domain.ChannelMessage{
+				ID: "m2", Author: "arteld", Recipient: "owner",
+				Text: "ACP assignment coordinator blocked: new-blocker-notice-T2.", CreatedAt: "2026-12-15T19:30:01Z",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": msgs, "next_after": 0})
+	case "/acp/v1/requests/" + reqID + "/reviews":
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "next_after": 0})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *blockerLifecycleFixture) serveOverview(w http.ResponseWriter, projID, reqID string) {
+	tick := int64(f.overviewHits.Add(1))
+	el := 15_000 + tick*1000
+	asOf := time.Date(2026, 12, 15, 20, 0, int(tick%60), 0, time.UTC).Format(time.RFC3339Nano)
+	rep := store.OverviewReport{
+		AsOf:     asOf,
+		Projects: []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 1}},
+		OpenRequests: []store.OverviewOpenRequest{{
+			ID: reqID, ProjectID: projID, Goal: "Проверка блокировки", State: "in_progress",
+			CreatedAt: "2026-12-15T19:00:00Z", ElapsedMS: &el,
+		}},
+		QueuedRequests: []store.OverviewOpenRequest{},
+		DoneRequests:   []store.OverviewDoneRequest{},
+		OpenQuestions:  []store.OverviewQuestion{},
+		Blockers:       []store.OverviewBlocker{},
+	}
+	switch f.mode.Load() {
+	case blockerMode1:
+		since := "2026-12-15T19:00:00Z"
+		rep.OpenRequests[0].ActiveBlockers = 1
+		rep.Blockers = []store.OverviewBlocker{{
+			ProjectID: projID, RequestID: reqID, RequestGoal: "Проверка блокировки",
+			Participant: domain.Coordinator, Role: domain.Coordinator,
+			BlockSource: domain.RequestBlockSourceACP, BlockerKind: "timeout",
+			BlockedSince: &since, ElapsedMS: &el,
+		}}
+	case blockerModeUncertain:
+		rep.AttentionTruncated = true
+	case blockerMode2:
+		since := "2026-12-15T19:30:00Z"
+		rep.OpenRequests[0].ActiveBlockers = 1
+		rep.Blockers = []store.OverviewBlocker{{
+			ProjectID: projID, RequestID: reqID, RequestGoal: "Проверка блокировки",
+			Participant: domain.Coordinator, Role: domain.Coordinator,
+			BlockSource: domain.RequestBlockSourceACP, BlockerKind: "stalled",
+			BlockedSince: &since, ElapsedMS: &el,
+		}}
+	}
+	_ = json.NewEncoder(w).Encode(rep)
+}
+
+func verifyBlockerLateReplyReconciliation(t *testing.T, endpoint, projID, reqID string) {
+	t.Helper()
+	st := NewState(endpoint)
+	blockerItem := AttentionItem{
+		Key: "attn:blocker:" + reqID + ":coordinator", Kind: AttentionBlocker,
+		ProjectID: projID, RequestID: reqID, Participant: domain.Coordinator, Role: "Координатор",
+		BlockSource: domain.RequestBlockSourceACP, BlockerKind: "timeout", Since: "2026-12-15T19:00:00Z",
+	}
+	st.ApplySnapshot(OverviewSnapshot{Attention: []AttentionItem{blockerItem}}, nil)
+	st.Views = append(st.Views, ViewFrame{Kind: ViewAttention, Attention: &AttentionDetail{Item: blockerItem, Loaded: true}})
+
+	// Complete overview clears blocker; late in-flight reply with Resolved=false must stay Resolved=true.
+	st.ApplySnapshot(OverviewSnapshot{Attention: nil}, nil)
+	st.ApplyAttentionDetail(AttentionDetail{Item: blockerItem, Loaded: true, Resolved: false, ChannelNotice: "late-notice"})
+	if !st.CurrentView().Attention.Resolved || st.CurrentView().Attention.Stale {
+		t.Fatalf("late reply overwrote confirmed blocker resolution: %+v", st.CurrentView().Attention)
+	}
+	if rendered := strings.Join(RenderPlainLines(st, 100, 30, time.Now()), "\n"); !strings.Contains(rendered, "Блокировка снята") || strings.Contains(rendered, "Активная блокировка") {
+		t.Fatalf("expected resolved screen after late reply:\n%s", rendered)
+	}
+
+	// Uncertain snapshot (FailedProjectIDs) + late reply with Resolved=true -> must stay Stale=true, Resolved=false.
+	st.ApplySnapshot(OverviewSnapshot{Attention: nil, FailedProjectIDs: map[string]bool{projID: true}}, nil)
+	st.ApplyAttentionDetail(AttentionDetail{Item: blockerItem, Loaded: true, Resolved: true})
+	if st.CurrentView().Attention.Resolved || !st.CurrentView().Attention.Stale {
+		t.Fatalf("uncertain project snapshot falsely marked blocker resolved: %+v", st.CurrentView().Attention)
+	}
+	if rendered := strings.Join(RenderPlainLines(st, 100, 30, time.Now()), "\n"); !strings.Contains(rendered, "Прежние данные") || strings.Contains(rendered, "Блокировка снята") {
+		t.Fatalf("expected stale screen under FailedProjectIDs:\n%s", rendered)
+	}
+}
+
+// TestRunnerBlockerResolutionUncertaintyLateReplyAndNewBlocker verifies:
+//  1. When a blocker disappears from a complete overview, ViewAttention transitions to
+//     "Блокировка снята" and stays resolved across ticks (never flipped back by FetchAttentionDetailAuto).
+//  2. A late in-flight ApplyAttentionDetail reply with Resolved=false cannot overwrite
+//     confirmed resolution against a cleared complete overview.
+//  3. Under an incomplete/uncertain overview (AttentionUncertain=true or FailedProjectIDs),
+//     ViewAttention shows "Прежние данные" (Stale=true, Resolved=false), never false "Блокировка снята".
+//  4. When a NEW real blocker for the SAME participant appears later, ViewAttention immediately
+//     shows "Активная блокировка" with the new blocker's reason and new channel notice.
+func TestRunnerBlockerResolutionUncertaintyLateReplyAndNewBlocker(t *testing.T) {
+	const (
+		projID = "11111111-1111-4111-8111-111111111111"
+		reqID  = "22222222-2222-4222-8222-222222222222"
+	)
+	fx := newBlockerLifecycleFixture(projID, reqID)
+	defer fx.srv.Close()
+
+	client, err := NewClient(fx.srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	screen := &recordingScreen{w: 110, h: 35}
+	diag := func() string {
+		return "ov=" + strconv.Itoa(int(fx.overviewHits.Load())) +
+			" metrics=" + strconv.Itoa(int(fx.metricsHits.Load())) + "\n" + screen.LastFrame()
+	}
+
+	keys := make(chan Key, 32)
+	runDone := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		runDone <- Run(ctx, client, screen, keys, nil, RunConfig{RefreshInterval: 25 * time.Millisecond})
+	}()
+
+	waitUntilCond(t, "initial overview", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+	keys <- Key{Code: KeyEnter}
+	waitUntilCond(t, "active blocker 1 rendered", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "Активная блокировка") && strings.Contains(f, "old-blocker-notice")
+	}, diag)
+
+	// Incomplete/uncertain overview -> shows "Прежние данные", never false "Блокировка снята".
+	fx.mode.Store(blockerModeUncertain)
+	waitUntilCond(t, "uncertain blocker shows stale warning", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "Прежние данные") && !strings.Contains(f, "Блокировка снята")
+	}, diag)
+	baseOv := fx.overviewHits.Load()
+	waitUntilCond(t, "3+ uncertain ticks keep stale warning", func() bool { return fx.overviewHits.Load() >= baseOv+3 }, diag)
+	if f := screen.LastFrame(); !strings.Contains(f, "Прежние данные") || strings.Contains(f, "Блокировка снята") {
+		t.Fatalf("uncertain overview falsely resolved blocker:\n%s", f)
+	}
+
+	// Complete overview clears blocker -> stays "Блокировка снята" across 4+ ticks without RequestMetrics calls.
+	fx.mode.Store(blockerModeCleared)
+	waitUntilCond(t, "cleared blocker shows resolved", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "Блокировка снята") && !strings.Contains(f, "Активная блокировка")
+	}, diag)
+	baseOv = fx.overviewHits.Load()
+	waitUntilCond(t, "4+ ticks keep blocker resolved", func() bool { return fx.overviewHits.Load() >= baseOv+4 }, diag)
+	if f := screen.LastFrame(); !strings.Contains(f, "Блокировка снята") || strings.Contains(f, "Активная блокировка") {
+		t.Fatalf("cleared blocker flipped back to active:\n%s", f)
+	}
+	if got := fx.metricsHits.Load(); got != 1 {
+		t.Fatalf("cleared blocker auto-refresh re-called RequestMetrics: got %d want 1", got)
+	}
+
+	// NEW real blocker for the SAME participant -> immediately shows active with new reason & channel notice.
+	fx.mode.Store(blockerMode2)
+	waitUntilCond(t, "new blocker for same participant rendered", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "Активная блокировка") &&
+			!strings.Contains(f, "Блокировка снята") &&
+			strings.Contains(f, "агент завис без прогресса") &&
+			strings.Contains(f, "new-blocker-notice-T2")
+	}, diag)
+
+	keys <- Key{Code: KeyRune, Rune: 'q'}
+	if err := <-runDone; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	verifyBlockerLateReplyReconciliation(t, fx.srv.URL, projID, reqID)
 }

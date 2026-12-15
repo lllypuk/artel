@@ -610,15 +610,63 @@ func (s *State) findProjectNameByRequest(requestID string) string {
 }
 
 // ApplyAttentionDetail updates any matching open ViewAttention frame in place
-// without wiping already-loaded content on transient child fetch errors.
+// without wiping already-loaded content on transient child fetch errors, and
+// reconciles resolution/uncertainty state against the latest overview snapshot.
 func (s *State) ApplyAttentionDetail(detail AttentionDetail) {
 	for i := range s.Views {
 		frame := &s.Views[i]
 		if frame.Kind != ViewAttention || frame.Attention == nil || frame.Attention.Item.Key != detail.Item.Key {
 			continue
 		}
-		frame.Attention = mergeAttentionDetailFrame(frame.Attention, detail)
+		merged := mergeAttentionDetailFrame(frame.Attention, detail)
+		if s.HasSnapshot {
+			reconcileAttentionDetailWithSnapshot(merged, s.Snapshot)
+		}
+		frame.Attention = merged
 	}
+}
+
+func reconcileAttentionDetailWithSnapshot(d *AttentionDetail, snap OverviewSnapshot) {
+	if d == nil {
+		return
+	}
+	projFailed := snap.FailedProjectIDs[d.Item.ProjectID]
+	for _, item := range snap.Attention {
+		if item.Key != d.Item.Key {
+			continue
+		}
+		d.Item.ElapsedMS = item.ElapsedMS
+		if d.Item.Kind == AttentionBlocker {
+			sameBlocker := d.Item.Since == item.Since && d.Item.BlockSource == item.BlockSource && d.Item.BlockerKind == item.BlockerKind
+			if !sameBlocker {
+				d.Item.BlockSource = item.BlockSource
+				d.Item.BlockerKind = item.BlockerKind
+				d.Item.Since = item.Since
+				d.Item.CardTitle = item.CardTitle
+				d.Item.QuestionPreview = item.QuestionPreview
+			}
+			if !item.Stale && !projFailed {
+				d.Resolved = false
+			}
+			if item.Blocker != nil {
+				d.Item.Blocker = item.Blocker
+			}
+			if item.Review != nil {
+				d.Item.Review = item.Review
+			}
+			d.Stale = item.Stale || projFailed
+		}
+		return
+	}
+	if projFailed || snap.AttentionUncertain {
+		d.Stale = true
+		if d.Item.Kind == AttentionBlocker {
+			d.Resolved = false
+		}
+		return
+	}
+	d.Resolved = true
+	d.Stale = false
 }
 
 func mergeAttentionDetailFrame(prev *AttentionDetail, detail AttentionDetail) *AttentionDetail {

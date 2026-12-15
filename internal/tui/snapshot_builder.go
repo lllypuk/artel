@@ -1110,17 +1110,57 @@ func (c *Client) storeDoneRequestDetail(d RequestDetail) {
 	c.doneRequestCache[d.RequestID] = d
 }
 
+// FetchRequestDetailOptions controls caching and whether historical RequestMetrics
+// is re-queried during a request detail refresh.
+type FetchRequestDetailOptions struct {
+	Force             bool
+	IncludeMetrics    bool
+	PrevMetrics       *store.RequestMetricsReport
+	PrevMetricsFailed bool
+}
+
 // FetchRequestDetail loads full on-demand details for one request (cards, decisions,
 // metrics, summary), returning the cached immutable result for completed requests.
 func (c *Client) FetchRequestDetail(ctx context.Context, requestID, projectName string) RequestDetail {
-	if cached, ok := c.cachedDoneRequestDetail(requestID, projectName); ok {
-		return cached
-	}
-	return c.FetchRequestDetailForce(ctx, requestID, projectName)
+	return c.FetchRequestDetailWithOptions(ctx, requestID, projectName, FetchRequestDetailOptions{
+		IncludeMetrics: true,
+	})
 }
 
 // FetchRequestDetailForce bypasses the completed-request cache (used on manual 'r').
 func (c *Client) FetchRequestDetailForce(ctx context.Context, requestID, projectName string) RequestDetail {
+	return c.FetchRequestDetailWithOptions(ctx, requestID, projectName, FetchRequestDetailOptions{
+		Force:          true,
+		IncludeMetrics: true,
+	})
+}
+
+func (c *Client) populateRequestDetailMetrics(ctx context.Context, requestID string, detail *RequestDetail, opts FetchRequestDetailOptions) {
+	switch {
+	case opts.IncludeMetrics:
+		if rep, err := c.RequestMetrics(ctx, requestID); err == nil {
+			detail.Metrics = &rep
+		} else {
+			detail.MetricsFailed = true
+		}
+	case opts.PrevMetrics != nil:
+		mCopy := *opts.PrevMetrics
+		detail.Metrics = &mCopy
+		detail.MetricsFailed = opts.PrevMetricsFailed
+	default:
+		detail.MetricsFailed = true
+	}
+}
+
+// FetchRequestDetailWithOptions fetches bounded request detail endpoints and
+// optionally preserves previously loaded RequestMetrics so partial child retries
+// or channel catch-up never re-scan full request history.
+func (c *Client) FetchRequestDetailWithOptions(ctx context.Context, requestID, projectName string, opts FetchRequestDetailOptions) RequestDetail {
+	if !opts.Force {
+		if cached, ok := c.cachedDoneRequestDetail(requestID, projectName); ok {
+			return cached
+		}
+	}
 	detail := RequestDetail{
 		RequestID:   requestID,
 		ProjectName: projectName,
@@ -1134,11 +1174,7 @@ func (c *Client) FetchRequestDetailForce(ctx context.Context, requestID, project
 	redactedReq := c.redactRequest(req)
 	detail.Request = &redactedReq
 
-	if rep, err := c.RequestMetrics(ctx, requestID); err == nil {
-		detail.Metrics = &rep
-	} else {
-		detail.MetricsFailed = true
-	}
+	c.populateRequestDetailMetrics(ctx, requestID, &detail, opts)
 	if cards, clipped, err := c.ListCardsBounded(ctx, requestID); err == nil {
 		for i := range cards {
 			cards[i].Title = RedactSecret(cards[i].Title, c.secret())
