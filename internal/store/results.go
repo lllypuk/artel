@@ -334,6 +334,9 @@ func resultReplay(ctx context.Context, tx *sql.Tx, m Mutation, legacyOnly bool) 
 	if hash != m.Hash {
 		return Result{}, false, domain.Conflict("idempotency key reused for a different request")
 	}
+	if result.Status == 0 {
+		return Result{}, false, domain.Conflict("operation with this idempotency key is already in progress")
+	}
 	return result, true, nil
 }
 

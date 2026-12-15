@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	projectDeliveryPolicyMethod = "PROJECT_DELIVERY_POLICY"
-	requestDeliveryPolicyMethod = "REQUEST_DELIVERY_POLICY"
-	revisionDeliveryMethod      = "REQUEST_DELIVERY"
+	projectDeliveryPolicyMethod  = "PROJECT_DELIVERY_POLICY"
+	requestDeliveryPolicyMethod  = "REQUEST_DELIVERY_POLICY"
+	revisionDeliveryMethod       = "REQUEST_DELIVERY"
+	deliveryReceiptPendingStatus = 0
 )
 
 // SetProjectDeliveryPolicyInput updates owner-configured project delivery permissions.
@@ -528,6 +529,9 @@ func (s *Store) BeginRevisionDelivery(ctx context.Context, in BeginRevisionDeliv
 ) VALUES(?,?,1,'in_progress',?)`, attemptID, deliveryID, now); err != nil {
 		return ClaimedRevisionDelivery{}, err
 	}
+	if err := reserveDeliveryOutcomeReceiptTx(ctx, tx, m, deliveryID); err != nil {
+		return ClaimedRevisionDelivery{}, err
+	}
 
 	delivery := domain.RevisionDelivery{
 		Seq:                  seq,
@@ -623,6 +627,29 @@ func (s *Store) FinishRevisionDelivery(ctx context.Context, deliveryID, attemptI
 	return updated, tx.Commit()
 }
 
+func reserveDeliveryOutcomeReceiptTx(ctx context.Context, tx *sql.Tx, m Mutation, deliveryID string) error {
+	body, err := json.Marshal(struct {
+		DeliveryID string `json:"delivery_id"`
+		State      string `json:"state"`
+	}{
+		DeliveryID: deliveryID,
+		State:      domain.RevisionDeliveryStateInProgress,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,?,?,?,?,?)",
+		m.Key, revisionDeliveryMethod, m.Path, m.Hash, deliveryReceiptPendingStatus, body,
+	); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return domain.Conflict("idempotency key reused for a different request")
+		}
+		return err
+	}
+	return nil
+}
+
 func saveDeliveryOutcomeReceiptTx(ctx context.Context, tx *sql.Tx, deliveryID string, delivery domain.RevisionDelivery) error {
 	var key, reqPath, reqHash string
 	if err := tx.QueryRowContext(ctx, "SELECT idempotency_key,request_path,request_hash FROM request_deliveries WHERE id=?", deliveryID).Scan(&key, &reqPath, &reqHash); err != nil {
@@ -632,9 +659,21 @@ func saveDeliveryOutcomeReceiptTx(ctx context.Context, tx *sql.Tx, deliveryID st
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO mutation_receipts(key,method,path,payload_hash,status,body) VALUES(?,?,?,?,?,?)",
-		key, revisionDeliveryMethod, reqPath, reqHash, 200, body)
-	return err
+	res, err := tx.ExecContext(ctx, `UPDATE mutation_receipts
+ SET status=?, body=?
+ WHERE key=? AND method=? AND path=? AND payload_hash=? AND status=? AND json_extract(body,'$.delivery_id')=?`,
+		200, body, key, revisionDeliveryMethod, reqPath, reqHash, deliveryReceiptPendingStatus, deliveryID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return domain.Conflict("delivery idempotency reservation missing or owned by another operation")
+	}
+	return nil
 }
 
 func loadInProgressDeliveryIDsTx(ctx context.Context, tx *sql.Tx) ([]string, error) {

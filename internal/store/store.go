@@ -634,6 +634,9 @@ func (s *Store) Apply(ctx context.Context, m Mutation, fn func(*Snapshot) (Resul
 		if method != m.Method || path != m.Path || hash != m.Hash {
 			return Result{}, domain.Conflict("idempotency key reused for a different request")
 		}
+		if result.Status == 0 {
+			return Result{}, domain.Conflict("operation with this idempotency key is already in progress")
+		}
 		return result, tx.Commit()
 	}
 	if !errors.Is(err, sql.ErrNoRows) {

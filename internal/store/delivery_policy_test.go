@@ -330,3 +330,125 @@ func TestBeginRevisionDeliveryRejectsWithoutRowAfterRevocationBetweenPrepareAndB
 		t.Fatalf("revoked BeginRevisionDelivery must not persist any row, got %+v err=%v", page, err)
 	}
 }
+
+func seedSecondProject(t *testing.T, s *Store) string {
+	t.Helper()
+	projID := uuid.NewV4().String()
+	root := filepath.Join(t.TempDir(), "project-b")
+	_, err := s.Apply(t.Context(), Mutation{Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects", Hash: projID}, func(snap *Snapshot) (Result, *Event, error) {
+		p := domain.Project{
+			ID:           projID,
+			Name:         "ProjectB",
+			RootPath:     root,
+			ReviewMode:   domain.ReviewModeCoordinator,
+			Version:      1,
+			QueueVersion: 1,
+			CreatedAt:    "2026-12-15T00:00:00Z",
+			UpdatedAt:    "2026-12-15T00:00:00Z",
+		}
+		snap.Projects = append(snap.Projects, p)
+		snap.Queues[projID] = []string{}
+		body, marshalErr := json.Marshal(p)
+		return Result{Status: 201, Body: body}, &Event{Action: "project.create", ProjectID: projID, Timestamp: p.CreatedAt, Changes: []Change{}}, marshalErr
+	})
+	if err != nil {
+		t.Fatalf("seed project B: %v", err)
+	}
+	return projID
+}
+
+func assertForeignPolicyConflictUnchanged(t *testing.T, s *Store, projectB, key string) {
+	t.Helper()
+	_, err := s.SetProjectDeliveryPolicy(t.Context(), projectB, key, SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true),
+	})
+	var dErr *domain.Error
+	if !errors.As(err, &dErr) || dErr.Code != "conflict" {
+		t.Fatalf("expected conflict reusing in-flight delivery key on project B, got %v", err)
+	}
+	polB, err := s.ProjectDeliveryPolicy(t.Context(), projectB)
+	if err != nil || !polB.Permissions.IsLocalOnly() || polB.Version != 0 {
+		t.Fatalf("project B policy must remain unchanged after rejected key reuse, got %+v err=%v", polB, err)
+	}
+}
+
+func TestDeliveryIdempotencyReservationBlocksForeignMutationAndPreservesReceipt(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "artel.sqlite")
+	s, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectA, requestA, verifiedRev, wsA := setupClosedDeliveryRequest(t, s, "Reserve idempotency key globally")
+	projectB := seedSecondProject(t, s)
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), projectA, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Begin delivery on project A with key K; foreign mutation on project B with K
+	// must be rejected (409) leaving B unchanged, while identical retry on A gets 409 in-progress.
+	keyA := uuid.NewV4().String()
+	claimed, err := s.BeginRevisionDelivery(t.Context(), BeginRevisionDeliveryInput{
+		RequestID: requestA, IdempotencyKey: keyA, Action: domain.DeliveryActionPublishBranch,
+		ExpectedRevision: verifiedRev, ExpectedWorkspace: wsA,
+	})
+	if err != nil {
+		t.Fatalf("begin A: %v", err)
+	}
+	assertForeignPolicyConflictUnchanged(t, s, projectB, keyA)
+	if _, err := s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
+		RequestID: requestA, IdempotencyKey: keyA, Action: domain.DeliveryActionPublishBranch, ExpectedRevision: verifiedRev,
+	}); err == nil {
+		t.Fatal("identical retry while in_progress must return conflict, not status 0")
+	}
+
+	// Finish A replaces reservation with final receipt; replay returns saved succeeded receipt.
+	done, err := s.FinishRevisionDelivery(t.Context(), claimed.Delivery.ID, claimed.Attempt.ID, FinishRevisionDeliveryInput{
+		State: domain.RevisionDeliveryStateSucceeded, ExternalRef: "refs/heads/artel/request/" + requestA, OutcomeSummary: "ok",
+	})
+	if err != nil || done.State != domain.RevisionDeliveryStateSucceeded {
+		t.Fatalf("finish A: %+v err=%v", done, err)
+	}
+	plan, err := s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
+		RequestID: requestA, IdempotencyKey: keyA, Action: domain.DeliveryActionPublishBranch, ExpectedRevision: verifiedRev,
+	})
+	if err != nil || plan.Replay == nil || plan.Replay.Status != 200 {
+		t.Fatalf("expected 200 replay of finalized receipt for key A, got %+v err=%v", plan, err)
+	}
+	assertForeignPolicyConflictUnchanged(t, s, projectB, keyA)
+
+	// 2. Interrupted delivery with key K2: foreign mutation on B rejected before restart,
+	// RecoverRevisionDeliveries atomically replaces reservation with unknown/daemon_restart receipt.
+	keyA2 := uuid.NewV4().String()
+	if _, err := s.BeginRevisionDelivery(t.Context(), BeginRevisionDeliveryInput{
+		RequestID: requestA, IdempotencyKey: keyA2, Action: domain.DeliveryActionCreatePullRequest,
+		ExpectedRevision: verifiedRev, ExpectedWorkspace: wsA,
+	}); err != nil {
+		t.Fatalf("begin A PR: %v", err)
+	}
+	assertForeignPolicyConflictUnchanged(t, s, projectB, keyA2)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restarted.Close() }()
+	if err := restarted.RecoverACP(t.Context()); err != nil {
+		t.Fatalf("RecoverACP: %v", err)
+	}
+	plan2, err := restarted.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
+		RequestID: requestA, IdempotencyKey: keyA2, Action: domain.DeliveryActionCreatePullRequest, ExpectedRevision: verifiedRev,
+	})
+	if err != nil || plan2.Replay == nil || plan2.Replay.Status != 200 {
+		t.Fatalf("expected 200 replay of recovered unknown receipt after restart, got %+v err=%v", plan2, err)
+	}
+	var recovered domain.RevisionDelivery
+	if err := json.Unmarshal(plan2.Replay.Body, &recovered); err != nil || recovered.State != domain.RevisionDeliveryStateUnknown || recovered.UnknownReason != domain.RevisionDeliveryUnknownDaemonRestart {
+		t.Fatalf("unexpected recovered receipt body: %s err=%v", plan2.Replay.Body, err)
+	}
+	assertForeignPolicyConflictUnchanged(t, restarted, projectB, keyA2)
+}
