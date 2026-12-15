@@ -236,6 +236,31 @@ func (w *RequestWorkspaces) ListDeliveryRevisionChangedFiles(ctx context.Context
 	return files, MapWorkspaceAPIError(err)
 }
 
+// ListDeliveryRevisionChangedFilesLocked returns sorted repository-relative
+// paths modified in baseRev..headRev while the caller already holds the project
+// workspace lock.
+func (w *RequestWorkspaces) ListDeliveryRevisionChangedFilesLocked(ctx context.Context, projectRoot, baseRev, headRev string) ([]string, error) {
+	files, err := w.manager.ListRevisionChangedFiles(ctx, projectRoot, baseRev, headRev)
+	return files, MapWorkspaceAPIError(err)
+}
+
+// WithLockedDeliveryTargetBranch serializes under the project workspace lock
+// and holds Git's verify-only ref lock on refs/heads/<targetBranch> while apply
+// executes.
+func (w *RequestWorkspaces) WithLockedDeliveryTargetBranch(
+	ctx context.Context,
+	projectRoot, targetBranch string,
+	apply func(liveTargetHead string) error,
+) error {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	err = w.manager.WithLockedTargetBranchRef(ctx, projectRoot, targetBranch, apply)
+	return MapWorkspaceAPIError(err)
+}
+
 // InspectDeliveryUnitGit performs read-only live Git drift inspection for one
 // delivery unit under the project lock.
 func (w *RequestWorkspaces) InspectDeliveryUnitGit(

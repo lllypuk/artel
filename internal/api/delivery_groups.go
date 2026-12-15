@@ -375,7 +375,7 @@ func handleRecordDeliveryGroupDecision(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 	var in store.RecordDeliveryGroupDecisionInput
-	allowed := []string{"expected_version", "decided_by", "agent_label", "strategy", "explanation", "units"}
+	allowed := []string{"expected_version", "decided_by", "strategy", "explanation", "units"}
 	required := []string{"expected_version", "decided_by", "strategy", "explanation"}
 	unitSchema := nestedArrayObjectSchema{
 		field:    "units",

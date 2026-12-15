@@ -365,10 +365,15 @@ func prepareCLIGoalAndIsolatedAgentGroup(t *testing.T, f *deliveryGroupsCLIFixtu
 
 	packetPath := filepath.Join(f.privateDir, "decision-packet.json")
 	responsePath := filepath.Join(f.privateDir, "decision-response.json")
+	assertDecisionPacketPrivateOutputGuards(t, f, group.Group.ID)
+
 	packet := mustCLIJSON[domain.DeliveryGroupDecisionPacket](t, 0,
 		"delivery-groups", "decision-packet", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
 		"--group", group.Group.ID, "--output", packetPath,
 	)
+	if info, err := os.Lstat(packetPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected private 0600 packet file, got err=%v mode=%v", err, info.Mode())
+	}
 	if len(packet.Members) != 2 || len(packet.PacketDigest) != 64 {
 		t.Fatalf("unexpected exported decision packet: %+v", packet)
 	}
@@ -390,6 +395,32 @@ func prepareCLIGoalAndIsolatedAgentGroup(t *testing.T, f *deliveryGroupsCLIFixtu
 		t.Fatalf("expected ready after direct preparation, got %s", prep.Group.Status)
 	}
 	return group.Group.ID, prep.Group.Units[0].Unit.ID
+}
+
+// Observable failure (adversarial-9): decision-packet --output overwrites an
+// existing file or follows a symlink instead of publishing a new private 0600 file.
+func assertDecisionPacketPrivateOutputGuards(t *testing.T, f *deliveryGroupsCLIFixture, groupID string) {
+	t.Helper()
+	existingFile := filepath.Join(f.privateDir, "existing-file.txt")
+	if err := os.WriteFile(existingFile, []byte("preserve-me\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runCLI("delivery-groups", "decision-packet", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--group", groupID, "--output", existingFile); code != 1 {
+		t.Fatalf("expected exit 1 refusing to overwrite existing file, got %d", code)
+	}
+	symlinkPath := filepath.Join(f.privateDir, "packet-link.json")
+	if err := os.Symlink(existingFile, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runCLI("delivery-groups", "decision-packet", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--group", groupID, "--output", symlinkPath); code != 2 {
+		t.Fatalf("expected exit 2 refusing symlink destination, got %d", code)
+	}
+	// #nosec G304 -- Reads test-owned temp file to confirm it was not overwritten.
+	if preserved, err := os.ReadFile(existingFile); err != nil || string(preserved) != "preserve-me\n" {
+		t.Fatalf("existing file was modified: %q %v", string(preserved), err)
+	}
 }
 
 func assertCLILocalOnlyFailClosedAndDrift(t *testing.T, f *deliveryGroupsCLIFixture, groupID, unitAID, baseMain string) {

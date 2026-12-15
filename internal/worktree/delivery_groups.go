@@ -144,6 +144,69 @@ func (m Manager) LookupTargetBranchHead(ctx context.Context, projectRoot, target
 	return sha, nil
 }
 
+// WithLockedTargetBranchRef resolves the direct refs/heads/<targetBranch> head
+// and locks it under Git's own verify-only ref transaction while apply runs,
+// then always aborts the transaction without mutating any ref.
+func (m Manager) WithLockedTargetBranchRef(ctx context.Context, projectRoot, targetBranch string, apply func(liveTargetHead string) error) error {
+	if !domain.ValidDeliveryBranchName(targetBranch) {
+		return fmt.Errorf("%w: invalid target branch name", ErrInvalidInput)
+	}
+	if err := validateProjectRootPath(projectRoot); err != nil {
+		return err
+	}
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	if err != nil {
+		return err
+	}
+	targetHead, exists, err := lookupDirectBranchRef(ctx, defaultGitTimeout, projectRoot, targetBranch, repo.objectFormat)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("%w: target branch %s not found", ErrInvalidRepository, targetBranch)
+	}
+
+	lockCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	cmd := gitCommand(lockCtx, projectRoot, false, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--stdin")
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	defer func() {
+		timer := time.AfterFunc(time.Second, cancel)
+		defer timer.Stop()
+		_, _ = io.WriteString(in, "abort\n")
+		_ = in.Close()
+		_ = cmd.Wait()
+	}()
+	prepareCtx, done := context.WithTimeout(ctx, defaultGitTimeout)
+	defer done()
+	stop := context.AfterFunc(prepareCtx, cancel)
+	defer stop()
+	txCmd := fmt.Sprintf("start\noption no-deref\nverify refs/heads/%s %s\nprepare\n", targetBranch, targetHead)
+	if _, err = io.WriteString(in, txCmd); err != nil {
+		return gitFailure(prepareCtx.Err(), ErrBaseRevisionChanged)
+	}
+	scanner := bufio.NewScanner(out)
+	if !scanner.Scan() || scanner.Text() != "start: ok" || !scanner.Scan() || scanner.Text() != "prepare: ok" || !stop() {
+		return gitFailure(prepareCtx.Err(), ErrBaseRevisionChanged)
+	}
+	if err := ensureDirectBranchRef(ctx, projectRoot, targetBranch); err != nil {
+		return err
+	}
+	return apply(targetHead)
+}
+
 // ListRevisionChangedFiles returns the sorted unique list of repository-relative
 // file paths changed in baseRev..headRev without mutating repository state.
 // Both old and new paths are included for renames and copies, and stderr is

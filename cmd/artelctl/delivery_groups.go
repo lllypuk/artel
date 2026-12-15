@@ -570,7 +570,7 @@ func runDeliveryGroupDecisionPacket(args []string, out, errOut io.Writer) int {
 		"Owner-only: export a credential-free, digest-bound task packet for an isolated agent to decide an auto-mode delivery group.",
 	)
 	fs.StringVar(&opts.groupID, "group", "", "delivery group UUID (required)")
-	fs.StringVar(&opts.outputFile, "output", "", "optional local file path to write the packet JSON (mode 0600)")
+	fs.StringVar(&opts.outputFile, "output", "", "optional new private file path in a 0700 directory (mode 0600, never overwrites existing files or symlinks)")
 	if help, msg := parseDeliveryGroupFlags(fs, args, &opts, out); help {
 		return 0
 	} else if msg != "" {
@@ -578,6 +578,11 @@ func runDeliveryGroupDecisionPacket(args []string, out, errOut io.Writer) int {
 	}
 	if !validCanonicalID(opts.groupID) {
 		return deliveryGroupFail(errOut, 2, "valid --group UUID required")
+	}
+	if opts.outputFile != "" {
+		if err := local.ValidatePrivateFileDestination(opts.outputFile); err != nil {
+			return deliveryGroupFail(errOut, 2, "private output path required (absolute path in 0700 directory without symlinks)")
+		}
 	}
 	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
@@ -593,8 +598,8 @@ func runDeliveryGroupDecisionPacket(args []string, out, errOut io.Writer) int {
 	}
 	trimmed := strings.TrimSpace(string(raw))
 	if opts.outputFile != "" {
-		if err := os.WriteFile(opts.outputFile, append([]byte(trimmed), '\n'), 0o600); err != nil {
-			return deliveryGroupFail(errOut, 1, "cannot write decision packet file")
+		if err := local.WritePrivateFile(opts.outputFile, append([]byte(trimmed), '\n'), false); err != nil {
+			return deliveryGroupFail(errOut, 1, "cannot publish private decision packet file")
 		}
 	}
 	return printOutput(out, trimmed)

@@ -45,14 +45,16 @@ type CreateDeliveryGroupInput struct {
 // RecordDeliveryGroupDecisionInput records an explicit grouping decision (with
 // mandatory explanation) for an auto-mode delivery group within project rules.
 type RecordDeliveryGroupDecisionInput struct {
-	Actor                         string                             `json:"-"`
-	ExpectedVersion               int64                              `json:"expected_version"`
-	ExpectedGroupingPolicyVersion *int64                             `json:"expected_grouping_policy_version,omitempty"`
-	DecidedBy                     domain.DeliveryDecisionSource      `json:"decided_by"`
-	AgentLabel                    string                             `json:"agent_label,omitempty"`
-	Strategy                      domain.DeliveryGroupingStrategy    `json:"strategy"`
-	Explanation                   string                             `json:"explanation"`
-	Units                         []domain.DeliveryUnitPartitionSpec `json:"units,omitempty"`
+	Actor                         string                                 `json:"-"`
+	ExpectedVersion               int64                                  `json:"expected_version"`
+	ExpectedGroupingPolicyVersion *int64                                 `json:"expected_grouping_policy_version,omitempty"`
+	PacketDigest                  string                                 `json:"packet_digest,omitempty"`
+	DecidedBy                     domain.DeliveryDecisionSource          `json:"decided_by"`
+	AgentLabel                    string                                 `json:"agent_label,omitempty"`
+	Strategy                      domain.DeliveryGroupingStrategy        `json:"strategy"`
+	Explanation                   string                                 `json:"explanation"`
+	Units                         []domain.DeliveryUnitPartitionSpec     `json:"units,omitempty"`
+	ValidateLiveDetail            func(domain.DeliveryGroupDetail) error `json:"-"`
 }
 
 // DeliveryGroupPage is a chronological page of delivery groups for a project.
@@ -476,6 +478,14 @@ func validateRecordDecisionInput(groupID, key string, in RecordDeliveryGroupDeci
 	if in.DecidedBy == domain.DeliveryDecisionSourceOwner && in.AgentLabel != "" {
 		return domain.Invalid("agent_label is only allowed when decided_by is agent")
 	}
+	if in.PacketDigest != "" {
+		if in.DecidedBy != domain.DeliveryDecisionSourceAgent {
+			return domain.Invalid("packet_digest is only allowed when decided_by is agent")
+		}
+		if !validPacketDigestHex(in.PacketDigest) {
+			return domain.Invalid("valid 64-hex packet_digest required")
+		}
+	}
 	if !domain.ValidDeliveryGroupingStrategy(in.Strategy) {
 		return domain.Invalid("unsupported grouping strategy")
 	}
@@ -483,6 +493,57 @@ func validateRecordDecisionInput(groupID, key string, in RecordDeliveryGroupDeci
 		return domain.Invalid("non-empty grouping decision explanation required")
 	}
 	return nil
+}
+
+func validPacketDigestHex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func deliveryGroupDecisionMutation(groupID, key string, in RecordDeliveryGroupDecisionInput) Mutation {
+	path := "/acp/v1/delivery-groups/" + groupID + "/decision"
+	if in.PacketDigest != "" {
+		path += "/import"
+	}
+	return Mutation{
+		Key:    key,
+		Method: deliveryGroupMethod,
+		Path:   path,
+		Hash:   observerHash(in),
+	}
+}
+
+// LookupDeliveryGroupDecisionReceipt performs a strictly read-only idempotency
+// receipt lookup for a delivery group decision (or agent decision import)
+// without writing to SQLite. It returns (receipt, nil) on exact replay,
+// (nil, conflict) when key was already used for a different payload/digest/path,
+// and (nil, nil) when no receipt exists for key.
+func (s *Store) LookupDeliveryGroupDecisionReceipt(ctx context.Context, groupID, key string, in RecordDeliveryGroupDecisionInput) (*Result, error) {
+	if err := validateRecordDecisionInput(groupID, key, in); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	m := deliveryGroupDecisionMutation(groupID, key, in)
+	replay, found, err := resultReplay(ctx, tx, m, false)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, tx.Commit()
+	}
+	return &replay, tx.Commit()
 }
 
 // RecordDeliveryGroupDecision records an explained grouping decision for an
@@ -508,17 +569,21 @@ func (s *Store) RecordDeliveryGroupDecision(ctx context.Context, groupID, key st
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	m := Mutation{
-		Key:    key,
-		Method: deliveryGroupMethod,
-		Path:   "/acp/v1/delivery-groups/" + groupID + "/decision",
-		Hash:   observerHash(in),
-	}
+	m := deliveryGroupDecisionMutation(groupID, key, in)
 	if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		if err != nil {
 			return Result{}, err
 		}
 		return replay, tx.Commit()
+	}
+	if in.ValidateLiveDetail != nil {
+		liveDetail, err := loadDeliveryGroupDetailTx(ctx, tx, groupID)
+		if err != nil {
+			return Result{}, err
+		}
+		if err := in.ValidateLiveDetail(liveDetail); err != nil {
+			return Result{}, err
+		}
 	}
 
 	if err := applyDeliveryGroupDecisionTx(ctx, tx, groupID, in); err != nil {

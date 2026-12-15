@@ -418,13 +418,29 @@ func (s *DeliveryGroupService) BuildDecisionPacket(ctx context.Context, actor, g
 	if err != nil {
 		return domain.DeliveryGroupDecisionPacket{}, err
 	}
+	return s.buildDecisionPacketFromDetail(ctx, detail, projectRoot, liveTargetHead, false)
+}
 
+func (s *DeliveryGroupService) buildDecisionPacketFromDetail(
+	ctx context.Context,
+	detail domain.DeliveryGroupDetail,
+	projectRoot, liveTargetHead string,
+	projectLocked bool,
+) (domain.DeliveryGroupDecisionPacket, error) {
 	members := make([]domain.DeliveryGroupDecisionPacketMember, 0, len(detail.Members))
 	fileOwners := map[string][]string{}
 	for _, m := range detail.Members {
 		files := []string{}
 		if m.Readiness == domain.DeliveryMemberReadinessReady && m.BaseRevision != "" && m.VerifiedRevision != "" {
-			listed, diffErr := s.workspaces.ListDeliveryRevisionChangedFiles(ctx, projectRoot, m.BaseRevision, m.VerifiedRevision)
+			var (
+				listed  []string
+				diffErr error
+			)
+			if projectLocked {
+				listed, diffErr = s.workspaces.ListDeliveryRevisionChangedFilesLocked(ctx, projectRoot, m.BaseRevision, m.VerifiedRevision)
+			} else {
+				listed, diffErr = s.workspaces.ListDeliveryRevisionChangedFiles(ctx, projectRoot, m.BaseRevision, m.VerifiedRevision)
+			}
 			if diffErr != nil {
 				return domain.DeliveryGroupDecisionPacket{}, diffErr
 			}
@@ -473,9 +489,10 @@ func (s *DeliveryGroupService) BuildDecisionPacket(ctx context.Context, actor, g
 
 // ImportAgentDecision validates an isolated agent's structured response against
 // the live DeliveryGroupDecisionPacket (group version, grouping policy version,
-// target head, members, and digest) and atomically records it under the live
-// project policy rules. Stale, incomplete, or disallowed responses are rejected
-// without altering the group.
+// live permissions, target branch ref locked under Git, members, revisions, and
+// digest) inside the SQLite write transaction and atomically records it under
+// the live project policy rules. Version mismatches perform read-only receipt
+// lookup only (never writing on a speculative future version).
 func (s *DeliveryGroupService) ImportAgentDecision(ctx context.Context, in ImportDeliveryGroupDecisionInput) (domain.DeliveryGroupDetail, error) {
 	if err := validateImportAgentDecisionInput(in); err != nil {
 		return domain.DeliveryGroupDetail{}, err
@@ -486,6 +503,7 @@ func (s *DeliveryGroupService) ImportAgentDecision(ctx context.Context, in Impor
 		Actor:                         in.Actor,
 		ExpectedVersion:               resp.GroupVersion,
 		ExpectedGroupingPolicyVersion: &polVer,
+		PacketDigest:                  resp.PacketDigest,
 		DecidedBy:                     domain.DeliveryDecisionSourceAgent,
 		AgentLabel:                    resp.AgentLabel,
 		Strategy:                      resp.Strategy,
@@ -493,37 +511,57 @@ func (s *DeliveryGroupService) ImportAgentDecision(ctx context.Context, in Impor
 		Units:                         resp.Units,
 	}
 
-	curDetail, err := s.store.DeliveryGroupDetail(ctx, in.GroupID)
+	// Strictly read-only receipt lookup first: exact replay returns saved
+	// receipt; same key with different digest/payload returns 409 immediately
+	// without mutating state.
+	replayed, err := s.store.LookupDeliveryGroupDecisionReceipt(ctx, in.GroupID, in.IdempotencyKey, storeIn)
+	if err != nil {
+		return domain.DeliveryGroupDetail{}, err
+	}
+	if replayed != nil {
+		var out domain.DeliveryGroupDetail
+		if err := json.Unmarshal(replayed.Body, &out); err != nil {
+			return domain.DeliveryGroupDetail{}, err
+		}
+		return s.enrichGroupWithLiveGit(ctx, in.Actor, out), nil
+	}
+
+	curDetail, projectRoot, err := s.store.DeliveryGroupWorkspaceContext(ctx, in.GroupID)
 	if err != nil {
 		return domain.DeliveryGroupDetail{}, err
 	}
 	if curDetail.Group.Version != resp.GroupVersion {
-		// Allow exact idempotent retry of an already-committed import before rejecting stale versions.
-		res, replayErr := s.store.RecordDeliveryGroupDecision(ctx, in.GroupID, in.IdempotencyKey, storeIn)
-		if replayErr != nil {
-			return domain.DeliveryGroupDetail{}, replayErr
-		}
-		var replayed domain.DeliveryGroupDetail
-		if err := json.Unmarshal(res.Body, &replayed); err != nil {
-			return domain.DeliveryGroupDetail{}, err
-		}
-		return s.enrichGroupWithLiveGit(ctx, in.Actor, replayed), nil
+		return domain.DeliveryGroupDetail{}, domain.Conflict("agent decision response group_version does not match current group version")
 	}
 
-	livePacket, err := s.BuildDecisionPacket(ctx, in.Actor, in.GroupID)
-	if err != nil {
-		return domain.DeliveryGroupDetail{}, err
-	}
-	if resp.GroupingPolicyVersion != livePacket.GroupingPolicy.Version || resp.PacketDigest != livePacket.PacketDigest {
-		return domain.DeliveryGroupDetail{}, domain.Conflict("agent decision response is stale or does not match current group decision packet")
-	}
-
-	res, err := s.store.RecordDeliveryGroupDecision(ctx, in.GroupID, in.IdempotencyKey, storeIn)
-	if err != nil {
-		return domain.DeliveryGroupDetail{}, err
+	var committedRes store.Result
+	lockErr := s.workspaces.WithLockedDeliveryTargetBranch(ctx, projectRoot, curDetail.Group.TargetBranch, func(lockedTargetHead string) error {
+		lockedIn := storeIn
+		lockedIn.ValidateLiveDetail = func(txDetail domain.DeliveryGroupDetail) error {
+			if err := validateGroupEligibleForDecisionPacket(txDetail); err != nil {
+				return err
+			}
+			if txDetail.Group.Version != resp.GroupVersion || txDetail.GroupingPolicy.Version != resp.GroupingPolicyVersion {
+				return domain.Conflict("agent decision response is stale or does not match current group decision packet")
+			}
+			livePacket, pktErr := s.buildDecisionPacketFromDetail(ctx, txDetail, projectRoot, lockedTargetHead, true)
+			if pktErr != nil {
+				return pktErr
+			}
+			if livePacket.PacketDigest != resp.PacketDigest {
+				return domain.Conflict("agent decision response is stale or does not match current group decision packet")
+			}
+			return nil
+		}
+		var recErr error
+		committedRes, recErr = s.store.RecordDeliveryGroupDecision(ctx, in.GroupID, in.IdempotencyKey, lockedIn)
+		return recErr
+	})
+	if lockErr != nil {
+		return domain.DeliveryGroupDetail{}, lockErr
 	}
 	var updated domain.DeliveryGroupDetail
-	if err := json.Unmarshal(res.Body, &updated); err != nil {
+	if err := json.Unmarshal(committedRes.Body, &updated); err != nil {
 		return domain.DeliveryGroupDetail{}, err
 	}
 	return s.enrichGroupWithLiveGit(ctx, in.Actor, updated), nil

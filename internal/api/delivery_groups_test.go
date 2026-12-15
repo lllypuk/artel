@@ -362,9 +362,12 @@ func TestDeliveryGroupsAuthGrantIsolationAndClientFlagRejection(t *testing.T) {
 		t.Fatalf("expected awaiting_decision, got %s", group.Status)
 	}
 
-	// Manual /decision forbids forged decided_by=agent (must use decision-packet + /decision/import) and empty explanation.
+	// Manual /decision forbids forged decided_by=agent, agent_label on owner decision, and empty explanation.
 	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/decision",
-		`{"expected_version":1,"decided_by":"agent","agent_label":"coordinator","strategy":"separate_prs","explanation":"forged"}`,
+		`{"expected_version":1,"decided_by":"agent","strategy":"separate_prs","explanation":"forged"}`,
+		uuid.NewV4().String(), 400)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/decision",
+		`{"expected_version":1,"decided_by":"owner","agent_label":"coordinator","strategy":"separate_prs","explanation":"disallowed field"}`,
 		uuid.NewV4().String(), 400)
 	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/decision",
 		`{"expected_version":1,"decided_by":"owner","strategy":"separate_prs","explanation":"   "}`,
@@ -407,15 +410,26 @@ func TestDeliveryGroupsAuthGrantIsolationAndClientFlagRejection(t *testing.T) {
 	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/units/"+unitA.ID+"/verify",
 		`{"expected_version":`+jsonNumber(unitA.Version)+`,"review_passed":true,"review_ref":"fake-ref"}`, uuid.NewV4().String(), 400)
 
-	// Default production daemon has no check runner and no external target -> fails closed with HTTP 409 and zero links.
+	// Default production daemon:
+	// - verify without check runner -> 409 conflict (unit stays awaiting_verification);
+	// - deliver when default Epic 8 permissions are false -> 403 forbidden;
+	// - deliver after enabling Epic 8 permissions when target == nil -> 409 conflict;
+	// - reconcile without inspector -> 409 conflict; links remain empty.
 	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/units/"+unitA.ID+"/verify",
 		`{"expected_version":`+jsonNumber(unitA.Version)+`}`, uuid.NewV4().String(), 409)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/deliveries",
+		`{"action":"create_pull_request"}`, uuid.NewV4().String(), 403)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/units/"+unitA.ID+"/deliveries",
+		`{"action":"create_pull_request","base_revision":"`+unitA.BaseRevision+`","assembled_revision":"`+unitA.AssembledRevision+`"}`,
+		uuid.NewV4().String(), 403)
 	env.enablePRPermissions(0)
 	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/deliveries",
 		`{"action":"create_pull_request"}`, uuid.NewV4().String(), 409)
 	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/units/"+unitA.ID+"/deliveries",
 		`{"action":"create_pull_request","base_revision":"`+unitA.BaseRevision+`","assembled_revision":"`+unitA.AssembledRevision+`"}`,
 		uuid.NewV4().String(), 409)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/reconcile",
+		`{}`, uuid.NewV4().String(), 409)
 
 	// Re-check show: still zero links (never fabricated).
 	showRaw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+group.Group.ID, "", "", 200)
@@ -853,11 +867,20 @@ func TestDeliveryGroupsAgentPacketValidationAndDecisionLockedAfterPrepare(t *tes
 		t.Fatalf("expected group to stay awaiting_decision after rejected responses, got %s", stillWaiting.Status)
 	}
 
-	// Valid isolated agent decision imports cleanly and supports idempotent retry.
+	// Valid isolated agent decision imports cleanly and supports exact idempotent retry,
+	// while reusing the same Idempotency-Key with a DIFFERENT valid packet_digest MUST return 409.
 	validResp := runIsolatedTestGroupingAgent(packetV1Raw, "test-agent")
 	importKey := uuid.NewV4().String()
 	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(validResp), importKey, 200), &grp)
 	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(validResp), importKey, 200)
+	var diffDigestResp domain.DeliveryGroupDecisionResponse
+	env.mustDecode(validResp, &diffDigestResp)
+	diffDigestResp.PacketDigest = strings.Repeat("a", 64)
+	if diffDigestResp.PacketDigest == packetV1.PacketDigest {
+		diffDigestResp.PacketDigest = strings.Repeat("b", 64)
+	}
+	diffDigestBody, _ := json.Marshal(diffDigestResp)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(diffDigestBody), importKey, 409)
 	if grp.Group.DecisionSource != domain.DeliveryDecisionSourceAgent || grp.Group.ResolvedStrategy != domain.DeliveryGroupingStrategySeparatePRs {
 		t.Fatalf("unexpected imported decision: %+v", grp.Group)
 	}
@@ -899,4 +922,98 @@ func TestDeliveryGroupsAgentPacketValidationAndDecisionLockedAfterPrepare(t *tes
 	_ = reqB
 	_ = reqC
 	_ = reqD
+}
+
+// Observable failure (adversarial-6): ImportAgentDecision writes an unverified
+// response on a speculative future group_version N+1, or accepts a stale packet
+// after target_branch advances without a version bump, after a member request
+// closes/changes permissions, or after a concurrent decision commits.
+func TestDeliveryGroupsImportAgentDecisionFreshnessAndConcurrentRaceGuards(t *testing.T) {
+	env := newAPIDeliveryGroupEnv(t, false, false)
+	reqA, _ := env.createAcceptedRequest("Ready A", "a.txt", "alpha\n")
+
+	// Create open request B that we will later close after exporting a packet.
+	var reqB domain.Request
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/requests",
+		`{"project_id":"`+env.projectID+`","goal":"Pending B"}`, uuid.NewV4().String(), 200), &reqB)
+	coordB := env.issueCredential(reqB.ID, "coordinator")
+	env.mustDecode(doAPIRequestWithAuth(t, env.handler, http.MethodPost, "/acp/v1/requests/"+reqB.ID+"/start",
+		`{}`, uuid.NewV4().String(), coordB.Token, coordB.Participant, 200), &reqB)
+	var cardB domain.RequestCard
+	env.mustDecode(doAPIRequestWithAuth(t, env.handler, http.MethodPost, "/acp/v1/requests/"+reqB.ID+"/cards",
+		`{"title":"Card B"}`, uuid.NewV4().String(), coordB.Token, coordB.Participant, 200), &cardB)
+	devB := env.issueCredential(reqB.ID, cardB.ID)
+
+	var grp domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/projects/"+env.projectID+"/delivery-groups",
+		`{"selection_kind":"request_list","requested_mode":"auto","members":[{"request_id":"`+reqA+`"},{"request_id":"`+reqB.ID+`"}]}`,
+		uuid.NewV4().String(), 200), &grp)
+
+	// 1. Speculative future version N+1 (group is at v1, response claims v2) MUST fail 409 without writing.
+	futureBody, _ := json.Marshal(domain.DeliveryGroupDecisionResponse{
+		SchemaVersion: domain.DeliveryGroupDecisionResponseSchema, GroupID: grp.Group.ID,
+		GroupVersion: 2, GroupingPolicyVersion: 0, PacketDigest: strings.Repeat("f", 64),
+		AgentLabel: "future-agent", Strategy: domain.DeliveryGroupingStrategySinglePR, Explanation: "speculative future",
+	})
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(futureBody), uuid.NewV4().String(), 409)
+
+	// 2. Target branch advances WITHOUT changing group or policy version -> exported packet becomes STALE (409).
+	pkt1Raw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision-packet", "", "", 200)
+	resp1 := runIsolatedTestGroupingAgent(pkt1Raw, "agent-before-main")
+	env.advanceMain("main-only.txt", "main moved\n")
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(resp1), uuid.NewV4().String(), 409)
+
+	// 3. Open member B closes WITHOUT changing group version -> exported packet becomes STALE (409).
+	pkt2Raw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision-packet", "", "", 200)
+	resp2 := runIsolatedTestGroupingAgent(pkt2Raw, "agent-before-close")
+	closeOpenRequestForTest(t, env, reqB, cardB, coordB, devB, "b.txt", "beta\n")
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(resp2), uuid.NewV4().String(), 409)
+
+	// 4. Effective Epic 8 permissions change WITHOUT changing group version -> exported packet becomes STALE (409).
+	pkt3Raw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision-packet", "", "", 200)
+	resp3 := runIsolatedTestGroupingAgent(pkt3Raw, "agent-before-perm")
+	env.enablePRPermissions(0)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(resp3), uuid.NewV4().String(), 409)
+
+	// 5. Concurrent decision: export fresh packet, owner commits v1->v2 first, stale agent response MUST NOT replace owner's decision.
+	pkt4Raw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision-packet", "", "", 200)
+	resp4 := runIsolatedTestGroupingAgent(pkt4Raw, "losing-agent")
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision",
+		`{"expected_version":1,"decided_by":"owner","strategy":"single_pr","explanation":"owner decided first"}`,
+		uuid.NewV4().String(), 200)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(resp4), uuid.NewV4().String(), 409)
+	// Also confirm speculative v2 future response STILL cannot overwrite v2 because digest doesn't match v2!
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(futureBody), uuid.NewV4().String(), 409)
+
+	var finalGrp domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grp.Group.ID, "", "", 200), &finalGrp)
+	if finalGrp.Group.Version != 2 || finalGrp.Group.DecisionSource != domain.DeliveryDecisionSourceOwner ||
+		finalGrp.Group.ResolvedStrategy != domain.DeliveryGroupingStrategySinglePR {
+		t.Fatalf("stale or speculative import overwrote concurrent owner decision: %+v", finalGrp.Group)
+	}
+}
+
+func closeOpenRequestForTest(
+	t *testing.T,
+	env *apiDeliveryGroupEnv,
+	req domain.Request,
+	card domain.RequestCard,
+	coordCred, devCred app.RequestCredential,
+	fileName, content string,
+) {
+	t.Helper()
+	doAPIRequestWithAuth(t, env.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition",
+		`{"state":"development","expected_version":1}`, uuid.NewV4().String(), devCred.Token, devCred.Participant, 200)
+	if err := os.WriteFile(filepath.Join(req.Workspace.Path, fileName), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runAPIGit(t, req.Workspace.Path, "add", fileName)
+	runAPIGit(t, req.Workspace.Path, "commit", "-m", "close "+fileName)
+	rev := runAPIGit(t, req.Workspace.Path, "rev-parse", "HEAD")
+	doAPIRequestWithAuth(t, env.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition",
+		`{"state":"review","expected_version":2,"revision":"`+rev+`"}`, uuid.NewV4().String(), devCred.Token, devCred.Participant, 200)
+	doAPIRequestWithAuth(t, env.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/cards/"+card.ID+"/transition",
+		`{"state":"done","expected_version":3,"reason":"accepted"}`, uuid.NewV4().String(), coordCred.Token, coordCred.Participant, 200)
+	doAPIRequestWithAuth(t, env.handler, http.MethodPost, "/acp/v1/requests/"+req.ID+"/close",
+		`{"revision":"`+rev+`","verification":"ok","summary":"closed"}`, uuid.NewV4().String(), coordCred.Token, coordCred.Participant, 200)
 }

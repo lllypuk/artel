@@ -4849,8 +4849,7 @@ components:
       required: [expected_version, decided_by, strategy, explanation]
       properties:
         expected_version: {$ref: '#/components/schemas/Version'}
-        decided_by: {$ref: '#/components/schemas/DeliveryDecisionSource'}
-        agent_label: {type: string, maxLength: 128}
+        decided_by: {type: string, enum: [owner]}
         strategy: {$ref: '#/components/schemas/DeliveryGroupingStrategy'}
         explanation: {type: string, minLength: 1, maxLength: 4096}
         units:

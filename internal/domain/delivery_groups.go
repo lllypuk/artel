@@ -1153,7 +1153,8 @@ type DeliveryGroupDecisionResponse struct {
 
 // ComputeDeliveryGroupDecisionPacketDigest returns the deterministic SHA-256
 // hex digest binding an agent decision response to the exact group version,
-// project grouping policy, target head, members, revisions, and changed files.
+// project grouping policy, live effective permissions, target head, members,
+// revisions, and changed files.
 func ComputeDeliveryGroupDecisionPacketDigest(p DeliveryGroupDecisionPacket) string {
 	binding := struct {
 		SchemaVersion         string                              `json:"schema_version"`
@@ -1167,6 +1168,7 @@ func ComputeDeliveryGroupDecisionPacketDigest(p DeliveryGroupDecisionPacket) str
 		GroupingPolicyVersion int64                               `json:"grouping_policy_version"`
 		DefaultMode           DeliveryGroupingMode                `json:"default_mode"`
 		AllowedModes          []DeliveryGroupingMode              `json:"allowed_modes"`
+		Permissions           EffectiveDeliveryGroupPermissions   `json:"permissions"`
 		Members               []DeliveryGroupDecisionPacketMember `json:"members"`
 		OverlappingFiles      []DeliveryGroupFileOverlap          `json:"overlapping_files"`
 	}{
@@ -1181,6 +1183,7 @@ func ComputeDeliveryGroupDecisionPacketDigest(p DeliveryGroupDecisionPacket) str
 		GroupingPolicyVersion: p.GroupingPolicy.Version,
 		DefaultMode:           p.GroupingPolicy.DefaultMode,
 		AllowedModes:          p.GroupingPolicy.AllowedModes,
+		Permissions:           p.Permissions,
 		Members:               p.Members,
 		OverlappingFiles:      p.OverlappingFiles,
 	}
