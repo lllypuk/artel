@@ -676,6 +676,8 @@ def recovery_pilot():
         if request["state"] == "todo":
             cli("start")
             cli("add-card", "--title", f"Implement {goal}")
+            if goal.startswith("Recovery interim card timeout:"):
+                signal.pause()
             return
         card, = cards
         assert card["state"] == "review", card
@@ -688,6 +690,10 @@ def recovery_pilot():
     card, = cards
     assert card["state"] == "planned", card
     moved = cli("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
+    if goal.startswith("Recovery dev post-prompt timeout:"):
+        Path("README.txt").write_text("base\ndeveloper-timeout-edit\n", encoding="utf-8")
+        signal.pause()
+        return
     filename = f"recovery-{card['id']}.txt"
     Path(filename).write_text(f"{goal}\n", encoding="utf-8")
     subprocess.run(["git", "add", filename], check=True)
@@ -696,6 +702,8 @@ def recovery_pilot():
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     cli("move", "--card", role, "--state", "review",
         "--expected-version", str(moved["version"]), "--revision", rev)
+    if goal.startswith("Recovery confirmed handoff timeout:"):
+        signal.pause()
 
 
 def parallel_e2e_pilot():

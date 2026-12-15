@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/api"
@@ -354,4 +355,391 @@ func readCLIEventLine(t *testing.T, scanner *bufio.Scanner) domain.RequestEvent 
 		t.Fatalf("invalid NDJSON line %q: %v", line, err)
 	}
 	return ev
+}
+
+type cursorSabotageWriter struct {
+	buf       bytes.Buffer
+	cursorDir string
+	armed     bool
+}
+
+func (w *cursorSabotageWriter) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	if w.armed {
+		w.armed = false
+		_ = os.Chmod(w.cursorDir, 0o500) // #nosec G302 -- Read-only private directory in test to fail cursor write.
+	}
+	return n, err
+}
+
+func waitUntilCLI(t *testing.T, label string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", label)
+}
+
+func decodeSingleEventOutput(t *testing.T, raw string, forbidden ...string) domain.RequestEvent {
+	t.Helper()
+	for _, secret := range forbidden {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("output leaked secret %q: %s", secret, raw)
+		}
+	}
+	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+	if len(lines) != 1 || strings.TrimSpace(lines[0]) == "" {
+		t.Fatalf("expected exactly one NDJSON event line, got %q", raw)
+	}
+	var ev domain.RequestEvent
+	if err := json.Unmarshal([]byte(lines[0]), &ev); err != nil {
+		t.Fatalf("decode event line %q: %v", lines[0], err)
+	}
+	return ev
+}
+
+func TestRequestsWatchUntilAttentionCLI(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	h := newRestartableEventHarness(t)
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	if err := os.Mkdir(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initCLIGitRepo(t, repoDir)
+
+	projName := "CLI Watch Until Attention"
+	projRes, err := app.New(h.store).Execute(t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", app.Command{
+		Action: app.CreateProject, Name: &projName, RootPath: &repoDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+
+	var req1, req2 domain.Request
+	if err := json.Unmarshal([]byte(h.callCLI(0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--goal", "Primary attention")), &req1); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(h.callCLI(0, "create", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--project", proj.ID, "--goal", "Foreign request")), &req2); err != nil {
+		t.Fatal(err)
+	}
+
+	assertUntilAttentionFlagValidation(t, h, req1.ID)
+
+	priv := filepath.Dir(h.tokenPath)
+	coord1 := filepath.Join(priv, "c1.grant")
+	coord2 := filepath.Join(priv, "c2.grant")
+	h.callCLI(0, "credential", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1.ID, "--participant", "coordinator", "--output", coord1)
+	h.callCLI(0, "credential", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req2.ID, "--participant", "coordinator", "--output", coord2)
+
+	started1 := decodeCLIRequest(t, h.callCLI(0, "start", "--endpoint", h.srv.URL, "--agent-file", coord1))
+	started2 := decodeCLIRequest(t, h.callCLI(0, "start", "--endpoint", h.srv.URL, "--agent-file", coord2))
+
+	var card1 domain.RequestCard
+	if err := json.Unmarshal([]byte(h.callCLI(0, "add-card", "--endpoint", h.srv.URL, "--agent-file", coord1, "--title", "C1")), &card1); err != nil {
+		t.Fatal(err)
+	}
+	dev1 := filepath.Join(priv, "d1.grant")
+	h.callCLI(0, "credential", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1.ID, "--participant", card1.ID, "--output", dev1)
+	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", dev1, "--card", card1.ID, "--state", "development", "--expected-version", "1")
+	rev1 := commitCLIFile(t, started1.Workspace.Path, "one.txt", "1\n", "c1")
+	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", dev1, "--card", card1.ID, "--state", "review", "--expected-version", "2", "--revision", rev1)
+	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", coord1, "--card", card1.ID, "--state", "done", "--expected-version", "3", "--reason", "SECRET_REASON")
+
+	// Emit foreign request attention events (decision_requested and request_completed) that must never wake req1.
+	var dec2 domain.RequestDecision
+	if err := json.Unmarshal([]byte(h.callCLI(0, "ask", "--endpoint", h.srv.URL, "--agent-file", coord2, "--question", "SECRET_FOREIGN_Q?", "--scope", "req2", "--option", "yes", "--option", "no", "--recommendation", "yes")), &dec2); err != nil {
+		t.Fatal(err)
+	}
+	h.callCLI(0, "answer", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req2.ID, "--decision", dec2.ID, "--choice", "yes")
+	var card2 domain.RequestCard
+	if err := json.Unmarshal([]byte(h.callCLI(0, "add-card", "--endpoint", h.srv.URL, "--agent-file", coord2, "--title", "C2")), &card2); err != nil {
+		t.Fatal(err)
+	}
+	dev2 := filepath.Join(priv, "d2.grant")
+	h.callCLI(0, "credential", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req2.ID, "--participant", card2.ID, "--output", dev2)
+	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", dev2, "--card", card2.ID, "--state", "development", "--expected-version", "1")
+	rev2 := commitCLIFile(t, started2.Workspace.Path, "two.txt", "2\n", "c2")
+	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", dev2, "--card", card2.ID, "--state", "review", "--expected-version", "2", "--revision", rev2)
+	h.callCLI(0, "move", "--endpoint", h.srv.URL, "--agent-file", coord2, "--card", card2.ID, "--state", "done", "--expected-version", "3", "--reason", "accepted")
+	h.callCLI(0, "close", "--endpoint", h.srv.URL, "--agent-file", coord2, "--revision", rev2, "--verification", "verified", "--summary", "SECRET_FOREIGN_SUMMARY")
+
+	cursorPath := filepath.Join(t.TempDir(), "att-priv", "cursor.json")
+	evDec, decID := assertWatchUntilAttentionReconnect(t, h, req1.ID, cursorPath)
+	assertWatchUntilAttentionSequence(t, h, proj.ID, req1.ID, coord1, rev1, decID, cursorPath, evDec)
+	assertWatchUntilAttentionErrors(t, h, req1.ID, req2.ID, cursorPath, evDec)
+	assertWatchUntilAttentionCancellation(t, h, req1.ID, cursorPath)
+}
+
+func assertUntilAttentionFlagValidation(t *testing.T, h *restartableEventHarness, reqID string) {
+	t.Helper()
+	validCursor := filepath.Join(t.TempDir(), "val-priv", "cursor.json")
+	linkDir := t.TempDir()
+	symlinkPath := filepath.Join(linkDir, "cursor.link")
+	if err := os.Symlink(filepath.Join(linkDir, "target.json"), symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--cursor-file", validCursor, "--until", "attention"},
+		{"watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--until", "attention"},
+		{"watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--cursor-file", validCursor, "--until", "bogus"},
+		{"watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--cursor-file", validCursor, "--until", ""},
+		{"watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--cursor-file", "relative/cursor.json", "--until", "attention"},
+		{"watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--cursor-file", symlinkPath, "--until", "attention"},
+		{"events", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--until", "attention"},
+	} {
+		h.callCLI(2, args...)
+	}
+}
+
+func assertWatchUntilAttentionReconnect(t *testing.T, h *restartableEventHarness, req1ID, cursorPath string) (domain.RequestEvent, string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runRequestWatch(t.Context(), []string{
+			"--endpoint", h.srv.URL,
+			"--token-file", h.tokenPath,
+			"--request", req1ID,
+			"--cursor-file", cursorPath,
+			"--until", "attention",
+		}, &out, &errOut)
+	}()
+
+	// Wait until watch skips card_done and advances cursor, while ignoring req2's attention events.
+	waitUntilCLI(t, "card_done skipped into cursor", func() bool {
+		saved, exists, err := requestevents.LoadCursor(cursorPath)
+		return err == nil && exists && saved.LastSeq >= 1
+	})
+	select {
+	case code := <-done:
+		t.Fatalf("watch exited early before req1 attention event: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	default:
+	}
+
+	// Simulate daemon outage + offline decision_requested mutation + restart; watch must reconnect and deliver it.
+	h.stopStore()
+	offlineStore, err := store.Open(t.Context(), h.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := offlineStore.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: req1ID, Actor: domain.Coordinator, Action: "ask",
+	}, uuid.NewV4().String(), store.RequestInput{
+		Question: "SECRET_Q?", Scope: "s", Options: []string{"a", "b"}, Recommendation: "a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec domain.RequestDecision
+	if err := json.Unmarshal(res.Body, &dec); err != nil {
+		t.Fatal(err)
+	}
+	if err := offlineStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.startStore()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("watch --until attention exit=%d stderr=%s", code, errOut.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for reconnected watch --until attention")
+	}
+	ev := decodeSingleEventOutput(t, out.String(), "SECRET_REASON", "SECRET_Q", "SECRET_FOREIGN_Q", "SECRET_FOREIGN_SUMMARY")
+	if ev.Kind != domain.RequestEventDecisionRequested || ev.RequestID != req1ID || ev.DecisionID != dec.ID {
+		t.Fatalf("unexpected first attention event: %+v", ev)
+	}
+	saved, exists, err := requestevents.LoadCursor(cursorPath)
+	if err != nil || !exists || saved.LastSeq != ev.Seq || saved.LastEventID != ev.EventID {
+		t.Fatalf("cursor not saved at decision_requested: %+v exists=%v err=%v", saved, exists, err)
+	}
+	return ev, dec.ID
+}
+
+func assertWatchAttentionCursorStep(t *testing.T, h *restartableEventHarness, reqID, cursorPath, wantKind string, minSeq int64, forbidden ...string) domain.RequestEvent {
+	t.Helper()
+	out := h.callCLI(0, "watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", reqID, "--cursor-file", cursorPath, "--until", "attention")
+	ev := decodeSingleEventOutput(t, out, forbidden...)
+	if ev.Kind != wantKind || ev.RequestID != reqID || ev.Seq <= minSeq {
+		t.Fatalf("unexpected %s event: %+v (minSeq=%d)", wantKind, ev, minSeq)
+	}
+	saved, exists, err := requestevents.LoadCursor(cursorPath)
+	if err != nil || !exists || saved.LastSeq != ev.Seq || saved.LastEventID != ev.EventID {
+		t.Fatalf("cursor not saved at %s: %+v exists=%v err=%v", wantKind, saved, exists, err)
+	}
+	return ev
+}
+
+func assertWatchUntilAttentionSequence(t *testing.T, h *restartableEventHarness, projID, req1ID, coord1, rev1, decID, cursorPath string, evDec domain.RequestEvent) {
+	t.Helper()
+	// Answer decision (decision_answered), trigger ACP work_blocked, then unblock and close (request_completed).
+	h.callCLI(0, "answer", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1ID, "--decision", decID, "--choice", "a")
+	a, err := h.store.ClaimACP(t.Context(), projID)
+	if err != nil || a == nil || a.RequestID != req1ID {
+		t.Fatalf("claim ACP for req1: %+v err=%v", a, err)
+	}
+	if err := h.store.StartACPPrompt(t.Context(), a, uuid.NewV4().String(), "test-profile"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h.callCLI(0, "message", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1ID, "--recipient", "coordinator", "--text", "SECRET_UNBLOCK")
+	h.callCLI(0, "close", "--endpoint", h.srv.URL, "--agent-file", coord1, "--revision", rev1, "--verification", "SECRET_VERIFY", "--summary", "SECRET_SUMMARY")
+
+	// Second sequential run skips decision_requested (already consumed) and decision_answered, returns work_blocked.
+	evBlock := assertWatchAttentionCursorStep(t, h, req1ID, cursorPath, domain.RequestEventWorkBlocked, evDec.Seq, "SECRET_UNBLOCK", "SECRET_VERIFY", "SECRET_SUMMARY")
+	if evBlock.BlockSource != domain.RequestBlockSourceACP {
+		t.Fatalf("unexpected block source: %+v", evBlock)
+	}
+
+	// Third sequential run returns request_completed.
+	evDone := assertWatchAttentionCursorStep(t, h, req1ID, cursorPath, domain.RequestEventRequestCompleted, evBlock.Seq, "SECRET_VERIFY", "SECRET_SUMMARY")
+	if evDone.Revision != rev1 {
+		t.Fatalf("unexpected completed revision: %+v want=%s", evDone, rev1)
+	}
+}
+
+func assertWatchUntilAttentionErrors(t *testing.T, h *restartableEventHarness, req1ID, req2ID, cursorPath string, evDec domain.RequestEvent) {
+	t.Helper()
+	// Reusing req1's cursor for foreign req2 fails with exit 1.
+	h.callCLI(1, "watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req2ID, "--cursor-file", cursorPath, "--until", "attention")
+
+	// Corrupt cursor JSON fails with exit 1.
+	badDir := filepath.Join(t.TempDir(), "bad-priv")
+	if err := os.Mkdir(badDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	badCursor := filepath.Join(badDir, "cursor.json")
+	if err := os.WriteFile(badCursor, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.callCLI(1, "watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1ID, "--cursor-file", badCursor, "--until", "attention")
+
+	// reset_required when cursor last_seq is ahead of log fails with exit 1 and leaves cursor unchanged.
+	aheadCursor := filepath.Join(t.TempDir(), "ahead-priv", "cursor.json")
+	aheadState := requestevents.CursorState{
+		Version:    1,
+		InstanceID: evDec.InstanceID,
+		RequestID:  req1ID,
+		LastSeq:    999,
+		UpdatedAt:  "2026-12-15T00:00:00Z",
+	}
+	if err := requestevents.SaveCursor(aheadCursor, aheadState); err != nil {
+		t.Fatal(err)
+	}
+	h.callCLI(1, "watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1ID, "--cursor-file", aheadCursor, "--until", "attention")
+	afterReset, exists, err := requestevents.LoadCursor(aheadCursor)
+	if err != nil || !exists || afterReset != aheadState {
+		t.Fatalf("cursor mutated on reset_required: %+v exists=%v err=%v", afterReset, exists, err)
+	}
+
+	assertWatchUntilAttentionWriteFailures(t, h, req1ID, evDec)
+}
+
+func assertWatchUntilAttentionWriteFailures(t *testing.T, h *restartableEventHarness, req1ID string, evDec domain.RequestEvent) {
+	t.Helper()
+	// Broken stdout leaves cursor unadvanced past the skipped card_done (must not advance to decision_requested).
+	brokenCursor := filepath.Join(t.TempDir(), "broken-att", "cursor.json")
+	var brokenErr bytes.Buffer
+	if code := runRequestWatch(t.Context(), []string{
+		"--endpoint", h.srv.URL,
+		"--token-file", h.tokenPath,
+		"--request", req1ID,
+		"--cursor-file", brokenCursor,
+		"--until", "attention",
+	}, brokenWriter{}, &brokenErr); code != 1 {
+		t.Fatalf("expected exit 1 on broken stdout, got %d (%s)", code, brokenErr.String())
+	}
+	savedBroken, exists, err := requestevents.LoadCursor(brokenCursor)
+	if err != nil || !exists || savedBroken.LastSeq >= evDec.Seq {
+		t.Fatalf("cursor advanced to decision_requested despite stdout error: %+v exists=%v err=%v", savedBroken, exists, err)
+	}
+
+	// Cursor save failure after stdout write returns exit 1 (no false confirmation), leaves cursor unadvanced, and allows deduped retry.
+	sabotageDir := filepath.Join(t.TempDir(), "sabotage-priv")
+	sabotageCursor := filepath.Join(sabotageDir, "cursor.json")
+	t.Cleanup(func() { _ = os.Chmod(sabotageDir, 0o700) }) // #nosec G302 -- Restore owner directory mode for TempDir cleanup.
+	sw := &cursorSabotageWriter{cursorDir: sabotageDir, armed: true}
+	var sabErr bytes.Buffer
+	if code := runRequestWatch(t.Context(), []string{
+		"--endpoint", h.srv.URL,
+		"--token-file", h.tokenPath,
+		"--request", req1ID,
+		"--cursor-file", sabotageCursor,
+		"--until", "attention",
+	}, sw, &sabErr); code != 1 {
+		t.Fatalf("expected exit 1 on cursor write failure, got %d (%s)", code, sabErr.String())
+	}
+	emittedBeforeFail := decodeSingleEventOutput(t, sw.buf.String())
+	if emittedBeforeFail.EventID != evDec.EventID || emittedBeforeFail.InstanceID != evDec.InstanceID {
+		t.Fatalf("unexpected emitted event before cursor failure: %+v", emittedBeforeFail)
+	}
+	// #nosec G302 -- Restore owner directory mode to verify cursor remained unadvanced and recover on retry.
+	if err := os.Chmod(sabotageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	savedSab, exists, err := requestevents.LoadCursor(sabotageCursor)
+	if err != nil || !exists || savedSab.LastSeq >= evDec.Seq {
+		t.Fatalf("cursor should not have advanced on save failure: %+v exists=%v err=%v", savedSab, exists, err)
+	}
+	retryOut := h.callCLI(0, "watch", "--endpoint", h.srv.URL, "--token-file", h.tokenPath, "--request", req1ID, "--cursor-file", sabotageCursor, "--until", "attention")
+	retryEv := decodeSingleEventOutput(t, retryOut)
+	if retryEv.InstanceID != emittedBeforeFail.InstanceID || retryEv.EventID != emittedBeforeFail.EventID {
+		t.Fatalf("retry did not replay same (instance_id, event_id): first=%+v retry=%+v", emittedBeforeFail, retryEv)
+	}
+}
+
+func assertWatchUntilAttentionCancellation(t *testing.T, h *restartableEventHarness, req1ID, cursorPath string) {
+	t.Helper()
+	// Cancellation while connected before any new attention event returns exit 1 with empty stdout; normal watch still returns exit 0.
+	cancelCtx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	var cancelOut, cancelErr bytes.Buffer
+	if code := runRequestWatch(cancelCtx, []string{
+		"--endpoint", h.srv.URL,
+		"--token-file", h.tokenPath,
+		"--request", req1ID,
+		"--cursor-file", cursorPath,
+		"--until", "attention",
+	}, &cancelOut, &cancelErr); code != 1 || cancelOut.Len() != 0 {
+		t.Fatalf("expected exit 1 and empty stdout on connected cancel, got code=%d out=%q err=%q", code, cancelOut.String(), cancelErr.String())
+	}
+
+	normalCtx, cancelNormal := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancelNormal()
+	var normalOut, normalErr bytes.Buffer
+	if code := runRequestWatch(normalCtx, []string{
+		"--endpoint", h.srv.URL,
+		"--token-file", h.tokenPath,
+		"--request", req1ID,
+		"--cursor-file", cursorPath,
+	}, &normalOut, &normalErr); code != 0 {
+		t.Fatalf("expected normal watch cancel to exit 0, got code=%d err=%q", code, normalErr.String())
+	}
+
+	// Cancellation during reconnect while server is down returns exit 1 with empty stdout.
+	h.stopStore()
+	reconnCtx, cancelReconn := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancelReconn()
+	var reconnOut, reconnErr bytes.Buffer
+	if code := runRequestWatch(reconnCtx, []string{
+		"--endpoint", h.srv.URL,
+		"--token-file", h.tokenPath,
+		"--request", req1ID,
+		"--cursor-file", cursorPath,
+		"--until", "attention",
+	}, &reconnOut, &reconnErr); code != 1 || reconnOut.Len() != 0 {
+		t.Fatalf("expected exit 1 and empty stdout on reconnect cancel, got code=%d out=%q err=%q", code, reconnOut.String(), reconnErr.String())
+	}
 }

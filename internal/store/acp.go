@@ -440,6 +440,14 @@ func (s *Store) ReleaseACPSetup(ctx context.Context, a *ACPAssignment, profileKe
 const unknownACP = "turn outcome unknown; inspect the workspace, card, channel and any external outcome before resuming"
 const stalledACP = "turn ended without a recorded handoff; inspect the card and channel before resuming"
 
+func runningTimeoutACPReason(handedOff int) string {
+	handoffStatus := "no handoff recorded"
+	if handedOff == 1 {
+		handoffStatus = "interim handoff recorded without confirmed completion"
+	}
+	return fmt.Sprintf("ACP turn timed out in running phase after prompt delivery started (prompt start does not prove instructions were executed); %s; turn outcome unknown; inspect the card, channel, workspace and any external actions before resuming", handoffStatus)
+}
+
 // FinishACP uses the same durable evidence for a lost prompt response and for
 // restart. A committed candidate/result resolves an interrupted turn. An
 // interim message proves a handoff only when the adapter confirms end_turn.
@@ -602,6 +610,8 @@ func resolveACPFinishTransition(
 			return "", "idle", 0, nil, ""
 		case reason == "":
 			return stalledACP, "blocked", 0, nil, ""
+		case !obs.IsRecovery && obs.FailureKind == "timeout":
+			return runningTimeoutACPReason(handedOff), "blocked", 0, nil, ""
 		default:
 			return unknownACP, "blocked", 0, nil, ""
 		}

@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -359,4 +360,267 @@ func TestV16ToV17ACPRecoveryMigrationBackfillsRecoveryMode(t *testing.T) {
 	if _, err := uuid.Parse(c1.Claim); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func arteldBlockNotices(t *testing.T, s *Store, reqID string) []domain.ChannelMessage {
+	t.Helper()
+	rawItems := channelItemCount(t, s, reqID)
+	var out []domain.ChannelMessage
+	for _, raw := range rawItems {
+		var msg domain.ChannelMessage
+		if err := json.Unmarshal([]byte(raw), &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Author == "arteld" && msg.Recipient == domain.RequestOwner {
+			out = append(out, msg)
+		}
+	}
+	return out
+}
+
+func assertRunningTimeoutNotice(t *testing.T, msg domain.ChannelMessage, participant, wantHandoff, forbidHandoff string) {
+	t.Helper()
+	for _, want := range []string{
+		"ACP assignment " + participant + " blocked:",
+		"ACP turn timed out in running phase after prompt delivery started (prompt start does not prove instructions were executed)",
+		wantHandoff,
+		"turn outcome unknown",
+		"inspect the card, channel, workspace and any external actions before resuming",
+	} {
+		if !strings.Contains(msg.Text, want) {
+			t.Fatalf("running timeout notice missing %q:\n%s", want, msg.Text)
+		}
+	}
+	if forbidHandoff != "" && strings.Contains(msg.Text, forbidHandoff) {
+		t.Fatalf("running timeout notice unexpectedly contained %q:\n%s", forbidHandoff, msg.Text)
+	}
+}
+
+func assertRunningTimeoutTurn(t *testing.T, s *Store, claimID string, wantHandedOff int, wantBlocked bool) {
+	t.Helper()
+	turn, err := s.ACPTurn(t.Context(), claimID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Phase != "running" || turn.Outcome == nil || *turn.Outcome != "timeout" ||
+		turn.FailureKind == nil || *turn.FailureKind != "timeout" ||
+		turn.HandedOff != wantHandedOff || turn.Blocked != wantBlocked {
+		t.Fatalf("unexpected running timeout turn: %+v", turn)
+	}
+}
+
+func assertRunningTimeoutNoHandoffAndRestart(t *testing.T) {
+	b := board(t)
+	req := b.create()
+	verifier := testTokenVerifier("dev-running-timeout")
+	binding := mustCreateBlockBinding(t, b.Store, req, "timeout-diag-agent", verifier)
+
+	coord := b.start(req, domain.Coordinator)
+	b.act(req, domain.Coordinator, "", "start", RequestInput{})
+	cardID := b.act(req, domain.Coordinator, "", "add-card", RequestInput{Title: "developer timeout card"})
+	b.end(coord)
+
+	dev := b.start(req, cardID)
+	b.act(req, cardID, cardID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	if err := b.FinishACPWithObservation(t.Context(), dev, "ACP turn timed out", ACPTurnFinish{
+		FailureKind:    "timeout",
+		SetupRetryable: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.idle()
+	if n := countWorkBlockedEvents(t, b.Store, req); n != 1 {
+		t.Fatalf("expected 1 work_blocked event, got %d", n)
+	}
+	notices := arteldBlockNotices(t, b.Store, req)
+	if len(notices) != 1 {
+		t.Fatalf("expected 1 arteld block notice, got %v", notices)
+	}
+	assertRunningTimeoutNotice(t, notices[0], cardID, "no handoff recorded", "interim handoff")
+	assertRunningTimeoutTurn(t, b.Store, dev.Claim, 0, true)
+
+	reactions := mustListScopedReactions(t, b.Store, binding.ID, verifier, BlockReactionQuery{})
+	if len(reactions) != 1 {
+		t.Fatalf("expected 1 block reaction, got %d", len(reactions))
+	}
+	assertACPBlockContext(t, b.Store, binding, verifier, reactions[0].ID, domain.BlockCauseACPTurnTimeout, true, "timeout", "timeout")
+	ctxData, err := b.GetScopedBlockReactionContext(t.Context(), binding.ID, verifier, reactions[0].ID)
+	if err != nil || ctxData.ACP == nil || ctxData.ACP.HandedOff != 0 || ctxData.ACP.TurnPhase != "running" {
+		t.Fatalf("unexpected ACP block reaction context: %+v %v", ctxData.ACP, err)
+	}
+
+	// Restart recovery must not resume an already-blocked assignment or duplicate the block.
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b.idle()
+	if n := countWorkBlockedEvents(t, b.Store, req); n != 1 || len(arteldBlockNotices(t, b.Store, req)) != 1 {
+		t.Fatalf("restart duplicated block or notice: events=%d notices=%d", n, len(arteldBlockNotices(t, b.Store, req)))
+	}
+
+	// Non-owner messages must not clear the block; only an owner message resumes.
+	b.act(req, domain.Coordinator, "", "message", RequestInput{Recipient: cardID, Text: "ordinary wake"})
+	b.idle()
+	b.act(req, domain.RequestOwner, "", "message", RequestInput{Recipient: cardID, Text: "inspected workspace; continue"})
+	resumed := b.start(req, cardID)
+	if resumed.Claim == dev.Claim {
+		t.Fatalf("expected fresh claim after owner unblock, got %s", resumed.Claim)
+	}
+	assertTurnRecoveryMode(t, b.Store, dev.Claim, ACPRecoveryModeOwnerUnblock)
+	b.act(req, cardID, cardID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+	b.end(resumed)
+	coordDone := b.start(req, domain.Coordinator)
+	b.act(req, domain.Coordinator, cardID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified after manual resume"})
+	b.act(req, domain.Coordinator, "", "close", RequestInput{
+		Revision:     strings.Repeat("a", 40),
+		Verification: "verified after manual resume",
+		Summary:      "resumed after running timeout",
+	})
+	b.end(coordDone)
+	b.idle()
+
+	assertNonTimeoutRunningInterruptions(t, b)
+}
+
+func assertNonTimeoutRunningInterruptions(t *testing.T, b workBoard) {
+	t.Helper()
+	// Contrast with a non-timeout running interruption and daemon restart so the owner can distinguish timeout from other breaks.
+	reqOther := b.create()
+	cOther := b.start(reqOther, domain.Coordinator)
+	if err := b.FinishACPWithObservation(t.Context(), cOther, "connection reset", ACPTurnFinish{
+		FailureKind: "wire_error",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	otherNotices := arteldBlockNotices(t, b.Store, reqOther)
+	if len(otherNotices) != 1 || !strings.Contains(otherNotices[0].Text, unknownACP) ||
+		strings.Contains(otherNotices[0].Text, "timed out in running phase") {
+		t.Fatalf("unexpected non-timeout interruption notice: %v", otherNotices)
+	}
+
+	reqRestart := b.create()
+	b.start(reqRestart, domain.Coordinator)
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restartNotices := arteldBlockNotices(t, b.Store, reqRestart)
+	if len(restartNotices) != 1 || !strings.Contains(restartNotices[0].Text, unknownACP) ||
+		strings.Contains(restartNotices[0].Text, "timed out in running phase") {
+		t.Fatalf("unexpected daemon restart interruption notice: %v", restartNotices)
+	}
+}
+
+func assertRunningTimeoutInterimHandoff(t *testing.T) {
+	runCase := func(t *testing.T, action string) domain.ChannelMessage {
+		t.Helper()
+		b := board(t)
+		req := b.create()
+		coord := b.start(req, domain.Coordinator)
+		b.act(req, domain.Coordinator, "", "start", RequestInput{})
+		switch action {
+		case "add-card":
+			b.act(req, domain.Coordinator, "", "add-card", RequestInput{Title: "interim card before timeout"})
+		case "ask":
+			b.act(req, domain.Coordinator, "", "ask", RequestInput{
+				Question:       "Choose mode?",
+				Scope:          "interim timeout",
+				Options:        []string{"a", "b"},
+				Recommendation: "a",
+			})
+		default:
+			t.Fatalf("unsupported interim action %q", action)
+		}
+		if err := b.FinishACPWithObservation(t.Context(), coord, "ACP turn timed out", ACPTurnFinish{
+			FailureKind: "timeout",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		b.idle()
+		if n := countWorkBlockedEvents(t, b.Store, req); n != 1 {
+			t.Fatalf("%s: expected 1 work_blocked event, got %d", action, n)
+		}
+		notices := arteldBlockNotices(t, b.Store, req)
+		if len(notices) != 1 {
+			t.Fatalf("%s: expected 1 block notice, got %v", action, notices)
+		}
+		assertRunningTimeoutNotice(t, notices[0], domain.Coordinator, "interim handoff recorded without confirmed completion", "no handoff recorded")
+		assertRunningTimeoutTurn(t, b.Store, coord.Claim, 1, true)
+		if err := b.RecoverACP(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		b.idle()
+		if n := countWorkBlockedEvents(t, b.Store, req); n != 1 || len(arteldBlockNotices(t, b.Store, req)) != 1 {
+			t.Fatalf("%s: restart duplicated block or notice", action)
+		}
+		return notices[0]
+	}
+
+	cardNotice := runCase(t, "add-card")
+	decisionNotice := runCase(t, "ask")
+	// With handed_off=1 alone the store cannot know whether the interim action was a card, message or decision.
+	if cardNotice.Text != decisionNotice.Text {
+		t.Fatalf("handed_off=1 notice guessed action type:\ncard:     %s\ndecision: %s", cardNotice.Text, decisionNotice.Text)
+	}
+}
+
+func assertRunningTimeoutConfirmedHandoffAndSetupFailure(t *testing.T) {
+	b := board(t)
+	req := b.create()
+	coord := b.start(req, domain.Coordinator)
+	b.act(req, domain.Coordinator, "", "start", RequestInput{})
+	cardID := b.act(req, domain.Coordinator, "", "add-card", RequestInput{Title: "confirmed handoff card"})
+	b.end(coord)
+
+	// Confirmed handoff (handed_off=2) must win even if the prompt response times out.
+	dev := b.start(req, cardID)
+	b.act(req, cardID, cardID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(req, cardID, cardID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("c", 40)})
+	if err := b.FinishACPWithObservation(t.Context(), dev, "ACP turn timed out", ACPTurnFinish{
+		FailureKind:    "timeout",
+		SetupRetryable: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := countWorkBlockedEvents(t, b.Store, req); n != 0 || len(arteldBlockNotices(t, b.Store, req)) != 0 {
+		t.Fatalf("confirmed handoff must not block on timeout: events=%d notices=%v", n, arteldBlockNotices(t, b.Store, req))
+	}
+	assertRunningTimeoutTurn(t, b.Store, dev.Claim, 2, false)
+	coordReview := b.start(req, domain.Coordinator)
+	b.act(req, domain.Coordinator, cardID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "verified after lost prompt response"})
+	b.act(req, domain.Coordinator, "", "close", RequestInput{
+		Revision:     strings.Repeat("c", 40),
+		Verification: "verified confirmed handoff",
+		Summary:      "closed after lost prompt response",
+	})
+	b.end(coordReview)
+	b.idle()
+
+	// Failure before prompt delivery (setup phase) must preserve setup policy and not report a running timeout.
+	reqSetup := b.create()
+	setupClaim := mustClaimSetupAttempt(t, b, reqSetup, "")
+	if err := b.FinishACPWithObservation(t.Context(), setupClaim, "ACP turn timed out during prompt setup", ACPTurnFinish{
+		FailureKind:    "timeout",
+		SetupRetryable: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.idle()
+	if n := countWorkBlockedEvents(t, b.Store, reqSetup); n != 1 {
+		t.Fatalf("expected 1 work_blocked event for setup timeout, got %d", n)
+	}
+	setupNotices := arteldBlockNotices(t, b.Store, reqSetup)
+	if len(setupNotices) != 1 || !strings.Contains(setupNotices[0].Text, "ACP turn timed out during prompt setup") ||
+		strings.Contains(setupNotices[0].Text, "running phase") || strings.Contains(setupNotices[0].Text, "prompt delivery started") {
+		t.Fatalf("unexpected setup timeout notice: %v", setupNotices)
+	}
+	setupTurn, err := b.ACPTurn(t.Context(), setupClaim.Claim)
+	if err != nil || setupTurn.Phase != "setup" || setupTurn.Outcome == nil || *setupTurn.Outcome != "timeout" || !setupTurn.Blocked {
+		t.Fatalf("unexpected setup timeout turn: %+v %v", setupTurn, err)
+	}
+}
+
+func TestACPRunningTimeoutDiagnosticNoticeAndHandoffBoundaries(t *testing.T) {
+	t.Run("no_handoff_vs_wire_error_and_restart", assertRunningTimeoutNoHandoffAndRestart)
+	t.Run("interim_card_and_decision_without_confirmed_completion", assertRunningTimeoutInterimHandoff)
+	t.Run("confirmed_handoff_and_setup_timeout", assertRunningTimeoutConfirmedHandoffAndSetupFailure)
 }

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -46,6 +47,7 @@ class LoopbackProxy:
         self._stream_conns = []
         self._dup_frames = []
         self._active_socks = set()
+        self._accept_count = 0
         self._closed = False
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -73,6 +75,14 @@ class LoopbackProxy:
         for c_sock, u_sock in conns:
             self._shutdown_close(c_sock)
             self._shutdown_close(u_sock)
+
+    def stream_count(self):
+        with self._lock:
+            return len(self._stream_conns)
+
+    def accept_count(self):
+        with self._lock:
+            return self._accept_count
 
     def close(self):
         with self._lock:
@@ -121,6 +131,8 @@ class LoopbackProxy:
             if not self._track(client_sock):
                 self._shutdown_close(client_sock)
                 return
+            with self._lock:
+                self._accept_count += 1
             threading.Thread(target=self._handle_client, args=(client_sock,), daemon=True).start()
 
     @staticmethod
@@ -1470,6 +1482,112 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         assert SIGNAL_PATTERN.match(sig_mc), sig_mc
         return req_mc, comp_notif_mc["id"], done_mc
 
+    def scenario_h_watch_until_attention(self):
+        # Stop long-lived watch/receive cleanly first (verifying normal watch exits 0 on SIGTERM).
+        self.stop_receive(check_rc=True)
+        self.stop_watch(check_rc=True)
+        self.wait_until("all prior SSE streams closed", lambda: self.proxy.stream_count() == 0)
+
+        att_cursor = self.root / "private/watch-attention.cursor.json"
+        req_att = self.req_cli("create", "--project", self.project, "--goal", "Notify block and recovery")["id"]
+        base_cmd = [
+            BIN / "artelctl", "requests", "watch",
+            "--endpoint", self.proxy.endpoint,
+            "--token-file", self.token,
+            "--request", req_att,
+            "--cursor-file", att_cursor,
+            "--until", "attention",
+        ]
+
+        # Run 1: waits for decision_requested, writes 1 JSON line, persists cursor, exits 0.
+        res1 = subprocess.run(base_cmd, env=self.env, capture_output=True, text=True, timeout=20)
+        assert res1.returncode == 0, (res1.returncode, res1.stdout, res1.stderr)
+        lines1 = [line for line in res1.stdout.splitlines() if line.strip()]
+        assert len(lines1) == 1, lines1
+        raw_ev1 = lines1[0]
+        for secret in ("Pick retry strategy?", "bounded", "manual", "retry-policy"):
+            assert secret not in raw_ev1, (secret, raw_ev1)
+        ev1 = json.loads(raw_ev1)
+        assert ev1["kind"] == "decision_requested" and ev1["request_id"] == req_att, ev1
+        saved1 = json.loads(att_cursor.read_text(encoding="utf-8"))
+        assert saved1["last_seq"] == ev1["seq"] and saved1["last_event_id"] == ev1["event_id"], saved1
+
+        # Run 2: reconnects across proxy drop with duplicate ev1 replay, skips decision_answered, returns work_blocked.
+        proc2 = subprocess.Popen(base_cmd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.wait_until("attention watch run 2 connected", lambda: self.proxy.stream_count() == 1)
+            dup_frame = f"id: {ev1['seq']}\nevent: {ev1['kind']}\ndata: {raw_ev1}\n\n".encode("utf-8")
+            self.proxy.arm_duplicate_sse_frame(dup_frame, count=1)
+            self.proxy.drop_streams()
+            self.wait_until("attention watch run 2 reconnected", lambda: self.proxy.stream_count() == 1)
+            time.sleep(0.15)
+            assert proc2.poll() is None, "duplicate replayed decision_requested must not satisfy run 2"
+
+            # Initiator reads current state via authenticated CLI before answering.
+            decisions = self.req_cli("decisions", "--request", req_att)["items"]
+            assert len(decisions) == 1 and decisions[0]["id"] == ev1["decision_id"], decisions
+            self.req_cli("answer", "--request", req_att, "--decision", ev1["decision_id"], "--choice", "bounded")
+
+            out2, err2 = proc2.communicate(timeout=20)
+            assert proc2.returncode == 0, (proc2.returncode, out2, err2)
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait(timeout=5)
+        lines2 = [line for line in out2.splitlines() if line.strip()]
+        assert len(lines2) == 1, lines2
+        ev2 = json.loads(lines2[0])
+        assert ev2["kind"] == "work_blocked" and ev2["request_id"] == req_att and ev2["block_source"] == "acp", ev2
+        saved2 = json.loads(att_cursor.read_text(encoding="utf-8"))
+        assert saved2["last_seq"] == ev2["seq"] and saved2["last_event_id"] == ev2["event_id"], saved2
+
+        # Run 3: reads channel, unblocks coordinator, skips card_done, returns request_completed.
+        chan = self.req_cli("channel", "--request", req_att)["items"]
+        assert chan, chan
+        self.req_cli("message", "--request", req_att, "--recipient", "coordinator", "--text", "Resume and finish")
+        res3 = subprocess.run(base_cmd, env=self.env, capture_output=True, text=True, timeout=20)
+        assert res3.returncode == 0, (res3.returncode, res3.stdout, res3.stderr)
+        lines3 = [line for line in res3.stdout.splitlines() if line.strip()]
+        assert len(lines3) == 1, lines3
+        ev3 = json.loads(lines3[0])
+        assert ev3["kind"] == "request_completed" and ev3["request_id"] == req_att and ev3["revision"], ev3
+        saved3 = json.loads(att_cursor.read_text(encoding="utf-8"))
+        assert saved3["last_seq"] == ev3["seq"] and saved3["last_event_id"] == ev3["event_id"], saved3
+
+        # SIGINT and SIGTERM while connected before any new event must exit non-zero with empty stdout.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            proc = subprocess.Popen(base_cmd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self.wait_until(f"attention watch connected before {sig.name}", lambda: self.proxy.stream_count() == 1)
+                proc.send_signal(sig)
+                out_s, err_s = proc.communicate(timeout=10)
+                assert proc.returncode == 1 and out_s == "", (sig.name, proc.returncode, out_s, err_s)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            self.wait_until(f"stream closed after {sig.name}", lambda: self.proxy.stream_count() == 0)
+
+        # SIGINT and SIGTERM during reconnect (daemon down) must also exit non-zero with empty stdout.
+        self.stop_daemon(self.daemon_proc)
+        self.daemon_proc = None
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            before = self.proxy.accept_count()
+            proc = subprocess.Popen(base_cmd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self.wait_until(
+                    f"attention watch reconnecting before {sig.name}",
+                    lambda b=before: self.proxy.accept_count() >= b + 2,
+                )
+                assert proc.poll() is None, "watch --until attention should still be reconnecting while daemon is down"
+                proc.send_signal(sig)
+                out_s, err_s = proc.communicate(timeout=10)
+                assert proc.returncode == 1 and out_s == "", (sig.name, proc.returncode, out_s, err_s)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
     def scenario_g_summary_restart_reread_no_models(self, req_mc, mc_notif_id, done_mc, decision_notif_id):
         # Stop receiver/watch and restart daemon WITHOUT ACP config (zero models available).
         self.stop_receive(check_rc=True)
@@ -1557,6 +1675,7 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
             self.scenario_d_legacy_codex_and_rebind_safety()
             req_mc, mc_notif_id, done_mc = self.scenario_f_multicard_summary_completion()
             self.scenario_e_auth_and_isolation(req_a, notif_a_id)
+            self.scenario_h_watch_until_attention()
             self.scenario_g_summary_restart_reread_no_models(req_mc, mc_notif_id, done_mc, notif_a_id)
         finally:
             self.stop_receive(check_rc=False)
