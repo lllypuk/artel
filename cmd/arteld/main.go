@@ -161,7 +161,8 @@ func serveListeners(ctx context.Context, listener net.Listener, database *store.
 		defer func() { _ = observerListener.Close() }()
 		observerServer = &http.Server{Handler: observerapi.New(database), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 16 * 1024}
 	}
-	server := &http.Server{Handler: api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
+	deliveryGroups := app.NewDeliveryGroupService(database, workspaces)
+	server := &http.Server{Handler: api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithDeliveryGroups(deliveryGroups))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	observerDone := make(chan error, 1)
 	if observerServer != nil {
 		go func() {

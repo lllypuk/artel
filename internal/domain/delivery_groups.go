@@ -72,6 +72,8 @@ const (
 	DeliveryUnitReadinessConflict             = "conflict"
 	DeliveryUnitReadinessReadyToAssemble      = "ready_to_assemble"
 	DeliveryUnitReadinessAwaitingVerification = "awaiting_verification"
+	DeliveryUnitReadinessBaseDrifted          = "base_drifted"
+	DeliveryUnitReadinessGitDrift             = "git_drift"
 	DeliveryUnitReadinessReady                = "ready"
 
 	DeliveryGroupStatusAwaitingDecision = "awaiting_decision"
@@ -934,9 +936,29 @@ type DeliveryUnit struct {
 	UpdatedAt         string   `json:"updated_at"`
 }
 
+// DeliveryUnitGitStatus reports read-only live Git state for one delivery unit.
+type DeliveryUnitGitStatus struct {
+	LiveTargetHead        string `json:"live_target_head,omitempty"`
+	LiveDeliveryHead      string `json:"live_delivery_head,omitempty"`
+	DeliveryBranchExists  bool   `json:"delivery_branch_exists"`
+	DeliveryBranchMatches bool   `json:"delivery_branch_matches"`
+	BaseDrifted           bool   `json:"base_drifted"`
+	NeedsReassembly       bool   `json:"needs_reassembly"`
+	Error                 string `json:"error,omitempty"`
+}
+
+// DeliveryGroupGitStatus reports read-only live Git state for a delivery group.
+type DeliveryGroupGitStatus struct {
+	TargetBranch   string `json:"target_branch"`
+	LiveTargetHead string `json:"live_target_head,omitempty"`
+	Healthy        bool   `json:"healthy"`
+	Error          string `json:"error,omitempty"`
+}
+
 // DeliveryUnitDetail combines a durable DeliveryUnit with its members, live
 // readiness, exact verification evaluation, live permission intersection,
-// durable delivery outcomes, attempts, and real confirmed links.
+// durable delivery outcomes, attempts, real confirmed links, and optional live
+// Git drift status.
 type DeliveryUnitDetail struct {
 	Unit            DeliveryUnit                       `json:"unit"`
 	Members         []DeliveryUnitMember               `json:"members"`
@@ -948,6 +970,7 @@ type DeliveryUnitDetail struct {
 	Permissions     EffectiveDeliveryGroupPermissions  `json:"permissions"`
 	Deliveries      []DeliveryUnitDelivery             `json:"deliveries"`
 	Links           []DeliveryUnitLink                 `json:"links"`
+	Git             *DeliveryUnitGitStatus             `json:"git,omitempty"`
 }
 
 // DeliveryGroupDetail is the full live diagnostic and operational view of a
@@ -961,4 +984,91 @@ type DeliveryGroupDetail struct {
 	Members         []DeliveryGroupMemberStatus       `json:"members"`
 	Units           []DeliveryUnitDetail              `json:"units"`
 	BlockingReasons []string                          `json:"blocking_reasons"`
+	Git             *DeliveryGroupGitStatus           `json:"git,omitempty"`
+}
+
+type deliveryGroupStatusCounts struct {
+	hasUnknown     bool
+	hasDelivering  bool
+	hasReadyOrDone bool
+	hasBlocked     bool
+	hasWaiting     bool
+	deliveredCount int
+}
+
+// ComputeDeliveryGroupStatus rolls up group status and blocking reasons from
+// decision state, live project grouping policy, unit readiness, and delivery
+// states.
+func ComputeDeliveryGroupStatus(group DeliveryGroup, modeAllowed bool, units []DeliveryUnitDetail) (string, []string) {
+	blocking := []string{}
+	if !modeAllowed {
+		blocking = append(blocking, "group mode is currently disallowed by project grouping policy")
+	}
+	if group.DecisionState == DeliveryGroupDecisionAwaiting {
+		blocking = append(blocking, "awaiting explicit grouping decision with explanation for auto mode")
+		return DeliveryGroupStatusAwaitingDecision, blocking
+	}
+	if len(units) == 0 {
+		return DeliveryGroupStatusWaiting, blocking
+	}
+
+	c, unitBlocking := rollupDeliveryUnitStates(units)
+	blocking = append(blocking, unitBlocking...)
+	switch {
+	case c.hasUnknown:
+		return DeliveryGroupStatusUnknown, blocking
+	case c.hasDelivering:
+		return DeliveryGroupStatusDelivering, blocking
+	case c.deliveredCount == len(units):
+		return DeliveryGroupStatusCompleted, blocking
+	case c.hasReadyOrDone && (c.hasBlocked || c.hasWaiting):
+		return DeliveryGroupStatusPartialReady, blocking
+	case c.hasBlocked:
+		return DeliveryGroupStatusBlocked, blocking
+	case c.hasWaiting:
+		return DeliveryGroupStatusWaiting, blocking
+	default:
+		return DeliveryGroupStatusReady, blocking
+	}
+}
+
+func rollupDeliveryUnitStates(units []DeliveryUnitDetail) (deliveryGroupStatusCounts, []string) {
+	var c deliveryGroupStatusCounts
+	blocking := []string{}
+	for _, u := range units {
+		blocking = append(blocking, u.BlockingReasons...)
+		unitDelivered := classifyDeliveryUnitDeliveries(&c, u.Deliveries)
+		if unitDelivered {
+			c.deliveredCount++
+			c.hasReadyOrDone = true
+			continue
+		}
+		switch u.ReadinessState {
+		case DeliveryUnitReadinessReady, DeliveryUnitReadinessReadyToAssemble:
+			c.hasReadyOrDone = true
+		case DeliveryUnitReadinessBlockedMember,
+			DeliveryUnitReadinessBlockedDependency,
+			DeliveryUnitReadinessConflict,
+			DeliveryUnitReadinessGitDrift:
+			c.hasBlocked = true
+		default:
+			c.hasWaiting = true
+		}
+	}
+	return c, blocking
+}
+
+func classifyDeliveryUnitDeliveries(c *deliveryGroupStatusCounts, deliveries []DeliveryUnitDelivery) bool {
+	delivered := false
+	for _, d := range deliveries {
+		switch d.State {
+		case RevisionDeliveryStateUnknown:
+			c.hasUnknown = true
+		case RevisionDeliveryStateInProgress:
+			c.hasDelivering = true
+		case RevisionDeliveryStateSucceeded:
+			delivered = true
+		}
+	}
+	return delivered
 }

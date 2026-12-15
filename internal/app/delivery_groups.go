@@ -384,6 +384,192 @@ type ReconcileDeliveryGroupReport struct {
 	Reconciled []ReconcileDeliveryOutcome `json:"reconciled"`
 }
 
+// ShowGroup returns the full live view of a delivery group, enriching stored
+// state with read-only live Git inspection (InspectGroupGit) so stale bases or
+// tampered delivery branches are never reported as ready or verified.
+func (s *DeliveryGroupService) ShowGroup(ctx context.Context, actor, groupID string) (domain.DeliveryGroupDetail, error) {
+	if err := domain.AuthorizeDeliveryGroupActor(actor); err != nil {
+		return domain.DeliveryGroupDetail{}, err
+	}
+	if !validCanonicalUUID(groupID) {
+		return domain.DeliveryGroupDetail{}, domain.Invalid("canonical group UUID required")
+	}
+	detail, err := s.store.DeliveryGroupDetail(ctx, groupID)
+	if err != nil {
+		return domain.DeliveryGroupDetail{}, err
+	}
+	return s.enrichGroupWithLiveGit(ctx, actor, detail), nil
+}
+
+// ShowUnit returns the live view of one delivery unit within a group,
+// incorporating live Git inspection and prerequisite readiness propagation.
+func (s *DeliveryGroupService) ShowUnit(ctx context.Context, actor, groupID, unitID string) (domain.DeliveryUnitDetail, error) {
+	if err := domain.AuthorizeDeliveryGroupActor(actor); err != nil {
+		return domain.DeliveryUnitDetail{}, err
+	}
+	if !validCanonicalUUID(groupID) || !validCanonicalUUID(unitID) {
+		return domain.DeliveryUnitDetail{}, domain.Invalid("canonical group and unit UUIDs required")
+	}
+	detail, err := s.ShowGroup(ctx, actor, groupID)
+	if err != nil {
+		return domain.DeliveryUnitDetail{}, err
+	}
+	if u, ok := findUnitDetail(detail, unitID); ok {
+		return u, nil
+	}
+	return domain.DeliveryUnitDetail{}, &domain.Error{Code: "not_found", Message: "delivery unit not found"}
+}
+
+func (s *DeliveryGroupService) enrichGroupWithLiveGit(ctx context.Context, actor string, detail domain.DeliveryGroupDetail) domain.DeliveryGroupDetail {
+	insp, err := s.InspectGroupGit(ctx, actor, detail.Group.ID)
+	return applyLiveGitInspection(detail, insp, err)
+}
+
+func applyLiveGitInspection(detail domain.DeliveryGroupDetail, insp DeliveryGroupGitInspection, gitErr error) domain.DeliveryGroupDetail {
+	if gitErr != nil {
+		msg := safeLiveGitError(gitErr)
+		detail.Git = &domain.DeliveryGroupGitStatus{
+			TargetBranch: detail.Group.TargetBranch,
+			Healthy:      false,
+			Error:        msg,
+		}
+		for i := range detail.Units {
+			u := &detail.Units[i]
+			u.Git = &domain.DeliveryUnitGitStatus{
+				NeedsReassembly: true,
+				Error:           msg,
+			}
+			applyGitInspectionFailureToUnit(u, msg)
+		}
+		detail.Status, detail.BlockingReasons = domain.ComputeDeliveryGroupStatus(detail.Group, detail.ModeAllowedNow, detail.Units)
+		detail.BlockingReasons = append(detail.BlockingReasons, "live git inspection failed: "+msg)
+		if detail.Status == domain.DeliveryGroupStatusReady {
+			detail.Status = domain.DeliveryGroupStatusBlocked
+		}
+		return detail
+	}
+
+	detail.Git = &domain.DeliveryGroupGitStatus{
+		TargetBranch:   insp.TargetBranch,
+		LiveTargetHead: insp.LiveTargetHead,
+		Healthy:        true,
+	}
+	gitByUnit := make(map[string]DeliveryUnitGitInspection, len(insp.Units))
+	for _, ug := range insp.Units {
+		gitByUnit[ug.UnitID] = ug
+	}
+	readinessByUnit := make(map[string]string, len(detail.Units))
+	for i := range detail.Units {
+		u := &detail.Units[i]
+		if ug, ok := gitByUnit[u.Unit.ID]; ok {
+			u.Git = &domain.DeliveryUnitGitStatus{
+				LiveTargetHead:        ug.LiveTargetHead,
+				LiveDeliveryHead:      ug.LiveDeliveryHead,
+				DeliveryBranchExists:  ug.DeliveryBranchExists,
+				DeliveryBranchMatches: ug.DeliveryBranchMatches,
+				BaseDrifted:           ug.BaseDrifted,
+				NeedsReassembly:       ug.NeedsReassembly,
+			}
+			applyLiveGitToUnit(u, ug)
+		}
+		propagatePrerequisiteDrift(u, readinessByUnit)
+		readinessByUnit[u.Unit.ID] = u.ReadinessState
+	}
+	detail.Status, detail.BlockingReasons = domain.ComputeDeliveryGroupStatus(detail.Group, detail.ModeAllowedNow, detail.Units)
+	return detail
+}
+
+func applyGitInspectionFailureToUnit(u *domain.DeliveryUnitDetail, msg string) {
+	if u.Unit.AssemblyState == domain.DeliveryUnitAssemblyAssembled {
+		u.Verification.Satisfied = false
+		u.Verification.State = domain.DeliveryUnitVerificationStale
+		u.Verification.MissingReasons = append(u.Verification.MissingReasons, "live git inspection failed: "+msg)
+	}
+	switch u.ReadinessState {
+	case domain.DeliveryUnitReadinessReady,
+		domain.DeliveryUnitReadinessReadyToAssemble,
+		domain.DeliveryUnitReadinessAwaitingVerification:
+		u.ReadinessState = domain.DeliveryUnitReadinessGitDrift
+	}
+	u.BlockingReasons = append(u.BlockingReasons, "live git inspection failed: "+msg)
+}
+
+func applyLiveGitToUnit(u *domain.DeliveryUnitDetail, ug DeliveryUnitGitInspection) {
+	if u.Unit.AssemblyState != domain.DeliveryUnitAssemblyAssembled {
+		if u.Unit.AssemblyState == domain.DeliveryUnitAssemblyConflict && ug.BaseDrifted {
+			u.Unit.BaseChanged = true
+			u.BlockingReasons = append(u.BlockingReasons,
+				"target branch "+u.Unit.TargetBranch+" moved from "+u.Unit.BaseRevision+" to "+ug.LiveTargetHead+"; re-prepare on current base")
+		}
+		return
+	}
+	if !ug.BaseDrifted && ug.DeliveryBranchMatches {
+		return
+	}
+	u.Verification.Satisfied = false
+	u.Verification.State = domain.DeliveryUnitVerificationStale
+	if ug.BaseDrifted {
+		u.Unit.BaseChanged = true
+		reason := "target branch " + u.Unit.TargetBranch + " moved from " + u.Unit.BaseRevision + " to " + ug.LiveTargetHead + "; re-assembly and fresh verification required"
+		u.Verification.MissingReasons = append(u.Verification.MissingReasons, reason)
+		u.BlockingReasons = append(u.BlockingReasons, reason)
+	}
+	if !ug.DeliveryBranchMatches {
+		reason := "delivery branch " + u.Unit.DeliveryBranch + " does not match recorded assembled_revision"
+		u.Verification.MissingReasons = append(u.Verification.MissingReasons, reason)
+		u.BlockingReasons = append(u.BlockingReasons, reason)
+		switch u.ReadinessState {
+		case domain.DeliveryUnitReadinessReady,
+			domain.DeliveryUnitReadinessReadyToAssemble,
+			domain.DeliveryUnitReadinessAwaitingVerification,
+			domain.DeliveryUnitReadinessBaseDrifted:
+			u.ReadinessState = domain.DeliveryUnitReadinessGitDrift
+		}
+		return
+	}
+	switch u.ReadinessState {
+	case domain.DeliveryUnitReadinessReady,
+		domain.DeliveryUnitReadinessReadyToAssemble,
+		domain.DeliveryUnitReadinessAwaitingVerification:
+		u.ReadinessState = domain.DeliveryUnitReadinessBaseDrifted
+	}
+}
+
+func propagatePrerequisiteDrift(u *domain.DeliveryUnitDetail, readinessByUnit map[string]string) {
+	for _, depID := range u.Unit.DependsOnUnits {
+		depState := readinessByUnit[depID]
+		switch depState {
+		case domain.DeliveryUnitReadinessGitDrift, domain.DeliveryUnitReadinessBlockedDependency:
+			switch u.ReadinessState {
+			case domain.DeliveryUnitReadinessReady,
+				domain.DeliveryUnitReadinessReadyToAssemble,
+				domain.DeliveryUnitReadinessAwaitingVerification,
+				domain.DeliveryUnitReadinessBaseDrifted,
+				domain.DeliveryUnitReadinessWaitingDependency:
+				u.ReadinessState = domain.DeliveryUnitReadinessBlockedDependency
+				u.BlockingReasons = append(u.BlockingReasons, "prerequisite unit "+depID+" is blocked ("+depState+")")
+			}
+		case domain.DeliveryUnitReadinessBaseDrifted, domain.DeliveryUnitReadinessWaitingDependency:
+			switch u.ReadinessState {
+			case domain.DeliveryUnitReadinessReady,
+				domain.DeliveryUnitReadinessReadyToAssemble,
+				domain.DeliveryUnitReadinessAwaitingVerification,
+				domain.DeliveryUnitReadinessBaseDrifted:
+				u.ReadinessState = domain.DeliveryUnitReadinessWaitingDependency
+				u.BlockingReasons = append(u.BlockingReasons, "prerequisite unit "+depID+" is not ready ("+depState+")")
+			}
+		}
+	}
+}
+
+func safeLiveGitError(err error) string {
+	var dErr *domain.Error
+	if errors.As(err, &dErr) && dErr.Message != "" {
+		return dErr.Message
+	}
+	return "live git inspection unavailable"
+}
+
 // InspectGroupGit reads live target and delivery branch refs for every unit in
 // a group without mutating Git or SQLite state.
 func (s *DeliveryGroupService) InspectGroupGit(ctx context.Context, actor, groupID string) (DeliveryGroupGitInspection, error) {
@@ -536,7 +722,7 @@ func (s *DeliveryGroupService) PrepareGroup(ctx context.Context, in PrepareDeliv
 		return PrepareDeliveryGroupReport{}, err
 	}
 	return PrepareDeliveryGroupReport{
-		Group: finalDetail,
+		Group: s.enrichGroupWithLiveGit(ctx, in.Actor, finalDetail),
 		Units: outcomes,
 	}, nil
 }
@@ -968,7 +1154,7 @@ func (s *DeliveryGroupService) deliverGroupUnits(
 		counts.record(step.Outcome)
 		if stopErr != nil {
 			finalDetail, _ := s.store.DeliveryGroupDetail(ctx, in.GroupID)
-			return DeliverDeliveryGroupReport{Group: finalDetail, Units: outcomes}, stopErr
+			return DeliverDeliveryGroupReport{Group: s.enrichGroupWithLiveGit(ctx, in.Actor, finalDetail), Units: outcomes}, stopErr
 		}
 	}
 
@@ -976,7 +1162,7 @@ func (s *DeliveryGroupService) deliverGroupUnits(
 	if err != nil {
 		return DeliverDeliveryGroupReport{}, err
 	}
-	report := DeliverDeliveryGroupReport{Group: finalDetail, Units: outcomes}
+	report := DeliverDeliveryGroupReport{Group: s.enrichGroupWithLiveGit(ctx, in.Actor, finalDetail), Units: outcomes}
 	if counts.attempted == 0 && counts.alreadySucceeded == 0 && counts.forbiddenCount > 0 && counts.skippedNotReady == 0 {
 		return report, &domain.Error{
 			Code:    "forbidden",
@@ -1200,10 +1386,8 @@ func (s *DeliveryGroupService) ReconcileGroup(ctx context.Context, in ReconcileD
 	if err != nil {
 		return ReconcileDeliveryGroupReport{}, err
 	}
-	var (
-		results  []ReconcileDeliveryOutcome
-		firstErr error
-	)
+	results := []ReconcileDeliveryOutcome{}
+	var firstErr error
 	for _, u := range detail.Units {
 		for _, d := range u.Deliveries {
 			if d.State != domain.RevisionDeliveryStateUnknown {
@@ -1239,7 +1423,7 @@ func (s *DeliveryGroupService) ReconcileGroup(ctx context.Context, in ReconcileD
 		return ReconcileDeliveryGroupReport{}, err
 	}
 	return ReconcileDeliveryGroupReport{
-		Group:      finalDetail,
+		Group:      s.enrichGroupWithLiveGit(ctx, in.Actor, finalDetail),
 		Reconciled: results,
 	}, firstErr
 }

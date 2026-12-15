@@ -1615,6 +1615,285 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProjectDeliveryPolicy'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/projects/{id}/delivery-grouping-policy:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      operationId: getProjectDeliveryGroupingPolicy
+      summary: Inspect owner-configured project PR grouping mode bounds (owner only)
+      responses:
+        '200':
+          description: Project PR grouping mode policy
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectDeliveryGroupingPolicy'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: setProjectDeliveryGroupingPolicy
+      summary: Update owner-configured project PR grouping mode bounds (owner only)
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SetProjectDeliveryGroupingPolicyRequest'}
+      responses:
+        '200':
+          description: Updated project PR grouping mode policy
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectDeliveryGroupingPolicy'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/projects/{project}/delivery-groups:
+    parameters: [{$ref: '#/components/parameters/StatsProjectID'}]
+    get:
+      operationId: listDeliveryGroups
+      description: Owner-only paginated list of explicitly defined delivery groups in one project.
+      security: [{owner: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+      responses:
+        '200':
+          description: Delivery groups page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryGroupPage'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createDeliveryGroup
+      description: Owner-only creation of an explicit PR delivery group bounded by one goal or an explicit request list within a single project.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateDeliveryGroupRequest'}
+      responses:
+        '200':
+          description: Created delivery group detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryGroupDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}]
+    get:
+      operationId: getDeliveryGroup
+      description: Owner-only live operational and diagnostic view of a delivery group, enriched with live Git drift inspection (InspectGroupGit).
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Live delivery group detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryGroupDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/git:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}]
+    get:
+      operationId: inspectDeliveryGroupGit
+      description: Owner-only read-only live Git target and delivery branch drift inspection for a delivery group.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Live Git inspection report
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryGroupGitInspection'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/decision:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}]
+    post:
+      operationId: recordDeliveryGroupDecision
+      description: Owner-only recording of an explained agent or owner grouping decision for an auto-mode delivery group within project rules.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordDeliveryGroupDecisionRequest'}
+      responses:
+        '200':
+          description: Updated delivery group detail with materialized units
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryGroupDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/prepare:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}]
+    post:
+      operationId: prepareDeliveryGroup
+      description: Owner-only isolated local Git preparation for all eligible units in a delivery group without modifying the target branch.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        '200':
+          description: Group preparation report with live Git state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PrepareDeliveryGroupReport'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/deliveries:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}]
+    post:
+      operationId: deliverDeliveryGroup
+      description: Owner-only delivery gate across eligible verified units in topological merge order. Fails closed in local-only production mode when no external target is enabled.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeliverDeliveryGroupRequest'}
+      responses:
+        '200':
+          description: Group delivery execution report
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliverDeliveryGroupReport'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/reconcile:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}]
+    post:
+      operationId: reconcileDeliveryGroup
+      description: Owner-only read-only reconciliation of unknown unit deliveries in a delivery group when an inspector is configured.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        '200':
+          description: Reconciliation report
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReconcileDeliveryGroupReport'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/units/{unit}:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}, {$ref: '#/components/parameters/DeliveryUnitID'}]
+    get:
+      operationId: getDeliveryUnit
+      description: Owner-only live view of a single PR unit within a delivery group, including live Git drift status.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Live delivery unit detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryUnitDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/units/{unit}/prepare:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}, {$ref: '#/components/parameters/DeliveryUnitID'}]
+    post:
+      operationId: prepareDeliveryUnit
+      description: Owner-only isolated local Git preparation for one delivery unit, optionally recording a verified conflict-resolved revision.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrepareDeliveryUnitRequest'}
+      responses:
+        '200':
+          description: Updated delivery unit detail
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryUnitDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/units/{unit}/verify:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}, {$ref: '#/components/parameters/DeliveryUnitID'}]
+    post:
+      operationId: verifyDeliveryUnit
+      description: Owner-only trigger for trusted daemon-side verification of an assembled delivery unit. Rejects any client-supplied check or review success flags and fails closed when no trusted runner is configured.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VerifyDeliveryUnitRequest'}
+      responses:
+        '200':
+          description: Updated delivery unit detail with recorded verification evidence
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryUnitDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/units/{unit}/deliveries:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}, {$ref: '#/components/parameters/DeliveryUnitID'}]
+    post:
+      operationId: deliverDeliveryUnit
+      description: Owner-only delivery gate for one assembled, verified delivery unit. Fails closed in local-only mode when no external target is configured.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeliverDeliveryUnitRequest'}
+      responses:
+        '200':
+          description: Recorded durable unit delivery outcome
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryUnitDelivery'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/units/{unit}/deliveries/{delivery}:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}, {$ref: '#/components/parameters/DeliveryUnitID'}, {$ref: '#/components/parameters/RevisionDeliveryID'}]
+    get:
+      operationId: getDeliveryUnitDelivery
+      description: Owner-only inspection of one durable unit delivery record, its attempts, and recovery guide when uncertain.
+      security: [{owner: []}]
+      responses:
+        '200':
+          description: Unit delivery details and attempts
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryUnitDeliveryDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/delivery-groups/{group}/units/{unit}/deliveries/{delivery}/resolve:
+    parameters: [{$ref: '#/components/parameters/DeliveryGroupID'}, {$ref: '#/components/parameters/DeliveryUnitID'}, {$ref: '#/components/parameters/RevisionDeliveryID'}]
+    post:
+      operationId: resolveDeliveryUnitDelivery
+      description: Owner-only manual reconciliation of an unknown delivery unit outcome after external verification.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveRevisionDeliveryRequest'}
+      responses:
+        '200':
+          description: Reconciled unit delivery record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeliveryUnitDelivery'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects/{id}/tasks:
     parameters: [{$ref: '#/components/parameters/ID'}]
     post:
@@ -2017,6 +2296,8 @@ components:
     WorkDecisionID: {name: decision, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkReviewID: {name: review, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     RevisionDeliveryID: {name: delivery, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    DeliveryGroupID: {name: group, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    DeliveryUnitID: {name: unit, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkNotificationID: {name: notification, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkNotificationAttemptID: {name: attempt, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     WorkCallbackID: {name: callback, in: path, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -4457,3 +4738,472 @@ components:
           items: {$ref: '#/components/schemas/RevisionDelivery'}
         next_after: {type: integer, minimum: 0}
         has_more: {type: boolean}
+    DeliveryGroupingMode:
+      type: string
+      enum: [single_pr, separate_prs, auto]
+    DeliveryGroupingStrategy:
+      type: string
+      enum: [single_pr, separate_prs, partitioned]
+    DeliveryGroupSelectionKind:
+      type: string
+      enum: [goal, request_list]
+    DeliveryDecisionSource:
+      type: string
+      enum: [agent, owner]
+    ProjectDeliveryGroupingPolicy:
+      type: object
+      additionalProperties: false
+      required: [project_id, default_mode, allowed_modes, version, runtime_external_delivery_enabled, runtime_delivery_scope]
+      properties:
+        project_id: {$ref: '#/components/schemas/UUID'}
+        default_mode: {$ref: '#/components/schemas/DeliveryGroupingMode'}
+        allowed_modes:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/DeliveryGroupingMode'}
+        version: {type: integer, minimum: 0}
+        updated_at: {type: string, format: date-time}
+        runtime_external_delivery_enabled: {type: boolean}
+        runtime_delivery_scope: {type: string, enum: [local_verified_git_revision]}
+    SetProjectDeliveryGroupingPolicyRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version, default_mode, allowed_modes]
+      properties:
+        expected_version: {type: integer, minimum: 0}
+        default_mode: {$ref: '#/components/schemas/DeliveryGroupingMode'}
+        allowed_modes:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/DeliveryGroupingMode'}
+    DeliveryGroupMemberSpec:
+      type: object
+      additionalProperties: false
+      required: [request_id]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        depends_on:
+          type: array
+          items: {$ref: '#/components/schemas/UUID'}
+    CreateDeliveryGroupRequest:
+      type: object
+      additionalProperties: false
+      required: [selection_kind, members]
+      properties:
+        selection_kind: {$ref: '#/components/schemas/DeliveryGroupSelectionKind'}
+        goal: {type: string, maxLength: 2048}
+        requested_mode: {$ref: '#/components/schemas/DeliveryGroupingMode'}
+        target_branch: {type: string, minLength: 1, maxLength: 255}
+        members:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/DeliveryGroupMemberSpec'}
+    DeliveryUnitPartitionSpec:
+      type: object
+      additionalProperties: false
+      required: [request_ids]
+      properties:
+        unit_key: {type: string, minLength: 1, maxLength: 64}
+        request_ids:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/UUID'}
+    RecordDeliveryGroupDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version, decided_by, strategy, explanation]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+        decided_by: {$ref: '#/components/schemas/DeliveryDecisionSource'}
+        agent_label: {type: string, maxLength: 128}
+        strategy: {$ref: '#/components/schemas/DeliveryGroupingStrategy'}
+        explanation: {type: string, minLength: 1, maxLength: 4096}
+        units:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryUnitPartitionSpec'}
+    PrepareDeliveryUnitRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+        resolved_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    VerifyDeliveryUnitRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {$ref: '#/components/schemas/Version'}
+    DeliverDeliveryGroupRequest:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+    DeliverDeliveryUnitRequest:
+      type: object
+      additionalProperties: false
+      required: [action, base_revision, assembled_revision]
+      properties:
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+        base_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        assembled_revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    DeliveryPermissionDenial:
+      type: object
+      additionalProperties: false
+      required: [action, request_id]
+      properties:
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+    EffectiveDeliveryGroupPermissions:
+      type: object
+      additionalProperties: false
+      required: [project_policy, project_policy_version, effective, denied_by_project, denied_by_requests, clamped_by_project, runtime_external_delivery_enabled, runtime_delivery_scope]
+      properties:
+        project_policy: {$ref: '#/components/schemas/DeliveryPermissions'}
+        project_policy_version: {type: integer, minimum: 0}
+        effective: {$ref: '#/components/schemas/DeliveryPermissions'}
+        denied_by_project:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryAction'}
+        denied_by_requests:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryPermissionDenial'}
+        clamped_by_project:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryAction'}
+        runtime_external_delivery_enabled: {type: boolean}
+        runtime_delivery_scope: {type: string, enum: [local_verified_git_revision]}
+    DeliveryGroup:
+      type: object
+      additionalProperties: false
+      required: [seq, id, project_id, selection_kind, requested_mode, target_branch, decision_state, decided_at, version, created_at, updated_at]
+      properties:
+        seq: {type: integer, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        selection_kind: {$ref: '#/components/schemas/DeliveryGroupSelectionKind'}
+        goal: {type: string}
+        requested_mode: {$ref: '#/components/schemas/DeliveryGroupingMode'}
+        target_branch: {type: string}
+        decision_state: {type: string, enum: [fixed, awaiting_decision, decided]}
+        resolved_strategy: {$ref: '#/components/schemas/DeliveryGroupingStrategy'}
+        decision_source: {$ref: '#/components/schemas/DeliveryDecisionSource'}
+        decision_agent_label: {type: string}
+        decision_explanation: {type: string}
+        decided_at: {$ref: '#/components/schemas/NullableDateTime'}
+        version: {$ref: '#/components/schemas/Version'}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    DeliveryGroupPage:
+      type: object
+      additionalProperties: false
+      required: [instance_id, groups, next_after, has_more]
+      properties:
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        groups:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryGroup'}
+        next_after: {type: integer, minimum: 0}
+        has_more: {type: boolean}
+    DeliveryGroupMemberStatus:
+      type: object
+      additionalProperties: false
+      required: [request_id, request_state, readiness, depends_on, review_required, review_satisfied, effective_permissions]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        request_state: {type: string}
+        readiness: {type: string, enum: [ready, pending, blocked]}
+        blocked_reason: {type: string}
+        depends_on:
+          type: array
+          items: {$ref: '#/components/schemas/UUID'}
+        base_revision: {type: string}
+        verified_revision: {type: string}
+        branch: {type: string}
+        review_required: {type: boolean}
+        review_satisfied: {type: boolean}
+        effective_permissions: {$ref: '#/components/schemas/DeliveryPermissions'}
+    DeliveryUnitMember:
+      type: object
+      additionalProperties: false
+      required: [request_id, position, depends_on, source_review_required, readiness]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        position: {type: integer, minimum: 0}
+        depends_on:
+          type: array
+          items: {$ref: '#/components/schemas/UUID'}
+        source_base_revision: {type: string}
+        source_verified_revision: {type: string}
+        source_branch: {type: string}
+        source_review_required: {type: boolean}
+        source_review_id: {type: string}
+        readiness: {type: string, enum: [ready, pending, blocked]}
+        blocked_reason: {type: string}
+    DeliveryUnitLink:
+      type: object
+      additionalProperties: false
+      required: [action, external_ref, delivery_id, base_revision, assembled_revision]
+      properties:
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+        external_ref: {type: string, minLength: 1}
+        delivery_id: {$ref: '#/components/schemas/UUID'}
+        base_revision: {type: string}
+        assembled_revision: {type: string}
+    DeliveryUnitVerification:
+      type: object
+      additionalProperties: false
+      required: [id, unit_id, base_revision, head_revision, checks_passed, review_passed, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        unit_id: {$ref: '#/components/schemas/UUID'}
+        base_revision: {type: string}
+        head_revision: {type: string}
+        checks_passed: {type: boolean}
+        checks_summary: {type: string}
+        review_passed: {type: boolean}
+        review_ref: {type: string}
+        created_at: {type: string, format: date-time}
+    DeliveryUnitVerificationEvaluation:
+      type: object
+      additionalProperties: false
+      required: [state, satisfied, missing_reasons]
+      properties:
+        state: {type: string, enum: [not_ready, awaiting_verification, stale, verified]}
+        satisfied: {type: boolean}
+        source: {type: string}
+        matched_evidence: {$ref: '#/components/schemas/DeliveryUnitVerification'}
+        missing_reasons:
+          type: array
+          items: {type: string}
+    DeliveryUnitDelivery:
+      type: object
+      additionalProperties: false
+      required: [seq, id, group_id, unit_id, unit_key, project_id, action, target_branch, delivery_branch, base_revision, assembled_revision, state, version, attempt_count, project_policy_version, created_at, updated_at, finished_at, resolved_at]
+      properties:
+        seq: {type: integer, minimum: 1}
+        id: {$ref: '#/components/schemas/UUID'}
+        group_id: {$ref: '#/components/schemas/UUID'}
+        unit_id: {$ref: '#/components/schemas/UUID'}
+        unit_key: {type: string}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        action: {$ref: '#/components/schemas/DeliveryAction'}
+        target_branch: {type: string}
+        delivery_branch: {type: string}
+        base_revision: {type: string}
+        assembled_revision: {type: string}
+        state: {type: string, enum: [in_progress, succeeded, unknown, not_applied]}
+        version: {$ref: '#/components/schemas/Version'}
+        attempt_count: {type: integer, minimum: 0}
+        active_attempt_id: {$ref: '#/components/schemas/UUID'}
+        project_policy_version: {type: integer, minimum: 0}
+        external_ref: {type: string}
+        outcome_summary: {type: string}
+        unknown_reason: {type: string, enum: [response_lost, timeout, interrupted, daemon_restart, ambiguous_error]}
+        failure_reason: {type: string}
+        resolution: {type: string, enum: [confirm_succeeded, confirm_not_applied]}
+        resolution_reason: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        finished_at: {$ref: '#/components/schemas/NullableDateTime'}
+        resolved_at: {$ref: '#/components/schemas/NullableDateTime'}
+        recovery: {$ref: '#/components/schemas/RevisionDeliveryRecoveryGuide'}
+    DeliveryUnitDeliveryDetail:
+      type: object
+      additionalProperties: false
+      required: [delivery, attempts]
+      properties:
+        delivery: {$ref: '#/components/schemas/DeliveryUnitDelivery'}
+        attempts:
+          type: array
+          items: {$ref: '#/components/schemas/RevisionDeliveryAttempt'}
+        recovery: {$ref: '#/components/schemas/RevisionDeliveryRecoveryGuide'}
+    DeliveryUnit:
+      type: object
+      additionalProperties: false
+      required: [id, group_id, project_id, unit_key, merge_order, depends_on_units, target_branch, assembly_state, had_conflict, base_changed, version, created_at, updated_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        group_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        unit_key: {type: string}
+        merge_order: {type: integer, minimum: 1}
+        depends_on_units:
+          type: array
+          items: {$ref: '#/components/schemas/UUID'}
+        target_branch: {type: string}
+        delivery_branch: {type: string}
+        base_revision: {type: string}
+        assembled_revision: {type: string}
+        assembly_state: {type: string, enum: [pending, assembled, conflict]}
+        assembly_kind: {type: string, enum: [direct_request, combined, rebased, conflict_resolved]}
+        had_conflict: {type: boolean}
+        conflict_summary: {type: string}
+        base_changed: {type: boolean}
+        version: {$ref: '#/components/schemas/Version'}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    DeliveryUnitGitStatus:
+      type: object
+      additionalProperties: false
+      required: [delivery_branch_exists, delivery_branch_matches, base_drifted, needs_reassembly]
+      properties:
+        live_target_head: {type: string}
+        live_delivery_head: {type: string}
+        delivery_branch_exists: {type: boolean}
+        delivery_branch_matches: {type: boolean}
+        base_drifted: {type: boolean}
+        needs_reassembly: {type: boolean}
+        error: {type: string}
+    DeliveryGroupGitStatus:
+      type: object
+      additionalProperties: false
+      required: [target_branch, healthy]
+      properties:
+        target_branch: {type: string}
+        live_target_head: {type: string}
+        healthy: {type: boolean}
+        error: {type: string}
+    DeliveryUnitDetail:
+      type: object
+      additionalProperties: false
+      required: [unit, members, review_required, readiness_state, blocking_reasons, verification, verifications, permissions, deliveries, links]
+      properties:
+        unit: {$ref: '#/components/schemas/DeliveryUnit'}
+        members:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryUnitMember'}
+        review_required: {type: boolean}
+        readiness_state:
+          type: string
+          enum: [blocked_member, waiting_members, blocked_dependency, waiting_dependency, conflict, ready_to_assemble, awaiting_verification, base_drifted, git_drift, ready]
+        blocking_reasons:
+          type: array
+          items: {type: string}
+        verification: {$ref: '#/components/schemas/DeliveryUnitVerificationEvaluation'}
+        verifications:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryUnitVerification'}
+        permissions: {$ref: '#/components/schemas/EffectiveDeliveryGroupPermissions'}
+        deliveries:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryUnitDelivery'}
+        links:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryUnitLink'}
+        git: {$ref: '#/components/schemas/DeliveryUnitGitStatus'}
+    DeliveryGroupDetail:
+      type: object
+      additionalProperties: false
+      required: [group, status, grouping_policy, mode_allowed_now, permissions, members, units, blocking_reasons]
+      properties:
+        group: {$ref: '#/components/schemas/DeliveryGroup'}
+        status:
+          type: string
+          enum: [awaiting_decision, blocked, waiting, partial_ready, ready, delivering, unknown, completed]
+        grouping_policy: {$ref: '#/components/schemas/ProjectDeliveryGroupingPolicy'}
+        mode_allowed_now: {type: boolean}
+        permissions: {$ref: '#/components/schemas/EffectiveDeliveryGroupPermissions'}
+        members:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryGroupMemberStatus'}
+        units:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryUnitDetail'}
+        blocking_reasons:
+          type: array
+          items: {type: string}
+        git: {$ref: '#/components/schemas/DeliveryGroupGitStatus'}
+    DeliveryUnitGitInspection:
+      type: object
+      additionalProperties: false
+      required: [unit_id, unit_key, live_target_head, delivery_branch_exists, delivery_branch_matches, base_drifted, needs_reassembly]
+      properties:
+        unit_id: {$ref: '#/components/schemas/UUID'}
+        unit_key: {type: string}
+        delivery_branch: {type: string}
+        recorded_base_revision: {type: string}
+        recorded_head_revision: {type: string}
+        live_target_head: {type: string}
+        live_delivery_head: {type: string}
+        delivery_branch_exists: {type: boolean}
+        delivery_branch_matches: {type: boolean}
+        base_drifted: {type: boolean}
+        needs_reassembly: {type: boolean}
+    DeliveryGroupGitInspection:
+      type: object
+      additionalProperties: false
+      required: [group_id, target_branch, live_target_head, units]
+      properties:
+        group_id: {$ref: '#/components/schemas/UUID'}
+        target_branch: {type: string}
+        live_target_head: {type: string}
+        units:
+          type: array
+          items: {$ref: '#/components/schemas/DeliveryUnitGitInspection'}
+    PrepareDeliveryUnitOutcome:
+      type: object
+      additionalProperties: false
+      required: [unit_id, unit_key, outcome, readiness_state]
+      properties:
+        unit_id: {$ref: '#/components/schemas/UUID'}
+        unit_key: {type: string}
+        outcome: {type: string}
+        readiness_state: {type: string}
+        conflict_summary: {type: string}
+        blocking_reasons:
+          type: array
+          items: {type: string}
+    PrepareDeliveryGroupReport:
+      type: object
+      additionalProperties: false
+      required: [group, units]
+      properties:
+        group: {$ref: '#/components/schemas/DeliveryGroupDetail'}
+        units:
+          type: array
+          items: {$ref: '#/components/schemas/PrepareDeliveryUnitOutcome'}
+    DeliverDeliveryUnitOutcome:
+      type: object
+      additionalProperties: false
+      required: [unit_id, unit_key, outcome]
+      properties:
+        unit_id: {$ref: '#/components/schemas/UUID'}
+        unit_key: {type: string}
+        outcome: {type: string}
+        delivery: {$ref: '#/components/schemas/DeliveryUnitDelivery'}
+        error_code: {type: string}
+        error_message: {type: string}
+        blocking_reasons:
+          type: array
+          items: {type: string}
+    DeliverDeliveryGroupReport:
+      type: object
+      additionalProperties: false
+      required: [group, units]
+      properties:
+        group: {$ref: '#/components/schemas/DeliveryGroupDetail'}
+        units:
+          type: array
+          items: {$ref: '#/components/schemas/DeliverDeliveryUnitOutcome'}
+    ReconcileDeliveryOutcome:
+      type: object
+      additionalProperties: false
+      required: [unit_id, unit_key, delivery_id, status, delivery]
+      properties:
+        unit_id: {$ref: '#/components/schemas/UUID'}
+        unit_key: {type: string}
+        delivery_id: {$ref: '#/components/schemas/UUID'}
+        status: {type: string}
+        delivery: {$ref: '#/components/schemas/DeliveryUnitDelivery'}
+        reason: {type: string}
+    ReconcileDeliveryGroupReport:
+      type: object
+      additionalProperties: false
+      required: [group, reconciled]
+      properties:
+        group: {$ref: '#/components/schemas/DeliveryGroupDetail'}
+        reconciled:
+          type: array
+          items: {$ref: '#/components/schemas/ReconcileDeliveryOutcome'}

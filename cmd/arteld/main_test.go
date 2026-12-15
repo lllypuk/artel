@@ -1030,3 +1030,77 @@ func TestServeProjectReadinessWiring(t *testing.T) {
 		t.Fatal("daemon readiness executed a configured binary")
 	}
 }
+
+// Observable failure: Production arteld fails to wire DeliveryGroupService in
+// local-only mode, loses grouping policy/groups across daemon restart, or fails
+// to fail-closed on external delivery without a target.
+func TestServeDeliveryGroupsLocalOnlyWiringAndRestart(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(base, "data")
+	tokenFile := filepath.Join(base, "private", "owner.token")
+	repoDir := filepath.Join(base, "repo")
+	initDaemonTestRepo(t, repoDir)
+	// #nosec G204 -- Fixed git binary on test-owned temp directory.
+	if out, err := exec.CommandContext(t.Context(), "git", "-C", repoDir, "branch", "-M", "main").CombinedOutput(); err != nil {
+		t.Fatalf("rename default branch to main: %v %s", err, out)
+	}
+
+	addr, stop := startInProcessDaemon(t, []string{"--listen", "127.0.0.1:0", "--data-dir", dataDir, "--token-file", tokenFile})
+	token, err := local.ReadToken(tokenFile)
+	if err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	createBody, _ := json.Marshal(map[string]any{"name": "GroupDaemonRepo", "root_path": repoDir, "review_mode": "coordinator"})
+	created := daemonJSON(t, http.MethodPost, addr, "/v1/projects", token, uuid.NewV4().String(), string(createBody), http.StatusCreated)
+	var proj domain.Project
+	if err := json.Unmarshal(created, &proj); err != nil {
+		stop()
+		t.Fatal(err)
+	}
+
+	// Update grouping policy and create a delivery group with one request.
+	daemonJSON(t, http.MethodPut, addr, "/v1/projects/"+proj.ID+"/delivery-grouping-policy", token, uuid.NewV4().String(),
+		`{"expected_version":0,"default_mode":"auto","allowed_modes":["auto","separate_prs"]}`, http.StatusOK)
+	reqBody := daemonJSON(t, http.MethodPost, addr, "/acp/v1/requests", token, uuid.NewV4().String(),
+		`{"project_id":"`+proj.ID+`","goal":"Local group check"}`, http.StatusOK)
+	var req domain.Request
+	if err := json.Unmarshal(reqBody, &req); err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	grpBody := daemonJSON(t, http.MethodPost, addr, "/acp/v1/projects/"+proj.ID+"/delivery-groups", token, uuid.NewV4().String(),
+		`{"selection_kind":"goal","goal":"Verify daemon wiring","requested_mode":"separate_prs","members":[{"request_id":"`+req.ID+`"}]}`, http.StatusOK)
+	var grp domain.DeliveryGroupDetail
+	if err := json.Unmarshal(grpBody, &grp); err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	stop()
+
+	// Restart real daemon and confirm durable policy, live Git group show, and fail-closed local-only mode.
+	addr2, stop2 := startInProcessDaemon(t, []string{"--listen", "127.0.0.1:0", "--data-dir", dataDir, "--token-file", tokenFile})
+	defer stop2()
+
+	polRaw := daemonJSON(t, http.MethodGet, addr2, "/v1/projects/"+proj.ID+"/delivery-grouping-policy", token, "", "", http.StatusOK)
+	var pol domain.ProjectDeliveryGroupingPolicy
+	if err := json.Unmarshal(polRaw, &pol); err != nil {
+		t.Fatal(err)
+	}
+	if pol.Version != 1 || pol.RuntimeExternalDeliveryEnabled || pol.RuntimeDeliveryScope != domain.RuntimeDeliveryScopeLocal {
+		t.Fatalf("unexpected persisted grouping policy after restart: %+v", pol)
+	}
+	showRaw := daemonJSON(t, http.MethodGet, addr2, "/acp/v1/delivery-groups/"+grp.Group.ID, token, "", "", http.StatusOK)
+	var show domain.DeliveryGroupDetail
+	if err := json.Unmarshal(showRaw, &show); err != nil {
+		t.Fatal(err)
+	}
+	if show.Git == nil || !show.Git.Healthy || show.Git.LiveTargetHead == "" {
+		t.Fatalf("expected live git status after daemon restart, got %+v", show.Git)
+	}
+	// Production daemon must fail closed on external delivery even when group exists.
+	daemonJSON(t, http.MethodPost, addr2, "/acp/v1/delivery-groups/"+grp.Group.ID+"/reconcile", token, uuid.NewV4().String(), `{}`, http.StatusConflict)
+}

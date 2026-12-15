@@ -950,7 +950,7 @@ func loadDeliveryGroupDetailTx(ctx context.Context, tx *sql.Tx, groupID string) 
 
 	modeAllowed := isGroupModeAllowedNow(group, groupingPolicy, units)
 	groupPerms := domain.IntersectDeliveryPolicies(projPolicy, memberPolicies)
-	status, blocking := computeGroupStatus(group, modeAllowed, units)
+	status, blocking := domain.ComputeDeliveryGroupStatus(group, modeAllowed, units)
 
 	return domain.DeliveryGroupDetail{
 		Group:           group,
@@ -1159,86 +1159,6 @@ func extractUnitConfirmedLinks(deliveries []domain.DeliveryUnitDelivery) []domai
 		}
 	}
 	return links
-}
-
-type groupStatusCounts struct {
-	hasUnknown     bool
-	hasDelivering  bool
-	hasReadyOrDone bool
-	hasBlocked     bool
-	hasWaiting     bool
-	deliveredCount int
-}
-
-func rollupUnitDeliveryStates(units []domain.DeliveryUnitDetail) (groupStatusCounts, []string) {
-	var c groupStatusCounts
-	blocking := []string{}
-	for _, u := range units {
-		blocking = append(blocking, u.BlockingReasons...)
-		unitDelivered := classifyUnitDeliveries(&c, u.Deliveries)
-		if unitDelivered {
-			c.deliveredCount++
-			c.hasReadyOrDone = true
-			continue
-		}
-		switch u.ReadinessState {
-		case domain.DeliveryUnitReadinessReady, domain.DeliveryUnitReadinessReadyToAssemble:
-			c.hasReadyOrDone = true
-		case domain.DeliveryUnitReadinessBlockedMember, domain.DeliveryUnitReadinessBlockedDependency, domain.DeliveryUnitReadinessConflict:
-			c.hasBlocked = true
-		default:
-			c.hasWaiting = true
-		}
-	}
-	return c, blocking
-}
-
-func classifyUnitDeliveries(c *groupStatusCounts, deliveries []domain.DeliveryUnitDelivery) bool {
-	delivered := false
-	for _, d := range deliveries {
-		switch d.State {
-		case domain.RevisionDeliveryStateUnknown:
-			c.hasUnknown = true
-		case domain.RevisionDeliveryStateInProgress:
-			c.hasDelivering = true
-		case domain.RevisionDeliveryStateSucceeded:
-			delivered = true
-		}
-	}
-	return delivered
-}
-
-func computeGroupStatus(group domain.DeliveryGroup, modeAllowed bool, units []domain.DeliveryUnitDetail) (string, []string) {
-	blocking := []string{}
-	if !modeAllowed {
-		blocking = append(blocking, "group mode is currently disallowed by project grouping policy")
-	}
-	if group.DecisionState == domain.DeliveryGroupDecisionAwaiting {
-		blocking = append(blocking, "awaiting explicit grouping decision with explanation for auto mode")
-		return domain.DeliveryGroupStatusAwaitingDecision, blocking
-	}
-	if len(units) == 0 {
-		return domain.DeliveryGroupStatusWaiting, blocking
-	}
-
-	c, unitBlocking := rollupUnitDeliveryStates(units)
-	blocking = append(blocking, unitBlocking...)
-	switch {
-	case c.hasUnknown:
-		return domain.DeliveryGroupStatusUnknown, blocking
-	case c.hasDelivering:
-		return domain.DeliveryGroupStatusDelivering, blocking
-	case c.deliveredCount == len(units):
-		return domain.DeliveryGroupStatusCompleted, blocking
-	case c.hasReadyOrDone && (c.hasBlocked || c.hasWaiting):
-		return domain.DeliveryGroupStatusPartialReady, blocking
-	case c.hasBlocked:
-		return domain.DeliveryGroupStatusBlocked, blocking
-	case c.hasWaiting:
-		return domain.DeliveryGroupStatusWaiting, blocking
-	default:
-		return domain.DeliveryGroupStatusReady, blocking
-	}
 }
 
 func loadDeliveryGroupTx(ctx context.Context, tx *sql.Tx, groupID string) (domain.DeliveryGroup, error) {

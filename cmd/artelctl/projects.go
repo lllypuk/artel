@@ -30,13 +30,14 @@ const (
 	maxRootPathComponents         = 1024
 )
 
-const projectsUsage = `Usage: artelctl projects <register|list|readiness|delivery-policy> [flags]
+const projectsUsage = `Usage: artelctl projects <register|list|readiness|delivery-policy|delivery-grouping-policy> [flags]
 
 Commands:
-  register         Register a local project via POST /v1/projects (--name, --root, [--review-mode coordinator|revmux], [--description], [--request-id])
-  list             List registered projects via GET /v1/projects without /v1/snapshot ([--name], [--root], [--include-archived])
-  readiness        Inspect non-executing local readiness via GET /v1/projects/{id}/readiness (--project UUID)
-  delivery-policy  Inspect or update owner delivery boundary permissions via /v1/projects/{id}/delivery-policy (show|set)
+  register                  Register a local project via POST /v1/projects (--name, --root, [--review-mode coordinator|revmux], [--description], [--request-id])
+  list                      List registered projects via GET /v1/projects without /v1/snapshot ([--name], [--root], [--include-archived])
+  readiness                 Inspect non-executing local readiness via GET /v1/projects/{id}/readiness (--project UUID)
+  delivery-policy           Inspect or update owner delivery boundary permissions via /v1/projects/{id}/delivery-policy (show|set)
+  delivery-grouping-policy  Inspect or update owner PR grouping mode bounds via /v1/projects/{id}/delivery-grouping-policy (show|set)
 
 Notes:
   - Owner-only: requires the private owner token (--token-file); agent grants are not accepted.
@@ -107,6 +108,8 @@ func projectsCmd(args []string, out, errOut io.Writer) int {
 		return runProjectsReadiness(args[1:], out, errOut)
 	case "delivery-policy":
 		return runProjectsDeliveryPolicy(args[1:], out, errOut)
+	case "delivery-grouping-policy":
+		return runProjectsDeliveryGroupingPolicy(args[1:], out, errOut)
 	default:
 		return projectsFail(errOut, 2, projectsUsage)
 	}
