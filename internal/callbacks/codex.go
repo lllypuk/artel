@@ -236,18 +236,32 @@ func validateCodexThreadResponse(raw json.RawMessage, canonicalConv, method stri
 	return status, category, "", ""
 }
 
-// classifyPreStartRPCError classifies RPC errors returned strictly BEFORE turn/start
-// is written (initialize, thread/read, thread/resume). Never use this after turn/start.
-// Numeric JSON-RPC codes (-32001 overloaded, -32601/-32600/-32602 protocol mismatch)
-// take precedence over text heuristics.
-func classifyPreStartRPCError(rpcErr jsonRPCError) (outcome, reason string) {
+// Codex also uses InvalidRequest for a missing conversation. Keep unrelated
+// protocol and configuration errors terminal, even if they mention "not found".
+func missingCodexThread(method, msg string) bool {
+	if method != "thread/read" && method != "thread/resume" {
+		return false
+	}
+	msg = strings.TrimPrefix(msg, method+" failed: ")
+	return strings.HasPrefix(msg, "thread not loaded") ||
+		strings.HasPrefix(msg, "thread not found") ||
+		strings.HasPrefix(msg, "no rollout found for thread")
+}
+
+// classifyPreStartRPCError applies only before turn/start has been written.
+func classifyPreStartRPCError(method string, rpcErr jsonRPCError) (outcome, reason string) {
+	msg := strings.ToLower(strings.TrimSpace(rpcErr.Message))
 	switch rpcErr.Code {
 	case jsonRPCOverloaded:
 		return domain.CallbackAttemptRetryableFailure, domain.CallbackFailureClientUnavailable
-	case jsonRPCMethodNotFound, jsonRPCInvalidRequest, jsonRPCInvalidParams:
+	case jsonRPCInvalidRequest:
+		if missingCodexThread(method, msg) {
+			return domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionUnavailable
+		}
+		return domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient
+	case jsonRPCMethodNotFound, jsonRPCInvalidParams:
 		return domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient
 	}
-	msg := strings.ToLower(strings.TrimSpace(rpcErr.Message))
 	switch {
 	case strings.Contains(msg, "not found") || strings.Contains(msg, "no such thread") || strings.Contains(msg, "unknown thread"):
 		return domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionUnavailable
@@ -308,7 +322,7 @@ func (a CodexAppServerAdapter) Check(ctx context.Context, conversationID string)
 }
 
 func classifyCheckRPCError(report CapabilityReport, method string, rpcErr jsonRPCError) CapabilityReport {
-	_, reason := classifyPreStartRPCError(rpcErr)
+	_, reason := classifyPreStartRPCError(method, rpcErr)
 	if reason == "" {
 		reason = domain.CallbackFailureUnsupportedClient
 	}
@@ -411,7 +425,7 @@ func classifyPreStartError(err error) DispatchResult {
 	var rpcErr *codexRPCError
 	switch {
 	case errors.As(err, &rpcErr):
-		outcome, reason := classifyPreStartRPCError(rpcErr.err)
+		outcome, reason := classifyPreStartRPCError("initialize", rpcErr.err)
 		if outcome == domain.CallbackAttemptUnsupportedClient {
 			return DispatchResult{
 				Outcome:       domain.CallbackAttemptUnsupportedClient,
@@ -456,7 +470,7 @@ func codexCheckThreadStage(ctx context.Context, ws *unixWSConn, rpcID int64, met
 		}, true
 	}
 	if rpcErr != nil {
-		outcome, reason := classifyPreStartRPCError(*rpcErr)
+		outcome, reason := classifyPreStartRPCError(method, *rpcErr)
 		if outcome == "" {
 			outcome = domain.CallbackAttemptRetryableFailure
 			reason = domain.CallbackFailureTemporaryError

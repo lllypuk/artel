@@ -42,6 +42,8 @@ type fakeCodexBehavior struct {
 	onResumeReplied        func()
 	wrongThreadID          bool
 	missingThread          bool
+	invalidRead            string
+	invalidResume          string
 	threadStatus           string // default "idle"; use "OMIT" to omit status field
 	resumeStatus           string // defaults to threadStatus; use "OMIT" to omit status
 	resumeWrongThread      bool
@@ -275,6 +277,9 @@ func replyFakeThreadRead(writeResult func(any) bool, writeErr func(int, string) 
 	if beh.unsupportedRead {
 		return writeErr(jsonRPCMethodNotFound, "Method not found")
 	}
+	if beh.invalidRead != "" {
+		return writeErr(jsonRPCInvalidRequest, beh.invalidRead)
+	}
 	if beh.missingThread {
 		return writeErr(-32004, "thread not found")
 	}
@@ -291,6 +296,9 @@ func replyFakeThreadResume(writeResult func(any) bool, writeErr func(int, string
 	}
 	if beh.unsupportedResume {
 		return writeErr(jsonRPCMethodNotFound, "Method not found")
+	}
+	if beh.invalidResume != "" {
+		return writeErr(jsonRPCInvalidRequest, beh.invalidResume)
 	}
 	if beh.resumeEmptyResult {
 		return writeResult(map[string]any{})
@@ -461,6 +469,9 @@ func TestCodexAdapterCheckScenarios(t *testing.T) {
 		{"non_ws", fakeCodexBehavior{nonWS: true}, domain.CallbackFailureUnsupportedClient},
 		{"unsupported_read", fakeCodexBehavior{unsupportedRead: true}, domain.CallbackFailureUnsupportedClient},
 		{"missing_thread", fakeCodexBehavior{missingThread: true}, domain.CallbackFailureSessionUnavailable},
+		{"unloaded_thread", fakeCodexBehavior{invalidRead: "thread/read failed: thread not loaded: " + threadID}, domain.CallbackFailureSessionUnavailable},
+		{"invalid_read", fakeCodexBehavior{invalidRead: "invalid thread id"}, domain.CallbackFailureUnsupportedClient},
+		{"missing_config", fakeCodexBehavior{invalidRead: "failed to load configuration: file not found"}, domain.CallbackFailureUnsupportedClient},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -523,6 +534,8 @@ func TestCodexAdapterPreStartValidationRefusesUnsafeTurnLaunch(t *testing.T) {
 		reason  string
 	}{
 		{"omit_read_status", fakeCodexBehavior{threadStatus: "OMIT"}, domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient},
+		{"missing_on_read", fakeCodexBehavior{invalidRead: "thread not found: " + threadID}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionUnavailable},
+		{"missing_on_resume", fakeCodexBehavior{invalidResume: "no rollout found for thread id " + threadID}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionUnavailable},
 		{"resume_active", fakeCodexBehavior{threadStatus: "idle", resumeStatus: "active"}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionBusy},
 		{"resume_wrong_thread", fakeCodexBehavior{threadStatus: "idle", resumeWrongThread: true}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionUnavailable},
 		{"resume_empty_result", fakeCodexBehavior{threadStatus: "idle", resumeEmptyResult: true}, domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient},
