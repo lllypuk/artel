@@ -430,3 +430,161 @@ func TestRequestCallbacksRejectFreshAckAfterObsoleteWhilePreservingReplay(t *tes
 		t.Fatalf("expected idempotent replay of committed ack after answer, got err=%v", err)
 	}
 }
+
+func assertStoreConflict(t *testing.T, label string, err error) {
+	t.Helper()
+	var domErr *domain.Error
+	if !errors.As(err, &domErr) || domErr.Code != "conflict" {
+		t.Fatalf("%s: expected conflict, got %v", label, err)
+	}
+}
+
+func mustSingleActiveCallback(t *testing.T, s *Store, reqID string) domain.RequestCallback {
+	t.Helper()
+	p, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, ActiveOnly: true})
+	if err != nil || len(p.Callbacks) != 1 {
+		t.Fatalf("expected 1 active callback, got %+v err=%v", p, err)
+	}
+	return p.Callbacks[0]
+}
+
+func TestRequestCallbacksBindingChangeGuardsDispatchingUnackedAndProcessing(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "binding-guards.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	proj, _ := seed(t, s)
+	req := mustMutateCallbackRequest[domain.Request](t, s, RequestTarget{Action: "create", Actor: domain.RequestOwner}, RequestInput{
+		ProjectID: proj.ID,
+		Goal:      "Binding change guards",
+	})
+	mustMutateCallbackRequest[domain.Request](t, s, RequestTarget{Action: "start", RequestID: req.ID, Actor: domain.Coordinator}, RequestInput{})
+
+	convA := uuid.NewV4().String()
+	convB := uuid.NewV4().String()
+	convC := uuid.NewV4().String()
+	convD := uuid.NewV4().String()
+	b1 := mustPutCallbackBinding(t, s, req.ID, convA, nil)
+
+	mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{Action: "ask", RequestID: req.ID, Actor: domain.Coordinator}, RequestInput{
+		Question: "Choose target", Scope: "cli", Options: []string{"a", "b"}, Recommendation: "a",
+	})
+	cb1 := mustSingleActiveCallback(t, s, req.ID)
+	cl1 := mustClaimCallback(t, s, cb1, "recv-1")
+
+	// 1. While dispatching, BOTH unbind and target replacement MUST fail with 409 conflict!
+	_, err = s.DeleteCallbackBinding(t.Context(), req.ID, uuid.NewV4().String(), &b1.Version)
+	assertStoreConflict(t, "unbind while dispatching", err)
+	_, err = s.PutCallbackBinding(t.Context(), req.ID, uuid.NewV4().String(), PutCallbackBindingInput{
+		Client: domain.CallbackClientCodex, ConversationID: convB, ExpectedVersion: &b1.Version,
+	})
+	assertStoreConflict(t, "replace binding while dispatching", err)
+	// Same-target idempotent PutCallbackBinding still succeeds without revoking.
+	mustPutCallbackBinding(t, s, req.ID, convA, &b1.Version)
+
+	// 2. Finish attempt as accepted (NO ack yet), then replace b1 -> b2:
+	// cb1 becomes superseded (binding_changed, linked to cb2), old fresh ack fails with 409,
+	// and active decision is materialized on b2 without being blocked by dedupe index.
+	acc1 := mustRecordCallbackAttempt(t, s, cb1.ID, cl1.Attempt.ID, RecordCallbackAttemptInput{
+		Outcome: domain.CallbackAttemptAccepted, ClientRef: "turn-a",
+	})
+	b2 := mustPutCallbackBinding(t, s, req.ID, convB, &b1.Version)
+	d1, err := s.GetCallbackPage(t.Context(), cb1.ID, CallbackDetailQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb2 := mustSingleActiveCallback(t, s, req.ID)
+	if cb2.BindingID != b2.ID || cb2.ConversationID != convB || cb2.State != domain.CallbackStatePending {
+		t.Fatalf("expected pending replacement on b2, got %+v", cb2)
+	}
+	if d1.Callback.State != domain.CallbackStateSuperseded || d1.Callback.SupersededReason != domain.CallbackSupersededBindingChanged || d1.Callback.ReplacementCallbackID != cb2.ID || d1.Callback.AcceptedAt == nil {
+		t.Fatalf("expected superseded accepted cb1 linked to cb2 with accepted_at preserved, got %+v", d1.Callback)
+	}
+	_, err = s.AckCallbackProcessing(t.Context(), cb1.ID, uuid.NewV4().String(), AckCallbackInput{ExpectedVersion: acc1.Callback.Version})
+	assertStoreConflict(t, "fresh ack on old superseded cb1 (old ver)", err)
+	_, err = s.AckCallbackProcessing(t.Context(), cb1.ID, uuid.NewV4().String(), AckCallbackInput{ExpectedVersion: d1.Callback.Version})
+	assertStoreConflict(t, "fresh ack on old superseded cb1 (current ver)", err)
+
+	// 3. Unbind while unacked accepted -> superseded (binding_revoked) -> later rebind materializes cleanly.
+	cl2 := mustClaimCallback(t, s, cb2, "recv-2")
+	mustRecordCallbackAttempt(t, s, cb2.ID, cl2.Attempt.ID, RecordCallbackAttemptInput{
+		Outcome: domain.CallbackAttemptAccepted, ClientRef: "turn-b",
+	})
+	if _, err := s.DeleteCallbackBinding(t.Context(), req.ID, uuid.NewV4().String(), &b2.Version); err != nil {
+		t.Fatalf("DeleteCallbackBinding on accepted: %v", err)
+	}
+	b3 := mustPutCallbackBinding(t, s, req.ID, convC, nil)
+	cb3 := mustSingleActiveCallback(t, s, req.ID)
+	if cb3.BindingID != b3.ID || cb3.ConversationID != convC {
+		t.Fatalf("expected rematerialized cb3 on b3, got %+v", cb3)
+	}
+
+	// 4. Already-processing callback: replacing binding MUST NOT duplicate on b4,
+	// committed ack replay MUST still return 200, and confirm-reply MUST succeed.
+	b4 := assertProcessingBindingChangeAndReplay(t, s, req.ID, b3, cb3, convD)
+	// 5. Unknown callback on revoked binding resolved to accepted -> fresh ack STILL rejected (binding revoked),
+	// AND unknown callback is NEVER auto-materialized on rebind.
+	assertUnknownBindingChangeAndRevokedAckGuard(t, s, req.ID, b4)
+}
+
+func assertProcessingBindingChangeAndReplay(t *testing.T, s *Store, reqID string, b3 domain.CallbackBinding, cb3 domain.RequestCallback, convD string) domain.CallbackBinding {
+	t.Helper()
+	cl3 := mustClaimCallback(t, s, cb3, "recv-3")
+	acc3 := mustRecordCallbackAttempt(t, s, cb3.ID, cl3.Attempt.ID, RecordCallbackAttemptInput{
+		Outcome: domain.CallbackAttemptAccepted, ClientRef: "turn-c",
+	})
+	ackKey3 := uuid.NewV4().String()
+	ackIn3 := AckCallbackInput{ExpectedVersion: acc3.Callback.Version}
+	firstAck3, err := s.AckCallbackProcessing(t.Context(), cb3.ID, ackKey3, ackIn3)
+	if err != nil {
+		t.Fatalf("ack cb3: %v", err)
+	}
+	var proc3 domain.RequestCallback
+	if err := json.Unmarshal(firstAck3.Body, &proc3); err != nil {
+		t.Fatal(err)
+	}
+	b4 := mustPutCallbackBinding(t, s, reqID, convD, &b3.Version)
+	p4, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, BindingID: b4.ID})
+	if err != nil || len(p4.Callbacks) != 0 {
+		t.Fatalf("expected 0 duplicate callbacks on b4 for already-processing event, got %+v err=%v", p4, err)
+	}
+	replayAck3, err := s.AckCallbackProcessing(t.Context(), cb3.ID, ackKey3, ackIn3)
+	if err != nil || !reflect.DeepEqual(firstAck3, replayAck3) {
+		t.Fatalf("expected committed ack replay on revoked binding to succeed, err=%v", err)
+	}
+	if _, err := s.ConfirmCallbackReply(t.Context(), cb3.ID, uuid.NewV4().String(), ConfirmCallbackReplyInput{ExpectedVersion: proc3.Version}); err != nil {
+		t.Fatalf("confirm-reply after processing on revoked binding: %v", err)
+	}
+	return b4
+}
+
+func assertUnknownBindingChangeAndRevokedAckGuard(t *testing.T, s *Store, reqID string, b4 domain.CallbackBinding) {
+	t.Helper()
+	mustMutateCallbackRequest[domain.RequestDecision](t, s, RequestTarget{Action: "ask", RequestID: reqID, Actor: domain.Coordinator}, RequestInput{
+		Question: "Unknown guard", Scope: "cli", Options: []string{"1", "2"}, Recommendation: "1",
+	})
+	cb4 := mustSingleActiveCallback(t, s, reqID)
+	cl4 := mustClaimCallback(t, s, cb4, "recv-4")
+	unk4 := mustRecordCallbackAttempt(t, s, cb4.ID, cl4.Attempt.ID, RecordCallbackAttemptInput{
+		Outcome: domain.CallbackAttemptUnknown, UnknownReason: domain.CallbackUnknownTransportDisconnected,
+	})
+	b5 := mustPutCallbackBinding(t, s, reqID, uuid.NewV4().String(), &b4.Version)
+	p5, err := s.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID, BindingID: b5.ID})
+	if err != nil || len(p5.Callbacks) != 0 {
+		t.Fatalf("unknown callback must NOT auto-materialize on b5, got %+v err=%v", p5, err)
+	}
+	resAcc, err := s.ResolveCallback(t.Context(), cb4.ID, uuid.NewV4().String(), ResolveCallbackInput{
+		Action: domain.CallbackResolveAccepted, ExpectedVersion: unk4.Callback.Version,
+	})
+	if err != nil {
+		t.Fatalf("resolve unknown -> accepted: %v", err)
+	}
+	var accFromUnk domain.RequestCallback
+	if err := json.Unmarshal(resAcc.Body, &accFromUnk); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.AckCallbackProcessing(t.Context(), cb4.ID, uuid.NewV4().String(), AckCallbackInput{ExpectedVersion: accFromUnk.Version})
+	assertStoreConflict(t, "fresh ack on accepted callback whose binding was revoked", err)
+}

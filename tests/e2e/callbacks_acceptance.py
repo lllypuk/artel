@@ -29,14 +29,18 @@ class FakeCodexAppServer:
     def __init__(self, socket_path: Path, thread_id: str):
         self.socket_path = socket_path
         self.thread_id = thread_id
+        self.known_threads = {thread_id}
         self._lock = threading.Lock()
         # Modes: normal | non_ws | unsupported_read | omit_status | drop_after_turn_start |
-        #        delay_turn_start | hold_turn_start_response | turn_start_err_closed | turn_start_empty_result
+        #        delay_turn_start | hold_turn_start_response | hold_resume |
+        #        turn_start_err_closed | turn_start_empty_result
         self._mode = "normal"
         self._thread_status = "idle"
         self._resume_status = None  # defaults to _thread_status when None
         self._delay_event = threading.Event()
         self.turn_started_event = threading.Event()
+        self._resume_delay_event = threading.Event()
+        self.resume_started_event = threading.Event()
         self.methods = []
         self.resume_params = []
         self.turn_params = []
@@ -55,12 +59,23 @@ class FakeCodexAppServer:
             if resume_status != "KEEP":
                 self._resume_status = resume_status
 
+    def add_thread(self, thread_id: str):
+        with self._lock:
+            self.known_threads.add(thread_id)
+
     def release_delay(self):
         self._delay_event.set()
 
     def reset_delay(self):
         self._delay_event.clear()
         self.turn_started_event.clear()
+
+    def release_resume(self):
+        self._resume_delay_event.set()
+
+    def reset_resume(self):
+        self._resume_delay_event.clear()
+        self.resume_started_event.clear()
 
     def start(self):
         with self._lock:
@@ -86,6 +101,7 @@ class FakeCodexAppServer:
             t = self._thread
             self._thread = None
         self._delay_event.set()
+        self._resume_delay_event.set()
         if sock is not None:
             try:
                 sock.close()
@@ -193,16 +209,26 @@ class FakeCodexAppServer:
         if method == "thread/read":
             if mode == "unsupported_read":
                 return send_err(-32601, "Method not found")
-            if params.get("threadId") != self.thread_id:
+            tid = params.get("threadId")
+            with self._lock:
+                known = tid in self.known_threads
+            if not known:
                 return send_err(-32004, "thread not found")
             if mode == "omit_status":
-                return send_result({"thread": {"id": self.thread_id}})
-            return send_result({"thread": {"id": self.thread_id, "status": {"type": status}}})
+                return send_result({"thread": {"id": tid}})
+            return send_result({"thread": {"id": tid, "status": {"type": status}}})
         if method == "thread/resume":
+            tid = params.get("threadId")
             with self._lock:
                 self.resume_params.append(params)
+                known = tid in self.known_threads
+            if not known:
+                return send_err(-32004, "thread not found")
+            if mode == "hold_resume":
+                self.resume_started_event.set()
+                self._resume_delay_event.wait(timeout=10)
             eff_status = res_status if res_status is not None else status
-            return send_result({"thread": {"id": self.thread_id, "status": {"type": eff_status}}})
+            return send_result({"thread": {"id": tid, "status": {"type": eff_status}}})
         if method == "turn/start":
             with self._lock:
                 self.turn_params.append(params)
@@ -951,8 +977,35 @@ def main():
             time.sleep(0.3)
             assert len(fake_codex.turn_params) == 1 and len(fake_codex.dialogue_replies) == 1
 
-            # Answer decision, disconnect client during request_completed, reconnect -> delivered once!
-            run_cli(env, ["requests", "answer", *owner_flags, "--request", req1_id, "--decision", dec["id"], "--choice", "SECRET_OPT_JSON"])
+            # Execute generated requests commands from callbacks details verbatim in initiator_env
+            # (zero owner_flags!), plus confirm --agent-file does not escalate to ARTEL_TOKEN_FILE.
+            req_from_cmd = json.loads(run_verbatim_cmd(initiator_env, details1["commands"]["show_request"]).stdout)
+            assert req_from_cmd["id"] == req1_id
+            decs_from_cmd = json.loads(run_verbatim_cmd(initiator_env, details1["commands"]["list_decisions"]).stdout)
+            assert any(item["id"] == dec["id"] for item in decs_from_cmd["items"])
+            # Agent grant boundary inside initiator_env (with ARTEL_ENDPOINT + ARTEL_TOKEN_FILE set):
+            # explicit --agent-file MUST stay isolated and be rejected on owner-only answer (HTTP 403).
+            agent_ans = run_cli(
+                initiator_env,
+                [
+                    "requests",
+                    "answer",
+                    "--endpoint",
+                    endpoint,
+                    "--agent-file",
+                    str(coord1_file),
+                    "--decision",
+                    dec["id"],
+                    "--choice",
+                    "SECRET_OPT_TEXT",
+                ],
+                expect_rc=1,
+            )
+            assert "HTTP 403" in agent_ans.stderr, agent_ans.stderr
+
+            # Answer decision using the exact generated command from details1["commands"]["answer_decision"]!
+            ans_cmd = details1["commands"]["answer_decision"].replace("<EXACT_OPTION_TEXT>", "SECRET_OPT_JSON")
+            run_verbatim_cmd(initiator_env, ans_cmd)
             fake_codex.stop()
             card1 = json.loads(
                 run_cli(env, ["requests", "add-card", "--endpoint", endpoint, "--agent-file", str(coord1_file), "--title", "C1"]).stdout
@@ -1019,8 +1072,11 @@ def main():
             assert cb_text == res_text and "SECRET_SUMMARY_E2E" in cb_text
             assert "SECRET_SUMMARY_E2E" not in "\n".join(fake_codex.raw_frames)
             assert "SECRET_VERIF_E2E" not in "\n".join(fake_codex.raw_frames)
-            comp_ok, _, _, _ = fake_initiator_handle_turn(initiator_env, fake_codex, comp_payload)
+            comp_ok, comp_details, _, _ = fake_initiator_handle_turn(initiator_env, fake_codex, comp_payload)
             assert comp_ok and len(fake_codex.dialogue_replies) == 2
+            # Execute generated show_result command verbatim in initiator_env!
+            res_from_cmd = run_verbatim_cmd(initiator_env, comp_details["commands"]["show_result"], extra_args=("--format", "text")).stdout
+            assert res_from_cmd == res_text
             receiver.stop()
             receiver = None
 
@@ -1174,6 +1230,13 @@ def main():
             unk_ev = receiver.wait_for(lambda e: e.get("type") == "unknown" and e.get("kind") == "work_blocked", timeout=15.0)
             cb_blk_id = unk_ev["callback_id"]
             assert unk_ev["unknown_reason"] == "transport_disconnected"
+            # Verify generated request_channel command from work_blocked details works verbatim in initiator_env
+            # and retrieves the real block message from the isolated daemon!
+            blk_details = json.loads(
+                run_cli(initiator_env, ["callbacks", "details", "--callback", cb_blk_id]).stdout
+            )
+            chan_from_cmd = json.loads(run_verbatim_cmd(initiator_env, blk_details["commands"]["request_channel"]).stdout)
+            assert len(chan_from_cmd["items"]) >= 1, chan_from_cmd
             turns_before_restart = len(fake_codex.turn_params)
             receiver.stop()
 
@@ -1237,6 +1300,216 @@ def main():
             blk_after_kill = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb_blk_id]).stdout)
             assert blk_after_kill["callback"]["state"] == "unknown"
             assert blk_after_kill["callback"]["unknown_reason"] == "daemon_restart"
+
+            # Scenario 5: Binding revoke/replace race during held thread/resume -> 409 conflict;
+            # unacked accepted superseded & handed off to new conversation; old fresh ack rejected (409);
+            # committed ack replay succeeds after unbind and produces zero duplicates on rebind.
+            thread_a = str(uuid.uuid4())
+            thread_b = str(uuid.uuid4())
+            thread_c = str(uuid.uuid4())
+            fake_codex.add_thread(thread_a)
+            fake_codex.add_thread(thread_b)
+            fake_codex.add_thread(thread_c)
+
+            req3 = json.loads(
+                run_cli(env, ["requests", "create", *owner_flags, "--project", proj["id"], "--goal", "Binding race guard"]).stdout
+            )
+            req3_id = req3["id"]
+            coord3_file = priv / "coord3.grant"
+            run_cli(env, ["requests", "credential", *owner_flags, "--request", req3_id, "--participant", "coordinator", "--output", str(coord3_file)])
+            run_cli(env, ["requests", "start", "--endpoint", endpoint, "--agent-file", str(coord3_file)])
+            run_cli(env, ["callbacks", "bind", *owner_flags, "--request", req3_id, "--client", "codex", "--conversation", thread_a])
+            run_cli(
+                env,
+                [
+                    "requests",
+                    "ask",
+                    "--endpoint",
+                    endpoint,
+                    "--agent-file",
+                    str(coord3_file),
+                    "--question",
+                    "Binding switch choice",
+                    "--scope",
+                    "cli",
+                    "--option",
+                    "keep",
+                    "--option",
+                    "switch",
+                    "--recommendation",
+                    "switch",
+                ],
+            )
+            fake_codex.reset_resume()
+            fake_codex.set_state(mode="hold_resume", thread_status="idle", resume_status=None)
+            cursor3 = priv / "cb3.cursor.json"
+            receiver = ReceiverRunner(
+                env,
+                [
+                    "callbacks",
+                    "receive",
+                    *owner_flags,
+                    "--request",
+                    req3_id,
+                    "--client",
+                    "codex",
+                    "--codex-socket",
+                    str(codex_sock),
+                    "--cursor-file",
+                    str(cursor3),
+                    "--retry-interval",
+                    "100ms",
+                ],
+            )
+            assert fake_codex.resume_started_event.wait(timeout=10), "expected held thread/resume to start"
+
+            # While thread/resume is in flight (callback state=dispatching), BOTH unbind and bind replace MUST fail with 409!
+            unbind_race = run_cli(
+                env,
+                ["callbacks", "unbind", *owner_flags, "--request", req3_id, "--expected-version", "1"],
+                expect_rc=1,
+            )
+            assert "409" in unbind_race.stderr or "conflict" in unbind_race.stderr.lower(), unbind_race.stderr
+            rebind_race = run_cli(
+                env,
+                [
+                    "callbacks",
+                    "bind",
+                    *owner_flags,
+                    "--request",
+                    req3_id,
+                    "--client",
+                    "codex",
+                    "--conversation",
+                    thread_b,
+                    "--expected-version",
+                    "1",
+                ],
+                expect_rc=1,
+            )
+            assert "409" in rebind_race.stderr or "conflict" in rebind_race.stderr.lower(), rebind_race.stderr
+
+            # Release thread/resume -> attempt finishes as accepted on thread_id (without ack).
+            fake_codex.set_state(mode="normal", thread_status="idle", resume_status=None)
+            fake_codex.release_resume()
+            acc_a = receiver.wait_for(lambda e: e.get("type") == "accepted")
+            cb_a_id = acc_a["callback_id"]
+            show_a_before = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb_a_id]).stdout)
+            assert show_a_before["callback"]["state"] == "accepted"
+
+            # Replace binding thread_id -> thread_b: succeeds, supersedes unacked cb_a, materializes & delivers cb_b to thread_b!
+            b_new = json.loads(
+                run_cli(
+                    env,
+                    [
+                        "callbacks",
+                        "bind",
+                        *owner_flags,
+                        "--request",
+                        req3_id,
+                        "--client",
+                        "codex",
+                        "--conversation",
+                        thread_b,
+                        "--expected-version",
+                        "1",
+                    ],
+                ).stdout
+            )
+            assert b_new["version"] == 2 and b_new["conversation_id"] == thread_b
+            show_a_after = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb_a_id]).stdout)
+            assert show_a_after["callback"]["state"] == "superseded"
+            assert show_a_after["callback"]["superseded_reason"] == "binding_changed"
+            cb_b_id = show_a_after["callback"]["replacement_callback_id"]
+            assert cb_b_id and cb_b_id != cb_a_id
+
+            # Fresh ack on old superseded callback MUST fail (409)!
+            run_cli(
+                initiator_env,
+                [
+                    "callbacks",
+                    "ack",
+                    "--callback",
+                    cb_a_id,
+                    "--expected-version",
+                    str(show_a_before["callback"]["version"]),
+                ],
+                expect_rc=1,
+            )
+            run_cli(
+                initiator_env,
+                [
+                    "callbacks",
+                    "ack",
+                    "--callback",
+                    cb_a_id,
+                    "--expected-version",
+                    str(show_a_after["callback"]["version"]),
+                ],
+                expect_rc=1,
+            )
+
+            # Replacement callback cb_b is automatically delivered to thread_b!
+            acc_b = receiver.wait_for(lambda e: e.get("type") == "accepted" and e.get("callback_id") == cb_b_id)
+            assert acc_b["callback_id"] == cb_b_id
+            receiver.stop()
+            receiver = None
+
+            show_b = json.loads(run_cli(initiator_env, ["callbacks", "show", "--callback", cb_b_id]).stdout)
+            ack_key_b = str(uuid.uuid4())
+            proc_b = json.loads(
+                run_cli(
+                    initiator_env,
+                    [
+                        "callbacks",
+                        "ack",
+                        "--callback",
+                        cb_b_id,
+                        "--expected-version",
+                        str(show_b["callback"]["version"]),
+                        "--request-id",
+                        ack_key_b,
+                    ],
+                ).stdout
+            )
+            assert proc_b["state"] == "processing"
+
+            # Unbind AFTER ack committed: committed ack replay MUST still return 200, confirm-reply succeeds,
+            # and rebinding to thread_c MUST NOT create a duplicate callback!
+            run_cli(env, ["callbacks", "unbind", *owner_flags, "--request", req3_id, "--expected-version", "2"])
+            replay_b = json.loads(
+                run_cli(
+                    initiator_env,
+                    [
+                        "callbacks",
+                        "ack",
+                        "--callback",
+                        cb_b_id,
+                        "--expected-version",
+                        str(show_b["callback"]["version"]),
+                        "--request-id",
+                        ack_key_b,
+                    ],
+                ).stdout
+            )
+            assert replay_b["version"] == proc_b["version"]
+            rep_b = json.loads(
+                run_cli(
+                    initiator_env,
+                    ["callbacks", "confirm-reply", "--callback", cb_b_id, "--expected-version", str(proc_b["version"])],
+                ).stdout
+            )
+            assert rep_b["state"] == "replied"
+            b_c = json.loads(
+                run_cli(
+                    env,
+                    ["callbacks", "bind", *owner_flags, "--request", req3_id, "--client", "codex", "--conversation", thread_c],
+                ).stdout
+            )
+            listed_c = json.loads(
+                run_cli(env, ["callbacks", "list", *owner_flags, "--request", req3_id, "--binding", b_c["id"]]).stdout
+            )
+            assert len(listed_c["callbacks"]) == 0, listed_c
 
             ag_after = json.loads(run_cli(env, ["notifications", "binding", *owner_flags, "--request", req1_id]).stdout)
             assert ag_after["client"] == "agterm" and ag_after["delivery_mode"] == "notify_only"

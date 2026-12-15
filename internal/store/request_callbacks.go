@@ -273,7 +273,39 @@ func insertCallbackBindingTx(ctx context.Context, tx *sql.Tx, req domain.Request
 	return b, err
 }
 
+func hasDispatchingCallbackForRequestTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	var exists bool
+	err := tx.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM request_callbacks WHERE request_id=? AND state='dispatching')",
+		requestID).Scan(&exists)
+	return exists, err
+}
+
+func linkSupersededCallbacksToReplacementTx(ctx context.Context, tx *sql.Tx, oldBindingID, newBindingID string) error {
+	_, err := tx.ExecContext(ctx,
+		`UPDATE request_callbacks
+ SET replacement_callback_id = (
+  SELECT r.id FROM request_callbacks r
+  WHERE r.binding_id=? AND r.kind=request_callbacks.kind AND r.source_id=request_callbacks.source_id AND r.state='pending'
+  LIMIT 1
+ )
+ WHERE binding_id=? AND state='superseded' AND replacement_callback_id=''
+   AND EXISTS (
+    SELECT 1 FROM request_callbacks r
+    WHERE r.binding_id=? AND r.kind=request_callbacks.kind AND r.source_id=request_callbacks.source_id AND r.state='pending'
+   )`,
+		newBindingID, oldBindingID, newBindingID)
+	return err
+}
+
 func replaceCallbackBindingTargetTx(ctx context.Context, tx *sql.Tx, req domain.Request, latest domain.CallbackBinding, in PutCallbackBindingInput, now string) (domain.CallbackBinding, error) {
+	dispatching, err := hasDispatchingCallbackForRequestTx(ctx, tx, req.ID)
+	if err != nil {
+		return domain.CallbackBinding{}, err
+	}
+	if dispatching {
+		return domain.CallbackBinding{}, domain.Conflict("cannot change callback binding while a callback attempt is dispatching; wait for the attempt to finish or resolve it to unknown first")
+	}
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE request_callback_bindings SET status='revoked', revoked_at=?, updated_at=? WHERE id=? AND status='active'",
 		now, now, latest.ID); err != nil {
@@ -282,7 +314,7 @@ func replaceCallbackBindingTargetTx(ctx context.Context, tx *sql.Tx, req domain.
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE request_callbacks
  SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
- WHERE binding_id=? AND state='pending'`,
+ WHERE binding_id=? AND state IN ('pending','accepted')`,
 		now, domain.CallbackSupersededBindingChanged, now, latest.ID); err != nil {
 		return domain.CallbackBinding{}, err
 	}
@@ -302,6 +334,13 @@ func applyCallbackBindingPutTx(ctx context.Context, tx *sql.Tx, req domain.Reque
 			}
 		}
 		return replaceCallbackBindingTargetTx(ctx, tx, req, latest, in, now)
+	}
+	dispatching, err := hasDispatchingCallbackForRequestTx(ctx, tx, req.ID)
+	if err != nil {
+		return domain.CallbackBinding{}, err
+	}
+	if dispatching {
+		return domain.CallbackBinding{}, domain.Conflict("cannot change callback binding while a callback attempt is dispatching; wait for the attempt to finish or resolve it to unknown first")
 	}
 	nextVersion := int64(1)
 	if hasLatest {
@@ -352,6 +391,11 @@ func (s *Store) PutCallbackBinding(ctx context.Context, requestID, key string, i
 	if err := materializeLateCallbackBindingTx(ctx, tx, req, binding, now); err != nil {
 		return Result{}, err
 	}
+	if hasLatest && latest.ID != binding.ID {
+		if err := linkSupersededCallbacksToReplacementTx(ctx, tx, latest.ID, binding.ID); err != nil {
+			return Result{}, err
+		}
+	}
 	return commitNotificationResult(ctx, tx, m, 200, binding)
 }
 
@@ -378,8 +422,10 @@ func (s *Store) GetCallbackBinding(ctx context.Context, requestID string) (domai
 	return b, nil
 }
 
-// DeleteCallbackBinding revokes the active callback binding for requestID and
-// supersedes unstarted pending callbacks while preserving accepted/processing/replied/unknown history.
+// DeleteCallbackBinding revokes the active callback binding for requestID
+// (rejecting with 409 while a callback attempt is dispatching) and supersedes
+// pending and unacknowledged accepted callbacks while preserving
+// processing/replied/unknown history.
 func (s *Store) DeleteCallbackBinding(ctx context.Context, requestID, key string, expectedVersion *int64) (Result, error) {
 	if !observerUUID(key) {
 		return Result{}, domain.Invalid("canonical idempotency UUID required")
@@ -418,6 +464,13 @@ func (s *Store) DeleteCallbackBinding(ctx context.Context, requestID, key string
 	if latest.Status != domain.CallbackBindingActive {
 		return Result{}, domain.Conflict("callback binding already revoked")
 	}
+	dispatching, err := hasDispatchingCallbackForRequestTx(ctx, tx, requestID)
+	if err != nil {
+		return Result{}, err
+	}
+	if dispatching {
+		return Result{}, domain.Conflict("cannot revoke callback binding while a callback attempt is dispatching; wait for the attempt to finish or resolve it to unknown first")
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	latest.Status = domain.CallbackBindingRevoked
 	latest.Version++
@@ -431,7 +484,7 @@ func (s *Store) DeleteCallbackBinding(ctx context.Context, requestID, key string
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE request_callbacks
  SET state='superseded', superseded_at=?, superseded_reason=?, version=version+1, updated_at=?
- WHERE binding_id=? AND state='pending'`,
+ WHERE binding_id=? AND state IN ('pending','accepted')`,
 		now, domain.CallbackSupersededBindingRevoked, now, latest.ID); err != nil {
 		return Result{}, err
 	}
@@ -1212,6 +1265,17 @@ func handoffSupersededCallbackToActiveTx(ctx context.Context, tx *sql.Tx, c *dom
 	return err
 }
 
+func checkCallbackBindingStillActiveTx(ctx context.Context, tx *sql.Tx, c domain.RequestCallback) error {
+	b, found, err := loadCallbackBindingByIDTx(ctx, tx, c.BindingID)
+	if err != nil {
+		return err
+	}
+	if !found || b.Status != domain.CallbackBindingActive || b.Client != c.Client || b.ConversationID != c.ConversationID {
+		return domain.Conflict("callback binding is no longer active")
+	}
+	return nil
+}
+
 // AckCallbackProcessing explicitly records that the initiator confirmed starting
 // to process an accepted callback (accepted -> processing, setting processing_confirmed_at).
 func (s *Store) AckCallbackProcessing(ctx context.Context, callbackID, key string, in AckCallbackInput) (Result, error) {
@@ -1248,6 +1312,9 @@ func (s *Store) AckCallbackProcessing(ctx context.Context, callbackID, key strin
 	}
 	if c.SupersededAt != nil {
 		return Result{}, domain.Conflict("callback is already superseded")
+	}
+	if err := checkCallbackBindingStillActiveTx(ctx, tx, c); err != nil {
+		return Result{}, err
 	}
 	active, err := callbackSourceActiveTx(ctx, tx, c)
 	if err != nil {
@@ -1303,6 +1370,14 @@ func (s *Store) ConfirmCallbackReply(ctx context.Context, callbackID, key string
 	}
 	if c.State != domain.CallbackStateProcessing && c.State != domain.CallbackStateAccepted {
 		return Result{}, domain.Conflict("only accepted or processing callbacks can confirm reply")
+	}
+	if c.State == domain.CallbackStateAccepted {
+		if c.SupersededAt != nil {
+			return Result{}, domain.Conflict("callback is already superseded")
+		}
+		if err := checkCallbackBindingStillActiveTx(ctx, tx, c); err != nil {
+			return Result{}, err
+		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	c.State = domain.CallbackStateReplied
