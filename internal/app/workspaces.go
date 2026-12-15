@@ -223,6 +223,18 @@ func (w *RequestWorkspaces) LookupTargetBranchHead(ctx context.Context, projectR
 	return sha, MapWorkspaceAPIError(err)
 }
 
+// ListDeliveryRevisionChangedFiles returns sorted repository-relative paths
+// modified in baseRev..headRev under the project workspace lock.
+func (w *RequestWorkspaces) ListDeliveryRevisionChangedFiles(ctx context.Context, projectRoot, baseRev, headRev string) ([]string, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return nil, MapWorkspaceAPIError(err)
+	}
+	defer unlock()
+	files, err := w.manager.ListRevisionChangedFiles(ctx, projectRoot, baseRev, headRev)
+	return files, MapWorkspaceAPIError(err)
+}
+
 // InspectDeliveryUnitGit performs read-only live Git drift inspection for one
 // delivery unit under the project lock.
 func (w *RequestWorkspaces) InspectDeliveryUnitGit(

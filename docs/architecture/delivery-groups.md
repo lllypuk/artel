@@ -7,13 +7,20 @@
 - **Только локальная подготовка в рабочем режиме.** В [`arteld`](../../cmd/arteld/main.go) сервис [`DeliveryGroupService`](../../internal/app/delivery_groups.go) подключается без внешнего получателя (`target == nil`, `inspector == nil`) и без симуляции проверок (`checkRunner == nil`, `reviewRunner == nil`). Внешняя поставка отключена (`runtime_external_delivery_enabled: false`, `runtime_delivery_scope: "local_verified_git_revision"`). Попытка вызвать внешнюю доставку (`deliver`) или инспекторскую сверку (`reconcile`) в рабочем режиме завершается fail-closed с `HTTP 409 conflict` и нулём внешних вызовов.
 - **Никаких поддельных ссылок и клиентских флагов успеха.** Подтверждённые ссылки (`links`) появляются только после реального подтверждения получателем либо явной ручной сверки владельца (`confirm_succeeded`). Маршрут `POST /acp/v1/delivery-groups/{group}/units/{unit}/verify` и команда `artelctl delivery-groups verify` принимают **только** `expected_version` и отклоняют любые переданные клиентом флаги успеха (`HTTP 400`). При отсутствии настроенного доверенного раннера проверок/ревью юнит честно остаётся в `awaiting_verification`.
 - **Целевая ветка не изменяется.** Все операции подготовки, слияния/cherry-pick и разрешения конфликтов выполняются во временных detached worktree и публикуются атомарно (`git update-ref --no-deref`) исключительно в прямые ветки `artel/delivery/<group-id>/<unit-key>` с откатом при сбое SQLite и защитой от символических ссылок и подмены сторонних веток ([`internal/worktree/delivery_groups.go`](../../internal/worktree/delivery_groups.go)).
-- **Единая модель прав эпика 8 и строгая изоляция грантов.** Политика режимов группировки (`delivery-grouping-policy`) регулирует только форму группировки PR и никогда не выдаёт права на публикацию/PR/слияние/релиз. Права на действия вычисляются динамически как пересечение актуальной политики проекта и сужений **всех** включённых запросов ([`domain.IntersectDeliveryPolicies`](../../internal/domain/delivery_groups.go)). Все маршруты и CLI-команды группировки требуют владельческий токен (`--token-file`); однозапросные гранты координатора и разработчиков (`--agent-file`, `X-Artel-Participant`, `X-Artel-Claim`) отклоняются (`HTTP 401` / код выхода CLI `2`).
+- **Единая модель прав эпика 8 и строгая изоляция грантов.** Политика режимов группировки (`delivery-grouping-policy`) регулирует только форму группировки PR и никогда не выдаёт права на публикацию/PR/слияние/релиз. Права на действия вычисляются динамически как пересечение актуальной политики проекта и сужений **всех** включённых запросов ([`domain.IntersectDeliveryPolicies`](../../internal/domain/delivery_groups.go)). Все маршруты и CLI-команды группировки требуют владельческий токен (`--token-file` / `ARTEL_TOKEN_FILE`); однозапросные гранты координатора и разработчиков (`--agent-file`, `ARTEL_REQUEST_CREDENTIAL_FILE`, `X-Artel-Participant`, `X-Artel-Claim`) отклоняются (`HTTP 401` / код выхода CLI `2`) без неявного перехода к XDG-токену владельца в агентском окружении.
 
-## Задание группы, режимы проекта и объяснённое решение в `auto`
+## Задание группы, режимы проекта и объяснённое решение агента в `auto`
 
-- **Явные границы группы.** Группа создаётся только внутри одного проекта и задаётся либо одной явной целью (`selection_kind: "goal"`, обязательный `goal`), либо явным списком запросов (`selection_kind: "request_list"`). Одновременное выполнение запросов само по себе никогда не связывает их по времени. Зависимости между участниками задаются явно (`depends_on`, в CLI — `--dep <REQ_UUID:DEPENDS_ON_UUID>`) с проверкой отсутствия циклов и вычислением детерминированного порядка `merge_order`.
+- **Явные границы группы (по общей цели без перечисления UUID или по списку).** Группа создаётся только внутри одного проекта:
+  - **По одной явной общей цели (`--selection goal --goal-id <GOAL_ID>` без `--request`):** при постановке запросов владелец привязывает их к общему идентификатору `--delivery-goal-id <GOAL_ID>` (`POST /acp/v1/requests`). При создании группы по `goal_id` хранилище выбирает все запросы **только этого проекта** с точным совпадением `delivery_goal_id` и однократно фиксирует их состав в `delivery_group_members` (последующие запросы с тем же `goal_id` не изменяют созданную группу). Одновременный запуск, сходство текста или случайное совпадение описания `goal` никогда не используются для угадывания состава.
+  - **По явному списку (`--selection request_list --request <UUID> ...`):** явный список запросов одного проекта с опциональными зависимостями `--dep <REQ_UUID:DEPENDS_ON_UUID>`, проверкой отсутствия циклов и детерминированным `merge_order`.
 - **Настройки проекта и уточнение в запросе.** Для проекта задаются `default_mode` и непустой набор `allowed_modes` из `single_pr`, `separate_prs`, `auto` (по умолчанию `default_mode: "auto"`, разрешены все три режима). При создании группы `--mode` уточняет режим в пределах `allowed_modes` проекта; попытка выбрать запрещённый проектом режим отклоняется (`HTTP 409`).
-- **Режим `auto` с обязательным объяснением.** Группа в `auto` стартует в `decision_state: "awaiting_decision"` (подготовка и поставка заблокированы до решения). Решение записывается через `POST /acp/v1/delivery-groups/{group}/decision` (`artelctl delivery-groups decide`) с владельческим токеном (без расширения агентских грантов), с явным источником `decided_by: "agent"` (и опциональным `agent_label`) либо `decided_by: "owner"`, выбранной стратегией (`single_pr`, `separate_prs` или `partitioned` с явным разбиением на юниты) и обязательным непустым объяснением `explanation`. Решение проверяется против актуальных `allowed_modes` проекта.
+- **Режим `auto`: изолированный обмен решением агента без выдачи токенов.** Группа в `auto` стартует в `decision_state: "awaiting_decision"` (подготовка и поставка заблокированы до решения):
+  1. Владелец выгружает самодостаточный пакет задания без секретов и учётных данных (`GET /acp/v1/delivery-groups/{group}/decision-packet` / `artelctl delivery-groups decision-packet --output packet.json`), содержащий `group_id`, `group_version`, `grouping_policy` (с версией и `allowed_modes`), `live_target_head`, состав участников, зависимости, изменённые файлы каждого готового участника (`changed_files`), пересечения файлов (`overlapping_files`) для оценки независимости/отката и детерминированный `packet_digest` (SHA-256).
+  2. Изолированный агент читает **только** пакет задания (без токена владельца и без расширения однозапросных грантов) и формирует структурированный JSON-ответ (`artel.delivery_group_decision_response.v1`) со стратегией (`single_pr`, `separate_prs` или `partitioned`), обязательным объяснением `explanation`, меткой `agent_label` и привязкой к `group_id`, `group_version`, `grouping_policy_version` и `packet_digest`. Без ответа агента группа остаётся в `awaiting_decision`.
+  3. Владелец импортирует ответ (`POST /acp/v1/delivery-groups/{group}/decision/import` / `artelctl delivery-groups decide-import --file response.json`). Сервер заново вычисляет живой пакет и дайджест и атомарно проверяет версии и `allowed_modes` проекта: устаревший (изменилась версия группы, политика проекта или состав/файлы), неполный или запрещённый политикой ответ отклоняется (`HTTP 400`/`409`), оставляя группу в `awaiting_decision`.
+  4. Для явного решения самого владельца служит `POST /acp/v1/delivery-groups/{group}/decision` (`artelctl delivery-groups decide --decided-by owner`); подмена `--decided-by agent` напрямую в `decide` отклоняется (`HTTP 400` / exit `2`).
+  5. **Защита после начала сборки:** после запуска `prepare` (включая состояние `conflict`), записи проверки или начала поставки повторная замена решения транзакционно отклоняется (`HTTP 409`), сохраняя существующие юниты, ветки, доказательства и возможность продолжать с прежней группой.
 - **Частичная готовность и порядок зависимостей.** В `separate_prs` и `partitioned` блокировка запроса Б (`blocked_member`) не задерживает независимый запрос А (`status: "partial_ready"`). Для зависимых юнитов сохраняется строгий топологический `merge_order`: зависимый юнит не может быть поставлен до актуальной готовности и подтверждённой поставки prerequisite-юнита.
 
 ## Живое состояние Git и строгие правила проверок
@@ -32,7 +39,7 @@
 
 ## Основные команды CLI и маршруты HTTP
 
-Контракт всех 16 маршрутов зафиксирован в [`api/openapi.yaml`](../../api/openapi.yaml) и реализован в [`internal/api/delivery_groups.go`](../../internal/api/delivery_groups.go) и [`cmd/artelctl/delivery_groups.go`](../../cmd/artelctl/delivery_groups.go). Все команды требуют `--token-file`:
+Контракт всех 18 маршрутов зафиксирован в [`api/openapi.yaml`](../../api/openapi.yaml) и реализован в [`internal/api/delivery_groups.go`](../../internal/api/delivery_groups.go) и [`cmd/artelctl/delivery_groups.go`](../../cmd/artelctl/delivery_groups.go). Все команды требуют владельческий токен (`--token-file` / `ARTEL_TOKEN_FILE`) и отклоняют `ARTEL_REQUEST_CREDENTIAL_FILE`:
 
 ```sh
 # 1. Просмотр и настройка режимов группировки проекта (не меняет права поставки эпика 8)
@@ -40,16 +47,30 @@ artelctl projects delivery-grouping-policy show --endpoint "$ARTEL_ENDPOINT" --t
 artelctl projects delivery-grouping-policy set --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
   --project "$PROJECT" --expected-version 0 --default-mode auto --allowed-mode auto --allowed-mode separate_prs
 
-# 2. Создание явной группы (по цели или списку запросов одного проекта; зависимости через --dep)
+# 2а. Постановка запросов с общей явной целью и создание группы по цели БЕЗ перечисления --request UUID
+artelctl requests create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --project "$PROJECT" --goal "Задача А" --delivery-goal-id "goal-ab"
+artelctl requests create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --project "$PROJECT" --goal "Задача Б" --delivery-goal-id "goal-ab"
 artelctl delivery-groups create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
-  --project "$PROJECT" --selection goal --goal "Поставка А и Б" \
+  --project "$PROJECT" --selection goal --goal-id "goal-ab" --goal "Поставка А и Б"
+
+# 2б. Либо создание группы явным списком запросов одного проекта с зависимостями --dep
+artelctl delivery-groups create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --project "$PROJECT" --selection request_list \
   --request "$REQ_A" --request "$REQ_B" --dep "$REQ_B:$REQ_A"
 
-# 3. Запись объяснённого решения агента или владельца для режима auto
+# 3а. Решение агента в режиме auto: экспорт пакета без секретов -> изолированный агент -> импорт ответа
+artelctl delivery-groups decision-packet --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --group "$GROUP" --output /tmp/decision-packet.json
+# Изолированный агент читает только /tmp/decision-packet.json и пишет структурированный /tmp/decision-response.json
+artelctl delivery-groups decide-import --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --group "$GROUP" --file /tmp/decision-response.json
+
+# 3б. Либо явное решение владельца для режима auto
 artelctl delivery-groups decide --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
   --group "$GROUP" --expected-version 1 \
-  --decided-by agent --agent-label coordinator \
-  --strategy separate_prs --explanation "Независимо проверяемые изменения; Б зависит от А и идёт вторым"
+  --strategy separate_prs --explanation "Независимо проверяемые изменения; отдельные PR для независимого отката"
 
 # 4. Локальная изолированная подготовка веток artel/delivery/<group-id>/<unit-key>
 artelctl delivery-groups prepare --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --group "$GROUP"

@@ -35,22 +35,24 @@ type CreateDeliveryGroupInput struct {
 	Actor         string                            `json:"-"`
 	ProjectID     string                            `json:"project_id"`
 	SelectionKind domain.DeliveryGroupSelectionKind `json:"selection_kind"`
+	GoalID        string                            `json:"goal_id,omitempty"`
 	Goal          string                            `json:"goal,omitempty"`
 	RequestedMode domain.DeliveryGroupingMode       `json:"requested_mode,omitempty"`
 	TargetBranch  string                            `json:"target_branch,omitempty"`
-	Members       []domain.DeliveryGroupMemberSpec  `json:"members"`
+	Members       []domain.DeliveryGroupMemberSpec  `json:"members,omitempty"`
 }
 
 // RecordDeliveryGroupDecisionInput records an explicit grouping decision (with
 // mandatory explanation) for an auto-mode delivery group within project rules.
 type RecordDeliveryGroupDecisionInput struct {
-	Actor           string                             `json:"-"`
-	ExpectedVersion int64                              `json:"expected_version"`
-	DecidedBy       domain.DeliveryDecisionSource      `json:"decided_by"`
-	AgentLabel      string                             `json:"agent_label,omitempty"`
-	Strategy        domain.DeliveryGroupingStrategy    `json:"strategy"`
-	Explanation     string                             `json:"explanation"`
-	Units           []domain.DeliveryUnitPartitionSpec `json:"units,omitempty"`
+	Actor                         string                             `json:"-"`
+	ExpectedVersion               int64                              `json:"expected_version"`
+	ExpectedGroupingPolicyVersion *int64                             `json:"expected_grouping_policy_version,omitempty"`
+	DecidedBy                     domain.DeliveryDecisionSource      `json:"decided_by"`
+	AgentLabel                    string                             `json:"agent_label,omitempty"`
+	Strategy                      domain.DeliveryGroupingStrategy    `json:"strategy"`
+	Explanation                   string                             `json:"explanation"`
+	Units                         []domain.DeliveryUnitPartitionSpec `json:"units,omitempty"`
 }
 
 // DeliveryGroupPage is a chronological page of delivery groups for a project.
@@ -71,7 +73,7 @@ type DeliveryUnitDeliveryDetail struct {
 
 var deliveryGroupsSchemaQueries = []string{
 	"SELECT project_id,default_mode,allowed_modes_json,version,updated_at FROM project_delivery_group_policies LIMIT 0",
-	"SELECT seq,id,project_id,selection_kind,goal,requested_mode,target_branch,decision_state,resolved_strategy,decision_source,decision_agent_label,decision_explanation,decided_at,version,created_at,updated_at FROM delivery_groups LIMIT 0",
+	"SELECT seq,id,project_id,selection_kind,goal_id,goal,requested_mode,target_branch,decision_state,resolved_strategy,decision_source,decision_agent_label,decision_explanation,decided_at,version,created_at,updated_at FROM delivery_groups LIMIT 0",
 	"SELECT group_id,request_id,position,depends_on_json FROM delivery_group_members LIMIT 0",
 	"SELECT id,group_id,project_id,unit_key,merge_order,depends_on_units_json,target_branch,delivery_branch,base_revision,assembled_revision,assembly_state,assembly_kind,had_conflict,conflict_summary,base_changed,version,created_at,updated_at FROM delivery_units LIMIT 0",
 	"SELECT unit_id,group_id,request_id,position,source_base_revision,source_verified_revision,source_branch,source_review_required,source_review_id FROM delivery_unit_members LIMIT 0",
@@ -84,6 +86,15 @@ func migrateDeliveryGroups(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 20 {
 		if _, err := tx.ExecContext(ctx, deliveryGroupsSchema); err != nil {
 			return fmt.Errorf("upgrade delivery groups schema: %w", err)
+		}
+	}
+	hasGoalID, err := hasColumn(ctx, tx, "delivery_groups", "goal_id")
+	if err != nil {
+		return err
+	}
+	if !hasGoalID {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE delivery_groups ADD COLUMN goal_id TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("upgrade delivery_groups.goal_id: %w", err)
 		}
 	}
 	return requireSchemaQueries(ctx, tx, deliveryGroupsSchemaQueries, "invalid delivery groups schema")
@@ -204,15 +215,8 @@ func validateCreateDeliveryGroupInput(key string, in CreateDeliveryGroupInput) (
 	if !observerUUID(key) {
 		return "", domain.Invalid("canonical idempotency UUID required")
 	}
-	if !domain.ValidDeliveryGroupSelectionKind(in.SelectionKind) {
-		return "", domain.Invalid("selection_kind must be goal or request_list")
-	}
-	goalRequired := in.SelectionKind == domain.DeliveryGroupSelectionGoal
-	if !validResultText(in.Goal, 2048, goalRequired) {
-		if goalRequired {
-			return "", domain.Invalid("non-empty goal required when selection_kind is goal")
-		}
-		return "", domain.Invalid("invalid delivery group goal")
+	if err := validateCreateGroupSelectionAndGoal(in); err != nil {
+		return "", err
 	}
 	if in.RequestedMode != "" && !domain.ValidDeliveryGroupingMode(in.RequestedMode) {
 		return "", domain.Invalid("unsupported requested_mode")
@@ -224,20 +228,49 @@ func validateCreateDeliveryGroupInput(key string, in CreateDeliveryGroupInput) (
 	if !domain.ValidDeliveryBranchName(targetBranch) {
 		return "", domain.Invalid("invalid target_branch name")
 	}
-	for _, m := range in.Members {
+	if len(in.Members) > 0 || in.GoalID == "" {
+		if err := validateCreateGroupMembers(in.Members); err != nil {
+			return "", err
+		}
+	}
+	return targetBranch, nil
+}
+
+func validateCreateGroupSelectionAndGoal(in CreateDeliveryGroupInput) error {
+	if !domain.ValidDeliveryGroupSelectionKind(in.SelectionKind) {
+		return domain.Invalid("selection_kind must be goal or request_list")
+	}
+	if in.GoalID != "" {
+		if in.SelectionKind != domain.DeliveryGroupSelectionGoal {
+			return domain.Invalid("goal_id is only allowed when selection_kind is goal")
+		}
+		if !domain.ValidDeliveryGoalID(in.GoalID) {
+			return domain.Invalid("invalid delivery group goal_id")
+		}
+	}
+	goalRequired := in.SelectionKind == domain.DeliveryGroupSelectionGoal && in.GoalID == ""
+	if !validResultText(in.Goal, 2048, goalRequired) {
+		if goalRequired {
+			return domain.Invalid("non-empty goal or goal_id required when selection_kind is goal")
+		}
+		return domain.Invalid("invalid delivery group goal")
+	}
+	return nil
+}
+
+func validateCreateGroupMembers(members []domain.DeliveryGroupMemberSpec) error {
+	for _, m := range members {
 		if !observerUUID(m.RequestID) {
-			return "", domain.Invalid("canonical member request UUID required")
+			return domain.Invalid("canonical member request UUID required")
 		}
 		for _, dep := range m.DependsOn {
 			if !observerUUID(dep) {
-				return "", domain.Invalid("canonical dependency request UUID required")
+				return domain.Invalid("canonical dependency request UUID required")
 			}
 		}
 	}
-	if _, err := domain.ValidateMemberDependencies(in.Members); err != nil {
-		return "", err
-	}
-	return targetBranch, nil
+	_, err := domain.ValidateMemberDependencies(members)
+	return err
 }
 
 // CreateDeliveryGroup creates an explicit delivery group within one project.
@@ -303,7 +336,11 @@ func insertDeliveryGroupTx(ctx context.Context, tx *sql.Tx, in CreateDeliveryGro
 	if !groupingPolicy.AllowsMode(requestedMode) {
 		return "", domain.Conflict("requested grouping mode is disallowed by project policy")
 	}
-	if err := ensureGroupMembersBelongToProjectTx(ctx, tx, in.ProjectID, in.Members); err != nil {
+	members, err := resolveGroupMembersTx(ctx, tx, in)
+	if err != nil {
+		return "", err
+	}
+	if err := ensureGroupMembersBelongToProjectTx(ctx, tx, in.ProjectID, members); err != nil {
 		return "", err
 	}
 
@@ -315,21 +352,21 @@ func insertDeliveryGroupTx(ctx context.Context, tx *sql.Tx, in CreateDeliveryGro
 	if requestedMode != domain.DeliveryGroupingModeAuto {
 		decisionState = domain.DeliveryGroupDecisionFixed
 		resolvedStrategy = domain.DeliveryGroupingStrategy(requestedMode)
-		planned, err = domain.PlanDeliveryUnits(in.Members, resolvedStrategy, nil)
+		planned, err = domain.PlanDeliveryUnits(members, resolvedStrategy, nil)
 		if err != nil {
 			return "", err
 		}
 	}
 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO delivery_groups(
- id,project_id,selection_kind,goal,requested_mode,target_branch,decision_state,resolved_strategy,
+ id,project_id,selection_kind,goal_id,goal,requested_mode,target_branch,decision_state,resolved_strategy,
  version,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,1,?,?)`,
-		groupID, in.ProjectID, string(in.SelectionKind), in.Goal, string(requestedMode),
+) VALUES(?,?,?,?,?,?,?,?,?,1,?,?)`,
+		groupID, in.ProjectID, string(in.SelectionKind), in.GoalID, in.Goal, string(requestedMode),
 		targetBranch, decisionState, string(resolvedStrategy), now, now); err != nil {
 		return "", err
 	}
-	if err := insertGroupMembersTx(ctx, tx, groupID, in.Members); err != nil {
+	if err := insertGroupMembersTx(ctx, tx, groupID, members); err != nil {
 		return "", err
 	}
 	if len(planned) > 0 {
@@ -338,6 +375,51 @@ func insertDeliveryGroupTx(ctx context.Context, tx *sql.Tx, in CreateDeliveryGro
 		}
 	}
 	return groupID, nil
+}
+
+func resolveGroupMembersTx(ctx context.Context, tx *sql.Tx, in CreateDeliveryGroupInput) ([]domain.DeliveryGroupMemberSpec, error) {
+	if in.GoalID == "" {
+		return in.Members, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM work_requests
+ WHERE project_id=? AND json_extract(record,'$.delivery_goal_id')=?
+ ORDER BY rowid ASC`, in.ProjectID, in.GoalID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	matched := []string{}
+	matchedSet := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		matched = append(matched, id)
+		matchedSet[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(matched) == 0 {
+		return nil, domain.Conflict("no requests explicitly bound to delivery goal_id in this project")
+	}
+	if len(in.Members) == 0 {
+		out := make([]domain.DeliveryGroupMemberSpec, 0, len(matched))
+		for _, id := range matched {
+			out = append(out, domain.DeliveryGroupMemberSpec{RequestID: id})
+		}
+		return out, nil
+	}
+	if len(in.Members) != len(matched) {
+		return nil, domain.Conflict("explicit members list does not match requests bound to delivery goal_id")
+	}
+	for _, m := range in.Members {
+		if !matchedSet[m.RequestID] {
+			return nil, domain.Conflict("explicit member request is not bound to delivery goal_id in this project")
+		}
+	}
+	return in.Members, nil
 }
 
 func insertGroupMembersTx(ctx context.Context, tx *sql.Tx, groupID string, members []domain.DeliveryGroupMemberSpec) error {
@@ -363,6 +445,9 @@ func validateRecordDecisionInput(groupID, key string, in RecordDeliveryGroupDeci
 	}
 	if in.ExpectedVersion < 1 {
 		return domain.Invalid("positive expected_version required")
+	}
+	if in.ExpectedGroupingPolicyVersion != nil && *in.ExpectedGroupingPolicyVersion < 0 {
+		return domain.Invalid("non-negative expected_grouping_policy_version required")
 	}
 	if !domain.ValidDeliveryDecisionSource(in.DecidedBy) {
 		return domain.Invalid("decided_by must be agent or owner")
@@ -449,6 +534,21 @@ func applyDeliveryGroupDecisionTx(ctx context.Context, tx *sql.Tx, groupID strin
 	if existingDeliveries > 0 {
 		return domain.Conflict("cannot replace grouping decision after delivery attempts have started")
 	}
+	var startedUnits int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM delivery_units
+ WHERE group_id=? AND (assembly_state != 'pending' OR delivery_branch != '' OR base_revision != '' OR assembled_revision != '' OR had_conflict = 1)`, groupID).Scan(&startedUnits); err != nil {
+		return err
+	}
+	if startedUnits > 0 {
+		return domain.Conflict("cannot replace grouping decision after unit assembly has started")
+	}
+	var existingVerifications int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM delivery_unit_verifications WHERE unit_id IN (SELECT id FROM delivery_units WHERE group_id=?)", groupID).Scan(&existingVerifications); err != nil {
+		return err
+	}
+	if existingVerifications > 0 {
+		return domain.Conflict("cannot replace grouping decision after unit verification has been recorded")
+	}
 
 	members, err := loadDeliveryGroupMemberSpecsTx(ctx, tx, groupID)
 	if err != nil {
@@ -462,6 +562,9 @@ func applyDeliveryGroupDecisionTx(ctx context.Context, tx *sql.Tx, groupID strin
 	groupingPolicy, err := loadProjectDeliveryGroupingPolicyTx(ctx, tx, group.ProjectID)
 	if err != nil {
 		return err
+	}
+	if in.ExpectedGroupingPolicyVersion != nil && groupingPolicy.Version != *in.ExpectedGroupingPolicyVersion {
+		return domain.Conflict("project grouping policy changed since decision packet was created")
 	}
 	hasCombined, hasMultiple := plannedUnitShapes(planned)
 	if !groupingPolicy.AllowsAutoOutcome(hasCombined, hasMultiple) {
@@ -526,7 +629,7 @@ func (s *Store) ListDeliveryGroups(ctx context.Context, projectID string, after 
 	if err := tx.QueryRowContext(ctx, "SELECT instance_id FROM metadata WHERE id=1").Scan(&instanceID); err != nil {
 		return DeliveryGroupPage{}, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT seq,id,project_id,selection_kind,goal,requested_mode,target_branch,
+	rows, err := tx.QueryContext(ctx, `SELECT seq,id,project_id,selection_kind,goal_id,goal,requested_mode,target_branch,
  decision_state,resolved_strategy,decision_source,decision_agent_label,decision_explanation,decided_at,
  version,created_at,updated_at
  FROM delivery_groups
@@ -1162,7 +1265,7 @@ func extractUnitConfirmedLinks(deliveries []domain.DeliveryUnitDelivery) []domai
 }
 
 func loadDeliveryGroupTx(ctx context.Context, tx *sql.Tx, groupID string) (domain.DeliveryGroup, error) {
-	row := tx.QueryRowContext(ctx, `SELECT seq,id,project_id,selection_kind,goal,requested_mode,target_branch,
+	row := tx.QueryRowContext(ctx, `SELECT seq,id,project_id,selection_kind,goal_id,goal,requested_mode,target_branch,
  decision_state,resolved_strategy,decision_source,decision_agent_label,decision_explanation,decided_at,
  version,created_at,updated_at
  FROM delivery_groups WHERE id=?`, groupID)
@@ -1178,7 +1281,7 @@ func scanDeliveryGroup(r rowScanner) (domain.DeliveryGroup, error) {
 	var selKind, reqMode, strategy, decSource string
 	var decidedAt sql.NullString
 	err := r.Scan(
-		&g.Seq, &g.ID, &g.ProjectID, &selKind, &g.Goal, &reqMode, &g.TargetBranch,
+		&g.Seq, &g.ID, &g.ProjectID, &selKind, &g.GoalID, &g.Goal, &reqMode, &g.TargetBranch,
 		&g.DecisionState, &strategy, &decSource, &g.DecisionAgentLabel, &g.DecisionExplanation, &decidedAt,
 		&g.Version, &g.CreatedAt, &g.UpdatedAt,
 	)

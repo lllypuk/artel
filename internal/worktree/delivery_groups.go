@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -125,6 +126,39 @@ func (m Manager) LookupTargetBranchHead(ctx context.Context, projectRoot, target
 		return "", fmt.Errorf("%w: target branch %s not found", ErrInvalidRepository, targetBranch)
 	}
 	return sha, nil
+}
+
+// ListRevisionChangedFiles returns the sorted unique list of repository-relative
+// file paths changed in baseRev..headRev without mutating repository state.
+func (m Manager) ListRevisionChangedFiles(ctx context.Context, projectRoot, baseRev, headRev string) ([]string, error) {
+	if err := validateProjectRootPath(projectRoot); err != nil {
+		return nil, err
+	}
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	if err != nil {
+		return nil, err
+	}
+	if !validSHAForFormat(baseRev, repo.objectFormat) || !validSHAForFormat(headRev, repo.objectFormat) {
+		return nil, fmt.Errorf("%w: invalid revision for diff", ErrInvalidInput)
+	}
+	out, _, err := gitRunDelivery(ctx, defaultGitTimeout, projectRoot, "", "diff", "--name-only", "-z", baseRev+".."+headRev)
+	if err != nil {
+		return nil, fmt.Errorf("%w: cannot inspect changed files", ErrInvalidRepository)
+	}
+	files := []string{}
+	seen := map[string]bool{}
+	for _, raw := range bytes.Split(out, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		path := string(raw)
+		if !seen[path] {
+			seen[path] = true
+			files = append(files, path)
+		}
+	}
+	slices.Sort(files)
+	return files, nil
 }
 
 // InspectDeliveryUnitGit performs read-only inspection of live target and

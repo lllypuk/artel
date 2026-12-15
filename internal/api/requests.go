@@ -21,7 +21,7 @@ type requestRoute struct {
 }
 
 var requestRoutes = []requestRoute{
-	{"POST", "", "create", "project_id goal", "delivery_limit"},
+	{"POST", "", "create", "project_id goal", "delivery_limit delivery_goal_id"},
 	{"GET", "", "list", "", ""},
 	{"GET", "/{request}", "show", "", ""},
 	{"POST", "/{request}/start", "start", "", ""},

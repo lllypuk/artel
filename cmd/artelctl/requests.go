@@ -22,7 +22,7 @@ type requestCommand struct{ method, path, fields string }
 // Placeholders use the matching CLI flag. Fields name JSON body or GET query
 // parameters. Repeated --option and --depends-on preserve argument order.
 var requestCommands = map[string]requestCommand{
-	"create":         {"POST", "", "project_id goal"},
+	"create":         {"POST", "", "project_id goal delivery_goal_id"},
 	"list":           {"GET", "", "project_id after limit"},
 	"show":           {"GET", "/{request}", ""},
 	"start":          {"POST", "/{request}/start", ""},

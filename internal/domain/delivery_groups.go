@@ -1,6 +1,9 @@
 package domain
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -86,6 +89,9 @@ const (
 	DeliveryGroupStatusCompleted        = "completed"
 
 	DefaultDeliveryTargetBranch = "main"
+
+	DeliveryGroupDecisionPacketSchema   = "artel.delivery_group_decision_packet.v1"
+	DeliveryGroupDecisionResponseSchema = "artel.delivery_group_decision_response.v1"
 )
 
 // AllDeliveryGroupingModes returns the canonical ordering of grouping modes.
@@ -133,6 +139,23 @@ func ValidDeliveryDecisionSource(source DeliveryDecisionSource) bool {
 // Git assembly outcome.
 func ValidDeliveryUnitAssemblyOutcome(outcome DeliveryUnitAssemblyOutcome) bool {
 	return outcome == DeliveryUnitAssemblyOutcomeAssembled || outcome == DeliveryUnitAssemblyOutcomeConflict
+}
+
+// ValidDeliveryGoalID validates an explicit, project-scoped shared delivery
+// goal identifier attached to requests (accepts canonical UUIDs and lowercase
+// slug identifiers up to 128 bytes without whitespace or control characters).
+func ValidDeliveryGoalID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for i, r := range id {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		isSep := r == '-' || r == '_' || r == '.'
+		if !isAlphaNum && (!isSep || i == 0) {
+			return false
+		}
+	}
+	return true
 }
 
 // AuthorizeDeliveryGroupActor enforces strict single-request grant isolation:
@@ -777,6 +800,7 @@ type DeliveryGroup struct {
 	ID                  string                     `json:"id"`
 	ProjectID           string                     `json:"project_id"`
 	SelectionKind       DeliveryGroupSelectionKind `json:"selection_kind"`
+	GoalID              string                     `json:"goal_id,omitempty"`
 	Goal                string                     `json:"goal,omitempty"`
 	RequestedMode       DeliveryGroupingMode       `json:"requested_mode"`
 	TargetBranch        string                     `json:"target_branch"`
@@ -1056,6 +1080,102 @@ func rollupDeliveryUnitStates(units []DeliveryUnitDetail) (deliveryGroupStatusCo
 		}
 	}
 	return c, blocking
+}
+
+// DeliveryGroupDecisionPacketMember carries read-only, secret-free evidence
+// for one member request so an isolated agent can evaluate coupling,
+// independence, rollbackability, and dependencies without credentials.
+type DeliveryGroupDecisionPacketMember struct {
+	RequestID        string   `json:"request_id"`
+	RequestState     string   `json:"request_state"`
+	Readiness        string   `json:"readiness"`
+	BlockedReason    string   `json:"blocked_reason,omitempty"`
+	DependsOn        []string `json:"depends_on"`
+	BaseRevision     string   `json:"base_revision,omitempty"`
+	VerifiedRevision string   `json:"verified_revision,omitempty"`
+	Branch           string   `json:"branch,omitempty"`
+	ReviewRequired   bool     `json:"review_required"`
+	ReviewSatisfied  bool     `json:"review_satisfied"`
+	ChangedFiles     []string `json:"changed_files"`
+}
+
+// DeliveryGroupFileOverlap identifies a repository path modified by two or more
+// ready member requests in the same delivery group.
+type DeliveryGroupFileOverlap struct {
+	Path       string   `json:"path"`
+	RequestIDs []string `json:"request_ids"`
+}
+
+// DeliveryGroupDecisionPacket is a self-contained, credential-free task packet
+// exported by the owner for an isolated agent to decide an auto-mode grouping
+// strategy within live project rules.
+type DeliveryGroupDecisionPacket struct {
+	SchemaVersion    string                              `json:"schema_version"`
+	PacketDigest     string                              `json:"packet_digest"`
+	GroupID          string                              `json:"group_id"`
+	GroupVersion     int64                               `json:"group_version"`
+	ProjectID        string                              `json:"project_id"`
+	SelectionKind    DeliveryGroupSelectionKind          `json:"selection_kind"`
+	GoalID           string                              `json:"goal_id,omitempty"`
+	Goal             string                              `json:"goal,omitempty"`
+	TargetBranch     string                              `json:"target_branch"`
+	LiveTargetHead   string                              `json:"live_target_head"`
+	GroupingPolicy   ProjectDeliveryGroupingPolicy       `json:"grouping_policy"`
+	Permissions      EffectiveDeliveryGroupPermissions   `json:"permissions"`
+	Members          []DeliveryGroupDecisionPacketMember `json:"members"`
+	OverlappingFiles []DeliveryGroupFileOverlap          `json:"overlapping_files"`
+}
+
+// DeliveryGroupDecisionResponse is the structured decision produced by an
+// isolated agent from a DeliveryGroupDecisionPacket and imported by the owner.
+type DeliveryGroupDecisionResponse struct {
+	SchemaVersion         string                      `json:"schema_version"`
+	GroupID               string                      `json:"group_id"`
+	GroupVersion          int64                       `json:"group_version"`
+	GroupingPolicyVersion int64                       `json:"grouping_policy_version"`
+	PacketDigest          string                      `json:"packet_digest"`
+	AgentLabel            string                      `json:"agent_label"`
+	Strategy              DeliveryGroupingStrategy    `json:"strategy"`
+	Explanation           string                      `json:"explanation"`
+	Units                 []DeliveryUnitPartitionSpec `json:"units,omitempty"`
+}
+
+// ComputeDeliveryGroupDecisionPacketDigest returns the deterministic SHA-256
+// hex digest binding an agent decision response to the exact group version,
+// project grouping policy, target head, members, revisions, and changed files.
+func ComputeDeliveryGroupDecisionPacketDigest(p DeliveryGroupDecisionPacket) string {
+	binding := struct {
+		SchemaVersion         string                              `json:"schema_version"`
+		GroupID               string                              `json:"group_id"`
+		GroupVersion          int64                               `json:"group_version"`
+		ProjectID             string                              `json:"project_id"`
+		SelectionKind         DeliveryGroupSelectionKind          `json:"selection_kind"`
+		GoalID                string                              `json:"goal_id,omitempty"`
+		TargetBranch          string                              `json:"target_branch"`
+		LiveTargetHead        string                              `json:"live_target_head"`
+		GroupingPolicyVersion int64                               `json:"grouping_policy_version"`
+		DefaultMode           DeliveryGroupingMode                `json:"default_mode"`
+		AllowedModes          []DeliveryGroupingMode              `json:"allowed_modes"`
+		Members               []DeliveryGroupDecisionPacketMember `json:"members"`
+		OverlappingFiles      []DeliveryGroupFileOverlap          `json:"overlapping_files"`
+	}{
+		SchemaVersion:         p.SchemaVersion,
+		GroupID:               p.GroupID,
+		GroupVersion:          p.GroupVersion,
+		ProjectID:             p.ProjectID,
+		SelectionKind:         p.SelectionKind,
+		GoalID:                p.GoalID,
+		TargetBranch:          p.TargetBranch,
+		LiveTargetHead:        p.LiveTargetHead,
+		GroupingPolicyVersion: p.GroupingPolicy.Version,
+		DefaultMode:           p.GroupingPolicy.DefaultMode,
+		AllowedModes:          p.GroupingPolicy.AllowedModes,
+		Members:               p.Members,
+		OverlappingFiles:      p.OverlappingFiles,
+	}
+	raw, _ := json.Marshal(binding)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func classifyDeliveryUnitDeliveries(c *deliveryGroupStatusCounts, deliveries []DeliveryUnitDelivery) bool {

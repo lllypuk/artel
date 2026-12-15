@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -26,27 +29,29 @@ Commands:
   set   Update allowed PR grouping modes and default mode via PUT /v1/projects/{id}/delivery-grouping-policy (--project UUID, --expected-version N, --default-mode single_pr|separate_prs|auto, --allowed-mode ...)
 
 Notes:
-  - Owner-only: requires --token-file; agent grants are rejected.
+  - Owner-only: requires owner credential (--token-file / ARTEL_TOKEN_FILE); agent grants (--agent-file or ARTEL_REQUEST_CREDENTIAL_FILE) are rejected.
   - Grouping policy controls PR grouping modes only; external delivery permissions remain governed by projects delivery-policy (local-only by default).`
 
-const deliveryGroupsUsage = `Usage: artelctl delivery-groups <create|list|show|git|decide|prepare|unit|verify|deliver|delivery|resolve|reconcile> [flags]
+const deliveryGroupsUsage = `Usage: artelctl delivery-groups <create|list|show|git|decision-packet|decide|decide-import|prepare|unit|verify|deliver|delivery|resolve|reconcile> [flags]
 
 Commands:
-  create     Create an explicit PR delivery group for one project via POST /acp/v1/projects/{project}/delivery-groups
-  list       List delivery groups for one project via GET /acp/v1/projects/{project}/delivery-groups
-  show       Inspect live delivery group state, Git drift, checks, merge order, SHAs, and confirmed links (--format json|text)
-  git        Inspect read-only live Git target and delivery branch drift via GET /acp/v1/delivery-groups/{group}/git
-  decide     Record an explained agent or owner grouping decision for an auto-mode group via POST /acp/v1/delivery-groups/{group}/decision
-  prepare    Run isolated local Git preparation for a group or one unit (--unit UUID, --expected-version N, [--resolved-revision SHA])
-  unit       Inspect live state and Git drift of one PR unit via GET /acp/v1/delivery-groups/{group}/units/{unit}
-  verify     Trigger trusted daemon-side unit verification via POST /acp/v1/delivery-groups/{group}/units/{unit}/verify (accepts no client success flags)
-  deliver    Run delivery gate for a group or one unit (fails closed in local-only mode without an external target)
-  delivery   Inspect one durable unit delivery record, attempts, and recovery guide
-  resolve    Manually reconcile an unknown unit delivery outcome (confirm_succeeded|confirm_not_applied)
-  reconcile  Run read-only inspector reconciliation for unknown unit deliveries in a group
+  create           Create an explicit PR delivery group for one project via POST /acp/v1/projects/{project}/delivery-groups (--goal-id without --request, or explicit --request list)
+  list             List delivery groups for one project via GET /acp/v1/projects/{project}/delivery-groups
+  show             Inspect live delivery group state, Git drift, checks, merge order, SHAs, and confirmed links (--format json|text)
+  git              Inspect read-only live Git target and delivery branch drift via GET /acp/v1/delivery-groups/{group}/git
+  decision-packet  Export a credential-free, digest-bound task packet for an isolated agent to decide an auto-mode group
+  decide           Record an explicit owner grouping decision for an auto-mode group via POST /acp/v1/delivery-groups/{group}/decision
+  decide-import    Import an isolated agent's structured decision response via POST /acp/v1/delivery-groups/{group}/decision/import
+  prepare          Run isolated local Git preparation for a group or one unit (--unit UUID, --expected-version N, [--resolved-revision SHA])
+  unit             Inspect live state and Git drift of one PR unit via GET /acp/v1/delivery-groups/{group}/units/{unit}
+  verify           Trigger trusted daemon-side unit verification via POST /acp/v1/delivery-groups/{group}/units/{unit}/verify (accepts no client success flags)
+  deliver          Run delivery gate for a group or one unit (fails closed in local-only mode without an external target)
+  delivery         Inspect one durable unit delivery record, attempts, and recovery guide
+  resolve          Manually reconcile an unknown unit delivery outcome (confirm_succeeded|confirm_not_applied)
+  reconcile        Run read-only inspector reconciliation for unknown unit deliveries in a group
 
 Notes:
-  - Owner-only: requires --token-file; single-request agent grants (--agent-file) are never accepted.
+  - Owner-only: requires owner credential (--token-file / ARTEL_TOKEN_FILE); agent grants (--agent-file or ARTEL_REQUEST_CREDENTIAL_FILE) are never accepted and never fall back to XDG owner tokens.
   - Output is machine-readable JSON on stdout by default (show also supports --format text).
   - Run "artelctl delivery-groups COMMAND --help" for command flags.`
 
@@ -71,16 +76,18 @@ type deliveryGroupCLIOptions struct {
 	defaultMode      string
 	allowedModes     stringSliceFlag
 	selectionKind    string
+	goalID           string
 	goal             string
 	requestedMode    string
 	targetBranch     string
 	memberRequests   stringSliceFlag
 	memberDeps       stringSliceFlag
 	decidedBy        string
-	agentLabel       string
 	strategy         string
 	explanation      string
 	partitionUnits   stringSliceFlag
+	outputFile       string
+	responseFile     string
 	resolvedRevision string
 	action           string
 	baseRevision     string
@@ -124,8 +131,12 @@ func deliveryGroupsCmd(args []string, out, errOut io.Writer) int {
 		return runDeliveryGroupShow(args[1:], out, errOut)
 	case "git":
 		return runDeliveryGroupGit(args[1:], out, errOut)
+	case "decision-packet":
+		return runDeliveryGroupDecisionPacket(args[1:], out, errOut)
 	case "decide":
 		return runDeliveryGroupDecide(args[1:], out, errOut)
+	case "decide-import":
+		return runDeliveryGroupDecideImport(args[1:], out, errOut)
 	case "prepare":
 		return runDeliveryGroupPrepare(args[1:], out, errOut)
 	case "unit":
@@ -177,10 +188,25 @@ func parseDeliveryGroupFlags(fs *flag.FlagSet, args []string, opts *deliveryGrou
 			opts.hasExpectedVer = true
 		}
 	})
+	if strings.TrimSpace(os.Getenv("ARTEL_REQUEST_CREDENTIAL_FILE")) != "" {
+		return false, "owner credential required; ARTEL_REQUEST_CREDENTIAL_FILE is not permitted for delivery group commands"
+	}
 	if local.Endpoint(opts.endpoint) != nil {
 		return false, "invalid loopback endpoint"
 	}
 	return false, ""
+}
+
+func loadDeliveryGroupOwnerToken(tokenPath string) (string, error) {
+	if strings.TrimSpace(os.Getenv("ARTEL_REQUEST_CREDENTIAL_FILE")) != "" {
+		return "", errors.New("owner credential required; ARTEL_REQUEST_CREDENTIAL_FILE is not permitted")
+	}
+	if strings.TrimSpace(tokenPath) == "" {
+		if envToken := strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE")); envToken != "" {
+			tokenPath = envToken
+		}
+	}
+	return loadOwnerProjectToken(tokenPath)
 }
 
 func runProjectGroupingPolicyShow(args []string, out, errOut io.Writer) int {
@@ -199,7 +225,7 @@ func runProjectGroupingPolicyShow(args []string, out, errOut io.Writer) int {
 	if !validCanonicalID(opts.projectID) {
 		return projectsFail(errOut, 2, "valid --project UUID required")
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return projectsFail(errOut, 1, err.Error())
 	}
@@ -253,7 +279,7 @@ func runProjectGroupingPolicySet(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return projectsFail(errOut, 2, err.Error())
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return projectsFail(errOut, 1, err.Error())
 	}
@@ -282,10 +308,11 @@ func runDeliveryGroupCreate(args []string, out, errOut io.Writer) int {
 	)
 	fs.StringVar(&opts.projectID, "project", "", "project UUID (required)")
 	fs.StringVar(&opts.selectionKind, "selection", "", "group boundary kind (goal|request_list)")
-	fs.StringVar(&opts.goal, "goal", "", "explicit group goal (required when --selection goal)")
+	fs.StringVar(&opts.goalID, "goal-id", "", "explicit shared delivery_goal_id selecting project requests without listing --request UUIDs (only with --selection goal)")
+	fs.StringVar(&opts.goal, "goal", "", "explicit group goal description (required when --selection goal without --goal-id)")
 	fs.StringVar(&opts.requestedMode, "mode", "", "optional mode override within project bounds (single_pr|separate_prs|auto)")
 	fs.StringVar(&opts.targetBranch, "target-branch", "", "target Git branch (default main)")
-	fs.Var(&opts.memberRequests, "request", "member request UUID (repeatable, at least one required)")
+	fs.Var(&opts.memberRequests, "request", "member request UUID (repeatable; optional when --goal-id selects members)")
 	fs.Var(&opts.memberDeps, "dep", "dependency REQ_UUID:DEPENDS_ON_UUID within this group (repeatable)")
 	fs.StringVar(&opts.requestKey, "request-id", "", "idempotency UUID for safe retry")
 	if help, msg := parseDeliveryGroupFlags(fs, args, &opts, out); help {
@@ -307,13 +334,18 @@ func runDeliveryGroupCreate(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return deliveryGroupFail(errOut, 2, err.Error())
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
 	payload := map[string]any{
 		"selection_kind": selectionKind,
-		"members":        members,
+	}
+	if opts.goalID != "" {
+		payload["goal_id"] = opts.goalID
+	}
+	if len(members) > 0 {
+		payload["members"] = members
 	}
 	if opts.goal != "" {
 		payload["goal"] = opts.goal
@@ -336,36 +368,66 @@ func runDeliveryGroupCreate(args []string, out, errOut io.Writer) int {
 }
 
 func buildCreateGroupInput(opts *deliveryGroupCLIOptions) (domain.DeliveryGroupSelectionKind, []domain.DeliveryGroupMemberSpec, error) {
+	selection, err := resolveCreateGroupSelection(opts)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(opts.memberRequests) == 0 {
+		if opts.goalID != "" {
+			if len(opts.memberDeps) > 0 {
+				return "", nil, errors.New("--dep requires explicit --request UUIDs")
+			}
+			return selection, nil, nil
+		}
+		return "", nil, errors.New("at least one --request UUID is required (or specify --goal-id)")
+	}
+	members, err := parseCreateGroupMembers(opts.memberRequests, opts.memberDeps)
+	if err != nil {
+		return "", nil, err
+	}
+	return selection, members, nil
+}
+
+func resolveCreateGroupSelection(opts *deliveryGroupCLIOptions) (domain.DeliveryGroupSelectionKind, error) {
 	selection := domain.DeliveryGroupSelectionKind(opts.selectionKind)
 	if selection == "" {
-		if strings.TrimSpace(opts.goal) != "" {
+		if opts.goalID != "" || strings.TrimSpace(opts.goal) != "" {
 			selection = domain.DeliveryGroupSelectionGoal
 		} else {
 			selection = domain.DeliveryGroupSelectionRequestList
 		}
 	}
 	if !domain.ValidDeliveryGroupSelectionKind(selection) {
-		return "", nil, errors.New("invalid --selection (expected goal or request_list)")
+		return "", errors.New("invalid --selection (expected goal or request_list)")
 	}
-	if selection == domain.DeliveryGroupSelectionGoal && strings.TrimSpace(opts.goal) == "" {
-		return "", nil, errors.New("--goal is required when --selection is goal")
+	if opts.goalID != "" {
+		if selection != domain.DeliveryGroupSelectionGoal {
+			return "", errors.New("--goal-id is only allowed when --selection is goal")
+		}
+		if !domain.ValidDeliveryGoalID(opts.goalID) {
+			return "", errors.New("invalid --goal-id")
+		}
 	}
-	if len(opts.memberRequests) == 0 {
-		return "", nil, errors.New("at least one --request UUID is required")
+	if selection == domain.DeliveryGroupSelectionGoal && opts.goalID == "" && strings.TrimSpace(opts.goal) == "" {
+		return "", errors.New("--goal-id or --goal is required when --selection is goal")
 	}
-	depsByReq := make(map[string][]string, len(opts.memberRequests))
-	for _, rawDep := range opts.memberDeps {
+	return selection, nil
+}
+
+func parseCreateGroupMembers(rawRequests, rawDeps []string) ([]domain.DeliveryGroupMemberSpec, error) {
+	depsByReq := make(map[string][]string, len(rawRequests))
+	for _, rawDep := range rawDeps {
 		parts := strings.Split(rawDep, ":")
 		if len(parts) != 2 || !validCanonicalID(parts[0]) || !validCanonicalID(parts[1]) {
-			return "", nil, errors.New("invalid --dep (expected REQUEST_UUID:DEPENDS_ON_UUID)")
+			return nil, errors.New("invalid --dep (expected REQUEST_UUID:DEPENDS_ON_UUID)")
 		}
 		depsByReq[parts[0]] = append(depsByReq[parts[0]], parts[1])
 	}
-	members := make([]domain.DeliveryGroupMemberSpec, 0, len(opts.memberRequests))
-	known := make(map[string]bool, len(opts.memberRequests))
-	for _, reqID := range opts.memberRequests {
+	members := make([]domain.DeliveryGroupMemberSpec, 0, len(rawRequests))
+	known := make(map[string]bool, len(rawRequests))
+	for _, reqID := range rawRequests {
 		if !validCanonicalID(reqID) {
-			return "", nil, errors.New("valid canonical UUID required for --request")
+			return nil, errors.New("valid canonical UUID required for --request")
 		}
 		known[reqID] = true
 		members = append(members, domain.DeliveryGroupMemberSpec{
@@ -375,13 +437,13 @@ func buildCreateGroupInput(opts *deliveryGroupCLIOptions) (domain.DeliveryGroupS
 	}
 	for reqID := range depsByReq {
 		if !known[reqID] {
-			return "", nil, errors.New("--dep references a request not listed via --request")
+			return nil, errors.New("--dep references a request not listed via --request")
 		}
 	}
 	if _, err := domain.ValidateMemberDependencies(members); err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	return selection, members, nil
+	return members, nil
 }
 
 func runDeliveryGroupList(args []string, out, errOut io.Writer) int {
@@ -405,7 +467,7 @@ func runDeliveryGroupList(args []string, out, errOut io.Writer) int {
 	if opts.after < 0 || opts.limit < 1 || opts.limit > 100 {
 		return deliveryGroupFail(errOut, 2, "invalid --after or --limit")
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -451,7 +513,7 @@ func runDeliveryGroupShow(args []string, out, errOut io.Writer) int {
 	if !validOutputFormat(opts.format) {
 		return deliveryGroupFail(errOut, 2, "invalid --format (expected json or text)")
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -485,7 +547,7 @@ func runDeliveryGroupGit(args []string, out, errOut io.Writer) int {
 	if !validCanonicalID(opts.groupID) {
 		return deliveryGroupFail(errOut, 2, "valid --group UUID required")
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -500,17 +562,125 @@ func runDeliveryGroupGit(args []string, out, errOut io.Writer) int {
 	return printOutput(out, strings.TrimSpace(string(raw)))
 }
 
+func runDeliveryGroupDecisionPacket(args []string, out, errOut io.Writer) int {
+	var opts deliveryGroupCLIOptions
+	fs := newDeliveryGroupFlagSet(
+		"artelctl delivery-groups decision-packet",
+		&opts,
+		"Owner-only: export a credential-free, digest-bound task packet for an isolated agent to decide an auto-mode delivery group.",
+	)
+	fs.StringVar(&opts.groupID, "group", "", "delivery group UUID (required)")
+	fs.StringVar(&opts.outputFile, "output", "", "optional local file path to write the packet JSON (mode 0600)")
+	if help, msg := parseDeliveryGroupFlags(fs, args, &opts, out); help {
+		return 0
+	} else if msg != "" {
+		return deliveryGroupFail(errOut, 2, msg)
+	}
+	if !validCanonicalID(opts.groupID) {
+		return deliveryGroupFail(errOut, 2, "valid --group UUID required")
+	}
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
+	if err != nil {
+		return deliveryGroupFail(errOut, 1, err.Error())
+	}
+	var packet domain.DeliveryGroupDecisionPacket
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/acp/v1/delivery-groups/"+opts.groupID+"/decision-packet", "", deliveryGroupClientTimeout, nil, &packet)
+	if err != nil {
+		return deliveryGroupFail(errOut, 1, formatProjectError(err, "", false))
+	}
+	if packet.GroupID != opts.groupID || packet.SchemaVersion != domain.DeliveryGroupDecisionPacketSchema || len(packet.PacketDigest) != 64 {
+		return deliveryGroupFail(errOut, 1, "invalid API response")
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if opts.outputFile != "" {
+		if err := os.WriteFile(opts.outputFile, append([]byte(trimmed), '\n'), 0o600); err != nil {
+			return deliveryGroupFail(errOut, 1, "cannot write decision packet file")
+		}
+	}
+	return printOutput(out, trimmed)
+}
+
+func runDeliveryGroupDecideImport(args []string, out, errOut io.Writer) int {
+	var opts deliveryGroupCLIOptions
+	fs := newDeliveryGroupFlagSet(
+		"artelctl delivery-groups decide-import",
+		&opts,
+		"Owner-only: import an isolated agent's structured grouping decision response bound to an exported decision packet.",
+	)
+	fs.StringVar(&opts.groupID, "group", "", "delivery group UUID (required)")
+	fs.StringVar(&opts.responseFile, "file", "", "path to the agent decision response JSON file (required)")
+	fs.StringVar(&opts.requestKey, "request-id", "", "idempotency UUID for safe retry")
+	if help, msg := parseDeliveryGroupFlags(fs, args, &opts, out); help {
+		return 0
+	} else if msg != "" {
+		return deliveryGroupFail(errOut, 2, msg)
+	}
+	if !validCanonicalID(opts.groupID) {
+		return deliveryGroupFail(errOut, 2, "valid --group UUID required")
+	}
+	if strings.TrimSpace(opts.responseFile) == "" {
+		return deliveryGroupFail(errOut, 2, "--file is required")
+	}
+	resp, err := readAgentDecisionResponseFile(opts.responseFile, opts.groupID)
+	if err != nil {
+		return deliveryGroupFail(errOut, 2, err.Error())
+	}
+	key, err := resultKey(opts.requestKey)
+	if err != nil {
+		return deliveryGroupFail(errOut, 2, err.Error())
+	}
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
+	if err != nil {
+		return deliveryGroupFail(errOut, 1, err.Error())
+	}
+	var detail domain.DeliveryGroupDetail
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/acp/v1/delivery-groups/"+opts.groupID+"/decision/import", key, deliveryGroupClientTimeout, resp, &detail)
+	if err != nil {
+		return deliveryGroupFail(errOut, 1, formatProjectError(err, key, false))
+	}
+	if detail.Group.ID != opts.groupID {
+		return deliveryGroupFail(errOut, 1, "invalid mutation receipt; retry with --request-id "+key)
+	}
+	return printCommittedResult(out, errOut, "delivery-groups", strings.TrimSpace(string(raw)), detail.Group.ID, key)
+}
+
+func readAgentDecisionResponseFile(path, groupID string) (domain.DeliveryGroupDecisionResponse, error) {
+	// #nosec G304 -- Owner explicitly provides the local agent decision response file path.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return domain.DeliveryGroupDecisionResponse{}, errors.New("cannot read agent decision response file")
+	}
+	if len(data) == 0 || len(data) > 256*1024 {
+		return domain.DeliveryGroupDecisionResponse{}, errors.New("agent decision response file is empty or exceeds limit")
+	}
+	var resp domain.DeliveryGroupDecisionResponse
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&resp); err != nil || dec.Decode(new(any)) != io.EOF {
+		return domain.DeliveryGroupDecisionResponse{}, errors.New("invalid agent decision response JSON")
+	}
+	if resp.SchemaVersion != domain.DeliveryGroupDecisionResponseSchema {
+		return domain.DeliveryGroupDecisionResponse{}, errors.New("unsupported agent decision response schema_version")
+	}
+	if resp.GroupID != groupID {
+		return domain.DeliveryGroupDecisionResponse{}, errors.New("agent decision response group_id does not match --group")
+	}
+	if strings.TrimSpace(resp.AgentLabel) == "" || strings.TrimSpace(resp.Explanation) == "" || !domain.ValidDeliveryGroupingStrategy(resp.Strategy) {
+		return domain.DeliveryGroupDecisionResponse{}, errors.New("incomplete agent decision response (agent_label, strategy, explanation required)")
+	}
+	return resp, nil
+}
+
 func runDeliveryGroupDecide(args []string, out, errOut io.Writer) int {
 	var opts deliveryGroupCLIOptions
 	fs := newDeliveryGroupFlagSet(
 		"artelctl delivery-groups decide",
 		&opts,
-		"Owner-only: record an explained agent or owner grouping decision for an auto-mode group.",
+		"Owner-only: record an explicit owner grouping decision for an auto-mode group (use decision-packet + decide-import for agent decisions).",
 	)
 	fs.StringVar(&opts.groupID, "group", "", "delivery group UUID (required)")
 	fs.Int64Var(&opts.expectedVersion, "expected-version", 0, "current group version (required)")
-	fs.StringVar(&opts.decidedBy, "decided-by", "", "decision source (agent|owner)")
-	fs.StringVar(&opts.agentLabel, "agent-label", "", "optional agent label (only when --decided-by agent)")
+	fs.StringVar(&opts.decidedBy, "decided-by", string(domain.DeliveryDecisionSourceOwner), "decision source (owner only; use decision-packet + decide-import for agent decisions)")
 	fs.StringVar(&opts.strategy, "strategy", "", "resolved grouping strategy (single_pr|separate_prs|partitioned)")
 	fs.StringVar(&opts.explanation, "explanation", "", "mandatory explanation of the grouping decision")
 	fs.Var(&opts.partitionUnits, "unit", "explicit unit partition [KEY=]REQ1,REQ2,... (repeatable, only for --strategy partitioned)")
@@ -528,7 +698,7 @@ func runDeliveryGroupDecide(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return deliveryGroupFail(errOut, 2, err.Error())
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -551,11 +721,8 @@ func buildDecisionPayload(opts *deliveryGroupCLIOptions) (store.RecordDeliveryGr
 		return store.RecordDeliveryGroupDecisionInput{}, errors.New("positive --expected-version required")
 	}
 	decidedBy := domain.DeliveryDecisionSource(opts.decidedBy)
-	if !domain.ValidDeliveryDecisionSource(decidedBy) {
-		return store.RecordDeliveryGroupDecisionInput{}, errors.New("valid --decided-by required (agent|owner)")
-	}
-	if decidedBy == domain.DeliveryDecisionSourceOwner && opts.agentLabel != "" {
-		return store.RecordDeliveryGroupDecisionInput{}, errors.New("--agent-label is only allowed when --decided-by is agent")
+	if decidedBy != domain.DeliveryDecisionSourceOwner {
+		return store.RecordDeliveryGroupDecisionInput{}, errors.New("decide records owner decisions only; use decision-packet and decide-import for agent decisions")
 	}
 	strategy := domain.DeliveryGroupingStrategy(opts.strategy)
 	if !domain.ValidDeliveryGroupingStrategy(strategy) {
@@ -571,7 +738,6 @@ func buildDecisionPayload(opts *deliveryGroupCLIOptions) (store.RecordDeliveryGr
 	return store.RecordDeliveryGroupDecisionInput{
 		ExpectedVersion: opts.expectedVersion,
 		DecidedBy:       decidedBy,
-		AgentLabel:      opts.agentLabel,
 		Strategy:        strategy,
 		Explanation:     opts.explanation,
 		Units:           units,
@@ -634,7 +800,7 @@ func runDeliveryGroupPrepare(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return deliveryGroupFail(errOut, 2, err.Error())
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -690,7 +856,7 @@ func runDeliveryGroupUnitShow(args []string, out, errOut io.Writer) int {
 	if !validCanonicalID(opts.groupID) || !validCanonicalID(opts.unitID) {
 		return deliveryGroupFail(errOut, 2, "valid --group and --unit UUIDs required")
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -731,7 +897,7 @@ func runDeliveryGroupUnitVerify(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return deliveryGroupFail(errOut, 2, err.Error())
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -776,7 +942,7 @@ func runDeliveryGroupDeliver(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return deliveryGroupFail(errOut, 2, err.Error())
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -834,7 +1000,7 @@ func runDeliveryGroupDeliveryShow(args []string, out, errOut io.Writer) int {
 	if !validCanonicalID(opts.groupID) || !validCanonicalID(opts.unitID) || !validCanonicalID(opts.deliveryID) {
 		return deliveryGroupFail(errOut, 2, "valid --group, --unit, and --delivery UUIDs required")
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -888,7 +1054,7 @@ func runDeliveryGroupDeliveryResolve(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return deliveryGroupFail(errOut, 2, err.Error())
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -932,7 +1098,7 @@ func runDeliveryGroupReconcile(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return deliveryGroupFail(errOut, 2, err.Error())
 	}
-	token, err := loadOwnerProjectToken(opts.tokenPath)
+	token, err := loadDeliveryGroupOwnerToken(opts.tokenPath)
 	if err != nil {
 		return deliveryGroupFail(errOut, 1, err.Error())
 	}
@@ -955,6 +1121,9 @@ func formatDeliveryGroupText(detail domain.DeliveryGroupDetail) string {
 		fmt.Sprintf("Project: %s | Selection: %s | Mode: %s | Status: %s", g.ProjectID, g.SelectionKind, g.RequestedMode, detail.Status),
 		fmt.Sprintf("Target branch: %s | Mode allowed now: %t", sanitizeOutcomeInline(g.TargetBranch), detail.ModeAllowedNow),
 	)
+	if g.GoalID != "" {
+		lines = append(lines, "Goal ID: "+sanitizeOutcomeInline(g.GoalID))
+	}
 	if g.Goal != "" {
 		lines = append(lines, "Goal: "+sanitizeOutcomeInline(g.Goal))
 	}

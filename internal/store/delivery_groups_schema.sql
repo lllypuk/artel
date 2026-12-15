@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS delivery_groups (
  id TEXT NOT NULL UNIQUE,
  project_id TEXT NOT NULL REFERENCES projects(id),
  selection_kind TEXT NOT NULL CHECK(selection_kind IN ('goal','request_list')),
+ goal_id TEXT NOT NULL DEFAULT '',
  goal TEXT NOT NULL DEFAULT '',
  requested_mode TEXT NOT NULL CHECK(requested_mode IN ('single_pr','separate_prs','auto')),
  target_branch TEXT NOT NULL,

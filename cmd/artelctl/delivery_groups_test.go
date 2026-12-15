@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"os"
@@ -175,12 +176,16 @@ func setupDeliveryGroupsCLIFixture(t *testing.T, withTestTarget, withVerifier bo
 	}
 }
 
-func (f *deliveryGroupsCLIFixture) createAcceptedRequest(goal, fileName, content string) (reqID, rev string) {
+func (f *deliveryGroupsCLIFixture) createAcceptedRequestWithGoalID(goal, goalID, fileName, content string) (reqID, rev string) {
 	f.t.Helper()
-	req := mustCLIJSON[domain.Request](f.t, 0,
+	createArgs := []string{
 		"requests", "create", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
 		"--project", f.projectID, "--goal", goal,
-	)
+	}
+	if goalID != "" {
+		createArgs = append(createArgs, "--delivery-goal-id", goalID)
+	}
+	req := mustCLIJSON[domain.Request](f.t, 0, createArgs...)
 	coordFile := filepath.Join(f.privateDir, "coord-"+req.ID+".grant")
 	code, _, stderr := runCLI("requests", "credential", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
 		"--request", req.ID, "--participant", "coordinator", "--output", coordFile)
@@ -221,6 +226,40 @@ func (f *deliveryGroupsCLIFixture) createAcceptedRequest(goal, fileName, content
 	return req.ID, rev
 }
 
+func (f *deliveryGroupsCLIFixture) createAcceptedRequest(goal, fileName, content string) (reqID, rev string) {
+	return f.createAcceptedRequestWithGoalID(goal, "", fileName, content)
+}
+
+func runCLIIsolatedTestAgent(t *testing.T, packetPath, responsePath string) {
+	t.Helper()
+	// #nosec G304 -- Test helper reads and writes test-owned temp paths.
+	raw, err := os.ReadFile(packetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var packet domain.DeliveryGroupDecisionPacket
+	if err := json.Unmarshal(raw, &packet); err != nil {
+		t.Fatal(err)
+	}
+	resp := domain.DeliveryGroupDecisionResponse{
+		SchemaVersion:         domain.DeliveryGroupDecisionResponseSchema,
+		GroupID:               packet.GroupID,
+		GroupVersion:          packet.GroupVersion,
+		GroupingPolicyVersion: packet.GroupingPolicy.Version,
+		PacketDigest:          packet.PacketDigest,
+		AgentLabel:            "cli-isolated-agent",
+		Strategy:              domain.DeliveryGroupingStrategySeparatePRs,
+		Explanation:           "Disjoint files allow separate PRs with independent rollback",
+	}
+	out, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(responsePath, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Observable failure: CLI accepts --agent-file on owner-only grouping commands,
 // shows stale readiness in JSON or --format text after base drift, fails to
 // sanitize ANSI sequences in --format text, or pretends external delivery
@@ -228,12 +267,54 @@ func (f *deliveryGroupsCLIFixture) createAcceptedRequest(goal, fileName, content
 func TestDeliveryGroupsCLILocalOnlyLiveGitDriftAndAuth(t *testing.T) {
 	f := setupDeliveryGroupsCLIFixture(t, false, false)
 	baseMain := runDeliveryPolicyGit(t, f.repo, "rev-parse", "refs/heads/main")
-	reqA, _ := f.createAcceptedRequest("Feature A", "a.txt", "alpha\n")
-	reqB, _ := f.createAcceptedRequest("Feature B", "b.txt", "beta\n")
+	reqA, _ := f.createAcceptedRequestWithGoalID("Feature A", "cli-goal-ab", "a.txt", "alpha\n")
+	reqB, _ := f.createAcceptedRequestWithGoalID("Feature B", "cli-goal-ab", "b.txt", "beta\n")
 
 	assertDeliveryGroupsCLIAuthAndPolicy(t, f)
-	groupID, unitAID := prepareCLIDependentGroup(t, f, reqA, reqB)
+	assertCLIEnvAgentRejectsXDGOwnerFallback(t, f)
+	groupID, unitAID := prepareCLIGoalAndIsolatedAgentGroup(t, f, reqA, reqB)
 	assertCLILocalOnlyFailClosedAndDrift(t, f, groupID, unitAID, baseMain)
+}
+
+// Observable failure: In an agent environment with ARTEL_REQUEST_CREDENTIAL_FILE
+// set, omitting --token-file falls back to the XDG owner token in HOME instead
+// of refusing owner-only delivery group commands.
+func assertCLIEnvAgentRejectsXDGOwnerFallback(t *testing.T, f *deliveryGroupsCLIFixture) {
+	t.Helper()
+	isoHome := t.TempDir()
+	xdgConfig := filepath.Join(isoHome, ".config")
+	artelCfg := filepath.Join(xdgConfig, "artel")
+	if err := os.MkdirAll(artelCfg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G304 -- Test copies test-owned token file into isolated temp HOME.
+	ownerBytes, err := os.ReadFile(f.tokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G703 -- Test writes into a test-owned temporary directory created by t.TempDir.
+	if err := os.WriteFile(filepath.Join(artelCfg, "local-owner.token"), ownerBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", isoHome)
+	t.Setenv("XDG_CONFIG_HOME", xdgConfig)
+	t.Setenv("ARTEL_TOKEN_FILE", "")
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", filepath.Join(f.privateDir, "agent.grant"))
+
+	if code, _, stderr := runCLI("projects", "delivery-grouping-policy", "show", "--endpoint", f.endpoint, "--project", f.projectID); code != 2 || !strings.Contains(stderr, "ARTEL_REQUEST_CREDENTIAL_FILE") {
+		t.Fatalf("expected exit 2 refusing ARTEL_REQUEST_CREDENTIAL_FILE on grouping policy, got code=%d stderr=%q", code, stderr)
+	}
+	if code, _, stderr := runCLI("delivery-groups", "list", "--endpoint", f.endpoint, "--project", f.projectID); code != 2 || !strings.Contains(stderr, "ARTEL_REQUEST_CREDENTIAL_FILE") {
+		t.Fatalf("expected exit 2 refusing ARTEL_REQUEST_CREDENTIAL_FILE on delivery-groups, got code=%d stderr=%q", code, stderr)
+	}
+
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	pol := mustCLIJSON[domain.ProjectDeliveryGroupingPolicy](t, 0,
+		"projects", "delivery-grouping-policy", "show", "--endpoint", f.endpoint, "--project", f.projectID,
+	)
+	if pol.ProjectID != f.projectID {
+		t.Fatalf("expected owner XDG lookup to succeed without agent env, got %+v", pol)
+	}
 }
 
 func assertDeliveryGroupsCLIAuthAndPolicy(t *testing.T, f *deliveryGroupsCLIFixture) {
@@ -263,24 +344,44 @@ func assertDeliveryGroupsCLIAuthAndPolicy(t *testing.T, f *deliveryGroupsCLIFixt
 	}
 }
 
-func prepareCLIDependentGroup(t *testing.T, f *deliveryGroupsCLIFixture, reqA, reqB string) (groupID, unitAID string) {
+func prepareCLIGoalAndIsolatedAgentGroup(t *testing.T, f *deliveryGroupsCLIFixture, reqA, reqB string) (groupID, unitAID string) {
 	t.Helper()
+	// Create group purely by shared --goal-id WITHOUT passing any --request UUIDs.
 	group := mustCLIJSON[domain.DeliveryGroupDetail](t, 0,
 		"delivery-groups", "create", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
-		"--project", f.projectID, "--selection", "goal", "--goal", "Ship \x1b[31mA+B\x1b[0m",
-		"--request", reqA, "--request", reqB, "--dep", reqB+":"+reqA,
+		"--project", f.projectID, "--selection", "goal", "--goal-id", "cli-goal-ab",
+		"--goal", "Ship \x1b[31mA+B\x1b[0m",
 	)
-	if group.Status != domain.DeliveryGroupStatusAwaitingDecision {
-		t.Fatalf("expected awaiting_decision, got %s", group.Status)
+	if group.Status != domain.DeliveryGroupStatusAwaitingDecision || len(group.Members) != 2 ||
+		group.Members[0].RequestID != reqA || group.Members[1].RequestID != reqB {
+		t.Fatalf("expected awaiting_decision with goal_id members [%s,%s], got status=%s members=%+v",
+			reqA, reqB, group.Status, group.Members)
 	}
-	group = mustCLIJSON[domain.DeliveryGroupDetail](t, 0,
-		"delivery-groups", "decide", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
-		"--group", group.Group.ID, "--expected-version", "1",
-		"--decided-by", "agent", "--agent-label", "coordinator",
-		"--strategy", "separate_prs", "--explanation", "Ship B after A in separate PRs",
+	if code, _, _ := runCLI("delivery-groups", "decide", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--group", group.Group.ID, "--expected-version", "1", "--decided-by", "agent",
+		"--strategy", "separate_prs", "--explanation", "forged"); code != 2 {
+		t.Fatalf("expected exit 2 for forged --decided-by agent on decide, got %d", code)
+	}
+
+	packetPath := filepath.Join(f.privateDir, "decision-packet.json")
+	responsePath := filepath.Join(f.privateDir, "decision-response.json")
+	packet := mustCLIJSON[domain.DeliveryGroupDecisionPacket](t, 0,
+		"delivery-groups", "decision-packet", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--group", group.Group.ID, "--output", packetPath,
 	)
-	if group.Group.DecisionState != domain.DeliveryGroupDecisionDecided || len(group.Units) != 2 {
-		t.Fatalf("unexpected decided group: %+v", group)
+	if len(packet.Members) != 2 || len(packet.PacketDigest) != 64 {
+		t.Fatalf("unexpected exported decision packet: %+v", packet)
+	}
+	runCLIIsolatedTestAgent(t, packetPath, responsePath)
+
+	group = mustCLIJSON[domain.DeliveryGroupDetail](t, 0,
+		"delivery-groups", "decide-import", "--endpoint", f.endpoint, "--token-file", f.tokenFile,
+		"--group", group.Group.ID, "--file", responsePath,
+	)
+	if group.Group.DecisionState != domain.DeliveryGroupDecisionDecided ||
+		group.Group.DecisionSource != domain.DeliveryDecisionSourceAgent ||
+		group.Group.DecisionAgentLabel != "cli-isolated-agent" || len(group.Units) != 2 {
+		t.Fatalf("unexpected decided group after import: %+v", group)
 	}
 	prep := mustCLIJSON[app.PrepareDeliveryGroupReport](t, 0,
 		"delivery-groups", "prepare", "--endpoint", f.endpoint, "--token-file", f.tokenFile, "--group", group.Group.ID,

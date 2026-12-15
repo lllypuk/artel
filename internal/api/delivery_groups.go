@@ -65,8 +65,14 @@ func mountDeliveryGroups(mux *http.ServeMux, s *store.Store, svc *app.DeliveryGr
 	mux.HandleFunc("GET /acp/v1/delivery-groups/{group}/git", func(w http.ResponseWriter, r *http.Request) {
 		handleGetDeliveryGroupGit(w, r, svc)
 	})
+	mux.HandleFunc("GET /acp/v1/delivery-groups/{group}/decision-packet", func(w http.ResponseWriter, r *http.Request) {
+		handleGetDeliveryGroupDecisionPacket(w, r, svc)
+	})
 	mux.HandleFunc("POST /acp/v1/delivery-groups/{group}/decision", func(w http.ResponseWriter, r *http.Request) {
 		handleRecordDeliveryGroupDecision(w, r, s)
+	})
+	mux.HandleFunc("POST /acp/v1/delivery-groups/{group}/decision/import", func(w http.ResponseWriter, r *http.Request) {
+		handleImportDeliveryGroupDecision(w, r, svc)
 	})
 	mux.HandleFunc("POST /acp/v1/delivery-groups/{group}/prepare", func(w http.ResponseWriter, r *http.Request) {
 		handlePrepareDeliveryGroup(w, r, svc)
@@ -291,8 +297,8 @@ func handleCreateDeliveryGroup(w http.ResponseWriter, r *http.Request, s *store.
 		return
 	}
 	var in store.CreateDeliveryGroupInput
-	allowed := []string{"selection_kind", "goal", "requested_mode", "target_branch", "members"}
-	required := []string{"selection_kind", "members"}
+	allowed := []string{"selection_kind", "goal_id", "goal", "requested_mode", "target_branch", "members"}
+	required := []string{"selection_kind"}
 	memberSchema := nestedArrayObjectSchema{
 		field:    "members",
 		allowed:  []string{"request_id", "depends_on"},
@@ -341,6 +347,23 @@ func handleGetDeliveryGroupGit(w http.ResponseWriter, r *http.Request, svc *app.
 	sendJSONValue(w, insp, err)
 }
 
+func handleGetDeliveryGroupDecisionPacket(w http.ResponseWriter, r *http.Request, svc *app.DeliveryGroupService) {
+	if !requireDeliveryGroupOwnerNoQuery(w, r) {
+		return
+	}
+	groupID := r.PathValue("group")
+	if !validCanonicalNonNilUUID(groupID) {
+		publicError(w, domain.Invalid("canonical group UUID required"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+
+	packet, err := svc.BuildDecisionPacket(ctx, domain.RequestOwner, groupID)
+	sendJSONValue(w, packet, err)
+}
+
 func handleRecordDeliveryGroupDecision(w http.ResponseWriter, r *http.Request, s *store.Store) {
 	m, ok := requireDeliveryGroupOwnerMutation(w, r)
 	if !ok {
@@ -362,9 +385,47 @@ func handleRecordDeliveryGroupDecision(w http.ResponseWriter, r *http.Request, s
 	if !decodeStrictDeliveryJSON(w, r, &in, allowed, required, unitSchema) {
 		return
 	}
+	if in.DecidedBy != domain.DeliveryDecisionSourceOwner {
+		publicError(w, domain.Invalid("agent decisions must be imported from a verified decision packet via /decision/import"))
+		return
+	}
 	in.Actor = domain.RequestOwner
 	res, err := s.RecordDeliveryGroupDecision(r.Context(), groupID, m.Key, in)
 	sendStoreResult(w, res, err)
+}
+
+func handleImportDeliveryGroupDecision(w http.ResponseWriter, r *http.Request, svc *app.DeliveryGroupService) {
+	m, ok := requireDeliveryGroupOwnerMutation(w, r)
+	if !ok {
+		return
+	}
+	groupID := r.PathValue("group")
+	if !validCanonicalNonNilUUID(groupID) {
+		publicError(w, domain.Invalid("canonical group UUID required"))
+		return
+	}
+	var resp domain.DeliveryGroupDecisionResponse
+	allowed := []string{"schema_version", "group_id", "group_version", "grouping_policy_version", "packet_digest", "agent_label", "strategy", "explanation", "units"}
+	required := []string{"schema_version", "group_id", "group_version", "grouping_policy_version", "packet_digest", "agent_label", "strategy", "explanation"}
+	unitSchema := nestedArrayObjectSchema{
+		field:    "units",
+		allowed:  []string{"unit_key", "request_ids"},
+		required: []string{"request_ids"},
+	}
+	if !decodeStrictDeliveryJSON(w, r, &resp, allowed, required, unitSchema) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
+
+	updated, err := svc.ImportAgentDecision(ctx, app.ImportDeliveryGroupDecisionInput{
+		Actor:          domain.RequestOwner,
+		GroupID:        groupID,
+		IdempotencyKey: m.Key,
+		Response:       resp,
+	})
+	sendJSONValue(w, updated, err)
 }
 
 func handlePrepareDeliveryGroup(w http.ResponseWriter, r *http.Request, svc *app.DeliveryGroupService) {

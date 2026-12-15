@@ -50,6 +50,7 @@ type RequestInput struct {
 	Recommendation  string                       `json:"recommendation,omitempty"`
 	Scope           string                       `json:"scope,omitempty"`
 	Choice          string                       `json:"choice,omitempty"`
+	DeliveryGoalID  string                       `json:"delivery_goal_id,omitempty"`
 	DeliveryLimit   *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
 }
 
@@ -192,6 +193,8 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 		query = "SELECT count(*) FROM pragma_table_info('acp_assignments') WHERE name=?"
 	case "acp_turns":
 		query = "SELECT count(*) FROM pragma_table_info('acp_turns') WHERE name=?"
+	case "delivery_groups":
+		query = "SELECT count(*) FROM pragma_table_info('delivery_groups') WHERE name=?"
 	default:
 		return false, errors.New("unknown table")
 	}
@@ -516,6 +519,9 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 	if !observerUUID(in.ProjectID) || !validResultText(in.Goal, 16384, true) {
 		return nil, domain.Invalid("project and goal required")
 	}
+	if in.DeliveryGoalID != "" && !domain.ValidDeliveryGoalID(in.DeliveryGoalID) {
+		return nil, domain.Invalid("invalid delivery_goal_id")
+	}
 	if err := t.writableProject(in.ProjectID); err != nil {
 		return nil, err
 	}
@@ -527,6 +533,7 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 		ID:             uuid.NewV4().String(),
 		ProjectID:      in.ProjectID,
 		Goal:           in.Goal,
+		DeliveryGoalID: in.DeliveryGoalID,
 		State:          "todo",
 		Coordinator:    domain.Coordinator,
 		ReviewRequired: mode == domain.ReviewModeRevmux,

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -382,6 +383,218 @@ type ReconcileDeliveryOutcome struct {
 type ReconcileDeliveryGroupReport struct {
 	Group      domain.DeliveryGroupDetail `json:"group"`
 	Reconciled []ReconcileDeliveryOutcome `json:"reconciled"`
+}
+
+// ImportDeliveryGroupDecisionInput imports an isolated agent's structured
+// decision response bound to an exported DeliveryGroupDecisionPacket.
+type ImportDeliveryGroupDecisionInput struct {
+	Actor          string
+	GroupID        string
+	IdempotencyKey string
+	Response       domain.DeliveryGroupDecisionResponse
+}
+
+// BuildDecisionPacket exports a credential-free, version- and digest-bound task
+// packet for an isolated agent to decide an auto-mode delivery group's strategy
+// within live project rules without owner tokens or expanded grants.
+func (s *DeliveryGroupService) BuildDecisionPacket(ctx context.Context, actor, groupID string) (domain.DeliveryGroupDecisionPacket, error) {
+	if err := domain.AuthorizeDeliveryGroupActor(actor); err != nil {
+		return domain.DeliveryGroupDecisionPacket{}, err
+	}
+	if !validCanonicalUUID(groupID) {
+		return domain.DeliveryGroupDecisionPacket{}, domain.Invalid("canonical group UUID required")
+	}
+	detail, projectRoot, err := s.store.DeliveryGroupWorkspaceContext(ctx, groupID)
+	if err != nil {
+		return domain.DeliveryGroupDecisionPacket{}, err
+	}
+	if err := validateGroupEligibleForDecisionPacket(detail); err != nil {
+		return domain.DeliveryGroupDecisionPacket{}, err
+	}
+	liveTargetHead, err := s.workspaces.LookupTargetBranchHead(ctx, projectRoot, detail.Group.TargetBranch)
+	if err != nil {
+		return domain.DeliveryGroupDecisionPacket{}, err
+	}
+
+	members := make([]domain.DeliveryGroupDecisionPacketMember, 0, len(detail.Members))
+	fileOwners := map[string][]string{}
+	for _, m := range detail.Members {
+		files := []string{}
+		if m.Readiness == domain.DeliveryMemberReadinessReady && m.BaseRevision != "" && m.VerifiedRevision != "" {
+			listed, diffErr := s.workspaces.ListDeliveryRevisionChangedFiles(ctx, projectRoot, m.BaseRevision, m.VerifiedRevision)
+			if diffErr != nil {
+				return domain.DeliveryGroupDecisionPacket{}, diffErr
+			}
+			files = listed
+			for _, f := range files {
+				fileOwners[f] = append(fileOwners[f], m.RequestID)
+			}
+		}
+		deps := append([]string{}, m.DependsOn...)
+		if deps == nil {
+			deps = []string{}
+		}
+		members = append(members, domain.DeliveryGroupDecisionPacketMember{
+			RequestID:        m.RequestID,
+			RequestState:     m.RequestState,
+			Readiness:        m.Readiness,
+			BlockedReason:    m.BlockedReason,
+			DependsOn:        deps,
+			BaseRevision:     m.BaseRevision,
+			VerifiedRevision: m.VerifiedRevision,
+			Branch:           m.Branch,
+			ReviewRequired:   m.ReviewRequired,
+			ReviewSatisfied:  m.ReviewSatisfied,
+			ChangedFiles:     files,
+		})
+	}
+	overlaps := buildOverlappingFiles(fileOwners)
+	packet := domain.DeliveryGroupDecisionPacket{
+		SchemaVersion:    domain.DeliveryGroupDecisionPacketSchema,
+		GroupID:          detail.Group.ID,
+		GroupVersion:     detail.Group.Version,
+		ProjectID:        detail.Group.ProjectID,
+		SelectionKind:    detail.Group.SelectionKind,
+		GoalID:           detail.Group.GoalID,
+		Goal:             detail.Group.Goal,
+		TargetBranch:     detail.Group.TargetBranch,
+		LiveTargetHead:   liveTargetHead,
+		GroupingPolicy:   detail.GroupingPolicy,
+		Permissions:      detail.Permissions,
+		Members:          members,
+		OverlappingFiles: overlaps,
+	}
+	packet.PacketDigest = domain.ComputeDeliveryGroupDecisionPacketDigest(packet)
+	return packet, nil
+}
+
+// ImportAgentDecision validates an isolated agent's structured response against
+// the live DeliveryGroupDecisionPacket (group version, grouping policy version,
+// target head, members, and digest) and atomically records it under the live
+// project policy rules. Stale, incomplete, or disallowed responses are rejected
+// without altering the group.
+func (s *DeliveryGroupService) ImportAgentDecision(ctx context.Context, in ImportDeliveryGroupDecisionInput) (domain.DeliveryGroupDetail, error) {
+	if err := validateImportAgentDecisionInput(in); err != nil {
+		return domain.DeliveryGroupDetail{}, err
+	}
+	resp := in.Response
+	polVer := resp.GroupingPolicyVersion
+	storeIn := store.RecordDeliveryGroupDecisionInput{
+		Actor:                         in.Actor,
+		ExpectedVersion:               resp.GroupVersion,
+		ExpectedGroupingPolicyVersion: &polVer,
+		DecidedBy:                     domain.DeliveryDecisionSourceAgent,
+		AgentLabel:                    resp.AgentLabel,
+		Strategy:                      resp.Strategy,
+		Explanation:                   resp.Explanation,
+		Units:                         resp.Units,
+	}
+
+	curDetail, err := s.store.DeliveryGroupDetail(ctx, in.GroupID)
+	if err != nil {
+		return domain.DeliveryGroupDetail{}, err
+	}
+	if curDetail.Group.Version != resp.GroupVersion {
+		// Allow exact idempotent retry of an already-committed import before rejecting stale versions.
+		res, replayErr := s.store.RecordDeliveryGroupDecision(ctx, in.GroupID, in.IdempotencyKey, storeIn)
+		if replayErr != nil {
+			return domain.DeliveryGroupDetail{}, replayErr
+		}
+		var replayed domain.DeliveryGroupDetail
+		if err := json.Unmarshal(res.Body, &replayed); err != nil {
+			return domain.DeliveryGroupDetail{}, err
+		}
+		return s.enrichGroupWithLiveGit(ctx, in.Actor, replayed), nil
+	}
+
+	livePacket, err := s.BuildDecisionPacket(ctx, in.Actor, in.GroupID)
+	if err != nil {
+		return domain.DeliveryGroupDetail{}, err
+	}
+	if resp.GroupingPolicyVersion != livePacket.GroupingPolicy.Version || resp.PacketDigest != livePacket.PacketDigest {
+		return domain.DeliveryGroupDetail{}, domain.Conflict("agent decision response is stale or does not match current group decision packet")
+	}
+
+	res, err := s.store.RecordDeliveryGroupDecision(ctx, in.GroupID, in.IdempotencyKey, storeIn)
+	if err != nil {
+		return domain.DeliveryGroupDetail{}, err
+	}
+	var updated domain.DeliveryGroupDetail
+	if err := json.Unmarshal(res.Body, &updated); err != nil {
+		return domain.DeliveryGroupDetail{}, err
+	}
+	return s.enrichGroupWithLiveGit(ctx, in.Actor, updated), nil
+}
+
+func validateGroupEligibleForDecisionPacket(detail domain.DeliveryGroupDetail) error {
+	if detail.Group.RequestedMode != domain.DeliveryGroupingModeAuto {
+		return domain.Conflict("decision packet is only available for auto-mode delivery groups")
+	}
+	if !detail.GroupingPolicy.AllowsMode(domain.DeliveryGroupingModeAuto) {
+		return domain.Conflict("auto grouping mode is currently disallowed by project grouping policy")
+	}
+	for _, u := range detail.Units {
+		if len(u.Deliveries) > 0 {
+			return domain.Conflict("cannot export decision packet after delivery attempts have started")
+		}
+		if u.Unit.AssemblyState != domain.DeliveryUnitAssemblyPending || u.Unit.DeliveryBranch != "" ||
+			u.Unit.BaseRevision != "" || u.Unit.AssembledRevision != "" || u.Unit.HadConflict {
+			return domain.Conflict("cannot export decision packet after unit assembly has started")
+		}
+		if len(u.Verifications) > 0 {
+			return domain.Conflict("cannot export decision packet after unit verification has been recorded")
+		}
+	}
+	return nil
+}
+
+func validateImportAgentDecisionInput(in ImportDeliveryGroupDecisionInput) error {
+	if err := domain.AuthorizeDeliveryGroupActor(in.Actor); err != nil {
+		return err
+	}
+	if !validCanonicalUUID(in.GroupID) || !validCanonicalUUID(in.IdempotencyKey) {
+		return domain.Invalid("canonical group and idempotency UUIDs required")
+	}
+	r := in.Response
+	if r.SchemaVersion != domain.DeliveryGroupDecisionResponseSchema {
+		return domain.Invalid("unsupported agent decision response schema_version")
+	}
+	if r.GroupID != in.GroupID {
+		return domain.Invalid("agent decision response group_id does not match target group")
+	}
+	if r.GroupVersion < 1 || r.GroupingPolicyVersion < 0 {
+		return domain.Invalid("valid group_version and grouping_policy_version required")
+	}
+	if len(r.PacketDigest) != 64 {
+		return domain.Invalid("valid 64-hex packet_digest required")
+	}
+	if strings.TrimSpace(r.AgentLabel) == "" {
+		return domain.Invalid("non-empty agent_label required in agent decision response")
+	}
+	if !domain.ValidDeliveryGroupingStrategy(r.Strategy) {
+		return domain.Invalid("unsupported grouping strategy")
+	}
+	if strings.TrimSpace(r.Explanation) == "" {
+		return domain.Invalid("non-empty explanation required in agent decision response")
+	}
+	return nil
+}
+
+func buildOverlappingFiles(fileOwners map[string][]string) []domain.DeliveryGroupFileOverlap {
+	out := []domain.DeliveryGroupFileOverlap{}
+	for path, reqs := range fileOwners {
+		if len(reqs) < 2 {
+			continue
+		}
+		out = append(out, domain.DeliveryGroupFileOverlap{
+			Path:       path,
+			RequestIDs: append([]string{}, reqs...),
+		})
+	}
+	slices.SortFunc(out, func(a, b domain.DeliveryGroupFileOverlap) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out
 }
 
 // ShowGroup returns the full live view of a delivery group, enriching stored

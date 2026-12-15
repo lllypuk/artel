@@ -178,10 +178,14 @@ func (e *apiDeliveryGroupEnv) ownerDo(method, path, body, key string, wantStatus
 	return doAPIRequestWithAuth(e.t, e.handler, method, path, body, key, deliveryTestOwnerToken, "", wantStatus)
 }
 
-func (e *apiDeliveryGroupEnv) createAcceptedRequest(goal, fileName, content string) (reqID, rev string) {
+func (e *apiDeliveryGroupEnv) createAcceptedRequestWithGoalID(goal, goalID, fileName, content string) (reqID, rev string) {
 	e.t.Helper()
-	createBody := e.ownerDo(http.MethodPost, "/acp/v1/requests",
-		`{"project_id":"`+e.projectID+`","goal":"`+goal+`"}`, uuid.NewV4().String(), 200)
+	payload := map[string]any{"project_id": e.projectID, "goal": goal}
+	if goalID != "" {
+		payload["delivery_goal_id"] = goalID
+	}
+	rawPayload, _ := json.Marshal(payload)
+	createBody := e.ownerDo(http.MethodPost, "/acp/v1/requests", string(rawPayload), uuid.NewV4().String(), 200)
 	var req domain.Request
 	if err := json.Unmarshal(createBody, &req); err != nil {
 		e.t.Fatal(err)
@@ -215,6 +219,38 @@ func (e *apiDeliveryGroupEnv) createAcceptedRequest(goal, fileName, content stri
 		`{"revision":"`+rev+`","verification":"local tests passed","summary":"Completed `+fileName+`"}`,
 		uuid.NewV4().String(), coordCred.Token, coordCred.Participant, 200)
 	return req.ID, rev
+}
+
+func (e *apiDeliveryGroupEnv) createAcceptedRequest(goal, fileName, content string) (reqID, rev string) {
+	return e.createAcceptedRequestWithGoalID(goal, "", fileName, content)
+}
+
+// runIsolatedTestGroupingAgent simulates an isolated decision agent that sees
+// ONLY the credential-free DeliveryGroupDecisionPacket JSON (zero tokens, zero
+// grants, zero store/API access) and emits a structured response JSON.
+func runIsolatedTestGroupingAgent(packetJSON []byte, label string) []byte {
+	var packet domain.DeliveryGroupDecisionPacket
+	if err := json.Unmarshal(packetJSON, &packet); err != nil {
+		panic(err)
+	}
+	strategy := domain.DeliveryGroupingStrategySeparatePRs
+	explanation := "Members modify disjoint files and can be verified and rolled back independently."
+	if len(packet.OverlappingFiles) > 0 && slices.Contains(packet.GroupingPolicy.AllowedModes, domain.DeliveryGroupingModeSinglePR) {
+		strategy = domain.DeliveryGroupingStrategySinglePR
+		explanation = "Members touch overlapping file " + packet.OverlappingFiles[0].Path + "; combine into one PR for joint verification."
+	}
+	resp := domain.DeliveryGroupDecisionResponse{
+		SchemaVersion:         domain.DeliveryGroupDecisionResponseSchema,
+		GroupID:               packet.GroupID,
+		GroupVersion:          packet.GroupVersion,
+		GroupingPolicyVersion: packet.GroupingPolicy.Version,
+		PacketDigest:          packet.PacketDigest,
+		AgentLabel:            label,
+		Strategy:              strategy,
+		Explanation:           explanation,
+	}
+	out, _ := json.Marshal(resp)
+	return out
 }
 
 func (e *apiDeliveryGroupEnv) createBlockedRequest(goal string) (reqID string, coordCred, devCred app.RequestCredential) {
@@ -326,22 +362,29 @@ func TestDeliveryGroupsAuthGrantIsolationAndClientFlagRejection(t *testing.T) {
 		t.Fatalf("expected awaiting_decision, got %s", group.Status)
 	}
 
-	// Decision without explanation rejected (400); strategy single_pr exceeding project bounds rejected (409).
+	// Manual /decision forbids forged decided_by=agent (must use decision-packet + /decision/import) and empty explanation.
 	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/decision",
-		`{"expected_version":1,"decided_by":"agent","agent_label":"coordinator","strategy":"separate_prs","explanation":"   "}`,
+		`{"expected_version":1,"decided_by":"agent","agent_label":"coordinator","strategy":"separate_prs","explanation":"forged"}`,
 		uuid.NewV4().String(), 400)
 	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/decision",
-		`{"expected_version":1,"decided_by":"agent","agent_label":"coordinator","strategy":"single_pr","explanation":"Trying to bypass project rules"}`,
+		`{"expected_version":1,"decided_by":"owner","strategy":"separate_prs","explanation":"   "}`,
+		uuid.NewV4().String(), 400)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/decision",
+		`{"expected_version":1,"decided_by":"owner","strategy":"single_pr","explanation":"Trying to bypass project rules"}`,
 		uuid.NewV4().String(), 409)
 
-	// Valid explained agent decision succeeds under owner credential.
-	decRaw := env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/decision",
-		`{"expected_version":1,"decided_by":"agent","agent_label":"coordinator","strategy":"separate_prs","explanation":"Independent features can ship and roll back separately"}`,
-		uuid.NewV4().String(), 200)
+	// Export credential-free decision packet and import structured decision from isolated test agent.
+	packetRaw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+group.Group.ID+"/decision-packet", "", "", 200)
+	if strings.Contains(string(packetRaw), deliveryTestOwnerToken) || strings.Contains(string(packetRaw), coordCred.Token) {
+		t.Fatal("decision packet leaked credentials")
+	}
+	agentResp := runIsolatedTestGroupingAgent(packetRaw, "isolated-grouping-agent")
+	decRaw := env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+group.Group.ID+"/decision/import",
+		string(agentResp), uuid.NewV4().String(), 200)
 	if err := json.Unmarshal(decRaw, &group); err != nil {
 		t.Fatal(err)
 	}
-	if len(group.Units) != 2 || group.Group.DecisionSource != domain.DeliveryDecisionSourceAgent || group.Group.DecisionAgentLabel != "coordinator" {
+	if len(group.Units) != 2 || group.Group.DecisionSource != domain.DeliveryDecisionSourceAgent || group.Group.DecisionAgentLabel != "isolated-grouping-agent" {
 		t.Fatalf("unexpected decided group: %+v", group.Group)
 	}
 	unitA := group.Units[0].Unit
@@ -384,25 +427,40 @@ func TestDeliveryGroupsAuthGrantIsolationAndClientFlagRejection(t *testing.T) {
 		t.Fatalf("expected zero links in local-only mode, got %+v", liveGroup.Units[0].Links)
 	}
 
-	// Single-request grants (coordinator, developer) and owner+participant/claim MUST be rejected with 401 on ALL 16 endpoints.
+	// Single-request grants (coordinator, developer) and owner+participant MUST be rejected with 401 on ALL 18 endpoints.
+	assertAllDeliveryGroupEndpointsRejectGrants(t, env, group.Group.ID, unitA, reqA, agentResp, coordCred, devCred)
+}
+
+func assertAllDeliveryGroupEndpointsRejectGrants(
+	t *testing.T,
+	env *apiDeliveryGroupEnv,
+	groupID string,
+	unitA domain.DeliveryUnit,
+	reqA string,
+	agentResp []byte,
+	coordCred, devCred app.RequestCredential,
+) {
+	t.Helper()
 	fakeDelID := uuid.NewV4().String()
 	endpoints := []struct{ method, path, body string }{
 		{http.MethodGet, "/v1/projects/" + env.projectID + "/delivery-grouping-policy", ""},
 		{http.MethodPut, "/v1/projects/" + env.projectID + "/delivery-grouping-policy", `{"expected_version":1,"default_mode":"auto","allowed_modes":["auto"]}`},
 		{http.MethodGet, "/acp/v1/projects/" + env.projectID + "/delivery-groups", ""},
 		{http.MethodPost, "/acp/v1/projects/" + env.projectID + "/delivery-groups", `{"selection_kind":"request_list","members":[{"request_id":"` + reqA + `"}]}`},
-		{http.MethodGet, "/acp/v1/delivery-groups/" + group.Group.ID, ""},
-		{http.MethodGet, "/acp/v1/delivery-groups/" + group.Group.ID + "/git", ""},
-		{http.MethodPost, "/acp/v1/delivery-groups/" + group.Group.ID + "/decision", `{"expected_version":2,"decided_by":"owner","strategy":"separate_prs","explanation":"no"}`},
-		{http.MethodPost, "/acp/v1/delivery-groups/" + group.Group.ID + "/prepare", `{}`},
-		{http.MethodPost, "/acp/v1/delivery-groups/" + group.Group.ID + "/deliveries", `{"action":"create_pull_request"}`},
-		{http.MethodPost, "/acp/v1/delivery-groups/" + group.Group.ID + "/reconcile", `{}`},
-		{http.MethodGet, "/acp/v1/delivery-groups/" + group.Group.ID + "/units/" + unitA.ID, ""},
-		{http.MethodPost, "/acp/v1/delivery-groups/" + group.Group.ID + "/units/" + unitA.ID + "/prepare", `{"expected_version":1}`},
-		{http.MethodPost, "/acp/v1/delivery-groups/" + group.Group.ID + "/units/" + unitA.ID + "/verify", `{"expected_version":1}`},
-		{http.MethodPost, "/acp/v1/delivery-groups/" + group.Group.ID + "/units/" + unitA.ID + "/deliveries", `{"action":"create_pull_request","base_revision":"` + unitA.BaseRevision + `","assembled_revision":"` + unitA.AssembledRevision + `"}`},
-		{http.MethodGet, "/acp/v1/delivery-groups/" + group.Group.ID + "/units/" + unitA.ID + "/deliveries/" + fakeDelID, ""},
-		{http.MethodPost, "/acp/v1/delivery-groups/" + group.Group.ID + "/units/" + unitA.ID + "/deliveries/" + fakeDelID + "/resolve", `{"expected_version":1,"resolution":"confirm_not_applied","reason":"test"}`},
+		{http.MethodGet, "/acp/v1/delivery-groups/" + groupID, ""},
+		{http.MethodGet, "/acp/v1/delivery-groups/" + groupID + "/git", ""},
+		{http.MethodGet, "/acp/v1/delivery-groups/" + groupID + "/decision-packet", ""},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/decision", `{"expected_version":2,"decided_by":"owner","strategy":"separate_prs","explanation":"no"}`},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/decision/import", string(agentResp)},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/prepare", `{}`},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/deliveries", `{"action":"create_pull_request"}`},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/reconcile", `{}`},
+		{http.MethodGet, "/acp/v1/delivery-groups/" + groupID + "/units/" + unitA.ID, ""},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/units/" + unitA.ID + "/prepare", `{"expected_version":1}`},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/units/" + unitA.ID + "/verify", `{"expected_version":1}`},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/units/" + unitA.ID + "/deliveries", `{"action":"create_pull_request","base_revision":"` + unitA.BaseRevision + `","assembled_revision":"` + unitA.AssembledRevision + `"}`},
+		{http.MethodGet, "/acp/v1/delivery-groups/" + groupID + "/units/" + unitA.ID + "/deliveries/" + fakeDelID, ""},
+		{http.MethodPost, "/acp/v1/delivery-groups/" + groupID + "/units/" + unitA.ID + "/deliveries/" + fakeDelID + "/resolve", `{"expected_version":1,"resolution":"confirm_not_applied","reason":"test"}`},
 	}
 	for _, ep := range endpoints {
 		key := ""
@@ -698,4 +756,147 @@ func verifyLostResponseRestartRecoveryOverHTTP(t *testing.T, env *apiDeliveryGro
 	if len(refs) != 2 || slices.Contains(refs, "") {
 		t.Fatalf("expected 2 real confirmed links, got %+v", refs)
 	}
+}
+
+// Observable failure: Selecting a group by shared goal_id still requires
+// listing member UUIDs, leaks requests from another project with the same
+// goal_id, or mutates membership when later requests share the goal_id.
+func TestDeliveryGroupsGoalIDSelectionProjectBoundaryAndSnapshotImmutability(t *testing.T) {
+	env := newAPIDeliveryGroupEnv(t, false, false)
+	goalID := "goal-epic8a-ab"
+	reqA, _ := env.createAcceptedRequestWithGoalID("Task A", goalID, "a.txt", "alpha\n")
+	reqB, _ := env.createAcceptedRequestWithGoalID("Task B", goalID, "b.txt", "beta\n")
+	// Concurrent unrelated request in same project (different/no goal_id) must NOT be guessed into the group.
+	env.createAcceptedRequestWithGoalID("Concurrent unrelated", "other-goal", "c.txt", "gamma\n")
+
+	// Request in a DIFFERENT project with the EXACT same goal_id must NEVER leak across project boundaries.
+	otherRepo := initAPIGitRepo(t)
+	var otherProj domain.Project
+	env.mustDecode(env.ownerDo(http.MethodPost, "/v1/projects",
+		`{"name":"OtherGoalProj","root_path":"`+otherRepo+`","review_mode":"coordinator"}`, uuid.NewV4().String(), 201), &otherProj)
+	env.ownerDo(http.MethodPost, "/acp/v1/requests",
+		`{"project_id":"`+otherProj.ID+`","goal":"Foreign task","delivery_goal_id":"`+goalID+`"}`, uuid.NewV4().String(), 200)
+
+	// Invalid usages: goal_id with request_list -> 400; unknown goal_id -> 409.
+	env.ownerDo(http.MethodPost, "/acp/v1/projects/"+env.projectID+"/delivery-groups",
+		`{"selection_kind":"request_list","goal_id":"`+goalID+`"}`, uuid.NewV4().String(), 400)
+	env.ownerDo(http.MethodPost, "/acp/v1/projects/"+env.projectID+"/delivery-groups",
+		`{"selection_kind":"goal","goal_id":"missing-goal"}`, uuid.NewV4().String(), 409)
+
+	// Create group purely by goal_id WITHOUT passing members.
+	var grp domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/projects/"+env.projectID+"/delivery-groups",
+		`{"selection_kind":"goal","goal_id":"`+goalID+`","goal":"Ship A and B","requested_mode":"separate_prs"}`,
+		uuid.NewV4().String(), 200), &grp)
+	if grp.Group.GoalID != goalID || len(grp.Members) != 2 || grp.Members[0].RequestID != reqA || grp.Members[1].RequestID != reqB {
+		t.Fatalf("expected frozen goal_id members [%s,%s], got %+v", reqA, reqB, grp.Members)
+	}
+
+	// Creating another request later with the same goal_id MUST NOT mutate the existing group's frozen composition.
+	env.ownerDo(http.MethodPost, "/acp/v1/requests",
+		`{"project_id":"`+env.projectID+`","goal":"Late arrival","delivery_goal_id":"`+goalID+`"}`, uuid.NewV4().String(), 200)
+	var reloaded domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grp.Group.ID, "", "", 200), &reloaded)
+	if len(reloaded.Members) != 2 || reloaded.Members[0].RequestID != reqA || reloaded.Members[1].RequestID != reqB {
+		t.Fatalf("group membership mutated after later request creation: %+v", reloaded.Members)
+	}
+}
+
+// Observable failure: Stale/incomplete/disallowed agent decision responses are
+// applied instead of staying in awaiting_decision, OR repeating decide after
+// prepare (assembled or conflict) deletes assembly/verifications while leaving
+// stale Git delivery branches behind.
+func TestDeliveryGroupsAgentPacketValidationAndDecisionLockedAfterPrepare(t *testing.T) {
+	env := newAPIDeliveryGroupEnv(t, true, true)
+	env.enablePRPermissions(0)
+	reqA, _ := env.createAcceptedRequestWithGoalID("Disjoint A", "auto-goal-1", "a.txt", "alpha\n")
+	reqB, _ := env.createAcceptedRequestWithGoalID("Disjoint B", "auto-goal-1", "b.txt", "beta\n")
+
+	var grp domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/projects/"+env.projectID+"/delivery-groups",
+		`{"selection_kind":"goal","goal_id":"auto-goal-1","requested_mode":"auto"}`, uuid.NewV4().String(), 200), &grp)
+	packetV0Raw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision-packet", "", "", 200)
+	var packetV0 domain.DeliveryGroupDecisionPacket
+	env.mustDecode(packetV0Raw, &packetV0)
+	if len(packetV0.Members) != 2 || !slices.Equal(packetV0.Members[0].ChangedFiles, []string{"a.txt"}) || len(packetV0.OverlappingFiles) != 0 {
+		t.Fatalf("unexpected decision packet evidence: %+v", packetV0)
+	}
+
+	// Narrow project grouping policy after exporting packetV0 -> old agent response becomes STALE (409) and group stays awaiting_decision.
+	env.ownerDo(http.MethodPut, "/v1/projects/"+env.projectID+"/delivery-grouping-policy",
+		`{"expected_version":0,"default_mode":"auto","allowed_modes":["auto","separate_prs"]}`, uuid.NewV4().String(), 200)
+	staleResp := runIsolatedTestGroupingAgent(packetV0Raw, "test-agent")
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(staleResp), uuid.NewV4().String(), 409)
+
+	// Export fresh packet (policy v1), verify disallowed strategy (409) and incomplete explanation (400) keep group awaiting_decision.
+	packetV1Raw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision-packet", "", "", 200)
+	var packetV1 domain.DeliveryGroupDecisionPacket
+	env.mustDecode(packetV1Raw, &packetV1)
+	disallowed, _ := json.Marshal(domain.DeliveryGroupDecisionResponse{
+		SchemaVersion: domain.DeliveryGroupDecisionResponseSchema, GroupID: grp.Group.ID,
+		GroupVersion: packetV1.GroupVersion, GroupingPolicyVersion: packetV1.GroupingPolicy.Version,
+		PacketDigest: packetV1.PacketDigest, AgentLabel: "test-agent",
+		Strategy: domain.DeliveryGroupingStrategySinglePR, Explanation: "disallowed by project policy",
+	})
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(disallowed), uuid.NewV4().String(), 409)
+	incomplete, _ := json.Marshal(domain.DeliveryGroupDecisionResponse{
+		SchemaVersion: domain.DeliveryGroupDecisionResponseSchema, GroupID: grp.Group.ID,
+		GroupVersion: packetV1.GroupVersion, GroupingPolicyVersion: packetV1.GroupingPolicy.Version,
+		PacketDigest: packetV1.PacketDigest, AgentLabel: "test-agent",
+		Strategy: domain.DeliveryGroupingStrategySeparatePRs, Explanation: "   ",
+	})
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(incomplete), uuid.NewV4().String(), 400)
+
+	var stillWaiting domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grp.Group.ID, "", "", 200), &stillWaiting)
+	if stillWaiting.Status != domain.DeliveryGroupStatusAwaitingDecision {
+		t.Fatalf("expected group to stay awaiting_decision after rejected responses, got %s", stillWaiting.Status)
+	}
+
+	// Valid isolated agent decision imports cleanly and supports idempotent retry.
+	validResp := runIsolatedTestGroupingAgent(packetV1Raw, "test-agent")
+	importKey := uuid.NewV4().String()
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(validResp), importKey, 200), &grp)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision/import", string(validResp), importKey, 200)
+	if grp.Group.DecisionSource != domain.DeliveryDecisionSourceAgent || grp.Group.ResolvedStrategy != domain.DeliveryGroupingStrategySeparatePRs {
+		t.Fatalf("unexpected imported decision: %+v", grp.Group)
+	}
+
+	// Prepare group -> then attempting to replace decision (or re-export packet) MUST be rejected with 409,
+	// preserving units, branches, and allowing delivery to proceed cleanly.
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/prepare", `{}`, uuid.NewV4().String(), 200)
+	env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision-packet", "", "", 409)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/decision",
+		`{"expected_version":2,"decided_by":"owner","strategy":"separate_prs","explanation":"replace after prepare"}`,
+		uuid.NewV4().String(), 409)
+	var delReport app.DeliverDeliveryGroupReport
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+grp.Group.ID+"/deliveries",
+		`{"action":"create_pull_request"}`, uuid.NewV4().String(), 200), &delReport)
+	if delReport.Group.Status != domain.DeliveryGroupStatusCompleted {
+		t.Fatalf("existing prepared group must remain deliverable after rejected re-decide, got %s", delReport.Group.Status)
+	}
+
+	// Also verify decision replacement is rejected after a CONFLICT assembly.
+	env.ownerDo(http.MethodPut, "/v1/projects/"+env.projectID+"/delivery-grouping-policy",
+		`{"expected_version":1,"default_mode":"auto","allowed_modes":["auto","single_pr","separate_prs"]}`, uuid.NewV4().String(), 200)
+	reqC, _ := env.createAcceptedRequestWithGoalID("Conflict A", "auto-conflict", "shared.txt", "line A\n")
+	reqD, _ := env.createAcceptedRequestWithGoalID("Conflict B", "auto-conflict", "shared.txt", "line B\n")
+	var confGrp domain.DeliveryGroupDetail
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/projects/"+env.projectID+"/delivery-groups",
+		`{"selection_kind":"goal","goal_id":"auto-conflict","requested_mode":"auto"}`, uuid.NewV4().String(), 200), &confGrp)
+	confPacketRaw := env.ownerDo(http.MethodGet, "/acp/v1/delivery-groups/"+confGrp.Group.ID+"/decision-packet", "", "", 200)
+	confAgentResp := runIsolatedTestGroupingAgent(confPacketRaw, "overlap-agent")
+	env.mustDecode(env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+confGrp.Group.ID+"/decision/import",
+		string(confAgentResp), uuid.NewV4().String(), 200), &confGrp)
+	if confGrp.Group.ResolvedStrategy != domain.DeliveryGroupingStrategySinglePR {
+		t.Fatalf("expected isolated agent to pick single_pr on overlapping shared.txt, got %s", confGrp.Group.ResolvedStrategy)
+	}
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+confGrp.Group.ID+"/prepare", `{}`, uuid.NewV4().String(), 200)
+	env.ownerDo(http.MethodPost, "/acp/v1/delivery-groups/"+confGrp.Group.ID+"/decision",
+		`{"expected_version":2,"decided_by":"owner","strategy":"separate_prs","explanation":"replace after conflict"}`,
+		uuid.NewV4().String(), 409)
+	_ = reqA
+	_ = reqB
+	_ = reqC
+	_ = reqD
 }
