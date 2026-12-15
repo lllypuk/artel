@@ -670,6 +670,10 @@ type DeliveryUnitVerificationEvaluation struct {
 
 // EvaluateDeliveryUnitVerification determines whether a unit's current
 // (BaseRevision, AssembledRevision) pair has exact, valid verification evidence.
+// If explicit unit verification evidence exists for the exact (BaseRevision,
+// AssembledRevision) pair, its latest outcome takes precedence over initial
+// single-request close status so a failed re-verification always blocks
+// delivery until superseded by fresh passing evidence.
 func EvaluateDeliveryUnitVerification(in DeliveryUnitVerificationInput) DeliveryUnitVerificationEvaluation {
 	if in.AssemblyState != DeliveryUnitAssemblyAssembled || in.BaseRevision == "" || in.AssembledRevision == "" {
 		return DeliveryUnitVerificationEvaluation{
@@ -678,6 +682,27 @@ func EvaluateDeliveryUnitVerification(in DeliveryUnitVerificationInput) Delivery
 			MissingReasons: []string{"unit is not assembled with base_revision and assembled_revision"},
 		}
 	}
+
+	latestMatching, hadOtherEvidence := findMatchingUnitVerification(in.BaseRevision, in.AssembledRevision, in.Evidences)
+	if latestMatching != nil {
+		if verificationEvidenceSatisfied(latestMatching, in.ReviewRequired) {
+			return DeliveryUnitVerificationEvaluation{
+				State:           DeliveryUnitVerificationVerified,
+				Satisfied:       true,
+				Source:          "unit_verification_evidence",
+				MatchedEvidence: latestMatching,
+				MissingReasons:  []string{},
+			}
+		}
+		state, missing := missingVerificationState(latestMatching, hadOtherEvidence, in.ReviewRequired)
+		return DeliveryUnitVerificationEvaluation{
+			State:           state,
+			Satisfied:       false,
+			MatchedEvidence: latestMatching,
+			MissingReasons:  missing,
+		}
+	}
+
 	if isDirectSingleVerified(in) {
 		return DeliveryUnitVerificationEvaluation{
 			State:          DeliveryUnitVerificationVerified,
@@ -687,22 +712,11 @@ func EvaluateDeliveryUnitVerification(in DeliveryUnitVerificationInput) Delivery
 		}
 	}
 
-	latestMatching, hadOtherEvidence := findMatchingUnitVerification(in.BaseRevision, in.AssembledRevision, in.Evidences)
-	if verificationEvidenceSatisfied(latestMatching, in.ReviewRequired) {
-		return DeliveryUnitVerificationEvaluation{
-			State:           DeliveryUnitVerificationVerified,
-			Satisfied:       true,
-			Source:          "unit_verification_evidence",
-			MatchedEvidence: latestMatching,
-			MissingReasons:  []string{},
-		}
-	}
-	state, missing := missingVerificationState(latestMatching, hadOtherEvidence, in.ReviewRequired)
+	state, missing := missingVerificationState(nil, hadOtherEvidence, in.ReviewRequired)
 	return DeliveryUnitVerificationEvaluation{
-		State:           state,
-		Satisfied:       false,
-		MatchedEvidence: latestMatching,
-		MissingReasons:  missing,
+		State:          state,
+		Satisfied:      false,
+		MissingReasons: missing,
 	}
 }
 

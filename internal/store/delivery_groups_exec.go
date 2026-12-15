@@ -292,7 +292,8 @@ func snapshotUnitMemberProvenanceTx(ctx context.Context, tx *sql.Tx, unitID stri
 	for _, ev := range evals {
 		if _, err := tx.ExecContext(ctx, `UPDATE delivery_unit_members
  SET source_base_revision=?, source_verified_revision=?, source_branch=?,
-     source_review_required=?, source_review_id=?
+     source_review_required=CASE WHEN source_review_required=1 OR ?=1 THEN 1 ELSE 0 END,
+     source_review_id=?
  WHERE unit_id=? AND request_id=?`,
 			ev.Status.BaseRevision, ev.Status.VerifiedRevision, ev.Status.Branch,
 			boolToInt(ev.Status.ReviewRequired), ev.ReviewID,
@@ -833,7 +834,7 @@ func validateDeliveryUnitActionPreconditionsTx(
 	if !ok {
 		return DeliveryUnitDeliveryPlan{}, &domain.Error{Code: "not_found", Message: "delivery unit not found"}
 	}
-	if err := validateUnitDeliveryReadinessAndPolicyTx(ctx, tx, unitDetail, action, expectedBase, expectedHead); err != nil {
+	if err := validateUnitDeliveryReadinessAndPolicyTx(ctx, tx, groupDetail, unitDetail, action, expectedBase, expectedHead); err != nil {
 		return DeliveryUnitDeliveryPlan{}, err
 	}
 
@@ -852,6 +853,7 @@ func validateDeliveryUnitActionPreconditionsTx(
 func validateUnitDeliveryReadinessAndPolicyTx(
 	ctx context.Context,
 	tx *sql.Tx,
+	groupDetail domain.DeliveryGroupDetail,
 	unitDetail domain.DeliveryUnitDetail,
 	action domain.DeliveryAction,
 	expectedBase, expectedHead string,
@@ -877,19 +879,29 @@ func validateUnitDeliveryReadinessAndPolicyTx(
 	if !unitDetail.Verification.Satisfied {
 		return domain.Conflict("delivery unit requires fresh verification for current base_revision and assembled_revision")
 	}
-	if err := ensurePrerequisiteUnitsDeliveredTx(ctx, tx, u.DependsOnUnits, action); err != nil {
+	if unitDetail.ReadinessState != domain.DeliveryUnitReadinessReady {
+		return domain.Conflict("delivery unit is not ready (" + unitDetail.ReadinessState + ")")
+	}
+	if err := ensurePrerequisiteUnitsDeliveredTx(ctx, tx, groupDetail, u.DependsOnUnits, action); err != nil {
 		return err
 	}
 	return ensureNoBlockingUnitDeliveryTx(ctx, tx, u.ID, action)
 }
 
-func ensurePrerequisiteUnitsDeliveredTx(ctx context.Context, tx *sql.Tx, depUnitIDs []string, action domain.DeliveryAction) error {
+func ensurePrerequisiteUnitsDeliveredTx(ctx context.Context, tx *sql.Tx, groupDetail domain.DeliveryGroupDetail, depUnitIDs []string, action domain.DeliveryAction) error {
 	for _, depID := range depUnitIDs {
+		depUnit, ok := findUnitInGroupDetail(groupDetail, depID)
+		if !ok {
+			return domain.Conflict("prerequisite delivery unit " + depID + " not found")
+		}
+		if depUnit.ReadinessState != domain.DeliveryUnitReadinessReady || !depUnit.Verification.Satisfied {
+			return domain.Conflict("prerequisite delivery unit " + depID + " is not currently ready (" + depUnit.ReadinessState + ")")
+		}
 		var done bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM delivery_unit_deliveries
- WHERE unit_id=? AND action=? AND state='succeeded'
-)`, depID, string(action)).Scan(&done); err != nil {
+ WHERE unit_id=? AND action=? AND state='succeeded' AND base_revision=? AND assembled_revision=?
+)`, depID, string(action), depUnit.Unit.BaseRevision, depUnit.Unit.AssembledRevision).Scan(&done); err != nil {
 			return err
 		}
 		if !done {

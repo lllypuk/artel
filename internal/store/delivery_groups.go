@@ -701,6 +701,10 @@ func insertPlannedDeliveryUnitsTx(
 	planned []domain.PlannedDeliveryUnit,
 	now string,
 ) error {
+	projReviewMode, err := projectReviewModeTx(ctx, tx, projectID)
+	if err != nil {
+		return err
+	}
 	keyToID := make(map[string]string, len(planned))
 	for _, p := range planned {
 		keyToID[p.UnitKey] = uuid.NewV4().String()
@@ -723,9 +727,17 @@ func insertPlannedDeliveryUnitsTx(
 			return err
 		}
 		for pos, reqID := range p.RequestIDs {
+			reqRevReq := projReviewMode == domain.ReviewModeRevmux
+			if !reqRevReq {
+				var latched int
+				if err := tx.QueryRowContext(ctx, "SELECT review_required FROM work_requests WHERE id=?", reqID).Scan(&latched); err != nil {
+					return err
+				}
+				reqRevReq = latched == 1
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO delivery_unit_members(
- unit_id,group_id,request_id,position
-) VALUES(?,?,?,?)`, unitID, groupID, reqID, pos); err != nil {
+ unit_id,group_id,request_id,position,source_review_required
+) VALUES(?,?,?,?,?)`, unitID, groupID, reqID, pos, boolToInt(reqRevReq)); err != nil {
 				return err
 			}
 		}
@@ -802,7 +814,7 @@ func evaluateLiveGroupMemberTx(ctx context.Context, tx *sql.Tx, projectID string
 
 	var reviewID string
 	if req.State == "done" {
-		readiness, blockedReason, revOK, revID, err := evaluateDoneMemberTx(ctx, tx, req, ws, hasWS, reviewRequired)
+		readiness, blockedReason, revOK, revID, err := evaluateDoneMemberTx(ctx, tx, req, ws, hasWS)
 		if err != nil {
 			return liveMemberEval{}, err
 		}
@@ -835,7 +847,6 @@ func evaluateDoneMemberTx(
 	req domain.Request,
 	ws RequestWorkspace,
 	hasWS bool,
-	reviewRequired bool,
 ) (readiness, blockedReason string, reviewSatisfied bool, reviewID string, err error) {
 	if req.Result == nil || !validRevision(req.Result.Revision) {
 		return domain.DeliveryMemberReadinessBlocked, "missing_verified_result", false, "", nil
@@ -844,20 +855,20 @@ func evaluateDoneMemberTx(
 		return domain.DeliveryMemberReadinessBlocked, "workspace_not_ready", false, "", nil
 	}
 	revID, revErr := loadPassingClosedRequestReviewTx(ctx, tx, req.ID, ws.BaseRevision, req.Result.Revision, req.Result.Cards)
-	if revErr == nil {
+	if revErr == nil && revID != "" {
 		return domain.DeliveryMemberReadinessReady, "", true, revID, nil
 	}
 	var dErr *domain.Error
-	if !errors.As(revErr, &dErr) {
+	if revErr != nil && !errors.As(revErr, &dErr) {
 		return "", "", false, "", revErr
 	}
 	if req.ReviewRequired {
 		return domain.DeliveryMemberReadinessBlocked, "missing_verified_review", false, "", nil
 	}
-	// Request itself was accepted under coordinator mode; if project later enabled
-	// revmux review_mode, the member is ready for assembly while unit verification
-	// will require fresh revmux review evidence (reviewSatisfied=false).
-	return domain.DeliveryMemberReadinessReady, "", !reviewRequired, "", nil
+	// Request was closed in coordinator mode without a revmux review record;
+	// reviewSatisfied remains strictly false so any latched or active revmux
+	// requirement on the unit cannot bypass mandatory review without real evidence.
+	return domain.DeliveryMemberReadinessReady, "", false, "", nil
 }
 
 func evaluateOpenMemberTx(ctx context.Context, tx *sql.Tx, requestID string) (string, string, error) {
@@ -1033,7 +1044,7 @@ func buildDeliveryUnitDetailTx(
 		directSingleVerified = ev.Status.Readiness == domain.DeliveryMemberReadinessReady &&
 			ev.Status.BaseRevision == u.BaseRevision &&
 			ev.Status.VerifiedRevision == u.AssembledRevision &&
-			(!reviewRequired || ev.Status.ReviewSatisfied)
+			(!reviewRequired || (ev.Status.ReviewSatisfied && ev.ReviewID != ""))
 	}
 
 	verEval := domain.EvaluateDeliveryUnitVerification(domain.DeliveryUnitVerificationInput{

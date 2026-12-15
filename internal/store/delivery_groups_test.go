@@ -828,6 +828,277 @@ func TestDeliveryGroupsV19MigrationPreservesDataAndRollsBackFailure(t *testing.T
 	}
 }
 
+func TestDeliveryGroupFailedRecheckAndLatchedReviewPreventBypass(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	proj, _ := seed(t, s)
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base := strings.Repeat("1", 40)
+	revA := strings.Repeat("a", 40)
+	revB := strings.Repeat("b", 40)
+	reqA, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Direct A", base, revA)
+	reqB, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Latched Review B", base, revB)
+
+	verifyDirectFailedRecheckBlocksBegin(t, s, proj.ID, reqA, base, revA)
+	verifyLatchedRevmuxReviewCannotBeBypassed(t, s, proj.ID, reqB, base, revB)
+}
+
+func verifyDirectFailedRecheckBlocksBegin(t *testing.T, s *Store, projectID, reqA, base, revA string) {
+	t.Helper()
+	groupRes, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: projectID, SelectionKind: domain.DeliveryGroupSelectionRequestList,
+		RequestedMode: domain.DeliveryGroupingModeSeparatePRs,
+		Members:       []domain.DeliveryGroupMemberSpec{{RequestID: reqA}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := decodeGroupDetail(t, groupRes)
+	unitID := group.Units[0].Unit.ID
+
+	asmRes, err := s.RecordDeliveryUnitAssembly(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+		BaseRevision: base, AssembledRevision: revA, DeliveryBranch: RequestWorkspaceBranchPrefix + reqA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm := decodeUnitDetail(t, asmRes)
+	if !asm.Verification.Satisfied {
+		t.Fatalf("expected direct unit initially verified, got %+v", asm.Verification)
+	}
+
+	// Recording a failed re-check on the same (base, revA) must block Prepare and Begin.
+	failRes, err := s.RecordDeliveryUnitVerification(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitVerificationInput{
+		Actor: domain.RequestOwner, ExpectedVersion: asm.Unit.Version,
+		BaseRevision: base, HeadRevision: revA, ChecksPassed: false, ChecksSummary: "make check failed on re-run",
+	})
+	if err != nil {
+		t.Fatalf("record failed recheck: %v", err)
+	}
+	failed := decodeUnitDetail(t, failRes)
+	if failed.Verification.Satisfied || failed.ReadinessState != domain.DeliveryUnitReadinessAwaitingVerification {
+		t.Fatalf("failed recheck must invalidate direct unit, got ver=%+v readiness=%s", failed.Verification, failed.ReadinessState)
+	}
+	_, err = s.PrepareDeliveryUnitAction(t.Context(), PrepareDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+	_, err = s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	// Fresh passing verification restores readiness and allows Begin.
+	if _, err := s.RecordDeliveryUnitVerification(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitVerificationInput{
+		Actor: domain.RequestOwner, ExpectedVersion: failed.Unit.Version,
+		BaseRevision: base, HeadRevision: revA, ChecksPassed: true, ChecksSummary: "make check passed on re-run",
+	}); err != nil {
+		t.Fatalf("record passing recheck: %v", err)
+	}
+	if _, err := s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	}); err != nil {
+		t.Fatalf("expected begin allowed after fresh passing recheck, got %v", err)
+	}
+}
+
+func verifyLatchedRevmuxReviewCannotBeBypassed(t *testing.T, s *Store, projectID, reqB, base, revB string) {
+	t.Helper()
+	// Project switches to revmux before assembling B (which was closed under coordinator without revmux review).
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE projects SET review_mode='revmux' WHERE id=?", projectID); err != nil {
+		t.Fatal(err)
+	}
+	groupRes, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: projectID, SelectionKind: domain.DeliveryGroupSelectionRequestList,
+		RequestedMode: domain.DeliveryGroupingModeSeparatePRs,
+		Members:       []domain.DeliveryGroupMemberSpec{{RequestID: reqB}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := decodeGroupDetail(t, groupRes)
+	unitID := group.Units[0].Unit.ID
+
+	asm1Res, err := s.RecordDeliveryUnitAssembly(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 1, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+		BaseRevision: base, AssembledRevision: revB, DeliveryBranch: RequestWorkspaceBranchPrefix + reqB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm1 := decodeUnitDetail(t, asm1Res)
+	if !asm1.ReviewRequired || asm1.Verification.Satisfied || !asm1.Members[0].SourceReviewRequired {
+		t.Fatalf("expected latched review_required and awaiting verification, got %+v", asm1)
+	}
+
+	// Switching project back to coordinator and re-recording the exact same assembly must NOT clear the latched review requirement.
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE projects SET review_mode='coordinator' WHERE id=?", projectID); err != nil {
+		t.Fatal(err)
+	}
+	asm2Res, err := s.RecordDeliveryUnitAssembly(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+		Actor: domain.RequestOwner, ExpectedVersion: asm1.Unit.Version, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+		BaseRevision: base, AssembledRevision: revB, DeliveryBranch: RequestWorkspaceBranchPrefix + reqB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm2 := decodeUnitDetail(t, asm2Res)
+	if !asm2.ReviewRequired || !asm2.Members[0].SourceReviewRequired || asm2.Verification.Satisfied {
+		t.Fatalf("re-assembly under coordinator must preserve latched review requirement without bypassing verification: %+v", asm2)
+	}
+	_, err = s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revB,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	// Only real checks + genuine revmux review_ref satisfies the latched requirement.
+	if _, err := s.RecordDeliveryUnitVerification(t.Context(), group.Group.ID, unitID, uuid.NewV4().String(), RecordDeliveryUnitVerificationInput{
+		Actor: domain.RequestOwner, ExpectedVersion: asm2.Unit.Version,
+		BaseRevision: base, HeadRevision: revB, ChecksPassed: true, ChecksSummary: "make check passed",
+		ReviewPassed: true, ReviewRef: "revmux:latched-run-1",
+	}); err != nil {
+		t.Fatalf("record latched review verification: %v", err)
+	}
+	if _, err := s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unitID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revB,
+	}); err != nil {
+		t.Fatalf("expected begin allowed after genuine revmux review evidence, got %v", err)
+	}
+}
+
+func TestDeliveryGroupDependentBlockedOnUnreadyPrerequisiteWhileIndependentProceeds(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	proj, _ := seed(t, s)
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base := strings.Repeat("1", 40)
+	revA := strings.Repeat("a", 40)
+	revB := strings.Repeat("b", 40)
+	revC := strings.Repeat("c", 40)
+	reqA, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Base A", base, revA)
+	reqB, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Dependent B", base, revB)
+	reqC, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Independent C", base, revC)
+
+	groupRes, err := s.CreateDeliveryGroup(t.Context(), uuid.NewV4().String(), CreateDeliveryGroupInput{
+		Actor: domain.RequestOwner, ProjectID: proj.ID, SelectionKind: domain.DeliveryGroupSelectionRequestList,
+		RequestedMode: domain.DeliveryGroupingModeSeparatePRs,
+		Members: []domain.DeliveryGroupMemberSpec{
+			{RequestID: reqA},
+			{RequestID: reqB, DependsOn: []string{reqA}},
+			{RequestID: reqC},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := decodeGroupDetail(t, groupRes)
+	unitByReq := map[string]domain.DeliveryUnitDetail{}
+	for _, u := range group.Units {
+		unitByReq[u.Members[0].RequestID] = u
+	}
+	uA, uB, uC := unitByReq[reqA], unitByReq[reqB], unitByReq[reqC]
+
+	for _, item := range []struct{ unitID, rev, branch string }{
+		{uA.Unit.ID, revA, RequestWorkspaceBranchPrefix + reqA},
+		{uB.Unit.ID, revB, RequestWorkspaceBranchPrefix + reqB},
+		{uC.Unit.ID, revC, RequestWorkspaceBranchPrefix + reqC},
+	} {
+		if _, err := s.RecordDeliveryUnitAssembly(t.Context(), group.Group.ID, item.unitID, uuid.NewV4().String(), RecordDeliveryUnitAssemblyInput{
+			Actor: domain.RequestOwner, ExpectedVersion: 1, Outcome: domain.DeliveryUnitAssemblyOutcomeAssembled,
+			BaseRevision: base, AssembledRevision: item.rev, DeliveryBranch: item.branch,
+		}); err != nil {
+			t.Fatalf("assemble %s: %v", item.unitID, err)
+		}
+	}
+
+	// A completes create_pull_request, then receives a failing re-verification.
+	clA, err := s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: uA.Unit.ID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FinishDeliveryUnitAction(t.Context(), clA.Delivery.ID, clA.Attempt.ID, FinishRevisionDeliveryInput{
+		State: domain.RevisionDeliveryStateSucceeded, ExternalRef: "pr:a-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	failARes, err := s.RecordDeliveryUnitVerification(t.Context(), group.Group.ID, uA.Unit.ID, uuid.NewV4().String(), RecordDeliveryUnitVerificationInput{
+		Actor: domain.RequestOwner, ExpectedVersion: 2,
+		BaseRevision: base, HeadRevision: revA, ChecksPassed: false, ChecksSummary: "post-check failed on A",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failA := decodeUnitDetail(t, failARes)
+
+	// B is now waiting_dependency: Prepare and Begin for B must be rejected, while independent C succeeds.
+	bDetail, err := s.DeliveryUnitDetail(t.Context(), group.Group.ID, uB.Unit.ID)
+	if err != nil || bDetail.ReadinessState != domain.DeliveryUnitReadinessWaitingDependency {
+		t.Fatalf("expected B in waiting_dependency, got %+v err=%v", bDetail, err)
+	}
+	_, err = s.PrepareDeliveryUnitAction(t.Context(), PrepareDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: uB.Unit.ID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revB,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+	_, err = s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: uB.Unit.ID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revB,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+
+	clC, err := s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: uC.Unit.ID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revC,
+	})
+	if err != nil {
+		t.Fatalf("independent unit C must not be blocked by A's failed recheck: %v", err)
+	}
+	if _, err := s.FinishDeliveryUnitAction(t.Context(), clC.Delivery.ID, clC.Attempt.ID, FinishRevisionDeliveryInput{
+		State: domain.RevisionDeliveryStateSucceeded, ExternalRef: "pr:c-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Once A gets a fresh passing verification, B becomes ready and Begin succeeds.
+	if _, err := s.RecordDeliveryUnitVerification(t.Context(), group.Group.ID, uA.Unit.ID, uuid.NewV4().String(), RecordDeliveryUnitVerificationInput{
+		Actor: domain.RequestOwner, ExpectedVersion: failA.Unit.Version,
+		BaseRevision: base, HeadRevision: revA, ChecksPassed: true, ChecksSummary: "recheck passed on A",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BeginDeliveryUnitAction(t.Context(), BeginDeliveryUnitActionInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: uB.Unit.ID, IdempotencyKey: uuid.NewV4().String(),
+		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revB,
+	}); err != nil {
+		t.Fatalf("expected B allowed once prerequisite A recovered readiness, got %v", err)
+	}
+}
+
 func downgradeDeliveryGroupsToV19(t *testing.T, path string) {
 	t.Helper()
 	db, err := sql.Open("sqlite", path)

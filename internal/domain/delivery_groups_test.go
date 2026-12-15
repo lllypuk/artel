@@ -168,6 +168,41 @@ func TestEvaluateDeliveryUnitVerificationRejectsStaleOrOldBaseEvidence(t *testin
 		t.Fatalf("expected direct single verified, got %+v", direct)
 	}
 
+	// Failed explicit re-verification for the same (base1, rev1) MUST override DirectSingleVerified.
+	directFailedRecheck := EvaluateDeliveryUnitVerification(DeliveryUnitVerificationInput{
+		AssemblyState:        DeliveryUnitAssemblyAssembled,
+		AssemblyKind:         DeliveryUnitAssemblyKindDirectRequest,
+		BaseRevision:         base1,
+		AssembledRevision:    rev1,
+		MemberCount:          1,
+		DirectSingleVerified: true,
+		ReviewRequired:       true,
+		Evidences: []DeliveryUnitVerification{
+			{BaseRevision: base1, HeadRevision: rev1, ChecksPassed: false, ChecksSummary: "regression test failed"},
+		},
+	})
+	if directFailedRecheck.Satisfied || directFailedRecheck.State != DeliveryUnitVerificationAwaiting {
+		t.Fatalf("failed re-verification on direct unit must block verification, got %+v", directFailedRecheck)
+	}
+
+	// Newer passing evidence supersedes the earlier failed re-verification.
+	directRecheckRecovered := EvaluateDeliveryUnitVerification(DeliveryUnitVerificationInput{
+		AssemblyState:        DeliveryUnitAssemblyAssembled,
+		AssemblyKind:         DeliveryUnitAssemblyKindDirectRequest,
+		BaseRevision:         base1,
+		AssembledRevision:    rev1,
+		MemberCount:          1,
+		DirectSingleVerified: true,
+		ReviewRequired:       true,
+		Evidences: []DeliveryUnitVerification{
+			{BaseRevision: base1, HeadRevision: rev1, ChecksPassed: false, ChecksSummary: "regression test failed"},
+			{BaseRevision: base1, HeadRevision: rev1, ChecksPassed: true, ChecksSummary: "fixed", ReviewPassed: true, ReviewRef: "revmux:recheck-1"},
+		},
+	})
+	if !directRecheckRecovered.Satisfied || directRecheckRecovered.State != DeliveryUnitVerificationVerified || directRecheckRecovered.Source != "unit_verification_evidence" {
+		t.Fatalf("fresh passing re-verification should recover direct unit, got %+v", directRecheckRecovered)
+	}
+
 	// Combined unit NEVER inherits DirectSingleVerified.
 	combined := EvaluateDeliveryUnitVerification(DeliveryUnitVerificationInput{
 		AssemblyState:        DeliveryUnitAssemblyAssembled,
