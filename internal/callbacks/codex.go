@@ -225,7 +225,7 @@ func validateCodexThreadResponse(raw json.RawMessage, canonicalConv, method stri
 	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Thread == nil {
 		return "", "", domain.CallbackFailureUnsupportedClient, fmt.Sprintf("codex %s result did not contain a valid thread object", method)
 	}
-	gotID, ok := domain.NormalizeCallbackConversationID(parsed.Thread.ID)
+	gotID, ok := domain.NormalizeCodexConversationID(parsed.Thread.ID)
 	if !ok || gotID != canonicalConv {
 		return "", "", domain.CallbackFailureSessionUnavailable, fmt.Sprintf("codex %s returned a different or invalid thread identifier", method)
 	}
@@ -285,7 +285,7 @@ func (a CodexAppServerAdapter) Check(ctx context.Context, conversationID string)
 		Client:         domain.CallbackClientCodex,
 		ConversationID: conversationID,
 	}
-	canonicalConv, ok := domain.NormalizeCallbackConversationID(conversationID)
+	canonicalConv, ok := domain.NormalizeCodexConversationID(conversationID)
 	if !ok {
 		report.Reason = domain.CallbackFailureSessionUnavailable
 		report.Diagnostic = "canonical conversation_id UUID required"
@@ -382,7 +382,7 @@ func evaluateThreadReadCheck(report CapabilityReport, canonicalConv string, raw 
 // accepted and only -32601 yields unsupported_client; any other error, empty/null
 // result, or transport failure resolves to unknown without retry.
 func (a CodexAppServerAdapter) Dispatch(ctx context.Context, conversationID, payload string, beforeSend PreSendGuard) DispatchResult {
-	canonicalConv, ok := domain.NormalizeCallbackConversationID(conversationID)
+	canonicalConv, ok := domain.NormalizeCodexConversationID(conversationID)
 	if !ok || !IsFixedCallbackPayload(payload) {
 		return DispatchResult{
 			Outcome:       domain.CallbackAttemptRetryableFailure,
@@ -647,7 +647,7 @@ func validateReceiptThreads(canonicalConv string, tids ...string) bool {
 		if tid == "" {
 			continue
 		}
-		gotThread, ok := domain.NormalizeCallbackConversationID(tid)
+		gotThread, ok := domain.NormalizeCodexConversationID(tid)
 		if !ok || gotThread != canonicalConv {
 			return false
 		}

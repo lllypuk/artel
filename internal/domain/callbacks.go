@@ -1,6 +1,9 @@
 package domain
 
 import (
+	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -63,7 +66,8 @@ const (
 )
 
 // CallbackBinding records an explicit owner-enabled binding from one autonomous
-// request to one concrete external initiator dialogue/thread UUID.
+// request to one concrete external initiator dialogue address validated by the
+// registered callback client.
 type CallbackBinding struct {
 	ID             string  `json:"id"`
 	RequestID      string  `json:"request_id"`
@@ -166,15 +170,64 @@ type CallbackClaimResult struct {
 	Attempt  CallbackAttempt `json:"attempt"`
 }
 
-// ValidCallbackClient reports whether client is a supported initiator callback adapter.
-func ValidCallbackClient(client string) bool {
-	return client == CallbackClientCodex
+const (
+	maxCallbackClientNameLen     = 64
+	maxCallbackConversationIDLen = 256
+)
+
+// CallbackClientSpec defines the identity and external conversation address
+// validation/normalization contract for one registered initiator callback client.
+type CallbackClientSpec struct {
+	Name                    string
+	NormalizeConversationID func(raw string) (string, bool)
 }
 
-// NormalizeCallbackConversationID validates and canonicalizes an external
+// CallbackClientRegistry is an immutable registry of supported initiator
+// callback clients and their client-specific conversation address rules.
+type CallbackClientRegistry struct {
+	specs map[string]CallbackClientSpec
+	names []string
+}
+
+// ValidCallbackClientName reports whether name follows the canonical client
+// identifier grammar (^[a-z][a-z0-9_-]{0,63}$).
+func ValidCallbackClientName(name string) bool {
+	if len(name) == 0 || len(name) > maxCallbackClientNameLen {
+		return false
+	}
+	if name[0] < 'a' || name[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidCallbackConversationID enforces universal syntactic safety bounds on any
+// external conversation address: non-empty, up to 256 bytes, printable ASCII
+// without whitespace or control characters (0x21..0x7e).
+func ValidCallbackConversationID(raw string) bool {
+	if len(raw) == 0 || len(raw) > maxCallbackConversationIDLen || !utf8.ValidString(raw) {
+		return false
+	}
+	for i := range len(raw) {
+		if raw[i] <= 0x20 || raw[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeCodexConversationID validates and canonicalizes a Codex external
 // conversation/thread UUID (full 36-char hyphenated non-nil UUID, lowercase).
-func NormalizeCallbackConversationID(raw string) (string, bool) {
-	if len(raw) != 36 {
+func NormalizeCodexConversationID(raw string) (string, bool) {
+	if !ValidCallbackConversationID(raw) || len(raw) != 36 {
 		return "", false
 	}
 	lower := strings.ToLower(raw)
@@ -183,6 +236,123 @@ func NormalizeCallbackConversationID(raw string) (string, bool) {
 		return "", false
 	}
 	return lower, true
+}
+
+// NewCallbackClientRegistry validates and constructs an immutable callback client registry.
+func NewCallbackClientRegistry(specs ...CallbackClientSpec) (*CallbackClientRegistry, error) {
+	reg := &CallbackClientRegistry{
+		specs: make(map[string]CallbackClientSpec, len(specs)),
+		names: make([]string, 0, len(specs)),
+	}
+	for _, spec := range specs {
+		if !ValidCallbackClientName(spec.Name) {
+			return nil, errors.New("invalid callback client name")
+		}
+		if spec.NormalizeConversationID == nil {
+			return nil, errors.New("callback client conversation normalizer required")
+		}
+		if _, dup := reg.specs[spec.Name]; dup {
+			return nil, errors.New("duplicate callback client registration")
+		}
+		reg.specs[spec.Name] = spec
+		reg.names = append(reg.names, spec.Name)
+	}
+	slices.Sort(reg.names)
+	return reg, nil
+}
+
+var defaultCallbackClients = mustNewDefaultCallbackClientRegistry()
+
+func mustNewDefaultCallbackClientRegistry() *CallbackClientRegistry {
+	reg, err := NewCallbackClientRegistry(CallbackClientSpec{
+		Name:                    CallbackClientCodex,
+		NormalizeConversationID: NormalizeCodexConversationID,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return reg
+}
+
+// DefaultCallbackClientRegistry returns the immutable production registry of
+// supported initiator callback clients (currently only "codex").
+func DefaultCallbackClientRegistry() *CallbackClientRegistry {
+	return defaultCallbackClients
+}
+
+func (r *CallbackClientRegistry) effective() *CallbackClientRegistry {
+	if r == nil {
+		return defaultCallbackClients
+	}
+	return r
+}
+
+// With returns a new immutable registry containing all clients in r plus specs.
+func (r *CallbackClientRegistry) With(specs ...CallbackClientSpec) (*CallbackClientRegistry, error) {
+	base := r.effective()
+	combined := make([]CallbackClientSpec, 0, len(base.specs)+len(specs))
+	for spec := range maps.Values(base.specs) {
+		combined = append(combined, spec)
+	}
+	combined = append(combined, specs...)
+	return NewCallbackClientRegistry(combined...)
+}
+
+// Lookup returns the client specification registered for client, if any.
+func (r *CallbackClientRegistry) Lookup(client string) (CallbackClientSpec, bool) {
+	spec, ok := r.effective().specs[client]
+	return spec, ok
+}
+
+// Supports reports whether client is registered in r.
+func (r *CallbackClientRegistry) Supports(client string) bool {
+	_, ok := r.Lookup(client)
+	return ok
+}
+
+// Clients returns a sorted copy of registered client identifiers.
+func (r *CallbackClientRegistry) Clients() []string {
+	return slices.Clone(r.effective().names)
+}
+
+// NormalizeConversationID validates universal safety bounds on raw (printable
+// non-whitespace ASCII, 1..256 bytes) before invoking the client normalizer,
+// then enforces universal safety and idempotency on the normalized result.
+func (r *CallbackClientRegistry) NormalizeConversationID(client, raw string) (string, bool) {
+	spec, ok := r.Lookup(client)
+	if !ok {
+		return "", false
+	}
+	if !ValidCallbackConversationID(raw) {
+		return "", false
+	}
+	norm, ok := spec.NormalizeConversationID(raw)
+	if !ok || !ValidCallbackConversationID(norm) {
+		return "", false
+	}
+	again, ok := spec.NormalizeConversationID(norm)
+	if !ok || again != norm {
+		return "", false
+	}
+	return norm, true
+}
+
+// IsCanonicalConversationID reports whether client is registered and raw is
+// already in canonical normalized form for that client.
+func (r *CallbackClientRegistry) IsCanonicalConversationID(client, raw string) bool {
+	norm, ok := r.NormalizeConversationID(client, raw)
+	return ok && norm == raw
+}
+
+// ValidCallbackClient reports whether client is in the default production callback registry.
+func ValidCallbackClient(client string) bool {
+	return defaultCallbackClients.Supports(client)
+}
+
+// NormalizeCallbackConversationID validates and canonicalizes an external
+// conversation address using the default production callback client registry.
+func NormalizeCallbackConversationID(client, raw string) (string, bool) {
+	return defaultCallbackClients.NormalizeConversationID(client, raw)
 }
 
 // ValidCallbackKind reports whether kind is a supported attention callback event kind.

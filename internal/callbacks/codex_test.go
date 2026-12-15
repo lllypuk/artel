@@ -35,7 +35,7 @@ type fakeCodexBehavior struct {
 	unsupportedTurnStart   bool
 	dropAfterTurnStart     bool
 	hangOnRead             bool
-	hangOnTurnStart        bool
+	onTurnStart            func()
 	sendServerReqBefore    bool
 	readBothResultAndError bool
 	turnBothResultAndError bool
@@ -256,8 +256,8 @@ func (s *fakeCodexServer) replyRPC(conn net.Conn, id json.RawMessage, method str
 		s.turnCount++
 		n := s.turnCount
 		s.mu.Unlock()
-		if beh.hangOnTurnStart {
-			time.Sleep(5 * time.Second)
+		if beh.onTurnStart != nil {
+			beh.onTurnStart()
 			return false
 		}
 		if beh.turnBothResultAndError {
@@ -656,31 +656,32 @@ func TestCodexAdapterCancellationAbortsBlockedIOAndPreventsTurnStart(t *testing.
 		t.Fatalf("blocked Check did not abort promptly on cancel: rep=%+v elapsed=%v", rep, time.Since(start))
 	}
 
-	// 2. Cancel during thread/resume prevents writing turn/start altogether.
+	// 2. Cancel at the pre-send guard, after resume and before any turn/start bytes.
+	// Canceling from the server after replying to resume races the client's write.
 	ctx2, cancel2 := context.WithCancel(t.Context())
 	defer cancel2()
-	srv.setBehavior(fakeCodexBehavior{
-		threadStatus: "idle",
-		onResumeReplied: func() {
-			cancel2()
-		},
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle"})
+	res := adapter.Dispatch(ctx2, threadID, payload, func(context.Context) error {
+		cancel2()
+		return nil
 	})
-	res := adapter.Dispatch(ctx2, threadID, payload, allowPreSend)
 	if res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureTemporaryError {
 		t.Fatalf("cancel before turn/start must return retryable_failure/temporary_error, got %+v", res)
 	}
 	_, turns, _, _ := srv.snapshot()
 	if turns != 0 {
-		t.Fatalf("expected 0 turn/start calls when canceled during resume, got %d", turns)
+		t.Fatalf("expected 0 turn/start calls when canceled before send, got %d", turns)
 	}
 
 	// 3. Cancel while blocked waiting for turn/start response aborts promptly as unknown/interrupted.
 	ctx3, cancel3 := context.WithCancel(t.Context())
-	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", hangOnTurnStart: true})
-	go func() {
-		time.Sleep(80 * time.Millisecond)
+	defer cancel3()
+	release := make(chan struct{})
+	defer close(release)
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", onTurnStart: func() {
 		cancel3()
-	}()
+		<-release
+	}})
 	start = time.Now()
 	res = adapter.Dispatch(ctx3, threadID, payload, allowPreSend)
 	if res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != domain.CallbackUnknownInterrupted || time.Since(start) > 2*time.Second {

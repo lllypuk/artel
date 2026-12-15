@@ -18,10 +18,16 @@ type RecoveryGuide struct {
 }
 
 // BuildRecoveryGuide returns actionable static recovery commands when cb is in
-// dispatching or unknown state, and nil otherwise.
+// dispatching or unknown state using the default production callback client
+// registry, and nil otherwise.
 func BuildRecoveryGuide(cb domain.RequestCallback) *RecoveryGuide {
-	_, convOK := domain.NormalizeCallbackConversationID(cb.ConversationID)
-	if !isCanonicalUUID(cb.ID) || !isCanonicalUUID(cb.RequestID) || !isCanonicalUUID(cb.BindingID) || !convOK || cb.Version < 1 {
+	return BuildRecoveryGuideWithRegistry(nil, cb)
+}
+
+// BuildRecoveryGuideWithRegistry returns actionable static recovery commands
+// when cb is in dispatching or unknown state and valid in clients, and nil otherwise.
+func BuildRecoveryGuideWithRegistry(clients *domain.CallbackClientRegistry, cb domain.RequestCallback) *RecoveryGuide {
+	if !isCanonicalUUID(cb.ID) || !isCanonicalUUID(cb.RequestID) || !isCanonicalUUID(cb.BindingID) || !clients.IsCanonicalConversationID(cb.Client, cb.ConversationID) || cb.Version < 1 {
 		return nil
 	}
 	inspect := fmt.Sprintf("artelctl callbacks show --callback %s", cb.ID)
@@ -90,10 +96,17 @@ func buildUnknownRecovery(cb domain.RequestCallback, inspect string) *RecoveryGu
 }
 
 // BuildConversationBlockedRecovery builds safe diagnostics when another callback
-// holds the global (client, conversation_id) reservation.
+// holds the global (client, conversation_id) reservation, using the default
+// production callback client registry.
 func BuildConversationBlockedRecovery(cb domain.RequestCallback, blockingID string) *RecoveryGuide {
-	_, convOK := domain.NormalizeCallbackConversationID(cb.ConversationID)
-	if !isCanonicalUUID(cb.ID) || !convOK || !isCanonicalUUID(blockingID) {
+	return BuildConversationBlockedRecoveryWithRegistry(nil, cb, blockingID)
+}
+
+// BuildConversationBlockedRecoveryWithRegistry builds safe diagnostics when
+// another callback holds the global (client, conversation_id) reservation and
+// cb is valid in clients.
+func BuildConversationBlockedRecoveryWithRegistry(clients *domain.CallbackClientRegistry, cb domain.RequestCallback, blockingID string) *RecoveryGuide {
+	if !isCanonicalUUID(cb.ID) || !clients.IsCanonicalConversationID(cb.Client, cb.ConversationID) || !isCanonicalUUID(blockingID) {
 		return nil
 	}
 	inspect := fmt.Sprintf("artelctl callbacks show --callback %s", blockingID)

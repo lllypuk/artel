@@ -90,6 +90,8 @@ type Store struct {
 	acpRetryPolicy      ACPSetupRetryPolicy
 	deliveryPolicyMu    sync.Mutex
 	deliveryPolicyLocks map[string]chan struct{}
+	callbackClientsMu   sync.RWMutex
+	callbackClients     *domain.CallbackClientRegistry
 }
 
 type Snapshot struct {
@@ -132,6 +134,16 @@ type Result struct {
 type Mutation struct{ Key, Method, Path, Hash string }
 
 func Open(ctx context.Context, path string) (*Store, error) {
+	return OpenWithCallbackClients(ctx, path, nil)
+}
+
+// OpenWithCallbackClients opens the SQLite store configured with the given
+// callback client registry before any migrations, recovery, or API operations.
+// Passing nil uses domain.DefaultCallbackClientRegistry().
+func OpenWithCallbackClients(ctx context.Context, path string, clients *domain.CallbackClientRegistry) (*Store, error) {
+	if clients == nil {
+		clients = domain.DefaultCallbackClientRegistry()
+	}
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("database path: %w", err)
@@ -160,6 +172,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		acpClock:            time.Now,
 		acpRetryPolicy:      DefaultACPSetupRetryPolicy(),
 		deliveryPolicyLocks: make(map[string]chan struct{}),
+		callbackClients:     clients,
 	}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()

@@ -813,9 +813,10 @@ paths:
       operationId: putWorkRequestCallbackBinding
       description: >-
         Owner-only explicit post-turn initiator callback binding between one autonomous work
-        request and one exact external conversation/thread UUID (first adapter: client="codex").
-        Atomically materializes open owner decisions, active blocks, or request_completed without
-        duplicating live callbacks.
+        request and one exact external conversation identifier validated and normalized by the
+        registered callback client (production registry currently enables only client="codex"
+        with strict 36-char non-nil UUIDs; no implicit selectors). Atomically materializes open
+        owner decisions, active blocks, or request_completed without duplicating live callbacks.
       security: [{owner: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
@@ -2915,13 +2916,25 @@ components:
       properties:
         action: {type: string, enum: [unknown, pending, queued, confirmed, dismissed]}
         expected_version: {$ref: '#/components/schemas/Version'}
+    CallbackClient:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-z][a-z0-9_-]*$'
+      description: Registered initiator callback client identifier (production registry currently enables only codex).
+    CallbackConversationID:
+      type: string
+      minLength: 1
+      maxLength: 256
+      pattern: '^[!-~]+$'
+      description: Explicit external conversation identifier validated and normalized by the registered callback client (strict 36-char non-nil UUID for codex; printable non-whitespace ASCII only).
     PutCallbackBinding:
       type: object
       additionalProperties: false
       required: [client, conversation_id]
       properties:
-        client: {type: string, enum: [codex]}
-        conversation_id: {$ref: '#/components/schemas/UUID'}
+        client: {$ref: '#/components/schemas/CallbackClient'}
+        conversation_id: {$ref: '#/components/schemas/CallbackConversationID'}
         expected_version: {type: integer, format: int64, minimum: 0}
     CallbackBinding:
       type: object
@@ -2931,8 +2944,8 @@ components:
         id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
-        client: {type: string, minLength: 1, pattern: '^[a-z][a-z0-9_-]*$'}
-        conversation_id: {$ref: '#/components/schemas/UUID'}
+        client: {$ref: '#/components/schemas/CallbackClient'}
+        conversation_id: {$ref: '#/components/schemas/CallbackConversationID'}
         status: {type: string, enum: [active, revoked]}
         version: {$ref: '#/components/schemas/Version'}
         created_at: {type: string, format: date-time}
@@ -2949,8 +2962,8 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         binding_id: {$ref: '#/components/schemas/UUID'}
         binding_version: {$ref: '#/components/schemas/Version'}
-        client: {type: string, minLength: 1, pattern: '^[a-z][a-z0-9_-]*$'}
-        conversation_id: {$ref: '#/components/schemas/UUID'}
+        client: {$ref: '#/components/schemas/CallbackClient'}
+        conversation_id: {$ref: '#/components/schemas/CallbackConversationID'}
         kind: {type: string, enum: [decision_requested, work_blocked, request_completed]}
         source_id: {type: string, minLength: 1}
         state: {type: string, enum: [pending, dispatching, unknown, accepted, processing, replied, superseded, dismissed]}
@@ -2989,7 +3002,7 @@ components:
         id: {$ref: '#/components/schemas/UUID'}
         callback_id: {$ref: '#/components/schemas/UUID'}
         binding_id: {$ref: '#/components/schemas/UUID'}
-        conversation_id: {$ref: '#/components/schemas/UUID'}
+        conversation_id: {$ref: '#/components/schemas/CallbackConversationID'}
         attempt_number: {type: integer, minimum: 1}
         receiver_id: {type: string, maxLength: 128}
         state: {type: string, enum: [dispatching, retryable_failure, unsupported_client, unknown, accepted]}
@@ -3038,7 +3051,7 @@ components:
       properties:
         expected_version: {$ref: '#/components/schemas/Version'}
         binding_id: {$ref: '#/components/schemas/UUID'}
-        conversation_id: {$ref: '#/components/schemas/UUID'}
+        conversation_id: {$ref: '#/components/schemas/CallbackConversationID'}
         receiver_id: {type: string, maxLength: 128}
     CallbackClaimResult:
       type: object

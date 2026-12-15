@@ -65,6 +65,13 @@ func callbacksFail(errOut io.Writer, code int, message string) int {
 }
 
 func callbacksCmd(args []string, out, errOut io.Writer) int {
+	return callbacksCmdWithRegistry(context.Background(), args, out, errOut, callbacks.DefaultRegistry())
+}
+
+func callbacksCmdWithRegistry(ctx context.Context, args []string, out, errOut io.Writer, reg *callbacks.Registry) int {
+	if reg == nil {
+		reg = callbacks.DefaultRegistry()
+	}
 	if len(args) < 1 {
 		return callbacksFail(errOut, 2, callbacksUsage)
 	}
@@ -74,23 +81,23 @@ func callbacksCmd(args []string, out, errOut io.Writer) int {
 	}
 	switch sub {
 	case "bind":
-		return runCallbacksBind(args[1:], out, errOut)
+		return runCallbacksBind(args[1:], out, errOut, reg)
 	case "binding":
 		return runCallbacksBinding(args[1:], out, errOut)
 	case "unbind":
 		return runCallbacksUnbind(args[1:], out, errOut)
 	case "check":
-		return runCallbacksCheck(args[1:], out, errOut)
+		return runCallbacksCheck(args[1:], out, errOut, reg)
 	case "receive":
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		runCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		return runCallbacksReceive(ctx, args[1:], out, errOut)
+		return runCallbacksReceive(runCtx, args[1:], out, errOut, reg)
 	case "list":
 		return runCallbacksList(args[1:], out, errOut)
 	case "show":
-		return runCallbacksShow(args[1:], out, errOut)
+		return runCallbacksShow(args[1:], out, errOut, reg)
 	case "details":
-		return runCallbacksDetails(args[1:], out, errOut)
+		return runCallbacksDetails(args[1:], out, errOut, reg)
 	case "ack":
 		return runCallbacksAck(args[1:], out, errOut)
 	case "confirm-reply":
@@ -199,27 +206,16 @@ func printCallbackJSON(out, errOut io.Writer, value any, committedID, key string
 	return 0
 }
 
-func validateCodexSocketFlag(socket string) error {
-	if strings.TrimSpace(socket) == "" {
-		return errors.New("--codex-socket required for codex adapter")
-	}
-	if strings.ContainsRune(socket, 0) {
-		return errors.New("invalid --codex-socket path")
-	}
-	for i := range len(socket) {
-		if socket[i] < 0x20 || socket[i] == 0x7f {
-			return errors.New("invalid --codex-socket path")
-		}
-	}
-	return local.CheckNoSymlinks(socket)
+func unsupportedCallbackClientMessage(reg *callbacks.Registry) string {
+	return fmt.Sprintf("unsupported --client (supported: %s)", strings.Join(reg.SupportedClients(), ", "))
 }
 
-func runCallbacksBind(args []string, out, errOut io.Writer) int {
+func runCallbacksBind(args []string, out, errOut io.Writer, reg *callbacks.Registry) int {
 	var opts callbacksCLIOptions
-	fs := newCallbacksFlagSet("bind", &opts, "Owner-only explicit post-turn callback binding from one request to one canonical conversation UUID.")
+	fs := newCallbacksFlagSet("bind", &opts, "Owner-only explicit post-turn callback binding from one request to one client-validated conversation address.")
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
-	fs.StringVar(&opts.clientName, "client", domain.CallbackClientCodex, "callback client adapter (codex)")
-	fs.StringVar(&opts.conversationID, "conversation", "", "full canonical conversation/thread UUID (required; no 'latest', 'active', or env fallback)")
+	fs.StringVar(&opts.clientName, "client", domain.CallbackClientCodex, "registered callback client adapter (default codex)")
+	fs.StringVar(&opts.conversationID, "conversation", "", "explicit conversation identifier validated by the selected client (canonical UUID for codex; no 'latest', 'active', or env fallback)")
 	fs.Int64Var(&opts.expectedVersion, "expected-version", 0, "optional CAS binding version (0 asserts none exists)")
 	fs.StringVar(&opts.requestKey, "request-id", "", "idempotency UUID for this mutation")
 	if help, msg := parseCallbacksFlags(fs, args, &opts, out); help {
@@ -230,12 +226,12 @@ func runCallbacksBind(args []string, out, errOut io.Writer) int {
 	if !validCanonicalID(opts.requestID) {
 		return callbacksFail(errOut, 2, "canonical --request UUID required")
 	}
-	canonicalConv, ok := domain.NormalizeCallbackConversationID(opts.conversationID)
-	if !ok {
-		return callbacksFail(errOut, 2, "full canonical --conversation UUID required")
+	if !reg.Supports(opts.clientName) {
+		return callbacksFail(errOut, 2, unsupportedCallbackClientMessage(reg))
 	}
-	if !domain.ValidCallbackClient(opts.clientName) {
-		return callbacksFail(errOut, 2, "unsupported --client (expected codex)")
+	canonicalConv, ok := reg.NormalizeConversationID(opts.clientName, opts.conversationID)
+	if !ok {
+		return callbacksFail(errOut, 2, fmt.Sprintf("invalid --conversation for client %s", opts.clientName))
 	}
 	if opts.hasExpectedVer && opts.expectedVersion < 0 {
 		return callbacksFail(errOut, 2, "non-negative --expected-version required")
@@ -328,13 +324,13 @@ func runCallbacksUnbind(args []string, out, errOut io.Writer) int {
 	return printCallbackJSON(out, errOut, binding, binding.ID, key)
 }
 
-func runCallbacksCheck(args []string, out, errOut io.Writer) int {
+func runCallbacksCheck(args []string, out, errOut io.Writer, reg *callbacks.Registry) int {
 	var opts callbacksCLIOptions
 	fs := newCallbacksFlagSet("check", &opts, "Check client callback support at connect time (exit 0 if supported, 3 if unsupported/unavailable).")
-	fs.StringVar(&opts.clientName, "client", domain.CallbackClientCodex, "callback client adapter (codex)")
+	fs.StringVar(&opts.clientName, "client", domain.CallbackClientCodex, "registered callback client adapter (default codex)")
 	fs.StringVar(&opts.requestID, "request", "", "optional request UUID to read the bound conversation from arteld")
-	fs.StringVar(&opts.conversationID, "conversation", "", "explicit canonical conversation UUID (required if --request is omitted)")
-	fs.StringVar(&opts.codexSocket, "codex-socket", "", "explicit local Codex App Server Unix WebSocket path")
+	fs.StringVar(&opts.conversationID, "conversation", "", "explicit conversation identifier validated by the selected client (required if --request is omitted)")
+	fs.StringVar(&opts.codexSocket, "codex-socket", "", "explicit local Codex App Server Unix WebSocket path (for --client codex)")
 	fs.DurationVar(&opts.dispatchTimeout, "timeout", 15*time.Second, "per-check timeout")
 	if help, msg := parseCallbacksFlags(fs, args, &opts, out); help {
 		return 0
@@ -344,28 +340,28 @@ func runCallbacksCheck(args []string, out, errOut io.Writer) int {
 	if opts.dispatchTimeout <= 0 {
 		return callbacksFail(errOut, 2, "positive --timeout required")
 	}
-	if !domain.ValidCallbackClient(opts.clientName) {
+	if !reg.Supports(opts.clientName) {
 		rep := callbacks.CapabilityReport{
 			Client:     opts.clientName,
 			Supported:  false,
 			Reason:     domain.CallbackFailureUnsupportedClient,
-			Diagnostic: "unsupported callback client (supported: codex)",
+			Diagnostic: fmt.Sprintf("unsupported callback client (supported: %s)", strings.Join(reg.SupportedClients(), ", ")),
 		}
 		if printCallbackJSON(out, errOut, rep, "", "") != 0 {
 			return 1
 		}
 		return 3
 	}
-	if err := validateCodexSocketFlag(opts.codexSocket); err != nil {
+	adapter, err := reg.BuildAdapter(opts.clientName, callbacks.AdapterConfig{
+		CodexSocket: opts.codexSocket,
+		Timeout:     opts.dispatchTimeout,
+	})
+	if err != nil {
 		return callbacksFail(errOut, 2, err.Error())
 	}
-	convID, code := resolveCheckConversationID(opts, errOut)
+	convID, code := resolveCheckConversationID(reg, opts, out, errOut)
 	if code != 0 {
 		return code
-	}
-	adapter := callbacks.CodexAppServerAdapter{
-		Socket:  opts.codexSocket,
-		Timeout: opts.dispatchTimeout,
 	}
 	rep := adapter.Check(context.Background(), convID)
 	if printCallbackJSON(out, errOut, rep, "", "") != 0 {
@@ -377,11 +373,11 @@ func runCallbacksCheck(args []string, out, errOut io.Writer) int {
 	return 0
 }
 
-func resolveCheckConversationID(opts callbacksCLIOptions, errOut io.Writer) (string, int) {
+func resolveCheckConversationID(reg *callbacks.Registry, opts callbacksCLIOptions, out, errOut io.Writer) (string, int) {
 	if opts.conversationID != "" {
-		canonicalConv, ok := domain.NormalizeCallbackConversationID(opts.conversationID)
+		canonicalConv, ok := reg.NormalizeConversationID(opts.clientName, opts.conversationID)
 		if !ok {
-			return "", callbacksFail(errOut, 2, "full canonical --conversation UUID required")
+			return "", callbacksFail(errOut, 2, fmt.Sprintf("invalid --conversation for client %s", opts.clientName))
 		}
 		return canonicalConv, 0
 	}
@@ -400,12 +396,28 @@ func resolveCheckConversationID(opts callbacksCLIOptions, errOut io.Writer) (str
 	if b.Status != domain.CallbackBindingActive {
 		return "", callbacksFail(errOut, 1, "callback binding for request is not active")
 	}
+	if b.Client != opts.clientName {
+		rep := callbacks.CapabilityReport{
+			Client:         opts.clientName,
+			ConversationID: b.ConversationID,
+			Supported:      false,
+			Reason:         domain.CallbackFailureUnsupportedClient,
+			Diagnostic:     fmt.Sprintf("active binding targets client %q, check requested %q", b.Client, opts.clientName),
+		}
+		if printCallbackJSON(out, errOut, rep, "", "") != 0 {
+			return "", 1
+		}
+		return "", 3
+	}
+	if !reg.IsCanonicalConversationID(b.Client, b.ConversationID) {
+		return "", callbacksFail(errOut, 1, "active callback binding has invalid conversation_id for client")
+	}
 	return b.ConversationID, 0
 }
 
-func validateCallbackReceiveOptions(opts callbacksCLIOptions) error {
-	if !domain.ValidCallbackClient(opts.clientName) {
-		return errors.New("unsupported --client (expected codex)")
+func validateCallbackReceiveOptions(reg *callbacks.Registry, opts callbacksCLIOptions) error {
+	if !reg.Supports(opts.clientName) {
+		return errors.New(unsupportedCallbackClientMessage(reg))
 	}
 	if !validCanonicalID(opts.requestID) {
 		return errors.New("canonical --request UUID required")
@@ -419,9 +431,6 @@ func validateCallbackReceiveOptions(opts callbacksCLIOptions) error {
 	if !domain.ValidReceiverID(opts.receiverID) {
 		return errors.New("invalid --receiver-id")
 	}
-	if err := validateCodexSocketFlag(opts.codexSocket); err != nil {
-		return err
-	}
 	if opts.dispatchTimeout <= 0 {
 		return errors.New("positive --dispatch-timeout required")
 	}
@@ -431,14 +440,14 @@ func validateCallbackReceiveOptions(opts callbacksCLIOptions) error {
 	return nil
 }
 
-func runCallbacksReceive(ctx context.Context, args []string, out, errOut io.Writer) int {
+func runCallbacksReceive(ctx context.Context, args []string, out, errOut io.Writer, reg *callbacks.Registry) int {
 	var opts callbacksCLIOptions
-	fs := newCallbacksFlagSet("receive", &opts, "Long-lived explicitly owner-enabled post-turn callback receiver (NDJSON; first adapter: codex).")
-	fs.StringVar(&opts.clientName, "client", domain.CallbackClientCodex, "callback client adapter (codex)")
+	fs := newCallbacksFlagSet("receive", &opts, "Long-lived explicitly owner-enabled post-turn callback receiver (NDJSON; registered adapters via core registry).")
+	fs.StringVar(&opts.clientName, "client", domain.CallbackClientCodex, "registered callback client adapter (default codex)")
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
 	fs.StringVar(&opts.cursorFile, "cursor-file", "", "private 0600 SSE cursor file (required)")
 	fs.StringVar(&opts.receiverID, "receiver-id", "", "optional receiver label recorded on attempts")
-	fs.StringVar(&opts.codexSocket, "codex-socket", "", "explicit local Codex App Server Unix WebSocket path (required)")
+	fs.StringVar(&opts.codexSocket, "codex-socket", "", "explicit local Codex App Server Unix WebSocket path (required for --client codex)")
 	fs.DurationVar(&opts.dispatchTimeout, "dispatch-timeout", 15*time.Second, "per-dispatch timeout for external client")
 	fs.DurationVar(&opts.retryInterval, "retry-interval", 5*time.Second, "bounded reconcile/retry interval")
 	if help, msg := parseCallbacksFlags(fs, args, &opts, out); help {
@@ -446,7 +455,14 @@ func runCallbacksReceive(ctx context.Context, args []string, out, errOut io.Writ
 	} else if msg != "" {
 		return callbacksFail(errOut, 2, msg)
 	}
-	if err := validateCallbackReceiveOptions(opts); err != nil {
+	if err := validateCallbackReceiveOptions(reg, opts); err != nil {
+		return callbacksFail(errOut, 2, err.Error())
+	}
+	adapter, err := reg.BuildAdapter(opts.clientName, callbacks.AdapterConfig{
+		CodexSocket: opts.codexSocket,
+		Timeout:     opts.dispatchTimeout,
+	})
+	if err != nil {
 		return callbacksFail(errOut, 2, err.Error())
 	}
 
@@ -462,12 +478,9 @@ func runCallbacksReceive(ctx context.Context, args []string, out, errOut io.Writ
 	}
 	defer evClient.Close()
 
-	adapter := callbacks.CodexAppServerAdapter{
-		Socket:  opts.codexSocket,
-		Timeout: opts.dispatchTimeout,
-	}
 	rec, err := callbacks.NewReceiver(client, evClient, adapter, callbacks.ReceiverOptions{
 		Client:        opts.clientName,
+		Clients:       reg.Clients(),
 		RequestID:     opts.requestID,
 		CursorFile:    opts.cursorFile,
 		ReceiverID:    opts.receiverID,
@@ -569,7 +582,7 @@ func runCallbacksList(args []string, out, errOut io.Writer) int {
 	return printCallbackJSON(out, errOut, page, "", "")
 }
 
-func runCallbacksShow(args []string, out, errOut io.Writer) int {
+func runCallbacksShow(args []string, out, errOut io.Writer, reg *callbacks.Registry) int {
 	var opts callbacksCLIOptions
 	fs := newCallbacksFlagSet("show", &opts, "Owner-only inspection of one callback, bounded attempt history, timing intervals, and recovery guidance.")
 	fs.StringVar(&opts.callbackID, "callback", "", "callback UUID (required)")
@@ -609,12 +622,12 @@ func runCallbacksShow(args []string, out, errOut io.Writer) int {
 		NextAttemptsAfter: detail.NextAttemptsAfter,
 		HasMoreAttempts:   detail.HasMoreAttempts,
 		Timing:            detail.Timing,
-		Recovery:          callbacks.BuildRecoveryGuide(detail.Callback),
+		Recovery:          callbacks.BuildRecoveryGuideWithRegistry(reg.Clients(), detail.Callback),
 	}
 	return printCallbackJSON(out, errOut, view, "", "")
 }
 
-func runCallbacksDetails(args []string, out, errOut io.Writer) int {
+func runCallbacksDetails(args []string, out, errOut io.Writer, reg *callbacks.Registry) int {
 	var opts callbacksCLIOptions
 	fs := newCallbacksFlagSet("details", &opts, "Owner-only full details for one callback UUID (request, decision/options/recommendation, block/review, outcome, timing, and exact commands).")
 	fs.StringVar(&opts.callbackID, "callback", "", "callback UUID (required)")
@@ -636,7 +649,7 @@ func runCallbacksDetails(args []string, out, errOut io.Writer) int {
 	}
 	defer client.Close()
 
-	details, err := callbacks.FetchCallbackDetails(context.Background(), client, opts.callbackID)
+	details, err := callbacks.FetchCallbackDetailsWithRegistry(context.Background(), client, reg.Clients(), opts.callbackID)
 	if err != nil {
 		return callbacksFail(errOut, 1, formatCallbackClientError(err, ""))
 	}

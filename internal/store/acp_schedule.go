@@ -308,7 +308,7 @@ func (s *Store) claimProjectWorkOnce(
 		if err != nil || rvCand == nil {
 			return nil, false, err
 		}
-		claimed, staleStopped, err := claimReviewCandidateTx(ctx, tx, projectID, rvCand, maxRounds)
+		claimed, staleStopped, err := claimReviewCandidateTx(ctx, tx, s.CallbackClients(), projectID, rvCand, maxRounds)
 		if err != nil {
 			return nil, false, err
 		}

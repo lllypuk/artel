@@ -483,7 +483,7 @@ func stillEligibleForSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment) (b
 	return eligible, err
 }
 
-func recordACPBlockTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, reason, nowStr string) error {
+func recordACPBlockTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, a *ACPAssignment, reason, nowStr string) error {
 	note := domain.ChannelMessage{ID: uuid.NewV4().String(), RequestID: a.RequestID, Author: "arteld", Recipient: domain.RequestOwner, Text: fmt.Sprintf("ACP assignment %s blocked: %s. After checking, send this assignment an owner message with instructions to resume.", a.Participant, reason), CreatedAt: nowStr}
 	t := requestTx{ctx: ctx, tx: tx}
 	if err := t.write("INSERT INTO request_channel(record,id,request_id) VALUES(?,?,?)", note, note.ID, a.RequestID); err != nil {
@@ -510,7 +510,7 @@ func recordACPBlockTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, reason,
 	}); err != nil {
 		return err
 	}
-	if err := materializeCallbackForActiveBindingTx(ctx, tx, a.RequestID, nowStr, callbackCandidate{
+	if err := materializeCallbackForActiveBindingTx(ctx, tx, clients, a.RequestID, nowStr, callbackCandidate{
 		Kind:        domain.CallbackKindWorkBlocked,
 		SourceID:    "acp:" + eventID,
 		BlockSource: domain.RequestBlockSourceACP,
@@ -569,7 +569,7 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		phase, handedOff, setupRetryCount, setupReason, obs, s.acpSetupRetryPolicy(), now,
 	)
 	if next == "blocked" {
-		if err := recordACPBlockTx(ctx, tx, a, reason, nowStr); err != nil {
+		if err := recordACPBlockTx(ctx, tx, s.CallbackClients(), a, reason, nowStr); err != nil {
 			return err
 		}
 	}
@@ -715,14 +715,14 @@ func (s *Store) recoverSetupACP(ctx context.Context) error {
 	nowStr := now.Format(time.RFC3339Nano)
 	policy := s.acpSetupRetryPolicy()
 	for _, r := range pending {
-		if err := reconcileSetupRowTx(ctx, tx, r.assign, r.setupRetryCount, hasTurns, policy, now, nowStr); err != nil {
+		if err := reconcileSetupRowTx(ctx, tx, s.CallbackClients(), r.assign, r.setupRetryCount, hasTurns, policy, now, nowStr); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func reconcileSetupRowTx(ctx context.Context, tx *sql.Tx, a ACPAssignment, setupRetryCount int, hasTurns bool, policy ACPSetupRetryPolicy, now time.Time, nowStr string) error {
+func reconcileSetupRowTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, a ACPAssignment, setupRetryCount int, hasTurns bool, policy ACPSetupRetryPolicy, now time.Time, nowStr string) error {
 	nextPhase := "idle"
 	nextRetry := setupRetryCount + 1
 	var nextRetryAfterMS any = now.Add(policy.delayForRetry(nextRetry)).UnixMilli()
@@ -740,7 +740,7 @@ func reconcileSetupRowTx(ctx context.Context, tx *sql.Tx, a ACPAssignment, setup
 			blocked = 1
 			recoveryMode = nil
 			reason := fmt.Sprintf("ACP setup interrupted by daemon restart; automatic retry budget exhausted (%d retries after %d attempts)", setupRetryCount, setupRetryCount+1)
-			if err := recordACPBlockTx(ctx, tx, &a, reason, nowStr); err != nil {
+			if err := recordACPBlockTx(ctx, tx, clients, &a, reason, nowStr); err != nil {
 				return err
 			}
 		} else {
