@@ -27,6 +27,7 @@ type stubAdapter struct {
 	client       string
 	checkRep     callbacks.CapabilityReport
 	dispatchRes  callbacks.DispatchResult
+	beforeGuard  func()
 	dispatchHook func(convID, payload string) callbacks.DispatchResult
 	dispatches   []string
 	checkCount   int
@@ -44,11 +45,29 @@ func (a *stubAdapter) Check(_ context.Context, convID string) callbacks.Capabili
 	return rep
 }
 
-func (a *stubAdapter) Dispatch(_ context.Context, convID, payload string) callbacks.DispatchResult {
+func (a *stubAdapter) Dispatch(ctx context.Context, convID, payload string, beforeSend callbacks.PreSendGuard) callbacks.DispatchResult {
 	a.mu.Lock()
-	a.dispatches = append(a.dispatches, payload)
+	pre := a.beforeGuard
 	hook := a.dispatchHook
 	res := a.dispatchRes
+	a.mu.Unlock()
+	if pre != nil {
+		pre()
+	}
+	if beforeSend == nil {
+		return callbacks.DispatchResult{
+			Outcome:       domain.CallbackAttemptRetryableFailure,
+			FailureReason: domain.CallbackFailureTemporaryError,
+		}
+	}
+	if err := beforeSend(ctx); err != nil {
+		return callbacks.DispatchResult{
+			Outcome:       domain.CallbackAttemptRetryableFailure,
+			FailureReason: domain.CallbackFailureTemporaryError,
+		}
+	}
+	a.mu.Lock()
+	a.dispatches = append(a.dispatches, payload)
 	a.mu.Unlock()
 	if hook != nil {
 		return hook(convID, payload)
@@ -437,5 +456,100 @@ func TestReceiverHaltsAutoRetryOnUnknownOutcomeAcrossRestart(t *testing.T) {
 	}
 	if adapter.count() != 1 {
 		t.Fatalf("unknown callback was blindly retried after restart: count=%d", adapter.count())
+	}
+}
+
+func TestReceiverPreSendGuardAbortsAfterDaemonRestartWithoutLaunchOrOverwrite(t *testing.T) {
+	s, _, cbClient, evClient, reqID, dir := setupCallbackEnv(t)
+	convA := uuid.NewV4().String()
+	convB := uuid.NewV4().String()
+	bA, err := cbClient.PutBinding(t.Context(), reqID, uuid.NewV4().String(), store.PutCallbackBindingInput{
+		Client:         domain.CallbackClientCodex,
+		ConversationID: convA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inResume := make(chan struct{})
+	releaseResume := make(chan struct{})
+	var once sync.Once
+	adapter := &stubAdapter{
+		client:      domain.CallbackClientCodex,
+		checkRep:    callbacks.CapabilityReport{Supported: true, TargetState: "idle"},
+		dispatchRes: callbacks.DispatchResult{Outcome: domain.CallbackAttemptAccepted, ClientRef: "turn-should-not-run"},
+		beforeGuard: func() {
+			once.Do(func() {
+				close(inResume)
+				<-releaseResume
+			})
+		},
+	}
+	abortedCh := make(chan callbacks.ReceiverEvent, 2)
+	rec, err := callbacks.NewReceiver(cbClient, evClient, adapter, callbacks.ReceiverOptions{
+		Client:        domain.CallbackClientCodex,
+		RequestID:     reqID,
+		CursorFile:    filepath.Join(dir, "cb-presend.cursor.json"),
+		RetryInterval: 50 * time.Millisecond,
+		OnEvent: func(ev callbacks.ReceiverEvent) error {
+			if ev.Type == "dispatch_aborted" {
+				abortedCh <- ev
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- rec.Run(ctx) }()
+
+	if _, err := s.MutateRequest(t.Context(), store.RequestTarget{Action: "ask", RequestID: reqID, Actor: domain.Coordinator}, uuid.NewV4().String(), store.RequestInput{
+		Question: "Pre-send guard choice", Scope: "cli", Options: []string{"a", "b"}, Recommendation: "a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-inResume:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for adapter resume phase")
+	}
+
+	// Simulate arteld crash+restart recovery while live receiver is inside thread/resume,
+	// then rebind to convB before releasing resume!
+	if err := s.RecoverCallbacks(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cbClient.PutBinding(t.Context(), reqID, uuid.NewV4().String(), store.PutCallbackBindingInput{
+		Client:          domain.CallbackClientCodex,
+		ConversationID:  convB,
+		ExpectedVersion: &bA.Version,
+	}); err != nil {
+		t.Fatalf("rebind after RecoverCallbacks: %v", err)
+	}
+	close(releaseResume)
+
+	var abortedEv callbacks.ReceiverEvent
+	select {
+	case abortedEv = <-abortedCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for dispatch_aborted event")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("receiver Run error: %v", err)
+	}
+	if adapter.count() != 0 {
+		t.Fatalf("expected 0 launches after pre-send guard abort, got %d", adapter.count())
+	}
+	cbState, _, err := cbClient.GetCallbackState(t.Context(), abortedEv.CallbackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cbState.State != domain.CallbackStateUnknown || cbState.UnknownReason != domain.CallbackUnknownDaemonRestart {
+		t.Fatalf("unknown/daemon_restart must not be overwritten after abort, got %+v", cbState)
 	}
 }

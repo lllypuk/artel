@@ -739,8 +739,72 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 		return
 	}
 
-	dispatchRes := r.adapter.Dispatch(ctx, claimed.Callback.ConversationID, claim.payload)
+	r.dispatchClaimedWithGuard(ctx, cancel, fatalMu, fatalErr, claimed, claim.payload)
+}
+
+var errDispatchPreSendAborted = errors.New("callback attempt is no longer active before send")
+
+func (r *Receiver) dispatchClaimedWithGuard(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, claimed domain.CallbackClaimResult, payload string) {
+	var (
+		preSendCalled bool
+		preSendFresh  bool
+		preSendStale  bool
+		preSendErr    error
+	)
+	beforeSend := func(guardCtx context.Context) error {
+		preSendCalled = true
+		if ctx.Err() != nil {
+			preSendErr = ctx.Err()
+			return preSendErr
+		}
+		preSendFresh, preSendStale, preSendErr = r.verifyPreExecFreshness(guardCtx, claimed)
+		if preSendErr != nil {
+			return preSendErr
+		}
+		if !preSendFresh {
+			return errDispatchPreSendAborted
+		}
+		return nil
+	}
+
+	dispatchRes := r.adapter.Dispatch(ctx, claimed.Callback.ConversationID, payload, beforeSend)
+	if preSendCalled && !preSendFresh {
+		r.handlePreSendAbort(ctx, cancel, fatalMu, fatalErr, claimed, preSendStale, preSendErr)
+		return
+	}
 	r.recordAttemptOutcome(ctx, cancel, fatalMu, fatalErr, claimed, dispatchRes)
+}
+
+func (r *Receiver) handlePreSendAbort(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, claimed domain.CallbackClaimResult, stale bool, err error) {
+	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
+			return
+		}
+		if stale {
+			r.closeStaleClaimedAttempt(ctx, cancel, fatalMu, fatalErr, claimed)
+			return
+		}
+		r.closeTransientUnstartedAttempt(ctx, claimed)
+		return
+	}
+	// Attempt is no longer dispatching or no longer owned by claimed.Attempt.ID
+	// (e.g., daemon restarted into unknown/daemon_restart or owner fenced it).
+	// External send was aborted before launch; do not overwrite daemon state or retry.
+	r.emitOrRecordFatal(cancel, fatalMu, fatalErr, ReceiverEvent{
+		Type:           "dispatch_aborted",
+		CallbackID:     claimed.Callback.ID,
+		AttemptID:      claimed.Attempt.ID,
+		AttemptNumber:  claimed.Attempt.AttemptNumber,
+		RequestID:      claimed.Callback.RequestID,
+		ProjectID:      claimed.Callback.ProjectID,
+		BindingID:      claimed.Callback.BindingID,
+		Client:         claimed.Callback.Client,
+		ConversationID: claimed.Callback.ConversationID,
+		Kind:           claimed.Callback.Kind,
+		State:          claimed.Callback.State,
+		Message:        "aborted callback launch before send because attempt is no longer active",
+	})
 }
 
 func (r *Receiver) prepareClaim(ctx context.Context, cb domain.RequestCallback) (pendingClaim, bool, error) {

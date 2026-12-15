@@ -1593,6 +1593,213 @@ def main():
             )
             assert len(listed_c["callbacks"]) == 0, listed_c
 
+            # Scenario 6A: Live receiver survives arteld restart during held thread/resume ->
+            # RecoverCallbacks moves attempt to unknown/daemon_restart, binding switches thread_e -> thread_f,
+            # releasing resume aborts BEFORE turn/start (0 turn/start, unknown preserved), and explicit
+            # resolve --action pending cleanly delivers to thread_f!
+            thread_e = str(uuid.uuid4())
+            thread_f = str(uuid.uuid4())
+            thread_g = str(uuid.uuid4())
+            fake_codex.add_thread(thread_e)
+            fake_codex.add_thread(thread_f)
+            fake_codex.add_thread(thread_g)
+
+            req4 = json.loads(
+                run_cli(env, ["requests", "create", *owner_flags, "--project", proj["id"], "--goal", "Restart during resume guard"]).stdout
+            )
+            req4_id = req4["id"]
+            coord4_file = priv / "coord4.grant"
+            run_cli(env, ["requests", "credential", *owner_flags, "--request", req4_id, "--participant", "coordinator", "--output", str(coord4_file)])
+            run_cli(env, ["requests", "start", "--endpoint", endpoint, "--agent-file", str(coord4_file)])
+            run_cli(env, ["callbacks", "bind", *owner_flags, "--request", req4_id, "--client", "codex", "--conversation", thread_e])
+            run_cli(
+                env,
+                [
+                    "requests",
+                    "ask",
+                    "--endpoint",
+                    endpoint,
+                    "--agent-file",
+                    str(coord4_file),
+                    "--question",
+                    "Survive daemon restart during resume",
+                    "--scope",
+                    "cli",
+                    "--option",
+                    "yes",
+                    "--option",
+                    "no",
+                    "--recommendation",
+                    "yes",
+                ],
+            )
+            fake_codex.reset_resume()
+            fake_codex.set_state(mode="hold_resume", thread_status="idle", resume_status=None)
+            cursor4 = priv / "cb4.cursor.json"
+            receiver = ReceiverRunner(
+                env,
+                [
+                    "callbacks",
+                    "receive",
+                    *owner_flags,
+                    "--request",
+                    req4_id,
+                    "--client",
+                    "codex",
+                    "--codex-socket",
+                    str(codex_sock),
+                    "--cursor-file",
+                    str(cursor4),
+                    "--retry-interval",
+                    "100ms",
+                ],
+            )
+            assert fake_codex.resume_started_event.wait(timeout=10), "expected held thread/resume for req4"
+            turns_before_s6 = len(fake_codex.turn_params)
+            cb4_list = json.loads(run_cli(env, ["callbacks", "list", *owner_flags, "--request", req4_id]).stdout)["callbacks"]
+            assert len(cb4_list) == 1 and cb4_list[0]["state"] == "dispatching", cb4_list
+            cb4_id = cb4_list[0]["id"]
+
+            # Keep receiver ALIVE while restarting arteld on the SAME data_dir!
+            stop_proc(daemon, signal.SIGKILL)
+            proxy.drop_streams()
+            daemon, port = start_daemon(env, data_dir, token_file)
+            proxy.set_upstream("127.0.0.1", port)
+
+            cb4_after_restart = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb4_id]).stdout)
+            assert cb4_after_restart["callback"]["state"] == "unknown"
+            assert cb4_after_restart["callback"]["unknown_reason"] == "daemon_restart"
+
+            # Rebind thread_e -> thread_f while receiver is still alive and blocked in thread/resume.
+            b4_f = json.loads(
+                run_cli(
+                    env,
+                    [
+                        "callbacks",
+                        "bind",
+                        *owner_flags,
+                        "--request",
+                        req4_id,
+                        "--client",
+                        "codex",
+                        "--conversation",
+                        thread_f,
+                        "--expected-version",
+                        "1",
+                    ],
+                ).stdout
+            )
+            assert b4_f["conversation_id"] == thread_f
+            assert len(json.loads(run_cli(env, ["callbacks", "list", *owner_flags, "--request", req4_id, "--binding", b4_f["id"]]).stdout)["callbacks"]) == 0
+
+            # Release thread/resume: surviving receiver MUST re-check attempt freshness and abort WITHOUT turn/start!
+            fake_codex.set_state(mode="normal", thread_status="idle", resume_status=None)
+            fake_codex.release_resume()
+            receiver.wait_for(lambda e: e.get("type") == "dispatch_aborted" and e.get("callback_id") == cb4_id)
+            time.sleep(0.25)
+            assert len(fake_codex.turn_params) == turns_before_s6, "stale attempt after daemon restart must NOT call turn/start"
+            cb4_still_unk = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb4_id]).stdout)
+            assert cb4_still_unk["callback"]["state"] == "unknown"
+            assert cb4_still_unk["callback"]["unknown_reason"] == "daemon_restart"
+
+            # Explicit owner resolve --action pending now hands off cleanly to thread_f and delivers ONCE!
+            res_cb4 = json.loads(
+                run_cli(
+                    initiator_env,
+                    [
+                        "callbacks",
+                        "resolve",
+                        "--callback",
+                        cb4_id,
+                        "--action",
+                        "pending",
+                        "--expected-version",
+                        str(cb4_still_unk["callback"]["version"]),
+                    ],
+                ).stdout
+            )
+            cb4_rep_id = res_cb4["replacement_callback_id"]
+            assert res_cb4["state"] == "superseded" and cb4_rep_id
+            receiver.wait_for(lambda e: e.get("type") == "accepted" and e.get("callback_id") == cb4_rep_id)
+            assert len(fake_codex.turn_params) == turns_before_s6 + 1
+            assert fake_codex.turn_params[-1]["threadId"] == thread_f
+            receiver.stop()
+            receiver = None
+
+            # Scenario 6B: Daemon unreachable when thread/resume finishes -> pre-send guard aborts WITHOUT turn/start!
+            req5 = json.loads(
+                run_cli(env, ["requests", "create", *owner_flags, "--project", proj["id"], "--goal", "Daemon down before turn/start"]).stdout
+            )
+            req5_id = req5["id"]
+            coord5_file = priv / "coord5.grant"
+            run_cli(env, ["requests", "credential", *owner_flags, "--request", req5_id, "--participant", "coordinator", "--output", str(coord5_file)])
+            run_cli(env, ["requests", "start", "--endpoint", endpoint, "--agent-file", str(coord5_file)])
+            run_cli(env, ["callbacks", "bind", *owner_flags, "--request", req5_id, "--client", "codex", "--conversation", thread_g])
+            run_cli(
+                env,
+                [
+                    "requests",
+                    "ask",
+                    "--endpoint",
+                    endpoint,
+                    "--agent-file",
+                    str(coord5_file),
+                    "--question",
+                    "Daemon unreachable before send",
+                    "--scope",
+                    "cli",
+                    "--option",
+                    "a",
+                    "--option",
+                    "b",
+                    "--recommendation",
+                    "a",
+                ],
+            )
+            fake_codex.reset_resume()
+            fake_codex.set_state(mode="hold_resume", thread_status="idle", resume_status=None)
+            cursor5 = priv / "cb5.cursor.json"
+            receiver = ReceiverRunner(
+                env,
+                [
+                    "callbacks",
+                    "receive",
+                    *owner_flags,
+                    "--request",
+                    req5_id,
+                    "--client",
+                    "codex",
+                    "--codex-socket",
+                    str(codex_sock),
+                    "--cursor-file",
+                    str(cursor5),
+                    "--retry-interval",
+                    "100ms",
+                ],
+            )
+            assert fake_codex.resume_started_event.wait(timeout=10), "expected held thread/resume for req5"
+            turns_before_down = len(fake_codex.turn_params)
+            cb5_id = json.loads(run_cli(env, ["callbacks", "list", *owner_flags, "--request", req5_id]).stdout)["callbacks"][0]["id"]
+
+            # Stop daemon and DO NOT restart before releasing thread/resume!
+            stop_proc(daemon, signal.SIGKILL)
+            proxy.drop_streams()
+            fake_codex.set_state(mode="normal", thread_status="idle", resume_status=None)
+            fake_codex.release_resume()
+            time.sleep(0.4)
+            assert len(fake_codex.turn_params) == turns_before_down, "must NOT launch turn/start while daemon is unreachable"
+
+            # Restart daemon: cb5 is unknown/daemon_restart and surviving receiver does NOT overwrite or retry it!
+            daemon, port = start_daemon(env, data_dir, token_file)
+            proxy.set_upstream("127.0.0.1", port)
+            receiver.wait_for(lambda e: e.get("type") == "recovery_required" and e.get("callback_id") == cb5_id)
+            time.sleep(0.3)
+            assert len(fake_codex.turn_params) == turns_before_down
+            cb5_after = json.loads(run_cli(env, ["callbacks", "show", *owner_flags, "--callback", cb5_id]).stdout)
+            assert cb5_after["callback"]["state"] == "unknown" and cb5_after["callback"]["unknown_reason"] == "daemon_restart"
+            receiver.stop()
+            receiver = None
+
             ag_after = json.loads(run_cli(env, ["notifications", "binding", *owner_flags, "--request", req1_id]).stdout)
             assert ag_after["client"] == "agterm" and ag_after["delivery_mode"] == "notify_only"
 

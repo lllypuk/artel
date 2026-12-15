@@ -346,18 +346,27 @@ func evaluateThreadReadCheck(report CapabilityReport, canonicalConv string, raw 
 }
 
 // Dispatch executes thread/read(includeTurns:false) -> thread/resume(excludeTurns:true)
-// -> turn/start with the fixed service payload and zero permission overrides.
-// Both thread/read and thread/resume must confirm the exact bound thread and a ready
-// (non-active) status before turn/start is sent. Once turn/start is written, only a
-// positive turn launch receipt yields accepted and only -32601 yields unsupported_client;
-// any other error, empty/null result, or transport failure resolves to unknown without retry.
-func (a CodexAppServerAdapter) Dispatch(ctx context.Context, conversationID, payload string) DispatchResult {
+// -> mandatory beforeSend freshness guard -> turn/start with the fixed service payload
+// and zero permission overrides. Both thread/read and thread/resume must confirm the
+// exact bound thread and a ready (non-active) status, and beforeSend must confirm the
+// claimed attempt, binding, and source are still active right before turn/start is
+// written. Once turn/start is written, only a positive turn launch receipt yields
+// accepted and only -32601 yields unsupported_client; any other error, empty/null
+// result, or transport failure resolves to unknown without retry.
+func (a CodexAppServerAdapter) Dispatch(ctx context.Context, conversationID, payload string, beforeSend PreSendGuard) DispatchResult {
 	canonicalConv, ok := domain.NormalizeCallbackConversationID(conversationID)
 	if !ok || !IsFixedCallbackPayload(payload) {
 		return DispatchResult{
 			Outcome:       domain.CallbackAttemptRetryableFailure,
 			FailureReason: domain.CallbackFailureSessionUnavailable,
 			Diagnostic:    "invalid canonical conversation_id or callback payload",
+		}
+	}
+	if beforeSend == nil {
+		return DispatchResult{
+			Outcome:       domain.CallbackAttemptRetryableFailure,
+			FailureReason: domain.CallbackFailureTemporaryError,
+			Diagnostic:    "pre-send freshness guard is required",
 		}
 	}
 	callCtx, cancel := context.WithTimeout(ctx, a.effectiveTimeout())
@@ -381,7 +390,7 @@ func (a CodexAppServerAdapter) Dispatch(ctx context.Context, conversationID, pay
 	}, canonicalConv); failed {
 		return res
 	}
-	return codexStartTurn(ctx, callCtx, ws, canonicalConv, payload)
+	return codexStartTurn(ctx, callCtx, ws, canonicalConv, payload, beforeSend)
 }
 
 func classifyPreStartError(err error) DispatchResult {
@@ -470,7 +479,7 @@ func codexCheckThreadStage(ctx context.Context, ws *unixWSConn, rpcID int64, met
 	}
 }
 
-func codexStartTurn(parentCtx, callCtx context.Context, ws *unixWSConn, canonicalConv, payload string) DispatchResult {
+func codexStartTurn(parentCtx, callCtx context.Context, ws *unixWSConn, canonicalConv, payload string, beforeSend PreSendGuard) DispatchResult {
 	reqID := int64(4)
 	raw, err := json.Marshal(jsonRPCRequest{
 		JSONRPC: "2.0",
@@ -492,8 +501,22 @@ func codexStartTurn(parentCtx, callCtx context.Context, ws *unixWSConn, canonica
 			FailureReason: domain.CallbackFailureTemporaryError,
 		}
 	}
-	// Check cancellation/deadline right before writing turn/start: nothing has been
-	// sent yet, so refusing here avoids launching a turn on an already-canceled call.
+	// Re-verify attempt/binding/source freshness AND cancellation immediately after
+	// thread/resume and right before writing turn/start: nothing has been sent yet,
+	// so refusing here avoids launching a turn after daemon restart, fencing, or cancel.
+	if parentCtx.Err() != nil || callCtx.Err() != nil {
+		return DispatchResult{
+			Outcome:       domain.CallbackAttemptRetryableFailure,
+			FailureReason: domain.CallbackFailureTemporaryError,
+		}
+	}
+	if err := beforeSend(callCtx); err != nil {
+		return DispatchResult{
+			Outcome:       domain.CallbackAttemptRetryableFailure,
+			FailureReason: domain.CallbackFailureTemporaryError,
+			Diagnostic:    "pre-send freshness guard aborted turn/start",
+		}
+	}
 	if parentCtx.Err() != nil || callCtx.Err() != nil {
 		return DispatchResult{
 			Outcome:       domain.CallbackAttemptRetryableFailure,

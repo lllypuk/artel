@@ -472,14 +472,21 @@ func makeTestPayload(t *testing.T) string {
 	return payload
 }
 
+func allowPreSend(context.Context) error { return nil }
+
 func TestCodexAdapterPreStartValidationRefusesUnsafeTurnLaunch(t *testing.T) {
 	threadID := uuid.NewV4().String()
 	payload := makeTestPayload(t)
 	srv := startFakeCodexServer(t, threadID, fakeCodexBehavior{threadStatus: "active"})
 	adapter := CodexAppServerAdapter{Socket: srv.socketPath, Timeout: 5 * time.Second}
 
+	// Nil pre-send guard must fail closed without launching turn/start.
+	if res := adapter.Dispatch(t.Context(), threadID, payload, nil); res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureTemporaryError {
+		t.Fatalf("nil pre-send guard must fail closed, got %+v", res)
+	}
+
 	// Active turn on thread/read -> session_busy, 0 resume, 0 turn/start.
-	res := adapter.Dispatch(t.Context(), threadID, payload)
+	res := adapter.Dispatch(t.Context(), threadID, payload, allowPreSend)
 	if res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureSessionBusy {
 		t.Fatalf("expected session_busy while active, got %+v", res)
 	}
@@ -490,30 +497,41 @@ func TestCodexAdapterPreStartValidationRefusesUnsafeTurnLaunch(t *testing.T) {
 
 	// Missing/unknown status on thread/read -> unsupported_client, 0 turn/start.
 	srv.setBehavior(fakeCodexBehavior{threadStatus: "OMIT"})
-	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnsupportedClient {
+	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptUnsupportedClient {
 		t.Fatalf("missing read status must fail unsupported_client, got %+v", res)
 	}
 
 	// thread/read says idle, but thread/resume observes active -> session_busy, 0 turn/start!
 	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeStatus: "active"})
-	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureSessionBusy {
+	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureSessionBusy {
 		t.Fatalf("resume becoming active must return session_busy without turn/start, got %+v", res)
 	}
 
 	// thread/resume returns mismatched thread ID -> session_unavailable, 0 turn/start!
 	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeWrongThread: true})
-	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureSessionUnavailable {
+	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureSessionUnavailable {
 		t.Fatalf("resume wrong thread must return session_unavailable without turn/start, got %+v", res)
 	}
 
 	// thread/resume returns empty {} or omitted status -> unsupported_client, 0 turn/start!
 	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeEmptyResult: true})
-	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnsupportedClient {
+	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptUnsupportedClient {
 		t.Fatalf("empty resume result must return unsupported_client without turn/start, got %+v", res)
 	}
 	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", resumeStatus: "OMIT"})
-	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnsupportedClient {
+	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptUnsupportedClient {
 		t.Fatalf("omitted resume status must return unsupported_client without turn/start, got %+v", res)
+	}
+
+	// Failing pre-send guard after thread/resume succeeds MUST abort BEFORE writing turn/start!
+	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle"})
+	guardCalled := false
+	res = adapter.Dispatch(t.Context(), threadID, payload, func(context.Context) error {
+		guardCalled = true
+		return io.EOF
+	})
+	if !guardCalled || res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureTemporaryError {
+		t.Fatalf("failing pre-send guard must abort before turn/start: guardCalled=%v res=%+v", guardCalled, res)
 	}
 
 	_, turns, _, _ = srv.snapshot()
@@ -524,7 +542,7 @@ func TestCodexAdapterPreStartValidationRefusesUnsafeTurnLaunch(t *testing.T) {
 
 func assertPostStartUnknown(t *testing.T, adapter CodexAppServerAdapter, threadID, payload, wantReason string) {
 	t.Helper()
-	res := adapter.Dispatch(t.Context(), threadID, payload)
+	res := adapter.Dispatch(t.Context(), threadID, payload, allowPreSend)
 	if res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != wantReason {
 		t.Fatalf("expected unknown/%s, got %+v", wantReason, res)
 	}
@@ -540,7 +558,7 @@ func TestCodexAdapterPostStartAmbiguityAndReceiptValidation(t *testing.T) {
 	adapter := CodexAppServerAdapter{Socket: srv.socketPath, Timeout: 5 * time.Second}
 
 	// Valid positive turn launch receipt -> accepted with client_ref and zero permission overrides.
-	res := adapter.Dispatch(t.Context(), threadID, payload)
+	res := adapter.Dispatch(t.Context(), threadID, payload, allowPreSend)
 	if res.Outcome != domain.CallbackAttemptAccepted || res.ClientRef == "" {
 		t.Fatalf("expected accepted with client_ref, got %+v", res)
 	}
@@ -557,7 +575,7 @@ func TestCodexAdapterPostStartAmbiguityAndReceiptValidation(t *testing.T) {
 
 	// Confirmed -32601 on turn/start is diagnosed separately as unsupported_client.
 	srv.setBehavior(fakeCodexBehavior{threadStatus: "idle", unsupportedTurnStart: true})
-	if res = adapter.Dispatch(t.Context(), threadID, payload); res.Outcome != domain.CallbackAttemptUnsupportedClient || res.FailureReason != domain.CallbackFailureUnsupportedClient {
+	if res = adapter.Dispatch(t.Context(), threadID, payload, allowPreSend); res.Outcome != domain.CallbackAttemptUnsupportedClient || res.FailureReason != domain.CallbackFailureUnsupportedClient {
 		t.Fatalf("-32601 on turn/start must be unsupported_client, got %+v", res)
 	}
 
@@ -619,7 +637,7 @@ func TestCodexAdapterCancellationAbortsBlockedIOAndPreventsTurnStart(t *testing.
 			cancel2()
 		},
 	})
-	res := adapter.Dispatch(ctx2, threadID, payload)
+	res := adapter.Dispatch(ctx2, threadID, payload, allowPreSend)
 	if res.Outcome != domain.CallbackAttemptRetryableFailure || res.FailureReason != domain.CallbackFailureTemporaryError {
 		t.Fatalf("cancel before turn/start must return retryable_failure/temporary_error, got %+v", res)
 	}
@@ -636,7 +654,7 @@ func TestCodexAdapterCancellationAbortsBlockedIOAndPreventsTurnStart(t *testing.
 		cancel3()
 	}()
 	start = time.Now()
-	res = adapter.Dispatch(ctx3, threadID, payload)
+	res = adapter.Dispatch(ctx3, threadID, payload, allowPreSend)
 	if res.Outcome != domain.CallbackAttemptUnknown || res.UnknownReason != domain.CallbackUnknownInterrupted || time.Since(start) > 2*time.Second {
 		t.Fatalf("blocked turn/start did not abort promptly as unknown/interrupted: res=%+v elapsed=%v", res, time.Since(start))
 	}

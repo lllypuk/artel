@@ -45,10 +45,16 @@ func (r DispatchResult) AttemptInput() store.RecordCallbackAttemptInput {
 	}
 }
 
+// PreSendGuard verifies immediately before an adapter performs the irreversible
+// external launch (such as Codex turn/start) that the claimed callback attempt,
+// binding, and underlying source are still active and authorized. Returning a
+// non-nil error MUST abort the launch without writing or sending the external turn.
+type PreSendGuard func(ctx context.Context) error
+
 // Adapter is the client-agnostic initiator callback transport interface.
 // CodexAppServerAdapter is the first concrete implementation.
 type Adapter interface {
 	Client() string
 	Check(ctx context.Context, conversationID string) CapabilityReport
-	Dispatch(ctx context.Context, conversationID, payload string) DispatchResult
+	Dispatch(ctx context.Context, conversationID, payload string, beforeSend PreSendGuard) DispatchResult
 }
