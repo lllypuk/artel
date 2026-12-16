@@ -1024,32 +1024,32 @@ func (r *runner) refreshOpenCardHistory(ch *CardHistoryDetail, manual bool) {
 }
 
 func agentCompareAgentsNeedsLivePoll(ac *AgentCompareDetail) bool {
-	if ac == nil || ac.Agents == nil || ac.AgentsError != "" || ac.AgentsStale {
+	if !ac.hasFreshAgents() {
 		return false
 	}
-	if ac.finalAgentsPending() || agentCompareSnapshotsDisagree(ac) {
+	if ac.Agents.Totals.Effort.OpenTurns > 0 ||
+		ac.Agents.Totals.Reliability.OpenTurns > 0 ||
+		hasAgentGroupOpenTurns(ac.Agents.Groups) {
 		return true
 	}
-	if ac.Metrics != nil && ac.Metrics.Flow.State == "done" {
-		return false
+	if agentCompareSnapshotsDisagree(ac) {
+		return true
 	}
-	if ac.Reviews != nil && ac.Reviews.RequestState == "done" && ac.Metrics == nil {
-		return false
-	}
-	if ac.Metrics == nil && ac.Reviews == nil && ac.RequestState == "done" {
-		return false
-	}
-	return true
+	return !ac.effectiveDoneForAgents()
 }
 
 func agentCompareMetricsNeedsLivePoll(ac *AgentCompareDetail) bool {
-	return ac != nil && ac.Metrics != nil && ac.MetricsError == "" && !ac.MetricsStale &&
-		(ac.Metrics.Flow.State != "done" || ac.finalMetricsPending() || agentCompareSnapshotsDisagree(ac))
+	if !ac.hasFreshMetrics() {
+		return false
+	}
+	return ac.Metrics.Flow.State != "done" || ac.finalMetricsPending() || agentCompareSnapshotsDisagree(ac)
 }
 
 func agentCompareReviewsNeedsLivePoll(ac *AgentCompareDetail) bool {
-	return ac != nil && ac.Reviews != nil && ac.ReviewsError == "" && !ac.ReviewsStale &&
-		(ac.Reviews.RequestState != "done" || ac.finalReviewsPending())
+	if !ac.hasFreshReviews() {
+		return false
+	}
+	return ac.Reviews.RequestState != "done" || ac.finalReviewsPending()
 }
 
 func (r *runner) clearAgentCompareSchedule(target string) {

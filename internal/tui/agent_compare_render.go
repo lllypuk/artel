@@ -23,11 +23,17 @@ func formatAgentTimeShare(part, base store.EffortMetric) string {
 		return "— (0 ходов)"
 	}
 	if partTurns == 0 {
-		if base.TotalMS == nil || *base.TotalMS <= 0 {
+		if base.TotalMS == nil {
 			if base.UnknownDurationTurns > 0 {
-				return "н/д (база без изв. длит.)"
+				return fmt.Sprintf("н/д (база без изв. длит.: 0/%d ход.)", baseTurns)
 			}
 			return "—"
+		}
+		if *base.TotalMS <= 0 {
+			if base.UnknownDurationTurns > 0 {
+				return fmt.Sprintf("н/д (по изв. 0с, база %d/%d ход.; неизв. ход.: %d)", base.KnownDurationTurns, baseTurns, base.UnknownDurationTurns)
+			}
+			return "— (итого 0с)"
 		}
 		if base.UnknownDurationTurns > 0 {
 			return fmt.Sprintf("0.0%% (0 ход.; база неполн.: %d/%d ход.)", base.KnownDurationTurns, baseTurns)
@@ -70,11 +76,17 @@ func formatAgentTokenShare(part, base store.UsageCounter) string {
 		return "— (0 ходов)"
 	}
 	if part.TotalTurns == 0 {
-		if base.Total == nil || *base.Total <= 0 {
+		if base.Total == nil {
 			if base.MissingTurns > 0 {
 				return fmt.Sprintf("н/д (база без данных: 0/%d ход.)", base.TotalTurns)
 			}
 			return "—"
+		}
+		if *base.Total <= 0 {
+			if base.MissingTurns > 0 {
+				return fmt.Sprintf("н/д (по учтённым 0, база %d/%d ход.; без данных: %d)", base.ReportedTurns, base.TotalTurns, base.MissingTurns)
+			}
+			return "— (итого 0)"
 		}
 		if base.MissingTurns > 0 {
 			return fmt.Sprintf("0.0%% (0 ход.; база неполн.: %d/%d ход.)", base.ReportedTurns, base.TotalTurns)
@@ -142,23 +154,24 @@ func formatSubPhaseDuration(ms *int64, known, unknown int) string {
 	return base
 }
 
-func formatUsageCounterExact(u store.UsageCounter, noteNoSubstitute bool) string {
-	if u.Overflow {
-		return fmt.Sprintf("переполн. (учтено %d/%d ход.)", u.ReportedTurns, u.TotalTurns)
+func formatPromptPhaseDuration(e store.EffortMetric, promptedTurns int) string {
+	accounted := e.PromptKnownTurns + e.PromptUnknownTurns
+	unknown := e.PromptUnknownTurns
+	if promptedTurns > accounted {
+		unknown += promptedTurns - accounted
 	}
-	if u.TotalTurns == 0 {
-		return "— (0 ход.)"
+	ms := e.PromptMS
+	if e.PromptKnownTurns == 0 && unknown > 0 {
+		ms = nil
 	}
-	if u.Total == nil {
-		if noteNoSubstitute {
-			return fmt.Sprintf("н/д (0/%d ход.; не равно числу ходов ACP)", u.TotalTurns)
-		}
-		return fmt.Sprintf("н/д (0/%d ход.)", u.TotalTurns)
+	return formatSubPhaseDuration(ms, e.PromptKnownTurns, unknown)
+}
+
+func formatModelCallsSummary(u store.UsageCounter) string {
+	if !u.Overflow && u.TotalTurns > 0 && u.Total == nil {
+		return fmt.Sprintf("н/д (0/%d ход.; не равно числу ходов ACP)", u.TotalTurns)
 	}
-	if u.MissingTurns > 0 {
-		return fmt.Sprintf("%d (неполн.: %d/%d ход.)", *u.Total, u.ReportedTurns, u.TotalTurns)
-	}
-	return fmt.Sprintf("%d (%d/%d ход.)", *u.Total, u.ReportedTurns, u.TotalTurns)
+	return formatUsageTokensExact(u)
 }
 
 func formatUsageTokenPart(u store.UsageCounter) string {
@@ -177,14 +190,11 @@ func formatUsageTokenPart(u store.UsageCounter) string {
 	return fmt.Sprintf("%d", *u.Total)
 }
 
-func formatReportedCost(cost store.UsageCostSummary, secret string, includeNotComputedNote bool) string {
+func formatReportedCost(cost store.UsageCostSummary, secret string) string {
 	if cost.TotalTurns == 0 {
 		return "— (0 ходов)"
 	}
 	if len(cost.ByCurrency) == 0 {
-		if includeNotComputedNote {
-			return fmt.Sprintf("н/д (0/%d ход.; адаптер не сообщил, из токенов не выводится)", cost.TotalTurns)
-		}
 		return fmt.Sprintf("н/д (0/%d ход.)", cost.TotalTurns)
 	}
 	parts := make([]string, 0, len(cost.ByCurrency))
@@ -206,6 +216,13 @@ func formatReportedCost(cost store.UsageCostSummary, secret string, includeNotCo
 	return fmt.Sprintf("%s (%d/%d ход.)", joined, cost.ReportedTurns, cost.TotalTurns)
 }
 
+func formatReportedCostSummary(cost store.UsageCostSummary, secret string) string {
+	if cost.TotalTurns > 0 && len(cost.ByCurrency) == 0 {
+		return fmt.Sprintf("н/д (0/%d ход.; адаптер не сообщил, из токенов не выводится)", cost.TotalTurns)
+	}
+	return formatReportedCost(cost, secret)
+}
+
 func formatTurnsBreakdown(r store.ReliabilityMetrics) string {
 	text := fmt.Sprintf("%d (с заданием: %d, только подгот.: %d", r.TotalTurns, r.PromptedTurns, r.SetupOnlyAttempts)
 	if r.OpenTurns > 0 {
@@ -225,7 +242,7 @@ func formatTokenBreakdownLine(u store.UsageMetrics, secret string) string {
 		text += " · рассужд. " + formatUsageTokenPart(u.ThoughtTokens)
 	}
 	if len(u.Cost.ByCurrency) > 0 {
-		text += " · стоим. " + formatReportedCost(u.Cost, secret, false)
+		text += " · стоим. " + formatReportedCost(u.Cost, secret)
 	}
 	return text
 }
@@ -353,42 +370,40 @@ func appendAgentCompareHeader(d *AgentCompareDetail, width int, secret string) [
 	return lines
 }
 
+func appendAgentCompareStaleWarning(lines []styledLine, label, errMsg, asOf string, width int, secret string) []styledLine {
+	msg := "Не удалось обновить " + label + ": " + errMsg
+	if clk := formatSnapshotClock(asOf); clk != "" {
+		msg += " (показаны прежние данные от " + clk + ")"
+	} else {
+		msg += " (показаны прежние данные)"
+	}
+	return appendIndentedWrapped(lines, " ! ", msg, width, ansiYellow, secret)
+}
+
 func appendAgentCompareWarnings(lines []styledLine, d *AgentCompareDetail, width int, secret string) []styledLine {
 	if d.finalPending() {
 		lines = appendIndentedWrapped(lines, " ! ", "Итоговые данные ещё подтверждаются. Обновить вручную — r.", width, ansiYellow, secret)
 	}
 	if d.AgentsStale && d.AgentsError != "" {
-		msg := "Не удалось обновить метрики агентов (stats agents): " + d.AgentsError
+		asOf := ""
 		if d.Agents != nil {
-			if clk := formatSnapshotClock(d.Agents.Window.AsOf); clk != "" {
-				msg += " (показаны прежние данные от " + clk + ")"
-			} else {
-				msg += " (показаны прежние данные)"
-			}
+			asOf = d.Agents.Window.AsOf
 		}
-		lines = appendIndentedWrapped(lines, " ! ", msg, width, ansiYellow, secret)
+		lines = appendAgentCompareStaleWarning(lines, "метрики агентов (stats agents)", d.AgentsError, asOf, width, secret)
 	}
 	if d.MetricsStale && d.MetricsError != "" {
-		msg := "Не удалось обновить контекст запроса (stats request): " + d.MetricsError
+		asOf := ""
 		if d.Metrics != nil {
-			if clk := formatSnapshotClock(d.Metrics.Window.AsOf); clk != "" {
-				msg += " (показаны прежние данные от " + clk + ")"
-			} else {
-				msg += " (показаны прежние данные)"
-			}
+			asOf = d.Metrics.Window.AsOf
 		}
-		lines = appendIndentedWrapped(lines, " ! ", msg, width, ansiYellow, secret)
+		lines = appendAgentCompareStaleWarning(lines, "контекст запроса (stats request)", d.MetricsError, asOf, width, secret)
 	}
 	if d.ReviewsStale && d.ReviewsError != "" {
-		msg := "Не удалось обновить данные revmux (stats reviews): " + d.ReviewsError
+		asOf := ""
 		if d.Reviews != nil {
-			if clk := formatSnapshotClock(d.Reviews.Window.AsOf); clk != "" {
-				msg += " (показаны прежние данные от " + clk + ")"
-			} else {
-				msg += " (показаны прежние данные)"
-			}
+			asOf = d.Reviews.Window.AsOf
 		}
-		lines = appendIndentedWrapped(lines, " ! ", msg, width, ansiYellow, secret)
+		lines = appendAgentCompareStaleWarning(lines, "данные revmux (stats reviews)", d.ReviewsError, asOf, width, secret)
 	}
 	if agentCompareSnapshotsDisagree(d) {
 		lines = appendIndentedWrapped(lines, " ! ", "Снимки stats agents и stats request сняты в разные моменты (идёт обновление); доли считаются строго внутри снимка stats agents.", width, ansiYellow, secret)
@@ -403,7 +418,8 @@ func renderAgentCompareBody(s *State, cur *ViewFrame, width, bodyHeight int) []s
 	d := cur.AgentCompare
 	lines := appendAgentCompareHeader(d, width, s.Secret)
 	if !d.Loaded && d.Agents == nil {
-		lines = append(lines, styledLine{}, styledLine{text: "  Загрузка сравнения агентов…", style: ansiYellow})
+		lines = append(lines, styledLine{})
+		lines = appendIndentedWrapped(lines, "  ", "Загрузка сравнения агентов…", width, ansiYellow, s.Secret)
 		return sliceScrolledLines(lines, cur, bodyHeight)
 	}
 	lines = appendAgentCompareWarnings(lines, d, width, s.Secret)
@@ -507,6 +523,19 @@ func formatCompletenessBasisLine(tot store.AgentTotals) string {
 	return line
 }
 
+func appendRequestLevelOwnerContext(lines []styledLine, d *AgentCompareDetail, width int, secret string) []styledLine {
+	if d.Metrics == nil {
+		return lines
+	}
+	a := d.Metrics.Autonomy
+	reqOwner := fmt.Sprintf("На уровне запроса (не относится к одному профилю): снятий блокировки в канале %d · решений владельца %d (ответов %d, откр. %d) · сообщений владельца %d",
+		a.ConfirmedOperationalRecoveries, a.OwnerDecisionsAsked, a.OwnerDecisionsAnswered, a.OwnerDecisionsOpenAtEnd, a.OwnerMessages)
+	if a.OtherOwnerContactMessages > 0 {
+		reqOwner += fmt.Sprintf(" (прочих: %d)", a.OtherOwnerContactMessages)
+	}
+	return appendIndentedWrapped(lines, "  ", reqOwner, width, ansiDim, secret)
+}
+
 func appendAgentCompareSummarySection(lines []styledLine, d *AgentCompareDetail, width int, secret string) []styledLine {
 	lines = append(lines, styledLine{})
 	lines = appendIndentedWrapped(lines, " ", "Сводка ресурсов запроса (длительность работы агентов ACP, время запроса и revmux разделены):", width, ansiBoldCyn, secret)
@@ -520,7 +549,12 @@ func appendAgentCompareSummarySection(lines []styledLine, d *AgentCompareDetail,
 		lines = appendIndentedWrapped(lines, "    ", "Нажмите r для повтора или Esc для возврата в «Время и ревью».", width, ansiDim, secret)
 		lines = appendIndentedWrapped(lines, "  ", "Прошедшее время запроса: "+formatRequestElapsedForAgents(d), width, "", secret)
 		revText, revStyle := formatRevmuxSeparateLine(d)
-		return appendIndentedWrapped(lines, "  ", revText, width, revStyle, secret)
+		lines = appendIndentedWrapped(lines, "  ", revText, width, revStyle, secret)
+		if d.Metrics != nil {
+			lines = appendIndentedWrapped(lines, "  ", formatReliabilityRetryLine(d.Metrics.Reliability), width, "", secret)
+			lines = appendRequestLevelOwnerContext(lines, d, width, secret)
+		}
+		return lines
 	}
 
 	tot := d.Agents.Totals
@@ -532,10 +566,10 @@ func appendAgentCompareSummarySection(lines []styledLine, d *AgentCompareDetail,
 	lines = appendIndentedWrapped(lines, "  ", timeLine, width, "", secret)
 
 	phaseLine := fmt.Sprintf("Фазы ACP: работа с заданием %s · подготовка %s · Ходы ACP: %s · Запросы к модели: %s",
-		formatSubPhaseDuration(tot.Effort.PromptMS, tot.Effort.PromptKnownTurns, tot.Effort.PromptUnknownTurns),
+		formatPromptPhaseDuration(tot.Effort, tot.Reliability.PromptedTurns),
 		formatSubPhaseDuration(tot.Effort.SetupMS, tot.Effort.SetupKnownTurns, tot.Effort.SetupUnknownTurns),
 		formatTurnsBreakdown(tot.Reliability),
-		formatUsageCounterExact(tot.Usage.ModelCalls, true),
+		formatModelCallsSummary(tot.Usage.ModelCalls),
 	)
 	lines = appendIndentedWrapped(lines, "  ", phaseLine, width, "", secret)
 
@@ -551,7 +585,7 @@ func appendAgentCompareSummarySection(lines []styledLine, d *AgentCompareDetail,
 	}
 	lines = appendIndentedWrapped(lines, "  ", tokLine, width, "", secret)
 
-	costLine := "Стоимость ACP: " + formatReportedCost(tot.Usage.Cost, secret, true)
+	costLine := "Стоимость ACP: " + formatReportedCostSummary(tot.Usage.Cost, secret)
 	lines = appendIndentedWrapped(lines, "  ", costLine, width, ansiDim, secret)
 
 	revText, revStyle := formatRevmuxSeparateLine(d)
@@ -559,17 +593,7 @@ func appendAgentCompareSummarySection(lines []styledLine, d *AgentCompareDetail,
 
 	lines = appendIndentedWrapped(lines, "  ", formatCompletenessBasisLine(tot), width, ansiYellow, secret)
 	lines = appendIndentedWrapped(lines, "  ", formatReliabilityRetryLine(tot.Reliability), width, "", secret)
-
-	if d.Metrics != nil {
-		a := d.Metrics.Autonomy
-		reqOwner := fmt.Sprintf("На уровне запроса (не относится к одному профилю): снятий блокировки в канале %d · решений владельца %d (ответов %d, откр. %d) · сообщений владельца %d",
-			a.ConfirmedOperationalRecoveries, a.OwnerDecisionsAsked, a.OwnerDecisionsAnswered, a.OwnerDecisionsOpenAtEnd, a.OwnerMessages)
-		if a.OtherOwnerContactMessages > 0 {
-			reqOwner += fmt.Sprintf(" (прочих: %d)", a.OtherOwnerContactMessages)
-		}
-		lines = appendIndentedWrapped(lines, "  ", reqOwner, width, ansiDim, secret)
-	}
-	return lines
+	return appendRequestLevelOwnerContext(lines, d, width, secret)
 }
 
 func appendAgentCompareRolesSection(lines []styledLine, d *AgentCompareDetail, width int, secret string) []styledLine {
@@ -580,12 +604,12 @@ func appendAgentCompareRolesSection(lines []styledLine, d *AgentCompareDetail, w
 	hasActivity := tot.Reliability.TotalTurns > 0 || tot.Effort.OverlappingTurns > 0 || tot.Effort.ClaimedTurns > 0 || tot.Usage.ACPTurns > 0
 	if len(d.Agents.Groups) == 0 {
 		if !hasActivity {
-			return append(lines, styledLine{text: "  Активности агентов ACP по запросу пока нет.", style: ansiDim})
+			return appendIndentedWrapped(lines, "  ", "Активности агентов ACP по запросу пока нет.", width, ansiDim, secret)
 		}
 		return appendIndentedWrapped(lines, "  ! ", "Разбивка по ролям недоступна: отсутствуют срезы групп при ненулевых итогах.", width, ansiYellow, secret)
 	}
 
-	roles := aggregateRolesFromAgents(d.Agents, d.Metrics)
+	roles := aggregateRolesFromAgents(d)
 	for _, r := range roles {
 		timeShare := formatAgentTimeShare(r.Effort, tot.Effort)
 		tokShare := formatAgentTokenShare(r.Usage.TotalTokens, tot.Usage.TotalTokens)
@@ -599,9 +623,9 @@ func appendAgentCompareRolesSection(lines []styledLine, d *AgentCompareDetail, w
 
 		turnsLine := fmt.Sprintf("Ходы: %s · задание %s · подгот. %s · запросы к модели: %s",
 			formatTurnsBreakdown(r.Reliability),
-			formatSubPhaseDuration(r.Effort.PromptMS, r.Effort.PromptKnownTurns, r.Effort.PromptUnknownTurns),
+			formatPromptPhaseDuration(r.Effort, r.Reliability.PromptedTurns),
 			formatSubPhaseDuration(r.Effort.SetupMS, r.Effort.SetupKnownTurns, r.Effort.SetupUnknownTurns),
-			formatUsageCounterExact(r.Usage.ModelCalls, false),
+			formatUsageTokensExact(r.Usage.ModelCalls),
 		)
 		lines = appendIndentedWrapped(lines, "    ", turnsLine, width, "", secret)
 		lines = appendIndentedWrapped(lines, "    ", formatTokenBreakdownLine(r.Usage, secret), width, ansiDim, secret)
@@ -615,7 +639,7 @@ func appendAgentCompareGroupsSection(lines []styledLine, d *AgentCompareDetail, 
 	lines = append(lines, styledLine{})
 	lines = appendIndentedWrapped(lines, " ", fmt.Sprintf("Разбивка по профилям и моделям (срезов: %d):", len(groups)), width, ansiBoldCyn, secret)
 	if len(groups) == 0 {
-		return append(lines, styledLine{text: "  Срезов агентов по профилям и моделям пока нет.", style: ansiDim})
+		return appendIndentedWrapped(lines, "  ", "Срезов агентов по профилям и моделям пока нет.", width, ansiDim, secret)
 	}
 	tot := d.Agents.Totals
 	for i, g := range groups {
@@ -633,9 +657,9 @@ func appendAgentCompareGroupsSection(lines []styledLine, d *AgentCompareDetail, 
 
 		turnsLine := fmt.Sprintf("Ходы: %s · задание %s · подгот. %s · запросы к модели: %s",
 			formatTurnsBreakdown(g.Reliability),
-			formatSubPhaseDuration(g.Effort.PromptMS, g.Effort.PromptKnownTurns, g.Effort.PromptUnknownTurns),
+			formatPromptPhaseDuration(g.Effort, g.Reliability.PromptedTurns),
 			formatSubPhaseDuration(g.Effort.SetupMS, g.Effort.SetupKnownTurns, g.Effort.SetupUnknownTurns),
-			formatUsageCounterExact(g.Usage.ModelCalls, false),
+			formatUsageTokensExact(g.Usage.ModelCalls),
 		)
 		lines = appendIndentedWrapped(lines, "    ", turnsLine, width, "", secret)
 		lines = appendIndentedWrapped(lines, "    ", formatTokenBreakdownLine(g.Usage, secret), width, ansiDim, secret)

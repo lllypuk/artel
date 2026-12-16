@@ -251,11 +251,12 @@ func seedMultiAgentRichRequest(t *testing.T, db *sql.DB, projID string, base tim
 		totalTokens: i64p(3500), costAmount: f64p(0.35), costCurrency: "USD",
 	})
 
-	// 3. Developer card2 (pi / dev-pi / claude-sonnet):
-	//    3a. Setup-only daemon restart -> automatic_setup_requeues=1 (5s).
+	// 3. Developer card2 (pi / dev-pi / claude-sonnet) overlapping card1's [100s..130s] turn
+	//    so total summed ACP duration stays 100s while de-overlapped wall-clock is 85s (dev 65s):
+	//    3a. Setup-only daemon restart -> automatic_setup_requeues=1 (5s: [105s..110s]).
 	seedRichTurn(t, db, projID, reqID, richTurnSeed{
 		participant: card2, role: "developer", cardID: &card2,
-		phase: "setup", claimed: base.Add(6 * time.Minute), ended: tp(base.Add(6*time.Minute + 5*time.Second)),
+		phase: "setup", claimed: base.Add(105 * time.Second), ended: tp(base.Add(110 * time.Second)),
 		outcome: "interrupted", failureKind: "daemon_restart",
 		recoveryMode: store.ACPRecoveryModeRestartRequeue,
 		adapter:      "pi", profileKey: "dev-pi", model: "claude-sonnet",
@@ -263,12 +264,12 @@ func seedMultiAgentRichRequest(t *testing.T, db *sql.DB, projID string, base tim
 		cachedRead: i64p(0), cachedWrite: i64p(0), thoughtTokens: i64p(0),
 		totalTokens: i64p(0), costAmount: f64p(0), costCurrency: "USD",
 	})
-	//    3b. Follow-up after auto requeue (15s: 2s setup + 13s prompt), completes cleanly.
+	//    3b. Follow-up after auto requeue (15s: 2s setup + 13s prompt, [120s..135s]), completes cleanly.
 	seedRichTurn(t, db, projID, reqID, richTurnSeed{
 		participant: card2, role: "developer", cardID: &card2,
-		phase: "running", claimed: base.Add(6*time.Minute + 10*time.Second),
-		promptStarted: tp(base.Add(6*time.Minute + 12*time.Second)),
-		ended:         tp(base.Add(6*time.Minute + 25*time.Second)),
+		phase: "running", claimed: base.Add(120 * time.Second),
+		promptStarted: tp(base.Add(122 * time.Second)),
+		ended:         tp(base.Add(135 * time.Second)),
 		outcome:       "completed", adapter: "pi", profileKey: "dev-pi", model: "claude-sonnet",
 		modelCalls: i64p(2), inputTokens: i64p(1000), outputTokens: i64p(500),
 		cachedRead: i64p(400), cachedWrite: i64p(100), thoughtTokens: i64p(0),
@@ -318,9 +319,16 @@ func checkMultiAgentRichParity(t *testing.T, baseURL string, client *tui.Client,
 
 	// Sanity-check real SQLite output:
 	// Total ACP time = 20s (coord) + 60s (dev-agy) + 20s (dev-pi) = 100s -> coord 20.0%, dev 80.0% (60.0% + 20.0%).
+	// De-overlapped wall-clock is strictly smaller: 85s total (dev 65s) because dev-pi overlaps dev-agy [100s..130s].
 	// Total ACP tokens = 2000 (coord) + 6000 (dev-agy) + 2000 (dev-pi) = 10000 -> coord 20.0%, dev 80.0% (60.0% + 20.0%).
 	if cliAgents.Totals.Effort.TotalMS == nil || *cliAgents.Totals.Effort.TotalMS != 100_000 {
 		t.Fatalf("expected total ACP duration 100000ms from SQLite, got %+v", cliAgents.Totals.Effort)
+	}
+	if cliAgents.Totals.Effort.WallClockActiveMS == nil || *cliAgents.Totals.Effort.WallClockActiveMS != 85_000 {
+		t.Fatalf("expected de-overlapped ACP wall-clock 85000ms (< 100000ms sum), got %+v", cliAgents.Totals.Effort)
+	}
+	if cliReq.Effort.Developer.WallClockActiveMS == nil || *cliReq.Effort.Developer.WallClockActiveMS != 65_000 {
+		t.Fatalf("expected de-overlapped developer wall-clock 65000ms (< 80000ms sum), got %+v", cliReq.Effort.Developer)
 	}
 	if cliAgents.Totals.Usage.TotalTokens.Total == nil || *cliAgents.Totals.Usage.TotalTokens.Total != 10_000 {
 		t.Fatalf("expected total ACP tokens 10000 from SQLite, got %+v", cliAgents.Totals.Usage.TotalTokens)
@@ -361,7 +369,7 @@ func checkMultiAgentRichParity(t *testing.T, baseURL string, client *tui.Client,
 		"автоповт. подгот. 1 · автоперепост. 1 · восст. владельцем (разблок. ходов) 1 · повт. после сбоя 3 (после автоповт.: 1, после перепост.: 1, после разблок.: 1)",
 		"На уровне запроса (не относится к одному профилю): снятий блокировки в канале 1 · решений владельца 1 (ответов 1, откр. 0) · сообщений владельца 1",
 		"Координатор — время: 20.0% (20с) · токены: 20.0% (2000 (1/1 ход.))",
-		"Разработчики — время: 80.0% (1м 20с) · токены: 80.0% (8000 (5/5 ход.))",
+		"Разработчики — время: 80.0% (1м 20с, без перекр. 1м 05с) · токены: 80.0% (8000 (5/5 ход.))",
 		"[Координатор] адаптер: codex · профиль: coord-codex · модель: gpt-5.4 · уровень: reasoning_effort=high",
 		"[Разработчик] адаптер: agy · профиль: dev-agy · модель: gemini-pro",
 		"Доли: время 60.0% (1м 00с) · токены 60.0% (6000 (3/3 ход.))",
@@ -432,11 +440,13 @@ func checkIncompleteAgentParity(t *testing.T, baseURL string, client *tui.Client
 	flat := strings.Join(strings.Fields(strings.Join(lines, "\n")), " ")
 
 	for _, want := range []string{
+		"Фазы ACP: работа с заданием 25с (неполн.: 1/2 ход.) · подготовка 5с (неполн.: 1/2 ход.)",
 		"Запросы к модели: н/д (0/2 ход.; не равно числу ходов ACP)",
 		"Стоимость ACP: н/д (0/2 ход.; адаптер не сообщил, из токенов не выводится)",
 		"Полнота и основание долей: время: неполн. (1/2 ход., неизв.: 1) — доли только по известным ходам, неизв. ≠ 0 · токены: неполн. (1/2 ход., без данных: 1) — доли только от учтённых ходов, неизв. ≠ 0",
 		"Координатор — время: 100.0% по изв. (неполн.: база 1/2 ход.) (30с) · токены: 100.0% от учт. (неполн.: база 1/2 ход.) (1500 (1/1 ход.))",
 		"Разработчики — время: н/д (неизв. длит.: 1 ход.) (н/д (неизв.: 1/1 ход.)) · токены: н/д (нет данных: 0/1 ход.) (н/д (0/1 ход.))",
+		"Ходы: 1 (с заданием: 1, только подгот.: 0) · задание н/д (неизв.: 1/1 ход.)",
 		"[Разработчик] адаптер: неизв. · профиль: неизв. · модель: неизв.",
 	} {
 		if !strings.Contains(flat, want) {
@@ -446,6 +456,7 @@ func checkIncompleteAgentParity(t *testing.T, baseURL string, client *tui.Client
 	for _, forbid := range []string{
 		"Разработчики — время: 0.0%",
 		"Разработчики — время: 0с",
+		"задание 0с (0 ход.)",
 		"токены: 0.0%",
 		"Запросы к модели: 2",
 		"USD",

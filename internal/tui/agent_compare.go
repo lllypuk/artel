@@ -499,14 +499,33 @@ func hasAgentGroupOpenTurns(groups []store.AgentGroupStats) bool {
 	return false
 }
 
-func (d *AgentCompareDetail) finalAgentsPending() bool {
-	if d == nil || d.Agents == nil {
+func (d *AgentCompareDetail) hasFreshAgents() bool {
+	return d != nil && d.Agents != nil && d.AgentsError == "" && !d.AgentsStale
+}
+
+func (d *AgentCompareDetail) hasFreshMetrics() bool {
+	return d != nil && d.Metrics != nil && d.MetricsError == "" && !d.MetricsStale
+}
+
+func (d *AgentCompareDetail) hasFreshReviews() bool {
+	return d != nil && d.Reviews != nil && d.ReviewsError == "" && !d.ReviewsStale
+}
+
+func (d *AgentCompareDetail) effectiveDoneForAgents() bool {
+	if d == nil {
 		return false
 	}
-	doneHint := d.RequestState == "done" ||
-		(d.Metrics != nil && d.Metrics.Flow.State == "done") ||
-		(d.Reviews != nil && d.Reviews.RequestState == "done")
-	if !doneHint {
+	if d.hasFreshMetrics() {
+		return d.Metrics.Flow.State == "done"
+	}
+	if d.hasFreshReviews() {
+		return d.Reviews.RequestState == "done"
+	}
+	return d.RequestState == "done"
+}
+
+func (d *AgentCompareDetail) finalAgentsPending() bool {
+	if !d.hasFreshAgents() || !d.effectiveDoneForAgents() {
 		return false
 	}
 	return d.Agents.Totals.Effort.OpenTurns > 0 ||
@@ -515,10 +534,10 @@ func (d *AgentCompareDetail) finalAgentsPending() bool {
 }
 
 func (d *AgentCompareDetail) finalMetricsPending() bool {
-	if d == nil || d.Metrics == nil {
+	if !d.hasFreshMetrics() {
 		return false
 	}
-	if d.Reviews != nil && d.Reviews.RequestState == "done" && d.Metrics.Flow.State != "done" {
+	if d.hasFreshReviews() && d.Reviews.RequestState == "done" && d.Metrics.Flow.State != "done" {
 		return true
 	}
 	return d.Metrics.Flow.State == "done" &&
@@ -526,10 +545,10 @@ func (d *AgentCompareDetail) finalMetricsPending() bool {
 }
 
 func (d *AgentCompareDetail) finalReviewsPending() bool {
-	if d == nil || d.Reviews == nil {
+	if !d.hasFreshReviews() {
 		return false
 	}
-	if d.Metrics != nil && d.Metrics.Flow.State == "done" && d.Reviews.RequestState != "done" {
+	if d.hasFreshMetrics() && d.Metrics.Flow.State == "done" && d.Reviews.RequestState != "done" {
 		return true
 	}
 	return d.Reviews.RequestState == "done" &&
@@ -540,7 +559,7 @@ func (d *AgentCompareDetail) finalReviewsPending() bool {
 }
 
 func agentCompareSnapshotsDisagree(d *AgentCompareDetail) bool {
-	if d == nil || d.Agents == nil || d.Metrics == nil {
+	if !d.hasFreshAgents() || !d.hasFreshMetrics() {
 		return false
 	}
 	if d.Agents.Totals.Reliability.TotalTurns != d.Metrics.Reliability.TotalTurns ||
@@ -937,9 +956,14 @@ func agentGroupRoleBadgeRU(role string) string {
 	}
 }
 
-func aggregateRolesFromAgents(rep *store.AgentMetricsReport, reqMetrics *store.RequestMetricsReport) []roleAgentSummary {
-	if rep == nil {
+func aggregateRolesFromAgents(d *AgentCompareDetail) []roleAgentSummary {
+	if d == nil || d.Agents == nil {
 		return nil
+	}
+	rep := d.Agents
+	var coherentMetrics *store.RequestMetricsReport
+	if d.hasFreshAgents() && d.hasFreshMetrics() && !agentCompareSnapshotsDisagree(d) {
+		coherentMetrics = d.Metrics
 	}
 	byRole := map[string]*roleAgentSummary{
 		domain.Coordinator: {Role: domain.Coordinator, Label: agentRoleLabelRU(domain.Coordinator)},
@@ -974,8 +998,8 @@ func aggregateRolesFromAgents(rep *store.AgentMetricsReport, reqMetrics *store.R
 			r.Effort.SetupMS = &zero
 			r.Effort.PromptMS = &zero
 			r.WallClockMS = &zero
-		} else if r.GroupCount > 1 && reqMetrics != nil {
-			if wc := coherentRoleWallClock(role, r.Effort, reqMetrics); wc != nil {
+		} else if r.GroupCount > 1 && coherentMetrics != nil {
+			if wc := coherentRoleWallClock(role, r.Effort, r.GroupCount, coherentMetrics); wc != nil {
 				r.WallClockMS = wc
 			}
 		}
@@ -984,7 +1008,7 @@ func aggregateRolesFromAgents(rep *store.AgentMetricsReport, reqMetrics *store.R
 	return out
 }
 
-func coherentRoleWallClock(role string, agg store.EffortMetric, reqMetrics *store.RequestMetricsReport) *int64 {
+func coherentRoleWallClock(role string, agg store.EffortMetric, groupCount int, reqMetrics *store.RequestMetricsReport) *int64 {
 	var ref store.EffortMetric
 	switch role {
 	case domain.Coordinator:
@@ -996,8 +1020,13 @@ func coherentRoleWallClock(role string, agg store.EffortMetric, reqMetrics *stor
 	}
 	if ref.ClaimedTurns != agg.ClaimedTurns ||
 		ref.OverlappingTurns != agg.OverlappingTurns ||
+		ref.OpenTurns != agg.OpenTurns ||
 		ref.KnownDurationTurns != agg.KnownDurationTurns ||
-		ref.UnknownDurationTurns != agg.UnknownDurationTurns {
+		ref.UnknownDurationTurns != agg.UnknownDurationTurns ||
+		!durationSumMatchesTotal(agg.TotalMS, ref.TotalMS, groupCount) {
+		return nil
+	}
+	if ref.WallClockActiveMS == nil || (agg.TotalMS != nil && *ref.WallClockActiveMS > *agg.TotalMS) {
 		return nil
 	}
 	return cloneInt64Ptr(ref.WallClockActiveMS)

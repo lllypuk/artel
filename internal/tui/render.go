@@ -71,7 +71,7 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 		height = 1
 	}
 	header := renderHeader(s, width, now)
-	footer := renderFooter(s)
+	footer := renderFooter(s, width)
 	if height == 1 {
 		return header[:1]
 	}
@@ -217,7 +217,21 @@ func headerStatusBadge(s *State, now time.Time) (string, string) {
 	}
 }
 
-func renderFooter(s *State) styledLine {
+func formatReportFooter(width int) string {
+	candidates := []string{
+		" ↑/↓ прокрутка · c/Enter сравнение карточек · a агенты · Esc назад · r обновить · ? справка · q выход",
+		" c/Enter карточки · a агенты · Esc назад · r · ? · q",
+		" c/Enter карт. · a агенты · Esc · r · q",
+	}
+	for _, c := range candidates {
+		if DisplayWidth(c) <= width {
+			return c
+		}
+	}
+	return candidates[len(candidates)-1]
+}
+
+func renderFooter(s *State, width int) styledLine {
 	cur := s.CurrentView()
 	switch cur.Kind {
 	case ViewHelp:
@@ -233,7 +247,7 @@ func renderFooter(s *State) styledLine {
 		}
 		return styledLine{text: " ↑/↓ прокрутка · t/Enter время и ревью" + extra + " · Esc назад · r обновить · q выход", style: ansiReverse}
 	case ViewRequestReport:
-		return styledLine{text: " ↑/↓ прокрутка · c/Enter сравнение карточек · a агенты · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
+		return styledLine{text: formatReportFooter(width), style: ansiReverse}
 	case ViewCardCompare:
 		return styledLine{text: " ↑/↓ выбор · Enter история карточки · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	case ViewCardHistory:
