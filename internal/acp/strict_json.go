@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -130,16 +131,78 @@ func elemContextForArray(ctx strictJSONContext) strictJSONContext {
 }
 
 // validStrictSessionFrameJSON validates the raw JSON-RPC response frame before
-// encoding/json struct decoding can merge duplicate or case-folded keys. It is
-// used exclusively to gate automatic SetupMissingModelOption retries.
+// encoding/json struct decoding can merge duplicate/case-folded keys or lossily
+// replace invalid UTF-8 / unpaired UTF-16 surrogates with U+FFFD. It is used
+// exclusively to gate automatic SetupMissingModelOption retries.
 func validStrictSessionFrameJSON(raw []byte) bool {
+	if !utf8.Valid(raw) {
+		return false
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if !validateStrictJSONValue(dec, jsonCtxFrame, 0) {
 		return false
 	}
-	_, err := dec.Token()
-	return err == io.EOF
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	return validStrictJSONSurrogates(raw)
+}
+
+// validStrictJSONSurrogates checks that every JSON string literal in raw pairs
+// UTF-16 surrogate escapes properly (matching internal/jsonwire/text.go). The
+// caller has already validated raw as syntactically valid UTF-8 JSON.
+func validStrictJSONSurrogates(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '"' {
+			continue
+		}
+		end, ok := validJSONStringSurrogates(raw, i)
+		if !ok {
+			return false
+		}
+		i = end
+	}
+	return true
+}
+
+func validJSONStringSurrogates(raw []byte, start int) (int, bool) {
+	var high bool
+	for i := start + 1; i < len(raw); i++ {
+		switch raw[i] {
+		case '"':
+			return i, !high
+		case '\\':
+			if i+1 >= len(raw) {
+				return 0, false
+			}
+			if raw[i+1] != 'u' {
+				if high {
+					return 0, false
+				}
+				i++ // Escaped backslash (among others) is not a Unicode escape.
+				continue
+			}
+			if i+6 > len(raw) {
+				return 0, false
+			}
+			code, err := strconv.ParseUint(string(raw[i+2:i+6]), 16, 16)
+			if err != nil {
+				return 0, false
+			}
+			low := code >= 0xdc00 && code <= 0xdfff
+			if high != low {
+				return 0, false
+			}
+			high = code >= 0xd800 && code <= 0xdbff
+			i += 5
+		default:
+			if high {
+				return 0, false
+			}
+		}
+	}
+	return 0, false
 }
 
 func validateStrictJSONValue(dec *json.Decoder, ctx strictJSONContext, depth int) bool {

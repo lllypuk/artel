@@ -52,13 +52,28 @@ def raw_session_response(req_id):
         "raw-nested-case-colliding-value": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","options":[{"group":"modes","options":[{"value":"bad","VALUE":"auto"}]}]}]}}',
         "raw-nested-unicode-fold-options": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","option\u017f":[{"value":"bad"}],"options":[{"value":"auto"}]}]}}',
         "raw-nested-ambiguous-value-null-options": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","options":[{"value":"auto","options":null}]}]}}',
+        "raw-unpaired-surrogates-select": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\ud800","options":[{"value":"\udc00"}]}]}}',
+        "raw-unpaired-high-surrogate-tail": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\ud800a","options":[{"value":"\ud801a"}]}]}}',
+        "raw-unpaired-surrogate-escaped-backslash": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\ud83d\\ude00","options":[{"value":"\ud83e\\ude00"}]}]}}',
+        "raw-reversed-surrogate-pair": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\ude00\ud83d","options":[{"value":"\udc00\ud800"}]}]}}',
         "valid-mode-only-with-meta-and-null-category": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"boolean","category":null,"currentValue":true,"_meta":{"source":"acp"}}]}}',
+        "valid-mode-only-with-valid-unicode-and-escapes": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\ufffd-\ud83d\ude00-\\ud800","options":[{"value":"\ufffd-\ud83d\ude00-\\ud800","name":"literal-\ufffd"}]}]}}',
         "ordinary-setup-noncanonical-model-succeeds": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"ID":"model","type":"select","currentValue":"gpt-6.2-astra","options":[{"value":"gpt-6.2-astra"}]}]}}',
     }
     raw = raw_cases.get(case_name)
     if raw is None:
         return None
     return raw.replace("__ID__", str(req_id))
+
+def raw_bytes_session_response(req_id):
+    rid = str(req_id).encode("ascii")
+    if case_name == "raw-invalid-utf8-select":
+        return b'{"jsonrpc":"2.0","id":' + rid + b',"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\xff","options":[{"value":"\xfe"}]}]}}\n'
+    if case_name == "valid-mode-only-literal-ufffd":
+        return b'{"jsonrpc":"2.0","id":' + rid + b',"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\xef\xbf\xbd","options":[{"value":"\xef\xbf\xbd"}]}]}}\n'
+    if case_name == "ordinary-setup-invalid-utf8-meta-succeeds":
+        return b'{"jsonrpc":"2.0","id":' + rid + b',"result":{"configOptions":[{"id":"model","type":"select","currentValue":"gpt-6.2-astra","options":[{"value":"gpt-6.2-astra"}],"_meta":{"raw":"\xff"}}]}}\n'
+    return None
 
 def initial_options():
     if case_name == "valid-mode-only-load":
@@ -180,6 +195,11 @@ for line in sys.stdin:
         if case_name == "rpc-auth-error":
             send({"id": call["id"], "error": {"code": -32000, "message": "Authentication required"}})
             continue
+        raw_bytes = raw_bytes_session_response(call["id"])
+        if raw_bytes is not None:
+            sys.stdout.buffer.write(raw_bytes)
+            sys.stdout.buffer.flush()
+            continue
         raw_resp = raw_session_response(call["id"])
         if raw_resp is not None:
             print(raw_resp, flush=True)
@@ -200,6 +220,10 @@ for line in sys.stdin:
             continue
         if case_name == "ordinary-setup-noncanonical-model-succeeds":
             print(raw_session_response(call["id"]), flush=True)
+            continue
+        if case_name == "ordinary-setup-invalid-utf8-meta-succeeds":
+            sys.stdout.buffer.write(raw_bytes_session_response(call["id"]))
+            sys.stdout.buffer.flush()
             continue
         send({"id": call["id"], "result": {"configOptions": initial_options()}})
     elif m == "session/prompt":
@@ -278,6 +302,13 @@ func TestMissingModelOptionClassificationAndExclusions(t *testing.T) {
 		{name: "load-empty-options-then-new-mode-only", prevSession: "prev-sess", wantMissing: false, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
 		{name: "clean-new-no-load-capability-mode-only", prevSession: "prev-sess", wantMissing: true, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
 		{name: "valid-mode-only-with-meta-and-null-category", prevSession: "prev-sess", wantMissing: true, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
+		{name: "valid-mode-only-with-valid-unicode-and-escapes", prevSession: "prev-sess", wantMissing: true, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
+		{name: "valid-mode-only-literal-ufffd", prevSession: "prev-sess", wantMissing: true, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
+		{name: "raw-invalid-utf8-select", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-unpaired-surrogates-select", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-unpaired-high-surrogate-tail", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-unpaired-surrogate-escaped-backslash", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-reversed-surrogate-pair", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-case-colliding-id-model-mode", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-new-case-colliding-id-model-mode", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-duplicate-id-model-mode", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
@@ -389,28 +420,32 @@ func TestSessionLoadFallbackStillSucceedsWhenNewReturnsFullOptions(t *testing.T)
 
 func TestOrdinarySetupUnchangedByStrictMissingModelJSONCheck(t *testing.T) {
 	python, script := writeMissingModelFixture(t)
-	ws := t.TempDir()
-	var beforePromptSession string
-	turn := Turn{
-		Profile:         Profile{Command: []string{python, script, "ordinary-setup-noncanonical-model-succeeds"}, Home: t.TempDir(), Model: "gpt-6.2-astra"},
-		Workspace:       ws,
-		Participant:     "coordinator",
-		PreviousSession: "prev-sess",
-		Prompt:          "fixture",
-		Artelctl:        "/usr/bin/artelctl",
-		BeforePrompt: func(sessionID string, _ SessionInfo) error {
-			beforePromptSession = sessionID
-			return nil
-		},
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	obs, err := Run(ctx, turn)
-	if err != nil {
-		t.Fatalf("expected ordinary setup with non-canonical model key to remain unaffected, got err=%v obs=%+v", err, obs)
-	}
-	if !obs.SessionReused || !obs.PromptStarted || !obs.PromptFinished || beforePromptSession != "prev-sess" {
-		t.Fatalf("unexpected ordinary setup observation: obs=%+v session=%q", obs, beforePromptSession)
+	for _, caseName := range []string{"ordinary-setup-noncanonical-model-succeeds", "ordinary-setup-invalid-utf8-meta-succeeds"} {
+		t.Run(caseName, func(t *testing.T) {
+			ws := t.TempDir()
+			var beforePromptSession string
+			turn := Turn{
+				Profile:         Profile{Command: []string{python, script, caseName}, Home: t.TempDir(), Model: "gpt-6.2-astra"},
+				Workspace:       ws,
+				Participant:     "coordinator",
+				PreviousSession: "prev-sess",
+				Prompt:          "fixture",
+				Artelctl:        "/usr/bin/artelctl",
+				BeforePrompt: func(sessionID string, _ SessionInfo) error {
+					beforePromptSession = sessionID
+					return nil
+				},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			obs, err := Run(ctx, turn)
+			if err != nil {
+				t.Fatalf("expected ordinary setup (%s) to remain unaffected, got err=%v obs=%+v", caseName, err, obs)
+			}
+			if !obs.SessionReused || !obs.PromptStarted || !obs.PromptFinished || beforePromptSession != "prev-sess" {
+				t.Fatalf("unexpected ordinary setup observation (%s): obs=%+v session=%q", caseName, obs, beforePromptSession)
+			}
+		})
 	}
 }
 
