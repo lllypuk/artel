@@ -373,6 +373,318 @@ func TestCardHistoryVerifiedRevisionsAndIntervalsRendering(t *testing.T) {
 	})
 }
 
+// TestCardHistorySnapshotMismatchStaleAndRecovery protects against:
+//  1. Fresh stats task (done) + stale transitions (review) falsely rendering a
+//     growing "ревью … (идёт сейчас)" tail after the card already completed, and
+//     verifies recovery once transitions succeed.
+//  2. Stale stats task (review, older as_of) + fresh transitions (review -> development
+//     or review -> done after as_of) falsely computing 0с (идёт сейчас) or showing
+//     the stale stage as confirmed in the header/summary/stages, plus recovery.
+//  3. Independent HTTP read race without HTTP error (transition later than as_of
+//     or mismatched stage) falsely rendering 0с / (идёт сейчас) or poisoning settled cache.
+//  4. Stale stats task or stale empty transitions on an empty transition list falsely
+//     claiming an ongoing confirmed interval in the header or transition body.
+func TestCardHistorySnapshotMismatchStaleAndRecovery(t *testing.T) {
+	t.Run("fresh_done_task_with_stale_review_transitions_and_recovery", func(t *testing.T) {
+		checkFreshDoneWithStaleReviewTransitions(t)
+	})
+	t.Run("stale_task_with_fresh_later_transitions_and_recovery", func(t *testing.T) {
+		checkStaleTaskWithFreshLaterTransitions(t)
+	})
+	t.Run("no_http_error_independent_read_race_and_no_settled_cache", func(t *testing.T) {
+		checkIndependentReadRaceWithoutHTTPError(t)
+	})
+	t.Run("empty_transitions_tail_and_header_with_stale_snapshots", func(t *testing.T) {
+		checkEmptyTailWithStaleSnapshots(t)
+	})
+}
+
+func makeSnapshotTestTaskMetrics(asOf, created, state string, completed *string, leadOrOpenMS, devMS, revMS int64) *store.CardMetricsReport {
+	z := int64(0)
+	rep := &store.CardMetricsReport{
+		ProjectID: testProjID,
+		RequestID: testLiveReqID,
+		CardID:    testCardA,
+		Window:    store.MetricsWindow{AsOf: asOf},
+		Flow: store.CardFlow{
+			State:       state,
+			CreatedAt:   &created,
+			CompletedAt: completed,
+			StageTime: map[string]store.StageTimeMetric{
+				"planned":     {TotalMS: &z, KnownCards: 1},
+				"development": {TotalMS: &devMS, KnownCards: 1},
+				"review":      {TotalMS: &revMS, KnownCards: 1},
+			},
+			QueueTimeInPeriod:      store.StageTimeMetric{TotalMS: &z, KnownCards: 1},
+			DependencyWaitInPeriod: store.StageTimeMetric{TotalMS: &z, KnownCards: 1},
+		},
+		DeveloperEffort: store.EffortMetric{WallClockActiveMS: &devMS},
+		Usage:           store.UsageMetrics{ACPTurns: 1, TotalTokens: store.UsageCounter{Total: ptrInt64(1000), ReportedTurns: 1, TotalTurns: 1}},
+	}
+	if state == "done" {
+		rep.Flow.LeadTimeMS = &leadOrOpenMS
+	} else {
+		rep.Flow.OpenElapsedMS = &leadOrOpenMS
+	}
+	return rep
+}
+
+func checkFreshDoneWithStaleReviewTransitions(t *testing.T) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	created := t0.Format(time.RFC3339Nano)
+	revCand := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	// Snapshot 1: consistent in-review state at t0 + 3m.
+	s := NewState("http://127.0.0.1:7331")
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewCardHistory,
+		CardHistory: &CardHistoryDetail{
+			RequestID: testLiveReqID, CardID: testCardA, CardTitle: "Карта ревью",
+		},
+	})
+	snap1Trs := []domain.CardTransition{
+		{RequestID: testLiveReqID, CardID: testCardA, From: "planned", To: "development", Version: 2, Author: testCardA, CreatedAt: t0.Add(10 * time.Second).Format(time.RFC3339Nano)},
+		{RequestID: testLiveReqID, CardID: testCardA, From: "development", To: "review", Revision: revCand, Version: 3, Author: testCardA, CreatedAt: t0.Add(2 * time.Minute).Format(time.RFC3339Nano)},
+	}
+	s.ApplyCardHistory(CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, Loaded: true,
+		TaskMetrics:       makeSnapshotTestTaskMetrics(t0.Add(3*time.Minute).Format(time.RFC3339Nano), created, "review", nil, 180_000, 110_000, 60_000),
+		TransitionsLoaded: true,
+		Transitions:       snap1Trs,
+	})
+	plain1 := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 130, 50, t0.Add(3*time.Minute)), "\n")), " ")
+	if !strings.Contains(plain1, "длит. в «ревью»: 1м 00с (идёт сейчас)") {
+		t.Fatalf("snapshot 1 should show confirmed ongoing review interval:\n%s", plain1)
+	}
+
+	// Snapshot 2: card accepted to done at t0 + 3m30s; fresh stats task at t0 + 10m returns done,
+	// while transitions fails so mergeCardHistoryFrame retains the old review tail with TransitionsStale=true.
+	doneAt := t0.Add(3*time.Minute + 30*time.Second).Format(time.RFC3339Nano)
+	s.ApplyCardHistory(CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, Loaded: true,
+		TaskMetrics:       makeSnapshotTestTaskMetrics(t0.Add(10*time.Minute).Format(time.RFC3339Nano), created, "done", &doneAt, 210_000, 110_000, 90_000),
+		TransitionsLoaded: false,
+		TransitionsError:  "локальный API недоступен (HTTP 503)",
+	})
+	plain2 := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 130, 55, t0.Add(10*time.Minute)), "\n")), " ")
+	for _, want := range []string{
+		"ИСТОРИЯ КАРТОЧКИ — Карта ревью",
+		"готова",
+		"Не удалось обновить переходы карточки",
+		"длит. в «разработка»: 1м 50с", // confirmed closed interval preserved!
+		"длит. в «ревью»: н/д (переходы устарели; по stats task стадия «готова»)",
+	} {
+		if !strings.Contains(plain2, want) {
+			t.Fatalf("snapshot 2 missing %q:\n%s", want, plain2)
+		}
+	}
+	if strings.Contains(plain2, "идёт сейчас") || strings.Contains(plain2, "8м 00с") {
+		t.Fatalf("snapshot 2 must NOT claim review is ongoing or grow review duration to 8m:\n%s", plain2)
+	}
+
+	// Snapshot 3: transitions recovers with review -> done; confirmed intervals and verified revision appear.
+	snap3Trs := append(cloneCardTransitions(snap1Trs), domain.CardTransition{
+		RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "done", Revision: revCand,
+		Version: 4, Author: domain.Coordinator, Reason: "Принято", CreatedAt: doneAt,
+	})
+	s.ApplyCardHistory(CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, Loaded: true,
+		TaskMetrics:       makeSnapshotTestTaskMetrics(t0.Add(10*time.Minute+5*time.Second).Format(time.RFC3339Nano), created, "done", &doneAt, 210_000, 110_000, 90_000),
+		TransitionsLoaded: true,
+		Transitions:       snap3Trs,
+	})
+	plain3 := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 130, 55, t0.Add(10*time.Minute+5*time.Second)), "\n")), " ")
+	for _, want := range []string{
+		"длит. в «ревью»: 1м 30с",
+		"карточка завершена",
+		revCand + " — готова (v4",
+	} {
+		if !strings.Contains(plain3, want) {
+			t.Fatalf("snapshot 3 recovery missing %q:\n%s", want, plain3)
+		}
+	}
+	if strings.Contains(plain3, "переходы устарели") {
+		t.Fatalf("snapshot 3 should clear stale transitions warning:\n%s", plain3)
+	}
+}
+
+func checkStaleTaskWithFreshLaterTransitions(t *testing.T) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	created := t0.Format(time.RFC3339Nano)
+	revCand := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	// Snapshot 1: consistent in-review state at t0 + 3m.
+	s := NewState("http://127.0.0.1:7331")
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewCardHistory,
+		CardHistory: &CardHistoryDetail{
+			RequestID: testLiveReqID, CardID: testCardA, CardTitle: "Карта возврата",
+		},
+	})
+	snap1Trs := []domain.CardTransition{
+		{RequestID: testLiveReqID, CardID: testCardA, From: "planned", To: "development", Version: 2, Author: testCardA, CreatedAt: t0.Add(10 * time.Second).Format(time.RFC3339Nano)},
+		{RequestID: testLiveReqID, CardID: testCardA, From: "development", To: "review", Revision: revCand, Version: 3, Author: testCardA, CreatedAt: t0.Add(2 * time.Minute).Format(time.RFC3339Nano)},
+	}
+	s.ApplyCardHistory(CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, Loaded: true,
+		TaskMetrics:       makeSnapshotTestTaskMetrics(t0.Add(3*time.Minute).Format(time.RFC3339Nano), created, "review", nil, 180_000, 110_000, 60_000),
+		TransitionsLoaded: true,
+		Transitions:       snap1Trs,
+	})
+
+	// Snapshot 2: stats task fails (retains old review as_of=t0+3m with TaskStale=true),
+	// while fresh transitions includes review -> development at t0+4m (AFTER stale as_of!).
+	snap2Trs := append(cloneCardTransitions(snap1Trs), domain.CardTransition{
+		RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "development",
+		Version: 4, Author: domain.Coordinator, Reason: "Исправить", CreatedAt: t0.Add(4 * time.Minute).Format(time.RFC3339Nano),
+	})
+	s.ApplyCardHistory(CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, Loaded: true,
+		TaskError:         "локальный API недоступен (HTTP 503)",
+		TransitionsLoaded: true,
+		Transitions:       snap2Trs,
+	})
+	plain2 := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 130, 60, t0.Add(4*time.Minute+30*time.Second)), "\n")), " ")
+	for _, want := range []string{
+		"Карта возврата (" + ShortID(testCardA) + ") · стадия обновляется",
+		"Не удалось обновить метрики карточки (stats task)",
+		"Стадия (по прежнему снимку stats task): ревью",
+		"Ревью карточки: 1м 00с (по прежнему снимку)",
+		"длит. в «ревью»: 2м 00с", // confirmed closed interval preserved!
+		"длит. в «разработка»: н/д (метрики stats task устарели)",
+	} {
+		if !strings.Contains(plain2, want) {
+			t.Fatalf("stale-task snapshot 2 missing %q:\n%s", want, plain2)
+		}
+	}
+	if strings.Contains(plain2, "идёт сейчас") || strings.Contains(plain2, "длит. в «разработка»: 0с") {
+		t.Fatalf("stale-task snapshot 2 must NOT claim ongoing stage or false 0с:\n%s", plain2)
+	}
+
+	// Snapshot 3: stats task recovers at t0 + 4m30s with development state -> confirmed 30s ongoing interval!
+	s.ApplyCardHistory(CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, Loaded: true,
+		TaskMetrics:       makeSnapshotTestTaskMetrics(t0.Add(4*time.Minute+30*time.Second).Format(time.RFC3339Nano), created, "development", nil, 270_000, 140_000, 120_000),
+		TransitionsLoaded: true,
+		Transitions:       snap2Trs,
+	})
+	plain3 := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 130, 60, t0.Add(4*time.Minute+30*time.Second)), "\n")), " ")
+	for _, want := range []string{
+		"Карта возврата (" + ShortID(testCardA) + ") · разработка",
+		"Разработка: 2м 20с (идёт сейчас)",
+		"длит. в «разработка»: 30с (идёт сейчас)",
+	} {
+		if !strings.Contains(plain3, want) {
+			t.Fatalf("stale-task recovery snapshot 3 missing %q:\n%s", want, plain3)
+		}
+	}
+}
+
+func checkIndependentReadRaceWithoutHTTPError(t *testing.T) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	created := t0.Format(time.RFC3339Nano)
+
+	// Subcase A: NO HTTP error; stats task was read at t0+3m (development), then transitions read at t0+4m
+	// includes dev -> review -> development at t0+3m45s (same stage "development", but CreatedAt > as_of!).
+	dSameStageLater := CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, CardTitle: "Гонка снимков", Loaded: true,
+		TaskMetrics:       makeSnapshotTestTaskMetrics(t0.Add(3*time.Minute).Format(time.RFC3339Nano), created, "development", nil, 180_000, 170_000, 0),
+		TransitionsLoaded: true,
+		Transitions: []domain.CardTransition{
+			{RequestID: testLiveReqID, CardID: testCardA, From: "planned", To: "development", Version: 2, Author: testCardA, CreatedAt: t0.Add(10 * time.Second).Format(time.RFC3339Nano)},
+			{RequestID: testLiveReqID, CardID: testCardA, From: "development", To: "review", Version: 3, Author: testCardA, CreatedAt: t0.Add(3*time.Minute + 15*time.Second).Format(time.RFC3339Nano)},
+			{RequestID: testLiveReqID, CardID: testCardA, From: "review", To: "development", Version: 4, Author: domain.Coordinator, CreatedAt: t0.Add(3*time.Minute + 45*time.Second).Format(time.RFC3339Nano)},
+		},
+	}
+	s := NewState("http://127.0.0.1:7331")
+	s.Views = append(s.Views, ViewFrame{Kind: ViewCardHistory, CardHistory: &dSameStageLater})
+	plain := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 130, 55, t0.Add(4*time.Minute)), "\n")), " ")
+	for _, want := range []string{
+		"стадия обновляется",
+		"снимки расходятся — обновление…",
+		"длит. в «ревью»: 30с", // confirmed closed interval preserved
+		"длит. в «разработка»: н/д (переход позже снимка stats task — обновление…)",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("same-stage later-transition race missing %q:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "идёт сейчас") || strings.Contains(plain, "длит. в «разработка»: 0с") {
+		t.Fatalf("same-stage later-transition race must NOT produce false 0с or ongoing:\n%s", plain)
+	}
+
+	// Subcase B: NO HTTP error; transitions read at t0+3m (tail review), stats task read at t0+4m (done).
+	// Must NOT be cached as settled done and must NOT claim review is ongoing.
+	doneAt := t0.Add(3*time.Minute + 30*time.Second).Format(time.RFC3339Nano)
+	dDoneVsReview := CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, CardTitle: "Гонка done/review", RequestState: "done", Loaded: true,
+		TaskMetrics:       makeSnapshotTestTaskMetrics(t0.Add(4*time.Minute).Format(time.RFC3339Nano), created, "done", &doneAt, 210_000, 110_000, 90_000),
+		TransitionsLoaded: true,
+		Transitions: []domain.CardTransition{
+			{RequestID: testLiveReqID, CardID: testCardA, From: "planned", To: "development", Version: 2, Author: testCardA, CreatedAt: t0.Add(10 * time.Second).Format(time.RFC3339Nano)},
+			{RequestID: testLiveReqID, CardID: testCardA, From: "development", To: "review", Version: 3, Author: testCardA, CreatedAt: t0.Add(2 * time.Minute).Format(time.RFC3339Nano)},
+		},
+	}
+	if isSettledDoneCardHistory(dDoneVsReview) {
+		t.Fatalf("inconsistent done stats task + review transitions must NOT qualify for settled done cache")
+	}
+	if !cardHistoryTransitionsNeedsLivePoll(&dDoneVsReview) || !cardHistoryTaskNeedsLivePoll(&dDoneVsReview) {
+		t.Fatalf("inconsistent snapshots must trigger live reconciliation poll")
+	}
+	s2 := NewState("http://127.0.0.1:7331")
+	s2.Views = append(s2.Views, ViewFrame{Kind: ViewCardHistory, CardHistory: &dDoneVsReview})
+	plain2 := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s2, 130, 55, t0.Add(4*time.Minute)), "\n")), " ")
+	if !strings.Contains(plain2, "длит. в «ревью»: н/д (снимки stats task и transitions расходятся — обновление…)") ||
+		strings.Contains(plain2, "идёт сейчас") {
+		t.Fatalf("done-vs-review race must show mismatch and never ongoing review:\n%s", plain2)
+	}
+}
+
+func checkEmptyTailWithStaleSnapshots(t *testing.T) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	created := t0.Format(time.RFC3339Nano)
+
+	// Subcase A: stale stats task (planned) + fresh empty transitions -> header must show stale stage,
+	// empty transitions must NOT claim ongoing duration.
+	dStaleTaskEmpty := CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, CardTitle: "Пустой хвост", Loaded: true,
+		TaskMetrics:       makeSnapshotTestTaskMetrics(t0.Add(time.Minute).Format(time.RFC3339Nano), created, "planned", nil, 60_000, 0, 0),
+		TaskStale:         true,
+		TaskError:         "локальный API недоступен",
+		TransitionsLoaded: true,
+		Transitions:       []domain.CardTransition{},
+	}
+	s1 := NewState("http://127.0.0.1:7331")
+	s1.Views = append(s1.Views, ViewFrame{Kind: ViewCardHistory, CardHistory: &dStaleTaskEmpty})
+	p1 := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s1, 130, 50, t0.Add(2*time.Minute)), "\n")), " ")
+	if !strings.Contains(p1, "Пустой хвост ("+ShortID(testCardA)+") · стадия устарела") ||
+		!strings.Contains(p1, "Переходов не записано (метрики stats task устарели — текущая длительность уточняется).") ||
+		strings.Contains(p1, "идёт сейчас") {
+		t.Fatalf("stale task with empty transitions failed:\n%s", p1)
+	}
+
+	// Subcase B: fresh stats task (development) + stale empty transitions -> must NOT claim 0 transitions ongoing!
+	dStaleEmptyTrans := CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, CardTitle: "Устаревший пустой хвост", Loaded: true,
+		TaskMetrics:       makeSnapshotTestTaskMetrics(t0.Add(2*time.Minute).Format(time.RFC3339Nano), created, "development", nil, 120_000, 60_000, 0),
+		TransitionsLoaded: true,
+		TransitionsStale:  true,
+		TransitionsError:  "локальный API недоступен",
+		Transitions:       []domain.CardTransition{},
+	}
+	s2 := NewState("http://127.0.0.1:7331")
+	s2.Views = append(s2.Views, ViewFrame{Kind: ViewCardHistory, CardHistory: &dStaleEmptyTrans})
+	p2 := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s2, 130, 50, t0.Add(2*time.Minute)), "\n")), " ")
+	if !strings.Contains(p2, "Переходы не обновлены (ранее было 0; по stats task стадия «разработка»).") ||
+		strings.Contains(p2, "Переходов пока нет") {
+		t.Fatalf("stale empty transitions must not claim 'Переходов пока нет':\n%s", p2)
+	}
+}
+
 func TestCardHistoryNarrowScreenAndSanitization(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 10, 0, 0, time.UTC)
 	asOf := now.Format(time.RFC3339Nano)

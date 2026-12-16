@@ -302,7 +302,33 @@ func isSettledDoneCardHistory(d CardHistoryDetail) bool {
 		d.TaskMetrics != nil && d.TaskError == "" && !d.TaskStale &&
 		d.TaskMetrics.Flow.State == "done" &&
 		!d.finalMetricsPending() &&
-		d.TransitionsLoaded && d.TransitionsError == "" && !d.TransitionsStale && !d.TransitionsClipped
+		d.TransitionsLoaded && d.TransitionsError == "" && !d.TransitionsStale && !d.TransitionsClipped &&
+		!cardHistorySnapshotsDisagree(&d)
+}
+
+func cardHistoryTailAfterAsOf(d *CardHistoryDetail) bool {
+	if d == nil || d.TaskMetrics == nil || !d.TransitionsLoaded || d.TransitionsClipped || len(d.Transitions) == 0 {
+		return false
+	}
+	last := d.Transitions[len(d.Transitions)-1]
+	curTS, curOK := parseRFC3339Maybe(last.CreatedAt)
+	asOf, asOfOK := parseRFC3339Maybe(d.TaskMetrics.Window.AsOf)
+	return curOK && asOfOK && curTS.After(asOf)
+}
+
+func cardHistorySnapshotsDisagree(d *CardHistoryDetail) bool {
+	if d == nil || d.TaskMetrics == nil || !d.TransitionsLoaded || d.TransitionsClipped {
+		return false
+	}
+	if len(d.Transitions) == 0 {
+		st := d.TaskMetrics.Flow.State
+		return st != "planned" && st != "done"
+	}
+	last := d.Transitions[len(d.Transitions)-1]
+	if last.To != d.TaskMetrics.Flow.State {
+		return true
+	}
+	return cardHistoryTailAfterAsOf(d)
 }
 
 func (c *Client) cachedDoneCardHistory(requestID, cardID, cardTitle, projectName, goal string, cardTitles map[string]string) (CardHistoryDetail, bool) {

@@ -71,14 +71,54 @@ func cardHistoryDisplayTitle(d *CardHistoryDetail, secret string) string {
 	return cardDisplayName(d.CardID, d.CardTitles, secret)
 }
 
-func cardHistoryCurrentStage(d *CardHistoryDetail) string {
-	if d.TaskMetrics != nil && d.TaskMetrics.Flow.State != "" {
-		return d.TaskMetrics.Flow.State
+func cardHistoryHeaderStageText(d *CardHistoryDetail) string {
+	if d.TaskMetrics != nil {
+		if d.TaskStale {
+			if d.TransitionsLoaded && !d.TransitionsStale && !d.TransitionsClipped && cardHistorySnapshotsDisagree(d) {
+				return "стадия обновляется"
+			}
+			return "стадия устарела"
+		}
+		if d.TransitionsLoaded && !d.TransitionsStale && !d.TransitionsClipped && cardHistorySnapshotsDisagree(d) {
+			return "стадия обновляется"
+		}
+		if d.TaskMetrics.Flow.State != "" {
+			return cardStageRU(d.TaskMetrics.Flow.State)
+		}
+		return ""
 	}
-	if d.TransitionsLoaded && len(d.Transitions) > 0 && !d.TransitionsClipped {
-		return d.Transitions[len(d.Transitions)-1].To
+	if d.TransitionsLoaded && !d.TransitionsClipped {
+		if d.TransitionsStale {
+			return "стадия устарела"
+		}
+		if len(d.Transitions) > 0 {
+			return cardStageRU(d.Transitions[len(d.Transitions)-1].To)
+		}
 	}
 	return ""
+}
+
+func taskMetricsCurrentStageConfirmed(d *CardHistoryDetail) bool {
+	if d == nil || d.TaskMetrics == nil || d.TaskStale {
+		return false
+	}
+	if d.TransitionsLoaded && !d.TransitionsStale && !d.TransitionsClipped && cardHistorySnapshotsDisagree(d) {
+		return false
+	}
+	return true
+}
+
+func isConfirmedOngoingTailTransition(tr domain.CardTransition, next *domain.CardTransition, d *CardHistoryDetail) bool {
+	if next != nil || d == nil || d.TransitionsClipped || d.TransitionsStale || tr.To == "done" {
+		return false
+	}
+	if d.TaskMetrics == nil || d.TaskStale {
+		return false
+	}
+	if d.TaskMetrics.Flow.State != tr.To || cardHistoryTailAfterAsOf(d) {
+		return false
+	}
+	return true
 }
 
 func appendCardHistoryHeaderLines(d *CardHistoryDetail, width int, secret string) []styledLine {
@@ -88,8 +128,8 @@ func appendCardHistoryHeaderLines(d *CardHistoryDetail, width int, secret string
 	if !strings.Contains(title, shortCard) {
 		hdr += " (" + shortCard + ")"
 	}
-	if stage := cardHistoryCurrentStage(d); stage != "" {
-		hdr += " · " + cardStageRU(stage)
+	if stageText := cardHistoryHeaderStageText(d); stageText != "" {
+		hdr += " · " + stageText
 	}
 	hdr += " · Запрос " + ShortID(d.RequestID)
 	if d.ProjectName != "" {
@@ -171,13 +211,27 @@ func appendCardHistorySummaryLines(lines []styledLine, d *CardHistoryDetail, wid
 		return lines
 	}
 	m := d.TaskMetrics
+	confirmed := taskMetricsCurrentStageConfirmed(d)
 	var lifecycle string
-	if m.Flow.State == "done" {
+	switch {
+	case m.Flow.State == "done" && confirmed:
 		dur := formatCardDurationWithUnknown(m.Flow.LeadTimeMS, m.Flow.CreatedAt == nil || m.Flow.CompletedAt == nil)
 		lifecycle = fmt.Sprintf("Стадия: %s · Срок до завершения: %s", cardStageRU(m.Flow.State), dur)
-	} else {
+	case m.Flow.State == "done" && d.TaskStale:
+		dur := formatCardDurationWithUnknown(m.Flow.LeadTimeMS, m.Flow.CreatedAt == nil || m.Flow.CompletedAt == nil)
+		lifecycle = fmt.Sprintf("Стадия (по прежнему снимку stats task): %s · Срок до завершения: %s (данные устарели)", cardStageRU(m.Flow.State), dur)
+	case m.Flow.State == "done":
+		dur := formatCardDurationWithUnknown(m.Flow.LeadTimeMS, m.Flow.CreatedAt == nil || m.Flow.CompletedAt == nil)
+		lifecycle = fmt.Sprintf("Стадия (по снимку stats task): %s · Срок до завершения: %s (снимки расходятся — обновление…)", cardStageRU(m.Flow.State), dur)
+	case confirmed:
 		dur := formatCardDurationWithUnknown(m.Flow.OpenElapsedMS, m.Flow.CreatedAt == nil)
 		lifecycle = fmt.Sprintf("Стадия: %s · Открыта: %s (незавершённый интервал)", cardStageRU(m.Flow.State), dur)
+	case d.TaskStale:
+		dur := formatCardDurationWithUnknown(m.Flow.OpenElapsedMS, m.Flow.CreatedAt == nil)
+		lifecycle = fmt.Sprintf("Стадия (по прежнему снимку stats task): %s · Открыта: %s (данные устарели)", cardStageRU(m.Flow.State), dur)
+	default:
+		dur := formatCardDurationWithUnknown(m.Flow.OpenElapsedMS, m.Flow.CreatedAt == nil)
+		lifecycle = fmt.Sprintf("Стадия (по снимку stats task): %s · Открыта: %s (снимки расходятся — обновление…)", cardStageRU(m.Flow.State), dur)
 	}
 	lines = appendIndentedWrapped(lines, "  ", lifecycle, width, "", secret)
 
@@ -249,6 +303,7 @@ func appendCardHistoryStageLines(lines []styledLine, d *CardHistoryDetail, width
 		return lines
 	}
 	m := d.TaskMetrics
+	confirmed := taskMetricsCurrentStageConfirmed(d)
 	lines = append(lines, styledLine{})
 	lines = appendIndentedWrapped(lines, " ", "Длительности по стадиям карточки (отдельно от финального revmux):", width, ansiBoldCyn, secret)
 	for _, st := range cardHistoryStageOrder {
@@ -259,12 +314,17 @@ func appendCardHistoryStageLines(lines []styledLine, d *CardHistoryDetail, width
 			continue
 		}
 		val := formatCardStageTimeMetric(metric, present)
-		if activeNow {
-			val += " (идёт сейчас)"
-		}
 		style := ""
 		if activeNow {
-			style = ansiCyan
+			switch {
+			case confirmed:
+				val += " (идёт сейчас)"
+				style = ansiCyan
+			case d.TaskStale:
+				val += " (по прежнему снимку)"
+			default:
+				val += " (обновляется)"
+			}
 		}
 		lines = appendIndentedWrapped(lines, "  ", fmt.Sprintf("%s: %s", st.label, val), width, style, secret)
 	}
@@ -354,10 +414,54 @@ func parseRFC3339Maybe(raw string) (time.Time, bool) {
 	return t.UTC(), true
 }
 
+func formatTailTransitionDuration(tr domain.CardTransition, d *CardHistoryDetail) string {
+	stageName := cardStageRU(tr.To)
+	if d.TransitionsClipped {
+		return fmt.Sprintf("длит. в «%s»: н/д (история ограничена)", stageName)
+	}
+	if d.TransitionsStale {
+		if d.TaskMetrics != nil && !d.TaskStale && d.TaskMetrics.Flow.State != tr.To {
+			return fmt.Sprintf("длит. в «%s»: н/д (переходы устарели; по stats task стадия «%s»)", stageName, cardStageRU(d.TaskMetrics.Flow.State))
+		}
+		return fmt.Sprintf("длит. в «%s»: н/д (переходы устарели — обновление…)", stageName)
+	}
+	if d.TaskMetrics == nil {
+		if tr.To == "done" {
+			return "карточка завершена"
+		}
+		return fmt.Sprintf("длит. в «%s»: н/д (нет stats task)", stageName)
+	}
+	if d.TaskStale {
+		if tr.To == "done" {
+			if d.TaskMetrics.Flow.State != "done" || cardHistoryTailAfterAsOf(d) {
+				return "переход в «готова» записан (метрики stats task устарели)"
+			}
+			return "карточка завершена"
+		}
+		return fmt.Sprintf("длит. в «%s»: н/д (метрики stats task устарели)", stageName)
+	}
+	if d.TaskMetrics.Flow.State != tr.To {
+		return fmt.Sprintf("длит. в «%s»: н/д (снимки stats task и transitions расходятся — обновление…)", stageName)
+	}
+	if cardHistoryTailAfterAsOf(d) {
+		return fmt.Sprintf("длит. в «%s»: н/д (переход позже снимка stats task — обновление…)", stageName)
+	}
+	if tr.To == "done" {
+		return "карточка завершена"
+	}
+	curTS, curOK := parseRFC3339Maybe(tr.CreatedAt)
+	asOf, asOfOK := parseRFC3339Maybe(d.TaskMetrics.Window.AsOf)
+	if curOK && asOfOK {
+		ms := asOf.Sub(curTS).Milliseconds()
+		return fmt.Sprintf("длит. в «%s»: %s (идёт сейчас)", stageName, FormatReportDurationMS(&ms))
+	}
+	return fmt.Sprintf("длит. в «%s»: неизв. (идёт сейчас)", stageName)
+}
+
 func formatTransitionIntervalDuration(tr domain.CardTransition, next *domain.CardTransition, d *CardHistoryDetail) string {
 	stageName := cardStageRU(tr.To)
-	curTS, curOK := parseRFC3339Maybe(tr.CreatedAt)
 	if next != nil {
+		curTS, curOK := parseRFC3339Maybe(tr.CreatedAt)
 		nextTS, nextOK := parseRFC3339Maybe(next.CreatedAt)
 		if !curOK || !nextOK {
 			return fmt.Sprintf("длит. в «%s»: неизв.", stageName)
@@ -365,22 +469,44 @@ func formatTransitionIntervalDuration(tr domain.CardTransition, next *domain.Car
 		ms := max(int64(0), nextTS.Sub(curTS).Milliseconds())
 		return fmt.Sprintf("длит. в «%s»: %s", stageName, FormatReportDurationMS(&ms))
 	}
-	if d.TransitionsClipped {
-		return fmt.Sprintf("длит. в «%s»: н/д (история ограничена)", stageName)
-	}
-	if tr.To == "done" {
-		if d.TaskMetrics != nil && d.TaskMetrics.Flow.State != "done" {
-			return "состояние обновляется…"
+	return formatTailTransitionDuration(tr, d)
+}
+
+func appendEmptyCardTransitionsLines(lines []styledLine, d *CardHistoryDetail, width int, secret string) []styledLine {
+	if d.TransitionsStale {
+		if d.TaskMetrics != nil && !d.TaskStale && d.TaskMetrics.Flow.State != "" {
+			return appendIndentedWrapped(lines, "  ",
+				fmt.Sprintf("Переходы не обновлены (ранее было 0; по stats task стадия «%s»).", cardStageRU(d.TaskMetrics.Flow.State)),
+				width, ansiYellow, secret)
 		}
-		return "карточка завершена"
+		return appendIndentedWrapped(lines, "  ", "Переходы не обновлены (ранее было 0) — данные устарели.", width, ansiYellow, secret)
 	}
-	if d.TaskMetrics != nil {
-		if asOf, ok := parseRFC3339Maybe(d.TaskMetrics.Window.AsOf); ok && curOK {
-			ms := max(int64(0), asOf.Sub(curTS).Milliseconds())
-			return fmt.Sprintf("длит. в «%s»: %s (идёт сейчас)", stageName, FormatReportDurationMS(&ms))
-		}
+	if d.TaskMetrics == nil {
+		return appendIndentedWrapped(lines, "  ", "Переходов не записано.", width, ansiDim, secret)
 	}
-	return fmt.Sprintf("длит. в «%s»: неизв. (идёт сейчас)", stageName)
+	m := d.TaskMetrics
+	if d.TaskStale {
+		return appendIndentedWrapped(lines, "  ",
+			"Переходов не записано (метрики stats task устарели — текущая длительность уточняется).",
+			width, ansiDim, secret)
+	}
+	switch {
+	case m.Flow.State == "done":
+		return appendIndentedWrapped(lines, "  ", "Переходов не записано (карточка уже в состоянии «готова», длительность неизв.).", width, ansiDim, secret)
+	case m.Flow.State != "planned":
+		return appendIndentedWrapped(lines, "  ",
+			fmt.Sprintf("Переходов не записано (по stats task стадия «%s» — снимки могут обновляться).", cardStageRU(m.Flow.State)),
+			width, ansiDim, secret)
+	case m.Flow.CreatedAt != nil && m.Flow.OpenElapsedMS != nil:
+		return appendIndentedWrapped(lines, "  ",
+			fmt.Sprintf("Переходов пока нет · текущая стадия «%s»: %s (идёт сейчас)",
+				cardStageRU(m.Flow.State), FormatReportDurationMS(m.Flow.OpenElapsedMS)),
+			width, ansiCyan, secret)
+	default:
+		return appendIndentedWrapped(lines, "  ",
+			fmt.Sprintf("Переходов пока нет · текущая стадия «%s»: длит. неизв. (нет даты создания)", cardStageRU(m.Flow.State)),
+			width, ansiDim, secret)
+	}
 }
 
 func appendCardHistoryTransitionLines(lines []styledLine, d *CardHistoryDetail, width int, secret string) []styledLine {
@@ -399,23 +525,7 @@ func appendCardHistoryTransitionLines(lines []styledLine, d *CardHistoryDetail, 
 		return lines
 	}
 	if len(d.Transitions) == 0 {
-		if d.TaskMetrics != nil {
-			m := d.TaskMetrics
-			switch {
-			case m.Flow.State == "done":
-				return appendIndentedWrapped(lines, "  ", "Переходов не записано (карточка уже в состоянии «готова», длительность неизв.).", width, ansiDim, secret)
-			case m.Flow.CreatedAt != nil && m.Flow.OpenElapsedMS != nil:
-				return appendIndentedWrapped(lines, "  ",
-					fmt.Sprintf("Переходов пока нет · текущая стадия «%s»: %s (идёт сейчас)",
-						cardStageRU(m.Flow.State), FormatReportDurationMS(m.Flow.OpenElapsedMS)),
-					width, ansiCyan, secret)
-			default:
-				return appendIndentedWrapped(lines, "  ",
-					fmt.Sprintf("Переходов пока нет · текущая стадия «%s»: длит. неизв. (нет даты создания)", cardStageRU(m.Flow.State)),
-					width, ansiDim, secret)
-			}
-		}
-		return appendIndentedWrapped(lines, "  ", "Переходов не записано.", width, ansiDim, secret)
+		return appendEmptyCardTransitionsLines(lines, d, width, secret)
 	}
 
 	if d.TaskMetrics != nil {
@@ -491,7 +601,7 @@ func appendCardHistorySingleTransition(
 	switch {
 	case tr.From == "done" || (tr.To == "development" && isReworkReturnSourceStage(tr.From)):
 		style = ansiYellow
-	case next == nil && !d.TransitionsClipped && tr.To != "done":
+	case isConfirmedOngoingTailTransition(tr, next, d):
 		style = ansiCyan
 	case tr.To == "done":
 		style = ansiGreen

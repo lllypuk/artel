@@ -873,12 +873,15 @@ func (r *runner) refreshOpenCardCompare(cc *CardCompareDetail, manual bool) {
 
 func cardHistoryTaskNeedsLivePoll(ch *CardHistoryDetail) bool {
 	return ch != nil && ch.TaskMetrics != nil && ch.TaskError == "" &&
-		(ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending())
+		(ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending() || cardHistorySnapshotsDisagree(ch))
 }
 
 func cardHistoryTransitionsNeedsLivePoll(ch *CardHistoryDetail) bool {
 	if ch == nil || !ch.TransitionsLoaded || ch.TransitionsError != "" {
 		return false
+	}
+	if cardHistorySnapshotsDisagree(ch) {
+		return true
 	}
 	if ch.TaskMetrics != nil {
 		return ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending()
