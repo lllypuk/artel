@@ -917,6 +917,9 @@ func appendRequestMetricsLines(lines []styledLine, d *RequestDetail, width int, 
 	if d.Metrics == nil {
 		return append(lines, styledLine{}, styledLine{text: " Метрики: н/д (неполные данные)", style: ansiYellow})
 	}
+	if d.finalMetricsPending() {
+		lines = append(lines, styledLine{text: " Итоговые метрики ещё не подтверждены. Обновить вручную — r.", style: ansiYellow})
+	}
 	m := d.Metrics
 	elapsed := m.Flow.OpenElapsedMS
 	if elapsed == nil {

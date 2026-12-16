@@ -187,6 +187,7 @@ type AttentionDetail struct {
 	Stale            bool
 	Decision         *domain.RequestDecision
 	Resolved         bool
+	blockerCleared   bool // Confirmed by request metrics, independent of overview visibility.
 	ChannelNotice    string
 	ChannelTruncated bool
 	ChannelFailed    bool
@@ -536,19 +537,14 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 					frame.Attention.Stale = item.Stale || projFailed
 					if !item.Stale && !projFailed {
 						frame.Attention.Resolved = false
+						frame.Attention.blockerCleared = false
 					}
 					found = true
 					break
 				}
 			}
 			if !found {
-				if projFailed || s.Snapshot.AttentionUncertain {
-					// Never mark resolved when attention data is incomplete or uncertain.
-					frame.Attention.Stale = true
-				} else {
-					frame.Attention.Resolved = true
-					frame.Attention.Stale = false
-				}
+				reconcileMissingAttention(frame.Attention, s.Snapshot)
 			}
 		}
 		if frame.Kind == ViewRequest && frame.Request != nil {
@@ -647,6 +643,7 @@ func reconcileAttentionDetailWithSnapshot(d *AttentionDetail, snap OverviewSnaps
 			}
 			if !item.Stale && !projFailed {
 				d.Resolved = false
+				d.blockerCleared = false
 			}
 			if item.Blocker != nil {
 				d.Item.Blocker = item.Blocker
@@ -658,11 +655,28 @@ func reconcileAttentionDetailWithSnapshot(d *AttentionDetail, snap OverviewSnaps
 		}
 		return
 	}
-	if projFailed || snap.AttentionUncertain {
-		d.Stale = true
-		if d.Item.Kind == AttentionBlocker {
-			d.Resolved = false
+	reconcileMissingAttention(d, snap)
+}
+
+func (snap *OverviewSnapshot) hasProject(id string) bool {
+	for _, p := range snap.Projects {
+		if p.ID == id {
+			return true
 		}
+	}
+	return false
+}
+
+// A complete active-project overview can omit an entire archived project.
+// Only request-level evidence confirms resolution in that case.
+func reconcileMissingAttention(d *AttentionDetail, snap OverviewSnapshot) {
+	id := d.Item.ProjectID
+	if isFailedProject(&snap, id) || snap.AttentionUncertain || !snap.hasProject(id) {
+		d.Resolved = d.Decision != nil && strings.TrimSpace(d.Decision.Choice) != ""
+		if d.Item.Kind == AttentionBlocker {
+			d.Resolved = d.blockerCleared && !isFailedProject(&snap, id) && !snap.AttentionUncertain
+		}
+		d.Stale = !d.Resolved
 		return
 	}
 	d.Resolved = true

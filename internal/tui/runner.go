@@ -266,7 +266,7 @@ func (r *runner) startDetailFetch(action Action, force, includeMetrics bool, pre
 		item := *action.Attention
 		go func() {
 			var det AttentionDetail
-			if force {
+			if includeMetrics {
 				det = r.client.FetchAttentionDetail(detCtx, item)
 			} else {
 				det = r.client.FetchAttentionDetailAuto(detCtx, item)
@@ -293,7 +293,7 @@ func (r *runner) startDetailFetch(action Action, force, includeMetrics bool, pre
 		go func() {
 			det := r.client.FetchRequestDetailWithOptions(detCtx, reqID, pName, opts)
 			select {
-			case r.detailCh <- detailResult{seq: seq, fetchedMetrics: includeMetrics, request: &det}:
+			case r.detailCh <- detailResult{seq: seq, fetchedMetrics: opts.shouldFetchMetrics(det.Request), request: &det}:
 			case <-detCtx.Done():
 			}
 		}()
@@ -354,7 +354,7 @@ func (r *runner) refreshOpenAttentionDetail(att *AttentionDetail, manual bool) {
 		return
 	}
 	if blockerNeedsAutoRecovery(att) || fpChanged {
-		r.startDetailFetch(act, false, item.BlockSource == "", nil, false)
+		r.startDetailFetch(act, false, item.BlockSource == "" || !r.state.Snapshot.hasProject(item.ProjectID), nil, false)
 	}
 }
 
@@ -367,7 +367,7 @@ func (r *runner) wantRequestMetricsRefresh(target string, req *RequestDetail, fp
 	if !req.Loaded || req.LoadError != "" || fpChanged {
 		return true
 	}
-	if !req.MetricsFailed {
+	if !req.MetricsFailed && !req.finalMetricsPending() {
 		return false
 	}
 	return r.metricsRetryCount[target] < maxAutoMetricsRetries && !time.Now().Before(r.metricsRetryAfter[target])
@@ -395,7 +395,7 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 		return
 	}
 	childNeedsRetry := requestChildNeedsRetry(req, fpChanged)
-	if !childNeedsRetry && !req.MetricsFailed {
+	if !childNeedsRetry && !req.MetricsFailed && !req.finalMetricsPending() {
 		// Cleanly loaded (including immutable done requests): skip unchanged auto ticks.
 		return
 	}
@@ -468,7 +468,10 @@ func attentionMaterialFingerprint(snap OverviewSnapshot, item AttentionItem) str
 			blkKind, blkOut, blkFail, blkStop, blkPhase,
 		)
 	}
-	return fmt.Sprintf("missing|%t|%t", snap.AttentionUncertain, snap.FailedProjectIDs[item.ProjectID])
+	if !snap.hasProject(item.ProjectID) {
+		return "project-missing"
+	}
+	return fmt.Sprintf("missing|%t|%t", snap.AttentionUncertain, isFailedProject(&snap, item.ProjectID))
 }
 
 func (r *runner) handleOverviewResult(res overviewResult) error {
@@ -491,12 +494,12 @@ func (r *runner) recordMetricsRetryResult(req *RequestDetail, fetchedMetrics boo
 		return
 	}
 	target := "req:" + req.RequestID
-	if !req.MetricsFailed && req.Metrics != nil {
+	if !req.MetricsFailed && !req.finalMetricsPending() && req.Metrics != nil {
 		delete(r.metricsRetryCount, target)
 		delete(r.metricsRetryAfter, target)
 		return
 	}
-	if req.MetricsFailed {
+	if req.LoadError == "" && (req.MetricsFailed || req.finalMetricsPending()) {
 		cnt := r.metricsRetryCount[target] + 1
 		r.metricsRetryCount[target] = cnt
 		delay := r.metricsRetryDelay
@@ -520,6 +523,11 @@ func (r *runner) handleDetailResult(det detailResult) error {
 		r.state.ApplyAttentionDetail(*det.attention)
 	}
 	if det.request != nil {
+		// A failed GetRequest did not consume the overview change. Keep the
+		// previous detail visible and try the full refresh again next tick.
+		if det.request.LoadError != "" && det.fetchedMetrics && r.metricsRetryCount[r.detailTarget] == 0 {
+			delete(r.detailFingerprints, r.detailTarget)
+		}
 		r.recordMetricsRetryResult(det.request, det.fetchedMetrics)
 		r.state.ApplyRequestDetail(*det.request)
 	}

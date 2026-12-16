@@ -995,6 +995,7 @@ func (c *Client) fetchBlockerDetail(ctx context.Context, detail AttentionDetail,
 				}
 			}
 			if !stillBlocked {
+				detail.blockerCleared = true
 				detail.Resolved = true
 			}
 		} else {
@@ -1066,10 +1067,16 @@ func applyLiveBlockerRefresh(item *AttentionItem, b store.LiveBlockedItem, secre
 
 const maxDoneDetailCache = 32
 
+// The coordinator may close a request before its final ACP usage is recorded.
+func (d *RequestDetail) finalMetricsPending() bool {
+	return d.Request != nil && d.Request.State == "done" &&
+		(d.Metrics == nil || d.Metrics.Flow.State != "done" || len(d.Metrics.Live.Running) != 0)
+}
+
 func isImmutableDoneRequestDetail(d RequestDetail) bool {
 	return d.Loaded && d.LoadError == "" && d.RefreshError == "" &&
 		!d.MetricsFailed && !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed &&
-		d.Request != nil && d.Request.State == "done"
+		d.Request != nil && d.Request.State == "done" && !d.finalMetricsPending() && !d.ChannelTruncated
 }
 
 func (c *Client) cachedDoneRequestDetail(requestID, projectName string) (RequestDetail, bool) {
@@ -1135,9 +1142,16 @@ func (c *Client) FetchRequestDetailForce(ctx context.Context, requestID, project
 	})
 }
 
+// A child-only retry can be the first read to see completion. Never promote
+// metrics from before the transition into the completed-request cache.
+func (opts FetchRequestDetailOptions) shouldFetchMetrics(req *domain.Request) bool {
+	return opts.IncludeMetrics || (req != nil && req.State == "done" && !opts.PrevMetricsFailed &&
+		opts.PrevMetrics != nil && opts.PrevMetrics.Flow.State != "done")
+}
+
 func (c *Client) populateRequestDetailMetrics(ctx context.Context, requestID string, detail *RequestDetail, opts FetchRequestDetailOptions) {
 	switch {
-	case opts.IncludeMetrics:
+	case opts.shouldFetchMetrics(detail.Request):
 		if rep, err := c.RequestMetrics(ctx, requestID); err == nil {
 			detail.Metrics = &rep
 		} else {
@@ -1154,7 +1168,7 @@ func (c *Client) populateRequestDetailMetrics(ctx context.Context, requestID str
 
 // FetchRequestDetailWithOptions fetches bounded request detail endpoints and
 // optionally preserves previously loaded RequestMetrics so partial child retries
-// or channel catch-up never re-scan full request history.
+// or channel catch-up only re-scan history when crossing into completion.
 func (c *Client) FetchRequestDetailWithOptions(ctx context.Context, requestID, projectName string, opts FetchRequestDetailOptions) RequestDetail {
 	if !opts.Force {
 		if cached, ok := c.cachedDoneRequestDetail(requestID, projectName); ok {

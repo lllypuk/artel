@@ -1232,7 +1232,7 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 			})
 		case "/v1/stats/requests/" + doneReq:
 			doneMetricsHits.Add(1)
-			_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{})
+			_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{Flow: store.RequestFlow{State: "done"}})
 		case "/acp/v1/requests/" + openReq:
 			_ = json.NewEncoder(w).Encode(domain.Request{ID: openReq, ProjectID: projID, Goal: "Активный с блокировкой", State: "in_progress"})
 		case "/acp/v1/requests/" + doneReq:
@@ -1385,7 +1385,7 @@ func (f *partialRetryFixture) serve(w http.ResponseWriter, r *http.Request, proj
 		})
 	case "/v1/stats/requests/" + doneReq:
 		f.doneMetricsHits.Add(1)
-		_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{})
+		_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{Flow: store.RequestFlow{State: "done"}})
 	case "/v1/stats/requests/" + failReq:
 		f.failMetricsHits.Add(1)
 		if f.failMetrics503.Load() {
@@ -1716,7 +1716,7 @@ func verifyBlockerLateReplyReconciliation(t *testing.T, endpoint, projID, reqID 
 	st.Views = append(st.Views, ViewFrame{Kind: ViewAttention, Attention: &AttentionDetail{Item: blockerItem, Loaded: true}})
 
 	// Complete overview clears blocker; late in-flight reply with Resolved=false must stay Resolved=true.
-	st.ApplySnapshot(OverviewSnapshot{Attention: nil}, nil)
+	st.ApplySnapshot(OverviewSnapshot{Projects: []ProjectOverview{{ID: projID}}}, nil)
 	st.ApplyAttentionDetail(AttentionDetail{Item: blockerItem, Loaded: true, Resolved: false, ChannelNotice: "late-notice"})
 	if !st.CurrentView().Attention.Resolved || st.CurrentView().Attention.Stale {
 		t.Fatalf("late reply overwrote confirmed blocker resolution: %+v", st.CurrentView().Attention)
