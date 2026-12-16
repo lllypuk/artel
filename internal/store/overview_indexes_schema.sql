@@ -13,7 +13,7 @@ CREATE INDEX IF NOT EXISTS work_requests_done_row
  ON work_requests((json_extract(record,'$.state')='done'))
  WHERE json_extract(record,'$.state')='done';
 CREATE INDEX IF NOT EXISTS request_decisions_open
- ON request_decisions(request_id)
+ ON request_decisions((coalesce(json_extract(record,'$.choice'),'')=''))
  WHERE coalesce(json_extract(record,'$.choice'),'')='';
 CREATE INDEX IF NOT EXISTS acp_assignments_active_phase
  ON acp_assignments(phase, request_id)

@@ -60,6 +60,22 @@ func assertNullInt64Eq(t *testing.T, name string, got, want *int64) {
 	}
 }
 
+var overviewV21Indexes = []string{
+	"work_requests_open_row", "work_requests_open_project", "work_requests_in_progress_row",
+	"work_requests_done_row", "request_decisions_open", "acp_assignments_active_phase",
+}
+
+func assertOverviewIndexes(t *testing.T, db *sql.DB, want bool) {
+	t.Helper()
+	for _, name := range overviewV21Indexes {
+		var exists bool
+		err := db.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)", name).Scan(&exists)
+		if err != nil || exists != want {
+			t.Fatalf("index %s present=%t, want %t, err=%v", name, exists, want, err)
+		}
+	}
+}
+
 func assertBrokenV21Rollback(t *testing.T, path string) {
 	t.Helper()
 	orig := requestReviewMetricsSchema
@@ -75,16 +91,14 @@ func assertBrokenV21Rollback(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	var ver, hasMetrics, hasIndex int
+	var ver, hasMetrics int
 	if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != 20 {
 		t.Fatalf("version=%d err=%v, want 20", ver, err)
 	}
 	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name='request_review_metrics'").Scan(&hasMetrics); err != nil || hasMetrics != 0 {
 		t.Fatalf("partial request_review_metrics table left behind: count=%d err=%v", hasMetrics, err)
 	}
-	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name='work_requests_open_project'").Scan(&hasIndex); err != nil || hasIndex != 0 {
-		t.Fatalf("partial overview index left behind: count=%d err=%v", hasIndex, err)
-	}
+	assertOverviewIndexes(t, db, false)
 }
 
 func TestRequestReviewMetricsMigrationV20ToV21AndLegacyUnknown(t *testing.T) {
@@ -102,7 +116,12 @@ func TestRequestReviewMetricsMigrationV20ToV21AndLegacyUnknown(t *testing.T) {
 		Sources:     cleanSources(),
 		Findings:    []domain.RequestReviewFinding{{ID: "f1", Severity: "major", Title: "legacy finding"}},
 	}, 3)
-	if _, err := b.s.db.ExecContext(t.Context(), "DROP TABLE request_review_metrics; DROP INDEX work_requests_open_project; PRAGMA user_version=20;"); err != nil {
+	for _, name := range overviewV21Indexes {
+		if _, err := b.s.db.ExecContext(t.Context(), "DROP INDEX "+name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.s.db.ExecContext(t.Context(), "DROP TABLE request_review_metrics; PRAGMA user_version=20;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.s.Close(); err != nil {
@@ -120,9 +139,7 @@ func TestRequestReviewMetricsMigrationV20ToV21AndLegacyUnknown(t *testing.T) {
 	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
 		t.Fatalf("upgraded version=%d want %d err=%v", ver, schemaVersion, err)
 	}
-	if _, err := upgraded.db.ExecContext(t.Context(), "SELECT project_id FROM work_requests INDEXED BY work_requests_open_project WHERE json_extract(record,'$.state')!='done' LIMIT 0"); err != nil {
-		t.Fatalf("overview index unavailable after upgrade: %v", err)
-	}
+	assertOverviewIndexes(t, upgraded.db, true)
 	recs, err := upgraded.ListRequestReviewMetrics(t.Context(), reqID)
 	if err != nil || len(recs) != 1 {
 		t.Fatalf("ListRequestReviewMetrics: recs=%+v err=%v", recs, err)

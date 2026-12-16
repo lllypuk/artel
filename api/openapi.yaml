@@ -5575,7 +5575,7 @@ components:
     OverviewOpenRequest:
       type: object
       additionalProperties: false
-      required: [id, project_id, goal, state, review_required, created_at, elapsed_ms, cards_total, cards_done, running, queued, active_review, latest_review, usage, open_questions, active_blockers]
+      required: [id, project_id, goal, state, review_required, created_at, elapsed_ms, cards_total, cards_done, card_version_sum, running, queued, active_review, latest_review, usage, open_questions, active_blockers]
       properties:
         id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
@@ -5586,6 +5586,7 @@ components:
         elapsed_ms: {type: integer, format: int64, nullable: true, minimum: 0}
         cards_total: {type: integer, minimum: 0}
         cards_done: {type: integer, minimum: 0}
+        card_version_sum: {type: integer, format: int64, minimum: 0, description: Sum of card versions for detecting changes between overview reads.}
         running: {$ref: '#/components/schemas/OverviewRunning'}
         queued: {$ref: '#/components/schemas/OverviewQueued'}
         active_review: {$ref: '#/components/schemas/OverviewReview'}

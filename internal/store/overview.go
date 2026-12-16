@@ -119,6 +119,7 @@ type OverviewOpenRequest struct {
 	ElapsedMS      *int64           `json:"elapsed_ms"`
 	CardsTotal     int              `json:"cards_total"`
 	CardsDone      int              `json:"cards_done"`
+	CardVersionSum int64            `json:"card_version_sum"`
 	Running        *OverviewRunning `json:"running"`
 	Queued         *OverviewQueued  `json:"queued"`
 	ActiveReview   *OverviewReview  `json:"active_review"`
@@ -208,6 +209,7 @@ type ovPickedRow struct {
 }
 
 type ovCardInfo struct {
+	version   int64
 	title     string
 	state     string
 	dependsOn []string
@@ -871,40 +873,25 @@ func loadOverviewQueuedRowIDs(ctx context.Context, tx *sql.Tx, need int, tier1Se
 	return out, rows.Err()
 }
 
+const overviewQuestionPageSQL = `SELECT d.rowid, d.request_id, r.project_id,
+       coalesce(json_extract(r.record,'$.goal'),''),
+       d.record
+FROM request_decisions d
+JOIN work_requests r ON r.id=d.request_id
+JOIN projects p ON p.id=r.project_id
+WHERE coalesce(json_extract(d.record,'$.choice'),'')=''
+  AND (coalesce(json_extract(d.record,'$.choice'),'')='')=1
+  AND p.archived=0
+  AND json_extract(r.record,'$.state')!='done'
+  AND d.rowid > ?
+ORDER BY d.rowid ASC
+LIMIT ?`
+
 func loadOverviewOpenQuestionsPage(ctx context.Context, tx *sql.Tx, limit int, after int64) ([]ovRawQuestion, bool, int64, error) {
 	if limit == 0 {
 		return nil, false, 0, nil
 	}
-	var rows *sql.Rows
-	var err error
-	if after > 0 {
-		rows, err = tx.QueryContext(ctx, `
-			SELECT d.rowid, d.request_id, r.project_id,
-			       coalesce(json_extract(r.record,'$.goal'),''),
-			       d.record
-			FROM request_decisions d
-			JOIN work_requests r ON r.id=d.request_id
-			JOIN projects p ON p.id=r.project_id
-			WHERE coalesce(json_extract(d.record,'$.choice'),'')=''
-			  AND p.archived=0
-			  AND json_extract(r.record,'$.state')!='done'
-			  AND d.rowid > ?
-			ORDER BY d.rowid ASC
-			LIMIT ?`, after, limit+1)
-	} else {
-		rows, err = tx.QueryContext(ctx, `
-			SELECT d.rowid, d.request_id, r.project_id,
-			       coalesce(json_extract(r.record,'$.goal'),''),
-			       d.record
-			FROM request_decisions d
-			JOIN work_requests r ON r.id=d.request_id
-			JOIN projects p ON p.id=r.project_id
-			WHERE coalesce(json_extract(d.record,'$.choice'),'')=''
-			  AND p.archived=0
-			  AND json_extract(r.record,'$.state')!='done'
-			ORDER BY d.rowid ASC
-			LIMIT ?`, limit+1)
-	}
+	rows, err := tx.QueryContext(ctx, overviewQuestionPageSQL, after, limit+1)
 	if err != nil {
 		return nil, false, 0, err
 	}
@@ -1162,7 +1149,7 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 	inSQL, args := sqlInClause(ids)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
 	rows, err := tx.QueryContext(ctx,
-		"SELECT request_id, id, coalesce(json_extract(record,'$.title'),''), coalesce(json_extract(record,'$.state'),''), coalesce(json_extract(record,'$.depends_on'),'[]') FROM request_cards WHERE request_id IN "+inSQL,
+		"SELECT request_id, id, coalesce(json_extract(record,'$.title'),''), coalesce(json_extract(record,'$.state'),''), coalesce(record -> '$.depends_on','[]'), coalesce(json_extract(record,'$.version'),0) FROM request_cards WHERE request_id IN "+inSQL,
 		args...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1173,17 +1160,18 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 	done := make(map[string]int)
 	for rows.Next() {
 		var rid, cid, title, state, depsRaw string
-		if err := rows.Scan(&rid, &cid, &title, &state, &depsRaw); err != nil {
+		var version int64
+		if err := rows.Scan(&rid, &cid, &title, &state, &depsRaw, &version); err != nil {
 			return nil, nil, nil, err
 		}
 		var deps []string
-		if depsRaw != "" && depsRaw != "[]" {
-			_ = json.Unmarshal([]byte(depsRaw), &deps)
+		if err := json.Unmarshal([]byte(depsRaw), &deps); err != nil {
+			return nil, nil, nil, fmt.Errorf("decode overview card dependencies: %w", err)
 		}
 		if byReq[rid] == nil {
 			byReq[rid] = make(map[string]ovCardInfo)
 		}
-		byReq[rid][cid] = ovCardInfo{title: title, state: state, dependsOn: deps}
+		byReq[rid][cid] = ovCardInfo{title: title, state: state, dependsOn: deps, version: version}
 		totals[rid]++
 		if state == "done" {
 			done[rid]++
@@ -1263,9 +1251,15 @@ func loadOverviewTurns(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 			&adapter, &model, &tok); err != nil {
 			return nil, err
 		}
-		t.claimedAt, _ = time.Parse(time.RFC3339Nano, claimedStr)
-		t.endedAt = ovParseNullTime(endedStr)
-		t.reconciledAt = ovParseNullTime(reconStr)
+		if t.claimedAt, err = parseRequiredRFC3339(claimedStr); err != nil {
+			return nil, fmt.Errorf("overview turn claimed_at: %w", err)
+		}
+		if t.endedAt, err = parseNullRFC3339(endedStr); err != nil {
+			return nil, fmt.Errorf("overview turn ended_at: %w", err)
+		}
+		if t.reconciledAt, err = parseNullRFC3339(reconStr); err != nil {
+			return nil, fmt.Errorf("overview turn reconciled_at: %w", err)
+		}
 		t.durationMS = ovNullInt64Ptr(durMS)
 		t.outcome = ovNullStringPtr(outcome)
 		t.failureKind = ovNullStringPtr(failKind)
@@ -1278,17 +1272,6 @@ func loadOverviewTurns(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 		byReq[t.requestID] = append(byReq[t.requestID], t)
 	}
 	return byReq, rows.Err()
-}
-
-func ovParseNullTime(ns sql.NullString) *time.Time {
-	if !ns.Valid || ns.String == "" {
-		return nil
-	}
-	t, err := time.Parse(time.RFC3339Nano, ns.String)
-	if err != nil {
-		return nil
-	}
-	return &t
 }
 
 func ovNullStringPtr(ns sql.NullString) *string {
@@ -1382,6 +1365,9 @@ func buildOverviewOpenRequest(
 		or.ElapsedMS = &el
 	}
 
+	for _, card := range cards {
+		or.CardVersionSum += card.version
+	}
 	openByClaim := make(map[string]ovTurn)
 	for _, t := range turns {
 		if t.status == "open" {
@@ -1419,7 +1405,7 @@ func selectOverviewQueued(assigns []ovAssignment, reqState string, cards map[str
 		if a.phase != "idle" || !isOverviewQueued(a, reqState, cards, openDecCount) {
 			continue
 		}
-		rank := overviewQueueRank(a)
+		rank := overviewQueueRank(a, asOf)
 		if best == nil || rank > bestRank {
 			cp := a
 			best = &cp
@@ -1433,8 +1419,12 @@ func selectOverviewQueued(assigns []ovAssignment, reqState string, cards map[str
 }
 
 // overviewQueueRank matches ClaimACPWithProfile ordering: coordinator first, then directed, then rowid order.
-func overviewQueueRank(a ovAssignment) int {
+func overviewQueueRank(a ovAssignment, asOf time.Time) int {
 	rank := 0
+	// A deferred assignment is only a fallback if nothing is runnable.
+	if !a.deferred(asOf) {
+		rank += 4
+	}
 	if a.participant == domain.Coordinator {
 		rank += 2
 	}
@@ -1524,10 +1514,14 @@ func buildOverviewRunning(a ovAssignment, turn ovTurn, cards map[string]ovCardIn
 	return r
 }
 
+func (a ovAssignment) deferred(asOf time.Time) bool {
+	return a.setupRetryAfter != nil && *a.setupRetryAfter > asOf.UnixMilli()
+}
+
 func buildOverviewQueued(a ovAssignment, cards map[string]ovCardInfo, asOf time.Time) *OverviewQueued {
 	role, cardID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
 	reason := "ready_for_slot"
-	if a.setupRetryAfter != nil && *a.setupRetryAfter > asOf.UnixMilli() {
+	if a.deferred(asOf) {
 		reason = "setup_retry_backoff"
 	}
 	return &OverviewQueued{

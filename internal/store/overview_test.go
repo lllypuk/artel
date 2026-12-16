@@ -541,6 +541,7 @@ func TestOverviewQueryPlansUsePartialIndexes(t *testing.T) {
 	checks := []struct {
 		name      string
 		query     string
+		args      []any
 		wantIndex string
 	}{
 		{
@@ -550,6 +551,12 @@ func TestOverviewQueryPlansUsePartialIndexes(t *testing.T) {
 				WHERE p.archived=0 AND json_extract(r.record,'$.state')!='done'
 				GROUP BY r.project_id`,
 			wantIndex: "work_requests_open_project",
+		},
+		{
+			name:      "next_question_page",
+			query:     overviewQuestionPageSQL,
+			args:      []any{10, 51},
+			wantIndex: "request_decisions_open",
 		},
 		{
 			name: "tier1_open_decisions",
@@ -607,7 +614,7 @@ func TestOverviewQueryPlansUsePartialIndexes(t *testing.T) {
 
 	for _, tc := range checks {
 		t.Run(tc.name, func(t *testing.T) {
-			rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query)
+			rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query, tc.args...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -700,6 +707,63 @@ func TestOverviewQueuedRespectsCardDependenciesAndDirectedException(t *testing.T
 	}
 	if rep.OpenRequests[0].Queued == nil || rep.OpenRequests[0].Queued.Participant != card2ID || rep.OpenRequests[0].Queued.QueueReason != "ready_for_slot" {
 		t.Fatalf("card with satisfied depends_on should be ready_for_slot, got %+v", rep.OpenRequests[0].Queued)
+	}
+	if rep.OpenRequests[0].CardVersionSum != 4 {
+		t.Fatal("overview did not include both card versions after transition")
+	}
+	assertInvalidOverviewDependencies(t, st, card2ID)
+}
+
+func assertInvalidOverviewDependencies(t *testing.T, st *Store, card2ID string) {
+	t.Helper()
+	ctx := t.Context()
+	for _, malformed := range []string{`{"dep":"unfinished"}`, `"[]"`} {
+		if _, err := st.db.ExecContext(ctx, "UPDATE request_cards SET record=json_set(record,'$.depends_on',json(?)) WHERE id=?", malformed, card2ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Overview(ctx, OverviewQuery{}); err == nil {
+			t.Fatalf("invalid dependencies %s treated as ready", malformed)
+		}
+	}
+}
+
+func TestOverviewInvalidClaimTime(t *testing.T) {
+	st, err := Open(t.Context(), filepath.Join(t.TempDir(), "claim.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	p := seedOverviewProject(t, st, "project", domain.ReviewModeCoordinator)
+	req := seedOverviewRunningACPRequest(t, st, p, time.Now().UTC().Format(time.RFC3339Nano))
+	if _, err := st.db.ExecContext(t.Context(), "UPDATE acp_turns SET claimed_at='invalid' WHERE request_id=?", req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Overview(t.Context(), OverviewQuery{}); err == nil {
+		t.Fatal("invalid claim time hidden in overview")
+	}
+}
+
+func TestOverviewQueueRetryDeadline(t *testing.T) {
+	now := time.Now()
+	deadline := now.UnixMilli() + 1
+	cards := map[string]ovCardInfo{"first": {state: "planned"}, "second": {state: "planned"}}
+	assigns := []ovAssignment{
+		{participant: "first", phase: "idle", wake: 1, directed: true, setupRetryAfter: &deadline},
+		{participant: "second", phase: "idle", wake: 1},
+	}
+	for _, tc := range []struct {
+		n                   int
+		at                  time.Time
+		participant, reason string
+	}{
+		{1, now, "first", "setup_retry_backoff"},
+		{2, now, "second", "ready_for_slot"},
+		{2, time.UnixMilli(deadline), "first", "ready_for_slot"},
+	} {
+		q := selectOverviewQueued(assigns[:tc.n], "in_progress", cards, 0, tc.at)
+		if q == nil || q.Participant != tc.participant || q.QueueReason != tc.reason {
+			t.Fatalf("expected %s %s, got %+v", tc.participant, tc.reason, q)
+		}
 	}
 }
 
