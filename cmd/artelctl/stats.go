@@ -30,6 +30,7 @@ Views:
   agents   Grouped effort, reliability, and reported usage across agent slices
 
 Notes:
+  - stats request supports --format json|text (JSON by default) and displays any recorded external completion separately.
   - stats reviews returns a single-snapshot breakdown of revmux rounds and non-overlapping [from, to) ACP intervals.
   - stats task targets an autonomous work request card via --card (not a manual queue task).
   - stats agents supports --card and --profile (exact opaque profile_key or "unknown").
@@ -52,6 +53,8 @@ type statsOptions struct {
 	model     string
 	from      string
 	to        string
+	format    string
+	jsonFlag  bool
 }
 
 func statsFail(errOut io.Writer, code int, message string) int {
@@ -98,6 +101,13 @@ func stats(args []string, out, errOut io.Writer) int {
 	if msg != "" {
 		return statsFail(errOut, code, msg)
 	}
+	if opts.command == "request" && opts.format == outputFormatText {
+		rep, ok := decodeStrictStats[store.RequestMetricsReport](raw)
+		if !ok {
+			return statsFail(errOut, 1, "invalid API response")
+		}
+		return printOutput(out, formatRequestStatsText(rep))
+	}
 	return printOutput(out, strings.TrimSpace(string(raw)))
 }
 
@@ -106,7 +116,7 @@ func configureStatsFlagSet(command string, opts *statsOptions) *flag.FlagSet {
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
-	_ = fs.Bool("json", false, "JSON output (always enabled)")
+	fs.BoolVar(&opts.jsonFlag, "json", false, "JSON output (default)")
 	if command != "reviews" {
 		fs.StringVar(&opts.from, "from", "", "inclusive RFC3339 period start")
 		fs.StringVar(&opts.to, "to", "", "exclusive RFC3339 period end")
@@ -114,7 +124,10 @@ func configureStatsFlagSet(command string, opts *statsOptions) *flag.FlagSet {
 	switch command {
 	case "project":
 		fs.StringVar(&opts.projectID, "project", "", "project UUID (required)")
-	case "request", "reviews":
+	case "request":
+		fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
+		fs.StringVar(&opts.format, "format", outputFormatJSON, "output format (json|text)")
+	case "reviews":
 		fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
 	case "task":
 		fs.StringVar(&opts.cardID, "card", "", "autonomous work request card UUID (required)")
@@ -132,6 +145,8 @@ func configureStatsFlagSet(command string, opts *statsOptions) *flag.FlagSet {
 		w := fs.Output()
 		_, _ = fmt.Fprintf(w, "Usage: artelctl stats %s [flags]\n", command)
 		switch command {
+		case "request":
+			_, _ = fmt.Fprintln(w, "Reads live monitoring, historical metrics, and any recorded external completion for one request selected by --request UUID (--format json|text).")
 		case "reviews":
 			_, _ = fmt.Fprintln(w, "Reads per-round revmux telemetry and non-overlapping ACP intervals for one request selected by --request UUID.")
 		case "task":
@@ -187,6 +202,14 @@ func validStatsCLIValue(s string) bool {
 func validateStatsOptions(opts statsOptions) error {
 	if local.Endpoint(opts.endpoint) != nil {
 		return errors.New("invalid loopback endpoint")
+	}
+	if opts.command == "request" {
+		if !validOutputFormat(opts.format) {
+			return errors.New("invalid --format (expected json or text)")
+		}
+		if opts.jsonFlag && opts.format == outputFormatText {
+			return errors.New("cannot combine --json with --format text")
+		}
 	}
 	if err := validateStatsScopeOptions(opts); err != nil {
 		return err
@@ -590,6 +613,113 @@ func validReviewsReport(r store.RequestReviewsMetricsReport) bool {
 	return true
 }
 
+func validOptExternalCompletion(requestID string, ec *domain.ExternalCompletion) bool {
+	if ec == nil {
+		return true
+	}
+	return validExternalCompletionRecord(requestID, *ec)
+}
+
+func formatOptBool(v *bool) string {
+	if v == nil {
+		return "n/a"
+	}
+	return fmt.Sprintf("%t", *v)
+}
+
+func formatRequestStatsText(rep store.RequestMetricsReport) string {
+	lines := []string{
+		fmt.Sprintf("Request: %s (project=%s, state=%s)", sanitizeOutcomeInline(rep.RequestID), sanitizeOutcomeInline(rep.ProjectID), sanitizeOutcomeInline(rep.Flow.State)),
+	}
+	windowLine := "Window: as_of=" + sanitizeOutcomeInline(rep.Window.AsOf)
+	if rep.Window.From != nil {
+		windowLine += " from=" + sanitizeOutcomeInline(*rep.Window.From)
+	}
+	if rep.Window.To != nil {
+		windowLine += " to=" + sanitizeOutcomeInline(*rep.Window.To)
+	}
+	lines = append(lines, windowLine)
+	lines = append(lines, fmt.Sprintf("Live: running=%d queued=%d waiting_for_owner=%d blocked=%d dependency_waiting=%d",
+		rep.Live.Counts.RunningAssignments,
+		rep.Live.Counts.QueuedAssignments,
+		rep.Live.Counts.WaitingForOwnerDecisions,
+		rep.Live.Counts.BlockedAssignments,
+		rep.Live.Counts.DependencyWaitingCards,
+	))
+	if len(rep.Live.Blocked) > 0 {
+		lines = append(lines, "Blocked assignments:")
+		for _, item := range rep.Live.Blocked {
+			since := "unknown"
+			if item.BlockedSince != nil {
+				since = sanitizeOutcomeInline(*item.BlockedSince)
+			}
+			entry := fmt.Sprintf("  - %s (%s, since=%s, kind=%s",
+				sanitizeOutcomeInline(item.Participant),
+				sanitizeOutcomeInline(item.Role),
+				since,
+				sanitizeOutcomeInline(item.Blocker.Kind),
+			)
+			if item.Blocker.Outcome != nil {
+				entry += ", outcome=" + sanitizeOutcomeInline(*item.Blocker.Outcome)
+			}
+			if item.Blocker.FailureKind != nil {
+				entry += ", failure_kind=" + sanitizeOutcomeInline(*item.Blocker.FailureKind)
+			}
+			entry += ")"
+			lines = append(lines, entry)
+		}
+	}
+	flowLine := fmt.Sprintf("Flow: cards_completed=%d open_cards=%d created_at=%s",
+		rep.Flow.CardsCompleted,
+		rep.Flow.CardsBacklog.Total,
+		sanitizeOutcomeInline(rep.Flow.CreatedAt),
+	)
+	if rep.Flow.StartedAt != nil {
+		flowLine += " started_at=" + sanitizeOutcomeInline(*rep.Flow.StartedAt)
+	}
+	if rep.Flow.CompletedAt != nil {
+		flowLine += " completed_at=" + sanitizeOutcomeInline(*rep.Flow.CompletedAt)
+	}
+	lines = append(lines, flowLine)
+	lines = append(lines, fmt.Sprintf("Waits: owner_decision_ms=%d blocked_ms=%d combined_human_wait_ms=%d",
+		rep.Waits.OwnerDecisionWaitMS,
+		rep.Waits.BlockedMS,
+		rep.Waits.CombinedHumanWaitMS,
+	))
+	lines = append(lines, fmt.Sprintf("Autonomy: owner_decisions_asked=%d answered=%d open=%d | owner_messages=%d recoveries=%d other=%d | completed_without_recorded_owner_help=%s",
+		rep.Autonomy.OwnerDecisionsAsked,
+		rep.Autonomy.OwnerDecisionsAnswered,
+		rep.Autonomy.OwnerDecisionsOpenAtEnd,
+		rep.Autonomy.OwnerMessages,
+		rep.Autonomy.ConfirmedOperationalRecoveries,
+		rep.Autonomy.OtherOwnerContactMessages,
+		formatOptBool(rep.Autonomy.CompletedWithoutRecordedOwnerHelp),
+	))
+	lines = append(lines, fmt.Sprintf("Reliability: total_turns=%d setup_only=%d prompted=%d completed=%d blocked=%d",
+		rep.Reliability.TotalTurns,
+		rep.Reliability.SetupOnlyAttempts,
+		rep.Reliability.PromptedTurns,
+		rep.Reliability.CompletedTurns,
+		rep.Reliability.BlockedTurns,
+	))
+
+	extLines := []string{
+		"External completion (outside Artel; separate from request state, blocks, and autonomy metrics):",
+	}
+	if rep.ExternalCompletion == nil {
+		extLines = append(extLines, "  Recorded: none")
+	} else {
+		ec := rep.ExternalCompletion
+		extLines = append(extLines,
+			fmt.Sprintf("  Claimed revision: %s (unverified against Git or publication)", sanitizeOutcomeInline(ec.Claimed.Revision)),
+			fmt.Sprintf("  Claimed assistance source: %s", sanitizeOutcomeInline(string(ec.Claimed.AssistanceSource))),
+			fmt.Sprintf("  Observed recorded_at: %s", sanitizeOutcomeInline(ec.Observed.RecordedAt)),
+			fmt.Sprintf("  Observed credential: %s (does not prove human participation)", sanitizeOutcomeInline(ec.Observed.RecordedByCredential)),
+		)
+	}
+	return strings.Join(lines, "\n") + "\n\n" + strings.Join(extLines, "\n")
+}
+
 func validStatsReport(command string, body []byte) bool {
 	switch command {
 	case "project":
@@ -597,7 +727,7 @@ func validStatsReport(command string, body []byte) bool {
 		return ok && validCanonicalID(r.ProjectID) && validStatsWindow(r.Window)
 	case "request":
 		r, ok := decodeStrictStats[store.RequestMetricsReport](body)
-		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validStatsWindow(r.Window)
+		return ok && validCanonicalID(r.ProjectID) && validCanonicalID(r.RequestID) && validStatsWindow(r.Window) && validOptExternalCompletion(r.RequestID, r.ExternalCompletion)
 	case "reviews":
 		r, ok := decodeStrictStats[store.RequestReviewsMetricsReport](body)
 		return ok && validReviewsReport(r)

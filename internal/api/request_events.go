@@ -20,7 +20,7 @@ func requireRequestOwner(r *http.Request) error {
 	secret, _ := r.Context().Value(requestSecretKey{}).(string)
 	denied := &domain.Error{Code: "unauthorized", Message: "owner credential required"}
 	auth := r.Header.Values("Authorization")
-	if secret == "" || len(auth) != 1 || len(r.Header.Values("X-Artel-Participant")) != 0 {
+	if secret == "" || len(auth) != 1 || len(r.Header.Values("X-Artel-Participant")) != 0 || len(r.Header.Values("X-Artel-Claim")) != 0 {
 		return denied
 	}
 	bearer, ok := strings.CutPrefix(auth[0], "Bearer ")

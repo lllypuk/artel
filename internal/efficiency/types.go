@@ -317,20 +317,21 @@ type ProjectMetricsReport struct {
 
 // RequestMetricsReport mirrors store.RequestMetricsReport.
 type RequestMetricsReport struct {
-	ProjectID        string                 `json:"project_id"`
-	RequestID        string                 `json:"request_id"`
-	Window           MetricsWindow          `json:"window"`
-	Live             json.RawMessage        `json:"live"`
-	Flow             RequestFlow            `json:"flow"`
-	Effort           RoleEffortSummary      `json:"effort"`
-	Waits            WaitMetric             `json:"waits"`
-	DecisionDelivery json.RawMessage        `json:"decision_delivery"`
-	Quality          QualityMetrics         `json:"quality"`
-	Autonomy         RequestAutonomyMetrics `json:"autonomy"`
-	Reliability      ReliabilityMetrics     `json:"reliability"`
-	Usage            UsageMetrics           `json:"usage"`
-	Cards            []RequestCardSummary   `json:"cards"`
-	Agents           []AgentGroupStats      `json:"agents"`
+	ProjectID          string                 `json:"project_id"`
+	RequestID          string                 `json:"request_id"`
+	Window             MetricsWindow          `json:"window"`
+	Live               json.RawMessage        `json:"live"`
+	Flow               RequestFlow            `json:"flow"`
+	Effort             RoleEffortSummary      `json:"effort"`
+	Waits              WaitMetric             `json:"waits"`
+	DecisionDelivery   json.RawMessage        `json:"decision_delivery"`
+	Quality            QualityMetrics         `json:"quality"`
+	Autonomy           RequestAutonomyMetrics `json:"autonomy"`
+	ExternalCompletion json.RawMessage        `json:"external_completion,omitempty"`
+	Reliability        ReliabilityMetrics     `json:"reliability"`
+	Usage              UsageMetrics           `json:"usage"`
+	Cards              []RequestCardSummary   `json:"cards"`
+	Agents             []AgentGroupStats      `json:"agents"`
 }
 
 // CardMetricsReport mirrors store.CardMetricsReport.

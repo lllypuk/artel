@@ -115,6 +115,20 @@ At `as_of`, `live` exposes five operational queues/states plus summary counts:
     - `completed_confirmed_recovery_free`: completed requests with zero confirmed operational recoveries.
   - Share fields (`*_share`) are `null` when `completed_requests == 0` (undefined cohort share).
 
+## External Completion Outside Artel (`external_completion`)
+
+`RequestMetricsReport` (`GET /v1/stats/requests/{request}`, `artelctl stats request`) exposes a separate nullable top-level field `external_completion` backed by schema v23 `request_external_completions` (written exclusively by the owner via `PUT /acp/v1/requests/{request}/external-completion` / `artelctl requests external-completion`):
+
+- **Claimed vs observed separation**:
+  - `claimed.revision`: caller-declared full lowercase hex Git SHA (40-char SHA-1 or 64-char SHA-256), syntax-checked only; Artel never runs Git and never confirms commit existence or publication.
+  - `claimed.assistance_source`: caller-declared source of outside help (`"human"` | `"initiator_agent"` | `"unknown"`), defaulting to `"unknown"` when omitted. Owner credentials alone never prove human participation and are never mapped to `"human"`. No free-text fields, dialogue, or secrets are accepted.
+  - `observed.recorded_at`: server-captured UTC RFC3339Nano timestamp of the first accepted write (preserved unchanged on identical repeats).
+  - `observed.recorded_by_credential`: always `"owner"`, documenting the observed API credential scope separately from `claimed.assistance_source`.
+- **Strict non-interference with published metrics and lifecycle**:
+  - Recording an external completion never changes `work_requests.state`, `flow.state`, `flow.completed_at`, `live.blocked`, `waits`, `quality`, `reliability`, `usage`, `autonomy` (`owner_messages`, `confirmed_operational_recoveries`, `completed_without_recorded_owner_help`), or `ProjectMetricsReport` (`flow.requests_completed`, `autonomy.completed_requests`, `autonomy.completed_without_recorded_owner_help`), and never wakes agents or replaces standard acceptance.
+- **Absence and period semantics**:
+  - `external_completion` is `null` when no external completion has been recorded for the request or when a bounded reporting window ends at or before `observed.recorded_at` (`recorded_at >= to` for `to <= as_of`, or `recorded_at > as_of`), preserving historical window stability. For unbounded queries (`from`/`to` omitted), any committed record is returned (`recorded_at <= as_of`).
+
 ## Reliability (`reliability`)
 
 Attributed strictly once per turn by `claimed_at` in the window:
@@ -158,7 +172,7 @@ Attributed strictly once per turn by `claimed_at` in the window:
   - Each interval reports `effort` (`RoleEffortSummary`: `total`, `coordinator`, `developer`), `reliability`, and `usage` using the exact same `[from, to)` rules as `RequestMetrics`: active durations clip to each overlapping interval, while `claimed_turns`, `reliability`, and `usage` attribute strictly once by `claimed_at`. Because `after_last_review` is labeled factually and split by role, post-pass close overhead is never misattributed to developer rework.
   - **Privacy**: never includes goal text, card titles, channel dialogue, review finding bodies/fixes, verification prose, raw degraded source strings, prompts, secrets, `scope_path`, or worktree paths.
 
-## Schema v11–v22 and Known Limitations
+## Schema v11–v23 and Known Limitations
 
 - Schema v11 (`internal/store/metrics_schema.sql`) adds three internal columns without altering `/acp/v1/requests` wire JSON:
   - `work_requests.started_at` (set on `start`)
@@ -168,6 +182,7 @@ Attributed strictly once per turn by `claimed_at` in the window:
 - Schema v18 adds block reaction bindings, reactions and analysis attempts. A transient setup retry does not create a block reaction.
 - Schema v21 (`internal/store/request_review_metrics_schema.sql`) adds `request_review_metrics`, storing verified whole-run `revmux` telemetry bound to `(review_id, request_id, round, cycle, revmux_task, revmux_run, base_revision, head_revision)` atomically on round completion; pre-v21 rounds without a row surface `status: "unknown"` and `null` counters.
 - Schema v22 (`migrateACPModelOptionRecovery` in `internal/store/acp.go`) adds `acp_assignments.setup_missing_model_retries` and extends `acp_turns.recovery_mode` with `'automatic_setup_missing_model_retry'` to enforce at most 1 fresh-session (`session/new`) continuation retry within the shared setup retry budget when valid non-empty `configOptions` omit the model option before model selection, keeping it durably distinguishable in diagnostics (`failure_kind = 'config'`, `recovery_mode = 'automatic_setup_missing_model_retry'`) from `EX_TEMPFAIL` during `session/set_config_option` (`recovery_mode = 'automatic_setup_retry'`).
+- Schema v23 (`internal/store/request_external_completions_schema.sql`) adds `request_external_completions` (`request_id PRIMARY KEY REFERENCES work_requests(id)`), storing at most one owner-recorded external completion attestation (`claimed_revision`, `claimed_assistance_source`, `recorded_at`, `recorded_by_credential`) surfaced as nullable `external_completion` on `RequestMetricsReport` without altering lifecycle state, blocks, or existing metrics.
 - Pre-v11 legacy rows retain `NULL` for missing `started_at`/`created_at`; projections never synthesize missing timestamps and instead surface explicit unknown coverage counts.
 - **Live-only assignment history**: `acp_assignments` stores current assignment state only, so historical queued-for-slot snapshots at arbitrary past timestamps are not available.
 
@@ -191,7 +206,7 @@ All five read-only metrics endpoints are mounted strictly under the owner-only `
 
 ```sh
 artelctl stats project --project PROJECT_UUID [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
-artelctl stats request --request REQUEST_UUID [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+artelctl stats request --request REQUEST_UUID [--from RFC3339] [--to RFC3339] [--format json|text] [--json] --endpoint URL --token-file PATH
 artelctl stats reviews --request REQUEST_UUID [--json] --endpoint URL --token-file PATH
 artelctl stats task    --card CARD_UUID [--request REQUEST_UUID] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
 artelctl stats agents  [--project UUID] [--request UUID] [--card UUID] [--role coordinator|developer] [--adapter codex|agy|pi|unknown] [--profile KEY|unknown] [--model MODEL|unknown] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
@@ -199,7 +214,7 @@ artelctl stats agents  [--project UUID] [--request UUID] [--card UUID] [--role c
 
 - **`--card` mapping**: `artelctl stats task` (and `stats agents --card`) selects an **autonomous work request card** by its card UUID, matching `artelctl requests card --card`. It does not read manual queue tasks.
 - **`--profile` (`profile_key`)**: filters `stats agents` by the exact opaque `profile_key` returned inside an `AgentGroupKey` (`groups[].key.profile_key`) or `unknown` for turns with NULL `profile_key`, with no profile lookup required. Because `profile_key` is derived from the configured profile and the registered project root rather than per-request worktree paths, role/profile aggregates remain unsplit across autonomous requests in the same project.
-- **Owner credential & JSON default**: JSON output is the default (`--json` is accepted). `artelctl stats` reads only the private owner token (`--token-file` or the default XDG owner token path), ignores `ARTEL_REQUEST_CREDENTIAL_FILE`, and rejects `--agent-file`. Exit codes: `0` success, `1` credential/transport/HTTP/response error, `2` flag or validation error.
+- **Owner credential & JSON default**: JSON output is the default (`--json` is accepted). `stats request` also supports `--format text` (cannot be combined with `--json`) to render request status, active blocks, core metrics, and the separate `external_completion` section in terminal-safe text. `artelctl stats` reads only the private owner token (`--token-file` or the default XDG owner token path), ignores `ARTEL_REQUEST_CREDENTIAL_FILE`, and rejects `--agent-file`. Exit codes: `0` success, `1` credential/transport/HTTP/response error, `2` flag or validation error.
 
 ### Isolated Shell Examples
 
@@ -214,8 +229,9 @@ Using the isolated daemon variables from [Developing Artel](development.md#isola
   --from 2026-12-12T09:00:00Z --to 2026-12-12T10:00:00.500Z \
   --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
 
-# 3. Single request (including per-card summaries, waits, autonomy, and usage)
+# 3. Single request (including per-card summaries, waits, autonomy, usage, and optional external_completion)
 "$ARTELCTL" stats request --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+"$ARTELCTL" stats request --request "$REQUEST" --format text --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
 
 # 4. Per-round revmux telemetry and non-overlapping ACP intervals for one request
 "$ARTELCTL" stats reviews --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
@@ -315,6 +331,22 @@ Per-decision delivery confirmation and post-confirmation response latency (`deci
   "dismissed_or_superseded": 0,
   "time_to_confirmation": {"total_count": 4, "known_count": 2, "unknown_count": 2, "total_ms": 1500, "avg_ms": 750.0, "min_ms": 500, "max_ms": 1000},
   "confirmation_to_answer": {"total_count": 3, "known_count": 2, "unknown_count": 1, "total_ms": 6000, "avg_ms": 3000.0, "min_ms": 2000, "max_ms": 4000}
+}
+```
+
+Separate external completion attestation (`external_completion` on `RequestMetricsReport`; `null` when not recorded):
+
+```json
+{
+  "request_id": "...",
+  "claimed": {
+    "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "assistance_source": "initiator_agent"
+  },
+  "observed": {
+    "recorded_at": "2026-12-16T18:50:00Z",
+    "recorded_by_credential": "owner"
+  }
 }
 ```
 

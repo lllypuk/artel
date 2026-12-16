@@ -44,7 +44,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|external-completion|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -211,6 +211,9 @@ func requests(args []string, out, errOut io.Writer) int {
 	command := args[0]
 	if command == "--help" || command == "-h" {
 		return printOutput(out, requestsUsage)
+	}
+	if command == "external-completion" {
+		return runRequestExternalCompletion(args[1:], out, errOut)
 	}
 	if command == "events" {
 		return requestEventsCommand(args[1:], out, errOut)

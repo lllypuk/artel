@@ -1,6 +1,10 @@
 package store
 
-import "time"
+import (
+	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
 
 // MetricsPeriod specifies an optional half-open reporting window [From, To) and
 // a consistent observation point AsOf (defaults to current UTC time).
@@ -496,20 +500,21 @@ type ProjectMetricsReport struct {
 
 // RequestMetricsReport is the SQLite projection returned by RequestMetrics.
 type RequestMetricsReport struct {
-	ProjectID        string                  `json:"project_id"`
-	RequestID        string                  `json:"request_id"`
-	Window           MetricsWindow           `json:"window"`
-	Live             LiveMetrics             `json:"live"`
-	Flow             RequestFlow             `json:"flow"`
-	Effort           RoleEffortSummary       `json:"effort"`
-	Waits            WaitMetric              `json:"waits"`
-	DecisionDelivery DecisionDeliveryMetrics `json:"decision_delivery"`
-	Quality          QualityMetrics          `json:"quality"`
-	Autonomy         RequestAutonomyMetrics  `json:"autonomy"`
-	Reliability      ReliabilityMetrics      `json:"reliability"`
-	Usage            UsageMetrics            `json:"usage"`
-	Cards            []RequestCardSummary    `json:"cards"`
-	Agents           []AgentGroupStats       `json:"agents"`
+	ProjectID          string                     `json:"project_id"`
+	RequestID          string                     `json:"request_id"`
+	Window             MetricsWindow              `json:"window"`
+	Live               LiveMetrics                `json:"live"`
+	Flow               RequestFlow                `json:"flow"`
+	Effort             RoleEffortSummary          `json:"effort"`
+	Waits              WaitMetric                 `json:"waits"`
+	DecisionDelivery   DecisionDeliveryMetrics    `json:"decision_delivery"`
+	Quality            QualityMetrics             `json:"quality"`
+	Autonomy           RequestAutonomyMetrics     `json:"autonomy"`
+	ExternalCompletion *domain.ExternalCompletion `json:"external_completion"`
+	Reliability        ReliabilityMetrics         `json:"reliability"`
+	Usage              UsageMetrics               `json:"usage"`
+	Cards              []RequestCardSummary       `json:"cards"`
+	Agents             []AgentGroupStats          `json:"agents"`
 }
 
 // CardMetricsReport is the SQLite projection returned by CardMetrics.

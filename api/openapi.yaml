@@ -205,6 +205,37 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/WorkOutcome'}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/external-completion:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    put:
+      operationId: recordRequestExternalCompletion
+      description: >-
+        Owner-only recording of a single attestation that a request was finished outside Artel.
+        Separates caller-declared revision and assistance_source (defaulting to unknown; never
+        inferred from owner credentials) from server-observed recorded_at and credential scope.
+        Does not run Git, verify existence or publication, alter request state, lift blocks,
+        wake agents, replace standard acceptance, or change published autonomy metrics.
+        An identical repeat preserves recorded_at; conflicting values return 409 without overwriting.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordExternalCompletionRequest'}
+      responses:
+        '200':
+          description: Identical repeat preserving original server-observed recorded_at
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestExternalCompletion'}
+        '201':
+          description: External completion recorded for the request
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestExternalCompletion'}
+        default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/delivery-policy:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
     get:
@@ -4282,10 +4313,64 @@ components:
         reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}
         usage: {$ref: '#/components/schemas/UsageMetrics'}
         agents: {type: array, items: {$ref: '#/components/schemas/AgentGroupStats'}}
+    ExternalAssistanceSource:
+      type: string
+      enum: [human, initiator_agent, unknown]
+      description: >-
+        Caller-declared source of assistance outside Artel. Owner credentials alone never prove
+        human participation; omitting this field defaults to unknown.
+    RecordExternalCompletionRequest:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      properties:
+        revision:
+          type: string
+          pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
+          description: Caller-declared full lowercase hex Git commit hash (SHA-1 or SHA-256); syntax-checked only without running Git.
+        assistance_source:
+          $ref: '#/components/schemas/ExternalAssistanceSource'
+    RequestExternalCompletionClaimed:
+      type: object
+      additionalProperties: false
+      required: [revision, assistance_source]
+      properties:
+        revision:
+          type: string
+          pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
+        assistance_source:
+          $ref: '#/components/schemas/ExternalAssistanceSource'
+    RequestExternalCompletionObserved:
+      type: object
+      additionalProperties: false
+      required: [recorded_at, recorded_by_credential]
+      properties:
+        recorded_at: {type: string, format: date-time}
+        recorded_by_credential:
+          type: string
+          enum: [owner]
+          description: Server-observed API credential scope; does not prove human participation.
+    RequestExternalCompletion:
+      type: object
+      additionalProperties: false
+      required: [request_id, claimed, observed]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        claimed: {$ref: '#/components/schemas/RequestExternalCompletionClaimed'}
+        observed: {$ref: '#/components/schemas/RequestExternalCompletionObserved'}
+    NullableRequestExternalCompletion:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [request_id, claimed, observed]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        claimed: {$ref: '#/components/schemas/RequestExternalCompletionClaimed'}
+        observed: {$ref: '#/components/schemas/RequestExternalCompletionObserved'}
     RequestMetricsReport:
       type: object
       additionalProperties: false
-      required: [project_id, request_id, window, live, flow, effort, waits, decision_delivery, quality, autonomy, reliability, usage, cards, agents]
+      required: [project_id, request_id, window, live, flow, effort, waits, decision_delivery, quality, autonomy, external_completion, reliability, usage, cards, agents]
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
@@ -4297,6 +4382,7 @@ components:
         decision_delivery: {$ref: '#/components/schemas/DecisionDeliveryMetrics'}
         quality: {$ref: '#/components/schemas/QualityMetrics'}
         autonomy: {$ref: '#/components/schemas/RequestAutonomyMetrics'}
+        external_completion: {$ref: '#/components/schemas/NullableRequestExternalCompletion'}
         reliability: {$ref: '#/components/schemas/ReliabilityMetrics'}
         usage: {$ref: '#/components/schemas/UsageMetrics'}
         cards: {type: array, items: {$ref: '#/components/schemas/RequestCardSummary'}}

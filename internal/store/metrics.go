@@ -84,6 +84,10 @@ func (s *Store) RequestMetrics(ctx context.Context, q RequestMetricsQuery) (Requ
 	}
 	w := resolveWindow(q.Period)
 	req := ds.requestByID[q.RequestID]
+	externalCompletion, err := loadRequestExternalCompletionTx(ctx, tx, req.ID, w)
+	if err != nil {
+		return RequestMetricsReport{}, err
+	}
 	timelines := buildTimelines(ds.cards, ds.transitions, w.asOf)
 	live := buildLiveMetrics(ds, timelines, w.asOf, "")
 	flow := buildRequestFlow(req, ds, timelines, w)
@@ -98,20 +102,21 @@ func (s *Store) RequestMetrics(ctx context.Context, q RequestMetricsQuery) (Requ
 	agents := buildAgentGroups(ds.turns, w)
 
 	return RequestMetricsReport{
-		ProjectID:        req.ProjectID,
-		RequestID:        req.ID,
-		Window:           w.wire(),
-		Live:             live,
-		Flow:             flow,
-		Effort:           effort,
-		Waits:            waits,
-		DecisionDelivery: decisionDelivery,
-		Quality:          quality,
-		Autonomy:         autonomy,
-		Reliability:      reliability,
-		Usage:            usage,
-		Cards:            cards,
-		Agents:           agents,
+		ProjectID:          req.ProjectID,
+		RequestID:          req.ID,
+		Window:             w.wire(),
+		Live:               live,
+		Flow:               flow,
+		Effort:             effort,
+		Waits:              waits,
+		DecisionDelivery:   decisionDelivery,
+		Quality:            quality,
+		Autonomy:           autonomy,
+		ExternalCompletion: externalCompletion,
+		Reliability:        reliability,
+		Usage:              usage,
+		Cards:              cards,
+		Agents:             agents,
 	}, nil
 }
 

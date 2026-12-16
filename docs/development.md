@@ -513,6 +513,7 @@ Revocation immediately closes the scoped SSE stream and causes all 8 scoped endp
 
 `artelctl stats` reads live operational state (running, queued, waiting for owner decisions, blocked assignments, dependency-waiting cards) alongside historical flow, quality, autonomy, reliability, and nullable usage/cost projections from the owner-only `/v1/stats/...` endpoints in [`api/openapi.yaml`](../api/openapi.yaml). Full metric definitions, period `[from, to)` rules, coverage fields, and JSON examples are documented in [Business Metrics Semantics](metrics.md).
 
+- `stats request` returns live monitoring, request flow, waits, autonomy, reliability, usage, cards, agents, and a separate nullable `external_completion` attestation for work finished outside Artel. Output is JSON by default (`--format json`); pass `--format text` for a concise terminal-safe summary showing both active blocks and any recorded external completion (cannot be combined with `--json`).
 - `stats reviews` reads a single-snapshot breakdown of per-round `revmux` telemetry (profile, outcome, gate, blocking count, degradation, duration, and tokens kept strictly separate from ACP) alongside non-overlapping `[from, to)` ACP intervals (`before_first_review`, `during_review`, `between_reviews`, `after_last_review`) by `--request` UUID, surviving daemon restarts without manual artifact inspection.
 - `stats task` targets an autonomous work request card via `--card` (the same card UUID used by `artelctl requests card --card`).
 - `stats agents` groups effort, reliability, and usage by role, adapter, `profile_key`, and configured model, and filters before aggregation (`--profile` takes an exact `profile_key` or `unknown`).
@@ -523,6 +524,7 @@ stats() { "$ARTELCTL" stats "$@" --endpoint "$ARTEL_ENDPOINT" --token-file "$ART
 stats project --project "$PROJECT"
 stats project --project "$PROJECT" --from 2026-12-12T09:00:00Z --to 2026-12-12T10:00:00Z
 stats request --request "$REQUEST"
+stats request --request "$REQUEST" --format text
 stats reviews --request "$REQUEST"
 stats task --card "$CARD" --request "$REQUEST"
 stats agents --project "$PROJECT" --role coordinator --adapter codex --profile "$PROFILE_KEY"
@@ -534,6 +536,25 @@ stats agents --project "$PROJECT" --role coordinator --adapter codex --profile "
 ```
 
 Isolated end-to-end verification (live work, completed work with review returns and partial usage, mandatory `revmux` `major -> rework -> pass` review-round metrics across repeated reads and daemon restart without artifact reading, missing usage, agent `--profile` filtering, historical periods, and auth boundaries): `make test-stats-e2e`.
+
+#### Recording work finished outside Artel (`requests external-completion`)
+
+When a request remains blocked or unfinished inside Artel and is finished externally (for example, after exhausting the `revmux` round limit), an initiator with owner credentials can record one separate attestation without mutating request state, lifting blocks, waking agents, running Git, or altering published autonomy metrics:
+
+```sh
+"$ARTELCTL" requests external-completion \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --request "$REQUEST" --revision "$FINAL_SHA" \
+  --assistance-source initiator_agent
+
+"$ARTELCTL" stats request --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --request "$REQUEST"
+"$ARTELCTL" stats request --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --request "$REQUEST" --format text
+```
+
+- **Owner-only boundary**: `PUT /acp/v1/requests/{request}/external-completion` requires the owner bearer token (`--token-file`, `ARTEL_TOKEN_FILE`, or XDG owner token). `--agent-file` is rejected with exit `2`, `ARTEL_REQUEST_CREDENTIAL_FILE` is ignored, and participant/claim credentials or `X-Artel-Participant`/`X-Artel-Claim` headers are rejected with HTTP `401`.
+- **Claimed vs observed separation**: `--revision` accepts only a syntax-checked full lowercase hex Git SHA (40-char SHA-1 or 64-char SHA-256) without executing Git or verifying commit existence or publication. `--assistance-source` declares `human`, `initiator_agent`, or `unknown` (default `unknown` when omitted; owner credentials alone never prove human participation). Free-text fields, dialogue, and secrets are rejected. The server records `observed.recorded_at` and `observed.recorded_by_credential: "owner"` separately from `claimed`.
+- **Single record, idempotent repeat, conflict protection**: at most one external completion is stored per request. Replaying with the same `--request-id` returns the saved `201` receipt verbatim; repeating the exact same `(revision, assistance_source)` with a new key returns HTTP `200` and preserves the original `observed.recorded_at`. Attempting to write a different `revision` or `assistance_source` fails with HTTP `409` without overwriting.
+- **No lifecycle or metric side effects**: after a daemon restart, both the original block (`live.blocked`, `flow.state`) and `external_completion` remain visible in `stats request` (JSON and `--format text`), while `flow.completed_at`, `autonomy.owner_messages`, `autonomy.completed_without_recorded_owner_help`, and `stats project` completion counts remain unchanged.
 
 ### Offline agent efficiency analysis (Epic 12)
 
