@@ -681,7 +681,7 @@ func computeTurnPredecessors(turns []loadedTurn) {
 			if prev.Status == "closed" && prev.Outcome != nil && *prev.Outcome != "completed" {
 				turns[i].AfterFailure = true
 				switch effectiveRecoveryMode(prev) {
-				case ACPRecoveryModeSetupRetry:
+				case ACPRecoveryModeSetupRetry, ACPRecoveryModeSetupMissingModelRetry:
 					turns[i].AfterSetupRetry = true
 				case ACPRecoveryModeRestartRequeue:
 					turns[i].AfterAutoRequeue = true

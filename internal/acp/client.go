@@ -26,12 +26,13 @@ func (transportClosedError) Unwrap() error { return errWire }
 var errTransportClosed error = transportClosedError{}
 
 type rpc struct {
-	in        *json.Encoder
-	out       *bufio.Scanner
-	sequence  int
-	method    string
-	sessionID string
-	obs       TurnObservation
+	in           *json.Encoder
+	out          *bufio.Scanner
+	sequence     int
+	method       string
+	sessionID    string
+	loadFallback bool
+	obs          TurnObservation
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
@@ -218,7 +219,9 @@ func (s session) matches(want Level, selected bool) bool {
 }
 func (c *rpc) configure(s session, p Profile) error {
 	if missingModelOptionInValidConfig(s.Options) {
-		c.obs.SetupMissingModelOption = true
+		if !c.loadFallback {
+			c.obs.SetupMissingModelOption = true
+		}
 		return errMissingModelOption
 	}
 	// ACP exposes a semantic category independently of each adapter's option ID.
@@ -345,6 +348,7 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		if errors.Is(err, errTransportClosed) {
 			return s, false, err
 		}
+		c.loadFallback = true
 		c.sessionID = ""
 		c.obs.PrePromptSessionCost = nil
 		delete(params, "sessionId")

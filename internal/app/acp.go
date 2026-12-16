@@ -318,7 +318,18 @@ func toStoreTurnFinish(obs acp.TurnObservation) store.ACPTurnFinish {
 	}
 }
 
+func pendingMissingModelProfileMismatch(a *store.ACPAssignment, key string) bool {
+	return a.SetupMissingModelRetries > 0 && (a.ProfileKey == "" || key != a.ProfileKey)
+}
+
 func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, string, store.ACPTurnStart, error) {
+	key := p.Key(a.Workspace)
+	if pendingMissingModelProfileMismatch(a, key) {
+		return "ACP profile changed before pending missing-model-option retry", store.ACPTurnFinish{
+			ProfileKey:  key,
+			FailureKind: acp.FailureConfig,
+		}, key, store.ACPTurnStart{}, nil
+	}
 	if !w.safeRoots(a.Workspace, p.Home) {
 		return "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}
@@ -345,7 +356,6 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 	if err != nil || local.WritePrivateFile(file, grant, false) != nil {
 		return "could not publish assignment credential", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}
-	key := p.Key(a.Workspace)
 	session := ""
 	if key == a.ProfileKey {
 		session = a.Session

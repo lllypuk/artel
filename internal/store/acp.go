@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"uuid"
 
@@ -17,10 +18,15 @@ const (
 	DefaultACPSetupRetryDelay       = 2 * time.Second
 	MaxACPSetupRetryDelay           = 30 * time.Second
 
-	ACPRecoveryModeSetupRetry     = "automatic_setup_retry"
-	ACPRecoveryModeRestartRequeue = "automatic_restart_requeue"
-	ACPRecoveryModeOwnerUnblock   = "owner_unblock"
+	ACPRecoveryModeSetupRetry             = "automatic_setup_retry"
+	ACPRecoveryModeSetupMissingModelRetry = "automatic_setup_missing_model_retry"
+	ACPRecoveryModeRestartRequeue         = "automatic_restart_requeue"
+	ACPRecoveryModeOwnerUnblock           = "owner_unblock"
 )
+
+func isAutomaticSetupRetryMode(mode string) bool {
+	return mode == ACPRecoveryModeSetupRetry || mode == ACPRecoveryModeSetupMissingModelRetry
+}
 
 // ACPSetupRetryPolicy bounds live and restart setup recovery strictly before
 // StartACPPrompt transitions an assignment from setup to running.
@@ -140,6 +146,28 @@ PRAGMA user_version=17;`); err != nil {
 	}, "invalid ACP recovery schema")
 }
 
+func upgradeACPTurnsRecoveryModeCheckTx(ctx context.Context, tx *sql.Tx) error {
+	var tableSQL string
+	err := tx.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type='table' AND name='acp_turns'").Scan(&tableSQL)
+	if err != nil {
+		return fmt.Errorf("inspect acp_turns schema: %w", err)
+	}
+	if strings.Contains(tableSQL, ACPRecoveryModeSetupMissingModelRetry) {
+		return nil
+	}
+	for _, stmt := range []string{
+		"ALTER TABLE acp_turns ADD COLUMN recovery_mode_v22 TEXT CHECK(recovery_mode_v22 IS NULL OR recovery_mode_v22 IN ('automatic_setup_retry','automatic_setup_missing_model_retry','automatic_restart_requeue','owner_unblock'))",
+		"UPDATE acp_turns SET recovery_mode_v22 = recovery_mode",
+		"ALTER TABLE acp_turns DROP COLUMN recovery_mode",
+		"ALTER TABLE acp_turns RENAME COLUMN recovery_mode_v22 TO recovery_mode",
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("upgrade acp_turns recovery_mode constraint: %w", err)
+		}
+	}
+	return nil
+}
+
 func migrateACPModelOptionRecovery(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 22 {
 		ok, err := hasColumn(ctx, tx, "acp_assignments", "setup_missing_model_retries")
@@ -151,12 +179,16 @@ func migrateACPModelOptionRecovery(ctx context.Context, tx *sql.Tx, version int)
 				return fmt.Errorf("add ACP model option recovery column: %w", err)
 			}
 		}
+		if err := upgradeACPTurnsRecoveryModeCheckTx(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=22;"); err != nil {
 			return fmt.Errorf("upgrade ACP model option recovery schema: %w", err)
 		}
 	}
 	return requireSchemaQueries(ctx, tx, []string{
 		"SELECT request_id,participant,setup_missing_model_retries FROM acp_assignments LIMIT 0",
+		"SELECT claim_id,recovery_mode FROM acp_turns LIMIT 0",
 	}, "invalid ACP model option recovery schema")
 }
 
@@ -364,6 +396,7 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 
 type ACPAssignment struct {
 	ProjectID, RequestID, Participant, Workspace, Claim, Session, ProfileKey string
+	SetupMissingModelRetries                                                 int
 	ClaimedAt, PromptStartedAt                                               time.Time
 }
 
@@ -401,14 +434,14 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
 	defer func() { _ = tx.Rollback() }()
 	now := s.acpNow()
 	a := ACPAssignment{ProjectID: project, Claim: uuid.NewV4().String(), ClaimedAt: now}
-	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key
+	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key,a.setup_missing_model_retries
 `+eligibleACP+`
  AND a.phase='idle'
  AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
  AND `+requestNoActiveExecutor+`
  AND `+projectActiveSlotsCount+` < 1
  ORDER BY q.last_turn,q.served,r.rowid,(a.participant='coordinator') DESC,a.directed DESC,a.rowid LIMIT 1`, project, now.UnixMilli()).
-		Scan(&a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey)
+		Scan(&a.RequestID, &a.Participant, &a.Workspace, &a.Session, &a.ProfileKey, &a.SetupMissingModelRetries)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -762,7 +795,7 @@ func resolveACPSetupFailureTransition(
 			tr.nextMissingModelRetries = row.setupMissingModelRetries + 1
 			tr.nextRetryAfterMS = now.Add(policy.delayForRetry(tr.nextRetryCount)).UnixMilli()
 			tr.clearSession = true
-			tr.recoveryMode = ACPRecoveryModeSetupRetry
+			tr.recoveryMode = ACPRecoveryModeSetupMissingModelRetry
 			return tr
 		}
 		switch {

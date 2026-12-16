@@ -119,7 +119,12 @@ for line in sys.stdin:
             attempt = next_counter("dev-cont-init")
             if attempt in (1, 2):
                 sys.exit(EX_TEMPFAIL)
-        send({"id": call["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True},
+        elif scenario == "tempfail-standalone-dev" and role != "coordinator":
+            attempt = next_counter("dev-tempfail-standalone")
+            if attempt == 1:
+                sys.exit(EX_TEMPFAIL)
+        load_cap = scenario not in ("no-load-tempfail-config", "no-load-missing-model")
+        send({"id": call["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": load_cap},
                                             "agentInfo": {"name": "codex-acp" if role == "coordinator" else "agy-acp", "version": "1.0.0"}}})
     elif m in ("session/load", "session/new"):
         if m == "session/load":
@@ -151,6 +156,14 @@ for line in sys.stdin:
             assert_setup_grant_rejected()
             save_stale_grant("dev-repeat-stale.json")
             incomplete = True
+        elif scenario == "missing-then-profile-b" and role != "coordinator" and Path("dev-turn1-done").exists():
+            attempt = next_counter("dev-missing-then-b")
+            if attempt == 1:
+                incomplete = True
+        elif scenario == "no-load-missing-model" and role != "coordinator" and Path("dev-turn1-done").exists():
+            attempt = next_counter("dev-no-load-missing")
+            if attempt == 1:
+                incomplete = True
         elif scenario == "tempfail-then-missing" and role != "coordinator" and Path("dev-turn1-done").exists():
             attempt = next_counter("dev-cont-sess")
             if attempt == 1:
@@ -163,6 +176,10 @@ for line in sys.stdin:
             res["sessionId"] = session_id
         send({"id": call["id"], "result": res})
     elif m == "session/set_config_option":
+        if scenario == "no-load-tempfail-config" and role != "coordinator" and Path("dev-turn1-done").exists():
+            attempt = next_counter("dev-no-load-tempfail-cfg")
+            if attempt == 1:
+                sys.exit(EX_TEMPFAIL)
         if p["configId"] == "model":
             assert p["value"] == want_model
             model_val = p["value"]
@@ -447,7 +464,7 @@ func assertFreshFollowUpTurns(t *testing.T, s *store.Store, reqID string, wantCo
 	var freshFollowUps int
 	for i := 1; i < len(turns); i++ {
 		prev := turns[i-1]
-		if prev.RecoveryMode == nil || *prev.RecoveryMode != store.ACPRecoveryModeSetupRetry {
+		if prev.RecoveryMode == nil || *prev.RecoveryMode != store.ACPRecoveryModeSetupMissingModelRetry {
 			continue
 		}
 		if prev.FailureKind == nil || *prev.FailureKind != "config" || prev.Blocked {
@@ -500,7 +517,8 @@ func TestACPWorkerMissingModelOptionRecoveryBothRolesAndDiagnostics(t *testing.T
 	rel := rep.Reliability
 	if rel.TotalTurns != 7 || rel.SetupOnlyAttempts != 2 || rel.PromptedTurns != 5 ||
 		rel.FailedStarts != 2 || rel.ByFailureKind["config"] != 2 ||
-		rel.AutomaticSetupRetries != 2 || rel.ByRecoveryMode[store.ACPRecoveryModeSetupRetry] != 2 ||
+		rel.AutomaticSetupRetries != 2 || rel.ByRecoveryMode[store.ACPRecoveryModeSetupMissingModelRetry] != 2 ||
+		rel.ByRecoveryMode[store.ACPRecoveryModeSetupRetry] != 0 ||
 		rel.FollowUpAfterSetupRetry != 2 || rel.BlockedTurns != 0 {
 		t.Fatalf("unexpected reliability metrics after both-role recovery: %+v", rel)
 	}
@@ -681,7 +699,9 @@ func runTempFailThenMissingModelRecoversTest(t *testing.T, cli string) {
 		t.Fatal(err)
 	}
 	if rep.Reliability.AutomaticSetupRetries != 2 || rep.Reliability.BlockedTurns != 0 ||
-		rep.Reliability.ByFailureKind["init"] != 1 || rep.Reliability.ByFailureKind["config"] != 1 {
+		rep.Reliability.ByFailureKind["init"] != 1 || rep.Reliability.ByFailureKind["config"] != 1 ||
+		rep.Reliability.ByRecoveryMode[store.ACPRecoveryModeSetupRetry] != 1 ||
+		rep.Reliability.ByRecoveryMode[store.ACPRecoveryModeSetupMissingModelRetry] != 1 {
 		t.Fatalf("unexpected combined tempfail+missing-model metrics: %+v", rep.Reliability)
 	}
 	card := firstRequestCard(t, f.s, reqID)
@@ -704,10 +724,120 @@ func runTempFailTwiceExhaustsBeforeMissingModelTest(t *testing.T, cli string) {
 	assertMainRepoUntouched(t, p.RootPath, baseSHA)
 }
 
+func runProfileChangedBetweenMissingModelRetryBlocksTest(t *testing.T, cli string) {
+	f, p, baseSHA, eventLog, w := setupMissingModelWorker(t, cli, "missing-then-profile-b", "gemini-4-neon")
+	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 500 * time.Millisecond, MaxDelay: 1 * time.Second})
+
+	reqID := createRequestForMissingModelTest(t, f.s, p.ID, "Profile changed during pending missing-model retry")
+	stop1 := startWorkerRunner(t, w)
+	waitForDevBackoff(t, f.s, reqID)
+	stop1()
+
+	card := firstRequestCard(t, f.s, reqID)
+	beforeEvents := len(readMissingModelEvents(t, eventLog, reqID, card.ID))
+
+	// Restart worker with healthy Profile B (different model -> different profile_key).
+	proj := w.Config.Projects[p.ID]
+	proj.Developer.Model = "gemini-5-changed"
+	proj.Developer.Command = append([]string(nil), proj.Developer.Command...)
+	proj.Developer.Command[4] = "gemini-5-changed"
+	w.Config.Projects[p.ID] = proj
+
+	stop2 := startWorkerRunner(t, w)
+	rep := waitForBlockedRequest(t, f.s, reqID)
+	time.Sleep(150 * time.Millisecond)
+	stop2()
+
+	if got := len(readMissingModelEvents(t, eventLog, reqID, card.ID)); got != beforeEvents {
+		t.Fatalf("profile B must never spawn on pending missing-model retry: before=%d after=%d", beforeEvents, got)
+	}
+	if rep.Reliability.AutomaticSetupRetries != 1 || rep.Reliability.BlockedTurns != 1 ||
+		rep.Reliability.ByRecoveryMode[store.ACPRecoveryModeSetupMissingModelRetry] != 1 {
+		t.Fatalf("unexpected reliability after profile change mid-backoff: %+v", rep.Reliability)
+	}
+	assertSingleArteldBlockNotice(t, f.s, reqID, "ACP profile changed before pending missing-model-option retry")
+
+	// After explicit owner unblock, Profile B is allowed to run and finish cleanly.
+	if _, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+		Actor: domain.RequestOwner, Action: "message", RequestID: reqID,
+	}, uuid.NewV4().String(), store.RequestInput{Recipient: card.ID, Text: "Approved switched profile B, continue"}); err != nil {
+		t.Fatal(err)
+	}
+	stop3 := startWorkerRunner(t, w)
+	waitForRequestDone(t, f.s, reqID)
+	stop3()
+	assertMainRepoUntouched(t, p.RootPath, baseSHA)
+}
+
+func runStandaloneTempFailAllowsProfileChangeTest(t *testing.T, cli string) {
+	f, p, baseSHA, _, w := setupMissingModelWorker(t, cli, "tempfail-standalone-dev", "gemini-4-neon")
+	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 500 * time.Millisecond, MaxDelay: 1 * time.Second})
+
+	reqID := createRequestForMissingModelTest(t, f.s, p.ID, "Standalone EX_TEMPFAIL allows profile change")
+	stop1 := startWorkerRunner(t, w)
+	waitForDevBackoff(t, f.s, reqID)
+	stop1()
+
+	proj := w.Config.Projects[p.ID]
+	proj.Developer.Model = "gemini-5-changed"
+	proj.Developer.Command = append([]string(nil), proj.Developer.Command...)
+	proj.Developer.Command[4] = "gemini-5-changed"
+	w.Config.Projects[p.ID] = proj
+
+	stop2 := startWorkerRunner(t, w)
+	waitForRequestDone(t, f.s, reqID)
+	stop2()
+	assertNoBlocksOrArteldNotices(t, f.s, reqID)
+	assertMainRepoUntouched(t, p.RootPath, baseSHA)
+}
+
+func runNoLoadTempFailConfigVsMissingModelDistinctTest(t *testing.T, cli string) {
+	// 1) EX_TEMPFAIL on session/set_config_option without loadSession support -> automatic_setup_retry.
+	f1, p1, base1, _, w1 := setupMissingModelWorker(t, cli, "no-load-tempfail-config", "gemini-4-neon")
+	f1.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 50 * time.Millisecond, MaxDelay: 100 * time.Millisecond})
+	req1 := createRequestForMissingModelTest(t, f1.s, p1.ID, "No-load EX_TEMPFAIL on set_config_option")
+	stop1 := startWorkerRunner(t, w1)
+	waitForRequestDone(t, f1.s, req1)
+	stop1()
+	rep1, err := f1.s.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: req1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep1.Reliability.ByFailureKind["config"] != 1 ||
+		rep1.Reliability.ByRecoveryMode[store.ACPRecoveryModeSetupRetry] != 1 ||
+		rep1.Reliability.ByRecoveryMode[store.ACPRecoveryModeSetupMissingModelRetry] != 0 ||
+		rep1.Reliability.AutomaticSetupRetries != 1 || rep1.Reliability.FollowUpAfterSetupRetry != 1 {
+		t.Fatalf("unexpected no-load EX_TEMPFAIL config diagnostics: %+v", rep1.Reliability)
+	}
+	assertMainRepoUntouched(t, p1.RootPath, base1)
+
+	// 2) Clean session/new (no loadSession) missing model option on continuation -> automatic_setup_missing_model_retry.
+	f2, p2, base2, _, w2 := setupMissingModelWorker(t, cli, "no-load-missing-model", "gemini-4-neon")
+	f2.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 50 * time.Millisecond, MaxDelay: 100 * time.Millisecond})
+	req2 := createRequestForMissingModelTest(t, f2.s, p2.ID, "No-load clean session/new missing model option")
+	stop2 := startWorkerRunner(t, w2)
+	waitForRequestDone(t, f2.s, req2)
+	stop2()
+	rep2, err := f2.s.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: req2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Reliability.ByFailureKind["config"] != 1 ||
+		rep2.Reliability.ByRecoveryMode[store.ACPRecoveryModeSetupMissingModelRetry] != 1 ||
+		rep2.Reliability.ByRecoveryMode[store.ACPRecoveryModeSetupRetry] != 0 ||
+		rep2.Reliability.AutomaticSetupRetries != 1 || rep2.Reliability.FollowUpAfterSetupRetry != 1 {
+		t.Fatalf("unexpected no-load missing-model diagnostics: %+v", rep2.Reliability)
+	}
+	assertMainRepoUntouched(t, p2.RootPath, base2)
+}
+
 func TestACPWorkerMissingModelOptionExclusionsAndTempFailBudget(t *testing.T) {
 	cli := buildFixtureCLI(t)
 	t.Run("first_run_blocks_without_retry", func(t *testing.T) { runFirstRunMissingModelBlocksTest(t, cli) })
 	t.Run("changed_profile_blocks_without_retry", func(t *testing.T) { runChangedProfileMissingModelBlocksTest(t, cli) })
+	t.Run("profile_changed_between_missing_model_retry_blocks", func(t *testing.T) { runProfileChangedBetweenMissingModelRetryBlocksTest(t, cli) })
+	t.Run("standalone_tempfail_allows_profile_change", func(t *testing.T) { runStandaloneTempFailAllowsProfileChangeTest(t, cli) })
+	t.Run("no_load_tempfail_config_vs_missing_model_distinct", func(t *testing.T) { runNoLoadTempFailConfigVsMissingModelDistinctTest(t, cli) })
 	t.Run("tempfail_then_missing_model_recovers_in_shared_budget", func(t *testing.T) { runTempFailThenMissingModelRecoversTest(t, cli) })
 	t.Run("tempfail_twice_exhausts_budget_before_missing_model", func(t *testing.T) { runTempFailTwiceExhaustsBeforeMissingModelTest(t, cli) })
 }

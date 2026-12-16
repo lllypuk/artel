@@ -78,13 +78,14 @@ func (s *Store) ClaimProjectWork(ctx context.Context, projectID string, opts Pro
 }
 
 type workCandidate struct {
-	kind        string
-	reqID       string
-	reviewID    string
-	participant string
-	workspace   string
-	session     string
-	profileKey  string
+	kind                     string
+	reqID                    string
+	reviewID                 string
+	participant              string
+	workspace                string
+	session                  string
+	profileKey               string
+	setupMissingModelRetries int
 }
 
 func countProjectActiveTx(ctx context.Context, tx *sql.Tx, projectID string) (int, error) {
@@ -228,6 +229,7 @@ func selectNextProjectWorkTx(
   q.workspace AS workspace,
   '' AS session,
   '' AS profile_key,
+  0 AS setup_missing_model_retries,
   q.last_turn AS last_turn,
   q.served AS served,
   r.rowid AS req_rowid,
@@ -252,6 +254,7 @@ func selectNextProjectWorkTx(
   q.workspace AS workspace,
   a.session AS session,
   a.profile_key AS profile_key,
+  a.setup_missing_model_retries AS setup_missing_model_retries,
   q.last_turn AS last_turn,
   q.served AS served,
   r.rowid AS req_rowid,
@@ -264,11 +267,11 @@ func selectNextProjectWorkTx(
   AND `+requestNoActiveExecutor+`
   AND q.workspace IN (SELECT value FROM json_each(?))
 )
-SELECT kind, request_id, review_id, participant, workspace, session, profile_key
+SELECT kind, request_id, review_id, participant, workspace, session, profile_key, setup_missing_model_retries
 FROM candidates
 ORDER BY last_turn, served, req_rowid, is_coord DESC, directed DESC, tie_order
 LIMIT 1`, projectID, string(allowedJSON), projectID, nowMS, string(allowedJSON)).
-		Scan(&c.kind, &c.reqID, &c.reviewID, &c.participant, &c.workspace, &c.session, &c.profileKey)
+		Scan(&c.kind, &c.reqID, &c.reviewID, &c.participant, &c.workspace, &c.session, &c.profileKey, &c.setupMissingModelRetries)
 	if errors.Is(err, sql.ErrNoRows) {
 		return workCandidate{}, false, nil
 	}
@@ -325,14 +328,15 @@ func (s *Store) claimProjectWorkOnce(
 	}
 
 	a := ACPAssignment{
-		ProjectID:   projectID,
-		RequestID:   cand.reqID,
-		Participant: cand.participant,
-		Workspace:   cand.workspace,
-		Claim:       uuid.NewV4().String(),
-		Session:     cand.session,
-		ProfileKey:  cand.profileKey,
-		ClaimedAt:   now,
+		ProjectID:                projectID,
+		RequestID:                cand.reqID,
+		Participant:              cand.participant,
+		Workspace:                cand.workspace,
+		Claim:                    uuid.NewV4().String(),
+		Session:                  cand.session,
+		ProfileKey:               cand.profileKey,
+		SetupMissingModelRetries: cand.setupMissingModelRetries,
+		ClaimedAt:                now,
 	}
 	if err := claimSelectedACPTx(ctx, tx, projectID, a, now, profileFn); err != nil {
 		return nil, false, err

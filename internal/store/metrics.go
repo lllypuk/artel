@@ -2624,7 +2624,7 @@ func (r *reliabilityAccumulator) addTurn(t loadedTurn) {
 	}
 	if mode := effectiveRecoveryMode(t); mode != "" {
 		m.ByRecoveryMode[mode]++
-		if mode == ACPRecoveryModeSetupRetry {
+		if isAutomaticSetupRetryMode(mode) {
 			m.AutomaticSetupRetries++
 		}
 	}

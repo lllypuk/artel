@@ -87,22 +87,44 @@ def initial_options():
         return [{"id": "engine", "category": "model", "type": "boolean", "currentValue": True}, mode_opt]
     if case_name == "unusable-model-empty-options":
         return [{"id": "model", "type": "select", "currentValue": "x", "options": []}, mode_opt]
-    if case_name in ("level-missing-after-model", "model-missing-after-set-config", "rpc-error-set-config"):
+    if case_name in ("level-missing-after-model", "model-missing-after-set-config", "rpc-error-set-config", "load-empty-options-then-new-valid-succeeds"):
         return [
             {"id": "model", "type": "select", "category": "model", "currentValue": model_val, "options": [{"value": model}, {"value": "other"}]},
             mode_opt,
         ]
+    if case_name in (
+        "load-rpc-auth-error-then-new-mode-only",
+        "load-rpc-error-then-new-mode-only",
+        "load-wire-error-then-new-mode-only",
+        "load-empty-options-then-new-mode-only",
+        "clean-new-no-load-capability-mode-only",
+    ):
+        return [mode_opt]
     raise AssertionError(case_name)
 
 for line in sys.stdin:
     call = json.loads(line)
     m = call["method"]
     if m == "initialize":
-        send({"id": call["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+        load_cap = case_name != "clean-new-no-load-capability-mode-only"
+        send({"id": call["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": load_cap}}})
     elif m in ("session/load", "session/new"):
         if case_name in ("setup-timeout", "setup-cancel"):
             Path("in-session").touch()
             time.sleep(30)
+        if m == "session/load":
+            if case_name == "load-rpc-auth-error-then-new-mode-only":
+                send({"id": call["id"], "error": {"code": -32000, "message": "Authentication required"}})
+                continue
+            if case_name == "load-rpc-error-then-new-mode-only":
+                send({"id": call["id"], "error": {"code": -32602, "message": "session unavailable"}})
+                continue
+            if case_name == "load-wire-error-then-new-mode-only":
+                print("not-valid-json", flush=True)
+                continue
+            if case_name in ("load-empty-options-then-new-mode-only", "load-empty-options-then-new-valid-succeeds"):
+                send({"id": call["id"], "result": {"configOptions": []}})
+                continue
         if case_name == "rpc-auth-error":
             send({"id": call["id"], "error": {"code": -32000, "message": "Authentication required"}})
             continue
@@ -183,6 +205,11 @@ func TestMissingModelOptionClassificationAndExclusions(t *testing.T) {
 		{name: "model-missing-after-set-config", wantFailure: FailureConfig, wantErrSubstr: "adapter did not confirm configured model"},
 		{name: "rpc-auth-error", wantFailure: FailureSession, wantErrSubstr: "ACP code -32000"},
 		{name: "rpc-error-set-config", wantFailure: FailureConfig, wantErrSubstr: "ACP code -32602"},
+		{name: "load-rpc-auth-error-then-new-mode-only", prevSession: "prev-sess", wantMissing: false, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
+		{name: "load-rpc-error-then-new-mode-only", prevSession: "prev-sess", wantMissing: false, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
+		{name: "load-wire-error-then-new-mode-only", prevSession: "prev-sess", wantMissing: false, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
+		{name: "load-empty-options-then-new-mode-only", prevSession: "prev-sess", wantMissing: false, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
+		{name: "clean-new-no-load-capability-mode-only", prevSession: "prev-sess", wantMissing: true, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
 	}
 
 	for _, tc := range cases {
@@ -246,6 +273,33 @@ func TestMissingModelOptionClassificationAndExclusions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSessionLoadFallbackStillSucceedsWhenNewReturnsFullOptions(t *testing.T) {
+	python, script := writeMissingModelFixture(t)
+	ws := t.TempDir()
+	var beforePromptSession string
+	turn := Turn{
+		Profile:         Profile{Command: []string{python, script, "load-empty-options-then-new-valid-succeeds"}, Home: t.TempDir(), Model: "gpt-6.2-astra"},
+		Workspace:       ws,
+		Participant:     "coordinator",
+		PreviousSession: "prev-sess",
+		Prompt:          "fixture",
+		Artelctl:        "/usr/bin/artelctl",
+		BeforePrompt: func(sessionID string, _ SessionInfo) error {
+			beforePromptSession = sessionID
+			return nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	obs, err := Run(ctx, turn)
+	if err != nil {
+		t.Fatalf("expected same-process load->new fallback with valid options to succeed, got err=%v obs=%+v", err, obs)
+	}
+	if obs.SessionReused || !obs.PromptStarted || !obs.PromptFinished || beforePromptSession != "sess-new" {
+		t.Fatalf("unexpected fallback success observation: obs=%+v session=%q", obs, beforePromptSession)
 	}
 }
 

@@ -100,7 +100,7 @@ func assertMissingModelTurnDiagnostics(t *testing.T, s *Store, retryClaim, block
 	t.Helper()
 	t1, err := s.ACPTurn(t.Context(), retryClaim)
 	if err != nil || t1.Phase != "setup" || t1.FailureKind == nil || *t1.FailureKind != "config" ||
-		t1.RecoveryMode == nil || *t1.RecoveryMode != ACPRecoveryModeSetupRetry || t1.Blocked {
+		t1.RecoveryMode == nil || *t1.RecoveryMode != ACPRecoveryModeSetupMissingModelRetry || t1.Blocked {
 		t.Fatalf("unexpected attempt 1 turn record: %+v %v", t1, err)
 	}
 	t2, err := s.ACPTurn(t.Context(), blockedClaim)
@@ -115,7 +115,7 @@ func assertOwnerUnblockResetsMissingModelCounterAndRunningNeverRetries(t *testin
 	*now = now.Add(1 * time.Second)
 	b.act(reqA, domain.RequestOwner, "", "message", RequestInput{Recipient: cardID, Text: "connectivity restored, continue"})
 	a3 := mustClaimSetupAttempt(t, b, reqA, prevClaim)
-	if a3.Session != "" || a3.ProfileKey != "dev-profile-k" {
+	if a3.Session != "" || a3.ProfileKey != "dev-profile-k" || a3.SetupMissingModelRetries != 0 {
 		t.Fatalf("unexpected claim after owner unblock: %+v", a3)
 	}
 	failMissingModelSetup(t, b, a3, "dev-profile-k")
@@ -174,11 +174,11 @@ func TestACPSetupMissingModelOptionFreshSessionRetryRepeatRestartAndUnblock(t *t
 	}
 	b.idle()
 
-	// Backoff expires -> attempt 2 gets fresh claim, empty Session (forces session/new), same ProfileKey.
+	// Backoff expires -> attempt 2 gets fresh claim, empty Session (forces session/new), same ProfileKey, SetupMissingModelRetries=1.
 	now = now.Add(1500 * time.Millisecond)
 	a2 := mustClaimSetupAttempt(t, b, reqA, a1.Claim)
-	if a2.Participant != cardID || a2.Session != "" || a2.ProfileKey != "dev-profile-k" {
-		t.Fatalf("expected cleared session and preserved profile_key on retry, got %+v", a2)
+	if a2.Participant != cardID || a2.Session != "" || a2.ProfileKey != "dev-profile-k" || a2.SetupMissingModelRetries != 1 {
+		t.Fatalf("expected cleared session, preserved profile_key, and SetupMissingModelRetries=1 on retry, got %+v", a2)
 	}
 
 	// Second missing model option on the retry must block immediately (limit=1 even though MaxRetries=2).
@@ -344,6 +344,64 @@ func TestACPSetupMissingModelOptionSharedBudgetWithTempFailAndSetupRestart(t *te
 	t.Run("missing_model_then_setup_restart_preserves_counter_and_session", assertMissingModelThenSetupRestartPreservesCounter)
 }
 
+func TestACPSetupMissingModelOptionDistinctDiagnosticsFromTempFailConfig(t *testing.T) {
+	b := board(t)
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	b.SetACPClock(func() time.Time { return now })
+
+	// Request 1: EX_TEMPFAIL on set_config_option (failure_kind=config, session_reused=false).
+	reqTemp := b.create()
+	t1 := mustClaimSetupAttempt(t, b, reqTemp, "")
+	if t1.SetupMissingModelRetries != 0 {
+		t.Fatalf("expected SetupMissingModelRetries=0 on initial claim, got %+v", t1)
+	}
+	failTransientSetup(t, b, t1, "config")
+	now = now.Add(DefaultACPSetupRetryDelay)
+	t2 := mustClaimSetupAttempt(t, b, reqTemp, t1.Claim)
+	if t2.SetupMissingModelRetries != 0 {
+		t.Fatalf("standalone EX_TEMPFAIL must keep SetupMissingModelRetries=0, got %+v", t2)
+	}
+	reusedFalse := false
+	if err := b.StartACPPromptWithMeta(t.Context(), t2, "coord-fresh-1", "coord-profile", ACPTurnStart{SessionReused: &reusedFalse}); err != nil {
+		t.Fatal(err)
+	}
+	b.act(reqTemp, domain.Coordinator, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "tempfail recovered"})
+	b.end(t2)
+
+	// Request 2: missing model option on continuation (failure_kind=config, session_reused=false).
+	reqMiss, cardID := seedContinuationAssignment(t, b, "dev-profile-k", "dev-sess-1")
+	m1 := mustClaimSetupAttempt(t, b, reqMiss, "")
+	failMissingModelSetup(t, b, m1, "dev-profile-k")
+	now = now.Add(DefaultACPSetupRetryDelay)
+	m2 := mustClaimSetupAttempt(t, b, reqMiss, m1.Claim)
+	if err := b.StartACPPromptWithMeta(t.Context(), m2, "dev-fresh-2", "dev-profile-k", ACPTurnStart{SessionReused: &reusedFalse}); err != nil {
+		t.Fatal(err)
+	}
+	b.act(reqMiss, cardID, cardID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("c", 40)})
+	b.end(m2)
+
+	repTemp, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqTemp, Period: MetricsPeriod{AsOf: now.Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repMiss, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: reqMiss, Period: MetricsPeriod{AsOf: now.Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repTemp.Reliability.ByFailureKind["config"] != 1 ||
+		repTemp.Reliability.ByRecoveryMode[ACPRecoveryModeSetupRetry] != 1 ||
+		repTemp.Reliability.ByRecoveryMode[ACPRecoveryModeSetupMissingModelRetry] != 0 ||
+		repTemp.Reliability.AutomaticSetupRetries != 1 || repTemp.Reliability.FollowUpAfterSetupRetry != 1 {
+		t.Fatalf("unexpected EX_TEMPFAIL config reliability: %+v", repTemp.Reliability)
+	}
+	if repMiss.Reliability.ByFailureKind["config"] != 1 ||
+		repMiss.Reliability.ByRecoveryMode[ACPRecoveryModeSetupMissingModelRetry] != 1 ||
+		repMiss.Reliability.ByRecoveryMode[ACPRecoveryModeSetupRetry] != 0 ||
+		repMiss.Reliability.AutomaticSetupRetries != 1 || repMiss.Reliability.FollowUpAfterSetupRetry != 1 {
+		t.Fatalf("unexpected missing-model-option reliability: %+v", repMiss.Reliability)
+	}
+}
+
 func TestV21ToV22ACPModelOptionRecoveryMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v21.sqlite")
 	s, err := Open(t.Context(), path)
@@ -351,9 +409,13 @@ func TestV21ToV22ACPModelOptionRecoveryMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := workBoard{t, s, ""}
+	now := time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC)
+	b.SetACPClock(func() time.Time { return now })
 	p, _ := seed(t, s)
 	b.project = p.ID
 	req := b.create()
+	c1 := mustClaimSetupAttempt(t, b, req, "")
+	failTransientSetup(t, b, c1, "init")
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -364,6 +426,10 @@ func TestV21ToV22ACPModelOptionRecoveryMigration(t *testing.T) {
 	}
 	for _, stmt := range []string{
 		"ALTER TABLE acp_assignments DROP COLUMN setup_missing_model_retries",
+		"ALTER TABLE acp_turns ADD COLUMN recovery_mode_v21 TEXT CHECK(recovery_mode_v21 IS NULL OR recovery_mode_v21 IN ('automatic_setup_retry','automatic_restart_requeue','owner_unblock'))",
+		"UPDATE acp_turns SET recovery_mode_v21 = recovery_mode",
+		"ALTER TABLE acp_turns DROP COLUMN recovery_mode",
+		"ALTER TABLE acp_turns RENAME COLUMN recovery_mode_v21 TO recovery_mode",
 		"PRAGMA user_version=21",
 	} {
 		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
@@ -387,6 +453,13 @@ func TestV21ToV22ACPModelOptionRecoveryMigration(t *testing.T) {
 	var count int
 	if err := upgraded.db.QueryRowContext(t.Context(), "SELECT setup_missing_model_retries FROM acp_assignments WHERE request_id=? AND participant='coordinator'", req).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("unexpected migrated setup_missing_model_retries=%d err=%v", count, err)
+	}
+	assertTurnRecoveryMode(t, upgraded, c1.Claim, ACPRecoveryModeSetupRetry)
+	if _, err := upgraded.db.ExecContext(t.Context(), "UPDATE acp_turns SET recovery_mode=? WHERE claim_id=?", ACPRecoveryModeSetupMissingModelRetry, c1.Claim); err != nil {
+		t.Fatalf("v22 must accept %s: %v", ACPRecoveryModeSetupMissingModelRetry, err)
+	}
+	if _, err := upgraded.db.ExecContext(t.Context(), "UPDATE acp_turns SET recovery_mode='invalid_mode' WHERE claim_id=?", c1.Claim); err == nil {
+		t.Fatal("v22 CHECK constraint unexpectedly accepted invalid recovery_mode")
 	}
 	if _, err := uuid.Parse(req); err != nil {
 		t.Fatal(err)
