@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -356,19 +358,85 @@ func firstRequestCard(t *testing.T, s *store.Store, reqID string) domain.Request
 	return card
 }
 
-func waitForDevBackoff(t *testing.T, s *store.Store, reqID string) {
+type acpTestClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newACPTestClock() *acpTestClock {
+	// Anchor slightly ahead of wall clock so MutateRequest timestamps never exceed AsOf.
+	return &acpTestClock{now: time.Now().UTC().Add(1 * time.Minute)}
+}
+
+func (c *acpTestClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *acpTestClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func safeRequestMetricsDiag(ctx context.Context, s *store.Store, reqID string, asOf time.Time) string {
+	rep, err := s.RequestMetrics(ctx, store.RequestMetricsQuery{
+		RequestID: reqID,
+		Period:    store.MetricsPeriod{AsOf: asOf},
+	})
+	if err != nil {
+		return fmt.Sprintf("metrics_err=%v", err)
+	}
+	var running, queued, blocked []string
+	for _, r := range rep.Live.Running {
+		running = append(running, fmt.Sprintf("%s:%s", r.Role, r.TurnPhase))
+	}
+	for _, q := range rep.Live.Queued {
+		queued = append(queued, fmt.Sprintf("%s:%s(retries=%d)", q.Role, q.QueueReason, q.SetupRetryCount))
+	}
+	for _, b := range rep.Live.Blocked {
+		blocked = append(blocked, fmt.Sprintf("%s:%s", b.Role, b.Blocker.Kind))
+	}
+	rel := rep.Reliability
+	return fmt.Sprintf("state=%s running=%v queued=%v blocked=%v turns(total=%d setup=%d prompted=%d retries=%d blocked=%d)",
+		rep.Flow.State, running, queued, blocked,
+		rel.TotalTurns, rel.SetupOnlyAttempts, rel.PromptedTurns, rel.AutomaticSetupRetries, rel.BlockedTurns)
+}
+
+func acpEventuallyWithDiag(t *testing.T, ready func() bool, diag func() string) {
 	t.Helper()
-	acpEventually(t, func() bool {
-		rep, err := s.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: reqID})
+	deadline := time.After(20 * time.Second)
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for !ready() {
+		select {
+		case <-ticker.C:
+		case <-deadline:
+			t.Fatalf("timed out waiting for fixture condition (%s)", diag())
+		}
+	}
+}
+
+func waitForRoleBackoff(t *testing.T, s *store.Store, reqID string, wantCoord bool, wantRetryCount int, clock *acpTestClock) {
+	t.Helper()
+	acpEventuallyWithDiag(t, func() bool {
+		rep, err := s.RequestMetrics(t.Context(), store.RequestMetricsQuery{
+			RequestID: reqID,
+			Period:    store.MetricsPeriod{AsOf: clock.Now()},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, q := range rep.Live.Queued {
-			if q.Participant != domain.Coordinator && q.QueueReason == "setup_retry_backoff" && q.SetupRetryCount == 1 {
+			isCoord := q.Participant == domain.Coordinator
+			if isCoord == wantCoord && q.QueueReason == "setup_retry_backoff" && q.SetupRetryCount == wantRetryCount && q.RetryAfter != nil {
 				return true
 			}
 		}
 		return false
+	}, func() string {
+		return safeRequestMetricsDiag(t.Context(), s, reqID, clock.Now())
 	})
 }
 
@@ -488,17 +556,26 @@ func assertFreshFollowUpTurns(t *testing.T, s *store.Store, reqID string, wantCo
 func TestACPWorkerMissingModelOptionRecoveryBothRolesAndDiagnostics(t *testing.T) {
 	cli := buildFixtureCLI(t)
 	f, p, baseSHA, eventLog, w := setupMissingModelWorker(t, cli, "both-roles-recover", "gemini-4-neon")
-	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 600 * time.Millisecond, MaxDelay: 1200 * time.Millisecond})
+	clock := newACPTestClock()
+	f.s.SetACPClock(clock.Now)
+	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 2 * time.Second, MaxDelay: 4 * time.Second})
 
 	reqID := createRequestForMissingModelTest(t, f.s, p.ID, "Recover missing model option on both roles")
 	wtDir := requestWorktreePath(w, reqID)
 
 	stop := startWorkerRunner(t, w)
-	waitForDevBackoff(t, f.s, reqID)
-	peerID := createRequestForMissingModelTest(t, f.s, p.ID, "Peer request during missing-model backoff")
+	// Coordinator continuation enters backoff; advance clock deterministically to trigger its fresh-session retry.
+	waitForRoleBackoff(t, f.s, reqID, true, 1, clock)
+	clock.Advance(2 * time.Second)
 
-	waitForRequestDone(t, f.s, reqID)
+	// Developer continuation enters backoff; keep clock frozen so peer request runs and finishes while developer waits.
+	waitForRoleBackoff(t, f.s, reqID, false, 1, clock)
+	peerID := createRequestForMissingModelTest(t, f.s, p.ID, "Peer request during missing-model backoff")
 	waitForRequestDone(t, f.s, peerID)
+
+	// Release developer backoff and finish original request.
+	clock.Advance(2 * time.Second)
+	waitForRequestDone(t, f.s, reqID)
 	stop()
 
 	assertNoBlocksOrArteldNotices(t, f.s, reqID)
@@ -510,7 +587,10 @@ func TestACPWorkerMissingModelOptionRecoveryBothRolesAndDiagnostics(t *testing.T
 	assertReapedPIDFile(t, filepath.Join(wtDir, "child-pids-dev"))
 	assertStaleGrantsRejected(t, cli, w.Endpoint, wtDir, "coord-stale.json", "dev-stale.json")
 
-	rep, err := f.s.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: reqID})
+	rep, err := f.s.RequestMetrics(t.Context(), store.RequestMetricsQuery{
+		RequestID: reqID,
+		Period:    store.MetricsPeriod{AsOf: clock.Now().Add(time.Second)},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -540,16 +620,26 @@ func createRequestForMissingModelTest(t *testing.T, s *store.Store, projectID, g
 	return decode[domain.Request](t, res).ID
 }
 
-func waitForBlockedRequest(t *testing.T, s *store.Store, reqID string) store.RequestMetricsReport {
+func waitForBlockedRequest(t *testing.T, s *store.Store, reqID string, asOf func() time.Time) store.RequestMetricsReport {
 	t.Helper()
 	var rep store.RequestMetricsReport
-	acpEventually(t, func() bool {
+	acpEventuallyWithDiag(t, func() bool {
 		var err error
-		rep, err = s.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: reqID})
+		var period store.MetricsPeriod
+		if asOf != nil {
+			period.AsOf = asOf()
+		}
+		rep, err = s.RequestMetrics(t.Context(), store.RequestMetricsQuery{RequestID: reqID, Period: period})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return len(rep.Live.Blocked) == 1
+	}, func() string {
+		now := time.Now().UTC()
+		if asOf != nil {
+			now = asOf()
+		}
+		return safeRequestMetricsDiag(t.Context(), s, reqID, now)
 	})
 	return rep
 }
@@ -578,26 +668,39 @@ func assertSingleArteldBlockNotice(t *testing.T, s *store.Store, reqID, wantSubs
 func TestACPWorkerMissingModelOptionRepeatedFailureAcrossRestart(t *testing.T) {
 	cli := buildFixtureCLI(t)
 	f, p, baseSHA, eventLog, w := setupMissingModelWorker(t, cli, "repeat-across-restart", "gemini-4-neon")
-	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 500 * time.Millisecond, MaxDelay: 1 * time.Second})
+	clock := newACPTestClock()
+	f.s.SetACPClock(clock.Now)
+	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 2 * time.Second, MaxDelay: 4 * time.Second})
 
 	reqID := createRequestForMissingModelTest(t, f.s, p.ID, "Repeat missing model option across restart")
 	wtDir := requestWorktreePath(w, reqID)
 
 	stop1 := startWorkerRunner(t, w)
-	waitForDevBackoff(t, f.s, reqID)
+	waitForRoleBackoff(t, f.s, reqID, false, 1, clock)
 	stop1()
 
-	// Restart worker (runs RecoverACP); backoff and missing-model counter must survive.
+	card := firstRequestCard(t, f.s, reqID)
+	beforeRestartEvents := len(readMissingModelEvents(t, eventLog, reqID, card.ID))
+
+	// Restart worker (runs RecoverACP); backoff deadline and missing-model counter must survive.
 	stop2 := startWorkerRunner(t, w)
-	rep := waitForBlockedRequest(t, f.s, reqID)
+	clock.Advance(1 * time.Second)
+	waitForRoleBackoff(t, f.s, reqID, false, 1, clock)
+	if got := len(readMissingModelEvents(t, eventLog, reqID, card.ID)); got != beforeRestartEvents {
+		t.Fatalf("retry fired before backoff deadline elapsed after restart: before=%d after=%d", beforeRestartEvents, got)
+	}
+
+	// Advance past 2s backoff -> attempt 2 runs session/new, fails again, and blocks immediately.
+	clock.Advance(1500 * time.Millisecond)
+	rep := waitForBlockedRequest(t, f.s, reqID, clock.Now)
 	stop2()
 
 	if rep.Reliability.AutomaticSetupRetries != 1 || rep.Reliability.BlockedTurns != 1 ||
-		rep.Reliability.SetupOnlyAttempts != 2 || rep.Reliability.PromptedTurns != 3 {
+		rep.Reliability.SetupOnlyAttempts != 2 || rep.Reliability.PromptedTurns != 3 ||
+		rep.Reliability.ByRecoveryMode[store.ACPRecoveryModeSetupMissingModelRetry] != 1 {
 		t.Fatalf("unexpected reliability after repeated missing-model failure: %+v", rep.Reliability)
 	}
 
-	card := firstRequestCard(t, f.s, reqID)
 	devEvents := readMissingModelEvents(t, eventLog, reqID, card.ID)
 	var sessCalls, prompts []missingModelEvent
 	for _, ev := range devEvents {
@@ -615,6 +718,7 @@ func TestACPWorkerMissingModelOptionRepeatedFailureAcrossRestart(t *testing.T) {
 	assertSingleArteldBlockNotice(t, f.s, reqID, "persisted after fresh-session retry (1 retry after 2 attempts)")
 
 	// Restart again while blocked: must remain blocked without resetting retries or spawning adapter.
+	clock.Advance(10 * time.Second)
 	stop3 := startWorkerRunner(t, w)
 	time.Sleep(250 * time.Millisecond)
 	stop3()
@@ -629,7 +733,7 @@ func runFirstRunMissingModelBlocksTest(t *testing.T, cli string) {
 	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 50 * time.Millisecond, MaxDelay: 100 * time.Millisecond})
 	reqID := createRequestForMissingModelTest(t, f.s, p.ID, "First run missing model option")
 	stop := startWorkerRunner(t, w)
-	rep := waitForBlockedRequest(t, f.s, reqID)
+	rep := waitForBlockedRequest(t, f.s, reqID, nil)
 	time.Sleep(150 * time.Millisecond)
 	stop()
 	if rep.Reliability.TotalTurns != 1 || rep.Reliability.AutomaticSetupRetries != 0 || rep.Reliability.BlockedTurns != 1 {
@@ -669,7 +773,7 @@ func runChangedProfileMissingModelBlocksTest(t *testing.T, cli string) {
 	}
 
 	stop2 := startWorkerRunner(t, w)
-	rep := waitForBlockedRequest(t, f.s, reqID)
+	rep := waitForBlockedRequest(t, f.s, reqID, nil)
 	time.Sleep(150 * time.Millisecond)
 	stop2()
 	if rep.Reliability.AutomaticSetupRetries != 0 || rep.Reliability.BlockedTurns != 1 {
@@ -714,7 +818,7 @@ func runTempFailTwiceExhaustsBeforeMissingModelTest(t *testing.T, cli string) {
 	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 50 * time.Millisecond, MaxDelay: 100 * time.Millisecond})
 	reqID := createRequestForMissingModelTest(t, f.s, p.ID, "TempFail twice then missing model option")
 	stop := startWorkerRunner(t, w)
-	rep := waitForBlockedRequest(t, f.s, reqID)
+	rep := waitForBlockedRequest(t, f.s, reqID, nil)
 	time.Sleep(150 * time.Millisecond)
 	stop()
 	if rep.Reliability.AutomaticSetupRetries != 2 || rep.Reliability.BlockedTurns != 1 ||
@@ -726,11 +830,13 @@ func runTempFailTwiceExhaustsBeforeMissingModelTest(t *testing.T, cli string) {
 
 func runProfileChangedBetweenMissingModelRetryBlocksTest(t *testing.T, cli string) {
 	f, p, baseSHA, eventLog, w := setupMissingModelWorker(t, cli, "missing-then-profile-b", "gemini-4-neon")
-	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 500 * time.Millisecond, MaxDelay: 1 * time.Second})
+	clock := newACPTestClock()
+	f.s.SetACPClock(clock.Now)
+	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 2 * time.Second, MaxDelay: 4 * time.Second})
 
 	reqID := createRequestForMissingModelTest(t, f.s, p.ID, "Profile changed during pending missing-model retry")
 	stop1 := startWorkerRunner(t, w)
-	waitForDevBackoff(t, f.s, reqID)
+	waitForRoleBackoff(t, f.s, reqID, false, 1, clock)
 	stop1()
 
 	card := firstRequestCard(t, f.s, reqID)
@@ -744,7 +850,8 @@ func runProfileChangedBetweenMissingModelRetryBlocksTest(t *testing.T, cli strin
 	w.Config.Projects[p.ID] = proj
 
 	stop2 := startWorkerRunner(t, w)
-	rep := waitForBlockedRequest(t, f.s, reqID)
+	clock.Advance(2 * time.Second)
+	rep := waitForBlockedRequest(t, f.s, reqID, clock.Now)
 	time.Sleep(150 * time.Millisecond)
 	stop2()
 
@@ -771,11 +878,13 @@ func runProfileChangedBetweenMissingModelRetryBlocksTest(t *testing.T, cli strin
 
 func runStandaloneTempFailAllowsProfileChangeTest(t *testing.T, cli string) {
 	f, p, baseSHA, _, w := setupMissingModelWorker(t, cli, "tempfail-standalone-dev", "gemini-4-neon")
-	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 500 * time.Millisecond, MaxDelay: 1 * time.Second})
+	clock := newACPTestClock()
+	f.s.SetACPClock(clock.Now)
+	f.s.SetACPSetupRetryPolicy(store.ACPSetupRetryPolicy{MaxRetries: 2, BaseDelay: 2 * time.Second, MaxDelay: 4 * time.Second})
 
 	reqID := createRequestForMissingModelTest(t, f.s, p.ID, "Standalone EX_TEMPFAIL allows profile change")
 	stop1 := startWorkerRunner(t, w)
-	waitForDevBackoff(t, f.s, reqID)
+	waitForRoleBackoff(t, f.s, reqID, false, 1, clock)
 	stop1()
 
 	proj := w.Config.Projects[p.ID]
@@ -785,6 +894,7 @@ func runStandaloneTempFailAllowsProfileChangeTest(t *testing.T, cli string) {
 	w.Config.Projects[p.ID] = proj
 
 	stop2 := startWorkerRunner(t, w)
+	clock.Advance(2 * time.Second)
 	waitForRequestDone(t, f.s, reqID)
 	stop2()
 	assertNoBlocksOrArteldNotices(t, f.s, reqID)
