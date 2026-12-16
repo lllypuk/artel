@@ -2,6 +2,7 @@ package acp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -332,6 +333,9 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 		c.obs.FailureKind = FailureInit
 		return c.obs, errors.New("adapter did not negotiate ACP v1")
 	}
+	// The next scan reuses the buffer. Keep the initialize response only
+	// through setup so normal turns need no extra JSON validation.
+	initFrame := bytes.Clone(c.out.Bytes())
 	c.obs.Adapter, c.obs.AdapterVersion = parseAgentInfo(init.AgentInfo)
 	s, reused, err := c.session(t, init.Capabilities.Load)
 	if err != nil {
@@ -339,6 +343,10 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 		c.obs.setupTransportClosed = errors.Is(err, errTransportClosed)
 		return c.obs, err
 	}
+	// A retry discards a saved session. Require unambiguous responses
+	// throughout negotiation, whether the adapter loaded or created it.
+	s.missingModelOption = missingModelOptionInValidConfig(s.Options) &&
+		validStrictSessionFrameJSON(c.out.Bytes()) && validStrictFrameJSON(initFrame, jsonCtxInitFrame)
 	c.obs.SessionReused = reused
 	if err = c.configure(s, t.Profile); err != nil {
 		c.obs.FailureKind = FailureConfig
@@ -386,7 +394,6 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		err := c.call("session/load", params, &s)
 		if err == nil && len(s.Options) > 0 {
 			s.ID = t.PreviousSession
-			s.missingModelOption = missingModelOptionInValidConfig(s.Options) && validStrictSessionFrameJSON(c.out.Bytes())
 			return s, true, nil
 		}
 		if errors.Is(err, errTransportClosed) {
@@ -405,7 +412,6 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		return s, false, errors.New("adapter returned invalid session")
 	}
 	c.sessionID = s.ID
-	s.missingModelOption = missingModelOptionInValidConfig(s.Options) && validStrictSessionFrameJSON(c.out.Bytes())
 	return s, false, nil
 }
 

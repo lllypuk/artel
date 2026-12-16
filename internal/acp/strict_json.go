@@ -14,6 +14,10 @@ type strictJSONContext uint8
 
 const (
 	jsonCtxAny strictJSONContext = iota
+	jsonCtxInitFrame
+	jsonCtxInitResult
+	jsonCtxCapabilities
+	jsonCtxBoolean
 	jsonCtxFrame
 	jsonCtxResult
 	jsonCtxConfigOptionsArray
@@ -35,6 +39,14 @@ var (
 		"PARAMS":  "params",
 		"RESULT":  "result",
 		"ERROR":   "error",
+	}
+	initResultCanonicalKeys = map[string]string{
+		"PROTOCOLVERSION":   "protocolVersion",
+		"AGENTCAPABILITIES": "agentCapabilities",
+		"AGENTINFO":         "agentInfo",
+	}
+	capabilitiesCanonicalKeys = map[string]string{
+		"LOADSESSION": "loadSession",
 	}
 	resultCanonicalKeys = map[string]string{
 		"SESSIONID":     "sessionId",
@@ -83,8 +95,12 @@ func foldKey(s string) string {
 
 func canonicalKeysForContext(ctx strictJSONContext) map[string]string {
 	switch ctx {
-	case jsonCtxFrame:
+	case jsonCtxFrame, jsonCtxInitFrame:
 		return frameCanonicalKeys
+	case jsonCtxInitResult:
+		return initResultCanonicalKeys
+	case jsonCtxCapabilities:
+		return capabilitiesCanonicalKeys
 	case jsonCtxResult:
 		return resultCanonicalKeys
 	case jsonCtxConfigOption:
@@ -98,6 +114,18 @@ func canonicalKeysForContext(ctx strictJSONContext) map[string]string {
 
 func childContextForKey(ctx strictJSONContext, key string) strictJSONContext {
 	switch ctx {
+	case jsonCtxInitFrame:
+		if key == "result" {
+			return jsonCtxInitResult
+		}
+	case jsonCtxInitResult:
+		if key == "agentCapabilities" {
+			return jsonCtxCapabilities
+		}
+	case jsonCtxCapabilities:
+		if key == "loadSession" {
+			return jsonCtxBoolean
+		}
 	case jsonCtxFrame:
 		if key == "result" {
 			return jsonCtxResult
@@ -134,17 +162,19 @@ func elemContextForArray(ctx strictJSONContext) strictJSONContext {
 	}
 }
 
-// validStrictSessionFrameJSON validates the raw JSON-RPC response frame before
-// encoding/json struct decoding can merge duplicate/case-folded keys or lossily
-// replace invalid UTF-8 / unpaired UTF-16 surrogates with U+FFFD. It is used
-// exclusively to gate automatic SetupMissingModelOption retries.
 func validStrictSessionFrameJSON(raw []byte) bool {
+	return validStrictFrameJSON(raw, jsonCtxFrame)
+}
+
+// validStrictFrameJSON checks the original response for ambiguity lost by
+// encoding/json. Only the missing-model recovery decision uses this check.
+func validStrictFrameJSON(raw []byte, ctx strictJSONContext) bool {
 	if !utf8.Valid(raw) {
 		return false
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	if !validateStrictJSONValue(dec, jsonCtxFrame, 0) {
+	if !validateStrictJSONValue(dec, ctx, 0) {
 		return false
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -217,6 +247,10 @@ func validateStrictJSONValue(dec *json.Decoder, ctx strictJSONContext, depth int
 	if err != nil {
 		return false
 	}
+	if ctx == jsonCtxBoolean {
+		_, ok := tok.(bool)
+		return ok
+	}
 	if ctx == jsonCtxNonEmptyString {
 		s, ok := tok.(string)
 		return ok && s != ""
@@ -229,15 +263,17 @@ func validateStrictJSONValue(dec *json.Decoder, ctx strictJSONContext, depth int
 			}
 			return validateStrictJSONObject(dec, ctx, depth+1)
 		case '[':
-			if ctx == jsonCtxFrame || ctx == jsonCtxResult || ctx == jsonCtxConfigOption || ctx == jsonCtxSelectValue || ctx == jsonCtxSelectChild {
+			switch ctx {
+			case jsonCtxAny, jsonCtxConfigOptionsArray, jsonCtxSelectOptionsArray, jsonCtxSelectChildArray:
+				return validateStrictJSONArray(dec, elemContextForArray(ctx), depth+1)
+			default:
 				return false
 			}
-			return validateStrictJSONArray(dec, elemContextForArray(ctx), depth+1)
 		default:
 			return false
 		}
 	}
-	// Structural containers expected for session result / options must not be primitives or null.
+	// Expected objects and arrays must not be primitives or null.
 	return ctx == jsonCtxAny
 }
 
@@ -261,7 +297,7 @@ func validateStrictObjectKey(ctx strictJSONContext, seen map[string]struct{}, ke
 			return "", false
 		}
 	}
-	if ctx == jsonCtxFrame && (folded == "ERROR" || folded == "METHOD" || folded == "PARAMS") {
+	if (ctx == jsonCtxFrame || ctx == jsonCtxInitFrame) && (folded == "ERROR" || folded == "METHOD" || folded == "PARAMS") {
 		return "", false
 	}
 	if ctx == jsonCtxSelectChild && (key == "group" || key == "options") {
@@ -272,7 +308,11 @@ func validateStrictObjectKey(ctx strictJSONContext, seen map[string]struct{}, ke
 
 func validateStrictObjectPostCheck(ctx strictJSONContext, seen map[string]struct{}) bool {
 	switch ctx {
-	case jsonCtxFrame:
+	case jsonCtxInitResult:
+		// The normal handshake already checks that the version is 1.
+		_, ok := seen["PROTOCOLVERSION"]
+		return ok
+	case jsonCtxFrame, jsonCtxInitFrame:
 		_, hasVersion := seen["JSONRPC"]
 		_, hasID := seen["ID"]
 		_, hasResult := seen["RESULT"]

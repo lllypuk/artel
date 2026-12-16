@@ -165,7 +165,7 @@ def initial_options():
         return [{"id": "engine", "category": "model", "type": "boolean", "currentValue": True}, mode_opt]
     if case_name == "unusable-model-empty-options":
         return [{"id": "model", "type": "select", "currentValue": "x", "options": []}, mode_opt]
-    if case_name in ("level-missing-after-model", "model-missing-after-set-config", "rpc-error-set-config", "load-empty-options-then-new-valid-succeeds"):
+    if case_name in ("ordinary-init-error-null-succeeds", "level-missing-after-model", "model-missing-after-set-config", "rpc-error-set-config", "load-empty-options-then-new-valid-succeeds"):
         return [
             {"id": "model", "type": "select", "category": "model", "currentValue": model_val, "options": [{"value": model}, {"value": "other"}]},
             mode_opt,
@@ -176,6 +176,10 @@ def initial_options():
         "load-wire-error-then-new-mode-only",
         "load-empty-options-then-new-mode-only",
         "clean-new-no-load-capability-mode-only",
+        "init-error-null-load",
+        "init-error-null-new",
+        "init-noncanonical-version",
+        "init-null-load-capability",
     ):
         return [mode_opt]
     raise AssertionError(case_name)
@@ -184,8 +188,16 @@ for line in sys.stdin:
     call = json.loads(line)
     m = call["method"]
     if m == "initialize":
-        load_cap = case_name != "clean-new-no-load-capability-mode-only"
-        send({"id": call["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": load_cap}}})
+        load_cap = case_name not in ("clean-new-no-load-capability-mode-only", "init-error-null-new")
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": load_cap}}
+        response = {"id": call["id"], "result": result}
+        if case_name in ("init-error-null-load", "init-error-null-new", "ordinary-init-error-null-succeeds"):
+            response["error"] = None
+        elif case_name == "init-noncanonical-version":
+            result["ProtocolVersion"] = result.pop("protocolVersion")
+        elif case_name == "init-null-load-capability":
+            result["agentCapabilities"]["loadSession"] = None
+        send(response)
     elif m in ("session/load", "session/new"):
         if case_name in ("setup-timeout", "setup-cancel"):
             Path("in-session").touch()
@@ -320,6 +332,10 @@ func TestMissingModelOptionClassificationAndExclusions(t *testing.T) {
 		{name: "raw-unpaired-high-surrogate-tail", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-unpaired-surrogate-escaped-backslash", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-reversed-surrogate-pair", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "init-error-null-load", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "init-error-null-new", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "init-noncanonical-version", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "init-null-load-capability", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-frame-error-null", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-frame-method-null", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-frame-method-empty", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
@@ -442,6 +458,7 @@ func TestSessionLoadFallbackStillSucceedsWhenNewReturnsFullOptions(t *testing.T)
 func TestOrdinarySetupUnchangedByStrictMissingModelJSONCheck(t *testing.T) {
 	python, script := writeMissingModelFixture(t)
 	for _, caseName := range []string{
+		"ordinary-init-error-null-succeeds",
 		"ordinary-setup-noncanonical-model-succeeds",
 		"ordinary-setup-error-null-model-succeeds",
 		"ordinary-setup-invalid-utf8-meta-succeeds",
