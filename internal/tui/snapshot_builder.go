@@ -411,10 +411,14 @@ func applyLiveBlockerRefresh(item *AttentionItem, b store.LiveBlockedItem, secre
 
 const maxDoneDetailCache = 32
 
+func requestDetailHasOpenTurn(m *store.RequestMetricsReport) bool {
+	return m != nil && (len(m.Live.Running) > 0 || m.Effort.Total.OpenTurns > 0 || m.Reliability.OpenTurns > 0)
+}
+
 // The coordinator may close a request before its final ACP usage is recorded.
 func (d *RequestDetail) finalMetricsPending() bool {
 	return d.Request != nil && d.Request.State == "done" &&
-		(d.Metrics == nil || d.Metrics.Flow.State != "done" || len(d.Metrics.Live.Running) != 0)
+		(d.Metrics == nil || d.Metrics.Flow.State != "done" || requestDetailHasOpenTurn(d.Metrics))
 }
 
 func isImmutableDoneRequestDetail(d RequestDetail) bool {

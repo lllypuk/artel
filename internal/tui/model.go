@@ -434,21 +434,20 @@ func (s *State) findRequestRow(requestID string) (RequestRow, bool) {
 }
 
 func syncRequestDetailLiveTimers(d *RequestDetail, row RequestRow) {
-	if d == nil || !d.Loaded || d.Metrics == nil {
+	if d == nil || !d.Loaded || d.Metrics == nil || d.MetricsFailed {
+		return
+	}
+	// Do not overwrite Effort.Total.TotalMS or WallClockActiveMS from overview
+	// row.ActiveMS because overview sums turn durations without de-overlapping,
+	// and while an ACP turn is open keep OpenElapsedMS, WallClockActiveMS, and
+	// Live.Running coherent from periodic stats request refreshes instead of
+	// advancing only subset timers from overview ticks.
+	if requestDetailHasOpenTurn(d.Metrics) {
 		return
 	}
 	if row.State != "done" && d.Metrics.Flow.State != "done" && row.ElapsedMS != nil {
 		v := *row.ElapsedMS
 		d.Metrics.Flow.OpenElapsedMS = &v
-	}
-	// Do not overwrite Effort.Total.TotalMS or WallClockActiveMS from overview
-	// row.ActiveMS because overview sums turn durations without de-overlapping.
-	if row.RunningElapsedMS != nil && len(d.Metrics.Live.Running) > 0 {
-		running := make([]store.LiveRunningItem, len(d.Metrics.Live.Running))
-		copy(running, d.Metrics.Live.Running)
-		v := *row.RunningElapsedMS
-		running[0].ElapsedMS = &v
-		d.Metrics.Live.Running = running
 	}
 }
 
@@ -592,6 +591,33 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 		}
 		frame.Request = mergeRequestDetailFrame(frame.Request, detail)
 	}
+}
+
+// ApplyRequestDetailMetrics updates only the stats request metrics of any matching
+// open ViewRequest frame, preserving previous metrics on transient refresh failure.
+func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.RequestMetricsReport, failed bool) *RequestDetail {
+	var updated *RequestDetail
+	for i := range s.Views {
+		frame := &s.Views[i]
+		if frame.Kind != ViewRequest || frame.Request == nil || frame.Request.RequestID != requestID {
+			continue
+		}
+		d := frame.Request
+		if failed {
+			d.MetricsFailed = true
+			if d.Metrics != nil {
+				d.RefreshError = "не удалось обновить: метрики (показаны прежние данные)"
+			}
+		} else {
+			d.Metrics = cloneMetricsReport(metrics)
+			d.MetricsFailed = false
+			if !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed {
+				d.RefreshError = ""
+			}
+		}
+		updated = d
+	}
+	return updated
 }
 
 // ApplyRequestReport updates any matching open ViewRequestReport frame in place,
