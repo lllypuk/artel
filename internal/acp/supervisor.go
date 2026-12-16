@@ -257,6 +257,7 @@ func classifySupervisedSetupExit(obs *TurnObservation, result *error, statusRes 
 	}
 	if !st.Signaled && st.ExitCode == SetupTempFailExitCode {
 		obs.SetupRetryable = true
+		obs.SetupMissingModelOption = false
 		return
 	}
 	switch {
@@ -266,6 +267,26 @@ func classifySupervisedSetupExit(obs *TurnObservation, result *error, statusRes 
 		*result = fmt.Errorf("%w (adapter exited with code %d before prompt)", errWire, st.ExitCode)
 	default:
 		*result = fmt.Errorf("%w (adapter exited before completing setup)", errWire)
+	}
+}
+
+func finalizeSupervisedTurn(obs *TurnObservation, result *error, cleaned bool, statusCh <-chan pipeReadResult, ctxErr error) {
+	if cleaned {
+		classifySupervisedSetupExit(obs, result, <-statusCh, ctxErr)
+	} else {
+		obs.SetupRetryable = false
+		obs.SetupMissingModelOption = false
+	}
+	if ctxErr != nil {
+		obs.SetupRetryable = false
+		obs.SetupMissingModelOption = false
+		if *result != nil && errors.Is(ctxErr, context.DeadlineExceeded) {
+			obs.FailureKind = FailureTimeout
+		}
+	}
+	if obs.PromptStarted {
+		obs.SetupRetryable = false
+		obs.SetupMissingModelOption = false
 	}
 }
 
@@ -339,18 +360,7 @@ func runSupervised(ctx context.Context, t Turn) (obs TurnObservation, result err
 			obs.SetupRetryable = false
 			result = ErrCleanupPending
 		}
-		if cleaned {
-			classifySupervisedSetupExit(&obs, &result, <-statusCh, ctx.Err())
-		} else {
-			obs.SetupRetryable = false
-		}
-		if result != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			obs.FailureKind = FailureTimeout
-			obs.SetupRetryable = false
-		}
-		if obs.PromptStarted {
-			obs.SetupRetryable = false
-		}
+		finalizeSupervisedTurn(&obs, &result, cleaned, statusCh, ctx.Err())
 	}()
 	if err := json.NewEncoder(writer).Encode(t.Profile.Command); err != nil {
 		return TurnObservation{FailureKind: FailureSpawn}, errWire

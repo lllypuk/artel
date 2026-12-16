@@ -47,18 +47,20 @@ type ACPTurnUsage struct {
 
 // ACPTurnFinish captures the observed terminal outcome and usage of a turn.
 type ACPTurnFinish struct {
-	Adapter              *string
-	AdapterVersion       *string
-	FailureKind          string
-	SetupRetryable       bool
-	StopReason           *string
-	SessionReused        bool
-	PromptFinished       bool
-	IsRecovery           bool
-	Usage                ACPTurnUsage
-	PrePromptSessionCost *ACPTurnCost
-	SessionCost          *ACPTurnCost
-	ExplicitTurnCost     bool
+	Adapter                 *string
+	AdapterVersion          *string
+	ProfileKey              string
+	FailureKind             string
+	SetupRetryable          bool
+	SetupMissingModelOption bool
+	StopReason              *string
+	SessionReused           bool
+	PromptFinished          bool
+	IsRecovery              bool
+	Usage                   ACPTurnUsage
+	PrePromptSessionCost    *ACPTurnCost
+	SessionCost             *ACPTurnCost
+	ExplicitTurnCost        bool
 }
 
 // ACPTurn represents one durable ACP turn observation row.

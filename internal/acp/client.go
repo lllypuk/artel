@@ -13,7 +13,10 @@ import (
 
 // All adapter output (including stderr, updates and remote error messages) is
 // untrusted and may contain private content. Return only local diagnostics.
-var errWire = errors.New("invalid or interrupted ACP exchange")
+var (
+	errWire               = errors.New("invalid or interrupted ACP exchange")
+	errMissingModelOption = errors.New("ACP configOptions omitted model selection option")
+)
 
 type transportClosedError struct{}
 
@@ -145,6 +148,66 @@ func (o option) offers(value string) bool {
 	}
 	return false
 }
+func (v selectValue) valid() bool {
+	if v.Value != "" {
+		return len(v.Options) == 0
+	}
+	if len(v.Options) == 0 {
+		return false
+	}
+	for _, child := range v.Options {
+		if child.Value == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (o option) valid() bool {
+	if o.ID == "" {
+		return false
+	}
+	switch o.Type {
+	case "select":
+		cur, ok := o.Current.(string)
+		if !ok || cur == "" || len(o.Options) == 0 {
+			return false
+		}
+		for _, v := range o.Options {
+			if !v.valid() {
+				return false
+			}
+		}
+		return o.offers(cur)
+	case "boolean":
+		_, ok := o.Current.(bool)
+		return ok && len(o.Options) == 0
+	default:
+		return false
+	}
+}
+
+func isModelOption(o option) bool {
+	return o.Category == "model" || o.ID == "model"
+}
+
+func missingModelOptionInValidConfig(opts []option) bool {
+	if len(opts) == 0 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(opts))
+	for _, opt := range opts {
+		if isModelOption(opt) || !opt.valid() {
+			return false
+		}
+		if _, dup := seen[opt.ID]; dup {
+			return false
+		}
+		seen[opt.ID] = struct{}{}
+	}
+	return true
+}
+
 func (s session) matches(want Level, selected bool) bool {
 	for _, o := range s.Options {
 		if o.ID == want.ID && o.Type == "select" && o.offers(want.Value) {
@@ -154,6 +217,10 @@ func (s session) matches(want Level, selected bool) bool {
 	return false
 }
 func (c *rpc) configure(s session, p Profile) error {
+	if missingModelOptionInValidConfig(s.Options) {
+		c.obs.SetupMissingModelOption = true
+		return errMissingModelOption
+	}
 	// ACP exposes a semantic category independently of each adapter's option ID.
 	// Older adapters provide only the conventional "model" ID.
 	modelID := "model"

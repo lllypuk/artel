@@ -158,7 +158,7 @@ Attributed strictly once per turn by `claimed_at` in the window:
   - Each interval reports `effort` (`RoleEffortSummary`: `total`, `coordinator`, `developer`), `reliability`, and `usage` using the exact same `[from, to)` rules as `RequestMetrics`: active durations clip to each overlapping interval, while `claimed_turns`, `reliability`, and `usage` attribute strictly once by `claimed_at`. Because `after_last_review` is labeled factually and split by role, post-pass close overhead is never misattributed to developer rework.
   - **Privacy**: never includes goal text, card titles, channel dialogue, review finding bodies/fixes, verification prose, raw degraded source strings, prompts, secrets, `scope_path`, or worktree paths.
 
-## Schema v11–v21 and Known Limitations
+## Schema v11–v22 and Known Limitations
 
 - Schema v11 (`internal/store/metrics_schema.sql`) adds three internal columns without altering `/acp/v1/requests` wire JSON:
   - `work_requests.started_at` (set on `start`)
@@ -167,6 +167,7 @@ Attributed strictly once per turn by `claimed_at` in the window:
 - Schema v17 (`migrateACPRecovery` in `internal/store/acp.go`) adds bounded pre-prompt retry state (`acp_assignments.setup_retry_count`, `acp_assignments.setup_retry_after_ms`) and durable recovery attribution (`acp_turns.recovery_mode`, backfilling historical `automatic_restart_requeue` and `owner_unblock` rows).
 - Schema v18 adds block reaction bindings, reactions and analysis attempts. A transient setup retry does not create a block reaction.
 - Schema v21 (`internal/store/request_review_metrics_schema.sql`) adds `request_review_metrics`, storing verified whole-run `revmux` telemetry bound to `(review_id, request_id, round, cycle, revmux_task, revmux_run, base_revision, head_revision)` atomically on round completion; pre-v21 rounds without a row surface `status: "unknown"` and `null` counters.
+- Schema v22 (`migrateACPModelOptionRecovery` in `internal/store/acp.go`) adds `acp_assignments.setup_missing_model_retries` to enforce at most 1 fresh-session (`session/new`) continuation retry within the shared setup retry budget when valid non-empty `configOptions` omit the model option before model selection; retries record `failure_kind = 'config'` and `recovery_mode = 'automatic_setup_retry'`.
 - Pre-v11 legacy rows retain `NULL` for missing `started_at`/`created_at`; projections never synthesize missing timestamps and instead surface explicit unknown coverage counts.
 - **Live-only assignment history**: `acp_assignments` stores current assignment state only, so historical queued-for-slot snapshots at arbitrary past timestamps are not available.
 

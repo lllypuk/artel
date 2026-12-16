@@ -63,16 +63,17 @@ type Usage struct {
 // observed during a single ACP turn execution.
 type TurnObservation struct {
 	SessionInfo
-	StopReason           *string
-	FailureKind          string
-	SetupRetryable       bool
-	PromptStarted        bool
-	PromptFinished       bool
-	Usage                Usage
-	PrePromptSessionCost *Cost
-	SessionCost          *Cost
-	ExplicitTurnCost     bool
-	setupTransportClosed bool
+	StopReason              *string
+	FailureKind             string
+	SetupRetryable          bool
+	SetupMissingModelOption bool
+	PromptStarted           bool
+	PromptFinished          bool
+	Usage                   Usage
+	PrePromptSessionCost    *Cost
+	SessionCost             *Cost
+	ExplicitTurnCost        bool
+	setupTransportClosed    bool
 }
 
 // SafeMeta extracts only privacy-safe profile metadata for persistence.

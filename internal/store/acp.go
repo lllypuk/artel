@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	DefaultACPSetupMaxRetries = 2
-	DefaultACPSetupRetryDelay = 2 * time.Second
-	MaxACPSetupRetryDelay     = 30 * time.Second
+	DefaultACPSetupMaxRetries       = 2
+	MaxACPMissingModelOptionRetries = 1
+	DefaultACPSetupRetryDelay       = 2 * time.Second
+	MaxACPSetupRetryDelay           = 30 * time.Second
 
 	ACPRecoveryModeSetupRetry     = "automatic_setup_retry"
 	ACPRecoveryModeRestartRequeue = "automatic_restart_requeue"
@@ -139,6 +140,26 @@ PRAGMA user_version=17;`); err != nil {
 	}, "invalid ACP recovery schema")
 }
 
+func migrateACPModelOptionRecovery(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 22 {
+		ok, err := hasColumn(ctx, tx, "acp_assignments", "setup_missing_model_retries")
+		if err != nil {
+			return fmt.Errorf("check ACP model option recovery column: %w", err)
+		}
+		if !ok {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE acp_assignments ADD COLUMN setup_missing_model_retries INTEGER NOT NULL DEFAULT 0 CHECK(setup_missing_model_retries >= 0)"); err != nil {
+				return fmt.Errorf("add ACP model option recovery column: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=22;"); err != nil {
+			return fmt.Errorf("upgrade ACP model option recovery schema: %w", err)
+		}
+	}
+	return requireSchemaQueries(ctx, tx, []string{
+		"SELECT request_id,participant,setup_missing_model_retries FROM acp_assignments LIMIT 0",
+	}, "invalid ACP model option recovery schema")
+}
+
 func migrateACP(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 8 {
 		if _, err := tx.ExecContext(ctx, acpSchema); err != nil {
@@ -236,6 +257,40 @@ func (t *requestTx) schedule(value any) error {
 	return nil
 }
 
+func (t *requestTx) upsertWakeAssignment(recipient string, isOwnerMsg bool) error {
+	hasRetryCols, err := hasColumn(t.ctx, t.tx, "acp_assignments", "setup_retry_count")
+	if err != nil {
+		return err
+	}
+	hasMissingModelCol, err := hasColumn(t.ctx, t.tx, "acp_assignments", "setup_missing_model_retries")
+	if err != nil {
+		return err
+	}
+	switch {
+	case hasRetryCols && hasMissingModelCol:
+		_, err = t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,directed) VALUES(?,?,?,?)
+   ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+excluded.wake,
+   directed=max(directed,excluded.directed),
+   phase=CASE WHEN phase='blocked' AND ? THEN 'idle' ELSE phase END,
+   setup_retry_count=CASE WHEN phase='blocked' AND ? THEN 0 ELSE setup_retry_count END,
+   setup_missing_model_retries=CASE WHEN phase='blocked' AND ? THEN 0 ELSE setup_missing_model_retries END,
+   setup_retry_after_ms=CASE WHEN phase='blocked' AND ? THEN NULL ELSE setup_retry_after_ms END`, t.RequestID, recipient, t.Action != "message", t.Action == "message", isOwnerMsg, isOwnerMsg, isOwnerMsg, isOwnerMsg)
+	case hasRetryCols:
+		_, err = t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,directed) VALUES(?,?,?,?)
+   ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+excluded.wake,
+   directed=max(directed,excluded.directed),
+   phase=CASE WHEN phase='blocked' AND ? THEN 'idle' ELSE phase END,
+   setup_retry_count=CASE WHEN phase='blocked' AND ? THEN 0 ELSE setup_retry_count END,
+   setup_retry_after_ms=CASE WHEN phase='blocked' AND ? THEN NULL ELSE setup_retry_after_ms END`, t.RequestID, recipient, t.Action != "message", t.Action == "message", isOwnerMsg, isOwnerMsg, isOwnerMsg)
+	default:
+		_, err = t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,directed) VALUES(?,?,?,?)
+   ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+excluded.wake,
+   directed=max(directed,excluded.directed),
+   phase=CASE WHEN phase='blocked' AND ? THEN 'idle' ELSE phase END`, t.RequestID, recipient, t.Action != "message", t.Action == "message", isOwnerMsg)
+	}
+	return err
+}
+
 func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 	var wasBlocked bool
 	if t.Actor == domain.RequestOwner && t.Action == "message" {
@@ -246,24 +301,7 @@ func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 	}
 	// Only an owner's addressed message releases a blocked assignment.
 	isOwnerMsg := t.Actor == domain.RequestOwner && t.Action == "message"
-	hasRetryCols, err := hasColumn(t.ctx, t.tx, "acp_assignments", "setup_retry_count")
-	if err != nil {
-		return err
-	}
-	if hasRetryCols {
-		_, err = t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,directed) VALUES(?,?,?,?)
-   ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+excluded.wake,
-   directed=max(directed,excluded.directed),
-   phase=CASE WHEN phase='blocked' AND ? THEN 'idle' ELSE phase END,
-   setup_retry_count=CASE WHEN phase='blocked' AND ? THEN 0 ELSE setup_retry_count END,
-   setup_retry_after_ms=CASE WHEN phase='blocked' AND ? THEN NULL ELSE setup_retry_after_ms END`, t.RequestID, recipient, t.Action != "message", t.Action == "message", isOwnerMsg, isOwnerMsg, isOwnerMsg)
-	} else {
-		_, err = t.tx.ExecContext(t.ctx, `INSERT INTO acp_assignments(request_id,participant,wake,directed) VALUES(?,?,?,?)
-   ON CONFLICT(request_id,participant) DO UPDATE SET wake=wake+excluded.wake,
-   directed=max(directed,excluded.directed),
-   phase=CASE WHEN phase='blocked' AND ? THEN 'idle' ELSE phase END`, t.RequestID, recipient, t.Action != "message", t.Action == "message", isOwnerMsg)
-	}
-	if err != nil {
+	if err := t.upsertWakeAssignment(recipient, isOwnerMsg); err != nil {
 		return err
 	}
 	if !wasBlocked {
@@ -401,7 +439,7 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 	}
 	defer func() { _ = tx.Rollback() }()
 	result, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,directed=0,
- setup_retry_count=0,setup_retry_after_ms=NULL,
+ setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL,
  consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=acp_assignments.request_id
  AND c.id=acp_assignments.participant AND NOT `+dependenciesReady+`) THEN consumed ELSE wake END
  WHERE request_id=? AND participant=? AND claim=? AND phase='setup'
@@ -459,7 +497,7 @@ func (s *Store) FinishACP(ctx context.Context, a *ACPAssignment, setupReason str
 }
 
 func releaseACPSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment, profileKey string, meta ACPTurnStart, now time.Time) error {
-	res, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='',setup_retry_count=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim)
+	res, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='',setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim)
 	if err != nil {
 		return err
 	}
@@ -528,6 +566,63 @@ func recordACPBlockTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackC
 	})
 }
 
+type acpAssignmentFinishRow struct {
+	phase                    string
+	handedOff                int
+	sessionID                string
+	profileKey               string
+	setupRetryCount          int
+	setupMissingModelRetries int
+	hasRetryCols             bool
+	hasMissingModelCol       bool
+}
+
+func loadACPAssignmentForFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment) (acpAssignmentFinishRow, error) {
+	var row acpAssignmentFinishRow
+	var err error
+	row.hasRetryCols, err = hasColumn(ctx, tx, "acp_assignments", "setup_retry_count")
+	if err != nil {
+		return row, err
+	}
+	row.hasMissingModelCol, err = hasColumn(ctx, tx, "acp_assignments", "setup_missing_model_retries")
+	if err != nil {
+		return row, err
+	}
+	switch {
+	case row.hasRetryCols && row.hasMissingModelCol:
+		err = tx.QueryRowContext(ctx, `SELECT phase,handed_off,session,profile_key,setup_retry_count,setup_missing_model_retries FROM acp_assignments
+ WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&row.phase, &row.handedOff, &row.sessionID, &row.profileKey, &row.setupRetryCount, &row.setupMissingModelRetries)
+	case row.hasRetryCols:
+		err = tx.QueryRowContext(ctx, `SELECT phase,handed_off,session,profile_key,setup_retry_count FROM acp_assignments
+ WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&row.phase, &row.handedOff, &row.sessionID, &row.profileKey, &row.setupRetryCount)
+	default:
+		err = tx.QueryRowContext(ctx, `SELECT phase,handed_off,session,profile_key FROM acp_assignments
+ WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&row.phase, &row.handedOff, &row.sessionID, &row.profileKey)
+	}
+	return row, err
+}
+
+func updateACPAssignmentAfterFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, row acpAssignmentFinishRow, tr acpFinishTransition) error {
+	nextSession := row.sessionID
+	if tr.clearSession {
+		nextSession = ""
+	}
+	switch {
+	case row.hasRetryCols && row.hasMissingModelCol:
+		_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0,session=?,setup_retry_count=?,setup_missing_model_retries=?,setup_retry_after_ms=? WHERE request_id=? AND participant=? AND claim=?`,
+			tr.next, nextSession, tr.nextRetryCount, tr.nextMissingModelRetries, tr.nextRetryAfterMS, a.RequestID, a.Participant, a.Claim)
+		return err
+	case row.hasRetryCols:
+		_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0,session=?,setup_retry_count=?,setup_retry_after_ms=? WHERE request_id=? AND participant=? AND claim=?`,
+			tr.next, nextSession, tr.nextRetryCount, tr.nextRetryAfterMS, a.RequestID, a.Participant, a.Claim)
+		return err
+	default:
+		_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0,session=? WHERE request_id=? AND participant=? AND claim=?`,
+			tr.next, nextSession, a.RequestID, a.Participant, a.Claim)
+		return err
+	}
+}
+
 // FinishACPWithObservation finishes or reconciles an ACP assignment and
 // persists the turn outcome, timing, and reported usage.
 func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, setupReason string, obs ACPTurnFinish) error {
@@ -536,19 +631,7 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	hasRetryCols, err := hasColumn(ctx, tx, "acp_assignments", "setup_retry_count")
-	if err != nil {
-		return err
-	}
-	var phase, sessionID string
-	var handedOff, setupRetryCount int
-	if hasRetryCols {
-		err = tx.QueryRowContext(ctx, `SELECT phase,handed_off,session,setup_retry_count FROM acp_assignments
- WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&phase, &handedOff, &sessionID, &setupRetryCount)
-	} else {
-		err = tx.QueryRowContext(ctx, `SELECT phase,handed_off,session FROM acp_assignments
- WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&phase, &handedOff, &sessionID)
-	}
+	row, err := loadACPAssignmentForFinishTx(ctx, tx, a)
 	if err != nil {
 		return err
 	}
@@ -556,7 +639,7 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 	nowStr := now.Format(time.RFC3339Nano)
 	// A project can be archived during checkout, before the adapter starts.
 	// Use the same eligibility rule as prompt start before posting a block.
-	if phase == "setup" && setupReason != "" && !obs.IsRecovery {
+	if row.phase == "setup" && setupReason != "" && !obs.IsRecovery {
 		eligible, err := stillEligibleForSetup(ctx, tx, a)
 		if err != nil {
 			return err
@@ -565,11 +648,9 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 			return releaseACPSetup(ctx, tx, a, "", ACPTurnStart{}, now)
 		}
 	}
-	reason, next, nextRetryCount, nextRetryAfterMS, recoveryMode := resolveACPFinishTransition(
-		phase, handedOff, setupRetryCount, setupReason, obs, s.acpSetupRetryPolicy(), now,
-	)
-	if next == "blocked" {
-		if err := recordACPBlockTx(ctx, tx, s.CallbackClients(), a, reason, nowStr); err != nil {
+	tr := resolveACPFinishTransition(row, setupReason, obs, s.acpSetupRetryPolicy(), now)
+	if tr.next == "blocked" {
+		if err := recordACPBlockTx(ctx, tx, s.CallbackClients(), a, tr.reason, nowStr); err != nil {
 			return err
 		}
 	}
@@ -578,60 +659,121 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		return err
 	}
 	if hasTurns {
-		if err := finishACPTurn(ctx, tx, a, phase, handedOff, sessionID, setupReason, next, recoveryMode, obs, now, nowStr); err != nil {
+		if err := finishACPTurn(ctx, tx, a, row.phase, row.handedOff, row.sessionID, setupReason, tr.next, tr.recoveryMode, obs, now, nowStr); err != nil {
 			return err
 		}
 	}
-	if hasRetryCols {
-		_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0,setup_retry_count=?,setup_retry_after_ms=? WHERE request_id=? AND participant=? AND claim=?`,
-			next, nextRetryCount, nextRetryAfterMS, a.RequestID, a.Participant, a.Claim)
-	} else {
-		_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0 WHERE request_id=? AND participant=? AND claim=?`,
-			next, a.RequestID, a.Participant, a.Claim)
-	}
-	if err != nil {
+	if err := updateACPAssignmentAfterFinishTx(ctx, tx, a, row, tr); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
+type acpFinishTransition struct {
+	reason                  string
+	next                    string
+	nextRetryCount          int
+	nextMissingModelRetries int
+	nextRetryAfterMS        any
+	clearSession            bool
+	recoveryMode            string
+}
+
+func formatRetryCount(n int) string {
+	if n == 1 {
+		return "1 retry"
+	}
+	return fmt.Sprintf("%d retries", n)
+}
+
 func resolveACPFinishTransition(
-	phase string,
-	handedOff, setupRetryCount int,
+	row acpAssignmentFinishRow,
 	setupReason string,
 	obs ACPTurnFinish,
 	policy ACPSetupRetryPolicy,
 	now time.Time,
-) (reason, next string, nextRetryCount int, nextRetryAfterMS any, recoveryMode string) {
-	reason = setupReason
-	nextRetryCount = setupRetryCount
-	if phase == "setup" && reason != "" && !obs.IsRecovery {
-		if obs.SetupRetryable && setupRetryCount < policy.MaxRetries {
-			nextRetryCount = setupRetryCount + 1
-			nextRetryAfterMS = now.Add(policy.delayForRetry(nextRetryCount)).UnixMilli()
-			return "", "idle", nextRetryCount, nextRetryAfterMS, ACPRecoveryModeSetupRetry
-		}
-		if obs.SetupRetryable {
-			reason = fmt.Sprintf("ACP setup interrupted before prompt delivery; automatic retry budget exhausted (%d retries after %d attempts): %s", setupRetryCount, setupRetryCount+1, setupReason)
-		}
-		return reason, "blocked", nextRetryCount, nil, ""
+) acpFinishTransition {
+	tr := acpFinishTransition{
+		reason:                  setupReason,
+		nextRetryCount:          row.setupRetryCount,
+		nextMissingModelRetries: row.setupMissingModelRetries,
 	}
-	if phase == "running" {
+	if row.phase == "setup" && setupReason != "" && !obs.IsRecovery {
+		return resolveACPSetupFailureTransition(row, setupReason, obs, policy, now)
+	}
+	if row.phase == "running" {
+		tr.nextRetryCount = 0
+		tr.nextMissingModelRetries = 0
 		switch {
-		case handedOff == 2 || handedOff == 1 && reason == "":
-			return "", "idle", 0, nil, ""
-		case reason == "":
-			return stalledACP, "blocked", 0, nil, ""
+		case row.handedOff == 2 || row.handedOff == 1 && setupReason == "":
+			tr.reason = ""
+			tr.next = "idle"
+		case setupReason == "":
+			tr.reason = stalledACP
+			tr.next = "blocked"
 		case !obs.IsRecovery && obs.FailureKind == "timeout":
-			return runningTimeoutACPReason(handedOff), "blocked", 0, nil, ""
+			tr.reason = runningTimeoutACPReason(row.handedOff)
+			tr.next = "blocked"
 		default:
-			return unknownACP, "blocked", 0, nil, ""
+			tr.reason = unknownACP
+			tr.next = "blocked"
 		}
+		return tr
 	}
-	if reason != "" {
-		return reason, "blocked", nextRetryCount, nil, ""
+	if setupReason != "" {
+		tr.next = "blocked"
+		return tr
 	}
-	return "", "idle", nextRetryCount, nil, ""
+	tr.next = "idle"
+	return tr
+}
+
+func resolveACPSetupFailureTransition(
+	row acpAssignmentFinishRow,
+	setupReason string,
+	obs ACPTurnFinish,
+	policy ACPSetupRetryPolicy,
+	now time.Time,
+) acpFinishTransition {
+	tr := acpFinishTransition{
+		reason:                  setupReason,
+		next:                    "blocked",
+		nextRetryCount:          row.setupRetryCount,
+		nextMissingModelRetries: row.setupMissingModelRetries,
+	}
+	if obs.SetupRetryable {
+		if row.setupRetryCount < policy.MaxRetries {
+			tr.reason = ""
+			tr.next = "idle"
+			tr.nextRetryCount = row.setupRetryCount + 1
+			tr.nextRetryAfterMS = now.Add(policy.delayForRetry(tr.nextRetryCount)).UnixMilli()
+			tr.recoveryMode = ACPRecoveryModeSetupRetry
+			return tr
+		}
+		tr.reason = fmt.Sprintf("ACP setup interrupted before prompt delivery; automatic retry budget exhausted (%d retries after %d attempts): %s", row.setupRetryCount, row.setupRetryCount+1, setupReason)
+		return tr
+	}
+	sameProfilePriorPrompt := row.profileKey != "" && obs.ProfileKey != "" && obs.ProfileKey == row.profileKey
+	if obs.SetupMissingModelOption && sameProfilePriorPrompt {
+		if row.setupMissingModelRetries < MaxACPMissingModelOptionRetries && row.setupRetryCount < policy.MaxRetries {
+			tr.reason = ""
+			tr.next = "idle"
+			tr.nextRetryCount = row.setupRetryCount + 1
+			tr.nextMissingModelRetries = row.setupMissingModelRetries + 1
+			tr.nextRetryAfterMS = now.Add(policy.delayForRetry(tr.nextRetryCount)).UnixMilli()
+			tr.clearSession = true
+			tr.recoveryMode = ACPRecoveryModeSetupRetry
+			return tr
+		}
+		switch {
+		case row.setupMissingModelRetries >= MaxACPMissingModelOptionRetries:
+			tr.reason = fmt.Sprintf("ACP setup missing model config option persisted after fresh-session retry (%s after %d attempts): %s", formatRetryCount(row.setupRetryCount), row.setupRetryCount+1, setupReason)
+		case row.setupRetryCount > 0:
+			tr.reason = fmt.Sprintf("ACP setup interrupted before prompt delivery; automatic retry budget exhausted (%s after %d attempts): %s", formatRetryCount(row.setupRetryCount), row.setupRetryCount+1, setupReason)
+		}
+		return tr
+	}
+	return tr
 }
 
 // RecoverACP runs under the daemon's exclusive data lock before its workers.
@@ -728,6 +870,7 @@ func reconcileSetupRowTx(ctx context.Context, tx *sql.Tx, clients *domain.Callba
 	var nextRetryAfterMS any = now.Add(policy.delayForRetry(nextRetry)).UnixMilli()
 	blocked := 0
 	var recoveryMode any = ACPRecoveryModeRestartRequeue
+	resetMissingModel := false
 	if setupRetryCount >= policy.MaxRetries {
 		nextRetryAfterMS = nil
 		eligible, err := stillEligibleForSetup(ctx, tx, &a)
@@ -745,6 +888,7 @@ func reconcileSetupRowTx(ctx context.Context, tx *sql.Tx, clients *domain.Callba
 			}
 		} else {
 			nextRetry = 0
+			resetMissingModel = true
 			recoveryMode = nil
 		}
 	}
@@ -755,6 +899,11 @@ func reconcileSetupRowTx(ctx context.Context, tx *sql.Tx, clients *domain.Callba
 WHERE status='open' AND claim_id=?`, nowStr, blocked, recoveryMode, a.Claim); err != nil {
 			return err
 		}
+	}
+	if resetMissingModel {
+		_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_missing_model_retries=0, setup_retry_after_ms=?
+ WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
+		return err
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_retry_after_ms=?
  WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)

@@ -294,13 +294,14 @@ func toStoreTurnCost(c *acp.Cost) *store.ACPTurnCost {
 
 func toStoreTurnFinish(obs acp.TurnObservation) store.ACPTurnFinish {
 	return store.ACPTurnFinish{
-		Adapter:        obs.Adapter,
-		AdapterVersion: obs.AdapterVersion,
-		FailureKind:    obs.FailureKind,
-		SetupRetryable: obs.SetupRetryable && !obs.PromptStarted,
-		StopReason:     obs.StopReason,
-		SessionReused:  obs.SessionReused,
-		PromptFinished: obs.PromptFinished,
+		Adapter:                 obs.Adapter,
+		AdapterVersion:          obs.AdapterVersion,
+		FailureKind:             obs.FailureKind,
+		SetupRetryable:          obs.SetupRetryable && !obs.PromptStarted,
+		SetupMissingModelOption: obs.SetupMissingModelOption && !obs.PromptStarted,
+		StopReason:              obs.StopReason,
+		SessionReused:           obs.SessionReused,
+		PromptFinished:          obs.PromptFinished,
 		Usage: store.ACPTurnUsage{
 			ModelCalls:        obs.Usage.ModelCalls,
 			InputTokens:       obs.Usage.InputTokens,
@@ -364,10 +365,12 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 		}}
 	runObs, err := runACP(ctx, turn)
 	obs := toStoreTurnFinish(runObs)
+	obs.ProfileKey = key
 	if err != nil {
 		reason, fErr := acpTurnFailure(err, persistErr, ctx.Err())
 		if persistErr != nil || ctx.Err() != nil {
 			obs.SetupRetryable = false
+			obs.SetupMissingModelOption = false
 		}
 		if persistErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			obs.FailureKind = acp.FailureTimeout
