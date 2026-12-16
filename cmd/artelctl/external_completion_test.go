@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/api"
@@ -18,8 +20,10 @@ import (
 )
 
 type externalCompletionCLIEnv struct {
+	base              string
 	endpoint          string
 	tokenPath         string
+	xdgConfigHome     string
 	coordGrantPath    string
 	rawCoordTokenPath string
 	requestID         string
@@ -30,7 +34,9 @@ func setupExternalCompletionCLIEnv(t *testing.T) externalCompletionCLIEnv {
 	base := t.TempDir()
 	priv := filepath.Join(base, "private")
 	projRoot := filepath.Join(base, "non-git-root")
-	for _, dir := range []string{priv, projRoot} {
+	xdgConfigHome := filepath.Join(base, "xdg-config")
+	xdgArtelDir := filepath.Join(xdgConfigHome, "artel")
+	for _, dir := range []string{priv, projRoot, xdgArtelDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -38,6 +44,11 @@ func setupExternalCompletionCLIEnv(t *testing.T) externalCompletionCLIEnv {
 	ownerToken := strings.Repeat("1", 64)
 	tokenPath := filepath.Join(priv, "owner.token")
 	if err := os.WriteFile(tokenPath, []byte(ownerToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Provision a valid owner token at the default XDG path as well so tests can verify
+	// that ARTEL_REQUEST_CREDENTIAL_FILE never silently falls back to XDG owner credentials.
+	if err := os.WriteFile(filepath.Join(xdgArtelDir, "local-owner.token"), []byte(ownerToken+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -114,8 +125,10 @@ func setupExternalCompletionCLIEnv(t *testing.T) externalCompletionCLIEnv {
 		t.Fatal(err)
 	}
 	return externalCompletionCLIEnv{
+		base:              base,
 		endpoint:          srv.URL,
 		tokenPath:         tokenPath,
+		xdgConfigHome:     xdgConfigHome,
 		coordGrantPath:    coordGrantPath,
 		rawCoordTokenPath: rawCoordTokenPath,
 		requestID:         req.ID,
@@ -142,6 +155,7 @@ func assertContainsAll(t *testing.T, label, text string, wants ...string) {
 }
 
 func TestExternalCompletionCLIHelpAndValidation(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
 	var out, errOut bytes.Buffer
 	if code := run([]string{"requests", "external-completion", "--help"}, &out, &errOut); code != 0 || errOut.Len() != 0 {
 		t.Fatalf("help exit=%d err=%s", code, errOut.String())
@@ -171,6 +185,57 @@ func TestExternalCompletionCLIHelpAndValidation(t *testing.T) {
 		if code := run(badArgs, &out, &errOut); code != 2 || out.Len() != 0 || errOut.Len() == 0 {
 			t.Fatalf("%v: exit=%d out=%q err=%q", badArgs, code, out.String(), errOut.String())
 		}
+	}
+}
+
+func assertExternalCompletionRejectsParticipantEnv(t *testing.T, env externalCompletionCLIEnv, sha string) {
+	t.Helper()
+	cases := []struct {
+		name      string
+		tokenEnv  string
+		extraArgs []string
+	}{
+		{
+			name:     "grant env with ARTEL_TOKEN_FILE fallback",
+			tokenEnv: env.tokenPath,
+		},
+		{
+			name:     "grant env with XDG default owner token fallback",
+			tokenEnv: "",
+		},
+		{
+			name:      "grant env with explicit --token-file mixed credentials",
+			tokenEnv:  "",
+			extraArgs: []string{"--token-file", env.tokenPath},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", env.coordGrantPath)
+			t.Setenv("ARTEL_TOKEN_FILE", tc.tokenEnv)
+			t.Setenv("XDG_CONFIG_HOME", env.xdgConfigHome)
+			t.Setenv("HOME", env.base)
+			var outBuf, errBuf bytes.Buffer
+			args := append([]string{
+				"requests", "external-completion",
+				"--endpoint", env.endpoint,
+				"--request", env.requestID,
+				"--revision", sha,
+			}, tc.extraArgs...)
+			if code := run(args, &outBuf, &errBuf); code != 2 || outBuf.Len() != 0 || !strings.Contains(errBuf.String(), "ARTEL_REQUEST_CREDENTIAL_FILE") {
+				t.Fatalf("got exit=%d out=%q err=%q, want exit 2 rejecting ARTEL_REQUEST_CREDENTIAL_FILE", code, outBuf.String(), errBuf.String())
+			}
+		})
+	}
+
+	// Verify none of the rejected participant-env calls wrote an external completion.
+	checkJSON, _ := env.callOwner(t, 0, "stats", "request", "--request", env.requestID)
+	var checkRep store.RequestMetricsReport
+	if err := json.Unmarshal([]byte(checkJSON), &checkRep); err != nil {
+		t.Fatal(err)
+	}
+	if checkRep.ExternalCompletion != nil {
+		t.Fatalf("rejected participant-env command mutated external_completion: %+v", checkRep.ExternalCompletion)
 	}
 }
 
@@ -215,8 +280,11 @@ func assertCLIStatsAfterExternalCompletion(t *testing.T, env externalCompletionC
 
 func TestExternalCompletionCLIAndStatsRequestJSONAndText(t *testing.T) {
 	env := setupExternalCompletionCLIEnv(t)
-	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", env.coordGrantPath)
+	shaNotInRepo := strings.Repeat("f", 40)
 
+	// Before recording: stats request JSON has external_completion: null, text shows Recorded: none and block.
+	// Read-only stats keeps ignoring ARTEL_REQUEST_CREDENTIAL_FILE when owner --token-file is supplied.
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", env.coordGrantPath)
 	beforeJSON, _ := env.callOwner(t, 0, "stats", "request", "--request", env.requestID)
 	var beforeRep store.RequestMetricsReport
 	if err := json.Unmarshal([]byte(beforeJSON), &beforeRep); err != nil {
@@ -228,7 +296,12 @@ func TestExternalCompletionCLIAndStatsRequestJSONAndText(t *testing.T) {
 	beforeText, _ := env.callOwner(t, 0, "stats", "request", "--request", env.requestID, "--format", "text")
 	assertContainsAll(t, "before text", beforeText, env.requestID, "state=in_progress", "blocked=1", "Blocked assignments:", "Recorded: none")
 
-	shaNotInRepo := strings.Repeat("f", 40)
+	// Participant env must be rejected fail-closed with exit 2 even when ARTEL_TOKEN_FILE, XDG, or --token-file is available.
+	assertExternalCompletionRejectsParticipantEnv(t, env, shaNotInRepo)
+
+	// Clear participant env for raw-participant-token HTTP 401 check and legitimate owner recording.
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	t.Setenv("ARTEL_TOKEN_FILE", "")
 	var outBuf, errBuf bytes.Buffer
 	if code := run([]string{
 		"requests", "external-completion",
@@ -266,4 +339,83 @@ func TestExternalCompletionCLIAndStatsRequestJSONAndText(t *testing.T) {
 	}
 
 	assertCLIStatsAfterExternalCompletion(t, env, shaNotInRepo, firstRec, beforeRep)
+}
+
+func TestExternalCompletionCLIReceiptMismatchRejected(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	base := t.TempDir()
+	priv := filepath.Join(base, "private")
+	if err := os.MkdirAll(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(priv, "owner.token")
+	if err := os.WriteFile(tokenPath, []byte(strings.Repeat("2", 64)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reqID := uuid.NewV4().String()
+	shaWanted := strings.Repeat("a", 40)
+	shaWrong := strings.Repeat("b", 40)
+	recordedAt := time.Now().UTC().Format(time.RFC3339Nano)
+
+	var serverReply domain.ExternalCompletion
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(serverReply)
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name     string
+		cliArgs  []string
+		replyRev string
+		replySrc domain.ExternalAssistanceSource
+	}{
+		{
+			name:     "mismatched revision",
+			cliArgs:  []string{"--revision", shaWanted},
+			replyRev: shaWrong,
+			replySrc: domain.ExternalAssistanceUnknown,
+		},
+		{
+			name:     "mismatched default unknown assistance source",
+			cliArgs:  []string{"--revision", shaWanted},
+			replyRev: shaWanted,
+			replySrc: domain.ExternalAssistanceHuman,
+		},
+		{
+			name:     "mismatched explicit assistance source",
+			cliArgs:  []string{"--revision", shaWanted, "--assistance-source", "initiator_agent"},
+			replyRev: shaWanted,
+			replySrc: domain.ExternalAssistanceUnknown,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			serverReply = domain.ExternalCompletion{
+				RequestID: reqID,
+				Claimed: domain.ExternalCompletionClaimed{
+					Revision:         tc.replyRev,
+					AssistanceSource: tc.replySrc,
+				},
+				Observed: domain.ExternalCompletionObserved{
+					RecordedAt:           recordedAt,
+					RecordedByCredential: domain.RequestOwner,
+				},
+			}
+			key := uuid.NewV4().String()
+			args := append([]string{
+				"requests", "external-completion",
+				"--endpoint", srv.URL,
+				"--token-file", tokenPath,
+				"--request", reqID,
+				"--request-id", key,
+			}, tc.cliArgs...)
+			var outBuf, errBuf bytes.Buffer
+			if code := run(args, &outBuf, &errBuf); code != 1 || outBuf.Len() != 0 || !strings.Contains(errBuf.String(), "invalid mutation receipt; retry with --request-id "+key) {
+				t.Fatalf("got exit=%d out=%q err=%q, want exit 1 with retry key %s", code, outBuf.String(), errBuf.String(), key)
+			}
+		})
+	}
 }

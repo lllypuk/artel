@@ -50,9 +50,11 @@ func runRequestExternalCompletion(args []string, out, errOut io.Writer) int {
 	payload := store.RecordExternalCompletionInput{
 		Revision: opts.revision,
 	}
+	expectedSource := domain.ExternalAssistanceUnknown
 	if opts.hasSource {
 		src := opts.assistanceSource
 		payload.AssistanceSource = &src
+		expectedSource = domain.ExternalAssistanceSource(src)
 	}
 
 	var record domain.ExternalCompletion
@@ -67,7 +69,9 @@ func runRequestExternalCompletion(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return resultFail(errOut, "requests", 1, formatExternalCompletionError(err, key))
 	}
-	if !validExternalCompletionRecord(opts.requestID, record) {
+	if !validExternalCompletionRecord(opts.requestID, record) ||
+		record.Claimed.Revision != opts.revision ||
+		record.Claimed.AssistanceSource != expectedSource {
 		return resultFail(errOut, "requests", 1, "invalid mutation receipt; retry with --request-id "+key)
 	}
 	return printCommittedResult(out, errOut, "requests", strings.TrimSpace(string(raw)), record.RequestID, key)
@@ -98,6 +102,9 @@ func parseExternalCompletionFlags(args []string, out io.Writer) (externalComplet
 		return opts, true, ""
 	} else if err != nil || fs.NArg() != 0 {
 		return opts, false, "invalid options"
+	}
+	if strings.TrimSpace(os.Getenv("ARTEL_REQUEST_CREDENTIAL_FILE")) != "" {
+		return opts, false, "owner credential required; ARTEL_REQUEST_CREDENTIAL_FILE is not permitted for external-completion"
 	}
 
 	var endpointSet, tokenSet bool
