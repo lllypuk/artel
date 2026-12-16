@@ -1,10 +1,12 @@
-"""Isolated PTY end-to-end acceptance for arteltui (Epic 9, step 1).
+"""Isolated PTY end-to-end acceptance for arteltui (Epic 9, steps 1 and 2a).
 
 Observed failures protected by this acceptance check (not observable via CLI tests):
 - Owner misses an open question or blocker in one project while another project is actively
   developing, or cannot see empty active projects alongside active/queued/collapsed-done work.
 - Owner loses their selected request in the feed when an external CLI answer removes an
-  attention item above it.
+  attention item above it, or when opening/closing the "Время и ревью" report.
+- Rendered "Время и ревью" metrics diverge from artelctl stats request / stats reviews on
+  multi-round revmux requests, requests without reviews, or active ongoing requests.
 - Control/escape sequences in untrusted request/question text leak raw ANSI/OSC to the PTY,
   or owner credentials leak into terminal output.
 - Exiting arteltui fails to restore raw TTY termios / alternate screen or interferes with
@@ -101,6 +103,53 @@ def run_turn():
                 sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
                 cli("move", "--card", role, "--state", "review",
                     "--expected-version", str(moved["version"]), "--revision", sha)
+        return
+
+    if mode == "revmux-2rounds":
+        if role == "coordinator":
+            reviews = cli("reviews")["items"]
+            if req["state"] == "todo":
+                cli("start")
+                cli("add-card", "--title", "Модуль отчёта")
+                return
+            card = cards[0]
+            if card["state"] == "review":
+                done_card = cli("move", "--card", card["id"], "--state", "done",
+                                "--expected-version", str(card["version"]), "--reason", "Принято на проверку")
+                cli("request-review", "--revision", done_card["revision"], "--verification", "make test",
+                    "--card-version", f'{done_card["id"]}@{done_card["version"]}')
+                return
+            if card["state"] == "done" and reviews:
+                latest = reviews[-1]
+                if latest["state"] == "failed":
+                    cli("move", "--card", card["id"], "--state", "development",
+                        "--expected-version", str(card["version"]), "--reason", "Доработать по ревью")
+                    return
+                if latest["state"] == "passed":
+                    cli("close", "--revision", latest["head_revision"], "--verification", "make check",
+                        "--summary", "Готов модуль с ревью",
+                        "--card-version", f'{card["id"]}@{card["version"]}')
+                    return
+            return
+        card = cli("card", "--card", role)
+        if card["state"] == "planned":
+            moved = cli("move", "--card", role, "--state", "development",
+                        "--expected-version", str(card["version"]))
+            Path("report.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "report.txt"])
+            subprocess.check_call(["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid",
+                                   "commit", "-qm", "v1"])
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            cli("move", "--card", role, "--state", "review",
+                "--expected-version", str(moved["version"]), "--revision", sha)
+        elif card["state"] == "development":
+            Path("report.txt").write_text("v2-fixed\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "report.txt"])
+            subprocess.check_call(["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid",
+                                   "commit", "-qm", "v2"])
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            cli("move", "--card", role, "--state", "review",
+                "--expected-version", str(card["version"]), "--revision", sha)
         return
 
     if mode == "alpha-active":
@@ -229,8 +278,9 @@ class TuiAcceptance:
         self.agent_script.write_text(FIXTURE_AGENT_CODE, encoding="utf-8")
         self.agent_script.chmod(0o700)
 
-        for name in ("private", "owner-home", "tmp", "coord-home", "dev-home"):
+        for name in ("private", "owner-home", "tmp", "coord-home", "dev-home", "bin", "revmux-config", "revmux-home"):
             (root / name).mkdir(mode=0o700)
+        self.revmux_bin = self._write_fake_revmux()
 
         self.env = {
             "PATH": "/usr/bin:/bin",
@@ -249,6 +299,105 @@ class TuiAcceptance:
             self.repos[slug] = repo
         self.projects = {}
         self.endpoint = ""
+
+    def _write_fake_revmux(self):
+        for tool_name in ("agy", "codex"):
+            stub = self.root / "bin" / tool_name
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o700)
+        script_path = self.root / "bin/fake-revmux"
+        script = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+def flag_val(prefix):
+    for a in argv:
+        if a.startswith(prefix):
+            return a[len(prefix):]
+    return ""
+
+task = flag_val("--task=")
+run_name = flag_val("--run=")
+tasks_dir = flag_val("--tasks-dir=")
+profile = flag_val("--profile=")
+
+if argv and argv[-1] == "config":
+    print(json.dumps({{"profiles": [
+        {{"name": "hybrid", "roster": [{{"executor": "agy"}}], "stages": [{{"executor": "codex"}}]}},
+        {{"name": "hybrid-final", "roster": [{{"executor": "agy"}}], "stages": [{{"executor": "codex"}}]}},
+    ]}}))
+    sys.exit(0)
+
+if argv and argv[-1] == "new":
+    task_dir = os.path.join(tasks_dir, task)
+    round_dir = os.path.join(task_dir, run_name)
+    input_dir = os.path.join(round_dir, "input")
+    os.makedirs(input_dir, exist_ok=True)
+    task_file = os.path.join(task_dir, "task.md")
+    created = ["round_dir", "input_dir"]
+    if not os.path.exists(task_file):
+        Path(task_file).write_text("# template\\n", encoding="utf-8")
+        created.extend(["task_dir", "task_file"])
+    print(json.dumps({{
+        "task_dir": task_dir, "task_file": task_file, "round_dir": round_dir,
+        "input_dir": input_dir, "scope": os.path.join(input_dir, "scope.md"),
+        "goal": os.path.join(input_dir, "goal.md"), "created": created,
+    }}))
+    sys.exit(0)
+
+round_dir = Path(tasks_dir) / task / run_name
+scope_path = str(round_dir / "input" / "scope.md")
+if run_name == "01-initial":
+    print(json.dumps({{
+        "scope": {{"task": task, "run": run_name, "scope_path": scope_path}},
+        "sources": {{
+            "expected": 2, "reported": 2, "degraded": [],
+            "agents": [
+                {{"name": "reviewer", "degraded": False, "tokens": 9000}},
+                {{"name": "adversarial", "degraded": False, "tokens": 3000}},
+            ],
+        }},
+        "findings": [{{"id": "maj-1", "file": "report.txt", "line": 1, "severity": "major", "confidence": 95,
+                       "title": "Fix v1", "body": "Update v1", "fix": "Set v2-fixed", "verdict": "confirmed",
+                       "sources": ["reviewer"], "lenses": ["bugs"]}}],
+        "open_questions": [],
+        "gate_passed": False,
+        "gating_count": 1,
+        "stats": {{
+            "started_at": "2026-12-15T12:00:00Z",
+            "finished_at": "2026-12-15T12:00:04.1Z",
+            "duration_ms": 4100,
+            "tokens": 12000,
+        }},
+    }}))
+    sys.exit(1)
+
+print(json.dumps({{
+    "scope": {{"task": task, "run": run_name, "scope_path": scope_path}},
+    "sources": {{
+        "expected": 2, "reported": 2, "degraded": [],
+        "agents": [
+            {{"name": "reviewer", "degraded": False, "tokens": 4500}},
+            {{"name": "adversarial", "degraded": False, "tokens": 2000}},
+        ],
+    }},
+    "findings": [],
+    "open_questions": [],
+    "gate_passed": True,
+    "gating_count": 0,
+    "stats": {{
+        "started_at": "2026-12-15T12:05:00Z",
+        "finished_at": "2026-12-15T12:05:02.3Z",
+        "duration_ms": 2300,
+        "tokens": 6500,
+    }},
+}}))
+sys.exit(0)
+"""
+        script_path.write_text(script, encoding="utf-8")
+        script_path.chmod(0o700)
+        return script_path
 
     def _init_repo(self, repo):
         subprocess.check_call(["git", "init", "-q"], cwd=repo, env=self.env, timeout=5)
@@ -312,12 +461,15 @@ class TuiAcceptance:
                 "delta": "Дельта",
             }
             for slug, name in names.items():
-                rec = self.cli("projects", "register", "--name", name, "--root", str(self.repos[slug]))
+                args = ["projects", "register", "--name", name, "--root", str(self.repos[slug])]
+                if slug == "beta":
+                    args.extend(["--review-mode", "revmux"])
+                rec = self.cli(*args)
                 self.projects[slug] = rec["id"]
 
-        def profile_pair(mode):
+        def profile_pair(mode, with_review=False):
             cmd = [sys.executable, "-B", str(self.agent_script), mode, str(self.hold_file)]
-            return {
+            prof = {
                 "coordinator": {
                     "command": cmd,
                     "home": str(self.root / "coord-home"),
@@ -330,19 +482,39 @@ class TuiAcceptance:
                     "model": "gemini-pro-orchestrator-neon",
                 },
             }
+            if with_review:
+                prof["review"] = {
+                    "binary": str(self.revmux_bin),
+                    "config_dir": str(self.root / "revmux-config"),
+                    "home": str(self.root / "revmux-home"),
+                    "path_dirs": [str(self.root / "bin"), str(Path(sys.executable).parent)],
+                    "timeout_seconds": 30,
+                    "initial_profile": "hybrid",
+                    "confirm_profile": "hybrid-final",
+                    "max_rounds": 3,
+                }
+            return prof
 
-        # Step 1: fast-complete one request in Project Alpha so DoneRequests has 1 entry with summary.
-        self._write_config({"alpha": profile_pair("done-fast")})
+        # Step 1: fast-complete one request without revmux (Alpha) and one with 2-round revmux + return (Beta).
+        self._write_config({
+            "alpha": profile_pair("done-fast"),
+            "beta": profile_pair("revmux-2rounds", with_review=True),
+        })
         with self.daemon(configured=True):
             done_req = self.cli("requests", "create", "--project", self.projects["alpha"],
                                 "--goal", "Подготовить базовый модуль")["id"]
             self.wait_until("alpha done request", lambda: self.cli("requests", "show", "--request", done_req)["state"] == "done")
             self.done_req = done_req
 
+            done_rev_req = self.cli("requests", "create", "--project", self.projects["beta"],
+                                    "--goal", "Проверить отчёт с ревью")["id"]
+            self.wait_until("beta 2-round revmux done request", lambda: self.cli("requests", "show", "--request", done_rev_req)["state"] == "done", timeout=30.0)
+            self.done_rev_req = done_rev_req
+
         # Step 2: configure live multi-project scenario.
         self._write_config({
             "alpha": profile_pair("alpha-active"),
-            "beta": profile_pair("beta-ask"),
+            "beta": profile_pair("beta-ask", with_review=True),
             "delta": profile_pair("block-setup"),
         })
 
@@ -414,10 +586,11 @@ class TuiAcceptance:
                             and "ток:н/д (неполн.)" in f
                             and "ОЧЕРЕДЬ (1)" in f
                             and "Вторая задача в очереди Альфы" in f
-                            and "▸ ЗАВЕРШЁННЫЕ (1)" in f
+                            and "▸ ЗАВЕРШЁННЫЕ (2)" in f
                         ),
                     )
                     assert "Подготовить базовый модуль" not in frame, "completed requests must be collapsed by default"
+                    assert "Проверить отчёт с ревью" not in frame, "completed requests must be collapsed by default"
 
                     # 2. Open question -> verify options & exact recommendation inside its section -> jump to request -> return preserving context.
                     screen.send("\r")
@@ -469,11 +642,15 @@ class TuiAcceptance:
                     screen.send("\x1b")
                     screen.wait_for("return to main from blocker", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
 
-                    # 4. Expand completed requests -> open completed request -> inspect summary -> return & collapse.
+                    # 4. Expand completed requests -> inspect both "Время и ревью" reports (2-round revmux + no-review) against CLI -> return & collapse.
+                    cli_done_req = self.cli("stats", "request", "--request", self.done_req)
+                    cli_done_rev_req = self.cli("stats", "request", "--request", self.done_rev_req)
+                    cli_done_rev_reviews = self.cli("stats", "reviews", "--request", self.done_rev_req)
+
                     screen.send("c")
-                    screen.wait_for("expanded completed section", lambda f: "▾ ЗАВЕРШЁННЫЕ (1)" in f and "Подготовить базовый модуль" in f)
+                    screen.wait_for("expanded completed section", lambda f: "▾ ЗАВЕРШЁННЫЕ (2)" in f and "Подготовить базовый модуль" in f and "Проверить отчёт с ревью" in f)
                     screen.send("G")
-                    screen.wait_for("completed request selected", lambda f: "> [Альфа] Подготовить базовый модуль" in f)
+                    screen.wait_for("no-review completed request selected", lambda f: "> [Альфа] Подготовить базовый модуль" in f)
                     screen.send("\r")
                     screen.wait_for(
                         "completed request summary",
@@ -483,10 +660,52 @@ class TuiAcceptance:
                             and "только локальная поставка" in f
                         ),
                     )
+                    # Open "Время и ревью" for no-review completed request via 't' and verify CLI parity.
+                    want_no_rev_acp_tok = cli_done_req["usage"]["total_tokens"]["total"]
+                    screen.send("t")
+                    screen.wait_for(
+                        "no-review Время и ревью report matching CLI",
+                        lambda f: (
+                            "ВРЕМЯ И РЕВЬЮ" in f
+                            and f"Токены ACP: {want_no_rev_acp_tok}" in f
+                            and "Токены revmux (отдельно): — (0 раундов)" in f
+                            and "Внешнее ревью: не требуется · раундов: 0" in f
+                            and "Работа ACP (без ревью):" in f
+                        ),
+                    )
                     screen.send("\x1b")
-                    screen.wait_for("back to main before collapse", lambda f: "▾ ЗАВЕРШЁННЫЕ (1)" in f)
+                    screen.wait_for("return from no-review report to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Готов базовый модуль" in f)
+                    screen.send("\x1b")
+                    screen.wait_for("back to main preserving no-review done selection", lambda f: "> [Альфа] Подготовить базовый модуль" in f)
+
+                    # Move up to 2-round revmux completed request, open ViewRequest -> 't' -> verify full single-screen CLI parity.
+                    screen.send("\x1b[A")
+                    screen.wait_for("revmux completed request selected", lambda f: "> [Бета] Проверить отчёт с ревью" in f)
+                    screen.send("\r")
+                    screen.wait_for("revmux request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Готов модуль с ревью" in f)
+                    want_rev_acp_tok = cli_done_rev_req["usage"]["total_tokens"]["total"]
+                    want_rev_revmux_tok = cli_done_rev_reviews["revmux"]["tokens"]["total"]
+                    want_rework = cli_done_rev_req["quality"]["rework_returns"]
+                    screen.send("t")
+                    screen.wait_for(
+                        "2-round revmux Время и ревью single-screen CLI parity",
+                        lambda f: (
+                            "ВРЕМЯ И РЕВЬЮ" in f
+                            and f"Токены ACP: {want_rev_acp_tok}" in f
+                            and f"Токены revmux (отдельно): {want_rev_revmux_tok} (2/2 раунд.)" in f
+                            and f"всего возвратов в разработку {want_rework}" in f
+                            and "Раунд 1 (hybrid): есть замечания · блок. замечаний: 1" in f
+                            and "Между раундами 1 и 2 (ACP):" in f
+                            and "Раунд 2 (hybrid-final): пройдено · блок. замечаний: 0" in f
+                            and "После раунда 2 (ACP):" in f
+                        ),
+                    )
+                    screen.send("\x1b")
+                    screen.wait_for("return from revmux report to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Готов модуль с ревью" in f)
+                    screen.send("\x1b")
+                    screen.wait_for("back to main preserving revmux done selection", lambda f: "> [Бета] Проверить отчёт с ревью" in f)
                     screen.send("c")
-                    screen.wait_for("collapsed completed section again", lambda f: "▸ ЗАВЕРШЁННЫЕ (1)" in f)
+                    screen.wait_for("collapsed completed section again", lambda f: "▸ ЗАВЕРШЁННЫЕ (2)" in f)
 
                     # 5. Resize PTY to 58x18 and verify both attention counts remain visible without overflow.
                     set_pty_winsize(slave_fd, 18, 58)
@@ -519,6 +738,23 @@ class TuiAcceptance:
                         time.sleep(0.08)
                         screen.pump(0.05)
                     screen.wait_for("alpha active request selected", lambda f: "> [Альфа] Реализовать движок обработки" in f)
+
+                    # Also verify opening "Время и ревью" on an active ongoing request and returning without losing selection.
+                    screen.send("\r")
+                    screen.wait_for("alpha active request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Реализовать движок обработки" in f)
+                    screen.send("t")
+                    screen.wait_for(
+                        "active ongoing request Время и ревью",
+                        lambda f: (
+                            "ВРЕМЯ И РЕВЬЮ" in f
+                            and "выполняется" in f
+                            and "Внешнее ревью: не требуется · раундов: 0" in f
+                        ),
+                    )
+                    screen.send("\x1b")
+                    screen.wait_for("back from active report to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Реализовать движок обработки" in f)
+                    screen.send("\x1b")
+                    screen.wait_for("back from active ViewRequest preserving alpha selection", lambda f: "> [Альфа] Реализовать движок обработки" in f)
 
                     self.cli("requests", "answer", "--request", self.beta_ask,
                              "--decision", beta_dec_id, "--choice", "Компактный JSON")

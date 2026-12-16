@@ -63,6 +63,7 @@ type Client struct {
 	decisionScanAfter map[string]int64
 	channelTails      map[string]*channelTailState
 	doneRequestCache  map[string]RequestDetail
+	doneReportCache   map[string]RequestReportDetail
 }
 
 // NewClient constructs a validated read-only HTTP client for a loopback arteld.
@@ -93,6 +94,7 @@ func NewClient(endpoint, token string) (*Client, error) {
 		decisionScanAfter: make(map[string]int64),
 		channelTails:      make(map[string]*channelTailState),
 		doneRequestCache:  make(map[string]RequestDetail),
+		doneReportCache:   make(map[string]RequestReportDetail),
 	}, nil
 }
 
@@ -263,6 +265,34 @@ func (c *Client) RequestMetrics(ctx context.Context, requestID string) (store.Re
 	}
 	err := c.getJSON(ctx, "/v1/stats/requests/"+requestID, &rep)
 	return rep, err
+}
+
+// RequestReviewsMetrics fetches per-round revmux telemetry and non-overlapping
+// ACP intervals for one request via GET /v1/stats/requests/{id}/reviews.
+func (c *Client) RequestReviewsMetrics(ctx context.Context, requestID string) (store.RequestReviewsMetricsReport, error) {
+	var rep store.RequestReviewsMetricsReport
+	if !isCanonicalUUID(requestID) {
+		return rep, fmt.Errorf("%w: invalid request id", ErrUnavailable)
+	}
+	if err := c.getJSON(ctx, "/v1/stats/requests/"+requestID+"/reviews", &rep); err != nil {
+		return store.RequestReviewsMetricsReport{}, err
+	}
+	if _, err := time.Parse(time.RFC3339Nano, rep.Window.AsOf); err != nil {
+		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: invalid reviews timestamp", ErrUnavailable)
+	}
+	if rep.Rounds == nil || rep.ACP.Intervals == nil {
+		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: incomplete reviews report", ErrUnavailable)
+	}
+	if rep.RequestID != "" && rep.RequestID != requestID {
+		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: mismatched reviews request id", ErrUnavailable)
+	}
+	sec := c.secret()
+	for i := range rep.Rounds {
+		rep.Rounds[i].Profile = RedactSecret(rep.Rounds[i].Profile, sec)
+		rep.Rounds[i].RevmuxTask = RedactSecret(rep.Rounds[i].RevmuxTask, sec)
+		rep.Rounds[i].RevmuxRun = RedactSecret(rep.Rounds[i].RevmuxRun, sec)
+	}
+	return rep, nil
 }
 
 // GetRequest fetches one work request record by ID.

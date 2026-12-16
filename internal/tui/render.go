@@ -95,6 +95,8 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 		body = renderAttentionDetailBody(s, cur, width, bodyHeight)
 	case ViewRequest:
 		body = renderRequestDetailBody(s, cur, width, bodyHeight)
+	case ViewRequestReport:
+		body = renderRequestReportBody(s, cur, width, bodyHeight)
 	default:
 		body = renderMainBody(s, width, bodyHeight)
 	}
@@ -223,7 +225,9 @@ func renderFooter(s *State) styledLine {
 				extra = " · o вопрос/блок"
 			}
 		}
-		return styledLine{text: " ↑/↓ прокрутка" + extra + " · Esc назад · r обновить · q выход", style: ansiReverse}
+		return styledLine{text: " ↑/↓ прокрутка · t/Enter время и ревью" + extra + " · Esc назад · r обновить · q выход", style: ansiReverse}
+	case ViewRequestReport:
+		return styledLine{text: " ↑/↓ прокрутка · Esc назад к запросу · r обновить · ? справка · q выход", style: ansiReverse}
 	default:
 		return styledLine{text: " ↑/↓ выбор · Tab внимание/лента · Enter открыть · c завершённые · r обновить · ? справка · q выход", style: ansiReverse}
 	}
@@ -910,18 +914,19 @@ func appendRequestMetricsLines(lines []styledLine, d *RequestDetail, width int, 
 	}
 	m := d.Metrics
 	elapsed := m.Flow.OpenElapsedMS
-	if elapsed == nil {
+	if m.Flow.State == "done" || elapsed == nil {
 		elapsed = m.Flow.LeadTimeMS
 	}
 	tok := m.Usage.TotalTokens
 	tokStr := FormatTokens(tok.Total, tok.Total != nil, tok.MissingTurns > 0, tok.Overflow)
-	activeStr := FormatDurationMS(m.Effort.Total.TotalMS)
-	if m.Effort.Total.UnknownDurationTurns > 0 {
-		activeStr += " (неполн.)"
+	activeStr := formatEffortWallClock(m.Effort.Total)
+	if m.Effort.Total.TotalMS != nil && m.Effort.Total.WallClockActiveMS != nil && *m.Effort.Total.TotalMS > *m.Effort.Total.WallClockActiveMS {
+		activeStr += fmt.Sprintf(" (сумма ходов %s)", FormatReportDurationMS(m.Effort.Total.TotalMS))
 	}
-	summary := fmt.Sprintf("Время: %s · Активно: %s · Ходы ACP: %d · Токены: %s",
-		FormatDurationMS(elapsed), activeStr, m.Usage.ACPTurns, tokStr)
+	summary := fmt.Sprintf("Время: %s · Активно ACP: %s · Ходы ACP: %d · Токены: %s",
+		FormatReportDurationMS(elapsed), activeStr, m.Usage.ACPTurns, tokStr)
 	lines = appendWrappedSection(lines, "Метрики:", summary, width, "", secret)
+	lines = append(lines, styledLine{text: "  Отчёт «Время и ревью»: нажмите t или Enter", style: ansiCyan})
 	if len(m.Live.Running) > 0 {
 		r := m.Live.Running[0]
 		liveText := fmt.Sprintf("%s (%s) · %s", formatAgentSpec(r.Role, r.Adapter, r.ConfiguredModel), r.TurnPhase, FormatDurationMS(r.ElapsedMS))
@@ -1099,6 +1104,7 @@ func renderHelpBody(width, bodyHeight int) []styledLine {
 		"В деталях вопроса / блокировки / запроса:",
 		"  ↑ / ↓ или PgUp/Dn  — прокрутка содержимого",
 		"  Enter или d        — из вопроса/блокировки перейти в детали запроса",
+		"  t или Enter        — из деталей запроса открыть отчёт «Время и ревью»",
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
 		"  Esc или Backspace  — вернуться назад с сохранением контекста",
 		"",

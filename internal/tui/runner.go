@@ -13,6 +13,7 @@ import (
 const (
 	maxAutoMetricsRetries = 3
 	baseMetricsRetryDelay = 5 * time.Second
+	maxRunnerTrackEntries = 256
 )
 
 // RunConfig tunes refresh cadence for the interactive TUI loop.
@@ -29,16 +30,24 @@ type overviewResult struct {
 type detailResult struct {
 	seq            uint64
 	fetchedMetrics bool
+	fetchedReviews bool
 	attention      *AttentionDetail
 	request        *RequestDetail
+	report         *RequestReportDetail
 }
 
 type pendingDetailAction struct {
 	action            Action
 	force             bool
 	includeMetrics    bool
+	includeReviews    bool
 	prevMetrics       *store.RequestMetricsReport
 	prevMetricsFailed bool
+	prevMetricsError  string
+	prevMetricsStale  bool
+	prevReviews       *store.RequestReviewsMetricsReport
+	prevReviewsError  string
+	prevReviewsStale  bool
 }
 
 type runner struct {
@@ -198,6 +207,10 @@ func actionTargetKey(action Action) string {
 		if action.RequestID != "" {
 			return "req:" + action.RequestID
 		}
+	case ViewRequestReport:
+		if action.RequestID != "" {
+			return "report:" + action.RequestID
+		}
 	}
 	return ""
 }
@@ -219,7 +232,7 @@ func (r *runner) currentFingerprintForAction(action Action) string {
 		if action.Attention != nil {
 			return attentionMaterialFingerprint(r.state.Snapshot, *action.Attention)
 		}
-	case ViewRequest:
+	case ViewRequest, ViewRequestReport:
 		if action.RequestID != "" {
 			return requestMaterialFingerprint(r.state.Snapshot, action.RequestID)
 		}
@@ -250,6 +263,7 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 		if r.detailPending != nil {
 			next.force = next.force || r.detailPending.force
 			next.includeMetrics = next.includeMetrics || r.detailPending.includeMetrics
+			next.includeReviews = next.includeReviews || r.detailPending.includeReviews
 		}
 		r.detailPending = &next
 		return
@@ -265,7 +279,11 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 	r.loadingFingerprint = fp
 	detCtx, cancel := context.WithCancel(r.ctx)
 	r.detailCancel = cancel
+	r.launchDetailFetch(detCtx, seq, next)
+}
 
+func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pendingDetailAction) {
+	action := next.action
 	switch action.View {
 	case ViewAttention:
 		item := *action.Attention
@@ -284,15 +302,10 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 	case ViewRequest:
 		reqID := action.RequestID
 		pName := r.state.findProjectNameByRequest(reqID)
-		var prevCopy *store.RequestMetricsReport
-		if next.prevMetrics != nil {
-			m := *next.prevMetrics
-			prevCopy = &m
-		}
 		opts := FetchRequestDetailOptions{
 			Force:             next.force,
 			IncludeMetrics:    next.includeMetrics,
-			PrevMetrics:       prevCopy,
+			PrevMetrics:       cloneMetricsReport(next.prevMetrics),
 			PrevMetricsFailed: next.prevMetricsFailed,
 		}
 		go func() {
@@ -302,7 +315,52 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 			case <-detCtx.Done():
 			}
 		}()
+	case ViewRequestReport:
+		reqID := action.RequestID
+		pName, goal := r.reportContextForRequest(reqID)
+		opts := FetchRequestReportOptions{
+			Force:            next.force,
+			IncludeMetrics:   next.includeMetrics,
+			IncludeReviews:   next.includeReviews,
+			PrevMetrics:      cloneMetricsReport(next.prevMetrics),
+			PrevMetricsError: next.prevMetricsError,
+			PrevMetricsStale: next.prevMetricsStale,
+			PrevReviews:      cloneReviewsReport(next.prevReviews),
+			PrevReviewsError: next.prevReviewsError,
+			PrevReviewsStale: next.prevReviewsStale,
+		}
+		go func() {
+			det := r.client.FetchRequestReportWithOptions(detCtx, reqID, pName, goal, opts)
+			select {
+			case r.detailCh <- detailResult{
+				seq:            seq,
+				fetchedMetrics: opts.IncludeMetrics,
+				fetchedReviews: opts.IncludeReviews,
+				report:         &det,
+			}:
+			case <-detCtx.Done():
+			}
+		}()
 	}
+}
+
+func (r *runner) reportContextForRequest(requestID string) (projectName, goal string) {
+	if cur := r.state.CurrentView(); cur.Kind == ViewRequestReport && cur.Report != nil && cur.Report.RequestID == requestID {
+		projectName = cur.Report.ProjectName
+		goal = cur.Report.RequestGoal
+	}
+	if row, ok := r.state.findRequestRow(requestID); ok {
+		if projectName == "" {
+			projectName = row.ProjectName
+		}
+		if goal == "" {
+			goal = row.Goal
+		}
+	}
+	if projectName == "" {
+		projectName = r.state.findProjectNameByRequest(requestID)
+	}
+	return projectName, goal
 }
 
 func (r *runner) refreshOpenDetail(manual bool) {
@@ -312,6 +370,8 @@ func (r *runner) refreshOpenDetail(manual bool) {
 		r.refreshOpenAttentionDetail(cur.Attention, manual)
 	case ViewRequest:
 		r.refreshOpenRequestDetail(cur.Request, manual)
+	case ViewRequestReport:
+		r.refreshOpenRequestReport(cur.Report, manual)
 	default:
 		if r.detailInFlight {
 			r.cancelDetailFetch()
@@ -411,6 +471,65 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 	}
 	r.startDetailFetch(pendingDetailAction{
 		action: act, includeMetrics: wantMetrics, prevMetrics: req.Metrics, prevMetricsFailed: req.MetricsFailed,
+	})
+}
+
+func reportNeedsMetricsRefresh(rep *RequestReportDetail, fpChanged bool) bool {
+	return !rep.Loaded || fpChanged || rep.Metrics == nil || rep.MetricsError != "" || rep.finalMetricsPending()
+}
+
+func reportNeedsReviewsRefresh(rep *RequestReportDetail, fpChanged bool) bool {
+	return !rep.Loaded || fpChanged || rep.Reviews == nil || rep.ReviewsError != "" || rep.finalReviewsPending()
+}
+
+func (r *runner) reportRetryAllowed(target string, rep *RequestReportDetail, fpChanged bool) bool {
+	if fpChanged || !rep.Loaded {
+		return true
+	}
+	return r.metricsRetryCount[target] < maxAutoMetricsRetries && !time.Now().Before(r.metricsRetryAfter[target])
+}
+
+func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool) {
+	if rep == nil {
+		return
+	}
+	act := Action{Kind: ActionFetchDetail, View: ViewRequestReport, RequestID: rep.RequestID}
+	target := actionTargetKey(act)
+	if manual {
+		delete(r.metricsRetryCount, target)
+		delete(r.metricsRetryAfter, target)
+		r.startDetailFetch(pendingDetailAction{
+			action:         act,
+			force:          true,
+			includeMetrics: true,
+			includeReviews: true,
+		})
+		return
+	}
+	fp := requestMaterialFingerprint(r.state.Snapshot, rep.RequestID)
+	fpChanged := r.detailFingerprint(target) != fp
+	if fpChanged {
+		delete(r.metricsRetryCount, target)
+		delete(r.metricsRetryAfter, target)
+	}
+	if !rep.Loaded && r.detailInFlight && r.detailTarget == target && !fpChanged {
+		return
+	}
+	needMetrics := reportNeedsMetricsRefresh(rep, fpChanged)
+	needReviews := reportNeedsReviewsRefresh(rep, fpChanged)
+	if (!needMetrics && !needReviews) || !r.reportRetryAllowed(target, rep, fpChanged) {
+		return
+	}
+	r.startDetailFetch(pendingDetailAction{
+		action:           act,
+		includeMetrics:   needMetrics,
+		includeReviews:   needReviews,
+		prevMetrics:      rep.Metrics,
+		prevMetricsError: rep.MetricsError,
+		prevMetricsStale: rep.MetricsStale,
+		prevReviews:      rep.Reviews,
+		prevReviewsError: rep.ReviewsError,
+		prevReviewsStale: rep.ReviewsStale,
 	})
 }
 
@@ -518,6 +637,52 @@ func (r *runner) recordMetricsRetryResult(req *RequestDetail, fetchedMetrics boo
 	}
 }
 
+func (r *runner) recordReportRetryResult(rep *RequestReportDetail, fetchedMetrics, fetchedReviews bool) {
+	if rep == nil || (!fetchedMetrics && !fetchedReviews) {
+		return
+	}
+	target := "report:" + rep.RequestID
+	if rep.Metrics != nil && rep.MetricsError == "" &&
+		rep.Reviews != nil && rep.ReviewsError == "" &&
+		!rep.finalReportPending() {
+		delete(r.metricsRetryCount, target)
+		delete(r.metricsRetryAfter, target)
+		return
+	}
+	if rep.MetricsError != "" || rep.ReviewsError != "" || rep.finalReportPending() {
+		cnt := r.metricsRetryCount[target] + 1
+		r.metricsRetryCount[target] = cnt
+		delay := r.metricsRetryDelay
+		for i := 1; i < cnt; i++ {
+			delay *= 3
+		}
+		r.metricsRetryAfter[target] = time.Now().Add(delay)
+	}
+}
+
+func (r *runner) pruneTrackingMaps(keepTarget string) {
+	if len(r.detailFingerprints) <= maxRunnerTrackEntries &&
+		len(r.metricsRetryCount) <= maxRunnerTrackEntries &&
+		len(r.metricsRetryAfter) <= maxRunnerTrackEntries {
+		return
+	}
+	nextFP := make(map[string]string, 1)
+	if v, ok := r.detailFingerprints[keepTarget]; ok && keepTarget != "" {
+		nextFP[keepTarget] = v
+	}
+	nextCnt := make(map[string]int, 1)
+	if v, ok := r.metricsRetryCount[keepTarget]; ok && keepTarget != "" {
+		nextCnt[keepTarget] = v
+	}
+	nextAfter := make(map[string]time.Time, 1)
+	if v, ok := r.metricsRetryAfter[keepTarget]; ok && keepTarget != "" {
+		nextAfter[keepTarget] = v
+	}
+	r.detailFingerprints = nextFP
+	r.metricsRetryCount = nextCnt
+	r.metricsRetryAfter = nextAfter
+}
+
 func (r *runner) handleDetailResult(det detailResult) error {
 	if det.seq != r.detailSeq {
 		return nil
@@ -544,6 +709,12 @@ func (r *runner) handleDetailResult(det detailResult) error {
 		r.recordMetricsRetryResult(det.request, det.fetchedMetrics)
 		r.state.ApplyRequestDetail(*det.request)
 	}
+	if det.report != nil {
+		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		r.recordReportRetryResult(det.report, det.fetchedMetrics, det.fetchedReviews)
+		r.state.ApplyRequestReport(*det.report)
+	}
+	r.pruneTrackingMaps(r.detailTarget)
 	if err := r.renderNow(); err != nil {
 		return err
 	}
@@ -566,7 +737,12 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 		r.startOverviewFetch()
 		r.refreshOpenDetail(true)
 	case ActionFetchDetail:
-		r.startDetailFetch(pendingDetailAction{action: action, force: action.View == ViewAttention, includeMetrics: true})
+		r.startDetailFetch(pendingDetailAction{
+			action:         action,
+			force:          action.View == ViewAttention,
+			includeMetrics: true,
+			includeReviews: action.View == ViewRequestReport,
+		})
 	default:
 		if r.state.CurrentView().Kind == ViewMain && prevView != ViewMain {
 			r.cancelDetailFetch()

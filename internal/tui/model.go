@@ -31,10 +31,11 @@ const (
 type ViewKind string
 
 const (
-	ViewMain      ViewKind = "main"
-	ViewAttention ViewKind = "attention"
-	ViewRequest   ViewKind = "request"
-	ViewHelp      ViewKind = "help"
+	ViewMain          ViewKind = "main"
+	ViewAttention     ViewKind = "attention"
+	ViewRequest       ViewKind = "request"
+	ViewRequestReport ViewKind = "request_report"
+	ViewHelp          ViewKind = "help"
 )
 
 // KeyCode represents a decoded terminal key press.
@@ -232,6 +233,7 @@ type ViewFrame struct {
 	Scroll    int
 	Attention *AttentionDetail
 	Request   *RequestDetail
+	Report    *RequestReportDetail
 }
 
 // SelectableRow maps a visible cursor position in ViewMain to a stable identity.
@@ -405,6 +407,19 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 				frame.Request.ProjectName = pname
 			}
 		}
+		if frame.Kind == ViewRequestReport && frame.Report != nil {
+			if row, ok := s.findRequestRow(frame.Report.RequestID); ok {
+				if row.ProjectName != "" {
+					frame.Report.ProjectName = row.ProjectName
+				}
+				if frame.Report.RequestGoal == "" && row.Goal != "" {
+					frame.Report.RequestGoal = row.Goal
+				}
+				syncRequestReportLiveTimers(frame.Report, row)
+			} else if pname := s.findProjectNameByRequest(frame.Report.RequestID); pname != "" {
+				frame.Report.ProjectName = pname
+			}
+		}
 	}
 }
 
@@ -423,17 +438,35 @@ func syncRequestDetailLiveTimers(d *RequestDetail, row RequestRow) {
 	if d == nil || !d.Loaded || d.Metrics == nil {
 		return
 	}
-	if row.State != "done" && row.ElapsedMS != nil {
+	if row.State != "done" && d.Metrics.Flow.State != "done" && row.ElapsedMS != nil {
 		v := *row.ElapsedMS
 		d.Metrics.Flow.OpenElapsedMS = &v
 	}
-	if row.ActiveMS != nil {
-		v := *row.ActiveMS
-		d.Metrics.Effort.Total.TotalMS = &v
-	}
+	// Do not overwrite Effort.Total.TotalMS or WallClockActiveMS from overview
+	// row.ActiveMS because overview sums turn durations without de-overlapping.
 	if row.RunningElapsedMS != nil && len(d.Metrics.Live.Running) > 0 {
+		running := make([]store.LiveRunningItem, len(d.Metrics.Live.Running))
+		copy(running, d.Metrics.Live.Running)
 		v := *row.RunningElapsedMS
-		d.Metrics.Live.Running[0].ElapsedMS = &v
+		running[0].ElapsedMS = &v
+		d.Metrics.Live.Running = running
+	}
+}
+
+func syncRequestReportLiveTimers(rep *RequestReportDetail, row RequestRow) {
+	if rep == nil || !rep.Loaded || rep.Metrics == nil || rep.MetricsStale {
+		return
+	}
+	if row.State != "done" && rep.Metrics.Flow.State != "done" && row.ElapsedMS != nil {
+		v := *row.ElapsedMS
+		rep.Metrics.Flow.OpenElapsedMS = &v
+	}
+	if row.RunningElapsedMS != nil && len(rep.Metrics.Live.Running) > 0 {
+		running := make([]store.LiveRunningItem, len(rep.Metrics.Live.Running))
+		copy(running, rep.Metrics.Live.Running)
+		v := *row.RunningElapsedMS
+		running[0].ElapsedMS = &v
+		rep.Metrics.Live.Running = running
 	}
 }
 
@@ -579,6 +612,18 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 	}
 }
 
+// ApplyRequestReport updates any matching open ViewRequestReport frame in place,
+// preserving stats request and stats reviews independently on partial errors.
+func (s *State) ApplyRequestReport(detail RequestReportDetail) {
+	for i := range s.Views {
+		frame := &s.Views[i]
+		if frame.Kind != ViewRequestReport || frame.Report == nil || frame.Report.RequestID != detail.RequestID {
+			continue
+		}
+		frame.Report = mergeRequestReportFrame(frame.Report, detail)
+	}
+}
+
 func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *RequestDetail {
 	if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
 		prev.RefreshError = detail.LoadError
@@ -678,6 +723,8 @@ func (s *State) HandleKey(k Key, pageHeight int) Action {
 		return s.handleAttentionKey(k, pageHeight)
 	case ViewRequest:
 		return s.handleRequestKey(k, pageHeight)
+	case ViewRequestReport:
+		return s.handleRequestReportKey(k, pageHeight)
 	default:
 		return Action{Kind: ActionNone}
 	}
@@ -817,6 +864,10 @@ func (s *State) refreshActionForCurrentView() Action {
 		if cur.Request != nil && cur.Request.RequestID != "" {
 			return Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: cur.Request.RequestID}
 		}
+	case ViewRequestReport:
+		if cur.Report != nil && cur.Report.RequestID != "" {
+			return Action{Kind: ActionFetchDetail, View: ViewRequestReport, RequestID: cur.Report.RequestID}
+		}
 	}
 	return Action{Kind: ActionNone}
 }
@@ -867,8 +918,45 @@ func (s *State) handleRequestKey(k Key, pageHeight int) Action {
 	if applyDetailScrollKey(cur, k, pageHeight) {
 		return Action{Kind: ActionNone}
 	}
+	if k.Code == KeyEnter || matchRune(k, "tTеЕ") {
+		return s.openRequestReport(cur)
+	}
 	if matchRune(k, "oOщЩ") {
 		return s.openAttentionFromRequest(cur)
+	}
+	return Action{Kind: ActionNone}
+}
+
+func (s *State) openRequestReport(cur *ViewFrame) Action {
+	if cur.Request == nil || cur.Request.RequestID == "" {
+		return Action{Kind: ActionNone}
+	}
+	reqID := cur.Request.RequestID
+	goal := ""
+	if cur.Request.Request != nil {
+		goal = cur.Request.Request.Goal
+	} else if row, ok := s.findRequestRow(reqID); ok {
+		goal = row.Goal
+	}
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewRequestReport,
+		Report: &RequestReportDetail{
+			RequestID:   reqID,
+			ProjectName: cur.Request.ProjectName,
+			RequestGoal: goal,
+		},
+	})
+	return Action{Kind: ActionFetchDetail, View: ViewRequestReport, RequestID: reqID}
+}
+
+func (s *State) handleRequestReportKey(k Key, pageHeight int) Action {
+	cur := s.CurrentView()
+	if isBackKey(k) {
+		s.popView()
+		return s.refreshActionForCurrentView()
+	}
+	if applyDetailScrollKey(cur, k, pageHeight) {
+		return Action{Kind: ActionNone}
 	}
 	return Action{Kind: ActionNone}
 }
