@@ -118,11 +118,15 @@ func (c *rpc) incoming(f frame) error {
 	return nil
 }
 
+type selectOption struct {
+	Value   string          `json:"value"`
+	Group   json.RawMessage `json:"group"`
+	Options json.RawMessage `json:"options"`
+}
 type selectValue struct {
-	Value   string `json:"value"`
-	Options []struct {
-		Value string `json:"value"`
-	} `json:"options"`
+	Group   json.RawMessage `json:"group"`
+	Value   string          `json:"value"`
+	Options []selectOption  `json:"options"`
 }
 type option struct {
 	ID       string        `json:"id"`
@@ -149,17 +153,60 @@ func (o option) offers(value string) bool {
 	}
 	return false
 }
-func (v selectValue) valid() bool {
-	if v.Value != "" {
-		return len(v.Options) == 0
+func (c selectOption) valid() bool {
+	return c.Value != "" && len(c.Group) == 0 && len(c.Options) == 0
+}
+
+func (v selectValue) groupID() (string, bool) {
+	if len(v.Group) == 0 {
+		return "", false
 	}
-	if len(v.Options) == 0 {
-		return false
+	var id string
+	if json.Unmarshal(v.Group, &id) != nil || id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+func (v selectValue) validFlat() bool {
+	return v.Value != "" && len(v.Group) == 0 && v.Options == nil
+}
+
+func (v selectValue) validGroup() (string, bool) {
+	id, ok := v.groupID()
+	if !ok || v.Value != "" || len(v.Options) == 0 {
+		return "", false
 	}
 	for _, child := range v.Options {
-		if child.Value == "" {
+		if !child.valid() {
+			return "", false
+		}
+	}
+	return id, true
+}
+
+func validSelectOptions(opts []selectValue) bool {
+	if len(opts) == 0 {
+		return false
+	}
+	if opts[0].validFlat() {
+		for _, v := range opts[1:] {
+			if !v.validFlat() {
+				return false
+			}
+		}
+		return true
+	}
+	seenGroups := make(map[string]struct{}, len(opts))
+	for _, v := range opts {
+		id, ok := v.validGroup()
+		if !ok {
 			return false
 		}
+		if _, dup := seenGroups[id]; dup {
+			return false
+		}
+		seenGroups[id] = struct{}{}
 	}
 	return true
 }
@@ -171,13 +218,8 @@ func (o option) valid() bool {
 	switch o.Type {
 	case "select":
 		cur, ok := o.Current.(string)
-		if !ok || cur == "" || len(o.Options) == 0 {
+		if !ok || cur == "" || !validSelectOptions(o.Options) {
 			return false
-		}
-		for _, v := range o.Options {
-			if !v.valid() {
-				return false
-			}
 		}
 		return o.offers(cur)
 	case "boolean":

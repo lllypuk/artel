@@ -71,6 +71,30 @@ def initial_options():
         return [{"id": "compaction", "type": "boolean", "currentValue": "true"}]
     if case_name == "malformed-duplicate-ids":
         return [mode_opt, {"id": "mode", "type": "boolean", "currentValue": True}]
+    if case_name == "malformed-group-non-string":
+        return [{"id": "mode", "type": "select", "currentValue": "auto", "options": [{"group": False, "options": [{"value": "auto"}]}]}]
+    if case_name == "malformed-group-missing":
+        return [{"id": "mode", "type": "select", "currentValue": "auto", "options": [{"options": [{"value": "auto"}]}]}]
+    if case_name == "malformed-group-empty":
+        return [{"id": "mode", "type": "select", "currentValue": "auto", "options": [{"group": "", "options": [{"value": "auto"}]}]}]
+    if case_name == "malformed-ambiguous-flat-with-group":
+        return [{"id": "mode", "type": "select", "currentValue": "auto", "options": [{"value": "auto", "group": "modes"}]}]
+    if case_name == "malformed-ambiguous-flat-with-options":
+        return [{"id": "mode", "type": "select", "currentValue": "auto", "options": [{"value": "auto", "options": []}]}]
+    if case_name == "malformed-mixed-flat-and-group":
+        return [{"id": "mode", "type": "select", "currentValue": "auto", "options": [
+            {"value": "auto"},
+            {"group": "modes", "options": [{"value": "manual"}]},
+        ]}]
+    if case_name == "malformed-duplicate-group-ids":
+        return [{"id": "mode", "type": "select", "currentValue": "auto", "options": [
+            {"group": "modes", "options": [{"value": "auto"}]},
+            {"group": "modes", "options": [{"value": "manual"}]},
+        ]}]
+    if case_name == "malformed-nested-group-child":
+        return [{"id": "mode", "type": "select", "currentValue": "auto", "options": [
+            {"group": "modes", "options": [{"value": "auto", "options": [{"value": "nested"}]}]},
+        ]}]
     if case_name == "model-value-unavailable":
         return [
             {"id": "model", "type": "select", "category": "model", "currentValue": "other", "options": [{"value": "other"}]},
@@ -196,6 +220,14 @@ func TestMissingModelOptionClassificationAndExclusions(t *testing.T) {
 		{name: "malformed-select-current-not-offered", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
 		{name: "malformed-boolean-non-bool", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
 		{name: "malformed-duplicate-ids", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
+		{name: "malformed-group-non-string", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
+		{name: "malformed-group-missing", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
+		{name: "malformed-group-empty", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
+		{name: "malformed-ambiguous-flat-with-group", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
+		{name: "malformed-ambiguous-flat-with-options", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
+		{name: "malformed-mixed-flat-and-group", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
+		{name: "malformed-duplicate-group-ids", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
+		{name: "malformed-nested-group-child", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
 		{name: "model-value-unavailable", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "model-category-value-unavailable", wantFailure: FailureConfig, wantErrSubstr: "configured engine value is unavailable"},
 		{name: "unusable-model-id-boolean", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
@@ -346,4 +378,119 @@ func TestMissingModelOptionNeverSetOnSetupTimeoutOrCancel(t *testing.T) {
 			t.Fatalf("unexpected setup cancel outcome: obs=%+v err=%v", obs, err)
 		}
 	})
+}
+
+func TestFinalizeSupervisedTurnMissingModelStatusCancelAndDeadline(t *testing.T) {
+	statusChan := func(raw string) <-chan pipeReadResult {
+		ch := make(chan pipeReadResult, 1)
+		ch <- pipeReadResult{data: []byte(raw)}
+		return ch
+	}
+	cases := []struct {
+		name          string
+		obs           TurnObservation
+		res           error
+		cleaned       bool
+		statusJSON    string
+		ctxErr        error
+		wantMissing   bool
+		wantRetryable bool
+		wantFailure   string
+		wantErrSubstr string
+	}{
+		{
+			name:          "permanent_exit_78_after_mode_only_disables_retry",
+			obs:           TurnObservation{FailureKind: FailureConfig, SetupMissingModelOption: true},
+			res:           errMissingModelOption,
+			cleaned:       true,
+			statusJSON:    `{"exit_code":78,"signaled":false}`,
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "code 78",
+		},
+		{
+			name:          "permanent_exit_1_after_mode_only_disables_retry",
+			obs:           TurnObservation{FailureKind: FailureConfig, SetupMissingModelOption: true},
+			res:           errMissingModelOption,
+			cleaned:       true,
+			statusJSON:    `{"exit_code":1,"signaled":false}`,
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "code 1",
+		},
+		{
+			name:        "malformed_supervisor_status_fails_closed",
+			obs:         TurnObservation{FailureKind: FailureConfig, SetupMissingModelOption: true},
+			res:         errMissingModelOption,
+			cleaned:     true,
+			statusJSON:  "not-json",
+			wantFailure: FailureConfig,
+		},
+		{
+			name:        "normal_forced_kill_preserves_missing_model_retry",
+			obs:         TurnObservation{FailureKind: FailureConfig, SetupMissingModelOption: true},
+			res:         errMissingModelOption,
+			cleaned:     true,
+			statusJSON:  `{"exit_code":-1,"signaled":true}`,
+			wantMissing: true,
+			wantFailure: FailureConfig,
+		},
+		{
+			name:        "normal_clean_eof_preserves_missing_model_retry",
+			obs:         TurnObservation{FailureKind: FailureConfig, SetupMissingModelOption: true},
+			res:         errMissingModelOption,
+			cleaned:     true,
+			statusJSON:  `{"exit_code":0,"signaled":false}`,
+			wantMissing: true,
+			wantFailure: FailureConfig,
+		},
+		{
+			name:        "cleanup_failure_clears_missing_model_retry",
+			obs:         TurnObservation{FailureKind: FailureConfig, SetupMissingModelOption: true},
+			res:         ErrCleanupPending,
+			cleaned:     false,
+			wantFailure: FailureConfig,
+		},
+		{
+			name:        "already_classified_missing_model_cleared_on_cancel",
+			obs:         TurnObservation{FailureKind: FailureConfig, SetupMissingModelOption: true},
+			res:         errMissingModelOption,
+			cleaned:     true,
+			statusJSON:  `{"exit_code":-1,"signaled":true}`,
+			ctxErr:      context.Canceled,
+			wantFailure: FailureConfig,
+		},
+		{
+			name:        "already_classified_missing_model_cleared_on_deadline",
+			obs:         TurnObservation{FailureKind: FailureConfig, SetupMissingModelOption: true},
+			res:         errMissingModelOption,
+			cleaned:     true,
+			statusJSON:  `{"exit_code":-1,"signaled":true}`,
+			ctxErr:      context.DeadlineExceeded,
+			wantFailure: FailureTimeout,
+		},
+		{
+			name:          "independent_tempfail_semantics_preserved",
+			obs:           TurnObservation{FailureKind: FailureInit, setupTransportClosed: true},
+			res:           errTransportClosed,
+			cleaned:       true,
+			statusJSON:    `{"exit_code":75,"signaled":false}`,
+			wantRetryable: true,
+			wantFailure:   FailureInit,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs, res := tc.obs, tc.res
+			var ch <-chan pipeReadResult
+			if tc.cleaned {
+				ch = statusChan(tc.statusJSON)
+			}
+			finalizeSupervisedTurn(&obs, &res, tc.cleaned, ch, tc.ctxErr)
+			if obs.SetupMissingModelOption != tc.wantMissing || obs.SetupRetryable != tc.wantRetryable || obs.FailureKind != tc.wantFailure {
+				t.Fatalf("unexpected finalized obs: got=%+v want(missing=%v retryable=%v failure=%q) err=%v", obs, tc.wantMissing, tc.wantRetryable, tc.wantFailure, res)
+			}
+			if tc.wantErrSubstr != "" && (res == nil || !strings.Contains(res.Error(), tc.wantErrSubstr)) {
+				t.Fatalf("err=%v want substring %q", res, tc.wantErrSubstr)
+			}
+		})
+	}
 }

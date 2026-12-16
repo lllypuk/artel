@@ -248,11 +248,22 @@ func reapDescendants() {
 
 func classifySupervisedSetupExit(obs *TurnObservation, result *error, statusRes pipeReadResult, ctxErr error) {
 	obs.SetupRetryable = false
-	if ctxErr != nil || obs.PromptStarted || !obs.setupTransportClosed || *result == nil || !errors.Is(*result, errTransportClosed) {
+	if ctxErr != nil || obs.PromptStarted || *result == nil {
+		obs.SetupMissingModelOption = false
 		return
 	}
 	var st supervisedStatus
-	if statusRes.err != nil || json.Unmarshal(statusRes.data, &st) != nil {
+	statusOK := statusRes.err == nil && json.Unmarshal(statusRes.data, &st) == nil
+	if obs.SetupMissingModelOption {
+		if !statusOK || (!st.Signaled && st.ExitCode != 0) {
+			obs.SetupMissingModelOption = false
+			if statusOK && !st.Signaled && st.ExitCode != 0 {
+				*result = fmt.Errorf("%w (adapter exited with code %d before prompt)", *result, st.ExitCode)
+			}
+		}
+		return
+	}
+	if !obs.setupTransportClosed || !errors.Is(*result, errTransportClosed) || !statusOK {
 		return
 	}
 	if !st.Signaled && st.ExitCode == SetupTempFailExitCode {
