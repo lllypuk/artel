@@ -14,16 +14,17 @@ import (
 )
 
 func TestCompletionRefresh(t *testing.T) {
-	for _, scenario := range []string{"request unavailable", "last turn running", "child retry", "help during completion"} {
+	for _, scenario := range []string{"request unavailable", "last turn running", "child retry", "help during completion", "manual retry"} {
 		t.Run(scenario, func(t *testing.T) {
 			const id = "22222222-2222-4222-8222-222222222222"
 			var requests, metrics atomic.Int32
+			var unavailable atomic.Bool
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				enc := json.NewEncoder(w)
 				switch r.URL.Path {
 				case "/acp/v1/requests/" + id:
-					if requests.Add(1) == 1 && scenario == "request unavailable" {
+					if (requests.Add(1) == 1 && scenario == "request unavailable") || unavailable.Load() {
 						http.Error(w, "unavailable", http.StatusServiceUnavailable)
 						return
 					}
@@ -74,14 +75,7 @@ func TestCompletionRefresh(t *testing.T) {
 					t.Fatal(err)
 				}
 				if r.detailInFlight {
-					select {
-					case result := <-r.detailCh:
-						if err := r.handleDetailResult(result); err != nil {
-							t.Fatal(err)
-						}
-					case <-time.After(3 * time.Second):
-						t.Fatal("detail timed out")
-					}
+					applyCompletionRead(t, &r)
 				}
 			}
 			checkSettledRequest(t, *st.CurrentView().Request)
@@ -90,7 +84,45 @@ func TestCompletionRefresh(t *testing.T) {
 			if metrics.Load() != before {
 				t.Fatal("settled metrics were not cached")
 			}
+			if scenario == "manual retry" {
+				checkManualRetry(t, &r, snap, &unavailable, &requests)
+			}
 		})
+	}
+}
+
+func checkManualRetry(t *testing.T, r *runner, snap OverviewSnapshot, unavailable *atomic.Bool, requests *atomic.Int32) {
+	t.Helper()
+	unavailable.Store(true)
+	r.refreshOpenDetail(true)
+	applyCompletionRead(t, r)
+	if d := r.state.CurrentView().Request; d.RefreshError == "" || d.Request == nil || d.Request.Result == nil {
+		t.Fatal("failed manual refresh should preserve the result and show an error")
+	}
+	unavailable.Store(false)
+	before := requests.Load()
+	if err := r.handleOverviewResult(overviewResult{snap: snap}); err != nil {
+		t.Fatal(err)
+	}
+	applyCompletionRead(t, r)
+	checkSettledRequest(t, *r.state.CurrentView().Request)
+	if requests.Load() != before+1 {
+		t.Fatal("retry must read the request from the daemon, not the pre-failure cache")
+	}
+}
+
+func applyCompletionRead(t *testing.T, r *runner) {
+	t.Helper()
+	if !r.detailInFlight {
+		t.Fatal("detail read skipped")
+	}
+	select {
+	case result := <-r.detailCh:
+		if err := r.handleDetailResult(result); err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("detail timed out")
 	}
 }
 

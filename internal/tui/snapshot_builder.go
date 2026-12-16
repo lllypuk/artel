@@ -514,10 +514,13 @@ func (c *Client) populateRequestDetailMetrics(ctx context.Context, requestID str
 // optionally preserves previously loaded RequestMetrics so partial child retries
 // or channel catch-up only re-scan history when crossing into completion.
 func (c *Client) FetchRequestDetailWithOptions(ctx context.Context, requestID, projectName string, opts FetchRequestDetailOptions) RequestDetail {
-	if !opts.Force {
-		if cached, ok := c.cachedDoneRequestDetail(requestID, projectName); ok {
-			return cached
-		}
+	if opts.Force {
+		// If a manual refresh fails, the next retry must reach the daemon.
+		c.mu.Lock()
+		delete(c.doneRequestCache, requestID)
+		c.mu.Unlock()
+	} else if cached, ok := c.cachedDoneRequestDetail(requestID, projectName); ok {
+		return cached
 	}
 	detail := RequestDetail{
 		RequestID:   requestID,

@@ -536,6 +536,10 @@ func (r *runner) handleDetailResult(det detailResult) error {
 	if det.request != nil {
 		if det.request.LoadError == "" {
 			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		} else if det.fetchedMetrics {
+			// A full read failed before metrics could be fetched. Retry even
+			// on an unchanged overview. Child-only retries keep their backoff.
+			delete(r.detailFingerprints, r.detailTarget)
 		}
 		r.recordMetricsRetryResult(det.request, det.fetchedMetrics)
 		r.state.ApplyRequestDetail(*det.request)
