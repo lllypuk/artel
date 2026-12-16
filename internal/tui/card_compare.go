@@ -32,6 +32,10 @@ type CardCompareDetail struct {
 	SelectedCardID        string
 	LastSelectedIndex     int
 	ensureSelectedVisible bool
+	selFirstLine          int
+	selLastLine           int
+	lastBodyHeight        int
+	hasSelBounds          bool
 }
 
 // FetchCardCompareOptions controls caching and independent endpoint reads for
@@ -300,6 +304,10 @@ func (c *Client) storeDoneCardCompare(d CardCompareDetail) {
 	d.SelectedCardID = ""
 	d.LastSelectedIndex = 0
 	d.ensureSelectedVisible = false
+	d.selFirstLine = 0
+	d.selLastLine = 0
+	d.lastBodyHeight = 0
+	d.hasSelBounds = false
 	c.doneCardCompareCache[d.RequestID] = d
 }
 
@@ -314,8 +322,10 @@ func (c *Client) FetchCardCompare(ctx context.Context, requestID, projectName, g
 }
 
 // FetchCardCompareWithOptions loads stats request and/or bounded card titles
-// independently, reusing settled done caches and preserving already-loaded
-// sections on partial failures.
+// independently, reusing settled done caches when Force is false and keeping
+// opts.Prev* for any skipped section. When an included section fails, it
+// reports the section error so mergeCardCompareFrame can retain previously
+// loaded state and mark it stale.
 func (c *Client) FetchCardCompareWithOptions(
 	ctx context.Context,
 	requestID, projectName, goal string,
@@ -389,6 +399,9 @@ func (c *Client) FetchCardCompareWithOptions(
 	return detail
 }
 
+// mergeCardCompareFrame reconciles a newly fetched CardCompareDetail onto prev,
+// retaining previously loaded metrics or titles with stale flags on failed
+// refreshes while preserving SelectedCardID and LastSelectedIndex.
 func mergeCardCompareFrame(prev *CardCompareDetail, detail CardCompareDetail) *CardCompareDetail {
 	if detail.ProjectName == "" {
 		detail.ProjectName = prev.ProjectName

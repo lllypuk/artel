@@ -234,6 +234,7 @@ type RequestDetail struct {
 type ViewFrame struct {
 	Kind        ViewKind
 	Scroll      int
+	scrollToEnd bool
 	Attention   *AttentionDetail
 	Request     *RequestDetail
 	Report      *RequestReportDetail
@@ -722,21 +723,31 @@ func isBackKey(k Key) bool {
 func applyDetailScrollKey(cur *ViewFrame, k Key, pageHeight int) bool {
 	switch {
 	case k.Code == KeyUp || matchRune(k, "k"):
+		cur.scrollToEnd = false
 		if cur.Scroll > 0 {
 			cur.Scroll--
 		}
 		return true
 	case k.Code == KeyDown || matchRune(k, "j"):
-		cur.Scroll++
+		if !cur.scrollToEnd {
+			cur.Scroll++
+		}
 		return true
 	case k.Code == KeyPageUp:
+		cur.scrollToEnd = false
 		cur.Scroll = max(0, cur.Scroll-max(1, pageHeight/2))
 		return true
 	case k.Code == KeyPageDown:
-		cur.Scroll += max(1, pageHeight/2)
+		if !cur.scrollToEnd {
+			cur.Scroll += max(1, pageHeight/2)
+		}
 		return true
-	case k.Code == KeyHome:
+	case k.Code == KeyHome || matchRune(k, "g"):
+		cur.scrollToEnd = false
 		cur.Scroll = 0
+		return true
+	case k.Code == KeyEnd || matchRune(k, "G"):
+		cur.scrollToEnd = true
 		return true
 	default:
 		return false
@@ -758,7 +769,9 @@ func (s *State) HandleKey(k Key, pageHeight int) Action {
 	if cur.Kind == ViewHelp {
 		if isBackKey(k) || k.Code == KeyEnter || matchRune(k, "?h") {
 			s.popView()
+			return Action{Kind: ActionNone}
 		}
+		applyDetailScrollKey(cur, k, pageHeight)
 		return Action{Kind: ActionNone}
 	}
 	if matchRune(k, "?") {
@@ -1069,17 +1082,6 @@ func (s *State) openCardCompareFromReport(cur *ViewFrame) Action {
 	return Action{Kind: ActionFetchDetail, View: ViewCardCompare, RequestID: rep.RequestID}
 }
 
-func applyCardCompareBoundaryScroll(cur *ViewFrame, k Key, pageHeight int) {
-	if applyDetailScrollKey(cur, k, pageHeight) {
-		return
-	}
-	if matchRune(k, "g") {
-		cur.Scroll = 0
-	} else if k.Code == KeyEnd || matchRune(k, "G") {
-		cur.Scroll += max(1, pageHeight*4)
-	}
-}
-
 func (s *State) handleCardCompareKey(k Key, pageHeight int) Action {
 	cur := s.CurrentView()
 	if isBackKey(k) {
@@ -1094,54 +1096,77 @@ func (s *State) handleCardCompareKey(k Key, pageHeight int) Action {
 		return Action{Kind: ActionNone}
 	}
 	if cc == nil || !cc.hasUsableMetrics() || len(cc.Metrics.Cards) <= 1 {
-		applyCardCompareBoundaryScroll(cur, k, pageHeight)
+		applyDetailScrollKey(cur, k, pageHeight)
 		return Action{Kind: ActionNone}
 	}
 	moveCardCompareSelection(cur, cc, k, pageHeight)
 	return Action{Kind: ActionNone}
 }
 
+func selectCardCompareIndex(cur *ViewFrame, cc *CardCompareDetail, nextIdx int) {
+	cc.SelectedCardID = cc.Metrics.Cards[nextIdx].CardID
+	cc.LastSelectedIndex = nextIdx
+	cc.ensureSelectedVisible = true
+	cc.hasSelBounds = false
+	cur.scrollToEnd = false
+}
+
+func stepCardCompareUp(cur *ViewFrame, cc *CardCompareDetail, k Key, idx, scrollDelta, cardDelta, pageHeight int) {
+	switch {
+	case cc.hasSelBounds && cur.Scroll > cc.selFirstLine:
+		cur.scrollToEnd = false
+		cur.Scroll = max(cc.selFirstLine, cur.Scroll-scrollDelta)
+	case idx > 0:
+		selectCardCompareIndex(cur, cc, max(0, idx-cardDelta))
+	default:
+		applyDetailScrollKey(cur, k, pageHeight)
+	}
+}
+
+func stepCardCompareDown(cur *ViewFrame, cc *CardCompareDetail, k Key, idx, total, bodyH, scrollDelta, cardDelta, pageHeight int) {
+	switch {
+	case cc.hasSelBounds && cc.selLastLine >= cur.Scroll+bodyH:
+		cur.scrollToEnd = false
+		maxSelTop := max(0, cc.selLastLine-bodyH+1)
+		cur.Scroll = min(maxSelTop, cur.Scroll+scrollDelta)
+	case idx < total-1:
+		selectCardCompareIndex(cur, cc, min(total-1, idx+cardDelta))
+	default:
+		applyDetailScrollKey(cur, k, pageHeight)
+	}
+}
+
 func moveCardCompareSelection(cur *ViewFrame, cc *CardCompareDetail, k Key, pageHeight int) {
 	cards := cc.Metrics.Cards
 	idx := cc.selectedCardIndex()
-	selectCard := func(nextIdx int) {
-		cc.SelectedCardID = cards[nextIdx].CardID
-		cc.LastSelectedIndex = nextIdx
-		cc.ensureSelectedVisible = true
+	bodyH := cc.lastBodyHeight
+	if bodyH < 1 {
+		bodyH = max(1, pageHeight-3)
 	}
-	step := max(1, pageHeight/4)
+	pageScrollStep := max(1, bodyH/2)
+	cardStep := max(1, pageHeight/4)
 	switch {
 	case k.Code == KeyUp || matchRune(k, "k"):
-		if idx > 0 {
-			selectCard(idx - 1)
-		} else {
-			applyCardCompareBoundaryScroll(cur, k, pageHeight)
-		}
+		stepCardCompareUp(cur, cc, k, idx, 1, 1, pageHeight)
 	case k.Code == KeyDown || matchRune(k, "j"):
-		if idx < len(cards)-1 {
-			selectCard(idx + 1)
-		} else {
-			applyCardCompareBoundaryScroll(cur, k, pageHeight)
-		}
+		stepCardCompareDown(cur, cc, k, idx, len(cards), bodyH, 1, 1, pageHeight)
 	case k.Code == KeyPageUp:
-		if idx > 0 {
-			selectCard(max(0, idx-step))
-		} else {
-			applyCardCompareBoundaryScroll(cur, k, pageHeight)
-		}
+		stepCardCompareUp(cur, cc, k, idx, pageScrollStep, cardStep, pageHeight)
 	case k.Code == KeyPageDown:
-		if idx < len(cards)-1 {
-			selectCard(min(len(cards)-1, idx+step))
-		} else {
-			applyCardCompareBoundaryScroll(cur, k, pageHeight)
-		}
+		stepCardCompareDown(cur, cc, k, idx, len(cards), bodyH, pageScrollStep, cardStep, pageHeight)
 	case k.Code == KeyHome || matchRune(k, "g"):
 		cc.SelectedCardID = cards[0].CardID
 		cc.LastSelectedIndex = 0
 		cur.Scroll = 0
+		cur.scrollToEnd = false
 		cc.ensureSelectedVisible = false
+		cc.hasSelBounds = false
 	case k.Code == KeyEnd || matchRune(k, "G"):
-		selectCard(len(cards) - 1)
+		cc.SelectedCardID = cards[len(cards)-1].CardID
+		cc.LastSelectedIndex = len(cards) - 1
+		cur.scrollToEnd = true
+		cc.ensureSelectedVisible = false
+		cc.hasSelBounds = false
 	}
 }
 
@@ -1189,7 +1214,7 @@ func (s *State) handleCardHistoryKey(k Key, pageHeight int) Action {
 		s.popView()
 		return s.refreshActionForCurrentView()
 	}
-	applyCardCompareBoundaryScroll(cur, k, pageHeight)
+	applyDetailScrollKey(cur, k, pageHeight)
 	return Action{Kind: ActionNone}
 }
 

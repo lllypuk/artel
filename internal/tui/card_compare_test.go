@@ -881,3 +881,276 @@ func TestCardCompareStaleResponseDroppedAfterEsc(t *testing.T) {
 		t.Fatalf("Run returned error: %v", err)
 	}
 }
+
+func makeTallCompareCardsFixture(asOf string) (*store.RequestMetricsReport, map[string]string) {
+	longTitleA := "Первая длинная карточка " + strings.Repeat("альфа ", 120)
+	longTitleB := "Вторая длинная карточка " + strings.Repeat("бета ", 140)
+	metrics := &store.RequestMetricsReport{
+		ProjectID: testProjID,
+		RequestID: testLiveReqID,
+		Window:    store.MetricsWindow{AsOf: asOf},
+		Flow:      store.RequestFlow{State: "in_progress"},
+		Cards: []store.RequestCardSummary{
+			{
+				CardID:                 testCardA,
+				State:                  "development",
+				StageTime:              makeStageMap(store.StageTimeMetric{TotalMS: ptrInt64(9_000), KnownCards: 1}, true),
+				QueueTimeInPeriod:      store.StageTimeMetric{TotalMS: ptrInt64(2_000), KnownCards: 1},
+				DependencyWaitInPeriod: store.StageTimeMetric{TotalMS: ptrInt64(0), KnownCards: 1},
+				Quality:                store.CardQualityMetrics{ReviewSubmissions: 2, ReviewReturns: 1, ReworkReturns: 2},
+				DeveloperEffort:        store.EffortMetric{ClaimedTurns: 2, KnownDurationTurns: 2, WallClockActiveMS: ptrInt64(41_000)},
+				Usage:                  store.UsageMetrics{ACPTurns: 2, TotalTokens: store.UsageCounter{Total: ptrInt64(7321), ReportedTurns: 2, TotalTurns: 2}},
+			},
+			{
+				CardID:                 testCardB,
+				State:                  "review",
+				DependsOn:              []string{testCardA},
+				StageTime:              makeStageMap(store.StageTimeMetric{TotalMS: ptrInt64(14_000), KnownCards: 1}, true),
+				QueueTimeInPeriod:      store.StageTimeMetric{TotalMS: ptrInt64(3_000), KnownCards: 1},
+				DependencyWaitInPeriod: store.StageTimeMetric{TotalMS: ptrInt64(12_000), KnownCards: 1},
+				Quality:                store.CardQualityMetrics{ReviewSubmissions: 1, ReviewReturns: 0, ReworkReturns: 0},
+				DeveloperEffort:        store.EffortMetric{ClaimedTurns: 1, KnownDurationTurns: 1, WallClockActiveMS: ptrInt64(18_000)},
+				Usage:                  store.UsageMetrics{ACPTurns: 1, TotalTokens: store.UsageCounter{Total: ptrInt64(9876), ReportedTurns: 1, TotalTurns: 1}},
+			},
+		},
+	}
+	return metrics, map[string]string{testCardA: longTitleA, testCardB: longTitleB}
+}
+
+func renderCardCompare40x12(t *testing.T, s *State, now time.Time) string {
+	t.Helper()
+	lines := RenderPlainLines(s, 40, 12, now)
+	if len(lines) != 12 {
+		t.Fatalf("expected 12 lines at 40x12, got %d", len(lines))
+	}
+	for i, l := range lines {
+		if DisplayWidth(l) > 40 {
+			t.Fatalf("40x12 line %d exceeded 40 cols (%d): %q", i, DisplayWidth(l), l)
+		}
+	}
+	return strings.Join(strings.Fields(strings.Join(lines, "\n")), " ")
+}
+
+func scrollToTallCardAMetrics(t *testing.T, s *State, now time.Time) int {
+	t.Helper()
+	var sawTime, sawReview, sawReturns, sawTokens bool
+	for step := 0; step < 40 && s.CurrentView().CardCompare.SelectedCardID == testCardA; step++ {
+		if step%2 == 0 {
+			s.HandleKey(Key{Code: KeyPageDown}, 12)
+		} else {
+			s.HandleKey(Key{Code: KeyDown}, 12)
+		}
+		flat := renderCardCompare40x12(t, s, now)
+		if s.CurrentView().CardCompare.SelectedCardID != testCardA {
+			break
+		}
+		sawTime = sawTime || strings.Contains(flat, "Акт. разраб.: 41с")
+		sawReview = sawReview || strings.Contains(flat, "Ревью карточки: 9с")
+		sawReturns = sawReturns || strings.Contains(flat, "Возвраты: всего 2 (с ревью 1)")
+		if strings.Contains(flat, "Токены разраб.: 7321 (2/2 ход.)") {
+			sawTokens = true
+			break
+		}
+	}
+	if !sawTime || !sawReview || !sawReturns || !sawTokens {
+		t.Fatalf("Card A metrics unreachable by keyboard on 40x12: time=%v review=%v returns=%v tokens=%v",
+			sawTime, sawReview, sawReturns, sawTokens)
+	}
+	return s.CurrentView().Scroll
+}
+
+// TestCardCompareTallCardsNarrow40x12ReachableAndHistoryReturn protects against
+// the visible failure (adversarial-1) where two cards with ~700-char titles on
+// a 40x12 terminal each exceed bodyHeight and Down/PgDn/Up jump directly between
+// card headers, leaving the first card's active time, review time, returns, and
+// tokens unreachable by keyboard. It also verifies returning from card history
+// and refreshing preserve SelectedCardID and Scroll.
+func TestCardCompareTallCardsNarrow40x12ReachableAndHistoryReturn(t *testing.T) {
+	now := time.Date(2026, 12, 16, 14, 50, 0, 0, time.UTC)
+	asOf := now.Format(time.RFC3339Nano)
+	metrics, titles := makeTallCompareCardsFixture(asOf)
+
+	s := NewState("http://127.0.0.1:7331")
+	s.HasSnapshot = true
+	s.Status = StatusFresh
+	s.Snapshot.FetchedAt = now
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewCardCompare,
+		CardCompare: &CardCompareDetail{
+			RequestID:      testLiveReqID,
+			ProjectName:    "Альфа",
+			RequestGoal:    "Высокие карточки на узком экране",
+			Loaded:         true,
+			CardsLoaded:    true,
+			CardTitles:     titles,
+			SelectedCardID: testCardA,
+			Metrics:        cloneMetricsReport(metrics),
+		},
+	})
+
+	_ = renderCardCompare40x12(t, s, now)
+	cardAMetricsScroll := scrollToTallCardAMetrics(t, s, now)
+
+	// Open Card A history right from the scrolled position and return via Esc:
+	// SelectedCardID and Scroll must remain intact.
+	act := s.HandleKey(Key{Code: KeyEnter}, 12)
+	if act.Kind != ActionFetchDetail || act.View != ViewCardHistory || act.CardID != testCardA {
+		t.Fatalf("expected Enter to open Card A history, got %+v", act)
+	}
+	s.HandleKey(Key{Code: KeyEsc}, 12)
+	if s.CurrentView().Kind != ViewCardCompare || s.CurrentView().CardCompare.SelectedCardID != testCardA || s.CurrentView().Scroll != cardAMetricsScroll {
+		t.Fatalf("Esc from history lost tall card selection/scroll: view=%s sel=%s scroll=%d want %d",
+			s.CurrentView().Kind, s.CurrentView().CardCompare.SelectedCardID, s.CurrentView().Scroll, cardAMetricsScroll)
+	}
+
+	// Refresh with updated metrics and swapped card order: selection by CardID and scroll stay preserved.
+	swapped := cloneMetricsReport(metrics)
+	swapped.Cards[0], swapped.Cards[1] = swapped.Cards[1], swapped.Cards[0]
+	s.ApplyCardCompare(CardCompareDetail{
+		RequestID:   testLiveReqID,
+		ProjectName: "Альфа",
+		Loaded:      true,
+		CardsLoaded: true,
+		CardTitles:  titles,
+		Metrics:     swapped,
+	})
+	if s.CurrentView().CardCompare.SelectedCardID != testCardA || s.CurrentView().Scroll != cardAMetricsScroll {
+		t.Fatalf("refresh lost CardID selection or scroll: sel=%s scroll=%d want %d",
+			s.CurrentView().CardCompare.SelectedCardID, s.CurrentView().Scroll, cardAMetricsScroll)
+	}
+
+	// Restore original order, scroll to Card B and reach Card B's tokens, then scroll back up to Card A.
+	s.ApplyCardCompare(CardCompareDetail{
+		RequestID:   testLiveReqID,
+		ProjectName: "Альфа",
+		Loaded:      true,
+		CardsLoaded: true,
+		CardTitles:  titles,
+		Metrics:     cloneMetricsReport(metrics),
+	})
+	_ = renderCardCompare40x12(t, s, now)
+	var sawCardBTokens bool
+	for step := 0; step < 50; step++ {
+		s.HandleKey(Key{Code: KeyPageDown}, 12)
+		flat := renderCardCompare40x12(t, s, now)
+		if s.CurrentView().CardCompare.SelectedCardID == testCardB && strings.Contains(flat, "Токены разраб.: 9876 (1/1 ход.)") {
+			sawCardBTokens = true
+			break
+		}
+	}
+	if !sawCardBTokens {
+		t.Fatalf("Card B tokens unreachable on 40x12:\n%s", strings.Join(RenderPlainLines(s, 40, 12, now), "\n"))
+	}
+	for step := 0; step < 50 && s.CurrentView().CardCompare.SelectedCardID != testCardA; step++ {
+		s.HandleKey(Key{Code: KeyPageUp}, 12)
+		_ = renderCardCompare40x12(t, s, now)
+	}
+	if s.CurrentView().CardCompare.SelectedCardID != testCardA {
+		t.Fatalf("PgUp failed to return from tall Card B to Card A, got %s", s.CurrentView().CardCompare.SelectedCardID)
+	}
+}
+
+// TestDetailViewsEndGAndNarrowHelpScrolling protects against two visible
+// failures:
+//  1. Pressing End or G on a long card history (>200 transitions) stops after
+//     pageHeight*4 lines instead of reaching the last transition (bugs+impl-3).
+//  2. Opening '?' help on a 40x12 terminal truncates the help screen with no
+//     way to scroll to bottom shortcuts (adversarial-5).
+func TestDetailViewsEndGAndNarrowHelpScrolling(t *testing.T) {
+	now := time.Date(2026, 12, 16, 14, 55, 0, 0, time.UTC)
+	asOf := now.Format(time.RFC3339Nano)
+
+	// 1. Long card history (>200 transitions): End / G must jump straight to the last transition.
+	transitions := make([]domain.CardTransition, 0, 220)
+	for i := range 220 {
+		from, to := "development", "review"
+		if i%2 == 1 {
+			from, to = "review", "development"
+		}
+		transitions = append(transitions, domain.CardTransition{
+			RequestID: testLiveReqID,
+			CardID:    testCardA,
+			From:      from,
+			To:        to,
+			Version:   int64(i + 2),
+			Author:    domain.Coordinator,
+			Reason:    "шаг истории",
+			CreatedAt: now.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano),
+		})
+	}
+	transitions[len(transitions)-1].Reason = "ФИНАЛЬНЫЙ_МАРКЕР_220"
+
+	s := NewState("http://127.0.0.1:7331")
+	s.HasSnapshot = true
+	s.Status = StatusFresh
+	s.Snapshot.FetchedAt = now
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewCardHistory,
+		CardHistory: &CardHistoryDetail{
+			RequestID:         testLiveReqID,
+			CardID:            testCardA,
+			CardTitle:         "Длинная история",
+			ProjectName:       "Альфа",
+			Loaded:            true,
+			TransitionsLoaded: true,
+			Transitions:       transitions,
+			TaskMetrics: &store.CardMetricsReport{
+				ProjectID: testProjID,
+				RequestID: testLiveReqID,
+				CardID:    testCardA,
+				Window:    store.MetricsWindow{AsOf: asOf},
+				Flow: store.CardFlow{
+					State:     "development",
+					StageTime: makeStageMap(store.StageTimeMetric{TotalMS: ptrInt64(10_000), KnownCards: 1}, true),
+				},
+			},
+		},
+	})
+
+	_ = RenderPlainLines(s, 100, 16, now)
+	s.HandleKey(Key{Code: KeyEnd}, 16)
+	endFrame := strings.Join(RenderPlainLines(s, 100, 16, now), "\n")
+	if !strings.Contains(endFrame, "ФИНАЛЬНЫЙ_МАРКЕР_220") {
+		t.Fatalf("End key failed to reach the end of 220-transition card history:\n%s", endFrame)
+	}
+	s.HandleKey(Key{Code: KeyRune, Rune: 'g'}, 16)
+	topFrame := strings.Join(RenderPlainLines(s, 100, 16, now), "\n")
+	if !strings.Contains(topFrame, "ИСТОРИЯ КАРТОЧКИ") {
+		t.Fatalf("g key failed to return to top of card history:\n%s", topFrame)
+	}
+	s.HandleKey(Key{Code: KeyRune, Rune: 'G'}, 16)
+	gEndFrame := strings.Join(RenderPlainLines(s, 100, 16, now), "\n")
+	if !strings.Contains(gEndFrame, "ФИНАЛЬНЫЙ_МАРКЕР_220") {
+		t.Fatalf("G key failed to reach the end of 220-transition card history:\n%s", gEndFrame)
+	}
+
+	// 2. Help screen on narrow/short 40x12 terminal must scroll down to bottom lines and close cleanly.
+	s.HandleKey(Key{Code: KeyRune, Rune: '?'}, 12)
+	if s.CurrentView().Kind != ViewHelp {
+		t.Fatalf("expected ViewHelp, got %s", s.CurrentView().Kind)
+	}
+	helpTop := strings.Join(RenderPlainLines(s, 40, 12, now), "\n")
+	if strings.Contains(helpTop, "artelctl") {
+		t.Fatalf("test assumption violated: 40x12 help already showed bottom line without scroll:\n%s", helpTop)
+	}
+	s.HandleKey(Key{Code: KeyEnd}, 12)
+	helpBottomLines := RenderPlainLines(s, 40, 12, now)
+	for i, l := range helpBottomLines {
+		if DisplayWidth(l) > 40 {
+			t.Fatalf("40x12 help line %d exceeded 40 cols (%d): %q", i, DisplayWidth(l), l)
+		}
+	}
+	helpBottom := strings.Join(strings.Fields(strings.Join(helpBottomLines, "\n")), " ")
+	if !strings.Contains(helpBottom, "artelctl") {
+		t.Fatalf("End on 40x12 ViewHelp did not reveal bottom help text:\n%s", strings.Join(helpBottomLines, "\n"))
+	}
+	s.HandleKey(Key{Code: KeyHome}, 12)
+	helpBackTop := strings.Join(RenderPlainLines(s, 40, 12, now), "\n")
+	if !strings.Contains(helpBackTop, "СПРАВКА ПО УПРАВЛЕНИЮ") {
+		t.Fatalf("Home on ViewHelp did not return to top:\n%s", helpBackTop)
+	}
+	s.HandleKey(Key{Code: KeyEsc}, 12)
+	if s.CurrentView().Kind != ViewCardHistory {
+		t.Fatalf("Esc did not close ViewHelp back to ViewCardHistory: got %s", s.CurrentView().Kind)
+	}
+}

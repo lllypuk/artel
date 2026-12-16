@@ -90,7 +90,7 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 	var body []styledLine
 	switch cur.Kind {
 	case ViewHelp:
-		body = renderHelpBody(width, bodyHeight)
+		body = renderHelpBody(cur, width, bodyHeight)
 	case ViewAttention:
 		body = renderAttentionDetailBody(s, cur, width, bodyHeight)
 	case ViewRequest:
@@ -219,7 +219,7 @@ func renderFooter(s *State) styledLine {
 	cur := s.CurrentView()
 	switch cur.Kind {
 	case ViewHelp:
-		return styledLine{text: " Esc/Enter закрыть справку · q выход", style: ansiReverse}
+		return styledLine{text: " ↑/↓ прокрутка · Esc/Enter закрыть справку · q выход", style: ansiReverse}
 	case ViewAttention:
 		return styledLine{text: " ↑/↓ прокрутка · Enter детали запроса · Esc назад · r обновить · q выход", style: ansiReverse}
 	case ViewRequest:
@@ -1085,6 +1085,10 @@ func appendExactSection(lines []styledLine, label, text string, width int, bodyS
 
 func sliceScrolledLines(lines []styledLine, cur *ViewFrame, bodyHeight int) []styledLine {
 	maxScroll := max(0, len(lines)-bodyHeight)
+	if cur.scrollToEnd {
+		cur.Scroll = maxScroll
+		cur.scrollToEnd = false
+	}
 	if cur.Scroll > maxScroll {
 		cur.Scroll = maxScroll
 	}
@@ -1095,29 +1099,33 @@ func sliceScrolledLines(lines []styledLine, cur *ViewFrame, bodyHeight int) []st
 	return lines[cur.Scroll:end]
 }
 
-func renderHelpBody(width, bodyHeight int) []styledLine {
+func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 	entries := []string{
 		"СПРАВКА ПО УПРАВЛЕНИЮ (ARTELTUI — ТОЛЬКО НАБЛЮДЕНИЕ)",
 		"",
 		"На главном экране:",
 		"  ↑ / ↓ или j / k    — выбор вопроса, блокировки или запроса",
-		"  Tab                — быстрый переход между блоком внимания и лентой",
-		"  Enter или Пробел   — открыть выбранный вопрос, блокировку или запрос",
+		"  PgUp / PgDn        — прокрутка списка по страницам",
+		"  Home/g и End/G     — в начало или конец списка",
+		"  Tab                — переход между блоком внимания и лентой",
+		"  Enter или Пробел   — открыть элемент или раскрыть завершённые",
 		"  c                  — раскрыть или свернуть завершённые запросы",
-		"  PgUp / PgDn        — быстрая прокрутка списка",
-		"  r                  — принудительное обновление данных",
-		"  ?                  — открыть или закрыть эту справку",
-		"  q или Ctrl+C       — безопасный выход (не влияет на очередь и агентов)",
 		"",
-		"В деталях, отчёте «Время и ревью», сравнении и истории карточки:",
-		"  ↑ / ↓ или PgUp/Dn  — прокрутка / выбор карточки в сравнении",
-		"  Home/End (g / G)   — к началу или концу списка или истории",
-		"  Enter или d        — из вопроса/блокировки перейти в детали запроса",
+		"В деталях, «Время и ревью», сравнении и истории карточки:",
+		"  ↑ / ↓, j / k       — прокрутка; в сравнении — прокрутка высокой записи и выбор карточки",
+		"  PgUp / PgDn        — прокрутка по страницам / переход по карточкам",
+		"  Home/g и End/G     — в начало или в самый конец экрана",
+		"  Enter или d        — из вопроса/блокировки открыть детали запроса",
 		"  t или Enter        — из деталей запроса открыть отчёт «Время и ревью»",
 		"  c или Enter        — из «Время и ревью» открыть сравнение карточек",
 		"  Enter              — из сравнения карточек открыть историю выбранной карточки",
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора и прокрутки",
+		"",
+		"Глобально и в справке:",
+		"  r                  — принудительное обновление и сброс кэша/лимита повторов",
+		"  ?                  — открыть/закрыть справку (в справке также Esc, Backspace, Enter, h; прокрутка ↑/↓, PgUp/Dn, Home/g, End/G)",
+		"  q или Ctrl+C       — безопасный выход (не влияет на очередь и агентов)",
 		"",
 		"Важно: arteltui только читает состояние по авторизованному HTTP.",
 		"Ответы на вопросы и управление выполняются через artelctl.",
@@ -1132,8 +1140,5 @@ func renderHelpBody(width, bodyHeight int) []styledLine {
 			lines = append(lines, styledLine{text: " " + wl, style: style})
 		}
 	}
-	if len(lines) > bodyHeight {
-		return lines[:bodyHeight]
-	}
-	return lines
+	return sliceScrolledLines(lines, cur, bodyHeight)
 }

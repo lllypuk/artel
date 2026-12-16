@@ -244,8 +244,13 @@ func appendCardCompareEntry(
 }
 
 func sliceCardCompareLines(lines []styledLine, cur *ViewFrame, bodyHeight int) []styledLine {
-	if cur.CardCompare != nil && cur.CardCompare.ensureSelectedVisible && cur.CardCompare.SelectedCardID != "" {
-		selKey := "card:" + cur.CardCompare.SelectedCardID
+	cc := cur.CardCompare
+	if cc != nil {
+		cc.hasSelBounds = false
+		cc.lastBodyHeight = bodyHeight
+	}
+	if cc != nil && cc.SelectedCardID != "" {
+		selKey := "card:" + cc.SelectedCardID
 		selFirst := -1
 		selLast := -1
 		for i, l := range lines {
@@ -257,17 +262,23 @@ func sliceCardCompareLines(lines []styledLine, cur *ViewFrame, bodyHeight int) [
 			}
 		}
 		if selFirst >= 0 {
-			if selFirst < cur.Scroll {
-				cur.Scroll = selFirst
-			} else if selLast >= cur.Scroll+bodyHeight {
-				if selLast-selFirst+1 >= bodyHeight {
+			cc.selFirstLine = selFirst
+			cc.selLastLine = selLast
+			cc.hasSelBounds = true
+			if cc.ensureSelectedVisible {
+				cur.scrollToEnd = false
+				if selFirst < cur.Scroll {
 					cur.Scroll = selFirst
-				} else {
-					cur.Scroll = selLast - bodyHeight + 1
+				} else if selLast >= cur.Scroll+bodyHeight {
+					if selLast-selFirst+1 >= bodyHeight {
+						cur.Scroll = selFirst
+					} else {
+						cur.Scroll = selLast - bodyHeight + 1
+					}
 				}
 			}
 		}
-		cur.CardCompare.ensureSelectedVisible = false
+		cc.ensureSelectedVisible = false
 	}
 	return sliceScrolledLines(lines, cur, bodyHeight)
 }
