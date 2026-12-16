@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -407,6 +408,8 @@ func (c *Client) FetchCardHistoryWithOptions(
 	if opts.Force {
 		c.mu.Lock()
 		delete(c.doneCardHistoryCache, key)
+		delete(c.doneCardCompareCache, requestID)
+		delete(c.doneReportCache, requestID)
 		c.mu.Unlock()
 	} else if cached, ok := c.cachedDoneCardHistory(requestID, cardID, opts.CardTitle, projectName, goal, opts.CardTitles); ok {
 		return cached
@@ -512,30 +515,49 @@ func isReworkReturnSourceStage(stage string) bool {
 	}
 }
 
-// extractVerifiedCardRevisions returns only revisions recorded on transitions
-// that advanced out of review into a verified/accepted stage (testing,
-// pull_request, release, or done), never treating unaccepted review candidates
-// as verified revisions.
+func isValidGitRevision(value string) bool {
+	if (len(value) != 40 && len(value) != 64) || strings.ToLower(value) != value {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func isVerifiedCardTransition(tr domain.CardTransition) bool {
+	return tr.Author == domain.Coordinator &&
+		isVerifiedCardTargetStage(tr.To) &&
+		domain.CanCoordinatorMoveCard(tr.From, tr.To) &&
+		isValidGitRevision(strings.TrimSpace(tr.Revision))
+}
+
+// extractVerifiedCardRevisions returns only canonical git revisions recorded on
+// valid coordinator transitions that advance out of review into a verified
+// target stage (testing, pull_request, release, or done) per domain.CanCoordinatorMoveCard.
+// Candidate revisions submitted to review, impossible stage jumps, non-coordinator
+// moves, and non-hex revision strings are excluded. Consecutive advances of the
+// same revision within one acceptance cycle are collapsed to the latest stage,
+// while subsequent reopens (done -> development) or rework returns mark earlier
+// revisions as ReopenedAfter / ReturnedAfter.
 func extractVerifiedCardRevisions(transitions []domain.CardTransition) []verifiedCardRevision {
 	var out []verifiedCardRevision
 	for _, tr := range transitions {
-		if tr.From == "done" {
+		if tr.From == "done" && tr.To == "development" {
 			for i := range out {
 				if !out[i].ReopenedAfter && !out[i].ReturnedAfter {
 					out[i].ReopenedAfter = true
 				}
 			}
-		} else if tr.To == "development" && isReworkReturnSourceStage(tr.From) {
+		} else if tr.To == "development" && domain.CanCoordinatorMoveCard(tr.From, tr.To) {
 			for i := range out {
 				if !out[i].ReopenedAfter && !out[i].ReturnedAfter {
 					out[i].ReturnedAfter = true
 				}
 			}
 		}
-		rev := strings.TrimSpace(tr.Revision)
-		if !isVerifiedCardTargetStage(tr.To) || rev == "" {
+		if !isVerifiedCardTransition(tr) {
 			continue
 		}
+		rev := strings.TrimSpace(tr.Revision)
 		if len(out) > 0 {
 			last := &out[len(out)-1]
 			if last.Revision == rev && !last.ReopenedAfter && !last.ReturnedAfter {

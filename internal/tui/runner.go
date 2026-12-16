@@ -872,19 +872,24 @@ func (r *runner) refreshOpenCardCompare(cc *CardCompareDetail, manual bool) {
 }
 
 func cardHistoryTaskNeedsLivePoll(ch *CardHistoryDetail) bool {
-	return ch != nil && ch.TaskMetrics != nil && ch.TaskError == "" &&
-		(ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending() || cardHistorySnapshotsDisagree(ch))
+	if ch == nil || ch.TaskMetrics == nil || ch.TaskError != "" || ch.TaskStale {
+		return false
+	}
+	if ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending() {
+		return true
+	}
+	return ch.TransitionsLoaded && !ch.TransitionsStale && ch.TransitionsError == "" && cardHistorySnapshotsDisagree(ch)
 }
 
 func cardHistoryTransitionsNeedsLivePoll(ch *CardHistoryDetail) bool {
-	if ch == nil || !ch.TransitionsLoaded || ch.TransitionsError != "" {
+	if ch == nil || !ch.TransitionsLoaded || ch.TransitionsError != "" || ch.TransitionsStale {
 		return false
 	}
-	if cardHistorySnapshotsDisagree(ch) {
-		return true
+	if ch.TaskMetrics != nil && !ch.TaskStale && ch.TaskError == "" {
+		return ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending() || cardHistorySnapshotsDisagree(ch)
 	}
-	if ch.TaskMetrics != nil {
-		return ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending()
+	if !ch.TransitionsClipped && len(ch.Transitions) > 0 && ch.Transitions[len(ch.Transitions)-1].To == "done" {
+		return false
 	}
 	return ch.RequestState != "done"
 }

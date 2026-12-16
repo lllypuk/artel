@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -371,6 +372,36 @@ func TestCardHistoryVerifiedRevisionsAndIntervalsRendering(t *testing.T) {
 			t.Fatalf("clipped transitions must show clipping warning and not fabricate ongoing duration:\n%s", plain)
 		}
 	})
+
+	t.Run("impossible_transitions_and_invalid_revisions_never_verified", func(t *testing.T) {
+		validSHA := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+		invalid := []domain.CardTransition{
+			{From: "planned", To: "done", Revision: validSHA, Version: 2, Author: domain.Coordinator, CreatedAt: "2026-12-16T12:01:00Z"},
+			{From: "development", To: "done", Revision: validSHA, Version: 3, Author: domain.Coordinator, CreatedAt: "2026-12-16T12:02:00Z"},
+			{From: "review", To: "done", Revision: validSHA, Version: 4, Author: testCardA, CreatedAt: "2026-12-16T12:03:00Z"},
+			{From: "review", To: "done", Revision: "not-a-valid-sha", Version: 5, Author: domain.Coordinator, CreatedAt: "2026-12-16T12:04:00Z"},
+			{From: "review", To: "done", Revision: strings.ToUpper(validSHA), Version: 6, Author: domain.Coordinator, CreatedAt: "2026-12-16T12:05:00Z"},
+		}
+		if got := extractVerifiedCardRevisions(invalid); len(got) != 0 {
+			t.Fatalf("impossible transitions or invalid revisions must not be treated as verified: %+v", got)
+		}
+		s := NewState("http://127.0.0.1:7331")
+		s.Views = append(s.Views, ViewFrame{
+			Kind: ViewCardHistory,
+			CardHistory: &CardHistoryDetail{
+				RequestID:         testLiveReqID,
+				CardID:            testCardA,
+				CardTitle:         "Некорректные переходы",
+				Loaded:            true,
+				TransitionsLoaded: true,
+				Transitions:       invalid,
+			},
+		})
+		plain := strings.Join(RenderPlainLines(s, 120, 45, now), "\n")
+		if strings.Contains(plain, "[подтв. рев.]") || !strings.Contains(plain, "Подтверждённых ревизий не записано.") {
+			t.Fatalf("invalid transitions/revisions must not receive verified badge:\n%s", plain)
+		}
+	})
 }
 
 // TestCardHistorySnapshotMismatchStaleAndRecovery protects against:
@@ -396,6 +427,12 @@ func TestCardHistorySnapshotMismatchStaleAndRecovery(t *testing.T) {
 	})
 	t.Run("empty_transitions_tail_and_header_with_stale_snapshots", func(t *testing.T) {
 		checkEmptyTailWithStaleSnapshots(t)
+	})
+	t.Run("unconfirmed_live_categories_and_recovery", func(t *testing.T) {
+		checkUnconfirmedLiveCategoriesAndRecovery(t)
+	})
+	t.Run("stale_peer_does_not_poll_healthy_done_section_forever", func(t *testing.T) {
+		checkStalePeerDoesNotPollHealthyDoneSection(t)
 	})
 }
 
@@ -685,6 +722,156 @@ func checkEmptyTailWithStaleSnapshots(t *testing.T) {
 	}
 }
 
+func makeAllFourLiveCategories(created string) store.LiveMetrics {
+	adapter := "codex"
+	model := "gpt-5"
+	el15 := int64(15_000)
+	el25 := int64(25_000)
+	el35 := int64(35_000)
+	el45 := int64(45_000)
+	return store.LiveMetrics{
+		Running: []store.LiveRunningItem{{
+			Role: "developer", Adapter: &adapter, ConfiguredModel: &model,
+			TurnPhase: "prompt", ElapsedMS: &el15,
+		}},
+		DependencyWaiting: []store.LiveDependencyWaitItem{{
+			CardID: testCardA, Stage: "planned",
+			UnfinishedDependencies: []string{testCardB},
+			CreatedAt:              &created, ElapsedMS: &el25,
+		}},
+		Queued: []store.LiveQueuedItem{{
+			QueueReason: "slot_busy", ElapsedMS: &el35,
+		}},
+		Blocked: []store.LiveBlockedItem{{
+			Blocker:   store.LiveBlocker{Kind: "timeout"},
+			ElapsedMS: &el45,
+		}},
+	}
+}
+
+func assertUnconfirmedLiveCategories(t *testing.T, label, flat, wantQual string) {
+	t.Helper()
+	for _, forbidden := range []string{
+		"Сейчас идёт:",
+		"Ждёт незавершённые зависимости",
+		"В очереди ACP (",
+		"Заблокирована (",
+	} {
+		if strings.Contains(flat, forbidden) {
+			t.Fatalf("%s must NOT assert confirmed live status %q:\n%s", label, forbidden, flat)
+		}
+	}
+	for _, want := range []string{
+		"Ход (не подтверждено, " + wantQual + "):",
+		"Ожидание зависимостей (не подтверждено, " + wantQual + "): Блокирующая карта",
+		"Очередь ACP (не подтверждено, " + wantQual + "): slot_busy",
+		"Блокировка (не подтверждено, " + wantQual + "): таймаут хода агента",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("%s missing unconfirmed live entry %q:\n%s", label, want, flat)
+		}
+	}
+}
+
+func checkUnconfirmedLiveCategoriesAndRecovery(t *testing.T) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	created := t0.Format(time.RFC3339Nano)
+	titles := map[string]string{testCardA: "Карта А", testCardB: "Блокирующая карта"}
+
+	// Case 1: Fresh stats task says planned + all 4 live items, while fresh transitions already
+	// advanced planned -> development (HTTP read race without HTTP error).
+	mRace := makeSnapshotTestTaskMetrics(t0.Add(2*time.Minute).Format(time.RFC3339Nano), created, "planned", nil, 120_000, 0, 0)
+	mRace.Live = makeAllFourLiveCategories(created)
+	s := NewState("http://127.0.0.1:7331")
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewCardHistory,
+		CardHistory: &CardHistoryDetail{
+			RequestID: testLiveReqID, CardID: testCardA, CardTitle: "Карта А", CardTitles: titles,
+			Loaded: true, TaskMetrics: mRace, TransitionsLoaded: true,
+			Transitions: []domain.CardTransition{
+				{RequestID: testLiveReqID, CardID: testCardA, From: "planned", To: "development", Version: 2, Author: testCardA, CreatedAt: t0.Add(2*time.Minute + 5*time.Second).Format(time.RFC3339Nano)},
+			},
+		},
+	})
+	flatRace := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 140, 60, t0.Add(2*time.Minute+10*time.Second)), "\n")), " ")
+	assertUnconfirmedLiveCategories(t, "mismatch planned->development", flatRace, "снимки расходятся — обновление…")
+
+	// Case 2: Stale stats task (TaskStale=true) with all 4 old live items.
+	s.ApplyCardHistory(CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, Loaded: true,
+		TaskError:         "локальный API недоступен (HTTP 503)",
+		TransitionsLoaded: true,
+		Transitions: []domain.CardTransition{
+			{RequestID: testLiveReqID, CardID: testCardA, From: "planned", To: "development", Version: 2, Author: testCardA, CreatedAt: t0.Add(2*time.Minute + 5*time.Second).Format(time.RFC3339Nano)},
+		},
+	})
+	flatStale := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 140, 60, t0.Add(2*time.Minute+15*time.Second)), "\n")), " ")
+	assertUnconfirmedLiveCategories(t, "stale stats task", flatStale, "по прежнему снимку stats task")
+
+	// Case 3: Recovery with fresh consistent stats task (development, as_of after transition) ->
+	// all 4 categories return as confirmed live status with Russian blockerKindRU.
+	mFresh := makeSnapshotTestTaskMetrics(t0.Add(3*time.Minute).Format(time.RFC3339Nano), created, "development", nil, 180_000, 55_000, 0)
+	mFresh.Live = makeAllFourLiveCategories(created)
+	s.ApplyCardHistory(CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, Loaded: true,
+		TaskMetrics: mFresh, TransitionsLoaded: true,
+		Transitions: []domain.CardTransition{
+			{RequestID: testLiveReqID, CardID: testCardA, From: "planned", To: "development", Version: 2, Author: testCardA, CreatedAt: t0.Add(2*time.Minute + 5*time.Second).Format(time.RFC3339Nano)},
+		},
+	})
+	flatFresh := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 140, 60, t0.Add(3*time.Minute)), "\n")), " ")
+	for _, want := range []string{
+		"Сейчас идёт:",
+		"Ждёт незавершённые зависимости (25с): Блокирующая карта",
+		"В очереди ACP (slot_busy): 35с",
+		"Заблокирована (таймаут хода агента): 45с",
+	} {
+		if !strings.Contains(flatFresh, want) {
+			t.Fatalf("recovery missing confirmed live entry %q:\n%s", want, flatFresh)
+		}
+	}
+	if strings.Contains(flatFresh, "не подтверждено") {
+		t.Fatalf("recovery should clear unconfirmed live markers:\n%s", flatFresh)
+	}
+}
+
+func checkStalePeerDoesNotPollHealthyDoneSection(t *testing.T) {
+	t.Helper()
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	created := t0.Format(time.RFC3339Nano)
+	doneAt := t0.Add(3 * time.Minute).Format(time.RFC3339Nano)
+
+	// Healthy done stats task + stale review transitions (after transitions hit retry cap):
+	// healthy stats task must NOT keep polling infinitely.
+	dStaleTrans := CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, RequestState: "done", Loaded: true,
+		TaskMetrics:       makeSnapshotTestTaskMetrics(t0.Add(4*time.Minute).Format(time.RFC3339Nano), created, "done", &doneAt, 180_000, 120_000, 60_000),
+		TransitionsLoaded: true, TransitionsStale: true, TransitionsError: "локальный API недоступен",
+		Transitions: []domain.CardTransition{
+			{From: "development", To: "review", Version: 3, Author: testCardA, CreatedAt: t0.Add(2 * time.Minute).Format(time.RFC3339Nano)},
+		},
+	}
+	if cardHistoryTaskNeedsLivePoll(&dStaleTrans) {
+		t.Fatalf("healthy done stats task must not poll indefinitely due to stale transitions")
+	}
+
+	// Healthy done transitions + stale development stats task (after stats task hit retry cap):
+	// healthy transitions must NOT keep polling infinitely.
+	dStaleTask := CardHistoryDetail{
+		RequestID: testLiveReqID, CardID: testCardA, RequestState: "in_progress", Loaded: true,
+		TaskMetrics: makeSnapshotTestTaskMetrics(t0.Add(2*time.Minute).Format(time.RFC3339Nano), created, "development", nil, 120_000, 110_000, 0),
+		TaskStale:   true, TaskError: "локальный API недоступен",
+		TransitionsLoaded: true,
+		Transitions: []domain.CardTransition{
+			{From: "review", To: "done", Revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Version: 4, Author: domain.Coordinator, CreatedAt: doneAt},
+		},
+	}
+	if cardHistoryTransitionsNeedsLivePoll(&dStaleTask) {
+		t.Fatalf("healthy done transitions must not poll indefinitely due to stale stats task")
+	}
+}
+
 func TestCardHistoryNarrowScreenAndSanitization(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 10, 0, 0, time.UTC)
 	asOf := now.Format(time.RFC3339Nano)
@@ -730,6 +917,16 @@ func TestCardHistoryNarrowScreenAndSanitization(t *testing.T) {
 				{
 					RequestID: testLiveReqID,
 					CardID:    testCardA,
+					From:      "development",
+					To:        "review",
+					Revision:  secret,
+					Version:   3,
+					Author:    testCardA,
+					CreatedAt: "2026-12-16T12:07:00Z",
+				},
+				{
+					RequestID: testLiveReqID,
+					CardID:    testCardA,
 					From:      "review",
 					To:        "development",
 					Version:   4,
@@ -741,9 +938,12 @@ func TestCardHistoryNarrowScreenAndSanitization(t *testing.T) {
 		},
 	})
 
-	const width, height = 58, 40
+	const width, height = 58, 45
 	lines := RenderPlainLines(s, width, height, now)
 	plain := strings.Join(lines, "\n")
+	if !utf8.ValidString(plain) {
+		t.Fatalf("rendered card history contains invalid UTF-8:\n%q", plain)
+	}
 	if strings.Contains(plain, secret) {
 		t.Fatalf("owner secret leaked in card history:\n%s", plain)
 	}
@@ -755,25 +955,28 @@ func TestCardHistoryNarrowScreenAndSanitization(t *testing.T) {
 			t.Fatalf("narrow line %d exceeded width %d (got %d): %q", i, width, w, line)
 		}
 	}
-	if !strings.Contains(plain, "[СКРЫТО]") || !strings.Contains(plain, "ИСТОРИЯ КАРТОЧКИ") {
-		t.Fatalf("expected redacted narrow card history output:\n%s", plain)
+	flat := strings.Join(strings.Fields(plain), " ")
+	if !strings.Contains(flat, "рев. [СКРЫТО] (кандидат)") || !strings.Contains(plain, "ИСТОРИЯ КАРТОЧКИ") {
+		t.Fatalf("expected intact redacted marker [СКРЫТО] on revision without byte truncation:\n%s", plain)
 	}
 }
 
 type cardHistoryRunnerFixture struct {
-	openTaskAHits    atomic.Int32
-	openTransAHits   atomic.Int32
-	openTaskBHits    atomic.Int32
-	openTransBHits   atomic.Int32
-	doneTaskHits     atomic.Int32
-	doneTransHits    atomic.Int32
-	failOpenTransB   atomic.Bool
-	openCardBState   atomic.Value
-	openCardBVersion atomic.Int64
-	blockTaskACh     chan struct{}
-	taskAEnteredCh   chan struct{}
-	taskAEnteredOnce atomic.Bool
-	base             time.Time
+	openTaskAHits      atomic.Int32
+	openTransAHits     atomic.Int32
+	openTaskBHits      atomic.Int32
+	openTransBHits     atomic.Int32
+	doneTaskHits       atomic.Int32
+	doneTransHits      atomic.Int32
+	doneCompareMetHits atomic.Int32
+	doneCompareCrdHits atomic.Int32
+	failOpenTransB     atomic.Bool
+	openCardBState     atomic.Value
+	openCardBVersion   atomic.Int64
+	blockTaskACh       chan struct{}
+	taskAEnteredCh     chan struct{}
+	taskAEnteredOnce   atomic.Bool
+	base               time.Time
 }
 
 func (fx *cardHistoryRunnerFixture) makeCardMetrics(reqID, cardID, state string, activeMS, tok int64) store.CardMetricsReport {
@@ -936,6 +1139,7 @@ func newCardHistoryRunnerFixture(t *testing.T) (*httptest.Server, *cardHistoryRu
 				"next_after": 0,
 			})
 		case "/acp/v1/requests/" + testDoneReqID + "/cards":
+			fx.doneCompareCrdHits.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items":      []domain.RequestCard{{ID: testCardC, RequestID: testDoneReqID, Title: "Готовая карточка", State: "done", Version: 4}},
 				"next_after": 0,
@@ -950,6 +1154,7 @@ func newCardHistoryRunnerFixture(t *testing.T) (*httptest.Server, *cardHistoryRu
 				},
 			})
 		case "/v1/stats/requests/" + testDoneReqID:
+			fx.doneCompareMetHits.Add(1)
 			_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
 				ProjectID: testProjID, RequestID: testDoneReqID, Window: store.MetricsWindow{AsOf: asOf},
 				Flow:  store.RequestFlow{State: "done", LeadTimeMS: &el},
@@ -1082,14 +1287,36 @@ func TestCardHistoryRunnerIsolationStaleDropAndCaching(t *testing.T) {
 	waitUntilCond(t, "done card B refreshed in open request", func() bool {
 		return strings.Contains(screen.LastFrame(), "abcdef1234567890abcdef1234567890abcdef12")
 	}, diag)
+	keys <- Key{Code: KeyEsc} // back to ViewCardCompare
+	waitUntilCond(t, "back to open compare before reopen", func() bool {
+		return strings.Contains(screen.LastFrame(), "СРАВНЕНИЕ КАРТОЧЕК")
+	}, diag)
 	hitsBeforeReopen := fx.openTaskBHits.Load()
-	keys <- Key{Code: KeyEsc}   // back to ViewCardCompare
 	keys <- Key{Code: KeyEnter} // reopen Card B
 	waitUntilCond(t, "done card in open request re-fetched instead of cached", func() bool {
-		return fx.openTaskBHits.Load() > hitsBeforeReopen
+		f := screen.LastFrame()
+		return fx.openTaskBHits.Load() > hitsBeforeReopen &&
+			strings.Contains(f, "ИСТОРИЯ КАРТОЧКИ — Карточка Бета") &&
+			strings.Contains(f, "abcdef1234567890abcdef1234567890abcdef12")
 	}, diag)
 
-	// Navigate to settled done request -> Card C history -> verify settled cache reuse + 'r' bypass.
+	verifySettledDoneCardHistoryCache(t, fx, screen, keys, diag)
+
+	keys <- Key{Code: KeyRune, Rune: 'q'}
+	select {
+	case runErr := <-done:
+		if runErr != nil {
+			t.Fatalf("Run returned error: %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not exit on q")
+	}
+}
+
+func verifySettledDoneCardHistoryCache(t *testing.T, fx *cardHistoryRunnerFixture, screen *recordingScreen, keys chan<- Key, diag func() string) {
+	t.Helper()
+	// Navigate to settled done request -> Card C history -> verify settled cache reuse + 'r' bypass
+	// and invalidation of parent analytics caches (ViewCardCompare / ViewRequestReport).
 	keys <- Key{Code: KeyEsc} // ViewCardCompare
 	keys <- Key{Code: KeyEsc} // ViewRequestReport
 	keys <- Key{Code: KeyEsc} // ViewRequest
@@ -1107,16 +1334,24 @@ func TestCardHistoryRunnerIsolationStaleDropAndCaching(t *testing.T) {
 	waitUntilCond(t, "done card history loaded", func() bool {
 		f := screen.LastFrame()
 		return strings.Contains(f, "ИСТОРИЯ КАРТОЧКИ — Готовая карточка") &&
-			strings.Contains(f, "abcdef1234567890abcdef1234567890abcdef12")
+			strings.Contains(f, "abcdef1234567890abcdef1234567890abcdef12") &&
+			strings.Contains(f, "Переходы по стадиям (3):")
 	}, diag)
 
+	keys <- Key{Code: KeyEsc} // back to ViewCardCompare
+	waitUntilCond(t, "back to done compare", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "СРАВНЕНИЕ КАРТОЧЕК") && strings.Contains(f, "Готовая карточка")
+	}, diag)
+	// Record baseline counters AFTER Esc returned to ViewCardCompare.
 	doneTask1 := fx.doneTaskHits.Load()
 	doneTrans1 := fx.doneTransHits.Load()
-	keys <- Key{Code: KeyEsc} // back to ViewCardCompare
-	waitUntilCond(t, "back to done compare", func() bool { return strings.Contains(screen.LastFrame(), "СРАВНЕНИЕ КАРТОЧЕК") }, diag)
 	keys <- Key{Code: KeyEnter} // reopen Card C -> must hit settled cache!
-	waitUntilCond(t, "reopened done card history", func() bool {
-		return strings.Contains(screen.LastFrame(), "ИСТОРИЯ КАРТОЧКИ — Готовая карточка")
+	waitUntilCond(t, "reopened done card history payload rendered", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "ИСТОРИЯ КАРТОЧКИ — Готовая карточка") &&
+			strings.Contains(f, "abcdef1234567890abcdef1234567890abcdef12") &&
+			strings.Contains(f, "Переходы по стадиям (3):")
 	}, diag)
 	time.Sleep(110 * time.Millisecond)
 	if fx.doneTaskHits.Load() != doneTask1 || fx.doneTransHits.Load() != doneTrans1 {
@@ -1124,19 +1359,15 @@ func TestCardHistoryRunnerIsolationStaleDropAndCaching(t *testing.T) {
 			doneTask1, fx.doneTaskHits.Load(), doneTrans1, fx.doneTransHits.Load())
 	}
 
-	// Manual 'r' invalidates settled done card history cache.
+	// Manual 'r' invalidates settled done card history cache AND parent done analytics caches.
+	doneCompareMet1 := fx.doneCompareMetHits.Load()
+	doneCompareCrd1 := fx.doneCompareCrdHits.Load()
 	keys <- Key{Code: KeyRune, Rune: 'r'}
-	waitUntilCond(t, "manual r bypassed settled cache", func() bool {
+	waitUntilCond(t, "manual r bypassed settled card history cache", func() bool {
 		return fx.doneTaskHits.Load() > doneTask1 && fx.doneTransHits.Load() > doneTrans1
 	}, diag)
-
-	keys <- Key{Code: KeyRune, Rune: 'q'}
-	select {
-	case runErr := <-done:
-		if runErr != nil {
-			t.Fatalf("Run returned error: %v", runErr)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not exit on q")
-	}
+	keys <- Key{Code: KeyEsc} // return to ViewCardCompare -> must re-fetch invalidated parent compare cache!
+	waitUntilCond(t, "manual r in history invalidated parent compare cache", func() bool {
+		return fx.doneCompareMetHits.Load() > doneCompareMet1 && fx.doneCompareCrdHits.Load() > doneCompareCrd1
+	}, diag)
 }

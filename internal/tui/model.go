@@ -1307,11 +1307,16 @@ func FormatTokens(total *int64, known, incomplete, overflow bool) string {
 	return num
 }
 
-// ShortID returns a compact 8-character prefix of a UUID or SHA.
+// ShortID returns a compact 8-rune prefix of a UUID or SHA without splitting
+// multi-byte UTF-8 characters or truncating a secret redaction marker.
 func ShortID(id string) string {
 	clean := SanitizeInline(id)
-	if len(clean) <= 8 {
+	if strings.Contains(clean, "[СКРЫТО]") {
 		return clean
 	}
-	return clean[:8]
+	runes := []rune(clean)
+	if len(runes) <= 8 {
+		return clean
+	}
+	return string(runes[:8])
 }

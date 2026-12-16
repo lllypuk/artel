@@ -262,16 +262,26 @@ func appendCardHistorySummaryLines(lines []styledLine, d *CardHistoryDetail, wid
 		"Координатор и финальный revmux относятся к запросу целиком и по карточкам не распределяются.",
 		width, ansiDim, secret)
 
-	lines = appendCardHistoryLiveLines(lines, m, d.CardTitles, width, secret)
+	lines = appendCardHistoryLiveLines(lines, d, m, d.CardTitles, width, secret)
 	return lines
 }
 
-func appendCardHistoryLiveLines(lines []styledLine, m *store.CardMetricsReport, titles map[string]string, width int, secret string) []styledLine {
+func appendCardHistoryLiveLines(lines []styledLine, d *CardHistoryDetail, m *store.CardMetricsReport, titles map[string]string, width int, secret string) []styledLine {
+	confirmed := taskMetricsCurrentStageConfirmed(d)
+	qual := "снимки расходятся — обновление…"
+	if d.TaskStale {
+		qual = "по прежнему снимку stats task"
+	}
 	if len(m.Live.Running) > 0 {
 		r := m.Live.Running[0]
-		liveText := fmt.Sprintf("Сейчас идёт: %s (%s) · %s",
-			formatAgentSpec(r.Role, r.Adapter, r.ConfiguredModel), r.TurnPhase, FormatReportDurationMS(r.ElapsedMS))
-		lines = appendIndentedWrapped(lines, "  ", liveText, width, ansiGreen, secret)
+		spec := formatAgentSpec(r.Role, r.Adapter, r.ConfiguredModel)
+		if confirmed {
+			liveText := fmt.Sprintf("Сейчас идёт: %s (%s) · %s", spec, r.TurnPhase, FormatReportDurationMS(r.ElapsedMS))
+			lines = appendIndentedWrapped(lines, "  ", liveText, width, ansiGreen, secret)
+		} else {
+			liveText := fmt.Sprintf("Ход (не подтверждено, %s): %s (%s) · %s", qual, spec, r.TurnPhase, FormatReportDurationMS(r.ElapsedMS))
+			lines = appendIndentedWrapped(lines, "  ", liveText, width, ansiDim, secret)
+		}
 	}
 	if len(m.Live.DependencyWaiting) > 0 {
 		dw := m.Live.DependencyWaiting[0]
@@ -279,21 +289,36 @@ func appendCardHistoryLiveLines(lines []styledLine, m *store.CardMetricsReport, 
 		for _, depID := range dw.UnfinishedDependencies {
 			unfin = append(unfin, cardDisplayName(depID, titles, secret))
 		}
-		text := fmt.Sprintf("Ждёт незавершённые зависимости (%s): %s",
-			formatCardDurationWithUnknown(dw.ElapsedMS, dw.CreatedAt == nil), strings.Join(unfin, ", "))
-		lines = appendIndentedWrapped(lines, "  ", text, width, ansiYellow, secret)
+		dur := formatCardDurationWithUnknown(dw.ElapsedMS, dw.CreatedAt == nil)
+		if confirmed {
+			text := fmt.Sprintf("Ждёт незавершённые зависимости (%s): %s", dur, strings.Join(unfin, ", "))
+			lines = appendIndentedWrapped(lines, "  ", text, width, ansiYellow, secret)
+		} else {
+			text := fmt.Sprintf("Ожидание зависимостей (не подтверждено, %s): %s (%s)", qual, strings.Join(unfin, ", "), dur)
+			lines = appendIndentedWrapped(lines, "  ", text, width, ansiDim, secret)
+		}
 	}
 	if len(m.Live.Queued) > 0 {
 		q := m.Live.Queued[0]
-		text := fmt.Sprintf("В очереди ACP (%s): %s",
-			SanitizeInline(q.QueueReason), FormatReportDurationMS(q.ElapsedMS))
-		lines = appendIndentedWrapped(lines, "  ", text, width, ansiYellow, secret)
+		reason := SanitizeInline(q.QueueReason)
+		if confirmed {
+			text := fmt.Sprintf("В очереди ACP (%s): %s", reason, FormatReportDurationMS(q.ElapsedMS))
+			lines = appendIndentedWrapped(lines, "  ", text, width, ansiYellow, secret)
+		} else {
+			text := fmt.Sprintf("Очередь ACP (не подтверждено, %s): %s · %s", qual, reason, FormatReportDurationMS(q.ElapsedMS))
+			lines = appendIndentedWrapped(lines, "  ", text, width, ansiDim, secret)
+		}
 	}
 	if len(m.Live.Blocked) > 0 {
 		b := m.Live.Blocked[0]
-		text := fmt.Sprintf("Заблокирована (%s): %s",
-			SanitizeInline(b.Blocker.Kind), FormatReportDurationMS(b.ElapsedMS))
-		lines = appendIndentedWrapped(lines, "  ", text, width, ansiRed, secret)
+		kind := blockerKindRU(b.Blocker.Kind)
+		if confirmed {
+			text := fmt.Sprintf("Заблокирована (%s): %s", kind, FormatReportDurationMS(b.ElapsedMS))
+			lines = appendIndentedWrapped(lines, "  ", text, width, ansiRed, secret)
+		} else {
+			text := fmt.Sprintf("Блокировка (не подтверждено, %s): %s · %s", qual, kind, FormatReportDurationMS(b.ElapsedMS))
+			lines = appendIndentedWrapped(lines, "  ", text, width, ansiDim, secret)
+		}
 	}
 	return lines
 }
@@ -582,7 +607,7 @@ func appendCardHistorySingleTransition(
 		tags = append(tags, "[возврат в работу]")
 	}
 	revClean := SanitizeInline(RedactSecret(strings.TrimSpace(tr.Revision), secret))
-	if isVerifiedCardTargetStage(tr.To) && revClean != "" {
+	if isVerifiedCardTransition(tr) && !strings.Contains(revClean, "[СКРЫТО]") {
 		tags = append(tags, "[подтв. рев.]")
 	}
 
