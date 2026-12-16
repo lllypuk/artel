@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -38,6 +40,15 @@ type FetchRequestReportOptions struct {
 	PrevReviewsStale bool
 }
 
+func hasIntervalOpenTurns(intervals []store.RequestReviewACPInterval) bool {
+	for _, iv := range intervals {
+		if iv.Effort.Total.OpenTurns > 0 || iv.Reliability.OpenTurns > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *RequestReportDetail) finalMetricsPending() bool {
 	if d == nil || d.Metrics == nil {
 		return false
@@ -45,7 +56,8 @@ func (d *RequestReportDetail) finalMetricsPending() bool {
 	if d.Reviews != nil && d.Reviews.RequestState == "done" && d.Metrics.Flow.State != "done" {
 		return true
 	}
-	return d.Metrics.Flow.State == "done" && len(d.Metrics.Live.Running) != 0
+	return d.Metrics.Flow.State == "done" &&
+		(len(d.Metrics.Live.Running) != 0 || d.Metrics.Effort.Total.OpenTurns > 0 || d.Metrics.Reliability.OpenTurns > 0)
 }
 
 func (d *RequestReportDetail) finalReviewsPending() bool {
@@ -55,7 +67,11 @@ func (d *RequestReportDetail) finalReviewsPending() bool {
 	if d.Metrics != nil && d.Metrics.Flow.State == "done" && d.Reviews.RequestState != "done" {
 		return true
 	}
-	return d.Reviews.RequestState == "done" && d.Reviews.Revmux.ActiveRounds > 0
+	return d.Reviews.RequestState == "done" &&
+		(d.Reviews.Revmux.ActiveRounds > 0 ||
+			d.Reviews.ACP.Totals.Effort.Total.OpenTurns > 0 ||
+			d.Reviews.ACP.Totals.Reliability.OpenTurns > 0 ||
+			hasIntervalOpenTurns(d.Reviews.ACP.Intervals))
 }
 
 func (d *RequestReportDetail) finalReportPending() bool {
@@ -66,8 +82,24 @@ func isSettledDoneReport(d RequestReportDetail) bool {
 	return d.Loaded &&
 		d.Metrics != nil && d.MetricsError == "" && !d.MetricsStale &&
 		d.Reviews != nil && d.ReviewsError == "" && !d.ReviewsStale &&
-		d.Metrics.Flow.State == "done" && len(d.Metrics.Live.Running) == 0 &&
-		d.Reviews.RequestState == "done" && d.Reviews.Revmux.ActiveRounds == 0
+		d.Metrics.Flow.State == "done" &&
+		d.Reviews.RequestState == "done" &&
+		!d.finalReportPending()
+}
+
+func validateRequestMetricsForReport(requestID string, rep store.RequestMetricsReport) error {
+	if _, err := time.Parse(time.RFC3339Nano, rep.Window.AsOf); err != nil {
+		return fmt.Errorf("%w: invalid metrics timestamp", ErrUnavailable)
+	}
+	if rep.RequestID != requestID || !isCanonicalUUID(rep.ProjectID) {
+		return fmt.Errorf("%w: incomplete metrics identity", ErrUnavailable)
+	}
+	switch rep.Flow.State {
+	case "todo", "in_progress", "done", "not_created":
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid metrics request state", ErrUnavailable)
+	}
 }
 
 func cloneMetricsReport(m *store.RequestMetricsReport) *store.RequestMetricsReport {
@@ -175,7 +207,11 @@ func (c *Client) FetchRequestReportWithOptions(
 
 	if opts.IncludeMetrics {
 		if rep, err := c.RequestMetrics(ctx, requestID); err == nil {
-			detail.Metrics = &rep
+			if vErr := validateRequestMetricsForReport(requestID, rep); vErr != nil {
+				detail.MetricsError = formatLoadErrorRU(vErr)
+			} else {
+				detail.Metrics = &rep
+			}
 		} else {
 			detail.MetricsError = formatLoadErrorRU(err)
 		}

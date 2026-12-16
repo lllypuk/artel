@@ -283,8 +283,13 @@ func (c *Client) RequestReviewsMetrics(ctx context.Context, requestID string) (s
 	if rep.Rounds == nil || rep.ACP.Intervals == nil {
 		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: incomplete reviews report", ErrUnavailable)
 	}
-	if rep.RequestID != "" && rep.RequestID != requestID {
-		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: mismatched reviews request id", ErrUnavailable)
+	if rep.RequestID != requestID || !isCanonicalUUID(rep.ProjectID) {
+		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: incomplete reviews identity", ErrUnavailable)
+	}
+	switch rep.RequestState {
+	case "todo", "in_progress", "done":
+	default:
+		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: invalid reviews request state", ErrUnavailable)
 	}
 	sec := c.secret()
 	for i := range rep.Rounds {

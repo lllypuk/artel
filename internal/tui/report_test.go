@@ -810,3 +810,290 @@ func TestRunnerRequestReportIndependentFailureCacheAndLongSession(t *testing.T) 
 		t.Fatalf("Run returned error: %v", err)
 	}
 }
+
+type settlingReportFixture struct {
+	overviewHits    atomic.Int32
+	metricsHits     atomic.Int32
+	reviewsHits     atomic.Int32
+	closingTurnOpen atomic.Bool
+}
+
+func (f *settlingReportFixture) handle(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer "+testSecretToken {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	enc := json.NewEncoder(w)
+	asOf := time.Date(2026, 12, 16, 11, 0, int(f.overviewHits.Load()%50), 0, time.UTC).Format(time.RFC3339Nano)
+
+	switch r.URL.Path {
+	case "/v1/overview":
+		f.overviewHits.Add(1)
+		_ = enc.Encode(store.OverviewReport{
+			AsOf:           asOf,
+			Projects:       []store.OverviewProject{{ID: testProjID, Name: "Альфа", ReviewMode: domain.ReviewModeRevmux, HasRequests: true}},
+			OpenRequests:   []store.OverviewOpenRequest{},
+			QueuedRequests: []store.OverviewOpenRequest{},
+			DoneRequests: []store.OverviewDoneRequest{{
+				ID: testDoneReqID, ProjectID: testProjID, Goal: "Закрывается последний ход", State: "done", HasSummary: true, CreatedAt: "2026-12-16T10:50:00Z",
+			}},
+			OpenQuestions: []store.OverviewQuestion{},
+			Blockers:      []store.OverviewBlocker{},
+		})
+	case "/acp/v1/requests/" + testDoneReqID:
+		_ = enc.Encode(domain.Request{
+			ID: testDoneReqID, ProjectID: testProjID, Goal: "Закрывается последний ход", State: "done",
+			ReviewRequired: true, Result: &domain.RequestResult{Summary: "Готово"},
+		})
+	case "/v1/stats/requests/" + testDoneReqID:
+		f.metricsHits.Add(1)
+		_ = enc.Encode(f.metricsReport(asOf))
+	case "/v1/stats/requests/" + testDoneReqID + "/reviews":
+		f.reviewsHits.Add(1)
+		_ = enc.Encode(f.reviewsReport(asOf))
+	case "/acp/v1/events":
+		_ = enc.Encode(map[string]any{"instance_id": testInstID, "items": []any{}, "next_after": 0, "has_more": false})
+	default:
+		_ = enc.Encode(map[string]any{"items": []any{}, "next_after": 0})
+	}
+}
+
+func (f *settlingReportFixture) metricsReport(asOf string) store.RequestMetricsReport {
+	rep := store.RequestMetricsReport{
+		ProjectID: testProjID, RequestID: testDoneReqID, Window: store.MetricsWindow{AsOf: asOf},
+		Flow: store.RequestFlow{State: "done", LeadTimeMS: ptrInt64(120_000), QueueTimeTotalMS: ptrInt64(2_000)},
+	}
+	if f.closingTurnOpen.Load() {
+		rep.Live.Running = []store.LiveRunningItem{{Role: domain.Coordinator}}
+		rep.Effort.Total = store.EffortMetric{ClaimedTurns: 2, OpenTurns: 1, KnownDurationTurns: 2, WallClockActiveMS: ptrInt64(61_000), TotalMS: ptrInt64(61_000)}
+		rep.Reliability.OpenTurns = 1
+		rep.Usage = store.UsageMetrics{ACPTurns: 2, TotalTokens: store.UsageCounter{Total: ptrInt64(6000), ReportedTurns: 1, MissingTurns: 1, TotalTurns: 2}}
+		return rep
+	}
+	rep.Effort.Total = store.EffortMetric{ClaimedTurns: 2, OpenTurns: 0, KnownDurationTurns: 2, WallClockActiveMS: ptrInt64(75_000), TotalMS: ptrInt64(75_000)}
+	rep.Usage = store.UsageMetrics{ACPTurns: 2, TotalTokens: store.UsageCounter{Total: ptrInt64(8500), ReportedTurns: 2, TotalTurns: 2}}
+	return rep
+}
+
+func (f *settlingReportFixture) reviewsReport(asOf string) store.RequestReviewsMetricsReport {
+	openTurns := 0
+	afterDur := int64(15_000)
+	afterTok := store.UsageCounter{Total: ptrInt64(2500), ReportedTurns: 1, TotalTurns: 1}
+	totDur := int64(75_000)
+	totTok := store.UsageCounter{Total: ptrInt64(8500), ReportedTurns: 2, TotalTurns: 2}
+	if f.closingTurnOpen.Load() {
+		openTurns = 1
+		afterDur = 1_000
+		afterTok = store.UsageCounter{Total: nil, ReportedTurns: 0, MissingTurns: 1, TotalTurns: 1}
+		totDur = 61_000
+		totTok = store.UsageCounter{Total: ptrInt64(6000), ReportedTurns: 1, MissingTurns: 1, TotalTurns: 2}
+	}
+	return store.RequestReviewsMetricsReport{
+		ProjectID: testProjID, RequestID: testDoneReqID, RequestState: "done", ReviewRequired: true,
+		Window: store.MetricsWindow{AsOf: asOf},
+		Revmux: store.RequestReviewRevmuxSummary{
+			TotalRounds: 1, ActiveRounds: 0,
+			ByTelemetryStatus: map[string]int{string(domain.RequestReviewTelemetryComplete): 1},
+			DurationMS:        store.RevmuxCounter{Total: ptrInt64(2000), ReportedRounds: 1, TotalRounds: 1},
+			Tokens:            store.RevmuxCounter{Total: ptrInt64(5000), ReportedRounds: 1, TotalRounds: 1},
+		},
+		Rounds: []store.RequestReviewRoundMetrics{{
+			ReviewID: "ffffffff-ffff-4fff-8fff-ffffffffffff", Round: 1, Cycle: 1, Profile: "hybrid",
+			State: domain.RequestReviewPassed, GatePassed: ptrBool(true), GatingCount: ptrInt(0), DaemonDurationMS: ptrInt64(2100),
+			Revmux: domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete, DurationMS: ptrInt64(2000), Tokens: ptrInt64(5000)},
+		}},
+		ACP: store.RequestReviewACPSummary{
+			Totals: store.RequestReviewACPTotals{
+				Effort:      store.RoleEffortSummary{Total: store.EffortMetric{ClaimedTurns: 2, OpenTurns: openTurns, KnownDurationTurns: 2, WallClockActiveMS: &totDur, TotalMS: &totDur}},
+				Reliability: store.ReliabilityMetrics{OpenTurns: openTurns},
+				Usage:       store.UsageMetrics{ACPTurns: 2, TotalTokens: totTok},
+			},
+			Intervals: []store.RequestReviewACPInterval{
+				{
+					Kind: store.ReviewIntervalBeforeFirstReview, BeforeRound: ptrInt(1),
+					Effort: store.RoleEffortSummary{Total: store.EffortMetric{ClaimedTurns: 1, KnownDurationTurns: 1, WallClockActiveMS: ptrInt64(60_000), TotalMS: ptrInt64(60_000)}},
+					Usage:  store.UsageMetrics{ACPTurns: 1, TotalTokens: store.UsageCounter{Total: ptrInt64(6000), ReportedTurns: 1, TotalTurns: 1}},
+				},
+				{
+					Kind: store.ReviewIntervalAfterLastReview, AfterRound: ptrInt(1),
+					Effort: store.RoleEffortSummary{
+						Total:       store.EffortMetric{ClaimedTurns: 1, OpenTurns: openTurns, KnownDurationTurns: 1, WallClockActiveMS: &afterDur, TotalMS: &afterDur},
+						Coordinator: store.EffortMetric{ClaimedTurns: 1, OpenTurns: openTurns, KnownDurationTurns: 1, WallClockActiveMS: &afterDur, TotalMS: &afterDur},
+					},
+					Reliability: store.ReliabilityMetrics{OpenTurns: openTurns},
+					Usage:       store.UsageMetrics{ACPTurns: 1, TotalTokens: afterTok},
+				},
+			},
+		},
+	}
+}
+
+// TestRunnerRequestReportSettlingOpenTurnOnDoneAndReopen protects against the
+// long-session race where a request is already "done" with ActiveRounds=0 while
+// the coordinator's closing ACP turn is still open in both stats request and
+// stats reviews. On an unchanged "done" overview, the runner must re-read BOTH
+// endpoints until OpenTurns reaches 0, never cache the stale pre-close review
+// timeline, and serve the settled final timeline across close/reopen.
+func TestRunnerRequestReportSettlingOpenTurnOnDoneAndReopen(t *testing.T) {
+	fx := &settlingReportFixture{}
+	fx.closingTurnOpen.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	screen := &recordingScreen{w: 130, h: 32}
+	keys := make(chan Key, 32)
+	resize := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- Run(ctx, client, screen, keys, resize, RunConfig{
+			RefreshInterval:   25 * time.Millisecond,
+			MetricsRetryDelay: 35 * time.Millisecond,
+		})
+	}()
+
+	diag := func() string { return screen.LastFrame() }
+	waitUntilCond(t, "overview loaded", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+
+	// Expand done, open ViewRequest, open ViewRequestReport while closing turn is still open.
+	keys <- Key{Code: KeyRune, Rune: 'c'}
+	keys <- Key{Code: KeyRune, Rune: 'G'}
+	keys <- Key{Code: KeyEnter}
+	waitUntilCond(t, "done ViewRequest loaded", func() bool { return strings.Contains(screen.LastFrame(), "ДЕТАЛИ ЗАПРОСА") }, diag)
+	keys <- Key{Code: KeyRune, Rune: 't'}
+	waitUntilCond(t, "provisional report with open closing turn", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "Итоговые данные ещё подтверждаются") &&
+			strings.Contains(f, "После раунда 1 (ACP): активно 1с") &&
+			strings.Contains(f, "н/д (0/1 ход.)")
+	}, diag)
+
+	// Closing coordinator turn now finishes while overview remains unchanged ("done").
+	fx.closingTurnOpen.Store(false)
+	waitUntilCond(t, "both summary and review timeline settle to final values", func() bool {
+		f := screen.LastFrame()
+		return !strings.Contains(f, "Итоговые данные ещё подтверждаются") &&
+			strings.Contains(f, "Токены ACP: 8500 (2/2 ход.)") &&
+			strings.Contains(f, "После раунда 1 (ACP): активно 15с") &&
+			strings.Contains(f, "токены 2500 (1/1 ход.)")
+	}, diag)
+
+	settledMetrics := fx.metricsHits.Load()
+	settledReviews := fx.reviewsHits.Load()
+	baseOv := fx.overviewHits.Load()
+	waitUntilCond(t, "no extra fetches after settlement", func() bool { return fx.overviewHits.Load() >= baseOv+4 }, diag)
+	if fx.metricsHits.Load() != settledMetrics || fx.reviewsHits.Load() != settledReviews {
+		t.Fatalf("settled done report continued polling: metrics=%d/%d reviews=%d/%d",
+			fx.metricsHits.Load(), settledMetrics, fx.reviewsHits.Load(), settledReviews)
+	}
+
+	// Close and reopen report: must hit cache (0 extra requests) AND retain the final settled timeline!
+	keys <- Key{Code: KeyEsc}
+	waitUntilCond(t, "returned to ViewRequest", func() bool { return strings.Contains(screen.LastFrame(), "ДЕТАЛИ ЗАПРОСА") }, diag)
+	keys <- Key{Code: KeyRune, Rune: 't'}
+	waitUntilCond(t, "reopened cached report preserves final settled timeline", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "ВРЕМЯ И РЕВЬЮ") &&
+			strings.Contains(f, "Токены ACP: 8500 (2/2 ход.)") &&
+			strings.Contains(f, "После раунда 1 (ACP): активно 15с") &&
+			strings.Contains(f, "токены 2500 (1/1 ход.)")
+	}, diag)
+	if fx.reviewsHits.Load() != settledReviews {
+		t.Fatalf("reopened settled report bypassed cache: reviews=%d want %d", fx.reviewsHits.Load(), settledReviews)
+	}
+
+	keys <- Key{Code: KeyRune, Rune: 'q'}
+	if err := <-runDone; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+}
+
+// TestRequestReportRejectsEmptyMetricsPayloadPreservingReviews protects against
+// false zeros when GET /v1/stats/requests/{id} returns HTTP 200 with an empty
+// "{}" object: the main summary section must report an error instead of drawing
+// zero waits/returns/owner answers, while valid stats reviews stays intact.
+func TestRequestReportRejectsEmptyMetricsPayloadPreservingReviews(t *testing.T) {
+	asOf := time.Date(2026, 12, 16, 11, 10, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/stats/requests/" + testDoneReqID:
+			_, _ = w.Write([]byte(`{}`))
+		case "/v1/stats/requests/" + testDoneReqID + "/reviews":
+			_ = json.NewEncoder(w).Encode(store.RequestReviewsMetricsReport{
+				ProjectID: testProjID, RequestID: testDoneReqID, RequestState: "done", ReviewRequired: true,
+				Window: store.MetricsWindow{AsOf: asOf},
+				Revmux: store.RequestReviewRevmuxSummary{
+					TotalRounds: 1, ByTelemetryStatus: map[string]int{string(domain.RequestReviewTelemetryComplete): 1},
+					DurationMS: store.RevmuxCounter{Total: ptrInt64(2100), ReportedRounds: 1, TotalRounds: 1},
+					Tokens:     store.RevmuxCounter{Total: ptrInt64(4800), ReportedRounds: 1, TotalRounds: 1},
+				},
+				Rounds: []store.RequestReviewRoundMetrics{{
+					ReviewID: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", Round: 1, Cycle: 1, Profile: "hybrid",
+					State: domain.RequestReviewPassed, GatePassed: ptrBool(true), GatingCount: ptrInt(0), DaemonDurationMS: ptrInt64(2200),
+					Revmux: domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete, DurationMS: ptrInt64(2100), Tokens: ptrInt64(4800)},
+				}},
+				ACP: store.RequestReviewACPSummary{
+					Totals: store.RequestReviewACPTotals{
+						Effort: store.RoleEffortSummary{Total: store.EffortMetric{ClaimedTurns: 2, KnownDurationTurns: 2, WallClockActiveMS: ptrInt64(40_000), TotalMS: ptrInt64(40_000)}},
+						Usage:  store.UsageMetrics{ACPTurns: 2, TotalTokens: store.UsageCounter{Total: ptrInt64(7100), ReportedTurns: 2, TotalTurns: 2}},
+					},
+					Intervals: []store.RequestReviewACPInterval{{
+						Kind: store.ReviewIntervalBeforeFirstReview, BeforeRound: ptrInt(1),
+						Effort: store.RoleEffortSummary{Total: store.EffortMetric{ClaimedTurns: 2, KnownDurationTurns: 2, WallClockActiveMS: ptrInt64(40_000), TotalMS: ptrInt64(40_000)}},
+						Usage:  store.UsageMetrics{ACPTurns: 2, TotalTokens: store.UsageCounter{Total: ptrInt64(7100), ReportedTurns: 2, TotalTurns: 2}},
+					}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	rep := client.FetchRequestReport(t.Context(), testDoneReqID, "Альфа", "Проверка пустого ответа")
+	if rep.Metrics != nil || rep.MetricsError == "" {
+		t.Fatalf("empty {} stats request must fail validation as MetricsError, got metrics=%+v err=%q", rep.Metrics, rep.MetricsError)
+	}
+	if rep.Reviews == nil || rep.ReviewsError != "" {
+		t.Fatalf("valid stats reviews must be preserved when stats request is empty: reviews=%+v err=%q", rep.Reviews, rep.ReviewsError)
+	}
+
+	s := NewState(srv.URL)
+	s.Views = append(s.Views, ViewFrame{Kind: ViewRequestReport, Report: &rep})
+	frame := strings.Join(RenderPlainLines(s, 130, 32, time.Date(2026, 12, 16, 11, 10, 0, 0, time.UTC)), "\n")
+	for _, want := range []string{
+		"Не удалось загрузить основную сводку (stats request)",
+		"Итого ACP (из stats reviews): активно 40с · ходов 2 · токены 7100 (2/2 ход.)",
+		"Раунд 1 (hybrid): пройдено · блок. замечаний: 0",
+		"токены revmux: 4800",
+	} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("missing %q in empty-metrics fallback report:\n%s", want, frame)
+		}
+	}
+	for _, forbidden := range []string{
+		"Ожидание: решения 0с",
+		"Карточки: отправок на ревью 0",
+		"От имени владельца: решений 0",
+	} {
+		if strings.Contains(frame, forbidden) {
+			t.Fatalf("empty {} stats request rendered false zero %q:\n%s", forbidden, frame)
+		}
+	}
+}
