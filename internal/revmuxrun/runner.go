@@ -634,13 +634,21 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 	if err != nil {
 		return classifyCommandError(err, "revmux")
 	}
-	if res.StdoutTruncated {
-		return errorResult(res.ExitCode, "revmux report exceeded size limit")
-	}
 	if res.Signaled {
 		return errorResult(res.ExitCode, "revmux terminated by signal")
 	}
-	return ParseReport(res.Stdout, res.ExitCode, in.RevmuxTask, in.RevmuxRun)
+	var out RunResult
+	var scopePath string
+	var reportTel parsedTelemetry
+	var hasReportStats bool
+	if res.StdoutTruncated {
+		out = errorResult(res.ExitCode, "revmux report exceeded size limit")
+	} else {
+		out, scopePath, reportTel, hasReportStats = parseReportWithTelemetry(res.Stdout, res.ExitCode, in.RevmuxTask, in.RevmuxRun)
+	}
+	manifestTel, hasManifest := readBoundManifest(tasksDir, paths.RoundDir, in.RevmuxTask, in.RevmuxRun, in.Profile)
+	out.Telemetry = buildRunTelemetry(out.Outcome, out.Sources, scopePath, reportTel, hasReportStats, manifestTel, hasManifest)
+	return out
 }
 
 func classifyCommandError(err error, stage string) RunResult {

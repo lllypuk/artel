@@ -74,6 +74,7 @@ func toStoreReviewFinish(res revmuxrun.RunResult) store.ReviewFinish {
 		Findings:          findings,
 		OpenQuestions:     res.OpenQuestions,
 		FindingsTruncated: res.FindingsTruncated,
+		Telemetry:         res.Telemetry,
 		StopReason:        res.Reason,
 	}
 	switch res.Outcome {
@@ -190,6 +191,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 			State:      domain.RequestReviewError,
 			ExitCode:   finish.ExitCode,
 			Findings:   []domain.RequestReviewFinding{},
+			Telemetry:  finish.Telemetry,
 			StopReason: SafeWorkspaceReason(verifyErr),
 		}, maxRounds)
 	}
@@ -204,6 +206,7 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 			State:      domain.RequestReviewError,
 			ExitCode:   finish.ExitCode,
 			Findings:   []domain.RequestReviewFinding{},
+			Telemetry:  finish.Telemetry,
 			StopReason: SafeWorkspaceReason(lockErr),
 		}, maxRounds)
 	}

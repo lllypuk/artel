@@ -1,6 +1,6 @@
 # Artel Business Metrics Semantics and Store Projections
 
-This document specifies the SQLite-backed metric projections implemented in [`internal/store`](../internal/store/metrics.go) for autonomous requests and cards, for use by the owner HTTP API, `artelctl` CLI (`artelctl stats project|request|task|agents`), and calling agents.
+This document specifies the SQLite-backed metric projections implemented in [`internal/store`](../internal/store/metrics.go) for autonomous requests and cards, for use by the owner HTTP API, `artelctl` CLI (`artelctl stats project|request|reviews|task|agents`), and calling agents.
 
 ## Store Projection Entry Points
 
@@ -10,6 +10,7 @@ All projections execute inside a single `ReadOnly` SQLite transaction; when `as_
 | --- | --- | --- | --- |
 | `Store.ProjectMetrics` | `ProjectMetricsQuery` | `ProjectMetricsReport` | `artelctl stats project` |
 | `Store.RequestMetrics` | `RequestMetricsQuery` | `RequestMetricsReport` | `artelctl stats request` |
+| `Store.RequestReviewsMetrics` | `RequestReviewsMetricsQuery` | `RequestReviewsMetricsReport` | `artelctl stats reviews` |
 | `Store.CardMetrics` | `CardMetricsQuery` | `CardMetricsReport` | `artelctl stats task` |
 | `Store.AgentMetrics` | `AgentMetricsQuery` | `AgentMetricsReport` | `artelctl stats agents` |
 
@@ -140,7 +141,24 @@ Attributed strictly once per turn by `claimed_at` in the window:
   - **agy** (`agy 1.5.28` local ACP probe): schema supports `PromptResponse.usage` token fields (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`) and context occupancy updates (`used`/`size`), without ACP `currency` or `modelCalls` fields; live authenticated prompts were not run without real credentials.
   - **Codex / Pi**: `codex-acp` and `openma-pi-acp` were not on PATH during Card 1 local probing, so adapter-reported usage fields remain optional and adapter-dependent (`null` with `missing_turns` coverage whenever absent).
 
-## Schema v11–v18 and Known Limitations
+## Review-Round Telemetry and ACP Intervals (`stats reviews`)
+
+`Store.RequestReviewsMetrics` (`GET /v1/stats/requests/{request}/reviews`, `artelctl stats reviews --request REQUEST_UUID`) joins `request_reviews`, schema v21 `request_review_metrics` (via `loadRequestReviewMetricsTx`), and `acp_turns` inside one `ReadOnly` SQLite transaction at a single server-captured `window.as_of`:
+
+- **Strict separation of `revmux` vs ACP**:
+  - `revmux` (`RequestReviewRevmuxSummary`) and `rounds[]` (`RequestReviewRoundMetrics`) report per-round canonical Artel identity (`review_id`, `round`, `cycle`, `revmux_task`, `revmux_run`, `base_revision`, `head_revision`, `retry_of`, `profile`), outcome (`state`, `exit_code`, nullable `gate_passed`, nullable `gating_count`, nullable `degraded`, nullable aggregated `sources`: `{expected, reported, degraded_count}` without raw degraded source strings), daemon timing (`created_at`, `started_at`, `finished_at`, `queue_wait_ms`, nullable `daemon_duration_ms`), and whole-run `revmux` telemetry (`status`: `complete` | `partial` | `unavailable` | `unknown`, `source`: `none` | `report` | `manifest` | `report_and_manifest`, nullable `duration_ms`, nullable `tokens`, `revmux_started_at`, `revmux_finished_at`, `recorded_at`). Stage and per-agent token breakdowns are never re-summed.
+  - `revmux.duration_ms`, `revmux.tokens`, and `revmux.daemon_duration_ms` use `RevmuxCounter` (`{total, overflow, reported_rounds, missing_rounds, total_rounds}`), matching `UsageCounter` semantics: `total` is `null` when `reported_rounds == 0` or `overflow == true`, whereas an explicit `0` reported by `revmux` increments `reported_rounds` and sums as `0`.
+  - Unknown vs incomplete vs zero across states: legacy pre-v21 rounds, active `pending`/`running` rounds, and restart-`interrupted` rounds (no `request_review_metrics` row) report `revmux.status: "unknown"` with `duration_ms: null` and `tokens: null`; pre-execution failures or missing/defective telemetry report `status: "unavailable"`; single-field or degraded/drift telemetry reports `status: "partial"`. For `pending`, `running`, `error`, and `interrupted` rounds, `gate_passed` and `gating_count` are `null` (never synthesized as `0` blocking findings); for `interrupted`, `daemon_duration_ms` is `null` (never treating restart reconciliation time as run duration).
+- **Non-overlapping `[from, to)` ACP timeline partition (`acp.intervals` and `acp.totals`)**:
+  - `acp.intervals` partitions `(-∞, as_of]` into contiguous, explainable half-open `[from, to)` slices using Artel daemon round boundaries (`started_at`, `finished_at`):
+    - `before_first_review`: primary work before the first round executes (or all work up to `as_of` when 0 rounds exist or round 1 is still `pending`).
+    - `during_review`: execution window `[started_at, finished_at)` (or `[started_at, as_of]` while `running`) for each round that entered execution, ensuring any ACP turn overlapping or claimed during review is never dropped. Pre-execution `error` rounds (`started_at == null`) split at `finished_at` without emitting a `during_review` slice.
+    - `between_reviews`: work between round `i` finishing and round `i+1` starting (open at `as_of` if round `i+1` is `pending`).
+    - `after_last_review`: work after the last finished round up to `as_of`.
+  - Each interval reports `effort` (`RoleEffortSummary`: `total`, `coordinator`, `developer`), `reliability`, and `usage` using the exact same `[from, to)` rules as `RequestMetrics`: active durations clip to each overlapping interval, while `claimed_turns`, `reliability`, and `usage` attribute strictly once by `claimed_at`. Because `after_last_review` is labeled factually and split by role, post-pass close overhead is never misattributed to developer rework.
+  - **Privacy**: never includes goal text, card titles, channel dialogue, review finding bodies/fixes, verification prose, raw degraded source strings, prompts, secrets, `scope_path`, or worktree paths.
+
+## Schema v11–v21 and Known Limitations
 
 - Schema v11 (`internal/store/metrics_schema.sql`) adds three internal columns without altering `/acp/v1/requests` wire JSON:
   - `work_requests.started_at` (set on `start`)
@@ -148,17 +166,19 @@ Attributed strictly once per turn by `claimed_at` in the window:
   - `request_channel.released_block` (set on owner unblock recovery; backfilled from v10 `acp_turns.unblocked_at` during migration)
 - Schema v17 (`migrateACPRecovery` in `internal/store/acp.go`) adds bounded pre-prompt retry state (`acp_assignments.setup_retry_count`, `acp_assignments.setup_retry_after_ms`) and durable recovery attribution (`acp_turns.recovery_mode`, backfilling historical `automatic_restart_requeue` and `owner_unblock` rows).
 - Schema v18 adds block reaction bindings, reactions and analysis attempts. A transient setup retry does not create a block reaction.
+- Schema v21 (`internal/store/request_review_metrics_schema.sql`) adds `request_review_metrics`, storing verified whole-run `revmux` telemetry bound to `(review_id, request_id, round, cycle, revmux_task, revmux_run, base_revision, head_revision)` atomically on round completion; pre-v21 rounds without a row surface `status: "unknown"` and `null` counters.
 - Pre-v11 legacy rows retain `NULL` for missing `started_at`/`created_at`; projections never synthesize missing timestamps and instead surface explicit unknown coverage counts.
 - **Live-only assignment history**: `acp_assignments` stores current assignment state only, so historical queued-for-slot snapshots at arbitrary past timestamps are not available.
 
 ## Owner HTTP API and Authentication
 
-All four read-only metrics endpoints are mounted strictly under the owner-only `/v1/` prefix and validated against [`api/openapi.yaml`](../api/openapi.yaml):
+All five read-only metrics endpoints are mounted strictly under the owner-only `/v1/` prefix and validated against [`api/openapi.yaml`](../api/openapi.yaml):
 
 | Method & Path | Query Parameters | Report Schema |
 | --- | --- | --- |
 | `GET /v1/stats/projects/{project}` | `from`, `to` | `ProjectMetricsReport` |
 | `GET /v1/stats/requests/{request}` | `from`, `to` | `RequestMetricsReport` |
+| `GET /v1/stats/requests/{request}/reviews` | *(none)* | `RequestReviewsMetricsReport` |
 | `GET /v1/stats/tasks/{card}` | `request_id`, `from`, `to` | `CardMetricsReport` |
 | `GET /v1/stats/agents` | `project_id`, `request_id`, `card_id`, `role`, `adapter`, `profile_key`, `model`, `from`, `to` | `AgentMetricsReport` |
 
@@ -171,6 +191,7 @@ All four read-only metrics endpoints are mounted strictly under the owner-only `
 ```sh
 artelctl stats project --project PROJECT_UUID [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
 artelctl stats request --request REQUEST_UUID [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+artelctl stats reviews --request REQUEST_UUID [--json] --endpoint URL --token-file PATH
 artelctl stats task    --card CARD_UUID [--request REQUEST_UUID] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
 artelctl stats agents  [--project UUID] [--request UUID] [--card UUID] [--role coordinator|developer] [--adapter codex|agy|pi|unknown] [--profile KEY|unknown] [--model MODEL|unknown] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
 ```
@@ -195,10 +216,13 @@ Using the isolated daemon variables from [Developing Artel](development.md#isola
 # 3. Single request (including per-card summaries, waits, autonomy, and usage)
 "$ARTELCTL" stats request --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
 
-# 4. Single autonomous work request card (developer effort only; coordinator turns stay at request scope)
+# 4. Per-round revmux telemetry and non-overlapping ACP intervals for one request
+"$ARTELCTL" stats reviews --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 5. Single autonomous work request card (developer effort only; coordinator turns stay at request scope)
 "$ARTELCTL" stats task --card "$CARD" --request "$REQUEST" --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
 
-# 5. Grouped agent slice filtered before aggregation by role, adapter, exact profile_key, and model
+# 6. Grouped agent slice filtered before aggregation by role, adapter, exact profile_key, and model
 "$ARTELCTL" stats agents --project "$PROJECT" --role coordinator --adapter codex \
   --profile "$PROFILE_KEY" --model gpt-6.2-astra \
   --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
@@ -293,9 +317,60 @@ Per-decision delivery confirmation and post-confirmation response latency (`deci
 }
 ```
 
+Per-round `revmux` telemetry alongside non-overlapping `[from, to)` ACP intervals (`artelctl stats reviews --request "$REQUEST"`):
+
+```json
+{
+  "project_id": "...",
+  "request_id": "...",
+  "request_state": "done",
+  "review_required": true,
+  "window": {"as_of": "2026-12-15T12:10:00Z", "from": null, "to": null},
+  "revmux": {
+    "total_rounds": 2,
+    "active_rounds": 0,
+    "by_state": {"pending": 0, "running": 0, "passed": 1, "failed": 1, "degraded": 0, "error": 0, "interrupted": 0},
+    "by_telemetry_status": {"complete": 2, "partial": 0, "unavailable": 0, "unknown": 0},
+    "duration_ms": {"total": 6400, "overflow": false, "reported_rounds": 2, "missing_rounds": 0, "total_rounds": 2},
+    "tokens": {"total": 18500, "overflow": false, "reported_rounds": 2, "missing_rounds": 0, "total_rounds": 2},
+    "daemon_duration_ms": {"total": 6600, "overflow": false, "reported_rounds": 2, "missing_rounds": 0, "total_rounds": 2}
+  },
+  "rounds": [
+    {
+      "review_id": "...", "round": 1, "cycle": 1, "revmux_task": "artel-...", "revmux_run": "01-initial",
+      "base_revision": "...", "head_revision": "...", "retry_of": null, "profile": "hybrid",
+      "state": "failed", "exit_code": 1, "gate_passed": false, "gating_count": 1, "degraded": false,
+      "sources": {"expected": 2, "reported": 2, "degraded_count": 0},
+      "created_at": "2026-12-15T12:00:00Z", "started_at": "2026-12-15T12:00:00.1Z", "finished_at": "2026-12-15T12:00:04.3Z",
+      "queue_wait_ms": 100, "daemon_duration_ms": 4200,
+      "revmux": {"status": "complete", "source": "report", "duration_ms": 4100, "tokens": 12000, "revmux_started_at": "2026-12-15T12:00:00Z", "revmux_finished_at": "2026-12-15T12:00:04.1Z", "recorded_at": "2026-12-15T12:00:04.3Z"}
+    },
+    {
+      "review_id": "...", "round": 2, "cycle": 1, "revmux_task": "artel-...", "revmux_run": "02-after-fix",
+      "base_revision": "...", "head_revision": "...", "retry_of": null, "profile": "hybrid-final",
+      "state": "passed", "exit_code": 0, "gate_passed": true, "gating_count": 0, "degraded": false,
+      "sources": {"expected": 2, "reported": 2, "degraded_count": 0},
+      "created_at": "2026-12-15T12:05:00Z", "started_at": "2026-12-15T12:05:00.1Z", "finished_at": "2026-12-15T12:05:02.5Z",
+      "queue_wait_ms": 100, "daemon_duration_ms": 2400,
+      "revmux": {"status": "complete", "source": "manifest", "duration_ms": 2300, "tokens": 6500, "revmux_started_at": "2026-12-15T12:05:00Z", "revmux_finished_at": "2026-12-15T12:05:02.3Z", "recorded_at": "2026-12-15T12:05:02.5Z"}
+    }
+  ],
+  "acp": {
+    "totals": {"effort": {"...": "..."}, "reliability": {"...": "..."}, "usage": {"...": "..."}},
+    "intervals": [
+      {"kind": "before_first_review", "window": {"as_of": "...", "from": null, "to": "2026-12-15T12:00:00.1Z"}, "round": null, "review_id": null, "after_round": null, "after_review_id": null, "before_round": 1, "before_review_id": "...", "effort": {"...": "..."}, "reliability": {"...": "..."}, "usage": {"...": "..."}},
+      {"kind": "during_review", "window": {"as_of": "...", "from": "2026-12-15T12:00:00.1Z", "to": "2026-12-15T12:00:04.3Z"}, "round": 1, "review_id": "...", "after_round": null, "after_review_id": null, "before_round": null, "before_review_id": null, "effort": {"...": "..."}, "reliability": {"...": "..."}, "usage": {"...": "..."}},
+      {"kind": "between_reviews", "window": {"as_of": "...", "from": "2026-12-15T12:00:04.3Z", "to": "2026-12-15T12:05:00.1Z"}, "round": null, "review_id": null, "after_round": 1, "after_review_id": "...", "before_round": 2, "before_review_id": "...", "effort": {"...": "..."}, "reliability": {"...": "..."}, "usage": {"...": "..."}},
+      {"kind": "during_review", "window": {"as_of": "...", "from": "2026-12-15T12:05:00.1Z", "to": "2026-12-15T12:05:02.5Z"}, "round": 2, "review_id": "...", "after_round": null, "after_review_id": null, "before_round": null, "before_review_id": null, "effort": {"...": "..."}, "reliability": {"...": "..."}, "usage": {"...": "..."}},
+      {"kind": "after_last_review", "window": {"as_of": "...", "from": "2026-12-15T12:05:02.5Z", "to": null}, "round": null, "review_id": null, "after_round": 2, "after_review_id": "...", "before_round": null, "before_review_id": null, "effort": {"...": "..."}, "reliability": {"...": "..."}, "usage": {"...": "..."}}
+    ]
+  }
+}
+```
+
 ## Isolated Verification Scenario
 
-Run the isolated end-to-end owner CLI scenario to verify live work (`running`, `queued`, `waiting_for_owner`), completed work with review returns and partial usage/cost deltas, 100% missing usage (`null`, never zero), `stats agents` `--profile` filtering, historical `[from, to)` windows, and strict owner auth:
+Run the isolated end-to-end owner CLI scenario to verify live work (`running`, `queued`, `waiting_for_owner`), completed work with review returns and partial usage/cost deltas, mandatory `revmux` review-round metrics (`major -> rework -> pass` read with one `artelctl stats reviews` command, repeated reads, artifact deletion + daemon restart durability, and strict separation of `revmux` vs ACP counters), 100% missing usage (`null`, never zero), `stats agents` `--profile` filtering, historical `[from, to)` windows, and strict owner auth:
 
 ```sh
 make test-stats-e2e

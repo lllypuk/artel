@@ -77,6 +77,9 @@ var deliveryGroupsSchema string
 //go:embed overview_indexes_schema.sql
 var overviewIndexesSchema string
 
+//go:embed request_review_metrics_schema.sql
+var requestReviewMetricsSchema string
+
 const schemaVersion = 21
 
 type Store struct {
@@ -440,7 +443,12 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 	if err := migrateDeliveryGroups(ctx, tx, version); err != nil {
 		return err
 	}
+	// Both changes belong to v21. The metrics schema advances user_version
+	// only after the overview indexes have been installed in this transaction.
 	if err := migrateOverviewIndexes(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateRequestReviewMetrics(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{

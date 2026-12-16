@@ -19,7 +19,7 @@ func run(args []string, out, errOut io.Writer) int {
 	if len(args) == 1 {
 		switch args[0] {
 		case "--help", "-h":
-			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | delivery-groups --help | notifications --help | callbacks --help | block-reactions --help | stats project|request|task|agents [flags]")
+			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | delivery-groups --help | notifications --help | callbacks --help | block-reactions --help | stats project|request|reviews|task|agents [flags]")
 		case "--version":
 			return printOutput(out, "artelctl 0.1.0-dev")
 		}

@@ -20,6 +20,9 @@ func mountStats(mux *http.ServeMux, s *store.Store) {
 	mux.HandleFunc("GET /v1/stats/requests/{request}", func(w http.ResponseWriter, r *http.Request) {
 		handleRequestStats(w, r, s)
 	})
+	mux.HandleFunc("GET /v1/stats/requests/{request}/reviews", func(w http.ResponseWriter, r *http.Request) {
+		handleRequestReviewsStats(w, r, s)
+	})
 	mux.HandleFunc("GET /v1/stats/tasks/{card}", func(w http.ResponseWriter, r *http.Request) {
 		handleTaskStats(w, r, s)
 	})
@@ -134,6 +137,22 @@ func handleRequestStats(w http.ResponseWriter, r *http.Request, s *store.Store) 
 	report, err := s.RequestMetrics(r.Context(), store.RequestMetricsQuery{
 		RequestID: requestID,
 		Period:    period,
+	})
+	sendStats(w, report, err)
+}
+
+func handleRequestReviewsStats(w http.ResponseWriter, r *http.Request, s *store.Store) {
+	requestID := r.PathValue("request")
+	if !validNonNilUUID(requestID) {
+		publicError(w, domain.Invalid("canonical request UUID required"))
+		return
+	}
+	if _, err := parseStatsQuery(r, map[string]bool{}); err != nil {
+		publicError(w, err)
+		return
+	}
+	report, err := s.RequestReviewsMetrics(r.Context(), store.RequestReviewsMetricsQuery{
+		RequestID: requestID,
 	})
 	sendStats(w, report, err)
 }

@@ -18,4 +18,3 @@ CREATE INDEX IF NOT EXISTS request_decisions_open
 CREATE INDEX IF NOT EXISTS acp_assignments_active_phase
  ON acp_assignments(phase, request_id)
  WHERE phase != 'idle';
-PRAGMA user_version=21;

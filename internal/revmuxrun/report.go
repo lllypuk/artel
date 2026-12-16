@@ -45,16 +45,18 @@ type RunResult struct {
 	Findings          []domain.RequestReviewFinding
 	OpenQuestions     []domain.RequestReviewOpenQuestion
 	FindingsTruncated bool
+	Telemetry         *domain.RequestReviewTelemetry
 	Reason            string
 	Err               error
 }
 
 func errorResult(exitCode int, reason string) RunResult {
 	return RunResult{
-		Outcome:  OutcomeError,
-		ExitCode: exitCode,
-		Findings: []domain.RequestReviewFinding{},
-		Reason:   reason,
+		Outcome:   OutcomeError,
+		ExitCode:  exitCode,
+		Findings:  []domain.RequestReviewFinding{},
+		Telemetry: unavailableTelemetry(),
+		Reason:    reason,
 	}
 }
 
@@ -227,27 +229,31 @@ func boundText(s string, maxBytes int) string {
 	return s[:n]
 }
 
-func parseReportScope(root map[string]json.RawMessage, expectedTask, expectedRun string) error {
+func parseReportScope(root map[string]json.RawMessage, expectedTask, expectedRun string) (string, error) {
 	raw, ok := root["scope"]
 	if !ok {
-		return errors.New("missing revmux scope")
+		return "", errors.New("missing revmux scope")
 	}
 	scopeMap, err := decodeObjectMap(raw)
 	if err != nil {
-		return errors.New("invalid revmux scope")
+		return "", errors.New("invalid revmux scope")
 	}
 	task, err := decodeStrictString(scopeMap, "task", true)
 	if err != nil {
-		return errors.New("invalid revmux scope task")
+		return "", errors.New("invalid revmux scope task")
 	}
 	run, err := decodeStrictString(scopeMap, "run", true)
 	if err != nil {
-		return errors.New("invalid revmux scope run")
+		return "", errors.New("invalid revmux scope run")
 	}
 	if task != expectedTask || run != expectedRun {
-		return errors.New("revmux report scope mismatch")
+		return "", errors.New("revmux report scope mismatch")
 	}
-	return nil
+	scopePath, err := decodeOptionalStringField(scopeMap, "scope_path")
+	if err != nil {
+		scopePath = ""
+	}
+	return scopePath, nil
 }
 
 func validateRoster(raw json.RawMessage, expected, reported int, degraded []string) error {
@@ -506,41 +512,48 @@ func validateRawReportJSON(data []byte, exitCode int) (map[string]json.RawMessag
 
 // ParseReport strictly parses and validates revmux stdout JSON alongside exitCode.
 // Only exit codes 0 and 1 produce parsed findings; all invalid, mismatched, or
-// contradictory reports return OutcomeError.
+// contradictory reports return OutcomeError. Optional stats telemetry is
+// extracted best-effort without altering the review verdict.
 func ParseReport(data []byte, exitCode int, expectedTask, expectedRun string) RunResult {
+	res, _, _, _ := parseReportWithTelemetry(data, exitCode, expectedTask, expectedRun)
+	return res
+}
+
+func parseReportWithTelemetry(data []byte, exitCode int, expectedTask, expectedRun string) (RunResult, string, parsedTelemetry, bool) {
 	root, err := validateRawReportJSON(data, exitCode)
 	if err != nil {
-		return errorResult(exitCode, err.Error())
+		return errorResult(exitCode, err.Error()), "", parsedTelemetry{}, false
 	}
-	if err = parseReportScope(root, expectedTask, expectedRun); err != nil {
-		return errorResult(exitCode, err.Error())
+	scopePath, err := parseReportScope(root, expectedTask, expectedRun)
+	if err != nil {
+		return errorResult(exitCode, err.Error()), "", parsedTelemetry{}, false
 	}
 	sources, err := parseReportSources(root)
 	if err != nil {
-		return errorResult(exitCode, err.Error())
+		return errorResult(exitCode, err.Error()), "", parsedTelemetry{}, false
 	}
 	findings, actualGating, truncated, err := parseReportFindings(root)
 	if err != nil {
-		return errorResult(exitCode, err.Error())
+		return errorResult(exitCode, err.Error()), "", parsedTelemetry{}, false
 	}
 	if (exitCode == 1) != (len(findings) > 0) {
-		return errorResult(exitCode, "revmux exit code contradicts findings")
+		return errorResult(exitCode, "revmux exit code contradicts findings"), "", parsedTelemetry{}, false
 	}
 	openQuestions, err := parseOpenQuestions(root)
 	if err != nil {
-		return errorResult(exitCode, err.Error())
+		return errorResult(exitCode, err.Error()), "", parsedTelemetry{}, false
 	}
 	gatePassed, err := decodeStrictBool(root, "gate_passed")
 	if err != nil {
-		return errorResult(exitCode, "invalid revmux gate_passed")
+		return errorResult(exitCode, "invalid revmux gate_passed"), "", parsedTelemetry{}, false
 	}
 	gatingCount, err := decodeStrictInt(root, "gating_count", true)
 	if err != nil || gatingCount < 0 || gatingCount != actualGating {
-		return errorResult(exitCode, "inconsistent revmux gating_count")
+		return errorResult(exitCode, "inconsistent revmux gating_count"), "", parsedTelemetry{}, false
 	}
 	wantPassed := len(sources.Degraded) == 0 && gatingCount == 0
 	if gatePassed != wantPassed {
-		return errorResult(exitCode, "contradictory revmux gate_passed state")
+		return errorResult(exitCode, "contradictory revmux gate_passed state"), "", parsedTelemetry{}, false
 	}
 	res := RunResult{
 		ExitCode:          exitCode,
@@ -560,5 +573,7 @@ func ParseReport(data []byte, exitCode int, expectedTask, expectedRun string) Ru
 	default:
 		res.Outcome = OutcomeFailed
 	}
-	return res
+	reportTel, hasReportStats := extractReportTelemetry(root)
+	res.Telemetry = buildRunTelemetry(res.Outcome, res.Sources, scopePath, reportTel, hasReportStats, parsedTelemetry{}, false)
+	return res, scopePath, reportTel, hasReportStats
 }
