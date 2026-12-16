@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -34,6 +35,8 @@ type detailResult struct {
 	fetchedMetrics       bool
 	fetchedReviews       bool
 	fetchedCards         bool
+	fetchedTask          bool
+	fetchedTransitions   bool
 	requestMetricsOnly   bool
 	requestID            string
 	requestMetrics       *store.RequestMetricsReport
@@ -42,28 +45,39 @@ type detailResult struct {
 	request              *RequestDetail
 	report               *RequestReportDetail
 	cardCompare          *CardCompareDetail
+	cardHistory          *CardHistoryDetail
 }
 
 type pendingDetailAction struct {
-	action                Action
-	force                 bool
-	includeMetrics        bool
-	includeReviews        bool
-	includeCards          bool
-	metricsOnly           bool
-	prevMetrics           *store.RequestMetricsReport
-	prevMetricsFailed     bool
-	prevMetricsError      string
-	prevMetricsCardsError string
-	prevMetricsStale      bool
-	prevReviews           *store.RequestReviewsMetricsReport
-	prevReviewsError      string
-	prevReviewsStale      bool
-	prevCardTitles        map[string]string
-	prevCardsLoaded       bool
-	prevCardsError        string
-	prevCardsStale        bool
-	prevCardsClipped      bool
+	action                 Action
+	force                  bool
+	includeMetrics         bool
+	includeReviews         bool
+	includeCards           bool
+	includeTask            bool
+	includeTransitions     bool
+	metricsOnly            bool
+	prevMetrics            *store.RequestMetricsReport
+	prevMetricsFailed      bool
+	prevMetricsError       string
+	prevMetricsCardsError  string
+	prevMetricsStale       bool
+	prevReviews            *store.RequestReviewsMetricsReport
+	prevReviewsError       string
+	prevReviewsStale       bool
+	prevCardTitles         map[string]string
+	prevCardsLoaded        bool
+	prevCardsError         string
+	prevCardsStale         bool
+	prevCardsClipped       bool
+	prevTaskMetrics        *store.CardMetricsReport
+	prevTaskError          string
+	prevTaskStale          bool
+	prevTransitions        []domain.CardTransition
+	prevTransitionsLoaded  bool
+	prevTransitionsError   string
+	prevTransitionsStale   bool
+	prevTransitionsClipped bool
 }
 
 type runner struct {
@@ -100,6 +114,11 @@ type runner struct {
 	cardCompareCardsErrCount   map[string]int
 	cardCompareCardsErrAfter   map[string]time.Time
 	cardCompareLiveAfter       map[string]time.Time
+	cardHistoryTaskErrCount    map[string]int
+	cardHistoryTaskErrAfter    map[string]time.Time
+	cardHistoryTransErrCount   map[string]int
+	cardHistoryTransErrAfter   map[string]time.Time
+	cardHistoryLiveAfter       map[string]time.Time
 }
 
 // Run executes the read-only interactive TUI event loop until the user quits,
@@ -149,6 +168,11 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 		cardCompareCardsErrCount:   make(map[string]int),
 		cardCompareCardsErrAfter:   make(map[string]time.Time),
 		cardCompareLiveAfter:       make(map[string]time.Time),
+		cardHistoryTaskErrCount:    make(map[string]int),
+		cardHistoryTaskErrAfter:    make(map[string]time.Time),
+		cardHistoryTransErrCount:   make(map[string]int),
+		cardHistoryTransErrAfter:   make(map[string]time.Time),
+		cardHistoryLiveAfter:       make(map[string]time.Time),
 	}
 	defer r.cancelDetailFetch()
 	if err := r.renderNow(); err != nil {
@@ -259,6 +283,10 @@ func actionTargetKey(action Action) string {
 		if action.RequestID != "" {
 			return "cardcmp:" + action.RequestID
 		}
+	case ViewCardHistory:
+		if action.RequestID != "" && action.CardID != "" {
+			return "cardhist:" + action.RequestID + ":" + action.CardID
+		}
 	}
 	return ""
 }
@@ -280,7 +308,7 @@ func (r *runner) currentFingerprintForAction(action Action) string {
 		if action.Attention != nil {
 			return attentionMaterialFingerprint(r.state.Snapshot, *action.Attention)
 		}
-	case ViewRequest, ViewRequestReport, ViewCardCompare:
+	case ViewRequest, ViewRequestReport, ViewCardCompare, ViewCardHistory:
 		if action.RequestID != "" {
 			return requestMaterialFingerprint(r.state.Snapshot, action.RequestID)
 		}
@@ -313,6 +341,8 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 			next.includeMetrics = next.includeMetrics || r.detailPending.includeMetrics
 			next.includeReviews = next.includeReviews || r.detailPending.includeReviews
 			next.includeCards = next.includeCards || r.detailPending.includeCards
+			next.includeTask = next.includeTask || r.detailPending.includeTask
+			next.includeTransitions = next.includeTransitions || r.detailPending.includeTransitions
 			next.metricsOnly = next.metricsOnly && r.detailPending.metricsOnly && !next.force
 		}
 		r.detailPending = &next
@@ -442,6 +472,97 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 			case <-detCtx.Done():
 			}
 		}()
+	case ViewCardHistory:
+		r.launchCardHistoryFetch(detCtx, seq, next)
+	}
+}
+
+func (r *runner) launchCardHistoryFetch(detCtx context.Context, seq uint64, next pendingDetailAction) {
+	reqID := next.action.RequestID
+	cardID := next.action.CardID
+	hc := r.cardHistoryContext(reqID, cardID)
+	opts := FetchCardHistoryOptions{
+		Force:                  next.force,
+		IncludeTask:            next.includeTask,
+		IncludeTransitions:     next.includeTransitions,
+		RequestState:           hc.reqState,
+		CardTitle:              hc.cardTitle,
+		CardTitles:             cloneCardTitles(hc.cardTitles),
+		PrevTaskMetrics:        cloneCardMetricsReport(next.prevTaskMetrics),
+		PrevTaskError:          next.prevTaskError,
+		PrevTaskStale:          next.prevTaskStale,
+		PrevTransitions:        cloneCardTransitions(next.prevTransitions),
+		PrevTransitionsLoaded:  next.prevTransitionsLoaded,
+		PrevTransitionsError:   next.prevTransitionsError,
+		PrevTransitionsStale:   next.prevTransitionsStale,
+		PrevTransitionsClipped: next.prevTransitionsClipped,
+	}
+	go func() {
+		det := r.client.FetchCardHistoryWithOptions(detCtx, reqID, cardID, hc.projectName, hc.goal, opts)
+		select {
+		case r.detailCh <- detailResult{
+			seq:                seq,
+			fetchedTask:        opts.IncludeTask,
+			fetchedTransitions: opts.IncludeTransitions,
+			cardHistory:        &det,
+		}:
+		case <-detCtx.Done():
+		}
+	}()
+}
+
+type cardHistoryContextInfo struct {
+	projectName string
+	goal        string
+	cardTitle   string
+	reqState    string
+	cardTitles  map[string]string
+}
+
+func firstNonEmpty(cur, fallback string) string {
+	if cur != "" {
+		return cur
+	}
+	return fallback
+}
+
+func (r *runner) cardHistoryContext(requestID, cardID string) cardHistoryContextInfo {
+	pName, goal := r.reportContextForRequest(requestID)
+	info := cardHistoryContextInfo{projectName: pName, goal: goal}
+	for i := len(r.state.Views) - 1; i >= 0; i-- {
+		frame := r.state.Views[i]
+		info.mergeFrame(frame, requestID, cardID)
+	}
+	if row, ok := r.state.findRequestRow(requestID); ok && row.State != "" {
+		info.reqState = row.State
+	}
+	return info
+}
+
+func (info *cardHistoryContextInfo) mergeFrame(frame ViewFrame, requestID, cardID string) {
+	if frame.Kind == ViewCardHistory && frame.CardHistory != nil &&
+		frame.CardHistory.RequestID == requestID && frame.CardHistory.CardID == cardID {
+		ch := frame.CardHistory
+		info.cardTitle = firstNonEmpty(info.cardTitle, ch.CardTitle)
+		info.projectName = firstNonEmpty(info.projectName, ch.ProjectName)
+		info.goal = firstNonEmpty(info.goal, ch.RequestGoal)
+		info.reqState = firstNonEmpty(info.reqState, ch.RequestState)
+		if len(info.cardTitles) == 0 && len(ch.CardTitles) > 0 {
+			info.cardTitles = ch.CardTitles
+		}
+		return
+	}
+	if frame.Kind == ViewCardCompare && frame.CardCompare != nil && frame.CardCompare.RequestID == requestID {
+		cc := frame.CardCompare
+		if len(info.cardTitles) == 0 && len(cc.CardTitles) > 0 {
+			info.cardTitles = cc.CardTitles
+		}
+		if cc.CardTitles != nil {
+			info.cardTitle = firstNonEmpty(info.cardTitle, cc.CardTitles[cardID])
+		}
+		if cc.hasUsableMetrics() {
+			info.reqState = firstNonEmpty(info.reqState, cc.Metrics.Flow.State)
+		}
 	}
 }
 
@@ -478,6 +599,8 @@ func (r *runner) refreshOpenDetail(manual bool) {
 		r.refreshOpenRequestReport(cur.Report, manual)
 	case ViewCardCompare:
 		r.refreshOpenCardCompare(cur.CardCompare, manual)
+	case ViewCardHistory:
+		r.refreshOpenCardHistory(cur.CardHistory, manual)
 	default:
 		if r.detailInFlight {
 			r.cancelDetailFetch()
@@ -748,6 +871,85 @@ func (r *runner) refreshOpenCardCompare(cc *CardCompareDetail, manual bool) {
 	})
 }
 
+func cardHistoryTaskNeedsLivePoll(ch *CardHistoryDetail) bool {
+	return ch != nil && ch.TaskMetrics != nil && ch.TaskError == "" &&
+		(ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending())
+}
+
+func cardHistoryTransitionsNeedsLivePoll(ch *CardHistoryDetail) bool {
+	if ch == nil || !ch.TransitionsLoaded || ch.TransitionsError != "" {
+		return false
+	}
+	if ch.TaskMetrics != nil {
+		return ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending()
+	}
+	return ch.RequestState != "done"
+}
+
+func (r *runner) clearCardHistorySchedule(target string) {
+	delete(r.cardHistoryTaskErrCount, target)
+	delete(r.cardHistoryTaskErrAfter, target)
+	delete(r.cardHistoryTransErrCount, target)
+	delete(r.cardHistoryTransErrAfter, target)
+	delete(r.cardHistoryLiveAfter, target)
+}
+
+func (r *runner) refreshOpenCardHistory(ch *CardHistoryDetail, manual bool) {
+	if ch == nil || ch.RequestID == "" || ch.CardID == "" {
+		return
+	}
+	act := Action{Kind: ActionFetchDetail, View: ViewCardHistory, RequestID: ch.RequestID, CardID: ch.CardID}
+	target := actionTargetKey(act)
+	if manual {
+		r.clearCardHistorySchedule(target)
+		r.startDetailFetch(pendingDetailAction{
+			action:             act,
+			force:              true,
+			includeTask:        true,
+			includeTransitions: true,
+		})
+		return
+	}
+	fp := requestMaterialFingerprint(r.state.Snapshot, ch.RequestID)
+	fpChanged := r.detailFingerprint(target) != fp
+	if fpChanged {
+		r.clearCardHistorySchedule(target)
+	}
+	if !ch.Loaded && r.detailInFlight && r.detailTarget == target && !fpChanged {
+		return
+	}
+	now := time.Now()
+	liveDue := !now.Before(r.cardHistoryLiveAfter[target])
+	wantTask := r.wantReportSectionRefresh(
+		target, ch.Loaded, fpChanged,
+		ch.TaskMetrics == nil || ch.TaskError != "",
+		cardHistoryTaskNeedsLivePoll(ch), liveDue,
+		r.cardHistoryTaskErrCount, r.cardHistoryTaskErrAfter, now,
+	)
+	wantTransitions := r.wantReportSectionRefresh(
+		target, ch.Loaded, fpChanged,
+		!ch.TransitionsLoaded || ch.TransitionsError != "",
+		cardHistoryTransitionsNeedsLivePoll(ch), liveDue,
+		r.cardHistoryTransErrCount, r.cardHistoryTransErrAfter, now,
+	)
+	if !wantTask && !wantTransitions {
+		return
+	}
+	r.startDetailFetch(pendingDetailAction{
+		action:                 act,
+		includeTask:            wantTask,
+		includeTransitions:     wantTransitions,
+		prevTaskMetrics:        ch.TaskMetrics,
+		prevTaskError:          ch.TaskError,
+		prevTaskStale:          ch.TaskStale,
+		prevTransitions:        ch.Transitions,
+		prevTransitionsLoaded:  ch.TransitionsLoaded,
+		prevTransitionsError:   ch.TransitionsError,
+		prevTransitionsStale:   ch.TransitionsStale,
+		prevTransitionsClipped: ch.TransitionsClipped,
+	})
+}
+
 func requestMaterialFingerprint(snap OverviewSnapshot, requestID string) string {
 	var b strings.Builder
 	found := false
@@ -923,6 +1125,29 @@ func (r *runner) recordCardCompareRetryResult(cc *CardCompareDetail, fetchedMetr
 	}
 }
 
+func (r *runner) recordCardHistoryRetryResult(ch *CardHistoryDetail, fetchedTask, fetchedTransitions bool) {
+	if ch == nil || (!fetchedTask && !fetchedTransitions) {
+		return
+	}
+	target := "cardhist:" + ch.RequestID + ":" + ch.CardID
+	now := time.Now()
+	if fetchedTask {
+		r.recordReportSectionErr(target, ch.TaskMetrics == nil || ch.TaskError != "", r.cardHistoryTaskErrCount, r.cardHistoryTaskErrAfter, now)
+	}
+	if fetchedTransitions {
+		r.recordReportSectionErr(target, !ch.TransitionsLoaded || ch.TransitionsError != "", r.cardHistoryTransErrCount, r.cardHistoryTransErrAfter, now)
+	}
+	taskLive := cardHistoryTaskNeedsLivePoll(ch)
+	transLive := cardHistoryTransitionsNeedsLivePoll(ch)
+	liveFetched := (fetchedTask && taskLive) || (fetchedTransitions && transLive)
+	switch {
+	case !taskLive && !transLive:
+		delete(r.cardHistoryLiveAfter, target)
+	case liveFetched || r.cardHistoryLiveAfter[target].IsZero():
+		r.cardHistoryLiveAfter[target] = now.Add(r.reportLiveInterval)
+	}
+}
+
 func pruneMap[V any](m map[string]V, keep string) map[string]V {
 	next := make(map[string]V, 1)
 	if keep != "" {
@@ -943,7 +1168,10 @@ func (r *runner) pruneTrackingMaps(keepTarget string) {
 		len(r.reportLiveAfter) <= maxRunnerTrackEntries &&
 		len(r.cardCompareMetricsErrCount) <= maxRunnerTrackEntries &&
 		len(r.cardCompareCardsErrCount) <= maxRunnerTrackEntries &&
-		len(r.cardCompareLiveAfter) <= maxRunnerTrackEntries {
+		len(r.cardCompareLiveAfter) <= maxRunnerTrackEntries &&
+		len(r.cardHistoryTaskErrCount) <= maxRunnerTrackEntries &&
+		len(r.cardHistoryTransErrCount) <= maxRunnerTrackEntries &&
+		len(r.cardHistoryLiveAfter) <= maxRunnerTrackEntries {
 		return
 	}
 	r.detailFingerprints = pruneMap(r.detailFingerprints, keepTarget)
@@ -960,6 +1188,11 @@ func (r *runner) pruneTrackingMaps(keepTarget string) {
 	r.cardCompareCardsErrCount = pruneMap(r.cardCompareCardsErrCount, keepTarget)
 	r.cardCompareCardsErrAfter = pruneMap(r.cardCompareCardsErrAfter, keepTarget)
 	r.cardCompareLiveAfter = pruneMap(r.cardCompareLiveAfter, keepTarget)
+	r.cardHistoryTaskErrCount = pruneMap(r.cardHistoryTaskErrCount, keepTarget)
+	r.cardHistoryTaskErrAfter = pruneMap(r.cardHistoryTaskErrAfter, keepTarget)
+	r.cardHistoryTransErrCount = pruneMap(r.cardHistoryTransErrCount, keepTarget)
+	r.cardHistoryTransErrAfter = pruneMap(r.cardHistoryTransErrAfter, keepTarget)
+	r.cardHistoryLiveAfter = pruneMap(r.cardHistoryLiveAfter, keepTarget)
 }
 
 func (r *runner) handleDetailResult(det detailResult) error {
@@ -1007,6 +1240,11 @@ func (r *runner) handleDetailResult(det detailResult) error {
 		r.recordCardCompareRetryResult(det.cardCompare, det.fetchedMetrics, det.fetchedCards)
 		r.state.ApplyCardCompare(*det.cardCompare)
 	}
+	if det.cardHistory != nil {
+		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		r.recordCardHistoryRetryResult(det.cardHistory, det.fetchedTask, det.fetchedTransitions)
+		r.state.ApplyCardHistory(*det.cardHistory)
+	}
 	r.pruneTrackingMaps(r.detailTarget)
 	if err := r.renderNow(); err != nil {
 		return err
@@ -1037,13 +1275,17 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 			r.clearReportSchedule(actionTargetKey(action))
 		case ViewCardCompare:
 			r.clearCardCompareSchedule(actionTargetKey(action))
+		case ViewCardHistory:
+			r.clearCardHistorySchedule(actionTargetKey(action))
 		}
 		r.startDetailFetch(pendingDetailAction{
-			action:         action,
-			force:          action.View == ViewAttention,
-			includeMetrics: true,
-			includeReviews: action.View == ViewRequestReport,
-			includeCards:   action.View == ViewCardCompare,
+			action:             action,
+			force:              action.View == ViewAttention,
+			includeMetrics:     action.View != ViewCardHistory,
+			includeReviews:     action.View == ViewRequestReport,
+			includeCards:       action.View == ViewCardCompare,
+			includeTask:        action.View == ViewCardHistory,
+			includeTransitions: action.View == ViewCardHistory,
 		})
 	default:
 		if r.state.CurrentView().Kind == ViewMain && prevView != ViewMain {

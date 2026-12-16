@@ -357,6 +357,7 @@ func (c *Client) FetchRequestReportWithOptions(
 		c.mu.Lock()
 		delete(c.doneReportCache, requestID)
 		delete(c.doneCardCompareCache, requestID)
+		c.clearDoneCardHistoryForRequestLocked(requestID)
 		c.mu.Unlock()
 	} else if cached, ok := c.cachedDoneRequestReport(requestID, projectName, goal); ok {
 		return cached

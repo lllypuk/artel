@@ -99,6 +99,8 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 		body = renderRequestReportBody(s, cur, width, bodyHeight)
 	case ViewCardCompare:
 		body = renderCardCompareBody(s, cur, width, bodyHeight)
+	case ViewCardHistory:
+		body = renderCardHistoryBody(s, cur, width, bodyHeight)
 	default:
 		body = renderMainBody(s, width, bodyHeight)
 	}
@@ -231,7 +233,9 @@ func renderFooter(s *State) styledLine {
 	case ViewRequestReport:
 		return styledLine{text: " ↑/↓ прокрутка · c/Enter сравнение карточек · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	case ViewCardCompare:
-		return styledLine{text: " ↑/↓ выбор карточки · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
+		return styledLine{text: " ↑/↓ выбор · Enter история карточки · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
+	case ViewCardHistory:
+		return styledLine{text: " ↑/↓ прокрутка · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	default:
 		return styledLine{text: " ↑/↓ выбор · Tab внимание/лента · Enter открыть · c завершённые · r обновить · ? справка · q выход", style: ansiReverse}
 	}
@@ -1105,12 +1109,13 @@ func renderHelpBody(width, bodyHeight int) []styledLine {
 		"  ?                  — открыть или закрыть эту справку",
 		"  q или Ctrl+C       — безопасный выход (не влияет на очередь и агентов)",
 		"",
-		"В деталях, отчёте «Время и ревью» и сравнении карточек:",
+		"В деталях, отчёте «Время и ревью», сравнении и истории карточки:",
 		"  ↑ / ↓ или PgUp/Dn  — прокрутка / выбор карточки в сравнении",
-		"  Home/End (g / G)   — к началу или концу списка карточек",
+		"  Home/End (g / G)   — к началу или концу списка или истории",
 		"  Enter или d        — из вопроса/блокировки перейти в детали запроса",
 		"  t или Enter        — из деталей запроса открыть отчёт «Время и ревью»",
 		"  c или Enter        — из «Время и ревью» открыть сравнение карточек",
+		"  Enter              — из сравнения карточек открыть историю выбранной карточки",
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора и прокрутки",
 		"",

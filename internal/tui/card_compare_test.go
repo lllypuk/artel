@@ -407,10 +407,7 @@ func TestCardCompareSelectionScrollAndBackPreservation(t *testing.T) {
 		t.Fatalf("expected non-zero scroll to show card D at height 18")
 	}
 
-	// Enter in Б1 must be a strict no-op (no card history stub or fetch).
-	if entAct := s.HandleKey(Key{Code: KeyEnter}, 18); entAct.Kind != ActionNone || s.CurrentView().Kind != ViewCardCompare {
-		t.Fatalf("Enter in Б1 must not trigger detail fetch or stub view: act=%+v view=%s", entAct, s.CurrentView().Kind)
-	}
+	assertCardCompareEnterHistoryRoundTrip(t, s, scrollBeforeRefresh)
 
 	// Refresh with updated metrics and reordered/added cards: selection by CardID and scroll must remain intact!
 	s.ApplyCardCompare(CardCompareDetail{
@@ -466,6 +463,25 @@ func TestCardCompareSelectionScrollAndBackPreservation(t *testing.T) {
 	}
 	if s.CurrentView().Kind != ViewRequestReport || s.CurrentView().Scroll != 4 {
 		t.Fatalf("parent ViewRequestReport scroll lost: view=%s scroll=%d want 4", s.CurrentView().Kind, s.CurrentView().Scroll)
+	}
+}
+
+func assertCardCompareEnterHistoryRoundTrip(t *testing.T, s *State, scrollBeforeRefresh int) {
+	t.Helper()
+	entAct := s.HandleKey(Key{Code: KeyEnter}, 18)
+	if entAct.Kind != ActionFetchDetail || entAct.View != ViewCardHistory || entAct.RequestID != testLiveReqID || entAct.CardID != testCardD {
+		t.Fatalf("Enter in ViewCardCompare must open ViewCardHistory for selected card: act=%+v view=%s", entAct, s.CurrentView().Kind)
+	}
+	if s.CurrentView().Kind != ViewCardHistory || s.CurrentView().CardHistory == nil || s.CurrentView().CardHistory.CardID != testCardD {
+		t.Fatalf("expected ViewCardHistory for %s, got view=%s ch=%+v", testCardD, s.CurrentView().Kind, s.CurrentView().CardHistory)
+	}
+	backFromHist := s.HandleKey(Key{Code: KeyEsc}, 18)
+	if backFromHist.Kind != ActionFetchDetail || backFromHist.View != ViewCardCompare || backFromHist.RequestID != testLiveReqID {
+		t.Fatalf("expected Esc from ViewCardHistory to refresh ViewCardCompare, got %+v", backFromHist)
+	}
+	if s.CurrentView().Kind != ViewCardCompare || s.CurrentView().CardCompare.SelectedCardID != testCardD || s.CurrentView().Scroll != scrollBeforeRefresh {
+		t.Fatalf("returning from ViewCardHistory lost selection or scroll: view=%s sel=%s scroll=%d want %d",
+			s.CurrentView().Kind, s.CurrentView().CardCompare.SelectedCardID, s.CurrentView().Scroll, scrollBeforeRefresh)
 	}
 }
 

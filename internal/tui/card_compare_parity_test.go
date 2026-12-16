@@ -20,18 +20,21 @@ import (
 )
 
 // TestCardCompareRealSQLiteAndCLIParity verifies end-to-end numerical parity
-// between real SQLite-backed GET /v1/stats/requests/{id} + /acp/v1/requests/{id}/cards
-// (the exact endpoints behind artelctl stats request and artelctl requests cards)
-// and the rendered "Сравнение карточек" screen in arteltui across:
+// between real SQLite-backed GET /v1/stats/requests/{id}, /acp/v1/requests/{id}/cards,
+// GET /v1/stats/tasks/{card}?request_id={id}, and /acp/v1/requests/{id}/cards/{card}/transitions
+// (the exact endpoints behind artelctl stats request/task and artelctl requests cards/transitions)
+// and the rendered "Сравнение карточек" and "История карточки" screens in arteltui across:
 //  1. A multi-card request with dependency wait, queue time, review return
-//     (review -> development), reopen from done (done -> development), separate
+//     (review -> development clearing candidate revision), verified acceptance,
+//     reopen from done (done -> development), second verified acceptance, separate
 //     developer time vs token leaders, higher coordinator effort/tokens, and
 //     final revmux rounds (proving neither coordinator nor revmux is attributed
 //     to cards).
 //  2. An empty request (0 cards).
-//  3. A single-card request.
-//  4. A partial/legacy request (reconciled turn with unknown duration & tokens,
-//     plus a card missing created_at yielding unknown queue/dependency wait).
+//  3. A single-card request (including Enter on len == 1 to open history).
+//  4. A partial/legacy request with unfinished ongoing intervals (reconciled turn
+//     with unknown duration & tokens, plus missing created_at yielding unknown
+//     initial stage/queue/dependency wait).
 func TestCardCompareRealSQLiteAndCLIParity(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "artel.sqlite")
@@ -145,6 +148,98 @@ func checkMultiCardComparisonParity(t *testing.T, baseURL string, client *tui.Cl
 	if strings.Contains(flat, "40000") || strings.Contains(flat, "30000") {
 		t.Fatalf("coordinator or revmux tokens leaked into card comparison:\n%s", plain)
 	}
+
+	// Open Card 2 history from ViewCardCompare (Down -> Enter) and verify CLI parity
+	// with GET /v1/stats/tasks/{card2}?request_id={req} and /transitions, then Esc back.
+	s.HandleKey(tui.Key{Code: tui.KeyDown}, 36)
+	entAct := s.HandleKey(tui.Key{Code: tui.KeyEnter}, 36)
+	if entAct.Kind != tui.ActionFetchDetail || entAct.View != tui.ViewCardHistory || entAct.CardID != card2ID {
+		t.Fatalf("expected Enter on Card 2 to open ViewCardHistory, got %+v", entAct)
+	}
+	checkMultiCardHistoryParity(t, baseURL, client, s, multiReqID, card2ID, cc.CardTitles, base)
+	backAct := s.HandleKey(tui.Key{Code: tui.KeyEsc}, 36)
+	if backAct.View != tui.ViewCardCompare || s.CurrentView().Kind != tui.ViewCardCompare ||
+		s.CurrentView().CardCompare.SelectedCardID != card2ID {
+		t.Fatalf("Esc from Card 2 history did not restore selection %s: act=%+v view=%s sel=%s",
+			card2ID, backAct, s.CurrentView().Kind, s.CurrentView().CardCompare.SelectedCardID)
+	}
+}
+
+func checkMultiCardHistoryParity(
+	t *testing.T,
+	baseURL string,
+	client *tui.Client,
+	s *tui.State,
+	multiReqID, card2ID string,
+	titles map[string]string,
+	base time.Time,
+) {
+	t.Helper()
+	var cliTask store.CardMetricsReport
+	fetchOwnerJSON(t, baseURL+"/v1/stats/tasks/"+card2ID+"?request_id="+multiReqID, &cliTask)
+	var cliTrPage struct {
+		Items     []domain.CardTransition `json:"items"`
+		NextAfter int64                   `json:"next_after"`
+	}
+	fetchOwnerJSON(t, baseURL+"/acp/v1/requests/"+multiReqID+"/cards/"+card2ID+"/transitions?limit=50", &cliTrPage)
+	if len(cliTrPage.Items) != 8 {
+		t.Fatalf("expected 8 transitions for card2 in CLI, got %d", len(cliTrPage.Items))
+	}
+
+	ch := client.FetchCardHistoryWithOptions(t.Context(), multiReqID, card2ID, "Проект сравнения", "Сравнение карточек", tui.FetchCardHistoryOptions{
+		IncludeTask:        true,
+		IncludeTransitions: true,
+		RequestState:       "done",
+		CardTitle:          titles[card2ID],
+		CardTitles:         titles,
+	})
+	if ch.TaskError != "" || ch.TransitionsError != "" || ch.TransitionsClipped {
+		t.Fatalf("unexpected card2 history errors: task=%q trans=%q clipped=%t", ch.TaskError, ch.TransitionsError, ch.TransitionsClipped)
+	}
+	s.ApplyCardHistory(ch)
+	plain := strings.Join(tui.RenderPlainLines(s, 140, 80, base.Add(20*time.Minute)), "\n")
+	flat := strings.Join(strings.Fields(plain), " ")
+
+	planned := cliTask.Flow.StageTime["planned"]
+	dev := cliTask.Flow.StageTime["development"]
+	rev := cliTask.Flow.StageTime["review"]
+	for _, want := range []string{
+		"ИСТОРИЯ КАРТОЧКИ — Интеграция с проверкой",
+		fmt.Sprintf("Срок до завершения: %s", tui.FormatReportDurationMS(cliTask.Flow.LeadTimeMS)),
+		"Зависимости (1): Ядро анализа",
+		fmt.Sprintf("Ожид. завис.: %s · Очередь: %s · Акт. разраб.: %s · Ходы ACP: %d",
+			tui.FormatReportDurationMS(cliTask.Flow.DependencyWaitInPeriod.TotalMS),
+			tui.FormatReportDurationMS(cliTask.Flow.QueueTimeInPeriod.TotalMS),
+			tui.FormatReportDurationMS(cliTask.DeveloperEffort.WallClockActiveMS),
+			cliTask.Usage.ACPTurns),
+		fmt.Sprintf("Токены разраб.: %d (%d/%d ход.)",
+			*cliTask.Usage.TotalTokens.Total, cliTask.Usage.TotalTokens.ReportedTurns, cliTask.Usage.TotalTokens.TotalTurns),
+		fmt.Sprintf("Запланирована: %s", tui.FormatReportDurationMS(planned.TotalMS)),
+		fmt.Sprintf("Разработка: %s", tui.FormatReportDurationMS(dev.TotalMS)),
+		fmt.Sprintf("Ревью карточки: %s", tui.FormatReportDurationMS(rev.TotalMS)),
+		fmt.Sprintf("Отправок на ревью: %d · Возвраты: всего %d (с ревью %d) · не с 1-го раза",
+			cliTask.Quality.ReviewSubmissions, cliTask.Quality.ReworkReturns, cliTask.Quality.ReviewReturns),
+		"Повторные открытия (из «готова»): 1",
+		parityCard2Ver1Rev + " — готова (v6",
+		"[позже переоткрыта]",
+		parityCard2Ver2Rev + " — готова (v9",
+		"Переходы по стадиям (8):",
+		"[возврат с ревью]",
+		"[повторное открытие]",
+		"рев. " + tui.ShortID(parityCard2CandRev) + " (кандидат)",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("Card 2 history CLI parity mismatch: missing %q in:\n%s", want, plain)
+		}
+	}
+	// Candidate revision returned from review must NOT be listed as a verified revision,
+	// and coordinator/revmux tokens must never leak into card history.
+	if strings.Contains(flat, "• "+parityCard2CandRev) {
+		t.Fatalf("returned candidate revision appeared as verified:\n%s", plain)
+	}
+	if strings.Contains(flat, "40000") || strings.Contains(flat, "30000") {
+		t.Fatalf("coordinator or revmux tokens leaked into card history:\n%s", plain)
+	}
 }
 
 func assertMultiCardSQLiteFixture(t *testing.T, c1, c2 store.RequestCardSummary) {
@@ -209,6 +304,32 @@ func checkSingleCardComparisonParity(t *testing.T, baseURL string, client *tui.C
 			t.Fatalf("single-card parity mismatch: missing %q in:\n%s", want, flat)
 		}
 	}
+
+	// Enter on a single-card ViewCardCompare opens its history and matches stats task + transitions.
+	ent := s.HandleKey(tui.Key{Code: tui.KeyEnter}, 28)
+	if ent.Kind != tui.ActionFetchDetail || ent.View != tui.ViewCardHistory || ent.CardID != c.CardID {
+		t.Fatalf("Enter on single card failed to open history: %+v", ent)
+	}
+	var cliTask store.CardMetricsReport
+	fetchOwnerJSON(t, baseURL+"/v1/stats/tasks/"+c.CardID+"?request_id="+singleReqID, &cliTask)
+	ch := client.FetchCardHistory(t.Context(), singleReqID, c.CardID, cc.CardTitles[c.CardID], "Проект сравнения", "Одна карточка", "done")
+	if ch.TaskError != "" || ch.TransitionsError != "" {
+		t.Fatalf("unexpected single-card history error: %+v", ch)
+	}
+	s.ApplyCardHistory(ch)
+	hFlat := strings.Join(strings.Fields(strings.Join(tui.RenderPlainLines(s, 130, 50, base.Add(20*time.Minute)), "\n")), " ")
+	for _, want := range []string{
+		"ИСТОРИЯ КАРТОЧКИ — Одиночная задача",
+		fmt.Sprintf("Срок до завершения: %s", tui.FormatReportDurationMS(cliTask.Flow.LeadTimeMS)),
+		"Отправок на ревью: 1 · Возвраты: всего 0 (с ревью 0) · принята с 1-го раза",
+		"Повторные открытия (из «готова»): 0",
+		paritySingleVerRev + " — готова (v4",
+		"Переходы по стадиям (3):",
+	} {
+		if !strings.Contains(hFlat, want) {
+			t.Fatalf("single-card history parity mismatch: missing %q in:\n%s", want, hFlat)
+		}
+	}
 }
 
 func checkPartialCardComparisonParity(t *testing.T, baseURL string, client *tui.Client, partialReqID string, base time.Time) {
@@ -243,17 +364,73 @@ func checkPartialCardComparisonParity(t *testing.T, baseURL string, client *tui.
 			t.Fatalf("partial/legacy parity mismatch: missing %q in:\n%s", want, flat)
 		}
 	}
+
+	// Open history for unfinished partial-coverage Card 2 (missing created_at, ongoing development stage).
+	s.HandleKey(tui.Key{Code: tui.KeyDown}, 32)
+	ent := s.HandleKey(tui.Key{Code: tui.KeyEnter}, 32)
+	if ent.View != tui.ViewCardHistory || ent.CardID != c2.CardID {
+		t.Fatalf("expected ViewCardHistory for partial card2, got %+v", ent)
+	}
+	var cliTask store.CardMetricsReport
+	fetchOwnerJSON(t, baseURL+"/v1/stats/tasks/"+c2.CardID+"?request_id="+partialReqID, &cliTask)
+	ch := client.FetchCardHistoryWithOptions(t.Context(), partialReqID, c2.CardID, "Проект сравнения", "Частичные данные", tui.FetchCardHistoryOptions{
+		IncludeTask:        true,
+		IncludeTransitions: true,
+		RequestState:       "in_progress",
+		CardTitle:          cc.CardTitles[c2.CardID],
+		CardTitles:         cc.CardTitles,
+	})
+	if ch.TaskError != "" || ch.TransitionsError != "" {
+		t.Fatalf("unexpected partial card2 history errors: %+v", ch)
+	}
+	s.ApplyCardHistory(ch)
+	hPlain := strings.Join(tui.RenderPlainLines(s, 140, 60, base.Add(20*time.Minute)), "\n")
+	hFlat := strings.Join(strings.Fields(hPlain), " ")
+	devStage := cliTask.Flow.StageTime["development"]
+	for _, want := range []string{
+		"ИСТОРИЯ КАРТОЧКИ — Зависимая с част. покрытием",
+		"Стадия: разработка · Открыта: неизв. (незавершённый интервал)",
+		"Зависимости (1): Наследие без дат",
+		"Ожид. завис.: неизв. · Очередь: неизв. · Акт. разраб.: 30с (неполн., без 1 ход.)",
+		"Токены разраб.: 1200 (неполн.: 1/2 ход.)",
+		"Запланирована: неизв.",
+		fmt.Sprintf("Разработка: %s (идёт сейчас)", tui.FormatReportDurationMS(devStage.TotalMS)),
+		"Подтверждённых ревизий не записано.",
+		"0. Начальная стадия «запланирована» · длит. неизв. (нет даты создания)",
+		"Переходы по стадиям (1):",
+		"(идёт сейчас)",
+	} {
+		if !strings.Contains(hFlat, want) {
+			t.Fatalf("partial/ongoing card2 history mismatch: missing %q in:\n%s", want, hPlain)
+		}
+	}
 }
 
-func seedCardWithDeps(t *testing.T, db *sql.DB, reqID, title, finalState string, deps []string, created *time.Time, steps [][3]string) string {
+const (
+	parityCard1VerRev  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	parityCard2CandRev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	parityCard2Ver1Rev = "cccccccccccccccccccccccccccccccccccccccc"
+	parityCard2Ver2Rev = "dddddddddddddddddddddddddddddddddddddddd"
+	paritySingleVerRev = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+)
+
+type seededTransitionStep struct {
+	from, to, createdAt, rev, author, reason string
+}
+
+func seedCardWithSteps(t *testing.T, db *sql.DB, reqID, title, finalState string, deps []string, created *time.Time, steps []seededTransitionStep) string {
 	t.Helper()
 	cardID := uuid.NewV4().String()
 	if deps == nil {
 		deps = []string{}
 	}
+	finalRev := ""
+	if len(steps) > 0 {
+		finalRev = steps[len(steps)-1].rev
+	}
 	cardRec, err := json.Marshal(domain.RequestCard{
 		ID: cardID, RequestID: reqID, Title: title, Developer: cardID,
-		DependsOn: deps, State: finalState, Version: int64(len(steps) + 1),
+		DependsOn: deps, State: finalState, Revision: finalRev, Version: int64(len(steps) + 1),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -268,9 +445,17 @@ func seedCardWithDeps(t *testing.T, db *sql.DB, reqID, title, finalState string,
 		t.Fatal(err)
 	}
 	for i, st := range steps {
+		author := st.author
+		switch author {
+		case "dev":
+			author = cardID
+		case "":
+			author = domain.Coordinator
+		}
 		trRec, err := json.Marshal(domain.CardTransition{
 			RequestID: reqID, CardID: cardID,
-			From: st[0], To: st[1], Version: int64(i + 2), Author: domain.Coordinator, CreatedAt: st[2],
+			From: st.from, To: st.to, Revision: st.rev,
+			Version: int64(i + 2), Author: author, Reason: st.reason, CreatedAt: st.createdAt,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -291,25 +476,26 @@ func seedMultiCardComparisonRequest(t *testing.T, db *sql.DB, projID string, bas
 	reqID = seedRequestRecord(t, db, projID, "Сравнение карточек", "done", true, &base, &started, &completed)
 
 	c1Created := base.Add(20 * time.Second)
-	card1ID = seedCardWithDeps(t, db, reqID, "Ядро анализа", "done", nil, &c1Created, [][3]string{
-		{"planned", "development", base.Add(30 * time.Second).Format(time.RFC3339Nano)},
-		{"development", "review", base.Add(4 * time.Minute).Format(time.RFC3339Nano)},
-		{"review", "done", base.Add(4*time.Minute + 20*time.Second).Format(time.RFC3339Nano)},
+	card1ID = seedCardWithSteps(t, db, reqID, "Ядро анализа", "done", nil, &c1Created, []seededTransitionStep{
+		{from: "planned", to: "development", createdAt: base.Add(30 * time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", createdAt: base.Add(4 * time.Minute).Format(time.RFC3339Nano), rev: parityCard1VerRev, author: "dev"},
+		{from: "review", to: "done", createdAt: base.Add(4*time.Minute + 20*time.Second).Format(time.RFC3339Nano), rev: parityCard1VerRev, author: domain.Coordinator, reason: "Принято"},
 	})
 
 	// Card 2 depends on Card 1: created at +25s, waits on dep until Card 1 finishes (+4m20s),
-	// waits in queue until +4m50s, goes to review, returns review -> development, accepted done,
-	// then reopened done -> development after revmux, and accepted done again.
+	// waits in queue until +4m50s, goes to review (candidate rev), returns review -> development,
+	// resubmits and accepted done (ver1), then reopened done -> development after revmux,
+	// and accepted done again (ver2).
 	c2Created := base.Add(25 * time.Second)
-	card2ID = seedCardWithDeps(t, db, reqID, "Интеграция с проверкой", "done", []string{card1ID}, &c2Created, [][3]string{
-		{"planned", "development", base.Add(4*time.Minute + 50*time.Second).Format(time.RFC3339Nano)},
-		{"development", "review", base.Add(6 * time.Minute).Format(time.RFC3339Nano)},
-		{"review", "development", base.Add(6*time.Minute + 30*time.Second).Format(time.RFC3339Nano)},
-		{"development", "review", base.Add(7 * time.Minute).Format(time.RFC3339Nano)},
-		{"review", "done", base.Add(7*time.Minute + 40*time.Second).Format(time.RFC3339Nano)},
-		{"done", "development", base.Add(10 * time.Minute).Format(time.RFC3339Nano)},
-		{"development", "review", base.Add(10*time.Minute + 30*time.Second).Format(time.RFC3339Nano)},
-		{"review", "done", base.Add(11 * time.Minute).Format(time.RFC3339Nano)},
+	card2ID = seedCardWithSteps(t, db, reqID, "Интеграция с проверкой", "done", []string{card1ID}, &c2Created, []seededTransitionStep{
+		{from: "planned", to: "development", createdAt: base.Add(4*time.Minute + 50*time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", createdAt: base.Add(6 * time.Minute).Format(time.RFC3339Nano), rev: parityCard2CandRev, author: "dev"},
+		{from: "review", to: "development", createdAt: base.Add(6*time.Minute + 30*time.Second).Format(time.RFC3339Nano), author: domain.Coordinator, reason: "Добавить проверку граничного случая"},
+		{from: "development", to: "review", createdAt: base.Add(7 * time.Minute).Format(time.RFC3339Nano), rev: parityCard2Ver1Rev, author: "dev"},
+		{from: "review", to: "done", createdAt: base.Add(7*time.Minute + 40*time.Second).Format(time.RFC3339Nano), rev: parityCard2Ver1Rev, author: domain.Coordinator, reason: "Принято до revmux"},
+		{from: "done", to: "development", createdAt: base.Add(10 * time.Minute).Format(time.RFC3339Nano), author: domain.Coordinator, reason: "Повторное открытие по итогам revmux"},
+		{from: "development", to: "review", createdAt: base.Add(10*time.Minute + 30*time.Second).Format(time.RFC3339Nano), rev: parityCard2Ver2Rev, author: "dev"},
+		{from: "review", to: "done", createdAt: base.Add(11 * time.Minute).Format(time.RFC3339Nano), rev: parityCard2Ver2Rev, author: domain.Coordinator, reason: "Принято повторно"},
 	})
 
 	// Coordinator turns (huge duration 6m and 40000 tokens — must NOT be attributed to any card!).
@@ -348,10 +534,10 @@ func seedSingleCardRequest(t *testing.T, db *sql.DB, projID string, base time.Ti
 	completed := base.Add(3 * time.Minute)
 	reqID := seedRequestRecord(t, db, projID, "Одна карточка", "done", false, &base, &started, &completed)
 	cCreated := base.Add(10 * time.Second)
-	cardID := seedCardWithDeps(t, db, reqID, "Одиночная задача", "done", nil, &cCreated, [][3]string{
-		{"planned", "development", base.Add(20 * time.Second).Format(time.RFC3339Nano)},
-		{"development", "review", base.Add(1*time.Minute + 20*time.Second).Format(time.RFC3339Nano)},
-		{"review", "done", base.Add(1*time.Minute + 35*time.Second).Format(time.RFC3339Nano)},
+	cardID := seedCardWithSteps(t, db, reqID, "Одиночная задача", "done", nil, &cCreated, []seededTransitionStep{
+		{from: "planned", to: "development", createdAt: base.Add(20 * time.Second).Format(time.RFC3339Nano), author: "dev"},
+		{from: "development", to: "review", createdAt: base.Add(1*time.Minute + 20*time.Second).Format(time.RFC3339Nano), rev: paritySingleVerRev, author: "dev"},
+		{from: "review", to: "done", createdAt: base.Add(1*time.Minute + 35*time.Second).Format(time.RFC3339Nano), rev: paritySingleVerRev, author: domain.Coordinator, reason: "Принято"},
 	})
 	end := base.Add(1*time.Minute + 15*time.Second)
 	tok := int64(2750)
@@ -363,16 +549,16 @@ func seedPartialLegacyCardRequest(t *testing.T, db *sql.DB, projID string, base 
 	t.Helper()
 	reqID := seedRequestRecord(t, db, projID, "Частичные данные", "in_progress", false, &base, nil, nil)
 	// Legacy card 1: nil created_at (unknown queue wait, 0 dep wait) and reconciled turn (unknown duration & nil tokens).
-	card1ID := seedCardWithDeps(t, db, reqID, "Наследие без дат", "development", nil, nil, [][3]string{
-		{"planned", "development", base.Add(1 * time.Minute).Format(time.RFC3339Nano)},
+	card1ID := seedCardWithSteps(t, db, reqID, "Наследие без дат", "development", nil, nil, []seededTransitionStep{
+		{from: "planned", to: "development", createdAt: base.Add(1 * time.Minute).Format(time.RFC3339Nano), author: "dev"},
 	})
 	rec1 := base.Add(2 * time.Minute)
 	seedTurn(t, db, projID, reqID, card1ID, "developer", &card1ID, base.Add(1*time.Minute+5*time.Second), nil, &rec1, nil, 0, nil)
 
 	// Legacy card 2: depends on card 1 with nil created_at (unknown dep & queue wait),
 	// 1 known turn (30s, 1200 tokens) + 1 reconciled turn (unknown duration & nil tokens) -> partial coverage.
-	card2ID := seedCardWithDeps(t, db, reqID, "Зависимая с част. покрытием", "development", []string{card1ID}, nil, [][3]string{
-		{"planned", "development", base.Add(2 * time.Minute).Format(time.RFC3339Nano)},
+	card2ID := seedCardWithSteps(t, db, reqID, "Зависимая с част. покрытием", "development", []string{card1ID}, nil, []seededTransitionStep{
+		{from: "planned", to: "development", createdAt: base.Add(2 * time.Minute).Format(time.RFC3339Nano), author: "dev"},
 	})
 	end2 := base.Add(2*time.Minute + 35*time.Second)
 	tok2 := int64(1200)

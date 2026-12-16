@@ -36,6 +36,7 @@ const (
 	ViewRequest       ViewKind = "request"
 	ViewRequestReport ViewKind = "request_report"
 	ViewCardCompare   ViewKind = "card_compare"
+	ViewCardHistory   ViewKind = "card_history"
 	ViewHelp          ViewKind = "help"
 )
 
@@ -80,6 +81,7 @@ type Action struct {
 	View      ViewKind
 	Attention *AttentionItem
 	RequestID string
+	CardID    string
 }
 
 // ProjectOverview summarizes one active project, including empty ones.
@@ -236,6 +238,7 @@ type ViewFrame struct {
 	Request     *RequestDetail
 	Report      *RequestReportDetail
 	CardCompare *CardCompareDetail
+	CardHistory *CardHistoryDetail
 }
 
 // SelectableRow maps a visible cursor position in ViewMain to a stable identity.
@@ -425,6 +428,11 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 			s.syncRequestContextFromSnapshot(frame.Report.RequestID, &frame.Report.ProjectName, &frame.Report.RequestGoal)
 		case frame.Kind == ViewCardCompare && frame.CardCompare != nil:
 			s.syncRequestContextFromSnapshot(frame.CardCompare.RequestID, &frame.CardCompare.ProjectName, &frame.CardCompare.RequestGoal)
+		case frame.Kind == ViewCardHistory && frame.CardHistory != nil:
+			s.syncRequestContextFromSnapshot(frame.CardHistory.RequestID, &frame.CardHistory.ProjectName, &frame.CardHistory.RequestGoal)
+			if row, ok := s.findRequestRow(frame.CardHistory.RequestID); ok && row.State != "" {
+				frame.CardHistory.RequestState = row.State
+			}
 		}
 	}
 }
@@ -651,6 +659,20 @@ func (s *State) ApplyCardCompare(detail CardCompareDetail) {
 	}
 }
 
+// ApplyCardHistory updates any matching open ViewCardHistory frame in place,
+// matching both RequestID and CardID so stale responses from another card are
+// ignored and task metrics/transitions stay isolated on partial errors.
+func (s *State) ApplyCardHistory(detail CardHistoryDetail) {
+	for i := range s.Views {
+		frame := &s.Views[i]
+		if frame.Kind != ViewCardHistory || frame.CardHistory == nil ||
+			frame.CardHistory.RequestID != detail.RequestID || frame.CardHistory.CardID != detail.CardID {
+			continue
+		}
+		frame.CardHistory = mergeCardHistoryFrame(frame.CardHistory, detail)
+	}
+}
+
 func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *RequestDetail {
 	if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
 		prev.RefreshError = detail.LoadError
@@ -754,6 +776,8 @@ func (s *State) HandleKey(k Key, pageHeight int) Action {
 		return s.handleRequestReportKey(k, pageHeight)
 	case ViewCardCompare:
 		return s.handleCardCompareKey(k, pageHeight)
+	case ViewCardHistory:
+		return s.handleCardHistoryKey(k, pageHeight)
 	default:
 		return Action{Kind: ActionNone}
 	}
@@ -900,6 +924,15 @@ func (s *State) refreshActionForCurrentView() Action {
 	case ViewCardCompare:
 		if cur.CardCompare != nil && cur.CardCompare.RequestID != "" {
 			return Action{Kind: ActionFetchDetail, View: ViewCardCompare, RequestID: cur.CardCompare.RequestID}
+		}
+	case ViewCardHistory:
+		if cur.CardHistory != nil && cur.CardHistory.RequestID != "" && cur.CardHistory.CardID != "" {
+			return Action{
+				Kind:      ActionFetchDetail,
+				View:      ViewCardHistory,
+				RequestID: cur.CardHistory.RequestID,
+				CardID:    cur.CardHistory.CardID,
+			}
 		}
 	}
 	return Action{Kind: ActionNone}
@@ -1054,10 +1087,21 @@ func (s *State) handleCardCompareKey(k Key, pageHeight int) Action {
 		return s.refreshActionForCurrentView()
 	}
 	cc := cur.CardCompare
+	if k.Code == KeyEnter {
+		if cc != nil && cc.hasUsableMetrics() && len(cc.Metrics.Cards) > 0 {
+			return s.openCardHistoryFromCompare(cur)
+		}
+		return Action{Kind: ActionNone}
+	}
 	if cc == nil || !cc.hasUsableMetrics() || len(cc.Metrics.Cards) <= 1 {
 		applyCardCompareBoundaryScroll(cur, k, pageHeight)
 		return Action{Kind: ActionNone}
 	}
+	moveCardCompareSelection(cur, cc, k, pageHeight)
+	return Action{Kind: ActionNone}
+}
+
+func moveCardCompareSelection(cur *ViewFrame, cc *CardCompareDetail, k Key, pageHeight int) {
 	cards := cc.Metrics.Cards
 	idx := cc.selectedCardIndex()
 	selectCard := func(nextIdx int) {
@@ -1099,6 +1143,53 @@ func (s *State) handleCardCompareKey(k Key, pageHeight int) Action {
 	case k.Code == KeyEnd || matchRune(k, "G"):
 		selectCard(len(cards) - 1)
 	}
+}
+
+func (s *State) openCardHistoryFromCompare(cur *ViewFrame) Action {
+	cc := cur.CardCompare
+	if cc == nil || !cc.hasUsableMetrics() || len(cc.Metrics.Cards) == 0 {
+		return Action{Kind: ActionNone}
+	}
+	idx := cc.selectedCardIndex()
+	if idx < 0 || idx >= len(cc.Metrics.Cards) {
+		return Action{Kind: ActionNone}
+	}
+	card := cc.Metrics.Cards[idx]
+	cardTitle := ""
+	if cc.CardTitles != nil {
+		cardTitle = cc.CardTitles[card.CardID]
+	}
+	reqState := cc.Metrics.Flow.State
+	if row, ok := s.findRequestRow(cc.RequestID); ok && row.State != "" {
+		reqState = row.State
+	}
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewCardHistory,
+		CardHistory: &CardHistoryDetail{
+			RequestID:    cc.RequestID,
+			CardID:       card.CardID,
+			CardTitle:    cardTitle,
+			ProjectName:  cc.ProjectName,
+			RequestGoal:  cc.RequestGoal,
+			RequestState: reqState,
+			CardTitles:   cloneCardTitles(cc.CardTitles),
+		},
+	})
+	return Action{
+		Kind:      ActionFetchDetail,
+		View:      ViewCardHistory,
+		RequestID: cc.RequestID,
+		CardID:    card.CardID,
+	}
+}
+
+func (s *State) handleCardHistoryKey(k Key, pageHeight int) Action {
+	cur := s.CurrentView()
+	if isBackKey(k) {
+		s.popView()
+		return s.refreshActionForCurrentView()
+	}
+	applyCardCompareBoundaryScroll(cur, k, pageHeight)
 	return Action{Kind: ActionNone}
 }
 

@@ -26,6 +26,7 @@ const (
 	httpRequestTimeout   = 8 * time.Second
 	pageSize             = 50
 	maxCardPages         = 8
+	maxTransitionPages   = 8
 	maxDecisionPages     = 8
 	maxChannelPages      = 5
 	maxReviewPages       = 5
@@ -65,6 +66,7 @@ type Client struct {
 	doneRequestCache     map[string]RequestDetail
 	doneReportCache      map[string]RequestReportDetail
 	doneCardCompareCache map[string]CardCompareDetail
+	doneCardHistoryCache map[string]CardHistoryDetail
 }
 
 // NewClient constructs a validated read-only HTTP client for a loopback arteld.
@@ -97,6 +99,7 @@ func NewClient(endpoint, token string) (*Client, error) {
 		doneRequestCache:     make(map[string]RequestDetail),
 		doneReportCache:      make(map[string]RequestReportDetail),
 		doneCardCompareCache: make(map[string]CardCompareDetail),
+		doneCardHistoryCache: make(map[string]CardHistoryDetail),
 	}, nil
 }
 
@@ -299,6 +302,31 @@ func (c *Client) requestMetricsForReportInternal(ctx context.Context, requestID 
 	return rep, cardsErr, nil
 }
 
+// CardMetrics fetches GET /v1/stats/tasks/{card}?request_id={request} for one
+// opened card and validates required envelope and numeric sections so empty or
+// truncated payloads never synthesize false zeros.
+func (c *Client) CardMetrics(ctx context.Context, requestID, cardID string) (store.CardMetricsReport, error) {
+	var rep store.CardMetricsReport
+	if !isCanonicalUUID(requestID) || !isCanonicalUUID(cardID) {
+		return rep, fmt.Errorf("%w: invalid card metrics id", ErrUnavailable)
+	}
+	path := "/v1/stats/tasks/" + cardID + "?request_id=" + requestID
+	var raw json.RawMessage
+	if err := c.getJSON(ctx, path, &raw); err != nil {
+		return rep, err
+	}
+	if err := validateCardMetricsRaw(raw); err != nil {
+		return rep, err
+	}
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		return store.CardMetricsReport{}, fmt.Errorf("%w: malformed card metrics JSON", ErrUnavailable)
+	}
+	if err := validateCardMetricsReport(requestID, cardID, rep); err != nil {
+		return store.CardMetricsReport{}, err
+	}
+	return rep, nil
+}
+
 // RequestReviewsMetrics fetches per-round revmux telemetry and non-overlapping
 // ACP intervals for one request via GET /v1/stats/requests/{id}/reviews,
 // rejecting missing or null required sections to prevent false zeros.
@@ -430,6 +458,44 @@ func (c *Client) ListCardsBounded(ctx context.Context, requestID string) ([]doma
 			return all, true, nil
 		}
 		after = page.NextAfter
+	}
+	return all, true, nil
+}
+
+// ListCardTransitionsBounded fetches up to maxTransitionPages pages of
+// transitions for one opened card via GET /acp/v1/requests/{id}/cards/{card}/transitions,
+// rejecting missing/null items and reporting clipped=true when history exceeds the window.
+func (c *Client) ListCardTransitionsBounded(ctx context.Context, requestID, cardID string) ([]domain.CardTransition, bool, error) {
+	if !isCanonicalUUID(requestID) || !isCanonicalUUID(cardID) {
+		return nil, false, fmt.Errorf("%w: invalid card transition id", ErrUnavailable)
+	}
+	var all []domain.CardTransition
+	var after int64
+	for pageNum := 0; pageNum < maxTransitionPages; pageNum++ {
+		var raw json.RawMessage
+		err := c.getPagedWithBackoff(ctx, func(limit int) string {
+			v := url.Values{}
+			v.Set("limit", strconv.Itoa(limit))
+			if after > 0 {
+				v.Set("after", strconv.FormatInt(after, 10))
+			}
+			return "/acp/v1/requests/" + requestID + "/cards/" + cardID + "/transitions?" + v.Encode()
+		}, &raw)
+		if err != nil {
+			return nil, false, err
+		}
+		items, nextAfter, err := decodeCardTransitionPage(raw, requestID, cardID)
+		if err != nil {
+			return nil, false, err
+		}
+		all = append(all, items...)
+		if nextAfter <= 0 {
+			return all, false, nil
+		}
+		if nextAfter <= after {
+			return all, true, nil
+		}
+		after = nextAfter
 	}
 	return all, true, nil
 }
