@@ -26,13 +26,14 @@ func (transportClosedError) Unwrap() error { return errWire }
 var errTransportClosed error = transportClosedError{}
 
 type rpc struct {
-	in           *json.Encoder
-	out          *bufio.Scanner
-	sequence     int
-	method       string
-	sessionID    string
-	loadFallback bool
-	obs          TurnObservation
+	in                   *json.Encoder
+	out                  *bufio.Scanner
+	sequence             int
+	method               string
+	sessionID            string
+	loadFallback         bool
+	lastResultStrictJSON bool
+	obs                  TurnObservation
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
@@ -57,6 +58,7 @@ func (e rpcError) Error() string {
 
 func (c *rpc) call(method string, params object, result any) error {
 	c.method = method
+	c.lastResultStrictJSON = false
 	defer func() { c.method = "" }()
 	c.sequence++
 	if err := c.in.Encode(object{"jsonrpc": "2.0", "id": c.sequence, "method": method, "params": params}); err != nil {
@@ -81,6 +83,9 @@ func (c *rpc) call(method string, params object, result any) error {
 		}
 		if len(f.Result) == 0 || json.Unmarshal(f.Result, result) != nil {
 			return errWire
+		}
+		if method == "session/load" || method == "session/new" {
+			c.lastResultStrictJSON = validStrictSessionFrameJSON(c.out.Bytes())
 		}
 		return nil
 	}
@@ -136,8 +141,9 @@ type option struct {
 	Options  []selectValue `json:"options"`
 }
 type session struct {
-	ID      string   `json:"sessionId"`
-	Options []option `json:"configOptions"`
+	ID               string   `json:"sessionId"`
+	Options          []option `json:"configOptions"`
+	strictConfigJSON bool
 }
 
 func (o option) offers(value string) bool {
@@ -260,7 +266,7 @@ func (s session) matches(want Level, selected bool) bool {
 	return false
 }
 func (c *rpc) configure(s session, p Profile) error {
-	if missingModelOptionInValidConfig(s.Options) {
+	if s.strictConfigJSON && missingModelOptionInValidConfig(s.Options) {
 		if !c.loadFallback {
 			c.obs.SetupMissingModelOption = true
 		}
@@ -385,6 +391,7 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		err := c.call("session/load", params, &s)
 		if err == nil && len(s.Options) > 0 {
 			s.ID = t.PreviousSession
+			s.strictConfigJSON = c.lastResultStrictJSON
 			return s, true, nil
 		}
 		if errors.Is(err, errTransportClosed) {
@@ -403,6 +410,7 @@ func (c *rpc) session(t Turn, load bool) (session, bool, error) {
 		return s, false, errors.New("adapter returned invalid session")
 	}
 	c.sessionID = s.ID
+	s.strictConfigJSON = c.lastResultStrictJSON
 	return s, false, nil
 }
 

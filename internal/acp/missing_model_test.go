@@ -32,6 +32,32 @@ mode_opt = {
     "options": [{"value": "auto", "name": "Auto"}, {"value": "manual", "name": "Manual"}],
 }
 
+def raw_session_response(req_id):
+    raw_cases = {
+        "raw-case-colliding-id-model-mode": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"model","ID":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-new-case-colliding-id-model-mode": '{"jsonrpc":"2.0","id":__ID__,"result":{"sessionId":"sess-new","configOptions":[{"id":"model","ID":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-duplicate-id-model-mode": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"model","id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-escaped-id-collision-lower": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"\u0069d":"model","id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-escaped-id-collision-upper": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"model","\u0049d":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-case-colliding-category": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","category":"model","CATEGORY":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-noncanonical-id-case": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"ID":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-noncanonical-configoptions-case": '{"jsonrpc":"2.0","id":__ID__,"result":{"ConfigOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-duplicate-configoptions": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"model","type":"boolean","currentValue":true}],"configOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-case-colliding-configoptions": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"model","type":"boolean","currentValue":true}],"ConfigOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-duplicate-outer-result": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"model","type":"boolean","currentValue":true}]},"result":{"configOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-case-colliding-outer-result": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"model","type":"boolean","currentValue":true}]},"Result":{"configOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-nested-case-colliding-group": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","options":[{"group":false,"GROUP":"modes","options":[{"value":"auto"}]}]}]}}',
+        "raw-nested-case-colliding-value": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","options":[{"group":"modes","options":[{"value":"bad","VALUE":"auto"}]}]}]}}',
+        "raw-nested-unicode-fold-options": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","option\u017f":[{"value":"bad"}],"options":[{"value":"auto"}]}]}}',
+        "raw-nested-ambiguous-value-null-options": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","options":[{"value":"auto","options":null}]}]}}',
+        "valid-mode-only-with-meta-and-null-category": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"boolean","category":null,"currentValue":true,"_meta":{"source":"acp"}}]}}',
+        "ordinary-setup-noncanonical-model-succeeds": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"ID":"model","type":"select","currentValue":"gpt-6.2-astra","options":[{"value":"gpt-6.2-astra"}]}]}}',
+    }
+    raw = raw_cases.get(case_name)
+    if raw is None:
+        return None
+    return raw.replace("__ID__", str(req_id))
+
 def initial_options():
     if case_name == "valid-mode-only-load":
         child = subprocess.Popen(
@@ -152,6 +178,10 @@ for line in sys.stdin:
         if case_name == "rpc-auth-error":
             send({"id": call["id"], "error": {"code": -32000, "message": "Authentication required"}})
             continue
+        raw_resp = raw_session_response(call["id"])
+        if raw_resp is not None:
+            print(raw_resp, flush=True)
+            continue
         session_id = call["params"].get("sessionId") or "sess-new"
         opts = initial_options()
         res = {} if opts is None else {"configOptions": opts}
@@ -165,6 +195,9 @@ for line in sys.stdin:
         model_val = call["params"]["value"]
         if case_name == "model-missing-after-set-config":
             send({"id": call["id"], "result": {"configOptions": [mode_opt]}})
+            continue
+        if case_name == "ordinary-setup-noncanonical-model-succeeds":
+            print(raw_session_response(call["id"]), flush=True)
             continue
         send({"id": call["id"], "result": {"configOptions": initial_options()}})
     elif m == "session/prompt":
@@ -242,6 +275,23 @@ func TestMissingModelOptionClassificationAndExclusions(t *testing.T) {
 		{name: "load-wire-error-then-new-mode-only", prevSession: "prev-sess", wantMissing: false, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
 		{name: "load-empty-options-then-new-mode-only", prevSession: "prev-sess", wantMissing: false, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
 		{name: "clean-new-no-load-capability-mode-only", prevSession: "prev-sess", wantMissing: true, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
+		{name: "valid-mode-only-with-meta-and-null-category", prevSession: "prev-sess", wantMissing: true, wantFailure: FailureConfig, wantErrSubstr: "omitted model selection option"},
+		{name: "raw-case-colliding-id-model-mode", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-new-case-colliding-id-model-mode", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-duplicate-id-model-mode", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-escaped-id-collision-lower", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-escaped-id-collision-upper", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-case-colliding-category", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-noncanonical-id-case", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-noncanonical-configoptions-case", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-duplicate-configoptions", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-case-colliding-configoptions", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-duplicate-outer-result", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-case-colliding-outer-result", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-nested-case-colliding-group", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-nested-case-colliding-value", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-nested-unicode-fold-options", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-nested-ambiguous-value-null-options", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 	}
 
 	for _, tc := range cases {
@@ -332,6 +382,33 @@ func TestSessionLoadFallbackStillSucceedsWhenNewReturnsFullOptions(t *testing.T)
 	}
 	if obs.SessionReused || !obs.PromptStarted || !obs.PromptFinished || beforePromptSession != "sess-new" {
 		t.Fatalf("unexpected fallback success observation: obs=%+v session=%q", obs, beforePromptSession)
+	}
+}
+
+func TestOrdinarySetupUnchangedByStrictMissingModelJSONCheck(t *testing.T) {
+	python, script := writeMissingModelFixture(t)
+	ws := t.TempDir()
+	var beforePromptSession string
+	turn := Turn{
+		Profile:         Profile{Command: []string{python, script, "ordinary-setup-noncanonical-model-succeeds"}, Home: t.TempDir(), Model: "gpt-6.2-astra"},
+		Workspace:       ws,
+		Participant:     "coordinator",
+		PreviousSession: "prev-sess",
+		Prompt:          "fixture",
+		Artelctl:        "/usr/bin/artelctl",
+		BeforePrompt: func(sessionID string, _ SessionInfo) error {
+			beforePromptSession = sessionID
+			return nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	obs, err := Run(ctx, turn)
+	if err != nil {
+		t.Fatalf("expected ordinary setup with non-canonical model key to remain unaffected, got err=%v obs=%+v", err, obs)
+	}
+	if !obs.SessionReused || !obs.PromptStarted || !obs.PromptFinished || beforePromptSession != "prev-sess" {
+		t.Fatalf("unexpected ordinary setup observation: obs=%+v session=%q", obs, beforePromptSession)
 	}
 }
 
