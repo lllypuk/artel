@@ -671,11 +671,19 @@ func TestRunnerCardCompareIsolationRetryCapAndSettledCache(t *testing.T) {
 	diag := func() string { return screen.LastFrame() }
 
 	// Open ViewRequest -> ViewRequestReport -> ViewCardCompare while /cards fails with 503.
-	waitUntilCond(t, "overview loaded", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+	waitUntilCond(t, "overview loaded", func() bool {
+		return strings.Contains(screen.LastFrame(), "> [Альфа] Активный запрос")
+	}, diag)
 	keys <- Key{Code: KeyEnter}
-	waitUntilCond(t, "ViewRequest loaded", func() bool { return strings.Contains(screen.LastFrame(), "ДЕТАЛИ ЗАПРОСА") }, diag)
+	waitUntilCond(t, "ViewRequest loaded", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "ДЕТАЛИ ЗАПРОСА") && strings.Contains(f, "Активный запрос")
+	}, diag)
 	keys <- Key{Code: KeyRune, Rune: 't'}
-	waitUntilCond(t, "ViewRequestReport loaded", func() bool { return strings.Contains(screen.LastFrame(), "ВРЕМЯ И РЕВЬЮ") }, diag)
+	waitUntilCond(t, "ViewRequestReport loaded", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "ВРЕМЯ И РЕВЬЮ") && strings.Contains(f, "Токены ACP: 11000")
+	}, diag)
 
 	cardsBeforeCompare := fx.openCardsHits.Load()
 	metricsBeforeCompare := fx.openMetricsHits.Load()
@@ -745,7 +753,12 @@ func verifySettledDoneCardCompareCache(t *testing.T, fx *cardCompareRunnerFixtur
 	keys <- Key{Code: KeyRune, Rune: 'c'}
 	keys <- Key{Code: KeyRune, Rune: 'G'}
 	keys <- Key{Code: KeyEnter} // ViewRequest (done)
-	waitUntilCond(t, "done ViewRequest loaded", func() bool { return strings.Contains(screen.LastFrame(), "Завершённый запрос") }, diag)
+	waitUntilCond(t, "done ViewRequest loaded", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "ДЕТАЛИ ЗАПРОСА") &&
+			strings.Contains(f, "Завершённый запрос") &&
+			strings.Contains(f, "Модуль В")
+	}, diag)
 	keys <- Key{Code: KeyEnter} // ViewRequestReport (done)
 	waitUntilCond(t, "done ViewRequestReport loaded", func() bool {
 		f := screen.LastFrame()
@@ -755,10 +768,13 @@ func verifySettledDoneCardCompareCache(t *testing.T, fx *cardCompareRunnerFixtur
 	}, diag)
 
 	doneMetricsAfterReport := fx.doneMetricsHits.Load()
+	doneCardsBeforeCompare := fx.doneCardsHits.Load()
 	keys <- Key{Code: KeyEnter} // Enter on ViewRequestReport opens ViewCardCompare!
 	waitUntilCond(t, "done ViewCardCompare loaded", func() bool {
 		f := screen.LastFrame()
-		return strings.Contains(f, "СРАВНЕНИЕ КАРТОЧЕК") && strings.Contains(f, "Модуль В")
+		return strings.Contains(f, "СРАВНЕНИЕ КАРТОЧЕК") &&
+			strings.Contains(f, "Модуль В") &&
+			fx.doneCardsHits.Load() >= doneCardsBeforeCompare+1
 	}, diag)
 
 	// Settled done report cache should have served stats request with 0 extra HTTP hits!
@@ -837,7 +853,9 @@ func TestCardCompareStaleResponseDroppedAfterEsc(t *testing.T) {
 	}()
 	diag := func() string { return screen.LastFrame() }
 
-	waitUntilCond(t, "overview loaded", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+	waitUntilCond(t, "overview loaded", func() bool {
+		return strings.Contains(screen.LastFrame(), "> [Альфа] Активный запрос")
+	}, diag)
 	keys <- Key{Code: KeyEnter} // ViewRequest (starts slow metrics read)
 	select {
 	case <-fx.openMetricsStarted:
