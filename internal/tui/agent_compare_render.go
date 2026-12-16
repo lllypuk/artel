@@ -35,7 +35,10 @@ func formatAgentTimeShare(part, base store.EffortMetric) string {
 		return "0.0% (0 ход.)"
 	}
 	if part.TotalMS == nil {
-		return fmt.Sprintf("н/д (неизв. длит.: %d ход.)", part.UnknownDurationTurns)
+		if part.UnknownDurationTurns > 0 {
+			return fmt.Sprintf("н/д (неизв. длит.: %d ход.)", part.UnknownDurationTurns)
+		}
+		return "н/д (нет суммы длит.)"
 	}
 	if base.TotalMS == nil {
 		return fmt.Sprintf("н/д (база без изв. длит.: 0/%d ход.)", baseTurns)
@@ -79,6 +82,9 @@ func formatAgentTokenShare(part, base store.UsageCounter) string {
 		return "0.0% (0 ход.)"
 	}
 	if part.Total == nil {
+		if part.ReportedTurns > 0 {
+			return "н/д (нет суммы токенов)"
+		}
 		return fmt.Sprintf("н/д (нет данных: 0/%d ход.)", part.TotalTurns)
 	}
 	if base.Total == nil {
@@ -106,7 +112,10 @@ func formatEffortTotalDuration(e store.EffortMetric) string {
 		return "0с (0 ход.)"
 	}
 	if e.TotalMS == nil {
-		return fmt.Sprintf("н/д (неизв.: %d/%d ход.)", e.UnknownDurationTurns, totalTurns)
+		if e.UnknownDurationTurns > 0 {
+			return fmt.Sprintf("н/д (неизв.: %d/%d ход.)", e.UnknownDurationTurns, totalTurns)
+		}
+		return fmt.Sprintf("н/д (нет данных: %d ход.)", totalTurns)
 	}
 	base := FormatReportDurationMS(e.TotalMS)
 	if e.UnknownDurationTurns > 0 {
@@ -121,7 +130,10 @@ func formatSubPhaseDuration(ms *int64, known, unknown int) string {
 		return "0с (0 ход.)"
 	}
 	if ms == nil {
-		return fmt.Sprintf("н/д (неизв.: %d/%d ход.)", unknown, total)
+		if unknown > 0 {
+			return fmt.Sprintf("н/д (неизв.: %d/%d ход.)", unknown, total)
+		}
+		return fmt.Sprintf("н/д (нет данных: %d ход.)", total)
 	}
 	base := FormatReportDurationMS(ms)
 	if unknown > 0 {
@@ -565,8 +577,12 @@ func appendAgentCompareRolesSection(lines []styledLine, d *AgentCompareDetail, w
 	lines = appendIndentedWrapped(lines, " ", "Доли по ролям (база: сумма времени ходов ACP и учтённые токены ACP):", width, ansiBoldCyn, secret)
 
 	tot := d.Agents.Totals
-	if len(d.Agents.Groups) == 0 && tot.Reliability.TotalTurns == 0 && tot.Effort.OverlappingTurns == 0 {
-		return append(lines, styledLine{text: "  Активности агентов ACP по запросу пока нет.", style: ansiDim})
+	hasActivity := tot.Reliability.TotalTurns > 0 || tot.Effort.OverlappingTurns > 0 || tot.Effort.ClaimedTurns > 0 || tot.Usage.ACPTurns > 0
+	if len(d.Agents.Groups) == 0 {
+		if !hasActivity {
+			return append(lines, styledLine{text: "  Активности агентов ACP по запросу пока нет.", style: ansiDim})
+		}
+		return appendIndentedWrapped(lines, "  ! ", "Разбивка по ролям недоступна: отсутствуют срезы групп при ненулевых итогах.", width, ansiYellow, secret)
 	}
 
 	roles := aggregateRolesFromAgents(d.Agents, d.Metrics)

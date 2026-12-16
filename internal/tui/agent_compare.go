@@ -97,31 +97,51 @@ func cloneAgentMetricsReport(rep *store.AgentMetricsReport) *store.AgentMetricsR
 	return &cp
 }
 
+func hasPresentFields(obj map[string]json.RawMessage, keys ...string) bool {
+	for _, k := range keys {
+		v, ok := obj[k]
+		if !ok || len(strings.TrimSpace(string(v))) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func hasValidAgentEffortRaw(raw json.RawMessage) bool {
 	obj, ok := decodeJSONObject(raw)
-	return ok && hasNonNullFields(obj,
-		"claimed_turns", "overlapping_turns", "open_turns",
-		"known_duration_turns", "unknown_duration_turns",
-		"setup_known_turns", "setup_unknown_turns",
-		"prompt_known_turns", "prompt_unknown_turns",
-	)
+	return ok &&
+		hasNonNullFields(obj,
+			"claimed_turns", "overlapping_turns", "open_turns",
+			"known_duration_turns", "unknown_duration_turns",
+			"setup_known_turns", "setup_unknown_turns",
+			"prompt_known_turns", "prompt_unknown_turns",
+		) &&
+		hasPresentFields(obj, "total_ms", "setup_ms", "prompt_ms", "wall_clock_active_ms")
 }
 
 func hasValidAgentReliabilityRaw(raw json.RawMessage) bool {
 	obj, ok := decodeJSONObject(raw)
-	return ok && hasNonNullFields(obj,
+	if !ok || !hasNonNullFields(obj,
 		"total_turns", "setup_only_attempts", "prompted_turns", "open_turns",
 		"completed_turns", "stalled_turns", "failed_starts", "timeouts",
 		"interruptions", "daemon_restart_interruptions", "released_turns", "blocked_turns",
+		"by_failure_kind", "by_recovery_mode",
 		"automatic_setup_retries", "automatic_setup_requeues", "confirmed_owner_unblocks",
 		"follow_up_turns_after_failure", "follow_up_after_setup_retry",
 		"follow_up_after_auto_requeue", "follow_up_after_owner_unblock",
-	)
+	) {
+		return false
+	}
+	_, okFail := decodeJSONObject(obj["by_failure_kind"])
+	_, okRec := decodeJSONObject(obj["by_recovery_mode"])
+	return okFail && okRec
 }
 
 func hasValidUsageCounterRaw(raw json.RawMessage) bool {
 	obj, ok := decodeJSONObject(raw)
-	return ok && hasNonNullFields(obj, "overflow", "reported_turns", "missing_turns", "total_turns")
+	return ok &&
+		hasNonNullFields(obj, "overflow", "reported_turns", "missing_turns", "total_turns") &&
+		hasPresentFields(obj, "total")
 }
 
 func hasValidAgentUsageRaw(raw json.RawMessage) bool {
@@ -153,7 +173,7 @@ func hasValidAgentUsageRaw(raw json.RawMessage) bool {
 	}
 	for _, cRaw := range currencies {
 		cObj, ok := decodeJSONObject(cRaw)
-		if !ok || !hasNonNullFields(cObj, "currency", "overflow", "reported_turns") {
+		if !ok || !hasNonNullFields(cObj, "currency", "overflow", "reported_turns") || !hasPresentFields(cObj, "total") {
 			return false
 		}
 	}
@@ -166,7 +186,8 @@ func validateAgentGroupRaw(item json.RawMessage) error {
 		return fmt.Errorf("%w: incomplete agent group entry", ErrUnavailable)
 	}
 	keyObj, ok := decodeJSONObject(obj["key"])
-	if !ok || !hasNonNullFields(keyObj, "role") {
+	if !ok || !hasNonNullFields(keyObj, "role") ||
+		!hasPresentFields(keyObj, "adapter", "profile_key", "configured_model", "configured_level_id", "configured_level_value") {
 		return fmt.Errorf("%w: incomplete agent group key", ErrUnavailable)
 	}
 	if !hasValidAgentEffortRaw(obj["effort"]) ||
@@ -183,7 +204,7 @@ func validateAgentMetricsRaw(raw json.RawMessage) error {
 		return fmt.Errorf("%w: incomplete agent metrics sections", ErrUnavailable)
 	}
 	win, ok := decodeJSONObject(root["window"])
-	if !ok || !hasNonNullFields(win, "as_of") {
+	if !ok || !hasNonNullFields(win, "as_of") || !hasPresentFields(win, "from", "to") {
 		return fmt.Errorf("%w: missing agent metrics window", ErrUnavailable)
 	}
 	totals, ok := decodeJSONObject(root["totals"])
@@ -210,6 +231,208 @@ func validateAgentMetricsRaw(raw json.RawMessage) error {
 	return nil
 }
 
+func validOptionalPhaseDuration(known, unknown int, ms *int64) bool {
+	if known < 0 || unknown < 0 {
+		return false
+	}
+	if known > 0 {
+		return ms != nil && *ms >= 0
+	}
+	if unknown > 0 {
+		return ms == nil
+	}
+	return ms == nil || *ms == 0
+}
+
+func validateAgentEffortMetric(e store.EffortMetric) error {
+	if e.ClaimedTurns < 0 || e.OverlappingTurns < 0 || e.OpenTurns < 0 ||
+		e.KnownDurationTurns < 0 || e.UnknownDurationTurns < 0 ||
+		e.KnownDurationTurns+e.UnknownDurationTurns != e.OverlappingTurns {
+		return fmt.Errorf("%w: inconsistent agent effort counts", ErrUnavailable)
+	}
+	if !validOptionalPhaseDuration(e.KnownDurationTurns, e.UnknownDurationTurns, e.TotalMS) ||
+		!validOptionalPhaseDuration(e.KnownDurationTurns, e.UnknownDurationTurns, e.WallClockActiveMS) ||
+		!validOptionalPhaseDuration(e.SetupKnownTurns, e.SetupUnknownTurns, e.SetupMS) ||
+		!validOptionalPhaseDuration(e.PromptKnownTurns, e.PromptUnknownTurns, e.PromptMS) {
+		return fmt.Errorf("%w: inconsistent agent effort duration", ErrUnavailable)
+	}
+	return nil
+}
+
+func validateAgentReliabilityMetric(r store.ReliabilityMetrics) error {
+	if r.TotalTurns < 0 || r.SetupOnlyAttempts < 0 || r.PromptedTurns < 0 || r.OpenTurns < 0 ||
+		r.SetupOnlyAttempts+r.PromptedTurns != r.TotalTurns {
+		return fmt.Errorf("%w: inconsistent agent reliability counts", ErrUnavailable)
+	}
+	return nil
+}
+
+func validateAgentUsageCounter(u store.UsageCounter) error {
+	if u.ReportedTurns < 0 || u.MissingTurns < 0 || u.TotalTurns < 0 ||
+		u.ReportedTurns+u.MissingTurns != u.TotalTurns {
+		return fmt.Errorf("%w: inconsistent agent usage counts", ErrUnavailable)
+	}
+	if u.Overflow {
+		if u.Total != nil || u.ReportedTurns == 0 {
+			return fmt.Errorf("%w: inconsistent agent usage overflow", ErrUnavailable)
+		}
+		return nil
+	}
+	if u.ReportedTurns > 0 {
+		if u.Total == nil || *u.Total < 0 {
+			return fmt.Errorf("%w: missing agent usage total", ErrUnavailable)
+		}
+		return nil
+	}
+	if u.Total != nil {
+		return fmt.Errorf("%w: unexpected agent usage total with zero reported turns", ErrUnavailable)
+	}
+	return nil
+}
+
+func validateAgentUsageCost(c store.UsageCostSummary) error {
+	if c.ReportedTurns < 0 || c.MissingTurns < 0 || c.TotalTurns < 0 ||
+		c.ReportedTurns+c.MissingTurns != c.TotalTurns {
+		return fmt.Errorf("%w: inconsistent agent cost counts", ErrUnavailable)
+	}
+	sumReported := 0
+	for _, entry := range c.ByCurrency {
+		if strings.TrimSpace(entry.Currency) == "" || entry.ReportedTurns <= 0 {
+			return fmt.Errorf("%w: invalid agent currency cost entry", ErrUnavailable)
+		}
+		if entry.Overflow {
+			if entry.Total != nil {
+				return fmt.Errorf("%w: inconsistent agent currency cost overflow", ErrUnavailable)
+			}
+		} else if entry.Total == nil || *entry.Total < 0 || math.IsNaN(*entry.Total) || math.IsInf(*entry.Total, 0) {
+			return fmt.Errorf("%w: missing or invalid agent currency cost total", ErrUnavailable)
+		}
+		sumReported += entry.ReportedTurns
+	}
+	if sumReported != c.ReportedTurns {
+		return fmt.Errorf("%w: inconsistent agent cost currency turns", ErrUnavailable)
+	}
+	return nil
+}
+
+func validateAgentUsageMetric(u store.UsageMetrics) error {
+	if u.ACPTurns < 0 {
+		return fmt.Errorf("%w: negative agent turns", ErrUnavailable)
+	}
+	for _, c := range []store.UsageCounter{
+		u.ModelCalls, u.InputTokens, u.OutputTokens,
+		u.CachedReadTokens, u.CachedWriteTokens, u.ThoughtTokens, u.TotalTokens,
+	} {
+		if c.TotalTurns != u.ACPTurns {
+			return fmt.Errorf("%w: mismatched agent usage turn count", ErrUnavailable)
+		}
+		if err := validateAgentUsageCounter(c); err != nil {
+			return err
+		}
+	}
+	if u.Cost.TotalTurns != u.ACPTurns {
+		return fmt.Errorf("%w: mismatched agent cost turn count", ErrUnavailable)
+	}
+	return validateAgentUsageCost(u.Cost)
+}
+
+func durationSumMatchesTotal(groupSum *int64, total *int64, groupCount int) bool {
+	if total == nil {
+		return groupSum == nil
+	}
+	if groupSum == nil {
+		return false
+	}
+	if *groupSum > *total {
+		return false
+	}
+	// sumIntervalsMS sums nanosecond durations before truncating to milliseconds,
+	// so summing truncated per-group sums can lag total by at most len(groups) ms.
+	return *total-*groupSum <= int64(groupCount)
+}
+
+func usageCounterMatchesAggregate(agg, tot store.UsageCounter) bool {
+	if agg.ReportedTurns != tot.ReportedTurns ||
+		agg.MissingTurns != tot.MissingTurns ||
+		agg.TotalTurns != tot.TotalTurns ||
+		agg.Overflow != tot.Overflow {
+		return false
+	}
+	if tot.Total == nil {
+		return agg.Total == nil
+	}
+	return agg.Total != nil && *agg.Total == *tot.Total
+}
+
+func validateAgentEffortTotalsMatch(eff, totEff store.EffortMetric, groupCount int) error {
+	countsMatch := eff.ClaimedTurns == totEff.ClaimedTurns &&
+		eff.OverlappingTurns == totEff.OverlappingTurns &&
+		eff.KnownDurationTurns == totEff.KnownDurationTurns &&
+		eff.UnknownDurationTurns == totEff.UnknownDurationTurns &&
+		eff.SetupKnownTurns == totEff.SetupKnownTurns &&
+		eff.SetupUnknownTurns == totEff.SetupUnknownTurns &&
+		eff.PromptKnownTurns == totEff.PromptKnownTurns &&
+		eff.PromptUnknownTurns == totEff.PromptUnknownTurns
+	if !countsMatch ||
+		!durationSumMatchesTotal(eff.TotalMS, totEff.TotalMS, groupCount) ||
+		!durationSumMatchesTotal(eff.SetupMS, totEff.SetupMS, groupCount) ||
+		!durationSumMatchesTotal(eff.PromptMS, totEff.PromptMS, groupCount) {
+		return fmt.Errorf("%w: agent group effort disagrees with totals", ErrUnavailable)
+	}
+	return nil
+}
+
+func validateAgentUsageTotalsMatch(usage, totUsage store.UsageMetrics) error {
+	if usage.ACPTurns != totUsage.ACPTurns ||
+		usage.Cost.ReportedTurns != totUsage.Cost.ReportedTurns ||
+		usage.Cost.MissingTurns != totUsage.Cost.MissingTurns ||
+		usage.Cost.TotalTurns != totUsage.Cost.TotalTurns {
+		return fmt.Errorf("%w: agent group usage disagrees with totals", ErrUnavailable)
+	}
+	pairs := [][2]store.UsageCounter{
+		{usage.ModelCalls, totUsage.ModelCalls},
+		{usage.InputTokens, totUsage.InputTokens},
+		{usage.OutputTokens, totUsage.OutputTokens},
+		{usage.CachedReadTokens, totUsage.CachedReadTokens},
+		{usage.CachedWriteTokens, totUsage.CachedWriteTokens},
+		{usage.ThoughtTokens, totUsage.ThoughtTokens},
+		{usage.TotalTokens, totUsage.TotalTokens},
+	}
+	for _, p := range pairs {
+		if !usageCounterMatchesAggregate(p[0], p[1]) {
+			return fmt.Errorf("%w: agent group usage disagrees with totals", ErrUnavailable)
+		}
+	}
+	return nil
+}
+
+func validateAgentTotalsAgainstGroups(rep store.AgentMetricsReport) error {
+	var eff store.EffortMetric
+	var rel store.ReliabilityMetrics
+	var usage store.UsageMetrics
+	for _, g := range rep.Groups {
+		eff = mergeRoleEffort(eff, g.Effort)
+		rel = mergeReliability(rel, g.Reliability)
+		usage = mergeUsageMetrics(usage, g.Usage)
+	}
+	if len(rep.Groups) == 0 {
+		zero := int64(0)
+		eff.TotalMS = &zero
+		eff.SetupMS = &zero
+		eff.PromptMS = &zero
+	}
+	if err := validateAgentEffortTotalsMatch(eff, rep.Totals.Effort, len(rep.Groups)); err != nil {
+		return err
+	}
+	totRel := rep.Totals.Reliability
+	if rel.TotalTurns != totRel.TotalTurns ||
+		rel.PromptedTurns != totRel.PromptedTurns ||
+		rel.SetupOnlyAttempts != totRel.SetupOnlyAttempts {
+		return fmt.Errorf("%w: agent group reliability disagrees with totals", ErrUnavailable)
+	}
+	return validateAgentUsageTotalsMatch(usage, rep.Totals.Usage)
+}
+
 func validateAgentMetricsReport(rep store.AgentMetricsReport) error {
 	if _, err := time.Parse(time.RFC3339Nano, rep.Window.AsOf); err != nil {
 		return fmt.Errorf("%w: invalid agent metrics timestamp", ErrUnavailable)
@@ -217,12 +440,30 @@ func validateAgentMetricsReport(rep store.AgentMetricsReport) error {
 	if rep.Groups == nil {
 		return fmt.Errorf("%w: missing agent groups", ErrUnavailable)
 	}
+	if err := validateAgentEffortMetric(rep.Totals.Effort); err != nil {
+		return err
+	}
+	if err := validateAgentReliabilityMetric(rep.Totals.Reliability); err != nil {
+		return err
+	}
+	if err := validateAgentUsageMetric(rep.Totals.Usage); err != nil {
+		return err
+	}
 	for _, g := range rep.Groups {
 		if strings.TrimSpace(g.Key.Role) == "" {
 			return fmt.Errorf("%w: empty agent group role", ErrUnavailable)
 		}
+		if err := validateAgentEffortMetric(g.Effort); err != nil {
+			return err
+		}
+		if err := validateAgentReliabilityMetric(g.Reliability); err != nil {
+			return err
+		}
+		if err := validateAgentUsageMetric(g.Usage); err != nil {
+			return err
+		}
 	}
-	return nil
+	return validateAgentTotalsAgainstGroups(rep)
 }
 
 // AgentMetricsForRequest fetches GET /v1/stats/agents?request_id={id} and
@@ -495,14 +736,32 @@ type roleAgentSummary struct {
 	WallClockMS *int64 // non-nil only when exact (0/1 groups or coherent stats request)
 }
 
-func addOptDurationMS(sum int64, p *int64) int64 {
-	if p == nil || *p < 0 {
-		return sum
+func mergeOptDurationMS(dstKnown, srcKnown int, dstMS, srcMS *int64, totalKnown, totalUnknown int) *int64 {
+	if (dstKnown > 0 && (dstMS == nil || *dstMS < 0)) || (srcKnown > 0 && (srcMS == nil || *srcMS < 0)) {
+		return nil
 	}
-	return sum + *p
+	if totalKnown == 0 && totalUnknown > 0 {
+		return nil
+	}
+	if totalKnown == 0 && totalUnknown == 0 {
+		if (dstMS != nil && *dstMS < 0) || (srcMS != nil && *srcMS < 0) {
+			return nil
+		}
+		zero := int64(0)
+		return &zero
+	}
+	var sum int64
+	if dstKnown > 0 && dstMS != nil {
+		sum += *dstMS
+	}
+	if srcKnown > 0 && srcMS != nil {
+		sum += *srcMS
+	}
+	return &sum
 }
 
 func mergeRoleEffort(dst, src store.EffortMetric) store.EffortMetric {
+	dstKnown, dstSetupKnown, dstPromptKnown := dst.KnownDurationTurns, dst.SetupKnownTurns, dst.PromptKnownTurns
 	dst.ClaimedTurns += src.ClaimedTurns
 	dst.OverlappingTurns += src.OverlappingTurns
 	dst.OpenTurns += src.OpenTurns
@@ -513,24 +772,9 @@ func mergeRoleEffort(dst, src store.EffortMetric) store.EffortMetric {
 	dst.PromptKnownTurns += src.PromptKnownTurns
 	dst.PromptUnknownTurns += src.PromptUnknownTurns
 
-	if dst.KnownDurationTurns == 0 && dst.UnknownDurationTurns > 0 {
-		dst.TotalMS = nil
-	} else {
-		v := addOptDurationMS(addOptDurationMS(0, dst.TotalMS), src.TotalMS)
-		dst.TotalMS = &v
-	}
-	if dst.SetupKnownTurns == 0 && dst.SetupUnknownTurns > 0 {
-		dst.SetupMS = nil
-	} else {
-		v := addOptDurationMS(addOptDurationMS(0, dst.SetupMS), src.SetupMS)
-		dst.SetupMS = &v
-	}
-	if dst.PromptKnownTurns == 0 && dst.PromptUnknownTurns > 0 {
-		dst.PromptMS = nil
-	} else {
-		v := addOptDurationMS(addOptDurationMS(0, dst.PromptMS), src.PromptMS)
-		dst.PromptMS = &v
-	}
+	dst.TotalMS = mergeOptDurationMS(dstKnown, src.KnownDurationTurns, dst.TotalMS, src.TotalMS, dst.KnownDurationTurns, dst.UnknownDurationTurns)
+	dst.SetupMS = mergeOptDurationMS(dstSetupKnown, src.SetupKnownTurns, dst.SetupMS, src.SetupMS, dst.SetupKnownTurns, dst.SetupUnknownTurns)
+	dst.PromptMS = mergeOptDurationMS(dstPromptKnown, src.PromptKnownTurns, dst.PromptMS, src.PromptMS, dst.PromptKnownTurns, dst.PromptUnknownTurns)
 	return dst
 }
 
@@ -573,6 +817,10 @@ func mergeReliability(dst, src store.ReliabilityMetrics) store.ReliabilityMetric
 	return dst
 }
 
+func usageCounterMissingValue(u store.UsageCounter) bool {
+	return !u.Overflow && u.ReportedTurns > 0 && (u.Total == nil || *u.Total < 0)
+}
+
 func mergeUsageCounter(dst, src store.UsageCounter) store.UsageCounter {
 	out := store.UsageCounter{
 		Overflow:      dst.Overflow || src.Overflow,
@@ -580,7 +828,7 @@ func mergeUsageCounter(dst, src store.UsageCounter) store.UsageCounter {
 		MissingTurns:  dst.MissingTurns + src.MissingTurns,
 		TotalTurns:    dst.TotalTurns + src.TotalTurns,
 	}
-	if out.Overflow || out.ReportedTurns == 0 {
+	if out.Overflow || out.ReportedTurns == 0 || usageCounterMissingValue(dst) || usageCounterMissingValue(src) {
 		return out
 	}
 	var sum int64

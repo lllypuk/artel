@@ -274,19 +274,77 @@ func verifyAgentCompareSiblingViews(t *testing.T, s *State, savedScroll int) {
 // TestAgentCompareRejectsMalformedEmptyAndHandlesOverflow protects against:
 //   - empty `{}` or null `groups`/`totals`/`usage` HTTP 200 responses from
 //     /v1/stats/agents synthesizing false 0 turns or 0 tokens;
+//   - selectively omitted/nulled numeric sums (e.g. groups[0].usage.total_tokens.total
+//     with reported_turns=1, or total_ms/setup_ms/prompt_ms with known_turns=1),
+//     omitted nullable keys required by CLI stats shape, or empty groups[] with
+//     nonzero totals producing 0, 0.0%, or undercounted role shares instead of
+//     rejecting the payload (retaining prior stale data) or showing н/д;
 //   - int64 token overflow computing bogus percentages instead of "н/д (переполн.)".
 //
 // Coverage gap: existing client validation tests cover stats request, reviews,
-// and task, not /v1/stats/agents.
+// and task, not /v1/stats/agents or selectively dropped group totals.
 func TestAgentCompareRejectsMalformedEmptyAndHandlesOverflow(t *testing.T) {
+	asOf := "2026-12-16T12:00:00Z"
+	mutateSampleJSON := func(t *testing.T, mutate func(m map[string]any)) string {
+		t.Helper()
+		raw, err := json.Marshal(makeSampleAgentMetricsReport(asOf, 20_000, 80_000, 2000, 8000, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		mutate(doc)
+		out, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	group0 := func(doc map[string]any) map[string]any {
+		return doc["groups"].([]any)[0].(map[string]any)
+	}
+
 	badPayloads := []struct {
 		name string
 		body string
 	}{
 		{"empty_object", `{}`},
-		{"null_groups", `{"window":{"as_of":"2026-12-16T12:00:00Z"},"totals":{},"groups":null}`},
-		{"missing_usage_counters", `{"window":{"as_of":"2026-12-16T12:00:00Z"},"totals":{"effort":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0,"setup_known_turns":0,"setup_unknown_turns":0,"prompt_known_turns":0,"prompt_unknown_turns":0},"reliability":{"total_turns":0,"setup_only_attempts":0,"prompted_turns":0,"open_turns":0,"completed_turns":0,"stalled_turns":0,"failed_starts":0,"timeouts":0,"interruptions":0,"daemon_restart_interruptions":0,"released_turns":0,"blocked_turns":0,"automatic_setup_retries":0,"automatic_setup_requeues":0,"confirmed_owner_unblocks":0,"follow_up_turns_after_failure":0,"follow_up_after_setup_retry":0,"follow_up_after_auto_requeue":0,"follow_up_after_owner_unblock":0},"usage":{"acp_turns":0}},"groups":[]}`},
-		{"group_empty_role", `{"window":{"as_of":"2026-12-16T12:00:00Z"},"totals":{"effort":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0,"setup_known_turns":0,"setup_unknown_turns":0,"prompt_known_turns":0,"prompt_unknown_turns":0},"reliability":{"total_turns":0,"setup_only_attempts":0,"prompted_turns":0,"open_turns":0,"completed_turns":0,"stalled_turns":0,"failed_starts":0,"timeouts":0,"interruptions":0,"daemon_restart_interruptions":0,"released_turns":0,"blocked_turns":0,"automatic_setup_retries":0,"automatic_setup_requeues":0,"confirmed_owner_unblocks":0,"follow_up_turns_after_failure":0,"follow_up_after_setup_retry":0,"follow_up_after_auto_requeue":0,"follow_up_after_owner_unblock":0},"usage":{"acp_turns":0,"model_calls":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"input_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"output_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"cached_read_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"cached_write_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"thought_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"total_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"cost":{"by_currency":[],"reported_turns":0,"missing_turns":0,"total_turns":0}}},"groups":[{"key":{"role":""},"effort":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0,"setup_known_turns":0,"setup_unknown_turns":0,"prompt_known_turns":0,"prompt_unknown_turns":0},"reliability":{"total_turns":0,"setup_only_attempts":0,"prompted_turns":0,"open_turns":0,"completed_turns":0,"stalled_turns":0,"failed_starts":0,"timeouts":0,"interruptions":0,"daemon_restart_interruptions":0,"released_turns":0,"blocked_turns":0,"automatic_setup_retries":0,"automatic_setup_requeues":0,"confirmed_owner_unblocks":0,"follow_up_turns_after_failure":0,"follow_up_after_setup_retry":0,"follow_up_after_auto_requeue":0,"follow_up_after_owner_unblock":0},"usage":{"acp_turns":0,"model_calls":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"input_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"output_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"cached_read_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"cached_write_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"thought_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"total_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0},"cost":{"by_currency":[],"reported_turns":0,"missing_turns":0,"total_turns":0}}}]}`},
+		{"null_groups", `{"window":{"as_of":"2026-12-16T12:00:00Z","from":null,"to":null},"totals":{},"groups":null}`},
+		{"missing_usage_counters", mutateSampleJSON(t, func(doc map[string]any) {
+			delete(doc["totals"].(map[string]any)["usage"].(map[string]any), "total_tokens")
+		})},
+		{"group_empty_role", mutateSampleJSON(t, func(doc map[string]any) {
+			group0(doc)["key"].(map[string]any)["role"] = ""
+		})},
+		{"missing_group_total_tokens_key", mutateSampleJSON(t, func(doc map[string]any) {
+			delete(group0(doc)["usage"].(map[string]any)["total_tokens"].(map[string]any), "total")
+		})},
+		{"null_group_total_tokens_with_reported_turns", mutateSampleJSON(t, func(doc map[string]any) {
+			group0(doc)["usage"].(map[string]any)["total_tokens"].(map[string]any)["total"] = nil
+		})},
+		{"missing_group_total_ms_key", mutateSampleJSON(t, func(doc map[string]any) {
+			delete(group0(doc)["effort"].(map[string]any), "total_ms")
+		})},
+		{"null_group_total_ms_with_known_turns", mutateSampleJSON(t, func(doc map[string]any) {
+			group0(doc)["effort"].(map[string]any)["total_ms"] = nil
+		})},
+		{"null_group_setup_ms_with_known_turns", mutateSampleJSON(t, func(doc map[string]any) {
+			group0(doc)["effort"].(map[string]any)["setup_ms"] = nil
+		})},
+		{"null_group_prompt_ms_with_known_turns", mutateSampleJSON(t, func(doc map[string]any) {
+			group0(doc)["effort"].(map[string]any)["prompt_ms"] = nil
+		})},
+		{"empty_groups_with_nonzero_totals", mutateSampleJSON(t, func(doc map[string]any) {
+			doc["groups"] = []any{}
+		})},
+		{"missing_nullable_window_from_key", mutateSampleJSON(t, func(doc map[string]any) {
+			delete(doc["window"].(map[string]any), "from")
+		})},
+		{"missing_nullable_group_model_key", mutateSampleJSON(t, func(doc map[string]any) {
+			delete(group0(doc)["key"].(map[string]any), "configured_model")
+		})},
 	}
 
 	for _, tc := range badPayloads {
@@ -307,36 +365,206 @@ func TestAgentCompareRejectsMalformedEmptyAndHandlesOverflow(t *testing.T) {
 		})
 	}
 
-	t.Run("overflow_tokens_render_explicitly_without_bogus_share", func(t *testing.T) {
-		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		asOf := now.Format(time.RFC3339Nano)
-		rep := makeSampleAgentMetricsReport(asOf, 10_000, 30_000, 1000, 2000, 0)
-		rep.Totals.Usage.TotalTokens = store.UsageCounter{Overflow: true, ReportedTurns: 2, TotalTurns: 2}
-		rep.Groups[1].Usage.TotalTokens = store.UsageCounter{Overflow: true, ReportedTurns: 1, TotalTurns: 1}
-
-		s := NewState("http://127.0.0.1:7331")
-		s.HasSnapshot = true
-		s.Status = StatusFresh
-		s.Snapshot.FetchedAt = now
-		s.Views = append(s.Views, ViewFrame{
-			Kind: ViewAgentCompare,
-			AgentCompare: &AgentCompareDetail{
-				RequestID:   testDoneReqID,
-				ProjectName: "Альфа",
-				Loaded:      true,
-				Agents:      &rep,
-			},
-		})
-		flat := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 140, 60, now), "\n")), " ")
-		for _, want := range []string{
-			"переполн.",
-			"токены: н/д (переполн.)",
-		} {
-			if !strings.Contains(flat, want) {
-				t.Fatalf("overflow view missing %q:\n%s", want, flat)
-			}
-		}
+	t.Run("corrupted_refresh_retains_prior_snapshot_as_stale", func(t *testing.T) {
+		verifyCorruptedAgentRefreshStale(t, asOf, mutateSampleJSON, group0)
 	})
+	t.Run("valid_unknown_overflow_true_zero_and_empty_still_accepted", func(t *testing.T) {
+		verifyValidEdgeAgentPayloadsAccepted(t, asOf)
+	})
+	t.Run("in_memory_incomplete_group_or_empty_groups_never_fabricates_zero_or_lowered_share", func(t *testing.T) {
+		verifyInMemoryIncompleteAgentRender(t, asOf)
+	})
+	t.Run("overflow_tokens_render_explicitly_without_bogus_share", func(t *testing.T) {
+		verifyOverflowAgentTokensRender(t, asOf)
+	})
+}
+
+func verifyCorruptedAgentRefreshStale(
+	t *testing.T,
+	asOf string,
+	mutateSampleJSON func(*testing.T, func(map[string]any)) string,
+	group0 func(map[string]any) map[string]any,
+) {
+	t.Helper()
+	prevRep := makeSampleAgentMetricsReport(asOf, 20_000, 80_000, 2000, 8000, 0)
+	corrupted := mutateSampleJSON(t, func(doc map[string]any) {
+		group0(doc)["usage"].(map[string]any)["total_tokens"].(map[string]any)["total"] = nil
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(corrupted))
+	}))
+	defer srv.Close()
+	c, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	fetched := c.FetchAgentCompareWithOptions(t.Context(), testDoneReqID, "Альфа", "Тест", FetchAgentCompareOptions{
+		IncludeAgents: true,
+	})
+	if fetched.Agents != nil || fetched.AgentsError == "" {
+		t.Fatalf("expected corrupted refresh to return AgentsError, got agents=%v err=%q", fetched.Agents, fetched.AgentsError)
+	}
+	merged := mergeAgentCompareFrame(&AgentCompareDetail{
+		RequestID: testDoneReqID, Loaded: true, Agents: &prevRep,
+	}, fetched)
+	if merged.Agents == nil || !merged.AgentsStale || merged.Agents.Groups[0].Usage.TotalTokens.Total == nil ||
+		*merged.Agents.Groups[0].Usage.TotalTokens.Total != 2000 {
+		t.Fatalf("expected previous valid snapshot retained as stale, got %+v", merged)
+	}
+}
+
+func makeLegitimateUnknownAndOverflowReport(asOf string) store.AgentMetricsReport {
+	r := makeSampleAgentMetricsReport(asOf, 10_000, 0, 0, 0, 0)
+	// Group 0: true zero tokens (reported=1, total=0), known duration 10s.
+	r.Groups[0].Usage.TotalTokens = store.UsageCounter{Total: ptrInt64(0), ReportedTurns: 1, TotalTurns: 1}
+	r.Groups[0].Usage.InputTokens = store.UsageCounter{Total: ptrInt64(0), ReportedTurns: 1, TotalTurns: 1}
+	r.Groups[0].Usage.OutputTokens = store.UsageCounter{Total: ptrInt64(0), ReportedTurns: 1, TotalTurns: 1}
+	r.Groups[0].Usage.CachedReadTokens = store.UsageCounter{Total: ptrInt64(0), ReportedTurns: 1, TotalTurns: 1}
+	r.Groups[0].Usage.CachedWriteTokens = store.UsageCounter{Total: ptrInt64(0), ReportedTurns: 1, TotalTurns: 1}
+	// Group 1: unknown duration (reconciled) and overflowed total_tokens, missing input/output.
+	r.Groups[1].Effort = store.EffortMetric{
+		ClaimedTurns: 1, OverlappingTurns: 1, UnknownDurationTurns: 1, SetupUnknownTurns: 1,
+	}
+	r.Groups[1].Usage.ModelCalls = store.UsageCounter{MissingTurns: 1, TotalTurns: 1}
+	r.Groups[1].Usage.InputTokens = store.UsageCounter{MissingTurns: 1, TotalTurns: 1}
+	r.Groups[1].Usage.OutputTokens = store.UsageCounter{MissingTurns: 1, TotalTurns: 1}
+	r.Groups[1].Usage.CachedReadTokens = store.UsageCounter{MissingTurns: 1, TotalTurns: 1}
+	r.Groups[1].Usage.CachedWriteTokens = store.UsageCounter{MissingTurns: 1, TotalTurns: 1}
+	r.Groups[1].Usage.TotalTokens = store.UsageCounter{Overflow: true, ReportedTurns: 1, TotalTurns: 1}
+	// Coherent totals.
+	r.Totals.Effort = store.EffortMetric{
+		ClaimedTurns: 2, OverlappingTurns: 2, KnownDurationTurns: 1, UnknownDurationTurns: 1,
+		TotalMS: ptrInt64(10_000), WallClockActiveMS: ptrInt64(10_000),
+		SetupKnownTurns: 1, SetupUnknownTurns: 1, SetupMS: ptrInt64(1000),
+		PromptKnownTurns: 1, PromptMS: ptrInt64(9000),
+	}
+	r.Totals.Usage.ModelCalls = store.UsageCounter{Total: ptrInt64(2), ReportedTurns: 1, MissingTurns: 1, TotalTurns: 2}
+	r.Totals.Usage.InputTokens = store.UsageCounter{Total: ptrInt64(0), ReportedTurns: 1, MissingTurns: 1, TotalTurns: 2}
+	r.Totals.Usage.OutputTokens = store.UsageCounter{Total: ptrInt64(0), ReportedTurns: 1, MissingTurns: 1, TotalTurns: 2}
+	r.Totals.Usage.CachedReadTokens = store.UsageCounter{Total: ptrInt64(0), ReportedTurns: 1, MissingTurns: 1, TotalTurns: 2}
+	r.Totals.Usage.CachedWriteTokens = store.UsageCounter{Total: ptrInt64(0), ReportedTurns: 1, MissingTurns: 1, TotalTurns: 2}
+	r.Totals.Usage.TotalTokens = store.UsageCounter{Overflow: true, ReportedTurns: 2, TotalTurns: 2}
+	return r
+}
+
+func verifyValidEdgeAgentPayloadsAccepted(t *testing.T, asOf string) {
+	t.Helper()
+	validCases := []struct {
+		name string
+		rep  store.AgentMetricsReport
+	}{
+		{"empty_request", store.AgentMetricsReport{
+			Window: store.MetricsWindow{AsOf: asOf},
+			Totals: store.AgentTotals{
+				Effort: store.EffortMetric{
+					TotalMS: ptrInt64(0), SetupMS: ptrInt64(0), PromptMS: ptrInt64(0), WallClockActiveMS: ptrInt64(0),
+				},
+				Reliability: store.ReliabilityMetrics{ByFailureKind: map[string]int{}, ByRecoveryMode: map[string]int{}},
+				Usage:       store.UsageMetrics{Cost: store.UsageCostSummary{ByCurrency: []store.CurrencyCost{}}},
+			},
+			Groups: []store.AgentGroupStats{},
+		}},
+		{"legitimate_unknown_and_overflow", makeLegitimateUnknownAndOverflowReport(asOf)},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.rep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(raw)
+			}))
+			defer srv.Close()
+			c, err := NewClient(srv.URL, testSecretToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if _, err := c.AgentMetricsForRequest(t.Context(), testDoneReqID); err != nil {
+				t.Fatalf("expected valid payload %s to succeed, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func verifyInMemoryIncompleteAgentRender(t *testing.T, asOf string) {
+	t.Helper()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	rep := makeSampleAgentMetricsReport(asOf, 20_000, 80_000, 2000, 8000, 0)
+	// Add a second developer group with missing total_tokens.total (reported=1) and missing total_ms (known=1).
+	badDev := rep.Groups[1]
+	badDev.Key.ConfiguredModel = strPtr("other-model")
+	badDev.Effort.TotalMS = nil
+	badDev.Effort.SetupMS = nil
+	badDev.Effort.PromptMS = nil
+	badDev.Usage.TotalTokens.Total = nil
+	rep.Groups = append(rep.Groups, badDev)
+
+	s := NewState("http://127.0.0.1:7331")
+	s.HasSnapshot = true
+	s.Status = StatusFresh
+	s.Snapshot.FetchedAt = now
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewAgentCompare,
+		AgentCompare: &AgentCompareDetail{
+			RequestID: testDoneReqID, Loaded: true, Agents: &rep,
+		},
+	})
+	flat := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 140, 80, now), "\n")), " ")
+	if !strings.Contains(flat, "Разработчики — время: н/д (нет суммы длит.)") ||
+		!strings.Contains(flat, "токены: н/д (нет суммы токенов)") {
+		t.Fatalf("expected developer role with missing group sum to render н/д without lowered share:\n%s", flat)
+	}
+	if strings.Contains(flat, "Разработчики — время: 80.0%") || strings.Contains(flat, "Разработчики — время: 0.0%") {
+		t.Fatalf("must not render lowered or zero share for developer role:\n%s", flat)
+	}
+
+	// Empty groups with nonzero totals must not render fictitious 0.0% roles.
+	repEmpty := makeSampleAgentMetricsReport(asOf, 20_000, 80_000, 2000, 8000, 0)
+	repEmpty.Groups = []store.AgentGroupStats{}
+	s.CurrentView().AgentCompare.Agents = &repEmpty
+	flatEmpty := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 140, 60, now), "\n")), " ")
+	if !strings.Contains(flatEmpty, "Разбивка по ролям недоступна") {
+		t.Fatalf("expected warning for empty groups with nonzero totals:\n%s", flatEmpty)
+	}
+	if strings.Contains(flatEmpty, "Координатор — время: 0.0%") || strings.Contains(flatEmpty, "Разработчики — время: 0.0%") {
+		t.Fatalf("must not render fictitious 0.0%% roles when groups=[] with nonzero totals:\n%s", flatEmpty)
+	}
+}
+
+func verifyOverflowAgentTokensRender(t *testing.T, asOf string) {
+	t.Helper()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	rep := makeSampleAgentMetricsReport(asOf, 10_000, 30_000, 1000, 2000, 0)
+	rep.Totals.Usage.TotalTokens = store.UsageCounter{Overflow: true, ReportedTurns: 2, TotalTurns: 2}
+	rep.Groups[1].Usage.TotalTokens = store.UsageCounter{Overflow: true, ReportedTurns: 1, TotalTurns: 1}
+
+	s := NewState("http://127.0.0.1:7331")
+	s.HasSnapshot = true
+	s.Status = StatusFresh
+	s.Snapshot.FetchedAt = now
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewAgentCompare,
+		AgentCompare: &AgentCompareDetail{
+			RequestID:   testDoneReqID,
+			ProjectName: "Альфа",
+			Loaded:      true,
+			Agents:      &rep,
+		},
+	})
+	flat := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 140, 60, now), "\n")), " ")
+	for _, want := range []string{
+		"переполн.",
+		"токены: н/д (переполн.)",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("overflow view missing %q:\n%s", want, flat)
+		}
+	}
 }
 
 // TestAgentCompareNarrowScreenSanitizationAndRedaction protects against:
