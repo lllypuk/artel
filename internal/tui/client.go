@@ -58,12 +58,13 @@ type Client struct {
 	http     *http.Client
 	events   *requestevents.Client
 
-	mu                sync.Mutex
-	decisionPageAfter map[string]int64
-	decisionScanAfter map[string]int64
-	channelTails      map[string]*channelTailState
-	doneRequestCache  map[string]RequestDetail
-	doneReportCache   map[string]RequestReportDetail
+	mu                   sync.Mutex
+	decisionPageAfter    map[string]int64
+	decisionScanAfter    map[string]int64
+	channelTails         map[string]*channelTailState
+	doneRequestCache     map[string]RequestDetail
+	doneReportCache      map[string]RequestReportDetail
+	doneCardCompareCache map[string]CardCompareDetail
 }
 
 // NewClient constructs a validated read-only HTTP client for a loopback arteld.
@@ -89,12 +90,13 @@ func NewClient(endpoint, token string) (*Client, error) {
 				return http.ErrUseLastResponse
 			},
 		},
-		events:            evClient,
-		decisionPageAfter: make(map[string]int64),
-		decisionScanAfter: make(map[string]int64),
-		channelTails:      make(map[string]*channelTailState),
-		doneRequestCache:  make(map[string]RequestDetail),
-		doneReportCache:   make(map[string]RequestReportDetail),
+		events:               evClient,
+		decisionPageAfter:    make(map[string]int64),
+		decisionScanAfter:    make(map[string]int64),
+		channelTails:         make(map[string]*channelTailState),
+		doneRequestCache:     make(map[string]RequestDetail),
+		doneReportCache:      make(map[string]RequestReportDetail),
+		doneCardCompareCache: make(map[string]CardCompareDetail),
 	}, nil
 }
 
@@ -271,24 +273,30 @@ func (c *Client) RequestMetrics(ctx context.Context, requestID string) (store.Re
 // that required envelope and numeric sections are present and non-null so
 // partial or empty responses never synthesize false zeros in the report view.
 func (c *Client) RequestMetricsForReport(ctx context.Context, requestID string) (store.RequestMetricsReport, error) {
+	rep, _, err := c.requestMetricsForReportInternal(ctx, requestID)
+	return rep, err
+}
+
+func (c *Client) requestMetricsForReportInternal(ctx context.Context, requestID string) (store.RequestMetricsReport, error, error) {
 	var rep store.RequestMetricsReport
 	if !isCanonicalUUID(requestID) {
-		return rep, fmt.Errorf("%w: invalid request id", ErrUnavailable)
+		return rep, nil, fmt.Errorf("%w: invalid request id", ErrUnavailable)
 	}
 	var raw json.RawMessage
 	if err := c.getJSON(ctx, "/v1/stats/requests/"+requestID, &raw); err != nil {
-		return rep, err
+		return rep, nil, err
 	}
 	if err := validateRequestMetricsRaw(raw); err != nil {
-		return rep, err
+		return rep, nil, err
 	}
 	if err := json.Unmarshal(raw, &rep); err != nil {
-		return store.RequestMetricsReport{}, fmt.Errorf("%w: malformed metrics JSON", ErrUnavailable)
+		return store.RequestMetricsReport{}, nil, fmt.Errorf("%w: malformed metrics JSON", ErrUnavailable)
 	}
 	if err := validateRequestMetricsForReport(requestID, rep); err != nil {
-		return store.RequestMetricsReport{}, err
+		return store.RequestMetricsReport{}, nil, err
 	}
-	return rep, nil
+	cardsErr := validateRequestMetricsCardsRaw(raw)
+	return rep, cardsErr, nil
 }
 
 // RequestReviewsMetrics fetches per-round revmux telemetry and non-overlapping

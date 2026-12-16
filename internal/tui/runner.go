@@ -33,6 +33,7 @@ type detailResult struct {
 	seq                  uint64
 	fetchedMetrics       bool
 	fetchedReviews       bool
+	fetchedCards         bool
 	requestMetricsOnly   bool
 	requestID            string
 	requestMetrics       *store.RequestMetricsReport
@@ -40,21 +41,29 @@ type detailResult struct {
 	attention            *AttentionDetail
 	request              *RequestDetail
 	report               *RequestReportDetail
+	cardCompare          *CardCompareDetail
 }
 
 type pendingDetailAction struct {
-	action            Action
-	force             bool
-	includeMetrics    bool
-	includeReviews    bool
-	metricsOnly       bool
-	prevMetrics       *store.RequestMetricsReport
-	prevMetricsFailed bool
-	prevMetricsError  string
-	prevMetricsStale  bool
-	prevReviews       *store.RequestReviewsMetricsReport
-	prevReviewsError  string
-	prevReviewsStale  bool
+	action                Action
+	force                 bool
+	includeMetrics        bool
+	includeReviews        bool
+	includeCards          bool
+	metricsOnly           bool
+	prevMetrics           *store.RequestMetricsReport
+	prevMetricsFailed     bool
+	prevMetricsError      string
+	prevMetricsCardsError string
+	prevMetricsStale      bool
+	prevReviews           *store.RequestReviewsMetricsReport
+	prevReviewsError      string
+	prevReviewsStale      bool
+	prevCardTitles        map[string]string
+	prevCardsLoaded       bool
+	prevCardsError        string
+	prevCardsStale        bool
+	prevCardsClipped      bool
 }
 
 type runner struct {
@@ -71,21 +80,26 @@ type runner struct {
 	metricsRetryDelay  time.Duration
 	reportLiveInterval time.Duration
 
-	detailSeq             uint64
-	detailInFlight        bool
-	detailTarget          string
-	loadingFingerprint    string
-	detailCancel          context.CancelFunc
-	detailPending         *pendingDetailAction
-	detailFingerprints    map[string]string
-	metricsRetryCount     map[string]int
-	metricsRetryAfter     map[string]time.Time
-	requestLiveAfter      map[string]time.Time
-	reportMetricsErrCount map[string]int
-	reportMetricsErrAfter map[string]time.Time
-	reportReviewsErrCount map[string]int
-	reportReviewsErrAfter map[string]time.Time
-	reportLiveAfter       map[string]time.Time
+	detailSeq                  uint64
+	detailInFlight             bool
+	detailTarget               string
+	loadingFingerprint         string
+	detailCancel               context.CancelFunc
+	detailPending              *pendingDetailAction
+	detailFingerprints         map[string]string
+	metricsRetryCount          map[string]int
+	metricsRetryAfter          map[string]time.Time
+	requestLiveAfter           map[string]time.Time
+	reportMetricsErrCount      map[string]int
+	reportMetricsErrAfter      map[string]time.Time
+	reportReviewsErrCount      map[string]int
+	reportReviewsErrAfter      map[string]time.Time
+	reportLiveAfter            map[string]time.Time
+	cardCompareMetricsErrCount map[string]int
+	cardCompareMetricsErrAfter map[string]time.Time
+	cardCompareCardsErrCount   map[string]int
+	cardCompareCardsErrAfter   map[string]time.Time
+	cardCompareLiveAfter       map[string]time.Time
 }
 
 // Run executes the read-only interactive TUI event loop until the user quits,
@@ -111,25 +125,30 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 	st := NewState(client.Endpoint())
 	st.Secret = client.secret()
 	r := &runner{
-		ctx:                   runCtx,
-		client:                client,
-		screen:                screen,
-		state:                 st,
-		overviewCh:            make(chan overviewResult, 2),
-		detailCh:              make(chan detailResult, 4),
-		wakeCh:                make(chan struct{}, 1),
-		authErrCh:             make(chan struct{}, 1),
-		metricsRetryDelay:     retryDelay,
-		reportLiveInterval:    reportLiveInterval,
-		detailFingerprints:    make(map[string]string),
-		metricsRetryCount:     make(map[string]int),
-		metricsRetryAfter:     make(map[string]time.Time),
-		requestLiveAfter:      make(map[string]time.Time),
-		reportMetricsErrCount: make(map[string]int),
-		reportMetricsErrAfter: make(map[string]time.Time),
-		reportReviewsErrCount: make(map[string]int),
-		reportReviewsErrAfter: make(map[string]time.Time),
-		reportLiveAfter:       make(map[string]time.Time),
+		ctx:                        runCtx,
+		client:                     client,
+		screen:                     screen,
+		state:                      st,
+		overviewCh:                 make(chan overviewResult, 2),
+		detailCh:                   make(chan detailResult, 4),
+		wakeCh:                     make(chan struct{}, 1),
+		authErrCh:                  make(chan struct{}, 1),
+		metricsRetryDelay:          retryDelay,
+		reportLiveInterval:         reportLiveInterval,
+		detailFingerprints:         make(map[string]string),
+		metricsRetryCount:          make(map[string]int),
+		metricsRetryAfter:          make(map[string]time.Time),
+		requestLiveAfter:           make(map[string]time.Time),
+		reportMetricsErrCount:      make(map[string]int),
+		reportMetricsErrAfter:      make(map[string]time.Time),
+		reportReviewsErrCount:      make(map[string]int),
+		reportReviewsErrAfter:      make(map[string]time.Time),
+		reportLiveAfter:            make(map[string]time.Time),
+		cardCompareMetricsErrCount: make(map[string]int),
+		cardCompareMetricsErrAfter: make(map[string]time.Time),
+		cardCompareCardsErrCount:   make(map[string]int),
+		cardCompareCardsErrAfter:   make(map[string]time.Time),
+		cardCompareLiveAfter:       make(map[string]time.Time),
 	}
 	defer r.cancelDetailFetch()
 	if err := r.renderNow(); err != nil {
@@ -236,6 +255,10 @@ func actionTargetKey(action Action) string {
 		if action.RequestID != "" {
 			return "report:" + action.RequestID
 		}
+	case ViewCardCompare:
+		if action.RequestID != "" {
+			return "cardcmp:" + action.RequestID
+		}
 	}
 	return ""
 }
@@ -257,7 +280,7 @@ func (r *runner) currentFingerprintForAction(action Action) string {
 		if action.Attention != nil {
 			return attentionMaterialFingerprint(r.state.Snapshot, *action.Attention)
 		}
-	case ViewRequest, ViewRequestReport:
+	case ViewRequest, ViewRequestReport, ViewCardCompare:
 		if action.RequestID != "" {
 			return requestMaterialFingerprint(r.state.Snapshot, action.RequestID)
 		}
@@ -289,6 +312,7 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 			next.force = next.force || r.detailPending.force
 			next.includeMetrics = next.includeMetrics || r.detailPending.includeMetrics
 			next.includeReviews = next.includeReviews || r.detailPending.includeReviews
+			next.includeCards = next.includeCards || r.detailPending.includeCards
 			next.metricsOnly = next.metricsOnly && r.detailPending.metricsOnly && !next.force
 		}
 		r.detailPending = &next
@@ -366,15 +390,16 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 		reqID := action.RequestID
 		pName, goal := r.reportContextForRequest(reqID)
 		opts := FetchRequestReportOptions{
-			Force:            next.force,
-			IncludeMetrics:   next.includeMetrics,
-			IncludeReviews:   next.includeReviews,
-			PrevMetrics:      cloneMetricsReport(next.prevMetrics),
-			PrevMetricsError: next.prevMetricsError,
-			PrevMetricsStale: next.prevMetricsStale,
-			PrevReviews:      cloneReviewsReport(next.prevReviews),
-			PrevReviewsError: next.prevReviewsError,
-			PrevReviewsStale: next.prevReviewsStale,
+			Force:                 next.force,
+			IncludeMetrics:        next.includeMetrics,
+			IncludeReviews:        next.includeReviews,
+			PrevMetrics:           cloneMetricsReport(next.prevMetrics),
+			PrevMetricsError:      next.prevMetricsError,
+			PrevMetricsCardsError: next.prevMetricsCardsError,
+			PrevMetricsStale:      next.prevMetricsStale,
+			PrevReviews:           cloneReviewsReport(next.prevReviews),
+			PrevReviewsError:      next.prevReviewsError,
+			PrevReviewsStale:      next.prevReviewsStale,
 		}
 		go func() {
 			det := r.client.FetchRequestReportWithOptions(detCtx, reqID, pName, goal, opts)
@@ -388,6 +413,35 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 			case <-detCtx.Done():
 			}
 		}()
+	case ViewCardCompare:
+		reqID := action.RequestID
+		pName, goal := r.reportContextForRequest(reqID)
+		opts := FetchCardCompareOptions{
+			Force:                 next.force,
+			IncludeMetrics:        next.includeMetrics,
+			IncludeCards:          next.includeCards,
+			PrevMetrics:           cloneMetricsReport(next.prevMetrics),
+			PrevMetricsError:      next.prevMetricsError,
+			PrevMetricsCardsError: next.prevMetricsCardsError,
+			PrevMetricsStale:      next.prevMetricsStale,
+			PrevCardTitles:        cloneCardTitles(next.prevCardTitles),
+			PrevCardsLoaded:       next.prevCardsLoaded,
+			PrevCardsError:        next.prevCardsError,
+			PrevCardsStale:        next.prevCardsStale,
+			PrevCardsClipped:      next.prevCardsClipped,
+		}
+		go func() {
+			det := r.client.FetchCardCompareWithOptions(detCtx, reqID, pName, goal, opts)
+			select {
+			case r.detailCh <- detailResult{
+				seq:            seq,
+				fetchedMetrics: opts.IncludeMetrics,
+				fetchedCards:   opts.IncludeCards,
+				cardCompare:    &det,
+			}:
+			case <-detCtx.Done():
+			}
+		}()
 	}
 }
 
@@ -395,6 +449,9 @@ func (r *runner) reportContextForRequest(requestID string) (projectName, goal st
 	if cur := r.state.CurrentView(); cur.Kind == ViewRequestReport && cur.Report != nil && cur.Report.RequestID == requestID {
 		projectName = cur.Report.ProjectName
 		goal = cur.Report.RequestGoal
+	} else if cur.Kind == ViewCardCompare && cur.CardCompare != nil && cur.CardCompare.RequestID == requestID {
+		projectName = cur.CardCompare.ProjectName
+		goal = cur.CardCompare.RequestGoal
 	}
 	if row, ok := r.state.findRequestRow(requestID); ok {
 		if projectName == "" {
@@ -419,6 +476,8 @@ func (r *runner) refreshOpenDetail(manual bool) {
 		r.refreshOpenRequestDetail(cur.Request, manual)
 	case ViewRequestReport:
 		r.refreshOpenRequestReport(cur.Report, manual)
+	case ViewCardCompare:
+		r.refreshOpenCardCompare(cur.CardCompare, manual)
 	default:
 		if r.detailInFlight {
 			r.cancelDetailFetch()
@@ -606,15 +665,86 @@ func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool)
 		return
 	}
 	r.startDetailFetch(pendingDetailAction{
-		action:           act,
-		includeMetrics:   wantMetrics,
-		includeReviews:   wantReviews,
-		prevMetrics:      rep.Metrics,
-		prevMetricsError: rep.MetricsError,
-		prevMetricsStale: rep.MetricsStale,
-		prevReviews:      rep.Reviews,
-		prevReviewsError: rep.ReviewsError,
-		prevReviewsStale: rep.ReviewsStale,
+		action:                act,
+		includeMetrics:        wantMetrics,
+		includeReviews:        wantReviews,
+		prevMetrics:           rep.Metrics,
+		prevMetricsError:      rep.MetricsError,
+		prevMetricsCardsError: rep.MetricsCardsError,
+		prevMetricsStale:      rep.MetricsStale,
+		prevReviews:           rep.Reviews,
+		prevReviewsError:      rep.ReviewsError,
+		prevReviewsStale:      rep.ReviewsStale,
+	})
+}
+
+func cardCompareMetricsNeedsLivePoll(cc *CardCompareDetail) bool {
+	return cc != nil && cc.hasUsableMetrics() && cc.MetricsError == "" &&
+		(cc.Metrics.Flow.State != "done" || cc.finalMetricsPending())
+}
+
+func (r *runner) clearCardCompareSchedule(target string) {
+	delete(r.cardCompareMetricsErrCount, target)
+	delete(r.cardCompareMetricsErrAfter, target)
+	delete(r.cardCompareCardsErrCount, target)
+	delete(r.cardCompareCardsErrAfter, target)
+	delete(r.cardCompareLiveAfter, target)
+}
+
+func (r *runner) refreshOpenCardCompare(cc *CardCompareDetail, manual bool) {
+	if cc == nil {
+		return
+	}
+	act := Action{Kind: ActionFetchDetail, View: ViewCardCompare, RequestID: cc.RequestID}
+	target := actionTargetKey(act)
+	if manual {
+		r.clearCardCompareSchedule(target)
+		r.startDetailFetch(pendingDetailAction{
+			action:         act,
+			force:          true,
+			includeMetrics: true,
+			includeCards:   true,
+		})
+		return
+	}
+	fp := requestMaterialFingerprint(r.state.Snapshot, cc.RequestID)
+	fpChanged := r.detailFingerprint(target) != fp
+	if fpChanged {
+		r.clearCardCompareSchedule(target)
+	}
+	if !cc.Loaded && r.detailInFlight && r.detailTarget == target && !fpChanged {
+		return
+	}
+	now := time.Now()
+	liveDue := !now.Before(r.cardCompareLiveAfter[target])
+	wantMetrics := r.wantReportSectionRefresh(
+		target, cc.Loaded, fpChanged,
+		!cc.hasUsableMetrics() || cc.MetricsError != "",
+		cardCompareMetricsNeedsLivePoll(cc), liveDue,
+		r.cardCompareMetricsErrCount, r.cardCompareMetricsErrAfter, now,
+	)
+	wantCards := r.wantReportSectionRefresh(
+		target, cc.Loaded, fpChanged,
+		!cc.CardsLoaded || cc.CardsError != "",
+		false, false,
+		r.cardCompareCardsErrCount, r.cardCompareCardsErrAfter, now,
+	)
+	if !wantMetrics && !wantCards {
+		return
+	}
+	r.startDetailFetch(pendingDetailAction{
+		action:                act,
+		includeMetrics:        wantMetrics,
+		includeCards:          wantCards,
+		prevMetrics:           cc.Metrics,
+		prevMetricsError:      cc.MetricsError,
+		prevMetricsCardsError: cc.MetricsCardsError,
+		prevMetricsStale:      cc.MetricsStale,
+		prevCardTitles:        cc.CardTitles,
+		prevCardsLoaded:       cc.CardsLoaded,
+		prevCardsError:        cc.CardsError,
+		prevCardsStale:        cc.CardsStale,
+		prevCardsClipped:      cc.CardsClipped,
 	})
 }
 
@@ -772,6 +902,27 @@ func (r *runner) recordReportRetryResult(rep *RequestReportDetail, fetchedMetric
 	}
 }
 
+func (r *runner) recordCardCompareRetryResult(cc *CardCompareDetail, fetchedMetrics, fetchedCards bool) {
+	if cc == nil || (!fetchedMetrics && !fetchedCards) {
+		return
+	}
+	target := "cardcmp:" + cc.RequestID
+	now := time.Now()
+	if fetchedMetrics {
+		r.recordReportSectionErr(target, !cc.hasUsableMetrics() || cc.MetricsError != "", r.cardCompareMetricsErrCount, r.cardCompareMetricsErrAfter, now)
+	}
+	if fetchedCards {
+		r.recordReportSectionErr(target, !cc.CardsLoaded || cc.CardsError != "", r.cardCompareCardsErrCount, r.cardCompareCardsErrAfter, now)
+	}
+	livePoll := cardCompareMetricsNeedsLivePoll(cc)
+	switch {
+	case !livePoll:
+		delete(r.cardCompareLiveAfter, target)
+	case fetchedMetrics || r.cardCompareLiveAfter[target].IsZero():
+		r.cardCompareLiveAfter[target] = now.Add(r.reportLiveInterval)
+	}
+}
+
 func pruneMap[V any](m map[string]V, keep string) map[string]V {
 	next := make(map[string]V, 1)
 	if keep != "" {
@@ -789,7 +940,10 @@ func (r *runner) pruneTrackingMaps(keepTarget string) {
 		len(r.requestLiveAfter) <= maxRunnerTrackEntries &&
 		len(r.reportMetricsErrCount) <= maxRunnerTrackEntries &&
 		len(r.reportReviewsErrCount) <= maxRunnerTrackEntries &&
-		len(r.reportLiveAfter) <= maxRunnerTrackEntries {
+		len(r.reportLiveAfter) <= maxRunnerTrackEntries &&
+		len(r.cardCompareMetricsErrCount) <= maxRunnerTrackEntries &&
+		len(r.cardCompareCardsErrCount) <= maxRunnerTrackEntries &&
+		len(r.cardCompareLiveAfter) <= maxRunnerTrackEntries {
 		return
 	}
 	r.detailFingerprints = pruneMap(r.detailFingerprints, keepTarget)
@@ -801,6 +955,11 @@ func (r *runner) pruneTrackingMaps(keepTarget string) {
 	r.reportReviewsErrCount = pruneMap(r.reportReviewsErrCount, keepTarget)
 	r.reportReviewsErrAfter = pruneMap(r.reportReviewsErrAfter, keepTarget)
 	r.reportLiveAfter = pruneMap(r.reportLiveAfter, keepTarget)
+	r.cardCompareMetricsErrCount = pruneMap(r.cardCompareMetricsErrCount, keepTarget)
+	r.cardCompareMetricsErrAfter = pruneMap(r.cardCompareMetricsErrAfter, keepTarget)
+	r.cardCompareCardsErrCount = pruneMap(r.cardCompareCardsErrCount, keepTarget)
+	r.cardCompareCardsErrAfter = pruneMap(r.cardCompareCardsErrAfter, keepTarget)
+	r.cardCompareLiveAfter = pruneMap(r.cardCompareLiveAfter, keepTarget)
 }
 
 func (r *runner) handleDetailResult(det detailResult) error {
@@ -843,6 +1002,11 @@ func (r *runner) handleDetailResult(det detailResult) error {
 		r.recordReportRetryResult(det.report, det.fetchedMetrics, det.fetchedReviews)
 		r.state.ApplyRequestReport(*det.report)
 	}
+	if det.cardCompare != nil {
+		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		r.recordCardCompareRetryResult(det.cardCompare, det.fetchedMetrics, det.fetchedCards)
+		r.state.ApplyCardCompare(*det.cardCompare)
+	}
 	r.pruneTrackingMaps(r.detailTarget)
 	if err := r.renderNow(); err != nil {
 		return err
@@ -871,12 +1035,15 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 			r.clearRequestSchedule(actionTargetKey(action))
 		case ViewRequestReport:
 			r.clearReportSchedule(actionTargetKey(action))
+		case ViewCardCompare:
+			r.clearCardCompareSchedule(actionTargetKey(action))
 		}
 		r.startDetailFetch(pendingDetailAction{
 			action:         action,
 			force:          action.View == ViewAttention,
 			includeMetrics: true,
 			includeReviews: action.View == ViewRequestReport,
+			includeCards:   action.View == ViewCardCompare,
 		})
 	default:
 		if r.state.CurrentView().Kind == ViewMain && prevView != ViewMain {

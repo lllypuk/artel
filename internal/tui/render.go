@@ -97,6 +97,8 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 		body = renderRequestDetailBody(s, cur, width, bodyHeight)
 	case ViewRequestReport:
 		body = renderRequestReportBody(s, cur, width, bodyHeight)
+	case ViewCardCompare:
+		body = renderCardCompareBody(s, cur, width, bodyHeight)
 	default:
 		body = renderMainBody(s, width, bodyHeight)
 	}
@@ -227,7 +229,9 @@ func renderFooter(s *State) styledLine {
 		}
 		return styledLine{text: " ↑/↓ прокрутка · t/Enter время и ревью" + extra + " · Esc назад · r обновить · q выход", style: ansiReverse}
 	case ViewRequestReport:
-		return styledLine{text: " ↑/↓ прокрутка · Esc назад к запросу · r обновить · ? справка · q выход", style: ansiReverse}
+		return styledLine{text: " ↑/↓ прокрутка · c/Enter сравнение карточек · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
+	case ViewCardCompare:
+		return styledLine{text: " ↑/↓ выбор карточки · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	default:
 		return styledLine{text: " ↑/↓ выбор · Tab внимание/лента · Enter открыть · c завершённые · r обновить · ? справка · q выход", style: ansiReverse}
 	}
@@ -1101,12 +1105,14 @@ func renderHelpBody(width, bodyHeight int) []styledLine {
 		"  ?                  — открыть или закрыть эту справку",
 		"  q или Ctrl+C       — безопасный выход (не влияет на очередь и агентов)",
 		"",
-		"В деталях вопроса / блокировки / запроса:",
-		"  ↑ / ↓ или PgUp/Dn  — прокрутка содержимого",
+		"В деталях, отчёте «Время и ревью» и сравнении карточек:",
+		"  ↑ / ↓ или PgUp/Dn  — прокрутка / выбор карточки в сравнении",
+		"  Home/End (g / G)   — к началу или концу списка карточек",
 		"  Enter или d        — из вопроса/блокировки перейти в детали запроса",
 		"  t или Enter        — из деталей запроса открыть отчёт «Время и ревью»",
+		"  c или Enter        — из «Время и ревью» открыть сравнение карточек",
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
-		"  Esc или Backspace  — вернуться назад с сохранением контекста",
+		"  Esc или Backspace  — вернуться назад с сохранением выбора и прокрутки",
 		"",
 		"Важно: arteltui только читает состояние по авторизованному HTTP.",
 		"Ответы на вопросы и управление выполняются через artelctl.",

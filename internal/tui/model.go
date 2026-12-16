@@ -35,6 +35,7 @@ const (
 	ViewAttention     ViewKind = "attention"
 	ViewRequest       ViewKind = "request"
 	ViewRequestReport ViewKind = "request_report"
+	ViewCardCompare   ViewKind = "card_compare"
 	ViewHelp          ViewKind = "help"
 )
 
@@ -229,11 +230,12 @@ type RequestDetail struct {
 
 // ViewFrame is one entry on the navigation stack, preserving return context.
 type ViewFrame struct {
-	Kind      ViewKind
-	Scroll    int
-	Attention *AttentionDetail
-	Request   *RequestDetail
-	Report    *RequestReportDetail
+	Kind        ViewKind
+	Scroll      int
+	Attention   *AttentionDetail
+	Request     *RequestDetail
+	Report      *RequestReportDetail
+	CardCompare *CardCompareDetail
 }
 
 // SelectableRow maps a visible cursor position in ViewMain to a stable identity.
@@ -378,10 +380,24 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 	s.syncOpenDetailsWithSnapshot()
 }
 
+func (s *State) syncRequestContextFromSnapshot(requestID string, projectName, goal *string) {
+	if row, ok := s.findRequestRow(requestID); ok {
+		if row.ProjectName != "" {
+			*projectName = row.ProjectName
+		}
+		if goal != nil && *goal == "" && row.Goal != "" {
+			*goal = row.Goal
+		}
+	} else if pname := s.findProjectNameByRequest(requestID); pname != "" {
+		*projectName = pname
+	}
+}
+
 func (s *State) syncOpenDetailsWithSnapshot() {
 	for i := range s.Views {
 		frame := &s.Views[i]
-		if frame.Kind == ViewAttention && frame.Attention != nil {
+		switch {
+		case frame.Kind == ViewAttention && frame.Attention != nil:
 			found := false
 			for _, item := range s.Snapshot.Attention {
 				if item.Key == frame.Attention.Item.Key {
@@ -396,8 +412,7 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 			if !found {
 				reconcileMissingAttention(frame.Attention, s.Snapshot)
 			}
-		}
-		if frame.Kind == ViewRequest && frame.Request != nil {
+		case frame.Kind == ViewRequest && frame.Request != nil:
 			if row, ok := s.findRequestRow(frame.Request.RequestID); ok {
 				if row.ProjectName != "" {
 					frame.Request.ProjectName = row.ProjectName
@@ -406,18 +421,10 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 			} else if pname := s.findProjectNameByRequest(frame.Request.RequestID); pname != "" {
 				frame.Request.ProjectName = pname
 			}
-		}
-		if frame.Kind == ViewRequestReport && frame.Report != nil {
-			if row, ok := s.findRequestRow(frame.Report.RequestID); ok {
-				if row.ProjectName != "" {
-					frame.Report.ProjectName = row.ProjectName
-				}
-				if frame.Report.RequestGoal == "" && row.Goal != "" {
-					frame.Report.RequestGoal = row.Goal
-				}
-			} else if pname := s.findProjectNameByRequest(frame.Report.RequestID); pname != "" {
-				frame.Report.ProjectName = pname
-			}
+		case frame.Kind == ViewRequestReport && frame.Report != nil:
+			s.syncRequestContextFromSnapshot(frame.Report.RequestID, &frame.Report.ProjectName, &frame.Report.RequestGoal)
+		case frame.Kind == ViewCardCompare && frame.CardCompare != nil:
+			s.syncRequestContextFromSnapshot(frame.CardCompare.RequestID, &frame.CardCompare.ProjectName, &frame.CardCompare.RequestGoal)
 		}
 	}
 }
@@ -632,6 +639,18 @@ func (s *State) ApplyRequestReport(detail RequestReportDetail) {
 	}
 }
 
+// ApplyCardCompare updates any matching open ViewCardCompare frame in place,
+// preserving metrics, card titles, selection by CardID, and scroll on partial errors.
+func (s *State) ApplyCardCompare(detail CardCompareDetail) {
+	for i := range s.Views {
+		frame := &s.Views[i]
+		if frame.Kind != ViewCardCompare || frame.CardCompare == nil || frame.CardCompare.RequestID != detail.RequestID {
+			continue
+		}
+		frame.CardCompare = mergeCardCompareFrame(frame.CardCompare, detail)
+	}
+}
+
 func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *RequestDetail {
 	if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
 		prev.RefreshError = detail.LoadError
@@ -733,6 +752,8 @@ func (s *State) HandleKey(k Key, pageHeight int) Action {
 		return s.handleRequestKey(k, pageHeight)
 	case ViewRequestReport:
 		return s.handleRequestReportKey(k, pageHeight)
+	case ViewCardCompare:
+		return s.handleCardCompareKey(k, pageHeight)
 	default:
 		return Action{Kind: ActionNone}
 	}
@@ -876,6 +897,10 @@ func (s *State) refreshActionForCurrentView() Action {
 		if cur.Report != nil && cur.Report.RequestID != "" {
 			return Action{Kind: ActionFetchDetail, View: ViewRequestReport, RequestID: cur.Report.RequestID}
 		}
+	case ViewCardCompare:
+		if cur.CardCompare != nil && cur.CardCompare.RequestID != "" {
+			return Action{Kind: ActionFetchDetail, View: ViewCardCompare, RequestID: cur.CardCompare.RequestID}
+		}
 	}
 	return Action{Kind: ActionNone}
 }
@@ -965,6 +990,114 @@ func (s *State) handleRequestReportKey(k Key, pageHeight int) Action {
 	}
 	if applyDetailScrollKey(cur, k, pageHeight) {
 		return Action{Kind: ActionNone}
+	}
+	if k.Code == KeyEnter || matchRune(k, "cCсС") {
+		return s.openCardCompareFromReport(cur)
+	}
+	return Action{Kind: ActionNone}
+}
+
+func (s *State) seededCardTitlesFromStack(requestID string) map[string]string {
+	for i := len(s.Views) - 1; i >= 0; i-- {
+		frame := s.Views[i]
+		if frame.Kind == ViewRequest && frame.Request != nil && frame.Request.RequestID == requestID && len(frame.Request.Cards) > 0 {
+			titles := make(map[string]string, len(frame.Request.Cards))
+			for _, card := range frame.Request.Cards {
+				titles[card.ID] = SanitizeInline(RedactSecret(card.Title, s.Secret))
+			}
+			return titles
+		}
+	}
+	return nil
+}
+
+func (s *State) openCardCompareFromReport(cur *ViewFrame) Action {
+	if cur.Report == nil || cur.Report.RequestID == "" {
+		return Action{Kind: ActionNone}
+	}
+	rep := cur.Report
+	cc := &CardCompareDetail{
+		RequestID:   rep.RequestID,
+		ProjectName: rep.ProjectName,
+		RequestGoal: rep.RequestGoal,
+		CardTitles:  s.seededCardTitlesFromStack(rep.RequestID),
+	}
+	if rep.Loaded && rep.Metrics != nil && rep.MetricsCardsError == "" {
+		cc.Metrics = cloneMetricsReport(rep.Metrics)
+		cc.MetricsStale = rep.MetricsStale
+		cc.MetricsError = rep.MetricsError
+		cc.Loaded = true
+		reconcileCardCompareSelection(cc)
+	}
+	s.Views = append(s.Views, ViewFrame{
+		Kind:        ViewCardCompare,
+		CardCompare: cc,
+	})
+	return Action{Kind: ActionFetchDetail, View: ViewCardCompare, RequestID: rep.RequestID}
+}
+
+func applyCardCompareBoundaryScroll(cur *ViewFrame, k Key, pageHeight int) {
+	if applyDetailScrollKey(cur, k, pageHeight) {
+		return
+	}
+	if matchRune(k, "g") {
+		cur.Scroll = 0
+	} else if k.Code == KeyEnd || matchRune(k, "G") {
+		cur.Scroll += max(1, pageHeight*4)
+	}
+}
+
+func (s *State) handleCardCompareKey(k Key, pageHeight int) Action {
+	cur := s.CurrentView()
+	if isBackKey(k) {
+		s.popView()
+		return s.refreshActionForCurrentView()
+	}
+	cc := cur.CardCompare
+	if cc == nil || !cc.hasUsableMetrics() || len(cc.Metrics.Cards) <= 1 {
+		applyCardCompareBoundaryScroll(cur, k, pageHeight)
+		return Action{Kind: ActionNone}
+	}
+	cards := cc.Metrics.Cards
+	idx := cc.selectedCardIndex()
+	selectCard := func(nextIdx int) {
+		cc.SelectedCardID = cards[nextIdx].CardID
+		cc.LastSelectedIndex = nextIdx
+		cc.ensureSelectedVisible = true
+	}
+	step := max(1, pageHeight/4)
+	switch {
+	case k.Code == KeyUp || matchRune(k, "k"):
+		if idx > 0 {
+			selectCard(idx - 1)
+		} else {
+			applyCardCompareBoundaryScroll(cur, k, pageHeight)
+		}
+	case k.Code == KeyDown || matchRune(k, "j"):
+		if idx < len(cards)-1 {
+			selectCard(idx + 1)
+		} else {
+			applyCardCompareBoundaryScroll(cur, k, pageHeight)
+		}
+	case k.Code == KeyPageUp:
+		if idx > 0 {
+			selectCard(max(0, idx-step))
+		} else {
+			applyCardCompareBoundaryScroll(cur, k, pageHeight)
+		}
+	case k.Code == KeyPageDown:
+		if idx < len(cards)-1 {
+			selectCard(min(len(cards)-1, idx+step))
+		} else {
+			applyCardCompareBoundaryScroll(cur, k, pageHeight)
+		}
+	case k.Code == KeyHome || matchRune(k, "g"):
+		cc.SelectedCardID = cards[0].CardID
+		cc.LastSelectedIndex = 0
+		cur.Scroll = 0
+		cc.ensureSelectedVisible = false
+	case k.Code == KeyEnd || matchRune(k, "G"):
+		selectCard(len(cards) - 1)
 	}
 	return Action{Kind: ActionNone}
 }

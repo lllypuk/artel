@@ -914,6 +914,10 @@ func cardStageRU(stage string) string {
 		return "релиз"
 	case "done":
 		return "готова"
+	case "unknown":
+		return "неизвестно"
+	case "not_created":
+		return "не создана"
 	default:
 		return SanitizeInline(stage)
 	}
