@@ -335,6 +335,7 @@ func (c *Client) FetchCardCompareWithOptions(
 		c.mu.Lock()
 		delete(c.doneCardCompareCache, requestID)
 		delete(c.doneReportCache, requestID)
+		delete(c.doneAgentCompareCache, requestID)
 		c.clearDoneCardHistoryForRequestLocked(requestID)
 		c.mu.Unlock()
 	} else if cached, ok := c.cachedDoneCardCompare(requestID, projectName, goal); ok {

@@ -37,6 +37,7 @@ const (
 	ViewRequestReport ViewKind = "request_report"
 	ViewCardCompare   ViewKind = "card_compare"
 	ViewCardHistory   ViewKind = "card_history"
+	ViewAgentCompare  ViewKind = "agent_compare"
 	ViewHelp          ViewKind = "help"
 )
 
@@ -232,14 +233,15 @@ type RequestDetail struct {
 
 // ViewFrame is one entry on the navigation stack, preserving return context.
 type ViewFrame struct {
-	Kind        ViewKind
-	Scroll      int
-	scrollToEnd bool
-	Attention   *AttentionDetail
-	Request     *RequestDetail
-	Report      *RequestReportDetail
-	CardCompare *CardCompareDetail
-	CardHistory *CardHistoryDetail
+	Kind         ViewKind
+	Scroll       int
+	scrollToEnd  bool
+	Attention    *AttentionDetail
+	Request      *RequestDetail
+	Report       *RequestReportDetail
+	CardCompare  *CardCompareDetail
+	CardHistory  *CardHistoryDetail
+	AgentCompare *AgentCompareDetail
 }
 
 // SelectableRow maps a visible cursor position in ViewMain to a stable identity.
@@ -397,43 +399,56 @@ func (s *State) syncRequestContextFromSnapshot(requestID string, projectName, go
 	}
 }
 
+func (s *State) syncOpenAttentionFrame(att *AttentionDetail) {
+	for _, item := range s.Snapshot.Attention {
+		if item.Key == att.Item.Key {
+			att.Item = item
+			att.Stale = false
+			att.Resolved = false
+			att.blockerCleared = false
+			return
+		}
+	}
+	reconcileMissingAttention(att, s.Snapshot)
+}
+
+func (s *State) syncOpenRequestFrame(req *RequestDetail) {
+	if row, ok := s.findRequestRow(req.RequestID); ok {
+		if row.ProjectName != "" {
+			req.ProjectName = row.ProjectName
+		}
+		syncRequestDetailLiveTimers(req, row)
+		return
+	}
+	if pname := s.findProjectNameByRequest(req.RequestID); pname != "" {
+		req.ProjectName = pname
+	}
+}
+
+func (s *State) syncRequestStateFromSnapshot(requestID string, state *string) {
+	if row, ok := s.findRequestRow(requestID); ok && row.State != "" {
+		*state = row.State
+	}
+}
+
 func (s *State) syncOpenDetailsWithSnapshot() {
 	for i := range s.Views {
 		frame := &s.Views[i]
 		switch {
 		case frame.Kind == ViewAttention && frame.Attention != nil:
-			found := false
-			for _, item := range s.Snapshot.Attention {
-				if item.Key == frame.Attention.Item.Key {
-					frame.Attention.Item = item
-					frame.Attention.Stale = false
-					frame.Attention.Resolved = false
-					frame.Attention.blockerCleared = false
-					found = true
-					break
-				}
-			}
-			if !found {
-				reconcileMissingAttention(frame.Attention, s.Snapshot)
-			}
+			s.syncOpenAttentionFrame(frame.Attention)
 		case frame.Kind == ViewRequest && frame.Request != nil:
-			if row, ok := s.findRequestRow(frame.Request.RequestID); ok {
-				if row.ProjectName != "" {
-					frame.Request.ProjectName = row.ProjectName
-				}
-				syncRequestDetailLiveTimers(frame.Request, row)
-			} else if pname := s.findProjectNameByRequest(frame.Request.RequestID); pname != "" {
-				frame.Request.ProjectName = pname
-			}
+			s.syncOpenRequestFrame(frame.Request)
 		case frame.Kind == ViewRequestReport && frame.Report != nil:
 			s.syncRequestContextFromSnapshot(frame.Report.RequestID, &frame.Report.ProjectName, &frame.Report.RequestGoal)
 		case frame.Kind == ViewCardCompare && frame.CardCompare != nil:
 			s.syncRequestContextFromSnapshot(frame.CardCompare.RequestID, &frame.CardCompare.ProjectName, &frame.CardCompare.RequestGoal)
 		case frame.Kind == ViewCardHistory && frame.CardHistory != nil:
 			s.syncRequestContextFromSnapshot(frame.CardHistory.RequestID, &frame.CardHistory.ProjectName, &frame.CardHistory.RequestGoal)
-			if row, ok := s.findRequestRow(frame.CardHistory.RequestID); ok && row.State != "" {
-				frame.CardHistory.RequestState = row.State
-			}
+			s.syncRequestStateFromSnapshot(frame.CardHistory.RequestID, &frame.CardHistory.RequestState)
+		case frame.Kind == ViewAgentCompare && frame.AgentCompare != nil:
+			s.syncRequestContextFromSnapshot(frame.AgentCompare.RequestID, &frame.AgentCompare.ProjectName, &frame.AgentCompare.RequestGoal)
+			s.syncRequestStateFromSnapshot(frame.AgentCompare.RequestID, &frame.AgentCompare.RequestState)
 		}
 	}
 }
@@ -674,6 +689,19 @@ func (s *State) ApplyCardHistory(detail CardHistoryDetail) {
 	}
 }
 
+// ApplyAgentCompare updates any matching open ViewAgentCompare frame in place,
+// preserving stats agents, stats request, and stats reviews independently on
+// partial errors while ignoring responses for other requests.
+func (s *State) ApplyAgentCompare(detail AgentCompareDetail) {
+	for i := range s.Views {
+		frame := &s.Views[i]
+		if frame.Kind != ViewAgentCompare || frame.AgentCompare == nil || frame.AgentCompare.RequestID != detail.RequestID {
+			continue
+		}
+		frame.AgentCompare = mergeAgentCompareFrame(frame.AgentCompare, detail)
+	}
+}
+
 func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *RequestDetail {
 	if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
 		prev.RefreshError = detail.LoadError
@@ -791,6 +819,8 @@ func (s *State) HandleKey(k Key, pageHeight int) Action {
 		return s.handleCardCompareKey(k, pageHeight)
 	case ViewCardHistory:
 		return s.handleCardHistoryKey(k, pageHeight)
+	case ViewAgentCompare:
+		return s.handleAgentCompareKey(k, pageHeight)
 	default:
 		return Action{Kind: ActionNone}
 	}
@@ -947,6 +977,10 @@ func (s *State) refreshActionForCurrentView() Action {
 				CardID:    cur.CardHistory.CardID,
 			}
 		}
+	case ViewAgentCompare:
+		if cur.AgentCompare != nil && cur.AgentCompare.RequestID != "" {
+			return Action{Kind: ActionFetchDetail, View: ViewAgentCompare, RequestID: cur.AgentCompare.RequestID}
+		}
 	}
 	return Action{Kind: ActionNone}
 }
@@ -1040,6 +1074,53 @@ func (s *State) handleRequestReportKey(k Key, pageHeight int) Action {
 	if k.Code == KeyEnter || matchRune(k, "cCсС") {
 		return s.openCardCompareFromReport(cur)
 	}
+	if matchRune(k, "aAфФ") {
+		return s.openAgentCompareFromReport(cur)
+	}
+	return Action{Kind: ActionNone}
+}
+
+func (s *State) openAgentCompareFromReport(cur *ViewFrame) Action {
+	if cur.Report == nil || cur.Report.RequestID == "" {
+		return Action{Kind: ActionNone}
+	}
+	rep := cur.Report
+	reqState := ""
+	if row, ok := s.findRequestRow(rep.RequestID); ok && row.State != "" {
+		reqState = row.State
+	}
+	ac := &AgentCompareDetail{
+		RequestID:    rep.RequestID,
+		ProjectName:  rep.ProjectName,
+		RequestGoal:  rep.RequestGoal,
+		RequestState: reqState,
+	}
+	if rep.Loaded {
+		if rep.Metrics != nil {
+			ac.Metrics = cloneMetricsReport(rep.Metrics)
+			ac.MetricsStale = rep.MetricsStale
+			ac.MetricsError = rep.MetricsError
+		}
+		if rep.Reviews != nil {
+			ac.Reviews = cloneReviewsReport(rep.Reviews)
+			ac.ReviewsStale = rep.ReviewsStale
+			ac.ReviewsError = rep.ReviewsError
+		}
+	}
+	s.Views = append(s.Views, ViewFrame{
+		Kind:         ViewAgentCompare,
+		AgentCompare: ac,
+	})
+	return Action{Kind: ActionFetchDetail, View: ViewAgentCompare, RequestID: rep.RequestID}
+}
+
+func (s *State) handleAgentCompareKey(k Key, pageHeight int) Action {
+	cur := s.CurrentView()
+	if isBackKey(k) {
+		s.popView()
+		return s.refreshActionForCurrentView()
+	}
+	applyDetailScrollKey(cur, k, pageHeight)
 	return Action{Kind: ActionNone}
 }
 

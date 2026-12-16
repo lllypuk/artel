@@ -59,14 +59,15 @@ type Client struct {
 	http     *http.Client
 	events   *requestevents.Client
 
-	mu                   sync.Mutex
-	decisionPageAfter    map[string]int64
-	decisionScanAfter    map[string]int64
-	channelTails         map[string]*channelTailState
-	doneRequestCache     map[string]RequestDetail
-	doneReportCache      map[string]RequestReportDetail
-	doneCardCompareCache map[string]CardCompareDetail
-	doneCardHistoryCache map[string]CardHistoryDetail
+	mu                    sync.Mutex
+	decisionPageAfter     map[string]int64
+	decisionScanAfter     map[string]int64
+	channelTails          map[string]*channelTailState
+	doneRequestCache      map[string]RequestDetail
+	doneReportCache       map[string]RequestReportDetail
+	doneCardCompareCache  map[string]CardCompareDetail
+	doneCardHistoryCache  map[string]CardHistoryDetail
+	doneAgentCompareCache map[string]AgentCompareDetail
 }
 
 // NewClient constructs a validated read-only HTTP client for a loopback arteld.
@@ -92,14 +93,15 @@ func NewClient(endpoint, token string) (*Client, error) {
 				return http.ErrUseLastResponse
 			},
 		},
-		events:               evClient,
-		decisionPageAfter:    make(map[string]int64),
-		decisionScanAfter:    make(map[string]int64),
-		channelTails:         make(map[string]*channelTailState),
-		doneRequestCache:     make(map[string]RequestDetail),
-		doneReportCache:      make(map[string]RequestReportDetail),
-		doneCardCompareCache: make(map[string]CardCompareDetail),
-		doneCardHistoryCache: make(map[string]CardHistoryDetail),
+		events:                evClient,
+		decisionPageAfter:     make(map[string]int64),
+		decisionScanAfter:     make(map[string]int64),
+		channelTails:          make(map[string]*channelTailState),
+		doneRequestCache:      make(map[string]RequestDetail),
+		doneReportCache:       make(map[string]RequestReportDetail),
+		doneCardCompareCache:  make(map[string]CardCompareDetail),
+		doneCardHistoryCache:  make(map[string]CardHistoryDetail),
+		doneAgentCompareCache: make(map[string]AgentCompareDetail),
 	}, nil
 }
 

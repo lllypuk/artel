@@ -410,6 +410,7 @@ func (c *Client) FetchCardHistoryWithOptions(
 		delete(c.doneCardHistoryCache, key)
 		delete(c.doneCardCompareCache, requestID)
 		delete(c.doneReportCache, requestID)
+		delete(c.doneAgentCompareCache, requestID)
 		c.mu.Unlock()
 	} else if cached, ok := c.cachedDoneCardHistory(requestID, cardID, opts.CardTitle, projectName, goal, opts.CardTitles); ok {
 		return cached

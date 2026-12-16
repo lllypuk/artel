@@ -101,6 +101,8 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 		body = renderCardCompareBody(s, cur, width, bodyHeight)
 	case ViewCardHistory:
 		body = renderCardHistoryBody(s, cur, width, bodyHeight)
+	case ViewAgentCompare:
+		body = renderAgentCompareBody(s, cur, width, bodyHeight)
 	default:
 		body = renderMainBody(s, width, bodyHeight)
 	}
@@ -231,10 +233,12 @@ func renderFooter(s *State) styledLine {
 		}
 		return styledLine{text: " ↑/↓ прокрутка · t/Enter время и ревью" + extra + " · Esc назад · r обновить · q выход", style: ansiReverse}
 	case ViewRequestReport:
-		return styledLine{text: " ↑/↓ прокрутка · c/Enter сравнение карточек · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
+		return styledLine{text: " ↑/↓ прокрутка · c/Enter сравнение карточек · a агенты · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	case ViewCardCompare:
 		return styledLine{text: " ↑/↓ выбор · Enter история карточки · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	case ViewCardHistory:
+		return styledLine{text: " ↑/↓ прокрутка · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
+	case ViewAgentCompare:
 		return styledLine{text: " ↑/↓ прокрутка · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	default:
 		return styledLine{text: " ↑/↓ выбор · Tab внимание/лента · Enter открыть · c завершённые · r обновить · ? справка · q выход", style: ansiReverse}
@@ -1111,12 +1115,13 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		"  Enter или Пробел   — открыть элемент или раскрыть завершённые",
 		"  c                  — раскрыть или свернуть завершённые запросы",
 		"",
-		"В деталях, «Время и ревью», сравнении и истории карточки:",
+		"В деталях, «Время и ревью», агентах, сравнении и истории карточки:",
 		"  ↑ / ↓, j / k       — прокрутка; в сравнении — прокрутка высокой записи и выбор карточки",
 		"  PgUp / PgDn        — прокрутка по страницам / переход по карточкам",
 		"  Home/g и End/G     — в начало или в самый конец экрана",
 		"  Enter или d        — из вопроса/блокировки открыть детали запроса",
 		"  t или Enter        — из деталей запроса открыть отчёт «Время и ревью»",
+		"  a                  — из «Время и ревью» открыть сравнение агентов (время и токены)",
 		"  c или Enter        — из «Время и ревью» открыть сравнение карточек",
 		"  Enter              — из сравнения карточек открыть историю выбранной карточки",
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
