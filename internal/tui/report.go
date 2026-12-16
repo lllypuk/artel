@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -95,11 +97,166 @@ func validateRequestMetricsForReport(requestID string, rep store.RequestMetricsR
 		return fmt.Errorf("%w: incomplete metrics identity", ErrUnavailable)
 	}
 	switch rep.Flow.State {
-	case "todo", "in_progress", "done", "not_created":
+	case "todo", "in_progress", "done", "not_created", "unknown":
 		return nil
 	default:
 		return fmt.Errorf("%w: invalid metrics request state", ErrUnavailable)
 	}
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func decodeJSONObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	if len(bytes.TrimSpace(raw)) == 0 || isJSONNull(raw) {
+		return nil, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return nil, false
+	}
+	return obj, true
+}
+
+func hasNonNullFields(obj map[string]json.RawMessage, keys ...string) bool {
+	for _, k := range keys {
+		v, ok := obj[k]
+		if !ok || len(bytes.TrimSpace(v)) == 0 || isJSONNull(v) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasValidEffortRaw(raw json.RawMessage) bool {
+	obj, ok := decodeJSONObject(raw)
+	return ok && hasNonNullFields(obj, "claimed_turns", "overlapping_turns", "open_turns", "known_duration_turns", "unknown_duration_turns")
+}
+
+func hasValidRoleEffortRaw(raw json.RawMessage) bool {
+	obj, ok := decodeJSONObject(raw)
+	if !ok || !hasNonNullFields(obj, "total", "coordinator", "developer") {
+		return false
+	}
+	return hasValidEffortRaw(obj["total"]) && hasValidEffortRaw(obj["coordinator"]) && hasValidEffortRaw(obj["developer"])
+}
+
+func hasValidUsageRaw(raw json.RawMessage) bool {
+	obj, ok := decodeJSONObject(raw)
+	if !ok || !hasNonNullFields(obj, "acp_turns", "total_tokens") {
+		return false
+	}
+	tok, ok := decodeJSONObject(obj["total_tokens"])
+	return ok && hasNonNullFields(tok, "overflow", "reported_turns", "missing_turns", "total_turns")
+}
+
+func hasValidReliabilityRaw(raw json.RawMessage) bool {
+	obj, ok := decodeJSONObject(raw)
+	return ok && hasNonNullFields(obj, "open_turns", "automatic_setup_retries", "automatic_setup_requeues")
+}
+
+func hasValidRevmuxCounterRaw(raw json.RawMessage) bool {
+	obj, ok := decodeJSONObject(raw)
+	return ok && hasNonNullFields(obj, "overflow", "reported_rounds", "missing_rounds", "total_rounds")
+}
+
+func validateRequestMetricsRaw(raw json.RawMessage) error {
+	root, ok := decodeJSONObject(raw)
+	if !ok || !hasNonNullFields(root, "project_id", "request_id", "window", "live", "flow", "effort", "waits", "quality", "autonomy", "reliability", "usage") {
+		return fmt.Errorf("%w: incomplete metrics sections", ErrUnavailable)
+	}
+	win, ok := decodeJSONObject(root["window"])
+	if !ok || !hasNonNullFields(win, "as_of") {
+		return fmt.Errorf("%w: missing metrics window", ErrUnavailable)
+	}
+	flow, ok := decodeJSONObject(root["flow"])
+	if !ok || !hasNonNullFields(flow, "state") {
+		return fmt.Errorf("%w: missing metrics flow", ErrUnavailable)
+	}
+	waits, ok := decodeJSONObject(root["waits"])
+	if !ok || !hasNonNullFields(waits, "owner_decision_wait_ms", "blocked_ms", "combined_human_wait_ms", "overlap_ms", "unknown_block_intervals") {
+		return fmt.Errorf("%w: incomplete waits section", ErrUnavailable)
+	}
+	qual, ok := decodeJSONObject(root["quality"])
+	if !ok || !hasNonNullFields(qual, "review_submissions", "review_returns", "rework_returns", "completed_cards", "reviewed_completed_cards", "unreviewed_completed_cards", "first_pass_accepted_cards") {
+		return fmt.Errorf("%w: incomplete quality section", ErrUnavailable)
+	}
+	aut, ok := decodeJSONObject(root["autonomy"])
+	if !ok || !hasNonNullFields(aut, "owner_decisions_asked", "owner_decisions_answered", "owner_decisions_open_at_end", "owner_messages", "confirmed_operational_recoveries", "other_owner_contact_messages") {
+		return fmt.Errorf("%w: incomplete autonomy section", ErrUnavailable)
+	}
+	if !hasValidRoleEffortRaw(root["effort"]) || !hasValidReliabilityRaw(root["reliability"]) || !hasValidUsageRaw(root["usage"]) {
+		return fmt.Errorf("%w: incomplete effort/reliability/usage section", ErrUnavailable)
+	}
+	return nil
+}
+
+func validateRequestReviewsRaw(raw json.RawMessage) error {
+	root, ok := decodeJSONObject(raw)
+	if !ok || !hasNonNullFields(root, "project_id", "request_id", "request_state", "review_required", "window", "revmux", "rounds", "acp") {
+		return fmt.Errorf("%w: incomplete reviews sections", ErrUnavailable)
+	}
+	revmux, ok := decodeJSONObject(root["revmux"])
+	if !ok || !hasNonNullFields(revmux, "total_rounds", "active_rounds", "duration_ms", "tokens", "daemon_duration_ms") {
+		return fmt.Errorf("%w: incomplete revmux summary", ErrUnavailable)
+	}
+	if !hasValidRevmuxCounterRaw(revmux["duration_ms"]) || !hasValidRevmuxCounterRaw(revmux["tokens"]) || !hasValidRevmuxCounterRaw(revmux["daemon_duration_ms"]) {
+		return fmt.Errorf("%w: incomplete revmux counters", ErrUnavailable)
+	}
+	if !hasValidReviewRoundsRaw(root["rounds"]) || !hasValidReviewACPRaw(root["acp"]) {
+		return fmt.Errorf("%w: incomplete reviews rounds or acp", ErrUnavailable)
+	}
+	return nil
+}
+
+func hasValidReviewRoundsRaw(raw json.RawMessage) bool {
+	if isJSONNull(raw) {
+		return false
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil || items == nil {
+		return false
+	}
+	for _, item := range items {
+		obj, ok := decodeJSONObject(item)
+		if !ok || !hasNonNullFields(obj, "review_id", "round", "cycle", "state", "queue_wait_ms", "revmux") {
+			return false
+		}
+		tel, ok := decodeJSONObject(obj["revmux"])
+		if !ok || !hasNonNullFields(tel, "status") {
+			return false
+		}
+	}
+	return true
+}
+
+func hasValidReviewACPRaw(raw json.RawMessage) bool {
+	acpObj, ok := decodeJSONObject(raw)
+	if !ok || !hasNonNullFields(acpObj, "totals", "intervals") {
+		return false
+	}
+	totals, ok := decodeJSONObject(acpObj["totals"])
+	if !ok || !hasNonNullFields(totals, "effort", "reliability", "usage") {
+		return false
+	}
+	if !hasValidRoleEffortRaw(totals["effort"]) || !hasValidReliabilityRaw(totals["reliability"]) || !hasValidUsageRaw(totals["usage"]) {
+		return false
+	}
+	var ivs []json.RawMessage
+	if err := json.Unmarshal(acpObj["intervals"], &ivs); err != nil || ivs == nil {
+		return false
+	}
+	for _, iv := range ivs {
+		obj, ok := decodeJSONObject(iv)
+		if !ok || !hasNonNullFields(obj, "kind", "effort", "reliability", "usage") {
+			return false
+		}
+		if !hasValidRoleEffortRaw(obj["effort"]) || !hasValidReliabilityRaw(obj["reliability"]) || !hasValidUsageRaw(obj["usage"]) {
+			return false
+		}
+	}
+	return true
 }
 
 func cloneMetricsReport(m *store.RequestMetricsReport) *store.RequestMetricsReport {
@@ -174,8 +331,8 @@ func (c *Client) storeDoneRequestReport(d RequestReportDetail) {
 }
 
 // FetchRequestReport loads the read-only "Время и ревью" report from both
-// stats request and stats reviews endpoints independently, reusing the bounded
-// cache for settled completed requests.
+// GET /v1/stats/requests/{id} and GET /v1/stats/requests/{id}/reviews
+// independently, reusing the bounded cache for settled completed requests.
 func (c *Client) FetchRequestReport(ctx context.Context, requestID, projectName, goal string) RequestReportDetail {
 	return c.FetchRequestReportWithOptions(ctx, requestID, projectName, goal, FetchRequestReportOptions{
 		IncludeMetrics: true,
@@ -184,7 +341,10 @@ func (c *Client) FetchRequestReport(ctx context.Context, requestID, projectName,
 }
 
 // FetchRequestReportWithOptions loads stats request and/or stats reviews
-// independently while preserving already-loaded sections on partial retries.
+// independently, validating required numeric sections on each read and
+// preserving already-loaded sections on partial retries. When Force is false,
+// a settled completed report is returned directly from the bounded cache; when
+// Force is true, any cached entry is invalidated before querying the daemon.
 func (c *Client) FetchRequestReportWithOptions(
 	ctx context.Context,
 	requestID, projectName, goal string,
@@ -206,12 +366,8 @@ func (c *Client) FetchRequestReportWithOptions(
 	}
 
 	if opts.IncludeMetrics {
-		if rep, err := c.RequestMetrics(ctx, requestID); err == nil {
-			if vErr := validateRequestMetricsForReport(requestID, rep); vErr != nil {
-				detail.MetricsError = formatLoadErrorRU(vErr)
-			} else {
-				detail.Metrics = &rep
-			}
+		if rep, err := c.RequestMetricsForReport(ctx, requestID); err == nil {
+			detail.Metrics = &rep
 		} else {
 			detail.MetricsError = formatLoadErrorRU(err)
 		}

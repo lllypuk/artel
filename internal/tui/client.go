@@ -267,15 +267,47 @@ func (c *Client) RequestMetrics(ctx context.Context, requestID string) (store.Re
 	return rep, err
 }
 
+// RequestMetricsForReport fetches GET /v1/stats/requests/{id} and validates
+// that required envelope and numeric sections are present and non-null so
+// partial or empty responses never synthesize false zeros in the report view.
+func (c *Client) RequestMetricsForReport(ctx context.Context, requestID string) (store.RequestMetricsReport, error) {
+	var rep store.RequestMetricsReport
+	if !isCanonicalUUID(requestID) {
+		return rep, fmt.Errorf("%w: invalid request id", ErrUnavailable)
+	}
+	var raw json.RawMessage
+	if err := c.getJSON(ctx, "/v1/stats/requests/"+requestID, &raw); err != nil {
+		return rep, err
+	}
+	if err := validateRequestMetricsRaw(raw); err != nil {
+		return rep, err
+	}
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		return store.RequestMetricsReport{}, fmt.Errorf("%w: malformed metrics JSON", ErrUnavailable)
+	}
+	if err := validateRequestMetricsForReport(requestID, rep); err != nil {
+		return store.RequestMetricsReport{}, err
+	}
+	return rep, nil
+}
+
 // RequestReviewsMetrics fetches per-round revmux telemetry and non-overlapping
-// ACP intervals for one request via GET /v1/stats/requests/{id}/reviews.
+// ACP intervals for one request via GET /v1/stats/requests/{id}/reviews,
+// rejecting missing or null required sections to prevent false zeros.
 func (c *Client) RequestReviewsMetrics(ctx context.Context, requestID string) (store.RequestReviewsMetricsReport, error) {
 	var rep store.RequestReviewsMetricsReport
 	if !isCanonicalUUID(requestID) {
 		return rep, fmt.Errorf("%w: invalid request id", ErrUnavailable)
 	}
-	if err := c.getJSON(ctx, "/v1/stats/requests/"+requestID+"/reviews", &rep); err != nil {
+	var raw json.RawMessage
+	if err := c.getJSON(ctx, "/v1/stats/requests/"+requestID+"/reviews", &raw); err != nil {
 		return store.RequestReviewsMetricsReport{}, err
+	}
+	if err := validateRequestReviewsRaw(raw); err != nil {
+		return store.RequestReviewsMetricsReport{}, err
+	}
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: malformed reviews JSON", ErrUnavailable)
 	}
 	if _, err := time.Parse(time.RFC3339Nano, rep.Window.AsOf); err != nil {
 		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: invalid reviews timestamp", ErrUnavailable)

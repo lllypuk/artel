@@ -11,15 +11,17 @@ import (
 )
 
 const (
-	maxAutoMetricsRetries = 3
-	baseMetricsRetryDelay = 5 * time.Second
-	maxRunnerTrackEntries = 256
+	maxAutoMetricsRetries  = 3
+	baseMetricsRetryDelay  = 5 * time.Second
+	baseReportLiveInterval = 10 * time.Second
+	maxRunnerTrackEntries  = 256
 )
 
 // RunConfig tunes refresh cadence for the interactive TUI loop.
 type RunConfig struct {
-	RefreshInterval   time.Duration
-	MetricsRetryDelay time.Duration // optional override for tests; defaults to baseMetricsRetryDelay
+	RefreshInterval    time.Duration
+	MetricsRetryDelay  time.Duration // optional override for tests; defaults to baseMetricsRetryDelay
+	ReportLiveInterval time.Duration // optional override for tests; defaults to baseReportLiveInterval
 }
 
 type overviewResult struct {
@@ -51,27 +53,33 @@ type pendingDetailAction struct {
 }
 
 type runner struct {
-	ctx               context.Context
-	client            *Client
-	screen            Screen
-	state             *State
-	overviewCh        chan overviewResult
-	detailCh          chan detailResult
-	wakeCh            chan struct{}
-	authErrCh         chan struct{}
-	fetchInFlight     bool
-	pendingRefresh    bool
-	metricsRetryDelay time.Duration
+	ctx                context.Context
+	client             *Client
+	screen             Screen
+	state              *State
+	overviewCh         chan overviewResult
+	detailCh           chan detailResult
+	wakeCh             chan struct{}
+	authErrCh          chan struct{}
+	fetchInFlight      bool
+	pendingRefresh     bool
+	metricsRetryDelay  time.Duration
+	reportLiveInterval time.Duration
 
-	detailSeq          uint64
-	detailInFlight     bool
-	detailTarget       string
-	loadingFingerprint string
-	detailCancel       context.CancelFunc
-	detailPending      *pendingDetailAction
-	detailFingerprints map[string]string
-	metricsRetryCount  map[string]int
-	metricsRetryAfter  map[string]time.Time
+	detailSeq             uint64
+	detailInFlight        bool
+	detailTarget          string
+	loadingFingerprint    string
+	detailCancel          context.CancelFunc
+	detailPending         *pendingDetailAction
+	detailFingerprints    map[string]string
+	metricsRetryCount     map[string]int
+	metricsRetryAfter     map[string]time.Time
+	reportMetricsErrCount map[string]int
+	reportMetricsErrAfter map[string]time.Time
+	reportReviewsErrCount map[string]int
+	reportReviewsErrAfter map[string]time.Time
+	reportLiveAfter       map[string]time.Time
 }
 
 // Run executes the read-only interactive TUI event loop until the user quits,
@@ -87,24 +95,34 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 	if retryDelay <= 0 {
 		retryDelay = baseMetricsRetryDelay
 	}
+	reportLiveInterval := cfg.ReportLiveInterval
+	if reportLiveInterval <= 0 {
+		reportLiveInterval = baseReportLiveInterval
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	st := NewState(client.Endpoint())
 	st.Secret = client.secret()
 	r := &runner{
-		ctx:                runCtx,
-		client:             client,
-		screen:             screen,
-		state:              st,
-		overviewCh:         make(chan overviewResult, 2),
-		detailCh:           make(chan detailResult, 4),
-		wakeCh:             make(chan struct{}, 1),
-		authErrCh:          make(chan struct{}, 1),
-		metricsRetryDelay:  retryDelay,
-		detailFingerprints: make(map[string]string),
-		metricsRetryCount:  make(map[string]int),
-		metricsRetryAfter:  make(map[string]time.Time),
+		ctx:                   runCtx,
+		client:                client,
+		screen:                screen,
+		state:                 st,
+		overviewCh:            make(chan overviewResult, 2),
+		detailCh:              make(chan detailResult, 4),
+		wakeCh:                make(chan struct{}, 1),
+		authErrCh:             make(chan struct{}, 1),
+		metricsRetryDelay:     retryDelay,
+		reportLiveInterval:    reportLiveInterval,
+		detailFingerprints:    make(map[string]string),
+		metricsRetryCount:     make(map[string]int),
+		metricsRetryAfter:     make(map[string]time.Time),
+		reportMetricsErrCount: make(map[string]int),
+		reportMetricsErrAfter: make(map[string]time.Time),
+		reportReviewsErrCount: make(map[string]int),
+		reportReviewsErrAfter: make(map[string]time.Time),
+		reportLiveAfter:       make(map[string]time.Time),
 	}
 	defer r.cancelDetailFetch()
 	if err := r.renderNow(); err != nil {
@@ -474,19 +492,32 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 	})
 }
 
-func reportNeedsMetricsRefresh(rep *RequestReportDetail, fpChanged bool) bool {
-	return !rep.Loaded || fpChanged || rep.Metrics == nil || rep.MetricsError != "" || rep.finalMetricsPending()
+func metricsNeedsLivePoll(rep *RequestReportDetail) bool {
+	return rep != nil && rep.Metrics != nil && rep.MetricsError == "" &&
+		(rep.Metrics.Flow.State != "done" || rep.finalMetricsPending())
 }
 
-func reportNeedsReviewsRefresh(rep *RequestReportDetail, fpChanged bool) bool {
-	return !rep.Loaded || fpChanged || rep.Reviews == nil || rep.ReviewsError != "" || rep.finalReviewsPending()
+func reviewsNeedsLivePoll(rep *RequestReportDetail) bool {
+	return rep != nil && rep.Reviews != nil && rep.ReviewsError == "" &&
+		(rep.Reviews.RequestState != "done" || rep.finalReviewsPending())
 }
 
-func (r *runner) reportRetryAllowed(target string, rep *RequestReportDetail, fpChanged bool) bool {
-	if fpChanged || !rep.Loaded {
+func (r *runner) clearReportSchedule(target string) {
+	delete(r.reportMetricsErrCount, target)
+	delete(r.reportMetricsErrAfter, target)
+	delete(r.reportReviewsErrCount, target)
+	delete(r.reportReviewsErrAfter, target)
+	delete(r.reportLiveAfter, target)
+}
+
+func (r *runner) wantReportSectionRefresh(target string, loaded, fpChanged, hasErr, livePoll, liveDue bool, errCount map[string]int, errAfter map[string]time.Time, now time.Time) bool {
+	if !loaded || fpChanged {
 		return true
 	}
-	return r.metricsRetryCount[target] < maxAutoMetricsRetries && !time.Now().Before(r.metricsRetryAfter[target])
+	if hasErr {
+		return errCount[target] < maxAutoMetricsRetries && !now.Before(errAfter[target])
+	}
+	return livePoll && liveDue
 }
 
 func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool) {
@@ -496,8 +527,7 @@ func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool)
 	act := Action{Kind: ActionFetchDetail, View: ViewRequestReport, RequestID: rep.RequestID}
 	target := actionTargetKey(act)
 	if manual {
-		delete(r.metricsRetryCount, target)
-		delete(r.metricsRetryAfter, target)
+		r.clearReportSchedule(target)
 		r.startDetailFetch(pendingDetailAction{
 			action:         act,
 			force:          true,
@@ -509,21 +539,32 @@ func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool)
 	fp := requestMaterialFingerprint(r.state.Snapshot, rep.RequestID)
 	fpChanged := r.detailFingerprint(target) != fp
 	if fpChanged {
-		delete(r.metricsRetryCount, target)
-		delete(r.metricsRetryAfter, target)
+		r.clearReportSchedule(target)
 	}
 	if !rep.Loaded && r.detailInFlight && r.detailTarget == target && !fpChanged {
 		return
 	}
-	needMetrics := reportNeedsMetricsRefresh(rep, fpChanged)
-	needReviews := reportNeedsReviewsRefresh(rep, fpChanged)
-	if (!needMetrics && !needReviews) || !r.reportRetryAllowed(target, rep, fpChanged) {
+	now := time.Now()
+	liveDue := !now.Before(r.reportLiveAfter[target])
+	wantMetrics := r.wantReportSectionRefresh(
+		target, rep.Loaded, fpChanged,
+		rep.Metrics == nil || rep.MetricsError != "",
+		metricsNeedsLivePoll(rep), liveDue,
+		r.reportMetricsErrCount, r.reportMetricsErrAfter, now,
+	)
+	wantReviews := r.wantReportSectionRefresh(
+		target, rep.Loaded, fpChanged,
+		rep.Reviews == nil || rep.ReviewsError != "",
+		reviewsNeedsLivePoll(rep), liveDue,
+		r.reportReviewsErrCount, r.reportReviewsErrAfter, now,
+	)
+	if !wantMetrics && !wantReviews {
 		return
 	}
 	r.startDetailFetch(pendingDetailAction{
 		action:           act,
-		includeMetrics:   needMetrics,
-		includeReviews:   needReviews,
+		includeMetrics:   wantMetrics,
+		includeReviews:   wantReviews,
 		prevMetrics:      rep.Metrics,
 		prevMetricsError: rep.MetricsError,
 		prevMetricsStale: rep.MetricsStale,
@@ -637,50 +678,69 @@ func (r *runner) recordMetricsRetryResult(req *RequestDetail, fetchedMetrics boo
 	}
 }
 
+func (r *runner) recordReportSectionErr(target string, hasErr bool, errCount map[string]int, errAfter map[string]time.Time, now time.Time) {
+	if !hasErr {
+		delete(errCount, target)
+		delete(errAfter, target)
+		return
+	}
+	cnt := errCount[target] + 1
+	errCount[target] = cnt
+	delay := r.metricsRetryDelay
+	for i := 1; i < cnt; i++ {
+		delay *= 3
+	}
+	errAfter[target] = now.Add(delay)
+}
+
 func (r *runner) recordReportRetryResult(rep *RequestReportDetail, fetchedMetrics, fetchedReviews bool) {
 	if rep == nil || (!fetchedMetrics && !fetchedReviews) {
 		return
 	}
 	target := "report:" + rep.RequestID
-	if rep.Metrics != nil && rep.MetricsError == "" &&
-		rep.Reviews != nil && rep.ReviewsError == "" &&
-		!rep.finalReportPending() {
-		delete(r.metricsRetryCount, target)
-		delete(r.metricsRetryAfter, target)
-		return
+	now := time.Now()
+	if fetchedMetrics {
+		r.recordReportSectionErr(target, rep.Metrics == nil || rep.MetricsError != "", r.reportMetricsErrCount, r.reportMetricsErrAfter, now)
 	}
-	if rep.MetricsError != "" || rep.ReviewsError != "" || rep.finalReportPending() {
-		cnt := r.metricsRetryCount[target] + 1
-		r.metricsRetryCount[target] = cnt
-		delay := r.metricsRetryDelay
-		for i := 1; i < cnt; i++ {
-			delay *= 3
+	if fetchedReviews {
+		r.recordReportSectionErr(target, rep.Reviews == nil || rep.ReviewsError != "", r.reportReviewsErrCount, r.reportReviewsErrAfter, now)
+	}
+	liveFetched := (fetchedMetrics && metricsNeedsLivePoll(rep)) || (fetchedReviews && reviewsNeedsLivePoll(rep))
+	switch {
+	case !metricsNeedsLivePoll(rep) && !reviewsNeedsLivePoll(rep):
+		delete(r.reportLiveAfter, target)
+	case liveFetched || r.reportLiveAfter[target].IsZero():
+		r.reportLiveAfter[target] = now.Add(r.reportLiveInterval)
+	}
+}
+
+func pruneMap[V any](m map[string]V, keep string) map[string]V {
+	next := make(map[string]V, 1)
+	if keep != "" {
+		if v, ok := m[keep]; ok {
+			next[keep] = v
 		}
-		r.metricsRetryAfter[target] = time.Now().Add(delay)
 	}
+	return next
 }
 
 func (r *runner) pruneTrackingMaps(keepTarget string) {
 	if len(r.detailFingerprints) <= maxRunnerTrackEntries &&
 		len(r.metricsRetryCount) <= maxRunnerTrackEntries &&
-		len(r.metricsRetryAfter) <= maxRunnerTrackEntries {
+		len(r.metricsRetryAfter) <= maxRunnerTrackEntries &&
+		len(r.reportMetricsErrCount) <= maxRunnerTrackEntries &&
+		len(r.reportReviewsErrCount) <= maxRunnerTrackEntries &&
+		len(r.reportLiveAfter) <= maxRunnerTrackEntries {
 		return
 	}
-	nextFP := make(map[string]string, 1)
-	if v, ok := r.detailFingerprints[keepTarget]; ok && keepTarget != "" {
-		nextFP[keepTarget] = v
-	}
-	nextCnt := make(map[string]int, 1)
-	if v, ok := r.metricsRetryCount[keepTarget]; ok && keepTarget != "" {
-		nextCnt[keepTarget] = v
-	}
-	nextAfter := make(map[string]time.Time, 1)
-	if v, ok := r.metricsRetryAfter[keepTarget]; ok && keepTarget != "" {
-		nextAfter[keepTarget] = v
-	}
-	r.detailFingerprints = nextFP
-	r.metricsRetryCount = nextCnt
-	r.metricsRetryAfter = nextAfter
+	r.detailFingerprints = pruneMap(r.detailFingerprints, keepTarget)
+	r.metricsRetryCount = pruneMap(r.metricsRetryCount, keepTarget)
+	r.metricsRetryAfter = pruneMap(r.metricsRetryAfter, keepTarget)
+	r.reportMetricsErrCount = pruneMap(r.reportMetricsErrCount, keepTarget)
+	r.reportMetricsErrAfter = pruneMap(r.reportMetricsErrAfter, keepTarget)
+	r.reportReviewsErrCount = pruneMap(r.reportReviewsErrCount, keepTarget)
+	r.reportReviewsErrAfter = pruneMap(r.reportReviewsErrAfter, keepTarget)
+	r.reportLiveAfter = pruneMap(r.reportLiveAfter, keepTarget)
 }
 
 func (r *runner) handleDetailResult(det detailResult) error {
@@ -737,6 +797,9 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 		r.startOverviewFetch()
 		r.refreshOpenDetail(true)
 	case ActionFetchDetail:
+		if action.View == ViewRequestReport {
+			r.clearReportSchedule(actionTargetKey(action))
+		}
 		r.startDetailFetch(pendingDetailAction{
 			action:         action,
 			force:          action.View == ViewAttention,

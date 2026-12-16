@@ -415,7 +415,6 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 				if frame.Report.RequestGoal == "" && row.Goal != "" {
 					frame.Report.RequestGoal = row.Goal
 				}
-				syncRequestReportLiveTimers(frame.Report, row)
 			} else if pname := s.findProjectNameByRequest(frame.Report.RequestID); pname != "" {
 				frame.Report.ProjectName = pname
 			}
@@ -450,23 +449,6 @@ func syncRequestDetailLiveTimers(d *RequestDetail, row RequestRow) {
 		v := *row.RunningElapsedMS
 		running[0].ElapsedMS = &v
 		d.Metrics.Live.Running = running
-	}
-}
-
-func syncRequestReportLiveTimers(rep *RequestReportDetail, row RequestRow) {
-	if rep == nil || !rep.Loaded || rep.Metrics == nil || rep.MetricsStale {
-		return
-	}
-	if row.State != "done" && rep.Metrics.Flow.State != "done" && row.ElapsedMS != nil {
-		v := *row.ElapsedMS
-		rep.Metrics.Flow.OpenElapsedMS = &v
-	}
-	if row.RunningElapsedMS != nil && len(rep.Metrics.Live.Running) > 0 {
-		running := make([]store.LiveRunningItem, len(rep.Metrics.Live.Running))
-		copy(running, rep.Metrics.Live.Running)
-		v := *row.RunningElapsedMS
-		running[0].ElapsedMS = &v
-		rep.Metrics.Live.Running = running
 	}
 }
 

@@ -118,6 +118,21 @@ func checkMultiRoundOverlapParity(t *testing.T, baseURL string, client *tui.Clie
 	wantCombWait := tui.FormatReportDurationMS(&cliReq.Waits.CombinedHumanWaitMS)
 	wantOverlap := tui.FormatReportDurationMS(&cliReq.Waits.OverlapMS)
 
+	var betweenIv *store.RequestReviewACPInterval
+	for i := range cliRev.ACP.Intervals {
+		if cliRev.ACP.Intervals[i].Kind == store.ReviewIntervalBetweenReviews {
+			betweenIv = &cliRev.ACP.Intervals[i]
+			break
+		}
+	}
+	if betweenIv == nil || betweenIv.Effort.Total.WallClockActiveMS == nil || betweenIv.Usage.TotalTokens.Total == nil {
+		t.Fatalf("expected populated between_reviews interval in CLI report: %+v", cliRev.ACP.Intervals)
+	}
+	wantBetweenLine := fmt.Sprintf("Между раундами 1 и 2 (ACP): активно %s · ходов %d",
+		tui.FormatReportDurationMS(betweenIv.Effort.Total.WallClockActiveMS), betweenIv.Usage.ACPTurns)
+	wantBetweenTok := fmt.Sprintf("токены %d (%d/%d ход.)",
+		*betweenIv.Usage.TotalTokens.Total, betweenIv.Usage.TotalTokens.ReportedTurns, betweenIv.Usage.TotalTokens.TotalTurns)
+
 	for _, want := range []string{
 		fmt.Sprintf("Общий срок: %s", wantLead),
 		fmt.Sprintf("Активно ACP (без перекрытий): %s (сумма ходов: %s) · ходов ACP: %d", wantWall, wantSum, cliReq.Usage.ACPTurns),
@@ -131,16 +146,36 @@ func checkMultiRoundOverlapParity(t *testing.T, baseURL string, client *tui.Clie
 			cliReq.Autonomy.OwnerDecisionsAsked, cliReq.Autonomy.OwnerDecisionsAnswered, cliReq.Autonomy.OwnerDecisionsOpenAtEnd,
 			cliReq.Autonomy.OwnerMessages, cliReq.Autonomy.ConfirmedOperationalRecoveries),
 		"До раунда 1 (ACP):",
-		fmt.Sprintf("Раунд 1 (hybrid): есть замечания · блок. замечаний: %d", *cliRev.Rounds[0].GatingCount),
+		fmt.Sprintf("Раунд 1 (hybrid): есть замечания · блок. замечаний: %d · длит.: revmux %s",
+			*cliRev.Rounds[0].GatingCount, tui.FormatReportDurationMS(cliRev.Rounds[0].Revmux.DurationMS)),
 		fmt.Sprintf("токены revmux: %d", *cliRev.Rounds[0].Revmux.Tokens),
-		"Между раундами 1 и 2 (ACP):",
-		fmt.Sprintf("Раунд 2 (hybrid-final): пройдено · блок. замечаний: %d", *cliRev.Rounds[1].GatingCount),
+		wantBetweenLine,
+		wantBetweenTok,
+		fmt.Sprintf("Раунд 2 (hybrid-final): пройдено · блок. замечаний: %d · длит.: revmux %s",
+			*cliRev.Rounds[1].GatingCount, tui.FormatReportDurationMS(cliRev.Rounds[1].Revmux.DurationMS)),
 		fmt.Sprintf("токены revmux: %d", *cliRev.Rounds[1].Revmux.Tokens),
 		"После раунда 2 (ACP):",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Fatalf("parity mismatch: missing %q in rendered 120x32 report:\n%s", want, plain)
 		}
+	}
+
+	// Verify strict chronological ordering of intervals and rounds on screen.
+	orderedMarkers := []string{
+		"До раунда 1 (ACP):",
+		"Раунд 1 (hybrid):",
+		wantBetweenLine,
+		"Раунд 2 (hybrid-final):",
+		"После раунда 2 (ACP):",
+	}
+	prevIdx := -1
+	for _, marker := range orderedMarkers {
+		idx := strings.Index(flat, marker)
+		if idx <= prevIdx {
+			t.Fatalf("chronological order broken at %q (idx=%d prev=%d):\n%s", marker, idx, prevIdx, plain)
+		}
+		prevIdx = idx
 	}
 
 	// Also verify ViewRequest summary uses wall_clock_active_ms matching CLI.

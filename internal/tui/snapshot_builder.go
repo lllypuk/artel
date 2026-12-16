@@ -923,6 +923,10 @@ func requestStateRU(state string) string {
 		return "в работе"
 	case "done":
 		return "завершён"
+	case "unknown":
+		return "неизвестно"
+	case "not_created":
+		return "не создан"
 	default:
 		return SanitizeInline(state)
 	}

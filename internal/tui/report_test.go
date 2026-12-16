@@ -707,8 +707,9 @@ func TestRunnerRequestReportIndependentFailureCacheAndLongSession(t *testing.T) 
 	runDone := make(chan error, 1)
 	go func() {
 		runDone <- Run(ctx, client, screen, keys, resize, RunConfig{
-			RefreshInterval:   25 * time.Millisecond,
-			MetricsRetryDelay: 35 * time.Millisecond,
+			RefreshInterval:    15 * time.Millisecond,
+			MetricsRetryDelay:  15 * time.Millisecond,
+			ReportLiveInterval: 45 * time.Millisecond,
 		})
 	}()
 
@@ -728,7 +729,10 @@ func TestRunnerRequestReportIndependentFailureCacheAndLongSession(t *testing.T) 
 	}
 
 	// 2. Open ViewRequestReport while stats reviews returns 503:
-	//    main summary must render, reviews error must be isolated, retries must cap at maxAutoMetricsRetries without re-querying stats request!
+	//    main summary must render, reviews error must be isolated, retries must cap at
+	//    maxAutoMetricsRetries even PAST the next backoff delay (15ms * 9 = 135ms),
+	//    while healthy stats request keeps refreshing on ReportLiveInterval without
+	//    bypassing the exhausted reviews error cap.
 	metricsBeforeReport := fx.openMetricsHits.Load()
 	keys <- Key{Code: KeyRune, Rune: 't'}
 	waitUntilCond(t, "report main summary + isolated reviews error + retry cap", func() bool {
@@ -737,13 +741,14 @@ func TestRunnerRequestReportIndependentFailureCacheAndLongSession(t *testing.T) 
 			strings.Contains(f, "Токены ACP: 7777") &&
 			strings.Contains(f, "Не удалось загрузить отчёт ревью (stats reviews)")
 	}, diag)
-	if got := fx.openMetricsHits.Load(); got != metricsBeforeReport+1 {
-		t.Fatalf("reviews-only retries must not re-fetch healthy stats request: got %d want %d", got, metricsBeforeReport+1)
-	}
-	baseOv := fx.overviewHits.Load()
-	waitUntilCond(t, "ticks past retry cap", func() bool { return fx.overviewHits.Load() >= baseOv+4 }, diag)
+	// Wait strictly past the hypothetical 4th backoff window (15ms * 9 = 135ms) and across
+	// multiple ReportLiveInterval ticks so we prove the cap itself stopped attempt 4.
+	capDeadline := time.Now().Add(190 * time.Millisecond)
+	waitUntilCond(t, "past next backoff delay and live ticks after reviews error cap", func() bool {
+		return time.Now().After(capDeadline) && fx.openMetricsHits.Load() >= metricsBeforeReport+3
+	}, diag)
 	if got := fx.openReviewsHits.Load(); got != maxAutoMetricsRetries {
-		t.Fatalf("reviews auto-retries exceeded cap %d: got %d", maxAutoMetricsRetries, got)
+		t.Fatalf("reviews auto-retries exceeded cap %d past next backoff window: got %d", maxAutoMetricsRetries, got)
 	}
 
 	// 3. Recover reviews via manual 'r', then induce transient reviews 503 on material change -> must keep previous review data!
@@ -783,7 +788,7 @@ func TestRunnerRequestReportIndependentFailureCacheAndLongSession(t *testing.T) 
 	}, diag)
 	doneRevAfterOpen := fx.doneReviewsHits.Load()
 	doneMetAfterOpen := fx.doneMetricsHits.Load()
-	baseOv = fx.overviewHits.Load()
+	baseOv := fx.overviewHits.Load()
 	waitUntilCond(t, "4+ ticks on settled done report", func() bool { return fx.overviewHits.Load() >= baseOv+4 }, diag)
 	if fx.doneReviewsHits.Load() != doneRevAfterOpen || fx.doneMetricsHits.Load() != doneMetAfterOpen {
 		t.Fatalf("settled done report re-fetched automatically: metrics=%d/%d reviews=%d/%d",
@@ -956,8 +961,9 @@ func TestRunnerRequestReportSettlingOpenTurnOnDoneAndReopen(t *testing.T) {
 	runDone := make(chan error, 1)
 	go func() {
 		runDone <- Run(ctx, client, screen, keys, resize, RunConfig{
-			RefreshInterval:   25 * time.Millisecond,
-			MetricsRetryDelay: 35 * time.Millisecond,
+			RefreshInterval:    15 * time.Millisecond,
+			MetricsRetryDelay:  15 * time.Millisecond,
+			ReportLiveInterval: 20 * time.Millisecond,
 		})
 	}()
 
@@ -970,16 +976,20 @@ func TestRunnerRequestReportSettlingOpenTurnOnDoneAndReopen(t *testing.T) {
 	keys <- Key{Code: KeyEnter}
 	waitUntilCond(t, "done ViewRequest loaded", func() bool { return strings.Contains(screen.LastFrame(), "ДЕТАЛИ ЗАПРОСА") }, diag)
 	keys <- Key{Code: KeyRune, Rune: 't'}
-	waitUntilCond(t, "provisional report with open closing turn", func() bool {
+	// Prove closing turn lasting LONGER than maxAutoMetricsRetries (5+ successful provisional
+	// reads > 3) does NOT exhaust error budget and keeps polling on unchanged "done" overview.
+	waitUntilCond(t, "5+ successful provisional reads with open closing turn", func() bool {
 		f := screen.LastFrame()
-		return strings.Contains(f, "Итоговые данные ещё подтверждаются") &&
+		return fx.metricsHits.Load() >= maxAutoMetricsRetries+2 &&
+			fx.reviewsHits.Load() >= maxAutoMetricsRetries+2 &&
+			strings.Contains(f, "Итоговые данные ещё подтверждаются") &&
 			strings.Contains(f, "После раунда 1 (ACP): активно 1с") &&
 			strings.Contains(f, "н/д (0/1 ход.)")
 	}, diag)
 
 	// Closing coordinator turn now finishes while overview remains unchanged ("done").
 	fx.closingTurnOpen.Store(false)
-	waitUntilCond(t, "both summary and review timeline settle to final values", func() bool {
+	waitUntilCond(t, "both summary and review timeline settle after >3 provisional reads", func() bool {
 		f := screen.LastFrame()
 		return !strings.Contains(f, "Итоговые данные ещё подтверждаются") &&
 			strings.Contains(f, "Токены ACP: 8500 (2/2 ход.)") &&
@@ -1095,5 +1105,255 @@ func TestRequestReportRejectsEmptyMetricsPayloadPreservingReviews(t *testing.T) 
 		if strings.Contains(frame, forbidden) {
 			t.Fatalf("empty {} stats request rendered false zero %q:\n%s", forbidden, frame)
 		}
+	}
+
+	// Valid envelopes missing or nulling numeric sections must also be rejected (no false zeros).
+	badMetricsPayloads := map[string]string{
+		"missing_waits":   `{"project_id":"` + testProjID + `","request_id":"` + testDoneReqID + `","window":{"as_of":"` + asOf + `"},"live":{},"flow":{"state":"done"},"effort":{"total":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0},"coordinator":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0},"developer":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0}},"quality":{"review_submissions":0,"review_returns":0,"rework_returns":0,"completed_cards":0,"reviewed_completed_cards":0,"unreviewed_completed_cards":0,"first_pass_accepted_cards":0},"autonomy":{"owner_decisions_asked":0,"owner_decisions_answered":0,"owner_decisions_open_at_end":0,"owner_messages":0,"confirmed_operational_recoveries":0,"other_owner_contact_messages":0},"reliability":{"open_turns":0,"automatic_setup_retries":0,"automatic_setup_requeues":0},"usage":{"acp_turns":0,"total_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0}}}`,
+		"null_quality":    `{"project_id":"` + testProjID + `","request_id":"` + testDoneReqID + `","window":{"as_of":"` + asOf + `"},"live":{},"flow":{"state":"done"},"effort":{"total":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0},"coordinator":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0},"developer":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0}},"waits":{"owner_decision_wait_ms":0,"blocked_ms":0,"combined_human_wait_ms":0,"overlap_ms":0,"unknown_block_intervals":0},"quality":null,"autonomy":{"owner_decisions_asked":0,"owner_decisions_answered":0,"owner_decisions_open_at_end":0,"owner_messages":0,"confirmed_operational_recoveries":0,"other_owner_contact_messages":0},"reliability":{"open_turns":0,"automatic_setup_retries":0,"automatic_setup_requeues":0},"usage":{"acp_turns":0,"total_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0}}}`,
+		"missing_blocked": `{"project_id":"` + testProjID + `","request_id":"` + testDoneReqID + `","window":{"as_of":"` + asOf + `"},"live":{},"flow":{"state":"done"},"effort":{"total":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0},"coordinator":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0},"developer":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0}},"waits":{"owner_decision_wait_ms":0,"combined_human_wait_ms":0,"overlap_ms":0,"unknown_block_intervals":0},"quality":{"review_submissions":0,"review_returns":0,"rework_returns":0,"completed_cards":0,"reviewed_completed_cards":0,"unreviewed_completed_cards":0,"first_pass_accepted_cards":0},"autonomy":{"owner_decisions_asked":0,"owner_decisions_answered":0,"owner_decisions_open_at_end":0,"owner_messages":0,"confirmed_operational_recoveries":0,"other_owner_contact_messages":0},"reliability":{"open_turns":0,"automatic_setup_retries":0,"automatic_setup_requeues":0},"usage":{"acp_turns":0,"total_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0}}}`,
+	}
+	for name, body := range badMetricsPayloads {
+		if err := validateRequestMetricsRaw(json.RawMessage(body)); err == nil {
+			t.Fatalf("expected validateRequestMetricsRaw(%s) to fail on omitted/null numeric section", name)
+		}
+	}
+	badReviewsPayloads := map[string]string{
+		"missing_revmux":     `{"project_id":"` + testProjID + `","request_id":"` + testDoneReqID + `","request_state":"done","review_required":false,"window":{"as_of":"` + asOf + `"},"rounds":[],"acp":{"totals":{"effort":{"total":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0},"coordinator":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0},"developer":{"claimed_turns":0,"overlapping_turns":0,"open_turns":0,"known_duration_turns":0,"unknown_duration_turns":0}},"reliability":{"open_turns":0,"automatic_setup_retries":0,"automatic_setup_requeues":0},"usage":{"acp_turns":0,"total_tokens":{"overflow":false,"reported_turns":0,"missing_turns":0,"total_turns":0}}},"intervals":[]}}`,
+		"missing_acp_totals": `{"project_id":"` + testProjID + `","request_id":"` + testDoneReqID + `","request_state":"done","review_required":false,"window":{"as_of":"` + asOf + `"},"revmux":{"total_rounds":0,"active_rounds":0,"duration_ms":{"overflow":false,"reported_rounds":0,"missing_rounds":0,"total_rounds":0},"tokens":{"overflow":false,"reported_rounds":0,"missing_rounds":0,"total_rounds":0},"daemon_duration_ms":{"overflow":false,"reported_rounds":0,"missing_rounds":0,"total_rounds":0}},"rounds":[],"acp":{"intervals":[]}}`,
+	}
+	for name, body := range badReviewsPayloads {
+		if err := validateRequestReviewsRaw(json.RawMessage(body)); err == nil {
+			t.Fatalf("expected validateRequestReviewsRaw(%s) to fail on omitted/null section", name)
+		}
+	}
+}
+
+type liveReportFixture struct {
+	overviewHits atomic.Int32
+	metricsHits  atomic.Int32
+	reviewsHits  atomic.Int32
+	step         atomic.Int64
+}
+
+func (f *liveReportFixture) handle(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer "+testSecretToken {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	enc := json.NewEncoder(w)
+	ovTick := int64(f.overviewHits.Load())
+	asOf := time.Date(2026, 12, 16, 12, 0, int(ovTick%50), 0, time.UTC).Format(time.RFC3339Nano)
+
+	switch r.URL.Path {
+	case "/v1/overview":
+		n := int64(f.overviewHits.Add(1))
+		// Overview elapsed keeps advancing while material fingerprint stays unchanged.
+		el := 60_000 + n*5_000
+		_ = enc.Encode(store.OverviewReport{
+			AsOf:     asOf,
+			Projects: []store.OverviewProject{{ID: testProjID, Name: "Альфа", ReviewMode: domain.ReviewModeRevmux, HasRequests: true, OpenCount: 1}},
+			OpenRequests: []store.OverviewOpenRequest{{
+				ID: testLiveReqID, ProjectID: testProjID, Goal: "Ожидание решения в реальном времени", State: "in_progress",
+				ReviewRequired: true, CreatedAt: "2026-12-16T11:59:00Z", ElapsedMS: &el, OpenQuestions: 1,
+				Usage: store.OverviewUsage{ACPTurns: 1, ActiveMS: ptrInt64(20_000)},
+			}},
+			QueuedRequests: []store.OverviewOpenRequest{},
+			DoneRequests:   []store.OverviewDoneRequest{},
+			OpenQuestions: []store.OverviewQuestion{{
+				DecisionID: "99999999-9999-4999-8999-999999999999", ProjectID: testProjID, RequestID: testLiveReqID,
+				Author: domain.Coordinator, Question: "Выбор?", CreatedAt: "2026-12-16T11:59:30Z", ElapsedMS: 30_000 + n*5_000,
+			}},
+			Blockers: []store.OverviewBlocker{},
+		})
+	case "/acp/v1/requests/" + testLiveReqID:
+		_ = enc.Encode(domain.Request{ID: testLiveReqID, ProjectID: testProjID, Goal: "Ожидание решения в реальном времени", State: "in_progress", ReviewRequired: true})
+	case "/v1/stats/requests/" + testLiveReqID:
+		f.metricsHits.Add(1)
+		s := f.step.Load()
+		elapsed := 60_000 + s*30_000
+		wait := 30_000 + s*30_000
+		_ = enc.Encode(store.RequestMetricsReport{
+			ProjectID: testProjID, RequestID: testLiveReqID, Window: store.MetricsWindow{AsOf: asOf},
+			Live: store.LiveMetrics{
+				WaitingForOwner: []store.LiveOwnerWaitItem{{DecisionID: "99999999-9999-4999-8999-999999999999", ElapsedMS: wait}},
+			},
+			Flow:   store.RequestFlow{State: "in_progress", OpenElapsedMS: &elapsed, QueueTimeTotalMS: ptrInt64(1_000)},
+			Effort: store.RoleEffortSummary{Total: store.EffortMetric{ClaimedTurns: 1, KnownDurationTurns: 1, WallClockActiveMS: ptrInt64(20_000), TotalMS: ptrInt64(20_000)}},
+			Waits:  store.WaitMetric{OwnerDecisionWaitMS: wait, BlockedMS: 0, CombinedHumanWaitMS: wait},
+			Usage:  store.UsageMetrics{ACPTurns: 1, TotalTokens: store.UsageCounter{Total: ptrInt64(2000), ReportedTurns: 1, TotalTurns: 1}},
+		})
+	case "/v1/stats/requests/" + testLiveReqID + "/reviews":
+		f.reviewsHits.Add(1)
+		s := f.step.Load()
+		daemonDur := 5_000 + s*30_000
+		_ = enc.Encode(store.RequestReviewsMetricsReport{
+			ProjectID: testProjID, RequestID: testLiveReqID, RequestState: "in_progress", ReviewRequired: true,
+			Window: store.MetricsWindow{AsOf: asOf},
+			Revmux: store.RequestReviewRevmuxSummary{
+				TotalRounds: 1, ActiveRounds: 1,
+				ByTelemetryStatus: map[string]int{string(domain.RequestReviewTelemetryUnknown): 1},
+				DurationMS:        store.RevmuxCounter{MissingRounds: 1, TotalRounds: 1},
+				Tokens:            store.RevmuxCounter{MissingRounds: 1, TotalRounds: 1},
+				DaemonDurationMS:  store.RevmuxCounter{Total: &daemonDur, ReportedRounds: 1, TotalRounds: 1},
+			},
+			Rounds: []store.RequestReviewRoundMetrics{{
+				ReviewID: "abababab-abab-4aba-8aba-abababababab", Round: 1, Cycle: 1, Profile: "hybrid",
+				State: domain.RequestReviewRunning, DaemonDurationMS: &daemonDur,
+				Revmux: domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryUnknown, Source: domain.RequestReviewTelemetrySourceNone},
+			}},
+			ACP: store.RequestReviewACPSummary{
+				Intervals: []store.RequestReviewACPInterval{{Kind: store.ReviewIntervalBeforeFirstReview, BeforeRound: ptrInt(1)}},
+			},
+		})
+	case "/acp/v1/events":
+		_ = enc.Encode(map[string]any{"instance_id": testInstID, "items": []any{}, "next_after": 0, "has_more": false})
+	default:
+		_ = enc.Encode(map[string]any{"items": []any{}, "next_after": 0})
+	}
+}
+
+// TestRunnerRequestReportLiveUnfinishedRefreshAndVisibility protects against
+// mixing live overview elapsed time with frozen waits/reviews on an unfinished
+// request: while ViewRequestReport is visible, both stats endpoints refresh on
+// the bounded ReportLiveInterval so elapsed, decision wait, union wait, and
+// active review duration advance together; when hidden by ViewHelp, live report
+// polling pauses completely.
+func TestRunnerRequestReportLiveUnfinishedRefreshAndVisibility(t *testing.T) {
+	fx := &liveReportFixture{}
+	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	screen := &recordingScreen{w: 130, h: 32}
+	keys := make(chan Key, 32)
+	resize := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- Run(ctx, client, screen, keys, resize, RunConfig{
+			RefreshInterval:    15 * time.Millisecond,
+			MetricsRetryDelay:  15 * time.Millisecond,
+			ReportLiveInterval: 45 * time.Millisecond,
+		})
+	}()
+
+	diag := func() string { return screen.LastFrame() }
+	waitUntilCond(t, "overview loaded", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+
+	// Open active request from feed (Tab -> Enter) -> open report ('t').
+	keys <- Key{Code: KeyTab}
+	keys <- Key{Code: KeyEnter}
+	waitUntilCond(t, "ViewRequest loaded", func() bool { return strings.Contains(screen.LastFrame(), "ДЕТАЛИ ЗАПРОСА") }, diag)
+	keys <- Key{Code: KeyRune, Rune: 't'}
+	waitUntilCond(t, "initial live report coherent at step 0", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "Общий срок: 1м 00с") &&
+			strings.Contains(f, "Ожидание: решения 30с · блокировки 0с · объединение (решения ∪ блокировки) 30с") &&
+			strings.Contains(f, "демон 5с")
+	}, diag)
+
+	// Advance server snapshot (step 1) while overview fingerprint stays unchanged:
+	// bounded live poll must refresh both endpoints so elapsed, waits, and active review move together.
+	fx.step.Store(1)
+	waitUntilCond(t, "live report refreshed coherently at step 1", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "Общий срок: 1м 30с") &&
+			strings.Contains(f, "Ожидание: решения 1м 00с · блокировки 0с · объединение (решения ∪ блокировки) 1м 00с") &&
+			strings.Contains(f, "демон 35с")
+	}, diag)
+
+	// Hide report behind ViewHelp ('?'): live polling must stop while report is not visible.
+	keys <- Key{Code: KeyRune, Rune: '?'}
+	waitUntilCond(t, "help opened", func() bool { return strings.Contains(screen.LastFrame(), "СПРАВКА ПО УПРАВЛЕНИЮ") }, diag)
+	metHidden := fx.metricsHits.Load()
+	revHidden := fx.reviewsHits.Load()
+	hideDeadline := time.Now().Add(110 * time.Millisecond)
+	waitUntilCond(t, "ticks while report hidden", func() bool { return time.Now().After(hideDeadline) }, diag)
+	if fx.metricsHits.Load() != metHidden || fx.reviewsHits.Load() != revHidden {
+		t.Fatalf("hidden report continued polling: metrics=%d/%d reviews=%d/%d",
+			fx.metricsHits.Load(), metHidden, fx.reviewsHits.Load(), revHidden)
+	}
+
+	keys <- Key{Code: KeyRune, Rune: 'q'}
+	if err := <-runDone; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+}
+
+// TestRequestReportTodoUnknownStateAndLongGoalPreview verifies:
+// 1. Queued "todo" requests show "В очереди: ... · в очереди" (never "выполняется").
+// 2. Legacy flow.state="unknown" is accepted by validation and rendered cleanly.
+// 3. Long request goals with secrets are redacted before truncation into a single line.
+func TestRequestReportTodoUnknownStateAndLongGoalPreview(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 15, 0, 0, time.UTC)
+	asOf := now.Format(time.RFC3339Nano)
+
+	// 1. Validate flow.state="unknown" passes RequestMetricsForReport.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
+			ProjectID: testProjID, RequestID: testLiveReqID, Window: store.MetricsWindow{AsOf: asOf},
+			Flow: store.RequestFlow{State: "unknown", OpenElapsedMS: ptrInt64(5_000)},
+		})
+	}))
+	defer srv.Close()
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	unkRep, err := client.RequestMetricsForReport(t.Context(), testLiveReqID)
+	if err != nil || unkRep.Flow.State != "unknown" {
+		t.Fatalf("expected flow.state=unknown to be accepted, got rep=%+v err=%v", unkRep, err)
+	}
+
+	// 2. Render queued "todo" state and very long goal containing secret near the truncation point.
+	longGoal := strings.Repeat("описание ", 10) + testSecretToken + " " + strings.Repeat("хвост ", 40)
+	s := NewState(srv.URL)
+	s.Secret = testSecretToken
+	s.HasSnapshot = true
+	s.Status = StatusFresh
+	s.Snapshot.FetchedAt = now
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewRequestReport,
+		Report: &RequestReportDetail{
+			RequestID:   testLiveReqID,
+			ProjectName: "Альфа",
+			RequestGoal: longGoal,
+			Loaded:      true,
+			Metrics: &store.RequestMetricsReport{
+				ProjectID: testProjID, RequestID: testLiveReqID, Window: store.MetricsWindow{AsOf: asOf},
+				Flow: store.RequestFlow{State: "todo", OpenElapsedMS: ptrInt64(42_000), QueueTimeTotalMS: ptrInt64(42_000)},
+			},
+			Reviews: &store.RequestReviewsMetricsReport{
+				ProjectID: testProjID, RequestID: testLiveReqID, RequestState: "todo",
+				Window: store.MetricsWindow{AsOf: asOf},
+				Rounds: []store.RequestReviewRoundMetrics{},
+				ACP:    store.RequestReviewACPSummary{Intervals: []store.RequestReviewACPInterval{{Kind: store.ReviewIntervalBeforeFirstReview}}},
+			},
+		},
+	})
+	lines := RenderPlainLines(s, 110, 26, now)
+	plain := strings.Join(lines, "\n")
+	if !strings.Contains(plain, "Общий срок: 42с · В очереди: 42с · в очереди") {
+		t.Fatalf("expected todo queued phrasing, got:\n%s", plain)
+	}
+	if strings.Contains(plain, "выполняется") {
+		t.Fatalf("todo request must not say выполняется:\n%s", plain)
+	}
+	if strings.Contains(plain, testSecretToken) || !strings.Contains(plain, "[СКРЫТО]") {
+		t.Fatalf("long goal preview leaked secret or failed redaction:\n%s", plain)
+	}
+	// Goal must occupy only 1 compact line so the report remains visible on one screen.
+	if !strings.Contains(plain, "Работа ACP (без ревью):") {
+		t.Fatalf("long goal pushed report timeline off one screen:\n%s", plain)
 	}
 }

@@ -219,7 +219,8 @@ func renderRequestReportBody(s *State, cur *ViewFrame, width, bodyHeight int) []
 
 	if d.RequestGoal != "" {
 		goal := SanitizeInline(RedactSecret(d.RequestGoal, s.Secret))
-		lines = appendIndentedWrapped(lines, " Цель: ", goal, width, "", s.Secret)
+		goalBudget := max(20, width-DisplayWidth(" Цель: "))
+		lines = append(lines, styledLine{text: " Цель: " + Truncate(goal, goalBudget)})
 	}
 	if !d.Loaded {
 		lines = append(lines, styledLine{}, styledLine{text: "  Загрузка отчёта «Время и ревью»…", style: ansiYellow})
@@ -265,17 +266,22 @@ func appendReportElapsedLine(lines []styledLine, m *store.RequestMetricsReport, 
 		elapsed = m.Flow.LeadTimeMS
 	}
 	queueMS := m.Flow.QueueTimeTotalMS
-	queueLabel := "Очередь до старта"
 	if queueMS == nil {
 		queueMS = m.Flow.QueueTimeInPeriodMS
-		if m.Flow.State == "todo" {
-			queueLabel = "В очереди"
-		}
+	}
+	queueLabel := "Очередь до старта"
+	if m.Flow.State == "todo" {
+		queueLabel = "В очереди"
 	}
 	text := fmt.Sprintf("Общий срок: %s · %s: %s",
 		FormatReportDurationMS(elapsed), queueLabel, FormatReportDurationMS(queueMS))
-	if m.Flow.State != "done" && m.Flow.State != "" {
+	switch m.Flow.State {
+	case "in_progress":
 		text += " · выполняется"
+	case "todo":
+		text += " · в очереди"
+	case "unknown":
+		text += " · состояние неизв."
 	}
 	return appendIndentedWrapped(lines, "  ", text, width, "", secret)
 }
