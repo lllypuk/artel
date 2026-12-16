@@ -16,30 +16,32 @@ const maxDoneReportCache = 32
 // selected request, keeping stats request and stats reviews states strictly
 // independent so a review stats failure never hides the main request summary.
 type RequestReportDetail struct {
-	RequestID    string
-	ProjectName  string
-	RequestGoal  string
-	Loaded       bool
-	Metrics      *store.RequestMetricsReport
-	MetricsError string
-	MetricsStale bool
-	Reviews      *store.RequestReviewsMetricsReport
-	ReviewsError string
-	ReviewsStale bool
+	RequestID         string
+	ProjectName       string
+	RequestGoal       string
+	Loaded            bool
+	Metrics           *store.RequestMetricsReport
+	MetricsError      string
+	MetricsCardsError string
+	MetricsStale      bool
+	Reviews           *store.RequestReviewsMetricsReport
+	ReviewsError      string
+	ReviewsStale      bool
 }
 
 // FetchRequestReportOptions controls caching and independent endpoint reads for
 // the "Время и ревью" report view.
 type FetchRequestReportOptions struct {
-	Force            bool
-	IncludeMetrics   bool
-	IncludeReviews   bool
-	PrevMetrics      *store.RequestMetricsReport
-	PrevMetricsError string
-	PrevMetricsStale bool
-	PrevReviews      *store.RequestReviewsMetricsReport
-	PrevReviewsError string
-	PrevReviewsStale bool
+	Force                 bool
+	IncludeMetrics        bool
+	IncludeReviews        bool
+	PrevMetrics           *store.RequestMetricsReport
+	PrevMetricsError      string
+	PrevMetricsCardsError string
+	PrevMetricsStale      bool
+	PrevReviews           *store.RequestReviewsMetricsReport
+	PrevReviewsError      string
+	PrevReviewsStale      bool
 }
 
 func hasIntervalOpenTurns(intervals []store.RequestReviewACPInterval) bool {
@@ -278,6 +280,7 @@ func cloneMetricsReport(m *store.RequestMetricsReport) *store.RequestMetricsRepo
 			}
 		}
 	}
+	cp.Cards = cloneRequestCardSummaries(m.Cards)
 	return &cp
 }
 
@@ -353,6 +356,8 @@ func (c *Client) FetchRequestReportWithOptions(
 	if opts.Force {
 		c.mu.Lock()
 		delete(c.doneReportCache, requestID)
+		delete(c.doneCardCompareCache, requestID)
+		c.clearDoneCardHistoryForRequestLocked(requestID)
 		c.mu.Unlock()
 	} else if cached, ok := c.cachedDoneRequestReport(requestID, projectName, goal); ok {
 		return cached
@@ -366,14 +371,18 @@ func (c *Client) FetchRequestReportWithOptions(
 	}
 
 	if opts.IncludeMetrics {
-		if rep, err := c.RequestMetricsForReport(ctx, requestID); err == nil {
+		if rep, cardsErr, err := c.requestMetricsForReportInternal(ctx, requestID); err == nil {
 			detail.Metrics = &rep
+			if cardsErr != nil {
+				detail.MetricsCardsError = formatLoadErrorRU(cardsErr)
+			}
 		} else {
 			detail.MetricsError = formatLoadErrorRU(err)
 		}
 	} else {
 		detail.Metrics = cloneMetricsReport(opts.PrevMetrics)
 		detail.MetricsError = opts.PrevMetricsError
+		detail.MetricsCardsError = opts.PrevMetricsCardsError
 		detail.MetricsStale = opts.PrevMetricsStale
 	}
 
@@ -402,6 +411,7 @@ func mergeRequestReportFrame(prev *RequestReportDetail, detail RequestReportDeta
 	}
 	if detail.Metrics == nil && detail.MetricsError != "" && prev.Metrics != nil {
 		detail.Metrics = prev.Metrics
+		detail.MetricsCardsError = prev.MetricsCardsError
 		detail.MetricsStale = true
 	}
 	if detail.Reviews == nil && detail.ReviewsError != "" && prev.Reviews != nil {
