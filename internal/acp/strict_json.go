@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"io"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 type strictJSONContext uint8
@@ -24,31 +26,60 @@ const (
 )
 
 var (
-	frameCanonicalKeys        = []string{"jsonrpc", "id", "method", "params", "result", "error"}
-	resultCanonicalKeys       = []string{"sessionId", "configOptions"}
-	configOptionCanonicalKeys = []string{"id", "type", "category", "currentValue", "options"}
-	selectCanonicalKeys       = []string{"group", "value", "options"}
+	frameCanonicalKeys = map[string]string{
+		"JSONRPC": "jsonrpc",
+		"ID":      "id",
+		"METHOD":  "method",
+		"PARAMS":  "params",
+		"RESULT":  "result",
+		"ERROR":   "error",
+	}
+	resultCanonicalKeys = map[string]string{
+		"SESSIONID":     "sessionId",
+		"CONFIGOPTIONS": "configOptions",
+	}
+	configOptionCanonicalKeys = map[string]string{
+		"ID":           "id",
+		"TYPE":         "type",
+		"CATEGORY":     "category",
+		"CURRENTVALUE": "currentValue",
+		"OPTIONS":      "options",
+	}
+	selectCanonicalKeys = map[string]string{
+		"GROUP":   "group",
+		"VALUE":   "value",
+		"OPTIONS": "options",
+	}
 )
 
-func hasFoldDuplicate(seen []string, key string) bool {
-	for _, prev := range seen {
-		if strings.EqualFold(prev, key) {
-			return true
+// canonicalFoldRune returns the smallest rune in r's unicode.SimpleFold orbit,
+// yielding a unique representative for strings.EqualFold equivalence classes.
+func canonicalFoldRune(r rune) rune {
+	if r < utf8.RuneSelf {
+		if 'a' <= r && r <= 'z' {
+			return r - ('a' - 'A')
+		}
+		return r
+	}
+	minR := r
+	for cur := unicode.SimpleFold(r); cur != r; cur = unicode.SimpleFold(cur) {
+		if cur < minR {
+			minR = cur
 		}
 	}
-	return false
+	return minR
 }
 
-func hasCanonicalCaseMismatch(key string, canonical []string) bool {
-	for _, want := range canonical {
-		if strings.EqualFold(key, want) && key != want {
-			return true
-		}
+func foldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		b.WriteRune(canonicalFoldRune(r))
 	}
-	return false
+	return b.String()
 }
 
-func canonicalKeysForContext(ctx strictJSONContext) []string {
+func canonicalKeysForContext(ctx strictJSONContext) map[string]string {
 	switch ctx {
 	case jsonCtxFrame:
 		return frameCanonicalKeys
@@ -149,51 +180,57 @@ func validateStrictJSONArray(dec *json.Decoder, elemCtx strictJSONContext, depth
 	return err == nil && end == json.Delim(']')
 }
 
-func validateStrictObjectKeys(ctx strictJSONContext, seen []string, key string) bool {
-	if hasFoldDuplicate(seen, key) || hasCanonicalCaseMismatch(key, canonicalKeysForContext(ctx)) {
-		return false
+func validateStrictObjectKey(ctx strictJSONContext, seen map[string]struct{}, key string) (string, bool) {
+	folded := foldKey(key)
+	if _, dup := seen[folded]; dup {
+		return "", false
+	}
+	if canonical := canonicalKeysForContext(ctx); canonical != nil {
+		if want, ok := canonical[folded]; ok && key != want {
+			return "", false
+		}
 	}
 	if ctx == jsonCtxSelectChild && (key == "group" || key == "options") {
-		return false
+		return "", false
 	}
-	return true
+	return folded, true
 }
 
-func validateStrictObjectPostCheck(ctx strictJSONContext, seen []string) bool {
+func validateStrictObjectPostCheck(ctx strictJSONContext, seen map[string]struct{}) bool {
 	switch ctx {
 	case jsonCtxFrame:
-		return hasExactKey(seen, "result")
+		_, ok := seen["RESULT"]
+		return ok
 	case jsonCtxResult:
-		return hasExactKey(seen, "configOptions")
+		_, ok := seen["CONFIGOPTIONS"]
+		return ok
 	case jsonCtxSelectValue:
-		if hasExactKey(seen, "value") && (hasExactKey(seen, "group") || hasExactKey(seen, "options")) {
+		_, hasValue := seen["VALUE"]
+		_, hasGroup := seen["GROUP"]
+		_, hasOptions := seen["OPTIONS"]
+		if hasValue && (hasGroup || hasOptions) {
 			return false
 		}
 	}
 	return true
 }
 
-func hasExactKey(keys []string, want string) bool {
-	for _, k := range keys {
-		if k == want {
-			return true
-		}
-	}
-	return false
-}
-
 func validateStrictJSONObject(dec *json.Decoder, ctx strictJSONContext, depth int) bool {
-	var seen []string
+	seen := make(map[string]struct{})
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
 			return false
 		}
 		key, ok := tok.(string)
-		if !ok || !validateStrictObjectKeys(ctx, seen, key) {
+		if !ok {
 			return false
 		}
-		seen = append(seen, key)
+		folded, ok := validateStrictObjectKey(ctx, seen, key)
+		if !ok {
+			return false
+		}
+		seen[folded] = struct{}{}
 		if !validateStrictJSONValue(dec, childContextForKey(ctx, key), depth) {
 			return false
 		}

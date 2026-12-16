@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const missingModelFixtureAgent = `import json, os, subprocess, sys, time
@@ -569,5 +571,29 @@ func TestFinalizeSupervisedTurnMissingModelStatusCancelAndDeadline(t *testing.T)
 				t.Fatalf("err=%v want substring %q", res, tc.wantErrSubstr)
 			}
 		})
+	}
+}
+
+func TestFoldKeyMatchesEqualFold(t *testing.T) {
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if !utf8.ValidRune(r) {
+			continue
+		}
+		rep := canonicalFoldRune(r)
+		if !strings.EqualFold(string(r), string(rep)) {
+			t.Fatalf("canonicalFoldRune(%U)=%U does not EqualFold", r, rep)
+		}
+		if next := unicode.SimpleFold(r); canonicalFoldRune(next) != rep {
+			t.Fatalf("SimpleFold(%U)=%U has different representative %U vs %U", r, next, canonicalFoldRune(next), rep)
+		}
+		if canonicalFoldRune(rep) != rep {
+			t.Fatalf("canonicalFoldRune(%U)=%U is not idempotent", r, rep)
+		}
+	}
+	if validStrictSessionFrameJSON([]byte(`{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"mode","type":"boolean","currentValue":true,"_meta":{"k":1,"\u212a":2}}]}}`)) {
+		t.Fatalf("expected Kelvin sign fold collision to be rejected")
+	}
+	if validStrictSessionFrameJSON([]byte(`{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"mode","type":"boolean","currentValue":true,"_meta":{"\u03c3":1,"\u03c2":2}}]}}`)) {
+		t.Fatalf("expected Greek sigma fold collision to be rejected")
 	}
 }
