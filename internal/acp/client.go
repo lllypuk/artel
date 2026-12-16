@@ -225,7 +225,7 @@ func (o option) valid() bool {
 		return o.offers(cur)
 	case "boolean":
 		_, ok := o.Current.(bool)
-		return ok && len(o.Options) == 0
+		return ok && o.Options == nil
 	default:
 		return false
 	}

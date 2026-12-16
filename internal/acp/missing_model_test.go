@@ -56,9 +56,20 @@ def raw_session_response(req_id):
         "raw-unpaired-high-surrogate-tail": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\ud800a","options":[{"value":"\ud801a"}]}]}}',
         "raw-unpaired-surrogate-escaped-backslash": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\ud83d\\ude00","options":[{"value":"\ud83e\\ude00"}]}]}}',
         "raw-reversed-surrogate-pair": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\ude00\ud83d","options":[{"value":"\udc00\ud800"}]}]}}',
-        "valid-mode-only-with-meta-and-null-category": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"boolean","category":null,"currentValue":true,"_meta":{"source":"acp"}}]}}',
+        "raw-frame-error-null": '{"jsonrpc":"2.0","id":__ID__,"error":null,"result":{"configOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-frame-method-null": '{"jsonrpc":"2.0","id":__ID__,"method":null,"result":{"configOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-frame-method-empty": '{"jsonrpc":"2.0","id":__ID__,"method":"","result":{"configOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-frame-params-null": '{"jsonrpc":"2.0","id":__ID__,"params":null,"result":{"configOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-frame-params-object": '{"jsonrpc":"2.0","id":__ID__,"params":{},"result":{"configOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-load-sessionid-null": '{"jsonrpc":"2.0","id":__ID__,"result":{"sessionId":null,"configOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-load-sessionid-empty": '{"jsonrpc":"2.0","id":__ID__,"result":{"sessionId":"","configOptions":[{"id":"mode","type":"boolean","currentValue":true}]}}',
+        "raw-boolean-empty-options": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"boolean","currentValue":true,"options":[]}]}}',
+        "raw-group-value-null": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","options":[{"group":"modes","value":null,"options":[{"value":"auto"}]}]}]}}',
+        "raw-group-value-empty": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"auto","options":[{"group":"modes","value":"","options":[{"value":"auto"}]}]}]}}',
+        "valid-mode-only-with-meta-and-null-category": '{"jsonrpc":"2.0","id":__ID__,"_meta":{"frame":"ok"},"result":{"sessionId":"prev-sess","configOptions":[{"id":"mode","type":"boolean","category":null,"currentValue":true,"_meta":{"source":"acp"}}],"_meta":{"result":"ok"}}}',
         "valid-mode-only-with-valid-unicode-and-escapes": r'{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"\ufffd-\ud83d\ude00-\\ud800","options":[{"value":"\ufffd-\ud83d\ude00-\\ud800","name":"literal-\ufffd"}]}]}}',
         "ordinary-setup-noncanonical-model-succeeds": '{"jsonrpc":"2.0","id":__ID__,"result":{"configOptions":[{"ID":"model","type":"select","currentValue":"gpt-6.2-astra","options":[{"value":"gpt-6.2-astra"}]}]}}',
+        "ordinary-setup-error-null-model-succeeds": '{"jsonrpc":"2.0","id":__ID__,"error":null,"result":{"configOptions":[{"id":"model","type":"select","currentValue":"gpt-6.2-astra","options":[{"value":"gpt-6.2-astra"}]}]}}',
     }
     raw = raw_cases.get(case_name)
     if raw is None:
@@ -218,7 +229,7 @@ for line in sys.stdin:
         if case_name == "model-missing-after-set-config":
             send({"id": call["id"], "result": {"configOptions": [mode_opt]}})
             continue
-        if case_name == "ordinary-setup-noncanonical-model-succeeds":
+        if case_name in ("ordinary-setup-noncanonical-model-succeeds", "ordinary-setup-error-null-model-succeeds"):
             print(raw_session_response(call["id"]), flush=True)
             continue
         if case_name == "ordinary-setup-invalid-utf8-meta-succeeds":
@@ -309,6 +320,16 @@ func TestMissingModelOptionClassificationAndExclusions(t *testing.T) {
 		{name: "raw-unpaired-high-surrogate-tail", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-unpaired-surrogate-escaped-backslash", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-reversed-surrogate-pair", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-frame-error-null", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-frame-method-null", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-frame-method-empty", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-frame-params-null", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-frame-params-object", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-load-sessionid-null", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-load-sessionid-empty", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-boolean-empty-options", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-group-value-null", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
+		{name: "raw-group-value-empty", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-case-colliding-id-model-mode", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-new-case-colliding-id-model-mode", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "raw-duplicate-id-model-mode", prevSession: "prev-sess", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
@@ -420,7 +441,11 @@ func TestSessionLoadFallbackStillSucceedsWhenNewReturnsFullOptions(t *testing.T)
 
 func TestOrdinarySetupUnchangedByStrictMissingModelJSONCheck(t *testing.T) {
 	python, script := writeMissingModelFixture(t)
-	for _, caseName := range []string{"ordinary-setup-noncanonical-model-succeeds", "ordinary-setup-invalid-utf8-meta-succeeds"} {
+	for _, caseName := range []string{
+		"ordinary-setup-noncanonical-model-succeeds",
+		"ordinary-setup-error-null-model-succeeds",
+		"ordinary-setup-invalid-utf8-meta-succeeds",
+	} {
 		t.Run(caseName, func(t *testing.T) {
 			ws := t.TempDir()
 			var beforePromptSession string

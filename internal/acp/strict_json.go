@@ -22,6 +22,7 @@ const (
 	jsonCtxSelectValue
 	jsonCtxSelectChildArray
 	jsonCtxSelectChild
+	jsonCtxNonEmptyString
 
 	maxStrictJSONDepth = 32
 )
@@ -104,6 +105,9 @@ func childContextForKey(ctx strictJSONContext, key string) strictJSONContext {
 	case jsonCtxResult:
 		if key == "configOptions" {
 			return jsonCtxConfigOptionsArray
+		}
+		if key == "sessionId" {
+			return jsonCtxNonEmptyString
 		}
 	case jsonCtxConfigOption:
 		if key == "options" {
@@ -213,6 +217,10 @@ func validateStrictJSONValue(dec *json.Decoder, ctx strictJSONContext, depth int
 	if err != nil {
 		return false
 	}
+	if ctx == jsonCtxNonEmptyString {
+		s, ok := tok.(string)
+		return ok && s != ""
+	}
 	if delim, ok := tok.(json.Delim); ok {
 		switch delim {
 		case '{':
@@ -253,6 +261,9 @@ func validateStrictObjectKey(ctx strictJSONContext, seen map[string]struct{}, ke
 			return "", false
 		}
 	}
+	if ctx == jsonCtxFrame && (folded == "ERROR" || folded == "METHOD" || folded == "PARAMS") {
+		return "", false
+	}
 	if ctx == jsonCtxSelectChild && (key == "group" || key == "options") {
 		return "", false
 	}
@@ -262,8 +273,10 @@ func validateStrictObjectKey(ctx strictJSONContext, seen map[string]struct{}, ke
 func validateStrictObjectPostCheck(ctx strictJSONContext, seen map[string]struct{}) bool {
 	switch ctx {
 	case jsonCtxFrame:
-		_, ok := seen["RESULT"]
-		return ok
+		_, hasVersion := seen["JSONRPC"]
+		_, hasID := seen["ID"]
+		_, hasResult := seen["RESULT"]
+		return hasVersion && hasID && hasResult
 	case jsonCtxResult:
 		_, ok := seen["CONFIGOPTIONS"]
 		return ok
