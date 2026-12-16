@@ -82,18 +82,16 @@ type Action struct {
 
 // ProjectOverview summarizes one active project, including empty ones.
 type ProjectOverview struct {
-	ID             string
-	Name           string
-	ReviewMode     string
-	OpenCount      int
-	ActiveCount    int
-	QueuedCount    int
-	DoneCount      int
-	QuestionCount  int
-	BlockerCount   int
-	Empty          bool
-	MetricsFailed  bool
-	RequestsFailed bool
+	ID            string
+	Name          string
+	ReviewMode    string
+	OpenCount     int
+	ActiveCount   int
+	QueuedCount   int
+	DoneCount     int
+	QuestionCount int
+	BlockerCount  int
+	Empty         bool
 }
 
 // AttentionItem represents one open owner question or active blocker across all projects.
@@ -119,7 +117,6 @@ type AttentionItem struct {
 	Review          *store.OverviewReview
 	ElapsedMS       *int64
 	Since           string
-	Stale           bool
 }
 
 // RequestRow represents one compact row in the unified cross-project request feed.
@@ -143,6 +140,8 @@ type RequestRow struct {
 	DurationIncomplete bool
 	OpenQuestions      int
 	ActiveBlockers     int
+	ReviewRequired     bool
+	CardVersionSum     int64
 	CardsTotal         int
 	CardsDone          int
 	ACPTurns           int
@@ -153,29 +152,25 @@ type RequestRow struct {
 	HasSummary         bool
 	SummaryPreview     string
 	CreatedAt          string
-	Stale              bool
 }
 
-// OverviewSnapshot holds one coherent read-only snapshot across all active projects.
+// OverviewSnapshot holds the merged read-only overview across all active projects.
 type OverviewSnapshot struct {
-	FetchedAt                time.Time
-	ServerAsOf               string
-	Projects                 []ProjectOverview
-	Attention                []AttentionItem
-	ActiveRequests           []RequestRow
-	QueuedRequests           []RequestRow
-	DoneRequests             []RequestRow
-	TotalQuestions           int
-	TotalBlockers            int
-	IncompleteMetrics        bool
-	QueuedTruncated          bool
-	DoneTruncated            bool
-	HistoryTruncated         bool
-	AttentionUncertain       bool
-	MetricsSkippedCount      int
-	FailedProjectIDs         map[string]bool
-	RequestsFailedProjectIDs map[string]bool
-	PartialWarnings          []string
+	FetchedAt          time.Time
+	ServerAsOf         string
+	Projects           []ProjectOverview
+	Attention          []AttentionItem
+	ActiveRequests     []RequestRow
+	QueuedRequests     []RequestRow
+	DoneRequests       []RequestRow
+	TotalQuestions     int
+	TotalBlockers      int
+	IncompleteMetrics  bool
+	QueuedTruncated    bool
+	DoneTruncated      bool
+	HistoryTruncated   bool
+	AttentionUncertain bool
+	PartialWarnings    []string
 }
 
 // AttentionDetail holds full on-demand details for a selected question or blocker.
@@ -373,9 +368,6 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 		}
 		return
 	}
-	if s.HasSnapshot && (len(snap.FailedProjectIDs) > 0 || len(snap.RequestsFailedProjectIDs) > 0) {
-		mergeFailedProjectContext(&snap, s.Snapshot)
-	}
 	s.Snapshot = snap
 	s.HasSnapshot = true
 	s.Status = StatusFresh
@@ -384,161 +376,17 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 	s.syncOpenDetailsWithSnapshot()
 }
 
-func mergeFailedProjectContext(next *OverviewSnapshot, prev OverviewSnapshot) {
-	if len(next.FailedProjectIDs) > 0 {
-		retainFailedAttention(next, prev)
-		retainFailedActiveRows(next, prev)
-	}
-	if len(next.RequestsFailedProjectIDs) > 0 {
-		next.ActiveRequests = retainFailedRequests(next.ActiveRequests, prev.ActiveRequests, next.RequestsFailedProjectIDs)
-		next.QueuedRequests = retainFailedRequests(next.QueuedRequests, prev.QueuedRequests, next.RequestsFailedProjectIDs)
-		next.DoneRequests = retainFailedRequests(next.DoneRequests, prev.DoneRequests, next.RequestsFailedProjectIDs)
-	}
-	if len(next.FailedProjectIDs) > 0 || len(next.RequestsFailedProjectIDs) > 0 {
-		recountProjectOverviewCounts(next)
-	}
-	sortOverview(next)
-}
-
-func retainFailedAttention(next *OverviewSnapshot, prev OverviewSnapshot) {
-	haveAttn := make(map[string]bool, len(next.Attention))
-	for _, a := range next.Attention {
-		haveAttn[a.Key] = true
-	}
-	for _, old := range prev.Attention {
-		if next.FailedProjectIDs[old.ProjectID] && !haveAttn[old.Key] {
-			retained := old
-			retained.Stale = true
-			next.Attention = append(next.Attention, retained)
-			haveAttn[retained.Key] = true
-		}
-	}
-	next.TotalQuestions = 0
-	next.TotalBlockers = 0
-	for _, a := range next.Attention {
-		if a.Kind == AttentionQuestion {
-			next.TotalQuestions++
-		} else {
-			next.TotalBlockers++
-		}
-	}
-}
-
-// retainFailedActiveRows ensures that when a project's stats fail while its request
-// list succeeded, previously active/blocked/waiting requests (including blocked todo
-// rows and previously rescued active rows beyond page caps) remain in ActiveRequests
-// marked Stale rather than being dropped or demoted to QueuedRequests.
-func retainFailedActiveRows(next *OverviewSnapshot, prev OverviewSnapshot) {
-	activeByID := make(map[string]int, len(next.ActiveRequests))
-	for i, r := range next.ActiveRequests {
-		activeByID[r.RequestID] = i
-	}
-	doneIDs := make(map[string]bool, len(next.DoneRequests))
-	for _, r := range next.DoneRequests {
-		doneIDs[r.RequestID] = true
-	}
-	retainedIDs := make(map[string]bool)
-	for _, old := range prev.ActiveRequests {
-		if !next.FailedProjectIDs[old.ProjectID] || doneIDs[old.RequestID] {
-			continue
-		}
-		retained := old
-		retained.Stale = true
-		if idx, exists := activeByID[old.RequestID]; exists {
-			// Preserve prior active live classification/metrics when new row lost stats.
-			next.ActiveRequests[idx] = retained
-		} else {
-			activeByID[old.RequestID] = len(next.ActiveRequests)
-			next.ActiveRequests = append(next.ActiveRequests, retained)
-		}
-		retainedIDs[old.RequestID] = true
-	}
-	if len(retainedIDs) == 0 {
-		return
-	}
-	filteredQueued := next.QueuedRequests[:0]
-	for _, q := range next.QueuedRequests {
-		if !retainedIDs[q.RequestID] {
-			filteredQueued = append(filteredQueued, q)
-		}
-	}
-	next.QueuedRequests = filteredQueued
-}
-
-func retainFailedRequests(cur, prev []RequestRow, failed map[string]bool) []RequestRow {
-	have := make(map[string]bool, len(cur))
-	for _, r := range cur {
-		have[r.RequestID] = true
-	}
-	for _, old := range prev {
-		if failed[old.ProjectID] && !have[old.RequestID] {
-			retained := old
-			retained.Stale = true
-			cur = append(cur, retained)
-			have[old.RequestID] = true
-		}
-	}
-	return cur
-}
-
-func isFailedProject(snap *OverviewSnapshot, projectID string) bool {
-	return snap.FailedProjectIDs[projectID] || snap.RequestsFailedProjectIDs[projectID]
-}
-
-func recountProjectOverviewCounts(snap *OverviewSnapshot) {
-	idxByProj := make(map[string]int, len(snap.Projects))
-	for i := range snap.Projects {
-		p := &snap.Projects[i]
-		idxByProj[p.ID] = i
-		if isFailedProject(snap, p.ID) {
-			p.ActiveCount, p.QueuedCount, p.DoneCount, p.QuestionCount, p.BlockerCount = 0, 0, 0, 0, 0
-		}
-	}
-	bump := func(projectID string, apply func(*ProjectOverview)) {
-		if i, ok := idxByProj[projectID]; ok && isFailedProject(snap, projectID) {
-			apply(&snap.Projects[i])
-		}
-	}
-	for _, r := range snap.ActiveRequests {
-		bump(r.ProjectID, func(p *ProjectOverview) { p.ActiveCount++ })
-	}
-	for _, r := range snap.QueuedRequests {
-		bump(r.ProjectID, func(p *ProjectOverview) { p.QueuedCount++ })
-	}
-	for _, r := range snap.DoneRequests {
-		bump(r.ProjectID, func(p *ProjectOverview) { p.DoneCount++ })
-	}
-	for _, a := range snap.Attention {
-		bump(a.ProjectID, func(p *ProjectOverview) {
-			if a.Kind == AttentionQuestion {
-				p.QuestionCount++
-			} else {
-				p.BlockerCount++
-			}
-		})
-	}
-	for i := range snap.Projects {
-		p := &snap.Projects[i]
-		if isFailedProject(snap, p.ID) {
-			p.Empty = p.ActiveCount == 0 && p.QueuedCount == 0 && p.DoneCount == 0 && !p.RequestsFailed
-		}
-	}
-}
-
 func (s *State) syncOpenDetailsWithSnapshot() {
 	for i := range s.Views {
 		frame := &s.Views[i]
 		if frame.Kind == ViewAttention && frame.Attention != nil {
-			projFailed := s.Snapshot.FailedProjectIDs[frame.Attention.Item.ProjectID]
 			found := false
 			for _, item := range s.Snapshot.Attention {
 				if item.Key == frame.Attention.Item.Key {
 					frame.Attention.Item = item
-					frame.Attention.Stale = item.Stale || projFailed
-					if !item.Stale && !projFailed {
-						frame.Attention.Resolved = false
-						frame.Attention.blockerCleared = false
-					}
+					frame.Attention.Stale = false
+					frame.Attention.Resolved = false
+					frame.Attention.blockerCleared = false
 					found = true
 					break
 				}
@@ -626,7 +474,6 @@ func reconcileAttentionDetailWithSnapshot(d *AttentionDetail, snap OverviewSnaps
 	if d == nil {
 		return
 	}
-	projFailed := snap.FailedProjectIDs[d.Item.ProjectID]
 	for _, item := range snap.Attention {
 		if item.Key != d.Item.Key {
 			continue
@@ -641,17 +488,15 @@ func reconcileAttentionDetailWithSnapshot(d *AttentionDetail, snap OverviewSnaps
 				d.Item.CardTitle = item.CardTitle
 				d.Item.QuestionPreview = item.QuestionPreview
 			}
-			if !item.Stale && !projFailed {
-				d.Resolved = false
-				d.blockerCleared = false
-			}
+			d.Resolved = false
+			d.blockerCleared = false
 			if item.Blocker != nil {
 				d.Item.Blocker = item.Blocker
 			}
 			if item.Review != nil {
 				d.Item.Review = item.Review
 			}
-			d.Stale = item.Stale || projFailed
+			d.Stale = false
 		}
 		return
 	}
@@ -671,10 +516,10 @@ func (snap *OverviewSnapshot) hasProject(id string) bool {
 // Only request-level evidence confirms resolution in that case.
 func reconcileMissingAttention(d *AttentionDetail, snap OverviewSnapshot) {
 	id := d.Item.ProjectID
-	if isFailedProject(&snap, id) || snap.AttentionUncertain || !snap.hasProject(id) {
+	if snap.AttentionUncertain || !snap.hasProject(id) {
 		d.Resolved = d.Decision != nil && strings.TrimSpace(d.Decision.Choice) != ""
 		if d.Item.Kind == AttentionBlocker {
-			d.Resolved = d.blockerCleared && !isFailedProject(&snap, id) && !snap.AttentionUncertain
+			d.Resolved = d.blockerCleared && !snap.AttentionUncertain
 		}
 		d.Stale = !d.Resolved
 		return
@@ -710,9 +555,6 @@ func mergeAttentionDetailFrame(prev *AttentionDetail, detail AttentionDetail) *A
 	}
 	if len(partialErrs) > 0 && detail.RefreshError == "" {
 		detail.RefreshError = "не удалось обновить: " + strings.Join(partialErrs, ", ") + " (показаны прежние данные)"
-	}
-	if detail.ChannelTruncated && !detail.ChannelFailed && detail.ChannelNotice == "" && prev.ChannelNotice != "" {
-		detail.ChannelNotice = ""
 	}
 	copyDetail := detail
 	return &copyDetail

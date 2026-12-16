@@ -23,71 +23,6 @@ import (
 	"github.com/lllypuk/artel/internal/store"
 )
 
-// TestPartialStatsFailurePreservesBlockedTodoAndLocalCounts covers bugs+impl-1:
-// when a project's request list succeeds while its stats fail, previously blocked
-// todo requests and rescued active rows must stay in ActiveRequests marked Stale,
-// local project question/blocker counts must be recounted, and selection must hold.
-func TestPartialStatsFailurePreservesBlockedTodoAndLocalCounts(t *testing.T) {
-	now := time.Date(2026, 12, 15, 23, 55, 0, 0, time.UTC)
-	s := NewState("http://127.0.0.1:7331")
-
-	initial := OverviewSnapshot{
-		FetchedAt: now,
-		Projects: []ProjectOverview{
-			{ID: "p-delta", Name: "Дельта", ActiveCount: 2, QuestionCount: 1, BlockerCount: 1},
-		},
-		Attention: []AttentionItem{
-			{Key: "attn:question:d1", Kind: AttentionQuestion, ProjectID: "p-delta", ProjectName: "Дельта", RequestID: "r-deep"},
-			{Key: "attn:blocker:r-todo:coordinator", Kind: AttentionBlocker, ProjectID: "p-delta", ProjectName: "Дельта", RequestID: "r-todo", Participant: "coordinator"},
-		},
-		ActiveRequests: []RequestRow{
-			{Key: "req:r-todo", ProjectID: "p-delta", ProjectName: "Дельта", RequestID: "r-todo", Goal: "Blocked todo", State: "todo", DisplayState: "Заблокирован", ActiveBlockers: 1},
-			{Key: "req:r-deep", ProjectID: "p-delta", ProjectName: "Дельта", RequestID: "r-deep", Goal: "Rescued past 400", State: "in_progress", DisplayState: "Ждёт ответа", OpenQuestions: 1},
-		},
-		TotalQuestions: 1,
-		TotalBlockers:  1,
-	}
-	s.ApplySnapshot(initial, nil)
-	s.SelectedKey = "req:r-todo"
-
-	// Request list succeeded (only returning r-todo as plain todo, without r-deep past 400),
-	// while ProjectMetrics failed (FailedProjectIDs has p-delta, RequestsFailedProjectIDs is empty).
-	next := OverviewSnapshot{
-		FetchedAt: now.Add(2 * time.Second),
-		Projects: []ProjectOverview{
-			{ID: "p-delta", Name: "Дельта", QueuedCount: 1, MetricsFailed: true},
-		},
-		QueuedRequests: []RequestRow{
-			{Key: "req:r-todo", ProjectID: "p-delta", ProjectName: "Дельта", RequestID: "r-todo", Goal: "Blocked todo", State: "todo", DisplayState: "В очереди"},
-		},
-		AttentionUncertain:       true,
-		IncompleteMetrics:        true,
-		FailedProjectIDs:         map[string]bool{"p-delta": true},
-		RequestsFailedProjectIDs: map[string]bool{},
-		PartialWarnings:          []string{"Дельта: метрики/внимание недоступны"},
-	}
-	s.ApplySnapshot(next, nil)
-
-	if s.SelectedKey != "req:r-todo" {
-		t.Fatalf("selection jumped on partial stats failure: got %q", s.SelectedKey)
-	}
-	if len(s.Snapshot.QueuedRequests) != 0 {
-		t.Fatalf("blocked todo must not be demoted to QueuedRequests: %+v", s.Snapshot.QueuedRequests)
-	}
-	if len(s.Snapshot.ActiveRequests) != 2 {
-		t.Fatalf("expected both blocked todo and rescued active row retained, got %+v", s.Snapshot.ActiveRequests)
-	}
-	for _, r := range s.Snapshot.ActiveRequests {
-		if !r.Stale {
-			t.Fatalf("expected retained active row %s marked Stale", r.RequestID)
-		}
-	}
-	p := s.Snapshot.Projects[0]
-	if p.QuestionCount != 1 || p.BlockerCount != 1 || p.ActiveCount != 2 {
-		t.Fatalf("local project counters were not recounted on stats-only failure: %+v", p)
-	}
-}
-
 // TestOverviewPathNoFullStatsScanAndShowsActiveReview covers adversarial-1,
 // adversarial-2, and adversarial-3: FetchOverview uses GET /v1/overview without
 // calling full-history /v1/stats/projects/, surfaces active revmux reviews, and
@@ -115,7 +50,8 @@ func TestOverviewPathNoFullStatsScanAndShowsActiveReview(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		el := int64(45_000)
 		_ = json.NewEncoder(w).Encode(store.OverviewReport{
-			AsOf: "2026-12-15T20:00:00Z",
+			QueuedRequests: []store.OverviewOpenRequest{},
+			AsOf:           "2026-12-15T20:00:00Z",
 			Projects: []store.OverviewProject{
 				{ID: projID, Name: "Проект", ReviewMode: domain.ReviewModeRevmux, HasRequests: true, OpenCount: 3},
 			},
@@ -431,7 +367,8 @@ func TestOverviewBackoffAndPaginationRecoverFromOversizedPayload(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		if after == "" {
 			_ = json.NewEncoder(w).Encode(store.OverviewReport{
-				AsOf: "2026-12-15T20:00:00Z",
+				QueuedRequests: []store.OverviewOpenRequest{},
+				AsOf:           "2026-12-15T20:00:00Z",
 				Projects: []store.OverviewProject{
 					{ID: projID, Name: "Проект", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 2},
 				},
@@ -452,7 +389,8 @@ func TestOverviewBackoffAndPaginationRecoverFromOversizedPayload(t *testing.T) {
 		if after == "1:10" {
 			page2Hits.Add(1)
 			_ = json.NewEncoder(w).Encode(store.OverviewReport{
-				AsOf: "2026-12-15T20:00:01Z",
+				QueuedRequests: []store.OverviewOpenRequest{},
+				AsOf:           "2026-12-15T20:00:01Z",
 				Projects: []store.OverviewProject{
 					{ID: projID, Name: "Проект", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 2},
 				},
@@ -701,6 +639,7 @@ func TestOverviewContinuesPastExactQuestionPageBoundaryForLiveExecutor(t *testin
 		after := r.URL.Query().Get("open_after")
 		if after == "" {
 			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				QueuedRequests:     []store.OverviewOpenRequest{},
 				AsOf:               "2026-12-15T20:00:00Z",
 				Projects:           []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: store.DefaultOverviewOpenLimit + 1}},
 				OpenRequests:       page1Reqs,
@@ -719,8 +658,9 @@ func TestOverviewContinuesPastExactQuestionPageBoundaryForLiveExecutor(t *testin
 			model := "gpt-6.2-astra"
 			adapter := "codex"
 			_ = json.NewEncoder(w).Encode(store.OverviewReport{
-				AsOf:     "2026-12-15T20:00:01Z",
-				Projects: []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: store.DefaultOverviewOpenLimit + 1}},
+				QueuedRequests: []store.OverviewOpenRequest{},
+				AsOf:           "2026-12-15T20:00:01Z",
+				Projects:       []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: store.DefaultOverviewOpenLimit + 1}},
 				OpenRequests: []store.OverviewOpenRequest{{
 					ID: runReq, ProjectID: projID, Goal: "Работающий агент на 2-й странице", State: "in_progress", CreatedAt: "2026-12-15T18:00:00Z",
 					Running: &store.OverviewRunning{Participant: domain.Coordinator, Role: domain.Coordinator, TurnPhase: "running", Adapter: &adapter, ConfiguredModel: &model},
@@ -1187,6 +1127,8 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 		openMetricsHits atomic.Int32
 		doneMetricsHits atomic.Int32
 		materialBump    atomic.Int32
+		required        atomic.Bool
+		cardVersion     atomic.Int64
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1206,7 +1148,7 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 				Projects: []store.OverviewProject{{ID: projID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 1}},
 				OpenRequests: []store.OverviewOpenRequest{{
 					ID: openReq, ProjectID: projID, Goal: "Активный с блокировкой", State: "in_progress",
-					CreatedAt: since, ElapsedMS: &el, ActiveBlockers: 1,
+					CreatedAt: since, ElapsedMS: &el, ActiveBlockers: 1, ReviewRequired: required.Load(), CardVersionSum: cardVersion.Load(),
 					Usage: store.OverviewUsage{ACPTurns: turns, ActiveMS: &el},
 				}},
 				QueuedRequests: []store.OverviewOpenRequest{},
@@ -1234,13 +1176,19 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 			doneMetricsHits.Add(1)
 			_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{Flow: store.RequestFlow{State: "done"}})
 		case "/acp/v1/requests/" + openReq:
-			_ = json.NewEncoder(w).Encode(domain.Request{ID: openReq, ProjectID: projID, Goal: "Активный с блокировкой", State: "in_progress"})
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: openReq, ProjectID: projID, Goal: "Активный с блокировкой", State: "in_progress", ReviewRequired: required.Load()})
 		case "/acp/v1/requests/" + doneReq:
 			_ = json.NewEncoder(w).Encode(domain.Request{
 				ID: doneReq, ProjectID: projID, Goal: "Завершённый запрос", State: "done",
 				Result: &domain.RequestResult{Summary: "Готово", Revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 			})
-		case "/acp/v1/requests/" + openReq + "/cards", "/acp/v1/requests/" + doneReq + "/cards",
+		case "/acp/v1/requests/" + openReq + "/cards":
+			stage := "review"
+			if cardVersion.Load() > 0 {
+				stage = "testing"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []domain.RequestCard{{ID: "c1", Title: "Открытая карточка", State: stage}}})
+		case "/acp/v1/requests/" + doneReq + "/cards",
 			"/acp/v1/requests/" + openReq + "/decisions", "/acp/v1/requests/" + doneReq + "/decisions",
 			"/acp/v1/requests/" + openReq + "/reviews", "/acp/v1/requests/" + doneReq + "/reviews",
 			"/acp/v1/requests/" + openReq + "/channel", "/acp/v1/requests/" + doneReq + "/channel":
@@ -1274,8 +1222,9 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 	runDone := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	screen := &recordingScreen{w: 120, h: 40}
 	go func() {
-		runDone <- Run(ctx, client, &recordingScreen{w: 100, h: 30}, keys, nil, RunConfig{RefreshInterval: 40 * time.Millisecond})
+		runDone <- Run(ctx, client, screen, keys, nil, RunConfig{RefreshInterval: 40 * time.Millisecond})
 	}()
 
 	// 1. Wait for initial overview, open blocker (top attention item) -> exactly 1 RequestMetrics call across >=4 ticks.
@@ -1305,6 +1254,13 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 	if got := openMetricsHits.Load(); got != 3 {
 		t.Fatalf("open request kept polling RequestMetrics after material change settled: got %d want 3", got)
 	}
+
+	// A policy change and a card transition must each refresh the open view
+	// even when neither the assignment nor the ACP counters change.
+	required.Store(true)
+	waitUntil("effective review requirement", func() bool { return strings.Contains(screen.LastFrame(), "обязательно (revmux)") })
+	cardVersion.Store(1)
+	waitUntil("card changed stage", func() bool { return strings.Contains(screen.LastFrame(), cardStageRU("testing")) })
 
 	// 4. Return to main (Esc, Esc), expand Done ('c'), jump to bottom ('G'), open Done request (Enter) ->
 	//    loads once (doneMetricsHits==1), stays 1 across >=4 ticks AND across Esc + re-open!
@@ -1725,14 +1681,14 @@ func verifyBlockerLateReplyReconciliation(t *testing.T, endpoint, projID, reqID 
 		t.Fatalf("expected resolved screen after late reply:\n%s", rendered)
 	}
 
-	// Uncertain snapshot (FailedProjectIDs) + late reply with Resolved=true -> must stay Stale=true, Resolved=false.
-	st.ApplySnapshot(OverviewSnapshot{Attention: nil, FailedProjectIDs: map[string]bool{projID: true}}, nil)
+	// Uncertain snapshot (incomplete attention) + late reply with Resolved=true -> must stay Stale=true, Resolved=false.
+	st.ApplySnapshot(OverviewSnapshot{Attention: nil, AttentionUncertain: true}, nil)
 	st.ApplyAttentionDetail(AttentionDetail{Item: blockerItem, Loaded: true, Resolved: true})
 	if st.CurrentView().Attention.Resolved || !st.CurrentView().Attention.Stale {
 		t.Fatalf("uncertain project snapshot falsely marked blocker resolved: %+v", st.CurrentView().Attention)
 	}
 	if rendered := strings.Join(RenderPlainLines(st, 100, 30, time.Now()), "\n"); !strings.Contains(rendered, "Прежние данные") || strings.Contains(rendered, "Блокировка снята") {
-		t.Fatalf("expected stale screen under FailedProjectIDs:\n%s", rendered)
+		t.Fatalf("expected stale screen under incomplete attention:\n%s", rendered)
 	}
 }
 
@@ -1741,7 +1697,7 @@ func verifyBlockerLateReplyReconciliation(t *testing.T, endpoint, projID, reqID 
 //     "Блокировка снята" and stays resolved across ticks (never flipped back by FetchAttentionDetailAuto).
 //  2. A late in-flight ApplyAttentionDetail reply with Resolved=false cannot overwrite
 //     confirmed resolution against a cleared complete overview.
-//  3. Under an incomplete/uncertain overview (AttentionUncertain=true or FailedProjectIDs),
+//  3. Under an incomplete/uncertain overview (AttentionUncertain=true),
 //     ViewAttention shows "Прежние данные" (Stale=true, Resolved=false), never false "Блокировка снята".
 //  4. When a NEW real blocker for the SAME participant appears later, ViewAttention immediately
 //     shows "Активная блокировка" with the new blocker's reason and new channel notice.

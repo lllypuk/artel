@@ -15,7 +15,6 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/requestevents"
@@ -23,18 +22,15 @@ import (
 )
 
 const (
-	maxResponseBytes      = 4 * 1024 * 1024
-	httpRequestTimeout    = 8 * time.Second
-	pageSize              = 50
-	maxRequestPages       = 8
-	maxCardPages          = 8
-	maxDecisionPages      = 8
-	maxChannelPages       = 5
-	maxReviewPages        = 2
-	maxLiveRequestMetrics = 32
-	maxEventCatchupPages  = 4
-	eventCatchupPageSize  = 500
-	projectFetchWorkers   = 4
+	maxResponseBytes     = 4 * 1024 * 1024
+	httpRequestTimeout   = 8 * time.Second
+	pageSize             = 50
+	maxCardPages         = 8
+	maxDecisionPages     = 8
+	maxChannelPages      = 5
+	maxReviewPages       = 5
+	maxEventCatchupPages = 4
+	eventCatchupPageSize = 500
 )
 
 var (
@@ -63,14 +59,10 @@ type Client struct {
 	events   *requestevents.Client
 
 	mu                sync.Mutex
-	cardTitles        map[string]string
-	decisionCache     map[string]domain.RequestDecision
 	decisionPageAfter map[string]int64
 	decisionScanAfter map[string]int64
 	channelTails      map[string]*channelTailState
-	reqMetricsCache   map[string]store.RequestMetricsReport
 	doneRequestCache  map[string]RequestDetail
-	metricsRotation   int
 }
 
 // NewClient constructs a validated read-only HTTP client for a loopback arteld.
@@ -97,12 +89,9 @@ func NewClient(endpoint, token string) (*Client, error) {
 			},
 		},
 		events:            evClient,
-		cardTitles:        make(map[string]string),
-		decisionCache:     make(map[string]domain.RequestDecision),
 		decisionPageAfter: make(map[string]int64),
 		decisionScanAfter: make(map[string]int64),
 		channelTails:      make(map[string]*channelTailState),
-		reqMetricsCache:   make(map[string]store.RequestMetricsReport),
 		doneRequestCache:  make(map[string]RequestDetail),
 	}, nil
 }
@@ -201,7 +190,7 @@ type OverviewFetchParams struct {
 // GetOverview fetches one bounded page of the current-state overview via GET /v1/overview
 // without scanning closed request history.
 func (c *Client) GetOverview(ctx context.Context, p OverviewFetchParams) (store.OverviewReport, error) {
-	var rep store.OverviewReport
+	var page overviewPage
 	v := url.Values{}
 	if p.OpenLimit > 0 {
 		v.Set("open_limit", strconv.Itoa(p.OpenLimit))
@@ -225,32 +214,45 @@ func (c *Client) GetOverview(ctx context.Context, p OverviewFetchParams) (store.
 	if encoded := v.Encode(); encoded != "" {
 		path += "?" + encoded
 	}
-	err := c.getJSON(ctx, path, &rep)
-	return rep, err
+	if err := c.getJSON(ctx, path, &page); err != nil {
+		return store.OverviewReport{}, err
+	}
+	return page.report()
 }
 
-// ListProjects fetches all registered projects via GET /v1/projects.
-func (c *Client) ListProjects(ctx context.Context) ([]app.ProjectSummary, error) {
-	var resp struct {
-		Items []app.ProjectSummary `json:"items"`
-	}
-	if err := c.getJSON(ctx, "/v1/projects", &resp); err != nil {
-		return nil, err
-	}
-	if resp.Items == nil {
-		return []app.ProjectSummary{}, nil
-	}
-	return resp.Items, nil
+// Pointers distinguish required false and zero values from omitted or null
+// fields. Missing collections must never look like a clear attention list.
+type overviewPage struct {
+	store.OverviewReport
+	TotalOpenQuestions *int  `json:"total_open_questions"`
+	OpenTruncated      *bool `json:"open_truncated"`
+	AttentionTruncated *bool `json:"attention_truncated"`
+	ActiveTruncated    *bool `json:"active_truncated"`
+	QuestionsTruncated *bool `json:"questions_truncated"`
+	QueuedTruncated    *bool `json:"queued_truncated"`
+	DoneTruncated      *bool `json:"done_truncated"`
 }
 
-// ProjectMetrics fetches live and summary metrics for one project.
-func (c *Client) ProjectMetrics(ctx context.Context, projectID string) (store.ProjectMetricsReport, error) {
-	var rep store.ProjectMetricsReport
-	if !isCanonicalUUID(projectID) {
-		return rep, fmt.Errorf("%w: invalid project id", ErrUnavailable)
+func (p overviewPage) report() (store.OverviewReport, error) {
+	r := p.OverviewReport
+	if _, err := time.Parse(time.RFC3339Nano, r.AsOf); err != nil {
+		return store.OverviewReport{}, fmt.Errorf("%w: invalid overview timestamp", ErrUnavailable)
 	}
-	err := c.getJSON(ctx, "/v1/stats/projects/"+projectID, &rep)
-	return rep, err
+	if r.Projects == nil || r.OpenRequests == nil || r.QueuedRequests == nil ||
+		r.DoneRequests == nil || r.OpenQuestions == nil || r.Blockers == nil ||
+		p.TotalOpenQuestions == nil || *p.TotalOpenQuestions < 0 ||
+		p.OpenTruncated == nil || p.AttentionTruncated == nil || p.ActiveTruncated == nil ||
+		p.QuestionsTruncated == nil || p.QueuedTruncated == nil || p.DoneTruncated == nil {
+		return store.OverviewReport{}, fmt.Errorf("%w: incomplete overview", ErrUnavailable)
+	}
+	r.TotalOpenQuestions = *p.TotalOpenQuestions
+	r.OpenTruncated = *p.OpenTruncated
+	r.AttentionTruncated = *p.AttentionTruncated
+	r.ActiveTruncated = *p.ActiveTruncated
+	r.QuestionsTruncated = *p.QuestionsTruncated
+	r.QueuedTruncated = *p.QueuedTruncated
+	r.DoneTruncated = *p.DoneTruncated
+	return r, nil
 }
 
 // RequestMetrics fetches live and summary metrics for one request.
@@ -273,55 +275,17 @@ func (c *Client) GetRequest(ctx context.Context, requestID string) (domain.Reque
 	return req, err
 }
 
-// GetCard fetches one card record by ID and updates the title cache.
-func (c *Client) GetCard(ctx context.Context, requestID, cardID string) (domain.RequestCard, error) {
-	var card domain.RequestCard
-	if !isCanonicalUUID(requestID) || !isCanonicalUUID(cardID) {
-		return card, fmt.Errorf("%w: invalid card id", ErrUnavailable)
-	}
-	err := c.getJSON(ctx, "/acp/v1/requests/"+requestID+"/cards/"+cardID, &card)
-	if err == nil && card.Title != "" {
-		c.setCardTitle(requestID, cardID, card.Title)
-	}
-	return card, err
-}
-
-func (c *Client) cachedCardTitle(requestID, cardID string) (string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	t, ok := c.cardTitles[requestID+"\x00"+cardID]
-	return t, ok
-}
-
-func (c *Client) setCardTitle(requestID, cardID, title string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.cardTitles) > 2048 {
-		c.cardTitles = make(map[string]string)
-	}
-	c.cardTitles[requestID+"\x00"+cardID] = title
-}
-
-func (c *Client) cachedDecision(requestID, decisionID string) (domain.RequestDecision, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	d, ok := c.decisionCache[requestID+"\x00"+decisionID]
-	return d, ok
-}
-
 func (c *Client) cacheDecision(d domain.RequestDecision, pageAfter int64) {
 	if d.RequestID == "" || d.ID == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.decisionCache) > 1024 {
-		c.decisionCache = make(map[string]domain.RequestDecision)
+	if len(c.decisionPageAfter) > 1024 {
 		c.decisionPageAfter = make(map[string]int64)
 		c.decisionScanAfter = make(map[string]int64)
 	}
 	key := d.RequestID + "\x00" + d.ID
-	c.decisionCache[key] = d
 	if pageAfter >= 0 {
 		c.decisionPageAfter[key] = pageAfter
 	}
@@ -349,33 +313,6 @@ func (c *Client) setDecisionScanAfter(requestID string, after int64) {
 	c.decisionScanAfter[requestID] = after
 }
 
-func (c *Client) cachedRequestMetrics(requestID string) (store.RequestMetricsReport, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	rep, ok := c.reqMetricsCache[requestID]
-	return rep, ok
-}
-
-func (c *Client) setRequestMetricsCache(requestID string, rep store.RequestMetricsReport) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.reqMetricsCache) > 512 {
-		c.reqMetricsCache = make(map[string]store.RequestMetricsReport)
-	}
-	c.reqMetricsCache[requestID] = rep
-}
-
-func (c *Client) nextMetricsRotation(total, budget int) int {
-	if total <= budget || budget <= 0 {
-		return 0
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	start := c.metricsRotation % total
-	c.metricsRotation = (start + budget) % total
-	return start
-}
-
 func (c *Client) getPagedWithBackoff(ctx context.Context, buildPath func(limit int) string, out any) error {
 	limit := pageSize
 	for {
@@ -385,42 +322,6 @@ func (c *Client) getPagedWithBackoff(ctx context.Context, buildPath func(limit i
 		}
 		limit = max(1, limit/2)
 	}
-}
-
-// ListRequestsBounded fetches up to maxRequestPages pages of requests for a project.
-func (c *Client) ListRequestsBounded(ctx context.Context, projectID string) ([]domain.Request, bool, error) {
-	if !isCanonicalUUID(projectID) {
-		return nil, false, fmt.Errorf("%w: invalid project id", ErrUnavailable)
-	}
-	var all []domain.Request
-	var after int64
-	for pageNum := 0; pageNum < maxRequestPages; pageNum++ {
-		var page struct {
-			Items     []domain.Request `json:"items"`
-			NextAfter int64            `json:"next_after"`
-		}
-		err := c.getPagedWithBackoff(ctx, func(limit int) string {
-			v := url.Values{}
-			v.Set("project_id", projectID)
-			v.Set("limit", strconv.Itoa(limit))
-			if after > 0 {
-				v.Set("after", strconv.FormatInt(after, 10))
-			}
-			return "/acp/v1/requests?" + v.Encode()
-		}, &page)
-		if err != nil {
-			return nil, false, err
-		}
-		all = append(all, page.Items...)
-		if page.NextAfter <= 0 {
-			return all, false, nil
-		}
-		if page.NextAfter <= after {
-			return all, true, nil
-		}
-		after = page.NextAfter
-	}
-	return all, true, nil
 }
 
 // ListCardsBounded fetches up to maxCardPages pages of cards for a request.
@@ -445,11 +346,6 @@ func (c *Client) ListCardsBounded(ctx context.Context, requestID string) ([]doma
 		}, &page)
 		if err != nil {
 			return nil, false, err
-		}
-		for _, card := range page.Items {
-			if card.Title != "" {
-				c.setCardTitle(requestID, card.ID, card.Title)
-			}
 		}
 		all = append(all, page.Items...)
 		if page.NextAfter <= 0 {

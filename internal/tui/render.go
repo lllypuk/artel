@@ -366,9 +366,6 @@ func formatAttentionLine(item AttentionItem, selected bool, width int) styledLin
 	}
 	dur := FormatDurationMS(item.ElapsedMS)
 	right := " · " + dur
-	if item.Stale {
-		right += " (прежние)"
-	}
 	leftBase := fmt.Sprintf("%s%s [%s] ", prefix, tag, item.ProjectName)
 	avail := width - DisplayWidth(leftBase) - DisplayWidth(right)
 	if avail < 10 {
@@ -412,9 +409,6 @@ func renderProjectsStrip(s *State, width int) []styledLine {
 }
 
 func formatProjectStripEntry(p ProjectOverview, doneTruncated bool) (string, bool) {
-	if p.RequestsFailed && p.ActiveCount == 0 && p.QueuedCount == 0 && p.DoneCount == 0 {
-		return fmt.Sprintf("%s (ошибка)", p.Name), false
-	}
 	if p.Empty {
 		return fmt.Sprintf("%s (пуст)", p.Name), true
 	}
@@ -446,9 +440,6 @@ func formatProjectStripEntry(p ProjectOverview, doneTruncated bool) (string, boo
 		default:
 			flags = append(flags, "есть заверш.")
 		}
-	}
-	if p.MetricsFailed {
-		flags = append(flags, "метрики н/д")
 	}
 	return fmt.Sprintf("%s (%s)", p.Name, strings.Join(flags, ", ")), false
 }
@@ -533,9 +524,6 @@ func formatActiveRequestLines(r RequestRow, selected bool, width int) []styledLi
 		prefix = "> "
 	}
 	stateBadge := "[" + r.DisplayState + "]"
-	if r.Stale {
-		stateBadge = "[" + r.DisplayState + " · прежние]"
-	}
 	right := " " + stateBadge
 	leftHead := fmt.Sprintf("%s[%s] ", prefix, r.ProjectName)
 	avail := width - DisplayWidth(leftHead) - DisplayWidth(right)

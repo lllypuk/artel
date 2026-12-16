@@ -3,16 +3,15 @@ package tui
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -94,51 +93,18 @@ func (fx *testFixtureServer) handle(w http.ResponseWriter, r *http.Request) {
 
 func (fx *testFixtureServer) route(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
-	case "/v1/projects":
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"items": []app.ProjectSummary{
-				{ID: testProjID, Name: "БольшойПроект", RootPath: "/tmp/p", ReviewMode: domain.ReviewModeCoordinator, Version: 1},
-			},
-		})
-	case "/acp/v1/requests":
-		n := fx.listPages.Add(1)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"items": []domain.Request{
-				{ID: testDoneReqID, ProjectID: testProjID, Goal: fmt.Sprintf("Старый запрос %d", n), State: "done", CreatedAt: "2026-12-15T10:00:00Z"},
-			},
-			"next_after": int64(n * 50),
-		})
-	case "/acp/v1/requests/" + testLiveReqID:
-		_ = json.NewEncoder(w).Encode(domain.Request{
-			ID: testLiveReqID, ProjectID: testProjID, Goal: "Живая разработка после истории", State: "in_progress", CreatedAt: "2026-12-15T20:00:00Z",
-		})
-	case "/v1/stats/projects/" + testProjID:
-		el := int64(12_000)
-		model := "gemini-pro"
-		adapter := "agy"
-		_ = json.NewEncoder(w).Encode(store.ProjectMetricsReport{
-			ProjectID: testProjID,
-			Window:    store.MetricsWindow{AsOf: "2026-12-15T20:00:12Z"},
-			Live: store.LiveMetrics{
-				Running: []store.LiveRunningItem{{
-					ProjectID: testProjID, RequestID: testLiveReqID, Participant: domain.Coordinator,
-					Role: domain.Coordinator, RequestState: "in_progress", TurnPhase: "running",
-					Adapter: &adapter, ConfiguredModel: &model, ElapsedMS: &el,
-				}},
-			},
-		})
-	case "/v1/stats/requests/" + testLiveReqID:
-		el := int64(12_000)
-		_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
-			ProjectID: testProjID,
-			RequestID: testLiveReqID,
-			Window:    store.MetricsWindow{AsOf: "2026-12-15T20:00:12Z"},
-			Flow:      store.RequestFlow{State: "in_progress", OpenElapsedMS: &el},
-			Usage: store.UsageMetrics{
-				ACPTurns:    1,
-				TotalTokens: store.UsageCounter{Total: nil, MissingTurns: 1, TotalTurns: 1},
-			},
-		})
+	case "/v1/overview":
+		fx.listPages.Add(1)
+		rep := store.OverviewReport{
+			AsOf:           "2026-12-15T20:00:12Z",
+			Projects:       []store.OverviewProject{{ID: testProjID, Name: "БольшойПроект", HasRequests: true, OpenCount: 1}},
+			OpenRequests:   []store.OverviewOpenRequest{{ID: testLiveReqID, ProjectID: testProjID, Goal: "Живая разработка после истории", State: "in_progress", Usage: store.OverviewUsage{ACPTurns: 1, MissingTurns: 1}}},
+			QueuedRequests: []store.OverviewOpenRequest{},
+			OpenQuestions:  []store.OverviewQuestion{}, Blockers: []store.OverviewBlocker{},
+			DoneRequests:  []store.OverviewDoneRequest{{ID: testDoneReqID, ProjectID: testProjID, Goal: "Старый запрос", State: "done"}},
+			DoneTruncated: true,
+		}
+		_ = json.NewEncoder(w).Encode(rep)
 	case "/acp/v1/events":
 		_ = json.NewEncoder(w).Encode(store.RequestEventPage{
 			InstanceID: testInstID,
@@ -173,7 +139,7 @@ func waitForScreenSubstr(t *testing.T, screen *fakeScreen, substr string) {
 
 // TestClientReadOnlyBoundedAndRecovery verifies:
 // 1. Only GET requests are ever sent (strictly read-only).
-// 2. Unbounded request pagination is capped (<= maxRequestPages) while live requests are still rescued by ID.
+// 2. Truncated done history does not obscure live requests.
 // 3. Bearer token secret never appears in rendered frames or errors.
 // 4. Temporary outage triggers disconnect banner and auto-recovers on next refresh while restoring terminal on exit.
 func TestClientReadOnlyBoundedAndRecovery(t *testing.T) {
@@ -193,8 +159,8 @@ func TestClientReadOnlyBoundedAndRecovery(t *testing.T) {
 	if fx.nonGetCount.Load() != 0 {
 		t.Fatalf("expected 0 non-GET requests, got %d", fx.nonGetCount.Load())
 	}
-	if fx.listPages.Load() != maxRequestPages {
-		t.Fatalf("expected pagination bounded at %d pages, got %d", maxRequestPages, fx.listPages.Load())
+	if fx.listPages.Load() != 1 {
+		t.Fatalf("expected one overview read, got %d", fx.listPages.Load())
 	}
 	if !snap.HistoryTruncated {
 		t.Fatal("expected HistoryTruncated=true when pagination hit bound")
@@ -247,5 +213,88 @@ func TestClientReadOnlyBoundedAndRecovery(t *testing.T) {
 	}
 	if fx.nonGetCount.Load() != 0 {
 		t.Fatalf("expected strictly GET requests during Run, got %d writes", fx.nonGetCount.Load())
+	}
+}
+
+func TestIncompleteOverviewKeepsAttention(t *testing.T) {
+	valid := store.OverviewReport{
+		AsOf:         "2026-12-15T20:00:12Z",
+		Projects:     []store.OverviewProject{{ID: testProjID, Name: "Альфа"}},
+		OpenRequests: []store.OverviewOpenRequest{}, QueuedRequests: []store.OverviewOpenRequest{},
+		DoneRequests: []store.OverviewDoneRequest{}, OpenQuestions: []store.OverviewQuestion{}, Blockers: []store.OverviewBlocker{},
+	}
+	encoded, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"null", "open_questions", "blockers", "queued_requests", "attention_truncated", "total_open_questions", "as_of", "done_truncated"} {
+		t.Run(field, func(t *testing.T) {
+			var payload map[string]any
+			if err := json.Unmarshal(encoded, &payload); err != nil {
+				t.Fatal(err)
+			}
+			switch field {
+			case "null":
+				payload = nil
+			case "blockers", "attention_truncated":
+				payload[field] = nil
+			case "open_questions":
+				payload[field] = map[string]any{}
+			default:
+				delete(payload, field)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(payload) }))
+			defer srv.Close()
+			client, err := NewClient(srv.URL, testSecretToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			st := NewState(srv.URL)
+			st.ApplySnapshot(makeSampleSnapshot(), nil)
+			st.HandleKey(Key{Code: KeyEnter}, 25)
+			st.ApplySnapshot(client.FetchOverview(t.Context()))
+			if st.Status != StatusDisconnected || st.CurrentView().Attention.Resolved || st.Snapshot.TotalQuestions == 0 {
+				t.Fatal("invalid overview cleared pending attention or looked fresh")
+			}
+		})
+	}
+}
+
+func TestReviewHistoryTail(t *testing.T) {
+	for _, rounds := range []int{3, 5, 6} {
+		t.Run(strconv.Itoa(rounds), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				enc := json.NewEncoder(w)
+				switch r.URL.Path {
+				case "/acp/v1/requests/" + testLiveReqID:
+					_ = enc.Encode(domain.Request{ID: testLiveReqID, State: "in_progress"})
+				case "/acp/v1/requests/" + testLiveReqID + "/reviews":
+					after, _ := strconv.Atoi(r.URL.Query().Get("after"))
+					next := after + 1
+					if next >= rounds {
+						next = 0
+					}
+					_ = enc.Encode(map[string]any{"items": []domain.RequestReview{{Round: after + 1}}, "next_after": next})
+				default:
+					_ = enc.Encode(map[string]any{"items": []any{}})
+				}
+			}))
+			defer srv.Close()
+			client, err := NewClient(srv.URL, testSecretToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			att := client.FetchAttentionDetail(t.Context(), AttentionItem{Kind: AttentionBlocker, RequestID: testLiveReqID})
+			req := client.FetchRequestDetail(t.Context(), testLiveReqID, "")
+			if rounds > 5 {
+				if !req.HistoryClipped || !att.HistoryClipped || att.LatestReview != nil || len(req.Reviews) > 0 {
+					t.Fatal("clipped prefix used as latest review")
+				}
+			} else if att.LatestReview == nil || att.LatestReview.Round != rounds || len(req.Reviews) == 0 || req.Reviews[len(req.Reviews)-1].Round != rounds {
+				t.Fatalf("latest review should be round %d", rounds)
+			}
+		})
 	}
 }

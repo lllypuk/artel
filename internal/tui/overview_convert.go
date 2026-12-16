@@ -42,16 +42,14 @@ func (c *Client) redactRequest(req domain.Request) domain.Request {
 
 func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSnapshot {
 	snap := OverviewSnapshot{
-		FetchedAt:                time.Now(),
-		ServerAsOf:               rep.AsOf,
-		Projects:                 make([]ProjectOverview, 0, len(rep.Projects)),
-		QueuedTruncated:          rep.QueuedTruncated,
-		DoneTruncated:            rep.DoneTruncated,
-		HistoryTruncated:         rep.OpenTruncated || rep.QueuedTruncated || rep.DoneTruncated,
-		AttentionUncertain:       rep.AttentionTruncated || rep.QuestionsTruncated,
-		IncompleteMetrics:        rep.ActiveTruncated,
-		FailedProjectIDs:         make(map[string]bool),
-		RequestsFailedProjectIDs: make(map[string]bool),
+		FetchedAt:          time.Now(),
+		ServerAsOf:         rep.AsOf,
+		Projects:           make([]ProjectOverview, 0, len(rep.Projects)),
+		QueuedTruncated:    rep.QueuedTruncated,
+		DoneTruncated:      rep.DoneTruncated,
+		HistoryTruncated:   rep.OpenTruncated || rep.QueuedTruncated || rep.DoneTruncated,
+		AttentionUncertain: rep.AttentionTruncated || rep.QuestionsTruncated,
+		IncompleteMetrics:  rep.ActiveTruncated,
 	}
 	if rep.AttentionTruncated || rep.QuestionsTruncated {
 		snap.PartialWarnings = append(snap.PartialWarnings, "показана часть вопросов и блокировок")
@@ -292,6 +290,8 @@ func (c *Client) overviewOpenRequestToRow(
 		DurationIncomplete: r.Usage.UnknownDurationTurns > 0,
 		OpenQuestions:      r.OpenQuestions,
 		ActiveBlockers:     r.ActiveBlockers,
+		ReviewRequired:     r.ReviewRequired,
+		CardVersionSum:     r.CardVersionSum,
 		CardsTotal:         r.CardsTotal,
 		CardsDone:          r.CardsDone,
 		ACPTurns:           r.Usage.ACPTurns,

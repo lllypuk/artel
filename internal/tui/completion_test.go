@@ -14,7 +14,7 @@ import (
 )
 
 func TestCompletionRefresh(t *testing.T) {
-	for _, scenario := range []string{"request unavailable", "last turn running", "child retry"} {
+	for _, scenario := range []string{"request unavailable", "last turn running", "child retry", "help during completion"} {
 		t.Run(scenario, func(t *testing.T) {
 			const id = "22222222-2222-4222-8222-222222222222"
 			var requests, metrics atomic.Int32
@@ -66,6 +66,9 @@ func TestCompletionRefresh(t *testing.T) {
 			if scenario == "child retry" {
 				r.detailFingerprints["req:"+id] = requestMaterialFingerprint(snap, id)
 			}
+			if scenario == "help during completion" {
+				cancelCompletionInHelp(t, &r, snap)
+			}
 			for range 3 {
 				if err := r.handleOverviewResult(overviewResult{snap: snap}); err != nil {
 					t.Fatal(err)
@@ -88,6 +91,35 @@ func TestCompletionRefresh(t *testing.T) {
 				t.Fatal("settled metrics were not cached")
 			}
 		})
+	}
+}
+
+// Exercise the real key path while the completion response is still in the queue.
+func cancelCompletionInHelp(t *testing.T, r *runner, snap OverviewSnapshot) {
+	t.Helper()
+	if err := r.handleOverviewResult(overviewResult{snap: snap}); err != nil {
+		t.Fatal(err)
+	}
+	var late detailResult
+	select {
+	case late = <-r.detailCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing initial response")
+	}
+	if _, err := r.handleKeyEvent(Key{Code: KeyRune, Rune: '?'}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.handleOverviewResult(overviewResult{snap: snap}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.handleDetailResult(late); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.handleKeyEvent(Key{Code: KeyEsc}); err != nil {
+		t.Fatal(err)
+	}
+	if d := r.state.CurrentView().Request; d == nil || d.Request.State != "in_progress" {
+		t.Fatal("cancelled result applied")
 	}
 }
 

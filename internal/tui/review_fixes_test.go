@@ -12,28 +12,26 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
 
 // TestPartialFailureRetentionAndDetailSequencing protects against:
 // 1. First-load partial HTTP failure claiming there are no questions/blockers.
-// 2. Subsequent partial project failure dropping known attention items or falsely
+// 2. Subsequent HTTP failure dropping known attention items or falsely
 // marking an open question/blocker Resolved.
 // 3. Transient detail refresh error wiping already-loaded question or request cards.
 // 4. Out-of-order detail fetch results overwriting a newer recorded answer.
 func TestPartialFailureRetentionAndDetailSequencing(t *testing.T) {
 	now := time.Date(2026, 12, 15, 23, 55, 0, 0, time.UTC)
 
-	// 1. First load where a project failed stats -> must NOT say "Вопросов владельцу и блокировок нет."
+	// 1. First load with incomplete attention -> must NOT say "Вопросов владельцу и блокировок нет."
 	s0 := NewState("http://127.0.0.1:7331")
 	s0.ApplySnapshot(OverviewSnapshot{
 		FetchedAt:          now,
-		Projects:           []ProjectOverview{{ID: "p2", Name: "Бета", MetricsFailed: true}},
+		Projects:           []ProjectOverview{{ID: "p2", Name: "Бета"}},
 		AttentionUncertain: true,
 		IncompleteMetrics:  true,
-		FailedProjectIDs:   map[string]bool{"p2": true},
 		PartialWarnings:    []string{"Бета: метрики/внимание недоступны"},
 	}, nil)
 	firstText := strings.Join(RenderPlainLines(s0, 96, 20, now), "\n")
@@ -44,7 +42,7 @@ func TestPartialFailureRetentionAndDetailSequencing(t *testing.T) {
 		t.Fatalf("expected visible PartialWarnings and uncertain attention state:\n%s", firstText)
 	}
 
-	// 2. Healthy load followed by partial 503 on project p2 -> preserve attention and do NOT mark Resolved.
+	// 2. Healthy load followed by HTTP 503 -> preserve attention and do NOT mark Resolved.
 	s := NewState("http://127.0.0.1:7331")
 	healthy := makeSampleSnapshot()
 	s.ApplySnapshot(healthy, nil)
@@ -67,18 +65,7 @@ func TestPartialFailureRetentionAndDetailSequencing(t *testing.T) {
 		Cards:       []domain.RequestCard{{ID: "c1", RequestID: "r2", Title: "Карточка 1", State: "development"}},
 	})
 
-	partial := OverviewSnapshot{
-		FetchedAt:                now,
-		Projects:                 []ProjectOverview{healthy.Projects[0], {ID: "p2", Name: "Бета", MetricsFailed: true, RequestsFailed: true}},
-		ActiveRequests:           []RequestRow{healthy.ActiveRequests[1]},
-		AttentionUncertain:       true,
-		IncompleteMetrics:        true,
-		FailedProjectIDs:         map[string]bool{"p2": true},
-		RequestsFailedProjectIDs: map[string]bool{"p2": true},
-		PartialWarnings:          []string{"Бета: список запросов недоступен"},
-	}
-	s.ApplySnapshot(partial, nil)
-
+	s.ApplySnapshot(OverviewSnapshot{}, ErrUnavailable)
 	if s.Snapshot.TotalQuestions != 1 || s.Snapshot.TotalBlockers != 1 {
 		t.Fatalf("partial failure dropped retained attention counts: q=%d b=%d", s.Snapshot.TotalQuestions, s.Snapshot.TotalBlockers)
 	}
@@ -86,10 +73,6 @@ func TestPartialFailureRetentionAndDetailSequencing(t *testing.T) {
 	if attnFrame.Resolved {
 		t.Fatal("partial failure falsely marked open question as Resolved")
 	}
-	if !attnFrame.Stale {
-		t.Fatal("expected open question marked Stale during project partial failure")
-	}
-
 	// Child detail fetch error must NOT wipe already-loaded Decision or Cards.
 	s.ApplyAttentionDetail(AttentionDetail{Item: healthy.Attention[0], Loaded: true, LoadError: "Не удалось загрузить данные с arteld"})
 	if s.Views[1].Attention.Decision == nil || s.Views[1].Attention.Decision.Question != "Какой режим выбрать?" || s.Views[1].Attention.RefreshError == "" {
@@ -122,127 +105,6 @@ func TestPartialFailureRetentionAndDetailSequencing(t *testing.T) {
 	}
 	if s.Views[1].Attention.Decision == nil || s.Views[1].Attention.Decision.Choice != "A" || !s.Views[1].Attention.Resolved {
 		t.Fatalf("stale out-of-order detail result overwrote answered decision: %+v", s.Views[1].Attention)
-	}
-}
-
-func newMetricsPriorityServer(projAlpha, projBeta string, alphaTodos, betaActive []domain.Request, modeManyActive *atomic.Bool) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.URL.Path == "/v1/projects":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"items": []app.ProjectSummary{
-					{ID: projAlpha, Name: "Альфа", RootPath: "/tmp/a", ReviewMode: domain.ReviewModeCoordinator, Version: 1},
-					{ID: projBeta, Name: "Бета", RootPath: "/tmp/b", ReviewMode: domain.ReviewModeCoordinator, Version: 1},
-				},
-			})
-		case r.URL.Path == "/acp/v1/requests":
-			pid := r.URL.Query().Get("project_id")
-			switch {
-			case pid == projAlpha:
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": alphaTodos, "next_after": 0})
-			case modeManyActive.Load():
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": betaActive, "next_after": 0})
-			default:
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": betaActive[:1], "next_after": 0})
-			}
-		case strings.HasPrefix(r.URL.Path, "/v1/stats/projects/"):
-			pid := strings.TrimPrefix(r.URL.Path, "/v1/stats/projects/")
-			_ = json.NewEncoder(w).Encode(store.ProjectMetricsReport{
-				ProjectID: pid,
-				Window:    store.MetricsWindow{AsOf: "2026-12-15T12:00:00Z"},
-			})
-		case strings.HasPrefix(r.URL.Path, "/v1/stats/requests/"):
-			rid := strings.TrimPrefix(r.URL.Path, "/v1/stats/requests/")
-			tok := int64(1234)
-			el := int64(5000)
-			_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
-				ProjectID: projBeta,
-				RequestID: rid,
-				Window:    store.MetricsWindow{AsOf: "2026-12-15T12:00:00Z"},
-				Flow:      store.RequestFlow{State: "in_progress", OpenElapsedMS: &el},
-				Usage: store.UsageMetrics{
-					ACPTurns:    1,
-					TotalTokens: store.UsageCounter{Total: &tok, ReportedTurns: 1, TotalTurns: 1},
-				},
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-}
-
-// TestMetricsPriorityAndAntiStarvation verifies that:
-// 1. 32 todo requests in Project Alpha never starve active requests in Project Beta.
-// 2. When active requests exceed maxLiveRequestMetrics, rotation covers all of them
-// across refreshes and marks skipped active items incomplete.
-func TestMetricsPriorityAndAntiStarvation(t *testing.T) {
-	const (
-		projAlpha = "11111111-1111-4111-8111-111111111101"
-		projBeta  = "11111111-1111-4111-8111-111111111102"
-	)
-	makeUUID := func(prefix string, idx int) string {
-		return fmt.Sprintf("%s-1111-4111-8111-%012d", prefix, idx+1)
-	}
-
-	alphaTodos := make([]domain.Request, maxLiveRequestMetrics)
-	for i := range alphaTodos {
-		alphaTodos[i] = domain.Request{
-			ID: makeUUID("aaaaaaaa", i), ProjectID: projAlpha,
-			Goal: fmt.Sprintf("Todo %d", i), State: "todo", CreatedAt: "2026-12-15T10:00:00Z",
-		}
-	}
-	betaActive := make([]domain.Request, maxLiveRequestMetrics+2)
-	for i := range betaActive {
-		betaActive[i] = domain.Request{
-			ID: makeUUID("bbbbbbbb", i), ProjectID: projBeta,
-			Goal: fmt.Sprintf("Active %d", i), State: "in_progress", CreatedAt: fmt.Sprintf("2026-12-15T11:%02d:00Z", i),
-		}
-	}
-
-	var modeManyActive atomic.Bool
-	srv := newMetricsPriorityServer(projAlpha, projBeta, alphaTodos, betaActive, &modeManyActive)
-	defer srv.Close()
-
-	client, err := NewClient(srv.URL, testSecretToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-
-	snap1, err := client.FetchOverview(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(snap1.ActiveRequests) != 1 || snap1.ActiveRequests[0].TokensTotal == nil || *snap1.ActiveRequests[0].TokensTotal != 1234 {
-		t.Fatalf("active Beta request was starved by Alpha todos: %+v", snap1.ActiveRequests)
-	}
-
-	modeManyActive.Store(true)
-	seenFresh := make(map[string]bool)
-	recordFresh := func(snap OverviewSnapshot) {
-		for _, r := range snap.ActiveRequests {
-			if r.TokensKnown && !r.TokensIncomplete {
-				seenFresh[r.RequestID] = true
-			}
-		}
-	}
-	snapA, err := client.FetchOverview(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if snapA.MetricsSkippedCount != 2 || !snapA.IncompleteMetrics {
-		t.Fatalf("expected 2 skipped active requests flagged incomplete, got skipped=%d incomplete=%v", snapA.MetricsSkippedCount, snapA.IncompleteMetrics)
-	}
-	recordFresh(snapA)
-
-	snapB, err := client.FetchOverview(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	recordFresh(snapB)
-	if len(seenFresh) != len(betaActive) {
-		t.Fatalf("expected all %d active requests to get fresh metrics across 2 rotated refreshes, got %d", len(betaActive), len(seenFresh))
 	}
 }
 

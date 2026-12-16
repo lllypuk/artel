@@ -12,10 +12,8 @@ import (
 
 const minTruncatedSecretPrefixRunes = 4
 
-// RedactSecret replaces every occurrence of a known non-empty credential — as
-// well as any credential prefix truncated at a preview ellipsis ('…') — before
-// sanitization, line wrapping, or terminal truncation so neither full tokens
-// nor boundary-sliced prefixes from overview previews can ever reach the TTY.
+// RedactSecret removes full credentials before sanitizing or wrapping. At a
+// preview ellipsis it also masks matching prefixes of at least four runes.
 func RedactSecret(raw, secret string) string {
 	if secret == "" || raw == "" {
 		return raw

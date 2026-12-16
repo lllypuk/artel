@@ -57,6 +57,7 @@ type runner struct {
 	detailSeq          uint64
 	detailInFlight     bool
 	detailTarget       string
+	loadingFingerprint string
 	detailCancel       context.CancelFunc
 	detailPending      *pendingDetailAction
 	detailFingerprints map[string]string
@@ -226,27 +227,31 @@ func (r *runner) currentFingerprintForAction(action Action) string {
 	return ""
 }
 
-func (r *runner) startDetailFetch(action Action, force, includeMetrics bool, prevMetrics *store.RequestMetricsReport, prevMetricsFailed bool) {
+// An in-flight read suppresses duplicate work, but only an accepted response
+// advances the loaded fingerprint. Cancellation leaves the old view retryable.
+func (r *runner) detailFingerprint(target string) string {
+	if r.detailInFlight && r.detailTarget == target {
+		return r.loadingFingerprint
+	}
+	return r.detailFingerprints[target]
+}
+
+func (r *runner) startDetailFetch(next pendingDetailAction) {
+	action := next.action
 	target := actionTargetKey(action)
 	if target == "" {
 		return
 	}
 	fp := r.currentFingerprintForAction(action)
 	if r.detailInFlight && r.detailTarget == target {
-		if !force && r.detailFingerprints[target] == fp {
-			// Same target with unchanged material state is already loading; avoid duplicate pending fetch.
+		if !next.force && r.loadingFingerprint == fp {
 			return
 		}
-		copyAct := action
-		prevForce := r.detailPending != nil && r.detailPending.force
-		prevInclude := r.detailPending != nil && r.detailPending.includeMetrics
-		r.detailPending = &pendingDetailAction{
-			action:            copyAct,
-			force:             force || prevForce,
-			includeMetrics:    includeMetrics || prevInclude,
-			prevMetrics:       prevMetrics,
-			prevMetricsFailed: prevMetricsFailed,
+		if r.detailPending != nil {
+			next.force = next.force || r.detailPending.force
+			next.includeMetrics = next.includeMetrics || r.detailPending.includeMetrics
 		}
+		r.detailPending = &next
 		return
 	}
 	if r.detailCancel != nil {
@@ -257,7 +262,7 @@ func (r *runner) startDetailFetch(action Action, force, includeMetrics bool, pre
 	r.detailTarget = target
 	r.detailInFlight = true
 	r.detailPending = nil
-	r.detailFingerprints[target] = fp
+	r.loadingFingerprint = fp
 	detCtx, cancel := context.WithCancel(r.ctx)
 	r.detailCancel = cancel
 
@@ -266,13 +271,13 @@ func (r *runner) startDetailFetch(action Action, force, includeMetrics bool, pre
 		item := *action.Attention
 		go func() {
 			var det AttentionDetail
-			if includeMetrics {
+			if next.includeMetrics {
 				det = r.client.FetchAttentionDetail(detCtx, item)
 			} else {
 				det = r.client.FetchAttentionDetailAuto(detCtx, item)
 			}
 			select {
-			case r.detailCh <- detailResult{seq: seq, fetchedMetrics: includeMetrics, attention: &det}:
+			case r.detailCh <- detailResult{seq: seq, attention: &det}:
 			case <-detCtx.Done():
 			}
 		}()
@@ -280,15 +285,15 @@ func (r *runner) startDetailFetch(action Action, force, includeMetrics bool, pre
 		reqID := action.RequestID
 		pName := r.state.findProjectNameByRequest(reqID)
 		var prevCopy *store.RequestMetricsReport
-		if prevMetrics != nil {
-			m := *prevMetrics
+		if next.prevMetrics != nil {
+			m := *next.prevMetrics
 			prevCopy = &m
 		}
 		opts := FetchRequestDetailOptions{
-			Force:             force,
-			IncludeMetrics:    includeMetrics,
+			Force:             next.force,
+			IncludeMetrics:    next.includeMetrics,
 			PrevMetrics:       prevCopy,
-			PrevMetricsFailed: prevMetricsFailed,
+			PrevMetricsFailed: next.prevMetricsFailed,
 		}
 		go func() {
 			det := r.client.FetchRequestDetailWithOptions(detCtx, reqID, pName, opts)
@@ -333,18 +338,18 @@ func (r *runner) refreshOpenAttentionDetail(att *AttentionDetail, manual bool) {
 	item := att.Item
 	act := Action{Kind: ActionFetchDetail, View: ViewAttention, Attention: &item}
 	if manual {
-		r.startDetailFetch(act, true, true, nil, false)
+		r.startDetailFetch(pendingDetailAction{action: act, force: true, includeMetrics: true})
 		return
 	}
 	target := actionTargetKey(act)
 	fp := attentionMaterialFingerprint(r.state.Snapshot, item)
-	fpChanged := r.detailFingerprints[target] != fp
+	fpChanged := r.detailFingerprint(target) != fp
 	if !att.Loaded && r.detailInFlight && r.detailTarget == target && !fpChanged {
 		return
 	}
 	if item.Kind == AttentionQuestion {
 		if questionNeedsAutoRefresh(att, fpChanged) {
-			r.startDetailFetch(act, false, false, nil, false)
+			r.startDetailFetch(pendingDetailAction{action: act})
 		}
 		return
 	}
@@ -354,7 +359,7 @@ func (r *runner) refreshOpenAttentionDetail(att *AttentionDetail, manual bool) {
 		return
 	}
 	if blockerNeedsAutoRecovery(att) || fpChanged {
-		r.startDetailFetch(act, false, item.BlockSource == "" || !r.state.Snapshot.hasProject(item.ProjectID), nil, false)
+		r.startDetailFetch(pendingDetailAction{action: act, includeMetrics: item.BlockSource == "" || !r.state.Snapshot.hasProject(item.ProjectID)})
 	}
 }
 
@@ -382,11 +387,11 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 	if manual {
 		delete(r.metricsRetryCount, target)
 		delete(r.metricsRetryAfter, target)
-		r.startDetailFetch(act, true, true, nil, false)
+		r.startDetailFetch(pendingDetailAction{action: act, force: true, includeMetrics: true})
 		return
 	}
 	fp := requestMaterialFingerprint(r.state.Snapshot, req.RequestID)
-	fpChanged := r.detailFingerprints[target] != fp
+	fpChanged := r.detailFingerprint(target) != fp
 	if fpChanged {
 		delete(r.metricsRetryCount, target)
 		delete(r.metricsRetryAfter, target)
@@ -404,7 +409,9 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 		// Metrics retry is backed off or exhausted and all bounded child endpoints are healthy.
 		return
 	}
-	r.startDetailFetch(act, false, wantMetrics, req.Metrics, req.MetricsFailed)
+	r.startDetailFetch(pendingDetailAction{
+		action: act, includeMetrics: wantMetrics, prevMetrics: req.Metrics, prevMetricsFailed: req.MetricsFailed,
+	})
 }
 
 func requestMaterialFingerprint(snap OverviewSnapshot, requestID string) string {
@@ -427,6 +434,7 @@ func requestMaterialFingerprint(snap OverviewSnapshot, requestID string) string 
 				row.OpenQuestions, row.ActiveBlockers, row.ReviewActive,
 				row.LatestReviewID, row.LatestReviewState, row.HasSummary,
 			)
+			fmt.Fprintf(&b, "|%t|%d", row.ReviewRequired, row.CardVersionSum)
 			break
 		}
 		if found {
@@ -438,7 +446,7 @@ func requestMaterialFingerprint(snap OverviewSnapshot, requestID string) string 
 	}
 	for _, a := range snap.Attention {
 		if a.RequestID == requestID {
-			fmt.Fprintf(&b, ";%s:%s:%s:%s:%t", a.Key, a.BlockSource, a.BlockerKind, a.Since, a.Stale)
+			fmt.Fprintf(&b, ";%s:%s:%s:%s", a.Key, a.BlockSource, a.BlockerKind, a.Since)
 		}
 	}
 	return b.String()
@@ -461,8 +469,8 @@ func attentionMaterialFingerprint(snap OverviewSnapshot, item AttentionItem) str
 			blkStop = derefString(a.Blocker.StopReason)
 			blkPhase = derefString(a.Blocker.TurnPhase)
 		}
-		return fmt.Sprintf("present|%s|%s|%s|%s|%t|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s",
-			a.Key, a.BlockSource, a.BlockerKind, a.Since, a.Stale,
+		return fmt.Sprintf("present|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s",
+			a.Key, a.BlockSource, a.BlockerKind, a.Since,
 			a.QuestionPreview, a.CardTitle,
 			revID, revState, revStop,
 			blkKind, blkOut, blkFail, blkStop, blkPhase,
@@ -471,7 +479,7 @@ func attentionMaterialFingerprint(snap OverviewSnapshot, item AttentionItem) str
 	if !snap.hasProject(item.ProjectID) {
 		return "project-missing"
 	}
-	return fmt.Sprintf("missing|%t|%t", snap.AttentionUncertain, isFailedProject(&snap, item.ProjectID))
+	return fmt.Sprintf("missing|%t", snap.AttentionUncertain)
 }
 
 func (r *runner) handleOverviewResult(res overviewResult) error {
@@ -520,13 +528,14 @@ func (r *runner) handleDetailResult(det detailResult) error {
 		r.detailCancel = nil
 	}
 	if det.attention != nil {
+		if det.attention.LoadError == "" {
+			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		}
 		r.state.ApplyAttentionDetail(*det.attention)
 	}
 	if det.request != nil {
-		// A failed GetRequest did not consume the overview change. Keep the
-		// previous detail visible and try the full refresh again next tick.
-		if det.request.LoadError != "" && det.fetchedMetrics && r.metricsRetryCount[r.detailTarget] == 0 {
-			delete(r.detailFingerprints, r.detailTarget)
+		if det.request.LoadError == "" {
+			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
 		}
 		r.recordMetricsRetryResult(det.request, det.fetchedMetrics)
 		r.state.ApplyRequestDetail(*det.request)
@@ -537,7 +546,7 @@ func (r *runner) handleDetailResult(det detailResult) error {
 	if r.detailPending != nil {
 		next := *r.detailPending
 		r.detailPending = nil
-		r.startDetailFetch(next.action, next.force, next.includeMetrics, next.prevMetrics, next.prevMetricsFailed)
+		r.startDetailFetch(next)
 	}
 	return nil
 }
@@ -553,11 +562,7 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 		r.startOverviewFetch()
 		r.refreshOpenDetail(true)
 	case ActionFetchDetail:
-		if action.View == ViewAttention {
-			r.startDetailFetch(action, true, true, nil, false)
-		} else {
-			r.startDetailFetch(action, false, true, nil, false)
-		}
+		r.startDetailFetch(pendingDetailAction{action: action, force: action.View == ViewAttention, includeMetrics: true})
 	default:
 		if r.state.CurrentView().Kind == ViewMain && prevView != ViewMain {
 			r.cancelDetailFetch()
