@@ -467,3 +467,50 @@ func TestRequestsCLIOwnerEnvDefaultsAndAgentGrantIsolation(t *testing.T) {
 		t.Fatalf("expected ARTEL_REQUEST_CREDENTIAL_FILE grant boundary (403), got %q", errEnvAgent)
 	}
 }
+
+func TestRequestsCLIPlanningConsultationCommands(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	h := newCLIReviewHarness(t)
+
+	var req domain.Request
+	if err := json.Unmarshal([]byte(h.runOwner(t, 0, "create", "--project", h.proj.ID, "--goal", "CLI consultation flow")), &req); err != nil {
+		t.Fatal(err)
+	}
+	coordFile := filepath.Join(h.priv, "coord-consult.grant")
+	h.runOwner(t, 0, "credential", "--request", req.ID, "--participant", "coordinator", "--output", coordFile)
+	h.runAgent(t, coordFile, 0, "start")
+
+	// Normal card omits consultation; --consultation sets consultation="pending".
+	directRaw := h.runAgent(t, coordFile, 0, "add-card", "--title", "Direct task")
+	if strings.Contains(directRaw, `"consultation"`) {
+		t.Fatalf("normal add-card unexpectedly emitted consultation field: %s", directRaw)
+	}
+	var card domain.RequestCard
+	consultRaw := h.runAgent(t, coordFile, 0, "add-card", "--title", "Initial plan", "--consultation")
+	if err := json.Unmarshal([]byte(consultRaw), &card); err != nil || card.Consultation != domain.CardConsultationPending {
+		t.Fatalf("expected consultation=pending card, got %s (%v)", consultRaw, err)
+	}
+	devFile := filepath.Join(h.priv, card.ID+".grant")
+	h.runOwner(t, 0, "credential", "--request", req.ID, "--participant", card.ID, "--output", devFile)
+
+	// Developer cannot start development or self-approve during consultation.
+	h.runAgent(t, devFile, 1, "move", "--card", card.ID, "--state", "development", "--expected-version", "1")
+	h.runAgent(t, devFile, 1, "approve-card", "--card", card.ID, "--expected-version", "1", "--reason", "self approve")
+
+	// Coordinator approves with revised title and reason; transitions record planned->planned.
+	approvedRaw := h.runAgent(t, coordFile, 0, "approve-card", "--card", card.ID, "--expected-version", "1",
+		"--title", "Revised plan from consultation", "--reason", "Applied developer risk recommendation")
+	var approved domain.RequestCard
+	if err := json.Unmarshal([]byte(approvedRaw), &approved); err != nil {
+		t.Fatal(err)
+	}
+	if approved.Title != "Revised plan from consultation" || approved.Consultation != domain.CardConsultationResolved || approved.Version != 2 {
+		t.Fatalf("unexpected approved card: %+v", approved)
+	}
+	trRaw := h.runOwner(t, 0, "transitions", "--request", req.ID, "--card", card.ID)
+	if !strings.Contains(trRaw, `"from":"planned","to":"planned"`) || !strings.Contains(trRaw, "Applied developer risk recommendation") {
+		t.Fatalf("expected planned->planned transition in CLI output: %s", trRaw)
+	}
+	// Developer can now start development at version 2.
+	h.runAgent(t, devFile, 0, "move", "--card", card.ID, "--state", "development", "--expected-version", "2")
+}

@@ -413,7 +413,12 @@ func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 
 func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 	switch {
-	case t.Action == "add-card", t.Actor == domain.Coordinator && (v.State == "planned" || v.State == "development"):
+	case t.Action == "add-card":
+		if v.InConsultation() {
+			return "", nil
+		}
+		return v.ID, nil
+	case t.Action == "approve-card", t.Actor == domain.Coordinator && (v.State == "planned" || v.State == "development"):
 		return v.ID, nil
 	case v.State == "review", t.Actor != domain.Coordinator && v.State != "development":
 		return domain.Coordinator, nil
@@ -439,6 +444,8 @@ type ACPAssignment struct {
 const dependenciesReady = `NOT EXISTS (SELECT 1 FROM json_each(c.record,'$.depends_on') dep JOIN request_cards dc ON dc.id=dep.value
  WHERE json_extract(dc.record,'$.state')!='done')`
 
+const cardConsultationPending = `coalesce(json_extract(c.record,'$.consultation'),'')='pending'`
+
 const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id
  JOIN projects p ON p.id=r.project_id JOIN acp_request_queue q ON q.request_id=r.id
  LEFT JOIN request_cards c ON c.request_id=r.id AND c.id=a.participant
@@ -448,7 +455,7 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
  AND (a.participant!='coordinator' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
  AND (a.participant='coordinator' OR json_extract(r.record,'$.state')='in_progress')
  AND (a.directed=1 OR (a.wake>a.consumed AND (a.participant='coordinator'
- OR (json_extract(c.record,'$.state') IN ('planned','development') AND ` + dependenciesReady + `))))`
+ OR (json_extract(c.record,'$.state') IN ('planned','development') AND NOT (` + cardConsultationPending + `) AND ` + dependenciesReady + `))))`
 
 // ClaimACP rotates requests by least recent turn. Within a request the
 // coordinator goes first, then addressed developers, then ready cards in
@@ -510,7 +517,7 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
 	result, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='running',session=?,profile_key=?,directed=0,
  setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL,
  consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=acp_assignments.request_id
- AND c.id=acp_assignments.participant AND NOT `+dependenciesReady+`) THEN consumed ELSE wake END
+ AND c.id=acp_assignments.participant AND (`+cardConsultationPending+` OR NOT `+dependenciesReady+`)) THEN consumed ELSE wake END
  WHERE request_id=? AND participant=? AND claim=? AND phase='setup'
  AND EXISTS(SELECT 1 `+eligibleACP+` AND r.id=? AND a.participant=? AND q.workspace=?)`, session, profileKey, a.RequestID, a.Participant, a.Claim, a.ProjectID, a.RequestID, a.Participant, a.Workspace)
 	if err != nil {

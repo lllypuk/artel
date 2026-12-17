@@ -5,6 +5,9 @@ package domain
 const (
 	RequestOwner = "owner"
 	Coordinator  = "coordinator"
+
+	CardConsultationPending  = "pending"
+	CardConsultationResolved = "resolved"
 )
 
 type RequestWorkspace struct {
@@ -48,14 +51,21 @@ type RequestResult struct {
 }
 
 type RequestCard struct {
-	ID        string   `json:"id"`
-	RequestID string   `json:"request_id"`
-	Title     string   `json:"title"`
-	Developer string   `json:"developer"`
-	DependsOn []string `json:"depends_on"`
-	State     string   `json:"state"`
-	Revision  string   `json:"revision"`
-	Version   int64    `json:"version"`
+	ID           string   `json:"id"`
+	RequestID    string   `json:"request_id"`
+	Title        string   `json:"title"`
+	Developer    string   `json:"developer"`
+	DependsOn    []string `json:"depends_on"`
+	State        string   `json:"state"`
+	Consultation string   `json:"consultation,omitempty"`
+	Revision     string   `json:"revision"`
+	Version      int64    `json:"version"`
+}
+
+// InConsultation reports whether the card is held in planned state for
+// pre-implementation developer consultation until the coordinator approves it.
+func (c RequestCard) InConsultation() bool {
+	return c.Consultation == CardConsultationPending
 }
 
 type CardTransition struct {

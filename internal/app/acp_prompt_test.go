@@ -63,3 +63,30 @@ func TestAssignmentPromptWiresRoleAutonomyGuidance(t *testing.T) {
 		t.Fatal("developer prompt unexpectedly includes coordinator autonomy block")
 	}
 }
+
+func TestAssignmentPromptWiresPlanningConsultationGuidance(t *testing.T) {
+	if strings.TrimSpace(coordinatorPlanningConsultationGuidance) == "" || strings.TrimSpace(developerPlanningConsultationGuidance) == "" {
+		t.Fatal("planning consultation guidance blocks must be non-empty")
+	}
+	coord := assignmentPrompt(&store.ACPAssignment{
+		RequestID:   "981db2a6-dba2-46a9-9295-2d026907590e",
+		Participant: domain.Coordinator,
+	}, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
+	dev := assignmentPrompt(&store.ACPAssignment{
+		RequestID:   "981db2a6-dba2-46a9-9295-2d026907590e",
+		Participant: "11111111-1111-4111-8111-111111111111",
+	}, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
+
+	if !strings.Contains(coord, coordinatorPlanningConsultationGuidance) {
+		t.Fatal("coordinator prompt missing planning consultation guidance block")
+	}
+	if strings.Contains(coord, developerPlanningConsultationGuidance) {
+		t.Fatal("coordinator prompt unexpectedly includes developer consultation block")
+	}
+	if !strings.Contains(dev, developerPlanningConsultationGuidance) {
+		t.Fatal("developer prompt missing planning consultation guidance block")
+	}
+	if strings.Contains(dev, coordinatorPlanningConsultationGuidance) {
+		t.Fatal("developer prompt unexpectedly includes coordinator consultation block")
+	}
+}

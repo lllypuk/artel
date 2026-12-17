@@ -209,10 +209,11 @@ type ovPickedRow struct {
 }
 
 type ovCardInfo struct {
-	version   int64
-	title     string
-	state     string
-	dependsOn []string
+	version      int64
+	title        string
+	state        string
+	consultation string
+	dependsOn    []string
 }
 
 type ovAssignment struct {
@@ -1149,7 +1150,7 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 	inSQL, args := sqlInClause(ids)
 	// #nosec G202 -- inSQL consists strictly of parameter placeholders "?,?".
 	rows, err := tx.QueryContext(ctx,
-		"SELECT request_id, id, coalesce(json_extract(record,'$.title'),''), coalesce(json_extract(record,'$.state'),''), coalesce(record -> '$.depends_on','[]'), coalesce(json_extract(record,'$.version'),0) FROM request_cards WHERE request_id IN "+inSQL,
+		"SELECT request_id, id, coalesce(json_extract(record,'$.title'),''), coalesce(json_extract(record,'$.state'),''), coalesce(json_extract(record,'$.consultation'),''), coalesce(record -> '$.depends_on','[]'), coalesce(json_extract(record,'$.version'),0) FROM request_cards WHERE request_id IN "+inSQL,
 		args...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1159,9 +1160,9 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 	totals := make(map[string]int)
 	done := make(map[string]int)
 	for rows.Next() {
-		var rid, cid, title, state, depsRaw string
+		var rid, cid, title, state, consultation, depsRaw string
 		var version int64
-		if err := rows.Scan(&rid, &cid, &title, &state, &depsRaw, &version); err != nil {
+		if err := rows.Scan(&rid, &cid, &title, &state, &consultation, &depsRaw, &version); err != nil {
 			return nil, nil, nil, err
 		}
 		var deps []string
@@ -1171,7 +1172,7 @@ func loadOverviewCards(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 		if byReq[rid] == nil {
 			byReq[rid] = make(map[string]ovCardInfo)
 		}
-		byReq[rid][cid] = ovCardInfo{title: title, state: state, dependsOn: deps, version: version}
+		byReq[rid][cid] = ovCardInfo{title: title, state: state, consultation: consultation, dependsOn: deps, version: version}
 		totals[rid]++
 		if state == "done" {
 			done[rid]++
@@ -1554,7 +1555,7 @@ func isOverviewQueued(a ovAssignment, reqState string, cards map[string]ovCardIn
 	if a.directed {
 		return true
 	}
-	if a.wake <= a.consumed || (c.state != "planned" && c.state != "development") {
+	if a.wake <= a.consumed || (c.state != "planned" && c.state != "development") || c.consultation == domain.CardConsultationPending {
 		return false
 	}
 	return cardDependenciesReady(c, cards)

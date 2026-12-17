@@ -378,3 +378,145 @@ func TestACPWakeOnCoordinatorReturnFromDoneAndIntermediate(t *testing.T) {
 	b.end(coord)
 	b.idle()
 }
+
+func assertConsultationMutateFails(t *testing.T, b workBoard, target RequestTarget, in RequestInput, label string) {
+	t.Helper()
+	if _, err := b.MutateRequest(t.Context(), target, uuid.NewV4().String(), in); err == nil {
+		t.Fatalf("expected %s to fail", label)
+	}
+}
+
+func assertConsultationCardState(t *testing.T, b workBoard, reqID, actor, cardID, wantTitle, wantConsultation string, wantVersion int64) {
+	t.Helper()
+	rawCard, err := b.ReadRequest(t.Context(), RequestTarget{Action: "card", Actor: actor, RequestID: reqID, CardID: cardID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := rawCard.(domain.RequestCard)
+	if card.State != "planned" || card.Title != wantTitle || card.Consultation != wantConsultation || card.Version != wantVersion {
+		t.Fatalf("unexpected card state: %+v", card)
+	}
+}
+
+func TestACPPlanningConsultationLifecycleRecoveryAndGuards(t *testing.T) {
+	b := board(t)
+	r := b.create()
+
+	// Turn 1: coordinator starts request and creates a card held for consultation.
+	// Creating a consultation card alone does NOT wake the developer or count as a handoff.
+	coord := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	c1 := b.act(r, "coordinator", "", "add-card", RequestInput{
+		Title:        "Initial: direct in-place write",
+		Consultation: true,
+	})
+	assertConsultationCardState(t, b, r, domain.Coordinator, c1, "Initial: direct in-place write", domain.CardConsultationPending, 1)
+	// Overview must not mark an un-addressed pending consultation card as queued.
+	ov, err := b.Overview(t.Context(), OverviewQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.QueuedRequests) != 0 {
+		t.Fatalf("expected no queued requests while coordinator holds active slot, got %+v", ov.QueuedRequests)
+	}
+
+	// Coordinator sends an addressed consultation message (goal, constraints, hypothesis, risk question).
+	b.act(r, "coordinator", "", "message", RequestInput{
+		Recipient: c1,
+		Text:      "Goal/constraints/hypothesis: direct write. Question: any persistence risks or needed stages?",
+	})
+	b.end(coord)
+
+	// Restart before developer consultation turn must keep consultation pending and developer ready via directed message.
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2: developer runs in consultation turn. Core rejects move->development and developer/owner approve-card.
+	dev := b.start(r, c1)
+	assertConsultationMutateFails(t, b, RequestTarget{Action: "move", Actor: c1, RequestID: r, CardID: c1}, RequestInput{
+		State: "development", ExpectedVersion: 1,
+	}, "planned->development while consultation is pending")
+	for _, actor := range []string{c1, domain.RequestOwner} {
+		assertConsultationMutateFails(t, b, RequestTarget{Action: "approve-card", Actor: actor, RequestID: r, CardID: c1}, RequestInput{
+			ExpectedVersion: 1, Reason: "unauthorized approval",
+		}, actor+" approve-card")
+	}
+	// Developer replies via channel without moving card or committing code; turn ends cleanly without blocking.
+	b.act(r, c1, "", "message", RequestInput{
+		Recipient: domain.Coordinator,
+		Text:      "Risk found: add prerequisite schema card and switch to atomic rename.",
+	})
+	b.end(dev)
+
+	// Restart after developer reply must wake only coordinator (never re-claim developer prematurely).
+	if err := b.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 3: coordinator inspects reply, adds prerequisite card c0, validates approve-card guards,
+	// updates c1 title & depends_on=[c0], and approves c1 for development.
+	coord = b.start(r, "coordinator")
+	c0 := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Prerequisite: atomic helper"})
+	cDep := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Follow-up after c1", DependsOn: []string{c1}})
+	assertConsultationMutateFails(t, b, RequestTarget{Action: "approve-card", Actor: domain.Coordinator, RequestID: r, CardID: c1}, RequestInput{
+		ExpectedVersion: 1, Reason: "   ",
+	}, "blank reason")
+	assertConsultationMutateFails(t, b, RequestTarget{Action: "approve-card", Actor: domain.Coordinator, RequestID: r, CardID: c1}, RequestInput{
+		ExpectedVersion: 1, Reason: "self dep", DependsOn: []string{c1},
+	}, "self-dependency")
+	assertConsultationMutateFails(t, b, RequestTarget{Action: "approve-card", Actor: domain.Coordinator, RequestID: r, CardID: c0}, RequestInput{
+		ExpectedVersion: 1, Reason: "not consulted",
+	}, "approve-card on non-consulted card")
+	assertConsultationMutateFails(t, b, RequestTarget{Action: "approve-card", Actor: domain.Coordinator, RequestID: r, CardID: c1}, RequestInput{
+		ExpectedVersion: 1, Reason: "cycle", DependsOn: []string{cDep},
+	}, "circular dependency")
+
+	b.act(r, "coordinator", c1, "approve-card", RequestInput{
+		ExpectedVersion: 1,
+		Title:           "Revised: atomic rename using helper",
+		DependsOn:       []string{c0},
+		Reason:          "Incorporated developer risk finding: split prerequisite helper and switched to atomic rename",
+	})
+	assertConsultationMutateFails(t, b, RequestTarget{Action: "approve-card", Actor: domain.Coordinator, RequestID: r, CardID: c1}, RequestInput{
+		ExpectedVersion: 2, Reason: "duplicate approval",
+	}, "re-approval of resolved card")
+	b.end(coord)
+
+	// Because c1 now depends on c0, c0 must be claimed first (c1 stays waiting on dependency).
+	completeCard := func(cardID string, startVer int64, rev string) {
+		d := b.start(r, cardID)
+		b.act(r, cardID, cardID, "move", RequestInput{State: "development", ExpectedVersion: startVer})
+		b.act(r, cardID, cardID, "move", RequestInput{State: "review", ExpectedVersion: startVer + 1, Revision: rev})
+		b.end(d)
+		c := b.start(r, "coordinator")
+		b.act(r, "coordinator", cardID, "move", RequestInput{State: "done", ExpectedVersion: startVer + 2, Reason: "verified"})
+		b.end(c)
+	}
+	completeCard(c0, 1, strings.Repeat("1", 40))
+
+	// Once c0 is done, c1 automatically wakes for development at version 2 with resolved consultation.
+	assertConsultationCardState(t, b, r, c1, c1, "Revised: atomic rename using helper", domain.CardConsultationResolved, 2)
+	completeCard(c1, 2, strings.Repeat("2", 40))
+	completeCard(cDep, 1, strings.Repeat("3", 40))
+
+	coord = b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "close", RequestInput{
+		Revision:     strings.Repeat("3", 40),
+		Verification: "all cards verified",
+		Summary:      "Completed planned consultation workflow",
+		CardVersions: []string{c0 + "@4", c1 + "@5", cDep + "@4"},
+	})
+	b.end(coord)
+	b.idle()
+
+	// Verify RequestMetrics reports zero rework returns and zero owner help.
+	rm, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: time.Now().UTC()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rm.Quality.ReworkReturns != 0 || rm.Autonomy.OwnerDecisionsAsked != 0 ||
+		rm.Autonomy.CompletedWithoutRecordedOwnerHelp == nil || !*rm.Autonomy.CompletedWithoutRecordedOwnerHelp {
+		t.Fatalf("unexpected request metrics: quality=%+v autonomy=%+v", rm.Quality, rm.Autonomy)
+	}
+}

@@ -36,6 +36,7 @@ type RequestInput struct {
 	Goal            string                       `json:"goal,omitempty"`
 	Title           string                       `json:"title,omitempty"`
 	DependsOn       []string                     `json:"depends_on,omitempty"`
+	Consultation    bool                         `json:"consultation,omitempty"`
 	State           string                       `json:"state,omitempty"`
 	ExpectedVersion int64                        `json:"expected_version,omitempty"`
 	Revision        string                       `json:"revision,omitempty"`
@@ -155,7 +156,7 @@ func (t *requestTx) authorize() error {
 
 func (t *requestTx) authorizeAction() error {
 	switch t.Action {
-	case "start", "close", "request-review", "add-card", "ask":
+	case "start", "close", "request-review", "add-card", "approve-card", "ask":
 		if t.Actor != domain.Coordinator {
 			return requestDenied()
 		}
@@ -239,14 +240,24 @@ type RequestCommitGuard struct {
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
+	var hash string
+	if target.Action == "approve-card" && in.DependsOn != nil && len(in.DependsOn) == 0 {
+		hash = observerHash(struct {
+			Target         RequestTarget
+			Input          RequestInput
+			ClearDependsOn bool
+		}{target, in, true})
+	} else {
+		hash = observerHash(struct {
+			Target RequestTarget
+			Input  RequestInput
+		}{target, in})
+	}
 	return Mutation{
 		Key:    key,
 		Method: "ACP",
 		Path:   target.Action,
-		Hash: observerHash(struct {
-			Target RequestTarget
-			Input  RequestInput
-		}{target, in}),
+		Hash:   hash,
 	}
 }
 
@@ -586,6 +597,8 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 		return t.requestReview(in, guard)
 	case "add-card":
 		return t.addCard(in)
+	case "approve-card":
+		return t.approveCard(in)
 	case "move":
 		return t.move(in)
 	case "ask":
@@ -760,6 +773,65 @@ func (t *requestTx) verifiedCards(in RequestInput) ([]domain.VerifiedCard, error
 	return cards, nil
 }
 
+func (t *requestTx) validateCardDependencies(cardID string, dependsOn []string) error {
+	if len(dependsOn) > 100 {
+		return domain.Invalid("invalid title or dependencies")
+	}
+	seen := map[string]bool{}
+	for _, id := range dependsOn {
+		if !observerUUID(id) || seen[id] {
+			return domain.Invalid("invalid or duplicate dependency")
+		}
+		if id == cardID {
+			return domain.Conflict("circular card dependency")
+		}
+		seen[id] = true
+		if _, err := t.card(id); err != nil {
+			return err
+		}
+	}
+	if cardID == "" || len(dependsOn) == 0 {
+		return nil
+	}
+	rows, err := t.tx.QueryContext(t.ctx, "SELECT id, record FROM request_cards WHERE request_id=?", t.RequestID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	depsByCard := map[string][]string{}
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return err
+		}
+		var card domain.RequestCard
+		if err := json.Unmarshal(raw, &card); err != nil {
+			return err
+		}
+		depsByCard[id] = card.DependsOn
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	depsByCard[cardID] = dependsOn
+	visited := map[string]bool{}
+	queue := append([]string{}, dependsOn...)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == cardID {
+			return domain.Conflict("circular card dependency")
+		}
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		queue = append(queue, depsByCard[cur]...)
+	}
+	return nil
+}
+
 func (t *requestTx) addCard(in RequestInput) (any, error) {
 	active, err := t.hasActiveReview()
 	if err != nil {
@@ -768,21 +840,27 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 	if active {
 		return nil, domain.Conflict("request review is in progress")
 	}
-	if !validResultText(in.Title, 1024, true) || len(in.DependsOn) > 100 {
+	if !validResultText(in.Title, 1024, true) {
 		return nil, domain.Invalid("invalid title or dependencies")
 	}
-	seen := map[string]bool{}
-	for _, id := range in.DependsOn {
-		if !observerUUID(id) || seen[id] {
-			return nil, domain.Invalid("invalid or duplicate dependency")
-		}
-		seen[id] = true
-		if _, err := t.card(id); err != nil {
-			return nil, err
-		}
+	if err := t.validateCardDependencies("", in.DependsOn); err != nil {
+		return nil, err
 	}
 	id := uuid.NewV4().String()
-	c := domain.RequestCard{ID: id, RequestID: t.RequestID, Developer: id, Title: in.Title, State: "planned", Version: 1, DependsOn: append([]string{}, in.DependsOn...)}
+	consultation := ""
+	if in.Consultation {
+		consultation = domain.CardConsultationPending
+	}
+	c := domain.RequestCard{
+		ID:           id,
+		RequestID:    t.RequestID,
+		Developer:    id,
+		Title:        in.Title,
+		State:        "planned",
+		Consultation: consultation,
+		Version:      1,
+		DependsOn:    append([]string{}, in.DependsOn...),
+	}
 	hasCreatedAt, err := hasColumn(t.ctx, t.tx, "request_cards", "created_at")
 	if err != nil {
 		return nil, err
@@ -791,6 +869,64 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 		return c, t.write("INSERT INTO request_cards(record,id,request_id,created_at) VALUES(?,?,?,?)", c, id, t.RequestID, t.now)
 	}
 	return c, t.write("INSERT INTO request_cards(record,id,request_id) VALUES(?,?,?)", c, id, t.RequestID)
+}
+
+func (t *requestTx) approveCard(in RequestInput) (any, error) {
+	active, err := t.hasActiveReview()
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		return nil, domain.Conflict("request review is in progress")
+	}
+	c, err := t.card(t.CardID)
+	if err != nil {
+		return nil, err
+	}
+	if err := domain.CheckVersion(in.ExpectedVersion, c.Version); err != nil {
+		return nil, err
+	}
+	if c.State != "planned" {
+		return nil, domain.Conflict("only planned cards can be approved")
+	}
+	if !c.InConsultation() {
+		return nil, domain.Conflict("card is not awaiting planning consultation")
+	}
+	if !validResultText(in.Reason, 4096, true) {
+		return nil, domain.Invalid("approval reason required")
+	}
+	if in.Title != "" {
+		if !validResultText(in.Title, 1024, true) {
+			return nil, domain.Invalid("invalid title")
+		}
+		c.Title = in.Title
+	}
+	if in.DependsOn != nil {
+		if err := t.validateCardDependencies(c.ID, in.DependsOn); err != nil {
+			return nil, err
+		}
+		c.DependsOn = append([]string{}, in.DependsOn...)
+	}
+	c.Consultation = domain.CardConsultationResolved
+	c.Version++
+	if err = t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID); err != nil {
+		return nil, err
+	}
+	change := domain.CardTransition{
+		RequestID: t.RequestID,
+		CardID:    c.ID,
+		From:      "planned",
+		To:        "planned",
+		Revision:  "",
+		Version:   c.Version,
+		Author:    t.Actor,
+		Reason:    in.Reason,
+		CreatedAt: t.now,
+	}
+	if err = t.write("INSERT INTO request_transitions(record,request_id,card_id) VALUES(?,?,?)", change, t.RequestID, c.ID); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 func (t *requestTx) validateMove(c domain.RequestCard, in RequestInput) error {
@@ -808,6 +944,9 @@ func (t *requestTx) validateMove(c domain.RequestCard, in RequestInput) error {
 	}
 	if err := validateMoveRevision(c, in); err != nil {
 		return err
+	}
+	if c.InConsultation() {
+		return domain.Conflict("card requires coordinator approval after planning consultation")
 	}
 	if t.Actor == domain.Coordinator && in.State == "development" {
 		return nil

@@ -598,7 +598,7 @@ func isAssignmentQueued(
 	if !ok {
 		return false
 	}
-	workReady := (c.State == "planned" || c.State == "development") && cardDepsDone(c, ds)
+	workReady := (c.State == "planned" || c.State == "development") && c.Consultation != domain.CardConsultationPending && cardDepsDone(c, ds)
 	return a.Directed || (a.Wake > a.Consumed && workReady)
 }
 
@@ -818,7 +818,7 @@ func earliestDeveloperWorkWake(a loadedAssignment, req loadedRequest, c loadedCa
 			found = true
 		}
 	}
-	if consumedAt == nil || a.Consumed == 0 {
+	if c.Consultation == "" && (consumedAt == nil || a.Consumed == 0) {
 		if c.CreatedAt == nil {
 			return time.Time{}, false
 		}
@@ -826,7 +826,7 @@ func earliestDeveloperWorkWake(a loadedAssignment, req loadedRequest, c loadedCa
 	}
 	for _, tr := range ds.transitions[c.ID] {
 		if tr.Author == domain.Coordinator && (tr.To == "planned" || tr.To == "development") {
-			consider(tr.CreatedAt, false)
+			consider(tr.CreatedAt, c.Consultation == domain.CardConsultationResolved && a.Consumed == 0 && tr.From == "planned" && tr.To == "planned")
 		}
 	}
 	if !found {

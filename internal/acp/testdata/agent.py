@@ -523,6 +523,79 @@ def autonomy_pilot(request, cards, messages):
         "--expected-version", str(moved["version"]), "--revision", rev)
 
 
+def planning_consultation_pilot(request, cards, messages):
+    goal = request["goal"]
+    decisions = cli("decisions")["items"]
+
+    if role == "coordinator":
+        if request["state"] == "todo":
+            cli("start")
+            card = cli("add-card", "--title", "Initial plan: direct in-place persistence", "--consultation")
+            assert card["state"] == "planned" and card["consultation"] == "pending" and card["version"] == 1, card
+            cli("message", "--recipient", card["id"], "--text",
+                "Goal: safe local config persistence. Constraints: preserve README.txt base. "
+                "Assumption: direct in-place write is sufficient. "
+                "Question: inspect repository and report risks, stages, dependencies or verification checks before implementation.")
+            return
+
+        card, = cards
+        if card["state"] == "planned" and card.get("consultation") == "pending":
+            assert any(
+                m["author"] == card["id"] and m["recipient"] == "coordinator" and "atomic temp-file rename" in m["text"]
+                for m in messages
+            ), messages
+            approved = cli(
+                "approve-card",
+                "--card", card["id"],
+                "--expected-version", str(card["version"]),
+                "--title", "Revised plan: atomic temp-file rename persistence with fsync check",
+                "--reason", "Adopted developer risk finding from README.txt inspection: switched from in-place write to atomic temp-file rename with fsync check",
+            )
+            assert approved["state"] == "planned" and approved["consultation"] == "resolved" and approved["version"] == 2, approved
+            return
+
+        assert card["state"] == "review" and card.get("consultation") == "resolved" and decisions == [], (card, decisions)
+        rev = card["revision"]
+        content = subprocess.check_output(["git", "show", f"{rev}:planning-consult.txt"], text=True)
+        assert content == "strategy=atomic_temp_rename\ncheck=fsync_verified\n", repr(content)
+        cli("move", "--card", card["id"], "--state", "done",
+            "--expected-version", str(card["version"]),
+            "--reason", "Verified revised atomic temp-file rename persistence")
+        cli("close", "--revision", rev,
+            "--verification", f"verified revised atomic persistence at {rev}",
+            "--summary", "Consulted developer before implementation, revised card to atomic temp-file rename with fsync check, and verified the committed change.")
+        return
+
+    card = cli("card", "--card", role)
+    if card.get("consultation") == "pending":
+        assert card["state"] == "planned" and card["version"] == 1, card
+        assert Path("README.txt").read_text(encoding="utf-8") == "base\n"
+        assert any(m["author"] == "coordinator" and m["recipient"] == role for m in messages), messages
+        # Core must block premature development start and developer self-approval during consultation.
+        cli_expect_fail("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
+        cli_expect_fail("approve-card", "--card", role, "--expected-version", str(card["version"]), "--reason", "self approve")
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == request["workspace"]["base_revision"]
+        cli("message", "--recipient", "coordinator", "--text",
+            "Inspected README.txt in repo: direct in-place write risks partial corruption on interruption. "
+            "Proposal: switch card plan to atomic temp-file rename with fsync verification check; single card is sufficient.")
+        return
+
+    assert card["state"] == "planned" and card.get("consultation") == "resolved" and card["version"] == 2, card
+    assert "atomic temp-file rename" in card["title"], card
+    transitions = cli("transitions", "--card", role)["items"]
+    assert len(transitions) == 1 and transitions[0]["from"] == "planned" and transitions[0]["to"] == "planned", transitions
+    assert transitions[0]["author"] == "coordinator" and "atomic temp-file rename" in transitions[0]["reason"], transitions
+    moved = cli("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
+    filename = "planning-consult.txt"
+    Path(filename).write_text("strategy=atomic_temp_rename\ncheck=fsync_verified\n", encoding="utf-8")
+    subprocess.run(["git", "add", filename], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", f"implement {filename}", "--", filename], check=True)
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    cli("move", "--card", role, "--state", "review",
+        "--expected-version", str(moved["version"]), "--revision", rev)
+
+
 def pilot():
     request = cli("show")
     Path("fixture-goal").write_text(request["goal"], encoding="utf-8")
@@ -531,6 +604,9 @@ def pilot():
     acceptance = mode == "acceptance"
     if acceptance and request["goal"].startswith("Autonomy "):
         autonomy_pilot(request, cards, messages)
+        return
+    if acceptance and request["goal"].startswith("Planning consult:"):
+        planning_consultation_pilot(request, cards, messages)
         return
     if acceptance and request["goal"].startswith("Worktree "):
         worktree_pilot(request, cards, messages)

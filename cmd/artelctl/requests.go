@@ -32,9 +32,10 @@ var requestCommands = map[string]requestCommand{
 	"review":         {"GET", "/{request}/reviews/{review}", ""},
 	"result":         {"GET", "/{request}/result", ""},
 	"credential":     {"GET", "/{request}/credentials/{participant}", ""},
-	"add-card":       {"POST", "/{request}/cards", "title depends_on"},
+	"add-card":       {"POST", "/{request}/cards", "title depends_on consultation"},
 	"cards":          {"GET", "/{request}/cards", "after limit"},
 	"card":           {"GET", "/{request}/cards/{card}", ""},
+	"approve-card":   {"POST", "/{request}/cards/{card}/approve", "expected_version reason title depends_on"},
 	"move":           {"POST", "/{request}/cards/{card}/transition", "state expected_version reason revision"},
 	"transitions":    {"GET", "/{request}/cards/{card}/transitions", "after limit"},
 	"message":        {"POST", "/{request}/channel", "recipient text"},
@@ -44,7 +45,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|external-completion|credential|add-card|cards|card|move|transitions|message|channel|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|external-completion|credential|add-card|cards|card|approve-card|move|transitions|message|channel|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -63,6 +64,17 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 	}
 	if field == "options" {
 		name = "option"
+	}
+	if field == "consultation" {
+		fs.BoolFunc(name, field, func(value string) error {
+			b, err := strconv.ParseBool(value)
+			if err != nil {
+				return errors.New("boolean value required")
+			}
+			c.body[field] = b
+			return nil
+		})
+		return
 	}
 	fs.Func(name, field, func(value string) error {
 		if c.method == "GET" {

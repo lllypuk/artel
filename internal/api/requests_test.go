@@ -1090,3 +1090,94 @@ func TestClaimScopedCredentialRejectedAfterAttemptEndsOrRetries(t *testing.T) {
 		t.Fatalf("manual credential replay mismatch across Claim omission: %s vs %s", replay, startRaw)
 	}
 }
+
+func TestRequestPlanningConsultationAPIContract(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: "test-owner"}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	f.project, _, _ = gitEventProject(t, f.store)
+
+	req := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": f.project, "goal": "Complex change requiring pre-implementation planning consultation",
+	}, 200))
+	path := "/acp/v1/requests/" + req.ID
+	coord := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/coordinator", "", nil, 200))
+	f.call(coord, "POST", path+"/start", uuid.NewV4().String(), map[string]any{}, 200)
+
+	// Direct card omits consultation; consultation card sets consultation="pending".
+	direct := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewV4().String(), map[string]any{
+		"title": "Direct card",
+	}, 200))
+	if direct.Consultation != "" {
+		t.Fatalf("expected direct card without consultation, got %+v", direct)
+	}
+	consult := workDecode[domain.RequestCard](t, f.call(coord, "POST", path+"/cards", uuid.NewV4().String(), map[string]any{
+		"title":        "Initial design",
+		"depends_on":   []string{direct.ID},
+		"consultation": true,
+	}, 200))
+	if consult.State != "planned" || consult.Consultation != domain.CardConsultationPending || consult.Version != 1 {
+		t.Fatalf("unexpected consultation card: %+v", consult)
+	}
+	dev := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/"+consult.ID, "", nil, 200))
+
+	// Developer cannot start development while consultation is pending, and neither developer nor owner can approve.
+	f.call(dev, "POST", path+"/cards/"+consult.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 1,
+	}, 409)
+	f.call(dev, "POST", path+"/cards/"+consult.ID+"/approve", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "reason": "self approve",
+	}, 403)
+	f.call(f.owner, "POST", path+"/cards/"+consult.ID+"/approve", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "reason": "owner approve",
+	}, 403)
+
+	// Coordinator approves with updated title, clearing depends_on to [] (testing empty vs omitted hash separation).
+	approveKey := uuid.NewV4().String()
+	approveRaw := f.call(coord, "POST", path+"/cards/"+consult.ID+"/approve", approveKey, map[string]any{
+		"expected_version": 1,
+		"title":            "Revised design after consultation",
+		"depends_on":       []string{},
+		"reason":           "Applied developer feedback and removed unneeded dependency",
+	}, 200)
+	approved := workDecode[domain.RequestCard](t, approveRaw)
+	if approved.Title != "Revised design after consultation" || approved.Consultation != domain.CardConsultationResolved || approved.Version != 2 || len(approved.DependsOn) != 0 {
+		t.Fatalf("unexpected approved card: %+v", approved)
+	}
+	// Exact idempotent replay succeeds; reusing key with omitted depends_on conflicts.
+	if replay := f.call(coord, "POST", path+"/cards/"+consult.ID+"/approve", approveKey, map[string]any{
+		"expected_version": 1,
+		"title":            "Revised design after consultation",
+		"depends_on":       []string{},
+		"reason":           "Applied developer feedback and removed unneeded dependency",
+	}, 200); !bytes.Equal(replay, approveRaw) {
+		t.Fatalf("approve replay mismatch: %s vs %s", replay, approveRaw)
+	}
+	f.call(coord, "POST", path+"/cards/"+consult.ID+"/approve", approveKey, map[string]any{
+		"expected_version": 1,
+		"title":            "Revised design after consultation",
+		"reason":           "Applied developer feedback and removed unneeded dependency",
+	}, 409)
+	// Second approval with new key is rejected.
+	f.call(coord, "POST", path+"/cards/"+consult.ID+"/approve", uuid.NewV4().String(), map[string]any{
+		"expected_version": 2, "reason": "duplicate",
+	}, 409)
+
+	// Transition history records planned->planned coordinator approval with reason.
+	trPage := workDecode[store.RequestPage](t, f.call(f.owner, "GET", path+"/cards/"+consult.ID+"/transitions", "", nil, 200))
+	if len(trPage.Items) != 1 {
+		t.Fatalf("expected 1 transition, got %+v", trPage)
+	}
+	tr := workDecode[domain.CardTransition](t, trPage.Items[0])
+	if tr.From != "planned" || tr.To != "planned" || tr.Author != domain.Coordinator || tr.Version != 2 || tr.Reason == "" {
+		t.Fatalf("unexpected approval transition: %+v", tr)
+	}
+
+	// Now developer can move planned -> development at version 2.
+	moved := workDecode[domain.RequestCard](t, f.call(dev, "POST", path+"/cards/"+consult.ID+"/transition", uuid.NewV4().String(), map[string]any{
+		"state": "development", "expected_version": 2,
+	}, 200))
+	if moved.State != "development" || moved.Version != 3 || moved.Consultation != domain.CardConsultationResolved {
+		t.Fatalf("unexpected moved card: %+v", moved)
+	}
+}

@@ -27,11 +27,12 @@ type loadedRequest struct {
 }
 
 type loadedCard struct {
-	ID        string
-	RequestID string
-	State     string
-	DependsOn []string
-	CreatedAt *time.Time
+	ID           string
+	RequestID    string
+	State        string
+	Consultation string
+	DependsOn    []string
+	CreatedAt    *time.Time
 }
 
 type loadedTransition struct {
@@ -377,11 +378,12 @@ func loadCardsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID str
 			return nil, err
 		}
 		out = append(out, loadedCard{
-			ID:        c.ID,
-			RequestID: c.RequestID,
-			State:     c.State,
-			DependsOn: append([]string{}, c.DependsOn...),
-			CreatedAt: createdAt,
+			ID:           c.ID,
+			RequestID:    c.RequestID,
+			State:        c.State,
+			Consultation: c.Consultation,
+			DependsOn:    append([]string{}, c.DependsOn...),
+			CreatedAt:    createdAt,
 		})
 	}
 	return out, rows.Err()

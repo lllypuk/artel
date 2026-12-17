@@ -571,7 +571,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         direct_res = self.wait(direct_req, lambda: self.cli("result", "--request", direct_req)["result"])
         self.wait_idle(direct_req)
         direct_card, = self.items("cards", direct_req)
-        assert direct_card["state"] == "done"
+        assert direct_card["state"] == "done" and direct_card.get("consultation") is None, direct_card
         assert self.items("decisions", direct_req) == []
         assert self.turns(direct_req) == ["coordinator", direct_card["id"], "coordinator"]
         direct_msgs = self.items("channel", direct_req)
@@ -625,6 +625,46 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert choice_stats["autonomy"]["owner_decisions_asked"] == 1
         assert choice_stats["autonomy"]["owner_decisions_answered"] == 1
         assert choice_stats["autonomy"]["owner_decisions_open_at_end"] == 0
+        assert self.git("rev-parse", "HEAD").strip() == self.base_head
+        assert self.git("status", "--porcelain") == ""
+
+    def verify_planning_consultation(self):
+        # Complex request: coordinator selectively holds a planned card for consultation,
+        # developer inspects repo without starting development (core rejects move->development),
+        # replies via channel without false block, coordinator revises the card decision and
+        # approves implementation via approve-card, then developer implements the revised plan.
+        req = self.submit("Planning consult: safe local config persistence with risk check")
+        res = self.wait(req, lambda: self.cli("result", "--request", req)["result"])
+        self.wait_idle(req)
+        card, = self.items("cards", req)
+        assert card["state"] == "done", card
+        assert card["consultation"] == "resolved", card
+        assert card["title"] == "Revised plan: atomic temp-file rename persistence with fsync check", card
+        assert self.items("decisions", req) == []
+        assert self.turns(req) == ["coordinator", card["id"], "coordinator", card["id"], "coordinator"]
+        msgs = self.items("channel", req)
+        assert len(msgs) == 2, msgs
+        assert msgs[0]["author"] == "coordinator" and msgs[0]["recipient"] == card["id"]
+        assert msgs[1]["author"] == card["id"] and msgs[1]["recipient"] == "coordinator"
+        assert "atomic temp-file rename" in msgs[1]["text"]
+        hist = self.items("transitions", req, "--card", card["id"])
+        assert [(t["from"], t["to"], t["author"]) for t in hist] == [
+            ("planned", "planned", "coordinator"),
+            ("planned", "development", card["id"]),
+            ("development", "review", card["id"]),
+            ("review", "done", "coordinator"),
+        ], hist
+        assert "atomic temp-file rename" in hist[0]["reason"], hist[0]
+        rev = res["revision"]
+        assert self.git("show", f"{rev}:planning-consult.txt") == (
+            "strategy=atomic_temp_rename\ncheck=fsync_verified\n"
+        )
+        stats = self.stats("request", "--request", req)
+        assert stats["autonomy"]["owner_decisions_asked"] == 0
+        assert stats["autonomy"]["owner_messages"] == 0
+        assert stats["autonomy"]["completed_without_recorded_owner_help"] is True
+        assert stats["quality"]["rework_returns"] == 0
+        assert stats["reliability"]["blocked_turns"] == 0
         assert self.git("rev-parse", "HEAD").strip() == self.base_head
         assert self.git("status", "--porcelain") == ""
 
@@ -1446,6 +1486,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             assert self.verify(request, "orchard") == submitted["revision"]
             self.owner_questions()
             self.verify_coordinator_autonomy()
+            self.verify_planning_consultation()
             state = self.start_worktree_interleaving()
         with self.daemon():
             loss = self.finish_worktree_interleaving_and_trigger_loss(state)
