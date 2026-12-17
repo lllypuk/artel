@@ -216,6 +216,10 @@ type AgentGroupStats struct {
 	Effort      EffortMetric       `json:"effort"`
 	Reliability ReliabilityMetrics `json:"reliability"`
 	Usage       UsageMetrics       `json:"usage"`
+	// ReliabilityExported says whether the saved group carried the block and
+	// failure counters of its own turns. It is filled by UnmarshalJSON; a
+	// group built in memory has it false until set.
+	ReliabilityExported bool `json:"-"`
 }
 
 // AgentTotals mirrors store.AgentTotals.
@@ -332,6 +336,25 @@ type RequestMetricsReport struct {
 	Usage              UsageMetrics           `json:"usage"`
 	Cards              []RequestCardSummary   `json:"cards"`
 	Agents             []AgentGroupStats      `json:"agents"`
+	// Present says which result fields the saved report carries. It is filled
+	// by UnmarshalJSON; a report built in memory has none until set.
+	Present RequestPresence `json:"-"`
+}
+
+// RequestPresence says which result fields a saved request report carries.
+// A report may leave a field out, and its zero value is then not a
+// measurement. The loader accepts such reports; results read from a missing
+// field stay unknown.
+type RequestPresence struct {
+	// State: flow.state was exported.
+	State bool
+	// BlockedCount: live.counts.blocked_requests was exported. Without it an
+	// open request cannot be told apart from a blocked one.
+	BlockedCount bool
+	// OwnerHelp: the autonomy counters of owner help were exported.
+	OwnerHelp bool
+	// Reliability: the reliability counters of blocks and failures were exported.
+	Reliability bool
 }
 
 // CardMetricsReport mirrors store.CardMetricsReport.
@@ -756,7 +779,13 @@ type RequestAnalysis struct {
 	// ModelAttribution says whether a role ran several groups
 	// (ModelAttribution* constants).
 	ModelAttribution string `json:"model_attribution"`
-	Note             string `json:"note,omitempty"`
+	// StateKnown, OwnerHelpKnown and BlocksFailuresKnown say whether the saved
+	// reports carried the fields that these request results are read from.
+	// A false flag makes the result unknown for this request, never zero.
+	StateKnown          bool   `json:"state_known"`
+	OwnerHelpKnown      bool   `json:"owner_help_known"`
+	BlocksFailuresKnown bool   `json:"blocks_failures_known"`
+	Note                string `json:"note,omitempty"`
 }
 
 // RoleSnapshot holds per-role figures for one request.
@@ -839,19 +868,18 @@ const (
 	ModelOutcomesUnavailable = "unavailable"
 )
 
-// How total_tokens relates to the separately reported token counters of one
-// group (ModelBreakdown.TotalComposition). The values are arithmetic over
-// saved aggregates with full turn coverage, not adapter documentation.
+// How total_tokens compares numerically with the separately reported token
+// counters of one group (ModelBreakdown.TotalComposition). The values compare
+// saved aggregates that are known for every turn. They observe numbers and
+// prove nothing about how an adapter defines its counters.
 const (
 	TotalCompositionUnknown = "unknown"
-	// TotalCompositionSum: total equals the sum of the reported counters, so
-	// they are parts of it and are never added to it again.
-	TotalCompositionSum = "sum_of_reported_parts"
-	// TotalCompositionLarger: total exceeds the sum of the reported counters.
-	TotalCompositionLarger = "larger_than_reported_parts"
-	// TotalCompositionOverlapping: the reported counters sum to more than total,
-	// so they overlap each other and must not be added up.
-	TotalCompositionOverlapping = "overlapping_reported_parts"
+	// TotalCompositionEqual: total equals the sum of the reported counters.
+	TotalCompositionEqual = "equal_to_reported_sum"
+	// TotalCompositionAbove: total exceeds the sum of the reported counters.
+	TotalCompositionAbove = "above_reported_sum"
+	// TotalCompositionBelow: the reported counters sum to more than total.
+	TotalCompositionBelow = "below_reported_sum"
 )
 
 // ModelBreakdown aggregates contribution by (role, adapter, profile_key, model, level).
@@ -865,11 +893,16 @@ type ModelBreakdown struct {
 	Derived         DerivedTokens      `json:"derived"`
 	Effort          EffortMetric       `json:"effort"`
 	Reliability     ReliabilityMetrics `json:"reliability"`
+	// ReliabilityExported says whether every merged group carried the block
+	// and failure counters of its own turns. Without it the zeros of
+	// reliability are no measurement.
+	ReliabilityExported bool `json:"reliability_exported"`
 	// Requests links the spend above to the unique requests this group ran in
 	// and sums their observed results.
 	Requests ModelRequestOutcomes `json:"requests"`
-	// TotalComposition relates total_tokens to the separately reported token
-	// counters (TotalComposition* constants). No token count is derived from it.
+	// TotalComposition compares total_tokens numerically with the separately
+	// reported token counters (TotalComposition* constants). No token count is
+	// derived from it and it is not a statement about the adapter.
 	TotalComposition string `json:"total_composition"`
 }
 

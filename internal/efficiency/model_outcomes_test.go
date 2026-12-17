@@ -297,8 +297,8 @@ func assertCacheGroupSpend(t *testing.T, cache efficiency.ModelBreakdown) {
 	if len(cache.Usage.Cost.ByCurrency) != 0 || cache.Usage.Cost.ReportedTurns != 0 {
 		t.Errorf("cost shown without data: %+v", cache.Usage.Cost)
 	}
-	if cache.TotalComposition != efficiency.TotalCompositionSum {
-		t.Errorf("total = input + output + cache reads must be reported as their sum, got %q", cache.TotalComposition)
+	if cache.TotalComposition != efficiency.TotalCompositionEqual {
+		t.Errorf("total = input + output + cache reads must be reported as numerically equal to their sum, got %q", cache.TotalComposition)
 	}
 }
 
@@ -339,7 +339,7 @@ func assertCoordinatorModels(t *testing.T, rep *efficiency.AnalysisReport) {
 		ro.BlocksFailures.FailedRequests != 1 || ro.BlocksFailures.FailedTurns != 1 || ownFailures(coord.Reliability) != 0 {
 		t.Errorf("request failures belong to the request, not to this group's turns: %+v own=%+v", ro, coord.Reliability)
 	}
-	if coord.TotalComposition != efficiency.TotalCompositionLarger {
+	if coord.TotalComposition != efficiency.TotalCompositionAbove {
 		t.Errorf("total above the sum of reported counters = %q", coord.TotalComposition)
 	}
 	next := findModel(t, rep, "coordinator", "gpt-next")
@@ -394,7 +394,7 @@ func assertModelSectionText(t *testing.T, rep *efficiency.AnalysisReport, text s
 		"запросов: 2 (в 1 — с другой моделью роли), ходов: 4",
 		"input: 724 037, output: 411 550, чтение кеша: 104 811 984 "+share+", запись кеша: нет данных (0/4), thought: нет данных (0/4), total: 105 947 571",
 		"стоимость: нет данных (0/4)",
-		"total равен сумме переданных счётчиков (input, output, чтение кеша)",
+		"total численно равен сумме переданных счётчиков (input, output, чтение кеша)",
 		"исходы тех же запросов (2): закрыт: 1, блокировка: 1, прочие: 0",
 		"итоговое ревью с 1-го раунда: прошло: 1, не прошло: 1, нет данных: 0",
 		"раунды revmux: 2, возвраты карточек: 1",
@@ -402,8 +402,8 @@ func assertModelSectionText(t *testing.T, rep *efficiency.AnalysisReport, text s
 		"запросов с блокировками: 1, со сбоями: 1; ходов всех ролей этих запросов: блокировки: 1, сбои: 1; собственных ходов группы: блокировки: 1, сбои: 1",
 		"атрибуция итогов: в 1 из 2 запр. роль работала с несколькими моделями: итоги этих запросов не относятся к одной модели",
 	)
-	// The comparison derives no "fresh input" and no remainder from total.
-	assertLacksAll(t, "model comparison", section, "разность", "некешированный ввод: ")
+	// The comparison derives no "fresh input" and prints no remainder per model.
+	assertLacksAll(t, "model comparison", section, "разность=", "некешированный ввод: ")
 
 	otherBlock := modelTextBlock(section, otherModelLabel)
 	assertContainsAll(t, "second developer model", otherBlock,
@@ -419,7 +419,7 @@ func assertModelSectionText(t *testing.T, rep *efficiency.AnalysisReport, text s
 	coordBlock := modelTextBlock(section, firstCoordLabel)
 	assertContainsAll(t, "coordinator group", coordBlock,
 		"запросов: 2, ходов: 5",
-		"total больше суммы переданных счётчиков (input, output, чтение кеша): часть total отдельными счётчиками не передана",
+		"total численно больше суммы переданных счётчиков (input, output, чтение кеша)",
 		"собственных ходов группы: блокировки: 0, сбои: 0",
 		"атрибуция итогов: по одной модели на роль в каждом запросе",
 	)
@@ -462,7 +462,7 @@ func assertModelSectionMarkdown(t *testing.T, rep *efficiency.AnalysisReport) {
 	cache := findModel(t, rep, "developer", "glm-5.4")
 	share := fmt.Sprintf("(%.2f%% от total)", 100**cache.Derived.CachedReadShareOfTotal)
 	assertContainsAll(t, "markdown spend", md,
-		"| Модель · адаптер · профиль · уровень | Запросов | Ходы | Активное время | input | output | Чтение кеша | Запись кеша | thought | total | Стоимость | Состав total |",
+		"| Модель · адаптер · профиль · уровень | Запросов | Ходы | Активное время | input | output | Чтение кеша | Запись кеша | thought | total | Стоимость | Total и счётчики |",
 		"| "+cacheModelLabel+" | 2 (в 1 — с другой моделью роли) | 4 | ",
 		"| 724 037 | 411 550 | 104 811 984 "+share+" | нет данных (0/4) | нет данных (0/4) | 105 947 571 | нет данных (0/4) |",
 	)
@@ -492,8 +492,8 @@ func assertModelSectionJSON(t *testing.T, rep *efficiency.AnalysisReport) {
 		`"first_round": "unknown"`,
 		`"shared_role_requests": 1`,
 		`"attribution": "mixed"`,
-		`"total_composition": "sum_of_reported_parts"`,
-		`"total_composition": "larger_than_reported_parts"`,
+		`"total_composition": "equal_to_reported_sum"`,
+		`"total_composition": "above_reported_sum"`,
 	)
 	var parsed struct {
 		Models []struct {

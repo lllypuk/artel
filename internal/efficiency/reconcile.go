@@ -415,6 +415,7 @@ func mergeRequestAgentsAcrossDisjointSlices(slices []*RequestMetricsReport) []Ag
 			acc.Usage = mergeUsage(acc.Usage, g.Usage)
 			acc.Effort = mergeEffort(acc.Effort, g.Effort, true)
 			acc.Reliability = mergeReliability(acc.Reliability, g.Reliability)
+			acc.ReliabilityExported = acc.ReliabilityExported && g.ReliabilityExported
 		}
 	}
 	out := make([]AgentGroupStats, 0, len(order))

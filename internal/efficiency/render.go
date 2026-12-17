@@ -460,6 +460,11 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 	if line := formatRequestModelsText(r); line != "" {
 		fmt.Fprintf(b, "  модели: %s\n", line)
 	}
+	// A result the reports left out reads «нет данных» for this request
+	// wherever its models are compared; say so where the request is described.
+	if missing := unexportedResults(r); missing != "" {
+		fmt.Fprintf(b, "  не выгружено: %s\n", missing)
+	}
 	if r.Effort != nil || r.Waits != nil {
 		fmt.Fprintf(b, "  время: lead_time=%s, активная работа(effort)=%s (коорд.=%s, разраб.=%s), ожидания людей=%s (owner=%s, blocked=%s, пересечение=%s)\n",
 			formatOptionalDurationMS(r.LeadTimeMS), formatEffortPtr(r.Effort),
@@ -605,7 +610,7 @@ func writeModelsSection(b *strings.Builder, report *AnalysisReport, md bool) {
 	}
 }
 
-const modelOutcomesIntro = "Сравнение проводится только внутри роли и не является рейтингом. Число без пометки известно по всем ходам группы; «неполн. k/n» — счётчик передан на k из n ходов; «нет данных» — счётчик не передан ни на одном ходу, это не ноль. total_tokens адаптер передаёт как есть, и его состав различается у адаптеров: чтение и запись кеша показаны отдельно, из total не вычитаются и к нему не прибавляются, некешированный ввод не вычисляется. Стоимость приведена только там, где адаптер её передал, по каждой валюте отдельно."
+const modelOutcomesIntro = "Сравнение проводится только внутри роли и не является рейтингом. Число без пометки известно по всем ходам группы; «неполн. k/n» — счётчик передан на k из n ходов; «нет данных» — счётчик не передан ни на одном ходу, это не ноль. total_tokens адаптер передаёт как есть, и его состав различается у адаптеров: чтение и запись кеша показаны отдельно и к total не прибавляются. Разность total − cached_read (derived.non_cached_read_remainder) — арифметическая разность двух сохранённых счётчиков, а не некешированный ввод и не стоимость. Стоимость приведена только там, где адаптер её передал, по каждой валюте отдельно."
 
 const modelOutcomesCaveat = "Исходы относятся к запросу целиком. Они показаны для каждой группы, которая работала в запросе, и не делятся между моделями и ролями, поэтому суммы нескольких групп одной роли пересекаются. Отсутствие записей о помощи владельца не доказывает отсутствие участия человека."
 
@@ -748,13 +753,13 @@ func formatBlocksFailures(m ModelBreakdown) string {
 		s += fmt.Sprintf(" (в %d запр. исходы части ходов неизвестны)", bf.IncompleteRequests)
 	}
 	s += fmt.Sprintf("; ходов всех ролей этих запросов: блокировки: %d, сбои: %d", bf.BlockedTurns, bf.FailedTurns)
-	if m.Reliability.TotalTurns > 0 {
-		s += fmt.Sprintf("; собственных ходов группы: блокировки: %d, сбои: %d", m.Reliability.BlockedTurns, failedTurns(m.Reliability))
-		if m.Reliability.OutcomesIncomplete {
-			s += " (исходы части ходов неизвестны)"
-		}
-	} else {
+	if !m.ReliabilityExported || m.Reliability.TotalTurns == 0 {
 		s += "; собственных ходов группы: нет данных"
+		return s
+	}
+	s += fmt.Sprintf("; собственных ходов группы: блокировки: %d, сбои: %d", m.Reliability.BlockedTurns, failedTurns(m.Reliability))
+	if m.Reliability.OutcomesIncomplete {
+		s += " (исходы части ходов неизвестны)"
 	}
 	return s
 }
@@ -772,35 +777,47 @@ func formatModelOutcomeAttribution(ro ModelRequestOutcomes) string {
 	}
 }
 
+// formatTotalComposition words the numeric comparison of total_tokens with
+// the separately reported counters. It states what the saved numbers show and
+// leaves open how the adapter defines its counters.
 func formatTotalComposition(m ModelBreakdown) string {
-	parts, ok := reportedTotalParts(m.Usage)
-	if !ok || len(parts) == 0 {
+	counters, ok := reportedTotalCounters(m.Usage)
+	if !ok {
 		return "не проверено: total или отдельные счётчики известны не по всем ходам либо переполнены"
 	}
-	labels := make([]string, 0, len(parts))
-	for _, p := range parts {
-		labels = append(labels, p.label)
+	if len(counters) == 0 {
+		return "не с чем сравнить: отдельные счётчики токенов не переданы"
+	}
+	labels := make([]string, 0, len(counters))
+	for _, c := range counters {
+		labels = append(labels, c.label)
 	}
 	list := strings.Join(labels, ", ")
 	switch m.TotalComposition {
-	case TotalCompositionSum:
-		return fmt.Sprintf("total равен сумме переданных счётчиков (%s): они входят в total и не прибавляются к нему", list)
-	case TotalCompositionLarger:
-		return fmt.Sprintf("total больше суммы переданных счётчиков (%s): часть total отдельными счётчиками не передана", list)
-	case TotalCompositionOverlapping:
-		return fmt.Sprintf("сумма переданных счётчиков (%s) больше total: счётчики пересекаются, складывать их нельзя", list)
+	case TotalCompositionEqual:
+		return fmt.Sprintf("total численно равен сумме переданных счётчиков (%s); это наблюдение над сохранёнными числами, а не описание состава total у адаптера", list)
+	case TotalCompositionAbove:
+		return fmt.Sprintf("total численно больше суммы переданных счётчиков (%s): чем образована остальная часть, из выгрузки не видно", list)
+	case TotalCompositionBelow:
+		return fmt.Sprintf("сумма переданных счётчиков (%s) численно больше total: счётчики могут пересекаться, складывать их нельзя", list)
 	default:
 		return "не проверено: сумма счётчиков выходит за пределы диапазона"
 	}
 }
 
 // formatModelActiveTime adds the overlap-free duration only where it is known:
-// it is not derived when a group spans several requests.
+// it is not derived when a group spans several requests. A duration known for
+// only some turns says so.
 func formatModelActiveTime(e EffortMetric) string {
+	s := formatOptionalDurationMS(e.TotalMS)
 	if e.WallClockActiveMS != nil {
-		return fmt.Sprintf("%s (без пересечений: %s)", formatOptionalDurationMS(e.TotalMS), formatDurationMS(*e.WallClockActiveMS))
+		s += fmt.Sprintf(" (без пересечений: %s)", formatDurationMS(*e.WallClockActiveMS))
 	}
-	return formatOptionalDurationMS(e.TotalMS)
+	known, unknown := intPtrVal(e.KnownDurationTurns), intPtrVal(e.UnknownDurationTurns)
+	if e.TotalMS != nil && unknown > 0 {
+		s += fmt.Sprintf(" (известно для %d из %d ходов)", known, known+unknown)
+	}
+	return s
 }
 
 func formatRequestModelsText(r RequestAnalysis) string {
@@ -817,6 +834,22 @@ func formatRequestModelsText(r RequestAnalysis) string {
 		attribution = "В роли работало несколько моделей: итоги запроса относятся ко всем им и не приписываются одной."
 	}
 	return strings.Join(parts, "; ") + ". " + attribution
+}
+
+// unexportedResults names the request results whose source fields the saved
+// reports did not carry.
+func unexportedResults(r RequestAnalysis) string {
+	var missing []string
+	if !r.StateKnown {
+		missing = append(missing, "состояние запроса (flow.state, для открытого запроса — live.counts.blocked_requests)")
+	}
+	if !r.OwnerHelpKnown {
+		missing = append(missing, "помощь владельца")
+	}
+	if !r.BlocksFailuresKnown {
+		missing = append(missing, "блокировки и сбои")
+	}
+	return strings.Join(missing, ", ")
 }
 
 func writeModelOutcomesSection(b *strings.Builder, report *AnalysisReport, md bool) {
@@ -863,7 +896,7 @@ func writeModelOutcomeTextBlock(b *strings.Builder, m ModelBreakdown) {
 		formatCounterShort(m.Usage.CachedWriteTokens), formatCounterShort(m.Usage.ThoughtTokens),
 		formatCounterShort(m.Usage.TotalTokens), formatCounterShort(m.Usage.ModelCalls))
 	fmt.Fprintf(b, "    стоимость: %s\n", formatCostInline(m.Usage.Cost))
-	fmt.Fprintf(b, "    состав total: %s\n", sanitizeInline(formatTotalComposition(m)))
+	fmt.Fprintf(b, "    total и счётчики: %s\n", sanitizeInline(formatTotalComposition(m)))
 	ro := m.Requests
 	if !ro.Known {
 		fmt.Fprintln(b, "    исходы запросов: нет данных — группа взята из проектного среза или среза stats agents без привязки к запросам")
@@ -886,7 +919,7 @@ func formatCachedReadCell(m ModelBreakdown) string {
 }
 
 func writeModelSpendMarkdown(b *strings.Builder, report *AnalysisReport, role string) {
-	fmt.Fprintln(b, "| Модель · адаптер · профиль · уровень | Запросов | Ходы | Активное время | input | output | Чтение кеша | Запись кеша | thought | total | Стоимость | Состав total |")
+	fmt.Fprintln(b, "| Модель · адаптер · профиль · уровень | Запросов | Ходы | Активное время | input | output | Чтение кеша | Запись кеша | thought | total | Стоимость | Total и счётчики |")
 	fmt.Fprintln(b, "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |")
 	for _, m := range report.Models {
 		if m.Role != role {

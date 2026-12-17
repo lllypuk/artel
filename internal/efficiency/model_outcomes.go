@@ -47,6 +47,9 @@ type modelAggregate struct {
 	breakdown *ModelBreakdown
 	requests  map[string]bool
 	linkage   string
+	// reliabilityExported holds while every merged group carried the block
+	// and failure counters of its own turns.
+	reliabilityExported bool
 }
 
 func (a *modelAggregate) addRequest(key, linkage string) {
@@ -95,6 +98,7 @@ func mergeAgentGroups(groups []AgentGroupStats) []AgentGroupStats {
 		acc.Usage = mergeUsage(acc.Usage, g.Usage)
 		acc.Effort = mergeEffort(acc.Effort, g.Effort, false)
 		acc.Reliability = mergeReliability(acc.Reliability, g.Reliability)
+		acc.ReliabilityExported = acc.ReliabilityExported && g.ReliabilityExported
 	}
 	out := make([]AgentGroupStats, 0, len(order))
 	for _, k := range order {
@@ -202,7 +206,7 @@ func modelRequestOutcomes(k modelKey, members map[string]bool, linkage string, r
 		if r.CardReturns != nil {
 			returns.add(*r.CardReturns, r.CardReturnsComplete)
 		}
-		accumulateOwnerHelp(&out.OwnerHelp, r.Autonomy)
+		accumulateOwnerHelp(&out.OwnerHelp, r)
 		accumulateBlocksFailures(&out.BlocksFailures, r)
 	}
 	switch out.SharedRoleRequests {
@@ -219,13 +223,12 @@ func modelRequestOutcomes(k modelKey, members map[string]bool, linkage string, r
 }
 
 // The functions below add the results of one request. Each result is taken
-// only from the report that measured it; an unexported one stays unknown for
-// that request instead of becoming zero.
+// only where the saved reports carried its fields; one they left out stays
+// unknown for that request instead of becoming zero.
 
-// accumulateRequestState counts the Artel state, which only a request report
-// carries.
+// accumulateRequestState counts the Artel state where it was exported.
 func accumulateRequestState(out *ModelRequestOutcomes, r *RequestAnalysis) {
-	if r.SourceKind != "stats_request" {
+	if !r.StateKnown {
 		return
 	}
 	out.StateKnownRequests++
@@ -256,31 +259,32 @@ func tallyFirstRound(c *FirstRoundCounts, result string) {
 	}
 }
 
-// accumulateOwnerHelp counts recorded owner involvement; nil autonomy means
-// the request was not exported as a report.
-func accumulateOwnerHelp(o *OwnerHelpOutcome, autonomy *RequestAutonomyMetrics) {
-	if autonomy == nil {
+// accumulateOwnerHelp counts recorded owner involvement where the saved
+// reports carried the autonomy counters of every merged window.
+func accumulateOwnerHelp(o *OwnerHelpOutcome, r *RequestAnalysis) {
+	if !r.OwnerHelpKnown || r.Autonomy == nil {
 		return
 	}
 	o.KnownRequests++
-	if autonomy.OwnerDecisionsAnswered > 0 || autonomy.OwnerMessages > 0 {
+	if r.Autonomy.OwnerDecisionsAnswered > 0 || r.Autonomy.OwnerMessages > 0 {
 		o.HelpedRequests++
 	}
-	o.DecisionsAnswered += autonomy.OwnerDecisionsAnswered
-	o.OwnerMessages += autonomy.OwnerMessages
-	o.ConfirmedRecoveries += autonomy.ConfirmedOperationalRecoveries
+	o.DecisionsAnswered += r.Autonomy.OwnerDecisionsAnswered
+	o.OwnerMessages += r.Autonomy.OwnerMessages
+	o.ConfirmedRecoveries += r.Autonomy.ConfirmedOperationalRecoveries
 }
 
 // accumulateBlocksFailures counts the blocks and failures of the whole
-// request. Only a request report covers the turns of every role; card reports
-// hold developer turns of the exported cards alone.
+// request. Only a request report covers the turns of every role, and only
+// where the saved reports carried the reliability counters of every merged
+// window; card reports hold developer turns of the exported cards alone.
 func accumulateBlocksFailures(bf *BlocksFailuresOutcome, r *RequestAnalysis) {
-	if r.SourceKind != "stats_request" || r.Reliability == nil {
+	if !r.BlocksFailuresKnown || r.Reliability == nil {
 		return
 	}
 	bf.KnownRequests++
 	failed := failedTurns(*r.Reliability)
-	if r.Reliability.BlockedTurns > 0 || r.Outcome == "блокировка" {
+	if r.Reliability.BlockedTurns > 0 || (r.StateKnown && r.Outcome == "блокировка") {
 		bf.BlockedRequests++
 	}
 	if failed > 0 {
@@ -320,12 +324,14 @@ func failedTurns(rel ReliabilityMetrics) int {
 	return rel.StalledTurns + rel.FailedStarts + rel.Timeouts + rel.Interruptions
 }
 
-type totalCounterPart struct {
+// totalCounter names one token counter that is reported separately from
+// total_tokens.
+type totalCounter struct {
 	id, label string
 	read      func(UsageMetrics) UsageCounter
 }
 
-var totalCounterParts = []totalCounterPart{
+var totalCounters = []totalCounter{
 	{"input_tokens", "input", func(u UsageMetrics) UsageCounter { return u.InputTokens }},
 	{"output_tokens", "output", func(u UsageMetrics) UsageCounter { return u.OutputTokens }},
 	{"cached_read_tokens", "чтение кеша", func(u UsageMetrics) UsageCounter { return u.CachedReadTokens }},
@@ -333,44 +339,45 @@ var totalCounterParts = []totalCounterPart{
 	{"thought_tokens", "thought", func(u UsageMetrics) UsageCounter { return u.ThoughtTokens }},
 }
 
-// reportedTotalParts returns the separately reported token counters that are
-// known for every turn of the group. It reports false when total_tokens is not
-// fully known or a counter is known for only some turns, because saved
-// aggregates then cannot be compared. A counter the adapter never reported is
-// left out rather than treated as zero.
-func reportedTotalParts(u UsageMetrics) ([]totalCounterPart, bool) {
+// reportedTotalCounters returns the separately reported token counters that
+// are known for every turn of the group. It reports false when total_tokens is
+// not fully known or a counter is known for only some turns, because saved
+// aggregates then cannot be compared. A counter that was reported on no turn
+// is left out rather than treated as zero.
+func reportedTotalCounters(u UsageMetrics) ([]totalCounter, bool) {
 	if !counterFullyReported(u.TotalTokens) {
 		return nil, false
 	}
-	parts := make([]totalCounterPart, 0, len(totalCounterParts))
-	for _, p := range totalCounterParts {
-		c := p.read(u)
-		switch {
-		case counterFullyReported(c):
-			parts = append(parts, p)
-		case c.Total == nil && c.ReportedTurns == 0 && !c.Overflow && !c.CoverageUnknown:
+	counters := make([]totalCounter, 0, len(totalCounters))
+	for _, c := range totalCounters {
+		switch reported := c.read(u); {
+		case counterFullyReported(reported):
+			counters = append(counters, c)
+		case reported.Total == nil && reported.ReportedTurns == 0 && !reported.Overflow && !reported.CoverageUnknown:
 		default:
 			return nil, false
 		}
 	}
-	return parts, true
+	return counters, true
 }
 
+// counterFullyReported requires a value for every turn of the usage.
 func counterFullyReported(c UsageCounter) bool {
 	return !c.Overflow && !c.CoverageUnknown && c.Total != nil && c.TotalTurns > 0 && c.MissingTurns == 0 && c.ReportedTurns == c.TotalTurns
 }
 
-// totalComposition compares total_tokens with the sum of its separately
-// reported counters. It derives no token count: the sum is only compared with
-// the total and then discarded.
+// totalComposition compares total_tokens numerically with the sum of its
+// separately reported counters. It derives no token count: the sum is only
+// compared with the total and then discarded. The result observes saved
+// numbers and says nothing about how the adapter defines its counters.
 func totalComposition(u UsageMetrics) string {
-	parts, ok := reportedTotalParts(u)
-	if !ok || len(parts) == 0 {
+	counters, ok := reportedTotalCounters(u)
+	if !ok || len(counters) == 0 {
 		return TotalCompositionUnknown
 	}
 	var sum int64
-	for _, p := range parts {
-		next, over := addInt64Checked(sum, *p.read(u).Total)
+	for _, c := range counters {
+		next, over := addInt64Checked(sum, *c.read(u).Total)
 		if over {
 			return TotalCompositionUnknown
 		}
@@ -378,10 +385,10 @@ func totalComposition(u UsageMetrics) string {
 	}
 	switch total := *u.TotalTokens.Total; {
 	case sum == total:
-		return TotalCompositionSum
+		return TotalCompositionEqual
 	case sum < total:
-		return TotalCompositionLarger
+		return TotalCompositionAbove
 	default:
-		return TotalCompositionOverlapping
+		return TotalCompositionBelow
 	}
 }

@@ -640,6 +640,9 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 	var agents []AgentGroupStats
 	var cards []CardAnalysis
 	var winCopy MetricsWindow
+	// A result summed over several windows is known only when every window
+	// carried its fields; a merged zero may hide a section left out.
+	ownerHelpKnown, blocksKnown := true, true
 
 	if len(slices) > 0 {
 		usage = emptyUsage(0)
@@ -652,6 +655,8 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 			effort = mergeRoleEffort(effort, sl.Effort, true)
 			waits = mergeWaitSum(waits, sl.Waits)
 			reliability = mergeReliability(reliability, snapshotReliability(sl.Reliability, sl.Window, primary.Window))
+			ownerHelpKnown = ownerHelpKnown && sl.Present.OwnerHelp
+			blocksKnown = blocksKnown && sl.Present.Reliability
 		}
 		// Outstanding assignments are a snapshot, not an interval count.
 		waits.UnknownBlockIntervals = latest.Waits.UnknownBlockIntervals
@@ -676,6 +681,7 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 			cards = append(cards, cardSummaryToAnalysis(c))
 		}
 		winCopy = primary.Window
+		ownerHelpKnown, blocksKnown = primary.Present.OwnerHelp, primary.Present.Reliability
 	}
 
 	b.models, b.modelLinkage = agents, ModelLinkageRequest
@@ -724,11 +730,24 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		TransitionCount:       trCount,
 		ReturnTransitions:     trReturns,
 		TransitionsIncomplete: trIncomplete,
+		StateKnown:            requestStateKnown(primary),
+		OwnerHelpKnown:        ownerHelpKnown,
+		BlocksFailuresKnown:   blocksKnown,
 	}
 	if covered && ra.UsageComplete {
 		ra.DevTokenShare = roleShareRatio(devUsage.TotalTokens, usage.TotalTokens)
 	}
 	return ra
+}
+
+// requestStateKnown reports whether the selected snapshot carries the fields
+// that the request state is read from: flow.state, and for an open request
+// the live blocked count, unless the window ended in the past.
+func requestStateKnown(primary *RequestMetricsReport) bool {
+	if !primary.Present.State {
+		return false
+	}
+	return primary.Flow.State == "done" || primary.Present.BlockedCount || isHistoricalWindow(primary.Window)
 }
 
 // reconcileRequestWindows selects a snapshot, additive periods and attribution
@@ -1867,12 +1886,16 @@ func (s *analysisState) aggregateModels(report *AnalysisReport) {
 				},
 				requests: make(map[string]bool),
 			}
+			// The counters of the group's own turns are known only while
+			// every merged group exported them; the first one decides the start.
+			item.reliabilityExported = g.ReliabilityExported
 			agg[k] = item
 			keys = append(keys, k)
 		}
 		item.breakdown.Usage = mergeUsage(item.breakdown.Usage, g.Usage)
 		item.breakdown.Effort = mergeEffort(item.breakdown.Effort, g.Effort, false)
 		item.breakdown.Reliability = mergeReliability(item.breakdown.Reliability, g.Reliability)
+		item.reliabilityExported = item.reliabilityExported && g.ReliabilityExported
 
 		if c.requestKey != "" {
 			item.addRequest(c.requestKey, c.linkage)
@@ -1899,6 +1922,7 @@ func (s *analysisState) aggregateModels(report *AnalysisReport) {
 	for _, k := range keys {
 		item := agg[k]
 		m := item.breakdown
+		m.ReliabilityExported = item.reliabilityExported
 		m.Derived = computeDerived(m.Usage)
 		m.TotalComposition = totalComposition(m.Usage)
 		m.Requests = modelRequestOutcomes(k, item.requests, item.linkage, roleGroups, byKey)
