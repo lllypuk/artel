@@ -1,6 +1,7 @@
 package efficiency_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -285,6 +286,118 @@ func TestRound5GroupMillisecondsWithoutTurnCountsAreKept(t *testing.T) {
 		}
 		assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel), "активное время: 1 мин 0 с\n")
 	})
+}
+
+// rawUsageOfTurns is the usage of n turns that reported ten tokens each.
+func rawUsageOfTurns(n int) map[string]any {
+	ten := map[string]any{"total": int64(10 * n), "reported_turns": n, "missing_turns": 0, "total_turns": n}
+	return map[string]any{"acp_turns": n, "input_tokens": ten, "total_tokens": ten}
+}
+
+// writeGroupRequests saves one request per effort, named so that the analysis
+// meets them in the given order.
+func writeGroupRequests(t *testing.T, efforts []map[string]any) string {
+	t.Helper()
+	dir := t.TempDir()
+	for i, effort := range efforts {
+		writeRaw(t, dir, fmt.Sprintf("%02d.json", i), rawRequest(fmt.Sprintf("96969696-9696-4969-8969-%012d", i+1), map[string]any{
+			"usage":  rawUsageOfTurns(effort["claimed_turns"].(int)),
+			"agents": []any{rawGroup("M", map[string]any{"effort": effort})},
+		}))
+	}
+	return dir
+}
+
+// modelEffortAsExported reads the effort of the first model group back out of
+// the JSON report, the way a caller of the CLI does.
+func modelEffortAsExported(t *testing.T, rep *efficiency.AnalysisReport) efficiency.EffortMetric {
+	t.Helper()
+	raw, err := efficiency.FormatJSON(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back efficiency.AnalysisReport
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	return back.Models[0].Effort
+}
+
+// TestRound5KnownCountStaysAbsentThroughMerges covers the single major of
+// the second review round: the effort of a group states milliseconds without
+// the count of turns that have them, and the group also has turns of other
+// requests. The visible failure is a coverage the export never stated or a
+// lost duration, both depending on the order of the merges: a minute
+// captioned «известно для 0 из 1 ходов» next to an interrupted turn, the same
+// minute gone once a second interrupted turn is added, and «известно для 1 из
+// 2 ходов» next to 30000 ms of one known and one unknown turn.
+func TestRound5KnownCountStaysAbsentThroughMerges(t *testing.T) {
+	const mark = " (известно не для всех ходов)"
+	msOnly := map[string]any{"claimed_turns": 1, "total_ms": 60000}
+	msZero := map[string]any{"claimed_turns": 1, "total_ms": 0}
+	// The interrupted turn states its count of known durations as an explicit zero.
+	interrupted := map[string]any{"claimed_turns": 1, "known_duration_turns": 0, "unknown_duration_turns": 1, "total_ms": nil}
+	measured := map[string]any{"claimed_turns": 1, "known_duration_turns": 1, "unknown_duration_turns": 0, "total_ms": 30000}
+	partlyKnown := map[string]any{"claimed_turns": 2, "known_duration_turns": 1, "unknown_duration_turns": 1, "total_ms": 30000}
+	for _, tc := range []struct {
+		name     string
+		efforts  []map[string]any // one group per request, in the order the analysis merges them
+		wantMS   int64
+		wantUnk  int // turns of unknown duration
+		wantText string
+	}{
+		{"milliseconds_then_interrupted", []map[string]any{msOnly, interrupted}, 60000, 1, "1 мин 0 с" + mark},
+		{"interrupted_then_milliseconds", []map[string]any{interrupted, msOnly}, 60000, 1, "1 мин 0 с" + mark},
+		{"milliseconds_then_two_interrupted", []map[string]any{msOnly, interrupted, interrupted}, 60000, 2, "1 мин 0 с" + mark},
+		{"two_interrupted_then_milliseconds", []map[string]any{interrupted, interrupted, msOnly}, 60000, 2, "1 мин 0 с" + mark},
+		{"interrupted_milliseconds_interrupted", []map[string]any{interrupted, msOnly, interrupted}, 60000, 2, "1 мин 0 с" + mark},
+		{"milliseconds_then_partly_known", []map[string]any{msOnly, partlyKnown}, 90000, 1, "1 мин 30 с" + mark},
+		{"partly_known_then_milliseconds", []map[string]any{partlyKnown, msOnly}, 90000, 1, "1 мин 30 с" + mark},
+		{"milliseconds_then_measured", []map[string]any{msOnly, measured}, 90000, 0, "1 мин 30 с\n"},
+		{"measured_then_milliseconds", []map[string]any{measured, msOnly}, 90000, 0, "1 мин 30 с\n"},
+		// An explicit zero of milliseconds is a stated duration too.
+		{"zero_then_interrupted", []map[string]any{msZero, interrupted}, 0, 1, "0 мс" + mark},
+		{"interrupted_then_zero", []map[string]any{interrupted, msZero}, 0, 1, "0 мс" + mark},
+		{"zero_then_milliseconds", []map[string]any{msZero, msOnly}, 60000, 0, "1 мин 0 с\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := loadAndAnalyzeDir(t, writeGroupRequests(t, tc.efforts))
+			// The milliseconds are summed, the count of known durations stays
+			// absent and the count of unknown ones is added.
+			for _, e := range []efficiency.EffortMetric{rep.Models[0].Effort, modelEffortAsExported(t, rep)} {
+				if e.TotalMS == nil || *e.TotalMS != tc.wantMS || e.KnownDurationTurns != nil || derefInt(e.UnknownDurationTurns) != tc.wantUnk ||
+					e.DurationIncomplete != (tc.wantUnk > 0) || e.WallClockActiveMS != nil {
+					t.Fatalf("effort of the group: %+v", e)
+				}
+			}
+			text, md := efficiency.FormatText(rep), efficiency.FormatMarkdown(rep)
+			assertContainsAll(t, "text", modelTextBlock(sectionText(text, modelSectionHeading), rawLabel), "активное время: "+tc.wantText)
+			assertContainsAll(t, "markdown", markdownSection(md, "5"), "| "+strings.TrimSuffix(tc.wantText, "\n")+" |")
+			assertLacksAll(t, "text", modelTextBlock(sectionText(text, modelSectionHeading), rawLabel), "известно для ")
+		})
+	}
+
+	// Setup and prompt time follow the same rule, each on its own.
+	withoutCounts := map[string]any{"claimed_turns": 1, "total_ms": 60000, "setup_ms": 2000, "prompt_ms": 30000}
+	withCounts := map[string]any{
+		"claimed_turns": 1, "known_duration_turns": 1, "unknown_duration_turns": 0, "total_ms": 30000,
+		"setup_ms": 3000, "setup_known_turns": 1, "setup_unknown_turns": 0,
+		"prompt_ms": 20000, "prompt_known_turns": 1, "prompt_unknown_turns": 0,
+	}
+	for _, tc := range []struct {
+		name    string
+		efforts []map[string]any
+	}{
+		{"without_counts_first", []map[string]any{withoutCounts, withCounts}},
+		{"with_counts_first", []map[string]any{withCounts, withoutCounts}},
+	} {
+		t.Run("setup_and_prompt_"+tc.name, func(t *testing.T) {
+			e := modelEffortAsExported(t, loadAndAnalyzeDir(t, writeGroupRequests(t, tc.efforts)))
+			if e.SetupMS == nil || *e.SetupMS != 5000 || e.SetupKnownTurns != nil || e.PromptMS == nil || *e.PromptMS != 50000 || e.PromptKnownTurns != nil {
+				t.Fatalf("setup and prompt time are summed and their known counts stay absent: %+v", e)
+			}
+		})
+	}
 }
 
 // TestRound5SnapshotOutcomeIgnoresBundleAnnotation covers docs+tests-1: one
