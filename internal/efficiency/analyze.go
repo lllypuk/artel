@@ -59,6 +59,9 @@ type requestBucket struct {
 	transitions     []CardTransition
 	transitionPages []LoadedArtifact
 	summary         *LoadedArtifact
+	// models are the agent groups that ran in this request, merged by key.
+	models       []AgentGroupStats
+	modelLinkage string
 }
 
 type analysisState struct {
@@ -76,7 +79,7 @@ type analysisState struct {
 	bucketOrder   []string
 	bundleEntries map[string]*requestBucket
 	seenSummary   map[string]SummaryRequestInput
-	primaryModel  []AgentGroupStats
+	modelGroups   []modelContribution
 	warnings      []Warning
 	notDouble     []string
 }
@@ -378,6 +381,11 @@ func (s *analysisState) buildRequests(report *AnalysisReport) {
 		if ra.Reviews.DetailsComplete {
 			ra.Reviews.ReviewOutcomeTotals = ra.Reviews.Observed.totals()
 		}
+		ra.Reviews.FirstRound = classifyFirstRound(ra.Reviews)
+		ra.Models, ra.ModelAttribution = buildRequestModels(b.models)
+		for _, g := range b.models {
+			s.modelGroups = append(s.modelGroups, modelContribution{group: g, requestKey: b.key, linkage: b.modelLinkage})
+		}
 		report.Requests = append(report.Requests, ra)
 	}
 }
@@ -520,6 +528,7 @@ func (s *analysisState) analyzeCardOnlyBucket(b *requestBucket) RequestAnalysis 
 	var reliability ReliabilityMetrics
 	cards := make([]CardAnalysis, 0, len(dedupCards))
 	totalReturns := 0
+	var cardGroups []AgentGroupStats
 	for _, c := range dedupCards {
 		if window != nil && !sameWindowBounds(*window, c.Window) {
 			window = nil
@@ -543,8 +552,9 @@ func (s *analysisState) analyzeCardOnlyBucket(b *requestBucket) RequestAnalysis 
 			QueueTimeInPeriod:      c.Flow.QueueTimeInPeriod,
 			DependencyWaitInPeriod: c.Flow.DependencyWaitInPeriod,
 		})
-		s.primaryModel = append(s.primaryModel, c.Agents...)
+		cardGroups = append(cardGroups, c.Agents...)
 	}
+	b.models, b.modelLinkage = mergeAgentGroups(cardGroups), ModelLinkageTask
 	revView := s.analyzeReviews(b.requestID, b.reviews, b.reviewPages, false)
 	reworkAttr := s.computeReworkAttribution(cards, nil, revView)
 	trCount, trReturns, trIncomplete := s.summarizeBucketTransitions(b.requestID, b.transitions, b.transitionPages)
@@ -668,7 +678,7 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		winCopy = primary.Window
 	}
 
-	s.primaryModel = append(s.primaryModel, agents...)
+	b.models, b.modelLinkage = agents, ModelLinkageRequest
 	coordUsage, devUsage, covered := splitUsageByRole(agents, usage.ACPTurns)
 	claimsKnown := effort.Coordinator.ClaimedTurns+effort.Developer.ClaimedTurns == usage.ACPTurns
 	if !covered {
@@ -1620,7 +1630,7 @@ func (s *analysisState) finalizeRoleBreakdowns(report *AnalysisReport, acc *requ
 		report.Roles = []RoleBreakdown{}
 		return
 	}
-	coordRel, devRel := splitReliabilityByRole(s.primaryModel)
+	coordRel, devRel := splitReliabilityByRole(s.modelGroups)
 
 	totalUsage := usageOrEmpty(report.Totals.Usage)
 	reqCount := len(report.Requests)
@@ -1689,7 +1699,7 @@ func (s *analysisState) populateFallbackTotals(
 			covered = covered && ok
 			*coordUsage = mergeUsage(*coordUsage, cu)
 			*devUsage = mergeUsage(*devUsage, du)
-			s.primaryModel = append(s.primaryModel, p.Agents...)
+			s.addScopeModels(p.Agents)
 		}
 		tot.Usage = usagePtr(merged)
 		tot.UsageKnown = true
@@ -1719,7 +1729,7 @@ func (s *analysisState) populateFallbackTotals(
 		cu, du, covered := splitUsageByRole(a.Groups, a.Totals.Usage.ACPTurns)
 		*coordUsage = mergeUsage(*coordUsage, cu)
 		*devUsage = mergeUsage(*devUsage, du)
-		s.primaryModel = append(s.primaryModel, a.Groups...)
+		s.addScopeModels(a.Groups)
 		tot.Usage = usagePtr(merged)
 		tot.UsageKnown = true
 		tot.UsageComplete = len(report.Requests) == 0
@@ -1744,13 +1754,14 @@ func (s *analysisState) populateFallbackTotals(
 	return false
 }
 
-func splitReliabilityByRole(agents []AgentGroupStats) (*ReliabilityMetrics, *ReliabilityMetrics) {
-	if len(agents) == 0 {
+func splitReliabilityByRole(contributions []modelContribution) (*ReliabilityMetrics, *ReliabilityMetrics) {
+	if len(contributions) == 0 {
 		return nil, nil
 	}
 	var c, d ReliabilityMetrics
 	hasC, hasD := false, false
-	for _, g := range agents {
+	for _, item := range contributions {
+		g := item.group
 		switch g.Key.Role {
 		case "coordinator":
 			c = mergeReliability(c, g.Reliability)
@@ -1829,43 +1840,44 @@ func (s *analysisState) aggregateModels(report *AnalysisReport) {
 		report.ModelsNote = report.Totals.UnaggregatedReason
 		return
 	}
-	if len(s.primaryModel) == 0 {
+	if len(s.modelGroups) == 0 {
 		report.ModelsNote = "В переданных данных нет группировки по моделям, адаптерам и профилям (раздел agents отсутствует)."
 		return
 	}
-	type modelKey struct {
-		role, adapter, profile, model, level string
-	}
-	agg := make(map[modelKey]*ModelBreakdown)
+	agg := make(map[modelKey]*modelAggregate)
 	keys := make([]modelKey, 0)
 	modelRoles := make(map[string]map[string]bool)
 	roleModels := make(map[string]map[string]bool)
+	// roleGroups holds, per request and role, the distinct groups that ran there.
+	roleGroups := make(map[string]map[string]map[modelKey]bool)
 
-	for _, g := range s.primaryModel {
-		k := modelKey{
-			role:    g.Key.Role,
-			adapter: derefOrUnknown(g.Key.Adapter),
-			profile: derefOrUnknown(g.Key.ProfileKey),
-			model:   derefOrUnknown(g.Key.ConfiguredModel),
-			level:   formatLevel(g.Key.ConfiguredLevelID, g.Key.ConfiguredLevelValue),
-		}
+	for _, c := range s.modelGroups {
+		g := c.group
+		k := modelKeyOf(g.Key)
 		item, ok := agg[k]
 		if !ok {
-			item = &ModelBreakdown{
-				Role:            k.role,
-				Adapter:         k.adapter,
-				ProfileKey:      k.profile,
-				ConfiguredModel: k.model,
-				ConfiguredLevel: k.level,
-				Usage:           emptyUsage(0),
+			item = &modelAggregate{
+				breakdown: &ModelBreakdown{
+					Role:            k.role,
+					Adapter:         k.adapter,
+					ProfileKey:      k.profile,
+					ConfiguredModel: k.model,
+					ConfiguredLevel: k.level,
+					Usage:           emptyUsage(0),
+				},
+				requests: make(map[string]bool),
 			}
 			agg[k] = item
 			keys = append(keys, k)
 		}
-		item.Usage = mergeUsage(item.Usage, g.Usage)
-		item.Effort = mergeEffort(item.Effort, g.Effort, false)
-		item.Reliability = mergeReliability(item.Reliability, g.Reliability)
+		item.breakdown.Usage = mergeUsage(item.breakdown.Usage, g.Usage)
+		item.breakdown.Effort = mergeEffort(item.breakdown.Effort, g.Effort, false)
+		item.breakdown.Reliability = mergeReliability(item.breakdown.Reliability, g.Reliability)
 
+		if c.requestKey != "" {
+			item.addRequest(c.requestKey, c.linkage)
+			noteRoleGroup(roleGroups, c.requestKey, k)
+		}
 		if k.model != "unknown" && k.role != "" {
 			if modelRoles[k.model] == nil {
 				modelRoles[k.model] = make(map[string]bool)
@@ -1878,26 +1890,19 @@ func (s *analysisState) aggregateModels(report *AnalysisReport) {
 		}
 	}
 
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].role != keys[j].role {
-			return keys[i].role < keys[j].role
-		}
-		if keys[i].model != keys[j].model {
-			return keys[i].model < keys[j].model
-		}
-		if keys[i].level != keys[j].level {
-			return keys[i].level < keys[j].level
-		}
-		if keys[i].adapter != keys[j].adapter {
-			return keys[i].adapter < keys[j].adapter
-		}
-		return keys[i].profile < keys[j].profile
-	})
+	sort.Slice(keys, func(i, j int) bool { return lessModelKey(keys[i], keys[j]) })
 
+	byKey := make(map[string]*RequestAnalysis, len(report.Requests))
+	for i := range report.Requests {
+		byKey[report.Requests[i].Key] = &report.Requests[i]
+	}
 	for _, k := range keys {
 		item := agg[k]
-		item.Derived = computeDerived(item.Usage)
-		report.Models = append(report.Models, *item)
+		m := item.breakdown
+		m.Derived = computeDerived(m.Usage)
+		m.TotalComposition = totalComposition(m.Usage)
+		m.Requests = modelRequestOutcomes(k, item.requests, item.linkage, roleGroups, byKey)
+		report.Models = append(report.Models, *m)
 	}
 
 	if isBijectiveModelRoleConfounding(modelRoles, roleModels) {

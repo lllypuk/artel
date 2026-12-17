@@ -2,6 +2,7 @@ package efficiency
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -222,6 +223,15 @@ func collectAttributionGaps(report *AnalysisReport, hasReworkSlice, hasOverflow 
 			Gap:       "В сводке отсутствуют effort, waits, reliability и card_stage_time.",
 			Limit:     "Нельзя отделить активную работу агентов от ожидания владельца, очередей, блокировок и автоповторов подготовки ACP.",
 			NextCheck: "Выгружать полный JSON artelctl stats request --request <UUID> и artelctl stats project --project <UUID>.",
+		})
+	}
+	if modelsWithoutRequests(report.Models) {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Исходы запросов для групп моделей",
+			Severity:  "medium",
+			Gap:       "Часть групп моделей взята из проектного среза или среза stats agents без привязки к запросам: число запросов и их исходы для этих групп неизвестны.",
+			Limit:     "Расход таких групп нельзя сопоставить с итогами запросов, раундами ревью и помощью владельца.",
+			NextCheck: "Выгрузить artelctl stats request --request <UUID> для каждого запроса выборки.",
 		})
 	}
 	if hasOverflow {
@@ -468,6 +478,9 @@ func collectObservations(report *AnalysisReport) []string {
 	if line, ok := formatRoleObservation(report); ok {
 		obs = append(obs, line)
 	}
+	if line, ok := formatSharedRoleObservation(report); ok {
+		obs = append(obs, line)
+	}
 
 	if report.CohortCompare != nil {
 		c1 := report.CohortCompare.SingleRoundClosed
@@ -517,6 +530,47 @@ func collectObservations(report *AnalysisReport) []string {
 		obs = append(obs, fmt.Sprintf("Подтверждённая стоимость по валютам%s (покрытие %d/%d ходов): %s.", usageScopeQualifier(tot, usageScope), u.Cost.ReportedTurns, u.Cost.TotalTurns, strings.Join(parts, "; ")))
 	}
 	return obs
+}
+
+// formatSharedRoleObservation reports the requests in which a role ran several
+// model groups. Their results belong to none of those models alone.
+func formatSharedRoleObservation(report *AnalysisReport) (string, bool) {
+	shared := make(map[string]int)
+	requests := 0
+	for _, r := range report.Requests {
+		seen := make(map[string]bool, len(r.Models))
+		for _, m := range r.Models {
+			if m.SharedRole && !seen[m.Role] {
+				seen[m.Role] = true
+				shared[m.Role]++
+			}
+		}
+		if len(seen) > 0 {
+			requests++
+		}
+	}
+	if requests == 0 {
+		return "", false
+	}
+	roles := make([]string, 0, len(shared))
+	for role := range shared {
+		roles = append(roles, role)
+	}
+	sort.Strings(roles)
+	parts := make([]string, 0, len(roles))
+	for _, role := range roles {
+		parts = append(parts, fmt.Sprintf("%s (%d)", roleLabelRU(role), shared[role]))
+	}
+	return fmt.Sprintf("В %d запрос(е/ах) одна роль работала с несколькими моделями: %s. Итоги этих запросов относятся ко всем их моделям и не приписываются одной.", requests, strings.Join(parts, ", ")), true
+}
+
+func modelsWithoutRequests(models []ModelBreakdown) bool {
+	for _, m := range models {
+		if !m.Requests.Known {
+			return true
+		}
+	}
+	return false
 }
 
 func hasReviewRework(report *AnalysisReport) bool {

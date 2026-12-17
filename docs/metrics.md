@@ -424,3 +424,46 @@ python3 -B tests/e2e/notifications_acceptance.py
 ## Offline Efficiency Analysis (`artel-efficiency`)
 
 To analyze saved `artelctl stats` JSON reports and `artelctl requests reviews|transitions` histories offline across one or more requests (without connecting to `arteld` or SQLite, while preserving all `null`/`0`/`overflow`, currency, scope, and window invariants above), use the standalone `artel-efficiency` CLI documented in [Offline agent efficiency analysis (Epic 12)](development.md#offline-agent-efficiency-analysis-epic-12) and the [Epic 12 pilot report](experiments/agent-efficiency/README.md).
+
+### Model Spend and Request Outcomes
+
+Section 5 of the report («Расход и результаты моделей по ролям», rendered in `text`, `markdown` and `json`) compares model groups inside one role. A group is one `(role, adapter, profile_key, configured_model, configured_level)` key of the saved `agents` sections. For each group it shows the number of unique requests, the token counters with their coverage, the active time, the cost and the observed results of those same requests. It is not a rating of models: groups are listed in a fixed order, never sorted by tokens.
+
+**How a group is linked to requests**
+
+- A `stats request` report ties its groups to its request. Two or more exports of one request are reconciled first (the latest snapshot, or merged disjoint windows), so the request is counted once however many times it was saved. Windows of one request are still one request.
+- `stats task` reports tie developer groups to a request through the exported cards (`linkage: "stats_task"`). Cards alone do not show the state, owner help or failures of the whole request: those results stay unavailable.
+- A `stats project` or standalone `stats agents` report carries no request identity. Its groups get `models[].requests.known: false` and no results; the report lists this under attribution gaps.
+- Summary tables (`.psv`) carry no `agents` section and produce no model groups.
+
+**Request results belong to the request**
+
+- `models[].requests` counts a result for every group that ran in the request. Results are never divided between groups or roles, so the sums of several groups of one role overlap and must not be added.
+- `requests[].models[]` lists the groups of each request with their own spend. `shared_role: true` marks a role that ran more than one group there, and `requests[].model_attribution` is `single_model_per_role`, `shared_role` or `no_model_data`. When a role changed models within a request, the result of that request belongs to neither model alone.
+- On the group, `models[].requests.count`, `shared_role_requests`, `exclusive_role_requests` and `attribution` (`exclusive`, `shared_role`, `mixed`, `unavailable`) say for how many of its requests this holds; `linkage` names the report that tied the group to them (`stats_request`, `stats_task`, `mixed` or `scope`).
+- A result of a request is also not a result of one role: the coordinator and the developer of the same request share it.
+
+**Each result keeps its own availability**
+
+Paths in the second column are relative to `models[]` unless they start with `requests[]`.
+
+| Result | JSON | Read as |
+| --- | --- | --- |
+| Artel state | `requests.state_known_requests`, `closed_requests`, `blocked_requests`, `other_requests` | Known only from a `stats request` report. Requests without one count in `requests.count` but in none of the three. |
+| Final review in the first round | `requests[].reviews.first_round`, `requests.final_review_first_round` | `passed`: round 1 passed. `not_passed`: round 1 failed with blocking findings. `no_verdict`: round 1 was degraded, errored or interrupted; its retry is not code rework. `running`: round 1 is pending or running. `none`: the complete history has no rounds. `unknown`: the history is missing, incomplete, or has no round 1. |
+| Review rounds, card returns | `requests.revmux_rounds`, `requests.card_returns` | `known_requests`, `total` (`null` when known for none) and `complete` (known with a complete history for every linked request). |
+| Owner help | `requests.owner_help` | Answered owner decisions and owner-authored channel messages of `autonomy`, per request where `autonomy` was exported. `helped_requests: 0` is a recorded absence. No recorded help does not prove that no human took part. |
+| Blocks and failures | `requests.blocks_failures` and the group's own `reliability` | Request level: requests and turns of any role with a blocked turn or a request blocked at the snapshot (`blocked_*`), and with stalled, failed-start, timed-out or interrupted turns (`failed_*`). The same counters of the group's own turns stay in `reliability` and are not derived from the request. |
+
+**Token counters and cost of a group**
+
+- `models[].usage` holds the source counters, each with `reported_turns`, `missing_turns` and `total_turns`. A counter the adapter did not report is `total: null` with `reported_turns: 0`; an explicit `0` stays `0`. The text shows `неполн. k/n` for partial coverage and `нет данных` for no data.
+- Artel stores `total_tokens` as the adapter reports it and different adapters compose it differently. `models[].total_composition` only compares it with the separately reported counters: `sum_of_reported_parts` (the total equals their sum, so they are parts of it and are not added to it again), `larger_than_reported_parts`, `overlapping_reported_parts` (the counters overlap and must not be added up) or `unknown`. The comparison is made only where `total_tokens` and at least one other counter are known for every turn; a counter known for only some turns makes it `unknown`, and a counter never reported is left out rather than read as zero.
+- No token count is derived. The report computes no «uncached input», subtracts cache reads from nothing, and never turns tokens into money. A cache-dominated total is shown as such: input, output, cache reads and cache writes stand next to it with their own coverage.
+- Cost comes from `usage.cost.by_currency` alone, per currency, with the number of turns that reported it. Without cost data the report says so.
+
+**Limits**
+
+- Results come from the selected snapshot and windows of each request. A request whose later work was not exported keeps the state of its last export.
+- `effort.wall_clock_active_ms` of a group is `null` when the group was merged from the reports of more than one request, because their overlap is not known; `effort.total_ms` remains the sum of the turn durations.
+- `revmux` model usage is not part of these counters (see above), so a first-round pass or failure is a result of the request and not a spend of the reviewed models.
