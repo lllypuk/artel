@@ -36,13 +36,15 @@ type loadedCard struct {
 }
 
 type loadedTransition struct {
-	RowID     int64
-	RequestID string
-	CardID    string
-	From      string
-	To        string
-	Author    string
-	CreatedAt time.Time
+	RowID             int64
+	RequestID         string
+	CardID            string
+	From              string
+	To                string
+	Author            string
+	CreatedAt         time.Time
+	HasPreviousDeps   bool
+	PreviousDependsOn []string
 }
 
 type loadedMessage struct {
@@ -390,17 +392,24 @@ func loadCardsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID str
 }
 
 func loadTransitionsForScope(ctx context.Context, tx *sql.Tx, projectID, requestID string) (map[string][]loadedTransition, error) {
+	hasPrevDeps, err := hasColumn(ctx, tx, "request_transitions", "previous_depends_on")
+	if err != nil {
+		return nil, err
+	}
+	prevCol := "NULL"
+	if hasPrevDeps {
+		prevCol = "t.previous_depends_on"
+	}
 	var rows *sql.Rows
-	var err error
 	switch {
 	case requestID != "":
-		rows, err = tx.QueryContext(ctx, "SELECT rowid, record FROM request_transitions WHERE request_id=? ORDER BY rowid", requestID)
+		rows, err = tx.QueryContext(ctx, "SELECT t.rowid, t.record, "+prevCol+" FROM request_transitions t WHERE t.request_id=? ORDER BY t.rowid", requestID)
 	case projectID != "":
-		rows, err = tx.QueryContext(ctx, `SELECT t.rowid, t.record
+		rows, err = tx.QueryContext(ctx, `SELECT t.rowid, t.record, `+prevCol+`
  FROM request_transitions t JOIN work_requests r ON r.id=t.request_id
  WHERE r.project_id=? ORDER BY t.rowid`, projectID)
 	default:
-		rows, err = tx.QueryContext(ctx, "SELECT rowid, record FROM request_transitions ORDER BY rowid")
+		rows, err = tx.QueryContext(ctx, "SELECT t.rowid, t.record, "+prevCol+" FROM request_transitions t ORDER BY t.rowid")
 	}
 	if err != nil {
 		return nil, err
@@ -410,7 +419,8 @@ func loadTransitionsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 	for rows.Next() {
 		var rowID int64
 		var raw []byte
-		if err := rows.Scan(&rowID, &raw); err != nil {
+		var prevDepsRaw sql.NullString
+		if err := rows.Scan(&rowID, &raw, &prevDepsRaw); err != nil {
 			return nil, err
 		}
 		var tr domain.CardTransition
@@ -421,7 +431,7 @@ func loadTransitionsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 		if err != nil {
 			return nil, err
 		}
-		out[tr.CardID] = append(out[tr.CardID], loadedTransition{
+		lt := loadedTransition{
 			RowID:     rowID,
 			RequestID: tr.RequestID,
 			CardID:    tr.CardID,
@@ -429,7 +439,16 @@ func loadTransitionsForScope(ctx context.Context, tx *sql.Tx, projectID, request
 			To:        tr.To,
 			Author:    tr.Author,
 			CreatedAt: ts,
-		})
+		}
+		if prevDepsRaw.Valid {
+			var prev []string
+			if err := json.Unmarshal([]byte(prevDepsRaw.String), &prev); err != nil {
+				return nil, err
+			}
+			lt.HasPreviousDeps = true
+			lt.PreviousDependsOn = prev
+		}
+		out[tr.CardID] = append(out[tr.CardID], lt)
 	}
 	return out, rows.Err()
 }

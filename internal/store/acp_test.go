@@ -538,3 +538,117 @@ func TestACPPlanningConsultationLifecycleRecoveryAndGuards(t *testing.T) {
 		t.Fatalf("unexpected request metrics: quality=%+v autonomy=%+v", rm.Quality, rm.Autonomy)
 	}
 }
+
+func TestACPDoneDirectCardWakesCoordinatorForUnaddressedPendingConsultation(t *testing.T) {
+	// Subcase A: direct card finishes while only an unaddressed pending consultation card remains ->
+	// coordinator MUST wake (without waking the pending developer) and coordinatorDoneWoke must agree.
+	b := board(t)
+	r1 := b.create()
+	coord := b.start(r1, "coordinator")
+	b.act(r1, "coordinator", "", "start", RequestInput{})
+	cDirect := b.act(r1, "coordinator", "", "add-card", RequestInput{Title: "Direct card"})
+	cPending := b.act(r1, "coordinator", "", "add-card", RequestInput{Title: "Pending consult", Consultation: true})
+	b.end(coord)
+
+	d := b.start(r1, cDirect)
+	b.act(r1, cDirect, cDirect, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r1, cDirect, cDirect, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("1", 40)})
+	b.end(d)
+
+	coord = b.start(r1, "coordinator")
+	b.act(r1, "coordinator", cDirect, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "direct done"})
+	b.end(coord)
+
+	// Verify RequestMetrics sees coordinator queued (coordinatorDoneWoke == true) and NOT cPending.
+	rm, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r1, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm.Live.Queued) != 1 || rm.Live.Queued[0].Participant != domain.Coordinator || rm.Live.Queued[0].QueuedSince == nil {
+		t.Fatalf("expected coordinator queued with QueuedSince after direct card done, got %+v", rm.Live.Queued)
+	}
+	// Scheduler must claim coordinator, NOT cPending.
+	next := b.start(r1, "coordinator")
+	b.act(r1, "coordinator", "", "message", RequestInput{Recipient: cPending, Text: "now consulting pending card"})
+	b.end(next)
+
+	// Subcase B: direct card finishes while the remaining pending card ALREADY has a directed consultation wake ->
+	// coordinator must NOT be woken prematurely and only the addressed developer is claimed.
+	b2 := board(t)
+	r2 := b2.create()
+	coord2 := b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", "", "start", RequestInput{})
+	cDirect2 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "Direct 2"})
+	cPending2 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "Addressed pending 2", Consultation: true})
+	b2.end(coord2)
+
+	d2 := b2.start(r2, cDirect2)
+	b2.act(r2, cDirect2, cDirect2, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b2.act(r2, cDirect2, cDirect2, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("2", 40)})
+	b2.end(d2)
+
+	coord2 = b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: cPending2, Text: "consult question already sent"})
+	b2.act(r2, "coordinator", cDirect2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "direct 2 done"})
+	b2.end(coord2)
+
+	rm2, err := b2.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r2, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm2.Live.Queued) != 1 || rm2.Live.Queued[0].Participant != cPending2 || rm2.Live.Queued[0].QueueReason != "directed_message" {
+		t.Fatalf("expected only addressed pending card queued (no duplicate coordinator wake), got %+v", rm2.Live.Queued)
+	}
+	// Scheduler must claim cPending2 directly, not coordinator.
+	dev2 := b2.start(r2, cPending2)
+	b2.act(r2, cPending2, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "advice"})
+	b2.end(dev2)
+}
+
+func TestACPPendingConsultationIdleNotQueuedInOverviewAndMetrics(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	coord := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	cPending := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Held pending", Consultation: true})
+	b.act(r, "coordinator", "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "holding pending card"})
+	b.end(coord)
+
+	// Seed an idle, non-directed assignment for cPending with wake > consumed and no unfinished dependencies.
+	if _, err := b.db.ExecContext(t.Context(),
+		`INSERT INTO acp_assignments(request_id,participant,wake,consumed,directed,phase) VALUES(?,?,1,0,0,'idle')
+		 ON CONFLICT(request_id,participant) DO UPDATE SET wake=1,consumed=0,directed=0,phase='idle'`,
+		r, cPending); err != nil {
+		t.Fatal(err)
+	}
+	// Scheduler must NOT claim cPending.
+	b.idle()
+	// Overview must show the in_progress request with OpenRequests[].Queued == nil and no QueuedRequests.
+	ov, err := b.Overview(t.Context(), OverviewQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.QueuedRequests) != 0 {
+		t.Fatalf("expected no queued requests for non-directed pending consultation card, got %+v", ov.QueuedRequests)
+	}
+	found := false
+	for _, openReq := range ov.OpenRequests {
+		if openReq.ID == r {
+			found = true
+			if openReq.Queued != nil {
+				t.Fatalf("expected OpenRequests[].Queued == nil for non-directed pending consultation card, got %+v", openReq.Queued)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected in_progress request %s in Overview.OpenRequests", r)
+	}
+	// RequestMetrics must also report no queued items.
+	rm, err := b.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm.Live.Queued) != 0 {
+		t.Fatalf("expected no queued assignments in RequestMetrics for non-directed pending consultation card, got %+v", rm.Live.Queued)
+	}
+}

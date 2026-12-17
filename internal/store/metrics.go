@@ -726,8 +726,50 @@ func cardStateAtTransition(c loadedCard, ds metricsDataset, trRowID int64, trTim
 	return c.State, true, true
 }
 
+func isConsultationApprovalTransition(tr loadedTransition) bool {
+	return tr.Author == domain.Coordinator && tr.From == "planned" && tr.To == "planned"
+}
+
+func cardConsultationPendingAtTransition(c loadedCard, ds metricsDataset, trRowID int64) bool {
+	if c.Consultation == "" {
+		return false
+	}
+	if c.Consultation == domain.CardConsultationPending {
+		return true
+	}
+	for _, other := range ds.transitions[c.ID] {
+		if other.RowID < trRowID && isConsultationApprovalTransition(other) {
+			return false
+		}
+	}
+	return true
+}
+
+func cardHasDirectedWakeAt(reqID, cardID string, ds metricsDataset, at time.Time) bool {
+	var lastPrompt *time.Time
+	for _, t := range ds.turns {
+		if t.RequestID != reqID || t.Participant != cardID || t.PromptStartedAt == nil || t.PromptStartedAt.After(at) {
+			continue
+		}
+		if lastPrompt == nil || t.PromptStartedAt.After(*lastPrompt) {
+			ts := *t.PromptStartedAt
+			lastPrompt = &ts
+		}
+	}
+	for _, m := range ds.messages[reqID] {
+		if m.Recipient != cardID || m.CreatedAt.After(at) {
+			continue
+		}
+		if lastPrompt == nil || m.CreatedAt.After(*lastPrompt) {
+			return true
+		}
+	}
+	return false
+}
+
 func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
 	allDone := true
+	allRemainingUnaddressedPending := true
 	for _, c := range ds.cardsByReq[reqID] {
 		if c.ID == tr.CardID {
 			continue
@@ -735,6 +777,7 @@ func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) b
 		state, existed, known := cardStateAtTransition(c, ds, tr.RowID, tr.CreatedAt)
 		if !known {
 			allDone = false
+			allRemainingUnaddressedPending = false
 			continue
 		}
 		if !existed {
@@ -745,9 +788,12 @@ func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) b
 		}
 		if state != "done" {
 			allDone = false
+			if !cardConsultationPendingAtTransition(c, ds, tr.RowID) || cardHasDirectedWakeAt(reqID, c.ID, ds, tr.CreatedAt) {
+				allRemainingUnaddressedPending = false
+			}
 		}
 	}
-	return allDone
+	return allDone || allRemainingUnaddressedPending
 }
 
 func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedAt *time.Time, asOf time.Time) (time.Time, bool) {
@@ -826,7 +872,7 @@ func earliestDeveloperWorkWake(a loadedAssignment, req loadedRequest, c loadedCa
 	}
 	for _, tr := range ds.transitions[c.ID] {
 		if tr.Author == domain.Coordinator && (tr.To == "planned" || tr.To == "development") {
-			consider(tr.CreatedAt, c.Consultation == domain.CardConsultationResolved && a.Consumed == 0 && tr.From == "planned" && tr.To == "planned")
+			consider(tr.CreatedAt, c.Consultation == domain.CardConsultationResolved && a.Consumed == 0 && isConsultationApprovalTransition(tr))
 		}
 	}
 	if !found {
@@ -910,6 +956,56 @@ func isDeveloperWorkStage(state string) bool {
 	return state == "planned" || state == "development"
 }
 
+type depSegment struct {
+	start *time.Time
+	end   *time.Time
+	deps  []string
+}
+
+func cardDependencySegments(c loadedCard, trs []loadedTransition) []depSegment {
+	var changes []loadedTransition
+	for _, tr := range trs {
+		if tr.HasPreviousDeps {
+			changes = append(changes, tr)
+		}
+	}
+	if len(changes) == 0 {
+		return []depSegment{{deps: c.DependsOn}}
+	}
+	segs := make([]depSegment, 0, len(changes)+1)
+	var prevEnd *time.Time
+	for _, ch := range changes {
+		ts := ch.CreatedAt
+		segs = append(segs, depSegment{start: prevEnd, end: &ts, deps: ch.PreviousDependsOn})
+		prevEnd = &ts
+	}
+	segs = append(segs, depSegment{start: prevEnd, end: nil, deps: c.DependsOn})
+	return segs
+}
+
+func clipIntervalBounds(start, end time.Time, seg depSegment) (time.Time, time.Time, bool) {
+	if seg.start != nil && seg.start.After(start) {
+		start = *seg.start
+	}
+	if seg.end != nil && seg.end.Before(end) {
+		end = *seg.end
+	}
+	return start, end, end.After(start)
+}
+
+func clipIntervalsToSegment(in []timeInterval, seg depSegment) []timeInterval {
+	if seg.start == nil && seg.end == nil {
+		return in
+	}
+	var out []timeInterval
+	for _, iv := range in {
+		if s, e, ok := clipIntervalBounds(iv.start, iv.end, seg); ok {
+			out = append(out, timeInterval{start: s, end: e})
+		}
+	}
+	return out
+}
+
 func developerQueuedBounds(req loadedRequest, c loadedCard, ds metricsDataset, consumedAt, idleFloor *time.Time, dirSince, asOf time.Time) (minStart, horizon time.Time) {
 	minStart, horizon = dirSince, dirSince
 	expand := func(ts time.Time) {
@@ -930,9 +1026,11 @@ func developerQueuedBounds(req loadedRequest, c loadedCard, ds metricsDataset, c
 	for _, tr := range ds.transitions[c.ID] {
 		expand(tr.CreatedAt)
 	}
-	for _, depID := range c.DependsOn {
-		for _, tr := range ds.transitions[depID] {
-			expand(tr.CreatedAt)
+	for _, seg := range cardDependencySegments(c, ds.transitions[c.ID]) {
+		for _, depID := range seg.deps {
+			for _, tr := range ds.transitions[depID] {
+				expand(tr.CreatedAt)
+			}
 		}
 	}
 	return minStart.Add(-time.Second), horizon.Add(time.Nanosecond)
@@ -948,7 +1046,7 @@ func developerWorkWakeBounds(a loadedAssignment, c loadedCard, ds metricsDataset
 			hasDef = true
 		}
 	}
-	if consumedAt == nil || a.Consumed == 0 {
+	if c.Consultation == "" && (consumedAt == nil || a.Consumed == 0) {
 		if c.CreatedAt != nil {
 			consider(*c.CreatedAt, a.Consumed == 0)
 		} else {
@@ -958,7 +1056,8 @@ func developerWorkWakeBounds(a loadedAssignment, c loadedCard, ds metricsDataset
 	}
 	for _, tr := range ds.transitions[c.ID] {
 		if tr.Author == domain.Coordinator && isDeveloperWorkStage(tr.To) {
-			consider(tr.CreatedAt, false)
+			allowConsumed := c.Consultation == domain.CardConsultationResolved && a.Consumed == 0 && isConsultationApprovalTransition(tr)
+			consider(tr.CreatedAt, allowConsumed)
 		}
 	}
 	if hasDef {
@@ -1057,11 +1156,17 @@ func developerWorkEligibleIntervals(a loadedAssignment, req loadedRequest, c loa
 	}
 	defExcl = append(defExcl, posNonStage...)
 	posExcl = append(posExcl, defNonStage...)
-	for _, depID := range c.DependsOn {
-		dep, exists := ds.cardByID[depID]
-		defUnf, posUnf := depUnfinishedIntervalsForQueued(dep, exists, ds.transitions[depID], minStart, horizon)
-		defExcl = append(defExcl, posUnf...)
-		posExcl = append(posExcl, defUnf...)
+	for _, seg := range cardDependencySegments(c, ds.transitions[c.ID]) {
+		segStart, segEnd, ok := clipIntervalBounds(minStart, horizon, seg)
+		if !ok {
+			continue
+		}
+		for _, depID := range seg.deps {
+			dep, exists := ds.cardByID[depID]
+			defUnf, posUnf := depUnfinishedIntervalsForQueued(dep, exists, ds.transitions[depID], segStart, segEnd)
+			defExcl = append(defExcl, posUnf...)
+			posExcl = append(posExcl, defUnf...)
+		}
 	}
 	return subtractIntervals(full, defExcl), subtractIntervals(full, posExcl)
 }
@@ -1072,7 +1177,7 @@ func resolveDirectedDeveloperQueuedSince(a loadedAssignment, req loadedRequest, 
 		return nil
 	}
 	c, exists := ds.cardByID[a.Participant]
-	if a.Wake <= a.Consumed || req.State != "in_progress" || !exists {
+	if a.Wake <= a.Consumed || req.State != "in_progress" || !exists || c.Consultation == domain.CardConsultationPending {
 		finalSince, ok := applyQueuedSuppressionFloors(dirSince, a, ds, idleFloor, asOf)
 		if !ok {
 			return nil
@@ -1104,7 +1209,7 @@ func resolveWorkWakeSince(a loadedAssignment, req loadedRequest, ds metricsDatas
 		return true, wSince, wOK
 	}
 	c, exists := ds.cardByID[a.Participant]
-	if !exists || req.State != "in_progress" || !isDeveloperWorkStage(c.State) || !cardDepsDone(c, ds) {
+	if !exists || req.State != "in_progress" || !isDeveloperWorkStage(c.State) || c.Consultation == domain.CardConsultationPending || !cardDepsDone(c, ds) {
 		return false, time.Time{}, true
 	}
 	wSince, wOK := earliestDeveloperWorkWake(a, req, c, ds, timelines, consumedAt, asOf)
@@ -1205,10 +1310,12 @@ func liveDepWaitHorizon(c loadedCard, ds metricsDataset, start, asOf time.Time) 
 			horizon = tr.CreatedAt
 		}
 	}
-	for _, depID := range c.DependsOn {
-		for _, tr := range ds.transitions[depID] {
-			if tr.CreatedAt.After(horizon) {
-				horizon = tr.CreatedAt
+	for _, seg := range cardDependencySegments(c, ds.transitions[c.ID]) {
+		for _, depID := range seg.deps {
+			for _, tr := range ds.transitions[depID] {
+				if tr.CreatedAt.After(horizon) {
+					horizon = tr.CreatedAt
+				}
 			}
 		}
 	}
@@ -1280,11 +1387,17 @@ func resolveLiveDepWaitStart(c loadedCard, ds metricsDataset, asOf time.Time) (t
 	}
 	horizon := liveDepWaitHorizon(c, ds, start, asOf)
 	var definite, possible []timeInterval
-	for _, depID := range c.DependsOn {
-		dep, exists := ds.cardByID[depID]
-		def, pos := depUnfinishedIntervals(dep, exists, ds.transitions[depID], start, horizon)
-		definite = append(definite, def...)
-		possible = append(possible, pos...)
+	for _, seg := range cardDependencySegments(c, ds.transitions[c.ID]) {
+		segStart, segEnd, ok := clipIntervalBounds(start, horizon, seg)
+		if !ok {
+			continue
+		}
+		for _, depID := range seg.deps {
+			dep, exists := ds.cardByID[depID]
+			def, pos := depUnfinishedIntervals(dep, exists, ds.transitions[depID], segStart, segEnd)
+			definite = append(definite, def...)
+			possible = append(possible, pos...)
+		}
 	}
 	defStart, okDef := continuousWaitStart(definite, horizon)
 	posStart, okPos := continuousWaitStart(possible, horizon)
@@ -1483,30 +1596,41 @@ func computeCardIntervalsInWindow(c loadedCard, timelines map[string]cardTimelin
 	if plannedUnknown {
 		queueUnknown = true
 	}
-	if len(c.DependsOn) == 0 {
+	segs := cardDependencySegments(c, tl.transitions)
+	if len(segs) == 1 && len(segs[0].deps) == 0 {
 		return stageClipped, unknownStages, planned, nil, queueUnknown, false
 	}
 	var unfinished []timeInterval
-	for _, depID := range c.DependsOn {
-		depTL, ok := timelines[depID]
-		if !ok {
-			unfinished = append(unfinished, planned...)
+	for _, seg := range segs {
+		if len(seg.deps) == 0 {
 			continue
 		}
-		if depTL.completedUnknownTime {
+		segPlanned := clipIntervalsToSegment(planned, seg)
+		segPlannedUnknown := plannedUnknown && tl.unknownStartStage == "planned" &&
+			(seg.start == nil || !tl.unknownStartBounded || tl.unknownStartEnd.After(*seg.start))
+		if segPlannedUnknown {
 			depUnknown = true
-			continue
 		}
-		unfinished = append(unfinished, subtractIntervals(planned, depTL.doneIntervals)...)
+		for _, depID := range seg.deps {
+			depTL, ok := timelines[depID]
+			if !ok {
+				unfinished = append(unfinished, segPlanned...)
+				continue
+			}
+			if depTL.completedUnknownTime {
+				if len(segPlanned) > 0 || segPlannedUnknown {
+					depUnknown = true
+				}
+				if len(segPlanned) > 0 {
+					queueUnknown = true
+				}
+				continue
+			}
+			unfinished = append(unfinished, subtractIntervals(segPlanned, depTL.doneIntervals)...)
+		}
 	}
 	depWaitIntervals = mergeIntervals(unfinished)
 	queueIntervals = subtractIntervals(planned, depWaitIntervals)
-	if plannedUnknown {
-		depUnknown = true
-	}
-	if depUnknown && len(planned) > 0 {
-		queueUnknown = true
-	}
 	return stageClipped, unknownStages, queueIntervals, depWaitIntervals, queueUnknown, depUnknown
 }
 

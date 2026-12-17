@@ -481,14 +481,18 @@ func TestRequestsCLIPlanningConsultationCommands(t *testing.T) {
 	h.runAgent(t, coordFile, 0, "start")
 
 	// Normal card omits consultation; --consultation sets consultation="pending".
+	var directCard domain.RequestCard
 	directRaw := h.runAgent(t, coordFile, 0, "add-card", "--title", "Direct task")
 	if strings.Contains(directRaw, `"consultation"`) {
 		t.Fatalf("normal add-card unexpectedly emitted consultation field: %s", directRaw)
 	}
+	if err := json.Unmarshal([]byte(directRaw), &directCard); err != nil {
+		t.Fatal(err)
+	}
 	var card domain.RequestCard
-	consultRaw := h.runAgent(t, coordFile, 0, "add-card", "--title", "Initial plan", "--consultation")
-	if err := json.Unmarshal([]byte(consultRaw), &card); err != nil || card.Consultation != domain.CardConsultationPending {
-		t.Fatalf("expected consultation=pending card, got %s (%v)", consultRaw, err)
+	consultRaw := h.runAgent(t, coordFile, 0, "add-card", "--title", "Initial plan", "--depends-on", directCard.ID, "--consultation")
+	if err := json.Unmarshal([]byte(consultRaw), &card); err != nil || card.Consultation != domain.CardConsultationPending || len(card.DependsOn) != 1 {
+		t.Fatalf("expected consultation=pending card with dependency, got %s (%v)", consultRaw, err)
 	}
 	devFile := filepath.Join(h.priv, card.ID+".grant")
 	h.runOwner(t, 0, "credential", "--request", req.ID, "--participant", card.ID, "--output", devFile)
@@ -502,14 +506,18 @@ func TestRequestsCLIPlanningConsultationCommands(t *testing.T) {
 	h.runAgent(t, coordFile, 1, "approve-card", "--card", card.ID, "--expected-version", "1", "--reason", "before developer reply")
 	h.runAgent(t, devFile, 0, "message", "--recipient", "coordinator", "--text", "Grounded risk recommendation")
 
-	// Coordinator approves with revised title and reason; transitions record planned->planned.
+	// Combining --clear-depends-on with --depends-on is rejected with exit 2.
+	h.runAgent(t, coordFile, 2, "approve-card", "--card", card.ID, "--expected-version", "1",
+		"--reason", "conflicting flags", "--clear-depends-on", "--depends-on", directCard.ID)
+
+	// Coordinator approves with revised title, reason, and --clear-depends-on; transitions record planned->planned.
 	approvedRaw := h.runAgent(t, coordFile, 0, "approve-card", "--card", card.ID, "--expected-version", "1",
-		"--title", "Revised plan from consultation", "--reason", "Applied developer risk recommendation")
+		"--title", "Revised plan from consultation", "--reason", "Applied developer risk recommendation", "--clear-depends-on")
 	var approved domain.RequestCard
 	if err := json.Unmarshal([]byte(approvedRaw), &approved); err != nil {
 		t.Fatal(err)
 	}
-	if approved.Title != "Revised plan from consultation" || approved.Consultation != domain.CardConsultationResolved || approved.Version != 2 {
+	if approved.Title != "Revised plan from consultation" || approved.Consultation != domain.CardConsultationResolved || approved.Version != 2 || len(approved.DependsOn) != 0 {
 		t.Fatalf("unexpected approved card: %+v", approved)
 	}
 	trRaw := h.runOwner(t, 0, "transitions", "--request", req.ID, "--card", card.ID)

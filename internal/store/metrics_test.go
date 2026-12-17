@@ -3159,3 +3159,241 @@ func assertDoneReworkFullWindow(t *testing.T, b workBoard, r, card string) {
 	}
 	assertBoolPtr(t, "cFull.FirstPassAccepted", cFull.Quality.FirstPassAccepted, false, true)
 }
+
+func runConsultationExchange(t *testing.T, b workBoard, r, cardID string, coordMsgSec, devClaimSec, devPromptSec, devReplySec, devEndSec int64) {
+	t.Helper()
+	coord := b.start(r, "coordinator")
+	qMsg := b.act(r, "coordinator", "", "message", RequestInput{Recipient: cardID, Text: "consult question"})
+	stampMessage(t, b.Store, qMsg, coordMsgSec)
+	b.end(coord)
+	stampTurnTimes(t, b.Store, coord.Claim, coordMsgSec-1, secPtr(coordMsgSec), secPtr(coordMsgSec), nil, nil)
+
+	dev := b.start(r, cardID)
+	rMsg := b.act(r, cardID, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "consult advice"})
+	stampMessage(t, b.Store, rMsg, devReplySec)
+	b.end(dev)
+	stampTurnTimes(t, b.Store, dev.Claim, devClaimSec, secPtr(devPromptSec), secPtr(devEndSec), nil, nil)
+}
+
+func TestMetricsConsultationQueuedSinceAndDirectedTurnPreservation(t *testing.T) {
+	// Case 1: approve-card + directed message must report QueuedSince at approval time (T30),
+	// never backdating to card creation (T10) or consultation end (T20).
+	b1 := board(t)
+	r1 := b1.create()
+	coord := b1.start(r1, "coordinator")
+	b1.act(r1, "coordinator", "", "start", RequestInput{})
+	stampRequest(t, b1.Store, r1, 0, secPtr(5), nil)
+	c1 := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "Consult 1", Consultation: true})
+	stampCard(t, b1.Store, c1, 10)
+	q1 := b1.act(r1, "coordinator", "", "message", RequestInput{Recipient: c1, Text: "question"})
+	stampMessage(t, b1.Store, q1, 12)
+	b1.end(coord)
+	stampTurnTimes(t, b1.Store, coord.Claim, 1, secPtr(2), secPtr(13), nil, nil)
+
+	dev := b1.start(r1, c1)
+	r1Msg := b1.act(r1, c1, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "reply"})
+	stampMessage(t, b1.Store, r1Msg, 18)
+	b1.end(dev)
+	stampTurnTimes(t, b1.Store, dev.Claim, 15, secPtr(16), secPtr(20), nil, nil)
+
+	coord = b1.start(r1, "coordinator")
+	b1.act(r1, "coordinator", c1, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "approved"})
+	stampTransitions(t, b1.Store, c1, 30)
+	m1 := b1.act(r1, "coordinator", "", "message", RequestInput{Recipient: c1, Text: "start revised work"})
+	stampMessage(t, b1.Store, m1, 35)
+	b1.end(coord)
+	stampTurnTimes(t, b1.Store, coord.Claim, 25, secPtr(26), secPtr(36), nil, nil)
+
+	rm1, err := b1.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r1, Period: MetricsPeriod{AsOf: tsAt(40)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm1.Live.Queued) != 1 || rm1.Live.Queued[0].Participant != c1 {
+		t.Fatalf("expected c1 queued, got %+v", rm1.Live.Queued)
+	}
+	assertQueuedAt(t, "approve+directed", rm1.Live.Queued[0], 30)
+
+	// Case 2: approved card with unfinished dep runs a directed turn (leaving Consumed=0);
+	// once the dep finishes, the unconsumed planned->planned approval wake MUST survive.
+	b2 := board(t)
+	r2 := b2.create()
+	coord2 := b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", "", "start", RequestInput{})
+	stampRequest(t, b2.Store, r2, 0, secPtr(5), nil)
+	d0 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "Dep 0"})
+	c2 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "Consult 2", Consultation: true})
+	stampCard(t, b2.Store, d0, 10)
+	stampCard(t, b2.Store, c2, 10)
+	q2 := b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: c2, Text: "question"})
+	stampMessage(t, b2.Store, q2, 12)
+	b2.end(coord2)
+	stampTurnTimes(t, b2.Store, coord2.Claim, 1, secPtr(2), secPtr(13), nil, nil)
+
+	dev2 := b2.start(r2, c2)
+	r2Msg := b2.act(r2, c2, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "reply"})
+	stampMessage(t, b2.Store, r2Msg, 18)
+	b2.end(dev2)
+	stampTurnTimes(t, b2.Store, dev2.Claim, 15, secPtr(16), secPtr(20), nil, nil)
+
+	coord2 = b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", c2, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "depends on d0", DependsOn: []string{d0}})
+	stampTransitions(t, b2.Store, c2, 30)
+	dirBeforeDep := b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: c2, Text: "clarify while dep open"})
+	stampMessage(t, b2.Store, dirBeforeDep, 34)
+	b2.end(coord2)
+	stampTurnTimes(t, b2.Store, coord2.Claim, 25, secPtr(26), secPtr(35), nil, nil)
+
+	// Directed turn runs while d0 is unfinished -> consumed stays 0, consumedAt becomes T36 > T30.
+	dev2 = b2.start(r2, c2)
+	ackMsg := b2.act(r2, c2, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "waiting on d0"})
+	stampMessage(t, b2.Store, ackMsg, 37)
+	b2.end(dev2)
+	stampTurnTimes(t, b2.Store, dev2.Claim, 35, secPtr(36), secPtr(38), nil, nil)
+
+	// Consume coordinator wake from ackMsg, then finish d0 at T50.
+	coord2 = b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "noted"})
+	b2.end(coord2)
+	stampTurnTimes(t, b2.Store, coord2.Claim, 39, secPtr(40), secPtr(41), nil, nil)
+
+	d0Turn := b2.start(r2, d0)
+	b2.act(r2, d0, d0, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b2.act(r2, d0, d0, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("a", 40)})
+	b2.end(d0Turn)
+	stampTurnTimes(t, b2.Store, d0Turn.Claim, 42, secPtr(43), secPtr(46), nil, nil)
+
+	coord2 = b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", d0, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "d0 done"})
+	stampTransitions(t, b2.Store, d0, 44, 45, 50)
+	dirAfterDep := b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: c2, Text: "d0 is ready"})
+	stampMessage(t, b2.Store, dirAfterDep, 55)
+	b2.end(coord2)
+	stampTurnTimes(t, b2.Store, coord2.Claim, 48, secPtr(49), secPtr(56), nil, nil)
+
+	rm2, err := b2.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r2, Period: MetricsPeriod{AsOf: tsAt(60)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm2.Live.Queued) != 1 || rm2.Live.Queued[0].Participant != c2 || rm2.Live.Queued[0].QueuedSince == nil || *rm2.Live.Queued[0].QueuedSince != tsStr(50) {
+		t.Fatalf("expected unconsumed planned->planned approval wake preserved at T50, got %+v", rm2.Live.Queued)
+	}
+
+	// Case 3: pending card with wake > consumed + directed message at T35 must use only dirSince (T35).
+	b3 := board(t)
+	r3 := b3.create()
+	coord3 := b3.start(r3, "coordinator")
+	b3.act(r3, "coordinator", "", "start", RequestInput{})
+	stampRequest(t, b3.Store, r3, 0, secPtr(5), nil)
+	c3 := b3.act(r3, "coordinator", "", "add-card", RequestInput{Title: "Pending directed", Consultation: true})
+	stampCard(t, b3.Store, c3, 10)
+	m3 := b3.act(r3, "coordinator", "", "message", RequestInput{Recipient: c3, Text: "consult now"})
+	stampMessage(t, b3.Store, m3, 35)
+	b3.end(coord3)
+	stampTurnTimes(t, b3.Store, coord3.Claim, 1, secPtr(2), secPtr(36), nil, nil)
+	if _, err := b3.db.ExecContext(t.Context(), `UPDATE acp_assignments SET wake=1,consumed=0 WHERE request_id=? AND participant=?`, r3, c3); err != nil {
+		t.Fatal(err)
+	}
+	rm3, err := b3.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r3, Period: MetricsPeriod{AsOf: tsAt(40)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm3.Live.Queued) != 1 || rm3.Live.Queued[0].Participant != c3 {
+		t.Fatalf("expected c3 queued, got %+v", rm3.Live.Queued)
+	}
+	assertQueuedAt(t, "pending+wake+directed", rm3.Live.Queued[0], 35)
+}
+
+func TestMetricsApproveCardDependsOnIntervalHistory(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	coord := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	stampRequest(t, b.Store, r, 0, secPtr(5), nil)
+	d0 := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "d0"})
+	dUnf := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dUnf"})
+	dOld := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dOld"})
+	dNew := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "dNew"})
+	cAdd := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cAdd", Consultation: true})
+	cRemove := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cRemove", DependsOn: []string{dUnf}, Consultation: true})
+	cReplace := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "cReplace", DependsOn: []string{dOld}, Consultation: true})
+	for _, id := range []string{d0, dUnf, dOld, dNew, cAdd, cRemove, cReplace} {
+		stampCard(t, b.Store, id, 10)
+	}
+	qAdd := b.act(r, "coordinator", "", "message", RequestInput{Recipient: cAdd, Text: "consult cAdd"})
+	stampMessage(t, b.Store, qAdd, 12)
+	b.end(coord)
+	stampTurnTimes(t, b.Store, coord.Claim, 1, secPtr(2), secPtr(12), nil, nil)
+
+	// Complete consultation exchanges for all 3 cards.
+	devAdd := b.start(r, cAdd)
+	rAdd := b.act(r, cAdd, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "advice cAdd"})
+	stampMessage(t, b.Store, rAdd, 15)
+	b.end(devAdd)
+	stampTurnTimes(t, b.Store, devAdd.Claim, 13, secPtr(14), secPtr(16), nil, nil)
+	runConsultationExchange(t, b, r, cRemove, 17, 18, 19, 20, 21)
+	runConsultationExchange(t, b, r, cReplace, 22, 23, 24, 25, 26)
+
+	// Finish dOld at T25 before approvals at T40.
+	b.act(r, dOld, dOld, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, dOld, dOld, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("1", 40)})
+	b.act(r, "coordinator", dOld, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "dOld done"})
+	stampTransitions(t, b.Store, dOld, 20, 22, 25)
+
+	// Approve all 3 cards at T40 with changed depends_on: []->[d0], [dUnf]->[], [dOld]->[dNew].
+	b.act(r, "coordinator", cAdd, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "add d0", DependsOn: []string{d0}})
+	b.act(r, "coordinator", cRemove, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "clear dUnf", DependsOn: []string{}})
+	b.act(r, "coordinator", cReplace, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "swap dOld->dNew", DependsOn: []string{dNew}})
+	stampTransitions(t, b.Store, cAdd, 40)
+	stampTransitions(t, b.Store, cRemove, 40)
+	stampTransitions(t, b.Store, cReplace, 40)
+
+	// Live dependency waits at T50 (cAdd waiting since T40 => 10s, NOT 40s) and T55 (cReplace waiting since T40 => 15s, gap [25,40]).
+	cAddLive, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cAdd, Period: MetricsPeriod{AsOf: tsAt(50)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSingleDepWait(t, "cAdd@50", cAddLive.Live.DependencyWaiting, "planned", tsStr(10), secPtr(10000))
+
+	cRepLive, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cReplace, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(55), AsOf: tsAt(55)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSingleDepWait(t, "cReplace@55", cRepLive.Live.DependencyWaiting, "planned", tsStr(10), secPtr(15000))
+	// Historical cReplace in [0,55): [10,25] (dOld) + [40,55] (dNew) = 30s dep wait; [25,40] = 15s queue.
+	assertIntPtr(t, "cReplace.DepWait", cRepLive.Flow.DependencyWaitInPeriod.TotalMS, 30000, true)
+	assertIntPtr(t, "cReplace.Queue", cRepLive.Flow.QueueTimeInPeriod.TotalMS, 15000, true)
+
+	// Historical cAdd before approval [0,35): zero dep wait, 25s queue.
+	cAddPre, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cAdd, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(35), AsOf: tsAt(50)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntPtr(t, "cAddPre.DepWait", cAddPre.Flow.DependencyWaitInPeriod.TotalMS, 0, true)
+	assertIntPtr(t, "cAddPre.Queue", cAddPre.Flow.QueueTimeInPeriod.TotalMS, 25000, true)
+
+	// Finish d0 at T60, move cAdd to development at T70 and cRemove to development at T60.
+	b.act(r, d0, d0, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, d0, d0, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: strings.Repeat("2", 40)})
+	b.act(r, "coordinator", d0, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "d0 done"})
+	stampTransitions(t, b.Store, d0, 50, 55, 60)
+	b.act(r, cAdd, cAdd, "move", RequestInput{State: "development", ExpectedVersion: 2})
+	stampTransitions(t, b.Store, cAdd, 40, 70)
+	b.act(r, cRemove, cRemove, "move", RequestInput{State: "development", ExpectedVersion: 2})
+	stampTransitions(t, b.Store, cRemove, 40, 60)
+
+	// Historical cAdd in [0,80): [40,60] = 20s dep wait; [10,40] + [60,70] = 40s queue.
+	cAddFull, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cAdd, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(80), AsOf: tsAt(80)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntPtr(t, "cAddFull.DepWait", cAddFull.Flow.DependencyWaitInPeriod.TotalMS, 20000, true)
+	assertIntPtr(t, "cAddFull.Queue", cAddFull.Flow.QueueTimeInPeriod.TotalMS, 40000, true)
+
+	// Historical cRemove in [0,70): [10,40] = 30s dep wait preserved; [40,60] = 20s queue.
+	cRemFull, err := b.CardMetrics(t.Context(), CardMetricsQuery{CardID: cRemove, Period: MetricsPeriod{From: tsPtr(0), To: tsPtr(70), AsOf: tsAt(70)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntPtr(t, "cRemFull.DepWait", cRemFull.Flow.DependencyWaitInPeriod.TotalMS, 30000, true)
+	assertIntPtr(t, "cRemFull.Queue", cRemFull.Flow.QueueTimeInPeriod.TotalMS, 20000, true)
+}

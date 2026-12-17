@@ -52,6 +52,9 @@ type requestCLI struct {
 	ids                                                           map[string]*string
 	body                                                          map[string]any
 	query                                                         url.Values
+	clearDependsOn                                                bool
+	clearDependsOnSet                                             bool
+	dependsOnSet                                                  bool
 }
 
 func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
@@ -83,6 +86,9 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 		}
 		switch field {
 		case "options", "depends_on", "card_versions":
+			if field == "depends_on" {
+				c.dependsOnSet = true
+			}
 			values, _ := c.body[field].([]string)
 			c.body[field] = append(values, value)
 		case "expected_version":
@@ -113,6 +119,17 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 	}
 	if command == "result" {
 		fs.StringVar(&c.format, "format", outputFormatJSON, "output format (json|text)")
+	}
+	if command == "approve-card" {
+		fs.BoolFunc("clear-depends-on", "clear card dependencies (send empty depends_on array)", func(value string) error {
+			b, err := strconv.ParseBool(value)
+			if err != nil {
+				return errors.New("boolean value required")
+			}
+			c.clearDependsOnSet = true
+			c.clearDependsOn = b
+			return nil
+		})
 	}
 	for _, id := range []string{"request", "card", "decision", "participant", "review"} {
 		if strings.Contains(c.path, "{"+id+"}") {
@@ -212,6 +229,12 @@ func (c *requestCLI) validateOptions(command string, fs *flag.FlagSet) error {
 	}
 	if c.agentFile != "" && c.token != "" {
 		return errors.New("choose one credential")
+	}
+	if c.clearDependsOnSet && c.dependsOnSet {
+		return errors.New("cannot combine --clear-depends-on with --depends-on")
+	}
+	if c.clearDependsOn {
+		c.body["depends_on"] = []string{}
 	}
 	return nil
 }

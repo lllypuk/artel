@@ -83,7 +83,7 @@ var requestReviewMetricsSchema string
 //go:embed request_external_completions_schema.sql
 var requestExternalCompletionsSchema string
 
-const schemaVersion = 24
+const schemaVersion = 25
 
 type Store struct {
 	db                  *sql.DB
@@ -408,60 +408,34 @@ func migrateMetrics(ctx context.Context, tx *sql.Tx, version int) error {
 }
 
 func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error {
-	if err := migrateRequests(ctx, tx, version); err != nil {
-		return err
+	steps := []func(context.Context, *sql.Tx, int) error{
+		migrateRequests,
+		migrateACP,
+		migrateMetrics,
+		migrateRequestWorkspaces,
+		migrateRequestReviews,
+		migrateRequestEvents,
+		migrateRequestNotifications,
+		migrateACPRecovery,
+		migrateBlockReactions,
+		// Both sets of tables belong to v19. The delivery schema advances
+		// user_version after the callback tables are in the same transaction.
+		migrateRequestCallbacks,
+		migrateDeliveryPolicy,
+		migrateDeliveryGroups,
+		// Both changes belong to v21. The metrics schema advances user_version
+		// only after the overview indexes have been installed in this transaction.
+		migrateOverviewIndexes,
+		migrateRequestReviewMetrics,
+		migrateACPModelOptionRecovery,
+		migrateRequestExternalCompletions,
+		migrateACPClaudeAdapter,
+		migrateRequestTransitionDependsOn,
 	}
-	if err := migrateACP(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateMetrics(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateRequestWorkspaces(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateRequestReviews(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateRequestEvents(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateRequestNotifications(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateACPRecovery(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateBlockReactions(ctx, tx, version); err != nil {
-		return err
-	}
-	// Both sets of tables belong to v19. The delivery schema advances
-	// user_version after the callback tables are in the same transaction.
-	if err := migrateRequestCallbacks(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateDeliveryPolicy(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateDeliveryGroups(ctx, tx, version); err != nil {
-		return err
-	}
-	// Both changes belong to v21. The metrics schema advances user_version
-	// only after the overview indexes have been installed in this transaction.
-	if err := migrateOverviewIndexes(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateRequestReviewMetrics(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateACPModelOptionRecovery(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateRequestExternalCompletions(ctx, tx, version); err != nil {
-		return err
-	}
-	if err := migrateACPClaudeAdapter(ctx, tx, version); err != nil {
-		return err
+	for _, step := range steps {
+		if err := step(ctx, tx, version); err != nil {
+			return err
+		}
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{
 		"SELECT id,verifier,record FROM delivery_bindings LIMIT 0",

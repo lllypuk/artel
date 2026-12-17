@@ -30,6 +30,26 @@ func migrateRequests(ctx context.Context, tx *sql.Tx, version int) error {
 	}, "invalid request schema")
 }
 
+func migrateRequestTransitionDependsOn(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 25 {
+		ok, err := hasColumn(ctx, tx, "request_transitions", "previous_depends_on")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE request_transitions ADD COLUMN previous_depends_on TEXT CHECK(previous_depends_on IS NULL OR json_valid(previous_depends_on))"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=25;"); err != nil {
+			return err
+		}
+	}
+	return requireSchemaQueries(ctx, tx, []string{
+		"SELECT request_id,card_id,record,previous_depends_on FROM request_transitions LIMIT 0",
+	}, "invalid request transition schema")
+}
+
 type RequestInput struct {
 	CardVersions    []string                     `json:"card_versions,omitempty"`
 	ProjectID       string                       `json:"project_id,omitempty"`
@@ -189,6 +209,8 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 		query = "SELECT count(*) FROM pragma_table_info('work_requests') WHERE name=?"
 	case "request_cards":
 		query = "SELECT count(*) FROM pragma_table_info('request_cards') WHERE name=?"
+	case "request_transitions":
+		query = "SELECT count(*) FROM pragma_table_info('request_transitions') WHERE name=?"
 	case "request_channel":
 		query = "SELECT count(*) FROM pragma_table_info('request_channel') WHERE name=?"
 	case "acp_assignments":
@@ -895,6 +917,46 @@ func (t *requestTx) hasUnfinishedConsultationTurn(cardID string) (bool, error) {
 	return active, err
 }
 
+func (t *requestTx) applyApproveCardUpdates(c *domain.RequestCard, in RequestInput) (any, error) {
+	if in.Title != "" {
+		if !validResultText(in.Title, 1024, true) {
+			return nil, domain.Invalid("invalid title")
+		}
+		c.Title = in.Title
+	}
+	if in.DependsOn == nil {
+		return nil, nil
+	}
+	if err := t.validateCardDependencies(c.ID, in.DependsOn); err != nil {
+		return nil, err
+	}
+	var prevDepsJSON any
+	if !slices.Equal(c.DependsOn, in.DependsOn) {
+		prev := c.DependsOn
+		if prev == nil {
+			prev = []string{}
+		}
+		encoded, err := json.Marshal(prev)
+		if err != nil {
+			return nil, err
+		}
+		prevDepsJSON = string(encoded)
+	}
+	c.DependsOn = append([]string{}, in.DependsOn...)
+	return prevDepsJSON, nil
+}
+
+func (t *requestTx) recordCardApprovalTransition(change domain.CardTransition, prevDepsJSON any) error {
+	hasPrevDeps, err := hasColumn(t.ctx, t.tx, "request_transitions", "previous_depends_on")
+	if err != nil {
+		return err
+	}
+	if hasPrevDeps {
+		return t.write("INSERT INTO request_transitions(record,request_id,card_id,previous_depends_on) VALUES(?,?,?,?)", change, t.RequestID, change.CardID, prevDepsJSON)
+	}
+	return t.write("INSERT INTO request_transitions(record,request_id,card_id) VALUES(?,?,?)", change, t.RequestID, change.CardID)
+}
+
 func (t *requestTx) approveCard(in RequestInput) (any, error) {
 	active, err := t.hasActiveReview()
 	if err != nil {
@@ -919,17 +981,9 @@ func (t *requestTx) approveCard(in RequestInput) (any, error) {
 	if !validResultText(in.Reason, 4096, true) {
 		return nil, domain.Invalid("approval reason required")
 	}
-	if in.Title != "" {
-		if !validResultText(in.Title, 1024, true) {
-			return nil, domain.Invalid("invalid title")
-		}
-		c.Title = in.Title
-	}
-	if in.DependsOn != nil {
-		if err := t.validateCardDependencies(c.ID, in.DependsOn); err != nil {
-			return nil, err
-		}
-		c.DependsOn = append([]string{}, in.DependsOn...)
+	prevDepsJSON, err := t.applyApproveCardUpdates(&c, in)
+	if err != nil {
+		return nil, err
 	}
 	exchanged, err := t.hasCompletedConsultationExchange(c.ID)
 	if err != nil {
@@ -961,7 +1015,7 @@ func (t *requestTx) approveCard(in RequestInput) (any, error) {
 		Reason:    in.Reason,
 		CreatedAt: t.now,
 	}
-	if err = t.write("INSERT INTO request_transitions(record,request_id,card_id) VALUES(?,?,?)", change, t.RequestID, c.ID); err != nil {
+	if err = t.recordCardApprovalTransition(change, prevDepsJSON); err != nil {
 		return nil, err
 	}
 	return c, nil

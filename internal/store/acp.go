@@ -424,7 +424,18 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 		return domain.Coordinator, nil
 	case t.Actor == domain.Coordinator && v.State == "done":
 		var needsReview bool
-		err := t.tx.QueryRowContext(t.ctx, "SELECT NOT EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')!='done') OR EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state') IN ('review','testing','pull_request','release'))", t.RequestID, t.RequestID).Scan(&needsReview)
+		err := t.tx.QueryRowContext(t.ctx, `SELECT
+ NOT EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')!='done')
+ OR EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state') IN ('review','testing','pull_request','release'))
+ OR (
+  EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')!='done')
+  AND NOT EXISTS(
+   SELECT 1 FROM request_cards c
+   LEFT JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
+   WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done'
+    AND (NOT (`+cardConsultationPending+`) OR coalesce(a.directed,0)=1)
+  )
+ )`, t.RequestID, t.RequestID, t.RequestID, t.RequestID).Scan(&needsReview)
 		if err != nil {
 			return "", err
 		}
