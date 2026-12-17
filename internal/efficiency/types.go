@@ -56,6 +56,10 @@ type EffortMetric struct {
 	PromptMS                     *int64 `json:"prompt_ms"`
 	WallClockActiveMS            *int64 `json:"wall_clock_active_ms"`
 	NonAdditiveTurnCountsUnknown bool   `json:"non_additive_turn_counts_unknown,omitempty"`
+	// DurationIncomplete is set by a merge: the summed durations leave out
+	// turns whose duration is unknown, and the turn counts that would say
+	// how many were discarded or are no longer exact.
+	DurationIncomplete bool `json:"duration_incomplete,omitempty"`
 }
 
 // RoleEffortSummary mirrors store.RoleEffortSummary.
@@ -743,12 +747,16 @@ type ReworkCostAttribution struct {
 // RequestAnalysis represents one unified analyzed request (whether from full
 // `artelctl stats request` + `requests reviews` or compact summary input).
 type RequestAnalysis struct {
-	Key                   string                  `json:"key"`
-	RequestID             string                  `json:"request_id,omitempty"`
-	ProjectID             string                  `json:"project_id,omitempty"`
-	Label                 string                  `json:"label"`
-	SourceKind            string                  `json:"source_kind"`
-	Outcome               string                  `json:"outcome"`
+	Key        string `json:"key"`
+	RequestID  string `json:"request_id,omitempty"`
+	ProjectID  string `json:"project_id,omitempty"`
+	Label      string `json:"label"`
+	SourceKind string `json:"source_kind"`
+	Outcome    string `json:"outcome"`
+	// SnapshotOutcome is the state read from the exported fields of the
+	// selected snapshot alone. Outcome may come from an annotation of a
+	// bundle manifest; SnapshotOutcome never does. Section 5 reads it.
+	SnapshotOutcome       string                  `json:"snapshot_outcome"`
 	Window                *MetricsWindow          `json:"window"`
 	PeriodSlices          []PeriodSliceView       `json:"period_slices"`
 	LeadTimeMS            *int64                  `json:"lead_time_ms"`
@@ -776,9 +784,13 @@ type RequestAnalysis struct {
 	TransitionsIncomplete bool                    `json:"transitions_incomplete,omitempty"`
 	// Models lists the agent groups that ran in this request.
 	Models []RequestModelGroup `json:"models"`
-	// ModelAttribution says whether a role ran several groups
-	// (ModelAttribution* constants).
+	// ModelAttribution says whether a role ran several groups and whether the
+	// groups account for every turn (ModelAttribution* constants).
 	ModelAttribution string `json:"model_attribution"`
+	// ModelsCoverTurns is true when the turn counts of Models add up to the
+	// ACP turns of the request. A turn no group accounts for may have run
+	// on a model the export does not show.
+	ModelsCoverTurns bool `json:"models_cover_turns"`
 	// StateKnown, OwnerHelpKnown and BlocksFailuresKnown say whether the saved
 	// reports carried the fields that these request results are read from.
 	// A false flag makes the result unknown for this request, never zero.
@@ -844,10 +856,14 @@ type RoleBreakdown struct {
 const (
 	// ModelAttributionNoData: the request has no agent groups.
 	ModelAttributionNoData = "no_model_data"
-	// ModelAttributionSingle: every role that ran used one group.
+	// ModelAttributionSingle: every role that ran used one group, and the
+	// groups account for every turn of the request.
 	ModelAttributionSingle = "single_model_per_role"
 	// ModelAttributionShared: at least one role ran several groups.
 	ModelAttributionShared = "shared_role"
+	// ModelAttributionIncomplete: the groups do not account for every turn
+	// of the request, so a role that shows one group may have run others.
+	ModelAttributionIncomplete = "incomplete_coverage"
 )
 
 // Which saved report ties a model group to requests (ModelRequestOutcomes.Linkage).
@@ -862,9 +878,12 @@ const (
 // Whether request results can be read next to one model group alone
 // (ModelRequestOutcomes.Attribution).
 const (
-	ModelOutcomesExclusive   = "exclusive"
-	ModelOutcomesSharedRole  = "shared_role"
-	ModelOutcomesMixed       = "mixed"
+	ModelOutcomesExclusive  = "exclusive"
+	ModelOutcomesSharedRole = "shared_role"
+	ModelOutcomesMixed      = "mixed"
+	// ModelOutcomesIncomplete: no linked request proves the group alone, and
+	// at least one has groups that do not account for every turn.
+	ModelOutcomesIncomplete  = "incomplete"
 	ModelOutcomesUnavailable = "unavailable"
 )
 
@@ -917,7 +936,8 @@ type RequestModelGroup struct {
 	ACPTurns        int          `json:"acp_turns"`
 	Usage           UsageMetrics `json:"usage"`
 	// SharedRole is true when another group also ran in the same role of this
-	// request: the request results then belong to neither group alone.
+	// request: the request results then belong to neither group alone. False
+	// alone proves nothing where ModelsCoverTurns of the request is false.
 	SharedRole bool `json:"shared_role"`
 }
 
@@ -926,15 +946,22 @@ type RequestModelGroup struct {
 // request: it is counted for every group that ran in that request and is never
 // divided between groups or roles. Each result keeps its own availability, and
 // a result of a request that was not exported stays unknown rather than zero.
+//
+// The three request counts partition Count. SharedRoleRequests keep the joint
+// participation that the saved groups show. A group seen alone in its role is
+// exclusive only where the groups account for every turn of the request;
+// otherwise its requests count under IncompleteCoverageRequests, because a
+// model the export does not show may have run in the same role.
 type ModelRequestOutcomes struct {
 	// Known is false for a group of a project or agents slice that has no
 	// request identity; Count and all results are then unavailable.
-	Known                 bool   `json:"known"`
-	Count                 int    `json:"count"`
-	Linkage               string `json:"linkage"`
-	SharedRoleRequests    int    `json:"shared_role_requests"`
-	ExclusiveRoleRequests int    `json:"exclusive_role_requests"`
-	Attribution           string `json:"attribution"`
+	Known                      bool   `json:"known"`
+	Count                      int    `json:"count"`
+	Linkage                    string `json:"linkage"`
+	SharedRoleRequests         int    `json:"shared_role_requests"`
+	ExclusiveRoleRequests      int    `json:"exclusive_role_requests"`
+	IncompleteCoverageRequests int    `json:"incomplete_coverage_requests"`
+	Attribution                string `json:"attribution"`
 	// StateKnownRequests counts linked requests whose Artel state was exported.
 	StateKnownRequests int                   `json:"state_known_requests"`
 	ClosedRequests     int                   `json:"closed_requests"`

@@ -382,7 +382,7 @@ func (s *analysisState) buildRequests(report *AnalysisReport) {
 			ra.Reviews.ReviewOutcomeTotals = ra.Reviews.Observed.totals()
 		}
 		ra.Reviews.FirstRound = classifyFirstRound(ra.Reviews)
-		ra.Models, ra.ModelAttribution = buildRequestModels(b.models)
+		ra.Models, ra.ModelAttribution = buildRequestModels(b.models, ra.ModelsCoverTurns)
 		for _, g := range b.models {
 			s.modelGroups = append(s.modelGroups, modelContribution{group: g, requestKey: b.key, linkage: b.modelLinkage})
 		}
@@ -700,12 +700,16 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 	outcome := s.snapshotOutcome(primary, b.reqReports)
 
 	ra := RequestAnalysis{
-		Key:                   b.key,
-		RequestID:             primary.RequestID,
-		ProjectID:             primary.ProjectID,
-		Label:                 label,
-		SourceKind:            "stats_request",
-		Outcome:               outcome,
+		Key:        b.key,
+		RequestID:  primary.RequestID,
+		ProjectID:  primary.ProjectID,
+		Label:      label,
+		SourceKind: "stats_request",
+		Outcome:    outcome,
+		// Section 5 reads the state of the exported snapshot alone. Outcome
+		// may be an annotation of a bundle manifest, which stays with the
+		// summary sections.
+		SnapshotOutcome:       deriveRequestOutcome(primary, ""),
 		Window:                &winCopy,
 		PeriodSlices:          periodViews,
 		LeadTimeMS:            copyInt64Ptr(primary.Flow.LeadTimeMS),
@@ -733,6 +737,9 @@ func (s *analysisState) analyzeRequestReportsBucket(b *requestBucket) RequestAna
 		StateKnown:            requestStateKnown(primary),
 		OwnerHelpKnown:        ownerHelpKnown,
 		BlocksFailuresKnown:   blocksKnown,
+		// A turn that no group accounts for may have run on a model the
+		// export does not show.
+		ModelsCoverTurns: covered,
 	}
 	if covered && ra.UsageComplete {
 		ra.DevTokenShare = roleShareRatio(devUsage.TotalTokens, usage.TotalTokens)

@@ -1,0 +1,546 @@
+package efficiency_test
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/lllypuk/artel/internal/efficiency"
+)
+
+// markdownSection returns one numbered section of the Markdown report.
+func markdownSection(md, number string) string {
+	start := strings.Index(md, "\n## "+number+". ")
+	if start < 0 {
+		return ""
+	}
+	rest := md[start+1:]
+	if end := strings.Index(rest, "\n## "); end >= 0 {
+		rest = rest[:end+1]
+	}
+	return rest
+}
+
+func sameInt64Ptr(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// The tests of this file answer the first revmux round on the model outcomes
+// of Epic 12b. They load raw JSON, as decode_test.go does.
+
+// rawEffort is the effort of one turn of ms milliseconds with a known duration.
+func rawEffort(ms int) map[string]any {
+	return map[string]any{"claimed_turns": 1, "overlapping_turns": 1, "known_duration_turns": 1, "total_ms": ms, "wall_clock_active_ms": ms}
+}
+
+// rawKey is the key of a saved developer group that runs the given model.
+func rawKey(model string) map[string]any {
+	return map[string]any{"role": "developer", "adapter": "x", "profile_key": "p", "configured_model": model}
+}
+
+// rawGroup is a saved developer group of one turn that reported ten tokens.
+func rawGroup(model string, extra map[string]any) map[string]any {
+	group := map[string]any{"key": rawKey(model), "usage": rawUsage()}
+	for name, value := range extra {
+		group[name] = value
+	}
+	return group
+}
+
+// rawWindow is a window that ends at to, or at as_of when to is nil.
+func rawWindow(asOf string, from, to any) map[string]any {
+	return map[string]any{"as_of": asOf, "from": from, "to": to}
+}
+
+// rawUsageWithCost is the usage of one turn with ten tokens and a cost.
+func rawUsageWithCost() map[string]any {
+	usage := rawUsage()
+	usage["cost"] = map[string]any{
+		"by_currency":    []any{map[string]any{"currency": "USD", "total": 0.1, "reported_turns": 1}},
+		"reported_turns": 1, "missing_turns": 0, "total_turns": 1,
+	}
+	return usage
+}
+
+func rawJSONContains(t *testing.T, rep *efficiency.AnalysisReport, wants ...string) {
+	t.Helper()
+	raw, err := efficiency.FormatJSON(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContainsAll(t, "json", string(raw), wants...)
+}
+
+// loadedUsage loads one saved request that carries the given usage and
+// returns the usage as the loader decoded it.
+func loadedUsage(t *testing.T, usage map[string]any) efficiency.UsageMetrics {
+	t.Helper()
+	dir := t.TempDir()
+	writeRaw(t, dir, "request.json", rawRequest(rawFirst, map[string]any{"usage": usage}))
+	ds, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{dir}})
+	if err != nil {
+		t.Fatalf("the export must load: %v", err)
+	}
+	return ds.Artifacts[0].Request.Usage
+}
+
+// TestRound5UnknownDurationSurvivesMerges covers bugs+impl-2: the duration of
+// a group is known for one of its two turns, the two turns are saved as two
+// windows of one request, and the group is then merged with another request.
+// The visible failure is «1 мин 0 с» shown as the active time of the group
+// with no mark: merging the windows discards the turn counts that carried the
+// unknown duration.
+func TestRound5UnknownDurationSurvivesMerges(t *testing.T) {
+	const (
+		splitRequest = "94949494-1111-4111-8111-111111111111"
+		otherRequest = "94949494-2222-4222-8222-222222222222"
+	)
+	for _, tc := range []struct {
+		name       string
+		otherTurns bool
+		wantMS     int64
+		wantText   string
+	}{
+		{"windows_of_one_request", false, 60000, "1 мин 0 с"},
+		{"then_merged_with_another_request", true, 90000, "1 мин 30 с"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// The turn of the first window has a known duration of one minute.
+			writeRaw(t, dir, "early.json", rawRequest(splitRequest, map[string]any{
+				"window": rawWindow("2026-12-14T11:00:00Z", nil, nil),
+				"flow":   map[string]any{"state": "in_progress"},
+				"usage":  rawUsage(),
+				"agents": []any{rawGroup("M", map[string]any{"effort": rawEffort(60000)})},
+			}))
+			// The turn of the second window has no effort section.
+			writeRaw(t, dir, "late.json", rawRequest(splitRequest, map[string]any{
+				"window": rawWindow("2026-12-14T12:00:00Z", "2026-12-14T11:00:00Z", "2026-12-14T12:00:00Z"),
+				"flow":   map[string]any{"state": "done"},
+				"usage":  rawUsage(),
+				"agents": []any{rawGroup("M", nil)},
+			}))
+			if tc.otherTurns {
+				writeRaw(t, dir, "other.json", rawRequest(otherRequest, map[string]any{
+					"flow":   map[string]any{"state": "done"},
+					"usage":  rawUsage(),
+					"agents": []any{rawGroup("M", map[string]any{"effort": rawEffort(30000)})},
+				}))
+			}
+			rep := loadAndAnalyzeDir(t, dir)
+			if len(rep.Models) != 1 {
+				t.Fatalf("expected one model group: %+v", rep.Models)
+			}
+			e := rep.Models[0].Effort
+			if e.TotalMS == nil || *e.TotalMS != tc.wantMS || !e.DurationIncomplete || e.KnownDurationTurns != nil || e.UnknownDurationTurns != nil {
+				t.Fatalf("the unknown duration must stay marked once the turn counts are discarded: %+v", e)
+			}
+			const mark = " (известно не для всех ходов)"
+			text, md := efficiency.FormatText(rep), efficiency.FormatMarkdown(rep)
+			// Sections 4 and 5 print the same duration of the group; both mark it.
+			assertContainsAll(t, "text", modelTextBlock(sectionText(text, modelSectionHeading), rawLabel),
+				"активное время: "+tc.wantText+mark)
+			assertContainsAll(t, "text", sectionText(text, "4. Вклад моделей, адаптеров и профилей"),
+				"effort="+tc.wantText+mark+", стоимость=")
+			assertContainsAll(t, "markdown", markdownSection(md, "4"), "| "+tc.wantText+mark+" |")
+			assertContainsAll(t, "markdown", markdownSection(md, "5"), "| "+tc.wantText+mark+" |")
+			rawJSONContains(t, rep, `"duration_incomplete": true`)
+		})
+	}
+}
+
+// TestRound5SnapshotOutcomeIgnoresBundleAnnotation covers docs+tests-1: one
+// bundle entry annotated outcome=blocked over a request that was exported as
+// done with no blocked turn. The visible failure is the request counted as
+// blocked in section 5 twice, by its state and by its blocks, on the word of
+// the annotation alone.
+func TestRound5SnapshotOutcomeIgnoresBundleAnnotation(t *testing.T) {
+	dir := t.TempDir()
+	writeRaw(t, dir, "done.json", rawRequest(rawFirst, rawReportedFields("done", rawLive(0), nil)))
+	writeRaw(t, dir, "bundle.json", map[string]any{
+		"schema": efficiency.BundleSchemaVersion,
+		"requests": []any{map[string]any{
+			"label": "Аннотированный запрос", "outcome": "blocked", "stats_request": "done.json",
+		}},
+	})
+	rep := loadAndAnalyzeFiles(t, filepath.Join(dir, "bundle.json"))
+
+	// The summary keeps the annotation, as it did before this change.
+	if r := rep.Requests[0]; r.Outcome != "блокировка" || r.SnapshotOutcome != "закрыт" || !r.StateKnown {
+		t.Fatalf("outcome=%q snapshot_outcome=%q state_known=%t", r.Outcome, r.SnapshotOutcome, r.StateKnown)
+	}
+	if rep.Totals.BlockedRequests != 1 || rep.Totals.ClosedRequests != 0 {
+		t.Errorf("the summary must keep the annotated state: %+v", rep.Totals)
+	}
+	// Section 5 reads the exported snapshot.
+	ro := rep.Models[0].Requests
+	if ro.StateKnownRequests != 1 || ro.ClosedRequests != 1 || ro.BlockedRequests != 0 || ro.OtherRequests != 0 ||
+		ro.BlocksFailures.BlockedRequests != 0 || ro.BlocksFailures.BlockedTurns != 0 {
+		t.Errorf("an annotation must not block a request in section 5: %+v", ro)
+	}
+	section := modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel)
+	assertContainsAll(t, "text", section,
+		"исходы тех же запросов (1): закрыт: 1, блокировка: 0, прочие: 0",
+		"запросов с блокировками: 0, со сбоями: 0",
+	)
+	assertLacksAll(t, "text", section, "закрыт: 0, блокировка: 1")
+	assertContainsAll(t, "markdown", efficiency.FormatMarkdown(rep),
+		"| "+rawLabel+" | 1 | закрыт: 1, блокировка: 0, прочие: 0 |",
+		"| запросов с блокировками: 0, со сбоями: 0;",
+	)
+	rawJSONContains(t, rep, `"outcome": "блокировка"`, `"snapshot_outcome": "закрыт"`)
+}
+
+// TestRound5RequestModelLabelIsSanitized covers arch+quality-1: every
+// component of a saved model label (adapter, profile, model, level) with an
+// escape sequence, a direction override or a line break. The visible failure
+// is that text reaching the report untouched in the model line of a request.
+func TestRound5RequestModelLabelIsSanitized(t *testing.T) {
+	// The control characters are built from their code points: the source
+	// of the test holds none of them.
+	var (
+		esc      = string(rune(0x1b))
+		embed    = string(rune(0x202a))
+		override = string(rune(0x202e))
+	)
+	colored, redirected := esc+"[31mred"+esc+"[0m", "a"+override+"b"
+	for _, tc := range []struct {
+		name, component, saved, clean string
+	}{
+		{"adapter_escape", "adapter", colored, "red"},
+		{"adapter_direction", "adapter", redirected, "ab"},
+		{"adapter_line_break", "adapter", "a\nb", "a b"},
+		{"profile_escape", "profile_key", colored, "red"},
+		{"profile_direction", "profile_key", "a" + embed + "b", "ab"},
+		{"profile_line_break", "profile_key", "a\rb", "a b"},
+		{"model_escape", "configured_model", "M" + esc + "[0mINJECTED", "MINJECTED"},
+		{"model_direction", "configured_model", "M" + override + "INJECTED", "MINJECTED"},
+		{"model_line_break", "configured_model", "M\nINJECTED", "M INJECTED"},
+		{"level_id_escape", "configured_level_id", "lvl" + esc + "[2J", "lvl"},
+		{"level_id_direction", "configured_level_id", "lvl" + embed, "lvl"},
+		{"level_value_tab", "configured_level_value", "x\tINJECTED", "x INJECTED"},
+		{"level_value_direction", "configured_level_value", "x" + override + "INJECTED", "xINJECTED"},
+		{"level_value_line_break", "configured_level_value", "x\nINJECTED", "x INJECTED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// The label is model · adapter · profile · level, where the level
+			// is id=value, as the daemon writes it.
+			label := map[string]string{"configured_model": "M", "adapter": "x", "profile_key": "p", "level": "default"}
+			key := rawKey("M")
+			switch tc.component {
+			case "configured_level_id":
+				key["configured_level_id"], key["configured_level_value"] = tc.saved, "x"
+				label["level"] = tc.clean + "=x"
+			case "configured_level_value":
+				key["configured_level_id"], key["configured_level_value"] = "lvl", tc.saved
+				label["level"] = "lvl=" + tc.clean
+			default:
+				key[tc.component] = tc.saved
+				label[tc.component] = tc.clean
+			}
+			doc := rawRequest(rawFirst, rawReportedFields("done", rawLive(0), nil))
+			doc["agents"] = []any{map[string]any{"key": key, "usage": rawUsage(), "effort": rawEffort(1000), "reliability": rawZeroReliability()}}
+			writeRaw(t, dir, "request.json", doc)
+			rep := loadAndAnalyzeDir(t, dir)
+
+			want := strings.Join([]string{label["configured_model"], label["adapter"], label["profile_key"], label["level"]}, " · ")
+			text, md := efficiency.FormatText(rep), efficiency.FormatMarkdown(rep)
+			// The model line of the request is one line that holds the
+			// cleaned label and nothing of the saved one.
+			var modelsLine string
+			for _, line := range strings.Split(text, "\n") {
+				if strings.HasPrefix(line, "  модели: ") {
+					modelsLine = line
+				}
+			}
+			if wantLine := "  модели: разработчик — " + want + " (ходов: 1). По одной модели на роль."; modelsLine != wantLine {
+				t.Errorf("model line of the request:\n got %q\nwant %q", modelsLine, wantLine)
+			}
+			assertContainsAll(t, "markdown", md, "| "+want+" (1) | одна |")
+			for _, out := range []string{text, md} {
+				assertLacksAll(t, "report", out, esc, embed, override, "\nINJECTED")
+			}
+		})
+	}
+}
+
+// assertIncompleteCoverage reads one request whose saved groups do not
+// account for every turn, in every format.
+func assertIncompleteCoverage(t *testing.T, rep *efficiency.AnalysisReport, coveredTurns string) {
+	t.Helper()
+	r := rep.Requests[0]
+	if r.ModelsCoverTurns || r.ModelAttribution != efficiency.ModelAttributionIncomplete {
+		t.Errorf("groups that do not account for every turn prove no single model: cover=%t attribution=%q", r.ModelsCoverTurns, r.ModelAttribution)
+	}
+	ro := rep.Models[0].Requests
+	if ro.Count != 1 || ro.IncompleteCoverageRequests != 1 || ro.ExclusiveRoleRequests != 0 || ro.SharedRoleRequests != 0 || ro.Attribution != efficiency.ModelOutcomesIncomplete {
+		t.Errorf("attribution of the model: %+v", ro)
+	}
+	text := efficiency.FormatText(rep)
+	assertContainsAll(t, "request block", requestTextBlock(sectionText(text, "2. Сводка по запросам"), r.RequestID),
+		"Группы агентов покрывают "+coveredTurns+" ходов запроса.",
+		"Единственность модели не доказана: итоги запроса могут относиться и к модели, которой нет в выгрузке.",
+	)
+	section := sectionText(text, modelSectionHeading)
+	assertContainsAll(t, "model comparison", modelTextBlock(section, rawLabel),
+		"запросов: 1 (в 1 — группы не покрывают все ходы), ходов: 1",
+		"атрибуция итогов: единственность модели не доказана: в 1 из 1 запр. группы агентов не покрывают все ходы; итоги не относятся к одной модели",
+	)
+	assertContainsAll(t, "role header", section, "Роль: разработчик — запросов: 1, с неполным покрытием ходов группами: 1, групп: 1")
+	assertLacksAll(t, "text", text, "По одной модели на роль.", "по одной модели на роль в каждом запросе")
+	assertContainsAll(t, "markdown", efficiency.FormatMarkdown(rep), "| одна наблюдаемая; группы покрывают не все ходы запроса |")
+	rawJSONContains(t, rep, `"models_cover_turns": false`, `"model_attribution": "incomplete_coverage"`,
+		`"incomplete_coverage_requests": 1`, `"attribution": "incomplete"`)
+}
+
+// TestRound5GroupCoverageKeepsAttributionHonest covers adversarial-2: the
+// saved groups of a request account for one of its two turns, or one of its
+// windows has no agents. The visible failure is the request reported as
+// «по одной модели на роль» and the model as the only one of its role, while
+// a model the export does not show may have run the other turn.
+func TestRound5GroupCoverageKeepsAttributionHonest(t *testing.T) {
+	t.Run("one_of_two_turns_shown", func(t *testing.T) {
+		dir := t.TempDir()
+		doc := rawRequest(rawFirst, rawReportedFields("done", rawLive(0), nil))
+		usage := rawUsage()
+		usage["acp_turns"] = 2
+		doc["usage"] = usage
+		writeRaw(t, dir, "request.json", doc)
+		assertIncompleteCoverage(t, loadAndAnalyzeDir(t, dir), "1 из 2")
+	})
+
+	t.Run("window_without_agents", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRaw(t, dir, "early.json", rawRequest(rawFirst, map[string]any{
+			"window": rawWindow("2026-12-14T11:00:00Z", nil, nil),
+			"flow":   map[string]any{"state": "in_progress"},
+			"usage":  rawUsage(),
+			"agents": []any{rawGroup("M", map[string]any{"effort": rawEffort(1000), "reliability": rawZeroReliability()})},
+		}))
+		late := rawRequest(rawFirst, map[string]any{
+			"window": rawWindow("2026-12-14T12:00:00Z", "2026-12-14T11:00:00Z", "2026-12-14T12:00:00Z"),
+			"flow":   map[string]any{"state": "done"},
+			"usage":  rawUsage(),
+		})
+		late["agents"] = []any{}
+		writeRaw(t, dir, "late.json", late)
+		rep := loadAndAnalyzeDir(t, dir)
+		assertIncompleteCoverage(t, rep, "1 из 2")
+
+		// The participation that the export does show is kept as it was.
+		if r := rep.Requests[0]; len(r.Models) != 1 || r.Models[0].ACPTurns != 1 {
+			t.Errorf("the observed turn of the model is kept: %+v", r.Models)
+		}
+		if u := rep.Models[0].Usage; u.ACPTurns != 1 || *u.TotalTokens.Total != 10 {
+			t.Errorf("the observed spend of the model is kept: %+v", u)
+		}
+	})
+
+	t.Run("joint_participation_is_kept", func(t *testing.T) {
+		dir := t.TempDir()
+		doc := rawRequest(rawFirst, rawReportedFields("done", rawLive(0), nil))
+		usage := rawUsage()
+		usage["acp_turns"] = 3
+		doc["usage"] = usage
+		doc["agents"] = []any{
+			rawGroup("A", map[string]any{"reliability": rawZeroReliability()}),
+			rawGroup("B", map[string]any{"reliability": rawZeroReliability()}),
+		}
+		writeRaw(t, dir, "request.json", doc)
+		rep := loadAndAnalyzeDir(t, dir)
+
+		if r := rep.Requests[0]; r.ModelsCoverTurns || r.ModelAttribution != efficiency.ModelAttributionShared || !r.Models[0].SharedRole || !r.Models[1].SharedRole {
+			t.Errorf("two observed groups are a known joint participation even over three turns: cover=%t attribution=%q", r.ModelsCoverTurns, r.ModelAttribution)
+		}
+		for _, m := range rep.Models {
+			if ro := m.Requests; ro.SharedRoleRequests != 1 || ro.IncompleteCoverageRequests != 0 || ro.ExclusiveRoleRequests != 0 || ro.Attribution != efficiency.ModelOutcomesSharedRole {
+				t.Errorf("%s: %+v", m.ConfiguredModel, m.Requests)
+			}
+		}
+		text := efficiency.FormatText(rep)
+		assertContainsAll(t, "role header", sectionText(text, modelSectionHeading),
+			"Роль: разработчик — запросов: 1, из них с несколькими моделями в роли: 1, с неполным покрытием ходов группами: 1, групп: 2",
+		)
+		assertContainsAll(t, "request block", requestTextBlock(sectionText(text, "2. Сводка по запросам"), rawFirst),
+			"В роли работало несколько моделей: итоги запроса относятся ко всем им и не приписываются одной. Группы агентов покрывают 2 из 3 ходов запроса.",
+		)
+	})
+
+	t.Run("complete_coverage_control", func(t *testing.T) {
+		dir := t.TempDir()
+		doc := rawRequest(rawFirst, rawReportedFields("done", rawLive(0), nil))
+		usage := rawUsage()
+		usage["acp_turns"] = 2
+		doc["usage"] = usage
+		doc["agents"] = []any{
+			rawGroup("A", map[string]any{"reliability": rawZeroReliability()}),
+			rawGroup("B", map[string]any{"reliability": rawZeroReliability()}),
+		}
+		writeRaw(t, dir, "request.json", doc)
+		rep := loadAndAnalyzeDir(t, dir)
+
+		if r := rep.Requests[0]; !r.ModelsCoverTurns || r.ModelAttribution != efficiency.ModelAttributionShared {
+			t.Errorf("groups that add up to the turns cover the request: cover=%t attribution=%q", r.ModelsCoverTurns, r.ModelAttribution)
+		}
+		assertLacksAll(t, "role header", sectionText(efficiency.FormatText(rep), modelSectionHeading), "с неполным покрытием ходов группами")
+	})
+}
+
+// TestRound5CounterRowsReconcileWithTurns covers adversarial-4 and
+// bugs+impl-4: a saved counter row or cost that does not agree with the turns
+// of its usage. The visible failure is a turn that is neither reported nor
+// missing, which hides the gap once the report is merged with a complete one,
+// or two missing turns added to a counter that was reported on every turn.
+func TestRound5CounterRowsReconcileWithTurns(t *testing.T) {
+	type row struct{ reported, missing, total int }
+	t.Run("token_rows", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			turns int
+			row   map[string]any
+			total *int64
+			want  row
+		}{
+			{"null_total_with_total_turns", 1, map[string]any{"total": nil, "total_turns": 1}, nil, row{0, 1, 1}},
+			{"reported_turn_without_value", 1, map[string]any{"total": nil, "reported_turns": 1, "total_turns": 1}, nil, row{0, 1, 1}},
+			{"reported_without_total_turns", 2, map[string]any{"total": 100, "reported_turns": 2}, int64Ptr(100), row{2, 0, 2}},
+			{"reported_on_one_of_two", 2, map[string]any{"total": 100, "reported_turns": 1, "total_turns": 1}, int64Ptr(100), row{1, 1, 2}},
+			{"own_denominator_is_kept", 2, map[string]any{"total": 100, "reported_turns": 2, "missing_turns": 1}, int64Ptr(100), row{2, 1, 3}},
+			{"explicit_zero_stays", 1, map[string]any{"total": 0, "reported_turns": 1, "total_turns": 1}, int64Ptr(0), row{1, 0, 1}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := loadedUsage(t, map[string]any{"acp_turns": tc.turns, "input_tokens": tc.row}).InputTokens
+				if !sameInt64Ptr(c.Total, tc.total) || c.ReportedTurns != tc.want.reported || c.MissingTurns != tc.want.missing || c.TotalTurns != tc.want.total {
+					t.Fatalf("row reconciled to total=%v reported=%d missing=%d total_turns=%d, want total=%v reported=%d missing=%d total_turns=%d",
+						c.Total, c.ReportedTurns, c.MissingTurns, c.TotalTurns, tc.total, tc.want.reported, tc.want.missing, tc.want.total)
+				}
+				if c.MissingTurns+c.ReportedTurns != c.TotalTurns || c.TotalTurns < tc.turns {
+					t.Errorf("every turn must be reported or missing and none lost: %+v", c)
+				}
+			})
+		}
+	})
+
+	t.Run("cost_rows", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			turns int
+			cost  map[string]any
+			want  row
+		}{
+			{"total_turns_only", 1, map[string]any{"total_turns": 1}, row{0, 1, 1}},
+			{"reported_without_total_turns", 2, map[string]any{"reported_turns": 1, "missing_turns": 0}, row{1, 1, 2}},
+			{"amount_proves_a_reported_turn", 2, map[string]any{"by_currency": []any{map[string]any{"currency": "USD", "total": 0.1, "reported_turns": 1}}}, row{1, 1, 2}},
+			{"amount_without_value_proves_nothing", 1, map[string]any{"by_currency": []any{map[string]any{"currency": "USD", "total": nil, "reported_turns": 1}}}, row{0, 1, 1}},
+			{"reported_on_every_turn", 2, map[string]any{"reported_turns": 2, "missing_turns": 0}, row{2, 0, 2}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := loadedUsage(t, map[string]any{"acp_turns": tc.turns, "cost": tc.cost}).Cost
+				if c.ReportedTurns != tc.want.reported || c.MissingTurns != tc.want.missing || c.TotalTurns != tc.want.total {
+					t.Fatalf("cost reconciled to reported=%d missing=%d total_turns=%d, want reported=%d missing=%d total_turns=%d",
+						c.ReportedTurns, c.MissingTurns, c.TotalTurns, tc.want.reported, tc.want.missing, tc.want.total)
+				}
+			})
+		}
+	})
+
+	// The gap must stay visible after a merge with a complete turn, whichever
+	// report the analysis merges first.
+	for _, sparseFirst := range []bool{true, false} {
+		name := map[bool]string{true: "gap_merged_before_full_turn", false: "gap_merged_after_full_turn"}[sparseFirst]
+		t.Run(name, func(t *testing.T) { assertGapStaysVisibleWhenMerged(t, sparseFirst) })
+	}
+}
+
+// assertGapStaysVisibleWhenMerged merges one report whose counter row and
+// cost state a turn without a value with one complete turn. File names
+// decide which report the analysis meets first.
+func assertGapStaysVisibleWhenMerged(t *testing.T, sparseFirst bool) {
+	t.Helper()
+	dir := t.TempDir()
+	sparseUsage := map[string]any{
+		"acp_turns":    1,
+		"input_tokens": map[string]any{"total": nil, "total_turns": 1},
+		"cost":         map[string]any{"total_turns": 1},
+	}
+	sparse := rawRequest(rawFirst, map[string]any{
+		"flow": map[string]any{"state": "done"}, "usage": sparseUsage, "agents": []any{rawGroup("M", map[string]any{"usage": sparseUsage})},
+	})
+	full := rawRequest(rawSecond, map[string]any{
+		"flow": map[string]any{"state": "done"}, "usage": rawUsageWithCost(), "agents": []any{rawGroup("M", map[string]any{"usage": rawUsageWithCost()})},
+	})
+	if sparseFirst {
+		writeRaw(t, dir, "a-sparse.json", sparse)
+		writeRaw(t, dir, "b-full.json", full)
+	} else {
+		writeRaw(t, dir, "a-full.json", full)
+		writeRaw(t, dir, "b-sparse.json", sparse)
+	}
+	rep := loadAndAnalyzeDir(t, dir)
+	if len(rep.Models) != 1 {
+		t.Fatalf("expected one model group: %+v", rep.Models)
+	}
+	u := rep.Models[0].Usage
+	if c := u.InputTokens; c.Total == nil || *c.Total != 10 || c.ReportedTurns != 1 || c.MissingTurns != 1 || c.TotalTurns != 2 {
+		t.Errorf("the turn without a value must stay missing in the merged coverage: %+v", c)
+	}
+	if c := u.Cost; c.ReportedTurns != 1 || c.MissingTurns != 1 || c.TotalTurns != 2 {
+		t.Errorf("the turn without cost must stay missing in the merged coverage: %+v", c)
+	}
+	assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel),
+		"input: 10 (неполн. 1/2)",
+		"стоимость: USD 0.1000 (1 ходов) [покрытие 1/2]",
+		"total и счётчики: не проверено",
+	)
+}
+
+// TestRound5GroupReliabilityNeedsEveryTurn covers bugs+impl-3: a saved group
+// whose reliability carries the counters but no total_turns, a zero one, or
+// one below the turns of the group. The visible failure is
+// reliability_exported true next to «собственных ходов группы: нет данных»,
+// or zeros of the group's own turns shown for turns they do not cover.
+func TestRound5GroupReliabilityNeedsEveryTurn(t *testing.T) {
+	// rawZeroReliability carries every counter for one turn, the one turn of
+	// the group. Each case below removes or changes one thing in it.
+	withoutCounters := rawZeroReliability()
+	for _, name := range []string{"failed_starts", "stalled_turns", "timeouts", "interruptions"} {
+		delete(withoutCounters, name)
+	}
+	zeroTurns, noTurns := rawZeroReliability(), rawZeroReliability()
+	zeroTurns["total_turns"], noTurns["total_turns"] = 0, nil
+	for _, tc := range []struct {
+		name        string
+		reliability map[string]any
+		exported    bool
+	}{
+		{"every_turn", rawZeroReliability(), true},
+		{"zero_total_turns", zeroTurns, false},
+		{"without_total_turns", noTurns, false},
+		{"without_failure_counters", withoutCounters, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			doc := rawRequest(rawFirst, rawReportedFields("done", rawLive(0), nil))
+			doc["agents"] = []any{rawGroup("M", map[string]any{"reliability": tc.reliability})}
+			writeRaw(t, dir, "request.json", doc)
+			rep := loadAndAnalyzeDir(t, dir)
+			if len(rep.Models) != 1 {
+				t.Fatalf("expected one model group: %+v", rep.Models)
+			}
+			if rep.Models[0].ReliabilityExported != tc.exported {
+				t.Errorf("reliability_exported=%t, want %t", rep.Models[0].ReliabilityExported, tc.exported)
+			}
+			own := "; собственных ходов группы: нет данных"
+			if tc.exported {
+				own = "; собственных ходов группы: блокировки: 0, сбои: 0"
+			}
+			assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel), own)
+			rawJSONContains(t, rep, fmt.Sprintf(`"reliability_exported": %t`, tc.exported))
+		})
+	}
+}

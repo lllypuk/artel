@@ -108,8 +108,10 @@ func mergeAgentGroups(groups []AgentGroupStats) []AgentGroupStats {
 }
 
 // buildRequestModels lists the groups that ran in one request and marks every
-// role that ran more than one of them.
-func buildRequestModels(groups []AgentGroupStats) ([]RequestModelGroup, string) {
+// role that ran more than one of them. A role that shows one group is called
+// single only where the groups account for every turn of the request
+// (coverTurns): a turn no group accounts for may have run on another model.
+func buildRequestModels(groups []AgentGroupStats, coverTurns bool) ([]RequestModelGroup, string) {
 	ordered := append([]AgentGroupStats(nil), groups...)
 	sort.SliceStable(ordered, func(i, j int) bool {
 		return lessModelKey(modelKeyOf(ordered[i].Key), modelKeyOf(ordered[j].Key))
@@ -132,15 +134,21 @@ func buildRequestModels(groups []AgentGroupStats) ([]RequestModelGroup, string) 
 			Usage:           g.Usage,
 		})
 	}
-	attribution := ModelAttributionNoData
-	if len(models) > 0 {
-		attribution = ModelAttributionSingle
-		for i := range models {
-			if len(perRole[models[i].Role]) > 1 {
-				models[i].SharedRole = true
-				attribution = ModelAttributionShared
-			}
+	shared := false
+	for i := range models {
+		if len(perRole[models[i].Role]) > 1 {
+			models[i].SharedRole = true
+			shared = true
 		}
+	}
+	attribution := ModelAttributionSingle
+	switch {
+	case len(models) == 0:
+		attribution = ModelAttributionNoData
+	case shared:
+		attribution = ModelAttributionShared
+	case !coverTurns:
+		attribution = ModelAttributionIncomplete
 	}
 	return models, attribution
 }
@@ -189,12 +197,15 @@ func modelRequestOutcomes(k modelKey, members map[string]bool, linkage string, r
 	sort.Strings(keys)
 	var rounds, returns outcomeTotalAcc
 	for _, key := range keys {
-		if len(roleGroups[key][k.role]) > 1 {
-			out.SharedRoleRequests++
-		} else {
-			out.ExclusiveRoleRequests++
-		}
 		r := byKey[key]
+		switch {
+		case len(roleGroups[key][k.role]) > 1:
+			out.SharedRoleRequests++
+		case r != nil && r.ModelsCoverTurns:
+			out.ExclusiveRoleRequests++
+		default:
+			out.IncompleteCoverageRequests++
+		}
 		if r == nil {
 			continue
 		}
@@ -209,11 +220,13 @@ func modelRequestOutcomes(k modelKey, members map[string]bool, linkage string, r
 		accumulateOwnerHelp(&out.OwnerHelp, r)
 		accumulateBlocksFailures(&out.BlocksFailures, r)
 	}
-	switch out.SharedRoleRequests {
-	case 0:
+	switch {
+	case out.SharedRoleRequests == 0 && out.IncompleteCoverageRequests == 0:
 		out.Attribution = ModelOutcomesExclusive
-	case out.Count:
+	case out.ExclusiveRoleRequests == 0 && out.IncompleteCoverageRequests == 0:
 		out.Attribution = ModelOutcomesSharedRole
+	case out.ExclusiveRoleRequests == 0:
+		out.Attribution = ModelOutcomesIncomplete
 	default:
 		out.Attribution = ModelOutcomesMixed
 	}
@@ -226,13 +239,14 @@ func modelRequestOutcomes(k modelKey, members map[string]bool, linkage string, r
 // only where the saved reports carried its fields; one they left out stays
 // unknown for that request instead of becoming zero.
 
-// accumulateRequestState counts the Artel state where it was exported.
+// accumulateRequestState counts the state of the exported snapshot where it
+// was exported. An annotation of a bundle manifest does not reach it.
 func accumulateRequestState(out *ModelRequestOutcomes, r *RequestAnalysis) {
 	if !r.StateKnown {
 		return
 	}
 	out.StateKnownRequests++
-	switch r.Outcome {
+	switch r.SnapshotOutcome {
 	case "закрыт":
 		out.ClosedRequests++
 	case "блокировка":
@@ -284,7 +298,7 @@ func accumulateBlocksFailures(bf *BlocksFailuresOutcome, r *RequestAnalysis) {
 	}
 	bf.KnownRequests++
 	failed := failedTurns(*r.Reliability)
-	if r.Reliability.BlockedTurns > 0 || (r.StateKnown && r.Outcome == "блокировка") {
+	if r.Reliability.BlockedTurns > 0 || (r.StateKnown && r.SnapshotOutcome == "блокировка") {
 		bf.BlockedRequests++
 	}
 	if failed > 0 {

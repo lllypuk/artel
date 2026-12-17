@@ -698,7 +698,9 @@ func TestModelChangeAcrossWindowsOfOneRequest(t *testing.T) {
 
 // TestCardOnlyModelLinkage covers a request known from card reports alone.
 // The visible failure is card returns presented as the result of the whole
-// request, or a state invented for a request whose report was not exported.
+// request, a state invented for a request whose report was not exported, or
+// the cards read as every turn of the request, which would make their one
+// model the only model of its role.
 func TestCardOnlyModelLinkage(t *testing.T) {
 	dir := t.TempDir()
 	writeJSONFile(t, filepath.Join(dir, "card.json"), store.CardMetricsReport{
@@ -715,17 +717,36 @@ func TestCardOnlyModelLinkage(t *testing.T) {
 	if len(rep.Models) != 1 {
 		t.Fatalf("card report lost its model group: %+v", rep.Models)
 	}
-	if ro := rep.Models[0].Requests; !ro.Known || ro.Linkage != efficiency.ModelLinkageTask || ro.Count != 1 || ro.Attribution != efficiency.ModelOutcomesExclusive ||
+	if ro := rep.Models[0].Requests; !ro.Known || ro.Linkage != efficiency.ModelLinkageTask || ro.Count != 1 || ro.Attribution != efficiency.ModelOutcomesIncomplete ||
+		ro.IncompleteCoverageRequests != 1 || ro.ExclusiveRoleRequests != 0 ||
 		ro.StateKnownRequests != 0 || ro.FirstRound.Unknown != 1 || ro.OwnerHelp.KnownRequests != 0 || ro.BlocksFailures.KnownRequests != 0 ||
 		!sameOutcomeTotal(ro.Returns, efficiency.OutcomeTotal{KnownRequests: 1, Total: intPtr(0), Complete: false}) {
 		t.Errorf("card-only linkage: %+v", ro)
 	}
-	assertContainsAll(t, "card-only linkage", sectionText(efficiency.FormatText(rep), modelSectionHeading),
-		"запросов: 1, ходов: 1",
+	if r := rep.Requests[0]; r.ModelsCoverTurns || r.ModelAttribution != efficiency.ModelAttributionIncomplete {
+		t.Errorf("cards cannot show every turn of the request: cover=%t attribution=%q", r.ModelsCoverTurns, r.ModelAttribution)
+	}
+	section := sectionText(efficiency.FormatText(rep), modelSectionHeading)
+	assertContainsAll(t, "card-only linkage", section,
+		"запросов: 1 (в 1 — группы не покрывают все ходы), ходов: 1",
 		"исходы тех же запросов (1): нет данных",
 		"итоговое ревью с 1-го раунда: нет данных",
 		"раунды revmux: нет данных, возвраты карточек: 0 (неполн.)",
 		"помощь владельца: нет данных",
-		"блокировки и сбои: нет данных",
+		// The blocks of the whole request are unknown; the card does carry
+		// the counters of the group's own turn.
+		"блокировки и сбои: запросов с блокировками: нет данных; собственных ходов группы: блокировки: 0, сбои: 0",
+		"атрибуция итогов: единственность модели не доказана: в 1 из 1 запр. группы агентов не покрывают все ходы",
 	)
+	text := efficiency.FormatText(rep)
+	assertContainsAll(t, "card-only linkage", sectionText(text, "2. Сводка по запросам"),
+		"Единственность модели не доказана: итоги запроса могут относиться и к модели, которой нет в выгрузке.",
+		"Группы известны только по выгруженным карточкам: ходы остальной части запроса неизвестны.",
+	)
+	// The cards never had the fields of a request report, so nothing was
+	// «left out» of an export that does not exist.
+	assertLacksAll(t, "card-only linkage", text, "не выгружено")
+	md := efficiency.FormatMarkdown(rep)
+	assertContainsAll(t, "markdown", md, "| одна наблюдаемая; группы покрывают не все ходы запроса |")
+	assertLacksAll(t, "markdown", md, "не выгружено", "| одна |", "По одной модели на роль")
 }

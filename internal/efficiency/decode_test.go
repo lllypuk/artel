@@ -297,15 +297,22 @@ func (c presenceCase) ownerHelpCell() string {
 
 // blocksCell is the same line the text and Markdown print for the blocks and
 // failures of the request and of the group's own turns.
+// blocksCell is the same line the text and Markdown print for the blocks and
+// failures. The request and the turns of the group are each shown on their
+// own evidence.
 func (c presenceCase) blocksCell() string {
-	if c.blocks == 0 {
-		return unknownText
-	}
-	own := unknownText
+	own := "собственных ходов группы: " + unknownText
 	if c.ownBlocks == 1 {
-		own = "блокировки: 0, сбои: 0"
+		own = "собственных ходов группы: блокировки: 0, сбои: 0"
 	}
-	return knownBlocks + "; собственных ходов группы: " + own
+	switch {
+	case c.blocks == 0 && c.ownBlocks == 0:
+		return unknownText
+	case c.blocks == 0:
+		return "запросов с блокировками: " + unknownText + "; " + own
+	default:
+		return knownBlocks + "; " + own
+	}
 }
 
 func (c presenceCase) assertJSON(t *testing.T, rep *efficiency.AnalysisReport) {
@@ -351,14 +358,43 @@ func TestExplicitZeroAndMissingLeafAreToldApart(t *testing.T) {
 	nullAutonomy["autonomy"] = map[string]any{"owner_decisions_asked": 0, "owner_decisions_answered": nil, "owner_messages": 0, "confirmed_operational_recoveries": 0}
 	noCounters := rawReportedFields("done", rawLive(0), nil)
 	noCounters["reliability"] = map[string]any{"total_turns": 1}
+	// Reliability counters without the turn count they cover.
+	noTurnCount := rawReportedFields("done", rawLive(0), nil)
+	noTurnCount["reliability"] = map[string]any{"blocked_turns": 0, "failed_starts": 0, "stalled_turns": 0, "timeouts": 0, "interruptions": 0}
+	// Two turns of the request, with reliability for one of them. The group
+	// itself carries its counters for both of its turns.
+	fewerTurns := rawReportedFields("done", rawLive(0), nil)
+	twoTurns := map[string]any{
+		"acp_turns":    2,
+		"input_tokens": map[string]any{"total": 20, "reported_turns": 2, "missing_turns": 0, "total_turns": 2},
+		"total_tokens": map[string]any{"total": 20, "reported_turns": 2, "missing_turns": 0, "total_turns": 2},
+	}
+	twoTurnReliability := map[string]any{"total_turns": 2, "blocked_turns": 0, "failed_starts": 0, "stalled_turns": 0, "timeouts": 0, "interruptions": 0}
+	fewerTurns["usage"] = twoTurns
+	fewerTurns["agents"] = rawAgents(twoTurns, map[string]any{
+		"reliability": twoTurnReliability,
+		"effort":      map[string]any{"claimed_turns": 2, "known_duration_turns": 2, "total_ms": 120000},
+	})
+	// A window that ended in the past: the state of its last day is read
+	// from flow.state alone.
+	historical := map[string]any{"as_of": "2026-12-14T12:00:00Z", "from": nil, "to": "2026-12-14T11:00:00Z"}
+	historicalUnknown := rawReportedFields("unknown_state", nil, nil)
+	historicalUnknown["window"] = historical
+	historicalOpen := rawReportedFields("in_progress", nil, nil)
+	historicalOpen["window"] = historical
 	exported := []presenceCase{
 		{"explicit_zeros", rawReportedFields("done", rawLive(0), nil), 1, 1, 1, 1, 1},
 		{"open_with_live_count", rawReportedFields("in_progress", rawLive(0), nil), 1, 0, 1, 1, 1},
 		{"open_without_live_count", rawReportedFields("in_progress", nil, nil), 0, 0, 1, 1, 1},
 		{"closed_without_live_count", rawReportedFields("done", nil, nil), 1, 1, 1, 1, 1},
 		{"empty_state", rawReportedFields("", rawLive(0), nil), 0, 0, 1, 1, 1},
+		{"unknown_state", rawReportedFields("unknown_state", rawLive(0), nil), 0, 0, 1, 1, 1},
+		{"historical_unknown_state", historicalUnknown, 0, 0, 1, 1, 1},
+		{"historical_known_state", historicalOpen, 1, 0, 1, 1, 1},
 		{"null_owner_counter", nullAutonomy, 1, 1, 0, 1, 1},
 		{"reliability_without_counters", noCounters, 1, 1, 1, 0, 1},
+		{"reliability_without_total_turns", noTurnCount, 1, 1, 1, 0, 1},
+		{"reliability_for_fewer_turns", fewerTurns, 1, 1, 1, 0, 1},
 		{"nothing_exported", nil, 0, 0, 0, 0, 0},
 	}
 	for _, tc := range exported {
@@ -456,18 +492,25 @@ func derefInt(p *int) int {
 // TestGroupEffortWithoutDurationsLeavesTurnsUnknown covers the effort section
 // of a saved group. The visible failure is an effort that states no duration
 // read as turns without length, which makes the active time of a model known
-// for some of its turns look complete.
+// for some of its turns look complete, or its claimed turns and setup time
+// dropped when the count of unknown durations is filled in.
 func TestGroupEffortWithoutDurationsLeavesTurnsUnknown(t *testing.T) {
+	// An effort that states no setup time reads as a setup time of zero
+	// once it is merged: no turn is known to lack it.
+	noSetup := int64Ptr(0)
 	for _, tc := range []struct {
 		name           string
 		effort         map[string]any
 		known, unknown int
+		claimed        int
+		setupMS        *int64
 	}{
-		{"no_section", nil, 0, 1},
-		{"empty_object", map[string]any{}, 0, 1},
-		{"null_total_without_counts", map[string]any{"total_ms": nil}, 0, 1},
-		{"stated_unknown", map[string]any{"total_ms": nil, "known_duration_turns": 0, "unknown_duration_turns": 1}, 0, 1},
-		{"stated_total", map[string]any{"total_ms": 60000, "known_duration_turns": 1, "unknown_duration_turns": 0}, 1, 0},
+		{"no_section", nil, 0, 1, 0, noSetup},
+		{"empty_object", map[string]any{}, 0, 1, 0, noSetup},
+		{"null_total_without_counts", map[string]any{"total_ms": nil}, 0, 1, 0, noSetup},
+		{"stated_unknown", map[string]any{"total_ms": nil, "known_duration_turns": 0, "unknown_duration_turns": 1}, 0, 1, 0, noSetup},
+		{"stated_total", map[string]any{"total_ms": 60000, "known_duration_turns": 1, "unknown_duration_turns": 0}, 1, 0, 0, noSetup},
+		{"counts_without_duration", map[string]any{"claimed_turns": 1, "overlapping_turns": 1, "setup_ms": 2000, "setup_known_turns": 1}, 0, 1, 1, int64Ptr(2000)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -477,8 +520,9 @@ func TestGroupEffortWithoutDurationsLeavesTurnsUnknown(t *testing.T) {
 			}
 			writeRaw(t, dir, "request.json", rawRequest(rawFirst, map[string]any{"agents": rawAgents(map[string]any{"acp_turns": 1}, group)}))
 			rep := loadAndAnalyzeDir(t, dir)
-			if e := rep.Models[0].Effort; derefInt(e.KnownDurationTurns) != tc.known || derefInt(e.UnknownDurationTurns) != tc.unknown {
-				t.Errorf("effort must state %d known and %d unknown durations: %+v", tc.known, tc.unknown, e)
+			e := rep.Models[0].Effort
+			if derefInt(e.KnownDurationTurns) != tc.known || derefInt(e.UnknownDurationTurns) != tc.unknown || e.ClaimedTurns != tc.claimed || !sameInt64Ptr(e.SetupMS, tc.setupMS) {
+				t.Errorf("effort must state %d known and %d unknown durations, %d claimed turns and setup %v ms: %+v", tc.known, tc.unknown, tc.claimed, tc.setupMS, e)
 			}
 			want := "активное время: нет данных"
 			if tc.known == 1 {
@@ -488,4 +532,26 @@ func TestGroupEffortWithoutDurationsLeavesTurnsUnknown(t *testing.T) {
 				"запросов: 1, ходов: 1, "+want)
 		})
 	}
+
+	t.Run("stated_fields_survive_a_merge", func(t *testing.T) {
+		dir := t.TempDir()
+		// One turn states its claimed turn and setup time but no duration.
+		writeRaw(t, dir, "a-counts.json", rawRequest(rawFirst, map[string]any{"agents": []any{rawGroup("M", map[string]any{
+			"effort": map[string]any{"claimed_turns": 1, "overlapping_turns": 1, "setup_ms": 2000, "setup_known_turns": 1},
+		})}}))
+		// The turn of another request of the same model states everything.
+		writeRaw(t, dir, "b-full.json", rawRequest(rawSecond, map[string]any{
+			"agents": []any{rawGroup("M", map[string]any{"effort": map[string]any{
+				"claimed_turns": 1, "overlapping_turns": 1, "known_duration_turns": 1, "setup_known_turns": 1,
+				"total_ms": 30000, "setup_ms": 2000,
+			}})},
+		}))
+		rep := loadAndAnalyzeDir(t, dir)
+		if e := rep.Models[0].Effort; e.ClaimedTurns != 2 || e.SetupMS == nil || *e.SetupMS != 4000 || e.TotalMS == nil || *e.TotalMS != 30000 ||
+			derefInt(e.KnownDurationTurns) != 1 || derefInt(e.UnknownDurationTurns) != 1 {
+			t.Fatalf("claimed turns and setup time of the turn without a duration are kept in the merge: %+v", e)
+		}
+		assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel),
+			"активное время: 30.0 с (известно для 1 из 2 ходов)")
+	})
 }

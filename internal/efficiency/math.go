@@ -292,6 +292,8 @@ func durationPresenceCounts(ms *int64, knownPtr, unknownPtr *int, countsCleared 
 //     WallClockActiveMS) are additive, whereas straddle-sensitive turn counts
 //     (OverlappingTurns, OpenTurns, Known/UnknownDurationTurns, Setup/Prompt turn
 //     counts) are NOT additive and become nil when both slices have activity.
+//     A duration that leaves out turns of unknown duration stays marked
+//     (DurationIncomplete) through this and any later merge.
 //   - When sameRequestDisjointSlices is false (distinct requests/projects/models):
 //     turn counts and TotalMS/SetupMS/PromptMS are additive across distinct turns,
 //     whereas WallClockActiveMS becomes nil when both sides have activity.
@@ -346,7 +348,18 @@ func mergeEffort(dst, src EffortMetric, sameRequestDisjointSlices bool) EffortMe
 	default:
 		out.WallClockActiveMS = nil
 	}
+	out.DurationIncomplete = durationsIncomplete(dst, src, out.TotalMS)
 	return out
+}
+
+// durationsIncomplete reports whether a summed duration leaves out turns of
+// unknown duration. Merging windows of one request discards the turn counts
+// that would say how many, so the fact itself travels in a flag.
+func durationsIncomplete(dst, src EffortMetric, total *int64) bool {
+	if total == nil {
+		return false
+	}
+	return dst.DurationIncomplete || src.DurationIncomplete || intPtrVal(dst.UnknownDurationTurns) > 0 || intPtrVal(src.UnknownDurationTurns) > 0
 }
 
 func copyInt64Ptr(p *int64) *int64 {
