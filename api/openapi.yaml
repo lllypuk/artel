@@ -409,9 +409,13 @@ paths:
     post:
       operationId: approveWorkCard
       description: >-
-        Only the coordinator may approve a planned card held in planning consultation, optionally
-        updating its title and dependencies, recording a planned-to-planned transition with reason,
-        resolving consultation, and waking the developer for implementation once dependencies are done.
+        Only the coordinator may approve a planned card held in planning consultation, after a
+        recorded ordered channel exchange in this request (coordinator to this card followed by
+        this card to coordinator) and once no consultation turn for this card is still active or
+        blocked. Premature approval fails with HTTP 409 without altering card version, transitions,
+        or wake. Approval optionally updates title and dependencies, records a planned-to-planned
+        transition with reason, resolves consultation, and wakes the developer for implementation
+        once dependencies are done.
       security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}

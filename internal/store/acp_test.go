@@ -411,6 +411,11 @@ func TestACPPlanningConsultationLifecycleRecoveryAndGuards(t *testing.T) {
 		Consultation: true,
 	})
 	assertConsultationCardState(t, b, r, domain.Coordinator, c1, "Initial: direct in-place write", domain.CardConsultationPending, 1)
+	// Premature approval before any channel exchange must fail without altering card version, transitions, or wake.
+	assertConsultationMutateFails(t, b, RequestTarget{Action: "approve-card", Actor: domain.Coordinator, RequestID: r, CardID: c1}, RequestInput{
+		ExpectedVersion: 1, Reason: "no exchange yet",
+	}, "approve-card before channel question/reply")
+	assertConsultationCardState(t, b, r, domain.Coordinator, c1, "Initial: direct in-place write", domain.CardConsultationPending, 1)
 	// Overview must not mark an un-addressed pending consultation card as queued.
 	ov, err := b.Overview(t.Context(), OverviewQuery{})
 	if err != nil {
@@ -425,6 +430,11 @@ func TestACPPlanningConsultationLifecycleRecoveryAndGuards(t *testing.T) {
 		Recipient: c1,
 		Text:      "Goal/constraints/hypothesis: direct write. Question: any persistence risks or needed stages?",
 	})
+	// Same-turn approval right after question (without developer reply) must fail with conflict.
+	assertConsultationMutateFails(t, b, RequestTarget{Action: "approve-card", Actor: domain.Coordinator, RequestID: r, CardID: c1}, RequestInput{
+		ExpectedVersion: 1, Reason: "same turn without reply",
+	}, "same-turn approve-card without developer reply")
+	assertConsultationCardState(t, b, r, domain.Coordinator, c1, "Initial: direct in-place write", domain.CardConsultationPending, 1)
 	b.end(coord)
 
 	// Restart before developer consultation turn must keep consultation pending and developer ready via directed message.
@@ -442,11 +452,19 @@ func TestACPPlanningConsultationLifecycleRecoveryAndGuards(t *testing.T) {
 			ExpectedVersion: 1, Reason: "unauthorized approval",
 		}, actor+" approve-card")
 	}
-	// Developer replies via channel without moving card or committing code; turn ends cleanly without blocking.
+	// Developer replies via channel without moving card or committing code.
 	b.act(r, c1, "", "message", RequestInput{
 		Recipient: domain.Coordinator,
 		Text:      "Risk found: add prerequisite schema card and switch to atomic rename.",
 	})
+	// While developer's consultation turn is still active (phase='running'), even a coordinator
+	// credential cannot approve the card and allow development in the same turn.
+	assertConsultationMutateFails(t, b, RequestTarget{Action: "approve-card", Actor: domain.Coordinator, RequestID: r, CardID: c1}, RequestInput{
+		ExpectedVersion: 1, Reason: "premature approval during active developer turn",
+	}, "approve-card during active developer consultation turn")
+	assertConsultationMutateFails(t, b, RequestTarget{Action: "move", Actor: c1, RequestID: r, CardID: c1}, RequestInput{
+		State: "development", ExpectedVersion: 1,
+	}, "planned->development after rejected mid-turn approval")
 	b.end(dev)
 
 	// Restart after developer reply must wake only coordinator (never re-claim developer prematurely).

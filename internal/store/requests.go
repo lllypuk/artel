@@ -871,6 +871,30 @@ func (t *requestTx) addCard(in RequestInput) (any, error) {
 	return c, t.write("INSERT INTO request_cards(record,id,request_id) VALUES(?,?,?)", c, id, t.RequestID)
 }
 
+func (t *requestTx) hasCompletedConsultationExchange(cardID string) (bool, error) {
+	var ok bool
+	err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
+ SELECT 1
+ FROM request_channel q
+ JOIN request_channel r ON r.request_id=q.request_id AND r.rowid>q.rowid
+ WHERE q.request_id=?
+  AND json_extract(q.record,'$.author')=?
+  AND json_extract(q.record,'$.recipient')=?
+  AND json_extract(r.record,'$.author')=?
+  AND json_extract(r.record,'$.recipient')=?
+)`, t.RequestID, domain.Coordinator, cardID, cardID, domain.Coordinator).Scan(&ok)
+	return ok, err
+}
+
+func (t *requestTx) hasUnfinishedConsultationTurn(cardID string) (bool, error) {
+	var active bool
+	err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(
+ SELECT 1 FROM acp_assignments
+ WHERE request_id=? AND participant=? AND phase IN ('setup','running','blocked')
+)`, t.RequestID, cardID).Scan(&active)
+	return active, err
+}
+
 func (t *requestTx) approveCard(in RequestInput) (any, error) {
 	active, err := t.hasActiveReview()
 	if err != nil {
@@ -906,6 +930,20 @@ func (t *requestTx) approveCard(in RequestInput) (any, error) {
 			return nil, err
 		}
 		c.DependsOn = append([]string{}, in.DependsOn...)
+	}
+	exchanged, err := t.hasCompletedConsultationExchange(c.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !exchanged {
+		return nil, domain.Conflict("planning consultation exchange required before approval")
+	}
+	unfinishedTurn, err := t.hasUnfinishedConsultationTurn(c.ID)
+	if err != nil {
+		return nil, err
+	}
+	if unfinishedTurn {
+		return nil, domain.Conflict("developer consultation turn must finish before approval")
 	}
 	c.Consultation = domain.CardConsultationResolved
 	c.Version++

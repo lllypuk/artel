@@ -536,6 +536,11 @@ def planning_consultation_pilot(request, cards, messages):
                 "Goal: safe local config persistence. Constraints: preserve README.txt base. "
                 "Assumption: direct in-place write is sufficient. "
                 "Question: inspect repository and report risks, stages, dependencies or verification checks before implementation.")
+            # Core must reject premature same-turn approval before the developer replies in a separate turn.
+            cli_expect_fail(
+                "approve-card", "--card", card["id"], "--expected-version", "1",
+                "--reason", "premature same-turn approval without developer reply",
+            )
             return
 
         card, = cards

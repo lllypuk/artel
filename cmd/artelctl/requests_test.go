@@ -493,9 +493,14 @@ func TestRequestsCLIPlanningConsultationCommands(t *testing.T) {
 	devFile := filepath.Join(h.priv, card.ID+".grant")
 	h.runOwner(t, 0, "credential", "--request", req.ID, "--participant", card.ID, "--output", devFile)
 
-	// Developer cannot start development or self-approve during consultation.
+	// Developer cannot start development or self-approve during consultation,
+	// and coordinator cannot approve before the ordered channel exchange completes.
 	h.runAgent(t, devFile, 1, "move", "--card", card.ID, "--state", "development", "--expected-version", "1")
 	h.runAgent(t, devFile, 1, "approve-card", "--card", card.ID, "--expected-version", "1", "--reason", "self approve")
+	h.runAgent(t, coordFile, 1, "approve-card", "--card", card.ID, "--expected-version", "1", "--reason", "before exchange")
+	h.runAgent(t, coordFile, 0, "message", "--recipient", card.ID, "--text", "Goal, constraints, hypothesis and risk question")
+	h.runAgent(t, coordFile, 1, "approve-card", "--card", card.ID, "--expected-version", "1", "--reason", "before developer reply")
+	h.runAgent(t, devFile, 0, "message", "--recipient", "coordinator", "--text", "Grounded risk recommendation")
 
 	// Coordinator approves with revised title and reason; transitions record planned->planned.
 	approvedRaw := h.runAgent(t, coordFile, 0, "approve-card", "--card", card.ID, "--expected-version", "1",

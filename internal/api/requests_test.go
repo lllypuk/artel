@@ -1120,6 +1120,7 @@ func TestRequestPlanningConsultationAPIContract(t *testing.T) {
 		t.Fatalf("unexpected consultation card: %+v", consult)
 	}
 	dev := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/"+consult.ID, "", nil, 200))
+	directDev := workDecode[app.RequestCredential](t, f.call(f.owner, "GET", path+"/credentials/"+direct.ID, "", nil, 200))
 
 	// Developer cannot start development while consultation is pending, and neither developer nor owner can approve.
 	f.call(dev, "POST", path+"/cards/"+consult.ID+"/transition", uuid.NewV4().String(), map[string]any{
@@ -1132,7 +1133,10 @@ func TestRequestPlanningConsultationAPIContract(t *testing.T) {
 		"expected_version": 1, "reason": "owner approve",
 	}, 403)
 
-	// Coordinator approves with updated title, clearing depends_on to [] (testing empty vs omitted hash separation).
+	assertPrematureConsultationApprovalsRejected(t, &f, path, coord, dev, directDev, consult.ID)
+
+	// After the consultation exchange completes and the developer's turn finishes,
+	// coordinator approves with updated title, clearing depends_on to [] (empty vs omitted hash check).
 	approveKey := uuid.NewV4().String()
 	approveRaw := f.call(coord, "POST", path+"/cards/"+consult.ID+"/approve", approveKey, map[string]any{
 		"expected_version": 1,
@@ -1144,8 +1148,83 @@ func TestRequestPlanningConsultationAPIContract(t *testing.T) {
 	if approved.Title != "Revised design after consultation" || approved.Consultation != domain.CardConsultationResolved || approved.Version != 2 || len(approved.DependsOn) != 0 {
 		t.Fatalf("unexpected approved card: %+v", approved)
 	}
+	assertApproveReplayAndTransition(t, &f, path, coord, dev, consult.ID, approveKey, approveRaw)
+}
+
+func assertPrematureConsultationApprovalsRejected(t *testing.T, f *workAPI, path string, coord, dev, directDev app.RequestCredential, cardID string) {
+	t.Helper()
+	// Premature approval checks: no messages, wrong order (dev message before coord question),
+	// question-only without reply, and reply from a different card must all fail with 409
+	// without changing version or recording transitions.
+	f.call(coord, "POST", path+"/cards/"+cardID+"/approve", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "reason": "no exchange",
+	}, 409)
+	f.call(dev, "POST", path+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": domain.Coordinator, "text": "unsolicited message before question",
+	}, 200)
+	f.call(coord, "POST", path+"/cards/"+cardID+"/approve", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "reason": "reply predates question",
+	}, 409)
+	f.call(coord, "POST", path+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": cardID, "text": "Goal/constraints/hypothesis and risk question",
+	}, 200)
+	f.call(coord, "POST", path+"/cards/"+cardID+"/approve", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "reason": "same turn after question only",
+	}, 409)
+	f.call(directDev, "POST", path+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": domain.Coordinator, "text": "foreign card reply after question",
+	}, 200)
+	f.call(dev, "POST", path+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": domain.RequestOwner, "text": "note to owner instead of coordinator",
+	}, 200)
+	f.call(coord, "POST", path+"/cards/"+cardID+"/approve", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "reason": "foreign or non-coordinator reply",
+	}, 409)
+
+	// Run coordinator turn sending the addressed consultation question; same-turn approve must fail (409).
+	coordClaim, err := f.store.ClaimACP(t.Context(), f.project)
+	if err != nil || coordClaim == nil || coordClaim.Participant != domain.Coordinator {
+		t.Fatalf("claim coordinator: %+v %v", coordClaim, err)
+	}
+	if err := f.store.StartACPPrompt(t.Context(), coordClaim, "coord-sess", "coord-prof"); err != nil {
+		t.Fatal(err)
+	}
+	f.call(coord, "POST", path+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": cardID, "text": "Follow-up consultation question",
+	}, 200)
+	f.call(coord, "POST", path+"/cards/"+cardID+"/approve", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "reason": "same turn after follow-up question only",
+	}, 409)
+	if err := f.store.FinishACP(t.Context(), coordClaim, ""); err != nil {
+		t.Fatal(err)
+	}
+	assertPendingCardUnchanged(t, f, path, cardID)
+
+	// Claim and run the developer's consultation turn; approval MUST stay rejected (409)
+	// while the consultation turn is active even after the developer posts its reply.
+	devClaim, err := f.store.ClaimACP(t.Context(), f.project)
+	if err != nil || devClaim == nil || devClaim.Participant != cardID {
+		t.Fatalf("expected consult card claim via directed message, got %+v %v", devClaim, err)
+	}
+	if err := f.store.StartACPPrompt(t.Context(), devClaim, "dev-sess", "dev-prof"); err != nil {
+		t.Fatal(err)
+	}
+	f.call(dev, "POST", path+"/channel", uuid.NewV4().String(), map[string]any{
+		"recipient": domain.Coordinator, "text": "Grounded proposal after inspecting repository",
+	}, 200)
+	f.call(coord, "POST", path+"/cards/"+cardID+"/approve", uuid.NewV4().String(), map[string]any{
+		"expected_version": 1, "reason": "premature approval during active consultation turn",
+	}, 409)
+	assertPendingCardUnchanged(t, f, path, cardID)
+	if err := f.store.FinishACP(t.Context(), devClaim, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertApproveReplayAndTransition(t *testing.T, f *workAPI, path string, coord, dev app.RequestCredential, cardID, approveKey string, approveRaw []byte) {
+	t.Helper()
 	// Exact idempotent replay succeeds; reusing key with omitted depends_on conflicts.
-	if replay := f.call(coord, "POST", path+"/cards/"+consult.ID+"/approve", approveKey, map[string]any{
+	if replay := f.call(coord, "POST", path+"/cards/"+cardID+"/approve", approveKey, map[string]any{
 		"expected_version": 1,
 		"title":            "Revised design after consultation",
 		"depends_on":       []string{},
@@ -1153,18 +1232,18 @@ func TestRequestPlanningConsultationAPIContract(t *testing.T) {
 	}, 200); !bytes.Equal(replay, approveRaw) {
 		t.Fatalf("approve replay mismatch: %s vs %s", replay, approveRaw)
 	}
-	f.call(coord, "POST", path+"/cards/"+consult.ID+"/approve", approveKey, map[string]any{
+	f.call(coord, "POST", path+"/cards/"+cardID+"/approve", approveKey, map[string]any{
 		"expected_version": 1,
 		"title":            "Revised design after consultation",
 		"reason":           "Applied developer feedback and removed unneeded dependency",
 	}, 409)
 	// Second approval with new key is rejected.
-	f.call(coord, "POST", path+"/cards/"+consult.ID+"/approve", uuid.NewV4().String(), map[string]any{
+	f.call(coord, "POST", path+"/cards/"+cardID+"/approve", uuid.NewV4().String(), map[string]any{
 		"expected_version": 2, "reason": "duplicate",
 	}, 409)
 
 	// Transition history records planned->planned coordinator approval with reason.
-	trPage := workDecode[store.RequestPage](t, f.call(f.owner, "GET", path+"/cards/"+consult.ID+"/transitions", "", nil, 200))
+	trPage := workDecode[store.RequestPage](t, f.call(f.owner, "GET", path+"/cards/"+cardID+"/transitions", "", nil, 200))
 	if len(trPage.Items) != 1 {
 		t.Fatalf("expected 1 transition, got %+v", trPage)
 	}
@@ -1173,11 +1252,31 @@ func TestRequestPlanningConsultationAPIContract(t *testing.T) {
 		t.Fatalf("unexpected approval transition: %+v", tr)
 	}
 
-	// Now developer can move planned -> development at version 2.
-	moved := workDecode[domain.RequestCard](t, f.call(dev, "POST", path+"/cards/"+consult.ID+"/transition", uuid.NewV4().String(), map[string]any{
+	// Now developer can move planned -> development at version 2, and approve replay still works.
+	moved := workDecode[domain.RequestCard](t, f.call(dev, "POST", path+"/cards/"+cardID+"/transition", uuid.NewV4().String(), map[string]any{
 		"state": "development", "expected_version": 2,
 	}, 200))
 	if moved.State != "development" || moved.Version != 3 || moved.Consultation != domain.CardConsultationResolved {
 		t.Fatalf("unexpected moved card: %+v", moved)
+	}
+	if replay := f.call(coord, "POST", path+"/cards/"+cardID+"/approve", approveKey, map[string]any{
+		"expected_version": 1,
+		"title":            "Revised design after consultation",
+		"depends_on":       []string{},
+		"reason":           "Applied developer feedback and removed unneeded dependency",
+	}, 200); !bytes.Equal(replay, approveRaw) {
+		t.Fatalf("approve replay after development start mismatch: %s vs %s", replay, approveRaw)
+	}
+}
+
+func assertPendingCardUnchanged(t *testing.T, f *workAPI, path, cardID string) {
+	t.Helper()
+	cur := workDecode[domain.RequestCard](t, f.call(f.owner, "GET", path+"/cards/"+cardID, "", nil, 200))
+	if cur.State != "planned" || cur.Consultation != domain.CardConsultationPending || cur.Version != 1 {
+		t.Fatalf("premature approve mutated card: %+v", cur)
+	}
+	trs := workDecode[store.RequestPage](t, f.call(f.owner, "GET", path+"/cards/"+cardID+"/transitions", "", nil, 200))
+	if len(trs.Items) != 0 {
+		t.Fatalf("premature approve recorded transitions: %+v", trs)
 	}
 }
