@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -449,24 +450,102 @@ func latestReviewRound(rounds []store.RequestReviewRoundMetrics) (store.RequestR
 	return latest, true
 }
 
-func formatTerminalRevmuxOutcome(
+func parseReviewAnchorTime(rd store.RequestReviewRoundMetrics) (time.Time, bool) {
+	for _, raw := range []string{rd.CreatedAt, derefString(rd.StartedAt), derefString(rd.FinishedAt)} {
+		if raw == "" {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func revmuxPassedOutdatedReason(d *RequestAcceptanceDetail, latest store.RequestReviewRoundMetrics) string {
+	if !d.hasUsableMetrics() {
+		return ""
+	}
+	m := d.Metrics
+	openCards := m.Flow.CardsBacklog.Total
+	if d.MetricsCardsError == "" {
+		openInCards := 0
+		for _, c := range m.Cards {
+			if c.State != "done" {
+				openInCards++
+			}
+		}
+		openCards = max(openCards, openInCards)
+	}
+	if openCards > 0 {
+		return fmt.Sprintf("есть незавершённые карточки: %d", openCards)
+	}
+	anchor, hasAnchor := parseReviewAnchorTime(latest)
+	if !hasAnchor {
+		return ""
+	}
+	if d.MetricsCardsError == "" {
+		for _, c := range m.Cards {
+			if c.CompletedAt == nil || *c.CompletedAt == "" {
+				continue
+			}
+			if t, err := time.Parse(time.RFC3339Nano, *c.CompletedAt); err == nil && t.After(anchor) {
+				return "карточки принимались/обновлялись после запуска раунда"
+			}
+		}
+	}
+	for _, info := range d.CardReopens {
+		if !info.Loaded || info.LatestTransitionAt == "" {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339Nano, info.LatestTransitionAt); err == nil && t.After(anchor) {
+			return "переходы карточек зафиксированы после запуска раунда"
+		}
+	}
+	return ""
+}
+
+func formatPassedRevmuxOutcome(
+	d *RequestAcceptanceDetail,
+	rev *store.RequestReviewsMetricsReport,
 	latest store.RequestReviewRoundMetrics,
-	totalRounds int,
 	prof, gating, staleNote string,
 	stale bool,
 ) (string, string) {
+	if latest.GatePassed == nil || !*latest.GatePassed {
+		return fmt.Sprintf("пройдено, но gate не подтверждён (раунд %d из %d, профиль %s%s)",
+			latest.Round, rev.Revmux.TotalRounds, prof, staleNote), ansiYellow
+	}
+	if outdated := revmuxPassedOutdatedReason(d, latest); outdated != "" {
+		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено, но раунд устарел (%s) — применимость к текущим версиям карточек и ревизии не подтверждена%s",
+			latest.Round, rev.Revmux.TotalRounds, prof, outdated, staleNote), ansiYellow
+	}
+	requestDone := rev.RequestState == "done" &&
+		(!d.hasUsableMetrics() || d.Metrics.Flow.State == "done") &&
+		!d.finalPending() && !acceptanceSnapshotsDisagree(d)
+	if !requestDone {
+		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s); запрос не завершён — применимость к текущим версиям карточек и ревизии не подтверждена до закрытия%s",
+			latest.Round, rev.Revmux.TotalRounds, prof, gating, staleNote), ansiYellow
+	}
+	text := fmt.Sprintf("пройден (раунд %d из %d, профиль %s, блок. замечаний: %s%s)",
+		latest.Round, rev.Revmux.TotalRounds, prof, gating, staleNote)
+	if stale || d.MetricsStale {
+		return text, ansiYellow
+	}
+	return text, ansiGreen
+}
+
+func formatTerminalRevmuxOutcome(
+	d *RequestAcceptanceDetail,
+	rev *store.RequestReviewsMetricsReport,
+	latest store.RequestReviewRoundMetrics,
+	prof, gating, staleNote string,
+	stale bool,
+) (string, string) {
+	totalRounds := rev.Revmux.TotalRounds
 	switch latest.State {
 	case domain.RequestReviewPassed:
-		if latest.GatePassed != nil && *latest.GatePassed {
-			text := fmt.Sprintf("пройден (раунд %d из %d, профиль %s, блок. замечаний: %s%s)",
-				latest.Round, totalRounds, prof, gating, staleNote)
-			if stale {
-				return text, ansiYellow
-			}
-			return text, ansiGreen
-		}
-		return fmt.Sprintf("пройдено, но gate не подтверждён (раунд %d из %d, профиль %s%s)",
-			latest.Round, totalRounds, prof, staleNote), ansiYellow
+		return formatPassedRevmuxOutcome(d, rev, latest, prof, gating, staleNote, stale)
 	case domain.RequestReviewFailed:
 		return fmt.Sprintf("не пройден — есть блокирующие замечания (раунд %d из %d, профиль %s, блок. замечаний: %s%s)",
 			latest.Round, totalRounds, prof, gating, staleNote), ansiRed
@@ -493,7 +572,10 @@ func formatTerminalRevmuxOutcome(
 	}
 }
 
-func formatFinalRevmuxOutcome(rev *store.RequestReviewsMetricsReport, stale bool, secret string) (string, string) {
+func formatFinalRevmuxOutcome(d *RequestAcceptanceDetail, rev *store.RequestReviewsMetricsReport, stale bool, secret string) (string, string) {
+	if integrityErr := validateReviewRoundsIntegrity(rev); integrityErr != "" {
+		return fmt.Sprintf("н/д (%s — итог revmux не подтверждён)", integrityErr), ansiYellow
+	}
 	if rev.Revmux.TotalRounds == 0 {
 		if !rev.ReviewRequired {
 			return "не требовался (раундов: 0; приёмка на уровне карточек и закрытия координатором)", ansiDim
@@ -502,9 +584,6 @@ func formatFinalRevmuxOutcome(rev *store.RequestReviewsMetricsReport, stale bool
 			return "н/д (раундов: 0 при завершённом запросе с обязательным revmux)", ansiYellow
 		}
 		return "ещё не запускался (раундов: 0)", ansiDim
-	}
-	if len(rev.Rounds) == 0 {
-		return fmt.Sprintf("н/д (раундов в сводке: %d, список раундов пуст)", rev.Revmux.TotalRounds), ansiYellow
 	}
 
 	latest, _ := latestReviewRound(rev.Rounds)
@@ -525,7 +604,7 @@ func formatFinalRevmuxOutcome(rev *store.RequestReviewsMetricsReport, stale bool
 		return fmt.Sprintf("выполняется / в очереди (раунд %d из %d, профиль %s, акт. раундов: %d%s)",
 			latest.Round, rev.Revmux.TotalRounds, prof, rev.Revmux.ActiveRounds, staleNote), ansiYellow
 	}
-	return formatTerminalRevmuxOutcome(latest, rev.Revmux.TotalRounds, prof, gating, staleNote, stale)
+	return formatTerminalRevmuxOutcome(d, rev, latest, prof, gating, staleNote, stale)
 }
 
 func appendAcceptanceFinalReviewSection(lines []styledLine, d *RequestAcceptanceDetail, width int, secret string) []styledLine {
@@ -548,7 +627,7 @@ func appendAcceptanceFinalReviewSection(lines []styledLine, d *RequestAcceptance
 	}
 	lines = appendIndentedWrapped(lines, "  ", modeLine, width, ansiCyan, secret)
 
-	outcomeText, outcomeStyle := formatFinalRevmuxOutcome(rev, d.ReviewsStale, secret)
+	outcomeText, outcomeStyle := formatFinalRevmuxOutcome(d, rev, d.ReviewsStale, secret)
 	prefix := "Итоговый revmux: "
 	if !rev.ReviewRequired && rev.Revmux.TotalRounds > 0 {
 		prefix = "Итоговый revmux (не обязателен по режиму): "
@@ -595,8 +674,15 @@ func formatAcceptanceAutonomySummary(d *RequestAcceptanceDetail) (string, string
 		caveats = append(caveats, "зафиксирована внешняя доводка external_completion — не считать автономной поставкой")
 	}
 
-	if m.Flow.State != "done" || a.CompletedWithoutRecordedOwnerHelp == nil {
+	if m.Flow.State != "done" {
 		base := "Завершён без зарегистрированной помощи (в Artel): н/д (запрос не завершён)"
+		if len(caveats) > 0 {
+			base += " · " + strings.Join(caveats, "; ")
+		}
+		return base, ansiYellow
+	}
+	if a.CompletedWithoutRecordedOwnerHelp == nil {
+		base := "Завершён без зарегистрированной помощи (в Artel): н/д (нет данных итогового флага)"
 		if len(caveats) > 0 {
 			base += " · " + strings.Join(caveats, "; ")
 		}
@@ -626,8 +712,15 @@ func appendAcceptanceDecisionsList(lines []styledLine, d *RequestAcceptanceDetai
 	if !acceptanceNeedsDecisions(m) {
 		return lines
 	}
-	if d.DecisionsError != "" && !d.DecisionsLoaded {
-		lines = appendIndentedWrapped(lines, "  ! ", "Список решений недоступен: "+d.DecisionsError+" (счётчики выше сохранены из stats request).", width, ansiYellow, secret)
+	if !d.DecisionsLoaded {
+		switch {
+		case !d.Loaded:
+			lines = appendIndentedWrapped(lines, "  ", "Загрузка списка решений…", width, ansiDim, secret)
+		case d.DecisionsError != "":
+			lines = appendIndentedWrapped(lines, "  ! ", "Список решений недоступен: "+d.DecisionsError+" (счётчики выше сохранены из stats request).", width, ansiYellow, secret)
+		default:
+			lines = appendIndentedWrapped(lines, "  ", "Список решений не загружен (счётчики выше сохранены из stats request).", width, ansiYellow, secret)
+		}
 		for _, w := range m.Live.WaitingForOwner {
 			el := w.ElapsedMS
 			row := fmt.Sprintf("[ждёт ответа] решение %s · автор: %s · ожидание %s",
@@ -635,9 +728,6 @@ func appendAcceptanceDecisionsList(lines []styledLine, d *RequestAcceptanceDetai
 			lines = appendIndentedWrapped(lines, "  • ", row, width, ansiYellow, secret)
 		}
 		return lines
-	}
-	if !d.Loaded && !d.DecisionsLoaded {
-		return appendIndentedWrapped(lines, "  ", "Загрузка списка решений…", width, ansiDim, secret)
 	}
 	for _, dec := range d.Decisions {
 		status := "ждёт ответа"
@@ -669,8 +759,11 @@ func appendAcceptanceDecisionsList(lines []styledLine, d *RequestAcceptanceDetai
 	return lines
 }
 
-func appendAcceptanceRecoveryLocations(lines []styledLine, m *store.RequestMetricsReport, width int, secret string) []styledLine {
-	for _, g := range m.Agents {
+func appendAcceptanceRecoveryLocations(lines []styledLine, d *RequestAcceptanceDetail, width int, secret string) []styledLine {
+	if d.MetricsAgentsError != "" {
+		return appendIndentedWrapped(lines, "  ! ", "Разбивка повторов и восстановлений по агентам недоступна: "+d.MetricsAgentsError+" (сводка запроса выше сохранена).", width, ansiYellow, secret)
+	}
+	for _, g := range d.Metrics.Agents {
 		r := g.Reliability
 		if r.AutomaticSetupRetries == 0 && r.AutomaticSetupRequeues == 0 && r.ConfirmedOwnerUnblocks == 0 && r.BlockedTurns == 0 {
 			continue
@@ -730,7 +823,7 @@ func appendAcceptanceHelpSection(lines []styledLine, d *RequestAcceptanceDetail,
 			r.FollowUpTurnsAfterFailure, r.FollowUpAfterSetupRetry, r.FollowUpAfterAutoRequeue, r.FollowUpAfterOwnerUnblock)
 		lines = appendIndentedWrapped(lines, "  ", followLine, width, ansiDim, secret)
 	}
-	return appendAcceptanceRecoveryLocations(lines, m, width, secret)
+	return appendAcceptanceRecoveryLocations(lines, d, width, secret)
 }
 
 func appendAcceptanceExternalCompletionSection(lines []styledLine, d *RequestAcceptanceDetail, width int, secret string) []styledLine {

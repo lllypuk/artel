@@ -25,6 +25,7 @@ type RequestReportDetail struct {
 	MetricsError           string
 	MetricsCardsError      string
 	MetricsAcceptanceError string
+	MetricsAgentsError     string
 	MetricsStale           bool
 	Reviews                *store.RequestReviewsMetricsReport
 	ReviewsError           string
@@ -41,6 +42,7 @@ type FetchRequestReportOptions struct {
 	PrevMetricsError           string
 	PrevMetricsCardsError      string
 	PrevMetricsAcceptanceError string
+	PrevMetricsAgentsError     string
 	PrevMetricsStale           bool
 	PrevReviews                *store.RequestReviewsMetricsReport
 	PrevReviewsError           string
@@ -466,6 +468,9 @@ func (c *Client) FetchRequestReportWithOptions(
 			if res.acceptanceErr != nil {
 				detail.MetricsAcceptanceError = formatLoadErrorRU(res.acceptanceErr)
 			}
+			if res.agentsErr != nil {
+				detail.MetricsAgentsError = formatLoadErrorRU(res.agentsErr)
+			}
 		} else {
 			detail.MetricsError = formatLoadErrorRU(err)
 		}
@@ -474,6 +479,7 @@ func (c *Client) FetchRequestReportWithOptions(
 		detail.MetricsError = opts.PrevMetricsError
 		detail.MetricsCardsError = opts.PrevMetricsCardsError
 		detail.MetricsAcceptanceError = opts.PrevMetricsAcceptanceError
+		detail.MetricsAgentsError = opts.PrevMetricsAgentsError
 		detail.MetricsStale = opts.PrevMetricsStale
 	}
 
@@ -504,6 +510,7 @@ func mergeRequestReportFrame(prev *RequestReportDetail, detail RequestReportDeta
 		detail.Metrics = prev.Metrics
 		detail.MetricsCardsError = prev.MetricsCardsError
 		detail.MetricsAcceptanceError = prev.MetricsAcceptanceError
+		detail.MetricsAgentsError = prev.MetricsAgentsError
 		detail.MetricsStale = true
 	}
 	if detail.Reviews == nil && detail.ReviewsError != "" && prev.Reviews != nil {

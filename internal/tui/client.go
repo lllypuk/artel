@@ -280,6 +280,7 @@ type requestMetricsFetchResult struct {
 	rep           store.RequestMetricsReport
 	cardsErr      error
 	acceptanceErr error
+	agentsErr     error
 }
 
 // RequestMetricsForReport fetches GET /v1/stats/requests/{id} and validates
@@ -310,6 +311,7 @@ func (c *Client) requestMetricsForReportInternal(ctx context.Context, requestID 
 	}
 	res.cardsErr = validateRequestMetricsCardsRaw(raw)
 	res.acceptanceErr = validateRequestMetricsAcceptanceRaw(raw, requestID)
+	res.agentsErr = validateRequestMetricsAgentsRaw(raw)
 	return res, nil
 }
 

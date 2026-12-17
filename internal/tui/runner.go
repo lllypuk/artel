@@ -71,6 +71,7 @@ type pendingDetailAction struct {
 	prevMetricsError           string
 	prevMetricsCardsError      string
 	prevMetricsAcceptanceError string
+	prevMetricsAgentsError     string
 	prevMetricsStale           bool
 	prevReviews                *store.RequestReviewsMetricsReport
 	prevReviewsError           string
@@ -495,6 +496,7 @@ func (r *runner) launchRequestReportFetch(detCtx context.Context, seq uint64, ne
 		PrevMetricsError:           next.prevMetricsError,
 		PrevMetricsCardsError:      next.prevMetricsCardsError,
 		PrevMetricsAcceptanceError: next.prevMetricsAcceptanceError,
+		PrevMetricsAgentsError:     next.prevMetricsAgentsError,
 		PrevMetricsStale:           next.prevMetricsStale,
 		PrevReviews:                cloneReviewsReport(next.prevReviews),
 		PrevReviewsError:           next.prevReviewsError,
@@ -562,6 +564,7 @@ func (r *runner) launchRequestAcceptanceFetch(detCtx context.Context, seq uint64
 		PrevMetricsError:           next.prevMetricsError,
 		PrevMetricsCardsError:      next.prevMetricsCardsError,
 		PrevMetricsAcceptanceError: next.prevMetricsAcceptanceError,
+		PrevMetricsAgentsError:     next.prevMetricsAgentsError,
 		PrevMetricsStale:           next.prevMetricsStale,
 		PrevReviews:                cloneReviewsReport(next.prevReviews),
 		PrevReviewsError:           next.prevReviewsError,
@@ -961,6 +964,7 @@ func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool)
 		prevMetricsError:           rep.MetricsError,
 		prevMetricsCardsError:      rep.MetricsCardsError,
 		prevMetricsAcceptanceError: rep.MetricsAcceptanceError,
+		prevMetricsAgentsError:     rep.MetricsAgentsError,
 		prevMetricsStale:           rep.MetricsStale,
 		prevReviews:                rep.Reviews,
 		prevReviewsError:           rep.ReviewsError,
@@ -1253,6 +1257,57 @@ func (r *runner) clearAcceptanceSchedule(target string) {
 	delete(r.acceptanceLiveAfter, target)
 }
 
+func pendingAcceptanceAction(act Action, acc *RequestAcceptanceDetail, force, wantMetrics, wantReviews, wantHistory bool) pendingDetailAction {
+	return pendingDetailAction{
+		action:                     act,
+		force:                      force,
+		includeMetrics:             wantMetrics,
+		includeReviews:             wantReviews,
+		includeHistory:             wantHistory,
+		prevMetrics:                acc.Metrics,
+		prevMetricsError:           acc.MetricsError,
+		prevMetricsCardsError:      acc.MetricsCardsError,
+		prevMetricsAcceptanceError: acc.MetricsAcceptanceError,
+		prevMetricsAgentsError:     acc.MetricsAgentsError,
+		prevMetricsStale:           acc.MetricsStale,
+		prevReviews:                acc.Reviews,
+		prevReviewsError:           acc.ReviewsError,
+		prevReviewsStale:           acc.ReviewsStale,
+		prevCardTitles:             acc.CardTitles,
+		prevCardsLoaded:            acc.CardsLoaded,
+		prevCardsError:             acc.CardsError,
+		prevCardsStale:             acc.CardsStale,
+		prevCardsClipped:           acc.CardsClipped,
+		prevCardReopens:            acc.CardReopens,
+		prevTransitionsLoaded:      acc.TransitionsLoaded,
+		prevTransitionsError:       acc.TransitionsError,
+		prevTransitionsStale:       acc.TransitionsStale,
+		prevTransitionsClipped:     acc.TransitionsClipped,
+		prevTransitionsCapped:      acc.TransitionsCapped,
+		prevDecisions:              acc.Decisions,
+		prevDecisionsLoaded:        acc.DecisionsLoaded,
+		prevDecisionsError:         acc.DecisionsError,
+		prevDecisionsStale:         acc.DecisionsStale,
+		prevDecisionsClipped:       acc.DecisionsClipped,
+	}
+}
+
+func (r *runner) wantAcceptanceHistoryRefresh(target string, acc *RequestAcceptanceDetail, fpChanged, wantMetrics bool, now time.Time) bool {
+	switch {
+	case !acc.Loaded || fpChanged:
+		return true
+	case !acc.hasUsableMetrics() || acc.MetricsStale:
+		// Never poll dependent history against missing or stale metrics;
+		// only refresh history once metrics retry runs and succeeds.
+		return wantMetrics
+	case acceptanceHistoryHasError(acc):
+		// Enforce independent 3-attempt error cap + backoff even during live metrics polls.
+		return r.acceptanceHistoryErrCount[target] < maxAutoMetricsRetries && !now.Before(r.acceptanceHistoryErrAfter[target])
+	default:
+		return wantMetrics
+	}
+}
+
 func (r *runner) refreshOpenRequestAcceptance(acc *RequestAcceptanceDetail, manual bool) {
 	if acc == nil || acc.RequestID == "" {
 		return
@@ -1261,13 +1316,7 @@ func (r *runner) refreshOpenRequestAcceptance(acc *RequestAcceptanceDetail, manu
 	target := actionTargetKey(act)
 	if manual {
 		r.clearAcceptanceSchedule(target)
-		r.startDetailFetch(pendingDetailAction{
-			action:         act,
-			force:          true,
-			includeMetrics: true,
-			includeReviews: true,
-			includeHistory: true,
-		})
+		r.startDetailFetch(pendingAcceptanceAction(act, acc, true, true, true, true))
 		return
 	}
 	fp := requestMaterialFingerprint(r.state.Snapshot, acc.RequestID)
@@ -1292,45 +1341,11 @@ func (r *runner) refreshOpenRequestAcceptance(acc *RequestAcceptanceDetail, manu
 		acceptanceReviewsNeedsLivePoll(acc), liveDue,
 		r.acceptanceReviewsErrCount, r.acceptanceReviewsErrAfter, now,
 	)
-	wantHistory := wantMetrics || r.wantReportSectionRefresh(
-		target, acc.Loaded, fpChanged,
-		acceptanceHistoryHasError(acc),
-		false, false,
-		r.acceptanceHistoryErrCount, r.acceptanceHistoryErrAfter, now,
-	)
+	wantHistory := r.wantAcceptanceHistoryRefresh(target, acc, fpChanged, wantMetrics, now)
 	if !wantMetrics && !wantReviews && !wantHistory {
 		return
 	}
-	r.startDetailFetch(pendingDetailAction{
-		action:                     act,
-		includeMetrics:             wantMetrics,
-		includeReviews:             wantReviews,
-		includeHistory:             wantHistory,
-		prevMetrics:                acc.Metrics,
-		prevMetricsError:           acc.MetricsError,
-		prevMetricsCardsError:      acc.MetricsCardsError,
-		prevMetricsAcceptanceError: acc.MetricsAcceptanceError,
-		prevMetricsStale:           acc.MetricsStale,
-		prevReviews:                acc.Reviews,
-		prevReviewsError:           acc.ReviewsError,
-		prevReviewsStale:           acc.ReviewsStale,
-		prevCardTitles:             acc.CardTitles,
-		prevCardsLoaded:            acc.CardsLoaded,
-		prevCardsError:             acc.CardsError,
-		prevCardsStale:             acc.CardsStale,
-		prevCardsClipped:           acc.CardsClipped,
-		prevCardReopens:            acc.CardReopens,
-		prevTransitionsLoaded:      acc.TransitionsLoaded,
-		prevTransitionsError:       acc.TransitionsError,
-		prevTransitionsStale:       acc.TransitionsStale,
-		prevTransitionsClipped:     acc.TransitionsClipped,
-		prevTransitionsCapped:      acc.TransitionsCapped,
-		prevDecisions:              acc.Decisions,
-		prevDecisionsLoaded:        acc.DecisionsLoaded,
-		prevDecisionsError:         acc.DecisionsError,
-		prevDecisionsStale:         acc.DecisionsStale,
-		prevDecisionsClipped:       acc.DecisionsClipped,
-	})
+	r.startDetailFetch(pendingAcceptanceAction(act, acc, false, wantMetrics, wantReviews, wantHistory))
 }
 
 func requestMaterialFingerprint(snap OverviewSnapshot, requestID string) string {

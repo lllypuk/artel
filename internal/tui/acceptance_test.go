@@ -409,6 +409,59 @@ func TestRequestAcceptanceRejectsMalformedOrIncompletePayloads(t *testing.T) {
 			}
 		})
 	}
+
+	// Missing/incomplete per-agent recovery counters must NOT synthesize zeros,
+	// while preserving the request-level summary intact.
+	t.Run("incomplete_agent_recovery_counters_preserves_request_summary", func(t *testing.T) {
+		verifyIncompleteAgentRecoveryCounters(t, cloneBase(), validReviews, now)
+	})
+}
+
+func verifyIncompleteAgentRecoveryCounters(t *testing.T, badAgents map[string]any, validReviews store.RequestReviewsMetricsReport, now time.Time) {
+	t.Helper()
+	badAgents["agents"] = []map[string]any{{
+		"key":         map[string]any{"role": "developer"},
+		"reliability": map[string]any{"automatic_setup_retries": 0}, // missing confirmed_owner_unblocks & blocked_turns
+	}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/stats/requests/" + testDoneReqID:
+			_ = json.NewEncoder(w).Encode(badAgents)
+		case "/v1/stats/requests/" + testDoneReqID + "/reviews":
+			_ = json.NewEncoder(w).Encode(validReviews)
+		case "/acp/v1/requests/" + testDoneReqID + "/cards":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []domain.RequestCard{}, "next_after": 0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	det := client.FetchRequestAcceptance(t.Context(), testDoneReqID, "Альфа", "Неполные счётчики агента")
+	if !det.hasUsableMetrics() || det.MetricsAgentsError == "" {
+		t.Fatalf("expected usable request metrics with MetricsAgentsError, got metrics=%v agentsErr=%q", det.Metrics != nil, det.MetricsAgentsError)
+	}
+	if isSettledDoneAcceptance(det) {
+		t.Fatal("incomplete agent recovery counters must not be cached as settled done")
+	}
+	s := NewState(srv.URL)
+	s.Views = append(s.Views, ViewFrame{Kind: ViewRequestAcceptance, Acceptance: &det})
+	flat := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 130, 50, now), "\n")), " ")
+	for _, want := range []string{
+		"Состояние в Artel: завершён",
+		"Разбивка повторов и восстановлений по агентам недоступна:",
+		"сводка запроса выше сохранена",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("incomplete agents recovery missing %q:\n%s", want, flat)
+		}
+	}
 }
 
 // TestRequestAcceptanceStaleSnapshotAndClippedTransitionsNeverFabricateAutonomy
@@ -619,6 +672,47 @@ func verifyFreshMetricsWithStaleAndEmptyTransitions(t *testing.T, now time.Time,
 	if strings.Contains(emptyFlat, "Карточка 1 [готова]: возвратов с ревью 0 · переоткрытий 0") {
 		t.Fatalf("empty transitions for candidate card must never show 0 reopens:\n%s", emptyPlain)
 	}
+
+	// Done request with nil completed_without_recorded_owner_help, unloaded decisions without error
+	// (with live.waiting_for_owner), and request-vs-card counter mismatch with empty candidate list.
+	doneNilFlag := makeValidAcceptanceMetrics(testDoneReqID, "done", asOf)
+	doneNilFlag.Autonomy.CompletedWithoutRecordedOwnerHelp = nil
+	doneNilFlag.Autonomy.OwnerDecisionsAsked = 1
+	doneNilFlag.Autonomy.OwnerDecisionsOpenAtEnd = 1
+	doneNilFlag.Live.WaitingForOwner = []store.LiveOwnerWaitItem{{
+		ProjectID: testProjID, RequestID: testDoneReqID,
+		DecisionID: "99999999-9999-4999-8999-999999999999", Author: domain.Coordinator,
+		CreatedAt: asOf, ElapsedMS: 5000, BlockerKind: "owner_decision",
+	}}
+	doneNilFlag.Quality.ReworkReturns = 1 // request-level post-review return, while card list has 0 candidates
+	doneNilDet := RequestAcceptanceDetail{
+		RequestID:         testDoneReqID,
+		ProjectName:       "Альфа",
+		Loaded:            true,
+		Metrics:           &doneNilFlag,
+		Reviews:           cloneReviewsReport(&rev),
+		CardsLoaded:       true,
+		TransitionsLoaded: true,
+		DecisionsLoaded:   false,
+	}
+	if isSettledDoneAcceptance(doneNilDet) {
+		t.Fatal("request-vs-card post-review mismatch with empty candidates must not be cached as settled done")
+	}
+	s.CurrentView().Acceptance = &doneNilDet
+	nilFlat := strings.Join(strings.Fields(strings.Join(RenderPlainLines(s, 140, 60, now), "\n")), " ")
+	for _, want := range []string{
+		"Завершён без зарегистрированной помощи (в Artel): н/д (нет данных итогового флага)",
+		"Список решений не загружен (счётчики выше сохранены из stats request).",
+		"[ждёт ответа] решение 99999999 · автор: коорд · ожидание 5с",
+		"Переоткрытия (из «готова»): н/д (возвратов после ревью всего: 1; счётчики карточек расходятся со сводкой запроса)",
+	} {
+		if !strings.Contains(nilFlat, want) {
+			t.Errorf("done-nil-flag / unloaded-decisions / empty-candidate-mismatch missing %q:\n%s", want, nilFlat)
+		}
+	}
+	if strings.Contains(nilFlat, "запрос не завершён") {
+		t.Fatalf("done request with nil autonomy flag must not claim request is unfinished:\n%s", nilFlat)
+	}
 }
 
 // TestRequestAcceptanceRevmuxStatesAndCoordinatorMode protects against the
@@ -737,6 +831,83 @@ func TestRequestAcceptanceRevmuxStatesAndCoordinatorMode(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	verifyPreClosurePassedRevmuxAndInvalidRounds(t, now)
+}
+
+func verifyPreClosurePassedRevmuxAndInvalidRounds(t *testing.T, now time.Time) {
+	t.Helper()
+	t1 := now.Add(-5 * time.Minute).Format(time.RFC3339Nano) // card completed before round
+	t2 := now.Add(-4 * time.Minute).Format(time.RFC3339Nano) // round requested/passed
+	t3 := now.Add(-1 * time.Minute).Format(time.RFC3339Nano) // card re-accepted AFTER round on same SHA
+	sha := strings.Repeat("a", 40)
+
+	passedRound := store.RequestReviewRoundMetrics{
+		ReviewID: "66666666-6666-4666-8666-666666666661", Round: 1, Cycle: 1, Profile: "hybrid-final",
+		State: domain.RequestReviewPassed, GatePassed: ptrBool(true), GatingCount: ptrInt(0),
+		HeadRevision: sha, CreatedAt: t2, FinishedAt: strPtr(t2),
+		Revmux: domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete},
+	}
+
+	// 1. Pre-closure passed round (request still in_progress, card completed before round):
+	//    must NOT show green final approval; must qualify applicability until closure.
+	m1 := makeValidAcceptanceMetrics(testLiveReqID, "in_progress", t3)
+	m1.Cards[0].CompletedAt = strPtr(t1)
+	rev1 := makeValidAcceptanceReviews(testLiveReqID, "in_progress", t3, true, []store.RequestReviewRoundMetrics{passedRound})
+	d1 := RequestAcceptanceDetail{
+		RequestID: testLiveReqID, ProjectName: "Альфа", Loaded: true,
+		Metrics: &m1, Reviews: &rev1, CardsLoaded: true, TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	out1, style1 := formatFinalRevmuxOutcome(&d1, &rev1, false, "")
+	if style1 == ansiGreen || !strings.Contains(out1, "последний записанный раунд 1 из 1") || !strings.Contains(out1, "не подтверждена до закрытия") {
+		t.Fatalf("pre-closure passed round must not render green final approval: style=%q text=%q", style1, out1)
+	}
+
+	// 2. Reopened card currently in development after passed round -> explicitly outdated.
+	m2 := makeValidAcceptanceMetrics(testLiveReqID, "in_progress", t3)
+	m2.Flow.CardsBacklog.Total = 1
+	m2.Cards[0].State = "development"
+	d2 := d1
+	d2.Metrics = &m2
+	out2, style2 := formatFinalRevmuxOutcome(&d2, &rev1, false, "")
+	if style2 == ansiGreen || !strings.Contains(out2, "раунд устарел (есть незавершённые карточки: 1)") {
+		t.Fatalf("reopened card in development must mark passed round outdated: style=%q text=%q", style2, out2)
+	}
+
+	// 3. Reopened AND re-accepted on the SAME SHA after passed round (all cards done, CompletedAt > round CreatedAt) -> explicitly outdated!
+	m3 := makeValidAcceptanceMetrics(testLiveReqID, "in_progress", t3)
+	m3.Cards[0].State = "done"
+	m3.Cards[0].CompletedAt = strPtr(t3)
+	d3 := d1
+	d3.Metrics = &m3
+	out3, style3 := formatFinalRevmuxOutcome(&d3, &rev1, false, "")
+	if style3 == ansiGreen || !strings.Contains(out3, "раунд устарел (карточки принимались/обновлялись после запуска раунда)") {
+		t.Fatalf("re-accepted card after passed round must mark round outdated: style=%q text=%q", style3, out3)
+	}
+
+	// 4. Incomplete rounds (TotalRounds=2, len=1) and duplicate round numbers -> never confident verdict, never settled.
+	revIncomp := makeValidAcceptanceReviews(testDoneReqID, "done", t3, true, []store.RequestReviewRoundMetrics{passedRound})
+	revIncomp.Revmux.TotalRounds = 2
+	dIncomp := RequestAcceptanceDetail{
+		RequestID: testDoneReqID, Loaded: true, Metrics: &m1, Reviews: &revIncomp,
+		CardsLoaded: true, TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	outIncomp, styleIncomp := formatFinalRevmuxOutcome(&dIncomp, &revIncomp, false, "")
+	if styleIncomp == ansiGreen || !strings.Contains(outIncomp, "неполный набор раундов (1 из 2)") {
+		t.Fatalf("incomplete rounds must not render confident verdict: style=%q text=%q", styleIncomp, outIncomp)
+	}
+	revDup := makeValidAcceptanceReviews(testDoneReqID, "done", t3, true, []store.RequestReviewRoundMetrics{passedRound, passedRound})
+	dDup := dIncomp
+	dDup.Reviews = &revDup
+	outDup, styleDup := formatFinalRevmuxOutcome(&dDup, &revDup, false, "")
+	if styleDup == ansiGreen || !strings.Contains(outDup, "некорректные или дублирующиеся номера раундов") {
+		t.Fatalf("duplicate round numbers must not render confident verdict: style=%q text=%q", styleDup, outDup)
+	}
+	mDone := makeValidAcceptanceMetrics(testDoneReqID, "done", t3)
+	dDup.Metrics = &mDone
+	if isSettledDoneAcceptance(dDup) {
+		t.Fatal("duplicate review rounds must not be cached as settled done")
 	}
 }
 
@@ -940,9 +1111,13 @@ func waitAcceptanceScreen(t *testing.T, screen *fakeScreen, label string, pred f
 
 func verifyAcceptanceSettledCacheAndManualRefresh(t *testing.T, f *acceptanceRunnerFixture, screen *fakeScreen, keys chan<- Key) {
 	t.Helper()
+	// Settle as done WITHOUT external_completion first -> must stop background polling.
+	f.hasExtComp.Store(false)
 	f.liveReqState.Store("done")
-	waitAcceptanceScreen(t, screen, "settled done acceptance", func(fr string) bool {
-		return strings.Contains(fr, "ПРИЁМКА И ПОМОЩЬ") && strings.Contains(fr, "Состояние в Artel: завершён")
+	waitAcceptanceScreen(t, screen, "settled done acceptance without external_completion", func(fr string) bool {
+		return strings.Contains(fr, "ПРИЁМКА И ПОМОЩЬ") &&
+			strings.Contains(fr, "Состояние в Artel: завершён") &&
+			strings.Contains(fr, "Статус записи: не зарегистрирована")
 	})
 	time.Sleep(80 * time.Millisecond)
 	settledReq := f.reqStatsHits.Load()
@@ -954,30 +1129,59 @@ func verifyAcceptanceSettledCacheAndManualRefresh(t *testing.T, f *acceptanceRun
 			settledReq, f.reqStatsHits.Load(), settledRev, f.revStatsHits.Load(), settledCards, f.cardsHits.Load())
 	}
 
+	// Esc to ViewRequestReport (let ViewRequestReport settle on done and cache itself).
 	keys <- Key{Code: KeyEsc}
 	waitAcceptanceScreen(t, screen, "back to ViewRequestReport settled done", func(fr string) bool {
 		return strings.Contains(fr, "ВРЕМЯ И РЕВЬЮ") && strings.Contains(fr, "завершён")
 	})
 	time.Sleep(80 * time.Millisecond)
+
+	// Record first external_completion AFTER done and caching!
+	// Reopening via 'p' WITHOUT pressing 'r' must bypass stale caches for stats request,
+	// display SHA/source/recorded_at, and reuse settled reviews & card history (0 extra rev/cards hits).
+	f.hasExtComp.Store(true)
 	beforeReq, beforeRev, beforeCards := f.reqStatsHits.Load(), f.revStatsHits.Load(), f.cardsHits.Load()
 	keys <- Key{Code: KeyRune, Rune: 'p'}
-	waitAcceptanceScreen(t, screen, "reopened cached acceptance", func(fr string) bool { return strings.Contains(fr, "ПРИЁМКА И ПОМОЩЬ") })
+	waitAcceptanceScreen(t, screen, "reopen shows external_completion recorded after done without r", func(fr string) bool {
+		return strings.Contains(fr, "ПРИЁМКА И ПОМОЩЬ") &&
+			strings.Contains(fr, f.sha40) &&
+			strings.Contains(fr, "человек (заявлено, human)") &&
+			strings.Contains(fr, f.asOf)
+	})
+	time.Sleep(80 * time.Millisecond)
+	if f.reqStatsHits.Load() <= beforeReq {
+		t.Fatalf("reopening done acceptance without external_completion must re-read stats request: %d->%d", beforeReq, f.reqStatsHits.Load())
+	}
+	if f.revStatsHits.Load() != beforeRev || f.cardsHits.Load() != beforeCards {
+		t.Fatalf("reopening done acceptance must reuse settled reviews & history: rev %d->%d cards %d->%d",
+			beforeRev, f.revStatsHits.Load(), beforeCards, f.cardsHits.Load())
+	}
+
+	// Now that immutable external_completion IS cached, reopening again serves from cache (0 extra hits).
+	keys <- Key{Code: KeyEsc}
+	waitAcceptanceScreen(t, screen, "back to ViewRequestReport second time", func(fr string) bool { return strings.Contains(fr, "ВРЕМЯ И РЕВЬЮ") })
+	time.Sleep(60 * time.Millisecond)
+	cachedReq, cachedRev, cachedCards := f.reqStatsHits.Load(), f.revStatsHits.Load(), f.cardsHits.Load()
+	keys <- Key{Code: KeyRune, Rune: 'p'}
+	waitAcceptanceScreen(t, screen, "reopened immutable cached acceptance", func(fr string) bool {
+		return strings.Contains(fr, "ПРИЁМКА И ПОМОЩЬ") && strings.Contains(fr, f.sha40)
+	})
 	time.Sleep(100 * time.Millisecond)
-	if f.reqStatsHits.Load() != beforeReq || f.revStatsHits.Load() != beforeRev || f.cardsHits.Load() != beforeCards {
-		t.Fatalf("reopening settled done acceptance must reuse cache: req %d->%d rev %d->%d cards %d->%d",
-			beforeReq, f.reqStatsHits.Load(), beforeRev, f.revStatsHits.Load(), beforeCards, f.cardsHits.Load())
+	if f.reqStatsHits.Load() != cachedReq || f.revStatsHits.Load() != cachedRev || f.cardsHits.Load() != cachedCards {
+		t.Fatalf("reopening done acceptance with immutable external_completion must reuse cache: req %d->%d rev %d->%d cards %d->%d",
+			cachedReq, f.reqStatsHits.Load(), cachedRev, f.revStatsHits.Load(), cachedCards, f.cardsHits.Load())
 	}
 
 	keys <- Key{Code: KeyRune, Rune: 'r'}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if f.reqStatsHits.Load() > beforeReq && f.revStatsHits.Load() > beforeRev {
+		if f.reqStatsHits.Load() > cachedReq && f.revStatsHits.Load() > cachedRev {
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("manual 'r' failed to invalidate acceptance cache: req %d->%d rev %d->%d",
-		beforeReq, f.reqStatsHits.Load(), beforeRev, f.revStatsHits.Load())
+		cachedReq, f.reqStatsHits.Load(), cachedRev, f.revStatsHits.Load())
 }
 
 // TestRequestAcceptanceRunnerLivePollPauseBehindHelpAndCacheInvalidation
@@ -1021,9 +1225,9 @@ func TestRequestAcceptanceRunnerLivePollPauseBehindHelpAndCacheInvalidation(t *t
 
 	waitAcceptanceScreen(t, screen, "main overview", func(fr string) bool { return strings.Contains(fr, "Проверка приёмки") })
 	time.Sleep(90 * time.Millisecond)
-	if f.reqStatsHits.Load() != 0 || f.revStatsHits.Load() != 0 || f.transHits.Load() != 0 || f.decHits.Load() != 0 {
-		t.Fatalf("overview must not query per-row stats/history: req=%d rev=%d trans=%d dec=%d",
-			f.reqStatsHits.Load(), f.revStatsHits.Load(), f.transHits.Load(), f.decHits.Load())
+	if f.reqStatsHits.Load() != 0 || f.revStatsHits.Load() != 0 || f.cardsHits.Load() != 0 || f.transHits.Load() != 0 || f.decHits.Load() != 0 {
+		t.Fatalf("overview must not query per-row stats/history: req=%d rev=%d cards=%d trans=%d dec=%d",
+			f.reqStatsHits.Load(), f.revStatsHits.Load(), f.cardsHits.Load(), f.transHits.Load(), f.decHits.Load())
 	}
 
 	keys <- Key{Code: KeyEnter}
@@ -1057,6 +1261,186 @@ func TestRequestAcceptanceRunnerLivePollPauseBehindHelpAndCacheInvalidation(t *t
 	waitAcceptanceScreen(t, screen, "back from help", func(fr string) bool { return strings.Contains(fr, "ПРИЁМКА И ПОМОЩЬ") })
 
 	verifyAcceptanceSettledCacheAndManualRefresh(t, f, screen, keys)
+
+	keys <- Key{Code: KeyRune, Rune: 'q'}
+	if err := <-runDone; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+}
+
+type acceptanceRetryFixture struct {
+	failMetrics   atomic.Bool
+	failDecisions atomic.Bool
+	reqStatsHits  atomic.Int32
+	cardsHits     atomic.Int32
+	transHits     atomic.Int32
+	decHits       atomic.Int32
+	asOf          string
+}
+
+func newAcceptanceRetryServer(f *acceptanceRetryFixture) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/overview":
+			_ = json.NewEncoder(w).Encode(store.OverviewReport{
+				AsOf:           f.asOf,
+				Projects:       []store.OverviewProject{{ID: testProjID, Name: "Альфа", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true}},
+				OpenRequests:   []store.OverviewOpenRequest{{ID: testLiveReqID, ProjectID: testProjID, Goal: "Проверка истории при r", State: "in_progress", CreatedAt: f.asOf}},
+				QueuedRequests: []store.OverviewOpenRequest{},
+				DoneRequests:   []store.OverviewDoneRequest{},
+				OpenQuestions:  []store.OverviewQuestion{},
+				Blockers:       []store.OverviewBlocker{},
+			})
+		case "/acp/v1/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{"instance_id": "inst-2", "items": []any{}, "next_after": 0})
+		case "/acp/v1/stream":
+			<-r.Context().Done()
+		case "/acp/v1/requests/" + testLiveReqID:
+			_ = json.NewEncoder(w).Encode(domain.Request{
+				ID: testLiveReqID, ProjectID: testProjID, Goal: "Проверка истории при r", State: "in_progress", CreatedAt: f.asOf,
+			})
+		case "/acp/v1/requests/" + testLiveReqID + "/cards":
+			f.cardsHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items":      []domain.RequestCard{{ID: testAccCardID, RequestID: testLiveReqID, Title: "Переоткрытая карточка", State: "development"}},
+				"next_after": 0,
+			})
+		case "/acp/v1/requests/" + testLiveReqID + "/cards/" + testAccCardID + "/transitions":
+			f.transHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []domain.CardTransition{{
+					RequestID: testLiveReqID, CardID: testAccCardID, From: "done", To: "development",
+					Version: 3, Author: domain.Coordinator, CreatedAt: f.asOf,
+				}},
+				"next_after": 0,
+			})
+		case "/acp/v1/requests/" + testLiveReqID + "/decisions":
+			f.decHits.Add(1)
+			if f.failDecisions.Load() {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []domain.RequestDecision{{
+					ID: "12345678-1234-4123-8123-123456789012", RequestID: testLiveReqID,
+					Author: domain.Coordinator, Scope: "Релиз", Question: "Подтвердить?",
+					Options: []string{"Да"}, Choice: "Да", CreatedAt: f.asOf, AnsweredAt: f.asOf,
+				}},
+				"next_after": 0,
+			})
+		case "/acp/v1/requests/" + testLiveReqID + "/reviews":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []domain.RequestReview{}, "next_after": 0})
+		case "/acp/v1/requests/" + testLiveReqID + "/channel":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []domain.ChannelMessage{}, "next_after": 0})
+		case "/v1/stats/requests/" + testLiveReqID:
+			f.reqStatsHits.Add(1)
+			if f.failMetrics.Load() {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			m := makeValidAcceptanceMetrics(testLiveReqID, "in_progress", f.asOf)
+			m.Quality.ReworkReturns = 1
+			m.Cards[0].State = "development"
+			m.Cards[0].Quality.ReworkReturns = 1
+			m.Cards[0].Quality.LifetimeReworkReturns = 1
+			m.Autonomy.OwnerDecisionsAsked = 1
+			m.Autonomy.OwnerDecisionsAnswered = 1
+			_ = json.NewEncoder(w).Encode(m)
+		case "/v1/stats/requests/" + testLiveReqID + "/reviews":
+			_ = json.NewEncoder(w).Encode(makeValidAcceptanceReviews(testLiveReqID, "in_progress", f.asOf, false, nil))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+// TestRequestAcceptanceManualRefreshFailurePreservesHistoryAndCapsRetries
+// protects against the observable failures where:
+//   - pressing manual 'r' when stats request fails wipes previously loaded
+//     decisions, card reopens, and loaded flags, or triggers dependent history
+//     polls against stale metrics on subsequent overview ticks;
+//   - live stats request polling bypasses the independent 3-attempt retry limit
+//     for failing history endpoints on unchanged request state.
+//
+// Coverage gap: existing acceptance runner tests did not fail stats request on
+// manual 'r' with loaded decisions/reopens or fail history during live polls.
+func TestRequestAcceptanceManualRefreshFailurePreservesHistoryAndCapsRetries(t *testing.T) {
+	f := &acceptanceRetryFixture{asOf: time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)}
+	srv := newAcceptanceRetryServer(f)
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	screen := &fakeScreen{w: 140, h: 60}
+	keys := make(chan Key, 32)
+	resize := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- Run(ctx, client, screen, keys, resize, RunConfig{
+			RefreshInterval:    30 * time.Millisecond,
+			MetricsRetryDelay:  120 * time.Millisecond,
+			ReportLiveInterval: 45 * time.Millisecond,
+		})
+	}()
+
+	waitAcceptanceScreen(t, screen, "overview", func(fr string) bool { return strings.Contains(fr, "Проверка истории при r") })
+	keys <- Key{Code: KeyEnter}
+	waitAcceptanceScreen(t, screen, "ViewRequest", func(fr string) bool { return strings.Contains(fr, "ДЕТАЛИ ЗАПРОСА") })
+	keys <- Key{Code: KeyRune, Rune: 't'}
+	waitAcceptanceScreen(t, screen, "ViewRequestReport", func(fr string) bool { return strings.Contains(fr, "ВРЕМЯ И РЕВЬЮ") })
+	keys <- Key{Code: KeyRune, Rune: 'p'}
+	waitAcceptanceScreen(t, screen, "acceptance loaded with decisions and reopens", func(fr string) bool {
+		return strings.Contains(fr, "ПРИЁМКА И ПОМОЩЬ") &&
+			strings.Contains(fr, "Переоткрытия (из «готова»): 1") &&
+			strings.Contains(fr, "Релиз: Подтвердить?")
+	})
+
+	// 1. Fail stats request and press manual 'r' -> prior decisions and reopens MUST stay visible
+	//    with stale warning, and subsequent overview ticks MUST NOT poll dependent history while metrics are stale.
+	f.failMetrics.Store(true)
+	cardsBeforeR, transBeforeR, decBeforeR := f.cardsHits.Load(), f.transHits.Load(), f.decHits.Load()
+	keys <- Key{Code: KeyRune, Rune: 'r'}
+	waitAcceptanceScreen(t, screen, "stale banner after failed manual r preserving history", func(fr string) bool {
+		return strings.Contains(fr, "Не удалось обновить данные запроса (stats request)") &&
+			strings.Contains(fr, "Переоткрытия (из «готова»): 1") &&
+			strings.Contains(fr, "Релиз: Подтвердить?")
+	})
+	// Wait across multiple overview ticks (refresh=30ms) while stats request is failing/backing off:
+	// dependent history endpoints MUST NOT be polled against stale metrics.
+	time.Sleep(110 * time.Millisecond)
+	if f.cardsHits.Load() != cardsBeforeR || f.transHits.Load() != transBeforeR || f.decHits.Load() != decBeforeR {
+		t.Fatalf("dependent history must not be polled while stats request is stale/failing: cards %d->%d trans %d->%d dec %d->%d",
+			cardsBeforeR, f.cardsHits.Load(), transBeforeR, f.transHits.Load(), decBeforeR, f.decHits.Load())
+	}
+
+	// 2. Recover stats request, fail /decisions, press 'r' to reset retry budget ->
+	//    live metrics polling (45ms) MUST NOT bypass history's 3-attempt error cap (120ms -> 360ms).
+	f.failMetrics.Store(false)
+	f.failDecisions.Store(true)
+	decBeforeCap := f.decHits.Load()
+	reqBeforeCap := f.reqStatsHits.Load()
+	keys <- Key{Code: KeyRune, Rune: 'r'}
+	waitAcceptanceScreen(t, screen, "recovered metrics with failed decisions", func(fr string) bool {
+		return strings.Contains(fr, "Не удалось обновить список решений") &&
+			!strings.Contains(fr, "Не удалось обновить данные запроса (stats request)")
+	})
+	// Wait for multiple live metrics polls (45ms cadence -> >5 metrics polls in 350ms),
+	// while history backoff (120ms then 360ms) caps decision attempts at <=2 within 350ms (<=3 total).
+	time.Sleep(350 * time.Millisecond)
+	if f.reqStatsHits.Load() < reqBeforeCap+3 {
+		t.Fatalf("expected live metrics polling to continue during history failure: req %d->%d", reqBeforeCap, f.reqStatsHits.Load())
+	}
+	if deltaDec := f.decHits.Load() - decBeforeCap; deltaDec > maxAutoMetricsRetries {
+		t.Fatalf("live metrics polling bypassed history 3-attempt retry cap: decision hits=%d (max %d)", deltaDec, maxAutoMetricsRetries)
+	}
 
 	keys <- Key{Code: KeyRune, Rune: 'q'}
 	if err := <-runDone; err != nil {

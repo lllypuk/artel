@@ -1137,6 +1137,7 @@ func (s *State) openRequestAcceptanceFromReport(cur *ViewFrame) Action {
 		if rep.Metrics != nil && rep.MetricsAcceptanceError == "" {
 			acc.Metrics = cloneMetricsReport(rep.Metrics)
 			acc.MetricsCardsError = rep.MetricsCardsError
+			acc.MetricsAgentsError = rep.MetricsAgentsError
 			acc.MetricsStale = rep.MetricsStale
 			acc.MetricsError = rep.MetricsError
 		}
