@@ -996,6 +996,74 @@ func verifyDoneWithOpenClosingTurnAndStateMismatch(t *testing.T, now time.Time, 
 	if styleSet != ansiGreen || !strings.Contains(outSet, "пройден (раунд 1 из 1, профиль hybrid-final, блок. замечаний: 0)") {
 		t.Fatalf("settled done acceptance must confirm passed revmux: style=%q text=%q", styleSet, outSet)
 	}
+
+	verifyPreRoundOpenCardDoesNotInvalidatePassedRevmux(t, now, t1, t3, passedRound)
+}
+
+// Observable failure: when stats request was captured at t1 (before a passed
+// revmux round at t2) with an open card and a partial refresh at t3 fails stats
+// request (keeping MetricsStale=true) while stats reviews succeeds (done+passed),
+// OR when both snapshots are in_progress with stats request captured at t1 < t2,
+// formatPassedRevmuxOutcome falsely declared the newer passed round outdated
+// ("раунд устарел (есть незавершённые карточки: 1)").
+// Coverage gap: sibling subcases only tested a post-round open card (t3 > t2)
+// and state mismatch with 0 open cards, not pre-round open cards under partial
+// refresh failure or same-state in_progress chronology.
+func verifyPreRoundOpenCardDoesNotInvalidatePassedRevmux(t *testing.T, now time.Time, t1, t3 string, passedRound store.RequestReviewRoundMetrics) {
+	t.Helper()
+
+	// 1. Partial refresh failure: prev at t1 has in_progress + 1 open card; at t3 stats request
+	//    fails (merged as MetricsStale=true) while stats reviews returns fresh done + passed at t2.
+	mT1Open := makeValidAcceptanceMetrics(testDoneReqID, "in_progress", t1)
+	mT1Open.Flow.CardsBacklog.Total = 1
+	mT1Open.Cards[0].State = "development"
+	mT1Open.Cards[0].CompletedAt = nil
+	prevAtT1 := &RequestAcceptanceDetail{
+		RequestID: testDoneReqID, ProjectName: "Альфа", Loaded: true,
+		Metrics: &mT1Open, CardsLoaded: true, TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	revFreshDone := makeValidAcceptanceReviews(testDoneReqID, "done", t3, true, []store.RequestReviewRoundMetrics{passedRound})
+	mergedPartial := mergeRequestAcceptanceFrame(prevAtT1, RequestAcceptanceDetail{
+		RequestID: testDoneReqID, Loaded: true,
+		MetricsError: "Не удалось загрузить данные с arteld",
+		Reviews:      &revFreshDone,
+	})
+	if !mergedPartial.MetricsStale {
+		t.Fatal("expected MetricsStale=true after partial stats request refresh failure")
+	}
+	outPartial, stylePartial := formatFinalRevmuxOutcome(mergedPartial, mergedPartial.Reviews, mergedPartial.ReviewsStale, "")
+	if stylePartial == ansiGreen || !strings.Contains(outPartial, "расходятся по состоянию запроса") {
+		t.Fatalf("partial refresh mismatch with pre-round open card must report state mismatch: style=%q text=%q", stylePartial, outPartial)
+	}
+	assertFlatForbidsAll(t, "partial-refresh-pre-round-open-card", outPartial, []string{"раунд устарел", "есть незавершённые карточки"})
+	flatPartial := renderAcceptanceFlat(mergedPartial, now)
+	assertFlatForbidsAll(t, "partial-refresh-rendered", flatPartial, []string{"раунд устарел"})
+	assertFlatContainsAll(t, "partial-refresh-rendered", flatPartial, []string{"расходятся по состоянию запроса"})
+
+	// 2. Same state (in_progress in both) with stats request AsOf=t1 < round CreatedAt=t2
+	//    and 1 open card at t1: must report unconfirmed chronology, never proven outdatedness.
+	revInProg := makeValidAcceptanceReviews(testDoneReqID, "in_progress", t3, true, []store.RequestReviewRoundMetrics{passedRound})
+	dSameStatePreRound := &RequestAcceptanceDetail{
+		RequestID: testDoneReqID, ProjectName: "Альфа", Loaded: true,
+		Metrics: &mT1Open, MetricsStale: true, MetricsError: "ошибка сети",
+		Reviews: &revInProg, CardsLoaded: true, TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	outSame, styleSame := formatFinalRevmuxOutcome(dSameStatePreRound, &revInProg, false, "")
+	if styleSame == ansiGreen || !strings.Contains(outSame, "актуальность не подтверждена") || !strings.Contains(outSame, "снят не позже запуска раунда") {
+		t.Fatalf("same-state in_progress with pre-round metrics must report unconfirmed chronology: style=%q text=%q", styleSame, outSame)
+	}
+	assertFlatForbidsAll(t, "same-state-pre-round-open-card", outSame, []string{"раунд устарел", "есть незавершённые карточки"})
+
+	// 3. Same state (in_progress) with open card and missing stats request timestamp -> uncertainty, not outdated.
+	mNoAsOf := mT1Open
+	mNoAsOf.Window.AsOf = ""
+	dNoAsOf := *dSameStatePreRound
+	dNoAsOf.Metrics = &mNoAsOf
+	outNoAsOf, styleNoAsOf := formatFinalRevmuxOutcome(&dNoAsOf, &revInProg, false, "")
+	if styleNoAsOf == ansiGreen || !strings.Contains(outNoAsOf, "актуальность не подтверждена") {
+		t.Fatalf("unknown chronology with open card must report uncertainty: style=%q text=%q", styleNoAsOf, outNoAsOf)
+	}
+	assertFlatForbidsAll(t, "unknown-chronology-open-card", outNoAsOf, []string{"раунд устарел", "есть незавершённые карточки"})
 }
 
 // TestRequestAcceptanceNarrowScreenSanitizationAndRedaction protects against the

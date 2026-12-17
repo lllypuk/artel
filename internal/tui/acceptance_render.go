@@ -651,10 +651,7 @@ func parseReviewAnchorTime(rd store.RequestReviewRoundMetrics) (time.Time, bool)
 	return time.Time{}, false
 }
 
-func revmuxPassedOutdatedReason(d *RequestAcceptanceDetail, latest store.RequestReviewRoundMetrics) string {
-	if !d.hasUsableMetrics() {
-		return ""
-	}
+func acceptanceOpenCardsCount(d *RequestAcceptanceDetail) int {
 	m := d.Metrics
 	openCards := m.Flow.CardsBacklog.Total
 	if d.MetricsCardsError == "" {
@@ -666,15 +663,12 @@ func revmuxPassedOutdatedReason(d *RequestAcceptanceDetail, latest store.Request
 		}
 		openCards = max(openCards, openInCards)
 	}
-	if openCards > 0 {
-		return fmt.Sprintf("есть незавершённые карточки: %d", openCards)
-	}
-	anchor, hasAnchor := parseReviewAnchorTime(latest)
-	if !hasAnchor {
-		return ""
-	}
+	return openCards
+}
+
+func revmuxPassedPostRoundActivity(d *RequestAcceptanceDetail, anchor time.Time) string {
 	if d.MetricsCardsError == "" {
-		for _, c := range m.Cards {
+		for _, c := range d.Metrics.Cards {
 			if c.CompletedAt == nil || *c.CompletedAt == "" {
 				continue
 			}
@@ -694,6 +688,30 @@ func revmuxPassedOutdatedReason(d *RequestAcceptanceDetail, latest store.Request
 	return ""
 }
 
+func classifyPassedRevmuxChronology(d *RequestAcceptanceDetail, latest store.RequestReviewRoundMetrics) (outdated, uncertain string) {
+	if !d.hasUsableMetrics() {
+		return "", ""
+	}
+	anchor, hasAnchor := parseReviewAnchorTime(latest)
+	if hasAnchor {
+		if act := revmuxPassedPostRoundActivity(d, anchor); act != "" {
+			return act, ""
+		}
+	}
+	openCards := acceptanceOpenCardsCount(d)
+	if openCards == 0 {
+		return "", ""
+	}
+	metricsAsOf, hasMetricsAsOf := parseRFC3339Time(d.Metrics.Window.AsOf)
+	if !hasAnchor || !hasMetricsAsOf {
+		return "", "время снимка stats request или запуска раунда неизвестно"
+	}
+	if !metricsAsOf.After(anchor) {
+		return "", "снимок stats request снят не позже запуска раунда"
+	}
+	return fmt.Sprintf("есть незавершённые карточки: %d", openCards), ""
+}
+
 func formatPassedRevmuxOutcome(
 	d *RequestAcceptanceDetail,
 	rev *store.RequestReviewsMetricsReport,
@@ -705,14 +723,22 @@ func formatPassedRevmuxOutcome(
 		return fmt.Sprintf("пройдено, но gate не подтверждён (раунд %d из %d, профиль %s%s)",
 			latest.Round, rev.Revmux.TotalRounds, prof, staleNote), ansiYellow
 	}
-	if outdated := revmuxPassedOutdatedReason(d, latest); outdated != "" {
+	if d.hasUsableMetrics() && d.Metrics.Flow.State != rev.RequestState {
+		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s); снимки stats request и stats reviews расходятся по состоянию запроса — применимость к текущим версиям карточек и ревизии не подтверждена%s",
+			latest.Round, rev.Revmux.TotalRounds, prof, gating, staleNote), ansiYellow
+	}
+	outdated, uncertain := classifyPassedRevmuxChronology(d, latest)
+	if outdated != "" {
 		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено, но раунд устарел (%s) — применимость к текущим версиям карточек и ревизии не подтверждена%s",
 			latest.Round, rev.Revmux.TotalRounds, prof, outdated, staleNote), ansiYellow
 	}
-	stateMismatch := d.hasUsableMetrics() && d.Metrics.Flow.State != rev.RequestState
-	if stateMismatch || acceptanceSnapshotsDisagree(d) {
-		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s); снимки stats request и stats reviews расходятся по состоянию запроса — применимость к текущим версиям карточек и ревизии не подтверждена%s",
-			latest.Round, rev.Revmux.TotalRounds, prof, gating, staleNote), ansiYellow
+	if uncertain != "" {
+		detail := uncertain
+		if rev.RequestState != "done" {
+			detail += "; запрос не завершён"
+		}
+		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s); актуальность не подтверждена (%s)%s",
+			latest.Round, rev.Revmux.TotalRounds, prof, gating, detail, staleNote), ansiYellow
 	}
 	if rev.RequestState != "done" {
 		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s); запрос не завершён — применимость к текущим версиям карточек и ревизии не подтверждена до закрытия%s",
