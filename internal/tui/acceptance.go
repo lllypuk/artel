@@ -35,6 +35,7 @@ type CardReopenInfo struct {
 //   - GET /acp/v1/requests/{id}/cards (card titles when cards or blockers exist)
 //   - GET /acp/v1/requests/{id}/cards/{card}/transitions (only for cards where rework_returns > review_returns)
 //   - GET /acp/v1/requests/{id}/decisions (only when owner decisions exist)
+//   - GET /acp/v1/requests/{id}/reviews (only when coordinator is actively blocked, for review stop_reason/details)
 //
 // Each source is isolated so a failure in one section never hides or fabricates
 // zeros for the others, and stale/incomplete snapshots never look like confirmed
@@ -70,6 +71,11 @@ type RequestAcceptanceDetail struct {
 	DecisionsError         string
 	DecisionsStale         bool
 	DecisionsClipped       bool
+	LatestReview           *domain.RequestReview
+	LatestReviewLoaded     bool
+	LatestReviewError      string
+	LatestReviewStale      bool
+	LatestReviewClipped    bool
 }
 
 // FetchRequestAcceptanceOptions controls caching and independent endpoint reads
@@ -110,6 +116,11 @@ type FetchRequestAcceptanceOptions struct {
 	PrevDecisionsError         string
 	PrevDecisionsStale         bool
 	PrevDecisionsClipped       bool
+	PrevLatestReview           *domain.RequestReview
+	PrevLatestReviewLoaded     bool
+	PrevLatestReviewError      string
+	PrevLatestReviewStale      bool
+	PrevLatestReviewClipped    bool
 }
 
 func cloneCardReopens(src map[string]CardReopenInfo) map[string]CardReopenInfo {
@@ -137,6 +148,25 @@ func cloneDecisions(src []domain.RequestDecision) []domain.RequestDecision {
 		cp[i] = d
 	}
 	return cp
+}
+
+func cloneRequestReview(src *domain.RequestReview) *domain.RequestReview {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.ExitCode != nil {
+		code := *src.ExitCode
+		cp.ExitCode = &code
+	}
+	if src.Sources != nil {
+		s := *src.Sources
+		if src.Sources.Degraded != nil {
+			s.Degraded = append([]string(nil), src.Sources.Degraded...)
+		}
+		cp.Sources = &s
+	}
+	return &cp
 }
 
 func validateExternalCompletionRaw(raw json.RawMessage, expectedRequestID string) error {
@@ -387,6 +417,18 @@ func acceptanceNeedsDecisions(m *store.RequestMetricsReport) bool {
 		len(m.Live.WaitingForOwner) > 0
 }
 
+func acceptanceNeedsLatestReview(m *store.RequestMetricsReport) bool {
+	if m == nil {
+		return false
+	}
+	for _, b := range m.Live.Blocked {
+		if b.Participant == domain.Coordinator {
+			return true
+		}
+	}
+	return false
+}
+
 func acceptanceHistoryHasError(d *RequestAcceptanceDetail) bool {
 	if !d.hasUsableMetrics() {
 		return false
@@ -398,6 +440,9 @@ func acceptanceHistoryHasError(d *RequestAcceptanceDetail) bool {
 		return true
 	}
 	if acceptanceNeedsDecisions(d.Metrics) && (!d.DecisionsLoaded || d.DecisionsError != "") {
+		return true
+	}
+	if acceptanceNeedsLatestReview(d.Metrics) && (!d.LatestReviewLoaded || d.LatestReviewError != "") {
 		return true
 	}
 	return false
@@ -420,24 +465,28 @@ func validateReviewRoundsIntegrity(rev *store.RequestReviewsMetricsReport) strin
 	return ""
 }
 
+func acceptanceHistorySectionSettled(needed, loaded bool, errMsg string, stale, clipped bool) bool {
+	if !needed {
+		return true
+	}
+	return loaded && errMsg == "" && !stale && !clipped
+}
+
 func acceptanceHistorySettled(d RequestAcceptanceDetail) bool {
-	if d.MetricsAgentsError != "" {
+	if d.MetricsAgentsError != "" || !acceptanceReopensCompleteAndConsistent(d) {
 		return false
 	}
-	if !acceptanceReopensCompleteAndConsistent(d) {
+	if !acceptanceHistorySectionSettled(acceptanceNeedsCards(d.Metrics), d.CardsLoaded, d.CardsError, d.CardsStale, d.CardsClipped) {
 		return false
 	}
-	if acceptanceNeedsCards(d.Metrics) && (!d.CardsLoaded || d.CardsError != "" || d.CardsStale || d.CardsClipped) {
+	needTrans := len(candidateReopenCardIDs(d.Metrics, d.MetricsCardsError)) > 0
+	if !acceptanceHistorySectionSettled(needTrans, d.TransitionsLoaded, d.TransitionsError, d.TransitionsStale, d.TransitionsClipped || d.TransitionsCapped) {
 		return false
 	}
-	if len(candidateReopenCardIDs(d.Metrics, d.MetricsCardsError)) > 0 &&
-		(!d.TransitionsLoaded || d.TransitionsError != "" || d.TransitionsStale || d.TransitionsClipped || d.TransitionsCapped) {
+	if !acceptanceHistorySectionSettled(acceptanceNeedsDecisions(d.Metrics), d.DecisionsLoaded, d.DecisionsError, d.DecisionsStale, d.DecisionsClipped) {
 		return false
 	}
-	if acceptanceNeedsDecisions(d.Metrics) && (!d.DecisionsLoaded || d.DecisionsError != "" || d.DecisionsStale || d.DecisionsClipped) {
-		return false
-	}
-	return true
+	return acceptanceHistorySectionSettled(acceptanceNeedsLatestReview(d.Metrics), d.LatestReviewLoaded, d.LatestReviewError, d.LatestReviewStale, d.LatestReviewClipped)
 }
 
 func isSettledDoneAcceptance(d RequestAcceptanceDetail) bool {
@@ -474,6 +523,7 @@ func (c *Client) cachedDoneRequestAcceptance(requestID, projectName, goal string
 	d.CardTitles = cloneCardTitles(d.CardTitles)
 	d.CardReopens = cloneCardReopens(d.CardReopens)
 	d.Decisions = cloneDecisions(d.Decisions)
+	d.LatestReview = cloneRequestReview(d.LatestReview)
 	return d, true
 }
 
@@ -497,6 +547,7 @@ func (c *Client) storeDoneRequestAcceptance(d RequestAcceptanceDetail) {
 	d.CardTitles = cloneCardTitles(d.CardTitles)
 	d.CardReopens = cloneCardReopens(d.CardReopens)
 	d.Decisions = cloneDecisions(d.Decisions)
+	d.LatestReview = cloneRequestReview(d.LatestReview)
 	c.doneAcceptanceCache[d.RequestID] = d
 }
 
@@ -648,7 +699,7 @@ func (c *Client) populateAcceptanceReviews(
 }
 
 func cachedAcceptanceHistoryStillValid(cached RequestAcceptanceDetail, fresh *store.RequestMetricsReport, metricsCardsErr string) bool {
-	if fresh == nil || fresh.Flow.State != "done" || metricsCardsErr != "" || cached.Metrics == nil {
+	if fresh == nil || fresh.Flow.State != "done" || metricsCardsErr != "" || cached.Metrics == nil || acceptanceNeedsLatestReview(fresh) {
 		return false
 	}
 	if len(fresh.Cards) != len(cached.Metrics.Cards) ||
@@ -676,6 +727,9 @@ func copyCachedAcceptanceHistory(cached RequestAcceptanceDetail, detail *Request
 	detail.Decisions = cloneDecisions(cached.Decisions)
 	detail.DecisionsLoaded = cached.DecisionsLoaded
 	detail.DecisionsClipped = cached.DecisionsClipped
+	detail.LatestReview = cloneRequestReview(cached.LatestReview)
+	detail.LatestReviewLoaded = cached.LatestReviewLoaded
+	detail.LatestReviewClipped = cached.LatestReviewClipped
 }
 
 func (c *Client) populateAcceptanceHistory(
@@ -702,6 +756,7 @@ func (c *Client) populateAcceptanceHistory(
 	c.fetchAcceptanceCardTitles(ctx, requestID, detail)
 	c.fetchAcceptanceCandidateReopens(ctx, requestID, detail)
 	c.fetchAcceptanceDecisions(ctx, requestID, detail)
+	c.fetchAcceptanceLatestReview(ctx, requestID, detail)
 }
 
 func copyPrevAcceptanceHistory(opts FetchRequestAcceptanceOptions, detail *RequestAcceptanceDetail) {
@@ -721,6 +776,11 @@ func copyPrevAcceptanceHistory(opts FetchRequestAcceptanceOptions, detail *Reque
 	detail.DecisionsError = opts.PrevDecisionsError
 	detail.DecisionsStale = opts.PrevDecisionsStale
 	detail.DecisionsClipped = opts.PrevDecisionsClipped
+	detail.LatestReview = cloneRequestReview(opts.PrevLatestReview)
+	detail.LatestReviewLoaded = opts.PrevLatestReviewLoaded
+	detail.LatestReviewError = opts.PrevLatestReviewError
+	detail.LatestReviewStale = opts.PrevLatestReviewStale
+	detail.LatestReviewClipped = opts.PrevLatestReviewClipped
 }
 
 func (c *Client) fetchAcceptanceCardTitles(ctx context.Context, requestID string, detail *RequestAcceptanceDetail) {
@@ -822,6 +882,32 @@ func (c *Client) fetchAcceptanceDecisions(ctx context.Context, requestID string,
 	detail.DecisionsClipped = clipped
 }
 
+func (c *Client) fetchAcceptanceLatestReview(ctx context.Context, requestID string, detail *RequestAcceptanceDetail) {
+	if !acceptanceNeedsLatestReview(detail.Metrics) {
+		detail.LatestReviewLoaded = true
+		return
+	}
+	reviews, clipped, err := c.ListReviewsBounded(ctx, requestID)
+	if err != nil {
+		detail.LatestReviewError = formatLoadErrorRU(err)
+		return
+	}
+	detail.LatestReviewLoaded = true
+	detail.LatestReviewClipped = clipped
+	if clipped || len(reviews) == 0 {
+		// A prefix of ascending review history cannot identify the latest review.
+		return
+	}
+	rv := reviews[0]
+	for _, cand := range reviews[1:] {
+		if cand.Round >= rv.Round {
+			rv = cand
+		}
+	}
+	rv.StopReason = RedactSecret(rv.StopReason, c.secret())
+	detail.LatestReview = &rv
+}
+
 func mergeAcceptanceReopens(prev *RequestAcceptanceDetail, detail *RequestAcceptanceDetail) {
 	if detail.TransitionsError == "" || len(prev.CardReopens) == 0 {
 		return
@@ -867,6 +953,13 @@ func restorePrevAcceptanceHistoryAsStale(prev, detail *RequestAcceptanceDetail) 
 	detail.DecisionsClipped = prev.DecisionsClipped
 	detail.DecisionsError = prev.DecisionsError
 	detail.DecisionsStale = prev.DecisionsStale || prev.DecisionsLoaded || len(prev.Decisions) > 0
+
+	detail.LatestReview = cloneRequestReview(prev.LatestReview)
+	detail.LatestReviewLoaded = prev.LatestReviewLoaded
+	detail.LatestReviewClipped = prev.LatestReviewClipped
+	detail.LatestReviewError = prev.LatestReviewError
+	prevHadReview := prev.LatestReview != nil || (prev.LatestReviewLoaded && acceptanceNeedsLatestReview(prev.Metrics))
+	detail.LatestReviewStale = prev.LatestReviewStale || prevHadReview
 }
 
 func mergeAcceptanceHistoryFrame(prev, detail *RequestAcceptanceDetail, metricsFellBack bool) {
@@ -888,6 +981,13 @@ func mergeAcceptanceHistoryFrame(prev, detail *RequestAcceptanceDetail, metricsF
 		detail.DecisionsLoaded = prev.DecisionsLoaded
 		detail.DecisionsClipped = prev.DecisionsClipped
 		detail.DecisionsStale = true
+	}
+	prevHadReview := prev.LatestReview != nil || (prev.LatestReviewLoaded && acceptanceNeedsLatestReview(prev.Metrics))
+	if !detail.LatestReviewLoaded && detail.LatestReviewError != "" && prevHadReview {
+		detail.LatestReview = cloneRequestReview(prev.LatestReview)
+		detail.LatestReviewLoaded = prev.LatestReviewLoaded
+		detail.LatestReviewClipped = prev.LatestReviewClipped
+		detail.LatestReviewStale = true
 	}
 }
 

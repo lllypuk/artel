@@ -96,6 +96,11 @@ type pendingDetailAction struct {
 	prevDecisionsError         string
 	prevDecisionsStale         bool
 	prevDecisionsClipped       bool
+	prevLatestReview           *domain.RequestReview
+	prevLatestReviewLoaded     bool
+	prevLatestReviewError      string
+	prevLatestReviewStale      bool
+	prevLatestReviewClipped    bool
 }
 
 type runner struct {
@@ -585,6 +590,11 @@ func (r *runner) launchRequestAcceptanceFetch(detCtx context.Context, seq uint64
 		PrevDecisionsError:         next.prevDecisionsError,
 		PrevDecisionsStale:         next.prevDecisionsStale,
 		PrevDecisionsClipped:       next.prevDecisionsClipped,
+		PrevLatestReview:           cloneRequestReview(next.prevLatestReview),
+		PrevLatestReviewLoaded:     next.prevLatestReviewLoaded,
+		PrevLatestReviewError:      next.prevLatestReviewError,
+		PrevLatestReviewStale:      next.prevLatestReviewStale,
+		PrevLatestReviewClipped:    next.prevLatestReviewClipped,
 	}
 	go func() {
 		det := r.client.FetchRequestAcceptanceWithOptions(detCtx, reqID, pName, goal, opts)
@@ -1289,6 +1299,11 @@ func pendingAcceptanceAction(act Action, acc *RequestAcceptanceDetail, force, wa
 		prevDecisionsError:         acc.DecisionsError,
 		prevDecisionsStale:         acc.DecisionsStale,
 		prevDecisionsClipped:       acc.DecisionsClipped,
+		prevLatestReview:           acc.LatestReview,
+		prevLatestReviewLoaded:     acc.LatestReviewLoaded,
+		prevLatestReviewError:      acc.LatestReviewError,
+		prevLatestReviewStale:      acc.LatestReviewStale,
+		prevLatestReviewClipped:    acc.LatestReviewClipped,
 	}
 }
 

@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1446,4 +1447,299 @@ func TestRequestAcceptanceManualRefreshFailurePreservesHistoryAndCapsRetries(t *
 	if err := <-runDone; err != nil {
 		t.Fatalf("Run returned error: %v", err)
 	}
+}
+
+func renderAcceptanceFlat(d *RequestAcceptanceDetail, now time.Time) string {
+	s := NewState("http://127.0.0.1:7331")
+	s.HasSnapshot = true
+	s.Status = StatusFresh
+	s.Snapshot.FetchedAt = now
+	s.Views = append(s.Views, ViewFrame{Kind: ViewRequestAcceptance, Acceptance: d})
+	lines := RenderPlainLines(s, 140, 120, now)
+	return strings.Join(strings.Fields(strings.Join(lines, "\n")), " ")
+}
+
+func makeCoordStalledAt1900Metrics(asOf string) store.RequestMetricsReport {
+	m := makeValidAcceptanceMetrics(testLiveReqID, "in_progress", asOf)
+	m.Live.Counts.BlockedAssignments = 1
+	m.Live.Blocked = []store.LiveBlockedItem{{
+		ProjectID: testProjID, RequestID: testLiveReqID,
+		Participant: domain.Coordinator, Role: domain.Coordinator,
+		RequestState: "in_progress",
+		BlockedSince: strPtr("2026-12-15T19:00:00Z"),
+		ElapsedMS:    ptrInt64(12 * 60 * 1000),
+		Blocker: store.LiveBlocker{
+			Kind:       "stalled",
+			Outcome:    strPtr("stalled"),
+			TurnPhase:  strPtr("running"),
+			StopReason: strPtr("old acp stall"),
+		},
+	}}
+	return m
+}
+
+func makeRound5FailedAt1910Reviews(asOf, revID string) store.RequestReviewsMetricsReport {
+	rounds := make([]store.RequestReviewRoundMetrics, 0, 5)
+	for i := 1; i <= 4; i++ {
+		rounds = append(rounds, store.RequestReviewRoundMetrics{
+			ReviewID: fmt.Sprintf("44444444-4444-4444-8444-44444444440%d", i), Round: i, Cycle: 1, Profile: "hybrid",
+			State: domain.RequestReviewFailed, GatePassed: ptrBool(false), GatingCount: ptrInt(1),
+			CreatedAt: "2026-12-15T18:50:00Z", FinishedAt: strPtr("2026-12-15T18:55:00Z"),
+			Revmux: domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete},
+		})
+	}
+	rounds = append(rounds, store.RequestReviewRoundMetrics{
+		ReviewID: revID, Round: 5, Cycle: 1, Profile: "hybrid-final",
+		State: domain.RequestReviewFailed, GatePassed: ptrBool(false), GatingCount: ptrInt(2),
+		CreatedAt: "2026-12-15T19:09:00Z", FinishedAt: strPtr("2026-12-15T19:10:00Z"),
+		Revmux: domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete},
+	})
+	return makeValidAcceptanceReviews(testLiveReqID, "in_progress", asOf, true, rounds)
+}
+
+func assertFlatContainsAll(t *testing.T, label, flat string, wants []string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("%s missing %q in:\n%s", label, want, flat)
+		}
+	}
+}
+
+func assertFlatForbidsAll(t *testing.T, label, flat string, forbids []string) {
+	t.Helper()
+	for _, forbid := range forbids {
+		if strings.Contains(flat, forbid) {
+			t.Fatalf("%s leaked forbidden %q in:\n%s", label, forbid, flat)
+		}
+	}
+}
+
+func checkAcceptanceReviewSupersedesOlderACP(t *testing.T, now time.Time, asOf, revID string, failReviewHistory bool) {
+	t.Helper()
+	var reviewListHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/stats/requests/" + testLiveReqID:
+			_ = json.NewEncoder(w).Encode(makeCoordStalledAt1900Metrics(asOf))
+		case "/v1/stats/requests/" + testLiveReqID + "/reviews":
+			_ = json.NewEncoder(w).Encode(makeRound5FailedAt1910Reviews(asOf, revID))
+		case "/acp/v1/requests/" + testLiveReqID + "/cards":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []domain.RequestCard{}, "next_after": 0})
+		case "/acp/v1/requests/" + testLiveReqID + "/reviews":
+			reviewListHits.Add(1)
+			if failReviewHistory {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []domain.RequestReview{{
+					ID: revID, RequestID: testLiveReqID, Round: 5, Profile: "hybrid-final",
+					State: domain.RequestReviewFailed, StopReason: "max review rounds reached",
+					CreatedAt: "2026-12-15T19:09:00Z", FinishedAt: "2026-12-15T19:10:00Z",
+				}},
+				"next_after": 0,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	det := c.FetchRequestAcceptance(context.Background(), testLiveReqID, "Альфа", "Проверка блокировки ревью")
+	if reviewListHits.Load() != 1 {
+		t.Fatalf("expected 1 bounded /reviews read for blocked coordinator, got %d", reviewListHits.Load())
+	}
+	flat := renderAcceptanceFlat(&det, now)
+	staleForbids := []string{"агент завис без прогресса", "исход=stalled", "фаза=running", "old acp stall", "19:00:00Z", "длительность 12м"}
+	if failReviewHistory {
+		assertFlatContainsAll(t, "stats-reviews-only", flat, []string{
+			"Блокировка [коорд] ревью: блокирующие замечания или лимит раундов (раунд 5, профиль hybrid-final) · длительность 2м 00с · с 2026-12-15T19:10:00Z",
+		})
+		assertFlatForbidsAll(t, "stats-reviews-only", flat, append(staleForbids, "остановка="))
+		return
+	}
+	if det.MetricsError != "" || det.ReviewsError != "" || det.LatestReviewError != "" {
+		t.Fatalf("unexpected fetch errors: %+v", det)
+	}
+	assertFlatContainsAll(t, "review-with-history", flat, []string{
+		"Блокировка [коорд] ревью: блокирующие замечания или лимит раундов (раунд 5, профиль hybrid-final, остановка=max review rounds reached) · длительность 2м 00с · с 2026-12-15T19:10:00Z",
+	})
+	assertFlatForbidsAll(t, "review-with-history", flat, staleForbids)
+}
+
+func checkAcceptanceReverseOrderAndDevelopers(t *testing.T, now time.Time, asOf, revID string) {
+	t.Helper()
+	dev1 := "55555555-5555-4555-8555-555555555555"
+	dev2 := "66666666-6666-4666-8666-666666666666"
+
+	t.Run("reverse_order_newer_coordinator_acp_kept", func(t *testing.T) {
+		m := makeValidAcceptanceMetrics(testLiveReqID, "in_progress", asOf)
+		m.Live.Counts.BlockedAssignments = 1
+		m.Live.Blocked = []store.LiveBlockedItem{{
+			ProjectID: testProjID, RequestID: testLiveReqID,
+			Participant: domain.Coordinator, Role: domain.Coordinator,
+			RequestState: "in_progress",
+			BlockedSince: strPtr("2026-12-15T19:05:00Z"),
+			ElapsedMS:    ptrInt64(7 * 60 * 1000),
+			Blocker:      store.LiveBlocker{Kind: "timeout", Outcome: strPtr("timeout"), TurnPhase: strPtr("running")},
+		}}
+		rev := makeValidAcceptanceReviews(testLiveReqID, "in_progress", asOf, true, []store.RequestReviewRoundMetrics{{
+			ReviewID: revID, Round: 1, Cycle: 1, Profile: "hybrid",
+			State: domain.RequestReviewDegraded, CreatedAt: "2026-12-15T18:59:00Z", FinishedAt: strPtr("2026-12-15T19:00:00Z"),
+			Revmux: domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete},
+		}})
+		det := &RequestAcceptanceDetail{
+			RequestID: testLiveReqID, ProjectName: "Альфа", Loaded: true,
+			Metrics: &m, Reviews: &rev, LatestReviewLoaded: true,
+			LatestReview: &domain.RequestReview{
+				ID: revID, RequestID: testLiveReqID, Round: 1, Profile: "hybrid",
+				State: domain.RequestReviewDegraded, CreatedAt: "2026-12-15T18:59:00Z", FinishedAt: "2026-12-15T19:00:00Z",
+			},
+			CardsLoaded: true, TransitionsLoaded: true, DecisionsLoaded: true,
+		}
+		flat := renderAcceptanceFlat(det, now)
+		assertFlatContainsAll(t, "reverse-order", flat, []string{
+			"Блокировка [коорд] таймаут хода агента (исход=timeout, фаза=running) · длительность 7м 00с · с 2026-12-15T19:05:00Z",
+		})
+		assertFlatForbidsAll(t, "reverse-order", flat, []string{"Блокировка [коорд] ревью:"})
+	})
+
+	t.Run("developer_blockers_unaffected_by_newer_review_and_skip_reviews_history", func(t *testing.T) {
+		var reviewListHits atomic.Int32
+		m := makeValidAcceptanceMetrics(testLiveReqID, "in_progress", asOf)
+		m.Live.Counts.BlockedAssignments = 2
+		m.Live.Blocked = []store.LiveBlockedItem{
+			{
+				ProjectID: testProjID, RequestID: testLiveReqID,
+				Participant: dev1, Role: "developer", CardID: strPtr(dev1), CardStage: strPtr("development"),
+				RequestState: "in_progress", BlockedSince: strPtr("2026-12-15T19:00:00Z"), ElapsedMS: ptrInt64(12 * 60 * 1000),
+				Blocker: store.LiveBlocker{Kind: "timeout", Outcome: strPtr("timeout")},
+			},
+			{
+				ProjectID: testProjID, RequestID: testLiveReqID,
+				Participant: dev2, Role: "developer", CardID: strPtr(dev2), CardStage: strPtr("development"),
+				RequestState: "in_progress", BlockedSince: strPtr("2026-12-15T19:05:00Z"), ElapsedMS: ptrInt64(7 * 60 * 1000),
+				Blocker: store.LiveBlocker{Kind: "stalled", Outcome: strPtr("stalled")},
+			},
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/stats/requests/" + testLiveReqID:
+				_ = json.NewEncoder(w).Encode(m)
+			case "/v1/stats/requests/" + testLiveReqID + "/reviews":
+				_ = json.NewEncoder(w).Encode(makeRound5FailedAt1910Reviews(asOf, revID))
+			case "/acp/v1/requests/" + testLiveReqID + "/cards":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []domain.RequestCard{
+						{ID: dev1, RequestID: testLiveReqID, Title: "Карточка 1", State: "development"},
+						{ID: dev2, RequestID: testLiveReqID, Title: "Карточка 2", State: "development"},
+					},
+					"next_after": 0,
+				})
+			case "/acp/v1/requests/" + testLiveReqID + "/reviews":
+				reviewListHits.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []domain.RequestReview{}, "next_after": 0})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(srv.URL, testSecretToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		det := c.FetchRequestAcceptance(context.Background(), testLiveReqID, "Альфа", "Блокировки разработчиков")
+		if reviewListHits.Load() != 0 {
+			t.Fatalf("developer-only blockers must not query /reviews history, got %d hits", reviewListHits.Load())
+		}
+		flat := renderAcceptanceFlat(&det, now)
+		assertFlatContainsAll(t, "developer-blockers", flat, []string{
+			"Блокировка [Карточка 1 [разработка]] таймаут хода агента (исход=timeout) · длительность 12м 00с · с 2026-12-15T19:00:00Z",
+			"Блокировка [Карточка 2 [разработка]] агент завис без прогресса (исход=stalled) · длительность 7м 00с · с 2026-12-15T19:05:00Z",
+		})
+	})
+}
+
+func checkAcceptanceIncompleteAndStaleReviewBlockers(t *testing.T, now time.Time, asOf, revID string) {
+	t.Helper()
+	m := makeCoordStalledAt1900Metrics(asOf)
+	incompleteRev := makeRound5FailedAt1910Reviews(asOf, revID)
+	incompleteRev.Rounds = incompleteRev.Rounds[:1]
+	detIncomplete := &RequestAcceptanceDetail{
+		RequestID: testLiveReqID, ProjectName: "Альфа", Loaded: true,
+		Metrics: &m, Reviews: &incompleteRev,
+		LatestReviewLoaded: true, LatestReviewClipped: true,
+		CardsLoaded: true, TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	flatInc := renderAcceptanceFlat(detIncomplete, now)
+	assertFlatForbidsAll(t, "incomplete-review", flatInc, []string{"Блокировка [коорд] ревью:"})
+	assertFlatContainsAll(t, "incomplete-review", flatInc, []string{
+		"актуальность относительно ревью не подтверждена (данные раундов ревью неполны)",
+	})
+
+	rev := makeRound5FailedAt1910Reviews(asOf, revID)
+	detStaleRev := &RequestAcceptanceDetail{
+		RequestID: testLiveReqID, ProjectName: "Альфа", Loaded: true,
+		Metrics: &m, Reviews: &rev, ReviewsStale: true, ReviewsError: "ошибка сети",
+		LatestReviewLoaded: true, LatestReviewStale: true, LatestReviewError: "ошибка сети",
+		LatestReview: &domain.RequestReview{
+			ID: revID, RequestID: testLiveReqID, Round: 5, Profile: "hybrid-final",
+			State: domain.RequestReviewFailed, StopReason: "max review rounds reached",
+			CreatedAt: "2026-12-15T19:09:00Z", FinishedAt: "2026-12-15T19:10:00Z",
+		},
+		CardsLoaded: true, TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	flatStaleRev := renderAcceptanceFlat(detStaleRev, now)
+	assertFlatContainsAll(t, "fresh-metrics-stale-review", flatStaleRev, []string{
+		"прежние данные ревью — актуальный раунд не подтверждён",
+	})
+	assertFlatForbidsAll(t, "fresh-metrics-stale-review", flatStaleRev, []string{
+		"агент завис без прогресса", "19:00:00Z", "длительность 2м", "длительность 12м",
+	})
+
+	detBothStale := *detStaleRev
+	detBothStale.MetricsStale = true
+	detBothStale.MetricsError = "ошибка сети"
+	flatBothStale := renderAcceptanceFlat(&detBothStale, now)
+	assertFlatContainsAll(t, "both-stale", flatBothStale, []string{
+		"Блокировка [коорд] ревью: блокирующие замечания или лимит раундов (раунд 5, профиль hybrid-final, остановка=max review rounds reached) · длительность 2м 00с · с 2026-12-15T19:10:00Z",
+	})
+	assertFlatForbidsAll(t, "both-stale", flatBothStale, []string{"агент завис без прогресса", "19:00:00Z"})
+}
+
+// Observable failure: when an owner unblocks an older stalled coordinator ACP turn
+// (19:00) and a later revmux round (19:10) blocks coordinator, stats request's
+// findBlockedTurn fallback still returns the old 19:00 ACP turn. Without applying
+// resolveBlockerTarget against latest review metadata/timestamps, ViewRequestAcceptance
+// displays the stale ACP reason, start time, and duration as the active blocker.
+// Coverage gap: revmux_fixes_test.go:555-583 only covers FetchAttentionDetail and
+// FetchRequestDetail, not ViewRequestAcceptance or its stats-reviews-only / stale /
+// incomplete review fallbacks.
+func TestRequestAcceptanceBlockerResolution(t *testing.T) {
+	now := time.Date(2026, 12, 15, 19, 12, 0, 0, time.UTC)
+	asOf := now.Format(time.RFC3339Nano)
+	revID := "44444444-4444-4444-8444-444444444444"
+
+	t.Run("review_supersedes_older_coordinator_acp_with_history_stop_reason", func(t *testing.T) {
+		checkAcceptanceReviewSupersedesOlderACP(t, now, asOf, revID, false)
+	})
+	t.Run("stats_reviews_only_never_invents_stop_reason", func(t *testing.T) {
+		checkAcceptanceReviewSupersedesOlderACP(t, now, asOf, revID, true)
+	})
+	checkAcceptanceReverseOrderAndDevelopers(t, now, asOf, revID)
+	t.Run("incomplete_and_stale_review_data", func(t *testing.T) {
+		checkAcceptanceIncompleteAndStaleReviewBlockers(t, now, asOf, revID)
+	})
 }

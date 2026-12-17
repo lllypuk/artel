@@ -118,6 +118,9 @@ func appendAcceptanceWarnings(lines []styledLine, d *RequestAcceptanceDetail, wi
 	if d.DecisionsStale && d.DecisionsError != "" {
 		lines = appendAcceptanceStaleBanner(lines, "список решений", d.DecisionsError, "", "", width, secret)
 	}
+	if d.LatestReviewStale && d.LatestReviewError != "" {
+		lines = appendAcceptanceStaleBanner(lines, "историю ревью", d.LatestReviewError, "", "", width, secret)
+	}
 	return lines
 }
 
@@ -179,6 +182,192 @@ func formatLiveBlockerSummary(b store.LiveBlockedItem, titles map[string]string,
 	return text
 }
 
+type acceptanceBlockerReview struct {
+	review         *domain.RequestReview
+	hasFreshSource bool
+	reviewStale    bool
+	unverifiedNote string
+}
+
+func isTerminalReviewState(state domain.RequestReviewState) bool {
+	return state == domain.RequestReviewPassed || domain.ValidRequestBlockReviewState(string(state))
+}
+
+func requestReviewFromRoundMetric(rd store.RequestReviewRoundMetrics) domain.RequestReview {
+	rv := domain.RequestReview{
+		ID:         rd.ReviewID,
+		Round:      rd.Round,
+		Cycle:      rd.Cycle,
+		Profile:    rd.Profile,
+		State:      rd.State,
+		CreatedAt:  rd.CreatedAt,
+		StartedAt:  derefString(rd.StartedAt),
+		FinishedAt: derefString(rd.FinishedAt),
+	}
+	if rd.ExitCode != nil {
+		code := *rd.ExitCode
+		rv.ExitCode = &code
+	}
+	if rd.GatingCount != nil {
+		rv.GatingCount = *rd.GatingCount
+	}
+	if rd.GatePassed != nil {
+		rv.GatePassed = *rd.GatePassed
+	}
+	// stats reviews does not expose StopReason; never synthesize it from Round.
+	return rv
+}
+
+func pickPreferredLatestReview(hist, stats *domain.RequestReview) *domain.RequestReview {
+	switch {
+	case hist == nil:
+		return stats
+	case stats == nil:
+		return hist
+	case stats.Round > hist.Round:
+		return stats
+	case hist.Round > stats.Round:
+		return hist
+	default:
+		if isTerminalReviewState(stats.State) && !isTerminalReviewState(hist.State) {
+			return stats
+		}
+		return hist
+	}
+}
+
+func acceptanceReviewUnavailableReason(d *RequestAcceptanceDetail) string {
+	switch {
+	case !d.Loaded:
+		return "данные ревью ещё загружаются"
+	case d.ReviewsStale || d.LatestReviewStale:
+		return "данные ревью устарели"
+	case d.Reviews != nil && validateReviewRoundsIntegrity(d.Reviews) != "":
+		return "данные раундов ревью неполны"
+	case d.LatestReviewClipped:
+		return "история ревью усечена"
+	default:
+		return "данные ревью недоступны"
+	}
+}
+
+func resolveAcceptanceBlockerReview(d *RequestAcceptanceDetail) acceptanceBlockerReview {
+	histUsable := d.LatestReviewLoaded && !d.LatestReviewClipped
+	histFresh := histUsable && d.LatestReviewError == "" && !d.LatestReviewStale
+	var histLatest *domain.RequestReview
+	if histUsable && d.LatestReview != nil {
+		histLatest = d.LatestReview
+	}
+
+	statsValid := d.Reviews != nil && validateReviewRoundsIntegrity(d.Reviews) == ""
+	statsFresh := statsValid && d.hasFreshReviews()
+	var statsLatest *domain.RequestReview
+	if statsValid {
+		if rd, ok := latestReviewRound(d.Reviews.Rounds); ok {
+			rv := requestReviewFromRoundMetric(rd)
+			statsLatest = &rv
+		}
+	}
+
+	switch {
+	case histFresh && statsFresh:
+		return acceptanceBlockerReview{
+			review:         pickPreferredLatestReview(histLatest, statsLatest),
+			hasFreshSource: true,
+		}
+	case histFresh:
+		return acceptanceBlockerReview{
+			review:         histLatest,
+			hasFreshSource: true,
+		}
+	case statsFresh:
+		return acceptanceBlockerReview{
+			review:         statsLatest,
+			hasFreshSource: true,
+		}
+	}
+
+	fallback := pickPreferredLatestReview(histLatest, statsLatest)
+	if d.MetricsStale {
+		note := ""
+		if !statsValid && !histUsable {
+			note = acceptanceReviewUnavailableReason(d)
+		}
+		return acceptanceBlockerReview{
+			review:         fallback,
+			reviewStale:    fallback != nil,
+			unverifiedNote: note,
+		}
+	}
+	return acceptanceBlockerReview{
+		review:         fallback,
+		reviewStale:    fallback != nil,
+		unverifiedNote: acceptanceReviewUnavailableReason(d),
+	}
+}
+
+func formatReviewBlockerSummary(d *RequestAcceptanceDetail, b store.LiveBlockedItem, rv *domain.RequestReview, reviewStale bool, secret string) string {
+	who := roleLabelRU(b.Role)
+	text := fmt.Sprintf("[%s] %s", who, blockerKindRU("review_"+string(rv.State)))
+	var diag []string
+	if rv.Round > 0 {
+		diag = append(diag, fmt.Sprintf("раунд %d", rv.Round))
+	}
+	if prof := SanitizeInline(RedactSecret(rv.Profile, secret)); prof != "" {
+		diag = append(diag, "профиль "+prof)
+	}
+	if rv.ExitCode != nil {
+		diag = append(diag, fmt.Sprintf("код=%d", *rv.ExitCode))
+	}
+	if stop := SanitizeInline(RedactSecret(rv.StopReason, secret)); stop != "" {
+		diag = append(diag, "остановка="+stop)
+	}
+	if len(diag) > 0 {
+		text += " (" + strings.Join(diag, ", ") + ")"
+	}
+	rvTime, hasRvTime := reviewTimestamp(rv)
+	sinceStr := rv.FinishedAt
+	if sinceStr == "" {
+		sinceStr = rv.CreatedAt
+	}
+	if hasRvTime && (!reviewStale || d.MetricsStale) {
+		if asOf, ok := parseRFC3339Time(d.Metrics.Window.AsOf); ok && !asOf.Before(rvTime) {
+			el := asOf.Sub(rvTime).Milliseconds()
+			text += " · длительность " + FormatReportDurationMS(&el)
+		}
+	}
+	if sinceStr != "" {
+		text += " · с " + SanitizeInline(RedactSecret(sinceStr, secret))
+	}
+	if reviewStale && !d.MetricsStale {
+		text += " · прежние данные ревью — актуальный раунд не подтверждён"
+	}
+	return text
+}
+
+func formatAcceptanceBlockerSummary(d *RequestAcceptanceDetail, b store.LiveBlockedItem, secret string) string {
+	if b.Participant != domain.Coordinator {
+		return formatLiveBlockerSummary(b, d.CardTitles, secret)
+	}
+	rev := resolveAcceptanceBlockerReview(d)
+	src, _ := resolveBlockerTarget(
+		b.Participant,
+		"",
+		derefString(b.BlockedSince),
+		nil,
+		rev.review,
+		hasACPBlockerMetadata(&b.Blocker),
+	)
+	if src == domain.RequestBlockSourceReview && rev.review != nil {
+		return formatReviewBlockerSummary(d, b, rev.review, rev.reviewStale, secret)
+	}
+	text := formatLiveBlockerSummary(b, d.CardTitles, secret)
+	if !rev.hasFreshSource && rev.unverifiedNote != "" {
+		text += " · актуальность относительно ревью не подтверждена (" + rev.unverifiedNote + ")"
+	}
+	return text
+}
+
 func appendAcceptanceStatusSection(lines []styledLine, d *RequestAcceptanceDetail, width int, secret string) []styledLine {
 	lines = append(lines, styledLine{})
 	lines = appendIndentedWrapped(lines, " ", "Текущее состояние и блокировки:", width, ansiBoldCyn, secret)
@@ -204,7 +393,7 @@ func appendAcceptanceStatusSection(lines []styledLine, d *RequestAcceptanceDetai
 			requestStateRU(m.Flow.State), blockedCount, openDecisions)
 		lines = appendIndentedWrapped(lines, "  ! ", msg, width, ansiBoldRed, secret)
 		for _, b := range m.Live.Blocked {
-			lines = appendIndentedWrapped(lines, "  • ", "Блокировка "+formatLiveBlockerSummary(b, d.CardTitles, secret), width, ansiRed, secret)
+			lines = appendIndentedWrapped(lines, "  • ", "Блокировка "+formatAcceptanceBlockerSummary(d, b, secret), width, ansiRed, secret)
 		}
 	} else {
 		style := ""
