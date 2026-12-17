@@ -12,11 +12,11 @@ import (
 type reportQuestionState int
 
 const (
-	// questionAnswered: an answer is recorded together with a parseable time.
+	// questionAnswered: an answer is recorded together with a usable time.
 	questionAnswered reportQuestionState = iota
 	// questionOpen: no answer is recorded.
 	questionOpen
-	// questionAnswerNoTime: an answer is recorded without a parseable time.
+	// questionAnswerNoTime: an answer is recorded without a usable time.
 	questionAnswerNoTime
 )
 
@@ -34,13 +34,34 @@ type reportQuestion struct {
 	// with a parseable time) so the loaded history can be reconciled with the
 	// decision counters of stats request.
 	answeredForMetrics bool
+	// answerNote names why a recorded answer has no usable time.
+	answerNote string
 	// waitMS is nil whenever the wait cannot be measured from recorded data;
-	// waitUnknown then names the reason instead of inventing a value.
-	waitMS      *int64
-	waitUnknown string
-	// afterSnapshot: the question was asked later than the report snapshot, so
-	// the snapshot's counters and totals cannot account for it yet.
+	// the report then shows an unknown wait instead of an estimate, and the
+	// list or note carrying the question names the reason.
+	waitMS  *int64
+	waitEnd time.Time
+	// afterSnapshot: the question was asked later than the snapshot the
+	// questions were read with, so that snapshot's totals cannot account for
+	// it yet.
 	afterSnapshot bool
+}
+
+type reportEventKind int
+
+const (
+	reportEventAsked reportEventKind = iota
+	reportEventAnswered
+)
+
+// reportEvent is one dated moment of a question: when it was asked or when it
+// was answered. Both events of a question carry the same identifier and take
+// their own place in time, so answers of overlapping questions keep the order
+// in which they were given.
+type reportEvent struct {
+	kind reportEventKind
+	at   time.Time
+	q    *reportQuestion
 }
 
 // reportQuestions is the derived per-question view of one report snapshot. It
@@ -48,20 +69,33 @@ type reportQuestion struct {
 // stats request and only claims a relation between the two when the loaded
 // history reproduces that total exactly.
 type reportQuestions struct {
-	// items holds questions with a usable ask time in ask order. Questions
-	// without one cannot be placed on the timeline and are listed separately.
-	items   []reportQuestion
-	untimed []reportQuestion
+	// questions holds every loaded question: those with a usable ask time in
+	// ask order, then the ones without such a time.
+	questions []reportQuestion
+	// events are the dated ask and answer moments in time order.
+	events []reportEvent
+	// undated holds questions with an event that has no usable time. That
+	// event is reported explicitly outside the sorted timeline.
+	undated []*reportQuestion
+	// untimed counts questions without a usable ask time.
+	untimed int
 
 	asOf    time.Time
 	hasAsOf bool
+	// laterSnapshot is the report snapshot of stats request or stats reviews
+	// when it is later than the one the questions were read with.
+	laterSnapshot    time.Time
+	hasLaterSnapshot bool
 
-	// Display counts over the whole loaded history. open counts questions that
-	// were open at the snapshot; openLater counts questions asked after it,
-	// which are open now but unknown to the snapshot's totals.
+	// Display counts over the whole loaded history. open counts questions open
+	// at the snapshot, including ones without an ask time; openLater counts
+	// questions asked after it, which are open now but unknown to the
+	// snapshot's totals.
 	withAnswer int
 	open       int
 	openLater  int
+	// openWithWait counts open questions whose wait is measured.
+	openWithWait int
 	// Parity counts under the daemon's window rule (asked no later than the
 	// snapshot), matching autonomy.owner_decisions_* of stats request.
 	asked      int
@@ -74,7 +108,7 @@ type reportQuestions struct {
 	// countsMatch: the loaded history agrees with the decision counters of
 	// stats request (asked, answered, open at end).
 	countsMatch bool
-	// timingKnown: every placed question has a measured wait.
+	// timingKnown: every question has a measured wait.
 	timingKnown bool
 	// unionMatches: the de-overlapped union of the per-question waits equals
 	// waits.owner_decision_wait_ms, so the breakdown explains the total exactly.
@@ -103,36 +137,57 @@ func reportDurationMS(d time.Duration) *int64 {
 	return &v
 }
 
-// buildReportQuestions derives per-question waits from the loaded decision
-// history and reconciles them with stats request. An open question is measured
-// up to the same snapshot time as the reported total; an unknown timestamp
+// buildReportQuestions derives the ask and answer events and per-question
+// waits from the loaded decision history and reconciles them with stats
+// request. The wait of an open question is measured up to the snapshot the
+// questions were read with, never up to a later one; an unknown timestamp
 // yields an explicitly unknown wait rather than an estimate.
 func buildReportQuestions(d *RequestReportDetail, secret string) reportQuestions {
 	qs := reportQuestions{clipped: d.QuestionsClipped, timingKnown: true, secret: secret}
 	if d.Metrics != nil {
 		qs.metrics = d.Metrics
 	}
-	if _, asOfRaw := reportRequestState(d); asOfRaw != "" {
-		qs.asOf, qs.hasAsOf = parseRFC3339Time(asOfRaw)
+	qs.asOf, qs.hasAsOf = parseRFC3339Time(d.QuestionsAsOf)
+	if _, headerAsOf := reportRequestState(d); qs.hasAsOf && headerAsOf != "" {
+		// A newer stats request or stats reviews snapshot must not extend the
+		// wait of a question read earlier: it may have been answered meanwhile.
+		if later, ok := parseRFC3339Time(headerAsOf); ok && later.After(qs.asOf) {
+			qs.laterSnapshot, qs.hasLaterSnapshot = later, true
+		}
 	}
+	for _, m := range d.Questions {
+		qs.questions = append(qs.questions, parseReportQuestion(m))
+	}
+	slices.SortStableFunc(qs.questions, compareReportQuestions)
 
 	var spans []reportWaitSpan
-	for _, m := range d.Questions {
-		q := parseReportQuestion(m)
-		if !q.hasAsked {
-			q.waitUnknown = "время запроса неизвестно"
-			qs.untimed = append(qs.untimed, q)
-			continue
-		}
-		if span, known := qs.measureWait(&q); known {
-			spans = append(spans, span)
+	for i := range qs.questions {
+		q := &qs.questions[i]
+		q.measureWait(&qs)
+		if q.hasAsked {
+			qs.events = append(qs.events, reportEvent{kind: reportEventAsked, at: q.askedAt, q: q})
 		} else {
-			qs.timingKnown = false
+			qs.untimed++
 		}
-		qs.items = append(qs.items, q)
+		if q.state == questionAnswered {
+			qs.events = append(qs.events, reportEvent{kind: reportEventAnswered, at: q.answerAt, q: q})
+		}
+		if q.hasUndatedEvent() {
+			qs.undated = append(qs.undated, q)
+		}
+		if q.waitMS == nil {
+			qs.timingKnown = false
+		} else {
+			spans = append(spans, reportWaitSpan{start: q.askedAt, end: q.waitEnd})
+		}
 	}
-	slices.SortStableFunc(qs.items, func(a, b reportQuestion) int {
-		return a.askedAt.Compare(b.askedAt)
+	// Events take their own place in time. At one and the same moment the ask
+	// precedes the answer; otherwise the loaded order is kept.
+	slices.SortStableFunc(qs.events, func(a, b reportEvent) int {
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		return int(a.kind) - int(b.kind)
 	})
 	qs.count()
 
@@ -145,7 +200,9 @@ func buildReportQuestions(d *RequestReportDetail, secret string) reportQuestions
 	return qs
 }
 
-// parseReportQuestion reads the recorded timestamps of one mark.
+// parseReportQuestion reads the recorded timestamps of one mark. An answer is
+// only usable together with a parseable time that is not earlier than the
+// question.
 func parseReportQuestion(m ReportQuestionMark) reportQuestion {
 	q := reportQuestion{id: m.ID, state: questionOpen}
 	q.askedAt, q.hasAsked = parseRFC3339Time(m.AskedAt)
@@ -154,57 +211,79 @@ func parseReportQuestion(m ReportQuestionMark) reportQuestion {
 	}
 	answerAt, hasAnswerTime := parseRFC3339Time(m.AnsweredAt)
 	q.answeredForMetrics = hasAnswerTime
-	if hasAnswerTime {
-		q.state, q.answerAt = questionAnswered, answerAt
-	} else {
+	switch {
+	case !hasAnswerTime:
 		q.state = questionAnswerNoTime
-		q.waitUnknown = "время ответа неизвестно"
+		q.answerNote = "время ответа неизвестно"
+	case q.hasAsked && answerAt.Before(q.askedAt):
+		q.state = questionAnswerNoTime
+		q.answerNote = "время ответа раньше времени запроса"
+	default:
+		q.state, q.answerAt = questionAnswered, answerAt
 	}
 	return q
 }
 
-// measureWait derives the wait of one placed question and reports whether it
-// is known. An open question waits until the snapshot; whatever the recorded
-// data cannot support stays unknown, with the reason named.
-func (qs *reportQuestions) measureWait(q *reportQuestion) (reportWaitSpan, bool) {
-	if qs.hasAsOf && q.askedAt.After(qs.asOf) {
-		q.afterSnapshot = true
-		q.waitUnknown = "задан после снимка"
-		return reportWaitSpan{}, false
-	}
+func compareReportQuestions(a, b reportQuestion) int {
 	switch {
-	case q.state == questionAnswered && q.answerAt.Before(q.askedAt):
-		q.waitUnknown = "ответ раньше запроса"
-		return reportWaitSpan{}, false
+	case a.hasAsked && b.hasAsked:
+		return a.askedAt.Compare(b.askedAt)
+	case a.hasAsked:
+		return -1
+	case b.hasAsked:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// hasUndatedEvent reports whether one event of the question has no usable
+// time and therefore cannot take its place in the sorted timeline.
+func (q *reportQuestion) hasUndatedEvent() bool {
+	return !q.hasAsked || q.state == questionAnswerNoTime
+}
+
+// measureWait derives the wait of one question. An open question waits until
+// the snapshot its history was read with; whatever the recorded data cannot
+// support stays unknown (waitMS nil).
+func (q *reportQuestion) measureWait(qs *reportQuestions) {
+	switch {
+	case !q.hasAsked, q.state == questionAnswerNoTime:
+		// Unknown: the ask time or the answer time is unusable.
 	case q.state == questionAnswered:
 		q.waitMS = reportDurationMS(q.answerAt.Sub(q.askedAt))
-		return reportWaitSpan{start: q.askedAt, end: q.answerAt}, true
-	case q.state == questionOpen && !qs.hasAsOf:
-		q.waitUnknown = "нет времени снимка"
-		return reportWaitSpan{}, false
-	case q.state == questionOpen:
-		q.waitMS = reportDurationMS(qs.asOf.Sub(q.askedAt))
-		return reportWaitSpan{start: q.askedAt, end: qs.asOf}, true
+		q.waitEnd = q.answerAt
+	case qs.hasAsOf && q.askedAt.After(qs.asOf):
+		// Asked after the snapshot, so the snapshot cannot measure its wait.
+		q.afterSnapshot = true
+	case !qs.hasAsOf:
+		// No snapshot time to measure against.
 	default:
-		return reportWaitSpan{}, false
+		q.waitMS = reportDurationMS(qs.asOf.Sub(q.askedAt))
+		q.waitEnd = qs.asOf
 	}
 }
 
 // count tallies the loaded history for display and under the daemon's window
 // rule, so it can be compared with the decision counters of stats request.
+// Questions without an ask time take part in the statuses and the open list
+// but never in the snapshot-bound reconciliation.
 func (qs *reportQuestions) count() {
-	for _, q := range qs.items {
+	for _, q := range qs.questions {
 		switch q.state {
 		case questionOpen:
 			if q.afterSnapshot {
 				qs.openLater++
 			} else {
 				qs.open++
+				if q.waitMS != nil {
+					qs.openWithWait++
+				}
 			}
 		default:
 			qs.withAnswer++
 		}
-		if q.afterSnapshot {
+		if !q.hasAsked || q.afterSnapshot {
 			continue
 		}
 		qs.asked++
@@ -222,12 +301,9 @@ func (qs *reportQuestions) setClockReference() {
 		qs.clockRef, qs.hasClockRef = qs.asOf, true
 		return
 	}
-	for _, q := range qs.items {
+	for _, ev := range qs.events {
 		qs.hasClockRef = true
-		qs.clockRef = latestTime(qs.clockRef, q.askedAt)
-		if q.state == questionAnswered {
-			qs.clockRef = latestTime(qs.clockRef, q.answerAt)
-		}
+		qs.clockRef = latestTime(qs.clockRef, ev.at)
 	}
 }
 
@@ -245,12 +321,17 @@ func (qs *reportQuestions) reconcile(unionMS int64) {
 	if qs.metrics == nil {
 		return
 	}
-	autonomy := qs.metrics.Autonomy
-	qs.countsMatch = !qs.clipped && len(qs.untimed) == 0 &&
-		qs.asked == autonomy.OwnerDecisionsAsked &&
-		qs.answered == autonomy.OwnerDecisionsAnswered &&
-		qs.openInSnap == autonomy.OwnerDecisionsOpenAtEnd
+	qs.countsMatch = !qs.clipped && qs.untimed == 0 && !qs.hasLaterSnapshot && !qs.countersDiffer()
 	qs.unionMatches = qs.countsMatch && qs.timingKnown && unionMS == qs.metrics.Waits.OwnerDecisionWaitMS
+}
+
+// countersDiffer reports whether the snapshot-bound counts of the loaded
+// history differ from the decision counters of stats request.
+func (qs *reportQuestions) countersDiffer() bool {
+	autonomy := qs.metrics.Autonomy
+	return qs.asked != autonomy.OwnerDecisionsAsked ||
+		qs.answered != autonomy.OwnerDecisionsAnswered ||
+		qs.openInSnap != autonomy.OwnerDecisionsOpenAtEnd
 }
 
 // mergeReportWaitSpans merges overlapping and touching waits the same way the
@@ -287,6 +368,7 @@ func mergeReportWaitSpans(spans []reportWaitSpan) []reportWaitSpan {
 // reportWaitTotals returns the exact summed duration of the individual waits,
 // the exact duration of their de-overlapped union, and the same union in the
 // daemon's millisecond arithmetic (each merged span truncated on its own).
+// Every question contributes once, whichever of its events are shown.
 func reportWaitTotals(spans []reportWaitSpan) (sumNS, unionNS time.Duration, unionMS int64) {
 	for _, sp := range spans {
 		sumNS += sp.end.Sub(sp.start)
@@ -314,44 +396,42 @@ func (qs *reportQuestions) clock(t time.Time) string {
 	return t.Local().Format("15:04:05")
 }
 
-// formatMark renders one timeline mark: when the decision was requested, when
-// it was answered, and how long the wait lasted. Open and unmeasurable
-// questions are highlighted.
-func (qs *reportQuestions) formatMark(q reportQuestion) (text string, style string) {
-	id := qs.shortID(q.id)
-	if !q.hasAsked {
-		return fmt.Sprintf("Вопрос %s: время запроса неизвестно · %s · ожидание н/д", id, qs.answerPhrase(q)), ansiYellow
-	}
-	asked := qs.clock(q.askedAt)
+// formatEvent renders one dated mark: the moment a question was asked or the
+// moment it was answered. The wait of a question is shown once, on its answer
+// mark; the wait of an open question is listed in the summary only.
+func (qs *reportQuestions) formatEvent(ev reportEvent) (text string, style string) {
+	id := qs.shortID(ev.q.id)
 	switch {
-	case q.state == questionAnswered && q.waitMS != nil:
-		return fmt.Sprintf("Вопрос %s: запрошен %s → ответ %s · ожидание %s",
-			id, asked, qs.clock(q.answerAt), FormatReportDurationMS(q.waitMS)), ""
-	case q.state == questionAnswered:
-		return fmt.Sprintf("Вопрос %s: запрошен %s → ответ %s · ожидание н/д (%s)",
-			id, asked, qs.clock(q.answerAt), q.waitUnknown), ansiYellow
-	case q.state == questionAnswerNoTime:
-		return fmt.Sprintf("Вопрос %s: запрошен %s → ответ записен, время ответа неизвестно · ожидание н/д", id, asked), ansiYellow
-	case q.waitMS != nil:
-		return fmt.Sprintf("Вопрос %s: запрошен %s → ответа нет · ожидание %s (на снимок)",
-			id, asked, FormatReportDurationMS(q.waitMS)), ansiYellow
+	case ev.kind == reportEventAsked && ev.q.state == questionOpen:
+		return fmt.Sprintf("Вопрос %s: запрошен %s · ответа нет", id, qs.clock(ev.at)), ansiYellow
+	case ev.kind == reportEventAsked:
+		return fmt.Sprintf("Вопрос %s: запрошен %s", id, qs.clock(ev.at)), ""
+	case ev.q.waitMS != nil:
+		return fmt.Sprintf("Вопрос %s: ответ %s · ожидание %s", id, qs.clock(ev.at), FormatReportDurationMS(ev.q.waitMS)), ""
 	default:
-		return fmt.Sprintf("Вопрос %s: запрошен %s → ответа нет · ожидание н/д (%s)", id, asked, q.waitUnknown), ansiYellow
+		return fmt.Sprintf("Вопрос %s: ответ %s · ожидание н/д", id, qs.clock(ev.at)), ansiYellow
 	}
 }
 
-func (qs *reportQuestions) answerPhrase(q reportQuestion) string {
-	switch q.state {
-	case questionAnswered:
-		return "ответ " + qs.clock(q.answerAt)
-	case questionAnswerNoTime:
-		return "ответ записен, время неизвестно"
-	default:
-		return "ответа нет"
+// undatedText names the event of a question that has no usable time and is
+// therefore reported outside the sorted timeline.
+func (qs *reportQuestions) undatedText(q *reportQuestion) string {
+	if !q.hasAsked {
+		text := fmt.Sprintf("Вопрос %s: время запроса неизвестно", qs.shortID(q.id))
+		switch q.state {
+		case questionOpen:
+			return text + " · ответа нет"
+		case questionAnswerNoTime:
+			return fmt.Sprintf("%s · ответ записан, %s", text, q.answerNote)
+		default:
+			// The answer itself stands in the timeline by its own time.
+			return text
+		}
 	}
+	return fmt.Sprintf("Вопрос %s: ответ записан, %s", qs.shortID(q.id), q.answerNote)
 }
 
-func (qs *reportQuestions) waitPhrase(q reportQuestion) string {
+func (qs *reportQuestions) waitPhrase(q *reportQuestion) string {
 	if q.waitMS == nil {
 		return "ожидание н/д"
 	}
@@ -359,14 +439,15 @@ func (qs *reportQuestions) waitPhrase(q reportQuestion) string {
 }
 
 // openIDsText lists the questions that were open at the snapshot, or the ones
-// asked after it when later is set.
+// asked after it when later is set. A question without an ask time is open
+// without a measurable wait and is listed with an unknown one.
 func (qs *reportQuestions) openIDsText(later bool) string {
 	parts := make([]string, 0, qs.open+qs.openLater)
-	for _, q := range qs.items {
+	for _, q := range qs.questions {
 		if q.state != questionOpen || q.afterSnapshot != later {
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s (%s)", qs.shortID(q.id), qs.waitPhrase(q)))
+		parts = append(parts, fmt.Sprintf("%s (%s)", qs.shortID(q.id), qs.waitPhrase(&q)))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -375,11 +456,11 @@ func formatDurationNS(d time.Duration) string {
 	return FormatReportDurationMS(reportDurationMS(d))
 }
 
-// appendReportQuestionMarkLines lists question marks in ask order when they
-// cannot be interleaved with the ACP and review timeline.
-func appendReportQuestionMarkLines(lines []styledLine, qs *reportQuestions, width int, secret string) []styledLine {
-	for _, q := range qs.items {
-		text, style := qs.formatMark(q)
+// appendReportEventLines lists the dated marks in time order when they cannot
+// be interleaved with the ACP and review timeline.
+func appendReportEventLines(lines []styledLine, qs *reportQuestions, width int, secret string) []styledLine {
+	for _, ev := range qs.events {
+		text, style := qs.formatEvent(ev)
 		lines = appendIndentedWrapped(lines, "  • ", text, width, style, secret)
 	}
 	return lines
@@ -403,7 +484,12 @@ func appendReportQuestionLoadLines(lines []styledLine, d *RequestReportDetail, w
 // incomplete: retained previous data or a history longer than the read bound.
 func appendReportQuestionWarnings(lines []styledLine, d *RequestReportDetail, qs *reportQuestions, total int, width int, secret string) []styledLine {
 	if d.QuestionsStale && d.QuestionsError != "" {
-		lines = appendIndentedWrapped(lines, "  ! ", "Не удалось обновить вопросы: "+d.QuestionsError+" (показаны прежние данные)", width, ansiYellow, secret)
+		msg := "Не удалось обновить вопросы: " + d.QuestionsError + " (показаны прежние данные"
+		if qs.hasAsOf {
+			msg += " на снимок " + qs.clock(qs.asOf)
+		}
+		msg += ")"
+		lines = appendIndentedWrapped(lines, "  ! ", msg, width, ansiYellow, secret)
 	}
 	if qs.clipped {
 		lines = appendIndentedWrapped(lines, "  ! ", fmt.Sprintf("История вопросов неполная: прочитаны только первые %d вопросов.", total), width, ansiYellow, secret)
@@ -411,10 +497,23 @@ func appendReportQuestionWarnings(lines []styledLine, d *RequestReportDetail, qs
 	return lines
 }
 
+// appendReportUndatedLines reports the events that have no usable time. They
+// are kept out of the sorted timeline instead of being given a made-up place.
+func appendReportUndatedLines(lines []styledLine, qs *reportQuestions, width int, secret string) []styledLine {
+	if len(qs.undated) == 0 {
+		return lines
+	}
+	lines = appendIndentedWrapped(lines, "  ", "События без времени (вне хронологии):", width, ansiDim, secret)
+	for _, q := range qs.undated {
+		lines = appendIndentedWrapped(lines, "  • ", qs.undatedText(q), width, ansiYellow, secret)
+	}
+	return lines
+}
+
 func reportQuestionCountLine(d *RequestReportDetail, qs *reportQuestions, total int) string {
 	countLine := fmt.Sprintf("Вопросы владельцу: %d · с ответом %d · открыто %d", total, qs.withAnswer, qs.open+qs.openLater)
-	if len(qs.untimed) > 0 {
-		countLine += fmt.Sprintf(" · без времени запроса: %d", len(qs.untimed))
+	if qs.untimed > 0 {
+		countLine += fmt.Sprintf(" · без времени запроса: %d", qs.untimed)
 	}
 	if d.QuestionsStale {
 		countLine += " (прежние данные)"
@@ -438,6 +537,17 @@ func appendReportQuestionRelationLine(lines []styledLine, qs *reportQuestions, t
 	case qs.unionMatches:
 		return appendIndentedWrapped(lines, "  ", fmt.Sprintf(
 			"Ожидание по каждому вопросу — отдельно; перекрытий нет, сумма равна общему ожиданию решений %s.", totalWait), width, "", secret)
+	case qs.hasLaterSnapshot:
+		// The questions are older than the summary. Their statuses may no
+		// longer hold, so the waits are neither extended nor reconciled.
+		msg := fmt.Sprintf("Вопросы прочитаны на снимок %s, сводка — на снимок %s: ", qs.clock(qs.asOf), qs.clock(qs.laterSnapshot))
+		if qs.countersDiffer() {
+			a := qs.metrics.Autonomy
+			msg += fmt.Sprintf("в списке задано %d, с ответом %d, открыто %d; в сводке задано %d, с ответом %d, открыто %d. ",
+				total, qs.withAnswer, qs.open+qs.openLater, a.OwnerDecisionsAsked, a.OwnerDecisionsAnswered, a.OwnerDecisionsOpenAtEnd)
+		}
+		msg += "Ожидания по вопросам с общим ожиданием не сверены. Обновить вручную — r."
+		return appendIndentedWrapped(lines, "  ! ", msg, width, ansiYellow, secret)
 	case !qs.countsMatch:
 		autonomy := qs.metrics.Autonomy
 		return appendIndentedWrapped(lines, "  ! ", fmt.Sprintf(
@@ -447,12 +557,14 @@ func appendReportQuestionRelationLine(lines []styledLine, qs *reportQuestions, t
 	case !qs.timingKnown:
 		return appendIndentedWrapped(lines, "  ! ", "Число вопросов сходится со сводкой, но время части вопросов неизвестно: ожидания по вопросам с общим ожиданием не сверены.", width, ansiYellow, secret)
 	default:
-		return appendIndentedWrapped(lines, "  ! ", "Число вопросов сходится со сводкой, но их ожидания не воспроизводят общее ожидание решений (снимки сняты в разные моменты): с общим не сверены. Обновить вручную — r.", width, ansiYellow, secret)
+		return appendIndentedWrapped(lines, "  ! ", "Число вопросов сходится со сводкой, но их ожидания не воспроизводят общее ожидание решений: с общим не сверены. Обновить вручную — r.", width, ansiYellow, secret)
 	}
 }
 
 // appendReportQuestionOpenLines names the questions still waiting: those open
-// at the snapshot with their waits so far, and those asked after it.
+// at the snapshot with their waits so far, and those asked after it. When the
+// report snapshot moved on, it says that the waits were not extended, because
+// the answer may already have been given.
 func appendReportQuestionOpenLines(lines []styledLine, qs *reportQuestions, width int, secret string) []styledLine {
 	if qs.open > 0 {
 		label := "Открыты (время снимка неизвестно): "
@@ -463,6 +575,11 @@ func appendReportQuestionOpenLines(lines []styledLine, qs *reportQuestions, widt
 	}
 	if qs.openLater > 0 {
 		lines = appendIndentedWrapped(lines, "  ", "Заданы после снимка (в сводке их ещё нет): "+qs.openIDsText(true), width, ansiYellow, secret)
+	}
+	if qs.openWithWait > 0 && qs.hasLaterSnapshot {
+		lines = appendIndentedWrapped(lines, "  ! ", fmt.Sprintf(
+			"Ожидания открытых вопросов оставлены по снимку вопросов %s и не продлены до снимка %s: ответ мог уже быть дан.",
+			qs.clock(qs.asOf), qs.clock(qs.laterSnapshot)), width, ansiYellow, secret)
 	}
 	return lines
 }
@@ -476,8 +593,9 @@ func appendReportQuestionSummaryLines(lines []styledLine, d *RequestReportDetail
 	if !loaded {
 		return lines
 	}
-	total := len(qs.items) + len(qs.untimed)
+	total := len(qs.questions)
 	lines = appendReportQuestionWarnings(lines, d, qs, total, width, secret)
+	lines = appendReportUndatedLines(lines, qs, width, secret)
 	if total == 0 && (qs.metrics == nil || qs.countsMatch) {
 		return appendIndentedWrapped(lines, "  ", "Вопросов владельцу в этом запросе не задавали.", width, ansiDim, secret)
 	}
@@ -485,11 +603,7 @@ func appendReportQuestionSummaryLines(lines []styledLine, d *RequestReportDetail
 	lines = appendReportQuestionRelationLine(lines, qs, total, width, secret)
 	lines = appendReportQuestionOpenLines(lines, qs, width, secret)
 	if total > 0 && !aligned {
-		lines = appendIndentedWrapped(lines, "  ", "Время интервалов и раундов неизвестно: вопросы показаны после хронологии в порядке запроса.", width, ansiDim, secret)
-	}
-	for _, q := range qs.untimed {
-		text, style := qs.formatMark(q)
-		lines = appendIndentedWrapped(lines, "  • ", text, width, style, secret)
+		lines = appendIndentedWrapped(lines, "  ", "Время интервалов и раундов неизвестно: отметки вопросов показаны после хронологии в порядке времени.", width, ansiDim, secret)
 	}
 	return lines
 }

@@ -50,6 +50,11 @@ type RequestReportDetail struct {
 	QuestionsError         string
 	QuestionsStale         bool
 	QuestionsClipped       bool
+	// QuestionsAsOf is the report snapshot (stats request, else stats reviews)
+	// the questions were read with. The wait of an open question is measured
+	// against it and never against a later snapshot: when a questions refresh
+	// fails, the question may already have been answered.
+	QuestionsAsOf string
 }
 
 // FetchRequestReportOptions controls caching and independent endpoint reads for
@@ -73,6 +78,7 @@ type FetchRequestReportOptions struct {
 	PrevQuestionsError         string
 	PrevQuestionsStale         bool
 	PrevQuestionsClipped       bool
+	PrevQuestionsAsOf          string
 }
 
 func cloneQuestionMarks(src []ReportQuestionMark) []ReportQuestionMark {
@@ -123,12 +129,15 @@ func (d *RequestReportDetail) finalReportPending() bool {
 // isSettledDoneReport reports whether every section of a completed request's
 // report is final. A report whose question history is unloaded, failed, or
 // stale is never cached, otherwise reopening it would keep showing an
-// unloaded or outdated question timeline.
+// unloaded or outdated question timeline. The questions must also belong to
+// the same snapshot as the summary, so the cached report never presents waits
+// of an older question list against a newer total.
 func isSettledDoneReport(d RequestReportDetail) bool {
 	return d.Loaded &&
 		d.Metrics != nil && d.MetricsError == "" && !d.MetricsStale &&
 		d.Reviews != nil && d.ReviewsError == "" && !d.ReviewsStale &&
 		d.QuestionsLoaded && d.QuestionsError == "" && !d.QuestionsStale &&
+		d.QuestionsAsOf == d.Metrics.Window.AsOf &&
 		d.Metrics.Flow.State == "done" &&
 		d.Reviews.RequestState == "done" &&
 		!d.finalReportPending()
@@ -564,6 +573,7 @@ func (c *Client) FetchRequestReportWithOptions(
 		detail.QuestionsError = opts.PrevQuestionsError
 		detail.QuestionsStale = opts.PrevQuestionsStale
 		detail.QuestionsClipped = opts.PrevQuestionsClipped
+		detail.QuestionsAsOf = opts.PrevQuestionsAsOf
 	}
 
 	if opts.IncludeReviews {
@@ -576,6 +586,13 @@ func (c *Client) FetchRequestReportWithOptions(
 		detail.Reviews = cloneReviewsReport(opts.PrevReviews)
 		detail.ReviewsError = opts.PrevReviewsError
 		detail.ReviewsStale = opts.PrevReviewsStale
+	}
+
+	if opts.IncludeQuestions && detail.QuestionsLoaded {
+		// Bind the freshly read questions to the snapshot they were read with.
+		if _, asOf := reportRequestState(&detail); asOf != "" {
+			detail.QuestionsAsOf = asOf
+		}
 	}
 
 	c.storeDoneRequestReport(detail)
@@ -605,6 +622,9 @@ func mergeRequestReportFrame(prev *RequestReportDetail, detail RequestReportDeta
 		detail.QuestionsLoaded = true
 		detail.QuestionsClipped = prev.QuestionsClipped
 		detail.QuestionsStale = true
+		// The retained questions keep the snapshot they were read with, so
+		// the wait of an open question is not extended to the newer metrics.
+		detail.QuestionsAsOf = prev.QuestionsAsOf
 	}
 	copyDetail := detail
 	return &copyDetail

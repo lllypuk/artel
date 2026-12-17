@@ -386,7 +386,7 @@ func appendReportReviewsLines(lines []styledLine, d *RequestReportDetail, width 
 			lines = appendIndentedWrapped(lines, "  ", "Загрузка отчёта ревью…", width, ansiYellow, secret)
 		}
 		// Questions are loaded independently of the review timeline.
-		lines = appendReportQuestionMarkLines(lines, &qs, width, secret)
+		lines = appendReportEventLines(lines, &qs, width, secret)
 		return appendReportQuestionSummaryLines(lines, d, &qs, true, width, secret)
 	}
 	if d.ReviewsStale && d.ReviewsError != "" {
@@ -511,27 +511,27 @@ func reviewTimelineEntries(rev *store.RequestReviewsMetricsReport, secret string
 }
 
 // appendChronologicalReviewTimeline keeps the existing order of ACP intervals
-// and review rounds and interleaves each question mark before the first entry
-// that starts at or after the moment the question was asked. The mark therefore
-// follows the interval containing the question and never attaches the question
-// or its answer to a round. When any entry lacks a start time, questions are
-// listed after the timeline in ask order and aligned is false.
+// and review rounds and interleaves each dated question event, ask or answer,
+// before the first entry that starts at or after the event's own time. An
+// event therefore follows the interval containing it and is never attached to
+// a round. When any entry lacks a start time, the events are listed after the
+// timeline in time order and aligned is false.
 func appendChronologicalReviewTimeline(lines []styledLine, rev *store.RequestReviewsMetricsReport, qs *reportQuestions, width int, secret string) ([]styledLine, bool) {
 	entries, aligned := reviewTimelineEntries(rev, secret)
 	next := 0
-	appendQuestion := func() {
-		text, style := qs.formatMark(qs.items[next])
+	appendEvent := func() {
+		text, style := qs.formatEvent(qs.events[next])
 		lines = appendIndentedWrapped(lines, "  • ", text, width, style, secret)
 		next++
 	}
 	for _, e := range entries {
-		for aligned && next < len(qs.items) && !qs.items[next].askedAt.After(e.start) {
-			appendQuestion()
+		for aligned && next < len(qs.events) && !qs.events[next].at.After(e.start) {
+			appendEvent()
 		}
 		lines = appendIndentedWrapped(lines, "  • ", e.text, width, e.style, secret)
 	}
-	for next < len(qs.items) {
-		appendQuestion()
+	for next < len(qs.events) {
+		appendEvent()
 	}
 	return lines, aligned
 }

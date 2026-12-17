@@ -738,9 +738,10 @@ sys.exit(0)
                     screen.wait_for("feed focused", lambda f: "> [" in f and "АКТИВНЫЕ" in f)
 
                     # Project Beta's active request is waiting for an owner decision. Its
-                    # «Время и ревью» report must mark that question by identifier with its
-                    # wait up to the snapshot and name it as open, without rendering the
-                    # question text, which carries an injected OSC escape.
+                    # «Время и ревью» report must mark that question by identifier as an
+                    # ask without an answer, name it as open with its wait up to the
+                    # snapshot, and not render the question text, which carries an
+                    # injected OSC escape.
                     for _ in range(8):
                         if "> [Бета] Выбрать формат отчёта Беты" in screen.latest_frame_plain():
                             break
@@ -758,13 +759,14 @@ sys.exit(0)
                         lambda f: (
                             "ВРЕМЯ И РЕВЬЮ" in f
                             and f"Вопрос {beta_dec_id[:8]}: запрошен" in f
-                            and "→ ответа нет · ожидание" in f
-                            and "(на снимок)" in f
+                            and "· ответа нет" in f
                             and "Вопросы владельцу: 1 · с ответом 0 · открыто 1" in f
-                            and f"Открыты на снимок" in f
-                            and beta_dec_id[:8] in f.split("Открыты на снимок", 1)[1]
+                            and re.search(r"Открыты на снимок \d\d:\d\d:\d\d: " + re.escape(beta_dec_id[:8]) + r" \(ожидание ", f)
                         ),
                     )
+                    # One dated event only: the ask. An unanswered question has no answer mark.
+                    assert beta_report.count(f"Вопрос {beta_dec_id[:8]}:") == 1, beta_report
+                    assert f"Вопрос {beta_dec_id[:8]}: ответ" not in beta_report, beta_report
                     assert "Какой формат отчёта использовать" not in beta_report, "question text leaked into report"
                     assert "Компактный JSON" not in beta_report, "option text leaked into report"
                     screen.send("\x1b")

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -25,6 +26,14 @@ type reportQuestionsFixture struct {
 	overviewHits  atomic.Int32
 	turns         atomic.Int32
 	countQuestion atomic.Bool
+	// snapshotShift moves the report snapshot of stats request and stats
+	// reviews forward in seconds.
+	snapshotShift atomic.Int32
+	// liveAnswered makes stats request report question B as answered.
+	liveAnswered atomic.Bool
+	// liveQuestionAnswered makes requests decisions report question B as
+	// answered three minutes after it was asked.
+	liveQuestionAnswered atomic.Bool
 
 	liveMetrics      atomic.Int32
 	liveReviews      atomic.Int32
@@ -39,10 +48,23 @@ type reportQuestionsFixture struct {
 
 var reportQuestionsAsOf = time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
 
+var reportFrameANSI = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]")
+
+// plainFrame removes the ANSI styling of a recorded frame and joins wrapped
+// lines, so assertions are independent of styling and terminal width. A
+// styled line that wraps carries its escape sequences at the break.
+func plainFrame(frame string) string {
+	return flattenFrame(reportFrameANSI.ReplaceAllString(frame, " "))
+}
+
 // reportQuestionsClock renders a fixture time the way the report does, in the
 // local time zone of the terminal.
 func reportQuestionsClock(d time.Duration) string {
 	return reportQuestionsAsOf.Add(d).Local().Format("15:04:05")
+}
+
+func (f *reportQuestionsFixture) snapshot() time.Time {
+	return reportQuestionsAsOf.Add(time.Duration(f.snapshotShift.Load()) * time.Second)
 }
 
 func reportDecisionPage(w http.ResponseWriter, decisions []domain.RequestDecision) {
@@ -52,11 +74,20 @@ func reportDecisionPage(w http.ResponseWriter, decisions []domain.RequestDecisio
 	}{Items: decisions})
 }
 
-// liveQuestionDecisions has one answered question (wait 2m) and one open
-// question asked 5m before the snapshot. Their waits do not overlap, so the
-// de-overlapped decision wait reported by stats request is 7m.
-func liveQuestionDecisions() []domain.RequestDecision {
+// liveQuestionDecisions has question A answered (asked 10m, answered 8m before
+// the base snapshot) and question B asked 5m before it. B is open until the
+// owner answers it; the answered and the open wait do not overlap, so the
+// de-overlapped decision wait is 7m with B open and 5m with B answered.
+func liveQuestionDecisions(answered bool) []domain.RequestDecision {
 	at := func(d time.Duration) string { return reportQuestionsAsOf.Add(d).Format(time.RFC3339Nano) }
+	b := domain.RequestDecision{
+		ID: testQuestionB, RequestID: testLiveReqID, Author: domain.Coordinator, Recipient: domain.RequestOwner,
+		Question: "Ещё вопрос " + reportQuestionTextMarker, Options: []string{"Да", "Нет"},
+		Recommendation: "Да", CreatedAt: at(-5 * time.Minute),
+	}
+	if answered {
+		b.Choice, b.AnsweredBy, b.AnsweredAt = "Да", domain.RequestOwner, at(-2*time.Minute)
+	}
 	return []domain.RequestDecision{
 		{
 			ID: testQuestionA, RequestID: testLiveReqID, Author: domain.Coordinator, Recipient: domain.RequestOwner,
@@ -64,11 +95,7 @@ func liveQuestionDecisions() []domain.RequestDecision {
 			Recommendation: "Вариант А", Choice: "Вариант Б", AnsweredBy: domain.RequestOwner,
 			CreatedAt: at(-10 * time.Minute), AnsweredAt: at(-8 * time.Minute),
 		},
-		{
-			ID: testQuestionB, RequestID: testLiveReqID, Author: domain.Coordinator, Recipient: domain.RequestOwner,
-			Question: "Ещё вопрос " + reportQuestionTextMarker, Options: []string{"Да", "Нет"},
-			Recommendation: "Да", CreatedAt: at(-5 * time.Minute),
-		},
+		b,
 	}
 }
 
@@ -88,7 +115,7 @@ func (f *reportQuestionsFixture) handle(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
-	asOf := reportQuestionsAsOf.Format(time.RFC3339Nano)
+	asOf := f.snapshot().Format(time.RFC3339Nano)
 	turns := int(f.turns.Load())
 	switch r.URL.Path {
 	case "/v1/overview":
@@ -114,13 +141,17 @@ func (f *reportQuestionsFixture) handle(w http.ResponseWriter, r *http.Request) 
 		_ = enc.Encode(domain.Request{ID: testDoneReqID, ProjectID: testProjID, Goal: "Закрытый отчёт", State: "done", ReviewRequired: true, Result: &domain.RequestResult{Summary: "Готово"}})
 	case "/v1/stats/requests/" + testLiveReqID:
 		f.liveMetrics.Add(1)
+		answered, open, waitMS := 1, 1, int64(420_000)
+		if f.liveAnswered.Load() {
+			answered, open, waitMS = 2, 0, 300_000
+		}
 		_ = enc.Encode(store.RequestMetricsReport{
 			ProjectID: testProjID, RequestID: testLiveReqID, Window: store.MetricsWindow{AsOf: asOf},
 			Flow:   store.RequestFlow{State: "in_progress", OpenElapsedMS: ptrInt64(60_000), QueueTimeTotalMS: ptrInt64(1_000)},
 			Effort: store.RoleEffortSummary{Total: store.EffortMetric{ClaimedTurns: turns, KnownDurationTurns: turns, WallClockActiveMS: ptrInt64(35_000), TotalMS: ptrInt64(50_000)}},
-			Waits:  store.WaitMetric{OwnerDecisionWaitMS: 420_000, CombinedHumanWaitMS: 420_000},
+			Waits:  store.WaitMetric{OwnerDecisionWaitMS: waitMS, CombinedHumanWaitMS: waitMS},
 			Autonomy: store.RequestAutonomyMetrics{
-				OwnerDecisionsAsked: 2, OwnerDecisionsAnswered: 1, OwnerDecisionsOpenAtEnd: 1,
+				OwnerDecisionsAsked: 2, OwnerDecisionsAnswered: answered, OwnerDecisionsOpenAtEnd: open,
 			},
 			Usage: store.UsageMetrics{ACPTurns: turns, TotalTokens: store.UsageCounter{Total: ptrInt64(7777), ReportedTurns: 1, TotalTurns: 1}},
 		})
@@ -151,7 +182,7 @@ func (f *reportQuestionsFixture) handle(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "decisions unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		reportDecisionPage(w, liveQuestionDecisions())
+		reportDecisionPage(w, liveQuestionDecisions(f.liveQuestionAnswered.Load()))
 	case "/v1/stats/requests/" + testDoneReqID:
 		f.doneMetrics.Add(1)
 		_ = enc.Encode(store.RequestMetricsReport{
@@ -199,7 +230,7 @@ func (f *reportQuestionsFixture) handle(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-func runReportQuestionsTUI(t *testing.T, fx *reportQuestionsFixture) (client *Client, screen *recordingScreen, keys chan Key, done <-chan error) {
+func runReportQuestionsTUI(t *testing.T, fx *reportQuestionsFixture, height int) (screen *recordingScreen, keys chan Key, runDone <-chan error) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
 	t.Cleanup(srv.Close)
@@ -208,20 +239,55 @@ func runReportQuestionsTUI(t *testing.T, fx *reportQuestionsFixture) (client *Cl
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	screen = &recordingScreen{w: 120, h: 32}
+	screen = &recordingScreen{w: 120, h: height}
 	keys = make(chan Key, 32)
 	resize := make(chan os.Signal, 1)
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	runDone := make(chan error, 1)
+	done := make(chan error, 1)
 	go func() {
-		runDone <- Run(ctx, client, screen, keys, resize, RunConfig{
+		done <- Run(ctx, client, screen, keys, resize, RunConfig{
 			RefreshInterval:    15 * time.Millisecond,
 			MetricsRetryDelay:  15 * time.Millisecond,
 			ReportLiveInterval: 45 * time.Millisecond,
 		})
 	}()
-	return client, screen, keys, runDone
+	return screen, keys, done
+}
+
+// openRequestReport opens the «Время и ревью» report of the request selected
+// by openKeys and starts counting the decisions reads of the report alone.
+//
+// The request detail reads the same decisions endpoint for its own list, and
+// its header is rendered before that read has finished. The report is therefore
+// opened only once the detail is fully loaded and has settled, and prepare
+// (which typically starts a failure) runs only then, so a detail read is never
+// counted as a report read.
+func openRequestReport(t *testing.T, fx *reportQuestionsFixture, screen *recordingScreen, keys chan Key, openKeys []Key, prepare func()) func() string {
+	t.Helper()
+	diag := func() string { return screen.LastFrame() }
+	waitUntilCond(t, "initial overview", func() bool { return fx.overviewHits.Load() >= 2 }, diag)
+	for _, k := range openKeys {
+		keys <- k
+	}
+	waitUntilCond(t, "request detail loaded", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "Состояние:") && !strings.Contains(f, "Загрузка данных запроса")
+	}, diag)
+	settled := fx.overviewHits.Load()
+	waitUntilCond(t, "request detail settled", func() bool { return fx.overviewHits.Load() >= settled+3 }, diag)
+	prepare()
+	fx.countQuestion.Store(true)
+	keys <- Key{Code: KeyRune, Rune: 't'}
+	return diag
+}
+
+func quitReportTUI(t *testing.T, keys chan Key, runDone <-chan error) {
+	t.Helper()
+	keys <- Key{Code: KeyRune, Rune: 'q'}
+	if err := <-runDone; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
 }
 
 // TestRunnerRequestReportQuestionsIndependentFailureRecoveryAndContent
@@ -235,19 +301,10 @@ func runReportQuestionsTUI(t *testing.T, fx *reportQuestionsFixture) (client *Cl
 //     choice text served by the daemon never appear.
 func TestRunnerRequestReportQuestionsIndependentFailureRecoveryAndContent(t *testing.T) {
 	fx := &reportQuestionsFixture{}
-	fx.failLiveQuestion.Store(true)
-	_, screen, keys, runDone := runReportQuestionsTUI(t, fx)
-	diag := func() string { return screen.LastFrame() }
+	screen, keys, runDone := runReportQuestionsTUI(t, fx, 32)
+	diag := openRequestReport(t, fx, screen, keys, []Key{{Code: KeyEnter}}, func() { fx.failLiveQuestion.Store(true) })
 
-	waitUntilCond(t, "initial overview", func() bool { return fx.overviewHits.Load() >= 2 }, diag)
-	keys <- Key{Code: KeyEnter}
-	waitUntilCond(t, "active ViewRequest loaded", func() bool {
-		return strings.Contains(screen.LastFrame(), "ДЕТАЛИ ЗАПРОСА")
-	}, diag)
-
-	// 1. Open the report while decisions returns 503.
-	fx.countQuestion.Store(true)
-	keys <- Key{Code: KeyRune, Rune: 't'}
+	// 1. The report was opened while decisions returned 503.
 	waitUntilCond(t, "isolated questions error with summary and review timeline intact", func() bool {
 		f := screen.LastFrame()
 		return fx.liveQuestions.Load() == maxAutoMetricsRetries &&
@@ -268,8 +325,8 @@ func TestRunnerRequestReportQuestionsIndependentFailureRecoveryAndContent(t *tes
 		t.Fatalf("questions auto-retries exceeded cap %d while other sections kept polling: got %d", maxAutoMetricsRetries, got)
 	}
 
-	// 2. Manual 'r' recovers the questions; the timeline then shows each
-	// question by its ask time with its own wait and reconciles with the total.
+	// 2. Manual 'r' recovers the questions; the timeline then shows each event
+	// by its own time and reconciles the waits with the total.
 	fx.failLiveQuestion.Store(false)
 	keys <- Key{Code: KeyRune, Rune: 'r'}
 	waitUntilCond(t, "manual r recovered questions", func() bool {
@@ -277,23 +334,19 @@ func TestRunnerRequestReportQuestionsIndependentFailureRecoveryAndContent(t *tes
 		return strings.Contains(f, "Вопросы владельцу: 2 · с ответом 1 · открыто 1") &&
 			strings.Contains(f, "перекрытий нет, сумма равна общему ожиданию решений 7м 00с.")
 	}, diag)
-	loaded := screen.LastFrame()
-	for _, want := range []string{
-		fmt.Sprintf("Вопрос aaaaaaaa: запрошен %s → ответ %s · ожидание 2м 00с", reportQuestionsClock(-10*time.Minute), reportQuestionsClock(-8*time.Minute)),
-		fmt.Sprintf("Вопрос bbbbbbbb: запрошен %s → ответа нет · ожидание 5м 00с (на снимок)", reportQuestionsClock(-5*time.Minute)),
+	loaded := plainFrame(screen.LastFrame())
+	assertFrameOrder(t, loaded,
+		"Раунд 1 (hybrid)",
+		fmt.Sprintf("Вопрос aaaaaaaa: запрошен %s", reportQuestionsClock(-10*time.Minute)),
+		fmt.Sprintf("Вопрос aaaaaaaa: ответ %s · ожидание 2м 00с", reportQuestionsClock(-8*time.Minute)),
+		fmt.Sprintf("Вопрос bbbbbbbb: запрошен %s · ответа нет", reportQuestionsClock(-5*time.Minute)),
 		fmt.Sprintf("Открыты на снимок %s: bbbbbbbb (ожидание 5м 00с)", reportQuestionsClock(0)),
-		"Ожидание: решения 7м 00с",
-	} {
-		if !strings.Contains(loaded, want) {
-			t.Fatalf("expected %q in the recovered report:\n%s", want, loaded)
-		}
+	)
+	if !strings.Contains(loaded, "Ожидание: решения 7м 00с") {
+		t.Fatalf("the summary must keep reporting the de-overlapped decision wait:\n%s", loaded)
 	}
 	// 3. No dialogue content and no answering participant is rendered.
-	for _, unwanted := range []string{reportQuestionTextMarker, "Вариант", "Не удалось загрузить вопросы", "не сверены"} {
-		if strings.Contains(loaded, unwanted) {
-			t.Fatalf("recovered report must not contain %q:\n%s", unwanted, loaded)
-		}
-	}
+	assertAbsent(t, loaded, reportQuestionTextMarker, "Вариант", "Не удалось загрузить вопросы", "не сверены")
 
 	// A transient failure on a later material change keeps the previous marks.
 	fx.failLiveQuestion.Store(true)
@@ -301,14 +354,74 @@ func TestRunnerRequestReportQuestionsIndependentFailureRecoveryAndContent(t *tes
 	waitUntilCond(t, "stale questions retained on transient 503", func() bool {
 		f := screen.LastFrame()
 		return strings.Contains(f, "Не удалось обновить вопросы") &&
-			strings.Contains(f, "(показаны прежние данные)") &&
+			strings.Contains(f, "(показаны прежние данные") &&
 			strings.Contains(f, fmt.Sprintf("Вопрос bbbbbbbb: запрошен %s", reportQuestionsClock(-5*time.Minute)))
 	}, diag)
 
-	keys <- Key{Code: KeyRune, Rune: 'q'}
-	if err := <-runDone; err != nil {
-		t.Fatalf("Run returned error: %v", err)
-	}
+	quitReportTUI(t, keys, runDone)
+}
+
+// TestRunnerRequestReportQuestionsStaleWaitIsNotExtendedToNewerMetrics
+// protects the wait of an open question when the questions refresh fails while
+// the summary moves on. The retained list still shows the question as open
+// although the summary already counts the answer, so its wait must stay at the
+// snapshot the questions were read with instead of growing to the newer one.
+func TestRunnerRequestReportQuestionsStaleWaitIsNotExtendedToNewerMetrics(t *testing.T) {
+	fx := &reportQuestionsFixture{}
+	screen, keys, runDone := runReportQuestionsTUI(t, fx, 48)
+	diag := openRequestReport(t, fx, screen, keys, []Key{{Code: KeyEnter}}, func() {})
+
+	// Questions and summary are read together: B is open and has waited 5m.
+	waitUntilCond(t, "open question wait read together with the summary", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, fmt.Sprintf("Открыты на снимок %s: bbbbbbbb (ожидание 5м 00с)", reportQuestionsClock(0))) &&
+			strings.Contains(f, "перекрытий нет, сумма равна общему ожиданию решений 7м 00с.")
+	}, diag)
+
+	// The questions endpoint starts failing, then the owner answers B and the
+	// summary snapshot moves two minutes on. A material change forces every
+	// section to refresh: the summary is new, the questions are the old ones.
+	fx.failLiveQuestion.Store(true)
+	fx.liveAnswered.Store(true)
+	fx.liveQuestionAnswered.Store(true)
+	fx.snapshotShift.Store(120)
+	fx.turns.Add(1)
+	waitUntilCond(t, "statuses diverge between retained questions and newer summary", func() bool {
+		f := plainFrame(screen.LastFrame())
+		return strings.Contains(f, fmt.Sprintf(
+			"Вопросы прочитаны на снимок %s, сводка — на снимок %s: в списке задано 2, с ответом 1, открыто 1; в сводке задано 2, с ответом 2, открыто 0.",
+			reportQuestionsClock(0), reportQuestionsClock(2*time.Minute))) &&
+			strings.Contains(f, fmt.Sprintf("не продлены до снимка %s", reportQuestionsClock(2*time.Minute)))
+	}, diag)
+	stale := plainFrame(screen.LastFrame())
+	assertFrameOrder(t, stale,
+		fmt.Sprintf("Вопрос bbbbbbbb: запрошен %s · ответа нет", reportQuestionsClock(-5*time.Minute)),
+		fmt.Sprintf("Не удалось обновить вопросы: Не удалось загрузить данные с arteld (показаны прежние данные на снимок %s)", reportQuestionsClock(0)),
+		"Вопросы владельцу: 2 · с ответом 1 · открыто 1 (прежние данные)",
+		fmt.Sprintf("Открыты на снимок %s: bbbbbbbb (ожидание 5м 00с)", reportQuestionsClock(0)),
+		fmt.Sprintf("Ожидания открытых вопросов оставлены по снимку вопросов %s", reportQuestionsClock(0)),
+	)
+	// Extended to the newer snapshot, the wait would read 7m.
+	assertAbsent(t, stale, "ожидание 7м 00с", "Сумма ожиданий", "перекрытий нет")
+
+	// Once the questions can be read again, the answer appears where it was
+	// given and the waits reconcile with the summary at the new snapshot.
+	fx.failLiveQuestion.Store(false)
+	keys <- Key{Code: KeyRune, Rune: 'r'}
+	waitUntilCond(t, "recovered questions show the answer", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "Вопросы владельцу: 2 · с ответом 2 · открыто 0") &&
+			strings.Contains(f, "перекрытий нет, сумма равна общему ожиданию решений 5м 00с.")
+	}, diag)
+	recovered := plainFrame(screen.LastFrame())
+	assertFrameOrder(t, recovered,
+		fmt.Sprintf("Вопрос aaaaaaaa: ответ %s · ожидание 2м 00с", reportQuestionsClock(-8*time.Minute)),
+		fmt.Sprintf("Вопрос bbbbbbbb: запрошен %s", reportQuestionsClock(-5*time.Minute)),
+		fmt.Sprintf("Вопрос bbbbbbbb: ответ %s · ожидание 3м 00с", reportQuestionsClock(-2*time.Minute)),
+	)
+	assertAbsent(t, recovered, "не продлены", "Открыты на снимок", "ответа нет", "не сверены", "прежние данные")
+
+	quitReportTUI(t, keys, runDone)
 }
 
 // TestRunnerRequestReportQuestionsInSettledDoneCache protects the completed
@@ -317,18 +430,11 @@ func TestRunnerRequestReportQuestionsIndependentFailureRecoveryAndContent(t *tes
 // the cache together with its question marks.
 func TestRunnerRequestReportQuestionsInSettledDoneCache(t *testing.T) {
 	fx := &reportQuestionsFixture{}
-	fx.failDoneQuestion.Store(true)
-	_, screen, keys, runDone := runReportQuestionsTUI(t, fx)
-	diag := func() string { return screen.LastFrame() }
+	screen, keys, runDone := runReportQuestionsTUI(t, fx, 32)
+	diag := openRequestReport(t, fx, screen, keys,
+		[]Key{{Code: KeyRune, Rune: 'c'}, {Code: KeyRune, Rune: 'G'}, {Code: KeyEnter}},
+		func() { fx.failDoneQuestion.Store(true) })
 
-	waitUntilCond(t, "initial overview", func() bool { return fx.overviewHits.Load() >= 2 }, diag)
-	keys <- Key{Code: KeyRune, Rune: 'c'}
-	keys <- Key{Code: KeyRune, Rune: 'G'}
-	keys <- Key{Code: KeyEnter}
-	waitUntilCond(t, "done ViewRequest loaded", func() bool { return strings.Contains(screen.LastFrame(), "Закрытый отчёт") }, diag)
-
-	fx.countQuestion.Store(true)
-	keys <- Key{Code: KeyRune, Rune: 't'}
 	waitUntilCond(t, "done report with isolated questions error", func() bool {
 		f := screen.LastFrame()
 		return fx.doneQuestions.Load() == maxAutoMetricsRetries &&
@@ -362,12 +468,14 @@ func TestRunnerRequestReportQuestionsInSettledDoneCache(t *testing.T) {
 	waitUntilCond(t, "manual r recovered done questions", func() bool {
 		f := screen.LastFrame()
 		return strings.Contains(f, "Вопросы владельцу: 1 · с ответом 1 · открыто 0") &&
-			strings.Contains(f, fmt.Sprintf("Вопрос aaaaaaaa: запрошен %s → ответ %s · ожидание 1м 00с",
-				reportQuestionsClock(-10*time.Minute), reportQuestionsClock(-9*time.Minute)))
+			strings.Contains(f, fmt.Sprintf("Вопрос aaaaaaaa: ответ %s · ожидание 1м 00с", reportQuestionsClock(-9*time.Minute)))
 	}, diag)
-	if strings.Contains(screen.LastFrame(), reportQuestionTextMarker) || strings.Contains(screen.LastFrame(), "JSON") {
-		t.Fatalf("question text leaked into the report:\n%s", screen.LastFrame())
-	}
+	recovered := plainFrame(screen.LastFrame())
+	assertFrameOrder(t, recovered,
+		fmt.Sprintf("Вопрос aaaaaaaa: запрошен %s", reportQuestionsClock(-10*time.Minute)),
+		fmt.Sprintf("Вопрос aaaaaaaa: ответ %s · ожидание 1м 00с", reportQuestionsClock(-9*time.Minute)),
+	)
+	assertAbsent(t, recovered, reportQuestionTextMarker, "JSON", "ответа нет")
 
 	settledQuestions := fx.doneQuestions.Load()
 	settledMetrics := fx.doneMetrics.Load()
@@ -382,7 +490,7 @@ func TestRunnerRequestReportQuestionsInSettledDoneCache(t *testing.T) {
 	returnToRequest("back to done ViewRequest with questions")
 	cachedQuestions, cachedMetrics := fx.doneQuestions.Load(), fx.doneMetrics.Load()
 	keys <- Key{Code: KeyRune, Rune: 't'}
-	waitUntilCond(t, "reopened cached done report with question mark", func() bool {
+	waitUntilCond(t, "reopened cached done report with question marks", func() bool {
 		f := screen.LastFrame()
 		return strings.Contains(f, "ВРЕМЯ И РЕВЬЮ") &&
 			strings.Contains(f, fmt.Sprintf("Вопрос aaaaaaaa: запрошен %s", reportQuestionsClock(-10*time.Minute)))
@@ -392,8 +500,5 @@ func TestRunnerRequestReportQuestionsInSettledDoneCache(t *testing.T) {
 			fx.doneQuestions.Load(), cachedQuestions, fx.doneMetrics.Load(), cachedMetrics)
 	}
 
-	keys <- Key{Code: KeyRune, Rune: 'q'}
-	if err := <-runDone; err != nil {
-		t.Fatalf("Run returned error: %v", err)
-	}
+	quitReportTUI(t, keys, runDone)
 }

@@ -83,6 +83,7 @@ type pendingDetailAction struct {
 	prevQuestionsError         string
 	prevQuestionsStale         bool
 	prevQuestionsClipped       bool
+	prevQuestionsAsOf          string
 	prevCardTitles             map[string]string
 	prevCardsLoaded            bool
 	prevCardsError             string
@@ -524,6 +525,7 @@ func (r *runner) launchRequestReportFetch(detCtx context.Context, seq uint64, ne
 		PrevQuestionsError:         next.prevQuestionsError,
 		PrevQuestionsStale:         next.prevQuestionsStale,
 		PrevQuestionsClipped:       next.prevQuestionsClipped,
+		PrevQuestionsAsOf:          next.prevQuestionsAsOf,
 	}
 	go func() {
 		det := r.client.FetchRequestReportWithOptions(detCtx, reqID, pName, goal, opts)
@@ -926,14 +928,17 @@ func reviewsNeedsLivePoll(rep *RequestReportDetail) bool {
 		(rep.Reviews.RequestState != "done" || rep.finalReviewsPending())
 }
 
-// questionsNeedLivePoll reports whether the question history can still change:
-// decisions can only be asked or answered while the request is not done.
+// questionsNeedLivePoll reports whether the question history has to be read
+// again. Decisions can only be asked or answered while the request is not
+// done. Once it is done, the questions are re-read until they are bound to the
+// same snapshot as stats request, so a settled report never mixes the waits of
+// an older question list with a newer summary.
 func questionsNeedLivePoll(rep *RequestReportDetail) bool {
 	if rep == nil || !rep.QuestionsLoaded || rep.QuestionsError != "" {
 		return false
 	}
 	if rep.Metrics != nil {
-		return rep.Metrics.Flow.State != "done"
+		return rep.Metrics.Flow.State != "done" || rep.QuestionsAsOf != rep.Metrics.Window.AsOf
 	}
 	return rep.Reviews != nil && rep.Reviews.RequestState != "done"
 }
@@ -1028,6 +1033,7 @@ func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool)
 		prevQuestionsError:         rep.QuestionsError,
 		prevQuestionsStale:         rep.QuestionsStale,
 		prevQuestionsClipped:       rep.QuestionsClipped,
+		prevQuestionsAsOf:          rep.QuestionsAsOf,
 	})
 }
 
