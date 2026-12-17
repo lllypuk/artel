@@ -375,15 +375,19 @@ func appendReportQualityAutonomyLines(lines []styledLine, d *RequestReportDetail
 
 func appendReportReviewsLines(lines []styledLine, d *RequestReportDetail, width int, secret string) []styledLine {
 	lines = append(lines, styledLine{})
-	lines = appendIndentedWrapped(lines, " ", "Раунды ревью и интервалы ACP (хронология; работа между раундами не приписывается только ревью):", width, ansiBoldCyn, secret)
+	lines = appendIndentedWrapped(lines, " ", "Раунды ревью, интервалы ACP и вопросы владельцу (общая хронология по времени; работа между раундами не приписывается только ревью; вопрос и ответ не приписываются человеку или раунду):", width, ansiBoldCyn, secret)
+	qs := buildReportQuestions(d, secret)
 
 	if d.Reviews == nil {
 		if d.ReviewsError != "" {
 			lines = appendIndentedWrapped(lines, "  ! ", "Не удалось загрузить отчёт ревью (stats reviews): "+d.ReviewsError, width, ansiRed, secret)
 			lines = appendIndentedWrapped(lines, "  ", "Основная сводка по запросу выше не затронута. Обновить вручную — r.", width, ansiDim, secret)
-			return lines
+		} else {
+			lines = appendIndentedWrapped(lines, "  ", "Загрузка отчёта ревью…", width, ansiYellow, secret)
 		}
-		return appendIndentedWrapped(lines, "  ", "Загрузка отчёта ревью…", width, ansiYellow, secret)
+		// Questions are loaded independently of the review timeline.
+		lines = appendReportQuestionMarkLines(lines, &qs, width, secret)
+		return appendReportQuestionSummaryLines(lines, d, &qs, true, width, secret)
 	}
 	if d.ReviewsStale && d.ReviewsError != "" {
 		msg := "Не удалось обновить отчёт ревью: " + d.ReviewsError
@@ -405,7 +409,8 @@ func appendReportReviewsLines(lines []styledLine, d *RequestReportDetail, width 
 		)
 		lines = appendIndentedWrapped(lines, "  ", totLine, width, "", secret)
 	}
-	return appendChronologicalReviewTimeline(lines, rev, width, secret)
+	lines, aligned := appendChronologicalReviewTimeline(lines, rev, &qs, width, secret)
+	return appendReportQuestionSummaryLines(lines, d, &qs, aligned, width, secret)
 }
 
 func appendRevmuxSummaryLine(lines []styledLine, rev *store.RequestReviewsMetricsReport, width int, secret string) []styledLine {
@@ -430,23 +435,66 @@ func appendRevmuxSummaryLine(lines []styledLine, rev *store.RequestReviewsMetric
 	return appendIndentedWrapped(lines, "  ", text, width, ansiCyan, secret)
 }
 
-func appendChronologicalReviewTimeline(lines []styledLine, rev *store.RequestReviewsMetricsReport, width int, secret string) []styledLine {
+// reportTimelineEntry is one ACP interval or review round of the chronological
+// timeline, annotated with the time it starts so question marks can be
+// interleaved by time without reordering the timeline itself.
+type reportTimelineEntry struct {
+	text  string
+	style string
+	start time.Time
+	// timed is false when the entry has no usable start time, in which case
+	// questions cannot be aligned with it and are listed after the timeline.
+	timed bool
+}
+
+func acpIntervalStart(iv store.RequestReviewACPInterval) (time.Time, bool) {
+	if iv.Window.From != nil {
+		return parseRFC3339Time(*iv.Window.From)
+	}
+	// The leading interval has no start bound because it begins with the
+	// recorded history of the request.
+	return time.Time{}, iv.Kind == store.ReviewIntervalBeforeFirstReview
+}
+
+// reviewRoundStart mirrors the daemon's segmentation: a round occupies the
+// timeline from its start, or from its recorded reconciliation time when it
+// never started, and otherwise from its creation.
+func reviewRoundStart(rd store.RequestReviewRoundMetrics) (time.Time, bool) {
+	for _, raw := range []string{derefString(rd.StartedAt), derefString(rd.FinishedAt), rd.CreatedAt} {
+		if t, ok := parseRFC3339Time(raw); ok {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func reviewTimelineEntries(rev *store.RequestReviewsMetricsReport, secret string) ([]reportTimelineEntry, bool) {
 	roundByNum := make(map[int]store.RequestReviewRoundMetrics, len(rev.Rounds))
 	emittedRound := make(map[int]bool, len(rev.Rounds))
 	for _, rd := range rev.Rounds {
 		roundByNum[rd.Round] = rd
+	}
+	entries := make([]reportTimelineEntry, 0, len(rev.ACP.Intervals)+len(rev.Rounds))
+	aligned := true
+	appendEntry := func(text, style string, start time.Time, timed bool) {
+		entries = append(entries, reportTimelineEntry{text: text, style: style, start: start, timed: timed})
+		if !timed {
+			aligned = false
+		}
 	}
 
 	for _, iv := range rev.ACP.Intervals {
 		if iv.Kind == store.ReviewIntervalDuringReview && !hasIntervalActivity(iv) {
 			continue
 		}
-		lines = appendIndentedWrapped(lines, "  • ", formatACPIntervalText(iv), width, "", secret)
+		start, timed := acpIntervalStart(iv)
+		appendEntry(formatACPIntervalText(iv), "", start, timed)
 		if iv.BeforeRound != nil {
 			rNum := *iv.BeforeRound
 			if rd, ok := roundByNum[rNum]; ok && !emittedRound[rNum] {
 				emittedRound[rNum] = true
-				lines = appendIndentedWrapped(lines, "  • ", formatReviewRoundText(rd, secret), width, reviewRoundStyle(rd.State), secret)
+				roundStart, roundTimed := reviewRoundStart(rd)
+				appendEntry(formatReviewRoundText(rd, secret), reviewRoundStyle(rd.State), roundStart, roundTimed)
 			}
 		}
 	}
@@ -456,9 +504,36 @@ func appendChronologicalReviewTimeline(lines []styledLine, rev *store.RequestRev
 			continue
 		}
 		emittedRound[rd.Round] = true
-		lines = appendIndentedWrapped(lines, "  • ", formatReviewRoundText(rd, secret), width, reviewRoundStyle(rd.State), secret)
+		roundStart, roundTimed := reviewRoundStart(rd)
+		appendEntry(formatReviewRoundText(rd, secret), reviewRoundStyle(rd.State), roundStart, roundTimed)
 	}
-	return lines
+	return entries, aligned
+}
+
+// appendChronologicalReviewTimeline keeps the existing order of ACP intervals
+// and review rounds and interleaves each question mark before the first entry
+// that starts at or after the moment the question was asked. The mark therefore
+// follows the interval containing the question and never attaches the question
+// or its answer to a round. When any entry lacks a start time, questions are
+// listed after the timeline in ask order and aligned is false.
+func appendChronologicalReviewTimeline(lines []styledLine, rev *store.RequestReviewsMetricsReport, qs *reportQuestions, width int, secret string) ([]styledLine, bool) {
+	entries, aligned := reviewTimelineEntries(rev, secret)
+	next := 0
+	appendQuestion := func() {
+		text, style := qs.formatMark(qs.items[next])
+		lines = appendIndentedWrapped(lines, "  • ", text, width, style, secret)
+		next++
+	}
+	for _, e := range entries {
+		for aligned && next < len(qs.items) && !qs.items[next].askedAt.After(e.start) {
+			appendQuestion()
+		}
+		lines = appendIndentedWrapped(lines, "  • ", e.text, width, e.style, secret)
+	}
+	for next < len(qs.items) {
+		appendQuestion()
+	}
+	return lines, aligned
 }
 
 func hasEffortActivity(e store.EffortMetric) bool {

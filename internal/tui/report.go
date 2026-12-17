@@ -13,9 +13,24 @@ import (
 
 const maxDoneReportCache = 32
 
+// ReportQuestionMark retains only the identity and recorded timestamps of one
+// request decision for the «Время и ревью» timeline. Question text, scope,
+// options, recommendation, choice, and the answering participant are
+// deliberately not retained, so the report can neither render dialogue content
+// nor attribute an answer to a person or a review round.
+type ReportQuestionMark struct {
+	ID         string
+	AskedAt    string
+	AnsweredAt string
+	// Answered mirrors the daemon's rule (a recorded choice) and never implies
+	// that a human answered.
+	Answered bool
+}
+
 // RequestReportDetail holds the read-only "Время и ревью" breakdown for one
-// selected request, keeping stats request and stats reviews states strictly
-// independent so a review stats failure never hides the main request summary.
+// selected request, keeping stats request, stats reviews, and the bounded
+// decision history strictly independent so a failure in one section never
+// hides or fabricates data for the others.
 type RequestReportDetail struct {
 	RequestID              string
 	ProjectName            string
@@ -30,6 +45,11 @@ type RequestReportDetail struct {
 	Reviews                *store.RequestReviewsMetricsReport
 	ReviewsError           string
 	ReviewsStale           bool
+	Questions              []ReportQuestionMark
+	QuestionsLoaded        bool
+	QuestionsError         string
+	QuestionsStale         bool
+	QuestionsClipped       bool
 }
 
 // FetchRequestReportOptions controls caching and independent endpoint reads for
@@ -38,6 +58,7 @@ type FetchRequestReportOptions struct {
 	Force                      bool
 	IncludeMetrics             bool
 	IncludeReviews             bool
+	IncludeQuestions           bool
 	PrevMetrics                *store.RequestMetricsReport
 	PrevMetricsError           string
 	PrevMetricsCardsError      string
@@ -47,6 +68,18 @@ type FetchRequestReportOptions struct {
 	PrevReviews                *store.RequestReviewsMetricsReport
 	PrevReviewsError           string
 	PrevReviewsStale           bool
+	PrevQuestions              []ReportQuestionMark
+	PrevQuestionsLoaded        bool
+	PrevQuestionsError         string
+	PrevQuestionsStale         bool
+	PrevQuestionsClipped       bool
+}
+
+func cloneQuestionMarks(src []ReportQuestionMark) []ReportQuestionMark {
+	if src == nil {
+		return nil
+	}
+	return append([]ReportQuestionMark(nil), src...)
 }
 
 func hasIntervalOpenTurns(intervals []store.RequestReviewACPInterval) bool {
@@ -87,10 +120,15 @@ func (d *RequestReportDetail) finalReportPending() bool {
 	return d.finalMetricsPending() || d.finalReviewsPending()
 }
 
+// isSettledDoneReport reports whether every section of a completed request's
+// report is final. A report whose question history is unloaded, failed, or
+// stale is never cached, otherwise reopening it would keep showing an
+// unloaded or outdated question timeline.
 func isSettledDoneReport(d RequestReportDetail) bool {
 	return d.Loaded &&
 		d.Metrics != nil && d.MetricsError == "" && !d.MetricsStale &&
 		d.Reviews != nil && d.ReviewsError == "" && !d.ReviewsStale &&
+		d.QuestionsLoaded && d.QuestionsError == "" && !d.QuestionsStale &&
 		d.Metrics.Flow.State == "done" &&
 		d.Reviews.RequestState == "done" &&
 		!d.finalReportPending()
@@ -403,6 +441,7 @@ func (c *Client) cachedDoneRequestReport(requestID, projectName, goal string) (R
 	}
 	d.Metrics = cloneMetricsReport(d.Metrics)
 	d.Reviews = cloneReviewsReport(d.Reviews)
+	d.Questions = cloneQuestionMarks(d.Questions)
 	return d, true
 }
 
@@ -423,24 +462,50 @@ func (c *Client) storeDoneRequestReport(d RequestReportDetail) {
 	}
 	d.Metrics = cloneMetricsReport(d.Metrics)
 	d.Reviews = cloneReviewsReport(d.Reviews)
+	d.Questions = cloneQuestionMarks(d.Questions)
 	c.doneReportCache[d.RequestID] = d
 }
 
-// FetchRequestReport loads the read-only "Время и ревью" report from both
-// GET /v1/stats/requests/{id} and GET /v1/stats/requests/{id}/reviews
-// independently, reusing the bounded cache for settled completed requests.
+// reportQuestionMarks loads the bounded decision history of one request and
+// reduces every record to identity and timestamps. A clipped history is
+// reported to the caller so the timeline can mark itself incomplete instead of
+// presenting a prefix as the whole story.
+func (c *Client) reportQuestionMarks(ctx context.Context, requestID string) ([]ReportQuestionMark, bool, error) {
+	decs, clipped, err := c.ListDecisionsBounded(ctx, requestID)
+	if err != nil {
+		return nil, false, err
+	}
+	sec := c.secret()
+	marks := make([]ReportQuestionMark, 0, len(decs))
+	for _, dec := range decs {
+		marks = append(marks, ReportQuestionMark{
+			ID:         RedactSecret(dec.ID, sec),
+			AskedAt:    dec.CreatedAt,
+			AnsweredAt: dec.AnsweredAt,
+			Answered:   dec.Choice != "",
+		})
+	}
+	return marks, clipped, nil
+}
+
+// FetchRequestReport loads the read-only "Время и ревью" report from
+// GET /v1/stats/requests/{id}, GET /acp/v1/requests/{id}/decisions, and
+// GET /v1/stats/requests/{id}/reviews independently, reusing the bounded cache
+// for settled completed requests.
 func (c *Client) FetchRequestReport(ctx context.Context, requestID, projectName, goal string) RequestReportDetail {
 	return c.FetchRequestReportWithOptions(ctx, requestID, projectName, goal, FetchRequestReportOptions{
-		IncludeMetrics: true,
-		IncludeReviews: true,
+		IncludeMetrics:   true,
+		IncludeReviews:   true,
+		IncludeQuestions: true,
 	})
 }
 
-// FetchRequestReportWithOptions loads stats request and/or stats reviews
-// independently, validating required numeric sections on each read and
-// preserving already-loaded sections on partial retries. When Force is false,
-// a settled completed report is returned directly from the bounded cache; when
-// Force is true, any cached entry is invalidated before querying the daemon.
+// FetchRequestReportWithOptions loads stats request, the bounded decision
+// history, and/or stats reviews independently, validating required numeric
+// sections on each read and preserving already-loaded sections on partial
+// retries. When Force is false, a settled completed report is returned
+// directly from the bounded cache; when Force is true, any cached entry is
+// invalidated before querying the daemon.
 func (c *Client) FetchRequestReportWithOptions(
 	ctx context.Context,
 	requestID, projectName, goal string,
@@ -483,6 +548,24 @@ func (c *Client) FetchRequestReportWithOptions(
 		detail.MetricsStale = opts.PrevMetricsStale
 	}
 
+	// Questions explain the decision wait of stats request, so they are read
+	// right after it to keep the two snapshots as close as possible.
+	if opts.IncludeQuestions {
+		if marks, clipped, err := c.reportQuestionMarks(ctx, requestID); err == nil {
+			detail.Questions = marks
+			detail.QuestionsLoaded = true
+			detail.QuestionsClipped = clipped
+		} else {
+			detail.QuestionsError = formatLoadErrorRU(err)
+		}
+	} else {
+		detail.Questions = cloneQuestionMarks(opts.PrevQuestions)
+		detail.QuestionsLoaded = opts.PrevQuestionsLoaded
+		detail.QuestionsError = opts.PrevQuestionsError
+		detail.QuestionsStale = opts.PrevQuestionsStale
+		detail.QuestionsClipped = opts.PrevQuestionsClipped
+	}
+
 	if opts.IncludeReviews {
 		if rev, err := c.RequestReviewsMetrics(ctx, requestID); err == nil {
 			detail.Reviews = &rev
@@ -516,6 +599,12 @@ func mergeRequestReportFrame(prev *RequestReportDetail, detail RequestReportDeta
 	if detail.Reviews == nil && detail.ReviewsError != "" && prev.Reviews != nil {
 		detail.Reviews = prev.Reviews
 		detail.ReviewsStale = true
+	}
+	if !detail.QuestionsLoaded && detail.QuestionsError != "" && prev.QuestionsLoaded {
+		detail.Questions = cloneQuestionMarks(prev.Questions)
+		detail.QuestionsLoaded = true
+		detail.QuestionsClipped = prev.QuestionsClipped
+		detail.QuestionsStale = true
 	}
 	copyDetail := detail
 	return &copyDetail

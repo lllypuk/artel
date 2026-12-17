@@ -7,6 +7,9 @@ Observed failures protected by this acceptance check (not observable via CLI tes
   attention item above it, or when opening/closing the "Время и ревью" report.
 - Rendered "Время и ревью" metrics diverge from artelctl stats request / stats reviews on
   multi-round revmux requests, requests without reviews, or active ongoing requests.
+- "Время и ревью" shows only the summed decision wait, so the owner cannot see when a
+  question was asked, which one is still open, or how long it has been waiting; or the
+  question timeline renders question/option text instead of identifiers and times.
 - Control/escape sequences in untrusted request/question text leak raw ANSI/OSC to the PTY,
   or owner credentials leak into terminal output.
 - Exiting arteltui fails to restore raw TTY termios / alternate screen or interferes with
@@ -661,6 +664,7 @@ sys.exit(0)
                         ),
                     )
                     # Open "Время и ревью" for no-review completed request via 't' and verify CLI parity.
+                    # The request has no decisions, so the question timeline states their absence.
                     want_no_rev_acp_tok = cli_done_req["usage"]["total_tokens"]["total"]
                     screen.send("t")
                     screen.wait_for(
@@ -671,6 +675,8 @@ sys.exit(0)
                             and "Токены revmux (отдельно): — (0 раундов)" in f
                             and "Внешнее ревью: не требуется · раундов: 0" in f
                             and "Работа ACP (без ревью):" in f
+                            and "Вопросов владельцу в этом запросе не задавали." in f
+                            and "• Вопрос" not in f
                         ),
                     )
                     screen.send("\x1b")
@@ -730,6 +736,46 @@ sys.exit(0)
                     screen.wait_for("top attention selected", lambda f: "> [Вопрос] [Бета]" in f)
                     screen.send("\t")
                     screen.wait_for("feed focused", lambda f: "> [" in f and "АКТИВНЫЕ" in f)
+
+                    # Project Beta's active request is waiting for an owner decision. Its
+                    # «Время и ревью» report must mark that question by identifier with its
+                    # wait up to the snapshot and name it as open, without rendering the
+                    # question text, which carries an injected OSC escape.
+                    for _ in range(8):
+                        if "> [Бета] Выбрать формат отчёта Беты" in screen.latest_frame_plain():
+                            break
+                        screen.send("\x1b[B")
+                        time.sleep(0.08)
+                        screen.pump(0.05)
+                    screen.wait_for("beta waiting request selected", lambda f: "> [Бета] Выбрать формат отчёта Беты" in f)
+                    screen.send("\r")
+                    screen.wait_for("beta request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Выбрать формат отчёта Беты" in f)
+                    beta_dec = self.cli("requests", "decisions", "--request", self.beta_ask)["items"][0]
+                    assert beta_dec_id == beta_dec["id"] and not beta_dec.get("answered_at"), beta_dec
+                    screen.send("t")
+                    beta_report = screen.wait_for(
+                        "beta Время и ревью with open question",
+                        lambda f: (
+                            "ВРЕМЯ И РЕВЬЮ" in f
+                            and f"Вопрос {beta_dec_id[:8]}: запрошен" in f
+                            and "→ ответа нет · ожидание" in f
+                            and "(на снимок)" in f
+                            and "Вопросы владельцу: 1 · с ответом 0 · открыто 1" in f
+                            and f"Открыты на снимок" in f
+                            and beta_dec_id[:8] in f.split("Открыты на снимок", 1)[1]
+                        ),
+                    )
+                    assert "Какой формат отчёта использовать" not in beta_report, "question text leaked into report"
+                    assert "Компактный JSON" not in beta_report, "option text leaked into report"
+                    screen.send("\x1b")
+                    screen.wait_for("back from beta report to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Выбрать формат отчёта Беты" in f)
+                    screen.send("\x1b")
+                    screen.wait_for("back to main preserving beta selection", lambda f: "> [Бета] Выбрать формат отчёта Беты" in f)
+                    screen.send("g")
+                    screen.wait_for("top attention selected again", lambda f: "> [Вопрос] [Бета]" in f)
+                    screen.send("\t")
+                    screen.wait_for("feed focused again", lambda f: "> [" in f and "АКТИВНЫЕ" in f)
+
                     # Navigate until Project Alpha's active request is highlighted.
                     for _ in range(5):
                         if "> [Альфа] Реализовать движок обработки" in screen.latest_frame_plain():
@@ -749,6 +795,7 @@ sys.exit(0)
                             "ВРЕМЯ И РЕВЬЮ" in f
                             and "выполняется" in f
                             and "Внешнее ревью: не требуется · раундов: 0" in f
+                            and "Вопросов владельцу в этом запросе не задавали." in f
                         ),
                     )
                     screen.send("\x1b")

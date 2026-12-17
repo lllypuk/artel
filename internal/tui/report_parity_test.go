@@ -30,6 +30,10 @@ const parityOwnerToken = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 //     confirmed owner recovery, card review & rework returns, and 2 revmux rounds.
 //  2. A completed request without reviews (review_required=false, 0 rounds).
 //  3. A legacy/incomplete request (reconciled turn + pre-v21 round with unknown telemetry).
+//  4. Question marks against requests decisions: an answered question placed by
+//     its time before a review round, an open and an answered question with
+//     overlapping waits on a request without mandatory revmux, and an explicit
+//     absence of questions.
 func TestRequestReportRealSQLiteAndHTTPParity(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "artel.sqlite")
@@ -52,6 +56,7 @@ func TestRequestReportRealSQLiteAndHTTPParity(t *testing.T) {
 	revReqID := seedMultiRoundOverlapRequest(t, db, revProjID, base)
 	noRevReqID := seedNoReviewRequest(t, db, plainProjID, base)
 	legacyReqID := seedLegacyIncompleteRequest(t, db, revProjID, base)
+	questionsReqID, answeredID, openID := seedQuestionTimelineRequest(t, db, plainProjID, base)
 
 	srv := httptest.NewUnstartedServer(nil)
 	srv.Config.Handler = api.Protect(parityOwnerToken, srv.Listener.Addr().String(), api.New(t.Context(), st))
@@ -73,7 +78,209 @@ func TestRequestReportRealSQLiteAndHTTPParity(t *testing.T) {
 	t.Run("legacy_incomplete_no_false_zeros", func(t *testing.T) {
 		checkLegacyIncompleteParity(t, srv.URL, client, legacyReqID, base)
 	})
+	t.Run("open_and_answered_questions_without_revmux_cli_parity", func(t *testing.T) {
+		checkQuestionTimelineParity(t, srv.URL, client, questionsReqID, answeredID, openID)
+	})
 }
+
+// localClock renders a timestamp the way the report does, in the local time
+// zone of the terminal.
+func localClock(ts time.Time) string {
+	return ts.Local().Format("15:04:05")
+}
+
+// questionMarkText is the answered-question mark the report must render for a
+// decision served by requests decisions.
+func questionMarkText(dec domain.RequestDecision) string {
+	asked, err := time.Parse(time.RFC3339Nano, dec.CreatedAt)
+	if err != nil {
+		return ""
+	}
+	if dec.AnsweredAt == "" {
+		return fmt.Sprintf("Вопрос %s: запрошен %s → ответа нет", tui.ShortID(dec.ID), localClock(asked))
+	}
+	answered, err := time.Parse(time.RFC3339Nano, dec.AnsweredAt)
+	if err != nil {
+		return ""
+	}
+	wait := answered.Sub(asked).Milliseconds()
+	return fmt.Sprintf("Вопрос %s: запрошен %s → ответ %s · ожидание %s",
+		tui.ShortID(dec.ID), localClock(asked), localClock(answered), tui.FormatReportDurationMS(&wait))
+}
+
+// flatFrame renders a report with every line visible and returns the frame
+// both as lines and with wrapped lines joined.
+func flatFrame(s *tui.State, now time.Time) (flat, plain string) {
+	plain = strings.Join(tui.RenderPlainLines(s, 120, 40, now), "\n")
+	return strings.Join(strings.Fields(plain), " "), plain
+}
+
+func assertFlatContains(t *testing.T, flat, plain, label string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("%s: missing %q in rendered report:\n%s", label, want, plain)
+		}
+	}
+}
+
+func assertFlatAbsent(t *testing.T, flat, plain, label string, texts ...string) {
+	t.Helper()
+	for _, text := range texts {
+		if strings.Contains(flat, text) {
+			t.Fatalf("%s: frame must not contain %q:\n%s", label, text, plain)
+		}
+	}
+}
+
+// assertFlatOrder fails when the markers do not appear in the given order.
+func assertFlatOrder(t *testing.T, flat, plain, label string, markers ...string) {
+	t.Helper()
+	prev := -1
+	for _, marker := range markers {
+		idx := strings.Index(flat, marker)
+		if idx <= prev {
+			t.Fatalf("%s: expected %q after the previous marker (idx=%d prev=%d):\n%s", label, marker, idx, prev, plain)
+		}
+		prev = idx
+	}
+}
+
+// fetchDecisions reads the request decision history the way artelctl does.
+func fetchDecisions(t *testing.T, baseURL, reqID string) []domain.RequestDecision {
+	t.Helper()
+	var page struct {
+		Items []domain.RequestDecision `json:"items"`
+	}
+	fetchOwnerJSON(t, baseURL+"/acp/v1/requests/"+reqID+"/decisions", &page)
+	return page.Items
+}
+
+// checkQuestionTimelineParity verifies on isolated data, for a request without
+// mandatory revmux, that an answered and a still-open question whose waits
+// overlap are each shown with their own wait, that the reported total is the
+// de-overlapped union rather than the sum, and that every figure agrees with
+// stats request and requests decisions.
+func checkQuestionTimelineParity(t *testing.T, baseURL string, client *tui.Client, reqID, answeredID, openID string) {
+	t.Helper()
+	var cliReq store.RequestMetricsReport
+	fetchOwnerJSON(t, baseURL+"/v1/stats/requests/"+reqID, &cliReq)
+	answeredDec, openDec := questionParityDecisions(t, fetchDecisions(t, baseURL, reqID), answeredID, openID)
+	if cliReq.Autonomy.OwnerDecisionsAsked != 2 || cliReq.Autonomy.OwnerDecisionsAnswered != 1 || cliReq.Autonomy.OwnerDecisionsOpenAtEnd != 1 {
+		t.Fatalf("expected one answered and one open decision in CLI counters: %+v", cliReq.Autonomy)
+	}
+
+	rep := client.FetchRequestReport(t.Context(), reqID, "Проект без ревью", "Вопросы без ревью")
+	assertQuestionParityReport(t, &rep, answeredID, openID)
+
+	// The open wait is measured to the snapshot of the report itself. The
+	// daemon computes the total from the same instant, so the two agree.
+	asOf, err := time.Parse(time.RFC3339Nano, rep.Metrics.Window.AsOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	askedOpen, err := time.Parse(time.RFC3339Nano, openDec.CreatedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openWait := asOf.Sub(askedOpen).Milliseconds()
+	// The answered question waits 40s and the open one overlaps it for 20s.
+	sum := (40 * time.Second) + asOf.Sub(askedOpen)
+	wantAnsweredMark := questionMarkText(*answeredDec)
+	wantOpenMark := fmt.Sprintf("Вопрос %s: запрошен %s → ответа нет · ожидание %s (на снимок)",
+		tui.ShortID(openID), localClock(askedOpen), tui.FormatReportDurationMS(&openWait))
+	wantTotal := tui.FormatReportDurationMS(&rep.Metrics.Waits.OwnerDecisionWaitMS)
+	if wantAnsweredMark == "" {
+		t.Fatal("seeded answered decision has no parseable ask and answer times")
+	}
+
+	s := tui.NewState(baseURL)
+	s.Views = append(s.Views, tui.ViewFrame{Kind: tui.ViewRequestReport, Report: &rep})
+	flat, plain := flatFrame(s, asOf)
+	assertFlatContains(t, flat, plain, "question timeline parity mismatch",
+		"Внешнее ревью: не требуется · раундов: 0",
+		fmt.Sprintf("Ожидание: решения %s", wantTotal),
+		"Вопросы владельцу: 2 · с ответом 1 · открыто 1",
+		fmt.Sprintf("Сумма ожиданий %s, но перекрытие 20с учтено один раз — общее ожидание решений %s.",
+			tui.FormatReportDurationMS(int64Ptr(sum.Milliseconds())), wantTotal),
+		fmt.Sprintf("Открыты на снимок %s: %s (ожидание %s)", localClock(asOf), tui.ShortID(openID), tui.FormatReportDurationMS(&openWait)),
+	)
+	// Marks follow the single ACP interval in ask order.
+	assertFlatOrder(t, flat, plain, "question order broken", "Работа ACP (без ревью):", wantAnsweredMark, wantOpenMark)
+	assertFlatAbsent(t, flat, plain, "dialogue text leaked or summed waits reported as the decision wait",
+		parityQuestionMarker, "Вариант", "Ожидание: решения "+tui.FormatReportDurationMS(int64Ptr(sum.Milliseconds())))
+}
+
+// questionParityDecisions returns the seeded answered and open decisions as
+// served by requests decisions.
+func questionParityDecisions(t *testing.T, decisions []domain.RequestDecision, answeredID, openID string) (answered, open *domain.RequestDecision) {
+	t.Helper()
+	for i := range decisions {
+		switch decisions[i].ID {
+		case answeredID:
+			answered = &decisions[i]
+		case openID:
+			open = &decisions[i]
+		}
+	}
+	if answered == nil || open == nil || answered.Choice == "" || answered.AnsweredAt == "" || open.Choice != "" || open.AnsweredAt != "" {
+		t.Fatalf("expected one answered and one open decision: %+v", decisions)
+	}
+	return answered, open
+}
+
+// assertQuestionParityReport checks that the report loaded the request without
+// mandatory revmux together with both decisions, reduced to their identity and
+// recorded answer state.
+func assertQuestionParityReport(t *testing.T, rep *tui.RequestReportDetail, answeredID, openID string) {
+	t.Helper()
+	if rep.MetricsError != "" || rep.ReviewsError != "" || rep.QuestionsError != "" ||
+		!rep.QuestionsLoaded || rep.QuestionsClipped || len(rep.Questions) != 2 {
+		t.Fatalf("unexpected report state: metrics=%q reviews=%q questions=%q loaded=%t clipped=%t marks=%d",
+			rep.MetricsError, rep.ReviewsError, rep.QuestionsError, rep.QuestionsLoaded, rep.QuestionsClipped, len(rep.Questions))
+	}
+	if rep.Reviews.ReviewRequired || rep.Reviews.Revmux.TotalRounds != 0 {
+		t.Fatalf("expected a request without mandatory revmux: required=%t rounds=%d", rep.Reviews.ReviewRequired, rep.Reviews.Revmux.TotalRounds)
+	}
+	byID := map[string]tui.ReportQuestionMark{}
+	for _, m := range rep.Questions {
+		byID[m.ID] = m
+	}
+	answeredMark, openMark := byID[answeredID], byID[openID]
+	if answeredMark.ID == "" || openMark.ID == "" || !answeredMark.Answered || openMark.Answered || openMark.AnsweredAt != "" {
+		t.Fatalf("question marks diverge from requests decisions: %+v", rep.Questions)
+	}
+}
+
+// checkMultiRoundQuestionParity verifies that the answered question of the
+// multi-round request is placed by its ask time between the leading ACP
+// interval and Round 1 and reconciles with the decision wait of the CLI.
+func checkMultiRoundQuestionParity(t *testing.T, baseURL string, s *tui.State, rep *tui.RequestReportDetail, flat, plain, wantDecWait string, now time.Time) {
+	t.Helper()
+	decisions := fetchDecisions(t, baseURL, rep.RequestID)
+	if len(decisions) != 1 || decisions[0].Choice == "" || decisions[0].AnsweredAt == "" {
+		t.Fatalf("expected one answered decision from requests decisions: %+v", decisions)
+	}
+	wantMark := questionMarkText(decisions[0])
+	if wantMark == "" || !strings.Contains(wantMark, "ожидание "+wantDecWait) {
+		t.Fatalf("question mark %q must carry the decision wait of CLI (%s)", wantMark, wantDecWait)
+	}
+	// The question was asked at 2m and answered at 4m, before Round 1 starts
+	// at 5m, so its mark belongs between the leading ACP interval and Round 1.
+	assertFlatOrder(t, flat, plain, "chronological order broken", "До раунда 1 (ACP):", wantMark, "Раунд 1 (hybrid):")
+	if !rep.QuestionsLoaded || rep.QuestionsError != "" || len(rep.Questions) != 1 {
+		t.Fatalf("report must load the single decision as one question mark: loaded=%t err=%q marks=%d",
+			rep.QuestionsLoaded, rep.QuestionsError, len(rep.Questions))
+	}
+	s.Views[len(s.Views)-1].Report = rep
+	questionsFlat, questionsPlain := flatFrame(s, now)
+	assertFlatContains(t, questionsFlat, questionsPlain, "question summary parity mismatch",
+		"Вопросы владельцу: 1 · с ответом 1 · открыто 0",
+		fmt.Sprintf("перекрытий нет, сумма равна общему ожиданию решений %s.", wantDecWait))
+	assertFlatAbsent(t, questionsFlat, questionsPlain, "question or choice text leaked into the report", "Подход?", "owner")
+}
+
+func int64Ptr(v int64) *int64 { return &v }
 
 func checkMultiRoundOverlapParity(t *testing.T, baseURL string, client *tui.Client, revReqID string, base time.Time) {
 	t.Helper()
@@ -133,7 +340,7 @@ func checkMultiRoundOverlapParity(t *testing.T, baseURL string, client *tui.Clie
 	wantBetweenTok := fmt.Sprintf("токены %d (%d/%d ход.)",
 		*betweenIv.Usage.TotalTokens.Total, betweenIv.Usage.TotalTokens.ReportedTurns, betweenIv.Usage.TotalTokens.TotalTurns)
 
-	for _, want := range []string{
+	assertFlatContains(t, flat, plain, "parity mismatch in rendered 120x32 report",
 		fmt.Sprintf("Общий срок: %s", wantLead),
 		fmt.Sprintf("Активно ACP (без перекрытий): %s (сумма ходов: %s) · ходов ACP: %d", wantWall, wantSum, cliReq.Usage.ACPTurns),
 		fmt.Sprintf("Ожидание: решения %s · блокировки %s · объединение (решения ∪ блокировки) %s · пересечение %s",
@@ -155,28 +362,18 @@ func checkMultiRoundOverlapParity(t *testing.T, baseURL string, client *tui.Clie
 			*cliRev.Rounds[1].GatingCount, tui.FormatReportDurationMS(cliRev.Rounds[1].Revmux.DurationMS)),
 		fmt.Sprintf("токены revmux: %d", *cliRev.Rounds[1].Revmux.Tokens),
 		"После раунда 2 (ACP):",
-	} {
-		if !strings.Contains(flat, want) {
-			t.Fatalf("parity mismatch: missing %q in rendered 120x32 report:\n%s", want, plain)
-		}
-	}
+	)
 
-	// Verify strict chronological ordering of intervals and rounds on screen.
-	orderedMarkers := []string{
+	// Verify strict chronological ordering of intervals and rounds on screen,
+	// with the answered question placed by its ask time before Round 1.
+	checkMultiRoundQuestionParity(t, baseURL, s, &rep, flat, plain, wantDecWait, base.Add(12*time.Minute))
+	assertFlatOrder(t, flat, plain, "chronological order broken",
 		"До раунда 1 (ACP):",
 		"Раунд 1 (hybrid):",
 		wantBetweenLine,
 		"Раунд 2 (hybrid-final):",
 		"После раунда 2 (ACP):",
-	}
-	prevIdx := -1
-	for _, marker := range orderedMarkers {
-		idx := strings.Index(flat, marker)
-		if idx <= prevIdx {
-			t.Fatalf("chronological order broken at %q (idx=%d prev=%d):\n%s", marker, idx, prevIdx, plain)
-		}
-		prevIdx = idx
-	}
+	)
 
 	// Also verify ViewRequest summary uses wall_clock_active_ms matching CLI.
 	reqDetail := client.FetchRequestDetail(t.Context(), revReqID, "Проект с ревью")
@@ -204,17 +401,22 @@ func checkNoReviewParity(t *testing.T, baseURL string, client *tui.Client, noRev
 	s.Views = append(s.Views, tui.ViewFrame{Kind: tui.ViewRequestReport, Report: &rep})
 	flat := strings.Join(strings.Fields(strings.Join(tui.RenderPlainLines(s, 120, 30, base.Add(12*time.Minute)), "\n")), " ")
 
-	for _, want := range []string{
+	assertFlatContains(t, flat, flat, "no-review parity mismatch",
 		fmt.Sprintf("Общий срок: %s", tui.FormatReportDurationMS(cliReq.Flow.LeadTimeMS)),
 		fmt.Sprintf("Токены ACP: %d (%d/%d ход.) · Токены revmux (отдельно): — (0 раундов)",
 			*cliReq.Usage.TotalTokens.Total, cliReq.Usage.TotalTokens.ReportedTurns, cliReq.Usage.TotalTokens.TotalTurns),
 		"Внешнее ревью: не требуется · раундов: 0",
 		"Работа ACP (без ревью):",
-	} {
-		if !strings.Contains(flat, want) {
-			t.Fatalf("no-review parity mismatch: missing %q in:\n%s", want, flat)
-		}
+	)
+
+	// A request without decisions states their absence explicitly, matching
+	// the zero decision counters of the CLI, instead of showing nothing.
+	if !rep.QuestionsLoaded || rep.QuestionsError != "" || rep.QuestionsClipped || len(rep.Questions) != 0 || cliReq.Autonomy.OwnerDecisionsAsked != 0 {
+		t.Fatalf("expected a loaded empty question history: loaded=%t err=%q marks=%d cli_asked=%d",
+			rep.QuestionsLoaded, rep.QuestionsError, len(rep.Questions), cliReq.Autonomy.OwnerDecisionsAsked)
 	}
+	assertFlatContains(t, flat, flat, "absence of questions must be stated", "Вопросов владельцу в этом запросе не задавали.")
+	assertFlatAbsent(t, flat, flat, "absent questions must not render marks", "• Вопрос")
 }
 
 func checkLegacyIncompleteParity(t *testing.T, baseURL string, client *tui.Client, legacyReqID string, base time.Time) {
@@ -518,6 +720,51 @@ func seedNoReviewRequest(t *testing.T, db *sql.DB, projID string, base time.Time
 	seedTurn(t, db, projID, reqID, domain.Coordinator, domain.Coordinator, nil, base.Add(5*time.Second), &t1End, nil, nil, 0, &tok1)
 	seedTurn(t, db, projID, reqID, domain.Coordinator, domain.Coordinator, nil, base.Add(30*time.Second), &t2End, nil, nil, 0, &tok2)
 	return reqID
+}
+
+const parityQuestionMarker = "СКРЫТЫЙ_ТЕКСТ_ДЛЯ_ОТЧЁТА"
+
+// seedDecision stores one decision record with distinctive question, option,
+// and recommendation text that must never reach the «Время и ревью» screen.
+func seedDecision(t *testing.T, db *sql.DB, reqID string, asked time.Time, answered *time.Time) string {
+	t.Helper()
+	id := uuid.NewV4().String()
+	dec := domain.RequestDecision{
+		ID: id, RequestID: reqID, Author: domain.Coordinator, Recipient: domain.RequestOwner,
+		Question: "Подход " + parityQuestionMarker, Scope: "UI",
+		Options: []string{"Вариант А", "Вариант Б"}, Recommendation: "Вариант А",
+		CreatedAt: asked.UTC().Format(time.RFC3339Nano),
+	}
+	if answered != nil {
+		dec.Choice = "Вариант Б"
+		dec.AnsweredBy = domain.RequestOwner
+		dec.AnsweredAt = answered.UTC().Format(time.RFC3339Nano)
+	}
+	rec, err := json.Marshal(dec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO request_decisions(id,request_id,record) VALUES(?,?,?)`,
+		id, reqID, string(rec)); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// seedQuestionTimelineRequest seeds an unfinished request without mandatory
+// revmux whose answered question [10s..50s) overlaps a still-open question
+// asked at 30s. The summed waits exceed the de-overlapped decision wait by 20s.
+func seedQuestionTimelineRequest(t *testing.T, db *sql.DB, projID string, base time.Time) (reqID, answeredID, openID string) {
+	t.Helper()
+	started := base.Add(5 * time.Second)
+	reqID = seedRequestRecord(t, db, projID, "Вопросы без ревью", "in_progress", false, &base, &started, nil)
+	turnEnd := base.Add(25 * time.Second)
+	tokens := int64(1500)
+	seedTurn(t, db, projID, reqID, domain.Coordinator, domain.Coordinator, nil, base.Add(5*time.Second), &turnEnd, nil, nil, 0, &tokens)
+	answeredAt := base.Add(50 * time.Second)
+	answeredID = seedDecision(t, db, reqID, base.Add(10*time.Second), &answeredAt)
+	openID = seedDecision(t, db, reqID, base.Add(30*time.Second), nil)
+	return reqID, answeredID, openID
 }
 
 func seedLegacyIncompleteRequest(t *testing.T, db *sql.DB, projID string, base time.Time) string {

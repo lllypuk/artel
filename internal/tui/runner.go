@@ -34,6 +34,7 @@ type detailResult struct {
 	seq                  uint64
 	fetchedMetrics       bool
 	fetchedReviews       bool
+	fetchedQuestions     bool
 	fetchedCards         bool
 	fetchedTask          bool
 	fetchedTransitions   bool
@@ -57,6 +58,7 @@ type pendingDetailAction struct {
 	force                      bool
 	includeMetrics             bool
 	includeReviews             bool
+	includeQuestions           bool
 	includeCards               bool
 	includeTask                bool
 	includeTransitions         bool
@@ -76,6 +78,11 @@ type pendingDetailAction struct {
 	prevReviews                *store.RequestReviewsMetricsReport
 	prevReviewsError           string
 	prevReviewsStale           bool
+	prevQuestions              []ReportQuestionMark
+	prevQuestionsLoaded        bool
+	prevQuestionsError         string
+	prevQuestionsStale         bool
+	prevQuestionsClipped       bool
 	prevCardTitles             map[string]string
 	prevCardsLoaded            bool
 	prevCardsError             string
@@ -131,6 +138,8 @@ type runner struct {
 	reportMetricsErrAfter       map[string]time.Time
 	reportReviewsErrCount       map[string]int
 	reportReviewsErrAfter       map[string]time.Time
+	reportQuestionsErrCount     map[string]int
+	reportQuestionsErrAfter     map[string]time.Time
 	reportLiveAfter             map[string]time.Time
 	cardCompareMetricsErrCount  map[string]int
 	cardCompareMetricsErrAfter  map[string]time.Time
@@ -199,6 +208,8 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 		reportMetricsErrAfter:       make(map[string]time.Time),
 		reportReviewsErrCount:       make(map[string]int),
 		reportReviewsErrAfter:       make(map[string]time.Time),
+		reportQuestionsErrCount:     make(map[string]int),
+		reportQuestionsErrAfter:     make(map[string]time.Time),
 		reportLiveAfter:             make(map[string]time.Time),
 		cardCompareMetricsErrCount:  make(map[string]int),
 		cardCompareMetricsErrAfter:  make(map[string]time.Time),
@@ -399,6 +410,7 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 			next.force = next.force || r.detailPending.force
 			next.includeMetrics = next.includeMetrics || r.detailPending.includeMetrics
 			next.includeReviews = next.includeReviews || r.detailPending.includeReviews
+			next.includeQuestions = next.includeQuestions || r.detailPending.includeQuestions
 			next.includeCards = next.includeCards || r.detailPending.includeCards
 			next.includeTask = next.includeTask || r.detailPending.includeTask
 			next.includeTransitions = next.includeTransitions || r.detailPending.includeTransitions
@@ -497,6 +509,7 @@ func (r *runner) launchRequestReportFetch(detCtx context.Context, seq uint64, ne
 		Force:                      next.force,
 		IncludeMetrics:             next.includeMetrics,
 		IncludeReviews:             next.includeReviews,
+		IncludeQuestions:           next.includeQuestions,
 		PrevMetrics:                cloneMetricsReport(next.prevMetrics),
 		PrevMetricsError:           next.prevMetricsError,
 		PrevMetricsCardsError:      next.prevMetricsCardsError,
@@ -506,15 +519,21 @@ func (r *runner) launchRequestReportFetch(detCtx context.Context, seq uint64, ne
 		PrevReviews:                cloneReviewsReport(next.prevReviews),
 		PrevReviewsError:           next.prevReviewsError,
 		PrevReviewsStale:           next.prevReviewsStale,
+		PrevQuestions:              cloneQuestionMarks(next.prevQuestions),
+		PrevQuestionsLoaded:        next.prevQuestionsLoaded,
+		PrevQuestionsError:         next.prevQuestionsError,
+		PrevQuestionsStale:         next.prevQuestionsStale,
+		PrevQuestionsClipped:       next.prevQuestionsClipped,
 	}
 	go func() {
 		det := r.client.FetchRequestReportWithOptions(detCtx, reqID, pName, goal, opts)
 		select {
 		case r.detailCh <- detailResult{
-			seq:            seq,
-			fetchedMetrics: opts.IncludeMetrics,
-			fetchedReviews: opts.IncludeReviews,
-			report:         &det,
+			seq:              seq,
+			fetchedMetrics:   opts.IncludeMetrics,
+			fetchedReviews:   opts.IncludeReviews,
+			fetchedQuestions: opts.IncludeQuestions,
+			report:           &det,
 		}:
 		case <-detCtx.Done():
 		}
@@ -907,11 +926,25 @@ func reviewsNeedsLivePoll(rep *RequestReportDetail) bool {
 		(rep.Reviews.RequestState != "done" || rep.finalReviewsPending())
 }
 
+// questionsNeedLivePoll reports whether the question history can still change:
+// decisions can only be asked or answered while the request is not done.
+func questionsNeedLivePoll(rep *RequestReportDetail) bool {
+	if rep == nil || !rep.QuestionsLoaded || rep.QuestionsError != "" {
+		return false
+	}
+	if rep.Metrics != nil {
+		return rep.Metrics.Flow.State != "done"
+	}
+	return rep.Reviews != nil && rep.Reviews.RequestState != "done"
+}
+
 func (r *runner) clearReportSchedule(target string) {
 	delete(r.reportMetricsErrCount, target)
 	delete(r.reportMetricsErrAfter, target)
 	delete(r.reportReviewsErrCount, target)
 	delete(r.reportReviewsErrAfter, target)
+	delete(r.reportQuestionsErrCount, target)
+	delete(r.reportQuestionsErrAfter, target)
 	delete(r.reportLiveAfter, target)
 }
 
@@ -934,10 +967,11 @@ func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool)
 	if manual {
 		r.clearReportSchedule(target)
 		r.startDetailFetch(pendingDetailAction{
-			action:         act,
-			force:          true,
-			includeMetrics: true,
-			includeReviews: true,
+			action:           act,
+			force:            true,
+			includeMetrics:   true,
+			includeReviews:   true,
+			includeQuestions: true,
 		})
 		return
 	}
@@ -963,13 +997,23 @@ func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool)
 		reviewsNeedsLivePoll(rep), liveDue,
 		r.reportReviewsErrCount, r.reportReviewsErrAfter, now,
 	)
-	if !wantMetrics && !wantReviews {
+	// Questions explain the decision wait of stats request and follow the same
+	// live cadence while the request is unfinished, but keep their own error
+	// budget so a failing endpoint never rides on another section's retries.
+	wantQuestions := r.wantReportSectionRefresh(
+		target, rep.Loaded, fpChanged,
+		!rep.QuestionsLoaded || rep.QuestionsError != "",
+		questionsNeedLivePoll(rep), liveDue,
+		r.reportQuestionsErrCount, r.reportQuestionsErrAfter, now,
+	)
+	if !wantMetrics && !wantReviews && !wantQuestions {
 		return
 	}
 	r.startDetailFetch(pendingDetailAction{
 		action:                     act,
 		includeMetrics:             wantMetrics,
 		includeReviews:             wantReviews,
+		includeQuestions:           wantQuestions,
 		prevMetrics:                rep.Metrics,
 		prevMetricsError:           rep.MetricsError,
 		prevMetricsCardsError:      rep.MetricsCardsError,
@@ -979,6 +1023,11 @@ func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool)
 		prevReviews:                rep.Reviews,
 		prevReviewsError:           rep.ReviewsError,
 		prevReviewsStale:           rep.ReviewsStale,
+		prevQuestions:              rep.Questions,
+		prevQuestionsLoaded:        rep.QuestionsLoaded,
+		prevQuestionsError:         rep.QuestionsError,
+		prevQuestionsStale:         rep.QuestionsStale,
+		prevQuestionsClipped:       rep.QuestionsClipped,
 	})
 }
 
@@ -1496,8 +1545,8 @@ func (r *runner) recordReportSectionErr(target string, hasErr bool, errCount map
 	errAfter[target] = now.Add(delay)
 }
 
-func (r *runner) recordReportRetryResult(rep *RequestReportDetail, fetchedMetrics, fetchedReviews bool) {
-	if rep == nil || (!fetchedMetrics && !fetchedReviews) {
+func (r *runner) recordReportRetryResult(rep *RequestReportDetail, fetchedMetrics, fetchedReviews, fetchedQuestions bool) {
+	if rep == nil || (!fetchedMetrics && !fetchedReviews && !fetchedQuestions) {
 		return
 	}
 	target := "report:" + rep.RequestID
@@ -1508,9 +1557,21 @@ func (r *runner) recordReportRetryResult(rep *RequestReportDetail, fetchedMetric
 	if fetchedReviews {
 		r.recordReportSectionErr(target, rep.Reviews == nil || rep.ReviewsError != "", r.reportReviewsErrCount, r.reportReviewsErrAfter, now)
 	}
-	liveFetched := (fetchedMetrics && metricsNeedsLivePoll(rep)) || (fetchedReviews && reviewsNeedsLivePoll(rep))
+	if fetchedQuestions {
+		r.recordReportSectionErr(target, !rep.QuestionsLoaded || rep.QuestionsError != "", r.reportQuestionsErrCount, r.reportQuestionsErrAfter, now)
+	}
+	r.updateReportLiveTimer(target, rep, fetchedMetrics, fetchedReviews, fetchedQuestions, now)
+}
+
+// updateReportLiveTimer schedules the next bounded live refresh of a report
+// while any time-dependent section still changes, and stops it once all of
+// them are settled.
+func (r *runner) updateReportLiveTimer(target string, rep *RequestReportDetail, fetchedMetrics, fetchedReviews, fetchedQuestions bool, now time.Time) {
+	liveFetched := (fetchedMetrics && metricsNeedsLivePoll(rep)) ||
+		(fetchedReviews && reviewsNeedsLivePoll(rep)) ||
+		(fetchedQuestions && questionsNeedLivePoll(rep))
 	switch {
-	case !metricsNeedsLivePoll(rep) && !reviewsNeedsLivePoll(rep):
+	case !metricsNeedsLivePoll(rep) && !reviewsNeedsLivePoll(rep) && !questionsNeedLivePoll(rep):
 		delete(r.reportLiveAfter, target)
 	case liveFetched || r.reportLiveAfter[target].IsZero():
 		r.reportLiveAfter[target] = now.Add(r.reportLiveInterval)
@@ -1627,6 +1688,7 @@ func (r *runner) needsTrackingPrune() bool {
 		len(r.requestLiveAfter),
 		len(r.reportMetricsErrCount),
 		len(r.reportReviewsErrCount),
+		len(r.reportQuestionsErrCount),
 		len(r.reportLiveAfter),
 		len(r.cardCompareMetricsErrCount),
 		len(r.cardCompareCardsErrCount),
@@ -1673,6 +1735,8 @@ func (r *runner) pruneTrackingMaps(keepTarget string) {
 	r.reportMetricsErrAfter = pruneMap(r.reportMetricsErrAfter, keepTarget)
 	r.reportReviewsErrCount = pruneMap(r.reportReviewsErrCount, keepTarget)
 	r.reportReviewsErrAfter = pruneMap(r.reportReviewsErrAfter, keepTarget)
+	r.reportQuestionsErrCount = pruneMap(r.reportQuestionsErrCount, keepTarget)
+	r.reportQuestionsErrAfter = pruneMap(r.reportQuestionsErrAfter, keepTarget)
 	r.reportLiveAfter = pruneMap(r.reportLiveAfter, keepTarget)
 	r.cardCompareMetricsErrCount = pruneMap(r.cardCompareMetricsErrCount, keepTarget)
 	r.cardCompareMetricsErrAfter = pruneMap(r.cardCompareMetricsErrAfter, keepTarget)
@@ -1737,7 +1801,7 @@ func (r *runner) handleDetailResult(det detailResult) error {
 	}
 	if det.report != nil {
 		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
-		r.recordReportRetryResult(det.report, det.fetchedMetrics, det.fetchedReviews)
+		r.recordReportRetryResult(det.report, det.fetchedMetrics, det.fetchedReviews, det.fetchedQuestions)
 		r.state.ApplyRequestReport(*det.report)
 	}
 	if det.cardCompare != nil {
@@ -1802,6 +1866,7 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 			force:              action.View == ViewAttention,
 			includeMetrics:     action.View != ViewCardHistory,
 			includeReviews:     action.View == ViewRequestReport || action.View == ViewAgentCompare || action.View == ViewRequestAcceptance,
+			includeQuestions:   action.View == ViewRequestReport,
 			includeCards:       action.View == ViewCardCompare,
 			includeTask:        action.View == ViewCardHistory,
 			includeTransitions: action.View == ViewCardHistory,
