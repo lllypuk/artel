@@ -311,7 +311,7 @@ func TestMissingModelOptionClassificationAndExclusions(t *testing.T) {
 		{name: "malformed-duplicate-group-ids", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
 		{name: "malformed-nested-group-child", wantFailure: FailureConfig, wantErrSubstr: "value is unavailable"},
 		{name: "model-value-unavailable", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
-		{name: "model-category-value-unavailable", wantFailure: FailureConfig, wantErrSubstr: "configured engine value is unavailable"},
+		{name: "model-category-value-unavailable", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "unusable-model-id-boolean", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "unusable-model-category-boolean", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},
 		{name: "unusable-model-empty-options", wantFailure: FailureConfig, wantErrSubstr: "configured model value is unavailable"},

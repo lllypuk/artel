@@ -267,20 +267,25 @@ func safeOptionLabel(id, fallback string) string {
 }
 
 func resolveModelOptionID(opts []option) (string, error) {
-	modelID := "model"
+	modelID := ""
 	foundCategory := false
 	for _, opt := range opts {
-		if opt.Category == "model" {
-			if foundCategory {
-				return "", errors.New("ambiguous model selection option in ACP configOptions")
-			}
-			foundCategory = true
-			if opt.Type == "select" {
-				modelID = opt.ID
-			}
+		if opt.Category != "model" {
+			continue
 		}
+		if foundCategory {
+			return "", errors.New("ambiguous model selection option in ACP configOptions")
+		}
+		foundCategory = true
+		if opt.ID == "" || opt.Type != "select" {
+			return "", errors.New("configured model value is unavailable")
+		}
+		modelID = opt.ID
 	}
-	return modelID, nil
+	if foundCategory {
+		return modelID, nil
+	}
+	return "model", nil
 }
 
 func (s session) matches(want desiredOption, selected bool) bool {
@@ -305,7 +310,7 @@ func buildDesiredOptions(modelID string, p Profile) ([]desiredOption, error) {
 	desired = append(desired, desiredOption{
 		id:    modelID,
 		value: p.Model,
-		label: safeOptionLabel(modelID, "model"),
+		label: "model",
 	})
 	seen := map[string]struct{}{modelID: {}}
 	if p.Level != nil {
@@ -365,6 +370,13 @@ func (c *rpc) configure(s session, p Profile) error {
 			return err
 		}
 		s.Options = updated.Options
+		updatedModelID, err := resolveModelOptionID(s.Options)
+		if err != nil {
+			return err
+		}
+		if updatedModelID != modelID {
+			return errors.New("adapter did not confirm configured model")
+		}
 		for _, previous := range desired[:i+1] {
 			if !s.matches(previous, true) {
 				return fmt.Errorf("adapter did not confirm configured %s", previous.label)

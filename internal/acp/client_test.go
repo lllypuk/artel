@@ -232,6 +232,32 @@ def config_options():
             "currentValue": "default",
             "options": [{"value": "default", "name": "Default"}],
         }]
+    if scenario == "untrusted-alnum-model-id":
+        return [{
+            "id": "SECRET_CANARY_123",
+            "category": "model",
+            "type": "select",
+            "currentValue": "default",
+            "options": [{"value": "default", "name": "Default"}],
+        }]
+    if scenario == "untrusted-alnum-model-id-unconfirmed":
+        return [{
+            "id": "SECRET_CANARY_123",
+            "category": "model",
+            "type": "select",
+            "currentValue": "default",
+            "options": [{"value": "default", "name": "Default"}, {"value": "sonnet[1m]", "name": "Sonnet 1M"}],
+        }]
+    if scenario == "explicit-category-empty-id-with-fallback":
+        return [
+            {"id": "", "category": "model", "type": "select", "currentValue": "default", "options": [{"value": "default"}, {"value": "sonnet[1m]"}]},
+            {"id": "model", "type": "select", "currentValue": current_model, "options": [{"value": "default"}, {"value": "sonnet[1m]"}]},
+        ]
+    if scenario == "explicit-category-boolean-with-fallback":
+        return [
+            {"id": "engine", "category": "model", "type": "boolean", "currentValue": True},
+            {"id": "model", "type": "select", "currentValue": current_model, "options": [{"value": "default"}, {"value": "sonnet[1m]"}]},
+        ]
     if scenario == "duplicate-model-category":
         return [
             {"id": "m1", "category": "model", "type": "select", "currentValue": "default", "options": [{"value": "default"}, {"value": "sonnet[1m]"}]},
@@ -310,8 +336,8 @@ for line in sys.stdin:
     elif m == "session/set_config_option":
         cid = req["params"]["configId"]
         val = req["params"]["value"]
-        if cid in ("model", "engine"):
-            if scenario != "substitute-model":
+        if cid in ("model", "engine", "SECRET_CANARY_123"):
+            if scenario not in ("substitute-model", "untrusted-alnum-model-id-unconfirmed"):
                 current_model = val
         elif cid == "thought_level":
             current_level = val
@@ -319,10 +345,39 @@ for line in sys.stdin:
             if scenario == "mode-resets-model":
                 current_mode = val
                 current_model = "default"
+            elif scenario == "mode-shifts-model-category":
+                current_mode = val
+                opts = config_options()
+                for opt in opts:
+                    if opt["id"] == "model":
+                        opt.pop("category", None)
+                opts.append({
+                    "id": "engine",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "default",
+                    "options": [{"value": "default"}, {"value": "sonnet[1m]"}],
+                })
+                send({"id": req["id"], "result": {"configOptions": opts}})
+                continue
+            elif scenario == "mode-adds-duplicate-model-category":
+                current_mode = val
+                opts = config_options()
+                opts.append({
+                    "id": "engine",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "default",
+                    "options": [{"value": "default"}, {"value": "sonnet[1m]"}],
+                })
+                send({"id": req["id"], "result": {"configOptions": opts}})
+                continue
             elif scenario != "unconfirmed-mode":
                 current_mode = val
         send({"id": req["id"], "result": {"configOptions": config_options()}})
     elif m == "session/prompt":
+        from pathlib import Path
+        Path("fixture-prompted").touch()
         send({"id": req["id"], "result": {"stopReason": "end_turn"}})
 `
 
@@ -444,6 +499,38 @@ func TestClaudeCapabilityNegotiationAndDiagnostics(t *testing.T) {
 			wantErrSubstr: "adapter did not confirm configured model",
 		},
 		{
+			name:          "mode-option-shifts-model-category-to-another-id",
+			scenario:      "mode-shifts-model-category",
+			model:         "sonnet[1m]",
+			level:         &Level{ID: "thought_level", Value: "high"},
+			options:       []Option{{ID: "mode", Value: "dontAsk"}},
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "adapter did not confirm configured model",
+		},
+		{
+			name:          "mode-option-adds-duplicate-model-category",
+			scenario:      "mode-adds-duplicate-model-category",
+			model:         "sonnet[1m]",
+			level:         &Level{ID: "thought_level", Value: "high"},
+			options:       []Option{{ID: "mode", Value: "dontAsk"}},
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "ambiguous model selection option",
+		},
+		{
+			name:          "explicit-category-empty-id-does-not-fall-back-to-model-id",
+			scenario:      "explicit-category-empty-id-with-fallback",
+			model:         "sonnet[1m]",
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "configured model value is unavailable",
+		},
+		{
+			name:          "explicit-category-boolean-does-not-fall-back-to-model-id",
+			scenario:      "explicit-category-boolean-with-fallback",
+			model:         "sonnet[1m]",
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "configured model value is unavailable",
+		},
+		{
 			name:          "option-collides-with-category-model-id",
 			scenario:      "option-collides-category-model",
 			model:         "sonnet[1m]",
@@ -458,6 +545,22 @@ func TestClaudeCapabilityNegotiationAndDiagnostics(t *testing.T) {
 			wantFailure:   FailureConfig,
 			wantErrSubstr: "configured model value is unavailable",
 			forbidSubstr:  "secret-canary-id",
+		},
+		{
+			name:          "untrusted-alnum-adapter-model-id-never-leaks-on-unavailable",
+			scenario:      "untrusted-alnum-model-id",
+			model:         "sonnet[1m]",
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "configured model value is unavailable",
+			forbidSubstr:  "SECRET_CANARY_123",
+		},
+		{
+			name:          "untrusted-alnum-adapter-model-id-never-leaks-on-unconfirmed",
+			scenario:      "untrusted-alnum-model-id-unconfirmed",
+			model:         "sonnet[1m]",
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "adapter did not confirm configured model",
+			forbidSubstr:  "SECRET_CANARY_123",
 		},
 		{
 			name:          "duplicate-model-category-rejected",
@@ -511,6 +614,9 @@ func TestClaudeCapabilityNegotiationAndDiagnostics(t *testing.T) {
 			}
 			if beforePromptCalled || obs.PromptStarted {
 				t.Fatalf("expected failure strictly before prompt: beforePrompt=%v promptStarted=%v", beforePromptCalled, obs.PromptStarted)
+			}
+			if _, statErr := os.Stat(filepath.Join(turn.Workspace, "fixture-prompted")); !os.IsNotExist(statErr) {
+				t.Fatalf("adapter unexpectedly received session/prompt for %s", tc.name)
 			}
 			if obs.SetupRetryable || obs.SetupMissingModelOption {
 				t.Fatalf("expected non-retryable failure, got obs=%+v", obs)
