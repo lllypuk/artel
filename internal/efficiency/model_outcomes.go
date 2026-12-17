@@ -96,7 +96,7 @@ func mergeAgentGroups(groups []AgentGroupStats) []AgentGroupStats {
 			continue
 		}
 		acc.Usage = mergeUsage(acc.Usage, g.Usage)
-		acc.Effort = mergeEffort(acc.Effort, g.Effort, false)
+		acc.Effort = mergeGroupEffort(acc.Effort, g.Effort, false)
 		acc.Reliability = mergeReliability(acc.Reliability, g.Reliability)
 		acc.ReliabilityExported = acc.ReliabilityExported && g.ReliabilityExported
 	}

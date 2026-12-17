@@ -88,69 +88,203 @@ func loadedUsage(t *testing.T, usage map[string]any) efficiency.UsageMetrics {
 	return ds.Artifacts[0].Request.Usage
 }
 
-// TestRound5UnknownDurationSurvivesMerges covers bugs+impl-2: the duration of
-// a group is known for one of its two turns, the two turns are saved as two
-// windows of one request, and the group is then merged with another request.
-// The visible failure is «1 мин 0 с» shown as the active time of the group
-// with no mark: merging the windows discards the turn counts that carried the
-// unknown duration.
+// rawGroupWithEffort is rawGroup with the given effort section, or without
+// any when effort is nil.
+func rawGroupWithEffort(model string, effort map[string]any) map[string]any {
+	if effort == nil {
+		return rawGroup(model, nil)
+	}
+	return rawGroup(model, map[string]any{"effort": effort})
+}
+
+// TestRound5UnknownDurationSurvivesMerges covers bugs+impl-2: a group with
+// turns of unknown duration, saved as two windows of one request and then
+// merged with another request. The visible failure is «1 мин 0 с» shown as
+// the active time of the group with no mark, and «без пересечений» for turns
+// of two different requests: merging the windows clears the turn counts that
+// carried the unknown duration, and the cleared effort then passes for
+// one without activity.
 func TestRound5UnknownDurationSurvivesMerges(t *testing.T) {
 	const (
 		splitRequest = "94949494-1111-4111-8111-111111111111"
 		otherRequest = "94949494-2222-4222-8222-222222222222"
+		mark         = " (известно не для всех ходов)"
 	)
+	// The second request, where there is one, adds a measured turn of a minute.
+	oneMinute, twoMinutes := int64Ptr(60000), int64Ptr(120000)
 	for _, tc := range []struct {
-		name       string
-		otherTurns bool
-		wantMS     int64
-		wantText   string
+		name         string
+		early, late  map[string]any // effort of the group in the two windows of the request; nil leaves the section out
+		otherRequest bool           // a second request of the same model with one measured turn
+		wantMS       *int64         // nil: no duration of the group is known at all
+		wantText     string
 	}{
-		{"windows_of_one_request", false, 60000, "1 мин 0 с"},
-		{"then_merged_with_another_request", true, 90000, "1 мин 30 с"},
+		{"measured_then_unknown_window", rawEffort(60000), nil, false, oneMinute, "1 мин 0 с"},
+		{"unknown_in_both_windows", nil, nil, false, nil, ""},
+		{"unknown_in_both_windows_then_measured_request", nil, nil, true, oneMinute, "1 мин 0 с"},
+		{"measured_window_then_another_request", rawEffort(60000), nil, true, twoMinutes, "2 мин 0 с"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			// The turn of the first window has a known duration of one minute.
 			writeRaw(t, dir, "early.json", rawRequest(splitRequest, map[string]any{
 				"window": rawWindow("2026-12-14T11:00:00Z", nil, nil),
 				"flow":   map[string]any{"state": "in_progress"},
 				"usage":  rawUsage(),
-				"agents": []any{rawGroup("M", map[string]any{"effort": rawEffort(60000)})},
+				"agents": []any{rawGroupWithEffort("M", tc.early)},
 			}))
-			// The turn of the second window has no effort section.
 			writeRaw(t, dir, "late.json", rawRequest(splitRequest, map[string]any{
 				"window": rawWindow("2026-12-14T12:00:00Z", "2026-12-14T11:00:00Z", "2026-12-14T12:00:00Z"),
 				"flow":   map[string]any{"state": "done"},
 				"usage":  rawUsage(),
-				"agents": []any{rawGroup("M", nil)},
+				"agents": []any{rawGroupWithEffort("M", tc.late)},
 			}))
-			if tc.otherTurns {
+			if tc.otherRequest {
 				writeRaw(t, dir, "other.json", rawRequest(otherRequest, map[string]any{
 					"flow":   map[string]any{"state": "done"},
 					"usage":  rawUsage(),
-					"agents": []any{rawGroup("M", map[string]any{"effort": rawEffort(30000)})},
+					"agents": []any{rawGroup("M", map[string]any{"effort": rawEffort(60000)})},
 				}))
 			}
 			rep := loadAndAnalyzeDir(t, dir)
 			if len(rep.Models) != 1 {
 				t.Fatalf("expected one model group: %+v", rep.Models)
 			}
-			e := rep.Models[0].Effort
-			if e.TotalMS == nil || *e.TotalMS != tc.wantMS || !e.DurationIncomplete || e.KnownDurationTurns != nil || e.UnknownDurationTurns != nil {
-				t.Fatalf("the unknown duration must stay marked once the turn counts are discarded: %+v", e)
+			m := rep.Models[0]
+			e := m.Effort
+			wantTurns, wantRequests := 2, 1
+			if tc.otherRequest {
+				wantTurns, wantRequests = 3, 2
 			}
-			const mark = " (известно не для всех ходов)"
+			if m.Usage.ACPTurns != wantTurns || m.Requests.Count != wantRequests {
+				t.Fatalf("the group must keep every observed turn: turns=%d requests=%d", m.Usage.ACPTurns, m.Requests.Count)
+			}
+			// The fact of the unknown duration outlives the cleared counts,
+			// also while no duration is known at all. The turns belong to
+			// different requests, so their overlap-free time is unknown.
+			if !e.DurationIncomplete || e.WallClockActiveMS != nil || e.KnownDurationTurns != nil || e.UnknownDurationTurns != nil {
+				t.Fatalf("the unknown duration must stay marked and no overlap-free time derived: %+v", e)
+			}
+			if !sameInt64Ptr(e.TotalMS, tc.wantMS) {
+				t.Fatalf("total_ms=%v, want %v", e.TotalMS, tc.wantMS)
+			}
+			rawJSONContains(t, rep, `"duration_incomplete": true`)
+
 			text, md := efficiency.FormatText(rep), efficiency.FormatMarkdown(rep)
-			// Sections 4 and 5 print the same duration of the group; both mark it.
-			assertContainsAll(t, "text", modelTextBlock(sectionText(text, modelSectionHeading), rawLabel),
-				"активное время: "+tc.wantText+mark)
+			block := modelTextBlock(sectionText(text, modelSectionHeading), rawLabel)
+			if tc.wantMS == nil {
+				assertContainsAll(t, "text", block, "активное время: нет данных\n")
+				assertContainsAll(t, "markdown", markdownSection(md, "5"), "| нет данных |")
+				return
+			}
+			// Sections 4 and 5 print the same duration of the group; both
+			// mark it, and neither shows an overlap-free time.
+			assertContainsAll(t, "text", block, "активное время: "+tc.wantText+mark+"\n")
 			assertContainsAll(t, "text", sectionText(text, "4. Вклад моделей, адаптеров и профилей"),
 				"effort="+tc.wantText+mark+", стоимость=")
 			assertContainsAll(t, "markdown", markdownSection(md, "4"), "| "+tc.wantText+mark+" |")
 			assertContainsAll(t, "markdown", markdownSection(md, "5"), "| "+tc.wantText+mark+" |")
-			rawJSONContains(t, rep, `"duration_incomplete": true`)
+			assertLacksAll(t, "text", block, "без пересечений")
 		})
 	}
+}
+
+// TestRound5GroupMillisecondsWithoutTurnCountsAreKept covers the second case
+// of the coordinator's check on a8c91a82: a saved group whose effort states
+// milliseconds and no count of turns with a known duration. The visible
+// failure is «активное время: 0 мс» for a turn that the report says took a
+// minute. The milliseconds are kept, and no coverage of turns is derived
+// from them.
+func TestRound5GroupMillisecondsWithoutTurnCountsAreKept(t *testing.T) {
+	t.Run("single_request", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			effort map[string]any
+			want   string
+		}{
+			{"milliseconds_only", map[string]any{"claimed_turns": 1, "total_ms": 60000}, "1 мин 0 с"},
+			{"explicit_zero_milliseconds", map[string]any{"claimed_turns": 1, "total_ms": 0}, "0 мс"},
+			{"count_of_unknown_turns_only", map[string]any{"claimed_turns": 1, "total_ms": 60000, "unknown_duration_turns": 0}, "1 мин 0 с"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeRaw(t, dir, "request.json", rawRequest(rawFirst, map[string]any{"agents": []any{rawGroup("M", map[string]any{"effort": tc.effort})}}))
+				rep := loadAndAnalyzeDir(t, dir)
+				// No count of known durations, and no incompleteness, is
+				// derived from the milliseconds.
+				if e := rep.Models[0].Effort; e.TotalMS == nil || e.KnownDurationTurns != nil || e.DurationIncomplete {
+					t.Fatalf("the stated milliseconds are kept without a derived coverage: %+v", e)
+				}
+				assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel),
+					"запросов: 1, ходов: 1, активное время: "+tc.want+"\n")
+				assertContainsAll(t, "markdown", markdownSection(efficiency.FormatMarkdown(rep), "5"), "| "+rawLabel+" | 1 | 1 | "+tc.want+" |")
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		other    map[string]any // effort of the turn of a second request of the model; nil leaves the section out
+		wantMS   int64
+		wantText string
+	}{
+		{"then_a_measured_turn", map[string]any{"claimed_turns": 1, "overlapping_turns": 1, "known_duration_turns": 1, "total_ms": 30000}, 90000, "1 мин 30 с\n"},
+		{"then_a_turn_without_effort", nil, 60000, "1 мин 0 с (известно не для всех ходов)\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRaw(t, dir, "a-milliseconds.json", rawRequest(rawFirst, map[string]any{
+				"agents": []any{rawGroup("M", map[string]any{"effort": map[string]any{"claimed_turns": 1, "total_ms": 60000}})},
+			}))
+			writeRaw(t, dir, "b-other.json", rawRequest(rawSecond, map[string]any{"agents": []any{rawGroupWithEffort("M", tc.other)}}))
+			rep := loadAndAnalyzeDir(t, dir)
+			if e := rep.Models[0].Effort; e.TotalMS == nil || *e.TotalMS != tc.wantMS {
+				t.Fatalf("total_ms=%v, want %d: %+v", e.TotalMS, tc.wantMS, e)
+			}
+			assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel),
+				"активное время: "+tc.wantText)
+		})
+	}
+
+	// Every merge of saved groups keeps such milliseconds: across the windows
+	// of one request and across the cards of a request.
+	halfMinute := map[string]any{"claimed_turns": 1, "total_ms": 30000}
+	t.Run("in_two_windows_of_one_request", func(t *testing.T) {
+		dir := t.TempDir()
+		for name, window := range map[string]map[string]any{
+			"early.json": rawWindow("2026-12-14T11:00:00Z", nil, nil),
+			"late.json":  rawWindow("2026-12-14T12:00:00Z", "2026-12-14T11:00:00Z", "2026-12-14T12:00:00Z"),
+		} {
+			writeRaw(t, dir, name, rawRequest(rawFirst, map[string]any{"window": window, "usage": rawUsage(), "agents": []any{rawGroup("M", map[string]any{"effort": halfMinute})}}))
+		}
+		rep := loadAndAnalyzeDir(t, dir)
+		if e := rep.Models[0].Effort; e.TotalMS == nil || *e.TotalMS != 60000 || e.KnownDurationTurns != nil {
+			t.Fatalf("the milliseconds of both windows are kept without a derived count: %+v", e)
+		}
+		assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel), "активное время: 1 мин 0 с\n")
+	})
+
+	t.Run("across_two_cards", func(t *testing.T) {
+		dir := t.TempDir()
+		// Written as raw JSON: the Go wire type states every turn count, so
+		// a typed fixture cannot leave the counts out.
+		card := func(cardID string) map[string]any {
+			return map[string]any{
+				"project_id": rawProject, "request_id": rawFirst, "card_id": cardID,
+				"window":  map[string]any{"as_of": "2026-12-14T12:00:00Z", "from": nil, "to": nil},
+				"flow":    map[string]any{"state": "done", "depends_on": []any{}},
+				"quality": map[string]any{"rework_returns": 0},
+				"usage":   rawUsage(),
+				"agents":  []any{rawGroup("M", map[string]any{"effort": halfMinute})},
+			}
+		}
+		writeRaw(t, dir, "card-0.json", card("95959595-aaaa-4aaa-8aaa-95959595aaaa"))
+		writeRaw(t, dir, "card-1.json", card("95959595-bbbb-4bbb-8bbb-95959595bbbb"))
+		rep := loadAndAnalyzeDir(t, dir)
+		if e := rep.Models[0].Effort; e.TotalMS == nil || *e.TotalMS != 60000 || e.KnownDurationTurns != nil {
+			t.Fatalf("the milliseconds of both cards are kept without a derived count: %+v", e)
+		}
+		assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel), "активное время: 1 мин 0 с\n")
+	})
 }
 
 // TestRound5SnapshotOutcomeIgnoresBundleAnnotation covers docs+tests-1: one

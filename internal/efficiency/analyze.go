@@ -1900,7 +1900,7 @@ func (s *analysisState) aggregateModels(report *AnalysisReport) {
 			keys = append(keys, k)
 		}
 		item.breakdown.Usage = mergeUsage(item.breakdown.Usage, g.Usage)
-		item.breakdown.Effort = mergeEffort(item.breakdown.Effort, g.Effort, false)
+		item.breakdown.Effort = mergeGroupEffort(item.breakdown.Effort, g.Effort, false)
 		item.breakdown.Reliability = mergeReliability(item.breakdown.Reliability, g.Reliability)
 		item.reliabilityExported = item.reliabilityExported && g.ReliabilityExported
 

@@ -395,9 +395,9 @@ func makeAgentValueKey(k AgentGroupKey) agentValueKey {
 
 // mergeRequestAgentsAcrossDisjointSlices merges AgentGroupStats belonging to
 // the same (role, adapter, profile, model, level) within one request's disjoint
-// chronological windows using mergeEffort(..., true) so clipped milliseconds
-// (including WallClockActiveMS) add cleanly while straddle-sensitive turn
-// counts are nulled rather than double-counted.
+// chronological windows using mergeGroupEffort(..., true) so clipped
+// milliseconds (including WallClockActiveMS) add cleanly while
+// straddle-sensitive turn counts are nulled rather than double-counted.
 func mergeRequestAgentsAcrossDisjointSlices(slices []*RequestMetricsReport) []AgentGroupStats {
 	byKey := make(map[agentValueKey]*AgentGroupStats)
 	var order []agentValueKey
@@ -413,7 +413,7 @@ func mergeRequestAgentsAcrossDisjointSlices(slices []*RequestMetricsReport) []Ag
 				continue
 			}
 			acc.Usage = mergeUsage(acc.Usage, g.Usage)
-			acc.Effort = mergeEffort(acc.Effort, g.Effort, true)
+			acc.Effort = mergeGroupEffort(acc.Effort, g.Effort, true)
 			acc.Reliability = mergeReliability(acc.Reliability, g.Reliability)
 			acc.ReliabilityExported = acc.ReliabilityExported && g.ReliabilityExported
 		}

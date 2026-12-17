@@ -869,7 +869,7 @@ func formatTotalComposition(m ModelBreakdown) string {
 
 // formatEffortDuration renders the summed duration of turns and marks it
 // where it is known for only some of them: with the count of turns where the
-// merge kept it, otherwise as a fact without a denominator.
+// merges kept both counts, otherwise as a fact without a denominator.
 func formatEffortDuration(e EffortMetric) string {
 	s := formatOptionalDurationMS(e.TotalMS)
 	if e.TotalMS == nil {
@@ -877,9 +877,11 @@ func formatEffortDuration(e EffortMetric) string {
 	}
 	known, unknown := intPtrVal(e.KnownDurationTurns), intPtrVal(e.UnknownDurationTurns)
 	switch {
-	case unknown > 0:
+	case unknown > 0 && e.KnownDurationTurns != nil:
 		s += fmt.Sprintf(" (известно для %d из %d ходов)", known, known+unknown)
-	case e.DurationIncomplete:
+	case e.DurationIncomplete || unknown > 0:
+		// The counts were cleared by a merge, or a report stated
+		// milliseconds without them: the fact stays, no share is derived.
 		s += " (известно не для всех ходов)"
 	}
 	return s

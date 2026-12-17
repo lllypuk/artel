@@ -56,9 +56,10 @@ type EffortMetric struct {
 	PromptMS                     *int64 `json:"prompt_ms"`
 	WallClockActiveMS            *int64 `json:"wall_clock_active_ms"`
 	NonAdditiveTurnCountsUnknown bool   `json:"non_additive_turn_counts_unknown,omitempty"`
-	// DurationIncomplete is set by a merge: the summed durations leave out
-	// turns whose duration is unknown, and the turn counts that would say
-	// how many were discarded or are no longer exact.
+	// DurationIncomplete is set by a merge in which a merged effort had turns
+	// of unknown duration. It is what carries the fact once a merge clears
+	// the turn counts that would say how many, also while the summed duration
+	// is still unknown. It is printed where a duration is summed.
 	DurationIncomplete bool `json:"duration_incomplete,omitempty"`
 }
 
