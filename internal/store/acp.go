@@ -168,6 +168,42 @@ func upgradeACPTurnsRecoveryModeCheckTx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+func upgradeACPTurnsAdapterCheckTx(ctx context.Context, tx *sql.Tx) error {
+	var tableSQL string
+	err := tx.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type='table' AND name='acp_turns'").Scan(&tableSQL)
+	if err != nil {
+		return fmt.Errorf("inspect acp_turns schema: %w", err)
+	}
+	if strings.Contains(tableSQL, "'claude'") {
+		return nil
+	}
+	for _, stmt := range []string{
+		"ALTER TABLE acp_turns ADD COLUMN adapter_v24 TEXT CHECK(adapter_v24 IS NULL OR adapter_v24 IN ('codex','agy','pi','claude'))",
+		"UPDATE acp_turns SET adapter_v24 = adapter",
+		"ALTER TABLE acp_turns DROP COLUMN adapter",
+		"ALTER TABLE acp_turns RENAME COLUMN adapter_v24 TO adapter",
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("upgrade acp_turns adapter constraint: %w", err)
+		}
+	}
+	return nil
+}
+
+func migrateACPClaudeAdapter(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 24 {
+		if err := upgradeACPTurnsAdapterCheckTx(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=24;"); err != nil {
+			return fmt.Errorf("upgrade ACP adapter schema: %w", err)
+		}
+	}
+	return requireSchemaQueries(ctx, tx, []string{
+		"SELECT claim_id,adapter FROM acp_turns LIMIT 0",
+	}, "invalid ACP adapter schema")
+}
+
 func migrateACPModelOptionRecovery(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 22 {
 		ok, err := hasColumn(ctx, tx, "acp_assignments", "setup_missing_model_retries")

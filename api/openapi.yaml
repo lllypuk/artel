@@ -2361,7 +2361,7 @@ paths:
         - {name: request_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
         - {name: card_id, in: query, schema: {$ref: '#/components/schemas/UUID'}}
         - {name: role, in: query, schema: {type: string, enum: [coordinator, developer]}}
-        - {name: adapter, in: query, schema: {type: string, enum: [codex, agy, pi, unknown]}}
+        - {name: adapter, in: query, schema: {type: string, enum: [codex, agy, pi, claude, unknown]}}
         - {name: profile_key, in: query, schema: {type: string, minLength: 1, maxLength: 256}, description: Exact opaque profile_key from a group or "unknown" for turns without a profile key.}
         - {name: model, in: query, schema: {type: string, minLength: 1, maxLength: 256}, description: Exact configured model string or "unknown" for turns without a configured model.}
         - {$ref: '#/components/parameters/StatsFrom'}

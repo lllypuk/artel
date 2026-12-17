@@ -628,3 +628,88 @@ func TestACPTurnsOpaqueSessionDigestAndExtremeFiniteCost(t *testing.T) {
 	})
 	assertTurnCost(t, "large2", tLarge2.Usage.Cost, 5e299, "USD", true)
 }
+
+func TestV23ToV24ACPClaudeAdapterMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v23.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := workBoard{t, s, ""}
+	p, _ := seed(t, s)
+	b.project = p.ID
+	r := b.create()
+
+	tCodex := runUsageTurn(b, r, "s-codex", "", false, ACPTurnFinish{Adapter: strPtr("codex"), AdapterVersion: strPtr("2.13.0"), StopReason: strPtr("end_turn"), PromptFinished: true})
+	tAgy := runUsageTurn(b, r, "s-agy", "", false, ACPTurnFinish{Adapter: strPtr("agy"), AdapterVersion: strPtr("1.5.28"), StopReason: strPtr("end_turn"), PromptFinished: true})
+	tPi := runUsageTurn(b, r, "s-pi", "", false, ACPTurnFinish{Adapter: strPtr("pi"), AdapterVersion: strPtr("0.1.9"), StopReason: strPtr("end_turn"), PromptFinished: true})
+	tUnknown := runUsageTurn(b, r, "s-unknown", "", false, ACPTurnFinish{StopReason: strPtr("end_turn"), PromptFinished: true})
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an existing v23 database with the legacy 3-adapter CHECK constraint.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		"ALTER TABLE acp_turns ADD COLUMN adapter_v23 TEXT CHECK(adapter_v23 IS NULL OR adapter_v23 IN ('codex','agy','pi'))",
+		"UPDATE acp_turns SET adapter_v23 = adapter",
+		"ALTER TABLE acp_turns DROP COLUMN adapter",
+		"ALTER TABLE acp_turns RENAME COLUMN adapter_v23 TO adapter",
+		"PRAGMA user_version=23",
+	} {
+		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
+			_ = db.Close()
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = upgraded.Close() }()
+
+	var ver int
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("upgraded version=%d want %d err=%v", ver, schemaVersion, err)
+	}
+	for _, tc := range []struct {
+		claim, want string
+		ok          bool
+	}{
+		{tCodex.ClaimID, "codex", true},
+		{tAgy.ClaimID, "agy", true},
+		{tPi.ClaimID, "pi", true},
+		{tUnknown.ClaimID, "", false},
+	} {
+		got, err := upgraded.ACPTurn(t.Context(), tc.claim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTurnStr(t, "migrated("+tc.claim+")", got.Adapter, tc.want, tc.ok)
+	}
+
+	ub := workBoard{t, upgraded, p.ID}
+	tClaude := runUsageTurn(ub, r, "s-claude", "", false, ACPTurnFinish{
+		Adapter: strPtr("claude"), AdapterVersion: strPtr("0.21.0"), StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 0.08, Currency: "USD"},
+		Usage:       ACPTurnUsage{InputTokens: intPtr(120), OutputTokens: intPtr(45), CachedReadTokens: intPtr(300), CachedWriteTokens: intPtr(50)},
+	})
+	assertTurnStr(t, "claude.Adapter", tClaude.Adapter, "claude", true)
+	assertTurnStr(t, "claude.AdapterVersion", tClaude.AdapterVersion, "0.21.0", true)
+	assertTurnInt(t, "claude.InputTokens", tClaude.Usage.InputTokens, 120, true)
+	assertTurnInt(t, "claude.CachedWriteTokens", tClaude.Usage.CachedWriteTokens, 50, true)
+	assertTurnInt(t, "claude.ModelCalls", tClaude.Usage.ModelCalls, 0, false)
+	assertTurnInt(t, "claude.TotalTokens", tClaude.Usage.TotalTokens, 0, false)
+	assertTurnCost(t, "claude.Cost", tClaude.Usage.Cost, 0.08, "USD", true)
+
+	if _, err := upgraded.db.ExecContext(t.Context(), "UPDATE acp_turns SET adapter='unsupported' WHERE claim_id=?", tClaude.ClaimID); err == nil {
+		t.Fatal("v24 CHECK constraint unexpectedly accepted unsupported adapter")
+	}
+}

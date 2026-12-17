@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS acp_turns (
  blocked INTEGER NOT NULL DEFAULT 0 CHECK(blocked IN (0,1)),
  unblocked_at TEXT,
  session_reused INTEGER CHECK(session_reused IS NULL OR session_reused IN (0,1)),
- adapter TEXT CHECK(adapter IS NULL OR adapter IN ('codex','agy','pi')),
+ adapter TEXT CHECK(adapter IS NULL OR adapter IN ('codex','agy','pi','claude')),
  adapter_version TEXT,
  profile_key TEXT,
  configured_model TEXT,

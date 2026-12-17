@@ -172,7 +172,7 @@ Attributed strictly once per turn by `claimed_at` in the window:
   - Each interval reports `effort` (`RoleEffortSummary`: `total`, `coordinator`, `developer`), `reliability`, and `usage` using the exact same `[from, to)` rules as `RequestMetrics`: active durations clip to each overlapping interval, while `claimed_turns`, `reliability`, and `usage` attribute strictly once by `claimed_at`. Because `after_last_review` is labeled factually and split by role, post-pass close overhead is never misattributed to developer rework.
   - **Privacy**: never includes goal text, card titles, channel dialogue, review finding bodies/fixes, verification prose, raw degraded source strings, prompts, secrets, `scope_path`, or worktree paths.
 
-## Schema v11–v23 and Known Limitations
+## Schema v11–v24 and Known Limitations
 
 - Schema v11 (`internal/store/metrics_schema.sql`) adds three internal columns without altering `/acp/v1/requests` wire JSON:
   - `work_requests.started_at` (set on `start`)
@@ -183,6 +183,7 @@ Attributed strictly once per turn by `claimed_at` in the window:
 - Schema v21 (`internal/store/request_review_metrics_schema.sql`) adds `request_review_metrics`, storing verified whole-run `revmux` telemetry bound to `(review_id, request_id, round, cycle, revmux_task, revmux_run, base_revision, head_revision)` atomically on round completion; pre-v21 rounds without a row surface `status: "unknown"` and `null` counters.
 - Schema v22 (`migrateACPModelOptionRecovery` in `internal/store/acp.go`) adds `acp_assignments.setup_missing_model_retries` and extends `acp_turns.recovery_mode` with `'automatic_setup_missing_model_retry'` to enforce at most 1 fresh-session (`session/new`) continuation retry within the shared setup retry budget when valid non-empty `configOptions` omit the model option before model selection, keeping it durably distinguishable in diagnostics (`failure_kind = 'config'`, `recovery_mode = 'automatic_setup_missing_model_retry'`) from `EX_TEMPFAIL` during `session/set_config_option` (`recovery_mode = 'automatic_setup_retry'`).
 - Schema v23 (`internal/store/request_external_completions_schema.sql`) adds `request_external_completions` (`request_id PRIMARY KEY REFERENCES work_requests(id)`), storing at most one owner-recorded external completion attestation (`claimed_revision`, `claimed_assistance_source`, `recorded_at`, `recorded_by_credential`) surfaced as nullable `external_completion` on `RequestMetricsReport` without altering lifecycle state, blocks, or existing metrics.
+- Schema v24 (`migrateACPClaudeAdapter` in `internal/store/acp.go`) extends `acp_turns.adapter` with `'claude'` (upgrading existing pre-v24 tables in place while preserving existing rows) for confirmed `claude-agent-acp` adapter identifiers.
 - Pre-v11 legacy rows retain `NULL` for missing `started_at`/`created_at`; projections never synthesize missing timestamps and instead surface explicit unknown coverage counts.
 - **Live-only assignment history**: `acp_assignments` stores current assignment state only, so historical queued-for-slot snapshots at arbitrary past timestamps are not available.
 
@@ -209,7 +210,7 @@ artelctl stats project --project PROJECT_UUID [--from RFC3339] [--to RFC3339] [-
 artelctl stats request --request REQUEST_UUID [--from RFC3339] [--to RFC3339] [--format json|text] [--json] --endpoint URL --token-file PATH
 artelctl stats reviews --request REQUEST_UUID [--json] --endpoint URL --token-file PATH
 artelctl stats task    --card CARD_UUID [--request REQUEST_UUID] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
-artelctl stats agents  [--project UUID] [--request UUID] [--card UUID] [--role coordinator|developer] [--adapter codex|agy|pi|unknown] [--profile KEY|unknown] [--model MODEL|unknown] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
+artelctl stats agents  [--project UUID] [--request UUID] [--card UUID] [--role coordinator|developer] [--adapter codex|agy|pi|claude|unknown] [--profile KEY|unknown] [--model MODEL|unknown] [--from RFC3339] [--to RFC3339] [--json] --endpoint URL --token-file PATH
 ```
 
 - **`--card` mapping**: `artelctl stats task` (and `stats agents --card`) selects an **autonomous work request card** by its card UUID, matching `artelctl requests card --card`. It does not read manual queue tasks.

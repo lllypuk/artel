@@ -41,6 +41,8 @@ def log_invocation(event):
 
 log_invocation("spawn")
 model = "gpt-6.2-astra" if role == "coordinator" else "gemini-pro-orchestrator-neon"
+if mode == "usage-bare-claude":
+    model = "claude-sonnet-4-5"
 model_option = "engine" if mode == "category" else "model"
 model_value = "other"
 level_value = "low"
@@ -897,6 +899,10 @@ for line in sys.stdin:
             result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
         elif mode == "usage-malformed":
             result["agentInfo"] = {"name": "/home/secret/bin/custom-agent", "version": "dev/../../bad"}
+        elif mode == "usage-claude":
+            result["agentInfo"] = {"name": "@agentclientprotocol/claude-agent-acp", "title": "Claude Agent", "version": "0.21.0"}
+        elif mode == "usage-bare-claude":
+            result["agentInfo"] = {"name": "claude", "version": "2.1.0"}
         elif mode == "non-end-turn":
             result["agentInfo"] = {"name": "openma-pi-acp", "version": "0.1.9"}
         elif mode in ("pilot-usage", "stats-e2e", "notify-e2e", "setup-retry-once", "recovery-e2e", "parallel-e2e"):
@@ -921,6 +927,8 @@ for line in sys.stdin:
             if mode == "usage-partial":
                 send_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "private replay"}})
                 send_update({"sessionUpdate": "usage_update", "used": 500, "size": 8000, "cost": {"amount": 0.12, "currency": "USD"}})
+            elif mode == "usage-claude":
+                send_update({"sessionUpdate": "usage_update", "used": 400, "size": 200000, "cost": {"amount": 0.08, "currency": "USD"}})
             elif mode == "pilot-usage" and role == "coordinator":
                 prior = count_role_turns()
                 if prior == 1:
@@ -1008,6 +1016,12 @@ for line in sys.stdin:
             else:
                 send_update({"sessionUpdate": "usage_update", "used": 900, "size": 8000, "cost": {"amount": 0.27, "currency": "USD"}})
                 result["usage"] = {"inputTokens": 80, "outputTokens": 20, "thoughtTokens": 5, "modelCalls": 2}
+        elif mode == "usage-claude":
+            if prior == 0:
+                send_update({"sessionUpdate": "usage_update", "used": 400, "size": 200000, "cost": {"amount": 0.08, "currency": "USD"}})
+                result["usage"] = {"inputTokens": 120, "outputTokens": 45, "cachedReadTokens": 300, "cachedWriteTokens": 50}
+            else:
+                send_update({"sessionUpdate": "usage_update", "used": 900, "size": 200000})
         elif mode == "usage-malformed":
             send({"method": "session/update", "params": {"update": {"sessionUpdate": "usage_update", "cost": {"amount": 0.50, "currency": "USD"}}}})
             send_update({"sessionUpdate": "usage_update", "cost": {"amount": -5, "currency": "usd"}})

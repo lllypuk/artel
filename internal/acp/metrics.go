@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	AdapterCodex = "codex"
-	AdapterAgy   = "agy"
-	AdapterPi    = "pi"
+	AdapterCodex  = "codex"
+	AdapterAgy    = "agy"
+	AdapterPi     = "pi"
+	AdapterClaude = "claude"
 )
 
 const (
@@ -104,6 +105,9 @@ func RecognizeAdapter(name string) *string {
 		return &v
 	case "pi", "pi-acp", "openma-pi-acp", "@openma/pi-acp", "pi acp", "pi acp server":
 		v := AdapterPi
+		return &v
+	case "claude-agent-acp", "@agentclientprotocol/claude-agent-acp", "@zed-industries/claude-agent-acp", "claude-code-acp", "@zed-industries/claude-code-acp":
+		v := AdapterClaude
 		return &v
 	default:
 		return nil

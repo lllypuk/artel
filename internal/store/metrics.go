@@ -253,7 +253,7 @@ func validateAgentQuery(q AgentMetricsQuery) error {
 		return domain.Invalid("invalid agent role filter")
 	}
 	switch q.Adapter {
-	case "", "codex", "agy", "pi", "unknown":
+	case "", "codex", "agy", "pi", "claude", "unknown":
 	default:
 		return domain.Invalid("invalid adapter filter")
 	}

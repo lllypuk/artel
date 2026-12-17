@@ -83,7 +83,7 @@ var requestReviewMetricsSchema string
 //go:embed request_external_completions_schema.sql
 var requestExternalCompletionsSchema string
 
-const schemaVersion = 23
+const schemaVersion = 24
 
 type Store struct {
 	db                  *sql.DB
@@ -458,6 +458,9 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		return err
 	}
 	if err := migrateRequestExternalCompletions(ctx, tx, version); err != nil {
+		return err
+	}
+	if err := migrateACPClaudeAdapter(ctx, tx, version); err != nil {
 		return err
 	}
 	if err := requireSchemaQueries(ctx, tx, []string{

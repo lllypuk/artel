@@ -1189,7 +1189,67 @@ func TestMetricsUsageCoverageNullabilityAndGroupedAgents(t *testing.T) {
 	if _, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{ProfileKey: "bad\nkey"}); !errors.As(err, &domErr) || domErr.Code != "invalid_request" {
 		t.Fatalf("expected invalid_request profile_key error, got %v", err)
 	}
+	if _, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{Adapter: "unsupported"}); !errors.As(err, &domErr) || domErr.Code != "invalid_request" {
+		t.Fatalf("expected invalid_request adapter error, got %v", err)
+	}
+	assertClaudeAdapterAgentMetrics(t, b)
 	assertAgentRefLookupsAndErrors(t, b)
+}
+
+func assertClaudeAdapterAgentMetrics(t *testing.T, b workBoard) {
+	t.Helper()
+	rClaude := b.create()
+	tObserved := runUsageTurn(b, rClaude, "s-claude-1", "", false, ACPTurnFinish{
+		Adapter: strPtr("claude"), AdapterVersion: strPtr("0.21.0"), StopReason: strPtr("end_turn"), PromptFinished: true,
+		SessionCost: &ACPTurnCost{Amount: 0.08, Currency: "USD"},
+		Usage:       ACPTurnUsage{InputTokens: intPtr(120), OutputTokens: intPtr(45), CachedReadTokens: intPtr(300), CachedWriteTokens: intPtr(50)},
+	})
+	tMissing := runUsageTurn(b, rClaude, "s-claude-2", "", false, ACPTurnFinish{
+		Adapter: strPtr("claude"), AdapterVersion: strPtr("0.21.0"), StopReason: strPtr("end_turn"), PromptFinished: true,
+	})
+	tUnknown := runUsageTurn(b, rClaude, "s-unknown", "", false, ACPTurnFinish{
+		StopReason: strPtr("end_turn"), PromptFinished: true,
+	})
+	for _, claim := range []string{tObserved.ClaimID, tMissing.ClaimID} {
+		if _, err := b.db.ExecContext(t.Context(), `UPDATE acp_turns SET configured_model='claude-sonnet-4-5', profile_key='profile-claude-coord' WHERE claim_id=?`, claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.db.ExecContext(t.Context(), `UPDATE acp_turns SET configured_model='claude-sonnet-4-5', profile_key='profile-unknown-coord' WHERE claim_id=?`, tUnknown.ClaimID); err != nil {
+		t.Fatal(err)
+	}
+
+	claudeRep, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{ProjectID: b.project, RequestID: rClaude, Adapter: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claudeRep.Groups) != 1 || claudeRep.Groups[0].Key.Adapter == nil || *claudeRep.Groups[0].Key.Adapter != "claude" {
+		t.Fatalf("unexpected claude agent groups: %+v", claudeRep.Groups)
+	}
+	u := claudeRep.Totals.Usage
+	if u.ACPTurns != 2 {
+		t.Fatalf("expected 2 claude turns (excluding unknown), got %+v", u)
+	}
+	assertIntPtr(t, "claude.InputTokens", u.InputTokens.Total, 120, true)
+	assertIntPtr(t, "claude.OutputTokens", u.OutputTokens.Total, 45, true)
+	assertIntPtr(t, "claude.CachedReadTokens", u.CachedReadTokens.Total, 300, true)
+	assertIntPtr(t, "claude.CachedWriteTokens", u.CachedWriteTokens.Total, 50, true)
+	if u.InputTokens.ReportedTurns != 1 || u.InputTokens.MissingTurns != 1 || u.InputTokens.TotalTurns != 2 {
+		t.Fatalf("unexpected claude input token coverage: %+v", u.InputTokens)
+	}
+	assertIntPtr(t, "claude.ModelCalls", u.ModelCalls.Total, 0, false)
+	assertIntPtr(t, "claude.TotalTokens", u.TotalTokens.Total, 0, false)
+	if u.ModelCalls.ReportedTurns != 0 || u.ModelCalls.MissingTurns != 2 || u.Cost.ReportedTurns != 1 || u.Cost.MissingTurns != 1 {
+		t.Fatalf("missing claude metrics not preserved: %+v", u)
+	}
+
+	unknownRep, err := b.AgentMetrics(t.Context(), AgentMetricsQuery{ProjectID: b.project, RequestID: rClaude, Adapter: "unknown"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unknownRep.Groups) != 1 || unknownRep.Groups[0].Key.Adapter != nil || unknownRep.Totals.Usage.ACPTurns != 1 {
+		t.Fatalf("unknown adapter turn with claude model leaked or missing: %+v", unknownRep)
+	}
 }
 
 func assertAgentRefLookupsAndErrors(t *testing.T, b workBoard) {

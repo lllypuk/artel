@@ -338,10 +338,59 @@ func assertCardAndAgentStats(t *testing.T, sf statsFixture) {
 	}
 }
 
+func assertClaudeAdapterAgentStats(t *testing.T, sf statsFixture) {
+	t.Helper()
+	claudeProj := eventProject(t, sf.store)
+	req := workDecode[domain.Request](t, sf.call(sf.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
+		"project_id": claudeProj,
+		"goal":       "Claude adapter stats filter check",
+	}, 200))
+	claudeModel := "claude-sonnet-4-5"
+	claudeProf := "coord-prof-claude-01"
+	claude := "claude"
+	claudeVer := "0.21.0"
+	endTurn := "end_turn"
+	claim, err := sf.store.ClaimACPWithProfile(t.Context(), claudeProj, func(string, string) store.ACPTurnProfile {
+		return store.ACPTurnProfile{Key: claudeProf, Model: &claudeModel}
+	})
+	if err != nil || claim == nil || claim.RequestID != req.ID {
+		t.Fatalf("claim claude coordinator: %+v %v", claim, err)
+	}
+	if err := sf.store.StartACPPromptWithMeta(t.Context(), claim, "sess-claude-1", claudeProf, store.ACPTurnStart{
+		Adapter: &claude, AdapterVersion: &claudeVer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inTok := int64(120)
+	outTok := int64(45)
+	cacheRead := int64(300)
+	cacheWrite := int64(50)
+	if err := sf.store.FinishACPWithObservation(t.Context(), claim, "", store.ACPTurnFinish{
+		Adapter: &claude, AdapterVersion: &claudeVer, PromptFinished: true, StopReason: &endTurn,
+		SessionCost: &store.ACPTurnCost{Amount: 0.08, Currency: "USD"},
+		Usage: store.ACPTurnUsage{
+			InputTokens: &inTok, OutputTokens: &outTok, CachedReadTokens: &cacheRead, CachedWriteTokens: &cacheWrite,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	byClaude := workDecode[store.AgentMetricsReport](t, sf.call(sf.owner, "GET", "/v1/stats/agents?project_id="+claudeProj+"&request_id="+req.ID+"&adapter=claude", "", nil, 200))
+	if len(byClaude.Groups) != 1 || byClaude.Groups[0].Key.Adapter == nil || *byClaude.Groups[0].Key.Adapter != "claude" ||
+		byClaude.Totals.Usage.ACPTurns != 1 ||
+		byClaude.Totals.Usage.InputTokens.Total == nil || *byClaude.Totals.Usage.InputTokens.Total != 120 ||
+		byClaude.Totals.Usage.CachedWriteTokens.Total == nil || *byClaude.Totals.Usage.CachedWriteTokens.Total != 50 ||
+		byClaude.Totals.Usage.ModelCalls.Total != nil || byClaude.Totals.Usage.TotalTokens.Total != nil ||
+		byClaude.Totals.Usage.Cost.ReportedTurns != 1 {
+		t.Fatalf("unexpected claude adapter agent report: %+v", byClaude)
+	}
+}
+
 func TestStatsEndpointsContractAndProjections(t *testing.T) {
 	sf := setupStatsFixture(t)
 	assertProjectAndRequestStats(t, sf)
 	assertCardAndAgentStats(t, sf)
+	assertClaudeAdapterAgentStats(t, sf)
 }
 
 func TestStatsEndpointsValidationAndAuthBoundaries(t *testing.T) {
@@ -369,7 +418,7 @@ func TestStatsEndpointsValidationAndAuthBoundaries(t *testing.T) {
 		"/v1/stats/projects/" + sf.project + "?unknown=1",
 		"/v1/stats/projects/" + sf.project + "?from=" + sf.fromTS + ";to=" + sf.toTS,
 		"/v1/stats/agents?role=owner",
-		"/v1/stats/agents?adapter=claude",
+		"/v1/stats/agents?adapter=unsupported",
 		"/v1/stats/agents?profile_key=",
 		"/v1/stats/agents?profile_key=bad%00key",
 		"/v1/stats/agents?model=bad%0Amodel",

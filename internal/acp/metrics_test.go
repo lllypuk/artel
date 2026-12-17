@@ -46,6 +46,16 @@ func TestRecognizeAdapterAndSafeIdentifiers(t *testing.T) {
 		{"agy-acp", AdapterAgy, true},
 		{"openma-pi-acp", AdapterPi, true},
 		{"@openma/pi-acp", AdapterPi, true},
+		{"claude-agent-acp", AdapterClaude, true},
+		{"  @agentclientprotocol/claude-agent-acp ", AdapterClaude, true},
+		{"@zed-industries/claude-agent-acp", AdapterClaude, true},
+		{"claude-code-acp", AdapterClaude, true},
+		{"@zed-industries/claude-code-acp", AdapterClaude, true},
+		{"claude", "", false},
+		{"claude-code", "", false},
+		{"claude-sonnet-4-5", "", false},
+		{"anthropic/claude-sonnet-4-5", "", false},
+		{"/usr/bin/claude-agent-acp", "", false},
 		{"/usr/bin/codex-acp", "", false},
 		{"custom-unknown-agent", "", false},
 		{"", "", false},
@@ -199,6 +209,68 @@ func TestRunContextOnlyAndPartialUsage(t *testing.T) {
 		}
 		assertOptInt64(t, "ModelCalls", second.Usage.ModelCalls, 2, true)
 		assertOptInt64(t, "ThoughtTokens", second.Usage.ThoughtTokens, 5, true)
+	})
+}
+
+func TestRunClaudeAdapterMetricsAndNonInference(t *testing.T) {
+	t.Run("claude-agent-acp records observed metrics and preserves omitted fields", func(t *testing.T) {
+		turn := fixtureTurn(t, "usage-claude", "developer")
+		var sessionID string
+		turn.BeforePrompt = func(s string, info SessionInfo) error {
+			sessionID = s
+			assertOptStr(t, "BeforePrompt.Adapter", info.Adapter, AdapterClaude, true)
+			assertOptStr(t, "BeforePrompt.AdapterVersion", info.AdapterVersion, "0.21.0", true)
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		first, err := Run(ctx, turn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOptStr(t, "Adapter", first.Adapter, AdapterClaude, true)
+		assertOptStr(t, "AdapterVersion", first.AdapterVersion, "0.21.0", true)
+		assertOptStr(t, "StopReason", first.StopReason, "end_turn", true)
+		assertOptInt64(t, "InputTokens", first.Usage.InputTokens, 120, true)
+		assertOptInt64(t, "OutputTokens", first.Usage.OutputTokens, 45, true)
+		assertOptInt64(t, "CachedReadTokens", first.Usage.CachedReadTokens, 300, true)
+		assertOptInt64(t, "CachedWriteTokens", first.Usage.CachedWriteTokens, 50, true)
+		assertOptInt64(t, "ModelCalls", first.Usage.ModelCalls, 0, false)
+		assertOptInt64(t, "ThoughtTokens", first.Usage.ThoughtTokens, 0, false)
+		assertOptInt64(t, "TotalTokens", first.Usage.TotalTokens, 0, false)
+		if first.SessionReused || first.ExplicitTurnCost || first.SessionCost == nil || first.SessionCost.Amount != 0.08 || first.SessionCost.Currency != "USD" {
+			t.Fatalf("unexpected first claude cost observation: %+v", first)
+		}
+
+		turn.PreviousSession = sessionID
+		second, err := Run(ctx, turn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOptStr(t, "Second.Adapter", second.Adapter, AdapterClaude, true)
+		if !second.SessionReused || second.PrePromptSessionCost == nil || second.PrePromptSessionCost.Amount != 0.08 || second.SessionCost != nil || second.ExplicitTurnCost {
+			t.Fatalf("unexpected second claude cost observation: %+v", second)
+		}
+		assertOptInt64(t, "Second.InputTokens", second.Usage.InputTokens, 0, false)
+		assertOptInt64(t, "Second.OutputTokens", second.Usage.OutputTokens, 0, false)
+		assertOptInt64(t, "Second.TotalTokens", second.Usage.TotalTokens, 0, false)
+		assertOptInt64(t, "Second.ModelCalls", second.Usage.ModelCalls, 0, false)
+	})
+
+	t.Run("bare claude agentInfo and claude model stay unknown", func(t *testing.T) {
+		turn := fixtureTurn(t, "usage-bare-claude", "developer")
+		turn.Profile.Model = "claude-sonnet-4-5"
+		turn.BeforePrompt = func(string, SessionInfo) error { return nil }
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		obs, err := Run(ctx, turn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOptStr(t, "Adapter", obs.Adapter, "", false)
+		assertOptStr(t, "AdapterVersion", obs.AdapterVersion, "", false)
+		meta := turn.Profile.SafeMeta(turn.Workspace)
+		assertOptStr(t, "SafeMeta.Model", meta.Model, "claude-sonnet-4-5", true)
 	})
 }
 

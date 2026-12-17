@@ -137,7 +137,7 @@ func configureStatsFlagSet(command string, opts *statsOptions) *flag.FlagSet {
 		fs.StringVar(&opts.requestID, "request", "", "request UUID filter")
 		fs.StringVar(&opts.cardID, "card", "", "autonomous work request card UUID filter")
 		fs.StringVar(&opts.role, "role", "", "role filter (coordinator|developer)")
-		fs.StringVar(&opts.adapter, "adapter", "", "adapter filter (codex|agy|pi|unknown)")
+		fs.StringVar(&opts.adapter, "adapter", "", "adapter filter (codex|agy|pi|claude|unknown)")
 		fs.StringVar(&opts.profile, "profile", "", "profile_key filter (exact opaque profile_key or unknown)")
 		fs.StringVar(&opts.model, "model", "", "configured model filter (exact model or unknown)")
 	}
@@ -261,9 +261,9 @@ func validateStatsAgentFilters(opts statsOptions) error {
 		return errors.New("invalid --role (expected coordinator or developer)")
 	}
 	switch opts.adapter {
-	case "", "codex", "agy", "pi", "unknown":
+	case "", "codex", "agy", "pi", "claude", "unknown":
 	default:
-		return errors.New("invalid --adapter (expected codex, agy, pi or unknown)")
+		return errors.New("invalid --adapter (expected codex, agy, pi, claude or unknown)")
 	}
 	if !validStatsCLIValue(opts.profile) {
 		return errors.New("invalid --profile filter")

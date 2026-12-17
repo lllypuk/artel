@@ -213,7 +213,7 @@ func buildAgentStatsQuery(params url.Values) (store.AgentMetricsQuery, error) {
 		return q, domain.Invalid("invalid agent role filter")
 	}
 	switch q.Adapter {
-	case "", "codex", "agy", "pi", "unknown":
+	case "", "codex", "agy", "pi", "claude", "unknown":
 	default:
 		return q, domain.Invalid("invalid adapter filter")
 	}

@@ -103,6 +103,17 @@ func assertStatsCLISubcommands(t *testing.T, h *cliResultHarness, req domain.Req
 	if agentsRep.Window.AsOf == "" || agentsRep.Groups == nil {
 		t.Fatalf("unexpected agents report: %+v", agentsRep)
 	}
+
+	claudeOut, _ := h.call(t, 0, "stats", "agents",
+		"--project", h.project.ID, "--adapter", "claude", "--json",
+	)
+	var claudeRep store.AgentMetricsReport
+	if err := json.Unmarshal([]byte(claudeOut), &claudeRep); err != nil {
+		t.Fatalf("invalid claude agents stats JSON: %v: %s", err, claudeOut)
+	}
+	if claudeRep.Window.AsOf == "" || claudeRep.Groups == nil {
+		t.Fatalf("unexpected claude agents report: %+v", claudeRep)
+	}
 }
 
 func assertStatsCLIReviewsSubcommand(t *testing.T, h *cliResultHarness, req domain.Request) {
@@ -216,7 +227,7 @@ func TestStatsCLIHelpAndSyntaxValidation(t *testing.T) {
 		{"stats", "task", "--card", badID},
 		{"stats", "task", "--card", validID, "--request", badID},
 		{"stats", "agents", "--role", "owner"},
-		{"stats", "agents", "--adapter", "claude"},
+		{"stats", "agents", "--adapter", "unsupported"},
 		{"stats", "agents", "--profile", ""},
 		{"stats", "agents", "--model", ""},
 		{"stats", "agents", "--from", ""},
