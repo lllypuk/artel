@@ -647,12 +647,7 @@ func (c *Client) FetchAgentCompareWithOptions(
 	opts FetchAgentCompareOptions,
 ) AgentCompareDetail {
 	if opts.Force {
-		c.mu.Lock()
-		delete(c.doneAgentCompareCache, requestID)
-		delete(c.doneReportCache, requestID)
-		delete(c.doneCardCompareCache, requestID)
-		c.clearDoneCardHistoryForRequestLocked(requestID)
-		c.mu.Unlock()
+		c.invalidateRequestCaches(requestID)
 	} else if cached, ok := c.cachedDoneAgentCompare(requestID, projectName, goal); ok {
 		return cached
 	}
@@ -685,8 +680,8 @@ func (c *Client) FetchAgentCompareWithOptions(
 	if opts.IncludeMetrics {
 		if hasCachedRep && cachedRep.Metrics != nil {
 			detail.Metrics = cachedRep.Metrics
-		} else if rep, _, err := c.requestMetricsForReportInternal(ctx, requestID); err == nil {
-			detail.Metrics = &rep
+		} else if res, err := c.requestMetricsForReportInternal(ctx, requestID); err == nil {
+			detail.Metrics = &res.rep
 		} else {
 			detail.MetricsError = formatLoadErrorRU(err)
 		}

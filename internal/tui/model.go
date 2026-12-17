@@ -31,14 +31,15 @@ const (
 type ViewKind string
 
 const (
-	ViewMain          ViewKind = "main"
-	ViewAttention     ViewKind = "attention"
-	ViewRequest       ViewKind = "request"
-	ViewRequestReport ViewKind = "request_report"
-	ViewCardCompare   ViewKind = "card_compare"
-	ViewCardHistory   ViewKind = "card_history"
-	ViewAgentCompare  ViewKind = "agent_compare"
-	ViewHelp          ViewKind = "help"
+	ViewMain              ViewKind = "main"
+	ViewAttention         ViewKind = "attention"
+	ViewRequest           ViewKind = "request"
+	ViewRequestReport     ViewKind = "request_report"
+	ViewCardCompare       ViewKind = "card_compare"
+	ViewCardHistory       ViewKind = "card_history"
+	ViewAgentCompare      ViewKind = "agent_compare"
+	ViewRequestAcceptance ViewKind = "request_acceptance"
+	ViewHelp              ViewKind = "help"
 )
 
 // KeyCode represents a decoded terminal key press.
@@ -242,6 +243,7 @@ type ViewFrame struct {
 	CardCompare  *CardCompareDetail
 	CardHistory  *CardHistoryDetail
 	AgentCompare *AgentCompareDetail
+	Acceptance   *RequestAcceptanceDetail
 }
 
 // SelectableRow maps a visible cursor position in ViewMain to a stable identity.
@@ -449,6 +451,9 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 		case frame.Kind == ViewAgentCompare && frame.AgentCompare != nil:
 			s.syncRequestContextFromSnapshot(frame.AgentCompare.RequestID, &frame.AgentCompare.ProjectName, &frame.AgentCompare.RequestGoal)
 			s.syncRequestStateFromSnapshot(frame.AgentCompare.RequestID, &frame.AgentCompare.RequestState)
+		case frame.Kind == ViewRequestAcceptance && frame.Acceptance != nil:
+			s.syncRequestContextFromSnapshot(frame.Acceptance.RequestID, &frame.Acceptance.ProjectName, &frame.Acceptance.RequestGoal)
+			s.syncRequestStateFromSnapshot(frame.Acceptance.RequestID, &frame.Acceptance.RequestState)
 		}
 	}
 }
@@ -702,6 +707,19 @@ func (s *State) ApplyAgentCompare(detail AgentCompareDetail) {
 	}
 }
 
+// ApplyRequestAcceptance updates any matching open ViewRequestAcceptance frame
+// in place, preserving stats request, stats reviews, and bounded history
+// independently on partial errors while ignoring responses for other requests.
+func (s *State) ApplyRequestAcceptance(detail RequestAcceptanceDetail) {
+	for i := range s.Views {
+		frame := &s.Views[i]
+		if frame.Kind != ViewRequestAcceptance || frame.Acceptance == nil || frame.Acceptance.RequestID != detail.RequestID {
+			continue
+		}
+		frame.Acceptance = mergeRequestAcceptanceFrame(frame.Acceptance, detail)
+	}
+}
+
 func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *RequestDetail {
 	if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
 		prev.RefreshError = detail.LoadError
@@ -821,6 +839,8 @@ func (s *State) HandleKey(k Key, pageHeight int) Action {
 		return s.handleCardHistoryKey(k, pageHeight)
 	case ViewAgentCompare:
 		return s.handleAgentCompareKey(k, pageHeight)
+	case ViewRequestAcceptance:
+		return s.handleRequestAcceptanceKey(k, pageHeight)
 	default:
 		return Action{Kind: ActionNone}
 	}
@@ -948,6 +968,32 @@ func (s *State) activateMainRow(row SelectableRow) Action {
 	}
 }
 
+func requestIDForViewFrame(cur *ViewFrame) string {
+	switch cur.Kind {
+	case ViewRequest:
+		if cur.Request != nil {
+			return cur.Request.RequestID
+		}
+	case ViewRequestReport:
+		if cur.Report != nil {
+			return cur.Report.RequestID
+		}
+	case ViewCardCompare:
+		if cur.CardCompare != nil {
+			return cur.CardCompare.RequestID
+		}
+	case ViewAgentCompare:
+		if cur.AgentCompare != nil {
+			return cur.AgentCompare.RequestID
+		}
+	case ViewRequestAcceptance:
+		if cur.Acceptance != nil {
+			return cur.Acceptance.RequestID
+		}
+	}
+	return ""
+}
+
 func (s *State) refreshActionForCurrentView() Action {
 	cur := s.CurrentView()
 	switch cur.Kind {
@@ -955,18 +1001,6 @@ func (s *State) refreshActionForCurrentView() Action {
 		if cur.Attention != nil {
 			item := cur.Attention.Item
 			return Action{Kind: ActionFetchDetail, View: ViewAttention, Attention: &item}
-		}
-	case ViewRequest:
-		if cur.Request != nil && cur.Request.RequestID != "" {
-			return Action{Kind: ActionFetchDetail, View: ViewRequest, RequestID: cur.Request.RequestID}
-		}
-	case ViewRequestReport:
-		if cur.Report != nil && cur.Report.RequestID != "" {
-			return Action{Kind: ActionFetchDetail, View: ViewRequestReport, RequestID: cur.Report.RequestID}
-		}
-	case ViewCardCompare:
-		if cur.CardCompare != nil && cur.CardCompare.RequestID != "" {
-			return Action{Kind: ActionFetchDetail, View: ViewCardCompare, RequestID: cur.CardCompare.RequestID}
 		}
 	case ViewCardHistory:
 		if cur.CardHistory != nil && cur.CardHistory.RequestID != "" && cur.CardHistory.CardID != "" {
@@ -977,9 +1011,9 @@ func (s *State) refreshActionForCurrentView() Action {
 				CardID:    cur.CardHistory.CardID,
 			}
 		}
-	case ViewAgentCompare:
-		if cur.AgentCompare != nil && cur.AgentCompare.RequestID != "" {
-			return Action{Kind: ActionFetchDetail, View: ViewAgentCompare, RequestID: cur.AgentCompare.RequestID}
+	default:
+		if reqID := requestIDForViewFrame(cur); reqID != "" {
+			return Action{Kind: ActionFetchDetail, View: cur.Kind, RequestID: reqID}
 		}
 	}
 	return Action{Kind: ActionNone}
@@ -1077,6 +1111,56 @@ func (s *State) handleRequestReportKey(k Key, pageHeight int) Action {
 	if matchRune(k, "aAфФ") {
 		return s.openAgentCompareFromReport(cur)
 	}
+	if matchRune(k, "pPзЗ") {
+		return s.openRequestAcceptanceFromReport(cur)
+	}
+	return Action{Kind: ActionNone}
+}
+
+func (s *State) openRequestAcceptanceFromReport(cur *ViewFrame) Action {
+	if cur.Report == nil || cur.Report.RequestID == "" {
+		return Action{Kind: ActionNone}
+	}
+	rep := cur.Report
+	reqState := ""
+	if row, ok := s.findRequestRow(rep.RequestID); ok && row.State != "" {
+		reqState = row.State
+	}
+	acc := &RequestAcceptanceDetail{
+		RequestID:    rep.RequestID,
+		ProjectName:  rep.ProjectName,
+		RequestGoal:  rep.RequestGoal,
+		RequestState: reqState,
+		CardTitles:   s.seededCardTitlesFromStack(rep.RequestID),
+	}
+	if rep.Loaded {
+		if rep.Metrics != nil && rep.MetricsAcceptanceError == "" {
+			acc.Metrics = cloneMetricsReport(rep.Metrics)
+			acc.MetricsCardsError = rep.MetricsCardsError
+			acc.MetricsAgentsError = rep.MetricsAgentsError
+			acc.MetricsStale = rep.MetricsStale
+			acc.MetricsError = rep.MetricsError
+		}
+		if rep.Reviews != nil {
+			acc.Reviews = cloneReviewsReport(rep.Reviews)
+			acc.ReviewsStale = rep.ReviewsStale
+			acc.ReviewsError = rep.ReviewsError
+		}
+	}
+	s.Views = append(s.Views, ViewFrame{
+		Kind:       ViewRequestAcceptance,
+		Acceptance: acc,
+	})
+	return Action{Kind: ActionFetchDetail, View: ViewRequestAcceptance, RequestID: rep.RequestID}
+}
+
+func (s *State) handleRequestAcceptanceKey(k Key, pageHeight int) Action {
+	cur := s.CurrentView()
+	if isBackKey(k) {
+		s.popView()
+		return s.refreshActionForCurrentView()
+	}
+	applyDetailScrollKey(cur, k, pageHeight)
 	return Action{Kind: ActionNone}
 }
 

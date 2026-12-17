@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -16,32 +17,36 @@ const maxDoneReportCache = 32
 // selected request, keeping stats request and stats reviews states strictly
 // independent so a review stats failure never hides the main request summary.
 type RequestReportDetail struct {
-	RequestID         string
-	ProjectName       string
-	RequestGoal       string
-	Loaded            bool
-	Metrics           *store.RequestMetricsReport
-	MetricsError      string
-	MetricsCardsError string
-	MetricsStale      bool
-	Reviews           *store.RequestReviewsMetricsReport
-	ReviewsError      string
-	ReviewsStale      bool
+	RequestID              string
+	ProjectName            string
+	RequestGoal            string
+	Loaded                 bool
+	Metrics                *store.RequestMetricsReport
+	MetricsError           string
+	MetricsCardsError      string
+	MetricsAcceptanceError string
+	MetricsAgentsError     string
+	MetricsStale           bool
+	Reviews                *store.RequestReviewsMetricsReport
+	ReviewsError           string
+	ReviewsStale           bool
 }
 
 // FetchRequestReportOptions controls caching and independent endpoint reads for
 // the "Время и ревью" report view.
 type FetchRequestReportOptions struct {
-	Force                 bool
-	IncludeMetrics        bool
-	IncludeReviews        bool
-	PrevMetrics           *store.RequestMetricsReport
-	PrevMetricsError      string
-	PrevMetricsCardsError string
-	PrevMetricsStale      bool
-	PrevReviews           *store.RequestReviewsMetricsReport
-	PrevReviewsError      string
-	PrevReviewsStale      bool
+	Force                      bool
+	IncludeMetrics             bool
+	IncludeReviews             bool
+	PrevMetrics                *store.RequestMetricsReport
+	PrevMetricsError           string
+	PrevMetricsCardsError      string
+	PrevMetricsAcceptanceError string
+	PrevMetricsAgentsError     string
+	PrevMetricsStale           bool
+	PrevReviews                *store.RequestReviewsMetricsReport
+	PrevReviewsError           string
+	PrevReviewsStale           bool
 }
 
 func hasIntervalOpenTurns(intervals []store.RequestReviewACPInterval) bool {
@@ -261,27 +266,63 @@ func hasValidReviewACPRaw(raw json.RawMessage) bool {
 	return true
 }
 
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneExternalCompletion(ec *domain.ExternalCompletion) *domain.ExternalCompletion {
+	if ec == nil {
+		return nil
+	}
+	cp := *ec
+	return &cp
+}
+
 func cloneMetricsReport(m *store.RequestMetricsReport) *store.RequestMetricsReport {
 	if m == nil {
 		return nil
 	}
 	cp := *m
-	if m.Flow.OpenElapsedMS != nil {
-		v := *m.Flow.OpenElapsedMS
-		cp.Flow.OpenElapsedMS = &v
-	}
-	if len(m.Live.Running) > 0 {
-		cp.Live.Running = make([]store.LiveRunningItem, len(m.Live.Running))
-		copy(cp.Live.Running, m.Live.Running)
-		for i := range cp.Live.Running {
-			if cp.Live.Running[i].ElapsedMS != nil {
-				v := *cp.Live.Running[i].ElapsedMS
-				cp.Live.Running[i].ElapsedMS = &v
-			}
-		}
-	}
+	cp.Window.From = cloneStringPtr(m.Window.From)
+	cp.Window.To = cloneStringPtr(m.Window.To)
+	cp.Live = cloneLiveMetrics(m.Live)
+	cp.Flow.StartedAt = cloneStringPtr(m.Flow.StartedAt)
+	cp.Flow.CompletedAt = cloneStringPtr(m.Flow.CompletedAt)
+	cp.Flow.LeadTimeMS = cloneInt64Ptr(m.Flow.LeadTimeMS)
+	cp.Flow.OpenElapsedMS = cloneInt64Ptr(m.Flow.OpenElapsedMS)
+	cp.Flow.QueueTimeTotalMS = cloneInt64Ptr(m.Flow.QueueTimeTotalMS)
+	cp.Flow.QueueTimeInPeriodMS = cloneInt64Ptr(m.Flow.QueueTimeInPeriodMS)
+	cp.Flow.CardsBacklog.ByStage = cloneStringIntMap(m.Flow.CardsBacklog.ByStage)
+	cp.Effort.Total = cloneEffortMetric(m.Effort.Total)
+	cp.Effort.Coordinator = cloneEffortMetric(m.Effort.Coordinator)
+	cp.Effort.Developer = cloneEffortMetric(m.Effort.Developer)
+	cp.Quality.FirstPassAcceptanceRate = cloneFloat64Ptr(m.Quality.FirstPassAcceptanceRate)
+	cp.Quality.AvgIterationsPerReviewedCard = cloneFloat64Ptr(m.Quality.AvgIterationsPerReviewedCard)
+	cp.Autonomy.CompletedWithoutRecordedOwnerHelp = cloneBoolPtr(m.Autonomy.CompletedWithoutRecordedOwnerHelp)
+	cp.Autonomy.DecisionFree = cloneBoolPtr(m.Autonomy.DecisionFree)
+	cp.Autonomy.ConfirmedRecoveryFree = cloneBoolPtr(m.Autonomy.ConfirmedRecoveryFree)
+	cp.ExternalCompletion = cloneExternalCompletion(m.ExternalCompletion)
+	cp.Reliability = cloneReliabilityMetrics(m.Reliability)
+	cp.Usage = cloneUsageMetrics(m.Usage)
 	cp.Cards = cloneRequestCardSummaries(m.Cards)
+	cp.Agents = cloneAgentGroupStats(m.Agents)
 	return &cp
+}
+
+func cloneRevmuxCounter(c store.RevmuxCounter) store.RevmuxCounter {
+	c.Total = cloneInt64Ptr(c.Total)
+	return c
+}
+
+func cloneRoleEffortSummary(e store.RoleEffortSummary) store.RoleEffortSummary {
+	e.Total = cloneEffortMetric(e.Total)
+	e.Coordinator = cloneEffortMetric(e.Coordinator)
+	e.Developer = cloneEffortMetric(e.Developer)
+	return e
 }
 
 func cloneReviewsReport(r *store.RequestReviewsMetricsReport) *store.RequestReviewsMetricsReport {
@@ -289,6 +330,58 @@ func cloneReviewsReport(r *store.RequestReviewsMetricsReport) *store.RequestRevi
 		return nil
 	}
 	cp := *r
+	cp.Window.From = cloneStringPtr(r.Window.From)
+	cp.Window.To = cloneStringPtr(r.Window.To)
+	cp.Revmux.ByState = cloneStringIntMap(r.Revmux.ByState)
+	cp.Revmux.ByTelemetryStatus = cloneStringIntMap(r.Revmux.ByTelemetryStatus)
+	cp.Revmux.DurationMS = cloneRevmuxCounter(r.Revmux.DurationMS)
+	cp.Revmux.Tokens = cloneRevmuxCounter(r.Revmux.Tokens)
+	cp.Revmux.DaemonDurationMS = cloneRevmuxCounter(r.Revmux.DaemonDurationMS)
+	if r.Rounds != nil {
+		rounds := make([]store.RequestReviewRoundMetrics, len(r.Rounds))
+		for i, rd := range r.Rounds {
+			rd.RetryOf = cloneStringPtr(rd.RetryOf)
+			rd.ExitCode = cloneIntPtr(rd.ExitCode)
+			rd.GatePassed = cloneBoolPtr(rd.GatePassed)
+			rd.GatingCount = cloneIntPtr(rd.GatingCount)
+			rd.Degraded = cloneBoolPtr(rd.Degraded)
+			if rd.Sources != nil {
+				src := *rd.Sources
+				rd.Sources = &src
+			}
+			rd.StartedAt = cloneStringPtr(rd.StartedAt)
+			rd.FinishedAt = cloneStringPtr(rd.FinishedAt)
+			rd.DaemonDurationMS = cloneInt64Ptr(rd.DaemonDurationMS)
+			rd.Revmux.DurationMS = cloneInt64Ptr(rd.Revmux.DurationMS)
+			rd.Revmux.Tokens = cloneInt64Ptr(rd.Revmux.Tokens)
+			rd.Revmux.RevmuxStartedAt = cloneStringPtr(rd.Revmux.RevmuxStartedAt)
+			rd.Revmux.RevmuxFinishedAt = cloneStringPtr(rd.Revmux.RevmuxFinishedAt)
+			rd.Revmux.RecordedAt = cloneStringPtr(rd.Revmux.RecordedAt)
+			rounds[i] = rd
+		}
+		cp.Rounds = rounds
+	}
+	cp.ACP.Totals.Effort = cloneRoleEffortSummary(r.ACP.Totals.Effort)
+	cp.ACP.Totals.Reliability = cloneReliabilityMetrics(r.ACP.Totals.Reliability)
+	cp.ACP.Totals.Usage = cloneUsageMetrics(r.ACP.Totals.Usage)
+	if r.ACP.Intervals != nil {
+		ivs := make([]store.RequestReviewACPInterval, len(r.ACP.Intervals))
+		for i, iv := range r.ACP.Intervals {
+			iv.Window.From = cloneStringPtr(iv.Window.From)
+			iv.Window.To = cloneStringPtr(iv.Window.To)
+			iv.Round = cloneIntPtr(iv.Round)
+			iv.ReviewID = cloneStringPtr(iv.ReviewID)
+			iv.AfterRound = cloneIntPtr(iv.AfterRound)
+			iv.AfterReviewID = cloneStringPtr(iv.AfterReviewID)
+			iv.BeforeRound = cloneIntPtr(iv.BeforeRound)
+			iv.BeforeReviewID = cloneStringPtr(iv.BeforeReviewID)
+			iv.Effort = cloneRoleEffortSummary(iv.Effort)
+			iv.Reliability = cloneReliabilityMetrics(iv.Reliability)
+			iv.Usage = cloneUsageMetrics(iv.Usage)
+			ivs[i] = iv
+		}
+		cp.ACP.Intervals = ivs
+	}
 	return &cp
 }
 
@@ -354,12 +447,7 @@ func (c *Client) FetchRequestReportWithOptions(
 	opts FetchRequestReportOptions,
 ) RequestReportDetail {
 	if opts.Force {
-		c.mu.Lock()
-		delete(c.doneReportCache, requestID)
-		delete(c.doneCardCompareCache, requestID)
-		delete(c.doneAgentCompareCache, requestID)
-		c.clearDoneCardHistoryForRequestLocked(requestID)
-		c.mu.Unlock()
+		c.invalidateRequestCaches(requestID)
 	} else if cached, ok := c.cachedDoneRequestReport(requestID, projectName, goal); ok {
 		return cached
 	}
@@ -372,10 +460,16 @@ func (c *Client) FetchRequestReportWithOptions(
 	}
 
 	if opts.IncludeMetrics {
-		if rep, cardsErr, err := c.requestMetricsForReportInternal(ctx, requestID); err == nil {
-			detail.Metrics = &rep
-			if cardsErr != nil {
-				detail.MetricsCardsError = formatLoadErrorRU(cardsErr)
+		if res, err := c.requestMetricsForReportInternal(ctx, requestID); err == nil {
+			detail.Metrics = &res.rep
+			if res.cardsErr != nil {
+				detail.MetricsCardsError = formatLoadErrorRU(res.cardsErr)
+			}
+			if res.acceptanceErr != nil {
+				detail.MetricsAcceptanceError = formatLoadErrorRU(res.acceptanceErr)
+			}
+			if res.agentsErr != nil {
+				detail.MetricsAgentsError = formatLoadErrorRU(res.agentsErr)
 			}
 		} else {
 			detail.MetricsError = formatLoadErrorRU(err)
@@ -384,6 +478,8 @@ func (c *Client) FetchRequestReportWithOptions(
 		detail.Metrics = cloneMetricsReport(opts.PrevMetrics)
 		detail.MetricsError = opts.PrevMetricsError
 		detail.MetricsCardsError = opts.PrevMetricsCardsError
+		detail.MetricsAcceptanceError = opts.PrevMetricsAcceptanceError
+		detail.MetricsAgentsError = opts.PrevMetricsAgentsError
 		detail.MetricsStale = opts.PrevMetricsStale
 	}
 
@@ -413,6 +509,8 @@ func mergeRequestReportFrame(prev *RequestReportDetail, detail RequestReportDeta
 	if detail.Metrics == nil && detail.MetricsError != "" && prev.Metrics != nil {
 		detail.Metrics = prev.Metrics
 		detail.MetricsCardsError = prev.MetricsCardsError
+		detail.MetricsAcceptanceError = prev.MetricsAcceptanceError
+		detail.MetricsAgentsError = prev.MetricsAgentsError
 		detail.MetricsStale = true
 	}
 	if detail.Reviews == nil && detail.ReviewsError != "" && prev.Reviews != nil {

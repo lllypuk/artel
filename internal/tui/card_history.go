@@ -404,14 +404,8 @@ func (c *Client) FetchCardHistoryWithOptions(
 	requestID, cardID, projectName, goal string,
 	opts FetchCardHistoryOptions,
 ) CardHistoryDetail {
-	key := cardHistoryCacheKey(requestID, cardID)
 	if opts.Force {
-		c.mu.Lock()
-		delete(c.doneCardHistoryCache, key)
-		delete(c.doneCardCompareCache, requestID)
-		delete(c.doneReportCache, requestID)
-		delete(c.doneAgentCompareCache, requestID)
-		c.mu.Unlock()
+		c.invalidateRequestCaches(requestID)
 	} else if cached, ok := c.cachedDoneCardHistory(requestID, cardID, opts.CardTitle, projectName, goal, opts.CardTitles); ok {
 		return cached
 	}
