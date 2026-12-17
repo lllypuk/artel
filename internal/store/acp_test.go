@@ -814,35 +814,35 @@ func TestACPDoneFallbackWakeWithDependentFollowerAndSameTurnHandoffOrders(t *tes
 	claimNextParticipant(t, b5, r5, domain.Coordinator)
 }
 
-func assertCoordinatorBlockedWithTurnOutcome(t *testing.T, b workBoard, reqID, wantOutcome, wantFailureKind string) {
+func assertBlockedWithTurnOutcome(t *testing.T, b workBoard, reqID, participant, wantOutcome, wantFailureKind string) {
 	t.Helper()
 	var phase string
 	if err := b.db.QueryRowContext(t.Context(),
-		`SELECT phase FROM acp_assignments WHERE request_id=? AND participant='coordinator'`, reqID).Scan(&phase); err != nil {
+		`SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?`, reqID, participant).Scan(&phase); err != nil {
 		t.Fatal(err)
 	}
 	if phase != "blocked" {
-		t.Fatalf("expected coordinator phase=blocked, got %q", phase)
+		t.Fatalf("expected %s phase=blocked, got %q", participant, phase)
 	}
 	var outcome, failureKind string
 	var blocked bool
 	if err := b.db.QueryRowContext(t.Context(),
-		`SELECT outcome, failure_kind, blocked FROM acp_turns WHERE request_id=? AND participant='coordinator' ORDER BY rowid DESC LIMIT 1`,
-		reqID).Scan(&outcome, &failureKind, &blocked); err != nil {
+		`SELECT outcome, failure_kind, blocked FROM acp_turns WHERE request_id=? AND participant=? ORDER BY rowid DESC LIMIT 1`,
+		reqID, participant).Scan(&outcome, &failureKind, &blocked); err != nil {
 		t.Fatal(err)
 	}
 	if !blocked || outcome != wantOutcome || failureKind != wantFailureKind {
-		t.Fatalf("unexpected coordinator turn record: blocked=%v outcome=%q failure_kind=%q (want true, %q, %q)",
+		t.Fatalf("unexpected turn record: blocked=%v outcome=%q failure_kind=%q (want true, %q, %q)",
 			blocked, outcome, failureKind, wantOutcome, wantFailureKind)
 	}
 	var eventCount int
 	if err := b.db.QueryRowContext(t.Context(),
-		`SELECT count(*) FROM request_events WHERE request_id=? AND kind=? AND json_extract(record,'$.participant')='coordinator'`,
-		reqID, domain.RequestEventWorkBlocked).Scan(&eventCount); err != nil {
+		`SELECT count(*) FROM request_events WHERE request_id=? AND kind=? AND json_extract(record,'$.participant')=?`,
+		reqID, domain.RequestEventWorkBlocked, participant).Scan(&eventCount); err != nil {
 		t.Fatal(err)
 	}
-	if eventCount < 1 {
-		t.Fatalf("expected at least 1 work_blocked event for coordinator, got %d", eventCount)
+	if eventCount != 1 {
+		t.Fatalf("expected one work_blocked event for %s, got %d", participant, eventCount)
 	}
 }
 
@@ -913,6 +913,38 @@ func TestACPDoneLastCardThenAddConsultationInSameTurn(t *testing.T) {
 	claimNextParticipant(t, b2, r2, domain.Coordinator)
 }
 
+func TestACPConsultationDeveloperOwnerOnlyHandoff(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	coord := b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, "", "start", RequestInput{})
+	card := b.act(r, domain.Coordinator, "", "add-card", RequestInput{Title: "Check migration", Consultation: true})
+	b.act(r, domain.Coordinator, "", "message", RequestInput{Recipient: card, Text: "What are the risks?"})
+	b.end(coord)
+
+	// A new message during the turn must still give the developer another turn.
+	dev := b.start(r, card)
+	b.act(r, card, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "Checking the migration"})
+	b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: card, Text: "Include rollback"})
+	b.end(dev)
+
+	// This time nobody can continue. Informing the owner did not wake the coordinator.
+	dev = b.start(r, card)
+	b.act(r, card, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "Rollback is possible"})
+	b.end(dev)
+	assertBlockedWithTurnOutcome(t, b, r, card, "stalled", "no_handoff")
+	b.idle()
+
+	b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: card, Text: "Send the plan to the coordinator"})
+	dev = b.start(r, card)
+	b.act(r, card, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "Back up before migration"})
+	b.end(dev)
+	coord = b.start(r, domain.Coordinator)
+	b.act(r, domain.Coordinator, card, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "Include backup"})
+	b.end(coord)
+	b.start(r, card)
+}
+
 func TestACPConsultationStalledHandoffInitialDecomposition(t *testing.T) {
 	// Case 1 (bugs+impl-1): initial decomposition creates B (unaddressed pending) + C (depends_on: [B])
 	// and ends turn without addressing B -> coordinator blocks as stalled, C's wake is preserved,
@@ -925,7 +957,7 @@ func TestACPConsultationStalledHandoffInitialDecomposition(t *testing.T) {
 	cC := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "C depends on B", DependsOn: []string{cB}})
 	b.end(coord)
 
-	assertCoordinatorBlockedWithTurnOutcome(t, b, r, "stalled", "no_handoff")
+	assertBlockedWithTurnOutcome(t, b, r, domain.Coordinator, "stalled", "no_handoff")
 	assertCardPendingWakePreserved(t, b, r, cC)
 	b.idle()
 
@@ -966,7 +998,7 @@ func TestACPConsultationStalledHandoffInitialDecomposition(t *testing.T) {
 	if err := bCrash.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	assertCoordinatorBlockedWithTurnOutcome(t, bCrash, rCrash, "interrupted", "daemon_restart")
+	assertBlockedWithTurnOutcome(t, bCrash, rCrash, domain.Coordinator, "interrupted", "daemon_restart")
 }
 
 func TestACPConsultationStalledHandoffApproveCardOnPendingDep(t *testing.T) {
@@ -994,7 +1026,7 @@ func TestACPConsultationStalledHandoffApproveCardOnPendingDep(t *testing.T) {
 	b1.act(r1, "coordinator", cC1, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "C approved after B", DependsOn: []string{cB1}})
 	b1.end(coord1)
 
-	assertCoordinatorBlockedWithTurnOutcome(t, b1, r1, "stalled", "no_handoff")
+	assertBlockedWithTurnOutcome(t, b1, r1, domain.Coordinator, "stalled", "no_handoff")
 	assertCardPendingWakePreserved(t, b1, r1, cC1)
 	b1.idle()
 
@@ -1071,7 +1103,7 @@ func TestACPConsultationApproveLastPendingDependingOnWaitingDev(t *testing.T) {
 	b1.act(r1, "coordinator", cB1, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "B depends on A", DependsOn: []string{cA1}})
 	b1.end(coord1)
 
-	assertCoordinatorBlockedWithTurnOutcome(t, b1, r1, "stalled", "no_handoff")
+	assertBlockedWithTurnOutcome(t, b1, r1, domain.Coordinator, "stalled", "no_handoff")
 	assertCardPendingWakePreserved(t, b1, r1, cB1)
 	b1.idle()
 
@@ -1104,7 +1136,7 @@ func TestACPConsultationApproveLastPendingDependingOnWaitingDev(t *testing.T) {
 	if err := b3.RecoverACP(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	assertCoordinatorBlockedWithTurnOutcome(t, b3, r3, "interrupted", "daemon_restart")
+	assertBlockedWithTurnOutcome(t, b3, r3, domain.Coordinator, "interrupted", "daemon_restart")
 }
 
 func TestACPConsultationApproveLastPendingWithDoneInSameTurn(t *testing.T) {
@@ -1129,7 +1161,7 @@ func TestACPConsultationApproveLastPendingWithDoneInSameTurn(t *testing.T) {
 	b1.act(r1, "coordinator", "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "still forgot to reply to A"})
 	b1.end(coord1)
 
-	assertCoordinatorBlockedWithTurnOutcome(t, b1, r1, "stalled", "no_handoff")
+	assertBlockedWithTurnOutcome(t, b1, r1, domain.Coordinator, "stalled", "no_handoff")
 	assertCardPendingWakePreserved(t, b1, r1, cB1)
 
 	// Contrast: done D + approve-card B --depends-on [A] + message A in the same turn hands off directly to A.

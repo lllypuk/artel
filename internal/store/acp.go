@@ -411,7 +411,7 @@ func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 	return err
 }
 
-type coordinatorFinalState struct {
+type handoffState struct {
 	requestNotDone       bool
 	requestInProgress    bool
 	hasBlocked           bool
@@ -426,7 +426,7 @@ type coordinatorFinalState struct {
 	hasRunnableDeveloper bool
 }
 
-func (s coordinatorFinalState) needsDoneWake() bool {
+func (s handoffState) needsDoneWake() bool {
 	if !s.requestInProgress || s.hasBlocked || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
 		return false
 	}
@@ -436,15 +436,15 @@ func (s coordinatorFinalState) needsDoneWake() bool {
 	return s.hasCards && !s.hasRunnableDeveloper
 }
 
-func (s coordinatorFinalState) isStalledHandoff() bool {
+func (s handoffState) isStalledHandoff() bool {
 	if !s.requestNotDone || s.hasBlocked || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
 		return false
 	}
 	return (s.hasUnfinishedPending || s.hasDeferredDependent) && !s.hasRunnableDeveloper
 }
 
-func inspectCoordinatorFinalStateTx(ctx context.Context, tx *sql.Tx, requestID string) (coordinatorFinalState, error) {
-	var fs coordinatorFinalState
+func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (handoffState, error) {
+	var fs handoffState
 	err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state')!='done'),
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state')='in_progress'),
@@ -526,7 +526,7 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 		if coordRunning {
 			return "", nil
 		}
-		fs, err := inspectCoordinatorFinalStateTx(t.ctx, t.tx, t.RequestID)
+		fs, err := inspectHandoffStateTx(t.ctx, t.tx, t.RequestID)
 		if err != nil {
 			return "", err
 		}
@@ -801,7 +801,7 @@ func updateACPAssignmentAfterFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAss
 	}
 }
 
-func reconcileCoordinatorFinishOutcomeTx(
+func reconcileACPFinishOutcomeTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	a *ACPAssignment,
@@ -809,10 +809,26 @@ func reconcileCoordinatorFinishOutcomeTx(
 	setupReason string,
 	tr *acpFinishTransition,
 ) (wakeCoordinator bool, err error) {
-	if a.Participant != domain.Coordinator || row.phase != "running" || tr.next != "idle" {
+	if row.phase != "running" || tr.next != "idle" {
 		return false, nil
 	}
-	fs, err := inspectCoordinatorFinalStateTx(ctx, tx, a.RequestID)
+	if a.Participant != domain.Coordinator {
+		if row.handedOff != 1 {
+			return false, nil
+		}
+		// A pending consultation cannot start implementation. A message received
+		// during this turn, however, makes this developer runnable once idle.
+		var needsReply bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM request_cards c
+ JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
+ WHERE c.request_id=? AND c.id=? AND a.directed=0 AND `+cardConsultationPending+`)`,
+			a.RequestID, a.Participant).Scan(&needsReply)
+		if err != nil || !needsReply {
+			return false, err
+		}
+	}
+	fs, err := inspectHandoffStateTx(ctx, tx, a.RequestID)
 	if err != nil {
 		return false, err
 	}
@@ -853,7 +869,7 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		}
 	}
 	tr := resolveACPFinishTransition(row, setupReason, obs, s.acpSetupRetryPolicy(), now)
-	wakeCoord, err := reconcileCoordinatorFinishOutcomeTx(ctx, tx, a, row, setupReason, &tr)
+	wakeCoord, err := reconcileACPFinishOutcomeTx(ctx, tx, a, row, setupReason, &tr)
 	if err != nil {
 		return err
 	}

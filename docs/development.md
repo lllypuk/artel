@@ -357,6 +357,8 @@ After verifying `artelctl projects readiness --project "$PROJECT"` exits `0`, co
    - `transitions` shows the coordinator's `planned -> planned` approval transition (`version: 2`) with `--reason` explaining how the remark changed the plan **before** the developer's `planned -> development` transition (`version: 3`).
    - `stats request` shows `blocks: 0` (clean handoff with no false block), `rework: 0` from premature implementation, and `owner_decisions: 0` unless a genuine product choice was required.
 
+During a pending consultation, the developer must reply to the coordinator. If the developer only informs the owner and nobody can continue, Artel blocks the developer assignment and emits `work_blocked` (`stalled`, `no_handoff`). After checking the channel and workspace, the owner can message that developer to resume the consultation and send the missing reply.
+
 While `arteld` is running, two proven-transient pre-prompt setup conditions are retried automatically under one uniform rule across coordinator, developer, and all ACP profiles (Codex, agy, Pi), strictly before `StartACPPrompt`, with `ctx.Err() == nil` and confirmed process/descendant reaping:
 
 - **Explicit `EX_TEMPFAIL` (exit code `75`)** on early adapter exit during `initialize`, `session/load`, `session/new`, or `session/set_config_option`, reported on the supervisor's dedicated status channel: up to 2 retries (3 total setup attempts) with exponential backoff (2s, then 4s).
