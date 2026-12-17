@@ -314,21 +314,28 @@ type effortPresence func(ms *int64, knownPtr, unknownPtr *int, countsCleared boo
 // missing where milliseconds are not.
 type knownCountMerge func(dstMS *int64, dstCount *int, srcMS *int64, srcCount *int) *int
 
+// effortMsMerge merges the milliseconds of a duration. It sees how many turns
+// are known and known not to have it on both sides.
+type effortMsMerge func(a *int64, aKnown, aUnknown int, b *int64, bKnown, bUnknown int) *int64
+
 // effortMergeMode is the rule a merge of two efforts follows for a duration
-// that comes without the count of turns that have it.
+// that comes without the count of turns that have it, or without anything
+// at all.
 type effortMergeMode struct {
 	presence   effortPresence
 	knownCount knownCountMerge
+	ms         effortMsMerge
 }
 
 // requestEffortMerge is the rule for the effort of requests, roles and cards.
-var requestEffortMerge = effortMergeMode{presence: durationPresenceCounts, knownCount: addKnownCounts}
+var requestEffortMerge = effortMergeMode{presence: durationPresenceCounts, knownCount: addKnownCounts, ms: mergeOptionalMS}
 
 // groupEffortMerge is the rule for the effort of saved groups of one model.
 // Milliseconds without a count of turns are kept through the merge, and the
 // count stays absent: no count is derived from them, and the count of
-// another merged turn does not stand in for it.
-var groupEffortMerge = effortMergeMode{presence: durationPresenceWithUncountedMS, knownCount: keepKnownCountAbsent}
+// another merged turn does not stand in for it. Where nothing was stated,
+// nothing is stated after the merge.
+var groupEffortMerge = effortMergeMode{presence: durationPresenceWithUncountedMS, knownCount: keepKnownCountAbsent, ms: mergeGroupMS}
 
 func addKnownCounts(_ *int64, dstCount *int, _ *int64, srcCount *int) *int {
 	return addOptIntPtr(dstCount, srcCount)
@@ -343,6 +350,21 @@ func keepKnownCountAbsent(dstMS *int64, dstCount *int, srcMS *int64, srcCount *i
 		return nil
 	}
 	return addOptIntPtr(dstCount, srcCount)
+}
+
+// mergeGroupMS adds only the milliseconds the reports state. The turn
+// counts describe coverage, not whether zero milliseconds were measured.
+// In particular, a synthesized zero could erase the known count of a
+// measured turn on a subsequent merge via keepKnownCountAbsent.
+func mergeGroupMS(a *int64, _, _ int, b *int64, _, _ int) *int64 {
+	switch {
+	case a == nil:
+		return copyInt64Ptr(b)
+	case b == nil:
+		return copyInt64Ptr(a)
+	default:
+		return int64Ptr(*a + *b)
+	}
 }
 
 // mergeEffort combines two EffortMetric values.
@@ -362,9 +384,11 @@ func mergeEffort(dst, src EffortMetric, sameRequestDisjointSlices bool) EffortMe
 }
 
 // mergeGroupEffort combines the effort of two saved groups of one model, as
-// the analysis does for a model group. It differs from mergeEffort in one
-// way: a duration that a report states without the count of turns that have
-// it is kept, and its count stays absent through the merge.
+// the analysis does for a model group. It differs from mergeEffort in two
+// ways, each for total, setup and prompt time on its own: a duration that a
+// report states without the count of turns that have it is kept, and its
+// count stays absent through the merge; a duration that no report states is
+// not made into zero.
 func mergeGroupEffort(dst, src EffortMetric, sameRequestDisjointSlices bool) EffortMetric {
 	return mergeEffortMode(dst, src, sameRequestDisjointSlices, groupEffortMerge)
 }
@@ -382,13 +406,13 @@ func mergeEffortMode(dst, src EffortMetric, sameRequestDisjointSlices bool, mode
 
 	out := EffortMetric{
 		ClaimedTurns: dst.ClaimedTurns + src.ClaimedTurns,
-		TotalMS:      mergeOptionalMS(dst.TotalMS, dstTotK, dstTotU, src.TotalMS, srcTotK, srcTotU),
-		SetupMS:      mergeOptionalMS(dst.SetupMS, dstSetK, dstSetU, src.SetupMS, srcSetK, srcSetU),
-		PromptMS:     mergeOptionalMS(dst.PromptMS, dstPrmK, dstPrmU, src.PromptMS, srcPrmK, srcPrmU),
+		TotalMS:      mode.ms(dst.TotalMS, dstTotK, dstTotU, src.TotalMS, srcTotK, srcTotU),
+		SetupMS:      mode.ms(dst.SetupMS, dstSetK, dstSetU, src.SetupMS, srcSetK, srcSetU),
+		PromptMS:     mode.ms(dst.PromptMS, dstPrmK, dstPrmU, src.PromptMS, srcPrmK, srcPrmU),
 	}
 	out.mergeTurnCounts(dst, src, mode.knownCount, sameRequestDisjointSlices && dstActive && srcActive)
 	out.WallClockActiveMS = mergedWallClock(dst, src, dstTotK, dstTotU, srcTotK, srcTotU,
-		dstActive, srcActive, sameRequestDisjointSlices)
+		dstActive, srcActive, sameRequestDisjointSlices, mode.ms)
 	// A merged effort has turns of unknown duration when a side says so or
 	// carried the fact. The check does not depend on the summed duration:
 	// when every duration is unknown the sum is nil, and the fact still has
@@ -420,10 +444,10 @@ func (out *EffortMetric) mergeTurnCounts(dst, src EffortMetric, knownCount known
 // mergedWallClock derives the overlap-free time of two efforts. Windows of
 // one request add. For anything else it is kept only while one side has
 // activity: the overlap between two active efforts is not known.
-func mergedWallClock(dst, src EffortMetric, dstTotK, dstTotU, srcTotK, srcTotU int, dstActive, srcActive, sameRequestDisjointSlices bool) *int64 {
+func mergedWallClock(dst, src EffortMetric, dstTotK, dstTotU, srcTotK, srcTotU int, dstActive, srcActive, sameRequestDisjointSlices bool, mergeMS effortMsMerge) *int64 {
 	switch {
 	case !dstActive && !srcActive:
-		return mergeOptionalMS(dst.WallClockActiveMS, dstTotK, dstTotU, src.WallClockActiveMS, srcTotK, srcTotU)
+		return mergeMS(dst.WallClockActiveMS, dstTotK, dstTotU, src.WallClockActiveMS, srcTotK, srcTotU)
 	case dstActive && !srcActive:
 		return copyInt64Ptr(dst.WallClockActiveMS)
 	case !dstActive && srcActive:
@@ -567,7 +591,10 @@ func computeDerived(u UsageMetrics) DerivedTokens {
 	d := DerivedTokens{
 		RemainderNote: nonCachedRemainderNote,
 	}
-	if !u.TotalTokens.Overflow && u.TotalTokens.Total != nil && u.TotalTokens.ReportedTurns > 0 {
+	// The average needs the count of turns that reported the tokens. Where
+	// that count is unknown, it stays out, also after a merge with a counter
+	// that knows its own count.
+	if !u.TotalTokens.Overflow && !u.TotalTokens.CoverageUnknown && u.TotalTokens.Total != nil && u.TotalTokens.ReportedTurns > 0 {
 		avg := float64(*u.TotalTokens.Total) / float64(u.TotalTokens.ReportedTurns)
 		d.AvgTotalTokensPerTurn = &avg
 	}
@@ -607,7 +634,7 @@ func counterCoverageString(c UsageCounter) string {
 			return fmt.Sprintf("покрытие ходов неизвестно (всего ходов: %d), переполнение", c.TotalTurns)
 		}
 		if c.Total != nil {
-			return fmt.Sprintf("покрытие ходов неизвестно (передан агрегат; всего ходов: %d)", c.TotalTurns)
+			return fmt.Sprintf("покрытие ходов неизвестно (всего ходов: %d)", c.TotalTurns)
 		}
 		return fmt.Sprintf("покрытие ходов неизвестно (нет значения; всего ходов: %d)", c.TotalTurns)
 	}

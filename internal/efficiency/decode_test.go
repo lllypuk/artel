@@ -495,9 +495,10 @@ func derefInt(p *int) int {
 // for some of its turns look complete, or its claimed turns and setup time
 // dropped when the count of unknown durations is filled in.
 func TestGroupEffortWithoutDurationsLeavesTurnsUnknown(t *testing.T) {
-	// An effort that states no setup time reads as a setup time of zero
-	// once it is merged: no turn is known to lack it.
-	noSetup := int64Ptr(0)
+	// An effort that states no setup time states none after a merge either.
+	// The earlier expectation here was a zero that the merge made up; no
+	// report stated it, and a reader would take it for a measurement.
+	noSetup := (*int64)(nil)
 	for _, tc := range []struct {
 		name           string
 		effort         map[string]any

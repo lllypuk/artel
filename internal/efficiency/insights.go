@@ -81,11 +81,11 @@ func collectTokenUsageGaps(u UsageMetrics) []AttributionGap {
 			NextCheck: "Проверить, отдаёт ли адаптер per-turn cost в PromptResponse.usage, или сопоставлять отчёт с внешним биллингом по датам и ролям вне Artel.",
 		})
 	}
-	if u.ModelCalls.ReportedTurns < u.ModelCalls.TotalTurns {
+	if hasTokenCoverageGap(u.ModelCalls) {
 		gaps = append(gaps, AttributionGap{
 			Area:      "Число обращений к модели (model_calls)",
 			Severity:  "high",
-			Gap:       fmt.Sprintf("Покрытие model_calls: %d/%d ходов.", u.ModelCalls.ReportedTurns, u.ModelCalls.TotalTurns),
+			Gap:       "model_calls: " + counterCoverageString(u.ModelCalls) + ".",
 			Limit:     "Один ход ACP может содержать десятки вызовов модели с инструментами; без model_calls нельзя отличить длинную цепочку вызовов с перечитыванием кеша от чрезмерного контекста на один вызов.",
 			NextCheck: "Сохранять полные отчёты artelctl stats request/agents и отдельно оценивать поддержку model_calls конкретным адаптером (agy/Codex/Pi).",
 		})
@@ -101,9 +101,10 @@ func collectTokenUsageGaps(u UsageMetrics) []AttributionGap {
 	}
 	if hasPartialTokenSplit(u) {
 		gaps = append(gaps, AttributionGap{
-			Area:      "Разбивка токенов (input / output / cached_write / thought)",
-			Severity:  "high",
-			Gap:       fmt.Sprintf("input=%d/%d, output=%d/%d, cached_write=%d/%d, thought=%d/%d.", u.InputTokens.ReportedTurns, u.InputTokens.TotalTurns, u.OutputTokens.ReportedTurns, u.OutputTokens.TotalTurns, u.CachedWriteTokens.ReportedTurns, u.CachedWriteTokens.TotalTurns, u.ThoughtTokens.ReportedTurns, u.ThoughtTokens.TotalTurns),
+			Area:     "Разбивка токенов (input / output / cached_write / thought)",
+			Severity: "high",
+			Gap: fmt.Sprintf("input: %s; output: %s; cached_write: %s; thought: %s.", counterCoverageString(u.InputTokens),
+				counterCoverageString(u.OutputTokens), counterCoverageString(u.CachedWriteTokens), counterCoverageString(u.ThoughtTokens)),
 			Limit:     "Без отдельных счётчиков input, output, cached_write и thought состав разности total_tokens - cached_read_tokens неизвестен; нельзя приписывать её свежему вводу, выводу или размышлениям.",
 			NextCheck: "Выгружать полные JSON-отчёты artelctl stats request --request <UUID> и artelctl stats agents --request <UUID>, сохраняя все поля usage.",
 		})
@@ -112,10 +113,12 @@ func collectTokenUsageGaps(u UsageMetrics) []AttributionGap {
 }
 
 func hasPartialTokenSplit(u UsageMetrics) bool {
-	return u.InputTokens.ReportedTurns < u.InputTokens.TotalTurns ||
-		u.OutputTokens.ReportedTurns < u.OutputTokens.TotalTurns ||
-		u.CachedWriteTokens.ReportedTurns < u.CachedWriteTokens.TotalTurns ||
-		u.ThoughtTokens.ReportedTurns < u.ThoughtTokens.TotalTurns
+	return hasTokenCoverageGap(u.InputTokens) || hasTokenCoverageGap(u.OutputTokens) ||
+		hasTokenCoverageGap(u.CachedWriteTokens) || hasTokenCoverageGap(u.ThoughtTokens)
+}
+
+func hasTokenCoverageGap(c UsageCounter) bool {
+	return c.CoverageUnknown || c.MissingTurns > 0
 }
 
 func collectScopeCoverageGaps(report *AnalysisReport) []AttributionGap {
@@ -278,12 +281,15 @@ func formatTotalTokensObservation(tot AggregateTotals, usageScope string) (strin
 	if u.TotalTokens.Overflow || u.TotalTokens.Total == nil {
 		return "", false
 	}
-	cov := fmt.Sprintf("%d/%d ходов", u.TotalTokens.ReportedTurns, u.TotalTokens.TotalTurns)
 	prefix := totalTokensObservationPrefix(tot, usageScope)
-	if u.TotalTokens.MissingTurns > 0 {
+	if !u.TotalTokens.CoverageUnknown && u.TotalTokens.MissingTurns > 0 {
 		prefix += "Нижняя оценка (неполное покрытие): "
 	}
-	line := fmt.Sprintf("%stotal_tokens = %s (покрытие %s)", prefix, formatInt64(*u.TotalTokens.Total), cov)
+	coverage := fmt.Sprintf("покрытие %d/%d ходов", u.TotalTokens.ReportedTurns, u.TotalTokens.TotalTurns)
+	if u.TotalTokens.CoverageUnknown {
+		coverage = counterCoverageString(u.TotalTokens)
+	}
+	line := fmt.Sprintf("%stotal_tokens = %s (%s)", prefix, formatInt64(*u.TotalTokens.Total), coverage)
 	if !u.CachedReadTokens.Overflow && u.CachedReadTokens.Total != nil {
 		switch {
 		case u.CachedReadTokens.CoverageUnknown:

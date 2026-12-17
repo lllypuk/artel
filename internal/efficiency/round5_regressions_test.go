@@ -161,9 +161,10 @@ func TestRound5UnknownDurationSurvivesMerges(t *testing.T) {
 			}
 			// The fact of the unknown duration outlives the cleared counts,
 			// also while no duration is known at all. The turns belong to
-			// different requests, so their overlap-free time is unknown.
-			if !e.DurationIncomplete || e.WallClockActiveMS != nil || e.KnownDurationTurns != nil || e.UnknownDurationTurns != nil {
-				t.Fatalf("the unknown duration must stay marked and no overlap-free time derived: %+v", e)
+			// different requests, so their overlap-free time is unknown. No
+			// window states a setup or prompt time, so none is made up.
+			if !e.DurationIncomplete || e.WallClockActiveMS != nil || e.KnownDurationTurns != nil || e.UnknownDurationTurns != nil || e.SetupMS != nil || e.PromptMS != nil {
+				t.Fatalf("the unknown duration must stay marked, no overlap-free time derived and no setup or prompt time made up: %+v", e)
 			}
 			if !sameInt64Ptr(e.TotalMS, tc.wantMS) {
 				t.Fatalf("total_ms=%v, want %v", e.TotalMS, tc.wantMS)
@@ -398,6 +399,251 @@ func TestRound5KnownCountStaysAbsentThroughMerges(t *testing.T) {
 			}
 		})
 	}
+}
+
+// groupTurns is a saved group M with the given effort, or without an effort
+// section when effort is nil, and a usage of n turns.
+type groupTurns struct {
+	effort map[string]any
+	turns  int
+}
+
+// writeGroupTurns saves one request per group in the given order. The file
+// names make the analysis meet the requests in that order.
+func writeGroupTurns(t *testing.T, groups []groupTurns) string {
+	t.Helper()
+	dir := t.TempDir()
+	for i, g := range groups {
+		writeRaw(t, dir, fmt.Sprintf("%02d.json", i), rawRequestOfGroup(fmt.Sprintf("97979797-9797-4979-8979-%012d", i+1), g))
+	}
+	return dir
+}
+
+func rawRequestOfGroup(requestID string, g groupTurns) map[string]any {
+	group := rawGroupWithEffort("M", g.effort)
+	group["usage"] = rawUsageOfTurns(g.turns)
+	return rawRequest(requestID, map[string]any{"usage": rawUsageOfTurns(g.turns), "agents": []any{group}})
+}
+
+// TestRound5UnstatedDurationIsNotAZero covers bugs+impl-1 of the third review
+// round: a group that states neither a duration nor any count of turns for
+// it. The visible failure is a measured zero that no report stated: merging
+// two such groups made 0, the next merge read that 0 as a stated duration
+// without a count, and it then erased the known count of a measured turn or
+// turned an unknown duration into 0 next to an interrupted turn. The earlier
+// checks missed it because they looked at the summed duration only, and one
+// expectation pinned the artificial zero itself.
+func TestRound5UnstatedDurationIsNotAZero(t *testing.T) {
+	// States the total duration only; setup and prompt are left out.
+	totalOnly := map[string]any{"claimed_turns": 1, "known_duration_turns": 1, "total_ms": 60000}
+	measured := map[string]any{
+		"claimed_turns": 1, "known_duration_turns": 1, "total_ms": 30000,
+		"setup_ms": 3000, "setup_known_turns": 1, "setup_unknown_turns": 0,
+		"prompt_ms": 27000, "prompt_known_turns": 1, "prompt_unknown_turns": 0,
+	}
+	interrupted := map[string]any{"claimed_turns": 1, "known_duration_turns": 0, "unknown_duration_turns": 1, "total_ms": nil}
+	zeroTurns := groupTurns{}
+	zeroSetup := map[string]any{
+		"claimed_turns": 1, "known_duration_turns": 1, "total_ms": 60000,
+		"setup_ms": 0, "setup_known_turns": 0, "setup_unknown_turns": 0,
+	}
+	for _, tc := range []struct {
+		name     string
+		groups   []groupTurns
+		wantMS   *int64 // total duration; nil: none is known
+		wantText string
+		check    func(e efficiency.EffortMetric) bool
+	}{
+		{"total_only_then_measured", []groupTurns{{totalOnly, 1}, {measured, 1}}, int64Ptr(90000), "1 мин 30 с\n", setupAndPromptKept},
+		{"measured_then_total_only", []groupTurns{{measured, 1}, {totalOnly, 1}}, int64Ptr(90000), "1 мин 30 с\n", setupAndPromptKept},
+		// Next to an interrupted turn the counts of both turns are known, so
+		// the share is exact.
+		{"total_only_then_interrupted", []groupTurns{{totalOnly, 1}, {interrupted, 1}}, int64Ptr(60000), "1 мин 0 с (известно для 1 из 2 ходов)\n", nothingStatedForSetupAndPrompt},
+		{"interrupted_then_total_only", []groupTurns{{interrupted, 1}, {totalOnly, 1}}, int64Ptr(60000), "1 мин 0 с (известно для 1 из 2 ходов)\n", nothingStatedForSetupAndPrompt},
+		{"zero_turn_group_then_interrupted", []groupTurns{zeroTurns, {interrupted, 1}}, nil, "нет данных\n", nothingStatedForSetupAndPrompt},
+		{"interrupted_then_zero_turn_group", []groupTurns{{interrupted, 1}, zeroTurns}, nil, "нет данных\n", nothingStatedForSetupAndPrompt},
+		{"zero_turn_group_measured_interrupted", []groupTurns{zeroTurns, {measured, 1}, {interrupted, 1}}, int64Ptr(30000), "30.0 с (известно для 1 из 2 ходов)\n", setupAndPromptKept},
+		// A zero that a report states is a measurement and survives a merge
+		// with a group that states nothing for setup.
+		{"stated_zero_setup_then_group_without_setup", []groupTurns{{zeroSetup, 1}, {totalOnly, 1}}, int64Ptr(120000), "2 мин 0 с\n", statedZeroSetupKept},
+		{"group_without_setup_then_stated_zero_setup", []groupTurns{{totalOnly, 1}, {zeroSetup, 1}}, int64Ptr(120000), "2 мин 0 с\n", statedZeroSetupKept},
+		// The counts of all three turns are known, so the share is exact.
+		{"two_groups_without_effort_then_measured", []groupTurns{{nil, 1}, {nil, 1}, {measured, 1}}, int64Ptr(30000), "30.0 с (известно для 1 из 3 ходов)\n", setupAndPromptKept},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := loadAndAnalyzeDir(t, writeGroupTurns(t, tc.groups))
+			for _, e := range []efficiency.EffortMetric{rep.Models[0].Effort, modelEffortAsExported(t, rep)} {
+				if !sameInt64Ptr(e.TotalMS, tc.wantMS) || e.WallClockActiveMS != nil || !tc.check(e) {
+					t.Fatalf("effort of the group: %+v", e)
+				}
+			}
+			assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel), "активное время: "+tc.wantText)
+			assertContainsAll(t, "markdown", markdownSection(efficiency.FormatMarkdown(rep), "5"), "| "+strings.TrimSuffix(tc.wantText, "\n")+" |")
+		})
+	}
+
+	t.Run("two_incomplete_windows_then_measured", func(t *testing.T) {
+		dir := t.TempDir()
+		for i, w := range []struct {
+			window map[string]any
+			effort map[string]any
+		}{
+			{rawWindow("2026-12-14T11:00:00Z", nil, nil), nil},
+			{rawWindow("2026-12-14T12:00:00Z", "2026-12-14T11:00:00Z", "2026-12-14T12:00:00Z"), nil},
+			{rawWindow("2026-12-14T13:00:00Z", "2026-12-14T12:00:00Z", "2026-12-14T13:00:00Z"), measured},
+		} {
+			request := rawRequestOfGroup(rawFirst, groupTurns{w.effort, 1})
+			request["window"] = w.window
+			writeRaw(t, dir, fmt.Sprintf("%d.json", i), request)
+		}
+		rep := loadAndAnalyzeDir(t, dir)
+		e := modelEffortAsExported(t, rep)
+		if !sameInt64Ptr(e.TotalMS, int64Ptr(30000)) || !sameInt64Ptr(e.SetupMS, int64Ptr(3000)) || !sameInt64Ptr(e.PromptMS, int64Ptr(27000)) ||
+			!e.DurationIncomplete || e.KnownDurationTurns != nil || e.SetupKnownTurns != nil || e.PromptKnownTurns != nil {
+			t.Fatalf("window merge must keep measured milliseconds but cannot derive counts: %+v", e)
+		}
+	})
+}
+
+// setupAndPromptKept holds the setup and prompt time of the measured turn.
+func setupAndPromptKept(e efficiency.EffortMetric) bool {
+	return e.SetupMS != nil && *e.SetupMS == 3000 && e.SetupKnownTurns != nil && *e.SetupKnownTurns == 1 &&
+		e.PromptMS != nil && *e.PromptMS == 27000 && e.PromptKnownTurns != nil && *e.PromptKnownTurns == 1
+}
+
+// statedZeroSetupKept holds the zero of setup time that a report stated
+// together with its count; no report stated a prompt time.
+func statedZeroSetupKept(e efficiency.EffortMetric) bool {
+	return e.SetupMS != nil && *e.SetupMS == 0 && e.SetupKnownTurns != nil && *e.SetupKnownTurns == 0 && e.PromptMS == nil && e.PromptKnownTurns == nil
+}
+
+// nothingStatedForSetupAndPrompt holds that no report stated either.
+func nothingStatedForSetupAndPrompt(e efficiency.EffortMetric) bool {
+	return e.SetupMS == nil && e.SetupKnownTurns == nil && e.PromptMS == nil && e.PromptKnownTurns == nil
+}
+
+// TestRound5ReportedTurnsRestoredOrUnknown covers adversarial-2 of the third
+// review round: a counter that states tokens and leaves out reported_turns.
+// The visible failure is 100 tokens declared reported on 0 turns with 1 turn
+// missing, and an average of 200 tokens per turn once a full turn of 100 is
+// added. The earlier checks restored the denominator, the missing turns, but
+// never read the average, and every fixture that stated tokens also stated
+// reported_turns.
+func TestRound5ReportedTurnsRestoredOrUnknown(t *testing.T) {
+	loaded := func(turns int, row map[string]any) efficiency.UsageCounter {
+		dir := t.TempDir()
+		writeRaw(t, dir, "request.json", rawRequest(rawFirst, map[string]any{"usage": map[string]any{"acp_turns": turns, "total_tokens": row}}))
+		ds, err := efficiency.Load(efficiency.LoadOptions{Inputs: []string{dir}})
+		if err != nil {
+			t.Fatalf("the export must load: %v", err)
+		}
+		return ds.Artifacts[0].Request.Usage.TotalTokens
+	}
+	// A counter as the loader must leave it: tokens, reported and missing
+	// turns, the denominator, and whether the coverage is unknown.
+	type counter struct {
+		tokens            *int64
+		reported, missing int
+		turns             int
+		unknown           bool
+	}
+	t.Run("rows", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			turns int
+			row   map[string]any
+			want  counter
+		}{
+			{"count_left_out_and_restored", 1, map[string]any{"total": 100, "total_turns": 1, "missing_turns": 0}, counter{int64Ptr(100), 1, 0, 1, false}},
+			{"restored_for_two_turns", 2, map[string]any{"total": 100, "total_turns": 2, "missing_turns": 0}, counter{int64Ptr(100), 2, 0, 2, false}},
+			{"restored_with_a_stated_gap", 3, map[string]any{"total": 100, "total_turns": 3, "missing_turns": 1}, counter{int64Ptr(100), 2, 1, 3, false}},
+			{"explicit_zero_of_tokens_restored", 1, map[string]any{"total": 0, "total_turns": 1, "missing_turns": 0}, counter{int64Ptr(0), 1, 0, 1, false}},
+			{"no_counts_at_all", 1, map[string]any{"total": 100}, counter{int64Ptr(100), 0, 0, 1, true}},
+			{"total_turns_without_missing", 1, map[string]any{"total": 100, "total_turns": 1}, counter{int64Ptr(100), 0, 0, 1, true}},
+			{"null_reported_turns_is_omitted", 1, map[string]any{"total": 100, "total_turns": 1, "missing_turns": 0, "reported_turns": nil}, counter{int64Ptr(100), 1, 0, 1, false}},
+			{"value_with_every_turn_missing", 1, map[string]any{"total": 100, "total_turns": 1, "missing_turns": 1}, counter{int64Ptr(100), 0, 0, 1, true}},
+			{"explicit_zero_reported_is_not_inferred", 1, map[string]any{"total": 100, "total_turns": 1, "missing_turns": 0, "reported_turns": 0}, counter{int64Ptr(100), 0, 0, 1, true}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := loaded(tc.turns, tc.row)
+				if !sameInt64Ptr(c.Total, tc.want.tokens) || c.ReportedTurns != tc.want.reported || c.MissingTurns != tc.want.missing || c.TotalTurns != tc.want.turns || c.CoverageUnknown != tc.want.unknown {
+					t.Fatalf("counter reconciled to tokens=%v reported=%d missing=%d total_turns=%d unknown=%t, want tokens=%v reported=%d missing=%d total_turns=%d unknown=%t",
+						c.Total, c.ReportedTurns, c.MissingTurns, c.TotalTurns, c.CoverageUnknown, tc.want.tokens, tc.want.reported, tc.want.missing, tc.want.turns, tc.want.unknown)
+				}
+			})
+		}
+	})
+
+	leftOut := map[string]any{"total": 100, "total_turns": 1, "missing_turns": 0}
+	full := map[string]any{"total": 100, "reported_turns": 1, "missing_turns": 0, "total_turns": 1}
+	for _, tc := range []struct {
+		name     string
+		rows     []map[string]any // total_tokens of one turn per request, in the order the analysis merges them
+		wantAvg  *float64
+		wantCell string // the total_tokens cell of the model
+	}{
+		{"left_out_then_full", []map[string]any{leftOut, full}, float64Ptr(100), "200"},
+		{"full_then_left_out", []map[string]any{full, leftOut}, float64Ptr(100), "200"},
+		{"unknown_then_full", []map[string]any{{"total": 100}, full}, nil, "200 (покр. неизв.)"},
+		{"full_then_unknown", []map[string]any{full, {"total": 100}}, nil, "200 (покр. неизв.)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for i, row := range tc.rows {
+				group := rawGroup("M", nil)
+				group["usage"] = map[string]any{"acp_turns": 1, "total_tokens": row}
+				writeRaw(t, dir, fmt.Sprintf("%02d.json", i), rawRequest(fmt.Sprintf("98989898-9898-4989-8989-%012d", i+1), map[string]any{
+					"usage":  map[string]any{"acp_turns": 1, "total_tokens": row},
+					"agents": []any{group},
+				}))
+			}
+			rep := loadAndAnalyzeDir(t, dir)
+			total := rep.Models[0].Usage.TotalTokens
+			if total.Total == nil || *total.Total != 200 || total.TotalTurns != 2 {
+				t.Fatalf("tokens are summed over both turns: %+v", total)
+			}
+			// The average follows the coverage: exact where it is known for
+			// every merged turn, absent where it is not.
+			for _, d := range []efficiency.DerivedTokens{rep.Totals.Derived, rep.Models[0].Derived} {
+				if !sameFloat(d.AvgTotalTokensPerTurn, tc.wantAvg) {
+					t.Errorf("average tokens per turn = %v, want %v (counter %+v)", d.AvgTotalTokensPerTurn, tc.wantAvg, total)
+				}
+			}
+			assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel), "total: "+tc.wantCell+", model_calls:")
+			assertContainsAll(t, "markdown", markdownSection(efficiency.FormatMarkdown(rep), "5"), "| "+tc.wantCell+" | ")
+			if tc.wantAvg == nil {
+				// The observation of the totals says the same; it does not
+				// print the count of one side as the coverage of both.
+				assertContainsAll(t, "text", efficiency.FormatText(rep), "total_tokens = 200 (покрытие ходов неизвестно")
+			}
+			data, err := efficiency.FormatJSON(rep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var exported struct {
+				Models []struct {
+					Usage struct {
+						TotalTokens efficiency.UsageCounter `json:"total_tokens"`
+					} `json:"usage"`
+					Derived efficiency.DerivedTokens `json:"derived"`
+				} `json:"models"`
+			}
+			if err := json.Unmarshal(data, &exported); err != nil {
+				t.Fatal(err)
+			}
+			m := exported.Models[0]
+			if m.Usage.TotalTokens.CoverageUnknown != (tc.wantAvg == nil) || !sameFloat(m.Derived.AvgTotalTokensPerTurn, tc.wantAvg) {
+				t.Errorf("unexpected exported coverage or average: %+v", m)
+			}
+		})
+	}
+}
+
+func sameFloat(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 // TestRound5SnapshotOutcomeIgnoresBundleAnnotation covers docs+tests-1: one
@@ -681,6 +927,11 @@ func TestRound5CounterRowsReconcileWithTurns(t *testing.T) {
 			want  row
 		}{
 			{"total_turns_only", 1, map[string]any{"total_turns": 1}, row{0, 1, 1}},
+			// A sparse summary's counts alone must not show full money coverage:
+			// previous checks covered only a summary without missing_turns.
+			{"counts_without_currency_amount", 1, map[string]any{"total_turns": 1, "missing_turns": 0, "by_currency": []any{map[string]any{"currency": "USD", "total": nil}}}, row{0, 1, 1}},
+			{"count_left_out_and_restored", 1, map[string]any{"total_turns": 1, "missing_turns": 0, "by_currency": []any{map[string]any{"currency": "USD", "total": 0.1}}}, row{1, 0, 1}},
+			{"restored_for_two_turns", 2, map[string]any{"total_turns": 2, "missing_turns": 0, "by_currency": []any{map[string]any{"currency": "USD", "total": 0.1}}}, row{2, 0, 2}},
 			{"reported_without_total_turns", 2, map[string]any{"reported_turns": 1, "missing_turns": 0}, row{1, 1, 2}},
 			{"amount_proves_a_reported_turn", 2, map[string]any{"by_currency": []any{map[string]any{"currency": "USD", "total": 0.1, "reported_turns": 1}}}, row{1, 1, 2}},
 			{"amount_without_value_proves_nothing", 1, map[string]any{"by_currency": []any{map[string]any{"currency": "USD", "total": nil, "reported_turns": 1}}}, row{0, 1, 1}},

@@ -191,46 +191,106 @@ func (u *UsageMetrics) coverUnreportedCounters(fields map[string]json.RawMessage
 		{"total_tokens", &u.TotalTokens},
 	}
 	for _, c := range counters {
-		if jsonObject(fields, c.name) == nil {
+		object := jsonObject(fields, c.name)
+		if object == nil {
 			*c.counter = UsageCounter{MissingTurns: u.ACPTurns, TotalTurns: u.ACPTurns}
 			continue
 		}
-		c.counter.reconcileTurns(u.ACPTurns)
+		c.counter.reconcileTurns(u.ACPTurns, statedCounts(object))
 	}
-	u.reconcileCost(fields)
+	u.reconcileCost(jsonObject(fields, "cost"))
+}
+
+// counterStated says which count fields a saved row states. A field the
+// report left out is not a zero.
+type counterStated struct {
+	reported, missing, total bool
+}
+
+func statedCounts(object map[string]json.RawMessage) counterStated {
+	return counterStated{
+		reported: jsonFieldPresent(object, "reported_turns"),
+		missing:  jsonFieldPresent(object, "missing_turns"),
+		total:    jsonFieldPresent(object, "total_turns"),
+	}
+}
+
+// restoreReported derives the count of turns that reported a value from the
+// counts the report states explicitly: total_turns minus missing_turns. It
+// reports false when those two do not agree or leave no turn for the value,
+// so a stated zero of missing turns stays at zero. It is called only where a
+// value is stated.
+func restoreReported(totalTurns, missingTurns int) (int, bool) {
+	if missingTurns < 0 || missingTurns >= totalTurns {
+		return 0, false
+	}
+	return totalTurns - missingTurns, true
 }
 
 // reconcileTurns makes a saved counter agree with itself and with the turns
 // of its usage: every turn is either reported or missing, and the denominator
 // is the largest number of turns any field claims. A turn that produced no
 // value is not a reported turn. A counter that was reported on every turn
-// gains no missing turns when only its total_turns was left out.
-func (c *UsageCounter) reconcileTurns(turns int) {
+// gains no missing turns when only its total_turns was left out. Where a
+// value is stated but the count of turns that reported it is not, the count
+// is taken from total_turns and missing_turns when the report states both;
+// otherwise the coverage is unknown. A stated value with a reported count
+// of zero is inconsistent, not evidence that some other turn reported it.
+func (c *UsageCounter) reconcileTurns(turns int, stated counterStated) {
 	if c.CoverageUnknown {
 		return
 	}
-	reported := c.ReportedTurns
-	if c.Total == nil && !c.Overflow {
+	reported, missing := c.ReportedTurns, c.MissingTurns
+	switch {
+	case c.Total == nil && !c.Overflow:
 		reported = 0
+	case !stated.reported:
+		if !stated.total || !stated.missing {
+			c.markCoverageUnknown(turns)
+			return
+		}
+		var ok bool
+		if reported, ok = restoreReported(c.TotalTurns, c.MissingTurns); !ok {
+			c.markCoverageUnknown(turns)
+			return
+		}
+	case reported <= 0:
+		c.markCoverageUnknown(turns)
+		return
 	}
-	denominator := max(turns, c.TotalTurns, c.ReportedTurns+c.MissingTurns)
+	denominator := max(turns, c.TotalTurns, reported+missing)
 	c.ReportedTurns = reported
 	c.MissingTurns = denominator - reported
 	c.TotalTurns = denominator
 }
 
-// reconcileCost applies the rule of reconcileTurns to the cost of a usage. A
-// currency amount proves a reported turn even when the summary row of the
-// cost does not count it.
-func (u *UsageMetrics) reconcileCost(fields map[string]json.RawMessage) {
-	if jsonObject(fields, "cost") == nil {
+// markCoverageUnknown marks a counter whose value is stated while the turns
+// that reported it are not known. Its counts then state nothing.
+func (c *UsageCounter) markCoverageUnknown(turns int) {
+	c.CoverageUnknown = true
+	c.TotalTurns = max(turns, c.TotalTurns)
+	c.ReportedTurns, c.MissingTurns = 0, 0
+}
+
+// reconcileCost aligns the cost summary with the usage. Its reported count
+// can be restored from stated counts only if at least one currency was
+// reported. Currency rows may also state a higher reported count.
+func (u *UsageMetrics) reconcileCost(object map[string]json.RawMessage) {
+	if object == nil {
 		u.Cost = UsageCostSummary{ByCurrency: []CurrencyCost{}, MissingTurns: u.ACPTurns, TotalTurns: u.ACPTurns}
 		return
 	}
 	reported := u.Cost.ReportedTurns
+	stated := statedCounts(object)
 	for _, entry := range u.Cost.ByCurrency {
-		if (entry.Total != nil || entry.Overflow) && entry.ReportedTurns > reported {
-			reported = entry.ReportedTurns
+		if entry.Total == nil && !entry.Overflow {
+			continue
+		}
+		reported = max(reported, entry.ReportedTurns)
+		if !stated.reported && stated.total && stated.missing {
+			if restored, ok := restoreReported(u.Cost.TotalTurns, u.Cost.MissingTurns); ok {
+				reported = max(reported, restored)
+			}
 		}
 	}
 	denominator := max(u.ACPTurns, u.Cost.TotalTurns, u.Cost.ReportedTurns+u.Cost.MissingTurns, reported)
