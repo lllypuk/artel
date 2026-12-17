@@ -59,11 +59,7 @@ func (g *AgentGroupStats) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	out := AgentGroupStats(decoded)
-	if effort := jsonObject(fields, "effort"); !effortStatesDurations(effort) && out.Usage.ACPTurns > 0 {
-		// Only the count of unknown durations is added. What the section
-		// does state, claimed turns or setup time, is kept.
-		out.Effort.UnknownDurationTurns = intPtr(out.Usage.ACPTurns)
-	}
+	out.Effort.reconcileGroupDurations(out.Usage.ACPTurns)
 	out.ReliabilityExported = reliabilityExported(jsonObject(fields, "reliability"), int64(out.Usage.ACPTurns))
 	*g = out
 	return nil
@@ -129,10 +125,21 @@ func jsonIntsAllPresent(fields map[string]json.RawMessage, names ...string) bool
 	return true
 }
 
-// effortStatesDurations reports whether a saved effort says anything about
-// the duration of the turns: a total, or how many durations are unknown.
-func effortStatesDurations(effort map[string]json.RawMessage) bool {
-	return jsonIntPresent(effort, "total_ms") || jsonIntPresent(effort, "unknown_duration_turns")
+// reconcileGroupDurations counts turns without total_ms as unmeasured, even
+// if the export included counts. Usage and effort can describe the same
+// turns; take the largest count, not their sum. Overlapping turns may include
+// turns claimed outside the window. Keep setup and prompt data independent.
+func (e *EffortMetric) reconcileGroupDurations(turns int) {
+	if e.TotalMS != nil {
+		return
+	}
+	durationTurns := intPtrVal(e.KnownDurationTurns) + intPtrVal(e.UnknownDurationTurns)
+	if turns = max(turns, e.ClaimedTurns, intPtrVal(e.OverlappingTurns), durationTurns); turns > 0 {
+		if e.KnownDurationTurns != nil {
+			e.KnownDurationTurns = intPtr(0)
+		}
+		e.UnknownDurationTurns = intPtr(turns)
+	}
 }
 
 // requestPresence records the result fields of one request report that the
@@ -264,33 +271,37 @@ func (c *UsageCounter) reconcileTurns(turns int, stated counterStated) {
 	c.TotalTurns = denominator
 }
 
-// markCoverageUnknown marks a counter whose value is stated while the turns
-// that reported it are not known. Its counts then state nothing.
+// markCoverageUnknown preserves an explicit missing count as a lower bound
+// if at least one turn could still have supplied the stated value.
 func (c *UsageCounter) markCoverageUnknown(turns int) {
 	c.CoverageUnknown = true
 	c.TotalTurns = max(turns, c.TotalTurns)
-	c.ReportedTurns, c.MissingTurns = 0, 0
+	c.ReportedTurns = 0
+	if c.MissingTurns < 0 || c.MissingTurns >= c.TotalTurns {
+		c.MissingTurns = 0
+	}
 }
 
-// reconcileCost aligns the cost summary with the usage. Its reported count
-// can be restored from stated counts only if at least one currency was
-// reported. Currency rows may also state a higher reported count.
+// reconcileCost aligns the cost summary with the usage. A turn in a saved
+// report contributes to at most one currency, so the sum of countable rows
+// is a lower bound on coverage even if the cost summary omits its count.
 func (u *UsageMetrics) reconcileCost(object map[string]json.RawMessage) {
 	if object == nil {
 		u.Cost = UsageCostSummary{ByCurrency: []CurrencyCost{}, MissingTurns: u.ACPTurns, TotalTurns: u.ACPTurns}
 		return
 	}
-	reported := u.Cost.ReportedTurns
-	stated := statedCounts(object)
+	currencyTurns := 0
+	hasCurrencyValue := false
 	for _, entry := range u.Cost.ByCurrency {
-		if entry.Total == nil && !entry.Overflow {
-			continue
+		if entry.Total != nil || entry.Overflow {
+			hasCurrencyValue = true
+			currencyTurns += max(0, entry.ReportedTurns)
 		}
-		reported = max(reported, entry.ReportedTurns)
-		if !stated.reported && stated.total && stated.missing {
-			if restored, ok := restoreReported(u.Cost.TotalTurns, u.Cost.MissingTurns); ok {
-				reported = max(reported, restored)
-			}
+	}
+	reported := max(u.Cost.ReportedTurns, currencyTurns)
+	if stated := statedCounts(object); hasCurrencyValue && !stated.reported && stated.total && stated.missing {
+		if restored, ok := restoreReported(u.Cost.TotalTurns, u.Cost.MissingTurns); ok {
+			reported = max(reported, restored)
 		}
 	}
 	denominator := max(u.ACPTurns, u.Cost.TotalTurns, u.Cost.ReportedTurns+u.Cost.MissingTurns, reported)

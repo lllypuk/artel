@@ -556,3 +556,34 @@ func TestGroupEffortWithoutDurationsLeavesTurnsUnknown(t *testing.T) {
 			"активное время: 30.0 с (известно для 1 из 2 ходов)")
 	})
 }
+
+// A stale known count with no milliseconds previously counted the same turn
+// twice or hid it from coverage. Earlier fixtures with missing total_ms did
+// not also have a positive known count.
+func TestGroupEffortCountWithoutMillisecondsStaysUnknown(t *testing.T) {
+	for _, gap := range []struct {
+		name   string
+		effort map[string]any
+	}{
+		{"unknown_count_omitted", map[string]any{"known_duration_turns": 1}},
+		{"unknown_count_zero", map[string]any{"known_duration_turns": 1, "unknown_duration_turns": 0}},
+	} {
+		for _, gapFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/gap_first=%t", gap.name, gapFirst), func(t *testing.T) {
+				groups := []groupTurns{{gap.effort, 1}, {rawEffort(60000), 1}}
+				if !gapFirst {
+					groups[0], groups[1] = groups[1], groups[0]
+				}
+				rep := loadAndAnalyzeDir(t, writeGroupTurns(t, groups))
+				e := modelEffortAsExported(t, rep)
+				if !sameInt64Ptr(e.TotalMS, int64Ptr(60000)) || derefInt(e.KnownDurationTurns) != 1 || derefInt(e.UnknownDurationTurns) != 1 || !e.DurationIncomplete {
+					t.Fatalf("effort: got %d measured and %d unknown turns, duration %v, incomplete=%t; want 1 measured and 1 unknown, 60000 ms",
+						derefInt(e.KnownDurationTurns), derefInt(e.UnknownDurationTurns), e.TotalMS, e.DurationIncomplete)
+				}
+				want := "1 мин 0 с (известно для 1 из 2 ходов)"
+				assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel), "активное время: "+want+"\n")
+				assertContainsAll(t, "markdown", markdownSection(efficiency.FormatMarkdown(rep), "5"), "| "+want+" |")
+			})
+		}
+	}
+}

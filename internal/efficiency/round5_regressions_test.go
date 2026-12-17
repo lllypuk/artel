@@ -884,6 +884,95 @@ func TestRound5GroupCoverageKeepsAttributionHonest(t *testing.T) {
 	})
 }
 
+type modelUsageExport struct {
+	Usage struct {
+		CachedReadTokens efficiency.UsageCounter     `json:"cached_read_tokens"`
+		Cost             efficiency.UsageCostSummary `json:"cost"`
+	} `json:"usage"`
+	Derived efficiency.DerivedTokens `json:"derived"`
+}
+
+func modelUsageAsExported(t *testing.T, rep *efficiency.AnalysisReport) modelUsageExport {
+	t.Helper()
+	raw, err := efficiency.FormatJSON(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output struct {
+		Models []modelUsageExport `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &output); err != nil {
+		t.Fatal(err)
+	}
+	if len(output.Models) != 1 {
+		t.Fatalf("expected one exported model, got %d", len(output.Models))
+	}
+	return output.Models[0]
+}
+
+// A known missing cache reading must suppress the ratio and remainder even
+// without exact coverage. Otherwise 80 cache reads out of 200 total appears
+// as 40% and a remainder of 120. Previous tests covered either known coverage
+// or an uncounted aggregate without any evidence of missing turns.
+func TestCacheReadUnknownCoveragePreservesKnownGap(t *testing.T) {
+	makeRequest := func(id string, turns, total int, cached map[string]any) map[string]any {
+		usage := map[string]any{
+			"acp_turns": turns, "total_tokens": map[string]any{"total": total, "reported_turns": turns}, "cached_read_tokens": cached,
+		}
+		return rawRequest(id, map[string]any{"usage": usage, "agents": []any{rawGroup("M", map[string]any{"usage": usage})}})
+	}
+	for _, tc := range []struct {
+		name         string
+		knownGap     bool
+		completeFile string
+	}{
+		{name: "aggregate_without_known_gap"},
+		{name: "known_gap", knownGap: true},
+		{name: "gap_before_complete", knownGap: true, completeFile: "c-complete.json"},
+		{name: "gap_after_complete", knownGap: true, completeFile: "a-complete.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cached := map[string]any{"total": 80}
+			if tc.knownGap {
+				cached["missing_turns"] = 1
+			}
+			writeRaw(t, dir, "b-aggregate.json", makeRequest(rawFirst, 2, 200, cached))
+			wantTurns, wantRead := 2, int64(80)
+			if tc.completeFile != "" {
+				writeRaw(t, dir, tc.completeFile, makeRequest(rawSecond, 1, 100, map[string]any{"total": 40, "reported_turns": 1}))
+				wantTurns, wantRead = 3, 120
+			}
+			rep := loadAndAnalyzeDir(t, dir)
+			m := modelUsageAsExported(t, rep)
+			c := m.Usage.CachedReadTokens
+			if !c.CoverageUnknown || c.TotalTurns != wantTurns || !sameInt64Ptr(c.Total, &wantRead) {
+				t.Fatalf("expected aggregate with unknown coverage and %d turns: %+v", wantTurns, c)
+			}
+			text := modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel)
+			md := markdownSection(efficiency.FormatMarkdown(rep), "5")
+			if tc.knownGap {
+				if c.MissingTurns != 1 || m.Derived.CachedReadShareOfTotal != nil || m.Derived.NonCachedReadRemainder != nil ||
+					rep.Totals.Derived.CachedReadShareOfTotal != nil || rep.Totals.Derived.NonCachedReadRemainder != nil {
+					t.Fatalf("known cache gap must suppress comparisons: counter=%+v derived=%+v", c, m.Derived)
+				}
+				gap := fmt.Sprintf("нет данных как минимум за 1 из %d ходов, точное покрытие неизвестно", wantTurns)
+				assertContainsAll(t, "text", text, gap)
+				assertContainsAll(t, "markdown", md, gap)
+				assertLacksAll(t, "text", text, "40.00% от total")
+				assertLacksAll(t, "markdown", md, "40.00% от total")
+			} else {
+				if c.MissingTurns != 0 || !sameFloat(m.Derived.CachedReadShareOfTotal, float64Ptr(0.4)) ||
+					!sameInt64Ptr(m.Derived.NonCachedReadRemainder, int64Ptr(120)) || m.Derived.CachedReadCoverageKnown {
+					t.Fatalf("comparison without a known gap must remain explicitly uncertain: counter=%+v derived=%+v", c, m.Derived)
+				}
+				assertContainsAll(t, "text", text, "40.00% от total")
+				assertContainsAll(t, "markdown", md, "40.00% от total")
+			}
+		})
+	}
+}
+
 // TestRound5CounterRowsReconcileWithTurns covers adversarial-4 and
 // bugs+impl-4: a saved counter row or cost that does not agree with the turns
 // of its usage. The visible failure is a turn that is neither reported nor
@@ -936,6 +1025,11 @@ func TestRound5CounterRowsReconcileWithTurns(t *testing.T) {
 			{"amount_proves_a_reported_turn", 2, map[string]any{"by_currency": []any{map[string]any{"currency": "USD", "total": 0.1, "reported_turns": 1}}}, row{1, 1, 2}},
 			{"amount_without_value_proves_nothing", 1, map[string]any{"by_currency": []any{map[string]any{"currency": "USD", "total": nil, "reported_turns": 1}}}, row{0, 1, 1}},
 			{"reported_on_every_turn", 2, map[string]any{"reported_turns": 2, "missing_turns": 0}, row{2, 0, 2}},
+			{"only_currency_rows_with_evidence_count", 3, map[string]any{"by_currency": []any{
+				map[string]any{"currency": "EUR", "total": 0, "reported_turns": 1},
+				map[string]any{"currency": "USD", "overflow": true, "reported_turns": 1},
+				map[string]any{"currency": "GBP", "total": nil, "reported_turns": 1},
+			}}, row{2, 1, 3}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				c := loadedUsage(t, map[string]any{"acp_turns": tc.turns, "cost": tc.cost}).Cost
@@ -944,6 +1038,32 @@ func TestRound5CounterRowsReconcileWithTurns(t *testing.T) {
 						c.ReportedTurns, c.MissingTurns, c.TotalTurns, tc.want.reported, tc.want.missing, tc.want.total)
 				}
 			})
+		}
+	})
+
+	// A sparse cost summary used to show 1/2 coverage even though one turn
+	// reported USD and another reported EUR. Prior sparse rows had at most
+	// one currency with a known count, so max and sum gave the same result.
+	t.Run("sparse_summary_two_currencies", func(t *testing.T) {
+		usage := rawUsageOfTurns(2)
+		usage["cost"] = map[string]any{
+			"missing_turns": 0,
+			"by_currency": []any{
+				map[string]any{"currency": "EUR", "total": 0.2, "reported_turns": 1},
+				map[string]any{"currency": "USD", "total": 0.1, "reported_turns": 1},
+			},
+		}
+		dir := t.TempDir()
+		writeRaw(t, dir, "request.json", rawRequest(rawFirst, map[string]any{"usage": usage, "agents": []any{rawGroup("M", map[string]any{"usage": usage})}}))
+		rep := loadAndAnalyzeDir(t, dir)
+		cost := modelUsageAsExported(t, rep).Usage.Cost
+		if cost.ReportedTurns != 2 || cost.MissingTurns != 0 || cost.TotalTurns != 2 || len(cost.ByCurrency) != 2 {
+			t.Fatalf("one turn per currency must cover both turns: %+v", cost)
+		}
+		for _, output := range []string{modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel),
+			markdownSection(efficiency.FormatMarkdown(rep), "5")} {
+			assertContainsAll(t, "report", output, "EUR 0.2000 (1 ходов)", "USD 0.1000 (1 ходов)")
+			assertLacksAll(t, "report", output, "покрытие 1/2")
 		}
 	})
 

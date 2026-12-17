@@ -34,8 +34,8 @@ func (f tokenFixture) usage(turns int) store.UsageMetrics {
 		return turns
 	}
 	costReported := 0
-	if len(f.cost) > 0 {
-		costReported = f.cost[0].ReportedTurns
+	for _, c := range f.cost {
+		costReported += c.ReportedTurns
 	}
 	return store.UsageMetrics{
 		ACPTurns:          turns,
@@ -172,7 +172,7 @@ func writeModelOutcomeSample(t *testing.T) string {
 	cacheHeavy := tokenFixture{input: int64Ptr(723037), output: int64Ptr(410550), cachedRead: int64Ptr(104801984), total: int64Ptr(105935571)}
 	oneTurn := tokenFixture{input: int64Ptr(1000), output: int64Ptr(1000), cachedRead: int64Ptr(10000), total: int64Ptr(12000)}
 	twoTurns := tokenFixture{input: int64Ptr(5000), output: int64Ptr(2000), cachedRead: int64Ptr(50000), cachedWrite: int64Ptr(0), total: int64Ptr(57000),
-		cost: []store.CurrencyCost{{Currency: "USD", Total: float64Ptr(0.5), ReportedTurns: 2}, {Currency: "EUR", Total: float64Ptr(0.25), ReportedTurns: 2}}}
+		cost: []store.CurrencyCost{{Currency: "USD", Total: float64Ptr(0.5), ReportedTurns: 1}, {Currency: "EUR", Total: float64Ptr(0.25), ReportedTurns: 1}}}
 	lastTurn := tokenFixture{input: int64Ptr(2000), output: int64Ptr(800), cachedRead: int64Ptr(20000), cachedWrite: int64Ptr(0), total: int64Ptr(22800)}
 	// The coordinator's total exceeds the sum of its reported counters.
 	coordFirst := tokenFixture{input: int64Ptr(100000), output: int64Ptr(20000), cachedRead: int64Ptr(380000), total: int64Ptr(600000),
@@ -409,7 +409,7 @@ func assertModelSectionText(t *testing.T, rep *efficiency.AnalysisReport, text s
 	assertContainsAll(t, "second developer model", otherBlock,
 		"запросов: 2 (в 1 — с другой моделью роли)",
 		"запись кеша: 0, thought: нет данных (0/3), total: 79 800",
-		"стоимость: EUR 0.2500 (2 ходов); USD 0.5000 (2 ходов) [покрытие 2/3]",
+		"стоимость: EUR 0.2500 (1 ходов); USD 0.5000 (1 ходов) [покрытие 2/3]",
 		"исходы тех же запросов (2): закрыт: 0, блокировка: 1, прочие: 1",
 		"итоговое ревью с 1-го раунда: прошло: 0, не прошло: 1, нет данных: 1",
 		"раунды revmux: 1 (по 1 из 2 запр.), возвраты карточек: 1",
