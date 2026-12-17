@@ -235,45 +235,69 @@ type reopenAggregate struct {
 	reason            string
 }
 
+func setReopenReason(agg *reopenAggregate, reason string) {
+	agg.known = false
+	if agg.reason == "" {
+		agg.reason = reason
+	}
+}
+
+func accumulateCandidateReopen(agg *reopenAggregate, c store.RequestCardSummary, reopens map[string]CardReopenInfo) {
+	cardPost := cardPostReviewReturns(c)
+	info, ok := reopens[c.CardID]
+	if !ok || !info.Loaded {
+		if info.Error != "" {
+			setReopenReason(agg, "ошибка загрузки переходов")
+		} else {
+			setReopenReason(agg, "переходы не загружены")
+		}
+		return
+	}
+	agg.totalReopens += info.Reopens
+	agg.totalOther += info.OtherPostReview
+	switch {
+	case info.Stale:
+		setReopenReason(agg, "ошибка обновления переходов")
+	case info.Clipped:
+		setReopenReason(agg, "часть истории переходов усечена")
+	case info.Reopens+info.OtherPostReview != cardPost:
+		setReopenReason(agg, "снимок переходов расходится со stats request")
+	}
+}
+
 func summarizeAcceptanceReopens(d *RequestAcceptanceDetail) reopenAggregate {
 	m := d.Metrics
 	postReview := max(0, m.Quality.ReworkReturns-m.Quality.ReviewReturns)
 	if d.MetricsCardsError != "" {
 		return reopenAggregate{postReviewReturns: postReview, reason: "разбивка карточек недоступна"}
 	}
-	candidates := candidateReopenCardIDs(m, d.MetricsCardsError)
+	var candidates []store.RequestCardSummary
+	sumCardPost := 0
+	for _, c := range m.Cards {
+		cardPost := cardPostReviewReturns(c)
+		sumCardPost += cardPost
+		if cardPost > 0 {
+			candidates = append(candidates, c)
+		}
+	}
 	if len(candidates) == 0 {
+		if postReview > 0 {
+			return reopenAggregate{postReviewReturns: postReview, reason: "счётчики карточек расходятся со сводкой запроса"}
+		}
 		return reopenAggregate{known: true, postReviewReturns: 0}
 	}
 	if !d.Loaded && !d.TransitionsLoaded {
 		return reopenAggregate{loading: true, postReviewReturns: postReview}
 	}
 	agg := reopenAggregate{known: true, postReviewReturns: postReview}
-	if d.TransitionsCapped {
-		agg.known = false
-		agg.reason = "превышен лимит чтения переходов карточек"
+	if sumCardPost != postReview {
+		setReopenReason(&agg, "счётчики карточек расходятся со сводкой запроса")
 	}
-	for _, cardID := range candidates {
-		info, ok := d.CardReopens[cardID]
-		if !ok || !info.Loaded {
-			agg.known = false
-			if agg.reason == "" {
-				if info.Error != "" {
-					agg.reason = "ошибка загрузки переходов"
-				} else {
-					agg.reason = "переходы не загружены"
-				}
-			}
-			continue
-		}
-		agg.totalReopens += info.Reopens
-		agg.totalOther += info.OtherPostReview
-		if info.Clipped {
-			agg.known = false
-			if agg.reason == "" {
-				agg.reason = "часть истории переходов усечена"
-			}
-		}
+	if d.TransitionsCapped {
+		setReopenReason(&agg, "превышен лимит чтения переходов карточек")
+	}
+	for _, c := range candidates {
+		accumulateCandidateReopen(&agg, c, d.CardReopens)
 	}
 	return agg
 }
@@ -301,8 +325,15 @@ func formatReopenAggregateLine(agg reopenAggregate) string {
 	}
 }
 
+func formatIncompleteCardReopen(reopens, postRev int, reason string) string {
+	if reopens > 0 {
+		return fmt.Sprintf("н/д, подтв. ≥%d (%s; после ревью: %d)", reopens, reason, postRev)
+	}
+	return fmt.Sprintf("н/д (%s; после ревью: %d)", reason, postRev)
+}
+
 func formatCardReopenCountText(d *RequestAcceptanceDetail, c store.RequestCardSummary) string {
-	postRev := max(0, max(c.Quality.ReworkReturns, c.Quality.LifetimeReworkReturns)-c.Quality.ReviewReturns)
+	postRev := cardPostReviewReturns(c)
 	if postRev == 0 {
 		return "0"
 	}
@@ -313,8 +344,13 @@ func formatCardReopenCountText(d *RequestAcceptanceDetail, c store.RequestCardSu
 	if !ok || !info.Loaded {
 		return fmt.Sprintf("н/д (возвратов после ревью: %d)", postRev)
 	}
-	if info.Clipped {
-		return fmt.Sprintf("н/д, подтв. ≥%d (история усечена; после ревью: %d)", info.Reopens, postRev)
+	switch {
+	case info.Stale:
+		return formatIncompleteCardReopen(info.Reopens, postRev, "переходы устарели")
+	case info.Clipped:
+		return formatIncompleteCardReopen(info.Reopens, postRev, "история усечена")
+	case info.Reopens+info.OtherPostReview != postRev:
+		return formatIncompleteCardReopen(info.Reopens, postRev, "расхождение переходов со stats request")
 	}
 	if info.OtherPostReview > 0 {
 		return fmt.Sprintf("%d (из др. стадий: %d)", info.Reopens, info.OtherPostReview)

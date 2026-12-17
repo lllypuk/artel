@@ -497,6 +497,128 @@ func TestRequestAcceptanceStaleSnapshotAndClippedTransitionsNeverFabricateAutono
 	if !strings.Contains(clipFlat, "Переоткрытия (из «готова»): н/д (возвратов после ревью всего: 1; часть истории переходов усечена) · подтв. не менее 1") {
 		t.Fatalf("clipped transitions must report incomplete reopen count:\n%s", clipFlat)
 	}
+
+	// Case 4 & 5: fresh stats request + failed/stale transitions on card 1 (prior testing->dev, 0 reopens)
+	// alongside fresh transitions on card 2, plus successful empty transitions on a candidate card.
+	verifyFreshMetricsWithStaleAndEmptyTransitions(t, now, asOf)
+}
+
+func verifyFreshMetricsWithStaleAndEmptyTransitions(t *testing.T, now time.Time, asOf string) {
+	t.Helper()
+	const testAccCardID2 = "bbbbbbbb-2222-4222-8222-222222222222"
+
+	prevMetrics := makeValidAcceptanceMetrics(testDoneReqID, "in_progress", asOf)
+	prevMetrics.Quality.ReviewReturns = 0
+	prevMetrics.Quality.ReworkReturns = 1
+	prevMetrics.Cards[0].Quality.ReviewReturns = 0
+	prevMetrics.Cards[0].Quality.ReworkReturns = 1
+	prevMetrics.Cards[0].Quality.LifetimeReworkReturns = 1
+
+	s := NewState("http://127.0.0.1:7331")
+	s.Views = append(s.Views, ViewFrame{
+		Kind: ViewRequestAcceptance,
+		Acceptance: &RequestAcceptanceDetail{
+			RequestID:         testDoneReqID,
+			ProjectName:       "Альфа",
+			Loaded:            true,
+			Metrics:           cloneMetricsReport(&prevMetrics),
+			CardTitles:        map[string]string{testAccCardID: "Карточка 1"},
+			CardsLoaded:       true,
+			CardReopens:       map[string]CardReopenInfo{testAccCardID: {Reopens: 0, OtherPostReview: 1, Loaded: true}},
+			TransitionsLoaded: true,
+			DecisionsLoaded:   true,
+		},
+	})
+
+	// Fresh stats request: card 1 now has 2 post-review returns (testing->dev + done->dev),
+	// card 2 has 1 reopen (done->dev). Card 1 transitions refresh fails; card 2 succeeds.
+	freshMetrics := makeValidAcceptanceMetrics(testDoneReqID, "done", asOf)
+	freshMetrics.Quality.ReviewReturns = 0
+	freshMetrics.Quality.ReworkReturns = 3
+	freshMetrics.Cards[0].Quality.ReviewReturns = 0
+	freshMetrics.Cards[0].Quality.ReworkReturns = 2
+	freshMetrics.Cards[0].Quality.LifetimeReworkReturns = 2
+	card2 := freshMetrics.Cards[0]
+	card2.CardID = testAccCardID2
+	card2.Quality.ReworkReturns = 1
+	card2.Quality.LifetimeReworkReturns = 1
+	freshMetrics.Cards = append(freshMetrics.Cards, card2)
+
+	rev := makeValidAcceptanceReviews(testDoneReqID, "done", asOf, false, nil)
+	s.ApplyRequestAcceptance(RequestAcceptanceDetail{
+		RequestID:   testDoneReqID,
+		Loaded:      true,
+		Metrics:     cloneMetricsReport(&freshMetrics),
+		Reviews:     cloneReviewsReport(&rev),
+		CardTitles:  map[string]string{testAccCardID: "Карточка 1", testAccCardID2: "Карточка 2"},
+		CardsLoaded: true,
+		CardReopens: map[string]CardReopenInfo{
+			testAccCardID:  {Error: "Не удалось загрузить данные с arteld"},
+			testAccCardID2: {Reopens: 1, Loaded: true},
+		},
+		TransitionsLoaded: true,
+		TransitionsError:  "Не удалось загрузить данные с arteld",
+		DecisionsLoaded:   true,
+	})
+
+	mixedPlain := strings.Join(RenderPlainLines(s, 140, 60, now), "\n")
+	mixedFlat := strings.Join(strings.Fields(mixedPlain), " ")
+	for _, want := range []string{
+		"Переоткрытия (из «готова»): н/д (возвратов после ревью всего: 3; ошибка обновления переходов) · подтв. не менее 1",
+		"Карточка 1 [готова]: возвратов с ревью 0 · переоткрытий н/д (переходы устарели; после ревью: 2)",
+		"Карточка 2 [готова]: возвратов с ревью 0 · переоткрытий 1 · всего возвратов в разработку 1",
+	} {
+		if !strings.Contains(mixedFlat, want) {
+			t.Errorf("fresh metrics + stale card 1 transitions missing %q:\n%s", want, mixedPlain)
+		}
+	}
+	for _, forbid := range []string{
+		"Переоткрытия (из «готова»): 0",
+		"Переоткрытия (из «готова»): 1",
+		"Карточка 1 [готова]: возвратов с ревью 0 · переоткрытий 0",
+	} {
+		if strings.Contains(mixedFlat, forbid) {
+			t.Errorf("fresh metrics + stale transitions must never fabricate exact count %q:\n%s", forbid, mixedPlain)
+		}
+	}
+	if isSettledDoneAcceptance(*s.CurrentView().Acceptance) {
+		t.Fatal("mixed stale transitions must not be treated as settled done")
+	}
+
+	// Successful empty transitions response (200 OK, items=[]) for a candidate card with postRev=2 -> must show н/д, not 0.
+	emptyDet := RequestAcceptanceDetail{
+		RequestID:   testDoneReqID,
+		ProjectName: "Альфа",
+		Loaded:      true,
+		Metrics:     cloneMetricsReport(&freshMetrics),
+		Reviews:     cloneReviewsReport(&rev),
+		CardTitles:  map[string]string{testAccCardID: "Карточка 1", testAccCardID2: "Карточка 2"},
+		CardsLoaded: true,
+		CardReopens: map[string]CardReopenInfo{
+			testAccCardID:  {Reopens: 0, OtherPostReview: 0, Loaded: true},
+			testAccCardID2: {Reopens: 1, Loaded: true},
+		},
+		TransitionsLoaded: true,
+		DecisionsLoaded:   true,
+	}
+	if isSettledDoneAcceptance(emptyDet) {
+		t.Fatal("empty transitions disagreeing with candidate post-review returns must not settle or cache")
+	}
+	s.CurrentView().Acceptance = &emptyDet
+	emptyPlain := strings.Join(RenderPlainLines(s, 140, 60, now), "\n")
+	emptyFlat := strings.Join(strings.Fields(emptyPlain), " ")
+	for _, want := range []string{
+		"Переоткрытия (из «готова»): н/д (возвратов после ревью всего: 3; снимок переходов расходится со stats request) · подтв. не менее 1",
+		"Карточка 1 [готова]: возвратов с ревью 0 · переоткрытий н/д (расхождение переходов со stats request; после ревью: 2)",
+		"Карточка 2 [готова]: возвратов с ревью 0 · переоткрытий 1 · всего возвратов в разработку 1",
+	} {
+		if !strings.Contains(emptyFlat, want) {
+			t.Errorf("empty transitions mismatch missing %q:\n%s", want, emptyPlain)
+		}
+	}
+	if strings.Contains(emptyFlat, "Карточка 1 [готова]: возвратов с ревью 0 · переоткрытий 0") {
+		t.Fatalf("empty transitions for candidate card must never show 0 reopens:\n%s", emptyPlain)
+	}
 }
 
 // TestRequestAcceptanceRevmuxStatesAndCoordinatorMode protects against the

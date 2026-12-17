@@ -22,6 +22,7 @@ type CardReopenInfo struct {
 	OtherPostReview int
 	Loaded          bool
 	Clipped         bool
+	Stale           bool
 	Error           string
 }
 
@@ -288,17 +289,41 @@ func (d *RequestAcceptanceDetail) finalPending() bool {
 	return d.finalMetricsPending() || d.finalReviewsPending()
 }
 
+func cardPostReviewReturns(c store.RequestCardSummary) int {
+	return max(0, max(c.Quality.ReworkReturns, c.Quality.LifetimeReworkReturns)-c.Quality.ReviewReturns)
+}
+
 func candidateReopenCardIDs(m *store.RequestMetricsReport, metricsCardsErr string) []string {
 	if m == nil || metricsCardsErr != "" {
 		return nil
 	}
 	var ids []string
 	for _, c := range m.Cards {
-		if c.Quality.ReworkReturns > c.Quality.ReviewReturns || c.Quality.LifetimeReworkReturns > c.Quality.ReviewReturns {
+		if cardPostReviewReturns(c) > 0 {
 			ids = append(ids, c.CardID)
 		}
 	}
 	return ids
+}
+
+func acceptanceReopensCompleteAndConsistent(d RequestAcceptanceDetail) bool {
+	if d.Metrics == nil || d.MetricsCardsError != "" {
+		return false
+	}
+	postReview := max(0, d.Metrics.Quality.ReworkReturns-d.Metrics.Quality.ReviewReturns)
+	sumCardPost := 0
+	for _, c := range d.Metrics.Cards {
+		cardPost := cardPostReviewReturns(c)
+		sumCardPost += cardPost
+		if cardPost == 0 {
+			continue
+		}
+		info, ok := d.CardReopens[c.CardID]
+		if !ok || !info.Loaded || info.Stale || info.Clipped || info.Reopens+info.OtherPostReview != cardPost {
+			return false
+		}
+	}
+	return sumCardPost == postReview
 }
 
 func acceptanceNeedsCards(m *store.RequestMetricsReport) bool {
@@ -338,7 +363,7 @@ func acceptanceHistorySettled(d RequestAcceptanceDetail) bool {
 		return false
 	}
 	if len(candidateReopenCardIDs(d.Metrics, d.MetricsCardsError)) > 0 &&
-		(!d.TransitionsLoaded || d.TransitionsError != "" || d.TransitionsStale || d.TransitionsClipped || d.TransitionsCapped) {
+		(!d.TransitionsLoaded || d.TransitionsError != "" || d.TransitionsStale || d.TransitionsClipped || d.TransitionsCapped || !acceptanceReopensCompleteAndConsistent(d)) {
 		return false
 	}
 	if acceptanceNeedsDecisions(d.Metrics) && (!d.DecisionsLoaded || d.DecisionsError != "" || d.DecisionsStale || d.DecisionsClipped) {
@@ -667,7 +692,12 @@ func mergeAcceptanceReopens(prev *RequestAcceptanceDetail, detail *RequestAccept
 		}
 		cur, ok := merged[cardID]
 		if !ok || (!cur.Loaded && cur.Error != "") {
-			merged[cardID] = prevInfo
+			staleCopy := prevInfo
+			staleCopy.Stale = true
+			if cur.Error != "" {
+				staleCopy.Error = cur.Error
+			}
+			merged[cardID] = staleCopy
 			detail.TransitionsStale = true
 		}
 	}
