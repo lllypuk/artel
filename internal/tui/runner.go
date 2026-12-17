@@ -930,17 +930,18 @@ func reviewsNeedsLivePoll(rep *RequestReportDetail) bool {
 
 // questionsNeedLivePoll reports whether the question history has to be read
 // again. Decisions can only be asked or answered while the request is not
-// done. Once it is done, the questions are re-read until they are bound to the
-// same snapshot as stats request, so a settled report never mixes the waits of
-// an older question list with a newer summary.
+// done. While a done request still settles, its stats request snapshot keeps
+// moving, so the questions follow it in the same read and never lag a tick
+// behind the summary. Once the report has settled they are re-read only until
+// they are bound to the same snapshot as stats request.
 func questionsNeedLivePoll(rep *RequestReportDetail) bool {
 	if rep == nil || !rep.QuestionsLoaded || rep.QuestionsError != "" {
 		return false
 	}
 	if rep.Metrics != nil {
-		return rep.Metrics.Flow.State != "done" || rep.QuestionsAsOf != rep.Metrics.Window.AsOf
+		return rep.Metrics.Flow.State != "done" || rep.finalMetricsPending() || rep.QuestionsAsOf != rep.Metrics.Window.AsOf
 	}
-	return rep.Reviews != nil && rep.Reviews.RequestState != "done"
+	return rep.Reviews != nil && (rep.Reviews.RequestState != "done" || rep.finalReviewsPending())
 }
 
 func (r *runner) clearReportSchedule(target string) {

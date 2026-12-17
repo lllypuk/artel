@@ -50,10 +50,11 @@ type RequestReportDetail struct {
 	QuestionsError         string
 	QuestionsStale         bool
 	QuestionsClipped       bool
-	// QuestionsAsOf is the report snapshot (stats request, else stats reviews)
-	// the questions were read with. The wait of an open question is measured
-	// against it and never against a later snapshot: when a questions refresh
-	// fails, the question may already have been answered.
+	// QuestionsAsOf is the stats request snapshot that preceded the questions
+	// read. The wait of an open question is measured against it and never
+	// against a later snapshot: when a questions refresh fails, the question
+	// may already have been answered. It is empty when no snapshot preceded
+	// the read; the wait of an open question then stays unknown.
 	QuestionsAsOf string
 }
 
@@ -588,11 +589,12 @@ func (c *Client) FetchRequestReportWithOptions(
 		detail.ReviewsStale = opts.PrevReviewsStale
 	}
 
-	if opts.IncludeQuestions && detail.QuestionsLoaded {
-		// Bind the freshly read questions to the snapshot they were read with.
-		if _, asOf := reportRequestState(&detail); asOf != "" {
-			detail.QuestionsAsOf = asOf
-		}
+	if opts.IncludeQuestions && detail.QuestionsLoaded && detail.Metrics != nil {
+		// Only the stats request snapshot precedes the decisions read, so only
+		// it may date the open questions. The reviews fallback is read after
+		// the decisions and would extend their wait; without a preceding
+		// snapshot the wait of an open question stays unknown.
+		detail.QuestionsAsOf = detail.Metrics.Window.AsOf
 	}
 
 	c.storeDoneRequestReport(detail)

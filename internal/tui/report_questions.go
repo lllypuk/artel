@@ -64,6 +64,36 @@ type reportEvent struct {
 	q    *reportQuestion
 }
 
+type reportSnapshotOrder int
+
+const (
+	// snapshotsUnknown: the questions or the summary have no snapshot time.
+	snapshotsUnknown reportSnapshotOrder = iota
+	// snapshotsEqual: the questions were read with the summary's snapshot.
+	snapshotsEqual
+	// summaryLater: the summary moved on after the questions were read.
+	summaryLater
+	// questionsLater: the questions are newer than the summary.
+	questionsLater
+)
+
+// snapshotOrderOf relates the snapshot the questions were read with to the
+// snapshot of the summary. The waits of open questions are measured against
+// the former and the reported total is computed at the latter, so they can
+// only be compared when both are known and the same.
+func snapshotOrderOf(hasQuestionsAsOf bool, questionsAsOf, metricsAsOf time.Time) reportSnapshotOrder {
+	switch {
+	case !hasQuestionsAsOf || metricsAsOf.IsZero():
+		return snapshotsUnknown
+	case questionsAsOf.Equal(metricsAsOf):
+		return snapshotsEqual
+	case metricsAsOf.After(questionsAsOf):
+		return summaryLater
+	default:
+		return questionsLater
+	}
+}
+
 // reportQuestions is the derived per-question view of one report snapshot. It
 // keeps the wait of every question separate from the de-overlapped total of
 // stats request and only claims a relation between the two when the loaded
@@ -80,12 +110,18 @@ type reportQuestions struct {
 	// untimed counts questions without a usable ask time.
 	untimed int
 
+	// asOf is the snapshot of stats request the questions were read with.
 	asOf    time.Time
 	hasAsOf bool
-	// laterSnapshot is the report snapshot of stats request or stats reviews
-	// when it is later than the one the questions were read with.
-	laterSnapshot    time.Time
-	hasLaterSnapshot bool
+	// metricsAsOf is the snapshot of the loaded summary, when there is one.
+	metricsAsOf time.Time
+	// order relates the snapshot of the questions to the snapshot of the
+	// summary. The waits may only be reconciled when both are known and equal.
+	order reportSnapshotOrder
+	// eventsAfterSnapshot counts questions whose ask or answer is recorded
+	// later than the snapshot of the questions. Such an event keeps its latest
+	// visible status, but the summary of that snapshot cannot account for it.
+	eventsAfterSnapshot int
 
 	// Display counts over the whole loaded history. open counts questions open
 	// at the snapshot, including ones without an ask time; openLater counts
@@ -96,8 +132,10 @@ type reportQuestions struct {
 	openLater  int
 	// openWithWait counts open questions whose wait is measured.
 	openWithWait int
-	// Parity counts under the daemon's window rule (asked no later than the
-	// snapshot), matching autonomy.owner_decisions_* of stats request.
+	// Parity counts under the daemon's window rule: a question is asked when
+	// its ask time is not later than the snapshot and answered when its answer
+	// time is not later than it either, matching autonomy.owner_decisions_*
+	// of stats request.
 	asked      int
 	answered   int
 	openInSnap int
@@ -148,12 +186,9 @@ func buildReportQuestions(d *RequestReportDetail, secret string) reportQuestions
 		qs.metrics = d.Metrics
 	}
 	qs.asOf, qs.hasAsOf = parseRFC3339Time(d.QuestionsAsOf)
-	if _, headerAsOf := reportRequestState(d); qs.hasAsOf && headerAsOf != "" {
-		// A newer stats request or stats reviews snapshot must not extend the
-		// wait of a question read earlier: it may have been answered meanwhile.
-		if later, ok := parseRFC3339Time(headerAsOf); ok && later.After(qs.asOf) {
-			qs.laterSnapshot, qs.hasLaterSnapshot = later, true
-		}
+	if qs.metrics != nil {
+		qs.metricsAsOf, _ = parseRFC3339Time(qs.metrics.Window.AsOf)
+		qs.order = snapshotOrderOf(qs.hasAsOf, qs.asOf, qs.metricsAsOf)
 	}
 	for _, m := range d.Questions {
 		qs.questions = append(qs.questions, parseReportQuestion(m))
@@ -174,6 +209,9 @@ func buildReportQuestions(d *RequestReportDetail, secret string) reportQuestions
 		}
 		if q.hasUndatedEvent() {
 			qs.undated = append(qs.undated, q)
+		}
+		if qs.hasAsOf && q.hasEventAfter(qs.asOf) {
+			qs.eventsAfterSnapshot++
 		}
 		if q.waitMS == nil {
 			qs.timingKnown = false
@@ -264,6 +302,14 @@ func (q *reportQuestion) measureWait(qs *reportQuestions) {
 	}
 }
 
+// hasEventAfter reports whether the ask or the answer of the question is
+// recorded later than the snapshot. Each time is checked on its own: an
+// answer given after the snapshot leaves the question answered on screen, but
+// it was still open when the snapshot was taken.
+func (q *reportQuestion) hasEventAfter(snapshot time.Time) bool {
+	return q.afterSnapshot || (q.state == questionAnswered && q.answerAt.After(snapshot))
+}
+
 // count tallies the loaded history for display and under the daemon's window
 // rule, so it can be compared with the decision counters of stats request.
 // Questions without an ask time take part in the statuses and the open list
@@ -283,11 +329,11 @@ func (qs *reportQuestions) count() {
 		default:
 			qs.withAnswer++
 		}
-		if !q.hasAsked || q.afterSnapshot {
+		if !q.hasAsked || !qs.hasAsOf || q.afterSnapshot {
 			continue
 		}
 		qs.asked++
-		if q.answeredForMetrics {
+		if q.answeredForMetrics && !q.answerAt.After(qs.asOf) {
 			qs.answered++
 		}
 	}
@@ -315,13 +361,16 @@ func latestTime(a, b time.Time) time.Time {
 }
 
 // reconcile decides whether the per-question waits may be related to the
-// reported total: only when the loaded history is complete, agrees with the
-// decision counters, and reproduces waits.owner_decision_wait_ms exactly.
+// reported total: only when the questions and the summary belong to one and
+// the same known snapshot, no event lies after that snapshot, the loaded
+// history is complete, agrees with the decision counters, and reproduces
+// waits.owner_decision_wait_ms exactly.
 func (qs *reportQuestions) reconcile(unionMS int64) {
 	if qs.metrics == nil {
 		return
 	}
-	qs.countsMatch = !qs.clipped && qs.untimed == 0 && !qs.hasLaterSnapshot && !qs.countersDiffer()
+	qs.countsMatch = qs.order == snapshotsEqual && qs.eventsAfterSnapshot == 0 &&
+		!qs.clipped && qs.untimed == 0 && !qs.countersDiffer()
 	qs.unionMatches = qs.countsMatch && qs.timingKnown && unionMS == qs.metrics.Waits.OwnerDecisionWaitMS
 }
 
@@ -335,13 +384,18 @@ func (qs *reportQuestions) countersDiffer() bool {
 }
 
 // mergeReportWaitSpans merges overlapping and touching waits the same way the
-// daemon de-overlaps them, so a moment with several open questions is counted
-// once.
+// daemon's mergeIntervals de-overlaps them, dropping empty spans, so a moment
+// with several open questions is counted once.
 func mergeReportWaitSpans(spans []reportWaitSpan) []reportWaitSpan {
-	if len(spans) == 0 {
+	sorted := make([]reportWaitSpan, 0, len(spans))
+	for _, sp := range spans {
+		if sp.end.After(sp.start) {
+			sorted = append(sorted, sp)
+		}
+	}
+	if len(sorted) == 0 {
 		return nil
 	}
-	sorted := slices.Clone(spans)
 	slices.SortFunc(sorted, func(a, b reportWaitSpan) int {
 		if a.start.Before(b.start) {
 			return -1
@@ -367,18 +421,20 @@ func mergeReportWaitSpans(spans []reportWaitSpan) []reportWaitSpan {
 
 // reportWaitTotals returns the exact summed duration of the individual waits,
 // the exact duration of their de-overlapped union, and the same union in the
-// daemon's millisecond arithmetic (each merged span truncated on its own).
-// Every question contributes once, whichever of its events are shown.
+// daemon's millisecond arithmetic. Like store.unionDurationMS, the whole
+// union is truncated to milliseconds once: truncating every merged span on its
+// own would drop the sub-millisecond part of each separate wait (two disjoint
+// waits of 1000.6 ms are 2001 ms, not 2000) and make a complete history look
+// like it disagrees with the summary. Every question contributes once,
+// whichever of its events are shown.
 func reportWaitTotals(spans []reportWaitSpan) (sumNS, unionNS time.Duration, unionMS int64) {
 	for _, sp := range spans {
 		sumNS += sp.end.Sub(sp.start)
 	}
 	for _, sp := range mergeReportWaitSpans(spans) {
-		d := sp.end.Sub(sp.start)
-		unionNS += d
-		unionMS += d.Milliseconds()
+		unionNS += sp.end.Sub(sp.start)
 	}
-	return sumNS, unionNS, unionMS
+	return sumNS, unionNS, max(int64(0), unionNS.Milliseconds())
 }
 
 func sameLocalDate(a, b time.Time) bool {
@@ -456,6 +512,16 @@ func formatDurationNS(d time.Duration) string {
 	return FormatReportDurationMS(reportDurationMS(d))
 }
 
+// formatOverlapNS renders the overlap of the waits. A positive overlap
+// shorter than a millisecond is named as such instead of collapsing to a
+// zero duration while the sum still exceeds the total.
+func formatOverlapNS(d time.Duration) string {
+	if d > 0 && d < time.Millisecond {
+		return "<1 мс"
+	}
+	return formatDurationNS(d)
+}
+
 // appendReportEventLines lists the dated marks in time order when they cannot
 // be interleaved with the ACP and review timeline.
 func appendReportEventLines(lines []styledLine, qs *reportQuestions, width int, secret string) []styledLine {
@@ -521,50 +587,67 @@ func reportQuestionCountLine(d *RequestReportDetail, qs *reportQuestions, total 
 	return countLine
 }
 
+// countsText names the statuses of the loaded questions next to the decision
+// counters of the summary.
+func (qs *reportQuestions) countsText(total int) string {
+	autonomy := qs.metrics.Autonomy
+	return fmt.Sprintf("в списке задано %d, с ответом %d, открыто %d; в сводке задано %d, с ответом %d, открыто %d. ",
+		total, qs.withAnswer, qs.open+qs.openLater,
+		autonomy.OwnerDecisionsAsked, autonomy.OwnerDecisionsAnswered, autonomy.OwnerDecisionsOpenAtEnd)
+}
+
+// snapshotDifferenceText explains that the questions and the summary belong to
+// different snapshots, so the waits are neither extended nor reconciled.
+func (qs *reportQuestions) snapshotDifferenceText(total int) string {
+	msg := fmt.Sprintf("Вопросы прочитаны на снимок %s, сводка — на снимок %s: ", qs.clock(qs.asOf), qs.clock(qs.metricsAsOf))
+	if qs.countersDiffer() {
+		msg += qs.countsText(total)
+	}
+	return msg + "Ожидания по вопросам с общим ожиданием не сверены. Обновить вручную — r."
+}
+
 // appendReportQuestionRelationLine states how the per-question waits relate to
-// the reported total. A relation is only claimed for a history that reproduces
-// the total exactly; otherwise the line says what prevents the comparison.
+// the reported total. A relation is only claimed for a history that belongs to
+// the snapshot of the summary, has no event after it, and reproduces the total
+// exactly; otherwise the line says what prevents the comparison.
 func appendReportQuestionRelationLine(lines []styledLine, qs *reportQuestions, total int, width int, secret string) []styledLine {
 	if qs.metrics == nil {
 		return appendIndentedWrapped(lines, "  ", "Сводка недоступна: ожидания по вопросам с общим ожиданием не сверены.", width, ansiDim, secret)
 	}
+	warn := func(msg string) []styledLine {
+		return appendIndentedWrapped(lines, "  ! ", msg, width, ansiYellow, secret)
+	}
 	totalWait := FormatReportDurationMS(&qs.metrics.Waits.OwnerDecisionWaitMS)
+	const unreconciled = "Ожидания по вопросам с общим ожиданием не сверены. Обновить вручную — r."
 	switch {
 	case qs.unionMatches && qs.overlapNS > 0:
 		return appendIndentedWrapped(lines, "  ", fmt.Sprintf(
 			"Ожидание по каждому вопросу — отдельно. Сумма ожиданий %s, но перекрытие %s учтено один раз — общее ожидание решений %s.",
-			formatDurationNS(qs.sumNS), formatDurationNS(qs.overlapNS), totalWait), width, "", secret)
+			formatDurationNS(qs.sumNS), formatOverlapNS(qs.overlapNS), totalWait), width, "", secret)
 	case qs.unionMatches:
 		return appendIndentedWrapped(lines, "  ", fmt.Sprintf(
 			"Ожидание по каждому вопросу — отдельно; перекрытий нет, сумма равна общему ожиданию решений %s.", totalWait), width, "", secret)
-	case qs.hasLaterSnapshot:
-		// The questions are older than the summary. Their statuses may no
-		// longer hold, so the waits are neither extended nor reconciled.
-		msg := fmt.Sprintf("Вопросы прочитаны на снимок %s, сводка — на снимок %s: ", qs.clock(qs.asOf), qs.clock(qs.laterSnapshot))
-		if qs.countersDiffer() {
-			a := qs.metrics.Autonomy
-			msg += fmt.Sprintf("в списке задано %d, с ответом %d, открыто %d; в сводке задано %d, с ответом %d, открыто %d. ",
-				total, qs.withAnswer, qs.open+qs.openLater, a.OwnerDecisionsAsked, a.OwnerDecisionsAnswered, a.OwnerDecisionsOpenAtEnd)
-		}
-		msg += "Ожидания по вопросам с общим ожиданием не сверены. Обновить вручную — r."
-		return appendIndentedWrapped(lines, "  ! ", msg, width, ansiYellow, secret)
+	case qs.order == snapshotsUnknown:
+		return warn("Время снимка вопросов неизвестно: " + unreconciled)
+	case qs.order != snapshotsEqual:
+		return warn(qs.snapshotDifferenceText(total))
+	case qs.eventsAfterSnapshot > 0:
+		// Asked or answered after the snapshot: the list is newer than the
+		// summary, which cannot account for these events yet.
+		return warn("Вопросы новее снимка сводки: есть события после снимка. " + qs.countsText(total) + unreconciled)
 	case !qs.countsMatch:
-		autonomy := qs.metrics.Autonomy
-		return appendIndentedWrapped(lines, "  ! ", fmt.Sprintf(
-			"Вопросы расходятся со сводкой или история неполная: в списке задано %d, с ответом %d, открыто %d; в сводке задано %d, с ответом %d, открыто %d. Ожидания по вопросам с общим не сверены. Обновить вручную — r.",
-			total, qs.withAnswer, qs.open+qs.openLater,
-			autonomy.OwnerDecisionsAsked, autonomy.OwnerDecisionsAnswered, autonomy.OwnerDecisionsOpenAtEnd), width, ansiYellow, secret)
+		return warn("Вопросы расходятся со сводкой или история неполная: " + qs.countsText(total) + unreconciled)
 	case !qs.timingKnown:
-		return appendIndentedWrapped(lines, "  ! ", "Число вопросов сходится со сводкой, но время части вопросов неизвестно: ожидания по вопросам с общим ожиданием не сверены.", width, ansiYellow, secret)
+		return warn("Число вопросов сходится со сводкой, но время части вопросов неизвестно: " + unreconciled)
 	default:
-		return appendIndentedWrapped(lines, "  ! ", "Число вопросов сходится со сводкой, но их ожидания не воспроизводят общее ожидание решений: с общим не сверены. Обновить вручную — r.", width, ansiYellow, secret)
+		return warn("Число вопросов сходится со сводкой, но их ожидания не воспроизводят общее ожидание решений: " + unreconciled)
 	}
 }
 
 // appendReportQuestionOpenLines names the questions still waiting: those open
 // at the snapshot with their waits so far, and those asked after it. When the
-// report snapshot moved on, it says that the waits were not extended, because
-// the answer may already have been given.
+// summary moved on to a later snapshot, it says that the waits were not
+// extended, because the answer may already have been given.
 func appendReportQuestionOpenLines(lines []styledLine, qs *reportQuestions, width int, secret string) []styledLine {
 	if qs.open > 0 {
 		label := "Открыты (время снимка неизвестно): "
@@ -576,10 +659,10 @@ func appendReportQuestionOpenLines(lines []styledLine, qs *reportQuestions, widt
 	if qs.openLater > 0 {
 		lines = appendIndentedWrapped(lines, "  ", "Заданы после снимка (в сводке их ещё нет): "+qs.openIDsText(true), width, ansiYellow, secret)
 	}
-	if qs.openWithWait > 0 && qs.hasLaterSnapshot {
+	if qs.openWithWait > 0 && qs.order == summaryLater {
 		lines = appendIndentedWrapped(lines, "  ! ", fmt.Sprintf(
 			"Ожидания открытых вопросов оставлены по снимку вопросов %s и не продлены до снимка %s: ответ мог уже быть дан.",
-			qs.clock(qs.asOf), qs.clock(qs.laterSnapshot)), width, ansiYellow, secret)
+			qs.clock(qs.asOf), qs.clock(qs.metricsAsOf)), width, ansiYellow, secret)
 	}
 	return lines
 }
@@ -602,7 +685,9 @@ func appendReportQuestionSummaryLines(lines []styledLine, d *RequestReportDetail
 	lines = appendIndentedWrapped(lines, "  ", reportQuestionCountLine(d, qs, total), width, "", secret)
 	lines = appendReportQuestionRelationLine(lines, qs, total, width, secret)
 	lines = appendReportQuestionOpenLines(lines, qs, width, secret)
-	if total > 0 && !aligned {
+	// Only dated marks are moved behind the timeline; a history of nothing but
+	// undated events gives the note no meaning.
+	if len(qs.events) > 0 && !aligned {
 		lines = appendIndentedWrapped(lines, "  ", "Время интервалов и раундов неизвестно: отметки вопросов показаны после хронологии в порядке времени.", width, ansiDim, secret)
 	}
 	return lines

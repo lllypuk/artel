@@ -34,6 +34,8 @@ const parityOwnerToken = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 //     question placed by their own times before a review round, overlapping
 //     questions answered out of ask order together with an open one on a
 //     request without mandatory revmux, and an explicit absence of questions.
+//  5. Separate waits that keep a fraction of a millisecond: the daemon
+//     truncates their union once, and the report must reconcile with it.
 func TestRequestReportRealSQLiteAndHTTPParity(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "artel.sqlite")
@@ -57,6 +59,7 @@ func TestRequestReportRealSQLiteAndHTTPParity(t *testing.T) {
 	noRevReqID := seedNoReviewRequest(t, db, plainProjID, base)
 	legacyReqID := seedLegacyIncompleteRequest(t, db, revProjID, base)
 	questionsReqID, firstID, secondID, openID := seedQuestionTimelineRequest(t, db, plainProjID, base)
+	fractionReqID := seedDisjointFractionWaitsRequest(t, db, plainProjID, base)
 
 	srv := httptest.NewUnstartedServer(nil)
 	srv.Config.Handler = api.Protect(parityOwnerToken, srv.Listener.Addr().String(), api.New(t.Context(), st))
@@ -81,31 +84,41 @@ func TestRequestReportRealSQLiteAndHTTPParity(t *testing.T) {
 	t.Run("interleaved_questions_without_revmux_cli_parity", func(t *testing.T) {
 		checkQuestionTimelineParity(t, srv.URL, client, questionsReqID, firstID, secondID, openID)
 	})
+	t.Run("disjoint_sub_millisecond_waits_cli_parity", func(t *testing.T) {
+		checkDisjointWaitsParity(t, srv.URL, client, fractionReqID)
+	})
 }
 
-// localClock renders a timestamp the way the report does, in the local time
-// zone of the terminal.
-func localClock(ts time.Time) string {
-	return ts.Local().Format("15:04:05")
+// localClockSince renders a timestamp the way the report does for questions
+// read at the snapshot ref: a time of day in the local time zone of the
+// terminal, with the calendar date when the event falls on another local day
+// than that snapshot. Tests must follow the same rule, because the local day
+// of a fixture time depends on the time zone of the machine.
+func localClockSince(ref, ts time.Time) string {
+	r, l := ref.Local(), ts.Local()
+	if r.Year() != l.Year() || r.YearDay() != l.YearDay() {
+		return l.Format("02.01.2006 15:04:05")
+	}
+	return l.Format("15:04:05")
 }
 
 // askedMarkText is the ask mark the report must render for a decision served
 // by requests decisions, or "" when its ask time is unusable.
-func askedMarkText(dec domain.RequestDecision) string {
+func askedMarkText(ref time.Time, dec domain.RequestDecision) string {
 	asked, err := time.Parse(time.RFC3339Nano, dec.CreatedAt)
 	if err != nil {
 		return ""
 	}
 	if dec.AnsweredAt == "" {
-		return fmt.Sprintf("Вопрос %s: запрошен %s · ответа нет", tui.ShortID(dec.ID), localClock(asked))
+		return fmt.Sprintf("Вопрос %s: запрошен %s · ответа нет", tui.ShortID(dec.ID), localClockSince(ref, asked))
 	}
-	return fmt.Sprintf("Вопрос %s: запрошен %s", tui.ShortID(dec.ID), localClock(asked))
+	return fmt.Sprintf("Вопрос %s: запрошен %s", tui.ShortID(dec.ID), localClockSince(ref, asked))
 }
 
 // answeredMarkText is the answer mark the report must render for a decision
 // served by requests decisions, or "" when a time is unusable. The wait of the
 // question is shown on this mark alone.
-func answeredMarkText(dec domain.RequestDecision) string {
+func answeredMarkText(ref time.Time, dec domain.RequestDecision) string {
 	asked, err := time.Parse(time.RFC3339Nano, dec.CreatedAt)
 	if err != nil {
 		return ""
@@ -116,7 +129,7 @@ func answeredMarkText(dec domain.RequestDecision) string {
 	}
 	wait := answered.Sub(asked).Milliseconds()
 	return fmt.Sprintf("Вопрос %s: ответ %s · ожидание %s",
-		tui.ShortID(dec.ID), localClock(answered), tui.FormatReportDurationMS(&wait))
+		tui.ShortID(dec.ID), localClockSince(ref, answered), tui.FormatReportDurationMS(&wait))
 }
 
 // flatFrame renders a report with every line visible and returns the frame
@@ -204,8 +217,8 @@ func checkQuestionTimelineParity(t *testing.T, baseURL string, client *tui.Clien
 	sum := (50 * time.Second) + asOf.Sub(askedOpen)
 	summedWait := tui.FormatReportDurationMS(int64Ptr(sum.Milliseconds()))
 	wantTotal := tui.FormatReportDurationMS(&rep.Metrics.Waits.OwnerDecisionWaitMS)
-	wantOpenMark := fmt.Sprintf("Вопрос %s: запрошен %s · ответа нет", tui.ShortID(openID), localClock(askedOpen))
-	marks := []string{askedMarkText(*first), askedMarkText(*second), answeredMarkText(*second), wantOpenMark, answeredMarkText(*first)}
+	wantOpenMark := fmt.Sprintf("Вопрос %s: запрошен %s · ответа нет", tui.ShortID(openID), localClockSince(asOf, askedOpen))
+	marks := []string{askedMarkText(asOf, *first), askedMarkText(asOf, *second), answeredMarkText(asOf, *second), wantOpenMark, answeredMarkText(asOf, *first)}
 	for _, mark := range []string{marks[0], marks[1], marks[2], marks[4]} {
 		if mark == "" {
 			t.Fatal("seeded decision has no parseable ask and answer times")
@@ -220,7 +233,7 @@ func checkQuestionTimelineParity(t *testing.T, baseURL string, client *tui.Clien
 		fmt.Sprintf("Ожидание: решения %s", wantTotal),
 		"Вопросы владельцу: 3 · с ответом 2 · открыто 1",
 		fmt.Sprintf("Сумма ожиданий %s, но перекрытие 15с учтено один раз — общее ожидание решений %s.", summedWait, wantTotal),
-		fmt.Sprintf("Открыты на снимок %s: %s (ожидание %s)", localClock(asOf), tui.ShortID(openID), tui.FormatReportDurationMS(&openWait)),
+		fmt.Sprintf("Открыты на снимок %s: %s (ожидание %s)", localClockSince(asOf, asOf), tui.ShortID(openID), tui.FormatReportDurationMS(&openWait)),
 	)
 	// Events keep the order of their own times next to the single ACP
 	// interval: the second question is asked and answered before the first
@@ -284,7 +297,11 @@ func checkMultiRoundQuestionParity(t *testing.T, baseURL string, s *tui.State, r
 	if len(decisions) != 1 || decisions[0].Choice == "" || decisions[0].AnsweredAt == "" {
 		t.Fatalf("expected one answered decision from requests decisions: %+v", decisions)
 	}
-	wantAsked, wantAnswered := askedMarkText(decisions[0]), answeredMarkText(decisions[0])
+	ref, err := time.Parse(time.RFC3339Nano, rep.QuestionsAsOf)
+	if err != nil {
+		t.Fatalf("questions must be bound to a snapshot of stats request: %q", rep.QuestionsAsOf)
+	}
+	wantAsked, wantAnswered := askedMarkText(ref, decisions[0]), answeredMarkText(ref, decisions[0])
 	if wantAsked == "" || !strings.Contains(wantAnswered, "ожидание "+wantDecWait) {
 		t.Fatalf("answer mark %q must carry the decision wait of CLI (%s)", wantAnswered, wantDecWait)
 	}
@@ -306,6 +323,49 @@ func checkMultiRoundQuestionParity(t *testing.T, baseURL string, s *tui.State, r
 		t.Fatalf("the wait of the question must be shown exactly once, shown %d times:\n%s", got, questionsPlain)
 	}
 	assertFlatAbsent(t, questionsFlat, questionsPlain, "question or choice text leaked into the report", "Подход?", "owner", "ответа нет")
+}
+
+// checkDisjointWaitsParity verifies against the real store that separate waits
+// keeping a fraction of a millisecond reconcile with the total. The daemon
+// truncates the whole union once, so two disjoint waits of 1000.6 ms are
+// 2001 ms; truncating every merged span on its own would make 2000 ms of them
+// and a complete history look inconsistent.
+func checkDisjointWaitsParity(t *testing.T, baseURL string, client *tui.Client, reqID string) {
+	t.Helper()
+	var cliReq store.RequestMetricsReport
+	fetchOwnerJSON(t, baseURL+"/v1/stats/requests/"+reqID, &cliReq)
+	if cliReq.Waits.OwnerDecisionWaitMS != 2001 || cliReq.Autonomy.OwnerDecisionsAnswered != 2 {
+		t.Fatalf("expected two disjoint waits of 1000.6 ms to total 2001 ms in the CLI: waits=%+v autonomy=%+v", cliReq.Waits, cliReq.Autonomy)
+	}
+
+	rep := client.FetchRequestReport(t.Context(), reqID, "Проект без ревью", "Вопросы с долями миллисекунд")
+	if rep.MetricsError != "" || rep.ReviewsError != "" || rep.QuestionsError != "" ||
+		!rep.QuestionsLoaded || rep.QuestionsClipped || len(rep.Questions) != 2 {
+		t.Fatalf("unexpected report state: metrics=%q reviews=%q questions=%q loaded=%t clipped=%t marks=%d",
+			rep.MetricsError, rep.ReviewsError, rep.QuestionsError, rep.QuestionsLoaded, rep.QuestionsClipped, len(rep.Questions))
+	}
+	asOf, err := time.Parse(time.RFC3339Nano, rep.QuestionsAsOf)
+	if err != nil {
+		t.Fatalf("questions must be bound to a snapshot of stats request: %q", rep.QuestionsAsOf)
+	}
+	decisions := fetchDecisions(t, baseURL, reqID)
+	if len(decisions) != 2 {
+		t.Fatalf("expected two decisions from requests decisions: %+v", decisions)
+	}
+
+	s := tui.NewState(baseURL)
+	s.Views = append(s.Views, tui.ViewFrame{Kind: tui.ViewRequestReport, Report: &rep})
+	flat, plain := flatFrame(s, asOf)
+	assertFlatContains(t, flat, plain, "disjoint waits parity mismatch",
+		"Вопросы владельцу: 2 · с ответом 2 · открыто 0",
+		"перекрытий нет, сумма равна общему ожиданию решений 2.001с.",
+		askedMarkText(asOf, decisions[0]),
+		answeredMarkText(asOf, decisions[0]),
+		askedMarkText(asOf, decisions[1]),
+		answeredMarkText(asOf, decisions[1]),
+	)
+	assertFlatAbsent(t, flat, plain, "separate sub-millisecond waits must not look inconsistent",
+		"не сверены", "не воспроизводят", "расходятся", "Сумма ожиданий", "ответа нет")
 }
 
 func int64Ptr(v int64) *int64 { return &v }
@@ -801,6 +861,22 @@ func seedQuestionTimelineRequest(t *testing.T, db *sql.DB, projID string, base t
 	secondID = seedDecision(t, db, reqID, base.Add(30*time.Second), &secondAnswered)
 	openID = seedDecision(t, db, reqID, base.Add(45*time.Second), nil)
 	return reqID, firstID, secondID, openID
+}
+
+// seedDisjointFractionWaitsRequest seeds a completed request without mandatory
+// revmux with two answered questions whose waits are disjoint and keep a
+// fraction of a millisecond: [10s .. 11.0006s) and [20s .. 21.0006s). The
+// daemon truncates their union once, to 2001 ms.
+func seedDisjointFractionWaitsRequest(t *testing.T, db *sql.DB, projID string, base time.Time) string {
+	t.Helper()
+	started := base.Add(5 * time.Second)
+	completed := base.Add(40 * time.Second)
+	reqID := seedRequestRecord(t, db, projID, "Вопросы с долями миллисекунд", "done", false, &base, &started, &completed)
+	for _, askedAt := range []time.Duration{10 * time.Second, 20 * time.Second} {
+		answeredAt := base.Add(askedAt + 1000600*time.Microsecond)
+		seedDecision(t, db, reqID, base.Add(askedAt), &answeredAt)
+	}
+	return reqID
 }
 
 func seedLegacyIncompleteRequest(t *testing.T, db *sql.DB, projID string, base time.Time) string {

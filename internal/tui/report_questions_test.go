@@ -28,7 +28,15 @@ const (
 //     list of open questions;
 //   - after a failed questions refresh the wait of a still-open question was
 //     extended to the newer metrics snapshot although it might have been
-//     answered meanwhile.
+//     answered meanwhile;
+//   - two disjoint waits of 1000.6 ms made a complete history look
+//     inconsistent: the union was truncated span by span (2000 ms) while the
+//     daemon truncates it once (2001 ms), and the explanation of the total
+//     disappeared. The fixtures used whole seconds or merged every wait into
+//     one interval, so no check ever summed separate sub-millisecond parts;
+//   - an answer given after the snapshot or a question asked after it was
+//     reconciled with a summary that cannot know it, and a missing snapshot
+//     of the questions was neither explained nor left unreconciled.
 
 func answeredQuestionMark(id string, asked, answered time.Time) ReportQuestionMark {
 	return ReportQuestionMark{ID: id, AskedAt: asked.Format(time.RFC3339Nano), AnsweredAt: answered.Format(time.RFC3339Nano), Answered: true}
@@ -168,20 +176,33 @@ func flattenFrame(frame string) string {
 	return strings.Join(strings.Fields(frame), " ")
 }
 
-func clockAt(t time.Time) string {
-	return t.Local().Format("15:04:05")
+// clockSince renders a time the way the report does against the snapshot of
+// the questions: a time of day, with the calendar date when the event falls
+// on another local day than that snapshot. Tests must follow the same rule,
+// because the local day of a fixture time depends on the time zone.
+func clockSince(ref, ts time.Time) string {
+	r, l := ref.Local(), ts.Local()
+	if r.Year() != l.Year() || r.YearDay() != l.YearDay() {
+		return l.Format("02.01.2006 15:04:05")
+	}
+	return l.Format("15:04:05")
 }
 
-func askedMark(id string, asked time.Time) string {
-	return fmt.Sprintf("Вопрос %s: запрошен %s", ShortID(id), clockAt(asked))
+// markClock renders the marks of a report read at the snapshot ref.
+type markClock struct{ ref time.Time }
+
+func (c markClock) at(t time.Time) string { return clockSince(c.ref, t) }
+
+func (c markClock) asked(id string, asked time.Time) string {
+	return fmt.Sprintf("Вопрос %s: запрошен %s", ShortID(id), c.at(asked))
 }
 
-func answeredMark(id string, asked, answered time.Time, wait string) string {
-	return fmt.Sprintf("Вопрос %s: ответ %s · ожидание %s", ShortID(id), clockAt(answered), wait)
+func (c markClock) answered(id string, answered time.Time, wait string) string {
+	return fmt.Sprintf("Вопрос %s: ответ %s · ожидание %s", ShortID(id), c.at(answered), wait)
 }
 
-func openMark(id string, asked time.Time) string {
-	return askedMark(id, asked) + " · ответа нет"
+func (c markClock) open(id string, asked time.Time) string {
+	return c.asked(id, asked) + " · ответа нет"
 }
 
 // assertFrameOrder fails when the markers do not appear in the given order.
@@ -208,6 +229,7 @@ func assertAbsent(t *testing.T, frame string, unwanted ...string) {
 
 func TestRequestReportQuestionEventsInterleaveByOwnTimeWithoutDoubleCount(t *testing.T) {
 	rep, base := twoRoundQuestionReport()
+	c := markClock{ref: base.Add(12 * time.Minute)}
 	frame := renderQuestionReport(rep, base.Add(12*time.Minute))
 
 	// Every event takes its own place by its own time between the existing ACP
@@ -215,13 +237,13 @@ func TestRequestReportQuestionEventsInterleaveByOwnTimeWithoutDoubleCount(t *tes
 	// answer shows when it was given and how long that question waited.
 	assertFrameOrder(t, frame,
 		"До раунда 1 (ACP):",
-		askedMark(testQuestionA, base.Add(2*time.Minute)),
-		answeredMark(testQuestionA, base.Add(2*time.Minute), base.Add(4*time.Minute), "2м 00с"),
+		c.asked(testQuestionA, base.Add(2*time.Minute)),
+		c.answered(testQuestionA, base.Add(4*time.Minute), "2м 00с"),
 		"Раунд 1 (hybrid):",
 		"Во время раунда 1 (ACP):",
-		openMark(testQuestionB, base.Add(6*time.Minute)),
+		c.open(testQuestionB, base.Add(6*time.Minute)),
 		"Между раундами 1 и 2 (ACP):",
-		openMark(testQuestionC, base.Add(9*time.Minute)),
+		c.open(testQuestionC, base.Add(9*time.Minute)),
 		"Раунд 2 (hybrid-final):",
 		"После раунда 2 (ACP):",
 		"Вопросы владельцу: 3 · с ответом 1 · открыто 2",
@@ -233,7 +255,7 @@ func TestRequestReportQuestionEventsInterleaveByOwnTimeWithoutDoubleCount(t *tes
 		"Ожидание: решения 8м 00с",
 		"Сумма ожиданий 11м 00с, но перекрытие 3м 00с учтено один раз — общее ожидание решений 8м 00с.",
 		fmt.Sprintf("Открыты на снимок %s: %s (ожидание 6м 00с), %s (ожидание 3м 00с)",
-			clockAt(base.Add(12*time.Minute)), ShortID(testQuestionB), ShortID(testQuestionC)),
+			c.at(base.Add(12*time.Minute)), ShortID(testQuestionB), ShortID(testQuestionC)),
 	)
 	assertAbsent(t, frame, "Ожидание: решения 11м", "расходятся", "неполная", "События без времени")
 	// Each wait is shown exactly once: on the answer mark of an answered
@@ -247,23 +269,22 @@ func TestRequestReportQuestionEventsInterleaveByOwnTimeWithoutDoubleCount(t *tes
 	// Overlapping questions answered in the reverse order of their asks: B is
 	// asked during Round 1 and answered between the rounds, A is asked before
 	// Round 1 and answered during Round 2. The answers keep their own order.
-	base = time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
-	rep, _ = reportTimelineFixture([]ReportQuestionMark{
+	rep, base = reportTimelineFixture([]ReportQuestionMark{
 		answeredQuestionMark(testQuestionA, base.Add(0), base.Add(10*time.Minute+30*time.Second)),
 		answeredQuestionMark(testQuestionB, base.Add(6*time.Minute), base.Add(9*time.Minute)),
 	}, store.RequestAutonomyMetrics{OwnerDecisionsAsked: 2, OwnerDecisionsAnswered: 2, OwnerDecisionsOpenAtEnd: 0}, 630_000)
 	frame = renderQuestionReport(rep, base.Add(12*time.Minute))
 	assertFrameOrder(t, frame,
 		"До раунда 1 (ACP):",
-		askedMark(testQuestionA, base.Add(0)),
+		c.asked(testQuestionA, base.Add(0)),
 		"Раунд 1 (hybrid):",
 		"Во время раунда 1 (ACP):",
-		askedMark(testQuestionB, base.Add(6*time.Minute)),
+		c.asked(testQuestionB, base.Add(6*time.Minute)),
 		"Между раундами 1 и 2 (ACP):",
-		answeredMark(testQuestionB, base.Add(6*time.Minute), base.Add(9*time.Minute), "3м 00с"),
+		c.answered(testQuestionB, base.Add(9*time.Minute), "3м 00с"),
 		"Раунд 2 (hybrid-final):",
 		"Во время раунда 2 (ACP):",
-		answeredMark(testQuestionA, base.Add(0), base.Add(10*time.Minute+30*time.Second), "10м 30с"),
+		c.answered(testQuestionA, base.Add(10*time.Minute+30*time.Second), "10м 30с"),
 		"После раунда 2 (ACP):",
 		"Сумма ожиданий 13м 30с, но перекрытие 3м 00с учтено один раз — общее ожидание решений 10м 30с.",
 	)
@@ -291,13 +312,59 @@ func TestRequestReportQuestionEventsInterleaveByOwnTimeWithoutDoubleCount(t *tes
 	frame = renderQuestionReport(rep, base.Add(12*time.Minute))
 	assertFrameOrder(t, frame,
 		"Между раундами 1 и 2 (ACP):",
-		openMark(testQuestionC, base.Add(10*time.Minute)),
+		c.open(testQuestionC, base.Add(10*time.Minute)),
 		"Раунд 2 (hybrid-final):",
 	)
 }
 
+// TestRequestReportQuestionUnionTruncatedOnceLikeTheDaemon protects the
+// reconciliation of separate waits that carry a fraction of a millisecond. The
+// daemon truncates the whole union once; truncating every merged span on its
+// own dropped each fraction and made a complete history look inconsistent.
+func TestRequestReportQuestionUnionTruncatedOnceLikeTheDaemon(t *testing.T) {
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	t0 := base.Add(10 * time.Second)
+	bothAnswered := store.RequestAutonomyMetrics{OwnerDecisionsAsked: 2, OwnerDecisionsAnswered: 2, OwnerDecisionsOpenAtEnd: 0}
+
+	// Two disjoint waits of 1000.6 ms each: 2001 ms once the union is
+	// truncated, 2000 ms when every span is truncated on its own.
+	disjoint, _ := reportTimelineFixture([]ReportQuestionMark{
+		answeredQuestionMark(testQuestionA, t0, t0.Add(1000600*time.Microsecond)),
+		answeredQuestionMark(testQuestionB, t0.Add(5*time.Second), t0.Add(5*time.Second+1000600*time.Microsecond)),
+	}, bothAnswered, 2001)
+	frame := renderQuestionReport(disjoint, base.Add(12*time.Minute))
+	if !strings.Contains(frame, "перекрытий нет, сумма равна общему ожиданию решений 2.001с.") {
+		t.Fatalf("two disjoint waits of 1000.6 ms must reconcile with the total of 2001 ms:\n%s", frame)
+	}
+	assertAbsent(t, frame, "не сверены", "не воспроизводят", "расходятся", "Сумма ожиданий")
+
+	// Touching waits keep the fraction as well: 1000.6 ms and 1000.6 ms are
+	// one union of 2001.2 ms.
+	touching, _ := reportTimelineFixture([]ReportQuestionMark{
+		answeredQuestionMark(testQuestionA, t0, t0.Add(1000600*time.Microsecond)),
+		answeredQuestionMark(testQuestionB, t0.Add(1000600*time.Microsecond), t0.Add(2001200*time.Microsecond)),
+	}, bothAnswered, 2001)
+	frame = renderQuestionReport(touching, base.Add(12*time.Minute))
+	if !strings.Contains(frame, "перекрытий нет, сумма равна общему ожиданию решений 2.001с.") {
+		t.Fatalf("two touching waits of 1000.6 ms must reconcile with the total of 2001 ms:\n%s", frame)
+	}
+
+	// A positive overlap shorter than a millisecond is named as such instead
+	// of collapsing to a zero duration: A waits 2000.6 ms, B starts 0.4 ms
+	// before A is answered and waits 1000 ms, so the union is 3000.2 ms.
+	fraction, _ := reportTimelineFixture([]ReportQuestionMark{
+		answeredQuestionMark(testQuestionA, t0, t0.Add(2000600*time.Microsecond)),
+		answeredQuestionMark(testQuestionB, t0.Add(2000200*time.Microsecond), t0.Add(3000200*time.Microsecond)),
+	}, bothAnswered, 3000)
+	frame = renderQuestionReport(fraction, base.Add(12*time.Minute))
+	if !strings.Contains(frame, "Сумма ожиданий 3с, но перекрытие <1 мс учтено один раз — общее ожидание решений 3с.") {
+		t.Fatalf("a sub-millisecond overlap must be shown as <1 мс:\n%s", frame)
+	}
+}
+
 func TestRequestReportQuestionsWithoutMandatoryRevmuxAndAbsent(t *testing.T) {
 	rep, base := noRevmuxQuestionReport()
+	c := markClock{ref: base.Add(70 * time.Second)}
 
 	// Coordinator mode without mandatory revmux: there is no round to align
 	// with, so the events follow the single ACP interval in time order. B is
@@ -306,12 +373,12 @@ func TestRequestReportQuestionsWithoutMandatoryRevmuxAndAbsent(t *testing.T) {
 	assertFrameOrder(t, frame,
 		"Внешнее ревью: не требуется · раундов: 0",
 		"Работа ACP (без ревью):",
-		askedMark(testQuestionA, base.Add(10*time.Second)),
-		openMark(testQuestionB, base.Add(30*time.Second)),
-		answeredMark(testQuestionA, base.Add(10*time.Second), base.Add(50*time.Second), "40с"),
+		c.asked(testQuestionA, base.Add(10*time.Second)),
+		c.open(testQuestionB, base.Add(30*time.Second)),
+		c.answered(testQuestionA, base.Add(50*time.Second), "40с"),
 		"Вопросы владельцу: 2 · с ответом 1 · открыто 1",
 		"Сумма ожиданий 1м 20с, но перекрытие 20с учтено один раз — общее ожидание решений 1м 00с.",
-		fmt.Sprintf("Открыты на снимок %s: %s (ожидание 40с)", clockAt(base.Add(70*time.Second)), ShortID(testQuestionB)),
+		fmt.Sprintf("Открыты на снимок %s: %s (ожидание 40с)", c.at(base.Add(70*time.Second)), ShortID(testQuestionB)),
 	)
 	assertAbsent(t, frame, "Раунд 1", "Время интервалов и раундов неизвестно")
 
@@ -327,10 +394,10 @@ func TestRequestReportQuestionsWithoutMandatoryRevmuxAndAbsent(t *testing.T) {
 	frame = renderQuestionReport(rep, base.Add(70*time.Second))
 	assertFrameOrder(t, frame,
 		"Работа ACP (без ревью):",
-		askedMark(testQuestionA, base.Add(0)),
-		askedMark(testQuestionB, base.Add(time.Second)),
-		answeredMark(testQuestionB, base.Add(time.Second), base.Add(2*time.Second), "1с"),
-		answeredMark(testQuestionA, base.Add(0), base.Add(3*time.Second), "3с"),
+		c.asked(testQuestionA, base.Add(0)),
+		c.asked(testQuestionB, base.Add(time.Second)),
+		c.answered(testQuestionB, base.Add(2*time.Second), "1с"),
+		c.answered(testQuestionA, base.Add(3*time.Second), "3с"),
 		"Вопросы владельцу: 2 · с ответом 2 · открыто 0",
 		"Сумма ожиданий 4с, но перекрытие 1с учтено один раз — общее ожидание решений 3с.",
 	)
@@ -372,9 +439,9 @@ func TestRequestReportQuestionsWithoutMandatoryRevmuxAndAbsent(t *testing.T) {
 	frame = renderQuestionReport(noReviews, base.Add(70*time.Second))
 	assertFrameOrder(t, frame,
 		"Не удалось загрузить отчёт ревью (stats reviews)",
-		askedMark(testQuestionA, base.Add(10*time.Second)),
-		openMark(testQuestionB, base.Add(30*time.Second)),
-		answeredMark(testQuestionA, base.Add(10*time.Second), base.Add(50*time.Second), "40с"),
+		c.asked(testQuestionA, base.Add(10*time.Second)),
+		c.open(testQuestionB, base.Add(30*time.Second)),
+		c.answered(testQuestionA, base.Add(50*time.Second), "40с"),
 		"Вопросы владельцу: 2 · с ответом 1 · открыто 1",
 	)
 	assertAbsent(t, frame, "Время интервалов и раундов неизвестно")
@@ -386,13 +453,15 @@ func TestRequestReportQuestionsWithoutMandatoryRevmuxAndAbsent(t *testing.T) {
 	stale.QuestionsError = "Не удалось загрузить данные с arteld"
 	frame = renderQuestionReport(stale, base.Add(70*time.Second))
 	assertFrameOrder(t, frame,
-		fmt.Sprintf("Не удалось обновить вопросы: Не удалось загрузить данные с arteld (показаны прежние данные на снимок %s)", clockAt(base.Add(70*time.Second))),
+		fmt.Sprintf("Не удалось обновить вопросы: Не удалось загрузить данные с arteld (показаны прежние данные на снимок %s)", c.at(base.Add(70*time.Second))),
 		"Вопросы владельцу: 2 · с ответом 1 · открыто 1 (прежние данные)",
 	)
 }
 
 func TestRequestReportQuestionIncompleteHistoryIsNotMadePrecise(t *testing.T) {
 	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	c := markClock{ref: base.Add(12 * time.Minute)}
+	const unreconciled = " Ожидания по вопросам с общим ожиданием не сверены. Обновить вручную — r."
 
 	// The summary counts disagree with the loaded history: no relation between
 	// the per-question waits and the total may be claimed.
@@ -400,21 +469,21 @@ func TestRequestReportQuestionIncompleteHistoryIsNotMadePrecise(t *testing.T) {
 	rep.Metrics.Autonomy.OwnerDecisionsAnswered = 2
 	rep.Metrics.Autonomy.OwnerDecisionsOpenAtEnd = 0
 	frame := renderQuestionReport(rep, base.Add(12*time.Minute))
-	if !strings.Contains(frame, "Вопросы расходятся со сводкой или история неполная: в списке задано 3, с ответом 1, открыто 2; в сводке задано 3, с ответом 2, открыто 0. Ожидания по вопросам с общим не сверены.") {
+	if !strings.Contains(frame, "Вопросы расходятся со сводкой или история неполная: в списке задано 3, с ответом 1, открыто 2; в сводке задано 3, с ответом 2, открыто 0."+unreconciled) {
 		t.Fatalf("disagreeing counters must be reported instead of reconciled silently:\n%s", frame)
 	}
 	assertAbsent(t, frame, "Сумма ожиданий", "перекрытий нет", "общее ожидание решений")
 	// The per-question waits themselves stay visible and correct.
 	assertFrameOrder(t, frame,
-		answeredMark(testQuestionA, base.Add(2*time.Minute), base.Add(4*time.Minute), "2м 00с"),
-		openMark(testQuestionB, base.Add(6*time.Minute)),
+		c.answered(testQuestionA, base.Add(4*time.Minute), "2м 00с"),
+		c.open(testQuestionB, base.Add(6*time.Minute)),
 	)
 
 	// A total the loaded history cannot reproduce is not explained either.
 	rep, _ = twoRoundQuestionReport()
 	rep.Metrics.Waits.OwnerDecisionWaitMS = 9 * 60_000
 	frame = renderQuestionReport(rep, base.Add(12*time.Minute))
-	if !strings.Contains(frame, "Число вопросов сходится со сводкой, но их ожидания не воспроизводят общее ожидание решений") {
+	if !strings.Contains(frame, "Число вопросов сходится со сводкой, но их ожидания не воспроизводят общее ожидание решений:"+unreconciled) {
 		t.Fatalf("a total the history cannot reproduce must not be explained:\n%s", frame)
 	}
 	assertAbsent(t, frame, "Сумма ожиданий", "перекрытий нет")
@@ -445,13 +514,13 @@ func TestRequestReportQuestionIncompleteHistoryIsNotMadePrecise(t *testing.T) {
 	frame = renderQuestionReport(rep, base.Add(12*time.Minute))
 	assertFrameOrder(t, frame,
 		"До раунда 1 (ACP):",
-		fmt.Sprintf("Вопрос %s: ответ %s · ожидание н/д", ShortID(testQuestionA), clockAt(base.Add(4*time.Minute))),
+		fmt.Sprintf("Вопрос %s: ответ %s · ожидание н/д", ShortID(testQuestionA), c.at(base.Add(4*time.Minute))),
 		"Раунд 1 (hybrid):",
 		"Во время раунда 1 (ACP):",
-		askedMark(testQuestionB, base.Add(6*time.Minute)),
+		c.asked(testQuestionB, base.Add(6*time.Minute)),
 		"Между раундами 1 и 2 (ACP):",
 		"После раунда 2 (ACP):",
-		openMark(testQuestionC, base.Add(13*time.Minute)),
+		c.open(testQuestionC, base.Add(13*time.Minute)),
 		"События без времени (вне хронологии):",
 		// Listed in question order: dated questions first, undated ones last.
 		fmt.Sprintf("Вопрос %s: ответ записан, время ответа неизвестно", ShortID(testQuestionB)),
@@ -471,12 +540,12 @@ func TestRequestReportQuestionIncompleteHistoryIsNotMadePrecise(t *testing.T) {
 	rep.Metrics.Autonomy = store.RequestAutonomyMetrics{OwnerDecisionsAsked: 1, OwnerDecisionsAnswered: 1}
 	frame = renderQuestionReport(rep, base.Add(12*time.Minute))
 	assertFrameOrder(t, frame,
-		askedMark(testQuestionA, base.Add(4*time.Minute)),
+		c.asked(testQuestionA, base.Add(4*time.Minute)),
 		"События без времени (вне хронологии):",
 		fmt.Sprintf("Вопрос %s: ответ записан, время ответа раньше времени запроса", ShortID(testQuestionA)),
 		"Вопросы владельцу: 1 · с ответом 1 · открыто 0",
 	)
-	assertAbsent(t, frame, "ожидание 0с", "перекрытий нет", "· ответ")
+	assertAbsent(t, frame, "ожидание 0с", "перекрытий нет", "· ответ ")
 
 	// Without stats request there is no total to relate the waits to. An open
 	// wait is still measured, but only up to the snapshot the questions were
@@ -484,12 +553,11 @@ func TestRequestReportQuestionIncompleteHistoryIsNotMadePrecise(t *testing.T) {
 	rep, _ = twoRoundQuestionReport()
 	rep.Metrics = nil
 	rep.MetricsError = "Не удалось загрузить данные с arteld"
-	rep.QuestionsAsOf = rep.Reviews.Window.AsOf
 	frame = renderQuestionReport(rep, base.Add(12*time.Minute))
 	assertFrameOrder(t, frame,
-		answeredMark(testQuestionA, base.Add(2*time.Minute), base.Add(4*time.Minute), "2м 00с"),
+		c.answered(testQuestionA, base.Add(4*time.Minute), "2м 00с"),
 		"Сводка недоступна: ожидания по вопросам с общим ожиданием не сверены.",
-		fmt.Sprintf("Открыты на снимок %s: %s (ожидание 6м 00с)", clockAt(base.Add(12*time.Minute)), ShortID(testQuestionB)),
+		fmt.Sprintf("Открыты на снимок %s: %s (ожидание 6м 00с)", c.at(base.Add(12*time.Minute)), ShortID(testQuestionB)),
 	)
 	assertAbsent(t, frame, "Сумма ожиданий")
 
@@ -498,7 +566,7 @@ func TestRequestReportQuestionIncompleteHistoryIsNotMadePrecise(t *testing.T) {
 	rep.QuestionsAsOf = ""
 	frame = renderQuestionReport(rep, base.Add(12*time.Minute))
 	assertFrameOrder(t, frame,
-		openMark(testQuestionB, base.Add(6*time.Minute)),
+		c.open(testQuestionB, base.Add(6*time.Minute)),
 		fmt.Sprintf("Открыты (время снимка неизвестно): %s (ожидание н/д)", ShortID(testQuestionB)),
 	)
 
@@ -518,9 +586,9 @@ func TestRequestReportQuestionIncompleteHistoryIsNotMadePrecise(t *testing.T) {
 		"Между раундами 1 и 2 (ACP):",
 		"Раунд 2 (hybrid-final):",
 		"После раунда 2 (ACP):",
-		askedMark(testQuestionA, base.Add(2*time.Minute)),
-		answeredMark(testQuestionA, base.Add(2*time.Minute), base.Add(4*time.Minute), "2м 00с"),
-		openMark(testQuestionB, base.Add(6*time.Minute)),
+		c.asked(testQuestionA, base.Add(2*time.Minute)),
+		c.answered(testQuestionA, base.Add(4*time.Minute), "2м 00с"),
+		c.open(testQuestionB, base.Add(6*time.Minute)),
 		"Время интервалов и раундов неизвестно: отметки вопросов показаны после хронологии в порядке времени.",
 	)
 	// The waits and their relation to the total do not depend on the timeline.
@@ -528,19 +596,107 @@ func TestRequestReportQuestionIncompleteHistoryIsNotMadePrecise(t *testing.T) {
 		t.Fatalf("unaligned timeline must not affect the per-question waits:\n%s", frame)
 	}
 
-	// A timeline without questions never shows the alignment note.
+	// The note about marks moved behind the timeline needs dated marks. A
+	// timeline without questions, or one of nothing but undated questions,
+	// never shows it.
 	rep, _ = twoRoundQuestionReport()
-	rep.Questions = nil
+	rep.Questions = []ReportQuestionMark{{ID: testQuestionD, AskedAt: "not-a-time"}}
 	rep.Metrics.Autonomy = store.RequestAutonomyMetrics{}
 	rep.Metrics.Waits = store.WaitMetric{}
 	for i := range rep.Reviews.Rounds {
 		rep.Reviews.Rounds[i].CreatedAt, rep.Reviews.Rounds[i].StartedAt, rep.Reviews.Rounds[i].FinishedAt = "", nil, nil
 	}
-	assertAbsent(t, renderQuestionReport(rep, base.Add(12*time.Minute)), "Время интервалов и раундов неизвестно", "• Вопрос")
+	for i := range rep.Reviews.ACP.Intervals {
+		rep.Reviews.ACP.Intervals[i].Window = store.MetricsWindow{}
+	}
+	frame = renderQuestionReport(rep, base.Add(12*time.Minute))
+	assertFrameOrder(t, frame,
+		"После раунда 2 (ACP):",
+		"События без времени (вне хронологии):",
+		fmt.Sprintf("Вопрос %s: время запроса неизвестно · ответа нет", ShortID(testQuestionD)),
+	)
+	assertAbsent(t, frame, "Время интервалов и раундов неизвестно")
+}
+
+// TestRequestReportQuestionSnapshotBoundary protects the reconciliation at the
+// boundary of the snapshot. The ask and the answer of a question are checked
+// against it separately, as the daemon does: an answer given after the
+// snapshot leaves the question answered on screen, but the summary of that
+// snapshot still counts it as open and cannot be confirmed to match.
+func TestRequestReportQuestionSnapshotBoundary(t *testing.T) {
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	c := markClock{ref: base.Add(12 * time.Minute)}
+	const unreconciled = " Ожидания по вопросам с общим ожиданием не сверены. Обновить вручную — r."
+	const newer = "Вопросы новее снимка сводки: есть события после снимка. "
+
+	// A answered at 10:15, after the snapshot of 10:12. The summary of that
+	// snapshot counts the question as open and its wait as [10:00 .. 10:12).
+	answeredLater, _ := reportTimelineFixture([]ReportQuestionMark{
+		answeredQuestionMark(testQuestionA, base.Add(0), base.Add(15*time.Minute)),
+	}, store.RequestAutonomyMetrics{OwnerDecisionsAsked: 1, OwnerDecisionsAnswered: 0, OwnerDecisionsOpenAtEnd: 1}, 720_000)
+	frame := renderQuestionReport(answeredLater, base.Add(12*time.Minute))
+	// The latest visible status is kept: both marks stand by their own times.
+	assertFrameOrder(t, frame,
+		"До раунда 1 (ACP):",
+		c.asked(testQuestionA, base.Add(0)),
+		"Раунд 1 (hybrid):",
+		"После раунда 2 (ACP):",
+		c.answered(testQuestionA, base.Add(15*time.Minute), "15м 00с"),
+		"Вопросы владельцу: 1 · с ответом 1 · открыто 0",
+		newer+"в списке задано 1, с ответом 1, открыто 0; в сводке задано 1, с ответом 0, открыто 1."+unreconciled,
+	)
+	assertAbsent(t, frame, "Сумма ожиданий", "перекрытий нет", "Открыты на снимок")
+
+	// A question asked after the snapshot is unknown to the summary even when
+	// every other count agrees: the divergence is shown together with the hint
+	// to refresh.
+	askedLater, _ := reportTimelineFixture([]ReportQuestionMark{
+		answeredQuestionMark(testQuestionA, base.Add(2*time.Minute), base.Add(4*time.Minute)),
+		openQuestionMark(testQuestionC, base.Add(13*time.Minute)),
+	}, store.RequestAutonomyMetrics{OwnerDecisionsAsked: 1, OwnerDecisionsAnswered: 1, OwnerDecisionsOpenAtEnd: 0}, 120_000)
+	frame = renderQuestionReport(askedLater, base.Add(12*time.Minute))
+	assertFrameOrder(t, frame,
+		c.answered(testQuestionA, base.Add(4*time.Minute), "2м 00с"),
+		"После раунда 2 (ACP):",
+		c.open(testQuestionC, base.Add(13*time.Minute)),
+		"Вопросы владельцу: 2 · с ответом 1 · открыто 1",
+		newer+"в списке задано 2, с ответом 1, открыто 1; в сводке задано 1, с ответом 1, открыто 0."+unreconciled,
+		"Заданы после снимка (в сводке их ещё нет): "+ShortID(testQuestionC)+" (ожидание н/д)",
+	)
+	assertAbsent(t, frame, "Сумма ожиданий", "перекрытий нет")
+
+	// Without a snapshot of the questions there is nothing to measure an open
+	// wait against or to reconcile with: the absence is explained.
+	noSnapshot, _ := twoRoundQuestionReport()
+	noSnapshot.QuestionsAsOf = ""
+	frame = renderQuestionReport(noSnapshot, base.Add(12*time.Minute))
+	assertFrameOrder(t, frame,
+		c.open(testQuestionB, base.Add(6*time.Minute)),
+		"Вопросы владельцу: 3 · с ответом 1 · открыто 2",
+		"Время снимка вопросов неизвестно:"+unreconciled,
+		"Открыты (время снимка неизвестно): "+ShortID(testQuestionB)+" (ожидание н/д), "+ShortID(testQuestionC)+" (ожидание н/д)",
+	)
+	assertAbsent(t, frame, "Сумма ожиданий", "перекрытий нет", "Открыты на снимок")
+
+	// The waits may only be reconciled for one and the same known snapshot in
+	// both directions. Questions read with a later snapshot than the summary
+	// are explained as such and their open waits are not called stale.
+	newerQuestions, _ := twoRoundQuestionReport()
+	newerQuestions.QuestionsAsOf = base.Add(20 * time.Minute).Format(time.RFC3339Nano)
+	frame = renderQuestionReport(newerQuestions, base.Add(20*time.Minute))
+	clockLater := markClock{ref: base.Add(20 * time.Minute)}
+	assertFrameOrder(t, frame,
+		"Вопросы владельцу: 3 · с ответом 1 · открыто 2",
+		fmt.Sprintf("Вопросы прочитаны на снимок %s, сводка — на снимок %s:", clockLater.at(base.Add(20*time.Minute)), clockLater.at(base.Add(12*time.Minute)))+unreconciled,
+		fmt.Sprintf("Открыты на снимок %s: %s (ожидание 14м 00с), %s (ожидание 11м 00с)",
+			clockLater.at(base.Add(20*time.Minute)), ShortID(testQuestionB), ShortID(testQuestionC)),
+	)
+	assertAbsent(t, frame, "не продлены", "Сумма ожиданий", "перекрытий нет")
 }
 
 func TestRequestReportQuestionsWithoutAskTimeKeepTheirStatus(t *testing.T) {
 	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	c := markClock{ref: base.Add(12 * time.Minute)}
 
 	// A single open question without an ask time is counted as open and listed
 	// with an unknown wait. It is not bound to the snapshot or reconciled.
@@ -554,7 +710,7 @@ func TestRequestReportQuestionsWithoutAskTimeKeepTheirStatus(t *testing.T) {
 		"События без времени (вне хронологии):",
 		fmt.Sprintf("Вопрос %s: время запроса неизвестно · ответа нет", ShortID(testQuestionD)),
 		"Вопросы владельцу: 1 · с ответом 0 · открыто 1 · без времени запроса: 1",
-		fmt.Sprintf("Открыты на снимок %s: %s (ожидание н/д)", clockAt(base.Add(12*time.Minute)), ShortID(testQuestionD)),
+		fmt.Sprintf("Открыты на снимок %s: %s (ожидание н/д)", c.at(base.Add(12*time.Minute)), ShortID(testQuestionD)),
 	)
 	// The question has no dated event, so it gets no place in the timeline.
 	assertAbsent(t, frame, ": запрошен ", ": ответ ", "Сумма ожиданий", "перекрытий нет", "не задавали")
@@ -568,7 +724,7 @@ func TestRequestReportQuestionsWithoutAskTimeKeepTheirStatus(t *testing.T) {
 	assertFrameOrder(t, frame,
 		"Раунд 1 (hybrid):",
 		"Во время раунда 1 (ACP):",
-		fmt.Sprintf("Вопрос %s: ответ %s · ожидание н/д", ShortID(testQuestionD), clockAt(base.Add(6*time.Minute))),
+		fmt.Sprintf("Вопрос %s: ответ %s · ожидание н/д", ShortID(testQuestionD), c.at(base.Add(6*time.Minute))),
 		"Между раундами 1 и 2 (ACP):",
 		"События без времени (вне хронологии):",
 		fmt.Sprintf("Вопрос %s: время запроса неизвестно", ShortID(testQuestionD)),
@@ -603,27 +759,27 @@ func TestRequestReportQuestionsWithoutAskTimeKeepTheirStatus(t *testing.T) {
 
 func TestRequestReportQuestionWaitIsNotExtendedToANewerSnapshot(t *testing.T) {
 	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	c := markClock{ref: base.Add(12 * time.Minute)}
+	questionsClock, summaryClock := c.at(base.Add(12*time.Minute)), c.at(base.Add(20*time.Minute))
 
 	// The questions were read at 10:12 and the summary moved on to 10:20: by
 	// then an open question may already have been answered. Its wait stays at
 	// 10:12 and is neither extended to 10:20 nor reconciled with the new total.
 	rep, _ := twoRoundQuestionReport()
 	rep.Metrics.Window.AsOf = base.Add(20 * time.Minute).Format(time.RFC3339Nano)
-	rep.Reviews.Window.AsOf = rep.Metrics.Window.AsOf
 	frame := renderQuestionReport(rep, base.Add(20*time.Minute))
 	assertFrameOrder(t, frame,
-		fmt.Sprintf("Вопросы прочитаны на снимок %s, сводка — на снимок %s: ", clockAt(base.Add(12*time.Minute)), clockAt(base.Add(20*time.Minute))),
+		fmt.Sprintf("Вопросы прочитаны на снимок %s, сводка — на снимок %s: ", questionsClock, summaryClock),
 		fmt.Sprintf("Открыты на снимок %s: %s (ожидание 6м 00с), %s (ожидание 3м 00с)",
-			clockAt(base.Add(12*time.Minute)), ShortID(testQuestionB), ShortID(testQuestionC)),
+			questionsClock, ShortID(testQuestionB), ShortID(testQuestionC)),
 		fmt.Sprintf("Ожидания открытых вопросов оставлены по снимку вопросов %s и не продлены до снимка %s: ответ мог уже быть дан.",
-			clockAt(base.Add(12*time.Minute)), clockAt(base.Add(20*time.Minute))),
+			questionsClock, summaryClock),
 	)
 	assertAbsent(t, frame, "ожидание 14м", "ожидание 11м", "Сумма ожиданий", "перекрытий нет")
 
 	// The same after a failed questions refresh, with the statuses diverging:
 	// the summary already counts the answers while the retained list still
 	// shows the questions as open.
-	questionsClock, summaryClock := clockAt(base.Add(12*time.Minute)), clockAt(base.Add(20*time.Minute))
 	rep.QuestionsStale = true
 	rep.QuestionsError = "Не удалось загрузить данные с arteld"
 	rep.Metrics.Autonomy = store.RequestAutonomyMetrics{OwnerDecisionsAsked: 3, OwnerDecisionsAnswered: 3}
@@ -631,10 +787,12 @@ func TestRequestReportQuestionWaitIsNotExtendedToANewerSnapshot(t *testing.T) {
 	assertFrameOrder(t, frame,
 		fmt.Sprintf("Не удалось обновить вопросы: Не удалось загрузить данные с arteld (показаны прежние данные на снимок %s)", questionsClock),
 		"Вопросы владельцу: 3 · с ответом 1 · открыто 2 (прежние данные)",
-		fmt.Sprintf("Вопросы прочитаны на снимок %s, сводка — на снимок %s: в списке задано 3, с ответом 1, открыто 2; в сводке задано 3, с ответом 3, открыто 0. Ожидания по вопросам с общим ожиданием не сверены.", questionsClock, summaryClock),
+		fmt.Sprintf("Вопросы прочитаны на снимок %s, сводка — на снимок %s: в списке задано 3, с ответом 1, открыто 2; в сводке задано 3, с ответом 3, открыто 0. ",
+			questionsClock, summaryClock)+"Ожидания по вопросам с общим ожиданием не сверены. Обновить вручную — r.",
 		fmt.Sprintf("Открыты на снимок %s: %s (ожидание 6м 00с), %s (ожидание 3м 00с)",
 			questionsClock, ShortID(testQuestionB), ShortID(testQuestionC)),
-		fmt.Sprintf("Ожидания открытых вопросов оставлены по снимку вопросов %s и не продлены до снимка %s: ответ мог уже быть дан.", questionsClock, summaryClock),
+		fmt.Sprintf("Ожидания открытых вопросов оставлены по снимку вопросов %s и не продлены до снимка %s: ответ мог уже быть дан.",
+			questionsClock, summaryClock),
 	)
 	assertAbsent(t, frame, "ожидание 14м", "ожидание 11м", "Сумма ожиданий", "перекрытий нет")
 
@@ -647,7 +805,8 @@ func TestRequestReportQuestionWaitIsNotExtendedToANewerSnapshot(t *testing.T) {
 	rep.Metrics.Window.AsOf = base.Add(20 * time.Minute).Format(time.RFC3339Nano)
 	frame = renderQuestionReport(rep, base.Add(20*time.Minute))
 	assertFrameOrder(t, frame,
-		fmt.Sprintf("Вопросы прочитаны на снимок %s, сводка — на снимок %s: Ожидания по вопросам с общим ожиданием не сверены.", questionsClock, summaryClock),
+		fmt.Sprintf("Вопросы прочитаны на снимок %s, сводка — на снимок %s: Ожидания по вопросам с общим ожиданием не сверены. Обновить вручную — r.",
+			questionsClock, summaryClock),
 	)
 	assertAbsent(t, frame, "не продлены", "Сумма ожиданий", "перекрытий нет")
 }
@@ -685,10 +844,11 @@ func TestRequestReportQuestionMarksHideContentAndKeepCalendarDates(t *testing.T)
 		openQuestionMark(testQuestionB, localBase.Add(6*time.Hour)),
 	}
 	rep.Metrics.Autonomy = store.RequestAutonomyMetrics{OwnerDecisionsAsked: 2, OwnerDecisionsAnswered: 1, OwnerDecisionsOpenAtEnd: 1}
+	c := markClock{ref: localBase.Add(12 * time.Minute)}
 	frame := renderQuestionReport(rep, localBase.Add(12*time.Minute))
 	assertFrameOrder(t, frame,
 		fmt.Sprintf("Вопрос %s: запрошен %s", ShortID(testQuestionA), askedPrevDay.Format("02.01.2006 15:04:05")),
 		fmt.Sprintf("Вопрос %s: ответ %s · ожидание 20м 00с", ShortID(testQuestionA), answeredNextDay.Format("15:04:05")),
-		fmt.Sprintf("Вопрос %s: запрошен %s · ответа нет", ShortID(testQuestionB), localBase.Add(6*time.Hour).Format("15:04:05")),
+		c.open(testQuestionB, localBase.Add(6*time.Hour)),
 	)
 }

@@ -458,7 +458,11 @@ func acpIntervalStart(iv store.RequestReviewACPInterval) (time.Time, bool) {
 
 // reviewRoundStart mirrors the daemon's segmentation: a round occupies the
 // timeline from its start, or from its recorded reconciliation time when it
-// never started, and otherwise from its creation.
+// never started, and otherwise from its creation. CreatedAt only places the
+// mark of a pending round. That round has not begun, and the ACP interval
+// leading up to it is still open: its line covers the work up to the
+// snapshot, while question events dated after the creation time follow the
+// pending mark.
 func reviewRoundStart(rd store.RequestReviewRoundMetrics) (time.Time, bool) {
 	for _, raw := range []string{derefString(rd.StartedAt), derefString(rd.FinishedAt), rd.CreatedAt} {
 		if t, ok := parseRFC3339Time(raw); ok {
