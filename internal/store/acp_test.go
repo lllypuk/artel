@@ -1008,3 +1008,144 @@ func TestACPConsultationStalledHandoffApproveCardOnPendingDep(t *testing.T) {
 
 	claimNextParticipant(t, b2, r2, cB2)
 }
+
+func setupWaitingDevAndConsultedCard(t *testing.T, withReviewCard bool) (b workBoard, reqID, cardA, cardB, cardD string) {
+	t.Helper()
+	b = board(t)
+	reqID = b.create()
+	coord := b.start(reqID, "coordinator")
+	b.act(reqID, "coordinator", "", "start", RequestInput{})
+	cardA = b.act(reqID, "coordinator", "", "add-card", RequestInput{Title: "A waiting for reply"})
+	if withReviewCard {
+		cardD = b.act(reqID, "coordinator", "", "add-card", RequestInput{Title: "D ready for review"})
+	}
+	b.end(coord)
+
+	// A consumes its work wake and asks coordinator a question.
+	devA := claimNextParticipant(t, b, reqID, cardA)
+	b.act(reqID, cardA, cardA, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(reqID, cardA, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "Need clarification on A"})
+	b.end(devA)
+
+	// Coordinator consults B without replying to A yet.
+	coord = claimNextParticipant(t, b, reqID, domain.Coordinator)
+	cardB = b.act(reqID, "coordinator", "", "add-card", RequestInput{Title: "B last consultation", Consultation: true})
+	b.act(reqID, "coordinator", "", "message", RequestInput{Recipient: cardB, Text: "Consult on B"})
+	b.end(coord)
+
+	devB := claimNextParticipant(t, b, reqID, cardB)
+	b.act(reqID, cardB, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "B should depend on A"})
+	b.end(devB)
+
+	if withReviewCard {
+		// Consume coordinator wake from B's reply by letting D submit to review (D is runnable).
+		coord = claimNextParticipant(t, b, reqID, domain.Coordinator)
+		b.act(reqID, "coordinator", "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "waiting for D before approving B"})
+		b.end(coord)
+		submitDirectCardToReview(b, reqID, cardD, strings.Repeat("d", 40))
+	}
+	return b, reqID, cardA, cardB, cardD
+}
+
+func finishCardAAndVerifyBStarts(t *testing.T, b workBoard, reqID, cardA, cardB, rev string) {
+	t.Helper()
+	devA := claimNextParticipant(t, b, reqID, cardA)
+	b.act(reqID, cardA, cardA, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: rev})
+	b.end(devA)
+
+	coord := claimNextParticipant(t, b, reqID, domain.Coordinator)
+	b.act(reqID, "coordinator", cardA, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A accepted"})
+	b.end(coord)
+
+	// Preserved deferred wake on B must automatically start B once A is done.
+	claimNextParticipant(t, b, reqID, cardB)
+}
+
+func TestACPConsultationApproveLastPendingDependingOnWaitingDev(t *testing.T) {
+	// Round 4 adversarial-1: A consumed its wake and asked coordinator; coordinator approves
+	// the last consultation card B with depends_on=[A] WITHOUT replying to A ->
+	// coordinator blocks (stalled/no_handoff + work_blocked), B's wake is preserved, and after
+	// owner unblocks and A finishes, B starts automatically.
+	b1, r1, cA1, cB1, _ := setupWaitingDevAndConsultedCard(t, false)
+	coord1 := claimNextParticipant(t, b1, r1, domain.Coordinator)
+	b1.act(r1, "coordinator", cB1, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "B depends on A", DependsOn: []string{cA1}})
+	b1.end(coord1)
+
+	assertCoordinatorBlockedWithTurnOutcome(t, b1, r1, "stalled", "no_handoff")
+	assertCardPendingWakePreserved(t, b1, r1, cB1)
+	b1.idle()
+
+	b1.act(r1, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "Please answer A"})
+	coord1 = claimNextParticipant(t, b1, r1, domain.Coordinator)
+	b1.act(r1, "coordinator", "", "message", RequestInput{Recipient: cA1, Text: "Answer for A"})
+	b1.end(coord1)
+	finishCardAAndVerifyBStarts(t, b1, r1, cA1, cB1, strings.Repeat("e", 40))
+
+	// Contrast: approving B with depends_on=[A] AND replying to A in the same turn is a valid handoff.
+	b2, r2, cA2, cB2, _ := setupWaitingDevAndConsultedCard(t, false)
+	coord2 := claimNextParticipant(t, b2, r2, domain.Coordinator)
+	b2.act(r2, "coordinator", cB2, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "B depends on A", DependsOn: []string{cA2}})
+	b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: cA2, Text: "Answer for A in same turn"})
+	b2.end(coord2)
+
+	rm2, err := b2.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r2, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm2.Live.Queued) != 1 || rm2.Live.Queued[0].Participant != cA2 || rm2.Live.Queued[0].QueueReason != "directed_message" {
+		t.Fatalf("contrast: expected only directed A queued, got %+v", rm2.Live.Queued)
+	}
+	finishCardAAndVerifyBStarts(t, b2, r2, cA2, cB2, strings.Repeat("f", 40))
+
+	// Interrupted-turn contrast: RecoverACP after approve-card B --depends-on [A] stays interrupted/daemon_restart.
+	b3, r3, cA3, cB3, _ := setupWaitingDevAndConsultedCard(t, false)
+	_ = claimNextParticipant(t, b3, r3, domain.Coordinator)
+	b3.act(r3, "coordinator", cB3, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "B depends on A before crash", DependsOn: []string{cA3}})
+	if err := b3.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertCoordinatorBlockedWithTurnOutcome(t, b3, r3, "interrupted", "daemon_restart")
+}
+
+func TestACPConsultationApproveLastPendingWithDoneInSameTurn(t *testing.T) {
+	// Round 4 handed_off=2 variant: D -> done and approve-card B --depends-on [A] in the same
+	// coordinator turn without replying to waiting A -> coordinator wakes (no silent hang),
+	// RequestMetrics reports coordinator queued with QueuedSince, and if coordinator still omits
+	// replying to A on the follow-up turn it blocks as stalled (zero loop).
+	b1, r1, cA1, cB1, cD1 := setupWaitingDevAndConsultedCard(t, true)
+	coord1 := claimNextParticipant(t, b1, r1, domain.Coordinator)
+	b1.act(r1, "coordinator", cD1, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "D accepted"})
+	b1.act(r1, "coordinator", cB1, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "B depends on A", DependsOn: []string{cA1}})
+	b1.end(coord1)
+
+	rm1, err := b1.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r1, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm1.Live.Queued) != 1 || rm1.Live.Queued[0].Participant != domain.Coordinator || rm1.Live.Queued[0].QueuedSince == nil {
+		t.Fatalf("expected coordinator fallback wake with QueuedSince after done D + approve B(dep A), got %+v", rm1.Live.Queued)
+	}
+	coord1 = claimNextParticipant(t, b1, r1, domain.Coordinator)
+	b1.act(r1, "coordinator", "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "still forgot to reply to A"})
+	b1.end(coord1)
+
+	assertCoordinatorBlockedWithTurnOutcome(t, b1, r1, "stalled", "no_handoff")
+	assertCardPendingWakePreserved(t, b1, r1, cB1)
+
+	// Contrast: done D + approve-card B --depends-on [A] + message A in the same turn hands off directly to A.
+	b2, r2, cA2, cB2, cD2 := setupWaitingDevAndConsultedCard(t, true)
+	coord2 := claimNextParticipant(t, b2, r2, domain.Coordinator)
+	b2.act(r2, "coordinator", cD2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "D accepted"})
+	b2.act(r2, "coordinator", cB2, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "B depends on A", DependsOn: []string{cA2}})
+	b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: cA2, Text: "Answer for A alongside done D"})
+	b2.end(coord2)
+
+	rm2, err := b2.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r2, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm2.Live.Queued) != 1 || rm2.Live.Queued[0].Participant != cA2 || rm2.Live.Queued[0].QueueReason != "directed_message" {
+		t.Fatalf("contrast: expected only directed A queued after done D + approve B + message A, got %+v", rm2.Live.Queued)
+	}
+	finishCardAAndVerifyBStarts(t, b2, r2, cA2, cB2, strings.Repeat("1", 40))
+}

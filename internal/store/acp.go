@@ -419,9 +419,10 @@ type coordinatorFinalState struct {
 	hasOpenDecision      bool
 	coordHasWake         bool
 	hasCards             bool
-	allCardsDone         bool
 	hasReviewStageCard   bool
 	hasUnfinishedPending bool
+	hasDeferredDependent bool
+	hasDirectedDeveloper bool
 	hasRunnableDeveloper bool
 }
 
@@ -429,17 +430,17 @@ func (s coordinatorFinalState) needsDoneWake() bool {
 	if !s.requestInProgress || s.hasBlocked || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
 		return false
 	}
-	if s.allCardsDone || s.hasReviewStageCard {
+	if s.hasReviewStageCard && !s.hasDirectedDeveloper {
 		return true
 	}
-	return s.hasUnfinishedPending && !s.hasRunnableDeveloper
+	return s.hasCards && !s.hasRunnableDeveloper
 }
 
-func (s coordinatorFinalState) isStalledConsultationHandoff() bool {
+func (s coordinatorFinalState) isStalledHandoff() bool {
 	if !s.requestNotDone || s.hasBlocked || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
 		return false
 	}
-	return s.hasUnfinishedPending && !s.hasRunnableDeveloper
+	return (s.hasUnfinishedPending || s.hasDeferredDependent) && !s.hasRunnableDeveloper
 }
 
 func inspectCoordinatorFinalStateTx(ctx context.Context, tx *sql.Tx, requestID string) (coordinatorFinalState, error) {
@@ -452,9 +453,23 @@ func inspectCoordinatorFinalStateTx(ctx context.Context, tx *sql.Tx, requestID s
  EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=? AND json_extract(d.record,'$.choice')=''),
  EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=? AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
  EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?),
- EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?) AND NOT EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done'),
  EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state') IN ('review','testing','pull_request','release')),
  EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`),
+ EXISTS(
+  SELECT 1 FROM request_cards c
+  JOIN work_requests r ON r.id=c.request_id
+  JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
+  WHERE c.request_id=? AND a.phase='idle' AND a.wake>a.consumed
+   AND json_extract(c.record,'$.state') IN ('planned','development')
+   AND NOT (`+cardConsultationPending+`)
+   AND (json_extract(r.record,'$.state')!='in_progress' OR NOT `+dependenciesReady+`)
+ ),
+ EXISTS(
+  SELECT 1 FROM request_cards c
+  JOIN work_requests r ON r.id=c.request_id
+  JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
+  WHERE c.request_id=? AND json_extract(r.record,'$.state')='in_progress' AND a.phase='idle' AND a.directed=1
+ ),
  EXISTS(
   SELECT 1 FROM request_cards c
   JOIN work_requests r ON r.id=c.request_id
@@ -477,9 +492,10 @@ func inspectCoordinatorFinalStateTx(ctx context.Context, tx *sql.Tx, requestID s
 		&fs.hasOpenDecision,
 		&fs.coordHasWake,
 		&fs.hasCards,
-		&fs.allCardsDone,
 		&fs.hasReviewStageCard,
 		&fs.hasUnfinishedPending,
+		&fs.hasDeferredDependent,
+		&fs.hasDirectedDeveloper,
 		&fs.hasRunnableDeveloper,
 	)
 	return fs, err
@@ -803,7 +819,7 @@ func reconcileCoordinatorFinishOutcomeTx(
 	if row.handedOff == 2 {
 		return fs.needsDoneWake(), nil
 	}
-	if row.handedOff == 1 && setupReason == "" && fs.isStalledConsultationHandoff() {
+	if row.handedOff == 1 && setupReason == "" && fs.isStalledHandoff() {
 		tr.next = "blocked"
 		tr.reason = stalledACP
 		return false, nil
