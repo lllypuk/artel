@@ -411,25 +411,55 @@ func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 	return err
 }
 
-func needsCoordinatorDoneConsultationFallbackWakeTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
-	var need bool
+type coordinatorFinalState struct {
+	requestNotDone       bool
+	requestInProgress    bool
+	hasBlocked           bool
+	hasActiveReview      bool
+	hasOpenDecision      bool
+	coordHasWake         bool
+	hasCards             bool
+	allCardsDone         bool
+	hasReviewStageCard   bool
+	hasUnfinishedPending bool
+	hasRunnableDeveloper bool
+}
+
+func (s coordinatorFinalState) needsDoneWake() bool {
+	if !s.requestInProgress || s.hasBlocked || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
+		return false
+	}
+	if s.allCardsDone || s.hasReviewStageCard {
+		return true
+	}
+	return s.hasUnfinishedPending && !s.hasRunnableDeveloper
+}
+
+func (s coordinatorFinalState) isStalledConsultationHandoff() bool {
+	if !s.requestNotDone || s.hasBlocked || s.hasActiveReview || s.hasOpenDecision || s.coordHasWake {
+		return false
+	}
+	return s.hasUnfinishedPending && !s.hasRunnableDeveloper
+}
+
+func inspectCoordinatorFinalStateTx(ctx context.Context, tx *sql.Tx, requestID string) (coordinatorFinalState, error) {
+	var fs coordinatorFinalState
 	err := tx.QueryRowContext(ctx, `SELECT
- EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state')='in_progress')
- AND NOT EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=? AND blocked.phase='blocked')
- AND NOT EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=? AND rv.state IN ('pending','running'))
- AND NOT EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=? AND json_extract(d.record,'$.choice')='')
- AND NOT EXISTS(
-  SELECT 1 FROM acp_assignments coord
-  WHERE coord.request_id=? AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)
- )
- AND EXISTS(
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state')!='done'),
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state')='in_progress'),
+ EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=? AND blocked.phase='blocked'),
+ EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=? AND rv.state IN ('pending','running')),
+ EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=? AND json_extract(d.record,'$.choice')=''),
+ EXISTS(SELECT 1 FROM acp_assignments coord WHERE coord.request_id=? AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)),
+ EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?),
+ EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=?) AND NOT EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done'),
+ EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state') IN ('review','testing','pull_request','release')),
+ EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`),
+ EXISTS(
   SELECT 1 FROM request_cards c
-  WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`
- )
- AND NOT EXISTS(
-  SELECT 1 FROM request_cards c
+  JOIN work_requests r ON r.id=c.request_id
   JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
-  WHERE c.request_id=? AND a.phase='idle'
+  WHERE c.request_id=? AND json_extract(r.record,'$.state')='in_progress' AND a.phase='idle'
    AND (
     a.directed=1
     OR (
@@ -439,8 +469,20 @@ func needsCoordinatorDoneConsultationFallbackWakeTx(ctx context.Context, tx *sql
      AND `+dependenciesReady+`
     )
    )
- )`, requestID, requestID, requestID, requestID, requestID, requestID, requestID).Scan(&need)
-	return need, err
+ )`, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID, requestID).Scan(
+		&fs.requestNotDone,
+		&fs.requestInProgress,
+		&fs.hasBlocked,
+		&fs.hasActiveReview,
+		&fs.hasOpenDecision,
+		&fs.coordHasWake,
+		&fs.hasCards,
+		&fs.allCardsDone,
+		&fs.hasReviewStageCard,
+		&fs.hasUnfinishedPending,
+		&fs.hasRunnableDeveloper,
+	)
+	return fs, err
 }
 
 func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
@@ -455,34 +497,25 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 	case v.State == "review", t.Actor != domain.Coordinator && v.State != "development":
 		return domain.Coordinator, nil
 	case t.Actor == domain.Coordinator && v.State == "done":
-		var needsReview bool
-		err := t.tx.QueryRowContext(t.ctx, `SELECT
- NOT EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')!='done')
- OR EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state') IN ('review','testing','pull_request','release'))`,
-			t.RequestID, t.RequestID).Scan(&needsReview)
-		if err != nil {
-			return "", err
-		}
-		if needsReview {
-			return domain.Coordinator, nil
-		}
-		// Inside an active coordinator turn, defer the consultation fallback wake to
-		// FinishACPWithObservation so later actions in the same turn (such as messaging
-		// the pending card or adding/approving runnable work) suppress any premature wake.
+		// Inside an active coordinator turn, defer all-done, review-stage, and
+		// consultation fallback wake evaluation to FinishACPWithObservation so
+		// subsequent actions in the same turn (e.g. adding and addressing a
+		// consultation card after accepting the last card) reflect final state.
 		var coordRunning bool
 		if err := t.tx.QueryRowContext(t.ctx,
 			"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant='coordinator' AND phase='running')",
 			t.RequestID).Scan(&coordRunning); err != nil {
 			return "", err
 		}
-		if !coordRunning {
-			needFallback, err := needsCoordinatorDoneConsultationFallbackWakeTx(t.ctx, t.tx, t.RequestID)
-			if err != nil {
-				return "", err
-			}
-			if needFallback {
-				return domain.Coordinator, nil
-			}
+		if coordRunning {
+			return "", nil
+		}
+		fs, err := inspectCoordinatorFinalStateTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return "", err
+		}
+		if fs.needsDoneWake() {
+			return domain.Coordinator, nil
 		}
 	}
 	return "", nil
@@ -752,16 +785,30 @@ func updateACPAssignmentAfterFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAss
 	}
 }
 
-func maybeApplyCoordinatorDoneConsultationFallbackWakeTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, row acpAssignmentFinishRow, tr acpFinishTransition) error {
-	if a.Participant != domain.Coordinator || row.phase != "running" || tr.next != "idle" || row.handedOff != 2 {
-		return nil
+func reconcileCoordinatorFinishOutcomeTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	a *ACPAssignment,
+	row acpAssignmentFinishRow,
+	setupReason string,
+	tr *acpFinishTransition,
+) (wakeCoordinator bool, err error) {
+	if a.Participant != domain.Coordinator || row.phase != "running" || tr.next != "idle" {
+		return false, nil
 	}
-	needFallback, err := needsCoordinatorDoneConsultationFallbackWakeTx(ctx, tx, a.RequestID)
-	if err != nil || !needFallback {
-		return err
+	fs, err := inspectCoordinatorFinalStateTx(ctx, tx, a.RequestID)
+	if err != nil {
+		return false, err
 	}
-	_, err = tx.ExecContext(ctx, "UPDATE acp_assignments SET wake=wake+1 WHERE request_id=? AND participant='coordinator'", a.RequestID)
-	return err
+	if row.handedOff == 2 {
+		return fs.needsDoneWake(), nil
+	}
+	if row.handedOff == 1 && setupReason == "" && fs.isStalledConsultationHandoff() {
+		tr.next = "blocked"
+		tr.reason = stalledACP
+		return false, nil
+	}
+	return false, nil
 }
 
 // FinishACPWithObservation finishes or reconciles an ACP assignment and
@@ -790,6 +837,10 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		}
 	}
 	tr := resolveACPFinishTransition(row, setupReason, obs, s.acpSetupRetryPolicy(), now)
+	wakeCoord, err := reconcileCoordinatorFinishOutcomeTx(ctx, tx, a, row, setupReason, &tr)
+	if err != nil {
+		return err
+	}
 	if tr.next == "blocked" {
 		if err := recordACPBlockTx(ctx, tx, s.CallbackClients(), a, tr.reason, nowStr); err != nil {
 			return err
@@ -807,8 +858,10 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 	if err := updateACPAssignmentAfterFinishTx(ctx, tx, a, row, tr); err != nil {
 		return err
 	}
-	if err := maybeApplyCoordinatorDoneConsultationFallbackWakeTx(ctx, tx, a, row, tr); err != nil {
-		return err
+	if wakeCoord {
+		if _, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET wake=wake+1 WHERE request_id=? AND participant='coordinator'", a.RequestID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

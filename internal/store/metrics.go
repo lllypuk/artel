@@ -829,21 +829,29 @@ func coordinatorDoneFallbackEvalPoint(reqID string, tr loadedTransition, ds metr
 	return evalRowID, evalTime
 }
 
-func coordinatorDoneConsultationFallbackWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
+func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
 	evalRowID, evalTime := coordinatorDoneFallbackEvalPoint(reqID, tr, ds)
 	if cardHasOpenOwnerDecisionAt(reqID, ds, evalTime) {
 		return false
 	}
 	rowCutoff := evalRowID + 1
+	hasCards := false
+	allDone := true
 	hasPending := false
+	hasRunnableDev := false
 	for _, c := range ds.cardsByReq[reqID] {
 		state, existed, known := cardStateAtTransition(c, ds, rowCutoff, evalTime)
 		if !known {
 			return false
 		}
-		if !existed || state == "done" {
+		if !existed {
 			continue
 		}
+		hasCards = true
+		if state == "done" {
+			continue
+		}
+		allDone = false
 		if state == "review" || state == "testing" || state == "pull_request" || state == "release" {
 			return true
 		}
@@ -852,40 +860,17 @@ func coordinatorDoneConsultationFallbackWoke(reqID string, tr loadedTransition, 
 			hasPending = true
 		}
 		if cardHasDirectedWakeAt(reqID, c.ID, ds, evalTime) {
-			return false
+			hasRunnableDev = true
+			continue
 		}
 		if isDeveloperWorkStage(state) && !pending && cardDepsDoneAtRow(c, ds, rowCutoff, evalTime) {
-			return false
+			hasRunnableDev = true
 		}
 	}
-	return hasPending
-}
-
-func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
-	allDone := true
-	for _, c := range ds.cardsByReq[reqID] {
-		if c.ID == tr.CardID {
-			continue
-		}
-		state, existed, known := cardStateAtTransition(c, ds, tr.RowID, tr.CreatedAt)
-		if !known {
-			allDone = false
-			continue
-		}
-		if !existed {
-			continue
-		}
-		if state == "review" || state == "testing" || state == "pull_request" || state == "release" {
-			return true
-		}
-		if state != "done" {
-			allDone = false
-		}
-	}
-	if allDone {
+	if hasCards && allDone {
 		return true
 	}
-	return coordinatorDoneConsultationFallbackWoke(reqID, tr, ds)
+	return hasPending && !hasRunnableDev
 }
 
 func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedAt *time.Time, asOf time.Time) (time.Time, bool) {

@@ -611,8 +611,22 @@ func TestACPPendingConsultationIdleNotQueuedInOverviewAndMetrics(t *testing.T) {
 	coord := b.start(r, "coordinator")
 	b.act(r, "coordinator", "", "start", RequestInput{})
 	cPending := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "Held pending", Consultation: true})
-	b.act(r, "coordinator", "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "holding pending card"})
+	// Open owner decision keeps coordinator idle (not blocked) while never suppressing developer work.
+	b.act(r, "coordinator", "", "ask", RequestInput{
+		Question:       "Confirm scope before consulting?",
+		Scope:          "planning",
+		Options:        []string{"yes", "no"},
+		Recommendation: "yes",
+	})
 	b.end(coord)
+
+	var coordPhase string
+	if err := b.db.QueryRowContext(t.Context(), `SELECT phase FROM acp_assignments WHERE request_id=? AND participant='coordinator'`, r).Scan(&coordPhase); err != nil {
+		t.Fatal(err)
+	}
+	if coordPhase != "idle" {
+		t.Fatalf("expected coordinator phase idle (unblocked), got %q", coordPhase)
+	}
 
 	// Seed an idle, non-directed assignment for cPending with wake > consumed and no unfinished dependencies.
 	if _, err := b.db.ExecContext(t.Context(),
@@ -798,4 +812,199 @@ func TestACPDoneFallbackWakeWithDependentFollowerAndSameTurnHandoffOrders(t *tes
 		t.Fatal(err)
 	}
 	claimNextParticipant(t, b5, r5, domain.Coordinator)
+}
+
+func assertCoordinatorBlockedWithTurnOutcome(t *testing.T, b workBoard, reqID, wantOutcome, wantFailureKind string) {
+	t.Helper()
+	var phase string
+	if err := b.db.QueryRowContext(t.Context(),
+		`SELECT phase FROM acp_assignments WHERE request_id=? AND participant='coordinator'`, reqID).Scan(&phase); err != nil {
+		t.Fatal(err)
+	}
+	if phase != "blocked" {
+		t.Fatalf("expected coordinator phase=blocked, got %q", phase)
+	}
+	var outcome, failureKind string
+	var blocked bool
+	if err := b.db.QueryRowContext(t.Context(),
+		`SELECT outcome, failure_kind, blocked FROM acp_turns WHERE request_id=? AND participant='coordinator' ORDER BY rowid DESC LIMIT 1`,
+		reqID).Scan(&outcome, &failureKind, &blocked); err != nil {
+		t.Fatal(err)
+	}
+	if !blocked || outcome != wantOutcome || failureKind != wantFailureKind {
+		t.Fatalf("unexpected coordinator turn record: blocked=%v outcome=%q failure_kind=%q (want true, %q, %q)",
+			blocked, outcome, failureKind, wantOutcome, wantFailureKind)
+	}
+	var eventCount int
+	if err := b.db.QueryRowContext(t.Context(),
+		`SELECT count(*) FROM request_events WHERE request_id=? AND kind=? AND json_extract(record,'$.participant')='coordinator'`,
+		reqID, domain.RequestEventWorkBlocked).Scan(&eventCount); err != nil {
+		t.Fatal(err)
+	}
+	if eventCount < 1 {
+		t.Fatalf("expected at least 1 work_blocked event for coordinator, got %d", eventCount)
+	}
+}
+
+func assertCardPendingWakePreserved(t *testing.T, b workBoard, reqID, cardID string) {
+	t.Helper()
+	var wake, consumed int
+	if err := b.db.QueryRowContext(t.Context(),
+		`SELECT wake, consumed FROM acp_assignments WHERE request_id=? AND participant=?`,
+		reqID, cardID).Scan(&wake, &consumed); err != nil {
+		t.Fatal(err)
+	}
+	if wake <= consumed {
+		t.Fatalf("expected deferred work wake preserved for %s, got wake=%d consumed=%d", cardID, wake, consumed)
+	}
+}
+
+func TestACPDoneLastCardThenAddConsultationInSameTurn(t *testing.T) {
+	// Scenario 1 (adversarial-1): A is the ONLY card. In one coordinator turn:
+	// move(A -> done), add-card B --consultation, message B.
+	// Deferred all-done evaluation must NOT wake coordinator ahead of B.
+	b1 := board(t)
+	r1 := b1.create()
+	coord := b1.start(r1, "coordinator")
+	b1.act(r1, "coordinator", "", "start", RequestInput{})
+	cA := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "Sole card A"})
+	b1.end(coord)
+
+	submitDirectCardToReview(b1, r1, cA, strings.Repeat("a", 40))
+
+	coord = b1.start(r1, "coordinator")
+	b1.act(r1, "coordinator", cA, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A accepted"})
+	cB := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "Follow-up B", Consultation: true})
+	b1.act(r1, "coordinator", "", "message", RequestInput{Recipient: cB, Text: "Please advise on B"})
+	b1.end(coord)
+
+	rm1, err := b1.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r1, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm1.Live.Queued) != 1 || rm1.Live.Queued[0].Participant != cB || rm1.Live.Queued[0].QueueReason != "directed_message" {
+		t.Fatalf("expected only directed B queued (no spurious all-done coordinator wake), got %+v", rm1.Live.Queued)
+	}
+	devB := claimNextParticipant(t, b1, r1, cB)
+	b1.act(r1, cB, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "B plan"})
+	b1.end(devB)
+
+	// Contrast: true all-done (move sole card A -> done and end turn) still wakes coordinator.
+	b2 := board(t)
+	r2 := b2.create()
+	coord2 := b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", "", "start", RequestInput{})
+	cA2 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "Sole card A2"})
+	b2.end(coord2)
+
+	submitDirectCardToReview(b2, r2, cA2, strings.Repeat("b", 40))
+
+	coord2 = b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", cA2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A2 accepted"})
+	b2.end(coord2)
+
+	rm2, err := b2.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r2, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm2.Live.Queued) != 1 || rm2.Live.Queued[0].Participant != domain.Coordinator || rm2.Live.Queued[0].QueuedSince == nil {
+		t.Fatalf("contrast: expected coordinator all-done wake with QueuedSince, got %+v", rm2.Live.Queued)
+	}
+	claimNextParticipant(t, b2, r2, domain.Coordinator)
+}
+
+func TestACPConsultationStalledHandoffInitialDecomposition(t *testing.T) {
+	// Case 1 (bugs+impl-1): initial decomposition creates B (unaddressed pending) + C (depends_on: [B])
+	// and ends turn without addressing B -> coordinator blocks as stalled, C's wake is preserved,
+	// and once owner unblocks and B finishes, C runs automatically.
+	b := board(t)
+	r := b.create()
+	coord := b.start(r, "coordinator")
+	b.act(r, "coordinator", "", "start", RequestInput{})
+	cB := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "B unaddressed pending", Consultation: true})
+	cC := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "C depends on B", DependsOn: []string{cB}})
+	b.end(coord)
+
+	assertCoordinatorBlockedWithTurnOutcome(t, b, r, "stalled", "no_handoff")
+	assertCardPendingWakePreserved(t, b, r, cC)
+	b.idle()
+
+	// Owner unblocks coordinator -> coordinator addresses B, consults, approves, B finishes, C runs.
+	b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "Please consult B now"})
+	coord = claimNextParticipant(t, b, r, domain.Coordinator)
+	b.act(r, "coordinator", "", "message", RequestInput{Recipient: cB, Text: "Consult on B"})
+	b.end(coord)
+
+	devB := claimNextParticipant(t, b, r, cB)
+	b.act(r, cB, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "B plan"})
+	b.end(devB)
+
+	coord = claimNextParticipant(t, b, r, domain.Coordinator)
+	b.act(r, "coordinator", cB, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "B plan approved"})
+	b.end(coord)
+
+	devB = claimNextParticipant(t, b, r, cB)
+	b.act(r, cB, cB, "move", RequestInput{State: "development", ExpectedVersion: 2})
+	b.act(r, cB, cB, "move", RequestInput{State: "review", ExpectedVersion: 3, Revision: strings.Repeat("c", 40)})
+	b.end(devB)
+
+	coord = claimNextParticipant(t, b, r, domain.Coordinator)
+	b.act(r, "coordinator", cB, "move", RequestInput{State: "done", ExpectedVersion: 4, Reason: "B done"})
+	b.end(coord)
+
+	// Preserved deferred wake on C must now make C immediately claimable.
+	claimNextParticipant(t, b, r, cC)
+
+	// Interrupted-turn contrast: crash after add-card B (pending) + add-card C (depends on B)
+	// must remain unknown/interrupted outcome, NOT stalled.
+	bCrash := board(t)
+	rCrash := bCrash.create()
+	_ = bCrash.start(rCrash, "coordinator")
+	bCrash.act(rCrash, "coordinator", "", "start", RequestInput{})
+	cBCrash := bCrash.act(rCrash, "coordinator", "", "add-card", RequestInput{Title: "B crash", Consultation: true})
+	bCrash.act(rCrash, "coordinator", "", "add-card", RequestInput{Title: "C crash", DependsOn: []string{cBCrash}})
+	if err := bCrash.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertCoordinatorBlockedWithTurnOutcome(t, bCrash, rCrash, "interrupted", "daemon_restart")
+}
+
+func TestACPConsultationStalledHandoffApproveCardOnPendingDep(t *testing.T) {
+	// Case 2 (adversarial-2): consulted card C is approved with depends_on: [B] where B is an
+	// unaddressed pending consultation card -> coordinator blocks as stalled and C's wake is preserved.
+	setupConsultedCard := func(t *testing.T) (workBoard, string, string) {
+		t.Helper()
+		b := board(t)
+		r := b.create()
+		coord := b.start(r, "coordinator")
+		b.act(r, "coordinator", "", "start", RequestInput{})
+		cC := b.act(r, "coordinator", "", "add-card", RequestInput{Title: "C consulted", Consultation: true})
+		b.act(r, "coordinator", "", "message", RequestInput{Recipient: cC, Text: "Consult on C"})
+		b.end(coord)
+
+		devC := claimNextParticipant(t, b, r, cC)
+		b.act(r, cC, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "C plan ready"})
+		b.end(devC)
+		return b, r, cC
+	}
+
+	b1, r1, cC1 := setupConsultedCard(t)
+	coord1 := claimNextParticipant(t, b1, r1, domain.Coordinator)
+	cB1 := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "B unaddressed pending", Consultation: true})
+	b1.act(r1, "coordinator", cC1, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "C approved after B", DependsOn: []string{cB1}})
+	b1.end(coord1)
+
+	assertCoordinatorBlockedWithTurnOutcome(t, b1, r1, "stalled", "no_handoff")
+	assertCardPendingWakePreserved(t, b1, r1, cC1)
+	b1.idle()
+
+	// Contrast: if coordinator also addresses B in the same turn, handoff is runnable -> ClaimProjectWork claims B.
+	b2, r2, cC2 := setupConsultedCard(t)
+	coord2 := claimNextParticipant(t, b2, r2, domain.Coordinator)
+	cB2 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "B addressed pending", Consultation: true})
+	b2.act(r2, "coordinator", cC2, "approve-card", RequestInput{ExpectedVersion: 1, Reason: "C approved after B", DependsOn: []string{cB2}})
+	b2.act(r2, "coordinator", "", "message", RequestInput{Recipient: cB2, Text: "Consult on B now"})
+	b2.end(coord2)
+
+	claimNextParticipant(t, b2, r2, cB2)
 }

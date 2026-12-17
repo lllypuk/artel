@@ -241,7 +241,7 @@ WHERE claim_id=? AND status='open'`,
 	return err
 }
 
-func classifyACPTurnOutcome(phase string, handedOff int, setupReason string, obs ACPTurnFinish) (outcome, failureKind string) {
+func classifyACPTurnOutcome(phase string, handedOff int, setupReason, next string, obs ACPTurnFinish) (outcome, failureKind string) {
 	if obs.IsRecovery {
 		return "interrupted", "daemon_restart"
 	}
@@ -252,6 +252,9 @@ func classifyACPTurnOutcome(phase string, handedOff int, setupReason string, obs
 		return "failed_start", validFailureKind(obs.FailureKind)
 	}
 	if setupReason == "" {
+		if next == "blocked" {
+			return "stalled", "no_handoff"
+		}
 		if handedOff >= 1 {
 			return "completed", ""
 		}
@@ -413,7 +416,7 @@ func finishACPTurn(ctx context.Context, tx *sql.Tx, a *ACPAssignment, phase stri
 	if err != nil {
 		return err
 	}
-	outcome, failureKind := classifyACPTurnOutcome(phase, handedOff, setupReason, obs)
+	outcome, failureKind := classifyACPTurnOutcome(phase, handedOff, setupReason, next, obs)
 	usage, err := resolveACPTurnUsage(ctx, tx, a, phase, sessionID, storedReused, obs)
 	if err != nil {
 		return err
