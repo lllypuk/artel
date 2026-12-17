@@ -332,12 +332,7 @@ func (c *Client) FetchCardCompareWithOptions(
 	opts FetchCardCompareOptions,
 ) CardCompareDetail {
 	if opts.Force {
-		c.mu.Lock()
-		delete(c.doneCardCompareCache, requestID)
-		delete(c.doneReportCache, requestID)
-		delete(c.doneAgentCompareCache, requestID)
-		c.clearDoneCardHistoryForRequestLocked(requestID)
-		c.mu.Unlock()
+		c.invalidateRequestCaches(requestID)
 	} else if cached, ok := c.cachedDoneCardCompare(requestID, projectName, goal); ok {
 		return cached
 	}
@@ -357,15 +352,15 @@ func (c *Client) FetchCardCompareWithOptions(
 			}
 		}
 		if detail.Metrics == nil {
-			rep, cardsErr, err := c.requestMetricsForReportInternal(ctx, requestID)
+			res, err := c.requestMetricsForReportInternal(ctx, requestID)
 			switch {
 			case err != nil:
 				detail.MetricsError = formatLoadErrorRU(err)
-			case cardsErr != nil:
-				detail.MetricsCardsError = formatLoadErrorRU(cardsErr)
+			case res.cardsErr != nil:
+				detail.MetricsCardsError = formatLoadErrorRU(res.cardsErr)
 				detail.MetricsError = detail.MetricsCardsError
 			default:
-				detail.Metrics = &rep
+				detail.Metrics = &res.rep
 			}
 		}
 	} else {

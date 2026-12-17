@@ -68,6 +68,7 @@ type Client struct {
 	doneCardCompareCache  map[string]CardCompareDetail
 	doneCardHistoryCache  map[string]CardHistoryDetail
 	doneAgentCompareCache map[string]AgentCompareDetail
+	doneAcceptanceCache   map[string]RequestAcceptanceDetail
 }
 
 // NewClient constructs a validated read-only HTTP client for a loopback arteld.
@@ -102,6 +103,7 @@ func NewClient(endpoint, token string) (*Client, error) {
 		doneCardCompareCache:  make(map[string]CardCompareDetail),
 		doneCardHistoryCache:  make(map[string]CardHistoryDetail),
 		doneAgentCompareCache: make(map[string]AgentCompareDetail),
+		doneAcceptanceCache:   make(map[string]RequestAcceptanceDetail),
 	}, nil
 }
 
@@ -274,34 +276,41 @@ func (c *Client) RequestMetrics(ctx context.Context, requestID string) (store.Re
 	return rep, err
 }
 
+type requestMetricsFetchResult struct {
+	rep           store.RequestMetricsReport
+	cardsErr      error
+	acceptanceErr error
+}
+
 // RequestMetricsForReport fetches GET /v1/stats/requests/{id} and validates
 // that required envelope and numeric sections are present and non-null so
 // partial or empty responses never synthesize false zeros in the report view.
 func (c *Client) RequestMetricsForReport(ctx context.Context, requestID string) (store.RequestMetricsReport, error) {
-	rep, _, err := c.requestMetricsForReportInternal(ctx, requestID)
-	return rep, err
+	res, err := c.requestMetricsForReportInternal(ctx, requestID)
+	return res.rep, err
 }
 
-func (c *Client) requestMetricsForReportInternal(ctx context.Context, requestID string) (store.RequestMetricsReport, error, error) {
-	var rep store.RequestMetricsReport
+func (c *Client) requestMetricsForReportInternal(ctx context.Context, requestID string) (requestMetricsFetchResult, error) {
+	var res requestMetricsFetchResult
 	if !isCanonicalUUID(requestID) {
-		return rep, nil, fmt.Errorf("%w: invalid request id", ErrUnavailable)
+		return res, fmt.Errorf("%w: invalid request id", ErrUnavailable)
 	}
 	var raw json.RawMessage
 	if err := c.getJSON(ctx, "/v1/stats/requests/"+requestID, &raw); err != nil {
-		return rep, nil, err
+		return res, err
 	}
 	if err := validateRequestMetricsRaw(raw); err != nil {
-		return rep, nil, err
+		return res, err
 	}
-	if err := json.Unmarshal(raw, &rep); err != nil {
-		return store.RequestMetricsReport{}, nil, fmt.Errorf("%w: malformed metrics JSON", ErrUnavailable)
+	if err := json.Unmarshal(raw, &res.rep); err != nil {
+		return requestMetricsFetchResult{}, fmt.Errorf("%w: malformed metrics JSON", ErrUnavailable)
 	}
-	if err := validateRequestMetricsForReport(requestID, rep); err != nil {
-		return store.RequestMetricsReport{}, nil, err
+	if err := validateRequestMetricsForReport(requestID, res.rep); err != nil {
+		return requestMetricsFetchResult{}, err
 	}
-	cardsErr := validateRequestMetricsCardsRaw(raw)
-	return rep, cardsErr, nil
+	res.cardsErr = validateRequestMetricsCardsRaw(raw)
+	res.acceptanceErr = validateRequestMetricsAcceptanceRaw(raw, requestID)
+	return res, nil
 }
 
 // CardMetrics fetches GET /v1/stats/tasks/{card}?request_id={request} for one

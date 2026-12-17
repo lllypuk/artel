@@ -1,0 +1,716 @@
+package tui
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+const (
+	maxDoneAcceptanceCache       = 32
+	maxAcceptanceTransitionCards = 16
+)
+
+// CardReopenInfo holds bounded transition-derived reopen and post-review return
+// counts for one candidate card whose rework_returns exceed review_returns.
+type CardReopenInfo struct {
+	Reopens         int
+	OtherPostReview int
+	Loaded          bool
+	Clipped         bool
+	Error           string
+}
+
+// RequestAcceptanceDetail holds the read-only "Приёмка и помощь" screen for
+// one selected request, built strictly on demand from:
+//   - GET /v1/stats/requests/{id} (stats request)
+//   - GET /v1/stats/requests/{id}/reviews (stats reviews)
+//   - Bounded request history as needed:
+//   - GET /acp/v1/requests/{id}/cards (card titles when cards or blockers exist)
+//   - GET /acp/v1/requests/{id}/cards/{card}/transitions (only for cards where rework_returns > review_returns)
+//   - GET /acp/v1/requests/{id}/decisions (only when owner decisions exist)
+//
+// Each source is isolated so a failure in one section never hides or fabricates
+// zeros for the others, and stale/incomplete snapshots never look like confirmed
+// autonomous acceptance.
+type RequestAcceptanceDetail struct {
+	RequestID              string
+	ProjectName            string
+	RequestGoal            string
+	RequestState           string
+	Loaded                 bool
+	Metrics                *store.RequestMetricsReport
+	MetricsError           string
+	MetricsCardsError      string
+	MetricsAcceptanceError string
+	MetricsStale           bool
+	Reviews                *store.RequestReviewsMetricsReport
+	ReviewsError           string
+	ReviewsStale           bool
+	CardTitles             map[string]string
+	CardsLoaded            bool
+	CardsError             string
+	CardsStale             bool
+	CardsClipped           bool
+	CardReopens            map[string]CardReopenInfo
+	TransitionsLoaded      bool
+	TransitionsError       string
+	TransitionsStale       bool
+	TransitionsClipped     bool
+	TransitionsCapped      bool
+	Decisions              []domain.RequestDecision
+	DecisionsLoaded        bool
+	DecisionsError         string
+	DecisionsStale         bool
+	DecisionsClipped       bool
+}
+
+// FetchRequestAcceptanceOptions controls caching and independent endpoint reads
+// for the read-only "Приёмка и помощь" screen.
+type FetchRequestAcceptanceOptions struct {
+	Force                      bool
+	IncludeMetrics             bool
+	IncludeReviews             bool
+	IncludeHistory             bool
+	RequestState               string
+	PrevMetrics                *store.RequestMetricsReport
+	PrevMetricsError           string
+	PrevMetricsCardsError      string
+	PrevMetricsAcceptanceError string
+	PrevMetricsStale           bool
+	PrevReviews                *store.RequestReviewsMetricsReport
+	PrevReviewsError           string
+	PrevReviewsStale           bool
+	PrevCardTitles             map[string]string
+	PrevCardsLoaded            bool
+	PrevCardsError             string
+	PrevCardsStale             bool
+	PrevCardsClipped           bool
+	PrevCardReopens            map[string]CardReopenInfo
+	PrevTransitionsLoaded      bool
+	PrevTransitionsError       string
+	PrevTransitionsStale       bool
+	PrevTransitionsClipped     bool
+	PrevTransitionsCapped      bool
+	PrevDecisions              []domain.RequestDecision
+	PrevDecisionsLoaded        bool
+	PrevDecisionsError         string
+	PrevDecisionsStale         bool
+	PrevDecisionsClipped       bool
+}
+
+func cloneCardReopens(src map[string]CardReopenInfo) map[string]CardReopenInfo {
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make(map[string]CardReopenInfo, len(src))
+	for k, v := range src {
+		cp[k] = v
+	}
+	return cp
+}
+
+func cloneDecisions(src []domain.RequestDecision) []domain.RequestDecision {
+	if src == nil {
+		return nil
+	}
+	cp := make([]domain.RequestDecision, len(src))
+	for i, d := range src {
+		if d.Options != nil {
+			opts := make([]string, len(d.Options))
+			copy(opts, d.Options)
+			d.Options = opts
+		}
+		cp[i] = d
+	}
+	return cp
+}
+
+func validateExternalCompletionRaw(raw json.RawMessage, expectedRequestID string) error {
+	if isJSONNull(raw) {
+		return nil
+	}
+	obj, ok := decodeJSONObject(raw)
+	if !ok || !hasNonNullFields(obj, "request_id", "claimed", "observed") {
+		return fmt.Errorf("%w: malformed external_completion", ErrUnavailable)
+	}
+	claimed, ok := decodeJSONObject(obj["claimed"])
+	if !ok || !hasNonNullFields(claimed, "revision", "assistance_source") {
+		return fmt.Errorf("%w: incomplete external_completion claimed fields", ErrUnavailable)
+	}
+	observed, ok := decodeJSONObject(obj["observed"])
+	if !ok || !hasNonNullFields(observed, "recorded_at", "recorded_by_credential") {
+		return fmt.Errorf("%w: incomplete external_completion observed fields", ErrUnavailable)
+	}
+	var ec domain.ExternalCompletion
+	if err := json.Unmarshal(raw, &ec); err != nil {
+		return fmt.Errorf("%w: invalid external_completion JSON", ErrUnavailable)
+	}
+	if ec.RequestID != expectedRequestID ||
+		!domain.ValidGitRevision(ec.Claimed.Revision) ||
+		!domain.ValidExternalAssistanceSource(ec.Claimed.AssistanceSource) ||
+		ec.Observed.RecordedByCredential != domain.RequestOwner {
+		return fmt.Errorf("%w: invalid external_completion values", ErrUnavailable)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, ec.Observed.RecordedAt); err != nil {
+		return fmt.Errorf("%w: invalid external_completion timestamp", ErrUnavailable)
+	}
+	return nil
+}
+
+func validateLiveAcceptanceRaw(raw json.RawMessage) error {
+	live, ok := decodeJSONObject(raw)
+	if !ok || !hasNonNullFields(live, "counts", "blocked", "waiting_for_owner") {
+		return fmt.Errorf("%w: incomplete live acceptance section", ErrUnavailable)
+	}
+	counts, ok := decodeJSONObject(live["counts"])
+	if !ok || !hasNonNullFields(counts, "blocked_assignments", "waiting_for_owner_decisions") {
+		return fmt.Errorf("%w: incomplete live counts", ErrUnavailable)
+	}
+	var blocked []json.RawMessage
+	if err := json.Unmarshal(live["blocked"], &blocked); err != nil || blocked == nil {
+		return fmt.Errorf("%w: malformed live blocked list", ErrUnavailable)
+	}
+	for _, item := range blocked {
+		obj, ok := decodeJSONObject(item)
+		if !ok || !hasNonNullFields(obj, "participant", "role", "blocker") {
+			return fmt.Errorf("%w: incomplete live blocked entry", ErrUnavailable)
+		}
+		blk, ok := decodeJSONObject(obj["blocker"])
+		if !ok || !hasNonNullFields(blk, "kind") {
+			return fmt.Errorf("%w: incomplete live blocker descriptor", ErrUnavailable)
+		}
+	}
+	var waiting []json.RawMessage
+	if err := json.Unmarshal(live["waiting_for_owner"], &waiting); err != nil || waiting == nil {
+		return fmt.Errorf("%w: malformed live waiting_for_owner list", ErrUnavailable)
+	}
+	for _, item := range waiting {
+		obj, ok := decodeJSONObject(item)
+		if !ok || !hasNonNullFields(obj, "decision_id", "author", "created_at") {
+			return fmt.Errorf("%w: incomplete live waiting_for_owner entry", ErrUnavailable)
+		}
+	}
+	return nil
+}
+
+// validateRequestMetricsAcceptanceRaw verifies that a GET /v1/stats/requests/{id}
+// payload includes the exact fields required by "Приёмка и помощь" so missing
+// external_completion, live blockers, autonomy completion flags, or recovery
+// counters never synthesize zeros or false confirmation of absence of help.
+func validateRequestMetricsAcceptanceRaw(raw json.RawMessage, expectedRequestID string) error {
+	root, ok := decodeJSONObject(raw)
+	if !ok || !hasPresentFields(root, "external_completion") {
+		return fmt.Errorf("%w: missing external_completion field", ErrUnavailable)
+	}
+	if err := validateExternalCompletionRaw(root["external_completion"], expectedRequestID); err != nil {
+		return err
+	}
+	if err := validateLiveAcceptanceRaw(root["live"]); err != nil {
+		return err
+	}
+	flow, ok := decodeJSONObject(root["flow"])
+	if !ok || !hasNonNullFields(flow, "cards_completed", "cards_backlog") {
+		return fmt.Errorf("%w: incomplete flow backlog", ErrUnavailable)
+	}
+	backlog, ok := decodeJSONObject(flow["cards_backlog"])
+	if !ok || !hasNonNullFields(backlog, "total") {
+		return fmt.Errorf("%w: incomplete flow cards_backlog", ErrUnavailable)
+	}
+	aut, ok := decodeJSONObject(root["autonomy"])
+	if !ok || !hasPresentFields(aut, "completed_without_recorded_owner_help", "decision_free", "confirmed_recovery_free") {
+		return fmt.Errorf("%w: incomplete autonomy flags", ErrUnavailable)
+	}
+	rel, ok := decodeJSONObject(root["reliability"])
+	if !ok || !hasNonNullFields(rel,
+		"total_turns", "blocked_turns", "confirmed_owner_unblocks",
+		"follow_up_turns_after_failure", "follow_up_after_setup_retry",
+		"follow_up_after_auto_requeue", "follow_up_after_owner_unblock",
+	) {
+		return fmt.Errorf("%w: incomplete reliability recovery counters", ErrUnavailable)
+	}
+	return nil
+}
+
+func (d *RequestAcceptanceDetail) hasUsableMetrics() bool {
+	return d != nil && d.Metrics != nil && d.MetricsAcceptanceError == ""
+}
+
+func (d *RequestAcceptanceDetail) hasFreshMetrics() bool {
+	return d.hasUsableMetrics() && d.MetricsError == "" && !d.MetricsStale
+}
+
+func (d *RequestAcceptanceDetail) hasFreshReviews() bool {
+	return d != nil && d.Reviews != nil && d.ReviewsError == "" && !d.ReviewsStale
+}
+
+func (d *RequestAcceptanceDetail) finalMetricsPending() bool {
+	if !d.hasUsableMetrics() {
+		return false
+	}
+	if d.Reviews != nil && d.Reviews.RequestState == "done" && d.Metrics.Flow.State != "done" {
+		return true
+	}
+	return d.Metrics.Flow.State == "done" &&
+		(len(d.Metrics.Live.Running) != 0 || d.Metrics.Effort.Total.OpenTurns > 0 || d.Metrics.Reliability.OpenTurns > 0)
+}
+
+func (d *RequestAcceptanceDetail) finalReviewsPending() bool {
+	if d == nil || d.Reviews == nil {
+		return false
+	}
+	if d.hasUsableMetrics() && d.Metrics.Flow.State == "done" && d.Reviews.RequestState != "done" {
+		return true
+	}
+	return d.Reviews.RequestState == "done" &&
+		(d.Reviews.Revmux.ActiveRounds > 0 ||
+			d.Reviews.ACP.Totals.Effort.Total.OpenTurns > 0 ||
+			d.Reviews.ACP.Totals.Reliability.OpenTurns > 0 ||
+			hasIntervalOpenTurns(d.Reviews.ACP.Intervals))
+}
+
+func acceptanceSnapshotsDisagree(d *RequestAcceptanceDetail) bool {
+	if !d.hasFreshMetrics() || !d.hasFreshReviews() {
+		return false
+	}
+	st := d.Metrics.Flow.State
+	if st != "todo" && st != "in_progress" && st != "done" {
+		return false
+	}
+	return st != d.Reviews.RequestState
+}
+
+func (d *RequestAcceptanceDetail) finalPending() bool {
+	return d.finalMetricsPending() || d.finalReviewsPending()
+}
+
+func candidateReopenCardIDs(m *store.RequestMetricsReport, metricsCardsErr string) []string {
+	if m == nil || metricsCardsErr != "" {
+		return nil
+	}
+	var ids []string
+	for _, c := range m.Cards {
+		if c.Quality.ReworkReturns > c.Quality.ReviewReturns || c.Quality.LifetimeReworkReturns > c.Quality.ReviewReturns {
+			ids = append(ids, c.CardID)
+		}
+	}
+	return ids
+}
+
+func acceptanceNeedsCards(m *store.RequestMetricsReport) bool {
+	if m == nil {
+		return false
+	}
+	return len(m.Cards) > 0 || len(m.Live.Blocked) > 0
+}
+
+func acceptanceNeedsDecisions(m *store.RequestMetricsReport) bool {
+	if m == nil {
+		return false
+	}
+	return m.Autonomy.OwnerDecisionsAsked > 0 ||
+		m.Autonomy.OwnerDecisionsOpenAtEnd > 0 ||
+		len(m.Live.WaitingForOwner) > 0
+}
+
+func acceptanceHistoryHasError(d *RequestAcceptanceDetail) bool {
+	if !d.hasUsableMetrics() {
+		return false
+	}
+	if acceptanceNeedsCards(d.Metrics) && (!d.CardsLoaded || d.CardsError != "") {
+		return true
+	}
+	if len(candidateReopenCardIDs(d.Metrics, d.MetricsCardsError)) > 0 && (!d.TransitionsLoaded || d.TransitionsError != "") {
+		return true
+	}
+	if acceptanceNeedsDecisions(d.Metrics) && (!d.DecisionsLoaded || d.DecisionsError != "") {
+		return true
+	}
+	return false
+}
+
+func acceptanceHistorySettled(d RequestAcceptanceDetail) bool {
+	if acceptanceNeedsCards(d.Metrics) && (!d.CardsLoaded || d.CardsError != "" || d.CardsStale || d.CardsClipped) {
+		return false
+	}
+	if len(candidateReopenCardIDs(d.Metrics, d.MetricsCardsError)) > 0 &&
+		(!d.TransitionsLoaded || d.TransitionsError != "" || d.TransitionsStale || d.TransitionsClipped || d.TransitionsCapped) {
+		return false
+	}
+	if acceptanceNeedsDecisions(d.Metrics) && (!d.DecisionsLoaded || d.DecisionsError != "" || d.DecisionsStale || d.DecisionsClipped) {
+		return false
+	}
+	return true
+}
+
+func isSettledDoneAcceptance(d RequestAcceptanceDetail) bool {
+	if !d.Loaded || !d.hasFreshMetrics() || d.MetricsCardsError != "" || !d.hasFreshReviews() {
+		return false
+	}
+	if d.Metrics.Flow.State != "done" || d.Reviews.RequestState != "done" || d.finalPending() || acceptanceSnapshotsDisagree(&d) {
+		return false
+	}
+	return acceptanceHistorySettled(d)
+}
+
+func (c *Client) cachedDoneRequestAcceptance(requestID, projectName, goal string) (RequestAcceptanceDetail, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.doneAcceptanceCache == nil {
+		return RequestAcceptanceDetail{}, false
+	}
+	d, ok := c.doneAcceptanceCache[requestID]
+	if !ok {
+		return RequestAcceptanceDetail{}, false
+	}
+	if projectName != "" {
+		d.ProjectName = projectName
+	}
+	if goal != "" {
+		d.RequestGoal = goal
+	}
+	d.Metrics = cloneMetricsReport(d.Metrics)
+	d.Reviews = cloneReviewsReport(d.Reviews)
+	d.CardTitles = cloneCardTitles(d.CardTitles)
+	d.CardReopens = cloneCardReopens(d.CardReopens)
+	d.Decisions = cloneDecisions(d.Decisions)
+	return d, true
+}
+
+func (c *Client) storeDoneRequestAcceptance(d RequestAcceptanceDetail) {
+	if !isSettledDoneAcceptance(d) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.doneAcceptanceCache == nil {
+		c.doneAcceptanceCache = make(map[string]RequestAcceptanceDetail)
+	}
+	if len(c.doneAcceptanceCache) >= maxDoneAcceptanceCache {
+		for k := range c.doneAcceptanceCache {
+			delete(c.doneAcceptanceCache, k)
+			break
+		}
+	}
+	d.Metrics = cloneMetricsReport(d.Metrics)
+	d.Reviews = cloneReviewsReport(d.Reviews)
+	d.CardTitles = cloneCardTitles(d.CardTitles)
+	d.CardReopens = cloneCardReopens(d.CardReopens)
+	d.Decisions = cloneDecisions(d.Decisions)
+	c.doneAcceptanceCache[d.RequestID] = d
+}
+
+// FetchRequestAcceptance loads the read-only "Приёмка и помощь" screen for one
+// selected request from stats request, stats reviews, and bounded request
+// history (card titles, candidate reopen transitions, and decisions as needed).
+func (c *Client) FetchRequestAcceptance(ctx context.Context, requestID, projectName, goal string) RequestAcceptanceDetail {
+	return c.FetchRequestAcceptanceWithOptions(ctx, requestID, projectName, goal, FetchRequestAcceptanceOptions{
+		IncludeMetrics: true,
+		IncludeReviews: true,
+		IncludeHistory: true,
+	})
+}
+
+// FetchRequestAcceptanceWithOptions loads stats request, stats reviews, and
+// bounded request history independently, reusing settled done caches when Force
+// is false and keeping opts.Prev* for any skipped section.
+func (c *Client) FetchRequestAcceptanceWithOptions(
+	ctx context.Context,
+	requestID, projectName, goal string,
+	opts FetchRequestAcceptanceOptions,
+) RequestAcceptanceDetail {
+	if opts.Force {
+		c.invalidateRequestCaches(requestID)
+	} else if cached, ok := c.cachedDoneRequestAcceptance(requestID, projectName, goal); ok {
+		return cached
+	}
+
+	detail := RequestAcceptanceDetail{
+		RequestID:    requestID,
+		ProjectName:  projectName,
+		RequestGoal:  goal,
+		RequestState: opts.RequestState,
+		Loaded:       true,
+	}
+
+	var cachedRep RequestReportDetail
+	var hasCachedRep bool
+	if !opts.Force && (opts.IncludeMetrics || opts.IncludeReviews) {
+		cachedRep, hasCachedRep = c.cachedDoneRequestReport(requestID, projectName, goal)
+	}
+
+	c.populateAcceptanceMetrics(ctx, requestID, opts, cachedRep, hasCachedRep, &detail)
+	c.populateAcceptanceReviews(ctx, requestID, opts, cachedRep, hasCachedRep, &detail)
+	c.populateAcceptanceHistory(ctx, requestID, opts, &detail)
+
+	c.storeDoneRequestAcceptance(detail)
+	return detail
+}
+
+func (c *Client) invalidateRequestCaches(requestID string) {
+	c.mu.Lock()
+	delete(c.doneAcceptanceCache, requestID)
+	delete(c.doneReportCache, requestID)
+	delete(c.doneCardCompareCache, requestID)
+	delete(c.doneAgentCompareCache, requestID)
+	c.clearDoneCardHistoryForRequestLocked(requestID)
+	c.mu.Unlock()
+}
+
+func (c *Client) populateAcceptanceMetrics(
+	ctx context.Context,
+	requestID string,
+	opts FetchRequestAcceptanceOptions,
+	cachedRep RequestReportDetail,
+	hasCachedRep bool,
+	detail *RequestAcceptanceDetail,
+) {
+	if !opts.IncludeMetrics {
+		detail.Metrics = cloneMetricsReport(opts.PrevMetrics)
+		detail.MetricsError = opts.PrevMetricsError
+		detail.MetricsCardsError = opts.PrevMetricsCardsError
+		detail.MetricsAcceptanceError = opts.PrevMetricsAcceptanceError
+		detail.MetricsStale = opts.PrevMetricsStale
+		return
+	}
+	if hasCachedRep && cachedRep.Metrics != nil && cachedRep.MetricsAcceptanceError == "" {
+		detail.Metrics = cachedRep.Metrics
+		detail.MetricsCardsError = cachedRep.MetricsCardsError
+		return
+	}
+	res, err := c.requestMetricsForReportInternal(ctx, requestID)
+	switch {
+	case err != nil:
+		detail.MetricsError = formatLoadErrorRU(err)
+	case res.acceptanceErr != nil:
+		detail.MetricsAcceptanceError = formatLoadErrorRU(res.acceptanceErr)
+		detail.MetricsError = detail.MetricsAcceptanceError
+	default:
+		detail.Metrics = &res.rep
+		if res.cardsErr != nil {
+			detail.MetricsCardsError = formatLoadErrorRU(res.cardsErr)
+		}
+	}
+}
+
+func (c *Client) populateAcceptanceReviews(
+	ctx context.Context,
+	requestID string,
+	opts FetchRequestAcceptanceOptions,
+	cachedRep RequestReportDetail,
+	hasCachedRep bool,
+	detail *RequestAcceptanceDetail,
+) {
+	if !opts.IncludeReviews {
+		detail.Reviews = cloneReviewsReport(opts.PrevReviews)
+		detail.ReviewsError = opts.PrevReviewsError
+		detail.ReviewsStale = opts.PrevReviewsStale
+		return
+	}
+	if hasCachedRep && cachedRep.Reviews != nil {
+		detail.Reviews = cachedRep.Reviews
+		return
+	}
+	if rev, err := c.RequestReviewsMetrics(ctx, requestID); err == nil {
+		detail.Reviews = &rev
+	} else {
+		detail.ReviewsError = formatLoadErrorRU(err)
+	}
+}
+
+func (c *Client) populateAcceptanceHistory(
+	ctx context.Context,
+	requestID string,
+	opts FetchRequestAcceptanceOptions,
+	detail *RequestAcceptanceDetail,
+) {
+	if !opts.IncludeHistory {
+		copyPrevAcceptanceHistory(opts, detail)
+		return
+	}
+	if !detail.hasUsableMetrics() {
+		// Preserve prior history when metrics failed; mergeRequestAcceptanceFrame marks stale.
+		copyPrevAcceptanceHistory(opts, detail)
+		return
+	}
+	c.fetchAcceptanceCardTitles(ctx, requestID, detail)
+	c.fetchAcceptanceCandidateReopens(ctx, requestID, detail)
+	c.fetchAcceptanceDecisions(ctx, requestID, detail)
+}
+
+func copyPrevAcceptanceHistory(opts FetchRequestAcceptanceOptions, detail *RequestAcceptanceDetail) {
+	detail.CardTitles = cloneCardTitles(opts.PrevCardTitles)
+	detail.CardsLoaded = opts.PrevCardsLoaded
+	detail.CardsError = opts.PrevCardsError
+	detail.CardsStale = opts.PrevCardsStale
+	detail.CardsClipped = opts.PrevCardsClipped
+	detail.CardReopens = cloneCardReopens(opts.PrevCardReopens)
+	detail.TransitionsLoaded = opts.PrevTransitionsLoaded
+	detail.TransitionsError = opts.PrevTransitionsError
+	detail.TransitionsStale = opts.PrevTransitionsStale
+	detail.TransitionsClipped = opts.PrevTransitionsClipped
+	detail.TransitionsCapped = opts.PrevTransitionsCapped
+	detail.Decisions = cloneDecisions(opts.PrevDecisions)
+	detail.DecisionsLoaded = opts.PrevDecisionsLoaded
+	detail.DecisionsError = opts.PrevDecisionsError
+	detail.DecisionsStale = opts.PrevDecisionsStale
+	detail.DecisionsClipped = opts.PrevDecisionsClipped
+}
+
+func (c *Client) fetchAcceptanceCardTitles(ctx context.Context, requestID string, detail *RequestAcceptanceDetail) {
+	if !acceptanceNeedsCards(detail.Metrics) {
+		detail.CardsLoaded = true
+		return
+	}
+	cards, clipped, err := c.ListCardsBounded(ctx, requestID)
+	if err != nil {
+		detail.CardsError = formatLoadErrorRU(err)
+		return
+	}
+	titles := make(map[string]string, len(cards))
+	sec := c.secret()
+	for _, card := range cards {
+		titles[card.ID] = SanitizeInline(RedactSecret(card.Title, sec))
+	}
+	detail.CardTitles = titles
+	detail.CardsLoaded = true
+	detail.CardsClipped = clipped
+}
+
+func countCardOtherPostReviewReturns(transitions []domain.CardTransition) int {
+	n := 0
+	for _, tr := range transitions {
+		if tr.To != "development" {
+			continue
+		}
+		switch tr.From {
+		case "testing", "pull_request", "release":
+			n++
+		}
+	}
+	return n
+}
+
+func (c *Client) fetchAcceptanceCandidateReopens(ctx context.Context, requestID string, detail *RequestAcceptanceDetail) {
+	candidates := candidateReopenCardIDs(detail.Metrics, detail.MetricsCardsError)
+	if len(candidates) == 0 {
+		detail.TransitionsLoaded = true
+		return
+	}
+	if len(candidates) > maxAcceptanceTransitionCards {
+		detail.TransitionsCapped = true
+		candidates = candidates[:maxAcceptanceTransitionCards]
+	}
+	reopens := make(map[string]CardReopenInfo, len(candidates))
+	var firstErr string
+	anyLoaded := false
+	for _, cardID := range candidates {
+		trs, clipped, err := c.ListCardTransitionsBounded(ctx, requestID, cardID)
+		if err != nil {
+			errMsg := formatLoadErrorRU(err)
+			if firstErr == "" {
+				firstErr = errMsg
+			}
+			reopens[cardID] = CardReopenInfo{Error: errMsg}
+			continue
+		}
+		anyLoaded = true
+		if clipped {
+			detail.TransitionsClipped = true
+		}
+		reopens[cardID] = CardReopenInfo{
+			Reopens:         countCardReopens(trs),
+			OtherPostReview: countCardOtherPostReviewReturns(trs),
+			Loaded:          true,
+			Clipped:         clipped,
+		}
+	}
+	detail.CardReopens = reopens
+	detail.TransitionsError = firstErr
+	detail.TransitionsLoaded = anyLoaded || firstErr == ""
+}
+
+func (c *Client) fetchAcceptanceDecisions(ctx context.Context, requestID string, detail *RequestAcceptanceDetail) {
+	if !acceptanceNeedsDecisions(detail.Metrics) {
+		detail.DecisionsLoaded = true
+		return
+	}
+	decs, clipped, err := c.ListDecisionsBounded(ctx, requestID)
+	if err != nil {
+		detail.DecisionsError = formatLoadErrorRU(err)
+		return
+	}
+	redacted := make([]domain.RequestDecision, len(decs))
+	for i, dec := range decs {
+		redacted[i] = c.redactDecision(dec)
+	}
+	detail.Decisions = redacted
+	detail.DecisionsLoaded = true
+	detail.DecisionsClipped = clipped
+}
+
+func mergeAcceptanceReopens(prev *RequestAcceptanceDetail, detail *RequestAcceptanceDetail) {
+	if detail.TransitionsError == "" || len(prev.CardReopens) == 0 {
+		return
+	}
+	merged := cloneCardReopens(detail.CardReopens)
+	if merged == nil {
+		merged = make(map[string]CardReopenInfo, len(prev.CardReopens))
+	}
+	for cardID, prevInfo := range prev.CardReopens {
+		if !prevInfo.Loaded {
+			continue
+		}
+		cur, ok := merged[cardID]
+		if !ok || (!cur.Loaded && cur.Error != "") {
+			merged[cardID] = prevInfo
+			detail.TransitionsStale = true
+		}
+	}
+	detail.CardReopens = merged
+}
+
+func mergeAcceptanceHistoryFrame(prev *RequestAcceptanceDetail, detail *RequestAcceptanceDetail) {
+	if !detail.CardsLoaded && detail.CardsError != "" && len(prev.CardTitles) > 0 {
+		detail.CardTitles = cloneCardTitles(prev.CardTitles)
+		detail.CardsLoaded = prev.CardsLoaded
+		detail.CardsClipped = prev.CardsClipped
+		detail.CardsStale = true
+	} else if len(detail.CardTitles) == 0 && len(prev.CardTitles) > 0 && detail.CardsError == "" && !detail.CardsLoaded {
+		detail.CardTitles = cloneCardTitles(prev.CardTitles)
+	}
+	mergeAcceptanceReopens(prev, detail)
+	if !detail.DecisionsLoaded && detail.DecisionsError != "" && prev.DecisionsLoaded {
+		detail.Decisions = cloneDecisions(prev.Decisions)
+		detail.DecisionsLoaded = prev.DecisionsLoaded
+		detail.DecisionsClipped = prev.DecisionsClipped
+		detail.DecisionsStale = true
+	}
+}
+
+// mergeRequestAcceptanceFrame reconciles a newly fetched RequestAcceptanceDetail
+// onto prev, keeping previously loaded sections with explicit stale flags on
+// refresh failures so transient errors never wipe loaded context or synthesize
+// false confirmation of autonomous acceptance.
+func mergeRequestAcceptanceFrame(prev *RequestAcceptanceDetail, detail RequestAcceptanceDetail) *RequestAcceptanceDetail {
+	detail.ProjectName = firstNonEmpty(detail.ProjectName, prev.ProjectName)
+	detail.RequestGoal = firstNonEmpty(detail.RequestGoal, prev.RequestGoal)
+	detail.RequestState = firstNonEmpty(detail.RequestState, prev.RequestState)
+	if !detail.hasUsableMetrics() && (detail.MetricsError != "" || detail.MetricsAcceptanceError != "") && prev.hasUsableMetrics() {
+		detail.Metrics = prev.Metrics
+		detail.MetricsCardsError = prev.MetricsCardsError
+		detail.MetricsAcceptanceError = ""
+		detail.MetricsStale = true
+	}
+	if detail.Reviews == nil && detail.ReviewsError != "" && prev.Reviews != nil {
+		detail.Reviews = prev.Reviews
+		detail.ReviewsStale = true
+	}
+	mergeAcceptanceHistoryFrame(prev, &detail)
+	copyDetail := detail
+	return &copyDetail
+}
