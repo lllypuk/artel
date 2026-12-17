@@ -211,3 +211,319 @@ func TestSetupRetryClassificationAndDescendantReaping(t *testing.T) {
 		})
 	}
 }
+
+const claudeNegotiationFixtureAgent = `import json, sys, uuid
+
+scenario = sys.argv[1]
+session_id = ""
+current_model = "default"
+current_mode = "default"
+current_level = "medium"
+
+def send(obj):
+    print(json.dumps({"jsonrpc": "2.0", **obj}), flush=True)
+
+def config_options():
+    if scenario == "untrusted-model-id":
+        return [{
+            "id": "/private/secret-canary-id",
+            "category": "model",
+            "type": "select",
+            "currentValue": "default",
+            "options": [{"value": "default", "name": "Default"}],
+        }]
+    if scenario == "duplicate-model-category":
+        return [
+            {"id": "m1", "category": "model", "type": "select", "currentValue": "default", "options": [{"value": "default"}, {"value": "sonnet[1m]"}]},
+            {"id": "m2", "category": "model", "type": "select", "currentValue": "default", "options": [{"value": "default"}, {"value": "sonnet[1m]"}]},
+        ]
+    if scenario == "duplicate-option-id":
+        return [
+            {"id": "model", "category": "model", "type": "select", "currentValue": current_model, "options": [{"value": "default"}, {"value": "sonnet[1m]"}]},
+            {"id": "model", "type": "select", "currentValue": "default", "options": [{"value": "default"}]},
+        ]
+    model_id = "engine" if scenario == "option-collides-category-model" else "model"
+    opts = [
+        {
+            "id": "mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": current_mode,
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "acceptEdits", "name": "Accept Edits"},
+                {"value": "dontAsk", "name": "Don't Ask"},
+                {"value": "bypassPermissions", "name": "Bypass Permissions"},
+            ],
+        },
+        {
+            "id": model_id,
+            "category": "model",
+            "type": "select",
+            "currentValue": current_model,
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "sonnet[1m]", "name": "Sonnet 1M"},
+                {"value": "claude-opus-4-6[1m]", "name": "Opus 4.6 1M"},
+                {"value": "haiku", "name": "Haiku"},
+            ],
+        },
+    ]
+    if current_model != "haiku":
+        opts.append({
+            "id": "thought_level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": current_level,
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+            ],
+        })
+    return opts
+
+if scenario == "plain-claude-cli":
+    print("Claude Code CLI (not an ACP server) SECRET_CLI_STDOUT_CANARY", flush=True)
+    print("stderr SECRET_CLI_STDERR_CANARY", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req["method"]
+    if m == "initialize":
+        send({
+            "id": req["id"],
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "agentInfo": {"name": "@agentclientprotocol/claude-agent-acp", "title": "Claude Agent", "version": "0.21.0"},
+            },
+        })
+    elif m in ("session/new", "session/load"):
+        session_id = req["params"].get("sessionId") or ("claude-" + str(uuid.uuid4()))
+        send({"method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "available_commands_update", "availableCommands": []}}})
+        res = {"configOptions": config_options()}
+        if m == "session/new":
+            res["sessionId"] = session_id
+        send({"id": req["id"], "result": res})
+    elif m == "session/set_config_option":
+        cid = req["params"]["configId"]
+        val = req["params"]["value"]
+        if cid in ("model", "engine"):
+            if scenario != "substitute-model":
+                current_model = val
+        elif cid == "thought_level":
+            current_level = val
+        elif cid == "mode":
+            if scenario == "mode-resets-model":
+                current_mode = val
+                current_model = "default"
+            elif scenario != "unconfirmed-mode":
+                current_mode = val
+        send({"id": req["id"], "result": {"configOptions": config_options()}})
+    elif m == "session/prompt":
+        send({"id": req["id"], "result": {"stopReason": "end_turn"}})
+`
+
+func writeClaudeNegotiationFixture(t *testing.T) (string, string) {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(t.TempDir(), "claude_acp_fixture.py")
+	if err := os.WriteFile(script, []byte(claudeNegotiationFixtureAgent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return python, script
+}
+
+func TestClaudeCapabilityNegotiationAndDiagnostics(t *testing.T) {
+	python, script := writeClaudeNegotiationFixture(t)
+
+	t.Run("negotiates model, thought_level and mode option with session reuse", func(t *testing.T) {
+		turn := Turn{
+			Profile: Profile{
+				Command: []string{python, script, "ok"},
+				Home:    t.TempDir(),
+				Model:   "claude-opus-4-6[1m]",
+				Level:   &Level{ID: "thought_level", Value: "high"},
+				Options: []Option{{ID: "mode", Value: "dontAsk"}},
+			},
+			Workspace:   t.TempDir(),
+			Participant: "coordinator",
+			Prompt:      "local fixture",
+			Artelctl:    "/usr/bin/artelctl",
+		}
+		var firstSession string
+		turn.BeforePrompt = func(s string, info SessionInfo) error {
+			firstSession = s
+			if info.Adapter == nil || *info.Adapter != AdapterClaude {
+				t.Fatalf("expected AdapterClaude in BeforePrompt, got %+v", info.Adapter)
+			}
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		obs, err := Run(ctx, turn)
+		if err != nil {
+			t.Fatalf("first turn failed: %v", err)
+		}
+		if obs.SessionReused || firstSession == "" {
+			t.Fatalf("unexpected first turn session: reused=%v id=%q", obs.SessionReused, firstSession)
+		}
+
+		turn.PreviousSession = firstSession
+		var secondSession string
+		turn.BeforePrompt = func(s string, _ SessionInfo) error { secondSession = s; return nil }
+		obs2, err := Run(ctx, turn)
+		if err != nil {
+			t.Fatalf("second turn failed: %v", err)
+		}
+		if !obs2.SessionReused || secondSession != firstSession {
+			t.Fatalf("expected session reuse %q, got reused=%v id=%q", firstSession, obs2.SessionReused, secondSession)
+		}
+	})
+
+	cases := []struct {
+		name          string
+		scenario      string
+		model         string
+		level         *Level
+		options       []Option
+		wantFailure   string
+		wantErrSubstr string
+		forbidSubstr  string
+	}{
+		{
+			name:          "unadvertised-model-blocks-before-prompt",
+			scenario:      "ok",
+			model:         "claude-nonexistent-99",
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "configured model value is unavailable",
+		},
+		{
+			name:          "silent-model-substitution-blocked",
+			scenario:      "substitute-model",
+			model:         "claude-opus-4-6[1m]",
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "adapter did not confirm configured model",
+		},
+		{
+			name:          "thought-level-dropped-after-model-selection",
+			scenario:      "ok",
+			model:         "haiku",
+			level:         &Level{ID: "thought_level", Value: "high"},
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "configured thought_level value is unavailable",
+		},
+		{
+			name:          "unavailable-mode-option-value",
+			scenario:      "ok",
+			model:         "sonnet[1m]",
+			options:       []Option{{ID: "mode", Value: "unsupportedMode"}},
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "configured mode value is unavailable",
+		},
+		{
+			name:          "unconfirmed-mode-option",
+			scenario:      "unconfirmed-mode",
+			model:         "sonnet[1m]",
+			options:       []Option{{ID: "mode", Value: "dontAsk"}},
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "adapter did not confirm configured mode",
+		},
+		{
+			name:          "mode-option-silently-resets-model",
+			scenario:      "mode-resets-model",
+			model:         "sonnet[1m]",
+			level:         &Level{ID: "thought_level", Value: "high"},
+			options:       []Option{{ID: "mode", Value: "dontAsk"}},
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "adapter did not confirm configured model",
+		},
+		{
+			name:          "option-collides-with-category-model-id",
+			scenario:      "option-collides-category-model",
+			model:         "sonnet[1m]",
+			options:       []Option{{ID: "engine", Value: "haiku"}},
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "model and configured options must be distinct",
+		},
+		{
+			name:          "untrusted-adapter-model-id-sanitized",
+			scenario:      "untrusted-model-id",
+			model:         "sonnet[1m]",
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "configured model value is unavailable",
+			forbidSubstr:  "secret-canary-id",
+		},
+		{
+			name:          "duplicate-model-category-rejected",
+			scenario:      "duplicate-model-category",
+			model:         "sonnet[1m]",
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "ambiguous model selection option",
+		},
+		{
+			name:          "duplicate-option-id-rejected",
+			scenario:      "duplicate-option-id",
+			model:         "sonnet[1m]",
+			wantFailure:   FailureConfig,
+			wantErrSubstr: "configured model value is unavailable",
+		},
+		{
+			name:          "plain-non-acp-claude-cli-fails-closed-without-canary-leak",
+			scenario:      "plain-claude-cli",
+			model:         "sonnet[1m]",
+			wantFailure:   FailureInit,
+			wantErrSubstr: "invalid or interrupted ACP exchange",
+			forbidSubstr:  "SECRET_CLI_",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := Turn{
+				Profile: Profile{
+					Command: []string{python, script, tc.scenario},
+					Home:    t.TempDir(),
+					Model:   tc.model,
+					Level:   tc.level,
+					Options: tc.options,
+				},
+				Workspace:   t.TempDir(),
+				Participant: "developer",
+				Prompt:      "local fixture",
+				Artelctl:    "/usr/bin/artelctl",
+			}
+			beforePromptCalled := false
+			turn.BeforePrompt = func(string, SessionInfo) error {
+				beforePromptCalled = true
+				return nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			obs, err := Run(ctx, turn)
+			if err == nil {
+				t.Fatalf("expected failure for %s, got nil", tc.name)
+			}
+			if beforePromptCalled || obs.PromptStarted {
+				t.Fatalf("expected failure strictly before prompt: beforePrompt=%v promptStarted=%v", beforePromptCalled, obs.PromptStarted)
+			}
+			if obs.SetupRetryable || obs.SetupMissingModelOption {
+				t.Fatalf("expected non-retryable failure, got obs=%+v", obs)
+			}
+			if obs.FailureKind != tc.wantFailure {
+				t.Fatalf("FailureKind=%q want %q (err=%v)", obs.FailureKind, tc.wantFailure, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("err=%q want substring %q", err.Error(), tc.wantErrSubstr)
+			}
+			if tc.forbidSubstr != "" && strings.Contains(err.Error(), tc.forbidSubstr) {
+				t.Fatalf("err=%q leaked forbidden substring %q", err.Error(), tc.forbidSubstr)
+			}
+		})
+	}
+}

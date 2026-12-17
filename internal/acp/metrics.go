@@ -192,7 +192,32 @@ func safeIdentifierSegment(s string) bool {
 	return true
 }
 
-// SafeModel validates a model identifier (including provider/model-id) without paths.
+func safeModelSegment(s string) bool {
+	base := s
+	if openIdx := strings.IndexByte(s, '['); openIdx >= 0 {
+		if !strings.HasSuffix(s, "]") {
+			return false
+		}
+		tag := s[openIdx+1 : len(s)-1]
+		if !safeIdentifierSegment(tag) {
+			return false
+		}
+		base = s[:openIdx]
+	}
+	if base == "" || !isASCIIAlphaNum(base[0]) {
+		return false
+	}
+	for i := range len(base) {
+		b := base[i]
+		if !isASCIIAlphaNum(b) && b != '.' && b != '_' && b != '-' && b != ':' && b != '@' {
+			return false
+		}
+	}
+	return true
+}
+
+// SafeModel validates a model identifier (including provider/model-id and
+// context/variant suffixes such as sonnet[1m]) without filesystem paths.
 func SafeModel(s string) *string {
 	if s == "" || len(s) > 128 || strings.Contains(s, "..") {
 		return nil
@@ -202,7 +227,7 @@ func SafeModel(s string) *string {
 		return nil
 	}
 	for _, part := range parts {
-		if !safeIdentifierSegment(part) {
+		if !safeModelSegment(part) {
 			return nil
 		}
 	}

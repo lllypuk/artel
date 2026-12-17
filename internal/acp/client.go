@@ -253,14 +253,92 @@ func missingModelOptionInValidConfig(opts []option) bool {
 	return true
 }
 
-func (s session) matches(want Level, selected bool) bool {
-	for _, o := range s.Options {
-		if o.ID == want.ID && o.Type == "select" && o.offers(want.Value) {
-			return !selected || o.Current == want.Value
+type desiredOption struct {
+	id    string
+	value string
+	label string
+}
+
+func safeOptionLabel(id, fallback string) string {
+	if safe := SafeLevelToken(id); safe != nil {
+		return *safe
+	}
+	return fallback
+}
+
+func resolveModelOptionID(opts []option) (string, error) {
+	modelID := "model"
+	foundCategory := false
+	for _, opt := range opts {
+		if opt.Category == "model" {
+			if foundCategory {
+				return "", errors.New("ambiguous model selection option in ACP configOptions")
+			}
+			foundCategory = true
+			if opt.Type == "select" {
+				modelID = opt.ID
+			}
 		}
 	}
-	return false
+	return modelID, nil
 }
+
+func (s session) matches(want desiredOption, selected bool) bool {
+	var matched *option
+	for i := range s.Options {
+		if s.Options[i].ID != want.id {
+			continue
+		}
+		if matched != nil {
+			return false
+		}
+		matched = &s.Options[i]
+	}
+	if matched == nil || matched.Type != "select" || !validSelectOptions(matched.Options) || !matched.offers(want.value) {
+		return false
+	}
+	return !selected || matched.Current == want.value
+}
+
+func buildDesiredOptions(modelID string, p Profile) ([]desiredOption, error) {
+	desired := make([]desiredOption, 0, 1+len(p.Options)+1)
+	desired = append(desired, desiredOption{
+		id:    modelID,
+		value: p.Model,
+		label: safeOptionLabel(modelID, "model"),
+	})
+	seen := map[string]struct{}{modelID: {}}
+	if p.Level != nil {
+		if p.Level.ID == modelID {
+			return nil, errors.New("model and level must be distinct options")
+		}
+		seen[p.Level.ID] = struct{}{}
+		desired = append(desired, desiredOption{
+			id:    p.Level.ID,
+			value: p.Level.Value,
+			label: safeOptionLabel(p.Level.ID, "option"),
+		})
+	}
+	for _, opt := range p.Options {
+		if opt.ID == "" || opt.Value == "" {
+			return nil, errors.New("configured ACP option requires id and value")
+		}
+		if opt.ID == modelID {
+			return nil, errors.New("model and configured options must be distinct")
+		}
+		if _, dup := seen[opt.ID]; dup {
+			return nil, errors.New("configured ACP options must be distinct")
+		}
+		seen[opt.ID] = struct{}{}
+		desired = append(desired, desiredOption{
+			id:    opt.ID,
+			value: opt.Value,
+			label: safeOptionLabel(opt.ID, "option"),
+		})
+	}
+	return desired, nil
+}
+
 func (c *rpc) configure(s session, p Profile) error {
 	if s.missingModelOption {
 		if !c.loadFallback {
@@ -270,32 +348,26 @@ func (c *rpc) configure(s session, p Profile) error {
 	}
 	// ACP exposes a semantic category independently of each adapter's option ID.
 	// Older adapters provide only the conventional "model" ID.
-	modelID := "model"
-	for _, opt := range s.Options {
-		if opt.Category == "model" && opt.Type == "select" {
-			modelID = opt.ID
-			break
-		}
+	modelID, err := resolveModelOptionID(s.Options)
+	if err != nil {
+		return err
 	}
-	desired := []Level{{ID: modelID, Value: p.Model}}
-	if p.Level != nil {
-		if p.Level.ID == modelID {
-			return errors.New("model and level must be distinct options")
-		}
-		desired = append(desired, *p.Level)
+	desired, err := buildDesiredOptions(modelID, p)
+	if err != nil {
+		return err
 	}
 	for i, want := range desired {
 		if !s.matches(want, false) {
-			return fmt.Errorf("configured %s value is unavailable", want.ID)
+			return fmt.Errorf("configured %s value is unavailable", want.label)
 		}
 		var updated session
-		if err := c.call("session/set_config_option", object{"sessionId": s.ID, "configId": want.ID, "value": want.Value}, &updated); err != nil {
+		if err := c.call("session/set_config_option", object{"sessionId": s.ID, "configId": want.id, "value": want.value}, &updated); err != nil {
 			return err
 		}
 		s.Options = updated.Options
 		for _, previous := range desired[:i+1] {
 			if !s.matches(previous, true) {
-				return fmt.Errorf("adapter did not confirm configured %s", previous.ID)
+				return fmt.Errorf("adapter did not confirm configured %s", previous.label)
 			}
 		}
 	}

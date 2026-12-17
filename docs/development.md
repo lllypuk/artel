@@ -177,7 +177,7 @@ Each project in `--acp-config` defaults to sequential execution (`max_concurrent
 
 The limit applies jointly to active ACP turns and running `revmux` rounds, enforcing both the project limit and the strictest active limit per pinned canonical root path regardless of claim order (re-registering or moving a root never sums capacity, archived registrations' active work still counts against that root, and independent roots remain unstarved). Each individual request and its worktree still runs at most one executor at a time (cards within one request are never parallelized, `revmux` waits until the coordinator turn finishes, and a no-longer-ready setup claim stays fenced until adapter and descendant cleanup completes). Once the asking turn finishes waiting for an owner decision—or on `setup_retry_backoff`—the slot is released for other ready requests, and distinct projects continue running in parallel.
 
-The config must be an owner-owned 0600 regular file under a 0700 parent, with an absolute path free of symlinks. Supply absolute executable paths and existing canonical workspace and home paths. agy uses its advertised default level for Neon. Each adapter must confirm its configured model and any explicit level before a prompt. Configure the adapter's own noninteractive project permissions for local Git, workspace edits, reading its assignment file and calling `artelctl` on loopback. The ACP client cancels interactive permission requests. The daemon issues a private assignment file on each turn and gives the adapter its path and endpoint.
+The config must be an owner-owned 0600 regular file under a 0700 parent, with an absolute path free of symlinks. Supply absolute executable paths and existing canonical workspace and home paths. agy uses its advertised default level for Neon. Each adapter must confirm its configured `model`, any explicit `level`, and any explicit `options` (up to 16 distinct ACP `select` `configOptions`, such as `mode`) before a prompt; unadvertised values, silent model substitution, or reverted options fail closed before `session/prompt`. Configure the adapter's own noninteractive project permissions for local Git, workspace edits, reading its assignment file and calling `artelctl` on loopback. The ACP client cancels interactive permission requests. The daemon issues a private assignment file on each turn and gives the adapter its path and endpoint.
 
 #### Pi as a coordinator or developer
 
@@ -192,6 +192,43 @@ Either role accepts the same profile shape. The scheduler, assignment credential
 ```
 
 Install the tested pair in an adapter directory with `npm install --prefix /opt/artel/pi --ignore-scripts @openma/pi-acp@0.1.9 @earendil-works/pi-coding-agent@1.5.2`, choosing a writable path. Configure the provider under the dedicated HOME. Pi advertises model values as `provider/model-id` and uses `thinking` for the optional reasoning level on supported models. This ACP path works without the observer extension or an interactive Pi session. [Pi ACP adapter](https://github.com/openma-ai/pi-acp).
+
+#### Claude Code (`claude-agent-acp`) as a coordinator or developer
+
+Claude Code uses the exact same core ACP scheduler, worktree isolation, claim-scoped assignment credentials, request channel, recovery, `revmux`/coordinator review, and metrics path as Codex, agy, and Pi—there is no separate Claude execution path, hardcoded model, or automatic package installation.
+
+**Prerequisites:**
+- Install the ACP adapter [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) (`@agentclientprotocol/claude-agent-acp`) separately into a trusted directory outside the repository and daemon data directory (for example, `npm install --prefix /opt/artel/claude-acp --ignore-scripts @agentclientprotocol/claude-agent-acp`). **A plain `claude` CLI executable alone does not prove ACP support**; pointing a profile at a non-ACP `claude` binary fails closed before `session/prompt` (`invalid or interrupted ACP exchange`) without leaking stdout/stderr, and a bare `agentInfo.name: "claude"` is not classified as `adapter: "claude"`.
+- Ensure Node (and any runtime executable required by your adapter installation) is available on `arteld`'s stripped worker `PATH` (`dirname(artelctl):/usr/local/bin:/usr/bin:/bin`), or invoke it explicitly via `/usr/bin/env PATH=... /path/to/claude-agent-acp` or `["/abs/path/to/node", "/abs/path/to/claude-agent-acp/dist/index.js"]`.
+- Prepare a dedicated private profile `HOME` (mode `0700`, outside the checkout and daemon data dir), sign in inside that isolated `HOME` (leaving your personal `~/.claude` untouched), and configure noninteractive permissions under `$CLAUDE_HOME/.claude/settings.json` (and/or via the optional ACP `options` entry below) for local Git, worktree edits, reading the assignment file, and calling `artelctl` on loopback, because Artel's ACP client always cancels interactive `session/request_permission` prompts.
+
+**Role profile example** (replace the chosen `coordinator` or `developer` role in `projects.<project-id>`, substituting your absolute adapter path, private `HOME`, and an exact `model` / optional `level` / optional `options` advertised by your installed `claude-agent-acp` version):
+
+```json
+{
+  "command": ["/opt/artel/claude-acp/node_modules/.bin/claude-agent-acp"],
+  "home": "/srv/artel/claude-home",
+  "model": "claude-opus-4-6[1m]",
+  "level": {"id": "thought_level", "value": "high"},
+  "options": [
+    {"id": "mode", "value": "dontAsk"}
+  ]
+}
+```
+
+- `model` is required and must match a value advertised by `claude-agent-acp` (for example `sonnet`, `opus`, `sonnet[1m]`, `claude-opus-4-6[1m]`, etc.); Artel calls `session/set_config_option` and rejects silent substitution or unadvertised models before `session/prompt`.
+- `level` (for example `{"id": "thought_level", "value": "high"}`) and `options` (for example `{"id": "mode", "value": "dontAsk"}` or `"acceptEdits"`) are optional; omit any option your selected model or adapter version does not advertise. Every configured option is verified against the adapter's current `configOptions` after `model` selection, and every prior option (including `model`) is re-verified after each `session/set_config_option`.
+
+**Readiness check and mixed-role verification (two permutations):**
+1. **Run `artelctl projects readiness --project "$PROJECT"`** after restarting `arteld` with `--acp-config "$ACP_CONFIG"`. Missing or non-executable `command[0]` fails immediately with exit `3` (`ready: false`, `executable_not_found` / `executable_not_executable`) without leaking paths. Even when `ready: true` (exit `0`), `unverified` explicitly reminds you that adapter launch, ACP v1 handshake, authentication, quotas, and advertised model/options are **not** executed by readiness—and that checking `command[0]` alone does not verify that a binary speaks ACP (nor target executables behind `/usr/bin/env`).
+2. **Mixed run 1 (Claude coordinator + another developer):** place the `claude-agent-acp` profile under `projects.<project-id>.coordinator` and a Codex, agy, or Pi profile under `developer` (with `review_mode: "coordinator"` or `"revmux"`), confirm `projects readiness` exits `0`, create a scoped local request, and verify the channel handoff, verified local Git revision, review outcome, and filtered metrics:
+   ```sh
+   "$ARTELCTL" stats agents --project "$PROJECT" --adapter claude \
+     --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+   ```
+3. **Mixed run 2 (another coordinator + Claude developer):** swap the roles (`coordinator` = Codex/agy/Pi, `developer` = `claude-agent-acp`), restart `arteld`, re-check `projects readiness`, submit a second request, and confirm channel exchange, revision submission/review, and `stats agents --project "$PROJECT" --adapter claude --role developer`. Confirmed `claude-agent-acp` `agentInfo` identifiers record `adapter: "claude"`, persist observed tokens and USD cost when reported, and leave unreported counters as explicit `null` with `missing_turns` coverage without guessing.
+
+**Verification boundary (isolated fixtures vs. live pilot):** automated tests (`go test ./internal/acp/... ./internal/app/...`) verify capability negotiation, optional `level`+`options`, `[1m]` model IDs, non-ACP plain `claude` / missing binary / unsupported parameter diagnostics before `prompt`, claim-scoped HTTP `401` enforcement, both mixed-role permutations with request channel and `revmux`/coordinator review, and `stats agents --adapter claude` strictly on **isolated deterministic Python fixtures** without running real Claude, touching user accounts, installing packages, or accessing the network. Live verification against an owner-installed `claude-agent-acp` binary and real credentials (actual advertised `model`/`thought_level`/`mode` values, noninteractive permission settings, and live usage/cost reporting) is performed separately by the owner.
 
 After the profile logins—and, if you selected `REVIEW_MODE=revmux`, after adding the `review` block and provisioning its profiles from [Enable mandatory revmux review (Artel pilot)](#enable-mandatory-revmux-review-artel-pilot)—stop the bootstrap daemon in **Shell 1** with Ctrl+C, derive `ACP_CONFIG` from Shell 1's own `ARTEL_TMP`, and restart `arteld` with the same private data directory, owner token, and `--acp-config`:
 

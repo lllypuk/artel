@@ -17,6 +17,7 @@ import (
 const (
 	DefaultMaxConcurrentRequests = 1
 	MaxConcurrentRequestsLimit   = 8
+	MaxProfileOptions            = 16
 	DefaultReviewTimeoutSeconds  = 900
 	MaxReviewTimeoutSeconds      = 3600
 	DefaultReviewMaxRounds       = 3
@@ -31,11 +32,17 @@ type Level struct {
 	Value string `json:"value"`
 }
 
+type Option struct {
+	ID    string `json:"id"`
+	Value string `json:"value"`
+}
+
 type Profile struct {
 	Command []string `json:"command"`
 	Home    string   `json:"home"`
 	Model   string   `json:"model"`
 	Level   *Level   `json:"level,omitempty"`
+	Options []Option `json:"options,omitempty"`
 }
 
 // ReviewConfig configures the trusted local revmux execution environment for a
@@ -94,8 +101,29 @@ type Config struct {
 func absolute(path string) bool { return filepath.IsAbs(path) && filepath.Clean(path) == path }
 
 func (p Profile) valid() bool {
-	return len(p.Command) > 0 && absolute(p.Command[0]) && absolute(p.Home) && p.Model != "" &&
-		(p.Level == nil || p.Level.ID != "" && p.Level.ID != "model" && p.Level.Value != "")
+	if len(p.Command) == 0 || !absolute(p.Command[0]) || !absolute(p.Home) || p.Model == "" {
+		return false
+	}
+	if p.Level != nil && (p.Level.ID == "" || p.Level.ID == "model" || p.Level.Value == "") {
+		return false
+	}
+	if len(p.Options) > MaxProfileOptions {
+		return false
+	}
+	seen := make(map[string]struct{}, len(p.Options))
+	for _, opt := range p.Options {
+		if opt.ID == "" || opt.ID == "model" || opt.Value == "" {
+			return false
+		}
+		if p.Level != nil && opt.ID == p.Level.ID {
+			return false
+		}
+		if _, dup := seen[opt.ID]; dup {
+			return false
+		}
+		seen[opt.ID] = struct{}{}
+	}
+	return true
 }
 
 func validReviewProfileName(name string) bool {

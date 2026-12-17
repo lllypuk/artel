@@ -112,6 +112,30 @@ func TestRecognizeAdapterAndSafeIdentifiers(t *testing.T) {
 	assertOptStr(t, "SafeMeta.BadModel", metaBad.Model, "", false)
 	assertOptStr(t, "SafeMeta.BadLevelID", metaBad.LevelID, "", false)
 	assertOptStr(t, "SafeMeta.BadLevelValue", metaBad.LevelValue, "", false)
+
+	for _, tc := range []struct {
+		in string
+		ok bool
+	}{
+		{"default", true},
+		{"sonnet[1m]", true},
+		{"opus[1m]", true},
+		{"claude-opus-4-6[1m]", true},
+		{"anthropic/claude-opus-4-6[1m]", true},
+		{"claude-sonnet-4-5@20250929", true},
+		{"anthropic.claude-sonnet-4-5-20250929-v1:0", true},
+		{"/etc/secret/model", false},
+		{"a/b/c", false},
+		{"sonnet[]", false},
+		{"sonnet[1m", false},
+		{"sonnet[1m][2m]", false},
+		{"[1m]", false},
+		{"sonnet[bad/path]", false},
+		{"sonnet [1m]", false},
+		{"sonnet..1m", false},
+	} {
+		assertOptStr(t, "SafeModel("+tc.in+")", SafeModel(tc.in), tc.in, tc.ok)
+	}
 }
 
 func TestUsageParsersDistinguishZeroFromUnknownAndRejectMalformed(t *testing.T) {

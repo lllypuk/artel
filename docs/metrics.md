@@ -14,7 +14,7 @@ All projections execute inside a single `ReadOnly` SQLite transaction; when `as_
 | `Store.CardMetrics` | `CardMetricsQuery` | `CardMetricsReport` | `artelctl stats task` |
 | `Store.AgentMetrics` | `AgentMetricsQuery` | `AgentMetricsReport` | `artelctl stats agents` |
 
-`AgentMetricsQuery` supports optional UUID filters (`ProjectID`, `RequestID`, `CardID`), `Role` (`coordinator` | `developer`), `Adapter` (`codex` | `agy` | `pi` | `unknown`), `ProfileKey` (exact opaque `profile_key` string or `unknown`), and `Model` (exact configured model string or `unknown`). Invalid UUIDs or invalid filter tokens return `domain.Error{Code: "invalid_request"}`; missing or mismatched project/request/card IDs return `domain.Error{Code: "not_found"}`. Filters apply to matching turns before aggregation so `totals`, `groups`, and coverage always match the filtered slice.
+`AgentMetricsQuery` supports optional UUID filters (`ProjectID`, `RequestID`, `CardID`), `Role` (`coordinator` | `developer`), `Adapter` (`codex` | `agy` | `pi` | `claude` | `unknown`), `ProfileKey` (exact opaque `profile_key` string or `unknown`), and `Model` (exact configured model string or `unknown`). Invalid UUIDs or invalid filter tokens return `domain.Error{Code: "invalid_request"}`; missing or mismatched project/request/card IDs return `domain.Error{Code: "not_found"}`. Filters apply to matching turns before aggregation so `totals`, `groups`, and coverage always match the filtered slice.
 
 ## Observation Time (`as_of`) and Half-Open Periods (`[from, to)`)
 
@@ -151,9 +151,10 @@ Attributed strictly once per turn by `claimed_at` in the window:
   - `total` is `null` when `reported_turns == 0` (missing data is never presented as zero) or when the summed total exceeds signed 64-bit integer range (`overflow: true`, leaving `reported_turns`, `missing_turns`, and `total_turns` exact). Representable sums up to `math.MaxInt64` preserve their exact integer `total` with `overflow: false`.
   - An explicit `0` reported by an adapter increments `reported_turns` and sums as `0`.
 - `cost` groups finite non-negative amounts strictly by 3-letter currency (`by_currency`, sorted by `currency`, each `{currency, total, overflow, reported_turns}`) alongside `{reported_turns, missing_turns, total_turns}`. If a currency's finite sum overflows `float64` (`+Inf`/`NaN`), `total` is `null` and `overflow` is `true` (never saturated to `MaxFloat64`), preserving valid JSON and accurate coverage. Cumulative session costs are converted to per-turn deltas on write and invalidated across uncertain/interrupted turns; context occupancy `usage_update.used`/`size` is never treated as token usage.
-- **Adapter limitations (established in Card 1)**:
+- **Adapter limitations**:
   - **agy** (`agy 1.5.28` local ACP probe): schema supports `PromptResponse.usage` token fields (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`) and context occupancy updates (`used`/`size`), without ACP `currency` or `modelCalls` fields; live authenticated prompts were not run without real credentials.
   - **Codex / Pi**: `codex-acp` and `openma-pi-acp` were not on PATH during Card 1 local probing, so adapter-reported usage fields remain optional and adapter-dependent (`null` with `missing_turns` coverage whenever absent).
+  - **Claude (`claude-agent-acp`)**: only confirmed `claude-agent-acp` / `claude-code-acp` `agentInfo` identifiers map to `adapter: "claude"` (bare `claude` or model names remain `unknown`). Validated on isolated deterministic fixtures for observed tokens (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`), session cost deltas, and explicit `null`/`missing_turns` when fields or cost are omitted; live `claude-agent-acp` execution and real-credential usage reporting remain for separate owner verification.
 
 ## Review-Round Telemetry and ACP Intervals (`stats reviews`)
 

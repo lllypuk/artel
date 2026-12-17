@@ -187,3 +187,67 @@ func TestConfigMaxConcurrentRequestsValidationAndDefaults(t *testing.T) {
 		t.Fatalf("clamped Project effective limit: got %d want %d", got, MaxConcurrentRequestsLimit)
 	}
 }
+
+func TestConfigProfileOptionsValidationAndKeyStability(t *testing.T) {
+	base := Profile{
+		Command: []string{"/opt/artel/claude-acp/node_modules/.bin/claude-agent-acp"},
+		Home:    "/srv/artel/claude-home",
+		Model:   "claude-opus-4-6[1m]",
+		Level:   &Level{ID: "thought_level", Value: "high"},
+	}
+	emptyOpts := base
+	emptyOpts.Options = []Option{}
+	if base.Key("/workspace/repo") != emptyOpts.Key("/workspace/repo") {
+		t.Fatal("omitted and empty options must preserve identical profile key")
+	}
+
+	withMode := base
+	withMode.Options = []Option{{ID: "mode", Value: "dontAsk"}}
+	if !withMode.valid() {
+		t.Fatal("valid profile with level and options rejected")
+	}
+	if withMode.Key("/workspace/repo") == base.Key("/workspace/repo") {
+		t.Fatal("configured options must change profile key")
+	}
+
+	dir := filepath.Join(t.TempDir(), "private")
+	path := filepath.Join(dir, "profiles.json")
+	id := uuid.NewV4().String()
+	cfg := Config{
+		Artelctl: "/test/artelctl",
+		Projects: map[string]Project{id: {Coordinator: withMode, Developer: base}},
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.WritePrivateFile(path, data, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadConfig(path)
+	if err != nil {
+		t.Fatalf("ReadConfig valid profile with options: %v", err)
+	}
+	if len(got.Projects[id].Coordinator.Options) != 1 || got.Projects[id].Coordinator.Options[0] != (Option{ID: "mode", Value: "dontAsk"}) {
+		t.Fatalf("unexpected decoded options: %+v", got.Projects[id].Coordinator.Options)
+	}
+
+	tooMany := make([]Option, MaxProfileOptions+1)
+	for i := range tooMany {
+		tooMany[i] = Option{ID: "opt_" + string(rune('a'+i)), Value: "v"}
+	}
+	for name, invalid := range map[string]Profile{
+		"empty-option-id":       {Command: base.Command, Home: base.Home, Model: base.Model, Options: []Option{{ID: "", Value: "dontAsk"}}},
+		"empty-option-value":    {Command: base.Command, Home: base.Home, Model: base.Model, Options: []Option{{ID: "mode", Value: ""}}},
+		"option-id-model":       {Command: base.Command, Home: base.Home, Model: base.Model, Options: []Option{{ID: "model", Value: "sonnet"}}},
+		"option-collides-level": {Command: base.Command, Home: base.Home, Model: base.Model, Level: base.Level, Options: []Option{{ID: "thought_level", Value: "low"}}},
+		"duplicate-option-id":   {Command: base.Command, Home: base.Home, Model: base.Model, Options: []Option{{ID: "mode", Value: "dontAsk"}, {ID: "mode", Value: "acceptEdits"}}},
+		"too-many-options":      {Command: base.Command, Home: base.Home, Model: base.Model, Options: tooMany},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if invalid.valid() {
+				t.Fatalf("accepted invalid profile options case %s", name)
+			}
+		})
+	}
+}
