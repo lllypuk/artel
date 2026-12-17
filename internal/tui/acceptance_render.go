@@ -709,10 +709,12 @@ func formatPassedRevmuxOutcome(
 		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено, но раунд устарел (%s) — применимость к текущим версиям карточек и ревизии не подтверждена%s",
 			latest.Round, rev.Revmux.TotalRounds, prof, outdated, staleNote), ansiYellow
 	}
-	requestDone := rev.RequestState == "done" &&
-		(!d.hasUsableMetrics() || d.Metrics.Flow.State == "done") &&
-		!d.finalPending() && !acceptanceSnapshotsDisagree(d)
-	if !requestDone {
+	stateMismatch := d.hasUsableMetrics() && d.Metrics.Flow.State != rev.RequestState
+	if stateMismatch || acceptanceSnapshotsDisagree(d) {
+		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s); снимки stats request и stats reviews расходятся по состоянию запроса — применимость к текущим версиям карточек и ревизии не подтверждена%s",
+			latest.Round, rev.Revmux.TotalRounds, prof, gating, staleNote), ansiYellow
+	}
+	if rev.RequestState != "done" {
 		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s); запрос не завершён — применимость к текущим версиям карточек и ревизии не подтверждена до закрытия%s",
 			latest.Round, rev.Revmux.TotalRounds, prof, gating, staleNote), ansiYellow
 	}

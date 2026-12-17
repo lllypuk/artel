@@ -910,6 +910,92 @@ func verifyPreClosurePassedRevmuxAndInvalidRounds(t *testing.T, now time.Time) {
 	if isSettledDoneAcceptance(dDup) {
 		t.Fatal("duplicate review rounds must not be cached as settled done")
 	}
+
+	verifyDoneWithOpenClosingTurnAndStateMismatch(t, now, t1, t3, passedRound)
+}
+
+// Observable failure: when both fresh stats request and stats reviews report
+// "done" with a gate-passed final revmux round while the coordinator's closing
+// ACP turn is still open, coupling final revmux confirmation to !finalPending()
+// falsely renders "запрос не завершён" and denies final review applicability.
+// Coverage gap: TestRunnerRequestReportSettlingOpenTurnOnDoneAndReopen covers
+// only ViewRequestReport, not ViewRequestAcceptance's final revmux verdict.
+func verifyDoneWithOpenClosingTurnAndStateMismatch(t *testing.T, now time.Time, t1, t3 string, passedRound store.RequestReviewRoundMetrics) {
+	t.Helper()
+
+	mOpen := makeValidAcceptanceMetrics(testDoneReqID, "done", t3)
+	mOpen.Cards[0].CompletedAt = strPtr(t1)
+	mOpen.Live.Running = []store.LiveRunningItem{{
+		ProjectID: testProjID, RequestID: testDoneReqID,
+		Participant: domain.Coordinator, Role: domain.Coordinator,
+		RequestState: "done", TurnPhase: "running",
+	}}
+	mOpen.Effort.Total.OpenTurns = 1
+	mOpen.Reliability.OpenTurns = 1
+	revOpen := makeValidAcceptanceReviews(testDoneReqID, "done", t3, true, []store.RequestReviewRoundMetrics{passedRound})
+	revOpen.ACP.Totals.Effort.Total.OpenTurns = 1
+	revOpen.ACP.Totals.Reliability.OpenTurns = 1
+
+	dOpen := RequestAcceptanceDetail{
+		RequestID: testDoneReqID, ProjectName: "Альфа", Loaded: true,
+		Metrics: &mOpen, Reviews: &revOpen,
+		CardsLoaded: true, TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	if !dOpen.finalPending() {
+		t.Fatal("expected finalPending=true while closing coordinator ACP turn is open")
+	}
+	if isSettledDoneAcceptance(dOpen) {
+		t.Fatal("must not cache done acceptance while closing coordinator ACP turn is open")
+	}
+	outOpen, styleOpen := formatFinalRevmuxOutcome(&dOpen, &revOpen, false, "")
+	if styleOpen != ansiGreen || !strings.Contains(outOpen, "пройден (раунд 1 из 1, профиль hybrid-final, блок. замечаний: 0)") || strings.Contains(outOpen, "запрос не завершён") {
+		t.Fatalf("coherent done with open closing ACP turn must confirm passed final revmux: style=%q text=%q", styleOpen, outOpen)
+	}
+	flatOpen := renderAcceptanceFlat(&dOpen, now)
+	assertFlatContainsAll(t, "done-open-closing-turn", flatOpen, []string{
+		"Итоговые данные ещё подтверждаются. Обновить вручную — r.",
+		"Итоговый revmux: пройден (раунд 1 из 1, профиль hybrid-final, блок. замечаний: 0)",
+		"автономная приёмка не подтверждена",
+	})
+	assertFlatForbidsAll(t, "done-open-closing-turn", flatOpen, []string{"запрос не завершён"})
+
+	// Stale done snapshot must stay yellow (never green).
+	dStale := dOpen
+	dStale.MetricsStale = true
+	if _, st := formatFinalRevmuxOutcome(&dStale, &revOpen, false, ""); st != ansiYellow {
+		t.Fatalf("stale metrics on done must keep yellow style, got %q", st)
+	}
+	if _, st := formatFinalRevmuxOutcome(&dOpen, &revOpen, true, ""); st != ansiYellow {
+		t.Fatalf("stale reviews on done must keep yellow style, got %q", st)
+	}
+
+	// State mismatch (stats reviews=done vs stats request=in_progress) must NOT confirm passed revmux.
+	mMismatch := makeValidAcceptanceMetrics(testDoneReqID, "in_progress", t3)
+	mMismatch.Cards[0].CompletedAt = strPtr(t1)
+	dMismatch := dOpen
+	dMismatch.Metrics = &mMismatch
+	outMis, styleMis := formatFinalRevmuxOutcome(&dMismatch, &revOpen, false, "")
+	if styleMis == ansiGreen || !strings.Contains(outMis, "расходятся по состоянию запроса") {
+		t.Fatalf("state mismatch must not confirm passed revmux: style=%q text=%q", styleMis, outMis)
+	}
+
+	// Once closing ACP turn finishes, finalPending clears and acceptance settles for caching.
+	mSettled := makeValidAcceptanceMetrics(testDoneReqID, "done", t3)
+	mSettled.Cards[0].CompletedAt = strPtr(t1)
+	revSettled := makeValidAcceptanceReviews(testDoneReqID, "done", t3, true, []store.RequestReviewRoundMetrics{passedRound})
+	dSettled := RequestAcceptanceDetail{
+		RequestID: testDoneReqID, ProjectName: "Альфа", Loaded: true,
+		Metrics: &mSettled, Reviews: &revSettled,
+		CardsLoaded: true, TransitionsLoaded: true, DecisionsLoaded: true,
+	}
+	if dSettled.finalPending() || !isSettledDoneAcceptance(dSettled) {
+		t.Fatalf("settled done acceptance must clear finalPending and allow caching: pending=%v settled=%v",
+			dSettled.finalPending(), isSettledDoneAcceptance(dSettled))
+	}
+	outSet, styleSet := formatFinalRevmuxOutcome(&dSettled, &revSettled, false, "")
+	if styleSet != ansiGreen || !strings.Contains(outSet, "пройден (раунд 1 из 1, профиль hybrid-final, блок. замечаний: 0)") {
+		t.Fatalf("settled done acceptance must confirm passed revmux: style=%q text=%q", styleSet, outSet)
+	}
 }
 
 // TestRequestAcceptanceNarrowScreenSanitizationAndRedaction protects against the
@@ -1006,15 +1092,16 @@ func TestRequestAcceptanceNarrowScreenSanitizationAndRedaction(t *testing.T) {
 }
 
 type acceptanceRunnerFixture struct {
-	liveReqState atomic.Value
-	hasExtComp   atomic.Bool
-	reqStatsHits atomic.Int32
-	revStatsHits atomic.Int32
-	cardsHits    atomic.Int32
-	transHits    atomic.Int32
-	decHits      atomic.Int32
-	sha40        string
-	asOf         string
+	liveReqState    atomic.Value
+	hasExtComp      atomic.Bool
+	closingTurnOpen atomic.Bool
+	reqStatsHits    atomic.Int32
+	revStatsHits    atomic.Int32
+	cardsHits       atomic.Int32
+	transHits       atomic.Int32
+	decHits         atomic.Int32
+	sha40           string
+	asOf            string
 }
 
 func newAcceptanceRunnerServer(f *acceptanceRunnerFixture) *httptest.Server {
@@ -1076,6 +1163,14 @@ func newAcceptanceRunnerServer(f *acceptanceRunnerFixture) *httptest.Server {
 					Participant: domain.Coordinator, Role: domain.Coordinator,
 					RequestState: "in_progress", Blocker: store.LiveBlocker{Kind: "review_failed"},
 				}}
+			} else if f.closingTurnOpen.Load() {
+				m.Live.Running = []store.LiveRunningItem{{
+					ProjectID: testProjID, RequestID: testLiveReqID,
+					Participant: domain.Coordinator, Role: domain.Coordinator,
+					RequestState: "done", TurnPhase: "running",
+				}}
+				m.Effort.Total.OpenTurns = 1
+				m.Reliability.OpenTurns = 1
 			}
 			if f.hasExtComp.Load() {
 				m.ExternalCompletion = &domain.ExternalCompletion{
@@ -1087,11 +1182,16 @@ func newAcceptanceRunnerServer(f *acceptanceRunnerFixture) *httptest.Server {
 			_ = json.NewEncoder(w).Encode(m)
 		case "/v1/stats/requests/" + testLiveReqID + "/reviews":
 			f.revStatsHits.Add(1)
-			_ = json.NewEncoder(w).Encode(makeValidAcceptanceReviews(testLiveReqID, st, f.asOf, true, []store.RequestReviewRoundMetrics{{
+			rev := makeValidAcceptanceReviews(testLiveReqID, st, f.asOf, true, []store.RequestReviewRoundMetrics{{
 				ReviewID: "88888888-8888-4888-8888-888888888888", Round: 1, Cycle: 1, Profile: "hybrid",
 				State: domain.RequestReviewPassed, GatePassed: ptrBool(true), GatingCount: ptrInt(0),
 				Revmux: domain.RequestReviewTelemetry{Status: domain.RequestReviewTelemetryComplete},
-			}}))
+			}})
+			if st == "done" && f.closingTurnOpen.Load() {
+				rev.ACP.Totals.Effort.Total.OpenTurns = 1
+				rev.ACP.Totals.Reliability.OpenTurns = 1
+			}
+			_ = json.NewEncoder(w).Encode(rev)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1110,16 +1210,41 @@ func waitAcceptanceScreen(t *testing.T, screen *fakeScreen, label string, pred f
 	t.Fatalf("timed out waiting for %s; last frame:\n%s", label, screen.lastFrame())
 }
 
-func verifyAcceptanceSettledCacheAndManualRefresh(t *testing.T, f *acceptanceRunnerFixture, screen *fakeScreen, keys chan<- Key) {
+func verifyAcceptanceDoneOpenClosingTurn(t *testing.T, f *acceptanceRunnerFixture, screen *fakeScreen) {
 	t.Helper()
-	// Settle as done WITHOUT external_completion first -> must stop background polling.
+	// First transition to done while coordinator's closing ACP turn is still open:
+	// final revmux verdict must already show confirmed "пройден" (never "запрос не завершён"),
+	// while the settling warning stays visible and live polling continues until OpenTurns reaches 0.
 	f.hasExtComp.Store(false)
+	f.closingTurnOpen.Store(true)
 	f.liveReqState.Store("done")
+	waitAcceptanceScreen(t, screen, "done acceptance with open closing ACP turn", func(fr string) bool {
+		return strings.Contains(fr, "ПРИЁМКА И ПОМОЩЬ") &&
+			strings.Contains(fr, "Состояние в Artel: завершён") &&
+			strings.Contains(fr, "Итоговый revmux: пройден (раунд 1 из 1, профиль hybrid, блок. замечаний: 0)") &&
+			strings.Contains(fr, "Итоговые данные ещё подтверждаются") &&
+			!strings.Contains(fr, "запрос не завершён")
+	})
+	reqDuringOpen := f.reqStatsHits.Load()
+	revDuringOpen := f.revStatsHits.Load()
+	time.Sleep(180 * time.Millisecond)
+	if f.reqStatsHits.Load() <= reqDuringOpen || f.revStatsHits.Load() <= revDuringOpen {
+		t.Fatalf("done acceptance with open closing ACP turn must keep polling until settled: req %d->%d rev %d->%d",
+			reqDuringOpen, f.reqStatsHits.Load(), revDuringOpen, f.revStatsHits.Load())
+	}
+	f.closingTurnOpen.Store(false)
 	waitAcceptanceScreen(t, screen, "settled done acceptance without external_completion", func(fr string) bool {
 		return strings.Contains(fr, "ПРИЁМКА И ПОМОЩЬ") &&
 			strings.Contains(fr, "Состояние в Artel: завершён") &&
+			strings.Contains(fr, "Итоговый revmux: пройден (раунд 1 из 1, профиль hybrid, блок. замечаний: 0)") &&
+			!strings.Contains(fr, "Итоговые данные ещё подтверждаются") &&
 			strings.Contains(fr, "Статус записи: не зарегистрирована")
 	})
+}
+
+func verifyAcceptanceSettledCacheAndManualRefresh(t *testing.T, f *acceptanceRunnerFixture, screen *fakeScreen, keys chan<- Key) {
+	t.Helper()
+	verifyAcceptanceDoneOpenClosingTurn(t, f, screen)
 	time.Sleep(80 * time.Millisecond)
 	settledReq := f.reqStatsHits.Load()
 	settledRev := f.revStatsHits.Load()
