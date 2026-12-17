@@ -767,9 +767,102 @@ func cardHasDirectedWakeAt(reqID, cardID string, ds metricsDataset, at time.Time
 	return false
 }
 
+func cardDependsOnAtRow(c loadedCard, trs []loadedTransition, rowCutoff int64) []string {
+	for _, tr := range trs {
+		if tr.HasPreviousDeps && tr.RowID >= rowCutoff {
+			return tr.PreviousDependsOn
+		}
+	}
+	return c.DependsOn
+}
+
+func cardDepsDoneAtRow(c loadedCard, ds metricsDataset, rowCutoff int64, evalTime time.Time) bool {
+	for _, depID := range cardDependsOnAtRow(c, ds.transitions[c.ID], rowCutoff) {
+		dep, ok := ds.cardByID[depID]
+		if !ok {
+			return false
+		}
+		state, existed, known := cardStateAtTransition(dep, ds, rowCutoff, evalTime)
+		if !known || !existed || state != "done" {
+			return false
+		}
+	}
+	return true
+}
+
+func cardHasOpenOwnerDecisionAt(reqID string, ds metricsDataset, at time.Time) bool {
+	for _, d := range ds.decisions[reqID] {
+		if d.CreatedAt.After(at) {
+			continue
+		}
+		if !d.Answered || d.AnsweredAt == nil || d.AnsweredAt.After(at) {
+			return true
+		}
+	}
+	return false
+}
+
+func coordinatorDoneFallbackEvalPoint(reqID string, tr loadedTransition, ds metricsDataset) (int64, time.Time) {
+	evalRowID := tr.RowID
+	evalTime := tr.CreatedAt
+	for _, t := range ds.turns {
+		if t.RequestID != reqID || t.Participant != domain.Coordinator || t.PromptStartedAt == nil {
+			continue
+		}
+		end := t.EndedAt
+		if end == nil {
+			end = t.ReconciledAt
+		}
+		if end == nil || tr.CreatedAt.Before(*t.PromptStartedAt) || tr.CreatedAt.After(*end) {
+			continue
+		}
+		evalTime = *end
+		for _, c := range ds.cardsByReq[reqID] {
+			for _, other := range ds.transitions[c.ID] {
+				if other.RowID > evalRowID && !other.CreatedAt.After(evalTime) {
+					evalRowID = other.RowID
+				}
+			}
+		}
+		break
+	}
+	return evalRowID, evalTime
+}
+
+func coordinatorDoneConsultationFallbackWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
+	evalRowID, evalTime := coordinatorDoneFallbackEvalPoint(reqID, tr, ds)
+	if cardHasOpenOwnerDecisionAt(reqID, ds, evalTime) {
+		return false
+	}
+	rowCutoff := evalRowID + 1
+	hasPending := false
+	for _, c := range ds.cardsByReq[reqID] {
+		state, existed, known := cardStateAtTransition(c, ds, rowCutoff, evalTime)
+		if !known {
+			return false
+		}
+		if !existed || state == "done" {
+			continue
+		}
+		if state == "review" || state == "testing" || state == "pull_request" || state == "release" {
+			return true
+		}
+		pending := cardConsultationPendingAtTransition(c, ds, rowCutoff)
+		if pending {
+			hasPending = true
+		}
+		if cardHasDirectedWakeAt(reqID, c.ID, ds, evalTime) {
+			return false
+		}
+		if isDeveloperWorkStage(state) && !pending && cardDepsDoneAtRow(c, ds, rowCutoff, evalTime) {
+			return false
+		}
+	}
+	return hasPending
+}
+
 func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) bool {
 	allDone := true
-	allRemainingUnaddressedPending := true
 	for _, c := range ds.cardsByReq[reqID] {
 		if c.ID == tr.CardID {
 			continue
@@ -777,7 +870,6 @@ func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) b
 		state, existed, known := cardStateAtTransition(c, ds, tr.RowID, tr.CreatedAt)
 		if !known {
 			allDone = false
-			allRemainingUnaddressedPending = false
 			continue
 		}
 		if !existed {
@@ -788,12 +880,12 @@ func coordinatorDoneWoke(reqID string, tr loadedTransition, ds metricsDataset) b
 		}
 		if state != "done" {
 			allDone = false
-			if !cardConsultationPendingAtTransition(c, ds, tr.RowID) || cardHasDirectedWakeAt(reqID, c.ID, ds, tr.CreatedAt) {
-				allRemainingUnaddressedPending = false
-			}
 		}
 	}
-	return allDone || allRemainingUnaddressedPending
+	if allDone {
+		return true
+	}
+	return coordinatorDoneConsultationFallbackWoke(reqID, tr, ds)
 }
 
 func earliestCoordinatorWorkWake(req loadedRequest, ds metricsDataset, consumedAt *time.Time, asOf time.Time) (time.Time, bool) {

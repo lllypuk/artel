@@ -411,6 +411,38 @@ func (t *requestTx) wakeRecipient(recipient, messageID string) error {
 	return err
 }
 
+func needsCoordinatorDoneConsultationFallbackWakeTx(ctx context.Context, tx *sql.Tx, requestID string) (bool, error) {
+	var need bool
+	err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state')='in_progress')
+ AND NOT EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=? AND blocked.phase='blocked')
+ AND NOT EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=? AND rv.state IN ('pending','running'))
+ AND NOT EXISTS(SELECT 1 FROM request_decisions d WHERE d.request_id=? AND json_extract(d.record,'$.choice')='')
+ AND NOT EXISTS(
+  SELECT 1 FROM acp_assignments coord
+  WHERE coord.request_id=? AND coord.participant='coordinator' AND (coord.directed=1 OR coord.wake>coord.consumed)
+ )
+ AND EXISTS(
+  SELECT 1 FROM request_cards c
+  WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done' AND `+cardConsultationPending+`
+ )
+ AND NOT EXISTS(
+  SELECT 1 FROM request_cards c
+  JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
+  WHERE c.request_id=? AND a.phase='idle'
+   AND (
+    a.directed=1
+    OR (
+     a.wake>a.consumed
+     AND json_extract(c.record,'$.state') IN ('planned','development')
+     AND NOT (`+cardConsultationPending+`)
+     AND `+dependenciesReady+`
+    )
+   )
+ )`, requestID, requestID, requestID, requestID, requestID, requestID, requestID).Scan(&need)
+	return need, err
+}
+
 func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 	switch {
 	case t.Action == "add-card":
@@ -426,21 +458,31 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 		var needsReview bool
 		err := t.tx.QueryRowContext(t.ctx, `SELECT
  NOT EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')!='done')
- OR EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state') IN ('review','testing','pull_request','release'))
- OR (
-  EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state')!='done')
-  AND NOT EXISTS(
-   SELECT 1 FROM request_cards c
-   LEFT JOIN acp_assignments a ON a.request_id=c.request_id AND a.participant=c.id
-   WHERE c.request_id=? AND json_extract(c.record,'$.state')!='done'
-    AND (NOT (`+cardConsultationPending+`) OR coalesce(a.directed,0)=1)
-  )
- )`, t.RequestID, t.RequestID, t.RequestID, t.RequestID).Scan(&needsReview)
+ OR EXISTS(SELECT 1 FROM request_cards WHERE request_id=? AND json_extract(record,'$.state') IN ('review','testing','pull_request','release'))`,
+			t.RequestID, t.RequestID).Scan(&needsReview)
 		if err != nil {
 			return "", err
 		}
 		if needsReview {
 			return domain.Coordinator, nil
+		}
+		// Inside an active coordinator turn, defer the consultation fallback wake to
+		// FinishACPWithObservation so later actions in the same turn (such as messaging
+		// the pending card or adding/approving runnable work) suppress any premature wake.
+		var coordRunning bool
+		if err := t.tx.QueryRowContext(t.ctx,
+			"SELECT EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND participant='coordinator' AND phase='running')",
+			t.RequestID).Scan(&coordRunning); err != nil {
+			return "", err
+		}
+		if !coordRunning {
+			needFallback, err := needsCoordinatorDoneConsultationFallbackWakeTx(t.ctx, t.tx, t.RequestID)
+			if err != nil {
+				return "", err
+			}
+			if needFallback {
+				return domain.Coordinator, nil
+			}
 		}
 	}
 	return "", nil
@@ -710,6 +752,18 @@ func updateACPAssignmentAfterFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAss
 	}
 }
 
+func maybeApplyCoordinatorDoneConsultationFallbackWakeTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, row acpAssignmentFinishRow, tr acpFinishTransition) error {
+	if a.Participant != domain.Coordinator || row.phase != "running" || tr.next != "idle" || row.handedOff != 2 {
+		return nil
+	}
+	needFallback, err := needsCoordinatorDoneConsultationFallbackWakeTx(ctx, tx, a.RequestID)
+	if err != nil || !needFallback {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE acp_assignments SET wake=wake+1 WHERE request_id=? AND participant='coordinator'", a.RequestID)
+	return err
+}
+
 // FinishACPWithObservation finishes or reconciles an ACP assignment and
 // persists the turn outcome, timing, and reported usage.
 func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, setupReason string, obs ACPTurnFinish) error {
@@ -751,6 +805,9 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		}
 	}
 	if err := updateACPAssignmentAfterFinishTx(ctx, tx, a, row, tr); err != nil {
+		return err
+	}
+	if err := maybeApplyCoordinatorDoneConsultationFallbackWakeTx(ctx, tx, a, row, tr); err != nil {
 		return err
 	}
 	return tx.Commit()

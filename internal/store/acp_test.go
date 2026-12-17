@@ -652,3 +652,150 @@ func TestACPPendingConsultationIdleNotQueuedInOverviewAndMetrics(t *testing.T) {
 		t.Fatalf("expected no queued assignments in RequestMetrics for non-directed pending consultation card, got %+v", rm.Live.Queued)
 	}
 }
+
+func submitDirectCardToReview(b workBoard, r, cardID, rev string) {
+	b.Helper()
+	d := b.start(r, cardID)
+	b.act(r, cardID, cardID, "move", RequestInput{State: "development", ExpectedVersion: 1})
+	b.act(r, cardID, cardID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: rev})
+	b.end(d)
+}
+
+func claimNextParticipant(t *testing.T, b workBoard, wantReq, wantParticipant string) *ACPAssignment {
+	t.Helper()
+	work, err := b.ClaimProjectWork(t.Context(), b.project, ProjectWorkClaimOptions{MaxConcurrent: 1})
+	if err != nil || work == nil || work.Assignment == nil {
+		t.Fatalf("expected claimed work for %s/%s, got %+v err=%v", wantReq, wantParticipant, work, err)
+	}
+	a := work.Assignment
+	if a.RequestID != wantReq || a.Participant != wantParticipant {
+		t.Fatalf("claimed %s/%s, want %s/%s", a.RequestID, a.Participant, wantReq, wantParticipant)
+	}
+	if err := b.StartACPPrompt(t.Context(), a, uuid.NewV4().String(), "test-profile"); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func TestACPDoneFallbackWakeWithDependentFollowerAndSameTurnHandoffOrders(t *testing.T) {
+	// Case 1 (bugs+impl-1): A (direct), B (unaddressed pending), C (planned depending on B).
+	// After done A, C cannot start and B has no directed wake -> coordinator MUST wake via ClaimProjectWork & metrics.
+	b1 := board(t)
+	r1 := b1.create()
+	coord := b1.start(r1, "coordinator")
+	b1.act(r1, "coordinator", "", "start", RequestInput{})
+	cA1 := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "A1 direct"})
+	cB1 := b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "B1 pending", Consultation: true})
+	b1.act(r1, "coordinator", "", "add-card", RequestInput{Title: "C1 depends on B1", DependsOn: []string{cB1}})
+	b1.end(coord)
+
+	submitDirectCardToReview(b1, r1, cA1, strings.Repeat("1", 40))
+	coord = b1.start(r1, "coordinator")
+	b1.act(r1, "coordinator", cA1, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A1 done"})
+	b1.end(coord)
+
+	rm1, err := b1.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r1, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm1.Live.Queued) != 1 || rm1.Live.Queued[0].Participant != domain.Coordinator || rm1.Live.Queued[0].QueuedSince == nil {
+		t.Fatalf("case 1: expected coordinator fallback wake with QueuedSince, got %+v", rm1.Live.Queued)
+	}
+	next1 := claimNextParticipant(t, b1, r1, domain.Coordinator)
+	b1.act(r1, "coordinator", "", "message", RequestInput{Recipient: cB1, Text: "consult B1 now"})
+	b1.end(next1)
+
+	// Case 2 (bugs+impl-1 contrast): A (direct), B (unaddressed pending), C (planned depending on A).
+	// Finishing A unlocks C -> ClaimProjectWork MUST select C (no coordinator fallback wake).
+	b2 := board(t)
+	r2 := b2.create()
+	coord2 := b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", "", "start", RequestInput{})
+	cA2 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "A2 direct"})
+	b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "B2 pending", Consultation: true})
+	cC2 := b2.act(r2, "coordinator", "", "add-card", RequestInput{Title: "C2 depends on A2", DependsOn: []string{cA2}})
+	b2.end(coord2)
+
+	submitDirectCardToReview(b2, r2, cA2, strings.Repeat("2", 40))
+	coord2 = b2.start(r2, "coordinator")
+	b2.act(r2, "coordinator", cA2, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A2 done unlocks C2"})
+	b2.end(coord2)
+
+	rm2, err := b2.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r2, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm2.Live.Queued) != 1 || rm2.Live.Queued[0].Participant != cC2 || rm2.Live.Queued[0].QueuedSince == nil {
+		t.Fatalf("case 2: expected only unlocked C2 queued, got %+v", rm2.Live.Queued)
+	}
+	claimNextParticipant(t, b2, r2, cC2)
+
+	// Case 3 (adversarial-2 reverse order): done A -> message B in the SAME coordinator turn.
+	// ClaimProjectWork MUST select B (never prematurely waking coordinator ahead of B).
+	b3 := board(t)
+	r3 := b3.create()
+	coord3 := b3.start(r3, "coordinator")
+	b3.act(r3, "coordinator", "", "start", RequestInput{})
+	cA3 := b3.act(r3, "coordinator", "", "add-card", RequestInput{Title: "A3 direct"})
+	cB3 := b3.act(r3, "coordinator", "", "add-card", RequestInput{Title: "B3 pending", Consultation: true})
+	b3.end(coord3)
+
+	submitDirectCardToReview(b3, r3, cA3, strings.Repeat("3", 40))
+	coord3 = b3.start(r3, "coordinator")
+	b3.act(r3, "coordinator", cA3, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A3 done first"})
+	b3.act(r3, "coordinator", "", "message", RequestInput{Recipient: cB3, Text: "consult B3 after done A3"})
+	b3.end(coord3)
+
+	rm3, err := b3.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r3, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm3.Live.Queued) != 1 || rm3.Live.Queued[0].Participant != cB3 || rm3.Live.Queued[0].QueueReason != "directed_message" {
+		t.Fatalf("case 3: expected only directed B3 queued after done->message, got %+v", rm3.Live.Queued)
+	}
+	claimNextParticipant(t, b3, r3, cB3)
+
+	// Case 4 (adversarial-2 new runnable card after done): done A -> add-card D in the SAME coordinator turn.
+	// ClaimProjectWork MUST select D (no spurious coordinator fallback wake).
+	b4 := board(t)
+	r4 := b4.create()
+	coord4 := b4.start(r4, "coordinator")
+	b4.act(r4, "coordinator", "", "start", RequestInput{})
+	cA4 := b4.act(r4, "coordinator", "", "add-card", RequestInput{Title: "A4 direct"})
+	b4.act(r4, "coordinator", "", "add-card", RequestInput{Title: "B4 pending", Consultation: true})
+	b4.end(coord4)
+
+	submitDirectCardToReview(b4, r4, cA4, strings.Repeat("4", 40))
+	coord4 = b4.start(r4, "coordinator")
+	b4.act(r4, "coordinator", cA4, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A4 done"})
+	cD4 := b4.act(r4, "coordinator", "", "add-card", RequestInput{Title: "D4 new runnable card"})
+	b4.end(coord4)
+
+	rm4, err := b4.RequestMetrics(t.Context(), RequestMetricsQuery{RequestID: r4, Period: MetricsPeriod{AsOf: time.Now().UTC().Add(time.Second)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rm4.Live.Queued) != 1 || rm4.Live.Queued[0].Participant != cD4 {
+		t.Fatalf("case 4: expected only new runnable D4 queued after done->add-card, got %+v", rm4.Live.Queued)
+	}
+	claimNextParticipant(t, b4, r4, cD4)
+
+	// Case 5 (crash recovery): daemon restarts after done A (handed_off=2) before FinishACP ->
+	// RecoverACP reconciles to idle and applies fallback wake when only B (pending) + C (depends on B) remain.
+	b5 := board(t)
+	r5 := b5.create()
+	coord5 := b5.start(r5, "coordinator")
+	b5.act(r5, "coordinator", "", "start", RequestInput{})
+	cA5 := b5.act(r5, "coordinator", "", "add-card", RequestInput{Title: "A5 direct"})
+	cB5 := b5.act(r5, "coordinator", "", "add-card", RequestInput{Title: "B5 pending", Consultation: true})
+	b5.act(r5, "coordinator", "", "add-card", RequestInput{Title: "C5 depends on B5", DependsOn: []string{cB5}})
+	b5.end(coord5)
+
+	submitDirectCardToReview(b5, r5, cA5, strings.Repeat("5", 40))
+	_ = b5.start(r5, "coordinator")
+	b5.act(r5, "coordinator", cA5, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "A5 done before crash"})
+	if err := b5.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	claimNextParticipant(t, b5, r5, domain.Coordinator)
+}
