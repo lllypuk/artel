@@ -417,6 +417,53 @@ requests message --request "$REQUEST" --recipient "$PARTICIPANT" \
   --text "Verified local commit $REV exists. Review it before taking further action."
 ```
 
+### Owner approval and dependent requests (Epic 16, stage 2A)
+
+Use the isolated owner shell and registered project above. The brief records intent at version zero. Preparing a proposal and approving it are separate owner actions. Neither the brief nor an unapproved first proposal creates implementation requests.
+
+```sh
+epic_goal() {
+  "$ARTELCTL" epic-goals "$@" --project "$PROJECT" \
+    --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+}
+GOAL=$(epic_goal create --brief "Revoke access in open sessions" --epic-key live-roles | jq -er .id)
+cat > "$ARTEL_TMP/proposal.json" <<'JSON'
+{
+  "expected_version": 0,
+  "goal": "An existing session loses access on its next request after a role change",
+  "boundaries": ["Local Git revision only", "Preserve the session API"],
+  "criteria": [
+    {"id":"role","description":"Persist revocation","required":true,"check":"Read back the changed role"},
+    {"id":"access","description":"Deny the next operation","required":true,"check":"Reuse the open session and expect HTTP 403"}
+  ],
+  "delivery_scope": [
+    {"key":"roles","title":"Update role storage","criteria_ids":["role"]},
+    {"key":"cache","title":"Invalidate cached rights","criteria_ids":["access"],"depends_on":["roles"]}
+  ]
+}
+JSON
+epic_goal propose --goal "$GOAL" --file "$ARTEL_TMP/proposal.json"
+epic_goal show --goal "$GOAL" | jq '{goal,versions,decisions,requests,plans}'
+APPROVAL_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
+epic_goal decide --goal "$GOAL" --expected-version 1 --decision approved --request-id "$APPROVAL_KEY"
+```
+
+Retry the last command with the same key and inputs after a lost response, including after restarting the daemon. The receipt contains both request IDs. Only `roles` is eligible initially. Its current accepted result releases `cache`. Optional `epic_key` selects a discussion channel independently of these links.
+
+For a different decision, replace the approval command with one of the following. Each version takes one decision. To revisit it, propose a new version with the previous `current_version` as `expected_version`. Inspect the new version and its `diff` before deciding again.
+
+```sh
+epic_goal decide --goal "$GOAL" --expected-version 1 --decision changes_requested --comment "Cover existing sessions on replicas"
+epic_goal decide --goal "$GOAL" --expected-version 1 --decision deferred
+epic_goal decide --goal "$GOAL" --expected-version 1 --decision rejected
+```
+
+The owner HTTP resource is `/acp/v1/projects/{project}/epic-goals`. Use the owner bearer credential and a fresh UUID in `Idempotency-Key` for each distinct POST. POST a brief such as `{"brief":"Revoke access in open sessions"}` to the collection. POST the file above to `/{goal}/proposals`, GET `/{goal}` for history and POST `{"expected_version":1,"decision":"approved"}` to `/{goal}/decisions`. Assignment credentials cannot read or mutate these resources. Both roles can read their own effective `epic_work` through `requests show`.
+
+Each required criterion needs a check and at least one responsible item. Dependency keys must form an acyclic graph. Reordering lists retains approval. Changing shared boundaries or the overall goal suspends all items. Other condition changes suspend the affected items and their dependents. Suspended work has `epic_work.version` zero. A link exposes its effective `goal_version` when approved and its historical `result_version` when closed. A mismatched closed result stays in history and cannot release dependents or pass delivery checks. This stage does not automatically reopen closed requests. Saving a card plan freezes its request ID, plan version and effective conditions version without deciding the goal.
+
+**Research integration remains pending.** Stage 2A supports manual owner proposals. The kernel still needs to enqueue a separate research turn, pin the base SHA, run the isolated 2B executor and connect its trusted verifier to `Store.AcceptEpicResearch`. The verifier must return the checked proposal bound to the project, goal, expected version, turn UUID and base SHA. Missing or mismatched verification fails closed. No ordinary developer request is used for research and there is no HTTP verification flag.
+
 ### Epic decision channel between requests of one epic (Epic 15)
 
 The owner may attach an optional, immutable, project-scoped `--epic-key` (`[a-z0-9][a-z0-9._-]{0,127}`, separate from `--delivery-goal-id`) when creating a request. Epic membership is never inferred from branch names, goals, titles, or timestamps, and cannot be rebound later.

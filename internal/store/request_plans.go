@@ -178,6 +178,9 @@ func (s *Store) SaveRequestPlan(ctx context.Context, target RequestTarget, key s
 		Author:    t.Actor,
 		CreatedAt: t.now,
 	}
+	if t.request.EpicWork != nil {
+		plan.EpicGoalVersion = t.request.EpicWork.Version
+	}
 	body, err := json.Marshal(plan)
 	if err != nil {
 		return Result{}, err

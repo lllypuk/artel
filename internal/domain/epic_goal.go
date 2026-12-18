@@ -46,6 +46,7 @@ func ValidEpicGoalKey(key string) bool {
 
 // EpicGoalCriterion is one verifiable acceptance condition in an epic goal version.
 type EpicGoalCriterion struct {
+	Check       string `json:"check,omitempty"`
 	ID          string `json:"id"`
 	Description string `json:"description"`
 	Required    bool   `json:"required"`
@@ -53,6 +54,7 @@ type EpicGoalCriterion struct {
 
 // EpicGoalDeliveryItem identifies one deliverable unit in the epic delivery scope.
 type EpicGoalDeliveryItem struct {
+	DependsOn   []string `json:"depends_on,omitempty"`
 	Key         string   `json:"key"`
 	Title       string   `json:"title"`
 	Summary     string   `json:"summary,omitempty"`
@@ -62,6 +64,7 @@ type EpicGoalDeliveryItem struct {
 // EpicGoal is the project-scoped parent record grouping immutable condition
 // versions, owner decisions, and explicitly linked implementation requests.
 type EpicGoal struct {
+	Brief          string `json:"brief,omitempty"`
 	ID             string `json:"id"`
 	ProjectID      string `json:"project_id"`
 	EpicKey        string `json:"epic_key,omitempty"`
@@ -73,33 +76,38 @@ type EpicGoal struct {
 // delivery composition, and linked request bindings. Owner decisions bind to
 // its exact version number.
 type EpicGoalVersion struct {
-	GoalID        string                 `json:"goal_id"`
-	ProjectID     string                 `json:"project_id"`
-	Version       int64                  `json:"version"`
-	Goal          string                 `json:"goal"`
-	Criteria      []EpicGoalCriterion    `json:"criteria"`
-	Boundaries    []string               `json:"boundaries"`
-	DeliveryScope []EpicGoalDeliveryItem `json:"delivery_scope"`
-	Requests      []EpicGoalRequestLink  `json:"requests,omitempty"`
-	CreatedBy     string                 `json:"created_by"`
-	CreatedAt     string                 `json:"created_at"`
+	ResearchTurnID  string                 `json:"research_turn_id,omitempty"`
+	ResearchBaseSHA string                 `json:"research_base_sha,omitempty"`
+	Diff            *EpicProposalDiff      `json:"diff,omitempty"`
+	GoalID          string                 `json:"goal_id"`
+	ProjectID       string                 `json:"project_id"`
+	Version         int64                  `json:"version"`
+	Goal            string                 `json:"goal"`
+	Criteria        []EpicGoalCriterion    `json:"criteria"`
+	Boundaries      []string               `json:"boundaries"`
+	DeliveryScope   []EpicGoalDeliveryItem `json:"delivery_scope"`
+	Requests        []EpicGoalRequestLink  `json:"requests,omitempty"`
+	CreatedBy       string                 `json:"created_by"`
+	CreatedAt       string                 `json:"created_at"`
 }
 
 // EpicGoalDecision records an immutable owner decision for one exact goal version.
 type EpicGoalDecision struct {
-	ID          string               `json:"id"`
-	GoalID      string               `json:"goal_id"`
-	ProjectID   string               `json:"project_id"`
-	GoalVersion int64                `json:"goal_version"`
-	Decision    EpicGoalDecisionKind `json:"decision"`
-	Actor       string               `json:"actor"`
-	Comment     string               `json:"comment,omitempty"`
-	CreatedAt   string               `json:"created_at"`
+	Requests    []EpicGoalRequestLink `json:"requests,omitempty"`
+	ID          string                `json:"id"`
+	GoalID      string                `json:"goal_id"`
+	ProjectID   string                `json:"project_id"`
+	GoalVersion int64                 `json:"goal_version"`
+	Decision    EpicGoalDecisionKind  `json:"decision"`
+	Actor       string                `json:"actor"`
+	Comment     string                `json:"comment,omitempty"`
+	CreatedAt   string                `json:"created_at"`
 }
 
 // EpicGoalRequestLink explicitly binds one implementation work request to an
 // epic goal delivery scope item in the same project.
 type EpicGoalRequestLink struct {
+	ResultVersion   int64  `json:"result_version,omitempty"`
 	GoalID          string `json:"goal_id"`
 	ProjectID       string `json:"project_id"`
 	RequestID       string `json:"request_id"`
@@ -111,6 +119,7 @@ type EpicGoalRequestLink struct {
 // EpicGoalView returns the goal together with its full immutable version,
 // decision, and request-link history.
 type EpicGoalView struct {
+	Plans     []EpicPlanRef         `json:"plans,omitempty"`
 	Goal      EpicGoal              `json:"goal"`
 	Versions  []EpicGoalVersion     `json:"versions"`
 	Decisions []EpicGoalDecision    `json:"decisions"`

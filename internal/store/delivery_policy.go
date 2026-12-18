@@ -966,6 +966,11 @@ func validateRevisionDeliveryPreconditionsTx(
 	if req.State != "done" || req.Result == nil || !validRevision(req.Result.Revision) {
 		return RevisionDeliveryPlan{}, domain.Conflict("request has no closed verified result")
 	}
+	if req.EpicWork != nil {
+		if _, err := checkRequestEpicGoalApprovedTx(ctx, tx, req.ID); err != nil {
+			return RevisionDeliveryPlan{}, err
+		}
+	}
 	if req.Result.Revision != expectedRevision {
 		return RevisionDeliveryPlan{}, domain.Conflict("requested revision does not match closed verified result")
 	}

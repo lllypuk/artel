@@ -87,6 +87,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountProjects(mux, s, cfg.readiness)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
+	mountEpicGoals(mux, s)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)

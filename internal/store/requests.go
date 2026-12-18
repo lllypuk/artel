@@ -794,6 +794,9 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	t.request.ReviewRequired = required
 	t.request.Workspace = ws
 	t.request.Result = &domain.RequestResult{Cards: cards, Revision: in.Revision, Verification: in.Verification, Summary: in.Summary, Author: t.Actor, CreatedAt: t.now}
+	if t.request.EpicWork != nil {
+		t.request.Result.EpicGoalVersion = t.request.EpicWork.Version
+	}
 	if err := t.write("UPDATE work_requests SET record=? WHERE id=?", t.request, t.RequestID); err != nil {
 		return nil, err
 	}

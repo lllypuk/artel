@@ -1326,6 +1326,12 @@ func evaluateDoneMemberTx(
 	ws RequestWorkspace,
 	hasWS bool,
 ) (readiness, blockedReason string, reviewSatisfied bool, reviewID string, err error) {
+	if req.EpicWork != nil {
+		st, e := loadRequestEpicGoalStateTx(ctx, tx, req.ID)
+		if e != nil || !st.Approved {
+			return domain.DeliveryMemberReadinessBlocked, "stale_epic_result", false, "", e
+		}
+	}
 	if req.Result == nil || !validRevision(req.Result.Revision) {
 		return domain.DeliveryMemberReadinessBlocked, "missing_verified_result", false, "", nil
 	}
