@@ -550,6 +550,18 @@ exit 0
 	mustSymlink(t, loopB, loopA)
 	mustSymlink(t, loopA, loopB)
 
+	// 5) ENOTDIR broken symlink targets to an external passing script must fail with ErrDeliveryCheckLaunch.
+	regularFile := filepath.Join(outsideDir, "plain-file")
+	if err := os.WriteFile(regularFile, []byte("not-a-dir\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brokenTrailingSlash := filepath.Join(outsideDir, "broken-slash.sh")
+	mustSymlink(t, externalWithMarker+"/", brokenTrailingSlash)
+	brokenTrailingDot := filepath.Join(outsideDir, "broken-dot.sh")
+	mustSymlink(t, filepath.Base(externalWithMarker)+"/.", brokenTrailingDot)
+	brokenDotDotAfterFile := filepath.Join(outsideDir, "broken-dotdot-file.sh")
+	mustSymlink(t, "plain-file/../"+filepath.Base(externalWithMarker), brokenDotDotAfterFile)
+
 	t.Setenv("TMPDIR", "relative-daemon-tmpdir")
 
 	projectID := uuid.NewV4().String()
@@ -566,6 +578,9 @@ exit 0
 				"via_project_dir":  {Command: []string{filepath.Join(extDirToProject, "check.sh")}},
 				"via_dotdot":       {Command: []string{extBounceViaProject}},
 				"symlink_loop":     {Command: []string{loopA}},
+				"enotdir_slash":    {Command: []string{brokenTrailingSlash}},
+				"enotdir_dot":      {Command: []string{brokenTrailingDot}},
+				"enotdir_file_up":  {Command: []string{brokenDotDotAfterFile}},
 			},
 		},
 	})
@@ -587,8 +602,14 @@ exit 0
 			t.Fatalf("case %s must never pass", name)
 		}
 	}
+	for _, name := range []string{"enotdir_slash", "enotdir_dot", "enotdir_file_up"} {
+		res, runErr := runner.RunNamedCheck(t.Context(), req, name)
+		if !errors.Is(runErr, app.ErrDeliveryCheckLaunch) || res.Passed {
+			t.Fatalf("case %s: expected ErrDeliveryCheckLaunch, got out=%+v err=%v", name, res, runErr)
+		}
+	}
 	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("intermediate project symlink chain executed external script; marker stat err=%v", statErr)
+		t.Fatalf("forbidden or ENOTDIR symlink chain executed external script; marker stat err=%v", statErr)
 	}
 
 	out, err := runner.RunChecks(t.Context(), req)

@@ -305,10 +305,13 @@ func checkExecutablePathBoundary(candidate string, protected []string) error {
 func splitRawPathComponents(p string) []string {
 	var parts []string
 	for seg := range strings.SplitSeq(p, "/") {
-		if seg == "" || seg == "." {
+		if seg == "" {
 			continue
 		}
 		parts = append(parts, seg)
+	}
+	if len(parts) > 0 && strings.HasSuffix(p, "/") {
+		parts = append(parts, ".")
 	}
 	return parts
 }
@@ -318,12 +321,19 @@ func resolveExecutablePathStepByStep(executable string, protected []string) (str
 		return "", domain.Conflict("delivery check executable path is unsafe")
 	}
 	resolved := "/"
+	resolvedIsDir := true
 	remaining := splitRawPathComponents(executable)
 	linksFollowed := 0
 
 	for len(remaining) > 0 {
 		part := remaining[0]
 		remaining = remaining[1:]
+		if !resolvedIsDir {
+			return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
+		}
+		if part == "." {
+			continue
+		}
 		if part == ".." {
 			resolved = filepath.Dir(resolved)
 			continue
@@ -338,6 +348,7 @@ func resolveExecutablePathStepByStep(executable string, protected []string) (str
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
 			resolved = next
+			resolvedIsDir = info.IsDir()
 			continue
 		}
 		linksFollowed++
@@ -353,6 +364,7 @@ func resolveExecutablePathStepByStep(executable string, protected []string) (str
 		}
 		if strings.HasPrefix(target, "/") {
 			resolved = "/"
+			resolvedIsDir = true
 		}
 		remaining = append(splitRawPathComponents(target), remaining...)
 	}
@@ -369,6 +381,10 @@ func resolveVerifiedCheckExecutable(executable string, protected []string) (stri
 	}
 	info, err := os.Lstat(stableExec)
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
+	}
+	origInfo, err := os.Stat(executable)
+	if err != nil || !os.SameFile(origInfo, info) {
 		return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
 	}
 	return stableExec, nil
