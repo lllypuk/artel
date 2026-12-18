@@ -6,6 +6,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 func TestResultsV4UpgradePreservesDomainAndRollsBackFailure(t *testing.T) {
@@ -172,5 +175,91 @@ func TestFailedMigrationRollsBackDDL(t *testing.T) {
 	}
 	if err := recovered.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func downgradeV28ToV27(t *testing.T, s *Store) {
+	t.Helper()
+	for _, stmt := range []string{
+		"DROP TABLE epic_goal_requests",
+		"DROP TABLE epic_goal_decisions",
+		"DROP TABLE epic_goal_versions",
+		"DROP TABLE epic_goals",
+		"ALTER TABLE acp_assignments DROP COLUMN approved_goal_id",
+		"ALTER TABLE acp_assignments DROP COLUMN approved_goal_version",
+		"ALTER TABLE acp_turns DROP COLUMN approved_goal_id",
+		"ALTER TABLE acp_turns DROP COLUMN approved_goal_version",
+		"ALTER TABLE request_cards DROP COLUMN submitted_goal_id",
+		"ALTER TABLE request_cards DROP COLUMN submitted_goal_version",
+		"ALTER TABLE request_reviews DROP COLUMN approved_goal_id",
+		"ALTER TABLE request_reviews DROP COLUMN approved_goal_version",
+		"PRAGMA user_version=27",
+	} {
+		if _, err := s.db.ExecContext(t.Context(), stmt); err != nil {
+			t.Fatalf("downgrade to v27 (%s): %v", stmt, err)
+		}
+	}
+}
+
+func TestEpicGoalsV27UpgradePreservesRequestsAndRollsBackFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v27.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := seed(t, s)
+	reqID := createStoreRequest(t, s, p.ID, "Existing v27 request")
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	card := mustAddStoreCard(t, s, reqID, "", "Existing card", nil)
+	downgradeV28ToV27(t, s)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject DDL failure into v28 migration and verify atomic rollback.
+	original := epicGoalsSchema
+	epicGoalsSchema = original + "\nTHIS IS AN INJECTED V28 MIGRATION ERROR;"
+	bad, err := Open(t.Context(), path)
+	epicGoalsSchema = original
+	if err == nil {
+		_ = bad.Close()
+		t.Fatal("bad v28 migration succeeded")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version, epicTables, reqCount int
+	if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name IN ('epic_goals','epic_goal_versions','epic_goal_decisions','epic_goal_requests')").Scan(&epicTables); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM work_requests WHERE id=?", reqID).Scan(&reqCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if version != 27 || epicTables != 0 || reqCount != 1 {
+		t.Fatalf("partial v28 migration committed: version=%d epicTables=%d reqCount=%d", version, epicTables, reqCount)
+	}
+
+	// Clean upgrade to v28 preserves existing request/card and ordinary v3 behavior.
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = upgraded.Close() }()
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("expected schema v%d, got %d err=%v", schemaVersion, version, err)
+	}
+	if _, err := upgraded.MutateRequest(t.Context(), RequestTarget{RequestID: reqID, Actor: card.ID, CardID: card.ID, Action: "move"}, uuid.NewV4().String(), RequestInput{
+		State: "development", ExpectedVersion: 1,
+	}); err != nil {
+		t.Fatalf("existing v27 request must keep working after v28 upgrade: %v", err)
 	}
 }

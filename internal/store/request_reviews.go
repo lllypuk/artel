@@ -432,6 +432,13 @@ func (t *requestTx) validateRequestReview(in RequestInput, ws RequestWorkspace, 
 	if err != nil {
 		return domain.RequestReview{}, err
 	}
+	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	if err := checkAllCardsSubmissionEpicGoalTx(t.ctx, t.tx, t.RequestID, st); err != nil {
+		return domain.RequestReview{}, err
+	}
 	unresolved, err := t.hasUnresolvedDecisions()
 	if err != nil {
 		return domain.RequestReview{}, err
@@ -502,12 +509,35 @@ func (t *requestTx) requestReview(in RequestInput, guard *RequestCommitGuard) (d
 	if err != nil {
 		return domain.RequestReview{}, err
 	}
-	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO request_reviews(
+	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	hasGoalCols, err := hasColumn(t.ctx, t.tx, "request_reviews", "approved_goal_id")
+	if err != nil {
+		return domain.RequestReview{}, err
+	}
+	if hasGoalCols {
+		var goalID, goalVersion any
+		if st.Linked {
+			goalID = st.GoalID
+			goalVersion = st.ApprovedVersion
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO request_reviews(
+ id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,retry_of,claim,record,approved_goal_id,approved_goal_version
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?)`,
+			rv.ID, rv.RequestID, rv.Round, rv.Cycle, rv.RevmuxTask, rv.RevmuxRun, rv.Profile, string(rv.State),
+			rv.BaseRevision, rv.HeadRevision, string(cardsJSON), rv.Verification, rv.RetryOf, string(recordJSON), goalID, goalVersion); err != nil {
+			return domain.RequestReview{}, err
+		}
+	} else {
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO request_reviews(
  id,request_id,round,cycle,revmux_task,revmux_run,profile,state,base_revision,head_revision,cards_json,verification,retry_of,claim,record
 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'',?)`,
-		rv.ID, rv.RequestID, rv.Round, rv.Cycle, rv.RevmuxTask, rv.RevmuxRun, rv.Profile, string(rv.State),
-		rv.BaseRevision, rv.HeadRevision, string(cardsJSON), rv.Verification, rv.RetryOf, string(recordJSON)); err != nil {
-		return domain.RequestReview{}, err
+			rv.ID, rv.RequestID, rv.Round, rv.Cycle, rv.RevmuxTask, rv.RevmuxRun, rv.Profile, string(rv.State),
+			rv.BaseRevision, rv.HeadRevision, string(cardsJSON), rv.Verification, rv.RetryOf, string(recordJSON)); err != nil {
+			return domain.RequestReview{}, err
+		}
 	}
 	if err := supersedeReviewBlockNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededReviewSuperseded); err != nil {
 		return domain.RequestReview{}, err
@@ -574,7 +604,21 @@ func (t *requestTx) validateCloseReview(ws RequestWorkspace, hasWS bool, revisio
 	if err := json.Unmarshal(raw, &latest); err != nil {
 		return err
 	}
-	return reviewMatchesCloseTarget(latest, t.RequestID, ws.BaseRevision, revision, cards)
+	if err := reviewMatchesCloseTarget(latest, t.RequestID, ws.BaseRevision, revision, cards); err != nil {
+		return err
+	}
+	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	ok, err := checkReviewEpicGoalMatchesTx(t.ctx, t.tx, latest.ID, st)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return domain.Conflict("revmux review confirmation is stale for current approved epic goal version")
+	}
+	return nil
 }
 
 func insertReviewBlockedEventTx(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, requestID, projectID, now, reviewID string, state domain.RequestReviewState, participant string) error {
@@ -730,6 +774,7 @@ func loadReadyReviewCandidate(ctx context.Context, tx *sql.Tx, projectID string)
    AND json_extract(r.record,'$.state')='in_progress'
    AND rv.state='pending'
    AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+   AND `+requestEpicGoalApproved+`
    AND `+requestNoActiveExecutor+`
    AND `+projectActiveSlotsCount+` < 1
  ORDER BY q.last_turn, q.served, r.rowid, rv.round
@@ -756,7 +801,17 @@ func validatePendingReviewFreshness(ctx context.Context, tx *sql.Tx, rv domain.R
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", rv.RequestID).Scan(&unresolved); err != nil {
 		return RequestWorkspace{}, nil, "", err
 	}
+	st, err := loadRequestEpicGoalStateTx(ctx, tx, rv.RequestID)
+	if err != nil {
+		return RequestWorkspace{}, nil, "", err
+	}
+	goalMatches, err := checkReviewEpicGoalMatchesTx(ctx, tx, rv.ID, st)
+	if err != nil {
+		return RequestWorkspace{}, nil, "", err
+	}
 	switch {
+	case !goalMatches:
+		return ws, nil, "epic goal version changed before review execution", nil
 	case rv.Round > maxRounds:
 		return ws, nil, fmt.Sprintf("review round limit (%d) reached", maxRounds), nil
 	case !hasWS || ws.State != RequestWorkspaceReady || ws.BaseRevision != rv.BaseRevision:
@@ -895,7 +950,14 @@ func verifyPassedReviewStillValid(ctx context.Context, tx *sql.Tx, rv domain.Req
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM request_decisions WHERE request_id=? AND json_extract(record,'$.choice')='')", rv.RequestID).Scan(&unresolved); err != nil {
 		return false, err
 	}
-	return !unresolved, nil
+	if unresolved {
+		return false, nil
+	}
+	st, err := loadRequestEpicGoalStateTx(ctx, tx, rv.RequestID)
+	if err != nil {
+		return false, err
+	}
+	return checkReviewEpicGoalMatchesTx(ctx, tx, rv.ID, st)
 }
 
 func applyReviewOutcomeEffects(ctx context.Context, tx *sql.Tx, clients *domain.CallbackClientRegistry, rv *domain.RequestReview, maxRounds int, now string) error {

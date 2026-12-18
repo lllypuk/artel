@@ -89,7 +89,10 @@ var epicChannelSchema string
 //go:embed request_plans_schema.sql
 var requestPlansSchema string
 
-const schemaVersion = 27
+//go:embed epic_goals_schema.sql
+var epicGoalsSchema string
+
+const schemaVersion = 28
 
 type Store struct {
 	db                  *sql.DB
@@ -439,6 +442,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateRequestTransitionDependsOn,
 		migrateEpicChannel,
 		migrateRequestPlans,
+		migrateEpicGoals,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

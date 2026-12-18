@@ -539,6 +539,8 @@ func (t *requestTx) cardWake(v domain.RequestCard) (string, error) {
 
 type ACPAssignment struct {
 	ProjectID, RequestID, Participant, Workspace, Claim, Session, ProfileKey string
+	ApprovedGoalID                                                           string
+	ApprovedGoalVersion                                                      int64
 	SetupMissingModelRetries                                                 int
 	ClaimedAt, PromptStartedAt                                               time.Time
 }
@@ -552,6 +554,7 @@ const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.requ
  JOIN projects p ON p.id=r.project_id JOIN acp_request_queue q ON q.request_id=r.id
  LEFT JOIN request_cards c ON c.request_id=r.id AND c.id=a.participant
  WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state')!='done'
+ AND ` + requestEpicGoalApproved + `
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
  AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))
  AND (a.participant!='coordinator' OR NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id=r.id AND json_extract(d.record,'$.choice')=''))
@@ -593,7 +596,7 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
 	if err != nil {
 		return nil, err
 	}
-	if err = claimSelectedACPTx(ctx, tx, project, a, now, profileFn); err != nil {
+	if err = claimSelectedACPTx(ctx, tx, project, &a, now, profileFn); err != nil {
 		return nil, err
 	}
 	return &a, tx.Commit()
@@ -621,7 +624,7 @@ func (s *Store) StartACPPromptWithMeta(ctx context.Context, a *ACPAssignment, se
  consumed=CASE WHEN EXISTS(SELECT 1 FROM request_cards c WHERE c.request_id=acp_assignments.request_id
  AND c.id=acp_assignments.participant AND (`+cardConsultationPending+` OR NOT `+dependenciesReady+`)) THEN consumed ELSE wake END
  WHERE request_id=? AND participant=? AND claim=? AND phase='setup'
- AND EXISTS(SELECT 1 `+eligibleACP+` AND r.id=? AND a.participant=? AND q.workspace=?)`, session, profileKey, a.RequestID, a.Participant, a.Claim, a.ProjectID, a.RequestID, a.Participant, a.Workspace)
+ AND EXISTS(SELECT 1 `+eligibleACP+` AND `+assignmentEpicGoalMatches+` AND r.id=? AND a.participant=? AND q.workspace=?)`, session, profileKey, a.RequestID, a.Participant, a.Claim, a.ProjectID, a.RequestID, a.Participant, a.Workspace)
 	if err != nil {
 		return err
 	}
@@ -675,7 +678,15 @@ func (s *Store) FinishACP(ctx context.Context, a *ACPAssignment, setupReason str
 }
 
 func releaseACPSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment, profileKey string, meta ACPTurnStart, now time.Time) error {
-	res, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET phase='idle',claim='',setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=? AND claim=? AND phase='setup'", a.RequestID, a.Participant, a.Claim)
+	hasGoalCols, err := hasColumn(ctx, tx, "acp_assignments", "approved_goal_id")
+	if err != nil {
+		return err
+	}
+	query := "UPDATE acp_assignments SET phase='idle',claim='',setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=? AND claim=? AND phase='setup'"
+	if hasGoalCols {
+		query = "UPDATE acp_assignments SET phase='idle',claim='',setup_retry_count=0,setup_missing_model_retries=0,setup_retry_after_ms=NULL,approved_goal_id=NULL,approved_goal_version=NULL WHERE request_id=? AND participant=? AND claim=? AND phase='setup'"
+	}
+	res, err := tx.ExecContext(ctx, query, a.RequestID, a.Participant, a.Claim)
 	if err != nil {
 		return err
 	}
@@ -694,7 +705,7 @@ func releaseACPSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment, profileK
 
 func stillEligibleForSetup(ctx context.Context, tx *sql.Tx, a *ACPAssignment) (bool, error) {
 	var eligible bool
-	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 "+eligibleACP+" AND r.id=? AND a.participant=? AND q.workspace=?)",
+	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 "+eligibleACP+" AND "+assignmentEpicGoalMatches+" AND r.id=? AND a.participant=? AND q.workspace=?)",
 		a.ProjectID, a.RequestID, a.Participant, a.Workspace).Scan(&eligible)
 	return eligible, err
 }
@@ -751,8 +762,11 @@ type acpAssignmentFinishRow struct {
 	profileKey               string
 	setupRetryCount          int
 	setupMissingModelRetries int
+	approvedGoalID           sql.NullString
+	approvedGoalVersion      sql.NullInt64
 	hasRetryCols             bool
 	hasMissingModelCol       bool
+	hasGoalCols              bool
 }
 
 func loadACPAssignmentForFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment) (acpAssignmentFinishRow, error) {
@@ -766,7 +780,14 @@ func loadACPAssignmentForFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAssignm
 	if err != nil {
 		return row, err
 	}
+	row.hasGoalCols, err = hasColumn(ctx, tx, "acp_assignments", "approved_goal_id")
+	if err != nil {
+		return row, err
+	}
 	switch {
+	case row.hasRetryCols && row.hasMissingModelCol && row.hasGoalCols:
+		err = tx.QueryRowContext(ctx, `SELECT phase,handed_off,session,profile_key,setup_retry_count,setup_missing_model_retries,approved_goal_id,approved_goal_version FROM acp_assignments
+ WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&row.phase, &row.handedOff, &row.sessionID, &row.profileKey, &row.setupRetryCount, &row.setupMissingModelRetries, &row.approvedGoalID, &row.approvedGoalVersion)
 	case row.hasRetryCols && row.hasMissingModelCol:
 		err = tx.QueryRowContext(ctx, `SELECT phase,handed_off,session,profile_key,setup_retry_count,setup_missing_model_retries FROM acp_assignments
  WHERE request_id=? AND participant=? AND claim=?`, a.RequestID, a.Participant, a.Claim).Scan(&row.phase, &row.handedOff, &row.sessionID, &row.profileKey, &row.setupRetryCount, &row.setupMissingModelRetries)
@@ -786,6 +807,15 @@ func updateACPAssignmentAfterFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAss
 		nextSession = ""
 	}
 	switch {
+	case row.hasRetryCols && row.hasMissingModelCol && row.hasGoalCols:
+		if tr.requeueStaleGoal {
+			_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0,session=?,setup_retry_count=?,setup_missing_model_retries=?,setup_retry_after_ms=?,approved_goal_id=NULL,approved_goal_version=NULL,wake=CASE WHEN wake<=consumed THEN consumed+1 ELSE wake END WHERE request_id=? AND participant=? AND claim=?`,
+				tr.next, nextSession, tr.nextRetryCount, tr.nextMissingModelRetries, tr.nextRetryAfterMS, a.RequestID, a.Participant, a.Claim)
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0,session=?,setup_retry_count=?,setup_missing_model_retries=?,setup_retry_after_ms=?,approved_goal_id=NULL,approved_goal_version=NULL WHERE request_id=? AND participant=? AND claim=?`,
+			tr.next, nextSession, tr.nextRetryCount, tr.nextMissingModelRetries, tr.nextRetryAfterMS, a.RequestID, a.Participant, a.Claim)
+		return err
 	case row.hasRetryCols && row.hasMissingModelCol:
 		_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?,claim='',handed_off=0,session=?,setup_retry_count=?,setup_missing_model_retries=?,setup_retry_after_ms=? WHERE request_id=? AND participant=? AND claim=?`,
 			tr.next, nextSession, tr.nextRetryCount, tr.nextMissingModelRetries, tr.nextRetryAfterMS, a.RequestID, a.Participant, a.Claim)
@@ -843,6 +873,21 @@ func reconcileACPFinishOutcomeTx(
 	return false, nil
 }
 
+func applyStaleGoalFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, row acpAssignmentFinishRow, obs ACPTurnFinish, tr *acpFinishTransition) error {
+	if row.phase != "running" || obs.IsRecovery || !row.hasGoalCols {
+		return nil
+	}
+	staleGoal, err := isAssignmentEpicGoalStaleTx(ctx, tx, a.RequestID, row.approvedGoalID, row.approvedGoalVersion)
+	if err != nil || !staleGoal {
+		return err
+	}
+	tr.staleGoal = true
+	tr.next = "idle"
+	tr.reason = ""
+	tr.requeueStaleGoal = true
+	return nil
+}
+
 // FinishACPWithObservation finishes or reconciles an ACP assignment and
 // persists the turn outcome, timing, and reported usage.
 func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, setupReason string, obs ACPTurnFinish) error {
@@ -869,9 +914,15 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		}
 	}
 	tr := resolveACPFinishTransition(row, setupReason, obs, s.acpSetupRetryPolicy(), now)
-	wakeCoord, err := reconcileACPFinishOutcomeTx(ctx, tx, a, row, setupReason, &tr)
-	if err != nil {
+	if err := applyStaleGoalFinishTx(ctx, tx, a, row, obs, &tr); err != nil {
 		return err
+	}
+	var wakeCoord bool
+	if !tr.staleGoal {
+		wakeCoord, err = reconcileACPFinishOutcomeTx(ctx, tx, a, row, setupReason, &tr)
+		if err != nil {
+			return err
+		}
 	}
 	if tr.next == "blocked" {
 		if err := recordACPBlockTx(ctx, tx, s.CallbackClients(), a, tr.reason, nowStr); err != nil {
@@ -883,7 +934,7 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		return err
 	}
 	if hasTurns {
-		if err := finishACPTurn(ctx, tx, a, row.phase, row.handedOff, row.sessionID, setupReason, tr.next, tr.recoveryMode, obs, now, nowStr); err != nil {
+		if err := finishACPTurn(ctx, tx, a, row.phase, row.handedOff, row.sessionID, setupReason, tr.next, tr.recoveryMode, tr.staleGoal, obs, now, nowStr); err != nil {
 			return err
 		}
 	}
@@ -906,6 +957,8 @@ type acpFinishTransition struct {
 	nextRetryAfterMS        any
 	clearSession            bool
 	recoveryMode            string
+	staleGoal               bool
+	requeueStaleGoal        bool
 }
 
 func formatRetryCount(n int) string {
@@ -1129,14 +1182,28 @@ WHERE status='open' AND claim_id=?`, nowStr, blocked, recoveryMode, a.Claim); er
 			return err
 		}
 	}
-	if resetMissingModel {
-		_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_missing_model_retries=0, setup_retry_after_ms=?
+	hasGoalCols, err := hasColumn(ctx, tx, "acp_assignments", "approved_goal_id")
+	if err != nil {
+		return err
+	}
+	switch {
+	case resetMissingModel && hasGoalCols:
+		_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_missing_model_retries=0, setup_retry_after_ms=?, approved_goal_id=NULL, approved_goal_version=NULL
+ WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
+		return err
+	case resetMissingModel:
+		_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_missing_model_retries=0, setup_retry_after_ms=?
+ WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
+		return err
+	case hasGoalCols:
+		_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_retry_after_ms=?, approved_goal_id=NULL, approved_goal_version=NULL
+ WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
+		return err
+	default:
+		_, err = tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_retry_after_ms=?
  WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase=?, claim='', handed_off=0, setup_retry_count=?, setup_retry_after_ms=?
- WHERE request_id=? AND participant=? AND phase='setup'`, nextPhase, nextRetry, nextRetryAfterMS, a.RequestID, a.Participant)
-	return err
 }
 
 func (s *Store) closeOrphanACPTurns(ctx context.Context) error {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -1180,4 +1181,79 @@ func TestACPConsultationApproveLastPendingWithDoneInSameTurn(t *testing.T) {
 		t.Fatalf("contrast: expected only directed A queued after done D + approve B + message A, got %+v", rm2.Live.Queued)
 	}
 	finishCardAAndVerifyBStarts(t, b2, r2, cA2, cB2, strings.Repeat("1", 40))
+}
+
+func TestClaimACPWithProfileAndPromptStartEpicGoalGating(t *testing.T) {
+	b := board(t)
+	req1, req2, view := createLinkedPair(t, b.Store, b.project)
+
+	// Legacy ClaimACPWithProfile blocks unapproved linked requests (even when directed=1).
+	b.act(req1, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "directed before approval"})
+	a, err := b.ClaimACPWithProfile(t.Context(), b.project, nil)
+	if err != nil || a != nil {
+		t.Fatalf("expected nil claim before approval, got %+v err=%v", a, err)
+	}
+
+	// Approve v1 -> ClaimACPWithProfile claims req1 with goal v1 pinned.
+	mustDecideEpicGoal(t, b.Store, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
+		ProjectID: b.project, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved,
+	})
+	c1, err := b.ClaimACPWithProfile(t.Context(), b.project, nil)
+	if err != nil || c1 == nil || c1.RequestID != req1 || c1.ApprovedGoalVersion != 1 {
+		t.Fatalf("expected req1 v1 claim, got %+v err=%v", c1, err)
+	}
+	if err := b.StartACPPromptWithMeta(t.Context(), c1, "sess-1", "prof-1", ACPTurnStart{}); err != nil {
+		t.Fatal(err)
+	}
+	// Session switch on subsequent turn does not invalidate approved v1.
+	b.act(req1, domain.Coordinator, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "v1 turn 1"})
+	b.end(c1)
+
+	// Claim req2 under v1, then revise to v2 AND approve v2 before StartACPPromptWithMeta:
+	// the v1 setup claim MUST be rejected as ErrACPNoLongerReady (not allowed onto v2).
+	c2, err := b.ClaimACPWithProfile(t.Context(), b.project, nil)
+	if err != nil || c2 == nil || c2.RequestID != req2 || c2.ApprovedGoalVersion != 1 {
+		t.Fatalf("expected req2 v1 claim, got %+v err=%v", c2, err)
+	}
+	mustReviseEpicGoal(t, b.Store, domain.Coordinator, view.Goal.ID, ReviseEpicGoalVersionInput{
+		ProjectID:       b.project,
+		ExpectedVersion: 1,
+		Goal:            "Revised v2 before prompt start",
+		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "v2", Required: true}},
+		Boundaries:      []string{"Local only"},
+		DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A", CriteriaIDs: []string{"auth-cache"}}},
+	})
+	mustDecideEpicGoal(t, b.Store, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
+		ProjectID: b.project, ExpectedVersion: 2, Decision: domain.EpicGoalDecisionApproved,
+	})
+	if err := b.StartACPPromptWithMeta(t.Context(), c2, "sess-2", "prof-2", ACPTurnStart{}); !errors.Is(err, ErrACPNoLongerReady) {
+		t.Fatalf("expected ErrACPNoLongerReady for stale v1 setup claim after v2 approval, got %v", err)
+	}
+	if err := b.ReleaseACPSetup(t.Context(), c2, "prof-2", ACPTurnStart{}); err != nil {
+		t.Fatalf("ReleaseACPSetup: %v", err)
+	}
+
+	// Setup failure on a stale setup claim releases cleanly via releaseACPSetup instead of blocking.
+	c2v2, err := b.ClaimACPWithProfile(t.Context(), b.project, nil)
+	if err != nil || c2v2 == nil || c2v2.ApprovedGoalVersion != 2 {
+		t.Fatalf("expected fresh v2 claim after release, got %+v err=%v", c2v2, err)
+	}
+	mustReviseEpicGoal(t, b.Store, domain.Coordinator, view.Goal.ID, ReviseEpicGoalVersionInput{
+		ProjectID:       b.project,
+		ExpectedVersion: 2,
+		Goal:            "Revised v3 during setup",
+		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "v3", Required: true}},
+		Boundaries:      []string{"Local only"},
+		DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A", CriteriaIDs: []string{"auth-cache"}}},
+	})
+	mustDecideEpicGoal(t, b.Store, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
+		ProjectID: b.project, ExpectedVersion: 3, Decision: domain.EpicGoalDecisionApproved,
+	})
+	if err := b.FinishACPWithObservation(t.Context(), c2v2, "adapter spawn failed", ACPTurnFinish{FailureKind: "spawn"}); err != nil {
+		t.Fatalf("FinishACPWithObservation on stale setup claim: %v", err)
+	}
+	var phase string
+	if err := b.db.QueryRowContext(t.Context(), "SELECT phase FROM acp_assignments WHERE request_id=? AND participant=?", c2v2.RequestID, c2v2.Participant).Scan(&phase); err != nil || phase != "idle" {
+		t.Fatalf("expected stale setup failure released to idle, got phase=%q err=%v", phase, err)
+	}
 }

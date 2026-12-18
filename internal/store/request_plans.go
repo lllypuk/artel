@@ -144,6 +144,9 @@ func (s *Store) SaveRequestPlan(ctx context.Context, target RequestTarget, key s
 	if err := t.authorizeRequestPlanWrite(); err != nil {
 		return Result{}, err
 	}
+	if err := checkClaimEpicGoalBindingTx(ctx, tx, t.RequestID, t.Actor, t.Claim); err != nil {
+		return Result{}, err
+	}
 	m := requestPlanMutation(t.RequestTarget, key, in)
 	if res, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return res, err
@@ -209,7 +212,8 @@ func (t *requestTx) checkRequestPlanWritable() error {
 	if active {
 		return domain.Conflict("request review is in progress")
 	}
-	return nil
+	_, err = checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
+	return err
 }
 
 // ReadRequestPlan returns the latest (version == 0) or specific (version > 0)

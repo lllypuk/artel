@@ -210,6 +210,8 @@ func hasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, err
 		query = "SELECT count(*) FROM pragma_table_info('work_requests') WHERE name=?"
 	case "request_cards":
 		query = "SELECT count(*) FROM pragma_table_info('request_cards') WHERE name=?"
+	case "request_reviews":
+		query = "SELECT count(*) FROM pragma_table_info('request_reviews') WHERE name=?"
 	case "request_transitions":
 		query = "SELECT count(*) FROM pragma_table_info('request_transitions') WHERE name=?"
 	case "request_channel":
@@ -299,6 +301,9 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	if err = t.authorize(); err != nil {
 		return RequestMutationPlan{}, err
 	}
+	if err = checkClaimEpicGoalBindingTx(ctx, tx, t.RequestID, t.Actor, t.Claim); err != nil {
+		return RequestMutationPlan{}, err
+	}
 	m := requestMutation(target, key, in)
 	result, found, err := resultReplay(ctx, tx, m, false)
 	if err != nil {
@@ -315,6 +320,9 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	}
 	if t.request.State == "done" {
 		return RequestMutationPlan{}, domain.Conflict("request is closed")
+	}
+	if _, err = checkRequestEpicGoalApprovedTx(ctx, tx, t.RequestID); err != nil {
+		return RequestMutationPlan{}, err
 	}
 	var projectRoot string
 	err = tx.QueryRowContext(ctx, `SELECT coalesce(q.workspace, p.root_path)
@@ -374,6 +382,15 @@ func (t *requestTx) planMoveAction(in RequestInput, projectRoot string, ws Reque
 	if err := t.validateMove(c, in); err != nil {
 		return RequestMutationPlan{}, err
 	}
+	if in.State != "planned" && in.State != "development" && in.State != "review" {
+		st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return RequestMutationPlan{}, err
+		}
+		if err := checkCardSubmissionEpicGoalTx(t.ctx, t.tx, t.RequestID, c.ID, st); err != nil {
+			return RequestMutationPlan{}, err
+		}
+	}
 	if in.State == "planned" || in.State == "development" {
 		return RequestMutationPlan{}, nil
 	}
@@ -405,6 +422,13 @@ func (t *requestTx) planCloseAction(in RequestInput, projectRoot string, ws Requ
 	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	if err := checkAllCardsSubmissionEpicGoalTx(t.ctx, t.tx, t.RequestID, st); err != nil {
 		return RequestMutationPlan{}, err
 	}
 	unresolved, err := t.hasUnresolvedDecisions()
@@ -473,6 +497,9 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 	defer func() { _ = tx.Rollback() }()
 	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: time.Now().UTC().Format(time.RFC3339Nano), callbackClients: s.CallbackClients()}
 	if err = t.authorize(); err != nil {
+		return Result{}, err
+	}
+	if err = checkClaimEpicGoalBindingTx(ctx, tx, t.RequestID, t.Actor, t.Claim); err != nil {
 		return Result{}, err
 	}
 	m := requestMutation(target, key, in)
@@ -589,6 +616,14 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 	return r, nil
 }
 
+func (t *requestTx) checkMutationEpicGoalApproval() error {
+	if t.Actor == domain.RequestOwner && (t.Action == "message" || t.Action == "answer") {
+		return nil
+	}
+	_, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
+	return err
+}
+
 func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if t.Action == "create" {
 		return t.createRequest(in)
@@ -598,6 +633,9 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 	}
 	if t.request.State == "done" {
 		return nil, domain.Conflict("request is closed")
+	}
+	if err := t.checkMutationEpicGoalApproval(); err != nil {
+		return nil, err
 	}
 	switch t.Action {
 	case "start":
@@ -685,12 +723,23 @@ func (t *requestTx) hasUnresolvedDecisions() (bool, error) {
 	return unresolved, err
 }
 
+func (t *requestTx) checkCloseCardsEpicGoal() error {
+	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return err
+	}
+	return checkAllCardsSubmissionEpicGoalTx(t.ctx, t.tx, t.RequestID, st)
+}
+
 func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, error) {
 	if !validRevision(in.Revision) || !validResultText(in.Verification, 8192, true) || !validResultText(in.Summary, 8192, true) {
 		return nil, domain.Invalid("exact revision, verification and summary required")
 	}
 	cards, err := t.verifiedCards(in)
 	if err != nil {
+		return nil, err
+	}
+	if err := t.checkCloseCardsEpicGoal(); err != nil {
 		return nil, err
 	}
 	if guard != nil && len(guard.ExpectedCloseCards) > 0 && !slices.Equal(cards, guard.ExpectedCloseCards) {
@@ -733,32 +782,36 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 	}); err != nil {
 		return nil, err
 	}
-	if err := supersedeRequestOpenNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededRequestClosed); err != nil {
+	if err := t.recordCloseSideEffects(eventID, in.Revision); err != nil {
 		return nil, err
+	}
+	return t.request, nil
+}
+
+func (t *requestTx) recordCloseSideEffects(eventID, revision string) error {
+	if err := supersedeRequestOpenNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededRequestClosed); err != nil {
+		return err
 	}
 	if err := supersedeRequestBlockReactionsTx(t.ctx, t.tx, t.RequestID, t.now, domain.BlockReactionSupersededRequestClosed); err != nil {
-		return nil, err
+		return err
 	}
 	if err := supersedeRequestOpenCallbacksTx(t.ctx, t.tx, t.RequestID, t.now, domain.CallbackSupersededRequestClosed); err != nil {
-		return nil, err
+		return err
 	}
 	if err := materializeNotificationForActiveBindingTx(t.ctx, t.tx, t.RequestID, t.now, notificationCandidate{
 		Kind:     domain.NotificationKindRequestCompleted,
 		SourceID: "request:" + t.RequestID,
-		Revision: in.Revision,
+		Revision: revision,
 		EventID:  eventID,
 	}); err != nil {
-		return nil, err
+		return err
 	}
-	if err := materializeCallbackForActiveBindingTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.now, callbackCandidate{
+	return materializeCallbackForActiveBindingTx(t.ctx, t.tx, t.callbackClients, t.RequestID, t.now, callbackCandidate{
 		Kind:     domain.CallbackKindRequestCompleted,
 		SourceID: "request:" + t.RequestID,
-		Revision: in.Revision,
+		Revision: revision,
 		EventID:  eventID,
-	}); err != nil {
-		return nil, err
-	}
-	return t.request, nil
+	})
 }
 
 // A single-card result verifies precisely its current revision. For integrated
@@ -1114,6 +1167,27 @@ func (t *requestTx) requireDependenciesDone(dependsOn []string) error {
 	return nil
 }
 
+func (t *requestTx) persistMovedCard(c domain.RequestCard, st requestEpicGoalState) error {
+	hasGoalCols, err := hasColumn(t.ctx, t.tx, "request_cards", "submitted_goal_id")
+	if err != nil {
+		return err
+	}
+	if !hasGoalCols {
+		return t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID)
+	}
+	switch c.State {
+	case "planned", "development":
+		return t.write("UPDATE request_cards SET record=?, submitted_goal_id=NULL, submitted_goal_version=NULL WHERE id=?", c, c.ID)
+	case "review":
+		if st.Linked {
+			return t.write("UPDATE request_cards SET record=?, submitted_goal_id=?, submitted_goal_version=? WHERE id=?", c, st.GoalID, st.ApprovedVersion, c.ID)
+		}
+		return t.write("UPDATE request_cards SET record=?, submitted_goal_id=NULL, submitted_goal_version=NULL WHERE id=?", c, c.ID)
+	default:
+		return t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID)
+	}
+}
+
 func (t *requestTx) move(in RequestInput) (any, error) {
 	active, err := t.hasActiveReview()
 	if err != nil {
@@ -1129,13 +1203,22 @@ func (t *requestTx) move(in RequestInput) (any, error) {
 	if err = t.validateMove(c, in); err != nil {
 		return nil, err
 	}
+	st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
+	if err != nil {
+		return nil, err
+	}
+	if in.State != "planned" && in.State != "development" && in.State != "review" {
+		if err := checkCardSubmissionEpicGoalTx(t.ctx, t.tx, t.RequestID, c.ID, st); err != nil {
+			return nil, err
+		}
+	}
 	old := c.State
 	c.State = in.State
 	c.Version++
 	if in.Revision != "" || c.State == "development" || c.State == "planned" {
 		c.Revision = in.Revision
 	}
-	if err = t.write("UPDATE request_cards SET record=? WHERE id=?", c, c.ID); err != nil {
+	if err = t.persistMovedCard(c, st); err != nil {
 		return nil, err
 	}
 	change := domain.CardTransition{RequestID: t.RequestID, CardID: c.ID, From: old, To: c.State, Revision: c.Revision, Version: c.Version, Author: t.Actor, Reason: in.Reason, CreatedAt: t.now}
