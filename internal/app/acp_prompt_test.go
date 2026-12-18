@@ -144,6 +144,8 @@ func TestAssignmentPromptPlanningSkillGatingAndBoundaries(t *testing.T) {
 	for _, want := range []string{
 		`"custom-plan"`,
 		"available skills list",
+		"Visibility in the available skills list alone does not prove the skill was loaded or applied",
+		"is visible in the list but cannot be loaded or applied",
 		"session self-report rather than core verification",
 		"approve-card --reason",
 		"do not call approve-card, do not message the developer, and do not call ask",
@@ -151,6 +153,39 @@ func TestAssignmentPromptPlanningSkillGatingAndBoundaries(t *testing.T) {
 	} {
 		if !strings.Contains(coordSessionBlock, want) {
 			t.Fatalf("coordinator session-name block prompt missing %q:\n%s", want, coordSessionBlock)
+		}
+	}
+
+	devSessionBlock := assignmentPromptWithPlanningSkill(devAssign, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant", &planningSkillTurn{
+		Name:      "custom-plan",
+		OnMissing: acp.PlanningSkillMissingBlock,
+		Source:    planningSkillSourceSessionName,
+	})
+	for _, want := range []string{
+		"Visibility in the available skills list alone does not prove the skill was loaded or applied",
+		"is visible in the list but cannot be loaded or applied",
+		"explicitly overrides the normal consultation reply instruction",
+		"do not send message --recipient coordinator",
+		"message --recipient owner",
+		"keeping the card pending",
+	} {
+		if !strings.Contains(devSessionBlock, want) {
+			t.Fatalf("developer session-name block prompt missing %q:\n%s", want, devSessionBlock)
+		}
+	}
+
+	devSessionFallback := assignmentPromptWithPlanningSkill(devAssign, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant", &planningSkillTurn{
+		Name:      "custom-plan",
+		OnMissing: acp.PlanningSkillMissingFallback,
+		Source:    planningSkillSourceSessionName,
+	})
+	for _, want := range []string{
+		"is visible in the list but cannot be loaded or applied",
+		"do not falsely claim it was loaded or applied",
+		"fallback repository consultation was used",
+	} {
+		if !strings.Contains(devSessionFallback, want) {
+			t.Fatalf("developer session-name fallback prompt missing %q:\n%s", want, devSessionFallback)
 		}
 	}
 

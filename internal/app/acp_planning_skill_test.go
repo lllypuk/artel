@@ -926,3 +926,179 @@ func TestPlanningSkillNameOnlyModeBothRoles(t *testing.T) {
 		t.Fatalf("coord review/close leaked consultation state: prev=%q", recorded[4].PreviousSession)
 	}
 }
+
+func (h *planningSkillHarness) assertBlockedRoleTurn(reqID, role string) {
+	h.t.Helper()
+	turns, err := h.store.ListACPTurns(h.t.Context(), store.ACPTurnFilter{RequestID: reqID})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	for _, tr := range turns {
+		if tr.Role == role && tr.Blocked {
+			return
+		}
+	}
+	h.t.Fatalf("expected blocked %s turn, got %+v", role, turns)
+}
+
+// TestPlanningSkillNameOnlyDeveloperBlockWithoutCoordinatorSkillStopsFailClosedAndResumes
+// verifies that when only the developer configures a name-only skill with
+// on_missing="block" (coordinator has no planning_skill) and the skill is
+// unavailable or unloadable, informing owner without replying to coordinator
+// leaves the card pending, rejects premature approve-card, triggers an
+// observable fail-closed work_blocked without waking coordinator in a loop,
+// and cleanly resumes consultation on owner unblock.
+func TestPlanningSkillNameOnlyDeveloperBlockWithoutCoordinatorSkillStopsFailClosedAndResumes(t *testing.T) {
+	h := newPlanningSkillHarness(t)
+	w := h.makeWorkers(nil, &acp.PlanningSkill{Name: "dev-only-plan", OnMissing: acp.PlanningSkillMissingBlock})
+	flow := &stubFlow{h: h, w: &w, useConsult: true}
+
+	var mu sync.Mutex
+	devBlockedOnce := false
+	t.Cleanup(SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if turn.Participant != domain.Coordinator {
+			card := h.readCards(turn.RequestID)[0]
+			mu.Lock()
+			firstBlock := card.InConsultation() && !devBlockedOnce
+			if firstBlock {
+				devBlockedOnce = true
+			}
+			mu.Unlock()
+			if firstBlock {
+				sid := flow.record(turn)
+				obs, err := completeStubTurn(turn, sid)
+				if err != nil {
+					return obs, err
+				}
+				_, err = h.store.MutateRequest(ctx, store.RequestTarget{
+					Actor: card.ID, Action: "message", RequestID: turn.RequestID,
+				}, uuid.NewV4().String(), store.RequestInput{
+					Recipient: domain.RequestOwner,
+					Text:      "Required planning skill dev-only-plan unavailable or could not be applied (on_missing=block).",
+				})
+				return obs, err
+			}
+		}
+		return flow.run(ctx, turn)
+	}))
+
+	h.startWorkers(&w)
+	reqID := h.createRequest("dev-only name block with unconfigured coordinator")
+	h.waitArteldNotice(reqID, "turn ended without a recorded handoff")
+
+	cards := h.readCards(reqID)
+	if len(cards) != 1 || cards[0].State != "planned" || !cards[0].InConsultation() {
+		t.Fatalf("expected card to remain planned+pending, got %+v", cards)
+	}
+	h.assertBlockedRoleTurn(reqID, "developer")
+	if got := flow.snapshot(); len(got) != 2 || got[0].Participant != domain.Coordinator || got[1].Participant != cards[0].ID {
+		t.Fatalf("expected exactly 1 coordinator + 1 blocked developer turn (no loop), got %d turns", len(got))
+	}
+	if !strings.Contains(flow.snapshot()[1].Prompt, "do not send message --recipient coordinator") {
+		t.Fatal("developer name-only block prompt missing explicit coordinator-reply override")
+	}
+
+	// Core must reject premature approve-card because no developer -> coordinator reply was recorded.
+	if _, err := h.store.MutateRequest(t.Context(), store.RequestTarget{
+		Actor: domain.Coordinator, Action: "approve-card", RequestID: reqID, CardID: cards[0].ID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		ExpectedVersion: cards[0].Version,
+		Reason:          "Should be rejected before consultation reply",
+	}); err == nil {
+		t.Fatal("expected premature approve-card to fail while developer only notified owner")
+	}
+
+	// Owner resolves profile and resumes consultation via addressed message to the blocked developer.
+	if _, err := h.store.MutateRequest(t.Context(), store.RequestTarget{
+		Actor: domain.RequestOwner, Action: "message", RequestID: reqID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		Recipient: cards[0].ID,
+		Text:      "Profile fixed; resume consultation.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.waitRequestDone(reqID)
+
+	recorded := flow.snapshot()
+	if len(recorded) != 6 {
+		t.Fatalf("expected 6 turns total (coord1, dev-block, dev-resumed, coord-approve, dev-impl, coord-close), got %d", len(recorded))
+	}
+	if recorded[2].PreviousSession != "" || recorded[4].PreviousSession != "" {
+		t.Fatalf("expected clean sessions across resumed consultation and implementation: resumed=%q impl=%q", recorded[2].PreviousSession, recorded[4].PreviousSession)
+	}
+	if strings.Contains(recorded[3].Prompt, "dev-only-plan") {
+		t.Fatal("unconfigured coordinator unexpectedly received developer planning skill guidance")
+	}
+}
+
+// TestPlanningSkillNameOnlyCoordinatorBlockStopsFailClosedAndResumes verifies
+// that when the coordinator's required name-only skill is unavailable or
+// unloadable, posting one sanitized owner status note without handoff blocks
+// the coordinator fail-closed, keeps the card pending without re-waking the
+// developer, and resumes cleanly after an owner unblock message.
+func TestPlanningSkillNameOnlyCoordinatorBlockStopsFailClosedAndResumes(t *testing.T) {
+	h := newPlanningSkillHarness(t)
+	w := h.makeWorkers(&acp.PlanningSkill{Name: "coord-only-plan", OnMissing: acp.PlanningSkillMissingBlock}, nil)
+	flow := &stubFlow{h: h, w: &w, useConsult: true}
+
+	var mu sync.Mutex
+	coordBlockedOnce := false
+	t.Cleanup(SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if turn.Participant == domain.Coordinator {
+			cards := h.readCards(turn.RequestID)
+			mu.Lock()
+			firstBlock := len(cards) == 1 && cards[0].InConsultation() && !coordBlockedOnce
+			if firstBlock {
+				coordBlockedOnce = true
+			}
+			mu.Unlock()
+			if firstBlock {
+				sid := flow.record(turn)
+				obs, err := completeStubTurn(turn, sid)
+				if err != nil {
+					return obs, err
+				}
+				_, err = h.store.MutateRequest(ctx, store.RequestTarget{
+					Actor: domain.Coordinator, Action: "message", RequestID: turn.RequestID,
+				}, uuid.NewV4().String(), store.RequestInput{
+					Recipient: domain.RequestOwner,
+					Text:      "Required planning skill coord-only-plan unavailable or could not be applied (on_missing=block).",
+				})
+				return obs, err
+			}
+		}
+		return flow.run(ctx, turn)
+	}))
+
+	h.startWorkers(&w)
+	reqID := h.createRequest("coord-only name block fail-closed and resume")
+	h.waitArteldNotice(reqID, "turn ended without a recorded handoff")
+
+	cards := h.readCards(reqID)
+	if len(cards) != 1 || cards[0].State != "planned" || !cards[0].InConsultation() {
+		t.Fatalf("expected card to remain planned+pending, got %+v", cards)
+	}
+	h.assertBlockedRoleTurn(reqID, domain.Coordinator)
+	if got := flow.snapshot(); len(got) != 3 {
+		t.Fatalf("expected 3 turns (coord1, dev-consult, coord-block) with no loop, got %d", len(got))
+	}
+
+	if _, err := h.store.MutateRequest(t.Context(), store.RequestTarget{
+		Actor: domain.RequestOwner, Action: "message", RequestID: reqID,
+	}, uuid.NewV4().String(), store.RequestInput{
+		Recipient: domain.Coordinator,
+		Text:      "Coordinator skill fixed; resume evaluation.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.waitRequestDone(reqID)
+
+	recorded := flow.snapshot()
+	if len(recorded) != 6 {
+		t.Fatalf("expected 6 turns total, got %d", len(recorded))
+	}
+	if recorded[2].PreviousSession != "" || recorded[3].PreviousSession != "" || recorded[5].PreviousSession != "" {
+		t.Fatalf("expected clean session isolation around coordinator consultation turns: block=%q resumed=%q close=%q",
+			recorded[2].PreviousSession, recorded[3].PreviousSession, recorded[5].PreviousSession)
+	}
+}
