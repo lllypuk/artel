@@ -505,11 +505,25 @@ func TestTrustedDeliveryUnitCheckRunnerRejectsLinkedWorktreeAndSeparateGitDirExe
 			_ = exec.CommandContext(context.Background(), "git", "-C", linkedProjectRoot, "worktree", "remove", "--force", verifyCheckout).Run()
 		})
 
-		assertSeparateGitDirMainCheckoutBlocked(t, mainCheckout, linkedProjectRoot, verifyCheckout, baseSHA, headSHA)
+		assertSeparateGitDirMainCheckoutBlocked(t, mainCheckout, gitDir, linkedProjectRoot, verifyCheckout, baseSHA, headSHA)
 	})
 }
 
-func assertSeparateGitDirMainCheckoutBlocked(t *testing.T, mainCheckout, projectRoot, checkoutDir, baseSHA, headSHA string) {
+func mustWriteTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustMkdirTestDir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertSeparateGitDirMainCheckoutBlocked(t *testing.T, mainCheckout, gitDir, projectRoot, checkoutDir, baseSHA, headSHA string) {
 	t.Helper()
 	outsideDir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -534,23 +548,23 @@ exit 0
 
 	// External dir symlink -> subdir in main checkout -> symlink to external passing script.
 	mainSubDir := filepath.Join(mainCheckout, "sub")
-	if err := os.Mkdir(mainSubDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirTestDir(t, mainSubDir)
 	mustSymlink(t, externalWithMarker, filepath.Join(mainSubDir, "check.sh"))
 	extViaMainDir := filepath.Join(outsideDir, "ext-via-main-dir")
 	mustSymlink(t, mainSubDir, extViaMainDir)
 
-	// Safe external script (and a safe script next to a FIFO .git to prove zero hang on special files).
+	// Safe external scripts: plain, next to a FIFO .git, and inside an unrelated git repo.
 	safeScript := writeCheckScript(t, outsideDir, "safe-ok.sh", `exit 0`)
 	fifoDir := filepath.Join(outsideDir, "fifo-dir")
-	if err := os.Mkdir(fifoDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirTestDir(t, fifoDir)
 	if err := syscall.Mkfifo(filepath.Join(fifoDir, ".git"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	safeFifoSibling := writeCheckScript(t, fifoDir, "safe-next-to-fifo.sh", `exit 0`)
+	unrelatedRepo := filepath.Join(outsideDir, "unrelated-repo")
+	mustMkdirTestDir(t, unrelatedRepo)
+	runDeliveryGit(t, unrelatedRepo, "init", "-b", "main")
+	safeUnrelatedRepo := writeCheckScript(t, unrelatedRepo, "safe-in-other-repo.sh", `exit 0`)
 
 	projectID := uuid.NewV4().String()
 	runner := app.NewTrustedDeliveryUnitCheckRunner(map[string]app.ProjectDeliveryChecks{
@@ -558,11 +572,12 @@ exit 0
 			Default: "safe",
 			Timeout: 5 * time.Second,
 			Checks: map[string]app.DeliveryUnitCheckSpec{
-				"main_direct":  {Command: []string{mainDirectScript}},
-				"via_main":     {Command: []string{extViaMainLink}},
-				"via_main_dir": {Command: []string{filepath.Join(extViaMainDir, "check.sh")}},
-				"safe":         {Command: []string{safeScript}},
-				"safe_fifo":    {Command: []string{safeFifoSibling}},
+				"main_direct":     {Command: []string{mainDirectScript}},
+				"via_main":        {Command: []string{extViaMainLink}},
+				"via_main_dir":    {Command: []string{filepath.Join(extViaMainDir, "check.sh")}},
+				"safe":            {Command: []string{safeScript}},
+				"safe_fifo":       {Command: []string{safeFifoSibling}},
+				"safe_other_repo": {Command: []string{safeUnrelatedRepo}},
 			},
 		},
 	})
@@ -573,34 +588,73 @@ exit 0
 		AssembledRevision: headSHA,
 		Workdir:           checkoutDir,
 	}
-
-	// Verify blocking with absolute gitdir pointer (default from git init --separate-git-dir).
-	for _, name := range []string{"main_direct", "via_main", "via_main_dir"} {
-		out, runErr := runner.RunNamedCheck(t.Context(), req, name)
-		assertDomainErrCode(t, runErr, "conflict")
-		if out.Passed {
-			t.Fatalf("%s must not pass", name)
+	assertAllMainBlocked := func(label string) {
+		t.Helper()
+		for _, name := range []string{"main_direct", "via_main", "via_main_dir"} {
+			out, runErr := runner.RunNamedCheck(t.Context(), req, name)
+			assertDomainErrCode(t, runErr, "conflict")
+			if out.Passed {
+				t.Fatalf("%s (%s) must not pass", name, label)
+			}
+		}
+	}
+	mainDotGit := filepath.Join(mainCheckout, ".git")
+	t.Cleanup(func() {
+		_ = os.WriteFile(mainDotGit, []byte("gitdir: "+gitDir+"\n"), 0o600)
+	})
+	assertGitRecognizesCommonDir := func(label string) {
+		t.Helper()
+		got := strings.TrimSuffix(runDeliveryGit(t, mainCheckout, "rev-parse", "--path-format=absolute", "--git-common-dir"), "\n")
+		if got != gitDir {
+			t.Fatalf("%s: expected git common-dir %q, got %q", label, gitDir, got)
 		}
 	}
 
-	// Switch main/.git to a relative gitdir pointer and verify all three remain blocked.
-	if err := os.WriteFile(filepath.Join(mainCheckout, ".git"), []byte("gitdir: ../storage.git\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"main_direct", "via_main", "via_main_dir"} {
-		out, runErr := runner.RunNamedCheck(t.Context(), req, name)
-		assertDomainErrCode(t, runErr, "conflict")
-		if out.Passed {
-			t.Fatalf("%s (relative gitdir) must not pass", name)
-		}
-	}
+	// 1. Default absolute gitdir pointer (from git init --separate-git-dir).
+	assertAllMainBlocked("absolute gitdir")
+
+	// 2. Relative gitdir pointer.
+	mustWriteTestFile(t, mainDotGit, "gitdir: ../storage.git\n")
+	assertGitRecognizesCommonDir("relative gitdir")
+	assertAllMainBlocked("relative gitdir")
+
+	// 3. Relative gitdir traversing a symlink before ".." (gitdir: jump/.., where main/jump -> storage.git/objects).
+	mustSymlink(t, filepath.Join(gitDir, "objects"), filepath.Join(mainCheckout, "jump"))
+	mustWriteTestFile(t, mainDotGit, "gitdir: jump/..\n")
+	assertGitRecognizesCommonDir("symlink-dotdot gitdir")
+	assertAllMainBlocked("symlink-dotdot gitdir")
+
+	// 4. Meaningful trailing space in gitdir target (must not be lost to TrimSpace).
+	mustSymlink(t, gitDir, filepath.Join(mainCheckout, "space link "))
+	mustWriteTestFile(t, mainDotGit, "gitdir: space link \n")
+	assertGitRecognizesCommonDir("trailing-space gitdir")
+	assertAllMainBlocked("trailing-space gitdir")
+
+	// 5. External gitdir whose commondir traverses a symlink before ".." (commondir: jump2/..).
+	subGitDir := filepath.Join(outsideDir, "sub-gitdir")
+	mustMkdirTestDir(t, subGitDir)
+	mustWriteTestFile(t, filepath.Join(subGitDir, "HEAD"), "ref: refs/heads/main\n")
+	mustWriteTestFile(t, filepath.Join(subGitDir, "gitdir"), mainDotGit+"\n")
+	mustSymlink(t, filepath.Join(gitDir, "objects"), filepath.Join(subGitDir, "jump2"))
+	mustWriteTestFile(t, filepath.Join(subGitDir, "commondir"), "jump2/..\n")
+	mustWriteTestFile(t, mainDotGit, "gitdir: "+subGitDir+"\n")
+	assertGitRecognizesCommonDir("symlink-dotdot commondir")
+	assertAllMainBlocked("symlink-dotdot commondir")
+
+	// 6. Oversized or ambiguous (.git symlink loop) pointers fail closed without treating main as external.
+	mustWriteTestFile(t, mainDotGit, "gitdir: "+strings.Repeat("./", 2100)+"../storage.git\n")
+	assertAllMainBlocked("oversized gitdir")
+
+	mustSymlink(t, "self-loop", filepath.Join(mainCheckout, "self-loop"))
+	mustWriteTestFile(t, mainDotGit, "gitdir: self-loop\n")
+	assertAllMainBlocked("ambiguous symlink-loop gitdir")
 
 	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("main-checkout script or symlink chain executed; marker stat err=%v", statErr)
 	}
 
-	// Legitimate external commands (including next to a FIFO .git) still pass cleanly.
-	for _, name := range []string{"safe", "safe_fifo"} {
+	// Legitimate external commands (plain, next to FIFO .git, inside unrelated repo) still pass cleanly.
+	for _, name := range []string{"safe", "safe_fifo", "safe_other_repo"} {
 		out, runErr := runner.RunNamedCheck(t.Context(), req, name)
 		if runErr != nil || !out.Passed {
 			t.Fatalf("expected %s to pass, got %+v err=%v", name, out, runErr)

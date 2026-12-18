@@ -318,98 +318,212 @@ func splitRawPathComponents(p string) []string {
 	return parts
 }
 
-func readBoundedRegularFile(path string) (string, bool) {
+type gitPointerReadStatus int
+
+const (
+	gitPointerNotPresent gitPointerReadStatus = iota
+	gitPointerNotRegular
+	gitPointerOK
+	gitPointerAmbiguous
+)
+
+func isMissingPathError(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+func readBoundedRegularFile(path string) (string, gitPointerReadStatus) {
 	// Open without following symlinks or blocking on FIFOs/special files.
 	// #nosec G304 -- Path is derived from a canonical directory during repository boundary inspection.
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", false
+		if isMissingPathError(err) {
+			return "", gitPointerNotPresent
+		}
+		return "", gitPointerAmbiguous
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return "", false
+	if err != nil {
+		return "", gitPointerAmbiguous
+	}
+	if !info.Mode().IsRegular() {
+		return "", gitPointerNotRegular
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxGitPointerFileBytes+1))
-	if err != nil || len(data) == 0 || len(data) > maxGitPointerFileBytes {
-		return "", false
+	if err != nil || len(data) > maxGitPointerFileBytes {
+		return "", gitPointerAmbiguous
 	}
-	return string(data), true
+	return string(data), gitPointerOK
 }
 
-func resolveGitPointerTarget(baseDir, rawTarget string) string {
-	target := strings.TrimSpace(rawTarget)
-	if target == "" {
+func readBoundedGitPointerFile(path string) (string, gitPointerReadStatus) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if isMissingPathError(err) {
+			return "", gitPointerNotPresent
+		}
+		return "", gitPointerAmbiguous
+	}
+	target := path
+	if info.Mode()&os.ModeSymlink != 0 {
+		resolved, evalErr := filepath.EvalSymlinks(path)
+		if evalErr != nil {
+			if isMissingPathError(evalErr) {
+				return "", gitPointerNotPresent
+			}
+			return "", gitPointerAmbiguous
+		}
+		target = resolved
+		linfo, lerr := os.Lstat(target)
+		if lerr != nil {
+			if isMissingPathError(lerr) {
+				return "", gitPointerNotPresent
+			}
+			return "", gitPointerAmbiguous
+		}
+		info = linfo
+	}
+	if !info.Mode().IsRegular() {
+		return "", gitPointerNotRegular
+	}
+	return readBoundedRegularFile(target)
+}
+
+func joinRawGitPointerPath(baseDir, rawTarget string) string {
+	if rawTarget == "" {
 		return ""
 	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(baseDir, target)
+	if filepath.IsAbs(rawTarget) || baseDir == "" {
+		return rawTarget
 	}
-	target = filepath.Clean(target)
-	if resolved, err := filepath.EvalSymlinks(target); err == nil && resolved != "" {
-		return filepath.Clean(resolved)
+	if strings.HasSuffix(baseDir, "/") {
+		return baseDir + rawTarget
 	}
-	return target
+	return baseDir + "/" + rawTarget
 }
 
-func gitDirMatchesCommonDir(gitDir, commonDir string) bool {
-	if gitDir == "" || commonDir == "" {
-		return false
+func gitTargetMatchesCommonDir(rawPath, commonDir string, commonInfo os.FileInfo) (string, bool, bool) {
+	if rawPath == "" || commonDir == "" || commonInfo == nil {
+		return "", false, false
 	}
-	if gitDir == commonDir || within(commonDir, gitDir) {
+	statInfo, statErr := os.Stat(rawPath)
+	if statErr != nil {
+		if isMissingPathError(statErr) {
+			return "", false, false
+		}
+		return "", true, false
+	}
+	if os.SameFile(statInfo, commonInfo) {
+		return "", true, true
+	}
+	if !statInfo.IsDir() {
+		return "", false, false
+	}
+	resolved, evalErr := filepath.EvalSymlinks(rawPath)
+	if evalErr != nil {
+		return "", true, true
+	}
+	cleanResolved := filepath.Clean(resolved)
+	if cleanResolved == commonDir || within(commonDir, cleanResolved) {
+		return cleanResolved, true, true
+	}
+	evalInfo, evalStatErr := os.Stat(cleanResolved)
+	if evalStatErr != nil || os.SameFile(evalInfo, commonInfo) {
+		return cleanResolved, true, true
+	}
+	return cleanResolved, false, true
+}
+
+func gitDirMatchesCommonDir(rawGitDir, commonDir string, commonInfo os.FileInfo) bool {
+	resolvedGitDir, matched, exists := gitTargetMatchesCommonDir(rawGitDir, commonDir, commonInfo)
+	if matched {
 		return true
 	}
-	// Worktree gitdir may point to commonDir via its commondir file.
-	rawCommon, ok := readBoundedRegularFile(filepath.Join(gitDir, "commondir"))
-	if !ok {
+	if !exists || resolvedGitDir == "" {
 		return false
 	}
-	firstLine, _, _ := strings.Cut(rawCommon, "\n")
-	resolvedCommon := resolveGitPointerTarget(gitDir, strings.TrimSuffix(firstLine, "\r"))
-	return resolvedCommon != "" && (resolvedCommon == commonDir || within(commonDir, resolvedCommon))
-}
-
-func dirBelongsToRepoCommonDir(dir, commonDir string) bool {
-	if dir == "" || commonDir == "" {
+	// Worktree gitdir may point to commonDir via its commondir file (including symlinked commondir).
+	rawCommonContent, status := readBoundedGitPointerFile(joinRawGitPointerPath(resolvedGitDir, "commondir"))
+	if status == gitPointerAmbiguous {
+		return true
+	}
+	if status != gitPointerOK {
 		return false
 	}
-	dotGit := filepath.Join(dir, ".git")
-	info, err := os.Lstat(dotGit)
-	if err != nil {
+	rawCommon := strings.TrimRight(rawCommonContent, "\r\n")
+	if rawCommon == "" {
 		return false
 	}
-	mode := info.Mode()
-	if mode.IsDir() || mode&os.ModeSymlink != 0 {
-		resolved, evalErr := filepath.EvalSymlinks(dotGit)
-		if evalErr != nil {
-			return false
-		}
-		if gitDirMatchesCommonDir(filepath.Clean(resolved), commonDir) {
+	if _, ok, _ := gitTargetMatchesCommonDir(joinRawGitPointerPath(resolvedGitDir, rawCommon), commonDir, commonInfo); ok {
+		return true
+	}
+	if rawGitDir != resolvedGitDir && !filepath.IsAbs(rawCommon) {
+		if _, ok, _ := gitTargetMatchesCommonDir(joinRawGitPointerPath(rawGitDir, rawCommon), commonDir, commonInfo); ok {
 			return true
 		}
-		// If .git is a symlink to a regular gitfile, fall through to bounded file check.
-		resInfo, statErr := os.Lstat(resolved)
-		if statErr != nil || !resInfo.Mode().IsRegular() {
-			return false
-		}
-		dotGit = resolved
-	} else if !mode.IsRegular() {
+	}
+	return false
+}
+
+func gitFileBelongsToCommonDir(baseDir, gitFilePath, commonDir string, commonInfo os.FileInfo) bool {
+	content, status := readBoundedRegularFile(gitFilePath)
+	if status == gitPointerAmbiguous {
+		return true
+	}
+	if status != gitPointerOK {
 		return false
 	}
-	content, ok := readBoundedRegularFile(dotGit)
-	if !ok {
-		return false
-	}
-	firstLine, _, _ := strings.Cut(content, "\n")
-	rawTarget, hasPrefix := strings.CutPrefix(strings.TrimSuffix(firstLine, "\r"), "gitdir:")
+	line := strings.TrimRight(content, "\r\n")
+	rawTarget, hasPrefix := strings.CutPrefix(line, "gitdir: ")
 	if !hasPrefix {
 		return false
 	}
-	targetGitDir := resolveGitPointerTarget(dir, rawTarget)
-	return gitDirMatchesCommonDir(targetGitDir, commonDir)
+	if rawTarget == "" {
+		return true
+	}
+	return gitDirMatchesCommonDir(joinRawGitPointerPath(baseDir, rawTarget), commonDir, commonInfo)
 }
 
-func resolveExecutablePathStepByStep(executable string, protected []string, commonDir string) (string, error) {
+func dirBelongsToRepoCommonDir(dir, commonDir string, commonInfo os.FileInfo) bool {
+	if dir == "" || commonDir == "" || commonInfo == nil {
+		return false
+	}
+	dotGit := joinRawGitPointerPath(dir, ".git")
+	info, err := os.Lstat(dotGit)
+	if err != nil {
+		return !isMissingPathError(err)
+	}
+	mode := info.Mode()
+	switch {
+	case mode.IsDir():
+		return gitDirMatchesCommonDir(dotGit, commonDir, commonInfo)
+	case mode&os.ModeSymlink != 0:
+		statInfo, statErr := os.Stat(dotGit)
+		if statErr != nil {
+			return !isMissingPathError(statErr)
+		}
+		if os.SameFile(statInfo, commonInfo) {
+			return true
+		}
+		if statInfo.IsDir() {
+			return gitDirMatchesCommonDir(dotGit, commonDir, commonInfo)
+		}
+		if !statInfo.Mode().IsRegular() {
+			return false
+		}
+		resolved, evalErr := filepath.EvalSymlinks(dotGit)
+		if evalErr != nil {
+			return true
+		}
+		return gitFileBelongsToCommonDir(dir, resolved, commonDir, commonInfo)
+	case mode.IsRegular():
+		return gitFileBelongsToCommonDir(dir, dotGit, commonDir, commonInfo)
+	default:
+		return false
+	}
+}
+
+func resolveExecutablePathStepByStep(executable string, protected []string, commonDir string, commonInfo os.FileInfo) (string, error) {
 	if !filepath.IsAbs(executable) || executable == "/" {
 		return "", domain.Conflict("delivery check executable path is unsafe")
 	}
@@ -440,7 +554,7 @@ func resolveExecutablePathStepByStep(executable string, protected []string, comm
 			return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
-			if info.IsDir() && dirBelongsToRepoCommonDir(next, commonDir) {
+			if info.IsDir() && dirBelongsToRepoCommonDir(next, commonDir, commonInfo) {
 				return "", domain.Conflict("delivery check executable must reside outside the checked repository")
 			}
 			resolved = next
@@ -468,7 +582,15 @@ func resolveExecutablePathStepByStep(executable string, protected []string, comm
 }
 
 func resolveVerifiedCheckExecutable(executable string, protected []string, commonDir string) (string, error) {
-	stableExec, err := resolveExecutablePathStepByStep(executable, protected, commonDir)
+	var commonInfo os.FileInfo
+	if commonDir != "" {
+		info, err := os.Stat(commonDir)
+		if err != nil || !info.IsDir() {
+			return "", domain.Conflict("delivery unit checkout git common-dir verification failed")
+		}
+		commonInfo = info
+	}
+	stableExec, err := resolveExecutablePathStepByStep(executable, protected, commonDir, commonInfo)
 	if err != nil {
 		return "", err
 	}
