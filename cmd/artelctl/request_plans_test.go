@@ -107,10 +107,14 @@ func assertPlanCLIAuthAndForeignRejections(
 // reading and saving versioned plans with explicit expected_version (including 0),
 // safe conflict diagnostics carrying current_version (including 0) without
 // echoing arbitrary response text, idempotent replay across session switches,
-// ended-claim rejection, and observable 403/401/404 denials.
-// Coverage gap: store and internal/api tests do not exercise artelctl flag
-// parsing, grant file claim propagation, stderr conflict formatting, or the
-// full CLI workflow across daemon restarts and role session switches.
+// ended-claim rejection, observable 403/401/404 denials, and continuation by
+// the same developer participant across a session switch and restart (reading
+// v1 in session 1, losing old claim access, and reading v2 + diff under a new
+// active claim in session 2 without seeing stale v1 or private card fields).
+// Coverage gap: store/API tests do not exercise artelctl flag parsing, grant
+// claim propagation, or stderr conflict formatting, and checking v2 only with a
+// different developer in its first session would miss regressions in returning
+// developer session continuation across v1 -> v2 and daemon restart.
 func TestRequestPlanCLIEndToEndSessionsConflictsAndIsolation(t *testing.T) {
 	env := newEpicCLIEnv(t)
 	proj := env.createProject("plan-cli")
@@ -167,10 +171,12 @@ func TestRequestPlanCLIEndToEndSessionsConflictsAndIsolation(t *testing.T) {
 	env.restartDaemon()
 	assertPlanCLIStaleClaimRejected(t, env, grantCoord1, c1.ID, c2.ID, key1)
 
-	// Developer c2 completes consultation turn; coordinator new session replays key1 and saves v2.
-	dev2Turn, grantDev2 := env.claimGrantFile(proj.ID, reqA.ID, c2.ID, "sess-cli-dev2-1", "dev2-1.grant")
-	env.runAgent(grantDev2, 0, "message", "--recipient", domain.Coordinator, "--text", "Decouple c2")
-	if err := env.store.FinishACP(t.Context(), dev2Turn, ""); err != nil {
+	// Developer c2 reads v1 in its first session (without private fields of c1)
+	// and completes consultation; coordinator new session replays key1 and saves v2.
+	dev2Turn1, grantDev2Session1 := env.claimGrantFile(proj.ID, reqA.ID, c2.ID, "sess-cli-dev2-1", "dev2-1.grant")
+	assertPlanCLIDevReadsV1(t, env, grantDev2Session1, c1, c2)
+	env.runAgent(grantDev2Session1, 0, "message", "--recipient", domain.Coordinator, "--text", "Decouple c2")
+	if err := env.store.FinishACP(t.Context(), dev2Turn1, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -181,7 +187,26 @@ func TestRequestPlanCLIEndToEndSessionsConflictsAndIsolation(t *testing.T) {
 	}
 	env.restartDaemon()
 
-	assertPlanCLIAfterRestartAndRejections(t, env, proj.ID, reqA, reqB, c1, c2, c3, cB)
+	assertPlanCLIAfterRestartAndRejections(t, env, proj.ID, reqA, reqB, c1, c2, c3, cB, dev2Turn1.Claim, grantDev2Session1)
+}
+
+func assertPlanCLIDevReadsV1(t *testing.T, env *epicCLIEnv, grantDev string, c1, c2 domain.RequestCard) {
+	t.Helper()
+	raw, _ := env.runAgent(grantDev, 0, "plan")
+	view := mustUnmarshalJSON[domain.RequestPlanView](t, raw)
+	wantV1Cards := []domain.RequestPlanCard{
+		{CardID: c1.ID, DependsOn: []string{}},
+		{CardID: c2.ID, DependsOn: []string{c1.ID}},
+	}
+	if view.Current == nil || view.Current.Version != 1 || view.Previous != nil || view.Diff != nil ||
+		!reflect.DeepEqual(view.Current.Cards, wantV1Cards) {
+		t.Fatalf("unexpected v1 developer view: %+v", view)
+	}
+	for _, secret := range []string{"Private Card 1", "Private Card 2", `"title"`, `"state"`, `"consultation"`} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("developer v1 plan output leaked %q: %s", secret, raw)
+		}
+	}
 }
 
 func assertPlanCLIStaleClaimRejected(t *testing.T, env *epicCLIEnv, staleGrant, c1ID, c2ID, key1 string) {
@@ -232,8 +257,14 @@ func assertPlanCLIAfterRestartAndRejections(
 	projID string,
 	reqA, reqB domain.Request,
 	c1, c2, c3, cB domain.RequestCard,
+	oldDev2Claim, staleGrantDev2 string,
 ) {
 	t.Helper()
+	// Developer c2's ended first-session claim is rejected after restart.
+	if _, errText := env.runAgent(staleGrantDev2, 1, "plan"); !strings.Contains(errText, "HTTP 401") {
+		t.Fatalf("expected HTTP 401 for ended developer claim read, got %s", errText)
+	}
+
 	ownerRaw, _ := env.runOwner(0, "plan", "--request", reqA.ID)
 	assertPlanCLIViewV2(t, ownerRaw, c1, c2, c3, false)
 
@@ -241,27 +272,34 @@ func assertPlanCLIAfterRestartAndRejections(
 	coordA3, grantCoord3 := env.claimGrantFile(projID, reqA.ID, domain.Coordinator, "sess-cli-coord-3", "coord-a3.grant")
 	coordViewRaw, _ := env.runAgent(grantCoord3, 0, "plan")
 	assertPlanCLIViewV2(t, coordViewRaw, c1, c2, c3, false)
-	env.runAgent(grantCoord3, 0, "message", "--recipient", c1.ID, "--text", "read updated plan")
+	env.runAgent(grantCoord3, 0, "message", "--recipient", c2.ID, "--text", "read updated plan")
 	if err := env.store.FinishACP(t.Context(), coordA3, ""); err != nil {
 		t.Fatal(err)
 	}
 
-	dev1Turn, grantDev1 := env.claimGrantFile(projID, reqA.ID, c1.ID, "sess-cli-dev1-2", "dev1-2.grant")
-	devViewRaw, _ := env.runAgent(grantDev1, 0, "plan")
+	// Same developer participant c2 returns in a new session with a fresh active claim.
+	dev2Turn2, grantDev2Session2 := env.claimGrantFile(projID, reqA.ID, c2.ID, "sess-cli-dev2-2", "dev2-2.grant")
+	if dev2Turn2.Claim == "" || dev2Turn2.Claim == oldDev2Claim {
+		t.Fatalf("expected new active claim for returning developer c2, old=%q new=%q", oldDev2Claim, dev2Turn2.Claim)
+	}
+	devViewRaw, _ := env.runAgent(grantDev2Session2, 0, "plan")
 	assertPlanCLIViewV2(t, devViewRaw, c1, c2, c3, true)
-	v1SpecificRaw, _ := env.runAgent(grantDev1, 0, "plan", "--version", "1")
+	v1SpecificRaw, _ := env.runAgent(grantDev2Session2, 0, "plan", "--version", "1")
 	v1Specific := mustUnmarshalJSON[domain.RequestPlanView](t, v1SpecificRaw)
 	if v1Specific.Current == nil || v1Specific.Current.Version != 1 || v1Specific.Previous != nil || v1Specific.Diff != nil {
 		t.Fatalf("unexpected v1 specific CLI view: %+v", v1Specific)
 	}
-	env.runAgent(grantDev1, 0, "message", "--recipient", domain.Coordinator, "--text", "plan v2 verified")
-	if err := env.store.FinishACP(t.Context(), dev1Turn, ""); err != nil {
+	if _, errText := env.runAgent(grantDev2Session2, 1, "save-plan", "--expected-version", "2", "--text", "Dev active claim write", "--card", c2.ID); !strings.Contains(errText, "HTTP 403") {
+		t.Fatalf("expected HTTP 403 for active developer save-plan, got %s", errText)
+	}
+	env.runAgent(grantDev2Session2, 0, "message", "--recipient", domain.Coordinator, "--text", "plan v2 verified by c2")
+	if err := env.store.FinishACP(t.Context(), dev2Turn2, ""); err != nil {
 		t.Fatal(err)
 	}
 
 	_, grantCoord4 := env.claimGrantFile(projID, reqA.ID, domain.Coordinator, "sess-cli-coord-4", "coord-a4.grant")
-	staticDevPath := env.home + "/private/static-dev1.grant"
-	env.runOwner(0, "credential", "--request", reqA.ID, "--participant", c1.ID, "--output", staticDevPath)
+	staticDevPath := env.home + "/private/static-dev2.grant"
+	env.runOwner(0, "credential", "--request", reqA.ID, "--participant", c2.ID, "--output", staticDevPath)
 	assertPlanCLIAuthAndForeignRejections(t, env, reqA, reqB, c1, cB, grantCoord4, staticDevPath)
 }
 
