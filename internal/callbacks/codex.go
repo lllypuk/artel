@@ -470,6 +470,15 @@ func codexCheckThreadStage(ctx context.Context, ws *unixWSConn, rpcID int64, met
 		}, true
 	}
 	if rpcErr != nil {
+		// A separate Codex process can own a thread that read reports as notLoaded.
+		// Only the bound thread's pre-start resume conflict is safe to retry as busy.
+		if method == "thread/resume" && rpcErr.Code == jsonRPCInvalidRequest &&
+			rpcErr.Message == "thread "+canonicalConv+" already has an active writer" {
+			return DispatchResult{
+				Outcome:       domain.CallbackAttemptRetryableFailure,
+				FailureReason: domain.CallbackFailureSessionBusy,
+			}, true
+		}
 		outcome, reason := classifyPreStartRPCError(method, *rpcErr)
 		if outcome == "" {
 			outcome = domain.CallbackAttemptRetryableFailure

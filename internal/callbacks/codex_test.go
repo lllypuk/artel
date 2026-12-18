@@ -537,6 +537,8 @@ func TestCodexAdapterPreStartValidationRefusesUnsafeTurnLaunch(t *testing.T) {
 		{"missing_on_read", fakeCodexBehavior{invalidRead: "thread not found: " + threadID}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionUnavailable},
 		{"missing_on_resume", fakeCodexBehavior{invalidResume: "no rollout found for thread id " + threadID}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionUnavailable},
 		{"resume_active", fakeCodexBehavior{threadStatus: "idle", resumeStatus: "active"}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionBusy},
+		{"resume_active_writer", fakeCodexBehavior{threadStatus: "notLoaded", invalidResume: "thread " + threadID + " already has an active writer"}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionBusy},
+		{"resume_other_writer", fakeCodexBehavior{invalidResume: "thread " + uuid.NewV4().String() + " already has an active writer"}, domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient},
 		{"resume_wrong_thread", fakeCodexBehavior{threadStatus: "idle", resumeWrongThread: true}, domain.CallbackAttemptRetryableFailure, domain.CallbackFailureSessionUnavailable},
 		{"resume_empty_result", fakeCodexBehavior{threadStatus: "idle", resumeEmptyResult: true}, domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient},
 		{"resume_omit_status", fakeCodexBehavior{threadStatus: "idle", resumeStatus: "OMIT"}, domain.CallbackAttemptUnsupportedClient, domain.CallbackFailureUnsupportedClient},
