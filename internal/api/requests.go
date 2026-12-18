@@ -56,6 +56,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 	mountBlockReactions(serverCtx, mux, s)
 	mountRequestExternalCompletion(mux, s)
 	mountEpicChannel(mux, s)
+	mountRequestPlans(mux, s)
 	for _, route := range requestRoutes {
 		mux.HandleFunc(route.method+" /acp/v1/requests"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			target, credential, err := requestIdentity(r, s, route.action)

@@ -2,7 +2,11 @@
 package domain
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"unicode/utf8"
 )
@@ -68,8 +72,60 @@ type Error struct {
 	Code                   string `json:"code"`
 	Message                string `json:"message"`
 	CurrentVersion         int64  `json:"current_version,omitempty"`
+	HasCurrentVersion      bool   `json:"-"`
 	BlockingNotificationID string `json:"blocking_notification_id,omitempty"`
 	BlockingCallbackID     string `json:"blocking_callback_id,omitempty"`
+}
+
+type wireError struct {
+	Code                   string `json:"code"`
+	Message                string `json:"message"`
+	CurrentVersion         *int64 `json:"current_version,omitempty"`
+	BlockingNotificationID string `json:"blocking_notification_id,omitempty"`
+	BlockingCallbackID     string `json:"blocking_callback_id,omitempty"`
+}
+
+// MarshalJSON preserves current_version=0 for explicit version conflicts
+// (such as plan version 0) while omitting current_version on non-version errors.
+func (e Error) MarshalJSON() ([]byte, error) {
+	w := wireError{
+		Code:                   e.Code,
+		Message:                e.Message,
+		BlockingNotificationID: e.BlockingNotificationID,
+		BlockingCallbackID:     e.BlockingCallbackID,
+	}
+	if e.HasCurrentVersion || e.CurrentVersion > 0 {
+		v := e.CurrentVersion
+		w.CurrentVersion = &v
+	}
+	return json.Marshal(w)
+}
+
+// UnmarshalJSON decodes a public Error object strictly, recording whether
+// current_version was explicitly present (including 0).
+func (e *Error) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("invalid domain error JSON")
+	}
+	var w wireError
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&w); err != nil || dec.Decode(new(any)) != io.EOF {
+		return errors.New("invalid domain error JSON")
+	}
+	e.Code = w.Code
+	e.Message = w.Message
+	e.BlockingNotificationID = w.BlockingNotificationID
+	e.BlockingCallbackID = w.BlockingCallbackID
+	if w.CurrentVersion != nil {
+		e.CurrentVersion = *w.CurrentVersion
+		e.HasCurrentVersion = true
+	} else {
+		e.CurrentVersion = 0
+		e.HasCurrentVersion = false
+	}
+	return nil
 }
 
 func (e *Error) Error() string      { return e.Message }

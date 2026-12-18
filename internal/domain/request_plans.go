@@ -66,7 +66,7 @@ func CheckPlanVersion(expected, actual int64) error {
 		return Invalid("non-negative expected version required")
 	}
 	if expected != actual {
-		return &Error{Code: "conflict", Message: "plan version conflict", CurrentVersion: actual}
+		return &Error{Code: "conflict", Message: "plan version conflict", CurrentVersion: actual, HasCurrentVersion: true}
 	}
 	return nil
 }

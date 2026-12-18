@@ -30,8 +30,31 @@ func TestCheckPlanVersion(t *testing.T) {
 	if err := CheckPlanVersion(1, 3); !errors.As(err, &domErr) || domErr.Code != "conflict" || domErr.CurrentVersion != 3 {
 		t.Fatalf("expected conflict with CurrentVersion=3 for 1 vs 3, got %+v", err)
 	}
-	if err := CheckPlanVersion(2, 0); !errors.As(err, &domErr) || domErr.Code != "conflict" || domErr.CurrentVersion != 0 {
+	if err := CheckPlanVersion(2, 0); !errors.As(err, &domErr) || domErr.Code != "conflict" || domErr.CurrentVersion != 0 || !domErr.HasCurrentVersion {
 		t.Fatalf("expected conflict with CurrentVersion=0 for 2 vs 0, got %+v", err)
+	}
+	assertPlanConflictErrorJSON(t, domErr)
+}
+
+func assertPlanConflictErrorJSON(t *testing.T, domErr *Error) {
+	t.Helper()
+	encodedZero, err := json.Marshal(domErr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encodedZero), `"current_version":0`) {
+		t.Fatalf("expected explicit current_version:0 in JSON, got %s", encodedZero)
+	}
+	var decoded Error
+	if err := json.Unmarshal(encodedZero, &decoded); err != nil || !decoded.HasCurrentVersion || decoded.CurrentVersion != 0 {
+		t.Fatalf("expected round-trip HasCurrentVersion=true CurrentVersion=0, got %+v err=%v", decoded, err)
+	}
+	encodedNonVersion, err := json.Marshal(Conflict("request is closed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encodedNonVersion), "current_version") {
+		t.Fatalf("non-version conflict must omit current_version, got %s", encodedNonVersion)
 	}
 }
 

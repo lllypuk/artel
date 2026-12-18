@@ -531,6 +531,60 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/WorkMessagePage'}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/plan:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    get:
+      operationId: readRequestPlan
+      description: Read the latest or a specific immutable version of the shared request plan together with its immediate predecessor and deterministic diff, without exposing private fields of other cards.
+      security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {name: version, in: query, schema: {type: integer, format: int64, minimum: 1}}
+      responses:
+        '200':
+          description: Current (or requested) plan version, immediate predecessor and deterministic diff
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestPlanView'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: saveRequestPlan
+      description: Coordinator records a new immutable version of the optional shared request plan with optimistic concurrency (expected_version 0 for the first version) and frozen card_id/depends_on snapshots, without approving cards or starting development.
+      security: [{RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_version, text, card_ids]
+              properties:
+                expected_version:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  description: Required optimistic concurrency version (0 for the first plan version, then the latest saved version).
+                text:
+                  type: string
+                  minLength: 1
+                  maxLength: 16384
+                  description: Non-blank shared plan body (UTF-8, at most 16384 bytes, no NUL bytes).
+                card_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  uniqueItems: true
+                  items: {$ref: '#/components/schemas/UUID'}
+                  description: Unique card UUIDs belonging to this request whose depends_on links are snapshotted atomically.
+      responses:
+        '200':
+          description: Saved immutable plan version or original idempotent receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestPlanVersion'}
+        default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/epic-channel:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
     post:
@@ -2685,6 +2739,62 @@ components:
       maxLength: 128
       pattern: '^[a-z0-9][a-z0-9._-]{0,127}$'
       description: Explicit project-scoped epic binding key (lowercase ASCII slug, immutable after request creation).
+    RequestPlanCard:
+      type: object
+      additionalProperties: false
+      required: [card_id, depends_on]
+      properties:
+        card_id: {$ref: '#/components/schemas/UUID'}
+        depends_on: {type: array, items: {$ref: '#/components/schemas/UUID'}}
+    RequestPlanVersion:
+      type: object
+      additionalProperties: false
+      required: [request_id, version, text, cards, author, created_at]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        version: {type: integer, format: int64, minimum: 1}
+        text:
+          type: string
+          minLength: 1
+          maxLength: 16384
+          description: Non-blank shared plan body (UTF-8, at most 16384 bytes, no NUL bytes).
+        cards: {type: array, minItems: 1, maxItems: 100, items: {$ref: '#/components/schemas/RequestPlanCard'}}
+        author: {type: string, enum: [coordinator]}
+        created_at: {type: string, format: date-time}
+    RequestPlanCardDepsChange:
+      type: object
+      additionalProperties: false
+      required: [card_id, before, after]
+      properties:
+        card_id: {$ref: '#/components/schemas/UUID'}
+        before: {type: array, items: {$ref: '#/components/schemas/UUID'}}
+        after: {type: array, items: {$ref: '#/components/schemas/UUID'}}
+    RequestPlanDiff:
+      type: object
+      additionalProperties: false
+      required: [from_version, to_version, text_changed, added_card_ids, removed_card_ids, changed_depends_on]
+      properties:
+        from_version: {type: integer, format: int64, minimum: 1}
+        to_version: {type: integer, format: int64, minimum: 1}
+        text_changed: {type: boolean}
+        added_card_ids: {type: array, items: {$ref: '#/components/schemas/UUID'}}
+        removed_card_ids: {type: array, items: {$ref: '#/components/schemas/UUID'}}
+        changed_depends_on: {type: array, items: {$ref: '#/components/schemas/RequestPlanCardDepsChange'}}
+    RequestPlanView:
+      type: object
+      additionalProperties: false
+      required: [request_id, current]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        current:
+          oneOf:
+            - {$ref: '#/components/schemas/RequestPlanVersion'}
+            - type: object
+              nullable: true
+              enum: [null]
+              description: Null when no plan version has been recorded for the request.
+        previous: {$ref: '#/components/schemas/RequestPlanVersion'}
+        diff: {$ref: '#/components/schemas/RequestPlanDiff'}
     EpicChannelMessage:
       type: object
       additionalProperties: false
@@ -3614,7 +3724,7 @@ components:
       properties:
         code: {type: string}
         message: {type: string, description: 'Safe public error; no SQL, internal paths or credentials'}
-        current_version: {$ref: '#/components/schemas/Version'}
+        current_version: {type: integer, format: int64, minimum: 0}
     ProjectReviewMode:
       type: string
       enum: [coordinator, revmux]

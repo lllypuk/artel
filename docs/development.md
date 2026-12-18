@@ -474,6 +474,54 @@ Boundaries and invariants:
 - `epic-ack` requires an existing `through_seq` in the caller's own epic channel and updates `(request_id, participant)` monotonically (`max(last_read_seq, through_seq)`).
 - Publishing writes only to the epic channel and keeps request permissions intact.
 
+### Versioned shared request plan (Epic 14)
+
+A work request may optionally record immutable, versioned snapshots of its agreed plan in SQLite (`request_plan_versions`, schema v27) so the coordinator and assigned developers can inspect the current plan and deterministic diff across edits and session switches. Plan versions are strictly voluntary—requests that never save a plan continue through `start → add-card → move → close` unchanged.
+
+HTTP routes (documented in `api/openapi.yaml`):
+
+- `GET /acp/v1/requests/{request}/plan` (optional `?version=N` with integer `N >= 1`; omit for latest): returns `RequestPlanView` (`{request_id, current, previous?, diff?}`). When no plan version has been saved yet, `current` is `null` and `previous`/`diff` are omitted. Readable by the owner (`--token-file`), the request coordinator, and assigned card developers of the same request.
+- `POST /acp/v1/requests/{request}/plan` (requires canonical `Idempotency-Key`, no query parameters): accepts `{expected_version, text, card_ids}` (`expected_version` is required and `0` for the first version, `text` is non-blank UTF-8 up to 16384 bytes, `card_ids` is 1..100 unique card UUIDs of the same request). Writable only by the request `coordinator` while the request is `in_progress` and has no active review. Returns `HTTP 200` with immutable `RequestPlanVersion` (or the original receipt on idempotent replay) and `HTTP 409` with `{code: "conflict", message: "plan version conflict", current_version: N}` (including `current_version: 0`) on optimistic concurrency mismatch without losing saved versions.
+
+Isolated CLI example (using temporary `ARTEL_ENDPOINT`, coordinator/developer `--agent-file` grants, or owner `--token-file`):
+
+```sh
+# Before any plan is saved, reading returns current: null.
+"$ARTELCTL" requests plan --endpoint "$ARTEL_ENDPOINT" --agent-file "$COORD_GRANT"
+
+# Coordinator saves v1 after creating cards (expected_version=0 for the first version).
+# Keep --request-id to safely retry an unknown outcome with the same payload.
+PLAN_KEY="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+"$ARTELCTL" requests save-plan --endpoint "$ARTEL_ENDPOINT" --agent-file "$COORD_GRANT" \
+  --request-id "$PLAN_KEY" \
+  --expected-version 0 \
+  --text "Stage 1: implement card 1, then card 2." \
+  --card "$CARD_1" --card "$CARD_2"
+
+# After card/dependency updates (e.g. approve-card or add-card), coordinator saves v2.
+"$ARTELCTL" requests save-plan --endpoint "$ARTEL_ENDPOINT" --agent-file "$COORD_GRANT" \
+  --expected-version 1 \
+  --text "Stage 2: decouple card 2, integrate in card 3." \
+  --card "$CARD_2" --card "$CARD_3"
+
+# A stale write (--expected-version 1 when current_version is 2) fails with
+# exit code 1 and safe stderr diagnostic: plan version conflict (HTTP 409; current_version=2)
+# without altering saved versions.
+
+# After a session switch or daemon restart, both coordinator and developer (and owner)
+# read the current v2, immutable v1 snapshot, and deterministic diff:
+"$ARTELCTL" requests plan --endpoint "$ARTEL_ENDPOINT" --agent-file "$DEV_GRANT"
+"$ARTELCTL" requests plan --endpoint "$ARTEL_ENDPOINT" --agent-file "$DEV_GRANT" --version 1
+"$ARTELCTL" requests plan --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --request "$REQUEST"
+```
+
+Boundaries and invariants:
+
+- **Authority and isolation:** Only the request `coordinator` may call `save-plan` (`HTTP 403` for developers and owner). Access to another request's `/plan` endpoint using a foreign request grant is rejected (`HTTP 401`), and referencing a foreign card UUID in `card_ids` is rejected (`HTTP 404`). Static coordinator/developer grants are accepted; when an ACP turn grant carries `X-Artel-Claim`, the claim must be active (`phase='running'`) for both reads and writes (including idempotency replay; stale claims fail with `HTTP 401`).
+- **Frozen snapshots and developer privacy:** `SaveRequestPlan` snapshots only `{card_id, depends_on}` inside the same SQLite transaction. Later `approve-card` or `move` changes never mutate earlier plan versions, and `requests plan` never reads or exposes private fields of other cards (`title`, `state`, `consultation`, `revision`, `version`, or transitions).
+- **Zero workflow side effects:** Saving a plan never approves pending consultation cards, never starts development, never emits transitions/events, never wakes ACP participants, and never completes a handoff.
+- **ACP role instructions:** Both ACP role prompts (`internal/app/acp.go`) document `requests plan` / `plan --version N`, voluntary usage, and zero-approval boundaries; only the coordinator prompt documents `save-plan --expected-version` and conflict reconciliation (and honors any active planning skill `on_missing=block` stop rule). No TUI screens, automatic prompt injection, new channels, or profile schema changes are added.
+
 ### Request events, SSE watch, and external notifications (`agterm`)
 
 Owner-only event streaming and external notify-only alerts allow the request initiator to close a local overlay and still receive passive alerts for owner decisions, work blocks, and completion without polling request state or injecting input into any AI session. All endpoints and commands below require the owner token (`--token-file`); assignment credentials (`--agent-file` / `ARTEL_REQUEST_CREDENTIAL_FILE`) are rejected or ignored, and manual Pi observation and delivery (`artelctl observer`, `artelctl delivery`) remain separate.

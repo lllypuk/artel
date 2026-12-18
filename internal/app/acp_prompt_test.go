@@ -95,6 +95,46 @@ func TestAssignmentPromptWiresPlanningConsultationGuidance(t *testing.T) {
 	}
 }
 
+// Observable failure: without role-specific plan guidance in the shared ACP
+// prompt, coordinators would not know how to save or reconcile versioned plans
+// with save-plan (including expected_version 0 and 409 conflicts) and
+// developers would not know to inspect plan updates across session switches or
+// that plans are read-only and do not approve pending cards.
+// Coverage gap: existing prompt tests check autonomy, consultation, epic
+// channel, and planning skill blocks, but do not check shared plan guidance.
+func TestAssignmentPromptWiresRequestPlanGuidance(t *testing.T) {
+	if strings.TrimSpace(coordinatorRequestPlanGuidance) == "" || strings.TrimSpace(developerRequestPlanGuidance) == "" {
+		t.Fatal("request plan guidance blocks must be non-empty")
+	}
+	coord := assignmentPrompt(&store.ACPAssignment{
+		RequestID:   "981db2a6-dba2-46a9-9295-2d026907590e",
+		Participant: domain.Coordinator,
+	}, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
+	dev := assignmentPrompt(&store.ACPAssignment{
+		RequestID:   "981db2a6-dba2-46a9-9295-2d026907590e",
+		Participant: "11111111-1111-4111-8111-111111111111",
+	}, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
+
+	if !strings.Contains(coord, coordinatorRequestPlanGuidance) {
+		t.Fatal("coordinator prompt missing request plan guidance block")
+	}
+	if strings.Contains(coord, developerRequestPlanGuidance) {
+		t.Fatal("coordinator prompt unexpectedly includes developer plan guidance block")
+	}
+	assertPromptContainsAll(t, "coordinator plan guidance", coord, "requests plan", "plan --version", "save-plan --expected-version", "HTTP 409")
+
+	if !strings.Contains(dev, developerRequestPlanGuidance) {
+		t.Fatal("developer prompt missing request plan guidance block")
+	}
+	if strings.Contains(dev, coordinatorRequestPlanGuidance) {
+		t.Fatal("developer prompt unexpectedly includes coordinator plan guidance block")
+	}
+	assertPromptContainsAll(t, "developer plan guidance", dev, "requests plan", "plan --version", "read-only")
+	if strings.Contains(dev, "save-plan") {
+		t.Fatalf("developer prompt unexpectedly mentions write command save-plan:\n%s", dev)
+	}
+}
+
 func assertPromptContainsAll(t *testing.T, label, prompt string, wants ...string) {
 	t.Helper()
 	for _, want := range wants {

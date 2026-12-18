@@ -45,7 +45,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|external-completion|credential|add-card|cards|card|approve-card|move|transitions|message|channel|epic-publish|epic-channel|epic-ack|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|external-completion|credential|add-card|cards|card|approve-card|move|transitions|message|channel|plan|save-plan|epic-publish|epic-channel|epic-ack|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -272,6 +272,12 @@ func requests(args []string, out, errOut io.Writer) int {
 	}
 	if command == "delivery-resolve" {
 		return runRequestsDeliveryResolve(args[1:], out, errOut)
+	}
+	if command == "plan" {
+		return runRequestPlan(args[1:], out, errOut)
+	}
+	if command == "save-plan" {
+		return runRequestSavePlan(args[1:], out, errOut)
 	}
 	if command == "epic-publish" {
 		return runRequestEpicPublish(args[1:], out, errOut)

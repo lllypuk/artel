@@ -38,18 +38,27 @@ func (resultHTTPStatus) Error() string { return "API operation rejected" }
 // request accepts the result API's 201 creation response as well as its 200
 // replay/history response. Other owner commands retain their existing client.
 func (c resultOwnerClient) request(method, path, key string, body, result any, raw ...*[]byte) error {
+	response, err := c.do(method, path, key, body)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = response.Body.Close() }()
+	return decodeResultResponse(response, method, key, result, raw)
+}
+
+func (c resultOwnerClient) do(method, path, key string, body any) (*http.Response, error) {
 	var data []byte
 	var err error
 	if body != nil {
 		data, err = json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// The dedicated HTTP client bounds the entire exchange, including the body.
 	req, err := http.NewRequestWithContext(context.Background(), method, c.endpoint+path, bytes.NewReader(data))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	if c.participant != "" {
@@ -66,12 +75,11 @@ func (c resultOwnerClient) request(method, path, key string, body, result any, r
 	response, err := c.client.Do(req)
 	if err != nil {
 		if key != "" {
-			return fmt.Errorf("local API unavailable; outcome unknown; retry with --request-id %s", key)
+			return nil, fmt.Errorf("local API unavailable; outcome unknown; retry with --request-id %s", key)
 		}
-		return errors.New("local API unavailable")
+		return nil, errors.New("local API unavailable")
 	}
-	defer func() { _ = response.Body.Close() }()
-	return decodeResultResponse(response, method, key, result, raw)
+	return response, nil
 }
 
 func decodeResultResponse(response *http.Response, method, key string, result any, raw []*[]byte) error {
