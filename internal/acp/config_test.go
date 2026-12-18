@@ -365,3 +365,85 @@ func TestConfigPlanningSkillRejectsInvalidInputsWithoutLeakingDetails(t *testing
 		})
 	}
 }
+
+func TestConfigDeliveryChecksValidationAndDefaults(t *testing.T) {
+	// Observable failure: invalid delivery_checks config (unknown default check,
+	// relative executable, timeout > 60s, or unknown fields) passes daemon startup
+	// or leaks configured check names/paths in startup errors.
+	writeRaw := func(t *testing.T, extra string) (Config, string, error) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "private")
+		path := filepath.Join(dir, "profiles.json")
+		id := uuid.NewV4().String()
+		projBody := `{"coordinator":{"command":["/test/adapter","acp"],"home":"/test/coord-home","model":"exact-model"},"developer":{"command":["/test/adapter","acp"],"home":"/test/dev-home","model":"exact-model"}`
+		if extra != "" {
+			projBody += "," + extra
+		}
+		projBody += "}"
+		raw := `{"artelctl":"/test/artelctl","projects":{"` + id + `":` + projBody + `}}`
+		if err := local.WritePrivateFile(path, []byte(raw), false); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := ReadConfig(path)
+		return cfg, id, err
+	}
+
+	// Omitted delivery_checks stays nil.
+	cfg, id, err := writeRaw(t, "")
+	if err != nil || cfg.Projects[id].DeliveryChecks != nil {
+		t.Fatalf("expected nil delivery_checks when omitted, got %+v err=%v", cfg.Projects[id].DeliveryChecks, err)
+	}
+
+	// Default timeout_seconds=30 when omitted.
+	cfg, id, err = writeRaw(t, `"delivery_checks":{"default":"smoke","checks":{"smoke":{"command":["/srv/checks/smoke.sh","--fast"]}}}`)
+	if err != nil {
+		t.Fatalf("valid delivery_checks failed: %v", err)
+	}
+	dc := cfg.Projects[id].DeliveryChecks
+	if dc == nil || dc.Default != "smoke" || dc.TimeoutSeconds != DefaultDeliveryCheckTimeoutSeconds || len(dc.Checks) != 1 || len(dc.Checks["smoke"].Command) != 2 {
+		t.Fatalf("unexpected delivery_checks defaults: %+v", dc)
+	}
+
+	// Explicit timeout_seconds up to 60 and multiple named checks.
+	cfg, id, err = writeRaw(t, `"delivery_checks":{"default":"unit_v1","timeout_seconds":60,"checks":{"unit_v1":{"command":["/usr/bin/env","true"]},"lint.fast":{"command":["/srv/checks/lint"]}}}`)
+	if err != nil {
+		t.Fatalf("valid custom delivery_checks failed: %v", err)
+	}
+	dc = cfg.Projects[id].DeliveryChecks
+	if dc == nil || dc.Default != "unit_v1" || dc.TimeoutSeconds != MaxDeliveryCheckTimeoutSeconds || len(dc.Checks) != 2 {
+		t.Fatalf("unexpected custom delivery_checks: %+v", dc)
+	}
+
+	for name, badJSON := range map[string]string{
+		"empty-object":          `{}`,
+		"missing-default":       `{"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
+		"unknown-default":       `{"default":"missing","checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
+		"empty-checks":          `{"default":"smoke","checks":{}}`,
+		"bad-check-name-slash":  `{"default":"a/b","checks":{"a/b":{"command":["/srv/checks/smoke"]}}}`,
+		"bad-check-name-dotdot": `{"default":"a..b","checks":{"a..b":{"command":["/srv/checks/smoke"]}}}`,
+		"bad-check-name-dash":   `{"default":"-smoke","checks":{"-smoke":{"command":["/srv/checks/smoke"]}}}`,
+		"empty-command":         `{"default":"smoke","checks":{"smoke":{"command":[]}}}`,
+		"relative-command":      `{"default":"smoke","checks":{"smoke":{"command":["./smoke.sh"]}}}`,
+		"unclean-command":       `{"default":"smoke","checks":{"smoke":{"command":["/srv/checks/../smoke.sh"]}}}`,
+		"root-command":          `{"default":"smoke","checks":{"smoke":{"command":["/"]}}}`,
+		"timeout-zero":          `{"default":"smoke","timeout_seconds":0,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
+		"timeout-negative":      `{"default":"smoke","timeout_seconds":-1,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
+		"timeout-above-max":     `{"default":"smoke","timeout_seconds":61,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
+		"timeout-null":          `{"default":"smoke","timeout_seconds":null,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
+		"timeout-float":         `{"default":"smoke","timeout_seconds":10.5,"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
+		"unknown-field":         `{"default":"smoke","path_dirs":["/bin"],"checks":{"smoke":{"command":["/srv/checks/smoke"]}}}`,
+		"unknown-check-field":   `{"default":"smoke","checks":{"smoke":{"command":["/srv/checks/smoke"],"timeout_seconds":10}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := writeRaw(t, `"delivery_checks":`+badJSON)
+			if err == nil {
+				t.Fatalf("accepted invalid delivery_checks %s: %s", name, badJSON)
+			}
+			for _, secret := range []string{"/srv/checks", "smoke", "missing"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("ReadConfig error leaked %q: %v", secret, err)
+				}
+			}
+		})
+	}
+}

@@ -1,0 +1,498 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+)
+
+const (
+	defaultDeliveryCheckTimeout = time.Duration(acp.DefaultDeliveryCheckTimeoutSeconds) * time.Second
+	maxDeliveryCheckTimeout     = time.Duration(acp.MaxDeliveryCheckTimeoutSeconds) * time.Second
+	deliveryCheckGitTimeout     = 10 * time.Second
+	deliveryCheckContextReserve = 5 * time.Second
+	deliveryCheckWaitDelay      = time.Second
+	deliveryCheckFixedPath      = "/usr/local/bin:/usr/bin:/bin"
+)
+
+var (
+	// ErrDeliveryCheckLaunch reports that the configured delivery check binary
+	// could not be started or terminated abnormally by a signal rather than
+	// producing a normal check exit code.
+	ErrDeliveryCheckLaunch = errors.New("delivery unit check failed to launch")
+
+	// ErrDeliveryCheckTimeout reports that a delivery check exceeded its
+	// configured or request timeout budget and ended with an unknown outcome.
+	ErrDeliveryCheckTimeout = errors.New("delivery unit check timed out")
+)
+
+// DeliveryUnitCheckSpec defines one owner-configured trusted local check with a
+// fixed argument vector (never executed through a shell).
+type DeliveryUnitCheckSpec struct {
+	Command []string
+}
+
+// ProjectDeliveryChecks binds named trusted local checks and the active default
+// check to a single project UUID.
+type ProjectDeliveryChecks struct {
+	Default string
+	Timeout time.Duration
+	Checks  map[string]DeliveryUnitCheckSpec
+}
+
+// TrustedDeliveryUnitCheckRunner executes an owner-configured named check
+// command directly inside an isolated detached checkout after verifying
+// detached HEAD and AssembledRevision both before and after execution.
+type TrustedDeliveryUnitCheckRunner struct {
+	projects map[string]ProjectDeliveryChecks
+	gitBin   string
+}
+
+// NewDeliveryUnitCheckRunnerFromACP builds a TrustedDeliveryUnitCheckRunner
+// from projects declaring delivery_checks in --acp-config. It returns nil when
+// no project configures delivery checks so arteld preserves fail-closed
+// unconfigured behavior.
+func NewDeliveryUnitCheckRunnerFromACP(cfg acp.Config) *TrustedDeliveryUnitCheckRunner {
+	projects := make(map[string]ProjectDeliveryChecks)
+	for projectID, proj := range cfg.Projects {
+		if proj.DeliveryChecks == nil {
+			continue
+		}
+		specs := make(map[string]DeliveryUnitCheckSpec, len(proj.DeliveryChecks.Checks))
+		for name, chk := range proj.DeliveryChecks.Checks {
+			specs[name] = DeliveryUnitCheckSpec{
+				Command: append([]string(nil), chk.Command...),
+			}
+		}
+		timeout := time.Duration(proj.DeliveryChecks.TimeoutSeconds) * time.Second
+		if timeout <= 0 {
+			timeout = defaultDeliveryCheckTimeout
+		}
+		projects[projectID] = ProjectDeliveryChecks{
+			Default: proj.DeliveryChecks.Default,
+			Timeout: timeout,
+			Checks:  specs,
+		}
+	}
+	if len(projects) == 0 {
+		return nil
+	}
+	return NewTrustedDeliveryUnitCheckRunner(projects)
+}
+
+// NewTrustedDeliveryUnitCheckRunner constructs a runner from explicit
+// per-project check definitions, defensively copying all maps and slices.
+func NewTrustedDeliveryUnitCheckRunner(projects map[string]ProjectDeliveryChecks) *TrustedDeliveryUnitCheckRunner {
+	copied := make(map[string]ProjectDeliveryChecks, len(projects))
+	for projectID, cfg := range projects {
+		specs := make(map[string]DeliveryUnitCheckSpec, len(cfg.Checks))
+		for name, chk := range cfg.Checks {
+			specs[name] = DeliveryUnitCheckSpec{
+				Command: append([]string(nil), chk.Command...),
+			}
+		}
+		copied[projectID] = ProjectDeliveryChecks{
+			Default: cfg.Default,
+			Timeout: cfg.Timeout,
+			Checks:  specs,
+		}
+	}
+	return &TrustedDeliveryUnitCheckRunner{projects: copied}
+}
+
+// RunChecks executes the project's configured default named check against req.
+func (r *TrustedDeliveryUnitCheckRunner) RunChecks(ctx context.Context, req DeliveryUnitVerifyRequest) (DeliveryUnitCheckOutcome, error) {
+	if r == nil {
+		return DeliveryUnitCheckOutcome{}, domain.Conflict("delivery unit verification runner is unavailable")
+	}
+	if !validCanonicalUUID(req.ProjectID) {
+		return DeliveryUnitCheckOutcome{}, domain.Conflict("invalid project identifier for delivery unit check")
+	}
+	projCfg, ok := r.projects[req.ProjectID]
+	if !ok {
+		return DeliveryUnitCheckOutcome{}, domain.Conflict("delivery unit verification check is not configured for this project")
+	}
+	return r.RunNamedCheck(ctx, req, projCfg.Default)
+}
+
+// RunNamedCheck executes a specific owner-configured named check for
+// req.ProjectID in req.Workdir without invoking a shell.
+func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req DeliveryUnitVerifyRequest, checkName string) (DeliveryUnitCheckOutcome, error) {
+	spec, timeout, err := r.resolveProjectCheck(req, checkName)
+	if err != nil {
+		return DeliveryUnitCheckOutcome{}, err
+	}
+	gitBin, err := r.resolveTrustedGit()
+	if err != nil {
+		return DeliveryUnitCheckOutcome{}, err
+	}
+	commonDir, err := verifyDetachedCheckoutHead(ctx, gitBin, req.Workdir, req.AssembledRevision, "")
+	if err != nil {
+		return DeliveryUnitCheckOutcome{}, err
+	}
+	if err := ensureCheckExecutableOutsideRepo(spec.Command[0], req.Workdir, commonDir); err != nil {
+		return DeliveryUnitCheckOutcome{}, err
+	}
+	effectiveTimeout, err := boundedCheckTimeout(ctx, timeout)
+	if err != nil {
+		return DeliveryUnitCheckOutcome{}, err
+	}
+	exitCode, err := executeIsolatedDeliveryCheck(ctx, req.Workdir, spec.Command, effectiveTimeout)
+	if err != nil {
+		return DeliveryUnitCheckOutcome{}, err
+	}
+	if _, err := verifyDetachedCheckoutHead(ctx, gitBin, req.Workdir, req.AssembledRevision, commonDir); err != nil {
+		return DeliveryUnitCheckOutcome{}, mapPostRunHeadError(err)
+	}
+	if exitCode == 0 {
+		return DeliveryUnitCheckOutcome{
+			Passed:  true,
+			Summary: fmt.Sprintf("check %s passed", checkName),
+		}, nil
+	}
+	return DeliveryUnitCheckOutcome{
+		Passed:  false,
+		Summary: fmt.Sprintf("check %s failed (exit %d)", checkName, exitCode),
+	}, nil
+}
+
+func (r *TrustedDeliveryUnitCheckRunner) resolveProjectCheck(req DeliveryUnitVerifyRequest, checkName string) (DeliveryUnitCheckSpec, time.Duration, error) {
+	if r == nil {
+		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("delivery unit verification runner is unavailable")
+	}
+	if !validCanonicalUUID(req.ProjectID) {
+		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("invalid project identifier for delivery unit check")
+	}
+	if err := validateCheckWorkdirAndRevision(req.Workdir, req.AssembledRevision); err != nil {
+		return DeliveryUnitCheckSpec{}, 0, err
+	}
+	projCfg, ok := r.projects[req.ProjectID]
+	if !ok {
+		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("delivery unit verification check is not configured for this project")
+	}
+	if !acp.ValidDeliveryCheckName(checkName) {
+		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check name is invalid")
+	}
+	spec, ok := projCfg.Checks[checkName]
+	if !ok {
+		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check is unknown for this project")
+	}
+	if !validDeliveryUnitCommand(spec.Command) {
+		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check command is invalid")
+	}
+	timeout := projCfg.Timeout
+	if timeout == 0 {
+		timeout = defaultDeliveryCheckTimeout
+	}
+	if timeout < 0 || timeout > maxDeliveryCheckTimeout {
+		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check timeout exceeds limit")
+	}
+	return spec, timeout, nil
+}
+
+func validateCheckWorkdirAndRevision(workdir, revision string) error {
+	if err := local.CheckNoSymlinks(workdir); err != nil {
+		return domain.Conflict("delivery unit checkout path is unsafe")
+	}
+	info, err := os.Lstat(workdir)
+	if err != nil || !info.IsDir() {
+		return domain.Conflict("delivery unit checkout directory is unavailable")
+	}
+	if !validDeliveryCheckCommitSHA(revision) {
+		return domain.Conflict("delivery unit assembled revision is invalid")
+	}
+	return nil
+}
+
+func validDeliveryCheckCommitSHA(sha string) bool {
+	if (len(sha) != 40 && len(sha) != 64) || strings.ToLower(sha) != sha {
+		return false
+	}
+	_, err := hex.DecodeString(sha)
+	return err == nil
+}
+
+func validDeliveryUnitCommand(command []string) bool {
+	if len(command) == 0 || len(command) > acp.MaxDeliveryCheckArgs {
+		return false
+	}
+	if !filepath.IsAbs(command[0]) || filepath.Clean(command[0]) != command[0] || command[0] == "/" {
+		return false
+	}
+	for _, arg := range command {
+		if !utf8.ValidString(arg) || len(arg) > acp.MaxDeliveryCheckArgBytes || strings.ContainsRune(arg, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *TrustedDeliveryUnitCheckRunner) resolveTrustedGit() (string, error) {
+	if r.gitBin != "" {
+		return r.gitBin, nil
+	}
+	for dir := range strings.SplitSeq(deliveryCheckFixedPath, string(os.PathListSeparator)) {
+		candidate := filepath.Join(dir, "git")
+		info, err := os.Stat(candidate)
+		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("%w: trusted git binary unavailable", ErrDeliveryCheckLaunch)
+}
+
+func boundedCheckTimeout(ctx context.Context, configured time.Duration) (time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, mapCheckContextError(err)
+	}
+	effective := configured
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0, mapCheckContextError(context.DeadlineExceeded)
+		}
+		if remaining > deliveryCheckContextReserve && effective > remaining-deliveryCheckContextReserve {
+			effective = remaining - deliveryCheckContextReserve
+		}
+	}
+	return effective, nil
+}
+
+func ensureCheckExecutableOutsideRepo(executable, workdir, commonDir string) error {
+	protected := []string{workdir, commonDir}
+	if filepath.Base(commonDir) == ".git" {
+		if parent := filepath.Dir(commonDir); parent != "" && parent != "/" {
+			protected = append(protected, parent)
+		}
+	}
+	for _, root := range protected {
+		if pathWithinDir(root, executable) {
+			return domain.Conflict("delivery check executable must reside outside the checked repository")
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+		for _, root := range protected {
+			if pathWithinDir(root, resolved) {
+				return domain.Conflict("delivery check executable must reside outside the checked repository")
+			}
+		}
+	}
+	return nil
+}
+
+func pathWithinDir(dir, target string) bool {
+	if dir == "" || target == "" {
+		return false
+	}
+	rel, err := filepath.Rel(dir, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func verifyDetachedCheckoutHead(ctx context.Context, gitBin, workdir, wantSHA, expectedCommonDir string) (string, error) {
+	topLevel, code, err := runTrustedCheckGit(ctx, gitBin, workdir, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	if err != nil || code != 0 {
+		return "", mapGitVerifyError(err, "delivery unit checkout git verification failed")
+	}
+	if err := local.CheckNoSymlinks(topLevel); err != nil {
+		return "", domain.Conflict("delivery unit checkout toplevel is unsafe")
+	}
+	resolvedTop, err := filepath.EvalSymlinks(topLevel)
+	if err != nil || resolvedTop != workdir {
+		return "", domain.Conflict("delivery unit checkout toplevel mismatch")
+	}
+
+	commonDir, code, err := runTrustedCheckGit(ctx, gitBin, workdir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil || code != 0 {
+		return "", mapGitVerifyError(err, "delivery unit checkout git common-dir verification failed")
+	}
+	if err := local.CheckNoSymlinks(commonDir); err != nil {
+		return "", domain.Conflict("delivery unit checkout git common-dir is unsafe")
+	}
+	resolvedCommon, err := filepath.EvalSymlinks(commonDir)
+	if err != nil || resolvedCommon != commonDir {
+		return "", domain.Conflict("delivery unit checkout git common-dir must be canonical")
+	}
+	if expectedCommonDir != "" && commonDir != expectedCommonDir {
+		return "", domain.Conflict("delivery unit checkout repository identity changed during verification")
+	}
+
+	// Distinguish attached HEAD (exit 0), detached HEAD (exit 1), and Git failure (exit >1 or error).
+	_, symCode, symErr := runTrustedCheckGit(ctx, gitBin, workdir, "symbolic-ref", "-q", "HEAD")
+	switch {
+	case symErr == nil && symCode == 0:
+		return "", domain.Conflict("delivery unit checkout HEAD is not detached")
+	case symCode == 1:
+		// Confirmed HEAD is not a symbolic ref.
+	default:
+		return "", mapGitVerifyError(symErr, "delivery unit checkout HEAD verification failed")
+	}
+
+	headSHA, code, err := runTrustedCheckGit(ctx, gitBin, workdir, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	if err != nil || code != 0 {
+		return "", mapGitVerifyError(err, "delivery unit checkout HEAD commit verification failed")
+	}
+	if headSHA != wantSHA {
+		return "", domain.Conflict("delivery unit checkout HEAD does not match assembled revision")
+	}
+	return commonDir, nil
+}
+
+func mapGitVerifyError(err error, fallback string) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return mapCheckContextError(err)
+	}
+	return domain.Conflict(fallback)
+}
+
+func mapPostRunHeadError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	var dErr *domain.Error
+	if errors.As(err, &dErr) && dErr.Code == "conflict" {
+		return domain.Conflict("delivery unit checkout HEAD changed during verification")
+	}
+	return err
+}
+
+func runTrustedCheckGit(ctx context.Context, gitBin, workdir string, args ...string) (string, int, error) {
+	runCtx, cancel := context.WithTimeout(ctx, deliveryCheckGitTimeout)
+	defer cancel()
+	cmdArgs := append([]string{"-C", workdir, "-c", "core.hooksPath=" + os.DevNull}, args...)
+	// #nosec G204 -- Validated trusted git binary and fixed read-only verification arguments.
+	cmd := exec.CommandContext(runCtx, gitBin, cmdArgs...)
+	cmd.Env = []string{
+		"HOME=" + os.DevNull,
+		"PATH=" + deliveryCheckFixedPath,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_OPTIONAL_LOCKS=0",
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = killCmdProcessGroup(cmd)
+	cmd.WaitDelay = deliveryCheckWaitDelay
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	err := cmd.Run()
+	if cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if err == nil {
+		return strings.TrimSuffix(stdout.String(), "\n"), 0, nil
+	}
+	if runCtx.Err() != nil {
+		return "", -1, runCtx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return strings.TrimSuffix(stdout.String(), "\n"), exitErr.ExitCode(), err
+	}
+	return "", -1, err
+}
+
+func executeIsolatedDeliveryCheck(ctx context.Context, workdir string, command []string, timeout time.Duration) (int, error) {
+	ephemeralRoot, privateHome, privateTmp, err := createEphemeralCheckDirs()
+	if err != nil {
+		return -1, fmt.Errorf("%w: could not prepare private check environment", ErrDeliveryCheckLaunch)
+	}
+	defer func() { _ = os.RemoveAll(ephemeralRoot) }()
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	res, runErr := acp.RunSupervisedCommand(runCtx, acp.SupervisedCommand{
+		Command:        command,
+		Dir:            workdir,
+		Env:            buildDeliveryCheckEnv(privateHome, privateTmp),
+		MaxStdoutBytes: 1,
+		MaxStderrBytes: 1,
+	})
+	if runCtx.Err() != nil {
+		return -1, mapCheckContextError(runCtx.Err())
+	}
+	if runErr != nil {
+		return -1, fmt.Errorf("%w", ErrDeliveryCheckLaunch)
+	}
+	if res.Signaled || res.ExitCode < 0 {
+		return -1, fmt.Errorf("%w: terminated by signal", ErrDeliveryCheckLaunch)
+	}
+	return res.ExitCode, nil
+}
+
+func createEphemeralCheckDirs() (root, home, tmp string, err error) {
+	root, err = os.MkdirTemp("", "artel-check-*")
+	if err != nil {
+		return "", "", "", err
+	}
+	// #nosec G302 -- Ephemeral private directory requires 0700 owner permissions.
+	if err = os.Chmod(root, 0o700); err != nil {
+		_ = os.RemoveAll(root)
+		return "", "", "", err
+	}
+	home = filepath.Join(root, "home")
+	tmp = filepath.Join(root, "tmp")
+	if err = os.Mkdir(home, 0o700); err != nil {
+		_ = os.RemoveAll(root)
+		return "", "", "", err
+	}
+	if err = os.Mkdir(tmp, 0o700); err != nil {
+		_ = os.RemoveAll(root)
+		return "", "", "", err
+	}
+	return root, home, tmp, nil
+}
+
+func buildDeliveryCheckEnv(privateHome, privateTmp string) []string {
+	return []string{
+		"HOME=" + privateHome,
+		"TMPDIR=" + privateTmp,
+		"PATH=" + deliveryCheckFixedPath,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_NO_REPLACE_OBJECTS=1",
+	}
+}
+
+func killCmdProcessGroup(cmd *exec.Cmd) func() error {
+	return func() error {
+		if cmd.Process == nil {
+			return os.ErrProcessDone
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+}
+
+func mapCheckContextError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w: %w", ErrDeliveryCheckTimeout, context.DeadlineExceeded, &domain.Error{
+			Code:    "timeout",
+			Message: "delivery unit check timed out",
+		})
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	return err
+}

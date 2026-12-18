@@ -10,6 +10,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/local"
@@ -26,6 +27,13 @@ const (
 	DefaultReviewInitialProfile  = "hybrid"
 	DefaultReviewConfirmProfile  = "hybrid-final"
 	DefaultReviewCodexSandbox    = "read-only"
+
+	DefaultDeliveryCheckTimeoutSeconds = 30
+	MaxDeliveryCheckTimeoutSeconds     = 60
+	MaxDeliveryCheckNameBytes          = 64
+	MaxDeliveryChecksPerProject        = 32
+	MaxDeliveryCheckArgs               = 64
+	MaxDeliveryCheckArgBytes           = 4096
 
 	PlanningSkillMissingBlock    = "block"
 	PlanningSkillMissingFallback = "fallback"
@@ -75,11 +83,32 @@ type ReviewConfig struct {
 	CodexSandbox   string   `json:"codex_sandbox,omitempty"`
 }
 
+// DeliveryCheck configures one named trusted local check command with a fixed
+// argument vector (no shell, no caller-supplied parameters).
+type DeliveryCheck struct {
+	Command []string `json:"command"`
+}
+
+// DeliveryChecksConfig configures named trusted local checks for assembled
+// delivery units of one project.
+type DeliveryChecksConfig struct {
+	Default        string                   `json:"default"`
+	TimeoutSeconds int                      `json:"timeout_seconds,omitempty"`
+	Checks         map[string]DeliveryCheck `json:"checks"`
+}
+
+type rawDeliveryChecksConfig struct {
+	Default        string                   `json:"default"`
+	TimeoutSeconds json.RawMessage          `json:"timeout_seconds,omitempty"`
+	Checks         map[string]DeliveryCheck `json:"checks"`
+}
+
 type Project struct {
-	Coordinator           Profile       `json:"coordinator"`
-	Developer             Profile       `json:"developer"`
-	Review                *ReviewConfig `json:"review,omitempty"`
-	MaxConcurrentRequests int           `json:"max_concurrent_requests,omitempty"`
+	Coordinator           Profile               `json:"coordinator"`
+	Developer             Profile               `json:"developer"`
+	Review                *ReviewConfig         `json:"review,omitempty"`
+	DeliveryChecks        *DeliveryChecksConfig `json:"delivery_checks,omitempty"`
+	MaxConcurrentRequests int                   `json:"max_concurrent_requests,omitempty"`
 }
 
 // EffectiveMaxConcurrentRequests returns the validated per-project concurrency
@@ -95,10 +124,11 @@ func (p Project) EffectiveMaxConcurrentRequests() int {
 }
 
 type rawProject struct {
-	Coordinator           Profile         `json:"coordinator"`
-	Developer             Profile         `json:"developer"`
-	Review                *ReviewConfig   `json:"review,omitempty"`
-	MaxConcurrentRequests json.RawMessage `json:"max_concurrent_requests,omitempty"`
+	Coordinator           Profile                  `json:"coordinator"`
+	Developer             Profile                  `json:"developer"`
+	Review                *ReviewConfig            `json:"review,omitempty"`
+	DeliveryChecks        *rawDeliveryChecksConfig `json:"delivery_checks,omitempty"`
+	MaxConcurrentRequests json.RawMessage          `json:"max_concurrent_requests,omitempty"`
 }
 
 type rawConfig struct {
@@ -120,6 +150,77 @@ func validPlanningSkillName(name string) bool {
 		return false
 	}
 	return safeIdentifierSegment(name)
+}
+
+// ValidDeliveryCheckName reports whether name is a safe identifier for a
+// project-scoped named delivery check.
+func ValidDeliveryCheckName(name string) bool {
+	if len(name) == 0 || len(name) > MaxDeliveryCheckNameBytes || strings.Contains(name, "..") {
+		return false
+	}
+	return safeIdentifierSegment(name)
+}
+
+func validDeliveryCheckCommand(command []string) bool {
+	if len(command) == 0 || len(command) > MaxDeliveryCheckArgs {
+		return false
+	}
+	if !absolute(command[0]) || command[0] == "/" {
+		return false
+	}
+	for _, arg := range command {
+		if !utf8.ValidString(arg) || len(arg) > MaxDeliveryCheckArgBytes || strings.ContainsRune(arg, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseDeliveryCheckTimeoutSeconds(raw json.RawMessage) (int, error) {
+	if len(raw) == 0 {
+		return DefaultDeliveryCheckTimeoutSeconds, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, errors.New("invalid ACP project delivery checks config")
+	}
+	var seconds int
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&seconds); err != nil || dec.Decode(&struct{}{}) != io.EOF {
+		return 0, errors.New("invalid ACP project delivery checks config")
+	}
+	if seconds < 1 || seconds > MaxDeliveryCheckTimeoutSeconds {
+		return 0, errors.New("invalid ACP project delivery checks config")
+	}
+	return seconds, nil
+}
+
+func parseDeliveryChecksConfig(raw *rawDeliveryChecksConfig) (*DeliveryChecksConfig, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if !ValidDeliveryCheckName(raw.Default) || len(raw.Checks) == 0 || len(raw.Checks) > MaxDeliveryChecksPerProject {
+		return nil, errors.New("invalid ACP project delivery checks config")
+	}
+	timeout, err := parseDeliveryCheckTimeoutSeconds(raw.TimeoutSeconds)
+	if err != nil {
+		return nil, err
+	}
+	checks := make(map[string]DeliveryCheck, len(raw.Checks))
+	for name, chk := range raw.Checks {
+		if !ValidDeliveryCheckName(name) || !validDeliveryCheckCommand(chk.Command) {
+			return nil, errors.New("invalid ACP project delivery checks config")
+		}
+		checks[name] = DeliveryCheck{Command: append([]string(nil), chk.Command...)}
+	}
+	if _, ok := checks[raw.Default]; !ok {
+		return nil, errors.New("invalid ACP project delivery checks config")
+	}
+	return &DeliveryChecksConfig{
+		Default:        raw.Default,
+		TimeoutSeconds: timeout,
+		Checks:         checks,
+	}, nil
 }
 
 func (s *PlanningSkill) valid() bool {
@@ -284,10 +385,15 @@ func ReadConfig(path string) (Config, error) {
 		if err != nil {
 			return c, err
 		}
+		deliveryChecks, err := parseDeliveryChecksConfig(rp.DeliveryChecks)
+		if err != nil {
+			return c, err
+		}
 		c.Projects[id] = Project{
 			Coordinator:           rp.Coordinator,
 			Developer:             rp.Developer,
 			Review:                rp.Review,
+			DeliveryChecks:        deliveryChecks,
 			MaxConcurrentRequests: limit,
 		}
 	}

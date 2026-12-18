@@ -522,6 +522,54 @@ Boundaries and invariants:
 - **Zero workflow side effects:** Saving a plan never approves pending consultation cards, never starts development, never emits transitions/events, never wakes ACP participants, and never completes a handoff.
 - **ACP role instructions:** Both ACP role prompts (`internal/app/acp.go`) document `requests plan` / `plan --version N`, voluntary usage, and zero-approval boundaries; only the coordinator prompt documents `save-plan --expected-version` and conflict reconciliation (and honors any active planning skill `on_missing=block` stop rule). No TUI screens, automatic prompt injection, new channels, or profile schema changes are added.
 
+### Trusted local checks for assembled delivery groups (`delivery-groups verify`)
+
+To run a short owner-defined verification command against an already prepared `single_pr` (or other assembled) delivery unit via `artelctl delivery-groups verify`, add an optional `delivery_checks` block under `projects.<project-id>` in the private `0600` `--acp-config` file outside the checked repository:
+
+```json
+"delivery_checks": {
+  "default": "smoke",
+  "timeout_seconds": 30,
+  "checks": {
+    "smoke": {
+      "command": ["/srv/artel/checks/verify-project.sh", "--fast"]
+    }
+  }
+}
+```
+
+- **ACP config requirements and effect:** `delivery_checks` lives inside the existing private `--acp-config` file (owner-owned `0600` regular file in a `0700` directory without symlinks). All existing ACP requirements still apply: `artelctl` and valid `coordinator` / `developer` profiles remain required for each declared project, and starting `arteld` with `--acp-config` starts the ACP worker loop for any ready requests in configured projects. Without `--acp-config` (or when a project omits `delivery_checks`), `artelctl delivery-groups verify` keeps its fail-closed `HTTP 409 conflict` behavior and launches nothing; external delivery (`deliver`) remains disabled (`HTTP 409`/`403`).
+- **Isolated execution and integrity checks:** `arteld` executes `checks[default].command` directly (no shell, no caller-supplied arguments or client success flags) under a subreaper supervisor in an ephemeral detached checkout of `assembled_revision`, using fresh private `0700` `HOME` and `TMPDIR` directories and a fixed minimal `PATH` (`/usr/local/bin:/usr/bin:/bin`) with no owner environment variables or credentials. The executable (and any symlink target) must reside outside the checked repository and worktree. Trusted read-only `git` verifies that `HEAD` is detached and matches `assembled_revision` both before and after execution; switching `HEAD` (even to `base_revision` with exit `0`) fails closed (`HTTP 409`). Raw `stdout`/`stderr` is discarded and never stored in `checks_summary`.
+- **Duration limit and outcomes:** `timeout_seconds` applies to the whole block and defaults to `30` (allowed range `1..60`, fitting inside the `90s` HTTP handler / `95s` write deadline / `100s` CLI budget). On timeout or cancellation, the supervisor terminates and reaps the process tree and returns `HTTP 504` (`timeout`, unknown outcome—never recorded as passing). Normal exit `0` saves `checks_passed: true` for the exact `(base_revision, assembled_revision)` pair; normal nonzero exit saves `checks_passed: false` (`HTTP 200`) and prevents acceptance; launch errors, external signals, or config/integrity rejections fail without recording a passing check. Repeating the call with the same `--request-id` replays the committed receipt without re-running the command.
+- **Check pass vs. final acceptance:** Passing `delivery-groups verify` records `checks_passed: true` only. When a project requires mandatory review (`review_required: true`), `review_passed` remains `false` (no delivery-unit `revmux` runner is wired yet), so the unit stays in `awaiting_verification` (`verification.satisfied: false`) and cannot be accepted or delivered.
+
+Isolated owner invocation against a prepared `single_pr` unit (using `ARTEL_TMP`, `ARTELCTL`, `ARTEL_TOKEN`, `ARTEL_ENDPOINT`, `ACP_CONFIG`, `PROJECT`, `REQ_A`, and `REQ_B` from a disposable temporary instance):
+
+```sh
+# 1. Place the trusted check executable outside the checked repository
+mkdir -m 700 "$ARTEL_TMP/checks"
+cat <<'EOF' > "$ARTEL_TMP/checks/smoke.sh"
+#!/bin/sh
+set -eu
+git rev-parse --verify HEAD >/dev/null
+EOF
+chmod 700 "$ARTEL_TMP/checks/smoke.sh"
+
+# 2. Add projects.<PROJECT>.delivery_checks to $ACP_CONFIG and restart arteld with --acp-config "$ACP_CONFIG"
+
+# 3. Create, prepare, and verify the assembled single_pr unit (no client success flags)
+GROUP=$("$ARTELCTL" delivery-groups create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --project "$PROJECT" --selection request_list --mode single_pr \
+  --request "$REQ_A" --request "$REQ_B" | jq -r .group.id)
+PREP=$("$ARTELCTL" delivery-groups prepare --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --group "$GROUP")
+UNIT=$(printf '%s\n' "$PREP" | jq -r '.group.units[0].unit.id')
+VER=$(printf '%s\n' "$PREP" | jq -r '.group.units[0].unit.version')
+"$ARTELCTL" delivery-groups verify --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --group "$GROUP" --unit "$UNIT" --expected-version "$VER" | \
+  jq '{readiness: .readiness_state, review_required, verification}'
+```
+
 ### Request events, SSE watch, and external notifications (`agterm`)
 
 Owner-only event streaming and external notify-only alerts allow the request initiator to close a local overlay and still receive passive alerts for owner decisions, work blocks, and completion without polling request state or injecting input into any AI session. All endpoints and commands below require the owner token (`--token-file`); assignment credentials (`--agent-file` / `ARTEL_REQUEST_CREDENTIAL_FILE`) are rejected or ignored, and manual Pi observation and delivery (`artelctl observer`, `artelctl delivery`) remain separate.
