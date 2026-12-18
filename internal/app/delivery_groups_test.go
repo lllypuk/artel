@@ -535,6 +535,9 @@ func verifyAndDeliverCombinedUnit(t *testing.T, env *groupTestEnv, recipient *re
 		app.WithDeliveryUnitTarget(recipient),
 		app.WithDeliveryUnitCheckRunner(funcCheckRunner{
 			fn: func(_ context.Context, req app.DeliveryUnitVerifyRequest) (app.DeliveryUnitCheckOutcome, error) {
+				if req.ProjectRoot != env.repoDir {
+					return app.DeliveryUnitCheckOutcome{}, fmt.Errorf("unexpected ProjectRoot %q want %q", req.ProjectRoot, env.repoDir)
+				}
 				if _, statErr := os.Stat(filepath.Join(req.Workdir, "a.txt")); statErr != nil {
 					return app.DeliveryUnitCheckOutcome{}, statErr
 				}

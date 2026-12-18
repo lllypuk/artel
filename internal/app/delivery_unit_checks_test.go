@@ -114,6 +114,7 @@ func TestTrustedDeliveryUnitCheckRunnerRejectionAndIntegrity(t *testing.T) {
 	})
 	baseReq := app.DeliveryUnitVerifyRequest{
 		ProjectID:         projectID,
+		ProjectRoot:       fx.repoDir,
 		BaseRevision:      fx.baseSHA,
 		AssembledRevision: fx.headSHA,
 		Workdir:           fx.checkoutDir,
@@ -223,6 +224,7 @@ exit 7
 	})
 	req := app.DeliveryUnitVerifyRequest{
 		ProjectID:         projectID,
+		ProjectRoot:       fx.repoDir,
 		BaseRevision:      fx.baseSHA,
 		AssembledRevision: fx.headSHA,
 		Workdir:           fx.checkoutDir,
@@ -294,6 +296,7 @@ wait "$child"
 	})
 	req := app.DeliveryUnitVerifyRequest{
 		ProjectID:         projectID,
+		ProjectRoot:       fx.repoDir,
 		BaseRevision:      fx.baseSHA,
 		AssembledRevision: fx.headSHA,
 		Workdir:           fx.checkoutDir,
@@ -340,4 +343,123 @@ func TestNewDeliveryUnitCheckRunnerFromACPNilWhenUnconfigured(t *testing.T) {
 	if runner := app.NewDeliveryUnitCheckRunnerFromACP(cfg); runner != nil {
 		t.Fatalf("expected nil runner when no project configures delivery_checks, got %+v", runner)
 	}
+}
+
+func assertOutsideRepoBoundary(t *testing.T, projectRoot, checkoutDir, baseSHA, headSHA string) {
+	t.Helper()
+	outsideDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(outsideDir, "ran.marker")
+	inProjectScript := writeCheckScript(t, projectRoot, "repo-check.sh", `printf ran >> "`+marker+`"`)
+	symlinkToProject := filepath.Join(outsideDir, "link-to-project.sh")
+	if err := os.Symlink(inProjectScript, symlinkToProject); err != nil {
+		t.Fatal(err)
+	}
+	symlinkedDir := filepath.Join(outsideDir, "link-dir")
+	if err := os.Symlink(projectRoot, symlinkedDir); err != nil {
+		t.Fatal(err)
+	}
+	outsideScript := writeCheckScript(t, outsideDir, "outside-ok.sh", `exit 0`)
+
+	projectID := uuid.NewV4().String()
+	runner := app.NewTrustedDeliveryUnitCheckRunner(map[string]app.ProjectDeliveryChecks{
+		projectID: {
+			Default: "outside",
+			Timeout: 5 * time.Second,
+			Checks: map[string]app.DeliveryUnitCheckSpec{
+				"in_project":      {Command: []string{inProjectScript}},
+				"symlink_file":    {Command: []string{symlinkToProject}},
+				"symlink_dir_bin": {Command: []string{filepath.Join(symlinkedDir, "repo-check.sh")}},
+				"outside":         {Command: []string{outsideScript}},
+			},
+		},
+	})
+	req := app.DeliveryUnitVerifyRequest{
+		ProjectID:         projectID,
+		ProjectRoot:       projectRoot,
+		BaseRevision:      baseSHA,
+		AssembledRevision: headSHA,
+		Workdir:           checkoutDir,
+	}
+
+	for _, name := range []string{"in_project", "symlink_file", "symlink_dir_bin"} {
+		out, runErr := runner.RunNamedCheck(t.Context(), req, name)
+		assertDomainErrCode(t, runErr, "conflict")
+		if out.Passed {
+			t.Fatalf("%s must not pass", name)
+		}
+	}
+	// Missing ProjectRoot must fail closed without launching even an outside script.
+	reqNoRoot := req
+	reqNoRoot.ProjectRoot = ""
+	_, runErr := runner.RunChecks(t.Context(), reqNoRoot)
+	assertDomainErrCode(t, runErr, "conflict")
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("in-project check must never execute; marker stat err=%v", statErr)
+	}
+
+	// Genuine executable outside repository still succeeds.
+	out, err := runner.RunChecks(t.Context(), req)
+	if err != nil || !out.Passed {
+		t.Fatalf("expected outside check to pass, got %+v err=%v", out, err)
+	}
+}
+
+func TestTrustedDeliveryUnitCheckRunnerRejectsLinkedWorktreeAndSeparateGitDirExecutables(t *testing.T) {
+	// Observable failure: deriving the repository root only from filepath.Dir(commonDir)
+	// when Base(commonDir) == ".git" misses linked worktrees and --separate-git-dir
+	// checkouts, allowing command[0] or a symlink pointing into ProjectRoot to execute.
+	t.Run("linked_worktree_project_root", func(t *testing.T) {
+		fx := setupDetachedCheckRepo(t)
+		linkedParent, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		linkedRoot := filepath.Join(linkedParent, "owner-linked-wt")
+		runDeliveryGit(t, fx.repoDir, "worktree", "add", "-b", "owner-wt", linkedRoot, fx.baseSHA)
+		t.Cleanup(func() {
+			// #nosec G204 -- Fixed local git command removing temporary test worktree.
+			_ = exec.CommandContext(context.Background(), "git", "-C", fx.repoDir, "worktree", "remove", "--force", linkedRoot).Run()
+		})
+		assertOutsideRepoBoundary(t, linkedRoot, fx.checkoutDir, fx.baseSHA, fx.headSHA)
+	})
+
+	t.Run("separate_git_dir_project_root", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		projectRoot := filepath.Join(root, "project-checkout")
+		gitDir := filepath.Join(root, "external-git-storage")
+		// #nosec G204 -- Fixed local git init with --separate-git-dir in temp dir.
+		initCmd := exec.CommandContext(t.Context(), "git", "init", "--separate-git-dir="+gitDir, "-b", "main", projectRoot)
+		if out, initErr := initCmd.CombinedOutput(); initErr != nil {
+			t.Fatalf("git init --separate-git-dir: %v\n%s", initErr, out)
+		}
+		runDeliveryGit(t, projectRoot, "config", "user.name", "Artel Test")
+		runDeliveryGit(t, projectRoot, "config", "user.email", "test@artel.local")
+		if err := os.WriteFile(filepath.Join(projectRoot, "README.md"), []byte("base\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runDeliveryGit(t, projectRoot, "add", "README.md")
+		runDeliveryGit(t, projectRoot, "commit", "-m", "base")
+		baseSHA := strings.TrimSpace(runDeliveryGit(t, projectRoot, "rev-parse", "HEAD"))
+
+		if err := os.WriteFile(filepath.Join(projectRoot, "combined.txt"), []byte("a+b\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runDeliveryGit(t, projectRoot, "add", "combined.txt")
+		runDeliveryGit(t, projectRoot, "commit", "-m", "assembled")
+		headSHA := strings.TrimSpace(runDeliveryGit(t, projectRoot, "rev-parse", "HEAD"))
+
+		checkoutDir := filepath.Join(root, "detached-verify")
+		runDeliveryGit(t, projectRoot, "worktree", "add", "--detach", checkoutDir, headSHA)
+		t.Cleanup(func() {
+			// #nosec G204 -- Fixed local git command removing temporary test worktree.
+			_ = exec.CommandContext(context.Background(), "git", "-C", projectRoot, "worktree", "remove", "--force", checkoutDir).Run()
+		})
+		assertOutsideRepoBoundary(t, projectRoot, checkoutDir, baseSHA, headSHA)
+	})
 }

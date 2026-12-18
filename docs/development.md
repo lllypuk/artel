@@ -532,18 +532,18 @@ To run a short owner-defined verification command against an already prepared `s
   "timeout_seconds": 30,
   "checks": {
     "smoke": {
-      "command": ["/srv/artel/checks/verify-project.sh", "--fast"]
+      "command": ["/abs/path/outside/repo/smoke.sh"]
     }
   }
 }
 ```
 
 - **ACP config requirements and effect:** `delivery_checks` lives inside the existing private `--acp-config` file (owner-owned `0600` regular file in a `0700` directory without symlinks). All existing ACP requirements still apply: `artelctl` and valid `coordinator` / `developer` profiles remain required for each declared project, and starting `arteld` with `--acp-config` starts the ACP worker loop for any ready requests in configured projects. Without `--acp-config` (or when a project omits `delivery_checks`), `artelctl delivery-groups verify` keeps its fail-closed `HTTP 409 conflict` behavior and launches nothing; external delivery (`deliver`) remains disabled (`HTTP 409`/`403`).
-- **Isolated execution and integrity checks:** `arteld` executes `checks[default].command` directly (no shell, no caller-supplied arguments or client success flags) under a subreaper supervisor in an ephemeral detached checkout of `assembled_revision`, using fresh private `0700` `HOME` and `TMPDIR` directories and a fixed minimal `PATH` (`/usr/local/bin:/usr/bin:/bin`) with no owner environment variables or credentials. The executable (and any symlink target) must reside outside the checked repository and worktree. Trusted read-only `git` verifies that `HEAD` is detached and matches `assembled_revision` both before and after execution; switching `HEAD` (even to `base_revision` with exit `0`) fails closed (`HTTP 409`). Raw `stdout`/`stderr` is discarded and never stored in `checks_summary`.
-- **Duration limit and outcomes:** `timeout_seconds` applies to the whole block and defaults to `30` (allowed range `1..60`, fitting inside the `90s` HTTP handler / `95s` write deadline / `100s` CLI budget). On timeout or cancellation, the supervisor terminates and reaps the process tree and returns `HTTP 504` (`timeout`, unknown outcome—never recorded as passing). Normal exit `0` saves `checks_passed: true` for the exact `(base_revision, assembled_revision)` pair; normal nonzero exit saves `checks_passed: false` (`HTTP 200`) and prevents acceptance; launch errors, external signals, or config/integrity rejections fail without recording a passing check. Repeating the call with the same `--request-id` replays the committed receipt without re-running the command.
+- **Isolated execution and integrity checks:** `arteld` executes `checks[default].command` directly (no shell, no caller-supplied arguments or client success flags) under a subreaper supervisor in an ephemeral detached checkout of `assembled_revision`, using fresh private `0700` `HOME` and `TMPDIR` directories and a fixed minimal `PATH` (`/usr/local/bin:/usr/bin:/bin`) with no owner environment variables or credentials. The executable (and any symlink target) must reside outside the checked repository, its `git-common-dir`, linked worktrees, and the detached verification checkout. Trusted read-only `git` verifies that `HEAD` is detached and matches `assembled_revision` both before and after execution; switching `HEAD` (even to `base_revision` with exit `0`) fails closed (`HTTP 409`). Raw `stdout`/`stderr` is discarded and never stored in `checks_summary`.
+- **Duration limit and outcomes:** `timeout_seconds` applies to the whole block and defaults to `30` (allowed range `1..60`, fitting inside the `90s` HTTP handler / `95s` write deadline / `100s` CLI budget). When the check exceeds its timeout, the supervisor terminates and reaps the process tree and `arteld` returns `HTTP 504` (`timeout`, unknown outcome—never recorded as passing). On client cancellation or disconnect, the supervisor still terminates and reaps the process tree and never records a passing check, while an HTTP response is not guaranteed. Normal exit `0` saves `checks_passed: true` for the exact `(base_revision, assembled_revision)` pair; normal nonzero exit saves `checks_passed: false` (`HTTP 200`) and prevents acceptance; launch errors, external signals, or config/integrity rejections fail without recording a passing check. Repeating the call with the same `--request-id` replays the committed receipt without re-running the command.
 - **Check pass vs. final acceptance:** Passing `delivery-groups verify` records `checks_passed: true` only. When a project requires mandatory review (`review_required: true`), `review_passed` remains `false` (no delivery-unit `revmux` runner is wired yet), so the unit stays in `awaiting_verification` (`verification.satisfied: false`) and cannot be accepted or delivered.
 
-Isolated owner invocation against a prepared `single_pr` unit (using `ARTEL_TMP`, `ARTELCTL`, `ARTEL_TOKEN`, `ARTEL_ENDPOINT`, `ACP_CONFIG`, `PROJECT`, `REQ_A`, and `REQ_B` from a disposable temporary instance):
+Isolated owner invocation against a prepared `single_pr` unit (using `ARTEL_TMP`, `ARTELCTL`, `ARTEL_TOKEN`, `ARTEL_ENDPOINT`, `ACP_CONFIG`, `PROJECT`, `REQ_A`, and `REQ_B` from a disposable temporary instance where `$ACP_CONFIG` already contains valid `coordinator` and `developer` profiles):
 
 ```sh
 # 1. Place the trusted check executable outside the checked repository
@@ -555,9 +555,20 @@ git rev-parse --verify HEAD >/dev/null
 EOF
 chmod 700 "$ARTEL_TMP/checks/smoke.sh"
 
-# 2. Add projects.<PROJECT>.delivery_checks to $ACP_CONFIG and restart arteld with --acp-config "$ACP_CONFIG"
+# 2. Wire the exact smoke.sh path into projects.<PROJECT>.delivery_checks while preserving
+#    existing ACP profiles and 0600 file permissions on $ACP_CONFIG
+(
+  umask 077
+  jq --arg project "$PROJECT" --arg script "$ARTEL_TMP/checks/smoke.sh" \
+    '.projects[$project].delivery_checks = {default: "smoke", timeout_seconds: 30, checks: {smoke: {command: [$script]}}}' \
+    "$ACP_CONFIG" > "$ACP_CONFIG.tmp" && mv "$ACP_CONFIG.tmp" "$ACP_CONFIG"
+)
 
-# 3. Create, prepare, and verify the assembled single_pr unit (no client success flags)
+# 3. Stop Shell 1 arteld, restart it with --listen 127.0.0.1:0 --acp-config "$ACP_CONFIG",
+#    and update ARTEL_ENDPOINT in Shell 2 to the newly printed ephemeral port:
+#    export ARTEL_ENDPOINT="http://127.0.0.1:<NEW_PORT>"
+
+# 4. Create, prepare, and verify the assembled single_pr unit (no client success flags)
 GROUP=$("$ARTELCTL" delivery-groups create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
   --project "$PROJECT" --selection request_list --mode single_pr \
   --request "$REQ_A" --request "$REQ_B" | jq -r .group.id)

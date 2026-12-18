@@ -143,7 +143,7 @@ func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req 
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
-	if err := ensureCheckExecutableOutsideRepo(spec.Command[0], req.Workdir, commonDir); err != nil {
+	if err := ensureCheckExecutableOutsideRepo(ctx, gitBin, spec.Command[0], req.ProjectRoot, req.Workdir, commonDir); err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
 	effectiveTimeout, err := boundedCheckTimeout(ctx, timeout)
@@ -176,7 +176,7 @@ func (r *TrustedDeliveryUnitCheckRunner) resolveProjectCheck(req DeliveryUnitVer
 	if !validCanonicalUUID(req.ProjectID) {
 		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("invalid project identifier for delivery unit check")
 	}
-	if err := validateCheckWorkdirAndRevision(req.Workdir, req.AssembledRevision); err != nil {
+	if err := validateCheckWorkdirAndRevision(req.ProjectRoot, req.Workdir, req.AssembledRevision); err != nil {
 		return DeliveryUnitCheckSpec{}, 0, err
 	}
 	projCfg, ok := r.projects[req.ProjectID]
@@ -203,7 +203,14 @@ func (r *TrustedDeliveryUnitCheckRunner) resolveProjectCheck(req DeliveryUnitVer
 	return spec, timeout, nil
 }
 
-func validateCheckWorkdirAndRevision(workdir, revision string) error {
+func validateCheckWorkdirAndRevision(projectRoot, workdir, revision string) error {
+	if err := local.CheckNoSymlinks(projectRoot); err != nil {
+		return domain.Conflict("delivery unit project root path is unsafe")
+	}
+	rootInfo, err := os.Lstat(projectRoot)
+	if err != nil || !rootInfo.IsDir() {
+		return domain.Conflict("delivery unit project root directory is unavailable")
+	}
 	if err := local.CheckNoSymlinks(workdir); err != nil {
 		return domain.Conflict("delivery unit checkout path is unsafe")
 	}
@@ -271,26 +278,74 @@ func boundedCheckTimeout(ctx context.Context, configured time.Duration) (time.Du
 	return effective, nil
 }
 
-func ensureCheckExecutableOutsideRepo(executable, workdir, commonDir string) error {
-	protected := []string{workdir, commonDir}
-	if filepath.Base(commonDir) == ".git" {
-		if parent := filepath.Dir(commonDir); parent != "" && parent != "/" {
-			protected = append(protected, parent)
-		}
+func ensureCheckExecutableOutsideRepo(ctx context.Context, gitBin, executable, projectRoot, workdir, commonDir string) error {
+	protected, err := collectProtectedRepoRoots(ctx, gitBin, projectRoot, workdir, commonDir)
+	if err != nil {
+		return err
 	}
-	for _, root := range protected {
-		if pathWithinDir(root, executable) {
-			return domain.Conflict("delivery check executable must reside outside the checked repository")
-		}
-	}
-	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+	candidates := collectExecutablePaths(executable)
+	for _, candidate := range candidates {
 		for _, root := range protected {
-			if pathWithinDir(root, resolved) {
+			if pathWithinDir(root, candidate) {
 				return domain.Conflict("delivery check executable must reside outside the checked repository")
 			}
 		}
 	}
 	return nil
+}
+
+func collectProtectedRepoRoots(ctx context.Context, gitBin, projectRoot, workdir, commonDir string) ([]string, error) {
+	roots := []string{workdir, commonDir}
+	if filepath.Base(commonDir) == ".git" {
+		if parent := filepath.Dir(commonDir); parent != "" && parent != "/" {
+			roots = append(roots, parent)
+		}
+	}
+	if projectRoot != "" {
+		roots = append(roots, projectRoot)
+		if resolved, err := filepath.EvalSymlinks(projectRoot); err == nil && resolved != "" {
+			roots = append(roots, resolved)
+		}
+	}
+	wtRoots, err := listCheckoutWorktreeRoots(ctx, gitBin, workdir)
+	if err != nil {
+		return nil, err
+	}
+	roots = append(roots, wtRoots...)
+	return roots, nil
+}
+
+func listCheckoutWorktreeRoots(ctx context.Context, gitBin, workdir string) ([]string, error) {
+	out, code, err := runTrustedCheckGit(ctx, gitBin, workdir, "worktree", "list", "--porcelain", "-z")
+	if err != nil || code != 0 {
+		return nil, mapGitVerifyError(err, "delivery unit checkout worktree verification failed")
+	}
+	var roots []string
+	for tok := range strings.SplitSeq(out, "\x00") {
+		rawPath, ok := strings.CutPrefix(tok, "worktree ")
+		if !ok || rawPath == "" {
+			continue
+		}
+		cleanPath := filepath.Clean(rawPath)
+		if filepath.IsAbs(cleanPath) && cleanPath != "/" {
+			roots = append(roots, cleanPath)
+			if resolved, evalErr := filepath.EvalSymlinks(cleanPath); evalErr == nil && resolved != "" && resolved != "/" {
+				roots = append(roots, resolved)
+			}
+		}
+	}
+	return roots, nil
+}
+
+func collectExecutablePaths(executable string) []string {
+	paths := []string{executable}
+	if resolved, err := filepath.EvalSymlinks(executable); err == nil && resolved != "" {
+		paths = append(paths, resolved)
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(executable)); err == nil && resolvedDir != "" {
+		paths = append(paths, filepath.Join(resolvedDir, filepath.Base(executable)))
+	}
+	return paths
 }
 
 func pathWithinDir(dir, target string) bool {

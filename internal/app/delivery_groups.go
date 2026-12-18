@@ -106,6 +106,7 @@ type DeliveryUnitTargetInspector interface {
 // verified revisions to a trusted daemon-configured verifier.
 type DeliveryUnitVerifyRequest struct {
 	ProjectID         string
+	ProjectRoot       string
 	GroupID           string
 	UnitID            string
 	UnitKey           string
@@ -1791,6 +1792,7 @@ func (s *DeliveryGroupService) runTrustedUnitVerification(
 	err := s.workspaces.WithDeliveryUnitCheckout(ctx, verifiedGit, func(workdir string) error {
 		req := DeliveryUnitVerifyRequest{
 			ProjectID:         u.ProjectID,
+			ProjectRoot:       verifiedGit.ProjectRoot,
 			GroupID:           u.GroupID,
 			UnitID:            u.ID,
 			UnitKey:           u.UnitKey,
