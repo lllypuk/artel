@@ -7,6 +7,7 @@ import (
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/revmuxrun"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 // SetCheckoutCleanupLockTimeoutForTest overrides the project-lock wait timeout
@@ -19,6 +20,13 @@ func (w *RequestWorkspaces) SetCheckoutCleanupLockTimeoutForTest(d time.Duration
 // tests can deterministically exercise lock-contention and timeout behavior.
 func (w *RequestWorkspaces) LockProjectRootForTest(ctx context.Context, projectRoot string) (func(), error) {
 	return w.lockPath(ctx, projectRoot)
+}
+
+// SetBeforeMutateLockHookForTest installs a deterministic test hook invoked
+// after MutateRequest's initial prepare and immediately before awaiting the
+// project workspace lock.
+func (w *RequestWorkspaces) SetBeforeMutateLockHookForTest(fn func(store.RequestTarget)) {
+	w.beforeMutateLockHook = fn
 }
 
 // SetPrepareHooksForTest installs deterministic synchronization/crash hooks
