@@ -51,10 +51,11 @@ type ReviseEpicGoalVersionInput struct {
 }
 
 // LinkRequestToEpicGoalInput explicitly binds an existing work request to an
-// epic goal in the same project.
+// epic goal in the same project before the expected version has been decided.
 type LinkRequestToEpicGoalInput struct {
 	ProjectID       string `json:"project_id"`
 	GoalID          string `json:"goal_id"`
+	ExpectedVersion int64  `json:"expected_version"`
 	RequestID       string `json:"request_id"`
 	DeliveryItemKey string `json:"delivery_item_key,omitempty"`
 }
@@ -70,7 +71,8 @@ type DecideEpicGoalInput struct {
 // requestEpicGoalApproved holds for work_requests r when r is either not
 // explicitly linked in epic_goal_requests (preserving ordinary v3 and
 // epic_key-only requests) or its linked same-project goal has an owner
-// approval decision on its latest version.
+// approval decision on its latest version whose delivery scope still includes
+// r's bound delivery_item_key (when non-empty).
 const requestEpicGoalApproved = `(
  NOT EXISTS (SELECT 1 FROM epic_goal_requests egr WHERE egr.request_id = r.id)
  OR EXISTS (
@@ -78,10 +80,18 @@ const requestEpicGoalApproved = `(
   FROM epic_goal_requests egr
   JOIN epic_goals eg ON eg.id = egr.goal_id AND eg.project_id = r.project_id AND egr.project_id = r.project_id
   JOIN epic_goal_decisions egd ON egd.goal_id = eg.id
-   AND egd.goal_version = (SELECT MAX(egv.version) FROM epic_goal_versions egv WHERE egv.goal_id = eg.id)
+   AND egd.goal_version = (SELECT MAX(egv_max.version) FROM epic_goal_versions egv_max WHERE egv_max.goal_id = eg.id)
    AND egd.decision = 'approved'
    AND egd.actor = 'owner'
+  JOIN epic_goal_versions egv ON egv.goal_id = eg.id AND egv.version = egd.goal_version
   WHERE egr.request_id = r.id
+   AND (
+    egr.delivery_item_key = ''
+    OR EXISTS (
+     SELECT 1 FROM json_each(egv.record, '$.delivery_scope') ds
+     WHERE json_extract(ds.value, '$.key') = egr.delivery_item_key
+    )
+   )
  )
 )`
 
@@ -99,12 +109,20 @@ const assignmentEpicGoalMatches = `(
   FROM epic_goal_requests egr
   JOIN epic_goals eg ON eg.id = egr.goal_id AND eg.project_id = r.project_id AND egr.project_id = r.project_id
   JOIN epic_goal_decisions egd ON egd.goal_id = eg.id
-   AND egd.goal_version = (SELECT MAX(egv.version) FROM epic_goal_versions egv WHERE egv.goal_id = eg.id)
+   AND egd.goal_version = (SELECT MAX(egv_max.version) FROM epic_goal_versions egv_max WHERE egv_max.goal_id = eg.id)
    AND egd.decision = 'approved'
    AND egd.actor = 'owner'
+  JOIN epic_goal_versions egv ON egv.goal_id = eg.id AND egv.version = egd.goal_version
   WHERE egr.request_id = r.id
    AND a.approved_goal_id = eg.id
    AND a.approved_goal_version = egd.goal_version
+   AND (
+    egr.delivery_item_key = ''
+    OR EXISTS (
+     SELECT 1 FROM json_each(egv.record, '$.delivery_scope') ds
+     WHERE json_extract(ds.value, '$.key') = egr.delivery_item_key
+    )
+   )
  )
 )`
 
@@ -329,6 +347,15 @@ func linkRequestToEpicGoalTx(
 		if !domain.ValidEpicGoalKey(binding.DeliveryItemKey) || !hasDeliveryItemKey(latest.DeliveryScope, binding.DeliveryItemKey) {
 			return domain.EpicGoalRequestLink{}, domain.Invalid("delivery_item_key must match current epic goal delivery scope")
 		}
+		var itemTaken bool
+		if err := tx.QueryRowContext(ctx,
+			"SELECT EXISTS(SELECT 1 FROM epic_goal_requests WHERE goal_id=? AND delivery_item_key=?)",
+			goal.ID, binding.DeliveryItemKey).Scan(&itemTaken); err != nil {
+			return domain.EpicGoalRequestLink{}, err
+		}
+		if itemTaken {
+			return domain.EpicGoalRequestLink{}, domain.Conflict("delivery_item_key is already linked to another request")
+		}
 	}
 	var reqProjectID, reqState string
 	err := tx.QueryRowContext(ctx, "SELECT project_id, json_extract(record,'$.state') FROM work_requests WHERE id=?", binding.RequestID).
@@ -484,8 +511,58 @@ func (s *Store) CreateEpicGoal(ctx context.Context, actor, key string, in Create
 	return res, tx.Commit()
 }
 
+func verifyLinkedDeliveryItemsPreservedTx(ctx context.Context, tx *sql.Tx, goalID string, scope []domain.EpicGoalDeliveryItem) error {
+	links, err := loadEpicGoalLinksTx(ctx, tx, goalID)
+	if err != nil {
+		return err
+	}
+	for _, link := range links {
+		if link.DeliveryItemKey != "" && !hasDeliveryItemKey(scope, link.DeliveryItemKey) {
+			return domain.Conflict("linked delivery scope item cannot be removed")
+		}
+	}
+	return nil
+}
+
+func linkRequestToGoalForVersionTx(ctx context.Context, tx *sql.Tx, in LinkRequestToEpicGoalInput) ([]byte, error) {
+	goal, err := loadEpicGoalRowTx(ctx, tx, in.GoalID)
+	if err != nil {
+		return nil, err
+	}
+	if goal.ProjectID != in.ProjectID {
+		return nil, &domain.Error{Code: "forbidden", Message: "epic goal belongs to a different project"}
+	}
+	if err := writableProjectTx(ctx, tx, goal.ProjectID); err != nil {
+		return nil, err
+	}
+	latest, err := loadLatestEpicGoalVersionTx(ctx, tx, goal.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := domain.CheckEpicGoalVersion(in.ExpectedVersion, latest.Version); err != nil {
+		return nil, err
+	}
+	var alreadyDecided bool
+	if err := tx.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM epic_goal_decisions WHERE goal_id=? AND goal_version=?)",
+		goal.ID, latest.Version).Scan(&alreadyDecided); err != nil {
+		return nil, err
+	}
+	if alreadyDecided {
+		return nil, domain.Conflict("cannot link request after epic goal version decision")
+	}
+	link, err := linkRequestToEpicGoalTx(ctx, tx, goal, latest, EpicGoalRequestBinding{
+		RequestID:       in.RequestID,
+		DeliveryItemKey: in.DeliveryItemKey,
+	}, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(link)
+}
+
 // LinkRequestToEpicGoal explicitly associates an existing work request with an
-// epic goal in the same project.
+// epic goal in the same project before the expected version has been decided.
 func (s *Store) LinkRequestToEpicGoal(ctx context.Context, actor, key string, in LinkRequestToEpicGoalInput) (Result, error) {
 	if !observerUUID(key) {
 		return Result{}, domain.Invalid("canonical idempotency UUID required")
@@ -505,29 +582,7 @@ func (s *Store) LinkRequestToEpicGoal(ctx context.Context, actor, key string, in
 	if res, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return res, err
 	}
-	goal, err := loadEpicGoalRowTx(ctx, tx, in.GoalID)
-	if err != nil {
-		return Result{}, err
-	}
-	if goal.ProjectID != in.ProjectID {
-		return Result{}, &domain.Error{Code: "forbidden", Message: "epic goal belongs to a different project"}
-	}
-	if err := writableProjectTx(ctx, tx, goal.ProjectID); err != nil {
-		return Result{}, err
-	}
-	latest, err := loadLatestEpicGoalVersionTx(ctx, tx, goal.ID)
-	if err != nil {
-		return Result{}, err
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	link, err := linkRequestToEpicGoalTx(ctx, tx, goal, latest, EpicGoalRequestBinding{
-		RequestID:       in.RequestID,
-		DeliveryItemKey: in.DeliveryItemKey,
-	}, now)
-	if err != nil {
-		return Result{}, err
-	}
-	body, err := json.Marshal(link)
+	body, err := linkRequestToGoalForVersionTx(ctx, tx, in)
 	if err != nil {
 		return Result{}, err
 	}
@@ -538,10 +593,70 @@ func (s *Store) LinkRequestToEpicGoal(ctx context.Context, actor, key string, in
 	return res, tx.Commit()
 }
 
+func reviseEpicGoalVersionTx(ctx context.Context, tx *sql.Tx, actor, goalID string, in ReviseEpicGoalVersionInput) ([]byte, error) {
+	goal, err := loadEpicGoalRowTx(ctx, tx, goalID)
+	if err != nil {
+		return nil, err
+	}
+	if goal.ProjectID != in.ProjectID {
+		return nil, &domain.Error{Code: "forbidden", Message: "epic goal belongs to a different project"}
+	}
+	if err := writableProjectTx(ctx, tx, goal.ProjectID); err != nil {
+		return nil, err
+	}
+	prev, err := loadLatestEpicGoalVersionTx(ctx, tx, goal.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := domain.CheckEpicGoalVersion(in.ExpectedVersion, prev.Version); err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	next := domain.EpicGoalVersion{
+		GoalID:        goal.ID,
+		ProjectID:     goal.ProjectID,
+		Version:       prev.Version + 1,
+		Goal:          in.Goal,
+		Criteria:      in.Criteria,
+		Boundaries:    in.Boundaries,
+		DeliveryScope: in.DeliveryScope,
+		CreatedBy:     actor,
+		CreatedAt:     now,
+	}
+	if err := domain.ValidateEpicGoalVersion(next, &prev); err != nil {
+		return nil, err
+	}
+	if err := verifyLinkedDeliveryItemsPreservedTx(ctx, tx, goal.ID, next.DeliveryScope); err != nil {
+		return nil, err
+	}
+	goal.CurrentVersion = next.Version
+	goalBody, err := json.Marshal(goal)
+	if err != nil {
+		return nil, err
+	}
+	nextBody, err := json.Marshal(next)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO epic_goal_versions(goal_id,version,created_by,created_at,record) VALUES(?,?,?,?,?)",
+		next.GoalID, next.Version, next.CreatedBy, next.CreatedAt, string(nextBody)); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE epic_goals SET record=? WHERE id=?", string(goalBody), goal.ID); err != nil {
+		return nil, err
+	}
+	if err := invalidateStalePendingReviewsForGoalTx(ctx, tx, goal.ID, next.Version, now); err != nil {
+		return nil, err
+	}
+	return nextBody, nil
+}
+
 // ReviseEpicGoalVersion records a new immutable condition version for goalID,
 // requiring optimistic concurrency on ExpectedVersion and preserving every
-// mandatory criterion from the previous version. Any pending reviews for linked
-// requests are marked stale so they cannot remain active across the revision.
+// mandatory criterion and linked delivery scope item from the previous version.
+// Any pending reviews for linked requests are marked stale so they cannot
+// remain active across the revision.
 func (s *Store) ReviseEpicGoalVersion(ctx context.Context, actor, goalID, key string, in ReviseEpicGoalVersionInput) (Result, error) {
 	if !observerUUID(key) {
 		return Result{}, domain.Invalid("canonical idempotency UUID required")
@@ -561,56 +676,8 @@ func (s *Store) ReviseEpicGoalVersion(ctx context.Context, actor, goalID, key st
 	if res, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return res, err
 	}
-	goal, err := loadEpicGoalRowTx(ctx, tx, goalID)
+	nextBody, err := reviseEpicGoalVersionTx(ctx, tx, actor, goalID, in)
 	if err != nil {
-		return Result{}, err
-	}
-	if goal.ProjectID != in.ProjectID {
-		return Result{}, &domain.Error{Code: "forbidden", Message: "epic goal belongs to a different project"}
-	}
-	if err := writableProjectTx(ctx, tx, goal.ProjectID); err != nil {
-		return Result{}, err
-	}
-	prev, err := loadLatestEpicGoalVersionTx(ctx, tx, goal.ID)
-	if err != nil {
-		return Result{}, err
-	}
-	if err := domain.CheckEpicGoalVersion(in.ExpectedVersion, prev.Version); err != nil {
-		return Result{}, err
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	next := domain.EpicGoalVersion{
-		GoalID:        goal.ID,
-		ProjectID:     goal.ProjectID,
-		Version:       prev.Version + 1,
-		Goal:          in.Goal,
-		Criteria:      in.Criteria,
-		Boundaries:    in.Boundaries,
-		DeliveryScope: in.DeliveryScope,
-		CreatedBy:     actor,
-		CreatedAt:     now,
-	}
-	if err := domain.ValidateEpicGoalVersion(next, &prev); err != nil {
-		return Result{}, err
-	}
-	goal.CurrentVersion = next.Version
-	goalBody, err := json.Marshal(goal)
-	if err != nil {
-		return Result{}, err
-	}
-	nextBody, err := json.Marshal(next)
-	if err != nil {
-		return Result{}, err
-	}
-	if _, err := tx.ExecContext(ctx,
-		"INSERT INTO epic_goal_versions(goal_id,version,created_by,created_at,record) VALUES(?,?,?,?,?)",
-		next.GoalID, next.Version, next.CreatedBy, next.CreatedAt, string(nextBody)); err != nil {
-		return Result{}, err
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE epic_goals SET record=? WHERE id=?", string(goalBody), goal.ID); err != nil {
-		return Result{}, err
-	}
-	if err := invalidateStalePendingReviewsForGoalTx(ctx, tx, goal.ID, next.Version, now); err != nil {
 		return Result{}, err
 	}
 	res := Result{Status: 200, Body: nextBody}
@@ -884,12 +951,12 @@ func loadRequestEpicGoalStateTx(ctx context.Context, tx *sql.Tx, requestID strin
 	if err != nil || !hasEpicGoals {
 		return requestEpicGoalState{}, err
 	}
-	var goalID, linkProjectID, reqProjectID, goalProjectID string
-	err = tx.QueryRowContext(ctx, `SELECT egr.goal_id, egr.project_id, r.project_id, eg.project_id
+	var goalID, linkProjectID, reqProjectID, goalProjectID, deliveryItemKey string
+	err = tx.QueryRowContext(ctx, `SELECT egr.goal_id, egr.project_id, r.project_id, eg.project_id, egr.delivery_item_key
  FROM epic_goal_requests egr
  JOIN work_requests r ON r.id = egr.request_id
  JOIN epic_goals eg ON eg.id = egr.goal_id
- WHERE egr.request_id = ?`, requestID).Scan(&goalID, &linkProjectID, &reqProjectID, &goalProjectID)
+ WHERE egr.request_id = ?`, requestID).Scan(&goalID, &linkProjectID, &reqProjectID, &goalProjectID, &deliveryItemKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return requestEpicGoalState{}, nil
 	}
@@ -901,10 +968,19 @@ func loadRequestEpicGoalStateTx(ctx context.Context, tx *sql.Tx, requestID strin
 		GoalID:         goalID,
 		ProjectMatches: linkProjectID == reqProjectID && goalProjectID == reqProjectID,
 	}
-	if err := tx.QueryRowContext(ctx, "SELECT coalesce(MAX(version), 0) FROM epic_goal_versions WHERE goal_id=?", goalID).Scan(&st.LatestVersion); err != nil {
+	latest, err := loadLatestEpicGoalVersionTx(ctx, tx, goalID)
+	if err != nil {
+		var domErr *domain.Error
+		if errors.As(err, &domErr) && domErr.Code == "not_found" {
+			return st, nil
+		}
 		return requestEpicGoalState{}, err
 	}
+	st.LatestVersion = latest.Version
 	if st.LatestVersion <= 0 || !st.ProjectMatches {
+		return st, nil
+	}
+	if deliveryItemKey != "" && !hasDeliveryItemKey(latest.DeliveryScope, deliveryItemKey) {
 		return st, nil
 	}
 	var approved bool

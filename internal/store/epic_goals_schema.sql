@@ -41,4 +41,5 @@ CREATE TABLE IF NOT EXISTS epic_goal_requests (
 );
 CREATE INDEX IF NOT EXISTS epic_goal_requests_goal ON epic_goal_requests(goal_id);
 CREATE INDEX IF NOT EXISTS epic_goal_requests_project ON epic_goal_requests(project_id, goal_id);
+CREATE UNIQUE INDEX IF NOT EXISTS epic_goal_requests_goal_item ON epic_goal_requests(goal_id, delivery_item_key) WHERE delivery_item_key != '';
 PRAGMA user_version=28;

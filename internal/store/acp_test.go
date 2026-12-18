@@ -1221,7 +1221,7 @@ func TestClaimACPWithProfileAndPromptStartEpicGoalGating(t *testing.T) {
 		Goal:            "Revised v2 before prompt start",
 		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "v2", Required: true}},
 		Boundaries:      []string{"Local only"},
-		DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A", CriteriaIDs: []string{"auth-cache"}}},
+		DeliveryScope:   linkedPairDeliveryScope("A v2", "B v2"),
 	})
 	mustDecideEpicGoal(t, b.Store, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
 		ProjectID: b.project, ExpectedVersion: 2, Decision: domain.EpicGoalDecisionApproved,
@@ -1244,7 +1244,7 @@ func TestClaimACPWithProfileAndPromptStartEpicGoalGating(t *testing.T) {
 		Goal:            "Revised v3 during setup",
 		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "v3", Required: true}},
 		Boundaries:      []string{"Local only"},
-		DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A", CriteriaIDs: []string{"auth-cache"}}},
+		DeliveryScope:   linkedPairDeliveryScope("A v2", "B v2"),
 	})
 	mustDecideEpicGoal(t, b.Store, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
 		ProjectID: b.project, ExpectedVersion: 3, Decision: domain.EpicGoalDecisionApproved,

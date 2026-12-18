@@ -74,6 +74,13 @@ func mustDecideEpicGoal(t *testing.T, s *Store, actor, goalID, key string, in De
 	return dec
 }
 
+func linkedPairDeliveryScope(titleA, titleB string) []domain.EpicGoalDeliveryItem {
+	return []domain.EpicGoalDeliveryItem{
+		{Key: "feature-a", Title: titleA, CriteriaIDs: []string{"auth-cache"}},
+		{Key: "feature-b", Title: titleB, CriteriaIDs: []string{"auth-cache"}},
+	}
+}
+
 func createLinkedPair(t *testing.T, s *Store, projectID string) (req1, req2 string, view domain.EpicGoalView) {
 	t.Helper()
 	req1 = createStoreRequest(t, s, projectID, "Feature A")
@@ -200,7 +207,7 @@ func TestEpicGoalValidationAndConflictRejections(t *testing.T) {
 
 	// Foreign project link/read/revise/decide rejected.
 	_, err = s.LinkRequestToEpicGoal(t.Context(), domain.Coordinator, uuid.NewV4().String(), LinkRequestToEpicGoalInput{
-		ProjectID: projA, GoalID: view.Goal.ID, RequestID: reqB,
+		ProjectID: projA, GoalID: view.Goal.ID, ExpectedVersion: 1, RequestID: reqB,
 	})
 	assertStoreErrCode(t, err, "forbidden")
 	_, err = s.ReadEpicGoal(t.Context(), projB, view.Goal.ID)
@@ -213,13 +220,23 @@ func TestEpicGoalValidationAndConflictRejections(t *testing.T) {
 	// Request substitution (linking an already linked request to another goal) is rejected.
 	otherGoal := mustCreateEpicGoal(t, s, domain.Coordinator, sampleEpicGoalInput(projA))
 	_, err = s.LinkRequestToEpicGoal(t.Context(), domain.Coordinator, uuid.NewV4().String(), LinkRequestToEpicGoalInput{
-		ProjectID: projA, GoalID: otherGoal.Goal.ID, RequestID: reqA1,
+		ProjectID: projA, GoalID: otherGoal.Goal.ID, ExpectedVersion: 1, RequestID: reqA1,
 	})
 	assertStoreErrCode(t, err, "conflict")
 
-	// Linking a second valid request succeeds.
+	// Linking with stale expected_version or reusing an already-bound delivery_item_key is rejected.
+	_, err = s.LinkRequestToEpicGoal(t.Context(), domain.Coordinator, uuid.NewV4().String(), LinkRequestToEpicGoalInput{
+		ProjectID: projA, GoalID: view.Goal.ID, ExpectedVersion: 0, RequestID: reqA2, DeliveryItemKey: "feature-b",
+	})
+	assertStoreErrCode(t, err, "conflict")
+	_, err = s.LinkRequestToEpicGoal(t.Context(), domain.Coordinator, uuid.NewV4().String(), LinkRequestToEpicGoalInput{
+		ProjectID: projA, GoalID: view.Goal.ID, ExpectedVersion: 1, RequestID: reqA2, DeliveryItemKey: "feature-a",
+	})
+	assertStoreErrCode(t, err, "conflict")
+
+	// Linking a second valid request succeeds before v1 is decided.
 	if _, err := s.LinkRequestToEpicGoal(t.Context(), domain.Coordinator, uuid.NewV4().String(), LinkRequestToEpicGoalInput{
-		ProjectID: projA, GoalID: view.Goal.ID, RequestID: reqA2, DeliveryItemKey: "feature-b",
+		ProjectID: projA, GoalID: view.Goal.ID, ExpectedVersion: 1, RequestID: reqA2, DeliveryItemKey: "feature-b",
 	}); err != nil {
 		t.Fatalf("link second request: %v", err)
 	}
@@ -232,7 +249,8 @@ func TestEpicGoalValidationAndConflictRejections(t *testing.T) {
 		assertStoreErrCode(t, err, "forbidden")
 	}
 
-	// Owner approves v1; agent cannot replay owner's receipt key.
+	// Owner approves v1; agent cannot replay owner's receipt key; adding a new
+	// request under the already-approved v1 is rejected.
 	ownerKey := uuid.NewV4().String()
 	mustDecideEpicGoal(t, s, domain.RequestOwner, view.Goal.ID, ownerKey, DecideEpicGoalInput{
 		ProjectID: projA, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved,
@@ -241,6 +259,11 @@ func TestEpicGoalValidationAndConflictRejections(t *testing.T) {
 		ProjectID: projA, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved,
 	})
 	assertStoreErrCode(t, err, "forbidden")
+	reqA3 := createStoreRequest(t, s, projA, "A3 smuggled post-approval")
+	_, err = s.LinkRequestToEpicGoal(t.Context(), domain.Coordinator, uuid.NewV4().String(), LinkRequestToEpicGoalInput{
+		ProjectID: projA, GoalID: view.Goal.ID, ExpectedVersion: 1, RequestID: reqA3,
+	})
+	assertStoreErrCode(t, err, "conflict")
 
 	// Second conflicting decision on v1 (new key) rejected.
 	_, err = s.DecideEpicGoal(t.Context(), domain.RequestOwner, view.Goal.ID, uuid.NewV4().String(), DecideEpicGoalInput{
@@ -257,9 +280,16 @@ func TestEpicGoalValidationAndConflictRejections(t *testing.T) {
 			{ID: "auth-cache", Description: "Updated mandatory criterion", Required: true},
 		},
 		Boundaries:    []string{"Local only"},
-		DeliveryScope: []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A", CriteriaIDs: []string{"auth-cache"}}},
+		DeliveryScope: linkedPairDeliveryScope("A v2", "B v2"),
 	}
 	_, err = s.ReviseEpicGoalVersion(t.Context(), domain.Coordinator, view.Goal.ID, uuid.NewV4().String(), baseRevise)
+	assertStoreErrCode(t, err, "conflict")
+
+	// Dropping a linked delivery_item_key ("feature-b") is rejected transactionally.
+	dropLinkedItem := baseRevise
+	dropLinkedItem.ExpectedVersion = 1
+	dropLinkedItem.DeliveryScope = []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "Only A", CriteriaIDs: []string{"auth-cache"}}}
+	_, err = s.ReviseEpicGoalVersion(t.Context(), domain.Coordinator, view.Goal.ID, uuid.NewV4().String(), dropLinkedItem)
 	assertStoreErrCode(t, err, "conflict")
 
 	// Dropping a mandatory criterion or flipping Required=false is rejected.
@@ -268,7 +298,10 @@ func TestEpicGoalValidationAndConflictRejections(t *testing.T) {
 	dropRequired.Criteria = []domain.EpicGoalCriterion{
 		{ID: "other-crit", Description: "Replaced mandatory criterion", Required: true},
 	}
-	dropRequired.DeliveryScope = []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A", CriteriaIDs: []string{"other-crit"}}}
+	dropRequired.DeliveryScope = []domain.EpicGoalDeliveryItem{
+		{Key: "feature-a", Title: "A", CriteriaIDs: []string{"other-crit"}},
+		{Key: "feature-b", Title: "B", CriteriaIDs: []string{"other-crit"}},
+	}
 	_, err = s.ReviseEpicGoalVersion(t.Context(), domain.Coordinator, view.Goal.ID, uuid.NewV4().String(), dropRequired)
 	assertStoreErrCode(t, err, "conflict")
 
@@ -278,16 +311,30 @@ func TestEpicGoalValidationAndConflictRejections(t *testing.T) {
 		{ID: "auth-cache", Description: "Downgraded", Required: false},
 		{ID: "other-crit", Description: "New required", Required: true},
 	}
-	downgradeRequired.DeliveryScope = []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A", CriteriaIDs: []string{"other-crit"}}}
+	downgradeRequired.DeliveryScope = []domain.EpicGoalDeliveryItem{
+		{Key: "feature-a", Title: "A", CriteriaIDs: []string{"other-crit"}},
+		{Key: "feature-b", Title: "B", CriteriaIDs: []string{"other-crit"}},
+	}
 	_, err = s.ReviseEpicGoalVersion(t.Context(), domain.Coordinator, view.Goal.ID, uuid.NewV4().String(), downgradeRequired)
 	assertStoreErrCode(t, err, "conflict")
 
-	// Valid revision to v2 succeeds, then deciding v1 is rejected as stale.
+	// Valid revision to v2 preserves linked items and adds feature-c; stale v1 link is rejected
+	// while linking reqA3 to undecided v2 succeeds; deciding v1 is rejected as stale.
 	validV2 := baseRevise
 	validV2.ExpectedVersion = 1
+	validV2.DeliveryScope = append(linkedPairDeliveryScope("A v2", "B v2"), domain.EpicGoalDeliveryItem{Key: "feature-c", Title: "C v2", CriteriaIDs: []string{"auth-cache"}})
 	v2 := mustReviseEpicGoal(t, s, domain.Coordinator, view.Goal.ID, validV2)
 	if v2.Version != 2 {
 		t.Fatalf("expected version 2, got %d", v2.Version)
+	}
+	_, err = s.LinkRequestToEpicGoal(t.Context(), domain.Coordinator, uuid.NewV4().String(), LinkRequestToEpicGoalInput{
+		ProjectID: projA, GoalID: view.Goal.ID, ExpectedVersion: 1, RequestID: reqA3, DeliveryItemKey: "feature-c",
+	})
+	assertStoreErrCode(t, err, "conflict")
+	if _, err := s.LinkRequestToEpicGoal(t.Context(), domain.Coordinator, uuid.NewV4().String(), LinkRequestToEpicGoalInput{
+		ProjectID: projA, GoalID: view.Goal.ID, ExpectedVersion: 2, RequestID: reqA3, DeliveryItemKey: "feature-c",
+	}); err != nil {
+		t.Fatalf("link to undecided v2 failed: %v", err)
 	}
 	_, err = s.DecideEpicGoal(t.Context(), domain.RequestOwner, view.Goal.ID, uuid.NewV4().String(), DecideEpicGoalInput{
 		ProjectID: projA, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved,
@@ -339,7 +386,7 @@ func TestEpicGoalConcurrentDecisionsAndRevisionsRace(t *testing.T) {
 				Goal:            "Concurrent revision",
 				Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "Keep required", Required: true}},
 				Boundaries:      []string{"Local only"},
-				DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A", CriteriaIDs: []string{"auth-cache"}}},
+				DeliveryScope:   linkedPairDeliveryScope("A v2", "B v2"),
 			})
 		})
 	}
@@ -405,7 +452,7 @@ func TestEpicGoalStaleClaimBlockedAfterV2AndSessionSwitch(t *testing.T) {
 		Goal:            "Revised goal v2",
 		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "Stricter cache rule", Required: true}},
 		Boundaries:      []string{"Local only"},
-		DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A v2", CriteriaIDs: []string{"auth-cache"}}},
+		DeliveryScope:   linkedPairDeliveryScope("A v2", "B v2"),
 	})
 	mustDecideEpicGoal(t, s, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
 		ProjectID: proj, ExpectedVersion: 2, Decision: domain.EpicGoalDecisionApproved,
@@ -463,14 +510,16 @@ func assertStaleV1MoveRejected(t *testing.T, s *Store, reqID, cardID, claim, sha
 func TestEpicGoalStaleSubmissionAndReviewBlockedWithoutClaim(t *testing.T) {
 	b := newReviewStoreBoard(t, domain.ReviewModeRevmux)
 	reqID := createStoreRequest(t, b.s, b.projectID, "Feature with review")
+	reqReviewCard := createStoreRequest(t, b.s, b.projectID, "Card in review under v1")
 	view := mustCreateEpicGoal(t, b.s, domain.Coordinator, sampleEpicGoalInput(b.projectID,
 		EpicGoalRequestBinding{RequestID: reqID, DeliveryItemKey: "feature-a"},
+		EpicGoalRequestBinding{RequestID: reqReviewCard, DeliveryItemKey: "feature-b"},
 	))
 	mustDecideEpicGoal(t, b.s, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
 		ProjectID: b.projectID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved,
 	})
 
-	// Under v1, start request, pin workspace, submit card1 to done, card2 to review, and queue revmux review.
+	// Under v1, start request, pin workspace, submit card1 and card2 to done, and queue revmux review.
 	b.mutate(reqID, domain.Coordinator, "", "start", RequestInput{})
 	if _, _, err := b.s.PinRequestWorkspace(t.Context(), RequestWorkspace{
 		RequestID:     reqID,
@@ -501,13 +550,7 @@ func TestEpicGoalStaleSubmissionAndReviewBlockedWithoutClaim(t *testing.T) {
 		Revision: sha1, Verification: "v1 tests",
 		CardVersions: []string{card1.ID + "@4", card2.ID + "@4"},
 	})
-	// Also test a card left in review state under v1 on a second linked request.
-	reqReviewCard := createStoreRequest(t, b.s, b.projectID, "Card in review under v1")
-	if _, err := b.s.LinkRequestToEpicGoal(t.Context(), domain.Coordinator, uuid.NewV4().String(), LinkRequestToEpicGoalInput{
-		ProjectID: b.projectID, GoalID: view.Goal.ID, RequestID: reqReviewCard, DeliveryItemKey: "feature-b",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// Leave cardR in review state under v1 on the sibling linked request.
 	b.mutate(reqReviewCard, domain.Coordinator, "", "start", RequestInput{})
 	cardR := b.addCard(reqReviewCard, "Submitted under v1")
 	b.mutate(reqReviewCard, cardR.ID, cardR.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
@@ -520,10 +563,7 @@ func TestEpicGoalStaleSubmissionAndReviewBlockedWithoutClaim(t *testing.T) {
 		Goal:            "Goal v2",
 		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "v2 criterion", Required: true}},
 		Boundaries:      []string{"Local only"},
-		DeliveryScope: []domain.EpicGoalDeliveryItem{
-			{Key: "feature-a", Title: "A v2", CriteriaIDs: []string{"auth-cache"}},
-			{Key: "feature-b", Title: "B v2", CriteriaIDs: []string{"auth-cache"}},
-		},
+		DeliveryScope:   linkedPairDeliveryScope("A v2", "B v2"),
 	})
 	reviews, err := b.s.ListRequestReviews(t.Context(), reqID)
 	if err != nil || len(reviews) != 1 || reviews[0].State != domain.RequestReviewError {
@@ -574,7 +614,7 @@ func TestEpicGoalStaleSubmissionAndReviewBlockedWithoutClaim(t *testing.T) {
 		Goal:            "Goal v3",
 		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "v3 criterion", Required: true}},
 		Boundaries:      []string{"Local only"},
-		DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A v3", CriteriaIDs: []string{"auth-cache"}}},
+		DeliveryScope:   linkedPairDeliveryScope("A v3", "B v3"),
 	})
 	finishedRev, err := b.s.FinishReview(t.Context(), claimedRev, ReviewFinish{
 		State:      domain.RequestReviewPassed,
@@ -617,7 +657,7 @@ func TestEpicGoalConcurrentClaimStartAndRevisionRace(t *testing.T) {
 			Goal:            "Race v2",
 			Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "v2", Required: true}},
 			Boundaries:      []string{"Local only"},
-			DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A v2", CriteriaIDs: []string{"auth-cache"}}},
+			DeliveryScope:   linkedPairDeliveryScope("A v2", "B v2"),
 		})
 		mustDecideEpicGoal(t, s, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
 			ProjectID: proj, ExpectedVersion: 2, Decision: domain.EpicGoalDecisionApproved,
@@ -688,7 +728,7 @@ func TestEpicGoalApprovalPreservesIndependentBlock(t *testing.T) {
 		Goal:            "Goal v2 preserving independent blocks",
 		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "v2", Required: true}},
 		Boundaries:      []string{"Local only"},
-		DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A", CriteriaIDs: []string{"auth-cache"}}},
+		DeliveryScope:   linkedPairDeliveryScope("A v2", "B v2"),
 	})
 	mustDecideEpicGoal(t, s, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
 		ProjectID: proj, ExpectedVersion: 2, Decision: domain.EpicGoalDecisionApproved,
@@ -702,4 +742,118 @@ func TestEpicGoalApprovalPreservesIndependentBlock(t *testing.T) {
 		t.Fatalf("expected req2 claimed on v2, got %+v", c2)
 	}
 	mustClaimNoWork(t, s, proj, opt2, "blocked req1 must remain excluded after v2 approval")
+}
+
+func createEpicKeyRequest(t *testing.T, s *Store, projectID, goal, epicKey string) string {
+	t.Helper()
+	res, err := s.MutateRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
+		ProjectID: projectID, Goal: goal, EpicKey: epicKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req domain.Request
+	if err := json.Unmarshal(res.Body, &req); err != nil {
+		t.Fatal(err)
+	}
+	return req.ID
+}
+
+// TestEpicGoalStaleClaimBlockedOnEpicChannelMutations guards against a stale v1
+// running claim on an explicitly linked request with epic_key publishing or
+// advancing the epic channel read cursor after conditions revise to v2 (which
+// would hide unread sibling decisions from the replacement v2 turn), while
+// keeping read-only ReadEpicChannel, unlinked epic_key-only requests, and safe
+// FinishACPWithObservation working.
+func TestEpicGoalStaleClaimBlockedOnEpicChannelMutations(t *testing.T) {
+	s := openTest(t)
+	proj := addStoreProject(t, s, t.TempDir(), domain.ReviewModeCoordinator)
+	const epicKey = "epic-channel-guard"
+	reqLinked := createEpicKeyRequest(t, s, proj, "Linked feature A", epicKey)
+	reqPlain := createEpicKeyRequest(t, s, proj, "Unlinked epic_key-only sibling", epicKey)
+
+	view := mustCreateEpicGoal(t, s, domain.Coordinator, CreateEpicGoalInput{
+		ProjectID:  proj,
+		EpicKey:    epicKey,
+		Goal:       "Linked goal with epic channel",
+		Criteria:   []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "required", Required: true}},
+		Boundaries: []string{"Local only"},
+		DeliveryScope: []domain.EpicGoalDeliveryItem{
+			{Key: "feature-a", Title: "A", CriteriaIDs: []string{"auth-cache"}},
+		},
+		Requests: []EpicGoalRequestBinding{{RequestID: reqLinked, DeliveryItemKey: "feature-a"}},
+	})
+	mustDecideEpicGoal(t, s, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
+		ProjectID: proj, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved,
+	})
+
+	opt2 := ProjectWorkClaimOptions{MaxConcurrent: 2}
+	linkedV1 := mustClaimACPWork(t, s, proj, opt2, reqLinked, domain.Coordinator)
+	mustStartPromptAndCheckGoal(t, s, linkedV1, view.Goal.ID, 1, "linked-v1", "prof-1")
+	plainTurn := mustClaimACPWork(t, s, proj, opt2, reqPlain, domain.Coordinator)
+	if err := s.StartACPPrompt(t.Context(), plainTurn, "plain-sess", "prof-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Linked v1 publishes seq 1 (recording receipt key), unlinked sibling publishes seq 2.
+	pubKey := uuid.NewV4().String()
+	pubIn := PublishEpicChannelInput{Text: "v1 decision"}
+	linkedTarget := RequestTarget{RequestID: reqLinked, Actor: domain.Coordinator, Claim: linkedV1.Claim}
+	if _, err := s.PublishEpicChannelMessage(t.Context(), linkedTarget, pubKey, pubIn); err != nil {
+		t.Fatalf("v1 publish: %v", err)
+	}
+	plainTarget := RequestTarget{RequestID: reqPlain, Actor: domain.Coordinator, Claim: plainTurn.Claim}
+	if _, err := s.PublishEpicChannelMessage(t.Context(), plainTarget, uuid.NewV4().String(), PublishEpicChannelInput{Text: "sibling decision seq 2"}); err != nil {
+		t.Fatalf("plain publish: %v", err)
+	}
+
+	// Revise to v2 and approve v2 while linkedV1 is still running.
+	mustReviseEpicGoal(t, s, domain.Coordinator, view.Goal.ID, ReviseEpicGoalVersionInput{
+		ProjectID:       proj,
+		ExpectedVersion: 1,
+		Goal:            "Linked goal v2",
+		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "required v2", Required: true}},
+		Boundaries:      []string{"Local only"},
+		DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A v2", CriteriaIDs: []string{"auth-cache"}}},
+	})
+	mustDecideEpicGoal(t, s, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
+		ProjectID: proj, ExpectedVersion: 2, Decision: domain.EpicGoalDecisionApproved,
+	})
+
+	// Stale v1 claim MUST NOT publish (new key or receipt replay) or ack (hiding seq 2),
+	// while ReadEpicChannel remains allowed and unlinked epic_key-only sibling is unaffected.
+	_, err := s.PublishEpicChannelMessage(t.Context(), linkedTarget, uuid.NewV4().String(), PublishEpicChannelInput{Text: "stale v1 publish"})
+	assertStoreErrCode(t, err, "conflict")
+	_, err = s.PublishEpicChannelMessage(t.Context(), linkedTarget, pubKey, pubIn)
+	assertStoreErrCode(t, err, "conflict")
+	_, err = s.AckEpicChannel(t.Context(), linkedTarget, uuid.NewV4().String(), AckEpicChannelInput{ThroughSeq: 2})
+	assertStoreErrCode(t, err, "conflict")
+	page, err := s.ReadEpicChannel(t.Context(), linkedTarget, EpicChannelQuery{Mode: domain.EpicChannelModeUnread})
+	if err != nil || page.ReadSeq != 0 || len(page.Items) != 2 {
+		t.Fatalf("stale claim ReadEpicChannel must stay read-only with cursor untouched, got %+v err=%v", page, err)
+	}
+	if _, err := s.AckEpicChannel(t.Context(), plainTarget, uuid.NewV4().String(), AckEpicChannelInput{ThroughSeq: 2}); err != nil {
+		t.Fatalf("unlinked epic_key-only ack must stay allowed: %v", err)
+	}
+	if _, err := s.PublishEpicChannelMessage(t.Context(), plainTarget, uuid.NewV4().String(), PublishEpicChannelInput{Text: "plain seq 3"}); err != nil {
+		t.Fatalf("unlinked epic_key-only publish must stay allowed: %v", err)
+	}
+
+	// Safe FinishACPWithObservation releases slot and next v2 turn still sees all unread decisions.
+	if err := s.FinishACPWithObservation(t.Context(), linkedV1, "stopped after v2", ACPTurnFinish{FailureKind: "non_end_turn"}); err != nil {
+		t.Fatalf("FinishACPWithObservation on stale v1: %v", err)
+	}
+	linkedV2 := mustClaimACPWork(t, s, proj, opt2, reqLinked, domain.Coordinator)
+	mustStartPromptAndCheckGoal(t, s, linkedV2, view.Goal.ID, 2, "linked-v2", "prof-2")
+	v2Target := RequestTarget{RequestID: reqLinked, Actor: domain.Coordinator, Claim: linkedV2.Claim}
+	v2Page, err := s.ReadEpicChannel(t.Context(), v2Target, EpicChannelQuery{Mode: domain.EpicChannelModeUnread})
+	if err != nil || v2Page.ReadSeq != 0 || len(v2Page.Items) != 3 {
+		t.Fatalf("v2 turn must observe all 3 unread messages untouched, got %+v err=%v", v2Page, err)
+	}
+	if _, err := s.AckEpicChannel(t.Context(), v2Target, uuid.NewV4().String(), AckEpicChannelInput{ThroughSeq: 3}); err != nil {
+		t.Fatalf("v2 ack failed: %v", err)
+	}
+	if _, err := s.PublishEpicChannelMessage(t.Context(), v2Target, uuid.NewV4().String(), PublishEpicChannelInput{Text: "v2 decision"}); err != nil {
+		t.Fatalf("v2 publish failed: %v", err)
+	}
 }

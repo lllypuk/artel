@@ -483,7 +483,7 @@ func TestDirectRequestMutationsBlockedWithoutEpicGoalApproval(t *testing.T) {
 		Goal:            "Unapproved v2",
 		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "v2", Required: true}},
 		Boundaries:      []string{"Local only"},
-		DeliveryScope:   []domain.EpicGoalDeliveryItem{{Key: "feature-a", Title: "A", CriteriaIDs: []string{"auth-cache"}}},
+		DeliveryScope:   linkedPairDeliveryScope("A v2", "B v2"),
 	})
 	moveTarget := RequestTarget{RequestID: req1, Actor: card.ID, CardID: card.ID, Action: "move"}
 	_, err = s.PrepareRequestMutationWithPolicy(t.Context(), moveTarget, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: 1}, nil)
