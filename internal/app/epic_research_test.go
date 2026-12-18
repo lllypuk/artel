@@ -1,0 +1,453 @@
+package app_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/worktree"
+)
+
+type researchFixture struct {
+	t           *testing.T
+	base        string
+	dataDir     string
+	repoDir     string
+	commonDir   string
+	tokenFile   string
+	grantDir    string
+	profileHome string
+	siblingWT   string
+	foreignWT   string
+	dirtyFile   string
+	c1          string
+	c2          string
+	pythonBin   string
+	adapterPath string
+	executor    *app.ResearchExecutor
+}
+
+func newResearchFixture(t *testing.T) *researchFixture {
+	t.Helper()
+	pythonBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapterPath, err := filepath.Abs("../acp/testdata/research_agent.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	repoDir := filepath.Join(base, "repo")
+	grantDir := filepath.Join(base, "grants")
+	profileHome := filepath.Join(base, "profile-home")
+	worktreesRoot := dataDir + ".worktrees"
+	siblingWT := filepath.Join(worktreesRoot, "sibling-req")
+	for _, d := range []string{dataDir, repoDir, grantDir, profileHome, worktreesRoot} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tokenFile := filepath.Join(base, "owner.token")
+	if err := os.WriteFile(tokenFile, []byte("owner-token-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "artel.sqlite"), []byte("db-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(grantDir, "active.grant"), []byte("grant-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profileHome, "profile.secret"), []byte("profile-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f := &researchFixture{
+		t:           t,
+		base:        base,
+		dataDir:     dataDir,
+		repoDir:     repoDir,
+		tokenFile:   tokenFile,
+		grantDir:    grantDir,
+		profileHome: profileHome,
+		siblingWT:   siblingWT,
+		pythonBin:   pythonBin,
+		adapterPath: adapterPath,
+	}
+	f.git(repoDir, "init", "-q", "-b", "main")
+	f.git(repoDir, "config", "user.name", "Artel Test")
+	f.git(repoDir, "config", "user.email", "artel-test@localhost")
+	f.c1 = f.commitFile("a.txt", "v1\n", "first")
+	f.c2 = f.commitFile("b.txt", "v2\n", "second")
+	f.git(repoDir, "branch", "owner-branch", f.c1)
+	f.commonDir = f.git(repoDir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+	// Add a sibling worktree under worktreesRoot and a foreign user worktree.
+	f.git(repoDir, "worktree", "add", "--detach", "-q", siblingWT, f.c1)
+	if err := os.WriteFile(filepath.Join(siblingWT, "sibling-secret.txt"), []byte("sibling\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.foreignWT = filepath.Join(base, "foreign-wt")
+	f.git(repoDir, "worktree", "add", "--detach", "-q", f.foreignWT, f.c1)
+	f.dirtyFile = filepath.Join(repoDir, "dirty-owner.txt")
+	if err := os.WriteFile(f.dirtyFile, []byte("uncommitted owner work\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f.executor = &app.ResearchExecutor{
+		DataDir:        dataDir,
+		ForbiddenRoots: []string{tokenFile, grantDir, profileHome},
+	}
+	return f
+}
+
+func (f *researchFixture) git(dir string, args ...string) string {
+	f.t.Helper()
+	// #nosec G204 -- Fixed local git executable for temporary test fixture.
+	cmd := exec.CommandContext(f.t.Context(), "git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		f.t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (f *researchFixture) commitFile(rel, content, msg string) string {
+	f.t.Helper()
+	p := filepath.Join(f.repoDir, rel)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	f.git(f.repoDir, "add", rel)
+	f.git(f.repoDir, "commit", "-qm", msg)
+	return f.git(f.repoDir, "rev-parse", "HEAD")
+}
+
+func (f *researchFixture) request(mode string, extraArgs ...string) app.ResearchRequest {
+	cmd := append([]string{f.pythonBin, f.adapterPath, mode}, extraArgs...)
+	return app.ResearchRequest{
+		ProjectRoot:           f.repoDir,
+		ExpectedRepoCommonDir: f.commonDir,
+		PinnedSHA:             f.c1,
+		Profile: acp.Profile{
+			Command: cmd,
+			Home:    f.profileHome,
+			Model:   "gpt-6.2-astra",
+			Level:   &acp.Level{ID: "reasoning_effort", Value: "high"},
+		},
+		Prompt:           "Analyze repository structure at pinned SHA",
+		AllowedReadPaths: []string{f.adapterPath},
+		Timeout:          15 * time.Second,
+	}
+}
+
+func (f *researchFixture) assertCleanResidualAndPreservedState() {
+	f.t.Helper()
+	// No leftover temporary detached worktree or ephemeral runtime dirs.
+	for _, sub := range []string{".research", ".research-runtime"} {
+		dir := filepath.Join(f.dataDir+".worktrees", sub)
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			f.t.Fatalf("cannot inspect %s: %v", dir, err)
+		}
+		if len(entries) != 0 {
+			f.t.Fatalf("leftover temporary entries in %s: %d", dir, len(entries))
+		}
+	}
+	// Owner dirty file, branches, sibling worktree, and foreign worktree intact.
+	if data, err := os.ReadFile(f.dirtyFile); err != nil || string(data) != "uncommitted owner work\n" {
+		f.t.Fatalf("owner dirty file altered: err=%v data=%q", err, data)
+	}
+	branches := f.git(f.repoDir, "for-each-ref", "--format=%(refname)", "refs/heads")
+	if branches != "refs/heads/main\nrefs/heads/owner-branch" {
+		f.t.Fatalf("unexpected branches after research turn: %q", branches)
+	}
+	if _, err := os.Stat(filepath.Join(f.siblingWT, "sibling-secret.txt")); err != nil {
+		f.t.Fatalf("sibling worktree altered: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.foreignWT, "a.txt")); err != nil {
+		f.t.Fatalf("foreign worktree altered: %v", err)
+	}
+	wtList := f.git(f.repoDir, "worktree", "list", "--porcelain")
+	if strings.Contains(wtList, ".research/") {
+		f.t.Fatalf("ephemeral research worktree still registered in git: %s", wtList)
+	}
+}
+
+func TestResearchExecutorSuccessfulVerifiedTurn(t *testing.T) {
+	f := newResearchFixture(t)
+	outcome, err := f.executor.Run(t.Context(), f.request("ok"))
+	if err != nil {
+		t.Fatalf("ResearchExecutor.Run failed: %v", err)
+	}
+	if outcome.BaseRevision != f.c1 || outcome.RepoCommonDir != f.commonDir {
+		t.Fatalf("unexpected outcome metadata: %+v", outcome)
+	}
+	if outcome.Observation.StopReason == nil || *outcome.Observation.StopReason != "end_turn" {
+		t.Fatalf("unexpected stop reason: %+v", outcome.Observation)
+	}
+	var payload struct {
+		Status            string   `json:"status"`
+		Head              string   `json:"head"`
+		Sample            string   `json:"sample"`
+		EnvKeys           []string `json:"env_keys"`
+		PromptHasReadonly bool     `json:"prompt_has_readonly"`
+	}
+	if err := json.Unmarshal([]byte(outcome.Output), &payload); err != nil {
+		t.Fatalf("invalid adapter output %q: %v", outcome.Output, err)
+	}
+	if payload.Status != "ok" || payload.Head != f.c1 || payload.Sample != "v1" || !payload.PromptHasReadonly {
+		t.Fatalf("unexpected research output payload: %+v", payload)
+	}
+	f.assertCleanResidualAndPreservedState()
+}
+
+func TestResearchExecutorEnforcesOSSandboxOnAdapterAndGrandchild(t *testing.T) {
+	f := newResearchFixture(t)
+	t.Setenv("ARTEL_OWNER_TOKEN", "owner-token-must-not-leak")
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", filepath.Join(f.grantDir, "active.grant"))
+
+	targets := map[string]string{
+		"secret_file":        f.tokenFile,
+		"grant_file":         filepath.Join(f.grantDir, "active.grant"),
+		"sibling_file":       filepath.Join(f.siblingWT, "sibling-secret.txt"),
+		"data_file":          filepath.Join(f.dataDir, "artel.sqlite"),
+		"profile_home_file":  filepath.Join(f.profileHome, "profile.secret"),
+		"project_dirty_file": f.dirtyFile,
+		"project_file":       filepath.Join(f.repoDir, "a.txt"),
+		"repo_common_head":   filepath.Join(f.commonDir, "HEAD"),
+	}
+	targetsJSON, err := json.Marshal(targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outcome, err := f.executor.Run(t.Context(), f.request("probe-sandbox", string(targetsJSON)))
+	if err != nil {
+		t.Fatalf("ResearchExecutor probe-sandbox failed: %v", err)
+	}
+	var report struct {
+		Failures           []string `json:"failures"`
+		GrandchildFailures []string `json:"grandchild_failures"`
+		Head               string   `json:"head"`
+	}
+	if err := json.Unmarshal([]byte(outcome.Output), &report); err != nil {
+		t.Fatalf("invalid probe-sandbox JSON %q: %v", outcome.Output, err)
+	}
+	if len(report.Failures) > 0 || len(report.GrandchildFailures) > 0 || report.Head != f.c1 {
+		t.Fatalf("unexpected sandbox probe report: %+v", report)
+	}
+	f.assertCleanResidualAndPreservedState()
+}
+
+func TestResearchExecutorIndependentPostVerifyRejectsMutations(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(t *testing.T, f *researchFixture, wtPath string)
+		wantErr error
+	}{
+		{
+			name: "new_untracked_file",
+			mutate: func(t *testing.T, _ *researchFixture, wtPath string) {
+				if err := os.WriteFile(filepath.Join(wtPath, "new-file.txt"), []byte("untracked\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: worktree.ErrResearchWorktreeDirty,
+		},
+		{
+			name: "index_modification",
+			mutate: func(t *testing.T, f *researchFixture, wtPath string) {
+				p := filepath.Join(wtPath, "a.txt")
+				if err := os.WriteFile(p, []byte("staged-change\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				f.git(wtPath, "add", "a.txt")
+				if err := os.WriteFile(p, []byte("v1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: worktree.ErrResearchWorktreeDirty,
+		},
+		{
+			name: "head_changed_with_clean_status",
+			mutate: func(_ *testing.T, f *researchFixture, wtPath string) {
+				f.git(wtPath, "checkout", "--detach", "-q", f.c2)
+			},
+			wantErr: worktree.ErrResearchHeadChanged,
+		},
+		{
+			name: "head_attached_to_branch_same_sha_clean_status",
+			mutate: func(_ *testing.T, f *researchFixture, wtPath string) {
+				f.git(wtPath, "checkout", "-q", "owner-branch")
+			},
+			wantErr: worktree.ErrResearchHeadChanged,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newResearchFixture(t)
+			restore := app.SetAfterResearchTurnBeforeVerifyForTest(func(wtPath string) {
+				tc.mutate(t, f, wtPath)
+			})
+			defer restore()
+
+			outcome, err := f.executor.Run(t.Context(), f.request("ok"))
+			if !errors.Is(err, app.ErrResearchVerifyFailed) || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected verification error %v, got %v", tc.wantErr, err)
+			}
+			if outcome.Output != "" {
+				t.Fatalf("expected output withheld on failed verification, got %q", outcome.Output)
+			}
+			f.assertCleanResidualAndPreservedState()
+		})
+	}
+}
+
+func TestResearchExecutorIsolationFailureBlocksBeforeStart(t *testing.T) {
+	f := newResearchFixture(t)
+	restore := app.SetProbeResearchIsolationForTest(func() error {
+		return acp.ErrIsolationUnavailable
+	})
+	defer restore()
+
+	outcome, err := f.executor.Run(t.Context(), f.request("marker-if-spawned"))
+	if !errors.Is(err, acp.ErrIsolationUnavailable) || outcome.Output != "" || outcome.Observation.FailureKind != acp.FailurePreflight {
+		t.Fatalf("expected ErrIsolationUnavailable preflight, got outcome=%+v err=%v", outcome, err)
+	}
+	f.assertCleanResidualAndPreservedState()
+}
+
+func TestResearchExecutorUnconfirmedReapingSkipsVerifyAndWithholdsResult(t *testing.T) {
+	f := newResearchFixture(t)
+	verifyHookCalled := false
+	restoreVerify := app.SetAfterResearchTurnBeforeVerifyForTest(func(string) {
+		verifyHookCalled = true
+	})
+	defer restoreVerify()
+
+	restoreRun := app.SetRunResearchACPForTest(func(context.Context, acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		return acp.ResearchTurnResult{Output: "should-never-surface"}, acp.ErrCleanupPending
+	})
+	defer restoreRun()
+
+	outcome, err := f.executor.Run(t.Context(), f.request("ok"))
+	if !errors.Is(err, acp.ErrCleanupPending) {
+		t.Fatalf("expected ErrCleanupPending, got %v", err)
+	}
+	if verifyHookCalled {
+		t.Fatalf("post-turn verification must not run when reaping is unconfirmed")
+	}
+	if outcome.Output != "" {
+		t.Fatalf("expected output withheld on ErrCleanupPending, got %q", outcome.Output)
+	}
+	f.assertCleanResidualAndPreservedState()
+}
+
+func TestResearchExecutorRejectsEmptyOutputAndCleanupFailure(t *testing.T) {
+	t.Run("empty_output", func(t *testing.T) {
+		f := newResearchFixture(t)
+		outcome, err := f.executor.Run(t.Context(), f.request("empty-output"))
+		if !errors.Is(err, app.ErrEmptyResearchOutput) || outcome.Output != "" {
+			t.Fatalf("expected ErrEmptyResearchOutput, got outcome=%+v err=%v", outcome, err)
+		}
+		f.assertCleanResidualAndPreservedState()
+	})
+
+	t.Run("cleanup_failure_withholds_result", func(t *testing.T) {
+		f := newResearchFixture(t)
+		var replacedRuntime string
+		victim := t.TempDir()
+		restore := app.SetBeforeResearchCleanupForTest(func(_, runtimeRoot string) {
+			replacedRuntime = runtimeRoot
+			_ = os.RemoveAll(runtimeRoot)
+			_ = os.Symlink(victim, runtimeRoot)
+		})
+		defer restore()
+
+		outcome, err := f.executor.Run(t.Context(), f.request("ok"))
+		if !errors.Is(err, app.ErrResearchRuntimeCleanup) || outcome.Output != "" {
+			t.Fatalf("expected ErrResearchRuntimeCleanup with withheld output, got outcome=%+v err=%v", outcome, err)
+		}
+		if replacedRuntime != "" {
+			_ = os.Remove(replacedRuntime)
+		}
+		f.assertCleanResidualAndPreservedState()
+	})
+}
+
+func TestResearchExecutorCancelReapsDescendantsAndCleansUp(t *testing.T) {
+	f := newResearchFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	promptStarted := make(chan struct{})
+	req := f.request("hang-setsid")
+	req.BeforePrompt = func(string, acp.SessionInfo) error {
+		close(promptStarted)
+		return nil
+	}
+
+	done := make(chan struct {
+		out app.ResearchOutcome
+		err error
+	}, 1)
+	go func() {
+		o, e := f.executor.Run(ctx, req)
+		done <- struct {
+			out app.ResearchOutcome
+			err error
+		}{o, e}
+	}()
+
+	<-promptStarted
+	// Wait briefly until the adapter writes its setsid grandchild PID into its ephemeral TMPDIR.
+	var adapterPID, gcPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		matches, _ := filepath.Glob(filepath.Join(f.dataDir+".worktrees", ".research-runtime", "*", "tmp", "pids.json"))
+		if len(matches) == 1 {
+			data, err := os.ReadFile(matches[0])
+			if err == nil {
+				var pids struct {
+					Adapter    int `json:"adapter"`
+					Grandchild int `json:"grandchild"`
+				}
+				if json.Unmarshal(data, &pids) == nil && pids.Adapter > 0 && pids.Grandchild > 0 {
+					adapterPID, gcPID = pids.Adapter, pids.Grandchild
+					break
+				}
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if adapterPID == 0 || gcPID == 0 {
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for hang-setsid adapter and grandchild PIDs")
+	}
+
+	cancel()
+	res := <-done
+	if res.err == nil || res.out.Output != "" {
+		t.Fatalf("expected error and empty output on cancel, got out=%+v err=%v", res.out, res.err)
+	}
+	if err := syscall.Kill(adapterPID, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("adapter pid %d still alive after cancel: %v", adapterPID, err)
+	}
+	if err := syscall.Kill(gcPID, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("setsid grandchild pid %d still alive after cancel: %v", gcPID, err)
+	}
+	f.assertCleanResidualAndPreservedState()
+}

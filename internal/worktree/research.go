@@ -1,0 +1,548 @@
+package worktree
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/local"
+)
+
+const (
+	researchWorktreesDirName = ".research"
+	researchCleanupTimeout   = 15 * time.Second
+)
+
+var (
+	// ErrResearchWorktreeDirty reports that a temporary research checkout has
+	// modified, staged, or untracked files after the research turn completed.
+	ErrResearchWorktreeDirty = errors.New("research worktree is not clean")
+
+	// ErrResearchHeadChanged reports that a temporary research checkout's HEAD
+	// is no longer detached at the pinned commit SHA.
+	ErrResearchHeadChanged = errors.New("research worktree HEAD changed or attached")
+
+	// ErrResearchCleanupFailed reports that the temporary research worktree or
+	// its Git admin entry could not be safely removed.
+	ErrResearchCleanupFailed = errors.New("research worktree cleanup failed")
+)
+
+// ResearchWorktree represents one ephemeral, detached Git worktree pinned to a
+// verified commit SHA for a single read-only research turn.
+type ResearchWorktree struct {
+	ProjectRoot   string
+	RepoCommonDir string
+	ObjectFormat  string
+	BaseRevision  string
+	Path          string
+	AdminGitDir   string
+
+	worktreeDev string
+	worktreeIno string
+	gitFileDev  string
+	gitFileIno  string
+	adminMarker string
+
+	mu      sync.Mutex
+	cleaned bool
+}
+
+// PrepareResearchWorktree validates projectRoot, optional expectedRepoCommonDir,
+// and pinnedSHA, then creates a fresh ephemeral detached worktree under
+// <dataDir>.worktrees/.research/<uuid> without creating any Git branch.
+func (m Manager) PrepareResearchWorktree(
+	ctx context.Context,
+	projectRoot, expectedRepoCommonDir, pinnedSHA string,
+) (*ResearchWorktree, error) {
+	if err := validateProjectRootPath(projectRoot); err != nil {
+		return nil, err
+	}
+	worktreesRoot, err := worktreesRootPath(m.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	if err != nil {
+		return nil, err
+	}
+	if expectedRepoCommonDir != "" {
+		if err := local.CheckNoSymlinks(expectedRepoCommonDir); err != nil || repo.commonDir != expectedRepoCommonDir {
+			return nil, fmt.Errorf("%w: pinned source repository common-dir mismatch", ErrRepositoryMismatch)
+		}
+	}
+	if !validSHAForFormat(pinnedSHA, repo.objectFormat) {
+		return nil, fmt.Errorf("%w: canonical full commit SHA required", ErrInvalidInput)
+	}
+	commitOK, err := isCommitObject(ctx, defaultGitTimeout, projectRoot, pinnedSHA, repo.objectFormat)
+	if err != nil {
+		return nil, err
+	}
+	if !commitOK {
+		return nil, fmt.Errorf("%w: pinned research commit unavailable", ErrInvalidRepository)
+	}
+	if err := local.EnsurePrivateDir(worktreesRoot); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnsafePath, err)
+	}
+	researchParent := filepath.Join(worktreesRoot, researchWorktreesDirName)
+	if err := local.CheckNoSymlinks(researchParent); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnsafePath, err)
+	}
+	if err := local.EnsurePrivateDir(researchParent); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnsafePath, err)
+	}
+	wtPath := filepath.Join(researchParent, uuid.NewV4().String())
+	if err := rejectPathOverlaps(worktreesRoot, wtPath, m.DataDir, projectRoot, repo.commonDir, m.ForbiddenRoots); err != nil {
+		return nil, err
+	}
+	if err := local.CheckNoSymlinks(wtPath); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnsafePath, err)
+	}
+	if _, _, err := gitRunDelivery(ctx, time.Minute, projectRoot, "",
+		"worktree", "add", "--detach", "--", wtPath, pinnedSHA); err != nil {
+		cleanupPartialResearchWorktree(projectRoot, repo.commonDir, wtPath)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRepository, err)
+	}
+	wt, err := m.finalizeResearchWorktree(ctx, projectRoot, repo, pinnedSHA, wtPath)
+	if err != nil {
+		cleanupPartialResearchWorktree(projectRoot, repo.commonDir, wtPath)
+		return nil, err
+	}
+	return wt, nil
+}
+
+func (m Manager) finalizeResearchWorktree(
+	ctx context.Context,
+	projectRoot string,
+	repo repoIdentity,
+	pinnedSHA, wtPath string,
+) (*ResearchWorktree, error) {
+	wtGitDir, err := verifyDetachedWorktreeInternalGit(ctx, defaultGitTimeout, wtPath, repo.commonDir)
+	if err != nil {
+		return nil, err
+	}
+	marker, err := createAdminMarker(wtGitDir)
+	if err != nil {
+		return nil, err
+	}
+	wtDev, wtIno, err := statDevIno(wtPath, true)
+	if err != nil {
+		return nil, err
+	}
+	gfDev, gfIno, err := statDevIno(filepath.Join(wtPath, ".git"), false)
+	if err != nil {
+		return nil, err
+	}
+	wt := &ResearchWorktree{
+		ProjectRoot:   projectRoot,
+		RepoCommonDir: repo.commonDir,
+		ObjectFormat:  repo.objectFormat,
+		BaseRevision:  pinnedSHA,
+		Path:          wtPath,
+		AdminGitDir:   wtGitDir,
+		worktreeDev:   wtDev,
+		worktreeIno:   wtIno,
+		gitFileDev:    gfDev,
+		gitFileIno:    gfIno,
+		adminMarker:   marker,
+	}
+	if err := wt.VerifyClean(ctx); err != nil {
+		_ = wt.Cleanup(ctx)
+		return nil, err
+	}
+	return wt, nil
+}
+
+// VerifyClean independently checks that this ephemeral research worktree retains
+// its original filesystem/Git identity, has a detached HEAD at BaseRevision, and
+// has an empty `git status --porcelain --untracked-files=all`.
+func (w *ResearchWorktree) VerifyClean(ctx context.Context) error {
+	if w == nil || w.Path == "" || w.AdminGitDir == "" || w.RepoCommonDir == "" || w.BaseRevision == "" {
+		return fmt.Errorf("%w: uninitialized research worktree", ErrInvalidInput)
+	}
+	w.mu.Lock()
+	cleaned := w.cleaned
+	w.mu.Unlock()
+	if cleaned {
+		return fmt.Errorf("%w: research worktree already cleaned up", ErrWorkspaceLost)
+	}
+	if err := w.verifyFSAndAdminIdentity(ctx); err != nil {
+		return err
+	}
+	if err := w.verifyDetachedHead(ctx); err != nil {
+		return err
+	}
+	return w.verifyStatusClean(ctx)
+}
+
+func (w *ResearchWorktree) verifyFSAndAdminIdentity(ctx context.Context) error {
+	for _, p := range []string{w.Path, filepath.Join(w.Path, ".git"), w.AdminGitDir, w.RepoCommonDir} {
+		if err := local.CheckNoSymlinks(p); err != nil {
+			return fmt.Errorf("%w: %w", ErrUnsafePath, err)
+		}
+	}
+	wtDev, wtIno, err := statDevIno(w.Path, true)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", ErrWorkspaceLost, w.Path)
+	}
+	if err != nil || wtDev != w.worktreeDev || wtIno != w.worktreeIno {
+		return fmt.Errorf("%w: research worktree directory identity changed", ErrWorkspaceReplaced)
+	}
+	gfDev, gfIno, err := statDevIno(filepath.Join(w.Path, ".git"), false)
+	if err != nil || gfDev != w.gitFileDev || gfIno != w.gitFileIno {
+		return fmt.Errorf("%w: research worktree .git file identity changed", ErrWorkspaceReplaced)
+	}
+	if err := validateProjectRootPath(w.ProjectRoot); err != nil {
+		return err
+	}
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, w.ProjectRoot)
+	if err != nil {
+		return err
+	}
+	if repo.commonDir != w.RepoCommonDir {
+		return fmt.Errorf("%w: source repository common-dir changed", ErrRepositoryMismatch)
+	}
+	wtGitDir, err := verifyDetachedWorktreeInternalGit(ctx, defaultGitTimeout, w.Path, w.RepoCommonDir)
+	if err != nil {
+		return err
+	}
+	if wtGitDir != w.AdminGitDir {
+		return fmt.Errorf("%w: research worktree admin directory changed", ErrWorkspaceReplaced)
+	}
+	marker, exists, err := readAdminMarker(w.AdminGitDir)
+	if err != nil {
+		return err
+	}
+	if !exists || marker != w.adminMarker {
+		return fmt.Errorf("%w: research worktree admin marker mismatch", ErrWorkspaceReplaced)
+	}
+	return nil
+}
+
+func (w *ResearchWorktree) verifyDetachedHead(ctx context.Context) error {
+	entries, err := listWorktrees(ctx, defaultGitTimeout, w.ProjectRoot)
+	if err != nil {
+		return err
+	}
+	matched, err := matchDetachedResearchWorktree(entries, w.Path)
+	if err != nil {
+		return err
+	}
+	if !matched.detached || matched.branch != "" {
+		return fmt.Errorf("%w: worktree HEAD is attached to %q", ErrResearchHeadChanged, matched.branch)
+	}
+	if matched.head != w.BaseRevision {
+		return fmt.Errorf("%w: registered worktree HEAD %s != %s", ErrResearchHeadChanged, matched.head, w.BaseRevision)
+	}
+	symRef, symCode, symErr := gitRunResearchRO(ctx, defaultGitTimeout, w.Path, "symbolic-ref", "-q", "HEAD")
+	if symErr == nil {
+		return fmt.Errorf("%w: HEAD is symbolic ref %q", ErrResearchHeadChanged, strings.TrimSpace(string(symRef)))
+	}
+	if symCode != 1 || len(symRef) != 0 {
+		return gitFailure(symErr, fmt.Errorf("%w: cannot verify detached HEAD", ErrResearchHeadChanged))
+	}
+	headOut, _, err := gitRunResearchRO(ctx, defaultGitTimeout, w.Path, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	if err != nil {
+		return gitFailure(err, fmt.Errorf("%w: cannot resolve worktree HEAD commit", ErrResearchHeadChanged))
+	}
+	headSHA := strings.TrimSuffix(string(headOut), "\n")
+	if !validSHAForFormat(headSHA, w.ObjectFormat) || headSHA != w.BaseRevision {
+		return fmt.Errorf("%w: worktree HEAD %s != pinned %s", ErrResearchHeadChanged, headSHA, w.BaseRevision)
+	}
+	return nil
+}
+
+func (w *ResearchWorktree) verifyStatusClean(ctx context.Context) error {
+	out, _, err := gitRunResearchRO(ctx, defaultGitTimeout, w.Path, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		return gitFailure(err, fmt.Errorf("%w: cannot inspect research worktree status", ErrResearchWorktreeDirty))
+	}
+	if len(out) != 0 {
+		return fmt.Errorf("%w: unexpected working tree or index changes", ErrResearchWorktreeDirty)
+	}
+	return nil
+}
+
+// Cleanup removes ONLY this ephemeral detached worktree and its own admin
+// entry, using a detached timeout context so cancellation cannot skip cleanup.
+// It refuses to follow symlinks or remove replaced paths and never runs global
+// `git worktree prune`.
+func (w *ResearchWorktree) Cleanup(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.cleaned {
+		return nil
+	}
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), researchCleanupTimeout)
+	defer cancel()
+
+	var errs []error
+	wtMatches, wtExists, err := w.verifyOwnedCheckoutForCleanup()
+	if err != nil {
+		errs = append(errs, err)
+	}
+	adminMatches, adminExists, err := w.verifyOwnedAdminForCleanup()
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if wtExists && wtMatches && adminMatches && w.repoMatchesForCleanup(cleanCtx) {
+		_, _, _ = gitRunDelivery(cleanCtx, 10*time.Second, w.ProjectRoot, "", "worktree", "remove", "--force", "--", w.Path)
+	}
+	if wtMatches {
+		if err := removeOwnedTree(w.Path); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if adminExists && adminMatches {
+		if err := removeOwnedTree(w.AdminGitDir); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := ensurePathAbsent(w.Path); err != nil {
+		errs = append(errs, err)
+	}
+	if err := ensurePathAbsent(w.AdminGitDir); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%w: %w", ErrResearchCleanupFailed, errors.Join(errs...))
+	}
+	w.cleaned = true
+	return nil
+}
+
+func (w *ResearchWorktree) verifyOwnedCheckoutForCleanup() (matches, exists bool, err error) {
+	if w.Path == "" {
+		return false, false, nil
+	}
+	if err := local.CheckNoSymlinks(filepath.Dir(w.Path)); err != nil {
+		return false, true, fmt.Errorf("%w: unsafe research worktree parent", ErrUnsafePath)
+	}
+	info, lerr := os.Lstat(w.Path)
+	if errors.Is(lerr, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if lerr != nil {
+		return false, true, lerr
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, true, fmt.Errorf("%w: research worktree path replaced", ErrWorkspaceReplaced)
+	}
+	dev, ino, serr := statDevIno(w.Path, true)
+	if serr != nil || dev != w.worktreeDev || ino != w.worktreeIno {
+		return false, true, fmt.Errorf("%w: research worktree identity mismatch on cleanup", ErrWorkspaceReplaced)
+	}
+	return true, true, nil
+}
+
+func (w *ResearchWorktree) verifyOwnedAdminForCleanup() (matches, exists bool, err error) {
+	if w.AdminGitDir == "" || w.RepoCommonDir == "" {
+		return false, false, nil
+	}
+	worktreesAdmin := filepath.Join(w.RepoCommonDir, "worktrees")
+	if w.AdminGitDir == worktreesAdmin || !within(worktreesAdmin, w.AdminGitDir) {
+		return false, true, fmt.Errorf("%w: research admin dir outside repository worktrees", ErrUnsafePath)
+	}
+	if err := local.CheckNoSymlinks(filepath.Dir(w.AdminGitDir)); err != nil {
+		return false, true, fmt.Errorf("%w: unsafe repository worktrees admin parent", ErrUnsafePath)
+	}
+	info, lerr := os.Lstat(w.AdminGitDir)
+	if errors.Is(lerr, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if lerr != nil {
+		return false, true, lerr
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, true, fmt.Errorf("%w: research admin dir replaced", ErrWorkspaceReplaced)
+	}
+	marker, found, merr := readAdminMarker(w.AdminGitDir)
+	if merr != nil || !found || marker != w.adminMarker {
+		return false, true, fmt.Errorf("%w: research admin marker mismatch on cleanup", ErrWorkspaceReplaced)
+	}
+	return true, true, nil
+}
+
+func (w *ResearchWorktree) repoMatchesForCleanup(ctx context.Context) bool {
+	if validateProjectRootPath(w.ProjectRoot) != nil {
+		return false
+	}
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, w.ProjectRoot)
+	return err == nil && repo.commonDir == w.RepoCommonDir
+}
+
+func removeOwnedTree(path string) error {
+	if path == "" {
+		return nil
+	}
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return os.RemoveAll(path)
+}
+
+func ensurePathAbsent(path string) error {
+	if path == "" {
+		return nil
+	}
+	_, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("path still exists after cleanup: %s", filepath.Base(path))
+}
+
+func cleanupPartialResearchWorktree(projectRoot, repoCommonDir, wtPath string) {
+	cleanCtx, cancel := context.WithTimeout(context.Background(), researchCleanupTimeout)
+	defer cancel()
+	if wtPath == "" || local.CheckNoSymlinks(filepath.Dir(wtPath)) != nil {
+		return
+	}
+	info, err := os.Lstat(wtPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	wtGitDir := resolveOwnedWorktreeAdminDir(cleanCtx, wtPath, repoCommonDir)
+	if wtGitDir != "" && verifyGitDirBackpointer(wtGitDir, wtPath) != nil {
+		wtGitDir = ""
+	}
+	_, _, _ = gitRunDelivery(cleanCtx, 10*time.Second, projectRoot, "", "worktree", "remove", "--force", "--", wtPath)
+	_ = os.RemoveAll(wtPath)
+	if wtGitDir != "" && local.CheckNoSymlinks(wtGitDir) == nil {
+		_ = os.RemoveAll(wtGitDir)
+	}
+}
+
+func verifyDetachedWorktreeInternalGit(ctx context.Context, timeout time.Duration, wtPath, repoCommonDir string) (string, error) {
+	dotGitInfo, err := os.Lstat(filepath.Join(wtPath, ".git"))
+	if err != nil || !dotGitInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: detached worktree .git file missing or invalid", ErrWorkspaceReplaced)
+	}
+	topLevel, _, err := gitRunResearchRO(ctx, timeout, wtPath, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	if err != nil {
+		return "", gitFailure(err, fmt.Errorf("%w: detached worktree toplevel invalid", ErrWorkspaceReplaced))
+	}
+	topStr := strings.TrimSuffix(string(topLevel), "\n")
+	if err := local.CheckNoSymlinks(topStr); err != nil {
+		return "", fmt.Errorf("%w: detached worktree toplevel unsafe", ErrWorkspaceReplaced)
+	}
+	if resolved, e := filepath.EvalSymlinks(topStr); e != nil || resolved != wtPath {
+		return "", fmt.Errorf("%w: detached worktree toplevel mismatch", ErrWorkspaceReplaced)
+	}
+	commonOut, _, err := gitRunResearchRO(ctx, timeout, wtPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", gitFailure(err, fmt.Errorf("%w: detached worktree common-dir invalid", ErrWorkspaceReplaced))
+	}
+	commonStr := strings.TrimSuffix(string(commonOut), "\n")
+	if err := local.CheckNoSymlinks(commonStr); err != nil {
+		return "", fmt.Errorf("%w: detached worktree common-dir unsafe", ErrWorkspaceReplaced)
+	}
+	if resolved, e := filepath.EvalSymlinks(commonStr); e != nil || resolved != repoCommonDir {
+		return "", fmt.Errorf("%w: detached worktree belongs to different repository", ErrWorkspaceReplaced)
+	}
+	gitDirOut, _, err := gitRunResearchRO(ctx, timeout, wtPath, "rev-parse", "--path-format=absolute", "--git-dir")
+	if err != nil {
+		return "", gitFailure(err, fmt.Errorf("%w: detached worktree git-dir invalid", ErrWorkspaceReplaced))
+	}
+	wtGitDir := strings.TrimSuffix(string(gitDirOut), "\n")
+	if err := local.CheckNoSymlinks(wtGitDir); err != nil {
+		return "", fmt.Errorf("%w: detached worktree git-dir unsafe", ErrWorkspaceReplaced)
+	}
+	resolvedGitDir, err := filepath.EvalSymlinks(wtGitDir)
+	worktreesAdmin := filepath.Join(repoCommonDir, "worktrees")
+	if err != nil || resolvedGitDir != wtGitDir || wtGitDir == worktreesAdmin || !within(worktreesAdmin, wtGitDir) {
+		return "", fmt.Errorf("%w: detached worktree git-dir outside repository worktrees admin", ErrWorkspaceReplaced)
+	}
+	if err := verifyGitDirBackpointer(wtGitDir, wtPath); err != nil {
+		return "", err
+	}
+	return wtGitDir, nil
+}
+
+func matchDetachedResearchWorktree(entries []worktreeEntry, wtPath string) (*worktreeEntry, error) {
+	var matched *worktreeEntry
+	for i := range entries {
+		if matchWorktreePath(entries[i].path, wtPath) {
+			matched = &entries[i]
+			break
+		}
+	}
+	if matched == nil {
+		return nil, fmt.Errorf("%w: research worktree not registered with repository", ErrWorkspaceReplaced)
+	}
+	if matched.index == 0 || matched.bare {
+		return nil, fmt.Errorf("%w: research worktree cannot reference main or bare repository", ErrWorkspaceReplaced)
+	}
+	if matched.prunable {
+		if _, err := os.Lstat(wtPath); errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: research worktree directory missing", ErrWorkspaceLost)
+		}
+		return nil, fmt.Errorf("%w: research worktree directory replaced", ErrWorkspaceReplaced)
+	}
+	if matched.locked {
+		return nil, fmt.Errorf("%w: research worktree is locked", ErrWorkspaceAmbiguous)
+	}
+	if filepath.Clean(matched.path) != wtPath {
+		return nil, fmt.Errorf("%w: research worktree registered path mismatch", ErrWorkspaceReplaced)
+	}
+	return matched, nil
+}
+
+// gitRunResearchRO executes a read-only Git query with hooks, global/system
+// config, optional locks, and fsmonitor disabled.
+func gitRunResearchRO(ctx context.Context, timeout time.Duration, dir string, args ...string) ([]byte, int, error) {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	fullArgs := append([]string{
+		"-c", "core.hooksPath=" + os.DevNull,
+		"-c", "core.fsmonitor=false",
+	}, args...)
+	cmd := gitCommand(runCtx, dir, true, fullArgs...)
+	cmd.Env = researchGitROEnv()
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	err := cmd.Run()
+	if cmd.Process != nil && errors.Is(err, exec.ErrWaitDelay) {
+		_ = cmd.Cancel()
+	}
+	if err == nil || errors.Is(err, exec.ErrWaitDelay) {
+		return stdout.Bytes(), 0, nil
+	}
+	if runCtx.Err() != nil {
+		return nil, -1, runCtx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return stdout.Bytes(), exitErr.ExitCode(), fmt.Errorf("git %s failed: %w", args[0], exitErr)
+	}
+	return stdout.Bytes(), -1, fmt.Errorf("git %s failed: %w", args[0], err)
+}
+
+func researchGitROEnv() []string {
+	base := isolatedGitEnv(true)
+	env := make([]string, 0, len(base)+2)
+	for _, entry := range base {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "GIT_CONFIG_NOSYSTEM" || name == "GIT_CONFIG_GLOBAL" {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+	)
+}

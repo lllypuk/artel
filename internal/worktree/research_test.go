@@ -1,0 +1,240 @@
+package worktree
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestResearchWorktreePrepareVerifyAndScopedCleanup(t *testing.T) {
+	f := newGitFixture(t)
+	c1 := f.commitFile(f.repo, "a.txt", "v1\n", "first")
+	_ = f.commitFile(f.repo, "b.txt", "v2\n", "second")
+
+	// User dirty file, extra branch, and foreign + prunable worktrees must all survive.
+	dirtyFile := filepath.Join(f.repo, "uncommitted.txt")
+	if err := os.WriteFile(dirtyFile, []byte("owner work\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repo, "branch", "owner-feature", c1)
+	foreignWT := filepath.Join(t.TempDir(), "foreign-wt")
+	f.git(f.repo, "worktree", "add", "--detach", foreignWT, c1)
+	prunableWT := filepath.Join(t.TempDir(), "prunable-wt")
+	f.git(f.repo, "worktree", "add", "--detach", prunableWT, c1)
+	if err := os.RemoveAll(prunableWT); err != nil {
+		t.Fatal(err)
+	}
+	branchesBefore := f.git(f.repo, "for-each-ref", "--format=%(refname)", "refs/heads")
+	commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+	wt, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1)
+	if err != nil {
+		t.Fatalf("PrepareResearchWorktree failed: %v", err)
+	}
+	if wt.BaseRevision != c1 || wt.RepoCommonDir != commonDir {
+		t.Fatalf("unexpected research worktree metadata: %+v", wt)
+	}
+	if branchesAfter := f.git(f.repo, "for-each-ref", "--format=%(refname)", "refs/heads"); branchesAfter != branchesBefore {
+		t.Fatalf("research worktree created or altered branches: before=%q after=%q", branchesBefore, branchesAfter)
+	}
+	if err := wt.VerifyClean(t.Context()); err != nil {
+		t.Fatalf("fresh research worktree failed VerifyClean: %v", err)
+	}
+
+	// Cleanup must work even when caller context is already cancelled.
+	cancelledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := wt.Cleanup(cancelledCtx); err != nil {
+		t.Fatalf("Cleanup failed under cancelled context: %v", err)
+	}
+	// Idempotent second Cleanup call.
+	if err := wt.Cleanup(t.Context()); err != nil {
+		t.Fatalf("second Cleanup failed: %v", err)
+	}
+	if _, err := os.Lstat(wt.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("research worktree path still exists: %v", err)
+	}
+	if _, err := os.Lstat(wt.AdminGitDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("research worktree admin dir still exists: %v", err)
+	}
+	// User dirty file, branches, foreign worktree, and prunable admin entry must be preserved.
+	// #nosec G304 -- Test reads its own temporary fixture file.
+	if data, err := os.ReadFile(dirtyFile); err != nil || string(data) != "owner work\n" {
+		t.Fatalf("owner dirty file altered: err=%v data=%q", err, data)
+	}
+	if branchesAfter := f.git(f.repo, "for-each-ref", "--format=%(refname)", "refs/heads"); branchesAfter != branchesBefore {
+		t.Fatalf("branches altered after cleanup: %q", branchesAfter)
+	}
+	if _, err := os.Stat(filepath.Join(foreignWT, "a.txt")); err != nil {
+		t.Fatalf("foreign worktree damaged: %v", err)
+	}
+	assertResearchWorktreeListState(t, f.repo, wt.Path, foreignWT, prunableWT)
+}
+
+func assertResearchWorktreeListState(t *testing.T, repo, removedWT, foreignWT, prunableWT string) {
+	t.Helper()
+	entries, err := listWorktrees(t.Context(), defaultGitTimeout, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundForeign, foundPrunable := false, false
+	for _, e := range entries {
+		if matchWorktreePath(e.path, removedWT) {
+			t.Fatalf("cleaned research worktree still registered: %+v", e)
+		}
+		if matchWorktreePath(e.path, foreignWT) {
+			foundForeign = true
+		}
+		if matchWorktreePath(e.path, prunableWT) && e.prunable {
+			foundPrunable = true
+		}
+	}
+	if !foundForeign || !foundPrunable {
+		t.Fatalf("expected foreign (%v) and prunable (%v) worktrees preserved, got %+v", foundForeign, foundPrunable, entries)
+	}
+}
+
+func TestResearchWorktreeRejectsInvalidInputs(t *testing.T) {
+	f := newGitFixture(t)
+	c1 := f.commitFile(f.repo, "a.txt", "v1\n", "first")
+	commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+	if _, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1[:12]); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for short SHA, got %v", err)
+	}
+	if _, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, filepath.Join(t.TempDir(), "other.git"), c1); !errors.Is(err, ErrRepositoryMismatch) {
+		t.Fatalf("expected ErrRepositoryMismatch for wrong commonDir, got %v", err)
+	}
+	missingSHA := strings.Repeat("a", len(c1))
+	if missingSHA == c1 {
+		missingSHA = strings.Repeat("b", len(c1))
+	}
+	if _, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, missingSHA); !errors.Is(err, ErrInvalidRepository) {
+		t.Fatalf("expected ErrInvalidRepository for missing commit, got %v", err)
+	}
+}
+
+func TestResearchWorktreeVerifyCleanDetectsAllMutationClasses(t *testing.T) {
+	f := newGitFixture(t)
+	c1 := f.commitFile(f.repo, "a.txt", "v1\n", "first")
+	c2 := f.commitFile(f.repo, "b.txt", "v2\n", "second")
+	f.git(f.repo, "branch", "at-c1", c1)
+	commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+	cases := []struct {
+		name    string
+		mutate  func(t *testing.T, wt *ResearchWorktree)
+		wantErr error
+	}{
+		{
+			name: "new_untracked_file",
+			mutate: func(t *testing.T, wt *ResearchWorktree) {
+				if err := os.WriteFile(filepath.Join(wt.Path, "untracked.txt"), []byte("x\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: ErrResearchWorktreeDirty,
+		},
+		{
+			name: "modified_tracked_file",
+			mutate: func(t *testing.T, wt *ResearchWorktree) {
+				if err := os.WriteFile(filepath.Join(wt.Path, "a.txt"), []byte("changed\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: ErrResearchWorktreeDirty,
+		},
+		{
+			name: "index_staged_change",
+			mutate: func(t *testing.T, wt *ResearchWorktree) {
+				p := filepath.Join(wt.Path, "a.txt")
+				if err := os.WriteFile(p, []byte("staged\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				f.git(wt.Path, "add", "a.txt")
+				// Restore working tree content so only the index differs from HEAD.
+				if err := os.WriteFile(p, []byte("v1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: ErrResearchWorktreeDirty,
+		},
+		{
+			name: "detached_head_moved_with_clean_status",
+			mutate: func(t *testing.T, wt *ResearchWorktree) {
+				f.git(wt.Path, "checkout", "--detach", "-q", c2)
+			},
+			wantErr: ErrResearchHeadChanged,
+		},
+		{
+			name: "head_attached_to_branch_at_same_sha_with_clean_status",
+			mutate: func(t *testing.T, wt *ResearchWorktree) {
+				f.git(wt.Path, "checkout", "-q", "at-c1")
+			},
+			wantErr: ErrResearchHeadChanged,
+		},
+		{
+			name: "tampered_git_file",
+			mutate: func(t *testing.T, wt *ResearchWorktree) {
+				if err := os.Remove(filepath.Join(wt.Path, ".git")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: ErrWorkspaceReplaced,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wt, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1)
+			if err != nil {
+				t.Fatalf("PrepareResearchWorktree failed: %v", err)
+			}
+			defer func() {
+				if err := wt.Cleanup(t.Context()); err != nil {
+					t.Fatalf("Cleanup failed: %v", err)
+				}
+			}()
+			tc.mutate(t, wt)
+			err = wt.VerifyClean(t.Context())
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected error %v, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestResearchWorktreeCleanupRefusesReplacedSymlink(t *testing.T) {
+	f := newGitFixture(t)
+	c1 := f.commitFile(f.repo, "a.txt", "v1\n", "first")
+	commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+	wt, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	victim := t.TempDir()
+	victimFile := filepath.Join(victim, "keep.txt")
+	if err := os.WriteFile(victimFile, []byte("precious\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Replace wt.Path with a symlink pointing at an unrelated directory.
+	if err := os.RemoveAll(wt.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, wt.Path); err != nil {
+		t.Fatal(err)
+	}
+	err = wt.Cleanup(t.Context())
+	if !errors.Is(err, ErrResearchCleanupFailed) || !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected cleanup refusal on replaced symlink, got %v", err)
+	}
+	// #nosec G304 -- Test reads its own temporary victim fixture file.
+	if data, rerr := os.ReadFile(victimFile); rerr != nil || string(data) != "precious\n" {
+		t.Fatalf("victim directory was modified: err=%v data=%q", rerr, data)
+	}
+	_ = os.Remove(wt.Path)
+}

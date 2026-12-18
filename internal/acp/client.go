@@ -27,13 +27,16 @@ func (transportClosedError) Unwrap() error { return errWire }
 var errTransportClosed error = transportClosedError{}
 
 type rpc struct {
-	in           *json.Encoder
-	out          *bufio.Scanner
-	sequence     int
-	method       string
-	sessionID    string
-	loadFallback bool
-	obs          TurnObservation
+	in             *json.Encoder
+	out            *bufio.Scanner
+	sequence       int
+	method         string
+	sessionID      string
+	loadFallback   bool
+	obs            TurnObservation
+	captureOutput  bool
+	maxOutputBytes int
+	outputBuf      bytes.Buffer
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
@@ -102,6 +105,14 @@ func (c *rpc) incoming(f frame) error {
 					c.obs.PrePromptSessionCost = cost
 				case "session/prompt":
 					c.obs.SessionCost = cost
+				}
+			}
+			if c.captureOutput && c.method == "session/prompt" {
+				if chunk, ok := parseAgentMessageChunk(f.Params, c.sessionID); ok {
+					if c.maxOutputBytes > 0 && c.outputBuf.Len()+len(chunk) > c.maxOutputBytes {
+						return ErrOutputTooLarge
+					}
+					c.outputBuf.WriteString(chunk)
 				}
 			}
 		}

@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	supervisorName        = "arteld-acp-turn-supervisor"
-	commandSupervisorName = "arteld-command-supervisor"
-	cleanupTimeout        = 5 * time.Second
-	defaultMaxCmdStdout   = 8 << 20
-	defaultMaxCmdStderr   = 64 << 10
+	supervisorName         = "arteld-acp-turn-supervisor"
+	commandSupervisorName  = "arteld-command-supervisor"
+	researchSupervisorName = "arteld-acp-research-supervisor"
+	cleanupTimeout         = 5 * time.Second
+	defaultMaxCmdStdout    = 8 << 20
+	defaultMaxCmdStderr    = 64 << 10
 
 	// SetupTempFailExitCode (BSD EX_TEMPFAIL = 75) is the narrow positive exit
 	// signal an ACP adapter emits when setup fails due to a proven transient
@@ -107,6 +108,8 @@ func SupervisorEntrypoint() {
 		acpSupervisorEntrypoint()
 	case commandSupervisorName:
 		commandSupervisorEntrypoint()
+	case researchSupervisorName:
+		researchSupervisorEntrypoint()
 	}
 }
 
