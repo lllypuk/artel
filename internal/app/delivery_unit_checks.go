@@ -24,6 +24,7 @@ const (
 	deliveryCheckContextReserve = 5 * time.Second
 	deliveryCheckWaitDelay      = time.Second
 	deliveryCheckFixedPath      = "/usr/local/bin:/usr/bin:/bin"
+	maxExecutableSymlinkDepth   = 40
 )
 
 var (
@@ -301,28 +302,68 @@ func checkExecutablePathBoundary(candidate string, protected []string) error {
 	return nil
 }
 
-func resolveVerifiedCheckExecutable(executable string, protected []string) (string, error) {
-	if err := checkExecutablePathBoundary(executable, protected); err != nil {
-		return "", err
+func splitRawPathComponents(p string) []string {
+	var parts []string
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		parts = append(parts, seg)
 	}
-	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(executable)); err == nil && resolvedDir != "" {
-		if err := checkExecutablePathBoundary(filepath.Join(resolvedDir, filepath.Base(executable)), protected); err != nil {
+	return parts
+}
+
+func resolveExecutablePathStepByStep(executable string, protected []string) (string, error) {
+	if !filepath.IsAbs(executable) || executable == "/" {
+		return "", domain.Conflict("delivery check executable path is unsafe")
+	}
+	resolved := "/"
+	remaining := splitRawPathComponents(executable)
+	linksFollowed := 0
+
+	for len(remaining) > 0 {
+		part := remaining[0]
+		remaining = remaining[1:]
+		if part == ".." {
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, part)
+		if err := checkExecutablePathBoundary(next, protected); err != nil {
 			return "", err
 		}
-	}
-	stableExec, err := filepath.EvalSymlinks(executable)
-	if err != nil {
-		if target, readErr := os.Readlink(executable); readErr == nil {
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(executable), target)
-			}
-			if boundaryErr := checkExecutablePathBoundary(target, protected); boundaryErr != nil {
-				return "", boundaryErr
-			}
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
 		}
-		return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		linksFollowed++
+		if linksFollowed > maxExecutableSymlinkDepth {
+			return "", domain.Conflict("delivery check executable symlink chain exceeds limit")
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
+		}
+		if target == "" {
+			return "", domain.Conflict("delivery check executable path is unsafe")
+		}
+		if strings.HasPrefix(target, "/") {
+			resolved = "/"
+		}
+		remaining = append(splitRawPathComponents(target), remaining...)
 	}
-	stableExec = filepath.Clean(stableExec)
+	return resolved, nil
+}
+
+func resolveVerifiedCheckExecutable(executable string, protected []string) (string, error) {
+	stableExec, err := resolveExecutablePathStepByStep(executable, protected)
+	if err != nil {
+		return "", err
+	}
 	if err := checkExecutablePathBoundary(stableExec, protected); err != nil {
 		return "", err
 	}

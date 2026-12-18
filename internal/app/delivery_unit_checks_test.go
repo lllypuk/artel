@@ -464,10 +464,40 @@ func TestTrustedDeliveryUnitCheckRunnerRejectsLinkedWorktreeAndSeparateGitDirExe
 	})
 }
 
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", link, target, err)
+	}
+}
+
+func assertAbsoluteCheckEnvDump(t *testing.T, dumpFile, wantArgv0 string) {
+	t.Helper()
+	// #nosec G304 -- Test-owned temporary dump file created inside t.TempDir.
+	rawDump, err := os.ReadFile(dumpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump := string(rawDump)
+	if !strings.Contains(dump, "argv0="+wantArgv0+"\n") {
+		t.Fatalf("expected verified stable executable path %q, got:\n%s", wantArgv0, dump)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(dump), "\n") {
+		if val, ok := strings.CutPrefix(line, "HOME="); ok && !filepath.IsAbs(val) {
+			t.Fatalf("check HOME must be absolute even under relative daemon TMPDIR, got %q", val)
+		}
+		if val, ok := strings.CutPrefix(line, "TMPDIR="); ok && !filepath.IsAbs(val) {
+			t.Fatalf("check TMPDIR must be absolute even under relative daemon TMPDIR, got %q", val)
+		}
+	}
+}
+
 func TestTrustedDeliveryUnitCheckRunnerMagicLinksStablePathAndRelativeTMPDIR(t *testing.T) {
-	// Observable failure: a process-dependent magic link like /proc/self/cwd/...
-	// could resolve outside Workdir in arteld and inside Workdir in the child,
-	// or a relative daemon TMPDIR could leak relative HOME/TMPDIR into the check.
+	// Observable failure: a process-dependent magic link like /proc/self/cwd/...,
+	// an external symlink chain traversing a symlink or directory inside ProjectRoot
+	// before ending at an external passing script, a .. bounce through ProjectRoot,
+	// or a relative daemon TMPDIR could bypass the repo trust boundary or leak
+	// relative HOME/TMPDIR into the check.
 	fx := setupDetachedCheckRepo(t)
 	outsideDir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -478,10 +508,48 @@ func TestTrustedDeliveryUnitCheckRunnerMagicLinksStablePathAndRelativeTMPDIR(t *
 set -eu
 printf 'argv0=%s\nHOME=%s\nTMPDIR=%s\n' "$0" "$HOME" "$TMPDIR" > "`+dumpFile+`"
 `)
+	// Safe multi-hop external symlink (relative + absolute) must still pass and execute canonical target.
+	safeHop2 := filepath.Join(outsideDir, "safe-hop-2.sh")
+	mustSymlink(t, realScript, safeHop2)
 	symlinkOutside := filepath.Join(outsideDir, "symlink-outside.sh")
-	if err := os.Symlink(realScript, symlinkOutside); err != nil {
+	mustSymlink(t, "./safe-hop-2.sh", symlinkOutside)
+
+	// External passing script with marker used as final target of forbidden project-traversing chains.
+	marker := filepath.Join(outsideDir, "forbidden-chain.marker")
+	externalWithMarker := writeCheckScript(t, outsideDir, "external-ok.sh", `
+set -eu
+printf ran >> "`+marker+`"
+exit 0
+`)
+	// 1) external symlink -> symlink inside ProjectRoot -> external passing script
+	repoRedirect := filepath.Join(fx.repoDir, "repo-redirect.sh")
+	mustSymlink(t, externalWithMarker, repoRedirect)
+	extViaProjectLink := filepath.Join(outsideDir, "ext-via-project-link.sh")
+	mustSymlink(t, repoRedirect, extViaProjectLink)
+
+	// 2) external dir symlink -> dir inside ProjectRoot -> symlink to external passing script
+	repoLinksDir := filepath.Join(fx.repoDir, "links")
+	if err := os.Mkdir(repoLinksDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	mustSymlink(t, externalWithMarker, filepath.Join(repoLinksDir, "check.sh"))
+	extDirToProject := filepath.Join(outsideDir, "ext-dir-to-project")
+	mustSymlink(t, repoLinksDir, extDirToProject)
+
+	// 3) symlink target bouncing through ProjectRoot with .. before exiting back to external script
+	relBackToExternal, err := filepath.Rel(fx.repoDir, externalWithMarker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extBounceViaProject := filepath.Join(outsideDir, "ext-bounce-project.sh")
+	mustSymlink(t, fx.repoDir+"/links/../"+relBackToExternal, extBounceViaProject)
+
+	// 4) symlink loop exceeds chain limit
+	loopA := filepath.Join(outsideDir, "loop-a.sh")
+	loopB := filepath.Join(outsideDir, "loop-b.sh")
+	mustSymlink(t, loopB, loopA)
+	mustSymlink(t, loopA, loopB)
+
 	t.Setenv("TMPDIR", "relative-daemon-tmpdir")
 
 	projectID := uuid.NewV4().String()
@@ -490,10 +558,14 @@ printf 'argv0=%s\nHOME=%s\nTMPDIR=%s\n' "$0" "$HOME" "$TMPDIR" > "`+dumpFile+`"
 			Default: "symlink_outside",
 			Timeout: 5 * time.Second,
 			Checks: map[string]app.DeliveryUnitCheckSpec{
-				"symlink_outside": {Command: []string{symlinkOutside}},
-				"proc_cwd":        {Command: []string{"/proc/self/cwd/combined.txt"}},
-				"proc_exe":        {Command: []string{"/proc/self/exe"}},
-				"dev_fd":          {Command: []string{"/dev/fd/3"}},
+				"symlink_outside":  {Command: []string{symlinkOutside}},
+				"proc_cwd":         {Command: []string{"/proc/self/cwd/combined.txt"}},
+				"proc_exe":         {Command: []string{"/proc/self/exe"}},
+				"dev_fd":           {Command: []string{"/dev/fd/3"}},
+				"via_project_link": {Command: []string{extViaProjectLink}},
+				"via_project_dir":  {Command: []string{filepath.Join(extDirToProject, "check.sh")}},
+				"via_dotdot":       {Command: []string{extBounceViaProject}},
+				"symlink_loop":     {Command: []string{loopA}},
 			},
 		},
 	})
@@ -508,29 +580,20 @@ printf 'argv0=%s\nHOME=%s\nTMPDIR=%s\n' "$0" "$HOME" "$TMPDIR" > "`+dumpFile+`"
 		Workdir:           fx.checkoutDir,
 	}
 
-	for _, name := range []string{"proc_cwd", "proc_exe", "dev_fd"} {
-		_, runErr := runner.RunNamedCheck(t.Context(), req, name)
+	for _, name := range []string{"proc_cwd", "proc_exe", "dev_fd", "via_project_link", "via_project_dir", "via_dotdot", "symlink_loop"} {
+		res, runErr := runner.RunNamedCheck(t.Context(), req, name)
 		assertDomainErrCode(t, runErr, "conflict")
+		if res.Passed {
+			t.Fatalf("case %s must never pass", name)
+		}
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("intermediate project symlink chain executed external script; marker stat err=%v", statErr)
 	}
 
 	out, err := runner.RunChecks(t.Context(), req)
 	if err != nil || !out.Passed {
-		t.Fatalf("expected symlink-outside check to run verified stable target, got %+v err=%v", out, err)
+		t.Fatalf("expected safe external multi-hop symlink to run verified stable target, got %+v err=%v", out, err)
 	}
-	rawDump, err := os.ReadFile(dumpFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dump := string(rawDump)
-	if !strings.Contains(dump, "argv0="+realScript+"\n") {
-		t.Fatalf("expected verified stable executable path %q, got:\n%s", realScript, dump)
-	}
-	for _, line := range strings.Split(strings.TrimSpace(dump), "\n") {
-		if val, ok := strings.CutPrefix(line, "HOME="); ok && !filepath.IsAbs(val) {
-			t.Fatalf("check HOME must be absolute even under relative daemon TMPDIR, got %q", val)
-		}
-		if val, ok := strings.CutPrefix(line, "TMPDIR="); ok && !filepath.IsAbs(val) {
-			t.Fatalf("check TMPDIR must be absolute even under relative daemon TMPDIR, got %q", val)
-		}
-	}
+	assertAbsoluteCheckEnvDump(t, dumpFile, realScript)
 }
