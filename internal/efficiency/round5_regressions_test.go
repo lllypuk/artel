@@ -436,6 +436,7 @@ func rawRequestOfGroup(requestID string, g groupTurns) map[string]any {
 func TestRound5UnstatedDurationIsNotAZero(t *testing.T) {
 	// States the total duration only; setup and prompt are left out.
 	totalOnly := map[string]any{"claimed_turns": 1, "known_duration_turns": 1, "total_ms": 60000}
+	partial := map[string]any{"overlapping_turns": 2, "known_duration_turns": 1, "total_ms": 60000}
 	measured := map[string]any{
 		"claimed_turns": 1, "known_duration_turns": 1, "total_ms": 30000,
 		"setup_ms": 3000, "setup_known_turns": 1, "setup_unknown_turns": 0,
@@ -455,6 +456,8 @@ func TestRound5UnstatedDurationIsNotAZero(t *testing.T) {
 		check    func(e efficiency.EffortMetric) bool
 	}{
 		{"total_only_then_measured", []groupTurns{{totalOnly, 1}, {measured, 1}}, int64Ptr(90000), "1 мин 30 с\n", setupAndPromptKept},
+		{"omitted_unknown_count", []groupTurns{{partial, 1}}, int64Ptr(60000), "1 мин 0 с (известно для 1 из 2 ходов)\n", nothingStatedForSetupAndPrompt},
+		{"omitted_unknown_count_then_measured", []groupTurns{{partial, 1}, {measured, 1}}, int64Ptr(90000), "1 мин 30 с (известно для 2 из 3 ходов)\n", setupAndPromptKept},
 		{"measured_then_total_only", []groupTurns{{measured, 1}, {totalOnly, 1}}, int64Ptr(90000), "1 мин 30 с\n", setupAndPromptKept},
 		// Next to an interrupted turn the counts of both turns are known, so
 		// the share is exact.
@@ -1160,5 +1163,29 @@ func TestRound5GroupReliabilityNeedsEveryTurn(t *testing.T) {
 			assertContainsAll(t, "text", modelTextBlock(sectionText(efficiency.FormatText(rep), modelSectionHeading), rawLabel), own)
 			rawJSONContains(t, rep, fmt.Sprintf(`"reliability_exported": %t`, tc.exported))
 		})
+	}
+}
+
+func TestRestoredCurrencyCountSurvivesMerge(t *testing.T) {
+	usage := rawUsageOfTurns(2)
+	usage["cost"] = map[string]any{
+		"total_turns": 2, "missing_turns": 0,
+		"by_currency": []any{map[string]any{"currency": "USD", "total": 0.1}},
+	}
+	dir := t.TempDir()
+	writeRaw(t, dir, "a.json", rawRequest(rawFirst, map[string]any{"usage": usage, "agents": []any{rawGroup("M", map[string]any{"usage": usage})}}))
+	for i, label := range []string{"USD 0.1000 (2 ходов)", "USD 0.2000 (3 ходов)"} {
+		turns := i + 2
+		if turns == 3 {
+			full := rawUsageWithCost()
+			writeRaw(t, dir, "b.json", rawRequest(rawSecond, map[string]any{"usage": full, "agents": []any{rawGroup("M", map[string]any{"usage": full})}}))
+		}
+		rep := loadAndAnalyzeDir(t, dir)
+		cost := modelUsageAsExported(t, rep).Usage.Cost
+		if cost.ReportedTurns != turns || len(cost.ByCurrency) != 1 || cost.ByCurrency[0].ReportedTurns != turns {
+			t.Fatalf("want %d USD turns, got %+v", turns, cost)
+		}
+		assertContainsAll(t, "text", efficiency.FormatText(rep), label)
+		assertContainsAll(t, "markdown", efficiency.FormatMarkdown(rep), label)
 	}
 }

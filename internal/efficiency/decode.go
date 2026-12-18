@@ -130,11 +130,17 @@ func jsonIntsAllPresent(fields map[string]json.RawMessage, names ...string) bool
 // turns; take the largest count, not their sum. Overlapping turns may include
 // turns claimed outside the window. Keep setup and prompt data independent.
 func (e *EffortMetric) reconcileGroupDurations(turns int) {
+	turns = max(turns, e.ClaimedTurns, intPtrVal(e.OverlappingTurns))
+	known, unknown := intPtrVal(e.KnownDurationTurns), intPtrVal(e.UnknownDurationTurns)
 	if e.TotalMS != nil {
+		// Milliseconds alone do not tell us how many turns were measured.
+		if e.KnownDurationTurns != nil && known >= 0 && turns-known > unknown {
+			e.UnknownDurationTurns = intPtr(turns - known)
+			e.DurationIncomplete = true
+		}
 		return
 	}
-	durationTurns := intPtrVal(e.KnownDurationTurns) + intPtrVal(e.UnknownDurationTurns)
-	if turns = max(turns, e.ClaimedTurns, intPtrVal(e.OverlappingTurns), durationTurns); turns > 0 {
+	if turns = max(turns, known+unknown); turns > 0 {
 		if e.KnownDurationTurns != nil {
 			e.KnownDurationTurns = intPtr(0)
 		}
@@ -304,8 +310,33 @@ func (u *UsageMetrics) reconcileCost(object map[string]json.RawMessage) {
 			reported = max(reported, restored)
 		}
 	}
+	if hasCurrencyValue && reported > currencyTurns {
+		u.Cost.restoreCurrencyTurns(object["by_currency"], reported-currencyTurns)
+	}
 	denominator := max(u.ACPTurns, u.Cost.TotalTurns, u.Cost.ReportedTurns+u.Cost.MissingTurns, reported)
 	u.Cost.ReportedTurns = reported
 	u.Cost.MissingTurns = denominator - reported
 	u.Cost.TotalTurns = denominator
+}
+
+// Only one missing row count can be inferred from the summary. Never split
+// a remainder across currencies or overwrite an explicitly reported zero.
+func (c *UsageCostSummary) restoreCurrencyTurns(raw json.RawMessage, remaining int) {
+	var rows []map[string]json.RawMessage
+	if json.Unmarshal(raw, &rows) != nil || len(rows) != len(c.ByCurrency) {
+		return
+	}
+	missing := -1
+	for i, entry := range c.ByCurrency {
+		if (entry.Total == nil && !entry.Overflow) || jsonIntPresent(rows[i], "reported_turns") {
+			continue
+		}
+		if missing >= 0 {
+			return
+		}
+		missing = i
+	}
+	if missing >= 0 {
+		c.ByCurrency[missing].ReportedTurns = remaining
+	}
 }
