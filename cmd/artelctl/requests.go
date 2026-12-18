@@ -22,7 +22,7 @@ type requestCommand struct{ method, path, fields string }
 // Placeholders use the matching CLI flag. Fields name JSON body or GET query
 // parameters. Repeated --option and --depends-on preserve argument order.
 var requestCommands = map[string]requestCommand{
-	"create":         {"POST", "", "project_id goal delivery_goal_id"},
+	"create":         {"POST", "", "project_id goal delivery_goal_id epic_key"},
 	"list":           {"GET", "", "project_id after limit"},
 	"show":           {"GET", "/{request}", ""},
 	"start":          {"POST", "/{request}/start", ""},
@@ -45,7 +45,7 @@ var requestCommands = map[string]requestCommand{
 	"answer":         {"POST", "/{request}/decisions/{decision}/answer", "choice"},
 }
 
-const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|external-completion|credential|add-card|cards|card|approve-card|move|transitions|message|channel|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
+const requestsUsage = "artelctl requests create|list|show|start|close|request-review|reviews|review|result|external-completion|credential|add-card|cards|card|approve-card|move|transitions|message|channel|epic-publish|epic-channel|epic-ack|ask|decisions|answer|events|watch|delivery-policy|deliveries|delivery|delivery-resolve [flags]\nRun artelctl requests COMMAND --help for its options."
 
 type requestCLI struct {
 	method, path, endpoint, token, agentFile, key, output, format string
@@ -97,6 +97,11 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 				return errors.New("positive version required")
 			}
 			c.body[field] = v
+		case "epic_key":
+			if !domain.ValidEpicKey(value) {
+				return errors.New("invalid epic_key")
+			}
+			c.body[field] = value
 		default:
 			c.body[field] = value
 		}
@@ -267,6 +272,15 @@ func requests(args []string, out, errOut io.Writer) int {
 	}
 	if command == "delivery-resolve" {
 		return runRequestsDeliveryResolve(args[1:], out, errOut)
+	}
+	if command == "epic-publish" {
+		return runRequestEpicPublish(args[1:], out, errOut)
+	}
+	if command == "epic-channel" {
+		return runRequestEpicChannel(args[1:], out, errOut)
+	}
+	if command == "epic-ack" {
+		return runRequestEpicAck(args[1:], out, errOut)
 	}
 	return runRequestSpec(command, args[1:], out, errOut)
 }
