@@ -128,6 +128,36 @@ func assertEpicAPIRestartAndReplay(t *testing.T, f *workAPI, p1 string, reqA, re
 	f.call(grantDevB2, "POST", pathB+"/ack", uuid.NewV4().String(), map[string]any{"through_seq": 2}, 409)
 }
 
+func assertCreateEpicKeyValidationAndReplay(t *testing.T, f *workAPI, p1 string) domain.Request {
+	t.Helper()
+	// Empty, null, and malformed epic_key must be rejected with 400 before mutation.
+	for _, badBody := range []map[string]any{
+		{"project_id": p1, "goal": "Invalid epic key", "epic_key": "Bad/Key"},
+		{"project_id": p1, "goal": "Empty epic key", "epic_key": ""},
+		{"project_id": p1, "goal": "Null epic key", "epic_key": nil},
+	} {
+		f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), badBody, 400)
+	}
+	// Creating with omitted epic_key succeeds and replays identically by key;
+	// reusing the same key with explicit epic_key:"" must still fail 400 before replay.
+	unboundKey := uuid.NewV4().String()
+	unboundBody := map[string]string{"project_id": p1, "goal": "Unbound request"}
+	unbound := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", unboundKey, unboundBody, 200))
+	replayed := workDecode[domain.Request](t, f.call(f.owner, "POST", "/acp/v1/requests", unboundKey, unboundBody, 200))
+	if unbound.EpicKey != "" || replayed.ID != unbound.ID || replayed.CreatedAt != unbound.CreatedAt {
+		t.Fatalf("unexpected unbound create/replay: first=%+v replay=%+v", unbound, replayed)
+	}
+	f.call(f.owner, "POST", "/acp/v1/requests", unboundKey, map[string]string{
+		"project_id": p1,
+		"goal":       "Unbound request",
+		"epic_key":   "",
+	}, 400)
+	if listed := workDecode[store.RequestPage](t, f.call(f.owner, "GET", "/acp/v1/requests?project_id="+p1, "", nil, 200)); len(listed.Items) != 1 {
+		t.Fatalf("invalid epic_key calls created extra requests: %d", len(listed.Items))
+	}
+	return unbound
+}
+
 // TestEpicChannelHTTPContractIsolationAndSecurity validates every HTTP route
 // against api/openapi.yaml (via workAPI.call -> checkContract) and exercises
 // visible failures: spoofing, foreign source_request_id access, owner/static/stale
@@ -140,11 +170,7 @@ func TestEpicChannelHTTPContractIsolationAndSecurity(t *testing.T) {
 	p1, _, _ := gitEventProject(t, f.store)
 	p2, _, _ := gitEventProject(t, f.store)
 
-	f.call(f.owner, "POST", "/acp/v1/requests", uuid.NewV4().String(), map[string]string{
-		"project_id": p1,
-		"goal":       "Invalid epic key",
-		"epic_key":   "Bad/Key",
-	}, 400)
+	reqUnbound := assertCreateEpicKeyValidationAndReplay(t, &f, p1)
 
 	createReq := func(projectID, goal, epicKey string) domain.Request {
 		t.Helper()
@@ -159,7 +185,6 @@ func TestEpicChannelHTTPContractIsolationAndSecurity(t *testing.T) {
 	reqB := createReq(p1, "Epic 15 request B", "epic-15")
 	reqOtherEpic := createReq(p1, "Other epic", "epic-99")
 	reqOtherProj := createReq(p2, "Same epic in other project", "epic-15")
-	reqUnbound := createReq(p1, "Unbound request", "")
 
 	if shownA := workDecode[domain.Request](t, f.call(f.owner, "GET", "/acp/v1/requests/"+reqA.ID, "", nil, 200)); shownA.EpicKey != "epic-15" {
 		t.Fatalf("show did not expose epic_key: %+v", shownA)

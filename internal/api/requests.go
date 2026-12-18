@@ -77,8 +77,7 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 				return
 			}
 			var in store.RequestInput
-			required := strings.Fields(route.required)
-			if !decodeResultJSON(w, r, &in, append(strings.Fields(route.optional), required...), required) {
+			if !decodeWorkRequestInput(w, r, route, &in) {
 				return
 			}
 			ctx := r.Context()
@@ -101,6 +100,36 @@ func mountRequests(serverCtx context.Context, mux *http.ServeMux, s *store.Store
 			send(w, result.Status, result.Body)
 		})
 	}
+}
+
+func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route requestRoute, in *store.RequestInput) bool {
+	required := strings.Fields(route.required)
+	allowed := append(strings.Fields(route.optional), required...)
+	if route.action != "create" {
+		return decodeResultJSON(w, r, in, allowed, required)
+	}
+	var raw struct {
+		ProjectID      string                       `json:"project_id"`
+		Goal           string                       `json:"goal"`
+		DeliveryGoalID string                       `json:"delivery_goal_id,omitempty"`
+		EpicKey        *string                      `json:"epic_key,omitempty"`
+		DeliveryLimit  *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
+	}
+	if !decodeResultJSON(w, r, &raw, allowed, required) {
+		return false
+	}
+	if raw.EpicKey != nil {
+		if !domain.ValidEpicKey(*raw.EpicKey) {
+			publicError(w, domain.Invalid("invalid epic_key"))
+			return false
+		}
+		in.EpicKey = *raw.EpicKey
+	}
+	in.ProjectID = raw.ProjectID
+	in.Goal = raw.Goal
+	in.DeliveryGoalID = raw.DeliveryGoalID
+	in.DeliveryLimit = raw.DeliveryLimit
+	return true
 }
 
 func requestIdentity(r *http.Request, s *store.Store, action string) (store.RequestTarget, app.RequestCredential, error) {

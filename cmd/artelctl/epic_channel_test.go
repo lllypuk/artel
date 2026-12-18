@@ -292,6 +292,30 @@ func assertEpicCLIAfterRestart(t *testing.T, env *epicCLIEnv, proj1ID string, re
 	}
 }
 
+func assertCLICreateEmptyEpicKeyRejected(t *testing.T, env *epicCLIEnv, projID string) domain.Request {
+	t.Helper()
+	// Explicit empty or malformed --epic-key must exit non-zero without creating a request.
+	env.runOwner(2, "create", "--project", projID, "--goal", "Empty epic", "--epic-key", "")
+	env.runOwner(2, "create", "--project", projID, "--goal", "Bad epic", "--epic-key", "Bad/Key")
+
+	// Omitted --epic-key succeeds and replays identically with the same --request-id.
+	key := uuid.NewV4().String()
+	firstRaw, _ := env.runOwner(0, "create", "--request-id", key, "--project", projID, "--goal", "No epic")
+	replayRaw, _ := env.runOwner(0, "create", "--request-id", key, "--project", projID, "--goal", "No epic")
+	if firstRaw != replayRaw {
+		t.Fatalf("unbound create replay mismatch:\nfirst=%s\nreplay=%s", firstRaw, replayRaw)
+	}
+	req := mustUnmarshalJSON[domain.Request](t, firstRaw)
+	if req.EpicKey != "" {
+		t.Fatalf("expected empty epic_key when omitted, got %q", req.EpicKey)
+	}
+	listRaw, _ := env.runOwner(0, "list", "--project", projID)
+	if page := mustUnmarshalJSON[store.RequestPage](t, listRaw); len(page.Items) != 1 {
+		t.Fatalf("rejected --epic-key created extra requests: %d", len(page.Items))
+	}
+	return req
+}
+
 // TestRequestsEpicChannelCLIAndRestart verifies end-to-end CLI behavior across
 // two requests of one epic, cross-epic/cross-project/foreign-link rejections,
 // and durable read-cursor + idempotent-replay recovery across a daemon restart.
@@ -300,11 +324,11 @@ func TestRequestsEpicChannelCLIAndRestart(t *testing.T) {
 	proj1 := env.createProject("proj1")
 	proj2 := env.createProject("proj2")
 
+	reqUnbound := assertCLICreateEmptyEpicKeyRejected(t, env, proj1.ID)
 	reqA := env.createRequest(proj1.ID, "Epic 15 A", "epic-15")
 	reqB := env.createRequest(proj1.ID, "Epic 15 B", "epic-15")
 	reqOtherEpic := env.createRequest(proj1.ID, "Other epic", "epic-99")
 	reqOtherProj := env.createRequest(proj2.ID, "Other project same epic", "epic-15")
-	reqUnbound := env.createRequest(proj1.ID, "No epic", "")
 
 	coordA, grantA := env.claimGrantFile(proj1.ID, reqA.ID, domain.Coordinator, "sess-a1", "coord-a1.grant")
 	coordB, grantCoordB := env.claimGrantFile(proj1.ID, reqB.ID, domain.Coordinator, "sess-b1", "coord-b1.grant")

@@ -35,7 +35,7 @@ paths:
                 project_id: {$ref: '#/components/schemas/UUID'}
                 goal: {type: string}
                 delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
-                epic_key: {type: string, minLength: 1, maxLength: 128}
+                epic_key: {$ref: '#/components/schemas/EpicKey'}
                 delivery_limit: {$ref: '#/components/schemas/RequestDeliveryLimit'}
       responses:
         '200':
@@ -548,7 +548,11 @@ paths:
               additionalProperties: false
               required: [text]
               properties:
-                text: {type: string, minLength: 1, maxLength: 2048}
+                text:
+                  type: string
+                  minLength: 1
+                  maxLength: 2048
+                  description: Non-blank short decision text (UTF-8, at most 2048 bytes, no NUL bytes).
       responses:
         '200':
           description: Published epic channel message or original idempotent receipt
@@ -2629,7 +2633,7 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         goal: {type: string}
         delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
-        epic_key: {type: string, minLength: 1, maxLength: 128}
+        epic_key: {$ref: '#/components/schemas/EpicKey'}
         state: {type: string, enum: [todo, in_progress, done]}
         coordinator: {type: string, enum: [coordinator]}
         review_required: {type: boolean}
@@ -2675,6 +2679,12 @@ components:
         recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
         text: {type: string}
         created_at: {type: string, format: date-time}
+    EpicKey:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[a-z0-9][a-z0-9._-]{0,127}$'
+      description: Explicit project-scoped epic binding key (lowercase ASCII slug, immutable after request creation).
     EpicChannelMessage:
       type: object
       additionalProperties: false
@@ -2683,11 +2693,15 @@ components:
         id: {$ref: '#/components/schemas/UUID'}
         seq: {type: integer, format: int64, minimum: 1}
         project_id: {$ref: '#/components/schemas/UUID'}
-        epic_key: {type: string, minLength: 1, maxLength: 128}
+        epic_key: {$ref: '#/components/schemas/EpicKey'}
         source_request_id: {$ref: '#/components/schemas/UUID'}
         author: {type: string, description: 'coordinator or an assigned card UUID in source_request_id'}
         author_role: {type: string, enum: [coordinator, developer]}
-        text: {type: string, minLength: 1, maxLength: 2048}
+        text:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Non-blank short decision text (UTF-8, at most 2048 bytes, no NUL bytes).
         created_at: {type: string, format: date-time}
     EpicChannelPage:
       type: object
@@ -2695,7 +2709,7 @@ components:
       required: [project_id, epic_key, mode, read_seq, items, next_after]
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
-        epic_key: {type: string, minLength: 1, maxLength: 128}
+        epic_key: {$ref: '#/components/schemas/EpicKey'}
         mode: {type: string, enum: [unread, history]}
         read_seq: {type: integer, format: int64, minimum: 0}
         items: {type: array, items: {$ref: '#/components/schemas/EpicChannelMessage'}}
@@ -2708,7 +2722,7 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         participant: {type: string, description: 'coordinator or an assigned card UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
-        epic_key: {type: string, minLength: 1, maxLength: 128}
+        epic_key: {$ref: '#/components/schemas/EpicKey'}
         last_read_seq: {type: integer, format: int64, minimum: 1}
         updated_at: {type: string, format: date-time}
     WorkDecision:

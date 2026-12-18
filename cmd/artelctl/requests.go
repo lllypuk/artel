@@ -97,6 +97,11 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 				return errors.New("positive version required")
 			}
 			c.body[field] = v
+		case "epic_key":
+			if !domain.ValidEpicKey(value) {
+				return errors.New("invalid epic_key")
+			}
+			c.body[field] = value
 		default:
 			c.body[field] = value
 		}
