@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"uuid"
 
@@ -247,6 +248,119 @@ func TestConfigProfileOptionsValidationAndKeyStability(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if invalid.valid() {
 				t.Fatalf("accepted invalid profile options case %s", name)
+			}
+		})
+	}
+}
+
+func writePlanningSkillConfigRaw(t *testing.T, coordSkillJSON, devSkillJSON string) (Config, string, error) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "private")
+	path := filepath.Join(dir, "profiles.json")
+	id := uuid.NewV4().String()
+	coordJSON := `{"command":["/test/adapter","acp"],"home":"/test/coord-home","model":"exact-model"`
+	if coordSkillJSON != "" {
+		coordJSON += `,"planning_skill":` + coordSkillJSON
+	}
+	coordJSON += `}`
+	devJSON := `{"command":["/test/adapter","acp"],"home":"/test/dev-home","model":"exact-model"`
+	if devSkillJSON != "" {
+		devJSON += `,"planning_skill":` + devSkillJSON
+	}
+	devJSON += `}`
+	raw := `{"artelctl":"/test/artelctl","projects":{"` + id + `":{"coordinator":` + coordJSON + `,"developer":` + devJSON + `}}}`
+	if err := local.WritePrivateFile(path, []byte(raw), false); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ReadConfig(path)
+	return cfg, id, err
+}
+
+func TestConfigPlanningSkillValidationKeyStabilityAndSafeMeta(t *testing.T) {
+	base := Profile{
+		Command: []string{"/test/adapter", "acp"},
+		Home:    "/test/private-home",
+		Model:   "exact-model",
+		Level:   &Level{ID: "reasoning_effort", Value: "high"},
+	}
+	baseKey := base.Key("/workspace/repo")
+
+	withNameOnly := base
+	withNameOnly.PlanningSkill = &PlanningSkill{Name: "custom-plan.v1", OnMissing: PlanningSkillMissingFallback}
+	withTrustedFile := base
+	withTrustedFile.PlanningSkill = &PlanningSkill{
+		Name:      "custom-plan.v1",
+		File:      "/srv/private-skills/custom-plan/SKILL.md",
+		OnMissing: PlanningSkillMissingBlock,
+	}
+	if !withNameOnly.valid() || !withTrustedFile.valid() {
+		t.Fatal("rejected valid planning_skill profiles")
+	}
+	if withNameOnly.Key("/workspace/repo") == baseKey || withTrustedFile.Key("/workspace/repo") == withNameOnly.Key("/workspace/repo") {
+		t.Fatal("planning_skill must participate in profile key without breaking nil profiles")
+	}
+
+	metaJSON, err := json.Marshal(withTrustedFile.SafeMeta("/workspace/repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"custom-plan", "private-skills", "SKILL.md", "block"} {
+		if strings.Contains(string(metaJSON), forbidden) {
+			t.Fatalf("SafeMeta leaked planning_skill detail %q: %s", forbidden, metaJSON)
+		}
+	}
+
+	cfg, id, err := writePlanningSkillConfigRaw(
+		t,
+		`{"name":"coord-plan","on_missing":"fallback"}`,
+		`{"name":"dev-plan","file":"/srv/private/dev-skill/SKILL.md","on_missing":"block"}`,
+	)
+	if err != nil {
+		t.Fatalf("ReadConfig valid planning_skill: %v", err)
+	}
+	wantCoord := PlanningSkill{Name: "coord-plan", OnMissing: PlanningSkillMissingFallback}
+	wantDev := PlanningSkill{Name: "dev-plan", File: "/srv/private/dev-skill/SKILL.md", OnMissing: PlanningSkillMissingBlock}
+	if got := cfg.Projects[id].Coordinator.PlanningSkill; got == nil || *got != wantCoord {
+		t.Fatalf("unexpected coordinator planning_skill: %+v", got)
+	}
+	if got := cfg.Projects[id].Developer.PlanningSkill; got == nil || *got != wantDev {
+		t.Fatalf("unexpected developer planning_skill: %+v", got)
+	}
+
+	plainCfg, plainID, err := writePlanningSkillConfigRaw(t, "", "")
+	if err != nil {
+		t.Fatalf("ReadConfig without planning_skill: %v", err)
+	}
+	if plainCfg.Projects[plainID].Coordinator.PlanningSkill != nil || plainCfg.Projects[plainID].Developer.PlanningSkill != nil {
+		t.Fatalf("expected nil planning_skill when omitted: %+v", plainCfg.Projects[plainID])
+	}
+}
+
+func TestConfigPlanningSkillRejectsInvalidInputsWithoutLeakingDetails(t *testing.T) {
+	for name, badJSON := range map[string]string{
+		"missing-on-missing":  `{"name":"custom-plan"}`,
+		"empty-on-missing":    `{"name":"custom-plan","on_missing":""}`,
+		"invalid-on-missing":  `{"name":"custom-plan","on_missing":"warn"}`,
+		"empty-name":          `{"name":"","on_missing":"block"}`,
+		"path-in-name":        `{"name":"dir/custom-plan","on_missing":"block"}`,
+		"dotdot-in-name":      `{"name":"a..b","on_missing":"block"}`,
+		"space-in-name":       `{"name":"custom plan","on_missing":"block"}`,
+		"leading-dash-name":   `{"name":"-plan","on_missing":"block"}`,
+		"too-long-name":       `{"name":"` + strings.Repeat("a", MaxPlanningSkillNameBytes+1) + `","on_missing":"block"}`,
+		"relative-file":       `{"name":"custom-plan","file":"skills/SKILL.md","on_missing":"block"}`,
+		"unclean-file":        `{"name":"custom-plan","file":"/srv/skills/../SKILL.md","on_missing":"block"}`,
+		"root-file":           `{"name":"custom-plan","file":"/","on_missing":"block"}`,
+		"unknown-skill-field": `{"name":"custom-plan","on_missing":"block","extra":"nope"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := writePlanningSkillConfigRaw(t, "", badJSON)
+			if err == nil {
+				t.Fatalf("accepted invalid planning_skill %s: %s", name, badJSON)
+			}
+			for _, secret := range []string{"/srv/skills", "custom-plan", "SKILL.md"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("ReadConfig error leaked %q: %v", secret, err)
+				}
 			}
 		})
 	}

@@ -40,7 +40,7 @@ func ReviewsRoot(dataDir string) string {
 // WorkspaceForbiddenRoots keeps HTTP and ACP workspace checks on the same paths.
 func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Config) []string {
 	grants := GrantDirectory(paths.DataDir, instance)
-	roots := make([]string, 0, 4+5*len(config.Projects))
+	roots := make([]string, 0, 4+7*len(config.Projects))
 	for _, p := range []string{paths.TokenFile, grants, config.Artelctl, ReviewsRoot(paths.DataDir)} {
 		if p != "" {
 			roots = append(roots, p)
@@ -52,6 +52,12 @@ func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Conf
 		}
 		if proj.Developer.Home != "" {
 			roots = append(roots, proj.Developer.Home)
+		}
+		if proj.Coordinator.PlanningSkill != nil && proj.Coordinator.PlanningSkill.File != "" {
+			roots = append(roots, proj.Coordinator.PlanningSkill.File)
+		}
+		if proj.Developer.PlanningSkill != nil && proj.Developer.PlanningSkill.File != "" {
+			roots = append(roots, proj.Developer.PlanningSkill.File)
 		}
 		if proj.Review != nil {
 			for _, p := range []string{proj.Review.Binary, proj.Review.AgyBin, proj.Review.ConfigDir, proj.Review.Home} {
@@ -322,6 +328,31 @@ func pendingMissingModelProfileMismatch(a *store.ACPAssignment, key string) bool
 	return a.SetupMissingModelRetries > 0 && (a.ProfileKey == "" || key != a.ProfileKey)
 }
 
+func (w *ACPWorkers) validateTurnPrerequisites(a *store.ACPAssignment, p acp.Profile) string {
+	if !w.safeRoots(a.Workspace, p.Home) {
+		return "workspace or profile home unavailable, changed, or overlaps private daemon state"
+	}
+	info, err := os.Stat(w.Config.Artelctl)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		return "configured artelctl executable unavailable"
+	}
+	return ""
+}
+
+func turnPreviousSession(a *store.ACPAssignment, key string, skill *planningSkillTurn) string {
+	if skill != nil || key != a.ProfileKey {
+		return ""
+	}
+	return a.Session
+}
+
+func turnPersistedSession(sessionID string, skill *planningSkillTurn) string {
+	if skill != nil {
+		return ""
+	}
+	return sessionID
+}
+
 func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, string, store.ACPTurnStart, error) {
 	key := p.Key(a.Workspace)
 	if pendingMissingModelProfileMismatch(a, key) {
@@ -330,12 +361,8 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 			FailureKind: acp.FailureConfig,
 		}, key, store.ACPTurnStart{}, nil
 	}
-	if !w.safeRoots(a.Workspace, p.Home) {
-		return "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
-	}
-	info, err := os.Stat(w.Config.Artelctl)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		return "configured artelctl executable unavailable", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
+	if reason := w.validateTurnPrerequisites(a, p); reason != "" {
+		return reason, store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}
 	verified, err := workspaces.Prepare(ctx, a.RequestID, a.Workspace)
 	if err != nil {
@@ -350,19 +377,22 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 	if !w.safeRoots(verified.Binding.WorktreePath, p.Home) {
 		return "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}
+	planningSkill, blockReason, failureKind, cancelled := w.resolveTurnPlanningSkill(ctx, instance, a, verified.Binding, p.PlanningSkill)
+	if cancelled {
+		return "", store.ACPTurnFinish{}, "", store.ACPTurnStart{}, nil
+	}
+	if blockReason != "" {
+		return blockReason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, "", store.ACPTurnStart{}, nil
+	}
 	file := filepath.Join(w.grantDirectory(instance), a.Claim+".grant")
 	defer func() { _ = os.Remove(file) }()
 	grant, err := json.Marshal(NewClaimCredential(w.OwnerToken, instance, a.RequestID, a.Participant, a.Claim))
 	if err != nil || local.WritePrivateFile(file, grant, false) != nil {
 		return "could not publish assignment credential", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}
-	session := ""
-	if key == a.ProfileKey {
-		session = a.Session
-	}
 	var persistErr error
 	var startMeta store.ACPTurnStart
-	turn := acp.Turn{Profile: p, CleanupLock: lock, Workspace: verified.Binding.WorktreePath, Endpoint: w.Endpoint, Artelctl: w.Config.Artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: session, Prompt: assignmentPrompt(a, w.Config.Artelctl, w.Endpoint, file),
+	turn := acp.Turn{Profile: p, CleanupLock: lock, Workspace: verified.Binding.WorktreePath, Endpoint: w.Endpoint, Artelctl: w.Config.Artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: turnPreviousSession(a, key, planningSkill), Prompt: assignmentPromptWithPlanningSkill(a, w.Config.Artelctl, w.Endpoint, file, planningSkill),
 		BeforePrompt: func(s string, info acp.SessionInfo) error {
 			reused := info.SessionReused
 			startMeta = store.ACPTurnStart{
@@ -370,7 +400,7 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 				AdapterVersion: info.AdapterVersion,
 				SessionReused:  &reused,
 			}
-			persistErr = w.Database.StartACPPromptWithMeta(ctx, a, s, key, startMeta)
+			persistErr = w.Database.StartACPPromptWithMeta(ctx, a, turnPersistedSession(s, planningSkill), key, startMeta)
 			return persistErr
 		}}
 	runObs, err := runACP(ctx, turn)

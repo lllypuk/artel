@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/local"
@@ -25,6 +26,11 @@ const (
 	DefaultReviewInitialProfile  = "hybrid"
 	DefaultReviewConfirmProfile  = "hybrid-final"
 	DefaultReviewCodexSandbox    = "read-only"
+
+	PlanningSkillMissingBlock    = "block"
+	PlanningSkillMissingFallback = "fallback"
+	MaxPlanningSkillNameBytes    = 64
+	MaxPlanningSkillFileBytes    = 32 << 10
 )
 
 type Level struct {
@@ -37,12 +43,21 @@ type Option struct {
 	Value string `json:"value"`
 }
 
+// PlanningSkill configures an optional role-scoped planning skill used only
+// during pre-implementation consultation turns.
+type PlanningSkill struct {
+	Name      string `json:"name"`
+	File      string `json:"file,omitempty"`
+	OnMissing string `json:"on_missing"`
+}
+
 type Profile struct {
-	Command []string `json:"command"`
-	Home    string   `json:"home"`
-	Model   string   `json:"model"`
-	Level   *Level   `json:"level,omitempty"`
-	Options []Option `json:"options,omitempty"`
+	Command       []string       `json:"command"`
+	Home          string         `json:"home"`
+	Model         string         `json:"model"`
+	Level         *Level         `json:"level,omitempty"`
+	Options       []Option       `json:"options,omitempty"`
+	PlanningSkill *PlanningSkill `json:"planning_skill,omitempty"`
 }
 
 // ReviewConfig configures the trusted local revmux execution environment for a
@@ -100,11 +115,39 @@ type Config struct {
 
 func absolute(path string) bool { return filepath.IsAbs(path) && filepath.Clean(path) == path }
 
+func validPlanningSkillName(name string) bool {
+	if len(name) == 0 || len(name) > MaxPlanningSkillNameBytes || strings.Contains(name, "..") {
+		return false
+	}
+	return safeIdentifierSegment(name)
+}
+
+func (s *PlanningSkill) valid() bool {
+	if s == nil {
+		return true
+	}
+	if !validPlanningSkillName(s.Name) {
+		return false
+	}
+	switch s.OnMissing {
+	case PlanningSkillMissingBlock, PlanningSkillMissingFallback:
+	default:
+		return false
+	}
+	if s.File != "" && (!absolute(s.File) || s.File == "/") {
+		return false
+	}
+	return true
+}
+
 func (p Profile) valid() bool {
 	if len(p.Command) == 0 || !absolute(p.Command[0]) || !absolute(p.Home) || p.Model == "" {
 		return false
 	}
 	if p.Level != nil && (p.Level.ID == "" || p.Level.ID == "model" || p.Level.Value == "") {
+		return false
+	}
+	if !p.PlanningSkill.valid() {
 		return false
 	}
 	if len(p.Options) > MaxProfileOptions {

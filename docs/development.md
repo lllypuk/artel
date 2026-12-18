@@ -359,6 +359,41 @@ After verifying `artelctl projects readiness --project "$PROJECT"` exits `0`, co
 
 During a pending consultation, the developer must reply to the coordinator. If the developer only informs the owner and nobody can continue, Artel blocks the developer assignment and emits `work_blocked` (`stalled`, `no_handoff`). After checking the channel and workspace, the owner can message that developer to resume the consultation and send the missing reply.
 
+#### Optional role planning skill for pre-implementation consultation
+
+Each role profile (`coordinator` and `developer`) in the private `0600` `--acp-config` file may independently declare an optional `planning_skill` block (for example `planning-make`; the core never hardcodes a skill name or adapter-specific branch):
+
+```json
+"planning_skill": {
+  "name": "planning-make",
+  "file": "/srv/artel/private-skills/planning-make/SKILL.md",
+  "on_missing": "block"
+}
+```
+
+- `name` (required): safe ASCII slug (`[A-Za-z0-9._-]`, 1–64 bytes, no `..` or path separators).
+- `file` (optional): clean canonical absolute path to an owner-owned regular UTF-8 skill file up to `32 KiB` (`32768` bytes), free of symlinks and group/world write bits on both file and parent directory, and outside `DataDir`, `TokenFile`, grants, reviews, worktrees, and the project repository/common directory. Use `file` for profiles whose adapter disables user customizations by default (such as `agy --include-default-customizations=false`) without enabling global customizations or copying skills into the repository. Omit `file` to rely on the adapter session's own available skills list.
+- `on_missing` (required whenever `planning_skill` is set): `"block"` or `"fallback"`.
+- **Strict consultation gating and two-way session isolation:** Artel activates `planning_skill` **only** when a turn runs during a pending consultation (`state == "planned"` and `consultation == "pending"` for the developer's card, or any `planned + pending` card in the request for the coordinator across all card pages). Simple requests, coordinator turn 1 before any pending card, development/review/rework/close turns, and profiles without `planning_skill` keep unchanged prompts, `profile_key`, and `session/load` behavior (even a missing `file` with `on_missing: "block"` never affects a simple request). On an active consultation turn, Artel starts a fresh session (`PreviousSession = ""`) and clears the persisted session handle while keeping `profile_key` unsplit so planning-skill context never leaks into development or review via `session/load`, while normal session reuse resumes outside consultation.
+- **Missing/unsafe outcomes, privacy, and verification boundary:**
+  - Any unsafe `file` (symlink, overlapping repo/worktree/daemon/token, hardlink to token or SQLite DB, non-regular/FIFO, group/world-writable file or parent, `> 32 KiB`, non-UTF-8/NUL, or empty) always blocks fail-closed before `StartACPPrompt` (`FailurePreflight`, `work_blocked`, static message without path or content), even when `on_missing` is `"fallback"`.
+  - A missing `file` with `"block"` deterministically blocks before `StartACPPrompt` with the sanitized notice `configured planning skill file is unavailable`; with `"fallback"`, consultation proceeds without file text and with an explicit fallback notice so the participant records fallback in the channel.
+  - When `file` is omitted, ACP v1 does not expose an adapter's internal skill catalog to the core: the participant checks only its current session's available skills list and self-reports (`"fallback"` notes unavailability and consults from the repository; `"block"` reports unavailability without fallback, approval, technical `ask`, or loops).
+  - Sending a prompt or inlining a trusted file **never** proves that a model loaded or followed the skill; core tests verify config validation, phase gating, session isolation, preflight trust boundaries, and zero leakage, while actual skill contribution is judged from the repository-grounded channel proposal and the coordinator's `approve-card --reason` explaining what changed in the cards and why.
+  - The skill never expands permissions, edits files, commits code, launches other agents/review tools/sibling panes, or asks technical owner questions; neither local paths nor raw skill contents are written to `SafeMeta`, `acp_turns`, `projects readiness`, or `work_blocked` notices.
+
+**Short operator check (isolated profiles, no global changes):**
+
+1. Verify core gating, session isolation, `block`/`fallback`, trust boundaries, and zero leakage without live agents:
+   ```sh
+   go test ./internal/acp/... -run TestConfigPlanningSkill && \
+     go test ./internal/app/... -run 'TestAssignmentPromptPlanningSkill|TestPlanningSkill'
+   ```
+2. On an isolated pilot profile with `planning_skill` configured (and `artelctl projects readiness --project "$PROJECT"` exiting `0` without disclosing skill paths or names):
+   - Submit a simple single-card request and confirm it completes directly with zero consultation turns or blocks (even if `file` is absent under `on_missing: "block"`).
+   - Submit a complex request that triggers `add-card --consultation`, then inspect `requests channel --request "$REQ"`, `requests transitions --request "$REQ" --card "$CARD"`, and `artelctl stats request --request "$REQ"`: confirm the developer's repository-grounded proposal and explicit skill-availability status, the coordinator's `approve-card --reason` recording what changed in the cards and why, normal completion after approval, and zero local paths or raw skill contents in channel messages or metrics.
+   - To verify fail-closed `file` enforcement, point `file` to a non-existent path inside a private directory with `on_missing: "block"`, trigger a pending consultation, and confirm `requests channel --request "$REQ"` reports only the sanitized `configured planning skill file is unavailable` notice with no path.
+
 While `arteld` is running, two proven-transient pre-prompt setup conditions are retried automatically under one uniform rule across coordinator, developer, and all ACP profiles (Codex, agy, Pi), strictly before `StartACPPrompt`, with `ctx.Err() == nil` and confirmed process/descendant reaping:
 
 - **Explicit `EX_TEMPFAIL` (exit code `75`)** on early adapter exit during `initialize`, `session/load`, `session/new`, or `session/set_config_option`, reported on the supervisor's dedicated status channel: up to 2 retries (3 total setup attempts) with exponential backoff (2s, then 4s).
