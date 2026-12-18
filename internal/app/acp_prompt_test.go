@@ -51,6 +51,9 @@ func TestAssignmentPromptWiresRoleAutonomyGuidance(t *testing.T) {
 		Participant: "11111111-1111-4111-8111-111111111111",
 	}, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant")
 
+	for role, prompt := range map[string]string{"coordinator": coord, "developer": dev} {
+		assertPromptContainsAll(t, role, prompt, "epic_key", "epic-channel", "epic-ack --through-seq", "epic-publish")
+	}
 	if !strings.Contains(coord, coordinatorAutonomyGuidance) {
 		t.Fatal("coordinator prompt missing coordinator autonomy guidance block")
 	}

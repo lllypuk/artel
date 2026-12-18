@@ -421,38 +421,49 @@ requests message --request "$REQUEST" --recipient "$PARTICIPANT" \
 
 The owner may attach an optional, immutable, project-scoped `--epic-key` (`[a-z0-9][a-z0-9._-]{0,127}`, separate from `--delivery-goal-id`) when creating a request. Epic membership is never inferred from branch names, goals, titles, or timestamps, and cannot be rebound later.
 
+Both ACP roles check `epic_key` in `requests show` with their current assignment credential. An absent or empty value means the ordinary request flow applies. A nonempty value identifies the shared channel for `(project_id, epic_key)`.
+
+Follow any active [planning skill](#optional-role-planning-skill-for-pre-implementation-consultation) before using epic commands. If its `on_missing: "block"` rule applies, stop immediately before any epic command or mutation, including `epic-ack`, `epic-publish` and `message`. When consultation can proceed, a developer with `consultation: "pending"` uses the turn to inspect the repository and send one grounded reply via `message --recipient coordinator`, then ends the turn without epic operations.
+
 ```sh
 # Owner binds two requests in the same project to the same epic_key:
 "$ARTELCTL" requests create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
   --project "$PROJECT" --epic-key epic-15 --goal "Request A goal"
 "$ARTELCTL" requests create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
   --project "$PROJECT" --epic-key epic-15 --goal "Request B goal"
-
-# Inside an active running ACP assignment (--agent-file with active X-Artel-Claim),
-# publish only when another epic participant needs to learn or coordinate something:
-"$ARTELCTL" requests epic-publish --endpoint "$ARTEL_ENDPOINT" --agent-file "$AGENT_GRANT" \
-  --text "Merge order agreed: A merges first with the migration; B waits for A, then updates its branch and verifies compatibility."
-
-# Participant in another request of the same (project_id, epic_key) reads unread messages
-# without advancing its server-side cursor, then acknowledges the exact highest seq received
-# via epic-ack rather than posting a text reply:
-"$ARTELCTL" requests epic-channel --endpoint "$ARTEL_ENDPOINT" --agent-file "$OTHER_AGENT_GRANT"
-"$ARTELCTL" requests epic-ack --endpoint "$ARTEL_ENDPOINT" --agent-file "$OTHER_AGENT_GRANT" \
-  --through-seq 1
-
-# Full history is always readable independently of the stored read cursor;
-# when next_after is nonzero, repeat with --after "$NEXT_AFTER" until next_after is 0:
-"$ARTELCTL" requests epic-channel --endpoint "$ARTEL_ENDPOINT" --agent-file "$OTHER_AGENT_GRANT" \
-  --history --after 0 --limit 20
 ```
 
-Publication guidance (also shown in `artelctl requests epic-publish --help`):
+#### Reading and acknowledging decisions
 
-- Publishing is voluntary and judged solely by the agent; the server does not filter message text for relevance.
-- Publish only when another participant in the epic needs to learn or coordinate something, applying the criterion: *"Who will change what decision or action because of this message?"*
-- Clearly distinguish a proposal from an agreement. Example agreement on merge order: *"Merge order agreed: A merges first with the migration; B waits for A, then updates its branch and verifies compatibility."*
-- If nothing meaningful changed, stay silent. Do not publish per-turn progress reports, green test runs, duplicate status updates, or mandatory text confirmations.
-- Distinguish explicit cursor advancement from a text reply: mark messages read with `artelctl requests epic-ack --through-seq <SEQ>` instead of publishing an acknowledgement message.
+Start each unread pass from the saved read position by omitting `--after` and `--history`.
+
+```sh
+"$ARTELCTL" requests epic-channel --endpoint "$ARTEL_ENDPOINT" --agent-file "$AGENT_GRANT"
+```
+
+Process `items` in order. When a page reports a nonzero `next_after`, repeat the command with `--after "$NEXT_AFTER"`, using that page's value. Continue until `next_after` is `0`, which marks the end of the results visible when that page was read. Reading a page leaves the durable cursor untouched.
+
+After a complete, nonempty pass, set `LAST_PROCESSED_SEQ` to the last `items[].seq` in the range you processed without gaps from the saved read position. Confirm it manually.
+
+```sh
+"$ARTELCTL" requests epic-ack --endpoint "$ARTEL_ENDPOINT" --agent-file "$AGENT_GRANT" \
+  --through-seq "$LAST_PROCESSED_SEQ"
+```
+
+Leave the cursor at its saved position after an empty or interrupted pass. After an interruption, start unread again without `--after` so that unacknowledged items are visible again. For reference, add `--history` to `epic-channel` and use the same pagination. History reads independently of the saved cursor and leave it untouched.
+
+For example, after you process a page ending at `seq=1`, a sibling request can publish `seq=2`. If your pass ended at `1`, acknowledging through `1` leaves `2` visible on the next unread pass. If you publish `seq=3` and acknowledge through `3` using the publication response or a number taken from history without processing `2`, the next unread pass skips the sibling's decision. The server verifies that the acknowledged sequence exists and advances the cursor through that sequence. Checking that you processed each message through that point is your responsibility.
+
+#### Sharing decisions with sibling requests
+
+Publication is voluntary. Publish when the information changes a decision or action for someone working on a sibling request. State whose work it affects and distinguish a proposal from an agreement. Skip progress reports, green test runs, duplicate status updates and text confirmations. Use `epic-ack` for manual read confirmation.
+
+```sh
+"$ARTELCTL" requests epic-publish --endpoint "$ARTEL_ENDPOINT" --agent-file "$AGENT_GRANT" \
+  --text "Local verification order agreed. Request A records the migration revision first. Request B then verifies compatibility against that revision."
+```
+
+Use the current request channel for addressed messages and handoffs. Epic operations neither wake participants nor complete a handoff.
 
 Boundaries and invariants:
 
@@ -460,8 +471,8 @@ Boundaries and invariants:
 - Only active `phase='running'` coordinator or developer card assignments of a request bound to `epic_key` may publish, read (`unread` or `history`), or acknowledge; owner tokens and unbound requests are rejected (`HTTP 403`), and static/expired/non-running claims are rejected (`HTTP 401`) before receipt replay.
 - Different epics in the same project and identical `epic_key` values in different projects are isolated with separate per-scope monotonic `seq` counters (`1, 2, ...`).
 - Retrying `epic-publish` or `epic-ack` with the same `--request-id` (`Idempotency-Key`) after a lost response—even under a new session and new active `claim`—replays the original receipt without duplicating messages or regressing cursors.
-- `epic-channel` reads never move the durable cursor; to read full history (or multi-page unread lists), pass each nonzero `next_after` back to `--after` until `next_after` is `0`. `epic-ack` requires an existing `through_seq` in the caller's own epic channel and updates `(request_id, participant)` monotonically (`max(last_read_seq, through_seq)`), so parallel publications after read are never swallowed.
-- Publishing to an epic channel never wakes agents, never sets `handed_off`, never writes to `request_channel`, and never changes request permissions.
+- `epic-ack` requires an existing `through_seq` in the caller's own epic channel and updates `(request_id, participant)` monotonically (`max(last_read_seq, through_seq)`).
+- Publishing writes only to the epic channel and keeps request permissions intact.
 
 ### Request events, SSE watch, and external notifications (`agterm`)
 
@@ -561,6 +572,8 @@ If the receiver loses a claim response before calling the adapter, it retries th
 When a notification is reported in `delivering` by another receiver or prior run — or in `unknown` after interruption or `daemon_restart` — or when a filtered receiver emits `session_blocked` pointing to a foreign `blocking_notification_id`, the original `artelctl notifications receive` process or its `agtermctl notify` child process may still be executing, and fencing or resolving does NOT stop a running process (if another healthy receiver is still delivering that blocker, wait for it to complete while `pending` retries automatically with backoff). **First confirm that the original `artelctl notifications receive` process and any `agtermctl notify` child for that attempt (or blocker inspected via `notifications show --notification <BLOCKING_ID>`) have exited** before running `resolve --action unknown`, before checking `agterm` session state, and before running `resolve --action pending` on either the same active binding or a rebound replacement binding. Next, inspect `agterm` session state and `notifications details`, refresh `notifications show`, and `resolve` to `queued`, `confirmed`, `dismissed`, or `pending` (which also releases any held `daemon_restart` session reservation). **Always verify that the notification was not already delivered before running `resolve --action pending`** (`--action pending` is rejected once the underlying source is inactive — for example, an answered decision, a cleared block, or a closed request for `decision_requested` / `work_blocked` — whereas an active `request_completed` notification on a closed request stays explicitly recoverable via `--action pending`; after unbind/rebind, first `bind` the active `agterm` session, confirm prior process exit and non-delivery, and then run `resolve --action pending` on the old `unknown` notification to supersede it and create one replacement on the active binding).
 
 ### Post-turn initiator callback receiver (Epic 4b)
+
+Open the initiating Codex dialogue on the same App Server that the receiver will use. For example, connect the TUI with `codex --remote "unix://$CODEX_SOCKET"` and pass that socket to `artelctl callbacks receive`. A separate client running with `--no-daemon` can retain exclusive ownership of the thread even between turns. In that case `callbacks check` can read the thread as `notLoaded`, but `thread/resume` reports an active writer. Artel records `session_busy` and defers delivery before starting a turn. Wait for the owning client to release the thread before resuming it on the selected server.
 
 To receive one concise Russian reply in the original dialogue **after** the initiator's turn has finished (for `decision_requested`, `work_blocked`, or `request_completed`) while keeping passive `agterm` `notify_only` alerts without terminal input, use the separate owner-only `artelctl callbacks` commands (`check`, `bind`, `binding`, `unbind`, `receive`, `list`, `show`, `details`, `ack`, `confirm-reply`, `resolve`). All `artelctl callbacks` subcommands and owner-mode `artelctl requests` commands resolve `--endpoint` / `--token-file` from flags or `ARTEL_ENDPOINT` / `ARTEL_TOKEN_FILE` (explicit flags take priority; fallback `http://127.0.0.1:7331` and XDG default), while `--agent-file` and `ARTEL_REQUEST_CREDENTIAL_FILE` stay strictly isolated from owner env defaults, so verbatim commands from the fixed service payload and `callbacks details` target an isolated daemon without leaking paths or secrets into payloads. Client identity and conversation address validation/normalization share one registry across CLI, API/OpenAPI, store, receiver, and recovery (`domain.CallbackClientRegistry` and `callbacks.Registry`, with strict UUIDs preserved for Artel IDs and `codex`); the production registry currently enables only `codex` (a second non-UUID adapter is verified in tests only, while Claude Code and agy remain disabled until their full callback contracts are proven). The `codex` adapter (`--client codex --codex-socket <ABS_UNIX_SOCK>`) uses Codex App Server over Unix WebSocket (`initialize`, `thread/read(includeTurns:false)`, `thread/resume(excludeTurns:true)`, mandatory pre-send attempt/binding freshness re-check via `PreSendGuard`, and `turn/start` without permission overrides), checks support on connect (`callbacks check` exits `3` on any `supported=false`; `callbacks receive` exits `3` immediately on `unsupported_client` and stays running with backoff on temporary unavailability including `-32001` overload), sends only fixed minimal service metadata with canonical IDs, separates `accepted_at` / `processing_confirmed_at` / `replied_at` with timing intervals, persists events before advancing `--cursor-file`, rejects binding revoke/replacement (`409`) while `dispatching` (manual `resolve --action unknown` requires stopping the prior receiver first since it does not close a live socket; changing bindings supersedes unacknowledged `accepted` without auto-resending `unknown` or duplicating `processing`, and rejects `resolve --action accepted` on revoked bindings or obsolete sources so `unknown` stays safely resolvable), and halts auto-retry on `unknown` / `daemon_restart`. Run isolated fake acceptance with `make test-callbacks-e2e`. Full design, closed-pilot runbook, client registry, and Claude Code / agy gaps: [Initiator callback receiver](architecture/20261215-initiator-callback-receiver.md) · [Callback client registry and Claude Code / agy gaps](architecture/20261215-callback-client-adapters.md).
 

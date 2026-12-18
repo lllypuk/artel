@@ -382,6 +382,14 @@ func TestRequestsEpicChannelCLIAndRestart(t *testing.T) {
 	assertEpicCLIAfterRestart(t, env, proj1.ID, reqA, reqB, cardB, grantA, pubKey1, msg1Raw)
 }
 
+func TestRequestsEpicChannelHelp(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"requests", "epic-channel", "--help"}, &out, &errOut); code != 0 || errOut.Len() != 0 {
+		t.Fatalf("epic-channel --help exit=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	assertContainsAll(t, "epic-channel --help", out.String(), "--history", "--after", "epic-ack --through-seq")
+}
+
 func TestRequestsEpicPublishHelp(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if code := run([]string{"requests", "epic-publish", "--help"}, &out, &errOut); code != 0 || errOut.Len() != 0 {

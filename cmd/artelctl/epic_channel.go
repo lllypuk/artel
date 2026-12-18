@@ -102,17 +102,39 @@ func runRequestEpicPublish(args []string, out, errOut io.Writer) int {
 	return printCommittedResult(out, errOut, "requests", strings.TrimSpace(string(data)), msg.ID, key)
 }
 
+const epicChannelHelp = `Usage: artelctl requests epic-channel [flags]
+By default, read a page of unread messages from the request's epic decision
+channel, after your saved read position. Use --history to start at the beginning
+and include messages you have already acknowledged.
+
+In either mode, pass a nonzero next_after from the response as --after on the
+next call, keeping the same mode. A next_after of 0 means there are no more pages.
+
+Reading does not advance your saved position. To mark all messages through
+<SEQ> as read, including any you skipped, run
+  artelctl requests epic-ack --through-seq <SEQ>
+Use the last sequence number you processed without gaps. If interrupted,
+restart without --after before acknowledging.`
+
 func runRequestEpicChannel(args []string, out, errOut io.Writer) int {
 	fs, c := newEpicChannelCLI("epic-channel", "GET", errOut)
+	fs.SetOutput(io.Discard)
 	var history bool
 	var afterStr, limitStr string
 	fs.BoolVar(&history, "history", false, "read full epic channel history ignoring stored read cursor")
 	fs.StringVar(&afterStr, "after", "", "return messages with seq strictly greater than after")
 	fs.StringVar(&limitStr, "limit", "", "maximum number of messages per page (1..50)")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(fs.Output(), epicChannelHelp)
+		_, _ = fmt.Fprintln(fs.Output())
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		fs.SetOutput(out)
+		fs.Usage()
 		return 0
 	} else if err != nil || fs.NArg() != 0 {
-		return 2
+		return resultFail(errOut, "requests", 2, "invalid options")
 	}
 	if err := c.validateOptions("epic-channel", fs); err != nil {
 		return resultFail(errOut, "requests", 2, err.Error())
