@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,7 @@ const (
 	deliveryCheckWaitDelay      = time.Second
 	deliveryCheckFixedPath      = "/usr/local/bin:/usr/bin:/bin"
 	maxExecutableSymlinkDepth   = 40
+	maxGitPointerFileBytes      = 4096
 )
 
 var (
@@ -160,7 +162,7 @@ func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req 
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
-	stableExec, err := resolveVerifiedCheckExecutable(spec.Command[0], protected)
+	stableExec, err := resolveVerifiedCheckExecutable(spec.Command[0], protected, commonDir)
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
@@ -316,7 +318,98 @@ func splitRawPathComponents(p string) []string {
 	return parts
 }
 
-func resolveExecutablePathStepByStep(executable string, protected []string) (string, error) {
+func readBoundedRegularFile(path string) (string, bool) {
+	// Open without following symlinks or blocking on FIFOs/special files.
+	// #nosec G304 -- Path is derived from a canonical directory during repository boundary inspection.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxGitPointerFileBytes+1))
+	if err != nil || len(data) == 0 || len(data) > maxGitPointerFileBytes {
+		return "", false
+	}
+	return string(data), true
+}
+
+func resolveGitPointerTarget(baseDir, rawTarget string) string {
+	target := strings.TrimSpace(rawTarget)
+	if target == "" {
+		return ""
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(baseDir, target)
+	}
+	target = filepath.Clean(target)
+	if resolved, err := filepath.EvalSymlinks(target); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return target
+}
+
+func gitDirMatchesCommonDir(gitDir, commonDir string) bool {
+	if gitDir == "" || commonDir == "" {
+		return false
+	}
+	if gitDir == commonDir || within(commonDir, gitDir) {
+		return true
+	}
+	// Worktree gitdir may point to commonDir via its commondir file.
+	rawCommon, ok := readBoundedRegularFile(filepath.Join(gitDir, "commondir"))
+	if !ok {
+		return false
+	}
+	firstLine, _, _ := strings.Cut(rawCommon, "\n")
+	resolvedCommon := resolveGitPointerTarget(gitDir, strings.TrimSuffix(firstLine, "\r"))
+	return resolvedCommon != "" && (resolvedCommon == commonDir || within(commonDir, resolvedCommon))
+}
+
+func dirBelongsToRepoCommonDir(dir, commonDir string) bool {
+	if dir == "" || commonDir == "" {
+		return false
+	}
+	dotGit := filepath.Join(dir, ".git")
+	info, err := os.Lstat(dotGit)
+	if err != nil {
+		return false
+	}
+	mode := info.Mode()
+	if mode.IsDir() || mode&os.ModeSymlink != 0 {
+		resolved, evalErr := filepath.EvalSymlinks(dotGit)
+		if evalErr != nil {
+			return false
+		}
+		if gitDirMatchesCommonDir(filepath.Clean(resolved), commonDir) {
+			return true
+		}
+		// If .git is a symlink to a regular gitfile, fall through to bounded file check.
+		resInfo, statErr := os.Lstat(resolved)
+		if statErr != nil || !resInfo.Mode().IsRegular() {
+			return false
+		}
+		dotGit = resolved
+	} else if !mode.IsRegular() {
+		return false
+	}
+	content, ok := readBoundedRegularFile(dotGit)
+	if !ok {
+		return false
+	}
+	firstLine, _, _ := strings.Cut(content, "\n")
+	rawTarget, hasPrefix := strings.CutPrefix(strings.TrimSuffix(firstLine, "\r"), "gitdir:")
+	if !hasPrefix {
+		return false
+	}
+	targetGitDir := resolveGitPointerTarget(dir, rawTarget)
+	return gitDirMatchesCommonDir(targetGitDir, commonDir)
+}
+
+func resolveExecutablePathStepByStep(executable string, protected []string, commonDir string) (string, error) {
 	if !filepath.IsAbs(executable) || executable == "/" {
 		return "", domain.Conflict("delivery check executable path is unsafe")
 	}
@@ -347,6 +440,9 @@ func resolveExecutablePathStepByStep(executable string, protected []string) (str
 			return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
+			if info.IsDir() && dirBelongsToRepoCommonDir(next, commonDir) {
+				return "", domain.Conflict("delivery check executable must reside outside the checked repository")
+			}
 			resolved = next
 			resolvedIsDir = info.IsDir()
 			continue
@@ -371,8 +467,8 @@ func resolveExecutablePathStepByStep(executable string, protected []string) (str
 	return resolved, nil
 }
 
-func resolveVerifiedCheckExecutable(executable string, protected []string) (string, error) {
-	stableExec, err := resolveExecutablePathStepByStep(executable, protected)
+func resolveVerifiedCheckExecutable(executable string, protected []string, commonDir string) (string, error) {
+	stableExec, err := resolveExecutablePathStepByStep(executable, protected, commonDir)
 	if err != nil {
 		return "", err
 	}

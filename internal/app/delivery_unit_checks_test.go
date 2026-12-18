@@ -462,6 +462,150 @@ func TestTrustedDeliveryUnitCheckRunnerRejectsLinkedWorktreeAndSeparateGitDirExe
 		})
 		assertOutsideRepoBoundary(t, projectRoot, checkoutDir, baseSHA, headSHA)
 	})
+
+	t.Run("separate_git_dir_with_linked_project_root", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mainCheckout := filepath.Join(root, "main")
+		gitDir := filepath.Join(root, "storage.git")
+		// #nosec G204 -- Fixed local git init with --separate-git-dir in temp dir.
+		initCmd := exec.CommandContext(t.Context(), "git", "init", "--separate-git-dir="+gitDir, "-b", "main", mainCheckout)
+		if out, initErr := initCmd.CombinedOutput(); initErr != nil {
+			t.Fatalf("git init --separate-git-dir: %v\n%s", initErr, out)
+		}
+		runDeliveryGit(t, mainCheckout, "config", "user.name", "Artel Test")
+		runDeliveryGit(t, mainCheckout, "config", "user.email", "test@artel.local")
+		if err := os.WriteFile(filepath.Join(mainCheckout, "README.md"), []byte("base\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runDeliveryGit(t, mainCheckout, "add", "README.md")
+		runDeliveryGit(t, mainCheckout, "commit", "-m", "base")
+		baseSHA := strings.TrimSpace(runDeliveryGit(t, mainCheckout, "rev-parse", "HEAD"))
+
+		if err := os.WriteFile(filepath.Join(mainCheckout, "combined.txt"), []byte("a+b\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runDeliveryGit(t, mainCheckout, "add", "combined.txt")
+		runDeliveryGit(t, mainCheckout, "commit", "-m", "assembled")
+		headSHA := strings.TrimSpace(runDeliveryGit(t, mainCheckout, "rev-parse", "HEAD"))
+
+		linkedProjectRoot := filepath.Join(root, "project")
+		runDeliveryGit(t, mainCheckout, "worktree", "add", "-b", "owner-linked", linkedProjectRoot, baseSHA)
+		t.Cleanup(func() {
+			// #nosec G204 -- Fixed local git command removing temporary test worktree.
+			_ = exec.CommandContext(context.Background(), "git", "-C", mainCheckout, "worktree", "remove", "--force", linkedProjectRoot).Run()
+		})
+
+		verifyCheckout := filepath.Join(root, "verification")
+		runDeliveryGit(t, linkedProjectRoot, "worktree", "add", "--detach", verifyCheckout, headSHA)
+		t.Cleanup(func() {
+			// #nosec G204 -- Fixed local git command removing temporary test worktree.
+			_ = exec.CommandContext(context.Background(), "git", "-C", linkedProjectRoot, "worktree", "remove", "--force", verifyCheckout).Run()
+		})
+
+		assertSeparateGitDirMainCheckoutBlocked(t, mainCheckout, linkedProjectRoot, verifyCheckout, baseSHA, headSHA)
+	})
+}
+
+func assertSeparateGitDirMainCheckoutBlocked(t *testing.T, mainCheckout, projectRoot, checkoutDir, baseSHA, headSHA string) {
+	t.Helper()
+	outsideDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(outsideDir, "main-checkout.marker")
+	externalWithMarker := writeCheckScript(t, outsideDir, "external-marked.sh", `
+set -eu
+printf ran >> "`+marker+`"
+exit 0
+`)
+	mainDirectScript := writeCheckScript(t, mainCheckout, "main-check.sh", `
+set -eu
+printf ran >> "`+marker+`"
+exit 0
+`)
+	// External symlink -> symlink in main checkout -> external passing script.
+	mainRedirect := filepath.Join(mainCheckout, "redirect.sh")
+	mustSymlink(t, externalWithMarker, mainRedirect)
+	extViaMainLink := filepath.Join(outsideDir, "ext-via-main.sh")
+	mustSymlink(t, mainRedirect, extViaMainLink)
+
+	// External dir symlink -> subdir in main checkout -> symlink to external passing script.
+	mainSubDir := filepath.Join(mainCheckout, "sub")
+	if err := os.Mkdir(mainSubDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mustSymlink(t, externalWithMarker, filepath.Join(mainSubDir, "check.sh"))
+	extViaMainDir := filepath.Join(outsideDir, "ext-via-main-dir")
+	mustSymlink(t, mainSubDir, extViaMainDir)
+
+	// Safe external script (and a safe script next to a FIFO .git to prove zero hang on special files).
+	safeScript := writeCheckScript(t, outsideDir, "safe-ok.sh", `exit 0`)
+	fifoDir := filepath.Join(outsideDir, "fifo-dir")
+	if err := os.Mkdir(fifoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(fifoDir, ".git"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	safeFifoSibling := writeCheckScript(t, fifoDir, "safe-next-to-fifo.sh", `exit 0`)
+
+	projectID := uuid.NewV4().String()
+	runner := app.NewTrustedDeliveryUnitCheckRunner(map[string]app.ProjectDeliveryChecks{
+		projectID: {
+			Default: "safe",
+			Timeout: 5 * time.Second,
+			Checks: map[string]app.DeliveryUnitCheckSpec{
+				"main_direct":  {Command: []string{mainDirectScript}},
+				"via_main":     {Command: []string{extViaMainLink}},
+				"via_main_dir": {Command: []string{filepath.Join(extViaMainDir, "check.sh")}},
+				"safe":         {Command: []string{safeScript}},
+				"safe_fifo":    {Command: []string{safeFifoSibling}},
+			},
+		},
+	})
+	req := app.DeliveryUnitVerifyRequest{
+		ProjectID:         projectID,
+		ProjectRoot:       projectRoot,
+		BaseRevision:      baseSHA,
+		AssembledRevision: headSHA,
+		Workdir:           checkoutDir,
+	}
+
+	// Verify blocking with absolute gitdir pointer (default from git init --separate-git-dir).
+	for _, name := range []string{"main_direct", "via_main", "via_main_dir"} {
+		out, runErr := runner.RunNamedCheck(t.Context(), req, name)
+		assertDomainErrCode(t, runErr, "conflict")
+		if out.Passed {
+			t.Fatalf("%s must not pass", name)
+		}
+	}
+
+	// Switch main/.git to a relative gitdir pointer and verify all three remain blocked.
+	if err := os.WriteFile(filepath.Join(mainCheckout, ".git"), []byte("gitdir: ../storage.git\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"main_direct", "via_main", "via_main_dir"} {
+		out, runErr := runner.RunNamedCheck(t.Context(), req, name)
+		assertDomainErrCode(t, runErr, "conflict")
+		if out.Passed {
+			t.Fatalf("%s (relative gitdir) must not pass", name)
+		}
+	}
+
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("main-checkout script or symlink chain executed; marker stat err=%v", statErr)
+	}
+
+	// Legitimate external commands (including next to a FIFO .git) still pass cleanly.
+	for _, name := range []string{"safe", "safe_fifo"} {
+		out, runErr := runner.RunNamedCheck(t.Context(), req, name)
+		if runErr != nil || !out.Passed {
+			t.Fatalf("expected %s to pass, got %+v err=%v", name, out, runErr)
+		}
+	}
 }
 
 func mustSymlink(t *testing.T, target, link string) {
