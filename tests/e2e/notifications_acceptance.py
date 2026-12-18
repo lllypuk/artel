@@ -1484,6 +1484,11 @@ raise SystemExit(f"unknown fake-agtermctl mode: {{mode}}")
         )
         assert len(self.agterm_entries_for(session_mc, signal=sig_mc)) == 1
         assert SIGNAL_PATTERN.match(sig_mc), sig_mc
+        # The notification receiver and watch consume independent SSE streams.
+        self.wait_until(
+            "REQ_MC request_completed visible in watch",
+            lambda: any(ev["event_id"] == comp_notif_mc["event_id"] for ev in self.watch_proc.events()),
+        )
         return req_mc, comp_notif_mc["id"], done_mc
 
     def scenario_h_watch_until_attention(self):
