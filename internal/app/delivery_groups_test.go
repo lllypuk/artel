@@ -535,6 +535,9 @@ func verifyAndDeliverCombinedUnit(t *testing.T, env *groupTestEnv, recipient *re
 		app.WithDeliveryUnitTarget(recipient),
 		app.WithDeliveryUnitCheckRunner(funcCheckRunner{
 			fn: func(_ context.Context, req app.DeliveryUnitVerifyRequest) (app.DeliveryUnitCheckOutcome, error) {
+				if req.ProjectRoot != env.repoDir {
+					return app.DeliveryUnitCheckOutcome{}, fmt.Errorf("unexpected ProjectRoot %q want %q", req.ProjectRoot, env.repoDir)
+				}
 				if _, statErr := os.Stat(filepath.Join(req.Workdir, "a.txt")); statErr != nil {
 					return app.DeliveryUnitCheckOutcome{}, statErr
 				}
@@ -1497,4 +1500,150 @@ func setupLocalPilotABEnv(t *testing.T, sourceRepo, pilotBase, pilotA, pilotB st
 		t.Fatalf("unexpected pilot SHAs: A=%+v B=%+v", reqA, reqB)
 	}
 	return env, reqA, reqB
+}
+
+func newSingleCheckService(env *groupTestEnv, projectID, scriptPath string) *app.DeliveryGroupService {
+	runner := app.NewTrustedDeliveryUnitCheckRunner(map[string]app.ProjectDeliveryChecks{
+		projectID: {
+			Default: "smoke",
+			Timeout: 5 * time.Second,
+			Checks:  map[string]app.DeliveryUnitCheckSpec{"smoke": {Command: []string{scriptPath}}},
+		},
+	})
+	return app.NewDeliveryGroupService(env.store, env.workspaces, app.WithDeliveryUnitCheckRunner(runner))
+}
+
+func assertUnitChecksOutcome(t *testing.T, unit domain.DeliveryUnitDetail, wantPassed, wantSatisfied bool, wantBase, wantHead string) {
+	t.Helper()
+	ev := unit.Verification.MatchedEvidence
+	if unit.Verification.Satisfied != wantSatisfied || ev == nil || ev.ChecksPassed != wantPassed {
+		t.Fatalf("unexpected verification outcome (want passed=%t satisfied=%t): %+v", wantPassed, wantSatisfied, unit.Verification)
+	}
+	if ev.BaseRevision != wantBase || ev.HeadRevision != wantHead {
+		t.Fatalf("verification bound to wrong SHA pair: got (%s,%s) want (%s,%s)", ev.BaseRevision, ev.HeadRevision, wantBase, wantHead)
+	}
+}
+
+func TestDeliveryGroupVerifyWithTrustedCheckRunner(t *testing.T) {
+	// Observable failure: stub runners in existing DeliveryGroupService tests do
+	// not execute a real command in the detached checkout, so they cannot detect
+	// wrong merged contents/HEAD SHA, duplicate script runs on idempotent replay,
+	// HEAD tampering passing as success, or foreign-project verify triggering a
+	// Git checkout/smudge filter before failing closed with 409.
+	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, nil)
+	baseRev := env.mainHead()
+	reqA := env.createAndCloseRequestWithCommit("Feature A", func(wtPath string) string {
+		if err := os.WriteFile(filepath.Join(wtPath, ".gitattributes"), []byte("a.txt filter=probe\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wtPath, "a.txt"), []byte("from-a\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runDeliveryGit(t, wtPath, "add", ".gitattributes", "a.txt")
+		runDeliveryGit(t, wtPath, "commit", "-m", "Feature A")
+		return runDeliveryGit(t, wtPath, "rev-parse", "HEAD")
+	})
+	reqB := env.createAndCloseRequest("Feature B", "b.txt", "from-b\n")
+
+	group := env.createGroup(domain.DeliveryGroupingModeSinglePR, []domain.DeliveryGroupMemberSpec{
+		{RequestID: reqA.requestID},
+		{RequestID: reqB.requestID},
+	})
+	prepSvc := app.NewDeliveryGroupService(env.store, env.workspaces)
+	prep := mustPrepareGroup(t, prepSvc, group.Group.ID)
+	unit := prep.Group.Units[0]
+
+	scriptsDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	countFile := filepath.Join(scriptsDir, "runs.count")
+	seenHeadFile := filepath.Join(scriptsDir, "seen.head")
+	checkoutMarker := filepath.Join(scriptsDir, "checkout.marker")
+	runDeliveryGit(t, env.repoDir, "config", "filter.probe.smudge", `sh -c 'printf checkout >> "`+checkoutMarker+`"; cat'`)
+
+	verifyScript := writeCheckScript(t, scriptsDir, "verify-merged.sh", `
+set -eu
+test -f a.txt
+test -f b.txt
+git rev-parse HEAD > "`+seenHeadFile+`"
+printf '1\n' >> "`+countFile+`"
+`)
+	failScript := writeCheckScript(t, scriptsDir, "fail-check.sh", `exit 3`)
+	tamperScript := writeCheckScript(t, scriptsDir, "tamper-check.sh", `git checkout --detach "`+baseRev+`" && exit 0`)
+
+	// Foreign project config must fail closed BEFORE Git checkout (no smudge filter, no script).
+	foreignSvc := newSingleCheckService(env, uuid.NewV4().String(), verifyScript)
+	_, err = foreignSvc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unit.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: unit.Unit.Version,
+	})
+	assertDomainErrCode(t, err, "conflict")
+	if _, statErr := os.Stat(checkoutMarker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("foreign project verify must not create checkout or trigger Git filters; stat err=%v", statErr)
+	}
+	if _, statErr := os.Stat(countFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("foreign project check should not have run; stat err=%v", statErr)
+	}
+
+	// Real check runs in detached checkout, sees both files + AssembledRevision, persists ChecksPassed=true.
+	svc := newSingleCheckService(env, env.projectID, verifyScript)
+	verifyKey := uuid.NewV4().String()
+	verified, err := svc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unit.Unit.ID,
+		IdempotencyKey: verifyKey, ExpectedVersion: unit.Unit.Version,
+	})
+	if err != nil {
+		t.Fatalf("VerifyUnit with trusted runner failed: %v", err)
+	}
+	assertUnitChecksOutcome(t, verified, true, true, baseRev, unit.Unit.AssembledRevision)
+	if _, statErr := os.Stat(checkoutMarker); statErr != nil {
+		t.Fatalf("expected configured verify to exercise detached checkout filter probe: %v", statErr)
+	}
+	seenHead, err := os.ReadFile(seenHeadFile)
+	if err != nil || strings.TrimSpace(string(seenHead)) != unit.Unit.AssembledRevision {
+		t.Fatalf("check script saw HEAD=%q want %q (err=%v)", strings.TrimSpace(string(seenHead)), unit.Unit.AssembledRevision, err)
+	}
+
+	// Idempotent replay with same key works even when no check runner is configured for the project.
+	replayed, err := foreignSvc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unit.Unit.ID,
+		IdempotencyKey: verifyKey, ExpectedVersion: unit.Unit.Version,
+	})
+	if err != nil || replayed.Unit.Version != verified.Unit.Version {
+		t.Fatalf("unexpected idempotent replay without configured project check: %+v err=%v", replayed, err)
+	}
+	assertUnitChecksOutcome(t, replayed, true, true, baseRev, unit.Unit.AssembledRevision)
+	countRaw, err := os.ReadFile(countFile)
+	if err != nil || len(strings.Fields(string(countRaw))) != 1 {
+		t.Fatalf("expected exactly 1 script execution across idempotent replay, got %q (err=%v)", string(countRaw), err)
+	}
+
+	// Failing check persists ChecksPassed=false and overrides prior passing verification.
+	failSvc := newSingleCheckService(env, env.projectID, failScript)
+	failed, err := failSvc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unit.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: verified.Unit.Version,
+	})
+	if err != nil {
+		t.Fatalf("failing check VerifyUnit returned error instead of negative verdict: %v", err)
+	}
+	assertUnitChecksOutcome(t, failed, false, false, baseRev, unit.Unit.AssembledRevision)
+
+	// HEAD-tampering check exiting 0 fails closed and must not promote ChecksPassed.
+	tamperSvc := newSingleCheckService(env, env.projectID, tamperScript)
+	_, err = tamperSvc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
+		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unit.Unit.ID,
+		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: failed.Unit.Version,
+	})
+	assertDomainErrCode(t, err, "conflict")
+
+	afterTamper, err := svc.ShowUnit(t.Context(), domain.RequestOwner, group.Group.ID, unit.Unit.ID)
+	if err != nil {
+		t.Fatalf("ShowUnit after tamper: %v", err)
+	}
+	assertUnitChecksOutcome(t, afterTamper, false, false, baseRev, unit.Unit.AssembledRevision)
+	if env.mainHead() != baseRev {
+		t.Fatalf("owner main branch moved during trusted checks: got %s want %s", env.mainHead(), baseRev)
+	}
 }

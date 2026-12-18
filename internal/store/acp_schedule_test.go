@@ -509,3 +509,87 @@ func TestClaimProjectWorkPendingReviewWaitsWhenSlotsFilledByACP(t *testing.T) {
 		b.mutate(r1, domain.Coordinator, "", "message", RequestInput{Recipient: domain.RequestOwner, Text: "done"})
 	})
 }
+
+func coordinatorWakeCount(t *testing.T, s *Store, reqID string) int {
+	t.Helper()
+	var wake int
+	if err := s.db.QueryRowContext(t.Context(), "SELECT wake FROM acp_assignments WHERE request_id=? AND participant='coordinator'", reqID).Scan(&wake); err != nil {
+		t.Fatal(err)
+	}
+	return wake
+}
+
+func finishUnlinkedTurn(t *testing.T, s *Store, turn *ACPAssignment, sess string) {
+	t.Helper()
+	mustStartAndFinishACP(t, s, turn, sess, func() {
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: turn.RequestID, Actor: domain.Coordinator, Action: "message", Claim: turn.Claim}, uuid.NewV4().String(), RequestInput{
+			Recipient: domain.RequestOwner, Text: "unlinked done",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestClaimProjectWorkEpicGoalGatingLimitsAndEpicKeyIsolation(t *testing.T) {
+	s := openTest(t)
+	projA := addStoreProject(t, s, t.TempDir(), domain.ReviewModeCoordinator)
+	projB := addStoreProject(t, s, t.TempDir(), domain.ReviewModeCoordinator)
+
+	// Two explicitly linked requests on one epic goal, one epic_key-only request,
+	// one ordinary v3 request, and one request in another project.
+	req1, req2, view := createLinkedPair(t, s, projA)
+	epicOnlyRes, err := s.MutateRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
+		ProjectID: projA, Goal: "Epic key channel only", EpicKey: "epic-approval-1a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var epicOnly domain.Request
+	if err := json.Unmarshal(epicOnlyRes.Body, &epicOnly); err != nil {
+		t.Fatal(err)
+	}
+	plainReq := createStoreRequest(t, s, projA, "Ordinary v3 request")
+	otherProjReq := createStoreRequest(t, s, projB, "Other project request")
+
+	// Even a directed owner message on unapproved req1 must not bypass approval.
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: req1, Actor: domain.RequestOwner, Action: "message"}, uuid.NewV4().String(), RequestInput{
+		Recipient: domain.Coordinator, Text: "nudge before approval",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	opt2 := ProjectWorkClaimOptions{MaxConcurrent: 2}
+	// Unapproved req1 and req2 must not occupy slots; epic_key-only and plain v3 are served.
+	w1 := mustClaimACPWork(t, s, projA, opt2, epicOnly.ID, domain.Coordinator)
+	w2 := mustClaimACPWork(t, s, projA, opt2, plainReq, domain.Coordinator)
+	if w1.ApprovedGoalID != "" || w1.ApprovedGoalVersion != 0 || w2.ApprovedGoalID != "" || w2.ApprovedGoalVersion != 0 {
+		t.Fatalf("unlinked claims must not carry epic goal binding: %+v %+v", w1, w2)
+	}
+	finishUnlinkedTurn(t, s, mustClaimACPWork(t, s, projB, opt2, otherProjReq, domain.Coordinator), "sb")
+	finishUnlinkedTurn(t, s, w1, "su1")
+	finishUnlinkedTurn(t, s, w2, "su2")
+	mustClaimNoWork(t, s, projA, opt2, "unapproved linked requests must not be claimed")
+
+	// Verify fresh linked requests do not receive spurious extra wakes upon v1 approval.
+	wake1Before, wake2Before := coordinatorWakeCount(t, s, req1), coordinatorWakeCount(t, s, req2)
+	mustDecideEpicGoal(t, s, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
+		ProjectID: projA, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved,
+	})
+	if coordinatorWakeCount(t, s, req1) != wake1Before || coordinatorWakeCount(t, s, req2) != wake2Before {
+		t.Fatalf("approval added redundant wakes to fresh requests")
+	}
+
+	// Limit 1 admits only one linked request; limit 2 admits the second concurrently.
+	opt1 := ProjectWorkClaimOptions{MaxConcurrent: 1}
+	c1 := mustClaimACPWork(t, s, projA, opt1, req1, domain.Coordinator)
+	if c1.ApprovedGoalID != view.Goal.ID || c1.ApprovedGoalVersion != 1 {
+		t.Fatalf("expected goal v1 binding on req1 claim, got %+v", c1)
+	}
+	mustClaimNoWork(t, s, projA, opt1, "limit 1 must hold req2 while req1 holds slot")
+
+	c2 := mustClaimACPWork(t, s, projA, opt2, req2, domain.Coordinator)
+	if c2.ApprovedGoalID != view.Goal.ID || c2.ApprovedGoalVersion != 1 {
+		t.Fatalf("expected goal v1 binding on req2 claim, got %+v", c2)
+	}
+	mustClaimNoWork(t, s, projA, opt2, "both slots now occupied")
+}

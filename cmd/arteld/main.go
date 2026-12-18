@@ -113,7 +113,12 @@ func serveWithCallbackClients(ctx context.Context, args []string, out, errOut io
 		workers := app.ACPWorkers{Config: config, Database: database, Paths: paths, OwnerToken: token, Endpoint: "http://" + listener.Addr().String(), CleanupLock: cleanupLock, Workspaces: workspaces}
 		go func() { e := workers.Run(workerCtx); done <- e; cancel() }()
 	}
-	err = serveListeners(workerCtx, listener, database, workspaces, readiness, token, *observerPath, out, startWorkers)
+	var deliveryGroupOpts []app.DeliveryGroupServiceOption
+	if checkRunner := app.NewDeliveryUnitCheckRunnerFromACP(config); checkRunner != nil {
+		deliveryGroupOpts = append(deliveryGroupOpts, app.WithDeliveryUnitCheckRunner(checkRunner))
+	}
+	deliveryGroups := app.NewDeliveryGroupService(database, workspaces, deliveryGroupOpts...)
+	err = serveListeners(workerCtx, listener, database, workspaces, readiness, deliveryGroups, token, *observerPath, out, startWorkers)
 	cancel()
 	if done != nil {
 		if workerErr := <-done; workerErr != nil {
@@ -157,7 +162,7 @@ func startupACPError(err error) string {
 	return "ACP assignment storage unavailable"
 }
 
-func serveListeners(ctx context.Context, listener net.Listener, database *store.Store, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, token, observerPath string, out io.Writer, startWorkers func()) error {
+func serveListeners(ctx context.Context, listener net.Listener, database *store.Store, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, deliveryGroups *app.DeliveryGroupService, token, observerPath string, out io.Writer, startWorkers func()) error {
 	var err error
 	var observerServer *http.Server
 	var observerListener *local.ObserverSocket
@@ -170,7 +175,9 @@ func serveListeners(ctx context.Context, listener net.Listener, database *store.
 		defer func() { _ = observerListener.Close() }()
 		observerServer = &http.Server{Handler: observerapi.New(database), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 16 * 1024}
 	}
-	deliveryGroups := app.NewDeliveryGroupService(database, workspaces)
+	if deliveryGroups == nil {
+		deliveryGroups = app.NewDeliveryGroupService(database, workspaces)
+	}
 	server := &http.Server{Handler: api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithDeliveryGroups(deliveryGroups))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	observerDone := make(chan error, 1)
 	if observerServer != nil {

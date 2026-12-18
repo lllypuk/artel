@@ -106,6 +106,7 @@ type DeliveryUnitTargetInspector interface {
 // verified revisions to a trusted daemon-configured verifier.
 type DeliveryUnitVerifyRequest struct {
 	ProjectID         string
+	ProjectRoot       string
 	GroupID           string
 	UnitID            string
 	UnitKey           string
@@ -138,6 +139,13 @@ type DeliveryUnitReviewOutcome struct {
 // isolated detached checkout of an assembled delivery unit.
 type DeliveryUnitCheckRunner interface {
 	RunChecks(ctx context.Context, req DeliveryUnitVerifyRequest) (DeliveryUnitCheckOutcome, error)
+}
+
+// projectScopedDeliveryUnitCheckRunner optionally reports whether a check
+// runner has a trusted check configured for a specific project UUID so
+// VerifyUnit can fail closed before Git verification, reservation, or checkout.
+type projectScopedDeliveryUnitCheckRunner interface {
+	HasProjectCheck(projectID string) bool
 }
 
 // DeliveryUnitReviewRunner executes real mandatory review (such as revmux) on
@@ -1688,7 +1696,7 @@ func (s *DeliveryGroupService) VerifyUnit(ctx context.Context, in VerifyDelivery
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
-	if err := validateVerifyUnitPreconditions(sources, in.ExpectedVersion, s.checkRunner != nil); err != nil {
+	if err := validateVerifyUnitPreconditions(sources, in.ExpectedVersion, s.hasCheckRunnerForProject(sources.UnitDetail.Unit.ProjectID)); err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
 	wtMembers, err := toWorktreeDeliveryMembers(sources.Members)
@@ -1752,6 +1760,16 @@ func (s *DeliveryGroupService) VerifyUnit(ctx context.Context, in VerifyDelivery
 	return updated, nil
 }
 
+func (s *DeliveryGroupService) hasCheckRunnerForProject(projectID string) bool {
+	if s.checkRunner == nil {
+		return false
+	}
+	if scoped, ok := s.checkRunner.(projectScopedDeliveryUnitCheckRunner); ok {
+		return scoped.HasProjectCheck(projectID)
+	}
+	return true
+}
+
 func validateVerifyUnitPreconditions(sources store.DeliveryUnitSources, expectedVersion int64, hasCheckRunner bool) error {
 	if err := validateGroupOperable(sources.GroupDetail); err != nil {
 		return err
@@ -1791,6 +1809,7 @@ func (s *DeliveryGroupService) runTrustedUnitVerification(
 	err := s.workspaces.WithDeliveryUnitCheckout(ctx, verifiedGit, func(workdir string) error {
 		req := DeliveryUnitVerifyRequest{
 			ProjectID:         u.ProjectID,
+			ProjectRoot:       verifiedGit.ProjectRoot,
 			GroupID:           u.GroupID,
 			UnitID:            u.ID,
 			UnitKey:           u.UnitKey,

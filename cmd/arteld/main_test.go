@@ -1104,3 +1104,38 @@ func TestServeDeliveryGroupsLocalOnlyWiringAndRestart(t *testing.T) {
 	// Production daemon must fail closed on external delivery even when group exists.
 	daemonJSON(t, http.MethodPost, addr2, "/acp/v1/delivery-groups/"+grp.Group.ID+"/reconcile", token, uuid.NewV4().String(), `{}`, http.StatusConflict)
 }
+
+func TestServeRejectsInvalidDeliveryChecksConfig(t *testing.T) {
+	// Observable failure: arteld starts with an invalid delivery_checks block
+	// (unknown default check name or timeout > 60s) or leaks configured names/paths
+	// in its startup error diagnostic.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.NewV4().String()
+	raw := `{"artelctl":"/test/artelctl","projects":{"` + id + `":{` +
+		`"coordinator":{"command":["/test/adapter"],"home":"/test/coord-home","model":"m"},` +
+		`"developer":{"command":["/test/adapter"],"home":"/test/dev-home","model":"m"},` +
+		`"delivery_checks":{"default":"missing-check","timeout_seconds":30,"checks":{"smoke":{"command":["/srv/private/check.sh"]}}}` +
+		`}}}`
+	cfgPath := filepath.Join(base, "private", "acp.json")
+	if err := local.WritePrivateFile(cfgPath, []byte(raw), false); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	code := serve(t.Context(), []string{
+		"--listen", "127.0.0.1:0",
+		"--data-dir", filepath.Join(base, "data"),
+		"--token-file", filepath.Join(base, "private", "owner.token"),
+		"--acp-config", cfgPath,
+	}, &out, &errBuf)
+	if code != 1 || out.Len() != 0 {
+		t.Fatalf("expected startup failure (code 1, empty stdout), got code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	for _, secret := range []string{"missing-check", "/srv/private/check.sh", "smoke"} {
+		if strings.Contains(errBuf.String(), secret) {
+			t.Fatalf("startup diagnostic leaked %q: %s", secret, errBuf.String())
+		}
+	}
+}

@@ -113,6 +113,9 @@ func (s *Store) PublishEpicChannelMessage(ctx context.Context, target RequestTar
 	if err := t.authorizeEpicChannel(); err != nil {
 		return Result{}, err
 	}
+	if err := checkClaimEpicGoalBindingTx(ctx, tx, t.RequestID, t.Actor, t.Claim); err != nil {
+		return Result{}, err
+	}
 	m := epicChannelMutation(t.RequestTarget, key, in)
 	if res, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return res, err
@@ -247,6 +250,9 @@ func (s *Store) AckEpicChannel(ctx context.Context, target RequestTarget, key st
 	defer func() { _ = tx.Rollback() }()
 	t := requestTx{ctx: ctx, tx: tx, RequestTarget: target, now: time.Now().UTC().Format(time.RFC3339Nano)}
 	if err := t.authorizeEpicChannel(); err != nil {
+		return Result{}, err
+	}
+	if err := checkClaimEpicGoalBindingTx(ctx, tx, t.RequestID, t.Actor, t.Claim); err != nil {
 		return Result{}, err
 	}
 	m := epicChannelMutation(t.RequestTarget, key, in)

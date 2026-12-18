@@ -244,6 +244,7 @@ func selectNextProjectWorkTx(
   AND json_extract(r.record,'$.state')='in_progress'
   AND rv.state='pending'
   AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+  AND `+requestEpicGoalApproved+`
   AND `+requestNoActiveExecutor+`
   AND q.workspace IN (SELECT value FROM json_each(?))
  UNION ALL
@@ -338,7 +339,7 @@ func (s *Store) claimProjectWorkOnce(
 		SetupMissingModelRetries: cand.setupMissingModelRetries,
 		ClaimedAt:                now,
 	}
-	if err := claimSelectedACPTx(ctx, tx, projectID, a, now, profileFn); err != nil {
+	if err := claimSelectedACPTx(ctx, tx, projectID, &a, now, profileFn); err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -351,11 +352,26 @@ func claimSelectedACPTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	projectID string,
-	a ACPAssignment,
+	a *ACPAssignment,
 	now time.Time,
 	profileFn func(participant, workspace string) ACPTurnProfile,
 ) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='setup',claim=?,handed_off=0,setup_retry_after_ms=NULL WHERE request_id=? AND participant=?`, a.Claim, a.RequestID, a.Participant); err != nil {
+	st, err := checkRequestEpicGoalApprovedTx(ctx, tx, a.RequestID)
+	if err != nil {
+		return err
+	}
+	var goalID any
+	var goalVersion any
+	if st.Linked {
+		a.ApprovedGoalID = st.GoalID
+		a.ApprovedGoalVersion = st.ApprovedVersion
+		goalID = st.GoalID
+		goalVersion = st.ApprovedVersion
+	} else {
+		a.ApprovedGoalID = ""
+		a.ApprovedGoalVersion = 0
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE acp_assignments SET phase='setup',claim=?,handed_off=0,setup_retry_after_ms=NULL,approved_goal_id=?,approved_goal_version=? WHERE request_id=? AND participant=?`, a.Claim, goalID, goalVersion, a.RequestID, a.Participant); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE acp_request_queue SET served=1,last_turn=1+(SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?) WHERE request_id=?`, projectID, a.RequestID); err != nil {
@@ -365,5 +381,5 @@ func claimSelectedACPTx(
 	if profileFn != nil {
 		profile = profileFn(a.Participant, a.Workspace)
 	}
-	return insertOpenACPTurn(ctx, tx, a, profile, now.Format(time.RFC3339Nano))
+	return insertOpenACPTurn(ctx, tx, *a, profile, now.Format(time.RFC3339Nano))
 }

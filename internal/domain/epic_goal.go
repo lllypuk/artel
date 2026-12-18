@@ -1,0 +1,224 @@
+package domain
+
+import (
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	EpicGoalMaxTextBytes          = 16384
+	EpicGoalMaxCriterionDescBytes = 4096
+	EpicGoalMaxBoundaryBytes      = 4096
+	EpicGoalMaxItemTitleBytes     = 1024
+	EpicGoalMaxItemSummaryBytes   = 4096
+	EpicGoalMaxCommentBytes       = 4096
+	EpicGoalMaxCriteria           = 64
+	EpicGoalMaxBoundaries         = 64
+	EpicGoalMaxDeliveryItems      = 32
+)
+
+// EpicGoalDecisionKind is the owner's explicit decision on one exact version of
+// an epic goal proposal.
+type EpicGoalDecisionKind string
+
+const (
+	EpicGoalDecisionApproved         EpicGoalDecisionKind = "approved"
+	EpicGoalDecisionDeferred         EpicGoalDecisionKind = "deferred"
+	EpicGoalDecisionRejected         EpicGoalDecisionKind = "rejected"
+	EpicGoalDecisionChangesRequested EpicGoalDecisionKind = "changes_requested"
+)
+
+// ValidEpicGoalDecision reports whether kind is a supported owner decision.
+func ValidEpicGoalDecision(kind EpicGoalDecisionKind) bool {
+	switch kind {
+	case EpicGoalDecisionApproved, EpicGoalDecisionDeferred, EpicGoalDecisionRejected, EpicGoalDecisionChangesRequested:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidEpicGoalKey reports whether key is a stable identifier suitable for
+// criterion IDs and delivery scope item keys.
+func ValidEpicGoalKey(key string) bool {
+	return ValidEpicKey(key)
+}
+
+// EpicGoalCriterion is one verifiable acceptance condition in an epic goal version.
+type EpicGoalCriterion struct {
+	ID          string `json:"id"`
+	Description string `json:"description"`
+	Required    bool   `json:"required"`
+}
+
+// EpicGoalDeliveryItem identifies one deliverable unit in the epic delivery scope.
+type EpicGoalDeliveryItem struct {
+	Key         string   `json:"key"`
+	Title       string   `json:"title"`
+	Summary     string   `json:"summary,omitempty"`
+	CriteriaIDs []string `json:"criteria_ids,omitempty"`
+}
+
+// EpicGoal is the project-scoped parent record grouping immutable condition
+// versions, owner decisions, and explicitly linked implementation requests.
+type EpicGoal struct {
+	ID             string `json:"id"`
+	ProjectID      string `json:"project_id"`
+	EpicKey        string `json:"epic_key,omitempty"`
+	CurrentVersion int64  `json:"current_version"`
+	CreatedAt      string `json:"created_at"`
+}
+
+// EpicGoalVersion is one immutable snapshot of goal, criteria, boundaries,
+// delivery composition, and linked request bindings. Owner decisions bind to
+// its exact version number.
+type EpicGoalVersion struct {
+	GoalID        string                 `json:"goal_id"`
+	ProjectID     string                 `json:"project_id"`
+	Version       int64                  `json:"version"`
+	Goal          string                 `json:"goal"`
+	Criteria      []EpicGoalCriterion    `json:"criteria"`
+	Boundaries    []string               `json:"boundaries"`
+	DeliveryScope []EpicGoalDeliveryItem `json:"delivery_scope"`
+	Requests      []EpicGoalRequestLink  `json:"requests,omitempty"`
+	CreatedBy     string                 `json:"created_by"`
+	CreatedAt     string                 `json:"created_at"`
+}
+
+// EpicGoalDecision records an immutable owner decision for one exact goal version.
+type EpicGoalDecision struct {
+	ID          string               `json:"id"`
+	GoalID      string               `json:"goal_id"`
+	ProjectID   string               `json:"project_id"`
+	GoalVersion int64                `json:"goal_version"`
+	Decision    EpicGoalDecisionKind `json:"decision"`
+	Actor       string               `json:"actor"`
+	Comment     string               `json:"comment,omitempty"`
+	CreatedAt   string               `json:"created_at"`
+}
+
+// EpicGoalRequestLink explicitly binds one implementation work request to an
+// epic goal delivery scope item in the same project.
+type EpicGoalRequestLink struct {
+	GoalID          string `json:"goal_id"`
+	ProjectID       string `json:"project_id"`
+	RequestID       string `json:"request_id"`
+	DeliveryItemKey string `json:"delivery_item_key"`
+	GoalVersion     int64  `json:"goal_version,omitempty"`
+	LinkedAt        string `json:"linked_at"`
+}
+
+// EpicGoalView returns the goal together with its full immutable version,
+// decision, and request-link history.
+type EpicGoalView struct {
+	Goal      EpicGoal              `json:"goal"`
+	Versions  []EpicGoalVersion     `json:"versions"`
+	Decisions []EpicGoalDecision    `json:"decisions"`
+	Requests  []EpicGoalRequestLink `json:"requests"`
+}
+
+// CheckEpicGoalVersion validates an optimistic concurrency version for epic
+// goal revisions and owner decisions.
+func CheckEpicGoalVersion(expected, actual int64) error {
+	if expected < 0 {
+		return Invalid("non-negative expected version required")
+	}
+	if expected != actual {
+		return &Error{Code: "conflict", Message: "epic goal version conflict", CurrentVersion: actual, HasCurrentVersion: true}
+	}
+	return nil
+}
+
+// ValidateEpicGoalDecisionActor ensures only the project owner may record an
+// epic goal approval decision.
+func ValidateEpicGoalDecisionActor(actor string) error {
+	if actor != RequestOwner {
+		return &Error{Code: "forbidden", Message: "only owner may decide epic goal approval"}
+	}
+	return nil
+}
+
+func validEpicGoalText(value string, maxBytes int, required bool) bool {
+	return utf8.ValidString(value) && len(value) <= maxBytes && !strings.ContainsRune(value, 0) && (!required || strings.TrimSpace(value) != "")
+}
+
+func validateEpicGoalCriteria(criteria []EpicGoalCriterion, prev *EpicGoalVersion) (map[string]EpicGoalCriterion, error) {
+	if len(criteria) < 1 || len(criteria) > EpicGoalMaxCriteria {
+		return nil, Invalid("1 to 64 epic goal criteria required")
+	}
+	byID := make(map[string]EpicGoalCriterion, len(criteria))
+	requiredCount := 0
+	for _, c := range criteria {
+		if !ValidEpicGoalKey(c.ID) || !validEpicGoalText(c.Description, EpicGoalMaxCriterionDescBytes, true) {
+			return nil, Invalid("invalid epic goal criterion")
+		}
+		if _, dup := byID[c.ID]; dup {
+			return nil, Invalid("duplicate epic goal criterion id")
+		}
+		byID[c.ID] = c
+		if c.Required {
+			requiredCount++
+		}
+	}
+	if requiredCount == 0 {
+		return nil, Invalid("at least one required epic goal criterion is mandatory")
+	}
+	if prev != nil {
+		for _, old := range prev.Criteria {
+			if !old.Required {
+				continue
+			}
+			cur, ok := byID[old.ID]
+			if !ok || !cur.Required {
+				return nil, Conflict("mandatory epic goal criterion cannot be removed")
+			}
+		}
+	}
+	return byID, nil
+}
+
+func validateEpicGoalDeliveryScope(items []EpicGoalDeliveryItem, criteriaByID map[string]EpicGoalCriterion) error {
+	if len(items) < 1 || len(items) > EpicGoalMaxDeliveryItems {
+		return Invalid("1 to 32 epic goal delivery scope items required")
+	}
+	seenKeys := make(map[string]bool, len(items))
+	for _, item := range items {
+		if !ValidEpicGoalKey(item.Key) || seenKeys[item.Key] {
+			return Invalid("invalid or duplicate delivery scope item key")
+		}
+		seenKeys[item.Key] = true
+		if !validEpicGoalText(item.Title, EpicGoalMaxItemTitleBytes, true) ||
+			!validEpicGoalText(item.Summary, EpicGoalMaxItemSummaryBytes, false) {
+			return Invalid("invalid delivery scope item")
+		}
+		seenCrit := make(map[string]bool, len(item.CriteriaIDs))
+		for _, cid := range item.CriteriaIDs {
+			if _, ok := criteriaByID[cid]; !ok || seenCrit[cid] {
+				return Invalid("invalid or duplicate delivery scope criterion reference")
+			}
+			seenCrit[cid] = true
+		}
+	}
+	return nil
+}
+
+// ValidateEpicGoalVersion validates one immutable version of epic conditions
+// and, when prev is non-nil, ensures no previously mandatory criterion is lost.
+func ValidateEpicGoalVersion(v EpicGoalVersion, prev *EpicGoalVersion) error {
+	if !validEpicGoalText(v.Goal, EpicGoalMaxTextBytes, true) {
+		return Invalid("epic goal text required")
+	}
+	criteriaByID, err := validateEpicGoalCriteria(v.Criteria, prev)
+	if err != nil {
+		return err
+	}
+	if len(v.Boundaries) < 1 || len(v.Boundaries) > EpicGoalMaxBoundaries {
+		return Invalid("1 to 64 epic goal boundaries required")
+	}
+	for _, b := range v.Boundaries {
+		if !validEpicGoalText(b, EpicGoalMaxBoundaryBytes, true) {
+			return Invalid("invalid epic goal boundary")
+		}
+	}
+	return validateEpicGoalDeliveryScope(v.DeliveryScope, criteriaByID)
+}

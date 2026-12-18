@@ -427,3 +427,71 @@ func TestRequestCloseSummaryValidationIdempotencyAndLegacyRead(t *testing.T) {
 
 	assertLegacySummaryOmittedInStore(t, s, reqID)
 }
+
+func TestDirectRequestMutationsBlockedWithoutEpicGoalApproval(t *testing.T) {
+	s := openTest(t)
+	p, _ := seed(t, s)
+	req1, _, view := createLinkedPair(t, s, p.ID)
+
+	// Ordinary epic_key-only request keeps v3 direct start behavior without any epic goal.
+	epicOnlyRes, err := s.MutateRequest(t.Context(), RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), RequestInput{
+		ProjectID: p.ID, Goal: "Channel only", EpicKey: "epic-approval-1a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var epicOnly domain.Request
+	if err := json.Unmarshal(epicOnlyRes.Body, &epicOnly); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: epicOnly.ID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatalf("epic_key-only direct start must remain allowed: %v", err)
+	}
+
+	// Direct start (both PrepareRequestMutationWithPolicy and MutateRequest) is blocked before approval.
+	startTarget := RequestTarget{RequestID: req1, Actor: domain.Coordinator, Action: "start"}
+	_, err = s.PrepareRequestMutationWithPolicy(t.Context(), startTarget, uuid.NewV4().String(), RequestInput{}, nil)
+	assertStoreErrCode(t, err, "conflict")
+	_, err = s.MutateRequest(t.Context(), startTarget, uuid.NewV4().String(), RequestInput{})
+	assertStoreErrCode(t, err, "conflict")
+
+	// Owner message remains permitted even before epic goal approval.
+	if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: req1, Actor: domain.RequestOwner, Action: "message"}, uuid.NewV4().String(), RequestInput{
+		Recipient: domain.Coordinator, Text: "owner note before approval",
+	}); err != nil {
+		t.Fatalf("owner message must stay allowed: %v", err)
+	}
+
+	// Approve v1 -> start and add-card succeed, then revise to v2 (unapproved) -> move and SaveRequestPlan block.
+	mustDecideEpicGoal(t, s, domain.RequestOwner, view.Goal.ID, "", DecideEpicGoalInput{
+		ProjectID: p.ID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved,
+	})
+	if _, err := s.MutateRequest(t.Context(), startTarget, uuid.NewV4().String(), RequestInput{}); err != nil {
+		t.Fatalf("start after v1 approval: %v", err)
+	}
+	cardRes, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: req1, Actor: domain.Coordinator, Action: "add-card"}, uuid.NewV4().String(), RequestInput{Title: "Work item"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card domain.RequestCard
+	if err := json.Unmarshal(cardRes.Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	mustReviseEpicGoal(t, s, domain.Coordinator, view.Goal.ID, ReviseEpicGoalVersionInput{
+		ProjectID:       p.ID,
+		ExpectedVersion: 1,
+		Goal:            "Unapproved v2",
+		Criteria:        []domain.EpicGoalCriterion{{ID: "auth-cache", Description: "v2", Required: true}},
+		Boundaries:      []string{"Local only"},
+		DeliveryScope:   linkedPairDeliveryScope("A v2", "B v2"),
+	})
+	moveTarget := RequestTarget{RequestID: req1, Actor: card.ID, CardID: card.ID, Action: "move"}
+	_, err = s.PrepareRequestMutationWithPolicy(t.Context(), moveTarget, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: 1}, nil)
+	assertStoreErrCode(t, err, "conflict")
+	_, err = s.MutateRequest(t.Context(), moveTarget, uuid.NewV4().String(), RequestInput{State: "development", ExpectedVersion: 1})
+	assertStoreErrCode(t, err, "conflict")
+	_, err = s.SaveRequestPlan(t.Context(), RequestTarget{RequestID: req1, Actor: domain.Coordinator}, uuid.NewV4().String(), SaveRequestPlanInput{
+		ExpectedVersion: 0, Text: "plan blocked on unapproved v2", CardIDs: []string{card.ID},
+	})
+	assertStoreErrCode(t, err, "conflict")
+}
