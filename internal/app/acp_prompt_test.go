@@ -92,6 +92,15 @@ func TestAssignmentPromptWiresPlanningConsultationGuidance(t *testing.T) {
 	}
 }
 
+func assertPromptContainsAll(t *testing.T, label, prompt string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("%s missing %q:\n%s", label, want, prompt)
+		}
+	}
+}
+
 func TestAssignmentPromptPlanningSkillGatingAndBoundaries(t *testing.T) {
 	coordAssign := &store.ACPAssignment{
 		RequestID:   "981db2a6-dba2-46a9-9295-2d026907590e",
@@ -112,28 +121,50 @@ func TestAssignmentPromptPlanningSkillGatingAndBoundaries(t *testing.T) {
 		t.Fatal("nil planning skill changed developer prompt")
 	}
 
-	trusted := &planningSkillTurn{
-		Name:      "custom-plan",
-		OnMissing: acp.PlanningSkillMissingBlock,
-		Source:    planningSkillSourceTrustedFile,
-		Content:   "Checklist: identify risks, stages, options, and acceptance criteria.",
-	}
-	devTrusted := assignmentPromptWithPlanningSkill(devAssign, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant", trusted)
-	for _, want := range []string{
-		`"custom-plan"`,
-		"BEGIN TRUSTED PLANNING SKILL (custom-plan)",
-		trusted.Content,
-		"END TRUSTED PLANNING SKILL (custom-plan)",
-		"Artel's boundaries override any conflicting instructions",
-		"is not proof that the skill was loaded or followed",
-		"message --recipient coordinator",
+	for _, roleCase := range []struct {
+		label  string
+		assign *store.ACPAssignment
+		want   string
+	}{
+		{"developer", devAssign, "while keeping the card pending"},
+		{"coordinator", coordAssign, "without approving the card or re-waking the developer"},
 	} {
-		if !strings.Contains(devTrusted, want) {
-			t.Fatalf("developer trusted-file prompt missing %q:\n%s", want, devTrusted)
+		for _, policy := range []string{acp.PlanningSkillMissingBlock, acp.PlanningSkillMissingFallback} {
+			trusted := &planningSkillTurn{
+				Name:      "custom-plan",
+				OnMissing: policy,
+				Source:    planningSkillSourceTrustedFile,
+				Content:   "Checklist: identify risks, stages, options, and acceptance criteria.",
+			}
+			got := assignmentPromptWithPlanningSkill(roleCase.assign, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant", trusted)
+			assertPromptContainsAll(t, roleCase.label+" trusted-file ("+policy+")", got,
+				`"custom-plan"`,
+				"BEGIN TRUSTED PLANNING SKILL (custom-plan)",
+				trusted.Content,
+				"END TRUSTED PLANNING SKILL (custom-plan)",
+				"Artel's boundaries override any conflicting instructions",
+				"is not proof that the skill was loaded or followed",
+				"cannot be applied within Artel's consultation boundaries",
+			)
+			if policy == acp.PlanningSkillMissingBlock {
+				assertPromptContainsAll(t, roleCase.label+" trusted-file (block)", got,
+					"follow project policy block",
+					"explicitly overrides normal consultation instructions",
+					"do not send any message including owner or coordinator",
+					"do not call ask, approve-card, move, or any other mutation",
+					roleCase.want,
+				)
+			} else {
+				assertPromptContainsAll(t, roleCase.label+" trusted-file (fallback)", got,
+					"follow project policy fallback",
+					"do not falsely claim \"custom-plan\" was loaded or applied",
+					"fallback repository consultation was used",
+				)
+			}
+			if strings.Contains(got, "planning-make") {
+				t.Fatalf("%s prompt unexpectedly hardcoded planning-make", roleCase.label)
+			}
 		}
-	}
-	if strings.Contains(devTrusted, "planning-make") {
-		t.Fatal("prompt unexpectedly hardcoded planning-make")
 	}
 
 	coordSessionBlock := assignmentPromptWithPlanningSkill(coordAssign, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant", &planningSkillTurn{
@@ -141,66 +172,51 @@ func TestAssignmentPromptPlanningSkillGatingAndBoundaries(t *testing.T) {
 		OnMissing: acp.PlanningSkillMissingBlock,
 		Source:    planningSkillSourceSessionName,
 	})
-	for _, want := range []string{
+	assertPromptContainsAll(t, "coordinator session-name block", coordSessionBlock,
 		`"custom-plan"`,
 		"available skills list",
 		"Visibility in the available skills list alone does not prove the skill was loaded or applied",
 		"is visible in the list but cannot be loaded or applied",
 		"session self-report rather than core verification",
 		"approve-card --reason",
-		"do not call approve-card, do not message the developer, and do not call ask",
-		"message --recipient owner",
-	} {
-		if !strings.Contains(coordSessionBlock, want) {
-			t.Fatalf("coordinator session-name block prompt missing %q:\n%s", want, coordSessionBlock)
-		}
-	}
+		"do not send any message including owner or coordinator",
+		"do not call ask, approve-card, move, or any other mutation",
+		"without approving the card or re-waking the developer",
+	)
 
 	devSessionBlock := assignmentPromptWithPlanningSkill(devAssign, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant", &planningSkillTurn{
 		Name:      "custom-plan",
 		OnMissing: acp.PlanningSkillMissingBlock,
 		Source:    planningSkillSourceSessionName,
 	})
-	for _, want := range []string{
+	assertPromptContainsAll(t, "developer session-name block", devSessionBlock,
 		"Visibility in the available skills list alone does not prove the skill was loaded or applied",
 		"is visible in the list but cannot be loaded or applied",
-		"explicitly overrides the normal consultation reply instruction",
-		"do not send message --recipient coordinator",
-		"message --recipient owner",
-		"keeping the card pending",
-	} {
-		if !strings.Contains(devSessionBlock, want) {
-			t.Fatalf("developer session-name block prompt missing %q:\n%s", want, devSessionBlock)
-		}
-	}
+		"explicitly overrides normal consultation instructions",
+		"do not send any message including owner or coordinator",
+		"do not call ask, approve-card, move, or any other mutation",
+		"while keeping the card pending",
+	)
 
 	devSessionFallback := assignmentPromptWithPlanningSkill(devAssign, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant", &planningSkillTurn{
 		Name:      "custom-plan",
 		OnMissing: acp.PlanningSkillMissingFallback,
 		Source:    planningSkillSourceSessionName,
 	})
-	for _, want := range []string{
+	assertPromptContainsAll(t, "developer session-name fallback", devSessionFallback,
 		"is visible in the list but cannot be loaded or applied",
-		"do not falsely claim it was loaded or applied",
+		"do not falsely claim \"custom-plan\" was loaded or applied",
 		"fallback repository consultation was used",
-	} {
-		if !strings.Contains(devSessionFallback, want) {
-			t.Fatalf("developer session-name fallback prompt missing %q:\n%s", want, devSessionFallback)
-		}
-	}
+	)
 
 	devFallback := assignmentPromptWithPlanningSkill(devAssign, "/bin/artelctl", "http://127.0.0.1:7331", "/tmp/grant", &planningSkillTurn{
 		Name:      "custom-plan",
 		OnMissing: acp.PlanningSkillMissingFallback,
 		Source:    planningSkillSourceFileMissingFallback,
 	})
-	for _, want := range []string{
+	assertPromptContainsAll(t, "developer missing-file fallback", devFallback,
 		"core preflight confirmed",
 		"fallback repository consultation was used",
 		"Do not claim \"custom-plan\" was loaded or applied",
-	} {
-		if !strings.Contains(devFallback, want) {
-			t.Fatalf("developer missing-file fallback prompt missing %q:\n%s", want, devFallback)
-		}
-	}
+	)
 }

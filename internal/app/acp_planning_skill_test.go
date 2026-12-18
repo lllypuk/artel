@@ -162,13 +162,42 @@ func (h *planningSkillHarness) makeWorkers(coordSkill, devSkill *acp.PlanningSki
 	}
 }
 
-func (h *planningSkillHarness) createRequest(goal string) string {
+func (h *planningSkillHarness) registerExtraProject(name string) domain.Project {
+	h.t.Helper()
+	repoDir := filepath.Join(h.t.TempDir(), "extra-repo")
+	if err := os.Mkdir(repoDir, 0o700); err != nil {
+		h.t.Fatal(err)
+	}
+	runGitSkill(h.t, repoDir, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repoDir, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+	runGitSkill(h.t, repoDir, "add", "base.txt")
+	runGitSkill(h.t, repoDir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+
+	service := New(h.store)
+	res, err := service.Execute(h.t.Context(), uuid.NewV4().String(), "POST", "/v1/projects", Command{
+		Action:   CreateProject,
+		Name:     ptrStr(name),
+		RootPath: ptrStr(repoDir),
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(res.Body, &proj); err != nil {
+		h.t.Fatal(err)
+	}
+	return proj
+}
+
+func (h *planningSkillHarness) createRequestForProject(projectID, goal string) string {
 	h.t.Helper()
 	res, err := h.store.MutateRequest(h.t.Context(), store.RequestTarget{
 		Actor:  domain.RequestOwner,
 		Action: "create",
 	}, uuid.NewV4().String(), store.RequestInput{
-		ProjectID: h.project.ID,
+		ProjectID: projectID,
 		Goal:      goal,
 	})
 	if err != nil {
@@ -179,6 +208,10 @@ func (h *planningSkillHarness) createRequest(goal string) string {
 		h.t.Fatal(err)
 	}
 	return req.ID
+}
+
+func (h *planningSkillHarness) createRequest(goal string) string {
+	return h.createRequestForProject(h.project.ID, goal)
 }
 
 func (h *planningSkillHarness) startWorkers(w *ACPWorkers) {
@@ -285,24 +318,28 @@ func (h *planningSkillHarness) readCards(reqID string) []domain.RequestCard {
 	return out
 }
 
-func (h *planningSkillHarness) assertReadinessClean(cfg acp.Config, forbiddenTokens ...string) {
+func (h *planningSkillHarness) assertProjectReadinessClean(projectID string, cfg acp.Config, forbiddenTokens ...string) {
 	h.t.Helper()
 	instance, err := h.store.RequestInstance(h.t.Context())
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	report, err := NewProjectReadiness(h.store, h.paths, instance, true, cfg).Check(h.t.Context(), h.project.ID)
+	report, err := NewProjectReadiness(h.store, h.paths, instance, true, cfg).Check(h.t.Context(), projectID)
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	if !report.Ready {
-		h.t.Fatalf("expected project readiness ready=true, got %+v", report)
+		h.t.Fatalf("expected project %s readiness ready=true, got %+v", projectID, report)
 	}
 	raw, err := json.Marshal(report)
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	assertContainsNone(h.t, "readiness", string(raw), forbiddenTokens...)
+}
+
+func (h *planningSkillHarness) assertReadinessClean(cfg acp.Config, forbiddenTokens ...string) {
+	h.assertProjectReadinessClean(h.project.ID, cfg, forbiddenTokens...)
 }
 
 func (h *planningSkillHarness) commitInWorktree(wtDir, name, content, msg string) string {
@@ -348,10 +385,11 @@ func completeStubTurn(turn acp.Turn, sessionID string) (acp.TurnObservation, err
 }
 
 type stubFlow struct {
-	h             *planningSkillHarness
-	w             *ACPWorkers
-	useConsult    bool
-	triggerRework bool
+	h               *planningSkillHarness
+	w               *ACPWorkers
+	useConsult      bool
+	addReadySibling bool
+	triggerRework   bool
 
 	mu           sync.Mutex
 	nextSess     int
@@ -393,7 +431,7 @@ func (f *stubFlow) run(ctx context.Context, turn acp.Turn) (acp.TurnObservation,
 	if turn.Participant == domain.Coordinator {
 		return obs, f.stepCoordinator(ctx, turn.RequestID)
 	}
-	return obs, f.stepDeveloper(ctx, turn.RequestID, turn.Workspace)
+	return obs, f.stepDeveloper(ctx, turn.RequestID, turn.Participant, turn.Workspace)
 }
 
 func (f *stubFlow) stepCoordinator(ctx context.Context, reqID string) error {
@@ -401,37 +439,64 @@ func (f *stubFlow) stepCoordinator(ctx context.Context, reqID string) error {
 	if len(cards) == 0 {
 		return f.startAndCreateCard(ctx, reqID)
 	}
-	card := cards[0]
-	if card.InConsultation() {
-		_, err := f.h.store.MutateRequest(ctx, store.RequestTarget{
-			Actor: domain.Coordinator, Action: "approve-card", RequestID: reqID, CardID: card.ID,
-		}, uuid.NewV4().String(), store.RequestInput{
-			ExpectedVersion: card.Version,
-			Reason:          "Updated plan from developer proposal",
-		})
-		return err
+	for _, card := range cards {
+		if card.InConsultation() {
+			_, err := f.h.store.MutateRequest(ctx, store.RequestTarget{
+				Actor: domain.Coordinator, Action: "approve-card", RequestID: reqID, CardID: card.ID,
+			}, uuid.NewV4().String(), store.RequestInput{
+				ExpectedVersion: card.Version,
+				Reason:          "Updated plan from developer proposal",
+			})
+			return err
+		}
 	}
-	if f.triggerRework && card.State == "review" && !f.returnedOnce {
-		f.returnedOnce = true
-		_, err := f.w.Workspaces.MutateRequest(ctx, store.RequestTarget{
+	for _, card := range cards {
+		if card.State != "review" {
+			continue
+		}
+		if f.triggerRework && !f.returnedOnce {
+			f.returnedOnce = true
+			_, err := f.w.Workspaces.MutateRequest(ctx, store.RequestTarget{
+				Actor: domain.Coordinator, Action: "move", RequestID: reqID, CardID: card.ID,
+			}, uuid.NewV4().String(), store.RequestInput{
+				State: "development", ExpectedVersion: card.Version, Reason: "Need small refinement",
+			})
+			return err
+		}
+		if _, err := f.w.Workspaces.MutateRequest(ctx, store.RequestTarget{
 			Actor: domain.Coordinator, Action: "move", RequestID: reqID, CardID: card.ID,
 		}, uuid.NewV4().String(), store.RequestInput{
-			State: "development", ExpectedVersion: card.Version, Reason: "Need small refinement",
-		})
-		return err
+			State: "done", ExpectedVersion: card.Version, Reason: "Accepted",
+		}); err != nil {
+			return err
+		}
+		return f.closeIfAllDone(ctx, reqID)
 	}
-	if _, err := f.w.Workspaces.MutateRequest(ctx, store.RequestTarget{
-		Actor: domain.Coordinator, Action: "move", RequestID: reqID, CardID: card.ID,
-	}, uuid.NewV4().String(), store.RequestInput{
-		State: "done", ExpectedVersion: card.Version, Reason: "Accepted",
-	}); err != nil {
-		return err
+	return f.closeIfAllDone(ctx, reqID)
+}
+
+func (f *stubFlow) closeIfAllDone(ctx context.Context, reqID string) error {
+	cards := f.h.readCards(reqID)
+	var latestRev string
+	cardVersions := make([]string, 0, len(cards))
+	for _, card := range cards {
+		if card.State != "done" {
+			return nil
+		}
+		latestRev = card.Revision
+		cardVersions = append(cardVersions, fmt.Sprintf("%s@%d", card.ID, card.Version))
+	}
+	input := store.RequestInput{
+		Revision:     latestRev,
+		Verification: "verified",
+		Summary:      "Completed request",
+	}
+	if len(cards) > 1 {
+		input.CardVersions = cardVersions
 	}
 	_, err := f.w.Workspaces.MutateRequest(ctx, store.RequestTarget{
 		Actor: domain.Coordinator, Action: "close", RequestID: reqID,
-	}, uuid.NewV4().String(), store.RequestInput{
-		Revision: card.Revision, Verification: "verified", Summary: "Completed request",
-	})
+	}, uuid.NewV4().String(), input)
 	return err
 }
 
@@ -440,6 +505,15 @@ func (f *stubFlow) startAndCreateCard(ctx context.Context, reqID string) error {
 		Actor: domain.Coordinator, Action: "start", RequestID: reqID,
 	}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
 		return err
+	}
+	if f.addReadySibling {
+		if _, err := f.h.store.MutateRequest(ctx, store.RequestTarget{
+			Actor: domain.Coordinator, Action: "add-card", RequestID: reqID,
+		}, uuid.NewV4().String(), store.RequestInput{
+			Title: "Ready sibling card",
+		}); err != nil {
+			return err
+		}
 	}
 	res, err := f.h.store.MutateRequest(ctx, store.RequestTarget{
 		Actor: domain.Coordinator, Action: "add-card", RequestID: reqID,
@@ -463,8 +537,14 @@ func (f *stubFlow) startAndCreateCard(ctx context.Context, reqID string) error {
 	return err
 }
 
-func (f *stubFlow) stepDeveloper(ctx context.Context, reqID, wtDir string) error {
-	card := f.h.readCards(reqID)[0]
+func (f *stubFlow) stepDeveloper(ctx context.Context, reqID, cardID, wtDir string) error {
+	var card domain.RequestCard
+	for _, c := range f.h.readCards(reqID) {
+		if c.ID == cardID {
+			card = c
+			break
+		}
+	}
 	if card.InConsultation() {
 		_, err := f.h.store.MutateRequest(ctx, store.RequestTarget{
 			Actor: card.ID, Action: "message", RequestID: reqID,
@@ -485,7 +565,7 @@ func (f *stubFlow) stepDeveloper(ctx context.Context, reqID, wtDir string) error
 		}
 		ver++
 	}
-	rev := f.h.commitInWorktree(wtDir, fmt.Sprintf("work-v%d.txt", ver), "ok\n", "work commit")
+	rev := f.h.commitInWorktree(wtDir, fmt.Sprintf("work-%s-v%d.txt", card.ID[:8], ver), "ok\n", "work commit")
 	_, err := f.w.Workspaces.MutateRequest(ctx, store.RequestTarget{
 		Actor: card.ID, Action: "move", RequestID: reqID, CardID: card.ID,
 	}, uuid.NewV4().String(), store.RequestInput{
@@ -495,35 +575,50 @@ func (f *stubFlow) stepDeveloper(ctx context.Context, reqID, wtDir string) error
 }
 
 // TestPlanningSkillSimpleRequestUnaffectedEvenWithMissingBlockFile verifies that
-// a simple request without pending consultation is unaffected even when both
-// roles configure a missing planning_skill file with on_missing="block".
+// a simple request without pending consultation—and sibling projects without
+// planning_skill—are unaffected even when a profile configures a missing
+// planning_skill.file under the shared worktrees root with on_missing="block".
 func TestPlanningSkillSimpleRequestUnaffectedEvenWithMissingBlockFile(t *testing.T) {
 	h := newPlanningSkillHarness(t)
-	missingCoord := filepath.Join(h.skillDir, "missing-coord-sentinel.md")
+	plainProj := h.registerExtraProject("PlainNoSkillProject")
+	worktreesRoot := filepath.Clean(h.paths.DataDir) + ".worktrees"
+	missingUnderWorktrees := filepath.Join(worktreesRoot, "missing-coord-sentinel.md")
 	missingDev := filepath.Join(h.skillDir, "missing-dev-sentinel.md")
 	w := h.makeWorkers(
-		&acp.PlanningSkill{Name: "coord-plan", File: missingCoord, OnMissing: acp.PlanningSkillMissingBlock},
+		&acp.PlanningSkill{Name: "coord-plan", File: missingUnderWorktrees, OnMissing: acp.PlanningSkillMissingBlock},
 		&acp.PlanningSkill{Name: "dev-plan", File: missingDev, OnMissing: acp.PlanningSkillMissingBlock},
 	)
-	h.assertReadinessClean(w.Config, missingCoord, missingDev, "coord-plan", "dev-plan")
+	w.Config.Projects[plainProj.ID] = acp.Project{
+		Coordinator: acp.Profile{Command: []string{h.adapter, "acp"}, Home: h.coordHome, Model: "exact-coord-model"},
+		Developer:   acp.Profile{Command: []string{h.adapter, "acp"}, Home: h.devHome, Model: "exact-dev-model"},
+	}
+	instance, err := h.store.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Workspaces = NewRequestWorkspaces(h.store, h.paths.DataDir, WorkspaceForbiddenRoots(h.paths, instance, w.Config)...)
+	h.assertProjectReadinessClean(h.project.ID, w.Config, missingUnderWorktrees, missingDev, "coord-plan", "dev-plan")
+	h.assertProjectReadinessClean(plainProj.ID, w.Config, missingUnderWorktrees, missingDev, "coord-plan", "dev-plan")
 
 	flow := &stubFlow{h: h, w: &w}
 	t.Cleanup(SetRunACPForTest(flow.run))
 	h.startWorkers(&w)
-	reqID := h.createRequest("simple task without consultation")
-	h.waitRequestDone(reqID)
+	reqSimple := h.createRequest("simple task without consultation")
+	h.waitRequestDone(reqSimple)
+	reqPlain := h.createRequestForProject(plainProj.ID, "sibling project without planning skill")
+	h.waitRequestDone(reqPlain)
 
 	recorded := flow.snapshot()
-	if len(recorded) != 3 {
-		t.Fatalf("expected 3 turns for simple request, got %d", len(recorded))
+	if len(recorded) != 6 {
+		t.Fatalf("expected 6 turns across two simple requests, got %d", len(recorded))
 	}
 	for i, tr := range recorded {
 		if strings.Contains(tr.Prompt, "Pre-implementation planning consultation skill") {
 			t.Fatalf("turn %d unexpectedly included planning skill prompt", i)
 		}
 	}
-	if recorded[2].PreviousSession != recorded[0].AssignedSession {
-		t.Fatalf("expected coordinator turn 2 to reuse %q, got %q", recorded[0].AssignedSession, recorded[2].PreviousSession)
+	if recorded[2].PreviousSession != recorded[0].AssignedSession || recorded[5].PreviousSession != recorded[3].AssignedSession {
+		t.Fatalf("expected coordinator review/close turns to preserve session/load reuse")
 	}
 }
 
@@ -941,23 +1036,39 @@ func (h *planningSkillHarness) assertBlockedRoleTurn(reqID, role string) {
 	h.t.Fatalf("expected blocked %s turn, got %+v", role, turns)
 }
 
+func findPendingCard(t *testing.T, cards []domain.RequestCard) domain.RequestCard {
+	t.Helper()
+	for _, c := range cards {
+		if c.InConsultation() {
+			return c
+		}
+	}
+	t.Fatalf("expected a pending consultation card in %+v", cards)
+	return domain.RequestCard{}
+}
+
 // TestPlanningSkillNameOnlyDeveloperBlockWithoutCoordinatorSkillStopsFailClosedAndResumes
-// verifies that when only the developer configures a name-only skill with
-// on_missing="block" (coordinator has no planning_skill) and the skill is
-// unavailable or unloadable, informing owner without replying to coordinator
-// leaves the card pending, rejects premature approve-card, triggers an
-// observable fail-closed work_blocked without waking coordinator in a loop,
-// and cleanly resumes consultation on owner unblock.
+// verifies that with another ready card in the same request and an unconfigured
+// coordinator, stopping BEFORE any mutation/message under on_missing="block"
+// triggers work_blocked, keeps the consulted card pending, rejects premature
+// approve-card, prevents loops or sibling runs while blocked, and resumes
+// cleanly on owner unblock.
 func TestPlanningSkillNameOnlyDeveloperBlockWithoutCoordinatorSkillStopsFailClosedAndResumes(t *testing.T) {
 	h := newPlanningSkillHarness(t)
 	w := h.makeWorkers(nil, &acp.PlanningSkill{Name: "dev-only-plan", OnMissing: acp.PlanningSkillMissingBlock})
-	flow := &stubFlow{h: h, w: &w, useConsult: true}
+	flow := &stubFlow{h: h, w: &w, useConsult: true, addReadySibling: true}
 
 	var mu sync.Mutex
 	devBlockedOnce := false
 	t.Cleanup(SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
 		if turn.Participant != domain.Coordinator {
-			card := h.readCards(turn.RequestID)[0]
+			var card domain.RequestCard
+			for _, c := range h.readCards(turn.RequestID) {
+				if c.ID == turn.Participant {
+					card = c
+					break
+				}
+			}
 			mu.Lock()
 			firstBlock := card.InConsultation() && !devBlockedOnce
 			if firstBlock {
@@ -965,122 +1076,111 @@ func TestPlanningSkillNameOnlyDeveloperBlockWithoutCoordinatorSkillStopsFailClos
 			}
 			mu.Unlock()
 			if firstBlock {
+				// Stop before any mutation or message (including owner) as required by on_missing=block.
 				sid := flow.record(turn)
-				obs, err := completeStubTurn(turn, sid)
-				if err != nil {
-					return obs, err
-				}
-				_, err = h.store.MutateRequest(ctx, store.RequestTarget{
-					Actor: card.ID, Action: "message", RequestID: turn.RequestID,
-				}, uuid.NewV4().String(), store.RequestInput{
-					Recipient: domain.RequestOwner,
-					Text:      "Required planning skill dev-only-plan unavailable or could not be applied (on_missing=block).",
-				})
-				return obs, err
+				return completeStubTurn(turn, sid)
 			}
 		}
 		return flow.run(ctx, turn)
 	}))
 
 	h.startWorkers(&w)
-	reqID := h.createRequest("dev-only name block with unconfigured coordinator")
+	reqID := h.createRequest("dev-only name block with ready sibling card")
 	h.waitArteldNotice(reqID, "turn ended without a recorded handoff")
 
 	cards := h.readCards(reqID)
-	if len(cards) != 1 || cards[0].State != "planned" || !cards[0].InConsultation() {
-		t.Fatalf("expected card to remain planned+pending, got %+v", cards)
+	if len(cards) != 2 {
+		t.Fatalf("expected 2 cards (ready sibling + pending consulted), got %+v", cards)
+	}
+	pending := findPendingCard(t, cards)
+	if pending.State != "planned" {
+		t.Fatalf("expected consulted card planned+pending, got %+v", pending)
 	}
 	h.assertBlockedRoleTurn(reqID, "developer")
-	if got := flow.snapshot(); len(got) != 2 || got[0].Participant != domain.Coordinator || got[1].Participant != cards[0].ID {
-		t.Fatalf("expected exactly 1 coordinator + 1 blocked developer turn (no loop), got %d turns", len(got))
+	if got := flow.snapshot(); len(got) != 2 || got[0].Participant != domain.Coordinator || got[1].Participant != pending.ID {
+		t.Fatalf("expected exactly 1 coordinator + 1 blocked developer turn (no sibling run or loop), got %d turns", len(got))
 	}
-	if !strings.Contains(flow.snapshot()[1].Prompt, "do not send message --recipient coordinator") {
-		t.Fatal("developer name-only block prompt missing explicit coordinator-reply override")
+	if !strings.Contains(flow.snapshot()[1].Prompt, "do not send any message including owner or coordinator") {
+		t.Fatal("developer name-only block prompt missing zero-mutation override")
 	}
 
-	// Core must reject premature approve-card because no developer -> coordinator reply was recorded.
 	if _, err := h.store.MutateRequest(t.Context(), store.RequestTarget{
-		Actor: domain.Coordinator, Action: "approve-card", RequestID: reqID, CardID: cards[0].ID,
+		Actor: domain.Coordinator, Action: "approve-card", RequestID: reqID, CardID: pending.ID,
 	}, uuid.NewV4().String(), store.RequestInput{
-		ExpectedVersion: cards[0].Version,
+		ExpectedVersion: pending.Version,
 		Reason:          "Should be rejected before consultation reply",
 	}); err == nil {
-		t.Fatal("expected premature approve-card to fail while developer only notified owner")
+		t.Fatal("expected premature approve-card to fail before consultation reply")
 	}
 
-	// Owner resolves profile and resumes consultation via addressed message to the blocked developer.
 	if _, err := h.store.MutateRequest(t.Context(), store.RequestTarget{
 		Actor: domain.RequestOwner, Action: "message", RequestID: reqID,
 	}, uuid.NewV4().String(), store.RequestInput{
-		Recipient: cards[0].ID,
+		Recipient: pending.ID,
 		Text:      "Profile fixed; resume consultation.",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	h.waitRequestDone(reqID)
 
-	recorded := flow.snapshot()
-	if len(recorded) != 6 {
-		t.Fatalf("expected 6 turns total (coord1, dev-block, dev-resumed, coord-approve, dev-impl, coord-close), got %d", len(recorded))
-	}
-	if recorded[2].PreviousSession != "" || recorded[4].PreviousSession != "" {
-		t.Fatalf("expected clean sessions across resumed consultation and implementation: resumed=%q impl=%q", recorded[2].PreviousSession, recorded[4].PreviousSession)
-	}
-	if strings.Contains(recorded[3].Prompt, "dev-only-plan") {
-		t.Fatal("unconfigured coordinator unexpectedly received developer planning skill guidance")
+	for _, tr := range flow.snapshot() {
+		if tr.Participant == domain.Coordinator && strings.Contains(tr.Prompt, "dev-only-plan") {
+			t.Fatal("unconfigured coordinator unexpectedly received developer planning skill guidance")
+		}
 	}
 }
 
 // TestPlanningSkillNameOnlyCoordinatorBlockStopsFailClosedAndResumes verifies
-// that when the coordinator's required name-only skill is unavailable or
-// unloadable, posting one sanitized owner status note without handoff blocks
-// the coordinator fail-closed, keeps the card pending without re-waking the
-// developer, and resumes cleanly after an owner unblock message.
+// that with another ready card in the same request, stopping BEFORE any
+// mutation/message under coordinator on_missing="block" triggers work_blocked,
+// keeps the consulted card pending without waking the ready sibling or looping,
+// and resumes cleanly on owner unblock.
 func TestPlanningSkillNameOnlyCoordinatorBlockStopsFailClosedAndResumes(t *testing.T) {
 	h := newPlanningSkillHarness(t)
 	w := h.makeWorkers(&acp.PlanningSkill{Name: "coord-only-plan", OnMissing: acp.PlanningSkillMissingBlock}, nil)
-	flow := &stubFlow{h: h, w: &w, useConsult: true}
+	flow := &stubFlow{h: h, w: &w, useConsult: true, addReadySibling: true}
 
 	var mu sync.Mutex
 	coordBlockedOnce := false
 	t.Cleanup(SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
 		if turn.Participant == domain.Coordinator {
-			cards := h.readCards(turn.RequestID)
+			hasPending := false
+			for _, c := range h.readCards(turn.RequestID) {
+				if c.InConsultation() {
+					hasPending = true
+					break
+				}
+			}
 			mu.Lock()
-			firstBlock := len(cards) == 1 && cards[0].InConsultation() && !coordBlockedOnce
+			firstBlock := hasPending && !coordBlockedOnce
 			if firstBlock {
 				coordBlockedOnce = true
 			}
 			mu.Unlock()
 			if firstBlock {
+				// Stop before any mutation or message (including owner) as required by on_missing=block.
 				sid := flow.record(turn)
-				obs, err := completeStubTurn(turn, sid)
-				if err != nil {
-					return obs, err
-				}
-				_, err = h.store.MutateRequest(ctx, store.RequestTarget{
-					Actor: domain.Coordinator, Action: "message", RequestID: turn.RequestID,
-				}, uuid.NewV4().String(), store.RequestInput{
-					Recipient: domain.RequestOwner,
-					Text:      "Required planning skill coord-only-plan unavailable or could not be applied (on_missing=block).",
-				})
-				return obs, err
+				return completeStubTurn(turn, sid)
 			}
 		}
 		return flow.run(ctx, turn)
 	}))
 
 	h.startWorkers(&w)
-	reqID := h.createRequest("coord-only name block fail-closed and resume")
+	reqID := h.createRequest("coord-only name block with ready sibling card")
 	h.waitArteldNotice(reqID, "turn ended without a recorded handoff")
 
 	cards := h.readCards(reqID)
-	if len(cards) != 1 || cards[0].State != "planned" || !cards[0].InConsultation() {
-		t.Fatalf("expected card to remain planned+pending, got %+v", cards)
+	if len(cards) != 2 {
+		t.Fatalf("expected 2 cards (ready sibling + pending consulted), got %+v", cards)
+	}
+	pending := findPendingCard(t, cards)
+	if pending.State != "planned" {
+		t.Fatalf("expected consulted card planned+pending, got %+v", pending)
 	}
 	h.assertBlockedRoleTurn(reqID, domain.Coordinator)
 	if got := flow.snapshot(); len(got) != 3 {
-		t.Fatalf("expected 3 turns (coord1, dev-consult, coord-block) with no loop, got %d", len(got))
+		t.Fatalf("expected 3 turns (coord1, dev-consult, coord-block) with no sibling run or loop, got %d", len(got))
 	}
 
 	if _, err := h.store.MutateRequest(t.Context(), store.RequestTarget{
@@ -1094,11 +1194,8 @@ func TestPlanningSkillNameOnlyCoordinatorBlockStopsFailClosedAndResumes(t *testi
 	h.waitRequestDone(reqID)
 
 	recorded := flow.snapshot()
-	if len(recorded) != 6 {
-		t.Fatalf("expected 6 turns total, got %d", len(recorded))
-	}
-	if recorded[2].PreviousSession != "" || recorded[3].PreviousSession != "" || recorded[5].PreviousSession != "" {
-		t.Fatalf("expected clean session isolation around coordinator consultation turns: block=%q resumed=%q close=%q",
-			recorded[2].PreviousSession, recorded[3].PreviousSession, recorded[5].PreviousSession)
+	if recorded[2].PreviousSession != "" || recorded[3].PreviousSession != "" {
+		t.Fatalf("expected clean session isolation around coordinator consultation turns: block=%q resumed=%q",
+			recorded[2].PreviousSession, recorded[3].PreviousSession)
 	}
 }

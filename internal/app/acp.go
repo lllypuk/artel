@@ -40,7 +40,7 @@ func ReviewsRoot(dataDir string) string {
 // WorkspaceForbiddenRoots keeps HTTP and ACP workspace checks on the same paths.
 func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Config) []string {
 	grants := GrantDirectory(paths.DataDir, instance)
-	roots := make([]string, 0, 4+7*len(config.Projects))
+	roots := make([]string, 0, 4+5*len(config.Projects))
 	for _, p := range []string{paths.TokenFile, grants, config.Artelctl, ReviewsRoot(paths.DataDir)} {
 		if p != "" {
 			roots = append(roots, p)
@@ -52,12 +52,6 @@ func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Conf
 		}
 		if proj.Developer.Home != "" {
 			roots = append(roots, proj.Developer.Home)
-		}
-		if proj.Coordinator.PlanningSkill != nil && proj.Coordinator.PlanningSkill.File != "" {
-			roots = append(roots, proj.Coordinator.PlanningSkill.File)
-		}
-		if proj.Developer.PlanningSkill != nil && proj.Developer.PlanningSkill.File != "" {
-			roots = append(roots, proj.Developer.PlanningSkill.File)
 		}
 		if proj.Review != nil {
 			for _, p := range []string{proj.Review.Binary, proj.Review.AgyBin, proj.Review.ConfigDir, proj.Review.Home} {
