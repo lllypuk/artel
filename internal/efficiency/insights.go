@@ -2,6 +2,7 @@ package efficiency
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -80,11 +81,11 @@ func collectTokenUsageGaps(u UsageMetrics) []AttributionGap {
 			NextCheck: "Проверить, отдаёт ли адаптер per-turn cost в PromptResponse.usage, или сопоставлять отчёт с внешним биллингом по датам и ролям вне Artel.",
 		})
 	}
-	if u.ModelCalls.ReportedTurns < u.ModelCalls.TotalTurns {
+	if hasTokenCoverageGap(u.ModelCalls) {
 		gaps = append(gaps, AttributionGap{
 			Area:      "Число обращений к модели (model_calls)",
 			Severity:  "high",
-			Gap:       fmt.Sprintf("Покрытие model_calls: %d/%d ходов.", u.ModelCalls.ReportedTurns, u.ModelCalls.TotalTurns),
+			Gap:       "model_calls: " + counterCoverageString(u.ModelCalls) + ".",
 			Limit:     "Один ход ACP может содержать десятки вызовов модели с инструментами; без model_calls нельзя отличить длинную цепочку вызовов с перечитыванием кеша от чрезмерного контекста на один вызов.",
 			NextCheck: "Сохранять полные отчёты artelctl stats request/agents и отдельно оценивать поддержку model_calls конкретным адаптером (agy/Codex/Pi).",
 		})
@@ -100,9 +101,10 @@ func collectTokenUsageGaps(u UsageMetrics) []AttributionGap {
 	}
 	if hasPartialTokenSplit(u) {
 		gaps = append(gaps, AttributionGap{
-			Area:      "Разбивка токенов (input / output / cached_write / thought)",
-			Severity:  "high",
-			Gap:       fmt.Sprintf("input=%d/%d, output=%d/%d, cached_write=%d/%d, thought=%d/%d.", u.InputTokens.ReportedTurns, u.InputTokens.TotalTurns, u.OutputTokens.ReportedTurns, u.OutputTokens.TotalTurns, u.CachedWriteTokens.ReportedTurns, u.CachedWriteTokens.TotalTurns, u.ThoughtTokens.ReportedTurns, u.ThoughtTokens.TotalTurns),
+			Area:     "Разбивка токенов (input / output / cached_write / thought)",
+			Severity: "high",
+			Gap: fmt.Sprintf("input: %s; output: %s; cached_write: %s; thought: %s.", counterCoverageString(u.InputTokens),
+				counterCoverageString(u.OutputTokens), counterCoverageString(u.CachedWriteTokens), counterCoverageString(u.ThoughtTokens)),
 			Limit:     "Без отдельных счётчиков input, output, cached_write и thought состав разности total_tokens - cached_read_tokens неизвестен; нельзя приписывать её свежему вводу, выводу или размышлениям.",
 			NextCheck: "Выгружать полные JSON-отчёты artelctl stats request --request <UUID> и artelctl stats agents --request <UUID>, сохраняя все поля usage.",
 		})
@@ -111,10 +113,12 @@ func collectTokenUsageGaps(u UsageMetrics) []AttributionGap {
 }
 
 func hasPartialTokenSplit(u UsageMetrics) bool {
-	return u.InputTokens.ReportedTurns < u.InputTokens.TotalTurns ||
-		u.OutputTokens.ReportedTurns < u.OutputTokens.TotalTurns ||
-		u.CachedWriteTokens.ReportedTurns < u.CachedWriteTokens.TotalTurns ||
-		u.ThoughtTokens.ReportedTurns < u.ThoughtTokens.TotalTurns
+	return hasTokenCoverageGap(u.InputTokens) || hasTokenCoverageGap(u.OutputTokens) ||
+		hasTokenCoverageGap(u.CachedWriteTokens) || hasTokenCoverageGap(u.ThoughtTokens)
+}
+
+func hasTokenCoverageGap(c UsageCounter) bool {
+	return c.CoverageUnknown || c.MissingTurns > 0
 }
 
 func collectScopeCoverageGaps(report *AnalysisReport) []AttributionGap {
@@ -224,6 +228,15 @@ func collectAttributionGaps(report *AnalysisReport, hasReworkSlice, hasOverflow 
 			NextCheck: "Выгружать полный JSON artelctl stats request --request <UUID> и artelctl stats project --project <UUID>.",
 		})
 	}
+	if modelsWithoutRequests(report.Models) {
+		gaps = append(gaps, AttributionGap{
+			Area:      "Исходы запросов для групп моделей",
+			Severity:  "medium",
+			Gap:       "Часть групп моделей взята из проектного среза или среза stats agents без привязки к запросам: число запросов и их исходы для этих групп неизвестны.",
+			Limit:     "Расход таких групп нельзя сопоставить с итогами запросов, раундами ревью и помощью владельца.",
+			NextCheck: "Выгрузить artelctl stats request --request <UUID> для каждого запроса выборки.",
+		})
+	}
 	if hasOverflow {
 		gaps = append(gaps, AttributionGap{
 			Area:      "Переполнение счётчиков (overflow)",
@@ -268,12 +281,15 @@ func formatTotalTokensObservation(tot AggregateTotals, usageScope string) (strin
 	if u.TotalTokens.Overflow || u.TotalTokens.Total == nil {
 		return "", false
 	}
-	cov := fmt.Sprintf("%d/%d ходов", u.TotalTokens.ReportedTurns, u.TotalTokens.TotalTurns)
 	prefix := totalTokensObservationPrefix(tot, usageScope)
-	if u.TotalTokens.MissingTurns > 0 {
+	if !u.TotalTokens.CoverageUnknown && u.TotalTokens.MissingTurns > 0 {
 		prefix += "Нижняя оценка (неполное покрытие): "
 	}
-	line := fmt.Sprintf("%stotal_tokens = %s (покрытие %s)", prefix, formatInt64(*u.TotalTokens.Total), cov)
+	coverage := fmt.Sprintf("покрытие %d/%d ходов", u.TotalTokens.ReportedTurns, u.TotalTokens.TotalTurns)
+	if u.TotalTokens.CoverageUnknown {
+		coverage = counterCoverageString(u.TotalTokens)
+	}
+	line := fmt.Sprintf("%stotal_tokens = %s (%s)", prefix, formatInt64(*u.TotalTokens.Total), coverage)
 	if !u.CachedReadTokens.Overflow && u.CachedReadTokens.Total != nil {
 		switch {
 		case u.CachedReadTokens.CoverageUnknown:
@@ -468,6 +484,9 @@ func collectObservations(report *AnalysisReport) []string {
 	if line, ok := formatRoleObservation(report); ok {
 		obs = append(obs, line)
 	}
+	if line, ok := formatSharedRoleObservation(report); ok {
+		obs = append(obs, line)
+	}
 
 	if report.CohortCompare != nil {
 		c1 := report.CohortCompare.SingleRoundClosed
@@ -517,6 +536,47 @@ func collectObservations(report *AnalysisReport) []string {
 		obs = append(obs, fmt.Sprintf("Подтверждённая стоимость по валютам%s (покрытие %d/%d ходов): %s.", usageScopeQualifier(tot, usageScope), u.Cost.ReportedTurns, u.Cost.TotalTurns, strings.Join(parts, "; ")))
 	}
 	return obs
+}
+
+// formatSharedRoleObservation reports the requests in which a role ran several
+// model groups. Their results belong to none of those models alone.
+func formatSharedRoleObservation(report *AnalysisReport) (string, bool) {
+	shared := make(map[string]int)
+	requests := 0
+	for _, r := range report.Requests {
+		seen := make(map[string]bool, len(r.Models))
+		for _, m := range r.Models {
+			if m.SharedRole && !seen[m.Role] {
+				seen[m.Role] = true
+				shared[m.Role]++
+			}
+		}
+		if len(seen) > 0 {
+			requests++
+		}
+	}
+	if requests == 0 {
+		return "", false
+	}
+	roles := make([]string, 0, len(shared))
+	for role := range shared {
+		roles = append(roles, role)
+	}
+	sort.Strings(roles)
+	parts := make([]string, 0, len(roles))
+	for _, role := range roles {
+		parts = append(parts, fmt.Sprintf("%s (%d)", roleLabelRU(role), shared[role]))
+	}
+	return fmt.Sprintf("В %d запрос(е/ах) одна роль работала с несколькими моделями: %s. Итоги этих запросов относятся ко всем их моделям и не приписываются одной.", requests, strings.Join(parts, ", ")), true
+}
+
+func modelsWithoutRequests(models []ModelBreakdown) bool {
+	for _, m := range models {
+		if !m.Requests.Known {
+			return true
+		}
+	}
+	return false
 }
 
 func hasReviewRework(report *AnalysisReport) bool {

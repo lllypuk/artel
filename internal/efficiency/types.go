@@ -56,6 +56,11 @@ type EffortMetric struct {
 	PromptMS                     *int64 `json:"prompt_ms"`
 	WallClockActiveMS            *int64 `json:"wall_clock_active_ms"`
 	NonAdditiveTurnCountsUnknown bool   `json:"non_additive_turn_counts_unknown,omitempty"`
+	// DurationIncomplete is set by a merge in which a merged effort had turns
+	// of unknown duration. It is what carries the fact once a merge clears
+	// the turn counts that would say how many, also while the summed duration
+	// is still unknown. It is printed where a duration is summed.
+	DurationIncomplete bool `json:"duration_incomplete,omitempty"`
 }
 
 // RoleEffortSummary mirrors store.RoleEffortSummary.
@@ -216,6 +221,10 @@ type AgentGroupStats struct {
 	Effort      EffortMetric       `json:"effort"`
 	Reliability ReliabilityMetrics `json:"reliability"`
 	Usage       UsageMetrics       `json:"usage"`
+	// ReliabilityExported says whether the saved group carried the block and
+	// failure counters of its own turns. It is filled by UnmarshalJSON; a
+	// group built in memory has it false until set.
+	ReliabilityExported bool `json:"-"`
 }
 
 // AgentTotals mirrors store.AgentTotals.
@@ -332,6 +341,25 @@ type RequestMetricsReport struct {
 	Usage              UsageMetrics           `json:"usage"`
 	Cards              []RequestCardSummary   `json:"cards"`
 	Agents             []AgentGroupStats      `json:"agents"`
+	// Present says which result fields the saved report carries. It is filled
+	// by UnmarshalJSON; a report built in memory has none until set.
+	Present RequestPresence `json:"-"`
+}
+
+// RequestPresence says which result fields a saved request report carries.
+// A report may leave a field out, and its zero value is then not a
+// measurement. The loader accepts such reports; results read from a missing
+// field stay unknown.
+type RequestPresence struct {
+	// State: flow.state was exported.
+	State bool
+	// BlockedCount: live.counts.blocked_requests was exported. Without it an
+	// open request cannot be told apart from a blocked one.
+	BlockedCount bool
+	// OwnerHelp: the autonomy counters of owner help were exported.
+	OwnerHelp bool
+	// Reliability: the reliability counters of blocks and failures were exported.
+	Reliability bool
 }
 
 // CardMetricsReport mirrors store.CardMetricsReport.
@@ -669,9 +697,28 @@ func (c ReviewCounts) totals() ReviewOutcomeTotals {
 	}
 }
 
+// Results of the first round of the final review (RequestReviewView.FirstRound).
+const (
+	// FirstRoundPassed: round 1 passed.
+	FirstRoundPassed = "passed"
+	// FirstRoundNotPassed: round 1 failed with blocking findings.
+	FirstRoundNotPassed = "not_passed"
+	// FirstRoundNoVerdict: round 1 was degraded, errored or interrupted. Its
+	// retry is not code rework, so it counts as neither pass nor failure.
+	FirstRoundNoVerdict = "no_verdict"
+	// FirstRoundRunning: round 1 is pending or running.
+	FirstRoundRunning = "running"
+	// FirstRoundNone: the complete history has no rounds.
+	FirstRoundNone = "none"
+	// FirstRoundUnknown: the history is missing or round 1 is not in it.
+	FirstRoundUnknown = "unknown"
+)
+
 // RequestReviewView aggregates revmux review rounds for one request.
 type RequestReviewView struct {
-	RoundsRecorded  *int                 `json:"rounds_recorded"`
+	RoundsRecorded *int `json:"rounds_recorded"`
+	// FirstRound is the observed result of round 1 (FirstRound* constants).
+	FirstRound      string               `json:"first_round"`
 	RoundsKnown     bool                 `json:"rounds_known"`
 	RoundsComplete  bool                 `json:"rounds_complete"`
 	DetailsComplete bool                 `json:"details_complete"`
@@ -701,12 +748,16 @@ type ReworkCostAttribution struct {
 // RequestAnalysis represents one unified analyzed request (whether from full
 // `artelctl stats request` + `requests reviews` or compact summary input).
 type RequestAnalysis struct {
-	Key                   string                  `json:"key"`
-	RequestID             string                  `json:"request_id,omitempty"`
-	ProjectID             string                  `json:"project_id,omitempty"`
-	Label                 string                  `json:"label"`
-	SourceKind            string                  `json:"source_kind"`
-	Outcome               string                  `json:"outcome"`
+	Key        string `json:"key"`
+	RequestID  string `json:"request_id,omitempty"`
+	ProjectID  string `json:"project_id,omitempty"`
+	Label      string `json:"label"`
+	SourceKind string `json:"source_kind"`
+	Outcome    string `json:"outcome"`
+	// SnapshotOutcome is the state read from the exported fields of the
+	// selected snapshot alone. Outcome may come from an annotation of a
+	// bundle manifest; SnapshotOutcome never does. Section 5 reads it.
+	SnapshotOutcome       string                  `json:"snapshot_outcome"`
 	Window                *MetricsWindow          `json:"window"`
 	PeriodSlices          []PeriodSliceView       `json:"period_slices"`
 	LeadTimeMS            *int64                  `json:"lead_time_ms"`
@@ -732,7 +783,22 @@ type RequestAnalysis struct {
 	TransitionCount       int                     `json:"transition_count"`
 	ReturnTransitions     int                     `json:"return_transitions"`
 	TransitionsIncomplete bool                    `json:"transitions_incomplete,omitempty"`
-	Note                  string                  `json:"note,omitempty"`
+	// Models lists the agent groups that ran in this request.
+	Models []RequestModelGroup `json:"models"`
+	// ModelAttribution says whether a role ran several groups and whether the
+	// groups account for every turn (ModelAttribution* constants).
+	ModelAttribution string `json:"model_attribution"`
+	// ModelsCoverTurns is true when the turn counts of Models add up to the
+	// ACP turns of the request. A turn no group accounts for may have run
+	// on a model the export does not show.
+	ModelsCoverTurns bool `json:"models_cover_turns"`
+	// StateKnown, OwnerHelpKnown and BlocksFailuresKnown say whether the saved
+	// reports carried the fields that these request results are read from.
+	// A false flag makes the result unknown for this request, never zero.
+	StateKnown          bool   `json:"state_known"`
+	OwnerHelpKnown      bool   `json:"owner_help_known"`
+	BlocksFailuresKnown bool   `json:"blocks_failures_known"`
+	Note                string `json:"note,omitempty"`
 }
 
 // RoleSnapshot holds per-role figures for one request.
@@ -787,6 +853,55 @@ type RoleBreakdown struct {
 	Note                string              `json:"note,omitempty"`
 }
 
+// How the models of one request relate to its results (RequestAnalysis.ModelAttribution).
+const (
+	// ModelAttributionNoData: the request has no agent groups.
+	ModelAttributionNoData = "no_model_data"
+	// ModelAttributionSingle: every role that ran used one group, and the
+	// groups account for every turn of the request.
+	ModelAttributionSingle = "single_model_per_role"
+	// ModelAttributionShared: at least one role ran several groups.
+	ModelAttributionShared = "shared_role"
+	// ModelAttributionIncomplete: the groups do not account for every turn
+	// of the request, so a role that shows one group may have run others.
+	ModelAttributionIncomplete = "incomplete_coverage"
+)
+
+// Which saved report ties a model group to requests (ModelRequestOutcomes.Linkage).
+const (
+	ModelLinkageRequest = "stats_request"
+	ModelLinkageTask    = "stats_task"
+	ModelLinkageMixed   = "mixed"
+	// ModelLinkageScope: a project or agents slice without request identity.
+	ModelLinkageScope = "scope"
+)
+
+// Whether request results can be read next to one model group alone
+// (ModelRequestOutcomes.Attribution).
+const (
+	ModelOutcomesExclusive  = "exclusive"
+	ModelOutcomesSharedRole = "shared_role"
+	ModelOutcomesMixed      = "mixed"
+	// ModelOutcomesIncomplete: no linked request proves the group alone, and
+	// at least one has groups that do not account for every turn.
+	ModelOutcomesIncomplete  = "incomplete"
+	ModelOutcomesUnavailable = "unavailable"
+)
+
+// How total_tokens compares numerically with the separately reported token
+// counters of one group (ModelBreakdown.TotalComposition). The values compare
+// saved aggregates that are known for every turn. They observe numbers and
+// prove nothing about how an adapter defines its counters.
+const (
+	TotalCompositionUnknown = "unknown"
+	// TotalCompositionEqual: total equals the sum of the reported counters.
+	TotalCompositionEqual = "equal_to_reported_sum"
+	// TotalCompositionAbove: total exceeds the sum of the reported counters.
+	TotalCompositionAbove = "above_reported_sum"
+	// TotalCompositionBelow: the reported counters sum to more than total.
+	TotalCompositionBelow = "below_reported_sum"
+)
+
 // ModelBreakdown aggregates contribution by (role, adapter, profile_key, model, level).
 type ModelBreakdown struct {
 	Role            string             `json:"role"`
@@ -798,6 +913,111 @@ type ModelBreakdown struct {
 	Derived         DerivedTokens      `json:"derived"`
 	Effort          EffortMetric       `json:"effort"`
 	Reliability     ReliabilityMetrics `json:"reliability"`
+	// ReliabilityExported says whether every merged group carried the block
+	// and failure counters of its own turns. Without it the zeros of
+	// reliability are no measurement.
+	ReliabilityExported bool `json:"reliability_exported"`
+	// Requests links the spend above to the unique requests this group ran in
+	// and sums their observed results.
+	Requests ModelRequestOutcomes `json:"requests"`
+	// TotalComposition compares total_tokens numerically with the separately
+	// reported token counters (TotalComposition* constants). No token count is
+	// derived from it and it is not a statement about the adapter.
+	TotalComposition string `json:"total_composition"`
+}
+
+// RequestModelGroup is one (role, adapter, profile, model, level) group that
+// ran in one request, with its own spend inside that request.
+type RequestModelGroup struct {
+	Role            string       `json:"role"`
+	Adapter         string       `json:"adapter"`
+	ProfileKey      string       `json:"profile_key"`
+	ConfiguredModel string       `json:"configured_model"`
+	ConfiguredLevel string       `json:"configured_level"`
+	ACPTurns        int          `json:"acp_turns"`
+	Usage           UsageMetrics `json:"usage"`
+	// SharedRole is true when another group also ran in the same role of this
+	// request: the request results then belong to neither group alone. False
+	// alone proves nothing where ModelsCoverTurns of the request is false.
+	SharedRole bool `json:"shared_role"`
+}
+
+// ModelRequestOutcomes links one model group to the unique requests it ran in
+// and sums their observed results. A request result belongs to the whole
+// request: it is counted for every group that ran in that request and is never
+// divided between groups or roles. Each result keeps its own availability, and
+// a result of a request that was not exported stays unknown rather than zero.
+//
+// The three request counts partition Count. SharedRoleRequests keep the joint
+// participation that the saved groups show. A group seen alone in its role is
+// exclusive only where the groups account for every turn of the request;
+// otherwise its requests count under IncompleteCoverageRequests, because a
+// model the export does not show may have run in the same role.
+type ModelRequestOutcomes struct {
+	// Known is false for a group of a project or agents slice that has no
+	// request identity; Count and all results are then unavailable.
+	Known                      bool   `json:"known"`
+	Count                      int    `json:"count"`
+	Linkage                    string `json:"linkage"`
+	SharedRoleRequests         int    `json:"shared_role_requests"`
+	ExclusiveRoleRequests      int    `json:"exclusive_role_requests"`
+	IncompleteCoverageRequests int    `json:"incomplete_coverage_requests"`
+	Attribution                string `json:"attribution"`
+	// StateKnownRequests counts linked requests whose Artel state was exported.
+	StateKnownRequests int                   `json:"state_known_requests"`
+	ClosedRequests     int                   `json:"closed_requests"`
+	BlockedRequests    int                   `json:"blocked_requests"`
+	OtherRequests      int                   `json:"other_requests"`
+	FirstRound         FirstRoundCounts      `json:"final_review_first_round"`
+	Rounds             OutcomeTotal          `json:"revmux_rounds"`
+	Returns            OutcomeTotal          `json:"card_returns"`
+	OwnerHelp          OwnerHelpOutcome      `json:"owner_help"`
+	BlocksFailures     BlocksFailuresOutcome `json:"blocks_failures"`
+}
+
+// FirstRoundCounts classifies the linked requests by the result of round 1 of
+// their final review (FirstRound* constants).
+type FirstRoundCounts struct {
+	Passed    int `json:"passed"`
+	NotPassed int `json:"not_passed"`
+	NoVerdict int `json:"no_verdict"`
+	Running   int `json:"running"`
+	None      int `json:"none"`
+	Unknown   int `json:"unknown"`
+}
+
+// OutcomeTotal sums one request-level counter over the linked requests where
+// it is known. Total is null when it is known for none of them.
+type OutcomeTotal struct {
+	KnownRequests int  `json:"known_requests"`
+	Total         *int `json:"total"`
+	// Complete is true only when every linked request reported the counter
+	// with a complete history.
+	Complete bool `json:"complete"`
+}
+
+// OwnerHelpOutcome counts recorded owner involvement in the linked requests:
+// answered owner decisions and owner-authored channel messages. No recorded
+// help does not prove that no human took part.
+type OwnerHelpOutcome struct {
+	KnownRequests       int `json:"known_requests"`
+	HelpedRequests      int `json:"helped_requests"`
+	DecisionsAnswered   int `json:"owner_decisions_answered"`
+	OwnerMessages       int `json:"owner_messages"`
+	ConfirmedRecoveries int `json:"confirmed_operational_recoveries"`
+}
+
+// BlocksFailuresOutcome counts, over the linked requests, the requests and
+// turns of any role with a recorded block (a blocked turn or a blocked request
+// at the snapshot) or failure (stalled, failed start, timeout, interruption).
+// They belong to the request and are not assigned to this group.
+type BlocksFailuresOutcome struct {
+	KnownRequests      int `json:"known_requests"`
+	BlockedRequests    int `json:"blocked_requests"`
+	FailedRequests     int `json:"failed_requests"`
+	BlockedTurns       int `json:"blocked_turns"`
+	FailedTurns        int `json:"failed_turns"`
+	IncompleteRequests int `json:"incomplete_requests"`
 }
 
 // StageSummary aggregates card stage time across analyzed requests.

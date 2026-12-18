@@ -87,6 +87,7 @@ func renderReport(report *AnalysisReport, md bool) string {
 	writeRequestsSection(&b, report, md)
 	writeRolesSection(&b, report, md)
 	writeModelsSection(&b, report, md)
+	writeModelOutcomesSection(&b, report, md)
 	writeStagesAndReviewsSection(&b, report, md)
 	writeCohortSection(&b, report, md)
 	writeCompletenessSection(&b, report, md)
@@ -196,6 +197,58 @@ func writeRequestsMarkdown(b *strings.Builder, report *AnalysisReport) {
 			formatOptionalPercent(r.DevTokenShare), escapeMDCell(formatCostInline(r.Usage.Cost)))
 	}
 	writeTotalsMarkdownRow(b, report)
+	writeRequestModelsMarkdown(b, report)
+}
+
+// writeRequestModelsMarkdown lists the model groups of each request by role,
+// so a role that ran several models is visible for that request.
+func writeRequestModelsMarkdown(b *strings.Builder, report *AnalysisReport) {
+	listed := false
+	for _, r := range report.Requests {
+		if len(r.Models) > 0 {
+			listed = true
+			break
+		}
+	}
+	if !listed {
+		return
+	}
+	fmt.Fprintln(b, "\nМодели по ролям в каждом запросе (итоги запроса относятся ко всем его моделям):")
+	fmt.Fprintln(b)
+	fmt.Fprintln(b, "| Запрос | Роль | Модель · адаптер · профиль · уровень (ходов) | Моделей в роли |")
+	fmt.Fprintln(b, "| --- | --- | --- | --- |")
+	for _, r := range report.Requests {
+		for start := 0; start < len(r.Models); {
+			end := start
+			for end < len(r.Models) && r.Models[end].Role == r.Models[start].Role {
+				end++
+			}
+			groups := make([]string, 0, end-start)
+			for _, m := range r.Models[start:end] {
+				groups = append(groups, fmt.Sprintf("%s (%d)", modelLabel(m.ConfiguredModel, m.Adapter, m.ProfileKey, m.ConfiguredLevel), m.ACPTurns))
+			}
+			fmt.Fprintf(b, "| %s | %s | %s | %s |\n", escapeMDCell(r.Label), roleLabelRU(r.Models[start].Role),
+				escapeMDCell(strings.Join(groups, "; ")), requestRoleModelsLabel(len(groups), r.ModelsCoverTurns))
+			start = end
+		}
+	}
+}
+
+// requestRoleModelsLabel says how many models a role shows in a request. A
+// turn that no group accounts for may have run on a model the export does
+// not show, so one group is called one only where the groups cover the turns.
+func requestRoleModelsLabel(groups int, coverTurns bool) string {
+	several := "несколько: итоги не относятся к одной модели"
+	switch {
+	case groups > 1 && coverTurns:
+		return several
+	case groups > 1:
+		return several + "; группы покрывают не все ходы запроса"
+	case coverTurns:
+		return "одна"
+	default:
+		return "одна наблюдаемая; группы покрывают не все ходы запроса"
+	}
 }
 
 func writeTotalsMarkdownRow(b *strings.Builder, report *AnalysisReport) {
@@ -418,6 +471,18 @@ func writeRequestTextBlock(b *strings.Builder, r RequestAnalysis) {
 		devRoleText = fmt.Sprintf("%s (%s/ход, доля %s)", formatCounterShort(r.Developer.Usage.TotalTokens), formatOptionalFloat(r.Developer.Derived.AvgTotalTokensPerTurn, 0), formatOptionalPercent(r.DevTokenShare))
 	}
 	fmt.Fprintf(b, "  роли: коорд.=%s | разраб.=%s\n", coordRoleText, devRoleText)
+	if line := formatRequestModelsText(r); line != "" {
+		fmt.Fprintf(b, "  модели: %s\n", line)
+	}
+	// A result the reports left out reads «нет данных» for this request
+	// wherever its models are compared; say so where the request is described.
+	// Only a request report can leave these fields out: cards and summaries
+	// never had them.
+	if r.SourceKind == "stats_request" {
+		if missing := unexportedResults(r); missing != "" {
+			fmt.Fprintf(b, "  не выгружено: %s\n", missing)
+		}
+	}
 	if r.Effort != nil || r.Waits != nil {
 		fmt.Fprintf(b, "  время: lead_time=%s, активная работа(effort)=%s (коорд.=%s, разраб.=%s), ожидания людей=%s (owner=%s, blocked=%s, пересечение=%s)\n",
 			formatOptionalDurationMS(r.LeadTimeMS), formatEffortPtr(r.Effort),
@@ -549,7 +614,7 @@ func writeModelsSection(b *strings.Builder, report *AnalysisReport, md bool) {
 				roleLabelRU(m.Role), escapeMDCell(m.Adapter), escapeMDCell(m.ConfiguredModel), escapeMDCell(m.ConfiguredLevel),
 				m.Usage.ACPTurns, m.Reliability.SetupOnlyAttempts, m.Reliability.PromptedTurns,
 				formatCounterShort(m.Usage.ModelCalls), formatCounterShort(m.Usage.TotalTokens), cachedCell,
-				formatOptionalDurationMS(m.Effort.TotalMS), escapeMDCell(formatCostInline(m.Usage.Cost)))
+				escapeMDCell(formatEffortDuration(m.Effort)), escapeMDCell(formatCostInline(m.Usage.Cost)))
 		}
 		return
 	}
@@ -559,7 +624,434 @@ func writeModelsSection(b *strings.Builder, report *AnalysisReport, md bool) {
 			sanitizeInline(m.ProfileKey), m.Usage.ACPTurns, m.Reliability.SetupOnlyAttempts, m.Reliability.PromptedTurns,
 			formatCounterShort(m.Usage.ModelCalls), formatCounterShort(m.Usage.TotalTokens),
 			formatCounterShort(m.Usage.CachedReadTokens), formatOptionalPercent(m.Derived.CachedReadShareOfTotal),
-			formatOptionalDurationMS(m.Effort.TotalMS), formatCostInline(m.Usage.Cost))
+			sanitizeInline(formatEffortDuration(m.Effort)), formatCostInline(m.Usage.Cost))
+	}
+}
+
+const modelOutcomesIntro = "Сравнение проводится только внутри роли и не является рейтингом. Число без пометки известно по всем ходам группы; «неполн. k/n» — счётчик передан на k из n ходов; «покр. неизв.» — число ходов, сообщивших значение, неизвестно; «нет данных» — счётчик не передан ни на одном ходу, это не ноль. total_tokens адаптер передаёт как есть, и его состав различается у адаптеров: чтение и запись кеша показаны отдельно и к total не прибавляются. Разность total − cached_read (derived.non_cached_read_remainder) — арифметическая разность двух сохранённых счётчиков, а не некешированный ввод и не стоимость. Стоимость приведена только там, где адаптер её передал, по каждой валюте отдельно."
+
+const modelOutcomesCaveat = "Исходы относятся к запросу целиком. Они показаны для каждой группы, которая работала в запросе, и не делятся между моделями и ролями, поэтому суммы нескольких групп одной роли пересекаются. Отсутствие записей о помощи владельца не доказывает отсутствие участия человека."
+
+type modelRoleScope struct {
+	requests, shared, uncovered, groups int
+}
+
+// modelRoleScopes counts per role the requests where the role ran, the ones
+// where it ran several model groups, the ones whose groups do not account
+// for every turn, and the groups of the dataset.
+func modelRoleScopes(report *AnalysisReport) map[string]modelRoleScope {
+	scopes := make(map[string]modelRoleScope)
+	for _, r := range report.Requests {
+		seen := make(map[string]bool, len(r.Models))
+		for _, m := range r.Models {
+			sc := scopes[m.Role]
+			if !seen[m.Role] {
+				seen[m.Role] = true
+				sc.requests++
+				if m.SharedRole {
+					sc.shared++
+				}
+				if !r.ModelsCoverTurns {
+					sc.uncovered++
+				}
+			}
+			scopes[m.Role] = sc
+		}
+	}
+	for _, m := range report.Models {
+		sc := scopes[m.Role]
+		sc.groups++
+		scopes[m.Role] = sc
+	}
+	return scopes
+}
+
+// modelOutcomeRoles lists the roles in the order the sorted models introduce them.
+func modelOutcomeRoles(models []ModelBreakdown) []string {
+	var roles []string
+	seen := make(map[string]bool)
+	for _, m := range models {
+		if !seen[m.Role] {
+			seen[m.Role] = true
+			roles = append(roles, m.Role)
+		}
+	}
+	return roles
+}
+
+func modelLabel(model, adapter, profile, level string) string {
+	return strings.Join([]string{model, adapter, profile, level}, " · ")
+}
+
+func formatModelRoleHeader(role string, sc modelRoleScope) string {
+	requests := "нет данных"
+	if sc.requests > 0 {
+		requests = strconv.Itoa(sc.requests)
+		if sc.shared > 0 {
+			requests += fmt.Sprintf(", из них с несколькими моделями в роли: %d", sc.shared)
+		}
+		if sc.uncovered > 0 {
+			requests += fmt.Sprintf(", с неполным покрытием ходов группами: %d", sc.uncovered)
+		}
+	}
+	return fmt.Sprintf("Роль: %s — запросов: %s, групп: %d", roleLabelRU(role), requests, sc.groups)
+}
+
+// formatModelRequestCount states the unique requests of a group and why their
+// results may belong to more than this model.
+func formatModelRequestCount(ro ModelRequestOutcomes) string {
+	if !ro.Known {
+		return "нет данных"
+	}
+	var notes []string
+	if ro.SharedRoleRequests > 0 {
+		notes = append(notes, fmt.Sprintf("в %d — с другой моделью роли", ro.SharedRoleRequests))
+	}
+	if ro.IncompleteCoverageRequests > 0 {
+		notes = append(notes, fmt.Sprintf("в %d — группы не покрывают все ходы", ro.IncompleteCoverageRequests))
+	}
+	if len(notes) == 0 {
+		return strconv.Itoa(ro.Count)
+	}
+	return fmt.Sprintf("%d (%s)", ro.Count, strings.Join(notes, ", "))
+}
+
+// formatKnownSuffix marks a result that was exported for only some requests.
+func formatKnownSuffix(known, count int) string {
+	if known >= count {
+		return ""
+	}
+	return fmt.Sprintf(" (известно по %d из %d запр.)", known, count)
+}
+
+func formatModelStateCounts(ro ModelRequestOutcomes) string {
+	if ro.StateKnownRequests == 0 {
+		return "нет данных"
+	}
+	return fmt.Sprintf("закрыт: %d, блокировка: %d, прочие: %d%s",
+		ro.ClosedRequests, ro.BlockedRequests, ro.OtherRequests, formatKnownSuffix(ro.StateKnownRequests, ro.Count))
+}
+
+func formatFirstRoundCounts(ro ModelRequestOutcomes) string {
+	c := ro.FirstRound
+	if c.Passed+c.NotPassed+c.NoVerdict+c.Running+c.None == 0 {
+		return "нет данных"
+	}
+	parts := []string{
+		fmt.Sprintf("прошло: %d", c.Passed),
+		fmt.Sprintf("не прошло: %d", c.NotPassed),
+	}
+	if c.NoVerdict > 0 {
+		parts = append(parts, fmt.Sprintf("без вердикта (деградация, сбой или прерывание ревью): %d", c.NoVerdict))
+	}
+	if c.Running > 0 {
+		parts = append(parts, fmt.Sprintf("ещё идёт: %d", c.Running))
+	}
+	if c.None > 0 {
+		parts = append(parts, fmt.Sprintf("без раундов ревью: %d", c.None))
+	}
+	return strings.Join(append(parts, fmt.Sprintf("нет данных: %d", c.Unknown)), ", ")
+}
+
+func formatOutcomeTotal(t OutcomeTotal, count int) string {
+	if t.KnownRequests == 0 || t.Total == nil {
+		return "нет данных"
+	}
+	s := strconv.Itoa(*t.Total)
+	switch {
+	case t.KnownRequests < count:
+		s += fmt.Sprintf(" (по %d из %d запр.)", t.KnownRequests, count)
+	case !t.Complete:
+		s += " (неполн.)"
+	}
+	return s
+}
+
+func formatOwnerHelpOutcome(o OwnerHelpOutcome, count int) string {
+	if o.KnownRequests == 0 {
+		return "нет данных"
+	}
+	return fmt.Sprintf("в %d из %d запр. (решения владельца: %d, сообщения владельца: %d)%s",
+		o.HelpedRequests, o.KnownRequests, o.DecisionsAnswered, o.OwnerMessages, formatKnownSuffix(o.KnownRequests, count))
+}
+
+// formatBlocksFailures separates the blocks and failures of the touched
+// requests from those of the turns of this group alone. Each part is shown
+// on its own evidence: the counters of the group's own turns do not depend on
+// what the request reports carried, and the other way round.
+func formatBlocksFailures(m ModelBreakdown) string {
+	if !m.Requests.Known {
+		return "нет данных"
+	}
+	bf := m.Requests.BlocksFailures
+	request := ""
+	if bf.KnownRequests > 0 {
+		request = fmt.Sprintf("запросов с блокировками: %d, со сбоями: %d%s", bf.BlockedRequests, bf.FailedRequests, formatKnownSuffix(bf.KnownRequests, m.Requests.Count))
+		if bf.IncompleteRequests > 0 {
+			request += fmt.Sprintf(" (в %d запр. исходы части ходов неизвестны)", bf.IncompleteRequests)
+		}
+		request += fmt.Sprintf("; ходов всех ролей этих запросов: блокировки: %d, сбои: %d", bf.BlockedTurns, bf.FailedTurns)
+	}
+	own := ""
+	if m.ReliabilityExported {
+		own = fmt.Sprintf("собственных ходов группы: блокировки: %d, сбои: %d", m.Reliability.BlockedTurns, failedTurns(m.Reliability))
+		if m.Reliability.OutcomesIncomplete {
+			own += " (исходы части ходов неизвестны)"
+		}
+	}
+	switch {
+	case request == "" && own == "":
+		return "нет данных"
+	case request == "":
+		return "запросов с блокировками: нет данных; " + own
+	case own == "":
+		return request + "; собственных ходов группы: нет данных"
+	default:
+		return request + "; " + own
+	}
+}
+
+func formatModelOutcomeAttribution(ro ModelRequestOutcomes) string {
+	switch ro.Attribution {
+	case ModelOutcomesExclusive:
+		return "по одной модели на роль в каждом запросе"
+	case ModelOutcomesSharedRole:
+		return "в каждом запросе роль работала с несколькими моделями: итоги не относятся к одной модели"
+	case ModelOutcomesIncomplete:
+		return fmt.Sprintf("единственность модели не доказана: %s; итоги не относятся к одной модели", attributionReasons(ro))
+	case ModelOutcomesMixed:
+		return fmt.Sprintf("%s: итоги этих запросов не относятся к одной модели", attributionReasons(ro))
+	default:
+		return "нет данных"
+	}
+}
+
+// attributionReasons lists, over the linked requests, the two observations
+// that keep their results from belonging to this model alone.
+func attributionReasons(ro ModelRequestOutcomes) string {
+	var reasons []string
+	if ro.SharedRoleRequests > 0 {
+		reasons = append(reasons, fmt.Sprintf("в %d из %d запр. роль работала с несколькими моделями", ro.SharedRoleRequests, ro.Count))
+	}
+	if ro.IncompleteCoverageRequests > 0 {
+		reasons = append(reasons, fmt.Sprintf("в %d из %d запр. группы агентов не покрывают все ходы", ro.IncompleteCoverageRequests, ro.Count))
+	}
+	return strings.Join(reasons, ", ")
+}
+
+// formatTotalComposition words the numeric comparison of total_tokens with
+// the separately reported counters. It states what the saved numbers show and
+// leaves open how the adapter defines its counters.
+func formatTotalComposition(m ModelBreakdown) string {
+	counters, ok := reportedTotalCounters(m.Usage)
+	if !ok {
+		return "не проверено: total или отдельные счётчики известны не по всем ходам либо переполнены"
+	}
+	if len(counters) == 0 {
+		return "не с чем сравнить: отдельные счётчики токенов не переданы"
+	}
+	labels := make([]string, 0, len(counters))
+	for _, c := range counters {
+		labels = append(labels, c.label)
+	}
+	list := strings.Join(labels, ", ")
+	switch m.TotalComposition {
+	case TotalCompositionEqual:
+		return fmt.Sprintf("total численно равен сумме переданных счётчиков (%s); это наблюдение над сохранёнными числами, а не описание состава total у адаптера", list)
+	case TotalCompositionAbove:
+		return fmt.Sprintf("total численно больше суммы переданных счётчиков (%s): чем образована остальная часть, из выгрузки не видно", list)
+	case TotalCompositionBelow:
+		return fmt.Sprintf("сумма переданных счётчиков (%s) численно больше total: счётчики могут пересекаться, складывать их нельзя", list)
+	default:
+		return "не проверено: сумма счётчиков выходит за пределы диапазона"
+	}
+}
+
+// formatEffortDuration renders the summed duration of turns and marks it
+// where it is known for only some of them: with the count of turns where the
+// merges kept both counts, otherwise as a fact without a denominator.
+func formatEffortDuration(e EffortMetric) string {
+	s := formatOptionalDurationMS(e.TotalMS)
+	if e.TotalMS == nil {
+		return s
+	}
+	known, unknown := intPtrVal(e.KnownDurationTurns), intPtrVal(e.UnknownDurationTurns)
+	switch {
+	case unknown > 0 && e.KnownDurationTurns != nil:
+		s += fmt.Sprintf(" (известно для %d из %d ходов)", known, known+unknown)
+	case e.DurationIncomplete || unknown > 0:
+		// The counts were cleared by a merge, or a report stated
+		// milliseconds without them: the fact stays, no share is derived.
+		s += " (известно не для всех ходов)"
+	}
+	return s
+}
+
+// formatModelActiveTime adds the overlap-free duration only where it is known:
+// it is not derived when a group spans several requests.
+func formatModelActiveTime(e EffortMetric) string {
+	s := formatEffortDuration(e)
+	if e.TotalMS != nil && e.WallClockActiveMS != nil {
+		s += fmt.Sprintf(" (без пересечений: %s)", formatDurationMS(*e.WallClockActiveMS))
+	}
+	return s
+}
+
+// formatRequestModelsText names the models of one request for the text block
+// of section 2. Every label comes from the saved report and is sanitized.
+func formatRequestModelsText(r RequestAnalysis) string {
+	if len(r.Models) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(r.Models))
+	covered := 0
+	for _, m := range r.Models {
+		covered += m.ACPTurns
+		parts = append(parts, fmt.Sprintf("%s — %s (ходов: %d)",
+			roleLabelRU(m.Role), sanitizeInline(modelLabel(m.ConfiguredModel, m.Adapter, m.ProfileKey, m.ConfiguredLevel)), m.ACPTurns))
+	}
+	notes := []string{requestModelAttributionLabel(r)}
+	if !r.ModelsCoverTurns {
+		notes = append(notes, requestGroupCoverageLabel(r, covered))
+	}
+	return strings.Join(parts, "; ") + ". " + strings.Join(notes, " ")
+}
+
+func requestModelAttributionLabel(r RequestAnalysis) string {
+	switch r.ModelAttribution {
+	case ModelAttributionShared:
+		return "В роли работало несколько моделей: итоги запроса относятся ко всем им и не приписываются одной."
+	case ModelAttributionIncomplete:
+		return "Единственность модели не доказана: итоги запроса могут относиться и к модели, которой нет в выгрузке."
+	default:
+		return "По одной модели на роль."
+	}
+}
+
+// requestGroupCoverageLabel says why the groups of a request do not account
+// for every turn: turns without a group, or only the cards of the request.
+func requestGroupCoverageLabel(r RequestAnalysis, covered int) string {
+	if r.SourceKind == "stats_request" && r.ACPTurns != nil {
+		return fmt.Sprintf("Группы агентов покрывают %d из %d ходов запроса.", covered, *r.ACPTurns)
+	}
+	return "Группы известны только по выгруженным карточкам: ходы остальной части запроса неизвестны."
+}
+
+// unexportedResults names the request results whose source fields the saved
+// reports did not carry.
+func unexportedResults(r RequestAnalysis) string {
+	var missing []string
+	if !r.StateKnown {
+		missing = append(missing, "состояние запроса (flow.state, для открытого запроса — live.counts.blocked_requests)")
+	}
+	if !r.OwnerHelpKnown {
+		missing = append(missing, "помощь владельца")
+	}
+	if !r.BlocksFailuresKnown {
+		missing = append(missing, "блокировки и сбои")
+	}
+	return strings.Join(missing, ", ")
+}
+
+func writeModelOutcomesSection(b *strings.Builder, report *AnalysisReport, md bool) {
+	writeSectionHeading(b, "5. Расход и результаты моделей по ролям", md)
+	if report.Totals.UnaggregatedReason != "" {
+		fmt.Fprintf(b, "%s\n", sanitizeInline(report.Totals.UnaggregatedReason))
+		return
+	}
+	if len(report.Models) == 0 {
+		fmt.Fprintln(b, "Нет данных о моделях: в переданных файлах отсутствует раздел agents.")
+		return
+	}
+	fmt.Fprintf(b, "%s\n", sanitizeInline(modelOutcomesIntro))
+	if md {
+		fmt.Fprintln(b)
+	}
+	scopes := modelRoleScopes(report)
+	for _, role := range modelOutcomeRoles(report.Models) {
+		header := formatModelRoleHeader(role, scopes[role])
+		if md {
+			fmt.Fprintf(b, "**%s**\n\n", sanitizeInline(header))
+			writeModelSpendMarkdown(b, report, role)
+			fmt.Fprintln(b)
+			writeModelResultsMarkdown(b, report, role)
+			fmt.Fprintln(b)
+			continue
+		}
+		fmt.Fprintf(b, "%s\n", sanitizeInline(header))
+		for _, m := range report.Models {
+			if m.Role == role {
+				writeModelOutcomeTextBlock(b, m)
+			}
+		}
+	}
+	fmt.Fprintf(b, "\n%s\n", sanitizeInline(modelOutcomesCaveat))
+}
+
+func writeModelOutcomeTextBlock(b *strings.Builder, m ModelBreakdown) {
+	fmt.Fprintf(b, "- %s\n", sanitizeInline(modelLabel(m.ConfiguredModel, m.Adapter, m.ProfileKey, m.ConfiguredLevel)))
+	fmt.Fprintf(b, "    запросов: %s, ходов: %d, активное время: %s\n",
+		formatModelRequestCount(m.Requests), m.Usage.ACPTurns, formatModelActiveTime(m.Effort))
+	fmt.Fprintf(b, "    input: %s, output: %s, чтение кеша: %s, запись кеша: %s, thought: %s, total: %s, model_calls: %s\n",
+		formatCounterShort(m.Usage.InputTokens), formatCounterShort(m.Usage.OutputTokens), formatCachedReadCell(m),
+		formatCounterShort(m.Usage.CachedWriteTokens), formatCounterShort(m.Usage.ThoughtTokens),
+		formatCounterShort(m.Usage.TotalTokens), formatCounterShort(m.Usage.ModelCalls))
+	fmt.Fprintf(b, "    стоимость: %s\n", formatCostInline(m.Usage.Cost))
+	fmt.Fprintf(b, "    total и счётчики: %s\n", sanitizeInline(formatTotalComposition(m)))
+	ro := m.Requests
+	if !ro.Known {
+		fmt.Fprintln(b, "    исходы запросов: нет данных — группа взята из проектного среза или среза stats agents без привязки к запросам")
+		return
+	}
+	fmt.Fprintf(b, "    исходы тех же запросов (%d): %s\n", ro.Count, formatModelStateCounts(ro))
+	fmt.Fprintf(b, "    итоговое ревью с 1-го раунда: %s\n", formatFirstRoundCounts(ro))
+	fmt.Fprintf(b, "    раунды revmux: %s, возвраты карточек: %s\n", formatOutcomeTotal(ro.Rounds, ro.Count), formatOutcomeTotal(ro.Returns, ro.Count))
+	fmt.Fprintf(b, "    помощь владельца: %s\n", formatOwnerHelpOutcome(ro.OwnerHelp, ro.Count))
+	fmt.Fprintf(b, "    блокировки и сбои: %s\n", formatBlocksFailures(m))
+	fmt.Fprintf(b, "    атрибуция итогов: %s\n", formatModelOutcomeAttribution(ro))
+}
+
+func formatCachedReadCell(m ModelBreakdown) string {
+	s := formatCounterShort(m.Usage.CachedReadTokens)
+	if m.Derived.CachedReadShareOfTotal != nil {
+		s += fmt.Sprintf(" (%.2f%% от total)", 100**m.Derived.CachedReadShareOfTotal)
+	}
+	return s
+}
+
+func writeModelSpendMarkdown(b *strings.Builder, report *AnalysisReport, role string) {
+	fmt.Fprintln(b, "| Модель · адаптер · профиль · уровень | Запросов | Ходы | Активное время | input | output | Чтение кеша | Запись кеша | thought | total | Стоимость | Total и счётчики |")
+	fmt.Fprintln(b, "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |")
+	for _, m := range report.Models {
+		if m.Role != role {
+			continue
+		}
+		fmt.Fprintf(b, "| %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			escapeMDCell(modelLabel(m.ConfiguredModel, m.Adapter, m.ProfileKey, m.ConfiguredLevel)),
+			escapeMDCell(formatModelRequestCount(m.Requests)), m.Usage.ACPTurns, escapeMDCell(formatModelActiveTime(m.Effort)),
+			formatCounterShort(m.Usage.InputTokens), formatCounterShort(m.Usage.OutputTokens), escapeMDCell(formatCachedReadCell(m)),
+			formatCounterShort(m.Usage.CachedWriteTokens), formatCounterShort(m.Usage.ThoughtTokens), formatCounterShort(m.Usage.TotalTokens),
+			escapeMDCell(formatCostInline(m.Usage.Cost)), escapeMDCell(formatTotalComposition(m)))
+	}
+}
+
+func writeModelResultsMarkdown(b *strings.Builder, report *AnalysisReport, role string) {
+	fmt.Fprintln(b, "| Модель · адаптер · профиль · уровень | Запросов | Исход запроса | Итоговое ревью с 1-го раунда | Раунды revmux | Возвраты карточек | Помощь владельца | Блокировки и сбои | Атрибуция итогов |")
+	fmt.Fprintln(b, "| --- | --- | --- | --- | ---: | ---: | --- | --- | --- |")
+	for _, m := range report.Models {
+		if m.Role != role {
+			continue
+		}
+		label := escapeMDCell(modelLabel(m.ConfiguredModel, m.Adapter, m.ProfileKey, m.ConfiguredLevel))
+		if !m.Requests.Known {
+			fmt.Fprintf(b, "| %s | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных | нет данных: группа без привязки к запросам |\n", label)
+			continue
+		}
+		ro := m.Requests
+		fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", label,
+			escapeMDCell(formatModelRequestCount(ro)), escapeMDCell(formatModelStateCounts(ro)), escapeMDCell(formatFirstRoundCounts(ro)),
+			escapeMDCell(formatOutcomeTotal(ro.Rounds, ro.Count)), escapeMDCell(formatOutcomeTotal(ro.Returns, ro.Count)),
+			escapeMDCell(formatOwnerHelpOutcome(ro.OwnerHelp, ro.Count)), escapeMDCell(formatBlocksFailures(m)), escapeMDCell(formatModelOutcomeAttribution(ro)))
 	}
 }
 
@@ -582,7 +1074,7 @@ func formatReviewSummaryHeader(rs AggregateReviewView, totalReqs int) string {
 }
 
 func writeStagesAndReviewsSection(b *strings.Builder, report *AnalysisReport, md bool) {
-	writeSectionHeading(b, "5. Этапы, возвраты, длительность раундов revmux и расходы на исправления", md)
+	writeSectionHeading(b, "6. Этапы, возвраты, длительность раундов revmux и расходы на исправления", md)
 	if len(report.Stages) > 0 {
 		fmt.Fprintln(b, "Этапы карточек (card_stage_time):")
 		for _, st := range report.Stages {
@@ -673,7 +1165,7 @@ func writeCohortSection(b *strings.Builder, report *AnalysisReport, md bool) {
 	if report.CohortCompare == nil {
 		return
 	}
-	writeSectionHeading(b, "6. Сравнение когорт: закрытые за 1 раунд vs многораундовые/блокировка", md)
+	writeSectionHeading(b, "7. Сравнение когорт: закрытые за 1 раунд vs многораундовые/блокировка", md)
 	cohorts := []CohortStats{report.CohortCompare.SingleRoundClosed, report.CohortCompare.MultiRoundBlocked}
 	if report.CohortCompare.Other != nil {
 		cohorts = append(cohorts, *report.CohortCompare.Other)
@@ -703,7 +1195,7 @@ func writeCohortSection(b *strings.Builder, report *AnalysisReport, md bool) {
 }
 
 func writeCompletenessSection(b *strings.Builder, report *AnalysisReport, md bool) {
-	writeSectionHeading(b, "7. Полнота данных, неизвестные величины и пробелы атрибуции", md)
+	writeSectionHeading(b, "8. Полнота данных, неизвестные величины и пробелы атрибуции", md)
 	c := report.Completeness
 	tot := report.Totals
 	scope := report.Scope.UsageSourceScope
@@ -744,17 +1236,17 @@ func writeCompletenessSection(b *strings.Builder, report *AnalysisReport, md boo
 }
 
 func writeInsightsSection(b *strings.Builder, report *AnalysisReport, md bool) {
-	writeSectionHeading(b, "8. Подтверждённые наблюдения (факты)", md)
+	writeSectionHeading(b, "9. Подтверждённые наблюдения (факты)", md)
 	for _, o := range report.Observations {
 		fmt.Fprintf(b, "- %s\n", sanitizeInline(o))
 	}
 
-	writeSectionHeading(b, "9. Гипотезы (требуют проверки на данных)", md)
+	writeSectionHeading(b, "10. Гипотезы (требуют проверки на данных)", md)
 	for _, h := range report.Hypotheses {
 		fmt.Fprintf(b, "- %s\n", sanitizeInline(h))
 	}
 
-	writeSectionHeading(b, "10. Рекомендуемые оптимизации и критерии эксперимента (без автоизменений)", md)
+	writeSectionHeading(b, "11. Рекомендуемые оптимизации и критерии эксперимента (без автоизменений)", md)
 	for _, rec := range report.Recommendations {
 		fmt.Fprintf(b, "%d. **%s**\n", rec.Priority, sanitizeInline(rec.Title))
 		fmt.Fprintf(b, "   - Основание: %s\n", sanitizeInline(rec.Rationale))
@@ -869,6 +1361,9 @@ func formatOptionalPercent(p *float64) string {
 }
 
 func formatCounterShort(c UsageCounter) string {
+	if c.CoverageUnknown && (c.Overflow || c.Total == nil) {
+		return counterCoverageString(c)
+	}
 	if c.Overflow {
 		return fmt.Sprintf("переполнение (%d/%d)", c.ReportedTurns, c.TotalTurns)
 	}
