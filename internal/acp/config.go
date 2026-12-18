@@ -97,10 +97,14 @@ type DeliveryChecksConfig struct {
 	Checks         map[string]DeliveryCheck `json:"checks"`
 }
 
+type rawDeliveryCheck struct {
+	Command []json.RawMessage `json:"command"`
+}
+
 type rawDeliveryChecksConfig struct {
-	Default        string                   `json:"default"`
-	TimeoutSeconds json.RawMessage          `json:"timeout_seconds,omitempty"`
-	Checks         map[string]DeliveryCheck `json:"checks"`
+	Default        string                      `json:"default"`
+	TimeoutSeconds json.RawMessage             `json:"timeout_seconds,omitempty"`
+	Checks         map[string]rawDeliveryCheck `json:"checks"`
 }
 
 type Project struct {
@@ -161,11 +165,13 @@ func ValidDeliveryCheckName(name string) bool {
 	return safeIdentifierSegment(name)
 }
 
-func validDeliveryCheckCommand(command []string) bool {
+// ValidDeliveryCheckCommand reports whether command is a non-empty fixed
+// argument vector whose executable is a clean absolute non-magic-link path.
+func ValidDeliveryCheckCommand(command []string) bool {
 	if len(command) == 0 || len(command) > MaxDeliveryCheckArgs {
 		return false
 	}
-	if !absolute(command[0]) || command[0] == "/" {
+	if !absolute(command[0]) || command[0] == "/" || isProcessMagicLinkPath(command[0]) {
 		return false
 	}
 	for _, arg := range command {
@@ -174,6 +180,34 @@ func validDeliveryCheckCommand(command []string) bool {
 		}
 	}
 	return true
+}
+
+func isProcessMagicLinkPath(path string) bool {
+	clean := filepath.Clean(path)
+	return clean == "/proc" || strings.HasPrefix(clean, "/proc/") ||
+		clean == "/dev/fd" || strings.HasPrefix(clean, "/dev/fd/")
+}
+
+func decodeDeliveryCheckCommand(rawArgs []json.RawMessage) ([]string, error) {
+	if len(rawArgs) == 0 || len(rawArgs) > MaxDeliveryCheckArgs {
+		return nil, errors.New("invalid ACP project delivery checks config")
+	}
+	cmd := make([]string, len(rawArgs))
+	for i, rawArg := range rawArgs {
+		trimmed := bytes.TrimSpace(rawArg)
+		if len(trimmed) == 0 || trimmed[0] != '"' {
+			return nil, errors.New("invalid ACP project delivery checks config")
+		}
+		var arg string
+		if err := json.Unmarshal(trimmed, &arg); err != nil {
+			return nil, errors.New("invalid ACP project delivery checks config")
+		}
+		cmd[i] = arg
+	}
+	if !ValidDeliveryCheckCommand(cmd) {
+		return nil, errors.New("invalid ACP project delivery checks config")
+	}
+	return cmd, nil
 }
 
 func parseDeliveryCheckTimeoutSeconds(raw json.RawMessage) (int, error) {
@@ -208,10 +242,14 @@ func parseDeliveryChecksConfig(raw *rawDeliveryChecksConfig) (*DeliveryChecksCon
 	}
 	checks := make(map[string]DeliveryCheck, len(raw.Checks))
 	for name, chk := range raw.Checks {
-		if !ValidDeliveryCheckName(name) || !validDeliveryCheckCommand(chk.Command) {
+		if !ValidDeliveryCheckName(name) {
 			return nil, errors.New("invalid ACP project delivery checks config")
 		}
-		checks[name] = DeliveryCheck{Command: append([]string(nil), chk.Command...)}
+		cmd, err := decodeDeliveryCheckCommand(chk.Command)
+		if err != nil {
+			return nil, err
+		}
+		checks[name] = DeliveryCheck{Command: cmd}
 	}
 	if _, ok := checks[raw.Default]; !ok {
 		return nil, errors.New("invalid ACP project delivery checks config")

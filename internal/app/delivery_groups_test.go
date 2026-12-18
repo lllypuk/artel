@@ -1528,10 +1528,21 @@ func TestDeliveryGroupVerifyWithTrustedCheckRunner(t *testing.T) {
 	// Observable failure: stub runners in existing DeliveryGroupService tests do
 	// not execute a real command in the detached checkout, so they cannot detect
 	// wrong merged contents/HEAD SHA, duplicate script runs on idempotent replay,
-	// HEAD tampering passing as success, or foreign-project checks executing.
+	// HEAD tampering passing as success, or foreign-project verify triggering a
+	// Git checkout/smudge filter before failing closed with 409.
 	env := setupDeliveryGroupEnv(t, domain.ReviewModeCoordinator, nil)
 	baseRev := env.mainHead()
-	reqA := env.createAndCloseRequest("Feature A", "a.txt", "from-a\n")
+	reqA := env.createAndCloseRequestWithCommit("Feature A", func(wtPath string) string {
+		if err := os.WriteFile(filepath.Join(wtPath, ".gitattributes"), []byte("a.txt filter=probe\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wtPath, "a.txt"), []byte("from-a\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runDeliveryGit(t, wtPath, "add", ".gitattributes", "a.txt")
+		runDeliveryGit(t, wtPath, "commit", "-m", "Feature A")
+		return runDeliveryGit(t, wtPath, "rev-parse", "HEAD")
+	})
 	reqB := env.createAndCloseRequest("Feature B", "b.txt", "from-b\n")
 
 	group := env.createGroup(domain.DeliveryGroupingModeSinglePR, []domain.DeliveryGroupMemberSpec{
@@ -1548,7 +1559,11 @@ func TestDeliveryGroupVerifyWithTrustedCheckRunner(t *testing.T) {
 	}
 	countFile := filepath.Join(scriptsDir, "runs.count")
 	seenHeadFile := filepath.Join(scriptsDir, "seen.head")
+	checkoutMarker := filepath.Join(scriptsDir, "checkout.marker")
+	runDeliveryGit(t, env.repoDir, "config", "filter.probe.smudge", `sh -c 'printf checkout >> "`+checkoutMarker+`"; cat'`)
+
 	verifyScript := writeCheckScript(t, scriptsDir, "verify-merged.sh", `
+set -eu
 test -f a.txt
 test -f b.txt
 git rev-parse HEAD > "`+seenHeadFile+`"
@@ -1557,13 +1572,16 @@ printf '1\n' >> "`+countFile+`"
 	failScript := writeCheckScript(t, scriptsDir, "fail-check.sh", `exit 3`)
 	tamperScript := writeCheckScript(t, scriptsDir, "tamper-check.sh", `git checkout --detach "`+baseRev+`" && exit 0`)
 
-	// Foreign project config must reject without invoking the script.
+	// Foreign project config must fail closed BEFORE Git checkout (no smudge filter, no script).
 	foreignSvc := newSingleCheckService(env, uuid.NewV4().String(), verifyScript)
 	_, err = foreignSvc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
 		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unit.Unit.ID,
 		IdempotencyKey: uuid.NewV4().String(), ExpectedVersion: unit.Unit.Version,
 	})
 	assertDomainErrCode(t, err, "conflict")
+	if _, statErr := os.Stat(checkoutMarker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("foreign project verify must not create checkout or trigger Git filters; stat err=%v", statErr)
+	}
 	if _, statErr := os.Stat(countFile); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("foreign project check should not have run; stat err=%v", statErr)
 	}
@@ -1579,18 +1597,21 @@ printf '1\n' >> "`+countFile+`"
 		t.Fatalf("VerifyUnit with trusted runner failed: %v", err)
 	}
 	assertUnitChecksOutcome(t, verified, true, true, baseRev, unit.Unit.AssembledRevision)
+	if _, statErr := os.Stat(checkoutMarker); statErr != nil {
+		t.Fatalf("expected configured verify to exercise detached checkout filter probe: %v", statErr)
+	}
 	seenHead, err := os.ReadFile(seenHeadFile)
 	if err != nil || strings.TrimSpace(string(seenHead)) != unit.Unit.AssembledRevision {
 		t.Fatalf("check script saw HEAD=%q want %q (err=%v)", strings.TrimSpace(string(seenHead)), unit.Unit.AssembledRevision, err)
 	}
 
-	// Idempotent replay with same key returns saved receipt without re-running the script.
-	replayed, err := svc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
+	// Idempotent replay with same key works even when no check runner is configured for the project.
+	replayed, err := foreignSvc.VerifyUnit(t.Context(), app.VerifyDeliveryUnitInput{
 		Actor: domain.RequestOwner, GroupID: group.Group.ID, UnitID: unit.Unit.ID,
 		IdempotencyKey: verifyKey, ExpectedVersion: unit.Unit.Version,
 	})
 	if err != nil || replayed.Unit.Version != verified.Unit.Version {
-		t.Fatalf("unexpected idempotent replay: %+v err=%v", replayed, err)
+		t.Fatalf("unexpected idempotent replay without configured project check: %+v err=%v", replayed, err)
 	}
 	assertUnitChecksOutcome(t, replayed, true, true, baseRev, unit.Unit.AssembledRevision)
 	countRaw, err := os.ReadFile(countFile)

@@ -141,6 +141,13 @@ type DeliveryUnitCheckRunner interface {
 	RunChecks(ctx context.Context, req DeliveryUnitVerifyRequest) (DeliveryUnitCheckOutcome, error)
 }
 
+// projectScopedDeliveryUnitCheckRunner optionally reports whether a check
+// runner has a trusted check configured for a specific project UUID so
+// VerifyUnit can fail closed before Git verification, reservation, or checkout.
+type projectScopedDeliveryUnitCheckRunner interface {
+	HasProjectCheck(projectID string) bool
+}
+
 // DeliveryUnitReviewRunner executes real mandatory review (such as revmux) on
 // an isolated detached checkout of an assembled delivery unit.
 type DeliveryUnitReviewRunner interface {
@@ -1689,7 +1696,7 @@ func (s *DeliveryGroupService) VerifyUnit(ctx context.Context, in VerifyDelivery
 	if err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
-	if err := validateVerifyUnitPreconditions(sources, in.ExpectedVersion, s.checkRunner != nil); err != nil {
+	if err := validateVerifyUnitPreconditions(sources, in.ExpectedVersion, s.hasCheckRunnerForProject(sources.UnitDetail.Unit.ProjectID)); err != nil {
 		return domain.DeliveryUnitDetail{}, err
 	}
 	wtMembers, err := toWorktreeDeliveryMembers(sources.Members)
@@ -1751,6 +1758,16 @@ func (s *DeliveryGroupService) VerifyUnit(ctx context.Context, in VerifyDelivery
 	}
 	committedOp = true
 	return updated, nil
+}
+
+func (s *DeliveryGroupService) hasCheckRunnerForProject(projectID string) bool {
+	if s.checkRunner == nil {
+		return false
+	}
+	if scoped, ok := s.checkRunner.(projectScopedDeliveryUnitCheckRunner); ok {
+		return scoped.HasProjectCheck(projectID)
+	}
+	return true
 }
 
 func validateVerifyUnitPreconditions(sources store.DeliveryUnitSources, expectedVersion int64, hasCheckRunner bool) error {

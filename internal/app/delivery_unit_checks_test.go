@@ -463,3 +463,74 @@ func TestTrustedDeliveryUnitCheckRunnerRejectsLinkedWorktreeAndSeparateGitDirExe
 		assertOutsideRepoBoundary(t, projectRoot, checkoutDir, baseSHA, headSHA)
 	})
 }
+
+func TestTrustedDeliveryUnitCheckRunnerMagicLinksStablePathAndRelativeTMPDIR(t *testing.T) {
+	// Observable failure: a process-dependent magic link like /proc/self/cwd/...
+	// could resolve outside Workdir in arteld and inside Workdir in the child,
+	// or a relative daemon TMPDIR could leak relative HOME/TMPDIR into the check.
+	fx := setupDetachedCheckRepo(t)
+	outsideDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dumpFile := filepath.Join(outsideDir, "exec.dump")
+	realScript := writeCheckScript(t, outsideDir, "real-check.sh", `
+set -eu
+printf 'argv0=%s\nHOME=%s\nTMPDIR=%s\n' "$0" "$HOME" "$TMPDIR" > "`+dumpFile+`"
+`)
+	symlinkOutside := filepath.Join(outsideDir, "symlink-outside.sh")
+	if err := os.Symlink(realScript, symlinkOutside); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", "relative-daemon-tmpdir")
+
+	projectID := uuid.NewV4().String()
+	runner := app.NewTrustedDeliveryUnitCheckRunner(map[string]app.ProjectDeliveryChecks{
+		projectID: {
+			Default: "symlink_outside",
+			Timeout: 5 * time.Second,
+			Checks: map[string]app.DeliveryUnitCheckSpec{
+				"symlink_outside": {Command: []string{symlinkOutside}},
+				"proc_cwd":        {Command: []string{"/proc/self/cwd/combined.txt"}},
+				"proc_exe":        {Command: []string{"/proc/self/exe"}},
+				"dev_fd":          {Command: []string{"/dev/fd/3"}},
+			},
+		},
+	})
+	if !runner.HasProjectCheck(projectID) || runner.HasProjectCheck(uuid.NewV4().String()) {
+		t.Fatal("HasProjectCheck returned unexpected availability")
+	}
+	req := app.DeliveryUnitVerifyRequest{
+		ProjectID:         projectID,
+		ProjectRoot:       fx.repoDir,
+		BaseRevision:      fx.baseSHA,
+		AssembledRevision: fx.headSHA,
+		Workdir:           fx.checkoutDir,
+	}
+
+	for _, name := range []string{"proc_cwd", "proc_exe", "dev_fd"} {
+		_, runErr := runner.RunNamedCheck(t.Context(), req, name)
+		assertDomainErrCode(t, runErr, "conflict")
+	}
+
+	out, err := runner.RunChecks(t.Context(), req)
+	if err != nil || !out.Passed {
+		t.Fatalf("expected symlink-outside check to run verified stable target, got %+v err=%v", out, err)
+	}
+	rawDump, err := os.ReadFile(dumpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump := string(rawDump)
+	if !strings.Contains(dump, "argv0="+realScript+"\n") {
+		t.Fatalf("expected verified stable executable path %q, got:\n%s", realScript, dump)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(dump), "\n") {
+		if val, ok := strings.CutPrefix(line, "HOME="); ok && !filepath.IsAbs(val) {
+			t.Fatalf("check HOME must be absolute even under relative daemon TMPDIR, got %q", val)
+		}
+		if val, ok := strings.CutPrefix(line, "TMPDIR="); ok && !filepath.IsAbs(val) {
+			t.Fatalf("check TMPDIR must be absolute even under relative daemon TMPDIR, got %q", val)
+		}
+	}
+}

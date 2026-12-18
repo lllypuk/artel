@@ -484,6 +484,7 @@ func TestRealArteldDeliveryUnitChecksEndToEnd(t *testing.T) {
 	const outputMarker = "DO_NOT_STORE_CHECK_STDOUT_42"
 
 	passScript := writeProcessScript(t, checksDir, "pass-coord.sh", `
+set -eu
 test -f a.txt
 test -f b.txt
 git rev-parse HEAD > "`+seenHeadFile+`"
@@ -491,7 +492,11 @@ printf '1\n' >> "`+countFile+`"
 printf '%s\n' "`+outputMarker+`"
 printf '%s\n' "`+outputMarker+`" >&2
 `)
-	passRevmuxScript := writeProcessScript(t, checksDir, "pass-revmux.sh", `test -f r1.txt && test -f r2.txt`)
+	passRevmuxScript := writeProcessScript(t, checksDir, "pass-revmux.sh", `
+set -eu
+test -f r1.txt
+test -f r2.txt
+`)
 	failScript := writeProcessScript(t, checksDir, "fail-coord.sh", `exit 4`)
 	foreignScript := writeProcessScript(t, checksDir, "foreign.sh", `printf ran >> "`+foreignMarker+`"`)
 
@@ -566,9 +571,20 @@ printf '%s\n' "`+outputMarker+`" >&2
 		t.Fatalf("expected exactly 1 check execution across replay, got %q (err=%v)", string(countBytes), err)
 	}
 
-	// External delivery remains disabled even after passing check.
-	if _, _, delCode := fx.runCLI(ep3, "delivery-groups", "deliver", "--group", coordGroupID, "--action", "create_pull_request"); delCode != 1 {
-		t.Fatalf("external delivery must remain disabled in arteld, got exit %d", delCode)
+	// Even when project delivery policy explicitly allows PR creation, external
+	// delivery remains disabled in arteld (HTTP 409 conflict, not 403 policy deny).
+	_, polErr, polCode := fx.runCLI(ep3,
+		"projects", "delivery-policy", "set",
+		"--project", coordProj.id,
+		"--expected-version", "0",
+		"--publish-branch=true",
+		"--create-pull-request=true",
+	)
+	if polCode != 0 {
+		t.Fatalf("projects delivery-policy set failed (code=%d): %s", polCode, polErr)
+	}
+	if _, delStderr, delCode := fx.runCLI(ep3, "delivery-groups", "deliver", "--group", coordGroupID, "--action", "create_pull_request"); delCode != 1 || !strings.Contains(delStderr, "409") {
+		t.Fatalf("external delivery must fail closed with HTTP 409 when target is disabled, got code=%d stderr=%q", delCode, delStderr)
 	}
 
 	// Mandatory review project: passing check stores ChecksPassed=true but unit remains awaiting_verification.

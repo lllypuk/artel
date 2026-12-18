@@ -3,7 +3,6 @@ package app
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -12,7 +11,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
@@ -113,6 +111,20 @@ func NewTrustedDeliveryUnitCheckRunner(projects map[string]ProjectDeliveryChecks
 	return &TrustedDeliveryUnitCheckRunner{projects: copied}
 }
 
+// HasProjectCheck reports whether projectID has a configured default named
+// delivery check so VerifyUnit can fail closed before Git inspection or checkout.
+func (r *TrustedDeliveryUnitCheckRunner) HasProjectCheck(projectID string) bool {
+	if r == nil || !validCanonicalUUID(projectID) {
+		return false
+	}
+	projCfg, ok := r.projects[projectID]
+	if !ok || !acp.ValidDeliveryCheckName(projCfg.Default) {
+		return false
+	}
+	spec, ok := projCfg.Checks[projCfg.Default]
+	return ok && acp.ValidDeliveryCheckCommand(spec.Command)
+}
+
 // RunChecks executes the project's configured default named check against req.
 func (r *TrustedDeliveryUnitCheckRunner) RunChecks(ctx context.Context, req DeliveryUnitVerifyRequest) (DeliveryUnitCheckOutcome, error) {
 	if r == nil {
@@ -143,14 +155,20 @@ func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req 
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
-	if err := ensureCheckExecutableOutsideRepo(ctx, gitBin, spec.Command[0], req.ProjectRoot, req.Workdir, commonDir); err != nil {
+	protected, err := collectProtectedRepoRoots(ctx, gitBin, req.ProjectRoot, req.Workdir, commonDir)
+	if err != nil {
+		return DeliveryUnitCheckOutcome{}, err
+	}
+	stableExec, err := resolveVerifiedCheckExecutable(spec.Command[0], protected)
+	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
 	effectiveTimeout, err := boundedCheckTimeout(ctx, timeout)
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
-	exitCode, err := executeIsolatedDeliveryCheck(ctx, req.Workdir, spec.Command, effectiveTimeout)
+	runCommand := append([]string{stableExec}, spec.Command[1:]...)
+	exitCode, err := executeIsolatedDeliveryCheck(ctx, req.Workdir, runCommand, effectiveTimeout, protected)
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
@@ -190,7 +208,7 @@ func (r *TrustedDeliveryUnitCheckRunner) resolveProjectCheck(req DeliveryUnitVer
 	if !ok {
 		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check is unknown for this project")
 	}
-	if !validDeliveryUnitCommand(spec.Command) {
+	if !acp.ValidDeliveryCheckCommand(spec.Command) {
 		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check command is invalid")
 	}
 	timeout := projCfg.Timeout
@@ -218,33 +236,10 @@ func validateCheckWorkdirAndRevision(projectRoot, workdir, revision string) erro
 	if err != nil || !info.IsDir() {
 		return domain.Conflict("delivery unit checkout directory is unavailable")
 	}
-	if !validDeliveryCheckCommitSHA(revision) {
+	if !domain.ValidGitRevision(revision) {
 		return domain.Conflict("delivery unit assembled revision is invalid")
 	}
 	return nil
-}
-
-func validDeliveryCheckCommitSHA(sha string) bool {
-	if (len(sha) != 40 && len(sha) != 64) || strings.ToLower(sha) != sha {
-		return false
-	}
-	_, err := hex.DecodeString(sha)
-	return err == nil
-}
-
-func validDeliveryUnitCommand(command []string) bool {
-	if len(command) == 0 || len(command) > acp.MaxDeliveryCheckArgs {
-		return false
-	}
-	if !filepath.IsAbs(command[0]) || filepath.Clean(command[0]) != command[0] || command[0] == "/" {
-		return false
-	}
-	for _, arg := range command {
-		if !utf8.ValidString(arg) || len(arg) > acp.MaxDeliveryCheckArgBytes || strings.ContainsRune(arg, 0) {
-			return false
-		}
-	}
-	return true
 }
 
 func (r *TrustedDeliveryUnitCheckRunner) resolveTrustedGit() (string, error) {
@@ -278,20 +273,64 @@ func boundedCheckTimeout(ctx context.Context, configured time.Duration) (time.Du
 	return effective, nil
 }
 
-func ensureCheckExecutableOutsideRepo(ctx context.Context, gitBin, executable, projectRoot, workdir, commonDir string) error {
-	protected, err := collectProtectedRepoRoots(ctx, gitBin, projectRoot, workdir, commonDir)
-	if err != nil {
-		return err
+func isMagicLinkExecutablePath(path string) bool {
+	clean := filepath.Clean(path)
+	return within("/proc", clean) || within("/dev/fd", clean)
+}
+
+func pathWithinAnyRoot(roots []string, target string) bool {
+	if target == "" {
+		return false
 	}
-	candidates := collectExecutablePaths(executable)
-	for _, candidate := range candidates {
-		for _, root := range protected {
-			if pathWithinDir(root, candidate) {
-				return domain.Conflict("delivery check executable must reside outside the checked repository")
-			}
+	for _, root := range roots {
+		if root != "" && within(root, target) {
+			return true
 		}
 	}
+	return false
+}
+
+func checkExecutablePathBoundary(candidate string, protected []string) error {
+	clean := filepath.Clean(candidate)
+	if !filepath.IsAbs(clean) || clean == "/" || isMagicLinkExecutablePath(clean) {
+		return domain.Conflict("delivery check executable path is unsafe")
+	}
+	if pathWithinAnyRoot(protected, clean) {
+		return domain.Conflict("delivery check executable must reside outside the checked repository")
+	}
 	return nil
+}
+
+func resolveVerifiedCheckExecutable(executable string, protected []string) (string, error) {
+	if err := checkExecutablePathBoundary(executable, protected); err != nil {
+		return "", err
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(executable)); err == nil && resolvedDir != "" {
+		if err := checkExecutablePathBoundary(filepath.Join(resolvedDir, filepath.Base(executable)), protected); err != nil {
+			return "", err
+		}
+	}
+	stableExec, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		if target, readErr := os.Readlink(executable); readErr == nil {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(executable), target)
+			}
+			if boundaryErr := checkExecutablePathBoundary(target, protected); boundaryErr != nil {
+				return "", boundaryErr
+			}
+		}
+		return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
+	}
+	stableExec = filepath.Clean(stableExec)
+	if err := checkExecutablePathBoundary(stableExec, protected); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(stableExec)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
+	}
+	return stableExec, nil
 }
 
 func collectProtectedRepoRoots(ctx context.Context, gitBin, projectRoot, workdir, commonDir string) ([]string, error) {
@@ -335,28 +374,6 @@ func listCheckoutWorktreeRoots(ctx context.Context, gitBin, workdir string) ([]s
 		}
 	}
 	return roots, nil
-}
-
-func collectExecutablePaths(executable string) []string {
-	paths := []string{executable}
-	if resolved, err := filepath.EvalSymlinks(executable); err == nil && resolved != "" {
-		paths = append(paths, resolved)
-	}
-	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(executable)); err == nil && resolvedDir != "" {
-		paths = append(paths, filepath.Join(resolvedDir, filepath.Base(executable)))
-	}
-	return paths
-}
-
-func pathWithinDir(dir, target string) bool {
-	if dir == "" || target == "" {
-		return false
-	}
-	rel, err := filepath.Rel(dir, target)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func verifyDetachedCheckoutHead(ctx context.Context, gitBin, workdir, wantSHA, expectedCommonDir string) (string, error) {
@@ -463,8 +480,8 @@ func runTrustedCheckGit(ctx context.Context, gitBin, workdir string, args ...str
 	return "", -1, err
 }
 
-func executeIsolatedDeliveryCheck(ctx context.Context, workdir string, command []string, timeout time.Duration) (int, error) {
-	ephemeralRoot, privateHome, privateTmp, err := createEphemeralCheckDirs()
+func executeIsolatedDeliveryCheck(ctx context.Context, workdir string, command []string, timeout time.Duration, protected []string) (int, error) {
+	ephemeralRoot, privateHome, privateTmp, err := createEphemeralCheckDirs(protected)
 	if err != nil {
 		return -1, fmt.Errorf("%w: could not prepare private check environment", ErrDeliveryCheckLaunch)
 	}
@@ -481,10 +498,14 @@ func executeIsolatedDeliveryCheck(ctx context.Context, workdir string, command [
 		MaxStderrBytes: 1,
 	})
 	if runCtx.Err() != nil {
-		return -1, mapCheckContextError(runCtx.Err())
+		ctxMapped := mapCheckContextError(runCtx.Err())
+		if errors.Is(runErr, acp.ErrCleanupPending) {
+			return -1, errors.Join(ctxMapped, acp.ErrCleanupPending)
+		}
+		return -1, ctxMapped
 	}
 	if runErr != nil {
-		return -1, fmt.Errorf("%w", ErrDeliveryCheckLaunch)
+		return -1, fmt.Errorf("%w: %w", ErrDeliveryCheckLaunch, runErr)
 	}
 	if res.Signaled || res.ExitCode < 0 {
 		return -1, fmt.Errorf("%w: terminated by signal", ErrDeliveryCheckLaunch)
@@ -492,10 +513,33 @@ func executeIsolatedDeliveryCheck(ctx context.Context, workdir string, command [
 	return res.ExitCode, nil
 }
 
-func createEphemeralCheckDirs() (root, home, tmp string, err error) {
-	root, err = os.MkdirTemp("", "artel-check-*")
+func resolveEphemeralCheckBaseDir(protected []string) string {
+	const fallback = "/tmp"
+	raw := os.TempDir()
+	absDir, err := filepath.Abs(raw)
+	if err != nil || !filepath.IsAbs(absDir) || pathWithinAnyRoot(protected, absDir) {
+		return fallback
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(absDir); evalErr == nil && resolved != "" {
+		if pathWithinAnyRoot(protected, resolved) {
+			return fallback
+		}
+		return resolved
+	}
+	return absDir
+}
+
+func createEphemeralCheckDirs(protected []string) (root, home, tmp string, err error) {
+	baseDir := resolveEphemeralCheckBaseDir(protected)
+	root, err = os.MkdirTemp(baseDir, "artel-check-*")
+	if err != nil && baseDir != "/tmp" {
+		root, err = os.MkdirTemp("/tmp", "artel-check-*")
+	}
 	if err != nil {
 		return "", "", "", err
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(root); evalErr == nil && filepath.IsAbs(resolved) {
+		root = resolved
 	}
 	// #nosec G302 -- Ephemeral private directory requires 0700 owner permissions.
 	if err = os.Chmod(root, 0o700); err != nil {
