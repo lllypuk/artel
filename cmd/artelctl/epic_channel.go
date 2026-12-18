@@ -34,14 +34,38 @@ func newEpicChannelCLI(command, method string, errOut io.Writer) (*flag.FlagSet,
 	return fs, c
 }
 
+const epicPublishHelp = `Usage: artelctl requests epic-publish [flags]
+Publish a short message to the request's epic decision channel.
+
+Publishing is voluntary and judged by the agent (no server-side text filtering).
+Publish only when another participant in the epic needs to learn or coordinate
+something. Criterion: "Who will change what decision or action because of this
+message?" Distinguish a proposal from an agreement.
+Example agreement:
+  "Merge order agreed: A merges first with the migration; B waits for A, then updates its branch and verifies compatibility."
+
+If nothing meaningful changed, stay silent. Do not publish per-turn progress
+reports, green test runs, duplicate status updates, or mandatory text
+confirmations. To mark messages read without posting a text reply, advance the
+read cursor explicitly with "artelctl requests epic-ack --through-seq <SEQ>".`
+
 func runRequestEpicPublish(args []string, out, errOut io.Writer) int {
 	fs, c := newEpicChannelCLI("epic-publish", "POST", errOut)
+	fs.SetOutput(io.Discard)
 	var text string
 	fs.StringVar(&text, "text", "", "short decision text for the request's epic channel")
+	fs.Usage = func() {
+		w := fs.Output()
+		_, _ = fmt.Fprintln(w, epicPublishHelp)
+		_, _ = fmt.Fprintln(w)
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		fs.SetOutput(out)
+		fs.Usage()
 		return 0
 	} else if err != nil || fs.NArg() != 0 {
-		return 2
+		return resultFail(errOut, "requests", 2, "invalid options")
 	}
 	if err := c.validateOptions("epic-publish", fs); err != nil {
 		return resultFail(errOut, "requests", 2, err.Error())

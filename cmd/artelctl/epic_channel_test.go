@@ -381,3 +381,29 @@ func TestRequestsEpicChannelCLIAndRestart(t *testing.T) {
 
 	assertEpicCLIAfterRestart(t, env, proj1.ID, reqA, reqB, cardB, grantA, pubKey1, msg1Raw)
 }
+
+func TestRequestsEpicPublishHelp(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"requests", "epic-publish", "--help"}, &out, &errOut); code != 0 || errOut.Len() != 0 {
+		t.Fatalf("epic-publish --help exit=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	assertContainsAll(t, "epic-publish --help", out.String(),
+		"Usage: artelctl requests epic-publish [flags]",
+		"voluntary",
+		"no server-side text filtering",
+		"Who will change what decision or action because of this",
+		"Distinguish a proposal from an agreement",
+		"Merge order agreed: A merges first with the migration; B waits for A, then updates its branch and verifies compatibility.",
+		"stay silent",
+		"epic-ack --through-seq",
+		"-text",
+		"-agent-file",
+		"-request-id",
+	)
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"requests", "epic-publish", "--unknown"}, &out, &errOut); code != 2 || out.Len() != 0 || errOut.Len() == 0 {
+		t.Fatalf("epic-publish --unknown exit=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
