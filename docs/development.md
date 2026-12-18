@@ -377,6 +377,41 @@ requests message --request "$REQUEST" --recipient "$PARTICIPANT" \
   --text "Verified local commit $REV exists. Review it before taking further action."
 ```
 
+### Epic decision channel between requests of one epic (Epic 15)
+
+The owner may attach an optional, immutable, project-scoped `--epic-key` (`[a-z0-9][a-z0-9._-]{0,127}`, separate from `--delivery-goal-id`) when creating a request. Epic membership is never inferred from branch names, goals, titles, or timestamps, and cannot be rebound later.
+
+```sh
+# Owner binds two requests in the same project to the same epic_key:
+"$ARTELCTL" requests create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --project "$PROJECT" --epic-key epic-15 --goal "Request A goal"
+"$ARTELCTL" requests create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --project "$PROJECT" --epic-key epic-15 --goal "Request B goal"
+
+# Inside an active running ACP assignment (--agent-file with active X-Artel-Claim):
+"$ARTELCTL" requests epic-publish --endpoint "$ARTEL_ENDPOINT" --agent-file "$AGENT_GRANT" \
+  --text "Contract decision: keep v2 response shape unchanged."
+
+# Participant in another request of the same (project_id, epic_key) reads unread messages
+# without advancing its server-side cursor, then acknowledges the exact highest seq received:
+"$ARTELCTL" requests epic-channel --endpoint "$ARTEL_ENDPOINT" --agent-file "$OTHER_AGENT_GRANT"
+"$ARTELCTL" requests epic-ack --endpoint "$ARTEL_ENDPOINT" --agent-file "$OTHER_AGENT_GRANT" \
+  --through-seq 1
+
+# Full history is always readable independently of the stored read cursor:
+"$ARTELCTL" requests epic-channel --endpoint "$ARTEL_ENDPOINT" --agent-file "$OTHER_AGENT_GRANT" \
+  --history --after 0 --limit 20
+```
+
+Boundaries and invariants:
+
+- Scope `(project_id, epic_key)` and metadata (`source_request_id`, `author`, `author_role`, `created_at`) are derived exclusively on the server from the caller's authenticated active assignment; attempts to supply them in the JSON body are rejected (`HTTP 400`), and referencing a foreign `source_request_id` with another request's grant is rejected (`HTTP 401`).
+- Only active `phase='running'` coordinator or developer card assignments of a request bound to `epic_key` may publish, read (`unread` or `history`), or acknowledge; owner tokens and unbound requests are rejected (`HTTP 403`), and static/expired/non-running claims are rejected (`HTTP 401`) before receipt replay.
+- Different epics in the same project and identical `epic_key` values in different projects are isolated with separate per-scope monotonic `seq` counters (`1, 2, ...`).
+- Retrying `epic-publish` or `epic-ack` with the same `--request-id` (`Idempotency-Key`) after a lost response—even under a new session and new active `claim`—replays the original receipt without duplicating messages or regressing cursors.
+- `epic-channel` reads never move the durable cursor; `epic-ack` requires an existing `through_seq` in the caller's own epic channel and updates `(request_id, participant)` monotonically (`max(last_read_seq, through_seq)`), so parallel publications after read are never swallowed.
+- Publishing to an epic channel never wakes agents, never sets `handed_off`, never writes to `request_channel`, and never changes request permissions.
+
 ### Request events, SSE watch, and external notifications (`agterm`)
 
 Owner-only event streaming and external notify-only alerts allow the request initiator to close a local overlay and still receive passive alerts for owner decisions, work blocks, and completion without polling request state or injecting input into any AI session. All endpoints and commands below require the owner token (`--token-file`); assignment credentials (`--agent-file` / `ARTEL_REQUEST_CREDENTIAL_FILE`) are rejected or ignored, and manual Pi observation and delivery (`artelctl observer`, `artelctl delivery`) remain separate.

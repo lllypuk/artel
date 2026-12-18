@@ -72,6 +72,7 @@ type RequestInput struct {
 	Scope           string                       `json:"scope,omitempty"`
 	Choice          string                       `json:"choice,omitempty"`
 	DeliveryGoalID  string                       `json:"delivery_goal_id,omitempty"`
+	EpicKey         string                       `json:"epic_key,omitempty"`
 	DeliveryLimit   *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
 }
 
@@ -558,6 +559,9 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 	if in.DeliveryGoalID != "" && !domain.ValidDeliveryGoalID(in.DeliveryGoalID) {
 		return nil, domain.Invalid("invalid delivery_goal_id")
 	}
+	if in.EpicKey != "" && !domain.ValidEpicKey(in.EpicKey) {
+		return nil, domain.Invalid("invalid epic_key")
+	}
 	if err := t.writableProject(in.ProjectID); err != nil {
 		return nil, err
 	}
@@ -570,6 +574,7 @@ func (t *requestTx) createRequest(in RequestInput) (any, error) {
 		ProjectID:      in.ProjectID,
 		Goal:           in.Goal,
 		DeliveryGoalID: in.DeliveryGoalID,
+		EpicKey:        in.EpicKey,
 		State:          "todo",
 		Coordinator:    domain.Coordinator,
 		ReviewRequired: mode == domain.ReviewModeRevmux,

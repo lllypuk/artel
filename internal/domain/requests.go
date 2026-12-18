@@ -27,6 +27,7 @@ type Request struct {
 	ProjectID      string            `json:"project_id"`
 	Goal           string            `json:"goal"`
 	DeliveryGoalID string            `json:"delivery_goal_id,omitempty"`
+	EpicKey        string            `json:"epic_key,omitempty"`
 	State          string            `json:"state"`
 	Coordinator    string            `json:"coordinator"`
 	ReviewRequired bool              `json:"review_required"`
