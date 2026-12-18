@@ -607,10 +607,11 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(ctx context.Context, target
 		return store.Result{}, MapWorkspaceAPIError(err)
 	}
 	guard := &store.RequestCommitGuard{
-		RequireReadyWorkspace: true,
-		ExpectedWorkspace:     &verified.Binding,
-		ExpectedCloseCards:    plan.CloseCards,
-		ReviewPolicy:          policy,
+		RequireReadyWorkspace:   true,
+		ExpectedWorkspace:       &verified.Binding,
+		ExpectedCloseCards:      plan.CloseCards,
+		ExpectedEpicGoalBinding: plan.EpicGoalBinding,
+		ReviewPolicy:            policy,
 	}
 	if plan.Action == "start" {
 		return w.store.MutateRequestVerified(ctx, target, key, in, guard)

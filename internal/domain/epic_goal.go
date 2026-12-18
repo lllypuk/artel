@@ -69,8 +69,9 @@ type EpicGoal struct {
 	CreatedAt      string `json:"created_at"`
 }
 
-// EpicGoalVersion is one immutable snapshot of goal, criteria, boundaries, and
-// delivery composition. Owner decisions bind to its exact version number.
+// EpicGoalVersion is one immutable snapshot of goal, criteria, boundaries,
+// delivery composition, and linked request bindings. Owner decisions bind to
+// its exact version number.
 type EpicGoalVersion struct {
 	GoalID        string                 `json:"goal_id"`
 	ProjectID     string                 `json:"project_id"`
@@ -79,6 +80,7 @@ type EpicGoalVersion struct {
 	Criteria      []EpicGoalCriterion    `json:"criteria"`
 	Boundaries    []string               `json:"boundaries"`
 	DeliveryScope []EpicGoalDeliveryItem `json:"delivery_scope"`
+	Requests      []EpicGoalRequestLink  `json:"requests,omitempty"`
 	CreatedBy     string                 `json:"created_by"`
 	CreatedAt     string                 `json:"created_at"`
 }
@@ -96,12 +98,13 @@ type EpicGoalDecision struct {
 }
 
 // EpicGoalRequestLink explicitly binds one implementation work request to an
-// epic goal in the same project.
+// epic goal delivery scope item in the same project.
 type EpicGoalRequestLink struct {
 	GoalID          string `json:"goal_id"`
 	ProjectID       string `json:"project_id"`
 	RequestID       string `json:"request_id"`
-	DeliveryItemKey string `json:"delivery_item_key,omitempty"`
+	DeliveryItemKey string `json:"delivery_item_key"`
+	GoalVersion     int64  `json:"goal_version,omitempty"`
 	LinkedAt        string `json:"linked_at"`
 }
 

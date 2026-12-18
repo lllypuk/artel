@@ -36,10 +36,10 @@ CREATE TABLE IF NOT EXISTS epic_goal_requests (
  request_id TEXT PRIMARY KEY REFERENCES work_requests(id),
  goal_id TEXT NOT NULL REFERENCES epic_goals(id),
  project_id TEXT NOT NULL REFERENCES projects(id),
- delivery_item_key TEXT NOT NULL DEFAULT '',
+ delivery_item_key TEXT NOT NULL CHECK(delivery_item_key != ''),
  linked_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS epic_goal_requests_goal ON epic_goal_requests(goal_id);
 CREATE INDEX IF NOT EXISTS epic_goal_requests_project ON epic_goal_requests(project_id, goal_id);
-CREATE UNIQUE INDEX IF NOT EXISTS epic_goal_requests_goal_item ON epic_goal_requests(goal_id, delivery_item_key) WHERE delivery_item_key != '';
+CREATE UNIQUE INDEX IF NOT EXISTS epic_goal_requests_goal_item ON epic_goal_requests(goal_id, delivery_item_key);
 PRAGMA user_version=28;

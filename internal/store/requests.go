@@ -253,15 +253,18 @@ type RequestMutationPlan struct {
 	RequireTip        bool
 	EffectiveRevision string
 	CloseCards        []domain.VerifiedCard
+	EpicGoalBinding   *EpicGoalBindingSnapshot
 }
 
-// RequestCommitGuard rechecks the persisted workspace and close-card snapshots
-// inside the SQLite write transaction. Live Git validation precedes that transaction.
+// RequestCommitGuard rechecks the persisted workspace, close-card, and epic
+// goal binding snapshots inside the SQLite write transaction. Live Git
+// validation precedes that transaction.
 type RequestCommitGuard struct {
-	RequireReadyWorkspace bool
-	ExpectedWorkspace     *RequestWorkspace
-	ExpectedCloseCards    []domain.VerifiedCard
-	ReviewPolicy          *ReviewPolicy
+	RequireReadyWorkspace   bool
+	ExpectedWorkspace       *RequestWorkspace
+	ExpectedCloseCards      []domain.VerifiedCard
+	ExpectedEpicGoalBinding *EpicGoalBindingSnapshot
+	ReviewPolicy            *ReviewPolicy
 }
 
 func requestMutation(target RequestTarget, key string, in RequestInput) Mutation {
@@ -321,7 +324,8 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	if t.request.State == "done" {
 		return RequestMutationPlan{}, domain.Conflict("request is closed")
 	}
-	if _, err = checkRequestEpicGoalApprovedTx(ctx, tx, t.RequestID); err != nil {
+	st, err := checkRequestEpicGoalApprovedTx(ctx, tx, t.RequestID)
+	if err != nil {
 		return RequestMutationPlan{}, err
 	}
 	var projectRoot string
@@ -337,7 +341,16 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	if err != nil {
 		return RequestMutationPlan{}, err
 	}
-	return t.planWorkspaceAction(in, projectRoot, ws, hasWS, policy)
+	plan, err := t.planWorkspaceAction(in, projectRoot, ws, hasWS, policy)
+	if err != nil {
+		return RequestMutationPlan{}, err
+	}
+	plan.EpicGoalBinding = &EpicGoalBindingSnapshot{
+		Linked:          st.Linked,
+		GoalID:          st.GoalID,
+		ApprovedVersion: st.ApprovedVersion,
+	}
+	return plan, nil
 }
 
 func (t *requestTx) planWorkspaceAction(in RequestInput, projectRoot string, ws RequestWorkspace, hasWS bool, policy *ReviewPolicy) (RequestMutationPlan, error) {
@@ -529,7 +542,20 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 }
 
 func (t *requestTx) checkWorkspaceGuard(guard *RequestCommitGuard) error {
-	if guard == nil || !guard.RequireReadyWorkspace {
+	if guard == nil {
+		return nil
+	}
+	if guard.ExpectedEpicGoalBinding != nil {
+		st, err := checkRequestEpicGoalApprovedTx(t.ctx, t.tx, t.RequestID)
+		if err != nil {
+			return err
+		}
+		exp := *guard.ExpectedEpicGoalBinding
+		if st.Linked != exp.Linked || st.GoalID != exp.GoalID || st.ApprovedVersion != exp.ApprovedVersion {
+			return domain.Conflict("epic goal approval version changed during verification")
+		}
+	}
+	if !guard.RequireReadyWorkspace {
 		return nil
 	}
 	ws, found, err := loadRequestWorkspace(t.ctx, t.tx, t.RequestID)

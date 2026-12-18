@@ -873,18 +873,39 @@ func reconcileACPFinishOutcomeTx(
 	return false, nil
 }
 
-func applyStaleGoalFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, row acpAssignmentFinishRow, obs ACPTurnFinish, tr *acpFinishTransition) error {
-	if row.phase != "running" || obs.IsRecovery || !row.hasGoalCols {
+func applyStaleGoalFinishTx(ctx context.Context, tx *sql.Tx, a *ACPAssignment, row acpAssignmentFinishRow, setupReason string, obs ACPTurnFinish, tr *acpFinishTransition) error {
+	// Only a confirmed clean running turn termination (no setup/transport error,
+	// no failure kind, not crash recovery) is guaranteed safe to release to idle
+	// when its pinned epic goal version was superseded. Timeouts and unknown
+	// outcomes must preserve their blocked state, reason, and turn accounting.
+	if row.phase != "running" || obs.IsRecovery || setupReason != "" || obs.FailureKind != "" || !row.hasGoalCols {
 		return nil
 	}
 	staleGoal, err := isAssignmentEpicGoalStaleTx(ctx, tx, a.RequestID, row.approvedGoalID, row.approvedGoalVersion)
 	if err != nil || !staleGoal {
 		return err
 	}
+	canRun, err := canParticipantRunOnOrdinaryWakeTx(ctx, tx, a.RequestID, a.Participant)
+	if err != nil {
+		return err
+	}
 	tr.staleGoal = true
 	tr.next = "idle"
 	tr.reason = ""
-	tr.requeueStaleGoal = true
+	tr.requeueStaleGoal = canRun
+	return nil
+}
+
+func applyACPFinishPostWakeTx(ctx context.Context, tx *sql.Tx, requestID string, staleGoal, wakeCoord bool) error {
+	if staleGoal {
+		if err := ensureLinkedRequestHasRunnableWakeTx(ctx, tx, requestID); err != nil {
+			return err
+		}
+	}
+	if wakeCoord {
+		_, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET wake=wake+1 WHERE request_id=? AND participant='coordinator'", requestID)
+		return err
+	}
 	return nil
 }
 
@@ -914,7 +935,7 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 		}
 	}
 	tr := resolveACPFinishTransition(row, setupReason, obs, s.acpSetupRetryPolicy(), now)
-	if err := applyStaleGoalFinishTx(ctx, tx, a, row, obs, &tr); err != nil {
+	if err := applyStaleGoalFinishTx(ctx, tx, a, row, setupReason, obs, &tr); err != nil {
 		return err
 	}
 	var wakeCoord bool
@@ -941,10 +962,8 @@ func (s *Store) FinishACPWithObservation(ctx context.Context, a *ACPAssignment, 
 	if err := updateACPAssignmentAfterFinishTx(ctx, tx, a, row, tr); err != nil {
 		return err
 	}
-	if wakeCoord {
-		if _, err := tx.ExecContext(ctx, "UPDATE acp_assignments SET wake=wake+1 WHERE request_id=? AND participant='coordinator'", a.RequestID); err != nil {
-			return err
-		}
+	if err := applyACPFinishPostWakeTx(ctx, tx, a.RequestID, tr.staleGoal, wakeCoord); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
