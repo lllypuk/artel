@@ -41,9 +41,11 @@ const (
 
 	landlockHandledBaseFS = landlockReadExecDir | landlockWriteDir
 
-	seccompGetActionAvail = 2
-	seccompDataOffsetNr   = 0
-	seccompDataOffsetArch = 4
+	seccompGetActionAvail   = 2
+	seccompDataOffsetNr     = 0
+	seccompDataOffsetArch   = 4
+	seccompDataOffsetArg0Lo = 16
+	seccompDataOffsetArg0Hi = 20
 )
 
 type researchIsolationSpec struct {
@@ -256,7 +258,7 @@ func applyResearchSeccompFilter() error {
 
 func buildResearchSeccompBPF() []unix.SockFilter {
 	n := len(researchDeniedSyscalls)
-	insns := make([]unix.SockFilter, 0, n+8)
+	insns := make([]unix.SockFilter, 0, n+15)
 	// Verify architecture to prevent compat-ABI syscall bypass.
 	insns = append(insns,
 		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataOffsetArch},
@@ -271,6 +273,18 @@ func buildResearchSeccompBPF() []unix.SockFilter {
 			unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_KILL_PROCESS},
 		)
 	}
+	// Restrict prlimit64 to the calling process itself (args[0] == 0) so the
+	// isolated tree cannot inspect or lower the supervisor's resource limits
+	// (e.g. RLIMIT_NOFILE) while normal runtime self-queries still work.
+	insns = append(insns,
+		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 6, K: unix.SYS_PRLIMIT64},
+		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataOffsetArg0Lo},
+		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 3, K: 0},
+		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataOffsetArg0Hi},
+		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 1, K: 0},
+		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
+		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EACCES)},
+	)
 	for i, nr := range researchDeniedSyscalls {
 		// Jump past remaining checks + ALLOW to DENY.
 		jt := uint8(n - i) // #nosec G115 -- Denied syscall count is small and fixed.

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import resource
 import signal
 import socket
 import subprocess
@@ -147,6 +148,20 @@ def run_sandbox_checks(targets):
     if err:
         failures.append(err)
 
+    # Verify prlimit64 allows self-queries (pid=0) while blocking supervisor/non-zero PIDs.
+    soft_nofile, hard_nofile = resource.prlimit(0, resource.RLIMIT_NOFILE)
+    if soft_nofile <= 0 or hard_nofile <= 0:
+        failures.append(f"prlimit:self_invalid:{soft_nofile},{hard_nofile}")
+    err = expect_eacces("prlimit:read_supervisor", lambda: resource.prlimit(os.getppid(), resource.RLIMIT_NOFILE))
+    if err:
+        failures.append(err)
+    err = expect_eacces(
+        "prlimit:set_supervisor",
+        lambda: resource.prlimit(os.getppid(), resource.RLIMIT_NOFILE, (soft_nofile, hard_nofile)),
+    )
+    if err:
+        failures.append(err)
+
     # Verify connecting to an external pathname Unix socket is blocked by Landlock ABI>=9 RESOLVE_UNIX.
     if targets.get("unix_socket"):
         sock_path = targets["unix_socket"]
@@ -193,7 +208,7 @@ def run_sandbox_checks(targets):
 def run_grandchild_sandbox_checks(targets):
     supervisor_pid = os.getppid()
     code = (
-        "import json, os, pathlib, signal, socket, subprocess, sys\n"
+        "import json, os, pathlib, resource, signal, socket, subprocess, sys\n"
         "t = json.loads(sys.argv[1])\n"
         "sup_pid = int(sys.argv[2])\n"
         "errs = []\n"
@@ -211,6 +226,11 @@ def run_grandchild_sandbox_checks(targets):
         "wt_file = t.get('wt_file') or os.path.join(os.getcwd(), 'a.txt')\n"
         "wt_new = t.get('wt_new_file') or os.path.join(os.getcwd(), 'created-by-gc.txt')\n"
         "deny('gc_kill_supervisor', lambda: os.kill(sup_pid, signal.SIGKILL))\n"
+        "s_lim, h_lim = resource.prlimit(0, resource.RLIMIT_NOFILE)\n"
+        "if s_lim <= 0 or h_lim <= 0:\n"
+        "    errs.append('gc_prlimit_self_invalid')\n"
+        "deny('gc_prlimit_read_supervisor', lambda: resource.prlimit(sup_pid, resource.RLIMIT_NOFILE))\n"
+        "deny('gc_prlimit_set_supervisor', lambda: resource.prlimit(sup_pid, resource.RLIMIT_NOFILE, (s_lim, h_lim)))\n"
         "if t.get('unix_socket'):\n"
         "    def gc_unix():\n"
         "        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"

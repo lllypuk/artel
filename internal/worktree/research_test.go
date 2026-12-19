@@ -592,3 +592,43 @@ exec %q "$@"
 		t.Fatalf("swapped foreign same-UID dir marker was not preserved: err=%v data=%q", merr, data)
 	}
 }
+
+func TestResearchWorktreeRejectsDuplicateCoreWorktreeAndPreservesDirtySource(t *testing.T) {
+	f := newGitFixture(t)
+	c1 := f.commitFile(f.repo, "a.txt", "committed-v1\n", "first")
+	commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+	// Enable extensions.worktreeConfig with duplicate core.worktree entries
+	// pointing back at the owner's source working copy.
+	f.git(f.repo, "config", "--local", "core.repositoryformatversion", "1")
+	f.git(f.repo, "config", "--local", "extensions.worktreeConfig", "true")
+	wtCfg := filepath.Join(commonDir, "config.worktree")
+	wtCfgBody := fmt.Sprintf("[core]\n\tworktree = %s\n\tworktree = %s\n", f.repo, f.repo)
+	if err := os.WriteFile(wtCfg, []byte(wtCfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dirty a tracked file in the owner's source working copy.
+	dirtyTracked := filepath.Join(f.repo, "a.txt")
+	if err := os.WriteFile(dirtyTracked, []byte("dirty-owner-edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1)
+	if !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected ErrWorkspaceReplaced on redirected core.worktree, got %v", err)
+	}
+	// Owner's uncommitted edit on tracked a.txt must be completely preserved!
+	// #nosec G304 -- Test reads its own temporary repo file.
+	if data, rerr := os.ReadFile(dirtyTracked); rerr != nil || string(data) != "dirty-owner-edit\n" {
+		t.Fatalf("owner dirty tracked file was overwritten: err=%v data=%q", rerr, data)
+	}
+	// Temporary research checkout must be cleaned up.
+	entries, rerr := os.ReadDir(filepath.Join(f.dataDir+".worktrees", researchWorktreesDirName))
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		t.Fatal(rerr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected temporary research checkout cleaned up, found %d entries", len(entries))
+	}
+}

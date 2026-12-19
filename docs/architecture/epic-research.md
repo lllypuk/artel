@@ -83,9 +83,10 @@ outcome, err := exec.Run(ctx, app.ResearchRequest{
 2. **Подготовка временного detached worktree и политика фильтров (`internal/worktree/research.go`)**:
    - Для всех Git-команд исследовательского контура (проверка фильтров, подготовка, сверка, очистка) используется единое очищенное окружение `researchGitEnv`, удаляющее все унаследованные переменные `GIT_*` (включая `GIT_CONFIG`, чтобы исключить перенаправление `git config`), отключающее системную и глобальную конфигурации (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), а также хуки и fsmonitor (`-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`). Локальная конфигурация репозитория `.git/config` (и её `include`/`includeIf`) продолжает читаться Git, поэтому перед материализацией файлов действует двухфазная защита от фильтров:
      1. проверка эффективной конфигурации в `ProjectRoot` (`git config --list -z`) на наличие непустых `filter.*.smudge`, `filter.*.clean`, `filter.*.process`;
-     2. создание detached worktree без материализации файлов (`git worktree add --no-checkout --detach -- <path> <PinnedSHA>`) под `<DataDir>.worktrees/.research/<uuid>`;
-     3. повторная проверка эффективной конфигурации внутри созданного `<path>` (`git -C <path> config --list -z`) для отлова условных `[includeIf "gitdir:..."]`, действующих только в каталоге worktree;
-     4. материализация дерева (`git checkout --force --detach <PinnedSHA>`), фиксация `dev/ino` каталога и `.git`, канонического `AdminGitDir` строго внутри `<RepoCommonDir>/worktrees/` и маркера владения `artel-workspace-id`.
+     2. создание detached worktree без материализации файлов (`git worktree add --no-checkout --detach -- <path> <PinnedSHA>`) в эксклюзивно зарезервированный каталог под `<DataDir>.worktrees/.research/<uuid>`;
+     3. немедленная сверка до материализации: неизменность `dev/ino` зарезервированного каталога, фактический `--show-toplevel == <path>`, `--git-common-dir == <RepoCommonDir>`, `--git-dir == <AdminGitDir>` внутри `<RepoCommonDir>/worktrees/` и `gitdir`-backpointer (защита от подмены корня через `extensions.worktreeConfig` / повторяющийся `core.worktree`);
+     4. повторная проверка эффективной конфигурации внутри созданного `<path>` (`git -C <path> config --list -z`) для отлова условных `[includeIf "gitdir:..."]`, действующих только в каталоге worktree;
+     5. материализация дерева с явной привязкой `--git-dir=<AdminGitDir> --work-tree=<path>` (`git checkout --force --detach <PinnedSHA>`), повторная сверка `dev/ino` каталога, `.git` и `<AdminGitDir>`, запись маркера владения `artel-workspace-id`.
 3. **Чистое временное окружение** — под `<DataDir>.worktrees/.research-runtime/<uuid>` создаются пустые приватные (`0700`) каталоги `home` и `tmp`. `Profile.Home` не монтируется для записи и закрыт от чтения. При ошибке создания runtime-каталога ошибка очистки уже созданного worktree не теряется и объединяется с первичной ошибкой.
 4. **Супервизор и изоляция ОС (`internal/acp/research.go`, `internal/acp/isolation_linux.go`)** — отдельный вход `arteld-acp-research-supervisor` в `acp.SupervisorEntrypoint()`:
    - включает `PR_SET_CHILD_SUBREAPER` на процесс супервизора;
@@ -122,8 +123,9 @@ outcome, err := exec.Run(ctx, app.ResearchRequest{
   - `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` включён в обрабатываемые права без разрешения внешних путей и блокирует (`EACCES`) подключение адаптера и его потомков к внешним файловым Unix-сокетам (например, локальным сокетам демонов и наблюдателей);
   - `LANDLOCK_SCOPE_SIGNAL` запрещает (`EPERM`) отправку сигналов из изолированного дерева (адаптера и всех его потомков) процессу супервизора и демону вне домена Landlock; неограниченный главный поток супервизора сохраняет право завершать и собирать (`reapDescendants`) всё дерево, включая `setsid`-потомков;
   - `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` блокирует подключение к абстрактным Unix-сокетам вне домена.
-- **Защита метаданных и ABI (seccomp-BPF):**
+- **Защита метаданных, лимитов и ABI (seccomp-BPF):**
   - на `amd64` системные вызовы x32 ABI (`nr >= 0x40000000`) и чужая архитектура ABI завершаются `SECCOMP_RET_KILL_PROCESS` до сравнения с нативными номерами; на `arm64` проверяется `AUDIT_ARCH_AARCH64`;
+  - `prlimit64` ограничен операциями над самим процессом (`pid == 0`): штатные запросы собственных лимитов среды исполнения сохраняются, а чтение или изменение лимитов супервизора и любых других процессов (`pid != 0`) возвращает `EACCES`;
   - блокируются (`EACCES`) `chmod`/`fchmod`/`fchmodat`/`fchmodat2`, `chown`/`fchown`/`lchown`/`fchownat`, `utime`/`utimes`/`futimesat`/`utimensat`, `*setxattr*`/`*removexattr*`, а также `io_uring_setup`, `ptrace`, `process_vm_readv`, `process_vm_writev`, `mount`, `umount2`, `pivot_root`, `unshare`, `setns`.
 
 ## Остаточные ограничения

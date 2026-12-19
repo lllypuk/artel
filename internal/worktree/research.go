@@ -129,23 +129,38 @@ func (m Manager) PrepareResearchWorktree(
 	if err != nil {
 		return nil, err
 	}
-	// Create without checking out files first so conditional includeIf rules
-	// targeting wtPath can be audited for external filters before materializing.
+	wtGitDir, err := materializeResearchWorktree(ctx, projectRoot, repo.commonDir, pinnedSHA, reserved)
+	if err != nil {
+		return nil, joinPartialCleanupErr(err, cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
+	}
+	return m.finalizeResearchWorktree(ctx, projectRoot, repo, pinnedSHA, reserved, wtGitDir)
+}
+
+func materializeResearchWorktree(ctx context.Context, projectRoot, repoCommonDir, pinnedSHA string, reserved reservedResearchDir) (string, error) {
+	wtPath := reserved.path
+	// Create without checking out files first so worktree identity, geometry,
+	// and conditional includeIf filters can all be verified BEFORE materializing.
 	if _, _, err := gitRunResearchWrite(ctx, time.Minute, projectRoot,
 		"worktree", "add", "--no-checkout", "--detach", "--", wtPath, pinnedSHA); err != nil {
-		return nil, joinPartialCleanupErr(fmt.Errorf("%w: %w", ErrInvalidRepository, err),
-			cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
+		return "", fmt.Errorf("%w: %w", ErrInvalidRepository, err)
+	}
+	if _, _, err := verifyReservedDirIdentity(reserved); err != nil {
+		return "", err
+	}
+	wtGitDir, err := verifyDetachedWorktreeInternalGit(ctx, defaultGitTimeout, wtPath, repoCommonDir)
+	if err != nil {
+		return "", err
 	}
 	if err := rejectUnsafeResearchGitFilters(ctx, wtPath); err != nil {
-		return nil, joinPartialCleanupErr(err,
-			cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
+		return "", err
 	}
-	if _, _, err := gitRunResearchWrite(ctx, time.Minute, wtPath,
+	// Pin checkout explicitly to the verified temporary worktree and its admin
+	// gitdir so repo-local worktreeConfig cannot redirect checkout to ProjectRoot.
+	if _, _, err := gitRunResearchWritePinned(ctx, time.Minute, wtPath, wtGitDir,
 		"checkout", "--force", "--detach", pinnedSHA); err != nil {
-		return nil, joinPartialCleanupErr(fmt.Errorf("%w: %w", ErrInvalidRepository, err),
-			cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
+		return "", fmt.Errorf("%w: %w", ErrInvalidRepository, err)
 	}
-	return m.finalizeResearchWorktree(ctx, projectRoot, repo, pinnedSHA, reserved)
+	return wtGitDir, nil
 }
 
 func reserveResearchDir(researchParent, wtPath string) (reservedResearchDir, error) {
@@ -177,6 +192,7 @@ func (m Manager) finalizeResearchWorktree(
 	repo repoIdentity,
 	pinnedSHA string,
 	reserved reservedResearchDir,
+	expectedAdminDir string,
 ) (*ResearchWorktree, error) {
 	wtPath := reserved.path
 	wtDev, wtIno, err := statDevIno(wtPath, true)
@@ -189,6 +205,12 @@ func (m Manager) finalizeResearchWorktree(
 	wtGitDir, err := verifyDetachedWorktreeInternalGit(ctx, defaultGitTimeout, wtPath, repo.commonDir)
 	if err != nil {
 		return nil, joinPartialCleanupErr(err, cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
+	}
+	if expectedAdminDir != "" && wtGitDir != expectedAdminDir {
+		return nil, joinPartialCleanupErr(
+			fmt.Errorf("%w: research worktree admin directory changed during checkout", ErrWorkspaceReplaced),
+			cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved),
+		)
 	}
 	marker, err := createAdminMarker(wtGitDir)
 	if err != nil {
@@ -665,13 +687,29 @@ func rejectUnsafeResearchGitFilters(ctx context.Context, dir string) error {
 }
 
 func gitRunResearchWrite(ctx context.Context, timeout time.Duration, dir string, args ...string) ([]byte, int, error) {
+	return gitRunResearchWriteCmd(ctx, timeout, dir, "", "", args...)
+}
+
+func gitRunResearchWritePinned(ctx context.Context, timeout time.Duration, workTreeDir, gitDir string, args ...string) ([]byte, int, error) {
+	return gitRunResearchWriteCmd(ctx, timeout, workTreeDir, workTreeDir, gitDir, args...)
+}
+
+func gitRunResearchWriteCmd(ctx context.Context, timeout time.Duration, dir, pinnedWorkTree, pinnedGitDir string, args ...string) ([]byte, int, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	fullArgs := append([]string{
-		"-c", "core.hooksPath=" + os.DevNull,
+	fullArgs := make([]string, 0, len(args)+8)
+	if pinnedGitDir != "" {
+		fullArgs = append(fullArgs, "--git-dir="+pinnedGitDir)
+	}
+	if pinnedWorkTree != "" {
+		fullArgs = append(fullArgs, "--work-tree="+pinnedWorkTree)
+	}
+	fullArgs = append(fullArgs,
+		"-c", "core.hooksPath="+os.DevNull,
 		"-c", "core.fsmonitor=false",
 		"-c", "commit.gpgsign=false",
-	}, args...)
+	)
+	fullArgs = append(fullArgs, args...)
 	cmd := gitCommand(runCtx, dir, false, fullArgs...)
 	cmd.Env = researchGitEnv(false)
 	var out bytes.Buffer
