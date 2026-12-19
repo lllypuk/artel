@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -10,6 +11,67 @@ import (
 
 	"github.com/lllypuk/artel/internal/domain"
 )
+
+func TestExternalClosureDoesNotMaterializeLateCallbacks(t *testing.T) {
+	b := board(t)
+	reqID, in := prepareExternalClosure(t, b)
+	b.act(reqID, domain.Coordinator, "", "ask", RequestInput{
+		Question: "Continue the original plan?", Options: []string{"yes", "no"}, Recommendation: "no", Scope: "request",
+	})
+	if _, err := b.CloseExternalRequest(t.Context(), reqID, uuid.NewV4().String(), in); err != nil {
+		t.Fatal(err)
+	}
+
+	mustPutCallbackBinding(t, b.Store, reqID, uuid.NewV4().String(), nil)
+	page, err := b.ListCallbacks(t.Context(), CallbackQuery{RequestID: reqID})
+	if err != nil || len(page.Callbacks) != 0 {
+		t.Fatalf("late binding materialized callbacks for externally closed request: %+v, %v", page, err)
+	}
+}
+
+func TestCloseExternalRequestArchiveGuardAndReceiptReplay(t *testing.T) {
+	t.Run("fresh closure conflicts", func(t *testing.T) {
+		b := board(t)
+		reqID, in := prepareExternalClosure(t, b)
+		b.sql("UPDATE projects SET archived=1 WHERE id=?", b.project)
+		receiptCount := countRows(t, b.Store, "mutation_receipts")
+
+		_, err := b.CloseExternalRequest(t.Context(), reqID, uuid.NewV4().String(), in)
+		assertDomainErrorCode(t, err, "conflict")
+		if got := countRows(t, b.Store, "mutation_receipts"); got != receiptCount {
+			t.Fatalf("rejected closure changed receipt count from %d to %d", receiptCount, got)
+		}
+		events, err := b.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID})
+		if err != nil || len(events.Events) != 1 || events.Events[0].Kind != domain.RequestEventWorkBlocked {
+			t.Fatalf("rejected closure changed events: %+v, %v", events, err)
+		}
+		out, err := b.ReadRequest(t.Context(), RequestTarget{Action: "show", Actor: domain.RequestOwner, RequestID: reqID}, RequestQuery{})
+		req, ok := out.(domain.Request)
+		if err != nil || !ok || req.State != "in_progress" || req.ExternalClosure != nil {
+			t.Fatalf("rejected closure changed the request: %+v, %v", out, err)
+		}
+	})
+
+	t.Run("committed receipt still replays", func(t *testing.T) {
+		b := board(t)
+		reqID, in := prepareExternalClosure(t, b)
+		key := uuid.NewV4().String()
+		first, err := b.CloseExternalRequest(t.Context(), reqID, key, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.sql("UPDATE projects SET archived=1 WHERE id=?", b.project)
+
+		replay, err := b.CloseExternalRequest(t.Context(), reqID, key, in)
+		if err != nil || first.Status != replay.Status || !bytes.Equal(first.Body, replay.Body) {
+			t.Fatalf("archived request did not replay the committed receipt: %+v, %v", replay, err)
+		}
+		events, err := b.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID})
+		if err != nil || len(events.Events) != 2 || events.Events[1].Kind != domain.RequestEventClosedExternal {
+			t.Fatalf("replay changed events: %+v, %v", events, err)
+		}
+	})
+}
 
 func TestCloseExternalRequestFencesOwnerWake(t *testing.T) {
 	for _, first := range []string{"wake", "close", "simultaneous"} {

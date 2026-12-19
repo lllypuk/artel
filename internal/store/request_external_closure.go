@@ -82,6 +82,10 @@ func (s *Store) CloseExternalRequest(ctx context.Context, requestID, key string,
 	if err != nil {
 		return Result{}, err
 	}
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID}, request: req}
+	if err := t.writableProject(req.ProjectID); err != nil {
+		return Result{}, err
+	}
 	if req.State != "in_progress" {
 		return Result{}, domain.Conflict("request must be in progress")
 	}
@@ -95,11 +99,11 @@ func (s *Store) CloseExternalRequest(ctx context.Context, requestID, key string,
 	if err := confirmExternalClosureBlockTx(ctx, tx, requestID, in.BlockEventID); err != nil {
 		return Result{}, err
 	}
-	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID}, request: req, now: s.acpNow().UTC().Format(time.RFC3339Nano)}
 	required, err := t.effectiveReviewRequired()
 	if err != nil {
 		return Result{}, err
 	}
+	t.now = s.acpNow().UTC().Format(time.RFC3339Nano)
 	closure := domain.ExternalRequestClosure{
 		RequestID: requestID, Reason: in.Reason, ClosedAt: t.now, Revision: in.Revision, BlockEventID: in.BlockEventID,
 	}

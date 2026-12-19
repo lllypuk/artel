@@ -248,9 +248,11 @@ paths:
       description: >-
         Owner-only closure of an in-progress request with a recorded external completion and a
         current blocked assignment. Confirm the recorded revision and the UUID of its current
-        work_blocked event. Conflicting state, active ACP, and pending or running review return 409.
+        work_blocked event. An archived project, conflicting state, active ACP, or pending or running
+        review returns 409 for a new closure.
         The request becomes closed_external with a null result and its history remains readable.
-        A same-key retry returns the saved receipt; a changed payload with that key returns 409.
+        An identical same-key retry returns the saved receipt even after project archival.
+        A changed payload with that key returns 409.
         Closure preserves review and delivery outcomes and emits request_closed_external.
       security: [{owner: []}]
       parameters:
