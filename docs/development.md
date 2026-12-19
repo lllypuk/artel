@@ -24,6 +24,32 @@ API external. No runtime Pi/Node dependency is added to daemon/CLI.
 and CLI and execute the marked examples below against private temporary paths.
 `make test-e2e` exercises the service, CLI and pinned observer, including an intentional failure and cleanup probe.
 
+## GitLab CI
+
+The pipeline runs for merge requests and pushes to `main`. On an MR branch,
+its pushes are checked by the MR pipeline. Both jobs run on untagged Linux amd64
+Docker runners. The Go job has 45 minutes. It lints all packages, checks formatting,
+builds the commands and runs normal and race tests for the packages outside the VM
+as an unprivileged user, including the filesystem permission tests.
+To run that job locally with Go 1.27.5, golangci-lint 2.16.0, Git and a C compiler
+on PATH, use `CGO_ENABLED=1 GOTOOLCHAIN=local GOWORK=off bash .gitlab/ci/go`.
+
+The research VM job has 110 minutes. The runner must allow at least that much
+job time and already support the `docker:29-dind` service with its client
+certificates available to the job at `/certs/client`. The client connects over
+TLS at `tcp://docker:2376` and sends a build context with the committed source,
+Go 1.27.5, verified modules and guest init. The job and DinD can have separate
+filesystems. The Dockerfile and guest init are shared with GitHub CI.
+
+QEMU runs under TCG with two virtual CPUs and 4 GiB of guest RAM. The runner needs
+enough CPU, disk and memory for the kernel build and the guest. The first boot
+uses Landlock ABI 9 or later and runs the full ACP and app suites with and
+without the race detector. The second disables Landlock and checks that both
+research execution paths fail before adapter startup. The boots have 52 and
+15 minutes respectively. Both must produce their own success marker and QEMU
+exit status. Validate the pipeline on the owner's GitLab project to confirm
+runner resources, TLS connectivity and the two boot results.
+
 ## Isolated CLI example
 
 Build with `make build`. To try a disposable instance, set these variables in a

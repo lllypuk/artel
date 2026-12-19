@@ -21,7 +21,7 @@ def run_ci_shell(script, stubs, **variables):
             ["bash", "-eo", "pipefail"], input=script, cwd=ROOT, text=True,
             capture_output=True, timeout=10,
             env=dict(PATH="/usr/bin:/bin", BASH_ENV=str(bash_env), RUNNER_TEMP=temp_dir,
-                     TRACE=str(trace), **variables),
+                     HOME=temp_dir, TMPDIR=temp_dir, TRACE=str(trace), **variables),
         )
         return result, trace.read_text().splitlines()
 
@@ -78,6 +78,121 @@ class BuildTests(unittest.TestCase):
                 result, trace = run_ci_shell(launcher, stubs, FAILED_BOOT=failure)
                 self.assertEqual(trace, boots, result.stderr)
                 self.assertEqual(result.returncode == 0, not failure, result.stderr)
+
+    def test_gitlab_host_requires_full_package_partition(self):
+        script = (ROOT / ".gitlab/ci/go").read_text()
+        stubs = """
+            golangci-lint() { echo 'golangci-lint has version 2.16.0'; }
+            gofmt() { :; }
+            go() {
+                case "$*" in
+                    version) echo 'go version go1.27.5 linux/amd64' ;;
+                    'env GOVERSION GOOS GOARCH') printf '%s\\n' go1.27.5 linux amd64 ;;
+                    'list ./...')
+                        printf '%s\\n' repo/internal/app repo/internal/acp repo/cmd/arteld repo/new
+                        test "$CASE" != list-error
+                        ;;
+                    'list ./internal/acp ./internal/app')
+                        echo repo/internal/acp
+                        if [[ "$CASE" == missing ]]; then
+                            echo repo/internal/absent
+                        else
+                            echo repo/internal/app
+                        fi
+                        ;;
+                    test*|build*) echo "$*" >> "$TRACE" ;;
+                    *) return 2 ;;
+                esac
+            }
+        """
+        expected = [
+            "test -count=1 repo/cmd/arteld repo/new",
+            "test -race -count=1 -timeout=20m repo/cmd/arteld repo/new",
+            "build ./cmd/...",
+        ]
+        for case in ("success", "list-error", "missing"):
+            with self.subTest(case=case):
+                result, trace = run_ci_shell(script, stubs, CASE=case)
+                self.assertEqual(result.returncode == 0, case == "success", result.stderr)
+                self.assertEqual(trace, expected if case == "success" else [])
+
+    def test_gitlab_dind_requires_independent_guest_success(self):
+        script = (ROOT / ".gitlab/ci/research-vm").read_text()
+        stubs = """
+            curl() { :; }
+            tar() {
+                local inputs="${@: -1}"
+                mkdir -p "$inputs/go/bin"
+                cat > "$inputs/go/bin/go" <<'STUB'
+#!/bin/bash
+case "$*" in
+    version) echo 'go version go1.27.5 linux/amd64' ;;
+    'env GOVERSION GOOS GOARCH') printf '%s\\n' go1.27.5 linux amd64 ;;
+    'mod download') touch "$GOMODCACHE/downloaded" ;;
+    'mod verify') test -f "$GOMODCACHE/downloaded" ;;
+    *) exit 2 ;;
+esac
+STUB
+                chmod +x "$inputs/go/bin/go"
+            }
+            git() {
+                case "$*" in
+                    'diff --exit-code HEAD -- go.mod go.sum') : ;;
+                    'archive --format=tar HEAD') echo committed-source ;;
+                    *) return 2 ;;
+                esac
+            }
+            docker() {
+                [[ -z "${DOCKER_CONTEXT:-}" ]] || return 2
+                local mode other
+                if [[ "$1" == build ]]; then
+                    local inputs="${@: -1}"
+                    [[ -x "$inputs/go/bin/go" && -f "$inputs/modules/downloaded" &&
+                       -f "$inputs/research-vm-guest" && ! -e "$inputs/go.tar.gz" &&
+                       "$(cat "$inputs/source.tar")" == committed-source ]]
+                    return
+                fi
+                [[ "$1" == run && "$*" == *" --network=none --cap-drop=ALL "* &&
+                   "$*" == *" --security-opt=no-new-privileges --user 2000:2000 "* &&
+                   "$*" == *" -accel tcg,thread=multi "* ]] || return 2
+                case "$*" in
+                    *" 52m "*" lsm=landlock artel_ci=supported "*) mode=supported; other=unavailable ;;
+                    *" 15m "*" lsm=capability artel_ci=unavailable "*) mode=unavailable; other=supported ;;
+                    *) return 2 ;;
+                esac
+                echo "$mode" >> "$TRACE"
+                if [[ "$mode" == "$FAILED_BOOT" ]]; then
+                    case "$FAILURE" in
+                        missing) return 33 ;;
+                        foreign) echo "ARTEL_CI_PASS $other"; return 33 ;;
+                        duplicate) echo "ARTEL_CI_PASS $mode" ;;
+                        timeout) echo "ARTEL_CI_PASS $mode"; return 124 ;;
+                    esac
+                fi
+                printf 'ARTEL_CI_PASS %s\\r\\n' "$mode"
+                return 33
+            }
+            tee() {
+                command tee "$@"
+                [[ "$FAILURE" != tee || "$1" != *"/$FAILED_BOOT.log" ]]
+            }
+        """
+        cases = [("", "")] + [
+            (mode, failure)
+            for mode in ("supported", "unavailable")
+            for failure in ("missing", "foreign", "duplicate", "timeout", "tee")
+        ]
+        for mode, failure in cases:
+            with self.subTest(mode=mode, failure=failure):
+                result, trace = run_ci_shell(
+                    script, stubs, FAILED_BOOT=mode, FAILURE=failure, DOCKER_CONTEXT="default",
+                    DOCKER_HOST="tcp://docker:2376", DOCKER_TLS_VERIFY="1",
+                    DOCKER_CERT_PATH="/certs/client",
+                )
+                self.assertEqual(trace, ["supported", "unavailable"], result.stderr)
+                self.assertEqual(result.returncode == 0, not failure, result.stderr)
+                if failure:
+                    self.assertIn(f"Guest {mode} failed", result.stderr)
 
     def test_supported_guest_requires_both_full_test_runs(self):
         guest = (ROOT / ".github/ci/research-vm-guest").read_text()
