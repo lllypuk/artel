@@ -79,14 +79,35 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(trace, boots, result.stderr)
                 self.assertEqual(result.returncode == 0, not failure, result.stderr)
 
-    def test_gitlab_matrix_classifies_real_diffs(self):
+    def test_pre_mr_requires_vm_for_risk_and_rejects_checkout_drift(self):
         with tempfile.TemporaryDirectory() as directory:
-            checkout = Path(directory)
-            env = dict(PATH="/usr/bin:/bin", HOME=directory, GIT_CONFIG_NOSYSTEM="1")
+            temp = Path(directory)
+            checkout = temp / "checkout"
+            scripts = checkout / "scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "pre-mr").write_text((ROOT / "scripts/pre-mr").read_text())
+            (scripts / "research-vm").write_text('echo vm >> "$TRACE"\n')
+            trace = temp / "trace"
+            bash_env = temp / "stubs"
+            bash_env.write_text("""
+                go() { [[ "$*" == "mod verify" ]] && echo verify >> "$TRACE"; }
+                make() {
+                    [[ "$*" == check ]] || return 2
+                    echo check >> "$TRACE"
+                    if [[ "$DRIFT" == untracked ]]; then touch untracked; fi
+                    if [[ "$DRIFT" == head ]]; then
+                        git -c user.name=Tester -c user.email=tester@localhost \
+                            commit --allow-empty -qm 'change HEAD'
+                    fi
+                }
+            """)
+            env = dict(PATH="/usr/bin:/bin", HOME=directory, GIT_CONFIG_NOSYSTEM="1",
+                       BASH_ENV=str(bash_env), TRACE=str(trace))
+
             def git(*args):
                 return subprocess.check_output(
-                    ["git", "-c", "user.name=CI Test", "-c", "user.email=ci@localhost",
-                     "-C", directory, *args], env=env, text=True,
+                    ["git", "-c", "user.name=Tester", "-c", "user.email=tester@localhost",
+                     "-C", checkout, *args], env=env, text=True,
                 ).strip()
 
             def commit():
@@ -94,130 +115,80 @@ class BuildTests(unittest.TestCase):
                 git("commit", "-qm", "test fixture")
                 return git("rev-parse", "HEAD")
 
-            def matrix(base, head, source="merge_request_event"):
-                return subprocess.check_output(
-                    ["bash", ROOT / ".gitlab/ci/matrix"], cwd=checkout, text=True, timeout=10,
-                    env=dict(env, CI_PIPELINE_SOURCE=source, CI_COMMIT_SHA=head,
-                             CI_COMMIT_REF_PROTECTED="true",
-                             CI_MERGE_REQUEST_IID="17", CI_COMMIT_BEFORE_SHA=base,
-                             CI_MERGE_REQUEST_DIFF_BASE_SHA=base),
+            def check(base, expected, drift="", status=0):
+                trace.write_text("")
+                result = subprocess.run(
+                    ["bash", scripts / "pre-mr", base], cwd=checkout, text=True,
+                    capture_output=True, timeout=10, env=dict(env, DRIFT=drift),
                 )
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(trace.read_text().splitlines(), expected)
 
             git("init", "-q")
-            (checkout / "internal/store").mkdir(parents=True)
-            state = checkout / "internal/store/state.go"
-            state.touch()
+            (checkout / "internal/acp").mkdir(parents=True)
+            risk = checkout / "internal/acp/isolation.go"
+            risk.touch()
             readme = checkout / "README.md"
             readme.write_text("before")
             base = commit()
             readme.write_text("after")
-            (checkout / "docs").mkdir()
-            (checkout / "docs/screenshot.png").touch()
             docs = commit()
-            self.assertIn("extends: .documents", matrix(base, docs))
-            self.assertNotIn("extends: .go", matrix(base, docs))
-            self.assertIn('ARTEL_CI_CACHE_SCOPE: "main"', matrix(base, docs, "push"))
-            state.unlink()
-            storage = commit()
-            self.assertIn('ARTEL_CI_STORAGE: "1"', matrix(docs, storage))
-            self.assertNotIn("research-vm:", matrix(docs, storage))
-            (checkout / ".gitlab-ci.yml").touch()
-            ci = commit()
-            self.assertIn("research-vm:", matrix(storage, ci))
-            self.assertIn('ARTEL_CI_STORAGE: "0"', matrix(storage, ci))
-            mixed = matrix(base, ci)
-            self.assertIn('ARTEL_CI_CACHE_SCOPE: "mr-17"', mixed)
-            self.assertIn('ARTEL_CI_STORAGE: "1"', mixed)
-            self.assertIn("research-vm:", mixed)
-            self.assertIn('ARTEL_CI_AUTHORITY: "1"', matrix("0" * 40, ci))
+            check(base, ["verify", "check"])
+            risk.rename(checkout / "moved.go")
+            commit()
+            check(docs, ["verify", "check", "vm"])
+            check("missing-main", ["verify", "check", "vm"])
+            check("--vm-only", ["verify", "vm"])
+            check(docs, ["verify", "check"], drift="untracked", status=1)
+            (checkout / "untracked").unlink()
+            check(docs, ["verify", "check"], drift="head", status=1)
 
-    def test_gitlab_host_runs_all_packages_and_filters_only_research(self):
-        script = (ROOT / ".gitlab/ci/go").read_text()
+    def test_local_kvm_requires_independent_guest_success(self):
+        script = (ROOT / "scripts/research-vm").read_text()
         stubs = """
-            pinned-lint() {
-                if [[ "$1" == version ]]; then
-                    echo 'golangci-lint has version 2.16.0'
-                else
-                    echo "lint $*" >> "$TRACE"
-                    test "${CASE:-}" != lint-error
+            readelf() {
+                if [[ "$1" == -h ]]; then
+                    echo "Advanced Micro Devices X86-64"
+                elif [[ "$FAILURE" == dynamic ]]; then
+                    echo INTERP
                 fi
             }
-            gofmt() { :; }
-            python3() { :; }
             go() {
-                case "$*" in
-                    version) echo 'go version go1.27.5 linux/amd64' ;;
-                    'env GOVERSION GOOS GOARCH') printf '%s\\n' go1.27.5 linux amd64 ;;
-                    'mod download -json')
-                        echo "$*" >> "$TRACE"
-                        test "${CASE:-}" != download-error
-                        ;;
-                    'mod verify')
-                        echo "$*" >> "$TRACE"
-                        test "${CASE:-}" != verify-error
-                        ;;
-                    'list ./...')
-                        printf '%s\\n' repo/internal/app repo/internal/acp repo/new
-                        test "${CASE:-}" != list-error
-                        ;;
-                    'list ./internal/acp') echo repo/internal/acp ;;
-                    'list ./internal/app') echo "repo/internal/${CASE:-app}" ;;
-                    test*) echo "$*" >> "$TRACE" ;;
-                    'build ./cmd/...')
-                        echo "$*" >> "$TRACE"
-                        test "${CASE:-}" != build-error
-                        ;;
-                    *) return 2 ;;
-                esac
+                [[ "$*" == "test -c -o "* && "$CGO_ENABLED:$GOOS:$GOARCH" == 0:linux:amd64 ]] || return 2
+                cat > "$4" <<'STUB'
+#!/bin/bash
+cat "$(dirname "$0")/research.tests"
+STUB
+                chmod +x "$4"
             }
-        """
-        result, trace = run_ci_shell(script, stubs, GOLANGCI_LINT="pinned-lint", ARTEL_CI_STORAGE="1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        preparation = ["mod download -json", "mod verify", "build ./cmd/...", "lint run --timeout=12m ./..."]
-        self.assertEqual(trace[:len(preparation)], preparation)
-        trace = trace[len(preparation):]
-        self.assertEqual(trace[0], "test repo/new")
-        self.assertIn("TestRunResearchBlocksManagedWorktreesRootExposure", trace[1])
-        self.assertTrue(trace[1].endswith("$ ./internal/acp"))
-        self.assertIn("TestResearchExecutorCancelReapsDescendantsAndCleansUp", trace[2])
-        self.assertTrue(trace[2].endswith("$ ./internal/app"))
-        self.assertTrue(all("-count" not in invocation for invocation in trace[:3]))
-        self.assertIn("-race -count=1 -timeout=20m ./internal/store -run", trace[3])
-        self.assertEqual(len(trace), 4)
-        for case, expected in (("download-error", preparation[:1]), ("verify-error", preparation[:2]),
-                               ("build-error", preparation[:3]), ("lint-error", preparation),
-                               ("list-error", preparation), ("missing", preparation)):
-            result, trace = run_ci_shell(script, stubs, GOLANGCI_LINT="pinned-lint", CASE=case)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(trace, expected)
-
-    def test_gitlab_dind_requires_independent_guest_success(self):
-        setup = """
-            root="$TMPDIR/checkout"
-            mkdir -p "$root/.github/ci" "$root/.gitlab/ci"
-            cp .github/ci/research-vm.Dockerfile "$root/.github/ci/"
-            cp .gitlab/ci/research-vm-guest "$root/.gitlab/ci/"
-            printf artifact > "$root/research-tests.tar"
-            cd "$root"
-        """
-        script = setup + (ROOT / ".gitlab/ci/research-vm").read_text()
-        stubs = """
-            docker() {
-                [[ -z "${DOCKER_CONTEXT:-}" ]] || return 2
+            podman() {
                 local mode other
+                if [[ "$1" == info ]]; then
+                    if [[ "$FAILURE" == rootful ]]; then echo false; else echo true; fi
+                    return
+                fi
                 if [[ "$1" == build ]]; then
                     local inputs="${@: -1}"
-                    [[ "$*" == *" --file .github/ci/research-vm.Dockerfile "* &&
+                    [[ "$*" == *" --http-proxy=false --layers "* &&
+                       "$*" == *" --file .github/ci/research-vm.Dockerfile "* &&
                        -f .github/ci/research-vm.Dockerfile &&
                        -d "$inputs/go" && -d "$inputs/modules" &&
-                       -f "$inputs/research-vm-guest" &&
-                       "$(cat "$inputs/source.tar")" == artifact ]] || return 2
+                       -f "$inputs/research-vm-guest" && "$*" == *" --iidfile "* ]] || return 2
+                    tar -tf "$inputs/source.tar" > "$TMPDIR/archive"
+                    for file in internal/acp/research.test internal/app/research.test \
+                        internal/acp/research.tests internal/app/research.tests \
+                        internal/acp/testdata/research_agent.py; do
+                        grep -Fxq "$file" "$TMPDIR/archive" || return 2
+                    done
+                    echo local-image > "${@: -2:1}"
                     echo build >> "$TRACE"
                     return
                 fi
                 [[ "$1" == run && "$*" == *" --network=none --cap-drop=ALL "* &&
-                   "$*" == *" --security-opt=no-new-privileges --user 2000:2000 "* &&
-                   "$*" == *" -accel tcg,thread=multi "* ]] || return 2
+                   "$*" == *" --device=/dev/kvm "* && "$*" == *" --user=2000:2000 "* &&
+                   "$*" == *" --group-add=keep-groups "* &&
+                   "$*" == *" --entrypoint timeout local-image "* &&
+                   "$*" == *" -accel kvm -cpu host "* && "$*" != *" --privileged "* ]] || return 2
                 case "$*" in
                     *" 52m "*" lsm=landlock artel_ci=supported "*) mode=supported; other=unavailable ;;
                     *" 15m "*" lsm=capability artel_ci=unavailable "*) mode=unavailable; other=supported ;;
@@ -240,7 +211,7 @@ class BuildTests(unittest.TestCase):
                 [[ "$FAILURE" != tee || "$1" != *"/$FAILED_BOOT.log" ]]
             }
         """
-        cases = [("", "")] + [
+        cases = [("", ""), ("", "rootful"), ("", "dynamic")] + [
             (mode, failure)
             for mode in ("supported", "unavailable")
             for failure in ("missing", "foreign", "duplicate", "timeout", "tee")
@@ -248,22 +219,21 @@ class BuildTests(unittest.TestCase):
         for mode, failure in cases:
             with self.subTest(mode=mode, failure=failure):
                 result, trace = run_ci_shell(
-                    script, stubs, FAILED_BOOT=mode, FAILURE=failure, DOCKER_CONTEXT="default",
-                    DOCKER_HOST="tcp://docker:2376", DOCKER_TLS_VERIFY="1",
-                    DOCKER_CERT_PATH="/certs/client",
+                    script, stubs, FAILED_BOOT=mode, FAILURE=failure,
                 )
-                self.assertEqual(trace, ["build", "supported", "unavailable"], result.stderr)
+                boots = [] if failure in ("rootful", "dynamic") else ["build", "supported", "unavailable"]
+                self.assertEqual(trace, boots, result.stdout + result.stderr)
                 self.assertEqual(result.returncode == 0, not failure, result.stderr)
                 if mode:
                     self.assertIn(f"Guest {mode} failed", result.stderr)
 
-    def test_gitlab_guest_rejects_empty_and_skipped_tests(self):
+    def test_local_guest_rejects_empty_and_skipped_tests(self):
         setup = """
             mkdir -p "$TMPDIR/acp" "$TMPDIR/app"
             echo AcpScenario > "$TMPDIR/acp/research.tests"
             echo AppScenario > "$TMPDIR/app/research.tests"
         """
-        script = setup + (ROOT / ".gitlab/ci/research-vm-guest").read_text()
+        script = setup + (ROOT / "scripts/research-vm-guest").read_text()
         stubs = """
             mount() { :; }
             mkdir() { if [[ "$*" != "-p /dev/shm" ]]; then command mkdir "$@"; fi; }

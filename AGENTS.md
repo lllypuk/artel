@@ -10,6 +10,8 @@ Artel is being built from scratch for a private pilot. It currently has no users
 
 After every code change run `make lint test`. Before completing each plan task run its additional gates, initially `make lint test build`. Final acceptance uses `make check`. See `docs/development.md` for isolated CLI examples and delivery boundaries. Never commit failing lint/tests or disable checks to pass. Use golangci-lint 2.16.0; `GOLANGCI_LINT` can point to a private installation. No automatic host package installation.
 
+Before opening a GitLab MR, run `bash scripts/pre-mr <main-ref-or-sha>` on the clean commit to be submitted, using the intended main base. This includes `go mod verify` and `make check`. It also requires both research VM boots on rootless Podman with KVM when isolation or validation paths change or the diff cannot be verified. The lightweight GitLab job checks formatting, Python and selected offline Go tests. See [the pre-MR command](docs/development.md#local-verification-before-a-gitlab-mr).
+
 ## Choosing tests
 
 - Before adding a test, name the failure the owner or a calling agent would observe and explain how it could pass the existing checks. If an existing test already detects it, adding none is a valid outcome.
