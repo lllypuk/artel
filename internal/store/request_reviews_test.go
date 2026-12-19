@@ -158,24 +158,29 @@ func (b *reviewStoreBoard) startWithReadyWorkspace() string {
 	if err := json.Unmarshal(res.Body, &req); err != nil {
 		b.t.Fatal(err)
 	}
-	b.mutate(req.ID, domain.Coordinator, "", "start", RequestInput{})
+	b.startReadyRequest(req.ID)
+	return req.ID
+}
+
+func (b *reviewStoreBoard) startReadyRequest(id string) {
+	b.t.Helper()
+	b.mutate(id, domain.Coordinator, "", "start", RequestInput{})
 	if _, _, err := b.s.PinRequestWorkspace(b.t.Context(), RequestWorkspace{
-		RequestID:     req.ID,
+		RequestID:     id,
 		ProjectRoot:   "/test-review",
 		RepoCommonDir: "/test-review/.git",
 		BaseRevision:  b.baseSHA,
-		Branch:        RequestWorkspaceBranchPrefix + req.ID,
-		WorktreePath:  "/tmp/wt-" + req.ID,
+		Branch:        RequestWorkspaceBranchPrefix + id,
+		WorktreePath:  "/tmp/wt-" + id,
 	}); err != nil {
 		b.t.Fatal(err)
 	}
-	if _, err := b.s.MarkRequestWorkspaceReady(b.t.Context(), req.ID, RequestWorkspaceIdentity{
+	if _, err := b.s.MarkRequestWorkspaceReady(b.t.Context(), id, RequestWorkspaceIdentity{
 		WorktreeDev: "1", WorktreeIno: "2", GitFileDev: "1", GitFileIno: "3",
-		AdminGitDir: "/test-review/.git/worktrees/" + req.ID, AdminMarker: uuid.NewV4().String(),
+		AdminGitDir: "/test-review/.git/worktrees/" + id, AdminMarker: uuid.NewV4().String(),
 	}); err != nil {
 		b.t.Fatal(err)
 	}
-	return req.ID
 }
 
 func (b *reviewStoreBoard) addDoneCard(reqID, sha string) domain.RequestCard {

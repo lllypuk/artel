@@ -6,6 +6,7 @@ import (
 	"flag"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"unicode/utf8"
@@ -17,13 +18,14 @@ import (
 const epicUsage = `Usage: artelctl epic-goals create|propose|show|decide --project UUID [flags]
   create   Record --brief TEXT [--epic-key KEY] without starting work
   propose  Append --file JSON (including expected_version, initially 0) to --goal UUID
-  show     Read --goal UUID with version diffs, decisions, requests and plans
+  show     Read --goal UUID with version diffs, decisions, requests and plans [--after CURSOR]
   decide   Record --decision approved|changes_requested|deferred|rejected for --goal UUID --expected-version N [--comment TEXT]
 Owner only. Reuse --request-id UUID and identical inputs to retry a mutation.`
 
 type epicOptions struct {
 	endpoint, tokenPath, project, goal, key, brief, epicKey, file, decision, comment string
 	version                                                                          int64
+	after                                                                            string
 }
 
 func (o *epicOptions) flags(command string, out io.Writer) *flag.FlagSet {
@@ -39,6 +41,8 @@ func (o *epicOptions) flags(command string, out io.Writer) *flag.FlagSet {
 		fs.StringVar(&o.goal, "goal", "", "goal UUID")
 	}
 	switch command {
+	case "show":
+		fs.StringVar(&o.after, "after", "", "next_after from the preceding history page")
 	case "create":
 		fs.StringVar(&o.brief, "brief", "", "requested goal")
 		fs.StringVar(&o.epicKey, "epic-key", "", "optional channel")
@@ -65,6 +69,9 @@ func (o epicOptions) payload(command string) (string, any, any, error) {
 		}
 		return path, payload, &domain.EpicGoal{}, nil
 	case "show":
+		if o.after != "" {
+			path += "?after=" + url.QueryEscape(o.after)
+		}
 		return path, nil, &domain.EpicGoalView{}, nil
 	case "decide":
 		if o.version < 1 || !domain.ValidEpicGoalDecision(domain.EpicGoalDecisionKind(o.decision)) {
@@ -91,18 +98,25 @@ func (o epicOptions) payload(command string) (string, any, any, error) {
 
 func epicGoalsCmd(args []string, out, errOut io.Writer) int {
 	if len(args) < 1 {
-		return printOutput(out, epicUsage)
+		return resultFail(errOut, "epic-goals", 2, epicUsage)
 	}
 	return runEpicCommand(args[0], args[1:], out, errOut)
 }
+
 func runEpicCommand(cmd string, args []string, out, errOut io.Writer) int {
-	if cmd == "--help" || cmd == "-h" {
+	switch cmd {
+	case "--help", "-h":
 		return printOutput(out, epicUsage)
+	case "create", "propose", "show", "decide":
+	default:
+		return resultFail(errOut, "epic-goals", 2, epicUsage)
 	}
 	var o epicOptions
 
-	fs := o.flags(cmd, out)
+	fs := o.flags(cmd, io.Discard)
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		fs.SetOutput(out)
+		fs.Usage()
 		return 0
 	} else if err != nil || fs.NArg() != 0 {
 		return resultFail(errOut, "epic-goals", 2, "invalid options")

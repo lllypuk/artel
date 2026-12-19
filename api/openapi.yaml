@@ -46,7 +46,7 @@ paths:
         default: {$ref: '#/components/responses/Error'}
     get:
       operationId: listWorkRequests
-      description: List the project board in creation order, including each request's stored workspace binding when prepared.
+      description: List the project board in creation order with workspace bindings. A page may end before the requested limit to fit 4 MiB. Continue with next_after until zero.
       security: [{owner: []}]
       parameters:
         - {name: project_id, in: query, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -1903,11 +1903,16 @@ paths:
       - {name: goal, in: path, required: true, schema: {$ref: "#/components/schemas/UUID"}}
     get:
       operationId: getEpicGoal
-      description: Read proposals with differences, owner decisions, effective links and frozen plan references.
+      description: Read current goal and links with a bounded page of proposals, differences, decisions and plan references. Pass next_after as after until omitted.
+      parameters:
+        - name: after
+          in: query
+          description: Opaque next_after from the previous page.
+          schema: {type: string, pattern: '^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$'}
       security: [{owner: []}]
       responses:
         '200':
-          description: Goal with complete history
+          description: Goal with history page
           content:
             application/json:
               schema: {$ref: '#/components/schemas/EpicGoalView'}
@@ -2820,7 +2825,7 @@ components:
       additionalProperties: false
       required: [brief]
       properties:
-        brief: {type: string, minLength: 1, maxLength: 16384}
+        brief: {type: string, minLength: 1, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
         epic_key: {$ref: '#/components/schemas/EpicKey'}
     EpicGoal:
       type: object
@@ -2829,7 +2834,7 @@ components:
       properties:
         id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
-        brief: {type: string, minLength: 1, maxLength: 16384}
+        brief: {type: string, minLength: 1, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
         epic_key: {$ref: '#/components/schemas/EpicKey'}
         current_version: {type: integer, format: int64, minimum: 0}
         created_at: {type: string, format: date-time}
@@ -2839,17 +2844,17 @@ components:
       required: [id, description, required]
       properties:
         id: {$ref: '#/components/schemas/EpicKey'}
-        description: {type: string, minLength: 1, maxLength: 4096}
+        description: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
         required: {type: boolean}
-        check: {type: string, minLength: 1, maxLength: 4096}
+        check: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
     EpicItem:
       type: object
       additionalProperties: false
       required: [key, title]
       properties:
         key: {$ref: '#/components/schemas/EpicKey'}
-        title: {type: string, minLength: 1, maxLength: 1024}
-        summary: {type: string, maxLength: 4096}
+        title: {type: string, minLength: 1, maxLength: 1024, x-max-utf8-bytes: 1024, description: "At most 1024 bytes in UTF-8."}
+        summary: {type: string, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
         criteria_ids: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/EpicKey'}}
         depends_on: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/EpicKey'}}
     EpicGoalLink:
@@ -2880,8 +2885,8 @@ components:
       required: [expected_version, goal, boundaries, criteria, delivery_scope]
       properties:
         expected_version: {type: integer, format: int64, minimum: 0}
-        goal: {type: string, minLength: 1, maxLength: 16384}
-        boundaries: {type: array, minItems: 1, maxItems: 64, items: {type: string, minLength: 1, maxLength: 4096}}
+        goal: {type: string, minLength: 1, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
+        boundaries: {type: array, minItems: 1, maxItems: 64, items: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}}
         criteria: {type: array, minItems: 1, maxItems: 64, items: {allOf: [{$ref: '#/components/schemas/EpicCriterion'}, {type: object, required: [check]}]}}
         delivery_scope: {type: array, minItems: 1, maxItems: 32, items: {allOf: [{$ref: '#/components/schemas/EpicItem'}, {type: object, required: [criteria_ids], properties: {criteria_ids: {type: array, minItems: 1, items: {$ref: '#/components/schemas/EpicKey'}}}}]}}
     EpicGoalVersion:
@@ -2892,8 +2897,8 @@ components:
         goal_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         version: {type: integer, format: int64, minimum: 1}
-        goal: {type: string, minLength: 1, maxLength: 16384}
-        boundaries: {type: array, minItems: 1, maxItems: 64, items: {type: string, minLength: 1, maxLength: 4096}}
+        goal: {type: string, minLength: 1, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
+        boundaries: {type: array, minItems: 1, maxItems: 64, items: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}}
         criteria: {type: array, minItems: 1, maxItems: 64, items: {$ref: '#/components/schemas/EpicCriterion'}}
         delivery_scope: {type: array, minItems: 1, maxItems: 32, items: {$ref: '#/components/schemas/EpicItem'}}
         requests: {type: array, items: {$ref: '#/components/schemas/EpicGoalLink'}}
@@ -2909,8 +2914,8 @@ components:
       properties:
         goal_id: {$ref: '#/components/schemas/UUID'}
         version: {type: integer, format: int64, minimum: 0}
-        goal: {type: string, minLength: 1, maxLength: 16384}
-        boundaries: {type: array, minItems: 1, maxItems: 64, items: {type: string, minLength: 1, maxLength: 4096}}
+        goal: {type: string, minLength: 1, maxLength: 16384, x-max-utf8-bytes: 16384, description: "At most 16384 bytes in UTF-8."}
+        boundaries: {type: array, minItems: 1, maxItems: 64, items: {type: string, minLength: 1, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}}
         criteria: {type: array, minItems: 1, maxItems: 64, items: {$ref: '#/components/schemas/EpicCriterion'}}
         item: {$ref: '#/components/schemas/EpicItem'}
     EpicDecisionInput:
@@ -2920,7 +2925,7 @@ components:
       properties:
         expected_version: {type: integer, format: int64, minimum: 1}
         decision: {type: string, enum: [approved, changes_requested, deferred, rejected]}
-        comment: {type: string, maxLength: 4096}
+        comment: {type: string, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
     EpicDecision:
       type: object
       additionalProperties: false
@@ -2931,7 +2936,7 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         goal_version: {type: integer, format: int64, minimum: 1}
         decision: {type: string, enum: [approved, changes_requested, deferred, rejected]}
-        comment: {type: string, maxLength: 4096}
+        comment: {type: string, maxLength: 4096, x-max-utf8-bytes: 4096, description: "At most 4096 bytes in UTF-8."}
         actor: {type: string, enum: [owner]}
         created_at: {type: string, format: date-time}
         requests: {type: array, items: {$ref: '#/components/schemas/EpicGoalLink'}}
@@ -2948,6 +2953,7 @@ components:
       additionalProperties: false
       required: [goal, versions, decisions, requests]
       properties:
+        next_after: {type: string, description: Opaque cursor for the next page. Omitted on the last page.}
         goal: {$ref: '#/components/schemas/EpicGoal'}
         versions: {type: array, items: {$ref: '#/components/schemas/EpicGoalVersion'}}
         decisions: {type: array, items: {$ref: '#/components/schemas/EpicDecision'}}

@@ -116,9 +116,9 @@ type EpicGoalRequestLink struct {
 	LinkedAt        string `json:"linked_at"`
 }
 
-// EpicGoalView returns the goal together with its full immutable version,
-// decision, and request-link history.
+// EpicGoalView pairs the current goal and links with a page of immutable history.
 type EpicGoalView struct {
+	NextAfter string                `json:"next_after,omitempty"`
 	Plans     []EpicPlanRef         `json:"plans,omitempty"`
 	Goal      EpicGoal              `json:"goal"`
 	Versions  []EpicGoalVersion     `json:"versions"`
@@ -211,9 +211,18 @@ func validateEpicGoalDeliveryScope(items []EpicGoalDeliveryItem, criteriaByID ma
 	return nil
 }
 
-// ValidateEpicGoalVersion validates one immutable version of epic conditions
-// and, when prev is non-nil, ensures no previously mandatory criterion is lost.
+// ValidateEpicGoalVersion checks explicit links. Their results have no
+// per-item version and cannot satisfy managed prerequisites.
 func ValidateEpicGoalVersion(v EpicGoalVersion, prev *EpicGoalVersion) error {
+	for _, item := range v.DeliveryScope {
+		if len(item.DependsOn) > 0 {
+			return Invalid("item dependencies require a managed goal")
+		}
+	}
+	return validateEpicConditions(v, prev)
+}
+
+func validateEpicConditions(v EpicGoalVersion, prev *EpicGoalVersion) error {
 	if !validEpicGoalText(v.Goal, EpicGoalMaxTextBytes, true) {
 		return Invalid("epic goal text required")
 	}

@@ -113,6 +113,15 @@ func TestManagedGoalDependencyAndResultVersions(t *testing.T) {
 	if !slices.Equal(next.Diff.AffectedItems, []string{"feature-a", "feature-b"}) {
 		t.Fatalf("wrong impact %+v", next.Diff)
 	}
+	for _, link := range next.Requests {
+		want := int64(0)
+		if link.RequestID == other {
+			want = 1
+		}
+		if link.GoalVersion != want {
+			t.Fatalf("suspended version in proposal: %+v", link)
+		}
+	}
 	mustStartPromptAndCheckGoal(t, b.s, independent, id, 1, "other", "pk")
 	decision.ExpectedVersion = 3
 	newer := mustDecideEpicGoal(t, b.s, domain.RequestOwner, id, "", decision)
@@ -132,6 +141,9 @@ func TestManagedGoalDependencyAndResultVersions(t *testing.T) {
 	view, err := b.s.ReadEpicGoal(t.Context(), b.projectID, id)
 	if err != nil || !slices.Equal(view.Plans, []domain.EpicPlanRef{{RequestID: a, Version: 1, GoalVersion: 1}}) || len(view.Decisions) != 2 {
 		t.Fatalf("history changed: %+v %v", view, err)
+	}
+	if !slices.Equal(view.Versions[1].Requests, reorder.Requests) || !slices.Equal(view.Versions[2].Requests, next.Requests) || !slices.Equal(view.Decisions[0].Requests, dec.Requests) {
+		t.Fatal("old proposal or approval links mutated")
 	}
 }
 
@@ -186,5 +198,62 @@ func TestManagedGoalConcurrentApproval(t *testing.T) {
 	view, err := b.s.ReadEpicGoal(t.Context(), b.projectID, id)
 	if errs[1] != nil || err != nil || len(view.Decisions) != 1 || len(view.Requests) != 2 {
 		t.Fatalf("concurrent approvals: %v %v %+v", errs, err, view)
+	}
+}
+
+func TestExplicitGoalRejectsItemDependencies(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	id := createStoreRequest(t, b.s, b.projectID, "Explicit request")
+	in := sampleEpicGoalInput(b.projectID, EpicGoalRequestBinding{RequestID: id, DeliveryItemKey: "feature-a"})
+	in.DeliveryScope[1].DependsOn = []string{"feature-a"}
+	_, err := b.s.CreateEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), in)
+	assertStoreErrCode(t, err, "invalid_request")
+	in.DeliveryScope[1].DependsOn = nil
+	view := mustCreateEpicGoal(t, b.s, domain.RequestOwner, in)
+	in.DeliveryScope[1].DependsOn = []string{"feature-a"}
+	_, err = b.s.ReviseEpicGoalVersion(t.Context(), domain.RequestOwner, view.Goal.ID, uuid.NewV4().String(), ReviseEpicGoalVersionInput{
+		ProjectID: b.projectID, ExpectedVersion: 1, Goal: in.Goal, Criteria: in.Criteria, Boundaries: in.Boundaries, DeliveryScope: in.DeliveryScope,
+	})
+	assertStoreErrCode(t, err, "invalid_request")
+}
+
+func TestManagedGoalStaleDelivery(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	if _, err := b.s.SetProjectDeliveryPolicy(t.Context(), b.projectID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{PublishBranch: boolVal(true), CreatePullRequest: boolVal(true)}); err != nil {
+		t.Fatal(err)
+	}
+	id, in := newEpicBrief(t, b)
+	in.DeliveryScope = in.DeliveryScope[:1]
+	mustReviseEpicGoal(t, b.s, domain.RequestOwner, id, in)
+	approve := DecideEpicGoalInput{ProjectID: b.projectID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved}
+	req := mustDecideEpicGoal(t, b.s, domain.RequestOwner, id, "", approve).Requests[0].RequestID
+	b.startReadyRequest(req)
+	rev := strings.Repeat("a", 40)
+	b.addDoneCard(req, rev)
+	b.mutate(req, domain.Coordinator, "", "close", RequestInput{Revision: rev, Verification: "passed", Summary: "done"})
+	prepare := func() error {
+		_, err := b.s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{RequestID: req, IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionPublishBranch, ExpectedRevision: rev})
+		return err
+	}
+	if err := prepare(); err != nil {
+		t.Fatalf("fresh result: %v", err)
+	}
+	group := mustCreateSeparatePRGroup(t, b.s, b.projectID, []domain.DeliveryGroupMemberSpec{{RequestID: req}})
+	if group.Members[0].Readiness != domain.DeliveryMemberReadinessReady {
+		t.Fatalf("fresh group member: %+v", group.Members[0])
+	}
+	in.ExpectedVersion = 1
+	in.Criteria[0].Check = "also check replicas"
+	mustReviseEpicGoal(t, b.s, domain.RequestOwner, id, in)
+	for _, reapproved := range []bool{false, true} {
+		if reapproved {
+			approve.ExpectedVersion = 2
+			mustDecideEpicGoal(t, b.s, domain.RequestOwner, id, "", approve)
+		}
+		assertStoreErrCode(t, prepare(), "conflict")
+		live, err := b.s.DeliveryGroupDetail(t.Context(), group.Group.ID)
+		if err != nil || live.Members[0].Readiness != domain.DeliveryMemberReadinessBlocked || live.Members[0].BlockedReason != "stale_epic_result" || live.Units[0].ReadinessState != domain.DeliveryUnitReadinessBlockedMember {
+			t.Fatalf("stale group reapproved=%v: %+v %v", reapproved, live.Members, err)
+		}
 	}
 }

@@ -10,10 +10,16 @@ import (
 func mountEpicGoals(mux *http.ServeMux, s *store.Store) {
 	const goals = "/acp/v1/projects/{project}/epic-goals"
 	mux.HandleFunc("GET "+goals+"/{goal}", func(w http.ResponseWriter, r *http.Request) {
-		if !requireOwnerNoQuery(w, r) {
+		if err := requireRequestOwner(r); err != nil {
+			publicError(w, err)
 			return
 		}
-		view, err := s.ReadEpicGoal(r.Context(), r.PathValue("project"), r.PathValue("goal"))
+		query, err := parseStrictQueryParams(r)
+		if err != nil || len(query) > 1 || (len(query) == 1 && !query.Has("after")) {
+			publicError(w, domain.Invalid("invalid epic history query"))
+			return
+		}
+		view, err := s.ReadEpicGoalPage(r.Context(), r.PathValue("project"), r.PathValue("goal"), query.Get("after"))
 		sendJSONValue(w, view, err)
 	})
 	mux.HandleFunc("POST "+goals, func(w http.ResponseWriter, r *http.Request) {

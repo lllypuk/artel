@@ -14,6 +14,10 @@ type RequestQuery struct {
 	Limit                  int
 }
 
+// The CLI reads at most 4 MiB per response. Count encoded bytes, including
+// JSON escaping, and reserve room for the page envelope and cursor.
+const requestResponseBytes = 4 << 20
+
 type RequestPage struct {
 	Items     []json.RawMessage `json:"items"`
 	NextAfter int64             `json:"next_after"`
@@ -148,16 +152,18 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 	}
 	defer func() { _ = rows.Close() }()
 	var cursor int64
+	remaining := requestResponseBytes - 64
 	for rows.Next() {
 		if len(out.Items) == q.Limit {
 			out.NextAfter = cursor
 			break
 		}
+		var rowID int64
 		var data []byte
 		var baseRev, branch, wtPath, wsState sql.NullString
 		var reqRequired bool
 		var projMode string
-		if err := rows.Scan(&cursor, &data, &baseRev, &branch, &wtPath, &wsState, &reqRequired, &projMode); err != nil {
+		if err := rows.Scan(&rowID, &data, &baseRev, &branch, &wtPath, &wsState, &reqRequired, &projMode); err != nil {
 			return out, err
 		}
 		var req domain.Request
@@ -185,6 +191,15 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 		if err != nil {
 			return out, err
 		}
+		if len(encoded)+1 > remaining {
+			if len(out.Items) == 0 {
+				return out, domain.Invalid("request exceeds page size")
+			}
+			out.NextAfter = cursor
+			break
+		}
+		remaining -= len(encoded) + 1
+		cursor = rowID
 		out.Items = append(out.Items, encoded)
 	}
 	return out, rows.Err()

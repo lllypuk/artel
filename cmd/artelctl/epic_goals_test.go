@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 func (e *epicCLIEnv) goalCommand(project string, want int, args ...string) string {
@@ -104,5 +106,81 @@ func (e *epicCLIEnv) loseEpicApproval(project, key string, args []string) string
 	default:
 		e.t.Fatal("approval did not reach daemon")
 		return ""
+	}
+}
+
+func TestEpicGoalsCLIUsageStreams(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "no-owner-fallback")
+	for _, args := range [][]string{
+		{}, {"bogus"}, {"bogus", "--help"}, {"bogus", "--goal", uuid.NewV4().String(), "--project", uuid.NewV4().String()},
+		{"create", "--unknown"}, {"decide", "--expected-version", "not-a-number"},
+	} {
+		var out, stderr bytes.Buffer
+		code := run(append([]string{"epic-goals"}, args...), &out, &stderr)
+		if code != 2 || out.Len() != 0 || stderr.Len() == 0 {
+			t.Errorf("%v returned %d stdout=%q stderr=%q", args, code, out.String(), stderr.String())
+		}
+	}
+	for _, args := range [][]string{{"--help"}, {"-h"}, {"create", "--help"}, {"decide", "-h"}, {"propose", "--help"}, {"show", "--help"}} {
+		var out, stderr bytes.Buffer
+		code := run(append([]string{"epic-goals"}, args...), &out, &stderr)
+		if code != 0 || out.Len() == 0 || stderr.Len() != 0 {
+			t.Errorf("%v returned %d stdout=%q stderr=%q", args, code, out.String(), stderr.String())
+		}
+	}
+}
+
+func TestEpicGoalsCLILargePages(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	e := newEpicCLIEnv(t)
+	project := e.createProject("pages").ID
+	g := mustUnmarshalJSON[domain.EpicGoal](t, e.goalCommand(project, 0, "create", "--brief", "Large history"))
+	const count = 22
+	var bounds []string
+	for i := range 50 {
+		bounds = append(bounds, fmt.Sprintf("%02d", i)+strings.Repeat("a", 4094))
+	}
+	var items []domain.EpicGoalDeliveryItem
+	for i := range count {
+		items = append(items, domain.EpicGoalDeliveryItem{Key: fmt.Sprintf("item-%d", i), Title: "Role", CriteriaIDs: []string{"access"}})
+	}
+	in := store.ReviseEpicGoalVersionInput{ProjectID: project, Goal: "Access", Boundaries: bounds, Criteria: []domain.EpicGoalCriterion{{ID: "access", Description: "roles", Check: "deny", Required: true}}, DeliveryScope: items}
+	for i := range count {
+		in.ExpectedVersion = int64(i)
+		if _, err := e.store.ReviseEpicGoalVersion(t.Context(), domain.RequestOwner, g.ID, uuid.NewV4().String(), in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.goalCommand(project, 0, "decide", "--goal", g.ID, "--expected-version", fmt.Sprint(count), "--decision", "approved")
+	page := mustUnmarshalJSON[domain.EpicGoalView](t, e.goalCommand(project, 0, "show", "--goal", g.ID))
+	if page.NextAfter == "" || page.Goal.CurrentVersion != count || len(page.Decisions) != 0 {
+		t.Fatal("missing history cursor or wrong current version")
+	}
+	tail := mustUnmarshalJSON[domain.EpicGoalView](t, e.goalCommand(project, 0, "show", "--goal", g.ID, "--after", page.NextAfter))
+	versions := slices.Concat(page.Versions, tail.Versions)
+	if len(versions) != count || tail.NextAfter != "" || len(tail.Decisions) != 1 || tail.Decisions[0].GoalVersion != count {
+		t.Fatal("incomplete proposal or decision history")
+	}
+	for i, v := range versions {
+		if v.Version != int64(i+1) {
+			t.Fatalf("version gap at %d", i)
+		}
+	}
+	raw, _ := e.runOwner(0, "list", "--project", project, "--limit", "50")
+	list := mustUnmarshalJSON[store.RequestPage](t, raw)
+	if list.NextAfter == 0 {
+		t.Fatal("missing request cursor")
+	}
+	raw, _ = e.runOwner(0, "list", "--project", project, "--limit", "50", "--after", fmt.Sprint(list.NextAfter))
+	rest := mustUnmarshalJSON[store.RequestPage](t, raw)
+	requests := slices.Concat(list.Items, rest.Items)
+	if rest.NextAfter != 0 || len(requests) != count {
+		t.Fatal("incomplete request list")
+	}
+	for i, data := range requests {
+		req := mustUnmarshalJSON[domain.Request](t, string(data))
+		if req.EpicWork == nil || req.EpicWork.Item.Key != items[i].Key {
+			t.Fatalf("missing request %d", i)
+		}
 	}
 }

@@ -42,7 +42,7 @@ func (v EpicGoalVersion) WorkFor(item EpicGoalDeliveryItem) EpicWork {
 
 // ValidateEpicProposal supplements the legacy explicit-link contract.
 func ValidateEpicProposal(v EpicGoalVersion, prev *EpicGoalVersion) error {
-	if err := ValidateEpicGoalVersion(v, prev); err != nil {
+	if err := validateEpicConditions(v, prev); err != nil {
 		return err
 	}
 	graph := map[string][]string{}

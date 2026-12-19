@@ -141,22 +141,3 @@ func (t *requestTx) activateEpicItem(g domain.EpicGoal, v domain.EpicGoalVersion
 	_, err = t.tx.ExecContext(t.ctx, `UPDATE work_requests SET record=json_set(record,'$.goal',?,'$.epic_work',json(?)) WHERE id=?`, title, string(body), id)
 	return err
 }
-
-func epicPlanRefs(ctx context.Context, tx *sql.Tx, goalID string) ([]domain.EpicPlanRef, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT p.request_id,p.version,json_extract(p.record,'$.epic_goal_version')
- FROM epic_goal_requests l JOIN request_plan_versions p ON p.request_id=l.request_id
- WHERE l.goal_id=? AND json_extract(p.record,'$.epic_goal_version') IS NOT NULL ORDER BY p.request_id,p.version`, goalID)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var refs []domain.EpicPlanRef
-	for rows.Next() {
-		var ref domain.EpicPlanRef
-		if err := rows.Scan(&ref.RequestID, &ref.Version, &ref.GoalVersion); err != nil {
-			return nil, err
-		}
-		refs = append(refs, ref)
-	}
-	return refs, rows.Err()
-}

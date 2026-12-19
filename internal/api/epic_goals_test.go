@@ -1,6 +1,7 @@
 package api
 
 import (
+	"strings"
 	"testing"
 	"uuid"
 
@@ -14,7 +15,13 @@ func TestManagedGoalOwnerScope(t *testing.T) {
 	t.Cleanup(func() { _ = f.store.Close() })
 	project, _, _ := gitEventProject(t, f.store)
 	path := "/acp/v1/projects/" + project + "/epic-goals"
-	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, "POST", path, uuid.NewV4().String(), map[string]string{"brief": "live access"}, 200))
+	brief := strings.Repeat("я", 8192)
+	f.call(f.owner, "POST", path, uuid.NewV4().String(), map[string]string{"brief": brief + "я"}, 400)
+	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, "POST", path, uuid.NewV4().String(), map[string]string{"brief": brief}, 200))
+	if goal.Brief != brief {
+		t.Fatal("multi-byte brief truncated")
+	}
+	f.call(f.owner, "GET", path+"/"+goal.ID+"?after=bad", "", nil, 400)
 	path += "/" + goal.ID
 	proposal := map[string]any{"expected_version": 0, "goal": "deny", "boundaries": []string{"local"},
 		"criteria":       []domain.EpicGoalCriterion{{ID: "deny", Description: "old session", Required: true, Check: "request denied"}},
