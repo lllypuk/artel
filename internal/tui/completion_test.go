@@ -190,3 +190,83 @@ func TestArchivedProjectAttention(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAttentionReconcilesExternalClosure(t *testing.T) {
+	for _, choice := range []string{"", "yes"} {
+		t.Run("choice="+choice, func(t *testing.T) {
+			testOpenAttentionReconcilesExternalClosure(t, choice)
+		})
+	}
+}
+
+func testOpenAttentionReconcilesExternalClosure(t *testing.T, choice string) {
+	t.Helper()
+	item := AttentionItem{Kind: AttentionQuestion, Key: "question", ProjectID: testProjID, RequestID: testLiveReqID, DecisionID: testQuestionA}
+	var parentReads, decisionReads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			t.Errorf("attention issued %s", req.Method)
+		}
+		switch req.URL.Path {
+		case "/acp/v1/requests/" + item.RequestID:
+			_ = json.NewEncoder(w).Encode(domain.Request{ID: item.RequestID, State: domain.RequestClosedExternal})
+			parentReads.Add(1)
+		case "/acp/v1/requests/" + item.RequestID + "/decisions":
+			if decisionReads.Add(1) == 1 {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			dec := domain.RequestDecision{ID: item.DecisionID, RequestID: item.RequestID, Question: "Продолжать?", Options: []string{"yes", "no"}, Choice: choice}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []domain.RequestDecision{dec}, "next_after": 0})
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer srv.Close()
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	s := NewState(srv.URL)
+	open := OverviewSnapshot{Projects: []ProjectOverview{{ID: item.ProjectID}}, Attention: []AttentionItem{item},
+		ActiveRequests: []RequestRow{{RequestID: item.RequestID, State: "in_progress"}}}
+	s.ApplySnapshot(open, nil)
+	late := AttentionDetail{Item: item, Loaded: true, Decision: &domain.RequestDecision{Question: "Продолжать?", Options: []string{"yes", "no"}}}
+	s.Views = append(s.Views, ViewFrame{Kind: ViewAttention, Attention: &late})
+	r := runner{ctx: t.Context(), state: s, client: client, screen: &recordingScreen{w: 120, h: 40},
+		detailCh: make(chan detailResult, 1), detailFingerprints: map[string]string{}}
+
+	// Closure and the question are both absent from this limited overview.
+	s.ApplySnapshot(OverviewSnapshot{Projects: open.Projects}, nil)
+	r.refreshOpenDetail(false)
+	applyCompletionRead(t, &r)
+	att := s.CurrentView().Attention
+	if !att.requestClosedExternal || att.decisionCheckedAfterClosure || att.RefreshError == "" || att.Resolved {
+		t.Fatalf("read failure was confused with an answer or final absence: %+v", att)
+	}
+	r.refreshOpenDetail(false)
+	applyCompletionRead(t, &r)
+	s.ApplySnapshot(open, nil) // A late snapshot and a pre-closure response cannot undo the outcome.
+	s.ApplyAttentionDetail(late)
+	assertClosedQuestionFrame(t, s, choice)
+	r.refreshOpenDetail(false)
+	if r.detailInFlight || parentReads.Load() != 1 || decisionReads.Load() != 2 {
+		t.Fatalf("settled question read again: request=%d decisions=%d", parentReads.Load(), decisionReads.Load())
+	}
+}
+
+func assertClosedQuestionFrame(t *testing.T, s *State, choice string) {
+	t.Helper()
+	frame := strings.Join(RenderPlainLines(s, 120, 40, time.Now()), "\n")
+	if choice == "" {
+		if !strings.Contains(frame, "Без ответа на момент закрытия запроса") || strings.Contains(frame, "Ответ записан") {
+			t.Fatalf("wrong status for unanswered decision:\n%s", frame)
+		}
+	} else if !strings.Contains(frame, "Ответ записан") || !strings.Contains(frame, "Записанный выбор владельца") {
+		t.Fatalf("answer recorded before closure was lost:\n%s", frame)
+	}
+	if strings.Contains(frame, "requests answer") || strings.Contains(frame, "bash: --choice") {
+		t.Fatalf("closed question still offers a way to answer:\n%s", frame)
+	}
+}

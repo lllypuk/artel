@@ -45,6 +45,7 @@ At `as_of`, `live` exposes five operational queues/states plus summary counts:
   - `requests_incoming`: requests with `work_requests` `created_at` in the window.
   - `requests_completed`: requests with `state = 'done'` and `result.created_at` in the window.
   - `requests_backlog`: requests open at `end_at` (`created_at < end_at` and not `completed_at < end_at` when `to <= as_of`, or `created_at <= as_of` and not `completed_at <= as_of` otherwise), with state derived from timestamps (`todo`, `in_progress`, and `unknown_state` for legacy pre-v11 rows lacking `started_at` when evaluated under `to <= as_of` or with `completed_at` after `as_of`, while preserving `in_progress` at non-strict `as_of` when `completed_at IS NULL` and current state is `in_progress`).
+  - `external_closed_at` is a separate backlog cutoff for requests closed outside Artel. Exclude the request and its unfinished cards from backlog when `external_closed_at < to` for historical windows (`to <= as_of`), or when `external_closed_at <= as_of` otherwise. The cutoff leaves completion counts and card stages intact.
   - `completed_request_lead_time`: full lifetime `completed_at - created_at` for requests completed in the window.
   - `open_request_elapsed`: `end_at - created_at` for requests in `requests_backlog`.
   - `completed_request_queue_time`: `started_at - created_at` for requests completed in the window (`unknown_count` incremented if `started_at IS NULL`).
@@ -67,6 +68,7 @@ At `as_of`, `live` exposes five operational queues/states plus summary counts:
 
 - `owner_decision_wait_ms`: merged union of clipped `[created_at, answered_at or as_of)` decision intervals.
 - `blocked_ms`: merged union of clipped `[coalesce(ended_at, reconciled_at), unblocked_at or as_of)` intervals for turns with `blocked = 1`. `unknown_block_intervals` counts currently blocked `acp_assignments` lacking an open blocked turn.
+- `external_closed_at` caps the decision and block wait intervals above before clipping them to the reporting window. Closure at exactly `to` falls outside the historical window, so decisions still unanswered at that boundary remain in the open count. Closure at exactly `as_of` ends open waits and clears the open decision count for an inclusive snapshot.
 - `combined_human_wait_ms`: merged union of decision wait and blocked intervals.
 - `overlap_ms`: `owner_decision_wait_ms + blocked_ms - combined_human_wait_ms`.
 - `ProjectWaits` provides both `per_request_totals` (sum across requests) and `wall_clock` (union across all requests in the project).

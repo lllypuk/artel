@@ -304,27 +304,45 @@ func (c *Client) fetchAttentionDetail(ctx context.Context, item AttentionItem, i
 		Loaded: true,
 	}
 	if item.Kind == AttentionQuestion {
-		dec, clipped, err := c.FindDecisionBounded(ctx, item.RequestID, item.DecisionID)
-		if err != nil {
-			detail.LoadError = formatLoadErrorRU(err)
-			return detail
-		}
-		detail.HistoryClipped = clipped
-		if dec != nil {
-			redacted := c.redactDecision(*dec)
-			detail.Decision = &redacted
-			detail.Resolved = strings.TrimSpace(redacted.Choice) != ""
-			return detail
-		}
-		if clipped {
-			detail.ScanningHistory = true
-			return detail
-		}
-		detail.LoadError = "Вопрос не найден в списке решений запроса"
-		return detail
+		return c.fetchQuestionDetail(ctx, item, false, false)
 	}
 
 	return c.fetchBlockerDetail(ctx, detail, includeMetrics)
+}
+
+func (c *Client) fetchQuestionDetail(ctx context.Context, item AttentionItem, closedExternal, lookupParent bool) AttentionDetail {
+	detail := AttentionDetail{Item: item, Loaded: true, requestClosedExternal: closedExternal}
+	if lookupParent {
+		req, err := c.GetRequest(ctx, item.RequestID)
+		if err != nil {
+			detail.LoadError = "Не удалось прочитать состояние запроса: " + formatLoadErrorRU(err)
+			return detail
+		}
+		if req.ID != item.RequestID {
+			detail.LoadError = "Получено состояние другого запроса"
+			return detail
+		}
+		detail.requestClosedExternal = req.State == domain.RequestClosedExternal
+	}
+
+	dec, clipped, err := c.FindDecisionBounded(ctx, item.RequestID, item.DecisionID)
+	if err != nil {
+		detail.LoadError = formatLoadErrorRU(err)
+		return detail
+	}
+	detail.HistoryClipped = clipped
+	switch {
+	case dec != nil:
+		redacted := c.redactDecision(*dec)
+		detail.Decision = &redacted
+		detail.Resolved = strings.TrimSpace(redacted.Choice) != ""
+		detail.decisionCheckedAfterClosure = detail.requestClosedExternal
+	case clipped:
+		detail.ScanningHistory = true
+	default:
+		detail.LoadError = "Вопрос не найден в списке решений запроса"
+	}
+	return detail
 }
 
 func (c *Client) fetchBlockerDetail(ctx context.Context, detail AttentionDetail, includeMetrics bool) AttentionDetail {

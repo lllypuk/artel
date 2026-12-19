@@ -20,8 +20,8 @@ func runRequestCloseExternal(args []string, out, errOut io.Writer) int {
 		return resultFail(errOut, "requests", 2, err.Error())
 	}
 	reason := strings.TrimSpace(opts.reason)
-	if reason == "" || !validCanonicalID(opts.blockEventID) {
-		return resultFail(errOut, "requests", 2, "nonempty --reason and valid --block-event-id UUID required")
+	if !validResultArgumentText(reason, 8192, true) || !validCanonicalID(opts.blockEventID) {
+		return resultFail(errOut, "requests", 2, "nonempty UTF-8 --reason (up to 8192 bytes after trimming) and valid --block-event-id UUID required")
 	}
 	key, err := resultKey(opts.requestKey)
 	if err != nil {

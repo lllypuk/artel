@@ -1371,3 +1371,85 @@ func verifySettledDoneCardHistoryCache(t *testing.T, fx *cardHistoryRunnerFixtur
 		return fx.doneCompareMetHits.Load() > doneCompareMet1 && fx.doneCompareCrdHits.Load() > doneCompareCrd1
 	}, diag)
 }
+
+func TestOpenCardHistorySettlesAtExternalClosure(t *testing.T) {
+	fx := cardHistoryRunnerFixture{base: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	closedAt := fx.base.Add(2 * time.Minute).Format(time.RFC3339Nano)
+	var taskReads, transitionReads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		enc := json.NewEncoder(w)
+		switch req.URL.Path {
+		case "/acp/v1/requests/" + testLiveReqID:
+			_ = enc.Encode(domain.Request{ID: testLiveReqID, State: domain.RequestClosedExternal,
+				ExternalClosure: &domain.ExternalRequestClosure{ClosedAt: closedAt}})
+		case "/v1/stats/tasks/" + testCardA:
+			m := fx.makeCardMetrics(testLiveReqID, testCardA, "development", 120_000, 1000)
+			if taskReads.Add(1) == 1 {
+				m.Window.AsOf = fx.base.Add(time.Minute).Format(time.RFC3339Nano)
+				m.Flow.State = "planned"
+			}
+			_ = enc.Encode(m)
+		case "/acp/v1/requests/" + testLiveReqID + "/cards/" + testCardA + "/transitions":
+			transitionReads.Add(1)
+			tr := domain.CardTransition{RequestID: testLiveReqID, CardID: testCardA, From: "planned",
+				To: "development", CreatedAt: fx.base.Format(time.RFC3339Nano)}
+			_ = enc.Encode(map[string]any{"items": []domain.CardTransition{tr}, "next_after": 0})
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer srv.Close()
+	client, err := NewClient(srv.URL, testSecretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	s := NewState(srv.URL)
+	open := OverviewSnapshot{ActiveRequests: []RequestRow{{RequestID: testLiveReqID, State: "in_progress"}}}
+	s.ApplySnapshot(open, nil)
+	late := CardHistoryDetail{RequestID: testLiveReqID, CardID: testCardA, RequestState: "in_progress"}
+	s.Views = append(s.Views, ViewFrame{Kind: ViewCardHistory, CardHistory: &late})
+	r := runner{ctx: t.Context(), state: s, client: client, screen: &recordingScreen{w: 120, h: 48},
+		detailCh: make(chan detailResult, 1), detailFingerprints: map[string]string{}, cardHistoryLiveAfter: map[string]time.Time{}}
+
+	s.ApplySnapshot(OverviewSnapshot{}, nil) // The closed request fell out of the overview.
+	r.refreshOpenDetail(false)
+	applyCompletionRead(t, &r)
+	d := s.CurrentView().CardHistory
+	if d.ExternalClosedAt != closedAt || !d.finalMetricsPending() || !cardHistorySnapshotsDisagree(d) {
+		t.Fatalf("closure or outstanding snapshot mismatch lost: %+v", d)
+	}
+	s.ApplySnapshot(open, nil)
+	late = *d
+	late.RequestState = "in_progress"
+	late.ExternalClosedAt = ""
+	s.ApplyCardHistory(late)
+	if s.CurrentView().CardHistory.RequestState != domain.RequestClosedExternal {
+		t.Fatal("late overview or detail reopened a closed request")
+	}
+	s.ApplySnapshot(OverviewSnapshot{}, nil)
+	r.refreshOpenDetail(false)
+	applyCompletionRead(t, &r)
+	frame := strings.Join(RenderPlainLines(s, 120, 48, time.Now()), "\n")
+	if !strings.Contains(frame, "2м 00с (до закрытия запроса)") ||
+		!strings.Contains(frame, "на момент закрытия запроса") || strings.Contains(frame, "идёт сейчас") {
+		t.Fatalf("card history did not freeze the final stage at closure:\n%s", frame)
+	}
+	r.refreshOpenDetail(false)
+	if r.detailInFlight || taskReads.Load() != 2 || transitionReads.Load() != 2 {
+		t.Fatalf("settled history still polling: task=%d transitions=%d", taskReads.Load(), transitionReads.Load())
+	}
+}
+
+func TestCardHistoryFreezesPlannedCardWithoutTransitions(t *testing.T) {
+	fx := cardHistoryRunnerFixture{base: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
+	m := fx.makeCardMetrics(testLiveReqID, testCardA, "planned", 0, 0)
+	d := CardHistoryDetail{RequestID: testLiveReqID, CardID: testCardA, RequestState: domain.RequestClosedExternal,
+		ExternalClosedAt: fx.base.Add(time.Minute).Format(time.RFC3339Nano), TaskMetrics: &m, Loaded: true, TransitionsLoaded: true}
+	s := NewState("http://127.0.0.1")
+	s.Views = append(s.Views, ViewFrame{Kind: ViewCardHistory, CardHistory: &d})
+	frame := strings.Join(RenderPlainLines(s, 120, 48, time.Now()), "\n")
+	if !strings.Contains(frame, "Переходов нет · длит. в «запланирована»: 1м 00с (до закрытия запроса)") {
+		t.Fatalf("planned card duration did not end at closure:\n%s", frame)
+	}
+}

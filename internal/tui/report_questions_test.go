@@ -852,3 +852,32 @@ func TestRequestReportQuestionMarksHideContentAndKeepCalendarDates(t *testing.T)
 		c.open(testQuestionB, localBase.Add(6*time.Hour)),
 	)
 }
+
+func TestQuestionReportCapsUnansweredWaitAtExternalClosure(t *testing.T) {
+	rep, base := noRevmuxQuestionReport()
+	closedAt := base.Add(80 * time.Second)
+	rep.Metrics.Flow.ExternalClosedAt = strPtr(closedAt.Format(time.RFC3339Nano))
+	historical := renderQuestionReport(rep, base.Add(time.Hour))
+	if !strings.Contains(historical, "с ответом 1 · открыто 1") || strings.Contains(historical, "без ответа на момент закрытия") {
+		t.Fatalf("pre-closure questions lost their historical status: %s", historical)
+	}
+
+	rep.Metrics.Flow.State = "closed_external"
+	rep.Metrics.Waits.OwnerDecisionWaitMS = 70_000
+	rep.Metrics.Autonomy.OwnerDecisionsOpenAtEnd = 0
+	for _, snapshot := range []time.Time{closedAt, closedAt.Add(time.Hour)} {
+		rep.QuestionsAsOf = snapshot.Format(time.RFC3339Nano)
+		rep.Metrics.Window.AsOf = rep.QuestionsAsOf
+		frame := renderQuestionReport(rep, snapshot)
+		for _, want := range []string{
+			"с ответом 1 · открыто 0 · без ответа при закрытии 1",
+			"· без ответа на момент закрытия",
+			"Без ответа на момент закрытия: " + ShortID(testQuestionB) + " (ожидание 50с)",
+			"общее ожидание решений 1м 10с",
+		} {
+			if !strings.Contains(frame, want) {
+				t.Fatalf("snapshot %s missing %q in %s", snapshot, want, frame)
+			}
+		}
+	}
+}

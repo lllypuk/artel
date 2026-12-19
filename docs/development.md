@@ -651,7 +651,7 @@ Owner-only event streaming and external notify-only alerts allow the request ini
 
 #### Event replay and live SSE (`requests events`, `requests watch`)
 
-`GET /acp/v1/events` and `GET /acp/v1/stream` emit durable, privacy-safe lifecycle events (`decision_requested`, `decision_answered`, `work_blocked`, `request_completed`, `card_done`) scoped by the daemon's `instance_id`. Payloads carry only typed identifiers and state metadata (never question prose, options, channel dialogue, secrets, or tool output); fetch details separately with owner credentials via `requests decisions`, `requests review`, `requests result`, `requests channel`, or `notifications details`.
+`GET /acp/v1/events` and `GET /acp/v1/stream` emit durable, privacy-safe lifecycle events (`decision_requested`, `decision_answered`, `work_blocked`, `request_completed`, `request_closed_external`, `card_done`) scoped by the daemon's `instance_id`. Payloads carry only typed identifiers and state metadata (never question prose, options, channel dialogue, secrets, or tool output); fetch details separately with owner credentials via `requests decisions`, `requests review`, `requests result`, `requests channel`, or `notifications details`.
 
 ```sh
 requests events --request "$REQUEST" --after 0 --limit 100
@@ -669,7 +669,7 @@ To wait for one event in an active session, use both `--request` and `--cursor-f
   --cursor-file "$ARTEL_TMP/private/attention-$REQUEST.json"
 ```
 
-- The command prints one JSON line for the next `decision_requested`, `work_blocked` or `request_completed` event. It advances the cursor past `card_done` and `decision_answered` without printing them. Before acting, read the current decision, channel or result using owner credentials. The command cannot wake an inactive conversation.
+- The command prints one JSON line for the next `decision_requested`, `work_blocked` or `request_completed` event. It advances the cursor past `card_done`, `decision_answered` and `request_closed_external` without printing them. Before acting, read the current decision, channel or result using owner credentials. The command cannot wake an inactive conversation.
 - Exit 0 confirms output and cursor persistence. Exit 1 covers cancellation before a match (including SIGINT or SIGTERM), cursor errors and output failures. Invalid flags return 2. Without `--until`, the subscription streams continuously and a normal cancellation returns 0.
 - If stdout succeeds but saving the cursor fails, the same event can appear again. Deduplicate by `(instance_id, event_id)`. Both modes hold a private advisory lock beside the cursor from before loading it until exit. A second watch on that path fails. Leave the lock file in place, even between invocations.
 
@@ -688,7 +688,7 @@ NOTIF_JSON=$("$ARTELCTL" notifications bind \
   --request "$REQUEST" --client agterm --session "$AGTERM_SESSION_UUID")
 ```
 
-Use `notifications binding --request "$REQUEST"` to inspect the current binding, `notifications bind ... --expected-version N` to rebind cleanly to another `agterm` session UUID (which supersedes unstarted `pending` items without redirecting `delivering`, `unknown`, `queued`, `confirmed`, or `dismissed` items), and `notifications unbind --request "$REQUEST" --expected-version N` to revoke it. Late binding atomically materializes open decisions, active blocks, or `request_completed` without recreating answered, cleared, or already-recorded items.
+Use `notifications binding --request "$REQUEST"` to inspect the current binding, `notifications bind ... --expected-version N` to rebind cleanly to another `agterm` session UUID (which supersedes unstarted `pending` items without redirecting `delivering`, `unknown`, `queued`, `confirmed`, or `dismissed` items), and `notifications unbind --request "$REQUEST" --expected-version N` to revoke it. Late binding atomically materializes open decisions or active blocks for open requests, or `request_completed` for requests in `done`, without recreating answered, cleared, or already-recorded items. Requests in `closed_external` produce no late-binding notification.
 
 2. **Run the long-lived passive receiver in a separate process/shell**:
 
@@ -891,7 +891,7 @@ When a request remains blocked or unfinished inside Artel and is finished extern
 
 #### Closing a blocked request finished outside Artel (`requests close-external`)
 
-After recording the external completion, use `requests events --request "$REQUEST_ID"` to find the current `work_blocked` event for the blocked participant. Confirm its `event_id` and the full `external_completion.claimed.revision` from the saved evidence.
+After recording the external completion, use `requests events --request "$REQUEST_ID"` to read the block history. While `has_more` is true, repeat the command with `--after NEXT_AFTER` using the previous page's `next_after`. Once `has_more` is false, select the current `work_blocked` event for the blocked participant. Confirm its `event_id` and the full `external_completion.claimed.revision` from the saved evidence.
 
 ```bash
 "$ARTELCTL" requests close-external \
@@ -901,7 +901,7 @@ After recording the external completion, use `requests events --request "$REQUES
   --request-id "$CLOSURE_REQUEST_ID"
 ```
 
-The owner-only `PUT /acp/v1/requests/{request}/close-external` validates the evidence and current block in one transaction. It rejects an archived project, a stale or unrelated event, missing or different evidence, ACP in setup or running, and pending or running review with HTTP 409. An event for a degraded round without a blocked participant is insufficient. Supply a nonempty reason up to 8192 UTF-8 bytes after trimming. Repeat an uncertain response with the same idempotency UUID and payload to retrieve the original JSON receipt, including its server timestamp, even after project archival. A changed payload with that key or a fresh closure after success returns HTTP 409.
+The owner-only `PUT /acp/v1/requests/{request}/close-external` validates the evidence and current block in one transaction. It rejects an archived project, a stale or unrelated event, missing or different evidence, ACP in setup or running, and pending or running review with HTTP 409. An event for a degraded round without a blocked participant is insufficient. Supply a nonempty reason up to 8192 UTF-8 bytes after trimming. Repeat an uncertain response with the same idempotency UUID and normalized payload to retrieve the original JSON receipt, including its server timestamp, even after project archival. A different payload after trimming the reason, or a fresh closure after success, returns HTTP 409.
 
 The request moves to `closed_external`. `requests show` exposes the closure in `external_closure` and returns `result: null`. The `request_closed_external` event carries only lifecycle identifiers and time. Card, question, review and event history stays readable. Current waits and blocks stop at closure. The request moves into the TUI's read-only completed section with the label «Закрыт владельцем». Normal completion and autonomy counts, review gates, merge status and dependent delivery eligibility still require their existing evidence. The operation launches or interrupts no ACP work or review.
 

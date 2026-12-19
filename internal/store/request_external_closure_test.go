@@ -62,6 +62,7 @@ func TestCloseExternalRequestArchiveGuardAndReceiptReplay(t *testing.T) {
 		}
 		b.sql("UPDATE projects SET archived=1 WHERE id=?", b.project)
 
+		in.Reason = " \t" + in.Reason + "\n"
 		replay, err := b.CloseExternalRequest(t.Context(), reqID, key, in)
 		if err != nil || first.Status != replay.Status || !bytes.Equal(first.Body, replay.Body) {
 			t.Fatalf("archived request did not replay the committed receipt: %+v, %v", replay, err)
@@ -104,6 +105,30 @@ func TestCloseExternalRequestFencesOwnerWake(t *testing.T) {
 				runExternalClosureWakeRace(t, closeRequest, wake)
 			}
 		})
+	}
+}
+
+func TestCloseExternalRequestRejectsSupersededBlock(t *testing.T) {
+	b := board(t)
+	reqID, in := prepareExternalClosure(t, b)
+	b.act(reqID, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "Resume work"})
+	claim := b.start(reqID, domain.Coordinator)
+	if err := b.FinishACP(t.Context(), claim, "blocked again"); err != nil {
+		t.Fatal(err)
+	}
+	events, err := b.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest := events.Events[len(events.Events)-1]
+	if latest.Kind != domain.RequestEventWorkBlocked || latest.EventID == in.BlockEventID {
+		t.Fatalf("expected a new block event, got %+v", events.Events)
+	}
+	_, err = b.CloseExternalRequest(t.Context(), reqID, uuid.NewV4().String(), in)
+	assertDomainErrorCode(t, err, "conflict")
+	in.BlockEventID = latest.EventID
+	if _, err := b.CloseExternalRequest(t.Context(), reqID, uuid.NewV4().String(), in); err != nil {
+		t.Fatalf("closure against current block: %v", err)
 	}
 }
 

@@ -341,6 +341,29 @@ func TestExternalCompletionCLIAndStatsRequestJSONAndText(t *testing.T) {
 	assertCLIStatsAfterExternalCompletion(t, env, shaNotInRepo, firstRec, beforeRep)
 }
 
+func TestCloseExternalCLIRejectsInvalidUTF8BeforePUT(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "owner.token")
+	if err := os.WriteFile(tokenPath, []byte(strings.Repeat("2", 64)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("invalid reason reached HTTP: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	var out, errOut bytes.Buffer
+	code := runRequestCloseExternal([]string{
+		"--endpoint", srv.URL, "--token-file", tokenPath,
+		"--request", uuid.NewV4().String(), "--revision", strings.Repeat("a", 40),
+		"--block-event-id", uuid.NewV4().String(), "--reason", " invalid " + string([]byte{0xff}) + " ",
+	}, &out, &errOut)
+	if code != 2 || out.Len() != 0 {
+		t.Fatalf("invalid reason: exit=%d stdout=%q stderr=%q", code, &out, &errOut)
+	}
+}
+
 func TestExternalCompletionCLIReceiptMismatchRejected(t *testing.T) {
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
 	base := t.TempDir()

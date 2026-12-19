@@ -24,6 +24,8 @@ type CardHistoryDetail struct {
 	ProjectName        string
 	RequestGoal        string
 	RequestState       string
+	ExternalClosedAt   string
+	RequestError       string
 	CardTitles         map[string]string
 	Loaded             bool
 	TaskMetrics        *store.CardMetricsReport
@@ -43,6 +45,8 @@ type FetchCardHistoryOptions struct {
 	IncludeTask            bool
 	IncludeTransitions     bool
 	RequestState           string
+	ExternalClosedAt       string
+	RequestRowMissing      bool
 	CardTitle              string
 	CardTitles             map[string]string
 	PrevTaskMetrics        *store.CardMetricsReport
@@ -291,7 +295,14 @@ func (d *CardHistoryDetail) finalMetricsPending() bool {
 	if d == nil || d.TaskMetrics == nil {
 		return false
 	}
-	return d.TaskMetrics.Flow.State == "done" &&
+	if d.RequestState == domain.RequestClosedExternal {
+		closedAt, closedOK := parseRFC3339Maybe(d.ExternalClosedAt)
+		asOf, asOfOK := parseRFC3339Maybe(d.TaskMetrics.Window.AsOf)
+		if !closedOK || !asOfOK || asOf.Before(closedAt) {
+			return true
+		}
+	}
+	return (d.TaskMetrics.Flow.State == "done" || d.RequestState == domain.RequestClosedExternal) &&
 		(len(d.TaskMetrics.Live.Running) != 0 ||
 			d.TaskMetrics.DeveloperEffort.OpenTurns > 0 ||
 			d.TaskMetrics.Reliability.OpenTurns > 0)
@@ -411,14 +422,30 @@ func (c *Client) FetchCardHistoryWithOptions(
 	}
 
 	detail := CardHistoryDetail{
-		RequestID:    requestID,
-		CardID:       cardID,
-		CardTitle:    SanitizeInline(RedactSecret(opts.CardTitle, c.secret())),
-		ProjectName:  projectName,
-		RequestGoal:  goal,
-		RequestState: opts.RequestState,
-		CardTitles:   cloneCardTitles(opts.CardTitles),
-		Loaded:       true,
+		RequestID:        requestID,
+		CardID:           cardID,
+		CardTitle:        SanitizeInline(RedactSecret(opts.CardTitle, c.secret())),
+		ProjectName:      projectName,
+		RequestGoal:      goal,
+		RequestState:     opts.RequestState,
+		ExternalClosedAt: opts.ExternalClosedAt,
+		CardTitles:       cloneCardTitles(opts.CardTitles),
+		Loaded:           true,
+	}
+
+	if detail.ExternalClosedAt == "" && (opts.RequestRowMissing && !domain.IsRequestClosed(detail.RequestState) ||
+		detail.RequestState == domain.RequestClosedExternal) {
+		req, err := c.GetRequest(ctx, requestID)
+		if err != nil {
+			detail.RequestError = formatLoadErrorRU(err)
+		} else if req.ID == requestID {
+			if detail.RequestState != domain.RequestClosedExternal {
+				detail.RequestState = req.State
+			}
+			if req.ExternalClosure != nil && req.State == domain.RequestClosedExternal {
+				detail.ExternalClosedAt = req.ExternalClosure.ClosedAt
+			}
+		}
 	}
 
 	if opts.IncludeTask {
@@ -463,9 +490,10 @@ func mergeCardHistoryFrame(prev *CardHistoryDetail, detail CardHistoryDetail) *C
 	if detail.RequestGoal == "" {
 		detail.RequestGoal = prev.RequestGoal
 	}
-	if detail.RequestState == "" {
+	if detail.RequestState == "" || prev.RequestState == domain.RequestClosedExternal {
 		detail.RequestState = prev.RequestState
 	}
+	detail.ExternalClosedAt = firstNonEmpty(prev.ExternalClosedAt, detail.ExternalClosedAt)
 	if len(detail.CardTitles) == 0 && len(prev.CardTitles) > 0 {
 		detail.CardTitles = cloneCardTitles(prev.CardTitles)
 	}

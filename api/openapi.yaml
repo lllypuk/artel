@@ -251,8 +251,9 @@ paths:
         work_blocked event. An archived project, conflicting state, active ACP, or pending or running
         review returns 409 for a new closure.
         The request becomes closed_external with a null result and its history remains readable.
-        An identical same-key retry returns the saved receipt even after project archival.
-        A changed payload with that key returns 409.
+        Surrounding whitespace is trimmed from the reason. A same-key retry with an identical
+        normalized payload returns the saved receipt even after project archival.
+        A different normalized payload with that key returns 409.
         Closure preserves review and delivery outcomes and emits request_closed_external.
       security: [{owner: []}]
       parameters:
@@ -266,7 +267,7 @@ paths:
               additionalProperties: false
               required: [reason, revision, block_event_id]
               properties:
-                reason: {type: string, minLength: 1, maxLength: 8192, description: Nonempty after trimming; limited to 8192 UTF-8 bytes}
+                reason: {type: string, minLength: 1, description: The trimmed reason must be nonempty and contain at most 8192 UTF-8 bytes}
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
                 block_event_id: {$ref: '#/components/schemas/UUID'}
       responses:

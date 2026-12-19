@@ -440,19 +440,7 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 	action := next.action
 	switch action.View {
 	case ViewAttention:
-		item := *action.Attention
-		go func() {
-			var det AttentionDetail
-			if next.includeMetrics {
-				det = r.client.FetchAttentionDetail(detCtx, item)
-			} else {
-				det = r.client.FetchAttentionDetailAuto(detCtx, item)
-			}
-			select {
-			case r.detailCh <- detailResult{seq: seq, attention: &det}:
-			case <-detCtx.Done():
-			}
-		}()
+		r.launchAttentionFetch(detCtx, seq, next)
 	case ViewRequest:
 		reqID := action.RequestID
 		if next.metricsOnly {
@@ -665,6 +653,32 @@ func (r *runner) launchAgentCompareFetch(detCtx context.Context, seq uint64, nex
 	}()
 }
 
+func (r *runner) launchAttentionFetch(ctx context.Context, seq uint64, next pendingDetailAction) {
+	item := *next.action.Attention
+	row, parentVisible := r.state.findRequestRow(item.RequestID)
+	closedExternal := row.State == domain.RequestClosedExternal
+	if att := r.state.CurrentView().Attention; att != nil && att.Item.Key == item.Key {
+		closedExternal = closedExternal || att.requestClosedExternal
+	}
+	lookupParent := !closedExternal && !parentVisible &&
+		!strings.HasPrefix(r.currentFingerprintForAction(next.action), "present|")
+	go func() {
+		var det AttentionDetail
+		switch {
+		case item.Kind == AttentionQuestion:
+			det = r.client.fetchQuestionDetail(ctx, item, closedExternal, lookupParent)
+		case next.includeMetrics:
+			det = r.client.FetchAttentionDetail(ctx, item)
+		default:
+			det = r.client.FetchAttentionDetailAuto(ctx, item)
+		}
+		select {
+		case r.detailCh <- detailResult{seq: seq, attention: &det}:
+		case <-ctx.Done():
+		}
+	}()
+}
+
 func (r *runner) launchCardHistoryFetch(detCtx context.Context, seq uint64, next pendingDetailAction) {
 	reqID := next.action.RequestID
 	cardID := next.action.CardID
@@ -674,6 +688,8 @@ func (r *runner) launchCardHistoryFetch(detCtx context.Context, seq uint64, next
 		IncludeTask:            next.includeTask,
 		IncludeTransitions:     next.includeTransitions,
 		RequestState:           hc.reqState,
+		ExternalClosedAt:       hc.externalClosedAt,
+		RequestRowMissing:      hc.requestRowMissing,
 		CardTitle:              hc.cardTitle,
 		CardTitles:             cloneCardTitles(hc.cardTitles),
 		PrevTaskMetrics:        cloneCardMetricsReport(next.prevTaskMetrics),
@@ -700,11 +716,13 @@ func (r *runner) launchCardHistoryFetch(detCtx context.Context, seq uint64, next
 }
 
 type cardHistoryContextInfo struct {
-	projectName string
-	goal        string
-	cardTitle   string
-	reqState    string
-	cardTitles  map[string]string
+	projectName       string
+	goal              string
+	cardTitle         string
+	reqState          string
+	externalClosedAt  string
+	requestRowMissing bool
+	cardTitles        map[string]string
 }
 
 func firstNonEmpty(cur, fallback string) string {
@@ -721,7 +739,9 @@ func (r *runner) cardHistoryContext(requestID, cardID string) cardHistoryContext
 		frame := r.state.Views[i]
 		info.mergeFrame(frame, requestID, cardID)
 	}
-	if row, ok := r.state.findRequestRow(requestID); ok && row.State != "" {
+	row, ok := r.state.findRequestRow(requestID)
+	info.requestRowMissing = !ok
+	if row.State != "" && info.reqState != domain.RequestClosedExternal {
 		info.reqState = row.State
 	}
 	return info
@@ -735,6 +755,7 @@ func (info *cardHistoryContextInfo) mergeFrame(frame ViewFrame, requestID, cardI
 		info.projectName = firstNonEmpty(info.projectName, ch.ProjectName)
 		info.goal = firstNonEmpty(info.goal, ch.RequestGoal)
 		info.reqState = firstNonEmpty(info.reqState, ch.RequestState)
+		info.externalClosedAt = firstNonEmpty(info.externalClosedAt, ch.ExternalClosedAt)
 		if len(info.cardTitles) == 0 && len(ch.CardTitles) > 0 {
 			info.cardTitles = ch.CardTitles
 		}
@@ -750,7 +771,16 @@ func (info *cardHistoryContextInfo) mergeFrame(frame ViewFrame, requestID, cardI
 		}
 		if cc.hasUsableMetrics() {
 			info.reqState = firstNonEmpty(info.reqState, cc.Metrics.Flow.State)
+			info.externalClosedAt = firstNonEmpty(info.externalClosedAt, derefString(cc.Metrics.Flow.ExternalClosedAt))
 		}
+	}
+	if frame.Kind == ViewRequest && frame.Request != nil && frame.Request.RequestID == requestID {
+		if req := frame.Request.Request; req != nil && req.ExternalClosure != nil {
+			info.externalClosedAt = firstNonEmpty(info.externalClosedAt, req.ExternalClosure.ClosedAt)
+		}
+	}
+	if info.externalClosedAt != "" {
+		info.reqState = domain.RequestClosedExternal
 	}
 }
 
@@ -808,11 +838,12 @@ func (r *runner) refreshOpenDetail(manual bool) {
 	}
 }
 
-func questionNeedsAutoRefresh(att *AttentionDetail, fpChanged bool) bool {
-	if fpChanged || !att.Loaded || att.LoadError != "" || att.RefreshError != "" || att.ScanningHistory || att.Decision == nil {
-		return true
+func questionNeedsAutoRefresh(att *AttentionDetail, fpChanged, missing bool) bool {
+	if att.decisionCheckedAfterClosure {
+		return false
 	}
-	return att.Resolved && strings.TrimSpace(att.Decision.Choice) == ""
+	return fpChanged || !att.Loaded || att.LoadError != "" || att.RefreshError != "" ||
+		att.ScanningHistory || att.Decision == nil || att.requestClosedExternal || (missing && !att.Resolved)
 }
 
 func blockerNeedsAutoRecovery(att *AttentionDetail) bool {
@@ -837,7 +868,7 @@ func (r *runner) refreshOpenAttentionDetail(att *AttentionDetail, manual bool) {
 		return
 	}
 	if item.Kind == AttentionQuestion {
-		if questionNeedsAutoRefresh(att, fpChanged) {
+		if questionNeedsAutoRefresh(att, fpChanged, !strings.HasPrefix(fp, "present|")) {
 			r.startDetailFetch(pendingDetailAction{action: act})
 		}
 		return
@@ -1112,7 +1143,8 @@ func cardHistoryTaskNeedsLivePoll(ch *CardHistoryDetail) bool {
 	if ch == nil || ch.TaskMetrics == nil || ch.TaskError != "" || ch.TaskStale {
 		return false
 	}
-	if ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending() {
+	if ch.RequestError != "" || ch.finalMetricsPending() ||
+		(!domain.IsRequestClosed(ch.RequestState) && ch.TaskMetrics.Flow.State != "done") {
 		return true
 	}
 	return ch.TransitionsLoaded && !ch.TransitionsStale && ch.TransitionsError == "" && cardHistorySnapshotsDisagree(ch)
@@ -1123,7 +1155,8 @@ func cardHistoryTransitionsNeedsLivePoll(ch *CardHistoryDetail) bool {
 		return false
 	}
 	if ch.TaskMetrics != nil && !ch.TaskStale && ch.TaskError == "" {
-		return ch.TaskMetrics.Flow.State != "done" || ch.finalMetricsPending() || cardHistorySnapshotsDisagree(ch)
+		return (!domain.IsRequestClosed(ch.RequestState) && ch.TaskMetrics.Flow.State != "done") ||
+			ch.finalMetricsPending() || cardHistorySnapshotsDisagree(ch)
 	}
 	if !ch.TransitionsClipped && len(ch.Transitions) > 0 && ch.Transitions[len(ch.Transitions)-1].To == "done" {
 		return false

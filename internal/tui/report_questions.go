@@ -18,6 +18,7 @@ const (
 	questionOpen
 	// questionAnswerNoTime: an answer is recorded without a usable time.
 	questionAnswerNoTime
+	questionClosedUnanswered
 )
 
 // reportQuestion is one request decision reduced to what the «Время и ревью»
@@ -111,8 +112,9 @@ type reportQuestions struct {
 	untimed int
 
 	// asOf is the snapshot of stats request the questions were read with.
-	asOf    time.Time
-	hasAsOf bool
+	asOf     time.Time
+	hasAsOf  bool
+	closedAt time.Time // Closure visible at the questions snapshot.
 	// metricsAsOf is the snapshot of the loaded summary, when there is one.
 	metricsAsOf time.Time
 	// order relates the snapshot of the questions to the snapshot of the
@@ -127,9 +129,10 @@ type reportQuestions struct {
 	// at the snapshot, including ones without an ask time; openLater counts
 	// questions asked after it, which are open now but unknown to the
 	// snapshot's totals.
-	withAnswer int
-	open       int
-	openLater  int
+	withAnswer       int
+	open             int
+	openLater        int
+	closedUnanswered int
 	// openWithWait counts open questions whose wait is measured.
 	openWithWait int
 	// Parity counts under the daemon's window rule: a question is asked when
@@ -189,6 +192,10 @@ func buildReportQuestions(d *RequestReportDetail, secret string) reportQuestions
 	if qs.metrics != nil {
 		qs.metricsAsOf, _ = parseRFC3339Time(qs.metrics.Window.AsOf)
 		qs.order = snapshotOrderOf(qs.hasAsOf, qs.asOf, qs.metricsAsOf)
+		closedAt, ok := parseRFC3339Time(derefString(qs.metrics.Flow.ExternalClosedAt))
+		if qs.hasAsOf && ok && !closedAt.After(qs.asOf) {
+			qs.closedAt = closedAt
+		}
 	}
 	for _, m := range d.Questions {
 		qs.questions = append(qs.questions, parseReportQuestion(m))
@@ -198,6 +205,9 @@ func buildReportQuestions(d *RequestReportDetail, secret string) reportQuestions
 	var spans []reportWaitSpan
 	for i := range qs.questions {
 		q := &qs.questions[i]
+		if q.state == questionOpen && !qs.closedAt.IsZero() && !q.askedAt.After(qs.closedAt) {
+			q.state = questionClosedUnanswered
+		}
 		q.measureWait(&qs)
 		if q.hasAsked {
 			qs.events = append(qs.events, reportEvent{kind: reportEventAsked, at: q.askedAt, q: q})
@@ -291,6 +301,9 @@ func (q *reportQuestion) measureWait(qs *reportQuestions) {
 	case q.state == questionAnswered:
 		q.waitMS = reportDurationMS(q.answerAt.Sub(q.askedAt))
 		q.waitEnd = q.answerAt
+	case q.state == questionClosedUnanswered:
+		q.waitMS = reportDurationMS(qs.closedAt.Sub(q.askedAt))
+		q.waitEnd = qs.closedAt
 	case qs.hasAsOf && q.askedAt.After(qs.asOf):
 		// Asked after the snapshot, so the snapshot cannot measure its wait.
 		q.afterSnapshot = true
@@ -326,6 +339,8 @@ func (qs *reportQuestions) count() {
 					qs.openWithWait++
 				}
 			}
+		case questionClosedUnanswered:
+			qs.closedUnanswered++
 		default:
 			qs.withAnswer++
 		}
@@ -337,7 +352,9 @@ func (qs *reportQuestions) count() {
 			qs.answered++
 		}
 	}
-	qs.openInSnap = qs.asked - qs.answered
+	if qs.closedAt.IsZero() {
+		qs.openInSnap = qs.asked - qs.answered
+	}
 }
 
 // setClockReference picks the calendar day the event times are rendered
@@ -458,6 +475,8 @@ func (qs *reportQuestions) clock(t time.Time) string {
 func (qs *reportQuestions) formatEvent(ev reportEvent) (text string, style string) {
 	id := qs.shortID(ev.q.id)
 	switch {
+	case ev.kind == reportEventAsked && ev.q.state == questionClosedUnanswered:
+		return fmt.Sprintf("Вопрос %s: запрошен %s · без ответа на момент закрытия", id, qs.clock(ev.at)), ansiDim
 	case ev.kind == reportEventAsked && ev.q.state == questionOpen:
 		return fmt.Sprintf("Вопрос %s: запрошен %s · ответа нет", id, qs.clock(ev.at)), ansiYellow
 	case ev.kind == reportEventAsked:
@@ -477,6 +496,8 @@ func (qs *reportQuestions) undatedText(q *reportQuestion) string {
 		switch q.state {
 		case questionOpen:
 			return text + " · ответа нет"
+		case questionClosedUnanswered:
+			return text + " · без ответа на момент закрытия"
 		case questionAnswerNoTime:
 			return fmt.Sprintf("%s · ответ записан, %s", text, q.answerNote)
 		default:
@@ -494,13 +515,10 @@ func (qs *reportQuestions) waitPhrase(q *reportQuestion) string {
 	return "ожидание " + FormatReportDurationMS(q.waitMS)
 }
 
-// openIDsText lists the questions that were open at the snapshot, or the ones
-// asked after it when later is set. A question without an ask time is open
-// without a measurable wait and is listed with an unknown one.
-func (qs *reportQuestions) openIDsText(later bool) string {
-	parts := make([]string, 0, qs.open+qs.openLater)
+func (qs *reportQuestions) questionIDsText(state reportQuestionState, later bool) string {
+	var parts []string
 	for _, q := range qs.questions {
-		if q.state != questionOpen || q.afterSnapshot != later {
+		if q.state != state || q.afterSnapshot != later {
 			continue
 		}
 		parts = append(parts, fmt.Sprintf("%s (%s)", qs.shortID(q.id), qs.waitPhrase(&q)))
@@ -578,6 +596,9 @@ func appendReportUndatedLines(lines []styledLine, qs *reportQuestions, width int
 
 func reportQuestionCountLine(d *RequestReportDetail, qs *reportQuestions, total int) string {
 	countLine := fmt.Sprintf("Вопросы владельцу: %d · с ответом %d · открыто %d", total, qs.withAnswer, qs.open+qs.openLater)
+	if qs.closedUnanswered > 0 {
+		countLine += fmt.Sprintf(" · без ответа при закрытии %d", qs.closedUnanswered)
+	}
 	if qs.untimed > 0 {
 		countLine += fmt.Sprintf(" · без времени запроса: %d", qs.untimed)
 	}
@@ -654,10 +675,14 @@ func appendReportQuestionOpenLines(lines []styledLine, qs *reportQuestions, widt
 		if qs.hasAsOf {
 			label = "Открыты на снимок " + qs.clock(qs.asOf) + ": "
 		}
-		lines = appendIndentedWrapped(lines, "  ", label+qs.openIDsText(false), width, ansiYellow, secret)
+		lines = appendIndentedWrapped(lines, "  ", label+qs.questionIDsText(questionOpen, false), width, ansiYellow, secret)
+	}
+	if qs.closedUnanswered > 0 {
+		lines = appendIndentedWrapped(lines, "  ", "Без ответа на момент закрытия: "+
+			qs.questionIDsText(questionClosedUnanswered, false), width, ansiDim, secret)
 	}
 	if qs.openLater > 0 {
-		lines = appendIndentedWrapped(lines, "  ", "Заданы после снимка (в сводке их ещё нет): "+qs.openIDsText(true), width, ansiYellow, secret)
+		lines = appendIndentedWrapped(lines, "  ", "Заданы после снимка (в сводке их ещё нет): "+qs.questionIDsText(questionOpen, true), width, ansiYellow, secret)
 	}
 	if qs.openWithWait > 0 && qs.order == summaryLater {
 		lines = appendIndentedWrapped(lines, "  ! ", fmt.Sprintf(

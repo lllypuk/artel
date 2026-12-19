@@ -225,7 +225,7 @@ func verifyPinRequestEligible(ctx context.Context, tx *sql.Tx, in RequestWorkspa
 	if archived {
 		return domain.Conflict("project is archived")
 	}
-	if reqState == "done" {
+	if domain.IsRequestClosed(reqState) {
 		return domain.Conflict("request is closed")
 	}
 	if pinnedRoot != in.ProjectRoot {

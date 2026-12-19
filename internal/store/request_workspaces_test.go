@@ -321,6 +321,29 @@ func assertWorkspaceClosedAndArchivedRejections(t *testing.T, s *Store, b workBo
 	}
 }
 
+func TestPinRequestWorkspaceRejectsExternalClosure(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "store.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	root := t.TempDir()
+	project, _ := seedAt(t, s, root)
+	b := workBoard{t, s, project.ID}
+	reqID, closure := prepareExternalClosure(t, b)
+	if _, err := s.CloseExternalRequest(t.Context(), reqID, uuid.NewV4().String(), closure); err != nil {
+		t.Fatal(err)
+	}
+	in := RequestWorkspace{
+		RequestID: reqID, ProjectRoot: root, RepoCommonDir: filepath.Join(root, ".git"),
+		BaseRevision: strings.Repeat("1", 40), Branch: RequestWorkspaceBranchPrefix + reqID,
+		WorktreePath: filepath.Join(t.TempDir(), reqID),
+	}
+	if _, _, err := s.PinRequestWorkspace(t.Context(), in); !domainErrCode(err, "conflict") {
+		t.Fatalf("expected conflict on externally closed request, got %v", err)
+	}
+}
+
 func assertWorkspaceInvalidInputs(t *testing.T, s *Store, root, common, wtBase, base1, r2 string) {
 	t.Helper()
 	wtPath := filepath.Join(wtBase, r2)
