@@ -91,6 +91,54 @@ func TestRequestAcceptanceRealSQLiteAndCLIParity(t *testing.T) {
 	t.Run("unfinished_incomplete_no_false_zeros_parity", func(t *testing.T) {
 		checkUnfinishedIncompleteAcceptanceParity(t, srv.URL, client, incompleteReqID, base)
 	})
+	t.Run("external_closure_in_completed_feed_and_detail", func(t *testing.T) {
+		checkExternalClosureRendering(t, st, db, client, revProjID, blockedExtReqID, extSHA)
+	})
+}
+
+func checkExternalClosureRendering(t *testing.T, st *store.Store, db *sql.DB, client *tui.Client, projectID, requestID, revision string) {
+	t.Helper()
+	eventID := uuid.NewV4().String()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO request_events(event_id,request_id,project_id,kind,occurred_at,record)
+ VALUES(?,?,?,'work_blocked',?,'{"block_source":"acp","participant":"coordinator"}')`,
+		eventID, requestID, projectID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	const reason = "Доработка завершена вне Артели"
+	if _, err := st.CloseExternalRequest(t.Context(), requestID, uuid.NewV4().String(), store.CloseExternalRequestInput{
+		Reason: reason, Revision: revision, BlockEventID: eventID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := client.FetchOverview(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, row := range snapshot.DoneRequests {
+		if row.RequestID == requestID {
+			found = row.State == domain.RequestClosedExternal && row.DisplayState == "Закрыт владельцем"
+		}
+	}
+	if !found {
+		t.Fatalf("closure missing in completed feed: %+v", snapshot.DoneRequests)
+	}
+	detail := client.FetchRequestDetail(t.Context(), requestID, "Проект ревью")
+	if detail.LoadError != "" || detail.MetricsFailed || detail.ReviewsFailed || len(detail.Reviews) != 1 {
+		t.Fatalf("closure detail or review history unavailable: %+v", detail)
+	}
+	s := tui.NewState("")
+	s.ApplySnapshot(snapshot, nil)
+	s.Views = append(s.Views, tui.ViewFrame{Kind: tui.ViewRequest, Request: &detail})
+	rendered := strings.Join(tui.RenderPlainLines(s, 140, 80, time.Now()), "\n")
+	for _, want := range []string{"закрыт владельцем после внешнего завершения", reason, revision} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("closure detail missing %q in:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "Требует внимания") || strings.Contains(rendered, "Проверенная ревизия") {
+		t.Fatalf("closure rendered as current work or verified result:\n%s", rendered)
+	}
 }
 
 func seedBlockedExternalCompletionRequest(t *testing.T, st *store.Store, db *sql.DB, projID string, base time.Time) (reqID, extSHA string) {

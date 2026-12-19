@@ -548,7 +548,7 @@ func TestOverviewQueryPlansUsePartialIndexes(t *testing.T) {
 			name: "open_counts_by_project",
 			query: `SELECT r.project_id, count(*)
 				FROM work_requests r CROSS JOIN projects p ON p.id=r.project_id
-				WHERE p.archived=0 AND json_extract(r.record,'$.state')!='done'
+				WHERE p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')
 				GROUP BY r.project_id`,
 			wantIndex: "work_requests_open_project",
 		},
@@ -562,28 +562,28 @@ func TestOverviewQueryPlansUsePartialIndexes(t *testing.T) {
 			name: "tier1_open_decisions",
 			query: `SELECT DISTINCT r.rowid
 				FROM request_decisions d JOIN work_requests r ON r.id=d.request_id JOIN projects p ON p.id=r.project_id
-				WHERE coalesce(json_extract(d.record,'$.choice'),'')='' AND p.archived=0 AND json_extract(r.record,'$.state')!='done'`,
+				WHERE coalesce(json_extract(d.record,'$.choice'),'')='' AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')`,
 			wantIndex: "request_decisions_open",
 		},
 		{
 			name: "tier1_blocked_acp",
 			query: `SELECT DISTINCT r.rowid
 				FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id JOIN projects p ON p.id=r.project_id
-				WHERE a.phase!='idle' AND a.phase='blocked' AND p.archived=0 AND json_extract(r.record,'$.state')!='done'`,
+				WHERE a.phase!='idle' AND a.phase='blocked' AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')`,
 			wantIndex: "acp_assignments_active_phase",
 		},
 		{
 			name: "tier2_active_acp",
 			query: `SELECT DISTINCT r.rowid
 				FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id JOIN projects p ON p.id=r.project_id
-				WHERE a.phase!='idle' AND a.phase IN ('setup','running') AND p.archived=0 AND json_extract(r.record,'$.state')!='done'`,
+				WHERE a.phase!='idle' AND a.phase IN ('setup','running') AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')`,
 			wantIndex: "acp_assignments_active_phase",
 		},
 		{
 			name: "tier2_active_reviews",
 			query: `SELECT DISTINCT r.rowid
 				FROM request_reviews rv JOIN work_requests r ON r.id=rv.request_id JOIN projects p ON p.id=r.project_id
-				WHERE rv.state IN ('pending','running') AND p.archived=0 AND json_extract(r.record,'$.state')!='done'`,
+				WHERE rv.state IN ('pending','running') AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')`,
 			wantIndex: "request_reviews_active",
 		},
 		{
@@ -598,7 +598,7 @@ func TestOverviewQueryPlansUsePartialIndexes(t *testing.T) {
 			name: "tier3_open_tail",
 			query: `SELECT r.rowid
 				FROM work_requests r CROSS JOIN projects p ON p.id=r.project_id
-				WHERE (json_extract(r.record,'$.state')!='done')=1 AND json_extract(r.record,'$.state')!='done' AND json_extract(r.record,'$.state')!='in_progress' AND p.archived=0
+				WHERE (json_extract(r.record,'$.state') IN ('todo','in_progress'))=1 AND json_extract(r.record,'$.state') IN ('todo','in_progress') AND json_extract(r.record,'$.state')!='in_progress' AND p.archived=0
 				ORDER BY r.rowid DESC`,
 			wantIndex: "work_requests_open_row",
 		},
@@ -606,7 +606,7 @@ func TestOverviewQueryPlansUsePartialIndexes(t *testing.T) {
 			name: "done_tail",
 			query: `SELECT r.record
 				FROM work_requests r CROSS JOIN projects p ON p.id=r.project_id
-				WHERE (json_extract(r.record,'$.state')='done')=1 AND json_extract(r.record,'$.state')='done' AND p.archived=0
+				WHERE (json_extract(r.record,'$.state') IN ('done','closed_external'))=1 AND json_extract(r.record,'$.state') IN ('done','closed_external') AND p.archived=0
 				ORDER BY r.rowid DESC LIMIT 51`,
 			wantIndex: "work_requests_done_row",
 		},

@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 // Analyze runs the unified offline efficiency analysis pipeline over loaded
@@ -754,7 +756,7 @@ func requestStateKnown(primary *RequestMetricsReport) bool {
 	if !primary.Present.State {
 		return false
 	}
-	return primary.Flow.State == "done" || primary.Present.BlockedCount || isHistoricalWindow(primary.Window)
+	return domain.IsRequestClosed(primary.Flow.State) || primary.Present.BlockedCount || isHistoricalWindow(primary.Window)
 }
 
 // reconcileRequestWindows selects a snapshot, additive periods and attribution
@@ -1347,6 +1349,9 @@ func (s *analysisState) snapshotOutcome(primary *RequestMetricsReport, arts []Lo
 }
 
 func deriveRequestOutcome(rep *RequestMetricsReport, hint string) string {
+	if rep.Flow.State == domain.RequestClosedExternal {
+		return domain.RequestClosedExternal
+	}
 	if hint != "" {
 		return normalizeOutcome(hint)
 	}

@@ -90,6 +90,10 @@ func (w resolvedWindow) beforeEnd(ts time.Time) bool {
 	return !ts.After(w.endAt)
 }
 
+func (w resolvedWindow) startsAtOrAfter(ts *time.Time) bool {
+	return ts != nil && w.from != nil && !w.from.Before(*ts)
+}
+
 func (w resolvedWindow) requestInBacklog(createdAt time.Time, completedAt *time.Time) bool {
 	if w.strictEnd {
 		if !createdAt.Before(w.endAt) {
@@ -284,6 +288,7 @@ type cardTimeline struct {
 	doneIntervals        []timeInterval
 	completedAt          *time.Time
 	completedUnknownTime bool
+	externalClosedAt     *time.Time
 }
 
 func buildCardTimeline(card loadedCard, transitions []loadedTransition, asOf time.Time) cardTimeline {
@@ -355,7 +360,7 @@ func addTransitionSegments(tl *cardTimeline, card loadedCard, transitions []load
 }
 
 func (tl cardTimeline) hasUnknownStageInWindow(stage string, w resolvedWindow) bool {
-	if tl.unknownStartStage == "" || tl.unknownStartStage != stage {
+	if tl.unknownStartStage == "" || tl.unknownStartStage != stage || w.startsAtOrAfter(tl.externalClosedAt) {
 		return false
 	}
 	if w.from != nil && (w.from.After(w.endAt) || (w.strictEnd && !w.from.Before(w.endAt))) {
@@ -424,6 +429,9 @@ func updateDoneStart(prevStage string, doneStart *time.Time, tr loadedTransition
 }
 
 func (tl cardTimeline) stageAtBacklog(w resolvedWindow) (stage string, exists, known bool) {
+	if tl.externalClosedAt != nil && w.beforeEnd(*tl.externalClosedAt) {
+		return "", false, true
+	}
 	stage, exists, known, _ = tl.stateAtEnd(w)
 	return stage, exists, known
 }

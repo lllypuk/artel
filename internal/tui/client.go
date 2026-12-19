@@ -368,7 +368,7 @@ func (c *Client) RequestReviewsMetrics(ctx context.Context, requestID string) (s
 		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: incomplete reviews identity", ErrUnavailable)
 	}
 	switch rep.RequestState {
-	case "todo", "in_progress", "done":
+	case "todo", "in_progress", "done", domain.RequestClosedExternal:
 	default:
 		return store.RequestReviewsMetricsReport{}, fmt.Errorf("%w: invalid reviews request state", ErrUnavailable)
 	}

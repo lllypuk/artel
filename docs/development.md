@@ -889,6 +889,22 @@ When a request remains blocked or unfinished inside Artel and is finished extern
 - **Single record, idempotent repeat, conflict protection**: at most one external completion is stored per request. Replaying with the same `--request-id` returns the saved `201` receipt verbatim; repeating the exact same `(revision, assistance_source)` with a new key returns HTTP `200` and preserves the original `observed.recorded_at`. Attempting to write a different `revision` or `assistance_source` fails with HTTP `409` without overwriting.
 - **No lifecycle or metric side effects**: after a daemon restart, both the original block (`live.blocked`, `flow.state`) and `external_completion` remain visible in `stats request` (JSON and `--format text`), while `flow.completed_at`, `autonomy.owner_messages`, `autonomy.completed_without_recorded_owner_help`, and `stats project` completion counts remain unchanged.
 
+#### Closing a blocked request finished outside Artel (`requests close-external`)
+
+After recording the external completion, use `requests events --request "$REQUEST_ID"` to find the current `work_blocked` event for the blocked participant. Confirm its `event_id` and the full `external_completion.claimed.revision` from the saved evidence.
+
+```bash
+"$ARTELCTL" requests close-external \
+  --endpoint "$ENDPOINT" --token-file "$TOKEN_FILE" --request "$REQUEST_ID" \
+  --revision "$EXTERNAL_SHA" --block-event-id "$BLOCK_EVENT_ID" \
+  --reason "The work was completed outside Artel after the review round limit." \
+  --request-id "$CLOSURE_REQUEST_ID"
+```
+
+The owner-only `PUT /acp/v1/requests/{request}/close-external` validates the evidence and current block in one transaction. It rejects a stale or unrelated event, missing or different evidence, ACP in setup or running, and pending or running review with HTTP 409. An event for a degraded round without a blocked participant is insufficient. Supply a nonempty reason up to 8192 UTF-8 bytes after trimming. Repeat an uncertain response with the same idempotency UUID and payload to retrieve the original JSON receipt, including its server timestamp. A changed payload with that key or a fresh closure after success returns HTTP 409.
+
+The request moves to `closed_external`. `requests show` exposes the closure in `external_closure` and returns `result: null`. The `request_closed_external` event carries only lifecycle identifiers and time. Card, question, review and event history stays readable. Current waits and blocks stop at closure. The request moves into the TUI's read-only completed section with the label «Закрыт владельцем». Normal completion and autonomy counts, review gates, merge status and dependent delivery eligibility still require their existing evidence. The operation launches or interrupts no ACP work or review.
+
 ### Offline agent efficiency analysis (Epic 12)
 
 `artel-efficiency` (`build/bin/artel-efficiency`, built by `make build`) is a standalone, strictly offline, read-only CLI utility for owners and calling agents to analyze saved `artelctl stats` JSON reports, `artelctl requests reviews|review|transitions` histories, JSON bundle manifests (`artel_efficiency_bundle_v1`), and pipe-delimited summary tables (`.psv`). It never connects to `arteld`, never opens SQLite, never reads credentials/env/dialogue, never launches models or `revmux`, and never mutates Artel state.

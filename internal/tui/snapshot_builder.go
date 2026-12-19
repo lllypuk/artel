@@ -417,14 +417,14 @@ func requestDetailHasOpenTurn(m *store.RequestMetricsReport) bool {
 
 // The coordinator may close a request before its final ACP usage is recorded.
 func (d *RequestDetail) finalMetricsPending() bool {
-	return d.Request != nil && d.Request.State == "done" &&
-		(d.Metrics == nil || d.Metrics.Flow.State != "done" || requestDetailHasOpenTurn(d.Metrics))
+	return d.Request != nil && domain.IsRequestClosed(d.Request.State) &&
+		(d.Metrics == nil || d.Metrics.Flow.State != d.Request.State || requestDetailHasOpenTurn(d.Metrics))
 }
 
 func isImmutableDoneRequestDetail(d RequestDetail) bool {
 	return d.Loaded && d.LoadError == "" && d.RefreshError == "" &&
 		!d.MetricsFailed && !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed &&
-		d.Request != nil && d.Request.State == "done" && !d.finalMetricsPending() && !d.ChannelTruncated
+		d.Request != nil && domain.IsRequestClosed(d.Request.State) && !d.finalMetricsPending() && !d.ChannelTruncated
 }
 
 func (c *Client) cachedDoneRequestDetail(requestID, projectName string) (RequestDetail, bool) {
@@ -493,8 +493,8 @@ func (c *Client) FetchRequestDetailForce(ctx context.Context, requestID, project
 // A child-only retry can be the first read to see completion. Never promote
 // metrics from before the transition into the completed-request cache.
 func (opts FetchRequestDetailOptions) shouldFetchMetrics(req *domain.Request) bool {
-	return opts.IncludeMetrics || (req != nil && req.State == "done" && !opts.PrevMetricsFailed &&
-		opts.PrevMetrics != nil && opts.PrevMetrics.Flow.State != "done")
+	return opts.IncludeMetrics || (req != nil && domain.IsRequestClosed(req.State) && !opts.PrevMetricsFailed &&
+		opts.PrevMetrics != nil && opts.PrevMetrics.Flow.State != req.State)
 }
 
 func (c *Client) populateRequestDetailMetrics(ctx context.Context, requestID string, detail *RequestDetail, opts FetchRequestDetailOptions) {
@@ -931,6 +931,8 @@ func requestStateRU(state string) string {
 		return "в работе"
 	case "done":
 		return "завершён"
+	case domain.RequestClosedExternal:
+		return "закрыт владельцем после внешнего завершения"
 	case "unknown":
 		return "неизвестно"
 	case "not_created":

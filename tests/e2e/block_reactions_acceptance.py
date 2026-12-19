@@ -724,6 +724,67 @@ for raw in sys.stdin:
         self.config.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         self.config.chmod(0o600)
 
+    def close_externally_completed_review_request(self, req_id, project_id, reviews):
+        events_path = f"/acp/v1/events?request_id={req_id}"
+        owner = self.owner_token()
+        status, page = self.http_call(owner, "GET", events_path)
+        assert status == 200 and not page["has_more"], page
+        before_events = page["events"]
+        block = next(e for e in reversed(before_events) if e["kind"] == "work_blocked")
+        revision = reviews["items"][-1]["head_revision"]
+        payload = {
+            "reason": "Resolved after the revmux round limit",
+            "revision": revision,
+            "block_event_id": block["event_id"],
+        }
+        path = f"/acp/v1/requests/{req_id}/close-external"
+        key = str(uuid.uuid4())
+        assert self.http_call(owner, "PUT", path, payload, key)[0] == 409
+        self.owner_cli("requests", "external-completion", "--request", req_id, "--revision", revision)
+        assert self.http_call(owner, "PUT", path, {**payload, "reason": "  "}, key)[0] == 400
+        assert self.http_call(owner, "PUT", path, {**payload, "revision": "f" * 40}, key)[0] == 409
+        assert self.http_call(owner, "PUT", path, {**payload, "block_event_id": str(uuid.uuid4())}, key)[0] == 409
+        before, _ = self.owner_cli("stats", "request", "--request", req_id)
+        assert before["flow"]["state"] == "in_progress" and len(before["live"]["blocked"]) == 1, before
+        cards, _ = self.owner_cli("requests", "cards", "--request", req_id)
+        decisions, _ = self.owner_cli("requests", "decisions", "--request", req_id)
+        rounds = self.revmux_log.read_text(encoding="utf-8")
+        flags = ("--request", req_id, "--revision", revision, "--reason", payload["reason"],
+                 "--block-event-id", block["event_id"], "--request-id", key)
+        receipt, _ = self.owner_cli("requests", "close-external", *flags)
+        assert receipt["request_id"] == req_id and receipt["closed_at"], receipt
+        assert all(receipt[key] == value for key, value in payload.items()), receipt
+
+        self.stop_daemon(sigkill=True)
+        self.start_daemon()
+        assert self.http_call(owner, "PUT", path, payload, key) == (200, receipt)
+        assert self.http_call(owner, "PUT", path, {**payload, "reason": "different"}, key)[0] == 409
+        assert self.http_call(owner, "PUT", path, payload, str(uuid.uuid4()))[0] == 409
+        self.owner_cli("requests", "message", "--request", req_id, "--recipient", "coordinator",
+                       "--text", "Stale wake-up", expect_rc=1, parse_json=False)
+        status, page = self.http_call(owner, "GET", events_path)
+        assert status == 200 and page["events"][:-1] == before_events, page
+        event = page["events"][-1]
+        assert event["kind"] == "request_closed_external" and event["occurred_at"] == receipt["closed_at"], event
+        assert set(event) == {"kind", "occurred_at", "event_id", "seq", "instance_id", "request_id", "project_id"}, event
+        after, _ = self.owner_cli("requests", "show", "--request", req_id)
+        assert after["state"] == "closed_external" and after["external_closure"] == receipt and after["result"] is None, after
+        assert self.owner_cli("requests", "reviews", "--request", req_id)[0] == reviews
+        assert self.owner_cli("requests", "cards", "--request", req_id)[0] == cards
+        assert self.owner_cli("requests", "decisions", "--request", req_id)[0] == decisions
+        status, overview = self.http_call(owner, "GET", "/v1/overview")
+        assert status == 200, overview
+        assert all(r["id"] != req_id for r in overview["open_requests"] + overview["queued_requests"])
+        assert any(r["id"] == req_id and r["state"] == "closed_external" for r in overview["done_requests"])
+        after, _ = self.owner_cli("stats", "request", "--request", req_id)
+        assert after["flow"]["external_closed_at"] == receipt["closed_at"] and after["flow"]["completed_at"] is None, after
+        assert not any(after["live"][name] for name in ("running", "queued", "blocked", "waiting_for_owner")), after
+        assert after["reliability"]["total_turns"] == before["reliability"]["total_turns"], after
+        project, _ = self.owner_cli("stats", "project", "--project", project_id)
+        assert project["flow"]["requests_backlog"]["total"] == project["flow"]["requests_completed"] == 0, project
+        assert project["autonomy"]["completed_requests"] == 0 and project["live"]["counts"]["blocked_requests"] == 0, project
+        assert self.revmux_log.read_text(encoding="utf-8") == rounds
+
     def run(self):
         try:
             self.write_fake_revmux()
@@ -1020,6 +1081,8 @@ for raw in sys.stdin:
 
             agent2.stop(check_rc=True)
             agent3.stop(check_rc=True)
+            assert self.http_call(b1_token, "PUT", f"/acp/v1/requests/{req1_id}/close-external", {}, str(uuid.uuid4()))[0] == 401
+            self.close_externally_completed_review_request(req1_id, rev_proj["id"], reviews1)
             print("block_reactions_acceptance: PASS")
         finally:
             for proc in self.active_agents:

@@ -920,12 +920,12 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 
 func metricsNeedsLivePoll(rep *RequestReportDetail) bool {
 	return rep != nil && rep.Metrics != nil && rep.MetricsError == "" &&
-		(rep.Metrics.Flow.State != "done" || rep.finalMetricsPending())
+		(!domain.IsRequestClosed(rep.Metrics.Flow.State) || rep.finalMetricsPending())
 }
 
 func reviewsNeedsLivePoll(rep *RequestReportDetail) bool {
 	return rep != nil && rep.Reviews != nil && rep.ReviewsError == "" &&
-		(rep.Reviews.RequestState != "done" || rep.finalReviewsPending())
+		(!domain.IsRequestClosed(rep.Reviews.RequestState) || rep.finalReviewsPending())
 }
 
 // questionsNeedLivePoll reports whether the question history has to be read
@@ -939,9 +939,9 @@ func questionsNeedLivePoll(rep *RequestReportDetail) bool {
 		return false
 	}
 	if rep.Metrics != nil {
-		return rep.Metrics.Flow.State != "done" || rep.finalMetricsPending() || rep.QuestionsAsOf != rep.Metrics.Window.AsOf
+		return !domain.IsRequestClosed(rep.Metrics.Flow.State) || rep.finalMetricsPending() || rep.QuestionsAsOf != rep.Metrics.Window.AsOf
 	}
-	return rep.Reviews != nil && (rep.Reviews.RequestState != "done" || rep.finalReviewsPending())
+	return rep.Reviews != nil && (!domain.IsRequestClosed(rep.Reviews.RequestState) || rep.finalReviewsPending())
 }
 
 func (r *runner) clearReportSchedule(target string) {
@@ -1040,7 +1040,7 @@ func (r *runner) refreshOpenRequestReport(rep *RequestReportDetail, manual bool)
 
 func cardCompareMetricsNeedsLivePoll(cc *CardCompareDetail) bool {
 	return cc != nil && cc.hasUsableMetrics() && cc.MetricsError == "" &&
-		(cc.Metrics.Flow.State != "done" || cc.finalMetricsPending())
+		(!domain.IsRequestClosed(cc.Metrics.Flow.State) || cc.finalMetricsPending())
 }
 
 func (r *runner) clearCardCompareSchedule(target string) {
@@ -1128,7 +1128,7 @@ func cardHistoryTransitionsNeedsLivePoll(ch *CardHistoryDetail) bool {
 	if !ch.TransitionsClipped && len(ch.Transitions) > 0 && ch.Transitions[len(ch.Transitions)-1].To == "done" {
 		return false
 	}
-	return ch.RequestState != "done"
+	return !domain.IsRequestClosed(ch.RequestState)
 }
 
 func (r *runner) clearCardHistorySchedule(target string) {
@@ -1214,14 +1214,14 @@ func agentCompareMetricsNeedsLivePoll(ac *AgentCompareDetail) bool {
 	if !ac.hasFreshMetrics() {
 		return false
 	}
-	return ac.Metrics.Flow.State != "done" || ac.finalMetricsPending() || agentCompareSnapshotsDisagree(ac)
+	return !domain.IsRequestClosed(ac.Metrics.Flow.State) || ac.finalMetricsPending() || agentCompareSnapshotsDisagree(ac)
 }
 
 func agentCompareReviewsNeedsLivePoll(ac *AgentCompareDetail) bool {
 	if !ac.hasFreshReviews() {
 		return false
 	}
-	return ac.Reviews.RequestState != "done" || ac.finalReviewsPending()
+	return !domain.IsRequestClosed(ac.Reviews.RequestState) || ac.finalReviewsPending()
 }
 
 func (r *runner) clearAgentCompareSchedule(target string) {
@@ -1303,14 +1303,14 @@ func acceptanceMetricsNeedsLivePoll(acc *RequestAcceptanceDetail) bool {
 	if !acc.hasFreshMetrics() {
 		return false
 	}
-	return acc.Metrics.Flow.State != "done" || acc.finalMetricsPending() || acceptanceSnapshotsDisagree(acc)
+	return !domain.IsRequestClosed(acc.Metrics.Flow.State) || acc.finalMetricsPending() || acceptanceSnapshotsDisagree(acc)
 }
 
 func acceptanceReviewsNeedsLivePoll(acc *RequestAcceptanceDetail) bool {
 	if !acc.hasFreshReviews() {
 		return false
 	}
-	return acc.Reviews.RequestState != "done" || acc.finalReviewsPending() || acceptanceSnapshotsDisagree(acc)
+	return !domain.IsRequestClosed(acc.Reviews.RequestState) || acc.finalReviewsPending() || acceptanceSnapshotsDisagree(acc)
 }
 
 func (r *runner) clearAcceptanceSchedule(target string) {

@@ -1,0 +1,168 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+type CloseExternalRequestInput struct {
+	Reason       string `json:"reason"`
+	Revision     string `json:"revision"`
+	BlockEventID string `json:"block_event_id"`
+}
+
+func migrateExternalRequestClosure(ctx context.Context, tx *sql.Tx, version int) error {
+	if version >= 29 {
+		return nil
+	}
+	if version >= 14 {
+		// Copy explicit sequences and preserve the high-water mark, including for
+		// a database whose highest event was removed.
+		_, err := tx.ExecContext(ctx, `
+ALTER TABLE request_events RENAME TO request_events_v28;
+DROP INDEX IF EXISTS request_events_request_seq;
+DROP INDEX IF EXISTS request_events_project_seq;
+`+requestEventsSchema+`
+INSERT INTO request_events(seq,event_id,request_id,project_id,kind,occurred_at,record)
+ SELECT seq,event_id,request_id,project_id,kind,occurred_at,record FROM request_events_v28 ORDER BY seq;
+DELETE FROM sqlite_sequence WHERE name='request_events';
+INSERT INTO sqlite_sequence(name,seq)
+ SELECT 'request_events',seq FROM sqlite_sequence WHERE name='request_events_v28';
+DROP TABLE request_events_v28;`)
+		if err != nil {
+			return fmt.Errorf("upgrade request event kinds: %w", err)
+		}
+	}
+	if version >= 21 {
+		_, err := tx.ExecContext(ctx, `
+DROP INDEX IF EXISTS work_requests_open_row;
+DROP INDEX IF EXISTS work_requests_open_project;
+DROP INDEX IF EXISTS work_requests_done_row;
+`+overviewIndexesSchema)
+		if err != nil {
+			return fmt.Errorf("upgrade request lifecycle indexes: %w", err)
+		}
+	}
+	_, err := tx.ExecContext(ctx, "PRAGMA user_version=29")
+	return err
+}
+
+// CloseExternalRequest records an owner closure against an observed block.
+// The write transaction fences executor claims and owner wake-ups.
+func (s *Store) CloseExternalRequest(ctx context.Context, requestID, key string, in CloseExternalRequestInput) (Result, error) {
+	in.Reason = strings.TrimSpace(in.Reason)
+	if !observerUUID(requestID) || !observerUUID(key) || !observerUUID(in.BlockEventID) {
+		return Result{}, domain.Invalid("canonical request, block event and idempotency UUIDs required")
+	}
+	if !domain.ValidGitRevision(in.Revision) || !validResultText(in.Reason, 8192, true) {
+		return Result{}, domain.Invalid("full Git revision and nonempty reason required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	m := Mutation{
+		Key: key, Method: http.MethodPut,
+		Path: "/acp/v1/requests/" + requestID + "/close-external",
+		Hash: observerHash(in),
+	}
+	if replay, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
+		return replay, err
+	}
+	req, err := loadWorkRequestTx(ctx, tx, requestID)
+	if err != nil {
+		return Result{}, err
+	}
+	if req.State != "in_progress" {
+		return Result{}, domain.Conflict("request must be in progress")
+	}
+	evidence, found, err := loadExternalCompletionRowTx(ctx, tx, requestID)
+	if err != nil {
+		return Result{}, err
+	}
+	if !found || evidence.Claimed.Revision != in.Revision {
+		return Result{}, domain.Conflict("recorded external completion must match the confirmed revision")
+	}
+	if err := confirmExternalClosureBlockTx(ctx, tx, requestID, in.BlockEventID); err != nil {
+		return Result{}, err
+	}
+	t := requestTx{ctx: ctx, tx: tx, RequestTarget: RequestTarget{RequestID: requestID}, request: req, now: s.acpNow().UTC().Format(time.RFC3339Nano)}
+	required, err := t.effectiveReviewRequired()
+	if err != nil {
+		return Result{}, err
+	}
+	closure := domain.ExternalRequestClosure{
+		RequestID: requestID, Reason: in.Reason, ClosedAt: t.now, Revision: in.Revision, BlockEventID: in.BlockEventID,
+	}
+	if err := t.persistExternalClosure(closure, required); err != nil {
+		return Result{}, err
+	}
+	body, err := json.Marshal(closure)
+	if err != nil {
+		return Result{}, err
+	}
+	result := Result{Status: http.StatusOK, Body: body}
+	if err := resultReceipt(ctx, tx, m, result); err != nil {
+		return Result{}, err
+	}
+	return result, tx.Commit()
+}
+
+func (t *requestTx) persistExternalClosure(closure domain.ExternalRequestClosure, reviewRequired bool) error {
+	t.request.State = domain.RequestClosedExternal
+	t.request.ExternalClosure = &closure
+	t.request.Result = nil
+	t.request.ReviewRequired = reviewRequired
+	if err := t.write("UPDATE work_requests SET record=?,review_required=? WHERE id=?", t.request, reviewRequired, t.RequestID); err != nil {
+		return err
+	}
+	if err := t.supersedeRequestSignals(); err != nil {
+		return err
+	}
+	return insertRequestEventTx(t.ctx, t.tx, domain.RequestEvent{
+		Kind: domain.RequestEventClosedExternal, RequestID: t.RequestID, ProjectID: t.request.ProjectID, OccurredAt: t.now,
+	})
+}
+
+func confirmExternalClosureBlockTx(ctx context.Context, tx *sql.Tx, requestID, eventID string) error {
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM acp_assignments WHERE request_id=? AND phase IN ('setup','running'))
+ OR EXISTS(SELECT 1 FROM request_reviews WHERE request_id=? AND state IN ('pending','running'))`,
+		requestID, requestID).Scan(&active); err != nil {
+		return err
+	}
+	if active {
+		return domain.Conflict("request has active ACP work or a pending or running review")
+	}
+	block := domain.BlockReaction{RequestID: requestID, EventID: eventID}
+	err := tx.QueryRowContext(ctx, `SELECT
+ coalesce(json_extract(record,'$.block_source'),''),
+ coalesce(json_extract(record,'$.participant'),''),
+ coalesce(json_extract(record,'$.review_id'),'')
+ FROM request_events WHERE event_id=? AND request_id=? AND kind='work_blocked'`,
+		eventID, requestID).Scan(&block.BlockSource, &block.Participant, &block.ReviewID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && block.Participant == "") {
+		return domain.Conflict("confirmed event must identify a current blocked assignment")
+	}
+	if err != nil {
+		return err
+	}
+	current, err := workBlockReactionSourceActiveTx(ctx, tx, block)
+	if err != nil {
+		return err
+	}
+	if !current {
+		return domain.Conflict("confirmed block is no longer current")
+	}
+	return nil
+}

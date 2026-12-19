@@ -407,7 +407,7 @@ func appendAcceptanceStatusSection(lines []styledLine, d *RequestAcceptanceDetai
 		lines = appendIndentedWrapped(lines, "  ", msg, width, style, secret)
 	}
 
-	if m.Flow.State != "done" {
+	if !domain.IsRequestClosed(m.Flow.State) {
 		lines = appendIndentedWrapped(lines, "  ", fmt.Sprintf("Запрос не завершён (%s): показатели приёмки и автономности предварительные (на момент снимка).", requestStateRU(m.Flow.State)), width, ansiYellow, secret)
 	}
 	if blockedCount > 0 && m.ExternalCompletion != nil {
@@ -727,6 +727,10 @@ func formatPassedRevmuxOutcome(
 		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s); снимки stats request и stats reviews расходятся по состоянию запроса — применимость к текущим версиям карточек и ревизии не подтверждена%s",
 			latest.Round, rev.Revmux.TotalRounds, prof, gating, staleNote), ansiYellow
 	}
+	if rev.RequestState == domain.RequestClosedExternal {
+		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено (блок. замечаний: %s) · запрос закрыт владельцем после внешнего завершения%s",
+			latest.Round, rev.Revmux.TotalRounds, prof, gating, staleNote), ansiYellow
+	}
 	outdated, uncertain := classifyPassedRevmuxChronology(d, latest)
 	if outdated != "" {
 		return fmt.Sprintf("последний записанный раунд %d из %d (профиль %s): пройдено, но раунд устарел (%s) — применимость к текущим версиям карточек и ревизии не подтверждена%s",
@@ -879,6 +883,9 @@ func appendAcceptanceFinalReviewSection(lines []styledLine, d *RequestAcceptance
 
 func formatAcceptanceAutonomySummary(d *RequestAcceptanceDetail) (string, string) {
 	m := d.Metrics
+	if m.Flow.State == domain.RequestClosedExternal {
+		return "Автономная приёмка: н/д (закрыт владельцем после внешнего завершения)", ansiDim
+	}
 	a := m.Autonomy
 	var caveats []string
 	if d.MetricsStale || d.ReviewsStale || d.finalPending() || acceptanceSnapshotsDisagree(d) {
@@ -1060,7 +1067,7 @@ func appendAcceptanceExternalCompletionSection(lines []styledLine, d *RequestAcc
 	lines = appendIndentedWrapped(lines, "  ", "Полномочия записи (сервер): "+SanitizeInline(RedactSecret(ec.Observed.RecordedByCredential, secret))+" (права владельца; участие человека не доказано)", width, ansiDim, secret)
 
 	blockedCount := max(m.Live.Counts.BlockedAssignments, len(m.Live.Blocked))
-	if m.Flow.State != "done" || blockedCount > 0 {
+	if !domain.IsRequestClosed(m.Flow.State) || blockedCount > 0 {
 		warn := fmt.Sprintf("Запрос остаётся в состоянии «%s» (активных блокировок: %d): запись external_completion не закрывает запрос, не снимает блокировку и не является доказательством поставки или автономной приёмки.",
 			requestStateRU(m.Flow.State), blockedCount)
 		return appendIndentedWrapped(lines, "  ! ", warn, width, ansiBoldYel, secret)

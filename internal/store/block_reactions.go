@@ -601,7 +601,7 @@ func (s *Store) CreateBlockReactionBinding(ctx context.Context, requestID, key s
 	if err != nil {
 		return Result{}, err
 	}
-	if req.State == "done" {
+	if domain.IsRequestClosed(req.State) {
 		return Result{}, domain.Conflict("cannot bind block reaction to closed request")
 	}
 	t := requestTx{ctx: ctx, tx: tx}

@@ -706,7 +706,7 @@ func materializeLateCallbackBindingTx(ctx context.Context, tx *sql.Tx, clients *
 	if !clients.IsCanonicalConversationID(b.Client, b.ConversationID) {
 		return nil
 	}
-	if req.State == "done" {
+	if domain.IsRequestClosed(req.State) {
 		return materializeLateCallbackCompletedTx(ctx, tx, req, b, now)
 	}
 	if err := materializeLateCallbackDecisionsTx(ctx, tx, req.ID, b, now); err != nil {

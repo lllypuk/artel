@@ -15,7 +15,7 @@ func workBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain.B
 	if err != nil {
 		return false, err
 	}
-	if req.State == "done" {
+	if domain.IsRequestClosed(req.State) {
 		return false, nil
 	}
 	switch r.BlockSource {
@@ -65,13 +65,13 @@ func reviewBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain
 	}
 	var latestID, latestState string
 	err = tx.QueryRowContext(ctx, "SELECT id, state FROM request_reviews WHERE request_id=? ORDER BY round DESC LIMIT 1", r.RequestID).Scan(&latestID, &latestState)
-	if errors.Is(err, sql.ErrNoRows) || latestID != r.ReviewID {
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if !domain.ValidRequestBlockReviewState(latestState) {
+	if latestID != r.ReviewID || !domain.ValidRequestBlockReviewState(latestState) {
 		return false, nil
 	}
 	if r.Participant != domain.Coordinator {
@@ -88,7 +88,8 @@ func reviewBlockReactionSourceActiveTx(ctx context.Context, tx *sql.Tx, r domain
 		return false, err
 	}
 	if origin.Known {
-		return origin.BlockSource == domain.RequestBlockSourceReview && origin.ReviewID == r.ReviewID, nil
+		return origin.BlockSource == domain.RequestBlockSourceReview && origin.ReviewID == r.ReviewID &&
+			(r.EventID == "" || origin.EventID == r.EventID), nil
 	}
 	return true, nil
 }

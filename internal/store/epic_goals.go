@@ -102,7 +102,7 @@ const readyEpicVersion = `(
        AND json_extract(p.record,'$.result.epic_goal_version')=json_extract(p.record,'$.epic_work.version')
    )
  )
- AND (json_extract(g.record,'$.brief') IS NULL OR json_extract(r.record,'$.state')!='done'
+ AND (json_extract(g.record,'$.brief') IS NULL OR json_extract(r.record,'$.state') IN ('todo','in_progress')
       OR json_extract(r.record,'$.result.epic_goal_version')=d.goal_version)
 )`
 
@@ -292,7 +292,7 @@ func linkRequestToEpicGoalTx(
 	if reqProjectID != goal.ProjectID {
 		return domain.EpicGoalRequestLink{}, &domain.Error{Code: "forbidden", Message: "request belongs to a different project"}
 	}
-	if reqState == "done" {
+	if domain.IsRequestClosed(reqState) {
 		return domain.EpicGoalRequestLink{}, domain.Conflict("closed request cannot be linked to epic goal")
 	}
 	var existingGoalID string
@@ -833,7 +833,7 @@ func wakeIdleLinkedRequestsForGoalTx(ctx context.Context, tx *sql.Tx, goalID str
    JOIN work_requests r ON r.id = egr.request_id
    WHERE egr.goal_id = ?
     AND coalesce(json_extract(r.record,'$.epic_work.version'),?)=?
-    AND json_extract(r.record, '$.state') != 'done'
+    AND json_extract(r.record, '$.state') IN ('todo','in_progress')
     AND NOT EXISTS (SELECT 1 FROM acp_assignments b WHERE b.request_id = r.id AND b.phase IN ('setup','running','blocked'))
     AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id = r.id AND rv.state IN ('pending','running'))
     AND NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id = r.id AND json_extract(d.record,'$.choice') = '')
@@ -1204,7 +1204,7 @@ func ensureLinkedRequestHasRunnableWakeTx(ctx context.Context, tx *sql.Tx, reque
   AND EXISTS (
    SELECT 1 FROM work_requests r
    WHERE r.id = acp_assignments.request_id
-    AND json_extract(r.record, '$.state') != 'done'
+    AND json_extract(r.record, '$.state') IN ('todo','in_progress')
     AND NOT EXISTS (SELECT 1 FROM acp_assignments b WHERE b.request_id = r.id AND b.phase IN ('setup','running','blocked'))
     AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id = r.id AND rv.state IN ('pending','running'))
     AND NOT EXISTS (SELECT 1 FROM request_decisions d WHERE d.request_id = r.id AND json_extract(d.record,'$.choice') = '')

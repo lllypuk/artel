@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 const (
@@ -641,6 +643,9 @@ func formatDoneRequestLine(r RequestRow, selected bool, width int) styledLine {
 		summaryTag = "итог"
 	}
 	right := fmt.Sprintf(" [Завершён · %s]", summaryTag)
+	if r.State == domain.RequestClosedExternal {
+		right = " [" + r.DisplayState + "]"
+	}
 	left := fmt.Sprintf("%s[%s] ", prefix, r.ProjectName)
 	avail := width - DisplayWidth(left) - DisplayWidth(right)
 	if avail < 10 {
@@ -928,7 +933,15 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []
 	}
 
 	lines = appendRequestMetricsLines(lines, d, width, s.Secret)
-	lines = appendRequestAttentionLines(lines, s, d, width)
+	if d.Request != nil && d.Request.State == domain.RequestClosedExternal {
+		for _, dec := range d.Decisions {
+			if strings.TrimSpace(dec.Choice) == "" {
+				lines = appendWrappedSection(lines, "Вопрос без ответа на момент закрытия:", dec.Question, width, ansiDim, s.Secret)
+			}
+		}
+	} else {
+		lines = appendRequestAttentionLines(lines, s, d, width)
+	}
 	lines = appendRequestCardsLines(lines, d, width, s.Secret)
 	lines = appendRequestSummaryLines(lines, d, width, s.Secret)
 	if d.HistoryClipped {
@@ -1063,6 +1076,12 @@ func appendRequestCardsLines(lines []styledLine, d *RequestDetail, width int, se
 }
 
 func appendRequestSummaryLines(lines []styledLine, d *RequestDetail, width int, secret string) []styledLine {
+	if d.Request != nil && d.Request.ExternalClosure != nil {
+		closure := d.Request.ExternalClosure
+		lines = append(lines, styledLine{}, styledLine{text: " Закрыт владельцем · " + SanitizeInline(closure.ClosedAt), style: ansiBoldCyn})
+		lines = appendWrappedSection(lines, "Причина закрытия:", closure.Reason, width, "", secret)
+		return appendWrappedSection(lines, "Ревизия внешнего результата:", closure.Revision, width, "", secret)
+	}
 	lines = append(lines, styledLine{}, styledLine{text: " Краткий итог и результат:", style: ansiBoldCyn})
 	if d.Request == nil || d.Request.Result == nil {
 		return append(lines, styledLine{text: "  Краткий итог пока отсутствует (запрос не завершён).", style: ansiDim})

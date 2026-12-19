@@ -123,7 +123,7 @@ func (s *Store) PublishEpicChannelMessage(ctx context.Context, target RequestTar
 	if err := t.writableProject(t.request.ProjectID); err != nil {
 		return Result{}, err
 	}
-	if t.request.State == "done" {
+	if domain.IsRequestClosed(t.request.State) {
 		return Result{}, domain.Conflict("request is closed")
 	}
 	if !validResultText(in.Text, domain.EpicChannelMaxTextBytes, true) {
@@ -262,7 +262,7 @@ func (s *Store) AckEpicChannel(ctx context.Context, target RequestTarget, key st
 	if err := t.writableProject(t.request.ProjectID); err != nil {
 		return Result{}, err
 	}
-	if t.request.State == "done" {
+	if domain.IsRequestClosed(t.request.State) {
 		return Result{}, domain.Conflict("request is closed")
 	}
 	if in.ThroughSeq < 1 {

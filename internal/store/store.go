@@ -92,7 +92,7 @@ var requestPlansSchema string
 //go:embed epic_goals_schema.sql
 var epicGoalsSchema string
 
-const schemaVersion = 28
+const schemaVersion = 29
 
 type Store struct {
 	db                  *sql.DB
@@ -443,6 +443,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateEpicChannel,
 		migrateRequestPlans,
 		migrateEpicGoals,
+		migrateExternalRequestClosure,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

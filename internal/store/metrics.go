@@ -34,7 +34,7 @@ func (s *Store) ProjectMetrics(ctx context.Context, q ProjectMetricsQuery) (Proj
 	// Resolve the default observation time after tx acquires SQLite and pins its read snapshot.
 	w := resolveWindow(q.Period)
 	proj := ds.projects[q.ProjectID]
-	timelines := buildTimelines(ds.cards, ds.transitions, w.asOf)
+	timelines := buildTimelines(ds, w.asOf)
 	live := buildLiveMetrics(ds, timelines, w.asOf, "")
 	flow := buildProjectFlow(ds, timelines, w)
 	effort := buildRoleEffort(ds.turns, w)
@@ -88,7 +88,7 @@ func (s *Store) RequestMetrics(ctx context.Context, q RequestMetricsQuery) (Requ
 	if err != nil {
 		return RequestMetricsReport{}, err
 	}
-	timelines := buildTimelines(ds.cards, ds.transitions, w.asOf)
+	timelines := buildTimelines(ds, w.asOf)
 	live := buildLiveMetrics(ds, timelines, w.asOf, "")
 	flow := buildRequestFlow(req, ds, timelines, w)
 	effort := buildRoleEffort(ds.turns, w)
@@ -152,7 +152,7 @@ func (s *Store) CardMetrics(ctx context.Context, q CardMetricsQuery) (CardMetric
 	w := resolveWindow(q.Period)
 	req := ds.requestByID[reqID]
 	card := ds.cardByID[q.CardID]
-	timelines := buildTimelines(ds.cards, ds.transitions, w.asOf)
+	timelines := buildTimelines(ds, w.asOf)
 	cardTurns := filterTurnsByCard(ds.turns, card.ID)
 
 	live := buildLiveMetrics(ds, timelines, w.asOf, card.ID)
@@ -345,10 +345,13 @@ func matchOptionalFilter(val *string, want string) bool {
 	return val != nil && *val == want
 }
 
-func buildTimelines(cards []loadedCard, transitions map[string][]loadedTransition, asOf time.Time) map[string]cardTimeline {
-	out := make(map[string]cardTimeline, len(cards))
-	for _, c := range cards {
-		out[c.ID] = buildCardTimeline(c, transitions[c.ID], asOf)
+func buildTimelines(ds metricsDataset, asOf time.Time) map[string]cardTimeline {
+	out := make(map[string]cardTimeline, len(ds.cards))
+	for _, c := range ds.cards {
+		req := ds.requestByID[c.RequestID]
+		timeline := buildCardTimeline(c, ds.transitions[c.ID], req.externalClosureHorizon(asOf))
+		timeline.externalClosedAt = req.ExternalClosedAt
+		out[c.ID] = timeline
 	}
 	return out
 }
@@ -369,7 +372,7 @@ func buildLiveMetrics(ds metricsDataset, timelines map[string]cardTimeline, asOf
 			continue
 		}
 		req, ok := ds.requestByID[a.RequestID]
-		if !ok {
+		if !ok || req.State == domain.RequestClosedExternal {
 			continue
 		}
 		switch a.Phase {
@@ -585,7 +588,7 @@ func isAssignmentQueued(
 	if proj, ok := ds.projects[a.ProjectID]; ok && proj.Archived {
 		return false
 	}
-	if req.State == "done" || reqBlocked[a.RequestID] || ds.unapprovedEpicReqs[a.RequestID] {
+	if domain.IsRequestClosed(req.State) || reqBlocked[a.RequestID] || ds.unapprovedEpicReqs[a.RequestID] {
 		return false
 	}
 	if a.Participant == domain.Coordinator {
@@ -1373,7 +1376,7 @@ func resolveQueuedSince(a loadedAssignment, req loadedRequest, ds metricsDataset
 func buildLiveOwnerWaits(ds metricsDataset, asOf time.Time) []LiveOwnerWaitItem {
 	items := []LiveOwnerWaitItem{}
 	for _, req := range ds.requests {
-		if req.State == "done" {
+		if domain.IsRequestClosed(req.State) {
 			continue
 		}
 		for _, d := range ds.decisions[req.ID] {
@@ -1532,7 +1535,7 @@ func buildLiveDepWaits(ds metricsDataset, asOf time.Time, cardOnly string) []Liv
 			continue
 		}
 		req, ok := ds.requestByID[c.RequestID]
-		if !ok || req.State == "done" || c.State == "done" || len(c.DependsOn) == 0 {
+		if !ok || domain.IsRequestClosed(req.State) || c.State == "done" || len(c.DependsOn) == 0 {
 			continue
 		}
 		var unfinished []string
@@ -1614,7 +1617,7 @@ func computeRequestBacklog(requests []loadedRequest, w resolvedWindow) (RequestB
 	var backlog RequestBacklog
 	var elapsed durationAccumulator
 	for _, r := range requests {
-		if !w.requestInBacklog(r.CreatedAt, r.CompletedAt) {
+		if (r.ExternalClosedAt != nil && w.beforeEnd(*r.ExternalClosedAt)) || !w.requestInBacklog(r.CreatedAt, r.CompletedAt) {
 			continue
 		}
 		backlog.Total++
@@ -1930,6 +1933,9 @@ func requestStateAtEnd(req loadedRequest, w resolvedWindow) string {
 	if !w.beforeEnd(req.CreatedAt) {
 		return "not_created"
 	}
+	if req.ExternalClosedAt != nil && w.beforeEnd(*req.ExternalClosedAt) {
+		return domain.RequestClosedExternal
+	}
 	if req.CompletedAt != nil && w.beforeEnd(*req.CompletedAt) {
 		return "done"
 	}
@@ -1967,19 +1973,23 @@ func requestQueuePeriodMS(req loadedRequest, w resolvedWindow) *int64 {
 
 func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string]cardTimeline, w resolvedWindow) RequestFlow {
 	state := requestStateAtEnd(req, w)
-	var startedStr, completedStr *string
+	var startedStr, completedStr, closedStr *string
 	var leadMS, openMS, queueTotalMS, queuePeriodMS *int64
 	if state != "not_created" {
 		if req.StartedAt != nil && w.beforeEnd(*req.StartedAt) {
 			s := req.StartedAt.Format(time.RFC3339Nano)
 			startedStr = &s
 		}
-		if req.CompletedAt != nil && w.beforeEnd(*req.CompletedAt) {
+		switch {
+		case req.CompletedAt != nil && w.beforeEnd(*req.CompletedAt):
 			s := req.CompletedAt.Format(time.RFC3339Nano)
 			completedStr = &s
 			ms := max(int64(0), req.CompletedAt.Sub(req.CreatedAt).Milliseconds())
 			leadMS = &ms
-		} else {
+		case state == domain.RequestClosedExternal:
+			s := req.ExternalClosedAt.Format(time.RFC3339Nano)
+			closedStr = &s
+		default:
 			ms := max(int64(0), w.endAt.Sub(req.CreatedAt).Milliseconds())
 			openMS = &ms
 		}
@@ -2004,6 +2014,7 @@ func buildRequestFlow(req loadedRequest, ds metricsDataset, timelines map[string
 		CreatedAt:                   req.CreatedAt.Format(time.RFC3339Nano),
 		StartedAt:                   startedStr,
 		CompletedAt:                 completedStr,
+		ExternalClosedAt:            closedStr,
 		LeadTimeMS:                  leadMS,
 		OpenElapsedMS:               openMS,
 		QueueTimeTotalMS:            queueTotalMS,
@@ -2048,7 +2059,7 @@ func buildCardFlow(card loadedCard, timelines map[string]cardTimeline, w resolve
 				leadMS = &ms
 			}
 		}
-	} else if known && exists && card.CreatedAt != nil {
+	} else if known && exists && card.CreatedAt != nil && (tl.externalClosedAt == nil || !w.beforeEnd(*tl.externalClosedAt)) {
 		ms := max(int64(0), w.endAt.Sub(*card.CreatedAt).Milliseconds())
 		openMS = &ms
 	}
@@ -2281,6 +2292,10 @@ func buildRoleEffort(turns []loadedTurn, w resolvedWindow) RoleEffortSummary {
 }
 
 func collectRequestWaitIntervals(req loadedRequest, ds metricsDataset, w resolvedWindow) (decIVs, blockIVs []timeInterval, unknownBlocks int) {
+	if w.startsAtOrAfter(req.ExternalClosedAt) {
+		return nil, nil, 0
+	}
+	w.asOf = req.externalClosureHorizon(w.asOf)
 	for _, d := range ds.decisions[req.ID] {
 		end := w.asOf
 		if d.Answered && d.AnsweredAt != nil {
@@ -2546,6 +2561,11 @@ func buildProjectWaits(ds metricsDataset, w resolvedWindow) ProjectWaits {
 }
 
 func buildParticipantBlockedMS(reqID, participant string, ds metricsDataset, w resolvedWindow) (int64, int) {
+	req := ds.requestByID[reqID]
+	if w.startsAtOrAfter(req.ExternalClosedAt) {
+		return 0, 0
+	}
+	w.asOf = req.externalClosureHorizon(w.asOf)
 	var blockIVs []timeInterval
 	var hasOpenTurn bool
 	for _, t := range ds.turns {
@@ -2733,6 +2753,9 @@ func buildProjectAutonomy(ds metricsDataset, w resolvedWindow) AutonomyMetrics {
 	var a AutonomyMetrics
 	for _, r := range ds.requests {
 		asked, answered, openAtEnd := countDecisionAutonomy(ds.decisions[r.ID], w)
+		if r.ExternalClosedAt != nil && w.beforeEnd(*r.ExternalClosedAt) {
+			openAtEnd = 0
+		}
 		a.OwnerDecisionsAsked += asked
 		a.OwnerDecisionsAnswered += answered
 		a.OwnerDecisionsOpenAtEnd += openAtEnd
@@ -2770,6 +2793,9 @@ func buildProjectAutonomy(ds metricsDataset, w resolvedWindow) AutonomyMetrics {
 
 func buildRequestAutonomy(req loadedRequest, ds metricsDataset, w resolvedWindow) RequestAutonomyMetrics {
 	asked, answered, openAtEnd := countDecisionAutonomy(ds.decisions[req.ID], w)
+	if req.ExternalClosedAt != nil && w.beforeEnd(*req.ExternalClosedAt) {
+		openAtEnd = 0
+	}
 	msgs, recov, other := countOwnerMessages(ds.messages[req.ID], w, "")
 	out := RequestAutonomyMetrics{
 		OwnerDecisionsAsked:            asked,

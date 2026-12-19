@@ -481,7 +481,7 @@ func syncRequestDetailLiveTimers(d *RequestDetail, row RequestRow) {
 	if requestDetailHasOpenTurn(d.Metrics) {
 		return
 	}
-	if row.State != "done" && d.Metrics.Flow.State != "done" && row.ElapsedMS != nil {
+	if !domain.IsRequestClosed(row.State) && !domain.IsRequestClosed(d.Metrics.Flow.State) && row.ElapsedMS != nil {
 		v := *row.ElapsedMS
 		d.Metrics.Flow.OpenElapsedMS = &v
 	}

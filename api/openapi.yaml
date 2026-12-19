@@ -201,7 +201,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
     get:
       operationId: getWorkResult
-      description: Read the stored workspace binding (if prepared) and the accepted result or null while open.
+      description: Read the stored workspace binding (if prepared) and the accepted result or null while open or closed externally.
       security: [{owner: []}, {RequestBearer: [], RequestParticipant: []}, {RequestBearer: [], RequestParticipant: [], RequestClaim: []}]
       responses:
         '200':
@@ -240,6 +240,39 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/RequestExternalCompletion'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/requests/{request}/close-external:
+    parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
+    put:
+      operationId: closeExternalRequest
+      description: >-
+        Owner-only closure of an in-progress request with a recorded external completion and a
+        current blocked assignment. Confirm the recorded revision and the UUID of its current
+        work_blocked event. Conflicting state, active ACP, and pending or running review return 409.
+        The request becomes closed_external with a null result and its history remains readable.
+        A same-key retry returns the saved receipt; a changed payload with that key returns 409.
+        Closure preserves review and delivery outcomes and emits request_closed_external.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason, revision, block_event_id]
+              properties:
+                reason: {type: string, minLength: 1, maxLength: 8192, description: Nonempty after trimming; limited to 8192 UTF-8 bytes}
+                revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+                block_event_id: {$ref: '#/components/schemas/UUID'}
+      responses:
+        '200':
+          description: Saved closure receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ExternalRequestClosure'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/requests/{request}/delivery-policy:
     parameters: [{$ref: '#/components/parameters/WorkRequestID'}]
@@ -2785,12 +2818,23 @@ components:
         goal: {type: string}
         delivery_goal_id: {type: string, minLength: 1, maxLength: 128}
         epic_key: {$ref: '#/components/schemas/EpicKey'}
-        state: {type: string, enum: [todo, in_progress, done]}
+        state: {type: string, enum: [todo, in_progress, done, closed_external]}
         coordinator: {type: string, enum: [coordinator]}
         review_required: {type: boolean}
         workspace: {$ref: '#/components/schemas/WorkWorkspace'}
         result: {$ref: '#/components/schemas/WorkResult'}
+        external_closure: {$ref: '#/components/schemas/ExternalRequestClosure'}
         created_at: {type: string, format: date-time}
+    ExternalRequestClosure:
+      type: object
+      additionalProperties: false
+      required: [request_id, reason, closed_at, revision, block_event_id]
+      properties:
+        request_id: {$ref: '#/components/schemas/UUID'}
+        reason: {type: string, minLength: 1, maxLength: 8192}
+        closed_at: {type: string, format: date-time}
+        revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+        block_event_id: {$ref: '#/components/schemas/UUID'}
     WorkCard:
       type: object
       additionalProperties: false
@@ -3287,6 +3331,18 @@ components:
         project_id: {$ref: '#/components/schemas/UUID'}
         occurred_at: {type: string, format: date-time}
         revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    WorkRequestClosedExternalEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, seq, instance_id, kind, request_id, project_id, occurred_at]
+      properties:
+        event_id: {$ref: '#/components/schemas/UUID'}
+        seq: {type: integer, format: int64, minimum: 1}
+        instance_id: {$ref: '#/components/schemas/UUID'}
+        kind: {type: string, enum: [request_closed_external]}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        occurred_at: {type: string, format: date-time}
     WorkRequestACPBlockedEvent:
       type: object
       additionalProperties: false
@@ -3323,6 +3379,7 @@ components:
         - {$ref: '#/components/schemas/WorkRequestDecisionAnsweredEvent'}
         - {$ref: '#/components/schemas/WorkRequestCardDoneEvent'}
         - {$ref: '#/components/schemas/WorkRequestCompletedEvent'}
+        - {$ref: '#/components/schemas/WorkRequestClosedExternalEvent'}
         - {$ref: '#/components/schemas/WorkRequestACPBlockedEvent'}
         - {$ref: '#/components/schemas/WorkRequestReviewBlockedEvent'}
     WorkRequestEventPage:
@@ -4524,12 +4581,13 @@ components:
     RequestFlow:
       type: object
       additionalProperties: false
-      required: [state, created_at, started_at, completed_at, lead_time_ms, open_elapsed_ms, queue_time_total_ms, queue_time_in_period_ms, cards_incoming, cards_incoming_unknown_created, cards_completed, cards_completed_unknown_time, cards_backlog, completed_card_lead_time, open_card_elapsed, card_queue_time_in_period, card_dependency_wait_in_period, card_stage_time]
+      required: [state, created_at, started_at, completed_at, external_closed_at, lead_time_ms, open_elapsed_ms, queue_time_total_ms, queue_time_in_period_ms, cards_incoming, cards_incoming_unknown_created, cards_completed, cards_completed_unknown_time, cards_backlog, completed_card_lead_time, open_card_elapsed, card_queue_time_in_period, card_dependency_wait_in_period, card_stage_time]
       properties:
-        state: {type: string, enum: [not_created, todo, in_progress, done, unknown]}
+        state: {type: string, enum: [not_created, todo, in_progress, done, closed_external, unknown]}
         created_at: {type: string, format: date-time}
         started_at: {$ref: '#/components/schemas/NullableDateTime'}
         completed_at: {$ref: '#/components/schemas/NullableDateTime'}
+        external_closed_at: {$ref: '#/components/schemas/NullableDateTime'}
         lead_time_ms: {$ref: '#/components/schemas/NullableInt64'}
         open_elapsed_ms: {$ref: '#/components/schemas/NullableInt64'}
         queue_time_total_ms: {$ref: '#/components/schemas/NullableInt64'}
@@ -5057,7 +5115,7 @@ components:
       properties:
         project_id: {$ref: '#/components/schemas/UUID'}
         request_id: {$ref: '#/components/schemas/UUID'}
-        request_state: {type: string, enum: [todo, in_progress, done]}
+        request_state: {type: string, enum: [todo, in_progress, done, closed_external]}
         review_required: {type: boolean}
         window: {$ref: '#/components/schemas/MetricsWindow'}
         revmux: {$ref: '#/components/schemas/RequestReviewRevmuxSummary'}
@@ -5405,7 +5463,7 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         recipient_id: {$ref: '#/components/schemas/BlockReactionRecipientID'}
-        request_state: {type: string, enum: [todo, in_progress, done]}
+        request_state: {type: string, enum: [todo, in_progress, done, closed_external]}
         review_required: {type: boolean}
         block_active: {type: boolean}
         block_source: {type: string, enum: [acp, review]}
@@ -6202,7 +6260,7 @@ components:
         id: {$ref: '#/components/schemas/UUID'}
         project_id: {$ref: '#/components/schemas/UUID'}
         goal: {type: string}
-        state: {type: string, enum: [done]}
+        state: {type: string, enum: [done, closed_external]}
         has_summary: {type: boolean}
         created_at: {type: string, format: date-time}
     OverviewQuestion:

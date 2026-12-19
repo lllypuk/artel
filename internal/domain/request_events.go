@@ -12,6 +12,7 @@ const (
 	RequestEventDecisionAnswered  = "decision_answered"
 	RequestEventWorkBlocked       = "work_blocked"
 	RequestEventRequestCompleted  = "request_completed"
+	RequestEventClosedExternal    = "request_closed_external"
 	RequestEventCardDone          = "card_done"
 
 	RequestBlockSourceACP    = "acp"
@@ -45,6 +46,7 @@ func ValidRequestEventKind(kind string) bool {
 		RequestEventDecisionAnswered,
 		RequestEventWorkBlocked,
 		RequestEventRequestCompleted,
+		RequestEventClosedExternal,
 		RequestEventCardDone:
 		return true
 	default:
@@ -91,6 +93,12 @@ func (e RequestEvent) Validate() error {
 		return e.validateCardDone()
 	case RequestEventRequestCompleted:
 		return e.validateCompleted()
+	case RequestEventClosedExternal:
+		if e.DecisionID != "" || e.CardID != "" || e.CardVersion != 0 || e.Revision != "" ||
+			e.BlockSource != "" || e.Participant != "" || e.ReviewID != "" || e.ReviewState != "" {
+			return Invalid("invalid request_closed_external event metadata")
+		}
+		return nil
 	case RequestEventWorkBlocked:
 		return e.validateBlocked()
 	default:

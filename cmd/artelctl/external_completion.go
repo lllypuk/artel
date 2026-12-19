@@ -25,10 +25,12 @@ type externalCompletionCLIOptions struct {
 	assistanceSource string
 	hasSource        bool
 	requestKey       string
+	reason           string
+	blockEventID     string
 }
 
 func runRequestExternalCompletion(args []string, out, errOut io.Writer) int {
-	opts, helpShown, errMsg := parseExternalCompletionFlags(args, out)
+	opts, helpShown, errMsg := parseExternalCompletionFlags("external-completion", args, out)
 	if helpShown {
 		return 0
 	}
@@ -58,7 +60,7 @@ func runRequestExternalCompletion(args []string, out, errOut io.Writer) int {
 	}
 
 	var record domain.ExternalCompletion
-	raw, err := doExternalCompletionRequest(
+	raw, err := doOwnerRequestPUT(
 		opts.endpoint,
 		token,
 		"/acp/v1/requests/"+opts.requestID+"/external-completion",
@@ -67,7 +69,7 @@ func runRequestExternalCompletion(args []string, out, errOut io.Writer) int {
 		&record,
 	)
 	if err != nil {
-		return resultFail(errOut, "requests", 1, formatExternalCompletionError(err, key))
+		return resultFail(errOut, "requests", 1, formatOwnerRequestPUTError(err, key))
 	}
 	if !validExternalCompletionRecord(opts.requestID, record) ||
 		record.Claimed.Revision != opts.revision ||
@@ -77,22 +79,31 @@ func runRequestExternalCompletion(args []string, out, errOut io.Writer) int {
 	return printCommittedResult(out, errOut, "requests", strings.TrimSpace(string(raw)), record.RequestID, key)
 }
 
-func parseExternalCompletionFlags(args []string, out io.Writer) (externalCompletionCLIOptions, bool, string) {
+func parseExternalCompletionFlags(command string, args []string, out io.Writer) (externalCompletionCLIOptions, bool, string) {
 	opts := externalCompletionCLIOptions{}
-	fs := flag.NewFlagSet("artelctl requests external-completion", flag.ContinueOnError)
+	fs := flag.NewFlagSet("artelctl requests "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL (defaults to ARTEL_ENDPOINT or http://127.0.0.1:7331)")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential (defaults to ARTEL_TOKEN_FILE or XDG owner token)")
 	fs.StringVar(&opts.requestID, "request", "", "request UUID (required)")
 	fs.StringVar(&opts.revision, "revision", "", "claimed full lowercase hex Git SHA (40 or 64 chars; syntax-checked only)")
-	fs.StringVar(&opts.assistanceSource, "assistance-source", "", "claimed assistance source (human|initiator_agent|unknown; defaults to unknown)")
+	if command == "close-external" {
+		fs.StringVar(&opts.reason, "reason", "", "owner's reason for closure (required)")
+		fs.StringVar(&opts.blockEventID, "block-event-id", "", "UUID of the current work_blocked event (required)")
+	} else {
+		fs.StringVar(&opts.assistanceSource, "assistance-source", "", "claimed assistance source (human|initiator_agent|unknown; defaults to unknown)")
+	}
 	fs.StringVar(&opts.requestKey, "request-id", "", "idempotency UUID for safe retry")
 	_ = fs.Bool("json", false, "JSON output (always enabled)")
 	fs.Usage = func() {
 		w := fs.Output()
-		_, _ = fmt.Fprintln(w, "Usage: artelctl requests external-completion [flags]")
-		_, _ = fmt.Fprintln(w, "Owner-only: record a single attestation that a request was finished outside Artel.")
-		_, _ = fmt.Fprintln(w, "Does not run Git, verify publication, alter request state, lift blocks, wake agents, or change autonomy metrics.")
+		_, _ = fmt.Fprintln(w, "Usage: artelctl requests "+command+" [flags]")
+		if command == "close-external" {
+			_, _ = fmt.Fprintln(w, "Owner-only: close a stopped request against its recorded external completion and current block.")
+		} else {
+			_, _ = fmt.Fprintln(w, "Owner-only: record a single attestation that a request was finished outside Artel.")
+			_, _ = fmt.Fprintln(w, "Does not run Git, verify publication, alter request state, lift blocks, wake agents, or change autonomy metrics.")
+		}
 		fs.PrintDefaults()
 	}
 
@@ -104,7 +115,7 @@ func parseExternalCompletionFlags(args []string, out io.Writer) (externalComplet
 		return opts, false, "invalid options"
 	}
 	if strings.TrimSpace(os.Getenv("ARTEL_REQUEST_CREDENTIAL_FILE")) != "" {
-		return opts, false, "owner credential required; ARTEL_REQUEST_CREDENTIAL_FILE is not permitted for external-completion"
+		return opts, false, "owner credential required; ARTEL_REQUEST_CREDENTIAL_FILE is not permitted for " + command
 	}
 
 	var endpointSet, tokenSet bool
@@ -156,7 +167,7 @@ func validateExternalCompletionOptions(opts externalCompletionCLIOptions) error 
 	return nil
 }
 
-func doExternalCompletionRequest(endpoint, token, path, key string, body any, out *domain.ExternalCompletion) ([]byte, error) {
+func doOwnerRequestPUT(endpoint, token, path, key string, body, out any) ([]byte, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, errors.New("unable to encode request")
@@ -211,7 +222,7 @@ func doExternalCompletionRequest(endpoint, token, path, key string, body any, ou
 	return data, nil
 }
 
-func formatExternalCompletionError(err error, retryKey string) string {
+func formatOwnerRequestPUTError(err error, retryKey string) string {
 	var apiErr *projectAPIError
 	if !errors.As(err, &apiErr) {
 		return err.Error()
