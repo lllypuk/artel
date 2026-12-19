@@ -242,27 +242,29 @@ func TestResearchWorktreeCleanupRefusesReplacedSymlink(t *testing.T) {
 }
 
 func TestResearchWorktreeVerifyCleanRejectsGitWaitDelay(t *testing.T) {
-	f := newGitFixture(t)
-	c1 := f.commitFile(f.repo, "a.txt", "v1\n", "first")
-	commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-
-	wt, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if cerr := wt.Cleanup(t.Context()); cerr != nil {
-			t.Fatalf("Cleanup failed: %v", cerr)
-		}
-	}()
-
 	realGit, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
 	}
-	shimDir := t.TempDir()
-	shim := filepath.Join(shimDir, "git")
-	script := fmt.Sprintf(`#!/bin/sh
+
+	t.Run("status_unclosed_pipe", func(t *testing.T) {
+		f := newGitFixture(t)
+		c1 := f.commitFile(f.repo, "a.txt", "v1\n", "first")
+		commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+		wt, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := wt.Cleanup(t.Context()); cerr != nil {
+				t.Fatalf("Cleanup failed: %v", cerr)
+			}
+		}()
+
+		shimDir := t.TempDir()
+		shim := filepath.Join(shimDir, "git")
+		script := fmt.Sprintf(`#!/bin/sh
 for arg in "$@"; do
 	if [ "$arg" = "status" ]; then
 		sleep 10 &
@@ -271,16 +273,58 @@ for arg in "$@"; do
 done
 exec %q "$@"
 `, realGit)
-	// #nosec G306 -- Temporary executable test shim in private t.TempDir().
-	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		// #nosec G306 -- Temporary executable test shim in private t.TempDir().
+		if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if _, _, err := gitRunResearchRO(t.Context(), defaultGitTimeout, wt.Path, "status", "--porcelain", "--untracked-files=all"); !errors.Is(err, exec.ErrWaitDelay) {
-		t.Fatalf("expected exec.ErrWaitDelay from gitRunResearchRO, got %v", err)
-	}
-	if err := wt.VerifyClean(t.Context()); !errors.Is(err, ErrResearchWorktreeDirty) {
-		t.Fatalf("expected ErrResearchWorktreeDirty when git status hits WaitDelay, got %v", err)
-	}
+		if _, _, err := gitRunResearchRO(t.Context(), defaultGitTimeout, wt.Path, "status", "--porcelain", "--untracked-files=all"); !errors.Is(err, exec.ErrWaitDelay) {
+			t.Fatalf("expected exec.ErrWaitDelay from gitRunResearchRO, got %v", err)
+		}
+		if err := wt.VerifyClean(t.Context()); !errors.Is(err, ErrResearchWorktreeDirty) {
+			t.Fatalf("expected ErrResearchWorktreeDirty when git status hits WaitDelay, got %v", err)
+		}
+	})
+
+	t.Run("is_bare_repository_valid_output_with_unclosed_pipe", func(t *testing.T) {
+		f := newGitFixture(t)
+		c1 := f.commitFile(f.repo, "a.txt", "v1\n", "first")
+		commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+		wt, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := wt.Cleanup(t.Context()); cerr != nil {
+				t.Fatalf("Cleanup failed: %v", cerr)
+			}
+		}()
+
+		shimDir := t.TempDir()
+		shim := filepath.Join(shimDir, "git")
+		script := fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+	if [ "$arg" = "--is-bare-repository" ]; then
+		printf 'false\n'
+		sleep 10 &
+		exit 0
+	fi
+done
+exec %q "$@"
+`, realGit)
+		// #nosec G306 -- Temporary executable test shim in private t.TempDir().
+		if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		if _, err := inspectRepoIdentityResearchRO(t.Context(), defaultGitTimeout, f.repo); !errors.Is(err, ErrInvalidRepository) {
+			t.Fatalf("expected ErrInvalidRepository when --is-bare-repository hits WaitDelay, got %v", err)
+		}
+		if err := wt.VerifyClean(t.Context()); !errors.Is(err, ErrInvalidRepository) {
+			t.Fatalf("expected ErrInvalidRepository from VerifyClean when --is-bare-repository hits WaitDelay, got %v", err)
+		}
+	})
 }

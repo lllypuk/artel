@@ -48,6 +48,7 @@ var (
 	researchIsolationProbeHook func() error
 	researchForceSupervisorErr bool
 	researchSkipReapReceipt    bool
+	researchOptionalReadHook   func() []string
 )
 
 // ResearchTurn configures one isolated, read-only ACP research turn over a
@@ -211,11 +212,9 @@ func buildResearchIsolationSpec(t ResearchTurn) (researchIsolationSpec, error) {
 	readDirs = append(readDirs, extraDirs...)
 	readExecFiles = append(readExecFiles, extraFiles...)
 
-	optional := make([]string, 0, len(researchStaticOptionalReadPaths))
-	for _, p := range researchStaticOptionalReadPaths {
-		if !overlapsAnyPath(p, denied) {
-			optional = append(optional, p)
-		}
+	optional, err := resolveOptionalReadPaths(t, denied)
+	if err != nil {
+		return researchIsolationSpec{}, err
 	}
 
 	researchTestMu.RLock()
@@ -229,6 +228,52 @@ func buildResearchIsolationSpec(t ResearchTurn) (researchIsolationSpec, error) {
 		OptionalRead:  optional,
 		ForceFail:     forceFail,
 	}, nil
+}
+
+func resolveOptionalReadPaths(t ResearchTurn, denied []string) ([]string, error) {
+	researchTestMu.RLock()
+	optHook := researchOptionalReadHook
+	researchTestMu.RUnlock()
+	candidates := researchStaticOptionalReadPaths
+	if optHook != nil {
+		candidates = optHook()
+	}
+	blocked := make([]string, 0, len(denied)+5)
+	blocked = append(blocked, t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir)
+	if t.ProjectRoot != "" {
+		blocked = append(blocked, t.ProjectRoot)
+	}
+	blocked = append(blocked, denied...)
+
+	seen := make(map[string]struct{}, len(candidates))
+	optional := make([]string, 0, len(candidates))
+	for _, raw := range candidates {
+		if raw == "" {
+			continue
+		}
+		if !absolute(raw) || raw == "/" {
+			return nil, ErrIsolationUnavailable
+		}
+		resolved, err := filepath.EvalSymlinks(raw)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
+				continue
+			}
+			return nil, ErrIsolationUnavailable
+		}
+		if !absolute(resolved) || resolved == "/" {
+			return nil, ErrIsolationUnavailable
+		}
+		if overlapsAnyPath(raw, blocked) || overlapsAnyPath(resolved, blocked) {
+			return nil, ErrIsolationUnavailable
+		}
+		if _, dup := seen[resolved]; dup {
+			continue
+		}
+		seen[resolved] = struct{}{}
+		optional = append(optional, resolved)
+	}
+	return optional, nil
 }
 
 func validateCanonicalDir(path string) error {

@@ -69,7 +69,7 @@ func (m Manager) PrepareResearchWorktree(
 	if err != nil {
 		return nil, err
 	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	repo, err := inspectRepoIdentityResearchRO(ctx, defaultGitTimeout, projectRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +202,7 @@ func (w *ResearchWorktree) verifyFSAndAdminIdentity(ctx context.Context) error {
 	if err := validateProjectRootPath(w.ProjectRoot); err != nil {
 		return err
 	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, w.ProjectRoot)
+	repo, err := inspectRepoIdentityResearchRO(ctx, defaultGitTimeout, w.ProjectRoot)
 	if err != nil {
 		return err
 	}
@@ -499,6 +499,49 @@ func matchDetachedResearchWorktree(entries []worktreeEntry, wtPath string) (*wor
 		return nil, fmt.Errorf("%w: research worktree registered path mismatch", ErrWorkspaceReplaced)
 	}
 	return matched, nil
+}
+
+func gitRunResearchROString(ctx context.Context, timeout time.Duration, dir string, args ...string) (string, int, error) {
+	out, code, err := gitRunResearchRO(ctx, timeout, dir, args...)
+	return strings.TrimSuffix(string(out), "\n"), code, err
+}
+
+func inspectRepoIdentityResearchRO(ctx context.Context, timeout time.Duration, projectRoot string) (repoIdentity, error) {
+	isBare, _, err := gitRunResearchROString(ctx, timeout, projectRoot, "rev-parse", "--is-bare-repository")
+	if err != nil || isBare != "false" {
+		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: non-bare Git worktree required", ErrInvalidRepository))
+	}
+	topLevel, _, err := gitRunResearchROString(ctx, timeout, projectRoot, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	if err != nil {
+		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: repository toplevel unavailable", ErrInvalidRepository))
+	}
+	if err := local.CheckNoSymlinks(topLevel); err != nil {
+		return repoIdentity{}, fmt.Errorf("%w: unsafe repository toplevel", ErrUnsafePath)
+	}
+	resolvedTop, err := filepath.EvalSymlinks(topLevel)
+	if err != nil || resolvedTop != projectRoot {
+		return repoIdentity{}, fmt.Errorf("%w: project root must be a Git checkout root", ErrInvalidRepository)
+	}
+	objectFormat, _, err := gitRunResearchROString(ctx, timeout, projectRoot, "rev-parse", "--show-object-format=storage")
+	if err != nil || (objectFormat != "sha1" && objectFormat != "sha256") {
+		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: unsupported repository object format", ErrInvalidRepository))
+	}
+	commonDir, _, err := gitRunResearchROString(ctx, timeout, projectRoot, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return repoIdentity{}, gitFailure(err, fmt.Errorf("%w: repository common-dir unavailable", ErrInvalidRepository))
+	}
+	if err := local.CheckNoSymlinks(commonDir); err != nil {
+		return repoIdentity{}, fmt.Errorf("%w: unsafe repository common-dir", ErrUnsafePath)
+	}
+	info, err := os.Lstat(commonDir)
+	if err != nil || !info.IsDir() {
+		return repoIdentity{}, fmt.Errorf("%w: repository common-dir missing", ErrInvalidRepository)
+	}
+	resolvedCommon, err := filepath.EvalSymlinks(commonDir)
+	if err != nil || resolvedCommon != commonDir {
+		return repoIdentity{}, fmt.Errorf("%w: repository common-dir must be canonical", ErrUnsafePath)
+	}
+	return repoIdentity{commonDir: commonDir, objectFormat: objectFormat}, nil
 }
 
 func listWorktreesResearchRO(ctx context.Context, timeout time.Duration, repoDir string) ([]worktreeEntry, error) {

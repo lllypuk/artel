@@ -99,7 +99,7 @@ outcome, err := exec.Run(ctx, app.ResearchRequest{
 - **Чтение и выполнение (строгий allow-list, без права записи):**
   - временный detached worktree (`Workspace`) — только файлы закреплённой ревизии;
   - исполняемый файл адаптера (вне репозитория и запрещённых путей) и явно перечисленные `AllowedReadPaths`;
-  - минимальный набор системных runtime-путей (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc/ld.so.*`, `/etc/ssl`, `/etc/ca-certificates`, `/etc/alternatives`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/passwd`, `/etc/group`, `/etc/localtime`, `/etc/timezone`, `/etc/gitconfig`, `/proc/sys`, `/proc/cpuinfo`, `/proc/meminfo`, `/dev/zero`, `/dev/urandom`, `/dev/random`).
+  - минимальный набор системных runtime-путей (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc/ld.so.*`, `/etc/ssl`, `/etc/ca-certificates`, `/etc/alternatives`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/passwd`, `/etc/group`, `/etc/localtime`, `/etc/timezone`, `/etc/gitconfig`, `/proc/sys`, `/proc/cpuinfo`, `/proc/meminfo`, `/dev/zero`, `/dev/urandom`, `/dev/random`); перед запуском каждый существующий путь и его каноническая цель (`EvalSymlinks`, включая алиасы вроде `/bin -> /usr/bin`) сверяются на отсутствие пересечений с `ProjectRoot`, `RepoCommonDir`, `Workspace`, `HomeDir`, `TempDir` и `DeniedPaths`, при пересечении ход отклоняется до старта (`ErrIsolationUnavailable`).
 - **Запись (строгий allow-list):**
   - только приватные каталоги конкретного хода `HOME` и `TMPDIR` (под `.research-runtime/<uuid>`) и файловое правило `READ|WRITE|TRUNCATE` для `/dev/null`.
 - **Закрыто и от чтения, и от записи:**

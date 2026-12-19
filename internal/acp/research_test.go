@@ -268,6 +268,86 @@ func TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable(t *testing.T)
 	})
 }
 
+func TestRunResearchRejectsOptionalReadOverlaps(t *testing.T) {
+	t.Run("direct_ancestor_of_project_root", func(t *testing.T) {
+		turn, repoDir, _ := baseResearchTurn(t, "marker-if-spawned")
+		ancestor := filepath.Dir(repoDir)
+		researchTestMu.Lock()
+		researchOptionalReadHook = func() []string { return []string{ancestor} }
+		researchTestMu.Unlock()
+		defer func() {
+			researchTestMu.Lock()
+			researchOptionalReadHook = nil
+			researchTestMu.Unlock()
+		}()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if !errors.Is(err, ErrIsolationUnavailable) || res.Observation.FailureKind != FailurePreflight || res.Output != "" {
+			t.Fatalf("expected ErrIsolationUnavailable when optional read ancestor overlaps ProjectRoot/RepoCommonDir, got res=%+v err=%v", res, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(turn.HomeDir, "spawned.marker")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("adapter spawned despite optional read overlap with ProjectRoot")
+		}
+	})
+
+	t.Run("optional_read_symlink_alias_to_project_ancestor", func(t *testing.T) {
+		turn, repoDir, _ := baseResearchTurn(t, "marker-if-spawned")
+		aliasDir := t.TempDir()
+		alias := filepath.Join(aliasDir, "bin-alias")
+		if err := os.Symlink(filepath.Dir(repoDir), alias); err != nil {
+			t.Fatal(err)
+		}
+		researchTestMu.Lock()
+		researchOptionalReadHook = func() []string { return []string{alias} }
+		researchTestMu.Unlock()
+		defer func() {
+			researchTestMu.Lock()
+			researchOptionalReadHook = nil
+			researchTestMu.Unlock()
+		}()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if !errors.Is(err, ErrIsolationUnavailable) || res.Observation.FailureKind != FailurePreflight || res.Output != "" {
+			t.Fatalf("expected ErrIsolationUnavailable when symlinked optional read overlaps ProjectRoot/RepoCommonDir, got res=%+v err=%v", res, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(turn.HomeDir, "spawned.marker")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("adapter spawned despite symlinked optional read overlap")
+		}
+	})
+
+	t.Run("optional_read_symlink_alias_to_denied_root", func(t *testing.T) {
+		turn, _, _ := baseResearchTurn(t, "marker-if-spawned")
+		secretDir := t.TempDir()
+		turn.DeniedPaths = []string{secretDir}
+		alias := filepath.Join(t.TempDir(), "etc-alias")
+		if err := os.Symlink(secretDir, alias); err != nil {
+			t.Fatal(err)
+		}
+		researchTestMu.Lock()
+		researchOptionalReadHook = func() []string { return []string{alias} }
+		researchTestMu.Unlock()
+		defer func() {
+			researchTestMu.Lock()
+			researchOptionalReadHook = nil
+			researchTestMu.Unlock()
+		}()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if !errors.Is(err, ErrIsolationUnavailable) || res.Observation.FailureKind != FailurePreflight || res.Output != "" {
+			t.Fatalf("expected ErrIsolationUnavailable when symlinked optional read overlaps DeniedPaths, got res=%+v err=%v", res, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(turn.HomeDir, "spawned.marker")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("adapter spawned despite symlinked optional read overlap with DeniedPaths")
+		}
+	})
+}
+
 func TestRunResearchReapsSetsidDescendantsOnCancelAndEarlyExit(t *testing.T) {
 	waitPIDFile := func(t *testing.T, path string) (int, int) {
 		t.Helper()
