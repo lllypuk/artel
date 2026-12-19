@@ -531,6 +531,71 @@ func TestResearchWorktreePartialCleanupPreservesReplacedSameUIDDir(t *testing.T)
 	})
 }
 
+// Git writes the registration before HEAD. An interrupted add must not leave a
+// locked entry invisible to rev-parse, or remove another checkout's metadata.
+func TestResearchWorktreeInterruptedRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		noGitFile, wrongTarget bool
+	}{
+		{name: "missing_HEAD"},
+		{name: "before_checkout_gitfile", noGitFile: true},
+		{name: "unverified_backpointer", wrongTarget: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGitFixture(t)
+			sha := f.commitFile(f.repo, "a.txt", "v1\n", "first")
+			common := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+			parent := t.TempDir()
+			foreign := filepath.Join(parent, "other")
+			f.git(f.repo, "worktree", "add", "--detach", "--", foreign, sha)
+			reserved, err := reserveResearchDir(parent, filepath.Join(parent, "interrupted"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.git(f.repo, "worktree", "add", "--no-checkout", "--detach", "--", reserved.path, sha)
+			admin := f.git(reserved.path, "rev-parse", "--path-format=absolute", "--git-dir")
+			if err := os.WriteFile(filepath.Join(admin, "locked"), []byte("initializing"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(admin, "HEAD")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.noGitFile {
+				if err := os.Remove(filepath.Join(reserved.path, ".git")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.wrongTarget {
+				if err := os.WriteFile(filepath.Join(admin, "gitdir"), []byte(filepath.Join(foreign, ".git")+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = cleanupPartialResearchWorktree(f.repo, common, reserved)
+			if f.git(foreign, "rev-parse", "HEAD") != sha {
+				t.Fatal("foreign checkout changed")
+			}
+			if tc.wrongTarget {
+				if !errors.Is(err, ErrResearchCleanupFailed) {
+					t.Fatalf("unverified registration must fail cleanup: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(admin, "locked")); err != nil {
+					t.Fatalf("unverified registration not preserved: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{reserved.path, admin} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("interrupted registration left %s: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
 func TestResearchWorktreePreparePartialFailurePreservesSwappedSameUIDDir(t *testing.T) {
 	f := newGitFixture(t)
 	c1 := f.commitFile(f.repo, "a.txt", "v1\n", "first")

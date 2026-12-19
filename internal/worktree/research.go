@@ -526,68 +526,107 @@ func verifyReservedDirIdentity(reserved reservedResearchDir) (matches, exists bo
 	return true, true, nil
 }
 
-func verifyGitDirBackpointerTarget(wtGitDir, wtPath string) error {
-	root, err := os.OpenRoot(wtGitDir)
+// A cancelled worktree add can leave a locked registration before HEAD
+// exists. Read the two Git links directly, without repository discovery.
+func readResearchLink(dir, name string) (string, error) {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return fmt.Errorf("%w: cannot open worktree admin directory", ErrWorkspaceReplaced)
+		return "", err
 	}
 	defer func() { _ = root.Close() }()
-	f, err := root.Open("gitdir")
+	info, err := root.Lstat(name)
 	if err != nil {
-		return fmt.Errorf("%w: missing worktree gitdir backpointer", ErrWorkspaceReplaced)
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 8192 {
+		return "", fmt.Errorf("%w: invalid worktree link", ErrWorkspaceReplaced)
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 {
-		return fmt.Errorf("%w: invalid worktree gitdir backpointer", ErrWorkspaceReplaced)
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return "", fmt.Errorf("%w: worktree link changed", ErrWorkspaceReplaced)
 	}
-	data, rerr := io.ReadAll(io.LimitReader(f, 8193))
-	if rerr != nil || len(data) > 8192 {
-		return fmt.Errorf("%w: unreadable worktree gitdir backpointer", ErrWorkspaceReplaced)
+	data, err := io.ReadAll(io.LimitReader(f, 8193))
+	if err != nil || len(data) > 8192 {
+		return "", fmt.Errorf("%w: unreadable worktree link", ErrWorkspaceReplaced)
 	}
-	target := strings.TrimSuffix(string(data), "\n")
-	target = strings.TrimSuffix(target, "\r")
-	if target == "" || strings.ContainsRune(target, 0) {
-		return fmt.Errorf("%w: invalid worktree gitdir target", ErrWorkspaceReplaced)
-	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(wtGitDir, target)
-	}
-	if filepath.Clean(target) != filepath.Join(wtPath, ".git") {
+	return strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r"), nil
+}
+
+func verifyGitDirBackpointerTarget(wtGitDir, wtPath string) error {
+	target, err := readResearchLink(wtGitDir, "gitdir")
+	want := filepath.Join(wtPath, ".git")
+	relative, relErr := filepath.Rel(wtGitDir, want)
+	if err != nil || (target != want && (relErr != nil || target != relative)) {
 		return fmt.Errorf("%w: worktree gitdir backpointer mismatch", ErrWorkspaceReplaced)
 	}
 	return nil
 }
 
-func resolveOwnedResearchWorktreeAdminDir(ctx context.Context, wtPath, repoCommonDir string) string {
-	wtGitDir, _, err := gitRunResearchROString(ctx, defaultGitTimeout, wtPath, "rev-parse", "--path-format=absolute", "--git-dir")
-	if err != nil || wtGitDir == "" || local.CheckNoSymlinks(wtGitDir) != nil {
-		return ""
+// Git names the registration after the reserved UUID, adding a numeric
+// suffix on collision. Without a checkout .git file, a name is only a hint:
+// a matching backpointer is still mandatory before removing anything.
+func partialAdminCandidate(wtPath, parent string) (string, error) {
+	link, err := readResearchLink(wtPath, ".git")
+	if err == nil {
+		target, ok := strings.CutPrefix(link, "gitdir: ")
+		if !ok || target == "" {
+			return "", fmt.Errorf("%w: invalid research gitfile", ErrWorkspaceReplaced)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(wtPath, target)
+		}
+		return target, nil
 	}
-	resolved, err := filepath.EvalSymlinks(wtGitDir)
-	if err != nil || resolved != wtGitDir {
-		return ""
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
-	worktreesAdmin := filepath.Join(repoCommonDir, "worktrees")
-	if wtGitDir == worktreesAdmin || !within(worktreesAdmin, wtGitDir) {
-		return ""
+	entries, err := os.ReadDir(parent)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
 	}
-	return wtGitDir
+	if err != nil {
+		return "", err
+	}
+	var candidate string
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), filepath.Base(wtPath))
+		if !ok || strings.Trim(suffix, "0123456789") != "" {
+			continue
+		}
+		dir := filepath.Join(parent, entry.Name())
+		if !entry.IsDir() || verifyGitDirBackpointerTarget(dir, wtPath) != nil || candidate != "" {
+			return "", fmt.Errorf("%w: unverified partial registration", ErrWorkspaceReplaced)
+		}
+		candidate = dir
+	}
+	return candidate, nil
 }
 
-func resolveVerifiedPartialAdmin(ctx context.Context, wtPath, repoCommonDir string) (adminDir, dev, ino string) {
-	wtGitDir := resolveOwnedResearchWorktreeAdminDir(ctx, wtPath, repoCommonDir)
-	if wtGitDir == "" || local.CheckNoSymlinks(wtGitDir) != nil || !isOwnedNonSymlinkDir(wtGitDir) {
-		return "", "", ""
+func resolveVerifiedPartialAdmin(wtPath, repoCommonDir string) (adminDir, dev, ino string, err error) {
+	parent := filepath.Join(repoCommonDir, "worktrees")
+	if err := local.CheckNoSymlinks(parent); err != nil {
+		return "", "", "", err
 	}
-	if verifyGitDirBackpointer(wtGitDir, wtPath) != nil {
-		return "", "", ""
+	dir, err := partialAdminCandidate(wtPath, parent)
+	if err != nil || dir == "" {
+		return "", "", "", err
 	}
-	d, i, err := statDevIno(wtGitDir, true)
+	if filepath.Dir(dir) != parent || local.CheckNoSymlinks(dir) != nil || !isOwnedNonSymlinkDir(dir) {
+		return "", "", "", fmt.Errorf("%w: unsafe partial registration", ErrWorkspaceReplaced)
+	}
+	d, i, err := statDevIno(dir, true)
 	if err != nil {
-		return "", "", ""
+		return "", "", "", err
 	}
-	return wtGitDir, d, i
+	if err := verifyGitDirBackpointerTarget(dir, wtPath); err != nil {
+		return "", "", "", err
+	}
+	return dir, d, i, nil
 }
 
 func cleanupPartialResearchWorktree(projectRoot, repoCommonDir string, reserved reservedResearchDir) error {
@@ -602,7 +641,10 @@ func cleanupPartialResearchWorktree(projectRoot, repoCommonDir string, reserved 
 		return nil
 	}
 
-	wtGitDir, adminDev, adminIno := resolveVerifiedPartialAdmin(cleanCtx, reserved.path, repoCommonDir)
+	wtGitDir, adminDev, adminIno, err := resolveVerifiedPartialAdmin(reserved.path, repoCommonDir)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrResearchCleanupFailed, err)
+	}
 	if wtGitDir != "" {
 		_, _, _ = gitRunResearchWrite(cleanCtx, 10*time.Second, projectRoot, "worktree", "remove", "--force", "--", reserved.path)
 	}
