@@ -2,7 +2,12 @@ variables:
   GIT_STRATEGY: clone
   GIT_DEPTH: "1"
 
+.child-job:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "parent_pipeline"'
+
 .documents:
+  extends: .child-job
   image: python:3.13-alpine
   script:
     - |
@@ -13,6 +18,7 @@ variables:
         test_documentation.DocumentationTests.test_active_instruction_plan_paths_resolve
 
 .go:
+  extends: .child-job
   image: golang:1.27.5
   timeout: 45m
   variables:
@@ -50,6 +56,7 @@ variables:
     - bash .gitlab/ci/go-job
 
 .research-vm:
+  extends: .child-job
   image: docker:29-cli
   timeout: 110m
   services:
