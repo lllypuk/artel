@@ -57,7 +57,14 @@ jobs:
         shell: bash
         run: |
           inputs="$(mktemp -d "$RUNNER_TEMP/research-vm.XXXXXX")"
-          trap 'rm -rf -- "$inputs"' EXIT
+          cleanup_inputs() {
+            local status=$? cleanup_status=0
+            # Go module directories and the copied toolchain can be read-only.
+            find -P "$inputs" -type d -exec chmod u+w -- {} + || cleanup_status=$?
+            rm -rf -- "$inputs" || cleanup_status=$?
+            exit "$((status == 0 ? cleanup_status : status))"
+          }
+          trap cleanup_inputs EXIT
           export GOTOOLCHAIN=local GOMODCACHE="$inputs/modules" GOWORK=off
           go mod download
           go mod verify
