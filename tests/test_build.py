@@ -139,6 +139,7 @@ class BuildTests(unittest.TestCase):
                     echo 'golangci-lint has version 2.16.0'
                 else
                     echo "lint $*" >> "$TRACE"
+                    test "${CASE:-}" != lint-error
                 fi
             }
             gofmt() { :; }
@@ -162,16 +163,19 @@ class BuildTests(unittest.TestCase):
                     'list ./internal/acp') echo repo/internal/acp ;;
                     'list ./internal/app') echo "repo/internal/${CASE:-app}" ;;
                     test*) echo "$*" >> "$TRACE" ;;
-                    build*) : ;;
+                    'build ./cmd/...')
+                        echo "$*" >> "$TRACE"
+                        test "${CASE:-}" != build-error
+                        ;;
                     *) return 2 ;;
                 esac
             }
         """
         result, trace = run_ci_shell(script, stubs, GOLANGCI_LINT="pinned-lint", ARTEL_CI_STORAGE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        preparation = ["mod download -json", "mod verify", "lint run ./..."]
-        self.assertEqual(trace[:3], preparation)
-        trace = trace[3:]
+        preparation = ["mod download -json", "mod verify", "build ./cmd/...", "lint run --timeout=12m ./..."]
+        self.assertEqual(trace[:len(preparation)], preparation)
+        trace = trace[len(preparation):]
         self.assertEqual(trace[0], "test repo/new")
         self.assertIn("TestRunResearchBlocksManagedWorktreesRootExposure", trace[1])
         self.assertTrue(trace[1].endswith("$ ./internal/acp"))
@@ -181,6 +185,7 @@ class BuildTests(unittest.TestCase):
         self.assertIn("-race -count=1 -timeout=20m ./internal/store -run", trace[3])
         self.assertEqual(len(trace), 4)
         for case, expected in (("download-error", preparation[:1]), ("verify-error", preparation[:2]),
+                               ("build-error", preparation[:3]), ("lint-error", preparation),
                                ("list-error", preparation), ("missing", preparation)):
             result, trace = run_ci_shell(script, stubs, GOLANGCI_LINT="pinned-lint", CASE=case)
             self.assertNotEqual(result.returncode, 0)

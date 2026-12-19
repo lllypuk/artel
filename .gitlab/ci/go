@@ -30,8 +30,8 @@ go mod download -json | awk '/^}$/ { printf "Go module records processed: %d\n",
 echo "Verifying the Go module cache"
 go mod verify
 check_module_files
-"$lint" run ./...
 go build ./cmd/...
+"$lint" run --timeout=12m ./...
 python3 -B -m unittest discover -s tests -p 'test_*.py'
 
 work="$(mktemp -d)"
