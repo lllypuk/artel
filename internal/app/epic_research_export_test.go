@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"time"
 
 	"github.com/lllypuk/artel/internal/acp"
 )
@@ -60,5 +61,42 @@ func SetBeforeResearchCleanupForTest(fn func(worktreePath, runtimeRoot string)) 
 		researchHooksMu.Lock()
 		beforeResearchCleanupHook = prev
 		researchHooksMu.Unlock()
+	}
+}
+
+// SetResearchCleanupWaitTimeoutForTest overrides the caller wait budget for
+// acquiring the project lock during worktree cleanup and returns a restore
+// function.
+func SetResearchCleanupWaitTimeoutForTest(e *ResearchExecutor, d time.Duration) func() {
+	e.mu.Lock()
+	prev := e.cleanupWaitTimeout
+	e.cleanupWaitTimeout = d
+	e.mu.Unlock()
+	return func() {
+		e.mu.Lock()
+		e.cleanupWaitTimeout = prev
+		e.mu.Unlock()
+	}
+}
+
+// LockResearchProjectForTest acquires the executor's project lock (internal or
+// custom LockProject) for test synchronization.
+func LockResearchProjectForTest(ctx context.Context, e *ResearchExecutor, projectRoot string) (func(), error) {
+	return e.lockProject(ctx, projectRoot)
+}
+
+// WaitPendingResearchCleanupsForTest waits until all asynchronous worktree
+// cleanup goroutines started by e finish or ctx expires.
+func WaitPendingResearchCleanupsForTest(ctx context.Context, e *ResearchExecutor) error {
+	done := make(chan struct{})
+	go func() {
+		e.pendingCleanups.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }

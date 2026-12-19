@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -648,6 +650,230 @@ func TestResearchExecutorCancelReapsDescendantsAndCleansUp(t *testing.T) {
 	}
 	if err := syscall.Kill(gcPID, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("setsid grandchild pid %d still alive after cancel: %v", gcPID, err)
+	}
+	f.assertCleanResidualAndPreservedState()
+}
+
+type trackedProjectLock struct {
+	slot     chan struct{}
+	acquires atomic.Int32
+	releases atomic.Int32
+}
+
+func newTrackedProjectLock() *trackedProjectLock {
+	return &trackedProjectLock{slot: make(chan struct{}, 1)}
+}
+
+func (l *trackedProjectLock) lock(ctx context.Context, _ string) (func(), error) {
+	select {
+	case l.slot <- struct{}{}:
+		l.acquires.Add(1)
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				l.releases.Add(1)
+				<-l.slot
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (l *trackedProjectLock) holdForTest() func() {
+	l.slot <- struct{}{}
+	var once sync.Once
+	return func() {
+		once.Do(func() { <-l.slot })
+	}
+}
+
+func waitForPendingResearchCleanups(t *testing.T, e *app.ResearchExecutor) {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := app.WaitPendingResearchCleanupsForTest(waitCtx, e); err != nil {
+		t.Fatalf("pending async research cleanup did not finish: %v", err)
+	}
+}
+
+func TestResearchExecutorDeferredWorktreeCleanupUnderLockContention(t *testing.T) {
+	t.Run("internal_lock_contended_past_wait_budget", testResearchDeferredCleanupInternalLock)
+	t.Run("external_lock_project_contended_past_wait_budget", testResearchDeferredCleanupExternalLock)
+	t.Run("early_runtime_creation_failure_under_lock_contention", testResearchDeferredCleanupEarlyRuntimeFailure)
+}
+
+func testResearchDeferredCleanupInternalLock(t *testing.T) {
+	f := newResearchFixture(t)
+	restoreBudget := app.SetResearchCleanupWaitTimeoutForTest(f.executor, 80*time.Millisecond)
+	defer restoreBudget()
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+
+	var (
+		wtPath     string
+		rtRoot     string
+		release    func()
+		unlockOnce sync.Once
+	)
+	releaseLock := func() {
+		unlockOnce.Do(func() {
+			if release != nil {
+				release()
+			}
+		})
+	}
+	t.Cleanup(func() {
+		releaseLock()
+		waitForPendingResearchCleanups(t, f.executor)
+	})
+
+	restoreHook := app.SetBeforeResearchCleanupForTest(func(wPath, rRoot string) {
+		wtPath = wPath
+		rtRoot = rRoot
+		u, lockErr := app.LockResearchProjectForTest(t.Context(), f.executor, f.repoDir)
+		if lockErr != nil {
+			t.Errorf("failed to acquire internal lock in hook: %v", lockErr)
+			return
+		}
+		release = u
+	})
+	defer restoreHook()
+
+	outcome, err := f.executor.Run(runCtx, f.request("ok"))
+	if !errors.Is(err, worktree.ErrResearchCleanupFailed) || outcome.Output != "" {
+		t.Fatalf("expected ErrResearchCleanupFailed with empty output, got outcome=%+v err=%v", outcome, err)
+	}
+	if wtPath == "" || rtRoot == "" {
+		t.Fatalf("expected hook to record worktree and runtime paths, got wt=%q rt=%q", wtPath, rtRoot)
+	}
+	if _, statErr := os.Stat(rtRoot); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected ephemeral runtime dir %q removed without waiting on project lock, stat=%v", rtRoot, statErr)
+	}
+	if _, statErr := os.Stat(wtPath); statErr != nil {
+		t.Fatalf("expected worktree %q still present while project lock is held, stat=%v", wtPath, statErr)
+	}
+
+	// Cancel turn context before releasing the lock to prove deferred
+	// cleanup runs independently of caller cancellation.
+	cancelRun()
+	releaseLock()
+	waitForPendingResearchCleanups(t, f.executor)
+
+	// Verify the internal lock was released cleanly after async cleanup.
+	reCtx, reCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer reCancel()
+	reUnlock, reErr := app.LockResearchProjectForTest(reCtx, f.executor, f.repoDir)
+	if reErr != nil {
+		t.Fatalf("expected internal project lock released after async cleanup: %v", reErr)
+	}
+	reUnlock()
+	f.assertCleanResidualAndPreservedState()
+}
+
+func testResearchDeferredCleanupExternalLock(t *testing.T) {
+	f := newResearchFixture(t)
+	extLock := newTrackedProjectLock()
+	f.executor.LockProject = extLock.lock
+	restoreBudget := app.SetResearchCleanupWaitTimeoutForTest(f.executor, 80*time.Millisecond)
+	defer restoreBudget()
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+
+	var (
+		wtPath  string
+		release func()
+	)
+	releaseLock := func() {
+		if release != nil {
+			release()
+		}
+	}
+	t.Cleanup(func() {
+		releaseLock()
+		waitForPendingResearchCleanups(t, f.executor)
+	})
+
+	restoreHook := app.SetBeforeResearchCleanupForTest(func(wPath, _ string) {
+		wtPath = wPath
+		release = extLock.holdForTest()
+	})
+	defer restoreHook()
+
+	outcome, err := f.executor.Run(runCtx, f.request("ok"))
+	if !errors.Is(err, worktree.ErrResearchCleanupFailed) || outcome.Output != "" {
+		t.Fatalf("expected ErrResearchCleanupFailed with empty output, got outcome=%+v err=%v", outcome, err)
+	}
+	if _, statErr := os.Stat(wtPath); statErr != nil {
+		t.Fatalf("expected worktree %q still present while external lock is held, stat=%v", wtPath, statErr)
+	}
+
+	cancelRun()
+	releaseLock()
+	waitForPendingResearchCleanups(t, f.executor)
+
+	if gotA, gotR := extLock.acquires.Load(), extLock.releases.Load(); gotA != 2 || gotR != 2 {
+		t.Fatalf("expected exactly 2 external lock acquires and releases (prepare + single async cleanup), got acquires=%d releases=%d", gotA, gotR)
+	}
+	f.assertCleanResidualAndPreservedState()
+}
+
+func testResearchDeferredCleanupEarlyRuntimeFailure(t *testing.T) {
+	f := newResearchFixture(t)
+	extLock := newTrackedProjectLock()
+	runtimeParent := filepath.Join(f.dataDir+".worktrees", ".research-runtime")
+	var releaseHeld func()
+	f.executor.LockProject = func(ctx context.Context, projectRoot string) (func(), error) {
+		unlock, err := extLock.lock(ctx, projectRoot)
+		if err != nil {
+			return nil, err
+		}
+		callNum := extLock.acquires.Load()
+		return func() {
+			unlock()
+			if callNum == 1 {
+				// Block createEphemeralRuntime deterministically and hold the
+				// project lock before Run enters cleanupWorktreeLocked.
+				if writeErr := os.WriteFile(runtimeParent, []byte("block-runtime-dir\n"), 0o600); writeErr != nil {
+					t.Errorf("failed to plant blocking runtime file: %v", writeErr)
+				}
+				releaseHeld = extLock.holdForTest()
+			}
+		}, nil
+	}
+	restoreBudget := app.SetResearchCleanupWaitTimeoutForTest(f.executor, 80*time.Millisecond)
+	defer restoreBudget()
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+
+	t.Cleanup(func() {
+		if releaseHeld != nil {
+			releaseHeld()
+		}
+		waitForPendingResearchCleanups(t, f.executor)
+		_ = os.Remove(runtimeParent)
+	})
+
+	outcome, err := f.executor.Run(runCtx, f.request("ok"))
+	if !errors.Is(err, worktree.ErrResearchCleanupFailed) || outcome.Output != "" || outcome.Observation.FailureKind != acp.FailurePreflight {
+		t.Fatalf("expected preflight error joined with ErrResearchCleanupFailed and empty output, got outcome=%+v err=%v", outcome, err)
+	}
+	entries, readErr := os.ReadDir(filepath.Join(f.dataDir+".worktrees", ".research"))
+	if readErr != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 temporary research worktree while lock is held, got len=%d err=%v", len(entries), readErr)
+	}
+
+	cancelRun()
+	releaseHeld()
+	waitForPendingResearchCleanups(t, f.executor)
+	if removeErr := os.Remove(runtimeParent); removeErr != nil {
+		t.Fatalf("failed to remove blocking runtime file: %v", removeErr)
+	}
+	if gotA, gotR := extLock.acquires.Load(), extLock.releases.Load(); gotA != 2 || gotR != 2 {
+		t.Fatalf("expected exactly 2 external lock acquires and releases (prepare + single async cleanup), got acquires=%d releases=%d", gotA, gotR)
 	}
 	f.assertCleanResidualAndPreservedState()
 }

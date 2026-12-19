@@ -73,8 +73,10 @@ type ResearchExecutor struct {
 	// operations with an external project lock during queue integration.
 	LockProject func(ctx context.Context, projectRoot string) (unlock func(), err error)
 
-	mu    sync.Mutex
-	locks map[string]chan struct{}
+	mu                 sync.Mutex
+	locks              map[string]chan struct{}
+	cleanupWaitTimeout time.Duration
+	pendingCleanups    sync.WaitGroup
 }
 
 // ResearchPrivateDeniedPaths returns the private credential, grant, database,
@@ -183,8 +185,8 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 			if beforeCleanupHook != nil {
 				beforeCleanupHook(wt.Path, rt.root)
 			}
-			wtErr := e.cleanupWorktreeLocked(ctx, req.ProjectRoot, wt)
 			rtErr := rt.cleanup()
+			wtErr := e.cleanupWorktreeLocked(ctx, req.ProjectRoot, wt)
 			cleanupResult = errors.Join(wtErr, rtErr)
 		})
 		return cleanupResult
@@ -314,18 +316,48 @@ func (e *ResearchExecutor) prepareWorktreeLocked(ctx context.Context, req Resear
 	return e.worktreeManager().PrepareResearchWorktree(ctx, req.ProjectRoot, req.ExpectedRepoCommonDir, req.PinnedSHA)
 }
 
+func (e *ResearchExecutor) cleanupWaitBudget() time.Duration {
+	e.mu.Lock()
+	d := e.cleanupWaitTimeout
+	e.mu.Unlock()
+	if d > 0 {
+		return d
+	}
+	return researchCleanupLockBudget
+}
+
 func (e *ResearchExecutor) cleanupWorktreeLocked(ctx context.Context, projectRoot string, wt *worktree.ResearchWorktree) error {
 	if wt == nil {
 		return nil
 	}
-	lockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), researchCleanupLockBudget)
-	defer cancel()
-	unlock, err := e.lockProject(lockCtx, projectRoot)
-	if err != nil {
-		return fmt.Errorf("%w: could not acquire project lock for cleanup: %w", worktree.ErrResearchCleanupFailed, err)
+	cleanCtx := context.WithoutCancel(ctx)
+	waitBudget := e.cleanupWaitBudget()
+	lockAcquired := make(chan struct{})
+	done := make(chan error, 1)
+	e.pendingCleanups.Add(1)
+	go func() {
+		defer e.pendingCleanups.Done()
+		unlock, err := e.lockProject(cleanCtx, projectRoot)
+		if err != nil {
+			done <- fmt.Errorf("%w: could not acquire project lock for cleanup: %w", worktree.ErrResearchCleanupFailed, err)
+			return
+		}
+		close(lockAcquired)
+		if unlock != nil {
+			defer unlock()
+		}
+		done <- wt.Cleanup(cleanCtx)
+	}()
+	timer := time.NewTimer(waitBudget)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-lockAcquired:
+		return <-done
+	case <-timer.C:
+		return fmt.Errorf("%w: timed out waiting for project lock; cleanup continues asynchronously", worktree.ErrResearchCleanupFailed)
 	}
-	defer unlock()
-	return wt.Cleanup(lockCtx)
 }
 
 func (e *ResearchExecutor) createEphemeralRuntime(wt *worktree.ResearchWorktree) (*ephemeralResearchRuntime, error) {
