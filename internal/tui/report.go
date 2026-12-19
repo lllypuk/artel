@@ -152,7 +152,7 @@ func validateRequestMetricsForReport(requestID string, rep store.RequestMetricsR
 		return fmt.Errorf("%w: incomplete metrics identity", ErrUnavailable)
 	}
 	switch rep.Flow.State {
-	case "todo", "in_progress", "done", "not_created", "unknown":
+	case "todo", "in_progress", "done", domain.RequestClosedExternal, "not_created", "unknown":
 		return nil
 	default:
 		return fmt.Errorf("%w: invalid metrics request state", ErrUnavailable)
@@ -340,6 +340,7 @@ func cloneMetricsReport(m *store.RequestMetricsReport) *store.RequestMetricsRepo
 	cp.Live = cloneLiveMetrics(m.Live)
 	cp.Flow.StartedAt = cloneStringPtr(m.Flow.StartedAt)
 	cp.Flow.CompletedAt = cloneStringPtr(m.Flow.CompletedAt)
+	cp.Flow.ExternalClosedAt = cloneStringPtr(m.Flow.ExternalClosedAt)
 	cp.Flow.LeadTimeMS = cloneInt64Ptr(m.Flow.LeadTimeMS)
 	cp.Flow.OpenElapsedMS = cloneInt64Ptr(m.Flow.OpenElapsedMS)
 	cp.Flow.QueueTimeTotalMS = cloneInt64Ptr(m.Flow.QueueTimeTotalMS)

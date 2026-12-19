@@ -193,4 +193,37 @@ func TestRequestExternalCompletionAPIAuthContractRepeatAndConflict(t *testing.T)
 	doExternalCompletionAPI(t, h, http.MethodPut, path, `{"revision":"`+sha1+`","assistance_source":"human"}`, uuid.NewV4().String(), ownerBearer, "", "", http.StatusConflict)
 
 	assertExternalCompletionAPIStatsAfter(t, h, ownerBearer, req.ID, created)
+	assertCloseExternalAPIOwnerScope(t, s, h, ownerBearer, req.ID, card.ID, claimID, sha1)
+}
+
+func assertCloseExternalAPIOwnerScope(t *testing.T, s *store.Store, h http.Handler, owner, reqID, cardID, claimID, revision string) {
+	t.Helper()
+	page, err := s.RequestEvents(t.Context(), store.RequestEventQuery{RequestID: reqID})
+	if err != nil || len(page.Events) != 1 {
+		t.Fatalf("blocked fixture has events %+v: %v", page, err)
+	}
+	instance, err := s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/acp/v1/requests/" + reqID + "/close-external"
+	body := `{"reason":"finished externally","revision":"` + revision + `","block_event_id":"` + page.Events[0].EventID + `"}`
+	for _, caller := range []struct{ token, participant, claim string }{
+		{},
+		{app.NewRequestCredential(owner, instance, reqID, domain.Coordinator).Token, domain.Coordinator, ""},
+		{app.NewRequestCredential(owner, instance, reqID, cardID).Token, cardID, ""},
+		{app.NewClaimCredential(owner, instance, reqID, domain.Coordinator, claimID).Token, domain.Coordinator, claimID},
+		{owner, domain.Coordinator, ""},
+		{owner, "", claimID},
+	} {
+		doExternalCompletionAPI(t, h, http.MethodPut, path, body, uuid.NewV4().String(), caller.token, caller.participant, caller.claim, http.StatusUnauthorized)
+	}
+	key := uuid.NewV4().String()
+	created := doExternalCompletionAPI(t, h, http.MethodPut, path, body, key, owner, "", "", http.StatusOK)
+	replay := doExternalCompletionAPI(t, h, http.MethodPut, path, body, key, owner, "", "", http.StatusOK)
+	if !bytes.Equal(created, replay) {
+		t.Fatalf("replayed receipt changed: %s, %s", created, replay)
+	}
+	doExternalCompletionAPI(t, h, http.MethodGet, "/acp/v1/requests/"+reqID, "", "", owner, "", "", http.StatusOK)
+	doExternalCompletionAPI(t, h, http.MethodGet, "/acp/v1/events?request_id="+reqID, "", "", owner, "", "", http.StatusOK)
 }

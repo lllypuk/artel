@@ -304,27 +304,45 @@ func (c *Client) fetchAttentionDetail(ctx context.Context, item AttentionItem, i
 		Loaded: true,
 	}
 	if item.Kind == AttentionQuestion {
-		dec, clipped, err := c.FindDecisionBounded(ctx, item.RequestID, item.DecisionID)
-		if err != nil {
-			detail.LoadError = formatLoadErrorRU(err)
-			return detail
-		}
-		detail.HistoryClipped = clipped
-		if dec != nil {
-			redacted := c.redactDecision(*dec)
-			detail.Decision = &redacted
-			detail.Resolved = strings.TrimSpace(redacted.Choice) != ""
-			return detail
-		}
-		if clipped {
-			detail.ScanningHistory = true
-			return detail
-		}
-		detail.LoadError = "Вопрос не найден в списке решений запроса"
-		return detail
+		return c.fetchQuestionDetail(ctx, item, false, false)
 	}
 
 	return c.fetchBlockerDetail(ctx, detail, includeMetrics)
+}
+
+func (c *Client) fetchQuestionDetail(ctx context.Context, item AttentionItem, closedExternal, lookupParent bool) AttentionDetail {
+	detail := AttentionDetail{Item: item, Loaded: true, requestClosedExternal: closedExternal}
+	if lookupParent {
+		req, err := c.GetRequest(ctx, item.RequestID)
+		if err != nil {
+			detail.LoadError = "Не удалось прочитать состояние запроса: " + formatLoadErrorRU(err)
+			return detail
+		}
+		if req.ID != item.RequestID {
+			detail.LoadError = "Получено состояние другого запроса"
+			return detail
+		}
+		detail.requestClosedExternal = req.State == domain.RequestClosedExternal
+	}
+
+	dec, clipped, err := c.FindDecisionBounded(ctx, item.RequestID, item.DecisionID)
+	if err != nil {
+		detail.LoadError = formatLoadErrorRU(err)
+		return detail
+	}
+	detail.HistoryClipped = clipped
+	switch {
+	case dec != nil:
+		redacted := c.redactDecision(*dec)
+		detail.Decision = &redacted
+		detail.Resolved = strings.TrimSpace(redacted.Choice) != ""
+		detail.decisionCheckedAfterClosure = detail.requestClosedExternal
+	case clipped:
+		detail.ScanningHistory = true
+	default:
+		detail.LoadError = "Вопрос не найден в списке решений запроса"
+	}
+	return detail
 }
 
 func (c *Client) fetchBlockerDetail(ctx context.Context, detail AttentionDetail, includeMetrics bool) AttentionDetail {
@@ -417,14 +435,14 @@ func requestDetailHasOpenTurn(m *store.RequestMetricsReport) bool {
 
 // The coordinator may close a request before its final ACP usage is recorded.
 func (d *RequestDetail) finalMetricsPending() bool {
-	return d.Request != nil && d.Request.State == "done" &&
-		(d.Metrics == nil || d.Metrics.Flow.State != "done" || requestDetailHasOpenTurn(d.Metrics))
+	return d.Request != nil && domain.IsRequestClosed(d.Request.State) &&
+		(d.Metrics == nil || d.Metrics.Flow.State != d.Request.State || requestDetailHasOpenTurn(d.Metrics))
 }
 
 func isImmutableDoneRequestDetail(d RequestDetail) bool {
 	return d.Loaded && d.LoadError == "" && d.RefreshError == "" &&
 		!d.MetricsFailed && !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed &&
-		d.Request != nil && d.Request.State == "done" && !d.finalMetricsPending() && !d.ChannelTruncated
+		d.Request != nil && domain.IsRequestClosed(d.Request.State) && !d.finalMetricsPending() && !d.ChannelTruncated
 }
 
 func (c *Client) cachedDoneRequestDetail(requestID, projectName string) (RequestDetail, bool) {
@@ -493,8 +511,8 @@ func (c *Client) FetchRequestDetailForce(ctx context.Context, requestID, project
 // A child-only retry can be the first read to see completion. Never promote
 // metrics from before the transition into the completed-request cache.
 func (opts FetchRequestDetailOptions) shouldFetchMetrics(req *domain.Request) bool {
-	return opts.IncludeMetrics || (req != nil && req.State == "done" && !opts.PrevMetricsFailed &&
-		opts.PrevMetrics != nil && opts.PrevMetrics.Flow.State != "done")
+	return opts.IncludeMetrics || (req != nil && domain.IsRequestClosed(req.State) && !opts.PrevMetricsFailed &&
+		opts.PrevMetrics != nil && opts.PrevMetrics.Flow.State != req.State)
 }
 
 func (c *Client) populateRequestDetailMetrics(ctx context.Context, requestID string, detail *RequestDetail, opts FetchRequestDetailOptions) {
@@ -931,6 +949,8 @@ func requestStateRU(state string) string {
 		return "в работе"
 	case "done":
 		return "завершён"
+	case domain.RequestClosedExternal:
+		return "закрыт владельцем после внешнего завершения"
 	case "unknown":
 		return "неизвестно"
 	case "not_created":

@@ -354,7 +354,7 @@ func acceptanceSnapshotsDisagree(d *RequestAcceptanceDetail) bool {
 		return false
 	}
 	st := d.Metrics.Flow.State
-	if st != "todo" && st != "in_progress" && st != "done" {
+	if st != "todo" && st != "in_progress" && !domain.IsRequestClosed(st) {
 		return false
 	}
 	return st != d.Reviews.RequestState

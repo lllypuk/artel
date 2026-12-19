@@ -516,12 +516,12 @@ func (d *AgentCompareDetail) effectiveDoneForAgents() bool {
 		return false
 	}
 	if d.hasFreshMetrics() {
-		return d.Metrics.Flow.State == "done"
+		return domain.IsRequestClosed(d.Metrics.Flow.State)
 	}
 	if d.hasFreshReviews() {
-		return d.Reviews.RequestState == "done"
+		return domain.IsRequestClosed(d.Reviews.RequestState)
 	}
-	return d.RequestState == "done"
+	return domain.IsRequestClosed(d.RequestState)
 }
 
 func (d *AgentCompareDetail) finalAgentsPending() bool {

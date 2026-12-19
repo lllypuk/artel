@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 const (
@@ -641,6 +643,9 @@ func formatDoneRequestLine(r RequestRow, selected bool, width int) styledLine {
 		summaryTag = "итог"
 	}
 	right := fmt.Sprintf(" [Завершён · %s]", summaryTag)
+	if r.State == domain.RequestClosedExternal {
+		right = " [" + r.DisplayState + "]"
+	}
 	left := fmt.Sprintf("%s[%s] ", prefix, r.ProjectName)
 	avail := width - DisplayWidth(left) - DisplayWidth(right)
 	if avail < 10 {
@@ -718,14 +723,22 @@ func buildQuestionDetailLines(s *State, d *AttentionDetail, width int) []styledL
 	case d.Resolved:
 		status = "Ответ записан"
 		statusStyle = ansiBoldGrn
+	case d.decisionCheckedAfterClosure:
+		status = "Без ответа на момент закрытия запроса"
+	case d.requestClosedExternal:
+		status = "Запрос закрыт владельцем · ответ уточняется"
 	case d.Stale:
 		status = "Прежние данные (нет свежего ответа по проекту)"
 		statusStyle = ansiBoldYel
 	}
+	contextLine := fmt.Sprintf(" Проект: %s · Запрос: %s · Автор: %s",
+		d.Item.ProjectName, ShortID(d.Item.RequestID), d.Item.Author)
+	if !d.requestClosedExternal {
+		contextLine += " · Ожидание: " + FormatDurationMS(d.Item.ElapsedMS)
+	}
 	lines := []styledLine{
 		{text: " ВОПРОС ВЛАДЕЛЬЦУ — " + status, style: statusStyle},
-		{text: fmt.Sprintf(" Проект: %s · Запрос: %s · Автор: %s · Ожидание: %s",
-			d.Item.ProjectName, ShortID(d.Item.RequestID), d.Item.Author, FormatDurationMS(d.Item.ElapsedMS)), style: ansiCyan},
+		{text: contextLine, style: ansiCyan},
 	}
 	if d.RefreshError != "" {
 		lines = append(lines, styledLine{text: " ! Обновление не удалось: " + d.RefreshError + " (показаны прежние данные)", style: ansiYellow})
@@ -760,9 +773,12 @@ func appendQuestionDecisionBody(lines []styledLine, s *State, d *AttentionDetail
 	lines = appendWrappedSection(lines, "Вопрос:", dec.Question, width, ansiBold, sec)
 
 	lines = append(lines, styledLine{}, styledLine{text: " Варианты:", style: ansiBoldCyn})
-	quoteNote := "Отображение: внешние кавычки \"…\" и экранирование — только для различения на экране; для ввода в bash используйте строку «bash: --choice=...»."
-	for _, wl := range WrapText(quoteNote, max(10, width-2)) {
-		lines = append(lines, styledLine{text: "  " + wl, style: ansiDim})
+	canAnswer := !d.Resolved && !d.requestClosedExternal && dec.Choice == ""
+	if !d.requestClosedExternal {
+		quoteNote := "Отображение: внешние кавычки \"…\" и экранирование — только для различения на экране; для ввода в bash используйте строку «bash: --choice=...»."
+		for _, wl := range WrapText(quoteNote, max(10, width-2)) {
+			lines = append(lines, styledLine{text: "  " + wl, style: ansiDim})
+		}
 	}
 	for i, opt := range dec.Options {
 		prefix := fmt.Sprintf("  %d. ", i+1)
@@ -778,7 +794,7 @@ func appendQuestionDecisionBody(lines []styledLine, s *State, d *AttentionDetail
 				lines = append(lines, styledLine{text: "     " + wl})
 			}
 		}
-		if !d.Resolved && dec.Choice == "" {
+		if canAnswer {
 			bashLine := "bash: --choice=" + FormatBashArg(opt, sec)
 			for _, wl := range WrapPreservingSpaces(bashLine, max(10, width-5)) {
 				lines = append(lines, styledLine{text: "     " + wl, style: ansiDim})
@@ -792,7 +808,7 @@ func appendQuestionDecisionBody(lines []styledLine, s *State, d *AttentionDetail
 	if dec.Choice != "" {
 		choiceText := FormatExactRepr(dec.Choice, sec)
 		lines = appendExactSection(lines, "Записанный выбор владельца:", choiceText, width, ansiBoldGrn, sec)
-	} else if !d.Resolved {
+	} else if canAnswer {
 		lines = append(lines, styledLine{}, styledLine{text: " Ответ выполняется вне TUI через CLI (для оболочки bash; подставьте «--choice=...» выбранного варианта):", style: ansiDim})
 		cmd := fmt.Sprintf("artelctl requests answer --request %s --decision %s --choice=<значение_из_строки_bash>", dec.RequestID, dec.ID)
 		for _, wl := range WrapText(cmd, max(10, width-3)) {
@@ -928,7 +944,15 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []
 	}
 
 	lines = appendRequestMetricsLines(lines, d, width, s.Secret)
-	lines = appendRequestAttentionLines(lines, s, d, width)
+	if d.Request != nil && d.Request.State == domain.RequestClosedExternal {
+		for _, dec := range d.Decisions {
+			if strings.TrimSpace(dec.Choice) == "" {
+				lines = appendWrappedSection(lines, "Вопрос без ответа на момент закрытия:", dec.Question, width, ansiDim, s.Secret)
+			}
+		}
+	} else {
+		lines = appendRequestAttentionLines(lines, s, d, width)
+	}
 	lines = appendRequestCardsLines(lines, d, width, s.Secret)
 	lines = appendRequestSummaryLines(lines, d, width, s.Secret)
 	if d.HistoryClipped {
@@ -1063,6 +1087,12 @@ func appendRequestCardsLines(lines []styledLine, d *RequestDetail, width int, se
 }
 
 func appendRequestSummaryLines(lines []styledLine, d *RequestDetail, width int, secret string) []styledLine {
+	if d.Request != nil && d.Request.ExternalClosure != nil {
+		closure := d.Request.ExternalClosure
+		lines = append(lines, styledLine{}, styledLine{text: " Закрыт владельцем · " + SanitizeInline(closure.ClosedAt), style: ansiBoldCyn})
+		lines = appendWrappedSection(lines, "Причина закрытия:", closure.Reason, width, "", secret)
+		return appendWrappedSection(lines, "Ревизия внешнего результата:", closure.Revision, width, "", secret)
+	}
 	lines = append(lines, styledLine{}, styledLine{text: " Краткий итог и результат:", style: ansiBoldCyn})
 	if d.Request == nil || d.Request.Result == nil {
 		return append(lines, styledLine{text: "  Краткий итог пока отсутствует (запрос не завершён).", style: ansiDim})

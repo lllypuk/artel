@@ -66,6 +66,8 @@ func sanitizeRequestEventPayload(ev domain.RequestEvent) (requestEventPayload, e
 		}, nil
 	case domain.RequestEventRequestCompleted:
 		return requestEventPayload{Revision: ev.Revision}, nil
+	case domain.RequestEventClosedExternal:
+		return requestEventPayload{}, nil
 	case domain.RequestEventWorkBlocked:
 		switch ev.BlockSource {
 		case domain.RequestBlockSourceACP:

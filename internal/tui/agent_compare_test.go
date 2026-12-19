@@ -1415,3 +1415,22 @@ func verifyStaleNeighborDoesNotPollHealthy(t *testing.T, fx *agentCompareRunnerF
 		t.Fatalf("failed %s section must stay capped after 3 attempts: extra hits=%d", failNeighbor, extra)
 	}
 }
+
+func TestAgentCompareStopsPollingAtExternalClosure(t *testing.T) {
+	reviews := &store.RequestReviewsMetricsReport{RequestState: domain.RequestClosedExternal}
+	metrics := &store.RequestMetricsReport{Flow: store.RequestFlow{State: domain.RequestClosedExternal}}
+	for _, detail := range []AgentCompareDetail{
+		{Metrics: metrics},
+		{Reviews: reviews},
+		{RequestState: domain.RequestClosedExternal},
+	} {
+		detail.Agents = &store.AgentMetricsReport{}
+		if agentCompareAgentsNeedsLivePoll(&detail) {
+			t.Fatalf("settled agent snapshot still polls: %+v", detail)
+		}
+		detail.Agents.Totals.Effort.OpenTurns = 1
+		if !agentCompareAgentsNeedsLivePoll(&detail) {
+			t.Fatalf("agent snapshot with open turn stopped polling: %+v", detail)
+		}
+	}
+}

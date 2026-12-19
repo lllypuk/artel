@@ -203,7 +203,7 @@ func (t *requestTx) checkRequestPlanWritable() error {
 	if err := t.writableProject(t.request.ProjectID); err != nil {
 		return err
 	}
-	if t.request.State == "done" {
+	if domain.IsRequestClosed(t.request.State) {
 		return domain.Conflict("request is closed")
 	}
 	if t.request.State != "in_progress" {

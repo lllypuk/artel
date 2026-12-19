@@ -109,7 +109,8 @@ func taskMetricsCurrentStageConfirmed(d *CardHistoryDetail) bool {
 }
 
 func isConfirmedOngoingTailTransition(tr domain.CardTransition, next *domain.CardTransition, d *CardHistoryDetail) bool {
-	if next != nil || d == nil || d.TransitionsClipped || d.TransitionsStale || tr.To == "done" {
+	if next != nil || d == nil || d.TransitionsClipped || d.TransitionsStale ||
+		tr.To == "done" || d.RequestState == domain.RequestClosedExternal {
 		return false
 	}
 	if d.TaskMetrics == nil || d.TaskStale {
@@ -132,6 +133,9 @@ func appendCardHistoryHeaderLines(d *CardHistoryDetail, width int, secret string
 		hdr += " · " + stageText
 	}
 	hdr += " · Запрос " + ShortID(d.RequestID)
+	if d.RequestState == domain.RequestClosedExternal {
+		hdr += " · Запрос закрыт владельцем"
+	}
 	if d.ProjectName != "" {
 		hdr += " · Проект: " + SanitizeInline(RedactSecret(d.ProjectName, secret))
 	}
@@ -150,6 +154,9 @@ func appendCardHistoryHeaderLines(d *CardHistoryDetail, width int, secret string
 }
 
 func appendCardHistoryWarnings(lines []styledLine, d *CardHistoryDetail, width int, secret string) []styledLine {
+	if d.RequestError != "" {
+		lines = appendIndentedWrapped(lines, " ! ", "Не удалось обновить состояние запроса: "+d.RequestError, width, ansiYellow, secret)
+	}
 	if d.finalMetricsPending() {
 		lines = appendIndentedWrapped(lines, " ! ", "Итоговые данные ещё подтверждаются. Обновить вручную — r.", width, ansiYellow, secret)
 	}
@@ -211,29 +218,7 @@ func appendCardHistorySummaryLines(lines []styledLine, d *CardHistoryDetail, wid
 		return lines
 	}
 	m := d.TaskMetrics
-	confirmed := taskMetricsCurrentStageConfirmed(d)
-	var lifecycle string
-	switch {
-	case m.Flow.State == "done" && confirmed:
-		dur := formatCardDurationWithUnknown(m.Flow.LeadTimeMS, m.Flow.CreatedAt == nil || m.Flow.CompletedAt == nil)
-		lifecycle = fmt.Sprintf("Стадия: %s · Срок до завершения: %s", cardStageRU(m.Flow.State), dur)
-	case m.Flow.State == "done" && d.TaskStale:
-		dur := formatCardDurationWithUnknown(m.Flow.LeadTimeMS, m.Flow.CreatedAt == nil || m.Flow.CompletedAt == nil)
-		lifecycle = fmt.Sprintf("Стадия (по прежнему снимку stats task): %s · Срок до завершения: %s (данные устарели)", cardStageRU(m.Flow.State), dur)
-	case m.Flow.State == "done":
-		dur := formatCardDurationWithUnknown(m.Flow.LeadTimeMS, m.Flow.CreatedAt == nil || m.Flow.CompletedAt == nil)
-		lifecycle = fmt.Sprintf("Стадия (по снимку stats task): %s · Срок до завершения: %s (снимки расходятся — обновление…)", cardStageRU(m.Flow.State), dur)
-	case confirmed:
-		dur := formatCardDurationWithUnknown(m.Flow.OpenElapsedMS, m.Flow.CreatedAt == nil)
-		lifecycle = fmt.Sprintf("Стадия: %s · Открыта: %s (незавершённый интервал)", cardStageRU(m.Flow.State), dur)
-	case d.TaskStale:
-		dur := formatCardDurationWithUnknown(m.Flow.OpenElapsedMS, m.Flow.CreatedAt == nil)
-		lifecycle = fmt.Sprintf("Стадия (по прежнему снимку stats task): %s · Открыта: %s (данные устарели)", cardStageRU(m.Flow.State), dur)
-	default:
-		dur := formatCardDurationWithUnknown(m.Flow.OpenElapsedMS, m.Flow.CreatedAt == nil)
-		lifecycle = fmt.Sprintf("Стадия (по снимку stats task): %s · Открыта: %s (снимки расходятся — обновление…)", cardStageRU(m.Flow.State), dur)
-	}
-	lines = appendIndentedWrapped(lines, "  ", lifecycle, width, "", secret)
+	lines = appendIndentedWrapped(lines, "  ", cardHistoryLifecycle(d), width, "", secret)
 
 	if len(m.Flow.DependsOn) > 0 {
 		depNames := make([]string, 0, len(m.Flow.DependsOn))
@@ -262,8 +247,42 @@ func appendCardHistorySummaryLines(lines []styledLine, d *CardHistoryDetail, wid
 		"Координатор и финальный revmux относятся к запросу целиком и по карточкам не распределяются.",
 		width, ansiDim, secret)
 
-	lines = appendCardHistoryLiveLines(lines, d, m, d.CardTitles, width, secret)
+	if d.RequestState != domain.RequestClosedExternal {
+		lines = appendCardHistoryLiveLines(lines, d, m, d.CardTitles, width, secret)
+	}
 	return lines
+}
+
+func cardHistoryLifecycle(d *CardHistoryDetail) string {
+	m := d.TaskMetrics
+	confirmed := taskMetricsCurrentStageConfirmed(d)
+	var lifecycle string
+	switch {
+	case m.Flow.State == "done" && confirmed:
+		dur := formatCardDurationWithUnknown(m.Flow.LeadTimeMS, m.Flow.CreatedAt == nil || m.Flow.CompletedAt == nil)
+		lifecycle = fmt.Sprintf("Стадия: %s · Срок до завершения: %s", cardStageRU(m.Flow.State), dur)
+	case m.Flow.State == "done" && d.TaskStale:
+		dur := formatCardDurationWithUnknown(m.Flow.LeadTimeMS, m.Flow.CreatedAt == nil || m.Flow.CompletedAt == nil)
+		lifecycle = fmt.Sprintf("Стадия (по прежнему снимку stats task): %s · Срок до завершения: %s (данные устарели)", cardStageRU(m.Flow.State), dur)
+	case m.Flow.State == "done":
+		dur := formatCardDurationWithUnknown(m.Flow.LeadTimeMS, m.Flow.CreatedAt == nil || m.Flow.CompletedAt == nil)
+		lifecycle = fmt.Sprintf("Стадия (по снимку stats task): %s · Срок до завершения: %s (снимки расходятся — обновление…)", cardStageRU(m.Flow.State), dur)
+	case d.RequestState == domain.RequestClosedExternal && confirmed:
+		dur := d.durationUntilExternalClosure(derefString(m.Flow.CreatedAt))
+		lifecycle = fmt.Sprintf("Стадия при закрытии запроса: %s · От создания до закрытия: %s", cardStageRU(m.Flow.State), dur)
+	case d.RequestState == domain.RequestClosedExternal:
+		lifecycle = fmt.Sprintf("Стадия при закрытии запроса уточняется · По снимку stats task: %s", cardStageRU(m.Flow.State))
+	case confirmed:
+		dur := formatCardDurationWithUnknown(m.Flow.OpenElapsedMS, m.Flow.CreatedAt == nil)
+		lifecycle = fmt.Sprintf("Стадия: %s · Открыта: %s (незавершённый интервал)", cardStageRU(m.Flow.State), dur)
+	case d.TaskStale:
+		dur := formatCardDurationWithUnknown(m.Flow.OpenElapsedMS, m.Flow.CreatedAt == nil)
+		lifecycle = fmt.Sprintf("Стадия (по прежнему снимку stats task): %s · Открыта: %s (данные устарели)", cardStageRU(m.Flow.State), dur)
+	default:
+		dur := formatCardDurationWithUnknown(m.Flow.OpenElapsedMS, m.Flow.CreatedAt == nil)
+		lifecycle = fmt.Sprintf("Стадия (по снимку stats task): %s · Открыта: %s (снимки расходятся — обновление…)", cardStageRU(m.Flow.State), dur)
+	}
+	return lifecycle
 }
 
 func appendCardHistoryLiveLines(lines []styledLine, d *CardHistoryDetail, m *store.CardMetricsReport, titles map[string]string, width int, secret string) []styledLine {
@@ -342,6 +361,10 @@ func appendCardHistoryStageLines(lines []styledLine, d *CardHistoryDetail, width
 		style := ""
 		if activeNow {
 			switch {
+			case d.RequestState == domain.RequestClosedExternal && confirmed && !d.finalMetricsPending():
+				val += " (на момент закрытия запроса)"
+			case d.RequestState == domain.RequestClosedExternal:
+				val += " (итог уточняется)"
 			case confirmed:
 				val += " (идёт сейчас)"
 				style = ansiCyan
@@ -439,6 +462,16 @@ func parseRFC3339Maybe(raw string) (time.Time, bool) {
 	return t.UTC(), true
 }
 
+func (d *CardHistoryDetail) durationUntilExternalClosure(start string) string {
+	startedAt, startOK := parseRFC3339Maybe(start)
+	closedAt, closedOK := parseRFC3339Maybe(d.ExternalClosedAt)
+	if !startOK || !closedOK || closedAt.Before(startedAt) {
+		return "неизв."
+	}
+	ms := closedAt.Sub(startedAt).Milliseconds()
+	return FormatReportDurationMS(&ms)
+}
+
 func formatTailTransitionDuration(tr domain.CardTransition, d *CardHistoryDetail) string {
 	stageName := cardStageRU(tr.To)
 	if d.TransitionsClipped {
@@ -473,6 +506,9 @@ func formatTailTransitionDuration(tr domain.CardTransition, d *CardHistoryDetail
 	}
 	if tr.To == "done" {
 		return "карточка завершена"
+	}
+	if d.RequestState == domain.RequestClosedExternal {
+		return fmt.Sprintf("длит. в «%s»: %s (до закрытия запроса)", stageName, d.durationUntilExternalClosure(tr.CreatedAt))
 	}
 	curTS, curOK := parseRFC3339Maybe(tr.CreatedAt)
 	asOf, asOfOK := parseRFC3339Maybe(d.TaskMetrics.Window.AsOf)
@@ -521,6 +557,11 @@ func appendEmptyCardTransitionsLines(lines []styledLine, d *CardHistoryDetail, w
 	case m.Flow.State != "planned":
 		return appendIndentedWrapped(lines, "  ",
 			fmt.Sprintf("Переходов не записано (по stats task стадия «%s» — снимки могут обновляться).", cardStageRU(m.Flow.State)),
+			width, ansiDim, secret)
+	case d.RequestState == domain.RequestClosedExternal:
+		return appendIndentedWrapped(lines, "  ",
+			fmt.Sprintf("Переходов нет · длит. в «%s»: %s (до закрытия запроса)",
+				cardStageRU(m.Flow.State), d.durationUntilExternalClosure(derefString(m.Flow.CreatedAt))),
 			width, ansiDim, secret)
 	case m.Flow.CreatedAt != nil && m.Flow.OpenElapsedMS != nil:
 		return appendIndentedWrapped(lines, "  ",

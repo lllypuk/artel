@@ -18,12 +18,20 @@ type loadedProject struct {
 }
 
 type loadedRequest struct {
-	ID          string
-	ProjectID   string
-	State       string
-	CreatedAt   time.Time
-	StartedAt   *time.Time
-	CompletedAt *time.Time
+	ID               string
+	ProjectID        string
+	State            string
+	CreatedAt        time.Time
+	StartedAt        *time.Time
+	CompletedAt      *time.Time
+	ExternalClosedAt *time.Time
+}
+
+func (r loadedRequest) externalClosureHorizon(asOf time.Time) time.Time {
+	if r.ExternalClosedAt != nil && r.ExternalClosedAt.Before(asOf) {
+		return *r.ExternalClosedAt
+	}
+	return asOf
 }
 
 type loadedCard struct {
@@ -312,13 +320,22 @@ func scanLoadedRequest(row rowScanner) (loadedRequest, error) {
 		}
 		completedAt = &t
 	}
+	var externalClosedAt *time.Time
+	if r.ExternalClosure != nil {
+		t, err := parseRequiredRFC3339(r.ExternalClosure.ClosedAt)
+		if err != nil {
+			return loadedRequest{}, err
+		}
+		externalClosedAt = &t
+	}
 	return loadedRequest{
-		ID:          r.ID,
-		ProjectID:   r.ProjectID,
-		State:       r.State,
-		CreatedAt:   createdAt,
-		StartedAt:   startedAt,
-		CompletedAt: completedAt,
+		ID:               r.ID,
+		ProjectID:        r.ProjectID,
+		State:            r.State,
+		CreatedAt:        createdAt,
+		StartedAt:        startedAt,
+		CompletedAt:      completedAt,
+		ExternalClosedAt: externalClosedAt,
 	}, nil
 }
 

@@ -115,7 +115,7 @@ func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID stri
  FROM acp_request_queue q
  JOIN work_requests r ON r.id=q.request_id
  JOIN projects p ON p.id=r.project_id
- WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state')!='done'`, projectID)
+ WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +147,7 @@ func resolveWorkspaceLimitTx(
   OR EXISTS (
    SELECT 1 FROM acp_request_queue oq
    JOIN work_requests orq ON orq.id=oq.request_id
-   WHERE oq.project_id=op.id AND oq.workspace=? AND json_extract(orq.record,'$.state')!='done'
+   WHERE oq.project_id=op.id AND oq.workspace=? AND json_extract(orq.record,'$.state') IN ('todo','in_progress')
   )
   OR EXISTS (
    SELECT 1 FROM acp_request_queue oq

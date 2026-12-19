@@ -1291,7 +1291,8 @@ func evaluateLiveGroupMemberTx(ctx context.Context, tx *sql.Tx, projectID string
 	}
 
 	var reviewID string
-	if req.State == "done" {
+	switch req.State {
+	case "done":
 		readiness, blockedReason, revOK, revID, err := evaluateDoneMemberTx(ctx, tx, req, ws, hasWS)
 		if err != nil {
 			return liveMemberEval{}, err
@@ -1300,7 +1301,10 @@ func evaluateLiveGroupMemberTx(ctx context.Context, tx *sql.Tx, projectID string
 		status.BlockedReason = blockedReason
 		status.ReviewSatisfied = revOK
 		reviewID = revID
-	} else {
+	case domain.RequestClosedExternal:
+		status.Readiness = domain.DeliveryMemberReadinessBlocked
+		status.BlockedReason = "request_closed_external"
+	default:
 		readiness, blockedReason, err := evaluateOpenMemberTx(ctx, tx, req.ID)
 		if err != nil {
 			return liveMemberEval{}, err

@@ -8,7 +8,22 @@ const (
 
 	CardConsultationPending  = "pending"
 	CardConsultationResolved = "resolved"
+
+	RequestClosedExternal = "closed_external"
 )
+
+// IsRequestClosed reports whether the request has reached a terminal state.
+func IsRequestClosed(state string) bool {
+	return state == "done" || state == RequestClosedExternal
+}
+
+type ExternalRequestClosure struct {
+	RequestID    string `json:"request_id"`
+	Reason       string `json:"reason"`
+	ClosedAt     string `json:"closed_at"`
+	Revision     string `json:"revision"`
+	BlockEventID string `json:"block_event_id"`
+}
 
 type RequestWorkspace struct {
 	BaseRevision string `json:"base_revision"`
@@ -23,18 +38,19 @@ type RequestOutcome struct {
 }
 
 type Request struct {
-	EpicWork       *EpicWork         `json:"epic_work,omitempty"`
-	ID             string            `json:"id"`
-	ProjectID      string            `json:"project_id"`
-	Goal           string            `json:"goal"`
-	DeliveryGoalID string            `json:"delivery_goal_id,omitempty"`
-	EpicKey        string            `json:"epic_key,omitempty"`
-	State          string            `json:"state"`
-	Coordinator    string            `json:"coordinator"`
-	ReviewRequired bool              `json:"review_required"`
-	Workspace      *RequestWorkspace `json:"workspace"`
-	Result         *RequestResult    `json:"result"`
-	CreatedAt      string            `json:"created_at"`
+	EpicWork        *EpicWork               `json:"epic_work,omitempty"`
+	ID              string                  `json:"id"`
+	ProjectID       string                  `json:"project_id"`
+	Goal            string                  `json:"goal"`
+	DeliveryGoalID  string                  `json:"delivery_goal_id,omitempty"`
+	EpicKey         string                  `json:"epic_key,omitempty"`
+	State           string                  `json:"state"`
+	Coordinator     string                  `json:"coordinator"`
+	ReviewRequired  bool                    `json:"review_required"`
+	Workspace       *RequestWorkspace       `json:"workspace"`
+	Result          *RequestResult          `json:"result"`
+	ExternalClosure *ExternalRequestClosure `json:"external_closure,omitempty"`
+	CreatedAt       string                  `json:"created_at"`
 }
 
 type VerifiedCard struct {

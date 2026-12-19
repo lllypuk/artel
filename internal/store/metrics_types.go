@@ -226,6 +226,7 @@ type RequestFlow struct {
 	CreatedAt                   string                     `json:"created_at"`
 	StartedAt                   *string                    `json:"started_at"`
 	CompletedAt                 *string                    `json:"completed_at"`
+	ExternalClosedAt            *string                    `json:"external_closed_at"`
 	LeadTimeMS                  *int64                     `json:"lead_time_ms"`
 	OpenElapsedMS               *int64                     `json:"open_elapsed_ms"`
 	QueueTimeTotalMS            *int64                     `json:"queue_time_total_ms"`

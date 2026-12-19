@@ -504,7 +504,7 @@ func loadOverviewProjectOpenCounts(ctx context.Context, tx *sql.Tx, report *Over
 		SELECT r.project_id, count(*)
 		FROM work_requests r
 		CROSS JOIN projects p ON p.id=r.project_id
-		WHERE p.archived=0 AND json_extract(r.record,'$.state')!='done'
+		WHERE p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')
 		GROUP BY r.project_id`)
 	if err != nil {
 		return err
@@ -533,7 +533,7 @@ func loadOverviewOpenQuestionCounts(ctx context.Context, tx *sql.Tx, report *Ove
 		JOIN projects p ON p.id=r.project_id
 		WHERE coalesce(json_extract(d.record,'$.choice'),'')=''
 		  AND p.archived=0
-		  AND json_extract(r.record,'$.state')!='done'
+		  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
 		GROUP BY d.request_id, r.project_id`)
 	if err != nil {
 		return nil, 0, err
@@ -732,7 +732,7 @@ func loadOverviewTier1RowIDs(ctx context.Context, tx *sql.Tx) (map[int64]bool, e
 		JOIN projects p ON p.id=r.project_id
 		WHERE coalesce(json_extract(d.record,'$.choice'),'')=''
 		  AND p.archived=0
-		  AND json_extract(r.record,'$.state')!='done'`, set); err != nil {
+		  AND json_extract(r.record,'$.state') IN ('todo','in_progress')`, set); err != nil {
 		return nil, err
 	}
 	hasACP, err := hasTable(ctx, tx, "acp_assignments")
@@ -747,7 +747,7 @@ func loadOverviewTier1RowIDs(ctx context.Context, tx *sql.Tx) (map[int64]bool, e
 			JOIN projects p ON p.id=r.project_id
 			WHERE a.phase!='idle' AND a.phase='blocked'
 			  AND p.archived=0
-			  AND json_extract(r.record,'$.state')!='done'`, set); err != nil {
+			  AND json_extract(r.record,'$.state') IN ('todo','in_progress')`, set); err != nil {
 			return nil, err
 		}
 	}
@@ -770,7 +770,7 @@ func loadOverviewTier2LiveRowIDs(ctx context.Context, tx *sql.Tx) (map[int64]boo
 			JOIN projects p ON p.id=r.project_id
 			WHERE a.phase!='idle' AND a.phase IN ('setup','running')
 			  AND p.archived=0
-			  AND json_extract(r.record,'$.state')!='done'`, set); err != nil {
+			  AND json_extract(r.record,'$.state') IN ('todo','in_progress')`, set); err != nil {
 			return nil, err
 		}
 	}
@@ -786,7 +786,7 @@ func loadOverviewTier2LiveRowIDs(ctx context.Context, tx *sql.Tx) (map[int64]boo
 			JOIN projects p ON p.id=r.project_id
 			WHERE rv.state IN ('pending','running')
 			  AND p.archived=0
-			  AND json_extract(r.record,'$.state')!='done'`, set); err != nil {
+			  AND json_extract(r.record,'$.state') IN ('todo','in_progress')`, set); err != nil {
 			return nil, err
 		}
 	}
@@ -848,8 +848,8 @@ func loadOverviewQueuedRowIDs(ctx context.Context, tx *sql.Tx, need int, tier1Se
 		SELECT r.rowid
 		FROM work_requests r
 		CROSS JOIN projects p ON p.id=r.project_id
-		WHERE (json_extract(r.record,'$.state')!='done')=1
-		  AND json_extract(r.record,'$.state')!='done'
+		WHERE (json_extract(r.record,'$.state') IN ('todo','in_progress'))=1
+		  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
 		  AND json_extract(r.record,'$.state')!='in_progress'
 		  AND p.archived=0
 		ORDER BY r.rowid DESC`)
@@ -883,7 +883,7 @@ JOIN projects p ON p.id=r.project_id
 WHERE coalesce(json_extract(d.record,'$.choice'),'')=''
   AND (coalesce(json_extract(d.record,'$.choice'),'')='')=1
   AND p.archived=0
-  AND json_extract(r.record,'$.state')!='done'
+  AND json_extract(r.record,'$.state') IN ('todo','in_progress')
   AND d.rowid > ?
 ORDER BY d.rowid ASC
 LIMIT ?`
@@ -1006,8 +1006,8 @@ func loadOverviewDoneRequests(ctx context.Context, tx *sql.Tx, limit int) ([]Ove
 		SELECT r.record
 		FROM work_requests r
 		CROSS JOIN projects p ON p.id=r.project_id
-		WHERE (json_extract(r.record,'$.state')='done')=1
-		  AND json_extract(r.record,'$.state')='done'
+		WHERE (json_extract(r.record,'$.state') IN ('done','closed_external'))=1
+		  AND json_extract(r.record,'$.state') IN ('done','closed_external')
 		  AND p.archived=0
 		ORDER BY r.rowid DESC
 		LIMIT ?`, limit+1)

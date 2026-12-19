@@ -593,7 +593,7 @@ func validReviewsReport(r store.RequestReviewsMetricsReport) bool {
 		return false
 	}
 	switch r.RequestState {
-	case "todo", "in_progress", "done":
+	case "todo", "in_progress", "done", domain.RequestClosedExternal:
 	default:
 		return false
 	}
@@ -679,6 +679,9 @@ func formatRequestStatsText(rep store.RequestMetricsReport) string {
 	}
 	if rep.Flow.CompletedAt != nil {
 		flowLine += " completed_at=" + sanitizeOutcomeInline(*rep.Flow.CompletedAt)
+	}
+	if rep.Flow.ExternalClosedAt != nil {
+		flowLine += " external_closed_at=" + sanitizeOutcomeInline(*rep.Flow.ExternalClosedAt)
 	}
 	lines = append(lines, flowLine)
 	lines = append(lines, fmt.Sprintf("Waits: owner_decision_ms=%d blocked_ms=%d combined_human_wait_ms=%d",

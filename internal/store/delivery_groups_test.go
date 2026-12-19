@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/domain"
@@ -1096,6 +1097,48 @@ func TestDeliveryGroupDependentBlockedOnUnreadyPrerequisiteWhileIndependentProce
 		Action: domain.DeliveryActionCreatePullRequest, ExpectedBaseRevision: base, ExpectedRevision: revB,
 	}); err != nil {
 		t.Fatalf("expected B allowed once prerequisite A recovered readiness, got %v", err)
+	}
+}
+
+func TestExternalClosureDoesNotReleaseDependentDelivery(t *testing.T) {
+	s := openTest(t)
+	proj, _ := seed(t, s)
+	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
+		ExpectedVersion: 0, PublishBranch: boolVal(true), CreatePullRequest: boolVal(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base, revision := strings.Repeat("1", 40), strings.Repeat("a", 40)
+	parent := mustCreateBlockedRequestInProject(t, s, proj.ID, proj.RootPath, "Externally completed parent", base, false)
+	child, _ := mustCreateClosedRequestInProject(t, s, proj.ID, proj.RootPath, "Verified dependent", base, strings.Repeat("b", 40))
+	group := mustCreateSeparatePRGroup(t, s, proj.ID, []domain.DeliveryGroupMemberSpec{
+		{RequestID: parent}, {RequestID: child, DependsOn: []string{parent}},
+	})
+	eventID := uuid.NewV4().String()
+	if _, err := s.db.ExecContext(t.Context(), `INSERT INTO request_events(event_id,request_id,project_id,kind,occurred_at,record)
+ VALUES(?,?,?,'work_blocked',?,'{"block_source":"acp","participant":"coordinator"}')`,
+		eventID, parent, proj.ID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordExternalCompletion(t.Context(), parent, uuid.NewV4().String(), RecordExternalCompletionInput{Revision: revision}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CloseExternalRequest(t.Context(), parent, uuid.NewV4().String(), CloseExternalRequestInput{
+		Reason: "Work finished outside Artel", Revision: revision, BlockEventID: eventID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{
+		RequestID: parent, IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionPublishBranch, ExpectedRevision: revision,
+	})
+	assertDeliveryGroupErrCode(t, err, "conflict")
+	after, err := s.DeliveryGroupDetail(t.Context(), group.Group.ID)
+	if err != nil || len(after.Units) != 2 {
+		t.Fatalf("cannot read group after parent closure: %+v, %v", after, err)
+	}
+	if after.Units[0].Members[0].BlockedReason != "request_closed_external" ||
+		after.Units[1].ReadinessState != domain.DeliveryUnitReadinessBlockedDependency {
+		t.Fatalf("external closure released a delivery dependency: %+v", after.Units)
 	}
 }
 

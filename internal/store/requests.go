@@ -322,7 +322,7 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	if err = t.writableProject(t.request.ProjectID); err != nil {
 		return RequestMutationPlan{}, err
 	}
-	if t.request.State == "done" {
+	if domain.IsRequestClosed(t.request.State) {
 		return RequestMutationPlan{}, domain.Conflict("request is closed")
 	}
 	st, err := checkRequestEpicGoalApprovedTx(ctx, tx, t.RequestID)
@@ -658,7 +658,7 @@ func (t *requestTx) mutateWithGuard(in RequestInput, guard *RequestCommitGuard) 
 	if err := t.writableProject(t.request.ProjectID); err != nil {
 		return nil, err
 	}
-	if t.request.State == "done" {
+	if domain.IsRequestClosed(t.request.State) {
 		return nil, domain.Conflict("request is closed")
 	}
 	if err := t.checkMutationEpicGoalApproval(); err != nil {
@@ -819,13 +819,7 @@ func (t *requestTx) close(in RequestInput, guard *RequestCommitGuard) (any, erro
 }
 
 func (t *requestTx) recordCloseSideEffects(eventID, revision string) error {
-	if err := supersedeRequestOpenNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededRequestClosed); err != nil {
-		return err
-	}
-	if err := supersedeRequestBlockReactionsTx(t.ctx, t.tx, t.RequestID, t.now, domain.BlockReactionSupersededRequestClosed); err != nil {
-		return err
-	}
-	if err := supersedeRequestOpenCallbacksTx(t.ctx, t.tx, t.RequestID, t.now, domain.CallbackSupersededRequestClosed); err != nil {
+	if err := t.supersedeRequestSignals(); err != nil {
 		return err
 	}
 	if err := materializeNotificationForActiveBindingTx(t.ctx, t.tx, t.RequestID, t.now, notificationCandidate{
@@ -842,6 +836,16 @@ func (t *requestTx) recordCloseSideEffects(eventID, revision string) error {
 		Revision: revision,
 		EventID:  eventID,
 	})
+}
+
+func (t *requestTx) supersedeRequestSignals() error {
+	if err := supersedeRequestOpenNotificationsTx(t.ctx, t.tx, t.RequestID, t.now, domain.NotificationSupersededRequestClosed); err != nil {
+		return err
+	}
+	if err := supersedeRequestBlockReactionsTx(t.ctx, t.tx, t.RequestID, t.now, domain.BlockReactionSupersededRequestClosed); err != nil {
+		return err
+	}
+	return supersedeRequestOpenCallbacksTx(t.ctx, t.tx, t.RequestID, t.now, domain.CallbackSupersededRequestClosed)
 }
 
 // A single-card result verifies precisely its current revision. For integrated

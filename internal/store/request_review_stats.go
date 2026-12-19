@@ -205,7 +205,7 @@ func loadRequestForReviewMetricsTx(ctx context.Context, tx *sql.Tx, requestID st
 		return domain.Request{}, false, err
 	}
 	reviewRequired := reqRequired
-	if req.State != "done" && projMode == string(domain.ReviewModeRevmux) {
+	if !domain.IsRequestClosed(req.State) && projMode == string(domain.ReviewModeRevmux) {
 		reviewRequired = true
 	}
 	return req, reviewRequired, nil

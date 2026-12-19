@@ -477,7 +477,8 @@ func replaceBindingTargetTx(ctx context.Context, tx *sql.Tx, req domain.Request,
 
 // PutNotificationBinding creates or updates an explicit notify-only binding from
 // requestID to an external client session UUID and atomically materializes currently
-// open items (or completion for an already-closed request) without duplicates.
+// open items without duplicates. Late binding materializes request_completed
+// for requests in done and creates no notification for requests in closed_external.
 func (s *Store) PutNotificationBinding(ctx context.Context, requestID, key string, in PutNotificationBindingInput) (Result, error) {
 	if err := validatePutNotificationBinding(requestID, key, &in); err != nil {
 		return Result{}, err
@@ -1014,7 +1015,10 @@ func materializeLateBindingTx(ctx context.Context, tx *sql.Tx, req domain.Reques
 	if !domain.ValidNotificationClient(b.Client) {
 		return nil
 	}
-	if req.State == "done" {
+	if domain.IsRequestClosed(req.State) {
+		if req.State == domain.RequestClosedExternal {
+			return nil
+		}
 		return materializeLateCompletedTx(ctx, tx, req, b, now)
 	}
 	if err := materializeLateDecisionsTx(ctx, tx, req.ID, b, now); err != nil {
@@ -1102,7 +1106,7 @@ func notificationSourceActiveTx(ctx context.Context, tx *sql.Tx, n domain.Reques
 	}
 	switch n.Kind {
 	case domain.NotificationKindDecisionRequested:
-		if req.State == "done" {
+		if domain.IsRequestClosed(req.State) {
 			return false, nil
 		}
 		var active bool
@@ -1111,7 +1115,7 @@ func notificationSourceActiveTx(ctx context.Context, tx *sql.Tx, n domain.Reques
 			n.RequestID, n.DecisionID).Scan(&active)
 		return active, err
 	case domain.NotificationKindWorkBlocked:
-		if req.State == "done" {
+		if domain.IsRequestClosed(req.State) {
 			return false, nil
 		}
 		return workBlockNotificationSourceActiveTx(ctx, tx, n)

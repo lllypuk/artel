@@ -181,21 +181,23 @@ type OverviewSnapshot struct {
 
 // AttentionDetail holds full on-demand details for a selected question or blocker.
 type AttentionDetail struct {
-	Item             AttentionItem
-	Loaded           bool
-	LoadError        string
-	RefreshError     string
-	Stale            bool
-	Decision         *domain.RequestDecision
-	Resolved         bool
-	blockerCleared   bool // Confirmed by request metrics, independent of overview visibility.
-	ChannelNotice    string
-	ChannelTruncated bool
-	ChannelFailed    bool
-	ScanningHistory  bool
-	LatestReview     *domain.RequestReview
-	ReviewFailed     bool
-	HistoryClipped   bool
+	Item                        AttentionItem
+	Loaded                      bool
+	LoadError                   string
+	RefreshError                string
+	Stale                       bool
+	Decision                    *domain.RequestDecision
+	Resolved                    bool
+	requestClosedExternal       bool
+	decisionCheckedAfterClosure bool
+	blockerCleared              bool // Confirmed by request metrics, independent of overview visibility.
+	ChannelNotice               string
+	ChannelTruncated            bool
+	ChannelFailed               bool
+	ScanningHistory             bool
+	LatestReview                *domain.RequestReview
+	ReviewFailed                bool
+	HistoryClipped              bool
 }
 
 // RequestBlockerNotice binds one active blocker in RequestDetail to its own
@@ -402,6 +404,10 @@ func (s *State) syncRequestContextFromSnapshot(requestID string, projectName, go
 }
 
 func (s *State) syncOpenAttentionFrame(att *AttentionDetail) {
+	if att.Item.Kind == AttentionQuestion {
+		reconcileAttentionDetailWithSnapshot(att, s.Snapshot)
+		return
+	}
 	for _, item := range s.Snapshot.Attention {
 		if item.Key == att.Item.Key {
 			att.Item = item
@@ -447,7 +453,9 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 			s.syncRequestContextFromSnapshot(frame.CardCompare.RequestID, &frame.CardCompare.ProjectName, &frame.CardCompare.RequestGoal)
 		case frame.Kind == ViewCardHistory && frame.CardHistory != nil:
 			s.syncRequestContextFromSnapshot(frame.CardHistory.RequestID, &frame.CardHistory.ProjectName, &frame.CardHistory.RequestGoal)
-			s.syncRequestStateFromSnapshot(frame.CardHistory.RequestID, &frame.CardHistory.RequestState)
+			if frame.CardHistory.RequestState != domain.RequestClosedExternal {
+				s.syncRequestStateFromSnapshot(frame.CardHistory.RequestID, &frame.CardHistory.RequestState)
+			}
 		case frame.Kind == ViewAgentCompare && frame.AgentCompare != nil:
 			s.syncRequestContextFromSnapshot(frame.AgentCompare.RequestID, &frame.AgentCompare.ProjectName, &frame.AgentCompare.RequestGoal)
 			s.syncRequestStateFromSnapshot(frame.AgentCompare.RequestID, &frame.AgentCompare.RequestState)
@@ -459,7 +467,11 @@ func (s *State) syncOpenDetailsWithSnapshot() {
 }
 
 func (s *State) findRequestRow(requestID string) (RequestRow, bool) {
-	for _, list := range [][]RequestRow{s.Snapshot.ActiveRequests, s.Snapshot.QueuedRequests, s.Snapshot.DoneRequests} {
+	return s.Snapshot.findRequestRow(requestID)
+}
+
+func (snap *OverviewSnapshot) findRequestRow(requestID string) (RequestRow, bool) {
+	for _, list := range [][]RequestRow{snap.ActiveRequests, snap.QueuedRequests, snap.DoneRequests} {
 		for _, r := range list {
 			if r.RequestID == requestID {
 				return r, true
@@ -481,7 +493,7 @@ func syncRequestDetailLiveTimers(d *RequestDetail, row RequestRow) {
 	if requestDetailHasOpenTurn(d.Metrics) {
 		return
 	}
-	if row.State != "done" && d.Metrics.Flow.State != "done" && row.ElapsedMS != nil {
+	if !domain.IsRequestClosed(row.State) && !domain.IsRequestClosed(d.Metrics.Flow.State) && row.ElapsedMS != nil {
 		v := *row.ElapsedMS
 		d.Metrics.Flow.OpenElapsedMS = &v
 	}
@@ -524,11 +536,23 @@ func reconcileAttentionDetailWithSnapshot(d *AttentionDetail, snap OverviewSnaps
 	if d == nil {
 		return
 	}
+	if d.Item.Kind == AttentionQuestion {
+		row, _ := snap.findRequestRow(d.Item.RequestID)
+		d.requestClosedExternal = d.requestClosedExternal || row.State == domain.RequestClosedExternal
+		if d.requestClosedExternal {
+			d.Item.ElapsedMS = nil
+			d.Stale = d.RefreshError != ""
+			return
+		}
+	}
 	for _, item := range snap.Attention {
 		if item.Key != d.Item.Key {
 			continue
 		}
 		d.Item.ElapsedMS = item.ElapsedMS
+		if d.Item.Kind == AttentionQuestion && d.RefreshError == "" {
+			d.Stale = false
+		}
 		if d.Item.Kind == AttentionBlocker {
 			sameBlocker := d.Item.Since == item.Since && d.Item.BlockSource == item.BlockSource && d.Item.BlockerKind == item.BlockerKind
 			if !sameBlocker {
@@ -566,6 +590,11 @@ func (snap *OverviewSnapshot) hasProject(id string) bool {
 // Only request-level evidence confirms resolution in that case.
 func reconcileMissingAttention(d *AttentionDetail, snap OverviewSnapshot) {
 	id := d.Item.ProjectID
+	if d.Item.Kind == AttentionQuestion {
+		d.Resolved = d.Decision != nil && strings.TrimSpace(d.Decision.Choice) != ""
+		d.Stale = !d.Resolved && (snap.AttentionUncertain || !snap.hasProject(id) || d.RefreshError != "")
+		return
+	}
 	if snap.AttentionUncertain || !snap.hasProject(id) {
 		d.Resolved = d.Decision != nil && strings.TrimSpace(d.Decision.Choice) != ""
 		if d.Item.Kind == AttentionBlocker {
@@ -579,6 +608,9 @@ func reconcileMissingAttention(d *AttentionDetail, snap OverviewSnapshot) {
 }
 
 func mergeAttentionDetailFrame(prev *AttentionDetail, detail AttentionDetail) *AttentionDetail {
+	if detail.Item.Kind == AttentionQuestion {
+		return mergeQuestionDetailFrame(prev, detail)
+	}
 	if prev.Loaded && detail.LoadError != "" && hasLoadedAttentionContent(prev) {
 		prev.RefreshError = detail.LoadError
 		prev.Stale = true
@@ -589,9 +621,6 @@ func mergeAttentionDetailFrame(prev *AttentionDetail, detail AttentionDetail) *A
 	}
 	if detail.Item.RequestGoal == "" {
 		detail.Item.RequestGoal = prev.Item.RequestGoal
-	}
-	if detail.Decision != nil && detail.Decision.Choice != "" {
-		detail.Resolved = true
 	}
 	var partialErrs []string
 	if detail.ChannelFailed && prev.ChannelNotice != "" {
@@ -610,10 +639,29 @@ func mergeAttentionDetailFrame(prev *AttentionDetail, detail AttentionDetail) *A
 	return &copyDetail
 }
 
-func hasLoadedAttentionContent(d *AttentionDetail) bool {
-	if d.Item.Kind == AttentionQuestion {
-		return d.Decision != nil
+func mergeQuestionDetailFrame(prev *AttentionDetail, detail AttentionDetail) *AttentionDetail {
+	if prev.decisionCheckedAfterClosure && !detail.decisionCheckedAfterClosure && detail.LoadError == "" {
+		return prev
 	}
+	detail.requestClosedExternal = prev.requestClosedExternal || detail.requestClosedExternal
+	if prev.Decision != nil && detail.LoadError != "" {
+		prev.requestClosedExternal = detail.requestClosedExternal
+		prev.RefreshError = detail.LoadError
+		prev.Stale = true
+		return prev
+	}
+	detail.Item.ProjectName = firstNonEmpty(detail.Item.ProjectName, prev.Item.ProjectName)
+	detail.Item.RequestGoal = firstNonEmpty(detail.Item.RequestGoal, prev.Item.RequestGoal)
+	if detail.Decision != nil && detail.Decision.Choice != "" {
+		detail.Resolved = true
+	} else if prev.Resolved && prev.Decision != nil && prev.Decision.Choice != "" {
+		detail.Decision = prev.Decision
+		detail.Resolved = true
+	}
+	return &detail
+}
+
+func hasLoadedAttentionContent(d *AttentionDetail) bool {
 	return d.Item.Blocker != nil || d.ChannelNotice != "" || d.LatestReview != nil
 }
 

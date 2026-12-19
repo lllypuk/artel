@@ -231,7 +231,7 @@ func (t *requestTx) resolvedReviewRequired() (bool, error) {
 	if err != nil || !ok {
 		return false, err
 	}
-	if t.request.State == "done" {
+	if domain.IsRequestClosed(t.request.State) {
 		return reqRequired, nil
 	}
 	return reqRequired || projMode == string(domain.ReviewModeRevmux), nil

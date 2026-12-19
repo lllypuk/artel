@@ -446,7 +446,7 @@ func (s handoffState) isStalledHandoff() bool {
 func inspectHandoffStateTx(ctx context.Context, tx *sql.Tx, requestID string) (handoffState, error) {
 	var fs handoffState
 	err := tx.QueryRowContext(ctx, `SELECT
- EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state')!='done'),
+ EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state') IN ('todo','in_progress')),
  EXISTS(SELECT 1 FROM work_requests r WHERE r.id=? AND json_extract(r.record,'$.state')='in_progress'),
  EXISTS(SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=? AND blocked.phase='blocked'),
  EXISTS(SELECT 1 FROM request_reviews rv WHERE rv.request_id=? AND rv.state IN ('pending','running')),
@@ -553,7 +553,7 @@ const cardConsultationPending = `coalesce(json_extract(c.record,'$.consultation'
 const eligibleACP = ` FROM acp_assignments a JOIN work_requests r ON r.id=a.request_id
  JOIN projects p ON p.id=r.project_id JOIN acp_request_queue q ON q.request_id=r.id
  LEFT JOIN request_cards c ON c.request_id=r.id AND c.id=a.participant
- WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state')!='done'
+ WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')
  AND ` + requestEpicGoalApproved + `
  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
  AND NOT EXISTS (SELECT 1 FROM request_reviews rv WHERE rv.request_id=r.id AND rv.state IN ('pending','running'))

@@ -171,7 +171,7 @@ func (t *requestTx) listRequestsPage(q RequestQuery) (RequestPage, error) {
 			return out, err
 		}
 		if hasReviewCols {
-			if req.State == "done" {
+			if domain.IsRequestClosed(req.State) {
 				req.ReviewRequired = reqRequired
 			} else {
 				req.ReviewRequired = reqRequired || projMode == string(domain.ReviewModeRevmux)

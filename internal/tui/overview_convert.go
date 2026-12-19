@@ -37,6 +37,11 @@ func (c *Client) redactRequest(req domain.Request) domain.Request {
 		res.Verification = RedactSecret(res.Verification, sec)
 		req.Result = &res
 	}
+	if req.ExternalClosure != nil {
+		closure := *req.ExternalClosure
+		closure.Reason = RedactSecret(closure.Reason, sec)
+		req.ExternalClosure = &closure
+	}
 	return req
 }
 
@@ -90,8 +95,12 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 		if pName == "" {
 			pName = ShortID(d.ProjectID)
 		}
-		if idx, ok := projIdx[d.ProjectID]; ok {
+		if idx, ok := projIdx[d.ProjectID]; ok && d.State != domain.RequestClosedExternal {
 			snap.Projects[idx].DoneCount++
+		}
+		displayState := "Завершён"
+		if d.State == domain.RequestClosedExternal {
+			displayState = "Закрыт владельцем"
 		}
 		snap.DoneRequests = append(snap.DoneRequests, RequestRow{
 			Key:          "req:" + d.ID,
@@ -99,8 +108,8 @@ func (c *Client) snapshotFromOverviewReport(rep store.OverviewReport) OverviewSn
 			ProjectName:  pName,
 			RequestID:    d.ID,
 			Goal:         c.redactInline(d.Goal),
-			State:        "done",
-			DisplayState: "Завершён",
+			State:        d.State,
+			DisplayState: displayState,
 			Priority:     50,
 			HasSummary:   d.HasSummary,
 			CreatedAt:    d.CreatedAt,
