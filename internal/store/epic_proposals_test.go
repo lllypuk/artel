@@ -87,17 +87,17 @@ func TestManagedGoalDependencyAndResultVersions(t *testing.T) {
 		ids[l.DeliveryItemKey] = l.RequestID
 	}
 	a, child, other := ids["feature-a"], ids["feature-b"], ids["independent"]
-	b.mutateExpectErr(child, domain.Coordinator, "", "start", RequestInput{}, "conflict")
+	b.mutateExpectErr(child, domain.Coordinator, "", "start", RequestInput{ExpectedEpicVersion: int64Ptr(decision.ExpectedVersion)}, "conflict")
 	opts := ProjectWorkClaimOptions{MaxConcurrent: 3}
 	first := mustClaimACPWork(t, b.s, b.projectID, opts, a, domain.Coordinator)
 	independent := mustClaimACPWork(t, b.s, b.projectID, opts, other, domain.Coordinator)
 	mustClaimNoWork(t, b.s, b.projectID, opts, "unfinished prerequisite")
 	mustStartAndFinishACP(t, b.s, first, "first", func() {
-		b.mutate(a, domain.Coordinator, "", "start", RequestInput{})
+		b.mutate(a, domain.Coordinator, "", "start", RequestInput{ExpectedEpicVersion: int64Ptr(1)})
 		sha := strings.Repeat("a", 40)
-		card := b.addDoneCard(a, sha)
-		mustSaveRequestPlan(t, b.s, RequestTarget{Actor: domain.Coordinator, RequestID: a}, uuid.NewV4().String(), SaveRequestPlanInput{Text: "check role", CardIDs: []string{card.ID}})
-		b.mutate(a, domain.Coordinator, "", "close", RequestInput{Revision: sha, Verification: "passed", Summary: "done"})
+		card := b.addDoneCardForVersion(a, sha, int64Ptr(1))
+		mustSaveRequestPlan(t, b.s, RequestTarget{Actor: domain.Coordinator, RequestID: a, Claim: first.Claim}, uuid.NewV4().String(), SaveRequestPlanInput{Text: "check role", CardIDs: []string{card.ID}})
+		b.mutate(a, domain.Coordinator, "", "close", RequestInput{ExpectedEpicVersion: int64Ptr(1), Revision: sha, Verification: "passed", Summary: "done"})
 	})
 	dependent := mustClaimACPWork(t, b.s, b.projectID, opts, child, domain.Coordinator)
 	in.ExpectedVersion = 1
@@ -133,11 +133,13 @@ func TestManagedGoalDependencyAndResultVersions(t *testing.T) {
 	target := RequestTarget{Actor: domain.Coordinator, Action: "start", RequestID: child, Claim: dependent.Claim}
 	_, err := b.s.MutateRequest(t.Context(), target, uuid.NewV4().String(), RequestInput{})
 	assertStoreErrCode(t, err, "conflict")
-	b.mutateExpectErr(child, domain.Coordinator, "", "start", RequestInput{}, "conflict")
+	b.mutateExpectErr(child, domain.Coordinator, "", "start", RequestInput{ExpectedEpicVersion: int64Ptr(decision.ExpectedVersion)}, "conflict")
 	target.RequestID, target.Claim = other, independent.Claim
 	if _, err = b.s.MutateRequest(t.Context(), target, uuid.NewV4().String(), RequestInput{}); err != nil {
 		t.Fatal(err)
 	}
+	b.mutateExpectErr(other, domain.Coordinator, "", "add-card", RequestInput{Title: "audit", ExpectedEpicVersion: int64Ptr(3)}, "conflict")
+	b.mutate(other, domain.Coordinator, "", "add-card", RequestInput{Title: "audit", ExpectedEpicVersion: int64Ptr(1)})
 	view, err := b.s.ReadEpicGoal(t.Context(), b.projectID, id)
 	if err != nil || !slices.Equal(view.Plans, []domain.EpicPlanRef{{RequestID: a, Version: 1, GoalVersion: 1}}) || len(view.Decisions) != 2 {
 		t.Fatalf("history changed: %+v %v", view, err)
@@ -227,10 +229,10 @@ func TestManagedGoalStaleDelivery(t *testing.T) {
 	mustReviseEpicGoal(t, b.s, domain.RequestOwner, id, in)
 	approve := DecideEpicGoalInput{ProjectID: b.projectID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved}
 	req := mustDecideEpicGoal(t, b.s, domain.RequestOwner, id, "", approve).Requests[0].RequestID
-	b.startReadyRequest(req)
+	b.startReadyRequest(req, int64Ptr(1))
 	rev := strings.Repeat("a", 40)
-	b.addDoneCard(req, rev)
-	b.mutate(req, domain.Coordinator, "", "close", RequestInput{Revision: rev, Verification: "passed", Summary: "done"})
+	b.addDoneCardForVersion(req, rev, int64Ptr(1))
+	b.mutate(req, domain.Coordinator, "", "close", RequestInput{ExpectedEpicVersion: int64Ptr(1), Revision: rev, Verification: "passed", Summary: "done"})
 	prepare := func() error {
 		_, err := b.s.PrepareRevisionDelivery(t.Context(), PrepareRevisionDeliveryInput{RequestID: req, IdempotencyKey: uuid.NewV4().String(), Action: domain.DeliveryActionPublishBranch, ExpectedRevision: rev})
 		return err
@@ -255,5 +257,65 @@ func TestManagedGoalStaleDelivery(t *testing.T) {
 		if err != nil || live.Members[0].Readiness != domain.DeliveryMemberReadinessBlocked || live.Members[0].BlockedReason != "stale_epic_result" || live.Units[0].ReadinessState != domain.DeliveryUnitReadinessBlockedMember {
 			t.Fatalf("stale group reapproved=%v: %+v %v", reapproved, live.Members, err)
 		}
+	}
+}
+
+func TestManagedGoalDirectWriteRechecksAndReceipts(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	id, in := newEpicBrief(t, b)
+	mustReviseEpicGoal(t, b.s, domain.RequestOwner, id, in)
+	approve := DecideEpicGoalInput{ProjectID: b.projectID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionApproved}
+	decision := mustDecideEpicGoal(t, b.s, domain.RequestOwner, id, "", approve)
+	var req string
+	for _, link := range decision.Requests {
+		if link.DeliveryItemKey == "feature-a" {
+			req = link.RequestID
+		}
+	}
+	b.startReadyRequest(req, int64Ptr(1))
+	var card domain.RequestCard
+	if err := json.Unmarshal(b.mutate(req, domain.Coordinator, "", "add-card", RequestInput{ExpectedEpicVersion: int64Ptr(1), Title: "first"}).Body, &card); err != nil {
+		t.Fatal(err)
+	}
+	coord := RequestTarget{Actor: domain.Coordinator, RequestID: req}
+	planKey := uuid.NewV4().String()
+	planInput := SaveRequestPlanInput{ExpectedEpicVersion: int64Ptr(1), Text: "first plan", CardIDs: []string{card.ID}}
+	mustSaveRequestPlan(t, b.s, coord, planKey, planInput)
+	dev := RequestTarget{Actor: card.ID, RequestID: req, CardID: card.ID, Action: "move"}
+	devKey := uuid.NewV4().String()
+	start := RequestInput{ExpectedEpicVersion: int64Ptr(1), State: "development", ExpectedVersion: 1}
+	if _, err := b.s.MutateRequest(t.Context(), dev, devKey, start); err != nil {
+		t.Fatal(err)
+	}
+	key := uuid.NewV4().String()
+	submit := RequestInput{ExpectedEpicVersion: int64Ptr(1), State: "review", ExpectedVersion: 2, Revision: strings.Repeat("b", 40)}
+	prepared, err := b.s.PrepareRequestMutationWithPolicy(t.Context(), dev, key, submit, nil)
+	if err != nil || prepared.EpicGoalBinding == nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	in.ExpectedVersion = 1
+	in.Goal = "changed conditions"
+	mustReviseEpicGoal(t, b.s, domain.RequestOwner, id, in)
+	b.mutate(req, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "wait for approval"})
+	approve.ExpectedVersion = 2
+	mustDecideEpicGoal(t, b.s, domain.RequestOwner, id, "", approve)
+	_, err = b.s.MutateRequestVerified(t.Context(), dev, key, submit, &RequestCommitGuard{ExpectedEpicGoalBinding: prepared.EpicGoalBinding})
+	assertStoreErrCode(t, err, "conflict")
+	for _, version := range []*int64{nil, int64Ptr(1)} {
+		submit.ExpectedEpicVersion = version
+		_, err = b.s.PrepareRequestMutationWithPolicy(t.Context(), dev, key, submit, nil)
+		assertStoreErrCode(t, err, "conflict")
+		_, err = b.s.MutateRequest(t.Context(), dev, key, submit)
+		assertStoreErrCode(t, err, "conflict")
+	}
+	// The old pin cannot replay under new conditions. Changing the pin with
+	// the old key must also conflict because it changes the payload.
+	for _, version := range []int64{1, 2} {
+		planInput.ExpectedEpicVersion = int64Ptr(version)
+		start.ExpectedEpicVersion = int64Ptr(version)
+		_, err = b.s.SaveRequestPlan(t.Context(), coord, planKey, planInput)
+		assertStoreErrCode(t, err, "conflict")
+		_, err = b.s.MutateRequest(t.Context(), dev, devKey, start)
+		assertStoreErrCode(t, err, "conflict")
 	}
 }

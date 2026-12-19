@@ -184,3 +184,72 @@ func TestEpicGoalsCLILargePages(t *testing.T) {
 		}
 	}
 }
+
+func TestEpicGoalsCLIStaticActorVersions(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	e := newEpicCLIEnv(t)
+	project := e.createProject("manual").ID
+	g := mustUnmarshalJSON[domain.EpicGoal](t, e.goalCommand(project, 0, "create", "--brief", "Manual roles"))
+	approve := func(version int64) string {
+		t.Helper()
+		in := store.ReviseEpicGoalVersionInput{ProjectID: project, ExpectedVersion: version - 1, Goal: fmt.Sprintf("access v%d", version), Boundaries: []string{"local"}, Criteria: []domain.EpicGoalCriterion{{ID: "access", Description: "roles", Check: "deny", Required: true}}, DeliveryScope: []domain.EpicGoalDeliveryItem{{Key: "roles", Title: "Roles", CriteriaIDs: []string{"access"}}}}
+		if _, err := e.store.ReviseEpicGoalVersion(t.Context(), domain.RequestOwner, g.ID, uuid.NewV4().String(), in); err != nil {
+			t.Fatal(err)
+		}
+		raw := e.goalCommand(project, 0, "decide", "--goal", g.ID, "--expected-version", fmt.Sprint(version), "--decision", "approved")
+		return mustUnmarshalJSON[domain.EpicGoalDecision](t, raw).Requests[0].RequestID
+	}
+	req := approve(1)
+	credential := func(actor string) string {
+		file := filepath.Join(e.home, "private", actor+".grant")
+		e.runOwner(0, "credential", "--request", req, "--participant", actor, "--output", file)
+		return file
+	}
+	coord := credential(domain.Coordinator)
+	e.runAgent(coord, 1, "start")
+	raw, _ := e.runAgent(coord, 0, "start", "--expected-epic-version", "1")
+	started := mustUnmarshalJSON[domain.Request](t, raw)
+	raw, _ = e.runAgent(coord, 0, "add-card", "--expected-epic-version", "1", "--title", "Roles")
+	card := mustUnmarshalJSON[domain.RequestCard](t, raw)
+	dev := credential(card.ID)
+	e.runAgent(dev, 0, "move", "--card", card.ID, "--expected-epic-version", "1", "--state", "development", "--expected-version", "1")
+	oldRev := commitCLIFile(t, started.Workspace.Path, "roles", "first", "roles v1")
+	if approve(2) != req {
+		t.Fatal("request changed")
+	}
+	plan := []string{"save-plan", "--expected-version", "0", "--card", card.ID, "--text", "old plan"}
+	move := []string{"move", "--card", card.ID, "--expected-version", "2", "--state", "review", "--revision", oldRev}
+	for _, flags := range [][]string{nil, {"--expected-epic-version", "1"}} {
+		for grant, args := range map[string][]string{coord: plan, dev: move} {
+			_, stderr := e.runAgent(grant, 1, slices.Concat(args, flags)...)
+			if !strings.Contains(stderr, "409") {
+				t.Fatalf("expected version conflict: %s", stderr)
+			}
+		}
+	}
+	raw, _ = e.runAgent(coord, 0, "plan")
+	if mustUnmarshalJSON[domain.RequestPlanView](t, raw).Current != nil {
+		t.Fatal("stale plan saved")
+	}
+	raw, _ = e.runAgent(dev, 0, "card", "--card", card.ID)
+	if c := mustUnmarshalJSON[domain.RequestCard](t, raw); c.Version != 2 || c.Revision != "" || c.State != "development" {
+		t.Fatalf("stale submission saved: %+v", c)
+	}
+	newRev := commitCLIFile(t, started.Workspace.Path, "roles", "revised", "roles v2")
+	plan[len(plan)-1] = "updated plan"
+	move[len(move)-1] = newRev
+	for grant, args := range map[string][]string{coord: plan, dev: move} {
+		args = append(args, "--expected-epic-version", "2", "--request-id", uuid.NewV4().String())
+		receipt, _ := e.runAgent(grant, 0, args...)
+		replay, _ := e.runAgent(grant, 0, args...)
+		if receipt != replay {
+			t.Fatal("same version replay did not return original receipt")
+		}
+		if grant == coord && mustUnmarshalJSON[domain.RequestPlanVersion](t, receipt).EpicGoalVersion != 2 {
+			t.Fatal("plan lacks current pin")
+		}
+		if grant == dev && mustUnmarshalJSON[domain.RequestCard](t, receipt).Revision != newRev {
+			t.Fatal("wrong submission")
+		}
+	}
+}

@@ -51,29 +51,30 @@ func migrateRequestTransitionDependsOn(ctx context.Context, tx *sql.Tx, version 
 }
 
 type RequestInput struct {
-	CardVersions    []string                     `json:"card_versions,omitempty"`
-	ProjectID       string                       `json:"project_id,omitempty"`
-	Goal            string                       `json:"goal,omitempty"`
-	Title           string                       `json:"title,omitempty"`
-	DependsOn       []string                     `json:"depends_on,omitempty"`
-	Consultation    bool                         `json:"consultation,omitempty"`
-	State           string                       `json:"state,omitempty"`
-	ExpectedVersion int64                        `json:"expected_version,omitempty"`
-	Revision        string                       `json:"revision,omitempty"`
-	Verification    string                       `json:"verification,omitempty"`
-	Summary         string                       `json:"summary,omitempty"`
-	RetryOf         string                       `json:"retry_of,omitempty"`
-	Reason          string                       `json:"reason,omitempty"`
-	Recipient       string                       `json:"recipient,omitempty"`
-	Text            string                       `json:"text,omitempty"`
-	Question        string                       `json:"question,omitempty"`
-	Options         []string                     `json:"options,omitempty"`
-	Recommendation  string                       `json:"recommendation,omitempty"`
-	Scope           string                       `json:"scope,omitempty"`
-	Choice          string                       `json:"choice,omitempty"`
-	DeliveryGoalID  string                       `json:"delivery_goal_id,omitempty"`
-	EpicKey         string                       `json:"epic_key,omitempty"`
-	DeliveryLimit   *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
+	ExpectedEpicVersion *int64                       `json:"expected_epic_version,omitempty"`
+	CardVersions        []string                     `json:"card_versions,omitempty"`
+	ProjectID           string                       `json:"project_id,omitempty"`
+	Goal                string                       `json:"goal,omitempty"`
+	Title               string                       `json:"title,omitempty"`
+	DependsOn           []string                     `json:"depends_on,omitempty"`
+	Consultation        bool                         `json:"consultation,omitempty"`
+	State               string                       `json:"state,omitempty"`
+	ExpectedVersion     int64                        `json:"expected_version,omitempty"`
+	Revision            string                       `json:"revision,omitempty"`
+	Verification        string                       `json:"verification,omitempty"`
+	Summary             string                       `json:"summary,omitempty"`
+	RetryOf             string                       `json:"retry_of,omitempty"`
+	Reason              string                       `json:"reason,omitempty"`
+	Recipient           string                       `json:"recipient,omitempty"`
+	Text                string                       `json:"text,omitempty"`
+	Question            string                       `json:"question,omitempty"`
+	Options             []string                     `json:"options,omitempty"`
+	Recommendation      string                       `json:"recommendation,omitempty"`
+	Scope               string                       `json:"scope,omitempty"`
+	Choice              string                       `json:"choice,omitempty"`
+	DeliveryGoalID      string                       `json:"delivery_goal_id,omitempty"`
+	EpicKey             string                       `json:"epic_key,omitempty"`
+	DeliveryLimit       *domain.RequestDeliveryLimit `json:"delivery_limit,omitempty"`
 }
 
 // RequestTarget selects an operation and its authenticated logical actor. The
@@ -304,7 +305,7 @@ func (s *Store) PrepareRequestMutationWithPolicy(ctx context.Context, target Req
 	if err = t.authorize(); err != nil {
 		return RequestMutationPlan{}, err
 	}
-	if err = checkClaimEpicGoalBindingTx(ctx, tx, t.RequestID, t.Actor, t.Claim); err != nil {
+	if err = t.checkEpicWriteBinding(in.ExpectedEpicVersion); err != nil {
 		return RequestMutationPlan{}, err
 	}
 	m := requestMutation(target, key, in)
@@ -512,7 +513,7 @@ func (s *Store) mutateRequest(ctx context.Context, target RequestTarget, key str
 	if err = t.authorize(); err != nil {
 		return Result{}, err
 	}
-	if err = checkClaimEpicGoalBindingTx(ctx, tx, t.RequestID, t.Actor, t.Claim); err != nil {
+	if err = t.checkEpicWriteBinding(in.ExpectedEpicVersion); err != nil {
 		return Result{}, err
 	}
 	m := requestMutation(target, key, in)

@@ -169,16 +169,18 @@ func runRequestPlan(args []string, out, errOut io.Writer) int {
 }
 
 type savePlanArgs struct {
-	expectedVersion    int64
-	expectedVersionSet bool
-	text               string
-	cardIDs            []string
+	expectedEpicVersion *int64
+	expectedVersion     int64
+	expectedVersionSet  bool
+	text                string
+	cardIDs             []string
 }
 
 func parseSavePlanFlags(args []string, out, errOut io.Writer) (*requestCLI, savePlanArgs, int) {
 	fs, c := newRequestPlanCLI("save-plan", http.MethodPost, errOut)
 	fs.SetOutput(io.Discard)
 	var parsed savePlanArgs
+	addExpectedEpicVersion(fs, func(v int64) { parsed.expectedEpicVersion = &v })
 	fs.Func("expected-version", "required optimistic concurrency version (>= 0; 0 for first plan)", func(value string) error {
 		v, err := strconv.ParseInt(value, 10, 64)
 		if err != nil || v < 0 {
@@ -245,9 +247,10 @@ func runRequestSavePlan(args []string, out, errOut io.Writer) int {
 		return resultFail(errOut, "requests", 2, err.Error())
 	}
 	in := store.SaveRequestPlanInput{
-		ExpectedVersion: parsed.expectedVersion,
-		Text:            parsed.text,
-		CardIDs:         parsed.cardIDs,
+		ExpectedVersion:     parsed.expectedVersion,
+		ExpectedEpicVersion: parsed.expectedEpicVersion,
+		Text:                parsed.text,
+		CardIDs:             parsed.cardIDs,
 	}
 	var data json.RawMessage
 	if err := client.requestPlan(http.MethodPost, "/acp/v1/requests/"+reqID+"/plan", key, in, &data); err != nil {

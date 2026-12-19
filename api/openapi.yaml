@@ -90,6 +90,8 @@ paths:
             schema:
               type: object
               additionalProperties: false
+              properties:
+                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
       responses:
         '200':
           description: Current record, page or original mutation receipt
@@ -121,6 +123,7 @@ paths:
               additionalProperties: false
               required: [revision, verification, summary]
               properties:
+                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
                 verification: {type: string}
                 summary:
@@ -155,6 +158,7 @@ paths:
               additionalProperties: false
               required: [revision, verification]
               properties:
+                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 revision: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
                 verification: {type: string}
                 card_versions: {type: array, uniqueItems: true, items: {type: string}, description: Each entry is a card UUID followed by @ and its current decimal version. Required for multi-card integration.}
@@ -368,6 +372,7 @@ paths:
               additionalProperties: false
               required: [title]
               properties:
+                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 title: {type: string}
                 depends_on: {type: array, uniqueItems: true, maxItems: 100, items: {$ref: '#/components/schemas/UUID'}}
                 consultation: {type: boolean}
@@ -429,6 +434,7 @@ paths:
               additionalProperties: false
               required: [expected_version, reason]
               properties:
+                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 expected_version: {$ref: '#/components/schemas/Version'}
                 reason: {type: string}
                 title: {type: string}
@@ -464,6 +470,7 @@ paths:
               additionalProperties: false
               required: [state, expected_version]
               properties:
+                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 state: {type: string, enum: [planned, development, review, testing, pull_request, release, done]}
                 expected_version: {$ref: '#/components/schemas/Version'}
                 reason: {type: string}
@@ -508,6 +515,7 @@ paths:
               additionalProperties: false
               required: [recipient, text]
               properties:
+                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 recipient: {type: string, description: 'owner, coordinator or an assigned card UUID'}
                 text: {type: string}
       responses:
@@ -561,6 +569,7 @@ paths:
               additionalProperties: false
               required: [expected_version, text, card_ids]
               properties:
+                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 expected_version:
                   type: integer
                   format: int64
@@ -671,6 +680,7 @@ paths:
               additionalProperties: false
               required: [question, scope, options, recommendation]
               properties:
+                expected_epic_version: {$ref: '#/components/schemas/ExpectedEpicVersion'}
                 question: {type: string}
                 scope: {type: string}
                 options: {type: array, minItems: 2, maxItems: 32, uniqueItems: true, items: {type: string}}
@@ -2907,6 +2917,16 @@ components:
         diff: {$ref: '#/components/schemas/EpicProposalDiff'}
         research_turn_id: {$ref: '#/components/schemas/UUID'}
         research_base_sha: {type: string, pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'}
+    ExpectedEpicVersion:
+      type: integer
+      format: int64
+      minimum: 1
+      description: >-
+        Effective epic_work.version observed before starting work. Required for
+        coordinator and developer writes to managed requests without an active
+        ACP claim. A claim pins the version automatically. Owner messages are
+        exempt. Omit for requests without epic_work. Missing required or stale
+        versions return HTTP 409 before receipt replay.
     EpicWork:
       type: object
       additionalProperties: false

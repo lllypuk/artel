@@ -109,6 +109,17 @@ func (c *requestCLI) addField(fs *flag.FlagSet, field string) {
 	})
 }
 
+func addExpectedEpicVersion(fs *flag.FlagSet, set func(int64)) {
+	fs.Func("expected-epic-version", "epic_work.version observed before work (required for managed requests without an ACP claim)", func(raw string) error {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 1 {
+			return errors.New("positive --expected-epic-version required")
+		}
+		set(v)
+		return nil
+	})
+}
+
 func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.FlagSet, *requestCLI) {
 	fs := flag.NewFlagSet("artelctl requests "+command, flag.ContinueOnError)
 	fs.SetOutput(errOut)
@@ -118,6 +129,9 @@ func requestFlags(command string, spec requestCommand, errOut io.Writer) (*flag.
 	fs.StringVar(&c.agentFile, "agent-file", "", "private assignment credential (defaults to ARTEL_REQUEST_CREDENTIAL_FILE)")
 	if c.method == "POST" {
 		fs.StringVar(&c.key, "request-id", "", "idempotency UUID for this mutation")
+		if command != "create" && command != "answer" {
+			addExpectedEpicVersion(fs, func(v int64) { c.body["expected_epic_version"] = v })
+		}
 	}
 	if command == "credential" {
 		fs.StringVar(&c.output, "output", "", "new private assignment credential file")

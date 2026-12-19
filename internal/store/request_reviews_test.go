@@ -158,13 +158,13 @@ func (b *reviewStoreBoard) startWithReadyWorkspace() string {
 	if err := json.Unmarshal(res.Body, &req); err != nil {
 		b.t.Fatal(err)
 	}
-	b.startReadyRequest(req.ID)
+	b.startReadyRequest(req.ID, nil)
 	return req.ID
 }
 
-func (b *reviewStoreBoard) startReadyRequest(id string) {
+func (b *reviewStoreBoard) startReadyRequest(id string, epicVersion *int64) {
 	b.t.Helper()
-	b.mutate(id, domain.Coordinator, "", "start", RequestInput{})
+	b.mutate(id, domain.Coordinator, "", "start", RequestInput{ExpectedEpicVersion: epicVersion})
 	if _, _, err := b.s.PinRequestWorkspace(b.t.Context(), RequestWorkspace{
 		RequestID:     id,
 		ProjectRoot:   "/test-review",
@@ -185,13 +185,18 @@ func (b *reviewStoreBoard) startReadyRequest(id string) {
 
 func (b *reviewStoreBoard) addDoneCard(reqID, sha string) domain.RequestCard {
 	b.t.Helper()
+	return b.addDoneCardForVersion(reqID, sha, nil)
+}
+
+func (b *reviewStoreBoard) addDoneCardForVersion(reqID, sha string, epicVersion *int64) domain.RequestCard {
+	b.t.Helper()
 	var card domain.RequestCard
-	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, "", "add-card", RequestInput{Title: "card"}).Body, &card); err != nil {
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, "", "add-card", RequestInput{ExpectedEpicVersion: epicVersion, Title: "card"}).Body, &card); err != nil {
 		b.t.Fatal(err)
 	}
-	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "development", ExpectedVersion: 1})
-	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{State: "review", ExpectedVersion: 2, Revision: sha})
-	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}).Body, &card); err != nil {
+	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{ExpectedEpicVersion: epicVersion, State: "development", ExpectedVersion: 1})
+	b.mutate(reqID, card.ID, card.ID, "move", RequestInput{ExpectedEpicVersion: epicVersion, State: "review", ExpectedVersion: 2, Revision: sha})
+	if err := json.Unmarshal(b.mutate(reqID, domain.Coordinator, card.ID, "move", RequestInput{ExpectedEpicVersion: epicVersion, State: "done", ExpectedVersion: 3, Reason: "checked"}).Body, &card); err != nil {
 		b.t.Fatal(err)
 	}
 	return card

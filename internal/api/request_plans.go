@@ -60,7 +60,7 @@ func handleSaveRequestPlan(w http.ResponseWriter, r *http.Request, s *store.Stor
 	}
 	var in store.SaveRequestPlanInput
 	fields := []string{"expected_version", "text", "card_ids"}
-	if !decodeResultJSON(w, r, &in, fields, fields) {
+	if !decodeResultJSON(w, r, &in, append(fields, "expected_epic_version"), fields) {
 		return
 	}
 	res, err := s.SaveRequestPlan(r.Context(), target, m.Key, in)

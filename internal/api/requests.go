@@ -107,6 +107,9 @@ func decodeWorkRequestInput(w http.ResponseWriter, r *http.Request, route reques
 	required := strings.Fields(route.required)
 	allowed := append(strings.Fields(route.optional), required...)
 	if route.action != "create" {
+		if route.action != "answer" {
+			allowed = append(allowed, "expected_epic_version")
+		}
 		return decodeResultJSON(w, r, in, allowed, required)
 	}
 	var raw struct {

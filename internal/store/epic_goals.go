@@ -1014,6 +1014,32 @@ func checkRequestEpicGoalApprovedTx(ctx context.Context, tx *sql.Tx, requestID s
 	return st, nil
 }
 
+// checkEpicWriteBinding runs after authorization and before receipt lookup in
+// both preparation and commit. The request loaded in this transaction pins
+// the effective item version, which may predate the latest goal proposal.
+// Static actors must supply the version they worked against. Claim holders
+// already have a server-side pin. Owner messages and answers remain available
+// while work is suspended.
+func (t *requestTx) checkEpicWriteBinding(expected *int64) error {
+	if err := checkClaimEpicGoalBindingTx(t.ctx, t.tx, t.RequestID, t.Actor, t.Claim); err != nil {
+		return err
+	}
+	work := t.request.EpicWork
+	if expected == nil {
+		if work != nil && t.Actor != domain.RequestOwner && t.Claim == "" {
+			return domain.Conflict("expected_epic_version required for direct epic work")
+		}
+		return nil
+	}
+	if *expected < 1 {
+		return domain.Invalid("positive expected_epic_version required")
+	}
+	if work == nil || *expected != work.Version {
+		return domain.Conflict("epic work version changed")
+	}
+	return nil
+}
+
 func checkClaimEpicGoalBindingTx(ctx context.Context, tx *sql.Tx, requestID, participant, claim string) error {
 	if claim == "" {
 		return nil

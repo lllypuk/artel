@@ -466,6 +466,19 @@ Text limits apply to decoded UTF-8 bytes. The brief and goal each allow 16384 by
 
 Every criterion needs a check. Each required criterion also needs at least one responsible item. Dependency keys must form an acyclic graph. Reordering lists retains approval. Changing shared boundaries or the overall goal suspends all items. Other condition changes suspend the affected items and their dependents. Suspended work has `epic_work.version` zero. A link exposes its effective `goal_version` when approved and its historical `result_version` when closed. A mismatched closed result stays in history and cannot release dependents or pass delivery checks. This stage does not automatically reopen closed requests. Saving a card plan freezes its request ID, plan version and effective conditions version without deciding the goal.
 
+For manual coordinator and developer actions with a static credential, read `requests show` **before** working. If `epic_work` is present, keep its positive `version` with that work. Pass it as `--expected-epic-version` (HTTP body field `expected_epic_version`) on `start`, `add-card`, `approve-card`, `move`, `save-plan`, `ask`, `message`, `request-review` and `close`. An active ACP claim already pins the version. Owner messages and answers remain available. Omit the field for ordinary requests and explicit legacy links.
+
+For example, a coordinator who prepared a plan against item version 1 and a developer who verified a revision under the same conditions can use their respective static credentials as follows.
+
+```sh
+"$ARTELCTL" requests save-plan --agent-file "$COORD_GRANT" --endpoint "$ARTEL_ENDPOINT" \
+  --expected-epic-version 1 --expected-version 0 --card "$CARD" --text "Check revocation in open sessions"
+"$ARTELCTL" requests move --agent-file "$DEV_GRANT" --endpoint "$ARTEL_ENDPOINT" \
+  --expected-epic-version 1 --card "$CARD" --expected-version 2 --state review --revision "$REV"
+```
+
+The item version can remain unchanged across revisions to other items. The card or plan counter still goes in `--expected-version`. Retry an unknown outcome with the original payload and key. Missing or stale item versions cause HTTP 409 before receipt lookup. If conditions change, inspect the saved plan or card and reassess the work before submitting a fresh mutation. Never refresh the number automatically on a prepared payload.
+
 **Research integration remains pending.** Stage 2A supports manual owner proposals. The kernel still needs to enqueue a separate research turn, pin the base SHA, run the isolated 2B executor and connect its trusted verifier to `Store.AcceptEpicResearch`. The verifier must return the checked proposal bound to the project, goal, expected version, turn UUID and base SHA. Missing or mismatched verification fails closed. No ordinary developer request is used for research and there is no HTTP verification flag.
 
 ### Epic decision channel between requests of one epic (Epic 15)
