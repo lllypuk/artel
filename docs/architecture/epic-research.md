@@ -68,7 +68,7 @@ outcome, err := exec.Run(ctx, app.ResearchRequest{
 
 ### Типизированные ошибки
 
-- `acp.ErrIsolationUnavailable` — недоступны требования изоляции ОС (не-Linux, неподдерживаемая архитектура, Landlock ABI < 6, недоступен seccomp-фильтр, пересечение системного пути чтения с защищёнными/запрещёнными корнями или отказ применения в супервизоре с кодом `125`).
+- `acp.ErrIsolationUnavailable` — недоступны требования изоляции ОС (не-Linux, неподдерживаемая архитектура, Landlock ABI < 9, недоступен seccomp-фильтр, пересечение системного пути чтения с защищёнными/запрещёнными корнями или отказ применения в супервизоре с кодом `125`).
 - `acp.ErrCleanupPending` — супервизор не подтвердил reaping всех потомков (аварийный выход, таймаут или отсутствие квитанции `descendants_reaped`). Пост-проверка Git не выполняется, оба флага повтора setup сбрасываются, результат не выдаётся.
 - `acp.ErrOutputTooLarge` — поток `agent_message_chunk` превысил `MaxOutputBytes`.
 - `acp.ErrInvalidResearchOutput` — исходные байты `agent_message_chunk` содержат невалидный UTF-8 или непарный UTF-16 суррогат.
@@ -81,7 +81,7 @@ outcome, err := exec.Run(ctx, app.ResearchRequest{
 
 1. **Preflight изоляции ОС (`acp.ProbeResearchIsolation`)** — выполняется до создания временных каталогов и запуска процессов.
 2. **Подготовка временного detached worktree и политика фильтров (`internal/worktree/research.go`)**:
-   - Для всех Git-команд исследовательского контура отключаются системная и глобальная конфигурации (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), а также хуки и fsmonitor (`-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`). Локальная конфигурация репозитория `.git/config` (и её `include`/`includeIf`) продолжает читаться Git, поэтому перед материализацией файлов действует двухфазная защита от фильтров:
+   - Для всех Git-команд исследовательского контура (проверка фильтров, подготовка, сверка, очистка) используется единое очищенное окружение `researchGitEnv`, удаляющее все унаследованные переменные `GIT_*` (включая `GIT_CONFIG`, чтобы исключить перенаправление `git config`), отключающее системную и глобальную конфигурации (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), а также хуки и fsmonitor (`-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`). Локальная конфигурация репозитория `.git/config` (и её `include`/`includeIf`) продолжает читаться Git, поэтому перед материализацией файлов действует двухфазная защита от фильтров:
      1. проверка эффективной конфигурации в `ProjectRoot` (`git config --list -z`) на наличие непустых `filter.*.smudge`, `filter.*.clean`, `filter.*.process`;
      2. создание detached worktree без материализации файлов (`git worktree add --no-checkout --detach -- <path> <PinnedSHA>`) под `<DataDir>.worktrees/.research/<uuid>`;
      3. повторная проверка эффективной конфигурации внутри созданного `<path>` (`git -C <path> config --list -z`) для отлова условных `[includeIf "gitdir:..."]`, действующих только в каталоге worktree;
@@ -89,7 +89,7 @@ outcome, err := exec.Run(ctx, app.ResearchRequest{
 3. **Чистое временное окружение** — под `<DataDir>.worktrees/.research-runtime/<uuid>` создаются пустые приватные (`0700`) каталоги `home` и `tmp`. `Profile.Home` не монтируется для записи и закрыт от чтения. При ошибке создания runtime-каталога ошибка очистки уже созданного worktree не теряется и объединяется с первичной ошибкой.
 4. **Супервизор и изоляция ОС (`internal/acp/research.go`, `internal/acp/isolation_linux.go`)** — отдельный вход `arteld-acp-research-supervisor` в `acp.SupervisorEntrypoint()`:
    - включает `PR_SET_CHILD_SUBREAPER` на процесс супервизора;
-   - запускает адаптер с выделенного нелидерского потока ОС (`TID != PID`, закреплённого через `runtime.LockOSThread()` без `UnlockOSThread()`), сохраняя главный поток супервизора вне домена Landlock адаптера; на этом потоке устанавливаются `PR_SET_NO_NEW_PRIVS`, Landlock (файловый allow-list + `LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`), seccomp-BPF и только затем вызывается `os.StartProcess(Setpgid: true)`. При сбое изоляции супервизор завершается с кодом `125` до `os.StartProcess`;
+   - запускает адаптер с выделенного нелидерского потока ОС (`TID != PID`, закреплённого через `runtime.LockOSThread()` без `UnlockOSThread()`), сохраняя главный поток супервизора вне домена Landlock адаптера; на этом потоке устанавливаются `PR_SET_NO_NEW_PRIVS`, Landlock (файловый allow-list + `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` + `LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`), seccomp-BPF и только затем вызывается `os.StartProcess(Setpgid: true)`. При сбое изоляции супервизор завершается с кодом `125` до `os.StartProcess`;
    - передаёт только минимальное окружение (`HOME`, `TMPDIR`, фиксированный `PATH=/usr/local/bin:/usr/bin:/bin`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `GIT_NO_LAZY_FETCH=1`, `GIT_NO_REPLACE_OBJECTS=1`, `ARTEL_ACP_MODE=read_only`) и только стандартные дескрипторы (без `ARTEL_OWNER_TOKEN`, `ARTEL_ACP_CLI`, `ARTEL_ACP_ENDPOINT`, `ARTEL_ACP_REQUEST`, `ARTEL_REQUEST_CREDENTIAL_FILE` и файла гранта).
 5. **Подтверждённый reaping потомков** — при нормальном выходе, отмене, таймауте или сбое супервизор завершает группу `-adapter.Pid` и адаптер (`SIGKILL`), затем безусловно выполняет `reapDescendants()` до `Wait4 == ECHILD` (включая `setsid`-потомков) и лишь после этого записывает квитанцию `{"descendants_reaped": true}` в служебный канал статуса и завершается с кодом `0`.
 6. **Независимая пост-проверка Git (`VerifyClean`)** — запускается только после подтверждённого reaping и с использованием строгого `gitRunResearchRO` (где `exec.ErrWaitDelay` считается ошибкой во всех запросах идентичности, списка worktree, `HEAD` и `status`): проверяет неизменность `dev/ino` worktree/`.git`, маркера `AdminGitDir` и `RepoCommonDir`, отсутствие небезопасных Git-фильтров, строго отсоединённый `HEAD == PinnedSHA` и пустой `git status --porcelain --untracked-files=all`.
@@ -101,10 +101,10 @@ outcome, err := exec.Run(ctx, app.ResearchRequest{
 
 - **Поддерживаемые платформы:** Linux `amd64` и Linux `arm64`.
 - **Ядро Linux:**
-  - включённый LSM **Landlock ABI ≥ 6** (требуется для `LANDLOCK_ACCESS_FS_REFER`, `LANDLOCK_ACCESS_FS_TRUNCATE`, `LANDLOCK_ACCESS_FS_IOCTL_DEV`, `LANDLOCK_SCOPE_SIGNAL` и `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`);
+  - включённый LSM **Landlock ABI ≥ 9** (требуется для `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, `LANDLOCK_ACCESS_FS_REFER`, `LANDLOCK_ACCESS_FS_TRUNCATE`, `LANDLOCK_ACCESS_FS_IOCTL_DEV`, `LANDLOCK_SCOPE_SIGNAL` и `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`);
   - поддержка **seccomp-BPF** (`SECCOMP_GET_ACTION_AVAIL` для `SECCOMP_RET_ERRNO`);
   - поддержка `PR_SET_CHILD_SUBREAPER` и `/proc/thread-self/children`.
-- На других ОС и архитектурах, либо при отключённых Landlock/seccomp или ABI < 6, исполнитель всегда отказывает до старта (`ErrIsolationUnavailable`).
+- На других ОС и архитектурах, либо при отключённых Landlock/seccomp или ABI < 9, исполнитель всегда отказывает до старта (`ErrIsolationUnavailable`).
 
 ### Границы доверия (Landlock + seccomp-BPF)
 
@@ -118,7 +118,8 @@ outcome, err := exec.Run(ctx, app.ResearchRequest{
   - общий Git-каталог (`RepoCommonDir`, включая локальный `config` с потенциальными секретами в remote URL / `http.extraHeader`, `HEAD`, `refs/`, `objects/` и метаданные других worktree в `worktrees/<other>`); все проверки Git выполняются исключительно доверенным ядром Artel;
   - исходная рабочая копия проекта (`ProjectRoot`, включая незакоммиченные правки владельца);
   - каталог БД демона (`DataDir`), файл владельческого токена (`TokenFile`), каталог грантов (`GrantDir`), `ReviewsRoot`, `Review.ConfigDir`, `Review.Home`, `Profile.Home`, соседние рабочие копии под `<DataDir>.worktrees`, `/tmp`, `/var/tmp` и домашний каталог пользователя ОС.
-- **Изоляция сигналов и сокетов (Landlock ABI ≥ 6):**
+- **Изоляция сигналов и Unix-сокетов (Landlock ABI ≥ 9):**
+  - `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` включён в обрабатываемые права без разрешения внешних путей и блокирует (`EACCES`) подключение адаптера и его потомков к внешним файловым Unix-сокетам (например, локальным сокетам демонов и наблюдателей);
   - `LANDLOCK_SCOPE_SIGNAL` запрещает (`EPERM`) отправку сигналов из изолированного дерева (адаптера и всех его потомков) процессу супервизора и демону вне домена Landlock; неограниченный главный поток супервизора сохраняет право завершать и собирать (`reapDescendants`) всё дерево, включая `setsid`-потомков;
   - `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` блокирует подключение к абстрактным Unix-сокетам вне домена.
 - **Защита метаданных и ABI (seccomp-BPF):**
@@ -127,7 +128,7 @@ outcome, err := exec.Run(ctx, app.ResearchRequest{
 
 ## Остаточные ограничения
 
-1. **Только Linux (`amd64`/`arm64`) с Landlock ABI ≥ 6 и seccomp-BPF.** На macOS/Windows и ядрах Linux без Landlock v6+ ход намеренно не запускается.
+1. **Только Linux (`amd64`/`arm64`) с Landlock ABI ≥ 9 и seccomp-BPF.** На macOS/Windows и ядрах Linux без Landlock v9+ ход намеренно не запускается.
 2. **Сетевая изоляция не вводится в 2Б.** Реальному ACP-адаптеру при живом запуске требуется доступ к API модели; ограничение сети и политик провайдера остаются зоной конфигурации адаптера/хоста.
 3. **Seccomp блокирует `chmod`/`utimes`/`chown`/`xattr` на уровне процесса.** Поскольку seccomp-BPF не проверяет пути в памяти без гонок TOCTOU, эти вызовы возвращают `EACCES` повсеместно, включая временные `HOME`/`TMPDIR`. Адаптер должен задавать права при создании файлов (`open` с `O_CREAT`).
 4. **Репозитории с внешними Git-фильтрами отклоняются.** Локальные или подключаемые через `include`/`includeIf` фильтры `filter.*.smudge`/`.clean`/`.process` отклоняются до checkout (`worktree.ErrUnsafeGitFilter`), чтобы исключить исполнение произвольных команд и раскрытие секретов на этапе материализации.

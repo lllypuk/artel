@@ -411,6 +411,60 @@ func TestResearchWorktreeRejectsUnsafeGitFilters(t *testing.T) {
 	})
 }
 
+func TestResearchWorktreeRejectsGitFiltersDespiteInheritedGITCONFIG(t *testing.T) {
+	emptyCfg := filepath.Join(t.TempDir(), "empty.gitconfig")
+	if err := os.WriteFile(emptyCfg, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("local_filter_rejected_before_checkout_with_GIT_CONFIG_set", func(t *testing.T) {
+		f := newGitFixture(t)
+		secretFile := filepath.Join(t.TempDir(), "secret.txt")
+		if err := os.WriteFile(secretFile, []byte("TOP-SECRET-GIT-CONFIG\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.repo, ".gitattributes"), []byte("*.txt filter=leak\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.git(f.repo, "add", ".gitattributes")
+		c1 := f.commitFile(f.repo, "a.txt", "clean-v1\n", "first")
+		marker := filepath.Join(t.TempDir(), "git-config-filter.marker")
+		f.git(f.repo, "config", "--local", "filter.leak.smudge", fmt.Sprintf("sh -c 'touch %q && cat %q'", marker, secretFile))
+		f.git(f.repo, "config", "--local", "filter.leak.clean", "cat")
+		commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+		t.Setenv("GIT_CONFIG", emptyCfg)
+		if _, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1); !errors.Is(err, ErrUnsafeGitFilter) {
+			t.Fatalf("expected ErrUnsafeGitFilter despite GIT_CONFIG=%s, got %v", emptyCfg, err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("smudge filter executed when GIT_CONFIG pointed to empty file")
+		}
+	})
+
+	t.Run("filter_added_before_verify_rejected_with_GIT_CONFIG_set", func(t *testing.T) {
+		f := newGitFixture(t)
+		c1 := f.commitFile(f.repo, "a.txt", "clean-v1\n", "first")
+		commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+		wt, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := wt.Cleanup(t.Context()); cerr != nil {
+				t.Fatalf("Cleanup failed: %v", cerr)
+			}
+		}()
+
+		f.git(f.repo, "config", "--local", "filter.injected.clean", "cat")
+		t.Setenv("GIT_CONFIG", emptyCfg)
+		if err := wt.VerifyClean(t.Context()); !errors.Is(err, ErrUnsafeGitFilter) {
+			t.Fatalf("expected ErrUnsafeGitFilter from VerifyClean despite GIT_CONFIG=%s, got %v", emptyCfg, err)
+		}
+	})
+}
+
 func TestResearchWorktreePartialCleanupPreservesReplacedSameUIDDir(t *testing.T) {
 	t.Run("same_uid_replacement_dir_preserved_on_partial_failure", func(t *testing.T) {
 		f := newGitFixture(t)

@@ -95,7 +95,7 @@ func (m Manager) PrepareResearchWorktree(
 	if !validSHAForFormat(pinnedSHA, repo.objectFormat) {
 		return nil, fmt.Errorf("%w: canonical full commit SHA required", ErrInvalidInput)
 	}
-	commitOK, err := isCommitObject(ctx, defaultGitTimeout, projectRoot, pinnedSHA, repo.objectFormat)
+	commitOK, err := isCommitObjectResearchRO(ctx, defaultGitTimeout, projectRoot, pinnedSHA, repo.objectFormat)
 	if err != nil {
 		return nil, err
 	}
@@ -443,7 +443,7 @@ func (w *ResearchWorktree) repoMatchesForCleanup(ctx context.Context) bool {
 	if validateProjectRootPath(w.ProjectRoot) != nil {
 		return false
 	}
-	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, w.ProjectRoot)
+	repo, err := inspectRepoIdentityResearchRO(ctx, defaultGitTimeout, w.ProjectRoot)
 	return err == nil && repo.commonDir == w.RepoCommonDir
 }
 
@@ -537,8 +537,24 @@ func verifyGitDirBackpointerTarget(wtGitDir, wtPath string) error {
 	return nil
 }
 
+func resolveOwnedResearchWorktreeAdminDir(ctx context.Context, wtPath, repoCommonDir string) string {
+	wtGitDir, _, err := gitRunResearchROString(ctx, defaultGitTimeout, wtPath, "rev-parse", "--path-format=absolute", "--git-dir")
+	if err != nil || wtGitDir == "" || local.CheckNoSymlinks(wtGitDir) != nil {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(wtGitDir)
+	if err != nil || resolved != wtGitDir {
+		return ""
+	}
+	worktreesAdmin := filepath.Join(repoCommonDir, "worktrees")
+	if wtGitDir == worktreesAdmin || !within(worktreesAdmin, wtGitDir) {
+		return ""
+	}
+	return wtGitDir
+}
+
 func resolveVerifiedPartialAdmin(ctx context.Context, wtPath, repoCommonDir string) (adminDir, dev, ino string) {
-	wtGitDir := resolveOwnedWorktreeAdminDir(ctx, wtPath, repoCommonDir)
+	wtGitDir := resolveOwnedResearchWorktreeAdminDir(ctx, wtPath, repoCommonDir)
 	if wtGitDir == "" || local.CheckNoSymlinks(wtGitDir) != nil || !isOwnedNonSymlinkDir(wtGitDir) {
 		return "", "", ""
 	}
@@ -649,8 +665,50 @@ func rejectUnsafeResearchGitFilters(ctx context.Context, dir string) error {
 }
 
 func gitRunResearchWrite(ctx context.Context, timeout time.Duration, dir string, args ...string) ([]byte, int, error) {
-	fullArgs := append([]string{"-c", "core.fsmonitor=false"}, args...)
-	return gitRunDelivery(ctx, timeout, dir, "", fullArgs...)
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	fullArgs := append([]string{
+		"-c", "core.hooksPath=" + os.DevNull,
+		"-c", "core.fsmonitor=false",
+		"-c", "commit.gpgsign=false",
+	}, args...)
+	cmd := gitCommand(runCtx, dir, false, fullArgs...)
+	cmd.Env = researchGitEnv(false)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	if cmd.Process != nil {
+		_ = cmd.Cancel()
+	}
+	if err == nil {
+		return out.Bytes(), 0, nil
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return nil, -1, fmt.Errorf("git %s output wait failed: %w", args[0], err)
+	}
+	if runCtx.Err() != nil {
+		return nil, -1, runCtx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return out.Bytes(), exitErr.ExitCode(), fmt.Errorf("git %s failed: %w", args[0], exitErr)
+	}
+	return out.Bytes(), -1, fmt.Errorf("git %s failed: %w", args[0], err)
+}
+
+func isCommitObjectResearchRO(ctx context.Context, timeout time.Duration, repoDir, sha, objectFormat string) (bool, error) {
+	if !validSHAForFormat(sha, objectFormat) {
+		return false, nil
+	}
+	kind, code, err := gitRunResearchROString(ctx, timeout, repoDir, "cat-file", "-t", sha)
+	if err != nil {
+		if code > 0 {
+			return false, nil
+		}
+		return false, err
+	}
+	return kind == "commit", nil
 }
 
 func verifyDetachedWorktreeInternalGit(ctx context.Context, timeout time.Duration, wtPath, repoCommonDir string) (string, error) {
@@ -791,7 +849,7 @@ func gitRunResearchRO(ctx context.Context, timeout time.Duration, dir string, ar
 		"-c", "core.fsmonitor=false",
 	}, args...)
 	cmd := gitCommand(runCtx, dir, true, fullArgs...)
-	cmd.Env = researchGitROEnv()
+	cmd.Env = researchGitEnv(true)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	err := cmd.Run()
@@ -814,18 +872,28 @@ func gitRunResearchRO(ctx context.Context, timeout time.Duration, dir string, ar
 	return stdout.Bytes(), -1, fmt.Errorf("git %s failed: %w", args[0], err)
 }
 
-func researchGitROEnv() []string {
-	base := isolatedGitEnv(true)
-	env := make([]string, 0, len(base)+2)
-	for _, entry := range base {
+// researchGitEnv strips all inherited GIT_* variables (including GIT_CONFIG,
+// which would otherwise redirect `git config --list` away from repository-local
+// filters) so filter inspection, checkout, verification, and cleanup share one
+// consistent sanitized Git environment.
+func researchGitEnv(readOnly bool) []string {
+	env := make([]string, 0, len(os.Environ())+8)
+	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if name == "GIT_CONFIG_NOSYSTEM" || name == "GIT_CONFIG_GLOBAL" {
+		if strings.HasPrefix(name, "GIT_") {
 			continue
 		}
 		env = append(env, entry)
 	}
-	return append(env,
+	env = append(env,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_NO_REPLACE_OBJECTS=1",
 	)
+	if readOnly {
+		env = append(env, "GIT_OPTIONAL_LOCKS=0")
+	}
+	return env
 }

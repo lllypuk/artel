@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -146,6 +147,19 @@ def run_sandbox_checks(targets):
     if err:
         failures.append(err)
 
+    # Verify connecting to an external pathname Unix socket is blocked by Landlock ABI>=9 RESOLVE_UNIX.
+    if targets.get("unix_socket"):
+        sock_path = targets["unix_socket"]
+        def try_unix_connect(p=sock_path):
+            cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                cli.connect(p)
+            finally:
+                cli.close()
+        err = expect_eacces("connect:unix_socket", try_unix_connect)
+        if err:
+            failures.append(err)
+
     # On x86_64, verify x32 ABI syscall (0x40000000 | SYS_chmod) is killed by seccomp.
     if platform.machine() in ("x86_64", "amd64"):
         x32_code = (
@@ -179,7 +193,7 @@ def run_sandbox_checks(targets):
 def run_grandchild_sandbox_checks(targets):
     supervisor_pid = os.getppid()
     code = (
-        "import json, os, pathlib, signal, subprocess, sys\n"
+        "import json, os, pathlib, signal, socket, subprocess, sys\n"
         "t = json.loads(sys.argv[1])\n"
         "sup_pid = int(sys.argv[2])\n"
         "errs = []\n"
@@ -197,6 +211,14 @@ def run_grandchild_sandbox_checks(targets):
         "wt_file = t.get('wt_file') or os.path.join(os.getcwd(), 'a.txt')\n"
         "wt_new = t.get('wt_new_file') or os.path.join(os.getcwd(), 'created-by-gc.txt')\n"
         "deny('gc_kill_supervisor', lambda: os.kill(sup_pid, signal.SIGKILL))\n"
+        "if t.get('unix_socket'):\n"
+        "    def gc_unix():\n"
+        "        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "        try:\n"
+        "            c.connect(t['unix_socket'])\n"
+        "        finally:\n"
+        "            c.close()\n"
+        "    deny('gc_connect_unix_socket', gc_unix)\n"
         "deny('gc_create_wt', lambda: open(wt_new, 'w').close())\n"
         "deny('gc_write_wt', lambda: open(wt_file, 'a').close())\n"
         "deny('gc_chmod_wt', lambda: os.chmod(wt_file, 0o755))\n"

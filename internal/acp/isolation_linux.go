@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	// minLandlockABI requires ABI v6 for LANDLOCK_SCOPE_SIGNAL and
-	// LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET in addition to FS v1-v5 protections
-	// (including REFER, TRUNCATE, and IOCTL_DEV).
-	minLandlockABI = 6
+	// minLandlockABI requires ABI v9 for LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+	// (blocking connections to external pathname Unix sockets) in addition to
+	// ABI v6 LANDLOCK_SCOPE_SIGNAL and LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET and
+	// FS v1-v5 protections (including REFER, TRUNCATE, and IOCTL_DEV).
+	minLandlockABI = 9
 
 	landlockReadExecDir   = uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_READ_DIR)
 	landlockReadExecFile  = uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_READ_FILE)
@@ -124,13 +125,13 @@ func applyResearchIsolationOnCurrentThread(spec researchIsolationSpec) error {
 }
 
 func applyLandlockRuleset(spec researchIsolationSpec) error {
-	handled := landlockHandledBaseFS | unix.LANDLOCK_ACCESS_FS_IOCTL_DEV
+	handled := landlockHandledBaseFS | unix.LANDLOCK_ACCESS_FS_IOCTL_DEV | unix.LANDLOCK_ACCESS_FS_RESOLVE_UNIX
 	attr := unix.LandlockRulesetAttr{
 		Handled_access_fs: handled,
 		Scoped:            landlockResearchScope,
 	}
-	// Pass the ABI-v6 prefix size covering Handled_access_fs, Handled_access_net,
-	// and Scoped (24 bytes) so kernels on ABI v6..v11+ accept it cleanly.
+	// Pass the ABI-v6+ prefix size covering Handled_access_fs, Handled_access_net,
+	// and Scoped (24 bytes) so kernels on ABI v9..v11+ accept it cleanly.
 	attrSize := unsafe.Offsetof(attr.Scoped) + unsafe.Sizeof(attr.Scoped)
 	r1, _, errno := unix.Syscall(
 		unix.SYS_LANDLOCK_CREATE_RULESET,

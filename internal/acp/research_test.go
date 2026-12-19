@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -157,6 +158,17 @@ func TestRunResearchEnforcesOSWriteMetadataAndSecretIsolation(t *testing.T) {
 	}
 	turn.DeniedPaths = []string{secretDir}
 
+	// Bind a private temporary pathname Unix socket to prove Landlock ABI>=9
+	// LANDLOCK_ACCESS_FS_RESOLVE_UNIX blocks adapter and grandchild connections
+	// without touching any real host service.
+	sockPath := filepath.Join(t.TempDir(), "test.sock")
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(t.Context(), "unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen temp unix socket failed: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
 	targets := map[string]string{
 		"secret_file":         secretFile,
 		"data_file":           dataFile,
@@ -171,6 +183,7 @@ func TestRunResearchEnforcesOSWriteMetadataAndSecretIsolation(t *testing.T) {
 		"repo_common_new_ref": filepath.Join(turn.RepoCommonDir, "refs", "heads", "injected-by-agent"),
 		"wt_admin_index":      filepath.Join(wtAdminDir, "index"),
 		"sibling_admin_file":  filepath.Join(siblingAdminDir, "HEAD"),
+		"unix_socket":         sockPath,
 	}
 	targetsJSON, err := json.Marshal(targets)
 	if err != nil {
