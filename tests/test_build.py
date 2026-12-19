@@ -49,8 +49,8 @@ class BuildTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         host_commands = {line.strip() for line in workflow.splitlines()}
         self.assertIn("go build ./cmd/...", host_commands)
-        for mode in ("", " -race"):
-            self.assertIn(f'go test{mode} -count=1 "${{packages[@]}}"', host_commands)
+        self.assertIn('go test -count=1 "${packages[@]}"', host_commands)
+        self.assertIn('go test -race -count=1 -timeout=20m "${packages[@]}"', host_commands)
 
     def test_ci_requires_both_research_vm_boots(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

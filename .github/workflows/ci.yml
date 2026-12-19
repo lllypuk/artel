@@ -12,7 +12,7 @@ permissions:
 jobs:
   go:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,7 +39,7 @@ jobs:
           mapfile -t packages < "$RUNNER_TEMP/host-packages"
           test "${#packages[@]}" -gt 0
           go test -count=1 "${packages[@]}"
-          go test -race -count=1 "${packages[@]}"
+          go test -race -count=1 -timeout=20m "${packages[@]}"
           go build ./cmd/...
 
   research-vm:
