@@ -119,11 +119,10 @@ class BuildTests(unittest.TestCase):
     def test_gitlab_dind_requires_independent_guest_success(self):
         script = (ROOT / ".gitlab/ci/research-vm").read_text()
         stubs = """
-            curl() { :; }
-            tar() {
-                local inputs="${@: -1}"
-                mkdir -p "$inputs/go/bin"
-                cat > "$inputs/go/bin/go" <<'STUB'
+            copy_toolchain() {
+                local destination="$1"
+                mkdir -p "$destination/bin"
+                cat > "$destination/bin/go" <<'STUB'
 #!/bin/bash
 case "$*" in
     version) echo 'go version go1.27.5 linux/amd64' ;;
@@ -133,7 +132,7 @@ case "$*" in
     *) exit 2 ;;
 esac
 STUB
-                chmod +x "$inputs/go/bin/go"
+                chmod +x "$destination/bin/go"
             }
             git() {
                 case "$*" in
@@ -145,10 +144,25 @@ STUB
             docker() {
                 [[ -z "${DOCKER_CONTEXT:-}" ]] || return 2
                 local mode other
+                case "$*" in
+                    'create --platform linux/amd64 --network=none golang:1.27.5')
+                        echo toolchain-container
+                        return
+                        ;;
+                    'cp toolchain-container:/usr/local/go '*)
+                        if [[ "$FAILURE" == copy ]]; then return 42; fi
+                        copy_toolchain "$3"
+                        return
+                        ;;
+                    'rm toolchain-container')
+                        echo toolchain-removed >> "$TRACE"
+                        return
+                        ;;
+                esac
                 if [[ "$1" == build ]]; then
                     local inputs="${@: -1}"
                     [[ -x "$inputs/go/bin/go" && -f "$inputs/modules/downloaded" &&
-                       -f "$inputs/research-vm-guest" && ! -e "$inputs/go.tar.gz" &&
+                       -f "$inputs/research-vm-guest" &&
                        "$(cat "$inputs/source.tar")" == committed-source ]]
                     return
                 fi
@@ -177,7 +191,7 @@ STUB
                 [[ "$FAILURE" != tee || "$1" != *"/$FAILED_BOOT.log" ]]
             }
         """
-        cases = [("", "")] + [
+        cases = [("", ""), ("", "copy")] + [
             (mode, failure)
             for mode in ("supported", "unavailable")
             for failure in ("missing", "foreign", "duplicate", "timeout", "tee")
@@ -189,9 +203,12 @@ STUB
                     DOCKER_HOST="tcp://docker:2376", DOCKER_TLS_VERIFY="1",
                     DOCKER_CERT_PATH="/certs/client",
                 )
-                self.assertEqual(trace, ["supported", "unavailable"], result.stderr)
+                expected = ["toolchain-removed"]
+                if failure != "copy":
+                    expected += ["supported", "unavailable"]
+                self.assertEqual(trace, expected, result.stderr)
                 self.assertEqual(result.returncode == 0, not failure, result.stderr)
-                if failure:
+                if mode:
                     self.assertIn(f"Guest {mode} failed", result.stderr)
 
     def test_supported_guest_requires_both_full_test_runs(self):

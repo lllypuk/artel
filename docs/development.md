@@ -30,16 +30,19 @@ The pipeline runs for merge requests and pushes to `main`. On an MR branch,
 its pushes are checked by the MR pipeline. Both jobs run on untagged Linux amd64
 Docker runners. The Go job has 45 minutes. It lints all packages, checks formatting,
 builds the commands and runs normal and race tests for the packages outside the VM
-as an unprivileged user, including the filesystem permission tests.
+as an unprivileged user, including the filesystem permission tests. It verifies
+the SHA-256 digest of the official golangci-lint 2.16.0 release archive before
+installing the binary in the job container.
 To run that job locally with Go 1.27.5, golangci-lint 2.16.0, Git and a C compiler
 on PATH, use `CGO_ENABLED=1 GOTOOLCHAIN=local GOWORK=off bash .gitlab/ci/go`.
 
 The research VM job has 110 minutes. The runner must allow at least that much
 job time and already support the `docker:29-dind` service with its client
 certificates available to the job at `/certs/client`. The client connects over
-TLS at `tcp://docker:2376` and sends a build context with the committed source,
-Go 1.27.5, verified modules and guest init. The job and DinD can have separate
-filesystems. The Dockerfile and guest init are shared with GitHub CI.
+TLS at `tcp://docker:2376`. It copies Go from a stopped container created from
+the official `golang:1.27.5` image and sends a build context with that toolchain,
+the committed source, verified modules and guest init. The job and DinD can have
+separate filesystems. The Dockerfile and guest init are shared with GitHub CI.
 
 QEMU runs under TCG with two virtual CPUs and 4 GiB of guest RAM. The runner needs
 enough CPU, disk and memory for the kernel build and the guest. The first boot

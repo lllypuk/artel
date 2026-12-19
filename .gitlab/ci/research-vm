@@ -11,19 +11,27 @@ if [[ "${DOCKER_HOST:-}" != tcp://docker:2376 || "${DOCKER_TLS_VERIFY:-}" != 1 |
 fi
 
 work="$(mktemp -d)"
+toolchain_container=
 cleanup() {
+    local status=$?
+    if [[ -n "$toolchain_container" ]]; then
+        docker rm "$toolchain_container" >/dev/null || status=1
+    fi
     # Downloaded Go modules can contain read-only directories.
-    find "$work" -type d -exec chmod u+w {} +
-    rm -rf -- "$work"
+    find "$work" -type d -exec chmod u+w {} + || status=1
+    rm -rf -- "$work" || status=1
+    exit "$status"
 }
 trap cleanup EXIT
 
 inputs="$work/inputs"
 mkdir -p "$inputs/modules"
 go_version=1.27.5
-curl --fail --silent --show-error --location --retry 3 \
-    "https://go.dev/dl/go$go_version.linux-amd64.tar.gz" --output "$work/go.tar.gz"
-tar -xzf "$work/go.tar.gz" -C "$inputs"
+echo "Copying Go $go_version from the official Docker image"
+toolchain_container="$(docker create --platform linux/amd64 --network=none "golang:$go_version")"
+docker cp "$toolchain_container:/usr/local/go" "$inputs/go"
+docker rm "$toolchain_container" >/dev/null
+toolchain_container=
 export GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 GOMODCACHE="$inputs/modules"
 go="$inputs/go/bin/go"
 "$go" version
@@ -31,6 +39,7 @@ if [[ "$("$go" env GOVERSION GOOS GOARCH)" != "go$go_version"$'\nlinux\namd64' ]
     echo "Expected Go $go_version for linux/amd64" >&2
     exit 1
 fi
+echo "Downloading and verifying guest Go modules"
 "$go" mod download
 "$go" mod verify
 git diff --exit-code HEAD -- go.mod go.sum
@@ -38,6 +47,7 @@ git diff --exit-code HEAD -- go.mod go.sum
 cp .github/ci/research-vm-guest "$inputs/"
 git archive --format=tar HEAD > "$inputs/source.tar"
 image=artel-research-ci
+echo "Building the research VM image"
 docker build --platform linux/amd64 --file .github/ci/research-vm.Dockerfile --tag "$image" "$inputs"
 
 run_guest() {
