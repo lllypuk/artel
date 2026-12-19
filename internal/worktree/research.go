@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,6 +62,13 @@ type ResearchWorktree struct {
 	cleaned bool
 }
 
+type reservedResearchDir struct {
+	path   string
+	parent string
+	dev    string
+	ino    string
+}
+
 // PrepareResearchWorktree validates projectRoot, optional expectedRepoCommonDir,
 // and pinnedSHA, then creates a fresh ephemeral detached worktree under
 // <dataDir>.worktrees/.research/<uuid> without creating any Git branch.
@@ -114,54 +122,81 @@ func (m Manager) PrepareResearchWorktree(
 	if err := local.CheckNoSymlinks(wtPath); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnsafePath, err)
 	}
+	// Exclusively reserve an empty directory and record its (dev, ino) BEFORE
+	// invoking git worktree add so partial-failure cleanup always has positive
+	// ownership proof and never deletes a foreign same-UID directory.
+	reserved, err := reserveResearchDir(researchParent, wtPath)
+	if err != nil {
+		return nil, err
+	}
 	// Create without checking out files first so conditional includeIf rules
 	// targeting wtPath can be audited for external filters before materializing.
 	if _, _, err := gitRunResearchWrite(ctx, time.Minute, projectRoot,
 		"worktree", "add", "--no-checkout", "--detach", "--", wtPath, pinnedSHA); err != nil {
-		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
-		return nil, fmt.Errorf("%w: %w", ErrInvalidRepository, err)
+		return nil, joinPartialCleanupErr(fmt.Errorf("%w: %w", ErrInvalidRepository, err),
+			cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
 	}
 	if err := rejectUnsafeResearchGitFilters(ctx, wtPath); err != nil {
-		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
-		return nil, err
+		return nil, joinPartialCleanupErr(err,
+			cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
 	}
 	if _, _, err := gitRunResearchWrite(ctx, time.Minute, wtPath,
 		"checkout", "--force", "--detach", pinnedSHA); err != nil {
-		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
-		return nil, fmt.Errorf("%w: %w", ErrInvalidRepository, err)
+		return nil, joinPartialCleanupErr(fmt.Errorf("%w: %w", ErrInvalidRepository, err),
+			cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
 	}
-	wt, err := m.finalizeResearchWorktree(ctx, projectRoot, researchParent, repo, pinnedSHA, wtPath)
+	return m.finalizeResearchWorktree(ctx, projectRoot, repo, pinnedSHA, reserved)
+}
+
+func reserveResearchDir(researchParent, wtPath string) (reservedResearchDir, error) {
+	if err := os.Mkdir(wtPath, 0o700); err != nil {
+		return reservedResearchDir{}, fmt.Errorf("%w: cannot reserve research worktree directory: %w", ErrWorkspaceCollision, err)
+	}
+	dev, ino, err := statDevIno(wtPath, true)
 	if err != nil {
-		return nil, err
+		return reservedResearchDir{}, fmt.Errorf("%w: cannot capture reserved worktree identity: %w", ErrUnsafePath, err)
 	}
-	return wt, nil
+	return reservedResearchDir{
+		path:   wtPath,
+		parent: researchParent,
+		dev:    dev,
+		ino:    ino,
+	}, nil
+}
+
+func joinPartialCleanupErr(primary, cleanupErr error) error {
+	if cleanupErr == nil {
+		return primary
+	}
+	return errors.Join(primary, cleanupErr)
 }
 
 func (m Manager) finalizeResearchWorktree(
 	ctx context.Context,
-	projectRoot, researchParent string,
+	projectRoot string,
 	repo repoIdentity,
-	pinnedSHA, wtPath string,
+	pinnedSHA string,
+	reserved reservedResearchDir,
 ) (*ResearchWorktree, error) {
+	wtPath := reserved.path
+	wtDev, wtIno, err := statDevIno(wtPath, true)
+	if err != nil || wtDev != reserved.dev || wtIno != reserved.ino {
+		return nil, joinPartialCleanupErr(
+			fmt.Errorf("%w: reserved research worktree directory changed before finalize", ErrWorkspaceReplaced),
+			cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved),
+		)
+	}
 	wtGitDir, err := verifyDetachedWorktreeInternalGit(ctx, defaultGitTimeout, wtPath, repo.commonDir)
 	if err != nil {
-		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
-		return nil, err
+		return nil, joinPartialCleanupErr(err, cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
 	}
 	marker, err := createAdminMarker(wtGitDir)
 	if err != nil {
-		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
-		return nil, err
-	}
-	wtDev, wtIno, err := statDevIno(wtPath, true)
-	if err != nil {
-		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
-		return nil, err
+		return nil, joinPartialCleanupErr(err, cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
 	}
 	gfDev, gfIno, err := statDevIno(filepath.Join(wtPath, ".git"), false)
 	if err != nil {
-		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
-		return nil, err
+		return nil, joinPartialCleanupErr(err, cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
 	}
 	wt := &ResearchWorktree{
 		ProjectRoot:   projectRoot,
@@ -178,11 +213,7 @@ func (m Manager) finalizeResearchWorktree(
 	}
 	// Once identity is captured, only targeted wt.Cleanup may remove the checkout.
 	if err := wt.VerifyClean(ctx); err != nil {
-		cleanupErr := wt.Cleanup(ctx)
-		if cleanupErr != nil {
-			return nil, errors.Join(err, cleanupErr)
-		}
-		return nil, err
+		return nil, joinPartialCleanupErr(err, wt.Cleanup(ctx))
 	}
 	return wt, nil
 }
@@ -321,19 +352,24 @@ func (w *ResearchWorktree) Cleanup(ctx context.Context) error {
 	if err != nil {
 		errs = append(errs, err)
 	}
-	adminMatches, adminExists, err := w.verifyOwnedAdminForCleanup()
+	adminMatches, _, err := w.verifyOwnedAdminForCleanup()
 	if err != nil {
 		errs = append(errs, err)
 	}
 	if wtExists && wtMatches && adminMatches && w.repoMatchesForCleanup(cleanCtx) {
 		_, _, _ = gitRunResearchWrite(cleanCtx, 10*time.Second, w.ProjectRoot, "worktree", "remove", "--force", "--", w.Path)
 	}
-	if wtMatches {
+	// Re-verify ownership fresh after git worktree remove; never rely on stale checks.
+	if postWTMatches, postWTExists, postErr := w.verifyOwnedCheckoutForCleanup(); postErr != nil {
+		errs = append(errs, postErr)
+	} else if postWTExists && postWTMatches {
 		if err := removeOwnedTree(w.Path); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if adminExists && adminMatches {
+	if postAdminMatches, postAdminExists, postErr := w.verifyOwnedAdminForCleanup(); postErr != nil {
+		errs = append(errs, postErr)
+	} else if postAdminExists && postAdminMatches {
 		if err := removeOwnedTree(w.AdminGitDir); err != nil {
 			errs = append(errs, err)
 		}
@@ -444,30 +480,151 @@ func isOwnedNonSymlinkDir(path string) bool {
 	return ok && int64(st.Uid) == int64(os.Getuid())
 }
 
-func cleanupPartialResearchWorktree(projectRoot, researchParent, repoCommonDir, wtPath string) {
+func verifyReservedDirIdentity(reserved reservedResearchDir) (matches, exists bool, err error) {
+	if reserved.path == "" || reserved.parent == "" || filepath.Dir(reserved.path) != reserved.parent {
+		return false, true, fmt.Errorf("%w: invalid reserved research worktree path", ErrUnsafePath)
+	}
+	if err := local.CheckNoSymlinks(reserved.parent); err != nil {
+		return false, true, fmt.Errorf("%w: unsafe research worktree parent", ErrUnsafePath)
+	}
+	info, lerr := os.Lstat(reserved.path)
+	if errors.Is(lerr, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if lerr != nil {
+		return false, true, lerr
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, true, fmt.Errorf("%w: reserved research worktree path replaced", ErrWorkspaceReplaced)
+	}
+	dev, ino, serr := statDevIno(reserved.path, true)
+	if serr != nil || dev != reserved.dev || ino != reserved.ino {
+		return false, true, fmt.Errorf("%w: reserved research worktree identity mismatch", ErrWorkspaceReplaced)
+	}
+	return true, true, nil
+}
+
+func verifyGitDirBackpointerTarget(wtGitDir, wtPath string) error {
+	root, err := os.OpenRoot(wtGitDir)
+	if err != nil {
+		return fmt.Errorf("%w: cannot open worktree admin directory", ErrWorkspaceReplaced)
+	}
+	defer func() { _ = root.Close() }()
+	f, err := root.Open("gitdir")
+	if err != nil {
+		return fmt.Errorf("%w: missing worktree gitdir backpointer", ErrWorkspaceReplaced)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 {
+		return fmt.Errorf("%w: invalid worktree gitdir backpointer", ErrWorkspaceReplaced)
+	}
+	data, rerr := io.ReadAll(io.LimitReader(f, 8193))
+	if rerr != nil || len(data) > 8192 {
+		return fmt.Errorf("%w: unreadable worktree gitdir backpointer", ErrWorkspaceReplaced)
+	}
+	target := strings.TrimSuffix(string(data), "\n")
+	target = strings.TrimSuffix(target, "\r")
+	if target == "" || strings.ContainsRune(target, 0) {
+		return fmt.Errorf("%w: invalid worktree gitdir target", ErrWorkspaceReplaced)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(wtGitDir, target)
+	}
+	if filepath.Clean(target) != filepath.Join(wtPath, ".git") {
+		return fmt.Errorf("%w: worktree gitdir backpointer mismatch", ErrWorkspaceReplaced)
+	}
+	return nil
+}
+
+func resolveVerifiedPartialAdmin(ctx context.Context, wtPath, repoCommonDir string) (adminDir, dev, ino string) {
+	wtGitDir := resolveOwnedWorktreeAdminDir(ctx, wtPath, repoCommonDir)
+	if wtGitDir == "" || local.CheckNoSymlinks(wtGitDir) != nil || !isOwnedNonSymlinkDir(wtGitDir) {
+		return "", "", ""
+	}
+	if verifyGitDirBackpointer(wtGitDir, wtPath) != nil {
+		return "", "", ""
+	}
+	d, i, err := statDevIno(wtGitDir, true)
+	if err != nil {
+		return "", "", ""
+	}
+	return wtGitDir, d, i
+}
+
+func cleanupPartialResearchWorktree(projectRoot, repoCommonDir string, reserved reservedResearchDir) error {
 	cleanCtx, cancel := context.WithTimeout(context.Background(), researchCleanupTimeout)
 	defer cancel()
-	if wtPath == "" || researchParent == "" || filepath.Dir(wtPath) != researchParent {
-		return
+
+	wtMatches, wtExists, wtErr := verifyReservedDirIdentity(reserved)
+	if wtErr != nil {
+		return fmt.Errorf("%w: %w", ErrResearchCleanupFailed, wtErr)
 	}
-	if local.CheckNoSymlinks(researchParent) != nil || !isOwnedNonSymlinkDir(wtPath) {
-		return
+	if !wtExists || !wtMatches {
+		return nil
 	}
-	wtGitDir := resolveOwnedWorktreeAdminDir(cleanCtx, wtPath, repoCommonDir)
+
+	wtGitDir, adminDev, adminIno := resolveVerifiedPartialAdmin(cleanCtx, reserved.path, repoCommonDir)
 	if wtGitDir != "" {
-		if local.CheckNoSymlinks(wtGitDir) != nil || !isOwnedNonSymlinkDir(wtGitDir) || verifyGitDirBackpointer(wtGitDir, wtPath) != nil {
-			wtGitDir = ""
+		_, _, _ = gitRunResearchWrite(cleanCtx, 10*time.Second, projectRoot, "worktree", "remove", "--force", "--", reserved.path)
+	}
+
+	var errs []error
+	// Re-verify reserved checkout identity fresh after git worktree remove.
+	postMatches, postExists, postErr := verifyReservedDirIdentity(reserved)
+	if postErr != nil {
+		errs = append(errs, postErr)
+	} else if postExists && postMatches {
+		if err := os.RemoveAll(reserved.path); err != nil {
+			errs = append(errs, err)
 		}
 	}
+
 	if wtGitDir != "" {
-		_, _, _ = gitRunResearchWrite(cleanCtx, 10*time.Second, projectRoot, "worktree", "remove", "--force", "--", wtPath)
+		if err := removeVerifiedPartialAdmin(wtGitDir, repoCommonDir, reserved.path, adminDev, adminIno); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	if isOwnedNonSymlinkDir(wtPath) {
-		_ = os.RemoveAll(wtPath)
+	if err := ensurePathAbsent(reserved.path); err != nil {
+		errs = append(errs, err)
 	}
-	if wtGitDir != "" && isOwnedNonSymlinkDir(wtGitDir) && verifyGitDirBackpointer(wtGitDir, wtPath) == nil {
-		_ = os.RemoveAll(wtGitDir)
+	if wtGitDir != "" {
+		if err := ensurePathAbsent(wtGitDir); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%w: %w", ErrResearchCleanupFailed, errors.Join(errs...))
+	}
+	return nil
+}
+
+func removeVerifiedPartialAdmin(wtGitDir, repoCommonDir, wtPath, wantDev, wantIno string) error {
+	worktreesAdmin := filepath.Join(repoCommonDir, "worktrees")
+	if wtGitDir == worktreesAdmin || !within(worktreesAdmin, wtGitDir) {
+		return fmt.Errorf("%w: partial admin dir outside repository worktrees", ErrUnsafePath)
+	}
+	if err := local.CheckNoSymlinks(filepath.Dir(wtGitDir)); err != nil {
+		return fmt.Errorf("%w: unsafe partial admin parent", ErrUnsafePath)
+	}
+	info, err := os.Lstat(wtGitDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: partial admin dir replaced", ErrWorkspaceReplaced)
+	}
+	dev, ino, serr := statDevIno(wtGitDir, true)
+	if serr != nil || dev != wantDev || ino != wantIno {
+		return fmt.Errorf("%w: partial admin dir identity mismatch", ErrWorkspaceReplaced)
+	}
+	if err := verifyGitDirBackpointerTarget(wtGitDir, wtPath); err != nil {
+		return err
+	}
+	return os.RemoveAll(wtGitDir)
 }
 
 func rejectUnsafeResearchGitFilters(ctx context.Context, dir string) error {

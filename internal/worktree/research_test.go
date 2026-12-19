@@ -410,3 +410,131 @@ func TestResearchWorktreeRejectsUnsafeGitFilters(t *testing.T) {
 		}
 	})
 }
+
+func TestResearchWorktreePartialCleanupPreservesReplacedSameUIDDir(t *testing.T) {
+	t.Run("same_uid_replacement_dir_preserved_on_partial_failure", func(t *testing.T) {
+		f := newGitFixture(t)
+		_ = f.commitFile(f.repo, "a.txt", "v1\n", "first")
+		commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+		researchParent := filepath.Join(f.dataDir+".worktrees", researchWorktreesDirName)
+		if err := os.MkdirAll(researchParent, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wtPath := filepath.Join(researchParent, "partial-replaced")
+		reserved, err := reserveResearchDir(researchParent, wtPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Replace the reserved directory with an ordinary same-UID directory holding user data.
+		if err := os.Remove(wtPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(wtPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		userMarker := filepath.Join(wtPath, "user-files.txt")
+		if err := os.WriteFile(userMarker, []byte("keep-owner-data\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		err = cleanupPartialResearchWorktree(f.repo, commonDir, reserved)
+		if !errors.Is(err, ErrResearchCleanupFailed) || !errors.Is(err, ErrWorkspaceReplaced) {
+			t.Fatalf("expected ErrResearchCleanupFailed wrapping ErrWorkspaceReplaced, got %v", err)
+		}
+		// #nosec G304 -- Test reads its own temporary marker file.
+		if data, rerr := os.ReadFile(userMarker); rerr != nil || string(data) != "keep-owner-data\n" {
+			t.Fatalf("foreign same-UID directory data was deleted or altered: err=%v data=%q", rerr, data)
+		}
+	})
+
+	t.Run("owned_partial_worktree_cleaned_up_including_admin", func(t *testing.T) {
+		f := newGitFixture(t)
+		c1 := f.commitFile(f.repo, "a.txt", "v1\n", "first")
+		commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+		researchParent := filepath.Join(f.dataDir+".worktrees", researchWorktreesDirName)
+		if err := os.MkdirAll(researchParent, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wtPath := filepath.Join(researchParent, "partial-owned")
+		reserved, err := reserveResearchDir(researchParent, wtPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.git(f.repo, "worktree", "add", "--no-checkout", "--detach", "--", wtPath, c1)
+		adminDir := f.git(wtPath, "rev-parse", "--path-format=absolute", "--git-dir")
+
+		if err := cleanupPartialResearchWorktree(f.repo, commonDir, reserved); err != nil {
+			t.Fatalf("expected owned partial worktree cleanup to succeed, got %v", err)
+		}
+		if _, err := os.Lstat(wtPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("owned partial worktree path still exists: %v", err)
+		}
+		if _, err := os.Lstat(adminDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("owned partial admin dir still exists: %v", err)
+		}
+	})
+}
+
+func TestResearchWorktreePreparePartialFailurePreservesSwappedSameUIDDir(t *testing.T) {
+	f := newGitFixture(t)
+	c1 := f.commitFile(f.repo, "a.txt", "v1\n", "first")
+	commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shimDir := t.TempDir()
+	shim := filepath.Join(shimDir, "git")
+	swappedPathFile := filepath.Join(t.TempDir(), "swapped-path.txt")
+	// Intercept `checkout` inside the newly created detached worktree, swap
+	// that directory with a new same-UID directory containing a user marker,
+	// and fail checkout so PrepareResearchWorktree triggers partial cleanup.
+	script := fmt.Sprintf(`#!/bin/sh
+prev=""
+dir=""
+is_checkout=0
+for arg in "$@"; do
+	if [ "$prev" = "-C" ]; then
+		dir="$arg"
+	fi
+	if [ "$arg" = "checkout" ]; then
+		is_checkout=1
+	fi
+	prev="$arg"
+done
+if [ "$is_checkout" = "1" ] && [ -n "$dir" ]; then
+	rm -rf "$dir"
+	mkdir -m 0700 "$dir"
+	printf 'foreign-user-data\n' > "$dir/foreign-marker.txt"
+	printf '%%s' "$dir" > %q
+	exit 1
+fi
+exec %q "$@"
+`, swappedPathFile, realGit)
+	// #nosec G306 -- Temporary executable test shim in private t.TempDir().
+	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	_, err = f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1)
+	if !errors.Is(err, ErrInvalidRepository) || !errors.Is(err, ErrResearchCleanupFailed) || !errors.Is(err, ErrWorkspaceReplaced) {
+		t.Fatalf("expected joined primary + cleanup refusal error, got %v", err)
+	}
+	// #nosec G304 -- Test reads its own temporary path file.
+	swappedBytes, rerr := os.ReadFile(swappedPathFile)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	root, oerr := os.OpenRoot(string(swappedBytes))
+	if oerr != nil {
+		t.Fatalf("swapped foreign same-UID dir was not preserved: %v", oerr)
+	}
+	defer func() { _ = root.Close() }()
+	if data, merr := root.ReadFile("foreign-marker.txt"); merr != nil || string(data) != "foreign-user-data\n" {
+		t.Fatalf("swapped foreign same-UID dir marker was not preserved: err=%v data=%q", merr, data)
+	}
+}
