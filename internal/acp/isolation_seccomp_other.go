@@ -2,6 +2,9 @@
 
 package acp
 
-const researchSeccompAuditArch = 0
+const (
+	researchSeccompAuditArch = 0
+	researchSeccompX32Bit    = uint32(0)
+)
 
 var researchDeniedSyscalls []uint32

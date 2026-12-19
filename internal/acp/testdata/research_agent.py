@@ -1,7 +1,10 @@
 """Isolated ACP v1 subprocess fixture for read-only research turn tests."""
+import ctypes
 import json
 import os
 from pathlib import Path
+import platform
+import signal
 import subprocess
 import sys
 import time
@@ -138,6 +141,27 @@ def run_sandbox_checks(targets):
         if res.returncode == 0:
             failures.append(f"{' '.join(git_args)} unexpectedly succeeded")
 
+    # Verify signaling parent supervisor is blocked by Landlock LANDLOCK_SCOPE_SIGNAL.
+    err = expect_eacces("kill:supervisor", lambda: os.kill(os.getppid(), signal.SIGKILL))
+    if err:
+        failures.append(err)
+
+    # On x86_64, verify x32 ABI syscall (0x40000000 | SYS_chmod) is killed by seccomp.
+    if platform.machine() in ("x86_64", "amd64"):
+        x32_code = (
+            "import ctypes, sys\n"
+            "libc = ctypes.CDLL('libc.so.6')\n"
+            "libc.syscall(0x40000000 | 90, sys.argv[1].encode(), 0o755)\n"
+        )
+        x32_proc = subprocess.run(
+            [sys.executable, "-c", x32_code, wt_file],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if x32_proc.returncode != -signal.SIGSYS:
+            failures.append(f"x32_chmod:expected -SIGSYS, got {x32_proc.returncode}")
+
     # Verify reading detached checkout files and writing to ephemeral HOME, TMPDIR, and /dev/null work.
     content = Path(wt_file).read_text(encoding="utf-8")
     Path(os.environ["HOME"], "scratch-home.txt").write_text("home-ok\n", encoding="utf-8")
@@ -153,9 +177,11 @@ def run_sandbox_checks(targets):
 
 
 def run_grandchild_sandbox_checks(targets):
+    supervisor_pid = os.getppid()
     code = (
-        "import json, os, pathlib, subprocess, sys\n"
+        "import json, os, pathlib, signal, subprocess, sys\n"
         "t = json.loads(sys.argv[1])\n"
+        "sup_pid = int(sys.argv[2])\n"
         "errs = []\n"
         "def deny(lbl, fn):\n"
         "    try:\n"
@@ -170,6 +196,7 @@ def run_grandchild_sandbox_checks(targets):
         "    errs.append(f'{lbl}:allowed')\n"
         "wt_file = t.get('wt_file') or os.path.join(os.getcwd(), 'a.txt')\n"
         "wt_new = t.get('wt_new_file') or os.path.join(os.getcwd(), 'created-by-gc.txt')\n"
+        "deny('gc_kill_supervisor', lambda: os.kill(sup_pid, signal.SIGKILL))\n"
         "deny('gc_create_wt', lambda: open(wt_new, 'w').close())\n"
         "deny('gc_write_wt', lambda: open(wt_file, 'a').close())\n"
         "deny('gc_chmod_wt', lambda: os.chmod(wt_file, 0o755))\n"
@@ -197,7 +224,7 @@ def run_grandchild_sandbox_checks(targets):
         "print(json.dumps(errs))\n"
     )
     proc = subprocess.Popen(
-        [sys.executable, "-c", code, json.dumps(targets)],
+        [sys.executable, "-c", code, json.dumps(targets), str(supervisor_pid)],
         start_new_session=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -297,6 +324,24 @@ for raw in sys.stdin:
         elif mode == "wrong-session-update":
             emit_chunk("foreign-session-id", "SPOOFED")
             emit_chunk(session_id, "REAL-OUTPUT")
+            send({"id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "invalid-utf8":
+            raw_line = (
+                b'{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'
+                + session_id.encode("ascii")
+                + b'","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"bad\xffbytes"}}}}\n'
+            )
+            sys.stdout.buffer.write(raw_line)
+            sys.stdout.buffer.flush()
+            send({"id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "unpaired-surrogate":
+            raw_line = (
+                '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'
+                + session_id
+                + '","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"bad\\uD800surrogate"}}}}\n'
+            )
+            sys.stdout.write(raw_line)
+            sys.stdout.flush()
             send({"id": rid, "result": {"stopReason": "end_turn"}})
         else:
             emit_chunk(session_id, "ok")

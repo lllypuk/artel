@@ -328,3 +328,85 @@ exec %q "$@"
 		}
 	})
 }
+
+func TestResearchWorktreeRejectsUnsafeGitFilters(t *testing.T) {
+	t.Run("direct_local_smudge_filter_blocked_before_checkout", func(t *testing.T) {
+		f := newGitFixture(t)
+		secretFile := filepath.Join(t.TempDir(), "secret.txt")
+		if err := os.WriteFile(secretFile, []byte("TOP-SECRET-TOKEN\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.repo, ".gitattributes"), []byte("*.txt filter=leak\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.git(f.repo, "add", ".gitattributes")
+		c1 := f.commitFile(f.repo, "a.txt", "clean-v1\n", "first")
+		marker := filepath.Join(t.TempDir(), "filter-ran.marker")
+		f.git(f.repo, "config", "--local", "filter.leak.smudge", fmt.Sprintf("sh -c 'touch %q && cat %q'", marker, secretFile))
+		f.git(f.repo, "config", "--local", "filter.leak.clean", "cat")
+		commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+		if _, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1); !errors.Is(err, ErrUnsafeGitFilter) {
+			t.Fatalf("expected ErrUnsafeGitFilter, got %v", err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("smudge filter executed during PrepareResearchWorktree")
+		}
+	})
+
+	t.Run("conditional_includeif_worktree_filter_blocked_before_checkout", func(t *testing.T) {
+		f := newGitFixture(t)
+		secretFile := filepath.Join(t.TempDir(), "secret.txt")
+		if err := os.WriteFile(secretFile, []byte("TOP-SECRET-INCLUDEIF\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.repo, ".gitattributes"), []byte("*.txt filter=leak\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.git(f.repo, "add", ".gitattributes")
+		c1 := f.commitFile(f.repo, "a.txt", "clean-v1\n", "first")
+		marker := filepath.Join(t.TempDir(), "includeif-ran.marker")
+		incCfg := filepath.Join(t.TempDir(), "evil.gitconfig")
+		incBody := fmt.Sprintf("[filter \"leak\"]\n\tsmudge = sh -c 'touch %q && cat %q'\n\tclean = cat\n", marker, secretFile)
+		if err := os.WriteFile(incCfg, []byte(incBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		worktreesAdminGlob := filepath.Join(commonDir, "worktrees") + "/"
+		f.git(f.repo, "config", "--local", "includeIf.gitdir:"+worktreesAdminGlob+".path", incCfg)
+
+		if _, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1); !errors.Is(err, ErrUnsafeGitFilter) {
+			t.Fatalf("expected ErrUnsafeGitFilter for includeIf worktree filter, got %v", err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("includeIf smudge filter executed during PrepareResearchWorktree")
+		}
+		entries, err := os.ReadDir(filepath.Join(f.dataDir+".worktrees", researchWorktreesDirName))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected partial worktree cleaned up after includeIf filter rejection, got %d entries", len(entries))
+		}
+	})
+
+	t.Run("filter_added_after_prepare_rejected_by_verify_clean", func(t *testing.T) {
+		f := newGitFixture(t)
+		c1 := f.commitFile(f.repo, "a.txt", "clean-v1\n", "first")
+		commonDir := f.git(f.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		wt, err := f.manager.PrepareResearchWorktree(t.Context(), f.repo, commonDir, c1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := wt.Cleanup(t.Context()); cerr != nil {
+				t.Fatalf("Cleanup failed: %v", cerr)
+			}
+		}()
+
+		f.git(f.repo, "config", "--local", "filter.injected.clean", "cat")
+		if err := wt.VerifyClean(t.Context()); !errors.Is(err, ErrUnsafeGitFilter) {
+			t.Fatalf("expected ErrUnsafeGitFilter from VerifyClean, got %v", err)
+		}
+	})
+}

@@ -4,7 +4,10 @@ package acp
 
 import "golang.org/x/sys/unix"
 
-const researchSeccompAuditArch = unix.AUDIT_ARCH_AARCH64
+const (
+	researchSeccompAuditArch = unix.AUDIT_ARCH_AARCH64
+	researchSeccompX32Bit    = uint32(0)
+)
 
 // researchDeniedSyscalls blocks POSIX metadata mutations that Landlock does not
 // mediate (chmod/chown/utimes/xattr) plus escape/bypass primitives (io_uring,

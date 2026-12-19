@@ -250,13 +250,17 @@ func reapDescendants() {
 }
 
 func classifySupervisedSetupExit(obs *TurnObservation, result *error, statusRes pipeReadResult, ctxErr error) {
+	var st supervisedStatus
+	statusOK := statusRes.err == nil && json.Unmarshal(statusRes.data, &st) == nil
+	classifySupervisedSetupStatus(obs, result, st, statusOK, ctxErr)
+}
+
+func classifySupervisedSetupStatus(obs *TurnObservation, result *error, st supervisedStatus, statusOK bool, ctxErr error) {
 	obs.SetupRetryable = false
 	if ctxErr != nil || obs.PromptStarted || *result == nil {
 		obs.SetupMissingModelOption = false
 		return
 	}
-	var st supervisedStatus
-	statusOK := statusRes.err == nil && json.Unmarshal(statusRes.data, &st) == nil
 	if obs.SetupMissingModelOption {
 		if !statusOK || (!st.Signaled && st.ExitCode != 0) {
 			obs.SetupMissingModelOption = false

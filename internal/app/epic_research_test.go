@@ -14,6 +14,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/worktree"
 )
 
@@ -22,6 +23,7 @@ type researchFixture struct {
 	base        string
 	dataDir     string
 	repoDir     string
+	gitHome     string
 	commonDir   string
 	tokenFile   string
 	grantDir    string
@@ -49,11 +51,12 @@ func newResearchFixture(t *testing.T) *researchFixture {
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
 	repoDir := filepath.Join(base, "repo")
+	gitHome := filepath.Join(base, "git-home")
 	grantDir := filepath.Join(base, "grants")
 	profileHome := filepath.Join(base, "profile-home")
 	worktreesRoot := dataDir + ".worktrees"
 	siblingWT := filepath.Join(worktreesRoot, "sibling-req")
-	for _, d := range []string{dataDir, repoDir, grantDir, profileHome, worktreesRoot} {
+	for _, d := range []string{dataDir, repoDir, gitHome, grantDir, profileHome, worktreesRoot} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -77,6 +80,7 @@ func newResearchFixture(t *testing.T) *researchFixture {
 		base:        base,
 		dataDir:     dataDir,
 		repoDir:     repoDir,
+		gitHome:     gitHome,
 		tokenFile:   tokenFile,
 		grantDir:    grantDir,
 		profileHome: profileHome,
@@ -107,16 +111,38 @@ func newResearchFixture(t *testing.T) *researchFixture {
 	}
 
 	f.executor = &app.ResearchExecutor{
-		DataDir:        dataDir,
-		ForbiddenRoots: []string{tokenFile, grantDir, profileHome},
+		DataDir:                dataDir,
+		ForbiddenRoots:         []string{tokenFile, grantDir, profileHome},
+		PrivateReadDeniedPaths: []string{tokenFile, grantDir, profileHome},
 	}
 	return f
 }
 
+func isolatedAppTestGitEnv(gitHome string) []string {
+	env := make([]string, 0, len(os.Environ())+6)
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "HOME" || strings.HasPrefix(name, "GIT_") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env,
+		"HOME="+gitHome,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_NO_REPLACE_OBJECTS=1",
+	)
+}
+
 func (f *researchFixture) git(dir string, args ...string) string {
 	f.t.Helper()
+	fullArgs := append([]string{"-C", dir, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.DevNull}, args...)
 	// #nosec G204 -- Fixed local git executable for temporary test fixture.
-	cmd := exec.CommandContext(f.t.Context(), "git", append([]string{"-C", dir}, args...)...)
+	cmd := exec.CommandContext(f.t.Context(), "git", fullArgs...)
+	cmd.Env = isolatedAppTestGitEnv(f.gitHome)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		f.t.Fatalf("git %v failed: %v\n%s", args, err, out)
@@ -374,8 +400,10 @@ func TestResearchExecutorRejectsEmptyOutputAndCleanupFailure(t *testing.T) {
 	t.Run("cleanup_failure_withholds_result", func(t *testing.T) {
 		f := newResearchFixture(t)
 		var replacedRuntime string
+		cleanupCalls := 0
 		victim := t.TempDir()
 		restore := app.SetBeforeResearchCleanupForTest(func(_, runtimeRoot string) {
+			cleanupCalls++
 			replacedRuntime = runtimeRoot
 			_ = os.RemoveAll(runtimeRoot)
 			_ = os.Symlink(victim, runtimeRoot)
@@ -386,11 +414,126 @@ func TestResearchExecutorRejectsEmptyOutputAndCleanupFailure(t *testing.T) {
 		if !errors.Is(err, app.ErrResearchRuntimeCleanup) || outcome.Output != "" {
 			t.Fatalf("expected ErrResearchRuntimeCleanup with withheld output, got outcome=%+v err=%v", outcome, err)
 		}
+		if cleanupCalls != 1 {
+			t.Fatalf("expected exactly one cleanup attempt even on error, got %d", cleanupCalls)
+		}
 		if replacedRuntime != "" {
 			_ = os.Remove(replacedRuntime)
 		}
 		f.assertCleanResidualAndPreservedState()
 	})
+}
+
+func TestResearchExecutorDocumentedWiringWithSharedSystemBinaries(t *testing.T) {
+	f := newResearchFixture(t)
+	reviewCfgDir := filepath.Join(f.base, "review-cfg")
+	reviewHome := filepath.Join(f.base, "review-home")
+	devHome := filepath.Join(f.base, "dev-home")
+	reviewsRoot := app.ReviewsRoot(f.dataDir)
+	for _, d := range []string{reviewCfgDir, reviewHome, devHome, reviewsRoot} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(reviewCfgDir, "review.secret"), []byte("review-cfg-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an installed artelctl/revmux under /usr/bin AND a shared binary
+	// used as both Review.AgyBin and Coordinator.Command[0].
+	trueBin, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := local.Paths{DataDir: f.dataDir, TokenFile: f.tokenFile}
+	const instance = "instance-wiring-test"
+	acpCfg := acp.Config{
+		Artelctl: trueBin,
+		Projects: map[string]acp.Project{
+			"11111111-1111-4111-8111-111111111111": {
+				Coordinator: acp.Profile{
+					Command: []string{f.pythonBin, f.adapterPath, "probe-sandbox"},
+					Home:    f.profileHome,
+					Model:   "gpt-6.2-astra",
+					Level:   &acp.Level{ID: "reasoning_effort", Value: "high"},
+				},
+				Developer: acp.Profile{
+					Command: []string{f.pythonBin, f.adapterPath, "ok"},
+					Home:    devHome,
+					Model:   "gpt-6.2-astra",
+				},
+				Review: &acp.ReviewConfig{
+					Binary:    trueBin,
+					AgyBin:    f.pythonBin,
+					ConfigDir: reviewCfgDir,
+					Home:      reviewHome,
+				},
+			},
+		},
+	}
+
+	execWithWiring := &app.ResearchExecutor{
+		DataDir:                paths.DataDir,
+		ForbiddenRoots:         app.WorkspaceForbiddenRoots(paths, instance, acpCfg),
+		PrivateReadDeniedPaths: app.ResearchPrivateDeniedPaths(paths, instance, acpCfg),
+	}
+
+	targets := map[string]string{
+		"secret_file":        f.tokenFile,
+		"grant_file":         filepath.Join(reviewCfgDir, "review.secret"),
+		"sibling_file":       filepath.Join(f.siblingWT, "sibling-secret.txt"),
+		"data_file":          filepath.Join(f.dataDir, "artel.sqlite"),
+		"profile_home_file":  filepath.Join(f.profileHome, "profile.secret"),
+		"project_dirty_file": f.dirtyFile,
+		"repo_common_head":   filepath.Join(f.commonDir, "HEAD"),
+		"repo_common_config": filepath.Join(f.commonDir, "config"),
+	}
+	targetsJSON, err := json.Marshal(targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := f.request("probe-sandbox", string(targetsJSON))
+	outcome, err := execWithWiring.Run(t.Context(), req)
+	if err != nil {
+		t.Fatalf("documented wiring with /usr/bin and shared binary failed: %v", err)
+	}
+	var report struct {
+		Failures           []string `json:"failures"`
+		GrandchildFailures []string `json:"grandchild_failures"`
+	}
+	if err := json.Unmarshal([]byte(outcome.Output), &report); err != nil {
+		t.Fatalf("invalid probe JSON %q: %v", outcome.Output, err)
+	}
+	if len(report.Failures) > 0 || len(report.GrandchildFailures) > 0 {
+		t.Fatalf("private secrets exposed under documented wiring: %+v", report)
+	}
+
+	// Passing a sibling managed worktree via AllowedReadPaths must be rejected.
+	reqBadRead := f.request("ok")
+	reqBadRead.AllowedReadPaths = append(reqBadRead.AllowedReadPaths, f.siblingWT)
+	if badOut, badErr := execWithWiring.Run(t.Context(), reqBadRead); badErr == nil || badOut.Output != "" {
+		t.Fatalf("expected sibling worktree AllowedReadPaths rejection, got out=%+v err=%v", badOut, badErr)
+	}
+	f.assertCleanResidualAndPreservedState()
+}
+
+func TestResearchExecutorRejectsRepoGitFilterBeforeCheckout(t *testing.T) {
+	f := newResearchFixture(t)
+	if err := os.WriteFile(filepath.Join(f.repoDir, ".gitattributes"), []byte("*.txt filter=leak\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.repoDir, "add", ".gitattributes")
+	c3 := f.commitFile("filtered.txt", "clean\n", "add filter attr")
+	f.git(f.repoDir, "config", "--local", "filter.leak.smudge", "cat "+f.tokenFile)
+	f.git(f.repoDir, "config", "--local", "filter.leak.clean", "cat")
+
+	req := f.request("ok")
+	req.PinnedSHA = c3
+	outcome, err := f.executor.Run(t.Context(), req)
+	if !errors.Is(err, worktree.ErrUnsafeGitFilter) || outcome.Output != "" {
+		t.Fatalf("expected worktree.ErrUnsafeGitFilter, got outcome=%+v err=%v", outcome, err)
+	}
+	f.assertCleanResidualAndPreservedState()
 }
 
 func TestResearchExecutorRejectsLateCancelAndTurnDeadlineExpiry(t *testing.T) {
@@ -416,7 +559,9 @@ func TestResearchExecutorRejectsLateCancelAndTurnDeadlineExpiry(t *testing.T) {
 
 	t.Run("turn_deadline_expired_after_run_before_verify", func(t *testing.T) {
 		f := newResearchFixture(t)
+		runFnCalled := false
 		restore := app.SetRunResearchACPForTest(func(turnCtx context.Context, _ acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+			runFnCalled = true
 			<-turnCtx.Done()
 			stop := "end_turn"
 			return acp.ResearchTurnResult{
@@ -427,8 +572,11 @@ func TestResearchExecutorRejectsLateCancelAndTurnDeadlineExpiry(t *testing.T) {
 		defer restore()
 
 		req := f.request("ok")
-		req.Timeout = 150 * time.Millisecond
+		req.Timeout = 1500 * time.Millisecond
 		outcome, err := f.executor.Run(t.Context(), req)
+		if !runFnCalled {
+			t.Fatalf("expected turnCtx to expire after runFn started, not during preflight (err=%v)", err)
+		}
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected context.DeadlineExceeded when turnCtx expires before verify, got %v", err)
 		}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"uuid"
 
@@ -33,6 +34,11 @@ var (
 	// ErrResearchCleanupFailed reports that the temporary research worktree or
 	// its Git admin entry could not be safely removed.
 	ErrResearchCleanupFailed = errors.New("research worktree cleanup failed")
+
+	// ErrUnsafeGitFilter reports that the repository configures external Git
+	// clean/smudge/process filters that could execute arbitrary commands or leak
+	// host secrets during checkout or status inspection.
+	ErrUnsafeGitFilter = errors.New("repository configures unsafe external Git filters")
 )
 
 // ResearchWorktree represents one ephemeral, detached Git worktree pinned to a
@@ -88,6 +94,9 @@ func (m Manager) PrepareResearchWorktree(
 	if !commitOK {
 		return nil, fmt.Errorf("%w: pinned research commit unavailable", ErrInvalidRepository)
 	}
+	if err := rejectUnsafeResearchGitFilters(ctx, projectRoot); err != nil {
+		return nil, err
+	}
 	if err := local.EnsurePrivateDir(worktreesRoot); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnsafePath, err)
 	}
@@ -105,14 +114,24 @@ func (m Manager) PrepareResearchWorktree(
 	if err := local.CheckNoSymlinks(wtPath); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnsafePath, err)
 	}
-	if _, _, err := gitRunDelivery(ctx, time.Minute, projectRoot, "",
-		"worktree", "add", "--detach", "--", wtPath, pinnedSHA); err != nil {
-		cleanupPartialResearchWorktree(projectRoot, repo.commonDir, wtPath)
+	// Create without checking out files first so conditional includeIf rules
+	// targeting wtPath can be audited for external filters before materializing.
+	if _, _, err := gitRunResearchWrite(ctx, time.Minute, projectRoot,
+		"worktree", "add", "--no-checkout", "--detach", "--", wtPath, pinnedSHA); err != nil {
+		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
 		return nil, fmt.Errorf("%w: %w", ErrInvalidRepository, err)
 	}
-	wt, err := m.finalizeResearchWorktree(ctx, projectRoot, repo, pinnedSHA, wtPath)
+	if err := rejectUnsafeResearchGitFilters(ctx, wtPath); err != nil {
+		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
+		return nil, err
+	}
+	if _, _, err := gitRunResearchWrite(ctx, time.Minute, wtPath,
+		"checkout", "--force", "--detach", pinnedSHA); err != nil {
+		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRepository, err)
+	}
+	wt, err := m.finalizeResearchWorktree(ctx, projectRoot, researchParent, repo, pinnedSHA, wtPath)
 	if err != nil {
-		cleanupPartialResearchWorktree(projectRoot, repo.commonDir, wtPath)
 		return nil, err
 	}
 	return wt, nil
@@ -120,24 +139,28 @@ func (m Manager) PrepareResearchWorktree(
 
 func (m Manager) finalizeResearchWorktree(
 	ctx context.Context,
-	projectRoot string,
+	projectRoot, researchParent string,
 	repo repoIdentity,
 	pinnedSHA, wtPath string,
 ) (*ResearchWorktree, error) {
 	wtGitDir, err := verifyDetachedWorktreeInternalGit(ctx, defaultGitTimeout, wtPath, repo.commonDir)
 	if err != nil {
+		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
 		return nil, err
 	}
 	marker, err := createAdminMarker(wtGitDir)
 	if err != nil {
+		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
 		return nil, err
 	}
 	wtDev, wtIno, err := statDevIno(wtPath, true)
 	if err != nil {
+		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
 		return nil, err
 	}
 	gfDev, gfIno, err := statDevIno(filepath.Join(wtPath, ".git"), false)
 	if err != nil {
+		cleanupPartialResearchWorktree(projectRoot, researchParent, repo.commonDir, wtPath)
 		return nil, err
 	}
 	wt := &ResearchWorktree{
@@ -153,8 +176,12 @@ func (m Manager) finalizeResearchWorktree(
 		gitFileIno:    gfIno,
 		adminMarker:   marker,
 	}
+	// Once identity is captured, only targeted wt.Cleanup may remove the checkout.
 	if err := wt.VerifyClean(ctx); err != nil {
-		_ = wt.Cleanup(ctx)
+		cleanupErr := wt.Cleanup(ctx)
+		if cleanupErr != nil {
+			return nil, errors.Join(err, cleanupErr)
+		}
 		return nil, err
 	}
 	return wt, nil
@@ -177,6 +204,9 @@ func (w *ResearchWorktree) VerifyClean(ctx context.Context) error {
 		return err
 	}
 	if err := w.verifyDetachedHead(ctx); err != nil {
+		return err
+	}
+	if err := rejectUnsafeResearchGitFilters(ctx, w.Path); err != nil {
 		return err
 	}
 	return w.verifyStatusClean(ctx)
@@ -296,7 +326,7 @@ func (w *ResearchWorktree) Cleanup(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	if wtExists && wtMatches && adminMatches && w.repoMatchesForCleanup(cleanCtx) {
-		_, _, _ = gitRunDelivery(cleanCtx, 10*time.Second, w.ProjectRoot, "", "worktree", "remove", "--force", "--", w.Path)
+		_, _, _ = gitRunResearchWrite(cleanCtx, 10*time.Second, w.ProjectRoot, "worktree", "remove", "--force", "--", w.Path)
 	}
 	if wtMatches {
 		if err := removeOwnedTree(w.Path); err != nil {
@@ -405,25 +435,65 @@ func ensurePathAbsent(path string) error {
 	return fmt.Errorf("path still exists after cleanup: %s", filepath.Base(path))
 }
 
-func cleanupPartialResearchWorktree(projectRoot, repoCommonDir, wtPath string) {
+func isOwnedNonSymlinkDir(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int64(st.Uid) == int64(os.Getuid())
+}
+
+func cleanupPartialResearchWorktree(projectRoot, researchParent, repoCommonDir, wtPath string) {
 	cleanCtx, cancel := context.WithTimeout(context.Background(), researchCleanupTimeout)
 	defer cancel()
-	if wtPath == "" || local.CheckNoSymlinks(filepath.Dir(wtPath)) != nil {
+	if wtPath == "" || researchParent == "" || filepath.Dir(wtPath) != researchParent {
 		return
 	}
-	info, err := os.Lstat(wtPath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+	if local.CheckNoSymlinks(researchParent) != nil || !isOwnedNonSymlinkDir(wtPath) {
 		return
 	}
 	wtGitDir := resolveOwnedWorktreeAdminDir(cleanCtx, wtPath, repoCommonDir)
-	if wtGitDir != "" && verifyGitDirBackpointer(wtGitDir, wtPath) != nil {
-		wtGitDir = ""
+	if wtGitDir != "" {
+		if local.CheckNoSymlinks(wtGitDir) != nil || !isOwnedNonSymlinkDir(wtGitDir) || verifyGitDirBackpointer(wtGitDir, wtPath) != nil {
+			wtGitDir = ""
+		}
 	}
-	_, _, _ = gitRunDelivery(cleanCtx, 10*time.Second, projectRoot, "", "worktree", "remove", "--force", "--", wtPath)
-	_ = os.RemoveAll(wtPath)
-	if wtGitDir != "" && local.CheckNoSymlinks(wtGitDir) == nil {
+	if wtGitDir != "" {
+		_, _, _ = gitRunResearchWrite(cleanCtx, 10*time.Second, projectRoot, "worktree", "remove", "--force", "--", wtPath)
+	}
+	if isOwnedNonSymlinkDir(wtPath) {
+		_ = os.RemoveAll(wtPath)
+	}
+	if wtGitDir != "" && isOwnedNonSymlinkDir(wtGitDir) && verifyGitDirBackpointer(wtGitDir, wtPath) == nil {
 		_ = os.RemoveAll(wtGitDir)
 	}
+}
+
+func rejectUnsafeResearchGitFilters(ctx context.Context, dir string) error {
+	out, _, err := gitRunResearchRO(ctx, defaultGitTimeout, dir, "config", "--list", "-z")
+	if err != nil {
+		return gitFailure(err, fmt.Errorf("%w: cannot inspect repository Git config", ErrInvalidRepository))
+	}
+	for _, entry := range bytes.Split(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		key, val, _ := strings.Cut(string(entry), "\n")
+		lower := strings.ToLower(strings.TrimSpace(key))
+		if !strings.HasPrefix(lower, "filter.") || strings.TrimSpace(val) == "" {
+			continue
+		}
+		if strings.HasSuffix(lower, ".smudge") || strings.HasSuffix(lower, ".clean") || strings.HasSuffix(lower, ".process") {
+			return fmt.Errorf("%w: %w (%s)", ErrInvalidRepository, ErrUnsafeGitFilter, lower)
+		}
+	}
+	return nil
+}
+
+func gitRunResearchWrite(ctx context.Context, timeout time.Duration, dir string, args ...string) ([]byte, int, error) {
+	fullArgs := append([]string{"-c", "core.fsmonitor=false"}, args...)
+	return gitRunDelivery(ctx, timeout, dir, "", fullArgs...)
 }
 
 func verifyDetachedWorktreeInternalGit(ctx context.Context, timeout time.Duration, wtPath, repoCommonDir string) (string, error) {

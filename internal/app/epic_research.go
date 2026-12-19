@@ -58,15 +58,53 @@ var (
 // ordinary development turns remain unchanged; queue scheduling and proposal
 // persistence integrate by calling ResearchExecutor.Run.
 type ResearchExecutor struct {
-	DataDir        string
+	DataDir string
+	// ForbiddenRoots protects worktree and ephemeral runtime placement from
+	// overlapping daemon state, executables, or external roots (for example
+	// WorkspaceForbiddenRoots). It is NOT used to deny read access to shared
+	// executables under /usr.
 	ForbiddenRoots []string
-	CleanupLock    *os.File
+	// PrivateReadDeniedPaths lists private secret/state roots (for example
+	// ResearchPrivateDeniedPaths) that must never be readable by the isolated
+	// research process or its descendants.
+	PrivateReadDeniedPaths []string
+	CleanupLock            *os.File
 	// LockProject optionally serializes per-project Git worktree add/remove
 	// operations with an external project lock during queue integration.
 	LockProject func(ctx context.Context, projectRoot string) (unlock func(), err error)
 
 	mu    sync.Mutex
 	locks map[string]chan struct{}
+}
+
+// ResearchPrivateDeniedPaths returns the private credential, grant, database,
+// review-config, and role-home directories that an isolated research turn must
+// never read. Shared executables such as artelctl, revmux, or agy binaries are
+// intentionally excluded so installed or shared binaries remain runnable.
+func ResearchPrivateDeniedPaths(paths local.Paths, instance string, config acp.Config) []string {
+	grants := GrantDirectory(paths.DataDir, instance)
+	roots := make([]string, 0, 4+4*len(config.Projects))
+	for _, p := range []string{paths.DataDir, paths.TokenFile, grants, ReviewsRoot(paths.DataDir)} {
+		if p != "" {
+			roots = append(roots, p)
+		}
+	}
+	for _, proj := range config.Projects {
+		if proj.Coordinator.Home != "" {
+			roots = append(roots, proj.Coordinator.Home)
+		}
+		if proj.Developer.Home != "" {
+			roots = append(roots, proj.Developer.Home)
+		}
+		if proj.Review != nil {
+			for _, p := range []string{proj.Review.ConfigDir, proj.Review.Home} {
+				if p != "" {
+					roots = append(roots, p)
+				}
+			}
+		}
+	}
+	return roots
 }
 
 // ResearchRequest defines the inputs for one read-only coordinator research turn.
@@ -126,45 +164,47 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 
 	wt, err := e.prepareWorktreeLocked(turnCtx, req)
 	if err != nil {
-		return ResearchOutcome{Observation: acp.TurnObservation{FailureKind: acp.FailurePreflight}}, err
+		kind := acp.FailurePreflight
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
+			kind = acp.FailureTimeout
+		}
+		return ResearchOutcome{Observation: acp.TurnObservation{FailureKind: kind}}, err
 	}
 	rt, err := e.createEphemeralRuntime(wt)
 	if err != nil {
-		_ = e.cleanupWorktreeLocked(ctx, req.ProjectRoot, wt)
-		return ResearchOutcome{Observation: acp.TurnObservation{FailureKind: acp.FailurePreflight}}, err
+		cleanupErr := e.cleanupWorktreeLocked(ctx, req.ProjectRoot, wt)
+		return ResearchOutcome{Observation: acp.TurnObservation{FailureKind: acp.FailurePreflight}}, joinPrimaryAndCleanup(err, cleanupErr)
 	}
 
-	cleaned := false
+	var cleanupOnce sync.Once
+	var cleanupResult error
 	cleanupAll := func() error {
-		if cleaned {
-			return nil
-		}
-		if beforeCleanupHook != nil {
-			beforeCleanupHook(wt.Path, rt.root)
-		}
-		wtErr := e.cleanupWorktreeLocked(ctx, req.ProjectRoot, wt)
-		rtErr := rt.cleanup()
-		combined := errors.Join(wtErr, rtErr)
-		if combined == nil {
-			cleaned = true
-		}
-		return combined
+		cleanupOnce.Do(func() {
+			if beforeCleanupHook != nil {
+				beforeCleanupHook(wt.Path, rt.root)
+			}
+			wtErr := e.cleanupWorktreeLocked(ctx, req.ProjectRoot, wt)
+			rtErr := rt.cleanup()
+			cleanupResult = errors.Join(wtErr, rtErr)
+		})
+		return cleanupResult
 	}
 	defer func() { _ = cleanupAll() }()
 
 	acpTurn := acp.ResearchTurn{
-		Profile:          req.Profile,
-		Workspace:        wt.Path,
-		RepoCommonDir:    wt.RepoCommonDir,
-		ProjectRoot:      wt.ProjectRoot,
-		HomeDir:          rt.homeDir,
-		TempDir:          rt.tmpDir,
-		AllowedReadPaths: slices.Clone(req.AllowedReadPaths),
-		DeniedPaths:      e.deniedPaths(req.Profile.Home),
-		Prompt:           buildResearchPrompt(wt.BaseRevision, req.Prompt),
-		MaxOutputBytes:   req.MaxOutputBytes,
-		BeforePrompt:     req.BeforePrompt,
-		CleanupLock:      e.CleanupLock,
+		Profile:              req.Profile,
+		Workspace:            wt.Path,
+		RepoCommonDir:        wt.RepoCommonDir,
+		ProjectRoot:          wt.ProjectRoot,
+		ManagedWorktreesRoot: e.DataDir + ".worktrees",
+		HomeDir:              rt.homeDir,
+		TempDir:              rt.tmpDir,
+		AllowedReadPaths:     slices.Clone(req.AllowedReadPaths),
+		DeniedPaths:          e.deniedPaths(req.Profile.Home),
+		Prompt:               buildResearchPrompt(wt.BaseRevision, req.Prompt),
+		MaxOutputBytes:       req.MaxOutputBytes,
+		BeforePrompt:         req.BeforePrompt,
+		CleanupLock:          e.CleanupLock,
 	}
 
 	acpRes, turnErr := runFn(turnCtx, acpTurn)
@@ -387,9 +427,9 @@ func (r *ephemeralResearchRuntime) cleanup() error {
 }
 
 func (e *ResearchExecutor) deniedPaths(profileHome string) []string {
-	denied := make([]string, 0, len(e.ForbiddenRoots)+2)
+	denied := make([]string, 0, len(e.PrivateReadDeniedPaths)+2)
 	denied = append(denied, e.DataDir)
-	denied = append(denied, e.ForbiddenRoots...)
+	denied = append(denied, e.PrivateReadDeniedPaths...)
 	if profileHome != "" {
 		denied = append(denied, profileHome)
 	}

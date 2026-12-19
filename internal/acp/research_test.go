@@ -14,23 +14,52 @@ import (
 	"time"
 )
 
-func setupResearchGitRepo(t *testing.T) (repoDir, commonDir, wtDir, headSHA string) {
+func isolatedTestGitEnv(gitHome string) []string {
+	env := make([]string, 0, len(os.Environ())+6)
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "HOME" || strings.HasPrefix(name, "GIT_") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env,
+		"HOME="+gitHome,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_NO_REPLACE_OBJECTS=1",
+	)
+}
+
+func runIsolatedTestGit(t *testing.T, gitHome, dir string, args ...string) string {
+	t.Helper()
+	fullArgs := append([]string{"-C", dir, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.DevNull}, args...)
+	// #nosec G204 -- Fixed local git executable for temporary test fixture.
+	cmd := exec.CommandContext(t.Context(), "git", fullArgs...)
+	cmd.Env = isolatedTestGitEnv(gitHome)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func setupResearchGitRepo(t *testing.T) (repoDir, commonDir, wtDir, headSHA, gitHome string) {
 	t.Helper()
 	base := t.TempDir()
 	repoDir = filepath.Join(base, "repo")
 	wtDir = filepath.Join(base, "wt")
-	if err := os.Mkdir(repoDir, 0o700); err != nil {
-		t.Fatal(err)
+	gitHome = filepath.Join(base, "git-home")
+	for _, d := range []string{repoDir, gitHome} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	runGit := func(dir string, args ...string) string {
 		t.Helper()
-		// #nosec G204 -- Fixed local git executable for temporary test fixture.
-		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
+		return runIsolatedTestGit(t, gitHome, dir, args...)
 	}
 	runGit(repoDir, "init", "-q", "-b", "main")
 	runGit(repoDir, "config", "user.name", "Artel Test")
@@ -45,7 +74,7 @@ func setupResearchGitRepo(t *testing.T) (repoDir, commonDir, wtDir, headSHA stri
 	headSHA = runGit(repoDir, "rev-parse", "HEAD")
 	commonDir = runGit(repoDir, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	runGit(repoDir, "worktree", "add", "--detach", "-q", wtDir, headSHA)
-	return repoDir, commonDir, wtDir, headSHA
+	return repoDir, commonDir, wtDir, headSHA, gitHome
 }
 
 func researchAdapterScript(t *testing.T) (python, script string) {
@@ -62,10 +91,10 @@ func researchAdapterScript(t *testing.T) (python, script string) {
 	return python, script
 }
 
-func baseResearchTurn(t *testing.T, mode string, extraArgs ...string) (ResearchTurn, string, string) {
+func baseResearchTurn(t *testing.T, mode string, extraArgs ...string) (ResearchTurn, string, string, string) {
 	t.Helper()
 	python, script := researchAdapterScript(t)
-	repoDir, commonDir, wtDir, _ := setupResearchGitRepo(t)
+	repoDir, commonDir, wtDir, _, gitHome := setupResearchGitRepo(t)
 	runtimeRoot := t.TempDir()
 	homeDir := filepath.Join(runtimeRoot, "home")
 	tmpDir := filepath.Join(runtimeRoot, "tmp")
@@ -91,7 +120,7 @@ func baseResearchTurn(t *testing.T, mode string, extraArgs ...string) (ResearchT
 		AllowedReadPaths: []string{script},
 		Prompt:           "Read-only research turn",
 	}
-	return turn, repoDir, profileHome
+	return turn, repoDir, profileHome, gitHome
 }
 
 func TestRunResearchEnforcesOSWriteMetadataAndSecretIsolation(t *testing.T) {
@@ -111,25 +140,12 @@ func TestRunResearchEnforcesOSWriteMetadataAndSecretIsolation(t *testing.T) {
 		}
 	}
 
-	turn, repoDir, profileHome := baseResearchTurn(t, "probe-sandbox")
+	turn, repoDir, profileHome, gitHome := baseResearchTurn(t, "probe-sandbox")
 	// Add a sibling worktree so its admin entry under RepoCommonDir/worktrees is tested for read denial.
 	siblingWT := filepath.Join(t.TempDir(), "sibling-wt")
-	// #nosec G204 -- Fixed local git executable for temporary test fixture.
-	if out, err := exec.CommandContext(t.Context(), "git", "-C", repoDir, "worktree", "add", "--detach", "-q", siblingWT, "HEAD").CombinedOutput(); err != nil {
-		t.Fatalf("git worktree add sibling failed: %v\n%s", err, out)
-	}
-	// #nosec G204 -- Fixed local git executable for temporary test fixture.
-	wtAdminOut, err := exec.CommandContext(t.Context(), "git", "-C", turn.Workspace, "rev-parse", "--path-format=absolute", "--git-dir").CombinedOutput()
-	if err != nil {
-		t.Fatalf("git rev-parse --git-dir failed: %v\n%s", err, wtAdminOut)
-	}
-	wtAdminDir := strings.TrimSpace(string(wtAdminOut))
-	// #nosec G204 -- Fixed local git executable for temporary test fixture.
-	siblingAdminOut, err := exec.CommandContext(t.Context(), "git", "-C", siblingWT, "rev-parse", "--path-format=absolute", "--git-dir").CombinedOutput()
-	if err != nil {
-		t.Fatalf("git rev-parse sibling --git-dir failed: %v\n%s", err, siblingAdminOut)
-	}
-	siblingAdminDir := strings.TrimSpace(string(siblingAdminOut))
+	runIsolatedTestGit(t, gitHome, repoDir, "worktree", "add", "--detach", "-q", siblingWT, "HEAD")
+	wtAdminDir := runIsolatedTestGit(t, gitHome, turn.Workspace, "rev-parse", "--path-format=absolute", "--git-dir")
+	siblingAdminDir := runIsolatedTestGit(t, gitHome, siblingWT, "rev-parse", "--path-format=absolute", "--git-dir")
 
 	dirtyFile := filepath.Join(repoDir, "owner-dirty.txt")
 	if err := os.WriteFile(dirtyFile, []byte("uncommitted-secret\n"), 0o600); err != nil {
@@ -213,7 +229,7 @@ func TestRunResearchEnforcesOSWriteMetadataAndSecretIsolation(t *testing.T) {
 
 func TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable(t *testing.T) {
 	t.Run("preflight_probe_unavailable", func(t *testing.T) {
-		turn, _, _ := baseResearchTurn(t, "marker-if-spawned")
+		turn, _, _, _ := baseResearchTurn(t, "marker-if-spawned")
 		researchTestMu.Lock()
 		researchIsolationProbeHook = func() error { return ErrIsolationUnavailable }
 		researchTestMu.Unlock()
@@ -235,7 +251,7 @@ func TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable(t *testing.T)
 	})
 
 	t.Run("supervisor_isolation_enforcement_failure", func(t *testing.T) {
-		turn, _, _ := baseResearchTurn(t, "marker-if-spawned")
+		turn, _, _, _ := baseResearchTurn(t, "marker-if-spawned")
 		researchTestMu.Lock()
 		researchForceSupervisorErr = true
 		researchTestMu.Unlock()
@@ -257,7 +273,7 @@ func TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable(t *testing.T)
 	})
 
 	t.Run("overlapping_writable_and_protected_paths", func(t *testing.T) {
-		turn, _, _ := baseResearchTurn(t, "marker-if-spawned")
+		turn, _, _, _ := baseResearchTurn(t, "marker-if-spawned")
 		turn.HomeDir = turn.Workspace
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -266,11 +282,22 @@ func TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable(t *testing.T)
 			t.Fatalf("expected preflight overlap rejection, got res=%+v err=%v", res, err)
 		}
 	})
+
+	t.Run("workspace_overlapping_project_root", func(t *testing.T) {
+		turn, repoDir, _, _ := baseResearchTurn(t, "marker-if-spawned")
+		turn.Workspace = repoDir
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if err == nil || res.Observation.FailureKind != FailurePreflight {
+			t.Fatalf("expected preflight rejection when Workspace overlaps ProjectRoot, got res=%+v err=%v", res, err)
+		}
+	})
 }
 
 func TestRunResearchRejectsOptionalReadOverlaps(t *testing.T) {
 	t.Run("direct_ancestor_of_project_root", func(t *testing.T) {
-		turn, repoDir, _ := baseResearchTurn(t, "marker-if-spawned")
+		turn, repoDir, _, _ := baseResearchTurn(t, "marker-if-spawned")
 		ancestor := filepath.Dir(repoDir)
 		researchTestMu.Lock()
 		researchOptionalReadHook = func() []string { return []string{ancestor} }
@@ -293,7 +320,7 @@ func TestRunResearchRejectsOptionalReadOverlaps(t *testing.T) {
 	})
 
 	t.Run("optional_read_symlink_alias_to_project_ancestor", func(t *testing.T) {
-		turn, repoDir, _ := baseResearchTurn(t, "marker-if-spawned")
+		turn, repoDir, _, _ := baseResearchTurn(t, "marker-if-spawned")
 		aliasDir := t.TempDir()
 		alias := filepath.Join(aliasDir, "bin-alias")
 		if err := os.Symlink(filepath.Dir(repoDir), alias); err != nil {
@@ -320,7 +347,7 @@ func TestRunResearchRejectsOptionalReadOverlaps(t *testing.T) {
 	})
 
 	t.Run("optional_read_symlink_alias_to_denied_root", func(t *testing.T) {
-		turn, _, _ := baseResearchTurn(t, "marker-if-spawned")
+		turn, _, _, _ := baseResearchTurn(t, "marker-if-spawned")
 		secretDir := t.TempDir()
 		turn.DeniedPaths = []string{secretDir}
 		alias := filepath.Join(t.TempDir(), "etc-alias")
@@ -377,7 +404,7 @@ func TestRunResearchReapsSetsidDescendantsOnCancelAndEarlyExit(t *testing.T) {
 	}
 
 	t.Run("cancel_reaps_setsid_grandchild", func(t *testing.T) {
-		turn, _, _ := baseResearchTurn(t, "hang-setsid")
+		turn, _, _, _ := baseResearchTurn(t, "hang-setsid")
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		pidFile := filepath.Join(turn.TempDir, "pids.json")
@@ -405,7 +432,7 @@ func TestRunResearchReapsSetsidDescendantsOnCancelAndEarlyExit(t *testing.T) {
 	})
 
 	t.Run("early_exit_reaps_setsid_grandchild", func(t *testing.T) {
-		turn, _, _ := baseResearchTurn(t, "early-exit-setsid")
+		turn, _, _, _ := baseResearchTurn(t, "early-exit-setsid")
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		res, err := RunResearch(ctx, turn)
@@ -423,7 +450,7 @@ func TestRunResearchReapsSetsidDescendantsOnCancelAndEarlyExit(t *testing.T) {
 
 func TestRunResearchRejectsUnconfirmedReapingAndOutputViolations(t *testing.T) {
 	t.Run("missing_reap_receipt_fails_closed", func(t *testing.T) {
-		turn, _, _ := baseResearchTurn(t, "ok")
+		turn, _, _, _ := baseResearchTurn(t, "ok")
 		researchTestMu.Lock()
 		researchSkipReapReceipt = true
 		researchTestMu.Unlock()
@@ -436,13 +463,13 @@ func TestRunResearchRejectsUnconfirmedReapingAndOutputViolations(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		res, err := RunResearch(ctx, turn)
-		if !errors.Is(err, ErrCleanupPending) || res.Output != "" {
-			t.Fatalf("expected ErrCleanupPending with withheld output, got res=%+v err=%v", res, err)
+		if !errors.Is(err, ErrCleanupPending) || res.Output != "" || res.Observation.SetupRetryable || res.Observation.SetupMissingModelOption {
+			t.Fatalf("expected ErrCleanupPending with withheld output and cleared setup flags, got res=%+v err=%v", res, err)
 		}
 	})
 
 	t.Run("oversize_output_rejected", func(t *testing.T) {
-		turn, _, _ := baseResearchTurn(t, "oversize")
+		turn, _, _, _ := baseResearchTurn(t, "oversize")
 		turn.MaxOutputBytes = 128
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -453,7 +480,7 @@ func TestRunResearchRejectsUnconfirmedReapingAndOutputViolations(t *testing.T) {
 	})
 
 	t.Run("non_end_turn_withholds_output", func(t *testing.T) {
-		turn, _, _ := baseResearchTurn(t, "non-end-turn")
+		turn, _, _, _ := baseResearchTurn(t, "non-end-turn")
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		res, err := RunResearch(ctx, turn)
@@ -463,7 +490,7 @@ func TestRunResearchRejectsUnconfirmedReapingAndOutputViolations(t *testing.T) {
 	})
 
 	t.Run("ignores_foreign_session_chunks", func(t *testing.T) {
-		turn, _, _ := baseResearchTurn(t, "wrong-session-update")
+		turn, _, _, _ := baseResearchTurn(t, "wrong-session-update")
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		res, err := RunResearch(ctx, turn)
@@ -472,6 +499,67 @@ func TestRunResearchRejectsUnconfirmedReapingAndOutputViolations(t *testing.T) {
 		}
 		if res.Output != "REAL-OUTPUT" {
 			t.Fatalf("expected only own session chunk, got %q", res.Output)
+		}
+	})
+
+	t.Run("rejects_invalid_raw_utf8_chunk", func(t *testing.T) {
+		turn, _, _, _ := baseResearchTurn(t, "invalid-utf8")
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if !errors.Is(err, ErrInvalidResearchOutput) || res.Output != "" {
+			t.Fatalf("expected ErrInvalidResearchOutput on raw invalid UTF-8, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("rejects_unpaired_utf16_surrogate_chunk", func(t *testing.T) {
+		turn, _, _, _ := baseResearchTurn(t, "unpaired-surrogate")
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if !errors.Is(err, ErrInvalidResearchOutput) || res.Output != "" {
+			t.Fatalf("expected ErrInvalidResearchOutput on unpaired surrogate, got res=%+v err=%v", res, err)
+		}
+	})
+}
+
+func TestRunResearchBlocksManagedWorktreesRootExposure(t *testing.T) {
+	managedRoot := t.TempDir()
+	siblingDir := filepath.Join(managedRoot, "sibling-req")
+	if err := os.Mkdir(siblingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	siblingExec := filepath.Join(siblingDir, "exec.sh")
+	// #nosec G306 -- Temporary executable test fixture in private t.TempDir().
+	if err := os.WriteFile(siblingExec, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	execAlias := filepath.Join(t.TempDir(), "exec-alias")
+	if err := os.Symlink(siblingExec, execAlias); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("allowed_read_path_inside_managed_worktrees", func(t *testing.T) {
+		turn, _, _, _ := baseResearchTurn(t, "marker-if-spawned")
+		turn.ManagedWorktreesRoot = managedRoot
+		turn.AllowedReadPaths = append(turn.AllowedReadPaths, siblingDir)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if err == nil || res.Observation.FailureKind != FailurePreflight {
+			t.Fatalf("expected preflight rejection for AllowedReadPaths inside ManagedWorktreesRoot, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("command_symlink_into_managed_worktrees", func(t *testing.T) {
+		turn, _, _, _ := baseResearchTurn(t, "marker-if-spawned")
+		turn.ManagedWorktreesRoot = managedRoot
+		turn.Profile.Command = []string{execAlias}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if err == nil || res.Observation.FailureKind != FailurePreflight {
+			t.Fatalf("expected preflight rejection for command resolving into ManagedWorktreesRoot, got res=%+v err=%v", res, err)
 		}
 	})
 }

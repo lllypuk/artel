@@ -12,12 +12,16 @@ import (
 )
 
 const (
-	minLandlockABI = 3
+	// minLandlockABI requires ABI v6 for LANDLOCK_SCOPE_SIGNAL and
+	// LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET in addition to FS v1-v5 protections
+	// (including REFER, TRUNCATE, and IOCTL_DEV).
+	minLandlockABI = 6
 
-	landlockReadExecDir  = uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_READ_DIR)
-	landlockReadExecFile = uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_READ_FILE)
-	landlockReadOnlyFile = uint64(unix.LANDLOCK_ACCESS_FS_READ_FILE)
-	landlockDevNullFile  = uint64(unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_TRUNCATE)
+	landlockReadExecDir   = uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_READ_DIR)
+	landlockReadExecFile  = uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_READ_FILE)
+	landlockReadOnlyFile  = uint64(unix.LANDLOCK_ACCESS_FS_READ_FILE)
+	landlockDevNullFile   = uint64(unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_TRUNCATE)
+	landlockResearchScope = uint64(unix.LANDLOCK_SCOPE_SIGNAL | unix.LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET)
 
 	landlockWriteDir = uint64(
 		unix.LANDLOCK_ACCESS_FS_WRITE_FILE |
@@ -94,10 +98,11 @@ func probeSeccompFilterSupport() error {
 	return nil
 }
 
-// applyResearchIsolationOnCurrentThread locks the calling OS thread under
-// NO_NEW_PRIVS, strict Landlock read/write allow-list, and seccomp-BPF
-// metadata-mutation filter. Callers MUST invoke this on a dedicated
-// runtime.LockOSThread() goroutine and never unlock it.
+// applyResearchIsolationOnCurrentThread restricts the caller's already-pinned
+// OS thread under NO_NEW_PRIVS, strict Landlock read/write allow-list and
+// signal/abstract-socket scoping, and seccomp-BPF metadata-mutation/ABI filter.
+// The caller MUST pin the goroutine with runtime.LockOSThread() beforehand and
+// never unlock it so the restricted OS thread exits after spawning the adapter.
 func applyResearchIsolationOnCurrentThread(spec researchIsolationSpec) error {
 	if spec.ForceFail {
 		return ErrIsolationUnavailable
@@ -112,21 +117,21 @@ func applyResearchIsolationOnCurrentThread(spec researchIsolationSpec) error {
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return err
 	}
-	if err := applyLandlockRuleset(abi, spec); err != nil {
+	if err := applyLandlockRuleset(spec); err != nil {
 		return err
 	}
 	return applyResearchSeccompFilter()
 }
 
-func applyLandlockRuleset(abi int, spec researchIsolationSpec) error {
-	handled := landlockHandledBaseFS
-	if abi >= 5 {
-		handled |= unix.LANDLOCK_ACCESS_FS_IOCTL_DEV
+func applyLandlockRuleset(spec researchIsolationSpec) error {
+	handled := landlockHandledBaseFS | unix.LANDLOCK_ACCESS_FS_IOCTL_DEV
+	attr := unix.LandlockRulesetAttr{
+		Handled_access_fs: handled,
+		Scoped:            landlockResearchScope,
 	}
-	attr := unix.LandlockRulesetAttr{Handled_access_fs: handled}
-	// Pass only the ABI-v1..v3 prefix size (8 bytes) when ABI < 4, or full
-	// Handled_access_fs field size (8 bytes) since we only populate Handled_access_fs.
-	attrSize := unsafe.Sizeof(attr.Handled_access_fs)
+	// Pass the ABI-v6 prefix size covering Handled_access_fs, Handled_access_net,
+	// and Scoped (24 bytes) so kernels on ABI v6..v11+ accept it cleanly.
+	attrSize := unsafe.Offsetof(attr.Scoped) + unsafe.Sizeof(attr.Scoped)
 	r1, _, errno := unix.Syscall(
 		unix.SYS_LANDLOCK_CREATE_RULESET,
 		uintptr(unsafe.Pointer(&attr)), // #nosec G103 -- Kernel syscall interface requires pointer to attr struct.
@@ -250,7 +255,7 @@ func applyResearchSeccompFilter() error {
 
 func buildResearchSeccompBPF() []unix.SockFilter {
 	n := len(researchDeniedSyscalls)
-	insns := make([]unix.SockFilter, 0, n+6)
+	insns := make([]unix.SockFilter, 0, n+8)
 	// Verify architecture to prevent compat-ABI syscall bypass.
 	insns = append(insns,
 		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataOffsetArch},
@@ -258,6 +263,13 @@ func buildResearchSeccompBPF() []unix.SockFilter {
 		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_KILL_PROCESS},
 		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataOffsetNr},
 	)
+	if researchSeccompX32Bit != 0 {
+		// Reject x32 ABI syscalls (nr >= __X32_SYSCALL_BIT) before native nr checks.
+		insns = append(insns,
+			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JGE | unix.BPF_K, Jt: 0, Jf: 1, K: researchSeccompX32Bit},
+			unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_KILL_PROCESS},
+		)
+	}
 	for i, nr := range researchDeniedSyscalls {
 		// Jump past remaining checks + ALLOW to DENY.
 		jt := uint8(n - i) // #nosec G115 -- Denied syscall count is small and fixed.

@@ -41,6 +41,10 @@ var (
 	// ErrOutputTooLarge reports that the adapter emitted more research output
 	// text than the configured byte cap.
 	ErrOutputTooLarge = errors.New("ACP research output exceeded byte limit")
+
+	// ErrInvalidResearchOutput reports that an adapter research output chunk
+	// contained invalid UTF-8 bytes or an unpaired UTF-16 surrogate escape.
+	ErrInvalidResearchOutput = errors.New("ACP research output contained invalid UTF-8")
 )
 
 var (
@@ -55,18 +59,19 @@ var (
 // temporary detached worktree with clean ephemeral HOME/TMPDIR and OS-level
 // read/write/metadata restriction.
 type ResearchTurn struct {
-	Profile          Profile
-	Workspace        string
-	RepoCommonDir    string
-	ProjectRoot      string
-	HomeDir          string
-	TempDir          string
-	AllowedReadPaths []string
-	DeniedPaths      []string
-	Prompt           string
-	MaxOutputBytes   int
-	BeforePrompt     func(sessionID string, info SessionInfo) error
-	CleanupLock      *os.File
+	Profile              Profile
+	Workspace            string
+	RepoCommonDir        string
+	ProjectRoot          string
+	ManagedWorktreesRoot string
+	HomeDir              string
+	TempDir              string
+	AllowedReadPaths     []string
+	DeniedPaths          []string
+	Prompt               string
+	MaxOutputBytes       int
+	BeforePrompt         func(sessionID string, info SessionInfo) error
+	CleanupLock          *os.File
 }
 
 // ResearchTurnResult holds the verified ACP observation and bounded text output
@@ -189,6 +194,11 @@ func buildResearchIsolationSpec(t ResearchTurn) (researchIsolationSpec, error) {
 			return researchIsolationSpec{}, err
 		}
 	}
+	if t.ManagedWorktreesRoot != "" {
+		if err := validateCanonicalDir(t.ManagedWorktreesRoot); err != nil {
+			return researchIsolationSpec{}, err
+		}
+	}
 	denied, err := normalizeDeniedPaths(t)
 	if err != nil {
 		return researchIsolationSpec{}, err
@@ -238,10 +248,13 @@ func resolveOptionalReadPaths(t ResearchTurn, denied []string) ([]string, error)
 	if optHook != nil {
 		candidates = optHook()
 	}
-	blocked := make([]string, 0, len(denied)+5)
+	blocked := make([]string, 0, len(denied)+6)
 	blocked = append(blocked, t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir)
 	if t.ProjectRoot != "" {
 		blocked = append(blocked, t.ProjectRoot)
+	}
+	if t.ManagedWorktreesRoot != "" {
+		blocked = append(blocked, t.ManagedWorktreesRoot)
 	}
 	blocked = append(blocked, denied...)
 
@@ -336,6 +349,9 @@ func validateResearchPathBoundaries(t ResearchTurn, denied []string) error {
 	if acpPathsOverlap(t.Workspace, t.RepoCommonDir) {
 		return errors.New("research worktree must be disjoint from git common-dir")
 	}
+	if t.ProjectRoot != "" && acpPathsOverlap(t.Workspace, t.ProjectRoot) {
+		return errors.New("research worktree must be disjoint from project root")
+	}
 	return nil
 }
 
@@ -355,6 +371,9 @@ func resolveResearchExecutable(cmdPath string, t ResearchTurn, denied []string) 
 	if t.ProjectRoot != "" {
 		blocked = append(blocked, t.ProjectRoot)
 	}
+	if t.ManagedWorktreesRoot != "" {
+		blocked = append(blocked, t.ManagedWorktreesRoot)
+	}
 	if overlapsAnyPath(cmdPath, blocked) || overlapsAnyPath(resolved, blocked) {
 		return "", errors.New("research adapter executable overlaps repository or protected path")
 	}
@@ -365,6 +384,9 @@ func validateExtraReadPaths(t ResearchTurn, denied []string) (dirs, files []stri
 	blocked := append([]string{t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir}, denied...)
 	if t.ProjectRoot != "" {
 		blocked = append(blocked, t.ProjectRoot)
+	}
+	if t.ManagedWorktreesRoot != "" {
+		blocked = append(blocked, t.ManagedWorktreesRoot)
 	}
 	for _, p := range t.AllowedReadPaths {
 		if p == "" {
@@ -426,29 +448,99 @@ func overlapsAnyPath(target string, list []string) bool {
 	return false
 }
 
-func parseAgentMessageChunk(params json.RawMessage, expectedSession string) (string, bool) {
+func parseAgentMessageChunk(params json.RawMessage, expectedSession string) (string, bool, error) {
 	if len(bytes.TrimSpace(params)) == 0 || expectedSession == "" {
-		return "", false
+		return "", false, nil
 	}
 	var payload struct {
 		SessionID string `json:"sessionId"`
 		Update    struct {
 			SessionUpdate string `json:"sessionUpdate"`
 			Content       struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type string          `json:"type"`
+				Text json.RawMessage `json:"text"`
 			} `json:"content"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(params, &payload) != nil {
-		return "", false
+		return "", false, nil
 	}
 	if payload.SessionID != expectedSession ||
 		payload.Update.SessionUpdate != "agent_message_chunk" ||
 		payload.Update.Content.Type != "text" {
-		return "", false
+		return "", false, nil
 	}
-	return payload.Update.Content.Text, true
+	rawText := bytes.TrimSpace(payload.Update.Content.Text)
+	if len(rawText) < 2 || rawText[0] != '"' || rawText[len(rawText)-1] != '"' {
+		return "", false, ErrInvalidResearchOutput
+	}
+	if !utf8.Valid(rawText) || hasUnpairedJSONSurrogate(rawText) {
+		return "", false, ErrInvalidResearchOutput
+	}
+	var text string
+	if json.Unmarshal(rawText, &text) != nil {
+		return "", false, ErrInvalidResearchOutput
+	}
+	return text, true, nil
+}
+
+func hasUnpairedJSONSurrogate(raw []byte) bool {
+	for i := 1; i+1 < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(raw)-1 {
+			return true
+		}
+		if raw[i+1] != 'u' {
+			i++
+			continue
+		}
+		if i+6 > len(raw)-1 {
+			return true
+		}
+		code, ok := parseHex4(raw[i+2 : i+6])
+		if !ok {
+			return true
+		}
+		switch {
+		case code >= 0xDC00 && code <= 0xDFFF:
+			return true
+		case code >= 0xD800 && code <= 0xDBFF:
+			if i+12 > len(raw)-1 || raw[i+6] != '\\' || raw[i+7] != 'u' {
+				return true
+			}
+			low, lowOK := parseHex4(raw[i+8 : i+12])
+			if !lowOK || low < 0xDC00 || low > 0xDFFF {
+				return true
+			}
+			i += 11
+		default:
+			i += 5
+		}
+	}
+	return false
+}
+
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var v uint16
+	for _, c := range b {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 func researchSupervisorEntrypoint() {
@@ -502,33 +594,54 @@ func researchSupervisorEntrypoint() {
 	os.Exit(0)
 }
 
+type researchSpawnResult struct {
+	proc     *os.Process
+	exitCode int
+}
+
 func spawnIsolatedResearchAdapter(command []string, spec researchIsolationSpec) (*os.Process, int) {
-	type spawnResult struct {
-		proc     *os.Process
-		exitCode int
-	}
-	ch := make(chan spawnResult, 1)
-	go func() {
-		// Pin this goroutine to a dedicated OS thread and intentionally never
-		// call UnlockOSThread so the Go runtime discards this restricted thread
-		// once spawn returns, keeping the supervisor's main thread unrestricted.
+	spawnOnNonLeaderThread := func() researchSpawnResult {
+		// Pin this goroutine to a non-leader OS thread (TID != PID) and
+		// intentionally never call UnlockOSThread so the Go runtime discards
+		// this restricted thread once spawn returns. Keeping the supervisor's
+		// thread group leader (TID == PID) outside the child's Landlock domain
+		// ensures LANDLOCK_SCOPE_SIGNAL blocks child signals to the supervisor.
 		runtime.LockOSThread()
-		if err := applyResearchIsolationOnCurrentThread(spec); err != nil {
-			ch <- spawnResult{exitCode: researchSupervisorIsolationExitCode}
-			return
+		if unix.Gettid() == os.Getpid() {
+			defer runtime.UnlockOSThread()
+			inner := make(chan researchSpawnResult, 1)
+			go func() {
+				runtime.LockOSThread()
+				if unix.Gettid() == os.Getpid() {
+					inner <- researchSpawnResult{exitCode: researchSupervisorIsolationExitCode}
+					return
+				}
+				inner <- startIsolatedProcessOnCurrentThread(command, spec)
+			}()
+			return <-inner
 		}
-		proc, err := os.StartProcess(command[0], command, &os.ProcAttr{
-			Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
-			Sys:   &unix.SysProcAttr{Setpgid: true},
-		})
-		if err != nil {
-			ch <- spawnResult{exitCode: 127}
-			return
-		}
-		ch <- spawnResult{proc: proc}
+		return startIsolatedProcessOnCurrentThread(command, spec)
+	}
+	ch := make(chan researchSpawnResult, 1)
+	go func() {
+		ch <- spawnOnNonLeaderThread()
 	}()
 	res := <-ch
 	return res.proc, res.exitCode
+}
+
+func startIsolatedProcessOnCurrentThread(command []string, spec researchIsolationSpec) researchSpawnResult {
+	if err := applyResearchIsolationOnCurrentThread(spec); err != nil {
+		return researchSpawnResult{exitCode: researchSupervisorIsolationExitCode}
+	}
+	proc, err := os.StartProcess(command[0], command, &os.ProcAttr{
+		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+		Sys:   &unix.SysProcAttr{Setpgid: true},
+	})
+	if err != nil {
+		return researchSpawnResult{exitCode: 127}
+	}
+	return researchSpawnResult{proc: proc}
 }
 
 func runSupervisedResearch(ctx context.Context, t ResearchTurn, spec researchIsolationSpec, maxOutput int) (res ResearchTurnResult, result error) {
@@ -632,44 +745,15 @@ func finalizeResearchSupervisorWait(
 	go func() { done <- cmd.Wait() }()
 
 	reaped := false
-	var statusRes pipeReadResult
 	select {
 	case err := <-done:
-		var exit *exec.ExitError
-		switch {
-		case errors.As(err, &exit):
-			res.Observation.SetupRetryable = false
-			switch exit.ExitCode() {
-			case researchSupervisorIsolationExitCode:
-				res.Observation.FailureKind = FailurePreflight
-				*result = ErrIsolationUnavailable
-			case 126:
-				res.Observation.FailureKind = FailureSpawn
-				*result = errors.New("kernel support for ACP process supervision unavailable")
-			case 127:
-				res.Observation.FailureKind = FailureSpawn
-				*result = errors.New("configured ACP command unavailable")
-			default:
-				*result = ErrCleanupPending
-			}
-		case err != nil:
-			res.Observation.SetupRetryable = false
-			*result = ErrCleanupPending
-		default:
-			statusRes = <-statusCh
-			var st researchSupervisedStatus
-			if statusRes.err == nil && !statusRes.truncated && json.Unmarshal(statusRes.data, &st) == nil && st.DescendantsReaped {
-				reaped = true
-				baseStatus, _ := json.Marshal(supervisedStatus{ExitCode: st.ExitCode, Signaled: st.Signaled})
-				classifySupervisedSetupExit(&res.Observation, result, pipeReadResult{data: baseStatus}, ctxErr)
-			} else {
-				res.Observation.SetupRetryable = false
-				*result = ErrCleanupPending
-			}
-		}
+		reaped = applyResearchSupervisorWaitOutcome(err, statusCh, ctxErr, res, result)
 	case <-time.After(cleanupTimeout):
-		res.Observation.SetupRetryable = false
 		*result = ErrCleanupPending
+	}
+	if !reaped {
+		res.Observation.SetupRetryable = false
+		res.Observation.SetupMissingModelOption = false
 	}
 	if ctxErr != nil {
 		res.Observation.SetupRetryable = false
@@ -686,4 +770,42 @@ func finalizeResearchSupervisorWait(
 	if !reaped || *result != nil {
 		res.Output = ""
 	}
+}
+
+func applyResearchSupervisorWaitOutcome(
+	err error,
+	statusCh <-chan pipeReadResult,
+	ctxErr error,
+	res *ResearchTurnResult,
+	result *error,
+) bool {
+	var exit *exec.ExitError
+	switch {
+	case errors.As(err, &exit):
+		switch exit.ExitCode() {
+		case researchSupervisorIsolationExitCode:
+			res.Observation.FailureKind = FailurePreflight
+			*result = ErrIsolationUnavailable
+		case 126:
+			res.Observation.FailureKind = FailureSpawn
+			*result = errors.New("kernel support for ACP process supervision unavailable")
+		case 127:
+			res.Observation.FailureKind = FailureSpawn
+			*result = errors.New("configured ACP command unavailable")
+		default:
+			*result = ErrCleanupPending
+		}
+		return false
+	case err != nil:
+		*result = ErrCleanupPending
+		return false
+	}
+	statusRes := <-statusCh
+	var st researchSupervisedStatus
+	if statusRes.err != nil || statusRes.truncated || json.Unmarshal(statusRes.data, &st) != nil || !st.DescendantsReaped {
+		*result = ErrCleanupPending
+		return false
+	}
+	classifySupervisedSetupStatus(&res.Observation, result, supervisedStatus{ExitCode: st.ExitCode, Signaled: st.Signaled}, true, ctxErr)
+	return true
 }

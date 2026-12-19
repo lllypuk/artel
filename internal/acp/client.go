@@ -108,7 +108,11 @@ func (c *rpc) incoming(f frame) error {
 				}
 			}
 			if c.captureOutput && c.method == "session/prompt" {
-				if chunk, ok := parseAgentMessageChunk(f.Params, c.sessionID); ok {
+				chunk, ok, chunkErr := parseAgentMessageChunk(f.Params, c.sessionID)
+				if chunkErr != nil {
+					return chunkErr
+				}
+				if ok {
 					if c.maxOutputBytes > 0 && c.outputBuf.Len()+len(chunk) > c.maxOutputBytes {
 						return ErrOutputTooLarge
 					}

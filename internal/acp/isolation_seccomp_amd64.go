@@ -4,7 +4,13 @@ package acp
 
 import "golang.org/x/sys/unix"
 
-const researchSeccompAuditArch = unix.AUDIT_ARCH_X86_64
+const (
+	researchSeccompAuditArch = unix.AUDIT_ARCH_X86_64
+	// researchSeccompX32Bit is __X32_SYSCALL_BIT on Linux x86_64. Syscall
+	// numbers with this bit set invoke the x32 ABI and must be rejected before
+	// comparing against native x86_64 syscall numbers.
+	researchSeccompX32Bit = uint32(0x40000000)
+)
 
 // researchDeniedSyscalls blocks POSIX metadata mutations that Landlock does not
 // mediate (chmod/chown/utimes/xattr) plus escape/bypass primitives (io_uring,
