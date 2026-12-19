@@ -339,7 +339,7 @@ func (e *ResearchExecutor) cleanupWorktreeLocked(ctx context.Context, projectRoo
 		defer e.pendingCleanups.Done()
 		unlock, err := e.lockProject(cleanCtx, projectRoot)
 		if err != nil {
-			done <- fmt.Errorf("%w: could not acquire project lock for cleanup: %w", worktree.ErrResearchCleanupFailed, err)
+			done <- wt.AbandonCleanup(fmt.Errorf("%w: could not acquire project lock for cleanup: %w", worktree.ErrResearchCleanupFailed, err))
 			return
 		}
 		close(lockAcquired)

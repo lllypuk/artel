@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+umask 022
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+ip link set lo up
+cd /work/source
+
+mode="$(sed -n 's/.* artel_ci=\([^ ]*\).*/\1/p' /proc/cmdline)"
+ci_go() {
+    setpriv --reuid=2000 --regid=2000 --clear-groups env -i \
+        PATH=/usr/local/go/bin:/usr/bin:/bin HOME=/work/home \
+        GOCACHE=/work/cache GOMODCACHE=/work/modules TMPDIR=/work/tmp \
+        GOTOOLCHAIN=local GOPROXY=off GOWORK=off GOFLAGS=-buildvcs=false CGO_ENABLED=1 \
+        ARTEL_CI_NO_LANDLOCK="$no_landlock" go "$@"
+}
+
+uname -r
+# Query the real x86-64 landlock_create_ruleset syscall with VERSION.
+python3 - "$mode" <<'PY'
+import ctypes
+import os
+import sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+abi = libc.syscall(444, ctypes.c_void_p(), ctypes.c_size_t(0), ctypes.c_uint(1))
+detail = f"ABI {abi}" if abi >= 0 else os.strerror(ctypes.get_errno())
+print(f"Landlock {detail}", flush=True)
+if sys.argv[1] == "supported" and abi < 9:
+    sys.exit("guest requires Landlock ABI >= 9")
+if sys.argv[1] == "unavailable" and abi >= 0:
+    sys.exit("fail-closed guest must boot with Landlock disabled")
+PY
+
+case "$mode" in
+    supported)
+        no_landlock=0
+        # app tests build artelctl themselves. Warm its build cache before running.
+        ci_go build -o /work/tmp/artelctl ./cmd/artelctl
+        failed=0
+        # TCG is slower on the full race suite. Per-scenario deadlines still apply.
+        ci_go test -count=1 -timeout=20m ./internal/acp ./internal/app || failed=1
+        ci_go test -race -count=1 -timeout=20m ./internal/acp ./internal/app || failed=1
+        test "$failed" -eq 0
+        ;;
+    unavailable)
+        no_landlock=1
+        ci_go test -v -count=1 ./internal/acp \
+            -run '^TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable$/^preflight_probe_unavailable$' \
+            | tee /tmp/acp-fail-closed.log
+        grep -q '^    --- PASS: TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable/preflight_probe_unavailable ' \
+            /tmp/acp-fail-closed.log
+        ci_go test -v -count=1 ./internal/app \
+            -run '^TestResearchExecutorIsolationFailureBlocksBeforeStart$' \
+            | tee /tmp/app-fail-closed.log
+        grep -q '^--- PASS: TestResearchExecutorIsolationFailureBlocksBeforeStart ' /tmp/app-fail-closed.log
+        ;;
+    *) exit 1 ;;
+esac
+
+echo "ARTEL_CI_PASS $mode"
+# 0x10 exits QEMU with (0x10 << 1) | 1. Only privileged guest init can do this.
+python3 - <<'PY'
+import os
+
+with open("/dev/port", "wb", buffering=0) as port:
+    port.seek(0xf4, os.SEEK_SET)
+    port.write(b"\x10")
+PY

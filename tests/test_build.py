@@ -27,28 +27,15 @@ class BuildTests(unittest.TestCase):
         required = {"lint", "test", "test-race", "build", "observer-check", "test-e2e", "test-acp-e2e", "test-stats-e2e", "test-notifications-e2e", "test-tui-e2e"}
         self.assertEqual(sorted(required - scheduled), [], result.stdout)
 
-    def test_go_ci_lists_test_race_and_build_commands(self):
+    def test_go_ci_runs_both_test_modes_on_host_and_guest(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        commands = set()
-        block_indent = None
-        for line in workflow.splitlines():
-            content = line.partition("#")[0].rstrip()
-            if not content:
-                continue
-            indent = len(content) - len(content.lstrip())
-            if block_indent is not None and indent > block_indent:
-                commands.add(tuple(content.split()))
-                continue
-            block_indent = None
-            run = re.match(r"^ *(?:- +)?(run): *(.*)$", content)
-            if run:
-                command = run.group(2)
-                if command in {"|", "|-", "|+"}:
-                    block_indent = run.start(1)
-                else:
-                    commands.add(tuple(command.strip("\"'").split()))
-        for command in ("go test ./...", "go test -race ./...", "go build ./cmd/..."):
-            self.assertIn(tuple(command.split()), commands, command)
+        guest = (ROOT / ".github/ci/research-vm-guest").read_text()
+        host_commands = {line.strip() for line in workflow.splitlines()}
+        guest_commands = {line.strip().partition(" || ")[0] for line in guest.splitlines()}
+        self.assertIn("go build ./cmd/...", host_commands)
+        for mode in ("", " -race"):
+            self.assertIn(f'go test{mode} -count=1 "${{packages[@]}}"', host_commands)
+            self.assertIn(f"ci_go test{mode} -count=1 -timeout=20m ./internal/acp ./internal/app", guest_commands)
 
 
 if __name__ == "__main__":

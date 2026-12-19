@@ -234,6 +234,12 @@ func TestResearchWorktreeCleanupRefusesReplacedSymlink(t *testing.T) {
 	if !errors.Is(err, ErrResearchCleanupFailed) || !errors.Is(err, ErrWorkspaceReplaced) {
 		t.Fatalf("expected cleanup refusal on replaced symlink, got %v", err)
 	}
+	if _, statErr := wt.reserved.dir.Stat(); !errors.Is(statErr, os.ErrClosed) {
+		t.Fatalf("cleanup failure leaked the checkout descriptor: %v", statErr)
+	}
+	if retryErr := wt.Cleanup(t.Context()); !errors.Is(retryErr, ErrWorkspaceReplaced) {
+		t.Fatalf("repeated cleanup lost the replacement failure: %v", retryErr)
+	}
 	// #nosec G304 -- Test reads its own temporary victim fixture file.
 	if data, rerr := os.ReadFile(victimFile); rerr != nil || string(data) != "precious\n" {
 		t.Fatalf("victim directory was modified: err=%v data=%q", rerr, data)
@@ -487,6 +493,12 @@ func TestResearchWorktreePartialCleanupPreservesReplacedSameUIDDir(t *testing.T)
 		if err := os.Mkdir(wtPath, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		// Make the pin observable even on filesystems that do not reuse the inode
+		// immediately, where the preservation assertion alone would pass.
+		original, err := reserved.dir.Stat()
+		if err != nil || !os.SameFile(original, reserved.info) {
+			t.Fatalf("unlinked checkout lost its directory pin: %v", err)
+		}
 		userMarker := filepath.Join(wtPath, "user-files.txt")
 		if err := os.WriteFile(userMarker, []byte("keep-owner-data\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -495,6 +507,9 @@ func TestResearchWorktreePartialCleanupPreservesReplacedSameUIDDir(t *testing.T)
 		err = cleanupPartialResearchWorktree(f.repo, commonDir, reserved)
 		if !errors.Is(err, ErrResearchCleanupFailed) || !errors.Is(err, ErrWorkspaceReplaced) {
 			t.Fatalf("expected ErrResearchCleanupFailed wrapping ErrWorkspaceReplaced, got %v", err)
+		}
+		if _, statErr := reserved.dir.Stat(); !errors.Is(statErr, os.ErrClosed) {
+			t.Fatalf("partial cleanup leaked the directory descriptor: %v", statErr)
 		}
 		// #nosec G304 -- Test reads its own temporary marker file.
 		if data, rerr := os.ReadFile(userMarker); rerr != nil || string(data) != "keep-owner-data\n" {
