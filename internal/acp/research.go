@@ -199,7 +199,10 @@ func buildResearchIsolationSpec(t ResearchTurn) (researchIsolationSpec, error) {
 	if err != nil {
 		return researchIsolationSpec{}, err
 	}
-	readDirs := []string{t.Workspace, t.RepoCommonDir}
+	// Expose ONLY the detached worktree checkout (never RepoCommonDir, which
+	// can contain remote URL/header credentials in config and sibling worktree
+	// admin metadata). Git verification runs exclusively in the trusted core.
+	readDirs := []string{t.Workspace}
 	readExecFiles := []string{execPath}
 	extraDirs, extraFiles, err := validateExtraReadPaths(t, denied)
 	if err != nil {

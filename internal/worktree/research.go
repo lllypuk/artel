@@ -227,7 +227,7 @@ func (w *ResearchWorktree) verifyFSAndAdminIdentity(ctx context.Context) error {
 }
 
 func (w *ResearchWorktree) verifyDetachedHead(ctx context.Context) error {
-	entries, err := listWorktrees(ctx, defaultGitTimeout, w.ProjectRoot)
+	entries, err := listWorktreesResearchRO(ctx, defaultGitTimeout, w.ProjectRoot)
 	if err != nil {
 		return err
 	}
@@ -501,8 +501,18 @@ func matchDetachedResearchWorktree(entries []worktreeEntry, wtPath string) (*wor
 	return matched, nil
 }
 
+func listWorktreesResearchRO(ctx context.Context, timeout time.Duration, repoDir string) ([]worktreeEntry, error) {
+	out, _, err := gitRunResearchRO(ctx, timeout, repoDir, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return nil, gitFailure(err, fmt.Errorf("%w: cannot list git worktrees", ErrInvalidRepository))
+	}
+	return parseWorktreesPorcelainZ(out)
+}
+
 // gitRunResearchRO executes a read-only Git query with hooks, global/system
-// config, optional locks, and fsmonitor disabled.
+// config, optional locks, and fsmonitor disabled. Unlike ordinary gitRun,
+// exec.ErrWaitDelay is treated as a hard failure because stdout may be
+// truncated or incomplete.
 func gitRunResearchRO(ctx context.Context, timeout time.Duration, dir string, args ...string) ([]byte, int, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -518,8 +528,11 @@ func gitRunResearchRO(ctx context.Context, timeout time.Duration, dir string, ar
 	if cmd.Process != nil && errors.Is(err, exec.ErrWaitDelay) {
 		_ = cmd.Cancel()
 	}
-	if err == nil || errors.Is(err, exec.ErrWaitDelay) {
+	if err == nil {
 		return stdout.Bytes(), 0, nil
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return nil, -1, fmt.Errorf("git %s output wait failed: %w", args[0], err)
 	}
 	if runCtx.Err() != nil {
 		return nil, -1, runCtx.Err()

@@ -174,17 +174,18 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 		cleanupErr := cleanupAll()
 		return ResearchOutcome{Observation: acpRes.Observation}, joinPrimaryAndCleanup(turnErr, cleanupErr)
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	if obs, tErr := researchTurnCtxErr(turnCtx, acpRes.Observation); tErr != nil {
 		cleanupErr := cleanupAll()
-		return ResearchOutcome{Observation: acpRes.Observation}, joinPrimaryAndCleanup(ctxErr, cleanupErr)
+		return ResearchOutcome{Observation: obs}, joinPrimaryAndCleanup(tErr, cleanupErr)
 	}
 
 	if afterTurnHook != nil {
 		afterTurnHook(wt.Path)
 	}
-	if err := wt.VerifyClean(ctx); err != nil {
+	if err := wt.VerifyClean(turnCtx); err != nil {
+		obs, _ := researchTurnCtxErr(turnCtx, acpRes.Observation)
 		cleanupErr := cleanupAll()
-		return ResearchOutcome{Observation: acpRes.Observation}, joinPrimaryAndCleanup(fmt.Errorf("%w: %w", ErrResearchVerifyFailed, err), cleanupErr)
+		return ResearchOutcome{Observation: obs}, joinPrimaryAndCleanup(fmt.Errorf("%w: %w", ErrResearchVerifyFailed, err), cleanupErr)
 	}
 	if strings.TrimSpace(acpRes.Output) == "" {
 		cleanupErr := cleanupAll()
@@ -193,12 +194,26 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 	if err := cleanupAll(); err != nil {
 		return ResearchOutcome{Observation: acpRes.Observation}, err
 	}
+	if obs, tErr := researchTurnCtxErr(turnCtx, acpRes.Observation); tErr != nil {
+		return ResearchOutcome{Observation: obs}, tErr
+	}
 	return ResearchOutcome{
 		BaseRevision:  wt.BaseRevision,
 		RepoCommonDir: wt.RepoCommonDir,
 		Output:        acpRes.Output,
 		Observation:   acpRes.Observation,
 	}, nil
+}
+
+func researchTurnCtxErr(turnCtx context.Context, obs acp.TurnObservation) (acp.TurnObservation, error) {
+	err := turnCtx.Err()
+	if err == nil {
+		return obs, nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		obs.FailureKind = acp.FailureTimeout
+	}
+	return obs, err
 }
 
 func (e *ResearchExecutor) validateRequest(req ResearchRequest) (time.Duration, error) {

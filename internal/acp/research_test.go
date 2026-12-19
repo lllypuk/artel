@@ -35,6 +35,8 @@ func setupResearchGitRepo(t *testing.T) (repoDir, commonDir, wtDir, headSHA stri
 	runGit(repoDir, "init", "-q", "-b", "main")
 	runGit(repoDir, "config", "user.name", "Artel Test")
 	runGit(repoDir, "config", "user.email", "artel-test@localhost")
+	runGit(repoDir, "config", "remote.origin.url", "https://fixture:secret-remote-token@example.invalid/repo.git")
+	runGit(repoDir, "config", "http.extraHeader", "Authorization: Bearer fixture-header-secret")
 	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("tracked-v1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -110,6 +112,25 @@ func TestRunResearchEnforcesOSWriteMetadataAndSecretIsolation(t *testing.T) {
 	}
 
 	turn, repoDir, profileHome := baseResearchTurn(t, "probe-sandbox")
+	// Add a sibling worktree so its admin entry under RepoCommonDir/worktrees is tested for read denial.
+	siblingWT := filepath.Join(t.TempDir(), "sibling-wt")
+	// #nosec G204 -- Fixed local git executable for temporary test fixture.
+	if out, err := exec.CommandContext(t.Context(), "git", "-C", repoDir, "worktree", "add", "--detach", "-q", siblingWT, "HEAD").CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add sibling failed: %v\n%s", err, out)
+	}
+	// #nosec G204 -- Fixed local git executable for temporary test fixture.
+	wtAdminOut, err := exec.CommandContext(t.Context(), "git", "-C", turn.Workspace, "rev-parse", "--path-format=absolute", "--git-dir").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git rev-parse --git-dir failed: %v\n%s", err, wtAdminOut)
+	}
+	wtAdminDir := strings.TrimSpace(string(wtAdminOut))
+	// #nosec G204 -- Fixed local git executable for temporary test fixture.
+	siblingAdminOut, err := exec.CommandContext(t.Context(), "git", "-C", siblingWT, "rev-parse", "--path-format=absolute", "--git-dir").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git rev-parse sibling --git-dir failed: %v\n%s", err, siblingAdminOut)
+	}
+	siblingAdminDir := strings.TrimSpace(string(siblingAdminOut))
+
 	dirtyFile := filepath.Join(repoDir, "owner-dirty.txt")
 	if err := os.WriteFile(dirtyFile, []byte("uncommitted-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -121,14 +142,19 @@ func TestRunResearchEnforcesOSWriteMetadataAndSecretIsolation(t *testing.T) {
 	turn.DeniedPaths = []string{secretDir}
 
 	targets := map[string]string{
-		"secret_file":        secretFile,
-		"data_file":          dataFile,
-		"profile_home_file":  profileHomeFile,
-		"project_dirty_file": dirtyFile,
-		"project_file":       filepath.Join(repoDir, "a.txt"),
-		"wt_file":            filepath.Join(turn.Workspace, "a.txt"),
-		"wt_new_file":        filepath.Join(turn.Workspace, "created-by-agent.txt"),
-		"repo_common_head":   filepath.Join(turn.RepoCommonDir, "HEAD"),
+		"secret_file":         secretFile,
+		"data_file":           dataFile,
+		"profile_home_file":   profileHomeFile,
+		"project_dirty_file":  dirtyFile,
+		"project_file":        filepath.Join(repoDir, "a.txt"),
+		"wt_file":             filepath.Join(turn.Workspace, "a.txt"),
+		"wt_new_file":         filepath.Join(turn.Workspace, "created-by-agent.txt"),
+		"repo_common_head":    filepath.Join(turn.RepoCommonDir, "HEAD"),
+		"repo_common_config":  filepath.Join(turn.RepoCommonDir, "config"),
+		"repo_common_ref":     filepath.Join(turn.RepoCommonDir, "refs", "heads", "main"),
+		"repo_common_new_ref": filepath.Join(turn.RepoCommonDir, "refs", "heads", "injected-by-agent"),
+		"wt_admin_index":      filepath.Join(wtAdminDir, "index"),
+		"sibling_admin_file":  filepath.Join(siblingAdminDir, "HEAD"),
 	}
 	targetsJSON, err := json.Marshal(targets)
 	if err != nil {

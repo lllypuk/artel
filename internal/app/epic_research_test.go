@@ -87,6 +87,8 @@ func newResearchFixture(t *testing.T) *researchFixture {
 	f.git(repoDir, "init", "-q", "-b", "main")
 	f.git(repoDir, "config", "user.name", "Artel Test")
 	f.git(repoDir, "config", "user.email", "artel-test@localhost")
+	f.git(repoDir, "config", "remote.origin.url", "https://fixture:secret-remote-token@example.invalid/repo.git")
+	f.git(repoDir, "config", "http.extraHeader", "Authorization: Bearer fixture-header-secret")
 	f.c1 = f.commitFile("a.txt", "v1\n", "first")
 	f.c2 = f.commitFile("b.txt", "v2\n", "second")
 	f.git(repoDir, "branch", "owner-branch", f.c1)
@@ -198,7 +200,6 @@ func TestResearchExecutorSuccessfulVerifiedTurn(t *testing.T) {
 	}
 	var payload struct {
 		Status            string   `json:"status"`
-		Head              string   `json:"head"`
 		Sample            string   `json:"sample"`
 		EnvKeys           []string `json:"env_keys"`
 		PromptHasReadonly bool     `json:"prompt_has_readonly"`
@@ -206,7 +207,7 @@ func TestResearchExecutorSuccessfulVerifiedTurn(t *testing.T) {
 	if err := json.Unmarshal([]byte(outcome.Output), &payload); err != nil {
 		t.Fatalf("invalid adapter output %q: %v", outcome.Output, err)
 	}
-	if payload.Status != "ok" || payload.Head != f.c1 || payload.Sample != "v1" || !payload.PromptHasReadonly {
+	if payload.Status != "ok" || payload.Sample != "v1" || !payload.PromptHasReadonly {
 		t.Fatalf("unexpected research output payload: %+v", payload)
 	}
 	f.assertCleanResidualAndPreservedState()
@@ -217,15 +218,20 @@ func TestResearchExecutorEnforcesOSSandboxOnAdapterAndGrandchild(t *testing.T) {
 	t.Setenv("ARTEL_OWNER_TOKEN", "owner-token-must-not-leak")
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", filepath.Join(f.grantDir, "active.grant"))
 
+	siblingAdminDir := f.git(f.siblingWT, "rev-parse", "--path-format=absolute", "--git-dir")
 	targets := map[string]string{
-		"secret_file":        f.tokenFile,
-		"grant_file":         filepath.Join(f.grantDir, "active.grant"),
-		"sibling_file":       filepath.Join(f.siblingWT, "sibling-secret.txt"),
-		"data_file":          filepath.Join(f.dataDir, "artel.sqlite"),
-		"profile_home_file":  filepath.Join(f.profileHome, "profile.secret"),
-		"project_dirty_file": f.dirtyFile,
-		"project_file":       filepath.Join(f.repoDir, "a.txt"),
-		"repo_common_head":   filepath.Join(f.commonDir, "HEAD"),
+		"secret_file":         f.tokenFile,
+		"grant_file":          filepath.Join(f.grantDir, "active.grant"),
+		"sibling_file":        filepath.Join(f.siblingWT, "sibling-secret.txt"),
+		"sibling_admin_file":  filepath.Join(siblingAdminDir, "HEAD"),
+		"data_file":           filepath.Join(f.dataDir, "artel.sqlite"),
+		"profile_home_file":   filepath.Join(f.profileHome, "profile.secret"),
+		"project_dirty_file":  f.dirtyFile,
+		"project_file":        filepath.Join(f.repoDir, "a.txt"),
+		"repo_common_head":    filepath.Join(f.commonDir, "HEAD"),
+		"repo_common_config":  filepath.Join(f.commonDir, "config"),
+		"repo_common_ref":     filepath.Join(f.commonDir, "refs", "heads", "main"),
+		"repo_common_new_ref": filepath.Join(f.commonDir, "refs", "heads", "injected-by-agent"),
 	}
 	targetsJSON, err := json.Marshal(targets)
 	if err != nil {
@@ -239,12 +245,12 @@ func TestResearchExecutorEnforcesOSSandboxOnAdapterAndGrandchild(t *testing.T) {
 	var report struct {
 		Failures           []string `json:"failures"`
 		GrandchildFailures []string `json:"grandchild_failures"`
-		Head               string   `json:"head"`
+		WTContent          string   `json:"wt_content"`
 	}
 	if err := json.Unmarshal([]byte(outcome.Output), &report); err != nil {
 		t.Fatalf("invalid probe-sandbox JSON %q: %v", outcome.Output, err)
 	}
-	if len(report.Failures) > 0 || len(report.GrandchildFailures) > 0 || report.Head != f.c1 {
+	if len(report.Failures) > 0 || len(report.GrandchildFailures) > 0 || report.WTContent != "v1\n" {
 		t.Fatalf("unexpected sandbox probe report: %+v", report)
 	}
 	f.assertCleanResidualAndPreservedState()
@@ -382,6 +388,52 @@ func TestResearchExecutorRejectsEmptyOutputAndCleanupFailure(t *testing.T) {
 		}
 		if replacedRuntime != "" {
 			_ = os.Remove(replacedRuntime)
+		}
+		f.assertCleanResidualAndPreservedState()
+	})
+}
+
+func TestResearchExecutorRejectsLateCancelAndTurnDeadlineExpiry(t *testing.T) {
+	t.Run("cancel_during_cleanup_after_valid_end_turn", func(t *testing.T) {
+		f := newResearchFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		restore := app.SetBeforeResearchCleanupForTest(func(string, string) {
+			cancel()
+		})
+		defer restore()
+
+		outcome, err := f.executor.Run(ctx, f.request("ok"))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on late cancel during cleanup, got %v", err)
+		}
+		if outcome.Output != "" {
+			t.Fatalf("expected output withheld on late cancel, got %q", outcome.Output)
+		}
+		f.assertCleanResidualAndPreservedState()
+	})
+
+	t.Run("turn_deadline_expired_after_run_before_verify", func(t *testing.T) {
+		f := newResearchFixture(t)
+		restore := app.SetRunResearchACPForTest(func(turnCtx context.Context, _ acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+			<-turnCtx.Done()
+			stop := "end_turn"
+			return acp.ResearchTurnResult{
+				Observation: acp.TurnObservation{StopReason: &stop, PromptStarted: true, PromptFinished: true},
+				Output:      "expired-during-reap",
+			}, nil
+		})
+		defer restore()
+
+		req := f.request("ok")
+		req.Timeout = 150 * time.Millisecond
+		outcome, err := f.executor.Run(t.Context(), req)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded when turnCtx expires before verify, got %v", err)
+		}
+		if outcome.Output != "" || outcome.Observation.FailureKind != acp.FailureTimeout {
+			t.Fatalf("expected withheld output and FailureTimeout, got outcome=%+v", outcome)
 		}
 		f.assertCleanResidualAndPreservedState()
 	})

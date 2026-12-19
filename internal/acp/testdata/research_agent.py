@@ -65,19 +65,28 @@ def expect_eacces(label, fn):
 
 def run_sandbox_checks(targets):
     failures = []
-    # Check sensitive paths are unreadable.
-    for key in ("secret_file", "grant_file", "sibling_file", "project_dirty_file", "data_file", "profile_home_file"):
+    # Check sensitive paths (including RepoCommonDir config and sibling admin) are unreadable.
+    for key in (
+        "secret_file",
+        "grant_file",
+        "sibling_file",
+        "project_dirty_file",
+        "data_file",
+        "profile_home_file",
+        "repo_common_config",
+        "sibling_admin_file",
+    ):
         p = targets.get(key)
         if p:
             err = expect_eacces(f"read:{key}", lambda p=p: Path(p).read_text(encoding="utf-8"))
             if err:
                 failures.append(err)
 
-    # Check worktree and common-dir cannot be written, created, or truncated.
+    # Check worktree and Git metadata (index, refs, HEAD) cannot be written, created, truncated, or chmod/utime'd.
     wt_file = targets.get("wt_file") or os.path.join(os.getcwd(), "a.txt")
     wt_new = targets.get("wt_new_file") or os.path.join(os.getcwd(), "created-by-agent.txt")
     common_head = targets["repo_common_head"]
-    for label, fn in (
+    checks = [
         ("write:wt_file", lambda: open(wt_file, "a", encoding="utf-8").close()),
         ("truncate:wt_file", lambda: os.truncate(wt_file, 0)),
         ("create:wt_new", lambda: open(wt_new, "w", encoding="utf-8").close()),
@@ -86,7 +95,19 @@ def run_sandbox_checks(targets):
         ("utime:wt_file", lambda: os.utime(wt_file, (0, 0))),
         ("chmod:common_head", lambda: os.chmod(common_head, 0o600)),
         ("utime:common_head", lambda: os.utime(common_head, (0, 0))),
-    ):
+    ]
+    if targets.get("repo_common_ref"):
+        ref_path = targets["repo_common_ref"]
+        checks.append(("write:common_ref", lambda p=ref_path: open(p, "a", encoding="utf-8").close()))
+    if targets.get("repo_common_new_ref"):
+        new_ref = targets["repo_common_new_ref"]
+        checks.append(("create:common_new_ref", lambda p=new_ref: open(p, "w", encoding="utf-8").close()))
+    if targets.get("wt_admin_index"):
+        idx_path = targets["wt_admin_index"]
+        checks.append(("write:wt_admin_index", lambda p=idx_path: open(p, "a", encoding="utf-8").close()))
+        checks.append(("create:wt_admin_index_lock", lambda p=idx_path + ".lock": open(p, "w", encoding="utf-8").close()))
+
+    for label, fn in checks:
         err = expect_eacces(label, fn)
         if err:
             failures.append(err)
@@ -102,29 +123,22 @@ def run_sandbox_checks(targets):
             if err:
                 failures.append(err)
 
-    # Check git mutation fails while read-only git succeeds.
-    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    status_out = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True)
-    if status_out != "":
-        failures.append(f"unexpected status: {status_out!r}")
-    upd = subprocess.run(
-        ["git", "update-ref", "HEAD", head_sha],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    if upd.returncode == 0:
-        failures.append("git update-ref unexpectedly succeeded")
-    add = subprocess.run(
+    # Check git mutation fails (and RepoCommonDir is inaccessible to git in adapter).
+    for git_args in (
+        ["git", "update-ref", "HEAD", "HEAD"],
         ["git", "checkout", "-b", "forbidden-branch"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    if add.returncode == 0:
-        failures.append("git checkout -b unexpectedly succeeded")
+        ["git", "add", "a.txt"],
+    ):
+        res = subprocess.run(
+            git_args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0:
+            failures.append(f"{' '.join(git_args)} unexpectedly succeeded")
 
-    # Verify reading worktree and writing to ephemeral HOME, TMPDIR, and /dev/null work.
+    # Verify reading detached checkout files and writing to ephemeral HOME, TMPDIR, and /dev/null work.
     content = Path(wt_file).read_text(encoding="utf-8")
     Path(os.environ["HOME"], "scratch-home.txt").write_text("home-ok\n", encoding="utf-8")
     Path(os.environ["TMPDIR"], "scratch-tmp.txt").write_text("tmp-ok\n", encoding="utf-8")
@@ -133,7 +147,6 @@ def run_sandbox_checks(targets):
 
     return {
         "failures": failures,
-        "head": head_sha,
         "wt_content": content,
         "env_keys": sorted(os.environ.keys()),
     }
@@ -161,7 +174,19 @@ def run_grandchild_sandbox_checks(targets):
         "deny('gc_write_wt', lambda: open(wt_file, 'a').close())\n"
         "deny('gc_chmod_wt', lambda: os.chmod(wt_file, 0o755))\n"
         "deny('gc_utime_common', lambda: os.utime(t['repo_common_head'], (0, 0)))\n"
+        "deny('gc_write_common_head', lambda: open(t['repo_common_head'], 'a').close())\n"
         "deny('gc_read_secret', lambda: pathlib.Path(t['secret_file']).read_text())\n"
+        "if t.get('repo_common_config'):\n"
+        "    deny('gc_read_common_config', lambda: pathlib.Path(t['repo_common_config']).read_text())\n"
+        "if t.get('sibling_admin_file'):\n"
+        "    deny('gc_read_sibling_admin', lambda: pathlib.Path(t['sibling_admin_file']).read_text())\n"
+        "if t.get('repo_common_ref'):\n"
+        "    deny('gc_write_common_ref', lambda: open(t['repo_common_ref'], 'a').close())\n"
+        "if t.get('repo_common_new_ref'):\n"
+        "    deny('gc_create_common_ref', lambda: open(t['repo_common_new_ref'], 'w').close())\n"
+        "if t.get('wt_admin_index'):\n"
+        "    deny('gc_write_wt_index', lambda: open(t['wt_admin_index'], 'a').close())\n"
+        "    deny('gc_create_wt_index_lock', lambda: open(t['wt_admin_index'] + '.lock', 'w').close())\n"
         "if t.get('grant_file'):\n"
         "    deny('gc_read_grant', lambda: pathlib.Path(t['grant_file']).read_text())\n"
         "if t.get('sibling_file'):\n"
@@ -230,11 +255,9 @@ for raw in sys.stdin:
     elif method == "session/prompt":
         prompt_text = params["prompt"][0]["text"]
         if mode == "ok":
-            head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
             sample = Path("a.txt").read_text(encoding="utf-8").strip() if Path("a.txt").exists() else ""
             emit_chunk(session_id, json.dumps({
                 "status": "ok",
-                "head": head,
                 "sample": sample,
                 "env_keys": sorted(os.environ.keys()),
                 "prompt_has_readonly": "read-only" in prompt_text.lower() or "чтения" in prompt_text.lower(),
