@@ -79,91 +79,117 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(trace, boots, result.stderr)
                 self.assertEqual(result.returncode == 0, not failure, result.stderr)
 
-    def test_gitlab_host_requires_full_package_partition(self):
+    def test_gitlab_matrix_classifies_real_diffs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            env = dict(PATH="/usr/bin:/bin", HOME=directory, GIT_CONFIG_NOSYSTEM="1")
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=CI Test", "-c", "user.email=ci@localhost",
+                     "-C", directory, *args], env=env, text=True,
+                ).strip()
+
+            def commit():
+                git("add", "-A")
+                git("commit", "-qm", "test fixture")
+                return git("rev-parse", "HEAD")
+
+            def matrix(base, head, source="merge_request_event"):
+                return subprocess.check_output(
+                    ["bash", ROOT / ".gitlab/ci/matrix"], cwd=checkout, text=True, timeout=10,
+                    env=dict(env, CI_PIPELINE_SOURCE=source, CI_COMMIT_SHA=head,
+                             CI_COMMIT_REF_PROTECTED="true",
+                             CI_MERGE_REQUEST_IID="17", CI_COMMIT_BEFORE_SHA=base,
+                             CI_MERGE_REQUEST_DIFF_BASE_SHA=base),
+                )
+
+            git("init", "-q")
+            (checkout / "internal/store").mkdir(parents=True)
+            state = checkout / "internal/store/state.go"
+            state.touch()
+            readme = checkout / "README.md"
+            readme.write_text("before")
+            base = commit()
+            readme.write_text("after")
+            (checkout / "docs").mkdir()
+            (checkout / "docs/screenshot.png").touch()
+            docs = commit()
+            self.assertIn("extends: .documents", matrix(base, docs))
+            self.assertNotIn("extends: .go", matrix(base, docs))
+            self.assertIn('ARTEL_CI_CACHE_SCOPE: "main"', matrix(base, docs, "push"))
+            state.unlink()
+            storage = commit()
+            self.assertIn('ARTEL_CI_STORAGE: "1"', matrix(docs, storage))
+            self.assertNotIn("research-vm:", matrix(docs, storage))
+            (checkout / ".gitlab-ci.yml").touch()
+            ci = commit()
+            self.assertIn("research-vm:", matrix(storage, ci))
+            self.assertIn('ARTEL_CI_STORAGE: "0"', matrix(storage, ci))
+            mixed = matrix(base, ci)
+            self.assertIn('ARTEL_CI_CACHE_SCOPE: "mr-17"', mixed)
+            self.assertIn('ARTEL_CI_STORAGE: "1"', mixed)
+            self.assertIn("research-vm:", mixed)
+            self.assertIn('ARTEL_CI_AUTHORITY: "1"', matrix("0" * 40, ci))
+
+    def test_gitlab_host_runs_all_packages_and_filters_only_research(self):
         script = (ROOT / ".gitlab/ci/go").read_text()
         stubs = """
-            golangci-lint() { echo 'golangci-lint has version 2.16.0'; }
+            pinned-lint() { echo 'golangci-lint has version 2.16.0'; }
             gofmt() { :; }
+            python3() { :; }
             go() {
                 case "$*" in
                     version) echo 'go version go1.27.5 linux/amd64' ;;
                     'env GOVERSION GOOS GOARCH') printf '%s\\n' go1.27.5 linux amd64 ;;
                     'list ./...')
-                        printf '%s\\n' repo/internal/app repo/internal/acp repo/cmd/arteld repo/new
-                        test "$CASE" != list-error
+                        printf '%s\\n' repo/internal/app repo/internal/acp repo/new
+                        test "${CASE:-}" != list-error
                         ;;
-                    'list ./internal/acp ./internal/app')
-                        echo repo/internal/acp
-                        if [[ "$CASE" == missing ]]; then
-                            echo repo/internal/absent
-                        else
-                            echo repo/internal/app
-                        fi
-                        ;;
-                    test*|build*) echo "$*" >> "$TRACE" ;;
+                    'list ./internal/acp') echo repo/internal/acp ;;
+                    'list ./internal/app') echo "repo/internal/${CASE:-app}" ;;
+                    test*) echo "$*" >> "$TRACE" ;;
+                    build*) : ;;
                     *) return 2 ;;
                 esac
             }
         """
-        expected = [
-            "test -count=1 repo/cmd/arteld repo/new",
-            "test -race -count=1 -timeout=20m repo/cmd/arteld repo/new",
-            "build ./cmd/...",
-        ]
-        for case in ("success", "list-error", "missing"):
-            with self.subTest(case=case):
-                result, trace = run_ci_shell(script, stubs, CASE=case)
-                self.assertEqual(result.returncode == 0, case == "success", result.stderr)
-                self.assertEqual(trace, expected if case == "success" else [])
+        result, trace = run_ci_shell(script, stubs, GOLANGCI_LINT="pinned-lint", ARTEL_CI_STORAGE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(trace[0], "test repo/new")
+        self.assertIn("TestRunResearchBlocksManagedWorktreesRootExposure", trace[1])
+        self.assertTrue(trace[1].endswith("$ ./internal/acp"))
+        self.assertIn("TestResearchExecutorCancelReapsDescendantsAndCleansUp", trace[2])
+        self.assertTrue(trace[2].endswith("$ ./internal/app"))
+        self.assertTrue(all("-count" not in invocation for invocation in trace[:3]))
+        self.assertIn("-race -count=1 -timeout=20m ./internal/store -run", trace[3])
+        self.assertEqual(len(trace), 4)
+        for case in ("list-error", "missing"):
+            result, trace = run_ci_shell(script, stubs, GOLANGCI_LINT="pinned-lint", CASE=case)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(trace, [])
 
     def test_gitlab_dind_requires_independent_guest_success(self):
-        script = (ROOT / ".gitlab/ci/research-vm").read_text()
+        setup = """
+            root="$TMPDIR/checkout"
+            mkdir -p "$root/.github/ci" "$root/.gitlab/ci"
+            cp .github/ci/research-vm.Dockerfile "$root/.github/ci/"
+            cp .gitlab/ci/research-vm-guest "$root/.gitlab/ci/"
+            printf artifact > "$root/research-tests.tar"
+            cd "$root"
+        """
+        script = setup + (ROOT / ".gitlab/ci/research-vm").read_text()
         stubs = """
-            copy_toolchain() {
-                local destination="$1"
-                mkdir -p "$destination/bin"
-                cat > "$destination/bin/go" <<'STUB'
-#!/bin/bash
-case "$*" in
-    version) echo 'go version go1.27.5 linux/amd64' ;;
-    'env GOVERSION GOOS GOARCH') printf '%s\\n' go1.27.5 linux amd64 ;;
-    'mod download') touch "$GOMODCACHE/downloaded" ;;
-    'mod verify') test -f "$GOMODCACHE/downloaded" ;;
-    *) exit 2 ;;
-esac
-STUB
-                chmod +x "$destination/bin/go"
-            }
-            git() {
-                case "$*" in
-                    'diff --exit-code HEAD -- go.mod go.sum') : ;;
-                    'archive --format=tar HEAD') echo committed-source ;;
-                    *) return 2 ;;
-                esac
-            }
             docker() {
                 [[ -z "${DOCKER_CONTEXT:-}" ]] || return 2
                 local mode other
-                case "$*" in
-                    'create --platform linux/amd64 --network=none golang:1.27.5')
-                        echo toolchain-container
-                        return
-                        ;;
-                    'cp toolchain-container:/usr/local/go '*)
-                        if [[ "$FAILURE" == copy ]]; then return 42; fi
-                        copy_toolchain "$3"
-                        return
-                        ;;
-                    'rm toolchain-container')
-                        echo toolchain-removed >> "$TRACE"
-                        return
-                        ;;
-                esac
                 if [[ "$1" == build ]]; then
                     local inputs="${@: -1}"
-                    [[ -x "$inputs/go/bin/go" && -f "$inputs/modules/downloaded" &&
+                    [[ "$*" == *" --file .github/ci/research-vm.Dockerfile "* &&
+                       -f .github/ci/research-vm.Dockerfile &&
+                       -d "$inputs/go" && -d "$inputs/modules" &&
                        -f "$inputs/research-vm-guest" &&
-                       "$(cat "$inputs/source.tar")" == committed-source ]]
+                       "$(cat "$inputs/source.tar")" == artifact ]] || return 2
+                    echo build >> "$TRACE"
                     return
                 fi
                 [[ "$1" == run && "$*" == *" --network=none --cap-drop=ALL "* &&
@@ -191,7 +217,7 @@ STUB
                 [[ "$FAILURE" != tee || "$1" != *"/$FAILED_BOOT.log" ]]
             }
         """
-        cases = [("", ""), ("", "copy")] + [
+        cases = [("", "")] + [
             (mode, failure)
             for mode in ("supported", "unavailable")
             for failure in ("missing", "foreign", "duplicate", "timeout", "tee")
@@ -203,13 +229,53 @@ STUB
                     DOCKER_HOST="tcp://docker:2376", DOCKER_TLS_VERIFY="1",
                     DOCKER_CERT_PATH="/certs/client",
                 )
-                expected = ["toolchain-removed"]
-                if failure != "copy":
-                    expected += ["supported", "unavailable"]
-                self.assertEqual(trace, expected, result.stderr)
+                self.assertEqual(trace, ["build", "supported", "unavailable"], result.stderr)
                 self.assertEqual(result.returncode == 0, not failure, result.stderr)
                 if mode:
                     self.assertIn(f"Guest {mode} failed", result.stderr)
+
+    def test_gitlab_guest_rejects_empty_and_skipped_tests(self):
+        setup = """
+            mkdir -p "$TMPDIR/acp" "$TMPDIR/app"
+            echo AcpScenario > "$TMPDIR/acp/research.tests"
+            echo AppScenario > "$TMPDIR/app/research.tests"
+        """
+        script = setup + (ROOT / ".gitlab/ci/research-vm-guest").read_text()
+        stubs = """
+            mount() { :; }
+            mkdir() { if [[ "$*" != "-p /dev/shm" ]]; then command mkdir "$@"; fi; }
+            ip() { :; }
+            sed() { echo "$MODE"; }
+            python3() { cat >/dev/null; }
+            cd() { builtin cd "$TMPDIR/${1##*/}"; }
+            setpriv() {
+                local flags="$*"
+                if [[ "$flags" == *" sh -eu -c "* ]]; then return 0; fi
+                [[ "$flags" == *" ./research.test -test.v "* ]] || return 2
+                if [[ "$MODE" == unavailable ]]; then
+                    [[ "$flags" == *" ARTEL_CI_NO_LANDLOCK=1 "* ]] || return 2
+                    if [[ "$PWD" == */acp ]]; then
+                        echo '--- PASS: TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable (0.00s)'
+                        if [[ "$FAILURE" != missing ]]; then
+                            echo '    --- PASS: TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable/preflight_probe_unavailable (0.00s)'
+                        fi
+                    else
+                        echo '--- PASS: TestResearchExecutorIsolationFailureBlocksBeforeStart (0.00s)'
+                    fi
+                    return
+                fi
+                if [[ "$FAILURE" == missing ]]; then return 0; fi
+                if [[ "$FAILURE" == skip ]]; then echo '--- SKIP: AcpScenario/sub (0.00s)'; fi
+                printf '%s\\n' "--- PASS: $(cat research.tests) (0.00s)"
+            }
+        """
+        for mode, failure in (("supported", ""), ("supported", "missing"),
+                              ("supported", "skip"), ("unavailable", ""),
+                              ("unavailable", "missing")):
+            with self.subTest(mode=mode, failure=failure):
+                result, _ = run_ci_shell(script, stubs, MODE=mode, FAILURE=failure)
+                self.assertEqual(result.returncode == 0, not failure, result.stdout + result.stderr)
+                self.assertEqual(f"ARTEL_CI_PASS {mode}" in result.stdout, not failure)
 
     def test_supported_guest_requires_both_full_test_runs(self):
         guest = (ROOT / ".github/ci/research-vm-guest").read_text()

@@ -1,0 +1,69 @@
+variables:
+  GIT_STRATEGY: clone
+  GIT_DEPTH: "1"
+
+.documents:
+  image: python:3.13-alpine
+  script:
+    - |
+      PYTHONPATH=tests python3 -B -m unittest \
+        test_documentation.DocumentationTests.test_active_document_links_resolve \
+        test_documentation.DocumentationTests.test_instruction_document_paths_resolve \
+        test_documentation.DocumentationTests.test_plan_runner_examples_use_active_plans \
+        test_documentation.DocumentationTests.test_active_instruction_plan_paths_resolve
+
+.go:
+  image: golang:1.27.5
+  timeout: 45m
+  variables:
+    CGO_ENABLED: "1"
+    GOFLAGS: "-buildvcs=false -trimpath"
+    GOTOOLCHAIN: local
+    GOWORK: "off"
+  cache:
+    key:
+      files:
+        - go.sum
+        - .golangci.yml
+      prefix: "go1.27.5-lint2.16.0-${ARTEL_CI_CACHE_SCOPE}"
+    paths:
+      - .gitlab-cache/
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends binutils curl python3
+    - |
+      (
+        set -eu
+        lint_release="$(mktemp -d)"
+        trap 'rm -rf -- "$lint_release"' EXIT
+        lint_name=golangci-lint-2.16.0-linux-amd64
+        archive="$lint_release/$lint_name.tar.gz"
+        curl --fail --silent --show-error --location \
+          --connect-timeout 15 --max-time 120 --retry 3 --retry-all-errors --retry-max-time 240 \
+          --output "$archive" "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/$lint_name.tar.gz"
+        printf '%s  %s\n' 9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758 "$archive" | sha256sum --check
+        tar -xzf "$archive" -C "$lint_release" "$lint_name/golangci-lint"
+        install -m 0755 "$lint_release/$lint_name/golangci-lint" /usr/local/bin/golangci-lint
+      )
+    - useradd --uid 2000 --create-home artel-ci
+  script:
+    - bash .gitlab/ci/go-job
+
+.research-vm:
+  image: docker:29-cli
+  timeout: 110m
+  services:
+    - name: docker:29-dind
+      alias: docker
+      variables:
+        HEALTHCHECK_TCP_PORT: "2376"
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_CERT_PATH: /certs/client
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_BUILDKIT: "1"
+  before_script:
+    - apk add --no-cache bash
+  script:
+    - bash .gitlab/ci/research-vm

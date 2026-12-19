@@ -26,32 +26,51 @@ and CLI and execute the marked examples below against private temporary paths.
 
 ## GitLab CI
 
-The pipeline runs for merge requests and pushes to `main`. On an MR branch,
-its pushes are checked by the MR pipeline. Both jobs run on untagged Linux amd64
-Docker runners. The Go job has 45 minutes. It lints all packages, checks formatting,
-builds the commands and runs normal and race tests for the packages outside the VM
-as an unprivileged user, including the filesystem permission tests. It verifies
-the SHA-256 digest of the official golangci-lint 2.16.0 release archive before
-installing the binary in the job container.
-To run that job locally with Go 1.27.5, golangci-lint 2.16.0, Git and a C compiler
-on PATH, use `CGO_ENABLED=1 GOTOOLCHAIN=local GOWORK=off bash .gitlab/ci/go`.
+The pipeline runs for merge requests and pushes to `main`. When `main` is the
+source of an open MR, its push is checked by the MR pipeline. A parent job
+compares the whole MR diff against the MR diff base, including deleted paths
+and both names of renamed files. For `main` it compares against the previous
+tip. If the base cannot be verified, all risk checks run. Jobs use untagged
+Linux amd64 Docker runners.
 
-The research VM job has 110 minutes. The runner must allow at least that much
-job time and already support the `docker:29-dind` service with its client
-certificates available to the job at `/certs/client`. The client connects over
-TLS at `tcp://docker:2376`. It copies Go from a stopped container created from
-the official `golang:1.27.5` image and sends a build context with that toolchain,
-the committed source, verified modules and guest init. The job and DinD can have
-separate filesystems. The Dockerfile and guest init are shared with GitHub CI.
+| Change | Checks |
+| --- | --- |
+| Documentation-only MR | Document links and plan references |
+| Other MR or integration push on `main` | Formatting, lint, command builds, Python contracts and cacheable Go tests |
+| Execution, recovery, storage or permission code | Also run the applicable targeted race tests |
+| Research isolation, its dependencies or VM CI | Also build test binaries and require both research VM boots |
 
-QEMU runs under TCG with two virtual CPUs and 4 GiB of guest RAM. The runner needs
-enough CPU, disk and memory for the kernel build and the guest. The first boot
-uses Landlock ABI 9 or later and runs the full ACP and app suites with and
-without the race detector. The second disables Landlock and checks that both
-research execution paths fail before adapter startup. The boots have 52 and
-15 minutes respectively. Both must produce their own success marker and QEMU
-exit status. Validate the pipeline on the owner's GitLab project to confirm
-runner resources, TLS connectivity and the two boot results.
+The Go job has 45 minutes. It runs from a temporary source copy as an
+unprivileged user and verifies the SHA-256 digest of the official golangci-lint
+2.16.0 archive. The Go module, build and lint caches have distinct keys for
+each MR, protected `main` and unprotected `main`. Keep GitLab's protected
+cache separation so unprotected jobs cannot write the protected cache.
+The host runs ordinary ACP and app tests and filters the exact system research
+names from their two research test files. Those selections run in the VM for
+isolation changes.
+
+To run the ordinary Go checks locally, use an unprivileged account with Go
+1.27.5, Python 3, Git, a C compiler and golangci-lint 2.16.0 available.
+`GOLANGCI_LINT` can select a privately installed binary.
+
+```sh
+CGO_ENABLED=1 GOTOOLCHAIN=local GOWORK=off GOFLAGS=-buildvcs=false bash .gitlab/ci/go
+```
+
+For the VM, the Go job verifies modules, compiles two static Linux amd64 test
+binaries and passes them with the fixtures as an artifact of the same
+pipeline. The job reuses the GitHub CI Dockerfile and verified kernel.
+GitLab's guest init runs the binaries directly. The runner must allow the
+110-minute job and already support `docker:29-dind` with client certificates
+at `/certs/client`. The Docker client sends the build context to
+`tcp://docker:2376` over TLS.
+
+QEMU runs under TCG with two virtual CPUs and 4 GiB of guest RAM. The first
+boot requires Landlock ABI 9 or later and a PASS for each selected ACP and app
+research test. The second disables Landlock and requires both named tests
+that prove refusal before adapter startup. The boots have 52 and 15 minutes
+respectively, and both require their own success marker and QEMU exit status.
+Full acceptance remains `make check`.
 
 ## Isolated CLI example
 
