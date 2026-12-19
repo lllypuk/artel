@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -351,14 +352,31 @@ func TestResearchExecutorIndependentPostVerifyRejectsMutations(t *testing.T) {
 
 func TestResearchExecutorIsolationFailureBlocksBeforeStart(t *testing.T) {
 	f := newResearchFixture(t)
-	restore := app.SetProbeResearchIsolationForTest(func() error {
-		return acp.ErrIsolationUnavailable
-	})
-	defer restore()
+	if os.Getenv("ARTEL_CI_NO_LANDLOCK") == "1" {
+		if err := acp.ProbeResearchIsolation(); !errors.Is(err, acp.ErrIsolationUnavailable) {
+			t.Fatalf("CI requires unavailable research isolation in this guest, got %v", err)
+		}
+	} else {
+		t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
+			return acp.ErrIsolationUnavailable
+		}))
+	}
 
-	outcome, err := f.executor.Run(t.Context(), f.request("marker-if-spawned"))
+	marker := filepath.Join(f.base, "adapter-spawned")
+	req := f.request("marker-if-spawned")
+	req.Profile.Command = []string{f.pythonBin, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", marker}
+	outcome, err := f.executor.Run(t.Context(), req)
 	if !errors.Is(err, acp.ErrIsolationUnavailable) || outcome.Output != "" || outcome.Observation.FailureKind != acp.FailurePreflight {
 		t.Fatalf("expected ErrIsolationUnavailable preflight, got outcome=%+v err=%v", outcome, err)
+	}
+	for _, path := range []string{
+		marker,
+		filepath.Join(f.dataDir+".worktrees", ".research"),
+		filepath.Join(f.dataDir+".worktrees", ".research-runtime"),
+	} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("preflight touched %s: %v", path, err)
+		}
 	}
 	f.assertCleanResidualAndPreservedState()
 }
@@ -601,23 +619,50 @@ func TestResearchExecutorCancelReapsDescendantsAndCleansUp(t *testing.T) {
 		return nil
 	}
 
-	done := make(chan struct {
+	type result struct {
 		out app.ResearchOutcome
 		err error
-	}, 1)
+	}
+	done := make(chan result, 1)
 	go func() {
 		o, e := f.executor.Run(ctx, req)
-		done <- struct {
-			out app.ResearchOutcome
-			err error
-		}{o, e}
+		done <- result{o, e}
 	}()
+	cancelAndWait := func() result {
+		cancel()
+		select {
+		case res := <-done:
+			return res
+		case <-time.After(35 * time.Second):
+			t.Fatal("research cleanup did not finish after cancellation")
+			return result{}
+		}
+	}
 
-	<-promptStarted
+	select {
+	case <-promptStarted:
+	case res := <-done:
+		t.Fatalf("research ended before prompt: out=%+v err=%v", res.out, res.err)
+	case <-time.After(20 * time.Second):
+		res := cancelAndWait()
+		t.Fatalf("timed out waiting for prompt: out=%+v err=%v", res.out, res.err)
+	}
+
 	// Wait briefly until the adapter writes its setsid grandchild PID into its ephemeral TMPDIR.
 	var adapterPID, gcPID int
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(15 * time.Millisecond)
+	defer poll.Stop()
+	for adapterPID == 0 || gcPID == 0 {
+		select {
+		case res := <-done:
+			t.Fatalf("research ended before adapter wrote PIDs: out=%+v err=%v", res.out, res.err)
+		case <-deadline.C:
+			res := cancelAndWait()
+			t.Fatalf("timed out waiting for hang-setsid adapter and grandchild PIDs: out=%+v err=%v", res.out, res.err)
+		case <-poll.C:
+		}
 		matches, _ := filepath.Glob(filepath.Join(f.dataDir+".worktrees", ".research-runtime", "*", "tmp", "pids.json"))
 		if len(matches) == 1 {
 			data, err := os.ReadFile(matches[0])
@@ -628,20 +673,12 @@ func TestResearchExecutorCancelReapsDescendantsAndCleansUp(t *testing.T) {
 				}
 				if json.Unmarshal(data, &pids) == nil && pids.Adapter > 0 && pids.Grandchild > 0 {
 					adapterPID, gcPID = pids.Adapter, pids.Grandchild
-					break
 				}
 			}
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if adapterPID == 0 || gcPID == 0 {
-		cancel()
-		<-done
-		t.Fatal("timed out waiting for hang-setsid adapter and grandchild PIDs")
 	}
 
-	cancel()
-	res := <-done
+	res := cancelAndWait()
 	if res.err == nil || res.out.Output != "" {
 		t.Fatalf("expected error and empty output on cancel, got out=%+v err=%v", res.out, res.err)
 	}
@@ -701,6 +738,59 @@ func TestResearchExecutorDeferredWorktreeCleanupUnderLockContention(t *testing.T
 	t.Run("internal_lock_contended_past_wait_budget", testResearchDeferredCleanupInternalLock)
 	t.Run("external_lock_project_contended_past_wait_budget", testResearchDeferredCleanupExternalLock)
 	t.Run("early_runtime_creation_failure_under_lock_contention", testResearchDeferredCleanupEarlyRuntimeFailure)
+}
+
+func TestResearchExecutorReleasesDirectoryOnCleanupLockFailure(t *testing.T) {
+	f := newResearchFixture(t)
+	gc := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(gc)
+
+	lockErr := errors.New("project lock unavailable")
+	var calls atomic.Int32
+	f.executor.LockProject = func(context.Context, string) (func(), error) {
+		if calls.Add(1) == 1 {
+			return func() {}, nil
+		}
+		return nil, lockErr
+	}
+
+	var checkout, pin string
+	t.Cleanup(app.SetBeforeResearchCleanupForTest(func(path, _ string) {
+		checkout = path
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			fd := filepath.Join("/proc/self/fd", entry.Name())
+			if target, err := os.Readlink(fd); err == nil && target == checkout {
+				pin = fd
+				break
+			}
+		}
+	}))
+
+	outcome, err := f.executor.Run(t.Context(), f.request("ok"))
+	if !errors.Is(err, worktree.ErrResearchCleanupFailed) || !errors.Is(err, lockErr) || outcome.Output != "" {
+		t.Fatalf("expected cleanup lock failure and withheld output, got outcome=%+v err=%v", outcome, err)
+	}
+	if pin == "" {
+		t.Fatal("expected an open checkout directory descriptor before cleanup")
+	}
+	if target, err := os.Readlink(pin); err == nil && target == checkout {
+		t.Fatalf("cleanup lock failure leaked the checkout descriptor %s", pin)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if head := f.git(checkout, "rev-parse", "HEAD"); head != f.c1 {
+		t.Fatalf("expected checkout at %s after lock failure, got %s", f.c1, head)
+	}
+	if status := f.git(checkout, "status", "--porcelain"); status != "" {
+		t.Fatalf("checkout files changed after lock failure: %s", status)
+	}
+	if registered := f.git(f.repoDir, "worktree", "list", "--porcelain"); !strings.Contains(registered, "worktree "+checkout+"\n") {
+		t.Fatalf("checkout registration was removed after lock failure: %s", registered)
+	}
 }
 
 func testResearchDeferredCleanupInternalLock(t *testing.T) {

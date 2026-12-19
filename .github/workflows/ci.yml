@@ -12,8 +12,11 @@ permissions:
 jobs:
   go:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -21,11 +24,97 @@ jobs:
       - uses: golangci/golangci-lint-action@v7
         with:
           version: v2.16.0
-      - name: Versions, format, tests, race and build
+      - name: Versions, format, host packages and build
+        shell: bash
         run: |
           go version
           golangci-lint version
           test -z "$(gofmt -l cmd internal)"
-          go test ./...
-          go test -race ./...
+          export LC_ALL=C
+          go list ./... | sort > "$RUNNER_TEMP/all-packages"
+          go list ./internal/acp ./internal/app | sort > "$RUNNER_TEMP/vm-packages"
+          test "$(wc -l < "$RUNNER_TEMP/vm-packages")" -eq 2
+          test -z "$(comm -13 "$RUNNER_TEMP/all-packages" "$RUNNER_TEMP/vm-packages")"
+          comm -23 "$RUNNER_TEMP/all-packages" "$RUNNER_TEMP/vm-packages" > "$RUNNER_TEMP/host-packages"
+          mapfile -t packages < "$RUNNER_TEMP/host-packages"
+          test "${#packages[@]}" -gt 0
+          go test -count=1 "${packages[@]}"
+          go test -race -count=1 -timeout=20m "${packages[@]}"
           go build ./cmd/...
+
+  research-vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Prepare offline guest and build verified Linux kernel
+        shell: bash
+        run: |
+          inputs="$(mktemp -d "$RUNNER_TEMP/research-vm.XXXXXX")"
+          cleanup_inputs() {
+            local status=$? cleanup_status=0
+            # Go module directories and the copied toolchain can be read-only.
+            find -P "$inputs" -type d -exec chmod u+w -- {} + || cleanup_status=$?
+            rm -rf -- "$inputs" || cleanup_status=$?
+            exit "$((status == 0 ? cleanup_status : status))"
+          }
+          trap cleanup_inputs EXIT
+          export GOTOOLCHAIN=local GOMODCACHE="$inputs/modules" GOWORK=off
+          go mod download
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+          cp -a "$(go env GOROOT)" "$inputs/go"
+          cp .github/ci/research-vm-guest "$inputs/"
+          git archive --format=tar HEAD > "$inputs/source.tar"
+          docker build --file .github/ci/research-vm.Dockerfile --tag artel-research-ci "$inputs"
+      - name: Run full ACP and app suites with Landlock and check fail-closed without it
+        shell: bash
+        run: |
+          accel=tcg,thread=multi
+          cpu=max
+          devices=()
+          kvm_gid="$(getent group kvm | cut -d: -f3 || true)"
+          if [[ -c /dev/kvm && -n "$kvm_gid" ]]; then
+            read -r device_gid mode < <(stat -c '%g %a' /dev/kvm)
+            if [[ -r /dev/kvm && -w /dev/kvm ]] ||
+               { [[ "$device_gid" == "$kvm_gid" ]] && (( (8#$mode & 0060) == 0060 )); }; then
+              accel=kvm
+              cpu=host
+              devices=(--device=/dev/kvm --group-add="$kvm_gid")
+            fi
+          fi
+          echo "QEMU accelerator $accel"
+          run_guest() {
+            local mode="$1" lsm="$2" budget="$3"
+            local log="$RUNNER_TEMP/research-vm-$mode.log"
+            local -a status
+            set +e
+            docker run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+              --user "$(id -u):$(id -g)" \
+              "${devices[@]}" --entrypoint timeout artel-research-ci \
+              -k 15s "$budget" qemu-system-x86_64 \
+              -accel "$accel" -cpu "$cpu" -smp 2 -m 4096 -nodefaults \
+              -nic none -display none -monitor none -serial stdio -no-reboot \
+              -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+              -drive file=/vm/root.qcow2,if=virtio,format=qcow2,snapshot=on \
+              -kernel /vm/bzImage \
+              -append "console=ttyS0 root=/dev/vda rw init=/ci-init lsm=$lsm artel_ci=$mode panic=1" \
+              | tee "$log"
+            status=("${PIPESTATUS[@]}")
+            set -e
+            # Only the guest init can signal success through isa-debug-exit.
+            if [[ "${status[0]}" != 33 || "${status[1]}" != 0 ]] ||
+               [[ "$(tr -d '\r' < "$log" | grep -cFx "ARTEL_CI_PASS $mode" || true)" != 1 ]]; then
+              echo "Guest $mode failed or did not finish (QEMU exit ${status[0]})" >&2
+              return 1
+            fi
+          }
+          # Allow both 20-minute test runs plus boot and cold builds.
+          run_guest supported landlock 52m
+          run_guest unavailable capability 15m

@@ -243,14 +243,22 @@ func TestRunResearchEnforcesOSWriteMetadataAndSecretIsolation(t *testing.T) {
 func TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable(t *testing.T) {
 	t.Run("preflight_probe_unavailable", func(t *testing.T) {
 		turn, _, _, _ := baseResearchTurn(t, "marker-if-spawned")
-		researchTestMu.Lock()
-		researchIsolationProbeHook = func() error { return ErrIsolationUnavailable }
-		researchTestMu.Unlock()
-		defer func() {
+		if os.Getenv("ARTEL_CI_NO_LANDLOCK") == "1" {
+			if err := ProbeResearchIsolation(); !errors.Is(err, ErrIsolationUnavailable) {
+				t.Fatalf("CI requires unavailable research isolation in this guest, got %v", err)
+			} else {
+				t.Log(err)
+			}
+		} else {
 			researchTestMu.Lock()
-			researchIsolationProbeHook = nil
+			researchIsolationProbeHook = func() error { return ErrIsolationUnavailable }
 			researchTestMu.Unlock()
-		}()
+			t.Cleanup(func() {
+				researchTestMu.Lock()
+				researchIsolationProbeHook = nil
+				researchTestMu.Unlock()
+			})
+		}
 
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()

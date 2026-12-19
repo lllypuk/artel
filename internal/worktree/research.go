@@ -52,26 +52,29 @@ type ResearchWorktree struct {
 	Path          string
 	AdminGitDir   string
 
-	worktreeDev string
-	worktreeIno string
+	reserved    reservedResearchDir
 	gitFileDev  string
 	gitFileIno  string
 	adminMarker string
 
-	mu      sync.Mutex
-	cleaned bool
+	mu         sync.Mutex
+	cleaned    bool
+	cleanupErr error
 }
 
 type reservedResearchDir struct {
 	path   string
 	parent string
-	dev    string
-	ino    string
+	dir    *os.File
+	info   os.FileInfo
 }
 
 // PrepareResearchWorktree validates projectRoot, optional expectedRepoCommonDir,
 // and pinnedSHA, then creates a fresh ephemeral detached worktree under
 // <dataDir>.worktrees/.research/<uuid> without creating any Git branch.
+// On success the returned worktree owns the open directory descriptor. Its
+// caller must end ownership via Cleanup or, if cleanup cannot safely begin,
+// AbandonCleanup. Preparation failures release the descriptor before returning.
 func (m Manager) PrepareResearchWorktree(
 	ctx context.Context,
 	projectRoot, expectedRepoCommonDir, pinnedSHA string,
@@ -122,9 +125,7 @@ func (m Manager) PrepareResearchWorktree(
 	if err := local.CheckNoSymlinks(wtPath); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnsafePath, err)
 	}
-	// Exclusively reserve an empty directory and record its (dev, ino) BEFORE
-	// invoking git worktree add so partial-failure cleanup always has positive
-	// ownership proof and never deletes a foreign same-UID directory.
+	// Reserve and pin the empty directory before invoking git worktree add.
 	reserved, err := reserveResearchDir(researchParent, wtPath)
 	if err != nil {
 		return nil, err
@@ -144,7 +145,7 @@ func materializeResearchWorktree(ctx context.Context, projectRoot, repoCommonDir
 		"worktree", "add", "--no-checkout", "--detach", "--", wtPath, pinnedSHA); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrInvalidRepository, err)
 	}
-	if _, _, err := verifyReservedDirIdentity(reserved); err != nil {
+	if err := requireReservedDir(reserved); err != nil {
 		return "", err
 	}
 	wtGitDir, err := verifyDetachedWorktreeInternalGit(ctx, defaultGitTimeout, wtPath, repoCommonDir)
@@ -167,16 +168,61 @@ func reserveResearchDir(researchParent, wtPath string) (reservedResearchDir, err
 	if err := os.Mkdir(wtPath, 0o700); err != nil {
 		return reservedResearchDir{}, fmt.Errorf("%w: cannot reserve research worktree directory: %w", ErrWorkspaceCollision, err)
 	}
-	dev, ino, err := statDevIno(wtPath, true)
+	info, err := os.Lstat(wtPath)
 	if err != nil {
 		return reservedResearchDir{}, fmt.Errorf("%w: cannot capture reserved worktree identity: %w", ErrUnsafePath, err)
 	}
-	return reservedResearchDir{
-		path:   wtPath,
-		parent: researchParent,
-		dev:    dev,
-		ino:    ino,
-	}, nil
+	reserved := reservedResearchDir{path: wtPath, parent: researchParent, info: info}
+	// Holding the open directory prevents its inode from being recycled even
+	// after unlink. os.OpenFile opens the descriptor close-on-exec.
+	// #nosec G304 -- Opens only the reserved directory without following a symlink.
+	dir, err := os.OpenFile(wtPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return reservedResearchDir{}, joinPartialCleanupErr(
+			fmt.Errorf("%w: cannot pin reserved worktree directory: %w", ErrUnsafePath, err),
+			removeEmptyReservedResearchDir(reserved),
+		)
+	}
+	opened, err := dir.Stat()
+	if err != nil {
+		defer func() { _ = dir.Close() }()
+		return reservedResearchDir{}, joinPartialCleanupErr(
+			fmt.Errorf("%w: cannot stat reserved worktree descriptor: %w", ErrUnsafePath, err),
+			removeEmptyReservedResearchDir(reserved),
+		)
+	}
+	if !os.SameFile(info, opened) {
+		_ = dir.Close()
+		return reservedResearchDir{}, fmt.Errorf("%w: reserved research worktree changed while opening", ErrWorkspaceReplaced)
+	}
+	reserved.dir = dir
+	if err := requireReservedDir(reserved); err != nil {
+		_ = dir.Close()
+		return reservedResearchDir{}, err
+	}
+	return reserved, nil
+}
+
+// This reservation has not been used by Git. Remove only the original empty
+// directory after checking the parent, type and identity again. Rmdir also
+// rejects a symlink or nonempty directory if one appears before the syscall.
+func removeEmptyReservedResearchDir(reserved reservedResearchDir) error {
+	matches, _, err := verifyReservedDirIdentity(reserved)
+	if err == nil && matches {
+		err = syscall.Rmdir(reserved.path)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: cannot remove unused research reservation: %w", ErrResearchCleanupFailed, err)
+	}
+	return nil
+}
+
+func requireReservedDir(reserved reservedResearchDir) error {
+	matches, _, err := verifyReservedDirIdentity(reserved)
+	if err == nil && !matches {
+		return fmt.Errorf("%w: reserved research worktree disappeared", ErrWorkspaceReplaced)
+	}
+	return err
 }
 
 func joinPartialCleanupErr(primary, cleanupErr error) error {
@@ -195,12 +241,8 @@ func (m Manager) finalizeResearchWorktree(
 	expectedAdminDir string,
 ) (*ResearchWorktree, error) {
 	wtPath := reserved.path
-	wtDev, wtIno, err := statDevIno(wtPath, true)
-	if err != nil || wtDev != reserved.dev || wtIno != reserved.ino {
-		return nil, joinPartialCleanupErr(
-			fmt.Errorf("%w: reserved research worktree directory changed before finalize", ErrWorkspaceReplaced),
-			cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved),
-		)
+	if err := requireReservedDir(reserved); err != nil {
+		return nil, joinPartialCleanupErr(err, cleanupPartialResearchWorktree(projectRoot, repo.commonDir, reserved))
 	}
 	wtGitDir, err := verifyDetachedWorktreeInternalGit(ctx, defaultGitTimeout, wtPath, repo.commonDir)
 	if err != nil {
@@ -227,8 +269,7 @@ func (m Manager) finalizeResearchWorktree(
 		BaseRevision:  pinnedSHA,
 		Path:          wtPath,
 		AdminGitDir:   wtGitDir,
-		worktreeDev:   wtDev,
-		worktreeIno:   wtIno,
+		reserved:      reserved,
 		gitFileDev:    gfDev,
 		gitFileIno:    gfIno,
 		adminMarker:   marker,
@@ -248,9 +289,8 @@ func (w *ResearchWorktree) VerifyClean(ctx context.Context) error {
 		return fmt.Errorf("%w: uninitialized research worktree", ErrInvalidInput)
 	}
 	w.mu.Lock()
-	cleaned := w.cleaned
-	w.mu.Unlock()
-	if cleaned {
+	defer w.mu.Unlock()
+	if w.cleaned {
 		return fmt.Errorf("%w: research worktree already cleaned up", ErrWorkspaceLost)
 	}
 	if err := w.verifyFSAndAdminIdentity(ctx); err != nil {
@@ -271,11 +311,11 @@ func (w *ResearchWorktree) verifyFSAndAdminIdentity(ctx context.Context) error {
 			return fmt.Errorf("%w: %w", ErrUnsafePath, err)
 		}
 	}
-	wtDev, wtIno, err := statDevIno(w.Path, true)
+	info, err := os.Lstat(w.Path)
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%w: %s", ErrWorkspaceLost, w.Path)
 	}
-	if err != nil || wtDev != w.worktreeDev || wtIno != w.worktreeIno {
+	if err != nil || !os.SameFile(info, w.reserved.info) {
 		return fmt.Errorf("%w: research worktree directory identity changed", ErrWorkspaceReplaced)
 	}
 	gfDev, gfIno, err := statDevIno(filepath.Join(w.Path, ".git"), false)
@@ -357,6 +397,8 @@ func (w *ResearchWorktree) verifyStatusClean(ctx context.Context) error {
 // entry, using a detached timeout context so cancellation cannot skip cleanup.
 // It refuses to follow symlinks or remove replaced paths and never runs global
 // `git worktree prune`.
+// The first Cleanup or AbandonCleanup ends ownership and closes the directory
+// descriptor even on error. Subsequent calls return the stored result.
 func (w *ResearchWorktree) Cleanup(ctx context.Context) error {
 	if w == nil {
 		return nil
@@ -364,8 +406,33 @@ func (w *ResearchWorktree) Cleanup(ctx context.Context) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.cleaned {
-		return nil
+		return w.cleanupErr
 	}
+	return w.finishCleanup(w.cleanup(ctx))
+}
+
+// AbandonCleanup releases the directory pin when the caller can no longer
+// acquire the project lock. It leaves the checkout and Git registration alone.
+// Like Cleanup it is terminal. It records cause for subsequent calls to either method.
+func (w *ResearchWorktree) AbandonCleanup(cause error) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.cleaned {
+		return w.cleanupErr
+	}
+	return w.finishCleanup(cause)
+}
+
+func (w *ResearchWorktree) finishCleanup(err error) error {
+	w.cleaned = true
+	w.cleanupErr = err
+	if w.reserved.dir != nil {
+		_ = w.reserved.dir.Close()
+	}
+	return err
+}
+
+func (w *ResearchWorktree) cleanup(ctx context.Context) error {
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), researchCleanupTimeout)
 	defer cancel()
 
@@ -405,7 +472,6 @@ func (w *ResearchWorktree) Cleanup(ctx context.Context) error {
 	if len(errs) > 0 {
 		return fmt.Errorf("%w: %w", ErrResearchCleanupFailed, errors.Join(errs...))
 	}
-	w.cleaned = true
 	return nil
 }
 
@@ -426,8 +492,7 @@ func (w *ResearchWorktree) verifyOwnedCheckoutForCleanup() (matches, exists bool
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return false, true, fmt.Errorf("%w: research worktree path replaced", ErrWorkspaceReplaced)
 	}
-	dev, ino, serr := statDevIno(w.Path, true)
-	if serr != nil || dev != w.worktreeDev || ino != w.worktreeIno {
+	if !os.SameFile(info, w.reserved.info) {
 		return false, true, fmt.Errorf("%w: research worktree identity mismatch on cleanup", ErrWorkspaceReplaced)
 	}
 	return true, true, nil
@@ -519,8 +584,7 @@ func verifyReservedDirIdentity(reserved reservedResearchDir) (matches, exists bo
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return false, true, fmt.Errorf("%w: reserved research worktree path replaced", ErrWorkspaceReplaced)
 	}
-	dev, ino, serr := statDevIno(reserved.path, true)
-	if serr != nil || dev != reserved.dev || ino != reserved.ino {
+	if !os.SameFile(info, reserved.info) {
 		return false, true, fmt.Errorf("%w: reserved research worktree identity mismatch", ErrWorkspaceReplaced)
 	}
 	return true, true, nil
@@ -630,6 +694,7 @@ func resolveVerifiedPartialAdmin(wtPath, repoCommonDir string) (adminDir, dev, i
 }
 
 func cleanupPartialResearchWorktree(projectRoot, repoCommonDir string, reserved reservedResearchDir) error {
+	defer func() { _ = reserved.dir.Close() }()
 	cleanCtx, cancel := context.WithTimeout(context.Background(), researchCleanupTimeout)
 	defer cancel()
 
