@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	supervisorName        = "arteld-acp-turn-supervisor"
-	commandSupervisorName = "arteld-command-supervisor"
-	cleanupTimeout        = 5 * time.Second
-	defaultMaxCmdStdout   = 8 << 20
-	defaultMaxCmdStderr   = 64 << 10
+	supervisorName         = "arteld-acp-turn-supervisor"
+	commandSupervisorName  = "arteld-command-supervisor"
+	researchSupervisorName = "arteld-acp-research-supervisor"
+	cleanupTimeout         = 5 * time.Second
+	defaultMaxCmdStdout    = 8 << 20
+	defaultMaxCmdStderr    = 64 << 10
 
 	// SetupTempFailExitCode (BSD EX_TEMPFAIL = 75) is the narrow positive exit
 	// signal an ACP adapter emits when setup fails due to a proven transient
@@ -107,6 +108,8 @@ func SupervisorEntrypoint() {
 		acpSupervisorEntrypoint()
 	case commandSupervisorName:
 		commandSupervisorEntrypoint()
+	case researchSupervisorName:
+		researchSupervisorEntrypoint()
 	}
 }
 
@@ -247,13 +250,17 @@ func reapDescendants() {
 }
 
 func classifySupervisedSetupExit(obs *TurnObservation, result *error, statusRes pipeReadResult, ctxErr error) {
+	var st supervisedStatus
+	statusOK := statusRes.err == nil && json.Unmarshal(statusRes.data, &st) == nil
+	classifySupervisedSetupStatus(obs, result, st, statusOK, ctxErr)
+}
+
+func classifySupervisedSetupStatus(obs *TurnObservation, result *error, st supervisedStatus, statusOK bool, ctxErr error) {
 	obs.SetupRetryable = false
 	if ctxErr != nil || obs.PromptStarted || *result == nil {
 		obs.SetupMissingModelOption = false
 		return
 	}
-	var st supervisedStatus
-	statusOK := statusRes.err == nil && json.Unmarshal(statusRes.data, &st) == nil
 	if obs.SetupMissingModelOption {
 		if !statusOK || (!st.Signaled && st.ExitCode != 0) {
 			obs.SetupMissingModelOption = false

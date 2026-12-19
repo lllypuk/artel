@@ -1,0 +1,141 @@
+# Безопасный исследовательский ход через общий ACP (2Б)
+
+Документ описывает внутренний контракт вызова, модель изоляции ОС, порядок проверки результата, границы доверия и остаточные ограничения изолированного исполнителя одного исследовательского хода до утверждения плана эпика.
+
+Связь с архитектурой: [целевая архитектура](target.md), [план локального эпика](../plans/20261218-local-epic.md).
+
+## Назначение и граница ответственности
+
+Исполнитель `app.ResearchExecutor` выполняет ровно один исследовательский ход чтения в изолированной временной копии Git на закреплённом полном SHA через общий протокол ACP v1.
+
+- **Входит в 2Б:** подготовка временного detached worktree без рабочей ветки и без исполнения внешних Git-фильтров, изоляция процесса адаптера и всех потомков на уровне ОС до запуска (файловая система, метаданные, сигналы и x32/compat ABI), запуск новой сессии ACP с явной инструкцией режима чтения, подтверждённая остановка всего дерева процессов, независимая пост-проверка Git и адресная очистка только собственных временных каталогов.
+- **Не входит в 2Б:** планирование в очереди ACP, схема SQLite, сохранение и версионирование предложений эпика, решения владельца, API/CLI/TUI и изменения обычного пути разработки (`internal/app/acp.go`, `internal/app/workspaces.go`). Эти части подключаются инициатором на этапе стыковки 2А и 2Б.
+- **Обычная разработка не меняется:** `acp.Run` и `ACPWorkers` сохраняют прежнее поведение; исследовательский режим никогда не активируется автоматически для обычных карточек.
+
+## Точка интеграции для инициатора
+
+При стыковке 2А и 2Б инициатор вызывает `(*app.ResearchExecutor).Run(ctx, app.ResearchRequest)` из ядра (`internal/app/epic_research.go`). Защита размещения рабочих копий (`ForbiddenRoots`) и запрет чтения приватных секретов (`PrivateReadDeniedPaths`) разделены, чтобы установленные под `/usr` или общие бинарники (`artelctl`, `revmux`, `agy`) не блокировали запуск координатора:
+
+```go
+exec := &app.ResearchExecutor{
+    DataDir:                paths.DataDir,
+    ForbiddenRoots:         app.WorkspaceForbiddenRoots(paths, instance, acpCfg),
+    PrivateReadDeniedPaths: app.ResearchPrivateDeniedPaths(paths, instance, acpCfg),
+    CleanupLock:            cleanupLock,
+    LockProject:            workspacesLockFunc, // опционально: общая per-project блокировка Git
+}
+
+outcome, err := exec.Run(ctx, app.ResearchRequest{
+    ProjectRoot:           project.RootPath,
+    ExpectedRepoCommonDir: pinnedRepoCommonDir, // опционально; сверяется при непустом значении
+    PinnedSHA:             pinnedCommitSHA,     // полный канонический SHA (40 для sha1, 64 для sha256)
+    Profile:               projectACP.Coordinator,
+    Prompt:                researchTaskPrompt,
+    AllowedReadPaths:      extraAdapterReadPaths, // опционально: пути самого адаптера вне /usr
+    Timeout:               time.Duration(acpCfg.TurnTimeoutSeconds) * time.Second,
+    MaxOutputBytes:        acp.DefaultResearchMaxOutputBytes,
+    BeforePrompt:          beforePromptCallback,  // опционально: синхронный колбэк до session/prompt
+})
+```
+
+### Входной контракт (`app.ResearchRequest`)
+
+| Поле | Требование |
+| --- | --- |
+| `ProjectRoot` | Канонический абсолютный каталог без симлинков, верхний уровень non-bare Git-репозитория |
+| `ExpectedRepoCommonDir` | Если задан, должен совпадать с каноническим `--git-common-dir` репозитория |
+| `PinnedSHA` | Полный канонический SHA существующего commit-объекта формата репозитория |
+| `Profile` | Валидный профиль ACP (`Command`, `Model`, опциональные `Level`/`Options`); поддержка конкретного CLI не зашивается в ядро |
+| `Prompt` | Непустая UTF-8 инструкция задачи; исполнитель добавляет обязательный префикс режима чтения с `PinnedSHA` |
+| `AllowedReadPaths` | Опциональные канонические пути только для чтения (например, каталог/скрипт адаптера вне `/usr`), не пересекающиеся с защищёнными корнями, `PrivateReadDeniedPaths` и каталогом управляемых worktree (`<DataDir>.worktrees`); широкие корни (`/`, `/tmp`, `/var/tmp`, `/home`, `/etc`, `/proc`, `/dev`) отклоняются |
+| `Timeout` | Положительный таймаут (по умолчанию `300s`, предел `3600s`), ограничивающий `turnCtx` поверх родительского `ctx` |
+| `MaxOutputBytes` | Предел собираемого текста `agent_message_chunk` (по умолчанию `256 KiB`, предел `1 MiB`) |
+| `BeforePrompt` | Опциональный синхронный колбэк `func(sessionID string, info acp.SessionInfo) error`, вызываемый в горутине `Run` после `session/new` и подтверждения параметров профиля, строго до отправки `session/prompt`. Возврат ненулевой ошибки прерывает ход до промпта, запускает reaping и очистку |
+
+### Выходной контракт (`app.ResearchOutcome`), таймауты и отмена
+
+`ResearchExecutor.Run` возвращает непустой `ResearchOutcome{BaseRevision, RepoCommonDir, Output, Observation}` **только** при выполнении всех условий:
+
+1. Пройден preflight изоляции ОС до создания временного worktree и запуска процесса.
+2. Временный detached worktree создан без небезопасных внешних Git-фильтров и прошёл стартовую сверку.
+3. Адаптер завершил свежую сессию ACP (`session/new`, без `session/load`) со `stopReason == "end_turn"` и выдал непустой валидный UTF-8 текст из своей `sessionId` в пределах `MaxOutputBytes` (без битых байт UTF-8 и непарных UTF-16 суррогатов).
+4. Супервизор завершился с кодом `0` и явно подтвердил reaping всех потомков (`descendants_reaped == true`) после `Wait4 == ECHILD`. Завершение `session/prompt` со `stopReason == "end_turn"` со стороны адаптера и штатный выход супервизора с кодом `0` после reaping различаются: адаптер может оставаться живым в ожидании stdin до закрытия трубы супервизором, но результат допустим только после обоих подтверждений.
+5. `turnCtx` не отменён и его срок не истёк ни после завершения ACP/reaping, ни во время `VerifyClean`, ни после очистки. При истечении `turnCtx` выставляется `Observation.FailureKind = acp.FailureTimeout`, а результат не выдаётся.
+6. Независимая пост-проверка `worktree.ResearchWorktree.VerifyClean(turnCtx)` подтвердила сохранность идентичности worktree/`.git`/`AdminGitDir`, отсутствие небезопасных Git-фильтров, отсоединённый `HEAD == PinnedSHA` и пустой `git status --porcelain --untracked-files=all`.
+7. Однократная адресная очистка временного detached worktree, его admin-каталога и приватных `HOME`/`TMPDIR` завершилась без ошибок в пределах окна ожидания вызывающей стороны (`15s` на захват per-project блокировки Git). Бюджет ожидания вызывающей стороны отделён от жизненного цикла самой очистки: если per-project блокировка (внутренняя или переданная через `LockProject`) удерживается конкурирующей операцией дольше бюджета ожидания, `Run` возвращает `worktree.ErrResearchCleanupFailed` с пустым `Output`, при этом запущенная горутина очистки сохраняет ответственность, дожидается освобождения блокировки через `context.WithoutCancel` независимо от отмены хода, выполняет `wt.Cleanup` ровно один раз и освобождает блокировку.
+
+При нарушении любого условия возвращается ошибка, а `ResearchOutcome.Output` всегда пуст (`""`). Валидацию доменной структуры предложения и сохранение выполняет вызывающая сторона на этапе стыковки.
+
+### Типизированные ошибки
+
+- `acp.ErrIsolationUnavailable` — недоступны требования изоляции ОС (не-Linux, неподдерживаемая архитектура, Landlock ABI < 9, недоступен seccomp-фильтр, пересечение системного пути чтения с защищёнными/запрещёнными корнями или отказ применения в супервизоре с кодом `125`).
+- `acp.ErrCleanupPending` — супервизор не подтвердил reaping всех потомков (аварийный выход, таймаут или отсутствие квитанции `descendants_reaped`). Пост-проверка Git не выполняется, оба флага повтора setup сбрасываются, результат не выдаётся.
+- `acp.ErrOutputTooLarge` — поток `agent_message_chunk` превысил `MaxOutputBytes`.
+- `acp.ErrInvalidResearchOutput` — исходные байты `agent_message_chunk` содержат невалидный UTF-8 или непарный UTF-16 суррогат.
+- `worktree.ErrUnsafeGitFilter` — в локальной или подключаемой (`include`/`includeIf`) конфигурации Git заданы внешние фильтры `filter.*.smudge`, `filter.*.clean` или `filter.*.process`.
+- `app.ErrResearchVerifyFailed` (оборачивает `worktree.ErrResearchWorktreeDirty`, `worktree.ErrResearchHeadChanged`, `worktree.ErrWorkspaceReplaced`, `worktree.ErrUnsafeGitFilter` и др.) — независимая пост-проверка выявила изменение файлов, индекса, `HEAD`, подмену копии, появление фильтра или ошибку ожидания Git (`exec.ErrWaitDelay`).
+- `app.ErrEmptyResearchOutput` — ход завершился `end_turn` без содержательного текста.
+- `worktree.ErrResearchCleanupFailed`, `app.ErrResearchRuntimeCleanup` — не удалось безопасно удалить временную копию или runtime-каталог.
+
+## Жизненный цикл и политика Git-конфигурации
+
+1. **Preflight изоляции ОС (`acp.ProbeResearchIsolation`)** — выполняется до создания временных каталогов и запуска процессов.
+2. **Подготовка временного detached worktree и политика фильтров (`internal/worktree/research.go`)**:
+   - Для всех Git-команд исследовательского контура (проверка фильтров, подготовка, сверка, очистка) используется единое очищенное окружение `researchGitEnv`, удаляющее все унаследованные переменные `GIT_*` (включая `GIT_CONFIG`, чтобы исключить перенаправление `git config`), отключающее системную и глобальную конфигурации (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), а также хуки и fsmonitor (`-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`). Локальная конфигурация репозитория `.git/config` (и её `include`/`includeIf`) продолжает читаться Git, поэтому перед материализацией файлов действует двухфазная защита от фильтров:
+     1. проверка эффективной конфигурации в `ProjectRoot` (`git config --list -z`) на наличие непустых `filter.*.smudge`, `filter.*.clean`, `filter.*.process`;
+     2. создание detached worktree без материализации файлов (`git worktree add --no-checkout --detach -- <path> <PinnedSHA>`) в эксклюзивно зарезервированный каталог под `<DataDir>.worktrees/.research/<uuid>`;
+     3. немедленная сверка до материализации: неизменность `dev/ino` зарезервированного каталога, фактический `--show-toplevel == <path>`, `--git-common-dir == <RepoCommonDir>`, `--git-dir == <AdminGitDir>` внутри `<RepoCommonDir>/worktrees/` и `gitdir`-backpointer (защита от подмены корня через `extensions.worktreeConfig` / повторяющийся `core.worktree`);
+     4. повторная проверка эффективной конфигурации внутри созданного `<path>` (`git -C <path> config --list -z`) для отлова условных `[includeIf "gitdir:..."]`, действующих только в каталоге worktree;
+     5. материализация дерева с явной привязкой `--git-dir=<AdminGitDir> --work-tree=<path>` (`git checkout --force --detach <PinnedSHA>`), повторная сверка `dev/ino` каталога, `.git` и `<AdminGitDir>`, запись маркера владения `artel-workspace-id`.
+3. **Чистое временное окружение** — под `<DataDir>.worktrees/.research-runtime/<uuid>` создаются пустые приватные (`0700`) каталоги `home` и `tmp`. `Profile.Home` не монтируется для записи и закрыт от чтения. При ошибке создания runtime-каталога используется тот же путь однократной блокируемой очистки worktree (включая отложенное доочищение после освобождения занятого лока проекта), а ошибка очистки объединяется с первичной ошибкой.
+4. **Супервизор и изоляция ОС (`internal/acp/research.go`, `internal/acp/isolation_linux.go`)** — отдельный вход `arteld-acp-research-supervisor` в `acp.SupervisorEntrypoint()`:
+   - включает `PR_SET_CHILD_SUBREAPER` на процесс супервизора;
+   - запускает адаптер с выделенного нелидерского потока ОС (`TID != PID`, закреплённого через `runtime.LockOSThread()` без `UnlockOSThread()`), сохраняя главный поток супервизора вне домена Landlock адаптера; на этом потоке устанавливаются `PR_SET_NO_NEW_PRIVS`, Landlock (файловый allow-list + `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` + `LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`), seccomp-BPF и только затем вызывается `os.StartProcess(Setpgid: true)`. При сбое изоляции супервизор завершается с кодом `125` до `os.StartProcess`;
+   - передаёт только минимальное окружение (`HOME`, `TMPDIR`, фиксированный `PATH=/usr/local/bin:/usr/bin:/bin`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `GIT_NO_LAZY_FETCH=1`, `GIT_NO_REPLACE_OBJECTS=1`, `ARTEL_ACP_MODE=read_only`) и только стандартные дескрипторы (без `ARTEL_OWNER_TOKEN`, `ARTEL_ACP_CLI`, `ARTEL_ACP_ENDPOINT`, `ARTEL_ACP_REQUEST`, `ARTEL_REQUEST_CREDENTIAL_FILE` и файла гранта).
+5. **Подтверждённый reaping потомков** — при нормальном выходе, отмене, таймауте или сбое супервизор завершает группу `-adapter.Pid` и адаптер (`SIGKILL`), затем безусловно выполняет `reapDescendants()` до `Wait4 == ECHILD` (включая `setsid`-потомков) и лишь после этого записывает квитанцию `{"descendants_reaped": true}` в служебный канал статуса и завершается с кодом `0`.
+6. **Независимая пост-проверка Git (`VerifyClean`)** — запускается только после подтверждённого reaping и с использованием строгого `gitRunResearchRO` (где `exec.ErrWaitDelay` считается ошибкой во всех запросах идентичности, списка worktree, `HEAD` и `status`): проверяет неизменность `dev/ino` worktree/`.git`, маркера `AdminGitDir` и `RepoCommonDir`, отсутствие небезопасных Git-фильтров, строго отсоединённый `HEAD == PinnedSHA` и пустой `git status --porcelain --untracked-files=all`.
+7. **Адресная очистка (`Cleanup`)** — выполняется ровно один раз на любом исходе (как после хода, так и при раннем сбое создания runtime-каталога). Приватный runtime-каталог (`HOME`/`TMPDIR`) удаляется немедленно без захвата блокировки проекта. Удаление временного detached worktree и его admin-каталога выполняется под per-project блокировкой (внутренней или `LockProject`) через `context.WithoutCancel`: если блокировка занята дольше окна ожидания вызывающей стороны (`15s`), `Run` немедленно отказывает с `worktree.ErrResearchCleanupFailed` и пустым `Output`, но фоновая горутина очистки не отменяется — после освобождения блокировки она однократно выполняет `wt.Cleanup` (с собственным лимитом Git-команд `15s`) и гарантированно освобождает блокировку. Перед `git worktree add` каталог эксклюзивно резервируется (`mkdir 0700`) с фиксацией `dev/ino`, а после `finalize` дополнительно фиксируются `dev/ino` файла `.git` и маркер `AdminGitDir`. И при штатной, и при частичной очистке перед каждым разрушительным шагом (включая повторную сверку после `git worktree remove`) проверяется совпадение `dev/ino`, отсутствие симлинков и `gitdir`-backpointer/маркер; при подмене каталога чужие данные сохраняются, а ошибка очистки объединяется с основной. Глобальный `git worktree prune` никогда не вызывается; пользовательские правки, ветки и чужие worktree сохраняются.
+
+## Требования ОС и границы доверия
+
+### Требования ОС
+
+- **Поддерживаемые платформы:** Linux `amd64` и Linux `arm64`.
+- **Ядро Linux:**
+  - включённый LSM **Landlock ABI ≥ 9** (требуется для `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, `LANDLOCK_ACCESS_FS_REFER`, `LANDLOCK_ACCESS_FS_TRUNCATE`, `LANDLOCK_ACCESS_FS_IOCTL_DEV`, `LANDLOCK_SCOPE_SIGNAL` и `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`);
+  - поддержка **seccomp-BPF** (`SECCOMP_GET_ACTION_AVAIL` для `SECCOMP_RET_ERRNO`);
+  - поддержка `PR_SET_CHILD_SUBREAPER` и `/proc/thread-self/children`.
+- На других ОС и архитектурах, либо при отключённых Landlock/seccomp или ABI < 9, исполнитель всегда отказывает до старта (`ErrIsolationUnavailable`).
+
+### Границы доверия (Landlock + seccomp-BPF)
+
+- **Чтение и выполнение (строгий allow-list, без права записи):**
+  - временный detached worktree (`Workspace`) — только файлы закреплённой ревизии (при прямом `RunResearch` запрещено пересечение `Workspace` с `ProjectRoot` и `RepoCommonDir`);
+  - исполняемый файл адаптера (вне репозитория, `<DataDir>.worktrees` и `PrivateReadDeniedPaths`) и явно перечисленные `AllowedReadPaths`;
+  - минимальный набор системных runtime-путей (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc/ld.so.*`, `/etc/ssl`, `/etc/ca-certificates`, `/etc/alternatives`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/passwd`, `/etc/group`, `/etc/localtime`, `/etc/timezone`, `/etc/gitconfig`, `/proc/sys`, `/proc/cpuinfo`, `/proc/meminfo`, `/dev/zero`, `/dev/urandom`, `/dev/random`); перед запуском каждый существующий путь и его каноническая цель (`EvalSymlinks`, включая алиасы вроде `/bin -> /usr/bin`) сверяются на отсутствие пересечений с `ProjectRoot`, `RepoCommonDir`, `Workspace`, `ManagedWorktreesRoot`, `HomeDir`, `TempDir` и `DeniedPaths`, при пересечении ход отклоняется до старта (`ErrIsolationUnavailable`).
+- **Запись (строгий allow-list):**
+  - только приватные каталоги конкретного хода `HOME` и `TMPDIR` (под `.research-runtime/<uuid>`) и файловое правило `READ|WRITE|TRUNCATE` для `/dev/null`.
+- **Закрыто и от чтения, и от записи:**
+  - общий Git-каталог (`RepoCommonDir`, включая локальный `config` с потенциальными секретами в remote URL / `http.extraHeader`, `HEAD`, `refs/`, `objects/` и метаданные других worktree в `worktrees/<other>`); все проверки Git выполняются исключительно доверенным ядром Artel;
+  - исходная рабочая копия проекта (`ProjectRoot`, включая незакоммиченные правки владельца);
+  - каталог БД демона (`DataDir`), файл владельческого токена (`TokenFile`), каталог грантов (`GrantDir`), `ReviewsRoot`, `Review.ConfigDir`, `Review.Home`, `Profile.Home`, соседние рабочие копии под `<DataDir>.worktrees`, `/tmp`, `/var/tmp` и домашний каталог пользователя ОС.
+- **Изоляция сигналов и Unix-сокетов (Landlock ABI ≥ 9):**
+  - `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` включён в обрабатываемые права без разрешения внешних путей и блокирует (`EACCES`) подключение адаптера и его потомков к внешним файловым Unix-сокетам (например, локальным сокетам демонов и наблюдателей);
+  - `LANDLOCK_SCOPE_SIGNAL` запрещает (`EPERM`) отправку сигналов из изолированного дерева (адаптера и всех его потомков) процессу супервизора и демону вне домена Landlock; неограниченный главный поток супервизора сохраняет право завершать и собирать (`reapDescendants`) всё дерево, включая `setsid`-потомков;
+  - `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` блокирует подключение к абстрактным Unix-сокетам вне домена.
+- **Защита метаданных, лимитов и ABI (seccomp-BPF):**
+  - на `amd64` системные вызовы x32 ABI (`nr >= 0x40000000`) и чужая архитектура ABI завершаются `SECCOMP_RET_KILL_PROCESS` до сравнения с нативными номерами; на `arm64` проверяется `AUDIT_ARCH_AARCH64`;
+  - `prlimit64` ограничен операциями над самим процессом (`pid == 0`): штатные запросы собственных лимитов среды исполнения сохраняются, а чтение или изменение лимитов супервизора и любых других процессов (`pid != 0`) возвращает `EACCES`;
+  - блокируются (`EACCES`) `chmod`/`fchmod`/`fchmodat`/`fchmodat2`, `chown`/`fchown`/`lchown`/`fchownat`, `utime`/`utimes`/`futimesat`/`utimensat`, `*setxattr*`/`*removexattr*`, а также `io_uring_setup`, `ptrace`, `process_vm_readv`, `process_vm_writev`, `mount`, `umount2`, `pivot_root`, `unshare`, `setns`.
+
+## Остаточные ограничения
+
+1. **Только Linux (`amd64`/`arm64`) с Landlock ABI ≥ 9 и seccomp-BPF.** На macOS/Windows и ядрах Linux без Landlock v9+ ход намеренно не запускается.
+2. **Сетевая изоляция не вводится в 2Б.** Реальному ACP-адаптеру при живом запуске требуется доступ к API модели; ограничение сети и политик провайдера остаются зоной конфигурации адаптера/хоста.
+3. **Seccomp блокирует `chmod`/`utimes`/`chown`/`xattr` на уровне процесса.** Поскольку seccomp-BPF не проверяет пути в памяти без гонок TOCTOU, эти вызовы возвращают `EACCES` повсеместно, включая временные `HOME`/`TMPDIR`. Адаптер должен задавать права при создании файлов (`open` с `O_CREAT`).
+4. **Репозитории с внешними Git-фильтрами отклоняются.** Локальные или подключаемые через `include`/`includeIf` фильтры `filter.*.smudge`/`.clean`/`.process` отклоняются до checkout (`worktree.ErrUnsafeGitFilter`), чтобы исключить исполнение произвольных команд и раскрытие секретов на этапе материализации.
+5. **Отсутствие прямого доступа адаптера к `RepoCommonDir`.** Адаптер читает файлы закреплённой ревизии в `Workspace`; команды `git` внутри адаптера, требующие чтения `RepoCommonDir`, получают отказ доступа, а проверки Git выполняет доверенное ядро.
+6. **Сторонние адаптеры вне `/usr`.** Если реальный ACP-адаптер установлен вне системных каталогов, вызывающая сторона явно передаёт его установочный каталог (без секретов и вне защищённых/запрещённых корней) в `ResearchRequest.AllowedReadPaths`.
+7. **Очистка при `ErrCleanupPending`.** Если супервизор не прислал квитанцию `descendants_reaped`, исполнитель не выполняет пост-проверку и не выдаёт результат, но выполняет однократную адресную попытку очистки своих каталогов; вызывающая сторона должна трактовать исход как отказ.
+8. **Отложенная очистка при длительном удержании блокировки проекта.** Если конкурирующая операция на том же проекте удерживает блокировку дольше окна ожидания вызывающей стороны, `Run` завершается ошибкой `worktree.ErrResearchCleanupFailed` с пустым `Output`, а удаление временного worktree завершается асинхронно после освобождения блокировки в том же процессе демона. Если процесс демона аварийно завершится (`SIGKILL`/сбой хоста) до освобождения блокировки, временный каталог `.research/<uuid>` может остаться на диске до внешней очистки.
+9. **Отсутствие привязки к очереди и хранилищу.** Дедупликация запусков, лимиты слотов проекта и разбор/сохранение предложения эпика выполняются инициатором при стыковке 2А и 2Б.

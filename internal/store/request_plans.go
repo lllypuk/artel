@@ -19,9 +19,10 @@ const (
 // SaveRequestPlanInput is the coordinator-supplied payload for recording an
 // immutable version of one work request's shared plan.
 type SaveRequestPlanInput struct {
-	ExpectedVersion int64    `json:"expected_version"`
-	Text            string   `json:"text"`
-	CardIDs         []string `json:"card_ids"`
+	ExpectedEpicVersion *int64   `json:"expected_epic_version,omitempty"`
+	ExpectedVersion     int64    `json:"expected_version"`
+	Text                string   `json:"text"`
+	CardIDs             []string `json:"card_ids"`
 }
 
 func migrateRequestPlans(ctx context.Context, tx *sql.Tx, version int) error {
@@ -144,7 +145,7 @@ func (s *Store) SaveRequestPlan(ctx context.Context, target RequestTarget, key s
 	if err := t.authorizeRequestPlanWrite(); err != nil {
 		return Result{}, err
 	}
-	if err := checkClaimEpicGoalBindingTx(ctx, tx, t.RequestID, t.Actor, t.Claim); err != nil {
+	if err := t.checkEpicWriteBinding(in.ExpectedEpicVersion); err != nil {
 		return Result{}, err
 	}
 	m := requestPlanMutation(t.RequestTarget, key, in)
@@ -177,6 +178,9 @@ func (s *Store) SaveRequestPlan(ctx context.Context, target RequestTarget, key s
 		Cards:     cards,
 		Author:    t.Actor,
 		CreatedAt: t.now,
+	}
+	if t.request.EpicWork != nil {
+		plan.EpicGoalVersion = t.request.EpicWork.Version
 	}
 	body, err := json.Marshal(plan)
 	if err != nil {

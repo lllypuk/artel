@@ -22,12 +22,13 @@ type RequestPlanCard struct {
 // RequestPlanVersion is an immutable agreed plan snapshot recorded by the
 // coordinator for one work request.
 type RequestPlanVersion struct {
-	RequestID string            `json:"request_id"`
-	Version   int64             `json:"version"`
-	Text      string            `json:"text"`
-	Cards     []RequestPlanCard `json:"cards"`
-	Author    string            `json:"author"`
-	CreatedAt string            `json:"created_at"`
+	EpicGoalVersion int64             `json:"epic_goal_version,omitempty"`
+	RequestID       string            `json:"request_id"`
+	Version         int64             `json:"version"`
+	Text            string            `json:"text"`
+	Cards           []RequestPlanCard `json:"cards"`
+	Author          string            `json:"author"`
+	CreatedAt       string            `json:"created_at"`
 }
 
 // RequestPlanCardDepsChange records a set-level change in one card's frozen

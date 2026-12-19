@@ -417,11 +417,75 @@ requests message --request "$REQUEST" --recipient "$PARTICIPANT" \
   --text "Verified local commit $REV exists. Review it before taking further action."
 ```
 
+### Owner approval and dependent requests (Epic 16, stage 2A)
+
+Use the isolated owner shell and registered project above. The brief records intent at version zero. Preparing a proposal and approving it are separate owner actions. Neither the brief nor an unapproved first proposal creates implementation requests.
+
+```sh
+epic_goal() {
+  "$ARTELCTL" epic-goals "$@" --project "$PROJECT" \
+    --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+}
+GOAL=$(epic_goal create --brief "Revoke access in open sessions" --epic-key live-roles | jq -er .id)
+cat > "$ARTEL_TMP/proposal.json" <<'JSON'
+{
+  "expected_version": 0,
+  "goal": "An existing session loses access on its next request after a role change",
+  "boundaries": ["Local Git revision only", "Preserve the session API"],
+  "criteria": [
+    {"id":"role","description":"Persist revocation","required":true,"check":"Read back the changed role"},
+    {"id":"access","description":"Deny the next operation","required":true,"check":"Reuse the open session and expect HTTP 403"}
+  ],
+  "delivery_scope": [
+    {"key":"roles","title":"Update role storage","criteria_ids":["role"]},
+    {"key":"cache","title":"Invalidate cached rights","criteria_ids":["access"],"depends_on":["roles"]}
+  ]
+}
+JSON
+epic_goal propose --goal "$GOAL" --file "$ARTEL_TMP/proposal.json"
+epic_goal show --goal "$GOAL" | jq '{goal,versions,decisions,requests,plans}'
+APPROVAL_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
+epic_goal decide --goal "$GOAL" --expected-version 1 --decision approved --request-id "$APPROVAL_KEY"
+```
+
+Retry the last command with the same key and inputs after a lost response, including after restarting the daemon. The receipt contains both request IDs. Only `roles` is eligible initially. Its current accepted result releases `cache`. Optional `epic_key` selects a discussion channel independently of these links.
+
+For a different decision, replace the approval command with one of the following. Each version takes one decision. To revisit it, propose a new version with the previous `current_version` as `expected_version`. Inspect the new version and its `diff` before deciding again.
+
+```sh
+epic_goal decide --goal "$GOAL" --expected-version 1 --decision changes_requested --comment "Cover existing sessions on replicas"
+epic_goal decide --goal "$GOAL" --expected-version 1 --decision deferred
+epic_goal decide --goal "$GOAL" --expected-version 1 --decision rejected
+```
+
+The owner HTTP resource is `/acp/v1/projects/{project}/epic-goals`. Use the owner bearer credential and a fresh UUID in `Idempotency-Key` for each distinct POST. POST a brief such as `{"brief":"Revoke access in open sessions"}` to the collection. POST the file above to `/{goal}/proposals`, GET `/{goal}` for history and POST `{"expected_version":1,"decision":"approved"}` to `/{goal}/decisions`. Assignment credentials cannot read or mutate these resources. Both roles can read their own effective `epic_work` through `requests show`.
+
+The history response always includes the current goal and request links. If it contains `next_after`, repeat `epic_goal show --goal "$GOAL" --after "$CURSOR"` with that exact value until the field is absent. The HTTP equivalent uses `?after=` with the URL-encoded cursor. Each decision travels with its proposal. Plan references advance independently in the same cursor. The history page and the `requests list` page each fit within 4 MiB. A short request list may still have more rows. Continue with its numeric `next_after` until zero.
+
+Text limits apply to decoded UTF-8 bytes. The brief and goal each allow 16384 bytes, item titles 1024, and each boundary, criterion description, check, summary or comment 4096. OpenAPI exposes these limits as `x-max-utf8-bytes`.
+
+Every criterion needs a check. Each required criterion also needs at least one responsible item. Dependency keys must form an acyclic graph. Reordering lists retains approval. Changing shared boundaries or the overall goal suspends all items. Other condition changes suspend the affected items and their dependents. Suspended work has `epic_work.version` zero. A link exposes its effective `goal_version` when approved and its historical `result_version` when closed. A mismatched closed result stays in history and cannot release dependents or pass delivery checks. This stage does not automatically reopen closed requests. Saving a card plan freezes its request ID, plan version and effective conditions version without deciding the goal.
+
+For manual coordinator and developer actions with a static credential, read `requests show` **before** working. If `epic_work` is present, keep its positive `version` with that work. Pass it as `--expected-epic-version` (HTTP body field `expected_epic_version`) on `start`, `add-card`, `approve-card`, `move`, `save-plan`, `ask`, `message`, `request-review` and `close`. An active ACP claim already pins the version. Owner messages and answers remain available. Omit the field for ordinary requests and explicit legacy links.
+
+For example, a coordinator who prepared a plan against item version 1 and a developer who verified a revision under the same conditions can use their respective static credentials as follows.
+
+```sh
+"$ARTELCTL" requests save-plan --agent-file "$COORD_GRANT" --endpoint "$ARTEL_ENDPOINT" \
+  --expected-epic-version 1 --expected-version 0 --card "$CARD" --text "Check revocation in open sessions"
+"$ARTELCTL" requests move --agent-file "$DEV_GRANT" --endpoint "$ARTEL_ENDPOINT" \
+  --expected-epic-version 1 --card "$CARD" --expected-version 2 --state review --revision "$REV"
+```
+
+The item version can remain unchanged across revisions to other items. The card or plan counter still goes in `--expected-version`. Retry an unknown outcome with the original payload and key. Missing or stale item versions cause HTTP 409 before receipt lookup. If conditions change, inspect the saved plan or card and reassess the work before submitting a fresh mutation. Never refresh the number automatically on a prepared payload.
+
+**Research integration remains pending.** Stage 2A supports manual owner proposals. The kernel still needs to enqueue a separate research turn, pin the base SHA, run the isolated 2B executor and connect its trusted verifier to `Store.AcceptEpicResearch`. The verifier must return the checked proposal bound to the project, goal, expected version, turn UUID and base SHA. Missing or mismatched verification fails closed. No ordinary developer request is used for research and there is no HTTP verification flag.
+
 ### Epic decision channel between requests of one epic (Epic 15)
 
 The owner may attach an optional, immutable, project-scoped `--epic-key` (`[a-z0-9][a-z0-9._-]{0,127}`, separate from `--delivery-goal-id`) when creating a request. Epic membership is never inferred from branch names, goals, titles, or timestamps, and cannot be rebound later.
 
-Both ACP roles check `epic_key` in `requests show` with their current assignment credential. An absent or empty value means the ordinary request flow applies. A nonempty value identifies the shared channel for `(project_id, epic_key)`.
+Both ACP roles check `epic_key` in `requests show` with their current assignment credential. An absent or empty value means there is no shared channel. A managed request can still have effective conditions and dependencies in `epic_work`. A nonempty `epic_key` identifies only the shared channel for `(project_id, epic_key)`.
 
 Follow any active [planning skill](#optional-role-planning-skill-for-pre-implementation-consultation) before using epic commands. If its `on_missing: "block"` rule applies, stop immediately before any epic command or mutation, including `epic-ack`, `epic-publish` and `message`. When consultation can proceed, a developer with `consultation: "pending"` uses the turn to inspect the repository and send one grounded reply via `message --recipient coordinator`, then ends the turn without epic operations.
 
