@@ -44,7 +44,7 @@ jobs:
 
   research-vm:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 95
     steps:
       - uses: actions/checkout@v4
         with:
@@ -115,5 +115,6 @@ jobs:
               return 1
             fi
           }
-          run_guest supported landlock 38m
+          # Allow both 20-minute test runs plus boot and cold builds.
+          run_guest supported landlock 52m
           run_guest unavailable capability 15m

@@ -28,11 +28,12 @@ RUN set -eu; \
         --enable SECURITY --enable SECURITY_LANDLOCK --enable SECCOMP --enable SECCOMP_FILTER \
         --enable PCI --enable VIRTIO_MENU --enable VIRTIO_PCI --enable VIRTIO_BLK \
         --enable EXT4_FS --enable DEVTMPFS --enable DEVTMPFS_MOUNT \
+        --enable PROC_CHILDREN --enable TMPFS \
         --enable SERIAL_8250 --enable SERIAL_8250_CONSOLE --enable DEVPORT \
         --enable UNIX --enable INET --enable KVM_GUEST; \
     make olddefconfig; \
     for symbol in SECURITY_LANDLOCK SECCOMP_FILTER VIRTIO_PCI VIRTIO_BLK EXT4_FS \
-        DEVTMPFS_MOUNT SERIAL_8250_CONSOLE DEVPORT UNIX INET; do \
+        DEVTMPFS_MOUNT PROC_CHILDREN TMPFS SERIAL_8250_CONSOLE DEVPORT UNIX INET; do \
         grep -qx "CONFIG_${symbol}=y" .config; \
     done; \
     make -j"$(nproc)" bzImage
@@ -45,7 +46,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && install -d -o artel-ci -g artel-ci -m 0700 /work/home /work/cache /work/tmp
 COPY --chmod=0755 research-vm-guest /ci-init
 COPY go/ /usr/local/go/
-COPY modules/ /work/modules/
+COPY --chown=2000:2000 modules/ /work/modules/
 ADD source.tar /work/source/
 
 FROM ubuntu:noble-20261214

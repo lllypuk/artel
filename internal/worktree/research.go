@@ -72,6 +72,9 @@ type reservedResearchDir struct {
 // PrepareResearchWorktree validates projectRoot, optional expectedRepoCommonDir,
 // and pinnedSHA, then creates a fresh ephemeral detached worktree under
 // <dataDir>.worktrees/.research/<uuid> without creating any Git branch.
+// On success the returned worktree owns the open directory descriptor. Its
+// caller must end ownership via Cleanup or, if cleanup cannot safely begin,
+// AbandonCleanup. Preparation failures release the descriptor before returning.
 func (m Manager) PrepareResearchWorktree(
 	ctx context.Context,
 	projectRoot, expectedRepoCommonDir, pinnedSHA string,
@@ -169,33 +172,49 @@ func reserveResearchDir(researchParent, wtPath string) (reservedResearchDir, err
 	if err != nil {
 		return reservedResearchDir{}, fmt.Errorf("%w: cannot capture reserved worktree identity: %w", ErrUnsafePath, err)
 	}
+	reserved := reservedResearchDir{path: wtPath, parent: researchParent, info: info}
 	// Holding the open directory prevents its inode from being recycled even
 	// after unlink. os.OpenFile opens the descriptor close-on-exec.
 	// #nosec G304 -- Opens only the reserved directory without following a symlink.
 	dir, err := os.OpenFile(wtPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return reservedResearchDir{}, fmt.Errorf("%w: cannot pin reserved worktree directory: %w", ErrUnsafePath, err)
+		return reservedResearchDir{}, joinPartialCleanupErr(
+			fmt.Errorf("%w: cannot pin reserved worktree directory: %w", ErrUnsafePath, err),
+			removeEmptyReservedResearchDir(reserved),
+		)
 	}
 	opened, err := dir.Stat()
 	if err != nil {
-		_ = dir.Close()
-		return reservedResearchDir{}, fmt.Errorf("%w: cannot stat reserved worktree descriptor: %w", ErrUnsafePath, err)
+		defer func() { _ = dir.Close() }()
+		return reservedResearchDir{}, joinPartialCleanupErr(
+			fmt.Errorf("%w: cannot stat reserved worktree descriptor: %w", ErrUnsafePath, err),
+			removeEmptyReservedResearchDir(reserved),
+		)
 	}
 	if !os.SameFile(info, opened) {
 		_ = dir.Close()
 		return reservedResearchDir{}, fmt.Errorf("%w: reserved research worktree changed while opening", ErrWorkspaceReplaced)
 	}
-	reserved := reservedResearchDir{
-		path:   wtPath,
-		parent: researchParent,
-		dir:    dir,
-		info:   opened,
-	}
+	reserved.dir = dir
 	if err := requireReservedDir(reserved); err != nil {
 		_ = dir.Close()
 		return reservedResearchDir{}, err
 	}
 	return reserved, nil
+}
+
+// This reservation has not been used by Git. Remove only the original empty
+// directory after checking the parent, type and identity again. Rmdir also
+// rejects a symlink or nonempty directory if one appears before the syscall.
+func removeEmptyReservedResearchDir(reserved reservedResearchDir) error {
+	matches, _, err := verifyReservedDirIdentity(reserved)
+	if err == nil && matches {
+		err = syscall.Rmdir(reserved.path)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: cannot remove unused research reservation: %w", ErrResearchCleanupFailed, err)
+	}
+	return nil
 }
 
 func requireReservedDir(reserved reservedResearchDir) error {
@@ -378,6 +397,8 @@ func (w *ResearchWorktree) verifyStatusClean(ctx context.Context) error {
 // entry, using a detached timeout context so cancellation cannot skip cleanup.
 // It refuses to follow symlinks or remove replaced paths and never runs global
 // `git worktree prune`.
+// The first Cleanup or AbandonCleanup ends ownership and closes the directory
+// descriptor even on error. Subsequent calls return the stored result.
 func (w *ResearchWorktree) Cleanup(ctx context.Context) error {
 	if w == nil {
 		return nil
@@ -392,6 +413,7 @@ func (w *ResearchWorktree) Cleanup(ctx context.Context) error {
 
 // AbandonCleanup releases the directory pin when the caller can no longer
 // acquire the project lock. It leaves the checkout and Git registration alone.
+// Like Cleanup it is terminal. It records cause for subsequent calls to either method.
 func (w *ResearchWorktree) AbandonCleanup(cause error) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

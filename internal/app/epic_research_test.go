@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -737,6 +738,59 @@ func TestResearchExecutorDeferredWorktreeCleanupUnderLockContention(t *testing.T
 	t.Run("internal_lock_contended_past_wait_budget", testResearchDeferredCleanupInternalLock)
 	t.Run("external_lock_project_contended_past_wait_budget", testResearchDeferredCleanupExternalLock)
 	t.Run("early_runtime_creation_failure_under_lock_contention", testResearchDeferredCleanupEarlyRuntimeFailure)
+}
+
+func TestResearchExecutorReleasesDirectoryOnCleanupLockFailure(t *testing.T) {
+	f := newResearchFixture(t)
+	gc := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(gc)
+
+	lockErr := errors.New("project lock unavailable")
+	var calls atomic.Int32
+	f.executor.LockProject = func(context.Context, string) (func(), error) {
+		if calls.Add(1) == 1 {
+			return func() {}, nil
+		}
+		return nil, lockErr
+	}
+
+	var checkout, pin string
+	t.Cleanup(app.SetBeforeResearchCleanupForTest(func(path, _ string) {
+		checkout = path
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			fd := filepath.Join("/proc/self/fd", entry.Name())
+			if target, err := os.Readlink(fd); err == nil && target == checkout {
+				pin = fd
+				break
+			}
+		}
+	}))
+
+	outcome, err := f.executor.Run(t.Context(), f.request("ok"))
+	if !errors.Is(err, worktree.ErrResearchCleanupFailed) || !errors.Is(err, lockErr) || outcome.Output != "" {
+		t.Fatalf("expected cleanup lock failure and withheld output, got outcome=%+v err=%v", outcome, err)
+	}
+	if pin == "" {
+		t.Fatal("expected an open checkout directory descriptor before cleanup")
+	}
+	if target, err := os.Readlink(pin); err == nil && target == checkout {
+		t.Fatalf("cleanup lock failure leaked the checkout descriptor %s", pin)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if head := f.git(checkout, "rev-parse", "HEAD"); head != f.c1 {
+		t.Fatalf("expected checkout at %s after lock failure, got %s", f.c1, head)
+	}
+	if status := f.git(checkout, "status", "--porcelain"); status != "" {
+		t.Fatalf("checkout files changed after lock failure: %s", status)
+	}
+	if registered := f.git(f.repoDir, "worktree", "list", "--porcelain"); !strings.Contains(registered, "worktree "+checkout+"\n") {
+		t.Fatalf("checkout registration was removed after lock failure: %s", registered)
+	}
 }
 
 func testResearchDeferredCleanupInternalLock(t *testing.T) {
