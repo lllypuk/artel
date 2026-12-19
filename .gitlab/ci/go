@@ -4,6 +4,12 @@ umask 022
 export LC_ALL=C
 
 sums="$(sha256sum go.mod go.sum)"
+check_module_files() {
+    if [[ "$(sha256sum go.mod go.sum)" != "$sums" ]]; then
+        echo "Go commands changed go.mod or go.sum" >&2
+        return 1
+    fi
+}
 lint="${GOLANGCI_LINT:-golangci-lint}"
 go version
 lint_version="$("$lint" version)"
@@ -19,6 +25,11 @@ if [[ -n "$unformatted" ]]; then
     printf 'Run gofmt on these files:\n%s\n' "$unformatted" >&2
     exit 1
 fi
+echo "Downloading Go modules before lint"
+go mod download -json | awk '/^}$/ { printf "Go module records processed: %d\n", ++count; fflush() }'
+echo "Verifying the Go module cache"
+go mod verify
+check_module_files
 "$lint" run ./...
 go build ./cmd/...
 python3 -B -m unittest discover -s tests -p 'test_*.py'
@@ -59,8 +70,6 @@ if [[ "${ARTEL_CI_AUTHORITY:-0}" == 1 ]]; then
 fi
 
 if [[ "${ARTEL_CI_VM:-0}" == 1 ]]; then
-    go mod download
-    go mod verify
     mkdir -p "$work/internal/acp/testdata" "$work/internal/app"
     cp internal/acp/testdata/research_agent.py "$work/internal/acp/testdata/"
     for package in acp app; do
@@ -80,7 +89,4 @@ if [[ "${ARTEL_CI_VM:-0}" == 1 ]]; then
     done
     tar -C "$work" -cf "${ARTEL_CI_OUTPUT:?}/research-tests.tar" internal
 fi
-if [[ "$(sha256sum go.mod go.sum)" != "$sums" ]]; then
-    echo "Go commands changed go.mod or go.sum" >&2
-    exit 1
-fi
+check_module_files

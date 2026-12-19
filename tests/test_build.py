@@ -134,13 +134,27 @@ class BuildTests(unittest.TestCase):
     def test_gitlab_host_runs_all_packages_and_filters_only_research(self):
         script = (ROOT / ".gitlab/ci/go").read_text()
         stubs = """
-            pinned-lint() { echo 'golangci-lint has version 2.16.0'; }
+            pinned-lint() {
+                if [[ "$1" == version ]]; then
+                    echo 'golangci-lint has version 2.16.0'
+                else
+                    echo "lint $*" >> "$TRACE"
+                fi
+            }
             gofmt() { :; }
             python3() { :; }
             go() {
                 case "$*" in
                     version) echo 'go version go1.27.5 linux/amd64' ;;
                     'env GOVERSION GOOS GOARCH') printf '%s\\n' go1.27.5 linux amd64 ;;
+                    'mod download -json')
+                        echo "$*" >> "$TRACE"
+                        test "${CASE:-}" != download-error
+                        ;;
+                    'mod verify')
+                        echo "$*" >> "$TRACE"
+                        test "${CASE:-}" != verify-error
+                        ;;
                     'list ./...')
                         printf '%s\\n' repo/internal/app repo/internal/acp repo/new
                         test "${CASE:-}" != list-error
@@ -155,6 +169,9 @@ class BuildTests(unittest.TestCase):
         """
         result, trace = run_ci_shell(script, stubs, GOLANGCI_LINT="pinned-lint", ARTEL_CI_STORAGE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
+        preparation = ["mod download -json", "mod verify", "lint run ./..."]
+        self.assertEqual(trace[:3], preparation)
+        trace = trace[3:]
         self.assertEqual(trace[0], "test repo/new")
         self.assertIn("TestRunResearchBlocksManagedWorktreesRootExposure", trace[1])
         self.assertTrue(trace[1].endswith("$ ./internal/acp"))
@@ -163,10 +180,11 @@ class BuildTests(unittest.TestCase):
         self.assertTrue(all("-count" not in invocation for invocation in trace[:3]))
         self.assertIn("-race -count=1 -timeout=20m ./internal/store -run", trace[3])
         self.assertEqual(len(trace), 4)
-        for case in ("list-error", "missing"):
+        for case, expected in (("download-error", preparation[:1]), ("verify-error", preparation[:2]),
+                               ("list-error", preparation), ("missing", preparation)):
             result, trace = run_ci_shell(script, stubs, GOLANGCI_LINT="pinned-lint", CASE=case)
             self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(trace, [])
+            self.assertEqual(trace, expected)
 
     def test_gitlab_dind_requires_independent_guest_success(self):
         setup = """
