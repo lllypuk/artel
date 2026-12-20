@@ -76,6 +76,8 @@ case "$mode" in
             'TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable/preflight_probe_unavailable'
         run_tests app '^TestResearchExecutorIsolationFailureBlocksBeforeStart$' \
             'TestResearchExecutorIsolationFailureBlocksBeforeStart'
+        run_tests app '^TestEpicResearchQueueLiveLandlockAdapter$' \
+            'TestEpicResearchQueueLiveLandlockAdapter'
         ;;
     *) exit 1 ;;
 esac

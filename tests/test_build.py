@@ -183,7 +183,8 @@ STUB
                     tar -tf "$inputs/source.tar" > "$TMPDIR/archive"
                     for file in internal/acp/research.test internal/app/research.test \
                         internal/acp/research.tests internal/app/research.tests \
-                        internal/acp/testdata/research_agent.py; do
+                        internal/acp/testdata/research_agent.py \
+                        internal/acp/testdata/agent.py; do
                         grep -Fxq "$file" "$TMPDIR/archive" || return 2
                     done
                     echo local-image > "${@: -2:1}"
@@ -258,6 +259,8 @@ STUB
                         if [[ "$FAILURE" != missing ]]; then
                             echo '    --- PASS: TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable/preflight_probe_unavailable (0.00s)'
                         fi
+                    elif [[ "$flags" == *"TestEpicResearchQueueLiveLandlockAdapter"* ]]; then
+                        echo '--- PASS: TestEpicResearchQueueLiveLandlockAdapter (0.00s)'
                     else
                         echo '--- PASS: TestResearchExecutorIsolationFailureBlocksBeforeStart (0.00s)'
                     fi

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -51,14 +52,18 @@ func newResearchQueueFixture(t *testing.T, turnTimeoutSeconds int) *researchQueu
 	if turnTimeoutSeconds <= 0 {
 		turnTimeoutSeconds = 30
 	}
+	trueBin, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := acp.Config{
-		Artelctl:           "/usr/bin/true",
+		Artelctl:           trueBin,
 		TurnTimeoutSeconds: turnTimeoutSeconds,
 		Projects: map[string]acp.Project{
 			p.ID: {
 				MaxConcurrentRequests: 2,
-				Coordinator:           acp.Profile{Command: []string{"/usr/bin/true"}, Home: coordHome, Model: "coord-model"},
-				Developer:             acp.Profile{Command: []string{"/usr/bin/true"}, Home: devHome, Model: "dev-model"},
+				Coordinator:           acp.Profile{Command: []string{trueBin}, Home: coordHome, Model: "coord-model"},
+				Developer:             acp.Profile{Command: []string{trueBin}, Home: devHome, Model: "dev-model"},
 			},
 		},
 	}
@@ -748,5 +753,103 @@ func TestBackgroundOperationsDispatchAndClaimEnablement(t *testing.T) {
 	}
 	if vProp.Goal.CurrentVersion != 1 || vProp.Research.ProducedVersion != 1 {
 		t.Fatalf("expected dispatched research proposal v1, got %+v", vProp)
+	}
+}
+
+func installExecutableResearchAgentCopy(t *testing.T) string {
+	t.Helper()
+	src, err := filepath.Abs("../acp/testdata/agent.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G304 -- Test fixture source in repository tree.
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.Mkdir(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(binDir, "epic-research-agent")
+	// #nosec G306,G703 -- Executable test fixture script in test-owned temp directory.
+	if err := os.WriteFile(dst, data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
+// TestEpicResearchQueueLiveLandlockAdapter runs the real isolated
+// ResearchExecutor and agent.py executable copy under host Landlock+seccomp
+// (without mocking RunResearch or ProbeResearchIsolation), verifying v1 and
+// v2 revision on supported hosts and clean fail-closed rejection on unsupported
+// hosts.
+func TestEpicResearchQueueLiveLandlockAdapter(t *testing.T) {
+	rq := newResearchQueueFixture(t, 30)
+	// Add README.txt so agent.py's read_only mode reads a committed project file.
+	if err := os.WriteFile(filepath.Join(rq.project.RootPath, "README.txt"), []byte("live-landlock-base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixtureCmd(t, rq.project.RootPath, "add", "README.txt")
+	gitFixtureCmd(t, rq.project.RootPath, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "add readme")
+	rq.baseSHA = gitFixtureCmd(t, rq.project.RootPath, "rev-parse", "HEAD")
+
+	agentCopy := installExecutableResearchAgentCopy(t)
+	projCfg := rq.cfg.Projects[rq.project.ID]
+	projCfg.Coordinator = acp.Profile{
+		Command: []string{agentCopy, "epic-research-e2e"},
+		Home:    rq.coordHome,
+		Model:   "gpt-6.2-astra",
+		Level:   &acp.Level{ID: "reasoning_effort", Value: "high"},
+	}
+	rq.cfg.Projects[rq.project.ID] = projCfg
+
+	goal := rq.createBrief("Revoke active user sessions on password reset")
+	att1 := rq.enqueueResearch(goal.ID, 0)
+	stop := rq.startWorkers()
+
+	probeErr := acp.ProbeResearchIsolation()
+	if os.Getenv("ARTEL_CI_NO_LANDLOCK") == "1" {
+		if !errors.Is(probeErr, acp.ErrIsolationUnavailable) {
+			_ = stop()
+			t.Fatalf("CI requires unavailable research isolation in this guest, got %v", probeErr)
+		}
+	}
+	if probeErr != nil {
+		vFail := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if vFail.Research.ReasonCode != "isolation_unavailable" || vFail.Goal.CurrentVersion != 0 {
+			t.Fatalf("expected clean isolation_unavailable failure on unsupported host, got %+v", vFail)
+		}
+		return
+	}
+
+	v1 := rq.waitResearchState(goal.ID, domain.EpicResearchProposed)
+	assertProposedEpicVersion(t, v1, 1, att1.AttemptID, rq.baseSHA, 0)
+
+	const feedback = "Проверь также уже открытую сессию"
+	if _, err := rq.f.s.DecideEpicGoal(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.DecideEpicGoalInput{
+		ProjectID: rq.project.ID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionChangesRequested, Comment: feedback,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	att2 := rq.enqueueResearch(goal.ID, 1)
+	var v2 domain.EpicGoalView
+	acpEventually(t, func() bool {
+		v, err := rq.f.s.ReadEpicGoal(t.Context(), rq.project.ID, goal.ID)
+		if err != nil || v.Goal.CurrentVersion != 2 || v.Research == nil || v.Research.State != domain.EpicResearchProposed {
+			return false
+		}
+		v2 = v
+		return true
+	})
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	assertProposedEpicVersion(t, v2, 2, att2.AttemptID, rq.baseSHA, 2)
+	if !strings.Contains(v2.Versions[1].Criteria[0].Check, feedback) {
+		t.Fatalf("v2 proposal did not incorporate owner feedback: %+v", v2.Versions[1].Criteria)
 	}
 }

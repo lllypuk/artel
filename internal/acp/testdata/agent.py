@@ -1,3 +1,4 @@
+#!/usr/bin/python3
 """Controlled ACP v1 subprocess used only in temporary test workspaces."""
 import json
 import os
@@ -7,6 +8,180 @@ import subprocess
 import sys
 import time
 import uuid
+
+
+def _ro_send(data):
+    print(json.dumps({"jsonrpc": "2.0", **data}), flush=True)
+
+
+def _ro_options(model_val, level_val):
+    return [
+        {
+            "id": "model",
+            "type": "select",
+            "currentValue": model_val,
+            "options": [
+                {"value": "gpt-6.2-astra", "name": "gpt-6.2-astra"},
+                {"value": "other", "name": "other"},
+            ],
+        },
+        {
+            "id": "reasoning_effort",
+            "type": "select",
+            "currentValue": level_val,
+            "options": [{"value": "low"}, {"value": "high"}],
+        },
+    ]
+
+
+def _ro_check_landlock_isolation():
+    for forbidden_env in ("ARTEL_ACP_PARTICIPANT", "ARTEL_ACP_REQUEST", "ARTEL_ACP_CLI", "ARTEL_ACP_ENDPOINT", "ARTEL_OWNER_TOKEN"):
+        assert forbidden_env not in os.environ, f"unexpected env in read_only mode: {forbidden_env}"
+    readme = Path("README.txt").read_text(encoding="utf-8").strip().splitlines()
+    readme_line = readme[0] if readme else "base"
+    try:
+        Path("landlock-write-probe.tmp").write_text("must-fail", encoding="utf-8")
+    except PermissionError:
+        pass
+    except OSError as exc:
+        assert exc.errno in (13, 1), f"unexpected errno on read-only write probe: {exc}"
+    else:
+        raise AssertionError("read-only research worktree unexpectedly allowed file creation")
+    Path(os.environ["TMPDIR"], "research-probe.tmp").write_text("ok\n", encoding="utf-8")
+    return readme_line
+
+
+def _ro_build_proposal(prompt_text, readme_line):
+    if "FAIL_AFTER_CLAIM_BAD_JSON" in prompt_text:
+        return json.dumps({
+            "goal": "RAW_ADAPTER_SECRET_SHOULD_NOT_LEAK",
+            "extra_unexpected_field": True,
+        })
+    comment_marker = "Owner changes_requested comment:"
+    if comment_marker in prompt_text:
+        tail = prompt_text.split(comment_marker, 1)[1].strip()
+        comment_line = tail.splitlines()[0].strip() if tail else ""
+        assert comment_line, f"missing owner feedback in revision prompt: {prompt_text}"
+        return json.dumps({
+            "goal": "Revoke active and already-open user sessions on password reset",
+            "boundaries": ["Local repository only; no remote push or deployment."],
+            "criteria": [
+                {
+                    "id": "revoke-session",
+                    "description": "Revoke active and already-open sessions immediately",
+                    "check": f"Verify already-open session denied ({comment_line})",
+                    "required": True,
+                },
+                {
+                    "id": "audit-trail",
+                    "description": "Record session revocation audit entry",
+                    "check": "Verify audit log entry written after revocation",
+                    "required": True,
+                },
+            ],
+            "delivery_scope": [
+                {
+                    "key": "revoke-access",
+                    "title": "Revoke active and open sessions",
+                    "summary": "Invalidate live and already-open sessions on password reset",
+                    "criteria_ids": ["revoke-session"],
+                },
+                {
+                    "key": "audit-log",
+                    "title": "Record revocation audit entry",
+                    "summary": "Write audit log after session revocation completes",
+                    "criteria_ids": ["audit-trail"],
+                    "depends_on": ["revoke-access"],
+                },
+            ],
+        })
+    return json.dumps({
+        "goal": "Revoke active user sessions on password reset",
+        "boundaries": ["Local repository only; no remote push or deployment."],
+        "criteria": [
+            {
+                "id": "revoke-session",
+                "description": "Revoke active user sessions",
+                "check": f"Verify new session denied against {readme_line}",
+                "required": True,
+            },
+            {
+                "id": "audit-trail",
+                "description": "Record session revocation audit entry",
+                "check": "Verify audit log entry written after revocation",
+                "required": True,
+            },
+        ],
+        "delivery_scope": [
+            {
+                "key": "revoke-access",
+                "title": "Revoke active sessions",
+                "summary": "Invalidate active sessions on password reset",
+                "criteria_ids": ["revoke-session"],
+            },
+            {
+                "key": "audit-log",
+                "title": "Record revocation audit entry",
+                "summary": "Write audit log after session revocation completes",
+                "criteria_ids": ["audit-trail"],
+                "depends_on": ["revoke-access"],
+            },
+        ],
+    })
+
+
+def run_read_only_research():
+    ro_model = "other"
+    ro_level = "low"
+    ro_session = ""
+    for line in sys.stdin:
+        call = json.loads(line)
+        method = call["method"]
+        params = call.get("params") or {}
+        if method == "initialize":
+            assert params["protocolVersion"] == 1
+            res = {
+                "protocolVersion": 1,
+                "agentCapabilities": {},
+                "agentInfo": {"name": "codex-acp", "version": "2.13.0"},
+            }
+        elif method == "session/new":
+            assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
+            ro_session = "research-" + str(uuid.uuid4())
+            res = {"sessionId": ro_session, "configOptions": _ro_options(ro_model, ro_level)}
+        elif method == "session/set_config_option":
+            assert params["sessionId"] == ro_session
+            if params["configId"] == "model":
+                ro_model = params["value"]
+            elif params["configId"] == "reasoning_effort":
+                ro_level = params["value"]
+            res = {"configOptions": _ro_options(ro_model, ro_level)}
+        elif method == "session/prompt":
+            assert params["sessionId"] == ro_session
+            readme_line = _ro_check_landlock_isolation()
+            prompt_text = "\n".join(
+                block.get("text", "") for block in params.get("prompt", []) if isinstance(block, dict)
+            )
+            proposal = _ro_build_proposal(prompt_text, readme_line)
+            _ro_send({
+                "method": "session/update",
+                "params": {
+                    "sessionId": ro_session,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": proposal},
+                    },
+                },
+            })
+            res = {"stopReason": "end_turn"}
+        else:
+            raise ValueError(method)
+        _ro_send({"id": call["id"], "result": res})
+
+
+if os.environ.get("ARTEL_ACP_MODE") == "read_only":
+    run_read_only_research()
+    sys.exit(0)
 
 
 mode = sys.argv[1]
@@ -912,8 +1087,111 @@ def parallel_e2e_pilot():
         record("turn_end")
 
 
+def epic_research_e2e_pilot():
+    req = cli("show")
+    cards = cli("cards")["items"]
+    goal = req["goal"]
+    if goal.startswith("HoldSlot:"):
+        Path("hold-entered").write_text("holding\n", encoding="utf-8")
+        deadline = time.time() + 30
+        while time.time() < deadline and not Path("hold-release").exists():
+            time.sleep(0.05)
+        return
+
+    ew = req.get("epic_work")
+    if ew is not None:
+        assert ew["version"] == 2, ew
+        assert ew["goal_id"], ew
+        item = ew["item"]
+        item_key = item["key"]
+        assert item_key in ("revoke-access", "audit-log"), ew
+        if item_key == "revoke-access":
+            assert item.get("depends_on") in (None, []), ew
+            assert any("Проверь также уже открытую сессию" in c["check"] for c in ew["criteria"]), ew
+        else:
+            assert item.get("depends_on") == ["revoke-access"], ew
+            assert any(c["id"] == "audit-trail" for c in ew["criteria"]), ew
+        ver_flags = ("--expected-epic-version", str(ew["version"]))
+        if role == "coordinator":
+            if req["state"] == "todo":
+                cli("start", *ver_flags)
+                cli("add-card", *ver_flags, "--title", f"Implement {item_key}")
+                return
+            card = cards[0]
+            assert card["state"] == "review", card
+            done_card = cli(
+                "move", "--card", card["id"], "--state", "done",
+                "--expected-version", str(card["version"]), *ver_flags,
+                "--reason", f"Verified {item_key} epic_work v{ew['version']}",
+            )
+            rev = done_card["revision"]
+            cli(
+                "close", "--revision", rev, *ver_flags,
+                "--verification", f"verified {item_key} at {rev}",
+                "--summary", f"Completed {item_key} for epic v{ew['version']}",
+                "--card-version", f"{card['id']}@{done_card['version']}",
+            )
+            return
+
+        card = cards[0]
+        assert card["state"] == "planned", card
+        dev_card = cli(
+            "move", "--card", role, "--state", "development",
+            "--expected-version", str(card["version"]), *ver_flags,
+        )
+        fname = f"{item_key}.txt"
+        Path(fname).write_text(f"{ew['goal_id']}:v{ew['version']}:{item_key}\n", encoding="utf-8")
+        subprocess.run(["git", "add", fname], check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "commit", "-qm", f"implement {item_key}", "--", fname],
+            check=True,
+        )
+        rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        cli(
+            "move", "--card", role, "--state", "review",
+            "--expected-version", str(dev_card["version"]), *ver_flags,
+            "--revision", rev,
+        )
+        return
+
+    # Ordinary independent request without epic_work.
+    if role == "coordinator":
+        if req["state"] == "todo":
+            cli("start")
+            cli("add-card", "--title", "Independent task")
+            return
+        card = cards[0]
+        assert card["state"] == "review", card
+        done_card = cli(
+            "move", "--card", card["id"], "--state", "done",
+            "--expected-version", str(card["version"]), "--reason", "Verified independent task",
+        )
+        rev = done_card["revision"]
+        cli(
+            "close", "--revision", rev,
+            "--verification", f"verified independent at {rev}",
+            "--summary", "Completed independent task",
+            "--card-version", f"{card['id']}@{done_card['version']}",
+        )
+        return
+
+    card = cards[0]
+    assert card["state"] == "planned", card
+    dev_card = cli("move", "--card", role, "--state", "development", "--expected-version", str(card["version"]))
+    Path("independent.txt").write_text("independent-ok\n", encoding="utf-8")
+    subprocess.run(["git", "add", "independent.txt"], check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "commit", "-qm", "independent work", "--", "independent.txt"],
+        check=True,
+    )
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    cli("move", "--card", role, "--state", "review", "--expected-version", str(dev_card["version"]), "--revision", rev)
+
+
 def count_role_turns():
-    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns")
+    log = Path("fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e", "epic-research-e2e") else "fixture-turns")
     if not log.exists():
         return 0
     return sum(1 for line in log.read_text().splitlines() if json.loads(line)[0] == role)
@@ -986,7 +1264,7 @@ for line in sys.stdin:
             result["agentInfo"] = {"name": "claude", "version": "2.1.0"}
         elif mode == "non-end-turn":
             result["agentInfo"] = {"name": "openma-pi-acp", "version": "0.1.9"}
-        elif mode in ("pilot-usage", "stats-e2e", "notify-e2e", "setup-retry-once", "recovery-e2e", "parallel-e2e"):
+        elif mode in ("pilot-usage", "stats-e2e", "notify-e2e", "setup-retry-once", "recovery-e2e", "parallel-e2e", "epic-research-e2e"):
             if role == "coordinator":
                 result["agentInfo"] = {"name": "codex-acp", "version": "2.13.0"}
             else:
@@ -1063,7 +1341,7 @@ for line in sys.stdin:
         assert params["sessionId"] == session_id
         log_invocation("prompt")
         prior = count_role_turns()
-        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e") else "fixture-turns"
+        log = "fixture-turns-" + os.environ["ARTEL_ACP_REQUEST"] if mode in ("acceptance", "stats-e2e", "notify-e2e", "recovery-e2e", "parallel-e2e", "epic-research-e2e") else "fixture-turns"
         with open(log, "a", encoding="utf-8") as turns:
             turns.write(json.dumps([role, session_id]) + "\n")
         if mode == "hang":
@@ -1087,6 +1365,8 @@ for line in sys.stdin:
             recovery_pilot()
         elif mode == "parallel-e2e":
             parallel_e2e_pilot()
+        elif mode == "epic-research-e2e":
+            epic_research_e2e_pilot()
         result = {"stopReason": "end_turn"}
         if mode == "usage-context-only":
             send_update({"sessionUpdate": "usage_update", "used": 1234, "size": 32000})
