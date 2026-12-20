@@ -3,7 +3,7 @@
 | Задача | С чего начать |
 | --- | --- |
 | Понять продукт и роль владельца | [Artel и закрытый пилот](../PRODUCT.md) |
-| Посмотреть, как будет устроена автономная разработка эпика | [Целевая архитектура](architecture/target.md) · [Канбан в TUI](tui.md) · [План локального пилота](plans/20261218-local-epic.md) |
+| Посмотреть, как будет устроена автономная разработка эпика | [Целевая архитектура](architecture/target.md) · [Канбан в TUI](tui.md) · [План локального пилота](plans/20261220-local-epic-delivery.md) |
 | Разобраться в очереди, ролях и восстановлении | [Архитектура Artel v3](architecture/README.md) |
 | Собрать сервис и запустить изолированный экземпляр | [Инструменты и проверки](development.md#toolchain-and-gates) · [Запуск демона и CLI](development.md#isolated-cli-example) |
 | Подать запрос и следить за работой | [Настройка ACP](development.md#autonomous-requests-through-acp) · [Карточки, канал, решения и восстановление](development.md#submit-follow-and-recover-a-request) |
