@@ -95,7 +95,7 @@ var epicGoalsSchema string
 //go:embed epic_research_schema.sql
 var epicResearchSchema string
 
-const schemaVersion = 30
+const schemaVersion = 31
 
 type Store struct {
 	db                  *sql.DB

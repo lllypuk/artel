@@ -42,6 +42,7 @@ type ClaimedEpicResearch struct {
 	ProjectRoot     string
 	RepoCommonDir   string
 	BaseSHA         string
+	Binding         EpicResearchBinding
 	ClaimedAt       time.Time
 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -62,6 +64,7 @@ func newResearchQueueFixture(t *testing.T, turnTimeoutSeconds int) *researchQueu
 		Projects: map[string]acp.Project{
 			p.ID: {
 				MaxConcurrentRequests: 2,
+				Research:              &acp.ResearchConfig{Mode: acp.ResearchLandlock},
 				Coordinator:           acp.Profile{Command: []string{trueBin}, Home: coordHome, Model: "coord-model"},
 				Developer:             acp.Profile{Command: []string{trueBin}, Home: devHome, Model: "dev-model"},
 			},
@@ -99,12 +102,19 @@ func (rq *researchQueueFixture) createBrief(brief string) domain.EpicGoal {
 
 func (rq *researchQueueFixture) enqueueResearch(goalID string, expectedVersion int64) domain.EpicResearchAttempt {
 	rq.t.Helper()
+	paths := local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile}
+	readiness := app.NewProjectReadiness(rq.f.s, paths, "", true, rq.cfg)
+	binding, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, rq.commonDir, "")
+	if err != nil {
+		rq.t.Fatal(err)
+	}
 	res, err := rq.f.s.EnqueueEpicResearch(rq.t.Context(), domain.RequestOwner, goalID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
 		ProjectID:       rq.project.ID,
 		ExpectedVersion: expectedVersion,
 		ProjectRoot:     rq.project.RootPath,
 		RepoCommonDir:   rq.commonDir,
 		BaseSHA:         rq.baseSHA,
+		Binding:         binding,
 	})
 	if err != nil {
 		rq.t.Fatal(err)
@@ -139,6 +149,209 @@ func (rq *researchQueueFixture) startWorkers() (stop func() error) {
 	}
 	rq.t.Cleanup(func() { _ = stop() })
 	return stop
+}
+
+func TestEpicResearchQueuePolicyChangesBeforeLaunch(t *testing.T) {
+	for _, change := range []string{"mode", "profile", "policy-file"} {
+		t.Run(change, func(t *testing.T) {
+			rq := newResearchQueueFixture(t, 30)
+			project := rq.cfg.Projects[rq.project.ID]
+			native := newNativeResearchFixture(t, "unused")
+			if change == "policy-file" {
+				project.Research = native
+			}
+			rq.cfg.Projects[rq.project.ID] = project
+			goal := rq.createBrief("Pin policy at enqueue")
+			queued := rq.enqueueResearch(goal.ID, 0)
+			switch change {
+			case "mode":
+				project.Research = native
+			case "profile":
+				project.Coordinator.Model = "different-model"
+			case "policy-file":
+				if err := local.WritePrivateFile(native.PolicyFile, []byte("changed synthetic policy"), true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rq.cfg.Projects[rq.project.ID] = project
+			var launches atomic.Int32
+			t.Cleanup(app.SetRunResearchACPForTest(func(context.Context, acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+				launches.Add(1)
+				return acp.ResearchTurnResult{}, nil
+			}))
+			stop := rq.startWorkers()
+			view := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+			if err := stop(); err != nil {
+				t.Fatal(err)
+			}
+			if view.Research.AttemptID != queued.AttemptID || view.Research.ReasonCode != "research_policy_changed" ||
+				view.Goal.CurrentVersion != 0 || launches.Load() != 0 {
+				t.Fatalf("changed policy reached the adapter: %+v, launches=%d", view.Research, launches.Load())
+			}
+		})
+	}
+}
+
+func newNativeResearchFixture(t *testing.T, mode string) *acp.ResearchConfig {
+	t.Helper()
+	home := filepath.Join(t.TempDir(), "home")
+	if err := local.EnsurePrivateDir(home); err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(home, "policy.toml")
+	if err := local.WritePrivateFile(policy, []byte("synthetic research policy"), false); err != nil {
+		t.Fatal(err)
+	}
+	return &acp.ResearchConfig{
+		TrustedAdapter: true,
+		Profile:        &acp.Profile{Command: []string{"/usr/bin/python3", mode}, Home: home, Model: "gpt-6.2-astra"},
+		SandboxOption:  &acp.Option{ID: "mode", Value: "native-safe"},
+		PolicyFile:     policy,
+	}
+}
+
+func TestEpicResearchQueueLiveNativeAdapter(t *testing.T) {
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return acp.ErrIsolationUnavailable }))
+	for _, tt := range []struct {
+		mode    string
+		reason  string
+		prompts int
+	}{
+		{mode: "native-ok", prompts: 1},
+		{mode: "native-reset-at-gate", reason: "research_policy_lost"},
+		{mode: "native-reset-after-prompt", reason: "research_policy_lost", prompts: 1},
+		{mode: "native-unconfirmed", reason: "research_policy_unconfirmed"},
+		{mode: "native-auth-refused", reason: "research_session_refused"},
+		{mode: "native-dirty", reason: "research_verification_failed", prompts: 1},
+		{mode: "native-cleanup", reason: "research_cleanup_failed", prompts: 1},
+	} {
+		t.Run(tt.mode, func(t *testing.T) {
+			rq := newResearchQueueFixture(t, 10)
+			project := rq.cfg.Projects[rq.project.ID]
+			native := newNativeResearchFixture(t, tt.mode)
+			project.Research = native
+			rq.cfg.Projects[rq.project.ID] = project
+			script, err := filepath.Abs("../acp/testdata/research_agent.py")
+			if err != nil {
+				t.Fatal(err)
+			}
+			native.Profile.Command = []string{"/usr/bin/python3", script, tt.mode}
+			var gateStopped <-chan struct{}
+			if tt.mode == "native-reset-at-gate" {
+				gateStopped = holdNativeResearchAfterCommit(t, native)
+			}
+			if tt.mode == "native-cleanup" {
+				t.Cleanup(app.SetBeforeResearchCleanupForTest(func(_, runtimeRoot string) {
+					_ = os.RemoveAll(runtimeRoot)
+					_ = os.Symlink(native.Profile.Home, runtimeRoot)
+				}))
+			}
+			assertLiveNativeResearch(t, rq, native.Profile.Home, tt.reason, tt.prompts)
+			if gateStopped != nil {
+				select {
+				case <-gateStopped:
+				default:
+					t.Fatal("adapter survived the reported policy reset while the committed gate was held")
+				}
+			}
+		})
+	}
+}
+
+func holdNativeResearchAfterCommit(t *testing.T, cfg *acp.ResearchConfig) <-chan struct{} {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "artel-native-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	addr := &net.UnixAddr{Name: filepath.Join(dir, "gate"), Net: "unix"}
+	listener, err := net.ListenUnix("unix", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	cfg.Profile.Command = append(cfg.Profile.Command, addr.Name)
+	stopped := make(chan struct{})
+	t.Cleanup(app.SetRunResearchACPForTest(func(ctx context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		gate := turn.BeforePrompt
+		turn.BeforePrompt = func(sessionID string, info acp.SessionInfo) error {
+			if err := gate(sessionID, info); err != nil {
+				return err
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			if err := listener.SetDeadline(deadline); err != nil {
+				return err
+			}
+			conn, err := listener.AcceptUnix()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			if err := conn.SetDeadline(deadline); err != nil {
+				return err
+			}
+			if _, err := conn.Write([]byte("g")); err != nil {
+				return err
+			}
+			// The adapter keeps the socket open until the client observes
+			// the reset and stops the adapter, while this gate is still held.
+			var b [1]byte
+			if _, err := conn.Read(b[:]); !errors.Is(err, io.EOF) {
+				return errors.New("adapter did not stop while the committed gate was held")
+			}
+			close(stopped)
+			return nil
+		}
+		return acp.RunResearch(ctx, turn)
+	}))
+	return stopped
+}
+
+func assertLiveNativeResearch(t *testing.T, rq *researchQueueFixture, home, reason string, prompts int) {
+	t.Helper()
+	goal := rq.createBrief("Check native policy with synthetic adapter")
+	queued := rq.enqueueResearch(goal.ID, 0)
+	stop := rq.startWorkers()
+	want := domain.EpicResearchFailed
+	var version int64
+	if reason == "" {
+		want = domain.EpicResearchProposed
+		version = 1
+	}
+	view := rq.waitResearchState(goal.ID, want)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if view.Research.AttemptID != queued.AttemptID || view.Research.ReasonCode != reason ||
+		view.Goal.CurrentVersion != version {
+		t.Fatalf("unexpected native result: %+v", view.Research)
+	}
+	reopened, err := store.Open(t.Context(), rq.f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if err := reopened.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := reopened.ClaimProjectWork(t.Context(), rq.project.ID, store.ProjectWorkClaimOptions{MaxConcurrent: 2, IncludeResearch: true})
+	if err != nil || claim != nil {
+		t.Fatalf("unexpected research retry after recovery: %+v, %v", claim, err)
+	}
+	recovered, err := reopened.ReadEpicGoal(t.Context(), rq.project.ID, goal.ID)
+	if err != nil || recovered.Research == nil || recovered.Research.AttemptID != queued.AttemptID ||
+		recovered.Research.State != want || recovered.Goal.CurrentVersion != version {
+		t.Fatalf("native outcome changed across restart: %+v", recovered.Research)
+	}
+	// #nosec G304 -- Synthetic log in this test's private HOME.
+	log, err := os.ReadFile(filepath.Join(home, "prompts"))
+	if prompts == 0 && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected prompt before admission: %q, %v", log, err)
+	}
+	if prompts == 1 && (err != nil || string(log) != "prompt\n") {
+		t.Fatalf("expected one prompt, got %q, %v", log, err)
+	}
 }
 
 func (rq *researchQueueFixture) waitSignalOrFail(ch <-chan struct{}, stop func() error, goalID string) {
@@ -653,6 +866,7 @@ func TestEpicResearchQueueIsolationTimeoutRepoSwapCleanupAndCleanupPending(t *te
 	if _, err := rqSwap.f.s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, gSwap.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
 		ProjectID: rqSwap.project.ID, ExpectedVersion: 0, ProjectRoot: rqSwap.project.RootPath,
 		RepoCommonDir: filepath.Join(otherRepo, ".git"), BaseSHA: rqSwap.baseSHA,
+		Binding: store.EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
 	}); err != nil {
 		t.Fatal(err)
 	}

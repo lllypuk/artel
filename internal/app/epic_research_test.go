@@ -167,6 +167,7 @@ func (f *researchFixture) commitFile(rel, content, msg string) string {
 func (f *researchFixture) request(mode string, extraArgs ...string) app.ResearchRequest {
 	cmd := append([]string{f.pythonBin, f.adapterPath, mode}, extraArgs...)
 	return app.ResearchRequest{
+		Mode:                  acp.ResearchLandlock,
 		ProjectRoot:           f.repoDir,
 		ExpectedRepoCommonDir: f.commonDir,
 		PinnedSHA:             f.c1,

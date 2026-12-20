@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -61,19 +60,6 @@ func (h *EpicResearchQueueHandler) turnTimeout() time.Duration {
 	return d
 }
 
-func (h *EpicResearchQueueHandler) safeRoots(projectRoot, coordHome string) bool {
-	for _, root := range []string{projectRoot, coordHome} {
-		if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root {
-			return false
-		}
-		resolved, err := filepath.EvalSymlinks(root)
-		if err != nil || resolved != root || within(root, h.Paths.DataDir) || within(h.Paths.DataDir, root) || within(root, h.Paths.TokenFile) {
-			return false
-		}
-	}
-	return true
-}
-
 func (h *EpicResearchQueueHandler) inspectProject(ctx context.Context, workspaces *RequestWorkspaces, projectRoot, expectedCommonDir string) (string, error) {
 	inspectTimeout := min(researchInspectTimeout, h.turnTimeout())
 	inspectCtx, cancel := context.WithTimeout(ctx, inspectTimeout)
@@ -120,17 +106,11 @@ func (h *EpicResearchQueueHandler) finishNonSucceeded(
 // acp.ErrCleanupPending is returned directly to stop unsafe scheduling.
 func (h *EpicResearchQueueHandler) Run(
 	ctx context.Context,
-	project acp.Project,
+	_ acp.Project,
 	claimed *store.ClaimedEpicResearch,
 	lock *os.File,
 	workspaces *RequestWorkspaces,
 ) error {
-	if len(project.Coordinator.Command) == 0 || project.Coordinator.Home == "" || project.Coordinator.Model == "" {
-		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "coordinator_profile_not_configured")
-	}
-	if !h.safeRoots(claimed.ProjectRoot, project.Coordinator.Home) {
-		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "project_path_unsafe")
-	}
 	if reason, err := h.inspectProject(ctx, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir); err != nil || reason != "" {
 		if ctx.Err() != nil {
 			return nil
@@ -139,6 +119,10 @@ func (h *EpicResearchQueueHandler) Run(
 			return err
 		}
 		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, reason)
+	}
+	launch, err := h.checkResearchBinding(claimed)
+	if err != nil {
+		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_policy_changed")
 	}
 	promptCtx, err := h.Database.LoadEpicResearchPromptContext(ctx, claimed)
 	if err != nil {
@@ -149,7 +133,32 @@ func (h *EpicResearchQueueHandler) Run(
 	if err != nil {
 		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_prompt_invalid")
 	}
-	return h.executeAndPersist(ctx, project, claimed, prompt, lock, workspaces)
+	return h.executeAndPersist(ctx, launch, claimed, prompt, lock, workspaces)
+}
+
+var errResearchPolicyChanged = errors.New("queued research policy changed; submit a new explicit attempt")
+
+func (h *EpicResearchQueueHandler) checkResearchBinding(claimed *store.ClaimedEpicResearch) (researchLaunch, error) {
+	readiness := ProjectReadiness{paths: h.Paths, instance: h.Instance, acpLoaded: true, config: h.Config}
+	launch, err := readiness.researchLaunch(claimed.ProjectID, claimed.ProjectRoot, claimed.RepoCommonDir, h.Paths.DataDir+".worktrees")
+	if err != nil {
+		return launch, errResearchPolicyChanged
+	}
+	if claimed.Binding == (store.EpicResearchBinding{}) && launch.binding.Mode == string(acp.ResearchLandlock) {
+		return launch, nil
+	}
+	if launch.binding != claimed.Binding {
+		return launch, errResearchPolicyChanged
+	}
+	return launch, nil
+}
+
+func (h *EpicResearchQueueHandler) verifyLaunchPolicy(claimed *store.ClaimedEpicResearch, expected store.EpicResearchBinding) error {
+	launch, err := h.checkResearchBinding(claimed)
+	if err != nil || launch.binding != expected {
+		return errResearchPolicyChanged
+	}
+	return nil
 }
 
 func (h *EpicResearchQueueHandler) handlePreRunContextError(ctx context.Context, claimed *store.ClaimedEpicResearch, err error) error {
@@ -168,7 +177,7 @@ func (h *EpicResearchQueueHandler) handlePreRunContextError(ctx context.Context,
 
 func (h *EpicResearchQueueHandler) executeAndPersist(
 	ctx context.Context,
-	project acp.Project,
+	launch researchLaunch,
 	claimed *store.ClaimedEpicResearch,
 	prompt string,
 	lock *os.File,
@@ -182,21 +191,26 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 		LockProject:            workspaces.LockProject,
 	}
 	var beforePromptErr error
-	var promptStarted bool
+	var runningCommitted bool
 	outcome, runErr := executor.Run(ctx, ResearchRequest{
 		ProjectRoot:           claimed.ProjectRoot,
 		ExpectedRepoCommonDir: claimed.RepoCommonDir,
 		PinnedSHA:             claimed.BaseSHA,
-		Profile:               project.Coordinator,
+		Profile:               launch.profile,
+		Mode:                  acp.ResearchMode(launch.binding.Mode),
+		SandboxOption:         launch.sandbox,
 		Prompt:                prompt,
 		Timeout:               h.turnTimeout(),
 		MaxOutputBytes:        h.MaxOutputBytes,
+		BeforeLaunch: func() error {
+			return h.verifyLaunchPolicy(claimed, launch.binding)
+		},
 		BeforePrompt: func(turnCtx context.Context, _ string, _ acp.SessionInfo) error {
-			if err := h.beforePromptGate(turnCtx, workspaces, claimed); err != nil {
+			if err := h.beforePromptGate(turnCtx, workspaces, claimed, launch.binding); err != nil {
 				beforePromptErr = err
 				return err
 			}
-			promptStarted = true
+			runningCommitted = true
 			return nil
 		},
 	})
@@ -208,7 +222,7 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 		return nil
 	}
 	fromState := domain.BackgroundOperationSetup
-	if promptStarted {
+	if runningCommitted {
 		fromState = domain.BackgroundOperationRunning
 	}
 	if runErr != nil {
@@ -217,14 +231,11 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 	return h.verifyAndAcceptOutcome(ctx, claimed, outcome)
 }
 
-func (h *EpicResearchQueueHandler) beforePromptGate(turnCtx context.Context, workspaces *RequestWorkspaces, claimed *store.ClaimedEpicResearch) error {
+func (h *EpicResearchQueueHandler) beforePromptGate(turnCtx context.Context, workspaces *RequestWorkspaces, claimed *store.ClaimedEpicResearch, binding store.EpicResearchBinding) error {
 	if err := turnCtx.Err(); err != nil {
 		return err
 	}
-	researchHooksMu.RLock()
-	probeFn := probeResearchIsolation
-	researchHooksMu.RUnlock()
-	if err := probeFn(); err != nil {
+	if err := probeResearchMode(acp.ResearchMode(binding.Mode)); err != nil {
 		return err
 	}
 	reason, err := h.inspectProject(turnCtx, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir)
@@ -233,6 +244,9 @@ func (h *EpicResearchQueueHandler) beforePromptGate(turnCtx context.Context, wor
 	}
 	if reason != "" {
 		return errResearchRepositoryChanged
+	}
+	if err := h.verifyLaunchPolicy(claimed, binding); err != nil {
+		return err
 	}
 	if err := turnCtx.Err(); err != nil {
 		return err
@@ -259,8 +273,17 @@ func (h *EpicResearchQueueHandler) handleRunError(
 }
 
 func classifyResearchRunFailure(beforePromptErr, runErr error, obs acp.TurnObservation) string {
+	failure := errors.Join(beforePromptErr, runErr)
 	switch {
-	case errors.Is(beforePromptErr, acp.ErrIsolationUnavailable) || errors.Is(runErr, acp.ErrIsolationUnavailable):
+	case errors.Is(failure, errResearchPolicyChanged):
+		return "research_policy_changed"
+	case errors.Is(runErr, acp.ErrResearchPolicyUnconfirmed):
+		return "research_policy_unconfirmed"
+	case errors.Is(runErr, acp.ErrResearchPolicyLost):
+		return "research_policy_lost"
+	case errors.Is(runErr, acp.ErrResearchSessionRefused):
+		return "research_session_refused"
+	case errors.Is(failure, acp.ErrIsolationUnavailable) || errors.Is(failure, acp.ErrResearchSupervisionUnavailable):
 		return "isolation_unavailable"
 	case errors.Is(beforePromptErr, errResearchRepositoryChanged) ||
 		errors.Is(runErr, worktree.ErrRepositoryMismatch) ||
@@ -276,8 +299,7 @@ func classifyResearchRunFailure(beforePromptErr, runErr error, obs acp.TurnObser
 		return "research_output_invalid"
 	case errors.Is(runErr, ErrEmptyResearchOutput):
 		return "research_output_empty"
-	case errors.Is(beforePromptErr, context.DeadlineExceeded) ||
-		errors.Is(runErr, context.DeadlineExceeded) ||
+	case errors.Is(failure, context.DeadlineExceeded) ||
 		obs.FailureKind == acp.FailureTimeout:
 		return "research_timeout"
 	default:
@@ -313,6 +335,7 @@ func (h *EpicResearchQueueHandler) verifyAndAcceptOutcome(ctx context.Context, c
 		ExpectedVersion: claimed.ExpectedVersion,
 		Claim:           claimed.Claim,
 		DecisionID:      claimed.DecisionID,
+		Binding:         claimed.Binding,
 	}
 	in := store.ReviseEpicGoalVersionInput{
 		ProjectID:       claimed.ProjectID,

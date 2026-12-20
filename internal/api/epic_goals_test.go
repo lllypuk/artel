@@ -56,6 +56,11 @@ func TestManagedGoalOwnerScope(t *testing.T) {
 
 func configureResearchAPIHandler(t *testing.T, f *workAPI, projectID string, acpLoaded bool, probe func() error) {
 	t.Helper()
+	configureResearchAPIHandlerWithMode(t, f, projectID, acpLoaded, &acp.ResearchConfig{Mode: acp.ResearchLandlock}, probe)
+}
+
+func configureResearchAPIHandlerWithMode(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error) {
+	t.Helper()
 	instance, err := f.store.RequestInstance(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -69,6 +74,7 @@ func configureResearchAPIHandler(t *testing.T, f *workAPI, projectID string, acp
 			Artelctl: "/usr/bin/true",
 			Projects: map[string]acp.Project{
 				projectID: {
+					Research:    research,
 					Coordinator: acp.Profile{Command: []string{"/usr/bin/true"}, Home: coordHome, Model: "coord-model"},
 					Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: devHome, Model: "dev-model"},
 				},
@@ -82,6 +88,41 @@ func configureResearchAPIHandler(t *testing.T, f *workAPI, projectID string, acp
 		WithProjectReadiness(readiness),
 		WithResearchIsolationProbe(probe),
 	))
+}
+
+func TestEpicGoalResearchHTTPNativeDefault(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: uuid.NewV4().String()}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	project, root, head := gitEventProject(t, f.store)
+	var probes atomic.Int32
+	landlockUnavailable := func() error {
+		probes.Add(1)
+		return acp.ErrIsolationUnavailable
+	}
+	configureResearchAPIHandlerWithMode(t, &f, project, true, nil, landlockUnavailable)
+	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, root)
+	home := filepath.Join(t.TempDir(), "home")
+	if err := local.EnsurePrivateDir(home); err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(home, "policy.toml")
+	if err := local.WritePrivateFile(policy, []byte("synthetic research policy"), false); err != nil {
+		t.Fatal(err)
+	}
+	configureResearchAPIHandlerWithMode(t, &f, project, true, &acp.ResearchConfig{
+		TrustedAdapter: true,
+		Profile:        &acp.Profile{Command: []string{"/usr/bin/python3"}, Home: home, Model: "fake-model"},
+		SandboxOption:  &acp.Option{ID: "mode", Value: "native-safe"},
+		PolicyFile:     policy,
+	}, landlockUnavailable)
+	goals := "/acp/v1/projects/" + project + "/epic-goals"
+	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goals, uuid.NewV4().String(), map[string]string{"brief": "Native enqueue"}, 200))
+	attempt := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research",
+		uuid.NewV4().String(), map[string]int{"expected_version": 0}, 200))
+	if attempt.State != domain.EpicResearchQueued || attempt.BaseSHA != head || probes.Load() != 0 {
+		t.Fatalf("native enqueue depended on Landlock: %+v, probes=%d", attempt, probes.Load())
+	}
 }
 
 func assertResearchValidationErrors(t *testing.T, f *workAPI, project, otherProject, goalID string) {
@@ -251,6 +292,7 @@ func configureResearchAPIHandlerWithCommand(t *testing.T, f *workAPI, projectID,
 		Artelctl: "/usr/bin/true",
 		Projects: map[string]acp.Project{
 			projectID: {
+				Research:    &acp.ResearchConfig{Mode: acp.ResearchLandlock},
 				Coordinator: acp.Profile{Command: []string{commandPath}, Home: t.TempDir(), Model: "coord-model"},
 				Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: t.TempDir(), Model: "dev-model"},
 			},

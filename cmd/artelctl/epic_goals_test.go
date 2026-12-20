@@ -287,6 +287,7 @@ func (e *epicCLIEnv) restartDaemonForResearch(projectID string, acpLoaded bool, 
 				projectID: {
 					Coordinator: acp.Profile{Command: []string{"/usr/bin/true"}, Home: e.t.TempDir(), Model: "coord-model"},
 					Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: e.t.TempDir(), Model: "dev-model"},
+					Research:    &acp.ResearchConfig{Mode: acp.ResearchLandlock},
 				},
 			},
 		}

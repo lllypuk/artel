@@ -387,9 +387,7 @@ func assertV30UpgradedState(t *testing.T, upgraded *Store, d v29SeedData) {
 		ProjectID: d.project.ID, ExpectedVersion: 1, ProjectRoot: d.project.RootPath, RepoCommonDir: filepath.Join(d.project.RootPath, ".git"), BaseSHA: sha,
 	})
 	assertStoreErrCode(t, err, "conflict")
-	enq, err := upgraded.EnqueueEpicResearch(t.Context(), domain.RequestOwner, d.managedGoal.ID, uuid.NewV4().String(), EnqueueEpicResearchInput{
-		ProjectID: d.project.ID, ExpectedVersion: 0, ProjectRoot: d.project.RootPath, RepoCommonDir: filepath.Join(d.project.RootPath, ".git"), BaseSHA: sha,
-	})
+	enq, err := upgraded.EnqueueEpicResearch(t.Context(), domain.RequestOwner, d.managedGoal.ID, uuid.NewV4().String(), sampleResearchInput(d.project.ID, d.project.RootPath, sha, 0))
 	if err != nil || enq.Status != 200 {
 		t.Fatalf("enqueue on upgraded managed goal failed: status=%d err=%v", enq.Status, err)
 	}
@@ -418,4 +416,41 @@ func TestEpicResearchV29UpgradePreservesManualGoalsAndRollsBackFailure(t *testin
 	}
 	defer func() { _ = upgraded.Close() }()
 	assertV30UpgradedState(t, upgraded, seeded)
+}
+
+func TestEpicResearchV30QueuedAttemptMigratesWithoutNativeBinding(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v30.sqlite")
+	d := seedV29GoalsDatabase(t, path)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(t.Context(), epicResearchSchema); err != nil {
+		t.Fatal(err)
+	}
+	attemptID := uuid.NewV4().String()
+	now := "2026-01-01T00:00:00Z"
+	if _, err := db.ExecContext(t.Context(), `
+		INSERT INTO background_operations(id,kind,project_id,workspace,state,created_at,updated_at)
+		VALUES(?,'epic_research',?,?,'queued',?,?)`, attemptID, d.project.ID, d.project.RootPath, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `
+		INSERT INTO epic_research_attempts(operation_id,goal_id,project_id,expected_version,repo_common_dir,base_sha)
+		VALUES(?,?,?,0,?,?)`, attemptID, d.managedGoal.ID, d.project.ID, filepath.Join(d.project.RootPath, ".git"), strings.Repeat("a", 40)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = upgraded.Close() }()
+	claimed := mustClaimResearchWork(t, upgraded, d.project.ID, ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true}, d.managedGoal.ID)
+	if claimed.AttemptID != attemptID || claimed.Binding != (EpicResearchBinding{}) {
+		t.Fatalf("legacy attempt acquired a new policy binding: %+v", claimed)
+	}
 }

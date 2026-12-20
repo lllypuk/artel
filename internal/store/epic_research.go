@@ -46,11 +46,19 @@ type EpicResearchPromptContext struct {
 // SQLite and excluded from idempotency hashing so replaying the same owner
 // command after HEAD advances still returns the original receipt and BaseSHA.
 type EnqueueEpicResearchInput struct {
-	ProjectID       string `json:"project_id"`
-	ExpectedVersion int64  `json:"expected_version"`
-	ProjectRoot     string `json:"-"`
-	RepoCommonDir   string `json:"-"`
-	BaseSHA         string `json:"-"`
+	ProjectID       string              `json:"project_id"`
+	ExpectedVersion int64               `json:"expected_version"`
+	ProjectRoot     string              `json:"-"`
+	RepoCommonDir   string              `json:"-"`
+	BaseSHA         string              `json:"-"`
+	Binding         EpicResearchBinding `json:"-"`
+}
+
+// EpicResearchBinding pins the launch policy without storing its contents.
+// An empty binding exists only on attempts migrated from schema v30.
+type EpicResearchBinding struct {
+	Mode        string
+	Fingerprint string
 }
 
 func migrateEpicResearch(ctx context.Context, tx *sql.Tx, version int) error {
@@ -59,10 +67,39 @@ func migrateEpicResearch(ctx context.Context, tx *sql.Tx, version int) error {
 			return fmt.Errorf("upgrade epic research schema: %w", err)
 		}
 	}
+	if version < 31 {
+		if err := migrateEpicResearchBinding(ctx, tx); err != nil {
+			return fmt.Errorf("upgrade epic research policy binding: %w", err)
+		}
+	}
 	return requireSchemaQueries(ctx, tx, []string{
 		"SELECT id,kind,project_id,workspace,state,claim,reason_code,queue_turn,created_at,updated_at,started_at,finished_at FROM background_operations LIMIT 0",
-		"SELECT operation_id,goal_id,project_id,expected_version,decision_id,repo_common_dir,base_sha,produced_version,active FROM epic_research_attempts LIMIT 0",
+		"SELECT operation_id,goal_id,project_id,expected_version,decision_id,repo_common_dir,base_sha,produced_version,active,research_mode,profile_fingerprint FROM epic_research_attempts LIMIT 0",
 	}, "invalid epic research schema")
+}
+
+func migrateEpicResearchBinding(ctx context.Context, tx *sql.Tx) error {
+	var columns int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('epic_research_attempts')
+ WHERE name IN ('research_mode','profile_fingerprint')`).Scan(&columns); err != nil {
+		return err
+	}
+	switch columns {
+	case 0:
+		if _, err := tx.ExecContext(ctx, `
+ALTER TABLE epic_research_attempts ADD COLUMN research_mode TEXT NOT NULL DEFAULT '' CHECK(research_mode IN ('','native','landlock'));
+ALTER TABLE epic_research_attempts ADD COLUMN profile_fingerprint TEXT NOT NULL DEFAULT '' CHECK(
+ (research_mode = '' AND profile_fingerprint = '') OR
+ (research_mode != '' AND length(profile_fingerprint) = 64 AND profile_fingerprint NOT GLOB '*[^0-9a-f]*')
+);`); err != nil {
+			return err
+		}
+	case 2:
+	default:
+		return errors.New("incomplete epic research binding columns")
+	}
+	_, err := tx.ExecContext(ctx, "PRAGMA user_version=31")
+	return err
 }
 
 func epicResearchEnqueueMutation(actor, goalID, key, projectID string, expectedVersion int64) Mutation {
@@ -198,6 +235,10 @@ func enqueueEpicResearchTx(ctx context.Context, tx *sql.Tx, goalID, key string, 
 	if err := checkEpicResearchSlotFreeTx(ctx, tx, goal.ID, actualVersion); err != nil {
 		return nil, err
 	}
+	if (in.Binding.Mode != "native" && in.Binding.Mode != "landlock") ||
+		len(in.Binding.Fingerprint) != 64 || !validRevision(in.Binding.Fingerprint) {
+		return nil, domain.Invalid("invalid epic research policy binding")
+	}
 	attemptID := uuid.NewV4().String()
 	for attemptID == key {
 		attemptID = uuid.NewV4().String()
@@ -212,9 +253,9 @@ func enqueueEpicResearchTx(ctx context.Context, tx *sql.Tx, goalID, key string, 
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO epic_research_attempts(operation_id,goal_id,project_id,expected_version,decision_id,repo_common_dir,base_sha,active)
- VALUES(?,?,?,?,?,?,?,1)`,
-		attemptID, goal.ID, in.ProjectID, actualVersion, decisionID, in.RepoCommonDir, in.BaseSHA); err != nil {
+		`INSERT INTO epic_research_attempts(operation_id,goal_id,project_id,expected_version,decision_id,repo_common_dir,base_sha,active,research_mode,profile_fingerprint)
+ VALUES(?,?,?,?,?,?,?,1,?,?)`,
+		attemptID, goal.ID, in.ProjectID, actualVersion, decisionID, in.RepoCommonDir, in.BaseSHA, in.Binding.Mode, in.Binding.Fingerprint); err != nil {
 		return nil, err
 	}
 	attempt := domain.EpicResearchAttempt{
@@ -359,6 +400,7 @@ type queuedEpicResearchRow struct {
 	active          bool
 	projectArchived bool
 	projectRoot     string
+	binding         EpicResearchBinding
 }
 
 func loadEpicResearchRowTx(ctx context.Context, tx *sql.Tx, opID string, state domain.BackgroundOperationState, expectedClaim string) (*queuedEpicResearchRow, error) {
@@ -367,25 +409,25 @@ func loadEpicResearchRowTx(ctx context.Context, tx *sql.Tx, opID string, state d
 	if expectedClaim != "" {
 		err = tx.QueryRowContext(ctx,
 			`SELECT o.id, o.project_id, a.goal_id, o.workspace, a.repo_common_dir, a.base_sha,
- a.expected_version, a.decision_id, a.active, p.archived, p.root_path
+ a.expected_version, a.decision_id, a.active, p.archived, p.root_path, a.research_mode, a.profile_fingerprint
  FROM background_operations o
  JOIN epic_research_attempts a ON a.operation_id = o.id
  JOIN projects p ON p.id = o.project_id
  WHERE o.id = ? AND o.kind = ? AND o.state = ? AND o.claim = ?`,
 			opID, string(domain.BackgroundOperationEpicResearch), string(state), expectedClaim).Scan(
 			&row.operationID, &row.projectID, &row.goalID, &row.workspace, &row.repoCommonDir,
-			&row.baseSHA, &row.expectedVersion, &row.decisionID, &row.active, &row.projectArchived, &row.projectRoot)
+			&row.baseSHA, &row.expectedVersion, &row.decisionID, &row.active, &row.projectArchived, &row.projectRoot, &row.binding.Mode, &row.binding.Fingerprint)
 	} else {
 		err = tx.QueryRowContext(ctx,
 			`SELECT o.id, o.project_id, a.goal_id, o.workspace, a.repo_common_dir, a.base_sha,
- a.expected_version, a.decision_id, a.active, p.archived, p.root_path
+ a.expected_version, a.decision_id, a.active, p.archived, p.root_path, a.research_mode, a.profile_fingerprint
  FROM background_operations o
  JOIN epic_research_attempts a ON a.operation_id = o.id
  JOIN projects p ON p.id = o.project_id
  WHERE o.id = ? AND o.kind = ? AND o.state = ?`,
 			opID, string(domain.BackgroundOperationEpicResearch), string(state)).Scan(
 			&row.operationID, &row.projectID, &row.goalID, &row.workspace, &row.repoCommonDir,
-			&row.baseSHA, &row.expectedVersion, &row.decisionID, &row.active, &row.projectArchived, &row.projectRoot)
+			&row.baseSHA, &row.expectedVersion, &row.decisionID, &row.active, &row.projectArchived, &row.projectRoot, &row.binding.Mode, &row.binding.Fingerprint)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -496,6 +538,7 @@ func claimEpicResearchCandidateTx(ctx context.Context, tx *sql.Tx, opID string, 
 		ProjectRoot:     row.workspace,
 		RepoCommonDir:   row.repoCommonDir,
 		BaseSHA:         row.baseSHA,
+		Binding:         row.binding,
 		ClaimedAt:       now,
 	}, false, nil
 }
@@ -533,12 +576,12 @@ func (s *Store) ReconcileUnservicedEpicResearch(ctx context.Context, servicedCoo
 	return s.ReconcileUnservicedBackgroundOperations(ctx, domain.BackgroundOperationEpicResearch, servicedCoordinatorProjects, reasonCode)
 }
 
-func verifyClaimedEpicResearchRow(row *queuedEpicResearchRow, opID, projectID, goalID string, expectedVersion int64, decisionID, baseSHA string) error {
+func verifyClaimedEpicResearchRow(row *queuedEpicResearchRow, opID, projectID, goalID string, expectedVersion int64, decisionID, baseSHA string, binding EpicResearchBinding) error {
 	if row == nil || !row.active ||
 		row.projectID != projectID ||
 		row.goalID != goalID ||
 		row.expectedVersion != expectedVersion ||
-		row.decisionID != decisionID ||
+		row.decisionID != decisionID || row.binding != binding ||
 		(baseSHA != "" && row.baseSHA != baseSHA) {
 		return fmt.Errorf("%w: epic research attempt %s claim mismatch", ErrBackgroundOperationStateMismatch, opID)
 	}
@@ -561,7 +604,7 @@ func (s *Store) LoadEpicResearchPromptContext(ctx context.Context, claimed *Clai
 	if err != nil {
 		return EpicResearchPromptContext{}, err
 	}
-	if err := verifyClaimedEpicResearchRow(row, claimed.AttemptID, claimed.ProjectID, claimed.GoalID, claimed.ExpectedVersion, claimed.DecisionID, claimed.BaseSHA); err != nil {
+	if err := verifyClaimedEpicResearchRow(row, claimed.AttemptID, claimed.ProjectID, claimed.GoalID, claimed.ExpectedVersion, claimed.DecisionID, claimed.BaseSHA, claimed.Binding); err != nil {
 		return EpicResearchPromptContext{}, err
 	}
 	staleState, staleReason, err := checkQueuedEpicResearchFreshTx(ctx, tx, row)
@@ -615,7 +658,7 @@ func (s *Store) StartEpicResearchPrompt(ctx context.Context, claimed *ClaimedEpi
 	if err != nil {
 		return err
 	}
-	if err := verifyClaimedEpicResearchRow(row, claimed.AttemptID, claimed.ProjectID, claimed.GoalID, claimed.ExpectedVersion, claimed.DecisionID, claimed.BaseSHA); err != nil {
+	if err := verifyClaimedEpicResearchRow(row, claimed.AttemptID, claimed.ProjectID, claimed.GoalID, claimed.ExpectedVersion, claimed.DecisionID, claimed.BaseSHA, claimed.Binding); err != nil {
 		return err
 	}
 	staleState, staleReason, err := checkQueuedEpicResearchFreshTx(ctx, tx, row)
@@ -679,7 +722,7 @@ func verifyRunningEpicResearchAttemptTx(ctx context.Context, tx *sql.Tx, turn Ep
 	if err != nil {
 		return err
 	}
-	if err := verifyClaimedEpicResearchRow(row, turn.TurnID, turn.ProjectID, turn.GoalID, turn.ExpectedVersion, turn.DecisionID, turn.BaseSHA); err != nil {
+	if err := verifyClaimedEpicResearchRow(row, turn.TurnID, turn.ProjectID, turn.GoalID, turn.ExpectedVersion, turn.DecisionID, turn.BaseSHA, turn.Binding); err != nil {
 		return err
 	}
 	staleState, staleReason, err := checkQueuedEpicResearchFreshTx(ctx, tx, row)

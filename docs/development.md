@@ -68,12 +68,13 @@ The first boot (`supported`) requires Landlock ABI 9 or later and a PASS for
 each selected ACP and app research test (including
 `TestEpicResearchQueueLiveLandlockAdapter` covering the queued coordinator
 research adapter path under real Landlock). The second boot (`unavailable`)
-disables Landlock (`ARTEL_CI_NO_LANDLOCK=1`) and requires the three named tests
+disables Landlock (`ARTEL_CI_NO_LANDLOCK=1`) and requires the named tests
 that prove fail-closed refusal before adapter startup:
 `TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable/preflight_probe_unavailable`
 in `internal/acp`, `TestResearchExecutorIsolationFailureBlocksBeforeStart` in
 `internal/app`, and `TestEpicResearchQueueLiveLandlockAdapter` in `internal/app`
-(exercising its `isolation_unavailable` branch when Landlock is disabled). Both
+(exercising its `isolation_unavailable` branch when Landlock is disabled),
+plus `TestEpicResearchQueueLiveNativeAdapter` with a local ACP fixture. Both
 boots require a successful log capture, their own single success marker and the
 expected QEMU exit status. On hosts without Landlock ABI 9, `make test-acp-e2e`
 independently verifies fail-closed `isolation_unavailable` refusal before
@@ -541,13 +542,53 @@ The item version can remain unchanged across revisions to other items. The card 
 Both paths share the same managed epic goal, immutable version history, owner decisions, and dependent-request materialization:
 
 - **Manual path (`create → propose → decide`)** works with or without ACP and without host research isolation.
-- **Isolated research path (`create → research → show → decide`)** lets the owner explicitly ask the project's configured `coordinator` adapter to inspect a pinned Git commit read-only and submit a verified proposal version without creating ordinary implementation requests or worktree branches before approval.
+- **Isolated research path (`create → research → show → decide`)** lets the owner explicitly ask a configured research adapter to inspect a pinned Git commit read-only and submit a verified proposal version. Approval is still required before creating implementation requests or worktree branches.
 
 Recording an idea (`create`), submitting a manual proposal (`propose`), and recording a decision (`decide`) **never** auto-start research.
 
-**Prerequisites for the isolated research example:**
-- Start or restart the temporary `arteld` with `--acp-config "$ACP_CONFIG"` containing a valid `coordinator` profile for the temporary registered project `$PROJECT`.
-- Run on a compatible Linux `amd64`/`arm64` host with Landlock ABI >= 9 and seccomp-BPF.
+##### Configure research in the private project profile
+
+Native is the default research mode. To enable it, add a `research` object to the existing project entry in the private `--acp-config` file. Keep the existing coordinator and developer profiles for ordinary work. The native adapter requires its own canonical private HOME, outside the project, daemon state, and all other profile homes. Its executable must resolve outside the project, managed worktrees, and private Artel roots.
+
+This example uses Codex ACP and the named option confirmed in an owner-controlled profile. Substitute your installed adapter, model, and absolute paths. Other ACP adapters can use their own named option and policy file.
+
+```json
+{
+  "research": {
+    "trusted_adapter": true,
+    "profile": {
+      "command": ["/opt/artel-adapters/codex-acp"],
+      "home": "/home/artel-private/research-home",
+      "model": "YOUR_ACP_MODEL"
+    },
+    "sandbox_option": {"id": "mode", "value": "permission-profile:artel-research"},
+    "policy_file": "/home/artel-private/research-home/.codex/config.toml"
+  }
+}
+```
+
+Set the research HOME and its `.codex` directory to mode `0700` and the policy file to `0600`. Keep that file limited to non-secret settings. For this example the Codex policy in `.codex/config.toml` is:
+
+```toml
+default_permissions = "artel-research"
+approval_policy = "never"
+
+[permissions.artel-research.filesystem]
+":minimal" = "read"
+":workspace_roots" = "read"
+
+[permissions.artel-research.network]
+enabled = false
+
+[projects."/absolute/path/to/the/main/checkout"]
+trust_level = "untrusted"
+```
+
+Use the main checkout's absolute path in the `projects` entry so the repository's `.codex/config.toml` cannot change the approved behavior in research worktrees. Set up sign-in through the adapter using the dedicated research HOME. Artel reads the selected policy file for the queue binding. The adapter manages sign-in and provider access itself. Native relies on the adapter to apply its command sandbox and report any mode change. Local readiness checks inspect configuration and paths without running the adapter. ACP confirmation records the model, level if configured, and policy that the adapter reports. Verify actual command restrictions with the installed adapter before trusting it with a real project.
+
+To select the host-enforced Landlock path, set the project's research object to `{"mode":"landlock"}`. It uses the configured coordinator's command with an ephemeral HOME and requires Landlock ABI 9 or later and seccomp-BPF. Both paths require Linux process supervision. A failure in either mode leaves the selected mode in effect.
+
+Restart the temporary daemon with the edited `--acp-config "$ACP_CONFIG"` before enqueueing. To stop new research, wait for the current attempt to settle, remove the research object and restart. Stopping the daemon during a running attempt may leave an `unknown` outcome. To return to Landlock use its explicit setting and restart. Queued attempts whose policy changed fail before model use, and switching modes requires a new explicit attempt. Manual `propose` remains available throughout.
 
 Create a **fresh** goal (`$RESEARCH_GOAL`) rather than reusing an already-approved manual goal. After each `research` command, poll `epic_goal show --goal "$RESEARCH_GOAL"` until `research.state` reaches `"proposed"`. If `research.state` ends in `"failed"`, `"superseded"`, or `"unknown"`, stop and inspect `research.reason_code` before taking any further action.
 
@@ -587,21 +628,22 @@ epic_goal decide --goal "$RESEARCH_GOAL" --expected-version 2 --decision approve
 - Owner authorization runs before any receipt lookup. An exact idempotent replay (same `Idempotency-Key`, project, goal, and `expected_version`) returns the original committed enqueue receipt (with the originally pinned `base_sha`) **before** checking Git `HEAD`, coordinator configuration, or host isolation—even if `HEAD` moved, ACP was turned off, or the daemon restarted. On transport failure, HTTP `5xx`, or stdout write failure, `artelctl` prints the retry `--request-id <UUID>` to stderr and exits `1`.
 - `epic_goal show` returns the optional `research` field (`attempt_id`, `goal_id`, `project_id`, `state`, `expected_version`, `decision_id`, `base_sha`, `reason_code`, `produced_version`, and timestamps) alongside `versions`, `decisions`, `requests`, and `plans` within the existing 4 MiB page budget and `--after` cursor. Raw adapter output, secrets, and absolute host paths are never returned.
 
-**Schema v30 and shared background operations queue:**
-- SQLite schema **v30** separates shared daemon background-operation accounting (`background_operations`: `id`, `kind`, `project_id`, `workspace`, `state`, `claim`, `reason_code`, `queue_turn`, timestamps, and index `background_operations_project_turn`) from kind-specific epic research metadata (`epic_research_attempts`: `operation_id`, `goal_id`, `project_id`, `expected_version`, `decision_id`, `repo_common_dir`, `base_sha`, `produced_version`, `active`, with at most one active attempt per goal).
+**Policy binding and shared background operations queue**
+
+- Schema v31 adds the chosen mode and profile fingerprint to `epic_research_attempts`. The fingerprint covers the declared profile, canonical executable and, for native, the sandbox option and contents of the designated policy file. Arguments, policy contents and credentials stay out of SQLite. The queue checks the binding before launching the adapter and before sending the prompt. A v30 attempt without a fingerprint can proceed only under explicitly selected Landlock.
 - Active `background_operations` (`setup` and `running`) count toward the same per-project (`max_concurrent_requests`) and shared-root concurrency limits alongside ACP turns and `revmux` rounds regardless of operation `kind`, sharing fair `queue_turn` rotation so neither ordinary requests nor research starve each other.
 - Only explicitly registered handlers (currently `epic_research` via `app.BackgroundOperations` / `WithEpicResearch`) enable claiming of their kind (`ProjectWorkClaimOptions.IncludeResearch`, default `false`). Unknown or unregistered `queued` kinds are never claimed, never block neighboring work, and return `app.ErrUnsupportedBackgroundWork` if dispatched without a registered handler. Future background operation types plug in a handler and kind-specific table without rewriting shared slot accounting or crash recovery.
 
-**Adapter requirements and OS access restrictions (stage 2B + 2C):**
-- Uses the project's `coordinator` profile from `--acp-config`. `command[0]` must be a canonical executable outside the project repository, `<data-dir>.worktrees`, and protected daemon/review/profile roots.
-- Requires Linux `amd64`/`arm64` with **Landlock ABI >= 9**, **seccomp-BPF**, `PR_SET_CHILD_SUBREAPER`, and `/proc/thread-self/children`.
-- Executes in an ephemeral detached Git worktree pinned to `base_sha` (uncommitted owner edits are never visible or modified) with fresh private `0700` `HOME` and `TMPDIR`, a fresh ACP v1 session (`session/new`), and a stripped environment (`ARTEL_ACP_MODE=read_only`, fixed `PATH=/usr/local/bin:/usr/bin:/bin`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `GIT_NO_LAZY_FETCH=1`, `GIT_NO_REPLACE_OBJECTS=1`, zero owner/agent tokens or endpoints).
+**Adapter execution and verification**
+
+- Both modes use a detached worktree pinned to `base_sha`, an ephemeral private `TMPDIR`, `session/new` over ACP v1, a stripped environment and a supervisor that reaps descendants. Artel passes the designated private HOME for native and a fresh ephemeral HOME for Landlock. Owner and assignment credentials stay with Artel. Post-turn Git verification rejects changed checkout state before a proposal is accepted.
+- Native requires ACP confirmation of the configured options before prompt admission. The client processes updates during the durable gate and throughout the turn. An observed loss before admission suppresses the prompt, including after the `running` transaction. An observed loss during the turn stops execution and discards the output. Timely reporting and actual enforcement depend on the trusted adapter.
 - The adapter must return a single UTF-8 JSON object containing exact fields `goal`, `boundaries`, `criteria`, `delivery_scope` (no duplicate, unknown, or case-aliased keys and no trailing JSON). The kernel binds project, goal, expected version, turn ID, and `base_sha` server-side and commits version `N+1`, internal result receipt (`epic-research-result:<attempt_id>`, separated from owner UUID idempotency keys), and attempt completion atomically via `Store.AcceptEpicResearch` (which requires a valid active `Claim`).
 - **Filesystem/process restrictions:** Landlock allow-lists only the ephemeral detached worktree (read-only), the adapter executable (and any explicitly allowed read paths), minimal system runtime paths, ephemeral `HOME`/`TMPDIR` (read-write), and `/dev/null`; it blocks read/write to `DataDir`, `TokenFile`, grants, `ReviewsRoot`, profile `HOME`s, `RepoCommonDir`, `ProjectRoot`, sibling worktrees, `/tmp`, `/var/tmp`, external Unix sockets (`LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`), and cross-domain signals (`LANDLOCK_SCOPE_SIGNAL`). Seccomp-BPF blocks `chmod`/`chown`/`utimes`/`xattr`/`ptrace`/`mount`/`unshare`/`io_uring_setup`, foreign/x32 ABI, and cross-process `prlimit64`. Repositories with external `filter.*.smudge`/`.clean`/`.process` Git filters are rejected before checkout.
-- **Network is NOT disabled in stage 2B isolation.** Live ACP adapters require outbound network access to reach model APIs; restricting outbound network or provider policies remains the responsibility of host/adapter configuration.
+- Live adapters may require network access to reach model APIs. Landlock mode leaves IP networking to host or adapter policy. In the native example, the adapter's permissions profile restricts networking by its sandboxed commands.
 
 **Unavailable isolation or missing ACP (fail-closed, manual path preserved):**
-- When host isolation is unavailable (non-Linux, unsupported arch, Landlock ABI < 9, or missing seccomp-BPF) or when ACP / the project's `coordinator` profile is not configured, `artelctl epic-goals research` fails closed with `HTTP 409` before enqueueing any attempt (zero rows created).
+- Missing trusted native configuration, unavailable policy files, or failure of the selected host preflight cause `HTTP 409` before enqueue. Failure to negotiate or preserve the native policy after enqueue terminates the attempt with a safe reason code. See `research_policy_changed`, `research_policy_unconfirmed`, `research_policy_lost`, or `research_session_refused`.
 - Manual `artelctl epic-goals propose` and `decide` remain fully functional without ACP or research isolation.
 - If `arteld` restarts without `--acp-config` or without the project's `coordinator` profile while an attempt is still `queued`, startup reconciliation finishes that queued attempt as `failed` (`acp_not_configured` or `coordinator_profile_not_configured`). Replaying the original `--request-id` still returns the original enqueue receipt; after restoring the profile, enqueue a new attempt explicitly with a new `--request-id`.
 
@@ -1524,11 +1566,11 @@ Run isolated PTY end-to-end acceptance (no live agents or global settings) with 
 
 - `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness` (`cmd/artelctl/projects.go`). `cmd/arteltui` (`internal/tui`) is a standalone read-only Russian TUI over authenticated loopback HTTP (`GET` + bounded `/acp/v1/stream` SSE wakeups) with zero SQLite or write coupling. `cmd/artel-efficiency` (`internal/efficiency`) is a standalone offline read-only analyzer over saved `artelctl stats` / `requests reviews|transitions` JSON reports and summary tables with zero daemon, SQLite, HTTP, or credential coupling.
 - `internal/app/project_readiness.go`: performs read-only owner project listing (`GET /v1/projects`) and non-executing local readiness diagnostics (`GET /v1/projects/{id}/readiness`) separating declared configuration, local Git/ACP/`revmux` checks, `unverified` conditions, and the local delivery boundary without leaking paths, config contents, or secrets.
-- `internal/app/acp.go`, `internal/app/background_operations.go`, `internal/app/epic_research.go`, `internal/app/epic_research_queue.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree`, `internal/revmuxrun`: run up to `max_concurrent_requests` (default `1`, max `8`) worker slots per configured project backed by unified fair ACP/`revmux`/background-operation claiming (`store.ClaimProjectWork`) with strict single-executor exclusivity per request, shared root capacity across re-registrations, and explicit kind-based dispatch (`BackgroundOperations`, currently `epic_research`), serialize per-request Git branch and linked worktree preparation and verified review tip-locked commits (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), execute isolated read-only coordinator research in ephemeral detached worktrees under Landlock ABI >= 9 and seccomp-BPF, verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, `request_reviews`, and `background_operations`/`epic_research_attempts` records in `internal/store` persist across adapter processes.
+- `internal/app/acp.go`, `internal/app/background_operations.go`, `internal/app/epic_research.go`, `internal/app/epic_research_queue.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree`, `internal/revmuxrun`: run up to `max_concurrent_requests` (default `1`, max `8`) worker slots per configured project backed by unified fair ACP/`revmux`/background-operation claiming (`store.ClaimProjectWork`) with strict single-executor exclusivity per request, shared root capacity across re-registrations, and explicit kind-based dispatch (`BackgroundOperations`, currently `epic_research`), serialize per-request Git branch and linked worktree preparation and verified review tip-locked commits (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), execute read-only epic research in ephemeral detached worktrees using the trusted adapter's native policy or explicitly configured Landlock and seccomp-BPF, verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, `request_reviews`, and `background_operations`/`epic_research_attempts` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
 - `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`, `internal/callbacks`, `internal/blockreactions`: validation and transactional
-  SQLite ownership (schema v30, with overview indexes, per-round review metrics, delivery groups, managed epic goals/versions/decisions/links, shared `background_operations` and `epic_research_attempts`, durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts`, [initiator callbacks](architecture/20261215-initiator-callback-receiver.md) with bindings and attempts, and [delivery boundaries](architecture/delivery-boundaries.md) `project_delivery_policies` / `request_delivery_policies` / `request_deliveries` / `request_delivery_attempts` alongside request and manual store state). Immediate transactions commit mutation, event and receipt
+  SQLite ownership (schema v31, with overview indexes, per-round review metrics, delivery groups, managed epic goals/versions/decisions/links, shared `background_operations` and `epic_research_attempts`, durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts`, [initiator callbacks](architecture/20261215-initiator-callback-receiver.md) with bindings and attempts, and [delivery boundaries](architecture/delivery-boundaries.md) `project_delivery_policies` / `request_delivery_policies` / `request_deliveries` / `request_delivery_attempts` alongside request and manual store state). Immediate transactions commit mutation, event and receipt
   together. CAS protects task/project/queue/binding/notification/reaction versions; no-op does not append events.
   WAL/FULL and versioned migrations preserve confirmed state across restarts;
   incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.

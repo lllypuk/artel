@@ -261,6 +261,10 @@ STUB
                         fi
                     elif [[ "$flags" == *"TestEpicResearchQueueLiveLandlockAdapter"* ]]; then
                         echo '--- PASS: TestEpicResearchQueueLiveLandlockAdapter (0.00s)'
+                    elif [[ "$flags" == *"TestEpicResearchQueueLiveNativeAdapter"* ]]; then
+                        if [[ "$FAILURE" != missing-native ]]; then
+                            echo '--- PASS: TestEpicResearchQueueLiveNativeAdapter (0.00s)'
+                        fi
                     else
                         echo '--- PASS: TestResearchExecutorIsolationFailureBlocksBeforeStart (0.00s)'
                     fi
@@ -273,7 +277,7 @@ STUB
         """
         for mode, failure in (("supported", ""), ("supported", "missing"),
                               ("supported", "skip"), ("unavailable", ""),
-                              ("unavailable", "missing")):
+                              ("unavailable", "missing"), ("unavailable", "missing-native")):
             with self.subTest(mode=mode, failure=failure):
                 result, _ = run_ci_shell(script, stubs, MODE=mode, FAILURE=failure)
                 self.assertEqual(result.returncode == 0, not failure, result.stdout + result.stderr)

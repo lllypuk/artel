@@ -19,6 +19,7 @@ func sampleResearchInput(projectID, rootPath, baseSHA string, expectedVersion in
 		ProjectRoot:     rootPath,
 		RepoCommonDir:   filepath.Join(rootPath, ".git"),
 		BaseSHA:         baseSHA,
+		Binding:         EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
 	}
 }
 
@@ -102,7 +103,9 @@ func assertPaginatedResearchHistory(t *testing.T, s *Store, projectID, goalID, w
 
 func assertReopenedResearchReplay(t *testing.T, reopened *Store, p domain.Project, goalID, ownerKey, sha2 string, firstRes Result, first domain.EpicResearchAttempt) {
 	t.Helper()
-	replayRes, err := reopened.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goalID, ownerKey, sampleResearchInput(p.ID, p.RootPath, sha2, 0))
+	replayInput := sampleResearchInput(p.ID, p.RootPath, sha2, 0)
+	replayInput.Binding = EpicResearchBinding{Mode: "native", Fingerprint: strings.Repeat("b", 64)}
+	replayRes, err := reopened.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goalID, ownerKey, replayInput)
 	if err != nil || replayRes.Status != firstRes.Status || !bytes.Equal(replayRes.Body, firstRes.Body) {
 		t.Fatalf("replay after reopen/HEAD change did not return original receipt: status=%d err=%v body=%s", replayRes.Status, err, replayRes.Body)
 	}

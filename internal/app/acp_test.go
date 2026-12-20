@@ -839,6 +839,7 @@ func TestACPWorkersStandaloneRunReconcilesUnservicedEpicResearch(t *testing.T) {
 		}
 		if _, err := f.s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, g.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
 			ProjectID: p.ID, ExpectedVersion: 0, ProjectRoot: p.RootPath, RepoCommonDir: filepath.Join(p.RootPath, ".git"), BaseSHA: sha,
+			Binding: store.EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
 		}); err != nil {
 			t.Fatal(err)
 		}

@@ -17,6 +17,7 @@ mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
 model_value = "other"
 level_value = "low"
 session_id = ""
+policy_value = "native-default"
 
 
 def send(data):
@@ -24,7 +25,7 @@ def send(data):
 
 
 def options():
-    return [
+    result = [
         {
             "id": "model",
             "type": "select",
@@ -41,6 +42,24 @@ def options():
             "options": [{"value": "low"}, {"value": "high"}],
         },
     ]
+    if mode.startswith("native-"):
+        result.append({
+            "id": "mode",
+            "type": "select",
+            "currentValue": policy_value,
+            "options": [{"value": "native-default"}, {"value": "native-safe"}],
+        })
+    return result
+
+
+def publish_policy():
+    send({
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {"sessionUpdate": "config_option_update", "configOptions": options()},
+        },
+    })
 
 
 def emit_chunk(sid, text):
@@ -313,6 +332,9 @@ for raw in sys.stdin:
             },
         })
     elif method == "session/new":
+        if mode == "native-auth-refused":
+            send({"id": rid, "error": {"code": -32000, "message": "synthetic private sign-in detail"}})
+            continue
         session_id = "research-" + uuid.uuid4().hex
         send({"id": rid, "result": {"sessionId": session_id, "configOptions": options()}})
     elif method == "session/set_config_option":
@@ -320,10 +342,43 @@ for raw in sys.stdin:
             model_value = params["value"]
         elif params["configId"] == "reasoning_effort":
             level_value = params["value"]
+        elif params["configId"] == "mode" and mode != "native-unconfirmed":
+            policy_value = params["value"]
         send({"id": rid, "result": {"configOptions": options()}})
+        if params["configId"] == "mode" and mode == "native-reset-at-gate":
+            with socket.socket(socket.AF_UNIX) as barrier:
+                barrier.connect(sys.argv[2])
+                if barrier.recv(1) != b"g":
+                    sys.exit(1)
+                policy_value = "native-default"
+                publish_policy()
+                policy_value = "native-safe"
+                publish_policy()
+                for unexpected in sys.stdin:
+                    if json.loads(unexpected).get("method") == "session/prompt":
+                        Path(os.environ["HOME"], "prompts").write_text("unexpected\n", encoding="utf-8")
+                sys.exit(0)
     elif method == "session/prompt":
         prompt_text = params["prompt"][0]["text"]
-        if mode == "ok":
+        if mode.startswith("native-"):
+            home = Path(os.environ["HOME"])
+            with (home / "prompts").open("a", encoding="utf-8") as log:
+                log.write("prompt\n")
+            if not (home / "policy.toml").is_file() or "ARTEL_OWNER_TOKEN" in os.environ:
+                sys.exit(2)
+            if mode == "native-dirty":
+                Path("unexpected-write.txt").write_text("fixture only\n", encoding="utf-8")
+            emit_chunk(session_id, json.dumps({
+                "goal": "Native research fixture",
+                "boundaries": ["Local files"],
+                "criteria": [{"id": "inspect", "description": "Inspect project", "check": "Check fixture", "required": True}],
+                "delivery_scope": [{"key": "inspect", "title": "Inspect project", "criteria_ids": ["inspect"]}],
+            }))
+            if mode == "native-reset-after-prompt":
+                policy_value = "native-default"
+                publish_policy()
+            send({"id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "ok":
             sample = Path("a.txt").read_text(encoding="utf-8").strip() if Path("a.txt").exists() else ""
             emit_chunk(session_id, json.dumps({
                 "status": "ok",

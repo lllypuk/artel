@@ -170,7 +170,7 @@ func TestManagedGoalResearchBinding(t *testing.T) {
 	}
 	turn := EpicResearchTurn{
 		ProjectID: b.projectID, GoalID: id, TurnID: claimed.AttemptID, BaseSHA: sha,
-		ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID,
+		ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID, Binding: claimed.Binding,
 	}
 	if _, err := b.s.ReviseEpicGoalVersion(t.Context(), domain.Coordinator, id, turn.TurnID, in); err == nil {
 		t.Fatal("unchecked proposal accepted")
@@ -368,7 +368,7 @@ func assertAcceptEpicResearchRollbackOnReceiptFault(t *testing.T, b *reviewStore
 	}
 	turn := EpicResearchTurn{
 		ProjectID: b.projectID, GoalID: goalID, TurnID: claimed.AttemptID,
-		BaseSHA: sha, ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID,
+		BaseSHA: sha, ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID, Binding: claimed.Binding,
 	}
 	if _, err := b.s.AcceptEpicResearch(t.Context(), turn, researchFixture{checked: turn, proposal: propIn}); err == nil || !strings.Contains(err.Error(), "receipt fault") {
 		t.Fatalf("expected receipt fault rollback, got %v", err)
@@ -397,7 +397,7 @@ func assertAcceptEpicResearchRejectsStaleAndWrongClaim(t *testing.T, b *reviewSt
 	// Wrong claim must fail without creating a version.
 	wrongClaimTurn := EpicResearchTurn{
 		ProjectID: b.projectID, GoalID: goalID, TurnID: claimed.AttemptID,
-		BaseSHA: sha, ExpectedVersion: 0, Claim: uuid.NewV4().String(), DecisionID: claimed.DecisionID,
+		BaseSHA: sha, ExpectedVersion: 0, Claim: uuid.NewV4().String(), DecisionID: claimed.DecisionID, Binding: claimed.Binding,
 	}
 	if _, err := b.s.AcceptEpicResearch(t.Context(), wrongClaimTurn, researchFixture{checked: wrongClaimTurn, proposal: propIn}); !errors.Is(err, ErrBackgroundOperationStateMismatch) {
 		t.Fatalf("expected mismatch on wrong claim, got %v", err)
@@ -406,7 +406,7 @@ func assertAcceptEpicResearchRejectsStaleAndWrongClaim(t *testing.T, b *reviewSt
 	mustReviseEpicGoal(t, b.s, domain.RequestOwner, goalID, propIn)
 	liveTurn := EpicResearchTurn{
 		ProjectID: b.projectID, GoalID: goalID, TurnID: claimed.AttemptID,
-		BaseSHA: sha, ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID,
+		BaseSHA: sha, ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID, Binding: claimed.Binding,
 	}
 	var staleErr *EpicResearchStaleError
 	_, err := b.s.AcceptEpicResearch(t.Context(), liveTurn, researchFixture{checked: liveTurn, proposal: propIn})
@@ -445,7 +445,7 @@ func TestAcceptEpicResearchAtomicCompletionReceiptIsolationAndRollback(t *testin
 	}
 	turn := EpicResearchTurn{
 		ProjectID: b.projectID, GoalID: goalID, TurnID: claimed.AttemptID,
-		BaseSHA: sha, ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID,
+		BaseSHA: sha, ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID, Binding: claimed.Binding,
 	}
 	res1, err := b.s.AcceptEpicResearch(t.Context(), turn, researchFixture{checked: turn, proposal: propIn})
 	if err != nil {

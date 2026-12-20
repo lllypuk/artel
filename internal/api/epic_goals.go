@@ -124,9 +124,13 @@ func handleEnqueueEpicResearch(
 		publicError(w, err)
 		return
 	}
-	if err := readiness.HasResearchCoordinator(projectID); err != nil {
+	mode, err := readiness.ResearchMode(projectID)
+	if err != nil {
 		publicError(w, err)
 		return
+	}
+	if mode == acp.ResearchNative {
+		probeIsolation = acp.ProbeResearchSupervision
 	}
 	if err := probeIsolation(); err != nil {
 		publicError(w, domain.Conflict("research isolation is unavailable on this host; manual propose remains available"))
@@ -148,7 +152,8 @@ func handleEnqueueEpicResearch(
 		publicError(w, domain.Conflict(msg))
 		return
 	}
-	if err := readiness.CheckResearchCoordinator(projectID, projectRoot, insp.RepoCommonDir, insp.WorktreesRoot); err != nil {
+	binding, err := readiness.ResearchBinding(projectID, projectRoot, insp.RepoCommonDir, insp.WorktreesRoot)
+	if err != nil {
 		publicError(w, err)
 		return
 	}
@@ -159,6 +164,7 @@ func handleEnqueueEpicResearch(
 		ProjectRoot:     projectRoot,
 		RepoCommonDir:   insp.RepoCommonDir,
 		BaseSHA:         insp.HeadRevision,
+		Binding:         binding,
 	})
 	sendStoreResult(w, res, err)
 }

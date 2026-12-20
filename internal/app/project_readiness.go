@@ -2,9 +2,13 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -277,6 +281,132 @@ func (r *ProjectReadiness) CheckResearchCoordinator(projectID, projectRoot, repo
 		return domain.Conflict(err.Error())
 	}
 	return nil
+}
+
+// ResearchMode selects the isolation contract from private project settings.
+func (r *ProjectReadiness) ResearchMode(projectID string) (acp.ResearchMode, error) {
+	if r == nil || !r.acpLoaded {
+		return "", domain.Conflict("ACP coordinator is not configured; manual propose remains available")
+	}
+	proj, ok := r.loadedProject(projectID)
+	if !ok {
+		return "", domain.Conflict("project coordinator profile is not configured; manual propose remains available")
+	}
+	switch proj.Research.EffectiveMode() {
+	case acp.ResearchLandlock:
+		return acp.ResearchLandlock, r.HasResearchCoordinator(projectID)
+	case acp.ResearchNative:
+		if proj.Research.ValidNative() {
+			return acp.ResearchNative, nil
+		}
+	}
+	return "", domain.Conflict("trusted research profile is not configured; manual propose remains available")
+}
+
+// ResearchBinding pins the private launch settings verified at enqueue or
+// claim. Only the resulting digest is persisted.
+func (r *ProjectReadiness) ResearchBinding(projectID, projectRoot, repoCommonDir, worktreesRoot string) (store.EpicResearchBinding, error) {
+	launch, err := r.researchLaunch(projectID, projectRoot, repoCommonDir, worktreesRoot)
+	return launch.binding, err
+}
+
+type researchLaunch struct {
+	binding store.EpicResearchBinding
+	profile acp.Profile
+	sandbox *acp.Option
+}
+
+func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir, worktreesRoot string) (researchLaunch, error) {
+	mode, err := r.ResearchMode(projectID)
+	if err != nil {
+		return researchLaunch{}, err
+	}
+	proj, _ := r.loadedProject(projectID)
+	input := struct {
+		Mode       acp.ResearchMode
+		Profile    acp.Profile
+		Executable string
+		Sandbox    *acp.Option
+		PolicyFile string
+		Policy     [sha256.Size]byte
+	}{Mode: mode}
+	if mode == acp.ResearchNative {
+		input.Executable, err = r.CheckNativeResearchPaths(projectID, projectRoot, repoCommonDir, worktreesRoot)
+		if err != nil {
+			return researchLaunch{}, err
+		}
+		input.Profile = *proj.Research.Profile
+		input.Sandbox = proj.Research.SandboxOption
+		input.PolicyFile = proj.Research.PolicyFile
+		policy, err := local.ReadPrivateFile(input.PolicyFile)
+		if err != nil || len(policy) == 0 {
+			return researchLaunch{}, domain.Conflict("trusted research policy file is unavailable; manual propose remains available")
+		}
+		input.Policy = sha256.Sum256(policy)
+	} else {
+		if err := r.CheckResearchCoordinator(projectID, projectRoot, repoCommonDir, worktreesRoot); err != nil {
+			return researchLaunch{}, err
+		}
+		input.Profile = proj.Coordinator
+		input.Executable, err = filepath.EvalSymlinks(input.Profile.Command[0])
+		if err != nil {
+			return researchLaunch{}, domain.Conflict("research adapter executable is unavailable; manual propose remains available")
+		}
+	}
+	data, err := json.Marshal(input)
+	if err != nil {
+		return researchLaunch{}, domain.Conflict("research policy fingerprint unavailable")
+	}
+	sum := sha256.Sum256(data)
+	profile := input.Profile
+	profile.Command = slices.Clone(profile.Command)
+	profile.Command[0] = input.Executable
+	return researchLaunch{
+		binding: store.EpicResearchBinding{Mode: string(mode), Fingerprint: hex.EncodeToString(sum[:])},
+		profile: profile,
+		sandbox: input.Sandbox,
+	}, nil
+}
+
+// CheckNativeResearchPaths verifies the declared HOME and executable without
+// starting an adapter. Policy support is verified during the ACP session.
+func (r *ProjectReadiness) CheckNativeResearchPaths(projectID, projectRoot, repoCommonDir, worktreesRoot string) (string, error) {
+	proj, ok := r.loadedProject(projectID)
+	if !ok || !proj.Research.ValidNative() {
+		return "", domain.Conflict("trusted research profile is not configured; manual propose remains available")
+	}
+	profile := proj.Research.Profile
+	if worktreesRoot == "" && r.paths.DataDir != "" {
+		worktreesRoot = r.paths.DataDir + ".worktrees"
+	}
+	if local.ValidatePrivateDir(profile.Home) != nil ||
+		homeOverlapsDaemon(profile.Home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot) ||
+		homeOverlapsProject(profile.Home, projectRoot, repoCommonDir) {
+		return "", domain.Conflict("trusted research HOME must be private and separate from project and daemon state")
+	}
+	// Check the selected HOME against other roles even when another role uses
+	// a symlink alias, or two profiles declare the same HOME.
+	otherConfig := r.config
+	otherConfig.Projects = make(map[string]acp.Project, len(r.config.Projects))
+	for id, other := range r.config.Projects {
+		if id == projectID {
+			other.Research = nil
+		}
+		otherConfig.Projects[id] = other
+	}
+	protected := ResearchPrivateDeniedPaths(r.paths, r.instance, otherConfig)
+	protected = append(protected, WorkspaceForbiddenRoots(r.paths, r.instance, otherConfig)...)
+	for _, root := range protected {
+		if homeOverlapsProject(root, profile.Home, "") {
+			return "", domain.Conflict("trusted research HOME overlaps another configured private path")
+		}
+	}
+	protected = append(protected, profile.Home)
+	executable, err := acp.ValidateResearchExecutable(profile.Command[0], projectRoot, repoCommonDir, worktreesRoot, protected)
+	if err != nil {
+		return "", domain.Conflict(err.Error())
+	}
+	return executable, nil
 }
 
 func (r *ProjectReadiness) loadedProject(projectID string) (acp.Project, bool) {

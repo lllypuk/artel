@@ -861,6 +861,7 @@ func seedQueuedEpicResearch(t *testing.T, db *store.Store, rootPath string) (pro
 	}
 	if _, err := db.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
 		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: rootPath, RepoCommonDir: filepath.Join(rootPath, ".git"), BaseSHA: strings.Repeat("a", 40),
+		Binding: store.EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
 	}); err != nil {
 		t.Fatal(err)
 	}

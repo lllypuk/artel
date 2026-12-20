@@ -1597,6 +1597,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
 
         epic_profiles = {
             "max_concurrent_requests": 1,
+            "research": {"mode": "landlock"},
             "coordinator": {
                 "command": [str(agent_exec), "epic-research-e2e"],
                 "home": str(epic_coord_home),

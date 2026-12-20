@@ -43,6 +43,20 @@ var (
 	ErrResearchRuntimeCleanup = errors.New("research runtime directory cleanup failed")
 )
 
+func probeResearchMode(mode acp.ResearchMode) error {
+	switch mode {
+	case acp.ResearchNative:
+		return acp.ProbeResearchSupervision()
+	case acp.ResearchLandlock:
+		researchHooksMu.RLock()
+		probeFn := probeResearchIsolation
+		researchHooksMu.RUnlock()
+		return probeFn()
+	default:
+		return acp.ErrIsolationUnavailable
+	}
+}
+
 var (
 	researchHooksMu               sync.RWMutex
 	probeResearchIsolation        = acp.ProbeResearchIsolation
@@ -98,6 +112,9 @@ func ResearchPrivateDeniedPaths(paths local.Paths, instance string, config acp.C
 		if proj.Developer.Home != "" {
 			roots = append(roots, proj.Developer.Home)
 		}
+		if proj.Research != nil && proj.Research.Profile != nil {
+			roots = append(roots, proj.Research.Profile.Home)
+		}
 		if proj.Review != nil {
 			for _, p := range []string{proj.Review.ConfigDir, proj.Review.Home} {
 				if p != "" {
@@ -115,10 +132,13 @@ type ResearchRequest struct {
 	ExpectedRepoCommonDir string
 	PinnedSHA             string
 	Profile               acp.Profile
+	Mode                  acp.ResearchMode
+	SandboxOption         *acp.Option
 	Prompt                string
 	AllowedReadPaths      []string
 	Timeout               time.Duration
 	MaxOutputBytes        int
+	BeforeLaunch          func() error
 	BeforePrompt          func(ctx context.Context, sessionID string, info acp.SessionInfo) error
 }
 
@@ -151,13 +171,12 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 		return ResearchOutcome{Observation: acp.TurnObservation{FailureKind: acp.FailurePreflight}}, err
 	}
 	researchHooksMu.RLock()
-	probeFn := probeResearchIsolation
 	runFn := runResearchACP
 	afterTurnHook := afterResearchTurnBeforeVerify
 	beforeCleanupHook := beforeResearchCleanupHook
 	researchHooksMu.RUnlock()
 
-	if err := probeFn(); err != nil {
+	if err := probeResearchMode(req.Mode); err != nil {
 		return ResearchOutcome{Observation: acp.TurnObservation{FailureKind: acp.FailurePreflight}}, err
 	}
 
@@ -203,22 +222,34 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 		}
 	}
 
+	home, denied := rt.homeDir, e.deniedPaths(req.Profile.Home)
+	if req.Mode == acp.ResearchNative {
+		home = req.Profile.Home
+		denied = slices.DeleteFunc(denied, func(path string) bool { return path == home })
+	}
 	acpTurn := acp.ResearchTurn{
 		Profile:              req.Profile,
+		Mode:                 req.Mode,
+		SandboxOption:        req.SandboxOption,
 		Workspace:            wt.Path,
 		RepoCommonDir:        wt.RepoCommonDir,
 		ProjectRoot:          wt.ProjectRoot,
 		ManagedWorktreesRoot: e.DataDir + ".worktrees",
-		HomeDir:              rt.homeDir,
+		HomeDir:              home,
 		TempDir:              rt.tmpDir,
 		AllowedReadPaths:     slices.Clone(req.AllowedReadPaths),
-		DeniedPaths:          e.deniedPaths(req.Profile.Home),
+		DeniedPaths:          denied,
 		Prompt:               buildResearchPrompt(wt.BaseRevision, req.Prompt),
 		MaxOutputBytes:       req.MaxOutputBytes,
 		BeforePrompt:         acpBeforePrompt,
 		CleanupLock:          e.CleanupLock,
 	}
 
+	if req.BeforeLaunch != nil {
+		if err := req.BeforeLaunch(); err != nil {
+			return ResearchOutcome{Observation: acp.TurnObservation{FailureKind: acp.FailurePreflight}}, joinPrimaryAndCleanup(err, cleanupAll())
+		}
+	}
 	acpRes, turnErr := runFn(turnCtx, acpTurn)
 	if turnErr != nil {
 		// When descendant reaping is unconfirmed (ErrCleanupPending), skip

@@ -22,7 +22,7 @@ cp internal/acp/testdata/research_agent.py internal/acp/testdata/agent.py "$test
 sed -nE 's/^func (TestRunResearch[A-Za-z0-9_]+)\(.*/\1/p' internal/acp/research_test.go > "$tests/internal/acp/research.tests"
 {
     sed -nE 's/^func (TestResearchExecutor[A-Za-z0-9_]+)\(.*/\1/p' internal/app/epic_research_test.go
-    sed -nE 's/^func (TestEpicResearchQueueLiveLandlockAdapter)\(.*/\1/p' internal/app/epic_research_queue_test.go
+    sed -nE 's/^func (TestEpicResearchQueueLive(Landlock|Native)Adapter)\(.*/\1/p' internal/app/epic_research_queue_test.go
 } > "$tests/internal/app/research.tests"
 
 for package in acp app; do
@@ -35,7 +35,7 @@ for package in acp app; do
     [[ "$header" == *"Advanced Micro Devices X86-64"* && "$segments" != *INTERP* ]]
     case "$package" in
         acp) pattern='^TestRunResearch' ;;
-        app) pattern='^(TestResearchExecutor|TestEpicResearchQueueLiveLandlockAdapter$)' ;;
+        app) pattern='^(TestResearchExecutor|TestEpicResearchQueueLive(Landlock|Native)Adapter$)' ;;
     esac
     "$binary" -test.list "$pattern" | sort > "$work/compiled"
     sort "$dir/research.tests" | cmp - "$work/compiled"

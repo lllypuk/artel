@@ -660,6 +660,7 @@ func TestRecoverACPBackgroundOperationsSetupRunningAndQueued(t *testing.T) {
 		t.Fatal(err)
 	}
 	turn := EpicResearchTurn{
+		Binding:   claimedProposed.Binding,
 		ProjectID: b.projectID, GoalID: gProposed, TurnID: claimedProposed.AttemptID, BaseSHA: sha,
 		ExpectedVersion: 0, Claim: claimedProposed.Claim, DecisionID: claimedProposed.DecisionID,
 	}

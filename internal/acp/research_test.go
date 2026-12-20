@@ -107,6 +107,7 @@ func baseResearchTurn(t *testing.T, mode string, extraArgs ...string) (ResearchT
 	}
 	cmd := append([]string{python, script, mode}, extraArgs...)
 	turn := ResearchTurn{
+		Mode: ResearchLandlock,
 		Profile: Profile{
 			Command: cmd,
 			Home:    profileHome,
@@ -122,6 +123,55 @@ func baseResearchTurn(t *testing.T, mode string, extraArgs ...string) (ResearchT
 		Prompt:           "Read-only research turn",
 	}
 	return turn, repoDir, profileHome, gitHome
+}
+
+func TestRunResearchNativeConfirmsPolicyAndRejectsLoss(t *testing.T) {
+	t.Setenv("ARTEL_OWNER_TOKEN", "synthetic env secret")
+	researchTestMu.Lock()
+	researchIsolationProbeHook = func() error { return ErrIsolationUnavailable }
+	researchTestMu.Unlock()
+	t.Cleanup(func() {
+		researchTestMu.Lock()
+		researchIsolationProbeHook = nil
+		researchTestMu.Unlock()
+	})
+	for _, tt := range []struct {
+		mode    string
+		wantErr error
+		prompts bool
+	}{
+		{mode: "native-ok", prompts: true},
+		{mode: "native-unconfirmed", wantErr: ErrResearchPolicyUnconfirmed},
+		{mode: "native-auth-refused", wantErr: ErrResearchSessionRefused},
+		{mode: "native-reset-after-prompt", wantErr: ErrResearchPolicyLost, prompts: true},
+	} {
+		t.Run(tt.mode, func(t *testing.T) {
+			turn, _, home, _ := baseResearchTurn(t, tt.mode)
+			turn.HomeDir = home
+			turn.Mode = ResearchNative
+			turn.SandboxOption = &Option{ID: "mode", Value: "native-safe"}
+			if err := os.WriteFile(filepath.Join(home, "policy.toml"), []byte("synthetic"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			gate := 0
+			turn.BeforePrompt = func(string, SessionInfo) error { gate++; return nil }
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			res, err := RunResearch(ctx, turn)
+			if !errors.Is(err, tt.wantErr) || (res.Output != "") != (tt.wantErr == nil) {
+				t.Fatalf("unexpected result %+v, %v", res, err)
+			}
+			if tt.prompts {
+				// #nosec G304 -- Synthetic log in this test's private HOME.
+				data, err := os.ReadFile(filepath.Join(home, "prompts"))
+				if err != nil || string(data) != "prompt\n" || gate != 1 {
+					t.Fatalf("expected one prompt and one gate, got %q %d %v", data, gate, err)
+				}
+			} else if _, err := os.Stat(filepath.Join(home, "prompts")); !errors.Is(err, os.ErrNotExist) || gate != 0 {
+				t.Fatalf("unconfirmed policy reached prompt or gate: %v %d", err, gate)
+			}
+		})
+	}
 }
 
 func TestRunResearchEnforcesOSWriteMetadataAndSecretIsolation(t *testing.T) {

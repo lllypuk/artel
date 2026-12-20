@@ -62,6 +62,7 @@ type EpicResearchTurn struct {
 	ExpectedVersion                    int64
 	Claim                              string
 	DecisionID                         string
+	Binding                            EpicResearchBinding
 }
 type EpicResearchVerifier interface {
 	VerifiedProposal(context.Context, EpicResearchTurn) (EpicResearchTurn, ReviseEpicGoalVersionInput, error)

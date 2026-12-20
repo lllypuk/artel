@@ -78,6 +78,8 @@ case "$mode" in
             'TestResearchExecutorIsolationFailureBlocksBeforeStart'
         run_tests app '^TestEpicResearchQueueLiveLandlockAdapter$' \
             'TestEpicResearchQueueLiveLandlockAdapter'
+        run_tests app '^TestEpicResearchQueueLiveNativeAdapter$' \
+            'TestEpicResearchQueueLiveNativeAdapter'
         ;;
     *) exit 1 ;;
 esac
