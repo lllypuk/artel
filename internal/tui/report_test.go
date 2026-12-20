@@ -1489,7 +1489,8 @@ func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, st
 			Reliability: store.ReliabilityMetrics{OpenTurns: 1},
 			Usage:       store.UsageMetrics{ACPTurns: 2},
 			Live: store.LiveMetrics{Running: []store.LiveRunningItem{{
-				RequestID: testLiveReqID, ProjectID: testProjID, RequestState: "in_progress", Role: domain.Coordinator, Participant: domain.Coordinator, ClaimID: "claim-a", TurnPhase: "running", ElapsedMS: ptrInt64(30_000),
+				RequestID: testLiveReqID, ProjectID: testProjID, RequestState: "done", Role: domain.Coordinator, Participant: domain.Coordinator,
+				ClaimID: "claim-a", TurnPhase: "running", Adapter: strPtr("codex"), ConfiguredModel: strPtr("fixture-model"), ElapsedMS: ptrInt64(30_000),
 			}}},
 		})
 	default:
@@ -1521,9 +1522,9 @@ func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, st
 //  3. Transient stats request errors preserve previous metrics, obey the 3-try
 //     error retry cap strictly past the 4th backoff window despite live ticks,
 //     and recover immediately on manual 'r'.
-//  4. Completion with a closing open turn settles across >3 provisional reads
-//     without exhausting error retries, caches the settled done detail across
-//     Esc + reopen, and stops polling once settled.
+//  4. Completion shows the closing coordinator turn from provisional stats
+//     without carrying over the last action. Settling removes the turn, stops
+//     polling, and caches the done detail across Esc + reopen.
 func TestRunnerViewRequestLiveOpenTurnRefreshOverlapFailureAndCompletion(t *testing.T) {
 	fx := &liveViewRequestFixture{}
 	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
@@ -1628,21 +1629,25 @@ func verifyViewRequestErrorCapAndDoneSettling(t *testing.T, fx *liveViewRequestF
 	keys <- Key{Code: KeyRune, Rune: 'r'}
 	waitUntilCond(t, "manual r recovered ViewRequest", func() bool {
 		f := screen.LastFrame()
-		return strings.Contains(f, "Активно ACP: 25с (сумма ходов 40с)") && !strings.Contains(f, "не удалось обновить: метрики")
+		return strings.Contains(f, "Активно ACP: 25с (сумма ходов 40с)") &&
+			strings.Contains(f, "Чтение · сообщено о завершении") && !strings.Contains(f, "не удалось обновить: метрики")
 	}, diag)
 
 	// Transition to done with closing open turn across >3 provisional reads, then settle and cache.
 	fx.step.Store(2)
-	waitUntilCond(t, "settled >3 provisional done reads without exhausting error cap", func() bool {
+	waitUntilCond(t, "closing coordinator is visible across >3 provisional reads with no old activity", func() bool {
+		f := screen.LastFrame()
 		return fx.provisionalCnt.Load() >= maxAutoMetricsRetries+1 &&
-			strings.Contains(screen.LastFrame(), "Итоговые метрики ещё не подтверждены")
+			strings.Contains(f, "Состояние: завершён") && strings.Contains(f, "Итоговые метрики ещё не подтверждены") &&
+			strings.Contains(f, "коорд · codex/fixture-model · ход запущен · длительность хода 30с") &&
+			!strings.Contains(f, "Последнее действие") && !strings.Contains(f, "Чтение")
 	}, diag)
 	fx.step.Store(3)
 	waitUntilCond(t, "final settled done metrics rendered", func() bool {
 		f := screen.LastFrame()
 		return strings.Contains(f, "Время: 45с · Активно ACP: 38с (сумма ходов 53с)") &&
 			strings.Contains(f, "Токены: 6.5k") &&
-			!strings.Contains(f, "Итоговые метрики ещё не подтверждены")
+			!strings.Contains(f, "Итоговые метрики ещё не подтверждены") && !strings.Contains(f, "Сейчас выполняется:")
 	}, diag)
 
 	// Once settled, polling stops permanently and Esc + reopen uses doneRequestCache (0 extra stats calls).

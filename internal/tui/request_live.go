@@ -123,7 +123,13 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 	if !visible && d.Request != nil {
 		state = d.Request.State
 	}
-	if domain.IsRequestClosed(state) {
+	if state == "done" {
+		if visible && s.Status == StatusFresh && d.hasCurrentLive(s, row) {
+			return appendClosingRequestTurn(lines, s, row, d.Metrics.Live.Running, width)
+		}
+		return lines
+	}
+	if state == domain.RequestClosedExternal {
 		return lines
 	}
 	if !visible || s.Status != StatusFresh {
@@ -151,6 +157,21 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 			width, ansiYellow, s.Secret)
 	}
 	return appendRequestWaitLines(lines, s, d, row, width, reviewBlocked)
+}
+
+// Done overview rows have no ACP projection. The request metrics can still
+// confirm the coordinator's current turn between close and turn completion.
+func appendClosingRequestTurn(lines []styledLine, s *State, row RequestRow, turns []store.LiveRunningItem, width int) []styledLine {
+	for _, turn := range turns {
+		if turn.RequestID != row.RequestID || turn.ProjectID != row.ProjectID || turn.RequestState != row.State ||
+			turn.Participant != domain.Coordinator || turn.Role != domain.Coordinator || turn.CardID != nil ||
+			strings.TrimSpace(turn.ClaimID) == "" || (turn.TurnPhase != "setup" && turn.TurnPhase != "running") {
+			continue
+		}
+		agent := formatAgentSpec(turn.Role, turn.Adapter, turn.ConfiguredModel)
+		return appendRequestTurnLine(lines, s, width, agent, turn.TurnPhase, turn.ElapsedMS)
+	}
+	return lines
 }
 
 func requestLiveMatches(row RequestRow, live store.LiveMetrics, turn *store.LiveRunningItem, queues []store.LiveQueuedItem) bool {
@@ -198,24 +219,30 @@ func queueSubject(d *RequestDetail, overview *store.OverviewQueued, q store.Live
 
 func appendRequestTurnLines(lines []styledLine, row RequestRow, turn *store.LiveRunningItem, s *State, width int, now time.Time) []styledLine {
 	r := row.running
-	phase := "ход запущен"
 	fact := r.LastActivity
 	if r.TurnPhase == "setup" {
-		phase = "подготовка"
 		fact = nil
 	}
 	text := formatAgentSpec(r.Role, r.Adapter, r.ConfiguredModel)
 	if r.CardID != nil {
 		text += " · " + row.CurrentTask
 	}
-	text += " · " + phase + " · длительность хода " + FormatDurationMS(turn.ElapsedMS)
-	lines = appendWrappedSection(lines, "Сейчас выполняется:", text, width, ansiGreen, s.Secret)
+	lines = appendRequestTurnLine(lines, s, width, text, r.TurnPhase, turn.ElapsedMS)
 	fetchedAt := s.Snapshot.activityFetchedAt[row.RequestID]
 	if fetchedAt.IsZero() {
 		fetchedAt = s.Snapshot.FetchedAt
 	}
 	return appendWrappedSection(lines, "Последнее действие:", requestActivityText(fact, fetchedAt, now),
 		width, ansiDim, s.Secret)
+}
+
+func appendRequestTurnLine(lines []styledLine, s *State, width int, agent, phase string, elapsed *int64) []styledLine {
+	label := "ход запущен"
+	if phase == "setup" {
+		label = "подготовка"
+	}
+	text := agent + " · " + label + " · длительность хода " + FormatDurationMS(elapsed)
+	return appendWrappedSection(lines, "Сейчас выполняется:", text, width, ansiGreen, s.Secret)
 }
 
 func requestActivityText(fact *store.OverviewActivity, fetchedAt, now time.Time) string {

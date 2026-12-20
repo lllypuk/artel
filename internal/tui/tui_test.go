@@ -535,3 +535,59 @@ func TestViewRequestReviewBlockSupersedesACP(t *testing.T) {
 		t.Fatalf("updated metrics did not clear the review block:\n%s", frame)
 	}
 }
+
+// Provisional totals can remain visible after a stats failure. That cached data
+// must never make a closed request look as though a current turn was confirmed.
+func TestViewRequestClosingTurnNeedsCurrentCoordinatorMetrics(t *testing.T) {
+	now := time.Now()
+	turn := store.LiveRunningItem{
+		RequestID: "r1", ProjectID: "p1", RequestState: "done", ClaimID: "claim-a",
+		Participant: domain.Coordinator, Role: domain.Coordinator, TurnPhase: "running",
+	}
+	for _, tc := range []struct {
+		name      string
+		alterTurn func(*store.LiveRunningItem)
+		status    ConnectionStatus
+		failed    bool
+		stale     bool
+		external  bool
+	}{
+		{name: "current", status: StatusFresh},
+		{name: "different request", status: StatusFresh, alterTurn: func(r *store.LiveRunningItem) { r.RequestID = "r2" }},
+		{name: "different project", status: StatusFresh, alterTurn: func(r *store.LiveRunningItem) { r.ProjectID = "p2" }},
+		{name: "previous request state", status: StatusFresh, alterTurn: func(r *store.LiveRunningItem) { r.RequestState = "in_progress" }},
+		{name: "different participant", status: StatusFresh, alterTurn: func(r *store.LiveRunningItem) { r.Participant = "developer-a" }},
+		{name: "different role", status: StatusFresh, alterTurn: func(r *store.LiveRunningItem) { r.Role = "developer" }},
+		{name: "missing claim", status: StatusFresh, alterTurn: func(r *store.LiveRunningItem) { r.ClaimID = "" }},
+		{name: "stats failed", status: StatusFresh, failed: true},
+		{name: "unbound stats", status: StatusFresh, stale: true},
+		{name: "disconnected", status: StatusDisconnected},
+		{name: "closed externally", status: StatusFresh, external: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := turn
+			if tc.alterTurn != nil {
+				tc.alterTurn(&item)
+			}
+			state := "done"
+			if tc.external {
+				state = domain.RequestClosedExternal
+				item.RequestState = state
+			}
+			s := NewState("test")
+			s.Snapshot.DoneRequests = []RequestRow{{RequestID: "r1", ProjectID: "p1", State: state}}
+			s.Status = tc.status
+			d := RequestDetail{RequestID: "r1", MetricsFailed: tc.failed, Metrics: &store.RequestMetricsReport{
+				RequestID: "r1", ProjectID: "p1", Window: store.MetricsWindow{AsOf: now.UTC().Format(time.RFC3339Nano)},
+				Flow: store.RequestFlow{State: state}, Live: store.LiveMetrics{Running: []store.LiveRunningItem{item}},
+			}}
+			if !tc.stale {
+				d.metricsOverview = requestOperationalKey(s.Snapshot, d.RequestID)
+			}
+			lines := appendRequestLiveLines(nil, s, &d, 120, now)
+			if got, want := len(lines) > 0, tc.name == "current"; got != want {
+				t.Fatalf("showed closing turn = %v, want %v: %+v", got, want, lines)
+			}
+		})
+	}
+}
