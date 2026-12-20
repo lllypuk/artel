@@ -30,7 +30,8 @@ if [[ "$1" != --vm-only ]]; then
         scripts/pre-mr scripts/research-vm scripts/research-vm-guest scripts/gitlab-check
         scripts/preflight scripts/e2e Makefile .golangci.yml tests/test_build.py AGENTS.md
         internal/acp internal/worktree internal/local cmd/arteld
-        ':(glob)internal/app/epic_research*' ':(glob)internal/app/workspaces*' internal/app/acp.go
+        ':(glob)internal/app/epic_research*' ':(glob)internal/app/workspaces*'
+        internal/app/acp.go internal/app/acp_test.go
     )
     if base="$(git rev-parse --verify --end-of-options "$1^{commit}" 2>/dev/null)" &&
        git merge-base --is-ancestor "$base" "$head"; then

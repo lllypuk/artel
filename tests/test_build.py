@@ -128,15 +128,21 @@ class BuildTests(unittest.TestCase):
             (checkout / "internal/acp").mkdir(parents=True)
             risk = checkout / "internal/acp/isolation.go"
             risk.touch()
+            app_entry = checkout / "internal/app/acp_test.go"
+            app_entry.parent.mkdir()
+            app_entry.touch()
             readme = checkout / "README.md"
             readme.write_text("before")
             base = commit()
             readme.write_text("after")
             docs = commit()
             check(base, ["verify", "check"])
+            app_entry.write_text("// TestMain starts the research supervisor\n")
+            supervisor = commit()
+            check(docs, ["verify", "check", "vm"])
             risk.rename(checkout / "moved.go")
             commit()
-            check(docs, ["verify", "check", "vm"])
+            check(supervisor, ["verify", "check", "vm"])
             check("missing-main", ["verify", "check", "vm"])
             check("--vm-only", ["verify", "vm"])
             check(docs, ["verify", "check"], drift="untracked", status=1)
