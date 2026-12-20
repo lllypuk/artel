@@ -311,6 +311,14 @@ func (c *Client) overviewOpenRequestToRow(
 		row.LatestReviewID = r.LatestReview.ID
 		row.LatestReviewState = string(r.LatestReview.State)
 	}
+	if r.Running != nil {
+		run := *r.Running
+		run.Adapter = redactStringPtr(run.Adapter, c.secret())
+		run.ConfiguredModel = redactStringPtr(run.ConfiguredModel, c.secret())
+		row.running = &run
+	}
+	row.queued = r.Queued
+	row.activeReview = r.ActiveReview
 	if r.Running != nil && r.Running.ElapsedMS != nil {
 		v := *r.Running.ElapsedMS
 		row.RunningElapsedMS = &v

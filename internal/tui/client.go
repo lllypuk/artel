@@ -272,8 +272,18 @@ func (c *Client) RequestMetrics(ctx context.Context, requestID string) (store.Re
 	if !isCanonicalUUID(requestID) {
 		return rep, fmt.Errorf("%w: invalid request id", ErrUnavailable)
 	}
-	err := c.getJSON(ctx, "/v1/stats/requests/"+requestID, &rep)
-	return rep, err
+	payload := struct {
+		*store.RequestMetricsReport
+		Live *store.LiveMetrics `json:"live"`
+	}{RequestMetricsReport: &rep}
+	if err := c.getJSON(ctx, "/v1/stats/requests/"+requestID, &payload); err != nil {
+		return rep, err
+	}
+	if payload.Live == nil {
+		return rep, fmt.Errorf("%w: missing live request metrics", ErrUnavailable)
+	}
+	rep.Live = *payload.Live
+	return rep, nil
 }
 
 type requestMetricsFetchResult struct {

@@ -96,7 +96,7 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 	case ViewAttention:
 		body = renderAttentionDetailBody(s, cur, width, bodyHeight)
 	case ViewRequest:
-		body = renderRequestDetailBody(s, cur, width, bodyHeight)
+		body = renderRequestDetailBody(s, cur, width, bodyHeight, now)
 	case ViewRequestReport:
 		body = renderRequestReportBody(s, cur, width, bodyHeight)
 	case ViewCardCompare:
@@ -912,7 +912,7 @@ func appendBlockerBodyLines(lines []styledLine, d *AttentionDetail, width int, s
 	return lines
 }
 
-func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLine {
+func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Time) []styledLine {
 	if cur.Request == nil {
 		return []styledLine{{text: "  Нет выбранного запроса.", style: ansiDim}}
 	}
@@ -929,6 +929,7 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []
 	}
 	if d.LoadError != "" {
 		lines = append(lines, styledLine{}, styledLine{text: "  Ошибка: " + d.LoadError, style: ansiRed})
+		lines = appendRequestLiveUncertain(lines, s, width)
 		return sliceScrolledLines(lines, cur, bodyHeight)
 	}
 	if d.Request != nil {
@@ -937,21 +938,22 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []
 		if req.ReviewRequired {
 			revReq = "обязательно (revmux)"
 		}
+		state := req.State
+		s.syncRequestStateFromSnapshot(d.RequestID, &state)
 		lines = append(lines, styledLine{
-			text: fmt.Sprintf(" Состояние: %s · Внешнее ревью: %s · ID: %s", requestStateRU(req.State), revReq, req.ID),
+			text: fmt.Sprintf(" Состояние: %s · Внешнее ревью: %s · ID: %s", requestStateRU(state), revReq, req.ID),
 		})
 		lines = appendWrappedSection(lines, "Цель:", req.Goal, width, ansiBold, s.Secret)
 	}
 
 	lines = appendRequestMetricsLines(lines, d, width, s.Secret)
+	lines = appendRequestLiveLines(lines, s, d, width, now)
 	if d.Request != nil && d.Request.State == domain.RequestClosedExternal {
 		for _, dec := range d.Decisions {
 			if strings.TrimSpace(dec.Choice) == "" {
 				lines = appendWrappedSection(lines, "Вопрос без ответа на момент закрытия:", dec.Question, width, ansiDim, s.Secret)
 			}
 		}
-	} else {
-		lines = appendRequestAttentionLines(lines, s, d, width)
 	}
 	lines = appendRequestCardsLines(lines, d, width, s.Secret)
 	lines = appendRequestSummaryLines(lines, d, width, s.Secret)
@@ -983,68 +985,11 @@ func appendRequestMetricsLines(lines []styledLine, d *RequestDetail, width int, 
 		FormatReportDurationMS(elapsed), activeStr, m.Usage.ACPTurns, tokStr)
 	lines = appendWrappedSection(lines, "Метрики:", summary, width, "", secret)
 	lines = append(lines, styledLine{text: "  Отчёт «Время и ревью»: нажмите t или Enter", style: ansiCyan})
-	if len(m.Live.Running) > 0 {
-		r := m.Live.Running[0]
-		liveText := fmt.Sprintf("%s (%s) · %s", formatAgentSpec(r.Role, r.Adapter, r.ConfiguredModel), r.TurnPhase, FormatDurationMS(r.ElapsedMS))
-		lines = appendWrappedSection(lines, "Сейчас выполняется:", liveText, width, ansiGreen, secret)
-	}
 	if len(d.Reviews) > 0 {
 		rv := d.Reviews[len(d.Reviews)-1]
-		rvText := fmt.Sprintf("Раунд %d (%s): %s", rv.Round, SanitizeInline(rv.Profile), reviewStateRU(rv.State))
-		lines = appendWrappedSection(lines, "Ревью:", rvText, width, ansiCyan, secret)
-	}
-	return lines
-}
-
-func appendRequestAttentionLines(lines []styledLine, s *State, d *RequestDetail, width int) []styledLine {
-	openQ := 0
-	for _, dec := range d.Decisions {
-		if strings.TrimSpace(dec.Choice) == "" {
-			openQ++
-		}
-	}
-	if d.Metrics != nil && (d.DecisionsFailed || d.HistoryClipped || len(d.Metrics.Live.WaitingForOwner) > openQ) {
-		openQ = max(openQ, len(d.Metrics.Live.WaitingForOwner))
-	}
-	blockedCount := 0
-	if d.Metrics != nil {
-		blockedCount = len(d.Metrics.Live.Blocked)
-	}
-	if openQ == 0 && blockedCount == 0 {
-		return lines
-	}
-	hint := ""
-	if _, ok := s.findAttentionForRequest(d.RequestID); ok {
-		hint = " (нажмите o чтобы открыть)"
-	}
-	lines = append(lines, styledLine{}, styledLine{
-		text:  fmt.Sprintf(" Требует внимания: вопросов владельцу — %d, блокировок — %d%s", openQ, blockedCount, hint),
-		style: ansiBoldYel,
-	})
-	for _, dec := range d.Decisions {
-		if strings.TrimSpace(dec.Choice) == "" {
-			lines = appendWrappedSection(lines, "  Открытый вопрос:", dec.Question, width, ansiYellow, s.Secret)
-		}
-	}
-	if blockedCount > 0 {
-		switch {
-		case d.ChannelTruncated:
-			lines = append(lines, styledLine{text: "   Причина блокировки: канал обрезан — актуальное сообщение демона дочитывается…", style: ansiYellow})
-		case len(d.BlockerNotices) > 0:
-			for _, bn := range d.BlockerNotices {
-				who := bn.Role
-				if bn.CardTitle != "" {
-					who = bn.CardTitle
-				}
-				label := fmt.Sprintf("  Причина блокировки (%s):", who)
-				body := bn.Notice
-				if body == "" {
-					body = bn.BlockerKind
-				}
-				lines = appendWrappedSection(lines, label, body, width, ansiRed, s.Secret)
-			}
-		case d.ChannelNotice != "":
-			lines = appendWrappedSection(lines, "  Причина блокировки:", d.ChannelNotice, width, ansiRed, s.Secret)
+		if rv.State != domain.RequestReviewPending && rv.State != domain.RequestReviewRunning {
+			rvText := fmt.Sprintf("Раунд %d (%s): %s", rv.Round, SanitizeInline(rv.Profile), reviewStateRU(rv.State))
+			lines = appendWrappedSection(lines, "Последнее записанное ревью:", rvText, width, ansiCyan, secret)
 		}
 	}
 	return lines

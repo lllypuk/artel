@@ -1400,7 +1400,7 @@ func (f *liveViewRequestFixture) handle(w http.ResponseWriter, r *http.Request) 
 			rep.OpenRequests = []store.OverviewOpenRequest{{
 				ID: testLiveReqID, ProjectID: testProjID, Goal: "Длинный ход в деталях", State: "in_progress",
 				CreatedAt: "2026-12-16T12:09:55Z", ElapsedMS: &el,
-				Running: &store.OverviewRunning{Role: domain.Coordinator, ElapsedMS: &el},
+				Running: &store.OverviewRunning{Role: domain.Coordinator, Participant: domain.Coordinator, ClaimID: "claim-a", TurnPhase: "running", ElapsedMS: &el},
 				Usage:   store.OverviewUsage{ACPTurns: 2, ActiveMS: &summedActive},
 			}}
 		} else {
@@ -1450,7 +1450,7 @@ func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, st
 			Reliability: store.ReliabilityMetrics{OpenTurns: 1},
 			Usage:       store.UsageMetrics{ACPTurns: 1},
 			Live: store.LiveMetrics{Running: []store.LiveRunningItem{{
-				Role: domain.Coordinator, TurnPhase: "prompting", ElapsedMS: ptrInt64(5_000),
+				RequestID: testLiveReqID, ProjectID: testProjID, RequestState: "in_progress", Role: domain.Coordinator, Participant: domain.Coordinator, ClaimID: "claim-a", TurnPhase: "running", ElapsedMS: ptrInt64(5_000),
 			}}},
 		})
 	case 1:
@@ -1464,7 +1464,7 @@ func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, st
 			Reliability: store.ReliabilityMetrics{OpenTurns: 2},
 			Usage:       store.UsageMetrics{ACPTurns: 2},
 			Live: store.LiveMetrics{Running: []store.LiveRunningItem{{
-				Role: domain.Coordinator, TurnPhase: "prompting", ElapsedMS: ptrInt64(25_000),
+				RequestID: testLiveReqID, ProjectID: testProjID, RequestState: "in_progress", Role: domain.Coordinator, Participant: domain.Coordinator, ClaimID: "claim-a", TurnPhase: "running", ElapsedMS: ptrInt64(25_000),
 			}}},
 		})
 	case 2:
@@ -1479,7 +1479,7 @@ func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, st
 			Reliability: store.ReliabilityMetrics{OpenTurns: 1},
 			Usage:       store.UsageMetrics{ACPTurns: 2},
 			Live: store.LiveMetrics{Running: []store.LiveRunningItem{{
-				Role: domain.Coordinator, TurnPhase: "prompting", ElapsedMS: ptrInt64(30_000),
+				RequestID: testLiveReqID, ProjectID: testProjID, RequestState: "in_progress", Role: domain.Coordinator, Participant: domain.Coordinator, ClaimID: "claim-a", TurnPhase: "running", ElapsedMS: ptrInt64(30_000),
 			}}},
 		})
 	default:
@@ -1548,11 +1548,11 @@ func TestRunnerViewRequestLiveOpenTurnRefreshOverlapFailureAndCompletion(t *test
 		f := screen.LastFrame()
 		return strings.Contains(f, "Время: 5с · Активно ACP: 5с") &&
 			strings.Contains(f, "Сейчас выполняется:") &&
-			strings.Contains(f, "коорд (prompting) · 5с")
+			strings.Contains(f, "коорд · ход запущен · длительность хода 5с")
 	}, diag)
 	baseOv := fx.overviewHits.Load()
 	waitUntilCond(t, "overview advanced while step 0 active", func() bool { return fx.overviewHits.Load() >= baseOv+2 }, diag)
-	if f := screen.LastFrame(); !strings.Contains(f, "Время: 5с · Активно ACP: 5с") || !strings.Contains(f, "коорд (prompting) · 5с") || strings.Contains(f, "1м 39с") {
+	if f := screen.LastFrame(); !strings.Contains(f, "Время: 5с · Активно ACP: 5с") || !strings.Contains(f, "коорд · ход запущен · длительность хода 5с") || strings.Contains(f, "1м 39с") {
 		t.Fatalf("overview ticks mutated subset timers or substituted summed ActiveMS before stats refresh:\n%s", f)
 	}
 	cardsAtOpen := fx.cardsHits.Load()
@@ -1562,7 +1562,7 @@ func TestRunnerViewRequestLiveOpenTurnRefreshOverlapFailureAndCompletion(t *test
 	waitUntilCond(t, "ViewRequest refreshed coherently with overlap", func() bool {
 		f := screen.LastFrame()
 		return strings.Contains(f, "Время: 25с · Активно ACP: 25с (сумма ходов 40с)") &&
-			strings.Contains(f, "коорд (prompting) · 25с")
+			strings.Contains(f, "коорд · ход запущен · длительность хода 25с")
 	}, diag)
 	if fx.cardsHits.Load() != cardsAtOpen {
 		t.Fatalf("live stats request poll unnecessarily re-fetched /cards: got %d want %d", fx.cardsHits.Load(), cardsAtOpen)

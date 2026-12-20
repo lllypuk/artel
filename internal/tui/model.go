@@ -155,6 +155,9 @@ type RequestRow struct {
 	LatestReviewState  string
 	RunningElapsedMS   *int64
 	ReviewActive       bool
+	running            *store.OverviewRunning
+	queued             *store.OverviewQueued
+	activeReview       *store.OverviewReview
 	HasSummary         bool
 	SummaryPreview     string
 	CreatedAt          string
@@ -232,6 +235,8 @@ type RequestDetail struct {
 	ChannelTruncated bool
 	ChannelFailed    bool
 	HistoryClipped   bool
+	metricsStartedAt time.Time
+	metricsOverview  string
 }
 
 // ViewFrame is one entry on the navigation stack, preserving return context.
@@ -373,6 +378,11 @@ func (s *State) ReconcileSelection() {
 // open details, and last known data for any project that suffered a partial HTTP failure.
 func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 	if err != nil {
+		for i := range s.Views {
+			if d := s.Views[i].Request; d != nil {
+				d.metricsOverview = ""
+			}
+		}
 		if err == ErrUnauthorized || strings.Contains(err.Error(), ErrUnauthorized.Error()) {
 			s.Status = StatusAuthError
 			s.LastError = "Ошибка авторизации (HTTP 401): проверьте --token-file"
@@ -421,6 +431,9 @@ func (s *State) syncOpenAttentionFrame(att *AttentionDetail) {
 }
 
 func (s *State) syncOpenRequestFrame(req *RequestDetail) {
+	if req.metricsOverview != requestOperationalKey(s.Snapshot, req.RequestID) {
+		req.metricsOverview = ""
+	}
 	if row, ok := s.findRequestRow(req.RequestID); ok {
 		if row.ProjectName != "" {
 			req.ProjectName = row.ProjectName
@@ -679,7 +692,7 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 
 // ApplyRequestDetailMetrics updates only the stats request metrics of any matching
 // open ViewRequest frame, preserving previous metrics on transient refresh failure.
-func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.RequestMetricsReport, failed bool) *RequestDetail {
+func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.RequestMetricsReport, failed bool, startedAt time.Time, overview string) *RequestDetail {
 	var updated *RequestDetail
 	for i := range s.Views {
 		frame := &s.Views[i]
@@ -695,6 +708,8 @@ func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.Reque
 		} else {
 			d.Metrics = cloneMetricsReport(metrics)
 			d.MetricsFailed = false
+			d.metricsStartedAt = startedAt
+			d.metricsOverview = overview
 			if !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed {
 				d.RefreshError = ""
 			}
@@ -771,6 +786,7 @@ func (s *State) ApplyRequestAcceptance(detail RequestAcceptanceDetail) {
 func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *RequestDetail {
 	if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
 		prev.RefreshError = detail.LoadError
+		prev.metricsOverview = ""
 		return prev
 	}
 	if detail.ProjectName == "" {
@@ -780,6 +796,10 @@ func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *Request
 	if detail.MetricsFailed && prev.Metrics != nil {
 		detail.Metrics = prev.Metrics
 		partialErrs = append(partialErrs, "метрики")
+	}
+	if detail.metricsStartedAt.IsZero() {
+		detail.metricsStartedAt = prev.metricsStartedAt
+		detail.metricsOverview = prev.metricsOverview
 	}
 	if detail.CardsFailed && len(prev.Cards) > 0 {
 		detail.Cards = prev.Cards

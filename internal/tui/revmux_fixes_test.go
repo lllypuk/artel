@@ -1334,8 +1334,10 @@ func (f *partialRetryFixture) serve(w http.ResponseWriter, r *http.Request, proj
 		}
 		since := "2026-12-15T19:00:00Z"
 		_ = json.NewEncoder(w).Encode(store.RequestMetricsReport{
+			ProjectID: projID, RequestID: openReq, Window: store.MetricsWindow{AsOf: "2026-12-15T20:00:00Z"},
+			Flow: store.RequestFlow{State: "in_progress"},
 			Live: store.LiveMetrics{Blocked: []store.LiveBlockedItem{{
-				RequestID: openReq, Participant: domain.Coordinator, Role: domain.Coordinator,
+				ProjectID: projID, RequestID: openReq, Participant: domain.Coordinator, Role: domain.Coordinator,
 				BlockedSince: &since, Blocker: store.LiveBlocker{Kind: "timeout"},
 			}}},
 		})
@@ -1405,7 +1407,10 @@ func (f *partialRetryFixture) serveOverview(w http.ResponseWriter, projID, openR
 			ID: doneReq, ProjectID: projID, Goal: "Завершённый с 503 карточек", State: "done", HasSummary: true, CreatedAt: "2026-12-15T18:00:00Z",
 		}},
 		OpenQuestions: []store.OverviewQuestion{},
-		Blockers:      []store.OverviewBlocker{},
+		Blockers: []store.OverviewBlocker{{
+			ProjectID: projID, RequestID: openReq, Participant: domain.Coordinator, Role: domain.Coordinator,
+			BlockSource: domain.RequestBlockSourceACP, BlockerKind: "timeout", BlockedSince: &since,
+		}},
 	})
 }
 
@@ -1497,6 +1502,7 @@ func TestRunnerPartialChildRetrySlowLoadChannelCatchupAndMetricsBackoff(t *testi
 
 	// 1. Slow initial load + /cards 503 + 6-page channel tail on openReq.
 	waitUntilCond(t, "initial overview", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+	keys <- Key{Code: KeyTab}
 	keys <- Key{Code: KeyEnter}
 	waitUntilCond(t, "page 6 channel notice rendered + cards retried", func() bool {
 		return fx.openCardsHits.Load() >= 3 && strings.Contains(screen.LastFrame(), "page6-tail-notice")
@@ -1540,6 +1546,7 @@ func TestRunnerPartialChildRetrySlowLoadChannelCatchupAndMetricsBackoff(t *testi
 	// 3. Persistent 503 on RequestMetrics -> bounded retries/pause, manual 'r' recovers immediately.
 	keys <- Key{Code: KeyEsc}
 	keys <- Key{Code: KeyRune, Rune: 'g'}
+	keys <- Key{Code: KeyTab}
 	keys <- Key{Code: KeyDown}
 	keys <- Key{Code: KeyEnter}
 	waitUntilCond(t, "failReq reached auto retry cap", func() bool { return fx.failMetricsHits.Load() == maxAutoMetricsRetries }, diag)

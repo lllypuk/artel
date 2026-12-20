@@ -308,3 +308,79 @@ func TestKeyReaderEscapeSequencesAndCyrillic(t *testing.T) {
 		t.Fatalf("expected standalone KeyEsc, got ok=%v key=%+v", ok, k)
 	}
 }
+
+// A directed wake can make a developer runnable before their dependencies
+// finish. Showing just "ready" would hide both facts from the owner.
+func TestViewRequestDirectedMessageAndDependency(t *testing.T) {
+	now := time.Now()
+	asOf := now.UTC().Format(time.RFC3339Nano)
+	card, dependency := "11111111-2222-4222-8222-222222222222", "33333333-2222-4222-8222-222222222222"
+	c := &Client{}
+	row := store.OverviewOpenRequest{
+		ID: "r1", ProjectID: "p1", State: "in_progress",
+		Queued: &store.OverviewQueued{Role: "developer", Participant: card, CardID: &card, QueueReason: "ready_for_slot"},
+	}
+	s := NewState("test")
+	d := RequestDetail{
+		RequestID: "r1", Loaded: true,
+		Request: &domain.Request{ID: "r1", ProjectID: "p1", State: "in_progress"},
+		Metrics: &store.RequestMetricsReport{
+			RequestID: "r1", ProjectID: "p1", Flow: store.RequestFlow{State: "in_progress"}, Window: store.MetricsWindow{AsOf: asOf},
+			Live: store.LiveMetrics{
+				Queued: []store.LiveQueuedItem{{
+					RequestID: "r1", ProjectID: "p1", RequestState: "in_progress", Role: "developer", Participant: card,
+					CardID: &card, QueueReason: "directed_message",
+				}},
+				DependencyWaiting: []store.LiveDependencyWaitItem{{
+					RequestID: "r1", ProjectID: "p1", CardID: card, UnfinishedDependencies: []string{dependency},
+				}},
+			},
+		},
+	}
+	s.Views = append(s.Views, ViewFrame{Kind: ViewRequest, Request: &d})
+	s.ApplySnapshot(c.snapshotFromOverviewReport(store.OverviewReport{OpenRequests: []store.OverviewOpenRequest{row}}), nil)
+	d.metricsOverview = requestOperationalKey(s.Snapshot, d.RequestID)
+	render := func() string { return strings.Join(RenderPlainLines(s, 100, 34, now), "\n") }
+	frame := render()
+	if !strings.Contains(frame, "Адресованное сообщение ожидает запуска") || !strings.Contains(frame, "Карточка 11111111 ждёт 33333333") {
+		t.Fatalf("directed wake and dependency must both be visible:\n%s", frame)
+	}
+
+	// Overview is the current source for revmux. A previous stats response
+	// with a queue must not be used after the overview switches to review.
+	row.Queued = nil
+	row.ActiveReview = &store.OverviewReview{ID: "review-a", Round: 2, Profile: "hybrid-final", State: domain.RequestReviewRunning}
+	s.ApplySnapshot(c.snapshotFromOverviewReport(store.OverviewReport{OpenRequests: []store.OverviewOpenRequest{row}}), nil)
+	frame = render()
+	if !strings.Contains(frame, "Состояние уточняется") || strings.Contains(frame, "Адресованное сообщение") {
+		t.Fatalf("old queue survived a projection change:\n%s", frame)
+	}
+	d.Metrics.Live = store.LiveMetrics{}
+	d.metricsOverview = requestOperationalKey(s.Snapshot, d.RequestID)
+	frame = render()
+	if !strings.Contains(frame, "revmux · раунд 2 · выполняется · hybrid-final") || strings.Contains(frame, "33333333") {
+		t.Fatalf("expected the current review and no previous dependency:\n%s", frame)
+	}
+}
+
+// A server clock far ahead must not inflate activity age. Polling over the
+// same activity must also avoid rereading detail endpoints solely as it ages.
+func TestViewRequestActivityTimeAndFingerprint(t *testing.T) {
+	fetched := time.Now()
+	fact := store.OverviewActivity{Kind: "read", Status: "completed", AgeMS: 2000, ObservedAt: "2099-12-20T01:00:00Z"}
+	if got := requestActivityText(&fact, fetched, fetched.Add(3*time.Second)); !strings.Contains(got, "5с назад") {
+		t.Fatalf("age used the server clock: %q", got)
+	}
+	snap := OverviewSnapshot{ActiveRequests: []RequestRow{{
+		RequestID: "r1", running: &store.OverviewRunning{ClaimID: "attempt-a", TurnPhase: "running", LastActivity: &fact},
+	}}}
+	original := requestDetailFingerprint(snap, "r1")
+	fact.AgeMS += 4000
+	if got := requestDetailFingerprint(snap, "r1"); got != original {
+		t.Fatal("age changed the material fingerprint")
+	}
+	fact.Status = "failed"
+	if got := requestDetailFingerprint(snap, "r1"); got == original {
+		t.Fatal("new activity status must invalidate the detail fingerprint")
+	}
+}

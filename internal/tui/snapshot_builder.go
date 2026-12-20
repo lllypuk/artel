@@ -518,8 +518,10 @@ func (opts FetchRequestDetailOptions) shouldFetchMetrics(req *domain.Request) bo
 func (c *Client) populateRequestDetailMetrics(ctx context.Context, requestID string, detail *RequestDetail, opts FetchRequestDetailOptions) {
 	switch {
 	case opts.shouldFetchMetrics(detail.Request):
+		startedAt := time.Now()
 		if rep, err := c.RequestMetrics(ctx, requestID); err == nil {
 			detail.Metrics = &rep
+			detail.metricsStartedAt = startedAt
 		} else {
 			detail.MetricsFailed = true
 		}

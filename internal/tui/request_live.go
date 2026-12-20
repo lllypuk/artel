@@ -1,0 +1,314 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+func (row RequestRow) appendOperationalKey(b *strings.Builder) {
+	if r := row.running; r != nil {
+		fmt.Fprintf(b, "|running:%q:%q:%q:%q", r.Participant, r.ClaimID, r.TurnPhase, derefString(r.CardID))
+	}
+	if q := row.queued; q != nil {
+		fmt.Fprintf(b, "|queue:%q:%q:%q:%d", q.Participant, derefString(q.CardID), q.QueueReason, q.SetupRetryCount)
+	}
+	if rv := row.activeReview; rv != nil {
+		fmt.Fprintf(b, "|review:%q:%q", rv.ID, rv.State)
+	}
+}
+
+func requestOperationalKey(snap OverviewSnapshot, requestID string) string {
+	for _, rows := range [][]RequestRow{snap.ActiveRequests, snap.QueuedRequests, snap.DoneRequests} {
+		for _, row := range rows {
+			if row.RequestID == requestID {
+				var b strings.Builder
+				fmt.Fprintf(&b, "%s|%s|%d|%d|%d", row.ProjectID, row.State, row.CardVersionSum, row.OpenQuestions, row.ActiveBlockers)
+				row.appendOperationalKey(&b)
+				for _, item := range snap.Attention {
+					if item.RequestID == requestID {
+						fmt.Fprintf(&b, "|%q:%q:%q", item.Key, item.Since, item.BlockSource)
+					}
+				}
+				return b.String()
+			}
+		}
+	}
+	return ""
+}
+
+func requestDetailFingerprint(snap OverviewSnapshot, requestID string) string {
+	fp := requestMaterialFingerprint(snap, requestID)
+	for _, row := range snap.ActiveRequests {
+		if row.RequestID == requestID && row.running != nil && row.running.LastActivity != nil {
+			fact := row.running.LastActivity
+			return fmt.Sprintf("%s|%q:%q:%q", fp, fact.Kind, fact.Status, fact.ObservedAt)
+		}
+	}
+	return fp
+}
+
+func matchingRequestQueue(row RequestRow, metrics *store.RequestMetricsReport) *store.LiveQueuedItem {
+	q := row.queued
+	if q == nil || metrics == nil {
+		return nil
+	}
+	for i := range metrics.Live.Queued {
+		item := &metrics.Live.Queued[i]
+		if item.ProjectID != row.ProjectID || item.RequestID != row.RequestID || item.RequestState != row.State ||
+			item.Participant != q.Participant || item.Role != q.Role || derefString(item.CardID) != derefString(q.CardID) ||
+			item.SetupRetryCount != q.SetupRetryCount {
+			continue
+		}
+		// Overview collapses runnable directed messages into ready_for_slot.
+		if q.QueueReason == item.QueueReason || (q.QueueReason == "ready_for_slot" && item.QueueReason == "directed_message") {
+			return item
+		}
+	}
+	return nil
+}
+
+func matchingRequestTurn(row RequestRow, live store.LiveMetrics) *store.LiveRunningItem {
+	r := row.running
+	if r == nil || r.ClaimID == "" || r.Participant == "" {
+		return nil
+	}
+	for i := range live.Running {
+		item := &live.Running[i]
+		if item.ProjectID == row.ProjectID && item.RequestID == row.RequestID && item.RequestState == row.State &&
+			item.ClaimID == r.ClaimID && item.Participant == r.Participant && item.TurnPhase == r.TurnPhase &&
+			item.Role == r.Role && derefString(item.CardID) == derefString(r.CardID) {
+			return item
+		}
+	}
+	return nil
+}
+
+func requestRetryDeadline(d *RequestDetail, q *store.LiveQueuedItem) (time.Time, bool) {
+	asOf, okAsOf := parseRFC3339Time(d.Metrics.Window.AsOf)
+	retry, okRetry := parseRFC3339Time(derefString(q.RetryAfter))
+	if q.QueueReason != "setup_retry_backoff" || !okAsOf || !okRetry || d.metricsStartedAt.IsZero() {
+		return time.Time{}, false
+	}
+	return d.metricsStartedAt.Add(retry.Sub(asOf)), true
+}
+
+func (d *RequestDetail) hasCurrentLive(s *State, row RequestRow) bool {
+	m := d.Metrics
+	if d.MetricsFailed || m == nil || d.metricsOverview == "" || d.metricsOverview != requestOperationalKey(s.Snapshot, d.RequestID) {
+		return false
+	}
+	_, hasTime := parseRFC3339Time(m.Window.AsOf)
+	return hasTime && m.RequestID == row.RequestID && m.ProjectID == row.ProjectID && m.Flow.State == row.State
+}
+
+func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, width int, now time.Time) []styledLine {
+	row, visible := s.findRequestRow(d.RequestID)
+	state := row.State
+	if !visible && d.Request != nil {
+		state = d.Request.State
+	}
+	if domain.IsRequestClosed(state) {
+		return lines
+	}
+	if !visible || s.Status != StatusFresh || !d.hasCurrentLive(s, row) {
+		return appendRequestLiveUncertain(lines, s, width)
+	}
+	turn := matchingRequestTurn(row, d.Metrics.Live)
+	queue := matchingRequestQueue(row, d.Metrics)
+	if !requestLiveMatches(row, d.Metrics.Live, turn, queue) {
+		return appendRequestLiveUncertain(lines, s, width)
+	}
+	if turn != nil {
+		lines = appendRequestTurnLines(lines, row, turn, s, width, now)
+	}
+	if rv := row.activeReview; rv != nil {
+		text := fmt.Sprintf("revmux · раунд %d · %s · %s", rv.Round, reviewStateRU(rv.State), rv.Profile)
+		lines = appendWrappedSection(lines, "Активное ревью:", text, width, ansiCyan, s.Secret)
+	}
+	if queue != nil {
+		text := requestQueueText(d, queue, now)
+		lines = appendWrappedSection(lines, "Ожидание запуска:", requestSubject(queue.Role, queue.CardID, row.CurrentTask)+" · "+text,
+			width, ansiYellow, s.Secret)
+	}
+	return appendRequestWaitLines(lines, s, d, row, width)
+}
+
+func requestLiveMatches(row RequestRow, live store.LiveMetrics, turn *store.LiveRunningItem, queue *store.LiveQueuedItem) bool {
+	if turn == nil && (row.running != nil || len(live.Running) > 0) {
+		return false
+	}
+	if row.queued != nil {
+		return queue != nil
+	}
+	return len(live.Queued) == 0 || turn != nil || row.activeReview != nil || row.OpenQuestions > 0 || row.ActiveBlockers > 0
+}
+
+func appendRequestLiveUncertain(lines []styledLine, s *State, width int) []styledLine {
+	text := "Состояние уточняется"
+	if !s.Snapshot.FetchedAt.IsZero() {
+		text += " · последний снимок в " + s.Snapshot.FetchedAt.Format("15:04:05")
+	}
+	return appendWrappedSection(lines, "Исполнитель и ожидание:", text, width, ansiYellow, s.Secret)
+}
+
+func requestSubject(role string, cardID *string, task string) string {
+	who := roleLabelRU(role)
+	if cardID != nil && *cardID != "" {
+		if task == "" {
+			task = "карточка " + ShortID(*cardID)
+		}
+		who += " · " + task
+	}
+	return who
+}
+
+func appendRequestTurnLines(lines []styledLine, row RequestRow, turn *store.LiveRunningItem, s *State, width int, now time.Time) []styledLine {
+	r := row.running
+	phase := "ход запущен"
+	fact := r.LastActivity
+	if r.TurnPhase == "setup" {
+		phase = "подготовка"
+		fact = nil
+	}
+	text := formatAgentSpec(r.Role, r.Adapter, r.ConfiguredModel)
+	if r.CardID != nil {
+		text += " · " + row.CurrentTask
+	}
+	text += " · " + phase + " · длительность хода " + FormatDurationMS(turn.ElapsedMS)
+	lines = appendWrappedSection(lines, "Сейчас выполняется:", text, width, ansiGreen, s.Secret)
+	return appendWrappedSection(lines, "Последнее действие:", requestActivityText(fact, s.Snapshot.FetchedAt, now),
+		width, ansiDim, s.Secret)
+}
+
+func requestActivityText(fact *store.OverviewActivity, fetchedAt, now time.Time) string {
+	if fact == nil || !(domain.ACPActivity{Kind: fact.Kind, Status: fact.Status}).Valid() {
+		return "Нет подробностей от адаптера"
+	}
+	if _, ok := parseRFC3339Time(fact.ObservedAt); !ok || fact.AgeMS < 0 {
+		return "Нет подробностей от адаптера"
+	}
+	kinds := map[string]string{
+		"read": "Чтение", "edit": "Изменение", "delete": "Удаление", "move": "Перемещение",
+		"search": "Поиск", "execute": "Выполнение", "fetch": "Получение данных",
+	}
+	statuses := map[string]string{
+		"pending": "сообщено о намерении, исход неизвестен", "in_progress": "сообщено о запуске, исход неизвестен",
+		"completed": "сообщено о завершении", "failed": "сообщено об ошибке",
+	}
+	age := fact.AgeMS + max(0, now.Sub(fetchedAt).Milliseconds())
+	return fmt.Sprintf("%s · %s · %s назад", kinds[fact.Kind], statuses[fact.Status], FormatDurationMS(&age))
+}
+
+func requestQueueText(d *RequestDetail, q *store.LiveQueuedItem, now time.Time) string {
+	switch q.QueueReason {
+	case "ready_for_slot":
+		return "Готово к запуску · причина задержки неизвестна"
+	case "directed_message":
+		return "Адресованное сообщение ожидает запуска"
+	case "setup_retry_backoff":
+		deadline, ok := requestRetryDeadline(d, q)
+		if !ok {
+			return "Задержка повтора подготовки · время повтора неизвестно"
+		}
+		if !now.Before(deadline) {
+			return "Задержка повтора подготовки · ожидается обновление"
+		}
+		return "Задержка повтора подготовки · повтор после " + *q.RetryAfter
+	default:
+		return "Причина неизвестна"
+	}
+}
+
+func appendRequestWaitLines(lines []styledLine, s *State, d *RequestDetail, row RequestRow, width int) []styledLine {
+	live := d.Metrics.Live
+	if row.running == nil && row.queued == nil && row.activeReview == nil &&
+		len(live.Queued) == 0 && len(live.DependencyWaiting) == 0 &&
+		row.OpenQuestions == 0 && len(live.WaitingForOwner) == 0 && row.ActiveBlockers == 0 && len(live.Blocked) == 0 {
+		return appendWrappedSection(lines, "Ожидание:", "Причина неизвестна", width, ansiDim, s.Secret)
+	}
+	return appendRequestConfirmedWaits(lines, s, d, row, width)
+}
+
+func appendRequestConfirmedWaits(lines []styledLine, s *State, d *RequestDetail, row RequestRow, width int) []styledLine {
+	live := d.Metrics.Live
+	var questions, blockers int
+	for _, item := range s.Snapshot.Attention {
+		if item.ProjectID != row.ProjectID || item.RequestID != row.RequestID {
+			continue
+		}
+		switch item.Kind {
+		case AttentionQuestion:
+			if text, confirmed := currentQuestionText(d, item); confirmed {
+				lines = appendWrappedSection(lines, "Вопрос владельцу ("+item.Author+"):", text, width, ansiYellow, s.Secret)
+				questions++
+			}
+		case AttentionBlocker:
+			if text, confirmed := currentBlockerText(d, item); confirmed {
+				lines = appendWrappedSection(lines, "Блокировка:", text, width, ansiRed, s.Secret)
+				blockers++
+			}
+		}
+	}
+	lines = appendRequestDependencies(lines, s, row, live.DependencyWaiting, width)
+	if questions != row.OpenQuestions || questions != len(live.WaitingForOwner) ||
+		blockers != row.ActiveBlockers || blockers != len(live.Blocked) {
+		lines = appendRequestLiveUncertain(lines, s, width)
+	}
+	return lines
+}
+
+func appendRequestDependencies(lines []styledLine, s *State, row RequestRow, dependencies []store.LiveDependencyWaitItem, width int) []styledLine {
+	for _, dep := range dependencies {
+		if dep.ProjectID != row.ProjectID || dep.RequestID != row.RequestID || dep.CardID == "" || len(dep.UnfinishedDependencies) == 0 {
+			continue
+		}
+		ids := make([]string, 0, len(dep.UnfinishedDependencies))
+		for _, id := range dep.UnfinishedDependencies {
+			ids = append(ids, ShortID(id))
+		}
+		text := fmt.Sprintf("Карточка %s ждёт %s", ShortID(dep.CardID), strings.Join(ids, ", "))
+		lines = appendWrappedSection(lines, "Незавершённые зависимости:", text, width, ansiYellow, s.Secret)
+	}
+	return lines
+}
+
+func currentQuestionText(d *RequestDetail, item AttentionItem) (string, bool) {
+	for _, q := range d.Metrics.Live.WaitingForOwner {
+		if q.ProjectID == item.ProjectID && q.RequestID == item.RequestID && q.DecisionID == item.DecisionID {
+			for _, dec := range d.Decisions {
+				if dec.ID == q.DecisionID && strings.TrimSpace(dec.Choice) == "" {
+					return dec.Question, true
+				}
+			}
+			return item.QuestionPreview, true
+		}
+	}
+	return "", false
+}
+
+func currentBlockerText(d *RequestDetail, item AttentionItem) (string, bool) {
+	for _, b := range d.Metrics.Live.Blocked {
+		if b.ProjectID != item.ProjectID || b.RequestID != item.RequestID || b.Participant != item.Participant ||
+			derefString(b.CardID) != item.CardID || derefString(b.BlockedSince) != item.Since {
+			continue
+		}
+		who := requestSubject(b.Role, b.CardID, item.CardTitle)
+		if item.BlockSource == domain.RequestBlockSourceReview {
+			who = "revmux"
+		}
+		text := who + " · " + item.BlockerKind
+		if !d.ChannelTruncated && !d.ChannelFailed {
+			for _, notice := range d.BlockerNotices {
+				if notice.Participant == item.Participant && notice.BlockSource == item.BlockSource && notice.Notice != "" {
+					return text + " · " + notice.Notice, true
+				}
+			}
+		}
+		return text, true
+	}
+	return "", false
+}

@@ -44,6 +44,7 @@ type detailResult struct {
 	requestID            string
 	requestMetrics       *store.RequestMetricsReport
 	requestMetricsFailed bool
+	requestMetricsStart  time.Time
 	attention            *AttentionDetail
 	request              *RequestDetail
 	report               *RequestReportDetail
@@ -129,6 +130,7 @@ type runner struct {
 	detailInFlight              bool
 	detailTarget                string
 	loadingFingerprint          string
+	loadingRequestLive          string
 	detailCancel                context.CancelFunc
 	detailPending               *pendingDetailAction
 	detailFingerprints          map[string]string
@@ -379,7 +381,9 @@ func (r *runner) currentFingerprintForAction(action Action) string {
 		if action.Attention != nil {
 			return attentionMaterialFingerprint(r.state.Snapshot, *action.Attention)
 		}
-	case ViewRequest, ViewRequestReport, ViewCardCompare, ViewCardHistory, ViewAgentCompare, ViewRequestAcceptance:
+	case ViewRequest:
+		return requestDetailFingerprint(r.state.Snapshot, action.RequestID)
+	case ViewRequestReport, ViewCardCompare, ViewCardHistory, ViewAgentCompare, ViewRequestAcceptance:
 		if action.RequestID != "" {
 			return requestMaterialFingerprint(r.state.Snapshot, action.RequestID)
 		}
@@ -431,6 +435,9 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 	r.detailInFlight = true
 	r.detailPending = nil
 	r.loadingFingerprint = fp
+	if action.View == ViewRequest {
+		r.loadingRequestLive = requestOperationalKey(r.state.Snapshot, action.RequestID)
+	}
 	detCtx, cancel := context.WithCancel(r.ctx)
 	r.detailCancel = cancel
 	r.launchDetailFetch(detCtx, seq, next)
@@ -445,6 +452,7 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 		reqID := action.RequestID
 		if next.metricsOnly {
 			go func() {
+				startedAt := time.Now()
 				rep, err := r.client.RequestMetrics(detCtx, reqID)
 				var repPtr *store.RequestMetricsReport
 				if err == nil {
@@ -458,6 +466,7 @@ func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pend
 					requestID:            reqID,
 					requestMetrics:       repPtr,
 					requestMetricsFailed: err != nil,
+					requestMetricsStart:  startedAt,
 				}:
 				case <-detCtx.Done():
 				}
@@ -890,7 +899,19 @@ func requestChildNeedsRetry(req *RequestDetail, fpChanged bool) bool {
 
 func requestDetailNeedsLivePoll(req *RequestDetail) bool {
 	return req != nil && req.Loaded && req.LoadError == "" && !req.MetricsFailed &&
-		req.Metrics != nil && (requestDetailHasOpenTurn(req.Metrics) || req.finalMetricsPending())
+		req.Metrics != nil && (requestDetailHasOpenTurn(req.Metrics) || req.finalMetricsPending() ||
+		len(req.Metrics.Live.Queued) > 0 || len(req.Metrics.Live.DependencyWaiting) > 0)
+}
+
+func (r *runner) requestLivePoll(req *RequestDetail) bool {
+	if requestDetailNeedsLivePoll(req) {
+		return true
+	}
+	if req == nil || !req.Loaded || req.MetricsFailed {
+		return false
+	}
+	row, ok := r.state.findRequestRow(req.RequestID)
+	return ok && (row.queued != nil || (row.running != nil && row.running.ClaimID != ""))
 }
 
 func (r *runner) clearRequestSchedule(target string) {
@@ -906,7 +927,7 @@ func (r *runner) wantRequestMetricsRefresh(target string, req *RequestDetail, fp
 	if req.MetricsFailed {
 		return r.metricsRetryCount[target] < maxAutoMetricsRetries && !now.Before(r.metricsRetryAfter[target])
 	}
-	if requestDetailNeedsLivePoll(req) {
+	if r.requestLivePoll(req) {
 		return !now.Before(r.requestLiveAfter[target])
 	}
 	return false
@@ -923,7 +944,8 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 		r.startDetailFetch(pendingDetailAction{action: act, force: true, includeMetrics: true})
 		return
 	}
-	fp := requestMaterialFingerprint(r.state.Snapshot, req.RequestID)
+	fp := requestDetailFingerprint(r.state.Snapshot, req.RequestID)
+	r.cancelSupersededRequestRead(act, target)
 	fpChanged := r.detailFingerprint(target) != fp
 	if fpChanged {
 		r.clearRequestSchedule(target)
@@ -932,7 +954,7 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 		return
 	}
 	childNeedsRetry := requestChildNeedsRetry(req, fpChanged)
-	livePoll := requestDetailNeedsLivePoll(req)
+	livePoll := r.requestLivePoll(req)
 	if !childNeedsRetry && !req.MetricsFailed && !livePoll {
 		// Cleanly loaded (including immutable done requests and idle active requests): skip unchanged auto ticks.
 		return
@@ -947,6 +969,14 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 		action: act, includeMetrics: wantMetrics, metricsOnly: metricsOnly,
 		prevMetrics: req.Metrics, prevMetricsFailed: req.MetricsFailed,
 	})
+}
+
+func (r *runner) cancelSupersededRequestRead(act Action, target string) {
+	if r.detailInFlight && r.detailTarget == target &&
+		r.loadingRequestLive != requestOperationalKey(r.state.Snapshot, act.RequestID) {
+		r.cancelDetailFetch()
+		delete(r.detailFingerprints, target)
+	}
 }
 
 func metricsNeedsLivePoll(rep *RequestReportDetail) bool {
@@ -1473,6 +1503,7 @@ func requestMaterialFingerprint(snap OverviewSnapshot, requestID string) string 
 				row.LatestReviewID, row.LatestReviewState, row.HasSummary,
 			)
 			fmt.Fprintf(&b, "|%t|%d", row.ReviewRequired, row.CardVersionSum)
+			row.appendOperationalKey(&b)
 			break
 		}
 		if found {
@@ -1522,8 +1553,15 @@ func attentionMaterialFingerprint(snap OverviewSnapshot, item AttentionItem) str
 
 func (r *runner) handleOverviewResult(res overviewResult) error {
 	r.fetchInFlight = false
+	wasFresh := r.state.Status == StatusFresh
 	r.state.ApplySnapshot(res.snap, res.err)
 	if res.err == nil {
+		if !wasFresh {
+			if req := r.state.CurrentView().Request; req != nil && req.Loaded {
+				r.cancelDetailFetch()
+				delete(r.detailFingerprints, "req:"+req.RequestID)
+			}
+		}
 		r.refreshOpenDetail(false)
 	}
 	if err := r.renderNow(); err != nil {
@@ -1560,11 +1598,19 @@ func (r *runner) recordMetricsRetryResult(req *RequestDetail, fetchedMetrics boo
 	}
 	delete(r.metricsRetryCount, target)
 	delete(r.metricsRetryAfter, target)
-	if requestDetailNeedsLivePoll(req) {
+	if r.requestLivePoll(req) {
 		if r.requestLiveAfter == nil {
 			r.requestLiveAfter = make(map[string]time.Time)
 		}
-		r.requestLiveAfter[target] = now.Add(r.reportLiveInterval)
+		next := now.Add(r.reportLiveInterval)
+		if row, ok := r.state.findRequestRow(req.RequestID); ok {
+			if q := matchingRequestQueue(row, req.Metrics); q != nil {
+				if retry, ok := requestRetryDeadline(req, q); ok && retry.After(now) && retry.Before(next) {
+					next = retry
+				}
+			}
+		}
+		r.requestLiveAfter[target] = next
 	} else {
 		delete(r.requestLiveAfter, target)
 	}
@@ -1820,11 +1866,13 @@ func (r *runner) handleDetailResult(det detailResult) error {
 		r.state.ApplyAttentionDetail(*det.attention)
 	}
 	if det.request != nil {
+		if det.fetchedMetrics && r.state.Status == StatusFresh {
+			det.request.metricsOverview = r.loadingRequestLive
+		}
 		if det.request.LoadError == "" {
 			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
-		} else if det.fetchedMetrics {
-			// A full read failed before metrics could be fetched. Retry even
-			// on an unchanged overview. Child-only retries keep their backoff.
+		} else {
+			// The request read failed, leaving the previous live data unconfirmed.
 			delete(r.detailFingerprints, r.detailTarget)
 		}
 		r.recordMetricsRetryResult(det.request, det.fetchedMetrics)
@@ -1832,7 +1880,12 @@ func (r *runner) handleDetailResult(det detailResult) error {
 	}
 	if det.requestMetricsOnly {
 		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
-		if updated := r.state.ApplyRequestDetailMetrics(det.requestID, det.requestMetrics, det.requestMetricsFailed); updated != nil {
+		overview := ""
+		if r.state.Status == StatusFresh {
+			overview = r.loadingRequestLive
+		}
+		if updated := r.state.ApplyRequestDetailMetrics(det.requestID, det.requestMetrics, det.requestMetricsFailed,
+			det.requestMetricsStart, overview); updated != nil {
 			dCopy := *updated
 			dCopy.Metrics = cloneMetricsReport(updated.Metrics)
 			r.client.storeDoneRequestDetail(dCopy)

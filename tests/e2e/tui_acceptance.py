@@ -17,11 +17,13 @@ Observed failures protected by this acceptance check (not observable via CLI tes
 """
 from contextlib import contextmanager
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import pty
 import re
+import secrets
 import select
 import signal
 import struct
@@ -29,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import uuid
 
@@ -412,10 +415,10 @@ sys.exit(0)
         )
 
     @contextmanager
-    def daemon(self, configured=True):
+    def daemon(self, configured=True, listen="127.0.0.1:0"):
         args = [
             str(BIN / "arteld"),
-            "--listen", "127.0.0.1:0",
+            "--listen", listen,
             "--data-dir", str(self.root / "db"),
             "--token-file", str(self.token),
         ]
@@ -534,7 +537,7 @@ sys.exit(0)
         self.bootstrap_projects()
         secret_token = self.token.read_text(encoding="utf-8").strip()
 
-        with self.daemon(configured=True):
+        with self.daemon(configured=True) as daemon_proc:
             self.alpha_dev = self.cli("requests", "create", "--project", self.projects["alpha"],
                                       "--goal", "Реализовать движок обработки")["id"]
             self.wait_until(
@@ -750,7 +753,8 @@ sys.exit(0)
                         screen.pump(0.05)
                     screen.wait_for("beta waiting request selected", lambda f: "> [Бета] Выбрать формат отчёта Беты" in f)
                     screen.send("\r")
-                    screen.wait_for("beta request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Выбрать формат отчёта Беты" in f)
+                    screen.wait_for("beta request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and
+                                    "Вопрос владельцу (коорд)" in f and "Какой формат отчёта использовать?" in f)
                     beta_dec = self.cli("requests", "decisions", "--request", self.beta_ask)["items"][0]
                     assert beta_dec_id == beta_dec["id"] and not beta_dec.get("answered_at"), beta_dec
                     screen.send("t")
@@ -789,7 +793,8 @@ sys.exit(0)
 
                     # Also verify opening "Время и ревью" on an active ongoing request and returning without losing selection.
                     screen.send("\r")
-                    screen.wait_for("alpha active request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Реализовать движок обработки" in f)
+                    screen.wait_for("alpha active request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and
+                                    "разраб" in f and "ход запущен" in f and "Нет подробностей от адаптера" in f)
                     screen.send("t")
                     screen.wait_for(
                         "active ongoing request Время и ревью",
@@ -817,10 +822,22 @@ sys.exit(0)
                     )
                     assert "[Вопрос] [Бета]" not in after_answer
 
-                    # 7. Safe exit via 'q': verify exit 0, terminal restoration, zero secret/escape leaks, and intact queue.
-                    screen.send("q")
-                    rc = proc.wait(timeout=5)
-                    assert rc == 0, f"arteltui exited with {rc}"
+                    # Check the real daemon goes away and reconnects in place with details open.
+                    screen.send("\r")
+                    screen.wait_for("active request before daemon restart", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "ход запущен" in f)
+                    alpha_stats = self.cli("stats", "project", "--project", self.projects["alpha"])
+                    assert len(alpha_stats["live"]["running"]) == 1, alpha_stats["live"]
+                    assert self.cli("requests", "show", "--request", self.alpha_queue)["state"] == "todo"
+                    listen = self.endpoint.removeprefix("http://")
+                    daemon_proc.terminate()
+                    assert daemon_proc.wait(timeout=10) == 0
+                    screen.wait_for("real daemon offline", lambda f: "Связь потеряна" in f and "последний снимок в " in f)
+                    with self.daemon(configured=False, listen=listen):
+                        screen.wait_for("real daemon reconnected", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Свежие" in f
+                                        and "ход запущен" not in f and "Состояние уточняется" not in f)
+                        screen.send("q")
+                        rc = proc.wait(timeout=5)
+                        assert rc == 0, f"arteltui exited with {rc}"
                     screen.pump(0.1)
 
                     raw_bytes = bytes(screen.raw)
@@ -831,10 +848,6 @@ sys.exit(0)
                     restored_termios = termios.tcgetattr(slave_fd)
                     assert restored_termios == orig_termios, f"full termios not restored:\norig={orig_termios}\nrestored={restored_termios}"
 
-                    # Queue & active work on arteld remain completely unaffected after arteltui exits.
-                    alpha_stats = self.cli("stats", "project", "--project", self.projects["alpha"])
-                    assert len(alpha_stats["live"]["running"]) == 1, f"active dev turn disturbed: {alpha_stats['live']}"
-                    assert self.cli("requests", "show", "--request", self.alpha_queue)["state"] == "todo"
                 finally:
                     if proc.poll() is None:
                         proc.terminate()
@@ -849,11 +862,152 @@ sys.exit(0)
                 os.close(slave_fd)
 
 
+def load_slot_snapshots():
+    proc = subprocess.run(
+        ["go", "test", "./internal/store", "-count=1", "-v", "-run", "^TestViewRequestResearchSlotSnapshots$"],
+        cwd=ROOT, env={**os.environ, "GOPROXY": "off", "ARTEL_TUI_SLOT_SNAPSHOTS": "1"},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    records = [json.loads(line.split("view-request-snapshot ", 1)[1])
+               for line in proc.stdout.splitlines() if "view-request-snapshot " in line]
+    return {entry["step"]: entry for entry in records}
+
+
+class SlotProjectionServer(ThreadingHTTPServer):
+    def __init__(self, snapshots):
+        super().__init__(("127.0.0.1", 0), SlotProjectionHandler)
+        self.snapshots = snapshots
+        self.request_id = snapshots["ready"]["request"]["id"]
+        self.step = "ready"
+        self.hold_backoff = False
+        self.delayed_metrics = threading.Event()
+        self.release_metrics = threading.Event()
+        self.methods = set()
+
+
+class SlotProjectionHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def parse_request(self):
+        parsed = super().parse_request()
+        if parsed:
+            self.server.methods.add(self.command)
+        return parsed
+
+    def do_GET(self):
+        server = self.server
+        step = server.step
+        if step == "offline":
+            self.close_connection = True
+            return
+        snapshot = server.snapshots[step]
+        path = self.path.split("?", 1)[0]
+        if path == "/v1/overview":
+            payload = snapshot["overview"]
+        elif path == f"/v1/stats/requests/{server.request_id}":
+            if step == "backoff" and server.hold_backoff:
+                server.delayed_metrics.set()
+                server.release_metrics.wait(timeout=10)
+            payload = snapshot["metrics"]
+        elif path == f"/acp/v1/requests/{server.request_id}":
+            payload = snapshot["request"]
+        elif path == "/acp/v1/events":
+            payload = {"items": [], "has_more": False, "next_after": 0}
+        elif path == "/acp/v1/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            return
+        else:
+            payload = {"items": [], "next_after": 0}
+        raw = json.dumps(payload).encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def run_research_slot_replay(root):
+    # Replay real projections to control response order independently of scheduler timing.
+    # A previous queue response must never replace a newly displayed setup or running turn.
+    snapshots = load_slot_snapshots()
+    token_file = root / "projection.token"
+    token_file.touch(mode=0o600)
+    token_file.write_text(secrets.token_hex(32) + "\n", encoding="utf-8")
+    master, slave = pty.openpty()
+    try:
+        set_pty_winsize(slave, 30, 78)
+        with SlotProjectionServer(snapshots) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            endpoint = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with subprocess.Popen(
+                    [str(BIN / "arteltui"), "--endpoint", endpoint, "--token-file", str(token_file), "--refresh", "200ms"],
+                    stdin=slave, stdout=slave, stderr=slave, env={
+                        "HOME": str(root / "owner-home"), "TERM": "xterm-256color", "LANG": "C.UTF-8",
+                    },
+                ) as proc:
+                    try:
+                        verify_slot_projection_screen(PtyScreen(master), server)
+                        assert proc.wait(timeout=5) == 0
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            finally:
+                server.release_metrics.set()
+                server.shutdown()
+                thread.join(timeout=5)
+            assert server.methods == {"GET"}, server.methods
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def verify_slot_projection_screen(screen, server):
+    screen.wait_for("request on main", lambda f: "Запрос при занятом слоте" in f)
+    screen.send("\r")
+    ready = screen.wait_for("ready even with no free slot", lambda f: "Готово к запуску" in f
+                            and "причина задержки неизвестна" in f)
+    assert "исследование" not in ready.lower(), ready
+    server.step = "backoff"
+    screen.wait_for("retry timestamp", lambda f: "Задержка повтора подготовки" in f and "повтор после" in f)
+    server.hold_backoff = True
+    screen.wait_for("retry time elapsed", lambda f: "ожидается обновление" in f)
+    assert server.delayed_metrics.wait(timeout=5), "no retry read to delay"
+    server.step = "setup"
+    setup = screen.wait_for("setup despite delayed old queue", lambda f: "коорд · подготовка" in f)
+    assert "Задержка повтора" not in setup and "Готово к запуску" not in setup, setup
+    server.release_metrics.set()
+    server.step = "running"
+    running = screen.wait_for("running with a confirmed launch", lambda f: "ход запущен" in f
+                              and "сообщено о запуске, исход неизвестен" in f)
+    assert "Задержка повтора" not in running and "Готово к запуску" not in running, running
+    server.step = "offline"
+    offline = screen.wait_for("connection lost with last snapshot time", lambda f: "Связь потеряна" in f
+                             and "последний снимок в " in f)
+    assert "сообщено о запуске" not in offline, offline
+    server.step = "new-running"
+    recovered = screen.wait_for("fresh attempt without previous activity", lambda f: "ход запущен" in f
+                               and "Нет подробностей от адаптера" in f)
+    assert "сообщено о запуске" not in recovered and "Связь потеряна" not in recovered, recovered
+    server.step = "developer"
+    screen.wait_for("developer now executing", lambda f: "разраб · Разработка" in f and "ход запущен" in f)
+    screen.send("q")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="artel-tui-e2e-") as directory:
         root = Path(directory)
         os.chmod(root, 0o700)
         TuiAcceptance(root).run_scenario()
+        run_research_slot_replay(root)
     print("tui acceptance: ok")
 
 
