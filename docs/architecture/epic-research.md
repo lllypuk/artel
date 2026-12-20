@@ -50,7 +50,7 @@ outcome, err := exec.Run(ctx, app.ResearchRequest{
 | `AllowedReadPaths` | Опциональные канонические пути только для чтения (например, каталог/скрипт адаптера вне `/usr`), не пересекающиеся с защищёнными корнями, `PrivateReadDeniedPaths` и каталогом управляемых worktree (`<DataDir>.worktrees`); широкие корни (`/`, `/tmp`, `/var/tmp`, `/home`, `/etc`, `/proc`, `/dev`) отклоняются |
 | `Timeout` | Положительный таймаут (по умолчанию `300s`, предел `3600s`), ограничивающий `turnCtx` поверх родительского `ctx` |
 | `MaxOutputBytes` | Предел собираемого текста `agent_message_chunk` (по умолчанию `256 KiB`, предел `1 MiB`) |
-| `BeforePrompt` | Опциональный синхронный колбэк `func(sessionID string, info acp.SessionInfo) error`, вызываемый в горутине `Run` после `session/new` и подтверждения параметров профиля, строго до отправки `session/prompt`. Возврат ненулевой ошибки прерывает ход до промпта, запускает reaping и очистку |
+| `BeforePrompt` | Опциональный синхронный колбэк `func(ctx context.Context, sessionID string, info acp.SessionInfo) error`, вызываемый с ограниченным `turnCtx` в горутине `Run` после `session/new` и подтверждения параметров профиля, строго до отправки `session/prompt`. Возврат ненулевой ошибки или истечение `turnCtx` прерывает ход до промпта, запускает reaping и очистку |
 
 ### Выходной контракт (`app.ResearchOutcome`), таймауты и отмена
 

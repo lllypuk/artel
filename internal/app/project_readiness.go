@@ -268,6 +268,14 @@ func (r *ProjectReadiness) CheckResearchCoordinator(projectID, projectRoot, repo
 		}
 		return domain.Conflict("project coordinator profile is unavailable; manual propose remains available")
 	}
+	denied := ResearchPrivateDeniedPaths(r.paths, r.instance, r.config)
+	managedWorktrees := worktreesRoot
+	if managedWorktrees == "" && r.paths.DataDir != "" {
+		managedWorktrees = r.paths.DataDir + ".worktrees"
+	}
+	if _, err := acp.ValidateResearchExecutable(proj.Coordinator.Command[0], projectRoot, repoCommonDir, managedWorktrees, denied); err != nil {
+		return domain.Conflict(err.Error())
+	}
 	return nil
 }
 

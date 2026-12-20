@@ -141,6 +141,17 @@ func (rq *researchQueueFixture) startWorkers() (stop func() error) {
 	return stop
 }
 
+func (rq *researchQueueFixture) waitSignalOrFail(ch <-chan struct{}, stop func() error, goalID string) {
+	rq.t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(15 * time.Second):
+		stopErr := stop()
+		vTimeout, readErr := rq.f.s.ReadEpicGoal(rq.t.Context(), rq.project.ID, goalID)
+		rq.t.Fatalf("timed out waiting for research prompt start (workerErr=%v readErr=%v research=%+v)", stopErr, readErr, vTimeout.Research)
+	}
+}
+
 func (rq *researchQueueFixture) waitResearchState(goalID string, want domain.EpicResearchState) domain.EpicGoalView {
 	rq.t.Helper()
 	var view domain.EpicGoalView
@@ -315,7 +326,7 @@ func TestEpicResearchQueueStopBeforeAndAfterCommitNoDuplicatePrompt(t *testing.T
 	goalA := rq.createBrief("Stop before commit")
 	rq.enqueueResearch(goalA.ID, 0)
 	stop1 := rq.startWorkers()
-	<-enteredRunning
+	rq.waitSignalOrFail(enteredRunning, stop1, goalA.ID)
 	if err := stop1(); err != nil {
 		t.Fatal(err)
 	}
@@ -806,6 +817,13 @@ func TestEpicResearchQueueLiveLandlockAdapter(t *testing.T) {
 
 	goal := rq.createBrief("Revoke active user sessions on password reset")
 	att1 := rq.enqueueResearch(goal.ID, 0)
+	// Advance HEAD after enqueueing to prove the live worker inspects the
+	// pinned commit SHA rather than the repository's newer current HEAD.
+	if err := os.WriteFile(filepath.Join(rq.project.RootPath, "README.txt"), []byte("newer-head-after-enqueue\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixtureCmd(t, rq.project.RootPath, "add", "README.txt")
+	gitFixtureCmd(t, rq.project.RootPath, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "advance head after enqueue")
 	stop := rq.startWorkers()
 
 	probeErr := acp.ProbeResearchIsolation()
@@ -828,6 +846,10 @@ func TestEpicResearchQueueLiveLandlockAdapter(t *testing.T) {
 
 	v1 := rq.waitResearchState(goal.ID, domain.EpicResearchProposed)
 	assertProposedEpicVersion(t, v1, 1, att1.AttemptID, rq.baseSHA, 0)
+	if !strings.Contains(v1.Versions[0].Criteria[0].Check, "live-landlock-base") ||
+		strings.Contains(v1.Versions[0].Criteria[0].Check, "newer-head-after-enqueue") {
+		t.Fatalf("v1 proposal did not inspect pinned commit README line: %+v", v1.Versions[0].Criteria)
+	}
 
 	const feedback = "Проверь также уже открытую сессию"
 	if _, err := rq.f.s.DecideEpicGoal(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.DecideEpicGoalInput{
@@ -851,5 +873,53 @@ func TestEpicResearchQueueLiveLandlockAdapter(t *testing.T) {
 	assertProposedEpicVersion(t, v2, 2, att2.AttemptID, rq.baseSHA, 2)
 	if !strings.Contains(v2.Versions[1].Criteria[0].Check, feedback) {
 		t.Fatalf("v2 proposal did not incorporate owner feedback: %+v", v2.Versions[1].Criteria)
+	}
+}
+
+// TestEpicResearchQueueBeforePromptHonorsTurnDeadline verifies that when the
+// bounded turn deadline expires while BeforePrompt is waiting on the project
+// lock, StartEpicResearchPrompt is never committed and the attempt finishes
+// cleanly as setup->failed (research_timeout) rather than running/unknown.
+func TestEpicResearchQueueBeforePromptHonorsTurnDeadline(t *testing.T) {
+	rq := newResearchQueueFixture(t, 1)
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+
+	paths := local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile}
+	workspaces := app.NewRequestWorkspaces(rq.f.s, paths.DataDir)
+
+	var beforeErr error
+	t.Cleanup(app.SetRunResearchACPForTest(func(runCtx context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		unlock, err := workspaces.LockProject(t.Context(), rq.project.RootPath)
+		if err != nil {
+			return acp.ResearchTurnResult{}, err
+		}
+		go func() {
+			<-runCtx.Done()
+			time.Sleep(50 * time.Millisecond)
+			unlock()
+		}()
+		if turn.BeforePrompt != nil {
+			beforeErr = turn.BeforePrompt("sess-deadline", acp.SessionInfo{Adapter: ptr("codex")})
+			return acp.ResearchTurnResult{Observation: acp.TurnObservation{FailureKind: acp.FailureTimeout}}, beforeErr
+		}
+		return acp.ResearchTurnResult{}, errors.New("missing BeforePrompt")
+	}))
+
+	goal := rq.createBrief("Deadline expires during BeforePrompt lock wait")
+	att := rq.enqueueResearch(goal.ID, 0)
+	claimed, err := rq.f.s.ClaimProjectWork(t.Context(), rq.project.ID, store.ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true})
+	if err != nil || claimed == nil || claimed.Research == nil || claimed.Research.AttemptID != att.AttemptID {
+		t.Fatalf("claim research failed: %+v err=%v", claimed, err)
+	}
+	handler := app.NewEpicResearchQueueHandler(rq.f.s, paths, "inst-deadline", rq.cfg)
+	if err := handler.Run(t.Context(), rq.cfg.Projects[rq.project.ID], claimed.Research, nil, workspaces); err != nil {
+		t.Fatalf("handler.Run returned unexpected error: %v", err)
+	}
+	if !errors.Is(beforeErr, context.DeadlineExceeded) {
+		t.Fatalf("expected BeforePrompt to fail with context.DeadlineExceeded, got %v", beforeErr)
+	}
+	view, err := rq.f.s.ReadEpicGoal(t.Context(), rq.project.ID, goal.ID)
+	if err != nil || view.Research == nil || view.Research.State != domain.EpicResearchFailed || view.Research.ReasonCode != "research_timeout" {
+		t.Fatalf("expected setup->failed research_timeout without entering running/unknown, got %+v err=%v", view.Research, err)
 	}
 }

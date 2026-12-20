@@ -119,7 +119,7 @@ type ResearchRequest struct {
 	AllowedReadPaths      []string
 	Timeout               time.Duration
 	MaxOutputBytes        int
-	BeforePrompt          func(sessionID string, info acp.SessionInfo) error
+	BeforePrompt          func(ctx context.Context, sessionID string, info acp.SessionInfo) error
 }
 
 // ResearchOutcome holds the verified output and observation of a single
@@ -193,6 +193,16 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 	}
 	defer func() { _ = cleanupAll() }()
 
+	var acpBeforePrompt func(sessionID string, info acp.SessionInfo) error
+	if req.BeforePrompt != nil {
+		acpBeforePrompt = func(sessionID string, info acp.SessionInfo) error {
+			if err := turnCtx.Err(); err != nil {
+				return err
+			}
+			return req.BeforePrompt(turnCtx, sessionID, info)
+		}
+	}
+
 	acpTurn := acp.ResearchTurn{
 		Profile:              req.Profile,
 		Workspace:            wt.Path,
@@ -205,7 +215,7 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 		DeniedPaths:          e.deniedPaths(req.Profile.Home),
 		Prompt:               buildResearchPrompt(wt.BaseRevision, req.Prompt),
 		MaxOutputBytes:       req.MaxOutputBytes,
-		BeforePrompt:         req.BeforePrompt,
+		BeforePrompt:         acpBeforePrompt,
 		CleanupLock:          e.CleanupLock,
 	}
 

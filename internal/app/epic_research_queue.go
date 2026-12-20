@@ -191,8 +191,8 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 		Prompt:                prompt,
 		Timeout:               h.turnTimeout(),
 		MaxOutputBytes:        h.MaxOutputBytes,
-		BeforePrompt: func(string, acp.SessionInfo) error {
-			if err := h.beforePromptGate(ctx, workspaces, claimed); err != nil {
+		BeforePrompt: func(turnCtx context.Context, _ string, _ acp.SessionInfo) error {
+			if err := h.beforePromptGate(turnCtx, workspaces, claimed); err != nil {
 				beforePromptErr = err
 				return err
 			}
@@ -217,21 +217,27 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 	return h.verifyAndAcceptOutcome(ctx, claimed, outcome)
 }
 
-func (h *EpicResearchQueueHandler) beforePromptGate(ctx context.Context, workspaces *RequestWorkspaces, claimed *store.ClaimedEpicResearch) error {
+func (h *EpicResearchQueueHandler) beforePromptGate(turnCtx context.Context, workspaces *RequestWorkspaces, claimed *store.ClaimedEpicResearch) error {
+	if err := turnCtx.Err(); err != nil {
+		return err
+	}
 	researchHooksMu.RLock()
 	probeFn := probeResearchIsolation
 	researchHooksMu.RUnlock()
 	if err := probeFn(); err != nil {
 		return err
 	}
-	reason, err := h.inspectProject(ctx, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir)
+	reason, err := h.inspectProject(turnCtx, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir)
 	if err != nil {
 		return err
 	}
 	if reason != "" {
 		return errResearchRepositoryChanged
 	}
-	return h.Database.StartEpicResearchPrompt(ctx, claimed)
+	if err := turnCtx.Err(); err != nil {
+		return err
+	}
+	return h.Database.StartEpicResearchPrompt(turnCtx, claimed)
 }
 
 func (h *EpicResearchQueueHandler) handleRunError(
@@ -270,7 +276,9 @@ func classifyResearchRunFailure(beforePromptErr, runErr error, obs acp.TurnObser
 		return "research_output_invalid"
 	case errors.Is(runErr, ErrEmptyResearchOutput):
 		return "research_output_empty"
-	case errors.Is(runErr, context.DeadlineExceeded) || obs.FailureKind == acp.FailureTimeout:
+	case errors.Is(beforePromptErr, context.DeadlineExceeded) ||
+		errors.Is(runErr, context.DeadlineExceeded) ||
+		obs.FailureKind == acp.FailureTimeout:
 		return "research_timeout"
 	default:
 		return "research_execution_failed"

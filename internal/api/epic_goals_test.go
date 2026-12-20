@@ -3,11 +3,13 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
@@ -226,4 +228,92 @@ func TestEpicGoalResearchHTTPConcurrentClients(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.call(f.owner, http.MethodPost, goalsPath+"/"+goal2.ID+"/research", uuid.NewV4().String(), map[string]any{"expected_version": 0}, 409)
+}
+
+type writeDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (r *writeDeadlineRecorder) SetWriteDeadline(d time.Time) error {
+	r.deadline = d
+	return nil
+}
+
+func configureResearchAPIHandlerWithCommand(t *testing.T, f *workAPI, projectID, commandPath string) {
+	t.Helper()
+	instance, err := f.store.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := local.Paths{DataDir: filepath.Dir(f.path)}
+	cfg := acp.Config{
+		Artelctl: "/usr/bin/true",
+		Projects: map[string]acp.Project{
+			projectID: {
+				Coordinator: acp.Profile{Command: []string{commandPath}, Home: t.TempDir(), Model: "coord-model"},
+				Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: t.TempDir(), Model: "dev-model"},
+			},
+		},
+	}
+	readiness := app.NewProjectReadiness(f.store, paths, instance, true, cfg)
+	workspaces := app.NewRequestWorkspaces(f.store, paths.DataDir, app.WorkspaceForbiddenRoots(paths, instance, cfg)...)
+	f.handler = Protect(f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store,
+		WithRequestWorkspaces(workspaces),
+		WithProjectReadiness(readiness),
+		WithResearchIsolationProbe(func() error { return nil }),
+	))
+}
+
+// TestEpicGoalResearchHTTPDeadlineAndExecutableBoundary verifies that the
+// research enqueue handler extends the HTTP write deadline past WorkspaceTimeout
+// and rejects coordinator executables inside (or symlinked into) the repository
+// at enqueue time without recording a queued attempt.
+func TestEpicGoalResearchHTTPDeadlineAndExecutableBoundary(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: uuid.NewV4().String()}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	project, rootDir, _ := gitEventProject(t, f.store)
+	goalsPath := "/acp/v1/projects/" + project + "/epic-goals"
+
+	// 1. Valid command: enqueue extends response write deadline to WorkspaceTimeout + 5s.
+	configureResearchAPIHandler(t, &f, project, true, func() error { return nil })
+	goalOK := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goalsPath, uuid.NewV4().String(), map[string]string{"brief": "Deadline check"}, 200))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, goalsPath+"/"+goalOK.ID+"/research", strings.NewReader(`{"expected_version":0}`))
+	req.Host = "127.0.0.1:7331"
+	req.Header.Set("Authorization", "Bearer "+f.owner.Token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.NewV4().String())
+	before := time.Now()
+	rec := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 enqueue, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.deadline.Before(before.Add(app.WorkspaceTimeout)) {
+		t.Fatalf("expected write deadline >= %v (WorkspaceTimeout+5s), got %v", before.Add(app.WorkspaceTimeout), rec.deadline)
+	}
+
+	// 2. Coordinator executable inside the repository or symlinked into it is rejected 409 before enqueueing.
+	inRepoBin := filepath.Join(rootDir, "in-repo-coord.sh")
+	// #nosec G306 -- Executable test fixture inside temporary test repository.
+	if err := os.WriteFile(inRepoBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symlinkBin := filepath.Join(t.TempDir(), "coord-link.sh")
+	if err := os.Symlink(inRepoBin, symlinkBin); err != nil {
+		t.Fatal(err)
+	}
+	goalBad := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goalsPath, uuid.NewV4().String(), map[string]string{"brief": "Boundary check"}, 200))
+	for _, cmdPath := range []string{inRepoBin, symlinkBin} {
+		configureResearchAPIHandlerWithCommand(t, &f, project, cmdPath)
+		raw := f.call(f.owner, http.MethodPost, goalsPath+"/"+goalBad.ID+"/research", uuid.NewV4().String(), map[string]any{"expected_version": 0}, 409)
+		if strings.Contains(string(raw), rootDir) || strings.Contains(string(raw), cmdPath) {
+			t.Fatalf("enqueue boundary error leaked path: %s", raw)
+		}
+		view := workDecode[domain.EpicGoalView](t, f.call(f.owner, http.MethodGet, goalsPath+"/"+goalBad.ID, "", nil, 200))
+		if view.Research != nil {
+			t.Fatalf("unsafe coordinator command %q must not enqueue an attempt: %+v", cmdPath, view.Research)
+		}
+	}
 }

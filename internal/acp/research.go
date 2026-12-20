@@ -307,12 +307,7 @@ func validateCanonicalDir(path string) error {
 	return nil
 }
 
-func normalizeDeniedPaths(t ResearchTurn) ([]string, error) {
-	raw := make([]string, 0, len(t.DeniedPaths)+1)
-	raw = append(raw, t.DeniedPaths...)
-	if t.Profile.Home != "" {
-		raw = append(raw, t.Profile.Home)
-	}
+func normalizeDeniedPathList(raw []string) ([]string, error) {
 	out := make([]string, 0, len(raw)*2)
 	for _, p := range raw {
 		if p == "" {
@@ -327,6 +322,15 @@ func normalizeDeniedPaths(t ResearchTurn) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+func normalizeDeniedPaths(t ResearchTurn) ([]string, error) {
+	raw := make([]string, 0, len(t.DeniedPaths)+1)
+	raw = append(raw, t.DeniedPaths...)
+	if t.Profile.Home != "" {
+		raw = append(raw, t.Profile.Home)
+	}
+	return normalizeDeniedPathList(raw)
 }
 
 func validateResearchPathBoundaries(t ResearchTurn, denied []string) error {
@@ -355,7 +359,27 @@ func validateResearchPathBoundaries(t ResearchTurn, denied []string) error {
 	return nil
 }
 
-func resolveResearchExecutable(cmdPath string, t ResearchTurn, denied []string) (string, error) {
+// ValidateResearchExecutable verifies that cmdPath is a runnable non-magic-link
+// absolute executable whose configured and symlink-resolved paths do not overlap
+// projectRoot, repoCommonDir, managedWorktreesRoot, or deniedPaths (including
+// symlink-resolved denied paths). Both enqueue preflight and execution-time
+// isolation setup share this check.
+func ValidateResearchExecutable(cmdPath, projectRoot, repoCommonDir, managedWorktreesRoot string, deniedPaths []string) (string, error) {
+	denied, err := normalizeDeniedPathList(deniedPaths)
+	if err != nil {
+		return "", err
+	}
+	blocked := make([]string, 0, len(denied)+3)
+	for _, p := range []string{projectRoot, repoCommonDir, managedWorktreesRoot} {
+		if p != "" {
+			blocked = append(blocked, p)
+		}
+	}
+	blocked = append(blocked, denied...)
+	return validateResearchExecutableAgainstBlocked(cmdPath, blocked)
+}
+
+func validateResearchExecutableAgainstBlocked(cmdPath string, blocked []string) (string, error) {
 	if !absolute(cmdPath) || cmdPath == "/" || isProcessMagicLinkPath(cmdPath) {
 		return "", errors.New("research adapter executable path is unsafe")
 	}
@@ -367,6 +391,13 @@ func resolveResearchExecutable(cmdPath string, t ResearchTurn, denied []string) 
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 		return "", errors.New("research adapter executable is not runnable")
 	}
+	if overlapsAnyPath(cmdPath, blocked) || overlapsAnyPath(resolved, blocked) {
+		return "", errors.New("research adapter executable overlaps repository or protected path")
+	}
+	return resolved, nil
+}
+
+func resolveResearchExecutable(cmdPath string, t ResearchTurn, denied []string) (string, error) {
 	blocked := append([]string{t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir}, denied...)
 	if t.ProjectRoot != "" {
 		blocked = append(blocked, t.ProjectRoot)
@@ -374,10 +405,7 @@ func resolveResearchExecutable(cmdPath string, t ResearchTurn, denied []string) 
 	if t.ManagedWorktreesRoot != "" {
 		blocked = append(blocked, t.ManagedWorktreesRoot)
 	}
-	if overlapsAnyPath(cmdPath, blocked) || overlapsAnyPath(resolved, blocked) {
-		return "", errors.New("research adapter executable overlaps repository or protected path")
-	}
-	return resolved, nil
+	return validateResearchExecutableAgainstBlocked(cmdPath, blocked)
 }
 
 func validateExtraReadPaths(t ResearchTurn, denied []string) (dirs, files []string, err error) {

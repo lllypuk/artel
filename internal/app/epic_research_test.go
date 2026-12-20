@@ -614,7 +614,7 @@ func TestResearchExecutorCancelReapsDescendantsAndCleansUp(t *testing.T) {
 
 	promptStarted := make(chan struct{})
 	req := f.request("hang-setsid")
-	req.BeforePrompt = func(string, acp.SessionInfo) error {
+	req.BeforePrompt = func(context.Context, string, acp.SessionInfo) error {
 		close(promptStarted)
 		return nil
 	}

@@ -9,8 +9,10 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 )
@@ -123,6 +125,13 @@ func (o epicOptions) validateFlags(cmd string) string {
 	return ""
 }
 
+func epicGoalClientTimeout(cmd string) time.Duration {
+	if cmd == "research" {
+		return app.WorkspaceTimeout + 10*time.Second
+	}
+	return projectDefaultClientTimeout
+}
+
 func runEpicCommand(cmd string, args []string, out, errOut io.Writer) int {
 	switch cmd {
 	case "--help", "-h":
@@ -165,7 +174,7 @@ func runEpicCommand(cmd string, args []string, out, errOut io.Writer) int {
 			return resultFail(errOut, "epic-goals", 2, err.Error())
 		}
 	}
-	raw, err := doProjectRequest(o.endpoint, token, method, path, o.key, projectDefaultClientTimeout, body, dest)
+	raw, err := doProjectRequest(o.endpoint, token, method, path, o.key, epicGoalClientTimeout(cmd), body, dest)
 	if err != nil {
 		return resultFail(errOut, "epic-goals", 1, formatProjectError(err, o.key, false))
 	}

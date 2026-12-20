@@ -89,10 +89,13 @@ func normalizeConcurrencyLimit(limit int) int {
 }
 
 // ClaimProjectWork atomically selects and claims the next fair ready unit of
-// work (either a pending revmux review or an eligible ACP assignment) for
-// projectID while enforcing both the project concurrency limit, the strictest
-// active limit per pinned repository root, and strict single-executor
-// exclusivity per request.
+// work (a pending revmux review, an eligible ACP assignment, or—when
+// opts.IncludeResearch is true—a queued background operation returned in
+// ClaimedProjectWork.Research in setup state) for projectID while enforcing
+// both the project concurrency limit, the strictest active limit per pinned
+// repository root, and strict single-executor exclusivity per request.
+// Callers enabling IncludeResearch must handle a non-nil Research result so
+// claimed attempts do not remain stuck in setup.
 func (s *Store) ClaimProjectWork(ctx context.Context, projectID string, opts ProjectWorkClaimOptions) (*ClaimedProjectWork, error) {
 	limit := normalizeConcurrencyLimit(opts.MaxConcurrent)
 	maxRounds := normalizeReviewMaxRounds(opts.ReviewMaxRounds)

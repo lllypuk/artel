@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/app"
@@ -133,6 +134,7 @@ func handleEnqueueEpicResearch(
 	}
 	inspectCtx, cancel := context.WithTimeout(r.Context(), app.WorkspaceTimeout)
 	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(app.WorkspaceTimeout + 5*time.Second))
 	insp, err := workspaces.InspectProject(inspectCtx, projectRoot)
 	if err != nil {
 		publicError(w, app.MapWorkspaceAPIError(err))

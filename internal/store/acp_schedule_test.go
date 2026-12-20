@@ -932,3 +932,133 @@ func TestClaimProjectWorkEpicResearchPreClaimFreshnessAndLiveSlotHold(t *testing
 		t.Fatalf("live setup research state changed on version bump: %+v err=%v", liveView.Research, err)
 	}
 }
+
+func setStoreProjectArchived(t *testing.T, s *Store, projectID string, archived bool) {
+	t.Helper()
+	m := Mutation{Key: uuid.NewV4().String(), Method: "PATCH", Path: "/v1/projects/" + projectID, Hash: uuid.NewV4().String()}
+	_, err := s.Apply(t.Context(), m, func(snap *Snapshot) (Result, *Event, error) {
+		for i := range snap.Projects {
+			if snap.Projects[i].ID == projectID {
+				snap.Projects[i].Archived = archived
+				snap.Projects[i].Version++
+				return Result{Status: 200, Body: []byte(`{}`)}, &Event{
+					Action:    "project_updated",
+					ProjectID: projectID,
+					Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+				}, nil
+			}
+		}
+		return Result{}, nil, domain.Conflict("project not found")
+	})
+	if err != nil {
+		t.Fatalf("set project archived=%v: %v", archived, err)
+	}
+}
+
+func assertArchiveFailsQueuedResearch(t *testing.T, s *Store, sha string, opt1 ProjectWorkClaimOptions) {
+	t.Helper()
+	rootA := t.TempDir()
+	projA := addStoreProject(t, s, rootA, domain.ReviewModeCoordinator)
+	reqA := createStoreRequest(t, s, projA, "Occupy slot before archive")
+	turnA := mustClaimACPWork(t, s, projA, opt1, reqA, domain.Coordinator)
+	goalA := mustCreateManagedBrief(t, s, projA, "Queued before archive")
+	_, queuedAtt := mustEnqueueEpicResearch(t, s, goalA.ID, "", sampleResearchInput(projA, rootA, sha, 0))
+
+	setStoreProjectArchived(t, s, projA, true)
+
+	archivedView, err := s.ReadEpicGoal(t.Context(), projA, goalA.ID)
+	if err != nil || archivedView.Research == nil || archivedView.Research.AttemptID != queuedAtt.AttemptID ||
+		archivedView.Research.State != domain.EpicResearchFailed || archivedView.Research.ReasonCode != "project_archived" {
+		t.Fatalf("queued research not failed with project_archived on archive: %+v err=%v", archivedView.Research, err)
+	}
+	var activeFlag int
+	if err := s.db.QueryRowContext(t.Context(), "SELECT active FROM epic_research_attempts WHERE operation_id=?", queuedAtt.AttemptID).Scan(&activeFlag); err != nil {
+		t.Fatal(err)
+	}
+	if activeFlag != 0 {
+		t.Fatalf("expected active=0 after archival failure, got %d", activeFlag)
+	}
+
+	// Unarchive and release the occupying ACP slot (waiting for owner decision):
+	// stale archived research must NOT start automatically.
+	setStoreProjectArchived(t, s, projA, false)
+	mustStartAndFinishACP(t, s, turnA, "done-a", func() {
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqA, Actor: domain.Coordinator, Action: "start", Claim: turnA.Claim}, uuid.NewV4().String(), RequestInput{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.MutateRequest(t.Context(), RequestTarget{RequestID: reqA, Actor: domain.Coordinator, Action: "ask", Claim: turnA.Claim}, uuid.NewV4().String(), RequestInput{
+			Question: "Wait?", Scope: "scope", Options: []string{"yes", "no"}, Recommendation: "yes",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	mustClaimNoWork(t, s, projA, opt1, "unarchiving must not resurrect failed queued research")
+
+	// Because active=0 was cleared, an explicit new enqueue succeeds after unarchive.
+	_, freshAtt := mustEnqueueEpicResearch(t, s, goalA.ID, "", sampleResearchInput(projA, rootA, sha, 0))
+	if freshAtt.AttemptID == queuedAtt.AttemptID || freshAtt.State != domain.EpicResearchQueued {
+		t.Fatalf("expected fresh queued attempt after unarchive, got %+v", freshAtt)
+	}
+}
+
+func assertArchivePreservesClaimedResearchSlot(t *testing.T, s *Store, sha string, opt1 ProjectWorkClaimOptions) {
+	t.Helper()
+	rootB := t.TempDir()
+	projB := addStoreProject(t, s, rootB, domain.ReviewModeCoordinator)
+	goalB := mustCreateManagedBrief(t, s, projB, "Claimed before archive")
+	mustEnqueueEpicResearch(t, s, goalB.ID, "", sampleResearchInput(projB, rootB, sha, 0))
+	claimedB := mustClaimResearchWork(t, s, projB, opt1, goalB.ID)
+
+	setStoreProjectArchived(t, s, projB, true)
+	viewB, err := s.ReadEpicGoal(t.Context(), projB, goalB.ID)
+	if err != nil || viewB.Research == nil || viewB.Research.AttemptID != claimedB.AttemptID ||
+		viewB.Research.State != domain.EpicResearchSetup {
+		t.Fatalf("claimed setup research must remain in setup until cleanup, got %+v err=%v", viewB.Research, err)
+	}
+	setStoreProjectArchived(t, s, projB, false)
+	createStoreRequest(t, s, projB, "Must wait while setup slot held")
+	mustClaimNoWork(t, s, projB, opt1, "claimed setup slot must stay held across archive/unarchive until cleanup")
+	if err := s.FinishEpicResearch(t.Context(), claimedB, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "project_archived"); err != nil {
+		t.Fatalf("finish claimed setup research after cleanup: %v", err)
+	}
+}
+
+// TestArchiveProjectTerminatesQueuedResearchPreservingClaimedSlots verifies
+// that archiving a project immediately fails queued research attempts with
+// project_archived and active=0 (preventing resurrection on unarchive), while
+// preserving active slots held by already-claimed setup attempts until cleanup.
+func TestArchiveProjectTerminatesQueuedResearchPreservingClaimedSlots(t *testing.T) {
+	s := openTest(t)
+	sha := strings.Repeat("f", 40)
+	opt1 := ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true}
+
+	assertArchiveFailsQueuedResearch(t, s, sha, opt1)
+	assertArchivePreservesClaimedResearchSlot(t, s, sha, opt1)
+
+	// 3. Startup reconciliation also fails any leftover queued research on archived projects even if serviced.
+	rootC := t.TempDir()
+	projC := addStoreProject(t, s, rootC, domain.ReviewModeCoordinator)
+	goalC := mustCreateManagedBrief(t, s, projC, "Reconcile archived project")
+	_, attC := mustEnqueueEpicResearch(t, s, goalC.ID, "", sampleResearchInput(projC, rootC, sha, 0))
+	if _, err := s.db.ExecContext(t.Context(), "UPDATE projects SET archived=1 WHERE id=?", projC); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileUnservicedBackgroundOperations(t.Context(), domain.BackgroundOperationEpicResearch, map[string]bool{projC: true}, "coordinator_profile_not_configured"); err != nil {
+		t.Fatalf("reconcile archived queued research: %v", err)
+	}
+	viewC, err := s.ReadEpicGoal(t.Context(), projC, goalC.ID)
+	if err != nil || viewC.Research == nil || viewC.Research.AttemptID != attC.AttemptID ||
+		viewC.Research.State != domain.EpicResearchFailed || viewC.Research.ReasonCode != "project_archived" {
+		t.Fatalf("expected startup reconciliation to fail archived queued research, got %+v err=%v", viewC.Research, err)
+	}
+
+	// 4. Archiving a project still works on legacy schemas without v30 background_operations tables.
+	sLegacy := openTest(t)
+	projLegacy := addStoreProject(t, sLegacy, t.TempDir(), domain.ReviewModeCoordinator)
+	for _, stmt := range []string{"DROP TABLE epic_research_attempts", "DROP TABLE background_operations"} {
+		if _, err := sLegacy.db.ExecContext(t.Context(), stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setStoreProjectArchived(t, sLegacy, projLegacy, true)
+}

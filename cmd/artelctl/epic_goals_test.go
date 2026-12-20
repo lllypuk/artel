@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
@@ -362,4 +363,14 @@ func TestEpicGoalsCLIResearchReplayRestartAndManualFallback(t *testing.T) {
 	// Agent credential file must never be permitted to enqueue or replay research.
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", filepath.Join(e.home, "agent.grant"))
 	e.goalCommand(proj.ID, 1, args1...)
+
+	// Research CLI client timeout matches WorkspaceTimeout + 10s (100s) like sibling workspace commands.
+	if got := epicGoalClientTimeout("research"); got != app.WorkspaceTimeout+10*time.Second {
+		t.Fatalf("epicGoalClientTimeout(research) = %v, want %v", got, app.WorkspaceTimeout+10*time.Second)
+	}
+	for _, other := range []string{"create", "propose", "show", "decide"} {
+		if got := epicGoalClientTimeout(other); got != projectDefaultClientTimeout {
+			t.Fatalf("epicGoalClientTimeout(%q) = %v, want %v", other, got, projectDefaultClientTimeout)
+		}
+	}
 }

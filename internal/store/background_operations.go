@@ -232,9 +232,61 @@ func recoverBackgroundOpTx(ctx context.Context, tx *sql.Tx, op activeBackgroundO
 		domain.BackgroundOperationUnknown, "daemon_restart_outcome_unknown", now, nil)
 }
 
+// failArchivedQueuedBackgroundOperationsTx terminates queued background
+// operations for archived projects in the enclosing transaction with
+// project_archived while preserving active slots held by claimed setup/running
+// operations until cleanup finishes. Legacy schemas without
+// background_operations are left untouched.
+func failArchivedQueuedBackgroundOperationsTx(ctx context.Context, tx *sql.Tx, now string) error {
+	hasBG, err := hasTable(ctx, tx, "background_operations")
+	if err != nil || !hasBG {
+		return err
+	}
+	if strings.TrimSpace(now) == "" {
+		now = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT bo.id, bo.kind
+ FROM background_operations bo
+ JOIN projects p ON p.id=bo.project_id
+ WHERE bo.state='queued' AND p.archived=1
+ ORDER BY bo.rowid`)
+	if err != nil {
+		return err
+	}
+	type archivedOp struct {
+		id   string
+		kind domain.BackgroundOperationKind
+	}
+	var ops []archivedOp
+	for rows.Next() {
+		var id, kind string
+		if err := rows.Scan(&id, &kind); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		ops = append(ops, archivedOp{id: id, kind: domain.BackgroundOperationKind(kind)})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if err := finishBackgroundOperationTx(ctx, tx, op.id, op.kind,
+			domain.BackgroundOperationQueued,
+			domain.BackgroundOperationFailed, "project_archived", now, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ReconcileUnservicedBackgroundOperations marks queued operations of kind whose
-// projects are absent from servicedProjects as failed with reasonCode.
-// Unknown or other kinds are untouched.
+// projects are archived or absent from servicedProjects as failed with
+// project_archived or reasonCode. Unknown or other kinds are untouched.
 func (s *Store) ReconcileUnservicedBackgroundOperations(
 	ctx context.Context,
 	kind domain.BackgroundOperationKind,
@@ -254,20 +306,33 @@ func (s *Store) ReconcileUnservicedBackgroundOperations(
 		return err
 	}
 	rows, err := tx.QueryContext(ctx,
-		"SELECT id, project_id FROM background_operations WHERE kind=? AND state='queued' ORDER BY rowid",
+		`SELECT bo.id, bo.project_id, p.archived
+ FROM background_operations bo
+ JOIN projects p ON p.id=bo.project_id
+ WHERE bo.kind=? AND bo.state='queued'
+ ORDER BY bo.rowid`,
 		string(kind))
 	if err != nil {
 		return err
 	}
-	var unserviced []string
+	type reconcileOp struct {
+		id     string
+		reason string
+	}
+	var toFail []reconcileOp
 	for rows.Next() {
 		var id, projectID string
-		if err := rows.Scan(&id, &projectID); err != nil {
+		var archived bool
+		if err := rows.Scan(&id, &projectID, &archived); err != nil {
 			_ = rows.Close()
 			return err
 		}
+		if archived {
+			toFail = append(toFail, reconcileOp{id: id, reason: "project_archived"})
+			continue
+		}
 		if !servicedProjects[projectID] {
-			unserviced = append(unserviced, id)
+			toFail = append(toFail, reconcileOp{id: id, reason: reasonCode})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -277,14 +342,14 @@ func (s *Store) ReconcileUnservicedBackgroundOperations(
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	if len(unserviced) == 0 {
+	if len(toFail) == 0 {
 		return nil
 	}
 	now := s.acpNow().UTC().Format(time.RFC3339Nano)
-	for _, id := range unserviced {
-		if err := finishBackgroundOperationTx(ctx, tx, id, kind,
+	for _, op := range toFail {
+		if err := finishBackgroundOperationTx(ctx, tx, op.id, kind,
 			domain.BackgroundOperationQueued,
-			domain.BackgroundOperationFailed, reasonCode, now, nil); err != nil {
+			domain.BackgroundOperationFailed, op.reason, now, nil); err != nil {
 			return err
 		}
 	}
