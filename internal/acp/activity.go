@@ -12,7 +12,8 @@ const (
 )
 
 type promptActivity struct {
-	emit  func(domain.ACPActivity)
+	emit func(domain.ACPActivity)
+	// A zero value marks an ambiguous ID and still occupies its cache entry.
 	calls map[string]domain.ACPActivity
 }
 
@@ -68,15 +69,22 @@ func (a *promptActivity) next(u activityUpdate) (domain.ACPActivity, bool) {
 		return domain.ACPActivity{}, false
 	}
 	before, known := a.calls[u.ID]
+	if known && before.Kind == "" {
+		return domain.ACPActivity{}, false
+	}
 	next := domain.ACPActivity{Kind: u.Kind, Status: u.Status}
 	switch u.Type {
 	case "tool_call":
-		if known || len(a.calls) == maxActivityCalls {
+		if known && before.Kind == next.Kind || !known && len(a.calls) == maxActivityCalls {
 			return domain.ACPActivity{}, false
 		}
-		if u.Status == "" {
-			return next, next.ValidKind()
+		if !next.Valid() && (next.Status != "" || !next.ValidKind()) {
+			return domain.ACPActivity{}, false
 		}
+		if known {
+			return domain.ACPActivity{}, true
+		}
+		return next, true
 	case "tool_call_update":
 		if !known || (u.Kind != "" && u.Kind != before.Kind) || !advancesActivity(before.Status, u.Status) {
 			return domain.ACPActivity{}, false

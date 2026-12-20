@@ -43,6 +43,7 @@ func TestPromptActivityFiltersWireUpdatesAndPreservesUsage(t *testing.T) {
 	want := []domain.ACPActivity{
 		{Kind: "execute", Status: "in_progress"},
 		{Kind: "execute", Status: "completed"},
+		{Kind: "read", Status: "in_progress"},
 		{Kind: "read", Status: "failed"},
 	}
 	for _, mode := range []string{"activity", "activity-silent"} {

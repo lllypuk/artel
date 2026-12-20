@@ -1220,12 +1220,20 @@ def fixture_activity():
     send_update(begin)
     for _ in range(100):
         send_update(begin)
+    send_update({**begin, "kind": "read", "Kind": "read"})
+    send_update({**begin, "kind": "read", "status": "queued"})
     change = {"sessionUpdate": "tool_call_update", "toolCallId": begin["toolCallId"]}
     send_update({**change, "status": "pending"})
     send_update({**change, "kind": "read", "status": "completed"})
     send_update({**change, "kind": None, "status": "completed"})
     send_update({**change, "status": "completed"})
     send_update({**change, "status": "failed"})
+    first = {"sessionUpdate": "tool_call", "toolCallId": "conflicting", "kind": "read", "status": "in_progress"}
+    send_update(first)
+    send_update({**first, "kind": "edit"})
+    send_update(first)
+    send_update({"sessionUpdate": "tool_call_update", "toolCallId": "conflicting", "kind": "read", "status": "completed"})
+    send_update({"sessionUpdate": "tool_call_update", "toolCallId": "conflicting", "status": "failed"})
     send_update({"sessionUpdate": "tool_call", "toolCallId": "second", "kind": "read"})
     send_update({"sessionUpdate": "tool_call_update", "toolCallId": "second", "status": "failed"})
 
