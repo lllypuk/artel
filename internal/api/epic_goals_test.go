@@ -61,10 +61,10 @@ func configureResearchAPIHandler(t *testing.T, f *workAPI, projectID string, acp
 
 func configureResearchAPIHandlerWithMode(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error) {
 	t.Helper()
-	configureResearchAPIHandlerWithPaths(t, f, projectID, acpLoaded, research, probe, local.Paths{DataDir: filepath.Dir(f.path)})
+	configureResearchAPIHandlerWithPaths(t, f, projectID, acpLoaded, research, probe, local.Paths{DataDir: filepath.Dir(f.path)}, "/usr/bin/true")
 }
 
-func configureResearchAPIHandlerWithPaths(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error, paths local.Paths) {
+func configureResearchAPIHandlerWithPaths(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error, paths local.Paths, cli string) {
 	t.Helper()
 	instance, err := f.store.RequestInstance(t.Context())
 	if err != nil {
@@ -75,7 +75,7 @@ func configureResearchAPIHandlerWithPaths(t *testing.T, f *workAPI, projectID st
 		coordHome := t.TempDir()
 		devHome := t.TempDir()
 		cfg = acp.Config{
-			Artelctl: "/usr/bin/true",
+			Artelctl: cli,
 			Projects: map[string]acp.Project{
 				projectID: {
 					Research:    research,
@@ -104,7 +104,7 @@ func TestEpicGoalResearchRejectsProjectOverlappingOwnerPath(t *testing.T) {
 	configureResearchAPIHandlerWithPaths(t, &f, project, true, &acp.ResearchConfig{Mode: acp.ResearchLandlock}, func() error {
 		probes.Add(1)
 		return nil
-	}, paths)
+	}, paths, "/usr/bin/true")
 	goals := "/acp/v1/projects/" + project + "/epic-goals"
 	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goals, uuid.NewV4().String(), map[string]string{"brief": "Protected owner path"}, 200))
 	f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research", uuid.NewV4().String(), map[string]int{"expected_version": 0}, 409)
@@ -134,18 +134,36 @@ func TestEpicGoalResearchHTTPNativeDefault(t *testing.T) {
 	if err := local.WritePrivateFile(policy, []byte("synthetic research policy"), false); err != nil {
 		t.Fatal(err)
 	}
-	configureResearchAPIHandlerWithMode(t, &f, project, true, &acp.ResearchConfig{
+	cli := filepath.Join(root, "build", "bin", "artelctl")
+	if err := os.MkdirAll(filepath.Dir(cli), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G306,G703 -- Executable test fixture in a temporary project.
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 42\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	paths := local.Paths{DataDir: filepath.Dir(f.path)}
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, &acp.ResearchConfig{
 		TrustedAdapter: true,
 		Profile:        &acp.Profile{Command: []string{"/usr/bin/python3"}, Home: home, Model: "fake-model"},
 		SandboxOption:  &acp.Option{ID: "mode", Value: "native-safe"},
 		PolicyFile:     policy,
-	}, landlockUnavailable)
+	}, landlockUnavailable, paths, cli)
 	goals := "/acp/v1/projects/" + project + "/epic-goals"
 	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goals, uuid.NewV4().String(), map[string]string{"brief": "Native enqueue"}, 200))
 	attempt := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research",
 		uuid.NewV4().String(), map[string]int{"expected_version": 0}, 200))
 	if attempt.State != domain.EpicResearchQueued || attempt.BaseSHA != head || probes.Load() != 0 {
 		t.Fatalf("native enqueue depended on Landlock: %+v, probes=%d", attempt, probes.Load())
+	}
+
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, &acp.ResearchConfig{Mode: acp.ResearchLandlock},
+		func() error { probes.Add(1); return nil }, paths, cli)
+	goal = workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goals, uuid.NewV4().String(), map[string]string{"brief": "Landlock enqueue"}, 200))
+	attempt = workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research",
+		uuid.NewV4().String(), map[string]int{"expected_version": 0}, 200))
+	if attempt.State != domain.EpicResearchQueued || attempt.BaseSHA != head || probes.Load() != 1 {
+		t.Fatalf("unexpected Landlock enqueue: %+v, probes=%d", attempt, probes.Load())
 	}
 }
 

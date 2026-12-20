@@ -272,11 +272,10 @@ func (r *ProjectReadiness) checkResearchCoordinator(proj acp.Project, projectRoo
 	return path, nil
 }
 
-// CheckResearchProjectPaths applies the same protected roots before enqueue
-// and when revalidating a claim. This check is independent of the mode.
+// CheckResearchProjectPaths protects private state and managed worktrees
+// before enqueue and when revalidating a claim in either mode.
 func (r *ProjectReadiness) CheckResearchProjectPaths(projectRoot, repoCommonDir string) error {
 	protected := ResearchPrivateDeniedPaths(r.paths, r.instance, r.config)
-	protected = append(protected, WorkspaceForbiddenRoots(r.paths, r.instance, r.config)...)
 	if r.paths.DataDir != "" {
 		protected = append(protected, r.paths.DataDir+".worktrees")
 	}
