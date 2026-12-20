@@ -346,6 +346,15 @@ func TestEpicResearchQueueLiveNativeAdapter(t *testing.T) {
 		{mode: "native-legacy-ambiguous-setup", reason: "research_policy_unconfirmed"},
 		{mode: "native-legacy-transfer-at-gate", reason: "research_policy_lost"},
 		{mode: "native-legacy-transfer-after-prompt", reason: "research_policy_lost", prompts: 1},
+		{mode: "native-legacy-transfer-on-setup", reason: "research_policy_unconfirmed"},
+		{mode: "native-legacy-no-mode", prompts: 1},
+		{mode: "native-split-stable", prompts: 1},
+		{mode: "native-split-configured", prompts: 1},
+		{mode: "native-split-configured-reset", reason: "research_policy_lost"},
+		{mode: "native-split-reset-on-setup", reason: "research_policy_unconfirmed"},
+		{mode: "native-split-reset-at-gate", reason: "research_policy_lost"},
+		{mode: "native-split-reset-after-prompt", reason: "research_policy_lost", prompts: 1},
+		{mode: "native-split-legacy-reset", reason: "research_policy_lost", prompts: 1},
 		{mode: "native-policy-changed", reason: "research_policy_changed"},
 		{mode: "native-config-timeout", reason: "research_timeout"},
 		{mode: "native-unconfirmed", reason: "research_policy_unconfirmed"},
@@ -360,8 +369,11 @@ func TestEpicResearchQueueLiveNativeAdapter(t *testing.T) {
 			}
 			project := rq.cfg.Projects[rq.project.ID]
 			native := newNativeResearchFixture(t, tt.mode)
-			if strings.HasPrefix(tt.mode, "native-legacy-") {
+			if strings.HasPrefix(tt.mode, "native-legacy-") || strings.HasPrefix(tt.mode, "native-split-") {
 				native.SandboxOption.ID = "permission"
+			}
+			if strings.HasPrefix(tt.mode, "native-split-configured") {
+				native.Profile.Options = []acp.Option{{ID: "other-mode", Value: "review"}}
 			}
 			project.Research = native
 			rq.cfg.Projects[rq.project.ID] = project

@@ -409,6 +409,9 @@ func (c *rpc) configure(s session, p Profile) error {
 		return err
 	}
 	if c.research != nil {
+		if err := c.research.startModeTracking(s.Options); err != nil {
+			return err
+		}
 		p.Options = slices.Clone(p.Options)
 		p.Options = append(p.Options, *c.research.sandbox)
 	}
@@ -420,12 +423,9 @@ func (c *rpc) configure(s session, p Profile) error {
 		if !s.matches(want, false) {
 			return fmt.Errorf("configured %s value is unavailable", want.label)
 		}
-		var updated session
-		if err := c.call("session/set_config_option", object{"sessionId": s.ID, "configId": want.id, "value": want.value}, &updated); err != nil {
+		updated, err := c.setConfigOption(s.ID, want)
+		if err != nil {
 			return err
-		}
-		if c.research != nil && !validStrictSessionFrameJSON(c.rawFrame) {
-			return ErrResearchPolicyUnconfirmed
 		}
 		s.Options = updated.Options
 		updatedModelID, err := resolveModelOptionID(s.Options)
@@ -444,9 +444,22 @@ func (c *rpc) configure(s session, p Profile) error {
 	if c.research != nil {
 		c.research.desired = desired
 		c.research.modelID = modelID
-		return c.research.confirmMode(s.Options)
 	}
 	return nil
+}
+
+func (c *rpc) setConfigOption(sessionID string, want desiredOption) (session, error) {
+	if c.research != nil && want.id == c.research.mode.id {
+		c.research.requestedMode = want.value
+	}
+	var updated session
+	if err := c.call("session/set_config_option", object{"sessionId": sessionID, "configId": want.id, "value": want.value}, &updated); err != nil {
+		return session{}, err
+	}
+	if c.research != nil && (!validStrictSessionFrameJSON(c.rawFrame) || !c.research.confirmModeResponse(updated.Options)) {
+		return session{}, ErrResearchPolicyUnconfirmed
+	}
+	return updated, nil
 }
 
 type Turn struct {

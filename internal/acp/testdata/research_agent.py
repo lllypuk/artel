@@ -18,10 +18,12 @@ model_value = "other"
 level_value = "low"
 session_id = ""
 legacy_mode = mode.startswith("native-legacy-")
-policy_id = "permission" if legacy_mode else "mode"
+split_mode = mode.startswith("native-split-")
+policy_id = "permission" if legacy_mode or split_mode else "mode"
 default_policy = "write" if legacy_mode else "native-default"
 policy_value = default_policy
 mode_transferred = False
+other_mode = "read"
 
 
 def send(data):
@@ -53,16 +55,17 @@ def options():
             "currentValue": policy_value,
             "options": [{"value": default_policy}, {"value": "native-safe"}],
         }
-        if legacy_mode and not mode_transferred and mode != "native-legacy-ambiguous":
+        if legacy_mode and not mode_transferred and mode not in ("native-legacy-ambiguous", "native-legacy-no-mode"):
             policy["category"] = "mode"
         result.append(policy)
-    if mode in ("native-legacy-ambiguous", "native-legacy-ambiguous-setup") or mode_transferred:
+    if mode == "native-legacy-ambiguous-setup" or mode_transferred or split_mode:
+        current = other_mode if split_mode else "write" if mode_transferred else "native-safe"
         result.append({
             "id": "other-mode",
             "category": "mode",
             "type": "select",
-            "currentValue": "write" if mode_transferred else "native-safe",
-            "options": [{"value": "write" if mode_transferred else "native-safe"}],
+            "currentValue": current,
+            "options": [{"value": value} for value in ("read", "review", "write", "native-safe")],
         })
     return result
 
@@ -77,6 +80,16 @@ def publish_policy():
         "params": {
             "sessionId": session_id,
             "update": update,
+        },
+    })
+
+
+def publish_legacy_mode(value):
+    send({
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {"sessionUpdate": "current_mode_update", "currentModeId": value},
         },
     })
 
@@ -361,12 +374,22 @@ for raw in sys.stdin:
             model_value = params["value"]
         elif params["configId"] == "reasoning_effort":
             level_value = params["value"]
+        elif split_mode and params["configId"] == "other-mode":
+            other_mode = params["value"]
+            publish_legacy_mode(other_mode)
+            if mode == "native-split-configured-reset":
+                other_mode = "read"
+            publish_policy()
         elif params["configId"] == policy_id and mode != "native-unconfirmed":
             policy_value = params["value"]
             if mode == "native-config-timeout":
                 continue
             if mode == "native-policy-changed":
                 Path(os.environ["HOME"], "policy.toml").write_text("changed fixture policy", encoding="utf-8")
+            if mode == "native-legacy-transfer-on-setup":
+                mode_transferred = True
+            if mode == "native-split-reset-on-setup":
+                other_mode = "write"
         send({"id": rid, "result": {"configOptions": options()}})
         if params["configId"] == policy_id and mode.endswith("-at-gate"):
             with socket.socket(socket.AF_UNIX) as barrier:
@@ -375,6 +398,11 @@ for raw in sys.stdin:
                     sys.exit(1)
                 if mode == "native-legacy-transfer-at-gate":
                     mode_transferred = True
+                    publish_policy()
+                elif mode == "native-split-reset-at-gate":
+                    other_mode = "write"
+                    publish_policy()
+                    other_mode = "read"
                     publish_policy()
                 else:
                     policy_value = default_policy
@@ -424,6 +452,14 @@ for raw in sys.stdin:
             elif mode == "native-legacy-transfer-after-prompt":
                 mode_transferred = True
                 publish_policy()
+            elif mode == "native-split-reset-after-prompt":
+                other_mode = "write"
+                publish_policy()
+            elif mode == "native-split-legacy-reset":
+                publish_legacy_mode("write")
+            elif mode in ("native-split-stable", "native-split-configured"):
+                publish_policy()
+                publish_legacy_mode(other_mode)
             send({"id": rid, "result": {"stopReason": "end_turn"}})
         elif mode == "ok":
             sample = Path("a.txt").read_text(encoding="utf-8").strip() if Path("a.txt").exists() else ""

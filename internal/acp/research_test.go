@@ -213,9 +213,10 @@ func TestRunResearchPreservesArgvZeroWithCanonicalExecutable(t *testing.T) {
 
 func TestResearchUpdateRouting(t *testing.T) {
 	x := &researchExchange{
-		desired:       []desiredOption{{id: "permission", value: "safe"}},
-		sandbox:       &Option{ID: "permission", Value: "safe"},
-		confirmedMode: "safe",
+		desired:      []desiredOption{{id: "permission", value: "safe"}},
+		sandbox:      &Option{ID: "permission", Value: "safe"},
+		trackingMode: true,
+		mode:         researchModeSelection{id: "permission", category: "mode", value: "safe"},
 	}
 	for _, tt := range []struct {
 		name string

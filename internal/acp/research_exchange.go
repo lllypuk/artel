@@ -18,8 +18,15 @@ type researchExchange struct {
 	sandbox       *Option
 	desired       []desiredOption
 	modelID       string
-	confirmedMode string
-	modeCategory  bool
+	trackingMode  bool
+	mode          researchModeSelection
+	requestedMode string
+}
+
+type researchModeSelection struct {
+	id       string
+	category string
+	value    string
 }
 
 func newResearchExchange(ctx context.Context, scanner *bufio.Scanner, sandbox *Option, stop func()) *researchExchange {
@@ -153,7 +160,7 @@ func researchFields(raw []byte, keys map[string]string) (map[string]json.RawMess
 }
 
 func (x *researchExchange) checkUpdate(f frame, sessionID string) error {
-	if len(x.desired) == 0 || f.Method != "session/update" {
+	if !x.trackingMode || f.Method != "session/update" {
 		return nil
 	}
 	params, ok := researchFields(f.Params, researchParamsKeys)
@@ -174,11 +181,12 @@ func (x *researchExchange) checkUpdate(f frame, sessionID string) error {
 		var options []option
 		raw := update["configOptions"]
 		if len(f.ID) != 0 || !validStrictFrameJSON(raw, jsonCtxConfigOptionsArray) ||
-			json.Unmarshal(raw, &options) != nil || !x.matches(options) {
+			json.Unmarshal(raw, &options) != nil || !x.checkModeUpdate(options) ||
+			(len(x.desired) != 0 && !x.matches(options)) {
 			return ErrResearchPolicyLost
 		}
 	case "current_mode_update":
-		if len(f.ID) != 0 || x.confirmedMode == "" || researchString(update["currentModeId"]) != x.confirmedMode {
+		if len(f.ID) != 0 || !x.checkModeValue(researchString(update["currentModeId"])) {
 			return ErrResearchPolicyLost
 		}
 	}
@@ -193,36 +201,72 @@ func researchString(raw json.RawMessage) string {
 	return value
 }
 
-// A legacy mode update carries a value without an option ID. It confirms the
-// sandbox only when the option matches the sandbox and is the only mode.
-func (x *researchExchange) confirmMode(options []option) error {
-	for _, opt := range options {
-		if opt.ID != x.sandbox.ID || (opt.Category != "mode" && opt.ID != "mode") {
-			continue
-		}
-		mode, ok := x.sandboxMode(options)
-		if !ok {
-			return ErrResearchPolicyUnconfirmed
-		}
-		x.confirmedMode = x.sandbox.Value
-		x.modeCategory = mode.Category == "mode"
-		break
+func (x *researchExchange) startModeTracking(options []option) error {
+	mode, ok := selectResearchMode(options)
+	if !ok {
+		return ErrResearchPolicyUnconfirmed
 	}
+	x.mode = mode
+	x.trackingMode = true
 	return nil
 }
 
-func (x *researchExchange) sandboxMode(options []option) (option, bool) {
-	var mode option
+// The semantic mode is independent of the named sandbox option. A missing
+// mode is valid, but adding or removing it later changes the session contract.
+func selectResearchMode(options []option) (researchModeSelection, bool) {
+	var mode researchModeSelection
 	for _, opt := range options {
 		if opt.Category != "mode" && opt.ID != "mode" {
 			continue
 		}
-		if opt.ID != x.sandbox.ID || mode.ID != "" {
-			return option{}, false
+		value, ok := opt.Current.(string)
+		if mode.id != "" || opt.ID == "" || !ok || value == "" {
+			return researchModeSelection{}, false
 		}
-		mode = opt
+		if !(session{Options: options}).matches(desiredOption{id: opt.ID, value: value}, true) {
+			return researchModeSelection{}, false
+		}
+		mode = researchModeSelection{id: opt.ID, category: opt.Category, value: value}
 	}
-	return mode, mode.ID != ""
+	return mode, true
+}
+
+func (x *researchExchange) confirmModeResponse(options []option) bool {
+	mode, ok := selectResearchMode(options)
+	expected := x.mode
+	if x.requestedMode != "" {
+		expected.value = x.requestedMode
+	}
+	if !ok || mode != expected {
+		return false
+	}
+	x.mode = mode
+	x.requestedMode = ""
+	return true
+}
+
+func (x *researchExchange) checkModeUpdate(options []option) bool {
+	mode, ok := selectResearchMode(options)
+	if !ok || mode.id != x.mode.id || mode.category != x.mode.category {
+		return false
+	}
+	return mode.id == "" || x.checkModeValue(mode.value)
+}
+
+// An adapter may notify the client of the requested value before the response.
+// Once observed, a subsequent return to the previous value is a reset.
+func (x *researchExchange) checkModeValue(value string) bool {
+	if value == "" || x.mode.id == "" {
+		return false
+	}
+	if value == x.mode.value {
+		return true
+	}
+	if value != x.requestedMode {
+		return false
+	}
+	x.mode.value = value
+	return true
 }
 
 func (x *researchExchange) matches(options []option) bool {
@@ -235,10 +279,6 @@ func (x *researchExchange) matches(options []option) bool {
 		if !s.matches(want, true) {
 			return false
 		}
-	}
-	if x.confirmedMode != "" {
-		mode, ok := x.sandboxMode(options)
-		return ok && (!x.modeCategory || mode.Category == "mode")
 	}
 	return true
 }
