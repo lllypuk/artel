@@ -26,51 +26,49 @@ and CLI and execute the marked examples below against private temporary paths.
 
 ## GitLab CI
 
-The pipeline runs for merge requests and pushes to `main`. When `main` is the
-source of an open MR, its push is checked by the MR pipeline. A parent job
-compares the whole MR diff against the MR diff base, including deleted paths
-and both names of renamed files. For `main` it compares against the previous
-tip. If the base cannot be verified, all risk checks run. Jobs use untagged
-Linux amd64 Docker runners.
+A single job runs for merge requests and pushes to `main`. When `main` is the
+source of an open MR, its push is checked by the MR pipeline. The job checks
+formatting, Python tests and documentation links, and runs the standard-library
+Go tests in `internal/domain` and `internal/local` with `GOPROXY=off`. Run the same
+checks with `bash scripts/gitlab-check` using Go 1.27.5, Python 3, Git and make.
+The documentation CLI smoke runs as part of the full local checks.
 
-| Change | Checks |
-| --- | --- |
-| Documentation-only MR | Document links and plan references |
-| Other MR or integration push on `main` | Formatting, lint, command builds, Python contracts and cacheable Go tests |
-| Execution, recovery, storage or permission code | Also run the applicable targeted race tests |
-| Research isolation, its dependencies or VM CI | Also build test binaries and require both research VM boots |
+## Local verification before a GitLab MR
 
-The Go job has 45 minutes. It runs from a temporary source copy as an
-unprivileged user and verifies the SHA-256 digest of the official golangci-lint
-2.16.0 archive. The Go module, build and lint caches have distinct keys for
-each MR, protected `main` and unprotected `main`. Keep GitLab's protected
-cache separation so unprotected jobs cannot write the protected cache.
-The host runs ordinary ACP and app tests and filters the exact system research
-names from their two research test files. Those selections run in the VM for
-isolation changes.
-
-To run the ordinary Go checks locally, use an unprivileged account with Go
-1.27.5, Python 3, Git, a C compiler and golangci-lint 2.16.0 available.
-`GOLANGCI_LINT` can select a privately installed binary.
+From the repository, check out the exact committed revision you intend to
+submit and make sure the intended main base is available locally. Run this
+command before opening the MR, substituting the intended main ref or commit
+when it differs from `origin/main`.
 
 ```sh
-CGO_ENABLED=1 GOTOOLCHAIN=local GOWORK=off GOFLAGS=-buildvcs=false bash .gitlab/ci/go
+bash scripts/pre-mr origin/main
 ```
 
-For the VM, the Go job verifies modules, compiles two static Linux amd64 test
-binaries and passes them with the fixtures as an artifact of the same
-pipeline. The job reuses the GitHub CI Dockerfile and verified kernel.
-GitLab's guest init runs the binaries directly. The runner must allow the
-110-minute job and already support `docker:29-dind` with client certificates
-at `/certs/client`. The Docker client sends the build context to
-`tcp://docker:2376` over TLS.
+The command requires a clean working tree, pins HEAD and the resolved base,
+and checks the tree and HEAD again after verification steps. It runs
+`go mod verify` and `make check`. A diff that touches research isolation,
+its dependencies, CI or the validation scripts also requires both research
+VM boots. Deletions and either side of a rename count. If the base is missing
+or the diff cannot be verified, both boots are required.
 
-QEMU runs under TCG with two virtual CPUs and 4 GiB of guest RAM. The first
-boot requires Landlock ABI 9 or later and a PASS for each selected ACP and app
-research test. The second disables Landlock and requires both named tests
-that prove refusal before adapter startup. The boots have 52 and 15 minutes
-respectively, and both require their own success marker and QEMU exit status.
-Full acceptance remains `make check`.
+To run just module verification and both boots on a clean HEAD, use this
+command.
+
+```sh
+bash scripts/pre-mr --vm-only
+```
+
+The VM checks require Linux amd64, rootless Podman with crun, read/write access
+to `/dev/kvm` and `readelf`. On the host the command builds two static test
+binaries and packages the fixtures. Podman reuses the GitHub CI Dockerfile
+and its verified kernel with `--http-proxy=false --layers`. QEMU uses KVM
+with the host CPU and runs without a network or elevated capabilities.
+
+The first boot requires Landlock ABI 9 or later and a PASS for each selected
+ACP and app research test. The second disables Landlock and requires the two
+named tests that prove refusal before adapter startup. Both boots require a
+successful log capture, their own single success marker and the expected
+QEMU exit status.
 
 ## Isolated CLI example
 

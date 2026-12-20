@@ -6,26 +6,12 @@ workflow:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
     - when: never
 
-variables:
-  GIT_STRATEGY: clone
-
-matrix:
-  stage: build
-  image: alpine:3.23
-  variables:
-    GIT_DEPTH: "0"
-  before_script:
-    - apk add --no-cache bash git
-  script:
-    - bash .gitlab/ci/matrix > build-ci.yml
-  artifacts:
-    paths:
-      - build-ci.yml
-
 checks:
-  stage: test
-  trigger:
-    include:
-      - artifact: build-ci.yml
-        job: matrix
-    strategy: mirror
+  image: golang:1.27.5
+  variables:
+    GOTOOLCHAIN: local
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends python3
+  script:
+    - bash scripts/gitlab-check
