@@ -617,7 +617,7 @@ epic_goal decide --goal "$RESEARCH_GOAL" --expected-version 2 --decision approve
 | `superseded` | Goal version or decision changed before prompt or before acceptance (`goal_version_changed`, `goal_decision_changed`) | Work with the current version; an already accepted manual `propose` takes precedence and late model output never overwrites it |
 | `unknown` | Run interrupted after `BeforePrompt` authorization without proof of delivery or outcome (`daemon_restart_outcome_unknown`) | Inspect `epic_goal show`; blind re-enqueue on the same version is blocked (`409`). Submit manually via `epic_goal propose` if needed |
 
-No outcome triggers an automatic paid retry. If descendant reaping cannot be confirmed (`acp.ErrCleanupPending`), the slot is **not** released, `CleanupLock` protection is preserved, and unsafe scheduling halts until restart recovery confirms cleanup. See [Safe isolated research turn (2B and 2C)](architecture/epic-research.md) for OS isolation internals and [plan 2C](plans/20261220-epic-research-queue.md) for current acceptance status (final `pre-mr`, `revmux`, and owner live acceptance are still pending).
+No outcome triggers an automatic paid retry. If descendant reaping cannot be confirmed (`acp.ErrCleanupPending`), the slot is **not** released, `CleanupLock` protection is preserved, and unsafe scheduling halts until restart recovery confirms cleanup. See [Safe isolated research turn (2B and 2C)](architecture/epic-research.md) for OS isolation internals and [plan 2C](plans/completed/20261220-epic-research-queue.md) for the results of `pre-mr` and `revmux` in the local branch. Owner acceptance with a live adapter is pending.
 
 ### Epic decision channel between requests of one epic (Epic 15)
 
