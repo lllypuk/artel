@@ -61,11 +61,15 @@ func configureResearchAPIHandler(t *testing.T, f *workAPI, projectID string, acp
 
 func configureResearchAPIHandlerWithMode(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error) {
 	t.Helper()
+	configureResearchAPIHandlerWithPaths(t, f, projectID, acpLoaded, research, probe, local.Paths{DataDir: filepath.Dir(f.path)})
+}
+
+func configureResearchAPIHandlerWithPaths(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error, paths local.Paths) {
+	t.Helper()
 	instance, err := f.store.RequestInstance(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	paths := local.Paths{DataDir: filepath.Dir(f.path)}
 	var cfg acp.Config
 	if acpLoaded {
 		coordHome := t.TempDir()
@@ -88,6 +92,26 @@ func configureResearchAPIHandlerWithMode(t *testing.T, f *workAPI, projectID str
 		WithProjectReadiness(readiness),
 		WithResearchIsolationProbe(probe),
 	))
+}
+
+func TestEpicGoalResearchRejectsProjectOverlappingOwnerPath(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: uuid.NewV4().String()}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	project, root, _ := gitEventProject(t, f.store)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(root, "synthetic-owner.token")}
+	var probes atomic.Int32
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, &acp.ResearchConfig{Mode: acp.ResearchLandlock}, func() error {
+		probes.Add(1)
+		return nil
+	}, paths)
+	goals := "/acp/v1/projects/" + project + "/epic-goals"
+	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goals, uuid.NewV4().String(), map[string]string{"brief": "Protected owner path"}, 200))
+	f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research", uuid.NewV4().String(), map[string]int{"expected_version": 0}, 409)
+	view, err := f.store.ReadEpicGoal(t.Context(), project, goal.ID)
+	if err != nil || view.Research != nil || probes.Load() != 0 {
+		t.Fatalf("unsafe project reached isolation preflight or enqueue: %+v, %v, probes=%d", view.Research, err, probes.Load())
+	}
 }
 
 func TestEpicGoalResearchHTTPNativeDefault(t *testing.T) {

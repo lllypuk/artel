@@ -21,6 +21,7 @@ legacy_mode = mode.startswith("native-legacy-")
 policy_id = "permission" if legacy_mode else "mode"
 default_policy = "write" if legacy_mode else "native-default"
 policy_value = default_policy
+mode_transferred = False
 
 
 def send(data):
@@ -52,22 +53,22 @@ def options():
             "currentValue": policy_value,
             "options": [{"value": default_policy}, {"value": "native-safe"}],
         }
-        if legacy_mode:
+        if legacy_mode and not mode_transferred and mode != "native-legacy-ambiguous":
             policy["category"] = "mode"
         result.append(policy)
-    if mode == "native-legacy-ambiguous":
+    if mode in ("native-legacy-ambiguous", "native-legacy-ambiguous-setup") or mode_transferred:
         result.append({
             "id": "other-mode",
             "category": "mode",
             "type": "select",
-            "currentValue": "native-safe",
-            "options": [{"value": "native-safe"}],
+            "currentValue": "write" if mode_transferred else "native-safe",
+            "options": [{"value": "write" if mode_transferred else "native-safe"}],
         })
     return result
 
 
 def publish_policy():
-    if legacy_mode:
+    if legacy_mode and not mode_transferred:
         update = {"sessionUpdate": "current_mode_update", "currentModeId": policy_value}
     else:
         update = {"sessionUpdate": "config_option_update", "configOptions": options()}
@@ -362,23 +363,34 @@ for raw in sys.stdin:
             level_value = params["value"]
         elif params["configId"] == policy_id and mode != "native-unconfirmed":
             policy_value = params["value"]
+            if mode == "native-config-timeout":
+                continue
+            if mode == "native-policy-changed":
+                Path(os.environ["HOME"], "policy.toml").write_text("changed fixture policy", encoding="utf-8")
         send({"id": rid, "result": {"configOptions": options()}})
-        if params["configId"] == policy_id and mode in ("native-reset-at-gate", "native-legacy-reset-at-gate"):
+        if params["configId"] == policy_id and mode.endswith("-at-gate"):
             with socket.socket(socket.AF_UNIX) as barrier:
                 barrier.connect(sys.argv[2])
                 if barrier.recv(1) != b"g":
                     sys.exit(1)
-                policy_value = default_policy
-                publish_policy()
-                policy_value = "native-safe"
-                publish_policy()
+                if mode == "native-legacy-transfer-at-gate":
+                    mode_transferred = True
+                    publish_policy()
+                else:
+                    policy_value = default_policy
+                    publish_policy()
+                    policy_value = "native-safe"
+                    publish_policy()
                 for unexpected in sys.stdin:
                     if json.loads(unexpected).get("method") == "session/prompt":
                         Path(os.environ["HOME"], "prompts").write_text("unexpected\n", encoding="utf-8")
                 sys.exit(0)
     elif method == "session/prompt":
         prompt_text = params["prompt"][0]["text"]
-        if mode.startswith("native-"):
+        if mode in ("argv-zero", "native-argv-zero"):
+            emit_chunk(session_id, sys.orig_argv[0])
+            send({"id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode.startswith("native-"):
             home = Path(os.environ["HOME"])
             with (home / "prompts").open("a", encoding="utf-8") as log:
                 log.write("prompt\n")
@@ -386,6 +398,18 @@ for raw in sys.stdin:
                 sys.exit(2)
             if mode == "native-dirty":
                 Path("unexpected-write.txt").write_text("fixture only\n", encoding="utf-8")
+            if mode == "native-ok":
+                send({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "fixture",
+                            "rawOutput": {"Foo": "one", "foo": "two"},
+                        },
+                    },
+                })
             emit_chunk(session_id, json.dumps({
                 "goal": "Native research fixture",
                 "boundaries": ["Local files"],
@@ -396,6 +420,9 @@ for raw in sys.stdin:
                 policy_value = default_policy
                 publish_policy()
             elif mode in ("native-legacy-unchanged", "native-legacy-ambiguous"):
+                publish_policy()
+            elif mode == "native-legacy-transfer-after-prompt":
+                mode_transferred = True
                 publish_policy()
             send({"id": rid, "result": {"stopReason": "end_turn"}})
         elif mode == "ok":

@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -192,6 +193,79 @@ func TestEpicResearchQueuePolicyChangesBeforeLaunch(t *testing.T) {
 	}
 }
 
+func TestEpicResearchQueueV30PolicyAndProtectedRoot(t *testing.T) {
+	for _, mode := range []acp.ResearchMode{acp.ResearchLandlock, acp.ResearchNative} {
+		for _, overlap := range []bool{false, true} {
+			name := string(mode)
+			if overlap {
+				name += "-owner-path-overlap"
+			}
+			t.Run(name, func(t *testing.T) {
+				rq := newResearchQueueFixture(t, 10)
+				if mode == acp.ResearchNative {
+					project := rq.cfg.Projects[rq.project.ID]
+					project.Research = newNativeResearchFixture(t, "unused")
+					rq.cfg.Projects[rq.project.ID] = project
+				}
+				goal := rq.createBrief("Check a migrated research attempt")
+				attempt := rq.enqueueResearch(goal.ID, 0)
+				eraseResearchBinding(t, rq.f.path, attempt.AttemptID)
+				if overlap {
+					// The token destination changed after the attempt was queued.
+					rq.tokenFile = filepath.Join(rq.project.RootPath, "synthetic-owner.token")
+				}
+				assertLegacyResearchLaunch(t, rq, goal.ID, mode, overlap)
+			})
+		}
+	}
+}
+
+func eraseResearchBinding(t *testing.T, path, attemptID string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	// Match the empty fields that migration from v30 assigns to an existing row.
+	if _, err := db.ExecContext(t.Context(), `
+		UPDATE epic_research_attempts SET profile_fingerprint='', research_mode='' WHERE operation_id=?`,
+		attemptID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertLegacyResearchLaunch(t *testing.T, rq *researchQueueFixture, goalID string, mode acp.ResearchMode, overlap bool) {
+	t.Helper()
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+	var launches atomic.Int32
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		launches.Add(1)
+		if err := turn.BeforePrompt("v30-test", acp.SessionInfo{}); err != nil {
+			return acp.ResearchTurnResult{}, err
+		}
+		return acp.ResearchTurnResult{Output: validProposalJSON("Inspect fixture", "test")}, nil
+	}))
+	stop := rq.startWorkers()
+	state := domain.EpicResearchFailed
+	reason := "research_policy_changed"
+	var launchCount int32
+	if overlap {
+		reason = "project_path_unsafe"
+	} else if mode == acp.ResearchLandlock {
+		state = domain.EpicResearchProposed
+		reason = ""
+		launchCount = 1
+	}
+	view := rq.waitResearchState(goalID, state)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if view.Research.ReasonCode != reason || launches.Load() != launchCount {
+		t.Fatalf("unexpected v30 outcome: %+v, launches=%d", view.Research, launches.Load())
+	}
+}
+
 func newNativeResearchFixture(t *testing.T, mode string) *acp.ResearchConfig {
 	t.Helper()
 	home := filepath.Join(t.TempDir(), "home")
@@ -210,6 +284,51 @@ func newNativeResearchFixture(t *testing.T, mode string) *acp.ResearchConfig {
 	}
 }
 
+func TestEpicResearchNativePreflightProtectedPaths(t *testing.T) {
+	for _, name := range []string{"shared-review-binary", "protected-home", "linked-policy", "non-executable"} {
+		t.Run(name, func(t *testing.T) {
+			rq := newResearchQueueFixture(t, 10)
+			project := rq.cfg.Projects[rq.project.ID]
+			profile := newNativeResearchFixture(t, "unused")
+			project.Research = profile
+			project.Review = &acp.ReviewConfig{AgyBin: profile.Profile.Command[0]}
+			wantError := name != "shared-review-binary"
+			switch name {
+			case "protected-home":
+				project.Review.AgyBin = filepath.Join(profile.Profile.Home, "review-adapter")
+			case "linked-policy":
+				// A second reference to a temporary dummy file must not be read as policy.
+				source := filepath.Join(profile.Profile.Home, "dummy-private-file")
+				if err := os.Link(profile.PolicyFile, source); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := local.ReadPrivateFile(source); err != nil {
+					t.Fatalf("ordinary private reader changed behavior: %v", err)
+				}
+			case "non-executable":
+				path := filepath.Join(t.TempDir(), "fixture")
+				perm := os.FileMode(0o600)
+				if os.Geteuid() != 0 {
+					// The owner cannot execute this file even though an execute bit is set.
+					perm = 0o601
+				}
+				// #nosec G306,G703 -- Synthetic permissions fixture owned by the test.
+				if err := os.WriteFile(path, []byte("fixture"), perm); err != nil {
+					t.Fatal(err)
+				}
+				profile.Profile.Command[0] = path
+			}
+			rq.cfg.Projects[rq.project.ID] = project
+			paths := local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile}
+			readiness := app.NewProjectReadiness(rq.f.s, paths, "", true, rq.cfg)
+			binding, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, rq.commonDir, "")
+			if (err != nil) != wantError || (!wantError && binding.Mode != string(acp.ResearchNative)) {
+				t.Fatalf("unexpected preflight result: %v, %v", binding, err)
+			}
+		})
+	}
+}
+
 func TestEpicResearchQueueLiveNativeAdapter(t *testing.T) {
 	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return acp.ErrIsolationUnavailable }))
 	for _, tt := range []struct {
@@ -224,6 +343,11 @@ func TestEpicResearchQueueLiveNativeAdapter(t *testing.T) {
 		{mode: "native-legacy-reset-after-prompt", reason: "research_policy_lost", prompts: 1},
 		{mode: "native-legacy-unchanged", prompts: 1},
 		{mode: "native-legacy-ambiguous", reason: "research_policy_lost", prompts: 1},
+		{mode: "native-legacy-ambiguous-setup", reason: "research_policy_unconfirmed"},
+		{mode: "native-legacy-transfer-at-gate", reason: "research_policy_lost"},
+		{mode: "native-legacy-transfer-after-prompt", reason: "research_policy_lost", prompts: 1},
+		{mode: "native-policy-changed", reason: "research_policy_changed"},
+		{mode: "native-config-timeout", reason: "research_timeout"},
 		{mode: "native-unconfirmed", reason: "research_policy_unconfirmed"},
 		{mode: "native-auth-refused", reason: "research_session_refused"},
 		{mode: "native-dirty", reason: "research_verification_failed", prompts: 1},
@@ -231,6 +355,9 @@ func TestEpicResearchQueueLiveNativeAdapter(t *testing.T) {
 	} {
 		t.Run(tt.mode, func(t *testing.T) {
 			rq := newResearchQueueFixture(t, 10)
+			if tt.mode == "native-config-timeout" {
+				rq.cfg.TurnTimeoutSeconds = 2
+			}
 			project := rq.cfg.Projects[rq.project.ID]
 			native := newNativeResearchFixture(t, tt.mode)
 			if strings.HasPrefix(tt.mode, "native-legacy-") {
@@ -244,7 +371,7 @@ func TestEpicResearchQueueLiveNativeAdapter(t *testing.T) {
 			}
 			native.Profile.Command = []string{"/usr/bin/python3", script, tt.mode}
 			var gateStopped <-chan struct{}
-			if strings.HasSuffix(tt.mode, "-reset-at-gate") {
+			if strings.HasSuffix(tt.mode, "-at-gate") {
 				gateStopped = holdNativeResearchAfterCommit(t, native)
 			}
 			if tt.mode == "native-cleanup" {

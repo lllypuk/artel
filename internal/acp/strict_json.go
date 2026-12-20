@@ -166,8 +166,7 @@ func validStrictSessionFrameJSON(raw []byte) bool {
 	return validStrictFrameJSON(raw, jsonCtxFrame)
 }
 
-// validStrictFrameJSON checks the original response for ambiguity lost by
-// encoding/json. Only the missing-model recovery decision uses this check.
+// validStrictFrameJSON checks wire data for ambiguity lost by encoding/json.
 func validStrictFrameJSON(raw []byte, ctx strictJSONContext) bool {
 	if !utf8.Valid(raw) {
 		return false

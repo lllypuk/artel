@@ -8,7 +8,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -257,28 +256,34 @@ func (r *ProjectReadiness) HasResearchCoordinator(projectID string) error {
 	return nil
 }
 
-// CheckResearchCoordinator verifies that the configured coordinator profile for
-// projectID is executable and does not overlap daemon or project paths, without
-// leaking filesystem paths or secrets.
-func (r *ProjectReadiness) CheckResearchCoordinator(projectID, projectRoot, repoCommonDir, worktreesRoot string) error {
-	if err := r.HasResearchCoordinator(projectID); err != nil {
-		return err
-	}
-	proj, _ := r.loadedProject(projectID)
+func (r *ProjectReadiness) checkResearchCoordinator(proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string) (string, error) {
 	roleCheck := r.checkRoleProfile(proj.Coordinator, projectRoot, repoCommonDir, worktreesRoot)
 	if roleCheck.Status != CheckPass {
 		if len(roleCheck.Issues) > 0 && roleCheck.Issues[0].Message != "" {
-			return domain.Conflict(roleCheck.Issues[0].Message)
+			return "", domain.Conflict(roleCheck.Issues[0].Message)
 		}
-		return domain.Conflict("project coordinator profile is unavailable; manual propose remains available")
+		return "", domain.Conflict("project coordinator profile is unavailable; manual propose remains available")
 	}
 	denied := ResearchPrivateDeniedPaths(r.paths, r.instance, r.config)
-	managedWorktrees := worktreesRoot
-	if managedWorktrees == "" && r.paths.DataDir != "" {
-		managedWorktrees = r.paths.DataDir + ".worktrees"
+	path, err := acp.ValidateResearchExecutable(proj.Coordinator.Command[0], projectRoot, repoCommonDir, worktreesRoot, denied)
+	if err != nil {
+		return "", domain.Conflict(err.Error())
 	}
-	if _, err := acp.ValidateResearchExecutable(proj.Coordinator.Command[0], projectRoot, repoCommonDir, managedWorktrees, denied); err != nil {
-		return domain.Conflict(err.Error())
+	return path, nil
+}
+
+// CheckResearchProjectPaths applies the same protected roots before enqueue
+// and when revalidating a claim. This check is independent of the mode.
+func (r *ProjectReadiness) CheckResearchProjectPaths(projectRoot, repoCommonDir string) error {
+	protected := ResearchPrivateDeniedPaths(r.paths, r.instance, r.config)
+	protected = append(protected, WorkspaceForbiddenRoots(r.paths, r.instance, r.config)...)
+	if r.paths.DataDir != "" {
+		protected = append(protected, r.paths.DataDir+".worktrees")
+	}
+	for _, root := range protected {
+		if homeOverlapsProject(root, projectRoot, repoCommonDir) {
+			return domain.Conflict("research repository overlaps a protected Artel path; manual propose remains available")
+		}
 	}
 	return nil
 }
@@ -311,15 +316,22 @@ func (r *ProjectReadiness) ResearchBinding(projectID, projectRoot, repoCommonDir
 }
 
 type researchLaunch struct {
-	binding store.EpicResearchBinding
-	profile acp.Profile
-	sandbox *acp.Option
+	binding    store.EpicResearchBinding
+	profile    acp.Profile
+	executable string
+	sandbox    *acp.Option
 }
 
 func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir, worktreesRoot string) (researchLaunch, error) {
 	mode, err := r.ResearchMode(projectID)
 	if err != nil {
 		return researchLaunch{}, err
+	}
+	if err := r.CheckResearchProjectPaths(projectRoot, repoCommonDir); err != nil {
+		return researchLaunch{}, err
+	}
+	if worktreesRoot == "" && r.paths.DataDir != "" {
+		worktreesRoot = r.paths.DataDir + ".worktrees"
 	}
 	proj, _ := r.loadedProject(projectID)
 	input := struct {
@@ -338,19 +350,16 @@ func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir,
 		input.Profile = *proj.Research.Profile
 		input.Sandbox = proj.Research.SandboxOption
 		input.PolicyFile = proj.Research.PolicyFile
-		policy, err := local.ReadPrivateFile(input.PolicyFile)
+		policy, err := local.ReadSingleLinkPrivateFile(input.PolicyFile)
 		if err != nil || len(policy) == 0 {
 			return researchLaunch{}, domain.Conflict("trusted research policy file is unavailable; manual propose remains available")
 		}
 		input.Policy = sha256.Sum256(policy)
 	} else {
-		if err := r.CheckResearchCoordinator(projectID, projectRoot, repoCommonDir, worktreesRoot); err != nil {
-			return researchLaunch{}, err
-		}
 		input.Profile = proj.Coordinator
-		input.Executable, err = filepath.EvalSymlinks(input.Profile.Command[0])
+		input.Executable, err = r.checkResearchCoordinator(proj, projectRoot, repoCommonDir, worktreesRoot)
 		if err != nil {
-			return researchLaunch{}, domain.Conflict("research adapter executable is unavailable; manual propose remains available")
+			return researchLaunch{}, err
 		}
 	}
 	data, err := json.Marshal(input)
@@ -358,13 +367,11 @@ func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir,
 		return researchLaunch{}, domain.Conflict("research policy fingerprint unavailable")
 	}
 	sum := sha256.Sum256(data)
-	profile := input.Profile
-	profile.Command = slices.Clone(profile.Command)
-	profile.Command[0] = input.Executable
 	return researchLaunch{
-		binding: store.EpicResearchBinding{Mode: string(mode), Fingerprint: hex.EncodeToString(sum[:])},
-		profile: profile,
-		sandbox: input.Sandbox,
+		binding:    store.EpicResearchBinding{Mode: string(mode), Fingerprint: hex.EncodeToString(sum[:])},
+		profile:    input.Profile,
+		executable: input.Executable,
+		sandbox:    input.Sandbox,
 	}, nil
 }
 
@@ -395,11 +402,11 @@ func (r *ProjectReadiness) CheckNativeResearchPaths(projectID, projectRoot, repo
 		otherConfig.Projects[id] = other
 	}
 	protected := ResearchPrivateDeniedPaths(r.paths, r.instance, otherConfig)
-	protected = append(protected, WorkspaceForbiddenRoots(r.paths, r.instance, otherConfig)...)
-	for _, root := range protected {
-		if homeOverlapsProject(root, profile.Home, "") {
-			return "", domain.Conflict("trusted research HOME overlaps another configured private path")
-		}
+	if err := checkNativeResearchHome(profile.Home, protected); err != nil {
+		return "", err
+	}
+	if err := checkNativeResearchHome(profile.Home, WorkspaceForbiddenRoots(r.paths, r.instance, otherConfig)); err != nil {
+		return "", err
 	}
 	protected = append(protected, profile.Home)
 	executable, err := acp.ValidateResearchExecutable(profile.Command[0], projectRoot, repoCommonDir, worktreesRoot, protected)
@@ -407,6 +414,15 @@ func (r *ProjectReadiness) CheckNativeResearchPaths(projectID, projectRoot, repo
 		return "", domain.Conflict(err.Error())
 	}
 	return executable, nil
+}
+
+func checkNativeResearchHome(home string, protected []string) error {
+	for _, root := range protected {
+		if homeOverlapsProject(root, home, "") {
+			return domain.Conflict("trusted research HOME overlaps another configured private path")
+		}
+	}
+	return nil
 }
 
 func (r *ProjectReadiness) loadedProject(projectID string) (acp.Project, bool) {

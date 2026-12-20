@@ -174,6 +174,75 @@ func TestRunResearchNativeConfirmsPolicyAndRejectsLoss(t *testing.T) {
 	}
 }
 
+func TestRunResearchPreservesArgvZeroWithCanonicalExecutable(t *testing.T) {
+	for _, mode := range []ResearchMode{ResearchLandlock, ResearchNative} {
+		t.Run(string(mode), func(t *testing.T) {
+			fixtureMode := "argv-zero"
+			if mode == ResearchNative {
+				fixtureMode = "native-argv-zero"
+			}
+			turn, _, profileHome, _ := baseResearchTurn(t, fixtureMode)
+			turn.Mode = mode
+			if mode == ResearchNative {
+				turn.HomeDir = profileHome
+				turn.SandboxOption = &Option{ID: "mode", Value: "native-safe"}
+			}
+			canonical, err := filepath.EvalSymlinks(turn.Profile.Command[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			alias := filepath.Join(t.TempDir(), "synthetic-adapter")
+			if err := os.Symlink(canonical, alias); err != nil {
+				t.Fatal(err)
+			}
+			turn.Profile.Command[0], turn.Executable = alias, canonical
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			result, err := RunResearch(ctx, turn)
+			if err != nil || result.Output != alias {
+				t.Fatalf("expected the original argv[0], got %q, %v", result.Output, err)
+			}
+			turn.Executable = "/usr/bin/true"
+			result, err = RunResearch(ctx, turn)
+			if err == nil || result.Output != "" || result.Observation.FailureKind != FailurePreflight {
+				t.Fatalf("unexpected result with changed executable: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestResearchUpdateRouting(t *testing.T) {
+	x := &researchExchange{
+		desired:       []desiredOption{{id: "permission", value: "safe"}},
+		sandbox:       &Option{ID: "permission", Value: "safe"},
+		confirmedMode: "safe",
+	}
+	for _, tt := range []struct {
+		name string
+		raw  string
+		err  error
+	}{
+		{"opaque tool keys", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{"sessionUpdate":"tool_call_update","rawOutput":{"Foo":1,"foo":2}}}}`, nil},
+		{"ambiguous method", `{"jsonrpc":"2.0","method":"session/update","Method":"another","params":{}}`, errWire},
+		{"ambiguous response", `{"jsonrpc":"2.0","id":4,"result":{},"ID":5}`, errWire},
+		{"ambiguous session", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","SESSIONID":"other","update":{"sessionUpdate":"current_mode_update","currentModeId":"write"}}}`, ErrResearchPolicyLost},
+		{"missing session", `{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"current_mode_update","currentModeId":"write"}}}`, ErrResearchPolicyLost},
+		{"ambiguous kind", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{"sessionUpdate":"current_mode_update","SessionUpdate":"tool_call_update","currentModeId":"write"}}}`, ErrResearchPolicyLost},
+		{"ambiguous mode", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ours","update":{"sessionUpdate":"current_mode_update","currentModeId":"safe","CurrentModeId":"write"}}}`, ErrResearchPolicyLost},
+		{"foreign session", `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"current_mode_update","currentModeId":"write"}}}`, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			frame, err := decodeResearchFrame([]byte(tt.raw))
+			if err == nil {
+				err = x.checkUpdate(frame, "ours")
+			}
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("got %v, want %v", err, tt.err)
+			}
+		})
+	}
+}
+
 func TestRunResearchEnforcesOSWriteMetadataAndSecretIsolation(t *testing.T) {
 	if err := ProbeResearchIsolation(); err != nil {
 		t.Fatalf("host OS research isolation unavailable: %v", err)

@@ -78,9 +78,8 @@ type ResearchExecutor struct {
 	// WorkspaceForbiddenRoots). It is NOT used to deny read access to shared
 	// executables under /usr.
 	ForbiddenRoots []string
-	// PrivateReadDeniedPaths lists private secret/state roots (for example
-	// ResearchPrivateDeniedPaths) that must never be readable by the isolated
-	// research process or its descendants.
+	// PrivateReadDeniedPaths protects path validation for both modes and
+	// denies Landlock reads. Native command isolation depends on the adapter.
 	PrivateReadDeniedPaths []string
 	CleanupLock            *os.File
 	// LockProject optionally serializes per-project Git worktree add/remove
@@ -93,10 +92,9 @@ type ResearchExecutor struct {
 	pendingCleanups    sync.WaitGroup
 }
 
-// ResearchPrivateDeniedPaths returns the private credential, grant, database,
-// review-config, and role-home directories that an isolated research turn must
-// never read. Shared executables such as artelctl, revmux, or agy binaries are
-// intentionally excluded so installed or shared binaries remain runnable.
+// ResearchPrivateDeniedPaths lists private roots for path validation and the
+// Landlock read restrictions. Shared executables are excluded. In native mode
+// the adapter enforces its own command policy and receives its designated HOME.
 func ResearchPrivateDeniedPaths(paths local.Paths, instance string, config acp.Config) []string {
 	grants := GrantDirectory(paths.DataDir, instance)
 	roots := make([]string, 0, 4+4*len(config.Projects))
@@ -132,6 +130,7 @@ type ResearchRequest struct {
 	ExpectedRepoCommonDir string
 	PinnedSHA             string
 	Profile               acp.Profile
+	Executable            string
 	Mode                  acp.ResearchMode
 	SandboxOption         *acp.Option
 	Prompt                string
@@ -143,7 +142,7 @@ type ResearchRequest struct {
 }
 
 // ResearchOutcome holds the verified output and observation of a single
-// completed research turn. Output is populated only after OS-isolated
+// completed research turn. Output is populated only after supervised
 // execution, confirmed descendant reaping, independent post-turn Git
 // verification, and successful cleanup of all ephemeral turn directories.
 type ResearchOutcome struct {
@@ -229,6 +228,7 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 	}
 	acpTurn := acp.ResearchTurn{
 		Profile:              req.Profile,
+		Executable:           req.Executable,
 		Mode:                 req.Mode,
 		SandboxOption:        req.SandboxOption,
 		Workspace:            wt.Path,

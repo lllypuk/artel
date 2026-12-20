@@ -129,6 +129,10 @@ func handleEnqueueEpicResearch(
 		publicError(w, err)
 		return
 	}
+	if err := readiness.CheckResearchProjectPaths(projectRoot, ""); err != nil {
+		publicError(w, err)
+		return
+	}
 	if mode == acp.ResearchNative {
 		probeIsolation = acp.ProbeResearchSupervision
 	}

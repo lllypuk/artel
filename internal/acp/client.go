@@ -100,6 +100,7 @@ func (c *rpc) readFrame() (frame, error) {
 			return frame{}, c.research.readError
 		}
 		c.rawFrame = raw
+		return decodeResearchFrame(raw)
 	} else {
 		if !c.out.Scan() {
 			return frame{}, scannerError(c.out)
@@ -443,7 +444,7 @@ func (c *rpc) configure(s session, p Profile) error {
 	if c.research != nil {
 		c.research.desired = desired
 		c.research.modelID = modelID
-		c.research.confirmMode(s.Options)
+		return c.research.confirmMode(s.Options)
 	}
 	return nil
 }
@@ -506,7 +507,7 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 		c.obs.FailureKind = FailureConfig
 		c.obs.setupTransportClosed = errors.Is(err, errTransportClosed)
 		if c.research != nil {
-			return c.obs, ErrResearchPolicyUnconfirmed
+			return c.obs, errors.Join(ErrResearchPolicyUnconfirmed, err)
 		}
 		return c.obs, err
 	}

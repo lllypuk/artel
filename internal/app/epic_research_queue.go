@@ -61,6 +61,10 @@ func (h *EpicResearchQueueHandler) turnTimeout() time.Duration {
 }
 
 func (h *EpicResearchQueueHandler) inspectProject(ctx context.Context, workspaces *RequestWorkspaces, projectRoot, expectedCommonDir string) (string, error) {
+	readiness := ProjectReadiness{paths: h.Paths, instance: h.Instance, config: h.Config}
+	if err := readiness.CheckResearchProjectPaths(projectRoot, expectedCommonDir); err != nil {
+		return "project_path_unsafe", nil
+	}
 	inspectTimeout := min(researchInspectTimeout, h.turnTimeout())
 	inspectCtx, cancel := context.WithTimeout(ctx, inspectTimeout)
 	defer cancel()
@@ -197,6 +201,7 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 		ExpectedRepoCommonDir: claimed.RepoCommonDir,
 		PinnedSHA:             claimed.BaseSHA,
 		Profile:               launch.profile,
+		Executable:            launch.executable,
 		Mode:                  acp.ResearchMode(launch.binding.Mode),
 		SandboxOption:         launch.sandbox,
 		Prompt:                prompt,
@@ -277,8 +282,6 @@ func classifyResearchRunFailure(beforePromptErr, runErr error, obs acp.TurnObser
 	switch {
 	case errors.Is(failure, errResearchPolicyChanged):
 		return "research_policy_changed"
-	case errors.Is(runErr, acp.ErrResearchPolicyUnconfirmed):
-		return "research_policy_unconfirmed"
 	case errors.Is(runErr, acp.ErrResearchPolicyLost):
 		return "research_policy_lost"
 	case errors.Is(runErr, acp.ErrResearchSessionRefused):
@@ -299,9 +302,10 @@ func classifyResearchRunFailure(beforePromptErr, runErr error, obs acp.TurnObser
 		return "research_output_invalid"
 	case errors.Is(runErr, ErrEmptyResearchOutput):
 		return "research_output_empty"
-	case errors.Is(failure, context.DeadlineExceeded) ||
-		obs.FailureKind == acp.FailureTimeout:
+	case errors.Is(failure, context.DeadlineExceeded) || obs.FailureKind == acp.FailureTimeout:
 		return "research_timeout"
+	case errors.Is(runErr, acp.ErrResearchPolicyUnconfirmed):
+		return "research_policy_unconfirmed"
 	default:
 		return "research_execution_failed"
 	}

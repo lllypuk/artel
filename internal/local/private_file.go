@@ -11,6 +11,12 @@ import (
 // validate the payload; the file itself holds no implicit trust.
 func ReadPrivateFile(path string) ([]byte, error) { return readPrivate(path) }
 
+// ReadSingleLinkPrivateFile also requires the opened file to have one link.
+// Use it for research policy files, whose contents must be independent of credentials.
+func ReadSingleLinkPrivateFile(path string) ([]byte, error) {
+	return readPrivateWithLinks(path, true)
+}
+
 // ValidatePrivateFileDestination applies the same parent ownership,
 // permissions and no-symlink checks as WritePrivateFile without publishing the
 // final file. It may create a missing private parent directory.
