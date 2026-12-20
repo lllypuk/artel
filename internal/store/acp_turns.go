@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -18,6 +19,55 @@ type ACPTurnProfile struct {
 	Model      *string
 	LevelID    *string
 	LevelValue *string
+}
+
+func migrateACPActivity(ctx context.Context, tx *sql.Tx, version int) error {
+	if version < 32 {
+		var columns int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('acp_turns')
+ WHERE name IN ('activity_kind','activity_status','activity_observed_at')`).Scan(&columns); err != nil {
+			return err
+		}
+		switch columns {
+		case 0:
+			if _, err := tx.ExecContext(ctx, `
+ALTER TABLE acp_turns ADD COLUMN activity_kind TEXT;
+ALTER TABLE acp_turns ADD COLUMN activity_status TEXT;
+ALTER TABLE acp_turns ADD COLUMN activity_observed_at TEXT;
+`); err != nil {
+				return fmt.Errorf("upgrade ACP activity schema: %w", err)
+			}
+		case 3:
+		default:
+			return errors.New("incomplete ACP activity columns")
+		}
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=32"); err != nil {
+			return err
+		}
+	}
+	return requireSchemaQueries(ctx, tx, []string{
+		"SELECT activity_kind, activity_status, activity_observed_at FROM acp_turns LIMIT 0",
+	}, "invalid ACP activity schema")
+}
+
+// RecordACPActivity updates a single open attempt. SQLite checks the current
+// assignment in the same write transaction as the update.
+func (s *Store) RecordACPActivity(ctx context.Context, a *ACPAssignment, activity domain.ACPActivity, observedAt time.Time) (bool, error) {
+	if !activity.Valid() || observedAt.IsZero() {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE acp_turns
+ SET activity_kind=?, activity_status=?, activity_observed_at=?
+ WHERE claim_id=? AND request_id=? AND participant=? AND status='open' AND phase='running'
+ AND EXISTS (SELECT 1 FROM acp_assignments a
+             WHERE a.request_id=acp_turns.request_id AND a.participant=acp_turns.participant
+               AND a.claim=acp_turns.claim_id AND a.phase='running')`,
+		activity.Kind, activity.Status, observedAt.UTC().Format(time.RFC3339Nano), a.Claim, a.RequestID, a.Participant)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // ACPTurnStart carries adapter and session attributes confirmed before prompting.

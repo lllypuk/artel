@@ -221,6 +221,77 @@ func TestACPTurnsOpenLifecycleReopenAndReleased(t *testing.T) {
 	assertArchivedProjectSetupRelease(t, b)
 }
 
+func TestV31ToV32ACPActivityMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v31.sqlite")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := seed(t, s)
+	b := workBoard{t, s, p.ID}
+	r := b.create()
+	a := b.start(r, domain.Coordinator)
+	if _, err := s.db.ExecContext(t.Context(), `
+		ALTER TABLE acp_turns DROP COLUMN activity_kind;
+		ALTER TABLE acp_turns DROP COLUMN activity_status;
+		ALTER TABLE acp_turns DROP COLUMN activity_observed_at;
+		PRAGMA user_version=31;`); err != nil {
+		t.Fatal(err)
+	}
+	s = reopenStore(t, s, path)
+	var version int
+	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 32 {
+		t.Fatalf("version=%d, error %v", version, err)
+	}
+	assertStoredActivity(t, s, a.Claim, domain.ACPActivity{}, time.Time{})
+	now := time.Now().UTC()
+	fact := domain.ACPActivity{Kind: "read", Status: "in_progress"}
+	assertActivityRequiresCurrentAssignment(t, s, a, fact, now)
+	if ok, err := s.RecordACPActivity(t.Context(), a, fact, now); err != nil || !ok {
+		t.Fatalf("record activity: %v %v", ok, err)
+	}
+	s = reopenStore(t, s, path)
+	defer func() { _ = s.Close() }()
+	assertStoredActivity(t, s, a.Claim, fact, now)
+	if err := s.FinishACP(t.Context(), a, ""); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.RecordACPActivity(t.Context(), a, fact, now.Add(time.Second)); err != nil || ok {
+		t.Fatalf("closed claim updated: %v %v", ok, err)
+	}
+	assertStoredActivity(t, s, a.Claim, fact, now)
+}
+
+func assertActivityRequiresCurrentAssignment(t *testing.T, s *Store, a *ACPAssignment, fact domain.ACPActivity, at time.Time) {
+	t.Helper()
+	query := "UPDATE acp_assignments SET claim=? WHERE request_id=? AND participant=?"
+	if _, err := s.db.ExecContext(t.Context(), query, uuid.NewV4().String(), a.RequestID, a.Participant); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.RecordACPActivity(t.Context(), a, fact, at); err != nil || ok {
+		t.Fatalf("open but superseded attempt updated: %v %v", ok, err)
+	}
+	if _, err := s.db.ExecContext(t.Context(), query, a.Claim, a.RequestID, a.Participant); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertStoredActivity(t *testing.T, s *Store, claimID string, want domain.ACPActivity, at time.Time) {
+	t.Helper()
+	var got domain.ACPActivity
+	var observedAt string
+	err := s.db.QueryRowContext(t.Context(), `
+		SELECT coalesce(activity_kind,''), coalesce(activity_status,''), coalesce(activity_observed_at,'')
+		FROM acp_turns WHERE claim_id=?`, claimID).Scan(&got.Kind, &got.Status, &observedAt)
+	wantAt := ""
+	if !at.IsZero() {
+		wantAt = at.Format(time.RFC3339Nano)
+	}
+	if err != nil || got != want || observedAt != wantAt {
+		t.Fatalf("stored activity %+v at %q, want %+v at %q, error %v", got, observedAt, want, wantAt, err)
+	}
+}
+
 func assertReleasedSetupTurn(t *testing.T, turn ACPTurn, wantProfile, wantAdapter, wantVer string, wantReused bool) {
 	t.Helper()
 	if turn.Status != "closed" || turn.Phase != "setup" || turn.PromptStartedAt != nil ||

@@ -6229,8 +6229,9 @@ components:
       type: object
       nullable: true
       additionalProperties: false
-      required: [participant, role, card_id, card_title, card_stage, turn_phase, adapter, configured_model, elapsed_ms]
+      required: [claim_id, participant, role, card_id, card_title, card_stage, turn_phase, adapter, configured_model, elapsed_ms]
       properties:
+        claim_id: {type: string, minLength: 1}
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
@@ -6240,6 +6241,16 @@ components:
         adapter: {type: string, nullable: true}
         configured_model: {type: string, nullable: true}
         elapsed_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+        last_activity: {$ref: '#/components/schemas/OverviewActivity'}
+    OverviewActivity:
+      type: object
+      additionalProperties: false
+      required: [kind, status, observed_at, age_ms]
+      properties:
+        kind: {type: string, enum: [read, edit, delete, move, search, execute, fetch]}
+        status: {type: string, enum: [pending, in_progress, completed, failed]}
+        observed_at: {type: string, format: date-time}
+        age_ms: {type: integer, format: int64, minimum: 0}
     OverviewQueued:
       type: object
       nullable: true

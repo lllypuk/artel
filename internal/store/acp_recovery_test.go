@@ -53,6 +53,37 @@ func mustClaimSetupAttempt(t *testing.T, b workBoard, wantReq, prevClaim string)
 	return a
 }
 
+func TestRecoverACPActivityIsScopedToAttemptEvenWithReusedSession(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	first := mustClaimSetupAttempt(t, b, r, "")
+	ctx := t.Context()
+	const session, profile = "same-session", "same-profile"
+	fact := domain.ACPActivity{Kind: "execute", Status: "in_progress"}
+	at := time.Now().UTC()
+	if err := b.StartACPPrompt(ctx, first, session, profile); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := b.RecordACPActivity(ctx, first, fact, at); err != nil || !ok {
+		t.Fatalf("record first attempt: %v %v", ok, err)
+	}
+	if err := b.RecoverACP(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "Resume after inspection"})
+	second := mustClaimSetupAttempt(t, b, r, first.Claim)
+	if err := b.StartACPPrompt(ctx, second, session, profile); err != nil {
+		t.Fatal(err)
+	}
+	stale := *second
+	stale.Claim = first.Claim
+	if ok, err := b.RecordACPActivity(ctx, &stale, fact, at.Add(time.Second)); err != nil || ok {
+		t.Fatalf("recovered claim updated: %v %v", ok, err)
+	}
+	assertStoredActivity(t, b.Store, first.Claim, fact, at)
+	assertStoredActivity(t, b.Store, second.Claim, domain.ACPActivity{}, time.Time{})
+}
+
 func failTransientSetup(t *testing.T, b workBoard, a *ACPAssignment, kind string) {
 	t.Helper()
 	if err := b.FinishACPWithObservation(t.Context(), a, "invalid or interrupted ACP exchange", ACPTurnFinish{

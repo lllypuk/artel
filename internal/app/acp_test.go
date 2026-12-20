@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"math"
@@ -421,6 +422,109 @@ func TestACPWorkerPersistsNonduplicatedUsageAndSafeMetadata(t *testing.T) {
 	assertCoordinatorUsageTurns(t, turns)
 	assertDeveloperUsageTurns(t, turns)
 	assertMainRepoUntouched(t, p.RootPath, baseSHA)
+}
+
+func TestACPWorkerActivityIsBestEffort(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	for _, scenario := range []string{"activity", "silent", "refused", "busy"} {
+		t.Run(scenario, func(t *testing.T) {
+			testACPWorkerActivity(t, cli, scenario)
+		})
+	}
+}
+
+func testACPWorkerActivity(t *testing.T, cli, scenario string) {
+	t.Helper()
+	mode := "activity-worker"
+	if scenario == "silent" {
+		mode = "activity-worker-silent"
+	}
+	f, p, _, _, _, _, w := setupACPWorker(t, mode, cli)
+	if scenario == "refused" {
+		rejectACPActivityWrites(t, f.path)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	created, err := f.s.MutateRequest(ctx, store.RequestTarget{Actor: domain.RequestOwner, Action: "create"},
+		uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "Activity worker fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := decode[domain.Request](t, created)
+	worktree := requestWorktreePath(w, req.ID)
+	waitMarker := func(name string) {
+		acpEventually(t, func() bool {
+			_, err := os.Stat(filepath.Join(worktree, name))
+			return err == nil
+		})
+	}
+	mark := func(name string) {
+		if err := os.WriteFile(filepath.Join(worktree, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitMarker("fixture-activity-ready")
+	if scenario == "busy" {
+		// Hold the same pool connection a worker would use to save its fact.
+		// The adapter can finish sending its burst while the connection is held.
+		_, err := f.s.Apply(ctx, store.Mutation{Key: uuid.NewV4().String()}, func(*store.Snapshot) (store.Result, *store.Event, error) {
+			mark("fixture-activity-emit")
+			waitMarker("fixture-activity-emitted")
+			mark("fixture-activity-release")
+			return store.Result{}, nil, context.Canceled
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	} else {
+		mark("fixture-activity-emit")
+		waitMarker("fixture-activity-emitted")
+		if scenario == "activity" {
+			acpEventually(t, func() bool {
+				rep, err := f.s.Overview(ctx, store.OverviewQuery{})
+				if err != nil || len(rep.OpenRequests) != 1 || rep.OpenRequests[0].Running == nil {
+					return false
+				}
+				a := rep.OpenRequests[0].Running.LastActivity
+				return a != nil && a.Kind == "read" && a.Status == "failed"
+			})
+		}
+		mark("fixture-activity-release")
+	}
+	assertACPActivityWorkerOutcome(t, f.s, req.ID)
+}
+
+func rejectACPActivityWrites(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(t.Context(), `CREATE TRIGGER reject_test_activity BEFORE UPDATE OF activity_kind ON acp_turns
+		BEGIN SELECT RAISE(ABORT, 'fixture-private-database-diagnostic'); END;`)
+	if closeErr := db.Close(); err != nil || closeErr != nil {
+		t.Fatalf("install activity fault: %v %v", err, closeErr)
+	}
+}
+
+func assertACPActivityWorkerOutcome(t *testing.T, s *store.Store, requestID string) {
+	t.Helper()
+	turn := waitForClosedTurns(t, s, requestID, 1)[0]
+	if turn.Outcome == nil || *turn.Outcome != "stalled" || turn.FailureKind == nil || *turn.FailureKind != "no_handoff" ||
+		turn.Usage.Cost == nil || turn.Usage.Cost.Amount != 0.27 || turn.Usage.Cost.Currency != "USD" {
+		t.Fatalf("activity changed outcome or cost: %+v", turn)
+	}
+	notice := waitForChannelNotice(t, s, requestID, "turn ended without a recorded handoff")
+	if strings.Contains(notice, "fixture-private") || strings.Contains(notice, "/fixture/private/path") {
+		t.Fatal("activity leaked into the turn diagnostic")
+	}
 }
 
 func startRequestViaStoreOrAPI(t *testing.T, w app.ACPWorkers, requestID string) domain.Request {

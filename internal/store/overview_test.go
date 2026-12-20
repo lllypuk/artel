@@ -743,6 +743,31 @@ func TestOverviewInvalidClaimTime(t *testing.T) {
 	}
 }
 
+func TestOverviewActivityUsesSnapshotTime(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	a := b.start(r, domain.Coordinator)
+	at := time.Now().UTC()
+	fact := domain.ACPActivity{Kind: "read", Status: "completed"}
+	if ok, err := b.RecordACPActivity(t.Context(), a, fact, at); err != nil || !ok {
+		t.Fatalf("record activity: %v %v", ok, err)
+	}
+	for _, tc := range []struct {
+		offset time.Duration
+		ageMS  int64
+	}{{-time.Second, 0}, {time.Second, 1000}, {3 * time.Second, 3000}} {
+		report, err := b.Overview(t.Context(), OverviewQuery{AsOf: at.Add(tc.offset)})
+		if err != nil || len(report.OpenRequests) != 1 || report.OpenRequests[0].Running == nil {
+			t.Fatalf("missing running assignment: %+v %v", report, err)
+		}
+		run := report.OpenRequests[0].Running
+		want := OverviewActivity{Kind: fact.Kind, Status: fact.Status, ObservedAt: at.Format(time.RFC3339Nano), AgeMS: tc.ageMS}
+		if run.ClaimID != a.Claim || run.LastActivity == nil || *run.LastActivity != want {
+			t.Fatalf("running claim %q, activity %+v, want claim %q and %+v", run.ClaimID, run.LastActivity, a.Claim, want)
+		}
+	}
+}
+
 func TestOverviewQueueRetryDeadline(t *testing.T) {
 	now := time.Now()
 	deadline := now.UnixMilli() + 1

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 // All adapter output (including stderr, updates and remote error messages) is
@@ -40,6 +42,7 @@ type rpc struct {
 	outputBuf      bytes.Buffer
 	rawFrame       []byte
 	research       *researchExchange
+	activity       *promptActivity
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
@@ -132,8 +135,6 @@ func (c *rpc) incoming(f frame) error {
 		}
 	}
 	if len(f.ID) == 0 {
-		// Retain only validated session cost from session/update notifications;
-		// dialogue and all other notification content are discarded.
 		if f.Method == "session/update" {
 			if cost := parseUsageUpdateCost(f.Params, c.sessionID); cost != nil {
 				switch c.method {
@@ -142,6 +143,9 @@ func (c *rpc) incoming(f frame) error {
 				case "session/prompt":
 					c.obs.SessionCost = cost
 				}
+			}
+			if c.activity != nil && c.method == "session/prompt" {
+				c.activity.observe(c.rawFrame, f.Params, c.sessionID)
 			}
 			if c.captureOutput && c.method == "session/prompt" {
 				chunk, ok, chunkErr := parseAgentMessageChunk(f.Params, c.sessionID)
@@ -467,7 +471,9 @@ type Turn struct {
 	Workspace, Endpoint, Artelctl, CredentialFile   string
 	RequestID, Participant, PreviousSession, Prompt string
 	BeforePrompt                                    func(sessionID string, info SessionInfo) error
-	CleanupLock                                     *os.File
+	// OnActivity runs on the ACP reader and must return without waiting on I/O.
+	OnActivity  func(domain.ACPActivity)
+	CleanupLock *os.File
 }
 
 func (t Turn) environment() []string {
@@ -527,6 +533,10 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 	if err := c.beforePrompt(t, s.ID); err != nil {
 		c.obs.setupTransportClosed = false
 		return c.obs, err
+	}
+	if c.research == nil && t.BeforePrompt != nil && t.OnActivity != nil {
+		c.activity = &promptActivity{emit: t.OnActivity, calls: make(map[string]domain.ACPActivity)}
+		defer func() { c.activity = nil }()
 	}
 	return c.prompt(t.Prompt, s.ID)
 }

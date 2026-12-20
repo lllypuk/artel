@@ -1201,6 +1201,35 @@ def send_update(update):
     send({"method": "session/update", "params": {"sessionId": session_id, "update": update}})
 
 
+def fixture_activity():
+    raw = {"title": "fixture-activity-secret\x1b", "rawInput": {"command": "fixture-private-command"},
+           "locations": [{"path": "/fixture/private/path"}],
+           "rawOutput": {"text": "fixture-private-output"}}
+    begin = {"sessionUpdate": "tool_call", "toolCallId": "fixture-private-id", "kind": "execute",
+             "status": "in_progress", **raw}
+    send({"method": "session/update", "params": {"sessionId": "foreign", "update": begin}})
+    send_update({"sessionUpdate": "tool_call_update", "toolCallId": "load-replay", "kind": "edit", "status": "completed"})
+    send_update({**begin, "toolCallId": "unsupported", "kind": "other"})
+    send_update({**begin, "toolCallId": "bad-status", "status": "queued"})
+    send_update({**begin, "toolCallId": "ambiguous", "Status": "failed"})
+    ambiguous = {"jsonrpc": "2.0", "method": "session/update",
+                 "params": {"sessionId": session_id, "update": {**begin, "toolCallId": "duplicate-key"}}}
+    print(json.dumps(ambiguous).replace('"status": "in_progress"', '"status": "failed", "status": "in_progress"'), flush=True)
+    send({**ambiguous, "result": None})
+    send({**ambiguous, "Method": "session/update"})
+    send_update(begin)
+    for _ in range(100):
+        send_update(begin)
+    change = {"sessionUpdate": "tool_call_update", "toolCallId": begin["toolCallId"]}
+    send_update({**change, "status": "pending"})
+    send_update({**change, "kind": "read", "status": "completed"})
+    send_update({**change, "kind": None, "status": "completed"})
+    send_update({**change, "status": "completed"})
+    send_update({**change, "status": "failed"})
+    send_update({"sessionUpdate": "tool_call", "toolCallId": "second", "kind": "read"})
+    send_update({"sessionUpdate": "tool_call_update", "toolCallId": "second", "status": "failed"})
+
+
 for line in sys.stdin:
     call = json.loads(line)
     method, params = call["method"], call["params"]
@@ -1283,7 +1312,10 @@ for line in sys.stdin:
         if method == "session/load":
             session_id = params["sessionId"]
             assert session_id.startswith(role + "-")
-            if mode == "usage-partial":
+            if mode == "activity":
+                send_update({"sessionUpdate": "tool_call", "toolCallId": "load-replay", "kind": "edit", "status": "pending"})
+                send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.12, "currency": "USD"}})
+            elif mode == "usage-partial":
                 send_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "private replay"}})
                 send_update({"sessionUpdate": "usage_update", "used": 500, "size": 8000, "cost": {"amount": 0.12, "currency": "USD"}})
             elif mode == "usage-claude":
@@ -1368,7 +1400,28 @@ for line in sys.stdin:
         elif mode == "epic-research-e2e":
             epic_research_e2e_pilot()
         result = {"stopReason": "end_turn"}
-        if mode == "usage-context-only":
+        if mode in ("activity", "activity-silent", "activity-worker", "activity-worker-silent"):
+            if mode == "activity":
+                fixture_activity()
+            elif mode.startswith("activity-worker"):
+                Path("fixture-activity-ready").touch()
+                while not Path("fixture-activity-emit").exists():
+                    time.sleep(0.01)
+                if mode == "activity-worker":
+                    fixture_activity()
+                Path("fixture-activity-emitted").touch()
+                sample = 0
+                while not Path("fixture-activity-release").exists():
+                    if mode == "activity-worker":
+                        # The observer may skip a write while SQLite is busy.
+                        # Keep providing distinct operations until the test reads one.
+                        send_update({"sessionUpdate": "tool_call", "toolCallId": f"snapshot-{sample}",
+                                     "kind": "read", "status": "failed"})
+                        sample += 1
+                    time.sleep(0.05)
+            send_update({"sessionUpdate": "usage_update", "cost": {"amount": 0.27, "currency": "USD"}})
+            result["usage"] = {"inputTokens": 80, "outputTokens": 20}
+        elif mode == "usage-context-only":
             send_update({"sessionUpdate": "usage_update", "used": 1234, "size": 32000})
         elif mode == "usage-partial":
             if prior == 0:
