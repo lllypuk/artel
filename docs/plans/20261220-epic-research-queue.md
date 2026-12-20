@@ -124,10 +124,10 @@ epic_goal decide --goal "$GOAL" --expected-version 2 --decision approved --reque
 
 ### Task 6: Обновить руководство
 
-**Файлы.** Изменить `docs/development.md`, `docs/architecture/README.md`, `docs/architecture/epic-research.md`, `docs/plans/20261218-local-epic.md`, `docs/roadmap.md`.
+**Файлы.** Изменить `docs/development.md`, `docs/architecture/README.md`, `docs/architecture/epic-research.md`, `docs/plans/20261218-local-epic.md`, `docs/roadmap.md` (также уточнена таблица статусов в `docs/plans/README.md`).
 
-- [ ] Описать ручной и исследовательский пути, требования к адаптеру, версию схемы, ограничения доступа и действия при каждом исходе. Указать, что изоляция 2Б не отключает сеть. Обновить статусы по результатам приёмки.
-- [ ] Выполнить `python3 -B -m unittest discover -s tests -p 'test_documentation.py'`, `git diff --check` и `make lint test build`.
+- [x] Описать ручной и исследовательский пути, требования к адаптеру, версию схемы, ограничения доступа и действия при каждом исходе. Указать, что изоляция 2Б не отключает сеть. Обновить статусы по результатам приёмки.
+- [x] Выполнить `python3 -B -m unittest discover -s tests -p 'test_documentation.py'`, `git diff --check` и `make lint test build`.
 
 ### Task 7: Финальная автоматическая приёмка
 
