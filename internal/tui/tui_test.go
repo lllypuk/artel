@@ -314,22 +314,36 @@ func TestKeyReaderEscapeSequencesAndCyrillic(t *testing.T) {
 func TestViewRequestDirectedMessageAndDependency(t *testing.T) {
 	now := time.Now()
 	asOf := now.UTC().Format(time.RFC3339Nano)
-	card, dependency := "11111111-2222-4222-8222-222222222222", "33333333-2222-4222-8222-222222222222"
+	retryAfter := now.Add(2 * time.Second).UTC().Format(time.RFC3339Nano)
+	card, dependency, retryCard := "11111111-2222-4222-8222-222222222222", "33333333-2222-4222-8222-222222222222", "44444444-2222-4222-8222-222222222222"
 	c := &Client{}
 	row := store.OverviewOpenRequest{
 		ID: "r1", ProjectID: "p1", State: "in_progress",
-		Queued: &store.OverviewQueued{Role: "developer", Participant: card, CardID: &card, QueueReason: "ready_for_slot"},
+		Queued: &store.OverviewQueued{Role: domain.Coordinator, Participant: domain.Coordinator, QueueReason: "ready_for_slot"},
 	}
 	s := NewState("test")
 	d := RequestDetail{
-		RequestID: "r1", Loaded: true,
+		RequestID: "r1", Loaded: true, metricsStartedAt: now,
 		Request: &domain.Request{ID: "r1", ProjectID: "p1", State: "in_progress"},
+		Cards: []domain.RequestCard{
+			{ID: card, RequestID: "r1", Title: "Написать тест"},
+			{ID: retryCard, RequestID: "r1", Title: "Проверить сборку"},
+		},
 		Metrics: &store.RequestMetricsReport{
 			RequestID: "r1", ProjectID: "p1", Flow: store.RequestFlow{State: "in_progress"}, Window: store.MetricsWindow{AsOf: asOf},
 			Live: store.LiveMetrics{
 				Queued: []store.LiveQueuedItem{{
+					RequestID: "r1", ProjectID: "p1", RequestState: "in_progress", Role: domain.Coordinator,
+					Participant: domain.Coordinator, QueueReason: "ready_for_slot",
+				}, {
 					RequestID: "r1", ProjectID: "p1", RequestState: "in_progress", Role: "developer", Participant: card,
 					CardID: &card, QueueReason: "directed_message",
+				}, {
+					RequestID: "r1", ProjectID: "p1", RequestState: "in_progress", Role: "developer", Participant: retryCard,
+					CardID: &retryCard, QueueReason: "setup_retry_backoff", RetryAfter: &retryAfter,
+				}, {
+					RequestID: "other", ProjectID: "p1", RequestState: "in_progress", Role: "developer", Participant: dependency,
+					CardID: &dependency, QueueReason: "ready_for_slot",
 				}},
 				DependencyWaiting: []store.LiveDependencyWaitItem{{
 					RequestID: "r1", ProjectID: "p1", CardID: card, UnfinishedDependencies: []string{dependency},
@@ -340,10 +354,31 @@ func TestViewRequestDirectedMessageAndDependency(t *testing.T) {
 	s.Views = append(s.Views, ViewFrame{Kind: ViewRequest, Request: &d})
 	s.ApplySnapshot(c.snapshotFromOverviewReport(store.OverviewReport{OpenRequests: []store.OverviewOpenRequest{row}}), nil)
 	d.metricsOverview = requestOperationalKey(s.Snapshot, d.RequestID)
-	render := func() string { return strings.Join(RenderPlainLines(s, 100, 34, now), "\n") }
+	render := func() string { return strings.Join(RenderPlainLines(s, 120, 45, now), "\n") }
 	frame := render()
-	if !strings.Contains(frame, "Адресованное сообщение ожидает запуска") || !strings.Contains(frame, "Карточка 11111111 ждёт 33333333") {
-		t.Fatalf("directed wake and dependency must both be visible:\n%s", frame)
+	for _, want := range []string{
+		"коорд · Готово к запуску", "Написать тест · Адресованное сообщение ожидает запуска",
+		"Карточка 11111111 ждёт 33333333", "Проверить сборку · Задержка повтора подготовки · повтор после",
+	} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("missing %q:\n%s", want, frame)
+		}
+	}
+	if strings.Contains(frame, "карточка 33333333") {
+		t.Fatalf("assignment from another request leaked into details:\n%s", frame)
+	}
+	r := runner{state: s}
+	if got := r.nextRequestQueueRefresh(&d, now, now.Add(10*time.Second)); !got.Equal(now.Add(2 * time.Second)) {
+		t.Fatalf("refresh skipped secondary retry deadline: %v", got)
+	}
+	frame = strings.Join(RenderPlainLines(s, 120, 45, now.Add(2*time.Second)), "\n")
+	if !strings.Contains(frame, "Проверить сборку · Задержка повтора подготовки · ожидается обновление") {
+		t.Fatalf("expired secondary retry still has a future deadline:\n%s", frame)
+	}
+	d.Metrics.Live.Queued[2].QueueReason = "ready_for_slot"
+	d.Metrics.Live.Queued[2].RetryAfter = nil
+	if frame = render(); !strings.Contains(frame, "Проверить сборку · Готово к запуску") || strings.Contains(frame, "Задержка повтора") {
+		t.Fatalf("updated secondary queue retained its backoff:\n%s", frame)
 	}
 
 	// Overview is the current source for revmux. A previous stats response
@@ -382,5 +417,102 @@ func TestViewRequestActivityTimeAndFingerprint(t *testing.T) {
 	fact.Status = "failed"
 	if got := requestDetailFingerprint(snap, "r1"); got == original {
 		t.Fatal("new activity status must invalidate the detail fingerprint")
+	}
+}
+
+// An open coordinator question can coexist with a queued developer. The
+// request headline describes the question, while the queue names the card.
+func TestViewRequestOwnerQuestionWithQueuedCard(t *testing.T) {
+	now := time.Now()
+	asOf := now.UTC().Format(time.RFC3339Nano)
+	card, title := "card-a", "Подготовить отчёт"
+	c := &Client{}
+	report := store.OverviewReport{
+		OpenRequests: []store.OverviewOpenRequest{{
+			ID: "r1", ProjectID: "p1", State: "in_progress", OpenQuestions: 1,
+			Queued: &store.OverviewQueued{Role: "developer", Participant: card, CardID: &card, CardTitle: &title, QueueReason: "ready_for_slot"},
+		}},
+		OpenQuestions: []store.OverviewQuestion{{
+			RequestID: "r1", ProjectID: "p1", DecisionID: "q", Author: domain.Coordinator, Question: "Выбрать формат?",
+		}},
+	}
+	s := NewState("test")
+	d := RequestDetail{RequestID: "r1", Loaded: true, Metrics: &store.RequestMetricsReport{
+		RequestID: "r1", ProjectID: "p1", Flow: store.RequestFlow{State: "in_progress"}, Window: store.MetricsWindow{AsOf: asOf},
+		Live: store.LiveMetrics{
+			WaitingForOwner: []store.LiveOwnerWaitItem{{ProjectID: "p1", RequestID: "r1", DecisionID: "q"}},
+			Queued: []store.LiveQueuedItem{{
+				ProjectID: "p1", RequestID: "r1", RequestState: "in_progress", Role: "developer", Participant: card,
+				CardID: &card, QueueReason: "ready_for_slot",
+			}},
+		},
+	}}
+	s.ApplySnapshot(c.snapshotFromOverviewReport(report), nil)
+	d.metricsOverview = requestOperationalKey(s.Snapshot, d.RequestID)
+	s.Views = append(s.Views, ViewFrame{Kind: ViewRequest, Request: &d})
+	frame := strings.Join(RenderPlainLines(s, 120, 34, now), "\n")
+	if !strings.Contains(frame, "Подготовить отчёт · Готово к запуску") || !strings.Contains(frame, "Выбрать формат?") ||
+		strings.Contains(frame, "разраб · Вопрос владельцу") {
+		t.Fatalf("expected separate owner question and developer card:\n%s", frame)
+	}
+}
+
+// A revmux block can supersede an older ACP block in Overview while the
+// request statistics still carry that ACP timestamp or have no block entry.
+func TestViewRequestReviewBlockSupersedesACP(t *testing.T) {
+	now := time.Now()
+	asOf := now.UTC().Format(time.RFC3339Nano)
+	old := now.Add(-10 * time.Minute).UTC().Format(time.RFC3339Nano)
+	blockedSince := now.Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	c := &Client{}
+	report := store.OverviewReport{
+		OpenRequests: []store.OverviewOpenRequest{{ID: "r1", ProjectID: "p1", State: "in_progress", ActiveBlockers: 1}},
+		Blockers: []store.OverviewBlocker{{
+			RequestID: "r1", ProjectID: "p1", Participant: domain.Coordinator, Role: domain.Coordinator,
+			BlockSource: domain.RequestBlockSourceReview, BlockerKind: "review_failed", BlockedSince: &blockedSince,
+			Review: &store.OverviewReview{
+				ID: "11111111-2222-4222-8222-222222222222", Round: 5, State: domain.RequestReviewFailed, StopReason: "max review rounds reached",
+			},
+		}},
+	}
+	s := NewState("test")
+	d := RequestDetail{
+		RequestID: "r1", Loaded: true,
+		BlockerNotices: []RequestBlockerNotice{
+			{Participant: domain.Coordinator, BlockSource: domain.RequestBlockSourceACP, Notice: "old ACP notice"},
+			{Participant: domain.Coordinator, BlockSource: domain.RequestBlockSourceReview, Notice: "notice from a different review"},
+		},
+	}
+	s.Views = append(s.Views, ViewFrame{Kind: ViewRequest, Request: &d})
+	s.ApplySnapshot(c.snapshotFromOverviewReport(report), nil)
+	render := func() string { return strings.Join(RenderPlainLines(s, 120, 34, now), "\n") }
+	if frame := render(); !strings.Contains(frame, "revmux · коорд · раунд 5 (11111111)") {
+		t.Fatalf("confirmed review blocker missing without metrics:\n%s", frame)
+	}
+
+	d.Metrics = &store.RequestMetricsReport{
+		RequestID: "r1", ProjectID: "p1", Flow: store.RequestFlow{State: "in_progress"}, Window: store.MetricsWindow{AsOf: asOf},
+		Live: store.LiveMetrics{Blocked: []store.LiveBlockedItem{{
+			ProjectID: "p1", RequestID: "r1", Participant: domain.Coordinator, Role: domain.Coordinator, BlockedSince: &old,
+			Blocker: store.LiveBlocker{Kind: "stalled"},
+		}}},
+	}
+	d.metricsOverview = requestOperationalKey(s.Snapshot, d.RequestID)
+	frame := render()
+	if !strings.Contains(frame, "max review rounds reached") || strings.Contains(frame, "Состояние уточняется") ||
+		strings.Contains(frame, "old ACP notice") || strings.Contains(frame, "notice from a different review") {
+		t.Fatalf("old metrics or notices obscured the confirmed review blocker:\n%s", frame)
+	}
+
+	report.Blockers = nil
+	report.OpenRequests[0].ActiveBlockers = 0
+	s.ApplySnapshot(c.snapshotFromOverviewReport(report), nil)
+	if frame = render(); strings.Contains(frame, "раунд 5") || strings.Contains(frame, "old ACP notice") {
+		t.Fatalf("previous review block or notice survived the new overview:\n%s", frame)
+	}
+	d.Metrics.Live.Blocked = nil
+	d.metricsOverview = requestOperationalKey(s.Snapshot, d.RequestID)
+	if frame = render(); strings.Contains(frame, "Блокировка:") || strings.Contains(frame, "Состояние уточняется") {
+		t.Fatalf("updated metrics did not clear the review block:\n%s", frame)
 	}
 }

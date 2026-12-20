@@ -1516,6 +1516,9 @@ func requestMaterialFingerprint(snap OverviewSnapshot, requestID string) string 
 	for _, a := range snap.Attention {
 		if a.RequestID == requestID {
 			fmt.Fprintf(&b, ";%s:%s:%s:%s", a.Key, a.BlockSource, a.BlockerKind, a.Since)
+			if a.Review != nil {
+				fmt.Fprintf(&b, ":%q:%q", a.Review.ID, a.Review.State)
+			}
 		}
 	}
 	return b.String()
@@ -1603,17 +1606,23 @@ func (r *runner) recordMetricsRetryResult(req *RequestDetail, fetchedMetrics boo
 			r.requestLiveAfter = make(map[string]time.Time)
 		}
 		next := now.Add(r.reportLiveInterval)
-		if row, ok := r.state.findRequestRow(req.RequestID); ok {
-			if q := matchingRequestQueue(row, req.Metrics); q != nil {
-				if retry, ok := requestRetryDeadline(req, q); ok && retry.After(now) && retry.Before(next) {
-					next = retry
-				}
-			}
-		}
-		r.requestLiveAfter[target] = next
+		r.requestLiveAfter[target] = r.nextRequestQueueRefresh(req, now, next)
 	} else {
 		delete(r.requestLiveAfter, target)
 	}
+}
+
+func (r *runner) nextRequestQueueRefresh(req *RequestDetail, now, next time.Time) time.Time {
+	row, ok := r.state.findRequestRow(req.RequestID)
+	if !ok || !req.hasCurrentLive(r.state, row) {
+		return next
+	}
+	for _, q := range confirmedRequestQueues(row, req.Metrics.Live) {
+		if retry, ok := requestRetryDeadline(req, q); ok && retry.After(now) && retry.Before(next) {
+			next = retry
+		}
+	}
+	return next
 }
 
 func (r *runner) recordReportSectionErr(target string, hasErr bool, errCount map[string]int, errAfter map[string]time.Time, now time.Time) {

@@ -31,6 +31,9 @@ func requestOperationalKey(snap OverviewSnapshot, requestID string) string {
 				for _, item := range snap.Attention {
 					if item.RequestID == requestID {
 						fmt.Fprintf(&b, "|%q:%q:%q", item.Key, item.Since, item.BlockSource)
+						if item.Review != nil {
+							fmt.Fprintf(&b, ":%q:%q", item.Review.ID, item.Review.State)
+						}
 					}
 				}
 				return b.String()
@@ -51,24 +54,47 @@ func requestDetailFingerprint(snap OverviewSnapshot, requestID string) string {
 	return fp
 }
 
-func matchingRequestQueue(row RequestRow, metrics *store.RequestMetricsReport) *store.LiveQueuedItem {
+func confirmedRequestQueues(row RequestRow, live store.LiveMetrics) []store.LiveQueuedItem {
 	q := row.queued
-	if q == nil || metrics == nil {
+	if row.ActiveBlockers > 0 || row.activeReview != nil || (q == nil && row.running == nil) {
 		return nil
 	}
-	for i := range metrics.Live.Queued {
-		item := &metrics.Live.Queued[i]
-		if item.ProjectID != row.ProjectID || item.RequestID != row.RequestID || item.RequestState != row.State ||
-			item.Participant != q.Participant || item.Role != q.Role || derefString(item.CardID) != derefString(q.CardID) ||
-			item.SetupRetryCount != q.SetupRetryCount {
+	var queues []store.LiveQueuedItem
+	matched := q == nil
+	for _, item := range live.Queued {
+		if !queueBelongsToRequest(row, item) {
 			continue
 		}
-		// Overview collapses runnable directed messages into ready_for_slot.
-		if q.QueueReason == item.QueueReason || (q.QueueReason == "ready_for_slot" && item.QueueReason == "directed_message") {
-			return item
+		if q != nil && q.Participant == item.Participant {
+			if !queueMatchesOverview(q, item) {
+				continue
+			}
+			matched = true
 		}
+		queues = append(queues, item)
 	}
-	return nil
+	if !matched {
+		return nil
+	}
+	return queues
+}
+
+func queueBelongsToRequest(row RequestRow, item store.LiveQueuedItem) bool {
+	if item.ProjectID != row.ProjectID || item.RequestID != row.RequestID || item.RequestState != row.State ||
+		item.Participant == "" || (row.running != nil && row.running.Participant == item.Participant) {
+		return false
+	}
+	if item.Participant == domain.Coordinator {
+		return item.Role == domain.Coordinator && item.CardID == nil && row.OpenQuestions == 0
+	}
+	return row.State == "in_progress" && item.Role == "developer" && derefString(item.CardID) == item.Participant
+}
+
+func queueMatchesOverview(q *store.OverviewQueued, item store.LiveQueuedItem) bool {
+	// Overview collapses runnable directed messages into ready_for_slot.
+	return item.Role == q.Role && derefString(item.CardID) == derefString(q.CardID) &&
+		item.SetupRetryCount == q.SetupRetryCount &&
+		(q.QueueReason == item.QueueReason || (q.QueueReason == "ready_for_slot" && item.QueueReason == "directed_message"))
 }
 
 func matchingRequestTurn(row RequestRow, live store.LiveMetrics) *store.LiveRunningItem {
@@ -87,7 +113,7 @@ func matchingRequestTurn(row RequestRow, live store.LiveMetrics) *store.LiveRunn
 	return nil
 }
 
-func requestRetryDeadline(d *RequestDetail, q *store.LiveQueuedItem) (time.Time, bool) {
+func requestRetryDeadline(d *RequestDetail, q store.LiveQueuedItem) (time.Time, bool) {
 	asOf, okAsOf := parseRFC3339Time(d.Metrics.Window.AsOf)
 	retry, okRetry := parseRFC3339Time(derefString(q.RetryAfter))
 	if q.QueueReason != "setup_retry_backoff" || !okAsOf || !okRetry || d.metricsStartedAt.IsZero() {
@@ -114,12 +140,16 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 	if domain.IsRequestClosed(state) {
 		return lines
 	}
-	if !visible || s.Status != StatusFresh || !d.hasCurrentLive(s, row) {
+	if !visible || s.Status != StatusFresh {
+		return appendRequestLiveUncertain(lines, s, width)
+	}
+	lines, reviewBlocked := appendRequestReviewBlocker(lines, s, row, width)
+	if !d.hasCurrentLive(s, row) {
 		return appendRequestLiveUncertain(lines, s, width)
 	}
 	turn := matchingRequestTurn(row, d.Metrics.Live)
-	queue := matchingRequestQueue(row, d.Metrics)
-	if !requestLiveMatches(row, d.Metrics.Live, turn, queue) {
+	queues := confirmedRequestQueues(row, d.Metrics.Live)
+	if !requestLiveMatches(row, d.Metrics.Live, turn, queues) {
 		return appendRequestLiveUncertain(lines, s, width)
 	}
 	if turn != nil {
@@ -129,20 +159,20 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 		text := fmt.Sprintf("revmux · раунд %d · %s · %s", rv.Round, reviewStateRU(rv.State), rv.Profile)
 		lines = appendWrappedSection(lines, "Активное ревью:", text, width, ansiCyan, s.Secret)
 	}
-	if queue != nil {
-		text := requestQueueText(d, queue, now)
-		lines = appendWrappedSection(lines, "Ожидание запуска:", requestSubject(queue.Role, queue.CardID, row.CurrentTask)+" · "+text,
+	for _, q := range queues {
+		text := queueSubject(d, row.queued, q) + " · " + requestQueueText(d, q, now)
+		lines = appendWrappedSection(lines, "Ожидание запуска:", text,
 			width, ansiYellow, s.Secret)
 	}
-	return appendRequestWaitLines(lines, s, d, row, width)
+	return appendRequestWaitLines(lines, s, d, row, width, reviewBlocked)
 }
 
-func requestLiveMatches(row RequestRow, live store.LiveMetrics, turn *store.LiveRunningItem, queue *store.LiveQueuedItem) bool {
+func requestLiveMatches(row RequestRow, live store.LiveMetrics, turn *store.LiveRunningItem, queues []store.LiveQueuedItem) bool {
 	if turn == nil && (row.running != nil || len(live.Running) > 0) {
 		return false
 	}
 	if row.queued != nil {
-		return queue != nil
+		return len(queues) > 0
 	}
 	return len(live.Queued) == 0 || turn != nil || row.activeReview != nil || row.OpenQuestions > 0 || row.ActiveBlockers > 0
 }
@@ -164,6 +194,20 @@ func requestSubject(role string, cardID *string, task string) string {
 		who += " · " + task
 	}
 	return who
+}
+
+func queueSubject(d *RequestDetail, overview *store.OverviewQueued, q store.LiveQueuedItem) string {
+	if q.CardID != nil {
+		for _, card := range d.Cards {
+			if card.ID == *q.CardID && card.RequestID == q.RequestID && card.Title != "" {
+				return requestSubject(q.Role, q.CardID, card.Title)
+			}
+		}
+		if overview != nil && overview.Participant == q.Participant {
+			return requestSubject(q.Role, q.CardID, derefString(overview.CardTitle))
+		}
+	}
+	return requestSubject(q.Role, q.CardID, "")
 }
 
 func appendRequestTurnLines(lines []styledLine, row RequestRow, turn *store.LiveRunningItem, s *State, width int, now time.Time) []styledLine {
@@ -203,7 +247,7 @@ func requestActivityText(fact *store.OverviewActivity, fetchedAt, now time.Time)
 	return fmt.Sprintf("%s · %s · %s назад", kinds[fact.Kind], statuses[fact.Status], FormatDurationMS(&age))
 }
 
-func requestQueueText(d *RequestDetail, q *store.LiveQueuedItem, now time.Time) string {
+func requestQueueText(d *RequestDetail, q store.LiveQueuedItem, now time.Time) string {
 	switch q.QueueReason {
 	case "ready_for_slot":
 		return "Готово к запуску · причина задержки неизвестна"
@@ -223,17 +267,36 @@ func requestQueueText(d *RequestDetail, q *store.LiveQueuedItem, now time.Time) 
 	}
 }
 
-func appendRequestWaitLines(lines []styledLine, s *State, d *RequestDetail, row RequestRow, width int) []styledLine {
+func appendRequestWaitLines(lines []styledLine, s *State, d *RequestDetail, row RequestRow, width int, reviewBlocked bool) []styledLine {
 	live := d.Metrics.Live
 	if row.running == nil && row.queued == nil && row.activeReview == nil &&
 		len(live.Queued) == 0 && len(live.DependencyWaiting) == 0 &&
 		row.OpenQuestions == 0 && len(live.WaitingForOwner) == 0 && row.ActiveBlockers == 0 && len(live.Blocked) == 0 {
 		return appendWrappedSection(lines, "Ожидание:", "Причина неизвестна", width, ansiDim, s.Secret)
 	}
-	return appendRequestConfirmedWaits(lines, s, d, row, width)
+	return appendRequestConfirmedWaits(lines, s, d, row, width, reviewBlocked)
 }
 
-func appendRequestConfirmedWaits(lines []styledLine, s *State, d *RequestDetail, row RequestRow, width int) []styledLine {
+func appendRequestReviewBlocker(lines []styledLine, s *State, row RequestRow, width int) ([]styledLine, bool) {
+	if row.ActiveBlockers == 0 {
+		return lines, false
+	}
+	for _, item := range s.Snapshot.Attention {
+		if item.ProjectID == row.ProjectID && item.RequestID == row.RequestID && item.Kind == AttentionBlocker &&
+			item.Participant == domain.Coordinator && item.BlockSource == domain.RequestBlockSourceReview &&
+			item.Review != nil && item.Review.ID != "" && domain.ValidRequestBlockReviewState(string(item.Review.State)) {
+			text := fmt.Sprintf("revmux · %s · раунд %d (%s) · %s",
+				roleLabelRU(item.Participant), item.Review.Round, ShortID(item.Review.ID), item.BlockerKind)
+			if item.Review.StopReason != "" {
+				text += " · " + item.Review.StopReason
+			}
+			return appendWrappedSection(lines, "Блокировка:", text, width, ansiRed, s.Secret), true
+		}
+	}
+	return lines, false
+}
+
+func appendRequestConfirmedWaits(lines []styledLine, s *State, d *RequestDetail, row RequestRow, width int, reviewBlocked bool) []styledLine {
 	live := d.Metrics.Live
 	var questions, blockers int
 	for _, item := range s.Snapshot.Attention {
@@ -247,6 +310,9 @@ func appendRequestConfirmedWaits(lines []styledLine, s *State, d *RequestDetail,
 				questions++
 			}
 		case AttentionBlocker:
+			if item.BlockSource == domain.RequestBlockSourceReview {
+				continue
+			}
 			if text, confirmed := currentBlockerText(d, item); confirmed {
 				lines = appendWrappedSection(lines, "Блокировка:", text, width, ansiRed, s.Secret)
 				blockers++
@@ -254,8 +320,18 @@ func appendRequestConfirmedWaits(lines []styledLine, s *State, d *RequestDetail,
 		}
 	}
 	lines = appendRequestDependencies(lines, s, row, live.DependencyWaiting, width)
+	wantBlockers := row.ActiveBlockers
+	metricsBlockers := len(live.Blocked)
+	if reviewBlocked {
+		wantBlockers--
+		for _, b := range live.Blocked {
+			if b.RequestID == row.RequestID && b.ProjectID == row.ProjectID && b.Participant == domain.Coordinator {
+				metricsBlockers--
+			}
+		}
+	}
 	if questions != row.OpenQuestions || questions != len(live.WaitingForOwner) ||
-		blockers != row.ActiveBlockers || blockers != len(live.Blocked) {
+		blockers != wantBlockers || blockers != metricsBlockers {
 		lines = appendRequestLiveUncertain(lines, s, width)
 	}
 	return lines
@@ -297,9 +373,6 @@ func currentBlockerText(d *RequestDetail, item AttentionItem) (string, bool) {
 			continue
 		}
 		who := requestSubject(b.Role, b.CardID, item.CardTitle)
-		if item.BlockSource == domain.RequestBlockSourceReview {
-			who = "revmux"
-		}
 		text := who + " · " + item.BlockerKind
 		if !d.ChannelTruncated && !d.ChannelFailed {
 			for _, notice := range d.BlockerNotices {
