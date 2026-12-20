@@ -548,8 +548,8 @@ func TestBlockerDetailAndRequestDetailCauseAttributionAndMultiDev(t *testing.T) 
 		t.Fatalf("Direction A FetchAttentionDetail picked stale degraded review: %q", attA.ChannelNotice)
 	}
 	reqA := cA.FetchRequestDetail(context.Background(), reqID, "Альфа")
-	if !strings.Contains(reqA.ChannelNotice, "ACP assignment coordinator blocked: timeout") {
-		t.Fatalf("Direction A FetchRequestDetail picked stale degraded review: %q", reqA.ChannelNotice)
+	if len(reqA.BlockerNotices) != 1 || !strings.Contains(reqA.BlockerNotices[0].Notice, "ACP assignment coordinator blocked: timeout") {
+		t.Fatalf("Direction A FetchRequestDetail picked stale degraded review: %+v", reqA.BlockerNotices)
 	}
 
 	// Direction B: old coordinator ACP block at 19:00 -> newer failed review at 19:10 (even with unknown BlockSource).
@@ -578,8 +578,8 @@ func TestBlockerDetailAndRequestDetailCauseAttributionAndMultiDev(t *testing.T) 
 		t.Fatalf("Direction B FetchAttentionDetail missed newer failed review: %q", attB.ChannelNotice)
 	}
 	reqB := cB.FetchRequestDetail(context.Background(), reqID, "Альфа")
-	if !strings.Contains(reqB.ChannelNotice, "max review rounds reached") {
-		t.Fatalf("Direction B FetchRequestDetail missed newer failed review: %q", reqB.ChannelNotice)
+	if len(reqB.BlockerNotices) != 1 || !strings.Contains(reqB.BlockerNotices[0].Notice, "max review rounds reached") {
+		t.Fatalf("Direction B FetchRequestDetail missed newer failed review: %+v", reqB.BlockerNotices)
 	}
 
 	// Multi-developer case: dev1 and dev2 both blocked, plus a failed review at 19:10.
@@ -1305,6 +1305,9 @@ type partialRetryFixture struct {
 	doneCardsFail   atomic.Bool
 	failMetricsHits atomic.Int32
 	failMetrics503  atomic.Bool
+	failCards503    atomic.Bool
+	failShow503     atomic.Bool
+	failShowHits    atomic.Int32
 }
 
 func newPartialRetryFixture(projID, openReq, doneReq, failReq string) *partialRetryFixture {
@@ -1364,8 +1367,8 @@ func (f *partialRetryFixture) serve(w http.ResponseWriter, r *http.Request, proj
 			ID: doneReq, ProjectID: projID, Goal: "Завершённый с 503 карточек", State: "done",
 			Result: &domain.RequestResult{Summary: "Итог done", Revision: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
 		})
-	case "/acp/v1/requests/" + failReq:
-		_ = json.NewEncoder(w).Encode(domain.Request{ID: failReq, ProjectID: projID, Goal: "Запрос с 503 метрик", State: "in_progress"})
+	case "/acp/v1/requests/" + failReq, "/acp/v1/requests/" + failReq + "/cards":
+		f.serveFailRequest(w, r, projID, failReq)
 	case "/acp/v1/requests/" + openReq + "/cards":
 		f.serveCards(w, &f.openCardsHits, &f.openCardsFail, openReq, "c1", "Восстановленная карточка", "development")
 	case "/acp/v1/requests/" + doneReq + "/cards":
@@ -1380,6 +1383,23 @@ func (f *partialRetryFixture) serve(w http.ResponseWriter, r *http.Request, proj
 		}
 		http.NotFound(w, r)
 	}
+}
+
+func (f *partialRetryFixture) serveFailRequest(w http.ResponseWriter, r *http.Request, projID, reqID string) {
+	if strings.HasSuffix(r.URL.Path, "/cards") {
+		if f.failCards503.Load() {
+			http.Error(w, "cards unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "next_after": 0})
+		return
+	}
+	if f.failShow503.Load() {
+		f.failShowHits.Add(1)
+		http.Error(w, "show unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(domain.Request{ID: reqID, ProjectID: projID, Goal: "Запрос с 503 метрик", State: "in_progress"})
 }
 
 func (f *partialRetryFixture) serveOverview(w http.ResponseWriter, projID, openReq, doneReq, failReq string) {
@@ -1544,18 +1564,23 @@ func TestRunnerPartialChildRetrySlowLoadChannelCatchupAndMetricsBackoff(t *testi
 	}
 
 	// 3. Persistent 503 on RequestMetrics -> bounded retries/pause, manual 'r' recovers immediately.
+	fx.failCards503.Store(true)
 	keys <- Key{Code: KeyEsc}
 	keys <- Key{Code: KeyRune, Rune: 'g'}
 	keys <- Key{Code: KeyTab}
 	keys <- Key{Code: KeyDown}
 	keys <- Key{Code: KeyEnter}
 	waitUntilCond(t, "failReq reached auto retry cap", func() bool { return fx.failMetricsHits.Load() == maxAutoMetricsRetries }, diag)
+	fx.failShow503.Store(true)
+	waitUntilCond(t, "show failed during child-only retries", func() bool { return fx.failShowHits.Load() >= 2 }, diag)
+	fx.failShow503.Store(false)
 	baseOv = fx.overviewHits.Load()
 	waitUntilCond(t, "5+ ticks after retry cap", func() bool { return fx.overviewHits.Load() >= baseOv+5 }, diag)
 	if got := fx.failMetricsHits.Load(); got != maxAutoMetricsRetries {
 		t.Fatalf("MetricsFailed auto-retries exceeded cap %d: got %d", maxAutoMetricsRetries, got)
 	}
 	fx.failMetrics503.Store(false)
+	fx.failCards503.Store(false)
 	keys <- Key{Code: KeyRune, Rune: 'r'}
 	waitUntilCond(t, "manual r recovered failReq metrics", func() bool {
 		return fx.failMetricsHits.Load() == maxAutoMetricsRetries+1 && strings.Contains(screen.LastFrame(), "Токены: 4.3k")

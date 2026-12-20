@@ -1485,6 +1485,10 @@ Options and defaults:
 - `--refresh DURATION`: background HTTP refresh cadence between `100ms` and `60s` (default `2s`; live SSE events trigger immediate refreshes when caught up, and periodic polling continues automatically if SSE catch-up is bounded out or disconnected).
 - `--help` / `-h` and `--version` exit `0`; invalid options exit `2`; missing/unsafe credentials or non-TTY execution exit `1` without touching terminal modes.
 
+Request details combine `GET /v1/overview` with `GET /v1/stats/requests/{id}`. Overview provides the current ACP attempt, its latest confirmed action and revmux status. Request metrics confirm the participant, phase and claim ID and provide individual queue reasons and unfinished dependencies. A ready assignment has an unknown delay cause. A deferred setup retry shows its deadline and waits for updated data when the deadline passes.
+
+The action age advances from the age reported by the server plus monotonic time since receipt of the overview page containing it. Turn duration is displayed separately. If an adapter reports a launch without an outcome, the outcome remains unknown until another fact arrives. Disagreement or lost connectivity is visible with the last snapshot time. An open request automatically reconciles after reconnecting, including when returning from help.
+
 An open request retries a failed detail read on the next successful overview refresh. If a completed request still has a running agent, its metrics remain provisional. The TUI backs off between reads and limits automatic metrics attempts to three per unchanged request. Press `r` to retry immediately. Only settled details are cached across reopens.
 
 If the entire project disappears from the active overview, an open question or blocker stays marked as stale until request details confirm an answer or a cleared blocker.

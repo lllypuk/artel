@@ -22,36 +22,22 @@ func (row RequestRow) appendOperationalKey(b *strings.Builder) {
 }
 
 func requestOperationalKey(snap OverviewSnapshot, requestID string) string {
-	for _, rows := range [][]RequestRow{snap.ActiveRequests, snap.QueuedRequests, snap.DoneRequests} {
-		for _, row := range rows {
-			if row.RequestID == requestID {
-				var b strings.Builder
-				fmt.Fprintf(&b, "%s|%s|%d|%d|%d", row.ProjectID, row.State, row.CardVersionSum, row.OpenQuestions, row.ActiveBlockers)
-				row.appendOperationalKey(&b)
-				for _, item := range snap.Attention {
-					if item.RequestID == requestID {
-						fmt.Fprintf(&b, "|%q:%q:%q", item.Key, item.Since, item.BlockSource)
-						if item.Review != nil {
-							fmt.Fprintf(&b, ":%q:%q", item.Review.ID, item.Review.State)
-						}
-					}
-				}
-				return b.String()
+	row, found := snap.findRequestRow(requestID)
+	if !found {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s|%s|%d|%d|%d", row.ProjectID, row.State, row.CardVersionSum, row.OpenQuestions, row.ActiveBlockers)
+	row.appendOperationalKey(&b)
+	for _, item := range snap.Attention {
+		if item.RequestID == requestID {
+			fmt.Fprintf(&b, "|%q:%q:%q", item.Key, item.Since, item.BlockSource)
+			if item.Review != nil {
+				fmt.Fprintf(&b, ":%q:%q", item.Review.ID, item.Review.State)
 			}
 		}
 	}
-	return ""
-}
-
-func requestDetailFingerprint(snap OverviewSnapshot, requestID string) string {
-	fp := requestMaterialFingerprint(snap, requestID)
-	for _, row := range snap.ActiveRequests {
-		if row.RequestID == requestID && row.running != nil && row.running.LastActivity != nil {
-			fact := row.running.LastActivity
-			return fmt.Sprintf("%s|%q:%q:%q", fp, fact.Kind, fact.Status, fact.ObservedAt)
-		}
-	}
-	return fp
+	return b.String()
 }
 
 func confirmedRequestQueues(row RequestRow, live store.LiveMetrics) []store.LiveQueuedItem {
@@ -174,7 +160,7 @@ func requestLiveMatches(row RequestRow, live store.LiveMetrics, turn *store.Live
 	if row.queued != nil {
 		return len(queues) > 0
 	}
-	return len(live.Queued) == 0 || turn != nil || row.activeReview != nil || row.OpenQuestions > 0 || row.ActiveBlockers > 0
+	return len(live.Queued) == 0 || turn != nil || row.activeReview != nil
 }
 
 func appendRequestLiveUncertain(lines []styledLine, s *State, width int) []styledLine {
@@ -224,7 +210,11 @@ func appendRequestTurnLines(lines []styledLine, row RequestRow, turn *store.Live
 	}
 	text += " · " + phase + " · длительность хода " + FormatDurationMS(turn.ElapsedMS)
 	lines = appendWrappedSection(lines, "Сейчас выполняется:", text, width, ansiGreen, s.Secret)
-	return appendWrappedSection(lines, "Последнее действие:", requestActivityText(fact, s.Snapshot.FetchedAt, now),
+	fetchedAt := s.Snapshot.activityFetchedAt[row.RequestID]
+	if fetchedAt.IsZero() {
+		fetchedAt = s.Snapshot.FetchedAt
+	}
+	return appendWrappedSection(lines, "Последнее действие:", requestActivityText(fact, fetchedAt, now),
 		width, ansiDim, s.Secret)
 }
 
@@ -356,7 +346,10 @@ func currentQuestionText(d *RequestDetail, item AttentionItem) (string, bool) {
 	for _, q := range d.Metrics.Live.WaitingForOwner {
 		if q.ProjectID == item.ProjectID && q.RequestID == item.RequestID && q.DecisionID == item.DecisionID {
 			for _, dec := range d.Decisions {
-				if dec.ID == q.DecisionID && strings.TrimSpace(dec.Choice) == "" {
+				if dec.ID == q.DecisionID {
+					if strings.TrimSpace(dec.Choice) != "" || dec.AnsweredAt != "" {
+						return "", false
+					}
 					return dec.Question, true
 				}
 			}

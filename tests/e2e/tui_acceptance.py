@@ -822,23 +822,17 @@ sys.exit(0)
                     )
                     assert "[Вопрос] [Бета]" not in after_answer
 
-                    # Check the real daemon goes away and reconnects in place with details open.
-                    screen.send("\r")
-                    screen.wait_for("active request before daemon restart", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "ход запущен" in f)
-                    alpha_stats = self.cli("stats", "project", "--project", self.projects["alpha"])
-                    assert len(alpha_stats["live"]["running"]) == 1, alpha_stats["live"]
-                    assert self.cli("requests", "show", "--request", self.alpha_queue)["state"] == "todo"
-                    listen = self.endpoint.removeprefix("http://")
-                    daemon_proc.terminate()
-                    assert daemon_proc.wait(timeout=10) == 0
-                    screen.wait_for("real daemon offline", lambda f: "Связь потеряна" in f and "последний снимок в " in f)
-                    with self.daemon(configured=False, listen=listen):
-                        screen.wait_for("real daemon reconnected", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Свежие" in f
-                                        and "ход запущен" not in f and "Состояние уточняется" not in f)
-                        screen.send("q")
-                        rc = proc.wait(timeout=5)
-                        assert rc == 0, f"arteltui exited with {rc}"
+                    before_quit = self.cli("stats", "project", "--project", self.projects["alpha"])["live"]["running"]
+                    assert len(before_quit) == 1, before_quit
+                    screen.send("q")
+                    rc = proc.wait(timeout=5)
+                    assert rc == 0, f"arteltui exited with {rc}"
                     screen.pump(0.1)
+
+                    after_quit = self.cli("stats", "project", "--project", self.projects["alpha"])["live"]["running"]
+                    assert [turn["claim_id"] for turn in after_quit] == [before_quit[0]["claim_id"]], after_quit
+                    queued = self.cli("stats", "request", "--request", self.alpha_queue)
+                    assert any(item["request_id"] == self.alpha_queue for item in queued["live"]["queued"]), queued["live"]
 
                     raw_bytes = bytes(screen.raw)
                     assert b"\x1b[?25h" in raw_bytes and b"\x1b[?1049l" in raw_bytes, "missing terminal restore escape sequences"
@@ -847,6 +841,8 @@ sys.exit(0)
 
                     restored_termios = termios.tcgetattr(slave_fd)
                     assert restored_termios == orig_termios, f"full termios not restored:\norig={orig_termios}\nrestored={restored_termios}"
+
+                    self.check_daemon_restart(master_fd, slave_fd, daemon_proc)
 
                 finally:
                     if proc.poll() is None:
@@ -860,6 +856,36 @@ sys.exit(0)
                 self.hold_file.unlink(missing_ok=True)
                 os.close(master_fd)
                 os.close(slave_fd)
+
+    def check_daemon_restart(self, master_fd, slave_fd, daemon_proc):
+        args = [str(BIN / "arteltui"), "--endpoint", self.endpoint, "--token-file", str(self.token), "--refresh", "200ms"]
+        with subprocess.Popen(args, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=self.env, close_fds=True) as proc:
+            try:
+                screen = PtyScreen(master_fd)
+                screen.wait_for("main overview before daemon restart", lambda f: "Реализовать движок обработки" in f)
+                screen.send("\t")
+                for _ in range(5):
+                    screen.pump()
+                    if "> [Альфа] Реализовать движок обработки" in screen.latest_frame_plain():
+                        break
+                    screen.send("\x1b[B")
+                screen.wait_for("selected active request before restart",
+                                lambda f: "> [Альфа] Реализовать движок обработки" in f)
+                screen.send("\r")
+                screen.wait_for("active request before daemon restart",
+                                lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "ход запущен" in f)
+                listen = self.endpoint.removeprefix("http://")
+                daemon_proc.terminate()
+                assert daemon_proc.wait(timeout=10) == 0
+                screen.wait_for("real daemon offline", lambda f: "Связь потеряна" in f and "последний снимок в " in f)
+                with self.daemon(configured=False, listen=listen):
+                    screen.wait_for("real daemon reconnected", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Свежие" in f
+                                    and "ход запущен" not in f and "Состояние уточняется" not in f)
+                    screen.send("q")
+                    assert proc.wait(timeout=5) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
 
 def load_slot_snapshots():
@@ -882,6 +908,7 @@ class SlotProjectionServer(ThreadingHTTPServer):
         self.step = "ready"
         self.hold_backoff = False
         self.delayed_metrics = threading.Event()
+        self.delayed_at = None
         self.release_metrics = threading.Event()
         self.methods = set()
 
@@ -908,6 +935,7 @@ class SlotProjectionHandler(BaseHTTPRequestHandler):
             payload = snapshot["overview"]
         elif path == f"/v1/stats/requests/{server.request_id}":
             if step == "backoff" and server.hold_backoff:
+                server.delayed_at = time.monotonic()
                 server.delayed_metrics.set()
                 server.release_metrics.wait(timeout=10)
             payload = snapshot["metrics"]
@@ -982,7 +1010,10 @@ def verify_slot_projection_screen(screen, server):
     screen.wait_for("retry time elapsed", lambda f: "ожидается обновление" in f)
     assert server.delayed_metrics.wait(timeout=5), "no retry read to delay"
     server.step = "setup"
-    setup = screen.wait_for("setup despite delayed old queue", lambda f: "коорд · подготовка" in f)
+    remaining = server.delayed_at + 4.0 - time.monotonic()
+    setup = screen.wait_for("setup before the held queue read can time out", lambda f: "коорд · подготовка" in f,
+                            timeout=remaining)
+    assert not server.release_metrics.is_set(), "the old queue must still be held when setup first appears"
     assert "Задержка повтора" not in setup and "Готово к запуску" not in setup, setup
     server.release_metrics.set()
     server.step = "running"

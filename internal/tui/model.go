@@ -166,6 +166,7 @@ type RequestRow struct {
 // OverviewSnapshot holds the merged read-only overview across all active projects.
 type OverviewSnapshot struct {
 	FetchedAt          time.Time
+	activityFetchedAt  map[string]time.Time
 	ServerAsOf         string
 	Projects           []ProjectOverview
 	Attention          []AttentionItem
@@ -230,7 +231,6 @@ type RequestDetail struct {
 	DecisionsFailed  bool
 	Reviews          []domain.RequestReview
 	ReviewsFailed    bool
-	ChannelNotice    string
 	BlockerNotices   []RequestBlockerNotice
 	ChannelTruncated bool
 	ChannelFailed    bool
@@ -813,8 +813,7 @@ func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *Request
 		detail.Reviews = prev.Reviews
 		partialErrs = append(partialErrs, "ревью")
 	}
-	if detail.ChannelFailed && (prev.ChannelNotice != "" || len(prev.BlockerNotices) > 0) {
-		detail.ChannelNotice = prev.ChannelNotice
+	if detail.ChannelFailed && len(prev.BlockerNotices) > 0 {
 		detail.BlockerNotices = prev.BlockerNotices
 		detail.ChannelTruncated = prev.ChannelTruncated
 		partialErrs = append(partialErrs, "канал")

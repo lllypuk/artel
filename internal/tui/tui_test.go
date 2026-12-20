@@ -398,8 +398,8 @@ func TestViewRequestDirectedMessageAndDependency(t *testing.T) {
 	}
 }
 
-// A server clock far ahead must not inflate activity age. Polling over the
-// same activity must also avoid rereading detail endpoints solely as it ages.
+// A server clock far ahead must not inflate activity age. The latest fact
+// comes from the overview independently of the detail refresh fingerprint.
 func TestViewRequestActivityTimeAndFingerprint(t *testing.T) {
 	fetched := time.Now()
 	fact := store.OverviewActivity{Kind: "read", Status: "completed", AgeMS: 2000, ObservedAt: "2099-12-20T01:00:00Z"}
@@ -409,14 +409,14 @@ func TestViewRequestActivityTimeAndFingerprint(t *testing.T) {
 	snap := OverviewSnapshot{ActiveRequests: []RequestRow{{
 		RequestID: "r1", running: &store.OverviewRunning{ClaimID: "attempt-a", TurnPhase: "running", LastActivity: &fact},
 	}}}
-	original := requestDetailFingerprint(snap, "r1")
+	original := requestMaterialFingerprint(snap, "r1")
 	fact.AgeMS += 4000
-	if got := requestDetailFingerprint(snap, "r1"); got != original {
+	if got := requestMaterialFingerprint(snap, "r1"); got != original {
 		t.Fatal("age changed the material fingerprint")
 	}
 	fact.Status = "failed"
-	if got := requestDetailFingerprint(snap, "r1"); got == original {
-		t.Fatal("new activity status must invalidate the detail fingerprint")
+	if got := requestMaterialFingerprint(snap, "r1"); got != original {
+		t.Fatal("a change to the activity alone must not trigger detail reads")
 	}
 }
 
@@ -443,7 +443,10 @@ func TestViewRequestOwnerQuestionWithQueuedCard(t *testing.T) {
 			WaitingForOwner: []store.LiveOwnerWaitItem{{ProjectID: "p1", RequestID: "r1", DecisionID: "q"}},
 			Queued: []store.LiveQueuedItem{{
 				ProjectID: "p1", RequestID: "r1", RequestState: "in_progress", Role: "developer", Participant: card,
-				CardID: &card, QueueReason: "ready_for_slot",
+				CardID: &card, QueueReason: "directed_message",
+			}},
+			DependencyWaiting: []store.LiveDependencyWaitItem{{
+				ProjectID: "p1", RequestID: "r1", CardID: card, UnfinishedDependencies: []string{"dep-a"},
 			}},
 		},
 	}}
@@ -451,9 +454,25 @@ func TestViewRequestOwnerQuestionWithQueuedCard(t *testing.T) {
 	d.metricsOverview = requestOperationalKey(s.Snapshot, d.RequestID)
 	s.Views = append(s.Views, ViewFrame{Kind: ViewRequest, Request: &d})
 	frame := strings.Join(RenderPlainLines(s, 120, 34, now), "\n")
-	if !strings.Contains(frame, "Подготовить отчёт · Готово к запуску") || !strings.Contains(frame, "Выбрать формат?") ||
+	if !strings.Contains(frame, "Подготовить отчёт · Адресованное сообщение ожидает запуска") ||
+		!strings.Contains(frame, "Выбрать формат?") || !strings.Contains(frame, "Карточка card-a ждёт dep-a") ||
 		strings.Contains(frame, "разраб · Вопрос владельцу") {
 		t.Fatalf("expected separate owner question and developer card:\n%s", frame)
+	}
+	for _, dec := range []domain.RequestDecision{{ID: "q", Choice: "Краткий"}, {ID: "q", AnsweredAt: asOf}} {
+		d.Decisions = []domain.RequestDecision{dec}
+		frame = strings.Join(RenderPlainLines(s, 120, 34, now), "\n")
+		if strings.Contains(frame, "Выбрать формат?") {
+			t.Fatalf("details showed a stale overview preview after the answer:\n%s", frame)
+		}
+	}
+	d.Decisions = nil
+	report.OpenRequests[0].Queued = nil
+	s.ApplySnapshot(c.snapshotFromOverviewReport(report), nil)
+	d.metricsOverview = requestOperationalKey(s.Snapshot, d.RequestID)
+	frame = strings.Join(RenderPlainLines(s, 120, 34, now), "\n")
+	if !strings.Contains(frame, "Состояние уточняется") || strings.Contains(frame, "Адресованное сообщение") {
+		t.Fatalf("an owner question masked the queue disagreement:\n%s", frame)
 	}
 }
 

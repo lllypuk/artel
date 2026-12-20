@@ -1367,6 +1367,7 @@ type liveViewRequestFixture struct {
 	failMetrics    atomic.Bool
 	failAttempts   atomic.Int32
 	provisionalCnt atomic.Int32
+	activity       atomic.Int32
 }
 
 func (f *liveViewRequestFixture) handle(w http.ResponseWriter, r *http.Request) {
@@ -1403,6 +1404,15 @@ func (f *liveViewRequestFixture) handle(w http.ResponseWriter, r *http.Request) 
 				Running: &store.OverviewRunning{Role: domain.Coordinator, Participant: domain.Coordinator, ClaimID: "claim-a", TurnPhase: "running", ElapsedMS: &el},
 				Usage:   store.OverviewUsage{ACPTurns: 2, ActiveMS: &summedActive},
 			}}
+			if activity := f.activity.Load(); activity > 0 {
+				status := "in_progress"
+				if activity > 1 {
+					status = "completed"
+				}
+				rep.OpenRequests[0].Running.LastActivity = &store.OverviewActivity{
+					Kind: "read", Status: status, ObservedAt: asOf, AgeMS: tick * 20,
+				}
+			}
 		} else {
 			rep.DoneRequests = []store.OverviewDoneRequest{{
 				ID: testLiveReqID, ProjectID: testProjID, Goal: "Длинный ход в деталях", State: "done",
@@ -1567,6 +1577,13 @@ func TestRunnerViewRequestLiveOpenTurnRefreshOverlapFailureAndCompletion(t *test
 	if fx.cardsHits.Load() != cardsAtOpen {
 		t.Fatalf("live stats request poll unnecessarily re-fetched /cards: got %d want %d", fx.cardsHits.Load(), cardsAtOpen)
 	}
+	fx.activity.Store(1)
+	waitUntilCond(t, "activity drawn from overview", func() bool {
+		return strings.Contains(screen.LastFrame(), "Чтение · сообщено о запуске")
+	}, diag)
+	if fx.cardsHits.Load() != cardsAtOpen {
+		t.Fatalf("new activity triggered a child read: got %d want %d", fx.cardsHits.Load(), cardsAtOpen)
+	}
 
 	// Hide behind ViewHelp ('?'): live polling must pause completely.
 	keys <- Key{Code: KeyRune, Rune: '?'}
@@ -1599,6 +1616,7 @@ func verifyViewRequestErrorCapAndDoneSettling(t *testing.T, fx *liveViewRequestF
 			strings.Contains(screen.LastFrame(), "не удалось обновить: метрики") &&
 			strings.Contains(screen.LastFrame(), "Активно ACP: 25с (сумма ходов 40с)")
 	}, diag)
+	fx.activity.Store(2)
 	capWait := time.Now().Add(190 * time.Millisecond)
 	waitUntilCond(t, "waited past 4th backoff window and live ticks", func() bool { return time.Now().After(capWait) }, diag)
 	if got := fx.failAttempts.Load(); got != maxAutoMetricsRetries {
