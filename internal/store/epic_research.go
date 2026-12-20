@@ -231,6 +231,58 @@ func enqueueEpicResearchTx(ctx context.Context, tx *sql.Tx, goalID, key string, 
 	return json.Marshal(attempt)
 }
 
+// ReplayEpicResearchEnqueue checks mutation_receipts for an already-committed
+// owner research-enqueue command before inspecting live Git state, coordinator
+// profiles, or host isolation.
+func (s *Store) ReplayEpicResearchEnqueue(
+	ctx context.Context,
+	actor, goalID, key, projectID string,
+	expectedVersion int64,
+) (Result, bool, error) {
+	if err := validateEnqueueEpicResearchOwnerInput(actor, goalID, key, EnqueueEpicResearchInput{
+		ProjectID:       projectID,
+		ExpectedVersion: expectedVersion,
+	}); err != nil {
+		return Result{}, false, err
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Result{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	m := epicResearchEnqueueMutation(actor, goalID, key, projectID, expectedVersion)
+	return resultReplay(ctx, tx, m, false)
+}
+
+// CheckEpicResearchTarget verifies that projectID is an active project, goalID
+// belongs to projectID, and the goal carries a managed brief, returning the
+// registered project root path for read-only repository inspection.
+func (s *Store) CheckEpicResearchTarget(ctx context.Context, projectID, goalID string) (string, error) {
+	if !observerUUID(projectID) || !observerUUID(goalID) {
+		return "", domain.Invalid("canonical project and goal UUIDs required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	projectRoot, err := writableProjectRootTx(ctx, tx, projectID)
+	if err != nil {
+		return "", err
+	}
+	goal, err := loadEpicGoalRowTx(ctx, tx, goalID)
+	if err != nil {
+		return "", err
+	}
+	if goal.ProjectID != projectID {
+		return "", &domain.Error{Code: "forbidden", Message: "epic goal belongs to a different project"}
+	}
+	if strings.TrimSpace(goal.Brief) == "" {
+		return "", domain.Conflict("epic goal brief required for research")
+	}
+	return projectRoot, nil
+}
+
 // EnqueueEpicResearch atomically queues one isolated research attempt for a
 // managed epic goal and saves the owner's idempotency receipt. Owner authority
 // is verified before receipt replay so no agent may enqueue or replay research.

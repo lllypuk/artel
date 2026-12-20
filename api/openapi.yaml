@@ -2007,6 +2007,28 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/EpicDecision'}
         default: {$ref: '#/components/responses/Error'}
+  /acp/v1/projects/{project}/epic-goals/{goal}/research:
+    parameters:
+      - {$ref: "#/components/parameters/StatsProjectID"}
+      - {name: goal, in: path, required: true, schema: {$ref: "#/components/schemas/UUID"}}
+    post:
+      operationId: enqueueEpicResearch
+      description: Queue one isolated read-only coordinator research attempt against a managed goal brief without starting implementation. Use expected_version 0 for the initial proposal or the current version after changes_requested.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EpicResearchRequest'}
+      responses:
+        '200':
+          description: Queued attempt or original idempotency receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EpicResearchAttempt'}
+        default: {$ref: '#/components/responses/Error'}
   /acp/v1/projects/{project}/delivery-groups:
     parameters: [{$ref: '#/components/parameters/StatsProjectID'}]
     get:
@@ -3015,6 +3037,30 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         version: {type: integer, format: int64, minimum: 1}
         goal_version: {type: integer, format: int64, minimum: 1}
+    EpicResearchRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {type: integer, format: int64, minimum: 0}
+    EpicResearchAttempt:
+      type: object
+      additionalProperties: false
+      required: [attempt_id, goal_id, project_id, state, expected_version, base_sha, created_at, updated_at]
+      properties:
+        attempt_id: {$ref: '#/components/schemas/UUID'}
+        goal_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        state: {type: string, enum: [queued, setup, running, proposed, failed, superseded, unknown]}
+        expected_version: {type: integer, format: int64, minimum: 0}
+        decision_id: {$ref: '#/components/schemas/UUID'}
+        base_sha: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        reason_code: {type: string}
+        produced_version: {type: integer, format: int64, minimum: 1}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
     EpicGoalView:
       type: object
       additionalProperties: false
@@ -3022,6 +3068,7 @@ components:
       properties:
         next_after: {type: string, description: Opaque cursor for the next page. Omitted on the last page.}
         goal: {$ref: '#/components/schemas/EpicGoal'}
+        research: {$ref: '#/components/schemas/EpicResearchAttempt'}
         versions: {type: array, items: {$ref: '#/components/schemas/EpicGoalVersion'}}
         decisions: {type: array, items: {$ref: '#/components/schemas/EpicDecision'}}
         requests: {type: array, items: {$ref: '#/components/schemas/EpicGoalLink'}}

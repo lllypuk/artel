@@ -237,6 +237,40 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	}, nil
 }
 
+// HasResearchCoordinator checks that arteld loaded --acp-config and configured
+// a coordinator profile for projectID without inspecting disk or Git.
+func (r *ProjectReadiness) HasResearchCoordinator(projectID string) error {
+	if r == nil || !r.acpLoaded {
+		return domain.Conflict("ACP coordinator is not configured; manual propose remains available")
+	}
+	proj, ok := r.loadedProject(projectID)
+	if !ok {
+		return domain.Conflict("project coordinator profile is not configured; manual propose remains available")
+	}
+	if len(proj.Coordinator.Command) == 0 || proj.Coordinator.Home == "" || proj.Coordinator.Model == "" {
+		return domain.Conflict("project coordinator profile is incomplete; manual propose remains available")
+	}
+	return nil
+}
+
+// CheckResearchCoordinator verifies that the configured coordinator profile for
+// projectID is executable and does not overlap daemon or project paths, without
+// leaking filesystem paths or secrets.
+func (r *ProjectReadiness) CheckResearchCoordinator(projectID, projectRoot, repoCommonDir, worktreesRoot string) error {
+	if err := r.HasResearchCoordinator(projectID); err != nil {
+		return err
+	}
+	proj, _ := r.loadedProject(projectID)
+	roleCheck := r.checkRoleProfile(proj.Coordinator, projectRoot, repoCommonDir, worktreesRoot)
+	if roleCheck.Status != CheckPass {
+		if len(roleCheck.Issues) > 0 && roleCheck.Issues[0].Message != "" {
+			return domain.Conflict(roleCheck.Issues[0].Message)
+		}
+		return domain.Conflict("project coordinator profile is unavailable; manual propose remains available")
+	}
+	return nil
+}
+
 func (r *ProjectReadiness) loadedProject(projectID string) (acp.Project, bool) {
 	if !r.acpLoaded || r.config.Projects == nil {
 		return acp.Project{}, false
