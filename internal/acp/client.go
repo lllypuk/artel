@@ -443,6 +443,7 @@ func (c *rpc) configure(s session, p Profile) error {
 	if c.research != nil {
 		c.research.desired = desired
 		c.research.modelID = modelID
+		c.research.confirmMode(s.Options)
 	}
 	return nil
 }

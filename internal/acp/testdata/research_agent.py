@@ -17,7 +17,10 @@ mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
 model_value = "other"
 level_value = "low"
 session_id = ""
-policy_value = "native-default"
+legacy_mode = mode.startswith("native-legacy-")
+policy_id = "permission" if legacy_mode else "mode"
+default_policy = "write" if legacy_mode else "native-default"
+policy_value = default_policy
 
 
 def send(data):
@@ -43,21 +46,36 @@ def options():
         },
     ]
     if mode.startswith("native-"):
-        result.append({
-            "id": "mode",
+        policy = {
+            "id": policy_id,
             "type": "select",
             "currentValue": policy_value,
-            "options": [{"value": "native-default"}, {"value": "native-safe"}],
+            "options": [{"value": default_policy}, {"value": "native-safe"}],
+        }
+        if legacy_mode:
+            policy["category"] = "mode"
+        result.append(policy)
+    if mode == "native-legacy-ambiguous":
+        result.append({
+            "id": "other-mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": "native-safe",
+            "options": [{"value": "native-safe"}],
         })
     return result
 
 
 def publish_policy():
+    if legacy_mode:
+        update = {"sessionUpdate": "current_mode_update", "currentModeId": policy_value}
+    else:
+        update = {"sessionUpdate": "config_option_update", "configOptions": options()}
     send({
         "method": "session/update",
         "params": {
             "sessionId": session_id,
-            "update": {"sessionUpdate": "config_option_update", "configOptions": options()},
+            "update": update,
         },
     })
 
@@ -342,15 +360,15 @@ for raw in sys.stdin:
             model_value = params["value"]
         elif params["configId"] == "reasoning_effort":
             level_value = params["value"]
-        elif params["configId"] == "mode" and mode != "native-unconfirmed":
+        elif params["configId"] == policy_id and mode != "native-unconfirmed":
             policy_value = params["value"]
         send({"id": rid, "result": {"configOptions": options()}})
-        if params["configId"] == "mode" and mode == "native-reset-at-gate":
+        if params["configId"] == policy_id and mode in ("native-reset-at-gate", "native-legacy-reset-at-gate"):
             with socket.socket(socket.AF_UNIX) as barrier:
                 barrier.connect(sys.argv[2])
                 if barrier.recv(1) != b"g":
                     sys.exit(1)
-                policy_value = "native-default"
+                policy_value = default_policy
                 publish_policy()
                 policy_value = "native-safe"
                 publish_policy()
@@ -374,8 +392,10 @@ for raw in sys.stdin:
                 "criteria": [{"id": "inspect", "description": "Inspect project", "check": "Check fixture", "required": True}],
                 "delivery_scope": [{"key": "inspect", "title": "Inspect project", "criteria_ids": ["inspect"]}],
             }))
-            if mode == "native-reset-after-prompt":
-                policy_value = "native-default"
+            if mode in ("native-reset-after-prompt", "native-legacy-reset-after-prompt"):
+                policy_value = default_policy
+                publish_policy()
+            elif mode in ("native-legacy-unchanged", "native-legacy-ambiguous"):
                 publish_policy()
             send({"id": rid, "result": {"stopReason": "end_turn"}})
         elif mode == "ok":

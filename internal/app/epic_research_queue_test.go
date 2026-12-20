@@ -220,6 +220,10 @@ func TestEpicResearchQueueLiveNativeAdapter(t *testing.T) {
 		{mode: "native-ok", prompts: 1},
 		{mode: "native-reset-at-gate", reason: "research_policy_lost"},
 		{mode: "native-reset-after-prompt", reason: "research_policy_lost", prompts: 1},
+		{mode: "native-legacy-reset-at-gate", reason: "research_policy_lost"},
+		{mode: "native-legacy-reset-after-prompt", reason: "research_policy_lost", prompts: 1},
+		{mode: "native-legacy-unchanged", prompts: 1},
+		{mode: "native-legacy-ambiguous", reason: "research_policy_lost", prompts: 1},
 		{mode: "native-unconfirmed", reason: "research_policy_unconfirmed"},
 		{mode: "native-auth-refused", reason: "research_session_refused"},
 		{mode: "native-dirty", reason: "research_verification_failed", prompts: 1},
@@ -229,6 +233,9 @@ func TestEpicResearchQueueLiveNativeAdapter(t *testing.T) {
 			rq := newResearchQueueFixture(t, 10)
 			project := rq.cfg.Projects[rq.project.ID]
 			native := newNativeResearchFixture(t, tt.mode)
+			if strings.HasPrefix(tt.mode, "native-legacy-") {
+				native.SandboxOption.ID = "permission"
+			}
 			project.Research = native
 			rq.cfg.Projects[rq.project.ID] = project
 			script, err := filepath.Abs("../acp/testdata/research_agent.py")
@@ -237,7 +244,7 @@ func TestEpicResearchQueueLiveNativeAdapter(t *testing.T) {
 			}
 			native.Profile.Command = []string{"/usr/bin/python3", script, tt.mode}
 			var gateStopped <-chan struct{}
-			if tt.mode == "native-reset-at-gate" {
+			if strings.HasSuffix(tt.mode, "-reset-at-gate") {
 				gateStopped = holdNativeResearchAfterCommit(t, native)
 			}
 			if tt.mode == "native-cleanup" {

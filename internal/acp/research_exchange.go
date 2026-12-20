@@ -12,12 +12,13 @@ import (
 // all writes, including permission denials, in wire order. Only the durable
 // BeforePrompt callback runs concurrently with that processing.
 type researchExchange struct {
-	frames    chan []byte
-	readError error
-	stop      func()
-	sandbox   *Option
-	desired   []desiredOption
-	modelID   string
+	frames        chan []byte
+	readError     error
+	stop          func()
+	sandbox       *Option
+	desired       []desiredOption
+	modelID       string
+	confirmedMode string
 }
 
 func newResearchExchange(ctx context.Context, scanner *bufio.Scanner, sandbox *Option, stop func()) *researchExchange {
@@ -114,12 +115,29 @@ func (x *researchExchange) checkUpdate(f frame, sessionID string) error {
 		if len(f.ID) != 0 || !x.matches(update.Update.ConfigOptions) {
 			return ErrResearchPolicyLost
 		}
+		x.confirmMode(update.Update.ConfigOptions)
 	case "current_mode_update":
-		if x.sandbox.ID == "mode" && (len(f.ID) != 0 || update.Update.CurrentModeID != x.sandbox.Value) {
+		if len(f.ID) != 0 || x.confirmedMode == "" || update.Update.CurrentModeID != x.confirmedMode {
 			return ErrResearchPolicyLost
 		}
 	}
 	return nil
+}
+
+// A legacy mode update carries a value without an option ID. It confirms the
+// sandbox only when the option matches the sandbox and is the only mode.
+func (x *researchExchange) confirmMode(options []option) {
+	x.confirmedMode = ""
+	for _, opt := range options {
+		if opt.Category != "mode" && opt.ID != "mode" {
+			continue
+		}
+		if opt.ID != x.sandbox.ID || x.confirmedMode != "" {
+			x.confirmedMode = ""
+			return
+		}
+		x.confirmedMode = x.sandbox.Value
+	}
 }
 
 func (x *researchExchange) matches(options []option) bool {
