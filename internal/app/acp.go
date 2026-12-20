@@ -27,8 +27,9 @@ type ACPWorkers struct {
 	// CleanupLock optionally supplies an already-acquired ACP cleanup lock
 	// after startup reconciliation; Run acquires, recovers, and closes its own
 	// lock only when CleanupLock is nil.
-	CleanupLock *os.File
-	Workspaces  *RequestWorkspaces
+	CleanupLock    *os.File
+	Workspaces     *RequestWorkspaces
+	BackgroundWork BackgroundWorkRunner
 }
 
 // ServicedCoordinatorProjectsFromACP returns the set of project IDs that have a
@@ -111,6 +112,10 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 		workspaces = NewRequestWorkspaces(w.Database, w.Paths.DataDir, WorkspaceForbiddenRoots(w.Paths, instance, w.Config)...)
 		workspaces.SetReviewPolicies(ReviewPoliciesFromACP(w.Config))
 	}
+	bg := w.BackgroundWork
+	if bg == nil {
+		bg = NewBackgroundOperations(WithEpicResearch(NewEpicResearchQueueHandler(w.Database, w.Paths, instance, w.Config)))
+	}
 	workers, cancel := context.WithCancel(ctx)
 	defer cancel()
 	projectLimits := make(map[string]int, len(w.Config.Projects))
@@ -121,7 +126,7 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	failed := make(chan error, len(w.Config.Projects))
 	for id, p := range w.Config.Projects {
 		wg.Go(func() {
-			if e := w.project(workers, instance, id, p, projectLimits, lock, workspaces); e != nil && workers.Err() == nil {
+			if e := w.project(workers, instance, id, p, projectLimits, lock, workspaces, bg); e != nil && workers.Err() == nil {
 				failed <- e
 				cancel()
 			}
@@ -146,7 +151,7 @@ func signalSlotWake(wake chan<- struct{}) {
 	}
 }
 
-func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project, projectLimits map[string]int, lock *os.File, workspaces *RequestWorkspaces) error {
+func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project, projectLimits map[string]int, lock *os.File, workspaces *RequestWorkspaces, bg BackgroundWorkRunner) error {
 	limit := p.EffectiveMaxConcurrentRequests()
 	profileResolver := func(participant, workspace string) store.ACPTurnProfile {
 		profile := p.Developer
@@ -162,7 +167,7 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 		}
 	}
 	if limit <= 1 {
-		return w.projectSlot(ctx, instance, id, p, 1, projectLimits, profileResolver, lock, workspaces, nil)
+		return w.projectSlot(ctx, instance, id, p, 1, projectLimits, profileResolver, lock, workspaces, bg, nil)
 	}
 	slotCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -171,7 +176,7 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 	var wg sync.WaitGroup
 	for range limit {
 		wg.Go(func() {
-			if e := w.projectSlot(slotCtx, instance, id, p, limit, projectLimits, profileResolver, lock, workspaces, wake); e != nil && slotCtx.Err() == nil {
+			if e := w.projectSlot(slotCtx, instance, id, p, limit, projectLimits, profileResolver, lock, workspaces, bg, wake); e != nil && slotCtx.Err() == nil {
 				failed <- e
 				cancel()
 			}
@@ -195,17 +200,22 @@ func (w *ACPWorkers) projectSlot(
 	profileResolver func(participant, workspace string) store.ACPTurnProfile,
 	lock *os.File,
 	workspaces *RequestWorkspaces,
+	bg BackgroundWorkRunner,
 	wake chan struct{},
 ) error {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
+	claimOpts := store.ProjectWorkClaimOptions{
+		MaxConcurrent:   limit,
+		ProjectLimits:   projectLimits,
+		ReviewMaxRounds: projectReviewMaxRounds(p),
+		Profile:         profileResolver,
+	}
+	if bg != nil {
+		bg.ApplyClaimOptions(&claimOpts)
+	}
 	for ctx.Err() == nil {
-		work, err := w.Database.ClaimProjectWork(ctx, id, store.ProjectWorkClaimOptions{
-			MaxConcurrent:   limit,
-			ProjectLimits:   projectLimits,
-			ReviewMaxRounds: projectReviewMaxRounds(p),
-			Profile:         profileResolver,
-		})
+		work, err := w.Database.ClaimProjectWork(ctx, id, claimOpts)
 		if err != nil {
 			return err
 		}
@@ -220,6 +230,16 @@ func (w *ACPWorkers) projectSlot(
 		signalSlotWake(wake)
 		if work.Review != nil {
 			if err = w.runReview(ctx, work.Review, p.Review, lock, workspaces); err != nil {
+				return err
+			}
+			signalSlotWake(wake)
+			continue
+		}
+		if work.BackgroundKind() != "" {
+			if bg == nil {
+				return fmt.Errorf("%w: %s", ErrUnsupportedBackgroundWork, work.BackgroundKind())
+			}
+			if err = bg.Run(ctx, p, work, lock, workspaces); err != nil {
 				return err
 			}
 			signalSlotWake(wake)

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 // ProjectWorkClaimOptions controls unified claiming of ready ACP turns and
@@ -49,6 +51,15 @@ type ClaimedProjectWork struct {
 	Assignment *ACPAssignment
 	Review     *ClaimedReview
 	Research   *ClaimedEpicResearch
+}
+
+// BackgroundKind returns the background operation kind claimed in w, or empty
+// when w is nil or carries an ACP assignment or revmux review.
+func (w *ClaimedProjectWork) BackgroundKind() domain.BackgroundOperationKind {
+	if w != nil && w.Research != nil {
+		return domain.BackgroundOperationEpicResearch
+	}
+	return ""
 }
 
 const (

@@ -15,6 +15,31 @@ import (
 
 const epicGoalActionResearchEnqueue = "research-enqueue"
 
+// ErrEpicResearchStale reports that an active research attempt's project, goal
+// version, or owner decision changed before prompt start or result acceptance.
+var ErrEpicResearchStale = errors.New("epic research attempt is stale")
+
+// EpicResearchStaleError carries the terminal operation state and safe reason
+// code for a stale epic research attempt.
+type EpicResearchStaleError struct {
+	State      domain.BackgroundOperationState
+	ReasonCode string
+}
+
+func (e *EpicResearchStaleError) Error() string {
+	return fmt.Sprintf("epic research stale (%s: %s)", e.State, e.ReasonCode)
+}
+
+func (e *EpicResearchStaleError) Unwrap() error { return ErrEpicResearchStale }
+
+// EpicResearchPromptContext carries the durable goal brief, optional prior
+// version, and optional changes_requested decision for building a research prompt.
+type EpicResearchPromptContext struct {
+	Goal          domain.EpicGoal
+	LatestVersion *domain.EpicGoalVersion
+	Decision      *domain.EpicGoalDecision
+}
+
 // EnqueueEpicResearchInput records an owner's explicit request for one
 // isolated coordinator research attempt against a managed epic goal.
 // ProjectRoot, RepoCommonDir, and BaseSHA are pinned by the daemon outside
@@ -284,18 +309,32 @@ type queuedEpicResearchRow struct {
 	projectRoot     string
 }
 
-func loadQueuedEpicResearchTx(ctx context.Context, tx *sql.Tx, opID string) (*queuedEpicResearchRow, error) {
+func loadEpicResearchRowTx(ctx context.Context, tx *sql.Tx, opID string, state domain.BackgroundOperationState, expectedClaim string) (*queuedEpicResearchRow, error) {
 	var row queuedEpicResearchRow
-	err := tx.QueryRowContext(ctx,
-		`SELECT o.id, o.project_id, a.goal_id, o.workspace, a.repo_common_dir, a.base_sha,
+	var err error
+	if expectedClaim != "" {
+		err = tx.QueryRowContext(ctx,
+			`SELECT o.id, o.project_id, a.goal_id, o.workspace, a.repo_common_dir, a.base_sha,
  a.expected_version, a.decision_id, a.active, p.archived, p.root_path
  FROM background_operations o
  JOIN epic_research_attempts a ON a.operation_id = o.id
  JOIN projects p ON p.id = o.project_id
- WHERE o.id = ? AND o.kind = ? AND o.state = 'queued'`,
-		opID, string(domain.BackgroundOperationEpicResearch)).Scan(
-		&row.operationID, &row.projectID, &row.goalID, &row.workspace, &row.repoCommonDir,
-		&row.baseSHA, &row.expectedVersion, &row.decisionID, &row.active, &row.projectArchived, &row.projectRoot)
+ WHERE o.id = ? AND o.kind = ? AND o.state = ? AND o.claim = ?`,
+			opID, string(domain.BackgroundOperationEpicResearch), string(state), expectedClaim).Scan(
+			&row.operationID, &row.projectID, &row.goalID, &row.workspace, &row.repoCommonDir,
+			&row.baseSHA, &row.expectedVersion, &row.decisionID, &row.active, &row.projectArchived, &row.projectRoot)
+	} else {
+		err = tx.QueryRowContext(ctx,
+			`SELECT o.id, o.project_id, a.goal_id, o.workspace, a.repo_common_dir, a.base_sha,
+ a.expected_version, a.decision_id, a.active, p.archived, p.root_path
+ FROM background_operations o
+ JOIN epic_research_attempts a ON a.operation_id = o.id
+ JOIN projects p ON p.id = o.project_id
+ WHERE o.id = ? AND o.kind = ? AND o.state = ?`,
+			opID, string(domain.BackgroundOperationEpicResearch), string(state)).Scan(
+			&row.operationID, &row.projectID, &row.goalID, &row.workspace, &row.repoCommonDir,
+			&row.baseSHA, &row.expectedVersion, &row.decisionID, &row.active, &row.projectArchived, &row.projectRoot)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -303,6 +342,10 @@ func loadQueuedEpicResearchTx(ctx context.Context, tx *sql.Tx, opID string) (*qu
 		return nil, err
 	}
 	return &row, nil
+}
+
+func loadQueuedEpicResearchTx(ctx context.Context, tx *sql.Tx, opID string) (*queuedEpicResearchRow, error) {
+	return loadEpicResearchRowTx(ctx, tx, opID, domain.BackgroundOperationQueued, "")
 }
 
 func checkQueuedEpicResearchFreshTx(ctx context.Context, tx *sql.Tx, row *queuedEpicResearchRow) (domain.BackgroundOperationState, string, error) {
@@ -436,4 +479,163 @@ func (s *Store) ReconcileUnservicedEpicResearch(ctx context.Context, servicedCoo
 		reasonCode = "acp_not_configured"
 	}
 	return s.ReconcileUnservicedBackgroundOperations(ctx, domain.BackgroundOperationEpicResearch, servicedCoordinatorProjects, reasonCode)
+}
+
+func verifyClaimedEpicResearchRow(row *queuedEpicResearchRow, opID, projectID, goalID string, expectedVersion int64, decisionID, baseSHA string) error {
+	if row == nil || !row.active ||
+		row.projectID != projectID ||
+		row.goalID != goalID ||
+		row.expectedVersion != expectedVersion ||
+		row.decisionID != decisionID ||
+		(baseSHA != "" && row.baseSHA != baseSHA) {
+		return fmt.Errorf("%w: epic research attempt %s claim mismatch", ErrBackgroundOperationStateMismatch, opID)
+	}
+	return nil
+}
+
+// LoadEpicResearchPromptContext loads the goal brief, optional prior version,
+// and optional changes_requested decision for a setup-claimed research attempt,
+// returning *EpicResearchStaleError if the goal or project is already stale.
+func (s *Store) LoadEpicResearchPromptContext(ctx context.Context, claimed *ClaimedEpicResearch) (EpicResearchPromptContext, error) {
+	if claimed == nil || !observerUUID(claimed.AttemptID) || !observerUUID(claimed.Claim) {
+		return EpicResearchPromptContext{}, domain.Invalid("invalid claimed epic research")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return EpicResearchPromptContext{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	row, err := loadEpicResearchRowTx(ctx, tx, claimed.AttemptID, domain.BackgroundOperationSetup, claimed.Claim)
+	if err != nil {
+		return EpicResearchPromptContext{}, err
+	}
+	if err := verifyClaimedEpicResearchRow(row, claimed.AttemptID, claimed.ProjectID, claimed.GoalID, claimed.ExpectedVersion, claimed.DecisionID, claimed.BaseSHA); err != nil {
+		return EpicResearchPromptContext{}, err
+	}
+	staleState, staleReason, err := checkQueuedEpicResearchFreshTx(ctx, tx, row)
+	if err != nil {
+		return EpicResearchPromptContext{}, err
+	}
+	if staleState != "" {
+		return EpicResearchPromptContext{}, &EpicResearchStaleError{State: staleState, ReasonCode: staleReason}
+	}
+	goal, err := loadEpicGoalRowTx(ctx, tx, claimed.GoalID)
+	if err != nil {
+		return EpicResearchPromptContext{}, err
+	}
+	out := EpicResearchPromptContext{Goal: goal}
+	if claimed.ExpectedVersion > 0 {
+		ver, err := loadLatestEpicGoalVersionTx(ctx, tx, claimed.GoalID)
+		if err != nil {
+			return EpicResearchPromptContext{}, err
+		}
+		out.LatestVersion = &ver
+	}
+	if claimed.DecisionID != "" {
+		var raw []byte
+		if err := tx.QueryRowContext(ctx, "SELECT record FROM epic_goal_decisions WHERE id=? AND goal_id=?",
+			claimed.DecisionID, claimed.GoalID).Scan(&raw); err != nil {
+			return EpicResearchPromptContext{}, err
+		}
+		var dec domain.EpicGoalDecision
+		if err := json.Unmarshal(raw, &dec); err != nil {
+			return EpicResearchPromptContext{}, err
+		}
+		out.Decision = &dec
+	}
+	return out, nil
+}
+
+// StartEpicResearchPrompt atomically verifies claim, project, goal version, and
+// decision freshness before transitioning a setup research attempt to running.
+// If stale, it returns *EpicResearchStaleError without releasing the setup slot
+// so the caller can finish process and worktree cleanup first.
+func (s *Store) StartEpicResearchPrompt(ctx context.Context, claimed *ClaimedEpicResearch) error {
+	if claimed == nil || !observerUUID(claimed.AttemptID) || !observerUUID(claimed.Claim) {
+		return domain.Invalid("invalid claimed epic research")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	row, err := loadEpicResearchRowTx(ctx, tx, claimed.AttemptID, domain.BackgroundOperationSetup, claimed.Claim)
+	if err != nil {
+		return err
+	}
+	if err := verifyClaimedEpicResearchRow(row, claimed.AttemptID, claimed.ProjectID, claimed.GoalID, claimed.ExpectedVersion, claimed.DecisionID, claimed.BaseSHA); err != nil {
+		return err
+	}
+	staleState, staleReason, err := checkQueuedEpicResearchFreshTx(ctx, tx, row)
+	if err != nil {
+		return err
+	}
+	if staleState != "" {
+		return &EpicResearchStaleError{State: staleState, ReasonCode: staleReason}
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	res, err := tx.ExecContext(ctx,
+		`UPDATE background_operations
+ SET state='running', updated_at=?
+ WHERE id=? AND kind=? AND state='setup' AND claim=?
+  AND EXISTS (SELECT 1 FROM epic_research_attempts a WHERE a.operation_id=background_operations.id AND a.active=1)`,
+		now, claimed.AttemptID, string(domain.BackgroundOperationEpicResearch), claimed.Claim)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("%w: start epic research prompt %s affected %d rows",
+			ErrBackgroundOperationStateMismatch, claimed.AttemptID, n)
+	}
+	return tx.Commit()
+}
+
+// FinishEpicResearch transitions a claimed setup or running research attempt to
+// a non-succeeded terminal state (failed, superseded, or unknown) after process
+// and worktree cleanup has been confirmed.
+func (s *Store) FinishEpicResearch(
+	ctx context.Context,
+	claimed *ClaimedEpicResearch,
+	fromState domain.BackgroundOperationState,
+	toState domain.BackgroundOperationState,
+	reasonCode string,
+) error {
+	if claimed == nil || !observerUUID(claimed.AttemptID) || !observerUUID(claimed.Claim) ||
+		(fromState != domain.BackgroundOperationSetup && fromState != domain.BackgroundOperationRunning) ||
+		!domain.TerminalBackgroundOperationState(toState) || toState == domain.BackgroundOperationSucceeded {
+		return domain.Invalid("invalid epic research finish transition")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	if err := finishBackgroundOperationWithClaimTx(ctx, tx, claimed.AttemptID, domain.BackgroundOperationEpicResearch,
+		fromState, claimed.Claim, toState, reasonCode, now, nil); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func verifyRunningEpicResearchAttemptTx(ctx context.Context, tx *sql.Tx, turn EpicResearchTurn) error {
+	row, err := loadEpicResearchRowTx(ctx, tx, turn.TurnID, domain.BackgroundOperationRunning, turn.Claim)
+	if err != nil {
+		return err
+	}
+	if err := verifyClaimedEpicResearchRow(row, turn.TurnID, turn.ProjectID, turn.GoalID, turn.ExpectedVersion, turn.DecisionID, turn.BaseSHA); err != nil {
+		return err
+	}
+	staleState, staleReason, err := checkQueuedEpicResearchFreshTx(ctx, tx, row)
+	if err != nil {
+		return err
+	}
+	if staleState != "" {
+		return &EpicResearchStaleError{State: staleState, ReasonCode: staleReason}
+	}
+	return nil
 }

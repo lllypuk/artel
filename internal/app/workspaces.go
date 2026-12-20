@@ -76,6 +76,22 @@ func (w *RequestWorkspaces) lockPath(ctx context.Context, projectRoot string) (f
 	}
 }
 
+// LockProject serializes per-project Git workspace operations on projectRoot.
+func (w *RequestWorkspaces) LockProject(ctx context.Context, projectRoot string) (func(), error) {
+	return w.lockPath(ctx, projectRoot)
+}
+
+// InspectProject checks projectRoot's Git repository identity, committed HEAD,
+// and worktree constraints under the per-project lock without mutating Git state.
+func (w *RequestWorkspaces) InspectProject(ctx context.Context, projectRoot string) (worktree.ProjectInspection, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return worktree.ProjectInspection{}, err
+	}
+	defer unlock()
+	return w.manager.InspectProject(ctx, projectRoot), nil
+}
+
 // SetReviewPolicies sets per-project revmux policies loaded from trusted daemon config.
 func (w *RequestWorkspaces) SetReviewPolicies(policies map[string]store.ReviewPolicy) {
 	w.policiesMu.Lock()

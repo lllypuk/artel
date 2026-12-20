@@ -62,17 +62,41 @@ func finishBackgroundOperationTx(
 	reasonCode, now string,
 	producedVersion *int64,
 ) error {
+	return finishBackgroundOperationWithClaimTx(ctx, tx, opID, kind, fromState, "", toState, reasonCode, now, producedVersion)
+}
+
+func finishBackgroundOperationWithClaimTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	opID string,
+	kind domain.BackgroundOperationKind,
+	fromState domain.BackgroundOperationState,
+	expectedClaim string,
+	toState domain.BackgroundOperationState,
+	reasonCode, now string,
+	producedVersion *int64,
+) error {
 	if strings.TrimSpace(string(kind)) == "" ||
 		!domain.ValidBackgroundOperationState(fromState) ||
 		domain.TerminalBackgroundOperationState(fromState) ||
 		!domain.TerminalBackgroundOperationState(toState) {
 		return domain.Invalid("invalid background operation state transition")
 	}
-	res, err := tx.ExecContext(ctx,
-		`UPDATE background_operations
+	var res sql.Result
+	var err error
+	if expectedClaim != "" {
+		res, err = tx.ExecContext(ctx,
+			`UPDATE background_operations
+ SET state=?, claim='', reason_code=?, updated_at=?, finished_at=coalesce(finished_at, ?)
+ WHERE id=? AND kind=? AND state=? AND claim=?`,
+			string(toState), reasonCode, now, now, opID, string(kind), string(fromState), expectedClaim)
+	} else {
+		res, err = tx.ExecContext(ctx,
+			`UPDATE background_operations
  SET state=?, claim='', reason_code=?, updated_at=?, finished_at=coalesce(finished_at, ?)
  WHERE id=? AND kind=? AND state=?`,
-		string(toState), reasonCode, now, now, opID, string(kind), string(fromState))
+			string(toState), reasonCode, now, now, opID, string(kind), string(fromState))
+	}
 	if err != nil {
 		return err
 	}

@@ -656,11 +656,26 @@ func TestRecoverACPBackgroundOperationsSetupRunningAndQueued(t *testing.T) {
 	gProposed, propIn := newEpicBrief(t, b)
 	mustEnqueueEpicResearch(t, b.s, gProposed, "", sampleResearchInput(b.projectID, "/test-review", sha, 0))
 	claimedProposed := mustClaimResearchWork(t, b.s, b.projectID, opt4, gProposed)
-	if _, err := b.s.db.ExecContext(t.Context(), "UPDATE background_operations SET state='running' WHERE id=?", claimedProposed.AttemptID); err != nil {
+	if err := b.s.StartEpicResearchPrompt(t.Context(), claimedProposed); err != nil {
 		t.Fatal(err)
 	}
-	turn := EpicResearchTurn{ProjectID: b.projectID, GoalID: gProposed, TurnID: claimedProposed.AttemptID, BaseSHA: sha, ExpectedVersion: 0}
+	turn := EpicResearchTurn{
+		ProjectID: b.projectID, GoalID: gProposed, TurnID: claimedProposed.AttemptID, BaseSHA: sha,
+		ExpectedVersion: 0, Claim: claimedProposed.Claim, DecisionID: claimedProposed.DecisionID,
+	}
 	if _, err := b.s.AcceptEpicResearch(t.Context(), turn, researchFixture{checked: turn, proposal: propIn}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash fixture where the version row exists with research_turn_id
+	// while background_operations/attempt remained running prior to recovery.
+	if _, err := b.s.db.ExecContext(t.Context(),
+		"UPDATE background_operations SET state='running', claim=?, finished_at=NULL WHERE id=?",
+		claimedProposed.Claim, claimedProposed.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.db.ExecContext(t.Context(),
+		"UPDATE epic_research_attempts SET produced_version=NULL, active=1 WHERE operation_id=?",
+		claimedProposed.AttemptID); err != nil {
 		t.Fatal(err)
 	}
 

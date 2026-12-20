@@ -1,0 +1,752 @@
+package app_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+type researchQueueFixture struct {
+	t          *testing.T
+	f          *fixture
+	project    domain.Project
+	baseSHA    string
+	commonDir  string
+	tokenFile  string
+	ownerToken string
+	coordHome  string
+	devHome    string
+	cfg        acp.Config
+}
+
+func newResearchQueueFixture(t *testing.T, turnTimeoutSeconds int) *researchQueueFixture {
+	t.Helper()
+	f, p, baseSHA := setupGitACPFixture(t)
+	ownerToken := uuid.NewV4().String()
+	tokenDir := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(tokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(tokenDir, "owner.token")
+	if err := local.WritePrivateFile(tokenFile, []byte(ownerToken+"\n"), false); err != nil {
+		t.Fatal(err)
+	}
+	coordHome := t.TempDir()
+	devHome := t.TempDir()
+	commonDir := filepath.Join(p.RootPath, ".git")
+	if turnTimeoutSeconds <= 0 {
+		turnTimeoutSeconds = 30
+	}
+	cfg := acp.Config{
+		Artelctl:           "/usr/bin/true",
+		TurnTimeoutSeconds: turnTimeoutSeconds,
+		Projects: map[string]acp.Project{
+			p.ID: {
+				MaxConcurrentRequests: 2,
+				Coordinator:           acp.Profile{Command: []string{"/usr/bin/true"}, Home: coordHome, Model: "coord-model"},
+				Developer:             acp.Profile{Command: []string{"/usr/bin/true"}, Home: devHome, Model: "dev-model"},
+			},
+		},
+	}
+	return &researchQueueFixture{
+		t:          t,
+		f:          f,
+		project:    p,
+		baseSHA:    baseSHA,
+		commonDir:  commonDir,
+		tokenFile:  tokenFile,
+		ownerToken: ownerToken,
+		coordHome:  coordHome,
+		devHome:    devHome,
+		cfg:        cfg,
+	}
+}
+
+func (rq *researchQueueFixture) createBrief(brief string) domain.EpicGoal {
+	rq.t.Helper()
+	res, err := rq.f.s.RequestEpicGoal(rq.t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
+		ProjectID: rq.project.ID,
+		Brief:     brief,
+	})
+	if err != nil {
+		rq.t.Fatal(err)
+	}
+	var goal domain.EpicGoal
+	if err := json.Unmarshal(res.Body, &goal); err != nil {
+		rq.t.Fatal(err)
+	}
+	return goal
+}
+
+func (rq *researchQueueFixture) enqueueResearch(goalID string, expectedVersion int64) domain.EpicResearchAttempt {
+	rq.t.Helper()
+	res, err := rq.f.s.EnqueueEpicResearch(rq.t.Context(), domain.RequestOwner, goalID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
+		ProjectID:       rq.project.ID,
+		ExpectedVersion: expectedVersion,
+		ProjectRoot:     rq.project.RootPath,
+		RepoCommonDir:   rq.commonDir,
+		BaseSHA:         rq.baseSHA,
+	})
+	if err != nil {
+		rq.t.Fatal(err)
+	}
+	var att domain.EpicResearchAttempt
+	if err := json.Unmarshal(res.Body, &att); err != nil {
+		rq.t.Fatal(err)
+	}
+	return att
+}
+
+func (rq *researchQueueFixture) startWorkers() (stop func() error) {
+	rq.t.Helper()
+	ctx, cancel := context.WithCancel(rq.t.Context())
+	workers := app.ACPWorkers{
+		Config:     rq.cfg,
+		Database:   rq.f.s,
+		Paths:      local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile},
+		OwnerToken: rq.ownerToken,
+		Endpoint:   "http://127.0.0.1:1",
+	}
+	done := make(chan error, 1)
+	go func() { done <- workers.Run(ctx) }()
+	var once sync.Once
+	var runErr error
+	stop = func() error {
+		once.Do(func() {
+			cancel()
+			runErr = <-done
+		})
+		return runErr
+	}
+	rq.t.Cleanup(func() { _ = stop() })
+	return stop
+}
+
+func (rq *researchQueueFixture) waitResearchState(goalID string, want domain.EpicResearchState) domain.EpicGoalView {
+	rq.t.Helper()
+	var view domain.EpicGoalView
+	acpEventually(rq.t, func() bool {
+		v, err := rq.f.s.ReadEpicGoal(rq.t.Context(), rq.project.ID, goalID)
+		if err != nil || v.Research == nil || v.Research.State != want {
+			return false
+		}
+		view = v
+		return true
+	})
+	return view
+}
+
+func validProposalJSON(goalText, checkA string) string {
+	payload := map[string]any{
+		"goal":       goalText,
+		"boundaries": []string{"Local repository only; no remote push."},
+		"criteria": []map[string]any{
+			{"id": "auth-revoke", "description": "Revoke active tokens", "check": checkA, "required": true},
+			{"id": "audit-entry", "description": "Record audit event", "check": "Audit test verifies log row", "required": true},
+		},
+		"delivery_scope": []map[string]any{
+			{"key": "token-revoke", "title": "Revoke tokens", "summary": "Invalidate active session", "criteria_ids": []string{"auth-revoke"}},
+			{"key": "audit-log", "title": "Add audit log", "summary": "Write audit record", "criteria_ids": []string{"audit-entry"}, "depends_on": []string{"token-revoke"}},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	return string(raw)
+}
+
+func sampleManualProposal(projectID string, expectedVersion int64, goalText string) store.ReviseEpicGoalVersionInput {
+	return store.ReviseEpicGoalVersionInput{
+		ProjectID:       projectID,
+		ExpectedVersion: expectedVersion,
+		Goal:            goalText,
+		Boundaries:      []string{"Manual boundary"},
+		Criteria: []domain.EpicGoalCriterion{
+			{ID: "manual-crit", Description: "Manual criterion", Check: "Manual test passes", Required: true},
+		},
+		DeliveryScope: []domain.EpicGoalDeliveryItem{
+			{Key: "manual-item", Title: "Manual work", CriteriaIDs: []string{"manual-crit"}},
+		},
+	}
+}
+
+func assertResearchPromptAndDeniedPaths(t *testing.T, rq *researchQueueFixture, prompts []string, deniedSnapshots [][]string) {
+	t.Helper()
+	if len(prompts) != 2 {
+		t.Fatalf("expected 2 research prompts, got %d", len(prompts))
+	}
+	for i, p := range prompts {
+		if !strings.Contains(p, "Revoke active user sessions on password reset") {
+			t.Fatalf("prompt %d missing brief: %s", i+1, p)
+		}
+		if strings.Contains(p, rq.ownerToken) || strings.Contains(p, rq.tokenFile) {
+			t.Fatalf("prompt %d leaked owner token or token path", i+1)
+		}
+	}
+	if !strings.Contains(prompts[1], "Revoke live sessions v1") || !strings.Contains(prompts[1], "Check already-open sessions immediately") {
+		t.Fatalf("v2 prompt missing prior version or owner comment: %s", prompts[1])
+	}
+	joinedDenied := strings.Join(deniedSnapshots[0], "\n")
+	for _, mustDeny := range []string{rq.tokenFile, rq.coordHome, rq.devHome} {
+		if !strings.Contains(joinedDenied, mustDeny) {
+			t.Fatalf("expected %s in DeniedPaths, got %v", mustDeny, deniedSnapshots[0])
+		}
+	}
+}
+
+func assertProposedEpicVersion(t *testing.T, v domain.EpicGoalView, wantVersion int64, wantTurnID, wantSHA string, wantAffected int) {
+	t.Helper()
+	if v.Goal.CurrentVersion != wantVersion || int64(len(v.Versions)) != wantVersion ||
+		v.Research == nil || v.Research.AttemptID != wantTurnID || v.Research.ProducedVersion != wantVersion {
+		t.Fatalf("unexpected v%d research summary: %+v", wantVersion, v)
+	}
+	ver := v.Versions[wantVersion-1]
+	if ver.CreatedBy != domain.Coordinator || ver.ResearchTurnID != wantTurnID || ver.ResearchBaseSHA != wantSHA || len(v.Requests) != 0 {
+		t.Fatalf("unexpected v%d proposal version: %+v requests=%d", wantVersion, ver, len(v.Requests))
+	}
+	if wantAffected > 0 && (ver.Diff == nil || len(ver.Diff.AffectedItems) != wantAffected) {
+		t.Fatalf("expected %d affected items in v%d diff, got %+v", wantAffected, wantVersion, ver.Diff)
+	}
+}
+
+// TestEpicResearchQueueV1AndRevisionV2WithPromptBoundaries verifies end-to-end
+// v1 proposal creation and v2 revision after changes_requested through
+// ACPWorkers, checking prompt contents, secret/path isolation, and no premature
+// implementation requests.
+func TestEpicResearchQueueV1AndRevisionV2WithPromptBoundaries(t *testing.T) {
+	rq := newResearchQueueFixture(t, 30)
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+
+	var mu sync.Mutex
+	var prompts []string
+	var deniedSnapshots [][]string
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-1", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		mu.Lock()
+		call := len(prompts) + 1
+		prompts = append(prompts, turn.Prompt)
+		deniedSnapshots = append(deniedSnapshots, append([]string(nil), turn.DeniedPaths...))
+		mu.Unlock()
+		if call == 1 {
+			return acp.ResearchTurnResult{Output: validProposalJSON("Revoke live sessions v1", "Session denied after revoke")}, nil
+		}
+		return acp.ResearchTurnResult{Output: validProposalJSON("Revoke live sessions v2", "Existing open session denied immediately")}, nil
+	}))
+
+	goal := rq.createBrief("Revoke active user sessions on password reset")
+	att1 := rq.enqueueResearch(goal.ID, 0)
+	stop := rq.startWorkers()
+
+	v1 := rq.waitResearchState(goal.ID, domain.EpicResearchProposed)
+	assertProposedEpicVersion(t, v1, 1, att1.AttemptID, rq.baseSHA, 0)
+
+	if _, err := rq.f.s.DecideEpicGoal(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.DecideEpicGoalInput{
+		ProjectID:       rq.project.ID,
+		ExpectedVersion: 1,
+		Decision:        domain.EpicGoalDecisionChangesRequested,
+		Comment:         "Check already-open sessions immediately",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	att2 := rq.enqueueResearch(goal.ID, 1)
+
+	var v2 domain.EpicGoalView
+	acpEventually(t, func() bool {
+		v, err := rq.f.s.ReadEpicGoal(t.Context(), rq.project.ID, goal.ID)
+		if err != nil || v.Goal.CurrentVersion != 2 || v.Research == nil || v.Research.State != domain.EpicResearchProposed {
+			return false
+		}
+		v2 = v
+		return true
+	})
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	assertProposedEpicVersion(t, v2, 2, att2.AttemptID, rq.baseSHA, 2)
+	mu.Lock()
+	defer mu.Unlock()
+	assertResearchPromptAndDeniedPaths(t, rq, prompts, deniedSnapshots)
+}
+
+// TestEpicResearchQueueStopBeforeAndAfterCommitNoDuplicatePrompt verifies that
+// stopping the worker before commit leaves running for RecoverACP -> unknown
+// without re-prompting, and stopping after commit allows reading the recorded
+// proposal after restart without re-prompting or needing the lost model text.
+func TestEpicResearchQueueStopBeforeAndAfterCommitNoDuplicatePrompt(t *testing.T) {
+	rq := newResearchQueueFixture(t, 30)
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+
+	// Case A: stop daemon while running BEFORE proposal commit -> RecoverACP marks unknown, restart never re-prompts.
+	var beforeCommitCalls atomic.Int32
+	enteredRunning := make(chan struct{})
+	t.Cleanup(app.SetRunResearchACPForTest(func(runCtx context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-stop", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		beforeCommitCalls.Add(1)
+		close(enteredRunning)
+		<-runCtx.Done()
+		return acp.ResearchTurnResult{}, runCtx.Err()
+	}))
+
+	goalA := rq.createBrief("Stop before commit")
+	rq.enqueueResearch(goalA.ID, 0)
+	stop1 := rq.startWorkers()
+	<-enteredRunning
+	if err := stop1(); err != nil {
+		t.Fatal(err)
+	}
+	vMid, err := rq.f.s.ReadEpicGoal(t.Context(), rq.project.ID, goalA.ID)
+	if err != nil || vMid.Research == nil || vMid.Research.State != domain.EpicResearchRunning {
+		t.Fatalf("expected durable running state on shutdown before commit, got %+v err=%v", vMid.Research, err)
+	}
+	// Restart recovers running -> unknown without re-prompting.
+	stop2 := rq.startWorkers()
+	vUnknown := rq.waitResearchState(goalA.ID, domain.EpicResearchUnknown)
+	time.Sleep(150 * time.Millisecond)
+	if err := stop2(); err != nil {
+		t.Fatal(err)
+	}
+	if beforeCommitCalls.Load() != 1 || vUnknown.Goal.CurrentVersion != 0 {
+		t.Fatalf("unexpected re-prompt or version after stop before commit: calls=%d view=%+v", beforeCommitCalls.Load(), vUnknown)
+	}
+
+	// Case B: stop daemon AFTER commit -> restart reads recorded version without re-prompting or needing lost output.
+	var afterCommitCalls atomic.Int32
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-ok", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		afterCommitCalls.Add(1)
+		return acp.ResearchTurnResult{Output: validProposalJSON("Committed before restart", "Verified check")}, nil
+	}))
+	goalB := rq.createBrief("Stop after commit")
+	rq.enqueueResearch(goalB.ID, 0)
+	stop3 := rq.startWorkers()
+	rq.waitResearchState(goalB.ID, domain.EpicResearchProposed)
+	if err := stop3(); err != nil {
+		t.Fatal(err)
+	}
+	// Restart with a failing runner to prove the already-committed proposal is read without re-running the model.
+	t.Cleanup(app.SetRunResearchACPForTest(func(context.Context, acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		afterCommitCalls.Add(1)
+		return acp.ResearchTurnResult{}, errors.New("model output unavailable after restart")
+	}))
+	stop4 := rq.startWorkers()
+	time.Sleep(150 * time.Millisecond)
+	if err := stop4(); err != nil {
+		t.Fatal(err)
+	}
+	vAfter, err := rq.f.s.ReadEpicGoal(t.Context(), rq.project.ID, goalB.ID)
+	if err != nil || vAfter.Goal.CurrentVersion != 1 || vAfter.Research == nil || vAfter.Research.State != domain.EpicResearchProposed || afterCommitCalls.Load() != 1 {
+		t.Fatalf("expected committed proposal preserved without re-prompt: calls=%d view=%+v err=%v", afterCommitCalls.Load(), vAfter, err)
+	}
+}
+
+// TestEpicResearchQueueManualProposalCompetitionBeforePromptAndBeforeAccept
+// verifies that a manual owner proposal wins both before BeforePrompt (model is
+// never prompted) and after BeforePrompt before AcceptEpicResearch (late model
+// output becomes superseded without overwriting manual v1).
+func TestEpicResearchQueueManualProposalCompetitionBeforePromptAndBeforeAccept(t *testing.T) {
+	rq := newResearchQueueFixture(t, 30)
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+
+	// 1. Manual proposal committed BEFORE BeforePrompt -> model prompt is never sent.
+	var promptSentBefore atomic.Int32
+	goalBefore := rq.createBrief("Manual wins before prompt")
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if _, err := rq.f.s.ReviseEpicGoalVersion(t.Context(), domain.RequestOwner, goalBefore.ID, uuid.NewV4().String(),
+			sampleManualProposal(rq.project.ID, 0, "Owner manual v1 before prompt")); err != nil {
+			return acp.ResearchTurnResult{}, err
+		}
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-stale-pre", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		promptSentBefore.Add(1)
+		return acp.ResearchTurnResult{Output: validProposalJSON("Late coordinator proposal", "check")}, nil
+	}))
+	rq.enqueueResearch(goalBefore.ID, 0)
+	stop1 := rq.startWorkers()
+	vBefore := rq.waitResearchState(goalBefore.ID, domain.EpicResearchSuperseded)
+	if err := stop1(); err != nil {
+		t.Fatal(err)
+	}
+	if promptSentBefore.Load() != 0 || vBefore.Research.ReasonCode != "goal_version_changed" ||
+		vBefore.Goal.CurrentVersion != 1 || vBefore.Versions[0].CreatedBy != domain.RequestOwner {
+		t.Fatalf("unexpected pre-prompt competition outcome: prompts=%d view=%+v", promptSentBefore.Load(), vBefore)
+	}
+
+	// 2. Manual proposal committed AFTER BeforePrompt and BEFORE AcceptEpicResearch -> superseded without overwrite.
+	goalAfter := rq.createBrief("Manual wins before save")
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-stale-post", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		if _, err := rq.f.s.ReviseEpicGoalVersion(t.Context(), domain.RequestOwner, goalAfter.ID, uuid.NewV4().String(),
+			sampleManualProposal(rq.project.ID, 0, "Owner manual v1 during research")); err != nil {
+			return acp.ResearchTurnResult{}, err
+		}
+		return acp.ResearchTurnResult{Output: validProposalJSON("Coordinator v1 that arrived late", "check")}, nil
+	}))
+	rq.enqueueResearch(goalAfter.ID, 0)
+	stop2 := rq.startWorkers()
+	vAfter := rq.waitResearchState(goalAfter.ID, domain.EpicResearchSuperseded)
+	if err := stop2(); err != nil {
+		t.Fatal(err)
+	}
+	if vAfter.Research.ReasonCode != "goal_version_changed" || vAfter.Goal.CurrentVersion != 1 ||
+		len(vAfter.Versions) != 1 || vAfter.Versions[0].CreatedBy != domain.RequestOwner ||
+		vAfter.Versions[0].Goal != "Owner manual v1 during research" {
+		t.Fatalf("unexpected post-prompt competition outcome: %+v", vAfter)
+	}
+}
+
+func assertBadProposalRejectedNoLeak(t *testing.T, rq *researchQueueFixture, goalID string, expectedVersion int64, rawOutput, wantReason, secretMarker string) {
+	t.Helper()
+	restore := app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-bad", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		return acp.ResearchTurnResult{Output: rawOutput}, nil
+	})
+	defer restore()
+
+	rq.enqueueResearch(goalID, expectedVersion)
+	stop := rq.startWorkers()
+	view := rq.waitResearchState(goalID, domain.EpicResearchFailed)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if view.Research.ReasonCode != wantReason || view.Goal.CurrentVersion != expectedVersion {
+		t.Fatalf("got reason=%q version=%d want reason=%q version=%d", view.Research.ReasonCode, view.Goal.CurrentVersion, wantReason, expectedVersion)
+	}
+	encoded, _ := json.Marshal(view)
+	if strings.Contains(string(encoded), secretMarker) {
+		t.Fatalf("raw model output leaked into epic goal view: %s", encoded)
+	}
+}
+
+// TestEpicResearchQueueRejectsMalformedProposalsAndPreservesIndependentWork
+// verifies strict rejection of duplicate/extra/case-aliased fields, trailing
+// JSON, dependency cycles, and dropped required criteria without leaking raw
+// model output or blocking independent requests.
+func TestEpicResearchQueueRejectsMalformedProposalsAndPreservesIndependentWork(t *testing.T) {
+	rq := newResearchQueueFixture(t, 30)
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+	const canary = "RAW_SECRET_CANARY_98765"
+
+	cases := []struct {
+		name       string
+		output     string
+		wantReason string
+	}{
+		{
+			name:       "duplicate_field",
+			output:     `{"goal":"first","goal":"` + canary + `","boundaries":["b"],"criteria":[{"id":"c1","description":"d","check":"ok","required":true}],"delivery_scope":[{"key":"i1","title":"t","criteria_ids":["c1"]}]}`,
+			wantReason: "research_proposal_invalid",
+		},
+		{
+			name:       "extra_field",
+			output:     `{"goal":"g","project_id":"` + canary + `","boundaries":["b"],"criteria":[{"id":"c1","description":"d","check":"ok","required":true}],"delivery_scope":[{"key":"i1","title":"t","criteria_ids":["c1"]}]}`,
+			wantReason: "research_proposal_invalid",
+		},
+		{
+			name:       "case_alias_field",
+			output:     `{"Goal":"` + canary + `","boundaries":["b"],"criteria":[{"id":"c1","description":"d","check":"ok","required":true}],"delivery_scope":[{"key":"i1","title":"t","criteria_ids":["c1"]}]}`,
+			wantReason: "research_proposal_invalid",
+		},
+		{
+			name:       "trailing_json",
+			output:     validProposalJSON("g", "ok") + ` {"extra":"` + canary + `"}`,
+			wantReason: "research_proposal_invalid",
+		},
+		{
+			name:       "dependency_cycle",
+			output:     `{"goal":"` + canary + `","boundaries":["b"],"criteria":[{"id":"c1","description":"d","check":"ok","required":true}],"delivery_scope":[{"key":"a","title":"A","criteria_ids":["c1"],"depends_on":["b"]},{"key":"b","title":"B","criteria_ids":["c1"],"depends_on":["a"]}]}`,
+			wantReason: "research_proposal_rejected",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			goal := rq.createBrief("Reject " + tc.name)
+			assertBadProposalRejectedNoLeak(t, rq, goal.ID, 0, tc.output, tc.wantReason, canary)
+		})
+	}
+
+	// Dropping a required criterion during v2 revision must also be rejected.
+	goalDrop := rq.createBrief("Drop required criterion on v2")
+	if _, err := rq.f.s.ReviseEpicGoalVersion(t.Context(), domain.RequestOwner, goalDrop.ID, uuid.NewV4().String(),
+		sampleManualProposal(rq.project.ID, 0, "Manual v1 with required manual-crit")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rq.f.s.DecideEpicGoal(t.Context(), domain.RequestOwner, goalDrop.ID, uuid.NewV4().String(), store.DecideEpicGoalInput{
+		ProjectID: rq.project.ID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionChangesRequested, Comment: "Refine",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dropJSON := `{"goal":"` + canary + `","boundaries":["b"],"criteria":[{"id":"other-crit","description":"d","check":"ok","required":true}],"delivery_scope":[{"key":"manual-item","title":"t","criteria_ids":["other-crit"]}]}`
+	assertBadProposalRejectedNoLeak(t, rq, goalDrop.ID, 1, dropJSON, "research_proposal_rejected", canary)
+
+	// An independent ordinary request still runs cleanly after research failures.
+	var acpRan atomic.Int32
+	t.Cleanup(app.SetRunACPForTest(func(_ context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("indep-sess", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.TurnObservation{}, err
+			}
+		}
+		acpRan.Add(1)
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true, StopReason: ptr("end_turn")}, nil
+	}))
+	if _, err := rq.f.s.MutateRequest(t.Context(), store.RequestTarget{Actor: domain.RequestOwner, Action: "create"}, uuid.NewV4().String(), store.RequestInput{
+		ProjectID: rq.project.ID, Goal: "Independent request after research failure",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stop := rq.startWorkers()
+	acpEventually(t, func() bool { return acpRan.Load() == 1 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertCleanupPendingHaltsScheduling(t *testing.T) {
+	t.Helper()
+	rq := newResearchQueueFixture(t, 30)
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-pending", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		return acp.ResearchTurnResult{Observation: acp.TurnObservation{PromptStarted: true}}, acp.ErrCleanupPending
+	}))
+
+	var acpRan atomic.Int32
+	t.Cleanup(app.SetRunACPForTest(func(context.Context, acp.Turn) (acp.TurnObservation, error) {
+		acpRan.Add(1)
+		return acp.TurnObservation{}, nil
+	}))
+
+	goal := rq.createBrief("Unconfirmed descendant cleanup")
+	rq.enqueueResearch(goal.ID, 0)
+
+	workers := app.ACPWorkers{
+		Config:     rq.cfg,
+		Database:   rq.f.s,
+		Paths:      local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile},
+		OwnerToken: rq.ownerToken,
+		Endpoint:   "http://127.0.0.1:1",
+	}
+	err := workers.Run(t.Context())
+	if !errors.Is(err, acp.ErrCleanupPending) {
+		t.Fatalf("expected ACPWorkers.Run to halt with acp.ErrCleanupPending, got %v", err)
+	}
+	view, readErr := rq.f.s.ReadEpicGoal(t.Context(), rq.project.ID, goal.ID)
+	if readErr != nil || view.Research == nil || view.Research.State != domain.EpicResearchRunning {
+		t.Fatalf("cleanup-pending attempt must keep running slot until CleanupLock recovery: %+v err=%v", view.Research, readErr)
+	}
+	if acpRan.Load() != 0 {
+		t.Fatalf("unsafe scheduling continued after ErrCleanupPending: acpRan=%d", acpRan.Load())
+	}
+}
+
+// TestEpicResearchQueueIsolationTimeoutRepoSwapCleanupAndCleanupPending
+// verifies isolation unavailability, timeout, repository directory swap,
+// runtime cleanup failure, and ErrCleanupPending halting unsafe scheduling.
+func TestEpicResearchQueueIsolationTimeoutRepoSwapCleanupAndCleanupPending(t *testing.T) {
+	// 1. Isolation unavailable -> failed before prompt.
+	rqIso := newResearchQueueFixture(t, 30)
+	var isoPromptCalls atomic.Int32
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return acp.ErrIsolationUnavailable }))
+	t.Cleanup(app.SetRunResearchACPForTest(func(context.Context, acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		isoPromptCalls.Add(1)
+		return acp.ResearchTurnResult{}, nil
+	}))
+	gIso := rqIso.createBrief("Isolation unavailable")
+	rqIso.enqueueResearch(gIso.ID, 0)
+	stopIso := rqIso.startWorkers()
+	vIso := rqIso.waitResearchState(gIso.ID, domain.EpicResearchFailed)
+	if err := stopIso(); err != nil {
+		t.Fatal(err)
+	}
+	if vIso.Research.ReasonCode != "isolation_unavailable" || isoPromptCalls.Load() != 0 {
+		t.Fatalf("unexpected isolation failure state: %+v calls=%d", vIso.Research, isoPromptCalls.Load())
+	}
+
+	// 2. Turn timeout -> failed cleanly with research_timeout.
+	rqTimeout := newResearchQueueFixture(t, 1)
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+	t.Cleanup(app.SetRunResearchACPForTest(func(runCtx context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-to", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		<-runCtx.Done()
+		return acp.ResearchTurnResult{Observation: acp.TurnObservation{PromptStarted: true, FailureKind: acp.FailureTimeout}}, runCtx.Err()
+	}))
+	gTimeout := rqTimeout.createBrief("Timed out research")
+	rqTimeout.enqueueResearch(gTimeout.ID, 0)
+	stopTimeout := rqTimeout.startWorkers()
+	vTimeout := rqTimeout.waitResearchState(gTimeout.ID, domain.EpicResearchFailed)
+	if err := stopTimeout(); err != nil {
+		t.Fatal(err)
+	}
+	if vTimeout.Research.ReasonCode != "research_timeout" || vTimeout.Goal.CurrentVersion != 0 {
+		t.Fatalf("unexpected timeout state: %+v", vTimeout.Research)
+	}
+
+	// 3. Repository directory swapped (different RepoCommonDir) -> failed before prompt.
+	rqSwap := newResearchQueueFixture(t, 30)
+	gSwap := rqSwap.createBrief("Repo swapped before run")
+	// Enqueue with a mismatched common dir (simulating directory replacement after enqueue).
+	otherRepo := filepath.Join(t.TempDir(), "other-repo")
+	if err := os.Mkdir(otherRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initFixtureGitRepo(t, otherRepo)
+	if _, err := rqSwap.f.s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, gSwap.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
+		ProjectID: rqSwap.project.ID, ExpectedVersion: 0, ProjectRoot: rqSwap.project.RootPath,
+		RepoCommonDir: filepath.Join(otherRepo, ".git"), BaseSHA: rqSwap.baseSHA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var swapPromptCalls atomic.Int32
+	t.Cleanup(app.SetRunResearchACPForTest(func(context.Context, acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		swapPromptCalls.Add(1)
+		return acp.ResearchTurnResult{}, nil
+	}))
+	stopSwap := rqSwap.startWorkers()
+	vSwap := rqSwap.waitResearchState(gSwap.ID, domain.EpicResearchFailed)
+	if err := stopSwap(); err != nil {
+		t.Fatal(err)
+	}
+	if vSwap.Research.ReasonCode != "project_repository_changed" || swapPromptCalls.Load() != 0 {
+		t.Fatalf("unexpected repo swap state: %+v calls=%d", vSwap.Research, swapPromptCalls.Load())
+	}
+
+	// 4. Ephemeral runtime cleanup failure -> proposal NOT saved, attempt marked failed.
+	rqClean := newResearchQueueFixture(t, 30)
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-clean", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		return acp.ResearchTurnResult{Output: validProposalJSON("Must not persist on cleanup failure", "check")}, nil
+	}))
+	restoreCleanup := app.SetBeforeResearchCleanupForTest(func(_, runtimeRoot string) {
+		// Replace runtimeRoot with a symlink so runtime cleanup fails closed on identity mismatch.
+		_ = os.RemoveAll(runtimeRoot)
+		_ = os.Symlink(t.TempDir(), runtimeRoot)
+	})
+	gClean := rqClean.createBrief("Cleanup failure blocks proposal")
+	rqClean.enqueueResearch(gClean.ID, 0)
+	stopClean := rqClean.startWorkers()
+	vClean := rqClean.waitResearchState(gClean.ID, domain.EpicResearchFailed)
+	restoreCleanup()
+	if err := stopClean(); err != nil {
+		t.Fatal(err)
+	}
+	if vClean.Research.ReasonCode != "research_cleanup_failed" || vClean.Goal.CurrentVersion != 0 {
+		t.Fatalf("unexpected cleanup failure state: %+v", vClean)
+	}
+
+	// 5. ErrCleanupPending stops unsafe scheduling and retains running slot.
+	assertCleanupPendingHaltsScheduling(t)
+}
+
+// TestBackgroundOperationsDispatchAndClaimEnablement verifies that the generic
+// BackgroundOperations dispatcher rejects unknown/unregistered kinds, leaves
+// research unclaimed when no handler is registered, preserves core claim
+// limits/profile options, and runs research once the handler is registered.
+func TestBackgroundOperationsDispatchAndClaimEnablement(t *testing.T) {
+	rq := newResearchQueueFixture(t, 30)
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+
+	// 1. Empty dispatcher rejects unknown or unregistered background work and does not enable claim flags.
+	emptyBG := app.NewBackgroundOperations()
+	limits := map[string]int{rq.project.ID: 2}
+	opts := store.ProjectWorkClaimOptions{MaxConcurrent: 2, ProjectLimits: limits, ReviewMaxRounds: 3}
+	emptyBG.ApplyClaimOptions(&opts)
+	if opts.IncludeResearch || opts.MaxConcurrent != 2 || opts.ReviewMaxRounds != 3 || opts.ProjectLimits[rq.project.ID] != 2 {
+		t.Fatalf("empty dispatcher mutated core claim options: %+v", opts)
+	}
+	if err := emptyBG.Run(t.Context(), rq.cfg.Projects[rq.project.ID], &store.ClaimedProjectWork{}, nil, nil); !errors.Is(err, app.ErrUnsupportedBackgroundWork) {
+		t.Fatalf("expected ErrUnsupportedBackgroundWork for unknown kind, got %v", err)
+	}
+	if err := emptyBG.Run(t.Context(), rq.cfg.Projects[rq.project.ID], &store.ClaimedProjectWork{Research: &store.ClaimedEpicResearch{}}, nil, nil); !errors.Is(err, app.ErrUnsupportedBackgroundWork) {
+		t.Fatalf("expected ErrUnsupportedBackgroundWork for unregistered research handler, got %v", err)
+	}
+
+	// 2. With empty BackgroundWork, queued research stays queued (not claimed).
+	goal := rq.createBrief("Dispatcher claim toggle check")
+	rq.enqueueResearch(goal.ID, 0)
+	ctxEmpty, cancelEmpty := context.WithCancel(t.Context())
+	emptyWorkers := app.ACPWorkers{
+		Config:         rq.cfg,
+		Database:       rq.f.s,
+		Paths:          local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile},
+		OwnerToken:     rq.ownerToken,
+		Endpoint:       "http://127.0.0.1:1",
+		BackgroundWork: emptyBG,
+	}
+	doneEmpty := make(chan error, 1)
+	go func() { doneEmpty <- emptyWorkers.Run(ctxEmpty) }()
+	time.Sleep(150 * time.Millisecond)
+	cancelEmpty()
+	if err := <-doneEmpty; err != nil {
+		t.Fatal(err)
+	}
+	vQueued, err := rq.f.s.ReadEpicGoal(t.Context(), rq.project.ID, goal.ID)
+	if err != nil || vQueued.Research == nil || vQueued.Research.State != domain.EpicResearchQueued {
+		t.Fatalf("expected research to remain queued without handler, got %+v err=%v", vQueued.Research, err)
+	}
+
+	// 3. With the research handler registered, ACPWorkers claims and proposes cleanly.
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-bg", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		return acp.ResearchTurnResult{Output: validProposalJSON("Dispatched research proposal", "Verified check")}, nil
+	}))
+	stop := rq.startWorkers()
+	vProp := rq.waitResearchState(goal.ID, domain.EpicResearchProposed)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if vProp.Goal.CurrentVersion != 1 || vProp.Research.ProducedVersion != 1 {
+		t.Fatalf("expected dispatched research proposal v1, got %+v", vProp)
+	}
+}

@@ -860,10 +860,11 @@ func TestACPWorkersStandaloneRunReconcilesUnservicedEpicResearch(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	workers := app.ACPWorkers{
-		Config:   cfg,
-		Database: f.s,
-		Paths:    local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")},
-		Endpoint: "http://127.0.0.1:1",
+		Config:         cfg,
+		Database:       f.s,
+		Paths:          local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")},
+		Endpoint:       "http://127.0.0.1:1",
+		BackgroundWork: app.NewBackgroundOperations(),
 	}
 	done := make(chan error, 1)
 	go func() { done <- workers.Run(ctx) }()
