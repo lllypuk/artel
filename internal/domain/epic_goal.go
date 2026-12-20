@@ -116,10 +116,95 @@ type EpicGoalRequestLink struct {
 	LinkedAt        string `json:"linked_at"`
 }
 
+// BackgroundOperationKind identifies one explicitly supported kind of daemon
+// background work tracked in the shared background_operations queue.
+type BackgroundOperationKind string
+
+const (
+	BackgroundOperationEpicResearch BackgroundOperationKind = "epic_research"
+)
+
+// ValidBackgroundOperationKind reports whether kind is explicitly supported.
+func ValidBackgroundOperationKind(kind BackgroundOperationKind) bool {
+	return kind == BackgroundOperationEpicResearch
+}
+
+// BackgroundOperationState is the shared lifecycle state of a queued daemon
+// background operation used for slot accounting and crash recovery.
+type BackgroundOperationState string
+
+const (
+	BackgroundOperationQueued     BackgroundOperationState = "queued"
+	BackgroundOperationSetup      BackgroundOperationState = "setup"
+	BackgroundOperationRunning    BackgroundOperationState = "running"
+	BackgroundOperationSucceeded  BackgroundOperationState = "succeeded"
+	BackgroundOperationFailed     BackgroundOperationState = "failed"
+	BackgroundOperationSuperseded BackgroundOperationState = "superseded"
+	BackgroundOperationUnknown    BackgroundOperationState = "unknown"
+)
+
+// ValidBackgroundOperationState reports whether state is a valid lifecycle state.
+func ValidBackgroundOperationState(state BackgroundOperationState) bool {
+	switch state {
+	case BackgroundOperationQueued,
+		BackgroundOperationSetup,
+		BackgroundOperationRunning,
+		BackgroundOperationSucceeded,
+		BackgroundOperationFailed,
+		BackgroundOperationSuperseded,
+		BackgroundOperationUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// EpicResearchState is the owner-visible state of an epic goal research attempt.
+type EpicResearchState string
+
+const (
+	EpicResearchQueued     EpicResearchState = "queued"
+	EpicResearchSetup      EpicResearchState = "setup"
+	EpicResearchRunning    EpicResearchState = "running"
+	EpicResearchProposed   EpicResearchState = "proposed"
+	EpicResearchFailed     EpicResearchState = "failed"
+	EpicResearchSuperseded EpicResearchState = "superseded"
+	EpicResearchUnknown    EpicResearchState = "unknown"
+)
+
+// EpicResearchStateFromOperation maps a shared background operation state to
+// the owner-visible epic research attempt state.
+func EpicResearchStateFromOperation(state BackgroundOperationState) EpicResearchState {
+	if state == BackgroundOperationSucceeded {
+		return EpicResearchProposed
+	}
+	return EpicResearchState(state)
+}
+
+// EpicResearchAttempt is the owner-safe summary of one isolated coordinator
+// research attempt for a managed epic goal. Absolute host paths and raw adapter
+// output are intentionally excluded.
+type EpicResearchAttempt struct {
+	AttemptID       string            `json:"attempt_id"`
+	GoalID          string            `json:"goal_id"`
+	ProjectID       string            `json:"project_id"`
+	State           EpicResearchState `json:"state"`
+	ExpectedVersion int64             `json:"expected_version"`
+	DecisionID      string            `json:"decision_id,omitempty"`
+	BaseSHA         string            `json:"base_sha"`
+	ReasonCode      string            `json:"reason_code,omitempty"`
+	ProducedVersion int64             `json:"produced_version,omitempty"`
+	CreatedAt       string            `json:"created_at"`
+	UpdatedAt       string            `json:"updated_at"`
+	StartedAt       string            `json:"started_at,omitempty"`
+	FinishedAt      string            `json:"finished_at,omitempty"`
+}
+
 // EpicGoalView pairs the current goal and links with a page of immutable history.
 type EpicGoalView struct {
 	NextAfter string                `json:"next_after,omitempty"`
 	Plans     []EpicPlanRef         `json:"plans,omitempty"`
+	Research  *EpicResearchAttempt  `json:"research,omitempty"`
 	Goal      EpicGoal              `json:"goal"`
 	Versions  []EpicGoalVersion     `json:"versions"`
 	Decisions []EpicGoalDecision    `json:"decisions"`
