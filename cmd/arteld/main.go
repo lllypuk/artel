@@ -46,6 +46,7 @@ func serveWithCallbackClients(ctx context.Context, args []string, out, errOut io
 	}
 	var config acp.Config
 	var servicedReviews map[string]bool
+	var servicedCoordinators map[string]bool
 	if *acpPath != "" {
 		var err error
 		config, err = acp.ReadConfig(*acpPath)
@@ -54,6 +55,7 @@ func serveWithCallbackClients(ctx context.Context, args []string, out, errOut io
 			return 1
 		}
 		servicedReviews = app.ServicedReviewProjectsFromACP(config)
+		servicedCoordinators = app.ServicedCoordinatorProjectsFromACP(config)
 	}
 	if err := local.ListenAddress(*address); err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", err)
@@ -86,7 +88,7 @@ func serveWithCallbackClients(ctx context.Context, args []string, out, errOut io
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot initialize database")
 		return 1
 	}
-	cleanupLock, err := reconcileStartupACP(ctx, paths.DataDir, database, *acpPath != "", servicedReviews)
+	cleanupLock, err := reconcileStartupACP(ctx, paths.DataDir, database, *acpPath != "", servicedReviews, servicedCoordinators)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
 		return 1
@@ -133,7 +135,7 @@ func serveWithCallbackClients(ctx context.Context, args []string, out, errOut io
 	return 0
 }
 
-func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool, servicedReviews map[string]bool) (*os.File, error) {
+func reconcileStartupACP(ctx context.Context, dataDir string, database *store.Store, keepLock bool, servicedReviews, servicedCoordinators map[string]bool) (*os.File, error) {
 	cleanupLock, err := acp.AcquireCleanupLock(ctx, dataDir)
 	if err != nil {
 		return nil, err
@@ -143,6 +145,10 @@ func reconcileStartupACP(ctx context.Context, dataDir string, database *store.St
 		return nil, err
 	}
 	if err = database.ReconcileUnservicedReviews(ctx, servicedReviews); err != nil {
+		_ = cleanupLock.Close()
+		return nil, err
+	}
+	if err = database.ReconcileUnservicedEpicResearch(ctx, servicedCoordinators); err != nil {
 		_ = cleanupLock.Close()
 		return nil, err
 	}

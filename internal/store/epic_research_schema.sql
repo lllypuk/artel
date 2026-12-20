@@ -10,12 +10,14 @@ CREATE TABLE IF NOT EXISTS background_operations (
  state TEXT NOT NULL CHECK(state IN ('queued','setup','running','succeeded','failed','superseded','unknown')),
  claim TEXT NOT NULL DEFAULT '',
  reason_code TEXT NOT NULL DEFAULT '',
+ queue_turn INTEGER NOT NULL DEFAULT 0,
  created_at TEXT NOT NULL,
  updated_at TEXT NOT NULL,
  started_at TEXT,
  finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS background_operations_project_state ON background_operations(project_id, state);
+CREATE INDEX IF NOT EXISTS background_operations_project_turn ON background_operations(project_id, queue_turn);
 CREATE INDEX IF NOT EXISTS background_operations_workspace_state ON background_operations(workspace, state);
 CREATE INDEX IF NOT EXISTS background_operations_kind_state ON background_operations(kind, state);
 

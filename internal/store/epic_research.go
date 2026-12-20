@@ -28,14 +28,6 @@ type EnqueueEpicResearchInput struct {
 	BaseSHA         string `json:"-"`
 }
 
-type backgroundOperationInsert struct {
-	ID        string
-	Kind      domain.BackgroundOperationKind
-	ProjectID string
-	Workspace string
-	Now       string
-}
-
 func migrateEpicResearch(ctx context.Context, tx *sql.Tx, version int) error {
 	if version < 30 {
 		if _, err := tx.ExecContext(ctx, epicResearchSchema); err != nil {
@@ -43,7 +35,7 @@ func migrateEpicResearch(ctx context.Context, tx *sql.Tx, version int) error {
 		}
 	}
 	return requireSchemaQueries(ctx, tx, []string{
-		"SELECT id,kind,project_id,workspace,state,claim,reason_code,created_at,updated_at,started_at,finished_at FROM background_operations LIMIT 0",
+		"SELECT id,kind,project_id,workspace,state,claim,reason_code,queue_turn,created_at,updated_at,started_at,finished_at FROM background_operations LIMIT 0",
 		"SELECT operation_id,goal_id,project_id,expected_version,decision_id,repo_common_dir,base_sha,produced_version,active FROM epic_research_attempts LIMIT 0",
 	}, "invalid epic research schema")
 }
@@ -58,16 +50,20 @@ func epicResearchEnqueueMutation(actor, goalID, key, projectID string, expectedV
 	})
 }
 
-func insertBackgroundOperationTx(ctx context.Context, tx *sql.Tx, op backgroundOperationInsert) error {
-	if !observerUUID(op.ID) || !domain.ValidBackgroundOperationKind(op.Kind) ||
-		!observerUUID(op.ProjectID) || !validWorkspacePath(op.Workspace) {
-		return domain.Invalid("invalid background operation metadata")
+func writableProjectRootTx(ctx context.Context, tx *sql.Tx, projectID string) (string, error) {
+	var archived bool
+	var rootPath string
+	err := tx.QueryRowContext(ctx, "SELECT archived, root_path FROM projects WHERE id=?", projectID).Scan(&archived, &rootPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", &domain.Error{Code: "not_found", Message: "project not found"}
 	}
-	_, err := tx.ExecContext(ctx,
-		`INSERT INTO background_operations(id,kind,project_id,workspace,state,claim,reason_code,created_at,updated_at)
- VALUES(?,?,?,?,'queued','','',?,?)`,
-		op.ID, string(op.Kind), op.ProjectID, op.Workspace, op.Now, op.Now)
-	return err
+	if err != nil {
+		return "", err
+	}
+	if archived {
+		return "", domain.Conflict("project is archived")
+	}
+	return rootPath, nil
 }
 
 func validateEnqueueEpicResearchOwnerInput(actor, goalID, key string, in EnqueueEpicResearchInput) error {
@@ -142,8 +138,12 @@ func enqueueEpicResearchTx(ctx context.Context, tx *sql.Tx, goalID, key string, 
 	if err := validateEnqueueEpicResearchPinnedGit(in); err != nil {
 		return nil, err
 	}
-	if err := writableProjectTx(ctx, tx, in.ProjectID); err != nil {
+	projectRoot, err := writableProjectRootTx(ctx, tx, in.ProjectID)
+	if err != nil {
 		return nil, err
+	}
+	if in.ProjectRoot != projectRoot {
+		return nil, domain.Conflict("project root mismatch")
 	}
 	goal, err := loadEpicGoalRowTx(ctx, tx, goalID)
 	if err != nil {
@@ -268,4 +268,172 @@ func loadLatestEpicResearchAttemptTx(ctx context.Context, tx *sql.Tx, goalID str
 		a.FinishedAt = finishedAt.String
 	}
 	return &a, nil
+}
+
+type queuedEpicResearchRow struct {
+	operationID     string
+	projectID       string
+	goalID          string
+	workspace       string
+	repoCommonDir   string
+	baseSHA         string
+	expectedVersion int64
+	decisionID      string
+	active          bool
+	projectArchived bool
+	projectRoot     string
+}
+
+func loadQueuedEpicResearchTx(ctx context.Context, tx *sql.Tx, opID string) (*queuedEpicResearchRow, error) {
+	var row queuedEpicResearchRow
+	err := tx.QueryRowContext(ctx,
+		`SELECT o.id, o.project_id, a.goal_id, o.workspace, a.repo_common_dir, a.base_sha,
+ a.expected_version, a.decision_id, a.active, p.archived, p.root_path
+ FROM background_operations o
+ JOIN epic_research_attempts a ON a.operation_id = o.id
+ JOIN projects p ON p.id = o.project_id
+ WHERE o.id = ? AND o.kind = ? AND o.state = 'queued'`,
+		opID, string(domain.BackgroundOperationEpicResearch)).Scan(
+		&row.operationID, &row.projectID, &row.goalID, &row.workspace, &row.repoCommonDir,
+		&row.baseSHA, &row.expectedVersion, &row.decisionID, &row.active, &row.projectArchived, &row.projectRoot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
+func checkQueuedEpicResearchFreshTx(ctx context.Context, tx *sql.Tx, row *queuedEpicResearchRow) (domain.BackgroundOperationState, string, error) {
+	if row.projectArchived {
+		return domain.BackgroundOperationFailed, "project_archived", nil
+	}
+	if row.workspace != row.projectRoot {
+		return domain.BackgroundOperationFailed, "project_root_changed", nil
+	}
+	goal, err := loadEpicGoalRowTx(ctx, tx, row.goalID)
+	if err != nil {
+		var domErr *domain.Error
+		if errors.As(err, &domErr) && domErr.Code == "not_found" {
+			return domain.BackgroundOperationSuperseded, "goal_not_found", nil
+		}
+		return "", "", err
+	}
+	if goal.ProjectID != row.projectID {
+		return domain.BackgroundOperationFailed, "goal_project_mismatch", nil
+	}
+	if strings.TrimSpace(goal.Brief) == "" {
+		return domain.BackgroundOperationSuperseded, "goal_brief_missing", nil
+	}
+	var actualVersion int64
+	if goal.CurrentVersion > 0 {
+		latest, err := loadLatestEpicGoalVersionTx(ctx, tx, goal.ID)
+		if err != nil {
+			return "", "", err
+		}
+		actualVersion = latest.Version
+	}
+	if actualVersion != row.expectedVersion {
+		return domain.BackgroundOperationSuperseded, "goal_version_changed", nil
+	}
+	decisionID, err := checkEpicResearchDecisionTx(ctx, tx, goal, actualVersion)
+	if err != nil {
+		var domErr *domain.Error
+		if errors.As(err, &domErr) && domErr.Code == "conflict" {
+			return domain.BackgroundOperationSuperseded, "goal_decision_changed", nil
+		}
+		return "", "", err
+	}
+	if decisionID != row.decisionID {
+		return domain.BackgroundOperationSuperseded, "goal_decision_changed", nil
+	}
+	return "", "", nil
+}
+
+func claimEpicResearchCandidateTx(ctx context.Context, tx *sql.Tx, opID string, now time.Time) (*ClaimedEpicResearch, bool, error) {
+	row, err := loadQueuedEpicResearchTx(ctx, tx, opID)
+	if err != nil {
+		return nil, false, err
+	}
+	if row == nil || !row.active {
+		return nil, false, fmt.Errorf("%w: epic research attempt %s missing active queued binding",
+			ErrBackgroundOperationStateMismatch, opID)
+	}
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	staleState, staleReason, err := checkQueuedEpicResearchFreshTx(ctx, tx, row)
+	if err != nil {
+		return nil, false, err
+	}
+	if staleState != "" {
+		if err := finishBackgroundOperationTx(ctx, tx, row.operationID, domain.BackgroundOperationEpicResearch,
+			domain.BackgroundOperationQueued,
+			staleState, staleReason, nowStr, nil); err != nil {
+			return nil, false, err
+		}
+		return nil, true, nil
+	}
+	claim := uuid.NewV4().String()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE background_operations
+ SET state='setup', claim=?, queue_turn=`+nextProjectQueueTurnSQL+`, updated_at=?, started_at=?
+ WHERE id=? AND kind=? AND state='queued' AND claim=''
+  AND EXISTS (SELECT 1 FROM epic_research_attempts a WHERE a.operation_id=background_operations.id AND a.active=1)`,
+		claim, row.projectID, row.projectID, nowStr, nowStr, row.operationID, string(domain.BackgroundOperationEpicResearch))
+	if err != nil {
+		return nil, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, err
+	}
+	if n != 1 {
+		return nil, false, fmt.Errorf("%w: claim epic research %s affected %d rows",
+			ErrBackgroundOperationStateMismatch, row.operationID, n)
+	}
+	return &ClaimedEpicResearch{
+		AttemptID:       row.operationID,
+		Claim:           claim,
+		ProjectID:       row.projectID,
+		GoalID:          row.goalID,
+		ExpectedVersion: row.expectedVersion,
+		DecisionID:      row.decisionID,
+		ProjectRoot:     row.workspace,
+		RepoCommonDir:   row.repoCommonDir,
+		BaseSHA:         row.baseSHA,
+		ClaimedAt:       now,
+	}, false, nil
+}
+
+func findEpicResearchProducedVersionTx(ctx context.Context, tx *sql.Tx, opID string) (int64, bool, error) {
+	var goalID string
+	err := tx.QueryRowContext(ctx, "SELECT goal_id FROM epic_research_attempts WHERE operation_id=?", opID).Scan(&goalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	var ver int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT version FROM epic_goal_versions
+ WHERE goal_id=? AND json_extract(record,'$.research_turn_id')=?
+ ORDER BY version DESC LIMIT 1`, goalID, opID).Scan(&ver)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return ver, true, nil
+}
+
+// ReconcileUnservicedEpicResearch fails closed any queued epic research
+// attempts whose project lacks a configured coordinator profile on startup.
+func (s *Store) ReconcileUnservicedEpicResearch(ctx context.Context, servicedCoordinatorProjects map[string]bool) error {
+	reasonCode := "coordinator_profile_not_configured"
+	if servicedCoordinatorProjects == nil {
+		reasonCode = "acp_not_configured"
+	}
+	return s.ReconcileUnservicedBackgroundOperations(ctx, domain.BackgroundOperationEpicResearch, servicedCoordinatorProjects, reasonCode)
 }

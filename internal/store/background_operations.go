@@ -1,0 +1,268 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
+)
+
+// ErrBackgroundOperationStateMismatch reports that an expected background
+// operation or its active kind-specific binding was not matched by a state
+// transition, requiring the enclosing transaction to roll back.
+var ErrBackgroundOperationStateMismatch = errors.New("background operation state mismatch")
+
+type backgroundOperationInsert struct {
+	ID        string
+	Kind      domain.BackgroundOperationKind
+	ProjectID string
+	Workspace string
+	Now       string
+}
+
+func supportedBackgroundOperationKinds(opts ProjectWorkClaimOptions) []string {
+	if !opts.IncludeResearch {
+		return []string{}
+	}
+	return []string{string(domain.BackgroundOperationEpicResearch)}
+}
+
+const nextProjectQueueTurnSQL = `1 + max(
+ coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?), 0),
+ coalesce((SELECT max(queue_turn) FROM background_operations WHERE project_id=?), 0)
+)`
+
+func insertBackgroundOperationTx(ctx context.Context, tx *sql.Tx, op backgroundOperationInsert) error {
+	if !observerUUID(op.ID) || !domain.ValidBackgroundOperationKind(op.Kind) ||
+		!observerUUID(op.ProjectID) || !validWorkspacePath(op.Workspace) {
+		return domain.Invalid("invalid background operation metadata")
+	}
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO background_operations(id,kind,project_id,workspace,state,claim,reason_code,queue_turn,created_at,updated_at)
+ VALUES(?,?,?,?,'queued','','',
+  max(
+   coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?), 0),
+   coalesce((SELECT max(queue_turn) FROM background_operations WHERE project_id=?), 0)
+  ),?,?)`,
+		op.ID, string(op.Kind), op.ProjectID, op.Workspace, op.ProjectID, op.ProjectID, op.Now, op.Now)
+	return err
+}
+
+func finishBackgroundOperationTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	opID string,
+	kind domain.BackgroundOperationKind,
+	fromState domain.BackgroundOperationState,
+	toState domain.BackgroundOperationState,
+	reasonCode, now string,
+	producedVersion *int64,
+) error {
+	if strings.TrimSpace(string(kind)) == "" ||
+		!domain.ValidBackgroundOperationState(fromState) ||
+		domain.TerminalBackgroundOperationState(fromState) ||
+		!domain.TerminalBackgroundOperationState(toState) {
+		return domain.Invalid("invalid background operation state transition")
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE background_operations
+ SET state=?, claim='', reason_code=?, updated_at=?, finished_at=coalesce(finished_at, ?)
+ WHERE id=? AND kind=? AND state=?`,
+		string(toState), reasonCode, now, now, opID, string(kind), string(fromState))
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("%w: finish background operation %s (%s %s->%s) affected %d rows",
+			ErrBackgroundOperationStateMismatch, opID, kind, fromState, toState, n)
+	}
+	if kind == domain.BackgroundOperationEpicResearch {
+		var attemptRes sql.Result
+		if producedVersion != nil {
+			attemptRes, err = tx.ExecContext(ctx,
+				"UPDATE epic_research_attempts SET produced_version=?, active=0 WHERE operation_id=? AND active=1",
+				*producedVersion, opID)
+		} else {
+			attemptRes, err = tx.ExecContext(ctx,
+				"UPDATE epic_research_attempts SET active=0 WHERE operation_id=? AND active=1",
+				opID)
+		}
+		if err != nil {
+			return err
+		}
+		an, err := attemptRes.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if an != 1 {
+			return fmt.Errorf("%w: deactivate epic research attempt %s affected %d rows",
+				ErrBackgroundOperationStateMismatch, opID, an)
+		}
+	}
+	return nil
+}
+
+func claimBackgroundOperationTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	cand workCandidate,
+	now time.Time,
+) (*ClaimedProjectWork, bool, error) {
+	switch domain.BackgroundOperationKind(cand.bgKind) {
+	case domain.BackgroundOperationEpicResearch:
+		claimed, staleStopped, err := claimEpicResearchCandidateTx(ctx, tx, cand.bgOpID, now)
+		if err != nil || staleStopped || claimed == nil {
+			return nil, staleStopped, err
+		}
+		return &ClaimedProjectWork{Research: claimed}, false, nil
+	default:
+		return nil, false, nil
+	}
+}
+
+type activeBackgroundOpRow struct {
+	id    string
+	kind  domain.BackgroundOperationKind
+	state domain.BackgroundOperationState
+}
+
+func loadActiveBackgroundOpsTx(ctx context.Context, tx *sql.Tx) ([]activeBackgroundOpRow, error) {
+	rows, err := tx.QueryContext(ctx,
+		"SELECT id, kind, state FROM background_operations WHERE state IN ('setup','running') ORDER BY rowid")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ops []activeBackgroundOpRow
+	for rows.Next() {
+		var op activeBackgroundOpRow
+		var kind, state string
+		if err := rows.Scan(&op.id, &kind, &state); err != nil {
+			return nil, err
+		}
+		op.kind = domain.BackgroundOperationKind(kind)
+		op.state = domain.BackgroundOperationState(state)
+		ops = append(ops, op)
+	}
+	return ops, rows.Err()
+}
+
+// RecoverBackgroundOperations reconciles background operations left in setup or
+// running across a daemon crash or shutdown after CleanupLock confirms prior
+// child processes exited. Queued operations stay in the queue; setup operations
+// fail cleanly; running operations check durable completion evidence before
+// recording unknown without automatic retries.
+func (s *Store) RecoverBackgroundOperations(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasBG, err := hasTable(ctx, tx, "background_operations")
+	if err != nil || !hasBG {
+		return err
+	}
+	ops, err := loadActiveBackgroundOpsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	for _, op := range ops {
+		if err := recoverBackgroundOpTx(ctx, tx, op, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func recoverBackgroundOpTx(ctx context.Context, tx *sql.Tx, op activeBackgroundOpRow, now string) error {
+	if op.state == domain.BackgroundOperationSetup {
+		return finishBackgroundOperationTx(ctx, tx, op.id, op.kind,
+			domain.BackgroundOperationSetup,
+			domain.BackgroundOperationFailed, "daemon_restart_before_prompt", now, nil)
+	}
+	if op.kind == domain.BackgroundOperationEpicResearch {
+		ver, found, err := findEpicResearchProducedVersionTx(ctx, tx, op.id)
+		if err != nil {
+			return err
+		}
+		if found {
+			return finishBackgroundOperationTx(ctx, tx, op.id, op.kind,
+				domain.BackgroundOperationRunning,
+				domain.BackgroundOperationSucceeded, "", now, &ver)
+		}
+	}
+	return finishBackgroundOperationTx(ctx, tx, op.id, op.kind,
+		domain.BackgroundOperationRunning,
+		domain.BackgroundOperationUnknown, "daemon_restart_outcome_unknown", now, nil)
+}
+
+// ReconcileUnservicedBackgroundOperations marks queued operations of kind whose
+// projects are absent from servicedProjects as failed with reasonCode.
+// Unknown or other kinds are untouched.
+func (s *Store) ReconcileUnservicedBackgroundOperations(
+	ctx context.Context,
+	kind domain.BackgroundOperationKind,
+	servicedProjects map[string]bool,
+	reasonCode string,
+) error {
+	if !domain.ValidBackgroundOperationKind(kind) {
+		return domain.Invalid("unsupported background operation kind")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasBG, err := hasTable(ctx, tx, "background_operations")
+	if err != nil || !hasBG {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx,
+		"SELECT id, project_id FROM background_operations WHERE kind=? AND state='queued' ORDER BY rowid",
+		string(kind))
+	if err != nil {
+		return err
+	}
+	var unserviced []string
+	for rows.Next() {
+		var id, projectID string
+		if err := rows.Scan(&id, &projectID); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if !servicedProjects[projectID] {
+			unserviced = append(unserviced, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(unserviced) == 0 {
+		return nil
+	}
+	now := s.acpNow().UTC().Format(time.RFC3339Nano)
+	for _, id := range unserviced {
+		if err := finishBackgroundOperationTx(ctx, tx, id, kind,
+			domain.BackgroundOperationQueued,
+			domain.BackgroundOperationFailed, reasonCode, now, nil); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

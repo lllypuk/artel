@@ -879,7 +879,7 @@ func claimReviewCandidateTx(ctx context.Context, tx *sql.Tx, clients *domain.Cal
 	if n != 1 {
 		return nil, false, nil
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE acp_request_queue SET served=1,last_turn=1+(SELECT max(last_turn) FROM acp_request_queue WHERE project_id=?) WHERE request_id=?", projectID, cand.review.RequestID); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE acp_request_queue SET served=1,last_turn="+nextProjectQueueTurnSQL+" WHERE request_id=?", projectID, projectID, cand.review.RequestID); err != nil {
 		return nil, false, err
 	}
 	return &ClaimedReview{

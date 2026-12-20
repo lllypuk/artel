@@ -244,6 +244,7 @@ func TestEnqueueEpicResearchEligibilityAndRejectionCases(t *testing.T) {
 		"invalid key":           {domain.RequestOwner, managedID, "not-a-uuid", sampleResearchInput(b.projectID, projectRoot, sha, 0), "invalid_request"},
 		"negative version":      {domain.RequestOwner, managedID, uuid.NewV4().String(), sampleResearchInput(b.projectID, projectRoot, sha, -1), "invalid_request"},
 		"relative root":         {domain.RequestOwner, managedID, uuid.NewV4().String(), EnqueueEpicResearchInput{ProjectID: b.projectID, ExpectedVersion: 0, ProjectRoot: "rel/path", RepoCommonDir: "/abs/.git", BaseSHA: sha}, "invalid_request"},
+		"substituted abs root":  {domain.RequestOwner, managedID, uuid.NewV4().String(), EnqueueEpicResearchInput{ProjectID: b.projectID, ExpectedVersion: 0, ProjectRoot: "/substituted/other-repo", RepoCommonDir: "/substituted/other-repo/.git", BaseSHA: sha}, "conflict"},
 		"zero sha":              {domain.RequestOwner, managedID, uuid.NewV4().String(), sampleResearchInput(b.projectID, projectRoot, strings.Repeat("0", 40), 0), "invalid_request"},
 		"short sha":             {domain.RequestOwner, managedID, uuid.NewV4().String(), sampleResearchInput(b.projectID, projectRoot, "abcdef", 0), "invalid_request"},
 		"foreign project":       {domain.RequestOwner, managedID, uuid.NewV4().String(), sampleResearchInput(otherProjectID, otherRoot, sha, 0), "forbidden"},
