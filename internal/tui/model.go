@@ -690,10 +690,13 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 			continue
 		}
 		merged := mergeRequestDetailFrame(frame.Request, detail)
-		if detail.metricsStartedAt.IsZero() && requestMayBeOmitted(s.Snapshot, merged.Request) {
+		if detail.metricsStartedAt.IsZero() && (requestMayBeOmitted(s.Snapshot, merged.Request) ||
+			requestDetailStatesDisagree(merged) ||
+			(merged.Request != nil && !domain.IsRequestClosed(merged.Request.State) && (s.Snapshot.OpenTruncated || s.Snapshot.QueuedTruncated || s.Snapshot.DoneTruncated))) {
 			if _, visible := s.findRequestRow(detail.RequestID); !visible {
 				// A child-only retry can confirm the cards while still
-				// carrying metrics taken before the request left the list.
+				// carrying metrics taken before the request left the list
+				// or transitioned across truncated lists.
 				merged.metricsOverview = ""
 			}
 		}

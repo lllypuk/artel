@@ -901,21 +901,49 @@ func requestDetailNeedsLivePoll(req *RequestDetail) bool {
 		len(req.Metrics.Live.Queued) > 0 || len(req.Metrics.Live.DependencyWaiting) > 0)
 }
 
+func (r *runner) requestOverviewInvalidated(req *RequestDetail) bool {
+	if req == nil || !req.Loaded || req.MetricsFailed {
+		return false
+	}
+	key := requestLiveKey(r.state.Snapshot, req.RequestID)
+	return key != "" && req.metricsOverview != key
+}
+
+func requestDetailStatesDisagree(req *RequestDetail) bool {
+	return req != nil && req.Request != nil && req.Metrics != nil && req.Metrics.Flow.State != req.Request.State
+}
+
+func (r *runner) unlistedRequestNeedsPoll(req *RequestDetail) bool {
+	snap := r.state.Snapshot
+	if req.Request == nil {
+		return false
+	}
+	if !domain.IsRequestClosed(req.Request.State) {
+		if (snap.OpenTruncated || snap.QueuedTruncated) && snap.hasProject(req.Request.ProjectID) {
+			return true
+		}
+		if snap.DoneTruncated {
+			return snap.hasProject(req.Request.ProjectID) ||
+				r.requestOverviewInvalidated(req) ||
+				requestDetailStatesDisagree(req)
+		}
+		return false
+	}
+	return requestDetailStatesDisagree(req)
+}
+
 func (r *runner) requestLivePoll(req *RequestDetail) bool {
 	if req == nil || !req.Loaded || req.MetricsFailed {
 		return false
 	}
 	row, ok := r.state.findRequestRow(req.RequestID)
-	if !ok && requestMayBeOmitted(r.state.Snapshot, req.Request) {
-		return r.state.Snapshot.hasProject(req.Request.ProjectID)
+	if !ok {
+		return r.unlistedRequestNeedsPoll(req) || requestDetailNeedsLivePoll(req)
 	}
 	if requestDetailNeedsLivePoll(req) {
 		return true
 	}
-	if !ok && r.state.Snapshot.DoneTruncated {
-		return req.Request != nil && req.Metrics != nil && req.Metrics.Flow.State == "done" && req.Request.State != "done"
-	}
-	return ok && !domain.IsRequestClosed(row.State) &&
+	return !domain.IsRequestClosed(row.State) &&
 		(req.metricsOverview == "" || row.queued != nil || (row.running != nil && row.running.ClaimID != ""))
 }
 
@@ -933,6 +961,9 @@ func (r *runner) wantRequestMetricsRefresh(target string, req *RequestDetail, fp
 		return r.metricsRetryCount[target] < maxAutoMetricsRetries && !now.Before(r.metricsRetryAfter[target])
 	}
 	if r.requestLivePoll(req) {
+		if r.requestOverviewInvalidated(req) {
+			return true
+		}
 		return !now.Before(r.requestLiveAfter[target])
 	}
 	return false
@@ -983,21 +1014,18 @@ func (r *runner) canRefreshRequestMetricsAlone(req *RequestDetail) bool {
 	if _, visible := snap.findRequestRow(req.RequestID); visible {
 		return true
 	}
-	if requestMayBeOmitted(snap, req.Request) {
-		// Without an overview row the request state and card details need a
-		// fresh read alongside the metrics.
+	// For an absent request, only an already-done request whose metrics agree
+	// and whose overview context is unchanged may refresh metrics alone (e.g.
+	// polling a closing coordinator turn). All other absent requests fetch
+	// detail and metrics together so truncated-list transitions stay coherent.
+	if req == nil || req.Request == nil || req.Metrics == nil {
 		return false
 	}
-	if !snap.DoneTruncated {
-		return true
+	if req.Request.State != "done" || req.Metrics.Flow.State != "done" {
+		return false
 	}
-	detailsDone := req.Request != nil && req.Request.State == "done"
-	if !detailsDone && (req.Metrics == nil || req.Metrics.Flow.State != "done") {
-		return true
-	}
-	// Re-establish both reads after invalidation or a detail/metrics state
-	// mismatch around completion when the overview has no row to confirm it.
-	return detailsDone && req.metricsOverview == requestLiveKey(snap, req.RequestID)
+	key := requestLiveKey(snap, req.RequestID)
+	return key != "" && req.metricsOverview == key
 }
 
 func metricsNeedsLivePoll(rep *RequestReportDetail) bool {
