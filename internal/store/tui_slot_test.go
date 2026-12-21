@@ -27,6 +27,17 @@ func TestViewRequestResearchSlotSnapshots(t *testing.T) {
 	mustClaimNoWork(t, b.s, b.projectID, opts, "research in setup holds the last slot")
 	logViewRequestSnapshot(t, b.s, reqID, now, "ready", "", "ready_for_slot")
 
+	// Newer requests in a separate active project fill the same bounded
+	// overview without competing for the research project's slot.
+	otherProject := addStoreProject(t, b.s, t.TempDir(), domain.ReviewModeCoordinator)
+	at := now.Format(time.RFC3339Nano)
+	seedOverviewTodoRequests(t, b.s, otherProject, at, DefaultOverviewQueueLimit-1)
+	logViewRequestSnapshot(t, b.s, reqID, now, "ready-50", "", "ready_for_slot")
+	seedOverviewTodoRequests(t, b.s, otherProject, at, 1)
+	seedOverviewDoneRequests(t, b.s, otherProject, at, DefaultOverviewDoneLimit+1)
+	mustClaimNoWork(t, b.s, b.projectID, opts, "research still holds the slot after queue truncation")
+	logViewRequestSnapshot(t, b.s, reqID, now, "ready-51", "", "ready_for_slot")
+
 	if err := b.s.FinishEpicResearch(ctx, research, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "fixture"); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +92,7 @@ func TestViewRequestResearchSlotSnapshots(t *testing.T) {
 func logViewRequestSnapshot(t *testing.T, s *Store, reqID string, now time.Time, step, claim, queue string) {
 	t.Helper()
 	ctx := t.Context()
-	view, err := s.Overview(ctx, OverviewQuery{AsOf: now})
+	view, err := s.Overview(ctx, OverviewQuery{AsOf: now, DoneLimit: DefaultOverviewDoneLimit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,17 +104,15 @@ func logViewRequestSnapshot(t *testing.T, s *Store, reqID string, now time.Time,
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := slices.Concat(view.OpenRequests, view.QueuedRequests)
-	if len(rows) != 1 || rows[0].ID != reqID {
-		t.Fatalf("expected one overview row for %s, got %+v", reqID, rows)
-	}
+	row := viewRequestFixtureRow(t, view, reqID, step)
 	if queue != "" {
-		if rows[0].Queued == nil || rows[0].Queued.QueueReason != queue || len(metrics.Live.Queued) != 1 || metrics.Live.Queued[0].QueueReason != queue {
-			t.Fatalf("%s queue disagrees: overview %+v, metrics %+v", step, rows[0].Queued, metrics.Live.Queued)
+		if len(metrics.Live.Queued) != 1 || metrics.Live.Queued[0].QueueReason != queue ||
+			(row != nil && (row.Queued == nil || row.Queued.QueueReason != queue)) {
+			t.Fatalf("%s queue disagrees: overview %+v, metrics %+v", step, row, metrics.Live.Queued)
 		}
 		assertViewRequestRetry(t, metrics.Live.Queued[0], now)
 	} else {
-		turn := rows[0].Running
+		turn := row.Running
 		if turn == nil || turn.ClaimID != claim || len(metrics.Live.Running) != 1 || metrics.Live.Running[0].ClaimID != claim ||
 			metrics.Live.Running[0].TurnPhase != turn.TurnPhase || (turn.LastActivity != nil) != (step == "running") {
 			t.Fatalf("%s running disagrees: overview %+v, metrics %+v", step, turn, metrics.Live.Running)
@@ -122,6 +131,29 @@ func logViewRequestSnapshot(t *testing.T, s *Store, reqID string, now time.Time,
 		t.Fatal(err)
 	}
 	t.Logf("view-request-snapshot %s", snapshot)
+}
+
+func viewRequestFixtureRow(t *testing.T, view OverviewReport, reqID, step string) *OverviewOpenRequest {
+	t.Helper()
+	rows := slices.Concat(view.OpenRequests, view.QueuedRequests)
+	index := slices.IndexFunc(rows, func(row OverviewOpenRequest) bool { return row.ID == reqID })
+	switch step {
+	case "ready-51", "backoff":
+		if index >= 0 || !view.QueuedTruncated || !view.DoneTruncated || len(view.QueuedRequests) != DefaultOverviewQueueLimit {
+			t.Fatalf("%s: expected oldest request outside the bounded queue, index=%d queued=%d queueTruncated=%v doneTruncated=%v",
+				step, index, len(view.QueuedRequests), view.QueuedTruncated, view.DoneTruncated)
+		}
+		return nil
+	case "ready-50":
+		if view.QueuedTruncated || len(view.QueuedRequests) != DefaultOverviewQueueLimit ||
+			view.QueuedRequests[DefaultOverviewQueueLimit-1].ID != reqID {
+			t.Fatal("expected oldest request as the 50th row in the queue")
+		}
+	}
+	if index < 0 {
+		t.Fatalf("%s: missing overview row for %s", step, reqID)
+	}
+	return &rows[index]
 }
 
 func assertViewRequestRetry(t *testing.T, queue LiveQueuedItem, now time.Time) {

@@ -552,6 +552,7 @@ func TestViewRequestClosingTurnNeedsCurrentCoordinatorMetrics(t *testing.T) {
 		stale     bool
 		external  bool
 		truncated bool
+		queueCut  bool
 		emptyKey  bool
 		project   string
 		want      bool
@@ -568,6 +569,7 @@ func TestViewRequestClosingTurnNeedsCurrentCoordinatorMetrics(t *testing.T) {
 		{name: "disconnected", status: StatusDisconnected},
 		{name: "closed externally", status: StatusFresh, external: true},
 		{name: "truncated done history", status: StatusFresh, truncated: true, want: true},
+		{name: "truncated done history and queue", status: StatusFresh, truncated: true, queueCut: true, want: true},
 		{name: "empty key outside done history", status: StatusFresh, truncated: true, emptyKey: true},
 		{name: "different detail project outside done history", status: StatusFresh, truncated: true, project: "p2"},
 		{name: "disconnected outside done history", status: StatusDisconnected, truncated: true},
@@ -586,6 +588,7 @@ func TestViewRequestClosingTurnNeedsCurrentCoordinatorMetrics(t *testing.T) {
 			s := NewState("test")
 			if tc.truncated {
 				s.Snapshot.DoneTruncated = true
+				s.Snapshot.QueuedTruncated = tc.queueCut
 			} else {
 				s.Snapshot.DoneRequests = []RequestRow{{RequestID: "r1", ProjectID: "p1", State: state}}
 			}
@@ -607,5 +610,100 @@ func TestViewRequestClosingTurnNeedsCurrentCoordinatorMetrics(t *testing.T) {
 				t.Fatalf("showed closing turn = %v, want %v: %+v", got, tc.want, lines)
 			}
 		})
+	}
+}
+
+// A truncated queue removes the overview row that usually guards ViewRequest.
+// Only the same todo request, its active project, and one consistent
+// coordinator assignment can authorize a visible queue reason.
+func TestViewRequestUnlistedTodoNeedsMatchingLiveQueue(t *testing.T) {
+	now := time.Now()
+	snap := OverviewSnapshot{
+		FetchedAt: now, QueuedTruncated: true, DoneTruncated: true,
+		Projects: []ProjectOverview{{ID: "p1"}},
+	}
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*OverviewSnapshot, *RequestDetail)
+		visible bool
+	}{
+		{name: "both lists truncated", visible: true},
+		{name: "only queue truncated", visible: true, mutate: func(s *OverviewSnapshot, _ *RequestDetail) { s.DoneTruncated = false }},
+		{name: "only done truncated", mutate: func(s *OverviewSnapshot, _ *RequestDetail) { s.QueuedTruncated = false }},
+		{name: "project archived", mutate: func(s *OverviewSnapshot, _ *RequestDetail) { s.Projects = nil }},
+		{name: "overview question conflicts with queue", mutate: func(s *OverviewSnapshot, _ *RequestDetail) {
+			s.Attention = []AttentionItem{{ProjectID: "p1", RequestID: "r1", Kind: AttentionQuestion, Key: "attn:question:q1"}}
+		}},
+		{name: "wrong request details", mutate: func(_ *OverviewSnapshot, d *RequestDetail) { d.Request.ID = "r2" }},
+		{name: "wrong metrics project", mutate: func(_ *OverviewSnapshot, d *RequestDetail) { d.Metrics.ProjectID = "p2" }},
+		{name: "metrics state changed", mutate: func(_ *OverviewSnapshot, d *RequestDetail) { d.Metrics.Flow.State = "in_progress" }},
+		{name: "wrong assignment id", mutate: func(_ *OverviewSnapshot, d *RequestDetail) { d.Metrics.Live.Queued[0].RequestID = "r2" }},
+		{name: "wrong assignment project", mutate: func(_ *OverviewSnapshot, d *RequestDetail) { d.Metrics.Live.Queued[0].ProjectID = "p2" }},
+		{name: "wrong assignment state", mutate: func(_ *OverviewSnapshot, d *RequestDetail) { d.Metrics.Live.Queued[0].RequestState = "in_progress" }},
+		{name: "wrong participant", mutate: func(_ *OverviewSnapshot, d *RequestDetail) { d.Metrics.Live.Queued[0].Participant = "other" }},
+		{name: "wrong role", mutate: func(_ *OverviewSnapshot, d *RequestDetail) { d.Metrics.Live.Queued[0].Role = "developer" }},
+		{name: "card assigned to coordinator", mutate: func(_ *OverviewSnapshot, d *RequestDetail) { d.Metrics.Live.Queued[0].CardID = strPtr("card-a") }},
+		{name: "running turn", mutate: func(_ *OverviewSnapshot, d *RequestDetail) {
+			d.Metrics.Live.Running = []store.LiveRunningItem{{RequestID: "r1"}}
+		}},
+		{name: "owner question", mutate: func(_ *OverviewSnapshot, d *RequestDetail) {
+			d.Metrics.Live.WaitingForOwner = []store.LiveOwnerWaitItem{{RequestID: "r1"}}
+		}},
+		{name: "failed metrics", mutate: func(_ *OverviewSnapshot, d *RequestDetail) { d.MetricsFailed = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewState("test")
+			s.Snapshot = snap
+			s.Status = StatusFresh
+			d := unlistedTodoDetail(now)
+			if tc.mutate != nil {
+				tc.mutate(&s.Snapshot, &d)
+			}
+			d.metricsOverview = requestLiveKey(s.Snapshot, d.RequestID)
+			assertUnlistedQueue(t, s, &d, now, tc.visible)
+		})
+	}
+
+	s := NewState("test")
+	d := unlistedTodoDetail(now)
+	s.Views = append(s.Views, ViewFrame{Kind: ViewRequest, Request: &d})
+	s.ApplySnapshot(snap, nil)
+	assertUnlistedQueue(t, s, &d, now, false)
+	d.metricsOverview = requestLiveKey(snap, d.RequestID)
+	assertUnlistedQueue(t, s, &d, now, true)
+	archived := snap
+	archived.Projects = nil
+	s.ApplySnapshot(archived, nil)
+	assertUnlistedQueue(t, s, &d, now, false)
+	s.ApplySnapshot(snap, nil)
+	assertUnlistedQueue(t, s, &d, now, false)
+}
+
+func unlistedTodoDetail(now time.Time) RequestDetail {
+	return RequestDetail{
+		Loaded: true, RequestID: "r1", Request: &domain.Request{ID: "r1", ProjectID: "p1", State: "todo"},
+		Metrics: &store.RequestMetricsReport{
+			RequestID: "r1", ProjectID: "p1", Window: store.MetricsWindow{AsOf: now.UTC().Format(time.RFC3339Nano)},
+			Flow: store.RequestFlow{State: "todo"}, Live: store.LiveMetrics{Queued: []store.LiveQueuedItem{{
+				RequestID: "r1", ProjectID: "p1", RequestState: "todo", Participant: domain.Coordinator,
+				Role: domain.Coordinator, QueueReason: "ready_for_slot",
+			}}},
+		},
+	}
+}
+
+func assertUnlistedQueue(t *testing.T, s *State, d *RequestDetail, now time.Time, visible bool) {
+	t.Helper()
+	lines := appendRequestLiveLines(nil, s, d, 120, now)
+	for _, line := range lines {
+		if strings.Contains(line.text, "Готово к запуску · причина задержки неизвестна") {
+			if !visible {
+				t.Fatalf("showed unconfirmed queue reason: %+v", lines)
+			}
+			return
+		}
+	}
+	if visible {
+		t.Fatalf("expected confirmed queue reason: %+v", lines)
 	}
 }

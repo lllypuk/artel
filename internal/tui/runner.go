@@ -902,13 +902,16 @@ func requestDetailNeedsLivePoll(req *RequestDetail) bool {
 }
 
 func (r *runner) requestLivePoll(req *RequestDetail) bool {
-	if requestDetailNeedsLivePoll(req) {
-		return true
-	}
 	if req == nil || !req.Loaded || req.MetricsFailed {
 		return false
 	}
 	row, ok := r.state.findRequestRow(req.RequestID)
+	if !ok && r.state.Snapshot.QueuedTruncated && req.Request != nil && req.Request.State == "todo" {
+		return r.state.Snapshot.hasProject(req.Request.ProjectID)
+	}
+	if requestDetailNeedsLivePoll(req) {
+		return true
+	}
 	if !ok && r.state.Snapshot.DoneTruncated {
 		return req.Request != nil && req.Metrics != nil && req.Metrics.Flow.State == "done" && req.Request.State != "done"
 	}
@@ -976,7 +979,16 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 }
 
 func (r *runner) canRefreshRequestMetricsAlone(req *RequestDetail) bool {
-	if requestLiveKey(r.state.Snapshot, req.RequestID) != outsideDoneOverview {
+	snap := r.state.Snapshot
+	if _, visible := snap.findRequestRow(req.RequestID); visible {
+		return true
+	}
+	if snap.QueuedTruncated && req.Request != nil && req.Request.State == "todo" {
+		// A todo can leave the queue at any time. Without its overview row,
+		// refresh the request details together with the operational metrics.
+		return false
+	}
+	if !snap.DoneTruncated {
 		return true
 	}
 	detailsDone := req.Request != nil && req.Request.State == "done"
@@ -985,7 +997,7 @@ func (r *runner) canRefreshRequestMetricsAlone(req *RequestDetail) bool {
 	}
 	// Re-establish both reads after invalidation or a detail/metrics state
 	// mismatch around completion when the overview has no row to confirm it.
-	return detailsDone && req.metricsOverview == outsideDoneOverview
+	return detailsDone && req.metricsOverview == requestLiveKey(snap, req.RequestID)
 }
 
 func metricsNeedsLivePoll(rep *RequestReportDetail) bool {
@@ -1637,13 +1649,24 @@ func (r *runner) recordMetricsRetryResult(req *RequestDetail, fetchedMetrics boo
 
 func (r *runner) nextRequestQueueRefresh(req *RequestDetail, now, next time.Time) time.Time {
 	row, ok := r.state.findRequestRow(req.RequestID)
-	if !ok || !req.hasCurrentLive(r.state, row) {
+	if !ok {
+		if q := req.confirmedUnlistedQueue(r.state); q != nil {
+			return earlierQueueRefresh(req, *q, now, next)
+		}
+		return next
+	}
+	if !req.hasCurrentLive(r.state, row) {
 		return next
 	}
 	for _, q := range confirmedRequestQueues(row, req.Metrics.Live) {
-		if retry, ok := requestRetryDeadline(req, q); ok && retry.After(now) && retry.Before(next) {
-			next = retry
-		}
+		next = earlierQueueRefresh(req, q, now, next)
+	}
+	return next
+}
+
+func earlierQueueRefresh(req *RequestDetail, q store.LiveQueuedItem, now, next time.Time) time.Time {
+	if retry, ok := requestRetryDeadline(req, q); ok && retry.After(now) && retry.Before(next) {
+		return retry
 	}
 	return next
 }

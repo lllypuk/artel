@@ -29,27 +29,37 @@ func requestOperationalKey(snap OverviewSnapshot, requestID string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s|%s|%d|%d|%d", row.ProjectID, row.State, row.CardVersionSum, row.OpenQuestions, row.ActiveBlockers)
 	row.appendOperationalKey(&b)
-	for _, item := range snap.Attention {
-		if item.RequestID == requestID {
-			fmt.Fprintf(&b, "|%q:%q:%q", item.Key, item.Since, item.BlockSource)
-			if item.Review != nil {
-				fmt.Fprintf(&b, ":%q:%q", item.Review.ID, item.Review.State)
-			}
-		}
-	}
+	appendRequestAttentionKey(&b, snap.Attention, requestID)
 	return b.String()
 }
 
-// A missing row in a truncated done list is a separate context for reads.
-// The request details and metrics must still independently confirm completion.
-const outsideDoneOverview = "outside-done-overview"
+func appendRequestAttentionKey(b *strings.Builder, attention []AttentionItem, requestID string) {
+	for _, item := range attention {
+		if item.RequestID == requestID {
+			fmt.Fprintf(b, "|%q:%q:%q", item.Key, item.Since, item.BlockSource)
+			if item.Review != nil {
+				fmt.Fprintf(b, ":%q:%q", item.Review.ID, item.Review.State)
+			}
+		}
+	}
+}
 
 func requestLiveKey(snap OverviewSnapshot, requestID string) string {
 	key := requestOperationalKey(snap, requestID)
-	if key == "" && snap.DoneTruncated {
-		return outsideDoneOverview
+	if key != "" || (!snap.QueuedTruncated && !snap.DoneTruncated) {
+		return key
 	}
-	return key
+	// A missing row in a bounded list has its own read context. Changes to
+	// the active projects also invalidate reads for an unlisted queue.
+	var b strings.Builder
+	fmt.Fprintf(&b, "unlisted:%t:%t", snap.QueuedTruncated, snap.DoneTruncated)
+	if snap.QueuedTruncated {
+		for _, project := range snap.Projects {
+			fmt.Fprintf(&b, ":%q", project.ID)
+		}
+		appendRequestAttentionKey(&b, snap.Attention, requestID)
+	}
+	return b.String()
 }
 
 func confirmedRequestQueues(row RequestRow, live store.LiveMetrics) []store.LiveQueuedItem {
@@ -143,13 +153,61 @@ func (d *RequestDetail) closingRequestRow(s *State, row RequestRow, visible bool
 	if visible {
 		return row, d.hasCurrentLive(s, row)
 	}
-	req := d.Request
-	if !s.Snapshot.DoneTruncated || d.metricsOverview != outsideDoneOverview || req == nil ||
-		req.ID != d.RequestID || req.ProjectID == "" || req.State != "done" {
+	if !s.Snapshot.DoneTruncated {
 		return row, false
 	}
-	row = RequestRow{RequestID: req.ID, ProjectID: req.ProjectID, State: req.State}
+	return d.unlistedLiveRow(s.Snapshot, "done")
+}
+
+func (d *RequestDetail) unlistedLiveRow(snap OverviewSnapshot, state string) (RequestRow, bool) {
+	req := d.Request
+	if d.metricsOverview == "" || d.metricsOverview != requestLiveKey(snap, d.RequestID) ||
+		req == nil || req.ID != d.RequestID || req.ProjectID == "" || req.State != state {
+		return RequestRow{}, false
+	}
+	row := RequestRow{RequestID: req.ID, ProjectID: req.ProjectID, State: req.State}
 	return row, d.metricsMatchRequest(row)
+}
+
+func (d *RequestDetail) confirmedUnlistedQueue(s *State) *store.LiveQueuedItem {
+	if s.Status != StatusFresh || !s.Snapshot.QueuedTruncated {
+		return nil
+	}
+	row, ok := d.unlistedLiveRow(s.Snapshot, "todo")
+	if !ok || !unlistedQueueAllowed(s.Snapshot, row) {
+		return nil
+	}
+	live := d.Metrics.Live
+	if len(live.Queued) != 1 || len(live.Running) != 0 || len(live.WaitingForOwner) != 0 ||
+		len(live.Blocked) != 0 || len(live.DependencyWaiting) != 0 {
+		return nil
+	}
+	q := &live.Queued[0]
+	if !queueBelongsToRequest(row, *q) || q.CardStage != nil {
+		return nil
+	}
+	switch q.QueueReason {
+	case "ready_for_slot", "directed_message":
+		if q.RetryAfter != nil {
+			return nil
+		}
+	case "setup_retry_backoff":
+	default:
+		return nil
+	}
+	return q
+}
+
+func unlistedQueueAllowed(snap OverviewSnapshot, row RequestRow) bool {
+	if !snap.hasProject(row.ProjectID) {
+		return false
+	}
+	for _, item := range snap.Attention {
+		if item.ProjectID == row.ProjectID && item.RequestID == row.RequestID {
+			return false
+		}
+	}
+	return true
 }
 
 func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, width int, now time.Time) []styledLine {
@@ -168,7 +226,7 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 		return lines
 	}
 	if !visible || s.Status != StatusFresh {
-		return appendRequestLiveUncertain(lines, s, width)
+		return appendUnlistedRequestQueue(lines, s, d, width, now)
 	}
 	lines, reviewBlocked := appendRequestReviewBlocker(lines, s, row, width)
 	if !d.hasCurrentLive(s, row) {
@@ -187,11 +245,21 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 		lines = appendWrappedSection(lines, "Активное ревью:", text, width, ansiCyan, s.Secret)
 	}
 	for _, q := range queues {
-		text := queueSubject(d, row.queued, q) + " · " + requestQueueText(d, q, now)
-		lines = appendWrappedSection(lines, "Ожидание запуска:", text,
-			width, ansiYellow, s.Secret)
+		lines = appendRequestQueueLine(lines, s, d, row.queued, q, width, now)
 	}
 	return appendRequestWaitLines(lines, s, d, row, width, reviewBlocked)
+}
+
+func appendUnlistedRequestQueue(lines []styledLine, s *State, d *RequestDetail, width int, now time.Time) []styledLine {
+	if queue := d.confirmedUnlistedQueue(s); queue != nil {
+		return appendRequestQueueLine(lines, s, d, nil, *queue, width, now)
+	}
+	return appendRequestLiveUncertain(lines, s, width)
+}
+
+func appendRequestQueueLine(lines []styledLine, s *State, d *RequestDetail, overview *store.OverviewQueued, q store.LiveQueuedItem, width int, now time.Time) []styledLine {
+	text := queueSubject(d, overview, q) + " · " + requestQueueText(d, q, now)
+	return appendWrappedSection(lines, "Ожидание запуска:", text, width, ansiYellow, s.Secret)
 }
 
 // Done overview rows have no ACP projection. The request metrics can still

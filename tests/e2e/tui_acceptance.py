@@ -911,6 +911,9 @@ class SlotProjectionServer(ThreadingHTTPServer):
         self.delayed_at = None
         self.release_metrics = threading.Event()
         self.methods = set()
+        self.overview_step = ""
+        self.request_hits = 0
+        self.metrics_hits = 0
 
 
 class SlotProjectionHandler(BaseHTTPRequestHandler):
@@ -932,14 +935,17 @@ class SlotProjectionHandler(BaseHTTPRequestHandler):
         snapshot = server.snapshots[step]
         path = self.path.split("?", 1)[0]
         if path == "/v1/overview":
+            server.overview_step = step
             payload = snapshot["overview"]
         elif path == f"/v1/stats/requests/{server.request_id}":
+            server.metrics_hits += 1
             if step == "backoff" and server.hold_backoff:
                 server.delayed_at = time.monotonic()
                 server.delayed_metrics.set()
                 server.release_metrics.wait(timeout=10)
             payload = snapshot["metrics"]
         elif path == f"/acp/v1/requests/{server.request_id}":
+            server.request_hits += 1
             payload = snapshot["request"]
         elif path == "/acp/v1/events":
             payload = {"items": [], "has_more": False, "next_after": 0}
@@ -1004,6 +1010,7 @@ def verify_slot_projection_screen(screen, server):
     ready = screen.wait_for("ready even with no free slot", lambda f: "Готово к запуску" in f
                             and "причина задержки неизвестна" in f)
     assert "исследование" not in ready.lower(), ready
+    verify_unlisted_ready(screen, server)
     server.step = "backoff"
     screen.wait_for("retry timestamp", lambda f: "Задержка повтора подготовки" in f and "повтор после" in f)
     server.hold_backoff = True
@@ -1031,6 +1038,26 @@ def verify_slot_projection_screen(screen, server):
     server.step = "developer"
     screen.wait_for("developer now executing", lambda f: "разраб · Разработка" in f and "ход запущен" in f)
     screen.send("q")
+
+
+def verify_unlisted_ready(screen, server):
+    server.step = "ready-50"
+    screen.wait_for("ready as the 50th row", lambda f: server.overview_step == "ready-50" and "Готово к запуску" in f)
+    server.step = "ready-51"
+    screen.wait_for("ready outside truncated queue", lambda f: "показана часть очереди" in f
+                    and "Готово к запуску" in f and "причина задержки неизвестна" in f)
+
+    requests, metrics = server.request_hits, server.metrics_hits
+    screen.send("r")
+    screen.wait_for("manual refresh of unlisted request and metrics", lambda f: server.request_hits > requests
+                    and server.metrics_hits > metrics and "Готово к запуску" in f)
+
+    server.step = "offline"
+    offline = screen.wait_for("unlisted queue offline", lambda f: "Связь потеряна" in f)
+    assert "Готово к запуску" not in offline, offline
+    server.step = "ready-51"
+    screen.wait_for("unlisted queue refreshed after reconnect", lambda f: "Свежие" in f
+                    and "Готово к запуску" in f and "причина задержки неизвестна" in f)
 
 
 def main():
