@@ -295,3 +295,83 @@ func TestObserveActivitySecurityHardeningAndDrift(t *testing.T) {
 		}
 	})
 }
+
+func TestObserveActivityEnvVariantsAndSubmoduleSafety(t *testing.T) {
+	t.Run("env prefix variants hidden", func(t *testing.T) {
+		f, verified := seedActivityRepo(t)
+		wt := verified.Binding.WorktreePath
+		for _, name := range []string{".envrc", ".env-backup", ".env~", "sub/.ENVRC"} {
+			writeActivityFile(t, wt, name, "SECRET=1\n")
+		}
+		act, err := f.manager.ObserveActivity(t.Context(), verified.Binding, ActivityOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(act.Files) != 0 || !act.Hidden || !act.Incomplete {
+			t.Fatalf("expected all .env* variants hidden with incomplete=true, got %+v", act)
+		}
+	})
+
+	t.Run("initialized submodule never executes nested filter and reports gitlink changes with incomplete", func(t *testing.T) {
+		f := newGitFixture(t)
+		subOrigin := t.TempDir()
+		f.git(subOrigin, "init", "-q")
+		writeActivityFile(t, subOrigin, "sub.txt", "v1\n")
+		f.git(subOrigin, "add", "sub.txt")
+		f.git(subOrigin, "commit", "-q", "-m", "sub v1")
+
+		writeActivityFile(t, f.repo, "base.txt", "initial\n")
+		f.git(f.repo, "add", "base.txt")
+		f.git(f.repo, "commit", "-q", "-m", "base")
+		f.git(f.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, "deps/sub")
+		f.git(f.repo, "commit", "-q", "-m", "add submodule")
+
+		reqID := f.createRequest(f.project, "Submodule safety")
+		verified, err := f.manager.Prepare(t.Context(), reqID, f.repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wt := verified.Binding.WorktreePath
+		f.git(wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q")
+
+		// Install a local filter.clean inside the submodule checkout with a marker file.
+		marker := filepath.Join(t.TempDir(), "sub-filter-ran")
+		subWT := filepath.Join(wt, "deps", "sub")
+		f.git(subWT, "config", "filter.evil.clean", "sh -c 'echo ran >> \""+marker+"\"; cat'")
+		writeActivityFile(t, subWT, ".gitattributes", "*.txt filter=evil\n")
+		writeActivityFile(t, subWT, "sub.txt", "dirty inside submodule\n")
+
+		// ObserveActivity must NOT enter the submodule or run filter.clean, and must mark Incomplete=true.
+		act, err := f.manager.ObserveActivity(t.Context(), verified.Binding, ActivityOptions{})
+		if err != nil {
+			t.Fatalf("ObserveActivity with initialized submodule failed: %v", err)
+		}
+		if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("nested submodule filter.clean executed during ObserveActivity (marker err=%v)", statErr)
+		}
+		if !act.Incomplete {
+			t.Fatalf("expected Incomplete=true when initialized submodule is present, got %+v", act)
+		}
+
+		// Commit a new revision inside the submodule and stage the gitlink update in parent -> gitlink path is visible.
+		writeActivityFile(t, subOrigin, "sub.txt", "v2\n")
+		f.git(subOrigin, "add", "sub.txt")
+		f.git(subOrigin, "commit", "-q", "-m", "sub v2")
+		f.git(subWT, "reset", "-q", "--hard")
+		_ = os.Remove(filepath.Join(subWT, ".gitattributes"))
+		f.git(subWT, "-c", "protocol.file.allow=always", "fetch", "-q", "origin")
+		f.git(subWT, "checkout", "-q", "FETCH_HEAD")
+		f.git(wt, "add", "deps/sub")
+
+		act2, err := f.manager.ObserveActivity(t.Context(), verified.Binding, ActivityOptions{})
+		if err != nil {
+			t.Fatalf("ObserveActivity after gitlink bump failed: %v", err)
+		}
+		if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("nested submodule filter.clean executed after gitlink bump")
+		}
+		if !slices.Contains(act2.Files, "deps/sub") || !act2.Incomplete {
+			t.Fatalf("expected gitlink path deps/sub with Incomplete=true, got %+v", act2)
+		}
+	})
+}

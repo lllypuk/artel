@@ -25,7 +25,10 @@ const (
 	DefaultActivityTimeout = 3 * time.Second
 	// DefaultActivityMaxPaths caps the number of safe relative paths returned.
 	DefaultActivityMaxPaths = 50
-	// DefaultActivityMaxBytes caps total stdout read across Git queries before buffering.
+	// DefaultActivityMaxBytes caps the shared stdout budget across the three
+	// changed-path Git queries within a single collection attempt. Pre/post
+	// binding verification commands enforce separate per-command limits, and a
+	// single retry on concurrent HEAD advancement starts a fresh collection budget.
 	DefaultActivityMaxBytes = 512 * 1024
 
 	maxActivityPathBytes = 512
@@ -89,7 +92,7 @@ func (m Manager) ObserveActivity(ctx context.Context, binding store.RequestWorks
 		if err != nil {
 			return WorkspaceActivity{}, err
 		}
-		rawPaths, err := collectWorktreeChangedPaths(actCtx, binding, opts.MaxBytes)
+		rawPaths, hasSubmodules, err := collectWorktreeChangedPaths(actCtx, binding, opts.MaxBytes)
 		if err != nil {
 			return WorkspaceActivity{}, err
 		}
@@ -112,7 +115,7 @@ func (m Manager) ObserveActivity(ctx context.Context, binding store.RequestWorks
 			BaseRevision: binding.BaseRevision,
 			HeadRevision: verifiedAfter.HeadRevision,
 			Files:        files,
-			Incomplete:   truncated || hidden,
+			Incomplete:   truncated || hidden || hasSubmodules,
 			Truncated:    truncated,
 			Hidden:       hidden,
 		}, nil
@@ -377,7 +380,7 @@ func rejectUnsafeActivityGitFilters(ctx context.Context, dir string, maxBytes in
 	return nil
 }
 
-func collectWorktreeChangedPaths(ctx context.Context, binding store.RequestWorkspace, maxBytes int) ([]string, error) {
+func collectWorktreeChangedPaths(ctx context.Context, binding store.RequestWorkspace, maxBytes int) ([]string, bool, error) {
 	wtPath := binding.WorktreePath
 	gitDir := binding.Identity.AdminGitDir
 	remaining := maxBytes
@@ -386,19 +389,21 @@ func collectWorktreeChangedPaths(ctx context.Context, binding store.RequestWorks
 
 	queries := [][]string{
 		// Working tree vs pinned base: committed, unstaged, staged+present, and deleted tracked files.
-		{"diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--name-only", "-z", binding.BaseRevision, "--"},
+		// --ignore-submodules=dirty preserves gitlink revision changes without entering nested
+		// submodule working trees or invoking their local Git filters.
+		{"diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--name-only", "-z", binding.BaseRevision, "--"},
 		// Index vs pinned base: staged changes even if subsequently reverted or deleted on disk.
-		{"diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--name-only", "-z", binding.BaseRevision, "--"},
+		{"diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--name-only", "-z", binding.BaseRevision, "--"},
 		// New untracked non-ignored files in the worktree.
 		{"ls-files", "--others", "--exclude-standard", "-z", "--"},
 	}
 	for _, args := range queries {
 		if remaining <= 0 {
-			return nil, ErrActivityOutputLimit
+			return nil, false, ErrActivityOutputLimit
 		}
 		raw, _, err := gitRunActivityStream(ctx, wtPath, gitDir, wtPath, remaining, args...)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		remaining -= len(raw)
 		for _, tok := range bytes.Split(raw, []byte{0}) {
@@ -412,7 +417,80 @@ func collectWorktreeChangedPaths(ctx context.Context, binding store.RequestWorks
 			}
 		}
 	}
-	return out, nil
+	hasSubmodules, err := worktreeHasGitlinkEntries(ctx, binding)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, hasSubmodules, nil
+}
+
+// worktreeHasGitlinkEntries inspects only the superproject index for mode 160000
+// gitlink entries without entering any submodule or buffering the full index.
+func worktreeHasGitlinkEntries(ctx context.Context, binding store.RequestWorkspace) (bool, error) {
+	wtPath := binding.WorktreePath
+	gitDir := binding.Identity.AdminGitDir
+	args := buildActivityGitArgs(gitDir, wtPath, "ls-files", "--stage", "-z", "--")
+	cmd := gitCommand(ctx, wtPath, true, args...)
+	cmd.Env = researchGitEnv(true)
+	cmd.Stderr = io.Discard
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return false, err
+	}
+	found, scanErr := scanNULRecordsForPrefix(stdout, []byte("160000 "))
+	waitErr := cmd.Wait()
+	if cmd.Process != nil && errors.Is(waitErr, exec.ErrWaitDelay) {
+		_ = cmd.Cancel()
+	}
+	if scanErr != nil {
+		return false, scanErr
+	}
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, waitErr
+	}
+	return found, nil
+}
+
+func scanNULRecordsForPrefix(r io.Reader, prefix []byte) (bool, error) {
+	buf := make([]byte, 16*1024)
+	atRecordStart := true
+	matchPos := 0
+	found := false
+	for {
+		n, err := r.Read(buf)
+		for i := range n {
+			b := buf[i]
+			if b == 0 {
+				atRecordStart = true
+				matchPos = 0
+				continue
+			}
+			if found || !atRecordStart {
+				continue
+			}
+			if b == prefix[matchPos] {
+				matchPos++
+				if matchPos == len(prefix) {
+					found = true
+					atRecordStart = false
+				}
+			} else {
+				atRecordStart = false
+			}
+		}
+		if err == io.EOF {
+			return found, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
 }
 
 func gitRunActivityString(ctx context.Context, dir, gitDir, workTree string, maxBytes int, args ...string) (string, int, error) {
@@ -420,11 +498,7 @@ func gitRunActivityString(ctx context.Context, dir, gitDir, workTree string, max
 	return strings.TrimSuffix(string(out), "\n"), code, err
 }
 
-// gitRunActivityStream runs a read-only Git command with global/system config,
-// hooks, fsmonitor, untracked cache, optional locks, and external diff helpers
-// disabled, capping stdout BEFORE buffering. Any truncation, timeout, signal,
-// or non-zero exit is returned as an error and never treated as success.
-func gitRunActivityStream(ctx context.Context, dir, gitDir, workTree string, maxBytes int, args ...string) ([]byte, int, error) {
+func buildActivityGitArgs(gitDir, workTree string, args ...string) []string {
 	fullArgs := make([]string, 0, len(args)+18)
 	if gitDir != "" {
 		fullArgs = append(fullArgs, "--git-dir="+gitDir)
@@ -442,7 +516,15 @@ func gitRunActivityStream(ctx context.Context, dir, gitDir, workTree string, max
 		"-c", "diff.renames=false",
 		"-c", "protocol.ext.allow=never",
 	)
-	fullArgs = append(fullArgs, args...)
+	return append(fullArgs, args...)
+}
+
+// gitRunActivityStream runs a read-only Git command with global/system config,
+// hooks, fsmonitor, untracked cache, optional locks, and external diff helpers
+// disabled, capping stdout BEFORE buffering. Any truncation, timeout, signal,
+// or non-zero exit is returned as an error and never treated as success.
+func gitRunActivityStream(ctx context.Context, dir, gitDir, workTree string, maxBytes int, args ...string) ([]byte, int, error) {
+	fullArgs := buildActivityGitArgs(gitDir, workTree, args...)
 
 	cmd := gitCommand(ctx, dir, true, fullArgs...)
 	cmd.Env = researchGitEnv(true)
@@ -569,7 +651,7 @@ var sensitiveKeyExtensions = []string{
 }
 
 func hasSensitiveKeyword(lower string) bool {
-	if strings.HasSuffix(lower, ".env") {
+	if strings.HasPrefix(lower, ".env") || strings.HasSuffix(lower, ".env") {
 		return true
 	}
 	for _, pfx := range sensitivePrefixes {

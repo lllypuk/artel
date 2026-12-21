@@ -673,6 +673,118 @@ func TestKanbanPaginationBoundariesFiltersAndByteBudget(t *testing.T) {
 	}
 }
 
+func seedBlockedAndAskedExternallyClosedWork(t *testing.T, b *reviewStoreBoard) (goalID, reqA string) {
+	t.Helper()
+	ctx := t.Context()
+	approved := domain.EpicGoalDecisionApproved
+	goalID, _, workIDs := seedDecidedGoal(t, b, &approved, "go")
+	reqA = workIDs["feature-a"]
+	ver1 := int64(1)
+	claim, err := b.s.ClaimACP(ctx, b.projectID)
+	if err != nil || claim == nil || claim.RequestID != reqA {
+		t.Fatalf("claim reqA: claim=%+v err=%v", claim, err)
+	}
+	if err := b.s.StartACPPrompt(ctx, claim, uuid.NewV4().String(), "test-profile"); err != nil {
+		t.Fatalf("start prompt reqA: %v", err)
+	}
+	b.mutate(reqA, domain.Coordinator, "", "start", RequestInput{ExpectedEpicVersion: &ver1})
+	if err := b.s.FinishACP(ctx, claim, "manual follow-up needed"); err != nil {
+		t.Fatalf("block reqA: %v", err)
+	}
+	b.mutate(reqA, domain.Coordinator, "", "ask", RequestInput{
+		ExpectedEpicVersion: &ver1,
+		Question:            "Which option?",
+		Scope:               "scope",
+		Options:             []string{"A", "B"},
+		Recommendation:      "A",
+	})
+	blockEventID := latestWorkBlockedEventID(t, b.s, reqA)
+	rev := strings.Repeat("c", 40)
+	if _, err := b.s.RecordExternalCompletion(ctx, reqA, uuid.NewV4().String(), RecordExternalCompletionInput{Revision: rev}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.CloseExternalRequest(ctx, reqA, uuid.NewV4().String(), CloseExternalRequestInput{
+		Reason: "Closed outside Artel", Revision: rev, BlockEventID: blockEventID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return goalID, reqA
+}
+
+func TestKanbanExternalClosureSuppressesLiveAttention(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	ctx := t.Context()
+	goalID, reqA := seedBlockedAndAskedExternallyClosedWork(t, b)
+
+	gRep, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotGoal := findKanbanGoal(t, gRep.Goals, goalID)
+	if gotGoal.WorksSummary.Blocked != 0 || gotGoal.WorksSummary.OpenQuestions != 0 || gotGoal.WorksSummary.ClosedExternal != 1 {
+		t.Fatalf("closed_external leaked live blocker/question into Upstream summary: %+v", gotGoal.WorksSummary)
+	}
+	gotWork := findKanbanGoalWork(t, gotGoal.Works, "feature-a")
+	if !gotWork.ClosedExternal || gotWork.ActiveBlockers != 0 || gotWork.OpenQuestions != 0 || gotWork.Running != nil {
+		t.Fatalf("closed_external leaked live state into Upstream work: %+v", gotWork)
+	}
+
+	tRep, err := b.s.KanbanTasks(ctx, KanbanTasksQuery{ProjectID: b.projectID, GoalID: goalID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotTask := findKanbanTask(t, tRep.Tasks, "req:"+reqA)
+	if !gotTask.ClosedExternal || gotTask.BoardStage != domain.RequestClosedExternal ||
+		gotTask.Blocked != nil || gotTask.RequestBlocked || gotTask.OpenQuestions != 0 || gotTask.Queued != nil {
+		t.Fatalf("closed_external leaked live blocker/question into Downstream task: %+v", gotTask)
+	}
+}
+
+func latestWorkBlockedEventID(t *testing.T, s *Store, reqID string) string {
+	t.Helper()
+	events, err := s.RequestEvents(t.Context(), RequestEventQuery{RequestID: reqID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := len(events.Events) - 1; i >= 0; i-- {
+		if events.Events[i].Kind == domain.RequestEventWorkBlocked {
+			return events.Events[i].EventID
+		}
+	}
+	t.Fatalf("missing work_blocked event for %s: %+v", reqID, events.Events)
+	return ""
+}
+
+func TestKanbanObsoleteActiveResearchDoesNotHideProposal(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	ctx := t.Context()
+
+	obsGoalID, propIn := newEpicBrief(t, b)
+	var projRoot string
+	if err := b.s.db.QueryRowContext(ctx, "SELECT root_path FROM projects WHERE id=?", b.projectID).Scan(&projRoot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.EnqueueEpicResearch(ctx, domain.RequestOwner, obsGoalID, uuid.NewV4().String(), EnqueueEpicResearchInput{
+		ProjectID: b.projectID, ExpectedVersion: 0, ProjectRoot: projRoot, RepoCommonDir: projRoot + "/.git",
+		BaseSHA: strings.Repeat("1", 40), Binding: EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("2", 64)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustReviseEpicGoal(t, b.s, domain.RequestOwner, obsGoalID, propIn)
+
+	gRep, err := b.s.KanbanGoals(ctx, KanbanGoalsQuery{ProjectID: b.projectID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsGoal := findKanbanGoal(t, gRep.Goals, obsGoalID)
+	if obsGoal.Stage != "awaiting_decision" || obsGoal.CurrentVersion != 1 {
+		t.Fatalf("obsolete active research hid proposal awaiting decision: stage=%q ver=%d", obsGoal.Stage, obsGoal.CurrentVersion)
+	}
+	if obsGoal.Research == nil || obsGoal.Research.Current {
+		t.Fatalf("obsolete active research must stay in history with Current=false, got %+v", obsGoal.Research)
+	}
+}
+
 func findKanbanGoal(t *testing.T, goals []KanbanGoalItem, id string) KanbanGoalItem {
 	t.Helper()
 	for _, g := range goals {

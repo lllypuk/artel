@@ -35,7 +35,7 @@ func renderKanbanGoalsBody(s *State, cur *ViewFrame, width, bodyHeight int, now 
 		return []styledLine{{text: "  Нет данных канбана целей.", style: ansiDim}}
 	}
 	headerLines := buildKanbanGoalsHeader(s, g, width)
-	if !g.Loaded {
+	if !g.queryMatchesLoaded(s.KanbanGoalsLimit) {
 		if g.LoadError != "" {
 			return append(headerLines,
 				styledLine{},
@@ -76,7 +76,7 @@ func renderKanbanTasksBody(s *State, cur *ViewFrame, width, bodyHeight int, now 
 		return []styledLine{{text: "  Нет данных канбана задач.", style: ansiDim}}
 	}
 	headerLines := buildKanbanTasksHeader(s, t, width)
-	if !t.Loaded {
+	if !t.queryMatchesLoaded(s.KanbanTasksLimit) {
 		if t.LoadError != "" {
 			return append(headerLines,
 				styledLine{},
@@ -610,6 +610,8 @@ func formatTaskCard(item store.KanbanTaskItem, selected, showProject bool, fetch
 
 func taskTitleStyle(item store.KanbanTaskItem) string {
 	switch {
+	case item.ClosedExternal || item.BoardStage == "done":
+		return ansiDim
 	case item.Blocked != nil || item.RequestBlocked:
 		return ansiBoldRed
 	case item.OpenQuestions > 0 || item.UnknownStage || item.VersionSuspended:
@@ -618,19 +620,26 @@ func taskTitleStyle(item store.KanbanTaskItem) string {
 		return ansiGreen
 	case item.ActiveReview != nil || item.BoardStage == "delivery":
 		return ansiCyan
-	case item.BoardStage == "done" || item.ClosedExternal:
-		return ansiDim
 	default:
 		return ansiBold
 	}
 }
 
 func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) (string, string) {
+	if item.ClosedExternal {
+		return "Закрыт извне", ansiDim
+	}
+	if item.BoardStage == "done" {
+		if item.Running != nil {
+			return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen
+		}
+		return "Готово", ansiDim
+	}
 	if item.Running != nil {
 		return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen
 	}
 	if item.Blocked != nil {
-		return fmt.Sprintf("Блок (%s): %s", shortRoleRU(item.Blocked.Role), SanitizeInline(item.Blocked.BlockerKind)), ansiRed
+		return fmt.Sprintf("Блок (%s): %s", shortRoleRU(item.Blocked.Role), blockerKindRU(item.Blocked.BlockerKind)), ansiRed
 	}
 	if item.ActiveReview != nil {
 		return fmt.Sprintf("Ревью r%d: %s", item.ActiveReview.Round, compactReviewStateRU(item.ActiveReview.State)), ansiCyan
@@ -641,17 +650,11 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 	if item.Queued != nil {
 		return fmt.Sprintf("Очередь (%s) · %s", shortRoleRU(item.Queued.Role), compactQueueReasonRU(item.Queued.QueueReason)), ansiYellow
 	}
-	if item.ClosedExternal {
-		return "Закрыт извне", ansiDim
-	}
 	if item.UnknownStage {
 		return "Неизвестная стадия", ansiYellow
 	}
 	if item.BoardStage == "delivery" {
 		return "Поставка: " + stageDetailRU(item.StageDetail), ansiCyan
-	}
-	if item.BoardStage == "done" {
-		return "Готово", ansiDim
 	}
 	if item.InConsultation {
 		return "Консультация до старта", ansiCyan
@@ -663,13 +666,7 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 }
 
 func shouldShowTaskWaitReason(item store.KanbanTaskItem) bool {
-	if item.WaitReason == "" {
-		return false
-	}
-	if item.Blocked != nil && item.WaitReason == "blocked" {
-		return false
-	}
-	return !item.RequestBlocked || item.WaitReason != "request_blocked"
+	return item.WaitReason != ""
 }
 
 func formatTaskSecondaryLine(item store.KanbanTaskItem, showProject bool) (string, string) {
@@ -789,7 +786,7 @@ func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, se
 	case item.Running != nil:
 		details = append(details, formatDetailedRunning(item.Running, t.FetchedAt, now))
 	case item.Blocked != nil:
-		details = append(details, fmt.Sprintf("блок %s: %s", roleLabelRU(item.Blocked.Role), SanitizeInline(item.Blocked.BlockerKind)))
+		details = append(details, fmt.Sprintf("блок %s: %s", roleLabelRU(item.Blocked.Role), blockerKindRU(item.Blocked.BlockerKind)))
 	case item.Queued != nil:
 		details = append(details, fmt.Sprintf("очередь %s: %s", roleLabelRU(item.Queued.Role), compactQueueReasonRU(item.Queued.QueueReason)))
 	}
@@ -989,28 +986,26 @@ func kanbanWaitReasonRU(reason string) string {
 	switch reason {
 	case "version_suspended":
 		return "Приост. сменой версии"
-	case "waiting_epic_dependencies":
+	case "goal_unapproved":
+		return "Цель не утверждена"
+	case "epic_dependency":
 		return "Ждёт зависимости цели"
-	case "waiting_card_dependencies":
-		return "Ждёт карточки"
-	case "waiting_for_owner":
-		return "Ждёт ответа владельца"
-	case "blocked":
-		return "Заблокировано"
-	case "request_blocked":
-		return "Запрос заблокирован"
-	case "review_active":
-		return "Идёт ревью"
-	case "in_consultation":
+	case "consultation":
 		return "Ждёт соглас. плана"
-	case "queued_ready_for_slot":
+	case "card_dependency":
+		return "Ждёт карточки"
+	case "owner_question":
+		return "Ждёт ответа владельца"
+	case "ready_for_slot":
 		return "Ждёт слот"
-	case "queued_directed_message":
+	case "directed_message":
 		return "Ждёт запуска (сообщ.)"
-	case "queued_setup_retry_backoff":
+	case "setup_retry_backoff":
 		return "Пауза повтора подг."
-	case "waiting_for_start":
-		return "Ожидает старта"
+	case "not_materialized":
+		return "Запрос ещё не создан"
+	case "missing_request":
+		return "Связанный запрос отсутствует"
 	default:
 		return SanitizeInline(reason)
 	}
@@ -1158,35 +1153,74 @@ func appendRequestFilesLines(lines []styledLine, s *State, d *RequestDetail, wid
 		style: ansiDim,
 	})
 	for _, p := range snap.Files {
-		safePath := SanitizeInline(RedactSecret(p, s.Secret))
-		for _, wl := range WrapText("• "+safePath, max(10, width-2)) {
+		safePath := formatActivityFilePath(p, s.Secret)
+		for _, wl := range WrapPreservingSpaces("• "+safePath, max(10, width-2)) {
 			lines = append(lines, styledLine{text: "  " + wl})
 		}
 	}
 	return lines
 }
 
+func formatActivityFilePath(raw, secret string) string {
+	redacted := RedactSecret(raw, secret)
+	if activityPathNeedsExactRepr(redacted) {
+		return FormatExactRepr(raw, secret)
+	}
+	return SanitizePreservingSpaces(redacted)
+}
+
+func activityPathNeedsExactRepr(s string) bool {
+	if s == "" {
+		return true
+	}
+	runes := []rune(s)
+	if runes[0] == ' ' || runes[len(runes)-1] == ' ' {
+		return true
+	}
+	prevSpace := false
+	for _, r := range runes {
+		if r == ' ' {
+			if prevSpace {
+				return true
+			}
+			prevSpace = true
+			continue
+		}
+		prevSpace = false
+		if r == '\t' || r == '\n' || r == '\r' || r < 0x20 || isStrippedRune(r) || (r > 0x7f && strings.TrimSpace(string(r)) == "") {
+			return true
+		}
+	}
+	return false
+}
+
 func formatFilesSnapshotAge(observedAt string, fetchedAt, now time.Time) (string, string) {
-	obsStr := "н/д"
-	if !fetchedAt.IsZero() {
-		obsStr = fetchedAt.Format("15:04:05")
-	} else if parsed, ok := parseRFC3339Time(observedAt); ok {
+	obs, hasObs := parseRFC3339Time(observedAt)
+	if hasObs {
+		obsDisplay := obs
 		if !now.IsZero() {
-			obsStr = parsed.In(now.Location()).Format("15:04:05")
+			obsDisplay = obs.In(now.Location())
+		}
+		obsStr := obsDisplay.Format("15:04:05")
+		if now.IsZero() {
+			return obsStr, "давность н/д"
+		}
+		var ageMS int64
+		if !fetchedAt.IsZero() {
+			ageMS = max(int64(0), fetchedAt.Sub(obs).Milliseconds()) + max(int64(0), now.Sub(fetchedAt).Milliseconds())
 		} else {
-			obsStr = parsed.Format("15:04:05")
+			ageMS = max(int64(0), now.Sub(obs).Milliseconds())
 		}
+		return obsStr, FormatDurationMS(&ageMS) + " назад"
 	}
-	ref := fetchedAt
-	if ref.IsZero() {
-		if parsed, ok := parseRFC3339Time(observedAt); ok {
-			ref = parsed
-		}
+	if fetchedAt.IsZero() {
+		return "н/д", "давность н/д"
 	}
-	if ref.IsZero() || now.IsZero() {
+	obsStr := fetchedAt.Format("15:04:05")
+	if now.IsZero() {
 		return obsStr, "давность н/д"
 	}
-	ageMS := max(0, now.Sub(ref).Milliseconds())
+	ageMS := max(int64(0), now.Sub(fetchedAt).Milliseconds())
 	return obsStr, FormatDurationMS(&ageMS) + " назад"
 }
 
@@ -1199,26 +1233,28 @@ func filesIncompleteNotice(truncated, hidden bool) string {
 	case hidden:
 		return "Снимок неполный: часть чувствительных или небезопасных путей скрыта."
 	default:
-		return "Снимок неполный."
+		return "Снимок неполный (возможны ненаблюдаемые вложенные изменения)."
 	}
 }
 
 func workspaceFilesUnavailableRU(reason string) string {
 	switch reason {
+	case "project_archived":
+		return "проект в архиве"
 	case "request_not_active":
 		return "запрос не активен"
 	case "workspace_not_ready":
 		return "рабочая копия ещё не готова"
-	case "project_unavailable":
-		return "проект недоступен"
-	case "workspace_unavailable":
-		return "рабочая копия недоступна"
-	case "workspace_timeout":
+	case "binding_changed":
+		return "привязка рабочей копии или версии изменилась"
+	case "workspace_invalid":
+		return "рабочая копия не прошла проверку"
+	case "timeout":
 		return "превышен таймаут чтения Git"
-	case "workspace_output_limit":
+	case "output_limit_exceeded":
 		return "вывод Git превысил лимит"
-	case "workspace_ambiguous":
-		return "привязка или HEAD изменились во время чтения"
+	case "inspection_failed":
+		return "сбой проверки рабочей копии"
 	default:
 		if reason == "" {
 			return "причина не указана"

@@ -2,7 +2,10 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 const baseFilesRefreshInterval = 5 * time.Second
@@ -12,6 +15,7 @@ type requestFilesResult struct {
 	requestID  string
 	contextKey string
 	snap       *RequestFilesSnapshot
+	freshReq   *domain.Request
 	fetchedAt  time.Time
 	err        error
 }
@@ -136,8 +140,15 @@ func (r *runner) maybeStartRequestFilesFetch(manual bool) {
 	go func() {
 		snap, err := r.client.GetRequestFiles(fCtx, reqID)
 		var snapPtr *RequestFilesSnapshot
+		var freshReqPtr *domain.Request
 		if err == nil {
-			snapPtr = &snap
+			freshReq, reqErr := r.client.GetRequest(fCtx, reqID)
+			if reqErr != nil {
+				err = reqErr
+			} else {
+				snapPtr = &snap
+				freshReqPtr = &freshReq
+			}
 		}
 		select {
 		case r.filesCh <- requestFilesResult{
@@ -145,12 +156,32 @@ func (r *runner) maybeStartRequestFilesFetch(manual bool) {
 			requestID:  reqID,
 			contextKey: ctxKey,
 			snap:       snapPtr,
+			freshReq:   freshReqPtr,
 			fetchedAt:  time.Now(),
 			err:        err,
 		}:
 		case <-fCtx.Done():
 		}
 	}()
+}
+
+func requestFilesBindingSignature(req *domain.Request) string {
+	if req == nil {
+		return ""
+	}
+	var goalID string
+	var epicVer int64
+	if req.EpicWork != nil {
+		goalID = req.EpicWork.GoalID
+		epicVer = req.EpicWork.Version
+	}
+	var wsBranch, wsBase, wsState string
+	if req.Workspace != nil {
+		wsBranch = req.Workspace.Branch
+		wsBase = req.Workspace.BaseRevision
+		wsState = req.Workspace.State
+	}
+	return fmt.Sprintf("%s|%s|%s:%d|%s:%s:%s", req.ID, req.State, goalID, epicVer, wsBranch, wsBase, wsState)
 }
 
 func (r *runner) handleFilesResult(res requestFilesResult) error {
@@ -165,6 +196,17 @@ func (r *runner) handleFilesResult(res requestFilesResult) error {
 	cur := r.state.CurrentView()
 	if cur.Kind != ViewRequest || cur.Request == nil || cur.Request.RequestID != res.requestID || r.state.Status != StatusFresh {
 		return nil
+	}
+	if res.freshReq != nil && requestFilesBindingSignature(cur.Request.Request) != requestFilesBindingSignature(res.freshReq) {
+		reqCopy := *res.freshReq
+		cur.Request.Request = &reqCopy
+		clearRequestFiles(cur.Request)
+		delete(r.filesNextAt, res.requestID)
+		if reqCopy.State == "in_progress" {
+			r.refreshOpenRequestDetail(cur.Request, true)
+			r.maybeStartRequestFilesFetch(false)
+		}
+		return r.renderNow()
 	}
 	curKey := requestFilesContextKey(r.state, cur.Request)
 	if curKey == "" || curKey != res.contextKey {

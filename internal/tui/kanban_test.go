@@ -178,7 +178,7 @@ func sampleKanbanTasksReport(now time.Time) store.KanbanTasksReport {
 				EffectiveGoalVersion: 1,
 				Title:                "Связка API канбана",
 				BoardStage:           "waiting",
-				WaitReason:           "waiting_epic_dependencies",
+				WaitReason:           "epic_dependency",
 				Queued: &store.KanbanQueued{
 					Participant: domain.Coordinator,
 					Role:        domain.Coordinator,
@@ -229,11 +229,10 @@ func sampleKanbanTasksReport(now time.Time) store.KanbanTasksReport {
 				CardID:       strPtr(kanbanCard2),
 				Title:        "Узкий экран",
 				BoardStage:   "development",
-				WaitReason:   "blocked",
 				Blocked: &store.KanbanBlocker{
 					Participant: kanbanCard2,
 					Role:        "developer",
-					BlockerKind: "agent_error",
+					BlockerKind: "setup_failure",
 				},
 			},
 			{
@@ -580,6 +579,9 @@ func TestKanbanFramesRenderingWideAndNarrow(t *testing.T) {
 	}
 
 	// 3. Request details with active changed files snapshot (wide 110x32)
+	// Use distinct ObservedAt (7s ago) vs receipt fetchedAt (5s ago) to confirm
+	// clock time and age come from ObservedAt, not HTTP receipt time.
+	obsTime := now.Add(-7 * time.Second)
 	s.HandleKey(Key{Code: KeyEnter}, 32)
 	s.ApplyRequestDetail(RequestDetail{
 		RequestID:   kanbanReq1,
@@ -597,7 +599,7 @@ func TestKanbanFramesRenderingWideAndNarrow(t *testing.T) {
 	})
 	ctxKey := requestFilesContextKey(s, s.CurrentView().Request)
 	s.ApplyRequestFiles(kanbanReq1, ctxKey, &RequestFilesSnapshot{
-		ObservedAt:   fetched.Format(time.RFC3339Nano),
+		ObservedAt:   obsTime.Format(time.RFC3339Nano),
 		ProjectID:    kanbanProjA,
 		RequestID:    kanbanReq1,
 		BaseRevision: "1111222233334444",
@@ -609,7 +611,7 @@ func TestKanbanFramesRenderingWideAndNarrow(t *testing.T) {
 	}, fetched, nil)
 	reqDetail := RenderPlainLines(s, 110, 32, now)
 	reqDetailText := strings.Join(reqDetail, "\n")
-	for _, want := range []string{"Изменённые файлы рабочей копии:", "internal/tui/kanban.go", "Снимок неполный", "5с назад"} {
+	for _, want := range []string{"Изменённые файлы рабочей копии:", "internal/tui/kanban.go", "Снимок неполный", "14:20:08 (7с назад)"} {
 		if !strings.Contains(reqDetailText, want) {
 			t.Fatalf("request detail missing %q:\n%s", want, reqDetailText)
 		}
@@ -624,16 +626,18 @@ func TestKanbanFramesRenderingWideAndNarrow(t *testing.T) {
 }
 
 type filesTestServer struct {
-	t           *testing.T
-	mu          sync.Mutex
-	now         time.Time
-	filesMode   string
-	reqState    string
-	cardVer     int64
-	offline     atomic.Bool
-	filesHits   atomic.Int32
-	maxInFlight atomic.Int32
-	curInFlight atomic.Int32
+	t            *testing.T
+	mu           sync.Mutex
+	now          time.Time
+	filesMode    string
+	reqState     string
+	cardVer      int64
+	epicVer      int64
+	overviewHits atomic.Int32
+	offline      atomic.Bool
+	filesHits    atomic.Int32
+	maxInFlight  atomic.Int32
+	curInFlight  atomic.Int32
 }
 
 func (f *filesTestServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
@@ -647,10 +651,11 @@ func (f *filesTestServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
-	st, cv, mode := f.reqState, f.cardVer, f.filesMode
+	st, cv, ev, mode := f.reqState, f.cardVer, f.epicVer, f.filesMode
 	f.mu.Unlock()
 	switch r.URL.Path {
 	case "/v1/overview":
+		f.overviewHits.Add(1)
 		_ = json.NewEncoder(w).Encode(store.OverviewReport{
 			AsOf:     time.Now().UTC().Format(time.RFC3339Nano),
 			Projects: []store.OverviewProject{{ID: kanbanProjA, Name: "Alpha", ReviewMode: domain.ReviewModeCoordinator, HasRequests: true, OpenCount: 1}},
@@ -675,9 +680,13 @@ func (f *filesTestServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}},
 		})
 	case "/acp/v1/requests/" + kanbanReq1:
-		_ = json.NewEncoder(w).Encode(domain.Request{
+		req := domain.Request{
 			ID: kanbanReq1, ProjectID: kanbanProjA, Goal: "Живая проверка файлов", State: st,
-		})
+		}
+		if ev >= 0 {
+			req.EpicWork = &domain.EpicWork{GoalID: kanbanGoal3, Version: ev}
+		}
+		_ = json.NewEncoder(w).Encode(req)
 	case "/acp/v1/requests/" + kanbanReq1 + "/cards":
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"items": []domain.RequestCard{{
@@ -731,7 +740,7 @@ func (f *filesTestServer) serveFiles(w http.ResponseWriter, mode string) {
 		snap.Files = []string{"alpha/first.go", "alpha/second.go"}
 	case "unavailable":
 		snap.Available = false
-		snap.UnavailableReason = "workspace_timeout"
+		snap.UnavailableReason = "timeout"
 	}
 	_ = json.NewEncoder(w).Encode(snap)
 }
@@ -743,6 +752,7 @@ func TestRequestFilesLifecycleRateLimitLateDropAndDisconnectClear(t *testing.T) 
 		filesMode: "initial",
 		reqState:  "in_progress",
 		cardVer:   1,
+		epicVer:   1,
 	}
 	srv := httptest.NewServer(http.HandlerFunc(fs.serveHTTP))
 	defer srv.Close()
@@ -762,8 +772,8 @@ func TestRequestFilesLifecycleRateLimitLateDropAndDisconnectClear(t *testing.T) 
 	doneCh := make(chan error, 1)
 	go func() {
 		doneCh <- Run(ctx, client, scr, keys, resize, RunConfig{
-			RefreshInterval:      60 * time.Millisecond,
-			FilesRefreshInterval: 120 * time.Millisecond,
+			RefreshInterval:      50 * time.Millisecond,
+			FilesRefreshInterval: 260 * time.Millisecond,
 		})
 	}()
 
@@ -776,16 +786,33 @@ func TestRequestFilesLifecycleRateLimitLateDropAndDisconnectClear(t *testing.T) 
 		t.Fatalf("files endpoint called outside ViewRequest: hits=%d", fs.filesHits.Load())
 	}
 
-	// Open ViewRequest via Enter: initial file appears, then uncommitted update, then revert clean.
+	// Open ViewRequest via Enter: initial file appears, and overview ticks inside
+	// FilesRefreshInterval must not trigger extra /files requests (docs+tests-3).
 	keys <- Key{Code: KeyEnter}
 	waitForScreenText(t, scr, "alpha/first.go")
+	hitsAfterFirst := fs.filesHits.Load()
+	ovBefore := fs.overviewHits.Load()
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for fs.overviewHits.Load() <= ovBefore && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if fs.overviewHits.Load() <= ovBefore {
+		t.Fatal("expected overview refresh inside FilesRefreshInterval")
+	}
+	if got := fs.filesHits.Load(); got != hitsAfterFirst {
+		t.Fatalf("overview tick inside FilesRefreshInterval triggered extra /files fetch: before=%d after=%d", hitsAfterFirst, got)
+	}
 
+	// Uncommitted change adds alpha/second.go without HEAD changing; rate-limited refresh picks it up.
 	fs.mu.Lock()
 	fs.filesMode = "updated"
 	fs.mu.Unlock()
 	waitForScreenText(t, scr, "alpha/second.go")
 
+	// Epic work version suspension (1 -> 0) without overview fingerprint change
+	// must invalidate stale pre-suspension files via fresh GetRequest (adversarial-5).
 	fs.mu.Lock()
+	fs.epicVer = 0
 	fs.filesMode = "clean"
 	fs.mu.Unlock()
 	waitForScreenCond(t, scr, func(f string) bool {
@@ -887,6 +914,172 @@ func TestRequestFilesLateResponseRejectionAndArrowDecoding(t *testing.T) {
 	doneText := strings.Join(RenderPlainLines(s, 100, 26, now), "\n")
 	if strings.Contains(doneText, "Изменённые файлы рабочей копии") {
 		t.Fatalf("done request should not display active workspace files section:\n%s", doneText)
+	}
+}
+
+func TestKanbanStaleQueryGatingEmptyColumnGapAndLocalizations(t *testing.T) {
+	now := time.Date(2026, 12, 21, 14, 30, 0, 0, time.UTC)
+	t.Run("stale_cursors_and_drilldown_blocked_across_filter_and_page_changes", func(t *testing.T) {
+		checkKanbanStaleQueryGating(t, now)
+	})
+	t.Run("horizontal_navigation_crosses_empty_column_gap_across_renders", func(t *testing.T) {
+		checkKanbanEmptyColumnCrossing(t, now)
+	})
+	t.Run("all_api_wait_reasons_unavailable_reasons_blockers_and_whitespace_paths", func(t *testing.T) {
+		checkKanbanLocalizationsAndPaths(t, now)
+	})
+	t.Run("goal_title_header_refreshes_and_external_closure_precedence", func(t *testing.T) {
+		checkKanbanGoalTitleRefreshAndClosurePrecedence(t, now)
+	})
+}
+
+func checkKanbanStaleQueryGating(t *testing.T, now time.Time) {
+	t.Helper()
+	s := NewState("http://127.0.0.1:7331")
+	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
+
+	// Upstream: load page 1, press ']' twice before page 2 arrives -> second ']' is a no-op.
+	s.HandleKey(Key{Code: KeyRune, Rune: 'b'}, 24)
+	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: s.CurrentView().KanbanGoals.queryKey(0), Report: sampleKanbanGoalsReport(now), FetchedAt: now})
+	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionFetchDetail || act.After != "5" {
+		t.Fatalf("expected page 2 fetch, got %+v", act)
+	}
+	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionNone {
+		t.Fatalf("duplicate ']' before load must be blocked, got %+v", act)
+	}
+	if len(s.CurrentView().KanbanGoals.PageCursors) != 1 {
+		t.Fatalf("duplicate ']' corrupted PageCursors: %v", s.CurrentView().KanbanGoals.PageCursors)
+	}
+	// Change project filter via 'f' and render before response: Enter & ']' must be blocked.
+	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
+	_ = RenderPlainLines(s, 120, 26, now)
+	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone {
+		t.Fatalf("Enter on stale Upstream rows after filter switch must be blocked, got %+v", act)
+	}
+	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionNone {
+		t.Fatalf("']' on stale Upstream cursor after filter switch must be blocked, got %+v", act)
+	}
+	// Failed fetch on new filter must keep Enter and ']' blocked.
+	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: s.CurrentView().KanbanGoals.queryKey(0), Err: ErrUnavailable})
+	_ = RenderPlainLines(s, 120, 26, now)
+	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone {
+		t.Fatalf("Enter after failed filter fetch must remain blocked, got %+v", act)
+	}
+
+	// Same check on Downstream.
+	s.HandleKey(Key{Code: KeyEsc}, 24)
+	s.HandleKey(Key{Code: KeyRune, Rune: 't'}, 24)
+	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: s.CurrentView().KanbanTasks.queryKey(0), Report: sampleKanbanTasksReport(now), FetchedAt: now})
+	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
+	_ = RenderPlainLines(s, 120, 26, now)
+	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone {
+		t.Fatalf("Enter on stale Downstream rows after filter switch must be blocked, got %+v", act)
+	}
+	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionNone {
+		t.Fatalf("']' on stale Downstream cursor after filter switch must be blocked, got %+v", act)
+	}
+}
+
+func checkKanbanEmptyColumnCrossing(t *testing.T, now time.Time) {
+	t.Helper()
+	s := NewState("http://127.0.0.1:7331")
+	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
+	s.HandleKey(Key{Code: KeyRune, Rune: 't'}, 24)
+	s.ApplyKanbanTasks(KanbanTasksUpdate{
+		QueryKey: s.CurrentView().KanbanTasks.queryKey(0),
+		Report: store.KanbanTasksReport{
+			AsOf:     now.Format(time.RFC3339Nano),
+			Projects: sampleKanbanProjects(),
+			Tasks: []store.KanbanTaskItem{
+				{ID: "card:wait-1", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq1, Title: "Wait card", BoardStage: "waiting"},
+				{ID: "card:rev-1", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha", RequestID: kanbanReq2, Title: "Review card", BoardStage: "review"},
+			},
+		},
+		FetchedAt: now,
+	})
+	// Col 0 (Waiting) -> Right -> Col 1 (empty Development) -> Render -> must stay on Col 1!
+	s.HandleKey(Key{Code: KeyRight}, 24)
+	_ = RenderPlainLines(s, 120, 26, now)
+	if s.CurrentView().KanbanTasks.ActiveCol != 1 {
+		t.Fatalf("render snapped back from empty column 1 to col %d", s.CurrentView().KanbanTasks.ActiveCol)
+	}
+	// Right again crosses gap to Col 2 (Review).
+	s.HandleKey(Key{Code: KeyRight}, 24)
+	_ = RenderPlainLines(s, 120, 26, now)
+	if s.CurrentView().KanbanTasks.ActiveCol != 2 || s.CurrentView().KanbanTasks.SelectedID != "card:rev-1" {
+		t.Fatalf("failed to cross empty column gap: col=%d id=%s", s.CurrentView().KanbanTasks.ActiveCol, s.CurrentView().KanbanTasks.SelectedID)
+	}
+}
+
+func checkKanbanLocalizationsAndPaths(t *testing.T, now time.Time) {
+	t.Helper()
+	// All 9 store Downstream wait reasons must localize to Russian.
+	for _, code := range []string{
+		"version_suspended", "goal_unapproved", "epic_dependency", "consultation",
+		"card_dependency", "owner_question", "ready_for_slot", "directed_message", "setup_retry_backoff",
+	} {
+		if got := kanbanWaitReasonRU(code); got == code {
+			t.Fatalf("wait reason %q was not localized", code)
+		}
+	}
+	// All 8 OpenAPI workspace-files unavailable_reason enum values must localize to Russian.
+	for _, code := range []string{
+		"project_archived", "request_not_active", "workspace_not_ready", "binding_changed",
+		"workspace_invalid", "timeout", "output_limit_exceeded", "inspection_failed",
+	} {
+		if got := workspaceFilesUnavailableRU(code); got == code {
+			t.Fatalf("unavailable_reason %q was not localized", code)
+		}
+	}
+	// RequestBlocked card keeps its own WaitReason, and blocker kind uses blockerKindRU.
+	cardItem := store.KanbanTaskItem{
+		ID: "card:blk", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq1, Title: "Blocked req card", BoardStage: "development",
+		RequestBlocked: true, WaitReason: "card_dependency",
+		Blocked: &store.KanbanBlocker{Role: "developer", BlockerKind: "setup_failure"},
+	}
+	pLine, _ := formatTaskPrimaryLine(cardItem, now, now)
+	if strings.Contains(pLine, "setup_failure") || !strings.Contains(pLine, "ошибка подготовки") {
+		t.Fatalf("expected localized blocker kind via blockerKindRU, got %q", pLine)
+	}
+	sLine, _ := formatTaskSecondaryLine(cardItem, false)
+	if !strings.Contains(sLine, "Ждёт карточки") {
+		t.Fatalf("RequestBlocked suppressed independent card WaitReason: %q", sLine)
+	}
+	// Significant whitespace in Git paths must remain visually distinct.
+	p1 := formatActivityFilePath("a b.go", "")
+	p2 := formatActivityFilePath("a  b.go", "")
+	p3 := formatActivityFilePath(" a.go", "")
+	if p1 == p2 || p1 == p3 || p2 == p3 {
+		t.Fatalf("distinct whitespace paths collapsed: p1=%q p2=%q p3=%q", p1, p2, p3)
+	}
+}
+
+func checkKanbanGoalTitleRefreshAndClosurePrecedence(t *testing.T, now time.Time) {
+	t.Helper()
+	s := NewState("http://127.0.0.1:7331")
+	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
+	s.openKanbanTasks("", kanbanGoal3, "Старое название цели", kanbanProjA)
+	s.ApplyKanbanTasks(KanbanTasksUpdate{
+		QueryKey: s.CurrentView().KanbanTasks.queryKey(0),
+		Report: store.KanbanTasksReport{
+			AsOf:     now.Format(time.RFC3339Nano),
+			Projects: sampleKanbanProjects(),
+			Tasks: []store.KanbanTaskItem{{
+				ID: "req:" + kanbanReq1, Kind: "request", ProjectID: kanbanProjA, ProjectName: "Alpha",
+				RequestID: kanbanReq1, GoalID: strPtr(kanbanGoal3), GoalTitle: strPtr("Новое название цели v2"),
+				Title: "Закрытая задача", BoardStage: "closed_external", ClosedExternal: true,
+				OpenQuestions: 1, Blocked: &store.KanbanBlocker{Role: "coordinator", BlockerKind: "setup_failed"},
+			}},
+		},
+		FetchedAt: now,
+	})
+	if s.CurrentView().KanbanTasks.GoalTitle != "Новое название цели v2" {
+		t.Fatalf("filtered Downstream header kept stale goal title: %q", s.CurrentView().KanbanTasks.GoalTitle)
+	}
+	plain := strings.Join(RenderPlainLines(s, 130, 26, now), "\n")
+	if !strings.Contains(plain, "Новое название цели v2") || !strings.Contains(plain, "Закрыт извне") {
+		t.Fatalf("expected updated goal title and Закрыт извне precedence:\n%s", plain)
 	}
 }
 

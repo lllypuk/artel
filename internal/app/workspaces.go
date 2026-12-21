@@ -163,16 +163,14 @@ func mapActivityUnavailableReason(err error) string {
 // paths for one active request without waiting on the per-project mutation lock
 // or running Git inside a SQLite transaction.
 func (w *RequestWorkspaces) ObserveRequestFiles(ctx context.Context, requestID string) (RequestWorkspaceFilesSnapshot, error) {
-	return w.ObserveRequestFilesWithOptions(ctx, requestID, worktree.ActivityOptions{
+	return w.observeRequestFilesWithOptions(ctx, requestID, worktree.ActivityOptions{
 		Timeout:  WorkspaceActivityTimeout,
 		MaxPaths: worktree.DefaultActivityMaxPaths,
 		MaxBytes: worktree.DefaultActivityMaxBytes,
 	})
 }
 
-// ObserveRequestFilesWithOptions performs ObserveRequestFiles with explicit
-// timeout, path/stream bounds, and optional test hooks.
-func (w *RequestWorkspaces) ObserveRequestFilesWithOptions(
+func (w *RequestWorkspaces) observeRequestFilesWithOptions(
 	ctx context.Context,
 	requestID string,
 	opts worktree.ActivityOptions,
@@ -196,7 +194,8 @@ func (w *RequestWorkspaces) ObserveRequestFilesWithOptions(
 	if afterReason != "" {
 		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, afterReason), nil
 	}
-	if after.req.ProjectID != before.req.ProjectID || after.proj.RootPath != before.proj.RootPath || after.ws != before.ws {
+	if after.req.ProjectID != before.req.ProjectID || after.proj.RootPath != before.proj.RootPath ||
+		after.ws != before.ws || epicWorkBindingChanged(before.req.EpicWork, after.req.EpicWork) {
 		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, "binding_changed"), nil
 	}
 	return RequestWorkspaceFilesSnapshot{
@@ -211,6 +210,16 @@ func (w *RequestWorkspaces) ObserveRequestFilesWithOptions(
 		Hidden:       act.Hidden,
 		Files:        act.Files,
 	}, nil
+}
+
+func epicWorkBindingChanged(a, b *domain.EpicWork) bool {
+	if (a == nil) != (b == nil) {
+		return true
+	}
+	if a == nil {
+		return false
+	}
+	return a.GoalID != b.GoalID || a.Version != b.Version
 }
 
 func (w *RequestWorkspaces) lockPath(ctx context.Context, projectRoot string) (func(), error) {

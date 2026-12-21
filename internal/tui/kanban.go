@@ -11,51 +11,55 @@ import (
 
 // KanbanGoalsState holds the read-only Upstream goals Kanban screen state.
 type KanbanGoalsState struct {
-	ProjectID    string
-	Limit        int
-	After        string
-	PageCursors  []string
-	Loaded       bool
-	Stale        bool
-	LoadError    string
-	RefreshError string
-	FetchedAt    time.Time
-	AsOf         string
-	Projects     []store.KanbanProject
-	Goals        []store.KanbanGoalItem
-	Truncated    bool
-	NextAfter    string
-	ActiveCol    int
-	SelectedID   string
-	ColScroll    []int
-	ColLastIdx   []int
-	LastVisCards int
+	ProjectID      string
+	Limit          int
+	After          string
+	PageCursors    []string
+	Loaded         bool
+	LoadedQueryKey string
+	ColInitialized bool
+	Stale          bool
+	LoadError      string
+	RefreshError   string
+	FetchedAt      time.Time
+	AsOf           string
+	Projects       []store.KanbanProject
+	Goals          []store.KanbanGoalItem
+	Truncated      bool
+	NextAfter      string
+	ActiveCol      int
+	SelectedID     string
+	ColScroll      []int
+	ColLastIdx     []int
+	LastVisCards   int
 }
 
 // KanbanTasksState holds the read-only Downstream tasks Kanban screen state.
 type KanbanTasksState struct {
-	ProjectID     string
-	GoalID        string
-	GoalTitle     string
-	GoalProjectID string
-	Limit         int
-	After         string
-	PageCursors   []string
-	Loaded        bool
-	Stale         bool
-	LoadError     string
-	RefreshError  string
-	FetchedAt     time.Time
-	AsOf          string
-	Projects      []store.KanbanProject
-	Tasks         []store.KanbanTaskItem
-	Truncated     bool
-	NextAfter     string
-	ActiveCol     int
-	SelectedID    string
-	ColScroll     []int
-	ColLastIdx    []int
-	LastVisCards  int
+	ProjectID      string
+	GoalID         string
+	GoalTitle      string
+	GoalProjectID  string
+	Limit          int
+	After          string
+	PageCursors    []string
+	Loaded         bool
+	LoadedQueryKey string
+	ColInitialized bool
+	Stale          bool
+	LoadError      string
+	RefreshError   string
+	FetchedAt      time.Time
+	AsOf           string
+	Projects       []store.KanbanProject
+	Tasks          []store.KanbanTaskItem
+	Truncated      bool
+	NextAfter      string
+	ActiveCol      int
+	SelectedID     string
+	ColScroll      []int
+	ColLastIdx     []int
+	LastVisCards   int
 }
 
 // KanbanGoalsUpdate carries one completed GET /v1/kanban/goals response.
@@ -104,6 +108,22 @@ func (g *KanbanGoalsState) queryKey(defaultLimit int) string {
 	return fmt.Sprintf("goals|%s|%s|%d", g.ProjectID, g.After, g.effectiveLimit(defaultLimit))
 }
 
+func (g *KanbanGoalsState) queryMatchesLoaded(defaultLimit int) bool {
+	return g.Loaded && g.LoadedQueryKey == g.queryKey(defaultLimit)
+}
+
+func (g *KanbanGoalsState) beginQueryTransition() {
+	g.SelectedID = ""
+	g.ColScroll = nil
+	g.ColLastIdx = nil
+	g.ColInitialized = false
+	g.Truncated = false
+	g.NextAfter = ""
+	g.LoadError = ""
+	g.RefreshError = ""
+	g.Stale = false
+}
+
 func (g *KanbanGoalsState) fetchAction(defaultLimit int) Action {
 	return Action{
 		Kind:      ActionFetchDetail,
@@ -130,6 +150,22 @@ func (t *KanbanTasksState) effectiveLimit(defaultLimit int) int {
 
 func (t *KanbanTasksState) queryKey(defaultLimit int) string {
 	return fmt.Sprintf("tasks|%s|%s|%s|%d", t.ProjectID, t.GoalID, t.After, t.effectiveLimit(defaultLimit))
+}
+
+func (t *KanbanTasksState) queryMatchesLoaded(defaultLimit int) bool {
+	return t.Loaded && t.LoadedQueryKey == t.queryKey(defaultLimit)
+}
+
+func (t *KanbanTasksState) beginQueryTransition() {
+	t.SelectedID = ""
+	t.ColScroll = nil
+	t.ColLastIdx = nil
+	t.ColInitialized = false
+	t.Truncated = false
+	t.NextAfter = ""
+	t.LoadError = ""
+	t.RefreshError = ""
+	t.Stale = false
 }
 
 func (t *KanbanTasksState) fetchAction(defaultLimit int) Action {
@@ -224,7 +260,7 @@ func ensureIntSliceLen(s []int, n int) []int {
 	return out
 }
 
-func reconcileKanbanSelection(colCounts []int, activeCol *int, selectedID *string, colLastIdx, colScroll *[]int, findSelected func() (int, int, bool), itemIDAt func(col, idx int) string) {
+func reconcileKanbanSelection(colCounts []int, activeCol *int, selectedID *string, colInitialized *bool, colLastIdx, colScroll *[]int, findSelected func() (int, int, bool), itemIDAt func(col, idx int) string) {
 	nCols := len(colCounts)
 	if nCols == 0 {
 		*activeCol = 0
@@ -240,6 +276,7 @@ func reconcileKanbanSelection(colCounts []int, activeCol *int, selectedID *strin
 		if col, idx, ok := findSelected(); ok {
 			*activeCol = col
 			(*colLastIdx)[col] = idx
+			*colInitialized = true
 			clampColScroll(*colScroll, col, idx, colCounts[col])
 			return
 		}
@@ -248,21 +285,23 @@ func reconcileKanbanSelection(colCounts []int, activeCol *int, selectedID *strin
 		idx := clampIndex((*colLastIdx)[*activeCol], colCounts[*activeCol])
 		(*colLastIdx)[*activeCol] = idx
 		*selectedID = itemIDAt(*activeCol, idx)
+		*colInitialized = true
 		clampColScroll(*colScroll, *activeCol, idx, colCounts[*activeCol])
 		return
 	}
-	if *selectedID == "" {
+	if !*colInitialized {
 		for col, cnt := range colCounts {
 			if cnt > 0 {
 				*activeCol = col
 				(*colLastIdx)[col] = 0
 				*selectedID = itemIDAt(col, 0)
+				*colInitialized = true
 				clampColScroll(*colScroll, col, 0, cnt)
 				return
 			}
 		}
 	}
-	// Active column is empty (or entire page is empty); keep activeCol and clear selection.
+	// Active column is intentionally empty (or entire page is empty); keep activeCol and clear selection.
 	*selectedID = ""
 	(*colScroll)[*activeCol] = 0
 }
@@ -306,7 +345,7 @@ func (g *KanbanGoalsState) reconcileSelection() {
 		counts[i] = len(c.items)
 	}
 	reconcileKanbanSelection(
-		counts, &g.ActiveCol, &g.SelectedID, &g.ColLastIdx, &g.ColScroll,
+		counts, &g.ActiveCol, &g.SelectedID, &g.ColInitialized, &g.ColLastIdx, &g.ColScroll,
 		func() (int, int, bool) {
 			for ci, c := range cols {
 				for ii, item := range c.items {
@@ -342,7 +381,7 @@ func (t *KanbanTasksState) reconcileSelection() {
 		counts[i] = len(c.items)
 	}
 	reconcileKanbanSelection(
-		counts, &t.ActiveCol, &t.SelectedID, &t.ColLastIdx, &t.ColScroll,
+		counts, &t.ActiveCol, &t.SelectedID, &t.ColInitialized, &t.ColLastIdx, &t.ColScroll,
 		func() (int, int, bool) {
 			for ci, c := range cols {
 				for ii, item := range c.items {
@@ -380,20 +419,27 @@ func (s *State) ApplyKanbanGoals(upd KanbanGoalsUpdate) {
 			continue
 		}
 		g := frame.KanbanGoals
-		if upd.QueryKey != "" && upd.QueryKey != g.queryKey(s.KanbanGoalsLimit) {
+		curKey := g.queryKey(s.KanbanGoalsLimit)
+		if upd.QueryKey != "" && upd.QueryKey != curKey {
 			continue
 		}
 		if upd.Err != nil {
 			msg := kanbanErrText(upd.Err)
-			if g.Loaded {
+			if g.queryMatchesLoaded(s.KanbanGoalsLimit) {
 				g.RefreshError = msg
 				g.Stale = true
 			} else {
 				g.LoadError = msg
+				g.RefreshError = ""
+				g.Stale = false
+				g.Truncated = false
+				g.NextAfter = ""
+				g.SelectedID = ""
 			}
 			continue
 		}
 		g.Loaded = true
+		g.LoadedQueryKey = curKey
 		g.Stale = false
 		g.LoadError = ""
 		g.RefreshError = ""
@@ -416,20 +462,27 @@ func (s *State) ApplyKanbanTasks(upd KanbanTasksUpdate) {
 			continue
 		}
 		t := frame.KanbanTasks
-		if upd.QueryKey != "" && upd.QueryKey != t.queryKey(s.KanbanTasksLimit) {
+		curKey := t.queryKey(s.KanbanTasksLimit)
+		if upd.QueryKey != "" && upd.QueryKey != curKey {
 			continue
 		}
 		if upd.Err != nil {
 			msg := kanbanErrText(upd.Err)
-			if t.Loaded {
+			if t.queryMatchesLoaded(s.KanbanTasksLimit) {
 				t.RefreshError = msg
 				t.Stale = true
 			} else {
 				t.LoadError = msg
+				t.RefreshError = ""
+				t.Stale = false
+				t.Truncated = false
+				t.NextAfter = ""
+				t.SelectedID = ""
 			}
 			continue
 		}
 		t.Loaded = true
+		t.LoadedQueryKey = curKey
 		t.Stale = false
 		t.LoadError = ""
 		t.RefreshError = ""
@@ -439,9 +492,9 @@ func (s *State) ApplyKanbanTasks(upd KanbanTasksUpdate) {
 		t.Tasks = slices.Clone(upd.Report.Tasks)
 		t.Truncated = upd.Report.Truncated
 		t.NextAfter = upd.Report.NextAfter
-		if t.GoalID != "" && t.GoalTitle == "" {
+		if t.GoalID != "" {
 			for _, task := range t.Tasks {
-				if task.GoalTitle != nil && *task.GoalTitle != "" {
+				if task.GoalID != nil && *task.GoalID == t.GoalID && task.GoalTitle != nil && *task.GoalTitle != "" {
 					t.GoalTitle = *task.GoalTitle
 					break
 				}
@@ -521,20 +574,14 @@ func (s *State) handleKanbanGoalsKey(k Key, pageHeight int) Action {
 		g.ProjectID = s.nextKanbanProjectID(g.Projects, g.ProjectID)
 		g.PageCursors = nil
 		g.After = ""
-		g.SelectedID = ""
-		g.ColScroll = nil
-		g.ColLastIdx = nil
-		g.Stale = g.Loaded
+		g.beginQueryTransition()
 		return g.fetchAction(s.KanbanGoalsLimit)
 	}
 	if matchRune(k, "]nNтТ") {
-		if g.Truncated && g.NextAfter != "" {
+		if g.queryMatchesLoaded(s.KanbanGoalsLimit) && g.Truncated && g.NextAfter != "" {
 			g.PageCursors = append(g.PageCursors, g.After)
 			g.After = g.NextAfter
-			g.SelectedID = ""
-			g.ColScroll = nil
-			g.ColLastIdx = nil
-			g.Stale = g.Loaded
+			g.beginQueryTransition()
 			return g.fetchAction(s.KanbanGoalsLimit)
 		}
 		return Action{Kind: ActionNone}
@@ -543,18 +590,20 @@ func (s *State) handleKanbanGoalsKey(k Key, pageHeight int) Action {
 		if len(g.PageCursors) > 0 {
 			g.After = g.PageCursors[len(g.PageCursors)-1]
 			g.PageCursors = g.PageCursors[:len(g.PageCursors)-1]
-			g.SelectedID = ""
-			g.ColScroll = nil
-			g.ColLastIdx = nil
-			g.Stale = g.Loaded
+			g.beginQueryTransition()
 			return g.fetchAction(s.KanbanGoalsLimit)
 		}
 		return Action{Kind: ActionNone}
 	}
 	if k.Code == KeyEnter {
-		if goal, ok := g.selectedGoal(); ok {
-			return s.openKanbanTasks(g.ProjectID, goal.ID, goal.Title, goal.ProjectID)
+		if g.queryMatchesLoaded(s.KanbanGoalsLimit) {
+			if goal, ok := g.selectedGoal(); ok {
+				return s.openKanbanTasks(g.ProjectID, goal.ID, goal.Title, goal.ProjectID)
+			}
 		}
+		return Action{Kind: ActionNone}
+	}
+	if !g.queryMatchesLoaded(s.KanbanGoalsLimit) {
 		return Action{Kind: ActionNone}
 	}
 	cols := buildGoalColumns(g.Goals)
@@ -562,7 +611,7 @@ func (s *State) handleKanbanGoalsKey(k Key, pageHeight int) Action {
 	for i, c := range cols {
 		counts[i] = len(c.items)
 	}
-	applyKanbanNavKey(k, counts, &g.ActiveCol, &g.SelectedID, &g.ColLastIdx, &g.ColScroll, max(1, g.LastVisCards), pageHeight, func(col, idx int) string {
+	applyKanbanNavKey(k, counts, &g.ActiveCol, &g.SelectedID, &g.ColInitialized, &g.ColLastIdx, &g.ColScroll, max(1, g.LastVisCards), pageHeight, func(col, idx int) string {
 		return cols[col].items[idx].ID
 	})
 	return Action{Kind: ActionNone}
@@ -578,6 +627,32 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 	if t == nil {
 		return Action{Kind: ActionNone}
 	}
+	if act, handled := s.handleKanbanTasksQueryKey(t, k); handled {
+		return act
+	}
+	if k.Code == KeyEnter {
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) {
+			if task, ok := t.selectedTask(); ok {
+				return s.openRequestFromKanbanTask(task)
+			}
+		}
+		return Action{Kind: ActionNone}
+	}
+	if !t.queryMatchesLoaded(s.KanbanTasksLimit) {
+		return Action{Kind: ActionNone}
+	}
+	cols := buildTaskColumns(t.Tasks)
+	counts := make([]int, len(cols))
+	for i, c := range cols {
+		counts[i] = len(c.items)
+	}
+	applyKanbanNavKey(k, counts, &t.ActiveCol, &t.SelectedID, &t.ColInitialized, &t.ColLastIdx, &t.ColScroll, max(1, t.LastVisCards), pageHeight, func(col, idx int) string {
+		return cols[col].items[idx].ID
+	})
+	return Action{Kind: ActionNone}
+}
+
+func (s *State) handleKanbanTasksQueryKey(t *KanbanTasksState, k Key) (Action, bool) {
 	if matchRune(k, "aAфФ") {
 		if t.GoalID != "" {
 			t.GoalID = ""
@@ -585,13 +660,10 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 			t.GoalProjectID = ""
 			t.PageCursors = nil
 			t.After = ""
-			t.SelectedID = ""
-			t.ColScroll = nil
-			t.ColLastIdx = nil
-			t.Stale = t.Loaded
-			return t.fetchAction(s.KanbanTasksLimit)
+			t.beginQueryTransition()
+			return t.fetchAction(s.KanbanTasksLimit), true
 		}
-		return Action{Kind: ActionNone}
+		return Action{Kind: ActionNone}, true
 	}
 	if matchRune(k, "fFаА") {
 		nextProj := s.nextKanbanProjectID(t.Projects, t.ProjectID)
@@ -603,54 +675,31 @@ func (s *State) handleKanbanTasksKey(k Key, pageHeight int) Action {
 		}
 		t.PageCursors = nil
 		t.After = ""
-		t.SelectedID = ""
-		t.ColScroll = nil
-		t.ColLastIdx = nil
-		t.Stale = t.Loaded
-		return t.fetchAction(s.KanbanTasksLimit)
+		t.beginQueryTransition()
+		return t.fetchAction(s.KanbanTasksLimit), true
 	}
 	if matchRune(k, "]nNтТ") {
-		if t.Truncated && t.NextAfter != "" {
+		if t.queryMatchesLoaded(s.KanbanTasksLimit) && t.Truncated && t.NextAfter != "" {
 			t.PageCursors = append(t.PageCursors, t.After)
 			t.After = t.NextAfter
-			t.SelectedID = ""
-			t.ColScroll = nil
-			t.ColLastIdx = nil
-			t.Stale = t.Loaded
-			return t.fetchAction(s.KanbanTasksLimit)
+			t.beginQueryTransition()
+			return t.fetchAction(s.KanbanTasksLimit), true
 		}
-		return Action{Kind: ActionNone}
+		return Action{Kind: ActionNone}, true
 	}
 	if matchRune(k, "[pPзЗ") {
 		if len(t.PageCursors) > 0 {
 			t.After = t.PageCursors[len(t.PageCursors)-1]
 			t.PageCursors = t.PageCursors[:len(t.PageCursors)-1]
-			t.SelectedID = ""
-			t.ColScroll = nil
-			t.ColLastIdx = nil
-			t.Stale = t.Loaded
-			return t.fetchAction(s.KanbanTasksLimit)
+			t.beginQueryTransition()
+			return t.fetchAction(s.KanbanTasksLimit), true
 		}
-		return Action{Kind: ActionNone}
+		return Action{Kind: ActionNone}, true
 	}
-	if k.Code == KeyEnter {
-		if task, ok := t.selectedTask(); ok {
-			return s.openRequestFromKanbanTask(task)
-		}
-		return Action{Kind: ActionNone}
-	}
-	cols := buildTaskColumns(t.Tasks)
-	counts := make([]int, len(cols))
-	for i, c := range cols {
-		counts[i] = len(c.items)
-	}
-	applyKanbanNavKey(k, counts, &t.ActiveCol, &t.SelectedID, &t.ColLastIdx, &t.ColScroll, max(1, t.LastVisCards), pageHeight, func(col, idx int) string {
-		return cols[col].items[idx].ID
-	})
-	return Action{Kind: ActionNone}
+	return Action{Kind: ActionNone}, false
 }
 
-func applyKanbanNavKey(k Key, counts []int, activeCol *int, selectedID *string, colLastIdx, colScroll *[]int, visCards, pageHeight int, itemIDAt func(col, idx int) string) {
+func applyKanbanNavKey(k Key, counts []int, activeCol *int, selectedID *string, colInitialized *bool, colLastIdx, colScroll *[]int, visCards, pageHeight int, itemIDAt func(col, idx int) string) {
 	nCols := len(counts)
 	if nCols == 0 {
 		return
@@ -664,11 +713,13 @@ func applyKanbanNavKey(k Key, counts []int, activeCol *int, selectedID *string, 
 	case k.Code == KeyLeft || matchRune(k, "hHрР"):
 		if *activeCol > 0 {
 			*activeCol--
+			*colInitialized = true
 			selectActiveColumnCard(counts, *activeCol, selectedID, *colLastIdx, *colScroll, visCards, itemIDAt)
 		}
 	case k.Code == KeyRight || matchRune(k, "lLдД"):
 		if *activeCol < nCols-1 {
 			*activeCol++
+			*colInitialized = true
 			selectActiveColumnCard(counts, *activeCol, selectedID, *colLastIdx, *colScroll, visCards, itemIDAt)
 		}
 	case k.Code == KeyTab:
@@ -676,6 +727,7 @@ func applyKanbanNavKey(k Key, counts []int, activeCol *int, selectedID *string, 
 			cand := (*activeCol + step) % nCols
 			if counts[cand] > 0 {
 				*activeCol = cand
+				*colInitialized = true
 				selectActiveColumnCard(counts, *activeCol, selectedID, *colLastIdx, *colScroll, visCards, itemIDAt)
 				break
 			}

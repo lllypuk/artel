@@ -140,7 +140,7 @@ func TestObserveRequestFilesDoesNotBlockOnProjectLockAndDetectsDrift(t *testing.
 
 func assertUnavailableActivityCase(t *testing.T, ws *app.RequestWorkspaces, reqID string, opts worktree.ActivityOptions, wantReason string) {
 	t.Helper()
-	snap, err := ws.ObserveRequestFilesWithOptions(t.Context(), reqID, opts)
+	snap, err := ws.ObserveRequestFilesWithOptionsForTest(t.Context(), reqID, opts)
 	if err != nil {
 		t.Fatal(err)
 	}

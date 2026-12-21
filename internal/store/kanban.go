@@ -1407,7 +1407,9 @@ func classifyKanbanResearch(b *kanbanGoalBundle, curDec *domain.EpicGoalDecision
 	active := a.State == domain.EpicResearchQueued || a.State == domain.EpicResearchSetup || a.State == domain.EpicResearchRunning
 	failedOrUnknown := a.State == domain.EpicResearchFailed || a.State == domain.EpicResearchUnknown
 	matchesCur := a.ExpectedVersion == curVer && (curVer == 0 || (curDec != nil && curDec.Decision == domain.EpicGoalDecisionChangesRequested && a.DecisionID == curDec.ID))
-	isBlockingResearch := active || (failedOrUnknown && matchesCur)
+	activeCurrent := active && matchesCur
+	failedCurrent := failedOrUnknown && matchesCur
+	isBlockingResearch := activeCurrent || failedCurrent
 	isProducedCurrent := a.State == domain.EpicResearchProposed && curVer > 0 && a.ProducedVersion == curVer
 	kr := &KanbanGoalResearch{
 		AttemptID:       a.AttemptID,
@@ -1423,7 +1425,7 @@ func classifyKanbanResearch(b *kanbanGoalBundle, curDec *domain.EpicGoalDecision
 		StartedAt:       a.StartedAt,
 		FinishedAt:      a.FinishedAt,
 	}
-	return kr, active, failedOrUnknown && matchesCur
+	return kr, activeCurrent, failedCurrent
 }
 
 func buildKanbanGoalItem(b *kanbanGoalBundle, projectName string, enrich kanbanReqEnrich, asOf time.Time) KanbanGoalItem {
@@ -1567,10 +1569,13 @@ func buildKanbanGoalWorkRow(
 		w.ResultVersion = req.Result.EpicGoalVersion
 	}
 	w.ResultFresh = b.isWorkResultFresh(key, req, w.EffectiveVersion, w.Suspended, enrich.cardSubs[req.ID])
+	terminal := domain.IsRequestClosed(req.State)
 	w.CardsTotal = enrich.cardTotals[req.ID]
 	w.CardsDone = enrich.cardDone[req.ID]
-	w.OpenQuestions = enrich.openQuestion[req.ID]
-	w.HasActiveReview = enrich.activeRev[req.ID] != nil
+	if !terminal {
+		w.OpenQuestions = enrich.openQuestion[req.ID]
+		w.HasActiveReview = enrich.activeRev[req.ID] != nil
+	}
 
 	deps := b.epicDependenciesForRequest(key, req)
 	for _, dep := range deps {
@@ -1584,11 +1589,13 @@ func buildKanbanGoalWorkRow(
 	for _, a := range assigns {
 		switch a.phase {
 		case "setup", "running":
-			if w.Running == nil {
+			if w.Running == nil && (!terminal || (req.State == "done" && a.participant == domain.Coordinator)) {
 				w.Running = buildKanbanRunning(a, openByClaim, enrich.cards[req.ID], asOf)
 			}
 		case "blocked":
-			w.ActiveBlockers++
+			if !terminal {
+				w.ActiveBlockers++
+			}
 		}
 	}
 	w.WaitReason = resolveKanbanGoalWorkWaitReason(b, key, req, deps, w, assigns, enrich.cards[req.ID], asOf)
@@ -1673,37 +1680,11 @@ func buildKanbanRunning(a ovAssignment, openByClaim map[string]ovTurn, cards map
 	if (a.phase != "setup" && a.phase != "running") || a.claim == "" {
 		return nil
 	}
-	role, cardID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
-	r := &OverviewRunning{
-		ClaimID:     a.claim,
-		Participant: a.participant,
-		Role:        role,
-		CardID:      cardID,
-		CardTitle:   cardTitle,
-		CardStage:   cardStage,
-		TurnPhase:   a.phase,
+	var matched ovTurn
+	if turn, ok := openByClaim[a.claim]; ok && turn.claimID == a.claim && turn.participant == a.participant && turn.status == "open" {
+		matched = turn
 	}
-	turn, ok := openByClaim[a.claim]
-	if !ok || turn.claimID != a.claim || turn.participant != a.participant || turn.status != "open" {
-		return r
-	}
-	r.Adapter = turn.adapter
-	r.ConfiguredModel = turn.configuredModel
-	if !turn.claimedAt.IsZero() {
-		el := max(int64(0), asOf.Sub(turn.claimedAt).Milliseconds())
-		r.ElapsedMS = &el
-	}
-	if a.phase == "running" && turn.phase == "running" && turn.activity.Valid() {
-		if observedAt, err := time.Parse(time.RFC3339Nano, turn.activityAt); err == nil {
-			r.LastActivity = &OverviewActivity{
-				Kind:       turn.activity.Kind,
-				Status:     turn.activity.Status,
-				ObservedAt: turn.activityAt,
-				AgeMS:      max(int64(0), asOf.Sub(observedAt).Milliseconds()),
-			}
-		}
-	}
-	return r
+	return buildOverviewRunning(a, matched, cards, asOf)
 }
 
 func buildKanbanQueuedForParticipant(a ovAssignment, cards map[string]ovCardInfo, asOf time.Time) *KanbanQueued {
@@ -1822,6 +1803,12 @@ func buildKanbanTaskItem(
 	latestRev := enrich.latestRev[req.ID]
 	openQ := enrich.openQuestion[req.ID]
 
+	terminal := domain.IsRequestClosed(req.State)
+	if terminal {
+		activeRev = nil
+		openQ = 0
+	}
+
 	item := KanbanTaskItem{
 		ProjectID:        req.ProjectID,
 		ProjectName:      projectName,
@@ -1847,7 +1834,7 @@ func buildKanbanTaskItem(
 	}
 	for i := range assigns {
 		a := assigns[i]
-		if a.phase == "blocked" {
+		if !terminal && a.phase == "blocked" {
 			item.RequestBlocked = true
 			if a.participant == domain.Coordinator {
 				item.RequestBlocker = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, a, turns, cards, latestRev, asOf))
@@ -1931,13 +1918,18 @@ func applyKanbanTargetAssignment(
 	if targetAssign == nil {
 		return
 	}
+	terminal := domain.IsRequestClosed(req.State)
 	switch targetAssign.phase {
 	case "setup", "running":
-		item.Running = buildKanbanRunning(*targetAssign, openByClaim, cards, asOf)
+		if !terminal || (req.State == "done" && targetAssign.participant == domain.Coordinator) {
+			item.Running = buildKanbanRunning(*targetAssign, openByClaim, cards, asOf)
+		}
 	case "blocked":
-		item.Blocked = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, *targetAssign, turns, cards, latestRev, asOf))
+		if !terminal {
+			item.Blocked = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, *targetAssign, turns, cards, latestRev, asOf))
+		}
 	case "idle":
-		if !item.RequestBlocked && item.ActiveReview == nil && epicWait == "" &&
+		if !terminal && !item.RequestBlocked && item.ActiveReview == nil && epicWait == "" &&
 			isOverviewQueued(*targetAssign, req.State, cards, item.OpenQuestions) {
 			item.Queued = buildKanbanQueuedForParticipant(*targetAssign, cards, asOf)
 		}
@@ -1975,7 +1967,8 @@ func populateKanbanCardTask(
 
 	var hasUnsatisfiedCardDep bool
 	item.CardDependencies, hasUnsatisfiedCardDep = buildKanbanCardDependencies(c.dependsOn, cards)
-	if coordAssign != nil && (coordAssign.phase == "setup" || coordAssign.phase == "running") {
+	if coordAssign != nil && (coordAssign.phase == "setup" || coordAssign.phase == "running") &&
+		(!domain.IsRequestClosed(req.State) || req.State == "done") {
 		item.RequestRunning = buildKanbanRunning(*coordAssign, openByClaim, cards, asOf)
 	}
 	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, openByClaim, targetAssign, epicWait, asOf)
@@ -2025,19 +2018,7 @@ func populateKanbanCardlessTask(
 	}
 	item.BoardStage, item.StageDetail, item.ClosedExternal, item.UnknownStage = mapKanbanRequestStage(req.State, item.ActiveReview, epicWait)
 
-	if coordAssign != nil {
-		switch coordAssign.phase {
-		case "setup", "running":
-			item.Running = buildKanbanRunning(*coordAssign, openByClaim, cards, asOf)
-		case "blocked":
-			item.Blocked = buildKanbanBlockerFromOverview(buildOverviewBlocker(req, *coordAssign, turns, cards, latestRev, asOf))
-		case "idle":
-			if !item.RequestBlocked && item.ActiveReview == nil && epicWait == "" &&
-				isOverviewQueued(*coordAssign, req.State, cards, item.OpenQuestions) {
-				item.Queued = buildKanbanQueuedForParticipant(*coordAssign, cards, asOf)
-			}
-		}
-	}
+	applyKanbanTargetAssignment(item, req, cards, turns, latestRev, openByClaim, coordAssign, epicWait, asOf)
 	if !domain.IsRequestClosed(req.State) && item.Running == nil && item.Blocked == nil && item.ActiveReview == nil {
 		switch {
 		case item.VersionSuspended:
