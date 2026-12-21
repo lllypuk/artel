@@ -931,6 +931,13 @@ func TestKanbanStaleQueryGatingEmptyColumnGapAndLocalizations(t *testing.T) {
 	t.Run("goal_title_header_refreshes_and_external_closure_precedence", func(t *testing.T) {
 		checkKanbanGoalTitleRefreshAndClosurePrecedence(t, now)
 	})
+	t.Run("done_card_preserves_stage_and_surfaces_open_request_signals", func(t *testing.T) {
+		checkKanbanDoneCardOpenVsClosedRequest(t, now)
+	})
+	t.Run("fast_A_B_A_transitions_wait_for_fresh_response_on_both_boards", func(t *testing.T) {
+		checkKanbanFastABATransitionsGoals(t, now)
+		checkKanbanFastABATransitionsTasks(t, now)
+	})
 }
 
 func checkKanbanStaleQueryGating(t *testing.T, now time.Time) {
@@ -1080,6 +1087,173 @@ func checkKanbanGoalTitleRefreshAndClosurePrecedence(t *testing.T, now time.Time
 	plain := strings.Join(RenderPlainLines(s, 130, 26, now), "\n")
 	if !strings.Contains(plain, "Новое название цели v2") || !strings.Contains(plain, "Закрыт извне") {
 		t.Fatalf("expected updated goal title and Закрыт извне precedence:\n%s", plain)
+	}
+}
+
+func checkKanbanDoneCardOpenVsClosedRequest(t *testing.T, now time.Time) {
+	t.Helper()
+	reviewDoneCard := store.KanbanTaskItem{
+		ID: "card:done-rev", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq1, RequestState: "in_progress", Title: "Готовая под ревью", BoardStage: "done",
+		ActiveReview: &store.OverviewReview{ID: "rev-2", Round: 2, Profile: "hybrid", State: domain.RequestReviewRunning},
+	}
+	queuedDoneCard := store.KanbanTaskItem{
+		ID: "card:done-q", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq2, RequestState: "in_progress", Title: "Готовая с сообщением", BoardStage: "done",
+		Queued: &store.KanbanQueued{Participant: kanbanCard2, Role: "developer", QueueReason: "directed_message"},
+	}
+	blockedReqDoneCard := store.KanbanTaskItem{
+		ID: "card:done-blk", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq3, RequestState: "in_progress", Title: "Готовая в блок-запросе", BoardStage: "done",
+		RequestBlocked: true, RequestBlocker: &store.KanbanBlocker{Role: "coordinator", BlockerKind: "setup_failure"},
+	}
+	closedDoneCard := store.KanbanTaskItem{
+		ID: "card:done-closed", Kind: "card", ProjectID: kanbanProjA, ProjectName: "Alpha",
+		RequestID: kanbanReq4, RequestState: "done", Title: "Закрытая готовая", BoardStage: "done",
+	}
+
+	// All four cards stay in the Готово column (index 5).
+	cols := buildTaskColumns([]store.KanbanTaskItem{reviewDoneCard, queuedDoneCard, blockedReqDoneCard, closedDoneCard})
+	if len(cols[5].items) != 4 {
+		t.Fatalf("expected all 4 done cards in Готово column, got %d", len(cols[5].items))
+	}
+
+	// Open-request done cards surface active review / queued / request blocker in both primary line and color.
+	if st := taskTitleStyle(reviewDoneCard); st != ansiCyan {
+		t.Fatalf("expected ansiCyan for done card under active review, got %q", st)
+	}
+	if line, _ := formatTaskPrimaryLine(reviewDoneCard, now, now); !strings.Contains(line, "Ревью r2: идёт") {
+		t.Fatalf("done card under active review lost review indicator: %q", line)
+	}
+	if st := taskTitleStyle(queuedDoneCard); st != ansiYellow {
+		t.Fatalf("expected ansiYellow for done card with queued directed message, got %q", st)
+	}
+	if line, _ := formatTaskPrimaryLine(queuedDoneCard, now, now); !strings.Contains(line, "Очередь (Разраб.) · сообщение") {
+		t.Fatalf("done card with queued directed message lost queue indicator: %q", line)
+	}
+	if st := taskTitleStyle(blockedReqDoneCard); st != ansiBoldRed {
+		t.Fatalf("expected ansiBoldRed for done card on blocked open request, got %q", st)
+	}
+	if st := taskTitleStyle(closedDoneCard); st != ansiDim {
+		t.Fatalf("expected ansiDim for closed done request card, got %q", st)
+	}
+	if line, _ := formatTaskPrimaryLine(closedDoneCard, now, now); line != "Готово" {
+		t.Fatalf("expected Готово for closed done request card, got %q", line)
+	}
+
+	// Selection preview distinguishes card stage ("Готово") from request state ("в работе" vs "завершён").
+	s := NewState("http://127.0.0.1:7331")
+	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
+	s.openKanbanTasks("", "", "", "")
+	s.ApplyKanbanTasks(KanbanTasksUpdate{
+		QueryKey:  s.CurrentView().KanbanTasks.queryKey(0),
+		Report:    store.KanbanTasksReport{AsOf: now.Format(time.RFC3339Nano), Projects: sampleKanbanProjects(), Tasks: []store.KanbanTaskItem{reviewDoneCard, blockedReqDoneCard, closedDoneCard}},
+		FetchedAt: now,
+	})
+	openPrev := strings.Join(RenderPlainLines(s, 130, 26, now), "\n")
+	if !strings.Contains(openPrev, "Готово · [Alpha] · запрос "+ShortID(kanbanReq1)+" (в работе)") || !strings.Contains(openPrev, "ревью r2") {
+		t.Fatalf("preview failed to distinguish done card from open request under review:\n%s", openPrev)
+	}
+	s.HandleKey(Key{Code: KeyDown}, 26)
+	blkPrev := strings.Join(RenderPlainLines(s, 130, 26, now), "\n")
+	if !strings.Contains(blkPrev, "блок запроса") {
+		t.Fatalf("preview missing request blocker on done card:\n%s", blkPrev)
+	}
+	s.HandleKey(Key{Code: KeyDown}, 26)
+	closedPrev := strings.Join(RenderPlainLines(s, 130, 26, now), "\n")
+	if !strings.Contains(closedPrev, "Готово · [Alpha] · запрос "+ShortID(kanbanReq4)+" (завершён)") {
+		t.Fatalf("preview missing closed request state on done card:\n%s", closedPrev)
+	}
+}
+
+func checkKanbanFastABATransitionsGoals(t *testing.T, now time.Time) {
+	t.Helper()
+	s := NewState("http://127.0.0.1:7331")
+	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
+	s.HandleKey(Key{Code: KeyRune, Rune: 'b'}, 24)
+	repA := sampleKanbanGoalsReport(now)
+	keyA := s.CurrentView().KanbanGoals.queryKey(0)
+	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: keyA, Report: repA, FetchedAt: now})
+
+	// Fast A -> B (']') -> A ('[') before B responds.
+	s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24)
+	backAct := s.HandleKey(Key{Code: KeyRune, Rune: '['}, 24)
+	if backAct.Kind != ActionFetchDetail || backAct.After != "" {
+		t.Fatalf("expected '[' to refetch page 1 A, got %+v", backAct)
+	}
+	if s.CurrentView().KanbanGoals.queryMatchesLoaded(0) {
+		t.Fatal("goals A->B->A falsely treated cached A with cleared pagination as loaded")
+	}
+	loadingText := strings.Join(RenderPlainLines(s, 120, 26, now), "\n")
+	if !strings.Contains(loadingText, "Загрузка целей") {
+		t.Fatalf("expected loading screen after A->B->A, got:\n%s", loadingText)
+	}
+	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionNone {
+		t.Fatalf("']' must stay blocked while A refetches, got %+v", act)
+	}
+	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone {
+		t.Fatalf("Enter must stay blocked while A refetches, got %+v", act)
+	}
+	// Refetch failure for A must show LoadError (not stale rows without '+').
+	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: keyA, Err: ErrUnavailable})
+	errText := strings.Join(RenderPlainLines(s, 120, 26, now), "\n")
+	if !strings.Contains(errText, "Ошибка:") || s.CurrentView().KanbanGoals.queryMatchesLoaded(0) {
+		t.Fatalf("failed A refetch preserved stale rows:\n%s", errText)
+	}
+	// Fresh A response restores truncation and ']'.
+	s.ApplyKanbanGoals(KanbanGoalsUpdate{QueryKey: keyA, Report: repA, FetchedAt: now})
+	if !s.CurrentView().KanbanGoals.Truncated || s.CurrentView().KanbanGoals.NextAfter != "5" {
+		t.Fatal("fresh A response did not restore pagination metadata")
+	}
+	// Fast filter cycle All -> Alpha -> Beta -> All before any response arrives.
+	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
+	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
+	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
+	if s.CurrentView().KanbanGoals.ProjectID != "" || s.CurrentView().KanbanGoals.queryMatchesLoaded(0) {
+		t.Fatal("goals filter A->B->C->A falsely accepted cached A without refetch")
+	}
+}
+
+func checkKanbanFastABATransitionsTasks(t *testing.T, now time.Time) {
+	t.Helper()
+	s := NewState("http://127.0.0.1:7331")
+	s.ApplySnapshot(OverviewSnapshot{FetchedAt: now}, nil)
+	s.HandleKey(Key{Code: KeyRune, Rune: 't'}, 24)
+	repA := sampleKanbanTasksReport(now)
+	keyA := s.CurrentView().KanbanTasks.queryKey(0)
+	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: keyA, Report: repA, FetchedAt: now})
+
+	// Fast A -> B (']') -> A ('[') before B responds.
+	s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24)
+	backAct := s.HandleKey(Key{Code: KeyRune, Rune: '['}, 24)
+	if backAct.Kind != ActionFetchDetail || backAct.After != "" {
+		t.Fatalf("expected '[' to refetch tasks page 1 A, got %+v", backAct)
+	}
+	if s.CurrentView().KanbanTasks.queryMatchesLoaded(0) {
+		t.Fatal("tasks A->B->A falsely treated cached A with cleared pagination as loaded")
+	}
+	if act := s.HandleKey(Key{Code: KeyEnter}, 24); act.Kind != ActionNone {
+		t.Fatalf("Enter must stay blocked while tasks A refetches, got %+v", act)
+	}
+	if act := s.HandleKey(Key{Code: KeyRune, Rune: ']'}, 24); act.Kind != ActionNone {
+		t.Fatalf("']' must stay blocked while tasks A refetches, got %+v", act)
+	}
+	// Failed refetch of A shows error and blocks navigation/drilldown.
+	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: keyA, Err: ErrUnavailable})
+	if s.CurrentView().KanbanTasks.queryMatchesLoaded(0) || s.CurrentView().KanbanTasks.LoadError == "" {
+		t.Fatal("failed tasks A refetch did not enter error state")
+	}
+	// Fresh refetch of A restores cursor and navigation.
+	s.ApplyKanbanTasks(KanbanTasksUpdate{QueryKey: keyA, Report: repA, FetchedAt: now})
+	if !s.CurrentView().KanbanTasks.Truncated || s.CurrentView().KanbanTasks.NextAfter != "2:10:0" {
+		t.Fatal("fresh tasks A response did not restore pagination metadata")
+	}
+	// Fast filter cycle All -> Alpha -> Beta -> All before responses arrive.
+	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
+	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
+	s.HandleKey(Key{Code: KeyRune, Rune: 'f'}, 24)
+	if s.CurrentView().KanbanTasks.ProjectID != "" || s.CurrentView().KanbanTasks.queryMatchesLoaded(0) {
+		t.Fatal("tasks filter A->B->C->A falsely accepted cached A without refetch")
 	}
 }
 

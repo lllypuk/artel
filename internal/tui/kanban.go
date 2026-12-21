@@ -113,6 +113,7 @@ func (g *KanbanGoalsState) queryMatchesLoaded(defaultLimit int) bool {
 }
 
 func (g *KanbanGoalsState) beginQueryTransition() {
+	g.LoadedQueryKey = ""
 	g.SelectedID = ""
 	g.ColScroll = nil
 	g.ColLastIdx = nil
@@ -157,6 +158,7 @@ func (t *KanbanTasksState) queryMatchesLoaded(defaultLimit int) bool {
 }
 
 func (t *KanbanTasksState) beginQueryTransition() {
+	t.LoadedQueryKey = ""
 	t.SelectedID = ""
 	t.ColScroll = nil
 	t.ColLastIdx = nil

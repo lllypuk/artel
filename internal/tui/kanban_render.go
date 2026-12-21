@@ -609,17 +609,20 @@ func formatTaskCard(item store.KanbanTaskItem, selected, showProject bool, fetch
 }
 
 func taskTitleStyle(item store.KanbanTaskItem) string {
-	switch {
-	case item.ClosedExternal || item.BoardStage == "done":
+	if item.ClosedExternal || domain.IsRequestClosed(item.RequestState) {
 		return ansiDim
+	}
+	switch {
 	case item.Blocked != nil || item.RequestBlocked:
 		return ansiBoldRed
-	case item.OpenQuestions > 0 || item.UnknownStage || item.VersionSuspended:
+	case item.OpenQuestions > 0 || item.UnknownStage || item.VersionSuspended || item.Queued != nil:
 		return ansiYellow
 	case item.Running != nil:
 		return ansiGreen
 	case item.ActiveReview != nil || item.BoardStage == "delivery":
 		return ansiCyan
+	case item.BoardStage == "done":
+		return ansiDim
 	default:
 		return ansiBold
 	}
@@ -629,7 +632,7 @@ func formatTaskPrimaryLine(item store.KanbanTaskItem, fetchedAt, now time.Time) 
 	if item.ClosedExternal {
 		return "Закрыт извне", ansiDim
 	}
-	if item.BoardStage == "done" {
+	if domain.IsRequestClosed(item.RequestState) {
 		if item.Running != nil {
 			return formatCompactRunning(item.Running, fetchedAt, now), ansiGreen
 		}
@@ -759,17 +762,36 @@ func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, se
 	if !ok {
 		return nil
 	}
-	stage := kanbanBoardStageRU(item.BoardStage)
-	if item.BoardStage == "delivery" && item.StageDetail != "" {
-		stage += " (" + stageDetailRU(item.StageDetail) + ")"
-	}
-	if item.ClosedExternal {
-		stage = "Закрыт извне"
-	} else if item.UnknownStage {
-		stage = "Неизвестная стадия"
+	stage := formatTaskPreviewStage(item)
+	reqBadge := ShortID(item.RequestID)
+	if item.Kind == "card" && item.RequestState != "" {
+		reqBadge += " (" + requestStateRU(item.RequestState) + ")"
 	}
 	head := fmt.Sprintf(" Выбрано: %s · %s · [%s] · запрос %s",
-		SanitizeInline(RedactSecret(item.Title, secret)), stage, SanitizeInline(item.ProjectName), ShortID(item.RequestID))
+		SanitizeInline(RedactSecret(item.Title, secret)), stage, SanitizeInline(item.ProjectName), reqBadge)
+	details := formatTaskPreviewDetails(item, t.FetchedAt, now, secret)
+	_ = width
+	return []styledLine{
+		{text: head, style: ansiBold},
+		{text: " " + strings.Join(details, " · "), style: ansiCyan},
+	}
+}
+
+func formatTaskPreviewStage(item store.KanbanTaskItem) string {
+	if item.ClosedExternal {
+		return "Закрыт извне"
+	}
+	if item.UnknownStage {
+		return "Неизвестная стадия"
+	}
+	stage := kanbanBoardStageRU(item.BoardStage)
+	if item.BoardStage == "delivery" && item.StageDetail != "" {
+		return stage + " (" + stageDetailRU(item.StageDetail) + ")"
+	}
+	return stage
+}
+
+func formatTaskPreviewDetails(item store.KanbanTaskItem, fetchedAt, now time.Time, secret string) []string {
 	var details []string
 	if item.GoalTitle != nil && *item.GoalTitle != "" {
 		goalPart := "цель: " + SanitizeInline(RedactSecret(*item.GoalTitle, secret))
@@ -784,11 +806,18 @@ func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, se
 	}
 	switch {
 	case item.Running != nil:
-		details = append(details, formatDetailedRunning(item.Running, t.FetchedAt, now))
+		details = append(details, formatDetailedRunning(item.Running, fetchedAt, now))
 	case item.Blocked != nil:
 		details = append(details, fmt.Sprintf("блок %s: %s", roleLabelRU(item.Blocked.Role), blockerKindRU(item.Blocked.BlockerKind)))
 	case item.Queued != nil:
 		details = append(details, fmt.Sprintf("очередь %s: %s", roleLabelRU(item.Queued.Role), compactQueueReasonRU(item.Queued.QueueReason)))
+	}
+	if item.RequestBlocked && item.Blocked == nil {
+		if item.RequestBlocker != nil {
+			details = append(details, fmt.Sprintf("блок запроса (%s): %s", roleLabelRU(item.RequestBlocker.Role), blockerKindRU(item.RequestBlocker.BlockerKind)))
+		} else {
+			details = append(details, "запрос заблокирован")
+		}
 	}
 	if item.WaitReason != "" {
 		details = append(details, "ожидание: "+kanbanWaitReasonRU(item.WaitReason))
@@ -808,11 +837,7 @@ func buildTaskSelectionPreview(t *KanbanTasksState, width int, now time.Time, se
 	if len(details) == 0 {
 		details = append(details, "нажмите Enter для деталей запроса")
 	}
-	_ = width
-	return []styledLine{
-		{text: head, style: ansiBold},
-		{text: " " + strings.Join(details, " · "), style: ansiCyan},
-	}
+	return details
 }
 
 func formatCompactRunning(r *store.OverviewRunning, fetchedAt, now time.Time) string {
