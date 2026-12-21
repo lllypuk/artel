@@ -947,6 +947,8 @@ class SlotProjectionHandler(BaseHTTPRequestHandler):
         elif path == f"/acp/v1/requests/{server.request_id}":
             server.request_hits += 1
             payload = snapshot["request"]
+        elif path == f"/acp/v1/requests/{server.request_id}/cards":
+            payload = snapshot["cards"]
         elif path == "/acp/v1/events":
             payload = {"items": [], "has_more": False, "next_after": 0}
         elif path == "/acp/v1/stream":
@@ -1035,8 +1037,7 @@ def verify_slot_projection_screen(screen, server):
     recovered = screen.wait_for("fresh attempt without previous activity", lambda f: "ход запущен" in f
                                and "Нет подробностей от адаптера" in f)
     assert "сообщено о запуске" not in recovered and "Связь потеряна" not in recovered, recovered
-    server.step = "developer"
-    screen.wait_for("developer now executing", lambda f: "разраб · Разработка" in f and "ход запущен" in f)
+    verify_unlisted_in_progress(screen, server)
     screen.send("q")
 
 
@@ -1058,6 +1059,24 @@ def verify_unlisted_ready(screen, server):
     server.step = "ready-51"
     screen.wait_for("unlisted queue refreshed after reconnect", lambda f: "Свежие" in f
                     and "Готово к запуску" in f and "причина задержки неизвестна" in f)
+
+
+def verify_unlisted_in_progress(screen, server):
+    server.step = "open-priority"
+    screen.wait_for("coordinator in priority tier with latest action", lambda f: "коорд · ход запущен" in f
+                    and "Чтение · сообщено о завершении" in f)
+    server.step = "open-truncated"
+    screen.wait_for("developer queue outside ordinary in-progress tier", lambda f:
+                    "разраб · Разработка · Готово к запуску" in f
+                    and "Чтение · сообщено о завершении" not in f and "Сейчас выполняется:" not in f)
+    reads = server.request_hits, server.metrics_hits
+    screen.send("r")
+    screen.wait_for("manually refreshed developer queue", lambda f: server.request_hits > reads[0]
+                    and server.metrics_hits > reads[1] and "разраб · Разработка · Готово к запуску" in f)
+    server.step = "developer"
+    active = screen.wait_for("developer returned in priority tier", lambda f: "разраб · Разработка" in f
+                             and "ход запущен" in f)
+    assert "Готово к запуску" not in active and "Чтение · сообщено о завершении" not in active, active
 
 
 def main():

@@ -176,6 +176,9 @@ type OverviewSnapshot struct {
 	TotalQuestions     int
 	TotalBlockers      int
 	IncompleteMetrics  bool
+	OpenTruncated      bool
+	ActiveTruncated    bool
+	AttentionTruncated bool
 	QueuedTruncated    bool
 	DoneTruncated      bool
 	HistoryTruncated   bool
@@ -686,7 +689,15 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 		if frame.Kind != ViewRequest || frame.Request == nil || frame.Request.RequestID != detail.RequestID {
 			continue
 		}
-		frame.Request = mergeRequestDetailFrame(frame.Request, detail)
+		merged := mergeRequestDetailFrame(frame.Request, detail)
+		if detail.metricsStartedAt.IsZero() && requestMayBeOmitted(s.Snapshot, merged.Request) {
+			if _, visible := s.findRequestRow(detail.RequestID); !visible {
+				// A child-only retry can confirm the cards while still
+				// carrying metrics taken before the request left the list.
+				merged.metricsOverview = ""
+			}
+		}
+		frame.Request = merged
 	}
 }
 

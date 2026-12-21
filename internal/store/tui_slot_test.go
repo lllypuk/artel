@@ -79,9 +79,16 @@ func TestViewRequestResearchSlotSnapshots(t *testing.T) {
 
 	b.mutate(reqID, domain.Coordinator, "", "start", RequestInput{})
 	card := b.addCard(reqID, "Разработка")
+	seedOverviewInProgressRequests(t, b.s, otherProject, at, DefaultOverviewOpenLimit)
+	fact = domain.ACPActivity{Kind: "read", Status: "completed"}
+	if ok, err := b.s.RecordACPActivity(ctx, third, fact, now); !ok || err != nil {
+		t.Fatalf("record activity before open-list truncation: %v %v", ok, err)
+	}
+	logViewRequestSnapshot(t, b.s, reqID, now, "open-priority", third.Claim, "")
 	if err := b.s.FinishACP(ctx, third, ""); err != nil {
 		t.Fatal(err)
 	}
+	logViewRequestSnapshot(t, b.s, reqID, now, "open-truncated", "", "ready_for_slot")
 	developer := mustClaimACPWork(t, b.s, b.projectID, opts, reqID, card.ID)
 	if err := b.s.StartACPPrompt(ctx, developer, "local-test", "fixture"); err != nil {
 		t.Fatal(err)
@@ -113,20 +120,26 @@ func logViewRequestSnapshot(t *testing.T, s *Store, reqID string, now time.Time,
 		assertViewRequestRetry(t, metrics.Live.Queued[0], now)
 	} else {
 		turn := row.Running
+		wantFact := step == "running" || step == "open-priority"
 		if turn == nil || turn.ClaimID != claim || len(metrics.Live.Running) != 1 || metrics.Live.Running[0].ClaimID != claim ||
-			metrics.Live.Running[0].TurnPhase != turn.TurnPhase || (turn.LastActivity != nil) != (step == "running") {
+			metrics.Live.Running[0].TurnPhase != turn.TurnPhase || (turn.LastActivity != nil) != wantFact {
 			t.Fatalf("%s running disagrees: overview %+v, metrics %+v", step, turn, metrics.Live.Running)
 		}
 	}
 	if os.Getenv("ARTEL_TUI_SLOT_SNAPSHOTS") == "" {
 		return
 	}
+	cards, err := s.ReadRequest(ctx, RequestTarget{Action: "cards", Actor: domain.RequestOwner, RequestID: reqID}, RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	snapshot, err := json.Marshal(struct {
 		Step     string               `json:"step"`
 		Overview OverviewReport       `json:"overview"`
 		Metrics  RequestMetricsReport `json:"metrics"`
 		Request  any                  `json:"request"`
-	}{step, view, metrics, req})
+		Cards    any                  `json:"cards"`
+	}{step, view, metrics, req, cards})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,6 +151,16 @@ func viewRequestFixtureRow(t *testing.T, view OverviewReport, reqID, step string
 	rows := slices.Concat(view.OpenRequests, view.QueuedRequests)
 	index := slices.IndexFunc(rows, func(row OverviewOpenRequest) bool { return row.ID == reqID })
 	switch step {
+	case "open-truncated":
+		if index >= 0 || !view.OpenTruncated || view.ActiveTruncated || len(view.OpenRequests) != DefaultOverviewOpenLimit {
+			t.Fatalf("expected request outside the ordinary in-progress tier, index=%d open=%d openTruncated=%v activeTruncated=%v",
+				index, len(view.OpenRequests), view.OpenTruncated, view.ActiveTruncated)
+		}
+		return nil
+	case "open-priority", "developer":
+		if !view.OpenTruncated || view.ActiveTruncated {
+			t.Fatal("expected complete priority tiers and a truncated ordinary in-progress tier")
+		}
 	case "ready-51", "backoff":
 		if index >= 0 || !view.QueuedTruncated || !view.DoneTruncated || len(view.QueuedRequests) != DefaultOverviewQueueLimit {
 			t.Fatalf("%s: expected oldest request outside the bounded queue, index=%d queued=%d queueTruncated=%v doneTruncated=%v",

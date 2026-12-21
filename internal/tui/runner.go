@@ -906,7 +906,7 @@ func (r *runner) requestLivePoll(req *RequestDetail) bool {
 		return false
 	}
 	row, ok := r.state.findRequestRow(req.RequestID)
-	if !ok && r.state.Snapshot.QueuedTruncated && req.Request != nil && req.Request.State == "todo" {
+	if !ok && requestMayBeOmitted(r.state.Snapshot, req.Request) {
 		return r.state.Snapshot.hasProject(req.Request.ProjectID)
 	}
 	if requestDetailNeedsLivePoll(req) {
@@ -983,9 +983,9 @@ func (r *runner) canRefreshRequestMetricsAlone(req *RequestDetail) bool {
 	if _, visible := snap.findRequestRow(req.RequestID); visible {
 		return true
 	}
-	if snap.QueuedTruncated && req.Request != nil && req.Request.State == "todo" {
-		// A todo can leave the queue at any time. Without its overview row,
-		// refresh the request details together with the operational metrics.
+	if requestMayBeOmitted(snap, req.Request) {
+		// Without an overview row the request state and card details need a
+		// fresh read alongside the metrics.
 		return false
 	}
 	if !snap.DoneTruncated {
@@ -1652,6 +1652,11 @@ func (r *runner) nextRequestQueueRefresh(req *RequestDetail, now, next time.Time
 	if !ok {
 		if q := req.confirmedUnlistedQueue(r.state); q != nil {
 			return earlierQueueRefresh(req, *q, now, next)
+		}
+		if detail, current := req.confirmedUnlistedInProgress(r.state); current && detail.review == nil {
+			for _, q := range req.Metrics.Live.Queued {
+				next = earlierQueueRefresh(req, q, now, next)
+			}
 		}
 		return next
 	}

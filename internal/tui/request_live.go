@@ -46,14 +46,15 @@ func appendRequestAttentionKey(b *strings.Builder, attention []AttentionItem, re
 
 func requestLiveKey(snap OverviewSnapshot, requestID string) string {
 	key := requestOperationalKey(snap, requestID)
-	if key != "" || (!snap.QueuedTruncated && !snap.DoneTruncated) {
+	if key != "" || (!snap.OpenTruncated && !snap.QueuedTruncated && !snap.DoneTruncated) {
 		return key
 	}
 	// A missing row in a bounded list has its own read context. Changes to
-	// the active projects also invalidate reads for an unlisted queue.
+	// the active projects and priority tiers also invalidate unlisted reads.
 	var b strings.Builder
-	fmt.Fprintf(&b, "unlisted:%t:%t", snap.QueuedTruncated, snap.DoneTruncated)
-	if snap.QueuedTruncated {
+	fmt.Fprintf(&b, "unlisted:%t:%t:%t:%t:%t", snap.OpenTruncated, snap.ActiveTruncated, snap.AttentionTruncated,
+		snap.QueuedTruncated, snap.DoneTruncated)
+	if snap.OpenTruncated || snap.QueuedTruncated {
 		for _, project := range snap.Projects {
 			fmt.Fprintf(&b, ":%q", project.ID)
 		}
@@ -186,13 +187,7 @@ func (d *RequestDetail) confirmedUnlistedQueue(s *State) *store.LiveQueuedItem {
 	if !queueBelongsToRequest(row, *q) || q.CardStage != nil {
 		return nil
 	}
-	switch q.QueueReason {
-	case "ready_for_slot", "directed_message":
-		if q.RetryAfter != nil {
-			return nil
-		}
-	case "setup_retry_backoff":
-	default:
+	if !unlistedQueueReasonKnown(*q) {
 		return nil
 	}
 	return q
@@ -226,7 +221,7 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 		return lines
 	}
 	if !visible || s.Status != StatusFresh {
-		return appendUnlistedRequestQueue(lines, s, d, width, now)
+		return appendUnlistedRequestLive(lines, s, d, width, now)
 	}
 	lines, reviewBlocked := appendRequestReviewBlocker(lines, s, row, width)
 	if !d.hasCurrentLive(s, row) {
@@ -250,9 +245,12 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 	return appendRequestWaitLines(lines, s, d, row, width, reviewBlocked)
 }
 
-func appendUnlistedRequestQueue(lines []styledLine, s *State, d *RequestDetail, width int, now time.Time) []styledLine {
+func appendUnlistedRequestLive(lines []styledLine, s *State, d *RequestDetail, width int, now time.Time) []styledLine {
 	if queue := d.confirmedUnlistedQueue(s); queue != nil {
 		return appendRequestQueueLine(lines, s, d, nil, *queue, width, now)
+	}
+	if detail, ok := d.confirmedUnlistedInProgress(s); ok {
+		return detail.appendLines(lines, s, d, width, now)
 	}
 	return appendRequestLiveUncertain(lines, s, width)
 }
