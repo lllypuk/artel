@@ -1863,6 +1863,19 @@ paths:
               schema: {$ref: '#/components/schemas/KanbanTasksReport'}
         '413': {$ref: '#/components/responses/TooLarge'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/kanban/requests/{id}/files:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      operationId: getKanbanRequestFiles
+      summary: Bounded owner-only read-only snapshot of safe changed relative paths in one active request worktree
+      responses:
+        '200':
+          description: Sanitized worktree changed-path snapshot or structured unavailability notice
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/KanbanRequestFilesSnapshot'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects:
     get:
       operationId: listProjects
@@ -6671,3 +6684,23 @@ components:
           items: {$ref: '#/components/schemas/KanbanTaskItem'}
         truncated: {type: boolean}
         next_after: {type: string, pattern: '^[12]:[1-9][0-9]*:[0-9]+$'}
+    KanbanRequestFilesSnapshot:
+      type: object
+      additionalProperties: false
+      required: [observed_at, project_id, request_id, available, incomplete, truncated, hidden, files]
+      properties:
+        observed_at: {type: string, format: date-time}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        base_revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        head_revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        available: {type: boolean}
+        unavailable_reason:
+          type: string
+          enum: [project_archived, request_not_active, workspace_not_ready, binding_changed, workspace_invalid, timeout, output_limit_exceeded, inspection_failed]
+        incomplete: {type: boolean}
+        truncated: {type: boolean}
+        hidden: {type: boolean}
+        files:
+          type: array
+          items: {type: string, minLength: 1}

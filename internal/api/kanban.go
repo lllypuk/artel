@@ -6,18 +6,22 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
 
 const maxKanbanResponseBytes = 4 * 1024 * 1024
 
-func mountKanban(mux *http.ServeMux, s *store.Store) {
+func mountKanban(mux *http.ServeMux, s *store.Store, workspaces *app.RequestWorkspaces) {
 	mux.HandleFunc("GET /v1/kanban/goals", func(w http.ResponseWriter, r *http.Request) {
 		handleKanbanGoals(w, r, s)
 	})
 	mux.HandleFunc("GET /v1/kanban/tasks", func(w http.ResponseWriter, r *http.Request) {
 		handleKanbanTasks(w, r, s)
+	})
+	mux.HandleFunc("GET /v1/kanban/requests/{id}/files", func(w http.ResponseWriter, r *http.Request) {
+		handleKanbanRequestFiles(w, r, workspaces)
 	})
 }
 
@@ -135,6 +139,29 @@ func handleKanbanTasks(w http.ResponseWriter, r *http.Request, s *store.Store) {
 		return
 	}
 	sendKanbanResponse(w, report)
+}
+
+func handleKanbanRequestFiles(w http.ResponseWriter, r *http.Request, workspaces *app.RequestWorkspaces) {
+	params, err := requireKanbanOwnerQuery(r)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	if len(params) != 0 || r.URL.RawQuery != "" {
+		publicError(w, domain.Invalid("kanban request files accepts no query parameters"))
+		return
+	}
+	reqID := r.PathValue("id")
+	if !validUUID(reqID) {
+		publicError(w, domain.Invalid("canonical request UUID required"))
+		return
+	}
+	snap, err := workspaces.ObserveRequestFiles(r.Context(), reqID)
+	if err != nil {
+		publicError(w, err)
+		return
+	}
+	sendKanbanResponse(w, snap)
 }
 
 func sendKanbanResponse(w http.ResponseWriter, v any) {

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"uuid"
@@ -230,5 +232,110 @@ func assertNoKanbanSecrets(t *testing.T, body []byte, forbidden ...string) {
 		if strings.Contains(s, needle) {
 			t.Fatalf("kanban response leaked forbidden string %q", needle)
 		}
+	}
+}
+
+func TestKanbanRequestFilesAPIAuthStatesAndNoSecrets(t *testing.T) {
+	const ownerTok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	st, raw := fixture(t)
+	protected := Protect(ownerTok, "127.0.0.1:7331", raw)
+
+	repoRoot, _ := initTestGitRepo(t, true)
+	pBody, _ := json.Marshal(map[string]any{"name": "FilesProj", "root_path": repoRoot})
+	projID := overviewIDFromBody(t, request(t, raw, http.MethodPost, "/v1/projects", string(pBody), uuid.NewV4().String(), http.StatusCreated))
+	reqID := overviewIDFromBody(t, reqWithAuth(t, protected, ownerTok, http.MethodPost, "/acp/v1/requests",
+		`{"project_id":"`+projID+`","goal":"Inspect files"}`, uuid.NewV4().String(), http.StatusOK))
+
+	inst, err := st.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordGrant := app.NewRequestCredential(ownerTok, inst, reqID, domain.Coordinator)
+
+	// Auth rejections: missing token, assignment token, and agent headers -> 401.
+	filesPath := "/v1/kanban/requests/" + reqID + "/files"
+	assertKanbanFilesUnauthorized(t, protected, filesPath, ownerTok, coordGrant.Token)
+
+	// Validation rejections: invalid UUID and client query args -> 400; missing request -> 404.
+	request(t, raw, http.MethodGet, "/v1/kanban/requests/not-a-uuid/files", "", "", http.StatusBadRequest)
+	request(t, raw, http.MethodGet, filesPath+"?path=foo", "", "", http.StatusBadRequest)
+	request(t, raw, http.MethodGet, "/v1/kanban/requests/"+uuid.NewV4().String()+"/files", "", "", http.StatusNotFound)
+
+	// Todo request (not started yet) -> available=false (distinct from empty changes).
+	todoBody := request(t, raw, http.MethodGet, filesPath, "", "", http.StatusOK)
+	var todoSnap app.RequestWorkspaceFilesSnapshot
+	if err := json.Unmarshal(todoBody, &todoSnap); err != nil {
+		t.Fatal(err)
+	}
+	if todoSnap.Available || todoSnap.UnavailableReason != "request_not_active" || len(todoSnap.Files) != 0 {
+		t.Fatalf("expected request_not_active for todo request, got %+v", todoSnap)
+	}
+
+	// Start request -> clean active worktree returns available=true, files=[] (no changes).
+	reqWithParticipant(t, protected, coordGrant.Token, domain.Coordinator, http.MethodPost, "/acp/v1/requests/"+reqID+"/start",
+		`{}`, uuid.NewV4().String(), http.StatusOK)
+	ws, found, err := st.RequestWorkspace(t.Context(), reqID)
+	if err != nil || !found {
+		t.Fatalf("expected ready workspace, found=%v err=%v", found, err)
+	}
+	cleanBody := request(t, raw, http.MethodGet, filesPath, "", "", http.StatusOK)
+	assertNoKanbanSecrets(t, cleanBody, ownerTok, repoRoot, ws.WorktreePath, ws.RepoCommonDir)
+	var cleanSnap app.RequestWorkspaceFilesSnapshot
+	if err := json.Unmarshal(cleanBody, &cleanSnap); err != nil {
+		t.Fatal(err)
+	}
+	if !cleanSnap.Available || cleanSnap.Incomplete || len(cleanSnap.Files) != 0 || cleanSnap.BaseRevision == "" {
+		t.Fatalf("expected clean available snapshot with empty files, got %+v", cleanSnap)
+	}
+
+	// Edit a safe file + add a hidden .env file -> returns only safe path, Incomplete=true, Hidden=true, no file content or host paths!
+	const secretContent = "TOP_SECRET_VALUE_987654321"
+	writeKanbanTestFile(t, ws.WorktreePath, "roles.go", "package auth\n// "+secretContent+"\n")
+	writeKanbanTestFile(t, ws.WorktreePath, ".env.local", "TOKEN="+secretContent+"\n")
+	dirtyBody := request(t, raw, http.MethodGet, filesPath, "", "", http.StatusOK)
+	assertNoKanbanSecrets(t, dirtyBody, ownerTok, repoRoot, ws.WorktreePath, ws.RepoCommonDir, ".env.local", secretContent)
+	var dirtySnap app.RequestWorkspaceFilesSnapshot
+	if err := json.Unmarshal(dirtyBody, &dirtySnap); err != nil {
+		t.Fatal(err)
+	}
+	if !dirtySnap.Available || !dirtySnap.Incomplete || !dirtySnap.Hidden || len(dirtySnap.Files) != 1 || dirtySnap.Files[0] != "roles.go" {
+		t.Fatalf("unexpected dirty files snapshot: %+v", dirtySnap)
+	}
+}
+
+func assertKanbanFilesUnauthorized(t *testing.T, protected http.Handler, path, ownerTok, foreignTok string) {
+	t.Helper()
+	rNoAuth := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+	rNoAuth.Host = "127.0.0.1:7331"
+	wNoAuth := httptest.NewRecorder()
+	protected.ServeHTTP(wNoAuth, rNoAuth)
+	if wNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("%s without auth: got %d want 401", path, wNoAuth.Code)
+	}
+	rForeign := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+	rForeign.Host = "127.0.0.1:7331"
+	rForeign.Header.Set("Authorization", "Bearer "+foreignTok)
+	wForeign := httptest.NewRecorder()
+	protected.ServeHTTP(wForeign, rForeign)
+	if wForeign.Code != http.StatusUnauthorized {
+		t.Fatalf("%s with assignment token: got %d want 401", path, wForeign.Code)
+	}
+	for _, hdr := range []string{"X-Artel-Participant", "X-Artel-Claim"} {
+		rHdr := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+		rHdr.Host = "127.0.0.1:7331"
+		rHdr.Header.Set("Authorization", "Bearer "+ownerTok)
+		rHdr.Header.Set(hdr, domain.Coordinator)
+		wHdr := httptest.NewRecorder()
+		protected.ServeHTTP(wHdr, rHdr)
+		if wHdr.Code != http.StatusUnauthorized {
+			t.Fatalf("%s with %s: got %d want 401", path, hdr, wHdr.Code)
+		}
+	}
+}
+
+func writeKanbanTestFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
