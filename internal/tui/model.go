@@ -431,7 +431,7 @@ func (s *State) syncOpenAttentionFrame(att *AttentionDetail) {
 }
 
 func (s *State) syncOpenRequestFrame(req *RequestDetail) {
-	if req.metricsOverview != requestOperationalKey(s.Snapshot, req.RequestID) {
+	if req.metricsOverview != requestLiveKey(s.Snapshot, req.RequestID) {
 		req.metricsOverview = ""
 	}
 	if row, ok := s.findRequestRow(req.RequestID); ok {

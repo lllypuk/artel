@@ -434,7 +434,7 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 	r.detailPending = nil
 	r.loadingFingerprint = fp
 	if action.View == ViewRequest {
-		r.loadingRequestLive = requestOperationalKey(r.state.Snapshot, action.RequestID)
+		r.loadingRequestLive = requestLiveKey(r.state.Snapshot, action.RequestID)
 	}
 	detCtx, cancel := context.WithCancel(r.ctx)
 	r.detailCancel = cancel
@@ -909,6 +909,9 @@ func (r *runner) requestLivePoll(req *RequestDetail) bool {
 		return false
 	}
 	row, ok := r.state.findRequestRow(req.RequestID)
+	if !ok && r.state.Snapshot.DoneTruncated {
+		return req.Request != nil && req.Metrics != nil && req.Metrics.Flow.State == "done" && req.Request.State != "done"
+	}
 	return ok && !domain.IsRequestClosed(row.State) &&
 		(req.metricsOverview == "" || row.queued != nil || (row.running != nil && row.running.ClaimID != ""))
 }
@@ -967,9 +970,22 @@ func (r *runner) refreshOpenRequestDetail(req *RequestDetail, manual bool) {
 	}
 	metricsOnly := wantMetrics && !childNeedsRetry && !fpChanged && !req.MetricsFailed && req.Loaded && req.LoadError == ""
 	r.startDetailFetch(pendingDetailAction{
-		action: act, includeMetrics: wantMetrics, metricsOnly: metricsOnly,
+		action: act, includeMetrics: wantMetrics, metricsOnly: metricsOnly && r.canRefreshRequestMetricsAlone(req),
 		prevMetrics: req.Metrics, prevMetricsFailed: req.MetricsFailed,
 	})
+}
+
+func (r *runner) canRefreshRequestMetricsAlone(req *RequestDetail) bool {
+	if requestLiveKey(r.state.Snapshot, req.RequestID) != outsideDoneOverview {
+		return true
+	}
+	detailsDone := req.Request != nil && req.Request.State == "done"
+	if !detailsDone && (req.Metrics == nil || req.Metrics.Flow.State != "done") {
+		return true
+	}
+	// Re-establish both reads after invalidation or a detail/metrics state
+	// mismatch around completion when the overview has no row to confirm it.
+	return detailsDone && req.metricsOverview == outsideDoneOverview
 }
 
 func metricsNeedsLivePoll(rep *RequestReportDetail) bool {
@@ -1555,7 +1571,7 @@ func (r *runner) handleOverviewResult(res overviewResult) error {
 	} else {
 		r.state.ApplySnapshot(res.snap, nil)
 		if id, ok := strings.CutPrefix(r.detailTarget, "req:"); ok && r.detailInFlight &&
-			(!wasFresh || r.loadingRequestLive != requestOperationalKey(res.snap, id)) {
+			(!wasFresh || r.loadingRequestLive != requestLiveKey(res.snap, id)) {
 			r.cancelDetailFetch()
 		}
 		if !wasFresh {

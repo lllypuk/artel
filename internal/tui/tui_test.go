@@ -551,8 +551,12 @@ func TestViewRequestClosingTurnNeedsCurrentCoordinatorMetrics(t *testing.T) {
 		failed    bool
 		stale     bool
 		external  bool
+		truncated bool
+		emptyKey  bool
+		project   string
+		want      bool
 	}{
-		{name: "current", status: StatusFresh},
+		{name: "current", status: StatusFresh, want: true},
 		{name: "different request", status: StatusFresh, alterTurn: func(r *store.LiveRunningItem) { r.RequestID = "r2" }},
 		{name: "different project", status: StatusFresh, alterTurn: func(r *store.LiveRunningItem) { r.ProjectID = "p2" }},
 		{name: "previous request state", status: StatusFresh, alterTurn: func(r *store.LiveRunningItem) { r.RequestState = "in_progress" }},
@@ -563,6 +567,11 @@ func TestViewRequestClosingTurnNeedsCurrentCoordinatorMetrics(t *testing.T) {
 		{name: "unbound stats", status: StatusFresh, stale: true},
 		{name: "disconnected", status: StatusDisconnected},
 		{name: "closed externally", status: StatusFresh, external: true},
+		{name: "truncated done history", status: StatusFresh, truncated: true, want: true},
+		{name: "empty key outside done history", status: StatusFresh, truncated: true, emptyKey: true},
+		{name: "different detail project outside done history", status: StatusFresh, truncated: true, project: "p2"},
+		{name: "disconnected outside done history", status: StatusDisconnected, truncated: true},
+		{name: "stats failed outside done history", status: StatusFresh, truncated: true, failed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			item := turn
@@ -575,18 +584,27 @@ func TestViewRequestClosingTurnNeedsCurrentCoordinatorMetrics(t *testing.T) {
 				item.RequestState = state
 			}
 			s := NewState("test")
-			s.Snapshot.DoneRequests = []RequestRow{{RequestID: "r1", ProjectID: "p1", State: state}}
+			if tc.truncated {
+				s.Snapshot.DoneTruncated = true
+			} else {
+				s.Snapshot.DoneRequests = []RequestRow{{RequestID: "r1", ProjectID: "p1", State: state}}
+			}
 			s.Status = tc.status
+			project := tc.project
+			if project == "" {
+				project = "p1"
+			}
 			d := RequestDetail{RequestID: "r1", MetricsFailed: tc.failed, Metrics: &store.RequestMetricsReport{
 				RequestID: "r1", ProjectID: "p1", Window: store.MetricsWindow{AsOf: now.UTC().Format(time.RFC3339Nano)},
 				Flow: store.RequestFlow{State: state}, Live: store.LiveMetrics{Running: []store.LiveRunningItem{item}},
 			}}
-			if !tc.stale {
-				d.metricsOverview = requestOperationalKey(s.Snapshot, d.RequestID)
+			d.Request = &domain.Request{ID: "r1", ProjectID: project, State: state}
+			if !tc.stale && !tc.emptyKey {
+				d.metricsOverview = requestLiveKey(s.Snapshot, d.RequestID)
 			}
 			lines := appendRequestLiveLines(nil, s, &d, 120, now)
-			if got, want := len(lines) > 0, tc.name == "current"; got != want {
-				t.Fatalf("showed closing turn = %v, want %v: %+v", got, want, lines)
+			if got := len(lines) > 0; got != tc.want {
+				t.Fatalf("showed closing turn = %v, want %v: %+v", got, tc.want, lines)
 			}
 		})
 	}

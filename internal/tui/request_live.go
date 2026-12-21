@@ -40,6 +40,18 @@ func requestOperationalKey(snap OverviewSnapshot, requestID string) string {
 	return b.String()
 }
 
+// A missing row in a truncated done list is a separate context for reads.
+// The request details and metrics must still independently confirm completion.
+const outsideDoneOverview = "outside-done-overview"
+
+func requestLiveKey(snap OverviewSnapshot, requestID string) string {
+	key := requestOperationalKey(snap, requestID)
+	if key == "" && snap.DoneTruncated {
+		return outsideDoneOverview
+	}
+	return key
+}
+
 func confirmedRequestQueues(row RequestRow, live store.LiveMetrics) []store.LiveQueuedItem {
 	q := row.queued
 	if row.ActiveBlockers > 0 || row.activeReview != nil || (q == nil && row.running == nil) {
@@ -109,12 +121,35 @@ func requestRetryDeadline(d *RequestDetail, q store.LiveQueuedItem) (time.Time, 
 }
 
 func (d *RequestDetail) hasCurrentLive(s *State, row RequestRow) bool {
+	if d.metricsOverview == "" || d.metricsOverview != requestOperationalKey(s.Snapshot, d.RequestID) {
+		return false
+	}
+	return d.metricsMatchRequest(row)
+}
+
+func (d *RequestDetail) metricsMatchRequest(row RequestRow) bool {
 	m := d.Metrics
-	if d.MetricsFailed || m == nil || d.metricsOverview == "" || d.metricsOverview != requestOperationalKey(s.Snapshot, d.RequestID) {
+	if d.MetricsFailed || m == nil {
 		return false
 	}
 	_, hasTime := parseRFC3339Time(m.Window.AsOf)
 	return hasTime && m.RequestID == row.RequestID && m.ProjectID == row.ProjectID && m.Flow.State == row.State
+}
+
+func (d *RequestDetail) closingRequestRow(s *State, row RequestRow, visible bool) (RequestRow, bool) {
+	if s.Status != StatusFresh {
+		return row, false
+	}
+	if visible {
+		return row, d.hasCurrentLive(s, row)
+	}
+	req := d.Request
+	if !s.Snapshot.DoneTruncated || d.metricsOverview != outsideDoneOverview || req == nil ||
+		req.ID != d.RequestID || req.ProjectID == "" || req.State != "done" {
+		return row, false
+	}
+	row = RequestRow{RequestID: req.ID, ProjectID: req.ProjectID, State: req.State}
+	return row, d.metricsMatchRequest(row)
 }
 
 func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, width int, now time.Time) []styledLine {
@@ -124,7 +159,7 @@ func appendRequestLiveLines(lines []styledLine, s *State, d *RequestDetail, widt
 		state = d.Request.State
 	}
 	if state == "done" {
-		if visible && s.Status == StatusFresh && d.hasCurrentLive(s, row) {
+		if row, current := d.closingRequestRow(s, row, visible); current {
 			return appendClosingRequestTurn(lines, s, row, d.Metrics.Live.Running, width)
 		}
 		return lines

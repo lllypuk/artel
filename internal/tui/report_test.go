@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1368,6 +1369,7 @@ type liveViewRequestFixture struct {
 	failAttempts   atomic.Int32
 	provisionalCnt atomic.Int32
 	activity       atomic.Int32
+	outsideHistory atomic.Bool
 }
 
 func (f *liveViewRequestFixture) handle(w http.ResponseWriter, r *http.Request) {
@@ -1414,10 +1416,8 @@ func (f *liveViewRequestFixture) handle(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 		} else {
-			rep.DoneRequests = []store.OverviewDoneRequest{{
-				ID: testLiveReqID, ProjectID: testProjID, Goal: "Длинный ход в деталях", State: "done",
-				CreatedAt: "2026-12-16T12:09:55Z", HasSummary: true,
-			}}
+			rep.DoneTruncated = f.outsideHistory.Load()
+			rep.DoneRequests = closingTurnDoneHistory(rep.DoneTruncated)
 		}
 		_ = enc.Encode(rep)
 	case "/acp/v1/requests/" + testLiveReqID:
@@ -1446,6 +1446,27 @@ func (f *liveViewRequestFixture) handle(w http.ResponseWriter, r *http.Request) 
 	default:
 		_ = enc.Encode(map[string]any{"items": []any{}, "next_after": 0})
 	}
+}
+
+func closingTurnDoneHistory(truncated bool) []store.OverviewDoneRequest {
+	newer := store.DefaultOverviewDoneLimit - 1
+	if truncated {
+		newer++
+	}
+	rows := make([]store.OverviewDoneRequest, 0, store.DefaultOverviewDoneLimit)
+	for i := range newer {
+		rows = append(rows, store.OverviewDoneRequest{
+			ID: fmt.Sprintf("afffffff-ffff-4fff-8fff-%012d", i), ProjectID: testProjID, Goal: "Более новый запрос", State: "done",
+			CreatedAt: "2026-12-16T12:09:56Z",
+		})
+	}
+	if !truncated {
+		rows = append(rows, store.OverviewDoneRequest{
+			ID: testLiveReqID, ProjectID: testProjID, Goal: "Длинный ход в деталях", State: "done",
+			CreatedAt: "2026-12-16T12:09:55Z", HasSummary: true,
+		})
+	}
+	return rows
 }
 
 func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, step int32) {
@@ -1642,6 +1663,13 @@ func verifyViewRequestErrorCapAndDoneSettling(t *testing.T, fx *liveViewRequestF
 			strings.Contains(f, "коорд · codex/fixture-model · ход запущен · длительность хода 30с") &&
 			!strings.Contains(f, "Последнее действие") && !strings.Contains(f, "Чтение")
 	}, diag)
+	fx.outsideHistory.Store(true)
+	waitUntilCond(t, "closing coordinator still visible outside the 50 newest done requests", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "показана часть истории") &&
+			strings.Contains(f, "коорд · codex/fixture-model · ход запущен · длительность хода 30с") &&
+			!strings.Contains(f, "Последнее действие") && !strings.Contains(f, "Ожидание запуска:")
+	}, diag)
 	fx.step.Store(3)
 	waitUntilCond(t, "final settled done metrics rendered", func() bool {
 		f := screen.LastFrame()
@@ -1657,6 +1685,10 @@ func verifyViewRequestErrorCapAndDoneSettling(t *testing.T, fx *liveViewRequestF
 	if fx.metricsHits.Load() != settledHits {
 		t.Fatalf("settled done ViewRequest continued polling: got %d want %d", fx.metricsHits.Load(), settledHits)
 	}
+	fx.outsideHistory.Store(false)
+	waitUntilCond(t, "request is back in bounded done history", func() bool {
+		return !strings.Contains(screen.LastFrame(), "показана часть истории")
+	}, diag)
 	keys <- Key{Code: KeyEsc}
 	waitUntilCond(t, "returned to ViewMain", func() bool { return !strings.Contains(screen.LastFrame(), "ДЕТАЛИ ЗАПРОСА") }, diag)
 	keys <- Key{Code: KeyRune, Rune: 'c'}
