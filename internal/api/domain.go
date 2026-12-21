@@ -96,6 +96,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountRequests(ctx, mux, s, cfg.workspaces)
 	mountStats(mux, s)
 	mountOverview(mux, s)
+	mountKanban(mux, s)
 	mountProjects(mux, s, cfg.readiness)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
