@@ -1,12 +1,22 @@
 package api
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 func TestManagedGoalOwnerScope(t *testing.T) {
@@ -41,5 +51,353 @@ func TestManagedGoalOwnerScope(t *testing.T) {
 	req := workDecode[domain.Request](t, f.call(grant, "GET", "/acp/v1/requests/"+id, "", nil, 200))
 	if req.EpicWork == nil || req.EpicWork.Version != 1 || req.EpicWork.Criteria[0].Check != "request denied" {
 		t.Fatal("effective conditions unavailable to participant")
+	}
+}
+
+func configureResearchAPIHandler(t *testing.T, f *workAPI, projectID string, acpLoaded bool, probe func() error) {
+	t.Helper()
+	configureResearchAPIHandlerWithMode(t, f, projectID, acpLoaded, &acp.ResearchConfig{Mode: acp.ResearchLandlock}, probe)
+}
+
+func configureResearchAPIHandlerWithMode(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error) {
+	t.Helper()
+	configureResearchAPIHandlerWithPaths(t, f, projectID, acpLoaded, research, probe, local.Paths{DataDir: filepath.Dir(f.path)}, "/usr/bin/true")
+}
+
+func configureResearchAPIHandlerWithPaths(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error, paths local.Paths, cli string) {
+	t.Helper()
+	instance, err := f.store.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg acp.Config
+	if acpLoaded {
+		coordHome := t.TempDir()
+		devHome := t.TempDir()
+		cfg = acp.Config{
+			Artelctl: cli,
+			Projects: map[string]acp.Project{
+				projectID: {
+					Research:    research,
+					Coordinator: acp.Profile{Command: []string{"/usr/bin/true"}, Home: coordHome, Model: "coord-model"},
+					Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: devHome, Model: "dev-model"},
+				},
+			},
+		}
+	}
+	readiness := app.NewProjectReadiness(f.store, paths, instance, acpLoaded, cfg)
+	workspaces := app.NewRequestWorkspaces(f.store, paths.DataDir, app.WorkspaceForbiddenRoots(paths, instance, cfg)...)
+	f.handler = Protect(f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store,
+		WithRequestWorkspaces(workspaces),
+		WithProjectReadiness(readiness),
+		WithResearchIsolationProbe(probe),
+	))
+}
+
+func TestEpicGoalResearchRejectsProjectOverlappingOwnerPath(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: uuid.NewV4().String()}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	project, root, _ := gitEventProject(t, f.store)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(root, "synthetic-owner.token")}
+	var probes atomic.Int32
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, &acp.ResearchConfig{Mode: acp.ResearchLandlock}, func() error {
+		probes.Add(1)
+		return nil
+	}, paths, "/usr/bin/true")
+	goals := "/acp/v1/projects/" + project + "/epic-goals"
+	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goals, uuid.NewV4().String(), map[string]string{"brief": "Protected owner path"}, 200))
+	f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research", uuid.NewV4().String(), map[string]int{"expected_version": 0}, 409)
+	view, err := f.store.ReadEpicGoal(t.Context(), project, goal.ID)
+	if err != nil || view.Research != nil || probes.Load() != 0 {
+		t.Fatalf("unsafe project reached isolation preflight or enqueue: %+v, %v, probes=%d", view.Research, err, probes.Load())
+	}
+}
+
+func TestEpicGoalResearchHTTPNativeDefault(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: uuid.NewV4().String()}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	project, root, head := gitEventProject(t, f.store)
+	var probes atomic.Int32
+	landlockUnavailable := func() error {
+		probes.Add(1)
+		return acp.ErrIsolationUnavailable
+	}
+	configureResearchAPIHandlerWithMode(t, &f, project, true, nil, landlockUnavailable)
+	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, root)
+	home := filepath.Join(t.TempDir(), "home")
+	if err := local.EnsurePrivateDir(home); err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(home, "policy.toml")
+	if err := local.WritePrivateFile(policy, []byte("synthetic research policy"), false); err != nil {
+		t.Fatal(err)
+	}
+	cli := filepath.Join(root, "build", "bin", "artelctl")
+	if err := os.MkdirAll(filepath.Dir(cli), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G306,G703 -- Executable test fixture in a temporary project.
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 42\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	paths := local.Paths{DataDir: filepath.Dir(f.path)}
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, &acp.ResearchConfig{
+		TrustedAdapter: true,
+		Profile:        &acp.Profile{Command: []string{"/usr/bin/python3"}, Home: home, Model: "fake-model"},
+		SandboxOption:  &acp.Option{ID: "mode", Value: "native-safe"},
+		PolicyFile:     policy,
+	}, landlockUnavailable, paths, cli)
+	goals := "/acp/v1/projects/" + project + "/epic-goals"
+	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goals, uuid.NewV4().String(), map[string]string{"brief": "Native enqueue"}, 200))
+	attempt := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research",
+		uuid.NewV4().String(), map[string]int{"expected_version": 0}, 200))
+	if attempt.State != domain.EpicResearchQueued || attempt.BaseSHA != head || probes.Load() != 0 {
+		t.Fatalf("native enqueue depended on Landlock: %+v, probes=%d", attempt, probes.Load())
+	}
+
+	configureResearchAPIHandlerWithPaths(t, &f, project, true, &acp.ResearchConfig{Mode: acp.ResearchLandlock},
+		func() error { probes.Add(1); return nil }, paths, cli)
+	goal = workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goals, uuid.NewV4().String(), map[string]string{"brief": "Landlock enqueue"}, 200))
+	attempt = workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goals+"/"+goal.ID+"/research",
+		uuid.NewV4().String(), map[string]int{"expected_version": 0}, 200))
+	if attempt.State != domain.EpicResearchQueued || attempt.BaseSHA != head || probes.Load() != 1 {
+		t.Fatalf("unexpected Landlock enqueue: %+v, probes=%d", attempt, probes.Load())
+	}
+}
+
+func assertResearchValidationErrors(t *testing.T, f *workAPI, project, otherProject, goalID string) {
+	t.Helper()
+	researchPath := "/acp/v1/projects/" + project + "/epic-goals/" + goalID + "/research"
+	for _, body := range []map[string]any{
+		{},
+		{"expected_version": -1},
+		{"expected_version": 0, "base_sha": strings.Repeat("a", 40)},
+		{"expected_version": 0, "state": "proposed"},
+		{"expected_version": 0, "command": []string{"/bin/sh"}},
+	} {
+		f.call(f.owner, http.MethodPost, researchPath, uuid.NewV4().String(), body, 400)
+	}
+	foreignPath := "/acp/v1/projects/" + otherProject + "/epic-goals/" + goalID + "/research"
+	f.call(f.owner, http.MethodPost, foreignPath, uuid.NewV4().String(), map[string]any{"expected_version": 0}, 403)
+}
+
+func assertManualProposeWorksWhenResearchUnavailable(t *testing.T, f *workAPI, project, rootDir string) {
+	t.Helper()
+	goalsPath := "/acp/v1/projects/" + project + "/epic-goals"
+	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goalsPath, uuid.NewV4().String(), map[string]string{"brief": "Manual fallback goal"}, 200))
+	raw := f.call(f.owner, http.MethodPost, goalsPath+"/"+goal.ID+"/research", uuid.NewV4().String(), map[string]any{"expected_version": 0}, 409)
+	if strings.Contains(string(raw), rootDir) || strings.Contains(string(raw), f.path) {
+		t.Fatalf("error leaked host path: %s", raw)
+	}
+	view := workDecode[domain.EpicGoalView](t, f.call(f.owner, http.MethodGet, goalsPath+"/"+goal.ID, "", nil, 200))
+	if view.Research != nil {
+		t.Fatalf("rejected research created an attempt: %+v", view.Research)
+	}
+	proposal := map[string]any{
+		"expected_version": 0,
+		"goal":             "Manual fallback v1",
+		"boundaries":       []string{"local"},
+		"criteria":         []domain.EpicGoalCriterion{{ID: "c1", Description: "d", Required: true, Check: "test"}},
+		"delivery_scope":   []domain.EpicGoalDeliveryItem{{Key: "item-1", Title: "Item 1", CriteriaIDs: []string{"c1"}}},
+	}
+	f.call(f.owner, http.MethodPost, goalsPath+"/"+goal.ID+"/proposals", uuid.NewV4().String(), proposal, 200)
+}
+
+// TestEpicGoalResearchHTTPAuthReplayIsolationAndValidation verifies owner-only
+// auth before receipt lookup, exact replay before Git/isolation/ACP checks
+// across HEAD shifts and restarts, strict input validation, foreign project
+// rejection, isolation/ACP fail-closed behavior with intact manual propose,
+// and conflict on busy goal or stale version.
+func TestEpicGoalResearchHTTPAuthReplayIsolationAndValidation(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: uuid.NewV4().String()}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	project, rootDir, head1 := gitEventProject(t, f.store)
+	otherProject, _, _ := gitEventProject(t, f.store)
+
+	// 1. ACP unavailable -> research rejected 409, manual propose still works.
+	configureResearchAPIHandler(t, &f, project, false, func() error { return nil })
+	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, rootDir)
+
+	// 2. Isolation unavailable -> research rejected 409, manual propose still works.
+	configureResearchAPIHandler(t, &f, project, true, func() error { return acp.ErrIsolationUnavailable })
+	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, rootDir)
+
+	// 3. Valid coordinator + isolation: validate inputs, enqueue, then replay after env changes.
+	var probeCalls atomic.Int32
+	configureResearchAPIHandler(t, &f, project, true, func() error {
+		probeCalls.Add(1)
+		return nil
+	})
+	goalsPath := "/acp/v1/projects/" + project + "/epic-goals"
+	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goalsPath, uuid.NewV4().String(), map[string]string{"brief": "Queued research brief"}, 200))
+	assertResearchValidationErrors(t, &f, project, otherProject, goal.ID)
+
+	key := uuid.NewV4().String()
+	researchPath := goalsPath + "/" + goal.ID + "/research"
+	enqueued := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, researchPath, key, map[string]any{"expected_version": 0}, 200))
+	if enqueued.State != domain.EpicResearchQueued || enqueued.BaseSHA != head1 || enqueued.ExpectedVersion != 0 {
+		t.Fatalf("unexpected enqueued research: %+v want sha=%s", enqueued, head1)
+	}
+	view := workDecode[domain.EpicGoalView](t, f.call(f.owner, http.MethodGet, goalsPath+"/"+goal.ID, "", nil, 200))
+	if view.Research == nil || view.Research.AttemptID != enqueued.AttemptID || view.Research.BaseSHA != head1 {
+		t.Fatalf("show view missing research attempt: %+v", view.Research)
+	}
+	// Busy goal rejects a second key with 409.
+	f.call(f.owner, http.MethodPost, researchPath, uuid.NewV4().String(), map[string]any{"expected_version": 0}, 409)
+
+	// Shift HEAD, disable ACP and break isolation: exact replay must still return original receipt without calling probe.
+	commitWorktreeFile(t, rootDir, "advance.txt", "v2\n", "advance")
+	probeCalls.Store(0)
+	configureResearchAPIHandler(t, &f, project, false, func() error {
+		probeCalls.Add(1)
+		return acp.ErrIsolationUnavailable
+	})
+
+	replayed := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, researchPath, key, map[string]any{"expected_version": 0}, 200))
+	if replayed != enqueued || probeCalls.Load() != 0 {
+		t.Fatalf("replay mutated receipt or called probe: got=%+v want=%+v probeCalls=%d", replayed, enqueued, probeCalls.Load())
+	}
+	// Same key with mismatched version conflicts before probe; unauthorized agent gets 401 before receipt lookup.
+	f.call(f.owner, http.MethodPost, researchPath, key, map[string]any{"expected_version": 1}, 409)
+	req := workDecode[domain.Request](t, f.call(f.owner, http.MethodPost, "/acp/v1/requests", uuid.NewV4().String(), map[string]any{"project_id": project, "goal": "agent auth test"}, 200))
+	_, grant := claimRunningAPIGrant(t, &f, project, req.ID, domain.Coordinator, "auth")
+	f.call(grant, http.MethodPost, researchPath, key, map[string]any{"expected_version": 0}, 401)
+}
+
+// TestEpicGoalResearchHTTPConcurrentClients verifies that two concurrent owners
+// racing with different keys produce exactly one 200 attempt and one 409 conflict.
+func TestEpicGoalResearchHTTPConcurrentClients(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: uuid.NewV4().String()}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	project, _, _ := gitEventProject(t, f.store)
+	configureResearchAPIHandler(t, &f, project, true, func() error { return nil })
+
+	goalsPath := "/acp/v1/projects/" + project + "/epic-goals"
+	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goalsPath, uuid.NewV4().String(), map[string]string{"brief": "Concurrent HTTP race"}, 200))
+	researchPath := goalsPath + "/" + goal.ID + "/research"
+
+	var wg sync.WaitGroup
+	var codes [2]int
+	start := make(chan struct{})
+	for i := range 2 {
+		wg.Go(func() {
+			<-start
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, researchPath, strings.NewReader(`{"expected_version":0}`))
+			req.Host = "127.0.0.1:7331"
+			req.Header.Set("Authorization", "Bearer "+f.owner.Token)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", uuid.NewV4().String())
+			rec := httptest.NewRecorder()
+			f.handler.ServeHTTP(rec, req)
+			codes[i] = rec.Code
+		})
+	}
+	close(start)
+	wg.Wait()
+	if (codes[0] != 200 || codes[1] != 409) && (codes[0] != 409 || codes[1] != 200) {
+		t.Fatalf("expected one 200 and one 409 from concurrent research requests, got %v", codes)
+	}
+	// Stale expected_version also returns 409 after manual proposal advances version to 1.
+	goal2 := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goalsPath, uuid.NewV4().String(), map[string]string{"brief": "Stale version check"}, 200))
+	if _, err := f.store.ReviseEpicGoalVersion(t.Context(), domain.RequestOwner, goal2.ID, uuid.NewV4().String(), store.ReviseEpicGoalVersionInput{
+		ProjectID: project, ExpectedVersion: 0, Goal: "v1", Boundaries: []string{"local"},
+		Criteria:      []domain.EpicGoalCriterion{{ID: "c1", Description: "d", Check: "ok", Required: true}},
+		DeliveryScope: []domain.EpicGoalDeliveryItem{{Key: "i1", Title: "I1", CriteriaIDs: []string{"c1"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.call(f.owner, http.MethodPost, goalsPath+"/"+goal2.ID+"/research", uuid.NewV4().String(), map[string]any{"expected_version": 0}, 409)
+}
+
+type writeDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (r *writeDeadlineRecorder) SetWriteDeadline(d time.Time) error {
+	r.deadline = d
+	return nil
+}
+
+func configureResearchAPIHandlerWithCommand(t *testing.T, f *workAPI, projectID, commandPath string) {
+	t.Helper()
+	instance, err := f.store.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := local.Paths{DataDir: filepath.Dir(f.path)}
+	cfg := acp.Config{
+		Artelctl: "/usr/bin/true",
+		Projects: map[string]acp.Project{
+			projectID: {
+				Research:    &acp.ResearchConfig{Mode: acp.ResearchLandlock},
+				Coordinator: acp.Profile{Command: []string{commandPath}, Home: t.TempDir(), Model: "coord-model"},
+				Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: t.TempDir(), Model: "dev-model"},
+			},
+		},
+	}
+	readiness := app.NewProjectReadiness(f.store, paths, instance, true, cfg)
+	workspaces := app.NewRequestWorkspaces(f.store, paths.DataDir, app.WorkspaceForbiddenRoots(paths, instance, cfg)...)
+	f.handler = Protect(f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store,
+		WithRequestWorkspaces(workspaces),
+		WithProjectReadiness(readiness),
+		WithResearchIsolationProbe(func() error { return nil }),
+	))
+}
+
+// TestEpicGoalResearchHTTPDeadlineAndExecutableBoundary verifies that the
+// research enqueue handler extends the HTTP write deadline past WorkspaceTimeout
+// and rejects coordinator executables inside (or symlinked into) the repository
+// at enqueue time without recording a queued attempt.
+func TestEpicGoalResearchHTTPDeadlineAndExecutableBoundary(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: uuid.NewV4().String()}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	project, rootDir, _ := gitEventProject(t, f.store)
+	goalsPath := "/acp/v1/projects/" + project + "/epic-goals"
+
+	// 1. Valid command: enqueue extends response write deadline to WorkspaceTimeout + 5s.
+	configureResearchAPIHandler(t, &f, project, true, func() error { return nil })
+	goalOK := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goalsPath, uuid.NewV4().String(), map[string]string{"brief": "Deadline check"}, 200))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, goalsPath+"/"+goalOK.ID+"/research", strings.NewReader(`{"expected_version":0}`))
+	req.Host = "127.0.0.1:7331"
+	req.Header.Set("Authorization", "Bearer "+f.owner.Token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.NewV4().String())
+	before := time.Now()
+	rec := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 enqueue, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.deadline.Before(before.Add(app.WorkspaceTimeout)) {
+		t.Fatalf("expected write deadline >= %v (WorkspaceTimeout+5s), got %v", before.Add(app.WorkspaceTimeout), rec.deadline)
+	}
+
+	// 2. Coordinator executable inside the repository or symlinked into it is rejected 409 before enqueueing.
+	inRepoBin := filepath.Join(rootDir, "in-repo-coord.sh")
+	// #nosec G306 -- Executable test fixture inside temporary test repository.
+	if err := os.WriteFile(inRepoBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symlinkBin := filepath.Join(t.TempDir(), "coord-link.sh")
+	if err := os.Symlink(inRepoBin, symlinkBin); err != nil {
+		t.Fatal(err)
+	}
+	goalBad := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goalsPath, uuid.NewV4().String(), map[string]string{"brief": "Boundary check"}, 200))
+	for _, cmdPath := range []string{inRepoBin, symlinkBin} {
+		configureResearchAPIHandlerWithCommand(t, &f, project, cmdPath)
+		raw := f.call(f.owner, http.MethodPost, goalsPath+"/"+goalBad.ID+"/research", uuid.NewV4().String(), map[string]any{"expected_version": 0}, 409)
+		if strings.Contains(string(raw), rootDir) || strings.Contains(string(raw), cmdPath) {
+			t.Fatalf("enqueue boundary error leaked path: %s", raw)
+		}
+		view := workDecode[domain.EpicGoalView](t, f.call(f.owner, http.MethodGet, goalsPath+"/"+goalBad.ID, "", nil, 200))
+		if view.Research != nil {
+			t.Fatalf("unsafe coordinator command %q must not enqueue an attempt: %+v", cmdPath, view.Research)
+		}
 	}
 }

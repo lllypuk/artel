@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -161,19 +162,51 @@ func (f researchFixture) VerifiedProposal(context.Context, EpicResearchTurn) (Ep
 func TestManagedGoalResearchBinding(t *testing.T) {
 	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
 	id, in := newEpicBrief(t, b)
-	turn := EpicResearchTurn{ProjectID: b.projectID, GoalID: id, TurnID: uuid.NewV4().String(), BaseSHA: strings.Repeat("a", 40)}
+	sha := strings.Repeat("a", 40)
+	mustEnqueueEpicResearch(t, b.s, id, "", sampleResearchInput(b.projectID, "/test-review", sha, 0))
+	claimed := mustClaimResearchWork(t, b.s, b.projectID, ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true}, id)
+	if err := b.s.StartEpicResearchPrompt(t.Context(), claimed); err != nil {
+		t.Fatal(err)
+	}
+	turn := EpicResearchTurn{
+		ProjectID: b.projectID, GoalID: id, TurnID: claimed.AttemptID, BaseSHA: sha,
+		ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID, Binding: claimed.Binding,
+	}
 	if _, err := b.s.ReviseEpicGoalVersion(t.Context(), domain.Coordinator, id, turn.TurnID, in); err == nil {
 		t.Fatal("unchecked proposal accepted")
 	}
 	f := researchFixture{turn, in}
 	for _, bad := range []EpicResearchVerifier{nil, f} {
-		turn.BaseSHA = strings.Repeat("b", 40)
-		if _, err := b.s.AcceptEpicResearch(t.Context(), turn, bad); err == nil {
+		badTurn := turn
+		badTurn.BaseSHA = strings.Repeat("b", 40)
+		if _, err := b.s.AcceptEpicResearch(t.Context(), badTurn, bad); err == nil {
 			t.Fatal("unchecked or substituted research accepted")
 		}
 	}
-	if _, err := b.s.AcceptEpicResearch(t.Context(), f.checked, f); err != nil {
+	// Empty claim and foreign claim must both be rejected without creating a version.
+	emptyClaim := turn
+	emptyClaim.Claim = ""
+	if _, err := b.s.AcceptEpicResearch(t.Context(), emptyClaim, researchFixture{emptyClaim, in}); err == nil {
+		t.Fatal("empty claim accepted")
+	}
+	foreignClaim := turn
+	foreignClaim.Claim = uuid.NewV4().String()
+	if _, err := b.s.AcceptEpicResearch(t.Context(), foreignClaim, researchFixture{foreignClaim, in}); !errors.Is(err, ErrBackgroundOperationStateMismatch) {
+		t.Fatalf("expected mismatch on foreign claim, got %v", err)
+	}
+	res1, err := b.s.AcceptEpicResearch(t.Context(), f.checked, f)
+	if err != nil {
 		t.Fatal(err)
+	}
+	// Exact replay returns the recorded receipt without duplicating versions.
+	res2, err := b.s.AcceptEpicResearch(t.Context(), f.checked, f)
+	if err != nil || string(res1.Body) != string(res2.Body) {
+		t.Fatalf("expected exact replay after completion, got err=%v", err)
+	}
+	view, err := b.s.ReadEpicGoal(t.Context(), b.projectID, id)
+	if err != nil || view.Goal.CurrentVersion != 1 || view.Research == nil ||
+		view.Research.State != domain.EpicResearchProposed || view.Research.ProducedVersion != 1 {
+		t.Fatalf("unexpected goal view after AcceptEpicResearch: %+v err=%v", view, err)
 	}
 	mustClaimNoWork(t, b.s, b.projectID, ProjectWorkClaimOptions{MaxConcurrent: 1}, "research started implementation")
 }
@@ -318,4 +351,118 @@ func TestManagedGoalDirectWriteRechecksAndReceipts(t *testing.T) {
 		_, err = b.s.MutateRequest(t.Context(), dev, devKey, start)
 		assertStoreErrCode(t, err, "conflict")
 	}
+}
+
+func assertAcceptEpicResearchRollbackOnReceiptFault(t *testing.T, b *reviewStoreBoard, sha string) {
+	t.Helper()
+	goalID, propIn := newEpicBrief(t, b)
+	mustEnqueueEpicResearch(t, b.s, goalID, "", sampleResearchInput(b.projectID, "/test-review", sha, 0))
+	claimed := mustClaimResearchWork(t, b.s, b.projectID, ProjectWorkClaimOptions{MaxConcurrent: 2, IncludeResearch: true}, goalID)
+	if err := b.s.StartEpicResearchPrompt(t.Context(), claimed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.db.ExecContext(t.Context(),
+		`CREATE TRIGGER fail_research_receipt BEFORE INSERT ON mutation_receipts
+ WHEN NEW.path='research' BEGIN SELECT raise(ABORT,'receipt fault'); END`); err != nil {
+		t.Fatal(err)
+	}
+	turn := EpicResearchTurn{
+		ProjectID: b.projectID, GoalID: goalID, TurnID: claimed.AttemptID,
+		BaseSHA: sha, ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID, Binding: claimed.Binding,
+	}
+	if _, err := b.s.AcceptEpicResearch(t.Context(), turn, researchFixture{checked: turn, proposal: propIn}); err == nil || !strings.Contains(err.Error(), "receipt fault") {
+		t.Fatalf("expected receipt fault rollback, got %v", err)
+	}
+	if _, err := b.s.db.ExecContext(t.Context(), "DROP TRIGGER fail_research_receipt"); err != nil {
+		t.Fatal(err)
+	}
+	view, err := b.s.ReadEpicGoal(t.Context(), b.projectID, goalID)
+	if err != nil || view.Goal.CurrentVersion != 0 || len(view.Versions) != 0 ||
+		view.Research == nil || view.Research.State != domain.EpicResearchRunning {
+		t.Fatalf("partial commit after receipt failure: %+v err=%v", view, err)
+	}
+	if err := b.s.FinishEpicResearch(t.Context(), claimed, domain.BackgroundOperationRunning, domain.BackgroundOperationFailed, "cleanup"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertAcceptEpicResearchRejectsStaleAndWrongClaim(t *testing.T, b *reviewStoreBoard, sha string) {
+	t.Helper()
+	goalID, propIn := newEpicBrief(t, b)
+	mustEnqueueEpicResearch(t, b.s, goalID, "", sampleResearchInput(b.projectID, "/test-review", sha, 0))
+	claimed := mustClaimResearchWork(t, b.s, b.projectID, ProjectWorkClaimOptions{MaxConcurrent: 2, IncludeResearch: true}, goalID)
+	if err := b.s.StartEpicResearchPrompt(t.Context(), claimed); err != nil {
+		t.Fatal(err)
+	}
+	// Wrong claim must fail without creating a version.
+	wrongClaimTurn := EpicResearchTurn{
+		ProjectID: b.projectID, GoalID: goalID, TurnID: claimed.AttemptID,
+		BaseSHA: sha, ExpectedVersion: 0, Claim: uuid.NewV4().String(), DecisionID: claimed.DecisionID, Binding: claimed.Binding,
+	}
+	if _, err := b.s.AcceptEpicResearch(t.Context(), wrongClaimTurn, researchFixture{checked: wrongClaimTurn, proposal: propIn}); !errors.Is(err, ErrBackgroundOperationStateMismatch) {
+		t.Fatalf("expected mismatch on wrong claim, got %v", err)
+	}
+	// Concurrent manual proposal makes the running research stale before acceptance.
+	mustReviseEpicGoal(t, b.s, domain.RequestOwner, goalID, propIn)
+	liveTurn := EpicResearchTurn{
+		ProjectID: b.projectID, GoalID: goalID, TurnID: claimed.AttemptID,
+		BaseSHA: sha, ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID, Binding: claimed.Binding,
+	}
+	var staleErr *EpicResearchStaleError
+	_, err := b.s.AcceptEpicResearch(t.Context(), liveTurn, researchFixture{checked: liveTurn, proposal: propIn})
+	if !errors.As(err, &staleErr) || staleErr.State != domain.BackgroundOperationSuperseded || staleErr.ReasonCode != "goal_version_changed" {
+		t.Fatalf("expected stale version error, got %v", err)
+	}
+	view, err := b.s.ReadEpicGoal(t.Context(), b.projectID, goalID)
+	if err != nil || view.Goal.CurrentVersion != 1 || view.Versions[0].CreatedBy != domain.RequestOwner {
+		t.Fatalf("manual version overwritten by stale research: %+v err=%v", view, err)
+	}
+}
+
+// TestAcceptEpicResearchAtomicCompletionReceiptIsolationAndRollback verifies
+// that a client reusing the visible attempt_id as its own Idempotency-Key
+// cannot block AcceptEpicResearch, that version + receipt + attempt completion
+// commit atomically, and that receipt faults, claim mismatches, or concurrent
+// manual revisions roll back without creating a version.
+func TestAcceptEpicResearchAtomicCompletionReceiptIsolationAndRollback(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	sha := strings.Repeat("a", 40)
+
+	goalID, propIn := newEpicBrief(t, b)
+	_, att := mustEnqueueEpicResearch(t, b.s, goalID, "", sampleResearchInput(b.projectID, "/test-review", sha, 0))
+
+	// A client observes att.AttemptID in show and reuses that exact UUID as an
+	// idempotency key on an unrelated mutation before research finishes.
+	if _, err := b.s.RequestEpicGoal(t.Context(), domain.RequestOwner, att.AttemptID, RequestEpicGoalInput{
+		ProjectID: b.projectID, Brief: "Unrelated client goal reusing attempt_id key",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed := mustClaimResearchWork(t, b.s, b.projectID, ProjectWorkClaimOptions{MaxConcurrent: 2, IncludeResearch: true}, goalID)
+	if err := b.s.StartEpicResearchPrompt(t.Context(), claimed); err != nil {
+		t.Fatal(err)
+	}
+	turn := EpicResearchTurn{
+		ProjectID: b.projectID, GoalID: goalID, TurnID: claimed.AttemptID,
+		BaseSHA: sha, ExpectedVersion: 0, Claim: claimed.Claim, DecisionID: claimed.DecisionID, Binding: claimed.Binding,
+	}
+	res1, err := b.s.AcceptEpicResearch(t.Context(), turn, researchFixture{checked: turn, proposal: propIn})
+	if err != nil {
+		t.Fatalf("AcceptEpicResearch blocked by client key collision: %v", err)
+	}
+	// Replaying AcceptEpicResearch with the same turn returns the cached receipt without adding a second version.
+	res2, err := b.s.AcceptEpicResearch(t.Context(), turn, researchFixture{checked: turn, proposal: propIn})
+	if err != nil || string(res1.Body) != string(res2.Body) {
+		t.Fatalf("AcceptEpicResearch replay mismatch: err=%v", err)
+	}
+	view, err := b.s.ReadEpicGoal(t.Context(), b.projectID, goalID)
+	if err != nil || view.Goal.CurrentVersion != 1 || len(view.Versions) != 1 ||
+		view.Versions[0].ResearchTurnID != att.AttemptID || view.Versions[0].ResearchBaseSHA != sha ||
+		view.Research == nil || view.Research.State != domain.EpicResearchProposed || view.Research.ProducedVersion != 1 {
+		t.Fatalf("unexpected atomic research result view: %+v err=%v", view, err)
+	}
+
+	assertAcceptEpicResearchRollbackOnReceiptFault(t, b, sha)
+	assertAcceptEpicResearchRejectsStaleAndWrongClaim(t, b, sha)
 }

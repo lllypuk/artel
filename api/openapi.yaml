@@ -1809,6 +1809,73 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/OverviewReport'}
         default: {$ref: '#/components/responses/Error'}
+  /v1/kanban/goals:
+    get:
+      operationId: getKanbanGoals
+      summary: Bounded owner-only Upstream kanban page of epic goals and delivery work status across active projects
+      parameters:
+        - name: project_id
+          in: query
+          required: false
+          schema: {$ref: '#/components/schemas/UUID'}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 200}
+        - name: after
+          in: query
+          required: false
+          schema: {type: string, pattern: '^[1-9][0-9]*$'}
+      responses:
+        '200':
+          description: Bounded Upstream kanban goals page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/KanbanGoalsReport'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/kanban/tasks:
+    get:
+      operationId: getKanbanTasks
+      summary: Bounded owner-only Downstream kanban page of cards and cardless requests across active projects
+      parameters:
+        - name: project_id
+          in: query
+          required: false
+          schema: {$ref: '#/components/schemas/UUID'}
+        - name: goal_id
+          in: query
+          required: false
+          schema: {$ref: '#/components/schemas/UUID'}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 200}
+        - name: after
+          in: query
+          required: false
+          schema: {type: string, pattern: '^[12]:[1-9][0-9]*:[0-9]+$'}
+      responses:
+        '200':
+          description: Bounded Downstream kanban tasks page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/KanbanTasksReport'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/kanban/requests/{id}/files:
+    parameters: [{$ref: '#/components/parameters/ID'}]
+    get:
+      operationId: getKanbanRequestFiles
+      summary: Bounded owner-only read-only snapshot of safe changed relative paths in one active request worktree
+      responses:
+        '200':
+          description: Sanitized worktree changed-path snapshot or structured unavailability notice
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/KanbanRequestFilesSnapshot'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/projects:
     get:
       operationId: listProjects
@@ -2006,6 +2073,28 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/EpicDecision'}
+        default: {$ref: '#/components/responses/Error'}
+  /acp/v1/projects/{project}/epic-goals/{goal}/research:
+    parameters:
+      - {$ref: "#/components/parameters/StatsProjectID"}
+      - {name: goal, in: path, required: true, schema: {$ref: "#/components/schemas/UUID"}}
+    post:
+      operationId: enqueueEpicResearch
+      description: Queue one isolated read-only coordinator research attempt against a managed goal brief without starting implementation. Use expected_version 0 for the initial proposal or the current version after changes_requested.
+      security: [{owner: []}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EpicResearchRequest'}
+      responses:
+        '200':
+          description: Queued attempt or original idempotency receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EpicResearchAttempt'}
         default: {$ref: '#/components/responses/Error'}
   /acp/v1/projects/{project}/delivery-groups:
     parameters: [{$ref: '#/components/parameters/StatsProjectID'}]
@@ -3015,6 +3104,30 @@ components:
         request_id: {$ref: '#/components/schemas/UUID'}
         version: {type: integer, format: int64, minimum: 1}
         goal_version: {type: integer, format: int64, minimum: 1}
+    EpicResearchRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: {type: integer, format: int64, minimum: 0}
+    EpicResearchAttempt:
+      type: object
+      additionalProperties: false
+      required: [attempt_id, goal_id, project_id, state, expected_version, base_sha, created_at, updated_at]
+      properties:
+        attempt_id: {$ref: '#/components/schemas/UUID'}
+        goal_id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        state: {type: string, enum: [queued, setup, running, proposed, failed, superseded, unknown]}
+        expected_version: {type: integer, format: int64, minimum: 0}
+        decision_id: {$ref: '#/components/schemas/UUID'}
+        base_sha: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        reason_code: {type: string}
+        produced_version: {type: integer, format: int64, minimum: 1}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
     EpicGoalView:
       type: object
       additionalProperties: false
@@ -3022,6 +3135,7 @@ components:
       properties:
         next_after: {type: string, description: Opaque cursor for the next page. Omitted on the last page.}
         goal: {$ref: '#/components/schemas/EpicGoal'}
+        research: {$ref: '#/components/schemas/EpicResearchAttempt'}
         versions: {type: array, items: {$ref: '#/components/schemas/EpicGoalVersion'}}
         decisions: {type: array, items: {$ref: '#/components/schemas/EpicDecision'}}
         requests: {type: array, items: {$ref: '#/components/schemas/EpicGoalLink'}}
@@ -6182,8 +6296,9 @@ components:
       type: object
       nullable: true
       additionalProperties: false
-      required: [participant, role, card_id, card_title, card_stage, turn_phase, adapter, configured_model, elapsed_ms]
+      required: [claim_id, participant, role, card_id, card_title, card_stage, turn_phase, adapter, configured_model, elapsed_ms]
       properties:
+        claim_id: {type: string, minLength: 1}
         participant: {type: string, minLength: 1}
         role: {type: string, enum: [coordinator, developer]}
         card_id: {type: string, nullable: true}
@@ -6193,6 +6308,16 @@ components:
         adapter: {type: string, nullable: true}
         configured_model: {type: string, nullable: true}
         elapsed_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+        last_activity: {$ref: '#/components/schemas/OverviewActivity'}
+    OverviewActivity:
+      type: object
+      additionalProperties: false
+      required: [kind, status, observed_at, age_ms]
+      properties:
+        kind: {type: string, enum: [read, edit, delete, move, search, execute, fetch]}
+        status: {type: string, enum: [pending, in_progress, completed, failed]}
+        observed_at: {type: string, format: date-time}
+        age_ms: {type: integer, format: int64, minimum: 0}
     OverviewQueued:
       type: object
       nullable: true
@@ -6336,3 +6461,246 @@ components:
         open_next_after: {type: string, pattern: '^[123]:[1-9][0-9]*$'}
         question_next_after: {type: integer, format: int64, minimum: 1}
         done_truncated: {type: boolean}
+    KanbanProject:
+      type: object
+      additionalProperties: false
+      required: [id, name, review_mode]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        name: {type: string, minLength: 1}
+        review_mode: {$ref: '#/components/schemas/ProjectReviewMode'}
+    KanbanGoalResearch:
+      type: object
+      additionalProperties: false
+      required: [attempt_id, state, expected_version, base_sha, current, created_at, updated_at]
+      properties:
+        attempt_id: {$ref: '#/components/schemas/UUID'}
+        state: {type: string, enum: [queued, setup, running, proposed, failed, superseded, unknown]}
+        expected_version: {type: integer, format: int64, minimum: 0}
+        decision_id: {$ref: '#/components/schemas/UUID'}
+        base_sha: {type: string, minLength: 1}
+        reason_code: {type: string}
+        produced_version: {type: integer, format: int64, minimum: 1}
+        current: {type: boolean}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
+    KanbanGoalWork:
+      type: object
+      additionalProperties: false
+      required: [delivery_item_key, delivery_item_title, request_id, request_state, effective_version, result_version, suspended, result_fresh, closed_external, unfinished_dependencies, cards_total, cards_done, open_questions, active_blockers, has_active_review]
+      properties:
+        delivery_item_key: {type: string, minLength: 1}
+        delivery_item_title: {type: string}
+        request_id: {type: string, format: uuid, nullable: true}
+        request_state: {type: string, nullable: true}
+        effective_version: {type: integer, format: int64, minimum: 0}
+        result_version: {type: integer, format: int64, minimum: 0}
+        suspended: {type: boolean}
+        result_fresh: {type: boolean}
+        closed_external: {type: boolean}
+        wait_reason: {type: string}
+        unfinished_dependencies:
+          type: array
+          items: {type: string, minLength: 1}
+        cards_total: {type: integer, minimum: 0}
+        cards_done: {type: integer, minimum: 0}
+        open_questions: {type: integer, minimum: 0}
+        active_blockers: {type: integer, minimum: 0}
+        has_active_review: {type: boolean}
+        running: {$ref: '#/components/schemas/OverviewRunning'}
+    KanbanGoalWorksSummary:
+      type: object
+      additionalProperties: false
+      required: [scope_total, linked_total, fresh_done, stale_done, closed_external, in_progress, todo, suspended, waiting_dependencies, blocked, open_questions, all_works_completed, acceptance_confirmed]
+      properties:
+        scope_total: {type: integer, minimum: 0}
+        linked_total: {type: integer, minimum: 0}
+        fresh_done: {type: integer, minimum: 0}
+        stale_done: {type: integer, minimum: 0}
+        closed_external: {type: integer, minimum: 0}
+        in_progress: {type: integer, minimum: 0}
+        todo: {type: integer, minimum: 0}
+        suspended: {type: integer, minimum: 0}
+        waiting_dependencies: {type: integer, minimum: 0}
+        blocked: {type: integer, minimum: 0}
+        open_questions: {type: integer, minimum: 0}
+        all_works_completed: {type: boolean}
+        acceptance_confirmed: {type: boolean}
+    KanbanGoalItem:
+      type: object
+      additionalProperties: false
+      required: [id, project_id, project_name, managed, title, stage, current_version, approved_version, current_decision, works_summary, works, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        project_name: {type: string}
+        managed: {type: boolean}
+        title: {type: string}
+        brief: {type: string}
+        epic_key: {type: string}
+        stage: {type: string, enum: [idea, research, awaiting_decision, changes_requested, deferred, rejected, in_progress, works_completed]}
+        completion_notice: {type: string}
+        current_version: {type: integer, format: int64, minimum: 0}
+        approved_version: {type: integer, format: int64, minimum: 0}
+        current_decision: {type: string, enum: [approved, deferred, rejected, changes_requested, null], nullable: true}
+        current_decision_id: {$ref: '#/components/schemas/UUID'}
+        current_decision_at: {type: string, format: date-time}
+        current_decision_comment: {type: string}
+        research: {$ref: '#/components/schemas/KanbanGoalResearch'}
+        works_summary: {$ref: '#/components/schemas/KanbanGoalWorksSummary'}
+        works:
+          type: array
+          items: {$ref: '#/components/schemas/KanbanGoalWork'}
+        created_at: {type: string, format: date-time}
+    KanbanGoalsReport:
+      type: object
+      additionalProperties: false
+      required: [as_of, projects, goals, truncated]
+      properties:
+        as_of: {type: string, format: date-time}
+        projects:
+          type: array
+          items: {$ref: '#/components/schemas/KanbanProject'}
+        goals:
+          type: array
+          items: {$ref: '#/components/schemas/KanbanGoalItem'}
+        truncated: {type: boolean}
+        next_after: {type: string, pattern: '^[1-9][0-9]*$'}
+    KanbanCardDependency:
+      type: object
+      additionalProperties: false
+      required: [card_id, card_stage, satisfied]
+      properties:
+        card_id: {type: string, minLength: 1}
+        card_title: {type: string}
+        card_stage: {type: string, minLength: 1}
+        satisfied: {type: boolean}
+    KanbanEpicDependency:
+      type: object
+      additionalProperties: false
+      required: [delivery_item_key, request_id, request_state, effective_version, result_version, satisfied]
+      properties:
+        delivery_item_key: {type: string, minLength: 1}
+        delivery_item_title: {type: string}
+        request_id: {type: string, format: uuid, nullable: true}
+        request_state: {type: string, nullable: true}
+        effective_version: {type: integer, format: int64, minimum: 0}
+        result_version: {type: integer, format: int64, minimum: 0}
+        satisfied: {type: boolean}
+    KanbanQueued:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [participant, role, card_id, card_title, card_stage, queue_reason, setup_retry_count]
+      properties:
+        participant: {type: string, minLength: 1}
+        role: {type: string, enum: [coordinator, developer]}
+        card_id: {type: string, nullable: true}
+        card_title: {type: string, nullable: true}
+        card_stage: {type: string, nullable: true}
+        queue_reason: {type: string, minLength: 1}
+        setup_retry_count: {type: integer, minimum: 0}
+        retry_after: {type: string, format: date-time, nullable: true}
+    KanbanBlocker:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [participant, role, card_id, card_title, block_source, blocker_kind, outcome, failure_kind, stop_reason, turn_phase, adapter, configured_model, review, blocked_since, elapsed_ms]
+      properties:
+        participant: {type: string, minLength: 1}
+        role: {type: string, enum: [coordinator, developer]}
+        card_id: {type: string, nullable: true}
+        card_title: {type: string, nullable: true}
+        block_source: {type: string, enum: [acp, review]}
+        blocker_kind: {type: string, minLength: 1}
+        outcome: {type: string, nullable: true}
+        failure_kind: {type: string, nullable: true}
+        stop_reason: {type: string, nullable: true}
+        turn_phase: {type: string, nullable: true}
+        adapter: {type: string, nullable: true}
+        configured_model: {type: string, nullable: true}
+        review: {$ref: '#/components/schemas/OverviewReview'}
+        blocked_since: {type: string, format: date-time, nullable: true}
+        elapsed_ms: {type: integer, format: int64, nullable: true, minimum: 0}
+    KanbanTaskItem:
+      type: object
+      additionalProperties: false
+      required: [id, kind, project_id, project_name, request_id, request_goal, request_state, goal_id, goal_title, goal_current_version, effective_goal_version, delivery_item_key, delivery_item_title, card_id, card_title, card_stage, card_version, title, board_stage, stage_detail, closed_external, unknown_stage, in_consultation, version_suspended, card_dependencies, epic_dependencies, running, queued, blocked, request_blocked, active_review, latest_review, open_questions, created_at]
+      properties:
+        id: {type: string, minLength: 1}
+        kind: {type: string, enum: [card, request]}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        project_name: {type: string}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        request_goal: {type: string}
+        request_state: {type: string}
+        goal_id: {type: string, format: uuid, nullable: true}
+        goal_title: {type: string, nullable: true}
+        goal_current_version: {type: integer, format: int64, minimum: 0}
+        effective_goal_version: {type: integer, format: int64, minimum: 0}
+        delivery_item_key: {type: string, nullable: true}
+        delivery_item_title: {type: string, nullable: true}
+        card_id: {type: string, nullable: true}
+        card_title: {type: string, nullable: true}
+        card_stage: {type: string, nullable: true}
+        card_version: {type: integer, format: int64, minimum: 0}
+        title: {type: string}
+        board_stage: {type: string, enum: [waiting, development, review, testing, delivery, done, closed_external, unknown]}
+        stage_detail: {type: string, minLength: 1}
+        closed_external: {type: boolean}
+        unknown_stage: {type: boolean}
+        in_consultation: {type: boolean}
+        version_suspended: {type: boolean}
+        wait_reason: {type: string}
+        card_dependencies:
+          type: array
+          items: {$ref: '#/components/schemas/KanbanCardDependency'}
+        epic_dependencies:
+          type: array
+          items: {$ref: '#/components/schemas/KanbanEpicDependency'}
+        running: {$ref: '#/components/schemas/OverviewRunning'}
+        request_running: {$ref: '#/components/schemas/OverviewRunning'}
+        queued: {$ref: '#/components/schemas/KanbanQueued'}
+        blocked: {$ref: '#/components/schemas/KanbanBlocker'}
+        request_blocked: {type: boolean}
+        request_blocker: {$ref: '#/components/schemas/KanbanBlocker'}
+        active_review: {$ref: '#/components/schemas/OverviewReview'}
+        latest_review: {$ref: '#/components/schemas/OverviewReview'}
+        open_questions: {type: integer, minimum: 0}
+        created_at: {type: string, format: date-time}
+    KanbanTasksReport:
+      type: object
+      additionalProperties: false
+      required: [as_of, projects, tasks, truncated]
+      properties:
+        as_of: {type: string, format: date-time}
+        projects:
+          type: array
+          items: {$ref: '#/components/schemas/KanbanProject'}
+        tasks:
+          type: array
+          items: {$ref: '#/components/schemas/KanbanTaskItem'}
+        truncated: {type: boolean}
+        next_after: {type: string, pattern: '^[12]:[1-9][0-9]*:[0-9]+$'}
+    KanbanRequestFilesSnapshot:
+      type: object
+      additionalProperties: false
+      required: [observed_at, project_id, request_id, available, incomplete, truncated, hidden, files]
+      properties:
+        observed_at: {type: string, format: date-time}
+        project_id: {$ref: '#/components/schemas/UUID'}
+        request_id: {$ref: '#/components/schemas/UUID'}
+        base_revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        head_revision: {type: string, pattern: '^[0-9a-f]{40}([0-9a-f]{24})?$'}
+        available: {type: boolean}
+        unavailable_reason:
+          type: string
+          enum: [project_archived, request_not_active, workspace_not_ready, binding_changed, workspace_invalid, timeout, output_limit_exceeded, inspection_failed]
+        incomplete: {type: boolean}
+        truncated: {type: boolean}
+        hidden: {type: boolean}
+        files:
+          type: array
+          items: {type: string, minLength: 1}

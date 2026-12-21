@@ -22,7 +22,7 @@ const (
 	defaultRefresh    = 2 * time.Second
 	minRefresh        = 100 * time.Millisecond
 	maxRefresh        = 60 * time.Second
-	arteltuiVersion   = "arteltui 0.1.0-dev"
+	arteltuiVersion   = "arteltui 0.1.0"
 	arteltuiUsageText = `Использование: arteltui [--endpoint URL] [--token-file PATH] [--refresh DURATION] | --help | --version
 
 Общий TUI-обзор всех проектов одного локального arteld (только наблюдение по HTTP).

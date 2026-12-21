@@ -51,6 +51,70 @@ type Option struct {
 	Value string `json:"value"`
 }
 
+type ResearchMode string
+
+const (
+	ResearchNative   ResearchMode = "native"
+	ResearchLandlock ResearchMode = "landlock"
+)
+
+// ResearchConfig is private owner configuration, independent of task inputs.
+// Native delegates enforcement to the expressly trusted adapter.
+type ResearchConfig struct {
+	Mode           ResearchMode `json:"mode,omitempty"`
+	TrustedAdapter bool         `json:"trusted_adapter,omitempty"`
+	Profile        *Profile     `json:"profile,omitempty"`
+	SandboxOption  *Option      `json:"sandbox_option,omitempty"`
+	PolicyFile     string       `json:"policy_file,omitempty"`
+}
+
+func (r *ResearchConfig) EffectiveMode() ResearchMode {
+	if r == nil || r.Mode == "" {
+		return ResearchNative
+	}
+	return r.Mode
+}
+
+func (r *ResearchConfig) valid() bool {
+	if r == nil {
+		return true
+	}
+	switch r.EffectiveMode() {
+	case ResearchLandlock:
+		return !r.TrustedAdapter && r.Profile == nil && r.SandboxOption == nil && r.PolicyFile == ""
+	case ResearchNative:
+		return r.ValidNative()
+	default:
+		return false
+	}
+}
+
+func (r *ResearchConfig) ValidNative() bool {
+	if r == nil || r.EffectiveMode() != ResearchNative || !r.TrustedAdapter || r.Profile == nil ||
+		!r.Profile.valid() || r.Profile.PlanningSkill != nil || r.Profile.Home == "/" ||
+		!validSandboxOption(*r.Profile, r.SandboxOption) || !absolute(r.PolicyFile) || r.PolicyFile == r.Profile.Home ||
+		!acpWithin(r.Profile.Home, r.PolicyFile) || strings.EqualFold(filepath.Base(r.PolicyFile), "auth.json") {
+		return false
+	}
+	return true
+}
+
+func validSandboxOption(p Profile, opt *Option) bool {
+	return opt != nil && opt.ID != "" && opt.ID != "model" && opt.Value != "" && !profileOptionConflict(p, opt.ID)
+}
+
+func profileOptionConflict(p Profile, id string) bool {
+	if p.Level != nil && p.Level.ID == id {
+		return true
+	}
+	for _, opt := range p.Options {
+		if opt.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 // PlanningSkill configures an optional role-scoped planning skill used only
 // during pre-implementation consultation turns.
 type PlanningSkill struct {
@@ -111,6 +175,7 @@ type Project struct {
 	Coordinator           Profile               `json:"coordinator"`
 	Developer             Profile               `json:"developer"`
 	Review                *ReviewConfig         `json:"review,omitempty"`
+	Research              *ResearchConfig       `json:"research,omitempty"`
 	DeliveryChecks        *DeliveryChecksConfig `json:"delivery_checks,omitempty"`
 	MaxConcurrentRequests int                   `json:"max_concurrent_requests,omitempty"`
 }
@@ -131,6 +196,7 @@ type rawProject struct {
 	Coordinator           Profile                  `json:"coordinator"`
 	Developer             Profile                  `json:"developer"`
 	Review                *ReviewConfig            `json:"review,omitempty"`
+	Research              *ResearchConfig          `json:"research,omitempty"`
 	DeliveryChecks        *rawDeliveryChecksConfig `json:"delivery_checks,omitempty"`
 	MaxConcurrentRequests json.RawMessage          `json:"max_concurrent_requests,omitempty"`
 }
@@ -419,6 +485,9 @@ func ReadConfig(path string) (Config, error) {
 		if err != nil || parsed.String() != id || !rp.Coordinator.valid() || !rp.Developer.valid() || !rp.Review.normalizeAndValidate() {
 			return c, errors.New("invalid ACP project ID or role profile")
 		}
+		if !rp.Research.valid() {
+			return c, errors.New("invalid ACP research configuration")
+		}
 		limit, err := parseMaxConcurrentRequests(rp.MaxConcurrentRequests)
 		if err != nil {
 			return c, err
@@ -431,9 +500,36 @@ func ReadConfig(path string) (Config, error) {
 			Coordinator:           rp.Coordinator,
 			Developer:             rp.Developer,
 			Review:                rp.Review,
+			Research:              rp.Research,
 			DeliveryChecks:        deliveryChecks,
 			MaxConcurrentRequests: limit,
 		}
 	}
-	return c, nil
+	return c, validateResearchHomes(c.Projects)
+}
+
+func validateResearchHomes(projects map[string]Project) error {
+	for id, p := range projects {
+		if p.Research == nil || p.Research.Profile == nil {
+			continue
+		}
+		home := p.Research.Profile.Home
+		for otherID, other := range projects {
+			if overlapsAnyPath(home, otherResearchPrivateRoots(id != otherID, other)) {
+				return errors.New("ACP research HOME overlaps another configured private path")
+			}
+		}
+	}
+	return nil
+}
+
+func otherResearchPrivateRoots(includeResearch bool, p Project) []string {
+	roots := []string{p.Coordinator.Home, p.Developer.Home}
+	if p.Review != nil {
+		roots = append(roots, p.Review.Home, p.Review.ConfigDir)
+	}
+	if includeResearch && p.Research != nil && p.Research.Profile != nil {
+		roots = append(roots, p.Research.Profile.Home)
+	}
+	return roots
 }

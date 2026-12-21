@@ -6,11 +6,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 func TestMain(m *testing.M) {
@@ -34,6 +37,50 @@ func fixtureTurn(t *testing.T, mode, participant string) Turn {
 		profile.Level = &Level{ID: "reasoning_effort", Value: "high"}
 	}
 	return Turn{Profile: profile, Workspace: t.TempDir(), Participant: participant, Prompt: "local fixture", Artelctl: "/usr/bin/artelctl"}
+}
+
+func TestPromptActivityFiltersWireUpdatesAndPreservesUsage(t *testing.T) {
+	want := []domain.ACPActivity{
+		{Kind: "execute", Status: "in_progress"},
+		{Kind: "execute", Status: "completed"},
+		{Kind: "read", Status: "in_progress"},
+		{Kind: "read", Status: "failed"},
+	}
+	for _, mode := range []string{"activity", "activity-silent"} {
+		t.Run(mode, func(t *testing.T) {
+			turn := fixtureTurn(t, mode, "developer")
+			turn.PreviousSession = "developer-fixture-reused"
+			var facts []domain.ACPActivity
+			beforePrompt := false
+			turn.BeforePrompt = func(sessionID string, _ SessionInfo) error {
+				beforePrompt = true
+				if sessionID != turn.PreviousSession {
+					t.Fatal("fixture did not reuse its session")
+				}
+				return nil
+			}
+			turn.OnActivity = func(a domain.ACPActivity) {
+				if !beforePrompt {
+					t.Fatal("activity was observed before the prompt started")
+				}
+				facts = append(facts, a)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			obs, err := Run(ctx, turn)
+			expected := want
+			if mode == "activity-silent" {
+				expected = nil
+			}
+			if err != nil || !obs.PromptFinished || !slices.Equal(facts, expected) {
+				t.Fatalf("unexpected observation %+v, facts %+v, error %v", obs, facts, err)
+			}
+			if obs.SessionCost == nil || obs.SessionCost.Amount != 0.27 ||
+				(mode == "activity" && (obs.PrePromptSessionCost == nil || obs.PrePromptSessionCost.Amount != 0.12)) {
+				t.Fatalf("lost session cost: %+v", obs)
+			}
+		})
+	}
 }
 
 func TestProfileSelectionBeforeTurn(t *testing.T) {

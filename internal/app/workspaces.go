@@ -60,6 +60,168 @@ func GrantDirectory(dataDir, instance string) string {
 // behind another operation on the same project.
 const WorkspaceTimeout = 90 * time.Second
 
+// WorkspaceActivityTimeout bounds on-demand read-only worktree path snapshots
+// so slow or wedged Git state never stalls the owner API or TUI.
+const WorkspaceActivityTimeout = worktree.DefaultActivityTimeout
+
+// RequestWorkspaceFilesSnapshot is the owner-safe read-only snapshot of changed
+// repository-relative paths in one active request's verified worktree.
+type RequestWorkspaceFilesSnapshot struct {
+	ObservedAt        string   `json:"observed_at"`
+	ProjectID         string   `json:"project_id"`
+	RequestID         string   `json:"request_id"`
+	BaseRevision      string   `json:"base_revision,omitempty"`
+	HeadRevision      string   `json:"head_revision,omitempty"`
+	Available         bool     `json:"available"`
+	UnavailableReason string   `json:"unavailable_reason,omitempty"`
+	Incomplete        bool     `json:"incomplete"`
+	Truncated         bool     `json:"truncated"`
+	Hidden            bool     `json:"hidden"`
+	Files             []string `json:"files"`
+}
+
+type activeWorkspaceBinding struct {
+	req   domain.Request
+	proj  domain.Project
+	ws    store.RequestWorkspace
+	hasWS bool
+}
+
+func unavailableRequestFilesSnapshot(now time.Time, projectID, requestID, reason string) RequestWorkspaceFilesSnapshot {
+	return RequestWorkspaceFilesSnapshot{
+		ObservedAt:        now.UTC().Format(time.RFC3339Nano),
+		ProjectID:         projectID,
+		RequestID:         requestID,
+		Available:         false,
+		UnavailableReason: reason,
+		Files:             []string{},
+	}
+}
+
+func (w *RequestWorkspaces) loadActiveWorkspaceBinding(ctx context.Context, requestID string) (activeWorkspaceBinding, string, error) {
+	val, err := w.store.ReadRequest(ctx, store.RequestTarget{
+		Actor:     domain.RequestOwner,
+		Action:    "show",
+		RequestID: requestID,
+	}, store.RequestQuery{})
+	if err != nil {
+		return activeWorkspaceBinding{}, "", err
+	}
+	req, ok := val.(domain.Request)
+	if !ok {
+		return activeWorkspaceBinding{}, "", errors.New("unexpected request record")
+	}
+	proj, projFound, err := w.store.Project(ctx, req.ProjectID)
+	if err != nil {
+		return activeWorkspaceBinding{}, "", err
+	}
+	ws, hasWS, err := w.store.RequestWorkspace(ctx, requestID)
+	if err != nil {
+		return activeWorkspaceBinding{}, "", err
+	}
+	out := activeWorkspaceBinding{req: req, proj: proj, ws: ws, hasWS: hasWS}
+	if !projFound || proj.Archived {
+		return out, "project_archived", nil
+	}
+	if req.State != "in_progress" {
+		return out, "request_not_active", nil
+	}
+	if !hasWS || ws.State != store.RequestWorkspaceReady {
+		return out, "workspace_not_ready", nil
+	}
+	if ws.ProjectRoot != proj.RootPath {
+		return out, "binding_changed", nil
+	}
+	return out, "", nil
+}
+
+func mapActivityUnavailableReason(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "timeout"
+	case errors.Is(err, worktree.ErrActivityOutputLimit):
+		return "output_limit_exceeded"
+	case errors.Is(err, worktree.ErrWorkspaceNotReady):
+		return "workspace_not_ready"
+	case errors.Is(err, worktree.ErrRepositoryMismatch):
+		return "binding_changed"
+	case errors.Is(err, worktree.ErrUnsafeGitFilter),
+		errors.Is(err, worktree.ErrWorkspaceLost),
+		errors.Is(err, worktree.ErrWorkspaceReplaced),
+		errors.Is(err, worktree.ErrBranchMismatch),
+		errors.Is(err, worktree.ErrAncestryViolation),
+		errors.Is(err, worktree.ErrUnsafePath),
+		errors.Is(err, worktree.ErrInvalidRepository),
+		errors.Is(err, worktree.ErrWorkspaceAmbiguous):
+		return "workspace_invalid"
+	default:
+		return "inspection_failed"
+	}
+}
+
+// ObserveRequestFiles returns a bounded, sanitized read-only snapshot of changed
+// paths for one active request without waiting on the per-project mutation lock
+// or running Git inside a SQLite transaction.
+func (w *RequestWorkspaces) ObserveRequestFiles(ctx context.Context, requestID string) (RequestWorkspaceFilesSnapshot, error) {
+	return w.observeRequestFilesWithOptions(ctx, requestID, worktree.ActivityOptions{
+		Timeout:  WorkspaceActivityTimeout,
+		MaxPaths: worktree.DefaultActivityMaxPaths,
+		MaxBytes: worktree.DefaultActivityMaxBytes,
+	})
+}
+
+func (w *RequestWorkspaces) observeRequestFilesWithOptions(
+	ctx context.Context,
+	requestID string,
+	opts worktree.ActivityOptions,
+) (RequestWorkspaceFilesSnapshot, error) {
+	now := time.Now().UTC()
+	before, reason, err := w.loadActiveWorkspaceBinding(ctx, requestID)
+	if err != nil {
+		return RequestWorkspaceFilesSnapshot{}, err
+	}
+	if reason != "" {
+		return unavailableRequestFilesSnapshot(now, before.req.ProjectID, before.req.ID, reason), nil
+	}
+	act, err := w.manager.ObserveActivity(ctx, before.ws, opts)
+	if err != nil {
+		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, mapActivityUnavailableReason(err)), nil
+	}
+	after, afterReason, err := w.loadActiveWorkspaceBinding(ctx, requestID)
+	if err != nil {
+		return RequestWorkspaceFilesSnapshot{}, err
+	}
+	if afterReason != "" {
+		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, afterReason), nil
+	}
+	if after.req.ProjectID != before.req.ProjectID || after.proj.RootPath != before.proj.RootPath ||
+		after.ws != before.ws || epicWorkBindingChanged(before.req.EpicWork, after.req.EpicWork) {
+		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, "binding_changed"), nil
+	}
+	return RequestWorkspaceFilesSnapshot{
+		ObservedAt:   act.ObservedAt,
+		ProjectID:    before.req.ProjectID,
+		RequestID:    before.req.ID,
+		BaseRevision: act.BaseRevision,
+		HeadRevision: act.HeadRevision,
+		Available:    true,
+		Incomplete:   act.Incomplete,
+		Truncated:    act.Truncated,
+		Hidden:       act.Hidden,
+		Files:        act.Files,
+	}, nil
+}
+
+func epicWorkBindingChanged(a, b *domain.EpicWork) bool {
+	if (a == nil) != (b == nil) {
+		return true
+	}
+	if a == nil {
+		return false
+	}
+	return a.GoalID != b.GoalID || a.Version != b.Version
+}
+
 func (w *RequestWorkspaces) lockPath(ctx context.Context, projectRoot string) (func(), error) {
 	w.mu.Lock()
 	slot := w.locks[projectRoot]
@@ -74,6 +236,22 @@ func (w *RequestWorkspaces) lockPath(ctx context.Context, projectRoot string) (f
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// LockProject serializes per-project Git workspace operations on projectRoot.
+func (w *RequestWorkspaces) LockProject(ctx context.Context, projectRoot string) (func(), error) {
+	return w.lockPath(ctx, projectRoot)
+}
+
+// InspectProject checks projectRoot's Git repository identity, committed HEAD,
+// and worktree constraints under the per-project lock without mutating Git state.
+func (w *RequestWorkspaces) InspectProject(ctx context.Context, projectRoot string) (worktree.ProjectInspection, error) {
+	unlock, err := w.lockPath(ctx, projectRoot)
+	if err != nil {
+		return worktree.ProjectInspection{}, err
+	}
+	defer unlock()
+	return w.manager.InspectProject(ctx, projectRoot), nil
 }
 
 // SetReviewPolicies sets per-project revmux policies loaded from trusted daemon config.

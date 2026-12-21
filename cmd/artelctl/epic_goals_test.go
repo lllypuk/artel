@@ -10,9 +10,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/api"
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -114,6 +119,9 @@ func TestEpicGoalsCLIUsageStreams(t *testing.T) {
 	for _, args := range [][]string{
 		{}, {"bogus"}, {"bogus", "--help"}, {"bogus", "--goal", uuid.NewV4().String(), "--project", uuid.NewV4().String()},
 		{"create", "--unknown"}, {"decide", "--expected-version", "not-a-number"},
+		{"research", "--project", uuid.NewV4().String(), "--goal", uuid.NewV4().String()},
+		{"research", "--project", uuid.NewV4().String(), "--goal", uuid.NewV4().String(), "--expected-version", "-1"},
+		{"research", "--project", uuid.NewV4().String(), "--goal", uuid.NewV4().String(), "--expected-version", "0", "--base-sha", strings.Repeat("a", 40)},
 	} {
 		var out, stderr bytes.Buffer
 		code := run(append([]string{"epic-goals"}, args...), &out, &stderr)
@@ -121,7 +129,7 @@ func TestEpicGoalsCLIUsageStreams(t *testing.T) {
 			t.Errorf("%v returned %d stdout=%q stderr=%q", args, code, out.String(), stderr.String())
 		}
 	}
-	for _, args := range [][]string{{"--help"}, {"-h"}, {"create", "--help"}, {"decide", "-h"}, {"propose", "--help"}, {"show", "--help"}} {
+	for _, args := range [][]string{{"--help"}, {"-h"}, {"create", "--help"}, {"decide", "-h"}, {"propose", "--help"}, {"research", "--help"}, {"show", "--help"}} {
 		var out, stderr bytes.Buffer
 		code := run(append([]string{"epic-goals"}, args...), &out, &stderr)
 		if code != 0 || out.Len() == 0 || stderr.Len() != 0 {
@@ -250,6 +258,120 @@ func TestEpicGoalsCLIStaticActorVersions(t *testing.T) {
 		}
 		if grant == dev && mustUnmarshalJSON[domain.RequestCard](t, receipt).Revision != newRev {
 			t.Fatal("wrong submission")
+		}
+	}
+}
+
+func (e *epicCLIEnv) restartDaemonForResearch(projectID string, acpLoaded bool, probe func() error) {
+	e.t.Helper()
+	e.stopDaemon()
+	s, err := store.Open(e.t.Context(), e.dbPath)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := s.RecoverACP(e.t.Context()); err != nil {
+		_ = s.Close()
+		e.t.Fatal(err)
+	}
+	instance, err := s.RequestInstance(e.t.Context())
+	if err != nil {
+		_ = s.Close()
+		e.t.Fatal(err)
+	}
+	paths := local.Paths{DataDir: filepath.Dir(e.dbPath), TokenFile: e.tokenPath}
+	var cfg acp.Config
+	if acpLoaded {
+		cfg = acp.Config{
+			Artelctl: "/usr/bin/true",
+			Projects: map[string]acp.Project{
+				projectID: {
+					Coordinator: acp.Profile{Command: []string{"/usr/bin/true"}, Home: e.t.TempDir(), Model: "coord-model"},
+					Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: e.t.TempDir(), Model: "dev-model"},
+					Research:    &acp.ResearchConfig{Mode: acp.ResearchLandlock},
+				},
+			},
+		}
+	}
+	readiness := app.NewProjectReadiness(s, paths, instance, acpLoaded, cfg)
+	workspaces := app.NewRequestWorkspaces(s, paths.DataDir, app.WorkspaceForbiddenRoots(paths, instance, cfg)...)
+	mux := api.New(e.t.Context(), s,
+		api.WithRequestWorkspaces(workspaces),
+		api.WithProjectReadiness(readiness),
+		api.WithResearchIsolationProbe(probe),
+	)
+	srv := httptest.NewServer(api.Protect(e.ownerToken, "", mux))
+	host := strings.TrimPrefix(srv.URL, "http://")
+	srv.Config.Handler = api.Protect(e.ownerToken, host, mux)
+	e.store = s
+	e.server = srv
+	e.endpoint = srv.URL
+}
+
+// TestEpicGoalsCLIResearchReplayRestartAndManualFallback verifies explicit
+// --expected-version 0 vs omitted flag, transport-loss retry key output,
+// replay after HEAD shift and restart without ACP/isolation, failure and
+// explicit retry with a new key, and intact manual 2A workflow without ACP.
+func TestEpicGoalsCLIResearchReplayRestartAndManualFallback(t *testing.T) {
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	e := newEpicCLIEnv(t)
+	proj := e.createProject("research-cli")
+	g := mustUnmarshalJSON[domain.EpicGoal](t, e.goalCommand(proj.ID, 0, "create", "--brief", "Pre-upgrade style goal brief"))
+
+	// Omitted --expected-version fails usage with exit 2; explicit 0 is distinct.
+	e.goalCommand(proj.ID, 2, "research", "--goal", g.ID)
+	// Without ACP config, research fails cleanly (exit 1) while manual 2A propose remains intact.
+	e.goalCommand(proj.ID, 1, "research", "--goal", g.ID, "--expected-version", "0")
+	manualGoal := mustUnmarshalJSON[domain.EpicGoal](t, e.goalCommand(proj.ID, 0, "create", "--brief", "Manual path without ACP"))
+	propFile := filepath.Join(e.home, "manual-prop.json")
+	if err := os.WriteFile(propFile, []byte(`{"expected_version":0,"goal":"Manual v1","boundaries":["local"],"criteria":[{"id":"c1","description":"d","required":true,"check":"ok"}],"delivery_scope":[{"key":"i1","title":"I1","criteria_ids":["c1"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.goalCommand(proj.ID, 0, "propose", "--goal", manualGoal.ID, "--file", propFile)
+
+	// Enable ACP coordinator + isolation and enqueue with transport-loss simulation.
+	e.restartDaemonForResearch(proj.ID, true, func() error { return nil })
+	key1 := uuid.NewV4().String()
+	args1 := []string{"research", "--goal", g.ID, "--expected-version", "0", "--request-id", key1}
+	receipt := e.loseEpicApproval(proj.ID, key1, args1)
+	firstAttempt := mustUnmarshalJSON[domain.EpicResearchAttempt](t, receipt)
+	if firstAttempt.State != domain.EpicResearchQueued || firstAttempt.ExpectedVersion != 0 || firstAttempt.BaseSHA == "" {
+		t.Fatalf("unexpected initial research receipt: %+v", firstAttempt)
+	}
+
+	// Advance HEAD and restart WITHOUT ACP and WITH unavailable isolation: exact replay must still succeed.
+	newSHA := commitCLIFile(t, proj.RootPath, "next.txt", "v2", "advance head")
+	e.restartDaemonForResearch(proj.ID, false, func() error { return acp.ErrIsolationUnavailable })
+	replayRaw := e.goalCommand(proj.ID, 0, args1...)
+	if strings.TrimSpace(replayRaw) != strings.TrimSpace(receipt) {
+		t.Fatalf("research replay changed receipt:\nwant: %s\ngot:  %s", receipt, replayRaw)
+	}
+	view := mustUnmarshalJSON[domain.EpicGoalView](t, e.goalCommand(proj.ID, 0, "show", "--goal", g.ID))
+	if view.Research == nil || view.Research.AttemptID != firstAttempt.AttemptID || view.Research.BaseSHA != firstAttempt.BaseSHA {
+		t.Fatalf("show view lost pinned research attempt: %+v", view.Research)
+	}
+
+	// Fail the previous attempt (reconcile without ACP -> failed), restore ACP, and retry with a new key.
+	if err := e.store.ReconcileUnservicedEpicResearch(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	e.restartDaemonForResearch(proj.ID, true, func() error { return nil })
+	key2 := uuid.NewV4().String()
+	retryRaw := e.goalCommand(proj.ID, 0, "research", "--goal", g.ID, "--expected-version", "0", "--request-id", key2)
+	secondAttempt := mustUnmarshalJSON[domain.EpicResearchAttempt](t, retryRaw)
+	if secondAttempt.AttemptID == firstAttempt.AttemptID || secondAttempt.BaseSHA != newSHA {
+		t.Fatalf("new key did not create fresh attempt at new HEAD %s: %+v", newSHA, secondAttempt)
+	}
+	// Agent credential file must never be permitted to enqueue or replay research.
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", filepath.Join(e.home, "agent.grant"))
+	e.goalCommand(proj.ID, 1, args1...)
+
+	// Research CLI client timeout matches WorkspaceTimeout + 10s (100s) like sibling workspace commands.
+	if got := epicGoalClientTimeout("research"); got != app.WorkspaceTimeout+10*time.Second {
+		t.Fatalf("epicGoalClientTimeout(research) = %v, want %v", got, app.WorkspaceTimeout+10*time.Second)
+	}
+	for _, other := range []string{"create", "propose", "show", "decide"} {
+		if got := epicGoalClientTimeout(other); got != projectDefaultClientTimeout {
+			t.Fatalf("epicGoalClientTimeout(%q) = %v, want %v", other, got, projectDefaultClientTimeout)
 		}
 	}
 }

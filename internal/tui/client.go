@@ -272,8 +272,18 @@ func (c *Client) RequestMetrics(ctx context.Context, requestID string) (store.Re
 	if !isCanonicalUUID(requestID) {
 		return rep, fmt.Errorf("%w: invalid request id", ErrUnavailable)
 	}
-	err := c.getJSON(ctx, "/v1/stats/requests/"+requestID, &rep)
-	return rep, err
+	payload := struct {
+		*store.RequestMetricsReport
+		Live *store.LiveMetrics `json:"live"`
+	}{RequestMetricsReport: &rep}
+	if err := c.getJSON(ctx, "/v1/stats/requests/"+requestID, &payload); err != nil {
+		return rep, err
+	}
+	if payload.Live == nil {
+		return rep, fmt.Errorf("%w: missing live request metrics", ErrUnavailable)
+	}
+	rep.Live = *payload.Live
+	return rep, nil
 }
 
 type requestMetricsFetchResult struct {
@@ -834,6 +844,171 @@ func (c *Client) boundedEventTail(ctx context.Context) (instanceID string, tailS
 		after = page.NextAfter
 	}
 	return instanceID, after, false, nil
+}
+
+// KanbanGoalsFetchParams controls bounded pagination and project filtering for GET /v1/kanban/goals.
+type KanbanGoalsFetchParams struct {
+	ProjectID string
+	Limit     int
+	After     string
+}
+
+// KanbanTasksFetchParams controls bounded pagination and filtering for GET /v1/kanban/tasks.
+type KanbanTasksFetchParams struct {
+	ProjectID string
+	GoalID    string
+	Limit     int
+	After     string
+}
+
+// RequestFilesSnapshot mirrors the read-only GET /v1/kanban/requests/{id}/files payload.
+type RequestFilesSnapshot struct {
+	ObservedAt        string   `json:"observed_at"`
+	ProjectID         string   `json:"project_id"`
+	RequestID         string   `json:"request_id"`
+	BaseRevision      string   `json:"base_revision,omitempty"`
+	HeadRevision      string   `json:"head_revision,omitempty"`
+	Available         bool     `json:"available"`
+	UnavailableReason string   `json:"unavailable_reason,omitempty"`
+	Incomplete        bool     `json:"incomplete"`
+	Truncated         bool     `json:"truncated"`
+	Hidden            bool     `json:"hidden"`
+	Files             []string `json:"files"`
+}
+
+type kanbanGoalsPage struct {
+	store.KanbanGoalsReport
+	Truncated *bool `json:"truncated"`
+}
+
+func (p kanbanGoalsPage) report() (store.KanbanGoalsReport, error) {
+	r := p.KanbanGoalsReport
+	if _, err := time.Parse(time.RFC3339Nano, r.AsOf); err != nil {
+		return store.KanbanGoalsReport{}, fmt.Errorf("%w: invalid kanban goals timestamp", ErrUnavailable)
+	}
+	if r.Projects == nil || r.Goals == nil || p.Truncated == nil {
+		return store.KanbanGoalsReport{}, fmt.Errorf("%w: incomplete kanban goals", ErrUnavailable)
+	}
+	r.Truncated = *p.Truncated
+	return r, nil
+}
+
+type kanbanTasksPage struct {
+	store.KanbanTasksReport
+	Truncated *bool `json:"truncated"`
+}
+
+func (p kanbanTasksPage) report() (store.KanbanTasksReport, error) {
+	r := p.KanbanTasksReport
+	if _, err := time.Parse(time.RFC3339Nano, r.AsOf); err != nil {
+		return store.KanbanTasksReport{}, fmt.Errorf("%w: invalid kanban tasks timestamp", ErrUnavailable)
+	}
+	if r.Projects == nil || r.Tasks == nil || p.Truncated == nil {
+		return store.KanbanTasksReport{}, fmt.Errorf("%w: incomplete kanban tasks", ErrUnavailable)
+	}
+	r.Truncated = *p.Truncated
+	return r, nil
+}
+
+type requestFilesPage struct {
+	RequestFilesSnapshot
+	Available  *bool `json:"available"`
+	Incomplete *bool `json:"incomplete"`
+	Truncated  *bool `json:"truncated"`
+	Hidden     *bool `json:"hidden"`
+}
+
+func (p requestFilesPage) snapshot(expectedReqID string) (RequestFilesSnapshot, error) {
+	s := p.RequestFilesSnapshot
+	if _, err := time.Parse(time.RFC3339Nano, s.ObservedAt); err != nil {
+		return RequestFilesSnapshot{}, fmt.Errorf("%w: invalid files snapshot timestamp", ErrUnavailable)
+	}
+	if s.RequestID != expectedReqID || s.Files == nil ||
+		p.Available == nil || p.Incomplete == nil || p.Truncated == nil || p.Hidden == nil {
+		return RequestFilesSnapshot{}, fmt.Errorf("%w: incomplete files snapshot", ErrUnavailable)
+	}
+	s.Available = *p.Available
+	s.Incomplete = *p.Incomplete
+	s.Truncated = *p.Truncated
+	s.Hidden = *p.Hidden
+	return s, nil
+}
+
+// GetKanbanGoals fetches one bounded page of Upstream goals via GET /v1/kanban/goals.
+func (c *Client) GetKanbanGoals(ctx context.Context, p KanbanGoalsFetchParams) (store.KanbanGoalsReport, error) {
+	v := url.Values{}
+	if p.ProjectID != "" {
+		if !isCanonicalUUID(p.ProjectID) {
+			return store.KanbanGoalsReport{}, fmt.Errorf("%w: invalid project id", ErrUnavailable)
+		}
+		v.Set("project_id", p.ProjectID)
+	}
+	if p.Limit > 0 {
+		v.Set("limit", strconv.Itoa(p.Limit))
+	}
+	if p.After != "" {
+		if !store.ValidKanbanGoalCursor(p.After) {
+			return store.KanbanGoalsReport{}, fmt.Errorf("%w: invalid kanban goals cursor", ErrUnavailable)
+		}
+		v.Set("after", p.After)
+	}
+	path := "/v1/kanban/goals"
+	if encoded := v.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var page kanbanGoalsPage
+	if err := c.getJSON(ctx, path, &page); err != nil {
+		return store.KanbanGoalsReport{}, err
+	}
+	return page.report()
+}
+
+// GetKanbanTasks fetches one bounded page of Downstream tasks via GET /v1/kanban/tasks.
+func (c *Client) GetKanbanTasks(ctx context.Context, p KanbanTasksFetchParams) (store.KanbanTasksReport, error) {
+	v := url.Values{}
+	if p.ProjectID != "" {
+		if !isCanonicalUUID(p.ProjectID) {
+			return store.KanbanTasksReport{}, fmt.Errorf("%w: invalid project id", ErrUnavailable)
+		}
+		v.Set("project_id", p.ProjectID)
+	}
+	if p.GoalID != "" {
+		if !isCanonicalUUID(p.GoalID) {
+			return store.KanbanTasksReport{}, fmt.Errorf("%w: invalid goal id", ErrUnavailable)
+		}
+		v.Set("goal_id", p.GoalID)
+	}
+	if p.Limit > 0 {
+		v.Set("limit", strconv.Itoa(p.Limit))
+	}
+	if p.After != "" {
+		if !store.ValidKanbanTaskCursor(p.After) {
+			return store.KanbanTasksReport{}, fmt.Errorf("%w: invalid kanban tasks cursor", ErrUnavailable)
+		}
+		v.Set("after", p.After)
+	}
+	path := "/v1/kanban/tasks"
+	if encoded := v.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var page kanbanTasksPage
+	if err := c.getJSON(ctx, path, &page); err != nil {
+		return store.KanbanTasksReport{}, err
+	}
+	return page.report()
+}
+
+// GetRequestFiles fetches one bounded read-only snapshot of changed worktree paths
+// for an active request via GET /v1/kanban/requests/{id}/files.
+func (c *Client) GetRequestFiles(ctx context.Context, requestID string) (RequestFilesSnapshot, error) {
+	if !isCanonicalUUID(requestID) {
+		return RequestFilesSnapshot{}, fmt.Errorf("%w: invalid request id", ErrUnavailable)
+	}
+	var page requestFilesPage
+	if err := c.getJSON(ctx, "/v1/kanban/requests/"+requestID+"/files", &page); err != nil {
+		return RequestFilesSnapshot{}, err
+	}
+	return page.snapshot(requestID)
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

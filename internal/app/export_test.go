@@ -8,6 +8,7 @@ import (
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/revmuxrun"
 	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/worktree"
 )
 
 // SetCheckoutCleanupLockTimeoutForTest overrides the project-lock wait timeout
@@ -27,6 +28,16 @@ func (w *RequestWorkspaces) LockProjectRootForTest(ctx context.Context, projectR
 // project workspace lock.
 func (w *RequestWorkspaces) SetBeforeMutateLockHookForTest(fn func(store.RequestTarget)) {
 	w.beforeMutateLockHook = fn
+}
+
+// ObserveRequestFilesWithOptionsForTest invokes observeRequestFilesWithOptions
+// with explicit bounds and test hooks from external app_test tests.
+func (w *RequestWorkspaces) ObserveRequestFilesWithOptionsForTest(
+	ctx context.Context,
+	requestID string,
+	opts worktree.ActivityOptions,
+) (RequestWorkspaceFilesSnapshot, error) {
+	return w.observeRequestFilesWithOptions(ctx, requestID, opts)
 }
 
 // SetPrepareHooksForTest installs deterministic synchronization/crash hooks

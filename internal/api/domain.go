@@ -36,6 +36,15 @@ type serverConfig struct {
 	readiness        *app.ProjectReadiness
 	revisionDelivery *app.RevisionDeliveryService
 	deliveryGroups   *app.DeliveryGroupService
+	researchProbe    func() error
+}
+
+// WithResearchIsolationProbe overrides the host research isolation probe used
+// before enqueuing isolated coordinator research (defaults to acp.ProbeResearchIsolation).
+func WithResearchIsolationProbe(fn func() error) Option {
+	return func(c *serverConfig) {
+		c.researchProbe = fn
+	}
 }
 
 // WithRequestWorkspaces configures the shared serialized RequestWorkspaces
@@ -75,6 +84,9 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	if cfg.deliveryGroups == nil {
 		cfg.deliveryGroups = app.NewDeliveryGroupService(s, cfg.workspaces)
 	}
+	if cfg.researchProbe == nil {
+		cfg.researchProbe = acp.ProbeResearchIsolation
+	}
 	a := &server{ctx: ctx, store: s, app: app.New(s)}
 	mux := http.NewServeMux()
 	observerapi.MountOwner(mux, s)
@@ -84,10 +96,11 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountRequests(ctx, mux, s, cfg.workspaces)
 	mountStats(mux, s)
 	mountOverview(mux, s)
+	mountKanban(mux, s, cfg.workspaces)
 	mountProjects(mux, s, cfg.readiness)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
-	mountEpicGoals(mux, s)
+	mountEpicGoals(mux, s, cfg.workspaces, cfg.readiness, cfg.researchProbe)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)

@@ -32,6 +32,8 @@ type ViewKind string
 
 const (
 	ViewMain              ViewKind = "main"
+	ViewKanbanGoals       ViewKind = "kanban_goals"
+	ViewKanbanTasks       ViewKind = "kanban_tasks"
 	ViewAttention         ViewKind = "attention"
 	ViewRequest           ViewKind = "request"
 	ViewRequestReport     ViewKind = "request_report"
@@ -50,6 +52,8 @@ const (
 	KeyRune
 	KeyUp
 	KeyDown
+	KeyLeft
+	KeyRight
 	KeyPageUp
 	KeyPageDown
 	KeyHome
@@ -84,6 +88,10 @@ type Action struct {
 	Attention *AttentionItem
 	RequestID string
 	CardID    string
+	ProjectID string
+	GoalID    string
+	After     string
+	Limit     int
 }
 
 // ProjectOverview summarizes one active project, including empty ones.
@@ -155,6 +163,9 @@ type RequestRow struct {
 	LatestReviewState  string
 	RunningElapsedMS   *int64
 	ReviewActive       bool
+	running            *store.OverviewRunning
+	queued             *store.OverviewQueued
+	activeReview       *store.OverviewReview
 	HasSummary         bool
 	SummaryPreview     string
 	CreatedAt          string
@@ -163,6 +174,7 @@ type RequestRow struct {
 // OverviewSnapshot holds the merged read-only overview across all active projects.
 type OverviewSnapshot struct {
 	FetchedAt          time.Time
+	activityFetchedAt  map[string]time.Time
 	ServerAsOf         string
 	Projects           []ProjectOverview
 	Attention          []AttentionItem
@@ -172,6 +184,9 @@ type OverviewSnapshot struct {
 	TotalQuestions     int
 	TotalBlockers      int
 	IncompleteMetrics  bool
+	OpenTruncated      bool
+	ActiveTruncated    bool
+	AttentionTruncated bool
 	QueuedTruncated    bool
 	DoneTruncated      bool
 	HistoryTruncated   bool
@@ -227,11 +242,16 @@ type RequestDetail struct {
 	DecisionsFailed  bool
 	Reviews          []domain.RequestReview
 	ReviewsFailed    bool
-	ChannelNotice    string
 	BlockerNotices   []RequestBlockerNotice
 	ChannelTruncated bool
 	ChannelFailed    bool
 	HistoryClipped   bool
+	metricsStartedAt time.Time
+	metricsOverview  string
+	Files            *RequestFilesSnapshot
+	FilesFetchedAt   time.Time
+	FilesError       string
+	FilesContext     string
 }
 
 // ViewFrame is one entry on the navigation stack, preserving return context.
@@ -239,6 +259,8 @@ type ViewFrame struct {
 	Kind         ViewKind
 	Scroll       int
 	scrollToEnd  bool
+	KanbanGoals  *KanbanGoalsState
+	KanbanTasks  *KanbanTasksState
 	Attention    *AttentionDetail
 	Request      *RequestDetail
 	Report       *RequestReportDetail
@@ -258,16 +280,18 @@ type SelectableRow struct {
 
 // State holds the entire pure UI state machine for arteltui.
 type State struct {
-	Endpoint      string
-	Secret        string // known owner token strictly for pre-render redaction; never displayed
-	Status        ConnectionStatus
-	LastError     string
-	Snapshot      OverviewSnapshot
-	HasSnapshot   bool
-	DoneExpanded  bool
-	SelectedKey   string
-	LastMainIndex int
-	Views         []ViewFrame
+	Endpoint         string
+	Secret           string // known owner token strictly for pre-render redaction; never displayed
+	Status           ConnectionStatus
+	LastError        string
+	Snapshot         OverviewSnapshot
+	HasSnapshot      bool
+	DoneExpanded     bool
+	SelectedKey      string
+	LastMainIndex    int
+	KanbanGoalsLimit int
+	KanbanTasksLimit int
+	Views            []ViewFrame
 }
 
 // NewState constructs the initial loading UI state.
@@ -373,6 +397,18 @@ func (s *State) ReconcileSelection() {
 // open details, and last known data for any project that suffered a partial HTTP failure.
 func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 	if err != nil {
+		for i := range s.Views {
+			if d := s.Views[i].Request; d != nil {
+				d.metricsOverview = ""
+				clearRequestFiles(d)
+			}
+			if g := s.Views[i].KanbanGoals; g != nil && g.Loaded {
+				g.Stale = true
+			}
+			if t := s.Views[i].KanbanTasks; t != nil && t.Loaded {
+				t.Stale = true
+			}
+		}
 		if err == ErrUnauthorized || strings.Contains(err.Error(), ErrUnauthorized.Error()) {
 			s.Status = StatusAuthError
 			s.LastError = "Ошибка авторизации (HTTP 401): проверьте --token-file"
@@ -421,16 +457,21 @@ func (s *State) syncOpenAttentionFrame(att *AttentionDetail) {
 }
 
 func (s *State) syncOpenRequestFrame(req *RequestDetail) {
+	if req.metricsOverview != requestLiveKey(s.Snapshot, req.RequestID) {
+		req.metricsOverview = ""
+	}
 	if row, ok := s.findRequestRow(req.RequestID); ok {
 		if row.ProjectName != "" {
 			req.ProjectName = row.ProjectName
 		}
 		syncRequestDetailLiveTimers(req, row)
+		syncRequestFilesContext(s, req)
 		return
 	}
 	if pname := s.findProjectNameByRequest(req.RequestID); pname != "" {
 		req.ProjectName = pname
 	}
+	syncRequestFilesContext(s, req)
 }
 
 func (s *State) syncRequestStateFromSnapshot(requestID string, state *string) {
@@ -673,13 +714,25 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 		if frame.Kind != ViewRequest || frame.Request == nil || frame.Request.RequestID != detail.RequestID {
 			continue
 		}
-		frame.Request = mergeRequestDetailFrame(frame.Request, detail)
+		merged := mergeRequestDetailFrame(frame.Request, detail)
+		if detail.metricsStartedAt.IsZero() && (requestMayBeOmitted(s.Snapshot, merged.Request) ||
+			requestDetailStatesDisagree(merged) ||
+			(merged.Request != nil && !domain.IsRequestClosed(merged.Request.State) && (s.Snapshot.OpenTruncated || s.Snapshot.QueuedTruncated || s.Snapshot.DoneTruncated))) {
+			if _, visible := s.findRequestRow(detail.RequestID); !visible {
+				// A child-only retry can confirm the cards while still
+				// carrying metrics taken before the request left the list
+				// or transitioned across truncated lists.
+				merged.metricsOverview = ""
+			}
+		}
+		syncRequestFilesContext(s, merged)
+		frame.Request = merged
 	}
 }
 
 // ApplyRequestDetailMetrics updates only the stats request metrics of any matching
 // open ViewRequest frame, preserving previous metrics on transient refresh failure.
-func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.RequestMetricsReport, failed bool) *RequestDetail {
+func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.RequestMetricsReport, failed bool, startedAt time.Time, overview string) *RequestDetail {
 	var updated *RequestDetail
 	for i := range s.Views {
 		frame := &s.Views[i]
@@ -695,10 +748,13 @@ func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.Reque
 		} else {
 			d.Metrics = cloneMetricsReport(metrics)
 			d.MetricsFailed = false
+			d.metricsStartedAt = startedAt
+			d.metricsOverview = overview
 			if !d.CardsFailed && !d.DecisionsFailed && !d.ReviewsFailed && !d.ChannelFailed {
 				d.RefreshError = ""
 			}
 		}
+		syncRequestFilesContext(s, d)
 		updated = d
 	}
 	return updated
@@ -771,6 +827,7 @@ func (s *State) ApplyRequestAcceptance(detail RequestAcceptanceDetail) {
 func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *RequestDetail {
 	if prev.Loaded && prev.Request != nil && detail.LoadError != "" {
 		prev.RefreshError = detail.LoadError
+		prev.metricsOverview = ""
 		return prev
 	}
 	if detail.ProjectName == "" {
@@ -780,6 +837,10 @@ func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *Request
 	if detail.MetricsFailed && prev.Metrics != nil {
 		detail.Metrics = prev.Metrics
 		partialErrs = append(partialErrs, "метрики")
+	}
+	if detail.metricsStartedAt.IsZero() {
+		detail.metricsStartedAt = prev.metricsStartedAt
+		detail.metricsOverview = prev.metricsOverview
 	}
 	if detail.CardsFailed && len(prev.Cards) > 0 {
 		detail.Cards = prev.Cards
@@ -793,14 +854,19 @@ func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *Request
 		detail.Reviews = prev.Reviews
 		partialErrs = append(partialErrs, "ревью")
 	}
-	if detail.ChannelFailed && (prev.ChannelNotice != "" || len(prev.BlockerNotices) > 0) {
-		detail.ChannelNotice = prev.ChannelNotice
+	if detail.ChannelFailed && len(prev.BlockerNotices) > 0 {
 		detail.BlockerNotices = prev.BlockerNotices
 		detail.ChannelTruncated = prev.ChannelTruncated
 		partialErrs = append(partialErrs, "канал")
 	}
 	if len(partialErrs) > 0 {
 		detail.RefreshError = "не удалось обновить: " + strings.Join(partialErrs, ", ") + " (показаны прежние данные)"
+	}
+	if detail.Files == nil && detail.FilesError == "" && detail.FilesContext == "" {
+		detail.Files = prev.Files
+		detail.FilesFetchedAt = prev.FilesFetchedAt
+		detail.FilesError = prev.FilesError
+		detail.FilesContext = prev.FilesContext
 	}
 	copyDetail := detail
 	return &copyDetail
@@ -872,9 +938,17 @@ func (s *State) HandleKey(k Key, pageHeight int) Action {
 		s.Views = append(s.Views, ViewFrame{Kind: ViewHelp})
 		return Action{Kind: ActionNone}
 	}
-	switch cur.Kind {
+	return s.dispatchViewKey(cur.Kind, k, pageHeight)
+}
+
+func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
+	switch kind {
 	case ViewMain:
 		return s.handleMainKey(k, pageHeight)
+	case ViewKanbanGoals:
+		return s.handleKanbanGoalsKey(k, pageHeight)
+	case ViewKanbanTasks:
+		return s.handleKanbanTasksKey(k, pageHeight)
 	case ViewAttention:
 		return s.handleAttentionKey(k, pageHeight)
 	case ViewRequest:
@@ -901,6 +975,12 @@ func (s *State) popView() {
 }
 
 func (s *State) handleMainKey(k Key, pageHeight int) Action {
+	if matchRune(k, "bBиИ") {
+		return s.openKanbanGoals()
+	}
+	if matchRune(k, "tTеЕ") {
+		return s.openKanbanTasks("", "", "", "")
+	}
 	if matchRune(k, "cCсС") {
 		if len(s.Snapshot.DoneRequests) > 0 {
 			s.DoneExpanded = !s.DoneExpanded
@@ -1045,6 +1125,14 @@ func requestIDForViewFrame(cur *ViewFrame) string {
 func (s *State) refreshActionForCurrentView() Action {
 	cur := s.CurrentView()
 	switch cur.Kind {
+	case ViewKanbanGoals:
+		if cur.KanbanGoals != nil {
+			return cur.KanbanGoals.fetchAction(s.KanbanGoalsLimit)
+		}
+	case ViewKanbanTasks:
+		if cur.KanbanTasks != nil {
+			return cur.KanbanTasks.fetchAction(s.KanbanTasksLimit)
+		}
 	case ViewAttention:
 		if cur.Attention != nil {
 			item := cur.Attention.Item

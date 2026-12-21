@@ -24,6 +24,64 @@ API external. No runtime Pi/Node dependency is added to daemon/CLI.
 and CLI and execute the marked examples below against private temporary paths.
 `make test-e2e` exercises the service, CLI and pinned observer, including an intentional failure and cleanup probe.
 
+## GitLab CI
+
+A single job runs for merge requests and pushes to `main`. When `main` is the
+source of an open MR, its push is checked by the MR pipeline. The job checks
+formatting, Python tests and documentation links, and runs the standard-library
+Go tests in `internal/domain` and `internal/local` with `GOPROXY=off`. Run the same
+checks with `bash scripts/gitlab-check` using Go 1.27.5, Python 3, Git and make.
+The documentation CLI smoke runs as part of the full local checks.
+
+## Local verification before a GitLab MR
+
+From the repository, check out the exact committed revision you intend to
+submit and make sure the intended main base is available locally. Run this
+command before opening the MR, substituting the intended main ref or commit
+when it differs from `origin/main`.
+
+```sh
+bash scripts/pre-mr origin/main
+```
+
+The command requires a clean working tree, pins HEAD and the resolved base,
+and checks the tree and HEAD again after verification steps. It runs
+`go mod verify` and `make check`. A diff that touches research isolation,
+its dependencies, CI or the validation scripts also requires both research
+VM boots. Deletions and either side of a rename count. If the base is missing
+or the diff cannot be verified, both boots are required.
+
+To run just module verification and both boots on a clean HEAD, use this
+command.
+
+```sh
+bash scripts/pre-mr --vm-only
+```
+
+The VM checks require Linux amd64, rootless Podman with crun, read/write access
+to `/dev/kvm` and `readelf`. On the host the command builds two static test
+binaries and packages the fixtures. Podman reuses the GitHub CI Dockerfile
+and its verified kernel with `--http-proxy=false --layers`. QEMU uses KVM
+with the host CPU and runs without a network or elevated capabilities.
+
+The first boot (`supported`) requires Landlock ABI 9 or later and a PASS for
+each selected ACP and app research test (including
+`TestEpicResearchQueueLiveLandlockAdapter` covering the queued coordinator
+research adapter path under real Landlock). The second boot (`unavailable`)
+disables Landlock (`ARTEL_CI_NO_LANDLOCK=1`) and requires the named tests
+that prove fail-closed refusal before adapter startup:
+`TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable/preflight_probe_unavailable`
+in `internal/acp`, `TestResearchExecutorIsolationFailureBlocksBeforeStart` in
+`internal/app`, and `TestEpicResearchQueueLiveLandlockAdapter` in `internal/app`
+(exercising its `isolation_unavailable` branch when Landlock is disabled),
+plus `TestEpicResearchQueueLiveNativeAdapter` with a local ACP fixture. Both
+boots require a successful log capture, their own single success marker and the
+expected QEMU exit status. On hosts without Landlock ABI 9, `make test-acp-e2e`
+independently verifies fail-closed `isolation_unavailable` refusal before
+enqueueing (with zero attempts created and manual `propose` remaining usable),
+while on supported Linux hosts it verifies the full live-Landlock coordinator
+research e2e journey.
+
 ## Isolated CLI example
 
 Build with `make build`. To try a disposable instance, set these variables in a
@@ -68,7 +126,7 @@ remove an existing data directory, or read another installation's token.
 
 ## Autonomous requests through ACP
 
-`make test-acp-e2e` builds the service and CLI and exercises them with two local fixture profiles, a temporary fake `revmux`, temporary Git repositories and private homes. It covers the full owner CLI onboarding path (`artelctl projects register` for both `coordinator` and `--review-mode revmux`, `projects list --root` ID lookup without `snapshot`, non-executing `projects readiness --project` exit `3` / `ready=false` before `--acp-config` and exit `0` / `ready=true` after daemon restart with zero adapter/revmux launches before `requests create`, zero config-secret leakage, and rejection of agent grants), real developer-coordinator dialogue and a review return, the corrected commit, a daemon killed during submission, owner choices while independent requests take the project's slot, coordinator/developer autonomy scenarios (an unambiguous single-card agreed CLI request finishing in three turns without an artificial clarification exchange or owner pause, plus a substantive public-behavior choice that waits without blocking ready work, continues on owner answer, splits dependent cards, and reuses the confirmed decision across the dependent card without a second `ask` while recording the rationale in the channel), selective pre-implementation planning consultation (a complex request where the coordinator creates a `planned` card with `--consultation`, asks a risk question through the channel, core blocks premature `planned -> development` and developer self-approval while the developer inspects the repository and replies cleanly without a false block, the coordinator revises the card decision and authorizes development via `approve-card`, and the developer then implements the revised plan while the ordinary direct path still completes in three turns without consultation), bounded pre-prompt transient setup retry recovery across both roles (single prompt delivery without restart or false `work_blocked`, queue fairness while waiting in `setup_retry_backoff`, durable retry budget across daemon restart, exhaustion into one `work_blocked`, HTTP `401` rejection of stale per-claim grants, immediate blocking on permanent config errors, and zero auto-retry on post-prompt timeout), isolated per-request worktrees across interleaved A/B requests editing the same file over a daemon restart while keeping dirty owner edits untouched, retained branches and results, unsplit role `profile_key` metrics, workspace loss without directory recreation or blind adapter retries across restart, and mandatory `revmux` review (three cards plus an integration commit reviewed in one `hybrid` minor-only exit-1 run, a `major` finding returning a card from `done` to `development` and confirming with `hybrid-final`, an explicit `--retry-of` after a `degraded` report, CLI role boundaries, and `review_required` visibility), and per-project parallel request scheduling (a single project with `max_concurrent_requests: 2` and three independent requests proving overlapping active turns in project metrics, third-request queueing and takeover on owner decision wait, hard-restart recovery with zero duplicate work and strict isolation of worktrees/branches/channels/decisions/events/notifications/results, plus zero ACP/`revmux` overlap under default limit `1`). This target runs as part of `make check`. It requires Git and the base toolchain. The live adapter versions and negotiated settings are recorded in the [profile experiment](experiments/acp-first-request/README.md).
+`make test-acp-e2e` builds the service and CLI and exercises them with two local fixture profiles, a temporary fake `revmux`, temporary Git repositories and private homes. It covers the full owner CLI onboarding path (`artelctl projects register` for both `coordinator` and `--review-mode revmux`, `projects list --root` ID lookup without `snapshot`, non-executing `projects readiness --project` exit `3` / `ready=false` before `--acp-config` and exit `0` / `ready=true` after daemon restart with zero adapter/revmux launches before `requests create`, zero config-secret leakage, and rejection of agent grants), real developer-coordinator dialogue and a review return, the corrected commit, a daemon killed during submission, owner choices while independent requests take the project's slot, coordinator/developer autonomy scenarios (an unambiguous single-card agreed CLI request finishing in three turns without an artificial clarification exchange or owner pause, plus a substantive public-behavior choice that waits without blocking ready work, continues on owner answer, splits dependent cards, and reuses the confirmed decision across the dependent card without a second `ask` while recording the rationale in the channel), selective pre-implementation planning consultation (a complex request where the coordinator creates a `planned` card with `--consultation`, asks a risk question through the channel, core blocks premature `planned -> development` and developer self-approval while the developer inspects the repository and replies cleanly without a false block, the coordinator revises the card decision and authorizes development via `approve-card`, and the developer then implements the revised plan while the ordinary direct path still completes in three turns without consultation), bounded pre-prompt transient setup retry recovery across both roles (single prompt delivery without restart or false `work_blocked`, queue fairness while waiting in `setup_retry_backoff`, durable retry budget across daemon restart, exhaustion into one `work_blocked`, HTTP `401` rejection of stale per-claim grants, immediate blocking on permanent config errors, and zero auto-retry on post-prompt timeout), isolated per-request worktrees across interleaved A/B requests editing the same file over a daemon restart while keeping dirty owner edits untouched, retained branches and results, unsplit role `profile_key` metrics, workspace loss without directory recreation or blind adapter retries across restart, and mandatory `revmux` review (three cards plus an integration commit reviewed in one `hybrid` minor-only exit-1 run, a `major` finding returning a card from `done` to `development` and confirming with `hybrid-final`, an explicit `--retry-of` after a `degraded` report, CLI role boundaries, and `review_required` visibility), and per-project parallel request scheduling (a single project with `max_concurrent_requests: 2` and three independent requests proving overlapping active turns in project metrics, third-request queueing and takeover on owner decision wait, hard-restart recovery with zero duplicate work and strict isolation of worktrees/branches/channels/decisions/events/notifications/results, plus zero ACP/`revmux` overlap under default limit `1`), and isolated coordinator epic research (`artelctl epic-goals research` through the shared background-operations queue, live Landlock ABI >= 9 proposal generation v1 → owner `changes_requested` → causal v2 → single approval materializing dependent requests where B waits for A, restart recovery across missing ACP/coordinator profile, failure recovery alongside independent requests, and fail-closed `isolation_unavailable` refusal preserving manual `propose` on hosts without Landlock). This target runs as part of `make check`. It requires Git and the base toolchain. The live adapter versions and negotiated settings are recorded in the [profile experiment](experiments/acp-first-request/README.md).
 
 ### Register the project and prepare profiles
 
@@ -479,7 +537,129 @@ For example, a coordinator who prepared a plan against item version 1 and a deve
 
 The item version can remain unchanged across revisions to other items. The card or plan counter still goes in `--expected-version`. Retry an unknown outcome with the original payload and key. Missing or stale item versions cause HTTP 409 before receipt lookup. If conditions change, inspect the saved plan or card and reassess the work before submitting a fresh mutation. Never refresh the number automatically on a prepared payload.
 
-**Research integration remains pending.** Stage 2A supports manual owner proposals. The kernel still needs to enqueue a separate research turn, pin the base SHA, run the isolated 2B executor and connect its trusted verifier to `Store.AcceptEpicResearch`. The verifier must return the checked proposal bound to the project, goal, expected version, turn UUID and base SHA. Missing or mismatched verification fails closed. No ordinary developer request is used for research and there is no HTTP verification flag.
+#### Isolated coordinator research (Epic 16, stages 2B and 2C)
+
+Both paths share the same managed epic goal, immutable version history, owner decisions, and dependent-request materialization:
+
+- **Manual path (`create → propose → decide`)** works with or without ACP and without host research isolation.
+- **Isolated research path (`create → research → show → decide`)** lets the owner explicitly ask a configured research adapter to inspect a pinned Git commit read-only and submit a verified proposal version. Approval is still required before creating implementation requests or worktree branches.
+
+Recording an idea (`create`), submitting a manual proposal (`propose`), and recording a decision (`decide`) **never** auto-start research.
+
+##### Configure research in the private project profile
+
+Native is the default research mode. To enable it, add a `research` object to the existing project entry in the private `--acp-config` file. Keep the existing coordinator and developer profiles for ordinary work. The native adapter requires its own canonical private HOME, outside the project, daemon state, and all other profile homes. Its executable must resolve outside the project, managed worktrees, and private Artel roots.
+
+This example uses Codex ACP and the named option confirmed in an owner-controlled profile. Substitute your installed adapter, model, and absolute paths. Other ACP adapters can use their own named option and policy file.
+
+```json
+{
+  "research": {
+    "trusted_adapter": true,
+    "profile": {
+      "command": ["/opt/artel-adapters/codex-acp"],
+      "home": "/home/artel-private/research-home",
+      "model": "YOUR_ACP_MODEL"
+    },
+    "sandbox_option": {"id": "mode", "value": "permission-profile:artel-research"},
+    "policy_file": "/home/artel-private/research-home/.codex/config.toml"
+  }
+}
+```
+
+Set the research HOME and its `.codex` directory to mode `0700` and the policy file to `0600`. Keep that file limited to non-secret settings. For this example the Codex policy in `.codex/config.toml` is:
+
+```toml
+default_permissions = "artel-research"
+approval_policy = "never"
+
+[permissions.artel-research.filesystem]
+":minimal" = "read"
+":workspace_roots" = "read"
+
+[permissions.artel-research.network]
+enabled = false
+
+[projects."/absolute/path/to/the/main/checkout"]
+trust_level = "untrusted"
+```
+
+Use the main checkout's absolute path in the `projects` entry so the repository's `.codex/config.toml` cannot change the approved behavior in research worktrees. Set up sign-in through the adapter using the dedicated research HOME. Artel reads the selected policy file for the queue binding and requires that file to have one filesystem link. The adapter manages sign-in and provider access itself. Native relies on the adapter to apply its command sandbox and report any mode change. `projects readiness` checks the ordinary roles. When research is enqueued, Artel checks the native HOME, executable, and policy file without launching the adapter. ACP confirmation records the model, level if configured, and policy that the adapter reports. Verify actual command restrictions with the installed adapter before trusting it with a real project.
+
+To select the host-enforced Landlock path, set the project's research object to `{"mode":"landlock"}`. It uses the configured coordinator's command with an ephemeral HOME and requires Landlock ABI 9 or later and seccomp-BPF. Both paths require Linux process supervision. A failure in either mode leaves the selected mode in effect.
+
+Restart the temporary daemon with the edited `--acp-config "$ACP_CONFIG"` before enqueueing. To stop new research, wait for the current attempt to settle, remove the research object and restart. Stopping the daemon during a running attempt may leave an `unknown` outcome. To return to Landlock use its explicit setting and restart. Queued attempts whose policy changed fail before model use, and switching modes requires a new explicit attempt. Manual `propose` remains available throughout.
+
+Create a **fresh** goal (`$RESEARCH_GOAL`) rather than reusing an already-approved manual goal. After each `research` command, poll `epic_goal show --goal "$RESEARCH_GOAL"` until `research.state` reaches `"proposed"`. If `research.state` ends in `"failed"`, `"superseded"`, or `"unknown"`, stop and inspect `research.reason_code` before taking any further action.
+
+```sh
+# Using the epic_goal helper on the temporary project ($ARTEL_TMP / $PROJECT):
+RESEARCH_GOAL=$(epic_goal create \
+  --brief "Revoke access in open sessions" \
+  --epic-key live-roles-research | jq -er .id)
+
+RESEARCH_1=$(uuidgen | tr '[:upper:]' '[:lower:]')
+epic_goal research --goal "$RESEARCH_GOAL" --expected-version 0 --request-id "$RESEARCH_1"
+
+# Poll show until research.state is "proposed". Stop if it is failed, superseded, or unknown.
+epic_goal show --goal "$RESEARCH_GOAL" | jq '{goal,research,versions,decisions}'
+
+# Only after version 1 is proposed (created_by="coordinator", research_base_sha, research_turn_id),
+# request changes and explicitly enqueue a follow-up research attempt:
+RETURN_1=$(uuidgen | tr '[:upper:]' '[:lower:]')
+epic_goal decide --goal "$RESEARCH_GOAL" --expected-version 1 --decision changes_requested \
+  --comment "Also verify already-open sessions" --request-id "$RETURN_1"
+
+RESEARCH_2=$(uuidgen | tr '[:upper:]' '[:lower:]')
+epic_goal research --goal "$RESEARCH_GOAL" --expected-version 1 --request-id "$RESEARCH_2"
+
+# Poll show again until research.state is "proposed". Stop on any non-proposed terminal state.
+epic_goal show --goal "$RESEARCH_GOAL" | jq '{goal,research,versions,decisions}'
+
+# Approve only after version 2 is proposed and you have reviewed its diff:
+APPROVE_2=$(uuidgen | tr '[:upper:]' '[:lower:]')
+epic_goal decide --goal "$RESEARCH_GOAL" --expected-version 2 --decision approved --request-id "$APPROVE_2"
+```
+
+**CLI and HTTP contract (`POST /acp/v1/projects/{project}/epic-goals/{goal}/research`):**
+- Owner-only (`--token-file`, `Idempotency-Key` UUID, body `{"expected_version": N}`). Unknown body fields (such as `base_sha`, `state`, or `command`) are rejected (`HTTP 400`).
+- `--expected-version` is mandatory and non-negative: omitting `--expected-version` exits `2`, distinct from explicit `--expected-version 0` (used for a recorded goal without a proposal yet, including pre-upgrade 2A goals that have a non-empty `brief`). Goals without a `brief` cannot start research.
+- For `current_version > 0`, research is permitted only after a `changes_requested` decision on that exact version. `approved`, `deferred`, `rejected`, undecided versions, stale versions, archived projects, and goals with an active attempt return `HTTP 409`.
+- Owner authorization runs before any receipt lookup. An exact idempotent replay (same `Idempotency-Key`, project, goal, and `expected_version`) returns the original committed enqueue receipt (with the originally pinned `base_sha`) **before** checking Git `HEAD`, coordinator configuration, or host isolation—even if `HEAD` moved, ACP was turned off, or the daemon restarted. On transport failure, HTTP `5xx`, or stdout write failure, `artelctl` prints the retry `--request-id <UUID>` to stderr and exits `1`.
+- `epic_goal show` returns the optional `research` field (`attempt_id`, `goal_id`, `project_id`, `state`, `expected_version`, `decision_id`, `base_sha`, `reason_code`, `produced_version`, and timestamps) alongside `versions`, `decisions`, `requests`, and `plans` within the existing 4 MiB page budget and `--after` cursor. Raw adapter output, secrets, and absolute host paths are never returned.
+
+**Policy binding and shared background operations queue**
+
+- Schema v31 adds the chosen mode and profile fingerprint to `epic_research_attempts`. The fingerprint covers the declared profile, canonical executable and, for native, the sandbox option and contents of the designated policy file. Arguments, policy contents and credentials stay out of SQLite. The queue checks the binding before launching the adapter and before sending the prompt. A v30 attempt without a fingerprint can proceed only under explicitly selected Landlock.
+- Active `background_operations` (`setup` and `running`) count toward the same per-project (`max_concurrent_requests`) and shared-root concurrency limits alongside ACP turns and `revmux` rounds regardless of operation `kind`, sharing fair `queue_turn` rotation so neither ordinary requests nor research starve each other.
+- Only explicitly registered handlers (currently `epic_research` via `app.BackgroundOperations` / `WithEpicResearch`) enable claiming of their kind (`ProjectWorkClaimOptions.IncludeResearch`, default `false`). Unknown or unregistered `queued` kinds are never claimed, never block neighboring work, and return `app.ErrUnsupportedBackgroundWork` if dispatched without a registered handler. Future background operation types plug in a handler and kind-specific table without rewriting shared slot accounting or crash recovery.
+
+**Adapter execution and verification**
+
+- Both modes use a detached worktree pinned to `base_sha`, an ephemeral private `TMPDIR`, `session/new` over ACP v1, a stripped environment and a supervisor that reaps descendants. The daemon starts the validated canonical executable and preserves its configured arguments, including `argv[0]`. Artel passes the designated permanent private HOME for native and a fresh ephemeral HOME for Landlock. Owner and assignment credentials stay with Artel. Post-turn Git verification rejects changed checkout state before a proposal is accepted.
+- Native requires ACP confirmation of the configured options before prompt admission. The client processes updates during the durable gate and throughout the turn. An observed loss before admission suppresses the prompt, including after the `running` transaction. An observed loss during the turn stops execution and discards the output. Timely reporting and actual enforcement depend on the trusted adapter.
+- The adapter must return a single UTF-8 JSON object containing exact fields `goal`, `boundaries`, `criteria`, `delivery_scope` (no duplicate, unknown, or case-aliased keys and no trailing JSON). The kernel binds project, goal, expected version, turn ID, and `base_sha` server-side and commits version `N+1`, internal result receipt (`epic-research-result:<attempt_id>`, separated from owner UUID idempotency keys), and attempt completion atomically via `Store.AcceptEpicResearch` (which requires a valid active `Claim`).
+- **Filesystem/process restrictions:** Landlock allow-lists only the ephemeral detached worktree (read-only), the adapter executable (and any explicitly allowed read paths), minimal system runtime paths, ephemeral `HOME`/`TMPDIR` (read-write), and `/dev/null`; it blocks read/write to `DataDir`, `TokenFile`, grants, `ReviewsRoot`, profile `HOME`s, `RepoCommonDir`, `ProjectRoot`, sibling worktrees, `/tmp`, `/var/tmp`, external Unix sockets (`LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`), and cross-domain signals (`LANDLOCK_SCOPE_SIGNAL`). Seccomp-BPF blocks `chmod`/`chown`/`utimes`/`xattr`/`ptrace`/`mount`/`unshare`/`io_uring_setup`, foreign/x32 ABI, and cross-process `prlimit64`. Repositories with external `filter.*.smudge`/`.clean`/`.process` Git filters are rejected before checkout.
+- Live adapters may require network access to reach model APIs. Landlock mode leaves IP networking to host or adapter policy. In the native example, the adapter's permissions profile restricts networking by its sandboxed commands.
+
+**Unavailable isolation or missing ACP (fail-closed, manual path preserved):**
+- Missing trusted native configuration, unavailable policy files, or failure of the selected host preflight cause `HTTP 409` before enqueue. Failure to negotiate or preserve the native policy after enqueue terminates the attempt with a safe reason code. See `research_policy_changed`, `research_policy_unconfirmed`, `research_policy_lost`, or `research_session_refused`.
+- Manual `artelctl epic-goals propose` and `decide` remain fully functional without ACP or research isolation.
+- If `arteld` restarts without `--acp-config` or without the project's `coordinator` profile while an attempt is still `queued`, startup reconciliation finishes that queued attempt as `failed` (`acp_not_configured` or `coordinator_profile_not_configured`). Replaying the original `--request-id` still returns the original enqueue receipt; after restoring the profile, enqueue a new attempt explicitly with a new `--request-id`.
+
+**Attempt states, failure recovery, and owner actions:**
+
+| `research.state` | Meaning | Owner action |
+| --- | --- | --- |
+| `queued` | Enqueued and waiting for a free project/root slot | Safe to close CLI. Another key returns `409`. Survives restart while coordinator profile stays configured; reconciled to `failed` if ACP or profile is removed |
+| `setup` | Slot held; `BeforePrompt` has not authorized `session/prompt` yet | Wait for transition. After a daemon crash and `CleanupLock` confirmation, `RecoverACP` marks it `failed` (`daemon_restart_before_prompt`), allowing an explicit retry with a new key |
+| `running` | `BeforePrompt` verified isolation, repository identity, claim, version, and decision and authorized sending `session/prompt` against pinned `base_sha`. This records authorization and possible prompt transmission, not proven delivery to the model | Wait for result. On crash recovery, if a proposal version with `research_turn_id = attempt_id` already committed, state resolves to `proposed`; otherwise `unknown` (`daemon_restart_outcome_unknown`) |
+| `proposed` | Verified version `N+1` (`created_by: "coordinator"`), internal result receipt, and attempt completion (`background_operations.state = 'succeeded'`) committed atomically | Inspect `epic_goal show` (including `diff` and `research_base_sha`) and run `epic_goal decide` |
+| `failed` | Terminal failure with safe `reason_code` (`isolation_unavailable`, `acp_not_configured`, `coordinator_profile_not_configured`, `project_archived`, `project_root_changed`, `daemon_restart_before_prompt`, `project_repository_changed`, `project_path_unsafe`, `project_repository_invalid`, `research_timeout`, `research_verification_failed`, `research_cleanup_failed`, `research_proposal_invalid`, `research_proposal_rejected`, `research_output_empty`, `research_output_invalid`, `research_output_too_large`, `research_execution_failed`); process reaped, no version saved, independent work continues. Archiving a project immediately fails queued attempts with `project_archived` so unarchiving does not restart stale work. If the project's registered root path changed while queued (`project_root_changed`), a fresh attempt uses the project's current registered root | Fix the underlying condition and explicitly enqueue a new attempt with a fresh `--request-id`, or submit manually via `epic_goal propose` |
+| `superseded` | Goal version or decision changed before prompt or before acceptance (`goal_version_changed`, `goal_decision_changed`) | Work with the current version; an already accepted manual `propose` takes precedence and late model output never overwrites it |
+| `unknown` | Run interrupted after `BeforePrompt` authorization without proof of delivery or outcome (`daemon_restart_outcome_unknown`) | Inspect `epic_goal show`; blind re-enqueue on the same version is blocked (`409`). Submit manually via `epic_goal propose` if needed |
+
+No outcome triggers an automatic paid retry. If descendant reaping cannot be confirmed (`acp.ErrCleanupPending`), the slot is **not** released, `CleanupLock` protection is preserved, and unsafe scheduling halts until restart recovery confirms cleanup. See [Safe isolated research turn (2B and 2C)](architecture/epic-research.md) for OS isolation internals and [plan 2C](plans/completed/20261220-epic-research-queue.md) for the results of `pre-mr` and `revmux` in the local branch. Owner acceptance with a live adapter is pending.
 
 ### Epic decision channel between requests of one epic (Epic 15)
 
@@ -1289,7 +1469,7 @@ the entry point when ralphex archives a plan.
 
 ## Read-only multi-project TUI (`arteltui`)
 
-`arteltui` is a standalone Go terminal overview binary with a Russian UI for watching all active projects served by one local `arteld` instance (Epic 9, steps 1 and 2a). It is strictly read-only: it reads bounded current-state snapshots via owner-only `GET /v1/overview` (using partial SQLite indexes without scanning closed request history, separating attention, live executors (`setup`/`running` ACP turns and `pending`/`running` `revmux` reviews), and other `in_progress` requests from an independent reserved `queued_requests` slice (`queue_limit`, `queued_truncated`) and compact independently paginated `open_questions` (`question_limit`, `question_after`, `questions_truncated`, `total_open_questions`), with `attention_truncated`/`active_truncated` continuation flags, `open_after` cursor pagination, and response-size backoff), on-demand detail `GET` endpoints (loading full options/scope/recommendation from the bounded `GET /acp/v1/requests/{id}/decisions` history of the request details, historical `RequestMetrics`, and—only when opening the «Время и ревью» report for one selected request—`GET /v1/stats/requests/{id}/reviews` plus the same bounded decisions read reduced to identifiers and timestamps, while updating live timers from compact overview ticks without overwriting de-overlapped ACP effort and caching settled completed details/reports; with boundary-aware preview secret redaction, source/participant/timestamp-matched blocker notices, unambiguous display quoting, and Bash-safe `--choice=...` literals), and live `/acp/v1/stream` SSE wakeups after a bounded tail catch-up (falling back to periodic polling when historical events exceed the catch-up window). It never opens SQLite directly, never mutates daemon state, and has no `agterm` or external terminal dependency. All owner actions (answers, unblock messages, request creation) stay in `artelctl`.
+`arteltui` is a standalone Go terminal overview binary with a Russian UI for watching all active projects served by one local `arteld` instance (Epic 9, steps 1 and 2a, plus read-only activity and live Kanban observation from stages 3A and 3B). It is strictly read-only. It reads bounded current-state snapshots via owner-only `GET /v1/overview` (using partial SQLite indexes without scanning closed request history, separating attention, live executors (`setup`/`running` ACP turns and `pending`/`running` `revmux` reviews), and other `in_progress` requests from an independent reserved `queued_requests` slice (`queue_limit`, `queued_truncated`) and compact independently paginated `open_questions` (`question_limit`, `question_after`, `questions_truncated`, `total_open_questions`), with `attention_truncated`/`active_truncated` continuation flags, `open_after` cursor pagination, and response-size backoff), owner-only board pages via `GET /v1/kanban/goals` and `GET /v1/kanban/tasks`, on-demand changed-path snapshots for one open active request via `GET /v1/kanban/requests/{id}/files`, on-demand detail `GET` endpoints (loading full options/scope/recommendation from the bounded `GET /acp/v1/requests/{id}/decisions` history of the request details, historical `RequestMetrics`, and—only when opening the «Время и ревью» report for one selected request—`GET /v1/stats/requests/{id}/reviews` plus the same bounded decisions read reduced to identifiers and timestamps, while updating live timers from compact overview ticks without overwriting de-overlapped ACP effort and caching settled completed details/reports; with boundary-aware preview secret redaction, source/participant/timestamp-matched blocker notices, unambiguous display quoting, and Bash-safe `--choice=...` literals), and live `/acp/v1/stream` SSE wakeups after a bounded tail catch-up (falling back to periodic polling when historical events exceed the catch-up window). It never opens SQLite directly, never mutates daemon state, and has no `agterm` or external terminal dependency. All owner write actions (answers, unblock messages, goal decisions, request creation) stay in `artelctl`.
 
 ### Build and run
 
@@ -1305,6 +1485,10 @@ Options and defaults:
 - `--refresh DURATION`: background HTTP refresh cadence between `100ms` and `60s` (default `2s`; live SSE events trigger immediate refreshes when caught up, and periodic polling continues automatically if SSE catch-up is bounded out or disconnected).
 - `--help` / `-h` and `--version` exit `0`; invalid options exit `2`; missing/unsafe credentials or non-TTY execution exit `1` without touching terminal modes.
 
+Request details combine `GET /v1/overview` with `GET /v1/stats/requests/{id}`. Overview provides the current ACP attempt, its latest confirmed action and revmux status. Request metrics confirm the participant, phase and claim ID and provide individual queue reasons and unfinished dependencies. A ready assignment has an unknown delay cause. A deferred setup retry shows its deadline and waits for updated data when the deadline passes.
+
+The action age advances from the age reported by the server plus monotonic time since receipt of the overview page containing it. Turn duration is displayed separately. If an adapter reports a launch without an outcome, the outcome remains unknown until another fact arrives. Disagreement or lost connectivity is visible with the last snapshot time. An open request automatically reconciles after reconnecting, including when returning from help.
+
 An open request retries a failed detail read on the next successful overview refresh. If a completed request still has a running agent, its metrics remain provisional. The TUI backs off between reads and limits automatic metrics attempts to three per unchanged request. Press `r` to retry immediately. Only settled details are cached across reopens.
 
 If the entire project disappears from the active overview, an open question or blocker stays marked as stale until request details confirm an answer or a cleared blocker.
@@ -1318,7 +1502,9 @@ The main screen stays anchored to one compact cross-project layout:
 - **Unified request feed**: active, review-in-progress (`Ревью: выполняется` / `Ревью: в очереди`), waiting, and blocked requests at the top (showing project name, current task, verified current agent/model or `revmux` / `н/д`, state, elapsed time, and tokens with explicit completeness/missing indicators), queued `todo` requests below, and recent completed requests collapsed by default (`▸ ЗАВЕРШЁННЫЕ (N)`).
 
 Keyboard shortcuts:
-- Main screen (`ViewMain`): `↑`/`↓` or `j`/`k` (move selection), `PgUp`/`PgDn` (page), `Home`/`g` and `End`/`G` (top/bottom), `Tab` (switch between attention block and feed), `Enter` or `Space` (open question, blocker, request details, or toggle completed header), `c` (expand/collapse completed requests).
+- Main screen (`ViewMain`): `↑`/`↓` or `j`/`k` (move selection), `PgUp`/`PgDn` (page), `Home`/`g` and `End`/`G` (top/bottom), `Tab` (switch between attention block and feed), `Enter` or `Space` (open question, blocker, request details, or toggle completed header), `c` (expand/collapse completed requests), `b` (open Upstream goals Kanban), `t` (open Downstream all-tasks Kanban).
+- Upstream goals Kanban (`ViewKanbanGoals`): `←`/`→` or `h`/`l` (switch columns), `↑`/`↓` or `j`/`k`/`PgUp`/`PgDn`/`Home`/`g`/`End`/`G` (move selection in active column), `Tab` (jump to next non-empty column), `Enter` (open Downstream filtered to selected goal), `a` or `t` (open Downstream for all tasks), `f` (cycle project filter), `[`/`p` and `]`/`n` (previous/next page), `Esc` or `Backspace` (return to overview).
+- Downstream tasks Kanban (`ViewKanbanTasks`): `←`/`→` or `h`/`l` (switch columns), `↑`/`↓` or `j`/`k`/`PgUp`/`PgDn`/`Home`/`g`/`End`/`G` (move selection in active column), `Tab` (jump to next non-empty column), `Enter` (open `ViewRequest` for selected task), `a` (clear goal filter to show all tasks), `f` (cycle project filter), `[`/`p` and `]`/`n` (previous/next page), `Esc` or `Backspace` (return to previous view restoring selection, page, column, and scroll).
 - Question / blocker detail (`ViewAttention`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll), `Enter` or `d` (open linked request details), `Esc` or `Backspace` (return to previous view).
 - Request detail (`ViewRequest`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll), `t` or `Enter` (open «Время и ревью» report), `o` (open active question or blocker when available), `Esc` or `Backspace` (return to previous view).
 - «Время и ревью» report (`ViewRequestReport`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll), `p` (open «Приёмка и помощь» for card acceptance, final review, owner-credential records, recoveries, and `external_completion`), `a` (open «Сравнение агентов» for time and token shares), `c` or `Enter` (open «Сравнение карточек»), `Esc` or `Backspace` (return to request details preserving scroll).
@@ -1328,6 +1514,15 @@ Keyboard shortcuts:
 - «История карточки» (`ViewCardHistory`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g` (top), `End`/`G` (bottom of full history), `Esc` or `Backspace` (return to «Сравнение карточек» preserving selected `card_id` and scroll offset).
 - Help (`ViewHelp`, opened with `?`): `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`g`, `End`/`G` (scroll on narrow/short terminals), `Esc`/`Backspace`/`Enter`/`?`/`h` (close help preserving underlying view selection and scroll).
 - Global: `r` (force refresh, invalidating settled completed detail/report/acceptance/agent-comparison/card-comparison/card-history caches and resetting automatic retry budgets), `?` (toggle in-app keybinding help), `q` or `Ctrl+C` (exit cleanly, restoring alternate screen, cursor visibility, and full TTY `termios` without affecting the daemon queue or running agents).
+
+### Live Kanban boards and active workspace files (read-only)
+
+Stages 3A and 3B add strictly read-only Kanban observation and on-demand workspace path snapshots in `arteltui` without adding write commands, board approval, shared-file overlap matching, epic assembly, or WebUI.
+
+- **Upstream goals (`GET /v1/kanban/goals`)** returns one bounded page across active non-archived projects (`project_id`, `limit` 1..200 with default 50, `after` cursor, 4 MiB response cap). `arteltui` groups goals into `Идеи`, `Исследование`, `Согласование`, `В работе`, and `Завершено / Архив`. Completed work (`works_completed`) displays `Работы завершены · общая проверка не подтверждена` and omits any acceptance mark.
+- **Downstream tasks (`GET /v1/kanban/tasks`)** returns one bounded page of cards and cardless requests (`project_id`, `goal_id`, `limit` 1..200 with default 100, `after` cursor, 4 MiB cap). Columns map `planned` to `Ожидание`, `development` to `Разработка`, `review` to `Ревью`, `testing` to `Проверка`, `pull_request`/`release` to `Поставка` (with stage detail), `done`/`closed_external` (with explicit external-closure marker) to `Готово`, and unknown stages to a dedicated `Неизв. стадия` column. Cards prioritize title, role, confirmed 3A action and age from matching `acp_turns` (`activity_kind`, `activity_status`, `activity_observed_at`), and wait/question/blocker/review state.
+- **Narrow layout, pagination, and fault isolation** switch below 84 columns to one active column with neighbor hints and counters. Truncated pages and pages beyond page 1 state that counts apply to loaded data only. Live refreshes follow the selected ID across stage transitions and mark prior data stale on disconnect. A board error keeps `Esc` return to the overview working.
+- **Active request workspace files (`GET /v1/kanban/requests/{id}/files`)** run only while `ViewRequest` is open on an active `in_progress` request with fresh daemon connectivity, rate-limited (5s default) with at most one request in flight and without relying on `(HEAD, index mtime)` alone for uncommitted edits. The server verifies the ready worktree binding before and after reading Git within a 3s timeout and 512 KiB stream cap using `GIT_OPTIONAL_LOCKS=0` with disabled `fsmonitor`, external filters, and global config. Responses return up to 50 sanitized repository-relative paths without file contents or author attribution, hide `.git`, unsafe, control/BiDi, and sensitive names (`.env*`, keys, tokens, `secret`, `credential`), set `incomplete=true` whenever paths are hidden or truncated, distinguish unavailability from zero changes, and clear cached files immediately on disconnect, request closure, version/attempt/selection drift, or late responses.
 
 ### Request «Время и ревью» report (read-only)
 
@@ -1386,15 +1581,15 @@ Run isolated PTY end-to-end acceptance (no live agents or global settings) with 
 
 - `cmd/arteld` opens the store and starts workers for projects listed in its ACP config. `cmd/artelctl` sends owner or assignment-scoped operations over HTTP, including owner-only `artelctl projects register|list|readiness` (`cmd/artelctl/projects.go`). `cmd/arteltui` (`internal/tui`) is a standalone read-only Russian TUI over authenticated loopback HTTP (`GET` + bounded `/acp/v1/stream` SSE wakeups) with zero SQLite or write coupling. `cmd/artel-efficiency` (`internal/efficiency`) is a standalone offline read-only analyzer over saved `artelctl stats` / `requests reviews|transitions` JSON reports and summary tables with zero daemon, SQLite, HTTP, or credential coupling.
 - `internal/app/project_readiness.go`: performs read-only owner project listing (`GET /v1/projects`) and non-executing local readiness diagnostics (`GET /v1/projects/{id}/readiness`) separating declared configuration, local Git/ACP/`revmux` checks, `unverified` conditions, and the local delivery boundary without leaking paths, config contents, or secrets.
-- `internal/app/acp.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree`, `internal/revmuxrun`: run up to `max_concurrent_requests` (default `1`, max `8`) worker slots per configured project backed by unified fair ACP/`revmux` claiming (`store.ClaimProjectWork`) with strict single-executor exclusivity per request and shared root capacity across re-registrations, serialize per-request Git branch and linked worktree preparation and verified review tip-locked commits (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, and `request_reviews` records in `internal/store` persist across adapter processes.
+- `internal/app/acp.go`, `internal/app/background_operations.go`, `internal/app/epic_research.go`, `internal/app/epic_research_queue.go`, `internal/app/review.go`, `internal/app/workspaces.go`, `internal/worktree` (including bounded read-only worktree path observation in `internal/worktree/activity.go`), `internal/revmuxrun`: run up to `max_concurrent_requests` (default `1`, max `8`) worker slots per configured project backed by unified fair ACP/`revmux`/background-operation claiming (`store.ClaimProjectWork`) with strict single-executor exclusivity per request, shared root capacity across re-registrations, and explicit kind-based dispatch (`BackgroundOperations`, currently `epic_research`), serialize per-request Git branch and linked worktree preparation and verified review tip-locked commits (`<canonical-data-dir>.worktrees/<request-id>`, `artel/request/<request-id>`), execute read-only epic research in ephemeral detached worktrees using the trusted adapter's native policy or explicitly configured Landlock and seccomp-BPF, verify checkout filesystem/admin identity and commit ancestry, execute isolated `revmux` rounds under `<canonical-data-dir>.reviews`, and run turns via `internal/acp` in the request checkout. Request, workspace binding, card, channel, decision, `request_reviews`, and `background_operations`/`epic_research_attempts` records in `internal/store` persist across adapter processes.
 - `internal/local`: private XDG paths/overrides, credential checks and lifetime
   data-directory lock. Only numeric IPv4 loopback is accepted. No remote mode.
 - `internal/domain`, `internal/app`, `internal/store`, `internal/requestevents`, `internal/notifications`, `internal/callbacks`, `internal/blockreactions`: validation and transactional
-  SQLite ownership (schema v22, with overview indexes, per-round review metrics, delivery groups, durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts`, [initiator callbacks](architecture/20261215-initiator-callback-receiver.md) with bindings and attempts, and [delivery boundaries](architecture/delivery-boundaries.md) `project_delivery_policies` / `request_delivery_policies` / `request_deliveries` / `request_delivery_attempts` alongside request and manual store state). Immediate transactions commit mutation, event and receipt
+  SQLite ownership (schema v32, adding confirmed ACP attempt activity columns `activity_kind`, `activity_status`, and `activity_observed_at` on `acp_turns` over v31 `epic_research_attempts` mode/profile fingerprint, with overview and kanban read projections in `internal/store/overview.go` and `internal/store/kanban.go`, overview indexes, per-round review metrics, delivery groups, managed epic goals/versions/decisions/links, shared `background_operations` and `epic_research_attempts`, durable `request_events`, client-agnostic `request_notifications` / bindings / attempts, isolated opt-in `block_reaction_bindings` / `block_reactions` / `block_reaction_attempts`, [initiator callbacks](architecture/20261215-initiator-callback-receiver.md) with bindings and attempts, and [delivery boundaries](architecture/delivery-boundaries.md) `project_delivery_policies` / `request_delivery_policies` / `request_deliveries` / `request_delivery_attempts` alongside request and manual store state). Immediate transactions commit mutation, event and receipt
   together. CAS protects task/project/queue/binding/notification/reaction versions; no-op does not append events.
   WAL/FULL and versioned migrations preserve confirmed state across restarts;
   incompatible databases fail instead of being recreated. The old bot database format is outside the migration path.
-- `internal/api`, `api/openapi.yaml`: authenticated CRUD/snapshot/history/SSE.
+- `internal/api` (including owner-only read-only kanban handlers in `internal/api/kanban.go`), `api/openapi.yaml`: authenticated CRUD/snapshot/history/SSE.
   Browser Origins, unsafe Hosts, unknown fields and oversized payloads are rejected.
   Pinned kin-openapi tests check all operations. Database identity scopes cursors.
 - `tests/e2e` checks recovery against a real daemon, CLI, authenticated HTTP, temporary Pi processes and deterministic ACP adapters.

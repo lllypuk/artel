@@ -43,6 +43,20 @@ var (
 	ErrResearchRuntimeCleanup = errors.New("research runtime directory cleanup failed")
 )
 
+func probeResearchMode(mode acp.ResearchMode) error {
+	switch mode {
+	case acp.ResearchNative:
+		return acp.ProbeResearchSupervision()
+	case acp.ResearchLandlock:
+		researchHooksMu.RLock()
+		probeFn := probeResearchIsolation
+		researchHooksMu.RUnlock()
+		return probeFn()
+	default:
+		return acp.ErrIsolationUnavailable
+	}
+}
+
 var (
 	researchHooksMu               sync.RWMutex
 	probeResearchIsolation        = acp.ProbeResearchIsolation
@@ -64,9 +78,8 @@ type ResearchExecutor struct {
 	// WorkspaceForbiddenRoots). It is NOT used to deny read access to shared
 	// executables under /usr.
 	ForbiddenRoots []string
-	// PrivateReadDeniedPaths lists private secret/state roots (for example
-	// ResearchPrivateDeniedPaths) that must never be readable by the isolated
-	// research process or its descendants.
+	// PrivateReadDeniedPaths protects path validation for both modes and
+	// denies Landlock reads. Native command isolation depends on the adapter.
 	PrivateReadDeniedPaths []string
 	CleanupLock            *os.File
 	// LockProject optionally serializes per-project Git worktree add/remove
@@ -79,10 +92,9 @@ type ResearchExecutor struct {
 	pendingCleanups    sync.WaitGroup
 }
 
-// ResearchPrivateDeniedPaths returns the private credential, grant, database,
-// review-config, and role-home directories that an isolated research turn must
-// never read. Shared executables such as artelctl, revmux, or agy binaries are
-// intentionally excluded so installed or shared binaries remain runnable.
+// ResearchPrivateDeniedPaths lists private roots for path validation and the
+// Landlock read restrictions. Shared executables are excluded. In native mode
+// the adapter enforces its own command policy and receives its designated HOME.
 func ResearchPrivateDeniedPaths(paths local.Paths, instance string, config acp.Config) []string {
 	grants := GrantDirectory(paths.DataDir, instance)
 	roots := make([]string, 0, 4+4*len(config.Projects))
@@ -97,6 +109,9 @@ func ResearchPrivateDeniedPaths(paths local.Paths, instance string, config acp.C
 		}
 		if proj.Developer.Home != "" {
 			roots = append(roots, proj.Developer.Home)
+		}
+		if proj.Research != nil && proj.Research.Profile != nil {
+			roots = append(roots, proj.Research.Profile.Home)
 		}
 		if proj.Review != nil {
 			for _, p := range []string{proj.Review.ConfigDir, proj.Review.Home} {
@@ -115,15 +130,19 @@ type ResearchRequest struct {
 	ExpectedRepoCommonDir string
 	PinnedSHA             string
 	Profile               acp.Profile
+	Executable            string
+	Mode                  acp.ResearchMode
+	SandboxOption         *acp.Option
 	Prompt                string
 	AllowedReadPaths      []string
 	Timeout               time.Duration
 	MaxOutputBytes        int
-	BeforePrompt          func(sessionID string, info acp.SessionInfo) error
+	BeforeLaunch          func() error
+	BeforePrompt          func(ctx context.Context, sessionID string, info acp.SessionInfo) error
 }
 
 // ResearchOutcome holds the verified output and observation of a single
-// completed research turn. Output is populated only after OS-isolated
+// completed research turn. Output is populated only after supervised
 // execution, confirmed descendant reaping, independent post-turn Git
 // verification, and successful cleanup of all ephemeral turn directories.
 type ResearchOutcome struct {
@@ -151,13 +170,12 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 		return ResearchOutcome{Observation: acp.TurnObservation{FailureKind: acp.FailurePreflight}}, err
 	}
 	researchHooksMu.RLock()
-	probeFn := probeResearchIsolation
 	runFn := runResearchACP
 	afterTurnHook := afterResearchTurnBeforeVerify
 	beforeCleanupHook := beforeResearchCleanupHook
 	researchHooksMu.RUnlock()
 
-	if err := probeFn(); err != nil {
+	if err := probeResearchMode(req.Mode); err != nil {
 		return ResearchOutcome{Observation: acp.TurnObservation{FailureKind: acp.FailurePreflight}}, err
 	}
 
@@ -193,22 +211,45 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 	}
 	defer func() { _ = cleanupAll() }()
 
+	var acpBeforePrompt func(sessionID string, info acp.SessionInfo) error
+	if req.BeforePrompt != nil {
+		acpBeforePrompt = func(sessionID string, info acp.SessionInfo) error {
+			if err := turnCtx.Err(); err != nil {
+				return err
+			}
+			return req.BeforePrompt(turnCtx, sessionID, info)
+		}
+	}
+
+	home, denied := rt.homeDir, e.deniedPaths(req.Profile.Home)
+	if req.Mode == acp.ResearchNative {
+		home = req.Profile.Home
+		denied = slices.DeleteFunc(denied, func(path string) bool { return path == home })
+	}
 	acpTurn := acp.ResearchTurn{
 		Profile:              req.Profile,
+		Executable:           req.Executable,
+		Mode:                 req.Mode,
+		SandboxOption:        req.SandboxOption,
 		Workspace:            wt.Path,
 		RepoCommonDir:        wt.RepoCommonDir,
 		ProjectRoot:          wt.ProjectRoot,
 		ManagedWorktreesRoot: e.DataDir + ".worktrees",
-		HomeDir:              rt.homeDir,
+		HomeDir:              home,
 		TempDir:              rt.tmpDir,
 		AllowedReadPaths:     slices.Clone(req.AllowedReadPaths),
-		DeniedPaths:          e.deniedPaths(req.Profile.Home),
+		DeniedPaths:          denied,
 		Prompt:               buildResearchPrompt(wt.BaseRevision, req.Prompt),
 		MaxOutputBytes:       req.MaxOutputBytes,
-		BeforePrompt:         req.BeforePrompt,
+		BeforePrompt:         acpBeforePrompt,
 		CleanupLock:          e.CleanupLock,
 	}
 
+	if req.BeforeLaunch != nil {
+		if err := req.BeforeLaunch(); err != nil {
+			return ResearchOutcome{Observation: acp.TurnObservation{FailureKind: acp.FailurePreflight}}, joinPrimaryAndCleanup(err, cleanupAll())
+		}
+	}
 	acpRes, turnErr := runFn(turnCtx, acpTurn)
 	if turnErr != nil {
 		// When descendant reaping is unconfirmed (ErrCleanupPending), skip

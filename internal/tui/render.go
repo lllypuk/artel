@@ -23,9 +23,15 @@ const (
 	ansiBoldGrn = "\x1b[1;32m"
 )
 
+type styledSpan struct {
+	text  string
+	style string
+}
+
 type styledLine struct {
 	text  string
 	style string
+	spans []styledSpan
 	key   string
 }
 
@@ -37,14 +43,18 @@ func Render(s *State, width, height int, now time.Time) string {
 	b.Grow(len(lines) * (width + 16))
 	b.WriteString("\x1b[H")
 	for i, line := range lines {
-		safe := SanitizePreservingSpaces(RedactSecret(line.text, s.Secret))
-		fitted := PadRight(safe, width)
-		if line.style != "" {
-			b.WriteString(line.style)
-			b.WriteString(fitted)
-			b.WriteString(ansiReset)
+		if len(line.spans) > 0 {
+			renderStyledSpans(&b, line.spans, width, s.Secret)
 		} else {
-			b.WriteString(fitted)
+			safe := SanitizePreservingSpaces(RedactSecret(line.text, s.Secret))
+			fitted := PadRight(safe, width)
+			if line.style != "" {
+				b.WriteString(line.style)
+				b.WriteString(fitted)
+				b.WriteString(ansiReset)
+			} else {
+				b.WriteString(fitted)
+			}
 		}
 		if i < len(lines)-1 {
 			b.WriteString("\r\n")
@@ -53,12 +63,46 @@ func Render(s *State, width, height int, now time.Time) string {
 	return b.String()
 }
 
+func renderStyledSpans(b *strings.Builder, spans []styledSpan, width int, secret string) {
+	rem := width
+	for _, sp := range spans {
+		if rem <= 0 {
+			break
+		}
+		safe := SanitizePreservingSpaces(RedactSecret(sp.text, secret))
+		clipped := Truncate(safe, rem)
+		w := DisplayWidth(clipped)
+		if w == 0 {
+			continue
+		}
+		if sp.style != "" {
+			b.WriteString(sp.style)
+			b.WriteString(clipped)
+			b.WriteString(ansiReset)
+		} else {
+			b.WriteString(clipped)
+		}
+		rem -= w
+	}
+	if rem > 0 {
+		b.WriteString(strings.Repeat(" ", rem))
+	}
+}
+
 // RenderPlainLines renders the screen without ANSI color sequences for
 // deterministic assertions in tests.
 func RenderPlainLines(s *State, width, height int, now time.Time) []string {
 	lines := buildScreenLines(s, width, height, now)
 	out := make([]string, len(lines))
 	for i, line := range lines {
+		if len(line.spans) > 0 {
+			var sb strings.Builder
+			for _, sp := range line.spans {
+				sb.WriteString(SanitizePreservingSpaces(RedactSecret(sp.text, s.Secret)))
+			}
+			out[i] = strings.TrimRight(Truncate(sb.String(), width), " ")
+			continue
+		}
 		safe := SanitizePreservingSpaces(RedactSecret(line.text, s.Secret))
 		out[i] = strings.TrimRight(Truncate(safe, width), " ")
 	}
@@ -88,28 +132,7 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 		bodyHeight = 1
 	}
 
-	cur := s.CurrentView()
-	var body []styledLine
-	switch cur.Kind {
-	case ViewHelp:
-		body = renderHelpBody(cur, width, bodyHeight)
-	case ViewAttention:
-		body = renderAttentionDetailBody(s, cur, width, bodyHeight)
-	case ViewRequest:
-		body = renderRequestDetailBody(s, cur, width, bodyHeight)
-	case ViewRequestReport:
-		body = renderRequestReportBody(s, cur, width, bodyHeight)
-	case ViewCardCompare:
-		body = renderCardCompareBody(s, cur, width, bodyHeight)
-	case ViewCardHistory:
-		body = renderCardHistoryBody(s, cur, width, bodyHeight)
-	case ViewAgentCompare:
-		body = renderAgentCompareBody(s, cur, width, bodyHeight)
-	case ViewRequestAcceptance:
-		body = renderRequestAcceptanceBody(s, cur, width, bodyHeight)
-	default:
-		body = renderMainBody(s, width, bodyHeight)
-	}
+	body := renderViewBody(s, s.CurrentView(), width, bodyHeight, now)
 
 	out := make([]styledLine, 0, height)
 	out = append(out, header...)
@@ -125,6 +148,33 @@ func buildScreenLines(s *State, width, height int, now time.Time) []styledLine {
 		out = out[:height]
 	}
 	return out
+}
+
+func renderViewBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Time) []styledLine {
+	switch cur.Kind {
+	case ViewHelp:
+		return renderHelpBody(cur, width, bodyHeight)
+	case ViewKanbanGoals:
+		return renderKanbanGoalsBody(s, cur, width, bodyHeight, now)
+	case ViewKanbanTasks:
+		return renderKanbanTasksBody(s, cur, width, bodyHeight, now)
+	case ViewAttention:
+		return renderAttentionDetailBody(s, cur, width, bodyHeight)
+	case ViewRequest:
+		return renderRequestDetailBody(s, cur, width, bodyHeight, now)
+	case ViewRequestReport:
+		return renderRequestReportBody(s, cur, width, bodyHeight)
+	case ViewCardCompare:
+		return renderCardCompareBody(s, cur, width, bodyHeight)
+	case ViewCardHistory:
+		return renderCardHistoryBody(s, cur, width, bodyHeight)
+	case ViewAgentCompare:
+		return renderAgentCompareBody(s, cur, width, bodyHeight)
+	case ViewRequestAcceptance:
+		return renderRequestAcceptanceBody(s, cur, width, bodyHeight)
+	default:
+		return renderMainBody(s, width, bodyHeight)
+	}
 }
 
 func renderHeader(s *State, width int, now time.Time) []styledLine {
@@ -242,6 +292,11 @@ func renderFooter(s *State, width int) styledLine {
 	switch cur.Kind {
 	case ViewHelp:
 		return styledLine{text: " ↑/↓ прокрутка · Esc/Enter закрыть справку · q выход", style: ansiReverse}
+	case ViewKanbanGoals:
+		return styledLine{text: formatKanbanGoalsFooter(width), style: ansiReverse}
+	case ViewKanbanTasks:
+		filtered := cur.KanbanTasks != nil && cur.KanbanTasks.GoalID != ""
+		return styledLine{text: formatKanbanTasksFooter(width, filtered), style: ansiReverse}
 	case ViewAttention:
 		return styledLine{text: " ↑/↓ прокрутка · Enter детали запроса · Esc назад · r обновить · q выход", style: ansiReverse}
 	case ViewRequest:
@@ -263,7 +318,7 @@ func renderFooter(s *State, width int) styledLine {
 	case ViewRequestAcceptance:
 		return styledLine{text: " ↑/↓ прокрутка · PgUp/Dn страница · Esc назад · r обновить · ? справка · q выход", style: ansiReverse}
 	default:
-		return styledLine{text: " ↑/↓ выбор · Tab внимание/лента · Enter открыть · c завершённые · r обновить · ? справка · q выход", style: ansiReverse}
+		return styledLine{text: formatMainFooter(width), style: ansiReverse}
 	}
 }
 
@@ -912,7 +967,7 @@ func appendBlockerBodyLines(lines []styledLine, d *AttentionDetail, width int, s
 	return lines
 }
 
-func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []styledLine {
+func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int, now time.Time) []styledLine {
 	if cur.Request == nil {
 		return []styledLine{{text: "  Нет выбранного запроса.", style: ansiDim}}
 	}
@@ -929,6 +984,7 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []
 	}
 	if d.LoadError != "" {
 		lines = append(lines, styledLine{}, styledLine{text: "  Ошибка: " + d.LoadError, style: ansiRed})
+		lines = appendRequestLiveUncertain(lines, s, width)
 		return sliceScrolledLines(lines, cur, bodyHeight)
 	}
 	if d.Request != nil {
@@ -937,21 +993,23 @@ func renderRequestDetailBody(s *State, cur *ViewFrame, width, bodyHeight int) []
 		if req.ReviewRequired {
 			revReq = "обязательно (revmux)"
 		}
+		state := req.State
+		s.syncRequestStateFromSnapshot(d.RequestID, &state)
 		lines = append(lines, styledLine{
-			text: fmt.Sprintf(" Состояние: %s · Внешнее ревью: %s · ID: %s", requestStateRU(req.State), revReq, req.ID),
+			text: fmt.Sprintf(" Состояние: %s · Внешнее ревью: %s · ID: %s", requestStateRU(state), revReq, req.ID),
 		})
 		lines = appendWrappedSection(lines, "Цель:", req.Goal, width, ansiBold, s.Secret)
 	}
 
 	lines = appendRequestMetricsLines(lines, d, width, s.Secret)
+	lines = appendRequestLiveLines(lines, s, d, width, now)
+	lines = appendRequestFilesLines(lines, s, d, width, now)
 	if d.Request != nil && d.Request.State == domain.RequestClosedExternal {
 		for _, dec := range d.Decisions {
 			if strings.TrimSpace(dec.Choice) == "" {
 				lines = appendWrappedSection(lines, "Вопрос без ответа на момент закрытия:", dec.Question, width, ansiDim, s.Secret)
 			}
 		}
-	} else {
-		lines = appendRequestAttentionLines(lines, s, d, width)
 	}
 	lines = appendRequestCardsLines(lines, d, width, s.Secret)
 	lines = appendRequestSummaryLines(lines, d, width, s.Secret)
@@ -983,68 +1041,11 @@ func appendRequestMetricsLines(lines []styledLine, d *RequestDetail, width int, 
 		FormatReportDurationMS(elapsed), activeStr, m.Usage.ACPTurns, tokStr)
 	lines = appendWrappedSection(lines, "Метрики:", summary, width, "", secret)
 	lines = append(lines, styledLine{text: "  Отчёт «Время и ревью»: нажмите t или Enter", style: ansiCyan})
-	if len(m.Live.Running) > 0 {
-		r := m.Live.Running[0]
-		liveText := fmt.Sprintf("%s (%s) · %s", formatAgentSpec(r.Role, r.Adapter, r.ConfiguredModel), r.TurnPhase, FormatDurationMS(r.ElapsedMS))
-		lines = appendWrappedSection(lines, "Сейчас выполняется:", liveText, width, ansiGreen, secret)
-	}
 	if len(d.Reviews) > 0 {
 		rv := d.Reviews[len(d.Reviews)-1]
-		rvText := fmt.Sprintf("Раунд %d (%s): %s", rv.Round, SanitizeInline(rv.Profile), reviewStateRU(rv.State))
-		lines = appendWrappedSection(lines, "Ревью:", rvText, width, ansiCyan, secret)
-	}
-	return lines
-}
-
-func appendRequestAttentionLines(lines []styledLine, s *State, d *RequestDetail, width int) []styledLine {
-	openQ := 0
-	for _, dec := range d.Decisions {
-		if strings.TrimSpace(dec.Choice) == "" {
-			openQ++
-		}
-	}
-	if d.Metrics != nil && (d.DecisionsFailed || d.HistoryClipped || len(d.Metrics.Live.WaitingForOwner) > openQ) {
-		openQ = max(openQ, len(d.Metrics.Live.WaitingForOwner))
-	}
-	blockedCount := 0
-	if d.Metrics != nil {
-		blockedCount = len(d.Metrics.Live.Blocked)
-	}
-	if openQ == 0 && blockedCount == 0 {
-		return lines
-	}
-	hint := ""
-	if _, ok := s.findAttentionForRequest(d.RequestID); ok {
-		hint = " (нажмите o чтобы открыть)"
-	}
-	lines = append(lines, styledLine{}, styledLine{
-		text:  fmt.Sprintf(" Требует внимания: вопросов владельцу — %d, блокировок — %d%s", openQ, blockedCount, hint),
-		style: ansiBoldYel,
-	})
-	for _, dec := range d.Decisions {
-		if strings.TrimSpace(dec.Choice) == "" {
-			lines = appendWrappedSection(lines, "  Открытый вопрос:", dec.Question, width, ansiYellow, s.Secret)
-		}
-	}
-	if blockedCount > 0 {
-		switch {
-		case d.ChannelTruncated:
-			lines = append(lines, styledLine{text: "   Причина блокировки: канал обрезан — актуальное сообщение демона дочитывается…", style: ansiYellow})
-		case len(d.BlockerNotices) > 0:
-			for _, bn := range d.BlockerNotices {
-				who := bn.Role
-				if bn.CardTitle != "" {
-					who = bn.CardTitle
-				}
-				label := fmt.Sprintf("  Причина блокировки (%s):", who)
-				body := bn.Notice
-				if body == "" {
-					body = bn.BlockerKind
-				}
-				lines = appendWrappedSection(lines, label, body, width, ansiRed, s.Secret)
-			}
-		case d.ChannelNotice != "":
-			lines = appendWrappedSection(lines, "  Причина блокировки:", d.ChannelNotice, width, ansiRed, s.Secret)
+		if rv.State != domain.RequestReviewPending && rv.State != domain.RequestReviewRunning {
+			rvText := fmt.Sprintf("Раунд %d (%s): %s", rv.Round, SanitizeInline(rv.Profile), reviewStateRU(rv.State))
+			lines = appendWrappedSection(lines, "Последнее записанное ревью:", rvText, width, ansiCyan, secret)
 		}
 	}
 	return lines
@@ -1164,6 +1165,7 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		"  Tab                — переход между блоком внимания и лентой",
 		"  Enter или Пробел   — открыть элемент или раскрыть завершённые",
 		"  c                  — раскрыть или свернуть завершённые запросы",
+		"  b / t              — открыть канбан целей (Upstream) или всех задач (Downstream)",
 		"",
 		"В деталях, «Время и ревью», «Приёмка и помощь», агентах, сравнении и истории карточки:",
 		"  ↑ / ↓, j / k       — прокрутка; в сравнении — прокрутка высокой записи и выбор карточки",
@@ -1177,6 +1179,16 @@ func renderHelpBody(cur *ViewFrame, width, bodyHeight int) []styledLine {
 		"  Enter              — из сравнения карточек открыть историю выбранной карточки",
 		"  o                  — из деталей запроса открыть его вопрос или блокировку",
 		"  Esc или Backspace  — вернуться назад с сохранением выбора и прокрутки",
+		"",
+		"На досках канбана (цели Upstream и задачи Downstream):",
+		"  ← / → или h / l    — переход между колонками (на узком экране — смена колонки)",
+		"  ↑ / ↓ или j / k    — выбор карточки в колонке (PgUp/Dn, Home/g, End/G)",
+		"  Tab                — переход к следующей непустой колонке",
+		"  Enter              — из цели открыть её работы; из задачи открыть детали запроса",
+		"  a                  — открыть или показать все задачи без фильтра цели",
+		"  f                  — переключить фильтр проекта",
+		"  [ / p и ] / n      — предыдущая и следующая страница доски",
+		"  Esc или Backspace  — вернуться назад с сохранением выбора, страницы и прокрутки",
 		"",
 		"Глобально и в справке:",
 		"  r                  — принудительное обновление и сброс кэша/лимита повторов",

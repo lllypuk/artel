@@ -574,34 +574,36 @@ func (s *Store) LinkRequestToEpicGoal(ctx context.Context, actor, key string, in
 	return res, tx.Commit()
 }
 
-func reviseEpicGoalVersionTx(ctx context.Context, tx *sql.Tx, actor, goalID string, in ReviseEpicGoalVersionInput, turn *EpicResearchTurn) ([]byte, error) {
+const epicResearchResultReceiptPrefix = "epic-research-result:"
+
+func reviseEpicGoalVersionTx(ctx context.Context, tx *sql.Tx, actor, goalID string, in ReviseEpicGoalVersionInput, turn *EpicResearchTurn) ([]byte, int64, error) {
 	goal, err := loadEpicGoalRowTx(ctx, tx, goalID)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if goal.ProjectID != in.ProjectID {
-		return nil, &domain.Error{Code: "forbidden", Message: "epic goal belongs to a different project"}
+		return nil, 0, &domain.Error{Code: "forbidden", Message: "epic goal belongs to a different project"}
 	}
 	if err := writableProjectTx(ctx, tx, goal.ProjectID); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if (goal.Brief != "" && actor != domain.RequestOwner && turn == nil) || (turn != nil && goal.Brief == "") {
-		return nil, domain.Conflict("managed proposal requires owner or verified research")
+		return nil, 0, domain.Conflict("managed proposal requires owner or verified research")
 	}
 	var prev domain.EpicGoalVersion
 	if goal.CurrentVersion > 0 {
 		prev, err = loadLatestEpicGoalVersionTx(ctx, tx, goal.ID)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if err := domain.CheckEpicGoalVersion(in.ExpectedVersion, prev.Version); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	links, err := loadEpicGoalLinksTx(ctx, tx, goal.ID)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	next := domain.EpicGoalVersion{
 		GoalID:        goal.ID,
@@ -617,7 +619,7 @@ func reviseEpicGoalVersionTx(ctx context.Context, tx *sql.Tx, actor, goalID stri
 	}
 	if goal.Brief != "" {
 		if err := domain.ValidateEpicProposal(next, &prev); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		next.Diff = domain.DiffEpicProposal(prev, next)
 		for i, link := range next.Requests {
@@ -630,12 +632,13 @@ func reviseEpicGoalVersionTx(ctx context.Context, tx *sql.Tx, actor, goalID stri
 			next.ResearchBaseSHA = turn.BaseSHA
 		}
 	} else if err := domain.ValidateEpicGoalVersion(next, &prev); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := verifyLinkedDeliveryItemsPreservedTx(ctx, tx, goal.ID, next.DeliveryScope); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return persistNextEpicGoalVersionTx(ctx, tx, goal, next, now)
+	body, err := persistNextEpicGoalVersionTx(ctx, tx, goal, next, now)
+	return body, next.Version, err
 }
 
 // ReviseEpicGoalVersion records a new immutable condition version for goalID,
@@ -663,7 +666,10 @@ func (s *Store) reviseEpicGoal(ctx context.Context, actor, goalID, key string, i
 	defer func() { _ = tx.Rollback() }()
 	m := epicGoalMutation(epicGoalActionRevise, actor, goalID, key, in)
 	if turn != nil {
-		m = epicGoalMutation("research", actor, goalID, key, struct {
+		// Scope the research result receipt under an internal non-UUID prefix so
+		// a client reusing the visible attempt_id as X-Idempotency-Key cannot
+		// collide with or block result persistence.
+		m = epicGoalMutation("research", actor, goalID, epicResearchResultReceiptPrefix+key, struct {
 			Turn     EpicResearchTurn
 			Proposal ReviseEpicGoalVersionInput
 		}{*turn, in})
@@ -671,13 +677,28 @@ func (s *Store) reviseEpicGoal(ctx context.Context, actor, goalID, key string, i
 	if res, found, err := resultReplay(ctx, tx, m, false); err != nil || found {
 		return res, err
 	}
-	nextBody, err := reviseEpicGoalVersionTx(ctx, tx, actor, goalID, in, turn)
+	if turn != nil {
+		if !observerUUID(turn.Claim) {
+			return Result{}, domain.Conflict("verified isolated research required")
+		}
+		if err := verifyRunningEpicResearchAttemptTx(ctx, tx, *turn); err != nil {
+			return Result{}, err
+		}
+	}
+	nextBody, nextVersion, err := reviseEpicGoalVersionTx(ctx, tx, actor, goalID, in, turn)
 	if err != nil {
 		return Result{}, err
 	}
 	res := Result{Status: 200, Body: nextBody}
 	if err := resultReceipt(ctx, tx, m, res); err != nil {
 		return Result{}, err
+	}
+	if turn != nil {
+		now := s.acpNow().UTC().Format(time.RFC3339Nano)
+		if err := finishBackgroundOperationWithClaimTx(ctx, tx, turn.TurnID, domain.BackgroundOperationEpicResearch,
+			domain.BackgroundOperationRunning, turn.Claim, domain.BackgroundOperationSucceeded, "", now, &nextVersion); err != nil {
+			return Result{}, err
+		}
 	}
 	return res, tx.Commit()
 }

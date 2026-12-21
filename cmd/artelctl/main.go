@@ -21,7 +21,7 @@ func run(args []string, out, errOut io.Writer) int {
 		case "--help", "-h":
 			return printOutput(out, "Usage: artelctl --help | --version | status|snapshot --json | observer ... | delivery enable|revoke ... | results submit ... | reviews attach ... | projects --help | requests --help | epic-goals --help | delivery-groups --help | notifications --help | callbacks --help | block-reactions --help | stats project|request|reviews|task|agents [flags]")
 		case "--version":
-			return printOutput(out, "artelctl 0.1.0-dev")
+			return printOutput(out, "artelctl 0.1.0")
 		}
 	}
 	if len(args) > 0 {

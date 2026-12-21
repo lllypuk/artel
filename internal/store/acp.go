@@ -284,7 +284,10 @@ func (t *requestTx) schedule(value any) error {
 			// New arrivals join behind waiting requests, ahead of the most
 			// recently served request when both have the same turn number.
 			if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO acp_request_queue(request_id,project_id,workspace,last_turn)
- SELECT ?,p.id,p.root_path,coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=p.id),0)
+ SELECT ?,p.id,p.root_path,max(
+  coalesce((SELECT max(last_turn) FROM acp_request_queue WHERE project_id=p.id),0),
+  coalesce((SELECT max(queue_turn) FROM background_operations WHERE project_id=p.id),0)
+ )
  FROM projects p WHERE p.id=?`, v.ID, v.ProjectID); err != nil {
 				return err
 			}
@@ -1099,6 +1102,9 @@ func (s *Store) RecoverACP(ctx context.Context) error {
 		return err
 	}
 	if err := s.RecoverReviews(ctx); err != nil {
+		return err
+	}
+	if err := s.RecoverBackgroundOperations(ctx); err != nil {
 		return err
 	}
 	for {

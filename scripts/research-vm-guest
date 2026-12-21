@@ -1,0 +1,94 @@
+#!/bin/bash
+set -euo pipefail
+umask 022
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/shm
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
+ip link set lo up
+mode="$(sed -n 's/.* artel_ci=\([^ ]*\).*/\1/p' /proc/cmdline)"
+
+as_test_user() {
+    setpriv --reuid=2000 --regid=2000 --clear-groups env -i \
+        PATH=/usr/local/bin:/usr/bin:/bin HOME=/work/home TMPDIR=/work/tmp \
+        ARTEL_CI_NO_LANDLOCK="${no_landlock:-0}" "$@"
+}
+
+as_test_user sh -eu -c '
+    cat /proc/thread-self/children >/dev/null
+    probe="$(mktemp /dev/shm/.artel-ci-write.XXXXXX)"
+    rm -- "$probe"
+'
+uname -r
+python3 - "$mode" <<'PY'
+import ctypes
+import os
+import sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+abi = libc.syscall(444, ctypes.c_void_p(), ctypes.c_size_t(0), ctypes.c_uint(1))
+detail = f"ABI {abi}" if abi >= 0 else os.strerror(ctypes.get_errno())
+print(f"Landlock {detail}", flush=True)
+if sys.argv[1] == "supported" and abi < 9:
+    sys.exit("guest requires Landlock ABI >= 9")
+if sys.argv[1] == "unavailable" and abi >= 0:
+    sys.exit("fail-closed guest must boot with Landlock disabled")
+PY
+
+run_tests() (
+    package="$1"
+    shift
+    cd "/work/source/internal/$package"
+    log="$(mktemp)"
+    trap 'rm -f -- "$log"' EXIT
+    if [[ "$#" == 0 ]]; then
+        mapfile -t expected < research.tests
+        [[ "${#expected[@]}" -gt 0 ]]
+        names="$(paste -sd '|' research.tests)"
+        pattern="^($names)$"
+    else
+        pattern="$1"
+        expected=("$2")
+    fi
+    as_test_user ./research.test -test.v -test.count=1 -test.timeout=20m -test.run "$pattern" | tee "$log"
+    if grep -Eq '^[[:space:]]*--- SKIP:' "$log"; then
+        echo "Skipped research test in $package" >&2
+        exit 1
+    fi
+    for name in "${expected[@]}"; do
+        awk -v test="$name" '
+            $1 == "---" && $2 == "PASS:" && $3 == test { count++ }
+            END { exit (count != 1) }
+        ' "$log" || { echo "Missing or duplicate PASS for $name in $package" >&2; exit 1; }
+    done
+)
+
+case "$mode" in
+    supported)
+        run_tests acp
+        run_tests app
+        ;;
+    unavailable)
+        no_landlock=1
+        run_tests acp '^TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable$/^preflight_probe_unavailable$' \
+            'TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable/preflight_probe_unavailable'
+        run_tests app '^TestResearchExecutorIsolationFailureBlocksBeforeStart$' \
+            'TestResearchExecutorIsolationFailureBlocksBeforeStart'
+        run_tests app '^TestEpicResearchQueueLiveLandlockAdapter$' \
+            'TestEpicResearchQueueLiveLandlockAdapter'
+        run_tests app '^TestEpicResearchQueueLiveNativeAdapter$' \
+            'TestEpicResearchQueueLiveNativeAdapter'
+        ;;
+    *) exit 1 ;;
+esac
+
+echo "ARTEL_CI_PASS $mode"
+python3 - <<'PY'
+import os
+
+with open("/dev/port", "wb", buffering=0) as port:
+    port.seek(0xf4, os.SEEK_SET)
+    port.write(b"\x10")
+PY

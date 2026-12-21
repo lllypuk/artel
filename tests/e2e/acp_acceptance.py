@@ -1,14 +1,19 @@
 """Submit work through the owner CLI to a real daemon and deterministic ACP adapters."""
 from contextlib import contextmanager
+from datetime import datetime
 import http.client
 import json
 import os
 from pathlib import Path
 import re
 import select
+import shutil
+import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -1470,6 +1475,388 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         finally:
             self.config = saved_config
 
+    def epic_cli_raw(self, command, *args, endpoint=None):
+        ep = endpoint or self.endpoint
+        return subprocess.run(
+            [BIN / "artelctl", "epic-goals", command, "--endpoint", ep, "--token-file", str(self.token), *args],
+            env=self.env, text=True, capture_output=True, timeout=30, check=False,
+        )
+
+    def epic_cli(self, command, *args, endpoint=None):
+        res = self.epic_cli_raw(command, *args, endpoint=endpoint)
+        assert res.returncode == 0, (command, args, res.returncode, res.stdout, res.stderr)
+        assert res.stderr == "", (command, args, res.stderr)
+        return json.loads(res.stdout)
+
+    def _run_with_dropped_response(self, command, *args):
+        """Forward one owner CLI POST to arteld, assert 200 committed, then drop the socket."""
+        target_host, target_port_s = self.endpoint.removeprefix("http://").split(":")
+        target_port = int(target_port_s)
+        committed = {}
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        proxy_port = srv.getsockname()[1]
+        srv.listen(1)
+
+        def forward_and_drop():
+            try:
+                client, _ = srv.accept()
+                try:
+                    raw = b""
+                    while b"\r\n\r\n" not in raw:
+                        chunk = client.recv(65536)
+                        if not chunk:
+                            return
+                        raw += chunk
+                    head, rest = raw.split(b"\r\n\r\n", 1)
+                    cl = 0
+                    req_lines = head.decode("iso-8859-1").split("\r\n")
+                    method, req_path, _ = req_lines[0].split(" ", 2)
+                    headers = {}
+                    for hline in req_lines[1:]:
+                        k, v = hline.split(":", 1)
+                        headers[k.strip()] = v.strip()
+                        if k.strip().lower() == "content-length":
+                            cl = int(v.strip())
+                    while len(rest) < cl:
+                        chunk = client.recv(65536)
+                        if not chunk:
+                            break
+                        rest += chunk
+                    headers["Host"] = f"{target_host}:{target_port}"
+                    conn = http.client.HTTPConnection(target_host, target_port, timeout=15)
+                    try:
+                        conn.request(method, req_path, rest[:cl], headers)
+                        resp = conn.getresponse()
+                        committed["status"] = resp.status
+                        committed["body"] = resp.read().decode("utf-8")
+                    finally:
+                        conn.close()
+                finally:
+                    # Drop the response without replying so CLI reports unknown outcome with retry key.
+                    client.close()
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=forward_and_drop, daemon=True)
+        t.start()
+        res = self.epic_cli_raw(command, *args, endpoint=f"http://127.0.0.1:{proxy_port}")
+        t.join(timeout=15)
+        assert not t.is_alive(), "drop proxy thread hung"
+        assert committed.get("status") == 200, committed
+        return res, json.loads(committed["body"])
+
+    def _sqlite_count(self, query, params=()):
+        conn = sqlite3.connect(f"file:{self.root / 'db/artel.sqlite'}?mode=ro", uri=True)
+        try:
+            row = conn.execute(query, params).fetchone()
+            return row[0] if row else 0
+        finally:
+            conn.close()
+
+    def _sqlite_rows(self, query, params=()):
+        conn = sqlite3.connect(f"file:{self.root / 'db/artel.sqlite'}?mode=ro", uri=True)
+        try:
+            return conn.execute(query, params).fetchall()
+        finally:
+            conn.close()
+
+    def _wait_epic(self, predicate, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            val = predicate()
+            if val:
+                return val
+            time.sleep(0.1)
+        raise AssertionError("timed out waiting for epic research condition")
+
+    def verify_epic_research_e2e(self):
+        """End-to-end verification of Epic 16 stage 2C on real arteld/artelctl under Landlock."""
+        epic_repo = self.root / "epic-research-repo"
+        epic_coord_home = self.root / "epic-research-coord"
+        epic_dev_home = self.root / "epic-research-dev"
+        for d in (epic_repo, epic_coord_home, epic_dev_home):
+            d.mkdir(mode=0o700)
+        self.git_in(epic_repo, "init", "-q")
+        (epic_repo / "README.txt").write_text("epic-research-base\n", encoding="utf-8")
+        self.git_in(epic_repo, "add", "README.txt")
+        self.git_in(epic_repo, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid", "commit", "-qm", "base")
+        epic_base = self.git_in(epic_repo, "rev-parse", "HEAD").strip()
+
+        # Copy agent.py as a standalone executable outside project and protected daemon roots.
+        agent_exec = self.root / "bin/epic-research-agent"
+        shutil.copyfile(AGENT, agent_exec)
+        first_line = agent_exec.read_text(encoding="utf-8").splitlines()[0]
+        assert first_line == "#!/usr/bin/python3", first_line
+        agent_exec.chmod(0o700)
+
+        with self.daemon(configured=False):
+            epic_proj = self.projects_cli("register", "--name", "Epic Research E2E", "--root", str(epic_repo))["id"]
+
+        epic_profiles = {
+            "max_concurrent_requests": 1,
+            "research": {"mode": "landlock"},
+            "coordinator": {
+                "command": [str(agent_exec), "epic-research-e2e"],
+                "home": str(epic_coord_home),
+                "model": "gpt-6.2-astra",
+                "level": {"id": "reasoning_effort", "value": "high"},
+            },
+            "developer": {
+                "command": [str(agent_exec), "epic-research-e2e"],
+                "home": str(epic_dev_home),
+                "model": "gemini-pro-orchestrator-neon",
+            },
+        }
+        epic_cfg = self.root / "private/acp-epic-research.json"
+        epic_cfg.write_text(json.dumps({
+            "artelctl": str(BIN / "artelctl"),
+            "turn_timeout_seconds": 60,
+            "projects": {epic_proj: epic_profiles},
+        }), encoding="utf-8")
+        epic_cfg.chmod(0o600)
+
+        missing_proj_cfg = self.root / "private/acp-epic-missing.json"
+        missing_proj_cfg.write_text(json.dumps({
+            "artelctl": str(BIN / "artelctl"),
+            "turn_timeout_seconds": 60,
+            "projects": {self.project: epic_profiles},
+        }), encoding="utf-8")
+        missing_proj_cfg.chmod(0o600)
+
+        saved_config = self.config
+        self.config = epic_cfg
+        try:
+            # 1) Full owner demo: create -> research v1 -> changes_requested -> research v2 ->
+            #    approve with dropped response & restart -> 2 IDs, B waits for A, epic_work verified.
+            with self.daemon():
+                goal = self.epic_cli(
+                    "create", "--project", epic_proj,
+                    "--brief", "Revoke active user sessions on password reset",
+                    "--epic-key", "session-revoke",
+                )
+                goal_id = goal["id"]
+                initial_view = self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
+                assert initial_view.get("research") is None and initial_view["versions"] == [] and initial_view["requests"] == [], initial_view
+
+                key_r1 = str(uuid.uuid4())
+                first_res = self.epic_cli_raw(
+                    "research", "--project", epic_proj, "--goal", goal_id,
+                    "--expected-version", "0", "--request-id", key_r1,
+                )
+                if first_res.returncode == 1 and "research isolation is unavailable" in first_res.stderr:
+                    # Host lacks Landlock/seccomp: verify fail-closed rejection, zero attempt, manual propose, and independent work.
+                    no_att_view = self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
+                    assert no_att_view.get("research") is None and no_att_view["versions"] == [] and no_att_view["requests"] == [], no_att_view
+                    assert self._sqlite_count("SELECT count(*) FROM epic_research_attempts WHERE goal_id=?", (goal_id,)) == 0
+                    manual_file = self.root / "manual-no-isolation.json"
+                    manual_file.write_text(json.dumps({
+                        "expected_version": 0,
+                        "goal": "Manual fallback without isolation",
+                        "boundaries": ["Local only"],
+                        "criteria": [{"id": "manual-ok", "description": "Manual criterion", "check": "Verified manually", "required": True}],
+                        "delivery_scope": [{"key": "manual-step", "title": "Manual step", "criteria_ids": ["manual-ok"]}],
+                    }), encoding="utf-8")
+                    manual_v1 = self.epic_cli("propose", "--project", epic_proj, "--goal", goal_id, "--file", str(manual_file))
+                    assert manual_v1["version"] == 1 and manual_v1["created_by"] == "owner", manual_v1
+                    indep = self.cli("create", "--project", epic_proj, "--goal", "Independent request without isolation")["id"]
+                    indep_res = self.wait(indep, lambda: self.cli("result", "--request", indep)["result"], timeout=30)
+                    assert indep_res is not None and indep_res["revision"], indep_res
+                    print("Epic research e2e verified fail-closed isolation_unavailable (no attempt created, manual propose and independent request passed)")
+                    return
+                assert first_res.returncode == 0 and first_res.stderr == "", (first_res.returncode, first_res.stdout, first_res.stderr)
+                att1 = json.loads(first_res.stdout)
+                assert att1["state"] == "queued" and att1["base_sha"] == epic_base and att1["expected_version"] == 0, att1
+
+                v1 = self._wait_epic(
+                    lambda: (lambda v: v if v.get("research") and v["research"]["state"] == "proposed" and v["goal"]["current_version"] == 1 else None)(
+                        self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
+                    ),
+                    timeout=30,
+                )
+                assert v1["research"]["attempt_id"] == att1["attempt_id"] and v1["research"]["produced_version"] == 1, v1["research"]
+                assert v1["versions"][0]["created_by"] == "coordinator", v1["versions"][0]
+                assert v1["versions"][0]["research_turn_id"] == att1["attempt_id"], v1["versions"][0]
+                assert v1["versions"][0]["research_base_sha"] == epic_base, v1["versions"][0]
+                assert v1["requests"] == [], "requests must not be created before owner approval"
+                assert self.git_in(epic_repo, "branch", "--list", "artel/request/*").strip() == ""
+
+                feedback = "Проверь также уже открытую сессию"
+                self.epic_cli(
+                    "decide", "--project", epic_proj, "--goal", goal_id,
+                    "--expected-version", "1", "--decision", "changes_requested",
+                    "--comment", feedback,
+                )
+                after_return = self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
+                assert after_return["research"]["attempt_id"] == att1["attempt_id"], "decision must not auto-start research"
+
+                key_r2 = str(uuid.uuid4())
+                att2 = self.epic_cli(
+                    "research", "--project", epic_proj, "--goal", goal_id,
+                    "--expected-version", "1", "--request-id", key_r2,
+                )
+                assert att2["attempt_id"] != att1["attempt_id"] and att2["expected_version"] == 1, att2
+
+                v2 = self._wait_epic(
+                    lambda: (lambda v: v if v.get("research") and v["research"]["state"] == "proposed" and v["goal"]["current_version"] == 2 else None)(
+                        self.epic_cli("show", "--project", epic_proj, "--goal", goal_id)
+                    ),
+                    timeout=30,
+                )
+                assert v2["research"]["attempt_id"] == att2["attempt_id"] and v2["research"]["produced_version"] == 2, v2["research"]
+                assert len(v2["versions"]) == 2
+                ver2 = v2["versions"][1]
+                assert ver2["created_by"] == "coordinator" and ver2["research_turn_id"] == att2["attempt_id"] and ver2["research_base_sha"] == epic_base, ver2
+                assert any(feedback in c["check"] for c in ver2["criteria"]), ver2["criteria"]
+                assert ver2["diff"]["from_version"] == 1 and len(ver2["diff"]["affected_items"]) == 2, ver2["diff"]
+                assert self._sqlite_count("SELECT count(*) FROM epic_research_attempts WHERE goal_id=?", (goal_id,)) == 2
+
+                # Hold the sole project slot before dropped-response approval so req_a cannot
+                # start and get interrupted by daemon shutdown before restart replay.
+                hold_approve = self.cli("create", "--project", epic_proj, "--goal", "HoldSlot: hold slot during approve")["id"]
+                ws_hold_approve = self.wait(hold_approve, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", hold_approve)["workspace"]), timeout=15)
+                self.wait(hold_approve, (Path(ws_hold_approve["path"]) / "hold-entered").exists, timeout=15)
+
+                # Approve v2 with dropped response, then restart daemon and replay approval key.
+                approve_key = str(uuid.uuid4())
+                approve_args = (
+                    "--project", epic_proj, "--goal", goal_id,
+                    "--expected-version", "2", "--decision", "approved",
+                    "--request-id", approve_key,
+                )
+                dropped_res, committed_approve = self._run_with_dropped_response("decide", *approve_args)
+                assert dropped_res.returncode == 1 and approve_key in dropped_res.stderr, (dropped_res.returncode, dropped_res.stderr)
+                assert len(committed_approve["requests"]) == 2, committed_approve
+
+            with self.daemon():
+                replayed_approve = self.epic_cli("decide", *approve_args)
+                assert replayed_approve == committed_approve, (replayed_approve, committed_approve)
+                by_key = {link["delivery_item_key"]: link["request_id"] for link in replayed_approve["requests"]}
+                assert set(by_key.keys()) == {"revoke-access", "audit-log"}, by_key
+                req_a, req_b = by_key["revoke-access"], by_key["audit-log"]
+
+                # Wait for both A and B to finish; agent.py asserts epic_work v2 on both roles.
+                res_a = self.wait(req_a, lambda: self.cli("result", "--request", req_a)["result"], timeout=30)
+                res_b = self.wait(req_b, lambda: self.cli("result", "--request", req_b)["result"], timeout=30)
+                assert res_a["epic_goal_version"] == 2 and res_b["epic_goal_version"] == 2, (res_a, res_b)
+                core_turns_a = self._sqlite_rows(
+                    "SELECT role, claimed_at, ended_at FROM acp_turns WHERE request_id=? ORDER BY rowid",
+                    (req_a,),
+                )
+                core_turns_b = self._sqlite_rows(
+                    "SELECT role, claimed_at, ended_at FROM acp_turns WHERE request_id=? ORDER BY rowid",
+                    (req_b,),
+                )
+                assert {"coordinator", "developer"}.issubset({r[0] for r in core_turns_a}), core_turns_a
+                assert {"coordinator", "developer"}.issubset({r[0] for r in core_turns_b}), core_turns_b
+                # Core ordering proof: B's first turn was claimed strictly after A recorded its closed result.
+                b_first_claimed = datetime.fromisoformat(core_turns_b[0][1].replace("Z", "+00:00"))
+                a_result_at = datetime.fromisoformat(res_a["created_at"].replace("Z", "+00:00"))
+                assert b_first_claimed >= a_result_at, (core_turns_b[0][1], res_a["created_at"])
+                assert self._sqlite_count("SELECT count(*) FROM epic_research_attempts WHERE goal_id=?", (goal_id,)) == 2
+
+                # 2) Lost response after enqueue + restart without ACP -> visible reason, old key replays,
+                #    then restart without project profile -> visible reason, then restore & retry with new key.
+                hold1 = self.cli("create", "--project", epic_proj, "--goal", "HoldSlot: keep queue busy")["id"]
+                ws_hold1 = self.wait(hold1, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", hold1)["workspace"]), timeout=15)
+                self.wait(hold1, (Path(ws_hold1["path"]) / "hold-entered").exists, timeout=15)
+
+                g_no_acp = self.epic_cli("create", "--project", epic_proj, "--brief", "Restart without ACP")["id"]
+                k_no_acp = str(uuid.uuid4())
+                drop_no_acp, rec_no_acp = self._run_with_dropped_response(
+                    "research", "--project", epic_proj, "--goal", g_no_acp,
+                    "--expected-version", "0", "--request-id", k_no_acp,
+                )
+                assert drop_no_acp.returncode == 1 and k_no_acp in drop_no_acp.stderr, drop_no_acp.stderr
+                assert rec_no_acp["state"] == "queued", rec_no_acp
+
+            # Restart WITHOUT --acp-config: queued attempt reconciles to failed/acp_not_configured; old key still replays.
+            with self.daemon(configured=False):
+                v_no_acp = self.epic_cli("show", "--project", epic_proj, "--goal", g_no_acp)
+                assert v_no_acp["research"]["state"] == "failed" and v_no_acp["research"]["reason_code"] == "acp_not_configured", v_no_acp["research"]
+                replay_no_acp = self.epic_cli(
+                    "research", "--project", epic_proj, "--goal", g_no_acp,
+                    "--expected-version", "0", "--request-id", k_no_acp,
+                )
+                assert replay_no_acp == rec_no_acp, (replay_no_acp, rec_no_acp)
+
+            # Enqueue another queued attempt while slot is held, then restart with ACP config MISSING this project.
+            with self.daemon():
+                hold2 = self.cli("create", "--project", epic_proj, "--goal", "HoldSlot: keep queue busy 2")["id"]
+                ws_hold2 = self.wait(hold2, lambda: (lambda w: w if w and w["state"] == "ready" else None)(self.cli("show", "--request", hold2)["workspace"]), timeout=15)
+                self.wait(hold2, (Path(ws_hold2["path"]) / "hold-entered").exists, timeout=15)
+
+                g_missing = self.epic_cli("create", "--project", epic_proj, "--brief", "Restart without project profile")["id"]
+                k_missing = str(uuid.uuid4())
+                rec_missing = self.epic_cli(
+                    "research", "--project", epic_proj, "--goal", g_missing,
+                    "--expected-version", "0", "--request-id", k_missing,
+                )
+                assert rec_missing["state"] == "queued", rec_missing
+
+            self.config = missing_proj_cfg
+            with self.daemon():
+                v_missing = self.epic_cli("show", "--project", epic_proj, "--goal", g_missing)
+                assert v_missing["research"]["state"] == "failed" and v_missing["research"]["reason_code"] == "coordinator_profile_not_configured", v_missing["research"]
+                replay_missing = self.epic_cli(
+                    "research", "--project", epic_proj, "--goal", g_missing,
+                    "--expected-version", "0", "--request-id", k_missing,
+                )
+                assert replay_missing == rec_missing, (replay_missing, rec_missing)
+
+            # Restore project profile: explicit retry with a NEW key succeeds, failure after claim allows manual propose
+            # without leaking raw adapter output, and an independent request finishes cleanly.
+            self.config = epic_cfg
+            with self.daemon():
+                k_retry = str(uuid.uuid4())
+                att_retry = self.epic_cli(
+                    "research", "--project", epic_proj, "--goal", g_no_acp,
+                    "--expected-version", "0", "--request-id", k_retry,
+                )
+                assert att_retry["attempt_id"] != rec_no_acp["attempt_id"], att_retry
+                v_retry = self._wait_epic(
+                    lambda: (lambda v: v if v.get("research") and v["research"]["state"] == "proposed" and v["goal"]["current_version"] == 1 else None)(
+                        self.epic_cli("show", "--project", epic_proj, "--goal", g_no_acp)
+                    ),
+                    timeout=30,
+                )
+                assert v_retry["research"]["attempt_id"] == att_retry["attempt_id"], v_retry["research"]
+
+                # Failure after claim (malformed adapter JSON under Landlock) -> failed without secret leak,
+                # manual propose succeeds, and an independent ordinary request completes.
+                g_fail = self.epic_cli("create", "--project", epic_proj, "--brief", "FAIL_AFTER_CLAIM_BAD_JSON: bad reply")["id"]
+                self.epic_cli("research", "--project", epic_proj, "--goal", g_fail, "--expected-version", "0")
+                v_fail = self._wait_epic(
+                    lambda: (lambda v: v if v.get("research") and v["research"]["state"] == "failed" else None)(
+                        self.epic_cli("show", "--project", epic_proj, "--goal", g_fail)
+                    ),
+                    timeout=30,
+                )
+                assert v_fail["research"]["reason_code"] == "research_proposal_invalid", v_fail["research"]
+                assert "RAW_ADAPTER_SECRET_SHOULD_NOT_LEAK" not in json.dumps(v_fail), v_fail
+
+                manual_file = self.root / "manual-after-fail.json"
+                manual_file.write_text(json.dumps({
+                    "expected_version": 0,
+                    "goal": "Manual fallback after failed research",
+                    "boundaries": ["Local only"],
+                    "criteria": [{"id": "manual-ok", "description": "Manual criterion", "check": "Verified manually", "required": True}],
+                    "delivery_scope": [{"key": "manual-step", "title": "Manual step", "criteria_ids": ["manual-ok"]}],
+                }), encoding="utf-8")
+                manual_v1 = self.epic_cli("propose", "--project", epic_proj, "--goal", g_fail, "--file", str(manual_file))
+                assert manual_v1["version"] == 1 and manual_v1["created_by"] == "owner", manual_v1
+
+                indep = self.cli("create", "--project", epic_proj, "--goal", "Independent request after research failure")["id"]
+                indep_res = self.wait(indep, lambda: self.cli("result", "--request", indep)["result"], timeout=30)
+                assert indep_res is not None and indep_res["revision"], indep_res
+                assert self.git_in(epic_repo, "rev-parse", "HEAD").strip() == epic_base
+                assert self.git_in(epic_repo, "status", "--porcelain") == ""
+            print("Epic research e2e passed (live Landlock read-only v1->feedback->v2, 2 dependent requests with B waiting for A, dropped-response replay across restart, unserviced startup reconciliation, post-claim failure + manual propose + independent request)")
+        finally:
+            self.config = saved_config
+
     def run(self):
         self.bootstrap()
         with self.daemon() as process:
@@ -1497,6 +1884,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             self.verify_closed_visibility_after_project_upgrade(clean_req)
         self.verify_setup_recovery()
         self.verify_parallel_project_requests()
+        self.verify_epic_research_e2e()
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -181,6 +182,8 @@ func TestFailedMigrationRollsBackDDL(t *testing.T) {
 func downgradeV28ToV27(t *testing.T, s *Store) {
 	t.Helper()
 	for _, stmt := range []string{
+		"DROP TABLE IF EXISTS epic_research_attempts",
+		"DROP TABLE IF EXISTS background_operations",
 		"DROP TABLE epic_goal_requests",
 		"DROP TABLE epic_goal_decisions",
 		"DROP TABLE epic_goal_versions",
@@ -261,5 +264,193 @@ func TestEpicGoalsV27UpgradePreservesRequestsAndRollsBackFailure(t *testing.T) {
 		State: "development", ExpectedVersion: 1,
 	}); err != nil {
 		t.Fatalf("existing v27 request must keep working after v28 upgrade: %v", err)
+	}
+}
+
+func downgradeV30ToV29(t *testing.T, s *Store) {
+	t.Helper()
+	for _, stmt := range []string{
+		"DROP TABLE epic_research_attempts",
+		"DROP TABLE background_operations",
+		"PRAGMA user_version=29",
+	} {
+		if _, err := s.db.ExecContext(t.Context(), stmt); err != nil {
+			t.Fatalf("downgrade to v29 (%s): %v", stmt, err)
+		}
+	}
+}
+
+type v29SeedData struct {
+	project      domain.Project
+	legacyGoalID string
+	legacyDecKey string
+	legacyDecRes Result
+	managedGoal  domain.EpicGoal
+	managedKey   string
+	managedRes   Result
+}
+
+func seedV29GoalsDatabase(t *testing.T, path string) v29SeedData {
+	t.Helper()
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := seed(t, s)
+	legacyView := mustCreateEpicGoal(t, s, domain.RequestOwner, sampleEpicGoalInput(p.ID))
+	legacyDecKey := uuid.NewV4().String()
+	legacyDecRes, err := s.DecideEpicGoal(t.Context(), domain.RequestOwner, legacyView.Goal.ID, legacyDecKey, DecideEpicGoalInput{
+		ProjectID: p.ID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionChangesRequested, Comment: "legacy comment",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedKey := uuid.NewV4().String()
+	managedRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, managedKey, RequestEpicGoalInput{
+		ProjectID: p.ID, Brief: "Upgrade-safe managed brief", EpicKey: "upgrade-v30",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var managedGoal domain.EpicGoal
+	if err := json.Unmarshal(managedRes.Body, &managedGoal); err != nil {
+		t.Fatal(err)
+	}
+	downgradeV30ToV29(t, s)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return v29SeedData{
+		project:      p,
+		legacyGoalID: legacyView.Goal.ID,
+		legacyDecKey: legacyDecKey,
+		legacyDecRes: legacyDecRes,
+		managedGoal:  managedGoal,
+		managedKey:   managedKey,
+		managedRes:   managedRes,
+	}
+}
+
+func assertV30RollbackState(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var version, newTables, goalsCount, decCount int
+	if err := db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE name IN ('background_operations','epic_research_attempts')").Scan(&newTables); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM epic_goals").Scan(&goalsCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM epic_goal_decisions").Scan(&decCount); err != nil {
+		t.Fatal(err)
+	}
+	if version != 29 || newTables != 0 || goalsCount != 2 || decCount != 1 {
+		t.Fatalf("partial v30 migration committed: version=%d newTables=%d goals=%d decisions=%d", version, newTables, goalsCount, decCount)
+	}
+}
+
+func assertV30UpgradedState(t *testing.T, upgraded *Store, d v29SeedData) {
+	t.Helper()
+	var version int
+	if err := upgraded.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("expected schema v%d, got %d err=%v", schemaVersion, version, err)
+	}
+	replayedLegacyDec, err := upgraded.DecideEpicGoal(t.Context(), domain.RequestOwner, d.legacyGoalID, d.legacyDecKey, DecideEpicGoalInput{
+		ProjectID: d.project.ID, ExpectedVersion: 1, Decision: domain.EpicGoalDecisionChangesRequested, Comment: "legacy comment",
+	})
+	if err != nil || string(replayedLegacyDec.Body) != string(d.legacyDecRes.Body) {
+		t.Fatalf("v29 decision receipt lost after v30 upgrade: err=%v body=%s", err, replayedLegacyDec.Body)
+	}
+	replayedManaged, err := upgraded.RequestEpicGoal(t.Context(), domain.RequestOwner, d.managedKey, RequestEpicGoalInput{
+		ProjectID: d.project.ID, Brief: "Upgrade-safe managed brief", EpicKey: "upgrade-v30",
+	})
+	if err != nil || string(replayedManaged.Body) != string(d.managedRes.Body) {
+		t.Fatalf("v29 managed goal receipt lost after v30 upgrade: err=%v body=%s", err, replayedManaged.Body)
+	}
+	gotLegacy, err := upgraded.ReadEpicGoal(t.Context(), d.project.ID, d.legacyGoalID)
+	if err != nil || gotLegacy.Research != nil || len(gotLegacy.Decisions) != 1 || len(gotLegacy.Versions) != 1 {
+		t.Fatalf("v29 legacy goal altered after v30 upgrade: %+v err=%v", gotLegacy, err)
+	}
+	gotManaged, err := upgraded.ReadEpicGoal(t.Context(), d.project.ID, d.managedGoal.ID)
+	if err != nil || gotManaged.Research != nil || gotManaged.Goal.Brief != "Upgrade-safe managed brief" {
+		t.Fatalf("v29 managed goal altered after v30 upgrade: %+v err=%v", gotManaged, err)
+	}
+	sha := strings.Repeat("a", 40)
+	_, err = upgraded.EnqueueEpicResearch(t.Context(), domain.RequestOwner, d.legacyGoalID, uuid.NewV4().String(), EnqueueEpicResearchInput{
+		ProjectID: d.project.ID, ExpectedVersion: 1, ProjectRoot: d.project.RootPath, RepoCommonDir: filepath.Join(d.project.RootPath, ".git"), BaseSHA: sha,
+	})
+	assertStoreErrCode(t, err, "conflict")
+	enq, err := upgraded.EnqueueEpicResearch(t.Context(), domain.RequestOwner, d.managedGoal.ID, uuid.NewV4().String(), sampleResearchInput(d.project.ID, d.project.RootPath, sha, 0))
+	if err != nil || enq.Status != 200 {
+		t.Fatalf("enqueue on upgraded managed goal failed: status=%d err=%v", enq.Status, err)
+	}
+}
+
+// TestEpicResearchV29UpgradePreservesManualGoalsAndRollsBackFailure verifies
+// that a broken v30 DDL rolls back atomically without harming v29 manual goals,
+// decisions, or receipts, and that a clean v29 -> v30 upgrade preserves them.
+func TestEpicResearchV29UpgradePreservesManualGoalsAndRollsBackFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v29.sqlite")
+	seeded := seedV29GoalsDatabase(t, path)
+
+	original := epicResearchSchema
+	epicResearchSchema = original + "\nTHIS IS AN INJECTED V30 MIGRATION ERROR;"
+	bad, err := Open(t.Context(), path)
+	epicResearchSchema = original
+	if err == nil {
+		_ = bad.Close()
+		t.Fatal("bad v30 migration succeeded")
+	}
+	assertV30RollbackState(t, path)
+
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = upgraded.Close() }()
+	assertV30UpgradedState(t, upgraded, seeded)
+}
+
+func TestEpicResearchV30QueuedAttemptMigratesWithoutNativeBinding(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v30.sqlite")
+	d := seedV29GoalsDatabase(t, path)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(t.Context(), epicResearchSchema); err != nil {
+		t.Fatal(err)
+	}
+	attemptID := uuid.NewV4().String()
+	now := "2026-01-01T00:00:00Z"
+	if _, err := db.ExecContext(t.Context(), `
+		INSERT INTO background_operations(id,kind,project_id,workspace,state,created_at,updated_at)
+		VALUES(?,'epic_research',?,?,'queued',?,?)`, attemptID, d.project.ID, d.project.RootPath, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `
+		INSERT INTO epic_research_attempts(operation_id,goal_id,project_id,expected_version,repo_common_dir,base_sha)
+		VALUES(?,?,?,0,?,?)`, attemptID, d.managedGoal.ID, d.project.ID, filepath.Join(d.project.RootPath, ".git"), strings.Repeat("a", 40)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = upgraded.Close() }()
+	claimed := mustClaimResearchWork(t, upgraded, d.project.ID, ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true}, d.managedGoal.ID)
+	if claimed.AttemptID != attemptID || claimed.Binding != (EpicResearchBinding{}) {
+		t.Fatalf("legacy attempt acquired a new policy binding: %+v", claimed)
 	}
 }

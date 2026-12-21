@@ -17,11 +17,14 @@ Observed failures protected by this acceptance check (not observable via CLI tes
 """
 from contextlib import contextmanager
 import fcntl
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import pty
 import re
+import secrets
 import select
 import signal
 import struct
@@ -29,7 +32,9 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
+from urllib.parse import urlparse
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -412,10 +417,10 @@ sys.exit(0)
         )
 
     @contextmanager
-    def daemon(self, configured=True):
+    def daemon(self, configured=True, listen="127.0.0.1:0"):
         args = [
             str(BIN / "arteld"),
-            "--listen", "127.0.0.1:0",
+            "--listen", listen,
             "--data-dir", str(self.root / "db"),
             "--token-file", str(self.token),
         ]
@@ -534,7 +539,7 @@ sys.exit(0)
         self.bootstrap_projects()
         secret_token = self.token.read_text(encoding="utf-8").strip()
 
-        with self.daemon(configured=True):
+        with self.daemon(configured=True) as daemon_proc:
             self.alpha_dev = self.cli("requests", "create", "--project", self.projects["alpha"],
                                       "--goal", "Реализовать движок обработки")["id"]
             self.wait_until(
@@ -750,7 +755,8 @@ sys.exit(0)
                         screen.pump(0.05)
                     screen.wait_for("beta waiting request selected", lambda f: "> [Бета] Выбрать формат отчёта Беты" in f)
                     screen.send("\r")
-                    screen.wait_for("beta request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Выбрать формат отчёта Беты" in f)
+                    screen.wait_for("beta request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and
+                                    "Вопрос владельцу (коорд)" in f and "Какой формат отчёта использовать?" in f)
                     beta_dec = self.cli("requests", "decisions", "--request", self.beta_ask)["items"][0]
                     assert beta_dec_id == beta_dec["id"] and not beta_dec.get("answered_at"), beta_dec
                     screen.send("t")
@@ -789,7 +795,8 @@ sys.exit(0)
 
                     # Also verify opening "Время и ревью" on an active ongoing request and returning without losing selection.
                     screen.send("\r")
-                    screen.wait_for("alpha active request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Реализовать движок обработки" in f)
+                    screen.wait_for("alpha active request detail", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and
+                                    "разраб" in f and "ход запущен" in f and "Нет подробностей от адаптера" in f)
                     screen.send("t")
                     screen.wait_for(
                         "active ongoing request Время и ревью",
@@ -817,11 +824,17 @@ sys.exit(0)
                     )
                     assert "[Вопрос] [Бета]" not in after_answer
 
-                    # 7. Safe exit via 'q': verify exit 0, terminal restoration, zero secret/escape leaks, and intact queue.
+                    before_quit = self.cli("stats", "project", "--project", self.projects["alpha"])["live"]["running"]
+                    assert len(before_quit) == 1, before_quit
                     screen.send("q")
                     rc = proc.wait(timeout=5)
                     assert rc == 0, f"arteltui exited with {rc}"
                     screen.pump(0.1)
+
+                    after_quit = self.cli("stats", "project", "--project", self.projects["alpha"])["live"]["running"]
+                    assert [turn["claim_id"] for turn in after_quit] == [before_quit[0]["claim_id"]], after_quit
+                    queued = self.cli("stats", "request", "--request", self.alpha_queue)
+                    assert any(item["request_id"] == self.alpha_queue for item in queued["live"]["queued"]), queued["live"]
 
                     raw_bytes = bytes(screen.raw)
                     assert b"\x1b[?25h" in raw_bytes and b"\x1b[?1049l" in raw_bytes, "missing terminal restore escape sequences"
@@ -831,10 +844,8 @@ sys.exit(0)
                     restored_termios = termios.tcgetattr(slave_fd)
                     assert restored_termios == orig_termios, f"full termios not restored:\norig={orig_termios}\nrestored={restored_termios}"
 
-                    # Queue & active work on arteld remain completely unaffected after arteltui exits.
-                    alpha_stats = self.cli("stats", "project", "--project", self.projects["alpha"])
-                    assert len(alpha_stats["live"]["running"]) == 1, f"active dev turn disturbed: {alpha_stats['live']}"
-                    assert self.cli("requests", "show", "--request", self.alpha_queue)["state"] == "todo"
+                    self.check_daemon_restart(master_fd, slave_fd, daemon_proc)
+
                 finally:
                     if proc.poll() is None:
                         proc.terminate()
@@ -848,12 +859,466 @@ sys.exit(0)
                 os.close(master_fd)
                 os.close(slave_fd)
 
+    def check_daemon_restart(self, master_fd, slave_fd, daemon_proc):
+        args = [str(BIN / "arteltui"), "--endpoint", self.endpoint, "--token-file", str(self.token), "--refresh", "200ms"]
+        with subprocess.Popen(args, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=self.env, close_fds=True) as proc:
+            try:
+                screen = PtyScreen(master_fd)
+                screen.wait_for("main overview before daemon restart", lambda f: "Реализовать движок обработки" in f)
+                screen.send("\t")
+                for _ in range(5):
+                    screen.pump()
+                    if "> [Альфа] Реализовать движок обработки" in screen.latest_frame_plain():
+                        break
+                    screen.send("\x1b[B")
+                screen.wait_for("selected active request before restart",
+                                lambda f: "> [Альфа] Реализовать движок обработки" in f)
+                screen.send("\r")
+                screen.wait_for("active request before daemon restart",
+                                lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "ход запущен" in f)
+                listen = self.endpoint.removeprefix("http://")
+                daemon_proc.terminate()
+                assert daemon_proc.wait(timeout=10) == 0
+                screen.wait_for("real daemon offline", lambda f: "Связь потеряна" in f and "последний снимок в " in f)
+                with self.daemon(configured=False, listen=listen):
+                    screen.wait_for("real daemon reconnected", lambda f: "ДЕТАЛИ ЗАПРОСА" in f and "Свежие" in f
+                                    and "ход запущен" not in f and "Состояние уточняется" not in f)
+                    screen.send("q")
+                    assert proc.wait(timeout=5) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+
+def load_slot_snapshots():
+    proc = subprocess.run(
+        ["go", "test", "./internal/store", "-count=1", "-v", "-run", "^TestViewRequestResearchSlotSnapshots$"],
+        cwd=ROOT, env={**os.environ, "GOPROXY": "off", "ARTEL_TUI_SLOT_SNAPSHOTS": "1"},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    records = [json.loads(line.split("view-request-snapshot ", 1)[1])
+               for line in proc.stdout.splitlines() if "view-request-snapshot " in line]
+    return {entry["step"]: entry for entry in records}
+
+
+class SlotProjectionServer(ThreadingHTTPServer):
+    def __init__(self, snapshots):
+        super().__init__(("127.0.0.1", 0), SlotProjectionHandler)
+        self.snapshots = snapshots
+        self.request_id = snapshots["ready"]["request"]["id"]
+        self.step = "ready"
+        self.hold_backoff = False
+        self.delayed_metrics = threading.Event()
+        self.delayed_at = None
+        self.release_metrics = threading.Event()
+        self.methods = set()
+        self.overview_step = ""
+        self.request_hits = 0
+        self.metrics_hits = 0
+
+
+class SlotProjectionHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def parse_request(self):
+        parsed = super().parse_request()
+        if parsed:
+            self.server.methods.add(self.command)
+        return parsed
+
+    def do_GET(self):
+        server = self.server
+        step = server.step
+        if step == "offline":
+            self.close_connection = True
+            return
+        snapshot = server.snapshots[step]
+        path = self.path.split("?", 1)[0]
+        if path == "/v1/overview":
+            server.overview_step = step
+            payload = snapshot["overview"]
+        elif path == f"/v1/stats/requests/{server.request_id}":
+            server.metrics_hits += 1
+            if step == "backoff" and server.hold_backoff:
+                server.delayed_at = time.monotonic()
+                server.delayed_metrics.set()
+                server.release_metrics.wait(timeout=10)
+            payload = snapshot["metrics"]
+        elif path == f"/acp/v1/requests/{server.request_id}":
+            server.request_hits += 1
+            payload = snapshot["request"]
+        elif path == f"/acp/v1/requests/{server.request_id}/cards":
+            payload = snapshot["cards"]
+        elif path == "/acp/v1/events":
+            payload = {"items": [], "has_more": False, "next_after": 0}
+        elif path == "/acp/v1/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            return
+        else:
+            payload = {"items": [], "next_after": 0}
+        raw = json.dumps(payload).encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def run_research_slot_replay(root):
+    # Replay real projections to control response order independently of scheduler timing.
+    # A previous queue response must never replace a newly displayed setup or running turn.
+    snapshots = load_slot_snapshots()
+    token_file = root / "projection.token"
+    token_file.touch(mode=0o600)
+    token_file.write_text(secrets.token_hex(32) + "\n", encoding="utf-8")
+    master, slave = pty.openpty()
+    try:
+        set_pty_winsize(slave, 30, 78)
+        with SlotProjectionServer(snapshots) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            endpoint = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with subprocess.Popen(
+                    [str(BIN / "arteltui"), "--endpoint", endpoint, "--token-file", str(token_file), "--refresh", "200ms"],
+                    stdin=slave, stdout=slave, stderr=slave, env={
+                        "HOME": str(root / "owner-home"), "TERM": "xterm-256color", "LANG": "C.UTF-8",
+                    },
+                ) as proc:
+                    try:
+                        verify_slot_projection_screen(PtyScreen(master), server)
+                        assert proc.wait(timeout=5) == 0
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            finally:
+                server.release_metrics.set()
+                server.shutdown()
+                thread.join(timeout=5)
+            assert server.methods == {"GET"}, server.methods
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def verify_slot_projection_screen(screen, server):
+    screen.wait_for("request on main", lambda f: "Запрос при занятом слоте" in f)
+    screen.send("\r")
+    ready = screen.wait_for("ready even with no free slot", lambda f: "Готово к запуску" in f
+                            and "причина задержки неизвестна" in f)
+    assert "исследование" not in ready.lower(), ready
+    verify_unlisted_ready(screen, server)
+    server.step = "backoff"
+    screen.wait_for("retry timestamp", lambda f: "Задержка повтора подготовки" in f and "повтор после" in f)
+    server.hold_backoff = True
+    screen.wait_for("retry time elapsed", lambda f: "ожидается обновление" in f)
+    assert server.delayed_metrics.wait(timeout=5), "no retry read to delay"
+    server.step = "setup"
+    remaining = server.delayed_at + 4.0 - time.monotonic()
+    setup = screen.wait_for("setup before the held queue read can time out", lambda f: "коорд · подготовка" in f,
+                            timeout=remaining)
+    assert not server.release_metrics.is_set(), "the old queue must still be held when setup first appears"
+    assert "Задержка повтора" not in setup and "Готово к запуску" not in setup, setup
+    server.release_metrics.set()
+    server.step = "running"
+    running = screen.wait_for("running with a confirmed launch", lambda f: "ход запущен" in f
+                              and "сообщено о запуске, исход неизвестен" in f)
+    assert "Задержка повтора" not in running and "Готово к запуску" not in running, running
+    server.step = "offline"
+    offline = screen.wait_for("connection lost with last snapshot time", lambda f: "Связь потеряна" in f
+                             and "последний снимок в " in f)
+    assert "сообщено о запуске" not in offline, offline
+    server.step = "new-running"
+    recovered = screen.wait_for("fresh attempt without previous activity", lambda f: "ход запущен" in f
+                               and "Нет подробностей от адаптера" in f)
+    assert "сообщено о запуске" not in recovered and "Связь потеряна" not in recovered, recovered
+    verify_unlisted_in_progress(screen, server)
+    screen.send("q")
+
+
+def verify_unlisted_ready(screen, server):
+    server.step = "ready-50"
+    screen.wait_for("ready as the 50th row", lambda f: server.overview_step == "ready-50" and "Готово к запуску" in f)
+    server.step = "ready-51"
+    screen.wait_for("ready outside truncated queue", lambda f: "показана часть очереди" in f
+                    and "Готово к запуску" in f and "причина задержки неизвестна" in f)
+
+    requests, metrics = server.request_hits, server.metrics_hits
+    screen.send("r")
+    screen.wait_for("manual refresh of unlisted request and metrics", lambda f: server.request_hits > requests
+                    and server.metrics_hits > metrics and "Готово к запуску" in f)
+
+    server.step = "offline"
+    offline = screen.wait_for("unlisted queue offline", lambda f: "Связь потеряна" in f)
+    assert "Готово к запуску" not in offline, offline
+    server.step = "ready-51"
+    screen.wait_for("unlisted queue refreshed after reconnect", lambda f: "Свежие" in f
+                    and "Готово к запуску" in f and "причина задержки неизвестна" in f)
+
+
+def verify_unlisted_in_progress(screen, server):
+    server.step = "open-priority"
+    screen.wait_for("coordinator in priority tier with latest action", lambda f: "коорд · ход запущен" in f
+                    and "Чтение · сообщено о завершении" in f)
+    server.step = "open-truncated"
+    screen.wait_for("developer queue outside ordinary in-progress tier", lambda f:
+                    "разраб · Разработка · Готово к запуску" in f
+                    and "Чтение · сообщено о завершении" not in f and "Сейчас выполняется:" not in f)
+    reads = server.request_hits, server.metrics_hits
+    screen.send("r")
+    screen.wait_for("manually refreshed developer queue", lambda f: server.request_hits > reads[0]
+                    and server.metrics_hits > reads[1] and "разраб · Разработка · Готово к запуску" in f)
+    server.step = "developer"
+    active = screen.wait_for("developer returned in priority tier", lambda f: "разраб · Разработка" in f
+                             and "ход запущен" in f)
+    assert "Готово к запуску" not in active and "Чтение · сообщено о завершении" not in active, active
+
+
+class GetOnlyAuditProxy(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, target_endpoint):
+        parsed = urlparse(target_endpoint)
+        self.target_host = parsed.hostname
+        self.target_port = parsed.port
+        self.methods = set()
+        self.paths = []
+        self.lock = threading.Lock()
+        super().__init__(("127.0.0.1", 0), GetOnlyAuditHandler)
+
+
+class GetOnlyAuditHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def parse_request(self):
+        parsed = super().parse_request()
+        if parsed:
+            with self.server.lock:
+                self.server.methods.add(self.command)
+                self.server.paths.append(self.path.split("?", 1)[0])
+        return parsed
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/acp/v1/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            return
+        conn = http.client.HTTPConnection(self.server.target_host, self.server.target_port, timeout=10)
+        try:
+            headers = {}
+            for name in ("Authorization", "Accept"):
+                val = self.headers.get(name)
+                if val is not None:
+                    headers[name] = val
+            conn.request("GET", self.path, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            self.send_response(resp.status)
+            ctype = resp.getheader("Content-Type")
+            if ctype:
+                self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            conn.close()
+
+
+def run_kanban_acceptance(root):
+    # Live end-to-end Kanban acceptance against real arteld, artelctl, Git worktree,
+    # and arteltui in a PTY behind a GET-only auditing proxy.
+    kroot = root / "kanban-e2e"
+    kroot.mkdir(mode=0o700)
+    app = TuiAcceptance(kroot)
+    app.bootstrap_projects()
+
+    with app.daemon(configured=True):
+        goal = app.cli(
+            "epic-goals", "create",
+            "--project", app.projects["alpha"],
+            "--brief", "Живой канбан E2E",
+        )
+        goal_id = goal["id"]
+        prop_file = kroot / "proposal.json"
+        prop_file.write_text(json.dumps({
+            "expected_version": 0,
+            "goal": "Сквозная проверка досок и живых файлов",
+            "boundaries": ["Локальная ревизия Git"],
+            "criteria": [
+                {"id": "c1", "description": "Шаг 1", "required": True, "check": "go test"},
+                {"id": "c2", "description": "Шаг 2", "required": True, "check": "go test"},
+            ],
+            "delivery_scope": [
+                {"key": "work-a", "title": "Активная работа А", "criteria_ids": ["c1"]},
+                {"key": "work-b", "title": "Зависимая работа Б", "criteria_ids": ["c2"], "depends_on": ["work-a"]},
+            ],
+        }), encoding="utf-8")
+        app.cli("epic-goals", "propose", "--project", app.projects["alpha"],
+                "--goal", goal_id, "--file", str(prop_file))
+        approved = app.cli(
+            "epic-goals", "decide",
+            "--project", app.projects["alpha"],
+            "--goal", goal_id,
+            "--expected-version", "1",
+            "--decision", "approved",
+            "--request-id", str(uuid.uuid4()),
+        )
+        links = {item["delivery_item_key"]: item["request_id"] for item in approved["requests"]}
+        req_a, req_b = links["work-a"], links["work-b"]
+        assert req_a and req_b and req_a != req_b, links
+
+        # Wait until work-a developer has its verified worktree ready and card in development.
+        app.wait_until(
+            "work-a developer running",
+            lambda: any(
+                item["request_id"] == req_a and item["role"] == "developer"
+                for item in app.cli("stats", "project", "--project", app.projects["alpha"])["live"]["running"]
+            ),
+            timeout=20.0,
+        )
+        ws_a = app.wait_until(
+            "work-a workspace ready",
+            lambda: (lambda w: w if w and w.get("state") == "ready" else None)(
+                app.cli("requests", "show", "--request", req_a).get("workspace")
+            ),
+            timeout=15.0,
+        )
+        ws_dir = Path(ws_a["path"])
+        assert ws_dir.is_dir(), ws_dir
+
+        with GetOnlyAuditProxy(app.endpoint) as proxy:
+            proxy_thread = threading.Thread(target=proxy.serve_forever)
+            proxy_thread.start()
+            proxy_endpoint = f"http://127.0.0.1:{proxy.server_port}"
+            master_fd, slave_fd = pty.openpty()
+            try:
+                set_pty_winsize(slave_fd, 32, 130)
+                with subprocess.Popen(
+                    [str(BIN / "arteltui"), "--endpoint", proxy_endpoint, "--token-file", str(app.token), "--refresh", "200ms"],
+                    stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                    env=app.env, close_fds=True,
+                ) as proc:
+                    try:
+                        screen = PtyScreen(master_fd)
+                        screen.wait_for("main overview loaded", lambda f: "Альфа" in f and "Свежие" in f)
+
+                        # 1. Open Upstream goals via 'b'.
+                        screen.send("b")
+                        screen.wait_for(
+                            "upstream kanban with epic goal",
+                            lambda f: "КАНБАН ЦЕЛЕЙ (Upstream)" in f and "В работе (1)" in f and "Сквозная проверка" in f,
+                        )
+
+                        # 2. Enter opens Downstream filtered to this goal showing both work-a (development) and work-b (waiting, cardless).
+                        screen.send("\r")
+                        screen.wait_for(
+                            "downstream kanban with active card and waiting dependent work",
+                            lambda f: (
+                                "КАНБАН ЗАДАЧ (Downstream)" in f
+                                and "Ожидание (1)" in f
+                                and "Разработка (1)" in f
+                                and "Разработка движка" in f
+                            ),
+                        )
+
+                        # 3. Move right to Разработка (work-a card) and open Request details via Enter.
+                        screen.send("\x1b[C")
+                        screen.wait_for("work-a card highlighted", lambda f: "▸ Разработка движка" in f)
+                        screen.send("\r")
+                        screen.wait_for(
+                            "work-a request detail with clean files",
+                            lambda f: (
+                                "ДЕТАЛИ ЗАПРОСА" in f
+                                and "Изменённые файлы рабочей копии:" in f
+                                and "Изменений относительно базы нет" in f
+                            ),
+                        )
+
+                        # 4. Write an uncommitted file in the verified worktree -> refresh -> visible!
+                        live_file = ws_dir / "kanban_live_probe.txt"
+                        live_file.write_text("uncommitted edit\n", encoding="utf-8")
+                        screen.send("r")
+                        screen.wait_for(
+                            "uncommitted worktree file visible in ViewRequest",
+                            lambda f: "kanban_live_probe.txt" in f,
+                        )
+
+                        # 5. Revert (remove) file -> refresh -> disappears!
+                        live_file.unlink()
+                        screen.send("r")
+                        screen.wait_for(
+                            "reverted file disappeared from ViewRequest",
+                            lambda f: "Изменений относительно базы нет" in f and "kanban_live_probe.txt" not in f,
+                        )
+
+                        # 6. Existing report 't' works from Kanban-opened ViewRequest, and Esc restores everything.
+                        screen.send("t")
+                        screen.wait_for("report accessible from kanban detail", lambda f: "ВРЕМЯ И РЕВЬЮ" in f)
+                        screen.send("\x1b")
+                        screen.wait_for("back to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f)
+                        screen.send("\x1b")
+                        screen.wait_for(
+                            "back to Downstream preserving Разработка selection",
+                            lambda f: "КАНБАН ЗАДАЧ (Downstream)" in f and "▸ Разработка движка" in f,
+                        )
+                        screen.send("\x1b")
+                        screen.wait_for("back to Upstream preserving goal", lambda f: "КАНБАН ЦЕЛЕЙ (Upstream)" in f)
+                        screen.send("\x1b")
+                        screen.wait_for("back to overview", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
+
+                        # 7. Narrow terminal (58x24) single-column Downstream mode with neighbor strip.
+                        set_pty_winsize(slave_fd, 24, 58)
+                        os.kill(proc.pid, signal.SIGWINCH)
+                        screen.send("t")
+                        narrow = screen.wait_for(
+                            "narrow single-column kanban tasks",
+                            lambda f: (
+                                "ЗАДАЧИ" in f
+                                and "│" in f
+                                and all(len(line.rstrip()) <= 58 for line in f.splitlines())
+                            ),
+                        )
+                        for line in narrow.splitlines():
+                            assert len(line.rstrip()) <= 58, f"narrow kanban exceeded 58 cols: {line!r}"
+
+                        screen.send("q")
+                        assert proc.wait(timeout=5) == 0
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        if app.hold_file.exists():
+                            app.hold_file.unlink()
+            finally:
+                os.close(master_fd)
+                os.close(slave_fd)
+                proxy.shutdown()
+                proxy_thread.join(timeout=5)
+
+            assert proxy.methods == {"GET"}, f"non-GET methods observed: {proxy.methods}"
+            assert "/v1/kanban/goals" in proxy.paths, proxy.paths
+            assert "/v1/kanban/tasks" in proxy.paths, proxy.paths
+            assert f"/v1/kanban/requests/{req_a}/files" in proxy.paths, proxy.paths
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="artel-tui-e2e-") as directory:
         root = Path(directory)
         os.chmod(root, 0o700)
         TuiAcceptance(root).run_scenario()
+        run_research_slot_replay(root)
+        run_kanban_acceptance(root)
     print("tui acceptance: ok")
 
 

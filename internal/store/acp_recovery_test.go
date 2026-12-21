@@ -53,6 +53,37 @@ func mustClaimSetupAttempt(t *testing.T, b workBoard, wantReq, prevClaim string)
 	return a
 }
 
+func TestRecoverACPActivityIsScopedToAttemptEvenWithReusedSession(t *testing.T) {
+	b := board(t)
+	r := b.create()
+	first := mustClaimSetupAttempt(t, b, r, "")
+	ctx := t.Context()
+	const session, profile = "same-session", "same-profile"
+	fact := domain.ACPActivity{Kind: "execute", Status: "in_progress"}
+	at := time.Now().UTC()
+	if err := b.StartACPPrompt(ctx, first, session, profile); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := b.RecordACPActivity(ctx, first, fact, at); err != nil || !ok {
+		t.Fatalf("record first attempt: %v %v", ok, err)
+	}
+	if err := b.RecoverACP(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.act(r, domain.RequestOwner, "", "message", RequestInput{Recipient: domain.Coordinator, Text: "Resume after inspection"})
+	second := mustClaimSetupAttempt(t, b, r, first.Claim)
+	if err := b.StartACPPrompt(ctx, second, session, profile); err != nil {
+		t.Fatal(err)
+	}
+	stale := *second
+	stale.Claim = first.Claim
+	if ok, err := b.RecordACPActivity(ctx, &stale, fact, at.Add(time.Second)); err != nil || ok {
+		t.Fatalf("recovered claim updated: %v %v", ok, err)
+	}
+	assertStoredActivity(t, b.Store, first.Claim, fact, at)
+	assertStoredActivity(t, b.Store, second.Claim, domain.ACPActivity{}, time.Time{})
+}
+
 func failTransientSetup(t *testing.T, b workBoard, a *ACPAssignment, kind string) {
 	t.Helper()
 	if err := b.FinishACPWithObservation(t.Context(), a, "invalid or interrupted ACP exchange", ACPTurnFinish{
@@ -623,4 +654,99 @@ func TestACPRunningTimeoutDiagnosticNoticeAndHandoffBoundaries(t *testing.T) {
 	t.Run("no_handoff_vs_wire_error_and_restart", assertRunningTimeoutNoHandoffAndRestart)
 	t.Run("interim_card_and_decision_without_confirmed_completion", assertRunningTimeoutInterimHandoff)
 	t.Run("confirmed_handoff_and_setup_timeout", assertRunningTimeoutConfirmedHandoffAndSetupFailure)
+}
+
+// TestRecoverACPBackgroundOperationsSetupRunningAndQueued verifies RecoverACP
+// behavior for background_operations across daemon restarts:
+//   - queued operations remain queued and claimable;
+//   - setup operations finish as failed without automatic re-claim;
+//   - running operations without a committed version finish as unknown without
+//     automatic re-claim, freeing the slot for independent work while blocking
+//     blind re-enqueue on the same version;
+//   - running operations with a committed research_turn_id version reconcile as
+//     succeeded (proposed) with produced_version preserved.
+func TestRecoverACPBackgroundOperationsSetupRunningAndQueued(t *testing.T) {
+	b := newReviewStoreBoard(t, domain.ReviewModeCoordinator)
+	sha := strings.Repeat("f", 40)
+	opt4 := ProjectWorkClaimOptions{MaxConcurrent: 4, IncludeResearch: true}
+
+	// 1. Setup attempt interrupted before prompt.
+	gSetup, _ := newEpicBrief(t, b)
+	mustEnqueueEpicResearch(t, b.s, gSetup, "", sampleResearchInput(b.projectID, "/test-review", sha, 0))
+	claimedSetup := mustClaimResearchWork(t, b.s, b.projectID, opt4, gSetup)
+
+	// 2. Running attempt with NO committed proposal version -> unknown.
+	gUnknown, _ := newEpicBrief(t, b)
+	mustEnqueueEpicResearch(t, b.s, gUnknown, "", sampleResearchInput(b.projectID, "/test-review", sha, 0))
+	claimedUnknown := mustClaimResearchWork(t, b.s, b.projectID, opt4, gUnknown)
+	if _, err := b.s.db.ExecContext(t.Context(), "UPDATE background_operations SET state='running' WHERE id=?", claimedUnknown.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Running attempt WITH already-committed proposal version (research_turn_id match) -> proposed.
+	gProposed, propIn := newEpicBrief(t, b)
+	mustEnqueueEpicResearch(t, b.s, gProposed, "", sampleResearchInput(b.projectID, "/test-review", sha, 0))
+	claimedProposed := mustClaimResearchWork(t, b.s, b.projectID, opt4, gProposed)
+	if err := b.s.StartEpicResearchPrompt(t.Context(), claimedProposed); err != nil {
+		t.Fatal(err)
+	}
+	turn := EpicResearchTurn{
+		Binding:   claimedProposed.Binding,
+		ProjectID: b.projectID, GoalID: gProposed, TurnID: claimedProposed.AttemptID, BaseSHA: sha,
+		ExpectedVersion: 0, Claim: claimedProposed.Claim, DecisionID: claimedProposed.DecisionID,
+	}
+	if _, err := b.s.AcceptEpicResearch(t.Context(), turn, researchFixture{checked: turn, proposal: propIn}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash fixture where the version row exists with research_turn_id
+	// while background_operations/attempt remained running prior to recovery.
+	if _, err := b.s.db.ExecContext(t.Context(),
+		"UPDATE background_operations SET state='running', claim=?, finished_at=NULL WHERE id=?",
+		claimedProposed.Claim, claimedProposed.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.db.ExecContext(t.Context(),
+		"UPDATE epic_research_attempts SET produced_version=NULL, active=1 WHERE operation_id=?",
+		claimedProposed.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Queued attempt must stay queued across RecoverACP.
+	gQueued, _ := newEpicBrief(t, b)
+	_, attQueued := mustEnqueueEpicResearch(t, b.s, gQueued, "", sampleResearchInput(b.projectID, "/test-review", sha, 0))
+
+	if err := b.s.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	assertResearchState := func(goalID string, wantState domain.EpicResearchState, wantReason string, wantProduced int64) {
+		t.Helper()
+		v, err := b.s.ReadEpicGoal(t.Context(), b.projectID, goalID)
+		if err != nil || v.Research == nil {
+			t.Fatalf("ReadEpicGoal(%s): %+v err=%v", goalID, v, err)
+		}
+		if v.Research.State != wantState || v.Research.ReasonCode != wantReason || v.Research.ProducedVersion != wantProduced {
+			t.Fatalf("goal %s research=%+v want state=%s reason=%q produced=%d", goalID, v.Research, wantState, wantReason, wantProduced)
+		}
+	}
+	assertResearchState(gSetup, domain.EpicResearchFailed, "daemon_restart_before_prompt", 0)
+	assertResearchState(gUnknown, domain.EpicResearchUnknown, "daemon_restart_outcome_unknown", 0)
+	assertResearchState(gProposed, domain.EpicResearchProposed, "", 1)
+	assertResearchState(gQueued, domain.EpicResearchQueued, "", 0)
+
+	// Interrupted setup/unknown must not be re-claimed; queued attempt and independent request can claim freed slots.
+	claimedAfter := mustClaimResearchWork(t, b.s, b.projectID, ProjectWorkClaimOptions{MaxConcurrent: 2, IncludeResearch: true}, gQueued)
+	if claimedAfter.AttemptID != attQueued.AttemptID {
+		t.Fatalf("unexpected claimed attempt after recovery: %+v", claimedAfter)
+	}
+	indepReq := createStoreRequest(t, b.s, b.projectID, "Independent work after research recovery")
+	mustClaimACPWork(t, b.s, b.projectID, ProjectWorkClaimOptions{MaxConcurrent: 2, IncludeResearch: true}, indepReq, domain.Coordinator)
+
+	// Blind re-enqueue on unknown version 0 stays blocked; setup failure permits explicit re-enqueue with a new key.
+	_, err := b.s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, gUnknown, uuid.NewV4().String(), sampleResearchInput(b.projectID, "/test-review", sha, 0))
+	assertStoreErrCode(t, err, "conflict")
+	_, retrySetup := mustEnqueueEpicResearch(t, b.s, gSetup, "", sampleResearchInput(b.projectID, "/test-review", sha, 0))
+	if retrySetup.AttemptID == claimedSetup.AttemptID {
+		t.Fatal("explicit retry reused prior setup attempt ID")
+	}
 }

@@ -60,13 +60,17 @@ func (s *Store) RequestEpicGoal(ctx context.Context, actor, key string, in Reque
 type EpicResearchTurn struct {
 	ProjectID, GoalID, TurnID, BaseSHA string
 	ExpectedVersion                    int64
+	Claim                              string
+	DecisionID                         string
+	Binding                            EpicResearchBinding
 }
 type EpicResearchVerifier interface {
 	VerifiedProposal(context.Context, EpicResearchTurn) (EpicResearchTurn, ReviseEpicGoalVersionInput, error)
 }
 
 func (s *Store) AcceptEpicResearch(ctx context.Context, turn EpicResearchTurn, verifier EpicResearchVerifier) (Result, error) {
-	if verifier == nil || !observerUUID(turn.ProjectID) || !observerUUID(turn.GoalID) || turn.ExpectedVersion < 0 || !observerUUID(turn.TurnID) || !validRevision(turn.BaseSHA) || strings.Trim(turn.BaseSHA, "0") == "" {
+	if verifier == nil || !observerUUID(turn.ProjectID) || !observerUUID(turn.GoalID) || turn.ExpectedVersion < 0 || !observerUUID(turn.TurnID) || !observerUUID(turn.Claim) || !validRevision(turn.BaseSHA) || strings.Trim(turn.BaseSHA, "0") == "" ||
+		(turn.DecisionID != "" && !observerUUID(turn.DecisionID)) {
 		return Result{}, domain.Conflict("verified isolated research required")
 	}
 	checked, in, err := verifier.VerifiedProposal(ctx, turn)

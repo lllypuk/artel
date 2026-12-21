@@ -62,15 +62,24 @@ type OverviewProject struct {
 
 // OverviewRunning describes an active ACP turn on an open request.
 type OverviewRunning struct {
-	Participant     string  `json:"participant"`
-	Role            string  `json:"role"`
-	CardID          *string `json:"card_id"`
-	CardTitle       *string `json:"card_title"`
-	CardStage       *string `json:"card_stage"`
-	TurnPhase       string  `json:"turn_phase"`
-	Adapter         *string `json:"adapter"`
-	ConfiguredModel *string `json:"configured_model"`
-	ElapsedMS       *int64  `json:"elapsed_ms"`
+	ClaimID         string            `json:"claim_id"`
+	Participant     string            `json:"participant"`
+	Role            string            `json:"role"`
+	CardID          *string           `json:"card_id"`
+	CardTitle       *string           `json:"card_title"`
+	CardStage       *string           `json:"card_stage"`
+	TurnPhase       string            `json:"turn_phase"`
+	Adapter         *string           `json:"adapter"`
+	ConfiguredModel *string           `json:"configured_model"`
+	ElapsedMS       *int64            `json:"elapsed_ms"`
+	LastActivity    *OverviewActivity `json:"last_activity,omitempty"`
+}
+
+type OverviewActivity struct {
+	Kind       string `json:"kind"`
+	Status     string `json:"status"`
+	ObservedAt string `json:"observed_at"`
+	AgeMS      int64  `json:"age_ms"`
 }
 
 // OverviewQueued describes an idle eligible assignment waiting for a slot or setup retry backoff.
@@ -247,6 +256,8 @@ type ovTurn struct {
 	adapter         *string
 	configuredModel *string
 	totalTokens     *int64
+	activity        domain.ACPActivity
+	activityAt      string
 }
 
 type ovRawQuestion struct {
@@ -1236,7 +1247,8 @@ func loadOverviewTurns(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 		SELECT claim_id, request_id, participant, role, status, phase,
 		       claimed_at, ended_at, reconciled_at, duration_ms,
 		       outcome, failure_kind, stop_reason, blocked, unblocked_at,
-		       adapter, configured_model, usage_total_tokens
+		       adapter, configured_model, usage_total_tokens,
+		       coalesce(activity_kind, ''), coalesce(activity_status, ''), coalesce(activity_observed_at, '')
 		FROM acp_turns
 		WHERE request_id IN `+inSQL+`
 		ORDER BY claimed_at, claim_id`, args...)
@@ -1254,7 +1266,7 @@ func loadOverviewTurns(ctx context.Context, tx *sql.Tx, ids []string) (map[strin
 		if err := rows.Scan(&t.claimID, &t.requestID, &t.participant, &t.role, &t.status, &t.phase,
 			&claimedStr, &endedStr, &reconStr, &durMS,
 			&outcome, &failKind, &stopReason, &blocked, &unblocked,
-			&adapter, &model, &tok); err != nil {
+			&adapter, &model, &tok, &t.activity.Kind, &t.activity.Status, &t.activityAt); err != nil {
 			return nil, err
 		}
 		if t.claimedAt, err = parseRequiredRFC3339(claimedStr); err != nil {
@@ -1505,6 +1517,7 @@ func unambiguousAuthorModel(turns []ovTurn, author string) *string {
 func buildOverviewRunning(a ovAssignment, turn ovTurn, cards map[string]ovCardInfo, asOf time.Time) *OverviewRunning {
 	role, cardID, cardTitle, cardStage := overviewRoleCard(a.participant, cards)
 	r := &OverviewRunning{
+		ClaimID:         a.claim,
 		Participant:     a.participant,
 		Role:            role,
 		CardID:          cardID,
@@ -1517,6 +1530,16 @@ func buildOverviewRunning(a ovAssignment, turn ovTurn, cards map[string]ovCardIn
 	if !turn.claimedAt.IsZero() {
 		el := max(int64(0), asOf.Sub(turn.claimedAt).Milliseconds())
 		r.ElapsedMS = &el
+	}
+	if a.phase == "running" && turn.phase == "running" && turn.participant == a.participant && turn.activity.Valid() {
+		if observedAt, err := time.Parse(time.RFC3339Nano, turn.activityAt); err == nil {
+			r.LastActivity = &OverviewActivity{
+				Kind:       turn.activity.Kind,
+				Status:     turn.activity.Status,
+				ObservedAt: turn.activityAt,
+				AgeMS:      max(int64(0), asOf.Sub(observedAt).Milliseconds()),
+			}
+		}
 	}
 	return r
 }

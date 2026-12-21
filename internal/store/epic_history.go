@@ -39,7 +39,17 @@ func loadEpicGoalViewTx(ctx context.Context, tx *sql.Tx, goal domain.EpicGoal, c
 	if err != nil {
 		return domain.EpicGoalView{}, err
 	}
-	view := domain.EpicGoalView{Goal: goal, Requests: links, Versions: []domain.EpicGoalVersion{}, Decisions: []domain.EpicGoalDecision{}}
+	latestResearch, err := loadLatestEpicResearchAttemptTx(ctx, tx, goal.ID)
+	if err != nil {
+		return domain.EpicGoalView{}, err
+	}
+	view := domain.EpicGoalView{
+		Goal:      goal,
+		Research:  latestResearch,
+		Requests:  links,
+		Versions:  []domain.EpicGoalVersion{},
+		Decisions: []domain.EpicGoalDecision{},
+	}
 	morePlans, err := loadEpicPlanPage(ctx, tx, &view, &cursor)
 	if err != nil {
 		return domain.EpicGoalView{}, err

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -38,6 +39,11 @@ var (
 	// metadata isolation cannot be enforced before adapter launch.
 	ErrIsolationUnavailable = errors.New("OS research isolation unavailable")
 
+	ErrResearchSupervisionUnavailable = errors.New("kernel support for ACP research supervision unavailable")
+	ErrResearchPolicyUnconfirmed      = errors.New("adapter did not confirm the configured research policy")
+	ErrResearchPolicyLost             = errors.New("adapter reported a change to the confirmed research policy")
+	ErrResearchSessionRefused         = errors.New("adapter refused the research session")
+
 	// ErrOutputTooLarge reports that the adapter emitted more research output
 	// text than the configured byte cap.
 	ErrOutputTooLarge = errors.New("ACP research output exceeded byte limit")
@@ -55,11 +61,14 @@ var (
 	researchOptionalReadHook   func() []string
 )
 
-// ResearchTurn configures one isolated, read-only ACP research turn over a
-// temporary detached worktree with clean ephemeral HOME/TMPDIR and OS-level
-// read/write/metadata restriction.
+// ResearchTurn configures one supervised ACP turn in a detached worktree.
+// Landlock uses an ephemeral HOME and daemon-enforced restrictions. Native uses
+// the dedicated profile HOME and relies on the adapter's confirmed policy.
 type ResearchTurn struct {
 	Profile              Profile
+	Executable           string // canonical path pinned by the queue, when provided
+	Mode                 ResearchMode
+	SandboxOption        *Option
 	Workspace            string
 	RepoCommonDir        string
 	ProjectRoot          string
@@ -84,8 +93,10 @@ type ResearchTurnResult struct {
 
 type researchSupervisorPayload struct {
 	Command           []string              `json:"command"`
+	Executable        string                `json:"executable"`
 	Isolation         researchIsolationSpec `json:"isolation"`
 	OmitReapedReceipt bool                  `json:"omit_reaped_receipt,omitempty"`
+	Native            bool                  `json:"native,omitempty"`
 }
 
 type researchSupervisedStatus struct {
@@ -120,7 +131,7 @@ var researchStaticOptionalReadPaths = []string{
 }
 
 // ProbeResearchIsolation checks whether the host OS supports the mandatory
-// research isolation primitives (Linux Landlock ABI >= 3 and seccomp-BPF).
+// research isolation primitives (Linux Landlock ABI >= 9 and seccomp-BPF).
 func ProbeResearchIsolation() error {
 	researchTestMu.RLock()
 	hook := researchIsolationProbeHook
@@ -131,30 +142,53 @@ func ProbeResearchIsolation() error {
 	return probeOSResearchIsolation()
 }
 
-// RunResearch executes one bounded, fresh-session ACP v1 research turn under
-// mandatory OS isolation (Landlock read/write allow-list + seccomp-BPF metadata
-// filter + NO_NEW_PRIVS) and subreaper process-tree supervision.
-//
-// RunResearch fails closed before spawning the adapter if OS isolation is
-// unavailable or any path boundary is violated. It returns Output only when
-// the turn finishes with stopReason "end_turn" AND the supervisor explicitly
-// confirms that all descendants have been reaped.
+// ProbeResearchSupervision checks the host interface used by the process
+// supervisor. The supervisor independently enables subreaping before spawn.
+func ProbeResearchSupervision() error {
+	if _, err := os.Stat("/proc/thread-self/children"); err != nil {
+		return ErrResearchSupervisionUnavailable
+	}
+	var enabled int32
+	// #nosec G103 -- PR_GET_CHILD_SUBREAPER writes an int to this address.
+	if unix.Prctl(unix.PR_GET_CHILD_SUBREAPER, uintptr(unsafe.Pointer(&enabled)), 0, 0, 0) != nil {
+		return ErrResearchSupervisionUnavailable
+	}
+	return nil
+}
+
+// RunResearch executes a bounded, fresh-session ACP v1 turn and returns output
+// only after a successful turn and confirmed descendant cleanup.
 func RunResearch(ctx context.Context, t ResearchTurn) (ResearchTurnResult, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		return ResearchTurnResult{Observation: TurnObservation{FailureKind: FailurePreflight}}, errors.New("ACP deadline required")
 	}
-	if err := ProbeResearchIsolation(); err != nil {
+	if err := t.probe(); err != nil {
 		return ResearchTurnResult{Observation: TurnObservation{FailureKind: FailurePreflight}}, err
 	}
 	maxOutput, err := resolveResearchMaxOutputBytes(t.MaxOutputBytes)
 	if err != nil {
 		return ResearchTurnResult{Observation: TurnObservation{FailureKind: FailurePreflight}}, err
 	}
-	spec, err := buildResearchIsolationSpec(t)
+	spec, err := prepareResearchIsolation(&t)
 	if err != nil {
 		return ResearchTurnResult{Observation: TurnObservation{FailureKind: FailurePreflight}}, err
 	}
 	return runSupervisedResearch(ctx, t, spec, maxOutput)
+}
+
+func (t ResearchTurn) probe() error {
+	switch t.Mode {
+	case ResearchLandlock:
+		return ProbeResearchIsolation()
+	case ResearchNative:
+		if !validSandboxOption(t.Profile, t.SandboxOption) || t.HomeDir != t.Profile.Home ||
+			local.ValidatePrivateDir(t.HomeDir) != nil {
+			return ErrResearchPolicyUnconfirmed
+		}
+		return ProbeResearchSupervision()
+	default:
+		return ErrIsolationUnavailable
+	}
 }
 
 func resolveResearchMaxOutputBytes(limit int) (int, error) {
@@ -180,7 +214,7 @@ func researchEnvironment(homeDir, tempDir string) []string {
 	}
 }
 
-func buildResearchIsolationSpec(t ResearchTurn) (researchIsolationSpec, error) {
+func prepareResearchIsolation(t *ResearchTurn) (researchIsolationSpec, error) {
 	if !t.Profile.valid() || strings.TrimSpace(t.Prompt) == "" || !utf8.ValidString(t.Prompt) {
 		return researchIsolationSpec{}, errors.New("invalid ACP research turn profile or prompt")
 	}
@@ -199,30 +233,37 @@ func buildResearchIsolationSpec(t ResearchTurn) (researchIsolationSpec, error) {
 			return researchIsolationSpec{}, err
 		}
 	}
-	denied, err := normalizeDeniedPaths(t)
+	denied, err := normalizeDeniedPaths(*t)
 	if err != nil {
 		return researchIsolationSpec{}, err
 	}
-	if err := validateResearchPathBoundaries(t, denied); err != nil {
+	if err := validateResearchPathBoundaries(*t, denied); err != nil {
 		return researchIsolationSpec{}, err
 	}
-	execPath, err := resolveResearchExecutable(t.Profile.Command[0], t, denied)
+	execPath, err := resolveResearchExecutable(t.Profile.Command[0], *t, denied)
 	if err != nil {
 		return researchIsolationSpec{}, err
+	}
+	if t.Executable != "" && t.Executable != execPath {
+		return researchIsolationSpec{}, errors.New("research adapter executable changed after policy checks")
+	}
+	t.Executable = execPath
+	if t.Mode == ResearchNative {
+		return researchIsolationSpec{}, nil
 	}
 	// Expose ONLY the detached worktree checkout (never RepoCommonDir, which
 	// can contain remote URL/header credentials in config and sibling worktree
 	// admin metadata). Git verification runs exclusively in the trusted core.
 	readDirs := []string{t.Workspace}
 	readExecFiles := []string{execPath}
-	extraDirs, extraFiles, err := validateExtraReadPaths(t, denied)
+	extraDirs, extraFiles, err := validateExtraReadPaths(*t, denied)
 	if err != nil {
 		return researchIsolationSpec{}, err
 	}
 	readDirs = append(readDirs, extraDirs...)
 	readExecFiles = append(readExecFiles, extraFiles...)
 
-	optional, err := resolveOptionalReadPaths(t, denied)
+	optional, err := resolveOptionalReadPaths(*t, denied)
 	if err != nil {
 		return researchIsolationSpec{}, err
 	}
@@ -307,12 +348,7 @@ func validateCanonicalDir(path string) error {
 	return nil
 }
 
-func normalizeDeniedPaths(t ResearchTurn) ([]string, error) {
-	raw := make([]string, 0, len(t.DeniedPaths)+1)
-	raw = append(raw, t.DeniedPaths...)
-	if t.Profile.Home != "" {
-		raw = append(raw, t.Profile.Home)
-	}
+func normalizeDeniedPathList(raw []string) ([]string, error) {
 	out := make([]string, 0, len(raw)*2)
 	for _, p := range raw {
 		if p == "" {
@@ -327,6 +363,15 @@ func normalizeDeniedPaths(t ResearchTurn) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+func normalizeDeniedPaths(t ResearchTurn) ([]string, error) {
+	raw := make([]string, 0, len(t.DeniedPaths)+1)
+	raw = append(raw, t.DeniedPaths...)
+	if t.Mode != ResearchNative && t.Profile.Home != "" {
+		raw = append(raw, t.Profile.Home)
+	}
+	return normalizeDeniedPathList(raw)
 }
 
 func validateResearchPathBoundaries(t ResearchTurn, denied []string) error {
@@ -355,7 +400,27 @@ func validateResearchPathBoundaries(t ResearchTurn, denied []string) error {
 	return nil
 }
 
-func resolveResearchExecutable(cmdPath string, t ResearchTurn, denied []string) (string, error) {
+// ValidateResearchExecutable verifies that cmdPath is a runnable non-magic-link
+// absolute executable whose configured and symlink-resolved paths do not overlap
+// projectRoot, repoCommonDir, managedWorktreesRoot, or deniedPaths (including
+// symlink-resolved denied paths). Both enqueue preflight and execution-time
+// isolation setup share this check.
+func ValidateResearchExecutable(cmdPath, projectRoot, repoCommonDir, managedWorktreesRoot string, deniedPaths []string) (string, error) {
+	denied, err := normalizeDeniedPathList(deniedPaths)
+	if err != nil {
+		return "", err
+	}
+	blocked := make([]string, 0, len(denied)+3)
+	for _, p := range []string{projectRoot, repoCommonDir, managedWorktreesRoot} {
+		if p != "" {
+			blocked = append(blocked, p)
+		}
+	}
+	blocked = append(blocked, denied...)
+	return validateResearchExecutableAgainstBlocked(cmdPath, blocked)
+}
+
+func validateResearchExecutableAgainstBlocked(cmdPath string, blocked []string) (string, error) {
 	if !absolute(cmdPath) || cmdPath == "/" || isProcessMagicLinkPath(cmdPath) {
 		return "", errors.New("research adapter executable path is unsafe")
 	}
@@ -364,9 +429,17 @@ func resolveResearchExecutable(cmdPath string, t ResearchTurn, denied []string) 
 		return "", errors.New("research adapter executable unavailable")
 	}
 	info, err := os.Stat(resolved)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 ||
+		unix.Faccessat(unix.AT_FDCWD, resolved, unix.X_OK, unix.AT_EACCESS) != nil {
 		return "", errors.New("research adapter executable is not runnable")
 	}
+	if overlapsAnyPath(cmdPath, blocked) || overlapsAnyPath(resolved, blocked) {
+		return "", errors.New("research adapter executable overlaps repository or protected path")
+	}
+	return resolved, nil
+}
+
+func resolveResearchExecutable(cmdPath string, t ResearchTurn, denied []string) (string, error) {
 	blocked := append([]string{t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir}, denied...)
 	if t.ProjectRoot != "" {
 		blocked = append(blocked, t.ProjectRoot)
@@ -374,10 +447,7 @@ func resolveResearchExecutable(cmdPath string, t ResearchTurn, denied []string) 
 	if t.ManagedWorktreesRoot != "" {
 		blocked = append(blocked, t.ManagedWorktreesRoot)
 	}
-	if overlapsAnyPath(cmdPath, blocked) || overlapsAnyPath(resolved, blocked) {
-		return "", errors.New("research adapter executable overlaps repository or protected path")
-	}
-	return resolved, nil
+	return validateResearchExecutableAgainstBlocked(cmdPath, blocked)
 }
 
 func validateExtraReadPaths(t ResearchTurn, denied []string) (dirs, files []string, err error) {
@@ -553,10 +623,18 @@ func researchSupervisorEntrypoint() {
 	lifetime := os.NewFile(3, "research turn lifetime")
 	statusOut := os.NewFile(4, "research turn status")
 	var payload researchSupervisorPayload
-	if json.NewDecoder(lifetime).Decode(&payload) != nil || len(payload.Command) == 0 || !absolute(payload.Command[0]) {
+	if json.NewDecoder(lifetime).Decode(&payload) != nil || len(payload.Command) == 0 ||
+		!absolute(payload.Command[0]) || !absolute(payload.Executable) {
 		os.Exit(127)
 	}
-	adapter, exitCode := spawnIsolatedResearchAdapter(payload.Command, payload.Isolation)
+	var adapter *os.Process
+	var exitCode int
+	if payload.Native {
+		started := startResearchAdapter(payload.Executable, payload.Command)
+		adapter, exitCode = started.proc, started.exitCode
+	} else {
+		adapter, exitCode = spawnIsolatedResearchAdapter(payload.Executable, payload.Command, payload.Isolation)
+	}
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
@@ -599,7 +677,7 @@ type researchSpawnResult struct {
 	exitCode int
 }
 
-func spawnIsolatedResearchAdapter(command []string, spec researchIsolationSpec) (*os.Process, int) {
+func spawnIsolatedResearchAdapter(executable string, command []string, spec researchIsolationSpec) (*os.Process, int) {
 	spawnOnNonLeaderThread := func() researchSpawnResult {
 		// Pin this goroutine to a non-leader OS thread (TID != PID) and
 		// intentionally never call UnlockOSThread so the Go runtime discards
@@ -616,11 +694,11 @@ func spawnIsolatedResearchAdapter(command []string, spec researchIsolationSpec) 
 					inner <- researchSpawnResult{exitCode: researchSupervisorIsolationExitCode}
 					return
 				}
-				inner <- startIsolatedProcessOnCurrentThread(command, spec)
+				inner <- startIsolatedProcessOnCurrentThread(executable, command, spec)
 			}()
 			return <-inner
 		}
-		return startIsolatedProcessOnCurrentThread(command, spec)
+		return startIsolatedProcessOnCurrentThread(executable, command, spec)
 	}
 	ch := make(chan researchSpawnResult, 1)
 	go func() {
@@ -630,11 +708,15 @@ func spawnIsolatedResearchAdapter(command []string, spec researchIsolationSpec) 
 	return res.proc, res.exitCode
 }
 
-func startIsolatedProcessOnCurrentThread(command []string, spec researchIsolationSpec) researchSpawnResult {
+func startIsolatedProcessOnCurrentThread(executable string, command []string, spec researchIsolationSpec) researchSpawnResult {
 	if err := applyResearchIsolationOnCurrentThread(spec); err != nil {
 		return researchSpawnResult{exitCode: researchSupervisorIsolationExitCode}
 	}
-	proc, err := os.StartProcess(command[0], command, &os.ProcAttr{
+	return startResearchAdapter(executable, command)
+}
+
+func startResearchAdapter(executable string, command []string) researchSpawnResult {
+	proc, err := os.StartProcess(executable, command, &os.ProcAttr{
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 		Sys:   &unix.SysProcAttr{Setpgid: true},
 	})
@@ -706,8 +788,10 @@ func runSupervisedResearch(ctx context.Context, t ResearchTurn, spec researchIso
 
 	payload := researchSupervisorPayload{
 		Command:           t.Profile.Command,
+		Executable:        t.Executable,
 		Isolation:         spec,
 		OmitReapedReceipt: omitReceipt,
+		Native:            t.Mode == ResearchNative,
 	}
 	if err := json.NewEncoder(writer).Encode(payload); err != nil {
 		return ResearchTurnResult{Observation: TurnObservation{FailureKind: FailureSpawn}}, errWire
@@ -720,6 +804,11 @@ func runSupervisedResearch(ctx context.Context, t ResearchTurn, spec researchIso
 		maxOutputBytes: maxOutput,
 	}
 	client.out.Buffer(make([]byte, 8192), 4<<20)
+	if t.Mode == ResearchNative {
+		readCtx, stopReading := context.WithCancel(ctx)
+		defer stopReading()
+		client.research = newResearchExchange(readCtx, client.out, t.SandboxOption, stop)
+	}
 	obs, runErr := client.run(Turn{
 		Profile:      t.Profile,
 		Workspace:    t.Workspace,
@@ -788,7 +877,7 @@ func applyResearchSupervisorWaitOutcome(
 			*result = ErrIsolationUnavailable
 		case 126:
 			res.Observation.FailureKind = FailureSpawn
-			*result = errors.New("kernel support for ACP process supervision unavailable")
+			*result = ErrResearchSupervisionUnavailable
 		case 127:
 			res.Observation.FailureKind = FailureSpawn
 			*result = errors.New("configured ACP command unavailable")

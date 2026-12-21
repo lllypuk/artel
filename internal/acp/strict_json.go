@@ -27,6 +27,9 @@ const (
 	jsonCtxSelectChildArray
 	jsonCtxSelectChild
 	jsonCtxNonEmptyString
+	jsonCtxActivityFrame
+	jsonCtxActivityParams
+	jsonCtxActivityUpdate
 
 	maxStrictJSONDepth = 32
 )
@@ -64,6 +67,16 @@ var (
 		"VALUE":   "value",
 		"OPTIONS": "options",
 	}
+	activityParamsCanonicalKeys = map[string]string{
+		"SESSIONID": "sessionId",
+		"UPDATE":    "update",
+	}
+	activityUpdateCanonicalKeys = map[string]string{
+		"SESSIONUPDATE": "sessionUpdate",
+		"TOOLCALLID":    "toolCallId",
+		"KIND":          "kind",
+		"STATUS":        "status",
+	}
 )
 
 // canonicalFoldRune returns the smallest rune in r's unicode.SimpleFold orbit,
@@ -95,8 +108,12 @@ func foldKey(s string) string {
 
 func canonicalKeysForContext(ctx strictJSONContext) map[string]string {
 	switch ctx {
-	case jsonCtxFrame, jsonCtxInitFrame:
+	case jsonCtxFrame, jsonCtxInitFrame, jsonCtxActivityFrame:
 		return frameCanonicalKeys
+	case jsonCtxActivityParams:
+		return activityParamsCanonicalKeys
+	case jsonCtxActivityUpdate:
+		return activityUpdateCanonicalKeys
 	case jsonCtxInitResult:
 		return initResultCanonicalKeys
 	case jsonCtxCapabilities:
@@ -114,6 +131,8 @@ func canonicalKeysForContext(ctx strictJSONContext) map[string]string {
 
 func childContextForKey(ctx strictJSONContext, key string) strictJSONContext {
 	switch ctx {
+	case jsonCtxActivityFrame, jsonCtxActivityParams, jsonCtxActivityUpdate:
+		return activityChildContext(ctx, key)
 	case jsonCtxInitFrame:
 		if key == "result" {
 			return jsonCtxInitResult
@@ -166,8 +185,7 @@ func validStrictSessionFrameJSON(raw []byte) bool {
 	return validStrictFrameJSON(raw, jsonCtxFrame)
 }
 
-// validStrictFrameJSON checks the original response for ambiguity lost by
-// encoding/json. Only the missing-model recovery decision uses this check.
+// validStrictFrameJSON checks wire data for ambiguity lost by encoding/json.
 func validStrictFrameJSON(raw []byte, ctx strictJSONContext) bool {
 	if !utf8.Valid(raw) {
 		return false
@@ -298,6 +316,9 @@ func validateStrictObjectKey(ctx strictJSONContext, seen map[string]struct{}, ke
 		}
 	}
 	if (ctx == jsonCtxFrame || ctx == jsonCtxInitFrame) && (folded == "ERROR" || folded == "METHOD" || folded == "PARAMS") {
+		return "", false
+	}
+	if ctx == jsonCtxActivityFrame && (folded == "ID" || folded == "ERROR" || folded == "RESULT") {
 		return "", false
 	}
 	if ctx == jsonCtxSelectChild && (key == "group" || key == "options") {

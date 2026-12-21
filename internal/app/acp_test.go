@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"math"
@@ -423,6 +424,109 @@ func TestACPWorkerPersistsNonduplicatedUsageAndSafeMetadata(t *testing.T) {
 	assertMainRepoUntouched(t, p.RootPath, baseSHA)
 }
 
+func TestACPWorkerActivityIsBestEffort(t *testing.T) {
+	cli := buildFixtureCLI(t)
+	for _, scenario := range []string{"activity", "silent", "refused", "busy"} {
+		t.Run(scenario, func(t *testing.T) {
+			testACPWorkerActivity(t, cli, scenario)
+		})
+	}
+}
+
+func testACPWorkerActivity(t *testing.T, cli, scenario string) {
+	t.Helper()
+	mode := "activity-worker"
+	if scenario == "silent" {
+		mode = "activity-worker-silent"
+	}
+	f, p, _, _, _, _, w := setupACPWorker(t, mode, cli)
+	if scenario == "refused" {
+		rejectACPActivityWrites(t, f.path)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	created, err := f.s.MutateRequest(ctx, store.RequestTarget{Actor: domain.RequestOwner, Action: "create"},
+		uuid.NewV4().String(), store.RequestInput{ProjectID: p.ID, Goal: "Activity worker fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := decode[domain.Request](t, created)
+	worktree := requestWorktreePath(w, req.ID)
+	waitMarker := func(name string) {
+		acpEventually(t, func() bool {
+			_, err := os.Stat(filepath.Join(worktree, name))
+			return err == nil
+		})
+	}
+	mark := func(name string) {
+		if err := os.WriteFile(filepath.Join(worktree, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitMarker("fixture-activity-ready")
+	if scenario == "busy" {
+		// Hold the same pool connection a worker would use to save its fact.
+		// The adapter can finish sending its burst while the connection is held.
+		_, err := f.s.Apply(ctx, store.Mutation{Key: uuid.NewV4().String()}, func(*store.Snapshot) (store.Result, *store.Event, error) {
+			mark("fixture-activity-emit")
+			waitMarker("fixture-activity-emitted")
+			mark("fixture-activity-release")
+			return store.Result{}, nil, context.Canceled
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	} else {
+		mark("fixture-activity-emit")
+		waitMarker("fixture-activity-emitted")
+		if scenario == "activity" {
+			acpEventually(t, func() bool {
+				rep, err := f.s.Overview(ctx, store.OverviewQuery{})
+				if err != nil || len(rep.OpenRequests) != 1 || rep.OpenRequests[0].Running == nil {
+					return false
+				}
+				a := rep.OpenRequests[0].Running.LastActivity
+				return a != nil && a.Kind == "read" && a.Status == "failed"
+			})
+		}
+		mark("fixture-activity-release")
+	}
+	assertACPActivityWorkerOutcome(t, f.s, req.ID)
+}
+
+func rejectACPActivityWrites(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(t.Context(), `CREATE TRIGGER reject_test_activity BEFORE UPDATE OF activity_kind ON acp_turns
+		BEGIN SELECT RAISE(ABORT, 'fixture-private-database-diagnostic'); END;`)
+	if closeErr := db.Close(); err != nil || closeErr != nil {
+		t.Fatalf("install activity fault: %v %v", err, closeErr)
+	}
+}
+
+func assertACPActivityWorkerOutcome(t *testing.T, s *store.Store, requestID string) {
+	t.Helper()
+	turn := waitForClosedTurns(t, s, requestID, 1)[0]
+	if turn.Outcome == nil || *turn.Outcome != "stalled" || turn.FailureKind == nil || *turn.FailureKind != "no_handoff" ||
+		turn.Usage.Cost == nil || turn.Usage.Cost.Amount != 0.27 || turn.Usage.Cost.Currency != "USD" {
+		t.Fatalf("activity changed outcome or cost: %+v", turn)
+	}
+	notice := waitForChannelNotice(t, s, requestID, "turn ended without a recorded handoff")
+	if strings.Contains(notice, "fixture-private") || strings.Contains(notice, "/fixture/private/path") {
+		t.Fatal("activity leaked into the turn diagnostic")
+	}
+}
+
 func startRequestViaStoreOrAPI(t *testing.T, w app.ACPWorkers, requestID string) domain.Request {
 	t.Helper()
 	res, err := w.Workspaces.MutateRequest(t.Context(), store.RequestTarget{
@@ -810,5 +914,79 @@ func TestACPWorkerEarlyNonTempFailExitBlocksImmediately(t *testing.T) {
 			}
 			assertMainRepoUntouched(t, p.RootPath, baseSHA)
 		})
+	}
+}
+
+// TestACPWorkersStandaloneRunReconcilesUnservicedEpicResearch verifies that
+// standalone ACPWorkers.Run (with CleanupLock == nil) reconciles queued epic
+// research against configured coordinator profiles rather than revmux reviews.
+func TestACPWorkersStandaloneRunReconcilesUnservicedEpicResearch(t *testing.T) {
+	f, pServiced, baseSHA := setupGitACPFixture(t)
+	otherRepo := filepath.Join(t.TempDir(), "other-repo")
+	if err := os.Mkdir(otherRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	otherSHA := initFixtureGitRepo(t, otherRepo)
+	pUnserviced := decode[domain.Project](t, f.run(app.Command{Action: app.CreateProject, Name: ptr("Unserviced"), RootPath: ptr(otherRepo)}))
+
+	enqueue := func(p domain.Project, sha string) string {
+		t.Helper()
+		gRes, err := f.s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
+			ProjectID: p.ID, Brief: "Standalone worker reconcile",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var g domain.EpicGoal
+		if err := json.Unmarshal(gRes.Body, &g); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, g.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
+			ProjectID: p.ID, ExpectedVersion: 0, ProjectRoot: p.RootPath, RepoCommonDir: filepath.Join(p.RootPath, ".git"), BaseSHA: sha,
+			Binding: store.EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return g.ID
+	}
+	gServiced := enqueue(pServiced, baseSHA)
+	gUnserviced := enqueue(pUnserviced, otherSHA)
+
+	// Configure pServiced with coordinator profile ONLY (no revmux block); omit pUnserviced.
+	cfg := acp.Config{
+		Artelctl:           "/usr/bin/true",
+		TurnTimeoutSeconds: 30,
+		Projects: map[string]acp.Project{
+			pServiced.ID: {
+				Coordinator: acp.Profile{Command: []string{"/usr/bin/true"}, Home: t.TempDir(), Model: "m"},
+				Developer:   acp.Profile{Command: []string{"/usr/bin/true"}, Home: t.TempDir(), Model: "m"},
+			},
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	workers := app.ACPWorkers{
+		Config:         cfg,
+		Database:       f.s,
+		Paths:          local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")},
+		Endpoint:       "http://127.0.0.1:1",
+		BackgroundWork: app.NewBackgroundOperations(),
+	}
+	done := make(chan error, 1)
+	go func() { done <- workers.Run(ctx) }()
+	acpEventually(t, func() bool {
+		v, err := f.s.ReadEpicGoal(t.Context(), pUnserviced.ID, gUnserviced)
+		return err == nil && v.Research != nil && v.Research.State == domain.EpicResearchFailed
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	vUn, err := f.s.ReadEpicGoal(t.Context(), pUnserviced.ID, gUnserviced)
+	if err != nil || vUn.Research == nil || vUn.Research.State != domain.EpicResearchFailed || vUn.Research.ReasonCode != "coordinator_profile_not_configured" {
+		t.Fatalf("unserviced research not reconciled in standalone Run: %+v err=%v", vUn.Research, err)
+	}
+	vSrv, err := f.s.ReadEpicGoal(t.Context(), pServiced.ID, gServiced)
+	if err != nil || vSrv.Research == nil || vSrv.Research.State != domain.EpicResearchQueued {
+		t.Fatalf("serviced coordinator-only research should remain queued until Task 3 handler connects: %+v err=%v", vSrv.Research, err)
 	}
 }

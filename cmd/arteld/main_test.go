@@ -795,7 +795,7 @@ func TestStartupReconcilesUnservicedPendingReviews(t *testing.T) {
 	unservicedProj, unservicedReq := seedPendingReviewRequest(t, db, filepath.Join(base, "repo-unserviced"))
 	servicedProj, servicedReq := seedPendingReviewRequest(t, db, filepath.Join(base, "repo-serviced"))
 
-	lock, err := reconcileStartupACP(t.Context(), dataDir, db, true, map[string]bool{servicedProj: true})
+	lock, err := reconcileStartupACP(t.Context(), dataDir, db, true, map[string]bool{servicedProj: true}, map[string]bool{servicedProj: true})
 	if err != nil || lock == nil {
 		t.Fatalf("reconcileStartupACP partial failed: lock=%v err=%v", lock, err)
 	}
@@ -816,13 +816,102 @@ func TestStartupReconcilesUnservicedPendingReviews(t *testing.T) {
 	}
 
 	// Restarting without --acp-config (nil serviced map) reconciles remaining pending review too.
-	lock, err = reconcileStartupACP(t.Context(), dataDir, db, false, nil)
+	lock, err = reconcileStartupACP(t.Context(), dataDir, db, false, nil, nil)
 	if err != nil || lock != nil {
 		t.Fatalf("reconcileStartupACP nil failed: lock=%v err=%v", lock, err)
 	}
 	histS, err = db.ListRequestReviews(t.Context(), servicedReq)
 	if err != nil || len(histS) != 1 || histS[0].State != domain.RequestReviewError {
 		t.Fatalf("expected worker-free startup to error remaining pending review, got %+v %v", histS, err)
+	}
+}
+
+func seedQueuedEpicResearch(t *testing.T, db *store.Store, rootPath string) (projectID, goalID string) {
+	t.Helper()
+	projRes, err := db.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects", Hash: rootPath}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+		p := domain.Project{
+			ID:           uuid.NewV4().String(),
+			Name:         filepath.Base(rootPath),
+			RootPath:     rootPath,
+			ReviewMode:   domain.ReviewModeCoordinator,
+			Version:      1,
+			QueueVersion: 1,
+		}
+		snap.Projects = append(snap.Projects, p)
+		snap.Queues[p.ID] = []string{}
+		body, _ := json.Marshal(p)
+		return store.Result{Status: 201, Body: body}, &store.Event{Action: "project.create", ProjectID: p.ID, Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Changes: []store.Change{}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj domain.Project
+	if err := json.Unmarshal(projRes.Body, &proj); err != nil {
+		t.Fatal(err)
+	}
+	goalRes, err := db.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
+		ProjectID: proj.ID, Brief: "Startup reconcile research",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var goal domain.EpicGoal
+	if err := json.Unmarshal(goalRes.Body, &goal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
+		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: rootPath, RepoCommonDir: filepath.Join(rootPath, ".git"), BaseSHA: strings.Repeat("a", 40),
+		Binding: store.EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return proj.ID, goal.ID
+}
+
+// TestStartupReconcilesUnservicedEpicResearchSeparatelyFromReviews verifies
+// that reconcileStartupACP reconciles queued research against configured
+// coordinator projects (not revmux review projects), preserving coordinator-
+// only projects while failing unconfigured projects and ACP-disabled restarts.
+func TestStartupReconcilesUnservicedEpicResearchSeparatelyFromReviews(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	coordOnlyProj, coordOnlyGoal := seedQueuedEpicResearch(t, db, filepath.Join(base, "repo-coord-only"))
+	missingProj, missingGoal := seedQueuedEpicResearch(t, db, filepath.Join(base, "repo-missing"))
+
+	// Reviews map is empty, coordinators map contains coordOnlyProj:
+	// coordOnlyProj must stay queued while missingProj fails with coordinator_profile_not_configured.
+	lock, err := reconcileStartupACP(t.Context(), dataDir, db, true, map[string]bool{}, map[string]bool{coordOnlyProj: true})
+	if err != nil || lock == nil {
+		t.Fatalf("reconcileStartupACP coordinator-only failed: lock=%v err=%v", lock, err)
+	}
+	_ = lock.Close()
+
+	vCoord, err := db.ReadEpicGoal(t.Context(), coordOnlyProj, coordOnlyGoal)
+	if err != nil || vCoord.Research == nil || vCoord.Research.State != domain.EpicResearchQueued {
+		t.Fatalf("expected coordinator-only project research preserved, got %+v err=%v", vCoord.Research, err)
+	}
+	vMissing, err := db.ReadEpicGoal(t.Context(), missingProj, missingGoal)
+	if err != nil || vMissing.Research == nil || vMissing.Research.State != domain.EpicResearchFailed || vMissing.Research.ReasonCode != "coordinator_profile_not_configured" {
+		t.Fatalf("expected missing coordinator project research failed, got %+v err=%v", vMissing.Research, err)
+	}
+
+	// Restart without --acp-config (nil maps) fails remaining queued research with acp_not_configured.
+	lock, err = reconcileStartupACP(t.Context(), dataDir, db, false, nil, nil)
+	if err != nil || lock != nil {
+		t.Fatalf("reconcileStartupACP nil failed: lock=%v err=%v", lock, err)
+	}
+	vCoord, err = db.ReadEpicGoal(t.Context(), coordOnlyProj, coordOnlyGoal)
+	if err != nil || vCoord.Research == nil || vCoord.Research.State != domain.EpicResearchFailed || vCoord.Research.ReasonCode != "acp_not_configured" {
+		t.Fatalf("expected ACP-disabled startup to fail queued research, got %+v err=%v", vCoord.Research, err)
 	}
 }
 

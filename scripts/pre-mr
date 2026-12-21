@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 022
+export GIT_NO_REPLACE_OBJECTS=1
+
+if [[ "$#" != 1 || ( "$1" == -* && "$1" != --vm-only ) ]]; then
+    echo "Usage: bash scripts/pre-mr <main-ref-or-sha> | --vm-only" >&2
+    exit 2
+fi
+
+head="$(git rev-parse --verify HEAD)"
+check_snapshot() {
+    local current changes
+    current="$(git rev-parse --verify HEAD)" || return 1
+    changes="$(git status --porcelain=v1 --untracked-files=all)" || return 1
+    if [[ "$current" != "$head" || -n "$changes" ]]; then
+        echo "Expected clean HEAD $head" >&2
+        return 1
+    fi
+}
+
+check_snapshot
+echo "Checking HEAD $head"
+vm=1
+if [[ "$1" != --vm-only ]]; then
+    risk_paths=(
+        go.mod go.sum
+        .gitlab-ci.yml .gitlab/ci .github/ci .github/workflows/ci.yml
+        scripts/pre-mr scripts/research-vm scripts/research-vm-guest scripts/gitlab-check
+        scripts/preflight scripts/e2e Makefile .golangci.yml tests/test_build.py AGENTS.md
+        internal/acp internal/worktree internal/local cmd/arteld
+        ':(glob)internal/app/epic_research*' ':(glob)internal/app/workspaces*'
+        internal/app/acp.go internal/app/acp_test.go
+    )
+    if base="$(git rev-parse --verify --end-of-options "$1^{commit}" 2>/dev/null)" &&
+       git merge-base --is-ancestor "$base" "$head"; then
+        echo "Comparing with base $base"
+        if git diff --quiet --no-ext-diff --no-renames "$base" "$head" -- "${risk_paths[@]}"; then
+            vm=0
+        fi
+    else
+        echo "Diff base unavailable or not an ancestor. Both research VM boots are required."
+    fi
+fi
+
+go mod verify
+check_snapshot
+if [[ "$1" != --vm-only ]]; then
+    make check
+    check_snapshot
+fi
+if [[ "$vm" == 1 ]]; then
+    echo "Running both research VM boots"
+    bash scripts/research-vm
+    check_snapshot
+fi
+echo "Checks passed for $head"

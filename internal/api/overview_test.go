@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/app"
@@ -120,6 +121,65 @@ func assertOverviewPagination(t *testing.T, raw, protected http.Handler, ownerTo
 	}
 	if !p1Rep.QueuedTruncated || len(p1Rep.QueuedRequests) != 1 || (p1Rep.QueuedRequests[0].ID != todoID && p1Rep.QueuedRequests[0].ID != r2) {
 		t.Fatalf("expected reserved queued_requests len=1 with queued_truncated=true, got %+v", p1Rep.QueuedRequests)
+	}
+}
+
+func TestOverviewActivityContractAcrossAttempts(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: strings.Repeat("f", 64)}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	f.project, _, _ = gitEventProject(t, f.store)
+	r := workDecode[domain.Request](t, f.call(f.owner, http.MethodPost, "/acp/v1/requests", uuid.NewV4().String(),
+		map[string]string{"project_id": f.project, "goal": "Activity contract"}, http.StatusOK))
+	snapshot := func() *store.OverviewRunning {
+		rep := workDecode[store.OverviewReport](t, f.call(f.owner, http.MethodGet, "/v1/overview?open_limit=1", "", nil, http.StatusOK))
+		if len(rep.OpenRequests) == 1 && rep.OpenRequests[0].ID == r.ID {
+			return rep.OpenRequests[0].Running
+		}
+		return nil
+	}
+	ctx := t.Context()
+	a, err := f.store.ClaimACP(ctx, f.project)
+	if err != nil || a == nil {
+		t.Fatalf("claim: %+v %v", a, err)
+	}
+	assertOverviewRunningClaim(t, f, snapshot(), a, "setup", false)
+	if err := f.store.StartACPPrompt(ctx, a, "private-fixture-session", "fixture-profile"); err != nil {
+		t.Fatal(err)
+	}
+	assertOverviewRunningClaim(t, f, snapshot(), a, "running", false)
+	at := time.Now().UTC()
+	fact := domain.ACPActivity{Kind: "edit", Status: "completed"}
+	if ok, err := f.store.RecordACPActivity(ctx, a, fact, at); err != nil || !ok {
+		t.Fatalf("record activity: %v %v", ok, err)
+	}
+	run := snapshot()
+	assertOverviewRunningClaim(t, f, run, a, "running", true)
+	activity := run.LastActivity
+	if activity.Kind != fact.Kind || activity.Status != fact.Status || activity.ObservedAt != at.Format(time.RFC3339Nano) {
+		t.Fatalf("unexpected activity %+v", activity)
+	}
+	if err := f.store.FinishACP(ctx, a, ""); err != nil {
+		t.Fatal(err)
+	}
+	if run := snapshot(); run != nil {
+		t.Fatalf("finished attempt still visible: %+v", run)
+	}
+	f.call(f.owner, http.MethodPost, "/acp/v1/requests/"+r.ID+"/channel", uuid.NewV4().String(),
+		map[string]string{"recipient": domain.Coordinator, "text": "Resume after inspection"}, http.StatusOK)
+	second, err := f.store.ClaimACP(ctx, f.project)
+	if err != nil || second == nil || second.Claim == a.Claim {
+		t.Fatalf("next claim: %+v %v", second, err)
+	}
+	assertOverviewRunningClaim(t, f, snapshot(), second, "setup", false)
+}
+
+func assertOverviewRunningClaim(t *testing.T, f workAPI, run *store.OverviewRunning, a *store.ACPAssignment, phase string, wantActivity bool) {
+	t.Helper()
+	stats := workDecode[store.RequestMetricsReport](t, f.call(f.owner, http.MethodGet, "/v1/stats/requests/"+a.RequestID, "", nil, http.StatusOK))
+	if run == nil || run.ClaimID != a.Claim || run.TurnPhase != phase || (run.LastActivity != nil) != wantActivity ||
+		len(stats.Live.Running) != 1 || stats.Live.Running[0].ClaimID != run.ClaimID {
+		t.Fatalf("unexpected running assignment %+v, stats %+v", run, stats.Live.Running)
 	}
 }
 

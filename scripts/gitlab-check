@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export GOPROXY=off GOWORK=off CGO_ENABLED=0
+
+unformatted="$(gofmt -l cmd internal)"
+if [[ -n "$unformatted" ]]; then
+    printf 'Run gofmt on these files:\n%s\n' "$unformatted" >&2
+    exit 1
+fi
+
+# The documentation CLI smoke builds commands and runs in local make check.
+PYTHONPATH=tests python3 -B -m unittest test_build \
+    test_documentation.DocumentationTests.test_active_document_links_resolve \
+    test_documentation.DocumentationTests.test_instruction_document_paths_resolve \
+    test_documentation.DocumentationTests.test_plan_runner_examples_use_active_plans \
+    test_documentation.DocumentationTests.test_active_instruction_plan_paths_resolve
+
+go test ./internal/domain ./internal/local

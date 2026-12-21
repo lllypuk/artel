@@ -15,11 +15,14 @@ import (
 // FetchOverview reads independently sampled pages and keeps the first page's
 // timestamp. A later page can reflect work started after that timestamp.
 func (c *Client) FetchOverview(ctx context.Context) (OverviewSnapshot, error) {
-	rep, err := c.fetchOverviewPaginated(ctx)
+	activityFetchedAt := make(map[string]time.Time)
+	rep, err := c.fetchOverviewPaginated(ctx, activityFetchedAt)
 	if err != nil {
 		return OverviewSnapshot{}, err
 	}
-	return c.snapshotFromOverviewReport(rep), nil
+	snap := c.snapshotFromOverviewReport(rep)
+	snap.activityFetchedAt = activityFetchedAt
+	return snap, nil
 }
 
 const (
@@ -28,7 +31,7 @@ const (
 	maxOverviewQuestionPages  = 32
 )
 
-func (c *Client) fetchOverviewPaginated(ctx context.Context) (store.OverviewReport, error) {
+func (c *Client) fetchOverviewPaginated(ctx context.Context, activityFetchedAt map[string]time.Time) (store.OverviewReport, error) {
 	openLimit := store.DefaultOverviewOpenLimit
 	queueLimit := store.DefaultOverviewQueueLimit
 	doneLimit := store.DefaultOverviewDoneLimit
@@ -68,7 +71,12 @@ func (c *Client) fetchOverviewPaginated(ctx context.Context) (store.OverviewRepo
 			return store.OverviewReport{}, err
 		}
 
+		fetchedAt := time.Now()
+		prevOpen := len(merged.OpenRequests)
 		mergeOverviewPage(&merged, page, pages == 0, queueLimit == 0, doneLimit == 0, seenOpen, seenQueued, seenQ, seenBlk)
+		// Each page supplies its own age_ms at sampling time. Keep the receipt
+		// time of the page whose row survives deduplication.
+		recordOverviewActivityReceipts(activityFetchedAt, merged.OpenRequests[prevOpen:], fetchedAt)
 		pages++
 
 		if !page.OpenTruncated || page.OpenNextAfter == "" {
@@ -102,6 +110,14 @@ func (c *Client) fetchOverviewPaginated(ctx context.Context) (store.OverviewRepo
 		}
 	}
 	return merged, nil
+}
+
+func recordOverviewActivityReceipts(receipts map[string]time.Time, rows []store.OverviewOpenRequest, fetchedAt time.Time) {
+	for _, row := range rows {
+		if row.Running != nil && row.Running.LastActivity != nil {
+			receipts[row.ID] = fetchedAt
+		}
+	}
 }
 
 func (c *Client) fetchOverviewQuestionPages(ctx context.Context, merged *store.OverviewReport, seenQ map[string]bool) error {
@@ -518,8 +534,10 @@ func (opts FetchRequestDetailOptions) shouldFetchMetrics(req *domain.Request) bo
 func (c *Client) populateRequestDetailMetrics(ctx context.Context, requestID string, detail *RequestDetail, opts FetchRequestDetailOptions) {
 	switch {
 	case opts.shouldFetchMetrics(detail.Request):
+		startedAt := time.Now()
 		if rep, err := c.RequestMetrics(ctx, requestID); err == nil {
 			detail.Metrics = &rep
+			detail.metricsStartedAt = startedAt
 		} else {
 			detail.MetricsFailed = true
 		}
@@ -639,9 +657,6 @@ func populateRequestBlockerNotices(detail *RequestDetail, msgs []domain.ChannelM
 			BlockerKind: kind,
 			Notice:      notice,
 		})
-		if detail.ChannelNotice == "" && notice != "" {
-			detail.ChannelNotice = notice
-		}
 	}
 }
 

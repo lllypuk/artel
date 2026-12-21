@@ -92,7 +92,10 @@ var requestPlansSchema string
 //go:embed epic_goals_schema.sql
 var epicGoalsSchema string
 
-const schemaVersion = 29
+//go:embed epic_research_schema.sql
+var epicResearchSchema string
+
+const schemaVersion = 32
 
 type Store struct {
 	db                  *sql.DB
@@ -444,6 +447,8 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateRequestPlans,
 		migrateEpicGoals,
 		migrateExternalRequestClosure,
+		migrateEpicResearch,
+		migrateACPActivity,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {
@@ -691,7 +696,7 @@ func (s *Store) Apply(ctx context.Context, m Mutation, fn func(*Snapshot) (Resul
 		return Result{}, err
 	}
 	if event != nil {
-		if err := persist(ctx, tx, snap); err != nil {
+		if err := persist(ctx, tx, snap, event.Timestamp); err != nil {
 			return Result{}, err
 		}
 		changes, err := json.Marshal(event.Changes)
@@ -739,8 +744,11 @@ func persistProjects(ctx context.Context, tx *sql.Tx, projects []domain.Project)
 	return nil
 }
 
-func persist(ctx context.Context, tx *sql.Tx, snap Snapshot) error {
+func persist(ctx context.Context, tx *sql.Tx, snap Snapshot, now string) error {
 	if err := persistProjects(ctx, tx, snap.Projects); err != nil {
+		return err
+	}
+	if err := failArchivedQueuedBackgroundOperationsTx(ctx, tx, now); err != nil {
 		return err
 	}
 	// Release the unique in_progress index before applying a possible state swap.

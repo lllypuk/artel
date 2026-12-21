@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 022
+export LC_ALL=C
+
+# Keep the client on the local rootless engine.
+unset CONTAINER_HOST CONTAINER_CONNECTION
+if [[ "$(podman info --format '{{.Host.Security.Rootless}}')" != true ]]; then
+    echo "Research VM checks require rootless Podman" >&2
+    exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+inputs="$work/inputs"
+tests="$work/tests"
+# The shared Dockerfile expects these directories. This guest runs the
+# precompiled tests in source.tar.
+mkdir -p "$inputs/go" "$inputs/modules" "$tests/internal/acp/testdata" "$tests/internal/app"
+cp scripts/research-vm-guest "$inputs/research-vm-guest"
+cp internal/acp/testdata/research_agent.py internal/acp/testdata/agent.py "$tests/internal/acp/testdata/"
+sed -nE 's/^func (TestRunResearch[A-Za-z0-9_]+)\(.*/\1/p' internal/acp/research_test.go > "$tests/internal/acp/research.tests"
+{
+    sed -nE 's/^func (TestResearchExecutor[A-Za-z0-9_]+)\(.*/\1/p' internal/app/epic_research_test.go
+    sed -nE 's/^func (TestEpicResearchQueueLive(Landlock|Native)Adapter)\(.*/\1/p' internal/app/epic_research_queue_test.go
+} > "$tests/internal/app/research.tests"
+
+for package in acp app; do
+    dir="$tests/internal/$package"
+    binary="$dir/research.test"
+    test -s "$dir/research.tests"
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-buildvcs=false go test -c -o "$binary" "./internal/$package"
+    header="$(readelf -h "$binary")"
+    segments="$(readelf -lW "$binary")"
+    [[ "$header" == *"Advanced Micro Devices X86-64"* && "$segments" != *INTERP* ]]
+    case "$package" in
+        acp) pattern='^TestRunResearch' ;;
+        app) pattern='^(TestResearchExecutor|TestEpicResearchQueueLive(Landlock|Native)Adapter$)' ;;
+    esac
+    "$binary" -test.list "$pattern" | sort > "$work/compiled"
+    sort "$dir/research.tests" | cmp - "$work/compiled"
+done
+tar -C "$tests" -cf "$inputs/source.tar" internal
+
+echo "Building the research VM image"
+podman build --platform linux/amd64 --http-proxy=false --layers \
+    --file .github/ci/research-vm.Dockerfile --iidfile "$work/image-id" "$inputs"
+image="$(cat "$work/image-id")"
+test -n "$image"
+
+run_guest() {
+    local mode="$1" lsm="$2" budget="$3"
+    local log="$work/$mode.log"
+    local -a status
+    set +e
+    podman run --rm --pull=never --network=none --cap-drop=ALL \
+        --security-opt=no-new-privileges --device=/dev/kvm --runtime=crun \
+        --userns=keep-id:uid=2000,gid=2000 --user=2000:2000 --group-add=keep-groups \
+        --entrypoint timeout "$image" -k 15s "$budget" qemu-system-x86_64 \
+        -accel kvm -cpu host -smp 2 -m 4096 -nodefaults \
+        -nic none -display none -monitor none -serial stdio -no-reboot \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -drive file=/vm/root.qcow2,if=virtio,format=qcow2,snapshot=on \
+        -kernel /vm/bzImage \
+        -append "console=ttyS0 root=/dev/vda rw init=/ci-init lsm=$lsm artel_ci=$mode panic=1" \
+        | tee "$log"
+    status=("${PIPESTATUS[@]}")
+    set -e
+
+    # QEMU exits 33 only when the guest writes success to isa-debug-exit.
+    if [[ "${status[0]}" != 33 || "${status[1]}" != 0 ]] ||
+       ! awk -v expected="ARTEL_CI_PASS $mode" '
+           { sub(/\r$/, "") }
+           /^ARTEL_CI_PASS( |$)/ {
+               if ($0 == expected) count++
+               else invalid = 1
+           }
+           END { exit (invalid || count != 1) }
+       ' "$log"; then
+        echo "Guest $mode failed or did not finish (QEMU exit ${status[0]}, tee exit ${status[1]})" >&2
+        return 1
+    fi
+}
+
+failed=0
+run_guest supported landlock 52m || failed=1
+run_guest unavailable capability 15m || failed=1
+exit "$failed"

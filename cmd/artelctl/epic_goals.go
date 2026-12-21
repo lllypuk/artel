@@ -9,22 +9,26 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
 )
 
-const epicUsage = `Usage: artelctl epic-goals create|propose|show|decide --project UUID [flags]
-  create   Record --brief TEXT [--epic-key KEY] without starting work
-  propose  Append --file JSON (including expected_version, initially 0) to --goal UUID
-  show     Read --goal UUID with version diffs, decisions, requests and plans [--after CURSOR]
-  decide   Record --decision approved|changes_requested|deferred|rejected for --goal UUID --expected-version N [--comment TEXT]
+const epicUsage = `Usage: artelctl epic-goals create|propose|research|show|decide --project UUID [flags]
+  create    Record --brief TEXT [--epic-key KEY] without starting work
+  propose   Append --file JSON (including expected_version, initially 0) to --goal UUID
+  research  Queue one isolated coordinator research attempt for --goal UUID --expected-version N
+  show      Read --goal UUID with version diffs, decisions, requests, plans and research [--after CURSOR]
+  decide    Record --decision approved|changes_requested|deferred|rejected for --goal UUID --expected-version N [--comment TEXT]
 Owner only. Reuse --request-id UUID and identical inputs to retry a mutation.`
 
 type epicOptions struct {
 	endpoint, tokenPath, project, goal, key, brief, epicKey, file, decision, comment string
 	version                                                                          int64
+	versionSet                                                                       bool
 	after                                                                            string
 }
 
@@ -48,6 +52,9 @@ func (o *epicOptions) flags(command string, out io.Writer) *flag.FlagSet {
 		fs.StringVar(&o.epicKey, "epic-key", "", "optional channel")
 	case "propose":
 		fs.StringVar(&o.file, "file", "", "proposal JSON file")
+	case "research":
+		o.version = -1
+		fs.Int64Var(&o.version, "expected-version", -1, "exact goal version (0 for initial proposal)")
 	case "decide":
 		fs.StringVar(&o.decision, "decision", "", "approved, changes_requested, deferred or rejected")
 		fs.Int64Var(&o.version, "expected-version", 0, "exact proposal version")
@@ -78,6 +85,11 @@ func (o epicOptions) payload(command string) (string, any, any, error) {
 			return "", nil, nil, errors.New("valid decision and positive expected-version required")
 		}
 		return path + "/decisions", map[string]any{"expected_version": o.version, "decision": o.decision, "comment": o.comment}, &domain.EpicGoalDecision{}, nil
+	case "research":
+		if !o.versionSet || o.version < 0 {
+			return "", nil, nil, errors.New("non-negative --expected-version required (use 0 for initial proposal)")
+		}
+		return path + "/research", map[string]any{"expected_version": o.version}, &domain.EpicResearchAttempt{}, nil
 	case "propose":
 		// #nosec G304 -- Explicit local file selected by the owner.
 		f, err := os.Open(o.file)
@@ -103,11 +115,28 @@ func epicGoalsCmd(args []string, out, errOut io.Writer) int {
 	return runEpicCommand(args[0], args[1:], out, errOut)
 }
 
+func (o epicOptions) validateFlags(cmd string) string {
+	if local.Endpoint(o.endpoint) != nil || !validCanonicalID(o.project) || (cmd != "create" && !validCanonicalID(o.goal)) {
+		return "local endpoint and canonical IDs required"
+	}
+	if cmd == "research" && (!o.versionSet || o.version < 0) {
+		return "non-negative --expected-version required (use 0 for initial proposal)"
+	}
+	return ""
+}
+
+func epicGoalClientTimeout(cmd string) time.Duration {
+	if cmd == "research" {
+		return app.WorkspaceTimeout + 10*time.Second
+	}
+	return projectDefaultClientTimeout
+}
+
 func runEpicCommand(cmd string, args []string, out, errOut io.Writer) int {
 	switch cmd {
 	case "--help", "-h":
 		return printOutput(out, epicUsage)
-	case "create", "propose", "show", "decide":
+	case "create", "propose", "research", "show", "decide":
 	default:
 		return resultFail(errOut, "epic-goals", 2, epicUsage)
 	}
@@ -121,8 +150,13 @@ func runEpicCommand(cmd string, args []string, out, errOut io.Writer) int {
 	} else if err != nil || fs.NArg() != 0 {
 		return resultFail(errOut, "epic-goals", 2, "invalid options")
 	}
-	if local.Endpoint(o.endpoint) != nil || !validCanonicalID(o.project) || (cmd != "create" && !validCanonicalID(o.goal)) {
-		return resultFail(errOut, "epic-goals", 2, "local endpoint and canonical IDs required")
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "expected-version" {
+			o.versionSet = true
+		}
+	})
+	if msg := o.validateFlags(cmd); msg != "" {
+		return resultFail(errOut, "epic-goals", 2, msg)
 	}
 	token, err := loadDeliveryGroupOwnerToken(o.tokenPath)
 	if err != nil {
@@ -140,7 +174,7 @@ func runEpicCommand(cmd string, args []string, out, errOut io.Writer) int {
 			return resultFail(errOut, "epic-goals", 2, err.Error())
 		}
 	}
-	raw, err := doProjectRequest(o.endpoint, token, method, path, o.key, projectDefaultClientTimeout, body, dest)
+	raw, err := doProjectRequest(o.endpoint, token, method, path, o.key, epicGoalClientTimeout(cmd), body, dest)
 	if err != nil {
 		return resultFail(errOut, "epic-goals", 1, formatProjectError(err, o.key, false))
 	}

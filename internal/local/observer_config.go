@@ -36,6 +36,10 @@ func TokenVerifier(token string) string {
 }
 
 func readPrivate(path string) ([]byte, error) {
+	return readPrivateWithLinks(path, false)
+}
+
+func readPrivateWithLinks(path string, requireSingleLink bool) ([]byte, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, errors.New("private path must be absolute")
 	}
@@ -62,6 +66,12 @@ func readPrivate(path string) ([]byte, error) {
 	}
 	if err = privateInfo(info, false); err != nil {
 		return nil, err
+	}
+	if requireSingleLink {
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st.Nlink != 1 {
+			return nil, errors.New("private file must have exactly one link")
+		}
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 16385))
 	if err != nil || len(b) > 16384 {

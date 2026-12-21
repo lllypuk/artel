@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+
+	"github.com/lllypuk/artel/internal/domain"
 )
 
 // All adapter output (including stderr, updates and remote error messages) is
@@ -37,6 +40,9 @@ type rpc struct {
 	captureOutput  bool
 	maxOutputBytes int
 	outputBuf      bytes.Buffer
+	rawFrame       []byte
+	research       *researchExchange
+	activity       *promptActivity
 }
 type frame struct {
 	Version string          `json:"jsonrpc"`
@@ -66,10 +72,10 @@ func (c *rpc) call(method string, params object, result any) error {
 	if err := c.in.Encode(object{"jsonrpc": "2.0", "id": c.sequence, "method": method, "params": params}); err != nil {
 		return errTransportClosed
 	}
-	for c.out.Scan() {
-		var f frame
-		if json.Unmarshal(c.out.Bytes(), &f) != nil || f.Version != "2.0" {
-			return errWire
+	for {
+		f, err := c.readFrame()
+		if err != nil {
+			return err
 		}
 		if f.Method != "" {
 			if err := c.incoming(f); err != nil {
@@ -88,16 +94,47 @@ func (c *rpc) call(method string, params object, result any) error {
 		}
 		return nil
 	}
-	if c.out.Err() == nil {
+}
+
+func (c *rpc) readFrame() (frame, error) {
+	if c.research != nil {
+		raw, ok := <-c.research.frames
+		if !ok {
+			return frame{}, c.research.readError
+		}
+		c.rawFrame = raw
+		return decodeResearchFrame(raw)
+	} else {
+		if !c.out.Scan() {
+			return frame{}, scannerError(c.out)
+		}
+		c.rawFrame = c.out.Bytes()
+	}
+	return decodeRPCFrame(c.rawFrame)
+}
+
+func decodeRPCFrame(raw []byte) (frame, error) {
+	var f frame
+	if json.Unmarshal(raw, &f) != nil || f.Version != "2.0" {
+		return frame{}, errWire
+	}
+	return f, nil
+}
+
+func scannerError(out *bufio.Scanner) error {
+	if out.Err() == nil {
 		return errTransportClosed
 	}
 	return errWire
 }
 
 func (c *rpc) incoming(f frame) error {
+	if c.research != nil {
+		if err := c.research.checkUpdate(f, c.sessionID); err != nil {
+			return err
+		}
+	}
 	if len(f.ID) == 0 {
-		// Retain only validated session cost from session/update notifications;
-		// dialogue and all other notification content are discarded.
 		if f.Method == "session/update" {
 			if cost := parseUsageUpdateCost(f.Params, c.sessionID); cost != nil {
 				switch c.method {
@@ -106,6 +143,9 @@ func (c *rpc) incoming(f frame) error {
 				case "session/prompt":
 					c.obs.SessionCost = cost
 				}
+			}
+			if c.activity != nil && c.method == "session/prompt" {
+				c.activity.observe(c.rawFrame, f.Params, c.sessionID)
 			}
 			if c.captureOutput && c.method == "session/prompt" {
 				chunk, ok, chunkErr := parseAgentMessageChunk(f.Params, c.sessionID)
@@ -372,6 +412,13 @@ func (c *rpc) configure(s session, p Profile) error {
 	if err != nil {
 		return err
 	}
+	if c.research != nil {
+		if err := c.research.startModeTracking(s.Options); err != nil {
+			return err
+		}
+		p.Options = slices.Clone(p.Options)
+		p.Options = append(p.Options, *c.research.sandbox)
+	}
 	desired, err := buildDesiredOptions(modelID, p)
 	if err != nil {
 		return err
@@ -380,8 +427,8 @@ func (c *rpc) configure(s session, p Profile) error {
 		if !s.matches(want, false) {
 			return fmt.Errorf("configured %s value is unavailable", want.label)
 		}
-		var updated session
-		if err := c.call("session/set_config_option", object{"sessionId": s.ID, "configId": want.id, "value": want.value}, &updated); err != nil {
+		updated, err := c.setConfigOption(s.ID, want)
+		if err != nil {
 			return err
 		}
 		s.Options = updated.Options
@@ -398,7 +445,25 @@ func (c *rpc) configure(s session, p Profile) error {
 			}
 		}
 	}
+	if c.research != nil {
+		c.research.desired = desired
+		c.research.modelID = modelID
+	}
 	return nil
+}
+
+func (c *rpc) setConfigOption(sessionID string, want desiredOption) (session, error) {
+	if c.research != nil && want.id == c.research.mode.id {
+		c.research.requestedMode = want.value
+	}
+	var updated session
+	if err := c.call("session/set_config_option", object{"sessionId": sessionID, "configId": want.id, "value": want.value}, &updated); err != nil {
+		return session{}, err
+	}
+	if c.research != nil && (!validStrictSessionFrameJSON(c.rawFrame) || !c.research.confirmModeResponse(updated.Options)) {
+		return session{}, ErrResearchPolicyUnconfirmed
+	}
+	return updated, nil
 }
 
 type Turn struct {
@@ -406,7 +471,9 @@ type Turn struct {
 	Workspace, Endpoint, Artelctl, CredentialFile   string
 	RequestID, Participant, PreviousSession, Prompt string
 	BeforePrompt                                    func(sessionID string, info SessionInfo) error
-	CleanupLock                                     *os.File
+	// OnActivity runs on the ACP reader and must return without waiting on I/O.
+	OnActivity  func(domain.ACPActivity)
+	CleanupLock *os.File
 }
 
 func (t Turn) environment() []string {
@@ -434,30 +501,57 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 	}
 	// The next scan reuses the buffer. Keep the initialize response only
 	// through setup so normal turns need no extra JSON validation.
-	initFrame := bytes.Clone(c.out.Bytes())
+	initFrame := bytes.Clone(c.rawFrame)
 	c.obs.Adapter, c.obs.AdapterVersion = parseAgentInfo(init.AgentInfo)
 	s, reused, err := c.session(t, init.Capabilities.Load)
 	if err != nil {
 		c.obs.FailureKind = FailureSession
 		c.obs.setupTransportClosed = errors.Is(err, errTransportClosed)
+		var refused rpcError
+		if c.research != nil && errors.As(err, &refused) {
+			return c.obs, ErrResearchSessionRefused
+		}
 		return c.obs, err
 	}
 	// A retry discards a saved session. Require unambiguous responses
 	// throughout negotiation, whether the adapter loaded or created it.
 	s.missingModelOption = missingModelOptionInValidConfig(s.Options) &&
-		validStrictSessionFrameJSON(c.out.Bytes()) && validStrictFrameJSON(initFrame, jsonCtxInitFrame)
+		validStrictSessionFrameJSON(c.rawFrame) && validStrictFrameJSON(initFrame, jsonCtxInitFrame)
 	c.obs.SessionReused = reused
+	if c.research != nil && !validStrictSessionFrameJSON(c.rawFrame) {
+		c.obs.FailureKind = FailureConfig
+		return c.obs, ErrResearchPolicyUnconfirmed
+	}
 	if err = c.configure(s, t.Profile); err != nil {
 		c.obs.FailureKind = FailureConfig
 		c.obs.setupTransportClosed = errors.Is(err, errTransportClosed)
+		if c.research != nil {
+			return c.obs, errors.Join(ErrResearchPolicyUnconfirmed, err)
+		}
 		return c.obs, err
 	}
-	if t.BeforePrompt != nil {
-		if err = t.BeforePrompt(s.ID, c.obs.SessionInfo); err != nil {
-			c.obs.setupTransportClosed = false
-			return c.obs, err
-		}
+	if err := c.beforePrompt(t, s.ID); err != nil {
+		c.obs.setupTransportClosed = false
+		return c.obs, err
 	}
+	if c.research == nil && t.BeforePrompt != nil && t.OnActivity != nil {
+		c.activity = &promptActivity{emit: t.OnActivity, calls: make(map[string]domain.ACPActivity)}
+		defer func() { c.activity = nil }()
+	}
+	return c.prompt(t.Prompt, s.ID)
+}
+
+func (c *rpc) beforePrompt(t Turn, sessionID string) error {
+	if c.research != nil {
+		return c.waitResearchGate(t.BeforePrompt, sessionID)
+	}
+	if t.BeforePrompt != nil {
+		return t.BeforePrompt(sessionID, c.obs.SessionInfo)
+	}
+	return nil
+}
+
+func (c *rpc) prompt(text, sessionID string) (TurnObservation, error) {
 	c.obs.setupTransportClosed = false
 	c.obs.PromptStarted = true
 	var response struct {
@@ -465,7 +559,7 @@ func (c *rpc) run(t Turn) (TurnObservation, error) {
 		Usage json.RawMessage `json:"usage"`
 		Cost  json.RawMessage `json:"cost"`
 	}
-	err = c.call("session/prompt", object{"sessionId": s.ID, "prompt": []object{{"type": "text", "text": t.Prompt}}}, &response)
+	err := c.call("session/prompt", object{"sessionId": sessionID, "prompt": []object{{"type": "text", "text": text}}}, &response)
 	if err != nil {
 		var rErr rpcError
 		if errors.As(err, &rErr) {

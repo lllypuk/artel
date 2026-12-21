@@ -241,6 +241,10 @@ func parseEscapeKey(b []byte) (Key, int) {
 			return Key{Code: KeyUp}, 3
 		case 'B':
 			return Key{Code: KeyDown}, 3
+		case 'C':
+			return Key{Code: KeyRight}, 3
+		case 'D':
+			return Key{Code: KeyLeft}, 3
 		case 'H':
 			return Key{Code: KeyHome}, 3
 		case 'F':
@@ -274,6 +278,10 @@ func mapCSISequence(seq string) Key {
 		return Key{Code: KeyUp}
 	case "B":
 		return Key{Code: KeyDown}
+	case "C":
+		return Key{Code: KeyRight}
+	case "D":
+		return Key{Code: KeyLeft}
 	case "H", "1~", "7~":
 		return Key{Code: KeyHome}
 	case "F", "4~", "8~":

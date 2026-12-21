@@ -46,6 +46,68 @@ func TestConfigRequiresPrivateExplicitProjectProfiles(t *testing.T) {
 	}
 }
 
+func TestConfigResearchModes(t *testing.T) {
+	role := Profile{Command: []string{"/test/adapter"}, Home: "/test/role", Model: "model"}
+	id := uuid.NewV4().String()
+	for _, name := range []string{"absent", "native", "landlock", "unknown", "untrusted", "shared-home", "conflict", "auth-file"} {
+		t.Run(name, func(t *testing.T) {
+			research := &ResearchConfig{
+				TrustedAdapter: true,
+				Profile:        &Profile{Command: role.Command, Home: "/test/research", Model: role.Model},
+				SandboxOption:  &Option{ID: "mode", Value: "safe"},
+				PolicyFile:     "/test/research/policy.toml",
+			}
+			wantMode := ResearchNative
+			wantError := false
+			switch name {
+			case "absent":
+				research = nil
+			case "landlock":
+				wantMode = ResearchLandlock
+				research = &ResearchConfig{Mode: wantMode}
+			case "unknown":
+				research.Mode = "switch"
+				wantError = true
+			case "untrusted":
+				research.TrustedAdapter = false
+				wantError = true
+			case "shared-home":
+				research.Profile.Home = role.Home
+				research.PolicyFile = filepath.Join(role.Home, "policy.toml")
+				wantError = true
+			case "conflict":
+				research.Profile.Level = &Level{ID: "mode", Value: "safe"}
+				wantError = true
+			case "auth-file":
+				research.PolicyFile = "/test/research/auth.json"
+				wantError = true
+			}
+			path := filepath.Join(t.TempDir(), "private", "profiles.json")
+			cfg := Config{Artelctl: "/test/artelctl", Projects: map[string]Project{
+				id: {Coordinator: role, Developer: role, Research: research},
+			}}
+			data, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := local.WritePrivateFile(path, data, false); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ReadConfig(path)
+			if wantError {
+				if err == nil || strings.Contains(err.Error(), "/test/") {
+					t.Fatalf("expected sanitized configuration error, got %v", err)
+				}
+				return
+			}
+			p := got.Projects[id]
+			if err != nil || p.Research.EffectiveMode() != wantMode || p.Developer.Home != role.Home {
+				t.Fatalf("unexpected loaded configuration: %+v, %v", p, err)
+			}
+		})
+	}
+}
+
 func TestConfigReviewValidationAndDefaults(t *testing.T) {
 	write := func(t *testing.T, rev *ReviewConfig) (Config, error) {
 		t.Helper()

@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1367,6 +1368,8 @@ type liveViewRequestFixture struct {
 	failMetrics    atomic.Bool
 	failAttempts   atomic.Int32
 	provisionalCnt atomic.Int32
+	activity       atomic.Int32
+	outsideHistory atomic.Bool
 }
 
 func (f *liveViewRequestFixture) handle(w http.ResponseWriter, r *http.Request) {
@@ -1400,14 +1403,21 @@ func (f *liveViewRequestFixture) handle(w http.ResponseWriter, r *http.Request) 
 			rep.OpenRequests = []store.OverviewOpenRequest{{
 				ID: testLiveReqID, ProjectID: testProjID, Goal: "Длинный ход в деталях", State: "in_progress",
 				CreatedAt: "2026-12-16T12:09:55Z", ElapsedMS: &el,
-				Running: &store.OverviewRunning{Role: domain.Coordinator, ElapsedMS: &el},
+				Running: &store.OverviewRunning{Role: domain.Coordinator, Participant: domain.Coordinator, ClaimID: "claim-a", TurnPhase: "running", ElapsedMS: &el},
 				Usage:   store.OverviewUsage{ACPTurns: 2, ActiveMS: &summedActive},
 			}}
+			if activity := f.activity.Load(); activity > 0 {
+				status := "in_progress"
+				if activity > 1 {
+					status = "completed"
+				}
+				rep.OpenRequests[0].Running.LastActivity = &store.OverviewActivity{
+					Kind: "read", Status: status, ObservedAt: asOf, AgeMS: tick * 20,
+				}
+			}
 		} else {
-			rep.DoneRequests = []store.OverviewDoneRequest{{
-				ID: testLiveReqID, ProjectID: testProjID, Goal: "Длинный ход в деталях", State: "done",
-				CreatedAt: "2026-12-16T12:09:55Z", HasSummary: true,
-			}}
+			rep.DoneTruncated = f.outsideHistory.Load()
+			rep.DoneRequests = closingTurnDoneHistory(rep.DoneTruncated)
 		}
 		_ = enc.Encode(rep)
 	case "/acp/v1/requests/" + testLiveReqID:
@@ -1438,6 +1448,27 @@ func (f *liveViewRequestFixture) handle(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
+func closingTurnDoneHistory(truncated bool) []store.OverviewDoneRequest {
+	newer := store.DefaultOverviewDoneLimit - 1
+	if truncated {
+		newer++
+	}
+	rows := make([]store.OverviewDoneRequest, 0, store.DefaultOverviewDoneLimit)
+	for i := range newer {
+		rows = append(rows, store.OverviewDoneRequest{
+			ID: fmt.Sprintf("afffffff-ffff-4fff-8fff-%012d", i), ProjectID: testProjID, Goal: "Более новый запрос", State: "done",
+			CreatedAt: "2026-12-16T12:09:56Z",
+		})
+	}
+	if !truncated {
+		rows = append(rows, store.OverviewDoneRequest{
+			ID: testLiveReqID, ProjectID: testProjID, Goal: "Длинный ход в деталях", State: "done",
+			CreatedAt: "2026-12-16T12:09:55Z", HasSummary: true,
+		})
+	}
+	return rows
+}
+
 func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, step int32) {
 	switch step {
 	case 0:
@@ -1450,7 +1481,7 @@ func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, st
 			Reliability: store.ReliabilityMetrics{OpenTurns: 1},
 			Usage:       store.UsageMetrics{ACPTurns: 1},
 			Live: store.LiveMetrics{Running: []store.LiveRunningItem{{
-				Role: domain.Coordinator, TurnPhase: "prompting", ElapsedMS: ptrInt64(5_000),
+				RequestID: testLiveReqID, ProjectID: testProjID, RequestState: "in_progress", Role: domain.Coordinator, Participant: domain.Coordinator, ClaimID: "claim-a", TurnPhase: "running", ElapsedMS: ptrInt64(5_000),
 			}}},
 		})
 	case 1:
@@ -1464,7 +1495,7 @@ func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, st
 			Reliability: store.ReliabilityMetrics{OpenTurns: 2},
 			Usage:       store.UsageMetrics{ACPTurns: 2},
 			Live: store.LiveMetrics{Running: []store.LiveRunningItem{{
-				Role: domain.Coordinator, TurnPhase: "prompting", ElapsedMS: ptrInt64(25_000),
+				RequestID: testLiveReqID, ProjectID: testProjID, RequestState: "in_progress", Role: domain.Coordinator, Participant: domain.Coordinator, ClaimID: "claim-a", TurnPhase: "running", ElapsedMS: ptrInt64(25_000),
 			}}},
 		})
 	case 2:
@@ -1479,7 +1510,8 @@ func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, st
 			Reliability: store.ReliabilityMetrics{OpenTurns: 1},
 			Usage:       store.UsageMetrics{ACPTurns: 2},
 			Live: store.LiveMetrics{Running: []store.LiveRunningItem{{
-				Role: domain.Coordinator, TurnPhase: "prompting", ElapsedMS: ptrInt64(30_000),
+				RequestID: testLiveReqID, ProjectID: testProjID, RequestState: "done", Role: domain.Coordinator, Participant: domain.Coordinator,
+				ClaimID: "claim-a", TurnPhase: "running", Adapter: strPtr("codex"), ConfiguredModel: strPtr("fixture-model"), ElapsedMS: ptrInt64(30_000),
 			}}},
 		})
 	default:
@@ -1511,9 +1543,9 @@ func (f *liveViewRequestFixture) writeMetrics(enc *json.Encoder, asOf string, st
 //  3. Transient stats request errors preserve previous metrics, obey the 3-try
 //     error retry cap strictly past the 4th backoff window despite live ticks,
 //     and recover immediately on manual 'r'.
-//  4. Completion with a closing open turn settles across >3 provisional reads
-//     without exhausting error retries, caches the settled done detail across
-//     Esc + reopen, and stops polling once settled.
+//  4. Completion shows the closing coordinator turn from provisional stats
+//     without carrying over the last action. Settling removes the turn, stops
+//     polling, and caches the done detail across Esc + reopen.
 func TestRunnerViewRequestLiveOpenTurnRefreshOverlapFailureAndCompletion(t *testing.T) {
 	fx := &liveViewRequestFixture{}
 	srv := httptest.NewServer(http.HandlerFunc(fx.handle))
@@ -1548,11 +1580,11 @@ func TestRunnerViewRequestLiveOpenTurnRefreshOverlapFailureAndCompletion(t *test
 		f := screen.LastFrame()
 		return strings.Contains(f, "Время: 5с · Активно ACP: 5с") &&
 			strings.Contains(f, "Сейчас выполняется:") &&
-			strings.Contains(f, "коорд (prompting) · 5с")
+			strings.Contains(f, "коорд · ход запущен · длительность хода 5с")
 	}, diag)
 	baseOv := fx.overviewHits.Load()
 	waitUntilCond(t, "overview advanced while step 0 active", func() bool { return fx.overviewHits.Load() >= baseOv+2 }, diag)
-	if f := screen.LastFrame(); !strings.Contains(f, "Время: 5с · Активно ACP: 5с") || !strings.Contains(f, "коорд (prompting) · 5с") || strings.Contains(f, "1м 39с") {
+	if f := screen.LastFrame(); !strings.Contains(f, "Время: 5с · Активно ACP: 5с") || !strings.Contains(f, "коорд · ход запущен · длительность хода 5с") || strings.Contains(f, "1м 39с") {
 		t.Fatalf("overview ticks mutated subset timers or substituted summed ActiveMS before stats refresh:\n%s", f)
 	}
 	cardsAtOpen := fx.cardsHits.Load()
@@ -1562,10 +1594,17 @@ func TestRunnerViewRequestLiveOpenTurnRefreshOverlapFailureAndCompletion(t *test
 	waitUntilCond(t, "ViewRequest refreshed coherently with overlap", func() bool {
 		f := screen.LastFrame()
 		return strings.Contains(f, "Время: 25с · Активно ACP: 25с (сумма ходов 40с)") &&
-			strings.Contains(f, "коорд (prompting) · 25с")
+			strings.Contains(f, "коорд · ход запущен · длительность хода 25с")
 	}, diag)
 	if fx.cardsHits.Load() != cardsAtOpen {
 		t.Fatalf("live stats request poll unnecessarily re-fetched /cards: got %d want %d", fx.cardsHits.Load(), cardsAtOpen)
+	}
+	fx.activity.Store(1)
+	waitUntilCond(t, "activity drawn from overview", func() bool {
+		return strings.Contains(screen.LastFrame(), "Чтение · сообщено о запуске")
+	}, diag)
+	if fx.cardsHits.Load() != cardsAtOpen {
+		t.Fatalf("new activity triggered a child read: got %d want %d", fx.cardsHits.Load(), cardsAtOpen)
 	}
 
 	// Hide behind ViewHelp ('?'): live polling must pause completely.
@@ -1599,6 +1638,7 @@ func verifyViewRequestErrorCapAndDoneSettling(t *testing.T, fx *liveViewRequestF
 			strings.Contains(screen.LastFrame(), "не удалось обновить: метрики") &&
 			strings.Contains(screen.LastFrame(), "Активно ACP: 25с (сумма ходов 40с)")
 	}, diag)
+	fx.activity.Store(2)
 	capWait := time.Now().Add(190 * time.Millisecond)
 	waitUntilCond(t, "waited past 4th backoff window and live ticks", func() bool { return time.Now().After(capWait) }, diag)
 	if got := fx.failAttempts.Load(); got != maxAutoMetricsRetries {
@@ -1610,21 +1650,32 @@ func verifyViewRequestErrorCapAndDoneSettling(t *testing.T, fx *liveViewRequestF
 	keys <- Key{Code: KeyRune, Rune: 'r'}
 	waitUntilCond(t, "manual r recovered ViewRequest", func() bool {
 		f := screen.LastFrame()
-		return strings.Contains(f, "Активно ACP: 25с (сумма ходов 40с)") && !strings.Contains(f, "не удалось обновить: метрики")
+		return strings.Contains(f, "Активно ACP: 25с (сумма ходов 40с)") &&
+			strings.Contains(f, "Чтение · сообщено о завершении") && !strings.Contains(f, "не удалось обновить: метрики")
 	}, diag)
 
 	// Transition to done with closing open turn across >3 provisional reads, then settle and cache.
 	fx.step.Store(2)
-	waitUntilCond(t, "settled >3 provisional done reads without exhausting error cap", func() bool {
+	waitUntilCond(t, "closing coordinator is visible across >3 provisional reads with no old activity", func() bool {
+		f := screen.LastFrame()
 		return fx.provisionalCnt.Load() >= maxAutoMetricsRetries+1 &&
-			strings.Contains(screen.LastFrame(), "Итоговые метрики ещё не подтверждены")
+			strings.Contains(f, "Состояние: завершён") && strings.Contains(f, "Итоговые метрики ещё не подтверждены") &&
+			strings.Contains(f, "коорд · codex/fixture-model · ход запущен · длительность хода 30с") &&
+			!strings.Contains(f, "Последнее действие") && !strings.Contains(f, "Чтение")
+	}, diag)
+	fx.outsideHistory.Store(true)
+	waitUntilCond(t, "closing coordinator still visible outside the 50 newest done requests", func() bool {
+		f := screen.LastFrame()
+		return strings.Contains(f, "показана часть истории") &&
+			strings.Contains(f, "коорд · codex/fixture-model · ход запущен · длительность хода 30с") &&
+			!strings.Contains(f, "Последнее действие") && !strings.Contains(f, "Ожидание запуска:")
 	}, diag)
 	fx.step.Store(3)
 	waitUntilCond(t, "final settled done metrics rendered", func() bool {
 		f := screen.LastFrame()
 		return strings.Contains(f, "Время: 45с · Активно ACP: 38с (сумма ходов 53с)") &&
 			strings.Contains(f, "Токены: 6.5k") &&
-			!strings.Contains(f, "Итоговые метрики ещё не подтверждены")
+			!strings.Contains(f, "Итоговые метрики ещё не подтверждены") && !strings.Contains(f, "Сейчас выполняется:")
 	}, diag)
 
 	// Once settled, polling stops permanently and Esc + reopen uses doneRequestCache (0 extra stats calls).
@@ -1634,6 +1685,10 @@ func verifyViewRequestErrorCapAndDoneSettling(t *testing.T, fx *liveViewRequestF
 	if fx.metricsHits.Load() != settledHits {
 		t.Fatalf("settled done ViewRequest continued polling: got %d want %d", fx.metricsHits.Load(), settledHits)
 	}
+	fx.outsideHistory.Store(false)
+	waitUntilCond(t, "request is back in bounded done history", func() bool {
+		return !strings.Contains(screen.LastFrame(), "показана часть истории")
+	}, diag)
 	keys <- Key{Code: KeyEsc}
 	waitUntilCond(t, "returned to ViewMain", func() bool { return !strings.Contains(screen.LastFrame(), "ДЕТАЛИ ЗАПРОСА") }, diag)
 	keys <- Key{Code: KeyRune, Rune: 'c'}

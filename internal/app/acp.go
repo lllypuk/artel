@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lllypuk/artel/internal/acp"
@@ -27,8 +28,22 @@ type ACPWorkers struct {
 	// CleanupLock optionally supplies an already-acquired ACP cleanup lock
 	// after startup reconciliation; Run acquires, recovers, and closes its own
 	// lock only when CleanupLock is nil.
-	CleanupLock *os.File
-	Workspaces  *RequestWorkspaces
+	CleanupLock    *os.File
+	Workspaces     *RequestWorkspaces
+	BackgroundWork BackgroundWorkRunner
+}
+
+// ServicedCoordinatorProjectsFromACP returns the set of project IDs that have a
+// configured coordinator profile in cfg. Unlike ServicedReviewProjectsFromACP,
+// projects without a revmux review block are included.
+func ServicedCoordinatorProjectsFromACP(cfg acp.Config) map[string]bool {
+	out := make(map[string]bool, len(cfg.Projects))
+	for id, proj := range cfg.Projects {
+		if len(proj.Coordinator.Command) > 0 && proj.Coordinator.Home != "" && proj.Coordinator.Model != "" {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // ReviewsRoot returns the private directory storing isolated revmux tasks
@@ -52,6 +67,9 @@ func WorkspaceForbiddenRoots(paths local.Paths, instance string, config acp.Conf
 		}
 		if proj.Developer.Home != "" {
 			roots = append(roots, proj.Developer.Home)
+		}
+		if proj.Research != nil && proj.Research.Profile != nil {
+			roots = append(roots, proj.Research.Profile.Home)
 		}
 		if proj.Review != nil {
 			for _, p := range []string{proj.Review.Binary, proj.Review.AgyBin, proj.Review.ConfigDir, proj.Review.Home} {
@@ -89,11 +107,18 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 		if err = w.Database.ReconcileUnservicedReviews(ctx, ServicedReviewProjectsFromACP(w.Config)); err != nil {
 			return err
 		}
+		if err = w.Database.ReconcileUnservicedEpicResearch(ctx, ServicedCoordinatorProjectsFromACP(w.Config)); err != nil {
+			return err
+		}
 	}
 	workspaces := w.Workspaces
 	if workspaces == nil {
 		workspaces = NewRequestWorkspaces(w.Database, w.Paths.DataDir, WorkspaceForbiddenRoots(w.Paths, instance, w.Config)...)
 		workspaces.SetReviewPolicies(ReviewPoliciesFromACP(w.Config))
+	}
+	bg := w.BackgroundWork
+	if bg == nil {
+		bg = NewBackgroundOperations(WithEpicResearch(NewEpicResearchQueueHandler(w.Database, w.Paths, instance, w.Config)))
 	}
 	workers, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -105,7 +130,7 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	failed := make(chan error, len(w.Config.Projects))
 	for id, p := range w.Config.Projects {
 		wg.Go(func() {
-			if e := w.project(workers, instance, id, p, projectLimits, lock, workspaces); e != nil && workers.Err() == nil {
+			if e := w.project(workers, instance, id, p, projectLimits, lock, workspaces, bg); e != nil && workers.Err() == nil {
 				failed <- e
 				cancel()
 			}
@@ -130,7 +155,7 @@ func signalSlotWake(wake chan<- struct{}) {
 	}
 }
 
-func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project, projectLimits map[string]int, lock *os.File, workspaces *RequestWorkspaces) error {
+func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Project, projectLimits map[string]int, lock *os.File, workspaces *RequestWorkspaces, bg BackgroundWorkRunner) error {
 	limit := p.EffectiveMaxConcurrentRequests()
 	profileResolver := func(participant, workspace string) store.ACPTurnProfile {
 		profile := p.Developer
@@ -146,7 +171,7 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 		}
 	}
 	if limit <= 1 {
-		return w.projectSlot(ctx, instance, id, p, 1, projectLimits, profileResolver, lock, workspaces, nil)
+		return w.projectSlot(ctx, instance, id, p, 1, projectLimits, profileResolver, lock, workspaces, bg, nil)
 	}
 	slotCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -155,7 +180,7 @@ func (w *ACPWorkers) project(ctx context.Context, instance, id string, p acp.Pro
 	var wg sync.WaitGroup
 	for range limit {
 		wg.Go(func() {
-			if e := w.projectSlot(slotCtx, instance, id, p, limit, projectLimits, profileResolver, lock, workspaces, wake); e != nil && slotCtx.Err() == nil {
+			if e := w.projectSlot(slotCtx, instance, id, p, limit, projectLimits, profileResolver, lock, workspaces, bg, wake); e != nil && slotCtx.Err() == nil {
 				failed <- e
 				cancel()
 			}
@@ -179,17 +204,22 @@ func (w *ACPWorkers) projectSlot(
 	profileResolver func(participant, workspace string) store.ACPTurnProfile,
 	lock *os.File,
 	workspaces *RequestWorkspaces,
+	bg BackgroundWorkRunner,
 	wake chan struct{},
 ) error {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
+	claimOpts := store.ProjectWorkClaimOptions{
+		MaxConcurrent:   limit,
+		ProjectLimits:   projectLimits,
+		ReviewMaxRounds: projectReviewMaxRounds(p),
+		Profile:         profileResolver,
+	}
+	if bg != nil {
+		bg.ApplyClaimOptions(&claimOpts)
+	}
 	for ctx.Err() == nil {
-		work, err := w.Database.ClaimProjectWork(ctx, id, store.ProjectWorkClaimOptions{
-			MaxConcurrent:   limit,
-			ProjectLimits:   projectLimits,
-			ReviewMaxRounds: projectReviewMaxRounds(p),
-			Profile:         profileResolver,
-		})
+		work, err := w.Database.ClaimProjectWork(ctx, id, claimOpts)
 		if err != nil {
 			return err
 		}
@@ -204,6 +234,16 @@ func (w *ACPWorkers) projectSlot(
 		signalSlotWake(wake)
 		if work.Review != nil {
 			if err = w.runReview(ctx, work.Review, p.Review, lock, workspaces); err != nil {
+				return err
+			}
+			signalSlotWake(wake)
+			continue
+		}
+		if work.BackgroundKind() != "" {
+			if bg == nil {
+				return fmt.Errorf("%w: %s", ErrUnsupportedBackgroundWork, work.BackgroundKind())
+			}
+			if err = bg.Run(ctx, p, work, lock, workspaces); err != nil {
 				return err
 			}
 			signalSlotWake(wake)
@@ -347,6 +387,51 @@ func turnPersistedSession(sessionID string, skill *planningSkillTurn) string {
 	return sessionID
 }
 
+const (
+	acpActivityInterval   = 200 * time.Millisecond
+	acpActivityWriteLimit = 25 * time.Millisecond
+)
+
+type observedACPActivity struct {
+	activity domain.ACPActivity
+	at       time.Time
+}
+
+// bufferACPActivity keeps one sample and a wake signal. The reader never
+// acquires a SQLite connection or waits for the writer to finish.
+func bufferACPActivity(ctx context.Context, write func(context.Context, observedACPActivity)) func(domain.ACPActivity) {
+	var latest atomic.Pointer[observedACPActivity]
+	wake := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if sample := latest.Swap(nil); sample != nil {
+				writeCtx, cancel := context.WithTimeout(ctx, acpActivityWriteLimit)
+				write(writeCtx, *sample)
+				cancel()
+			}
+			timer := time.NewTimer(acpActivityInterval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+	return func(activity domain.ACPActivity) {
+		latest.Store(&observedACPActivity{activity: activity, at: time.Now().UTC()})
+		signalSlotWake(wake)
+	}
+}
+
 func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, string, store.ACPTurnStart, error) {
 	key := p.Key(a.Workspace)
 	if pendingMissingModelProfileMismatch(a, key) {
@@ -386,6 +471,9 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 	}
 	var persistErr error
 	var startMeta store.ACPTurnStart
+	var observe func(domain.ACPActivity)
+	activityCtx, cancelActivity := context.WithCancel(ctx)
+	defer cancelActivity()
 	turn := acp.Turn{Profile: p, CleanupLock: lock, Workspace: verified.Binding.WorktreePath, Endpoint: w.Endpoint, Artelctl: w.Config.Artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: turnPreviousSession(a, key, planningSkill), Prompt: assignmentPromptWithPlanningSkill(a, w.Config.Artelctl, w.Endpoint, file, planningSkill),
 		BeforePrompt: func(s string, info acp.SessionInfo) error {
 			reused := info.SessionReused
@@ -395,7 +483,17 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 				SessionReused:  &reused,
 			}
 			persistErr = w.Database.StartACPPromptWithMeta(ctx, a, turnPersistedSession(s, planningSkill), key, startMeta)
+			if persistErr == nil {
+				observe = bufferACPActivity(activityCtx, func(ctx context.Context, sample observedACPActivity) {
+					_, _ = w.Database.RecordACPActivity(ctx, a, sample.activity, sample.at)
+				})
+			}
 			return persistErr
+		},
+		OnActivity: func(activity domain.ACPActivity) {
+			if observe != nil {
+				observe(activity)
+			}
 		}}
 	runObs, err := runACP(ctx, turn)
 	obs := toStoreTurnFinish(runObs)
