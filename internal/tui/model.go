@@ -32,6 +32,8 @@ type ViewKind string
 
 const (
 	ViewMain              ViewKind = "main"
+	ViewKanbanGoals       ViewKind = "kanban_goals"
+	ViewKanbanTasks       ViewKind = "kanban_tasks"
 	ViewAttention         ViewKind = "attention"
 	ViewRequest           ViewKind = "request"
 	ViewRequestReport     ViewKind = "request_report"
@@ -50,6 +52,8 @@ const (
 	KeyRune
 	KeyUp
 	KeyDown
+	KeyLeft
+	KeyRight
 	KeyPageUp
 	KeyPageDown
 	KeyHome
@@ -84,6 +88,10 @@ type Action struct {
 	Attention *AttentionItem
 	RequestID string
 	CardID    string
+	ProjectID string
+	GoalID    string
+	After     string
+	Limit     int
 }
 
 // ProjectOverview summarizes one active project, including empty ones.
@@ -240,6 +248,10 @@ type RequestDetail struct {
 	HistoryClipped   bool
 	metricsStartedAt time.Time
 	metricsOverview  string
+	Files            *RequestFilesSnapshot
+	FilesFetchedAt   time.Time
+	FilesError       string
+	FilesContext     string
 }
 
 // ViewFrame is one entry on the navigation stack, preserving return context.
@@ -247,6 +259,8 @@ type ViewFrame struct {
 	Kind         ViewKind
 	Scroll       int
 	scrollToEnd  bool
+	KanbanGoals  *KanbanGoalsState
+	KanbanTasks  *KanbanTasksState
 	Attention    *AttentionDetail
 	Request      *RequestDetail
 	Report       *RequestReportDetail
@@ -266,16 +280,18 @@ type SelectableRow struct {
 
 // State holds the entire pure UI state machine for arteltui.
 type State struct {
-	Endpoint      string
-	Secret        string // known owner token strictly for pre-render redaction; never displayed
-	Status        ConnectionStatus
-	LastError     string
-	Snapshot      OverviewSnapshot
-	HasSnapshot   bool
-	DoneExpanded  bool
-	SelectedKey   string
-	LastMainIndex int
-	Views         []ViewFrame
+	Endpoint         string
+	Secret           string // known owner token strictly for pre-render redaction; never displayed
+	Status           ConnectionStatus
+	LastError        string
+	Snapshot         OverviewSnapshot
+	HasSnapshot      bool
+	DoneExpanded     bool
+	SelectedKey      string
+	LastMainIndex    int
+	KanbanGoalsLimit int
+	KanbanTasksLimit int
+	Views            []ViewFrame
 }
 
 // NewState constructs the initial loading UI state.
@@ -384,6 +400,13 @@ func (s *State) ApplySnapshot(snap OverviewSnapshot, err error) {
 		for i := range s.Views {
 			if d := s.Views[i].Request; d != nil {
 				d.metricsOverview = ""
+				clearRequestFiles(d)
+			}
+			if g := s.Views[i].KanbanGoals; g != nil && g.Loaded {
+				g.Stale = true
+			}
+			if t := s.Views[i].KanbanTasks; t != nil && t.Loaded {
+				t.Stale = true
 			}
 		}
 		if err == ErrUnauthorized || strings.Contains(err.Error(), ErrUnauthorized.Error()) {
@@ -442,11 +465,13 @@ func (s *State) syncOpenRequestFrame(req *RequestDetail) {
 			req.ProjectName = row.ProjectName
 		}
 		syncRequestDetailLiveTimers(req, row)
+		syncRequestFilesContext(s, req)
 		return
 	}
 	if pname := s.findProjectNameByRequest(req.RequestID); pname != "" {
 		req.ProjectName = pname
 	}
+	syncRequestFilesContext(s, req)
 }
 
 func (s *State) syncRequestStateFromSnapshot(requestID string, state *string) {
@@ -700,6 +725,7 @@ func (s *State) ApplyRequestDetail(detail RequestDetail) {
 				merged.metricsOverview = ""
 			}
 		}
+		syncRequestFilesContext(s, merged)
 		frame.Request = merged
 	}
 }
@@ -728,6 +754,7 @@ func (s *State) ApplyRequestDetailMetrics(requestID string, metrics *store.Reque
 				d.RefreshError = ""
 			}
 		}
+		syncRequestFilesContext(s, d)
 		updated = d
 	}
 	return updated
@@ -835,6 +862,12 @@ func mergeRequestDetailFrame(prev *RequestDetail, detail RequestDetail) *Request
 	if len(partialErrs) > 0 {
 		detail.RefreshError = "не удалось обновить: " + strings.Join(partialErrs, ", ") + " (показаны прежние данные)"
 	}
+	if detail.Files == nil && detail.FilesError == "" && detail.FilesContext == "" {
+		detail.Files = prev.Files
+		detail.FilesFetchedAt = prev.FilesFetchedAt
+		detail.FilesError = prev.FilesError
+		detail.FilesContext = prev.FilesContext
+	}
 	copyDetail := detail
 	return &copyDetail
 }
@@ -905,9 +938,17 @@ func (s *State) HandleKey(k Key, pageHeight int) Action {
 		s.Views = append(s.Views, ViewFrame{Kind: ViewHelp})
 		return Action{Kind: ActionNone}
 	}
-	switch cur.Kind {
+	return s.dispatchViewKey(cur.Kind, k, pageHeight)
+}
+
+func (s *State) dispatchViewKey(kind ViewKind, k Key, pageHeight int) Action {
+	switch kind {
 	case ViewMain:
 		return s.handleMainKey(k, pageHeight)
+	case ViewKanbanGoals:
+		return s.handleKanbanGoalsKey(k, pageHeight)
+	case ViewKanbanTasks:
+		return s.handleKanbanTasksKey(k, pageHeight)
 	case ViewAttention:
 		return s.handleAttentionKey(k, pageHeight)
 	case ViewRequest:
@@ -934,6 +975,12 @@ func (s *State) popView() {
 }
 
 func (s *State) handleMainKey(k Key, pageHeight int) Action {
+	if matchRune(k, "bBиИ") {
+		return s.openKanbanGoals()
+	}
+	if matchRune(k, "tTеЕ") {
+		return s.openKanbanTasks("", "", "", "")
+	}
 	if matchRune(k, "cCсС") {
 		if len(s.Snapshot.DoneRequests) > 0 {
 			s.DoneExpanded = !s.DoneExpanded
@@ -1078,6 +1125,14 @@ func requestIDForViewFrame(cur *ViewFrame) string {
 func (s *State) refreshActionForCurrentView() Action {
 	cur := s.CurrentView()
 	switch cur.Kind {
+	case ViewKanbanGoals:
+		if cur.KanbanGoals != nil {
+			return cur.KanbanGoals.fetchAction(s.KanbanGoalsLimit)
+		}
+	case ViewKanbanTasks:
+		if cur.KanbanTasks != nil {
+			return cur.KanbanTasks.fetchAction(s.KanbanTasksLimit)
+		}
 	case ViewAttention:
 		if cur.Attention != nil {
 			item := cur.Attention.Item

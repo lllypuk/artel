@@ -20,9 +20,12 @@ const (
 
 // RunConfig tunes refresh cadence for the interactive TUI loop.
 type RunConfig struct {
-	RefreshInterval    time.Duration
-	MetricsRetryDelay  time.Duration // optional override for tests; defaults to baseMetricsRetryDelay
-	ReportLiveInterval time.Duration // optional override for tests; defaults to baseReportLiveInterval
+	RefreshInterval      time.Duration
+	MetricsRetryDelay    time.Duration // optional override for tests; defaults to baseMetricsRetryDelay
+	ReportLiveInterval   time.Duration // optional override for tests; defaults to baseReportLiveInterval
+	FilesRefreshInterval time.Duration // optional override for tests; defaults to baseFilesRefreshInterval
+	KanbanGoalsLimit     int           // optional override for tests; defaults to store.DefaultKanbanGoalsLimit
+	KanbanTasksLimit     int           // optional override for tests; defaults to store.DefaultKanbanTasksLimit
 }
 
 type overviewResult struct {
@@ -52,6 +55,8 @@ type detailResult struct {
 	cardHistory          *CardHistoryDetail
 	agentCompare         *AgentCompareDetail
 	acceptance           *RequestAcceptanceDetail
+	kanbanGoals          *KanbanGoalsUpdate
+	kanbanTasks          *KanbanTasksUpdate
 }
 
 type pendingDetailAction struct {
@@ -113,18 +118,27 @@ type pendingDetailAction struct {
 }
 
 type runner struct {
-	ctx                context.Context
-	client             *Client
-	screen             Screen
-	state              *State
-	overviewCh         chan overviewResult
-	detailCh           chan detailResult
-	wakeCh             chan struct{}
-	authErrCh          chan struct{}
-	fetchInFlight      bool
-	pendingRefresh     bool
-	metricsRetryDelay  time.Duration
-	reportLiveInterval time.Duration
+	ctx                  context.Context
+	client               *Client
+	screen               Screen
+	state                *State
+	overviewCh           chan overviewResult
+	detailCh             chan detailResult
+	filesCh              chan requestFilesResult
+	wakeCh               chan struct{}
+	authErrCh            chan struct{}
+	fetchInFlight        bool
+	pendingRefresh       bool
+	metricsRetryDelay    time.Duration
+	reportLiveInterval   time.Duration
+	filesRefreshInterval time.Duration
+
+	filesSeq      uint64
+	filesInFlight bool
+	filesTarget   string
+	filesContext  string
+	filesCancel   context.CancelFunc
+	filesNextAt   map[string]time.Time
 
 	detailSeq                   uint64
 	detailInFlight              bool
@@ -187,11 +201,17 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 	if reportLiveInterval <= 0 {
 		reportLiveInterval = baseReportLiveInterval
 	}
+	filesRefreshInterval := cfg.FilesRefreshInterval
+	if filesRefreshInterval <= 0 {
+		filesRefreshInterval = baseFilesRefreshInterval
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	st := NewState(client.Endpoint())
 	st.Secret = client.secret()
+	st.KanbanGoalsLimit = cfg.KanbanGoalsLimit
+	st.KanbanTasksLimit = cfg.KanbanTasksLimit
 	r := &runner{
 		ctx:                         runCtx,
 		client:                      client,
@@ -199,10 +219,13 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 		state:                       st,
 		overviewCh:                  make(chan overviewResult, 2),
 		detailCh:                    make(chan detailResult, 4),
+		filesCh:                     make(chan requestFilesResult, 2),
 		wakeCh:                      make(chan struct{}, 1),
 		authErrCh:                   make(chan struct{}, 1),
 		metricsRetryDelay:           retryDelay,
 		reportLiveInterval:          reportLiveInterval,
+		filesRefreshInterval:        filesRefreshInterval,
+		filesNextAt:                 make(map[string]time.Time),
 		detailFingerprints:          make(map[string]string),
 		metricsRetryCount:           make(map[string]int),
 		metricsRetryAfter:           make(map[string]time.Time),
@@ -240,6 +263,7 @@ func Run(ctx context.Context, client *Client, screen Screen, keys <-chan Key, re
 		acceptanceLiveAfter:         make(map[string]time.Time),
 	}
 	defer r.cancelDetailFetch()
+	defer r.cancelFilesFetch()
 	if err := r.renderNow(); err != nil {
 		return err
 	}
@@ -255,44 +279,49 @@ func (r *runner) eventLoop(keys <-chan Key, resize <-chan os.Signal, refreshInte
 	defer clockTicker.Stop()
 
 	for {
+		var (
+			quit bool
+			err  error
+		)
 		select {
 		case <-r.ctx.Done():
 			return nil
 		case <-resize:
-			if err := r.renderNow(); err != nil {
-				return err
-			}
+			err = r.renderNow()
 		case <-clockTicker.C:
-			if err := r.renderNow(); err != nil {
-				return err
-			}
+			err = r.handleClockTick()
 		case <-refreshTicker.C:
 			r.startOverviewFetch()
 		case <-r.wakeCh:
 			r.startOverviewFetch()
 		case <-r.authErrCh:
-			r.applyOverviewFailure(ErrUnauthorized)
-			if err := r.renderNow(); err != nil {
-				return err
-			}
+			err = r.handleAuthErr()
 		case res := <-r.overviewCh:
-			if err := r.handleOverviewResult(res); err != nil {
-				return err
-			}
+			err = r.handleOverviewResult(res)
 		case det := <-r.detailCh:
-			if err := r.handleDetailResult(det); err != nil {
-				return err
-			}
+			err = r.handleDetailResult(det)
+		case fRes := <-r.filesCh:
+			err = r.handleFilesResult(fRes)
 		case k, ok := <-keys:
 			if !ok {
 				return nil
 			}
-			quit, err := r.handleKeyEvent(k)
-			if err != nil || quit {
-				return err
-			}
+			quit, err = r.handleKeyEvent(k)
+		}
+		if err != nil || quit {
+			return err
 		}
 	}
+}
+
+func (r *runner) handleClockTick() error {
+	r.maybeStartRequestFilesFetch(false)
+	return r.renderNow()
+}
+
+func (r *runner) handleAuthErr() error {
+	r.applyOverviewFailure(ErrUnauthorized)
+	return r.renderNow()
 }
 
 func (r *runner) renderNow() error {
@@ -332,6 +361,10 @@ func (r *runner) startOverviewFetch() {
 
 func actionTargetKey(action Action) string {
 	switch action.View {
+	case ViewKanbanGoals:
+		return fmt.Sprintf("kanban:goals:%s:%s:%d", action.ProjectID, action.After, action.Limit)
+	case ViewKanbanTasks:
+		return fmt.Sprintf("kanban:tasks:%s:%s:%s:%d", action.ProjectID, action.GoalID, action.After, action.Limit)
 	case ViewAttention:
 		if action.Attention != nil {
 			return "attn:" + action.Attention.Key
@@ -377,6 +410,11 @@ func (r *runner) cancelDetailFetch() {
 
 func (r *runner) currentFingerprintForAction(action Action) string {
 	switch action.View {
+	case ViewKanbanGoals, ViewKanbanTasks:
+		if !r.state.Snapshot.FetchedAt.IsZero() {
+			return r.state.Snapshot.FetchedAt.UTC().Format(time.RFC3339Nano)
+		}
+		return r.state.Snapshot.ServerAsOf
 	case ViewAttention:
 		if action.Attention != nil {
 			return attentionMaterialFingerprint(r.state.Snapshot, *action.Attention)
@@ -444,6 +482,10 @@ func (r *runner) startDetailFetch(next pendingDetailAction) {
 func (r *runner) launchDetailFetch(detCtx context.Context, seq uint64, next pendingDetailAction) {
 	action := next.action
 	switch action.View {
+	case ViewKanbanGoals:
+		r.launchKanbanGoalsFetch(detCtx, seq, next)
+	case ViewKanbanTasks:
+		r.launchKanbanTasksFetch(detCtx, seq, next)
 	case ViewAttention:
 		r.launchAttentionFetch(detCtx, seq, next)
 	case ViewRequest:
@@ -824,21 +866,35 @@ func (r *runner) reportContextForRequest(requestID string) (projectName, goal st
 func (r *runner) refreshOpenDetail(manual bool) {
 	cur := r.state.CurrentView()
 	switch cur.Kind {
+	case ViewKanbanGoals:
+		r.cancelFilesFetch()
+		r.refreshOpenKanbanGoals(cur.KanbanGoals, manual)
+	case ViewKanbanTasks:
+		r.cancelFilesFetch()
+		r.refreshOpenKanbanTasks(cur.KanbanTasks, manual)
 	case ViewAttention:
+		r.cancelFilesFetch()
 		r.refreshOpenAttentionDetail(cur.Attention, manual)
 	case ViewRequest:
 		r.refreshOpenRequestDetail(cur.Request, manual)
+		r.maybeStartRequestFilesFetch(manual)
 	case ViewRequestReport:
+		r.cancelFilesFetch()
 		r.refreshOpenRequestReport(cur.Report, manual)
 	case ViewCardCompare:
+		r.cancelFilesFetch()
 		r.refreshOpenCardCompare(cur.CardCompare, manual)
 	case ViewCardHistory:
+		r.cancelFilesFetch()
 		r.refreshOpenCardHistory(cur.CardHistory, manual)
 	case ViewAgentCompare:
+		r.cancelFilesFetch()
 		r.refreshOpenAgentCompare(cur.AgentCompare, manual)
 	case ViewRequestAcceptance:
+		r.cancelFilesFetch()
 		r.refreshOpenRequestAcceptance(cur.Acceptance, manual)
 	default:
+		r.cancelFilesFetch()
 		if r.detailInFlight {
 			r.cancelDetailFetch()
 		}
@@ -1633,7 +1689,8 @@ func (r *runner) handleOverviewResult(res overviewResult) error {
 }
 
 func (r *runner) applyOverviewFailure(err error) {
-	if r.detailInFlight && strings.HasPrefix(r.detailTarget, "req:") {
+	r.cancelFilesFetch()
+	if r.detailInFlight && (strings.HasPrefix(r.detailTarget, "req:") || strings.HasPrefix(r.detailTarget, "kanban:")) {
 		r.cancelDetailFetch()
 	}
 	r.state.ApplySnapshot(OverviewSnapshot{}, err)
@@ -1878,6 +1935,7 @@ func (r *runner) needsTrackingPrune() bool {
 		len(r.acceptanceReviewsErrCount),
 		len(r.acceptanceHistoryErrCount),
 		len(r.acceptanceLiveAfter),
+		len(r.filesNextAt),
 	}
 	for _, n := range sizes {
 		if n > maxRunnerTrackEntries {
@@ -1936,6 +1994,7 @@ func (r *runner) pruneTrackingMaps(keepTarget string) {
 	r.acceptanceHistoryErrCount = pruneMap(r.acceptanceHistoryErrCount, keepTarget)
 	r.acceptanceHistoryErrAfter = pruneMap(r.acceptanceHistoryErrAfter, keepTarget)
 	r.acceptanceLiveAfter = pruneMap(r.acceptanceLiveAfter, keepTarget)
+	r.filesNextAt = pruneMap(r.filesNextAt, r.filesTarget)
 }
 
 func (r *runner) handleDetailResult(det detailResult) error {
@@ -1947,6 +2006,20 @@ func (r *runner) handleDetailResult(det detailResult) error {
 		r.detailCancel()
 		r.detailCancel = nil
 	}
+	r.applyDetailResultPayload(det)
+	r.pruneTrackingMaps(r.detailTarget)
+	if err := r.renderNow(); err != nil {
+		return err
+	}
+	if r.detailPending != nil {
+		next := *r.detailPending
+		r.detailPending = nil
+		r.startDetailFetch(next)
+	}
+	return nil
+}
+
+func (r *runner) applyDetailResultPayload(det detailResult) {
 	if det.attention != nil {
 		if det.attention.LoadError == "" {
 			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
@@ -1954,31 +2027,10 @@ func (r *runner) handleDetailResult(det detailResult) error {
 		r.state.ApplyAttentionDetail(*det.attention)
 	}
 	if det.request != nil {
-		if det.fetchedMetrics && r.state.Status == StatusFresh {
-			det.request.metricsOverview = r.loadingRequestLive
-		}
-		if det.request.LoadError == "" {
-			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
-		} else if det.fetchedMetrics {
-			// A child-only failure must keep the existing metrics retry schedule.
-			delete(r.detailFingerprints, r.detailTarget)
-		}
-		r.recordMetricsRetryResult(det.request, det.fetchedMetrics)
-		r.state.ApplyRequestDetail(*det.request)
+		r.applyRequestDetailResult(det)
 	}
 	if det.requestMetricsOnly {
-		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
-		overview := ""
-		if r.state.Status == StatusFresh {
-			overview = r.loadingRequestLive
-		}
-		if updated := r.state.ApplyRequestDetailMetrics(det.requestID, det.requestMetrics, det.requestMetricsFailed,
-			det.requestMetricsStart, overview); updated != nil {
-			dCopy := *updated
-			dCopy.Metrics = cloneMetricsReport(updated.Metrics)
-			r.client.storeDoneRequestDetail(dCopy)
-			r.recordMetricsRetryResult(updated, true)
-		}
+		r.applyRequestMetricsOnlyResult(det)
 	}
 	if det.report != nil {
 		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
@@ -2005,16 +2057,50 @@ func (r *runner) handleDetailResult(det detailResult) error {
 		r.recordAcceptanceRetryResult(det.acceptance, det.fetchedMetrics, det.fetchedReviews, det.fetchedHistory)
 		r.state.ApplyRequestAcceptance(*det.acceptance)
 	}
-	r.pruneTrackingMaps(r.detailTarget)
-	if err := r.renderNow(); err != nil {
-		return err
+	if det.kanbanGoals != nil {
+		if det.kanbanGoals.Err == nil {
+			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		}
+		r.state.ApplyKanbanGoals(*det.kanbanGoals)
 	}
-	if r.detailPending != nil {
-		next := *r.detailPending
-		r.detailPending = nil
-		r.startDetailFetch(next)
+	if det.kanbanTasks != nil {
+		if det.kanbanTasks.Err == nil {
+			r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+		}
+		r.state.ApplyKanbanTasks(*det.kanbanTasks)
 	}
-	return nil
+	if det.request != nil || det.requestMetricsOnly {
+		r.maybeStartRequestFilesFetch(false)
+	}
+}
+
+func (r *runner) applyRequestDetailResult(det detailResult) {
+	if det.fetchedMetrics && r.state.Status == StatusFresh {
+		det.request.metricsOverview = r.loadingRequestLive
+	}
+	if det.request.LoadError == "" {
+		r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+	} else if det.fetchedMetrics {
+		// A child-only failure must keep the existing metrics retry schedule.
+		delete(r.detailFingerprints, r.detailTarget)
+	}
+	r.recordMetricsRetryResult(det.request, det.fetchedMetrics)
+	r.state.ApplyRequestDetail(*det.request)
+}
+
+func (r *runner) applyRequestMetricsOnlyResult(det detailResult) {
+	r.detailFingerprints[r.detailTarget] = r.loadingFingerprint
+	overview := ""
+	if r.state.Status == StatusFresh {
+		overview = r.loadingRequestLive
+	}
+	if updated := r.state.ApplyRequestDetailMetrics(det.requestID, det.requestMetrics, det.requestMetricsFailed,
+		det.requestMetricsStart, overview); updated != nil {
+		dCopy := *updated
+		dCopy.Metrics = cloneMetricsReport(updated.Metrics)
+		r.client.storeDoneRequestDetail(dCopy)
+		r.recordMetricsRetryResult(updated, true)
+	}
 }
 
 func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
@@ -2028,39 +2114,49 @@ func (r *runner) handleKeyEvent(k Key) (quit bool, err error) {
 		r.startOverviewFetch()
 		r.refreshOpenDetail(true)
 	case ActionFetchDetail:
-		switch action.View {
-		case ViewRequest:
-			r.clearRequestSchedule(actionTargetKey(action))
-		case ViewRequestReport:
-			r.clearReportSchedule(actionTargetKey(action))
-		case ViewCardCompare:
-			r.clearCardCompareSchedule(actionTargetKey(action))
-		case ViewCardHistory:
-			r.clearCardHistorySchedule(actionTargetKey(action))
-		case ViewAgentCompare:
-			r.clearAgentCompareSchedule(actionTargetKey(action))
-		case ViewRequestAcceptance:
-			r.clearAcceptanceSchedule(actionTargetKey(action))
-		}
-		r.startDetailFetch(pendingDetailAction{
-			action:             action,
-			force:              action.View == ViewAttention,
-			includeMetrics:     action.View != ViewCardHistory,
-			includeReviews:     action.View == ViewRequestReport || action.View == ViewAgentCompare || action.View == ViewRequestAcceptance,
-			includeQuestions:   action.View == ViewRequestReport,
-			includeCards:       action.View == ViewCardCompare,
-			includeTask:        action.View == ViewCardHistory,
-			includeTransitions: action.View == ViewCardHistory,
-			includeAgents:      action.View == ViewAgentCompare,
-			includeHistory:     action.View == ViewRequestAcceptance,
-		})
+		r.dispatchFetchDetailAction(action)
 	default:
 		cur := r.state.CurrentView()
+		if cur.Kind != ViewRequest {
+			r.cancelFilesFetch()
+		}
 		if cur.Kind == ViewMain && prevView != ViewMain {
 			r.cancelDetailFetch()
-		} else if cur.Kind == ViewRequest && prevView == ViewHelp {
-			r.refreshOpenRequestDetail(cur.Request, false)
+		} else if prevView == ViewHelp {
+			r.refreshOpenDetail(false)
 		}
 	}
 	return false, r.renderNow()
+}
+
+func (r *runner) dispatchFetchDetailAction(action Action) {
+	if action.View != ViewRequest {
+		r.cancelFilesFetch()
+	}
+	switch action.View {
+	case ViewRequest:
+		r.clearRequestSchedule(actionTargetKey(action))
+	case ViewRequestReport:
+		r.clearReportSchedule(actionTargetKey(action))
+	case ViewCardCompare:
+		r.clearCardCompareSchedule(actionTargetKey(action))
+	case ViewCardHistory:
+		r.clearCardHistorySchedule(actionTargetKey(action))
+	case ViewAgentCompare:
+		r.clearAgentCompareSchedule(actionTargetKey(action))
+	case ViewRequestAcceptance:
+		r.clearAcceptanceSchedule(actionTargetKey(action))
+	}
+	r.startDetailFetch(pendingDetailAction{
+		action:             action,
+		force:              action.View == ViewAttention || action.View == ViewKanbanGoals || action.View == ViewKanbanTasks,
+		includeMetrics:     action.View != ViewCardHistory && action.View != ViewKanbanGoals && action.View != ViewKanbanTasks,
+		includeReviews:     action.View == ViewRequestReport || action.View == ViewAgentCompare || action.View == ViewRequestAcceptance,
+		includeQuestions:   action.View == ViewRequestReport,
+		includeCards:       action.View == ViewCardCompare,
+		includeTask:        action.View == ViewCardHistory,
+		includeTransitions: action.View == ViewCardHistory,
+		includeAgents:      action.View == ViewAgentCompare,
+		includeHistory:     action.View == ViewRequestAcceptance,
+	})
 }

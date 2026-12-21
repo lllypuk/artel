@@ -17,6 +17,7 @@ Observed failures protected by this acceptance check (not observable via CLI tes
 """
 from contextlib import contextmanager
 import fcntl
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -33,6 +34,7 @@ import tempfile
 import termios
 import threading
 import time
+from urllib.parse import urlparse
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1079,12 +1081,244 @@ def verify_unlisted_in_progress(screen, server):
     assert "Готово к запуску" not in active and "Чтение · сообщено о завершении" not in active, active
 
 
+class GetOnlyAuditProxy(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, target_endpoint):
+        parsed = urlparse(target_endpoint)
+        self.target_host = parsed.hostname
+        self.target_port = parsed.port
+        self.methods = set()
+        self.paths = []
+        self.lock = threading.Lock()
+        super().__init__(("127.0.0.1", 0), GetOnlyAuditHandler)
+
+
+class GetOnlyAuditHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def parse_request(self):
+        parsed = super().parse_request()
+        if parsed:
+            with self.server.lock:
+                self.server.methods.add(self.command)
+                self.server.paths.append(self.path.split("?", 1)[0])
+        return parsed
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/acp/v1/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            return
+        conn = http.client.HTTPConnection(self.server.target_host, self.server.target_port, timeout=10)
+        try:
+            headers = {}
+            for name in ("Authorization", "Accept"):
+                val = self.headers.get(name)
+                if val is not None:
+                    headers[name] = val
+            conn.request("GET", self.path, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            self.send_response(resp.status)
+            ctype = resp.getheader("Content-Type")
+            if ctype:
+                self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            conn.close()
+
+
+def run_kanban_acceptance(root):
+    # Live end-to-end Kanban acceptance against real arteld, artelctl, Git worktree,
+    # and arteltui in a PTY behind a GET-only auditing proxy.
+    kroot = root / "kanban-e2e"
+    kroot.mkdir(mode=0o700)
+    app = TuiAcceptance(kroot)
+    app.bootstrap_projects()
+
+    with app.daemon(configured=True):
+        goal = app.cli(
+            "epic-goals", "create",
+            "--project", app.projects["alpha"],
+            "--brief", "Живой канбан E2E",
+        )
+        goal_id = goal["id"]
+        prop_file = kroot / "proposal.json"
+        prop_file.write_text(json.dumps({
+            "expected_version": 0,
+            "goal": "Сквозная проверка досок и живых файлов",
+            "boundaries": ["Локальная ревизия Git"],
+            "criteria": [
+                {"id": "c1", "description": "Шаг 1", "required": True, "check": "go test"},
+                {"id": "c2", "description": "Шаг 2", "required": True, "check": "go test"},
+            ],
+            "delivery_scope": [
+                {"key": "work-a", "title": "Активная работа А", "criteria_ids": ["c1"]},
+                {"key": "work-b", "title": "Зависимая работа Б", "criteria_ids": ["c2"], "depends_on": ["work-a"]},
+            ],
+        }), encoding="utf-8")
+        app.cli("epic-goals", "propose", "--project", app.projects["alpha"],
+                "--goal", goal_id, "--file", str(prop_file))
+        approved = app.cli(
+            "epic-goals", "decide",
+            "--project", app.projects["alpha"],
+            "--goal", goal_id,
+            "--expected-version", "1",
+            "--decision", "approved",
+            "--request-id", str(uuid.uuid4()),
+        )
+        links = {item["delivery_item_key"]: item["request_id"] for item in approved["requests"]}
+        req_a, req_b = links["work-a"], links["work-b"]
+        assert req_a and req_b and req_a != req_b, links
+
+        # Wait until work-a developer has its verified worktree ready and card in development.
+        app.wait_until(
+            "work-a developer running",
+            lambda: any(
+                item["request_id"] == req_a and item["role"] == "developer"
+                for item in app.cli("stats", "project", "--project", app.projects["alpha"])["live"]["running"]
+            ),
+            timeout=20.0,
+        )
+        ws_a = app.wait_until(
+            "work-a workspace ready",
+            lambda: (lambda w: w if w and w.get("state") == "ready" else None)(
+                app.cli("requests", "show", "--request", req_a).get("workspace")
+            ),
+            timeout=15.0,
+        )
+        ws_dir = Path(ws_a["path"])
+        assert ws_dir.is_dir(), ws_dir
+
+        with GetOnlyAuditProxy(app.endpoint) as proxy:
+            proxy_thread = threading.Thread(target=proxy.serve_forever)
+            proxy_thread.start()
+            proxy_endpoint = f"http://127.0.0.1:{proxy.server_port}"
+            master_fd, slave_fd = pty.openpty()
+            try:
+                set_pty_winsize(slave_fd, 32, 130)
+                with subprocess.Popen(
+                    [str(BIN / "arteltui"), "--endpoint", proxy_endpoint, "--token-file", str(app.token), "--refresh", "200ms"],
+                    stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                    env=app.env, close_fds=True,
+                ) as proc:
+                    try:
+                        screen = PtyScreen(master_fd)
+                        screen.wait_for("main overview loaded", lambda f: "Альфа" in f and "Свежие" in f)
+
+                        # 1. Open Upstream goals via 'b'.
+                        screen.send("b")
+                        screen.wait_for(
+                            "upstream kanban with epic goal",
+                            lambda f: "КАНБАН ЦЕЛЕЙ (Upstream)" in f and "В работе (1)" in f and "Сквозная проверка" in f,
+                        )
+
+                        # 2. Enter opens Downstream filtered to this goal showing both work-a (development) and work-b (waiting, cardless).
+                        screen.send("\r")
+                        screen.wait_for(
+                            "downstream kanban with active card and waiting dependent work",
+                            lambda f: (
+                                "КАНБАН ЗАДАЧ (Downstream)" in f
+                                and "Ожидание (1)" in f
+                                and "Разработка (1)" in f
+                                and "Разработка движка" in f
+                            ),
+                        )
+
+                        # 3. Move right to Разработка (work-a card) and open Request details via Enter.
+                        screen.send("\x1b[C")
+                        screen.wait_for("work-a card highlighted", lambda f: "▸ Разработка движка" in f)
+                        screen.send("\r")
+                        screen.wait_for(
+                            "work-a request detail with clean files",
+                            lambda f: (
+                                "ДЕТАЛИ ЗАПРОСА" in f
+                                and "Изменённые файлы рабочей копии:" in f
+                                and "Изменений относительно базы нет" in f
+                            ),
+                        )
+
+                        # 4. Write an uncommitted file in the verified worktree -> refresh -> visible!
+                        live_file = ws_dir / "kanban_live_probe.txt"
+                        live_file.write_text("uncommitted edit\n", encoding="utf-8")
+                        screen.send("r")
+                        screen.wait_for(
+                            "uncommitted worktree file visible in ViewRequest",
+                            lambda f: "kanban_live_probe.txt" in f,
+                        )
+
+                        # 5. Revert (remove) file -> refresh -> disappears!
+                        live_file.unlink()
+                        screen.send("r")
+                        screen.wait_for(
+                            "reverted file disappeared from ViewRequest",
+                            lambda f: "Изменений относительно базы нет" in f and "kanban_live_probe.txt" not in f,
+                        )
+
+                        # 6. Existing report 't' works from Kanban-opened ViewRequest, and Esc restores everything.
+                        screen.send("t")
+                        screen.wait_for("report accessible from kanban detail", lambda f: "ВРЕМЯ И РЕВЬЮ" in f)
+                        screen.send("\x1b")
+                        screen.wait_for("back to ViewRequest", lambda f: "ДЕТАЛИ ЗАПРОСА" in f)
+                        screen.send("\x1b")
+                        screen.wait_for(
+                            "back to Downstream preserving Разработка selection",
+                            lambda f: "КАНБАН ЗАДАЧ (Downstream)" in f and "▸ Разработка движка" in f,
+                        )
+                        screen.send("\x1b")
+                        screen.wait_for("back to Upstream preserving goal", lambda f: "КАНБАН ЦЕЛЕЙ (Upstream)" in f)
+                        screen.send("\x1b")
+                        screen.wait_for("back to overview", lambda f: "ВНИМАНИЕ ПО ВСЕМ ПРОЕКТАМ" in f)
+
+                        # 7. Narrow terminal (58x24) single-column Downstream mode with neighbor strip.
+                        set_pty_winsize(slave_fd, 24, 58)
+                        os.kill(proc.pid, signal.SIGWINCH)
+                        screen.send("t")
+                        narrow = screen.wait_for(
+                            "narrow single-column kanban tasks",
+                            lambda f: (
+                                "ЗАДАЧИ" in f
+                                and "│" in f
+                                and all(len(line.rstrip()) <= 58 for line in f.splitlines())
+                            ),
+                        )
+                        for line in narrow.splitlines():
+                            assert len(line.rstrip()) <= 58, f"narrow kanban exceeded 58 cols: {line!r}"
+
+                        screen.send("q")
+                        assert proc.wait(timeout=5) == 0
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        if app.hold_file.exists():
+                            app.hold_file.unlink()
+            finally:
+                os.close(master_fd)
+                os.close(slave_fd)
+                proxy.shutdown()
+                proxy_thread.join(timeout=5)
+
+            assert proxy.methods == {"GET"}, f"non-GET methods observed: {proxy.methods}"
+            assert "/v1/kanban/goals" in proxy.paths, proxy.paths
+            assert "/v1/kanban/tasks" in proxy.paths, proxy.paths
+            assert f"/v1/kanban/requests/{req_a}/files" in proxy.paths, proxy.paths
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="artel-tui-e2e-") as directory:
         root = Path(directory)
         os.chmod(root, 0o700)
         TuiAcceptance(root).run_scenario()
         run_research_slot_replay(root)
+        run_kanban_acceptance(root)
     print("tui acceptance: ok")
 
 
