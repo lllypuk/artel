@@ -4,7 +4,22 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
+
+	"golang.org/x/sys/unix"
 )
+
+var (
+	privateFileHooksMu       sync.RWMutex
+	beforePrivatePublishHook func(tmpPath, dstPath string)
+	afterPrivatePublishHook  func(tmpPath, dstPath string) error
+)
+
+func privateFileHooks() (func(tmpPath, dstPath string), func(tmpPath, dstPath string) error) {
+	privateFileHooksMu.RLock()
+	defer privateFileHooksMu.RUnlock()
+	return beforePrivatePublishHook, afterPrivatePublishHook
+}
 
 // ReadPrivateFile reads a small private regular file after the same ownership,
 // permission and symlink checks as observer configs. Callers decode and
@@ -75,10 +90,58 @@ func EnsurePrivateDir(path string) error {
 	return privateInfo(info, true)
 }
 
+func openPrivateDirFD(dirPath string) (*os.File, int, error) {
+	fd, err := unix.Open(dirPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, -1, errors.New("private artifact directory unavailable")
+	}
+	// #nosec G115 -- Successful unix.Open returns a nonnegative descriptor.
+	dir := os.NewFile(uintptr(fd), "private directory")
+	info, err := dir.Stat()
+	if err != nil {
+		_ = dir.Close()
+		return nil, -1, errors.New("cannot inspect private directory")
+	}
+	if err = privateInfo(info, true); err != nil {
+		_ = dir.Close()
+		return nil, -1, err
+	}
+	return dir, fd, nil
+}
+
+func writeTempPrivateFile(dirPath string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dirPath, ".artel-*")
+	if err != nil {
+		return "", errors.New("private artifact creation failed")
+	}
+	tmpPath := f.Name()
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil || closeErr != nil {
+		// #nosec G703 -- CreateTemp name in validated private directory.
+		_ = os.Remove(tmpPath)
+		return "", errors.New("private artifact write failed")
+	}
+	return tmpPath, nil
+}
+
+func publishPrivateFileAt(dirFD int, tmpName, dstName string, replace bool) error {
+	if replace {
+		return unix.Renameat(dirFD, tmpName, dirFD, dstName)
+	}
+	return unix.Renameat2(dirFD, tmpName, dirFD, dstName, unix.RENAME_NOREPLACE)
+}
+
 // WritePrivateFile atomically publishes data with mode 0600 inside a private
-// 0700 directory, fsyncing file and directory. Initial publication refuses to
-// replace an existing path; replace=true is only for validated transitions of
-// a file this process read immediately before.
+// 0700 directory, fsyncing file and directory. Initial publication uses an
+// atomic no-replace rename so an interruption never leaves a second hard link
+// behind and an existing path is never overwritten; replace=true is only for
+// callers that either validated the transition of a file they just read or hold
+// the governing lock and verified the existing destination's ownership,
+// permissions and single-link metadata (for example replacing stale or corrupt
+// daemon discovery).
 func WritePrivateFile(path string, data []byte, replace bool) error {
 	if err := validatePrivateFileDestination(path); err != nil {
 		return err
@@ -90,32 +153,38 @@ func WritePrivateFile(path string, data []byte, replace bool) error {
 			return errors.New("private artifact unavailable")
 		}
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".artel-*")
-	if err != nil {
-		return errors.New("private artifact creation failed")
-	}
-	// #nosec G703 -- CreateTemp name in validated private directory.
-	defer func() { _ = os.Remove(f.Name()) }()
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil || closeErr != nil {
-		return errors.New("private artifact write failed")
-	}
-	if replace {
-		// #nosec G703 -- CreateTemp source and absolute destination validated in private no-symlink directory.
-		err = os.Rename(f.Name(), path)
-	} else {
-		err = os.Link(f.Name(), path)
-	}
-	if err != nil {
-		return errors.New("private artifact publication failed")
-	}
-	dir, err := os.Open(filepath.Dir(path))
+	parent := filepath.Dir(path)
+	dir, dirFD, err := openPrivateDirFD(parent)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = dir.Close() }()
+	tmpPath, err := writeTempPrivateFile(parent, data)
+	if err != nil {
+		return err
+	}
+	published := false
+	defer func() {
+		if !published {
+			// #nosec G703 -- CreateTemp name in validated private directory.
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	beforeHook, afterHook := privateFileHooks()
+	if beforeHook != nil {
+		beforeHook(tmpPath, path)
+	}
+	if err = publishPrivateFileAt(dirFD, filepath.Base(tmpPath), filepath.Base(path), replace); err != nil {
+		if !replace && errors.Is(err, unix.EEXIST) {
+			return errors.New("private artifact already exists")
+		}
+		return errors.New("private artifact publication failed")
+	}
+	published = true
+	if afterHook != nil {
+		if err = afterHook(tmpPath, path); err != nil {
+			return err
+		}
+	}
 	return dir.Sync()
 }

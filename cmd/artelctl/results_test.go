@@ -11,7 +11,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"os"
@@ -22,6 +21,8 @@ import (
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
@@ -45,7 +46,7 @@ func newCLIResultHarness(t *testing.T) *cliResultHarness {
 	root := t.TempDir()
 	binary := filepath.Join(root, "arteld")
 	// #nosec G204 -- Builds the daemon from this source into a test-private path.
-	build := exec.CommandContext(ctx, "go", "build", "-o", binary, "../arteld")
+	build := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+root+" -X main.legacyAddress=127.0.0.1:0", "-o", binary, "../arteld")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build daemon: %v: %s", err, output)
 	}
@@ -72,7 +73,8 @@ func newCLIResultHarness(t *testing.T) *cliResultHarness {
 		t.Fatalf("daemon did not announce its address: %s", stderr.String())
 	}
 	address := strings.TrimPrefix(scanner.Text(), "arteld: listening ")
-	h := &cliResultHarness{root: root, home: home, endpoint: "http://" + address, tokenPath: tokenPath}
+	localtest.RegisterDirectory(t, "https://"+address, local.OwnerDirectory(root))
+	h := &cliResultHarness{root: root, home: home, endpoint: "https://" + address, tokenPath: tokenPath}
 	projectRoot := filepath.Join(root, "project")
 	if err := os.Mkdir(projectRoot, 0o700); err != nil {
 		t.Fatal(err)
@@ -105,7 +107,7 @@ func (h *cliResultHarness) ownerRequest(t *testing.T, method, path, key string, 
 		req.Header.Set("Idempotency-Key", key)
 	}
 	// #nosec G704 -- Destination is this test's ephemeral loopback daemon.
-	response, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	response, err := localtest.Daemon(t, h.endpoint).HTTPClient(5 * time.Second).Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,8 +524,11 @@ func TestBindingDestinationCheckedBeforeSubmit(t *testing.T) {
 	}
 	h.call(t, 1, h.submitArgs(repo, base, head, bindingPath, "01-review", "", uuid.NewV4().String())...)
 	insecureParent := filepath.Join(h.root, "insecure-bindings")
-	// #nosec G301 -- Deliberately unsafe parent verifies pre-POST rejection.
-	if err := os.Mkdir(insecureParent, 0o755); err != nil {
+	if err := os.Mkdir(insecureParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// #nosec G302 -- Deliberately unsafe parent verifies pre-POST rejection regardless of process umask.
+	if err := os.Chmod(insecureParent, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	h.call(t, 1, h.submitArgs(repo, base, head, filepath.Join(insecureParent, "first.json"), "01-review", "", "")...)
@@ -546,7 +551,7 @@ func TestPostCommitBindingFailureReportsGeneratedRequestID(t *testing.T) {
 		Base: base, Head: head, Summary: "Fictional owner summary", CreatedAt: "2026-11-20T12:00:00Z"}
 	requests := 0
 	requestIDs := []string{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		requestID := r.Header.Get("Idempotency-Key")
 		requestIDs = append(requestIDs, requestID)
@@ -604,7 +609,7 @@ func TestSubmitLostResponseReportsEffectiveGeneratedRequestID(t *testing.T) {
 	h := newCLIResultHarness(t)
 	repo, _, base, head := h.repository(t)
 	sentID := make(chan string, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sentID <- r.Header.Get("Idempotency-Key")
 		connection, _, err := http.NewResponseController(w).Hijack()
 		if err != nil {
@@ -630,7 +635,7 @@ func TestSubmitTruncatedCreatedResponseReportsEffectiveGeneratedRequestID(t *tes
 	h := newCLIResultHarness(t)
 	repo, _, base, head := h.repository(t)
 	sentID := make(chan string, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sentID <- r.Header.Get("Idempotency-Key")
 		connection, buffered, err := http.NewResponseController(w).Hijack()
 		if err != nil {
@@ -662,7 +667,7 @@ func TestSubmitServerErrorAfterCommitReportsEffectiveRequestID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) }}
+	proxy := &httputil.ReverseProxy{Transport: localtest.Daemon(t, h.endpoint).HTTPClient(5 * time.Second).Transport, Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) }}
 	sent := make(chan string, 1)
 	proxy.ModifyResponse = func(response *http.Response) error {
 		if response.StatusCode != http.StatusCreated {
@@ -672,7 +677,7 @@ func TestSubmitServerErrorAfterCommitReportsEffectiveRequestID(t *testing.T) {
 		response.StatusCode = http.StatusBadGateway
 		return nil
 	}
-	server := httptest.NewServer(proxy)
+	server := localtest.NewServer(t, proxy)
 	defer server.Close()
 	serverArgs := []string{"--endpoint", server.URL, "--token-file", h.tokenPath}
 	var out, diagnostic bytes.Buffer
@@ -796,9 +801,9 @@ func assertOldDaemonRejectsInvalidReview(t *testing.T, h *cliResultHarness, resu
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) }}
+	proxy := &httputil.ReverseProxy{Transport: localtest.Daemon(t, h.endpoint).HTTPClient(5 * time.Second).Transport, Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) }}
 	probes, writingPosts := 0, 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reviews/receipt") {
 			probes++
 			w.Header().Set("Content-Type", "application/json")
@@ -1198,7 +1203,7 @@ func TestSelectedResultUsesSingleEntryPagesWithinResponseLimit(t *testing.T) {
 	target := store.TaskResult{ID: uuid.NewV4().String(), TaskID: uuid.NewV4().String(), Repo: "/tmp/result/.git",
 		Base: strings.Repeat("1", 40), Head: strings.Repeat("a", 40), Summary: "selected", CreatedAt: "2026-11-20T12:00:00Z"}
 	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		if r.URL.Query().Get("limit") != "1" {
 			w.WriteHeader(http.StatusOK)

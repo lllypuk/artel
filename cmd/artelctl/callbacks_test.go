@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +12,8 @@ import (
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
@@ -189,7 +190,7 @@ func setupCLIMultiClientEnv(t *testing.T) cliMultiClientEnv {
 	srvCtx, srvCancel := context.WithCancel(t.Context())
 	t.Cleanup(srvCancel)
 	var handler http.Handler
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 	}))
 	handler = api.Protect(token, srv.Listener.Addr().String(), api.New(srvCtx, s))

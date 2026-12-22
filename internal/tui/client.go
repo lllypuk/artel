@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 	"uuid"
@@ -72,28 +71,15 @@ type Client struct {
 }
 
 // NewClient constructs a validated read-only HTTP client for a loopback arteld.
-func NewClient(endpoint, token string) (*Client, error) {
-	if err := local.Endpoint(endpoint); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(token) == "" {
-		return nil, errors.New("owner credential required")
-	}
-	evClient, err := requestevents.NewClient(endpoint, token)
+func NewClient(connection local.DaemonConnection, token string) (*Client, error) {
+	evClient, err := requestevents.NewClient(connection, token)
 	if err != nil {
 		return nil, err
 	}
-	transport := &http.Transport{Proxy: nil}
 	return &Client{
-		endpoint: endpoint,
-		token:    token,
-		http: &http.Client{
-			Transport: transport,
-			Timeout:   httpRequestTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		endpoint:              connection.Endpoint(),
+		token:                 token,
+		http:                  connection.HTTPClient(httpRequestTimeout),
 		events:                evClient,
 		decisionPageAfter:     make(map[string]int64),
 		decisionScanAfter:     make(map[string]int64),
@@ -128,9 +114,7 @@ func (c *Client) Close() {
 		return
 	}
 	if c.http != nil {
-		if tr, ok := c.http.Transport.(*http.Transport); ok {
-			tr.CloseIdleConnections()
-		}
+		c.http.CloseIdleConnections()
 	}
 	if c.events != nil {
 		c.events.Close()

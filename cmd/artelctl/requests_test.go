@@ -12,6 +12,8 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -215,9 +217,9 @@ func newCLIReviewHarness(t *testing.T) *cliReviewHarness {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 	}))
-	srv.Start()
+	localtest.Start(t, srv)
 	t.Cleanup(srv.Close)
-	handler = api.Protect(ownerToken, strings.TrimPrefix(srv.URL, "http://"), api.New(t.Context(), s, api.WithRequestWorkspaces(ws)))
+	handler = api.Protect(ownerToken, strings.TrimPrefix(srv.URL, "https://"), api.New(t.Context(), s, api.WithRequestWorkspaces(ws)))
 
 	mode := domain.ReviewModeRevmux
 	projName := "CLI Review"

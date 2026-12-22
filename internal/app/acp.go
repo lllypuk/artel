@@ -25,12 +25,15 @@ type ACPWorkers struct {
 	Database             *store.Store
 	Paths                local.Paths
 	OwnerToken, Endpoint string
+	Daemon               *local.DaemonRecord
 	// CleanupLock optionally supplies an already-acquired ACP cleanup lock
 	// after startup reconciliation; Run acquires, recovers, and closes its own
 	// lock only when CleanupLock is nil.
 	CleanupLock    *os.File
 	Workspaces     *RequestWorkspaces
 	BackgroundWork BackgroundWorkRunner
+	// CheckAdmission fences new claims and launches when daemon ownership is lost.
+	CheckAdmission func() error
 }
 
 // ServicedCoordinatorProjectsFromACP returns the set of project IDs that have a
@@ -118,7 +121,9 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	}
 	bg := w.BackgroundWork
 	if bg == nil {
-		bg = NewBackgroundOperations(WithEpicResearch(NewEpicResearchQueueHandler(w.Database, w.Paths, instance, w.Config)))
+		research := NewEpicResearchQueueHandler(w.Database, w.Paths, instance, w.Config)
+		research.CheckAdmission = w.CheckAdmission
+		bg = NewBackgroundOperations(WithEpicResearch(research))
 	}
 	workers, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -219,7 +224,7 @@ func (w *ACPWorkers) projectSlot(
 		bg.ApplyClaimOptions(&claimOpts)
 	}
 	for ctx.Err() == nil {
-		work, err := w.Database.ClaimProjectWork(ctx, id, claimOpts)
+		work, err := w.claimProjectWork(ctx, id, claimOpts)
 		if err != nil {
 			return err
 		}
@@ -243,41 +248,67 @@ func (w *ACPWorkers) projectSlot(
 			if bg == nil {
 				return fmt.Errorf("%w: %s", ErrUnsupportedBackgroundWork, work.BackgroundKind())
 			}
+			if err = w.checkAdmission(); err != nil {
+				return err
+			}
 			if err = bg.Run(ctx, p, work, lock, workspaces); err != nil {
 				return err
 			}
 			signalSlotWake(wake)
 			continue
 		}
-		a := work.Assignment
-		profile := p.Developer
-		if a.Participant == domain.Coordinator {
-			profile = p.Coordinator
-		}
-		turnCtx, cancel := context.WithTimeout(ctx, time.Duration(w.Config.TurnTimeoutSeconds)*time.Second)
-		reason, obs, releaseKey, releaseMeta, err := w.turn(turnCtx, instance, a, profile, lock, workspaces)
-		cancel()
-		// On daemon shutdown leave the exact durable phase for startup reconciliation.
-		if ctx.Err() != nil {
-			return nil
-		}
-		if errors.Is(err, store.ErrACPNoLongerReady) {
-			// Release only after runACP has returned with confirmed adapter/descendant cleanup.
-			if err = w.Database.ReleaseACPSetup(ctx, a, releaseKey, releaseMeta); err != nil {
-				return err
-			}
-			signalSlotWake(wake)
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if err = w.Database.FinishACPWithObservation(ctx, a, reason, obs); err != nil {
+		if err = w.runAssignmentTurn(ctx, instance, work.Assignment, p, lock, workspaces); err != nil {
 			return err
 		}
 		signalSlotWake(wake)
 	}
 	return nil
+}
+
+func (w *ACPWorkers) runAssignmentTurn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Project, lock *os.File, workspaces *RequestWorkspaces) error {
+	profile := p.Developer
+	if a.Participant == domain.Coordinator {
+		profile = p.Coordinator
+	}
+	turnCtx, cancel := context.WithTimeout(ctx, time.Duration(w.Config.TurnTimeoutSeconds)*time.Second)
+	reason, obs, releaseKey, releaseMeta, err := w.turn(turnCtx, instance, a, profile, lock, workspaces)
+	cancel()
+	// On daemon shutdown leave the exact durable phase for startup reconciliation.
+	if ctx.Err() != nil {
+		return nil
+	}
+	if errors.Is(err, store.ErrACPNoLongerReady) {
+		if err = w.checkAdmission(); err != nil {
+			return err
+		}
+		// Release only after runACP has returned with confirmed adapter/descendant cleanup.
+		return w.Database.ReleaseACPSetup(ctx, a, releaseKey, releaseMeta)
+	}
+	if err != nil {
+		return err
+	}
+	if err = w.checkAdmission(); err != nil {
+		return err
+	}
+	return w.Database.FinishACPWithObservation(ctx, a, reason, obs)
+}
+
+func (w *ACPWorkers) checkAdmission() error {
+	if w.CheckAdmission == nil {
+		return nil
+	}
+	return w.CheckAdmission()
+}
+
+func (w *ACPWorkers) claimProjectWork(ctx context.Context, id string, opts store.ProjectWorkClaimOptions) (*store.ClaimedProjectWork, error) {
+	if err := w.checkAdmission(); err != nil {
+		return nil, err
+	}
+	work, err := w.Database.ClaimProjectWork(ctx, id, opts)
+	if err == nil && work != nil {
+		err = w.checkAdmission()
+	}
+	return work, err
 }
 
 func within(root, path string) bool {
@@ -432,6 +463,25 @@ func bufferACPActivity(ctx context.Context, write func(context.Context, observed
 	}
 }
 
+func (w *ACPWorkers) publishAssignmentGrant(instance string, a *store.ACPAssignment) (string, func(), string, error) {
+	if err := w.checkAdmission(); err != nil {
+		return "", nil, "", err
+	}
+	file := filepath.Join(w.grantDirectory(instance), a.Claim+".grant")
+	credential := NewClaimCredential(w.OwnerToken, instance, a.RequestID, a.Participant, a.Claim)
+	credential.Daemon = w.Daemon
+	grant, err := json.Marshal(credential)
+	if err != nil || local.WritePrivateFile(file, grant, false) != nil {
+		return "", nil, "could not publish assignment credential", nil
+	}
+	cleanup := func() { _ = os.Remove(file) }
+	if err = w.checkAdmission(); err != nil {
+		cleanup()
+		return "", nil, "", err
+	}
+	return file, cleanup, "", nil
+}
+
 func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssignment, p acp.Profile, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, string, store.ACPTurnStart, error) {
 	key := p.Key(a.Workspace)
 	if pendingMissingModelProfileMismatch(a, key) {
@@ -463,12 +513,14 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 	if blockReason != "" {
 		return blockReason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, "", store.ACPTurnStart{}, nil
 	}
-	file := filepath.Join(w.grantDirectory(instance), a.Claim+".grant")
-	defer func() { _ = os.Remove(file) }()
-	grant, err := json.Marshal(NewClaimCredential(w.OwnerToken, instance, a.RequestID, a.Participant, a.Claim))
-	if err != nil || local.WritePrivateFile(file, grant, false) != nil {
-		return "could not publish assignment credential", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
+	file, cleanupGrant, publishReason, err := w.publishAssignmentGrant(instance, a)
+	if err != nil {
+		return "", store.ACPTurnFinish{}, "", store.ACPTurnStart{}, err
 	}
+	if publishReason != "" {
+		return publishReason, store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
+	}
+	defer cleanupGrant()
 	var persistErr error
 	var startMeta store.ACPTurnStart
 	var observe func(domain.ACPActivity)
@@ -476,6 +528,10 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 	defer cancelActivity()
 	turn := acp.Turn{Profile: p, CleanupLock: lock, Workspace: verified.Binding.WorktreePath, Endpoint: w.Endpoint, Artelctl: w.Config.Artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: turnPreviousSession(a, key, planningSkill), Prompt: assignmentPromptWithPlanningSkill(a, w.Config.Artelctl, w.Endpoint, file, planningSkill),
 		BeforePrompt: func(s string, info acp.SessionInfo) error {
+			if err := w.checkAdmission(); err != nil {
+				persistErr = err
+				return err
+			}
 			reused := info.SessionReused
 			startMeta = store.ACPTurnStart{
 				Adapter:        info.Adapter,

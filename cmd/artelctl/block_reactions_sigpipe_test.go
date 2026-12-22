@@ -19,6 +19,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/blockreactions"
@@ -131,7 +133,7 @@ func newStartBarrierServer(t *testing.T, s *store.Store, ownerToken string) (srv
 	var barrierUsed atomic.Bool
 	var baseHandler http.Handler
 
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv = localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/acp/v1/block-reaction-bindings/") &&
 			strings.HasSuffix(r.URL.Path, "/start") && barrierUsed.CompareAndSwap(false, true) {
 			rec := httptest.NewRecorder()
@@ -214,7 +216,7 @@ func setupSigpipePreAckedReaction(t *testing.T, endpoint, ownerTokenPath, reqID,
 	if err != nil {
 		t.Fatal(err)
 	}
-	scopedClient, err := blockreactions.NewScopedClient(endpoint, binding.ID, bindingToken)
+	scopedClient, err := blockreactions.NewScopedClient(localtest.Daemon(t, endpoint), binding.ID, bindingToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +265,7 @@ func TestBlockReactionsCLIAgentStdoutPipeReleasesAttempt(t *testing.T) {
 	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
 	binary := filepath.Join(t.TempDir(), "artelctl")
 	// #nosec G204 -- Builds only this package into a test-owned temporary path, without a shell.
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+filepath.Dir(binary), "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build artelctl: %v: %s", err, out)
 	}
 
@@ -314,11 +316,12 @@ func checkStdoutPipeRelease(t *testing.T, binary string, full bool) {
 	t.Cleanup(func() { _ = s.Close() })
 
 	srv, startCommitted, pipeReady := newStartBarrierServer(t, s, ownerToken)
+	localtest.Publish(t, srv, local.OwnerDirectory(filepath.Dir(binary)))
 	reqID := seedSigpipeBlockedRequest(t, s, srv.URL, ownerTokenPath)
 	bindingTokenPath := filepath.Join(privDir, "sigpipe.token")
 	binding, rx := setupSigpipePreAckedReaction(t, srv.URL, ownerTokenPath, reqID, bindingTokenPath)
 
-	ownerClient, err := blockreactions.NewOwnerClient(srv.URL, ownerToken)
+	ownerClient, err := blockreactions.NewOwnerClient(localtest.Daemon(t, srv.URL), ownerToken)
 	if err != nil {
 		t.Fatal(err)
 	}

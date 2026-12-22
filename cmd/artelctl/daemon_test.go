@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
 )
 
 // Use a real isolated daemon, not a production listener or a mock JSON response.
@@ -20,7 +23,7 @@ func TestCLIWithTemporaryDaemon(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "arteld")
 	// #nosec G204 -- Fixed Go build command; output is a test-private temporary path.
-	build := exec.CommandContext(ctx, "go", "build", "-o", binary, "../arteld")
+	build := exec.CommandContext(ctx, "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+dir+" -X main.legacyAddress=127.0.0.1:0", "-o", binary, "../arteld")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, out)
 	}
@@ -47,6 +50,7 @@ func TestCLIWithTemporaryDaemon(t *testing.T) {
 		t.Fatal("daemon failed to announce address")
 	}
 	address := strings.TrimPrefix(scanner.Text(), "arteld: listening ")
+	localtest.RegisterDirectory(t, "https://"+address, local.OwnerDirectory(dir))
 	for _, cmd := range []string{"status", "snapshot"} {
 		var out, diagnostic bytes.Buffer
 		code := run([]string{cmd, "--json", "--endpoint", "http://" + address, "--token-file", token}, &out, &diagnostic)

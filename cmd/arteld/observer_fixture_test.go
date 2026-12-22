@@ -20,7 +20,7 @@ func daemonObserverRequest(t *testing.T, ctx context.Context, address string, ow
 		if body != nil {
 			data, _ = json.Marshal(body)
 		}
-		endpoint := "http://" + address
+		endpoint := "https://" + address
 		client := ownerClient
 		if observer {
 			endpoint = "http://artel-observer"

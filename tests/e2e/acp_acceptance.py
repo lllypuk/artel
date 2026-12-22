@@ -1,7 +1,6 @@
 """Submit work through the owner CLI to a real daemon and deterministic ACP adapters."""
 from contextlib import contextmanager
 from datetime import datetime
-import http.client
 import json
 import os
 from pathlib import Path
@@ -17,8 +16,10 @@ import threading
 import time
 import uuid
 
+from verified_tls import VerifiedHTTPSConnection, daemon_record, fixture_tls
+
 ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / "build/bin"
+BIN = Path(os.environ["ARTEL_TEST_BIN_DIR"])
 AGENT = ROOT / "internal/acp/testdata/agent.py"
 
 
@@ -73,7 +74,7 @@ class Acceptance:
                 line = process.stdout.readline().strip()
                 match = re.fullmatch(r"arteld: listening (127\.0\.0\.1:[0-9]+)", line)
                 assert match, line
-                self.endpoint = "http://" + match[1]
+                self.endpoint = "https://" + match[1]
                 yield process
             finally:
                 if process.poll() is None:
@@ -85,7 +86,7 @@ class Acceptance:
                         raise
 
     def owner_http(self, method, path, body):
-        conn = http.client.HTTPConnection(self.endpoint.removeprefix("http://"), timeout=5)
+        conn = VerifiedHTTPSConnection(self.endpoint.removeprefix("https://"), timeout=5)
         try:
             conn.request(method, path, json.dumps(body),
                          {"Authorization": "Bearer " + self.token.read_text().strip(),
@@ -921,7 +922,27 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         assert str(self.root) not in deg_notices[0]["text"] and self.token.read_text().strip() not in deg_notices[0]["text"]
         assert len(self.revmux_calls(deg_req)) == 2
         assert self.revmux_exec_log.exists() and self.revmux_exec_log.read_text(encoding="utf-8").strip() != ""
-        return clean_req
+        return clean_req, dev_cred
+
+    def verify_manual_grants_after_restart(self, request_id, grant_path):
+        old_grant = json.loads(grant_path.read_text())
+        previous = old_grant.pop("daemon")
+        host, port = self.endpoint.removeprefix("https://").split(":")
+        current = daemon_record(host, int(port))
+        assert previous["database_instance_id"] == current["database_instance_id"]
+        assert previous["certificate_sha256"] != current["certificate_sha256"]
+        legacy_path = self.root / "private/legacy-manual.grant"
+        legacy_path.write_text(json.dumps(old_grant))
+        agent_env = dict(self.env, HOME=str(self.root / "developer"),
+                         ARTEL_ENDPOINT="http://example.invalid:7331",
+                         ARTEL_TOKEN_FILE=str(self.root / "private/nonexistent.token"))
+        for path in (grant_path, legacy_path):
+            for address in ([], ["--endpoint", "http://" + host + ":" + port]):
+                output = subprocess.check_output(
+                    [BIN / "artelctl", "requests", "show", "--agent-file", path, *address],
+                    env=agent_env, text=True, timeout=5,
+                )
+                assert json.loads(output)["id"] == request_id
 
     def verify_closed_visibility_after_project_upgrade(self, clean_req):
         # Closed coordinator-mode requests keep review_required=false even after switching project to revmux.
@@ -1490,7 +1511,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
 
     def _run_with_dropped_response(self, command, *args):
         """Forward one owner CLI POST to arteld, assert 200 committed, then drop the socket."""
-        target_host, target_port_s = self.endpoint.removeprefix("http://").split(":")
+        target_host, target_port_s = self.endpoint.removeprefix("https://").split(":")
         target_port = int(target_port_s)
         committed = {}
 
@@ -1499,10 +1520,12 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
         srv.bind(("127.0.0.1", 0))
         proxy_port = srv.getsockname()[1]
         srv.listen(1)
+        tls = fixture_tls(srv, (target_host, target_port))
 
         def forward_and_drop():
             try:
                 client, _ = srv.accept()
+                client = tls.wrap_socket(client, server_side=True)
                 try:
                     raw = b""
                     while b"\r\n\r\n" not in raw:
@@ -1526,7 +1549,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
                             break
                         rest += chunk
                     headers["Host"] = f"{target_host}:{target_port}"
-                    conn = http.client.HTTPConnection(target_host, target_port, timeout=15)
+                    conn = VerifiedHTTPSConnection(target_host, target_port, timeout=15)
                     try:
                         conn.request(method, req_path, rest[:cl], headers)
                         resp = conn.getresponse()
@@ -1542,7 +1565,7 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
 
         t = threading.Thread(target=forward_and_drop, daemon=True)
         t.start()
-        res = self.epic_cli_raw(command, *args, endpoint=f"http://127.0.0.1:{proxy_port}")
+        res = self.epic_cli_raw(command, *args, endpoint=f"https://127.0.0.1:{proxy_port}")
         t.join(timeout=15)
         assert not t.is_alive(), "drop proxy thread hung"
         assert committed.get("status") == 200, committed
@@ -1879,8 +1902,9 @@ raise AssertionError(f"unexpected review goal: {{goal}}")
             loss = self.finish_worktree_interleaving_and_trigger_loss(state)
         with self.daemon():
             self.verify_after_loss_restart(state, loss)
-            clean_req = self.verify_revmux_reviews()
+            clean_req, manual_grant = self.verify_revmux_reviews()
         with self.daemon(configured=False):
+            self.verify_manual_grants_after_restart(clean_req, manual_grant)
             self.verify_closed_visibility_after_project_upgrade(clean_req)
         self.verify_setup_recovery()
         self.verify_parallel_project_requests()

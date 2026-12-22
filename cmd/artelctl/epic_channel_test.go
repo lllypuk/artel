@@ -10,6 +10,8 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -66,9 +68,9 @@ func (e *epicCLIEnv) startDaemon() {
 		e.t.Fatal(err)
 	}
 	mux := api.New(e.t.Context(), s)
-	srv := httptest.NewServer(api.Protect(e.ownerToken, "", mux))
+	srv := localtest.NewServer(e.t, api.Protect(e.ownerToken, "", mux))
 	// Re-wrap with exact listening host so api.Protect validates r.Host identically to arteld.
-	host := strings.TrimPrefix(srv.URL, "http://")
+	host := strings.TrimPrefix(srv.URL, "https://")
 	srv.Config.Handler = api.Protect(e.ownerToken, host, mux)
 	e.store = s
 	e.server = srv
@@ -190,6 +192,8 @@ func (e *epicCLIEnv) claimGrantFile(projectID, requestID, participant, session, 
 		e.t.Fatal(err)
 	}
 	grant := app.NewClaimCredential(e.ownerToken, instance, requestID, participant, target.Claim)
+	record := localtest.Record(e.t, e.server)
+	grant.Daemon = &record
 	data, err := json.Marshal(grant)
 	if err != nil {
 		e.t.Fatal(err)
@@ -199,6 +203,31 @@ func (e *epicCLIEnv) claimGrantFile(projectID, requestID, participant, session, 
 		e.t.Fatal(err)
 	}
 	return target, path
+}
+
+// Update only the fixture's public TLS record to exercise stale-claim
+// rejection by the daemon independently of its new listener identity.
+func (e *epicCLIEnv) rebindStaleGrant(path string) string {
+	e.t.Helper()
+	data, err := local.ReadPrivateFile(path)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var grant app.RequestCredential
+	if err := json.Unmarshal(data, &grant); err != nil {
+		e.t.Fatal(err)
+	}
+	record := localtest.Record(e.t, e.server)
+	grant.Daemon = &record
+	data, err = json.Marshal(grant)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	path += ".stale"
+	if err := local.WritePrivateFile(path, data, false); err != nil {
+		e.t.Fatal(err)
+	}
+	return path
 }
 
 func mustUnmarshalJSON[T any](t *testing.T, raw string) T {
@@ -379,7 +408,7 @@ func TestRequestsEpicChannelCLIAndRestart(t *testing.T) {
 	}
 	env.restartDaemon()
 
-	assertEpicCLIAfterRestart(t, env, proj1.ID, reqA, reqB, cardB, grantA, pubKey1, msg1Raw)
+	assertEpicCLIAfterRestart(t, env, proj1.ID, reqA, reqB, cardB, env.rebindStaleGrant(grantA), pubKey1, msg1Raw)
 }
 
 func TestRequestsEpicChannelHelp(t *testing.T) {

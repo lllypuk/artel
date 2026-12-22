@@ -126,7 +126,7 @@ func runRequestsDeliveryPolicy(args []string, out, errOut io.Writer) int {
 func newDeliveryPolicyFlagSet(prefix string, opts *deliveryPolicyCLIOptions, usageDesc string) *flag.FlagSet {
 	fs := flag.NewFlagSet(prefix, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
+	fs.StringVar(&opts.endpoint, "endpoint", "", "local daemon URL")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
 	_ = fs.Bool("json", false, "JSON output (always enabled)")
 	fs.Usage = func() {
@@ -151,7 +151,7 @@ func parseDeliveryPolicyFlags(fs *flag.FlagSet, args []string, opts *deliveryPol
 			opts.hasExpectedVer = true
 		}
 	})
-	if local.Endpoint(opts.endpoint) != nil {
+	if hasEmptyEndpointFlag(fs) || local.Endpoint(opts.endpoint) != nil {
 		return false, "invalid loopback endpoint"
 	}
 	return false, ""

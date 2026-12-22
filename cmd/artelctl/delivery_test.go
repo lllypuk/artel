@@ -18,6 +18,8 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
@@ -75,7 +77,7 @@ func newDeliveryHarness(t *testing.T) *deliveryHarness {
 	h.version = bound.Version
 	handler := api.New(t.Context(), s)
 	h.handler = handler
-	h.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h.server = localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+ownerToken {
 			w.WriteHeader(401)
 			return

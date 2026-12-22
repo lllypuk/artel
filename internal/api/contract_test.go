@@ -66,7 +66,7 @@ func TestOpenAPIValid(t *testing.T) {
 func checkContract(t *testing.T, r *http.Request, w *httptest.ResponseRecorder) {
 	t.Helper()
 	r = r.Clone(r.Context())
-	r.URL.Scheme = "http"
+	r.URL.Scheme = "https"
 	r.URL.Host = "127.0.0.1:7331"
 	r.Host = r.URL.Host
 	router, err := legacy.NewRouter(contract(t))

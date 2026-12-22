@@ -27,11 +27,16 @@ and CLI and execute the marked examples below against private temporary paths.
 ## GitLab CI
 
 A single job runs for merge requests and pushes to `main`. When `main` is the
-source of an open MR, its push is checked by the MR pipeline. The job checks
-formatting, Python tests and documentation links, and runs the standard-library
-Go tests in `internal/domain` and `internal/local` with `GOPROXY=off`. Run the same
-checks with `bash scripts/gitlab-check` using Go 1.27.5, Python 3, Git and make.
-The documentation CLI smoke runs as part of the full local checks.
+source of an open MR, its push is checked by the MR pipeline. Before running
+`bash scripts/gitlab-check`, the job runs `go mod download golang.org/x/sys` to
+fetch only the pinned `v0.51.0` dependency declared in `go.mod`/`go.sum`.
+`bash scripts/gitlab-check` then runs offline with `GOPROXY=off`, checking
+formatting, Python tests and documentation links, and running the Go tests in
+`internal/domain` and `internal/local`. To run the same checks locally with Go
+1.27.5, Python 3, Git and make from an empty module cache, prepare the pinned
+dependency with `go mod download golang.org/x/sys` before running
+`bash scripts/gitlab-check`. The documentation CLI smoke runs as part of the
+full local checks.
 
 ## Local verification before a GitLab MR
 
@@ -82,10 +87,52 @@ enqueueing (with zero attempts created and manual `propose` remaining usable),
 while on supported Linux hosts it verifies the full live-Landlock coordinator
 research e2e journey.
 
+## Single local daemon and upgrades
+
+A normal Linux build reserves one daemon per OS user. Changing `--listen`,
+`--data-dir`, `--token-file`, HOME or XDG paths does not change that scope.
+`arteld` also holds `daemon.lock` in its data directory for the lifetime of the
+database and workers. A second launch reports a conflict. Use the existing
+instance if it is the one you intended to use. Closing a CLI or TUI leaves
+the daemon running.
+
+The private directory `/tmp/artel-owner-<UID>` holds the owner lock and the last
+published `instance.json` with the loopback address, database UUID, discovery
+protocol version and certificate fingerprint. A restart preserves the database
+UUID and generates a new certificate. The record can outlive a stopped or
+crashed daemon. Artel clients verify the certificate, database identity and
+protocol version before sending HTTP data. Use the discovered address or select
+it with `--endpoint`. A legacy `http://127.0.0.1:PORT` flag still selects the
+same loopback address, and the connection uses HTTPS. A long-lived client
+reconnects to a restarted daemon at the same address when discovery confirms
+the same database.
+
+ACP grants carry the daemon identity, so isolated role homes have no dependency
+on the owner's token or configuration. Previously issued manual grants and
+existing scoped binding tokens work with the same database and owner token
+after the upgrade when the client can use the owner's local discovery.
+Issue a fresh manual grant for use without access to discovery. The Pi
+observer and delivery connection continues over its private Unix socket.
+
+For upgrades from a binary without the owner lock, startup checks the selected
+data directory, the XDG and home-relative default data directories when present,
+the selected address, and `127.0.0.1:7331`. A legacy daemon started with an
+unrelated custom port and data directory can be outside those checks. Before
+upgrading, identify the previous process and its original arguments, stop it
+manually, preserve its data and credential paths, and start the updated pair
+with those paths once the old process has exited. Upgrade `arteld`,
+`artelctl`, `arteltui` and the CLI selected by ACP profiles together. Keep the
+original binaries and a backup of the stopped daemon's data and credential
+paths until you have checked `artelctl status --json`, `snapshot --json`
+and your bindings on the updated pair. The operating system releases the
+locks when the process exits. Leave the lock files in place.
+
 ## Isolated CLI example
 
-Build with `make build`. To try a disposable instance, set these variables in a
-shell (not in a shared or production directory):
+Build with `make build`. To try a disposable instance, use an account without
+an active daemon, or start a fixture shell with `./scripts/with-test-binaries sh`.
+The fixture shell builds temporary binaries with their own lock scope and
+deletes them when the shell exits. Set these variables in the daemon shell.
 
 ```sh
 ARTEL_TMP=$(mktemp -d)
@@ -94,7 +141,7 @@ export ARTEL_TMP
 export HOME="$ARTEL_TMP/home"
 export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
 mkdir -m 700 "$HOME"
-export ARTELD="$PWD/build/bin/arteld" ARTELCTL="$PWD/build/bin/artelctl"
+export ARTELD="${ARTEL_TEST_BIN_DIR:-$PWD/build/bin}/arteld" ARTELCTL="${ARTEL_TEST_BIN_DIR:-$PWD/build/bin}/artelctl"
 export ARTEL_DATA="$ARTEL_TMP/data" ARTEL_TOKEN="$ARTEL_TMP/private/owner.token"
 printf 'ARTEL_TMP=%s\n' "$ARTEL_TMP"
 ```
@@ -103,8 +150,9 @@ Run the first command below in Shell 1. It stays in the foreground and prints
 `arteld: listening 127.0.0.1:PORT` without the credential. In Shell 2 (the owner
 CLI shell), set `ARTEL_TMP` to the exact printed directory path (do not run
 `mktemp -d` again), export the same derived variables plus
-`ARTEL_ENDPOINT=http://127.0.0.1:PORT` using the reported port, and run the two
-CLI commands. The test harness supplies these variables and captures the actual
+`ARTEL_ENDPOINT=https://127.0.0.1:PORT` using the reported port, and run the two
+CLI commands. If you started a fixture shell, copy its `ARTEL_TEST_BIN_DIR`
+value into Shell 2 before setting the binary paths. The test harness supplies these variables and captures the actual
 ephemeral port automatically.
 
 <!-- smoke:temporary-cli -->
@@ -137,15 +185,15 @@ Start the isolated daemon in **Shell 1** from the [isolated CLI example](#isolat
 "$ARTELD" --data-dir "$ARTEL_DATA" --token-file "$ARTEL_TOKEN" --listen 127.0.0.1:0
 ```
 
-In **Shell 2** (the owner CLI shell, from the repository root), set `ARTEL_TMP` to the **exact** absolute path printed by Shell 1 (never run `mktemp -d` a second time), derive the shared paths from it, and set `ARTEL_ENDPOINT=http://127.0.0.1:PORT` from Shell 1's `arteld: listening ...` line and `REPO` to an absolute path to a trusted local Git repository that already has a committed `HEAD` and local commit identity configured (an unborn repository or non-Git directory fails readiness and blocks request worktree preparation):
+In **Shell 2** (the owner CLI shell, from the repository root), set `ARTEL_TMP` to the **exact** absolute path printed by Shell 1 (never run `mktemp -d` a second time), copy `ARTEL_TEST_BIN_DIR` if Shell 1 started a fixture shell with `./scripts/with-test-binaries sh`, derive the shared paths from it, and set `ARTEL_ENDPOINT=https://127.0.0.1:PORT` from Shell 1's `arteld: listening ...` line and `REPO` to an absolute path to a trusted local Git repository that already has a committed `HEAD` and local commit identity configured (an unborn repository or non-Git directory fails readiness and blocks request worktree preparation):
 
 ```sh
 # Shell 2 (owner CLI shell — reuse the exact ARTEL_TMP printed by Shell 1)
 export ARTEL_TMP="<EXACT_ARTEL_TMP_FROM_SHELL_1>"
-export ARTELCTL="$PWD/build/bin/artelctl"
+export ARTELCTL="${ARTEL_TEST_BIN_DIR:-$PWD/build/bin}/artelctl"
 export ARTEL_TOKEN="$ARTEL_TMP/private/owner.token"
 export ACP_CONFIG="$ARTEL_TMP/private/acp.json"
-export ARTEL_ENDPOINT="http://127.0.0.1:<PORT>"
+export ARTEL_ENDPOINT="https://127.0.0.1:<PORT>"
 export REPO="/absolute/path/to/your/local-git-repo"
 ```
 
@@ -928,7 +976,7 @@ When a notification is reported in `delivering` by another receiver or prior run
 
 Open the initiating Codex dialogue on the same App Server that the receiver will use. For example, connect the TUI with `codex --remote "unix://$CODEX_SOCKET"` and pass that socket to `artelctl callbacks receive`. A separate client running with `--no-daemon` can retain exclusive ownership of the thread even between turns. In that case `callbacks check` can read the thread as `notLoaded`, but `thread/resume` reports an active writer. Artel records `session_busy` and defers delivery before starting a turn. Wait for the owning client to release the thread before resuming it on the selected server.
 
-To receive one concise Russian reply in the original dialogue **after** the initiator's turn has finished (for `decision_requested`, `work_blocked`, or `request_completed`) while keeping passive `agterm` `notify_only` alerts without terminal input, use the separate owner-only `artelctl callbacks` commands (`check`, `bind`, `binding`, `unbind`, `receive`, `list`, `show`, `details`, `ack`, `confirm-reply`, `resolve`). All `artelctl callbacks` subcommands and owner-mode `artelctl requests` commands resolve `--endpoint` / `--token-file` from flags or `ARTEL_ENDPOINT` / `ARTEL_TOKEN_FILE` (explicit flags take priority; fallback `http://127.0.0.1:7331` and XDG default), while `--agent-file` and `ARTEL_REQUEST_CREDENTIAL_FILE` stay strictly isolated from owner env defaults, so verbatim commands from the fixed service payload and `callbacks details` target an isolated daemon without leaking paths or secrets into payloads. Client identity and conversation address validation/normalization share one registry across CLI, API/OpenAPI, store, receiver, and recovery (`domain.CallbackClientRegistry` and `callbacks.Registry`, with strict UUIDs preserved for Artel IDs and `codex`); the production registry currently enables only `codex` (a second non-UUID adapter is verified in tests only, while Claude Code and agy remain disabled until their full callback contracts are proven). The `codex` adapter (`--client codex --codex-socket <ABS_UNIX_SOCK>`) uses Codex App Server over Unix WebSocket (`initialize`, `thread/read(includeTurns:false)`, `thread/resume(excludeTurns:true)`, mandatory pre-send attempt/binding freshness re-check via `PreSendGuard`, and `turn/start` without permission overrides), checks support on connect (`callbacks check` exits `3` on any `supported=false`; `callbacks receive` exits `3` immediately on `unsupported_client` and stays running with backoff on temporary unavailability including `-32001` overload), sends only fixed minimal service metadata with canonical IDs, separates `accepted_at` / `processing_confirmed_at` / `replied_at` with timing intervals, persists events before advancing `--cursor-file`, rejects binding revoke/replacement (`409`) while `dispatching` (manual `resolve --action unknown` requires stopping the prior receiver first since it does not close a live socket; changing bindings supersedes unacknowledged `accepted` without auto-resending `unknown` or duplicating `processing`, and rejects `resolve --action accepted` on revoked bindings or obsolete sources so `unknown` stays safely resolvable), and halts auto-retry on `unknown` / `daemon_restart`. Run isolated fake acceptance with `make test-callbacks-e2e`. Full design, closed-pilot runbook, client registry, and Claude Code / agy gaps: [Initiator callback receiver](architecture/20261215-initiator-callback-receiver.md) · [Callback client registry and Claude Code / agy gaps](architecture/20261215-callback-client-adapters.md).
+To receive one concise Russian reply in the original dialogue **after** the initiator's turn has finished (for `decision_requested`, `work_blocked`, or `request_completed`) while keeping passive `agterm` `notify_only` alerts without terminal input, use the separate owner-only `artelctl callbacks` commands (`check`, `bind`, `binding`, `unbind`, `receive`, `list`, `show`, `details`, `ack`, `confirm-reply`, `resolve`). All `artelctl callbacks` subcommands and owner-mode `artelctl requests` commands resolve `--endpoint` / `--token-file` from flags or `ARTEL_ENDPOINT` / `ARTEL_TOKEN_FILE` (explicit flags take priority; fallback to local daemon discovery and the XDG token), while `--agent-file` and `ARTEL_REQUEST_CREDENTIAL_FILE` stay strictly isolated from owner env defaults, so verbatim commands from the fixed service payload and `callbacks details` target an isolated daemon without leaking paths or secrets into payloads. Client identity and conversation address validation/normalization share one registry across CLI, API/OpenAPI, store, receiver, and recovery (`domain.CallbackClientRegistry` and `callbacks.Registry`, with strict UUIDs preserved for Artel IDs and `codex`); the production registry currently enables only `codex` (a second non-UUID adapter is verified in tests only, while Claude Code and agy remain disabled until their full callback contracts are proven). The `codex` adapter (`--client codex --codex-socket <ABS_UNIX_SOCK>`) uses Codex App Server over Unix WebSocket (`initialize`, `thread/read(includeTurns:false)`, `thread/resume(excludeTurns:true)`, mandatory pre-send attempt/binding freshness re-check via `PreSendGuard`, and `turn/start` without permission overrides), checks support on connect (`callbacks check` exits `3` on any `supported=false`; `callbacks receive` exits `3` immediately on `unsupported_client` and stays running with backoff on temporary unavailability including `-32001` overload), sends only fixed minimal service metadata with canonical IDs, separates `accepted_at` / `processing_confirmed_at` / `replied_at` with timing intervals, persists events before advancing `--cursor-file`, rejects binding revoke/replacement (`409`) while `dispatching` (manual `resolve --action unknown` requires stopping the prior receiver first since it does not close a live socket; changing bindings supersedes unacknowledged `accepted` without auto-resending `unknown` or duplicating `processing`, and rejects `resolve --action accepted` on revoked bindings or obsolete sources so `unknown` stays safely resolvable), and halts auto-retry on `unknown` / `daemon_restart`. Run isolated fake acceptance with `make test-callbacks-e2e`. Full design, closed-pilot runbook, client registry, and Claude Code / agy gaps: [Initiator callback receiver](architecture/20261215-initiator-callback-receiver.md) · [Callback client registry and Claude Code / agy gaps](architecture/20261215-callback-client-adapters.md).
 
 ### Terminal-independent block reaction (Epic 4a)
 
@@ -1433,7 +1481,7 @@ confirmed writer config.
 
 Contract: [owner and delivery API](../api/openapi.yaml). The isolated real-Pi /
 daemon / owner HTTP oracle is
-`python3 -B integrations/pi-observer/tests/questions_pty.py`. Both local final
+`./scripts/with-test-binaries python3 -B integrations/pi-observer/tests/questions_pty.py`. Both local final
 gates passed on the previously recorded candidate; those results do not cover
 review fixes, re-review, manual acceptance or a pilot. See
 [owner-questions evidence](experiments/pi-bridge-delivery/owner-questions-evidence.md#task-6-повтор-после-двух-исправлений-в-тестах).
@@ -1482,7 +1530,7 @@ Build with `make build`, which produces `build/bin/arteltui` alongside `arteld` 
 ```
 
 Options and defaults:
-- `--endpoint URL`: numeric IPv4 loopback daemon URL (defaults to `ARTEL_ENDPOINT` or `http://127.0.0.1:7331`).
+- `--endpoint URL`: numeric IPv4 loopback daemon URL (defaults to `ARTEL_ENDPOINT` or local daemon discovery).
 - `--token-file PATH`: private owner token file (defaults to `ARTEL_TOKEN_FILE` or the XDG owner token path). Token contents are never displayed or logged, and any occurrence of the known owner token in untrusted daemon text is redacted (`[СКРЫТО]`) before wrapping or truncation.
 - `--refresh DURATION`: background HTTP refresh cadence between `100ms` and `60s` (default `2s`; live SSE events trigger immediate refreshes when caught up, and periodic polling continues automatically if SSE catch-up is bounded out or disconnected).
 - `--help` / `-h` and `--version` exit `0`; invalid options exit `2`; missing/unsafe credentials or non-TTY execution exit `1` without touching terminal modes.

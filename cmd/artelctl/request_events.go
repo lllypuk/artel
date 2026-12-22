@@ -33,7 +33,7 @@ type requestEventCLIOptions struct {
 func configureRequestEventFlags(command string, opts *requestEventCLIOptions) *flag.FlagSet {
 	fs := flag.NewFlagSet("artelctl requests "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
+	fs.StringVar(&opts.endpoint, "endpoint", "", "local daemon URL")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
 	fs.StringVar(&opts.requestID, "request", "", "request UUID filter")
 	fs.StringVar(&opts.projectID, "project", "", "project UUID filter")
@@ -138,7 +138,11 @@ func newOwnerEventClient(opts requestEventCLIOptions) (*requestevents.Client, er
 	if err != nil {
 		return nil, errors.New("owner credential unavailable or unsafe")
 	}
-	return requestevents.NewClient(opts.endpoint, token)
+	connection, err := discoverDaemon(opts.endpoint)
+	if err != nil {
+		return nil, err
+	}
+	return requestevents.NewClient(connection, token)
 }
 
 func formatRequestEventError(err error) string {

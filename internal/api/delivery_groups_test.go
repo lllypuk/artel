@@ -153,7 +153,7 @@ func newAPIDeliveryGroupEnv(t *testing.T, withTestTarget, withVerifier bool) *ap
 		}
 		opts = append(opts, WithDeliveryGroups(app.NewDeliveryGroupService(s, ws, svcOpts...)))
 	}
-	h := Protect(deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, opts...))
+	h := protectWorkFixture(t, s, deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, opts...))
 
 	body := doAPIRequestWithAuth(t, h, http.MethodPost, "/v1/projects",
 		`{"name":"GroupProj","root_path":"`+repo+`","review_mode":"coordinator"}`,

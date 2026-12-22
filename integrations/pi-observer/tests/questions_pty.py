@@ -35,6 +35,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[3]
 PACKAGE = ROOT / 'integrations/pi-observer'
+sys.path.insert(0, str(ROOT / 'tests/e2e'))
+from verified_tls import daemon_http
 CLI = PACKAGE / 'node_modules/@earendil-works/pi-coding-agent/dist/cli.js'
 
 
@@ -214,11 +216,12 @@ class SpendDropProxy:
 
 
 class Fixture:
-    def __init__(self, root, allow_questions, extension_dir=None, daemon_binary=None, spend_proxy=False):
+    def __init__(self, root, allow_questions, extension_dir=None, daemon_binary=None, spend_proxy=False, old_ctl=None):
         self.root = root
         self.allow_questions = allow_questions
         self.extension_dir = extension_dir
-        self.daemon_binary = daemon_binary or ROOT / 'build/bin/arteld'
+        self.old_ctl = old_ctl
+        self.daemon_binary = daemon_binary or Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'arteld'
         self.spend_proxy = None
         self.use_spend_proxy = spend_proxy
         self.tool_selection = None
@@ -289,7 +292,7 @@ class Fixture:
         line = self.daemon.stdout.readline().decode().strip()
         assert line.startswith('arteld: listening '), (line, self.daemon.poll(),
             self.daemon.stderr.read().decode() if self.daemon.poll() is not None else '')
-        self.endpoint = 'http://' + line.split()[-1]
+        self.endpoint = ('http://' if self.old_ctl else 'https://') + line.split()[-1]
         self.owner = self.token_path.read_text().strip()
         Provider.forbidden.append(self.owner)
 
@@ -298,6 +301,11 @@ class Fixture:
         if body is not None:
             headers.update({'Content-Type': 'application/json',
                             'Idempotency-Key': key or uid()})
+        if self.old_ctl is None:
+            code, payload = daemon_http(self.endpoint, method, path, headers,
+                                        None if body is None else json.dumps(body), timeout=3)
+            assert code == status, (path, code, payload)
+            return payload
         request = urllib.request.Request(self.endpoint + path, method=method, headers=headers,
                                          data=None if body is None else json.dumps(body).encode())
         try:
@@ -408,7 +416,7 @@ class Fixture:
 
     def delivery_args(self):
         record = self.record()
-        args = [str(ROOT / 'build/bin/artelctl'), 'delivery', 'enable', '--id', self.observer_id,
+        args = [str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl'), 'delivery', 'enable', '--id', self.observer_id,
                 '--expected-version', str(record['version']), '--runtime-id', self.runtime,
                 '--project-id', self.project, '--pi-session-id', self.pi_session,
                 '--observer-socket', self.socket, '--output', str(self.delivery_config),
@@ -439,7 +447,7 @@ class Fixture:
 
     def prepare(self, enable=True):
         self.launch()
-        self.run([str(ROOT / 'build/bin/artelctl'), 'observer', 'provision', '--name', 'fictional-questions',
+        self.run([str(self.old_ctl or Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl'), 'observer', 'provision', '--name', 'fictional-questions',
                   '--observer-socket', self.socket, '--output', str(self.root / 'private/observer.json'),
                   '--endpoint', self.endpoint, '--token-file', str(self.token_path)])
         config = json.loads((self.root / 'private/observer.json').read_text())
@@ -538,6 +546,9 @@ def build_base_artifacts(root):
     env['GOTOOLCHAIN'] = 'go1.26.3'
     subprocess.run(['go', 'build', '-o', str(daemon), './cmd/arteld'], cwd=base,
                    env=env, check=True, capture_output=True, timeout=180)
+    ctl = root / 'artelctl-base'
+    subprocess.run(['go', 'build', '-o', str(ctl), './cmd/artelctl'], cwd=base,
+                   env=env, check=True, capture_output=True, timeout=180)
     extension = root / 'base-extension'
     extension.mkdir(mode=0o700)
     esbuild = (PACKAGE / 'node_modules/esbuild/lib/main.js').as_uri()
@@ -548,7 +559,7 @@ await build({{ entryPoints: [{json.dumps(str(base / 'integrations/pi-observer/sr
     subprocess.run([shutil.which('node'), '--input-type=module', '-e', script],
                    check=True, capture_output=True, timeout=60)
     (extension / 'package.json').write_text(json.dumps({'type': 'module'}) + '\n')
-    return daemon, extension
+    return daemon, ctl, extension
 
 
 class OwnerQuestions(unittest.TestCase):
@@ -594,7 +605,7 @@ class OwnerQuestions(unittest.TestCase):
                 fixture.command('HOLD_BUSY while owner revokes')
                 fixture.wait(lambda: Provider.hold_started.is_set(), 'original Pi held busy')
                 fixture.answer(next(row for row in fixture.questions() if row['text'] == 'SECOND_QUESTION'), 'SECOND_ANSWER')
-                fixture.run([str(ROOT / 'build/bin/artelctl'), 'delivery', 'revoke', '--id', fixture.observer_id,
+                fixture.run([str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl'), 'delivery', 'revoke', '--id', fixture.observer_id,
                              '--binding-id', fixture.binding, '--output', str(fixture.delivery_config),
                              '--endpoint', fixture.endpoint, '--token-file', str(fixture.token_path)])
                 revoked = fixture.owner_request('GET', f'/v1/observers/{fixture.observer_id}/delivery/{fixture.binding}')
@@ -770,7 +781,7 @@ class OwnerQuestions(unittest.TestCase):
 
     def test_actual_base_extension_and_old_daemon_compatibility(self):
         with tempfile.TemporaryDirectory(prefix='artel-base-artifacts-') as artifacts:
-            old_daemon, old_extension = build_base_artifacts(Path(artifacts))
+            old_daemon, old_ctl, old_extension = build_base_artifacts(Path(artifacts))
             with tempfile.TemporaryDirectory(prefix='artel-base-writer-') as tmp:
                 fixture = Fixture(Path(tmp), False, extension_dir=old_extension, spend_proxy=True)
                 try:
@@ -785,7 +796,7 @@ class OwnerQuestions(unittest.TestCase):
                         return any(row['text'] == 'PLAIN_BASE_4A' and row['status'] == 'observed' for row in messages)
 
                     fixture.wait(commission_observed, 'actual base extension ordinary 4a receipt')
-                    fixture.run([str(ROOT / 'build/bin/artelctl'), 'delivery', 'revoke', '--id', fixture.observer_id,
+                    fixture.run([str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl'), 'delivery', 'revoke', '--id', fixture.observer_id,
                                  '--binding-id', fixture.binding, '--output', str(fixture.delivery_config),
                                  '--endpoint', fixture.endpoint, '--token-file', str(fixture.token_path)])
                     capable_writer, question_id, answer_id = fixture.enable_base_writer_question_without_publishing()
@@ -806,17 +817,14 @@ class OwnerQuestions(unittest.TestCase):
             self.assertFalse(Path(tmp).exists())
 
             with tempfile.TemporaryDirectory(prefix='artel-old-daemon-') as tmp:
-                fixture = Fixture(Path(tmp), True, daemon_binary=old_daemon)
+                fixture = Fixture(Path(tmp), True, daemon_binary=old_daemon, old_ctl=old_ctl)
                 try:
                     fixture.prepare(enable=False)
                     child = fixture.spawn(fixture.delivery_args(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     out, err = child.communicate(timeout=20)
                     self.assertNotEqual(child.returncode, 0, (out, err))
                     self.assertFalse(fixture.delivery_config.exists())
-                    binding_dirs = list((fixture.root / 'private/delivery').iterdir())
-                    self.assertEqual(len(binding_dirs), 1)
-                    fixture.owner_request('GET', f"/v1/observers/{fixture.observer_id}/delivery/{binding_dirs[0].name}",
-                                          status=404)
+                    self.assertFalse((fixture.root / 'private/delivery').exists())
                     fixture.quit_pi()
                 finally:
                     fixture.close()
@@ -848,7 +856,7 @@ class OwnerQuestions(unittest.TestCase):
                 branch_to(before)
                 self.assertEqual(fixture.manual_turn('Fictional turn after restoring ungranted branch'), active_tools)
 
-                fixture.run([str(ROOT / 'build/bin/artelctl'), 'delivery', 'revoke', '--id', fixture.observer_id,
+                fixture.run([str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl'), 'delivery', 'revoke', '--id', fixture.observer_id,
                              '--binding-id', fixture.binding, '--output', str(fixture.delivery_config),
                              '--endpoint', fixture.endpoint, '--token-file', str(fixture.token_path)])
                 fixture.wait(lambda: b'delivery stopped' in fixture.output, 'writer noticed revocation')
@@ -867,7 +875,7 @@ class OwnerQuestions(unittest.TestCase):
                 fixture.tool_selection = f'{owner_tool},{marker}'
                 fixture.prepare()
                 self.assertEqual(fixture.manual_turn('Fictional turn with attached writer'), {owner_tool})
-                fixture.run([str(ROOT / 'build/bin/artelctl'), 'delivery', 'revoke', '--id', fixture.observer_id,
+                fixture.run([str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl'), 'delivery', 'revoke', '--id', fixture.observer_id,
                              '--binding-id', fixture.binding, '--output', str(fixture.delivery_config),
                              '--endpoint', fixture.endpoint, '--token-file', str(fixture.token_path)])
                 fixture.wait(lambda: b'delivery stopped' in fixture.output, 'writer noticed revocation')

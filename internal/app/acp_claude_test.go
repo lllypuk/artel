@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -433,22 +432,20 @@ func setupMixedClaudeEnv(t *testing.T, cli string, reviewMode domain.ReviewMode,
 	workspaces.SetReviewPolicies(app.ReviewPoliciesFromACP(parsedCfg))
 	readiness := app.NewProjectReadiness(s, paths, instance, true, parsedCfg)
 
-	server := httptest.NewUnstartedServer(nil)
-	server.Config.Handler = api.Protect(owner, server.Listener.Addr().String(), api.New(
+	record := serveACPFixture(t, cli, s, owner, api.New(
 		t.Context(),
 		s,
 		api.WithRequestWorkspaces(workspaces),
 		api.WithProjectReadiness(readiness),
 	))
-	server.Start()
-	t.Cleanup(server.Close)
 
 	workers := app.ACPWorkers{
 		Config:     parsedCfg,
 		Database:   s,
 		Paths:      paths,
 		OwnerToken: owner,
-		Endpoint:   server.URL,
+		Endpoint:   record.Endpoint,
+		Daemon:     record,
 		Workspaces: workspaces,
 	}
 	return &mixedClaudeEnv{
@@ -458,7 +455,7 @@ func setupMixedClaudeEnv(t *testing.T, cli string, reviewMode domain.ReviewMode,
 		baseSHA:    baseSHA,
 		cli:        cli,
 		tokenFile:  tokenFile,
-		endpoint:   server.URL,
+		endpoint:   record.Endpoint,
 		workers:    workers,
 		readiness:  readiness,
 		configPath: cfgPath,

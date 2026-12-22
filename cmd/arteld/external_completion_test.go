@@ -54,12 +54,9 @@ func setupExternalRestartFixture(t *testing.T) externalRestartFixture {
 	base := t.TempDir()
 	arteldBin := filepath.Join(base, "arteld")
 	artelctlBin := filepath.Join(base, "artelctl")
+	buildTestDaemon(t, arteldBin, base)
 	// #nosec G204 -- Builds test binaries into a temporary directory without a shell.
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", arteldBin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build arteld: %v\n%s", err, out)
-	}
-	// #nosec G204 -- Builds test binaries into a temporary directory without a shell.
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", artelctlBin, "../artelctl").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+base, "-o", artelctlBin, "../artelctl").CombinedOutput(); err != nil {
 		t.Fatalf("build artelctl: %v\n%s", err, out)
 	}
 
@@ -304,7 +301,7 @@ func assertDaemonStatsAfterExternalRestart(t *testing.T, f externalRestartFixtur
 func TestExternalCompletionPreservesBlockAndMetricsAcrossRestart(t *testing.T) {
 	f := setupExternalRestartFixture(t)
 	d1 := startTestDaemon(t, f.arteldBin, f.daemonArgs, f.daemonEnv)
-	endpoint1 := "http://" + d1.address
+	endpoint1 := "https://" + d1.address
 	token, err := local.ReadToken(f.tokenPath)
 	if err != nil {
 		t.Fatal(err)
@@ -317,5 +314,5 @@ func TestExternalCompletionPreservesBlockAndMetricsAcrossRestart(t *testing.T) {
 	stopTestDaemon(t, d1, token, f.base)
 	d2 := startTestDaemon(t, f.arteldBin, f.daemonArgs, f.daemonEnv)
 	defer stopTestDaemon(t, d2, token, f.base)
-	assertDaemonStatsAfterExternalRestart(t, f, "http://"+d2.address, sha, recorded)
+	assertDaemonStatsAfterExternalRestart(t, f, "https://"+d2.address, sha, recorded)
 }

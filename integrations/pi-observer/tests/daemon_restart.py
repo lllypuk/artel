@@ -1,15 +1,18 @@
 """Actual temporary arteld + shipping extension public-SDK restart test."""
-import json
 import os
 from pathlib import Path
 import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-import urllib.request
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tests/e2e'))
+from verified_tls import daemon_http
 
 
 def check_restart(case, package, provider):
@@ -18,7 +21,8 @@ def check_restart(case, package, provider):
         for name in ['agent', 'work', 'private', 'home']:
             (root / name).mkdir(mode=0o700)
         for name in ['arteld', 'artelctl']:
-            subprocess.run(['go', 'build', '-o', str(root / name), './cmd/' + name],
+            flags = ['-ldflags', f'-X github.com/lllypuk/artel/internal/local.ownerLockBase={root} -X main.legacyAddress=127.0.0.1:0']
+            subprocess.run(['go', 'build', *flags, '-o', str(root / name), './cmd/' + name],
                            cwd=package.parents[1], check=True, capture_output=True, timeout=60)
         env = {'PATH': str(Path(shutil.which('node')).parent) + ':/usr/bin:/bin',
                'HOME': str(root / 'home'), 'PI_CODING_AGENT_DIR': str(root / 'agent'),
@@ -63,7 +67,7 @@ def check_restart(case, package, provider):
 
         try:
             daemon, address = launch('127.0.0.1:0')
-            endpoint = 'http://' + address
+            endpoint = 'https://' + address
             result = subprocess.run([str(root / 'artelctl'), 'observer', 'provision',
                                      '--name', 'Fictional SDK', '--observer-socket', socket,
                                      '--output', env['ARTEL_OBSERVER_CONFIG'],
@@ -73,13 +77,12 @@ def check_restart(case, package, provider):
             owner_token = Path(token_path).read_text().strip()
             provider.forbidden = Path(env['ARTEL_OBSERVER_CONFIG'] + '.token').read_text().strip()
 
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
             def projection():
-                request = urllib.request.Request(endpoint + '/v1/observers',
-                                                 headers={'Authorization': 'Bearer ' + owner_token})
-                with opener.open(request, timeout=2) as response:
-                    return json.load(response)
+                status, registry = daemon_http(endpoint, 'GET', '/v1/observers',
+                                               {'Authorization': 'Bearer ' + owner_token}, timeout=2, scope_base=root)
+                case.assertEqual(status, 200)
+                return registry
 
             def wait(predicate):
                 until = time.monotonic() + 12

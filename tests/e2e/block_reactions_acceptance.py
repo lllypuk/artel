@@ -22,7 +22,6 @@ Proves on isolated substitutes (no real models, no real revmux, no terminal):
    with 401 while preserving saved recommendations for owner reads; existing
    agterm notify_only notification bindings remain separate and intact.
 """
-import http.client
 import json
 import os
 from pathlib import Path
@@ -36,8 +35,9 @@ import threading
 import time
 import uuid
 
-ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / "build/bin"
+from verified_tls import VerifiedHTTPSConnection, connect_tls, fixture_tls, relay_response, request_body
+
+BIN = Path(os.environ["ARTEL_TEST_BIN_DIR"])
 
 
 class LoopbackProxy:
@@ -57,7 +57,8 @@ class LoopbackProxy:
         self._sock.listen(64)
         self._sock.settimeout(0.2)
         self.port = self._sock.getsockname()[1]
-        self.endpoint = f"http://127.0.0.1:{self.port}"
+        self._tls = fixture_tls(self._sock, (upstream_host, upstream_port))
+        self.endpoint = f"https://127.0.0.1:{self.port}"
         self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._accept_thread.start()
 
@@ -163,26 +164,16 @@ class LoopbackProxy:
             out.append("Connection: close")
         return ("\r\n".join(out) + "\r\n\r\n").encode("latin1"), is_stream
 
-    @staticmethod
-    def _pump_client(client_sock, upstream_sock):
-        try:
-            while True:
-                data = client_sock.recv(65536)
-                if not data:
-                    break
-                upstream_sock.sendall(data)
-        except OSError:
-            pass
-        finally:
-            try:
-                upstream_sock.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-
     def _handle_client(self, client_sock):
         upstream_sock = None
         stream_pair = None
         try:
+            raw_client = client_sock
+            raw_client.settimeout(5.0)
+            client_sock = self._tls.wrap_socket(raw_client, server_side=True)
+            self._untrack(raw_client)
+            if not self._track(client_sock):
+                return
             req_head, req_rest = self._recv_until_headers(client_sock)
             if req_head is None:
                 return
@@ -191,12 +182,11 @@ class LoopbackProxy:
                     return
                 up_host, up_port = self._upstream
             rewritten, is_stream = self._rewrite_request_headers(req_head, up_host, up_port)
-            upstream_sock = socket.create_connection((up_host, up_port), timeout=5.0)
+            upstream_sock = connect_tls(up_host, up_port)
             upstream_sock.settimeout(None)
             if not self._track(upstream_sock):
                 return
-            upstream_sock.sendall(rewritten + req_rest)
-            threading.Thread(target=self._pump_client, args=(client_sock, upstream_sock), daemon=True).start()
+            upstream_sock.sendall(rewritten + request_body(client_sock, req_head, req_rest))
 
             resp_head, resp_rest = self._recv_until_headers(upstream_sock)
             if resp_head is None:
@@ -214,11 +204,7 @@ class LoopbackProxy:
                         else:
                             dup_wire = dup
             client_sock.sendall(resp_head + dup_wire + resp_rest)
-            while True:
-                data = upstream_sock.recv(65536)
-                if not data:
-                    break
-                client_sock.sendall(data)
+            relay_response(client_sock, upstream_sock)
         except OSError:
             pass
         finally:
@@ -607,7 +593,7 @@ for raw in sys.stdin:
         self.daemon_proc = None
 
     def healthz(self):
-        conn = http.client.HTTPConnection("127.0.0.1", self.daemon_port, timeout=2)
+        conn = VerifiedHTTPSConnection("127.0.0.1", self.daemon_port, timeout=2)
         try:
             conn.request("GET", "/healthz")
             resp = conn.getresponse()
@@ -622,7 +608,7 @@ for raw in sys.stdin:
         return self.token.read_text(encoding="utf-8").strip()
 
     def http_call(self, token, method, path, body=None, idempotency_key=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.daemon_port, timeout=5)
+        conn = VerifiedHTTPSConnection("127.0.0.1", self.daemon_port, timeout=5)
         try:
             headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
             payload = None

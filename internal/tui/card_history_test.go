@@ -14,6 +14,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
 )
@@ -212,7 +214,7 @@ func TestCardHistoryClientValidationAndBoundedPagination(t *testing.T) {
 	taskPayload.Store(`{}`)
 	transMode.Store("null_items")
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/stats/tasks/" + testCardA:
 			w.Header().Set("Content-Type", "application/json")
@@ -226,7 +228,7 @@ func TestCardHistoryClientValidationAndBoundedPagination(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, "test-owner-token")
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "test-owner-token")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1095,7 +1097,7 @@ func newCardHistoryRunnerFixture(t *testing.T) (*httptest.Server, *cardHistoryRu
 		return s
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if fx.serveTaskOrTransitions(w, r) {
 			return
@@ -1194,7 +1196,7 @@ func TestCardHistoryRunnerIsolationStaleDropAndCaching(t *testing.T) {
 	defer srv.Close()
 	fx.failOpenTransB.Store(true)
 
-	client, err := NewClient(srv.URL, "test-owner-token")
+	client, err := NewClient(localtest.Daemon(t, srv.URL), "test-owner-token")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1325,7 +1327,9 @@ func verifySettledDoneCardHistoryCache(t *testing.T, fx *cardHistoryRunnerFixtur
 	keys <- Key{Code: KeyRune, Rune: 'c'} // expand done
 	keys <- Key{Code: KeyEnd}
 	keys <- Key{Code: KeyEnter} // ViewRequest (done)
-	waitUntilCond(t, "done request loaded", func() bool { return strings.Contains(screen.LastFrame(), "Завершённый запрос") }, diag)
+	waitUntilCond(t, "done request loaded", func() bool {
+		return screenContainsAll(screen, "ДЕТАЛИ ЗАПРОСА", "Завершённый запрос")
+	}, diag)
 	keys <- Key{Code: KeyEnter} // ViewRequestReport (done)
 	waitUntilCond(t, "done report loaded", func() bool { return strings.Contains(screen.LastFrame(), "ВРЕМЯ И РЕВЬЮ") }, diag)
 	keys <- Key{Code: KeyEnter} // ViewCardCompare (done, single card)
@@ -1376,7 +1380,7 @@ func TestOpenCardHistorySettlesAtExternalClosure(t *testing.T) {
 	fx := cardHistoryRunnerFixture{base: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}
 	closedAt := fx.base.Add(2 * time.Minute).Format(time.RFC3339Nano)
 	var taskReads, transitionReads atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		enc := json.NewEncoder(w)
 		switch req.URL.Path {
 		case "/acp/v1/requests/" + testLiveReqID:
@@ -1399,7 +1403,7 @@ func TestOpenCardHistorySettlesAtExternalClosure(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}

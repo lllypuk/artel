@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+# Keep the fixture daemon and its lock away from the normal installation.
+ARTEL_TEST_BIN_DIR=$(mktemp -d /tmp/artel-e2e-binaries.XXXXXXXX)
+export ARTEL_TEST_BIN_DIR
+trap 'rm -rf -- "$ARTEL_TEST_BIN_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+scope="-X github.com/lllypuk/artel/internal/local.ownerLockBase=$ARTEL_TEST_BIN_DIR"
+go build -ldflags "$scope -X main.legacyAddress=127.0.0.1:0" \
+    -o "$ARTEL_TEST_BIN_DIR/arteld" ./cmd/arteld
+go build -tags artel_e2e -ldflags "$scope" -o "$ARTEL_TEST_BIN_DIR/" ./cmd/artelctl ./cmd/arteltui ./tests/e2e/tlsfixture
+"$@"

@@ -91,6 +91,9 @@ func toStoreReviewFinish(res revmuxrun.RunResult) store.ReviewFinish {
 }
 
 func (w *ACPWorkers) finishReviewDirect(ctx context.Context, claimed *store.ClaimedReview, finish store.ReviewFinish, maxRounds int) error {
+	if err := w.checkAdmission(); err != nil {
+		return err
+	}
 	_, err := w.Database.FinishReview(ctx, claimed, finish, maxRounds)
 	if errors.Is(err, store.ErrReviewClaimMismatch) {
 		return nil
@@ -99,6 +102,9 @@ func (w *ACPWorkers) finishReviewDirect(ctx context.Context, claimed *store.Clai
 }
 
 func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig, lock *os.File, workspaces *RequestWorkspaces) error {
+	if err := w.checkAdmission(); err != nil {
+		return err
+	}
 	maxRounds := store.DefaultReviewMaxRounds
 	if cfg != nil && cfg.MaxRounds > 0 {
 		maxRounds = cfg.MaxRounds
@@ -135,6 +141,9 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 			Findings:   []domain.RequestReviewFinding{},
 			StopReason: SafeWorkspaceReason(err),
 		}, maxRounds)
+	}
+	if err = w.checkAdmission(); err != nil {
+		return err
 	}
 
 	res := runRevmux(reviewCtx, revmuxrun.Config{
@@ -180,6 +189,10 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 
 	var storeErr error
 	verifyErr, lockErr := workspaces.FinishVerifiedReview(ctx, claimed.Workspace, claimed.Review.HeadRevision, claimed.Review.Cards, func() error {
+		if err := w.checkAdmission(); err != nil {
+			storeErr = err
+			return err
+		}
 		_, storeErr = w.Database.FinishReview(ctx, claimed, finish, maxRounds)
 		return storeErr
 	})

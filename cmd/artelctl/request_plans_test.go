@@ -3,11 +3,12 @@ package main
 import (
 	"bytes"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 )
@@ -169,7 +170,7 @@ func TestRequestPlanCLIEndToEndSessionsConflictsAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.restartDaemon()
-	assertPlanCLIStaleClaimRejected(t, env, grantCoord1, c1.ID, c2.ID, key1)
+	assertPlanCLIStaleClaimRejected(t, env, env.rebindStaleGrant(grantCoord1), c1.ID, c2.ID, key1)
 
 	// Developer c2 reads v1 in its first session (without private fields of c1)
 	// and completes consultation; coordinator new session replays key1 and saves v2.
@@ -187,7 +188,7 @@ func TestRequestPlanCLIEndToEndSessionsConflictsAndIsolation(t *testing.T) {
 	}
 	env.restartDaemon()
 
-	assertPlanCLIAfterRestartAndRejections(t, env, proj.ID, reqA, reqB, c1, c2, c3, cB, dev2Turn1.Claim, grantDev2Session1)
+	assertPlanCLIAfterRestartAndRejections(t, env, proj.ID, reqA, reqB, c1, c2, c3, cB, dev2Turn1.Claim, env.rebindStaleGrant(grantDev2Session1))
 }
 
 func assertPlanCLIDevReadsV1(t *testing.T, env *epicCLIEnv, grantDev string, c1, c2 domain.RequestCard) {
@@ -308,7 +309,7 @@ func assertPlanCLIAfterRestartAndRejections(
 // Coverage gap: normal daemon responses only emit fixed domain.Error messages,
 // so a synthetic server is needed to confirm plan CLI diagnostics stay fixed.
 func TestRequestPlanCLIDoesNotEchoArbitraryServerErrorText(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
 		_, _ = w.Write([]byte(`{"code":"conflict","message":"SECRET_PAYLOAD_\u001b[31mRAW","current_version":0}`))

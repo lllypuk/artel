@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
 )
 
 const (
@@ -203,6 +204,9 @@ func (c *ScopedClient) watchAttempt(ctx context.Context, opts WatchOptions, st *
 	}
 	// #nosec G704 -- Numeric loopback endpoint validated via local.Endpoint; proxies and redirects disabled.
 	resp, err := c.streamClient.Do(req)
+	if errors.Is(err, local.ErrDaemonDatabaseChanged) {
+		return false, terminalError{ErrResetRequired}
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, nil

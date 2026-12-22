@@ -64,8 +64,8 @@ func setupRealProcessCheckFixture(t *testing.T) *realProcessCheckFixture {
 	}
 	arteldBin := filepath.Join(binDir, "arteld")
 	artelctlBin := filepath.Join(binDir, "artelctl")
-	buildGoBinary(t, arteldBin, ".")
-	buildGoBinary(t, artelctlBin, "../artelctl")
+	buildTestDaemon(t, arteldBin, base)
+	buildGoBinary(t, artelctlBin, "../artelctl", base)
 
 	adapterMarker := filepath.Join(base, "adapter.ran")
 	adapterBin := writeProcessScript(t, binDir, "fake-adapter.sh", `printf ran >> "`+adapterMarker+`"`)
@@ -85,10 +85,10 @@ func setupRealProcessCheckFixture(t *testing.T) *realProcessCheckFixture {
 	}
 }
 
-func buildGoBinary(t *testing.T, outPath, pkg string) {
+func buildGoBinary(t *testing.T, outPath, pkg, scope string) {
 	t.Helper()
 	// #nosec G204 -- Fixed local go build of workspace binaries into temp dir.
-	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", outPath, pkg)
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+scope, "-o", outPath, pkg)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build %s: %v\n%s", pkg, err, out)
 	}
@@ -354,7 +354,7 @@ func (f *realProcessCheckFixture) startRealDaemon(acpConfigPath string) (endpoin
 			f.t.Fatalf("arteld did not stop cleanly on SIGTERM (kill wait=%v); stderr=%s", waitErr, stderr.String())
 		}
 	}
-	return "http://" + addr, stop
+	return "https://" + addr, stop
 }
 
 func (f *realProcessCheckFixture) runCLI(endpoint string, args ...string) (string, string, int) {
