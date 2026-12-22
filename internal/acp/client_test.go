@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -676,6 +677,162 @@ func TestClaudeCapabilityNegotiationAndDiagnostics(t *testing.T) {
 			}
 			if tc.forbidSubstr != "" && strings.Contains(err.Error(), tc.forbidSubstr) {
 				t.Fatalf("err=%q leaked forbidden substring %q", err.Error(), tc.forbidSubstr)
+			}
+		})
+	}
+}
+
+type launchArgsRecord struct {
+	Argv   []string `json:"argv"`
+	Codex  string   `json:"codex"`
+	Custom string   `json:"custom"`
+}
+
+func readLaunchArgsLog(t *testing.T, path string) launchArgsRecord {
+	t.Helper()
+	// #nosec G304 -- Test-owned temporary output file.
+	rawArgs, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got launchArgsRecord
+	if err := json.Unmarshal(rawArgs, &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestRunLaunchPreflightBlocksLostDependencyAndPreservesArguments(t *testing.T) {
+	envBin := requireSystemEnvBinary(t)
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	codexCLI := writeLaunchFixtureFile(t, filepath.Join(root, "codex-cli"), "synthetic-codex", 0o700)
+	argsLog := filepath.Join(root, "args.json")
+	marker := filepath.Join(root, "spawned.marker")
+
+	adapterSrc := "#!" + python + "\n" +
+		"import json, os, sys\n" +
+		"from pathlib import Path\n" +
+		"Path(" + strconv.Quote(marker) + ").write_text('ran', encoding='utf-8')\n" +
+		"Path(" + strconv.Quote(argsLog) + ").write_text(json.dumps({'argv': sys.argv, 'codex': os.environ.get('CODEX_PATH', ''), 'custom': os.environ.get('CUSTOM_OPT', '')}), encoding='utf-8')\n" +
+		"for raw in sys.stdin:\n" +
+		"    req = json.loads(raw)\n" +
+		"    m = req['method']\n" +
+		"    if m == 'initialize':\n" +
+		"        res = {'protocolVersion': 1, 'agentCapabilities': {'loadSession': False}}\n" +
+		"    elif m == 'session/new':\n" +
+		"        res = {'sessionId': 's1', 'configOptions': [{'id': 'model', 'type': 'select', 'currentValue': 'm', 'options': [{'value': 'm'}]}]}\n" +
+		"    elif m == 'session/set_config_option':\n" +
+		"        res = {'configOptions': [{'id': 'model', 'type': 'select', 'currentValue': req['params']['value'], 'options': [{'value': 'm'}]}]}\n" +
+		"    elif m == 'session/prompt':\n" +
+		"        res = {'stopReason': 'end_turn'}\n" +
+		"    else:\n" +
+		"        res = {}\n" +
+		"    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+	adapterReal := writeLaunchFixtureFile(t, filepath.Join(root, "real-adapter"), adapterSrc, 0o700)
+	adapterAlias := filepath.Join(root, "adapter-alias")
+	if err := os.Symlink(adapterReal, adapterAlias); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct symlinked script in command[0] preserves the configured alias path (not canonical target).
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	directTurn := Turn{
+		Profile:     Profile{Command: []string{adapterAlias, "--direct", "arg"}, Home: t.TempDir(), Model: "m"},
+		Workspace:   t.TempDir(),
+		Participant: "developer",
+		Prompt:      "check direct alias",
+		Artelctl:    "/usr/bin/artelctl",
+	}
+	obsDirect, err := Run(ctx, directTurn)
+	if err != nil || !obsDirect.PromptFinished {
+		t.Fatalf("direct symlinked adapter launch failed: obs=%+v err=%v", obsDirect, err)
+	}
+	if gotDirect := readLaunchArgsLog(t, argsLog); !slices.Equal(gotDirect.Argv, []string{adapterAlias, "--direct", "arg"}) {
+		t.Fatalf("direct symlink script lost configured alias path: got=%+v want=%v", gotDirect.Argv, []string{adapterAlias, "--direct", "arg"})
+	}
+
+	turn := Turn{
+		Profile: Profile{
+			Command: []string{envBin, "CUSTOM_OPT=SECRET_VALUE_42", "CODEX_PATH=" + codexCLI, adapterAlias, "--first", "second"},
+			Home:    t.TempDir(),
+			Model:   "m",
+		},
+		Workspace:   t.TempDir(),
+		Participant: "developer",
+		Prompt:      "check args",
+		Artelctl:    "/usr/bin/artelctl",
+	}
+
+	// 2. Valid wrapped command executes and preserves exact arguments and env.
+	obs, err := Run(ctx, turn)
+	if err != nil || !obs.PromptFinished {
+		t.Fatalf("wrapped adapter launch failed: obs=%+v err=%v", obs, err)
+	}
+	got := readLaunchArgsLog(t, argsLog)
+	if !slices.Equal(got.Argv, []string{adapterAlias, "--first", "second"}) || got.Codex != codexCLI || got.Custom != "SECRET_VALUE_42" {
+		t.Fatalf("unexpected launched argv/env: %+v", got)
+	}
+
+	// 3. Lose CODEX_PATH after passing readiness/launch: Run fails preflight with zero spawn and zero secret leak.
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(codexCLI); err != nil {
+		t.Fatal(err)
+	}
+	obs2, err := Run(ctx, turn)
+	if err == nil || obs2.FailureKind != FailureSpawn || obs2.PromptStarted || obs2.SetupRetryable {
+		t.Fatalf("expected FailureSpawn after losing CODEX_PATH, got obs=%+v err=%v", obs2, err)
+	}
+	assertLaunchError(t, err, "launch_codex_path_not_found", root, codexCLI, "SECRET_VALUE_42", "--first")
+	for _, secret := range []string{root, codexCLI, "SECRET_VALUE_42", "--first"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("launch error leaked %q: %q", secret, err.Error())
+		}
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("adapter unexpectedly spawned after dependency loss: %v", statErr)
+	}
+}
+
+func TestRunRejectsColonInArtelctlDirBeforeSpawn(t *testing.T) {
+	requireSystemEnvBinary(t)
+	root := t.TempDir()
+	workspace := filepath.Join(root, "ws")
+	marker := filepath.Join(root, "evil-node.marker")
+	// Plant a decoy bin/node inside the workspace that would run if relative "bin" entered PATH.
+	writeLaunchFixtureFile(t, filepath.Join(workspace, "bin", "node"), "#!/bin/sh\nprintf ran > '"+marker+"'\nexit 0\n", 0o700)
+	adapter := writeLaunchFixtureFile(t, filepath.Join(root, "adapter"), "#!/usr/bin/env node\n", 0o700)
+	relArtelctl := writeLaunchFixtureFile(t, filepath.Join(root, "artel:bin", "artelctl"), "synthetic-ctl", 0o700)
+	absArtelctl := writeLaunchFixtureFile(t, filepath.Join(root, "artel:", "extra", "artelctl"), "synthetic-ctl", 0o700)
+
+	for _, tc := range []struct {
+		name, artelctl string
+	}{
+		{"relative_segment_after_colon", relArtelctl},
+		{"absolute_segment_after_colon", absArtelctl},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			obs, err := Run(ctx, Turn{
+				Profile:     Profile{Command: []string{adapter}, Home: t.TempDir(), Model: "m"},
+				Workspace:   workspace,
+				Participant: "developer",
+				Prompt:      "must not spawn",
+				Artelctl:    tc.artelctl,
+			})
+			if err == nil || obs.FailureKind != FailureSpawn || obs.PromptStarted || obs.SetupRetryable {
+				t.Fatalf("expected FailureSpawn before launch, got obs=%+v err=%v", obs, err)
+			}
+			assertLaunchError(t, err, "launch_path_invalid", root, tc.artelctl, workspace, "artel:bin", "artel:")
+			if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("workspace decoy bin/node unexpectedly ran: %v", statErr)
 			}
 		})
 	}

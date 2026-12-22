@@ -66,7 +66,7 @@ func configureResearchAPIHandlerWithMode(t *testing.T, f *workAPI, projectID str
 
 func configureResearchAPIHandlerWithPaths(t *testing.T, f *workAPI, projectID string, acpLoaded bool, research *acp.ResearchConfig, probe func() error, paths local.Paths, cli string) {
 	t.Helper()
-	configureResearchAPIHandlerWithProbes(t, f, projectID, acpLoaded, research, nil, probe, paths, cli)
+	configureResearchAPIHandlerWithProbes(t, f, projectID, acpLoaded, research, func() error { return nil }, probe, paths, cli)
 }
 
 func withResearchSupervisionProbe(fn func() error) Option {
@@ -456,4 +456,61 @@ func TestEpicGoalResearchHTTPDeadlineAndExecutableBoundary(t *testing.T) {
 			t.Fatalf("unsafe coordinator command %q must not enqueue an attempt: %+v", cmdPath, view.Research)
 		}
 	}
+}
+
+func TestEpicGoalResearchExactReplaySurvivesBrokenDependency(t *testing.T) {
+	f := workAPI{t: t, path: privateDBPath(t), owner: app.RequestCredential{Token: uuid.NewV4().String()}}
+	f.reopen()
+	t.Cleanup(func() { _ = f.store.Close() })
+	project, rootDir, head := gitEventProject(t, f.store)
+
+	home := filepath.Join(t.TempDir(), "research-home")
+	if err := local.EnsurePrivateDir(home); err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(home, "policy.toml")
+	if err := local.WritePrivateFile(policy, []byte("synthetic policy"), false); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	fakeNode := filepath.Join(binDir, "node")
+	// #nosec G306 -- Synthetic executable fixture in temp directory.
+	if err := os.WriteFile(fakeNode, []byte("synthetic-node"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adapterScript := filepath.Join(binDir, "adapter.mjs")
+	if err := os.WriteFile(adapterScript, []byte("console.log('ok')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	nativeCfg := &acp.ResearchConfig{
+		TrustedAdapter: true,
+		Profile:        &acp.Profile{Command: []string{fakeNode, adapterScript}, Home: home, Model: "fake-model"},
+		SandboxOption:  &acp.Option{ID: "mode", Value: "native-safe"},
+		PolicyFile:     policy,
+	}
+	paths := local.Paths{DataDir: filepath.Dir(f.path)}
+	configureResearchAPIHandlerWithProbes(t, &f, project, true, nativeCfg, func() error { return nil }, func() error { return acp.ErrIsolationUnavailable }, paths, "/usr/bin/true")
+
+	goalsPath := "/acp/v1/projects/" + project + "/epic-goals"
+	goal := workDecode[domain.EpicGoal](t, f.call(f.owner, http.MethodPost, goalsPath, uuid.NewV4().String(), map[string]string{"brief": "Replay after broken dependency"}, 200))
+	key := uuid.NewV4().String()
+	enqueued := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goalsPath+"/"+goal.ID+"/research", key, map[string]any{"expected_version": 0}, 200))
+	if enqueued.State != domain.EpicResearchQueued || enqueued.BaseSHA != head {
+		t.Fatalf("unexpected enqueued attempt: %+v", enqueued)
+	}
+
+	// Break the Node script dependency after enqueueing.
+	if err := os.Remove(adapterScript); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact replay with original Idempotency-Key still returns the saved receipt before launch checks.
+	replayed := workDecode[domain.EpicResearchAttempt](t, f.call(f.owner, http.MethodPost, goalsPath+"/"+goal.ID+"/research", key, map[string]any{"expected_version": 0}, 200))
+	if replayed != enqueued {
+		t.Fatalf("exact replay changed receipt after broken dependency: got=%+v want=%+v", replayed, enqueued)
+	}
+
+	// New enqueue on a fresh goal rejects with 409 without leaking paths; manual propose remains available.
+	assertManualProposeWorksWhenResearchUnavailable(t, &f, project, rootDir)
 }

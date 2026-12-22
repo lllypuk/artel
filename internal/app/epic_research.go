@@ -126,6 +126,7 @@ type ResearchRequest struct {
 	PinnedSHA             string
 	Profile               acp.Profile
 	Executable            string
+	Dependencies          []acp.LaunchDependency
 	Mode                  acp.ResearchMode
 	SandboxOption         *acp.Option
 	Prompt                string
@@ -224,6 +225,7 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 	acpTurn := acp.ResearchTurn{
 		Profile:              req.Profile,
 		Executable:           req.Executable,
+		Dependencies:         slices.Clone(req.Dependencies),
 		Mode:                 req.Mode,
 		SandboxOption:        req.SandboxOption,
 		Workspace:            wt.Path,

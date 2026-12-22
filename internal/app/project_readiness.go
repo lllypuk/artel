@@ -256,20 +256,32 @@ func (r *ProjectReadiness) HasResearchCoordinator(projectID string) error {
 	return nil
 }
 
-func (r *ProjectReadiness) checkResearchCoordinator(proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string) (string, error) {
-	roleCheck := r.checkRoleProfile(proj.Coordinator, projectRoot, repoCommonDir, worktreesRoot)
-	if roleCheck.Status != CheckPass {
-		if len(roleCheck.Issues) > 0 && roleCheck.Issues[0].Message != "" {
-			return "", domain.Conflict(roleCheck.Issues[0].Message)
+func (r *ProjectReadiness) checkResearchCoordinator(proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string) (acp.ResolvedLaunch, error) {
+	if len(proj.Coordinator.Command) == 0 || proj.Coordinator.Home == "" || proj.Coordinator.Model == "" {
+		return acp.ResolvedLaunch{}, domain.Conflict("project coordinator profile is incomplete; manual propose remains available")
+	}
+	var homeIssues []ReadinessIssue
+	if !r.checkProfileHome(proj.Coordinator.Home, projectRoot, repoCommonDir, worktreesRoot, &homeIssues) {
+		if len(homeIssues) > 0 && homeIssues[0].Message != "" {
+			return acp.ResolvedLaunch{}, domain.Conflict(homeIssues[0].Message)
 		}
-		return "", domain.Conflict("project coordinator profile is unavailable; manual propose remains available")
+		return acp.ResolvedLaunch{}, domain.Conflict("project coordinator HOME is unavailable; manual propose remains available")
 	}
 	denied := ResearchPrivateDeniedPaths(r.paths, r.instance, r.config)
-	path, err := acp.ValidateResearchExecutable(proj.Coordinator.Command[0], projectRoot, repoCommonDir, worktreesRoot, denied)
+	resolved, err := acp.ValidateResearchLaunch(proj.Coordinator.Command, acp.ResearchLaunchOptions{
+		Mode:                 acp.ResearchLandlock,
+		ProjectRoot:          projectRoot,
+		RepoCommonDir:        repoCommonDir,
+		ManagedWorktreesRoot: worktreesRoot,
+		DeniedPaths:          denied,
+	})
 	if err != nil {
-		return "", domain.Conflict(err.Error())
+		if errors.Is(err, acp.ErrIsolationUnavailable) {
+			return acp.ResolvedLaunch{}, domain.Conflict("research isolation is unavailable on this host; manual propose remains available")
+		}
+		return acp.ResolvedLaunch{}, domain.Conflict(err.Error())
 	}
-	return path, nil
+	return resolved, nil
 }
 
 // CheckResearchProjectPaths protects private state and managed worktrees
@@ -315,10 +327,11 @@ func (r *ProjectReadiness) ResearchBinding(projectID, projectRoot, repoCommonDir
 }
 
 type researchLaunch struct {
-	binding    store.EpicResearchBinding
-	profile    acp.Profile
-	executable string
-	sandbox    *acp.Option
+	binding      store.EpicResearchBinding
+	profile      acp.Profile
+	executable   string
+	dependencies []acp.LaunchDependency
+	sandbox      *acp.Option
 }
 
 func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir, worktreesRoot string) (researchLaunch, error) {
@@ -334,15 +347,17 @@ func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir,
 	}
 	proj, _ := r.loadedProject(projectID)
 	input := struct {
-		Mode       acp.ResearchMode
-		Profile    acp.Profile
-		Executable string
-		Sandbox    *acp.Option
-		PolicyFile string
-		Policy     [sha256.Size]byte
+		Mode         acp.ResearchMode
+		Profile      acp.Profile
+		Executable   string
+		Dependencies []acp.LaunchDependency
+		Sandbox      *acp.Option
+		PolicyFile   string
+		Policy       [sha256.Size]byte
 	}{Mode: mode}
+	var resolved acp.ResolvedLaunch
 	if mode == acp.ResearchNative {
-		input.Executable, err = r.CheckNativeResearchPaths(projectID, projectRoot, repoCommonDir, worktreesRoot)
+		resolved, err = r.checkNativeResearchLaunch(projectID, projectRoot, repoCommonDir, worktreesRoot)
 		if err != nil {
 			return researchLaunch{}, err
 		}
@@ -356,30 +371,38 @@ func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir,
 		input.Policy = sha256.Sum256(policy)
 	} else {
 		input.Profile = proj.Coordinator
-		input.Executable, err = r.checkResearchCoordinator(proj, projectRoot, repoCommonDir, worktreesRoot)
+		resolved, err = r.checkResearchCoordinator(proj, projectRoot, repoCommonDir, worktreesRoot)
 		if err != nil {
 			return researchLaunch{}, err
 		}
 	}
+	input.Executable = resolved.Executable
+	input.Dependencies = resolved.Dependencies
 	data, err := json.Marshal(input)
 	if err != nil {
 		return researchLaunch{}, domain.Conflict("research policy fingerprint unavailable")
 	}
 	sum := sha256.Sum256(data)
 	return researchLaunch{
-		binding:    store.EpicResearchBinding{Mode: string(mode), Fingerprint: hex.EncodeToString(sum[:])},
-		profile:    input.Profile,
-		executable: input.Executable,
-		sandbox:    input.Sandbox,
+		binding:      store.EpicResearchBinding{Mode: string(mode), Fingerprint: hex.EncodeToString(sum[:])},
+		profile:      input.Profile,
+		executable:   resolved.Executable,
+		dependencies: resolved.Dependencies,
+		sandbox:      input.Sandbox,
 	}, nil
 }
 
-// CheckNativeResearchPaths verifies the declared HOME and executable without
-// starting an adapter. Policy support is verified during the ACP session.
+// CheckNativeResearchPaths verifies the declared HOME and command dependencies
+// without starting an adapter. Policy support is verified during the ACP session.
 func (r *ProjectReadiness) CheckNativeResearchPaths(projectID, projectRoot, repoCommonDir, worktreesRoot string) (string, error) {
+	resolved, err := r.checkNativeResearchLaunch(projectID, projectRoot, repoCommonDir, worktreesRoot)
+	return resolved.Executable, err
+}
+
+func (r *ProjectReadiness) checkNativeResearchLaunch(projectID, projectRoot, repoCommonDir, worktreesRoot string) (acp.ResolvedLaunch, error) {
 	proj, ok := r.loadedProject(projectID)
 	if !ok || !proj.Research.ValidNative() {
-		return "", domain.Conflict("trusted research profile is not configured; manual propose remains available")
+		return acp.ResolvedLaunch{}, domain.Conflict("trusted research profile is not configured; manual propose remains available")
 	}
 	profile := proj.Research.Profile
 	if worktreesRoot == "" && r.paths.DataDir != "" {
@@ -388,7 +411,7 @@ func (r *ProjectReadiness) CheckNativeResearchPaths(projectID, projectRoot, repo
 	if local.ValidatePrivateDir(profile.Home) != nil ||
 		homeOverlapsDaemon(profile.Home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot) ||
 		homeOverlapsProject(profile.Home, projectRoot, repoCommonDir) {
-		return "", domain.Conflict("trusted research HOME must be private and separate from project and daemon state")
+		return acp.ResolvedLaunch{}, domain.Conflict("trusted research HOME must be private and separate from project and daemon state")
 	}
 	// Check the selected HOME against other roles even when another role uses
 	// a symlink alias, or two profiles declare the same HOME.
@@ -402,17 +425,23 @@ func (r *ProjectReadiness) CheckNativeResearchPaths(projectID, projectRoot, repo
 	}
 	protected := ResearchPrivateDeniedPaths(r.paths, r.instance, otherConfig)
 	if err := checkNativeResearchHome(profile.Home, protected); err != nil {
-		return "", err
+		return acp.ResolvedLaunch{}, err
 	}
 	if err := checkNativeResearchHome(profile.Home, WorkspaceForbiddenRoots(r.paths, r.instance, otherConfig)); err != nil {
-		return "", err
+		return acp.ResolvedLaunch{}, err
 	}
 	protected = append(protected, profile.Home)
-	executable, err := acp.ValidateResearchExecutable(profile.Command[0], projectRoot, repoCommonDir, worktreesRoot, protected)
+	resolved, err := acp.ValidateResearchLaunch(profile.Command, acp.ResearchLaunchOptions{
+		Mode:                 acp.ResearchNative,
+		ProjectRoot:          projectRoot,
+		RepoCommonDir:        repoCommonDir,
+		ManagedWorktreesRoot: worktreesRoot,
+		DeniedPaths:          protected,
+	})
 	if err != nil {
-		return "", domain.Conflict(err.Error())
+		return acp.ResolvedLaunch{}, domain.Conflict(err.Error())
 	}
-	return executable, nil
+	return resolved, nil
 }
 
 func checkNativeResearchHome(home string, protected []string) error {
@@ -591,26 +620,15 @@ func (r *ProjectReadiness) checkRoleProfile(profile acp.Profile, projectRoot, re
 		return out
 	}
 
-	execCode, execMsg := checkExecutable(profile.Command[0], "executable")
-	execOK := execCode == ""
+	_, launchErr := acp.VerifyRoleLaunch(profile.Command, r.config.Artelctl)
+	execOK := launchErr == nil
 	out.ExecutableOK = &execOK
 	if !execOK {
+		execCode, execMsg := launchIssue(launchErr)
 		appendUniqueIssue(&out.Issues, execCode, execMsg)
 	}
 
-	homeOK := true
-	if homeCode, homeMsg := checkCanonicalDir(profile.Home, "home"); homeCode != "" {
-		homeOK = false
-		appendUniqueIssue(&out.Issues, homeCode, homeMsg)
-	}
-	if homeOverlapsDaemon(profile.Home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot) {
-		homeOK = false
-		appendUniqueIssue(&out.Issues, "home_overlaps_daemon_state", "profile HOME overlaps daemon data, credential, or worktrees state")
-	}
-	if homeOverlapsProject(profile.Home, projectRoot, repoCommonDir) {
-		homeOK = false
-		appendUniqueIssue(&out.Issues, "home_overlaps_project_root", "profile HOME overlaps registered project repository or Git common directory")
-	}
+	homeOK := r.checkProfileHome(profile.Home, projectRoot, repoCommonDir, worktreesRoot, &out.Issues)
 	out.HomeOK = &homeOK
 
 	if execOK && homeOK && len(out.Issues) == 0 {
@@ -619,6 +637,31 @@ func (r *ProjectReadiness) checkRoleProfile(profile acp.Profile, projectRoot, re
 		out.Status = CheckFail
 	}
 	return out
+}
+
+func (r *ProjectReadiness) checkProfileHome(home, projectRoot, repoCommonDir, worktreesRoot string, issues *[]ReadinessIssue) bool {
+	homeOK := true
+	if homeCode, homeMsg := checkCanonicalDir(home, "home"); homeCode != "" {
+		homeOK = false
+		appendUniqueIssue(issues, homeCode, homeMsg)
+	}
+	if homeOverlapsDaemon(home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot) {
+		homeOK = false
+		appendUniqueIssue(issues, "home_overlaps_daemon_state", "profile HOME overlaps daemon data, credential, or worktrees state")
+	}
+	if homeOverlapsProject(home, projectRoot, repoCommonDir) {
+		homeOK = false
+		appendUniqueIssue(issues, "home_overlaps_project_root", "profile HOME overlaps registered project repository or Git common directory")
+	}
+	return homeOK
+}
+
+func launchIssue(err error) (code, msg string) {
+	var lerr *acp.LaunchError
+	if errors.As(err, &lerr) && lerr.Code != "" && lerr.Message != "" {
+		return lerr.Code, lerr.Message
+	}
+	return "executable_not_executable", "configured executable is not executable"
 }
 
 func (r *ProjectReadiness) buildReviewCheck(mode domain.ReviewMode, hasACPProj bool, cfg *acp.ReviewConfig, projectRoot, repoCommonDir, worktreesRoot string) ReviewReadinessCheck {

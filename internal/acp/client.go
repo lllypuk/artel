@@ -477,7 +477,7 @@ type Turn struct {
 }
 
 func (t Turn) environment() []string {
-	return []string{"HOME=" + t.Profile.Home, "PATH=" + filepath.Dir(t.Artelctl) + ":/usr/local/bin:/usr/bin:/bin",
+	return []string{"HOME=" + t.Profile.Home, "PATH=" + RoleLaunchPATH(t.Artelctl),
 		"ARTEL_ACP_CLI=" + t.Artelctl, "ARTEL_ACP_ENDPOINT=" + t.Endpoint, "ARTEL_ACP_REQUEST=" + t.RequestID,
 		"ARTEL_ACP_PARTICIPANT=" + t.Participant, "ARTEL_REQUEST_CREDENTIAL_FILE=" + t.CredentialFile}
 }
@@ -622,6 +622,9 @@ func Run(ctx context.Context, t Turn) (TurnObservation, error) {
 	info, err := os.Stat(t.Profile.Home)
 	if err != nil || !info.IsDir() {
 		return TurnObservation{FailureKind: FailurePreflight}, errors.New("configured profile home unavailable")
+	}
+	if _, err := VerifyRoleLaunch(t.Profile.Command, t.Artelctl); err != nil {
+		return TurnObservation{FailureKind: FailureSpawn}, fmt.Errorf("configured ACP command unavailable: %w", err)
 	}
 	return runSupervised(ctx, t)
 }

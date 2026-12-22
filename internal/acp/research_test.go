@@ -174,6 +174,50 @@ func TestRunResearchNativeConfirmsPolicyAndRejectsLoss(t *testing.T) {
 	}
 }
 
+func TestRunResearchNativeBeforePromptErrorBlocksPrompt(t *testing.T) {
+	researchTestMu.Lock()
+	researchIsolationProbeHook = func() error { return ErrIsolationUnavailable }
+	researchTestMu.Unlock()
+	t.Cleanup(func() {
+		researchTestMu.Lock()
+		researchIsolationProbeHook = nil
+		researchTestMu.Unlock()
+	})
+
+	turn, _, home, _ := baseResearchTurn(t, "native-ok")
+	turn.HomeDir = home
+	turn.Mode = ResearchNative
+	turn.SandboxOption = &Option{ID: "mode", Value: "native-safe"}
+	if err := os.WriteFile(filepath.Join(home, "policy.toml"), []byte("synthetic"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sentinelErr := errors.New("synthetic before-prompt rejection")
+	calls := 0
+	turn.BeforePrompt = func(sessionID string, _ SessionInfo) error {
+		calls++
+		if sessionID == "" {
+			t.Error("expected non-empty sessionID in BeforePrompt")
+		}
+		return sentinelErr
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	res, err := RunResearch(ctx, turn)
+	if calls != 1 {
+		t.Fatalf("BeforePrompt calls = %d, want 1", calls)
+	}
+	if !errors.Is(err, sentinelErr) {
+		t.Fatalf("RunResearch error = %v, want %v", err, sentinelErr)
+	}
+	if res.Output != "" || res.Observation.PromptStarted || res.Observation.PromptFinished {
+		t.Fatalf("expected no prompt sent after BeforePrompt error, got res=%+v", res)
+	}
+	if _, statErr := os.Stat(filepath.Join(home, "prompts")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unexpected prompts file in private HOME after BeforePrompt error: %v", statErr)
+	}
+}
+
 func TestRunResearchPreservesArgvZeroWithCanonicalExecutable(t *testing.T) {
 	for _, mode := range []ResearchMode{ResearchLandlock, ResearchNative} {
 		t.Run(string(mode), func(t *testing.T) {
@@ -786,6 +830,115 @@ func TestRunResearchBlocksManagedWorktreesRootExposure(t *testing.T) {
 		res, err := RunResearch(ctx, turn)
 		if err == nil || res.Observation.FailureKind != FailurePreflight {
 			t.Fatalf("expected preflight rejection for command resolving into ManagedWorktreesRoot, got res=%+v err=%v", res, err)
+		}
+	})
+}
+
+func TestRunResearchLaunchDependenciesLandlockAndPinMismatch(t *testing.T) {
+	envBin := requireSystemEnvBinary(t)
+	python, script := researchAdapterScript(t)
+
+	t.Run("landlock_denies_node_script_outside_allowlist_without_spawn", func(t *testing.T) {
+		turn, _, _, _ := baseResearchTurn(t, "marker-if-spawned")
+		dir := t.TempDir()
+		marker := filepath.Join(turn.HomeDir, "spawned.marker")
+		fakeNode := writeLaunchFixtureFile(t, filepath.Join(dir, "node"), "#!/bin/sh\necho ran > '"+marker+"'\nexit 0\n", 0o700)
+		outsideScript := writeLaunchFixtureFile(t, filepath.Join(dir, "outside-adapter.mjs"), "console.log('x')\n", 0o600)
+		turn.Profile.Command = []string{fakeNode, outsideScript, "--secret-arg"}
+		turn.AllowedReadPaths = nil
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if err == nil || res.Observation.FailureKind != FailurePreflight || res.Output != "" {
+			t.Fatalf("expected preflight denial for script outside Landlock allowlist, got res=%+v err=%v", res, err)
+		}
+		assertLaunchError(t, err, "launch_landlock_denied", dir, outsideScript, "--secret-arg")
+		if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("sentinel node spawned despite Landlock allowlist denial")
+		}
+	})
+
+	t.Run("landlock_allows_wrapped_command_when_dependencies_are_allowed", func(t *testing.T) {
+		turn, _, _, _ := baseResearchTurn(t, "ok")
+		turn.Profile.Command = []string{envBin, "CUSTOM_VAR=1", python, script, "ok"}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if err != nil || !strings.Contains(res.Output, `"status": "ok"`) {
+			t.Fatalf("expected wrapped Landlock research turn to succeed, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("native_allows_wrapped_command_without_landlock", func(t *testing.T) {
+		researchTestMu.Lock()
+		researchIsolationProbeHook = func() error { return ErrIsolationUnavailable }
+		researchTestMu.Unlock()
+		t.Cleanup(func() {
+			researchTestMu.Lock()
+			researchIsolationProbeHook = nil
+			researchTestMu.Unlock()
+		})
+
+		turn, _, home, _ := baseResearchTurn(t, "native-ok")
+		turn.Mode = ResearchNative
+		turn.HomeDir = home
+		turn.SandboxOption = &Option{ID: "mode", Value: "native-safe"}
+		if err := os.WriteFile(filepath.Join(home, "policy.toml"), []byte("synthetic"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		codexCLI := writeLaunchFixtureFile(t, filepath.Join(t.TempDir(), "codex"), "synthetic-codex", 0o700)
+		turn.Profile.Command = []string{envBin, "CODEX_PATH=" + codexCLI, python, script, "native-ok"}
+		turn.AllowedReadPaths = nil
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if err != nil || res.Output == "" {
+			t.Fatalf("expected native wrapped research turn to succeed without Landlock, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("pinned_dependency_symlink_change_rejected_before_spawn", func(t *testing.T) {
+		turn, _, home, _ := baseResearchTurn(t, "marker-if-spawned")
+		turn.Mode = ResearchNative
+		turn.HomeDir = home
+		turn.SandboxOption = &Option{ID: "mode", Value: "native-safe"}
+		dir := t.TempDir()
+		cliV1 := writeLaunchFixtureFile(t, filepath.Join(dir, "codex-v1"), "synthetic-v1", 0o700)
+		cliV2 := writeLaunchFixtureFile(t, filepath.Join(dir, "codex-v2"), "synthetic-v2", 0o700)
+		cliLink := filepath.Join(dir, "codex-link")
+		if err := os.Symlink(cliV1, cliLink); err != nil {
+			t.Fatal(err)
+		}
+		turn.Profile.Command = []string{envBin, "CODEX_PATH=" + cliLink, python, script, "marker-if-spawned"}
+		pinned, err := ValidateResearchLaunch(turn.Profile.Command, ResearchLaunchOptions{
+			Mode: ResearchNative,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		turn.Executable = pinned.Executable
+		turn.Dependencies = pinned.Dependencies
+
+		// Retarget secondary symlink after pinning.
+		if err := os.Remove(cliLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(cliV2, cliLink); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := RunResearch(ctx, turn)
+		if err == nil || res.Observation.FailureKind != FailurePreflight || res.Output != "" {
+			t.Fatalf("expected preflight pin mismatch after secondary symlink change, got res=%+v err=%v", res, err)
+		}
+		assertLaunchError(t, err, "launch_pin_mismatch", dir, cliV1, cliV2)
+		if _, statErr := os.Stat(filepath.Join(home, "spawned.marker")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("adapter spawned despite secondary symlink retarget")
 		}
 	})
 }

@@ -1008,3 +1008,167 @@ func TestProjectReadinessReviewsRootParentNotWritable(t *testing.T) {
 		}
 	}
 }
+
+func assertReadinessDevLaunchFail(t *testing.T, s *store.Store, paths local.Paths, instance, projectID string, cfg acp.Config, wantCode string, secrets ...string) {
+	t.Helper()
+	h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, paths, instance, true, cfg)))
+	rep, raw := fetchReadiness(t, h, projectID)
+	if rep.Ready || rep.Checks.ACP.Coordinator.Status != app.CheckPass ||
+		rep.Checks.ACP.Developer.Status != app.CheckFail ||
+		rep.Checks.ACP.Developer.ExecutableOK == nil || *rep.Checks.ACP.Developer.ExecutableOK ||
+		!hasIssueCode(rep.Checks.ACP.Developer.Issues, wantCode) {
+		t.Fatalf("expected developer %s while coordinator passes, got %+v", wantCode, rep.Checks.ACP)
+	}
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(string(raw), secret) {
+			t.Fatalf("readiness response leaked %q: %s", secret, raw)
+		}
+	}
+}
+
+func TestProjectReadinessVerifiesLaunchDependenciesWithoutExecution(t *testing.T) {
+	envBin, err := exec.LookPath("env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, dataDir, tokenFile, instance := openReadinessFixture(t)
+	paths := local.Paths{DataDir: dataDir, TokenFile: tokenFile}
+	repo, _ := initTestGitRepo(t, true)
+	toolsRoot := canonicalTempDir(t)
+	marker := filepath.Join(toolsRoot, "never-ran.marker")
+
+	artelctlDir := filepath.Join(toolsRoot, "ctl-bin")
+	artelctlBin := writeSentinelExecutable(t, artelctlDir, "artelctl", marker)
+	// Non-shebang synthetic node in dirname(artelctl) for shebang env -S node resolution.
+	// #nosec G306 -- Synthetic non-shebang executable fixture in test-owned temp directory.
+	if err := os.WriteFile(filepath.Join(artelctlDir, "node"), []byte("synthetic-node-binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinelNodeDir := filepath.Join(toolsRoot, "sentinel-node")
+	sentinelNode := writeSentinelExecutable(t, sentinelNodeDir, "node", marker)
+	codexCLI := writeSentinelExecutable(t, filepath.Join(toolsRoot, "cli"), "codex", marker)
+	codexAdapter := writeSentinelExecutable(t, filepath.Join(toolsRoot, "adapters"), "codex-acp", marker)
+	shebangAdapter := filepath.Join(toolsRoot, "adapters", "shebang-adapter")
+	// #nosec G306 -- Synthetic executable fixture in test-owned temp directory.
+	if err := os.WriteFile(shebangAdapter, []byte("#!/usr/bin/env -S NAME=value CODEX_PATH="+codexCLI+" node\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	coordHome := canonicalTempDir(t)
+	devHome := canonicalTempDir(t)
+	baseH := New(t.Context(), s)
+	p := createTestProject(t, baseH, "LaunchDeps", repo, domain.ReviewModeCoordinator)
+
+	makeCfg := func(coordCmd, devCmd []string) acp.Config {
+		return acp.Config{
+			Artelctl:           artelctlBin,
+			TurnTimeoutSeconds: 600,
+			Projects: map[string]acp.Project{
+				p.ID: {
+					Coordinator: acp.Profile{Command: coordCmd, Home: coordHome, Model: "m"},
+					Developer:   acp.Profile{Command: devCmd, Home: devHome, Model: "m"},
+				},
+			},
+		}
+	}
+
+	// 1. Both roles pass with wrapped env/CODEX_PATH and shebang env -S node via dirname(artelctl) PATH.
+	readyCfg := makeCfg(
+		[]string{envBin, "SECRET_OPT=CANARY_SECRET_1", "CODEX_PATH=" + codexCLI, codexAdapter},
+		[]string{shebangAdapter, "--canary-arg"},
+	)
+	hReady := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, paths, instance, true, readyCfg)))
+	repReady, rawReady := fetchReadiness(t, hReady, p.ID)
+	if !repReady.Ready || repReady.Checks.ACP.Coordinator.Status != app.CheckPass || repReady.Checks.ACP.Developer.Status != app.CheckPass {
+		t.Fatalf("expected ready=true for wrapped profiles, got %+v", repReady.Checks.ACP)
+	}
+	if strings.Contains(string(rawReady), "CANARY_SECRET_1") || strings.Contains(string(rawReady), toolsRoot) {
+		t.Fatalf("ready response leaked private value or path: %s", rawReady)
+	}
+
+	// 2. Broken dependency in one role fails only that role's executable_ok without executing anything or leaking secrets.
+	missingScript := filepath.Join(toolsRoot, "dist", "missing-canary-script.mjs")
+	assertReadinessDevLaunchFail(t, s, paths, instance, p.ID,
+		makeCfg(
+			[]string{envBin, "SECRET_OPT=CANARY_SECRET_2", "CODEX_PATH=" + codexCLI, codexAdapter},
+			[]string{sentinelNode, missingScript, "--canary-arg"},
+		),
+		"launch_script_not_found", toolsRoot, missingScript, "CANARY_SECRET_2", "--canary-arg",
+	)
+
+	// 3. Nested #! script interpreter on PATH fails readiness cleanly without executing anything.
+	assertReadinessDevLaunchFail(t, s, paths, instance, p.ID,
+		makeCfg(
+			[]string{envBin, "CODEX_PATH=" + codexCLI, codexAdapter},
+			[]string{envBin, "PATH=" + sentinelNodeDir, shebangAdapter},
+		),
+		"launch_shebang_invalid", toolsRoot, sentinelNodeDir,
+	)
+
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatal("readiness check unexpectedly executed a sentinel binary")
+	}
+}
+
+func TestProjectReadinessRejectsColonInArtelctlDirForBothRoles(t *testing.T) {
+	s, dataDir, tokenFile, instance := openReadinessFixture(t)
+	paths := local.Paths{DataDir: dataDir, TokenFile: tokenFile}
+	repo, _ := initTestGitRepo(t, true)
+	toolsRoot := canonicalTempDir(t)
+	marker := filepath.Join(toolsRoot, "never-ran.marker")
+
+	adapterBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "adapters"), "adapter", marker)
+	shebangAdapter := filepath.Join(toolsRoot, "adapters", "shebang-adapter")
+	// #nosec G306 -- Synthetic executable fixture in test-owned temp directory.
+	if err := os.WriteFile(shebangAdapter, []byte("#!/usr/bin/env node\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	coordHome := canonicalTempDir(t)
+	devHome := canonicalTempDir(t)
+	p := createTestProject(t, New(t.Context(), s), "ColonArtelctlPATH", repo, domain.ReviewModeCoordinator)
+
+	relArtelctl := writeSentinelExecutable(t, filepath.Join(toolsRoot, "artel:bin"), "artelctl", marker)
+	absArtelctl := writeSentinelExecutable(t, filepath.Join(toolsRoot, "artel:", "extra"), "artelctl", marker)
+
+	for _, tc := range []struct {
+		name, artelctl string
+	}{
+		{"relative_segment_after_colon", relArtelctl},
+		{"absolute_segment_after_colon", absArtelctl},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := acp.Config{
+				Artelctl:           tc.artelctl,
+				TurnTimeoutSeconds: 600,
+				Projects: map[string]acp.Project{
+					p.ID: {
+						Coordinator: acp.Profile{Command: []string{adapterBin}, Home: coordHome, Model: "m"},
+						Developer:   acp.Profile{Command: []string{shebangAdapter}, Home: devHome, Model: "m"},
+					},
+				},
+			}
+			h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, paths, instance, true, cfg)))
+			rep, raw := fetchReadiness(t, h, p.ID)
+			if rep.Ready || rep.Checks.ACP.Status != app.CheckFail {
+				t.Fatalf("expected ready=false and ACP fail, got ready=%v acp=%+v", rep.Ready, rep.Checks.ACP)
+			}
+			for roleName, role := range map[string]app.RoleReadinessCheck{
+				"coordinator": rep.Checks.ACP.Coordinator,
+				"developer":   rep.Checks.ACP.Developer,
+			} {
+				if role.Status != app.CheckFail || role.ExecutableOK == nil || *role.ExecutableOK ||
+					!hasIssueCode(role.Issues, "launch_path_invalid") {
+					t.Fatalf("%s: expected executable_ok=false with launch_path_invalid, got %+v", roleName, role)
+				}
+			}
+			for _, secret := range []string{toolsRoot, tc.artelctl, "artel:bin", "artel:"} {
+				if strings.Contains(string(raw), secret) {
+					t.Fatalf("readiness response leaked %q: %s", secret, raw)
+				}
+			}
+		})
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatal("readiness check unexpectedly executed a sentinel binary")
+	}
+}

@@ -202,6 +202,7 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 		PinnedSHA:             claimed.BaseSHA,
 		Profile:               launch.profile,
 		Executable:            launch.executable,
+		Dependencies:          launch.dependencies,
 		Mode:                  acp.ResearchMode(launch.binding.Mode),
 		SandboxOption:         launch.sandbox,
 		Prompt:                prompt,
@@ -294,6 +295,8 @@ func classifyResearchRunFailure(beforePromptErr, runErr error, obs acp.TurnObser
 		return "project_repository_changed"
 	case errors.Is(runErr, worktree.ErrResearchCleanupFailed) || errors.Is(runErr, ErrResearchRuntimeCleanup):
 		return "research_cleanup_failed"
+	case isLaunchPinMismatch(runErr):
+		return "research_policy_changed"
 	case errors.Is(runErr, ErrResearchVerifyFailed):
 		return "research_verification_failed"
 	case errors.Is(runErr, acp.ErrOutputTooLarge):
@@ -309,6 +312,11 @@ func classifyResearchRunFailure(beforePromptErr, runErr error, obs acp.TurnObser
 	default:
 		return "research_execution_failed"
 	}
+}
+
+func isLaunchPinMismatch(err error) bool {
+	var lerr *acp.LaunchError
+	return errors.As(err, &lerr) && lerr.Code == "launch_pin_mismatch"
 }
 
 type verifiedEpicResearchProposal struct {
