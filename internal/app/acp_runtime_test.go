@@ -1,0 +1,1662 @@
+package app_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/revmuxrun"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+type runtimeTestCatalog struct {
+	cfg    acp.Config
+	coord  acp.Profile
+	dev    acp.Profile
+	rev    acp.ReviewConfig
+	checks acp.DeliveryChecksConfig
+}
+
+func bindProjectInStore(t *testing.T, s *store.Store, b domain.ProjectACPBinding) {
+	t.Helper()
+	if _, err := s.CreateProjectACPBinding(t.Context(), store.Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: "/v1/projects/bind", Hash: b.ProjectID,
+	}, b); err != nil {
+		t.Fatalf("CreateProjectACPBinding(%s): %v", b.ProjectID, err)
+	}
+}
+
+func runGitInDir(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	// #nosec G204 -- Fixed local git executable in test-owned temporary directory.
+	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = []string{
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + dir,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initSHA256GitRepo(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, dir, "init", "-q", "--object-format=sha256")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("sha256 repo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, dir, "add", "README.md")
+	runGitInDir(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init sha256")
+	return runGitInDir(t, dir, "rev-parse", "HEAD")
+}
+
+func replaceDirWithSHA256Repo(t *testing.T, root string) {
+	t.Helper()
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	initSHA256GitRepo(t, root)
+}
+
+func makeRuntimeTestCatalog(t *testing.T) runtimeTestCatalog {
+	t.Helper()
+	baseDir := makePrivateDir(t, t.TempDir(), "rt-catalog")
+	cliBin := makeExecutableStub(t, baseDir, "artelctl")
+	adapterBin := makeExecutableStub(t, baseDir, "fake-acp")
+	revmuxBin := makeExecutableStub(t, baseDir, "fake-revmux")
+	checkBin := makeExecutableStub(t, baseDir, "fake-check")
+	coordHome := makePrivateDir(t, baseDir, "coord-home")
+	devHome := makePrivateDir(t, baseDir, "dev-home")
+	revHome := makePrivateDir(t, baseDir, "rev-home")
+	revCfgDir := makePrivateDir(t, baseDir, "rev-cfg")
+
+	coord := acp.Profile{Command: []string{adapterBin}, Home: coordHome, Model: "gpt-5.4"}
+	dev := acp.Profile{Command: []string{adapterBin}, Home: devHome, Model: "gemini-neon"}
+	rev := acp.ReviewConfig{
+		Binary:         revmuxBin,
+		ConfigDir:      revCfgDir,
+		Home:           revHome,
+		TimeoutSeconds: 30,
+		InitialProfile: "hybrid",
+		ConfirmProfile: "hybrid-final",
+		MaxRounds:      3,
+		CodexSandbox:   "read-only",
+	}
+	checks := acp.DeliveryChecksConfig{
+		Default:        "unit",
+		TimeoutSeconds: 30,
+		Checks: map[string]acp.DeliveryCheck{
+			"unit": {Command: []string{checkBin}},
+		},
+	}
+	return runtimeTestCatalog{
+		cfg: acp.Config{
+			Artelctl:           cliBin,
+			TurnTimeoutSeconds: 30,
+			Profiles:           map[string]acp.Profile{"coord": coord, "dev": dev},
+			ReviewProfiles:     map[string]acp.ReviewConfig{"revmux": rev},
+			DeliveryCheckProfiles: map[string]acp.DeliveryChecksConfig{
+				"checks": checks,
+			},
+		},
+		coord:  coord,
+		dev:    dev,
+		rev:    rev,
+		checks: checks,
+	}
+}
+
+func makeFullProjectBinding(proj domain.Project, commonDir, objFmt string, cat runtimeTestCatalog, withRev, withChecks bool, limit int) domain.ProjectACPBinding {
+	b := domain.ProjectACPBinding{
+		ProjectID:             proj.ID,
+		CanonicalRoot:         proj.RootPath,
+		RepoCommonDir:         commonDir,
+		ObjectFormat:          objFmt,
+		Coordinator:           domain.ProfileRef{Name: "coord", Version: cat.coord.Version()},
+		Developer:             domain.ProfileRef{Name: "dev", Version: cat.dev.Version()},
+		MaxConcurrentRequests: limit,
+	}
+	if withRev {
+		b.Review = &domain.ProfileRef{Name: "revmux", Version: cat.rev.Version()}
+	}
+	if withChecks {
+		b.DeliveryChecks = &domain.ProfileRef{Name: "checks", Version: cat.checks.Version()}
+	}
+	return b
+}
+
+func setProjectReviewMode(t *testing.T, s *store.Store, projID string, mode domain.ReviewMode) {
+	t.Helper()
+	if _, err := s.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(snap *store.Snapshot) (store.Result, *store.Event, error) {
+		for i := range snap.Projects {
+			if snap.Projects[i].ID == projID {
+				snap.Projects[i].ReviewMode = mode
+				snap.Projects[i].Version++
+			}
+		}
+		return store.Result{Status: 200, Body: []byte(`{}`)}, &store.Event{
+			Action: "project.edit", ProjectID: projID, Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Changes: []store.Change{},
+		}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func createDetachCheckoutForCheck(t *testing.T, repoRoot, sha string) string {
+	t.Helper()
+	wt := filepath.Join(t.TempDir(), "detached-check")
+	runGitInDir(t, repoRoot, "worktree", "add", "--detach", wt, sha)
+	resolved, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// #nosec G204 -- Fixed local git worktree cleanup in test-owned directory.
+		_ = exec.CommandContext(context.Background(), "git", "-C", repoRoot, "worktree", "remove", "--force", resolved).Run()
+	})
+	return resolved
+}
+
+func startAndAskCoordinator(ctx context.Context, s *store.Store, reqID, question string) error {
+	_, _ = s.MutateRequest(ctx, store.RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), store.RequestInput{})
+	_, err := s.MutateRequest(ctx, store.RequestTarget{RequestID: reqID, Actor: domain.Coordinator, Action: "ask"}, uuid.NewV4().String(), store.RequestInput{
+		Question: question, Options: []string{"ok", "cancel"}, Scope: "test", Recommendation: "ok",
+	})
+	return err
+}
+
+func startRuntimeWorkersForTest(t *testing.T, w app.ACPWorkers) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("ACPWorkers.Run error: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+func assertDynamicAttachBeforeAndAfterFirstRefresh(
+	t *testing.T,
+	f *fixture,
+	runtime *app.ACPRuntime,
+	readiness *app.ProjectReadiness,
+	checkRunner *app.TrustedDeliveryUnitCheckRunner,
+	cat runtimeTestCatalog,
+) domain.Project {
+	t.Helper()
+	projA, shaA := createBoundTestProject(t, f, "dyn-proj-a")
+	setProjectReviewMode(t, f.s, projA.ID, domain.ReviewModeRevmux)
+
+	if rep, err := readiness.Check(t.Context(), projA.ID); err != nil || rep.Ready {
+		t.Fatalf("expected unbound projA not ready, got %+v err=%v", rep, err)
+	}
+	if checkRunner.HasProjectCheck(projA.ID) {
+		t.Fatal("expected unbound projA to have no delivery check before refresh")
+	}
+	if err := readiness.HasResearchCoordinator(projA.ID); err == nil {
+		t.Fatal("expected unbound projA to lack research coordinator before refresh")
+	}
+
+	bindProjectInStore(t, f.s, makeFullProjectBinding(projA, filepath.Join(projA.RootPath, ".git"), "sha1", cat, true, true, 1))
+	snap1, err := runtime.Refresh(t.Context())
+	if err != nil || snap1.Generation != 2 {
+		t.Fatalf("Refresh(0->1) failed: snap=%+v err=%v", snap1, err)
+	}
+	if rep, err := readiness.Check(t.Context(), projA.ID); err != nil || !rep.Ready || !rep.Configured.RevmuxConfigured {
+		t.Fatalf("expected projA ready with revmux after refresh, got %+v err=%v", rep, err)
+	}
+	if err := readiness.HasResearchCoordinator(projA.ID); err != nil {
+		t.Fatalf("expected projA research coordinator ready after refresh, got %v", err)
+	}
+	if !checkRunner.HasProjectCheck(projA.ID) {
+		t.Fatal("expected projA delivery check enabled after refresh")
+	}
+	checkoutA := createDetachCheckoutForCheck(t, projA.RootPath, shaA)
+	outA, err := checkRunner.RunChecks(t.Context(), app.DeliveryUnitVerifyRequest{
+		ProjectID: projA.ID, ProjectRoot: projA.RootPath, Workdir: checkoutA, AssembledRevision: shaA,
+	})
+	if err != nil || !outA.Passed {
+		t.Fatalf("expected projA delivery check to pass after refresh, got %+v err=%v", outA, err)
+	}
+	return projA
+}
+
+func assertDynamicAttachProjectBWhileActiveTurnRuns(
+	t *testing.T,
+	f *fixture,
+	runtime *app.ACPRuntime,
+	workspaces *app.RequestWorkspaces,
+	cat runtimeTestCatalog,
+	reqA string,
+	runsB, revmuxRunsB *atomic.Int32,
+) {
+	t.Helper()
+	// Unbound project U keeps a pending review to prove Refresh does NOT run global startup reconciliation.
+	projU, _ := createBoundTestProject(t, f, "unbound-proj-u")
+	setProjectReviewMode(t, f.s, projU.ID, domain.ReviewModeRevmux)
+	reqU, cardU, revU := prepareRequestForManualReviewOnProject(t, f, workspaces, projU)
+	queueManualRevmuxReview(t, f.s, reqU, cardU, revU)
+
+	// Attach Project B while Project A is actively mid-turn.
+	projB, _ := createBoundTestProject(t, f, "dyn-proj-b")
+	setProjectReviewMode(t, f.s, projB.ID, domain.ReviewModeRevmux)
+	reqBRev, cardBRev, headBRev := prepareRequestForManualReviewOnProject(t, f, workspaces, projB)
+	bindProjectInStore(t, f.s, makeFullProjectBinding(projB, filepath.Join(projB.RootPath, ".git"), "sha1", cat, true, true, 1))
+	if _, err := runtime.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh(1->2) failed: %v", err)
+	}
+
+	if _, err := workspaces.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: reqBRev, Actor: domain.Coordinator, Action: "request-review",
+	}, uuid.NewV4().String(), store.RequestInput{
+		Revision: headBRev, Verification: "verified dynamic", CardVersions: []string{cardBRev + "@4"},
+	}); err != nil {
+		t.Fatalf("dynamic project request-review via RequestWorkspaces failed: %v", err)
+	}
+	_ = decode[domain.Request](t, mustMutateReq(t, f.s, projB.ID, "Dynamic Turn B")).ID
+	acpEventually(t, func() bool {
+		revs, e := f.s.ListRequestReviews(t.Context(), reqBRev)
+		return runsB.Load() >= 1 && e == nil && len(revs) == 1 && revs[0].State == domain.RequestReviewPassed
+	})
+	if revmuxRunsB.Load() != 1 {
+		t.Fatalf("expected 1 revmux run on dynamic projB, got %d", revmuxRunsB.Load())
+	}
+
+	turnsA, err := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqA})
+	if err != nil || len(turnsA) != 1 || turnsA[0].Status != "open" || turnsA[0].Phase != "running" {
+		t.Fatalf("expected active turn A uninterrupted while projB attached and ran, got %+v err=%v", turnsA, err)
+	}
+	revsU, err := f.s.ListRequestReviews(t.Context(), reqU)
+	if err != nil || len(revsU) != 1 || revsU[0].State != domain.RequestReviewPending {
+		t.Fatalf("expected Refresh not to run global startup review reconciliation on unbound projU, got %+v err=%v", revsU, err)
+	}
+}
+
+// TestACPRuntimeZeroToDynamicAttachAndActiveTurnContinuity proves that starting
+// from zero projects and refreshing the shared immutable snapshot dynamically
+// activates ACP dispatch, readiness, workspaces/review policies, revmux, and
+// delivery checks while an active turn on an already-running project continues
+// uninterrupted without RecoverACP or global startup reconciliation.
+func TestACPRuntimeZeroToDynamicAttachAndActiveTurnContinuity(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runtime, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, runtime)
+	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, runtime)
+	checkRunner := app.NewDeliveryUnitCheckRunnerFromRuntime(f.s, runtime)
+
+	enteredA := make(chan struct{})
+	releaseA := make(chan struct{})
+	var runsA, runsB, revmuxRunsB atomic.Int32
+
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("sess-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		val, err := f.s.ReadRequest(ctx, store.RequestTarget{Actor: domain.RequestOwner, Action: "show", RequestID: turn.RequestID}, store.RequestQuery{})
+		if err != nil {
+			return acp.TurnObservation{}, err
+		}
+		if val.(domain.Request).Goal == "Active Turn A" {
+			runsA.Add(1)
+			close(enteredA)
+			select {
+			case <-releaseA:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
+			return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "Hold A")
+		}
+		runsB.Add(1)
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "Hold B")
+	}))
+	t.Cleanup(app.SetRunRevmuxForTest(func(_ context.Context, _ revmuxrun.Config, _ revmuxrun.RunInput) revmuxrun.RunResult {
+		revmuxRunsB.Add(1)
+		return revmuxrun.RunResult{
+			Outcome: revmuxrun.OutcomePassed, ExitCode: 0, GatePassed: true,
+			Sources: &domain.RequestReviewSources{Expected: 1, Reported: 1, Degraded: []string{}}, Findings: []domain.RequestReviewFinding{},
+		}
+	}))
+
+	startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: runtime, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+
+	projA := assertDynamicAttachBeforeAndAfterFirstRefresh(t, f, runtime, readiness, checkRunner, cat)
+	reqA := decode[domain.Request](t, mustMutateReq(t, f.s, projA.ID, "Active Turn A")).ID
+	waitFenceSignal(t, enteredA, "enteredA")
+
+	assertDynamicAttachProjectBWhileActiveTurnRuns(t, f, runtime, workspaces, cat, reqA, &runsB, &revmuxRunsB)
+
+	close(releaseA)
+	acpEventually(t, func() bool {
+		turns, e := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqA})
+		return e == nil && len(turns) == 1 && turns[0].Status == "closed" && !turns[0].Blocked
+	})
+	if runsA.Load() != 1 {
+		t.Fatalf("expected exactly 1 uninterrupted turn on A, got %d", runsA.Load())
+	}
+}
+
+func prepareRequestForManualReviewOnProject(t *testing.T, f *fixture, workspaces *app.RequestWorkspaces, proj domain.Project) (reqID, cardID, headRev string) {
+	t.Helper()
+	reqID = decode[domain.Request](t, mustMutateReq(t, f.s, proj.ID, "Review req "+proj.Name)).ID
+	if _, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "start",
+	}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatal(err)
+	}
+	verified, err := workspaces.Prepare(t.Context(), reqID, proj.RootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(verified.Binding.WorktreePath, "dyn.txt"), []byte("change\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, verified.Binding.WorktreePath, "add", "dyn.txt")
+	runGitInDir(t, verified.Binding.WorktreePath, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "commit", "--", "dyn.txt")
+	headRev = runGitInDir(t, verified.Binding.WorktreePath, "rev-parse", "HEAD")
+
+	cardRes, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "add-card",
+	}, uuid.NewV4().String(), store.RequestInput{Title: "Card"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := decode[domain.RequestCard](t, cardRes)
+	for _, step := range []struct {
+		actor string
+		in    store.RequestInput
+	}{
+		{card.ID, store.RequestInput{State: "development", ExpectedVersion: 1}},
+		{card.ID, store.RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}},
+		{domain.Coordinator, store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}},
+	} {
+		if _, err := f.s.MutateRequest(t.Context(), store.RequestTarget{
+			RequestID: reqID, Actor: step.actor, CardID: card.ID, Action: "move",
+		}, uuid.NewV4().String(), step.in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return reqID, card.ID, headRev
+}
+
+func assertRecoveryRejectsRepoSwap(t *testing.T, f *fixture, cat runtimeTestCatalog, projA, projB domain.Project) {
+	t.Helper()
+	foreignRepo := makePrivateDir(t, t.TempDir(), "foreign")
+	initFixtureGitRepo(t, foreignRepo)
+	if err := os.RemoveAll(projB.RootPath); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, foreignRepo, "worktree", "add", "-b", "hijack", projB.RootPath)
+
+	resCommon, err := app.ResolveACPConfig(t.Context(), f.s, cat.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := resCommon.Config.Projects[projA.ID]; !ok {
+		t.Fatal("healthy projA should remain resolved when projB common dir mismatches")
+	}
+	if _, ok := resCommon.Config.Projects[projB.ID]; ok {
+		t.Fatal("projB with mismatched Git common dir must fail closed at recovery")
+	}
+	if iss := resCommon.BindingIssues[projB.ID]; len(iss) == 0 || iss[0].Code != acp.BindingIssueRepoCommonDirMismatch {
+		t.Fatalf("expected common dir mismatch issue for projB, got %+v", iss)
+	}
+
+	runGitInDir(t, foreignRepo, "worktree", "remove", "--force", projB.RootPath)
+	initSHA256GitRepo(t, projB.RootPath)
+
+	resFmt, err := app.ResolveACPConfig(t.Context(), f.s, cat.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := resFmt.Config.Projects[projB.ID]; ok {
+		t.Fatal("projB with sha256 instead of bound sha1 must fail closed at recovery")
+	}
+	if iss := resFmt.BindingIssues[projB.ID]; len(iss) == 0 || iss[0].Code != acp.BindingIssueObjectFormatMismatch {
+		t.Fatalf("expected object format mismatch issue for projB, got %+v", iss)
+	}
+}
+
+func assertPreDispatchBlocksSwappedRepos(
+	t *testing.T,
+	f *fixture,
+	paths local.Paths,
+	runtime *app.ACPRuntime,
+	workspaces *app.RequestWorkspaces,
+	projC, projD domain.Project,
+	reqDRev string,
+	goalD domain.EpicGoal,
+) {
+	t.Helper()
+	reqC := decode[domain.Request](t, mustMutateReq(t, f.s, projC.ID, "Pre-dispatch swapped repo")).ID
+	var adapterCalls, revmuxCalls atomic.Int32
+	t.Cleanup(app.SetRunACPForTest(func(_ context.Context, _ acp.Turn) (acp.TurnObservation, error) {
+		adapterCalls.Add(1)
+		return acp.TurnObservation{}, nil
+	}))
+	t.Cleanup(app.SetRunRevmuxForTest(func(_ context.Context, _ revmuxrun.Config, _ revmuxrun.RunInput) revmuxrun.RunResult {
+		revmuxCalls.Add(1)
+		return revmuxrun.RunResult{Outcome: revmuxrun.OutcomePassed, GatePassed: true}
+	}))
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: runtime, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	acpEventually(t, func() bool {
+		turns, e1 := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqC})
+		revs, e2 := f.s.ListRequestReviews(t.Context(), reqDRev)
+		gView, e3 := f.s.ReadEpicGoal(t.Context(), projD.ID, goalD.ID)
+		return e1 == nil && len(turns) == 1 && turns[0].Status == "closed" && turns[0].Blocked &&
+			e2 == nil && len(revs) == 1 && revs[0].State == domain.RequestReviewError &&
+			e3 == nil && gView.Research != nil && gView.Research.State == domain.EpicResearchFailed
+	})
+	stop()
+	if adapterCalls.Load() != 0 || revmuxCalls.Load() != 0 {
+		t.Fatalf("expected 0 adapter/revmux launches for swapped repos, got adapter=%d revmux=%d", adapterCalls.Load(), revmuxCalls.Load())
+	}
+}
+
+// TestACPRuntimeRepoIdentityVerificationAtRecoveryAndPreDispatch proves that
+// path equality alone is insufficient: swapping Git common dir (linked worktree
+// to another repo) or object format (sha1 -> sha256) at the same canonical root
+// fails closed at recovery (ResolveACPConfig / Refresh), in readiness, and
+// pre-dispatch for ACP turns, revmux reviews, epic research, and delivery checks.
+func TestACPRuntimeRepoIdentityVerificationAtRecoveryAndPreDispatch(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projA, _ := createBoundTestProject(t, f, "repo-ok-a")
+	projB, _ := createBoundTestProject(t, f, "repo-swap-b")
+	projC, shaC := createBoundTestProject(t, f, "repo-predispatch-c")
+	projD, shaD := createBoundTestProject(t, f, "repo-predispatch-rev-d")
+	setProjectReviewMode(t, f.s, projC.ID, domain.ReviewModeRevmux)
+	setProjectReviewMode(t, f.s, projD.ID, domain.ReviewModeRevmux)
+
+	for _, p := range []domain.Project{projA, projB, projC, projD} {
+		bindProjectInStore(t, f.s, makeFullProjectBinding(p, filepath.Join(p.RootPath, ".git"), "sha1", cat, true, true, 1))
+	}
+
+	assertRecoveryRejectsRepoSwap(t, f, cat, projA, projB)
+
+	runtime, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, runtime)
+	checkRunner := app.NewDeliveryUnitCheckRunnerFromRuntime(f.s, runtime)
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, runtime)
+	checkoutC := createDetachCheckoutForCheck(t, projC.RootPath, shaC)
+
+	reqDRev, cardDRev, headDRev := prepareRequestForManualReviewOnProject(t, f, workspaces, projD)
+	if _, err := workspaces.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: reqDRev, Actor: domain.Coordinator, Action: "request-review",
+	}, uuid.NewV4().String(), store.RequestInput{
+		Revision: headDRev, Verification: "verified", CardVersions: []string{cardDRev + "@4"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	goalD := enqueueTestResearch(t, f.s, projD, shaD)
+
+	// Tamper with projC and projD in-place AFTER snapshot resolution (same path, same .git path, sha256).
+	replaceDirWithSHA256Repo(t, projC.RootPath)
+	replaceDirWithSHA256Repo(t, projD.RootPath)
+
+	repC, err := readiness.Check(t.Context(), projC.ID)
+	if err != nil || repC.Ready {
+		t.Fatalf("expected projC readiness to fail after live object format swap, got %+v err=%v", repC, err)
+	}
+	rawRepC, _ := json.Marshal(repC)
+	if !strings.Contains(string(rawRepC), string(acp.BindingIssueObjectFormatMismatch)) {
+		t.Fatalf("expected object format mismatch code in readiness report, got %s", rawRepC)
+	}
+	if _, err := checkRunner.RunChecks(t.Context(), app.DeliveryUnitVerifyRequest{
+		ProjectID: projC.ID, ProjectRoot: projC.RootPath, Workdir: checkoutC, AssembledRevision: shaC,
+	}); err == nil {
+		t.Fatal("expected delivery check runner to reject projC after live repo identity swap")
+	}
+
+	assertPreDispatchBlocksSwappedRepos(t, f, paths, runtime, workspaces, projC, projD, reqDRev, goalD)
+}
+
+func assertSharedRepoWorkspaceLockSerialized(t *testing.T, workspaces *app.RequestWorkspaces, rootMain, rootLinked string) {
+	t.Helper()
+	unlockMain, err := workspaces.LockProject(t.Context(), rootMain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlockMain()
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer cancelWait()
+	if _, lockErr := workspaces.LockProject(waitCtx, rootLinked); !errors.Is(lockErr, context.DeadlineExceeded) {
+		t.Fatalf("expected linked worktree to contend on shared repo lock, got err=%v", lockErr)
+	}
+}
+
+func recordAtomicMax(cur int32, maxVal *atomic.Int32) {
+	for {
+		prev := maxVal.Load()
+		if cur <= prev || maxVal.CompareAndSwap(prev, cur) {
+			return
+		}
+	}
+}
+
+// TestACPWorkersSharedLinkedWorktreeLimitAndFairness proves that a static
+// project and a dynamically bound linked-worktree project sharing one Git
+// common dir never exceed the strictest shared limit, interleave fairly without
+// starvation, serialize RequestWorkspaces locks on the shared repo, and run
+// concurrently with an independent repository.
+func TestACPWorkersSharedLinkedWorktreeLimitAndFairness(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projStatic, _ := createBoundTestProject(t, f, "shared-main")
+	linkedPath := filepath.Join(filepath.Dir(projStatic.RootPath), "shared-linked-wt")
+	runGitInDir(t, projStatic.RootPath, "worktree", "add", "-b", "linked-branch", linkedPath)
+	linkedPath, err = filepath.EvalSymlinks(linkedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projLinked := decode[domain.Project](t, f.run(app.Command{Action: app.CreateProject, Name: ptr("shared-linked"), RootPath: ptr(linkedPath)}))
+	projIndep, _ := createBoundTestProject(t, f, "indep-repo")
+
+	cat.cfg.Projects = map[string]acp.Project{
+		projStatic.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+	}
+	commonDir := filepath.Join(projStatic.RootPath, ".git")
+	bindProjectInStore(t, f.s, makeFullProjectBinding(projLinked, commonDir, "sha1", cat, false, false, 2))
+	bindProjectInStore(t, f.s, makeFullProjectBinding(projIndep, filepath.Join(projIndep.RootPath, ".git"), "sha1", cat, false, false, 1))
+
+	runtime, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, runtime)
+	assertSharedRepoWorkspaceLockSerialized(t, workspaces, projStatic.RootPath, projLinked.RootPath)
+
+	var sharedInFlight, sharedMaxInFlight atomic.Int32
+	var indepOverlappedShared atomic.Bool
+	var orderMu sync.Mutex
+	var sharedOrder []string
+	indepEntered := make(chan struct{})
+	releaseIndep := make(chan struct{})
+
+	reqProjMap := make(map[string]string)
+	for i := range 3 {
+		reqProjMap[decode[domain.Request](t, mustMutateReq(t, f.s, projStatic.ID, "S-"+string(rune('1'+i)))).ID] = "S"
+		reqProjMap[decode[domain.Request](t, mustMutateReq(t, f.s, projLinked.ID, "L-"+string(rune('1'+i)))).ID] = "L"
+	}
+	idI := decode[domain.Request](t, mustMutateReq(t, f.s, projIndep.ID, "I-1")).ID
+	reqProjMap[idI] = "I"
+
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		tag := reqProjMap[turn.RequestID]
+		if tag == "I" {
+			close(indepEntered)
+			select {
+			case <-releaseIndep:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
+		} else {
+			recordAtomicMax(sharedInFlight.Add(1), &sharedMaxInFlight)
+			select {
+			case <-indepEntered:
+				indepOverlappedShared.Store(true)
+			default:
+			}
+			orderMu.Lock()
+			sharedOrder = append(sharedOrder, tag)
+			orderMu.Unlock()
+			time.Sleep(40 * time.Millisecond)
+			sharedInFlight.Add(-1)
+		}
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "Done "+tag)
+	}))
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: runtime, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	waitFenceSignal(t, indepEntered, "indepEntered")
+	acpEventually(t, func() bool {
+		orderMu.Lock()
+		n := len(sharedOrder)
+		orderMu.Unlock()
+		return n == 6
+	})
+	close(releaseIndep)
+	acpEventually(t, func() bool {
+		turns, e := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: idI})
+		return e == nil && len(turns) == 1 && turns[0].Status == "closed"
+	})
+	stop()
+
+	if sharedMaxInFlight.Load() != 1 {
+		t.Fatalf("shared linked worktree exceeded strictest limit=1: max concurrent=%d", sharedMaxInFlight.Load())
+	}
+	if !indepOverlappedShared.Load() {
+		t.Fatal("independent project did not run concurrently alongside shared-repo projects")
+	}
+	orderMu.Lock()
+	order := append([]string(nil), sharedOrder...)
+	orderMu.Unlock()
+	if len(order) != 6 || (order[0] == order[1] && order[1] == order[2]) {
+		t.Fatalf("shared-repo fairness violated (starvation in first 3 turns): %v", order)
+	}
+}
+
+func assertGlobalStorageFailureAbortsWorkers(t *testing.T, cat runtimeTestCatalog) {
+	t.Helper()
+	f2 := setup(t)
+	paths2 := local.Paths{DataDir: filepath.Dir(f2.path), TokenFile: filepath.Join(t.TempDir(), "owner2.token")}
+	inst2, err := f2.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projStoreFail, _ := createBoundTestProject(t, f2, "store-fail")
+	bindProjectInStore(t, f2.s, makeFullProjectBinding(projStoreFail, filepath.Join(projStoreFail.RootPath, ".git"), "sha1", cat, false, false, 1))
+	rt2, err := app.NewACPRuntime(t.Context(), f2.s, paths2, inst2, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warmReq := decode[domain.Request](t, mustMutateReq(t, f2.s, projStoreFail.ID, "warm successful cycle before DB close")).ID
+	entered := make(chan string, 2)
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		entered <- turn.RequestID
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f2.s, turn.RequestID, "warm cycle ok")
+	}))
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	done2 := make(chan error, 1)
+	workers2 := app.ACPWorkers{Runtime: rt2, Database: f2.s, Paths: paths2, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1"}
+	go func() { done2 <- workers2.Run(ctx2) }()
+
+	// Wait for an observable completed worker cycle before injecting the storage failure.
+	waitTurnEntered(t, entered, warmReq)
+	waitRequestTurnClosedUnblocked(t, f2.s, warmReq)
+	select {
+	case err := <-done2:
+		t.Fatalf("ACPWorkers exited prematurely before DB close: %v", err)
+	default:
+	}
+
+	if err := f2.s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done2:
+		if err == nil || !strings.Contains(err.Error(), "database is closed") {
+			t.Fatalf("expected SQLite database-closed storage error after DB close, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ACPWorkers did not abort after global SQLite storage failure")
+	}
+}
+
+func waitIsolatedFailureResults(t *testing.T, s *store.Store, reqGit, reqAdp, reqRev, reqOk string, healthyDone *atomic.Bool) {
+	t.Helper()
+	acpEventually(t, func() bool {
+		tGit, e1 := s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqGit})
+		tAdp, e2 := s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqAdp})
+		revs, e3 := s.ListRequestReviews(t.Context(), reqRev)
+		tOk, e4 := s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqOk})
+		return e1 == nil && len(tGit) == 1 && tGit[0].Blocked &&
+			e2 == nil && len(tAdp) == 1 && tAdp[0].Blocked &&
+			e3 == nil && len(revs) == 1 && revs[0].State == domain.RequestReviewError &&
+			e4 == nil && len(tOk) == 1 && tOk[0].Status == "closed" && !tOk[0].Blocked && healthyDone.Load()
+	})
+}
+
+// TestACPWorkersFailureIsolationVsGlobalAdmissionAndStorageShutdown proves that
+// Git, adapter, and review failures on one project stay isolated without
+// interrupting independent healthy projects, whereas daemon ownership lock loss
+// or SQLite storage failure immediately halts unsafe dispatch globally.
+func TestACPWorkersFailureIsolationVsGlobalAdmissionAndStorageShutdown(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projHealthy, _ := createBoundTestProject(t, f, "iso-healthy")
+	projGitFail, _ := createBoundTestProject(t, f, "iso-git-fail")
+	projAdapterFail, _ := createBoundTestProject(t, f, "iso-adapter-fail")
+	projRevFail, _ := createBoundTestProject(t, f, "iso-rev-fail")
+	setProjectReviewMode(t, f.s, projRevFail.ID, domain.ReviewModeRevmux)
+
+	for _, p := range []domain.Project{projHealthy, projGitFail, projAdapterFail, projRevFail} {
+		bindProjectInStore(t, f.s, makeFullProjectBinding(p, filepath.Join(p.RootPath, ".git"), "sha1", cat, p.ID == projRevFail.ID, false, 1))
+	}
+
+	var admissionErr atomic.Value
+	checkAdmission := func() error {
+		if v := admissionErr.Load(); v != nil {
+			return v.(error)
+		}
+		return nil
+	}
+	runtime, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, checkAdmission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, runtime)
+
+	reqRev, cardRev, headRev := prepareRequestForManualReviewOnProject(t, f, workspaces, projRevFail)
+	if _, err := workspaces.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: reqRev, Actor: domain.Coordinator, Action: "request-review",
+	}, uuid.NewV4().String(), store.RequestInput{
+		Revision: headRev, Verification: "verified", CardVersions: []string{cardRev + "@4"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(projGitFail.RootPath, ".git")); err != nil {
+		t.Fatal(err)
+	}
+
+	reqHealthy := decode[domain.Request](t, mustMutateReq(t, f.s, projHealthy.ID, "Healthy work")).ID
+	reqGitFail := decode[domain.Request](t, mustMutateReq(t, f.s, projGitFail.ID, "Git fail work")).ID
+	reqAdapterFail := decode[domain.Request](t, mustMutateReq(t, f.s, projAdapterFail.ID, "Adapter fail work")).ID
+
+	var healthyDone atomic.Bool
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if turn.RequestID == reqAdapterFail {
+			return acp.TurnObservation{FailureKind: acp.FailureSpawn}, errors.New("synthetic adapter crash")
+		}
+		if err := turn.BeforePrompt("sess-healthy", acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		time.Sleep(60 * time.Millisecond)
+		err := startAndAskCoordinator(ctx, f.s, turn.RequestID, "Healthy ok")
+		healthyDone.Store(true)
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, err
+	}))
+	t.Cleanup(app.SetRunRevmuxForTest(func(_ context.Context, _ revmuxrun.Config, _ revmuxrun.RunInput) revmuxrun.RunResult {
+		return revmuxrun.RunResult{Outcome: revmuxrun.OutcomeError, ExitCode: 2, Reason: "synthetic revmux failure"}
+	}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	workers := app.ACPWorkers{
+		Runtime: runtime, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces, CheckAdmission: checkAdmission,
+	}
+	go func() { done <- workers.Run(ctx) }()
+
+	waitIsolatedFailureResults(t, f.s, reqGitFail, reqAdapterFail, reqRev, reqHealthy, &healthyDone)
+	select {
+	case err := <-done:
+		t.Fatalf("per-project failures aborted global ACPWorkers: %v", err)
+	default:
+	}
+
+	// Simulate global daemon ownership lock loss -> Refresh refuses AND ACPWorkers stops immediately.
+	errLost := errors.New("daemon ownership lock lost")
+	admissionErr.Store(errLost)
+	if _, err := runtime.Refresh(t.Context()); !errors.Is(err, errLost) {
+		t.Fatalf("expected Refresh to fail on lock loss, got %v", err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, errLost) {
+			t.Fatalf("expected ACPWorkers to stop with lock loss error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ACPWorkers did not stop after daemon ownership lock loss")
+	}
+	cancel()
+
+	assertGlobalStorageFailureAbortsWorkers(t, cat)
+}
+
+func assertNoTurnEnteredWithin(t *testing.T, entered <-chan string, d time.Duration, msg string) {
+	t.Helper()
+	select {
+	case id := <-entered:
+		t.Fatalf("%s: unexpected turn entered for %s", msg, id)
+	case <-time.After(d):
+	}
+}
+
+func waitTurnEntered(t *testing.T, entered <-chan string, wantID string) {
+	t.Helper()
+	select {
+	case id := <-entered:
+		if id != wantID {
+			t.Fatalf("entered turn for %s, want %s", id, wantID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for turn %s to enter BeforePrompt", wantID)
+	}
+}
+
+func waitRequestTurnClosedUnblocked(t *testing.T, s *store.Store, reqID string) {
+	t.Helper()
+	acpEventually(t, func() bool {
+		turns, err := s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqID})
+		return err == nil && len(turns) == 1 && turns[0].Status == "closed" && !turns[0].Blocked
+	})
+}
+
+func enqueueTestResearchWithCommonDir(t *testing.T, s *store.Store, proj domain.Project, commonDir, baseSHA string) domain.EpicGoal {
+	t.Helper()
+	goalRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
+		ProjectID: proj.ID, Brief: "Research on restored linked worktree",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var goal domain.EpicGoal
+	if err := json.Unmarshal(goalRes.Body, &goal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
+		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: proj.RootPath, RepoCommonDir: commonDir, BaseSHA: baseSHA,
+		Binding: store.EpicResearchBinding{Mode: "landlock", Fingerprint: strings.Repeat("a", 64)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return goal
+}
+
+// TestACPWorkersRestoredLinkedWorktreeEnforcesSharedLimitAndResumesWithoutRestart
+// is a regression test for a static linked-worktree project whose directory was
+// temporarily absent during NewACPRuntime and restored before dispatch:
+//   - RequestWorkspaces lock keys synchronize on the restored live Git common dir.
+//   - No separate slot is granted by path while the main checkout holds the shared
+//     Git slot (covering both ACP turns and queued background research).
+//   - An independent project still executes in parallel.
+//   - Once the main checkout releases its slot, the linked worktree's queued work
+//     continues automatically without restarting arteld/ACPWorkers.
+func TestACPWorkersRestoredLinkedWorktreeEnforcesSharedLimitAndResumesWithoutRestart(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainProj, shaMain := createBoundTestProject(t, f, "restored-common")
+	linked := filepath.Join(filepath.Dir(mainProj.RootPath), "restored-linked")
+	runGitInDir(t, mainProj.RootPath, "worktree", "add", "-b", "restored-linked", linked)
+	linked, err = filepath.EvalSymlinks(linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondProj := decode[domain.Project](t, f.run(app.Command{Action: app.CreateProject, Name: ptr("static-linked"), RootPath: ptr(linked)}))
+	indepProj, _ := createBoundTestProject(t, f, "restored-indep")
+
+	cat.cfg.Projects = map[string]acp.Project{
+		secondProj.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+	}
+	bindProjectInStore(t, f.s, makeFullProjectBinding(mainProj, filepath.Join(mainProj.RootPath, ".git"), "sha1", cat, false, false, 1))
+	bindProjectInStore(t, f.s, makeFullProjectBinding(indepProj, filepath.Join(indepProj.RootPath, ".git"), "sha1", cat, false, false, 1))
+
+	// Hide linked worktree during NewACPRuntime so initial snapshot lacks its RepoCommonDir.
+	if err = os.Rename(linked, linked+".away"); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(linked+".away", linked); err != nil {
+		t.Fatal(err)
+	}
+
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
+	assertSharedRepoWorkspaceLockSerialized(t, workspaces, mainProj.RootPath, linked)
+
+	firstReq := decode[domain.Request](t, mustMutateReq(t, f.s, mainProj.ID, "hold first")).ID
+	entered := make(chan string, 4)
+	releaseFirst := make(chan struct{})
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		entered <- turn.RequestID
+		if turn.RequestID == firstReq {
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
+		}
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "Done")
+	}))
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	defer stop()
+
+	waitTurnEntered(t, entered, firstReq)
+
+	// Queue both an ACP request and epic research on restored linked worktree -> both must wait while firstReq holds the shared repo.
+	secondReq := decode[domain.Request](t, mustMutateReq(t, f.s, secondProj.ID, "second linked")).ID
+	goalLinked := enqueueTestResearchWithCommonDir(t, f.s, secondProj, filepath.Join(mainProj.RootPath, ".git"), shaMain)
+
+	// Independent project still runs concurrently while shared repo is busy.
+	indepReq := decode[domain.Request](t, mustMutateReq(t, f.s, indepProj.ID, "independent parallel")).ID
+	waitTurnEntered(t, entered, indepReq)
+	waitRequestTurnClosedUnblocked(t, f.s, indepReq)
+
+	assertNoTurnEnteredWithin(t, entered, 600*time.Millisecond, "restored linked worktree exceeded shared limit 1")
+	gView, err := f.s.ReadEpicGoal(t.Context(), secondProj.ID, goalLinked.ID)
+	if err != nil || gView.Research == nil || gView.Research.State != domain.EpicResearchQueued {
+		t.Fatalf("expected linked research to stay queued while main checkout holds shared slot, got %+v err=%v", gView.Research, err)
+	}
+
+	// Release firstReq -> linked worktree automatically proceeds without restart.
+	close(releaseFirst)
+	waitRequestTurnClosedUnblocked(t, f.s, firstReq)
+	waitTurnEntered(t, entered, secondReq)
+	waitRequestTurnClosedUnblocked(t, f.s, secondReq)
+}
+
+// TestACPWorkersSwappedStaticRootEnforcesSharedLimitAndResumesWithoutRestart
+// proves that when a static project initially resolved as an independent repo
+// has its directory replaced on disk by a linked worktree of an active repo,
+// live pre-claim Git inspection updates the shared repo group and lock keys so
+// no second concurrent slot is granted, and work continues after release.
+func TestACPWorkersSwappedStaticRootEnforcesSharedLimitAndResumesWithoutRestart(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainProj, _ := createBoundTestProject(t, f, "swap-common")
+	secondProj, _ := createBoundTestProject(t, f, "swap-static-orig")
+	cat.cfg.Projects = map[string]acp.Project{
+		secondProj.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+	}
+	bindProjectInStore(t, f.s, makeFullProjectBinding(mainProj, filepath.Join(mainProj.RootPath, ".git"), "sha1", cat, false, false, 1))
+
+	// Initially secondProj is an independent Git repo in the snapshot.
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
+
+	firstReq := decode[domain.Request](t, mustMutateReq(t, f.s, mainProj.ID, "hold swap first")).ID
+	entered := make(chan string, 2)
+	releaseFirst := make(chan struct{})
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		entered <- turn.RequestID
+		if turn.RequestID == firstReq {
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
+		}
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "Done")
+	}))
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	defer stop()
+
+	waitTurnEntered(t, entered, firstReq)
+
+	// While firstReq is running, replace secondProj.RootPath with a linked worktree of mainProj.
+	if err := os.RemoveAll(secondProj.RootPath); err != nil {
+		t.Fatal(err)
+	}
+	runGitInDir(t, mainProj.RootPath, "worktree", "add", "-b", "swapped-linked", secondProj.RootPath)
+	assertSharedRepoWorkspaceLockSerialized(t, workspaces, mainProj.RootPath, secondProj.RootPath)
+
+	secondReq := decode[domain.Request](t, mustMutateReq(t, f.s, secondProj.ID, "swapped linked req")).ID
+	assertNoTurnEnteredWithin(t, entered, 600*time.Millisecond, "swapped static linked worktree exceeded shared limit 1")
+
+	close(releaseFirst)
+	waitRequestTurnClosedUnblocked(t, f.s, firstReq)
+	waitTurnEntered(t, entered, secondReq)
+	waitRequestTurnClosedUnblocked(t, f.s, secondReq)
+}
+
+func closeRequestWithSingleCard(ctx context.Context, t *testing.T, s *store.Store, reqID, worktreeDir, summary string) error {
+	t.Helper()
+	headRev := runGitInDir(t, worktreeDir, "rev-parse", "HEAD")
+	if _, err := s.MutateRequest(ctx, store.RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "start",
+	}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		return err
+	}
+	cardRes, err := s.MutateRequest(ctx, store.RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "add-card",
+	}, uuid.NewV4().String(), store.RequestInput{Title: "card-" + reqID})
+	if err != nil {
+		return err
+	}
+	card := decode[domain.RequestCard](t, cardRes)
+	for _, step := range []struct {
+		actor string
+		input store.RequestInput
+	}{
+		{actor: card.ID, input: store.RequestInput{State: "development", ExpectedVersion: 1}},
+		{actor: card.ID, input: store.RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}},
+		{actor: domain.Coordinator, input: store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}},
+	} {
+		if _, err := s.MutateRequest(ctx, store.RequestTarget{
+			RequestID: reqID, Actor: step.actor, CardID: card.ID, Action: "move",
+		}, uuid.NewV4().String(), step.input); err != nil {
+			return err
+		}
+	}
+	_, err = s.MutateRequest(ctx, store.RequestTarget{
+		RequestID: reqID, Actor: domain.Coordinator, Action: "close",
+	}, uuid.NewV4().String(), store.RequestInput{
+		Revision: headRev, Verification: "verified", Summary: summary,
+	})
+	return err
+}
+
+// TestACPWorkersActiveLinkedReplacedEnforcesSharedLimitAndSeparatesAfterCompletion
+// reproduces replacing an active static linked-worktree root with a new
+// independent Git repository and calling Refresh while its turn is still
+// running: the main checkout sharing the original Git common dir MUST wait
+// until the active turn finishes, independent projects stay parallel, the main
+// checkout resumes automatically without restart, and once the old request is
+// closed a new request on the replaced directory runs independently in parallel
+// without permanently merging the historical repository.
+func TestACPWorkersActiveLinkedReplacedEnforcesSharedLimitAndSeparatesAfterCompletion(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainProj, _ := createBoundTestProject(t, f, "active-replace-common")
+	indepProj, _ := createBoundTestProject(t, f, "active-replace-indep")
+	linked := filepath.Join(filepath.Dir(mainProj.RootPath), "active-replace-linked")
+	runGitInDir(t, mainProj.RootPath, "worktree", "add", "-b", "active-replace-linked", linked)
+	secondProj := decode[domain.Project](t, f.run(app.Command{Action: app.CreateProject, Name: ptr("static-active-linked"), RootPath: ptr(linked)}))
+
+	cat.cfg.Projects = map[string]acp.Project{
+		secondProj.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+	}
+	bindProjectInStore(t, f.s, makeFullProjectBinding(mainProj, filepath.Join(mainProj.RootPath, ".git"), "sha1", cat, false, false, 1))
+	bindProjectInStore(t, f.s, makeFullProjectBinding(indepProj, filepath.Join(indepProj.RootPath, ".git"), "sha1", cat, false, false, 1))
+
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstReq := decode[domain.Request](t, mustMutateReq(t, f.s, secondProj.ID, "hold active linked")).ID
+	entered := make(chan string, 8)
+	workDirs := make(chan string, 8)
+	releaseFirst := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	var secondReqID, newLinkedReqID string
+	var idsMu sync.Mutex
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		workDirs <- turn.Workspace
+		entered <- turn.RequestID
+		idsMu.Lock()
+		secID := secondReqID
+		idsMu.Unlock()
+		switch turn.RequestID {
+		case firstReq:
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
+			// Close firstReq on release so historical completed work does not stay open.
+			if err := closeRequestWithSingleCard(ctx, t, f.s, turn.RequestID, turn.Workspace, "done old linked"); err != nil {
+				return acp.TurnObservation{}, err
+			}
+			return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, nil
+		case secID:
+			select {
+			case <-releaseSecond:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
+			return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "Done main")
+		default:
+			return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "Done")
+		}
+	}))
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1",
+	})
+	defer stop()
+
+	waitTurnEntered(t, entered, firstReq)
+	firstDir := <-workDirs
+	if full := runGitInDir(t, firstDir, "rev-parse", "--path-format=absolute", "--git-common-dir"); full != filepath.Join(mainProj.RootPath, ".git") {
+		t.Fatalf("unexpected first worktree common dir %q", full)
+	}
+
+	// Replace active linked directory with a brand-new independent Git repo and refresh snapshot.
+	if err := os.Rename(linked, linked+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(linked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initFixtureGitRepo(t, linked)
+	if _, err := rt.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Main checkout sharing original Git common dir MUST wait while firstReq still holds it.
+	secReq := decode[domain.Request](t, mustMutateReq(t, f.s, mainProj.ID, "second main")).ID
+	idsMu.Lock()
+	secondReqID = secReq
+	idsMu.Unlock()
+
+	// Independent project still runs concurrently while original shared repo is held.
+	indepReq := decode[domain.Request](t, mustMutateReq(t, f.s, indepProj.ID, "indep parallel")).ID
+	waitTurnEntered(t, entered, indepReq)
+	<-workDirs
+	waitRequestTurnClosedUnblocked(t, f.s, indepReq)
+
+	assertNoTurnEnteredWithin(t, entered, 800*time.Millisecond, "main checkout exceeded shared limit 1 while replaced linked turn was still running")
+
+	// Release and close firstReq -> main checkout resumes automatically without restart.
+	close(releaseFirst)
+	waitRequestTurnClosedUnblocked(t, f.s, firstReq)
+	waitTurnEntered(t, entered, secReq)
+	secDir := <-workDirs
+	if full := runGitInDir(t, secDir, "rev-parse", "--path-format=absolute", "--git-common-dir"); full != filepath.Join(mainProj.RootPath, ".git") {
+		t.Fatalf("unexpected second worktree common dir %q", full)
+	}
+
+	// While secReq holds main/.git, a new request on replaced linked/.git MUST run in parallel
+	// (historical completed firstReq must not permanently merge linked/.git with main/.git).
+	newLinkedReqID = decode[domain.Request](t, mustMutateReq(t, f.s, secondProj.ID, "new independent linked")).ID
+	waitTurnEntered(t, entered, newLinkedReqID)
+	newLinkedDir := <-workDirs
+	if full := runGitInDir(t, newLinkedDir, "rev-parse", "--path-format=absolute", "--git-common-dir"); full != filepath.Join(linked, ".git") {
+		t.Fatalf("unexpected replaced linked worktree common dir %q", full)
+	}
+	waitRequestTurnClosedUnblocked(t, f.s, newLinkedReqID)
+
+	close(releaseSecond)
+	waitRequestTurnClosedUnblocked(t, f.s, secReq)
+}
+
+func TestACPRuntimeUnloadedSnapshotLeavesServicedMapsNilForStartupReconciliation(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.Context(), filepath.Join(dataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	instance, err := st.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := local.Paths{DataDir: dataDir, TokenFile: filepath.Join(base, "owner.token")}
+
+	unloaded, err := app.NewACPRuntime(t.Context(), st, paths, instance, false, acp.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unloadedSnap := unloaded.Snapshot()
+	if unloadedSnap.ServicedReviews != nil || unloadedSnap.ServicedCoordinators != nil {
+		t.Fatalf("expected nil serviced maps when acpLoaded=false (so startup reconciliation reports acp_not_configured), got reviews=%#v coords=%#v",
+			unloadedSnap.ServicedReviews, unloadedSnap.ServicedCoordinators)
+	}
+
+	loadedEmpty, err := app.NewACPRuntime(t.Context(), st, paths, instance, true, acp.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadedSnap := loadedEmpty.Snapshot()
+	if loadedSnap.ServicedReviews == nil || loadedSnap.ServicedCoordinators == nil {
+		t.Fatalf("expected non-nil serviced maps when acpLoaded=true (so unconfigured projects report coordinator_profile_not_configured), got reviews=%#v coords=%#v",
+			loadedSnap.ServicedReviews, loadedSnap.ServicedCoordinators)
+	}
+}
+
+func assertRefreshAfterCommitBoundsAndAdmission(t *testing.T, rt *app.ACPRuntime, admissionErr *atomic.Pointer[error]) {
+	t.Helper()
+	release := app.HoldACPRuntimeRefreshLockForTest(rt)
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 40*time.Millisecond)
+	defer cancelShort()
+	if _, err := rt.Refresh(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		release()
+		t.Fatalf("expected Refresh to honor ctx deadline while waiting on refresh lock, got %v", err)
+	}
+	canceledCtx, cancelReq := context.WithCancel(t.Context())
+	cancelReq()
+	_, err := rt.RefreshAfterCommit(canceledCtx, 40*time.Millisecond)
+	release()
+	var domErr *domain.Error
+	if !errors.As(err, &domErr) || domErr.Code != "timeout" {
+		t.Fatalf("expected domain timeout error from RefreshAfterCommit while lock held, got %v", err)
+	}
+
+	genBefore := rt.Snapshot().Generation
+	lost := errors.New("owner lock lost")
+	admissionErr.Store(&lost)
+	_, err = rt.RefreshAfterCommit(t.Context(), time.Second)
+	admissionErr.Store(nil)
+	if !errors.As(err, &domErr) || domErr.Code != "daemon_unavailable" {
+		t.Fatalf("expected daemon_unavailable from RefreshAfterCommit on lock loss, got %v", err)
+	}
+	if rt.Snapshot().Generation != genBefore {
+		t.Fatalf("RefreshAfterCommit published snapshot after admission loss: gen %d -> %d", genBefore, rt.Snapshot().Generation)
+	}
+}
+
+// TestACPRuntimeArchiveRestartUnarchiveAndPostCommitRefresh proves that after
+// archiving a bound project and restarting the daemon runtime, unarchiving via
+// EditProject (PATCH archived=false) refreshes ACPRuntime even if the caller's
+// HTTP context is canceled immediately after SQLite commit, restoring readiness
+// and live worker dispatch with the original durable binding without restart,
+// RecoverACP, or re-attach; and verifies RefreshAfterCommit's bounded wait and
+// daemon admission lock checks for reuse by project attachment.
+func TestACPRuntimeArchiveRestartUnarchiveAndPostCommitRefresh(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proj, _ := createBoundTestProject(t, f, "archive-unarchive-bound")
+	bindProjectInStore(t, f.s, makeFullProjectBinding(proj, filepath.Join(proj.RootPath, ".git"), "sha1", cat, false, false, 1))
+
+	// Archive the bound project before simulated daemon restart.
+	archivedTrue := true
+	if _, err := app.New(f.s).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+proj.ID, app.Command{
+		Action: app.EditProject, ProjectID: proj.ID, Archived: &archivedTrue, ExpectedVersion: proj.Version,
+	}); err != nil {
+		t.Fatalf("archive project: %v", err)
+	}
+
+	// Simulate daemon restart: NewACPRuntime skips archived project so it is absent from runtime.
+	var admissionErr atomic.Pointer[error]
+	checkAdmission := func() error {
+		if p := admissionErr.Load(); p != nil {
+			return *p
+		}
+		return nil
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, checkAdmission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rt)
+	if _, ok := rt.Snapshot().Resolved.Config.Projects[proj.ID]; ok {
+		t.Fatalf("archived project %s unexpectedly present in restarted runtime snapshot", proj.ID)
+	}
+
+	entered := make(chan string, 4)
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		entered <- turn.RequestID
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "unarchived ok")
+	}))
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1",
+	})
+	defer stop()
+
+	// Unarchive via Service.Execute while simulating HTTP cancellation strictly after SQLite commit.
+	svc := app.NewWithRuntime(f.s, rt)
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	app.SetServiceAfterCommitHookForTest(svc, func(context.Context) error {
+		cancelReq()
+		return nil
+	})
+	archivedFalse := false
+	unarchiveKey := uuid.NewV4().String()
+	res, err := svc.Execute(reqCtx, unarchiveKey, "PATCH", "/v1/projects/"+proj.ID, app.Command{
+		Action: app.EditProject, ProjectID: proj.ID, Archived: &archivedFalse, ExpectedVersion: proj.Version + 1,
+	})
+	if err != nil {
+		t.Fatalf("unarchive with post-commit canceled ctx failed: %v", err)
+	}
+	// Replay with identical Idempotency-Key (lost HTTP response recovery) succeeds cleanly.
+	app.SetServiceAfterCommitHookForTest(svc, nil)
+	replayRes, err := svc.Execute(t.Context(), unarchiveKey, "PATCH", "/v1/projects/"+proj.ID, app.Command{
+		Action: app.EditProject, ProjectID: proj.ID, Archived: &archivedFalse, ExpectedVersion: proj.Version + 1,
+	})
+	if err != nil || string(replayRes.Body) != string(res.Body) {
+		t.Fatalf("idempotent unarchive replay mismatch: err=%v body=%s want=%s", err, string(replayRes.Body), string(res.Body))
+	}
+
+	// Stored durable binding is immediately restored in runtime and readiness without restart or re-attach.
+	if _, ok := rt.Snapshot().Resolved.BoundProjects[proj.ID]; !ok {
+		t.Fatalf("expected restored durable binding for %s in runtime snapshot after unarchive", proj.ID)
+	}
+	rep, err := readiness.Check(t.Context(), proj.ID)
+	if err != nil || !rep.Ready || !rep.Configured.ACPProjectConfigured {
+		t.Fatalf("expected unarchived project ready without restart, got rep=%+v err=%v", rep, err)
+	}
+
+	// Live ACPWorkers dispatches new work on the unarchived project without restart.
+	reqID := decode[domain.Request](t, mustMutateReq(t, f.s, proj.ID, "work after unarchive")).ID
+	waitTurnEntered(t, entered, reqID)
+	waitRequestTurnClosedUnblocked(t, f.s, reqID)
+
+	// Re-archiving via PATCH removes the project from runtime without restart.
+	if _, err := svc.Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+proj.ID, app.Command{
+		Action: app.EditProject, ProjectID: proj.ID, Archived: &archivedTrue, ExpectedVersion: proj.Version + 2,
+	}); err != nil {
+		t.Fatalf("re-archive project: %v", err)
+	}
+	if _, ok := rt.Snapshot().Resolved.Config.Projects[proj.ID]; ok {
+		t.Fatalf("re-archived project %s still present in runtime snapshot", proj.ID)
+	}
+
+	assertRefreshAfterCommitBoundsAndAdmission(t, rt, &admissionErr)
+}
+
+func makeResearchEnabledRuntimeCatalog(t *testing.T) (runtimeTestCatalog, acp.ResearchConfig, acp.ResearchConfig) {
+	t.Helper()
+	cat := makeRuntimeTestCatalog(t)
+	resBase := makePrivateDir(t, t.TempDir(), "res-profiles")
+	nativeHome := makePrivateDir(t, resBase, "native-home")
+	policyFile := filepath.Join(nativeHome, "policy.json")
+	if err := local.WritePrivateFile(policyFile, []byte(`{"sandbox":"read-only"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	nativeRes := acp.ResearchConfig{
+		Mode:           acp.ResearchNative,
+		TrustedAdapter: true,
+		Profile: &acp.Profile{
+			Command: []string{cat.coord.Command[0]},
+			Home:    nativeHome,
+			Model:   "gpt-5.4",
+		},
+		SandboxOption: &acp.Option{ID: "sandbox", Value: "read-only"},
+		PolicyFile:    policyFile,
+	}
+	landlockRes := acp.ResearchConfig{Mode: acp.ResearchLandlock}
+	// Landlock coordinator must reside in an allowed system path (/usr/bin/true).
+	cat.coord.Command = []string{"/usr/bin/true"}
+	cat.cfg.Profiles["coord"] = cat.coord
+	cat.cfg.ResearchProfiles = map[string]acp.ResearchConfig{
+		"res-native":   nativeRes,
+		"res-landlock": landlockRes,
+	}
+	return cat, nativeRes, landlockRes
+}
+
+func enqueueBoundResearchForTest(t *testing.T, s *store.Store, readiness *app.ProjectReadiness, proj domain.Project, sha string) domain.EpicGoal {
+	t.Helper()
+	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, filepath.Join(proj.RootPath, ".git"), s.DataDir()+".worktrees")
+	if err != nil {
+		t.Fatalf("ResearchBinding(%s): %v", proj.Name, err)
+	}
+	goalRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
+		ProjectID: proj.ID, Brief: "Optional research for " + proj.Name,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var goal domain.EpicGoal
+	if err := json.Unmarshal(goalRes.Body, &goal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
+		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: proj.RootPath,
+		RepoCommonDir: filepath.Join(proj.RootPath, ".git"), BaseSHA: sha, Binding: binding,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return goal
+}
+
+type bindingTimeoutAndResearchFixture struct {
+	f                                  *fixture
+	paths                              local.Paths
+	rt                                 *app.ACPRuntime
+	readiness                          *app.ProjectReadiness
+	workspaces                         *app.RequestWorkspaces
+	projHealthy, projTimeout           domain.Project
+	projStale, projNative              domain.Project
+	projLandlock                       domain.Project
+	shaNative, shaLandlock             string
+	supervisionErr, isolationErr       atomic.Pointer[error]
+	nativeResearchRan, badAdapterCalls atomic.Int32
+}
+
+func setupBindingTimeoutAndResearchFixture(t *testing.T) *bindingTimeoutAndResearchFixture {
+	t.Helper()
+	f := setup(t)
+	cat, nativeRes, landlockRes := makeResearchEnabledRuntimeCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fx := &bindingTimeoutAndResearchFixture{f: f, paths: paths}
+	fx.projHealthy, _ = createBoundTestProject(t, f, "neighbor-healthy")
+	fx.projTimeout, _ = createBoundTestProject(t, f, "binding-timeout")
+	fx.projStale, _ = createBoundTestProject(t, f, "stale-root-toctou")
+	fx.projNative, fx.shaNative = createBoundTestProject(t, f, "research-native")
+	fx.projLandlock, fx.shaLandlock = createBoundTestProject(t, f, "research-landlock")
+	altRoot := makePrivateDir(t, t.TempDir(), "stale-moved-root")
+
+	for _, p := range []domain.Project{fx.projHealthy, fx.projTimeout, fx.projStale} {
+		bindProjectInStore(t, f.s, makeFullProjectBinding(p, filepath.Join(p.RootPath, ".git"), "sha1", cat, false, false, 1))
+	}
+	bNative := makeFullProjectBinding(fx.projNative, filepath.Join(fx.projNative.RootPath, ".git"), "sha1", cat, false, false, 1)
+	bNative.Research = &domain.ProfileRef{Name: "res-native", Version: nativeRes.Version()}
+	bindProjectInStore(t, f.s, bNative)
+
+	bLandlock := makeFullProjectBinding(fx.projLandlock, filepath.Join(fx.projLandlock.RootPath, ".git"), "sha1", cat, false, false, 1)
+	bLandlock.Research = &domain.ProfileRef{Name: "res-landlock", Version: landlockRes.Version()}
+	bindProjectInStore(t, f.s, bLandlock)
+
+	fx.rt, err = app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.readiness = app.NewProjectReadinessWithRuntime(f.s, paths, instance, fx.rt)
+	fx.workspaces = app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, fx.rt)
+
+	// Mutate projStale's root_path via manual Service WITHOUT refreshing rt to reproduce TOCTOU stale binding.
+	if _, err := app.New(f.s).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+fx.projStale.ID, app.Command{
+		Action: app.EditProject, ProjectID: fx.projStale.ID, RootPath: &altRoot, ExpectedVersion: fx.projStale.Version,
+	}); err != nil {
+		t.Fatalf("mutate stale root_path: %v", err)
+	}
+
+	installBindingTimeoutAndResearchHooks(t, fx)
+	return fx
+}
+
+func installBindingTimeoutAndResearchHooks(t *testing.T, fx *bindingTimeoutAndResearchFixture) {
+	t.Helper()
+	t.Cleanup(app.SetTurnBindingLookupCtxHookForTest(func(ctx context.Context, projectID string) (context.Context, context.CancelFunc) {
+		if projectID == fx.projTimeout.ID {
+			return context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		}
+		return ctx, func() {}
+	}))
+	supFail := acp.ErrResearchSupervisionUnavailable
+	isoFail := acp.ErrIsolationUnavailable
+	fx.supervisionErr.Store(&supFail)
+	fx.isolationErr.Store(&isoFail)
+
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error {
+		if p := fx.supervisionErr.Load(); p != nil {
+			return *p
+		}
+		return nil
+	}))
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
+		if p := fx.isolationErr.Load(); p != nil {
+			return *p
+		}
+		return nil
+	}))
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.Mode == acp.ResearchNative {
+			fx.nativeResearchRan.Add(1)
+		}
+		return acp.ResearchTurnResult{Observation: acp.TurnObservation{FailureKind: acp.FailureRPCError}}, errors.New("synthetic research stop")
+	}))
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		val, err := fx.f.s.ReadRequest(ctx, store.RequestTarget{Actor: domain.RequestOwner, Action: "show", RequestID: turn.RequestID}, store.RequestQuery{})
+		if err != nil {
+			return acp.TurnObservation{}, err
+		}
+		if pid := val.(domain.Request).ProjectID; pid == fx.projTimeout.ID || pid == fx.projStale.ID {
+			fx.badAdapterCalls.Add(1)
+		}
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, fx.f.s, turn.RequestID, "ok")
+	}))
+}
+
+func turnClosedWithFailureKind(s *store.Store, ctx context.Context, reqID, wantKind string) bool {
+	turns, err := s.ListACPTurns(ctx, store.ACPTurnFilter{RequestID: reqID})
+	return err == nil && len(turns) == 1 && turns[0].Status == "closed" && turns[0].FailureKind != nil && *turns[0].FailureKind == wantKind
+}
+
+func researchFailedWithReason(s *store.Store, ctx context.Context, projID, goalID, wantReason string) bool {
+	view, err := s.ReadEpicGoal(ctx, projID, goalID)
+	return err == nil && view.Research != nil && view.Research.State == domain.EpicResearchFailed && view.Research.ReasonCode == wantReason
+}
+
+// TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation verifies:
+//   - DeadlineExceeded while reading ProjectACPBinding on one project fails only
+//     that turn locally with FailureTimeout without stopping healthy neighbors.
+//   - A stale durable binding (project root changed or archived without refresh)
+//     fails closed with FailureConfig and zero adapter launches.
+//   - Research supervision is required for BOTH Native and Landlock modes, Landlock
+//     isolation is required ONLY for Landlock mode, and optional research failure
+//     never blocks ordinary ACP work on the same or neighboring projects.
+func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t *testing.T) {
+	fx := setupBindingTimeoutAndResearchFixture(t)
+	s := fx.f.s
+
+	reqTimeout := decode[domain.Request](t, mustMutateReq(t, s, fx.projTimeout.ID, "Timeout binding read")).ID
+	reqStale := decode[domain.Request](t, mustMutateReq(t, s, fx.projStale.ID, "Stale binding")).ID
+	reqHealthy := decode[domain.Request](t, mustMutateReq(t, s, fx.projHealthy.ID, "Live neighbor")).ID
+	reqNativeOrd := decode[domain.Request](t, mustMutateReq(t, s, fx.projNative.ID, "Ordinary work despite failed research")).ID
+	goalNativeSup := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projNative, fx.shaNative)
+	goalLandlockSup := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projLandlock, fx.shaLandlock)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	workers := app.ACPWorkers{
+		Runtime: fx.rt, Database: s, Paths: fx.paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1", Workspaces: fx.workspaces,
+	}
+	go func() { done <- workers.Run(ctx) }()
+
+	acpEventually(t, func() bool {
+		return turnClosedWithFailureKind(s, t.Context(), reqTimeout, acp.FailureTimeout) &&
+			turnClosedWithFailureKind(s, t.Context(), reqStale, acp.FailureConfig) &&
+			researchFailedWithReason(s, t.Context(), fx.projNative.ID, goalNativeSup.ID, "isolation_unavailable") &&
+			researchFailedWithReason(s, t.Context(), fx.projLandlock.ID, goalLandlockSup.ID, "isolation_unavailable")
+	})
+	waitRequestTurnClosedUnblocked(t, s, reqHealthy)
+	waitRequestTurnClosedUnblocked(t, s, reqNativeOrd)
+	select {
+	case err := <-done:
+		t.Fatalf("binding timeout or research failure unexpectedly stopped ACPWorkers: %v", err)
+	default:
+	}
+	if fx.badAdapterCalls.Load() != 0 || fx.nativeResearchRan.Load() != 0 {
+		t.Fatalf("unexpected launches: adapter=%d nativeResearch=%d", fx.badAdapterCalls.Load(), fx.nativeResearchRan.Load())
+	}
+
+	// Enable supervision while keeping Landlock unavailable: Landlock still fails, Native proceeds.
+	fx.supervisionErr.Store(nil)
+	goalNativeOK := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projNative, fx.shaNative)
+	goalLandlockFail := enqueueBoundResearchForTest(t, s, fx.readiness, fx.projLandlock, fx.shaLandlock)
+	acpEventually(t, func() bool {
+		return researchFailedWithReason(s, t.Context(), fx.projNative.ID, goalNativeOK.ID, "research_execution_failed") &&
+			researchFailedWithReason(s, t.Context(), fx.projLandlock.ID, goalLandlockFail.ID, "isolation_unavailable")
+	})
+	if fx.nativeResearchRan.Load() != 1 {
+		t.Fatalf("expected Native research to run when supervision is available even without Landlock, got %d", fx.nativeResearchRan.Load())
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("ACPWorkers.Run exited with error on clean shutdown: %v", err)
+	}
+}

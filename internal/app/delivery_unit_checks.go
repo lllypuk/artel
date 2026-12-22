@@ -16,6 +16,7 @@ import (
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 const (
@@ -59,14 +60,12 @@ type ProjectDeliveryChecks struct {
 // detached HEAD and AssembledRevision both before and after execution.
 type TrustedDeliveryUnitCheckRunner struct {
 	projects map[string]ProjectDeliveryChecks
+	runtime  *ACPRuntime
+	store    *store.Store
 	gitBin   string
 }
 
-// NewDeliveryUnitCheckRunnerFromACP builds a TrustedDeliveryUnitCheckRunner
-// from projects declaring delivery_checks in --acp-config. It returns nil when
-// no project configures delivery checks so arteld preserves fail-closed
-// unconfigured behavior.
-func NewDeliveryUnitCheckRunnerFromACP(cfg acp.Config) *TrustedDeliveryUnitCheckRunner {
+func buildProjectDeliveryChecks(cfg acp.Config) map[string]ProjectDeliveryChecks {
 	projects := make(map[string]ProjectDeliveryChecks)
 	for projectID, proj := range cfg.Projects {
 		if proj.DeliveryChecks == nil {
@@ -88,10 +87,29 @@ func NewDeliveryUnitCheckRunnerFromACP(cfg acp.Config) *TrustedDeliveryUnitCheck
 			Checks:  specs,
 		}
 	}
+	return projects
+}
+
+// NewDeliveryUnitCheckRunnerFromACP builds a TrustedDeliveryUnitCheckRunner
+// from projects declaring delivery_checks in --acp-config. It returns nil when
+// no project configures delivery checks so arteld preserves fail-closed
+// unconfigured behavior.
+func NewDeliveryUnitCheckRunnerFromACP(cfg acp.Config) *TrustedDeliveryUnitCheckRunner {
+	projects := buildProjectDeliveryChecks(cfg)
 	if len(projects) == 0 {
 		return nil
 	}
 	return NewTrustedDeliveryUnitCheckRunner(projects)
+}
+
+// NewDeliveryUnitCheckRunnerFromRuntime builds a TrustedDeliveryUnitCheckRunner
+// backed by runtime's shared immutable snapshots and optional durable binding
+// verification against db.
+func NewDeliveryUnitCheckRunnerFromRuntime(db *store.Store, runtime *ACPRuntime) *TrustedDeliveryUnitCheckRunner {
+	return &TrustedDeliveryUnitCheckRunner{
+		runtime: runtime,
+		store:   db,
+	}
 }
 
 // NewTrustedDeliveryUnitCheckRunner constructs a runner from explicit
@@ -114,13 +132,32 @@ func NewTrustedDeliveryUnitCheckRunner(projects map[string]ProjectDeliveryChecks
 	return &TrustedDeliveryUnitCheckRunner{projects: copied}
 }
 
+func (r *TrustedDeliveryUnitCheckRunner) lookupProjectChecks(projectID string) (ProjectDeliveryChecks, *acp.DeliveryChecksConfig, bool) {
+	if r == nil {
+		return ProjectDeliveryChecks{}, nil, false
+	}
+	if r.runtime != nil {
+		snap := r.runtime.Snapshot()
+		if snap == nil || !snap.ACPLoaded {
+			return ProjectDeliveryChecks{}, nil, false
+		}
+		projCfg, ok := snap.DeliveryChecks[projectID]
+		if !ok {
+			return ProjectDeliveryChecks{}, nil, false
+		}
+		return projCfg, snap.Resolved.Config.Projects[projectID].DeliveryChecks, true
+	}
+	projCfg, ok := r.projects[projectID]
+	return projCfg, nil, ok
+}
+
 // HasProjectCheck reports whether projectID has a configured default named
 // delivery check so VerifyUnit can fail closed before Git inspection or checkout.
 func (r *TrustedDeliveryUnitCheckRunner) HasProjectCheck(projectID string) bool {
 	if r == nil || !validCanonicalUUID(projectID) {
 		return false
 	}
-	projCfg, ok := r.projects[projectID]
+	projCfg, _, ok := r.lookupProjectChecks(projectID)
 	if !ok || !acp.ValidDeliveryCheckName(projCfg.Default) {
 		return false
 	}
@@ -136,7 +173,7 @@ func (r *TrustedDeliveryUnitCheckRunner) RunChecks(ctx context.Context, req Deli
 	if !validCanonicalUUID(req.ProjectID) {
 		return DeliveryUnitCheckOutcome{}, domain.Conflict("invalid project identifier for delivery unit check")
 	}
-	projCfg, ok := r.projects[req.ProjectID]
+	projCfg, _, ok := r.lookupProjectChecks(req.ProjectID)
 	if !ok {
 		return DeliveryUnitCheckOutcome{}, domain.Conflict("delivery unit verification check is not configured for this project")
 	}
@@ -146,7 +183,7 @@ func (r *TrustedDeliveryUnitCheckRunner) RunChecks(ctx context.Context, req Deli
 // RunNamedCheck executes a specific owner-configured named check for
 // req.ProjectID in req.Workdir without invoking a shell.
 func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req DeliveryUnitVerifyRequest, checkName string) (DeliveryUnitCheckOutcome, error) {
-	spec, timeout, err := r.resolveProjectCheck(req, checkName)
+	spec, rawCfg, timeout, err := r.resolveProjectCheck(req, checkName)
 	if err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
@@ -156,6 +193,9 @@ func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req 
 	}
 	commonDir, err := verifyDetachedCheckoutHead(ctx, gitBin, req.Workdir, req.AssembledRevision, "")
 	if err != nil {
+		return DeliveryUnitCheckOutcome{}, err
+	}
+	if err := r.verifyDeliveryBinding(ctx, req, rawCfg, commonDir); err != nil {
 		return DeliveryUnitCheckOutcome{}, err
 	}
 	protected, err := collectProtectedRepoRoots(ctx, gitBin, req.ProjectRoot, req.Workdir, commonDir)
@@ -190,38 +230,64 @@ func (r *TrustedDeliveryUnitCheckRunner) RunNamedCheck(ctx context.Context, req 
 	}, nil
 }
 
-func (r *TrustedDeliveryUnitCheckRunner) resolveProjectCheck(req DeliveryUnitVerifyRequest, checkName string) (DeliveryUnitCheckSpec, time.Duration, error) {
+func (r *TrustedDeliveryUnitCheckRunner) verifyDeliveryBinding(ctx context.Context, req DeliveryUnitVerifyRequest, rawCfg *acp.DeliveryChecksConfig, checkoutCommonDir string) error {
+	if r.store == nil {
+		return nil
+	}
+	binding, bound, err := r.store.ProjectACPBinding(ctx, req.ProjectID)
+	if err != nil || !bound {
+		return err
+	}
+	if binding.CanonicalRoot != req.ProjectRoot ||
+		binding.RepoCommonDir != checkoutCommonDir ||
+		acp.VerifyDeliveryChecksProfileBinding(rawCfg, binding) != nil {
+		return domain.Conflict("bound delivery checks profile or repository identity changed before dispatch")
+	}
+	_, matched, repoErr := verifyLiveBoundRepo(ctx, req.ProjectRoot, binding)
+	if repoErr != nil {
+		if ctx.Err() != nil {
+			return mapCheckContextError(ctx.Err())
+		}
+		return domain.Conflict("bound delivery checks profile or repository identity changed before dispatch")
+	}
+	if !matched {
+		return domain.Conflict("bound delivery checks profile or repository identity changed before dispatch")
+	}
+	return nil
+}
+
+func (r *TrustedDeliveryUnitCheckRunner) resolveProjectCheck(req DeliveryUnitVerifyRequest, checkName string) (DeliveryUnitCheckSpec, *acp.DeliveryChecksConfig, time.Duration, error) {
 	if r == nil {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("delivery unit verification runner is unavailable")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("delivery unit verification runner is unavailable")
 	}
 	if !validCanonicalUUID(req.ProjectID) {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("invalid project identifier for delivery unit check")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("invalid project identifier for delivery unit check")
 	}
 	if err := validateCheckWorkdirAndRevision(req.ProjectRoot, req.Workdir, req.AssembledRevision); err != nil {
-		return DeliveryUnitCheckSpec{}, 0, err
+		return DeliveryUnitCheckSpec{}, nil, 0, err
 	}
-	projCfg, ok := r.projects[req.ProjectID]
+	projCfg, rawCfg, ok := r.lookupProjectChecks(req.ProjectID)
 	if !ok {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("delivery unit verification check is not configured for this project")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("delivery unit verification check is not configured for this project")
 	}
 	if !acp.ValidDeliveryCheckName(checkName) {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check name is invalid")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("configured delivery check name is invalid")
 	}
 	spec, ok := projCfg.Checks[checkName]
 	if !ok {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check is unknown for this project")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("configured delivery check is unknown for this project")
 	}
 	if !acp.ValidDeliveryCheckCommand(spec.Command) {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check command is invalid")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("configured delivery check command is invalid")
 	}
 	timeout := projCfg.Timeout
 	if timeout == 0 {
 		timeout = defaultDeliveryCheckTimeout
 	}
 	if timeout < 0 || timeout > maxDeliveryCheckTimeout {
-		return DeliveryUnitCheckSpec{}, 0, domain.Conflict("configured delivery check timeout exceeds limit")
+		return DeliveryUnitCheckSpec{}, nil, 0, domain.Conflict("configured delivery check timeout exceeds limit")
 	}
-	return spec, timeout, nil
+	return spec, rawCfg, timeout, nil
 }
 
 func validateCheckWorkdirAndRevision(projectRoot, workdir, revision string) error {

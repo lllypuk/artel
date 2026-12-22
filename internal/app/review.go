@@ -101,29 +101,87 @@ func (w *ACPWorkers) finishReviewDirect(ctx context.Context, claimed *store.Clai
 	return err
 }
 
-func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig, lock *os.File, workspaces *RequestWorkspaces) error {
-	if err := w.checkAdmission(); err != nil {
-		return err
+func (w *ACPWorkers) verifyReviewBinding(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig) (string, error) {
+	binding, bound, err := w.Database.ProjectACPBinding(ctx, claimed.ProjectID)
+	if err != nil {
+		return "", err
 	}
+	if !bound {
+		if snap := w.Runtime.Snapshot(); snap != nil {
+			if _, wasBound := snap.Resolved.BoundProjects[claimed.ProjectID]; wasBound {
+				return "bound revmux profile or repository identity changed before dispatch", nil
+			}
+		}
+		return "", nil
+	}
+	projRow, found, err := w.Database.Project(ctx, claimed.ProjectID)
+	if err != nil {
+		return "", err
+	}
+	if !found || projRow.Archived || projRow.RootPath != binding.CanonicalRoot || projRow.RootPath != claimed.Workspace.ProjectRoot {
+		return "bound revmux profile or repository identity changed before dispatch", nil
+	}
+	if binding.CanonicalRoot != claimed.Workspace.ProjectRoot ||
+		binding.RepoCommonDir != claimed.Workspace.RepoCommonDir ||
+		acp.VerifyReviewProfileBinding(cfg, binding) != nil {
+		return "bound revmux profile or repository identity changed before dispatch", nil
+	}
+	_, matched, repoErr := verifyLiveBoundRepo(ctx, claimed.Workspace.ProjectRoot, binding)
+	if repoErr != nil {
+		if ctx.Err() != nil {
+			return "", nil
+		}
+		return "bound revmux profile or repository identity changed before dispatch", nil
+	}
+	if !matched {
+		return "bound revmux profile or repository identity changed before dispatch", nil
+	}
+	return "", nil
+}
+
+func (w *ACPWorkers) preflightReview(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig) (reviewsRoot, stopReason string, err error) {
+	if err := w.checkAdmission(); err != nil {
+		return "", "", err
+	}
+	if reason, checkErr := w.verifyReviewBinding(ctx, claimed, cfg); checkErr != nil {
+		return "", "", checkErr
+	} else if ctx.Err() != nil {
+		return "", "", nil
+	} else if reason != "" {
+		return "", reason, nil
+	}
+	if err := w.checkAdmission(); err != nil {
+		return "", "", err
+	}
+	if cfg == nil {
+		return "", "trusted revmux configuration is missing for project", nil
+	}
+	reviewsRoot = ReviewsRoot(w.Paths.DataDir)
+	if !w.safeRoots(claimed.Workspace.WorktreePath, cfg.Home) ||
+		!w.safeRoots(cfg.ConfigDir, cfg.Home) ||
+		!w.safeReviewsRoot(reviewsRoot) {
+		return "", "review configuration or workspace path is unsafe or overlaps daemon state", nil
+	}
+	return reviewsRoot, "", nil
+}
+
+func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig, lock *os.File, workspaces *RequestWorkspaces) error {
 	maxRounds := store.DefaultReviewMaxRounds
 	if cfg != nil && cfg.MaxRounds > 0 {
 		maxRounds = cfg.MaxRounds
 	}
-	if cfg == nil {
-		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
-			State:      domain.RequestReviewError,
-			Findings:   []domain.RequestReviewFinding{},
-			StopReason: "trusted revmux configuration is missing for project",
-		}, maxRounds)
+	reviewsRoot, stopReason, err := w.preflightReview(ctx, claimed, cfg)
+	if err != nil {
+		return err
 	}
-	reviewsRoot := ReviewsRoot(w.Paths.DataDir)
-	if !w.safeRoots(claimed.Workspace.WorktreePath, cfg.Home) ||
-		!w.safeRoots(cfg.ConfigDir, cfg.Home) ||
-		!w.safeReviewsRoot(reviewsRoot) {
+	if ctx.Err() != nil {
+		return nil
+	}
+	if stopReason != "" {
 		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
 			State:      domain.RequestReviewError,
 			Findings:   []domain.RequestReviewFinding{},
-			StopReason: "review configuration or workspace path is unsafe or overlaps daemon state",
+			StopReason: stopReason,
 		}, maxRounds)
 	}
 

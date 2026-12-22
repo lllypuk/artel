@@ -232,6 +232,7 @@ func TestV31ToV32ACPActivityMigration(t *testing.T) {
 	r := b.create()
 	a := b.start(r, domain.Coordinator)
 	if _, err := s.db.ExecContext(t.Context(), `
+		DROP TABLE IF EXISTS project_acp_bindings;
 		ALTER TABLE acp_turns DROP COLUMN activity_kind;
 		ALTER TABLE acp_turns DROP COLUMN activity_status;
 		ALTER TABLE acp_turns DROP COLUMN activity_observed_at;
@@ -240,7 +241,7 @@ func TestV31ToV32ACPActivityMigration(t *testing.T) {
 	}
 	s = reopenStore(t, s, path)
 	var version int
-	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 32 {
+	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("version=%d, error %v", version, err)
 	}
 	assertStoredActivity(t, s, a.Claim, domain.ACPActivity{}, time.Time{})

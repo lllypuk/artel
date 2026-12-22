@@ -24,6 +24,7 @@ import (
 type RequestWorkspaces struct {
 	store                      *store.Store
 	manager                    worktree.Manager
+	runtime                    *ACPRuntime
 	mu                         sync.Mutex
 	locks                      map[string]chan struct{}
 	policiesMu                 sync.RWMutex
@@ -47,6 +48,52 @@ func NewRequestWorkspaces(s *store.Store, dataDir string, forbiddenRoots ...stri
 		},
 		locks: make(map[string]chan struct{}),
 	}
+}
+
+// NewRequestWorkspacesWithRuntime constructs a RequestWorkspaces that reads
+// protected roots, review policies, and shared Git repository lock keys from
+// runtime's immutable snapshots.
+func NewRequestWorkspacesWithRuntime(s *store.Store, dataDir string, runtime *ACPRuntime) *RequestWorkspaces {
+	ws := NewRequestWorkspaces(s, dataDir)
+	ws.runtime = runtime
+	return ws
+}
+
+func (w *RequestWorkspaces) currentRuntime() *ACPRuntime {
+	w.policiesMu.RLock()
+	rt := w.runtime
+	w.policiesMu.RUnlock()
+	return rt
+}
+
+func (w *RequestWorkspaces) currentManager() worktree.Manager {
+	m := w.manager
+	if rt := w.currentRuntime(); rt != nil {
+		if snap := rt.Snapshot(); snap != nil {
+			m.ForbiddenRoots = snap.ForbiddenRoots
+		}
+	}
+	return m
+}
+
+func (w *RequestWorkspaces) lockKey(ctx context.Context, projectRoot string) string {
+	if projectRoot == "" {
+		return ""
+	}
+	if repo, err := worktree.InspectRepoIdentity(ctx, projectRoot); err == nil && repo.CommonDir != "" {
+		if rt := w.currentRuntime(); rt != nil {
+			rt.UpdateLiveRepoDirs(nil, map[string]string{projectRoot: repo.CommonDir})
+		}
+		return "repo:" + repo.CommonDir
+	}
+	if rt := w.currentRuntime(); rt != nil {
+		if snap := rt.Snapshot(); snap != nil {
+			if repoDir := snap.WorkspaceRepoDirs[projectRoot]; repoDir != "" {
+				return "repo:" + repoDir
+			}
+		}
+	}
+	return projectRoot
 }
 
 // GrantDirectory returns the per-daemon temporary directory holding assignment
@@ -183,7 +230,7 @@ func (w *RequestWorkspaces) observeRequestFilesWithOptions(
 	if reason != "" {
 		return unavailableRequestFilesSnapshot(now, before.req.ProjectID, before.req.ID, reason), nil
 	}
-	act, err := w.manager.ObserveActivity(ctx, before.ws, opts)
+	act, err := w.currentManager().ObserveActivity(ctx, before.ws, opts)
 	if err != nil {
 		return unavailableRequestFilesSnapshot(time.Now().UTC(), before.req.ProjectID, before.req.ID, mapActivityUnavailableReason(err)), nil
 	}
@@ -223,11 +270,12 @@ func epicWorkBindingChanged(a, b *domain.EpicWork) bool {
 }
 
 func (w *RequestWorkspaces) lockPath(ctx context.Context, projectRoot string) (func(), error) {
+	key := w.lockKey(ctx, projectRoot)
 	w.mu.Lock()
-	slot := w.locks[projectRoot]
+	slot := w.locks[key]
 	if slot == nil {
 		slot = make(chan struct{}, 1)
-		w.locks[projectRoot] = slot
+		w.locks[key] = slot
 	}
 	w.mu.Unlock()
 	select {
@@ -251,7 +299,7 @@ func (w *RequestWorkspaces) InspectProject(ctx context.Context, projectRoot stri
 		return worktree.ProjectInspection{}, err
 	}
 	defer unlock()
-	return w.manager.InspectProject(ctx, projectRoot), nil
+	return w.currentManager().InspectProject(ctx, projectRoot), nil
 }
 
 // SetReviewPolicies sets per-project revmux policies loaded from trusted daemon config.
@@ -263,11 +311,22 @@ func (w *RequestWorkspaces) SetReviewPolicies(policies map[string]store.ReviewPo
 
 func (w *RequestWorkspaces) reviewPolicy(projectID string) *store.ReviewPolicy {
 	w.policiesMu.RLock()
-	defer w.policiesMu.RUnlock()
-	if w.reviewPolicies == nil {
+	rt := w.runtime
+	policies := w.reviewPolicies
+	w.policiesMu.RUnlock()
+	if rt != nil {
+		if snap := rt.Snapshot(); snap != nil {
+			if p, ok := snap.ReviewPolicies[projectID]; ok {
+				copyP := p
+				return &copyP
+			}
+			return nil
+		}
+	}
+	if policies == nil {
 		return nil
 	}
-	p, ok := w.reviewPolicies[projectID]
+	p, ok := policies[projectID]
 	if !ok {
 		return nil
 	}
@@ -318,7 +377,7 @@ func (w *RequestWorkspaces) Prepare(ctx context.Context, requestID, projectRoot 
 		return worktree.VerifiedWorkspace{}, err
 	}
 	defer unlock()
-	return w.manager.Prepare(ctx, requestID, projectRoot)
+	return w.currentManager().Prepare(ctx, requestID, projectRoot)
 }
 
 // VerifyReviewTarget serializes verification of a request worktree and its
@@ -333,7 +392,7 @@ func (w *RequestWorkspaces) VerifyReviewTarget(ctx context.Context, ws store.Req
 	for i, c := range cards {
 		cardRevs[i] = c.Revision
 	}
-	return w.manager.ValidateCloseRevisions(ctx, ws, headRevision, cardRevs)
+	return w.currentManager().ValidateCloseRevisions(ctx, ws, headRevision, cardRevs)
 }
 
 // FinishVerifiedReview serializes post-review target verification and
@@ -355,7 +414,7 @@ func (w *RequestWorkspaces) FinishVerifiedReview(
 	for i, c := range cards {
 		cardRevs[i] = c.Revision
 	}
-	verified, err := w.manager.ValidateCloseRevisions(ctx, ws, headRevision, cardRevs)
+	verified, err := w.currentManager().ValidateCloseRevisions(ctx, ws, headRevision, cardRevs)
 	if err != nil {
 		return err, nil
 	}
@@ -382,7 +441,7 @@ func (w *RequestWorkspaces) WithVerifiedDeliveryTarget(
 	for i, c := range cards {
 		cardRevs[i] = c.Revision
 	}
-	verified, err := w.manager.ValidateCloseRevisions(ctx, ws, headRevision, cardRevs)
+	verified, err := w.currentManager().ValidateCloseRevisions(ctx, ws, headRevision, cardRevs)
 	if err != nil {
 		return MapWorkspaceAPIError(err)
 	}
@@ -406,7 +465,7 @@ func (w *RequestWorkspaces) LookupTargetBranchHeadVerified(ctx context.Context, 
 		return "", MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	sha, err := w.manager.LookupTargetBranchHeadVerified(ctx, projectRoot, expectedCommonDir, targetBranch)
+	sha, err := w.currentManager().LookupTargetBranchHeadVerified(ctx, projectRoot, expectedCommonDir, targetBranch)
 	return sha, MapWorkspaceAPIError(err)
 }
 
@@ -420,7 +479,7 @@ func (w *RequestWorkspaces) LookupTargetBranchHeadLocked(ctx context.Context, pr
 // common-dir and reads the current target branch commit SHA while the caller
 // already holds the project workspace lock.
 func (w *RequestWorkspaces) LookupTargetBranchHeadVerifiedLocked(ctx context.Context, projectRoot, expectedCommonDir, targetBranch string) (string, error) {
-	sha, err := w.manager.LookupTargetBranchHeadVerified(ctx, projectRoot, expectedCommonDir, targetBranch)
+	sha, err := w.currentManager().LookupTargetBranchHeadVerified(ctx, projectRoot, expectedCommonDir, targetBranch)
 	return sha, MapWorkspaceAPIError(err)
 }
 
@@ -432,7 +491,7 @@ func (w *RequestWorkspaces) ListDeliveryRevisionChangedFiles(ctx context.Context
 		return nil, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	files, err := w.manager.ListRevisionChangedFiles(ctx, projectRoot, baseRev, headRev)
+	files, err := w.currentManager().ListRevisionChangedFiles(ctx, projectRoot, baseRev, headRev)
 	return files, MapWorkspaceAPIError(err)
 }
 
@@ -450,7 +509,7 @@ func (w *RequestWorkspaces) ListDeliveryRevisionChangedFilesVerifiedLocked(
 	ctx context.Context,
 	projectRoot, expectedCommonDir, baseRev, headRev string,
 ) ([]string, error) {
-	files, err := w.manager.ListRevisionChangedFilesVerified(ctx, projectRoot, expectedCommonDir, baseRev, headRev)
+	files, err := w.currentManager().ListRevisionChangedFilesVerified(ctx, projectRoot, expectedCommonDir, baseRev, headRev)
 	return files, MapWorkspaceAPIError(err)
 }
 
@@ -479,7 +538,7 @@ func (w *RequestWorkspaces) WithLockedDeliveryTargetBranchVerified(
 		return MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	err = w.manager.WithLockedTargetBranchRefVerified(ctx, projectRoot, expectedCommonDir, targetBranch, members, apply)
+	err = w.currentManager().WithLockedTargetBranchRefVerified(ctx, projectRoot, expectedCommonDir, targetBranch, members, apply)
 	return MapWorkspaceAPIError(err)
 }
 
@@ -504,7 +563,7 @@ func (w *RequestWorkspaces) InspectDeliveryUnitGitVerified(
 		return worktree.DeliveryUnitGitStatus{}, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	status, err := w.manager.InspectDeliveryUnitGitVerified(ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, recordedBase, recordedHead)
+	status, err := w.currentManager().InspectDeliveryUnitGitVerified(ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, recordedBase, recordedHead)
 	return status, MapWorkspaceAPIError(err)
 }
 
@@ -524,7 +583,7 @@ func (w *RequestWorkspaces) InspectDeliveryUnitGitVerifiedLocked(
 	ctx context.Context,
 	projectRoot, expectedCommonDir, targetBranch, deliveryBranch, recordedBase, recordedHead string,
 ) (worktree.DeliveryUnitGitStatus, error) {
-	status, err := w.manager.InspectDeliveryUnitGitVerified(ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, recordedBase, recordedHead)
+	status, err := w.currentManager().InspectDeliveryUnitGitVerified(ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, recordedBase, recordedHead)
 	return status, MapWorkspaceAPIError(err)
 }
 
@@ -536,7 +595,7 @@ func (w *RequestWorkspaces) VerifyDeliveryGroupRepoLocked(
 	projectRoot, expectedCommonDir string,
 	members []worktree.DeliverySourceMember,
 ) error {
-	return MapWorkspaceAPIError(w.manager.VerifyDeliveryGroupRepoIdentity(ctx, projectRoot, expectedCommonDir, members))
+	return MapWorkspaceAPIError(w.currentManager().VerifyDeliveryGroupRepoIdentity(ctx, projectRoot, expectedCommonDir, members))
 }
 
 // WithProjectLock serializes a multi-step local Git + SQLite preparation
@@ -558,7 +617,7 @@ func (w *RequestWorkspaces) AssembleDeliveryUnitLocked(
 	in worktree.AssembleDeliveryUnitInput,
 	commit func(worktree.AssembleDeliveryUnitResult) error,
 ) (worktree.AssembleDeliveryUnitResult, error) {
-	res, err := w.manager.AssembleDeliveryUnit(ctx, in, commit)
+	res, err := w.currentManager().AssembleDeliveryUnit(ctx, in, commit)
 	return res, MapWorkspaceAPIError(err)
 }
 
@@ -571,7 +630,7 @@ func (w *RequestWorkspaces) ReconcileDeliveryUnitRefIntentLocked(
 	members []worktree.DeliverySourceMember,
 	intent store.DeliveryUnitRefIntent,
 ) error {
-	return MapWorkspaceAPIError(w.manager.ReconcileDeliveryUnitRefIntentVerified(ctx, projectRoot, expectedCommonDir, members, intent))
+	return MapWorkspaceAPIError(w.currentManager().ReconcileDeliveryUnitRefIntentVerified(ctx, projectRoot, expectedCommonDir, members, intent))
 }
 
 // AssembleDeliveryUnit serializes isolated local Git preparation for one
@@ -615,7 +674,7 @@ func (w *RequestWorkspaces) VerifyDeliveryUnitWithBinding(
 		return worktree.VerifiedDeliveryUnitGit{}, MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	verified, err := w.manager.VerifyDeliveryUnitWithBinding(ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, expectedBase, expectedHead, members, nil)
+	verified, err := w.currentManager().VerifyDeliveryUnitWithBinding(ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, expectedBase, expectedHead, members, nil)
 	return verified, MapWorkspaceAPIError(err)
 }
 
@@ -675,7 +734,7 @@ func (w *RequestWorkspaces) WithVerifiedDeliveryUnitWithBinding(
 		return MapWorkspaceAPIError(err)
 	}
 	defer unlock()
-	verified, err := w.manager.VerifyDeliveryUnitWithBinding(
+	verified, err := w.currentManager().VerifyDeliveryUnitWithBinding(
 		ctx, projectRoot, expectedCommonDir, targetBranch, deliveryBranch, expectedBase, expectedHead, members, prereqs,
 	)
 	if err != nil {
@@ -700,7 +759,7 @@ func (w *RequestWorkspaces) WithDeliveryUnitCheckout(
 	if err != nil {
 		return MapWorkspaceAPIError(err)
 	}
-	workdir, cleanup, err := w.manager.CreateDeliveryUnitCheckout(ctx, verified)
+	workdir, cleanup, err := w.currentManager().CreateDeliveryUnitCheckout(ctx, verified)
 	unlock()
 	if err != nil {
 		return MapWorkspaceAPIError(err)
@@ -803,7 +862,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 	var err error
 	switch plan.Action {
 	case "start":
-		verified, err = w.manager.Prepare(ctx, target.RequestID, plan.ProjectRoot)
+		verified, err = w.currentManager().Prepare(ctx, target.RequestID, plan.ProjectRoot)
 	case "move":
 		verified, err = w.verifyMoveRevision(ctx, plan)
 	case "close", "request-review":
@@ -811,7 +870,7 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 		for i, c := range plan.CloseCards {
 			cardRevs[i] = c.Revision
 		}
-		verified, err = w.manager.ValidateCloseRevisions(ctx, plan.Workspace, in.Revision, cardRevs)
+		verified, err = w.currentManager().ValidateCloseRevisions(ctx, plan.Workspace, in.Revision, cardRevs)
 	default:
 		return w.store.MutateRequestVerified(ctx, target, key, in, &store.RequestCommitGuard{
 			ExpectedEpicGoalBinding: expectedEpicGoalBinding,
@@ -842,13 +901,13 @@ func (w *RequestWorkspaces) executeWorkspaceMutation(
 
 func (w *RequestWorkspaces) verifyMoveRevision(ctx context.Context, plan store.RequestMutationPlan) (worktree.VerifiedWorkspace, error) {
 	if plan.RequireTip {
-		return w.manager.ValidateResultRevision(ctx, plan.Workspace, plan.EffectiveRevision)
+		return w.currentManager().ValidateResultRevision(ctx, plan.Workspace, plan.EffectiveRevision)
 	}
-	verified, err := w.manager.Verify(ctx, plan.Workspace)
+	verified, err := w.currentManager().Verify(ctx, plan.Workspace)
 	if err != nil {
 		return worktree.VerifiedWorkspace{}, err
 	}
-	if err := w.manager.ValidateCardRevision(ctx, plan.Workspace, verified.BranchRevision, plan.EffectiveRevision); err != nil {
+	if err := w.currentManager().ValidateCardRevision(ctx, plan.Workspace, verified.BranchRevision, plan.EffectiveRevision); err != nil {
 		return worktree.VerifiedWorkspace{}, err
 	}
 	return verified, nil

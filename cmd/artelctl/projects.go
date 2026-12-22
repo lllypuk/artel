@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
@@ -30,10 +31,12 @@ const (
 	maxRootPathComponents         = 1024
 )
 
-const projectsUsage = `Usage: artelctl projects <register|list|readiness|delivery-policy|delivery-grouping-policy> [flags]
+const projectsUsage = `Usage: artelctl projects <register|attach|profiles|list|readiness|delivery-policy|delivery-grouping-policy> [flags]
 
 Commands:
   register                  Register a local project via POST /v1/projects (--name, --root, [--review-mode coordinator|revmux], [--description], [--request-id])
+  attach                    Atomically register or bind a project to trusted ACP profiles live via POST /v1/projects/attach (--coordinator, --developer, [--project UUID | --name --root], [--review], [--expected-head], [--request-id])
+  profiles                  List privacy-safe trusted named ACP profiles loaded in arteld via GET /v1/acp/profiles
   list                      List registered projects via GET /v1/projects without /v1/snapshot ([--name], [--root], [--include-archived])
   readiness                 Inspect non-executing local readiness via GET /v1/projects/{id}/readiness (--project UUID)
   delivery-policy           Inspect or update owner delivery boundary permissions via /v1/projects/{id}/delivery-policy (show|set)
@@ -43,6 +46,8 @@ Notes:
   - Owner-only: requires the private owner token (--token-file); agent grants are not accepted.
   - Output is machine-readable JSON on stdout (--json is accepted).
   - register creates the project record only; it does not prove Git, ACP, or revmux readiness.
+  - attach verifies local Git identity, HEAD, protected paths, and non-executing readiness before committing and refreshing arteld without restart.
+  - profiles returns only safe metadata (never commands, executable paths, private HOMEs, or secrets).
   - list --root resolves existing symlinks when present and still matches registered paths after a local directory disappears.
   - readiness performs read-only local checks without launching adapters, models, or revmux.
   - Exit codes:
@@ -54,16 +59,31 @@ Notes:
 Run "artelctl projects COMMAND --help" for command flags.`
 
 type projectCLIOptions struct {
-	endpoint        string
-	tokenPath       string
-	name            string
-	root            string
-	description     string
-	hasDescription  bool
-	reviewMode      string
-	requestID       string
-	projectID       string
-	includeArchived bool
+	endpoint              string
+	tokenPath             string
+	name                  string
+	root                  string
+	description           string
+	hasDescription        bool
+	reviewMode            string
+	hasReviewMode         bool
+	requestID             string
+	projectID             string
+	includeArchived       bool
+	expectedHead          string
+	expectedRepoCommonDir string
+	expectedObjectFormat  string
+	coordinator           string
+	coordinatorVersion    string
+	developer             string
+	developerVersion      string
+	review                string
+	reviewVersion         string
+	research              string
+	researchVersion       string
+	deliveryChecks        string
+	deliveryChecksVersion string
+	maxConcurrent         int
 }
 
 type createProjectRequest struct {
@@ -102,6 +122,10 @@ func projectsCmd(args []string, out, errOut io.Writer) int {
 	switch sub {
 	case "register":
 		return runProjectsRegister(args[1:], out, errOut)
+	case "attach":
+		return runProjectsAttach(args[1:], out, errOut)
+	case "profiles":
+		return runProjectsProfiles(args[1:], out, errOut)
 	case "list":
 		return runProjectsList(args[1:], out, errOut)
 	case "readiness":
@@ -143,6 +167,9 @@ func parseProjectsFlags(fs *flag.FlagSet, args []string, opts *projectCLIOptions
 		if f.Name == "description" {
 			opts.hasDescription = true
 			return
+		}
+		if f.Name == "review-mode" {
+			opts.hasReviewMode = true
 		}
 		if f.Name == "json" || f.Name == "include-archived" {
 			return
@@ -240,6 +267,213 @@ func validateProjectRegisterOptions(opts projectCLIOptions) (string, error) {
 		return "", errors.New("invalid --review-mode (expected coordinator or revmux)")
 	}
 	return resultKey(opts.requestID)
+}
+
+func runProjectsProfiles(args []string, out, errOut io.Writer) int {
+	var opts projectCLIOptions
+	fs := newProjectsFlagSet(
+		"profiles",
+		&opts,
+		"Owner-only: list privacy-safe metadata for trusted named ACP profiles loaded in arteld via GET /v1/acp/profiles.",
+	)
+	if help, msg := parseProjectsFlags(fs, args, &opts, out); help {
+		return 0
+	} else if msg != "" {
+		return projectsFail(errOut, 2, msg)
+	}
+	token, err := loadOwnerProjectToken(opts.tokenPath)
+	if err != nil {
+		return projectsFail(errOut, 1, err.Error())
+	}
+	var catalog app.ACPProfileCatalogResponse
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/acp/profiles", "", projectDefaultClientTimeout, nil, &catalog)
+	if err != nil {
+		return projectsFail(errOut, 1, formatProjectError(err, "", false))
+	}
+	if !validACPProfileCatalog(catalog) {
+		return projectsFail(errOut, 1, "invalid API response")
+	}
+	return printOutput(out, strings.TrimSpace(string(raw)))
+}
+
+func runProjectsAttach(args []string, out, errOut io.Writer) int {
+	opts := projectCLIOptions{maxConcurrent: 1}
+	fs := newProjectsFlagSet(
+		"attach",
+		&opts,
+		"Owner-only: validate local Git identity, HEAD, protected paths, and non-executing readiness, atomically register/bind the project to trusted named ACP profiles via POST /v1/projects/attach, and activate it live without restarting arteld.",
+	)
+	fs.StringVar(&opts.projectID, "project", "", "existing unbound project UUID (mutually exclusive with --name and --description)")
+	fs.StringVar(&opts.name, "name", "", "project name, 1..120 UTF-8 characters (required when --project is omitted)")
+	fs.StringVar(&opts.root, "root", "", "canonical absolute local directory path (required when --project is omitted; verified when --project is set)")
+	fs.StringVar(&opts.description, "description", "", "optional project description for new project (up to 16 KiB UTF-8)")
+	fs.StringVar(&opts.reviewMode, "review-mode", "", "autonomous request review mode (coordinator|revmux)")
+	fs.StringVar(&opts.expectedHead, "expected-head", "", "optional expected 40- or 64-hex Git HEAD revision")
+	fs.StringVar(&opts.expectedRepoCommonDir, "expected-repo-common-dir", "", "optional expected canonical Git common directory")
+	fs.StringVar(&opts.expectedObjectFormat, "expected-object-format", "", "optional expected Git object format (sha1|sha256)")
+	fs.StringVar(&opts.coordinator, "coordinator", "", "trusted named coordinator profile (required)")
+	fs.StringVar(&opts.coordinatorVersion, "coordinator-version", "", "optional expected 64-hex coordinator profile version")
+	fs.StringVar(&opts.developer, "developer", "", "trusted named developer profile (required)")
+	fs.StringVar(&opts.developerVersion, "developer-version", "", "optional expected 64-hex developer profile version")
+	fs.StringVar(&opts.review, "review", "", "optional trusted named review profile (required when review-mode is revmux)")
+	fs.StringVar(&opts.reviewVersion, "review-version", "", "optional expected 64-hex review profile version")
+	fs.StringVar(&opts.research, "research", "", "optional trusted named research profile")
+	fs.StringVar(&opts.researchVersion, "research-version", "", "optional expected 64-hex research profile version")
+	fs.StringVar(&opts.deliveryChecks, "delivery-checks", "", "optional trusted named delivery checks profile")
+	fs.StringVar(&opts.deliveryChecksVersion, "delivery-checks-version", "", "optional expected 64-hex delivery checks profile version")
+	fs.IntVar(&opts.maxConcurrent, "max-concurrent", 1, "per-project ACP concurrency limit (1..8)")
+	fs.StringVar(&opts.requestID, "request-id", "", "idempotency UUID for safe retry")
+	if help, msg := parseProjectsFlags(fs, args, &opts, out); help {
+		return 0
+	} else if msg != "" {
+		return projectsFail(errOut, 2, msg)
+	}
+	payload, key, err := buildAttachProjectCLIRequest(opts)
+	if err != nil {
+		return projectsFail(errOut, 2, err.Error())
+	}
+	token, err := loadOwnerProjectToken(opts.tokenPath)
+	if err != nil {
+		return projectsFail(errOut, 1, err.Error())
+	}
+	var receipt domain.ProjectAttachmentReceipt
+	raw, err := doProjectRequest(opts.endpoint, token, http.MethodPost, "/v1/projects/attach", key, projectReadinessClientTimeout, payload, &receipt)
+	if err != nil {
+		return projectsFail(errOut, 1, formatProjectError(err, key, false))
+	}
+	if !validProjectAttachmentReceipt(receipt) {
+		return projectsFail(errOut, 1, "invalid mutation receipt; retry with --request-id "+key)
+	}
+	return printCommittedResult(out, errOut, "projects", strings.TrimSpace(string(raw)), receipt.Project.ID, key)
+}
+
+func buildAttachProjectCLIRequest(opts projectCLIOptions) (app.AttachProjectRequest, string, error) {
+	if err := validateAttachTargetCLIOptions(opts); err != nil {
+		return app.AttachProjectRequest{}, "", err
+	}
+	if err := validateAttachExpectationCLIOptions(opts); err != nil {
+		return app.AttachProjectRequest{}, "", err
+	}
+	req := app.AttachProjectRequest{
+		ProjectID:             opts.projectID,
+		Name:                  opts.name,
+		RootPath:              opts.root,
+		ExpectedHead:          opts.expectedHead,
+		ExpectedRepoCommonDir: opts.expectedRepoCommonDir,
+		ExpectedObjectFormat:  opts.expectedObjectFormat,
+		MaxConcurrentRequests: opts.maxConcurrent,
+	}
+	if opts.hasDescription {
+		desc := opts.description
+		req.Description = &desc
+	}
+	if opts.hasReviewMode {
+		mode := domain.ReviewMode(opts.reviewMode)
+		req.ReviewMode = &mode
+	}
+	if err := populateAttachProfileCLIOptions(opts, &req); err != nil {
+		return app.AttachProjectRequest{}, "", err
+	}
+	key, err := resultKey(opts.requestID)
+	if err != nil {
+		return app.AttachProjectRequest{}, "", err
+	}
+	return req, key, nil
+}
+
+func validateAttachTargetCLIOptions(opts projectCLIOptions) error {
+	if opts.projectID != "" {
+		if !validCanonicalID(opts.projectID) {
+			return errors.New("valid --project UUID required")
+		}
+		if opts.name != "" || opts.hasDescription {
+			return errors.New("--name and --description cannot be used with --project")
+		}
+		if opts.root != "" && (!validProjectPathArg(opts.root) || !filepath.IsAbs(opts.root) || filepath.Clean(opts.root) != opts.root) {
+			return errors.New("--root must be a clean absolute path")
+		}
+		return nil
+	}
+	if opts.name == "" {
+		return errors.New("--name is required when --project is omitted")
+	}
+	if strings.ContainsRune(opts.name, 0) || domain.ValidateText(opts.name, 1, 120) != nil {
+		return errors.New("--name must be 1 to 120 valid UTF-8 characters")
+	}
+	if opts.root == "" || !validProjectPathArg(opts.root) || !filepath.IsAbs(opts.root) || filepath.Clean(opts.root) != opts.root {
+		return errors.New("--root must be a clean absolute path")
+	}
+	if opts.hasDescription && (!utf8.ValidString(opts.description) || len(opts.description) > projectDescriptionMaxBytes || strings.ContainsRune(opts.description, 0)) {
+		return errors.New("--description must be valid UTF-8 within 16 KiB")
+	}
+	return nil
+}
+
+func validateAttachExpectationCLIOptions(opts projectCLIOptions) error {
+	if opts.hasReviewMode && !domain.ValidReviewMode(domain.ReviewMode(opts.reviewMode)) {
+		return errors.New("invalid --review-mode (expected coordinator or revmux)")
+	}
+	if opts.expectedHead != "" && !domain.ValidGitRevisionHex(opts.expectedHead) {
+		return errors.New("--expected-head must be a 40- or 64-character lowercase hex revision")
+	}
+	if opts.expectedRepoCommonDir != "" && (!validProjectPathArg(opts.expectedRepoCommonDir) || !filepath.IsAbs(opts.expectedRepoCommonDir) || filepath.Clean(opts.expectedRepoCommonDir) != opts.expectedRepoCommonDir) {
+		return errors.New("--expected-repo-common-dir must be a clean absolute path")
+	}
+	if opts.expectedObjectFormat != "" && opts.expectedObjectFormat != "sha1" && opts.expectedObjectFormat != "sha256" {
+		return errors.New("--expected-object-format must be sha1 or sha256")
+	}
+	if opts.maxConcurrent < 1 || opts.maxConcurrent > domain.MaxProjectConcurrentRequests {
+		return errors.New("--max-concurrent must be between 1 and 8")
+	}
+	return nil
+}
+
+func parseAttachProfileFlag(name, version, flagName string, required bool) (*app.AttachProfileSelection, error) {
+	if name == "" {
+		if required {
+			return nil, errors.New("--" + flagName + " is required")
+		}
+		if version != "" {
+			return nil, errors.New("--" + flagName + "-version requires --" + flagName)
+		}
+		return nil, nil
+	}
+	if !domain.ValidProfileName(name) {
+		return nil, errors.New("invalid --" + flagName + " profile name")
+	}
+	if version != "" && !domain.ValidProfileVersion(version) {
+		return nil, errors.New("invalid --" + flagName + "-version digest")
+	}
+	return &app.AttachProfileSelection{Name: name, Version: version}, nil
+}
+
+func populateAttachProfileCLIOptions(opts projectCLIOptions, req *app.AttachProjectRequest) error {
+	coord, err := parseAttachProfileFlag(opts.coordinator, opts.coordinatorVersion, "coordinator", true)
+	if err != nil {
+		return err
+	}
+	dev, err := parseAttachProfileFlag(opts.developer, opts.developerVersion, "developer", true)
+	if err != nil {
+		return err
+	}
+	rev, err := parseAttachProfileFlag(opts.review, opts.reviewVersion, "review", false)
+	if err != nil {
+		return err
+	}
+	res, err := parseAttachProfileFlag(opts.research, opts.researchVersion, "research", false)
+	if err != nil {
+		return err
+	}
+	chk, err := parseAttachProfileFlag(opts.deliveryChecks, opts.deliveryChecksVersion, "delivery-checks", false)
+	if err != nil {
+		return err
+	}
+	req.Coordinator = *coord
+	req.Developer = *dev
+	req.Review = rev
+	req.Research = res
+	req.DeliveryChecks = chk
+	return nil
 }
 
 func runProjectsList(args []string, out, errOut io.Writer) int {
@@ -576,6 +810,52 @@ func validProjectReceipt(p domain.Project) bool {
 		(p.ReviewMode == "" || domain.ValidReviewMode(p.ReviewMode))
 }
 
+func validACPProfileCatalog(c app.ACPProfileCatalogResponse) bool {
+	if c.Profiles == nil || c.ReviewProfiles == nil || c.ResearchProfiles == nil || c.DeliveryCheckProfiles == nil {
+		return false
+	}
+	for _, p := range c.Profiles {
+		if !domain.ValidProfileName(p.Name) || !domain.ValidProfileVersion(p.Version) {
+			return false
+		}
+		if p.Adapter != nil && !validSafeAdapterSlug(*p.Adapter) {
+			return false
+		}
+	}
+	for _, p := range c.ReviewProfiles {
+		if !domain.ValidProfileName(p.Name) || !domain.ValidProfileVersion(p.Version) {
+			return false
+		}
+	}
+	for _, p := range c.ResearchProfiles {
+		if !domain.ValidProfileName(p.Name) || !domain.ValidProfileVersion(p.Version) {
+			return false
+		}
+	}
+	for _, p := range c.DeliveryCheckProfiles {
+		if !domain.ValidProfileName(p.Name) || !domain.ValidProfileVersion(p.Version) || p.CheckNames == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func validSafeAdapterSlug(s string) bool {
+	switch s {
+	case acp.AdapterCodex, acp.AdapterAgy, acp.AdapterPi, acp.AdapterClaude:
+		return true
+	default:
+		return false
+	}
+}
+
+func validProjectAttachmentReceipt(r domain.ProjectAttachmentReceipt) bool {
+	return validProjectReceipt(r.Project) &&
+		r.Binding.ProjectID == r.Project.ID &&
+		domain.ValidateProjectACPBinding(r.Binding) == nil &&
+		domain.ValidGitRevisionHex(r.HeadRevision)
+}
+
 func validProjectSummary(p app.ProjectSummary) bool {
 	return validCanonicalID(p.ID) &&
 		p.Name != "" &&
@@ -605,11 +885,34 @@ func validCheckStatus(s app.CheckStatus) bool {
 	}
 }
 
+func validOptionalProfileRef(ref *domain.ProfileRef) bool {
+	if ref == nil {
+		return true
+	}
+	return domain.ValidProfileName(ref.Name) && domain.ValidProfileVersion(ref.Version)
+}
+
+func validBindingSource(src app.BindingSource) bool {
+	switch src {
+	case "", app.BindingSourceNone, app.BindingSourceStatic, app.BindingSourceDurable, app.BindingSourceDurableInvalid:
+		return true
+	default:
+		return false
+	}
+}
+
 func validProjectReadinessReport(expectedID string, report app.ProjectReadinessReport) bool {
 	if report.Project.ID != expectedID || !validProjectSummary(report.Project) {
 		return false
 	}
-	if !domain.ValidReviewMode(report.Configured.ReviewMode) {
+	if !domain.ValidReviewMode(report.Configured.ReviewMode) || !validBindingSource(report.Configured.BindingSource) {
+		return false
+	}
+	if !validOptionalProfileRef(report.Configured.CoordinatorProfile) ||
+		!validOptionalProfileRef(report.Configured.DeveloperProfile) ||
+		!validOptionalProfileRef(report.Configured.ReviewProfile) ||
+		!validOptionalProfileRef(report.Configured.ResearchProfile) ||
+		!validOptionalProfileRef(report.Configured.DeliveryChecksProfile) {
 		return false
 	}
 	if !validProjectReadinessChecks(report.Checks) {

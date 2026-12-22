@@ -95,7 +95,10 @@ var epicGoalsSchema string
 //go:embed epic_research_schema.sql
 var epicResearchSchema string
 
-const schemaVersion = 32
+//go:embed project_acp_bindings_schema.sql
+var projectACPBindingsSchema string
+
+const schemaVersion = 33
 
 type Store struct {
 	db                  *sql.DB
@@ -109,6 +112,7 @@ type Store struct {
 	acpMu               sync.Mutex
 	acpClock            func() time.Time
 	acpRetryPolicy      ACPSetupRetryPolicy
+	acpClaimRepos       map[string]string
 	deliveryPolicyMu    sync.Mutex
 	deliveryPolicyLocks map[string]chan struct{}
 	callbackClientsMu   sync.RWMutex
@@ -449,6 +453,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateExternalRequestClosure,
 		migrateEpicResearch,
 		migrateACPActivity,
+		migrateProjectACPBindings,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {

@@ -34,7 +34,8 @@ fetch only the pinned `v0.51.0` dependency declared in `go.mod`/`go.sum`.
 formatting, Python tests and documentation links, and running the Go tests in
 `internal/domain` and `internal/local`. To run the same checks locally with Go
 1.27.5, Python 3, Git and make from an empty module cache, prepare the pinned
-dependency with `go mod download golang.org/x/sys` before running
+dependency with `GOWORK=off go mod download golang.org/x/sys` (using `GOWORK=off`
+avoids interference from an external `go.work`) before running
 `bash scripts/gitlab-check`. The documentation CLI smoke runs as part of the
 full local checks.
 
@@ -286,6 +287,56 @@ Each project in `--acp-config` defaults to sequential execution (`max_concurrent
 The limit applies jointly to active ACP turns and running `revmux` rounds, enforcing both the project limit and the strictest active limit per pinned canonical root path regardless of claim order (re-registering or moving a root never sums capacity, archived registrations' active work still counts against that root, and independent roots remain unstarved). Each individual request and its worktree still runs at most one executor at a time (cards within one request are never parallelized, `revmux` waits until the coordinator turn finishes, and a no-longer-ready setup claim stays fenced until adapter and descendant cleanup completes). Once the asking turn finishes waiting for an owner decision—or on `setup_retry_backoff`—the slot is released for other ready requests, and distinct projects continue running in parallel.
 
 The config must be an owner-owned 0600 regular file under a 0700 parent, with an absolute path free of symlinks. Supply absolute executable paths and existing canonical workspace and home paths. agy uses its advertised default level for Neon. Each adapter must confirm its configured `model`, any explicit `level`, and any explicit `options` (up to 16 distinct ACP `select` `configOptions`, such as `mode`) before a prompt; unadvertised values, silent model substitution, or reverted options fail closed before `session/prompt`. Configure the adapter's own noninteractive project permissions for local Git, workspace edits, reading its assignment file and calling `artelctl` on loopback. The ACP client cancels interactive permission requests. The daemon issues a private assignment file on each turn and gives the adapter its path and endpoint.
+
+#### Attach projects live without restarting `arteld`
+
+Instead of editing `projects.<project-id>` and restarting `arteld` for each new repository, you can start `arteld` with a private `0600` `--acp-config` containing a trusted named-profile catalog (`profiles`, plus optional `review_profiles`, `research_profiles`, and `delivery_check_profiles`) and zero static `projects` entries (static `projects` entries remain supported alongside durable bindings, and running `arteld` without `--acp-config` preserves manual mode):
+
+```json
+{
+  "artelctl": "/path/to/artelctl",
+  "turn_timeout_seconds": 900,
+  "profiles": {
+    "codex-coordinator": {
+      "command": ["/usr/bin/env", "CODEX_PATH=/abs/codex", "/abs/codex-acp"],
+      "home": "/srv/artel/coordinator-home",
+      "model": "gpt-6.2-astra",
+      "level": {"id": "reasoning_effort", "value": "high"}
+    },
+    "agy-developer": {
+      "command": ["/abs/agy", "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"],
+      "home": "/srv/artel/developer-home",
+      "model": "gemini-pro-orchestrator-neon"
+    }
+  }
+}
+```
+
+Use the owner-only `artelctl projects profiles` and `artelctl projects attach` commands to inspect available profiles and attach the first or any subsequent project live without restarting `arteld` or interrupting active turns on other projects:
+
+```sh
+# 1. Inspect privacy-safe named profile metadata (names, canonical SHA-256 versions, modes/defaults;
+#    never commands, executable paths, private HOMEs, arguments, or secrets).
+"$ARTELCTL" projects profiles --json --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 2. Atomically register and bind a new project (or pass --project "$PROJECT" for an existing unbound project).
+HEAD_SHA=$(git -C "$REPO" rev-parse HEAD)
+"$ARTELCTL" projects attach --json \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --name "ACP pilot" --root "$REPO" --expected-head "$HEAD_SHA" \
+  --coordinator codex-coordinator --developer agy-developer \
+  --max-concurrent 1
+```
+
+Optional attach flags include `--project <UUID>` (mutually exclusive with `--name`/`--description`), `--review-mode coordinator|revmux`, `--review <NAME>` (required when `review_mode` is `revmux`), `--research <NAME>`, `--delivery-checks <NAME>`, `*-version <64-hex-sha256>` digests for any selected profile, `--expected-repo-common-dir`, `--expected-object-format sha1|sha256`, and `--request-id <UUID>` for safe idempotent replay after a lost response or HTTP `5xx`.
+
+Current boundaries and limitations:
+- **Owner-only and non-executing pre-write checks:** agent grants are rejected (HTTP `401`); commands, paths, or permissions cannot be injected from a repository or API payload. Before writing to SQLite, `arteld` verifies the canonical root, Git repository identity (`repo_common_dir`, `object_format`), committed `HEAD`, protected daemon/worktree/reviews/HOME paths, non-executing role/research launch dependencies outside the repository (`VerifyRoleLaunch` / `ValidateResearchLaunch`), and—when `--research` is explicitly selected—host research supervision (both `native` and `landlock`) and Landlock isolation (`landlock` only).
+- **Fail-closed bindings and isolation:** SQLite persists only versioned profile references and Git identity (no commands or secrets). On restart or pre-dispatch, a missing or modified catalog profile or changed Git repository identity fails closed for that project without silent substitution and without stopping healthy neighbors.
+- **No in-place rebind or implicit queue wakeup:** statically configured projects and already-bound projects cannot be rebound via `attach`; attaching an existing unbound project is rejected if it has open requests, pending/active assignments, reviews, or background operations (finished `done`/`closed_external` history is permitted and is never woken).
+- **Shared limits and optional research:** per-project and shared-Git-database concurrency limits (including linked worktrees) apply jointly across ACP turns, `revmux` reviews, and background research. Research supervision is checked for both `native` and `landlock` modes, while Landlock isolation is required only for `landlock` mode; failure of optional research does not block ordinary ACP requests on the project.
+- **Live project updates:** `POST /v1/projects` and `PATCH /v1/projects/{id}` (`root_path` or `archived`) refresh the running daemon's immutable runtime snapshot without restart or global `RecoverACP`.
+- **Direct CLI only:** live attachment currently uses `artelctl projects profiles` and `artelctl projects attach` directly (`init` and `wave` orchestration commands are not yet part of the CLI).
 
 #### Pi as a coordinator or developer
 
