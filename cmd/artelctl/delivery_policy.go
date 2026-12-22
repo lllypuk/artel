@@ -151,7 +151,7 @@ func parseDeliveryPolicyFlags(fs *flag.FlagSet, args []string, opts *deliveryPol
 			opts.hasExpectedVer = true
 		}
 	})
-	if local.Endpoint(opts.endpoint) != nil {
+	if hasEmptyEndpointFlag(fs) || local.Endpoint(opts.endpoint) != nil {
 		return false, "invalid loopback endpoint"
 	}
 	return false, ""

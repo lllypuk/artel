@@ -36,6 +36,23 @@ type EpicResearchQueueHandler struct {
 	Instance       string
 	Config         acp.Config
 	MaxOutputBytes int
+	// CheckAdmission fences launch and prompt start when daemon ownership is lost.
+	CheckAdmission func() error
+}
+
+type admissionLostError struct{ err error }
+
+func (e admissionLostError) Error() string { return e.err.Error() }
+func (e admissionLostError) Unwrap() error { return e.err }
+
+func (h *EpicResearchQueueHandler) checkAdmission() error {
+	if h.CheckAdmission == nil {
+		return nil
+	}
+	if err := h.CheckAdmission(); err != nil {
+		return admissionLostError{err: err}
+	}
+	return nil
 }
 
 // NewEpicResearchQueueHandler constructs the default queue handler for isolated
@@ -98,6 +115,9 @@ func (h *EpicResearchQueueHandler) finishNonSucceeded(
 	fromState, toState domain.BackgroundOperationState,
 	reasonCode string,
 ) error {
+	if err := h.checkAdmission(); err != nil {
+		return err
+	}
 	err := h.Database.FinishEpicResearch(ctx, claimed, fromState, toState, reasonCode)
 	if errors.Is(err, store.ErrBackgroundOperationStateMismatch) {
 		return nil
@@ -115,6 +135,9 @@ func (h *EpicResearchQueueHandler) Run(
 	lock *os.File,
 	workspaces *RequestWorkspaces,
 ) error {
+	if err := h.checkAdmission(); err != nil {
+		return err
+	}
 	if reason, err := h.inspectProject(ctx, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir); err != nil || reason != "" {
 		if ctx.Err() != nil {
 			return nil
@@ -136,6 +159,9 @@ func (h *EpicResearchQueueHandler) Run(
 	prompt, err := buildEpicResearchQueuePrompt(promptCtx)
 	if err != nil {
 		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_prompt_invalid")
+	}
+	if err := h.checkAdmission(); err != nil {
+		return err
 	}
 	return h.executeAndPersist(ctx, launch, claimed, prompt, lock, workspaces)
 }
@@ -194,6 +220,7 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 		CleanupLock:            lock,
 		LockProject:            workspaces.LockProject,
 	}
+	var admissionErr error
 	var beforePromptErr error
 	var runningCommitted bool
 	outcome, runErr := executor.Run(ctx, ResearchRequest{
@@ -209,9 +236,17 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 		Timeout:               h.turnTimeout(),
 		MaxOutputBytes:        h.MaxOutputBytes,
 		BeforeLaunch: func() error {
+			if err := h.checkAdmission(); err != nil {
+				admissionErr = err
+				return err
+			}
 			return h.verifyLaunchPolicy(claimed, launch.binding)
 		},
 		BeforePrompt: func(turnCtx context.Context, _ string, _ acp.SessionInfo) error {
+			if err := h.checkAdmission(); err != nil {
+				admissionErr = err
+				return err
+			}
 			if err := h.beforePromptGate(turnCtx, workspaces, claimed, launch.binding); err != nil {
 				beforePromptErr = err
 				return err
@@ -226,6 +261,13 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 	// On daemon shutdown leave the durable setup/running state for RecoverACP.
 	if ctx.Err() != nil {
 		return nil
+	}
+	if admissionErr != nil {
+		return admissionErr
+	}
+	var adm admissionLostError
+	if errors.As(beforePromptErr, &adm) {
+		return adm.err
 	}
 	fromState := domain.BackgroundOperationSetup
 	if runningCommitted {
@@ -252,6 +294,9 @@ func (h *EpicResearchQueueHandler) beforePromptGate(turnCtx context.Context, wor
 		return errResearchRepositoryChanged
 	}
 	if err := h.verifyLaunchPolicy(claimed, binding); err != nil {
+		return err
+	}
+	if err := h.checkAdmission(); err != nil {
 		return err
 	}
 	if err := turnCtx.Err(); err != nil {
@@ -356,6 +401,9 @@ func (h *EpicResearchQueueHandler) verifyAndAcceptOutcome(ctx context.Context, c
 		Boundaries:      parsed.Boundaries,
 		Criteria:        parsed.Criteria,
 		DeliveryScope:   parsed.DeliveryScope,
+	}
+	if err := h.checkAdmission(); err != nil {
+		return err
 	}
 	_, acceptErr := h.Database.AcceptEpicResearch(ctx, turn, verifiedEpicResearchProposal{turn: turn, input: in})
 	if acceptErr == nil {

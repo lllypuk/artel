@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/tui"
 )
 
 // TestCLIValidationAndEnvDefaults protects exit codes and ARTEL_ENDPOINT /
@@ -78,5 +81,71 @@ func TestCLITokenAndNonTTYSafety(t *testing.T) {
 	}
 	if strings.Contains(errOut.String(), secret) {
 		t.Fatal("secret token leaked to stderr")
+	}
+}
+
+type orderRecordingScreen struct {
+	events *[]string
+}
+
+func (s *orderRecordingScreen) Size() (int, int) { return 80, 24 }
+
+func (s *orderRecordingScreen) WriteFrame(string) error { return nil }
+
+func (s *orderRecordingScreen) Restore() error {
+	*s.events = append(*s.events, "restore")
+	return nil
+}
+
+type orderRecordingWriter struct {
+	events *[]string
+	buf    bytes.Buffer
+}
+
+func (w *orderRecordingWriter) Write(p []byte) (int, error) {
+	*w.events = append(*w.events, "stderr")
+	return w.buf.Write(p)
+}
+
+func TestStartupErrorPrintedAfterTerminalRestore(t *testing.T) {
+	privDir := filepath.Join(t.TempDir(), "priv")
+	if err := os.Mkdir(privDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokFile := filepath.Join(privDir, "owner.token")
+	if _, err := local.InitToken(tokFile); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []string
+	prevOpen := openTUITerminal
+	prevDiscover := discoverTUIDaemon
+	openTUITerminal = func(_, _ *os.File) (tui.Screen, error) {
+		return &orderRecordingScreen{events: &events}, nil
+	}
+	discoverTUIDaemon = func(string) (local.DaemonConnection, error) {
+		return local.DaemonConnection{}, errors.New("daemon discovery unavailable")
+	}
+	t.Cleanup(func() {
+		openTUITerminal = prevOpen
+		discoverTUIDaemon = prevDiscover
+	})
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pr.Close(); _ = pw.Close() }()
+
+	errOut := &orderRecordingWriter{events: &events}
+	rc := run([]string{"--token-file", tokFile}, pr, pw, errOut)
+	if rc != 1 {
+		t.Fatalf("expected exit 1 on discovery error, got %d", rc)
+	}
+	if !strings.Contains(errOut.buf.String(), "daemon discovery unavailable") {
+		t.Fatalf("expected discovery error on stderr, got %q", errOut.buf.String())
+	}
+	if len(events) < 2 || !slices.Equal(events[:2], []string{"restore", "stderr"}) {
+		t.Fatalf("terminal must be restored before printing startup error, got order %v", events)
 	}
 }

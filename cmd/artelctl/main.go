@@ -61,6 +61,16 @@ func run(args []string, out, errOut io.Writer) int {
 	return 2
 }
 
+func hasEmptyEndpointFlag(fs *flag.FlagSet) bool {
+	empty := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "endpoint" && f.Value.String() == "" {
+			empty = true
+		}
+	})
+	return empty
+}
+
 func diagnostic(args []string, out, errOut io.Writer) int {
 	flags := flag.NewFlagSet("artelctl", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -71,7 +81,7 @@ func diagnostic(args []string, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintln(errOut, "artelctl: expected --json and valid options")
 		return 2
 	}
-	if err := local.Endpoint(*endpoint); err != nil {
+	if hasEmptyEndpointFlag(flags) || local.Endpoint(*endpoint) != nil {
 		_, _ = fmt.Fprintln(errOut, "artelctl: invalid local endpoint")
 		return 2
 	}

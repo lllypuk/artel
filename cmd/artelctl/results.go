@@ -297,7 +297,7 @@ func parseSubmitOptions(args []string) (submitOptions, error) {
 	flags.StringVar(&options.revmuxTask, "revmux-task", "", "revmux task for pre-run binding")
 	flags.StringVar(&options.run, "run", "", "revmux run for pre-run binding")
 	requestID := flags.String("request-id", "", "UUID retry key")
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || !validSubmitOptions(options) {
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || hasEmptyEndpointFlag(flags) || !validSubmitOptions(options) {
 		return options, errors.New("invalid arguments")
 	}
 	noBinding := options.bindingPath == "" && options.revmuxTask == "" && options.run == ""
@@ -439,7 +439,7 @@ func parseAttachOptions(args []string) (attachOptions, error) {
 		}
 		return err
 	})
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || local.Endpoint(options.endpoint) != nil ||
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || hasEmptyEndpointFlag(flags) || local.Endpoint(options.endpoint) != nil ||
 		!validCanonicalID(options.taskID) || !validCanonicalID(options.resultID) || options.bindingPath == "" || options.reportPath == "" ||
 		len(options.required) > store.MaxRequiredSources {
 		return options, errors.New("invalid arguments")

@@ -105,7 +105,7 @@ func observer(args []string, out, errOut io.Writer) int {
 	project := flags.String("project-id", "", "project UUID")
 	version := flags.Int64("expected-version", -1, "observer version CAS")
 	key := flags.String("idempotency-key", "", "UUID retry key")
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || local.Endpoint(*endpoint) != nil {
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || hasEmptyEndpointFlag(flags) || local.Endpoint(*endpoint) != nil {
 		return fail(2, "invalid arguments")
 	}
 	if command == "prune" && !store.ValidObserverPruneIDs(runtimes) {

@@ -180,15 +180,15 @@ Start the isolated daemon in **Shell 1** from the [isolated CLI example](#isolat
 "$ARTELD" --data-dir "$ARTEL_DATA" --token-file "$ARTEL_TOKEN" --listen 127.0.0.1:0
 ```
 
-In **Shell 2** (the owner CLI shell, from the repository root), set `ARTEL_TMP` to the **exact** absolute path printed by Shell 1 (never run `mktemp -d` a second time), derive the shared paths from it, and set `ARTEL_ENDPOINT=http://127.0.0.1:PORT` from Shell 1's `arteld: listening ...` line and `REPO` to an absolute path to a trusted local Git repository that already has a committed `HEAD` and local commit identity configured (an unborn repository or non-Git directory fails readiness and blocks request worktree preparation):
+In **Shell 2** (the owner CLI shell, from the repository root), set `ARTEL_TMP` to the **exact** absolute path printed by Shell 1 (never run `mktemp -d` a second time), copy `ARTEL_TEST_BIN_DIR` if Shell 1 started a fixture shell with `./scripts/with-test-binaries sh`, derive the shared paths from it, and set `ARTEL_ENDPOINT=https://127.0.0.1:PORT` from Shell 1's `arteld: listening ...` line and `REPO` to an absolute path to a trusted local Git repository that already has a committed `HEAD` and local commit identity configured (an unborn repository or non-Git directory fails readiness and blocks request worktree preparation):
 
 ```sh
 # Shell 2 (owner CLI shell — reuse the exact ARTEL_TMP printed by Shell 1)
 export ARTEL_TMP="<EXACT_ARTEL_TMP_FROM_SHELL_1>"
-export ARTELCTL="$PWD/build/bin/artelctl"
+export ARTELCTL="${ARTEL_TEST_BIN_DIR:-$PWD/build/bin}/artelctl"
 export ARTEL_TOKEN="$ARTEL_TMP/private/owner.token"
 export ACP_CONFIG="$ARTEL_TMP/private/acp.json"
-export ARTEL_ENDPOINT="http://127.0.0.1:<PORT>"
+export ARTEL_ENDPOINT="https://127.0.0.1:<PORT>"
 export REPO="/absolute/path/to/your/local-git-repo"
 ```
 

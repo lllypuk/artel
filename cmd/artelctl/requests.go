@@ -237,6 +237,9 @@ func (c *requestCLI) resolveAuthAndEndpoint(fs *flag.FlagSet) error {
 			agentSet = true
 		}
 	})
+	if endpointSet && c.endpoint == "" {
+		return errors.New("invalid loopback endpoint")
+	}
 	envToken := strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE"))
 	envEndpoint := strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT"))
 	if !agentSet {

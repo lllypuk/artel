@@ -170,3 +170,111 @@ func TestDiscoverDaemonDistinguishesAbsentFromCorruptOrIncompatible(t *testing.T
 		t.Fatalf("unsafe permissions must return verification error, got %v", err)
 	}
 }
+
+func publishDaemonFixture(t *testing.T, ownerDir string, record DaemonRecord) {
+	t.Helper()
+	lock, err := AcquireOwner(ownerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	if err := PublishDaemonRecord(ownerDir, lock, record); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDiscoveryReconnectDetectsDatabaseAndPortChange(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		explicitInitial    bool
+		sameDatabase       bool
+		wantDatabaseChange bool
+	}{
+		{name: "same database new port returns endpoint mismatch", explicitInitial: false, sameDatabase: true, wantDatabaseChange: false},
+		{name: "different database new port returns database changed", explicitInitial: false, sameDatabase: false, wantDatabaseChange: true},
+		{name: "explicit endpoint different database new port returns database changed", explicitInitial: true, sameDatabase: false, wantDatabaseChange: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ownerDir := filepath.Join(t.TempDir(), "owner")
+			db1 := uuid.NewV4().String()
+			first := listenDaemonFixture(t, "127.0.0.1:0")
+			record1, config1, err := NewDaemonTLS(first.Addr().String(), db1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			publishDaemonFixture(t, ownerDir, record1)
+			var firstHits atomic.Int64
+			srv1 := serveDaemonFixture(t, first, config1, func(w http.ResponseWriter, _ *http.Request) {
+				firstHits.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			})
+
+			discoverAddr := ""
+			if tc.explicitInitial {
+				discoverAddr = record1.Endpoint
+			}
+			conn, err := DiscoverDaemonIn(discoverAddr, ownerDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := conn.HTTPClient(2 * time.Second)
+			defer client.CloseIdleConnections()
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, conn.Endpoint()+"/healthz", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer fixture-token")
+			res, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = res.Body.Close()
+			if res.StatusCode != http.StatusNoContent || firstHits.Load() != 1 {
+				t.Fatalf("initial verified request failed: status=%d hits=%d", res.StatusCode, firstHits.Load())
+			}
+
+			if err := srv1.Close(); err != nil {
+				t.Fatal(err)
+			}
+			client.CloseIdleConnections()
+
+			db2 := db1
+			if !tc.sameDatabase {
+				db2 = uuid.NewV4().String()
+			}
+			second := listenDaemonFixture(t, "127.0.0.1:0")
+			record2, config2, err := NewDaemonTLS(second.Addr().String(), db2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			publishDaemonFixture(t, ownerDir, record2)
+			var secondHits atomic.Int64
+			serveDaemonFixture(t, second, config2, func(w http.ResponseWriter, _ *http.Request) {
+				secondHits.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			})
+
+			res, err = client.Do(req)
+			if err == nil {
+				_ = res.Body.Close()
+				t.Fatal("reconnect succeeded across port/database change")
+			}
+			if tc.wantDatabaseChange {
+				if !errors.Is(err, ErrDaemonDatabaseChanged) {
+					t.Fatalf("expected ErrDaemonDatabaseChanged, got %v", err)
+				}
+			} else {
+				if errors.Is(err, ErrDaemonDatabaseChanged) {
+					t.Fatalf("same-database port change must not report ErrDaemonDatabaseChanged: %v", err)
+				}
+				if !strings.Contains(err.Error(), "endpoint does not match") {
+					t.Fatalf("expected endpoint mismatch error, got %v", err)
+				}
+			}
+			if secondHits.Load() != 0 {
+				t.Fatalf("replacement listener on new port received %d requests", secondHits.Load())
+			}
+		})
+	}
+}

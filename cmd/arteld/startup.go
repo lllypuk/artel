@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/lllypuk/artel/internal/local"
@@ -38,10 +40,43 @@ func (r daemonResources) close() {
 	closeLocks(r.locks)
 }
 
+func tokenCollidesWithOwnerControl(tokenFile, ownerDir string) bool {
+	if tokenFile == "" || ownerDir == "" {
+		return false
+	}
+	cleanToken := filepath.Clean(tokenFile)
+	cleanOwner := filepath.Clean(ownerDir)
+	if matchesOwnerControlPath(cleanToken, cleanOwner) {
+		return true
+	}
+	resolvedOwner := cleanOwner
+	if r, err := filepath.EvalSymlinks(cleanOwner); err == nil {
+		resolvedOwner = r
+	} else if parent, err := filepath.EvalSymlinks(filepath.Dir(cleanOwner)); err == nil {
+		resolvedOwner = filepath.Join(parent, filepath.Base(cleanOwner))
+	}
+	resolvedToken := cleanToken
+	if r, err := filepath.EvalSymlinks(cleanToken); err == nil {
+		resolvedToken = r
+	} else if parent, err := filepath.EvalSymlinks(filepath.Dir(cleanToken)); err == nil {
+		resolvedToken = filepath.Join(parent, filepath.Base(cleanToken))
+	}
+	return matchesOwnerControlPath(resolvedToken, resolvedOwner)
+}
+
+func matchesOwnerControlPath(tokenPath, ownerDir string) bool {
+	return tokenPath == ownerDir ||
+		tokenPath == filepath.Join(ownerDir, "owner.lock") ||
+		tokenPath == filepath.Join(ownerDir, "instance.json")
+}
+
 func reserveDaemon(ctx context.Context, paths local.Paths, address string, scope daemonScope) (daemonResources, error) {
 	resources := daemonResources{ownerDir: local.DefaultOwnerDirectory()}
 	if scope.lockBase != "" {
 		resources.ownerDir = local.OwnerDirectory(scope.lockBase)
+	}
+	if tokenCollidesWithOwnerControl(paths.TokenFile, resources.ownerDir) {
+		return daemonResources{}, errors.New("token file conflicts with daemon discovery or lock path")
 	}
 	ownerLock, err := local.AcquireOwner(resources.ownerDir)
 	if err != nil {
@@ -56,10 +91,7 @@ func reserveDaemon(ctx context.Context, paths local.Paths, address string, scope
 	}()
 	legacyDirs := scope.legacyDirs
 	if legacyDirs == nil {
-		legacyDirs, err = knownLegacyDirectories(paths.TokenFile)
-		if err != nil {
-			return daemonResources{}, err
-		}
+		legacyDirs = knownLegacyDirectories()
 	}
 	legacyLocks, err := legacyDataLocks(legacyDirs, paths.DataDir)
 	if err != nil {
@@ -79,19 +111,24 @@ func reserveDaemon(ctx context.Context, paths local.Paths, address string, scope
 	return resources, nil
 }
 
-func knownLegacyDirectories(tokenFile string) ([]string, error) {
-	defaults, err := local.Resolve("", tokenFile)
-	if err != nil {
-		return nil, err
-	}
-	dirs := []string{defaults.DataDir}
-	if home, homeErr := os.UserHomeDir(); homeErr == nil {
-		conventional := local.DefaultDataDir(home)
-		if conventional != defaults.DataDir {
-			dirs = append(dirs, conventional)
+func knownLegacyDirectories() []string {
+	var dirs []string
+	add := func(dir string) {
+		if !filepath.IsAbs(dir) {
+			return
+		}
+		dir = filepath.Clean(dir)
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
 		}
 	}
-	return dirs, nil
+	if base := os.Getenv("XDG_DATA_HOME"); filepath.IsAbs(base) {
+		add(filepath.Join(base, "artel", "v2"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		add(local.DefaultDataDir(home))
+	}
+	return dirs
 }
 
 func legacyDataLocks(dirs []string, selected string) ([]*local.Lock, error) {
@@ -134,10 +171,8 @@ func reserveAPIListener(ctx context.Context, address, legacy string) (net.Listen
 	return listener, nil
 }
 
-// watchDaemonLocks also checks synchronously at HTTP and ACP admission. A
-// lost lock cancels serving and workers, even when the daemon has no traffic.
-func watchDaemonLocks(ctx context.Context, cancel context.CancelCauseFunc, locks []*local.Lock) (check func() error, stop func()) {
-	check = func() error {
+func checkDaemonLocks(ctx context.Context, cancel context.CancelCauseFunc, locks []*local.Lock) func() error {
+	return func() error {
 		for _, lock := range locks {
 			if !lock.Valid() {
 				cancel(errDaemonLockLost)
@@ -146,6 +181,12 @@ func watchDaemonLocks(ctx context.Context, cancel context.CancelCauseFunc, locks
 		}
 		return ctx.Err()
 	}
+}
+
+// watchDaemonLocks also checks synchronously at HTTP and ACP admission. A
+// lost lock cancels serving and workers, even when the daemon has no traffic.
+func watchDaemonLocks(ctx context.Context, cancel context.CancelCauseFunc, locks []*local.Lock) (check func() error, stop func()) {
+	check = checkDaemonLocks(ctx, cancel, locks)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"uuid"
 
 	"github.com/lllypuk/artel/internal/localtest"
 
@@ -78,5 +80,66 @@ func TestDiagnosticBadResponses(t *testing.T) {
 				t.Fatal("invalid response accepted")
 			}
 		})
+	}
+}
+
+func TestExplicitEmptyEndpointRejectedAndOmittedUsesDiscovery(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "private", "owner.token")
+	if _, err := local.InitToken(tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.NewV4().String()
+
+	var discoverCalls atomic.Int64
+	var lastEndpoint string
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	prevDiscover := discoverDaemon
+	discoverDaemon = func(endpoint string) (local.DaemonConnection, error) {
+		discoverCalls.Add(1)
+		lastEndpoint = endpoint
+		if endpoint == "" {
+			return localtest.Daemon(t, server.URL), nil
+		}
+		return localtest.Discover(endpoint)
+	}
+	t.Cleanup(func() { discoverDaemon = prevDiscover })
+
+	t.Setenv("ARTEL_ENDPOINT", server.URL)
+	cases := [][]string{
+		{"status", "--json", "--endpoint", ""},
+		{"requests", "create", "--endpoint", "", "--token-file", tokenPath, "--project", id, "--goal", "test"},
+		{"observer", "list", "--endpoint", "", "--token-file", tokenPath},
+		{"delivery", "revoke", "--endpoint", "", "--token-file", tokenPath, "--observer", id},
+		{"results", "submit", "--endpoint", "", "--token-file", tokenPath, "--task", id, "--summary", "ok"},
+		{"reviews", "attach", "--endpoint", "", "--token-file", tokenPath, "--task", id, "--provider", "gitlab", "--ref", "!1", "--url", "https://example.invalid/1"},
+		{"epic-goals", "create", "--endpoint", "", "--token-file", tokenPath, "--project", id, "--brief", "test"},
+		{"projects", "delivery-policy", "show", "--endpoint", "", "--token-file", tokenPath, "--project", id},
+	}
+	for _, args := range cases {
+		var out, errOut bytes.Buffer
+		if code := run(args, &out, &errOut); code != 2 {
+			t.Fatalf("%v: expected exit 2, got %d (out=%q err=%q)", args, code, out.String(), errOut.String())
+		}
+	}
+	if discoverCalls.Load() != 0 {
+		t.Fatalf("explicit empty --endpoint triggered %d discovery calls", discoverCalls.Load())
+	}
+
+	// Omitting --endpoint (with no ARTEL_ENDPOINT) must use daemon discovery.
+	t.Setenv("ARTEL_ENDPOINT", "")
+	var out, errOut bytes.Buffer
+	if code := run([]string{"status", "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("omitted --endpoint failed discovery: code=%d err=%q", code, errOut.String())
+	}
+	if discoverCalls.Load() != 1 || lastEndpoint != "" {
+		t.Fatalf("expected single discovery call with empty endpoint, got calls=%d endpoint=%q", discoverCalls.Load(), lastEndpoint)
 	}
 }

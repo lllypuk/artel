@@ -121,6 +121,11 @@ func parseArgs(args []string, out io.Writer) (opts cliOptions, handled bool, cod
 	return opts, false, 0, ""
 }
 
+var (
+	openTUITerminal   = func(in, out *os.File) (tui.Screen, error) { return tui.OpenTerminal(in, out) }
+	discoverTUIDaemon = local.DiscoverDaemon
+)
+
 func run(args []string, in, out *os.File, errOut io.Writer) int {
 	opts, handled, code, errMsg := parseArgs(args, out)
 	if handled {
@@ -142,7 +147,7 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 		return 1
 	}
 
-	term, err := tui.OpenTerminal(in, out)
+	term, err := openTUITerminal(in, out)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteltui:", err.Error())
 		return 1
@@ -150,16 +155,19 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 	defer func() {
 		_ = term.Restore()
 	}()
-
-	connection, err := local.DiscoverDaemon(opts.endpoint)
-	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "arteltui:", err)
+	failAfterOpen := func(msg string) int {
+		_ = term.Restore()
+		_, _ = fmt.Fprintln(errOut, "arteltui:", msg)
 		return 1
+	}
+
+	connection, err := discoverTUIDaemon(opts.endpoint)
+	if err != nil {
+		return failAfterOpen(err.Error())
 	}
 	client, err := tui.NewClient(connection, token)
 	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "arteltui: не удалось создать HTTP-клиент")
-		return 1
+		return failAfterOpen("не удалось создать HTTP-клиент")
 	}
 	defer client.Close()
 
@@ -174,8 +182,7 @@ func run(args []string, in, out *os.File, errOut io.Writer) int {
 	if err := tui.Run(ctx, client, term, keys, resizeCh, tui.RunConfig{
 		RefreshInterval: opts.refresh,
 	}); err != nil {
-		_, _ = fmt.Fprintln(errOut, "arteltui:", err.Error())
-		return 1
+		return failAfterOpen(err.Error())
 	}
 	return 0
 }

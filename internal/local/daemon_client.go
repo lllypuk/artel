@@ -102,12 +102,15 @@ func (t *discoveryTransport) active() (*http.Client, error) {
 	defer t.mu.Unlock()
 	record := t.connection.record
 	if t.connection.ownerDir != "" {
-		current, err := DiscoverDaemonIn(record.Endpoint, t.connection.ownerDir)
+		current, err := DiscoverDaemonIn("", t.connection.ownerDir)
 		if err != nil {
 			return nil, err
 		}
 		if !t.connection.SameDatabase(current) {
 			return nil, ErrDaemonDatabaseChanged
+		}
+		if current.Endpoint() != record.Endpoint {
+			return nil, errors.New("endpoint does not match verified daemon discovery; check the configured address")
 		}
 		record = current.record
 	}

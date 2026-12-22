@@ -106,6 +106,80 @@ func TestWatchVerifiedRestartKeepsCursor(t *testing.T) {
 	requireWatchEvent(t, t.Context(), seen, events[1])
 }
 
+func TestWatchDatabaseAndPortChangeExitsResetRequiredAndReleasesCursor(t *testing.T) {
+	ownerDir := filepath.Join(t.TempDir(), "owner")
+	database1 := uuid.NewV4().String()
+	database2 := uuid.NewV4().String()
+	requestID := uuid.NewV4().String()
+	events := makeAttentionFixtureEvents(database1, requestID, uuid.NewV4().String())
+	cursorFile := filepath.Join(t.TempDir(), "private", "cursor.json")
+
+	first := watchTLSListener(t, "127.0.0.1:0")
+	original := serveWatchTLS(t, first, database1, ownerDir, func(w http.ResponseWriter, r *http.Request) {
+		sendWatchTLSFrame(w, r, database1, events[0])
+	}, nil)
+	connection, err := local.DiscoverDaemonIn("", ownerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewClient(connection, "fixture-owner-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	seen := make(chan domain.RequestEvent, 2)
+	done := make(chan error, 1)
+	go func() {
+		done <- client.Watch(ctx, WatchOptions{
+			RequestID:    requestID,
+			CursorFile:   cursorFile,
+			ReconnectMin: 20 * time.Millisecond,
+			ReconnectMax: 50 * time.Millisecond,
+			OnEvent: func(event domain.RequestEvent) error {
+				seen <- event
+				return nil
+			},
+		})
+	}()
+	requireWatchEvent(t, ctx, seen, events[0])
+	if err := original.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart daemon on a new ephemeral port with a different SQLite database UUID.
+	second := watchTLSListener(t, "127.0.0.1:0")
+	var foreignRequests atomic.Int64
+	serveWatchTLS(t, second, database2, ownerDir, func(w http.ResponseWriter, _ *http.Request) {
+		foreignRequests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}, nil)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrResetRequired) {
+			t.Fatalf("expected ErrResetRequired on DB+port change, got %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("watch did not exit on simultaneous database and port change")
+	}
+	if foreignRequests.Load() != 0 {
+		t.Fatalf("watch contacted foreign database listener %d times", foreignRequests.Load())
+	}
+	requireWatchCursor(t, cursorFile, events[0])
+
+	// Cursor lock must be released on exit.
+	cursorLock, err := local.AcquireFileLock(cursorFile)
+	if err != nil {
+		t.Fatalf("cursor lock still held after reset_required exit: %v", err)
+	}
+	if err := cursorLock.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func requireWatchCursor(t *testing.T, path string, event domain.RequestEvent) {
 	t.Helper()
 	cursor, exists, err := LoadCursor(path)

@@ -113,7 +113,7 @@ func delivery(args []string, out, errOut io.Writer) int {
 	version := flags.Int64("expected-version", -1, "observer version CAS")
 	key := flags.String("idempotency-key", "", "UUID retry key")
 	allowOwnerQuestions := flags.Bool("allow-owner-questions", false, "allow Pi to store owner questions")
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || local.Endpoint(*endpoint) != nil {
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || hasEmptyEndpointFlag(flags) || local.Endpoint(*endpoint) != nil {
 		return fail(2, "invalid arguments")
 	}
 	if command == "enable" && *resume != "" {

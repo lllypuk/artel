@@ -138,7 +138,10 @@ func publishPrivateFileAt(dirFD int, tmpName, dstName string, replace bool) erro
 // 0700 directory, fsyncing file and directory. Initial publication uses an
 // atomic no-replace rename so an interruption never leaves a second hard link
 // behind and an existing path is never overwritten; replace=true is only for
-// validated transitions of a file this process read immediately before.
+// callers that either validated the transition of a file they just read or hold
+// the governing lock and verified the existing destination's ownership,
+// permissions and single-link metadata (for example replacing stale or corrupt
+// daemon discovery).
 func WritePrivateFile(path string, data []byte, replace bool) error {
 	if err := validatePrivateFileDestination(path); err != nil {
 		return err
