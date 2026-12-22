@@ -27,11 +27,16 @@ and CLI and execute the marked examples below against private temporary paths.
 ## GitLab CI
 
 A single job runs for merge requests and pushes to `main`. When `main` is the
-source of an open MR, its push is checked by the MR pipeline. The job checks
-formatting, Python tests and documentation links, and runs the standard-library
-Go tests in `internal/domain` and `internal/local` with `GOPROXY=off`. Run the same
-checks with `bash scripts/gitlab-check` using Go 1.27.5, Python 3, Git and make.
-The documentation CLI smoke runs as part of the full local checks.
+source of an open MR, its push is checked by the MR pipeline. Before running
+`bash scripts/gitlab-check`, the job runs `go mod download golang.org/x/sys` to
+fetch only the pinned `v0.51.0` dependency declared in `go.mod`/`go.sum`.
+`bash scripts/gitlab-check` then runs offline with `GOPROXY=off`, checking
+formatting, Python tests and documentation links, and running the Go tests in
+`internal/domain` and `internal/local`. To run the same checks locally with Go
+1.27.5, Python 3, Git and make from an empty module cache, prepare the pinned
+dependency with `go mod download golang.org/x/sys` before running
+`bash scripts/gitlab-check`. The documentation CLI smoke runs as part of the
+full local checks.
 
 ## Local verification before a GitLab MR
 
