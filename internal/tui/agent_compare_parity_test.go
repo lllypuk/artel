@@ -11,6 +11,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	_ "modernc.org/sqlite"
 
 	"github.com/lllypuk/artel/internal/api"
@@ -161,10 +163,10 @@ func TestAgentCompareRealSQLiteAndCLIParity(t *testing.T) {
 
 	srv := httptest.NewUnstartedServer(nil)
 	srv.Config.Handler = api.Protect(parityOwnerToken, srv.Listener.Addr().String(), api.New(t.Context(), st))
-	srv.Start()
+	localtest.Start(t, srv)
 	defer srv.Close()
 
-	client, err := tui.NewClient(srv.URL, parityOwnerToken)
+	client, err := tui.NewClient(localtest.Daemon(t, srv.URL), parityOwnerToken)
 	if err != nil {
 		t.Fatal(err)
 	}

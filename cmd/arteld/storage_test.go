@@ -17,6 +17,7 @@ import (
 	"github.com/lllypuk/artel/internal/callbacks"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -36,7 +37,7 @@ func TestDatabaseFailureIsFatalAndRedacted(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, diagnostic bytes.Buffer
-	code := serve(t.Context(), []string{"--listen", "127.0.0.1:0", "--data-dir", data, "--token-file", filepath.Join(base, "private", "token")}, &out, &diagnostic)
+	code := serveTest(t, t.Context(), []string{"--listen", "127.0.0.1:0", "--data-dir", data, "--token-file", filepath.Join(base, "private", "token")}, &out, &diagnostic)
 	if code != 1 || out.Len() != 0 || diagnostic.String() != "arteld: cannot initialize database\n" {
 		t.Fatal("unsafe database failure handling")
 	}
@@ -61,13 +62,10 @@ func startCallbackTestDaemon(t *testing.T, callbackClients *domain.CallbackClien
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan int, 1)
 	args := []string{"--listen", "127.0.0.1:0", "--data-dir", dataDir, "--token-file", tokenFile}
+	scope := newTestScope(t)
 	go func() {
 		defer func() { _ = pw.Close() }()
-		if callbackClients == nil {
-			done <- serve(ctx, args, pw, &errOut)
-			return
-		}
-		done <- serveWithCallbackClients(ctx, args, pw, &errOut, callbackClients)
+		done <- serveInScope(ctx, args, pw, &errOut, scope, callbackClients)
 	}()
 	line, err := bufio.NewReader(pr).ReadString('\n')
 	if err != nil {
@@ -91,7 +89,8 @@ func startCallbackTestDaemon(t *testing.T, callbackClients *domain.CallbackClien
 			t.Fatalf("daemon exited %d: %q", code, errOut.String())
 		}
 	}
-	return "http://" + addr, token, stop
+	localtest.RegisterDirectory(t, "https://"+addr, local.OwnerDirectory(scope.lockBase))
+	return "https://" + addr, token, stop
 }
 
 func createDaemonRequest(t *testing.T, endpoint, token string) string {
@@ -130,7 +129,7 @@ func daemonJSONCall(t *testing.T, endpoint, token, method, path string, payload 
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", uuid.NewV4().String())
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := localtest.Daemon(t, endpoint).HTTPClient(5 * time.Second)
 	// #nosec G704 -- Test-owned ephemeral loopback daemon listener.
 	resp, err := client.Do(req)
 	if err != nil {
@@ -155,7 +154,7 @@ func TestDaemonUsesSharedCallbackClientRegistryOnStartup(t *testing.T) {
 	defer stop()
 	reqID := createDaemonRequest(t, endpoint, token)
 
-	cbClient, err := callbacks.NewClient(endpoint, token)
+	cbClient, err := callbacks.NewClient(localtest.Daemon(t, endpoint), token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +191,7 @@ func TestDaemonUsesSharedCallbackClientRegistryOnStartup(t *testing.T) {
 	ep2, tok2, stop2 := startCallbackTestDaemon(t, extClients)
 	defer stop2()
 	reqID2 := createDaemonRequest(t, ep2, tok2)
-	cbClient2, err := callbacks.NewClient(ep2, tok2)
+	cbClient2, err := callbacks.NewClient(localtest.Daemon(t, ep2), tok2)
 	if err != nil {
 		t.Fatal(err)
 	}

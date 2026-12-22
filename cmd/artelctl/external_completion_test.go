@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,6 +11,8 @@ import (
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
@@ -58,7 +59,7 @@ func setupExternalCompletionCLIEnv(t *testing.T) externalCompletionCLIEnv {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 
-	srv := httptest.NewServer(nil)
+	srv := localtest.NewServer(t, nil)
 	parsedURL, err := url.Parse(srv.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -348,7 +349,7 @@ func TestCloseExternalCLIRejectsInvalidUTF8BeforePUT(t *testing.T) {
 	if err := os.WriteFile(tokenPath, []byte(strings.Repeat("2", 64)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("invalid reason reached HTTP: %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusBadRequest)
 	}))
@@ -382,7 +383,7 @@ func TestExternalCompletionCLIReceiptMismatchRejected(t *testing.T) {
 	recordedAt := time.Now().UTC().Format(time.RFC3339Nano)
 
 	var serverReply domain.ExternalCompletion
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(serverReply)

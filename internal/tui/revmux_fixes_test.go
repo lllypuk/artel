@@ -17,6 +17,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -37,7 +39,7 @@ func TestOverviewPathNoFullStatsScanAndShowsActiveReview(t *testing.T) {
 		revID   = "66666666-6666-4666-8666-666666666666"
 	)
 	var statsHits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/v1/stats/") {
 			statsHits.Add(1)
 			http.Error(w, "full stats scan should not run", http.StatusInternalServerError)
@@ -86,7 +88,7 @@ func TestOverviewPathNoFullStatsScanAndShowsActiveReview(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +284,7 @@ func TestMinorClientBackoffAndWriteError(t *testing.T) {
 	const reqID = "88888888-8888-4888-8888-888888888888"
 	const targetDec = "99999999-9999-4999-8999-999999999999"
 	var sawReducedLimit atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lim, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 		if lim > 25 && after == 0 {
@@ -306,7 +308,7 @@ func TestMinorClientBackoffAndWriteError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +353,7 @@ func TestOverviewBackoffAndPaginationRecoverFromOversizedPayload(t *testing.T) {
 		dec2   = "55555555-5555-4555-8555-555555555555"
 	)
 	var oversizedHits, page2Hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/overview" {
 			http.NotFound(w, r)
 			return
@@ -411,7 +413,7 @@ func TestOverviewBackoffAndPaginationRecoverFromOversizedPayload(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +481,7 @@ type blockerFixtureScenario struct {
 
 func startBlockerDetailFixtureServer(t *testing.T, sc blockerFixtureScenario) *Client {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/acp/v1/requests/" + sc.reqID:
@@ -499,7 +501,7 @@ func startBlockerDetailFixtureServer(t *testing.T, sc blockerFixtureScenario) *C
 		}
 	}))
 	t.Cleanup(srv.Close)
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -634,7 +636,7 @@ func TestOverviewContinuesPastExactQuestionPageBoundaryForLiveExecutor(t *testin
 		page1Qs[i] = store.OverviewQuestion{DecisionID: did, ProjectID: projID, RequestID: rid, RequestGoal: "Q", Author: domain.Coordinator, Question: "?", CreatedAt: "2026-12-15T19:00:00Z"}
 	}
 	var page2Hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		after := r.URL.Query().Get("open_after")
 		if after == "" {
@@ -678,7 +680,7 @@ func TestOverviewContinuesPastExactQuestionPageBoundaryForLiveExecutor(t *testin
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -771,7 +773,7 @@ func TestOverviewQuestionPaginationAndReservedQueuePast200Questions(t *testing.T
 		page1Reqs[i] = store.OverviewOpenRequest{ID: rid, ProjectID: projID, Goal: "Q", State: "in_progress", CreatedAt: "2026-12-15T19:00:00Z", OpenQuestions: 1}
 	}
 	var qPage2Hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		qAfter := r.URL.Query().Get("question_after")
 		if qAfter == "" {
@@ -809,7 +811,7 @@ func TestOverviewQuestionPaginationAndReservedQueuePast200Questions(t *testing.T
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -876,7 +878,7 @@ func TestOverviewPreviewBoundarySecretRedactionEndToEnd(t *testing.T) {
 		revID  = "77777777-7777-4777-8777-777777777777"
 	)
 	strPtr := func(v string) *string { return &v }
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(store.OverviewReport{
 			AsOf:     "2026-12-15T20:00:00Z",
@@ -906,7 +908,7 @@ func TestOverviewPreviewBoundarySecretRedactionEndToEnd(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, synthSecret)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), synthSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -986,8 +988,8 @@ func assertRealStoreOverviewBoundaryRedaction(t *testing.T, synthTok string) {
 
 	rawAPI := api.New(t.Context(), st)
 	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		api.Protect(synthTok, strings.TrimPrefix(srv.URL, "http://"), rawAPI).ServeHTTP(w, r)
+	srv = localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api.Protect(synthTok, strings.TrimPrefix(srv.URL, "https://"), rawAPI).ServeHTTP(w, r)
 	}))
 	defer srv.Close()
 
@@ -1005,7 +1007,7 @@ func assertRealStoreOverviewBoundaryRedaction(t *testing.T, synthTok string) {
 			req.Header.Set("X-Artel-Participant", participant)
 		}
 		// #nosec G704 -- Local httptest.Server loopback URL in unit test.
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := localtest.Daemon(t, srv.URL).HTTPClient(5 * time.Second).Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1057,7 +1059,7 @@ func assertRealStoreOverviewBoundaryRedaction(t *testing.T, synthTok string) {
 		"recommendation": "A",
 	})
 
-	client, err := NewClient(srv.URL, synthTok)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), synthTok)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1130,7 +1132,7 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 		required        atomic.Bool
 		cardVersion     atomic.Int64
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/acp/v1/stream":
@@ -1199,12 +1201,13 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
 
+	screen := &recordingScreen{w: 120, h: 40}
 	waitUntil := func(label string, cond func() bool) {
 		t.Helper()
 		deadline := time.Now().Add(3 * time.Second)
@@ -1214,23 +1217,26 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for %s (overview=%d openMetrics=%d doneMetrics=%d)",
-			label, overviewHits.Load(), openMetricsHits.Load(), doneMetricsHits.Load())
+		t.Fatalf("timed out waiting for %s (overview=%d openMetrics=%d doneMetrics=%d)\n%s",
+			label, overviewHits.Load(), openMetricsHits.Load(), doneMetricsHits.Load(), screen.LastFrame())
 	}
 
 	keys := make(chan Key, 32)
 	runDone := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	screen := &recordingScreen{w: 120, h: 40}
 	go func() {
 		runDone <- Run(ctx, client, screen, keys, nil, RunConfig{RefreshInterval: 40 * time.Millisecond})
 	}()
 
 	// 1. Wait for initial overview, open blocker (top attention item) -> exactly 1 RequestMetrics call across >=4 ticks.
-	waitUntil("initial overview", func() bool { return overviewHits.Load() >= 1 })
+	waitUntil("initial overview", func() bool {
+		return screenContainsAll(screen, "> [Блокировка] [Альфа]", "Активный с блокировкой", "ЗАВЕРШЁННЫЕ (1)")
+	})
 	keys <- Key{Code: KeyEnter}
-	waitUntil("initial blocker metrics", func() bool { return openMetricsHits.Load() == 1 })
+	waitUntil("initial blocker metrics", func() bool {
+		return hitsAndScreen(&openMetricsHits, 1, screen, "БЛОКИРОВКА")
+	})
 	baseOv := overviewHits.Load()
 	waitUntil("4+ auto overview ticks while blocker open", func() bool { return overviewHits.Load() >= baseOv+4 })
 	if got := openMetricsHits.Load(); got != 1 {
@@ -1239,7 +1245,9 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 
 	// 2. Press Enter from blocker to open active RequestDetail -> +1 call (total 2), stays 2 across >=4 unchanged ticks.
 	keys <- Key{Code: KeyEnter}
-	waitUntil("initial open request metrics", func() bool { return openMetricsHits.Load() == 2 })
+	waitUntil("initial open request metrics", func() bool {
+		return hitsAndScreen(&openMetricsHits, 2, screen, "ДЕТАЛИ ЗАПРОСА")
+	})
 	baseOv = overviewHits.Load()
 	waitUntil("4+ auto overview ticks while open request unchanged", func() bool { return overviewHits.Load() >= baseOv+4 })
 	if got := openMetricsHits.Load(); got != 2 {
@@ -1269,7 +1277,9 @@ func TestRunnerAutoRefreshAvoidsRepeatedRequestMetricsHistoryScans(t *testing.T)
 	keys <- Key{Code: KeyRune, Rune: 'c'}
 	keys <- Key{Code: KeyRune, Rune: 'G'}
 	keys <- Key{Code: KeyEnter}
-	waitUntil("initial done request metrics", func() bool { return doneMetricsHits.Load() == 1 })
+	waitUntil("initial done request metrics", func() bool {
+		return hitsAndScreen(&doneMetricsHits, 1, screen, "ДЕТАЛИ ЗАПРОСА", "Готово")
+	})
 	baseOv = overviewHits.Load()
 	waitUntil("4+ auto overview ticks while done request open", func() bool { return overviewHits.Load() >= baseOv+4 })
 	if got := doneMetricsHits.Load(); got != 1 {
@@ -1310,13 +1320,13 @@ type partialRetryFixture struct {
 	failShowHits    atomic.Int32
 }
 
-func newPartialRetryFixture(projID, openReq, doneReq, failReq string) *partialRetryFixture {
+func newPartialRetryFixture(t *testing.T, projID, openReq, doneReq, failReq string) *partialRetryFixture {
 	f := &partialRetryFixture{}
 	f.openCardsFail.Store(true)
 	f.openSlowOnce.Store(true)
 	f.doneCardsFail.Store(true)
 	f.failMetrics503.Store(true)
-	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	f.srv = localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.serve(w, r, projID, openReq, doneReq, failReq)
 	}))
 	return f
@@ -1462,6 +1472,20 @@ func serveSixPageChannel(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func hitsAndScreen(counter *atomic.Int32, want int32, screen *recordingScreen, substrs ...string) bool {
+	return counter.Load() == want && screenContainsAll(screen, substrs...)
+}
+
+func screenContainsAll(screen *recordingScreen, substrs ...string) bool {
+	frame := screen.LastFrame()
+	for _, s := range substrs {
+		if !strings.Contains(frame, s) {
+			return false
+		}
+	}
+	return true
+}
+
 func waitUntilCond(t *testing.T, label string, cond func() bool, diag func() string) {
 	t.Helper()
 	deadline := time.Now().Add(4 * time.Second)
@@ -1489,10 +1513,10 @@ func TestRunnerPartialChildRetrySlowLoadChannelCatchupAndMetricsBackoff(t *testi
 		doneReq = "33333333-3333-4333-8333-333333333333"
 		failReq = "44444444-4444-4444-8444-444444444444"
 	)
-	fx := newPartialRetryFixture(projID, openReq, doneReq, failReq)
+	fx := newPartialRetryFixture(t, projID, openReq, doneReq, failReq)
 	defer fx.srv.Close()
 
-	client, err := NewClient(fx.srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, fx.srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1521,8 +1545,13 @@ func TestRunnerPartialChildRetrySlowLoadChannelCatchupAndMetricsBackoff(t *testi
 	}()
 
 	// 1. Slow initial load + /cards 503 + 6-page channel tail on openReq.
-	waitUntilCond(t, "initial overview", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+	waitUntilCond(t, "initial overview", func() bool {
+		return screenContainsAll(screen, "> [Блокировка] [Альфа]", "Открытый с хвостом канала", "Запрос с 503 метрик")
+	}, diag)
 	keys <- Key{Code: KeyTab}
+	waitUntilCond(t, "active request selected", func() bool {
+		return screenContainsAll(screen, "> [Альфа] Открытый с хвостом канала")
+	}, diag)
 	keys <- Key{Code: KeyEnter}
 	waitUntilCond(t, "page 6 channel notice rendered + cards retried", func() bool {
 		return fx.openCardsHits.Load() >= 3 && strings.Contains(screen.LastFrame(), "page6-tail-notice")
@@ -1570,7 +1599,9 @@ func TestRunnerPartialChildRetrySlowLoadChannelCatchupAndMetricsBackoff(t *testi
 	keys <- Key{Code: KeyTab}
 	keys <- Key{Code: KeyDown}
 	keys <- Key{Code: KeyEnter}
-	waitUntilCond(t, "failReq reached auto retry cap", func() bool { return fx.failMetricsHits.Load() == maxAutoMetricsRetries }, diag)
+	waitUntilCond(t, "failReq reached auto retry cap", func() bool {
+		return hitsAndScreen(&fx.failMetricsHits, maxAutoMetricsRetries, screen, "ДЕТАЛИ ЗАПРОСА")
+	}, diag)
 	fx.failShow503.Store(true)
 	waitUntilCond(t, "show failed during child-only retries", func() bool { return fx.failShowHits.Load() >= 2 }, diag)
 	fx.failShow503.Store(false)
@@ -1606,10 +1637,10 @@ type blockerLifecycleFixture struct {
 	mode         atomic.Int32
 }
 
-func newBlockerLifecycleFixture(projID, reqID string) *blockerLifecycleFixture {
+func newBlockerLifecycleFixture(t *testing.T, projID, reqID string) *blockerLifecycleFixture {
 	f := &blockerLifecycleFixture{}
 	f.mode.Store(blockerMode1)
-	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	f.srv = localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.serve(w, r, projID, reqID)
 	}))
 	return f
@@ -1738,10 +1769,10 @@ func TestRunnerBlockerResolutionUncertaintyLateReplyAndNewBlocker(t *testing.T) 
 		projID = "11111111-1111-4111-8111-111111111111"
 		reqID  = "22222222-2222-4222-8222-222222222222"
 	)
-	fx := newBlockerLifecycleFixture(projID, reqID)
+	fx := newBlockerLifecycleFixture(t, projID, reqID)
 	defer fx.srv.Close()
 
-	client, err := NewClient(fx.srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, fx.srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1761,7 +1792,9 @@ func TestRunnerBlockerResolutionUncertaintyLateReplyAndNewBlocker(t *testing.T) 
 		runDone <- Run(ctx, client, screen, keys, nil, RunConfig{RefreshInterval: 25 * time.Millisecond})
 	}()
 
-	waitUntilCond(t, "initial overview", func() bool { return fx.overviewHits.Load() >= 1 }, diag)
+	waitUntilCond(t, "initial overview", func() bool {
+		return screenContainsAll(screen, "> [Блокировка] [Альфа]", "Проверка блокировки")
+	}, diag)
 	keys <- Key{Code: KeyEnter}
 	waitUntilCond(t, "active blocker 1 rendered", func() bool {
 		f := screen.LastFrame()

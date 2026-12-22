@@ -18,6 +18,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	_ "modernc.org/sqlite"
 
 	"github.com/lllypuk/artel/internal/api"
@@ -126,8 +128,8 @@ func newTestNotifHarness(t *testing.T) *testNotifHarness {
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	h.srv.Start()
-	h.host = strings.TrimPrefix(h.srv.URL, "http://")
+	localtest.Start(t, h.srv)
+	h.host = strings.TrimPrefix(h.srv.URL, "https://")
 	h.start()
 	t.Cleanup(func() {
 		h.stop()
@@ -177,7 +179,7 @@ func (h *testNotifHarness) stop() {
 
 func (h *testNotifHarness) client() *Client {
 	h.t.Helper()
-	c, err := NewClient(h.srv.URL, h.token)
+	c, err := NewClient(localtest.Daemon(h.t, h.srv.URL), h.token)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -187,7 +189,7 @@ func (h *testNotifHarness) client() *Client {
 
 func (h *testNotifHarness) eventClient() *requestevents.Client {
 	h.t.Helper()
-	c, err := requestevents.NewClient(h.srv.URL, h.token)
+	c, err := requestevents.NewClient(localtest.Daemon(h.t, h.srv.URL), h.token)
 	if err != nil {
 		h.t.Fatal(err)
 	}

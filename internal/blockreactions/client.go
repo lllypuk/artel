@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -23,41 +22,6 @@ const (
 	defaultHTTPTimeout      = 10 * time.Second
 	defaultReactionPageSize = 100
 )
-
-func newJSONHTTPClient() *http.Client {
-	transport := &http.Transport{Proxy: nil}
-	return &http.Client{
-		Transport: transport,
-		Timeout:   defaultHTTPTimeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
-
-func newStreamHTTPClient() *http.Client {
-	transport := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-		ResponseHeaderTimeout: 10 * time.Second,
-	}
-	return &http.Client{
-		Transport: transport,
-		Timeout:   0,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
-
-func closeHTTPClient(c *http.Client) {
-	if c == nil {
-		return
-	}
-	if tr, ok := c.Transport.(*http.Transport); ok {
-		tr.CloseIdleConnections()
-	}
-}
 
 func doBearerJSON(ctx context.Context, client *http.Client, endpoint, token, method, path, key string, body, out any) error {
 	var payload []byte
@@ -86,6 +50,9 @@ func doBearerJSON(ctx context.Context, client *http.Client, endpoint, token, met
 	}
 	// #nosec G704 -- Numeric loopback endpoint validated via local.Endpoint; proxies and redirects disabled.
 	resp, err := client.Do(req)
+	if errors.Is(err, local.ErrDaemonDatabaseChanged) {
+		return ErrResetRequired
+	}
 	if err != nil {
 		return fmt.Errorf("local API unavailable: %w", err)
 	}
@@ -115,24 +82,21 @@ type OwnerClient struct {
 
 // NewOwnerClient constructs an owner-authenticated client validated against a
 // numeric IPv4 loopback endpoint.
-func NewOwnerClient(endpoint, token string) (*OwnerClient, error) {
-	if err := local.Endpoint(endpoint); err != nil {
-		return nil, validationError{err.Error()}
-	}
+func NewOwnerClient(connection local.DaemonConnection, token string) (*OwnerClient, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, validationError{"owner credential required"}
 	}
 	return &OwnerClient{
-		endpoint: endpoint,
+		endpoint: connection.Endpoint(),
 		token:    token,
-		http:     newJSONHTTPClient(),
+		http:     connection.HTTPClient(defaultHTTPTimeout),
 	}, nil
 }
 
 // Close releases idle loopback HTTP connections held by the client.
 func (c *OwnerClient) Close() {
 	if c != nil {
-		closeHTTPClient(c.http)
+		c.http.CloseIdleConnections()
 	}
 }
 
@@ -326,10 +290,7 @@ type ScopedClient struct {
 }
 
 // NewScopedClient constructs a strictly binding-scoped external recipient client.
-func NewScopedClient(endpoint, bindingID, token string) (*ScopedClient, error) {
-	if err := local.Endpoint(endpoint); err != nil {
-		return nil, validationError{err.Error()}
-	}
+func NewScopedClient(connection local.DaemonConnection, bindingID, token string) (*ScopedClient, error) {
 	if !isCanonicalUUID(bindingID) {
 		return nil, validationError{"canonical binding UUID required"}
 	}
@@ -337,11 +298,11 @@ func NewScopedClient(endpoint, bindingID, token string) (*ScopedClient, error) {
 		return nil, validationError{"valid prefixed block-reaction credential required"}
 	}
 	return &ScopedClient{
-		endpoint:     endpoint,
+		endpoint:     connection.Endpoint(),
 		bindingID:    bindingID,
 		token:        token,
-		pageClient:   newJSONHTTPClient(),
-		streamClient: newStreamHTTPClient(),
+		pageClient:   connection.HTTPClient(defaultHTTPTimeout),
+		streamClient: connection.HTTPClient(0),
 	}, nil
 }
 
@@ -353,8 +314,8 @@ func (c *ScopedClient) Close() {
 	if c == nil {
 		return
 	}
-	closeHTTPClient(c.pageClient)
-	closeHTTPClient(c.streamClient)
+	c.pageClient.CloseIdleConnections()
+	c.streamClient.CloseIdleConnections()
 }
 
 func (c *ScopedClient) basePath() string {

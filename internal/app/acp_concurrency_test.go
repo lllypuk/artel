@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -218,16 +217,14 @@ func newParallelWorkerHarness(t *testing.T, f *fixture, cfg acp.Config, owner st
 	forbidden := app.WorkspaceForbiddenRoots(local.Paths{DataDir: dataDir, TokenFile: tokenFile}, "inst", cfg)
 	workspaces := app.NewRequestWorkspaces(f.s, dataDir, forbidden...)
 	workspaces.SetReviewPolicies(app.ReviewPoliciesFromACP(cfg))
-	server := httptest.NewUnstartedServer(nil)
-	server.Config.Handler = api.Protect(owner, server.Listener.Addr().String(), api.New(t.Context(), f.s, api.WithRequestWorkspaces(workspaces)))
-	server.Start()
-	t.Cleanup(server.Close)
+	record := serveACPFixture(t, cfg.Artelctl, f.s, owner, api.New(t.Context(), f.s, api.WithRequestWorkspaces(workspaces)))
 	return app.ACPWorkers{
 		Config:     cfg,
 		Database:   f.s,
 		Paths:      local.Paths{DataDir: dataDir, TokenFile: tokenFile},
 		OwnerToken: owner,
-		Endpoint:   server.URL,
+		Endpoint:   record.Endpoint,
+		Daemon:     record,
 		Workspaces: workspaces,
 	}
 }

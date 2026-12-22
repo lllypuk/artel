@@ -230,7 +230,7 @@ func TestDeliveryPolicyHTTPContractAuthAndLifecycle(t *testing.T) {
 	ws := app.NewRequestWorkspaces(s, dataDir)
 	recipient := &apiTestDeliveryRecipient{}
 	deliverySvc := app.NewRevisionDeliveryService(s, ws, recipient)
-	h := Protect(deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, WithRequestWorkspaces(ws), WithRevisionDelivery(deliverySvc)))
+	h := protectWorkFixture(t, s, deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, WithRequestWorkspaces(ws), WithRevisionDelivery(deliverySvc)))
 
 	repoDir := initAPIGitRepo(t)
 	projectID, requestID, coordToken, verifiedRev, _ := setupClosedAPIRequest(t, s, h, repoDir, "Push branch and create PR and release")
@@ -316,7 +316,7 @@ func verifyHTTPLostResponseAndProductionLocalOnly(
 		t.Fatalf("reconciled delivery must not re-invoke recipient, got %d", recipient.count())
 	}
 
-	prodH := Protect(deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, WithRequestWorkspaces(ws)))
+	prodH := protectWorkFixture(t, s, deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, WithRequestWorkspaces(ws)))
 	doAPIRequestWithAuth(t, prodH, http.MethodPut, "/v1/projects/"+projectID+"/delivery-policy",
 		`{"expected_version":1,"release":true}`, uuid.NewV4().String(), deliveryTestOwnerToken, "", http.StatusOK)
 	doAPIRequestWithAuth(t, prodH, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries",
@@ -342,7 +342,7 @@ func TestDeliveryPolicyHTTPIdempotencyReplayConflictsAndConcurrency(t *testing.T
 
 	ws := app.NewRequestWorkspaces(s, dataDir)
 	recipient := &apiTestDeliveryRecipient{}
-	h := Protect(deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, WithRequestWorkspaces(ws), WithRevisionDelivery(app.NewRevisionDeliveryService(s, ws, recipient))))
+	h := protectWorkFixture(t, s, deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, WithRequestWorkspaces(ws), WithRevisionDelivery(app.NewRevisionDeliveryService(s, ws, recipient))))
 	projectID, requestID, _, verifiedRev, _ := setupClosedAPIRequest(t, s, h, initAPIGitRepo(t), "Test HTTP idempotency")
 
 	doAPIRequestWithAuth(t, h, http.MethodPut, "/v1/projects/"+projectID+"/delivery-policy",
@@ -409,7 +409,7 @@ func verifyHTTPUnknownIdempotencyAcrossRestartAndConcurrency(
 		t.Fatal(err)
 	}
 	ws2 := app.NewRequestWorkspaces(restarted, dataDir)
-	h2 := Protect(deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), restarted, WithRequestWorkspaces(ws2), WithRevisionDelivery(app.NewRevisionDeliveryService(restarted, ws2, recipient))))
+	h2 := protectWorkFixture(t, restarted, deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), restarted, WithRequestWorkspaces(ws2), WithRevisionDelivery(app.NewRevisionDeliveryService(restarted, ws2, recipient))))
 
 	replayUnk := doAPIRequestWithAuth(t, h2, http.MethodPost, "/acp/v1/requests/"+requestID+"/deliveries", prBody, unkKey, deliveryTestOwnerToken, "", http.StatusOK)
 	if string(replayUnk) != string(firstUnk) || recipient.count() != 3 {
@@ -460,7 +460,7 @@ func TestCreateRequestStrictNestedDeliveryLimit(t *testing.T) {
 	defer func() { _ = s.Close() }()
 
 	ws := app.NewRequestWorkspaces(s, dataDir)
-	h := Protect(deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, WithRequestWorkspaces(ws)))
+	h := protectWorkFixture(t, s, deliveryTestOwnerToken, "127.0.0.1:7331", New(t.Context(), s, WithRequestWorkspaces(ws)))
 	repoDir := initAPIGitRepo(t)
 	proj := mustUnmarshalJSON[domain.Project](t, doAPIRequestWithAuth(t, h, http.MethodPost, "/v1/projects",
 		`{"name":"StrictLimit","root_path":`+jsonQuote(t, repoDir)+`}`, uuid.NewV4().String(), deliveryTestOwnerToken, "", http.StatusCreated))

@@ -15,16 +15,17 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
 import uuid
 
 PACKAGE = Path(__file__).resolve().parents[1]
 REPO = PACKAGE.parents[1]
+sys.path.insert(0, str(REPO / 'tests/e2e'))
+from verified_tls import daemon_http
 CLI = PACKAGE / 'node_modules/@earendil-works/pi-coding-agent/dist/cli.js'
 
 
@@ -51,8 +52,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 
 class Owner:
-    def __init__(self, address, token):
+    def __init__(self, address, token, scope_base=None):
         self.address = address
+        self.scope_base = scope_base
         self.token = token
 
     def request(self, method, path, body=None, key=None, token=None):
@@ -62,13 +64,9 @@ class Owner:
             headers['Content-Type'] = 'application/json'
         if key:
             headers['Idempotency-Key'] = key
-        req = urllib.request.Request(self.address + path, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=5) as response:
-                return response.status, json.loads(response.read())
-        except urllib.error.HTTPError as error:
-            return error.code, json.loads(error.read())
-        except urllib.error.URLError:
+            return daemon_http(self.address, method, path, headers, data, scope_base=self.scope_base)
+        except OSError:
             return 0, None
 
 
@@ -116,22 +114,25 @@ class DeliverySlice(unittest.TestCase):
             probe.bind(('127.0.0.1', 0))
             port = probe.getsockname()[1]
             probe.close()
-            address = f'http://127.0.0.1:{port}'
+            address = f'https://127.0.0.1:{port}'
 
-            binary = REPO / 'build/bin/arteld'
-            if not binary.exists():
-                subprocess.run(['go', 'build', '-o', str(root / 'arteld'), './cmd/arteld'],
-                               cwd=REPO, check=True, capture_output=True, timeout=180)
-                binary = root / 'arteld'
+            binary = root / 'arteld'
+            subprocess.run(['go', 'build', '-ldflags', f'-X github.com/lllypuk/artel/internal/local.ownerLockBase={root} -X main.legacyAddress=127.0.0.1:0',
+                            '-o', str(binary), './cmd/arteld'],
+                           cwd=REPO, check=True, capture_output=True, timeout=180)
+            home = root / 'home'
+            home.mkdir(mode=0o700)
+            daemon_env = {'HOME': str(home), 'XDG_DATA_HOME': str(home / 'data'),
+                          'XDG_CONFIG_HOME': str(home / 'config'), 'PATH': '/usr/bin:/bin'}
             daemon = subprocess.Popen([str(binary), '--data-dir', str(root / 'data'),
                                        '--token-file', str(root / 'token'),
                                        '--listen', f'127.0.0.1:{port}',
                                        '--observer-socket', str(root / 'observer.sock')],
-                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=daemon_env)
             owner = None
             for _ in range(100):
                 if (root / 'token').exists():
-                    owner = Owner(address, (root / 'token').read_text().strip())
+                    owner = Owner(address, (root / 'token').read_text().strip(), scope_base=root)
                     status, _ = owner.request('GET', '/healthz')
                     if status == 200:
                         break

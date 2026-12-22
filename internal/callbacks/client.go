@@ -16,6 +16,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/requestevents"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -121,32 +122,29 @@ func isCanonicalUUID(s string) bool {
 
 // Client talks to arteld's owner-only /acp/v1 callback and request detail endpoints.
 type Client struct {
-	endpoint string
-	token    string
-	http     *http.Client
+	connection local.DaemonConnection
+	endpoint   string
+	token      string
+	http       *http.Client
 }
 
 // NewClient constructs an owner-authenticated client validated against a
 // numeric IPv4 loopback endpoint.
-func NewClient(endpoint, token string) (*Client, error) {
-	if err := local.Endpoint(endpoint); err != nil {
-		return nil, validationError{err.Error()}
-	}
+func NewClient(connection local.DaemonConnection, token string) (*Client, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, validationError{"owner credential required"}
 	}
-	transport := &http.Transport{Proxy: nil}
 	return &Client{
-		endpoint: endpoint,
-		token:    token,
-		http: &http.Client{
-			Transport: transport,
-			Timeout:   defaultTimeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		connection: connection,
+		endpoint:   connection.Endpoint(),
+		token:      token,
+		http:       connection.HTTPClient(defaultTimeout),
 	}, nil
+}
+
+// Events uses the same verified address and database as the command client.
+func (c *Client) Events() (*requestevents.Client, error) {
+	return requestevents.NewClient(c.connection, c.token)
 }
 
 // Close releases idle HTTP connections held by the client.
@@ -154,9 +152,7 @@ func (c *Client) Close() {
 	if c == nil || c.http == nil {
 		return
 	}
-	if tr, ok := c.http.Transport.(*http.Transport); ok {
-		tr.CloseIdleConnections()
-	}
+	c.http.CloseIdleConnections()
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path, key string, body, out any) error {

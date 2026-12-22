@@ -106,7 +106,7 @@ func configureResearchAPIHandlerWithProbes(t *testing.T, f *workAPI, projectID s
 	if probeSupervision != nil {
 		opts = append(opts, withResearchSupervisionProbe(probeSupervision))
 	}
-	f.handler = Protect(f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store, opts...))
+	f.handler = protectWorkFixture(t, f.store, f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store, opts...))
 }
 
 func TestEpicGoalResearchRejectsProjectOverlappingOwnerPath(t *testing.T) {
@@ -398,7 +398,7 @@ func configureResearchAPIHandlerWithCommand(t *testing.T, f *workAPI, projectID,
 	}
 	readiness := app.NewProjectReadiness(f.store, paths, instance, true, cfg)
 	workspaces := app.NewRequestWorkspaces(f.store, paths.DataDir, app.WorkspaceForbiddenRoots(paths, instance, cfg)...)
-	f.handler = Protect(f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store,
+	f.handler = protectWorkFixture(t, f.store, f.owner.Token, "127.0.0.1:7331", New(t.Context(), f.store,
 		WithRequestWorkspaces(workspaces),
 		WithProjectReadiness(readiness),
 		WithResearchIsolationProbe(func() error { return nil }),

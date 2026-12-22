@@ -11,6 +11,8 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/blockreactions"
 	"github.com/lllypuk/artel/internal/domain"
@@ -275,7 +277,7 @@ func runConcurrentBindRace(t *testing.T, h *restartableEventHarness, reqID, toke
 	if err != nil {
 		t.Fatalf("withDistinctKeys=%t: winning binding token file damaged or deleted: %v", withDistinctKeys, err)
 	}
-	sc, err := blockreactions.NewScopedClient(h.srv.URL, winner.ID, tok)
+	sc, err := blockreactions.NewScopedClient(localtest.Daemon(t, h.srv.URL), winner.ID, tok)
 	if err != nil {
 		t.Fatal(err)
 	}

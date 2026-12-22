@@ -17,6 +17,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -64,7 +66,7 @@ func newTestBlockEnv(t *testing.T) *testBlockEnv {
 	t.Cleanup(cancel)
 
 	var handler http.Handler
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
@@ -74,7 +76,7 @@ func newTestBlockEnv(t *testing.T) *testBlockEnv {
 	}
 	handler = api.Protect(ownerToken, u.Host, api.New(ctx, s))
 
-	ownerClient, err := NewOwnerClient(srv.URL, ownerToken)
+	ownerClient, err := NewOwnerClient(localtest.Daemon(t, srv.URL), ownerToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +234,7 @@ func (e *testBlockEnv) bind(reqID, recipient string) (domain.BlockReactionBindin
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	sc, err := NewScopedClient(e.srv.URL, b.ID, token)
+	sc, err := NewScopedClient(localtest.Daemon(e.t, e.srv.URL), b.ID, token)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -614,11 +616,11 @@ func TestScopedClientRejectsNonPrefixedTokens(t *testing.T) {
 		local.BlockReactionTokenPrefix + strings.Repeat("A", 64),
 		"artel_br2_" + strings.Repeat("a", 64),
 	} {
-		if _, err := NewScopedClient("http://127.0.0.1:7331", bindingID, bad); err == nil {
+		if _, err := NewScopedClient(local.DaemonConnection{}, bindingID, bad); err == nil {
 			t.Fatalf("NewScopedClient unexpectedly accepted invalid token %q", bad)
 		}
 	}
-	sc, err := NewScopedClient("http://127.0.0.1:7331", bindingID, local.BlockReactionTokenPrefix+strings.Repeat("a", 64))
+	sc, err := NewScopedClient(local.DaemonConnection{}, bindingID, local.BlockReactionTokenPrefix+strings.Repeat("a", 64))
 	if err != nil {
 		t.Fatalf("NewScopedClient rejected valid prefixed token: %v", err)
 	}

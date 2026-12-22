@@ -105,19 +105,19 @@ class ResultFixture:
         return payload
 
     def launch(self):
-        self.daemon = self.spawn([str(ROOT / 'build/bin/arteld'), '--listen', '127.0.0.1:0',
+        self.daemon = self.spawn([str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'arteld'), '--listen', '127.0.0.1:0',
                                   '--data-dir', str(self.root / 'db'), '--token-file', str(self.token_path),
                                   '--observer-socket', self.socket],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert select.select([self.daemon.stdout], [], [], 10)[0], 'daemon startup deadline'
         line = self.daemon.stdout.readline().decode().strip()
         assert line.startswith('arteld: listening '), (line, self.daemon.poll())
-        self.endpoint = 'http://' + line.split()[-1]
+        self.endpoint = 'https://' + line.split()[-1]
         owner_token = self.token_path.read_text().strip()
         self.secrets.append(owner_token)
         self.owner = Owner(self.endpoint, owner_token)
 
-        self.run([str(ROOT / 'build/bin/artelctl'), 'observer', 'provision',
+        self.run([str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl'), 'observer', 'provision',
                   '--name', 'fictional-result', '--observer-socket', self.socket,
                   '--output', str(self.root / 'private/observer.json'),
                   '--endpoint', self.endpoint, '--token-file', str(self.token_path)])
@@ -209,7 +209,7 @@ class ResultFixture:
             'project_id': self.project})
         row = next(row for row in self.request('GET', '/v1/observers')['observers']
                    if row['observer_id'] == self.observer_id)
-        self.run([str(ROOT / 'build/bin/artelctl'), 'delivery', 'enable',
+        self.run([str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl'), 'delivery', 'enable',
                   '--id', self.observer_id, '--runtime-id', self.runtime,
                   '--project-id', self.project, '--pi-session-id', self.pi_session,
                   '--observer-socket', self.socket, '--output', str(self.delivery_config),
@@ -234,7 +234,7 @@ class ResultFixture:
         base = self.commit('base')
         task_path = f'/v1/tasks/{self.task}'
         options = ['--endpoint', self.endpoint, '--token-file', str(self.token_path)]
-        cli = str(ROOT / 'build/bin/artelctl')
+        cli = str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl')
         previous = ''
         for number in range(1, 3):
             run = f'run-{number}'

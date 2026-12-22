@@ -605,20 +605,18 @@ func TestBindingReplayAndValidation(t *testing.T) {
 func TestBindingDestinationPreflightRejectsUnsafeParent(t *testing.T) {
 	binding := testBinding(t)
 	root := t.TempDir()
-	for _, mode := range []os.FileMode{0o755, 0o700} {
+	for _, mode := range []os.FileMode{0o755, 0o750} {
 		parent := filepath.Join(root, fmt.Sprintf("parent-%o", mode))
-		if err := os.Mkdir(parent, mode); err != nil {
+		if err := os.Mkdir(parent, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if mode == 0o700 {
-			// #nosec G302 -- Deliberately unsafe directory verifies preflight rejection.
-			if err := os.Chmod(parent, 0o755); err != nil {
-				t.Fatal(err)
-			}
+		// #nosec G302 -- Deliberately unsafe directory verifies preflight rejection regardless of process umask.
+		if err := os.Chmod(parent, mode); err != nil {
+			t.Fatal(err)
 		}
 		path := filepath.Join(parent, "binding.json")
 		if err := ValidateBindingDestination(path, binding); err == nil {
-			t.Fatalf("binding in mode-%o parent passed preflight", 0o755)
+			t.Fatalf("binding in mode-%o parent passed preflight", mode)
 		}
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Fatalf("preflight created binding in unsafe parent: %v", err)

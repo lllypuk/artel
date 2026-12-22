@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
@@ -127,7 +128,7 @@ func setupDeliveryPolicyCLIFixture(t *testing.T) *deliveryPolicyCLIFixture {
 	recipient := &cliTestDeliveryRecipient{}
 	deliverySvc := app.NewRevisionDeliveryService(s, ws, recipient)
 
-	srv := httptest.NewServer(nil)
+	srv := localtest.NewServer(t, nil)
 	srv.Config.Handler = api.Protect(token, srv.Listener.Addr().String(), api.New(t.Context(), s,
 		api.WithRequestWorkspaces(ws),
 		api.WithProjectReadiness(readiness),

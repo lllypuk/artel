@@ -118,7 +118,7 @@ func projectsCmd(args []string, out, errOut io.Writer) int {
 func newProjectsFlagSet(sub string, opts *projectCLIOptions, usageDesc string) *flag.FlagSet {
 	fs := flag.NewFlagSet("artelctl projects "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.endpoint, "endpoint", "http://127.0.0.1:7331", "local daemon URL")
+	fs.StringVar(&opts.endpoint, "endpoint", "", "local daemon URL")
 	fs.StringVar(&opts.tokenPath, "token-file", "", "private owner credential")
 	_ = fs.Bool("json", false, "JSON output (always enabled)")
 	fs.Usage = func() {
@@ -337,8 +337,15 @@ func doProjectRequest(endpoint, token, method, path, key string, timeout time.Du
 	if payload != nil {
 		reader = bytes.NewReader(payload)
 	}
+
+	connection, connectErr := discoverDaemon(endpoint)
+	if connectErr != nil {
+		return nil, connectErr
+	}
+	client := connection.HTTPClient(timeout)
+	defer client.CloseIdleConnections()
 	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; proxies and redirects are disabled.
-	req, err := http.NewRequestWithContext(ctx, method, endpoint+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, connection.Endpoint()+path, reader)
 	if err != nil {
 		return nil, errors.New("local API unavailable")
 	}
@@ -348,13 +355,6 @@ func doProjectRequest(endpoint, token, method, path, key string, timeout time.Du
 	}
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
-	}
-	transport := &http.Transport{Proxy: nil}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{
-		Transport:     transport,
-		Timeout:       timeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	// #nosec G704 -- Endpoint is validated as numeric IPv4 loopback; proxies and redirects are disabled.
 	response, err := client.Do(req)

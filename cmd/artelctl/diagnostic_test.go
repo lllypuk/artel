@@ -3,10 +3,11 @@ package main
 import (
 	"bytes"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/local"
 )
@@ -17,7 +18,7 @@ func TestDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/healthz":
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -56,7 +57,7 @@ func TestDiagnostics(t *testing.T) {
 func TestDiagnosticBadResponses(t *testing.T) {
 	for _, mode := range []string{"json", "redirect", "large", "empty", "array"} {
 		t.Run(mode, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				switch mode {
 				case "empty":
 					_, _ = w.Write([]byte(`{}`))

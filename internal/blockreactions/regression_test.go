@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,6 +15,8 @@ import (
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
@@ -340,7 +341,7 @@ func TestAgentFatalOnEventErrorsPropagateFromAllFlushPaths(t *testing.T) {
 
 func verifyNextHealthyAgentCompletes(t *testing.T, env *testBlockEnv, bindingID, token, rxID string) {
 	t.Helper()
-	sc2, err := NewScopedClient(env.srv.URL, bindingID, token)
+	sc2, err := NewScopedClient(localtest.Daemon(t, env.srv.URL), bindingID, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,7 +660,7 @@ func TestScopedClientListAllReactionsShrinksPageOnOversizedResponse(t *testing.T
 	}
 
 	var observedLimits []int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 		observedLimits = append(observedLimits, limit)
@@ -693,7 +694,7 @@ func TestScopedClientListAllReactionsShrinksPageOnOversizedResponse(t *testing.T
 	}))
 	defer srv.Close()
 
-	sc, err := NewScopedClient(srv.URL, bindingID, local.BlockReactionTokenPrefix+strings.Repeat("e", 64))
+	sc, err := NewScopedClient(localtest.Daemon(t, srv.URL), bindingID, local.BlockReactionTokenPrefix+strings.Repeat("e", 64))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -744,7 +745,7 @@ func TestScopedWatchDeduplicatesInjectedDuplicateFrameOnReconnect(t *testing.T) 
 
 	var connNum atomic.Int32
 	var reconnectLastID atomic.Value
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := connNum.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("X-Artel-Instance-ID", instID)
@@ -768,7 +769,7 @@ func TestScopedWatchDeduplicatesInjectedDuplicateFrameOnReconnect(t *testing.T) 
 	}))
 	defer srv.Close()
 
-	sc, err := NewScopedClient(srv.URL, bindingID, local.BlockReactionTokenPrefix+strings.Repeat("f", 64))
+	sc, err := NewScopedClient(localtest.Daemon(t, srv.URL), bindingID, local.BlockReactionTokenPrefix+strings.Repeat("f", 64))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,12 +25,15 @@ type ACPWorkers struct {
 	Database             *store.Store
 	Paths                local.Paths
 	OwnerToken, Endpoint string
+	Daemon               *local.DaemonRecord
 	// CleanupLock optionally supplies an already-acquired ACP cleanup lock
 	// after startup reconciliation; Run acquires, recovers, and closes its own
 	// lock only when CleanupLock is nil.
 	CleanupLock    *os.File
 	Workspaces     *RequestWorkspaces
 	BackgroundWork BackgroundWorkRunner
+	// CheckAdmission fences new claims and launches when daemon ownership is lost.
+	CheckAdmission func() error
 }
 
 // ServicedCoordinatorProjectsFromACP returns the set of project IDs that have a
@@ -219,7 +222,7 @@ func (w *ACPWorkers) projectSlot(
 		bg.ApplyClaimOptions(&claimOpts)
 	}
 	for ctx.Err() == nil {
-		work, err := w.Database.ClaimProjectWork(ctx, id, claimOpts)
+		work, err := w.claimProjectWork(ctx, id, claimOpts)
 		if err != nil {
 			return err
 		}
@@ -278,6 +281,19 @@ func (w *ACPWorkers) projectSlot(
 		signalSlotWake(wake)
 	}
 	return nil
+}
+
+func (w *ACPWorkers) claimProjectWork(ctx context.Context, id string, opts store.ProjectWorkClaimOptions) (*store.ClaimedProjectWork, error) {
+	if w.CheckAdmission != nil {
+		if err := w.CheckAdmission(); err != nil {
+			return nil, err
+		}
+	}
+	work, err := w.Database.ClaimProjectWork(ctx, id, opts)
+	if err == nil && work != nil && w.CheckAdmission != nil {
+		err = w.CheckAdmission()
+	}
+	return work, err
 }
 
 func within(root, path string) bool {
@@ -465,7 +481,9 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, a *store.ACPAssi
 	}
 	file := filepath.Join(w.grantDirectory(instance), a.Claim+".grant")
 	defer func() { _ = os.Remove(file) }()
-	grant, err := json.Marshal(NewClaimCredential(w.OwnerToken, instance, a.RequestID, a.Participant, a.Claim))
+	credential := NewClaimCredential(w.OwnerToken, instance, a.RequestID, a.Participant, a.Claim)
+	credential.Daemon = w.Daemon
+	grant, err := json.Marshal(credential)
 	if err != nil || local.WritePrivateFile(file, grant, false) != nil {
 		return "could not publish assignment credential", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, "", store.ACPTurnStart{}, nil
 	}

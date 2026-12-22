@@ -3,11 +3,12 @@ package tui
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -19,7 +20,7 @@ func TestCompletionRefresh(t *testing.T) {
 			const id = "22222222-2222-4222-8222-222222222222"
 			var requests, metrics atomic.Int32
 			var unavailable atomic.Bool
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				enc := json.NewEncoder(w)
 				switch r.URL.Path {
@@ -43,7 +44,7 @@ func TestCompletionRefresh(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			client, err := NewClient(srv.URL, testSecretToken)
+			client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -203,7 +204,7 @@ func testOpenAttentionReconcilesExternalClosure(t *testing.T, choice string) {
 	t.Helper()
 	item := AttentionItem{Kind: AttentionQuestion, Key: "question", ProjectID: testProjID, RequestID: testLiveReqID, DecisionID: testQuestionA}
 	var parentReads, decisionReads atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodGet {
 			t.Errorf("attention issued %s", req.Method)
 		}
@@ -223,7 +224,7 @@ func testOpenAttentionReconcilesExternalClosure(t *testing.T, choice string) {
 		}
 	}))
 	defer srv.Close()
-	client, err := NewClient(srv.URL, testSecretToken)
+	client, err := NewClient(localtest.Daemon(t, srv.URL), testSecretToken)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -89,7 +89,7 @@ func observer(args []string, out, errOut io.Writer) int {
 	}
 	flags := flag.NewFlagSet("observer", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	endpoint := flags.String("endpoint", "http://127.0.0.1:7331", "owner API")
+	endpoint := flags.String("endpoint", "", "owner API")
 	tokenPath := flags.String("token-file", "", "owner credential")
 	_ = flags.Bool("json", false, "JSON output (always enabled)")
 	name := flags.String("name", "", "observer label")
@@ -122,9 +122,13 @@ func observer(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return fail(1, "owner credential unavailable or unsafe")
 	}
-	transport := &http.Transport{Proxy: nil}
-	defer transport.CloseIdleConnections()
-	client := ownerClient{*endpoint, token, &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}
+	connection, err := discoverDaemon(*endpoint)
+	if err != nil {
+		return fail(1, err.Error())
+	}
+	httpClient := connection.HTTPClient(5 * time.Second)
+	defer httpClient.CloseIdleConnections()
+	client := ownerClient{connection.Endpoint(), token, httpClient}
 	if command == "provision" {
 		result, err := provisionObserver(client, *name, *socket, *output, *resume)
 		if err != nil {

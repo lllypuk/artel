@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,6 +13,8 @@ import (
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/lllypuk/artel/internal/localtest"
 
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/local"
@@ -39,7 +40,7 @@ func TestObserverCLIProcessProvisionResume(t *testing.T) {
 	var mu sync.Mutex
 	var keys []string
 	var payloads []local.ObserverProvision
-	server := httptest.NewServer(lostProvisionHandler(t, handler, config, ownerToken, &drop, func(key string, payload local.ObserverProvision) {
+	server := localtest.NewServer(t, lostProvisionHandler(t, handler, config, ownerToken, &drop, func(key string, payload local.ObserverProvision) {
 		mu.Lock()
 		defer mu.Unlock()
 		keys = append(keys, key)
@@ -47,8 +48,9 @@ func TestObserverCLIProcessProvisionResume(t *testing.T) {
 	}))
 	defer server.Close()
 	binary := filepath.Join(base, "artelctl")
+	localtest.Publish(t, server, local.OwnerDirectory(base))
 	// #nosec G204 -- Build this CLI into a private test path, without shell.
-	if b, e := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".").CombinedOutput(); e != nil {
+	if b, e := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-X github.com/lllypuk/artel/internal/local.ownerLockBase="+base, "-o", binary, ".").CombinedOutput(); e != nil {
 		t.Fatalf("build: %v %s", e, b)
 	}
 	call := func(expectSuccess bool, args ...string) []byte {
@@ -115,7 +117,7 @@ func TestObserverCLIPruneDoesNotDowngrade(t *testing.T) {
 	}
 	id, runtime := uuid.NewV4().String(), uuid.NewV4().String()
 	var requests, exact, legacyAccepted atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/observers/"+id+"/prune" {
 			w.WriteHeader(http.StatusNotFound)
@@ -172,7 +174,7 @@ func TestObserverCLIPruneDiagnosticsAndLegacyList(t *testing.T) {
 		{"idempotency_conflict", "API operation rejected"},
 	} {
 		t.Run(reply.code, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
 					_, _ = w.Write([]byte(`{"observers":[{"runtimes":[{}, {"prune_eligible":false}]}]}`))
 					return
@@ -207,7 +209,7 @@ func TestObserverCLIControls(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer func() { _ = s.Close() }()
-	server := httptest.NewServer(api.New(t.Context(), s))
+	server := localtest.NewServer(t, api.New(t.Context(), s))
 	defer server.Close()
 	call := func(expect int, args ...string) []byte {
 		t.Helper()
@@ -258,11 +260,9 @@ func TestObserverCLIControls(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer func() { _ = other.Close() }()
-	replacement := httptest.NewServer(api.New(t.Context(), other))
+	replacement := localtest.NewServer(t, api.New(t.Context(), other))
 	defer replacement.Close()
-	transport := &http.Transport{Proxy: nil}
-	defer transport.CloseIdleConnections()
-	client := ownerClient{replacement.URL, token, &http.Client{Transport: transport, Timeout: time.Second}}
+	client := ownerClient{replacement.URL, token, localtest.Daemon(t, replacement.URL).HTTPClient(time.Second)}
 	if _, e = provisionObserver(client, "", "", "", config); e == nil {
 		t.Fatal("database pin ignored")
 	}

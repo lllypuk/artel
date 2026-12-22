@@ -112,12 +112,12 @@ func callbacksCmdWithRegistry(ctx context.Context, args []string, out, errOut io
 func newCallbacksFlagSet(sub string, opts *callbacksCLIOptions, usageDesc string) *flag.FlagSet {
 	fs := flag.NewFlagSet("artelctl callbacks "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	defaultEndpoint := "http://127.0.0.1:7331"
+	defaultEndpoint := ""
 	if envEndpoint := strings.TrimSpace(os.Getenv("ARTEL_ENDPOINT")); envEndpoint != "" {
 		defaultEndpoint = envEndpoint
 	}
 	defaultToken := strings.TrimSpace(os.Getenv("ARTEL_TOKEN_FILE"))
-	fs.StringVar(&opts.endpoint, "endpoint", defaultEndpoint, "local daemon URL (defaults to ARTEL_ENDPOINT or http://127.0.0.1:7331)")
+	fs.StringVar(&opts.endpoint, "endpoint", defaultEndpoint, "local daemon URL (defaults to ARTEL_ENDPOINT or local discovery)")
 	fs.StringVar(&opts.tokenPath, "token-file", defaultToken, "private owner credential (defaults to ARTEL_TOKEN_FILE or XDG owner token)")
 	fs.Usage = func() {
 		w := fs.Output()
@@ -157,20 +157,20 @@ func parseCallbacksFlags(fs *flag.FlagSet, args []string, opts *callbacksCLIOpti
 	return false, ""
 }
 
-func newOwnerCallbackClient(opts callbacksCLIOptions) (*callbacks.Client, string, error) {
+func newOwnerCallbackClient(opts callbacksCLIOptions) (*callbacks.Client, error) {
 	paths, err := local.Resolve("", opts.tokenPath)
 	if err != nil {
-		return nil, "", errors.New("local paths unavailable")
+		return nil, errors.New("local paths unavailable")
 	}
 	token, err := local.ReadToken(paths.TokenFile)
 	if err != nil {
-		return nil, "", errors.New("owner credential unavailable or unsafe")
+		return nil, errors.New("owner credential unavailable or unsafe")
 	}
-	client, err := callbacks.NewClient(opts.endpoint, token)
+	connection, err := discoverDaemon(opts.endpoint)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return client, token, nil
+	return callbacks.NewClient(connection, token)
 }
 
 func formatCallbackClientError(err error, retryKey string) string {
@@ -240,7 +240,7 @@ func runCallbacksBind(args []string, out, errOut io.Writer, reg *callbacks.Regis
 	if err != nil {
 		return callbacksFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}
@@ -273,7 +273,7 @@ func runCallbacksBinding(args []string, out, errOut io.Writer) int {
 	if !validCanonicalID(opts.requestID) {
 		return callbacksFail(errOut, 2, "canonical --request UUID required")
 	}
-	client, _, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}
@@ -307,7 +307,7 @@ func runCallbacksUnbind(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return callbacksFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}
@@ -384,7 +384,7 @@ func resolveCheckConversationID(reg *callbacks.Registry, opts callbacksCLIOption
 	if !validCanonicalID(opts.requestID) {
 		return "", callbacksFail(errOut, 2, "either --conversation or --request UUID is required")
 	}
-	client, _, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return "", callbacksFail(errOut, 1, err.Error())
 	}
@@ -466,13 +466,13 @@ func runCallbacksReceive(ctx context.Context, args []string, out, errOut io.Writ
 		return callbacksFail(errOut, 2, err.Error())
 	}
 
-	client, token, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}
 	defer client.Close()
 
-	evClient, err := requestevents.NewClient(opts.endpoint, token)
+	evClient, err := client.Events()
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}
@@ -560,7 +560,7 @@ func runCallbacksList(args []string, out, errOut io.Writer) int {
 	if err := validateCallbackListOptions(opts); err != nil {
 		return callbacksFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}
@@ -602,7 +602,7 @@ func runCallbacksShow(args []string, out, errOut io.Writer, reg *callbacks.Regis
 	if opts.attemptsLimit < 0 || opts.attemptsLimit > 500 {
 		return callbacksFail(errOut, 2, "--attempts-limit must be between 0 and 500")
 	}
-	client, _, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}
@@ -643,7 +643,7 @@ func runCallbacksDetails(args []string, out, errOut io.Writer, reg *callbacks.Re
 	if !validOutputFormat(opts.format) {
 		return callbacksFail(errOut, 2, "invalid --format (expected json or text)")
 	}
-	client, _, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}
@@ -684,7 +684,7 @@ func runCallbacksAck(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return callbacksFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}
@@ -715,7 +715,7 @@ func runCallbacksConfirmReply(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return callbacksFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}
@@ -750,7 +750,7 @@ func runCallbacksResolve(args []string, out, errOut io.Writer) int {
 	if err != nil {
 		return callbacksFail(errOut, 2, err.Error())
 	}
-	client, _, err := newOwnerCallbackClient(opts)
+	client, err := newOwnerCallbackClient(opts)
 	if err != nil {
 		return callbacksFail(errOut, 1, err.Error())
 	}

@@ -20,9 +20,9 @@ import tempfile
 import termios
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
+
+from verified_tls import daemon_http
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / 'integrations/pi-observer'
@@ -74,7 +74,6 @@ class Acceptance:
             (root / name).mkdir(mode=0o700)
         self.socket = str(root / 'private/observer.sock')
         self.token_path = root / 'private/owner.token'
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Provider)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -117,29 +116,24 @@ class Acceptance:
                 child.stderr.close()
 
     def launch(self, address='127.0.0.1:0', data='db'):
-        self.daemon = self.spawn([str(ROOT / 'build/bin/arteld'), '--listen', address,
+        self.daemon = self.spawn([str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'arteld'), '--listen', address,
                                   '--data-dir', str(self.root / data), '--token-file', str(self.token_path),
                                   '--observer-socket', self.socket], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert select.select([self.daemon.stdout], [], [], 10)[0], 'daemon startup deadline'
         line = self.daemon.stdout.readline().decode().strip()
         assert line.startswith('arteld: listening '), line
         self.address = line.split()[-1]
-        self.endpoint = 'http://' + self.address
+        self.endpoint = 'https://' + self.address
         self.owner = self.token_path.read_text().strip()
 
     def owner_request(self, method, path, body=None, status=200):
         headers = {'Authorization': 'Bearer ' + self.owner}
         if body is not None:
             headers.update({'Content-Type': 'application/json', 'Idempotency-Key': uid()})
-        request = urllib.request.Request(self.endpoint + path, method=method, headers=headers,
-                                         data=None if body is None else json.dumps(body).encode())
-        try:
-            response = self.opener.open(request, timeout=2)
-        except urllib.error.HTTPError as error:
-            response = error
-        with response:
-            assert response.code == status, (path, response.code, response.read())
-            return json.load(response)
+        code, payload = daemon_http(self.endpoint, method, path, headers,
+                                    None if body is None else json.dumps(body), timeout=2)
+        assert code == status, (path, code, payload)
+        return payload
 
     def observer_request(self, method, path, body=None, status=200):
         connection = UnixConnection(self.socket)
@@ -189,7 +183,7 @@ class Acceptance:
 
     def provision(self, name):
         config = self.root / 'private' / name
-        result = self.run([str(ROOT / 'build/bin/artelctl'), 'observer', 'provision', '--name', name,
+        result = self.run([str(Path(os.environ['ARTEL_TEST_BIN_DIR']) / 'artelctl'), 'observer', 'provision', '--name', name,
                            '--observer-socket', self.socket, '--output', str(config),
                            '--endpoint', self.endpoint, '--token-file', str(self.token_path)])
         value = json.loads(config.read_text())

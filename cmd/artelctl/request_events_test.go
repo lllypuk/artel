@@ -17,6 +17,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
@@ -72,8 +74,8 @@ func newRestartableEventHarness(t *testing.T) *restartableEventHarness {
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	h.srv.Start()
-	h.host = strings.TrimPrefix(h.srv.URL, "http://")
+	localtest.Start(t, h.srv)
+	h.host = strings.TrimPrefix(h.srv.URL, "https://")
 	h.startStore()
 	t.Cleanup(func() {
 		h.stopStore()

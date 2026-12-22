@@ -3,7 +3,7 @@ info:
   title: Artel local manual API
   version: 0.1.0
   description: >-
-    Loopback-only API. ACP request assignments use role-scoped credentials. Domain mutations are owner_manual; they never run agents.
+    Loopback HTTPS API. Verify the daemon identity from private discovery or a trusted grant before sending credentials. ACP request assignments use role-scoped credentials. Domain mutations are owner_manual; they never run agents.
     Observer controls use separate observer audit/receipts and 16 KiB bodies.
     Domain endpoints are implemented by the transactional application layer.
     No Origin requests, redirects or CORS. Host must match the bound IPv4 address/port.
@@ -12,7 +12,7 @@ info:
     Receipts atomically persist successful mutation responses with domain changes/events.
     Reuse the same key after uncertain outcomes; a changed payload with that key is 409.
 servers:
-  - url: http://127.0.0.1:7331
+  - url: https://127.0.0.1:7331
 security:
   - owner: []
 paths:
@@ -3270,11 +3270,21 @@ components:
     WorkCredential:
       type: object
       additionalProperties: false
-      required: [request_id, participant, token]
+      required: [request_id, participant, token, daemon]
       properties:
         request_id: {$ref: '#/components/schemas/UUID'}
         participant: {type: string, description: 'owner, coordinator or an assigned card UUID'}
         token: {type: string, pattern: '^[0-9a-f]{64}$'}
+        daemon: {$ref: '#/components/schemas/DaemonIdentity'}
+    DaemonIdentity:
+      type: object
+      additionalProperties: false
+      required: [version, endpoint, database_instance_id, certificate_sha256]
+      properties:
+        version: {type: integer, enum: [1]}
+        endpoint: {type: string, format: uri}
+        database_instance_id: {$ref: '#/components/schemas/UUID'}
+        certificate_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
     WorkRequestPage:
       type: object
       additionalProperties: false

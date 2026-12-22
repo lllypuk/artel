@@ -14,6 +14,8 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/api"
 	"github.com/lllypuk/artel/internal/app"
@@ -159,8 +161,8 @@ func setupDeliveryGroupsCLIFixture(t *testing.T, withTestTarget, withVerifier bo
 		}
 		opts = append(opts, api.WithDeliveryGroups(app.NewDeliveryGroupService(s, ws, svcOpts...)))
 	}
-	srv := httptest.NewServer(nil)
-	host := strings.TrimPrefix(srv.URL, "http://")
+	srv := localtest.NewServer(t, nil)
+	host := strings.TrimPrefix(srv.URL, "https://")
 	srv.Config.Handler = api.Protect(token, host, api.New(t.Context(), s, opts...))
 	t.Cleanup(srv.Close)
 
@@ -842,7 +844,7 @@ type endpointProbeServer struct {
 func newEndpointProbeServer(t *testing.T, projectID, expectedToken string) *endpointProbeServer {
 	t.Helper()
 	p := &endpointProbeServer{}
-	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	p.srv = localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.hits.Add(1)
 		p.mu.Lock()
 		p.auths = append(p.auths, r.Header.Get("Authorization"))
@@ -871,24 +873,12 @@ func newEndpointProbeServer(t *testing.T, projectID, expectedToken string) *endp
 func (p *endpointProbeServer) count() int64 { return p.hits.Load() }
 
 // Observable failure & coverage gap (adversarial-2, Revmux 04):
-// Previously, newDeliveryGroupFlagSet hardcoded --endpoint to
-// http://127.0.0.1:7331 while loadDeliveryGroupOwnerToken read ARTEL_TOKEN_FILE,
-// so setting ARTEL_ENDPOINT + ARTEL_TOKEN_FILE without --endpoint sent the
-// owner's bearer token to port 7331 instead of the selected daemon. All prior
-// delivery-groups CLI tests passed an explicit --endpoint and never tested
-// ARTEL_ENDPOINT routing, explicit --endpoint override, whitespace fallback,
-// invalid ARTEL_ENDPOINT rejection, or agent-grant isolation with env set.
 func TestDeliveryGroupsCLIEndpointPrecedenceAndSafety(t *testing.T) {
-	if deliveryGroupDefaultEndpoint != "http://127.0.0.1:7331" {
-		t.Fatalf("expected production default endpoint http://127.0.0.1:7331, got %q", deliveryGroupDefaultEndpoint)
-	}
-	t.Setenv("ARTEL_ENDPOINT", "")
-	if got := defaultDeliveryGroupEndpoint(); got != "http://127.0.0.1:7331" {
-		t.Fatalf("empty ARTEL_ENDPOINT: got %q want http://127.0.0.1:7331", got)
-	}
-	t.Setenv("ARTEL_ENDPOINT", "  \t  ")
-	if got := defaultDeliveryGroupEndpoint(); got != "http://127.0.0.1:7331" {
-		t.Fatalf("whitespace ARTEL_ENDPOINT: got %q want http://127.0.0.1:7331", got)
+	for _, value := range []string{"", "  \t  "} {
+		t.Setenv("ARTEL_ENDPOINT", value)
+		if got := defaultDeliveryGroupEndpoint(); got != "" {
+			t.Fatalf("ARTEL_ENDPOINT=%q should use discovery, got %q", value, got)
+		}
 	}
 
 	// Isolate HOME/XDG and redirect the fallback default endpoint to an ephemeral
@@ -1016,7 +1006,6 @@ func assertCLIEndpointFallbackAndInvalidRejection(
 	t.Setenv("ARTEL_TOKEN_FILE", tokEnvFile)
 	for _, bad := range []string{
 		"http://example.com:7331",
-		"https://127.0.0.1:7331",
 		"http://127.0.0.1:7331/extra",
 		"not-a-url",
 	} {

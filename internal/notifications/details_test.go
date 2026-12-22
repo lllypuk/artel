@@ -9,6 +9,8 @@ import (
 	"testing"
 	"uuid"
 
+	"github.com/lllypuk/artel/internal/localtest"
+
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/store"
@@ -70,7 +72,7 @@ func assertDecisionDetailsAndAuth(t *testing.T, h *testNotifHarness, client *Cli
 		t.Fatalf("unexpected confirm command %q want %q", detDec.Commands.Confirm, wantConfirm)
 	}
 
-	nonOwner, err := NewClient(h.srv.URL, "wrong-token")
+	nonOwner, err := NewClient(localtest.Daemon(t, h.srv.URL), "wrong-token")
 	if err != nil {
 		t.Fatal(err)
 	}
