@@ -32,11 +32,12 @@ type server struct {
 type Option func(*serverConfig)
 
 type serverConfig struct {
-	workspaces       *app.RequestWorkspaces
-	readiness        *app.ProjectReadiness
-	revisionDelivery *app.RevisionDeliveryService
-	deliveryGroups   *app.DeliveryGroupService
-	researchProbe    func() error
+	workspaces               *app.RequestWorkspaces
+	readiness                *app.ProjectReadiness
+	revisionDelivery         *app.RevisionDeliveryService
+	deliveryGroups           *app.DeliveryGroupService
+	researchProbe            func() error
+	researchSupervisionProbe func() error
 }
 
 // WithResearchIsolationProbe overrides the host research isolation probe used
@@ -84,9 +85,6 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	if cfg.deliveryGroups == nil {
 		cfg.deliveryGroups = app.NewDeliveryGroupService(s, cfg.workspaces)
 	}
-	if cfg.researchProbe == nil {
-		cfg.researchProbe = acp.ProbeResearchIsolation
-	}
 	a := &server{ctx: ctx, store: s, app: app.New(s)}
 	mux := http.NewServeMux()
 	observerapi.MountOwner(mux, s)
@@ -100,7 +98,7 @@ func New(ctx context.Context, s *store.Store, opts ...Option) http.Handler {
 	mountProjects(mux, s, cfg.readiness)
 	mountDeliveryPolicy(mux, s, cfg.revisionDelivery)
 	mountDeliveryGroups(mux, s, cfg.deliveryGroups)
-	mountEpicGoals(mux, s, cfg.workspaces, cfg.readiness, cfg.researchProbe)
+	mountEpicGoals(mux, s, cfg.workspaces, cfg.readiness, cfg.researchSupervisionProbe, cfg.researchProbe)
 	mux.Handle("GET /healthz", Handler())
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/events", a.history)

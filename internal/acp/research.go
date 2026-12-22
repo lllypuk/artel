@@ -54,11 +54,12 @@ var (
 )
 
 var (
-	researchTestMu             sync.RWMutex
-	researchIsolationProbeHook func() error
-	researchForceSupervisorErr bool
-	researchSkipReapReceipt    bool
-	researchOptionalReadHook   func() []string
+	researchTestMu               sync.RWMutex
+	researchIsolationProbeHook   func() error
+	researchSupervisionProbeHook func() error
+	researchForceSupervisorErr   bool
+	researchSkipReapReceipt      bool
+	researchOptionalReadHook     func() []string
 )
 
 // ResearchTurn configures one supervised ACP turn in a detached worktree.
@@ -145,6 +146,16 @@ func ProbeResearchIsolation() error {
 // ProbeResearchSupervision checks the host interface used by the process
 // supervisor. The supervisor independently enables subreaping before spawn.
 func ProbeResearchSupervision() error {
+	researchTestMu.RLock()
+	hook := researchSupervisionProbeHook
+	researchTestMu.RUnlock()
+	if hook != nil {
+		return hook()
+	}
+	return probeOSResearchSupervision()
+}
+
+func probeOSResearchSupervision() error {
 	if _, err := os.Stat("/proc/thread-self/children"); err != nil {
 		return ErrResearchSupervisionUnavailable
 	}
@@ -154,6 +165,37 @@ func ProbeResearchSupervision() error {
 		return ErrResearchSupervisionUnavailable
 	}
 	return nil
+}
+
+// ProbeResearchMode checks the host capabilities required for mode.
+// Native requires process supervision and does not check Landlock.
+// Landlock requires both process supervision and OS research isolation.
+// Unknown modes are rejected with ErrIsolationUnavailable.
+func ProbeResearchMode(mode ResearchMode) error {
+	return ProbeResearchModeWith(mode, ProbeResearchSupervision, ProbeResearchIsolation)
+}
+
+// ProbeResearchModeWith evaluates the research capability requirements for mode
+// using the supplied supervision and isolation probes (defaulting nil probes to
+// ProbeResearchSupervision and ProbeResearchIsolation).
+func ProbeResearchModeWith(mode ResearchMode, probeSupervision, probeIsolation func() error) error {
+	if probeSupervision == nil {
+		probeSupervision = ProbeResearchSupervision
+	}
+	if probeIsolation == nil {
+		probeIsolation = ProbeResearchIsolation
+	}
+	switch mode {
+	case ResearchNative:
+		return probeSupervision()
+	case ResearchLandlock:
+		if err := probeSupervision(); err != nil {
+			return err
+		}
+		return probeIsolation()
+	default:
+		return ErrIsolationUnavailable
+	}
 }
 
 // RunResearch executes a bounded, fresh-session ACP v1 turn and returns output
@@ -177,18 +219,13 @@ func RunResearch(ctx context.Context, t ResearchTurn) (ResearchTurnResult, error
 }
 
 func (t ResearchTurn) probe() error {
-	switch t.Mode {
-	case ResearchLandlock:
-		return ProbeResearchIsolation()
-	case ResearchNative:
+	if t.Mode == ResearchNative {
 		if !validSandboxOption(t.Profile, t.SandboxOption) || t.HomeDir != t.Profile.Home ||
 			local.ValidatePrivateDir(t.HomeDir) != nil {
 			return ErrResearchPolicyUnconfirmed
 		}
-		return ProbeResearchSupervision()
-	default:
-		return ErrIsolationUnavailable
 	}
+	return ProbeResearchMode(t.Mode)
 }
 
 func resolveResearchMaxOutputBytes(limit int) (int, error) {

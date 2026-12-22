@@ -391,6 +391,9 @@ func TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable(t *testing.T)
 		}
 	})
 
+	t.Run("supervision_unavailable_blocks_both_modes_before_start", testRunResearchSupervisionUnavailable)
+	t.Run("mode_probe_matrix_and_unknown_mode_rejected", testProbeResearchModeMatrixAndUnknownMode)
+
 	t.Run("supervisor_isolation_enforcement_failure", func(t *testing.T) {
 		turn, _, _, _ := baseResearchTurn(t, "marker-if-spawned")
 		researchTestMu.Lock()
@@ -434,6 +437,88 @@ func TestRunResearchFailsClosedBeforeStartWhenIsolationUnavailable(t *testing.T)
 			t.Fatalf("expected preflight rejection when Workspace overlaps ProjectRoot, got res=%+v err=%v", res, err)
 		}
 	})
+}
+
+func testRunResearchSupervisionUnavailable(t *testing.T) {
+	var isolationCalls int
+	researchTestMu.Lock()
+	researchIsolationProbeHook = func() error { isolationCalls++; return nil }
+	researchSupervisionProbeHook = func() error { return ErrResearchSupervisionUnavailable }
+	researchTestMu.Unlock()
+	t.Cleanup(func() {
+		researchTestMu.Lock()
+		researchIsolationProbeHook = nil
+		researchSupervisionProbeHook = nil
+		researchTestMu.Unlock()
+	})
+
+	for _, mode := range []ResearchMode{ResearchLandlock, ResearchNative} {
+		t.Run(string(mode), func(t *testing.T) {
+			turn, _, profileHome, _ := baseResearchTurn(t, "marker-if-spawned")
+			turn.Mode = mode
+			if mode == ResearchNative {
+				turn.HomeDir = profileHome
+				turn.SandboxOption = &Option{ID: "mode", Value: "native-safe"}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			res, err := RunResearch(ctx, turn)
+			if !errors.Is(err, ErrResearchSupervisionUnavailable) || res.Observation.FailureKind != FailurePreflight || res.Output != "" {
+				t.Fatalf("mode %s: expected preflight ErrResearchSupervisionUnavailable, got res=%+v err=%v", mode, res, err)
+			}
+			if _, statErr := os.Stat(filepath.Join(turn.HomeDir, "spawned.marker")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("mode %s: adapter spawned despite unavailable supervision", mode)
+			}
+		})
+	}
+	if isolationCalls != 0 {
+		t.Fatalf("expected isolation probe to be skipped after supervision failure, got %d calls", isolationCalls)
+	}
+}
+
+func testProbeResearchModeMatrixAndUnknownMode(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		mode         ResearchMode
+		supErr       error
+		isoErr       error
+		wantErr      error
+		wantSupCalls int
+		wantIsoCalls int
+	}{
+		{name: "native_skips_landlock", mode: ResearchNative, isoErr: ErrIsolationUnavailable, wantSupCalls: 1, wantIsoCalls: 0},
+		{name: "native_missing_supervision", mode: ResearchNative, supErr: ErrResearchSupervisionUnavailable, wantErr: ErrResearchSupervisionUnavailable, wantSupCalls: 1, wantIsoCalls: 0},
+		{name: "landlock_both_available", mode: ResearchLandlock, wantSupCalls: 1, wantIsoCalls: 1},
+		{name: "landlock_missing_supervision", mode: ResearchLandlock, supErr: ErrResearchSupervisionUnavailable, wantErr: ErrResearchSupervisionUnavailable, wantSupCalls: 1, wantIsoCalls: 0},
+		{name: "landlock_missing_isolation", mode: ResearchLandlock, isoErr: ErrIsolationUnavailable, wantErr: ErrIsolationUnavailable, wantSupCalls: 1, wantIsoCalls: 1},
+		{name: "empty_mode_rejected", mode: "", wantErr: ErrIsolationUnavailable, wantSupCalls: 0, wantIsoCalls: 0},
+		{name: "unknown_mode_rejected", mode: ResearchMode("unsupported"), wantErr: ErrIsolationUnavailable, wantSupCalls: 0, wantIsoCalls: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var supCalls, isoCalls int
+			err := ProbeResearchModeWith(
+				tc.mode,
+				func() error { supCalls++; return tc.supErr },
+				func() error { isoCalls++; return tc.isoErr },
+			)
+			if !errors.Is(err, tc.wantErr) || supCalls != tc.wantSupCalls || isoCalls != tc.wantIsoCalls {
+				t.Fatalf("ProbeResearchModeWith(%q) = %v (sup=%d iso=%d), want %v (sup=%d iso=%d)",
+					tc.mode, err, supCalls, isoCalls, tc.wantErr, tc.wantSupCalls, tc.wantIsoCalls)
+			}
+		})
+	}
+
+	turn, _, _, _ := baseResearchTurn(t, "marker-if-spawned")
+	turn.Mode = ResearchMode("unsupported")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	res, err := RunResearch(ctx, turn)
+	if !errors.Is(err, ErrIsolationUnavailable) || res.Observation.FailureKind != FailurePreflight || res.Output != "" {
+		t.Fatalf("expected preflight ErrIsolationUnavailable for unknown mode, got res=%+v err=%v", res, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(turn.HomeDir, "spawned.marker")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("adapter spawned for unknown mode")
+	}
 }
 
 func TestRunResearchRejectsOptionalReadOverlaps(t *testing.T) {
