@@ -8,13 +8,19 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
 
 // binprmBufSize matches Linux BINPRM_BUF_SIZE (/usr/include/linux/binfmts.h).
-const binprmBufSize = 256
+const (
+	binprmBufSize  = 256
+	maxSymlinkHops = 40
+)
+
+var errMagicLinkPath = errors.New("process magic link path")
 
 type launchScope string
 
@@ -295,27 +301,94 @@ func (s *launchEnvState) applyAssignments(assignments []envAssignment) error {
 }
 
 func (s *launchEnvState) validatePathOverride(val string) error {
-	if val == "" {
+	if val == "" || !utf8.ValidString(val) || strings.ContainsRune(val, 0) {
 		return errPathInvalid
 	}
 	for dir := range strings.SplitSeq(val, string(os.PathListSeparator)) {
 		if dir == "" || !absolute(dir) || isProcessMagicLinkPath(dir) {
 			return errPathInvalid
 		}
-		if s.scope == launchScopeResearch && len(s.blocked) > 0 {
-			if overlapsAnyPath(dir, s.blocked) {
-				return errPathBlocked
+		if s.scope == launchScopeResearch && len(s.blocked) > 0 && overlapsAnyPath(dir, s.blocked) {
+			return errPathBlocked
+		}
+		resolved, err := evalSymlinksNoMagicLinks(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
+				continue
 			}
-			if resolved, err := filepath.EvalSymlinks(dir); err == nil && overlapsAnyPath(resolved, s.blocked) {
-				return errPathBlocked
-			}
+			return errPathInvalid
+		}
+		if !utf8.ValidString(resolved) || strings.ContainsRune(resolved, 0) {
+			return errPathInvalid
+		}
+		if s.scope == launchScopeResearch && len(s.blocked) > 0 && overlapsAnyPath(resolved, s.blocked) {
+			return errPathBlocked
 		}
 	}
 	return nil
 }
 
 func isSafeAbsoluteFilePath(path string) bool {
-	return path != "" && absolute(path) && path != "/" && !isProcessMagicLinkPath(path)
+	return path != "" && utf8.ValidString(path) && !strings.ContainsRune(path, 0) &&
+		absolute(path) && path != "/" && !isProcessMagicLinkPath(path)
+}
+
+func evalSymlinksNoMagicLinks(path string) (string, error) {
+	if isProcessMagicLinkPath(path) {
+		return "", errMagicLinkPath
+	}
+	cur := "/"
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	hops := 0
+	for len(parts) > 0 {
+		part := parts[0]
+		parts = parts[1:]
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, part)
+		if isProcessMagicLinkPath(next) {
+			return "", errMagicLinkPath
+		}
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			if len(parts) > 0 && !info.IsDir() {
+				return "", unix.ENOTDIR
+			}
+			cur = next
+			continue
+		}
+		hops++
+		if hops > maxSymlinkHops {
+			return "", unix.ELOOP
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		var targetParts []string
+		if filepath.IsAbs(target) {
+			if isProcessMagicLinkPath(target) {
+				return "", errMagicLinkPath
+			}
+			cur = "/"
+			targetParts = strings.Split(strings.TrimPrefix(target, "/"), "/")
+		} else {
+			targetParts = strings.Split(target, "/")
+		}
+		parts = slices.Concat(targetParts, parts)
+	}
+	if isProcessMagicLinkPath(cur) {
+		return "", errMagicLinkPath
+	}
+	return cur, nil
 }
 
 func isValidEnvName(name string) bool {
@@ -356,44 +429,77 @@ func verifyEnvBinary(path, prefix string) (string, error) {
 	return resolved, nil
 }
 
+type fileVerifyResult struct {
+	resolved       string
+	err            *LaunchError
+	searchContinue bool
+}
+
 func verifyRegularFile(path string, needExec bool, prefix string) (string, error) {
+	res := verifyRegularFileDetail(path, needExec, prefix, nil)
+	if res.err != nil {
+		return "", res.err
+	}
+	return res.resolved, nil
+}
+
+func classifyEvalPathErr(err error, prefix, accessErrKind string) fileVerifyResult {
+	switch {
+	case errors.Is(err, errMagicLinkPath):
+		return fileVerifyResult{err: fileErr(prefix, "invalid")}
+	case errors.Is(err, unix.ELOOP):
+		return fileVerifyResult{err: fileErr(prefix, accessErrKind)}
+	case errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR):
+		return fileVerifyResult{err: fileErr(prefix, "not_found"), searchContinue: true}
+	case errors.Is(err, unix.EACCES) || errors.Is(err, os.ErrPermission):
+		return fileVerifyResult{err: fileErr(prefix, accessErrKind), searchContinue: true}
+	default:
+		return fileVerifyResult{err: fileErr(prefix, accessErrKind)}
+	}
+}
+
+func verifyRegularFileDetail(path string, needExec bool, prefix string, blocked []string) fileVerifyResult {
 	if !isSafeAbsoluteFilePath(path) {
-		return "", fileErr(prefix, "invalid")
+		return fileVerifyResult{err: fileErr(prefix, "invalid")}
+	}
+	if len(blocked) > 0 && overlapsAnyPath(path, blocked) {
+		return fileVerifyResult{err: errPathBlocked}
 	}
 	accessErrKind := "not_readable"
 	if needExec {
 		accessErrKind = "not_executable"
 	}
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, err := evalSymlinksNoMagicLinks(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
-			return "", fileErr(prefix, "not_found")
-		}
-		return "", fileErr(prefix, accessErrKind)
+		return classifyEvalPathErr(err, prefix, accessErrKind)
 	}
 	if !isSafeAbsoluteFilePath(resolved) {
-		return "", fileErr(prefix, "invalid")
+		return fileVerifyResult{err: fileErr(prefix, "invalid")}
+	}
+	if len(blocked) > 0 && overlapsAnyPath(resolved, blocked) {
+		return fileVerifyResult{err: errPathBlocked}
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
-			return "", fileErr(prefix, "not_found")
-		}
-		return "", fileErr(prefix, accessErrKind)
+		return classifyEvalPathErr(err, prefix, accessErrKind)
 	}
 	if !info.Mode().IsRegular() {
-		return "", fileErr(prefix, "not_regular")
+		return fileVerifyResult{err: fileErr(prefix, "not_regular"), searchContinue: info.IsDir()}
 	}
 	if needExec {
-		if info.Mode().Perm()&0o111 == 0 || unix.Faccessat(unix.AT_FDCWD, resolved, unix.X_OK, unix.AT_EACCESS) != nil {
-			return "", fileErr(prefix, "not_executable")
+		if info.Mode().Perm()&0o111 == 0 {
+			return fileVerifyResult{err: fileErr(prefix, "not_executable"), searchContinue: true}
 		}
-		return resolved, nil
+		if err := unix.Faccessat(unix.AT_FDCWD, resolved, unix.X_OK, unix.AT_EACCESS); err != nil {
+			canContinue := errors.Is(err, unix.EACCES) || errors.Is(err, os.ErrPermission)
+			return fileVerifyResult{err: fileErr(prefix, "not_executable"), searchContinue: canContinue}
+		}
+		return fileVerifyResult{resolved: resolved}
 	}
 	if unix.Faccessat(unix.AT_FDCWD, resolved, unix.R_OK, unix.AT_EACCESS) != nil {
-		return "", fileErr(prefix, "not_readable")
+		return fileVerifyResult{err: fileErr(prefix, "not_readable")}
 	}
-	return resolved, nil
+	return fileVerifyResult{resolved: resolved}
 }
 
 type fileErrSpec struct {
@@ -517,6 +623,9 @@ func inspectExecutableShebang(resolvedPath string, envState *launchEnvState, all
 		if filepath.Base(resolvedInterp) == "env" {
 			return nil, true, errEnvAmbiguous
 		}
+		if interpArg != "" && isNodeExecutable(interpPath, resolvedInterp) {
+			return nil, true, errShebangInvalid
+		}
 		if err := verifyNoNestedShebang(resolvedInterp); err != nil {
 			return nil, true, err
 		}
@@ -540,7 +649,7 @@ func inspectExecutableShebang(resolvedPath string, envState *launchEnvState, all
 	if !allowCodexUpdate {
 		envState.codexPath = prevCodex
 	}
-	progConfigured, progResolved, err := resolveShebangProgram(prog, envState.path)
+	progConfigured, progResolved, err := resolveShebangProgram(prog, envState.path, envState.blocked)
 	if err != nil {
 		return nil, true, err
 	}
@@ -618,7 +727,7 @@ func parseEnvShebangArg(arg string) ([]envAssignment, string, error) {
 	if arg == "" || hasUnsupportedShebangChars(arg) {
 		return nil, "", errShebangInvalid
 	}
-	tokens := strings.Fields(arg)
+	tokens := strings.FieldsFunc(arg, func(r rune) bool { return r == ' ' || r == '\t' })
 	if len(tokens) == 0 {
 		return nil, "", errShebangInvalid
 	}
@@ -646,7 +755,8 @@ func parseEnvShebangArg(arg string) ([]envAssignment, string, error) {
 
 func hasUnsupportedShebangChars(s string) bool {
 	for _, r := range s {
-		if (r < 0x20 && r != '\t') || strings.ContainsRune("'\"\\$`;&|<>()*?[]{}#", r) {
+		if (r < 0x20 && r != '\t') || r == 0x7f || (unicode.IsSpace(r) && r != ' ' && r != '\t') ||
+			strings.ContainsRune("'\"\\$`;&|<>()*?[]{}#", r) {
 			return true
 		}
 	}
@@ -672,30 +782,40 @@ func validateShebangProgramToken(prog string) error {
 	return nil
 }
 
-func resolveShebangProgram(prog, searchPATH string) (configured, resolved string, err error) {
+func resolveShebangProgram(prog, searchPATH string, blocked []string) (configured, resolved string, err error) {
 	if strings.HasPrefix(prog, "/") {
-		resolved, err = verifyRegularFile(prog, true, "launch_interpreter")
-		if err != nil {
-			return "", "", err
+		res := verifyRegularFileDetail(prog, true, "launch_interpreter", blocked)
+		if res.err != nil {
+			return "", "", res.err
 		}
-		if filepath.Base(resolved) == "env" {
+		if filepath.Base(res.resolved) == "env" {
 			return "", "", errEnvUnsupported
 		}
-		return prog, resolved, nil
+		return prog, res.resolved, nil
 	}
+	var firstAccessErr *LaunchError
 	for dir := range strings.SplitSeq(searchPATH, string(os.PathListSeparator)) {
 		if dir == "" || !absolute(dir) || isProcessMagicLinkPath(dir) {
 			continue
 		}
 		candidate := filepath.Join(dir, prog)
-		resolved, verifyErr := verifyRegularFile(candidate, true, "launch_interpreter")
-		if verifyErr != nil {
+		res := verifyRegularFileDetail(candidate, true, "launch_interpreter", blocked)
+		if res.err != nil {
+			if !res.searchContinue {
+				return "", "", res.err
+			}
+			if res.err.Code != "launch_interpreter_not_found" && firstAccessErr == nil {
+				firstAccessErr = res.err
+			}
 			continue
 		}
-		if filepath.Base(resolved) == "env" {
+		if filepath.Base(res.resolved) == "env" {
 			return "", "", errEnvUnsupported
 		}
-		return candidate, resolved, nil
+		return candidate, res.resolved, nil
+	}
+	if firstAccessErr != nil {
+		return "", "", firstAccessErr
 	}
 	return "", "", errInterpNotFound
 }

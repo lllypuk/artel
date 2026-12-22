@@ -623,9 +623,8 @@ func Run(ctx context.Context, t Turn) (TurnObservation, error) {
 	if err != nil || !info.IsDir() {
 		return TurnObservation{FailureKind: FailurePreflight}, errors.New("configured profile home unavailable")
 	}
-	resolved, err := VerifyRoleLaunch(t.Profile.Command, t.Artelctl)
-	if err != nil {
+	if _, err := VerifyRoleLaunch(t.Profile.Command, t.Artelctl); err != nil {
 		return TurnObservation{FailureKind: FailureSpawn}, fmt.Errorf("configured ACP command unavailable: %w", err)
 	}
-	return runSupervised(ctx, t, resolved.Executable)
+	return runSupervised(ctx, t)
 }

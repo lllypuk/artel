@@ -682,6 +682,26 @@ func TestClaudeCapabilityNegotiationAndDiagnostics(t *testing.T) {
 	}
 }
 
+type launchArgsRecord struct {
+	Argv   []string `json:"argv"`
+	Codex  string   `json:"codex"`
+	Custom string   `json:"custom"`
+}
+
+func readLaunchArgsLog(t *testing.T, path string) launchArgsRecord {
+	t.Helper()
+	// #nosec G304 -- Test-owned temporary output file.
+	rawArgs, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got launchArgsRecord
+	if err := json.Unmarshal(rawArgs, &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
 func TestRunLaunchPreflightBlocksLostDependencyAndPreservesArguments(t *testing.T) {
 	envBin := requireSystemEnvBinary(t)
 	python, err := exec.LookPath("python3")
@@ -718,6 +738,24 @@ func TestRunLaunchPreflightBlocksLostDependencyAndPreservesArguments(t *testing.
 		t.Fatal(err)
 	}
 
+	// 1. Direct symlinked script in command[0] preserves the configured alias path (not canonical target).
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	directTurn := Turn{
+		Profile:     Profile{Command: []string{adapterAlias, "--direct", "arg"}, Home: t.TempDir(), Model: "m"},
+		Workspace:   t.TempDir(),
+		Participant: "developer",
+		Prompt:      "check direct alias",
+		Artelctl:    "/usr/bin/artelctl",
+	}
+	obsDirect, err := Run(ctx, directTurn)
+	if err != nil || !obsDirect.PromptFinished {
+		t.Fatalf("direct symlinked adapter launch failed: obs=%+v err=%v", obsDirect, err)
+	}
+	if gotDirect := readLaunchArgsLog(t, argsLog); !slices.Equal(gotDirect.Argv, []string{adapterAlias, "--direct", "arg"}) {
+		t.Fatalf("direct symlink script lost configured alias path: got=%+v want=%v", gotDirect.Argv, []string{adapterAlias, "--direct", "arg"})
+	}
+
 	turn := Turn{
 		Profile: Profile{
 			Command: []string{envBin, "CUSTOM_OPT=SECRET_VALUE_42", "CODEX_PATH=" + codexCLI, adapterAlias, "--first", "second"},
@@ -730,31 +768,17 @@ func TestRunLaunchPreflightBlocksLostDependencyAndPreservesArguments(t *testing.
 		Artelctl:    "/usr/bin/artelctl",
 	}
 
-	// 1. Valid wrapped command executes and preserves exact arguments and env.
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	// 2. Valid wrapped command executes and preserves exact arguments and env.
 	obs, err := Run(ctx, turn)
 	if err != nil || !obs.PromptFinished {
 		t.Fatalf("wrapped adapter launch failed: obs=%+v err=%v", obs, err)
 	}
-	// #nosec G304 -- Test-owned temporary output file.
-	rawArgs, err := os.ReadFile(argsLog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got struct {
-		Argv   []string `json:"argv"`
-		Codex  string   `json:"codex"`
-		Custom string   `json:"custom"`
-	}
-	if err := json.Unmarshal(rawArgs, &got); err != nil {
-		t.Fatal(err)
-	}
+	got := readLaunchArgsLog(t, argsLog)
 	if !slices.Equal(got.Argv, []string{adapterAlias, "--first", "second"}) || got.Codex != codexCLI || got.Custom != "SECRET_VALUE_42" {
 		t.Fatalf("unexpected launched argv/env: %+v", got)
 	}
 
-	// 2. Lose CODEX_PATH after passing readiness/launch: Run fails preflight with zero spawn and zero secret leak.
+	// 3. Lose CODEX_PATH after passing readiness/launch: Run fails preflight with zero spawn and zero secret leak.
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}

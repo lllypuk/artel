@@ -88,7 +88,7 @@ func TestLaunchReproducesCommandZeroBlindSpot(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// A naive command[0]-only check passes because command[0] exists and is executable.
-			if _, err := ValidateResearchExecutable(tc.command[0], "", "", "", nil); err != nil {
+			if _, err := verifyRegularFile(tc.command[0], true, "executable"); err != nil {
 				t.Fatalf("expected command[0]-only check to pass on %q, got %v", tc.command[0], err)
 			}
 			_, err := verifyLaunch(tc.command, launchOptions{scope: launchScopeRole, path: researchFixedPATH})
@@ -538,5 +538,209 @@ func TestVerifyLaunchRejectionsAndPrivacy(t *testing.T) {
 	// Non-research role scope still allows benign GIT_* overrides when not protected.
 	if _, err := verifyLaunch([]string{envBin, "GIT_AUTHOR_NAME=Local", adapterBin}, launchOptions{scope: launchScopeRole, path: researchFixedPATH}); err != nil {
 		t.Fatalf("ordinary role should allow non-research GIT_* override, got %v", err)
+	}
+}
+
+func TestVerifyLaunchDirectNodeShebangNBSPAndPathResolution(t *testing.T) {
+	envBin := requireSystemEnvBinary(t)
+	root := t.TempDir()
+	nodeDir := filepath.Join(root, "node-bin")
+	nodeBin := writeLaunchFixtureFile(t, filepath.Join(nodeDir, "node"), "synthetic-node", 0o700)
+	nodejsBin := writeLaunchFixtureFile(t, filepath.Join(nodeDir, "nodejs"), "synthetic-nodejs", 0o700)
+	pythonBin := writeLaunchFixtureFile(t, filepath.Join(nodeDir, "python3"), "synthetic-python", 0o700)
+	nodeAlias := filepath.Join(root, "runtime-alias")
+	if err := os.Symlink(nodeBin, nodeAlias); err != nil {
+		t.Fatal(err)
+	}
+	adapterBin := writeLaunchFixtureFile(t, filepath.Join(root, "adapter"), "synthetic-adapter", 0o700)
+
+	// Allowed direct shebangs: #!/abs/node (with or without trailing ASCII spaces/tabs) and non-Node with arg.
+	for _, tc := range []struct {
+		name, header string
+	}{
+		{"direct_node_no_arg", "#!" + nodeBin + "\n"},
+		{"direct_node_trailing_ascii_ws", "#!" + nodeBin + " \t \n"},
+		{"direct_python_with_arg", "#!" + pythonBin + " -u\n"},
+	} {
+		script := writeLaunchFixtureFile(t, filepath.Join(root, tc.name), tc.header, 0o700)
+		if _, err := verifyLaunch([]string{script}, launchOptions{scope: launchScopeRole, path: researchFixedPATH}); err != nil {
+			t.Fatalf("%s unexpectedly failed: %v", tc.name, err)
+		}
+	}
+
+	// Ordinary PATH absence skips missing directory and resolves valid node in subsequent directory.
+	shebangEnvNode := writeLaunchFixtureFile(t, filepath.Join(root, "env-node"), "#!/usr/bin/env node\n", 0o700)
+	resFound, err := verifyLaunch([]string{shebangEnvNode}, launchOptions{
+		scope: launchScopeRole,
+		path:  filepath.Join(root, "absent-dir") + ":" + nodeDir,
+	})
+	if err != nil || resFound.Dependencies[2].Resolved != nodeBin {
+		t.Fatalf("PATH lookup should skip absent dir and find nodeBin, got res=%+v err=%v", resFound, err)
+	}
+
+	// Intermediate magic link, ELOOP, non-UTF-8 canonical target, direct Node shebang arg, and NBSP in env -S.
+	cwdLink := filepath.Join(root, "cwd-link")
+	if err := os.Symlink("/proc/self/cwd", cwdLink); err != nil {
+		t.Fatal(err)
+	}
+	eloopDir := filepath.Join(root, "eloop-bin")
+	if err := os.MkdirAll(eloopDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	eloopNode := filepath.Join(eloopDir, "node")
+	if err := os.Symlink(eloopNode, eloopNode); err != nil {
+		t.Fatal(err)
+	}
+	badUTF8Target := writeLaunchFixtureFile(t, filepath.Join(root, "bad-\xff-target"), "synthetic-bin", 0o700)
+	badUTF8Link := filepath.Join(root, "utf8-link")
+	if err := os.Symlink(badUTF8Target, badUTF8Link); err != nil {
+		t.Fatal(err)
+	}
+
+	const secretVal = "CANARY_SECRET_REVMUX_77"
+	otherScript := filepath.Join(root, "other-"+secretVal+".mjs")
+	directNodeArg := writeLaunchFixtureFile(t, filepath.Join(root, "direct-node-arg"), "#!"+nodeBin+" "+otherScript+"\n", 0o700)
+	directNodeJSArg := writeLaunchFixtureFile(t, filepath.Join(root, "direct-nodejs-arg"), "#!"+nodejsBin+" -e "+secretVal+"\n", 0o700)
+	directNodeAliasArg := writeLaunchFixtureFile(t, filepath.Join(root, "direct-node-alias-arg"), "#!"+nodeAlias+" "+otherScript+"\n", 0o700)
+	envSNBSP := writeLaunchFixtureFile(t, filepath.Join(root, "env-s-nbsp"), "#!/usr/bin/env -S NAME="+secretVal+"\u00a0node\n", 0o700)
+
+	for _, tc := range []struct {
+		name     string
+		cmd      []string
+		opts     launchOptions
+		wantCode string
+	}{
+		{
+			name:     "direct_node_shebang_with_arg_rejected",
+			cmd:      []string{directNodeArg},
+			opts:     launchOptions{scope: launchScopeRole, path: researchFixedPATH},
+			wantCode: "launch_shebang_invalid",
+		},
+		{
+			name:     "direct_nodejs_shebang_with_arg_rejected",
+			cmd:      []string{directNodeJSArg},
+			opts:     launchOptions{scope: launchScopeRole, path: researchFixedPATH},
+			wantCode: "launch_shebang_invalid",
+		},
+		{
+			name:     "direct_node_alias_shebang_with_arg_rejected",
+			cmd:      []string{directNodeAliasArg},
+			opts:     launchOptions{scope: launchScopeRole, path: researchFixedPATH},
+			wantCode: "launch_shebang_invalid",
+		},
+		{
+			name:     "env_s_shebang_nbsp_separator_rejected",
+			cmd:      []string{envSNBSP},
+			opts:     launchOptions{scope: launchScopeRole, path: nodeDir},
+			wantCode: "launch_shebang_invalid",
+		},
+		{
+			name:     "intermediate_proc_self_cwd_executable_rejected",
+			cmd:      []string{filepath.Join(cwdLink, "adapter")},
+			opts:     launchOptions{scope: launchScopeRole, path: researchFixedPATH},
+			wantCode: "executable_path_invalid",
+		},
+		{
+			name:     "intermediate_proc_self_cwd_path_override_rejected",
+			cmd:      []string{envBin, "PATH=" + cwdLink + ":" + nodeDir, adapterBin},
+			opts:     launchOptions{scope: launchScopeRole, path: researchFixedPATH},
+			wantCode: "launch_path_invalid",
+		},
+		{
+			name:     "intermediate_proc_self_cwd_path_candidate_stops_lookup",
+			cmd:      []string{shebangEnvNode},
+			opts:     launchOptions{scope: launchScopeRole, path: cwdLink + ":" + nodeDir},
+			wantCode: "launch_shebang_invalid",
+		},
+		{
+			name:     "non_utf8_canonical_executable_rejected",
+			cmd:      []string{badUTF8Link},
+			opts:     launchOptions{scope: launchScopeRole, path: researchFixedPATH},
+			wantCode: "executable_path_invalid",
+		},
+		{
+			name:     "non_utf8_canonical_codex_path_rejected",
+			cmd:      []string{envBin, "CODEX_PATH=" + badUTF8Link, adapterBin},
+			opts:     launchOptions{scope: launchScopeRole, path: researchFixedPATH},
+			wantCode: "launch_codex_path_invalid",
+		},
+		{
+			name:     "fatal_eloop_in_path_does_not_skip_to_next_node",
+			cmd:      []string{shebangEnvNode},
+			opts:     launchOptions{scope: launchScopeRole, path: eloopDir + ":" + nodeDir},
+			wantCode: "launch_interpreter_not_executable",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := verifyLaunch(tc.cmd, tc.opts)
+			assertLaunchError(t, err, tc.wantCode, root, secretVal, otherScript, cwdLink, eloopDir, badUTF8Link)
+		})
+	}
+}
+
+func TestVerifyLaunchPATHSearchContinuationAndPolicyStop(t *testing.T) {
+	requireSystemEnvBinary(t)
+	root := t.TempDir()
+	goodDir := filepath.Join(root, "good-bin")
+	goodNode := writeLaunchFixtureFile(t, filepath.Join(goodDir, "node"), "synthetic-node-b", 0o700)
+	shebangEnvNode := writeLaunchFixtureFile(t, filepath.Join(root, "env-node"), "#!/usr/bin/env node\n", 0o700)
+
+	nonExecDir := filepath.Join(root, "non-exec-bin")
+	writeLaunchFixtureFile(t, filepath.Join(nonExecDir, "node"), "not-executable", 0o600)
+
+	dirCandidateDir := filepath.Join(root, "dir-candidate-bin")
+	if err := os.MkdirAll(filepath.Join(dirCandidateDir, "node"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Positive cases: PATH=A:B continues past ENOENT, non-executable regular file (EACCES),
+	// and directory candidate A/node, selecting working B/node.
+	for _, tc := range []struct {
+		name, firstDir string
+	}{
+		{"absent_first_dir", filepath.Join(root, "absent-bin")},
+		{"non_executable_regular_file_in_first_dir", nonExecDir},
+		{"directory_named_node_in_first_dir", dirCandidateDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := verifyLaunch([]string{shebangEnvNode}, launchOptions{
+				scope: launchScopeRole,
+				path:  tc.firstDir + ":" + goodDir,
+			})
+			if err != nil {
+				t.Fatalf("expected fallback to B/node, got %v", err)
+			}
+			if res.Dependencies[2].Resolved != goodNode {
+				t.Fatalf("selected %q, want %q", res.Dependencies[2].Resolved, goodNode)
+			}
+		})
+	}
+
+	// Negative cases: blocked/forbidden first candidate (even a non-executable regular file,
+	// direct or via symlink) MUST stop with launch_path_blocked rather than skipping to B/node.
+	blockedDir := filepath.Join(root, "protected-repo")
+	blockedNonExecNode := writeLaunchFixtureFile(t, filepath.Join(blockedDir, "node"), "blocked-non-exec", 0o600)
+	symlinkToBlockedDir := filepath.Join(root, "link-to-blocked-bin")
+	if err := os.MkdirAll(symlinkToBlockedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(blockedNonExecNode, filepath.Join(symlinkToBlockedDir, "node")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, firstDir string
+	}{
+		{"blocked_non_executable_first_candidate_stops", blockedDir},
+		{"symlink_to_blocked_non_executable_first_candidate_stops", symlinkToBlockedDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := verifyLaunch([]string{shebangEnvNode}, launchOptions{
+				scope:        launchScopeResearch,
+				path:         tc.firstDir + ":" + goodDir,
+				blockedPaths: []string{blockedDir},
+			})
+			assertLaunchError(t, err, "launch_path_blocked", root, blockedDir, symlinkToBlockedDir, goodNode)
+		})
 	}
 }

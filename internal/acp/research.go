@@ -551,45 +551,6 @@ func validateResearchPathBoundaries(t ResearchTurn, denied []string) error {
 	return nil
 }
 
-// ValidateResearchExecutable verifies that cmdPath is a runnable non-magic-link
-// absolute executable whose configured and symlink-resolved paths do not overlap
-// projectRoot, repoCommonDir, managedWorktreesRoot, or deniedPaths (including
-// symlink-resolved denied paths). Both enqueue preflight and execution-time
-// isolation setup share this check.
-func ValidateResearchExecutable(cmdPath, projectRoot, repoCommonDir, managedWorktreesRoot string, deniedPaths []string) (string, error) {
-	denied, err := normalizeDeniedPathList(deniedPaths)
-	if err != nil {
-		return "", err
-	}
-	blocked := make([]string, 0, len(denied)+3)
-	for _, p := range []string{projectRoot, repoCommonDir, managedWorktreesRoot} {
-		if p != "" {
-			blocked = append(blocked, p)
-		}
-	}
-	blocked = append(blocked, denied...)
-	return validateResearchExecutableAgainstBlocked(cmdPath, blocked)
-}
-
-func validateResearchExecutableAgainstBlocked(cmdPath string, blocked []string) (string, error) {
-	if !absolute(cmdPath) || cmdPath == "/" || isProcessMagicLinkPath(cmdPath) {
-		return "", errors.New("research adapter executable path is unsafe")
-	}
-	resolved, err := filepath.EvalSymlinks(cmdPath)
-	if err != nil || !absolute(resolved) || resolved == "/" || isProcessMagicLinkPath(resolved) {
-		return "", errors.New("research adapter executable unavailable")
-	}
-	info, err := os.Stat(resolved)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 ||
-		unix.Faccessat(unix.AT_FDCWD, resolved, unix.X_OK, unix.AT_EACCESS) != nil {
-		return "", errors.New("research adapter executable is not runnable")
-	}
-	if overlapsAnyPath(cmdPath, blocked) || overlapsAnyPath(resolved, blocked) {
-		return "", errors.New("research adapter executable overlaps repository or protected path")
-	}
-	return resolved, nil
-}
-
 func validateExtraReadPathsForBlocked(allowedReadPaths, blocked []string) (dirs, files []string, err error) {
 	for _, p := range allowedReadPaths {
 		if p == "" {
