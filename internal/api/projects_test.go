@@ -1109,3 +1109,66 @@ func TestProjectReadinessVerifiesLaunchDependenciesWithoutExecution(t *testing.T
 		t.Fatal("readiness check unexpectedly executed a sentinel binary")
 	}
 }
+
+func TestProjectReadinessRejectsColonInArtelctlDirForBothRoles(t *testing.T) {
+	s, dataDir, tokenFile, instance := openReadinessFixture(t)
+	paths := local.Paths{DataDir: dataDir, TokenFile: tokenFile}
+	repo, _ := initTestGitRepo(t, true)
+	toolsRoot := canonicalTempDir(t)
+	marker := filepath.Join(toolsRoot, "never-ran.marker")
+
+	adapterBin := writeSentinelExecutable(t, filepath.Join(toolsRoot, "adapters"), "adapter", marker)
+	shebangAdapter := filepath.Join(toolsRoot, "adapters", "shebang-adapter")
+	// #nosec G306 -- Synthetic executable fixture in test-owned temp directory.
+	if err := os.WriteFile(shebangAdapter, []byte("#!/usr/bin/env node\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	coordHome := canonicalTempDir(t)
+	devHome := canonicalTempDir(t)
+	p := createTestProject(t, New(t.Context(), s), "ColonArtelctlPATH", repo, domain.ReviewModeCoordinator)
+
+	relArtelctl := writeSentinelExecutable(t, filepath.Join(toolsRoot, "artel:bin"), "artelctl", marker)
+	absArtelctl := writeSentinelExecutable(t, filepath.Join(toolsRoot, "artel:", "extra"), "artelctl", marker)
+
+	for _, tc := range []struct {
+		name, artelctl string
+	}{
+		{"relative_segment_after_colon", relArtelctl},
+		{"absolute_segment_after_colon", absArtelctl},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := acp.Config{
+				Artelctl:           tc.artelctl,
+				TurnTimeoutSeconds: 600,
+				Projects: map[string]acp.Project{
+					p.ID: {
+						Coordinator: acp.Profile{Command: []string{adapterBin}, Home: coordHome, Model: "m"},
+						Developer:   acp.Profile{Command: []string{shebangAdapter}, Home: devHome, Model: "m"},
+					},
+				},
+			}
+			h := New(t.Context(), s, WithProjectReadiness(app.NewProjectReadiness(s, paths, instance, true, cfg)))
+			rep, raw := fetchReadiness(t, h, p.ID)
+			if rep.Ready || rep.Checks.ACP.Status != app.CheckFail {
+				t.Fatalf("expected ready=false and ACP fail, got ready=%v acp=%+v", rep.Ready, rep.Checks.ACP)
+			}
+			for roleName, role := range map[string]app.RoleReadinessCheck{
+				"coordinator": rep.Checks.ACP.Coordinator,
+				"developer":   rep.Checks.ACP.Developer,
+			} {
+				if role.Status != app.CheckFail || role.ExecutableOK == nil || *role.ExecutableOK ||
+					!hasIssueCode(role.Issues, "launch_path_invalid") {
+					t.Fatalf("%s: expected executable_ok=false with launch_path_invalid, got %+v", roleName, role)
+				}
+			}
+			for _, secret := range []string{toolsRoot, tc.artelctl, "artel:bin", "artel:"} {
+				if strings.Contains(string(raw), secret) {
+					t.Fatalf("readiness response leaked %q: %s", secret, raw)
+				}
+			}
+		})
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatal("readiness check unexpectedly executed a sentinel binary")
+	}
+}

@@ -60,7 +60,7 @@ var (
 	errEnvAmbiguous   = newLaunchError("launch_env_ambiguous", "configured env wrapper resolves to a different executable name; specify an explicit absolute command instead")
 	errEnvUnsupported = newLaunchError("launch_env_unsupported", "unsupported env wrapper syntax or nested env chain; use simple NAME=value assignments with an explicit absolute command")
 	errEnvForbidden   = newLaunchError("launch_env_forbidden", "configured env wrapper overrides a protected runtime environment variable; remove HOME, TMPDIR, ARTEL_*, or research GIT_* overrides")
-	errPathInvalid    = newLaunchError("launch_path_invalid", "configured PATH override must contain only clean non-empty absolute directories")
+	errPathInvalid    = newLaunchError("launch_path_invalid", "configured launch PATH must contain only clean non-empty absolute directories without path-list separators")
 	errShebangInvalid = newLaunchError("launch_shebang_invalid", "configured adapter script shebang is unsupported, nested, or exceeds Linux limit; use a direct absolute executable or supported env/node command")
 	errPathBlocked    = newLaunchError("launch_path_blocked", "configured ACP command dependency overlaps repository or protected path")
 	errLandlockDenied = newLaunchError("launch_landlock_denied", "configured ACP command dependency is outside allowed Landlock read paths")
@@ -112,18 +112,33 @@ type launchOptions struct {
 // RoleLaunchPATH returns the deterministic PATH used for ordinary coordinator and
 // developer ACP turns and readiness checks.
 func RoleLaunchPATH(artelctl string) string {
-	if artelctl != "" && absolute(artelctl) {
-		return filepath.Dir(artelctl) + ":" + researchFixedPATH
+	if p, err := roleLaunchPATHChecked(artelctl); err == nil {
+		return p
 	}
 	return researchFixedPATH
+}
+
+func roleLaunchPATHChecked(artelctl string) (string, error) {
+	if artelctl == "" || !absolute(artelctl) {
+		return researchFixedPATH, nil
+	}
+	dir := filepath.Dir(artelctl)
+	if strings.ContainsRune(dir, os.PathListSeparator) {
+		return "", errPathInvalid
+	}
+	return dir + string(os.PathListSeparator) + researchFixedPATH, nil
 }
 
 // VerifyRoleLaunch parses and verifies an ordinary coordinator or developer ACP
 // command in RoleLaunchPATH(artelctl) without executing the command.
 func VerifyRoleLaunch(command []string, artelctl string) (ResolvedLaunch, error) {
+	launchPATH, err := roleLaunchPATHChecked(artelctl)
+	if err != nil {
+		return ResolvedLaunch{}, err
+	}
 	return verifyLaunch(command, launchOptions{
 		scope: launchScopeRole,
-		path:  RoleLaunchPATH(artelctl),
+		path:  launchPATH,
 	})
 }
 
@@ -197,6 +212,9 @@ func resolveLaunch(spec launchSpec, opts launchOptions) (ResolvedLaunch, error) 
 	envState := launchEnvState{scope: opts.scope, path: opts.path, blocked: opts.blockedPaths}
 	if envState.path == "" {
 		envState.path = researchFixedPATH
+	}
+	if err := envState.validatePathList(envState.path); err != nil {
+		return ResolvedLaunch{}, err
 	}
 	deps := make([]LaunchDependency, 0, 4)
 
@@ -286,7 +304,7 @@ func (s *launchEnvState) applyAssignments(assignments []envAssignment) error {
 		}
 		switch a.name {
 		case "PATH":
-			if err := s.validatePathOverride(a.value); err != nil {
+			if err := s.validatePathList(a.value); err != nil {
 				return err
 			}
 			s.path = a.value
@@ -300,7 +318,7 @@ func (s *launchEnvState) applyAssignments(assignments []envAssignment) error {
 	return nil
 }
 
-func (s *launchEnvState) validatePathOverride(val string) error {
+func (s *launchEnvState) validatePathList(val string) error {
 	if val == "" || !utf8.ValidString(val) || strings.ContainsRune(val, 0) {
 		return errPathInvalid
 	}
@@ -796,7 +814,7 @@ func resolveShebangProgram(prog, searchPATH string, blocked []string) (configure
 	var firstAccessErr *LaunchError
 	for dir := range strings.SplitSeq(searchPATH, string(os.PathListSeparator)) {
 		if dir == "" || !absolute(dir) || isProcessMagicLinkPath(dir) {
-			continue
+			return "", "", errPathInvalid
 		}
 		candidate := filepath.Join(dir, prog)
 		res := verifyRegularFileDetail(candidate, true, "launch_interpreter", blocked)

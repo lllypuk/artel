@@ -799,3 +799,41 @@ func TestRunLaunchPreflightBlocksLostDependencyAndPreservesArguments(t *testing.
 		t.Fatalf("adapter unexpectedly spawned after dependency loss: %v", statErr)
 	}
 }
+
+func TestRunRejectsColonInArtelctlDirBeforeSpawn(t *testing.T) {
+	requireSystemEnvBinary(t)
+	root := t.TempDir()
+	workspace := filepath.Join(root, "ws")
+	marker := filepath.Join(root, "evil-node.marker")
+	// Plant a decoy bin/node inside the workspace that would run if relative "bin" entered PATH.
+	writeLaunchFixtureFile(t, filepath.Join(workspace, "bin", "node"), "#!/bin/sh\nprintf ran > '"+marker+"'\nexit 0\n", 0o700)
+	adapter := writeLaunchFixtureFile(t, filepath.Join(root, "adapter"), "#!/usr/bin/env node\n", 0o700)
+	relArtelctl := writeLaunchFixtureFile(t, filepath.Join(root, "artel:bin", "artelctl"), "synthetic-ctl", 0o700)
+	absArtelctl := writeLaunchFixtureFile(t, filepath.Join(root, "artel:", "extra", "artelctl"), "synthetic-ctl", 0o700)
+
+	for _, tc := range []struct {
+		name, artelctl string
+	}{
+		{"relative_segment_after_colon", relArtelctl},
+		{"absolute_segment_after_colon", absArtelctl},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			obs, err := Run(ctx, Turn{
+				Profile:     Profile{Command: []string{adapter}, Home: t.TempDir(), Model: "m"},
+				Workspace:   workspace,
+				Participant: "developer",
+				Prompt:      "must not spawn",
+				Artelctl:    tc.artelctl,
+			})
+			if err == nil || obs.FailureKind != FailureSpawn || obs.PromptStarted || obs.SetupRetryable {
+				t.Fatalf("expected FailureSpawn before launch, got obs=%+v err=%v", obs, err)
+			}
+			assertLaunchError(t, err, "launch_path_invalid", root, tc.artelctl, workspace, "artel:bin", "artel:")
+			if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("workspace decoy bin/node unexpectedly ran: %v", statErr)
+			}
+		})
+	}
+}

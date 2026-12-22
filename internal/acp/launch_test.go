@@ -583,6 +583,13 @@ func TestVerifyLaunchDirectNodeShebangNBSPAndPathResolution(t *testing.T) {
 	if err := os.Symlink("/proc/self/cwd", cwdLink); err != nil {
 		t.Fatal(err)
 	}
+	magicNodeDir := filepath.Join(root, "magic-node-bin")
+	if err := os.MkdirAll(magicNodeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/proc/self/cwd/node", filepath.Join(magicNodeDir, "node")); err != nil {
+		t.Fatal(err)
+	}
 	eloopDir := filepath.Join(root, "eloop-bin")
 	if err := os.MkdirAll(eloopDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -650,6 +657,12 @@ func TestVerifyLaunchDirectNodeShebangNBSPAndPathResolution(t *testing.T) {
 			name:     "intermediate_proc_self_cwd_path_candidate_stops_lookup",
 			cmd:      []string{shebangEnvNode},
 			opts:     launchOptions{scope: launchScopeRole, path: cwdLink + ":" + nodeDir},
+			wantCode: "launch_path_invalid",
+		},
+		{
+			name:     "intermediate_proc_self_cwd_node_symlink_stops_lookup",
+			cmd:      []string{shebangEnvNode},
+			opts:     launchOptions{scope: launchScopeRole, path: magicNodeDir + ":" + nodeDir},
 			wantCode: "launch_shebang_invalid",
 		},
 		{
@@ -742,5 +755,51 @@ func TestVerifyLaunchPATHSearchContinuationAndPolicyStop(t *testing.T) {
 			})
 			assertLaunchError(t, err, "launch_path_blocked", root, blockedDir, symlinkToBlockedDir, goodNode)
 		})
+	}
+}
+
+func TestVerifyRoleLaunchRejectsUnsafeAssembledPATH(t *testing.T) {
+	requireSystemEnvBinary(t)
+	root := t.TempDir()
+	cleanDir := filepath.Join(root, "clean-bin")
+	cleanArtelctl := writeLaunchFixtureFile(t, filepath.Join(cleanDir, "artelctl"), "synthetic-ctl", 0o700)
+	cleanNode := writeLaunchFixtureFile(t, filepath.Join(cleanDir, "node"), "synthetic-node", 0o700)
+	shebangAdapter := writeLaunchFixtureFile(t, filepath.Join(root, "env-node-adapter"), "#!/usr/bin/env node\n", 0o700)
+	directAdapter := writeLaunchFixtureFile(t, filepath.Join(root, "direct-adapter"), "synthetic-adapter", 0o700)
+
+	// Valid artelctl directory continues to work and resolves node from dirname(artelctl).
+	res, err := VerifyRoleLaunch([]string{shebangAdapter}, cleanArtelctl)
+	if err != nil || res.Dependencies[2].Resolved != cleanNode {
+		t.Fatalf("clean artelctl dir should resolve node, got res=%+v err=%v", res, err)
+	}
+
+	// Separator in artelctl parent dir is rejected before joining, even when the trailing fragment starts with '/'.
+	relSegArtelctl := writeLaunchFixtureFile(t, filepath.Join(root, "artel:bin", "artelctl"), "synthetic-ctl", 0o700)
+	absSegArtelctl := writeLaunchFixtureFile(t, filepath.Join(root, "artel:", "extra", "artelctl"), "synthetic-ctl", 0o700)
+	for _, tc := range []struct {
+		name     string
+		cmd      []string
+		artelctl string
+	}{
+		{"relative_fragment_with_shebang", []string{shebangAdapter}, relSegArtelctl},
+		{"relative_fragment_with_direct_cmd", []string{directAdapter}, relSegArtelctl},
+		{"absolute_fragment_after_colon_with_shebang", []string{shebangAdapter}, absSegArtelctl},
+		{"absolute_fragment_after_colon_with_direct_cmd", []string{directAdapter}, absSegArtelctl},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := VerifyRoleLaunch(tc.cmd, tc.artelctl)
+			assertLaunchError(t, err, "launch_path_invalid", root, tc.artelctl, "artel:bin", "artel:")
+		})
+	}
+
+	// Initial opts.path validation rejects relative/empty segments without silently skipping them.
+	for _, badPATH := range []string{"bin:" + cleanDir, ":" + cleanDir, cleanDir + ":"} {
+		_, err := verifyLaunch([]string{shebangAdapter}, launchOptions{scope: launchScopeRole, path: badPATH})
+		assertLaunchError(t, err, "launch_path_invalid", root, badPATH)
+	}
+	if _, _, err := resolveShebangProgram("node", "bin:"+cleanDir, nil); err == nil {
+		t.Fatal("expected resolveShebangProgram to reject relative PATH segment instead of skipping it")
+	} else {
+		assertLaunchError(t, err, "launch_path_invalid", root, cleanDir)
 	}
 }
