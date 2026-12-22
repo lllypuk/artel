@@ -1061,6 +1061,158 @@ func TestEpicResearchQueueIsolationTimeoutRepoSwapCleanupAndCleanupPending(t *te
 	assertCleanupPendingHaltsScheduling(t)
 }
 
+func setupResearchModeFixture(t *testing.T, mode acp.ResearchMode) *researchQueueFixture {
+	t.Helper()
+	rq := newResearchQueueFixture(t, 30)
+	if mode == acp.ResearchNative {
+		project := rq.cfg.Projects[rq.project.ID]
+		project.Research = newNativeResearchFixture(t, "unused")
+		rq.cfg.Projects[rq.project.ID] = project
+	}
+	return rq
+}
+
+func assertResearchSupervisionLostBeforePrepare(t *testing.T, mode acp.ResearchMode) {
+	t.Helper()
+	rq := setupResearchModeFixture(t, mode)
+	var isoCalls, launches atomic.Int32
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
+		isoCalls.Add(1)
+		return nil
+	}))
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error {
+		return acp.ErrResearchSupervisionUnavailable
+	}))
+	t.Cleanup(app.SetRunResearchACPForTest(func(context.Context, acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		launches.Add(1)
+		return acp.ResearchTurnResult{}, nil
+	}))
+
+	goal := rq.createBrief("Supervision unavailable before worktree prepare")
+	rq.enqueueResearch(goal.ID, 0)
+	stop := rq.startWorkers()
+	view := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if view.Research.ReasonCode != "isolation_unavailable" || view.Goal.CurrentVersion != 0 || launches.Load() != 0 || isoCalls.Load() != 0 {
+		t.Fatalf("mode %s: unexpected pre-prepare failure: %+v launches=%d isoCalls=%d", mode, view.Research, launches.Load(), isoCalls.Load())
+	}
+	worktreesRoot := filepath.Dir(rq.f.path) + ".worktrees"
+	for _, sub := range []string{".research", ".research-runtime"} {
+		if _, err := os.Lstat(filepath.Join(worktreesRoot, sub)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("mode %s: preflight created %s despite unavailable supervision: %v", mode, sub, err)
+		}
+	}
+}
+
+func assertResearchSupervisionLostBeforePrompt(t *testing.T, mode acp.ResearchMode) {
+	t.Helper()
+	rq := setupResearchModeFixture(t, mode)
+	var supCalls, isoCalls, beforePromptCalls, promptsSent atomic.Int32
+	var beforePromptErr error
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
+		isoCalls.Add(1)
+		return nil
+	}))
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error {
+		if supCalls.Add(1) == 1 {
+			return nil
+		}
+		return acp.ErrResearchSupervisionUnavailable
+	}))
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.BeforePrompt != nil {
+			beforePromptCalls.Add(1)
+			if err := turn.BeforePrompt("sess-sup-lost", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				beforePromptErr = err
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		promptsSent.Add(1)
+		return acp.ResearchTurnResult{Output: validProposalJSON("Must not prompt without supervision", "check")}, nil
+	}))
+
+	goal := rq.createBrief("Supervision lost right before BeforePrompt")
+	rq.enqueueResearch(goal.ID, 0)
+	stop := rq.startWorkers()
+	view := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(beforePromptErr, acp.ErrResearchSupervisionUnavailable) ||
+		beforePromptCalls.Load() != 1 || supCalls.Load() != 2 || promptsSent.Load() != 0 ||
+		view.Research.ReasonCode != "isolation_unavailable" || view.Goal.CurrentVersion != 0 {
+		t.Fatalf("mode %s: unexpected before-prompt failure: %+v err=%v sup=%d beforePrompt=%d prompts=%d",
+			mode, view.Research, beforePromptErr, supCalls.Load(), beforePromptCalls.Load(), promptsSent.Load())
+	}
+	wantIso := int32(0)
+	if mode == acp.ResearchLandlock {
+		wantIso = 1
+	}
+	if isoCalls.Load() != wantIso {
+		t.Fatalf("mode %s: isoCalls=%d, want %d", mode, isoCalls.Load(), wantIso)
+	}
+}
+
+func assertLandlockIsolationLostBeforePrompt(t *testing.T) {
+	t.Helper()
+	rq := setupResearchModeFixture(t, acp.ResearchLandlock)
+	var isoCalls, promptsSent atomic.Int32
+	var beforePromptErr error
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error {
+		if isoCalls.Add(1) == 1 {
+			return nil
+		}
+		return acp.ErrIsolationUnavailable
+	}))
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if turn.Mode != acp.ResearchLandlock {
+			return acp.ResearchTurnResult{}, errors.New("landlock mode unexpectedly changed")
+		}
+		if turn.BeforePrompt != nil {
+			if err := turn.BeforePrompt("sess-iso-lost", acp.SessionInfo{Adapter: ptr("codex")}); err != nil {
+				beforePromptErr = err
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		promptsSent.Add(1)
+		return acp.ResearchTurnResult{Output: validProposalJSON("Must not prompt without Landlock", "check")}, nil
+	}))
+
+	goal := rq.createBrief("Landlock isolation lost before BeforePrompt")
+	rq.enqueueResearch(goal.ID, 0)
+	stop := rq.startWorkers()
+	view := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(beforePromptErr, acp.ErrIsolationUnavailable) ||
+		isoCalls.Load() != 2 || promptsSent.Load() != 0 ||
+		view.Research.ReasonCode != "isolation_unavailable" || view.Goal.CurrentVersion != 0 {
+		t.Fatalf("unexpected landlock before-prompt failure: %+v err=%v iso=%d prompts=%d",
+			view.Research, beforePromptErr, isoCalls.Load(), promptsSent.Load())
+	}
+}
+
+// TestEpicResearchQueueSupervisionLossBeforePrepareAndBeforePrompt verifies
+// that losing process supervision fails both native and landlock attempts with
+// isolation_unavailable, zero model prompts, and no proposal — both before
+// worktree preparation and after the initial check right before BeforePrompt —
+// while landlock without isolation stays fail-closed without switching modes.
+func TestEpicResearchQueueSupervisionLossBeforePrepareAndBeforePrompt(t *testing.T) {
+	for _, mode := range []acp.ResearchMode{acp.ResearchLandlock, acp.ResearchNative} {
+		t.Run(string(mode)+"_supervision_lost_before_prepare", func(t *testing.T) {
+			assertResearchSupervisionLostBeforePrepare(t, mode)
+		})
+		t.Run(string(mode)+"_supervision_lost_before_prompt", func(t *testing.T) {
+			assertResearchSupervisionLostBeforePrompt(t, mode)
+		})
+	}
+	t.Run("landlock_isolation_lost_before_prompt_without_mode_switch", assertLandlockIsolationLostBeforePrompt)
+}
+
 // TestBackgroundOperationsDispatchAndClaimEnablement verifies that the generic
 // BackgroundOperations dispatcher rejects unknown/unregistered kinds, leaves
 // research unclaimed when no handler is registered, preserves core claim

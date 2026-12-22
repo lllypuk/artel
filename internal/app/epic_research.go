@@ -44,21 +44,16 @@ var (
 )
 
 func probeResearchMode(mode acp.ResearchMode) error {
-	switch mode {
-	case acp.ResearchNative:
-		return acp.ProbeResearchSupervision()
-	case acp.ResearchLandlock:
-		researchHooksMu.RLock()
-		probeFn := probeResearchIsolation
-		researchHooksMu.RUnlock()
-		return probeFn()
-	default:
-		return acp.ErrIsolationUnavailable
-	}
+	researchHooksMu.RLock()
+	supervisionFn := probeResearchSupervision
+	isolationFn := probeResearchIsolation
+	researchHooksMu.RUnlock()
+	return acp.ProbeResearchModeWith(mode, supervisionFn, isolationFn)
 }
 
 var (
 	researchHooksMu               sync.RWMutex
+	probeResearchSupervision      = acp.ProbeResearchSupervision
 	probeResearchIsolation        = acp.ProbeResearchIsolation
 	runResearchACP                = acp.RunResearch
 	afterResearchTurnBeforeVerify func(worktreePath string)
