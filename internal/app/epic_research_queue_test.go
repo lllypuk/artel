@@ -1435,3 +1435,93 @@ func TestEpicResearchQueueBeforePromptHonorsTurnDeadline(t *testing.T) {
 		t.Fatalf("expected setup->failed research_timeout without entering running/unknown, got %+v err=%v", view.Research, err)
 	}
 }
+
+func TestEpicResearchQueueSecondarySymlinkRetargetAndResearchPATH(t *testing.T) {
+	envBin, err := exec.LookPath("env")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("secondary_symlink_retarget_after_enqueue_fails_before_launch", func(t *testing.T) {
+		rq := newResearchQueueFixture(t, 30)
+		project := rq.cfg.Projects[rq.project.ID]
+		native := newNativeResearchFixture(t, "unused")
+		dir := t.TempDir()
+		cliV1 := filepath.Join(dir, "codex-v1")
+		cliV2 := filepath.Join(dir, "codex-v2")
+		for _, p := range []string{cliV1, cliV2} {
+			// #nosec G306 -- Synthetic executable fixture in temp directory.
+			if err := os.WriteFile(p, []byte("synthetic-codex"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cliLink := filepath.Join(dir, "codex-link")
+		if err := os.Symlink(cliV1, cliLink); err != nil {
+			t.Fatal(err)
+		}
+		native.Profile.Command = []string{envBin, "CODEX_PATH=" + cliLink, "/usr/bin/python3", "unused"}
+		project.Research = native
+		rq.cfg.Projects[rq.project.ID] = project
+
+		goal := rq.createBrief("Pin secondary symlink target at enqueue")
+		queued := rq.enqueueResearch(goal.ID, 0)
+
+		// Retarget CODEX_PATH symlink after enqueue without changing command[0] or config.
+		if err := os.Remove(cliLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(cliV2, cliLink); err != nil {
+			t.Fatal(err)
+		}
+
+		var launches atomic.Int32
+		t.Cleanup(app.SetRunResearchACPForTest(func(context.Context, acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+			launches.Add(1)
+			return acp.ResearchTurnResult{}, nil
+		}))
+		stop := rq.startWorkers()
+		view := rq.waitResearchState(goal.ID, domain.EpicResearchFailed)
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		if view.Research.AttemptID != queued.AttemptID || view.Research.ReasonCode != "research_policy_changed" ||
+			view.Goal.CurrentVersion != 0 || launches.Load() != 0 {
+			t.Fatalf("secondary symlink retarget reached adapter: %+v launches=%d", view.Research, launches.Load())
+		}
+	})
+
+	t.Run("landlock_research_uses_fixed_path_without_artelctl_dir", func(t *testing.T) {
+		rq := newResearchQueueFixture(t, 30)
+		ctlDir := t.TempDir()
+		ctlBin := filepath.Join(ctlDir, "artelctl")
+		customInterp := filepath.Join(ctlDir, "artel-only-interp")
+		for _, p := range []string{ctlBin, customInterp} {
+			// #nosec G306 -- Synthetic executable fixture in temp directory.
+			if err := os.WriteFile(p, []byte("synthetic-bin"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		shebangAdapter := filepath.Join(t.TempDir(), "adapter-using-artelctl-path")
+		// #nosec G306 -- Synthetic executable fixture in temp directory.
+		if err := os.WriteFile(shebangAdapter, []byte("#!/usr/bin/env artel-only-interp\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rq.cfg.Artelctl = ctlBin
+		project := rq.cfg.Projects[rq.project.ID]
+		project.Coordinator.Command = []string{shebangAdapter}
+		rq.cfg.Projects[rq.project.ID] = project
+
+		paths := local.Paths{DataDir: filepath.Dir(rq.f.path), TokenFile: rq.tokenFile}
+		readiness := app.NewProjectReadiness(rq.f.s, paths, "", true, rq.cfg)
+
+		// Ordinary project readiness succeeds because dirname(artelctl) is on role PATH.
+		rep, err := readiness.Check(t.Context(), rq.project.ID)
+		if err != nil || !rep.Ready || rep.Checks.ACP.Coordinator.Status != app.CheckPass {
+			t.Fatalf("expected ordinary role readiness to find interpreter via dirname(artelctl), got rep=%+v err=%v", rep.Checks.ACP, err)
+		}
+		// Research binding rejects because research uses researchFixedPATH without dirname(artelctl).
+		if _, err := readiness.ResearchBinding(rq.project.ID, rq.project.RootPath, rq.commonDir, ""); err == nil {
+			t.Fatal("expected research binding to reject interpreter available only in dirname(artelctl)")
+		}
+	})
+}

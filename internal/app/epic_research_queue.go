@@ -202,6 +202,7 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 		PinnedSHA:             claimed.BaseSHA,
 		Profile:               launch.profile,
 		Executable:            launch.executable,
+		Dependencies:          launch.dependencies,
 		Mode:                  acp.ResearchMode(launch.binding.Mode),
 		SandboxOption:         launch.sandbox,
 		Prompt:                prompt,

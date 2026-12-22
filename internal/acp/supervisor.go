@@ -63,6 +63,11 @@ type supervisedStatus struct {
 	Signaled bool `json:"signaled"`
 }
 
+type acpSupervisorPayload struct {
+	Command    []string `json:"command"`
+	Executable string   `json:"executable"`
+}
+
 type pipeReadResult struct {
 	data      []byte
 	truncated bool
@@ -124,11 +129,12 @@ func acpSupervisorEntrypoint() {
 	statusOut := os.NewFile(4, "turn status")
 	// Only the explicitly configured absolute executable is valid. Give the
 	// adapter the three ACP streams, keeping supervisor descriptors private.
-	var command []string
-	if json.NewDecoder(lifetime).Decode(&command) != nil || len(command) == 0 || !absolute(command[0]) {
+	var payload acpSupervisorPayload
+	if json.NewDecoder(lifetime).Decode(&payload) != nil || len(payload.Command) == 0 ||
+		!absolute(payload.Command[0]) || !absolute(payload.Executable) {
 		os.Exit(127)
 	}
-	adapter, err := os.StartProcess(command[0], command, &os.ProcAttr{
+	adapter, err := os.StartProcess(payload.Executable, payload.Command, &os.ProcAttr{
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 		Sys:   &unix.SysProcAttr{Setpgid: true},
 	})
@@ -308,7 +314,7 @@ func finalizeSupervisedTurn(obs *TurnObservation, result *error, cleaned bool, s
 	}
 }
 
-func runSupervised(ctx context.Context, t Turn) (obs TurnObservation, result error) {
+func runSupervised(ctx context.Context, t Turn, executable string) (obs TurnObservation, result error) {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return TurnObservation{FailureKind: FailureSpawn}, errWire
@@ -380,7 +386,11 @@ func runSupervised(ctx context.Context, t Turn) (obs TurnObservation, result err
 		}
 		finalizeSupervisedTurn(&obs, &result, cleaned, statusCh, ctx.Err())
 	}()
-	if err := json.NewEncoder(writer).Encode(t.Profile.Command); err != nil {
+	payload := acpSupervisorPayload{
+		Command:    t.Profile.Command,
+		Executable: executable,
+	}
+	if err := json.NewEncoder(writer).Encode(payload); err != nil {
 		return TurnObservation{FailureKind: FailureSpawn}, errWire
 	}
 	client := rpc{in: json.NewEncoder(in), out: bufio.NewScanner(out)}
