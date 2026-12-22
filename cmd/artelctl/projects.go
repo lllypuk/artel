@@ -413,7 +413,7 @@ func validateAttachExpectationCLIOptions(opts projectCLIOptions) error {
 	if opts.hasReviewMode && !domain.ValidReviewMode(domain.ReviewMode(opts.reviewMode)) {
 		return errors.New("invalid --review-mode (expected coordinator or revmux)")
 	}
-	if opts.expectedHead != "" && !domain.ValidGitRevisionHex(opts.expectedHead) {
+	if opts.expectedHead != "" && !domain.ValidGitRevision(opts.expectedHead) {
 		return errors.New("--expected-head must be a 40- or 64-character lowercase hex revision")
 	}
 	if opts.expectedRepoCommonDir != "" && (!validProjectPathArg(opts.expectedRepoCommonDir) || !filepath.IsAbs(opts.expectedRepoCommonDir) || filepath.Clean(opts.expectedRepoCommonDir) != opts.expectedRepoCommonDir) {
@@ -853,7 +853,7 @@ func validProjectAttachmentReceipt(r domain.ProjectAttachmentReceipt) bool {
 	return validProjectReceipt(r.Project) &&
 		r.Binding.ProjectID == r.Project.ID &&
 		domain.ValidateProjectACPBinding(r.Binding) == nil &&
-		domain.ValidGitRevisionHex(r.HeadRevision)
+		domain.ValidGitRevision(r.HeadRevision)
 }
 
 func validProjectSummary(p app.ProjectSummary) bool {
@@ -885,13 +885,6 @@ func validCheckStatus(s app.CheckStatus) bool {
 	}
 }
 
-func validOptionalProfileRef(ref *domain.ProfileRef) bool {
-	if ref == nil {
-		return true
-	}
-	return domain.ValidProfileName(ref.Name) && domain.ValidProfileVersion(ref.Version)
-}
-
 func validBindingSource(src app.BindingSource) bool {
 	switch src {
 	case "", app.BindingSourceNone, app.BindingSourceStatic, app.BindingSourceDurable, app.BindingSourceDurableInvalid:
@@ -908,11 +901,11 @@ func validProjectReadinessReport(expectedID string, report app.ProjectReadinessR
 	if !domain.ValidReviewMode(report.Configured.ReviewMode) || !validBindingSource(report.Configured.BindingSource) {
 		return false
 	}
-	if !validOptionalProfileRef(report.Configured.CoordinatorProfile) ||
-		!validOptionalProfileRef(report.Configured.DeveloperProfile) ||
-		!validOptionalProfileRef(report.Configured.ReviewProfile) ||
-		!validOptionalProfileRef(report.Configured.ResearchProfile) ||
-		!validOptionalProfileRef(report.Configured.DeliveryChecksProfile) {
+	if !domain.ValidOptionalProfileRef(report.Configured.CoordinatorProfile) ||
+		!domain.ValidOptionalProfileRef(report.Configured.DeveloperProfile) ||
+		!domain.ValidOptionalProfileRef(report.Configured.ReviewProfile) ||
+		!domain.ValidOptionalProfileRef(report.Configured.ResearchProfile) ||
+		!domain.ValidOptionalProfileRef(report.Configured.DeliveryChecksProfile) {
 		return false
 	}
 	if !validProjectReadinessChecks(report.Checks) {

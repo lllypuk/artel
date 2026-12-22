@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
@@ -311,18 +313,22 @@ func validateCheckWorkdirAndRevision(projectRoot, workdir, revision string) erro
 	return nil
 }
 
-func (r *TrustedDeliveryUnitCheckRunner) resolveTrustedGit() (string, error) {
-	if r.gitBin != "" {
-		return r.gitBin, nil
-	}
+func resolveTrustedGitBinary() (string, error) {
 	for dir := range strings.SplitSeq(deliveryCheckFixedPath, string(os.PathListSeparator)) {
 		candidate := filepath.Join(dir, "git")
 		info, err := os.Stat(candidate)
-		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 && unix.Faccessat(unix.AT_FDCWD, candidate, unix.X_OK, unix.AT_EACCESS) == nil {
 			return candidate, nil
 		}
 	}
 	return "", fmt.Errorf("%w: trusted git binary unavailable", ErrDeliveryCheckLaunch)
+}
+
+func (r *TrustedDeliveryUnitCheckRunner) resolveTrustedGit() (string, error) {
+	if r.gitBin != "" {
+		return r.gitBin, nil
+	}
+	return resolveTrustedGitBinary()
 }
 
 func boundedCheckTimeout(ctx context.Context, configured time.Duration) (time.Duration, error) {
@@ -664,7 +670,7 @@ func resolveVerifiedCheckExecutable(executable string, protected []string, commo
 		return "", err
 	}
 	info, err := os.Lstat(stableExec)
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 || unix.Faccessat(unix.AT_FDCWD, stableExec, unix.X_OK, unix.AT_EACCESS) != nil {
 		return "", fmt.Errorf("%w", ErrDeliveryCheckLaunch)
 	}
 	origInfo, err := os.Stat(executable)
@@ -674,9 +680,17 @@ func resolveVerifiedCheckExecutable(executable string, protected []string, commo
 	return stableExec, nil
 }
 
+func collectRepositoryBoundaryRoots(ctx context.Context, projectRoot, workdir, commonDir string) ([]string, error) {
+	gitBin, err := resolveTrustedGitBinary()
+	if err != nil {
+		return nil, err
+	}
+	return collectProtectedRepoRoots(ctx, gitBin, projectRoot, workdir, commonDir)
+}
+
 func collectProtectedRepoRoots(ctx context.Context, gitBin, projectRoot, workdir, commonDir string) ([]string, error) {
-	roots := []string{workdir, commonDir}
-	if filepath.Base(commonDir) == ".git" {
+	roots := nonEmptyPaths(workdir, commonDir)
+	if commonDir != "" && filepath.Base(commonDir) == ".git" {
 		if parent := filepath.Dir(commonDir); parent != "" && parent != "/" {
 			roots = append(roots, parent)
 		}
@@ -687,12 +701,38 @@ func collectProtectedRepoRoots(ctx context.Context, gitBin, projectRoot, workdir
 			roots = append(roots, resolved)
 		}
 	}
-	wtRoots, err := listCheckoutWorktreeRoots(ctx, gitBin, workdir)
-	if err != nil {
-		return nil, err
+	inspectDir := workdir
+	if inspectDir == "" {
+		inspectDir = projectRoot
 	}
-	roots = append(roots, wtRoots...)
-	return roots, nil
+	if inspectDir != "" {
+		wtRoots, err := listCheckoutWorktreeRoots(ctx, gitBin, inspectDir)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, wtRoots...)
+	}
+	return deduplicateCleanPaths(roots), nil
+}
+
+func deduplicateCleanPaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
 }
 
 func listCheckoutWorktreeRoots(ctx context.Context, gitBin, workdir string) ([]string, error) {

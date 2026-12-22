@@ -1,6 +1,11 @@
 package app
 
-import "context"
+import (
+	"context"
+	"time"
+
+	"github.com/lllypuk/artel/internal/worktree"
+)
 
 // SetServiceAfterCommitHookForTest installs a test-only callback invoked
 // strictly after an EditProject archive mutation commits in SQLite and before
@@ -46,5 +51,45 @@ func SetPoolSuperviseSyncHookForTest(beforeSync func(context.Context), onMissing
 		beforeSuperviseSyncFn = prevSync
 		onSlotProjectMissingFn = prevMissing
 		poolHooksMu.Unlock()
+	}
+}
+
+// SetPoolBeforeClaimAfterInspectHookForTest installs a test-only callback
+// invoked strictly after live pre-claim workspace inspection and fairness wait,
+// immediately before re-reading the runtime snapshot and claiming work.
+func SetPoolBeforeClaimAfterInspectHookForTest(fn func(ctx context.Context, projectID string)) func() {
+	poolHooksMu.Lock()
+	prev := beforeClaimAfterInspectFn
+	beforeClaimAfterInspectFn = fn
+	poolHooksMu.Unlock()
+	return func() {
+		poolHooksMu.Lock()
+		beforeClaimAfterInspectFn = prev
+		poolHooksMu.Unlock()
+	}
+}
+
+// SetRepoIdentityInspectorForTest overrides the Git repository identity
+// inspector and per-inspection timeout used by runtime refresh and live claim
+// checks so tests can simulate hung or counted Git inspections deterministically.
+func SetRepoIdentityInspectorForTest(
+	fn func(context.Context, string) (worktree.RepoIdentity, error),
+	timeout time.Duration,
+) func() {
+	repoInspectHookMu.Lock()
+	prevFn := inspectRepoIdentityFn
+	prevTimeout := repoInspectTimeout
+	if fn != nil {
+		inspectRepoIdentityFn = fn
+	}
+	if timeout > 0 {
+		repoInspectTimeout = timeout
+	}
+	repoInspectHookMu.Unlock()
+	return func() {
+		repoInspectHookMu.Lock()
+		inspectRepoIdentityFn = prevFn
+		repoInspectTimeout = prevTimeout
+		repoInspectHookMu.Unlock()
 	}
 }

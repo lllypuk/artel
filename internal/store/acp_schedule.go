@@ -125,7 +125,7 @@ func (s *Store) ListProjectOpenWorkspaces(
 	if archived != 0 {
 		return "", nil, nil, tx.Commit()
 	}
-	openWorkspaces, err = listProjectOpenWorkspacesTx(ctx, tx, projectID, supportedBackgroundOperationKinds(opts))
+	openWorkspaces, err = listProjectOpenWorkspacesTx(ctx, tx, projectID, supportedBackgroundOperationKinds(opts), s.acpNow().UnixMilli())
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -485,24 +485,37 @@ func listOpenOtherProjectWorkTx(
 	return items, rows.Err()
 }
 
-func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID string, supportedBgKinds []string) ([]string, error) {
+func listProjectOpenWorkspacesTx(ctx context.Context, tx *sql.Tx, projectID string, supportedBgKinds []string, nowMS int64) ([]string, error) {
 	bgKindsJSON, err := json.Marshal(supportedBgKinds)
 	if err != nil {
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT workspace FROM (
  SELECT q.workspace AS workspace
- FROM acp_request_queue q
- JOIN work_requests r ON r.id=q.request_id
+ FROM request_reviews rv
+ JOIN work_requests r ON r.id=rv.request_id
  JOIN projects p ON p.id=r.project_id
- WHERE p.id=? AND p.archived=0 AND json_extract(r.record,'$.state') IN ('todo','in_progress')
+ JOIN acp_request_queue q ON q.request_id=r.id
+ WHERE p.id=? AND p.archived=0
+  AND json_extract(r.record,'$.state')='in_progress'
+  AND rv.state='pending'
+  AND NOT EXISTS (SELECT 1 FROM acp_assignments blocked WHERE blocked.request_id=r.id AND blocked.phase='blocked')
+  AND `+requestEpicGoalApproved+`
+  AND `+requestNoActiveExecutor+`
+ UNION
+ SELECT q.workspace AS workspace
+ `+eligibleACP+`
+  AND a.phase='idle'
+  AND (a.setup_retry_after_ms IS NULL OR a.setup_retry_after_ms <= ?)
+  AND `+requestNoActiveExecutor+`
  UNION
  SELECT bo.workspace AS workspace
  FROM background_operations bo
  JOIN projects p ON p.id=bo.project_id
- WHERE p.id=? AND p.archived=0 AND bo.state='queued'
+ WHERE p.id=? AND p.archived=0
+  AND bo.state='queued'
   AND bo.kind IN (SELECT value FROM json_each(?))
-)`, projectID, projectID, string(bgKindsJSON))
+)`, projectID, projectID, nowMS, projectID, string(bgKindsJSON))
 	if err != nil {
 		return nil, err
 	}

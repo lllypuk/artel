@@ -653,3 +653,101 @@ func TestAttachProjectAndRequestUTF8ByteBoundaries(t *testing.T) {
 		t.Fatalf("created request goal length=%d want %d", len(workReq.Goal), len(exact16K))
 	}
 }
+
+func validateOpenAPISchemaValue(t *testing.T, schemaName string, rawJSON string) error {
+	t.Helper()
+	doc := contract(t)
+	s := doc.Components.Schemas[schemaName]
+	if s == nil || s.Value == nil {
+		t.Fatalf("missing OpenAPI schema %s", schemaName)
+	}
+	var val any
+	if err := json.Unmarshal([]byte(rawJSON), &val); err != nil {
+		t.Fatalf("unmarshal test JSON %s: %v", rawJSON, err)
+	}
+	return s.Value.VisitJSON(val)
+}
+
+func TestAttachProjectOpenAPISchemaMutualExclusivityAndProfileNamePattern(t *testing.T) {
+	doc := contract(t)
+	attachSchema := doc.Components.Schemas["AttachProjectRequest"]
+	if attachSchema == nil || attachSchema.Value == nil || len(attachSchema.Value.OneOf) != 2 {
+		t.Fatalf("expected AttachProjectRequest to define 2 mutually exclusive oneOf variants, got %+v", attachSchema)
+	}
+	newProjDesc := attachSchema.Value.OneOf[0].Value.Properties["description"]
+	if newProjDesc == nil || newProjDesc.Value == nil {
+		t.Fatal("missing description property on new-project AttachProjectRequest variant")
+	}
+	if newProjDesc.Value.Description == "" || newProjDesc.Value.Extensions["x-max-utf8-bytes"] != float64(16384) && newProjDesc.Value.Extensions["x-max-utf8-bytes"] != 16384 {
+		t.Fatalf("expected description with x-max-utf8-bytes=16384, got desc=%q ext=%#v", newProjDesc.Value.Description, newProjDesc.Value.Extensions["x-max-utf8-bytes"])
+	}
+
+	sampleID := uuid.NewV4().String()
+	validAttachPayloads := []struct {
+		name string
+		body string
+	}{
+		{"new_project", `{"name":"New","root_path":"/tmp/repo","description":"ok","coordinator":{"name":"coord.v1"},"developer":{"name":"dev_1"}}`},
+		{"existing_project", `{"project_id":"` + sampleID + `","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
+		{"existing_project_with_root", `{"project_id":"` + sampleID + `","root_path":"/tmp/repo","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
+	}
+	for _, tc := range validAttachPayloads {
+		if err := validateOpenAPISchemaValue(t, "AttachProjectRequest", tc.body); err != nil {
+			t.Fatalf("OpenAPI rejected valid AttachProjectRequest %s: %v", tc.name, err)
+		}
+	}
+
+	invalidAttachPayloads := []struct {
+		name string
+		body string
+	}{
+		{"both_project_id_and_name", `{"project_id":"` + sampleID + `","name":"Both","root_path":"/tmp/repo","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
+		{"existing_with_description", `{"project_id":"` + sampleID + `","description":"nope","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
+		{"neither_target", `{"coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
+		{"new_missing_root_path", `{"name":"NoRoot","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
+		{"new_missing_name", `{"root_path":"/tmp/repo","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`},
+		{"missing_coordinator", `{"name":"NoCoord","root_path":"/tmp/repo","developer":{"name":"dev"}}`},
+		{"missing_developer", `{"name":"NoDev","root_path":"/tmp/repo","coordinator":{"name":"coord"}}`},
+		{"dotdot_profile_name", `{"name":"BadProf","root_path":"/tmp/repo","coordinator":{"name":"bad..name"},"developer":{"name":"dev"}}`},
+	}
+	for _, tc := range invalidAttachPayloads {
+		if err := validateOpenAPISchemaValue(t, "AttachProjectRequest", tc.body); err == nil {
+			t.Fatalf("OpenAPI accepted invalid AttachProjectRequest %s: %s", tc.name, tc.body)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"a", true},
+		{"a.", true},
+		{"a.b", true},
+		{"codex-coord.v1_2", true},
+		{"a..b", false},
+		{"a..", false},
+		{"..a", false},
+		{"a...b", false},
+		{".a", false},
+		{"-a", false},
+	} {
+		err := validateOpenAPISchemaValue(t, "ProfileName", `"`+tc.name+`"`)
+		if (err == nil) != tc.want {
+			t.Fatalf("OpenAPI ProfileName(%q): valid=%v want %v (err=%v)", tc.name, err == nil, tc.want, err)
+		}
+		if domain.ValidProfileName(tc.name) != tc.want {
+			t.Fatalf("domain.ValidProfileName(%q): got %v want %v", tc.name, !tc.want, tc.want)
+		}
+	}
+
+	// Verify live HTTP handler rejects consecutive-dot profile names and conflicting target combinations with 400.
+	_, h, _, _, _ := setupAttachAPIFixture(t, true)
+	repo, _ := initTestGitRepo(t, true)
+	for _, body := range []string{
+		`{"name":"DotDot","root_path":"` + repo + `","coordinator":{"name":"bad..coord"},"developer":{"name":"dev"}}`,
+		`{"project_id":"` + sampleID + `","name":"Conflict","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`,
+		`{"project_id":"` + sampleID + `","description":"Conflict","coordinator":{"name":"coord"},"developer":{"name":"dev"}}`,
+	} {
+		request(t, h, "POST", "/v1/projects/attach", body, uuid.NewV4().String(), 400)
+	}
+}

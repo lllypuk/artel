@@ -472,8 +472,9 @@ type Turn struct {
 	RequestID, Participant, PreviousSession, Prompt string
 	BeforePrompt                                    func(sessionID string, info SessionInfo) error
 	// OnActivity runs on the ACP reader and must return without waiting on I/O.
-	OnActivity  func(domain.ACPActivity)
-	CleanupLock *os.File
+	OnActivity   func(domain.ACPActivity)
+	CleanupLock  *os.File
+	BlockedPaths []string
 }
 
 func (t Turn) environment() []string {
@@ -623,7 +624,7 @@ func Run(ctx context.Context, t Turn) (TurnObservation, error) {
 	if err != nil || !info.IsDir() {
 		return TurnObservation{FailureKind: FailurePreflight}, errors.New("configured profile home unavailable")
 	}
-	if _, err := VerifyRoleLaunch(t.Profile.Command, t.Artelctl); err != nil {
+	if _, err := VerifyRoleLaunchWithBlockedPaths(t.Profile.Command, t.Artelctl, t.BlockedPaths...); err != nil {
 		return TurnObservation{FailureKind: FailureSpawn}, fmt.Errorf("configured ACP command unavailable: %w", err)
 	}
 	return runSupervised(ctx, t)

@@ -148,6 +148,7 @@ type ResearchRequest struct {
 	SandboxOption         *acp.Option
 	Prompt                string
 	AllowedReadPaths      []string
+	BlockedLaunchPaths    []string
 	Timeout               time.Duration
 	MaxOutputBytes        int
 	BeforeLaunch          func() error
@@ -253,6 +254,7 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 		TempDir:              rt.tmpDir,
 		AllowedReadPaths:     slices.Clone(req.AllowedReadPaths),
 		DeniedPaths:          denied,
+		BlockedLaunchPaths:   slices.Clone(req.BlockedLaunchPaths),
 		Prompt:               buildResearchPrompt(wt.BaseRevision, req.Prompt),
 		MaxOutputBytes:       req.MaxOutputBytes,
 		BeforePrompt:         acpBeforePrompt,

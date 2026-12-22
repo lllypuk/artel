@@ -171,23 +171,13 @@ type ProjectReadinessReport struct {
 // ProjectReadiness inspects a registered project's local readiness against the
 // daemon's loaded configuration without launching adapters, revmux, or worktrees.
 type ProjectReadiness struct {
-	store         *store.Store
-	paths         local.Paths
-	instance      string
-	acpLoaded     bool
-	config        acp.Config
-	bindingIssues map[string][]acp.BindingIssue
-	manager       worktree.Manager
-	runtime       *ACPRuntime
-}
-
-// SetBindingIssues records sanitized startup binding verification failures for
-// projects whose durable ACP profile bindings could not be resolved.
-func (r *ProjectReadiness) SetBindingIssues(issues map[string][]acp.BindingIssue) {
-	if r == nil {
-		return
-	}
-	r.bindingIssues = acp.CloneBindingIssues(issues)
+	store     *store.Store
+	paths     local.Paths
+	instance  string
+	acpLoaded bool
+	config    acp.Config
+	manager   worktree.Manager
+	runtime   *ACPRuntime
 }
 
 // NewProjectReadiness constructs a read-only readiness checker using the same
@@ -254,8 +244,7 @@ func (r *ProjectReadiness) snapshot() *ACPRuntimeSnapshot {
 	return &ACPRuntimeSnapshot{
 		ACPLoaded: r.acpLoaded,
 		Resolved: acp.ResolvedConfig{
-			Config:        cfg,
-			BindingIssues: r.bindingIssues,
+			Config: cfg,
 		},
 		ForbiddenRoots:      forbidden,
 		ResearchDeniedPaths: ResearchPrivateDeniedPaths(r.paths, r.instance, cfg),
@@ -298,7 +287,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	}
 	wsInspect := manager.InspectProject(ctx, p.RootPath)
 	wsCheck := r.buildWorkspaceCheck(p.RootPath, wsInspect)
-	acpCheck := r.buildACPCheck(snap, p.ID, hasACPProj, acpProj, p.RootPath, wsInspect)
+	acpCheck := r.buildACPCheck(ctx, snap, p.ID, hasACPProj, acpProj, p.RootPath, wsInspect)
 	reviewCheck := r.buildReviewCheck(snap, summary.ReviewMode, hasACPProj, acpProj.Review, p.RootPath, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot)
 
 	ready := projectCheck.Status == CheckPass &&
@@ -420,18 +409,36 @@ func (r *ProjectReadiness) ResearchBinding(projectID, projectRoot, repoCommonDir
 }
 
 type researchLaunch struct {
-	binding      store.EpicResearchBinding
-	profile      acp.Profile
-	executable   string
-	dependencies []acp.LaunchDependency
-	sandbox      *acp.Option
+	binding            store.EpicResearchBinding
+	profile            acp.Profile
+	executable         string
+	dependencies       []acp.LaunchDependency
+	sandbox            *acp.Option
+	blockedLaunchPaths []string
 }
 
 func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir, worktreesRoot string) (researchLaunch, error) {
-	return r.researchLaunchWithSnapshot(r.snapshot(), projectID, projectRoot, repoCommonDir, worktreesRoot)
+	return r.researchLaunchWithSnapshot(context.Background(), r.snapshot(), projectID, projectRoot, repoCommonDir, worktreesRoot)
 }
 
-func (r *ProjectReadiness) researchLaunchWithSnapshot(snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir, worktreesRoot string) (researchLaunch, error) {
+func boundNativeResearchBlockedPaths(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir string) ([]string, error) {
+	if snap == nil {
+		return nil, nil
+	}
+	if _, bound := snap.Resolved.BoundProjects[projectID]; !bound {
+		return nil, nil
+	}
+	roots, err := collectRepositoryBoundaryRoots(ctx, projectRoot, "", repoCommonDir)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		return nil, domain.Conflict("bound project repository worktree roots could not be verified")
+	}
+	return roots, nil
+}
+
+func (r *ProjectReadiness) researchLaunchWithSnapshot(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir, worktreesRoot string) (researchLaunch, error) {
 	mode, err := researchModeInSnapshot(snap, projectID)
 	if err != nil {
 		return researchLaunch{}, err
@@ -453,8 +460,13 @@ func (r *ProjectReadiness) researchLaunchWithSnapshot(snap *ACPRuntimeSnapshot, 
 		Policy       [sha256.Size]byte
 	}{Mode: mode}
 	var resolved acp.ResolvedLaunch
+	var blockedLaunchPaths []string
 	if mode == acp.ResearchNative {
-		resolved, err = r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot)
+		blockedLaunchPaths, err = boundNativeResearchBlockedPaths(ctx, snap, projectID, projectRoot, repoCommonDir)
+		if err != nil {
+			return researchLaunch{}, err
+		}
+		resolved, err = r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot, blockedLaunchPaths...)
 		if err != nil {
 			return researchLaunch{}, err
 		}
@@ -481,25 +493,38 @@ func (r *ProjectReadiness) researchLaunchWithSnapshot(snap *ACPRuntimeSnapshot, 
 	}
 	sum := sha256.Sum256(data)
 	return researchLaunch{
-		binding:      store.EpicResearchBinding{Mode: string(mode), Fingerprint: hex.EncodeToString(sum[:])},
-		profile:      input.Profile,
-		executable:   resolved.Executable,
-		dependencies: resolved.Dependencies,
-		sandbox:      input.Sandbox,
+		binding:            store.EpicResearchBinding{Mode: string(mode), Fingerprint: hex.EncodeToString(sum[:])},
+		profile:            input.Profile,
+		executable:         resolved.Executable,
+		dependencies:       resolved.Dependencies,
+		sandbox:            input.Sandbox,
+		blockedLaunchPaths: blockedLaunchPaths,
 	}, nil
 }
 
 // CheckNativeResearchPaths verifies the declared HOME and command dependencies
 // without starting an adapter. Policy support is verified during the ACP session.
 func (r *ProjectReadiness) CheckNativeResearchPaths(projectID, projectRoot, repoCommonDir, worktreesRoot string) (string, error) {
-	resolved, err := r.checkNativeResearchLaunchWithSnapshot(r.snapshot(), projectID, projectRoot, repoCommonDir, worktreesRoot)
+	snap := r.snapshot()
+	blockedLaunchPaths, err := boundNativeResearchBlockedPaths(context.Background(), snap, projectID, projectRoot, repoCommonDir)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot, blockedLaunchPaths...)
 	return resolved.Executable, err
 }
 
-func (r *ProjectReadiness) checkNativeResearchLaunchWithSnapshot(snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir, worktreesRoot string) (acp.ResolvedLaunch, error) {
+func (r *ProjectReadiness) checkNativeResearchLaunchWithSnapshot(snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir, worktreesRoot string, blockedLaunchPaths ...string) (acp.ResolvedLaunch, error) {
 	proj, ok := loadedProjectFromSnapshot(snap, projectID)
 	if !ok || !proj.Research.ValidNative() {
 		return acp.ResolvedLaunch{}, domain.Conflict("trusted research profile is not configured; manual propose remains available")
+	}
+	return r.checkNativeResearchProfileWithSnapshot(snap, projectID, proj, projectRoot, repoCommonDir, worktreesRoot, blockedLaunchPaths...)
+}
+
+func (r *ProjectReadiness) checkNativeResearchProfileWithSnapshot(snap *ACPRuntimeSnapshot, projectID string, proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string, blockedLaunchPaths ...string) (acp.ResolvedLaunch, error) {
+	if !proj.Research.ValidNative() {
+		return acp.ResolvedLaunch{}, domain.Conflict("trusted research profile is incomplete")
 	}
 	profile := proj.Research.Profile
 	if worktreesRoot == "" && r.paths.DataDir != "" {
@@ -527,6 +552,7 @@ func (r *ProjectReadiness) checkNativeResearchLaunchWithSnapshot(snap *ACPRuntim
 		RepoCommonDir:        repoCommonDir,
 		ManagedWorktreesRoot: worktreesRoot,
 		DeniedPaths:          protected,
+		BlockedLaunchPaths:   blockedLaunchPaths,
 	})
 	if err != nil {
 		return acp.ResolvedLaunch{}, domain.Conflict(err.Error())
@@ -692,7 +718,7 @@ func (r *ProjectReadiness) buildWorkspaceCheck(projectRoot string, inspect workt
 	return check
 }
 
-func (r *ProjectReadiness) buildACPCheck(snap *ACPRuntimeSnapshot, projectID string, hasACPProj bool, proj acp.Project, projectRoot string, wsInspect worktree.ProjectInspection) ACPReadinessCheck {
+func (r *ProjectReadiness) buildACPCheck(ctx context.Context, snap *ACPRuntimeSnapshot, projectID string, hasACPProj bool, proj acp.Project, projectRoot string, wsInspect worktree.ProjectInspection) ACPReadinessCheck {
 	out := ACPReadinessCheck{
 		Required: true,
 		Artelctl: BasicCheck{Status: CheckNotChecked, Required: true, Issues: []ReadinessIssue{}},
@@ -733,6 +759,7 @@ func (r *ProjectReadiness) buildACPCheck(snap *ACPRuntimeSnapshot, projectID str
 		return out
 	}
 
+	var blockedPaths []string
 	if binding, bound := snap.Resolved.BoundProjects[projectID]; bound {
 		if binding.CanonicalRoot != "" && projectRoot != binding.CanonicalRoot {
 			appendUniqueIssue(&out.Issues, string(acp.BindingIssueRootMismatch), "stored project ACP binding root does not match registered project root")
@@ -744,11 +771,20 @@ func (r *ProjectReadiness) buildACPCheck(snap *ACPRuntimeSnapshot, projectID str
 			if binding.ObjectFormat != "" && wsInspect.ObjectFormat != "" && wsInspect.ObjectFormat != binding.ObjectFormat {
 				appendUniqueIssue(&out.Issues, string(acp.BindingIssueObjectFormatMismatch), "bound project Git object format does not match stored binding")
 			}
+			roots, rootErr := collectRepositoryBoundaryRoots(ctx, projectRoot, "", wsInspect.RepoCommonDir)
+			if rootErr != nil {
+				appendUniqueIssue(&out.Issues, "acp_repo_roots_unavailable", "bound project repository worktree roots could not be verified")
+				blockedPaths = nonEmptyPaths(projectRoot, wsInspect.RepoCommonDir)
+			} else {
+				blockedPaths = roots
+			}
+		} else {
+			blockedPaths = nonEmptyPaths(projectRoot, wsInspect.RepoCommonDir)
 		}
 	}
 
-	out.Coordinator = r.checkRoleProfile(snap, proj.Coordinator, projectRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot)
-	out.Developer = r.checkRoleProfile(snap, proj.Developer, projectRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot)
+	out.Coordinator = r.checkRoleProfileWithBlockedPaths(snap, proj.Coordinator, projectRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, blockedPaths...)
+	out.Developer = r.checkRoleProfileWithBlockedPaths(snap, proj.Developer, projectRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, blockedPaths...)
 	if out.Artelctl.Status == CheckPass && out.Coordinator.Status == CheckPass && out.Developer.Status == CheckPass && len(out.Issues) == 0 {
 		out.Status = CheckPass
 	} else {
@@ -766,10 +802,6 @@ func checkArtelctlExecutable(path string) BasicCheck {
 	}
 	check.Status = CheckPass
 	return check
-}
-
-func (r *ProjectReadiness) checkRoleProfile(snap *ACPRuntimeSnapshot, profile acp.Profile, projectRoot, repoCommonDir, worktreesRoot string) RoleReadinessCheck {
-	return r.checkRoleProfileWithBlockedPaths(snap, profile, projectRoot, repoCommonDir, worktreesRoot)
 }
 
 func (r *ProjectReadiness) checkRoleProfileWithBlockedPaths(snap *ACPRuntimeSnapshot, profile acp.Profile, projectRoot, repoCommonDir, worktreesRoot string, blockedPaths ...string) RoleReadinessCheck {

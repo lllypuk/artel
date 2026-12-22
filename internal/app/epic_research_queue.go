@@ -216,8 +216,11 @@ func (h *EpicResearchQueueHandler) Run(
 	} else if !valid {
 		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_policy_changed")
 	}
-	launch, err := h.checkResearchBinding(snap, claimed)
+	launch, err := h.checkResearchBinding(ctx, snap, claimed)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return h.finishNonSucceeded(ctx, claimed, domain.BackgroundOperationSetup, domain.BackgroundOperationFailed, "research_policy_changed")
 	}
 	promptCtx, err := h.Database.LoadEpicResearchPromptContext(ctx, claimed)
@@ -237,9 +240,9 @@ func (h *EpicResearchQueueHandler) Run(
 
 var errResearchPolicyChanged = errors.New("queued research policy changed; submit a new explicit attempt")
 
-func (h *EpicResearchQueueHandler) checkResearchBinding(snap *ACPRuntimeSnapshot, claimed *store.ClaimedEpicResearch) (researchLaunch, error) {
+func (h *EpicResearchQueueHandler) checkResearchBinding(ctx context.Context, snap *ACPRuntimeSnapshot, claimed *store.ClaimedEpicResearch) (researchLaunch, error) {
 	readiness := &ProjectReadiness{paths: h.Paths, instance: h.Instance, acpLoaded: snap.ACPLoaded, config: snap.Resolved.Config, runtime: h.Runtime}
-	launch, err := readiness.researchLaunchWithSnapshot(snap, claimed.ProjectID, claimed.ProjectRoot, claimed.RepoCommonDir, h.Paths.DataDir+".worktrees")
+	launch, err := readiness.researchLaunchWithSnapshot(ctx, snap, claimed.ProjectID, claimed.ProjectRoot, claimed.RepoCommonDir, h.Paths.DataDir+".worktrees")
 	if err != nil {
 		return launch, errResearchPolicyChanged
 	}
@@ -252,12 +255,12 @@ func (h *EpicResearchQueueHandler) checkResearchBinding(snap *ACPRuntimeSnapshot
 	return launch, nil
 }
 
-func (h *EpicResearchQueueHandler) verifyLaunchPolicy(claimed *store.ClaimedEpicResearch, expected store.EpicResearchBinding) error {
-	return h.verifyLaunchPolicyWithSnapshot(h.currentSnapshot(), claimed, expected)
+func (h *EpicResearchQueueHandler) verifyLaunchPolicy(ctx context.Context, claimed *store.ClaimedEpicResearch, expected store.EpicResearchBinding) error {
+	return h.verifyLaunchPolicyWithSnapshot(ctx, h.currentSnapshot(), claimed, expected)
 }
 
-func (h *EpicResearchQueueHandler) verifyLaunchPolicyWithSnapshot(snap *ACPRuntimeSnapshot, claimed *store.ClaimedEpicResearch, expected store.EpicResearchBinding) error {
-	launch, err := h.checkResearchBinding(snap, claimed)
+func (h *EpicResearchQueueHandler) verifyLaunchPolicyWithSnapshot(ctx context.Context, snap *ACPRuntimeSnapshot, claimed *store.ClaimedEpicResearch, expected store.EpicResearchBinding) error {
+	launch, err := h.checkResearchBinding(ctx, snap, claimed)
 	if err != nil || launch.binding != expected {
 		return errResearchPolicyChanged
 	}
@@ -306,6 +309,7 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 		Dependencies:          launch.dependencies,
 		Mode:                  acp.ResearchMode(launch.binding.Mode),
 		SandboxOption:         launch.sandbox,
+		BlockedLaunchPaths:    launch.blockedLaunchPaths,
 		Prompt:                prompt,
 		Timeout:               h.turnTimeout(snap),
 		MaxOutputBytes:        h.MaxOutputBytes,
@@ -314,7 +318,7 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 				admissionErr = err
 				return err
 			}
-			return h.verifyLaunchPolicy(claimed, launch.binding)
+			return h.verifyLaunchPolicy(ctx, claimed, launch.binding)
 		},
 		BeforePrompt: func(turnCtx context.Context, _ string, _ acp.SessionInfo) error {
 			if err := h.checkAdmission(); err != nil {
@@ -373,7 +377,7 @@ func (h *EpicResearchQueueHandler) beforePromptGate(turnCtx context.Context, wor
 	} else if !valid {
 		return errResearchPolicyChanged
 	}
-	if err := h.verifyLaunchPolicyWithSnapshot(snap, claimed, binding); err != nil {
+	if err := h.verifyLaunchPolicyWithSnapshot(turnCtx, snap, claimed, binding); err != nil {
 		return err
 	}
 	if err := h.checkAdmission(); err != nil {

@@ -414,7 +414,7 @@ func resolveAttachExistingProjectTx(ctx context.Context, tx *sql.Tx, in AttachPr
 // requests, reviews, or background operations to eliminate TOCTOU races that
 // could implicitly wake an old queue.
 func (s *Store) AttachProject(ctx context.Context, m Mutation, in AttachProjectInput) (Result, bool, error) {
-	if !domain.ValidGitRevisionHex(in.HeadRevision) {
+	if !domain.ValidGitRevision(in.HeadRevision) {
 		return Result{}, false, domain.Invalid("verified HEAD revision required")
 	}
 	binding := in.Binding

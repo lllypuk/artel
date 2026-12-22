@@ -164,23 +164,70 @@ func (svc *ProjectAttachmentService) checkDaemonAdmission() error {
 	return nil
 }
 
-func (svc *ProjectAttachmentService) refreshRuntime(ctx context.Context) error {
+func (svc *ProjectAttachmentService) refreshRuntime(ctx context.Context) (*ACPRuntimeSnapshot, error) {
 	if svc.runtime == nil {
-		return nil
+		return nil, nil
 	}
 	if svc.testHookBeforeRefresh != nil {
 		if err := svc.testHookBeforeRefresh(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := svc.checkDaemonAdmission(); err != nil {
+		return nil, err
+	}
+	snap, err := svc.runtime.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout)
+	if err != nil {
+		if svc.checkAdmission != nil && svc.checkAdmission() != nil {
+			return nil, &domain.Error{Code: "daemon_unavailable", Message: "daemon is shutting down"}
+		}
+		return nil, err
+	}
+	return snap, nil
+}
+
+func sameOptionalProfileRef(a, b *domain.ProfileRef) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func sameProjectACPBinding(a, b domain.ProjectACPBinding) bool {
+	return a.ProjectID == b.ProjectID &&
+		a.Version == b.Version &&
+		a.CanonicalRoot == b.CanonicalRoot &&
+		a.RepoCommonDir == b.RepoCommonDir &&
+		a.ObjectFormat == b.ObjectFormat &&
+		a.Coordinator == b.Coordinator &&
+		a.Developer == b.Developer &&
+		sameOptionalProfileRef(a.Review, b.Review) &&
+		sameOptionalProfileRef(a.Research, b.Research) &&
+		sameOptionalProfileRef(a.DeliveryChecks, b.DeliveryChecks) &&
+		a.MaxConcurrentRequests == b.MaxConcurrentRequests
+}
+
+func (svc *ProjectAttachmentService) refreshAndVerifyActiveBinding(ctx context.Context, res store.Result) error {
+	if svc.runtime == nil {
+		return nil
+	}
+	snap, err := svc.refreshRuntime(ctx)
+	if err != nil {
 		return err
 	}
-	if _, err := svc.runtime.RefreshAfterCommit(ctx, DefaultPostCommitRefreshTimeout); err != nil {
-		if svc.checkAdmission != nil && svc.checkAdmission() != nil {
-			return &domain.Error{Code: "daemon_unavailable", Message: "daemon is shutting down"}
-		}
-		return err
+	var receipt domain.ProjectAttachmentReceipt
+	if err := json.Unmarshal(res.Body, &receipt); err != nil {
+		return &domain.Error{Code: "daemon_unavailable", Message: "attached project binding activation could not be verified"}
+	}
+	if snap == nil || !snap.ACPLoaded {
+		return &domain.Error{Code: "daemon_unavailable", Message: "attached project binding is not active in published runtime snapshot; retry with the same Idempotency-Key"}
+	}
+	if _, ok := snap.Resolved.Config.Projects[receipt.Binding.ProjectID]; !ok {
+		return &domain.Error{Code: "daemon_unavailable", Message: "attached project binding is not active in published runtime snapshot; restore repository and retry with the same Idempotency-Key"}
+	}
+	activeBinding, ok := snap.Resolved.BoundProjects[receipt.Binding.ProjectID]
+	if !ok || !sameProjectACPBinding(activeBinding, receipt.Binding) {
+		return &domain.Error{Code: "daemon_unavailable", Message: "attached project binding is not active in published runtime snapshot; restore repository and retry with the same Idempotency-Key"}
 	}
 	return nil
 }
@@ -211,7 +258,7 @@ func (svc *ProjectAttachmentService) Attach(ctx context.Context, key, method, pa
 	if existing, found, err := svc.store.LookupMutationReceipt(ctx, m); err != nil {
 		return store.Result{}, err
 	} else if found {
-		if err := svc.refreshRuntime(ctx); err != nil {
+		if err := svc.refreshAndVerifyActiveBinding(ctx, existing); err != nil {
 			return store.Result{}, err
 		}
 		return existing, nil
@@ -239,7 +286,7 @@ func (svc *ProjectAttachmentService) Attach(ctx context.Context, key, method, pa
 			return store.Result{}, err
 		}
 	}
-	if err := svc.refreshRuntime(ctx); err != nil {
+	if err := svc.refreshAndVerifyActiveBinding(ctx, res); err != nil {
 		return store.Result{}, err
 	}
 	return res, nil
@@ -269,7 +316,7 @@ func (svc *ProjectAttachmentService) prepareAndVerifyAttach(
 	if len(issues) > 0 {
 		return store.AttachProjectInput{}, domain.Conflict(issues[0].Message)
 	}
-	if err := svc.verifyAttachLocalReadiness(snap, effectiveReviewMode, candidateProj, canonicalRoot, wsInspect); err != nil {
+	if err := svc.verifyAttachLocalReadiness(ctx, snap, effectiveReviewMode, candidateProj, canonicalRoot, wsInspect); err != nil {
 		return store.AttachProjectInput{}, err
 	}
 	return buildStoreAttachInput(normalized, effectiveReviewMode, binding, wsInspect.HeadRevision), nil
@@ -352,7 +399,7 @@ func validateAttachExpectationRequest(req AttachProjectRequest) error {
 	if req.ReviewMode != nil && !domain.ValidReviewMode(*req.ReviewMode) {
 		return domain.Invalid("invalid review_mode")
 	}
-	if req.ExpectedHead != "" && !domain.ValidGitRevisionHex(req.ExpectedHead) {
+	if req.ExpectedHead != "" && !domain.ValidGitRevision(req.ExpectedHead) {
 		return domain.Invalid("expected_head must be a 40- or 64-character lowercase hex revision")
 	}
 	if req.ExpectedRepoCommonDir != "" && !validCleanAbsolutePathArg(req.ExpectedRepoCommonDir) {
@@ -540,6 +587,7 @@ func (svc *ProjectAttachmentService) verifyAttachWorkspace(
 }
 
 func (svc *ProjectAttachmentService) verifyAttachLocalReadiness(
+	ctx context.Context,
 	snap *ACPRuntimeSnapshot,
 	effectiveReviewMode domain.ReviewMode,
 	proj acp.Project,
@@ -549,7 +597,13 @@ func (svc *ProjectAttachmentService) verifyAttachLocalReadiness(
 	if artelctlCheck := checkArtelctlExecutable(snap.BaseConfig.Artelctl); artelctlCheck.Status != CheckPass {
 		return domain.Conflict(firstIssueMessage(artelctlCheck.Issues, "configured artelctl executable is not ready"))
 	}
-	repoRoots := nonEmptyPaths(canonicalRoot, wsInspect.RepoCommonDir)
+	repoRoots, err := collectRepositoryBoundaryRoots(ctx, canonicalRoot, "", wsInspect.RepoCommonDir)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return err
+		}
+		return domain.Conflict("project repository worktree roots could not be verified")
+	}
 	if coordCheck := svc.readiness.checkRoleProfileWithBlockedPaths(snap, proj.Coordinator, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, repoRoots...); coordCheck.Status != CheckPass {
 		return domain.Conflict("coordinator profile not ready: " + firstIssueMessage(coordCheck.Issues, "profile check failed"))
 	}
@@ -563,12 +617,12 @@ func (svc *ProjectAttachmentService) verifyAttachLocalReadiness(
 		}
 	}
 	if proj.Research != nil {
-		if err := svc.verifyAttachResearchReadiness(snap, proj, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot); err != nil {
+		if err := svc.verifyAttachResearchReadiness(snap, proj, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, repoRoots); err != nil {
 			return err
 		}
 	}
 	if proj.DeliveryChecks != nil {
-		if err := verifyAttachDeliveryChecksReadiness(proj.DeliveryChecks, canonicalRoot, wsInspect.RepoCommonDir); err != nil {
+		if err := verifyAttachDeliveryChecksReadiness(proj.DeliveryChecks, repoRoots, wsInspect.RepoCommonDir); err != nil {
 			return err
 		}
 	}
@@ -579,45 +633,19 @@ func (svc *ProjectAttachmentService) verifyAttachResearchReadiness(
 	snap *ACPRuntimeSnapshot,
 	proj acp.Project,
 	canonicalRoot, repoCommonDir, worktreesRoot string,
+	repoRoots []string,
 ) error {
 	if err := svc.readiness.checkResearchProjectPathsWithSnapshot(snap, canonicalRoot, repoCommonDir); err != nil {
 		return err
 	}
 	switch proj.Research.EffectiveMode() {
 	case acp.ResearchNative:
-		if !proj.Research.ValidNative() {
-			return domain.Conflict("trusted research profile is incomplete")
-		}
-		profile := proj.Research.Profile
-		if worktreesRoot == "" && svc.dataDir() != "" {
-			worktreesRoot = svc.dataDir() + ".worktrees"
-		}
-		if local.ValidatePrivateDir(profile.Home) != nil ||
-			homeOverlapsDaemon(profile.Home, svc.dataDir(), svc.paths.TokenFile, worktreesRoot) ||
-			homeOverlapsProject(profile.Home, canonicalRoot, repoCommonDir) {
-			return domain.Conflict("trusted research HOME must be private and separate from project and daemon state")
-		}
-		otherConfig := configExcludingProjectResearch(snap.Resolved.Config, "", proj)
-		protected := ResearchPrivateDeniedPaths(svc.paths, svc.instance, otherConfig)
-		if err := checkNativeResearchHome(profile.Home, protected); err != nil {
-			return err
-		}
-		if err := checkNativeResearchHome(profile.Home, WorkspaceForbiddenRoots(svc.paths, svc.instance, otherConfig)); err != nil {
+		if _, err := svc.readiness.checkNativeResearchProfileWithSnapshot(snap, "", proj, canonicalRoot, repoCommonDir, worktreesRoot, repoRoots...); err != nil {
 			return err
 		}
 		policy, err := local.ReadSingleLinkPrivateFile(proj.Research.PolicyFile)
 		if err != nil || len(policy) == 0 {
 			return domain.Conflict("trusted research policy file is unavailable")
-		}
-		protected = append(protected, profile.Home)
-		if _, err := acp.ValidateResearchLaunch(profile.Command, acp.ResearchLaunchOptions{
-			Mode:                 acp.ResearchNative,
-			ProjectRoot:          canonicalRoot,
-			RepoCommonDir:        repoCommonDir,
-			ManagedWorktreesRoot: worktreesRoot,
-			DeniedPaths:          protected,
-		}); err != nil {
-			return domain.Conflict(err.Error())
 		}
 		return verifyAttachResearchHostProbe(acp.ResearchNative)
 	case acp.ResearchLandlock:
@@ -641,20 +669,17 @@ func verifyAttachResearchHostProbe(mode acp.ResearchMode) error {
 	return domain.Conflict("research isolation is unavailable on this host; attach without a research profile or use native mode")
 }
 
-func verifyAttachDeliveryChecksReadiness(cfg *acp.DeliveryChecksConfig, canonicalRoot, repoCommonDir string) error {
-	repoRoots := nonEmptyPaths(canonicalRoot, repoCommonDir)
+func verifyAttachDeliveryChecksReadiness(cfg *acp.DeliveryChecksConfig, protectedRoots []string, repoCommonDir string) error {
 	for _, chk := range cfg.Checks {
-		if len(chk.Command) == 0 {
-			return domain.Conflict("delivery check profile command is empty")
+		if !acp.ValidDeliveryCheckCommand(chk.Command) {
+			return domain.Conflict("delivery check profile command is invalid")
 		}
-		if code, msg := checkExecutable(chk.Command[0], "delivery_check"); code != "" {
-			return domain.Conflict(msg)
-		}
-		if overlapsAnyPath(chk.Command[0], repoRoots) {
-			return domain.Conflict("delivery check executable must not reside inside the attached repository")
-		}
-		if resolved, err := filepath.EvalSymlinks(chk.Command[0]); err == nil && overlapsAnyPath(resolved, repoRoots) {
-			return domain.Conflict("delivery check executable must not resolve inside the attached repository")
+		if _, err := resolveVerifiedCheckExecutable(chk.Command[0], protectedRoots, repoCommonDir); err != nil {
+			var domErr *domain.Error
+			if errors.As(err, &domErr) && domErr.Code == "conflict" {
+				return domErr
+			}
+			return domain.Conflict("configured delivery check executable is not ready or not executable")
 		}
 	}
 	return nil

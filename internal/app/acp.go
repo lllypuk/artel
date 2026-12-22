@@ -24,11 +24,12 @@ import (
 var (
 	runACP = acp.Run
 
-	turnBindingHookMu      sync.RWMutex
-	turnBindingCtxHookFn   func(ctx context.Context, projectID string) (context.Context, context.CancelFunc)
-	poolHooksMu            sync.RWMutex
-	beforeSuperviseSyncFn  func(ctx context.Context)
-	onSlotProjectMissingFn func(projectID string)
+	turnBindingHookMu         sync.RWMutex
+	turnBindingCtxHookFn      func(ctx context.Context, projectID string) (context.Context, context.CancelFunc)
+	poolHooksMu               sync.RWMutex
+	beforeSuperviseSyncFn     func(ctx context.Context)
+	onSlotProjectMissingFn    func(projectID string)
+	beforeClaimAfterInspectFn func(ctx context.Context, projectID string)
 )
 
 func callBeforeSuperviseSync(ctx context.Context) {
@@ -49,6 +50,15 @@ func callOnSlotProjectMissing(projectID string) {
 	}
 }
 
+func callBeforeClaimAfterInspect(ctx context.Context, projectID string) {
+	poolHooksMu.RLock()
+	fn := beforeClaimAfterInspectFn
+	poolHooksMu.RUnlock()
+	if fn != nil {
+		fn(ctx, projectID)
+	}
+}
+
 func turnBindingLookupContext(ctx context.Context, projectID string) (context.Context, context.CancelFunc) {
 	turnBindingHookMu.RLock()
 	fn := turnBindingCtxHookFn
@@ -64,12 +74,7 @@ type ACPWorkers struct {
 	// Runtime optionally supplies the shared immutable ACPRuntime snapshot
 	// manager so dynamic project composition updates apply live without
 	// restarting active projects or running global startup reconciliation.
-	Runtime *ACPRuntime
-	// Resolved optionally carries an already-verified startup binding
-	// resolution from ResolveACPConfig; when nil and Runtime is nil, Run
-	// resolves durable bindings from Database against Config before reconciling
-	// or dispatching.
-	Resolved             *acp.ResolvedConfig
+	Runtime              *ACPRuntime
 	Database             *store.Store
 	Paths                local.Paths
 	OwnerToken, Endpoint string
@@ -157,13 +162,9 @@ func (w *ACPWorkers) Run(ctx context.Context) error {
 	}
 	runtime := w.Runtime
 	if runtime == nil {
-		if w.Resolved != nil {
-			runtime = NewStaticACPRuntime(w.Paths, instance, true, w.Config, *w.Resolved, nil, nil)
-		} else {
-			runtime, err = NewACPRuntime(ctx, w.Database, w.Paths, instance, true, w.Config, w.CheckAdmission)
-			if err != nil {
-				return err
-			}
+		runtime, err = NewACPRuntime(ctx, w.Database, w.Paths, instance, true, w.Config, w.CheckAdmission)
+		if err != nil {
+			return err
 		}
 	}
 	runner := *w
@@ -631,7 +632,7 @@ func inspectRepoPathCached(ctx context.Context, path string, cache map[string]st
 	if existing, ok := cache[path]; ok {
 		return existing, nil
 	}
-	repo, repoErr := worktree.InspectRepoIdentity(ctx, path)
+	repo, repoErr := inspectRepoIdentityBounded(ctx, path)
 	if repoErr != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -640,6 +641,20 @@ func inspectRepoPathCached(ctx context.Context, path string, cache map[string]st
 	}
 	cache[path] = repo.CommonDir
 	return repo.CommonDir, nil
+}
+
+func mergeWorkspaceRepoDirs(opts *store.ProjectWorkClaimOptions, verifiedByWS map[string]string) {
+	if opts == nil || len(verifiedByWS) == 0 {
+		return
+	}
+	if opts.WorkspaceRepoDirs == nil {
+		opts.WorkspaceRepoDirs = make(map[string]string, len(verifiedByWS))
+	}
+	for ws, commonDir := range verifiedByWS {
+		if ws != "" && commonDir != "" {
+			opts.WorkspaceRepoDirs[ws] = commonDir
+		}
+	}
 }
 
 func inspectLiveWorkspaces(
@@ -710,7 +725,12 @@ func (p *acpWorkerPool) resolveLiveRepoDirsForClaim(
 			}
 		}
 	}
-	return snap, verifiedByWS, true, nil
+	for ws, dir := range verifiedByWS {
+		if ws != "" && dir != "" && wsUpdates[ws] == "" {
+			wsUpdates[ws] = dir
+		}
+	}
+	return snap, wsUpdates, true, nil
 }
 
 func waitForSlotWork(ctx context.Context, stopClaim, wake <-chan struct{}, tick <-chan time.Time) bool {
@@ -767,6 +787,46 @@ func (p *acpWorkerPool) waitLoadedProjectSnapshot(ctx context.Context, stopClaim
 	}
 }
 
+func (p *acpWorkerPool) claimAndRunSlotWork(
+	ctx context.Context,
+	entry *projectWorkerEntry,
+	stopClaim <-chan struct{},
+	snap *ACPRuntimeSnapshot,
+	verifiedByWS map[string]string,
+	fairEpoch uint64,
+	tick <-chan time.Time,
+) (keepRunning bool, fatalErr error) {
+	prevSnap := snap
+	snap = p.w.Runtime.Snapshot()
+	proj, ok := loadedProjectFromSnapshot(snap, entry.id)
+	if !ok {
+		p.markRepoClaimAttempt(entry, prevSnap, fairEpoch, false)
+		return true, nil
+	}
+	claimOpts := buildProjectClaimOptions(snap, proj, p.bg)
+	mergeWorkspaceRepoDirs(&claimOpts, verifiedByWS)
+	work, err := p.w.claimProjectWork(ctx, entry.id, claimOpts)
+	p.markRepoClaimAttempt(entry, snap, fairEpoch, err == nil && work != nil)
+	if err != nil {
+		return false, err
+	}
+	if work == nil {
+		return waitForSlotWork(ctx, stopClaim, entry.wake, tick), nil
+	}
+	signalSlotWake(entry.wake)
+	execErr := p.executeWork(ctx, snap, proj, work, work.RepoDir)
+	completedRepoDir := work.RepoDir
+	if completedRepoDir == "" {
+		completedRepoDir = verifiedByWS[claimedWorkWorkspace(work)]
+	}
+	p.finishRepoWork(entry, p.w.Runtime.Snapshot(), completedRepoDir)
+	if execErr != nil {
+		return false, execErr
+	}
+	signalSlotWake(entry.wake)
+	return true, nil
+}
+
 func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, stopClaim <-chan struct{}) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -795,43 +855,20 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 		if ctx.Err() != nil || channelClosed(stopClaim) {
 			return
 		}
-		prevSnap := snap
-		snap = p.w.Runtime.Snapshot()
-		proj, ok = loadedProjectFromSnapshot(snap, entry.id)
-		if !ok {
-			p.markRepoClaimAttempt(entry, prevSnap, fairEpoch, false)
-			continue
+		callBeforeClaimAfterInspect(ctx, entry.id)
+		if ctx.Err() != nil || channelClosed(stopClaim) {
+			return
 		}
-		claimOpts = buildProjectClaimOptions(snap, proj, p.bg)
-		work, err := p.w.claimProjectWork(ctx, entry.id, claimOpts)
-		p.markRepoClaimAttempt(entry, snap, fairEpoch, err == nil && work != nil)
-		if err != nil {
+		keepRunning, fatalErr := p.claimAndRunSlotWork(ctx, entry, stopClaim, snap, verifiedByWS, fairEpoch, ticker.C)
+		if fatalErr != nil {
 			if ctx.Err() == nil {
-				p.recordFatal(err)
+				p.recordFatal(fatalErr)
 			}
 			return
 		}
-		if work == nil {
-			if !waitForSlotWork(ctx, stopClaim, entry.wake, ticker.C) {
-				return
-			}
-			continue
-		}
-		signalSlotWake(entry.wake)
-		claimedRepoDir := verifiedByWS[claimedWorkWorkspace(work)]
-		execErr := p.executeWork(ctx, snap, proj, work, claimedRepoDir)
-		completedRepoDir := work.RepoDir
-		if completedRepoDir == "" {
-			completedRepoDir = claimedRepoDir
-		}
-		p.finishRepoWork(entry, p.w.Runtime.Snapshot(), completedRepoDir)
-		if execErr != nil {
-			if ctx.Err() == nil {
-				p.recordFatal(execErr)
-			}
+		if !keepRunning {
 			return
 		}
-		signalSlotWake(entry.wake)
 	}
 }
 
@@ -1149,8 +1186,26 @@ func (w *ACPWorkers) checkTurnProfilePreconditions(ctx context.Context, snap *AC
 	return nil, "", "", nil
 }
 
+func (w *ACPWorkers) updateVerifiedWorkspaceRepoDir(ctx context.Context, projectID, workspace, commonDir string) {
+	if w.Runtime == nil || commonDir == "" {
+		return
+	}
+	var projUpdates map[string]string
+	if projectID != "" && workspace != "" && w.Database != nil {
+		if projRow, found, err := w.Database.Project(ctx, projectID); err == nil && found && !projRow.Archived && projRow.RootPath == workspace {
+			projUpdates = map[string]string{projectID: commonDir}
+		}
+	}
+	var wsUpdates map[string]string
+	if workspace != "" {
+		wsUpdates = map[string]string{workspace: commonDir}
+	}
+	w.Runtime.UpdateLiveRepoDirs(projUpdates, wsUpdates)
+}
+
 func (w *ACPWorkers) verifyClaimedTurnRepo(ctx context.Context, a *store.ACPAssignment, claimedRepoDir string) (string, string, error) {
-	liveRepo, repoErr := worktree.InspectRepoIdentity(ctx, a.Workspace)
+	fn, _ := currentRepoInspector()
+	liveRepo, repoErr := fn(ctx, a.Workspace)
 	if repoErr != nil {
 		if errors.Is(repoErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return "ACP turn timed out during repository verification", acp.FailureTimeout, nil
@@ -1161,12 +1216,7 @@ func (w *ACPWorkers) verifyClaimedTurnRepo(ctx context.Context, a *store.ACPAssi
 		return SafeWorkspaceReason(repoErr), acp.FailurePreflight, nil
 	}
 	if claimedRepoDir == "" || liveRepo.CommonDir != claimedRepoDir {
-		if w.Runtime != nil {
-			w.Runtime.UpdateLiveRepoDirs(
-				map[string]string{a.ProjectID: liveRepo.CommonDir},
-				map[string]string{a.Workspace: liveRepo.CommonDir},
-			)
-		}
+		w.updateVerifiedWorkspaceRepoDir(ctx, a.ProjectID, a.Workspace, liveRepo.CommonDir)
 		return "", "", store.ErrACPNoLongerReady
 	}
 	return "", "", nil
@@ -1195,18 +1245,40 @@ func (w *ACPWorkers) prepareVerifiedTurnWorkspace(
 		return worktree.VerifiedWorkspace{}, "bound ACP profile or repository identity changed before dispatch", store.ACPTurnFinish{ProfileKey: key, FailureKind: acp.FailureConfig}, nil
 	}
 	if verified.Binding.RepoCommonDir != claimedRepoDir {
-		if w.Runtime != nil && verified.Binding.RepoCommonDir != "" {
-			w.Runtime.UpdateLiveRepoDirs(
-				map[string]string{a.ProjectID: verified.Binding.RepoCommonDir},
-				map[string]string{a.Workspace: verified.Binding.RepoCommonDir},
-			)
-		}
+		w.updateVerifiedWorkspaceRepoDir(ctx, a.ProjectID, a.Workspace, verified.Binding.RepoCommonDir)
 		return worktree.VerifiedWorkspace{}, "", store.ACPTurnFinish{}, store.ErrACPNoLongerReady
 	}
 	if !w.safeRoots(verified.Binding.WorktreePath, p.Home) {
 		return worktree.VerifiedWorkspace{}, "workspace or profile home unavailable, changed, or overlaps private daemon state", store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
 	}
 	return verified, "", store.ACPTurnFinish{}, nil
+}
+
+func (w *ACPWorkers) verifyBoundTurnLaunchPaths(
+	ctx context.Context,
+	instance string,
+	artelctl string,
+	p acp.Profile,
+	verified worktree.VerifiedWorkspace,
+) ([]string, string, string) {
+	blockedPaths, err := collectRepositoryBoundaryRoots(ctx, verified.Binding.ProjectRoot, verified.Binding.WorktreePath, verified.Binding.RepoCommonDir)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, "ACP turn timed out during repository verification", acp.FailureTimeout
+		}
+		if ctx.Err() != nil {
+			return nil, "", ""
+		}
+		return nil, "bound project repository worktree roots could not be verified", acp.FailureConfig
+	}
+	if overlapsAnyPath(w.grantDirectory(instance), blockedPaths) {
+		return nil, "assignment credential directory overlaps project repository", acp.FailureConfig
+	}
+	if _, launchErr := acp.VerifyRoleLaunchWithBlockedPaths(p.Command, artelctl, blockedPaths...); launchErr != nil {
+		_, msg := launchIssue(launchErr)
+		return nil, msg, acp.FailureConfig
+	}
+	return blockedPaths, "", ""
 }
 
 func (w *ACPWorkers) preflightTurn(
@@ -1219,48 +1291,58 @@ func (w *ACPWorkers) preflightTurn(
 	key string,
 	claimedRepoDir string,
 	workspaces *RequestWorkspaces,
-) (worktree.VerifiedWorkspace, *planningSkillTurn, string, store.ACPTurnFinish, error) {
+) (worktree.VerifiedWorkspace, *planningSkillTurn, []string, string, store.ACPTurnFinish, error) {
 	boundBinding, reason, failureKind, err := w.checkTurnProfilePreconditions(ctx, snap, a, p, key)
 	if err != nil {
-		return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, err
+		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, err
 	}
 	if ctx.Err() != nil && reason == "" {
-		return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, nil
 	}
 	if reason != "" {
-		return worktree.VerifiedWorkspace{}, nil, reason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, reason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
 	}
 	if reason := w.validateTurnPrerequisites(a, p, artelctl); reason != "" {
-		return worktree.VerifiedWorkspace{}, nil, reason, store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, reason, store.ACPTurnFinish{FailureKind: acp.FailurePreflight}, nil
 	}
 	if err := w.checkAdmission(); err != nil {
-		return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, err
+		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, err
 	}
 	if reason, failureKind, err := w.verifyClaimedTurnRepo(ctx, a, claimedRepoDir); err != nil {
-		return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, err
+		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, err
 	} else if ctx.Err() != nil && reason == "" {
-		return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, nil
 	} else if reason != "" {
-		return worktree.VerifiedWorkspace{}, nil, reason, store.ACPTurnFinish{FailureKind: failureKind}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, reason, store.ACPTurnFinish{FailureKind: failureKind}, nil
 	}
 	verified, reason, failObs, err := w.prepareVerifiedTurnWorkspace(ctx, a, p, key, boundBinding, claimedRepoDir, workspaces)
 	if err != nil || reason != "" || (ctx.Err() != nil && verified.Binding.WorktreePath == "") {
-		return worktree.VerifiedWorkspace{}, nil, reason, failObs, err
+		return worktree.VerifiedWorkspace{}, nil, nil, reason, failObs, err
+	}
+	var blockedPaths []string
+	if boundBinding != nil {
+		blockedPaths, reason, failureKind = w.verifyBoundTurnLaunchPaths(ctx, instance, artelctl, p, verified)
+		if reason != "" {
+			return worktree.VerifiedWorkspace{}, nil, nil, reason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
+		}
+		if ctx.Err() != nil {
+			return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, nil
+		}
 	}
 	planningSkill, blockReason, failureKind, cancelled := w.resolveTurnPlanningSkill(ctx, instance, a, verified.Binding, p.PlanningSkill)
 	if cancelled {
-		return worktree.VerifiedWorkspace{}, nil, "", store.ACPTurnFinish{}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, "", store.ACPTurnFinish{}, nil
 	}
 	if blockReason != "" {
-		return worktree.VerifiedWorkspace{}, nil, blockReason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
+		return worktree.VerifiedWorkspace{}, nil, nil, blockReason, store.ACPTurnFinish{ProfileKey: key, FailureKind: failureKind}, nil
 	}
-	return verified, planningSkill, "", store.ACPTurnFinish{}, nil
+	return verified, planningSkill, blockedPaths, "", store.ACPTurnFinish{}, nil
 }
 
 func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntimeSnapshot, a *store.ACPAssignment, p acp.Profile, claimedRepoDir string, lock *os.File, workspaces *RequestWorkspaces) (string, store.ACPTurnFinish, string, store.ACPTurnStart, error) {
 	artelctl := snap.Resolved.Config.Artelctl
 	key := p.Key(a.Workspace)
-	verified, planningSkill, reason, failObs, err := w.preflightTurn(ctx, instance, snap, artelctl, a, p, key, claimedRepoDir, workspaces)
+	verified, planningSkill, blockedPaths, reason, failObs, err := w.preflightTurn(ctx, instance, snap, artelctl, a, p, key, claimedRepoDir, workspaces)
 	if err != nil || reason != "" || (ctx.Err() != nil && verified.Binding.WorktreePath == "") {
 		return reason, failObs, key, store.ACPTurnStart{}, err
 	}
@@ -1277,7 +1359,7 @@ func (w *ACPWorkers) turn(ctx context.Context, instance string, snap *ACPRuntime
 	var observe func(domain.ACPActivity)
 	activityCtx, cancelActivity := context.WithCancel(ctx)
 	defer cancelActivity()
-	turn := acp.Turn{Profile: p, CleanupLock: lock, Workspace: verified.Binding.WorktreePath, Endpoint: w.Endpoint, Artelctl: artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: turnPreviousSession(a, key, planningSkill), Prompt: assignmentPromptWithPlanningSkill(a, artelctl, w.Endpoint, file, planningSkill),
+	turn := acp.Turn{Profile: p, CleanupLock: lock, BlockedPaths: blockedPaths, Workspace: verified.Binding.WorktreePath, Endpoint: w.Endpoint, Artelctl: artelctl, CredentialFile: file, RequestID: a.RequestID, Participant: a.Participant, PreviousSession: turnPreviousSession(a, key, planningSkill), Prompt: assignmentPromptWithPlanningSkill(a, artelctl, w.Endpoint, file, planningSkill),
 		BeforePrompt: func(s string, info acp.SessionInfo) error {
 			if err := w.checkAdmission(); err != nil {
 				persistErr = err

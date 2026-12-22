@@ -22,8 +22,9 @@ type ProjectProfileRefs struct {
 }
 
 // Version returns the canonical SHA-256 content digest for p.
-// Any change to command, home, model, level, options, or planning skill
-// produces a distinct version digest.
+// Empty options (nil and []) normalize identically to nil; any change to
+// command, home, model, level, non-empty options, or planning skill produces a
+// distinct version digest.
 func (p Profile) Version() string {
 	normalized := cloneProfile(p)
 	if len(normalized.Options) == 0 {
@@ -46,7 +47,8 @@ func (r ReviewConfig) Version() string {
 }
 
 // Version returns the canonical SHA-256 content digest for r after normalizing
-// the effective research mode.
+// the effective research mode and treating empty profile options (nil and [])
+// identically.
 func (r ResearchConfig) Version() string {
 	normalized := cloneResearchConfig(&r)
 	normalized.Mode = normalized.EffectiveMode()

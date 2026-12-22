@@ -942,3 +942,42 @@ func TestRunResearchLaunchDependenciesLandlockAndPinMismatch(t *testing.T) {
 		}
 	})
 }
+
+func TestRunResearchNativeBlockedLaunchPathsSeparateFromDeniedPaths(t *testing.T) {
+	envBin := requireSystemEnvBinary(t)
+	python, script := researchAdapterScript(t)
+	turn, _, home, _ := baseResearchTurn(t, "native-ok")
+	turn.Mode = ResearchNative
+	turn.HomeDir = home
+	turn.SandboxOption = &Option{ID: "mode", Value: "native-safe"}
+	if err := os.WriteFile(filepath.Join(home, "policy.toml"), []byte("synthetic"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	siblingDir := filepath.Join(t.TempDir(), "sibling-wt")
+	if err := os.MkdirAll(siblingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	siblingCodex := writeLaunchFixtureFile(t, filepath.Join(siblingDir, "codex"), "synthetic-codex", 0o700)
+	extCodex := writeLaunchFixtureFile(t, filepath.Join(t.TempDir(), "codex"), "synthetic-codex", 0o700)
+	// Passing Workspace/ProjectRoot/RepoCommonDir/siblingDir in BlockedLaunchPaths
+	// must NOT conflict with validateResearchPathBoundaries while blocking sibling dependencies.
+	turn.BlockedLaunchPaths = []string{turn.Workspace, turn.ProjectRoot, turn.RepoCommonDir, siblingDir}
+	turn.AllowedReadPaths = nil
+
+	turn.Profile.Command = []string{envBin, "CODEX_PATH=" + siblingCodex, python, script, "marker-if-spawned"}
+	ctxBad, cancelBad := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelBad()
+	resBad, errBad := RunResearch(ctxBad, turn)
+	if errBad == nil || resBad.Observation.FailureKind != FailurePreflight {
+		t.Fatalf("expected preflight rejection for native dependency in sibling BlockedLaunchPaths, got res=%+v err=%v", resBad, errBad)
+	}
+	assertLaunchError(t, errBad, "launch_path_blocked", siblingDir, siblingCodex)
+
+	turn.Profile.Command = []string{envBin, "CODEX_PATH=" + extCodex, python, script, "native-ok"}
+	ctxOK, cancelOK := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelOK()
+	resOK, errOK := RunResearch(ctxOK, turn)
+	if errOK != nil || resOK.Output == "" {
+		t.Fatalf("expected external native command to succeed with repo roots in BlockedLaunchPaths, got res=%+v err=%v", resOK, errOK)
+	}
+}

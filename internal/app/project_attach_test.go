@@ -1042,6 +1042,11 @@ func TestProjectAttachmentServiceResearchProbesGateRegistration(t *testing.T) {
 
 func assertAttachBlockedNoLeak(t *testing.T, s *store.Store, svc *app.ProjectAttachmentService, req app.AttachProjectRequest, wantProjects int, forbidden ...string) {
 	t.Helper()
+	assertAttachBlockedNoLeakCounts(t, s, svc, req, wantProjects, wantProjects, forbidden...)
+}
+
+func assertAttachBlockedNoLeakCounts(t *testing.T, s *store.Store, svc *app.ProjectAttachmentService, req app.AttachProjectRequest, wantProjects, wantBindings int, forbidden ...string) {
+	t.Helper()
 	key := uuid.NewV4().String()
 	_, err := svc.Attach(t.Context(), key, http.MethodPost, "/v1/projects/attach", req)
 	var domErr *domain.Error
@@ -1056,8 +1061,8 @@ func assertAttachBlockedNoLeak(t *testing.T, s *store.Store, svc *app.ProjectAtt
 	if list, err := s.ListProjects(t.Context()); err != nil || len(list) != wantProjects {
 		t.Fatalf("Attach(%s) leaked projects: got %d want %d err=%v", req.Name, len(list), wantProjects, err)
 	}
-	if bindings, err := s.ListProjectACPBindings(t.Context()); err != nil || len(bindings) != wantProjects {
-		t.Fatalf("Attach(%s) leaked bindings: got %d want %d err=%v", req.Name, len(bindings), wantProjects, err)
+	if bindings, err := s.ListProjectACPBindings(t.Context()); err != nil || len(bindings) != wantBindings {
+		t.Fatalf("Attach(%s) leaked bindings: got %d want %d err=%v", req.Name, len(bindings), wantBindings, err)
 	}
 	if _, found, err := s.LookupMutationReceipt(t.Context(), store.Mutation{
 		Key: key, Method: http.MethodPost, Path: "/v1/projects/attach", Hash: "unused",
@@ -1175,6 +1180,630 @@ func TestProjectAttachmentServiceRejectsInRepoSymlinksToExternalDependencies(t *
 	})
 	if rep, err := readiness.Check(t.Context(), receipt.Project.ID); err != nil || !rep.Ready {
 		t.Fatalf("expected clean external commands attach ready, got %+v err=%v", rep, err)
+	}
+	assertSentinelUntouched(t, marker)
+}
+
+func makeLinkedWorktreeRepo(t *testing.T, mainRepo, parentDir, name, branch string) string {
+	t.Helper()
+	wt := filepath.Join(parentDir, name)
+	runGitInDir(t, mainRepo, "worktree", "add", "-b", branch, wt)
+	resolved, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func writeTestFixtureFile(t *testing.T, path, content string, perm os.FileMode) string {
+	t.Helper()
+	// #nosec G306 -- Synthetic test-owned fixture inside private temp dir.
+	if err := os.WriteFile(path, []byte(content), perm); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func replaceSymlinkTarget(t *testing.T, linkPath, newTarget string) {
+	t.Helper()
+	if err := os.Remove(linkPath); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(newTarget, linkPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertNoGrantFileInDirs(t *testing.T, dirs ...string) {
+	t.Helper()
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			if !d.IsDir() && strings.HasSuffix(d.Name(), ".grant") {
+				t.Errorf("unexpected grant file found inside %s: %s", dir, path)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertReadinessBlockedNoLeak(t *testing.T, readiness *app.ProjectReadiness, projectID string, forbidden ...string) {
+	t.Helper()
+	rep, err := readiness.Check(t.Context(), projectID)
+	if err != nil || rep.Ready {
+		t.Fatalf("expected readiness failure for %s, got ready=%v err=%v", projectID, rep.Ready, err)
+	}
+	rawChecks, _ := json.Marshal(rep.Checks)
+	if !strings.Contains(string(rawChecks), "launch_path_blocked") {
+		t.Fatalf("expected launch_path_blocked in readiness checks, got %s", rawChecks)
+	}
+	for _, secret := range forbidden {
+		if secret != "" && strings.Contains(string(rawChecks), secret) {
+			t.Fatalf("readiness checks leaked path %q: %s", secret, rawChecks)
+		}
+	}
+}
+
+func TestBoundProjectPostAttachSymlinkRedirectAndLinkedWorktreeBoundaries(t *testing.T) {
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+	f := setup(t)
+
+	extDir := makePrivateDir(t, t.TempDir(), "post-attach-ext")
+	extArtelctl := writeTestFixtureFile(t, filepath.Join(extDir, "artelctl"), "#!/bin/sh\nexit 0\n", 0o700)
+	fakeNode := writeTestFixtureFile(t, filepath.Join(extDir, "node"), "synthetic-node", 0o700)
+	extAdapter := writeTestFixtureFile(t, filepath.Join(extDir, "adapter-bin"), "synthetic-adapter", 0o700)
+	extCodex := writeTestFixtureFile(t, filepath.Join(extDir, "codex-bin"), "synthetic-codex", 0o700)
+	extScript := writeTestFixtureFile(t, filepath.Join(extDir, "dev-script.mjs"), "console.log('ok')\n", 0o600)
+
+	// Mutable external symlinks referenced by the trusted catalog profiles.
+	coordAdapterLink := filepath.Join(extDir, "coord-adapter-link")
+	coordCodexLink := filepath.Join(extDir, "coord-codex-link")
+	devScriptLink := filepath.Join(extDir, "dev-script-link.mjs")
+	replaceSymlinkTarget(t, coordAdapterLink, extAdapter)
+	replaceSymlinkTarget(t, coordCodexLink, extCodex)
+	replaceSymlinkTarget(t, devScriptLink, extScript)
+
+	coordHome := makePrivateDir(t, extDir, "coord-home")
+	devHome := makePrivateDir(t, extDir, "dev-home")
+	staticHomeC := makePrivateDir(t, extDir, "static-coord-home")
+	staticHomeD := makePrivateDir(t, extDir, "static-dev-home")
+
+	reposDir := makePrivateDir(t, t.TempDir(), "post-attach-repos")
+	repoMain, shaMain := initCleanGitRepoDir(t, reposDir, "repo-main")
+	linkedWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "repo-linked", "wt-linked")
+	siblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "repo-sibling", "wt-sibling")
+	staticRepo, _ := initCleanGitRepoDir(t, reposDir, "repo-static-legacy")
+
+	// Files placed inside main checkout, sibling worktree, and static legacy repo.
+	inMainExec := writeTestFixtureFile(t, filepath.Join(repoMain, "in-main-adapter"), "main-bin", 0o700)
+	inSiblingExec := writeTestFixtureFile(t, filepath.Join(siblingWT, "in-sibling-adapter"), "sibling-bin", 0o700)
+	inLinkedScript := writeTestFixtureFile(t, filepath.Join(linkedWT, "in-linked-script.mjs"), "console.log('bad')\n", 0o600)
+	inStaticExec := writeTestFixtureFile(t, filepath.Join(staticRepo, "legacy-adapter"), "legacy-bin", 0o700)
+	staticProj := decode[domain.Project](t, f.run(app.Command{Action: app.CreateProject, Name: ptr("LegacyStatic"), RootPath: ptr(staticRepo)}))
+
+	cfg := acp.Config{
+		Artelctl:           extArtelctl,
+		TurnTimeoutSeconds: 30,
+		Profiles: map[string]acp.Profile{
+			"coord-links": {Command: []string{"/usr/bin/env", "CODEX_PATH=" + coordCodexLink, coordAdapterLink}, Home: coordHome, Model: "gpt-5.4"},
+			"dev-links":   {Command: []string{fakeNode, devScriptLink}, Home: devHome, Model: "gemini-neon"},
+			"coord-main":  {Command: []string{inMainExec}, Home: coordHome, Model: "gpt-5.4"},
+			"dev-sibling": {Command: []string{inSiblingExec}, Home: devHome, Model: "gemini-neon"},
+		},
+		Projects: map[string]acp.Project{
+			staticProj.ID: {
+				Coordinator: acp.Profile{Command: []string{inStaticExec}, Home: staticHomeC, Model: "gpt-5.4"},
+				Developer:   acp.Profile{Command: []string{inStaticExec}, Home: staticHomeD, Model: "gemini-neon"},
+			},
+		},
+	}
+
+	paths := local.Paths{DataDir: f.s.DataDir(), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rt)
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
+	svc := app.NewProjectAttachmentService(f.s, rt, readiness, paths, instance, nil)
+
+	// 1. Legacy/static project keeps its trusted profile working in readiness and dispatch.
+	if repStatic, err := readiness.Check(t.Context(), staticProj.ID); err != nil || !repStatic.Ready {
+		t.Fatalf("expected legacy static project ready, got %+v err=%v", repStatic, err)
+	}
+
+	// 2. Attaching linkedWT rejects executables residing in main checkout OR sibling worktree before write.
+	assertAttachBlockedNoLeakCounts(t, f.s, svc, app.AttachProjectRequest{
+		Name: "LinkedWithMainExec", RootPath: linkedWT, ExpectedHead: shaMain,
+		Coordinator: app.AttachProfileSelection{Name: "coord-main"}, Developer: app.AttachProfileSelection{Name: "dev-links"},
+	}, 1, 0, repoMain, linkedWT, siblingWT)
+	assertAttachBlockedNoLeakCounts(t, f.s, svc, app.AttachProjectRequest{
+		Name: "LinkedWithSiblingExec", RootPath: linkedWT, ExpectedHead: shaMain,
+		Coordinator: app.AttachProfileSelection{Name: "coord-links"}, Developer: app.AttachProfileSelection{Name: "dev-sibling"},
+	}, 1, 0, repoMain, linkedWT, siblingWT)
+
+	// 3. Attach linkedWT cleanly with external symlinked dependencies.
+	rec, _ := mustAttachProject(t, svc, "", app.AttachProjectRequest{
+		Name: "LinkedBound", RootPath: linkedWT, ExpectedHead: shaMain,
+		Coordinator: app.AttachProfileSelection{Name: "coord-links"}, Developer: app.AttachProfileSelection{Name: "dev-links"},
+	})
+	if rep, err := readiness.Check(t.Context(), rec.Project.ID); err != nil || !rep.Ready {
+		t.Fatalf("expected attached linkedWT ready, got %+v err=%v", rep, err)
+	}
+
+	// 4. Redirect coordinator CODEX_PATH symlink into main checkout WITHOUT changing profile ->
+	// readiness fails and real dispatch blocks with 0 launches and 0 grant files in repo/grantDir.
+	var launchedBad atomic.Int32
+	var staticRuns atomic.Int32
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		val, err := f.s.ReadRequest(ctx, store.RequestTarget{Actor: domain.RequestOwner, Action: "show", RequestID: turn.RequestID}, store.RequestQuery{})
+		if err != nil {
+			return acp.TurnObservation{}, err
+		}
+		if val.(domain.Request).ProjectID == staticProj.ID {
+			staticRuns.Add(1)
+			if err := turn.BeforePrompt("s-static", acp.SessionInfo{}); err != nil {
+				return acp.TurnObservation{}, err
+			}
+			return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "static ok")
+		}
+		if turn.Participant == domain.Coordinator {
+			if err := turn.BeforePrompt("s-coord", acp.SessionInfo{}); err != nil {
+				return acp.TurnObservation{}, err
+			}
+			// Coordinator starts request and creates a ready card so developer is dispatched next.
+			_, _ = f.s.MutateRequest(ctx, store.RequestTarget{RequestID: turn.RequestID, Actor: domain.Coordinator, Action: "start"}, uuid.NewV4().String(), store.RequestInput{})
+			_, err := f.s.MutateRequest(ctx, store.RequestTarget{RequestID: turn.RequestID, Actor: domain.Coordinator, Action: "add-card"}, uuid.NewV4().String(), store.RequestInput{Title: "Dev card"})
+			return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, err
+		}
+		launchedBad.Add(1)
+		return acp.TurnObservation{}, nil
+	}))
+
+	replaceSymlinkTarget(t, coordCodexLink, inMainExec)
+	assertReadinessBlockedNoLeak(t, readiness, rec.Project.ID, repoMain, linkedWT, siblingWT, extDir)
+	replaceSymlinkTarget(t, coordCodexLink, extCodex)
+	replaceSymlinkTarget(t, coordAdapterLink, inSiblingExec)
+	assertReadinessBlockedNoLeak(t, readiness, rec.Project.ID, repoMain, linkedWT, siblingWT, extDir)
+	replaceSymlinkTarget(t, coordAdapterLink, extAdapter)
+	replaceSymlinkTarget(t, coordCodexLink, inMainExec)
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	defer stop()
+
+	// Legacy static project still dispatches cleanly alongside bound checks.
+	reqStatic := decode[domain.Request](t, mustMutateReq(t, f.s, staticProj.ID, "Legacy static run")).ID
+	waitRequestTurnClosedUnblocked(t, f.s, reqStatic)
+	if staticRuns.Load() != 1 {
+		t.Fatalf("expected legacy static project to run once, got %d", staticRuns.Load())
+	}
+
+	// Bound coordinator turn fails closed pre-grant with FailureConfig and 0 launches.
+	reqCoordBad := decode[domain.Request](t, mustMutateReq(t, f.s, rec.Project.ID, "Redirected codex symlink")).ID
+	acpEventually(t, func() bool {
+		return turnClosedWithFailureKind(f.s, t.Context(), reqCoordBad, acp.FailureConfig)
+	})
+	assertNoGrantFileInDirs(t, repoMain, linkedWT, siblingWT, app.GrantDirectory(paths.DataDir, instance))
+
+	// 5. Restore coordinator symlink, redirect developer Node script symlink into linkedWT ->
+	// readiness fails, coordinator creates a card, and developer turn blocks pre-grant with 0 launches.
+	replaceSymlinkTarget(t, coordCodexLink, extCodex)
+	replaceSymlinkTarget(t, devScriptLink, inLinkedScript)
+	assertReadinessBlockedNoLeak(t, readiness, rec.Project.ID, repoMain, linkedWT, siblingWT, extDir)
+
+	reqDevBad := decode[domain.Request](t, mustMutateReq(t, f.s, rec.Project.ID, "Redirected dev node script")).ID
+	acpEventually(t, func() bool {
+		turns, err := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqDevBad})
+		if err != nil || len(turns) < 2 {
+			return false
+		}
+		devTurn := turns[len(turns)-1]
+		return devTurn.Participant != domain.Coordinator && devTurn.Status == "closed" && devTurn.Blocked &&
+			devTurn.FailureKind != nil && *devTurn.FailureKind == acp.FailureConfig
+	})
+	stop()
+
+	if launchedBad.Load() != 0 {
+		t.Fatalf("expected 0 developer launches after symlink redirect into repo, got %d", launchedBad.Load())
+	}
+	assertNoGrantFileInDirs(t, repoMain, linkedWT, siblingWT, app.GrantDirectory(paths.DataDir, instance))
+}
+
+func TestProjectAttachmentServiceDeliveryChecksVerificationBeforeWrite(t *testing.T) {
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+	f := setup(t)
+
+	extDir := makePrivateDir(t, t.TempDir(), "delivery-check-ext")
+	extArtelctl := writeTestFixtureFile(t, filepath.Join(extDir, "artelctl"), "#!/bin/sh\nexit 0\n", 0o700)
+	extAdapter := writeTestFixtureFile(t, filepath.Join(extDir, "adapter"), "#!/bin/sh\nexit 0\n", 0o700)
+	extCheck := writeTestFixtureFile(t, filepath.Join(extDir, "valid-check"), "#!/bin/sh\nexit 0\n", 0o700)
+	extCheckLink := filepath.Join(extDir, "valid-check-link")
+	replaceSymlinkTarget(t, extCheckLink, extCheck)
+	noOwnerExec := writeTestFixtureFile(t, filepath.Join(extDir, "no-owner-exec"), "#!/bin/sh\nexit 0\n", 0o055)
+	t.Cleanup(func() { _ = os.Chmod(noOwnerExec, 0o600) })
+
+	coordHome := makePrivateDir(t, extDir, "coord-home")
+	devHome := makePrivateDir(t, extDir, "dev-home")
+
+	reposDir := makePrivateDir(t, t.TempDir(), "delivery-check-repos")
+	repoMain, shaMain := initCleanGitRepoDir(t, reposDir, "dc-main")
+	linkedWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "dc-linked", "dc-linked-branch")
+	siblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "dc-sibling", "dc-sibling-branch")
+	repoClean, shaClean := initCleanGitRepoDir(t, reposDir, "dc-clean")
+
+	// Intermediate hop through repoMain back out to extCheck.
+	repoHop := filepath.Join(repoMain, "check-hop")
+	replaceSymlinkTarget(t, repoHop, extCheck)
+	extViaRepoHop := filepath.Join(extDir, "via-repo-hop")
+	replaceSymlinkTarget(t, extViaRepoHop, repoHop)
+
+	// Symlink to /proc/self/exe magic link.
+	extToMagicLink := filepath.Join(extDir, "to-magic-link")
+	replaceSymlinkTarget(t, extToMagicLink, "/proc/self/exe")
+
+	// Executables residing inside main checkout and sibling worktree.
+	inMainCheck := writeTestFixtureFile(t, filepath.Join(repoMain, "main-check"), "#!/bin/sh\nexit 0\n", 0o700)
+	inSiblingCheck := writeTestFixtureFile(t, filepath.Join(siblingWT, "sibling-check"), "#!/bin/sh\nexit 0\n", 0o700)
+
+	cfg := acp.Config{
+		Artelctl:           extArtelctl,
+		TurnTimeoutSeconds: 60,
+		Profiles: map[string]acp.Profile{
+			"coord": {Command: []string{extAdapter}, Home: coordHome, Model: "gpt-5.4"},
+			"dev":   {Command: []string{extAdapter}, Home: devHome, Model: "gemini-neon"},
+		},
+		DeliveryCheckProfiles: map[string]acp.DeliveryChecksConfig{
+			"chk-hop":      {Default: "unit", TimeoutSeconds: 30, Checks: map[string]acp.DeliveryCheck{"unit": {Command: []string{extViaRepoHop}}}},
+			"chk-magic":    {Default: "unit", TimeoutSeconds: 30, Checks: map[string]acp.DeliveryCheck{"unit": {Command: []string{extToMagicLink}}}},
+			"chk-main":     {Default: "unit", TimeoutSeconds: 30, Checks: map[string]acp.DeliveryCheck{"unit": {Command: []string{inMainCheck}}}},
+			"chk-sibling":  {Default: "unit", TimeoutSeconds: 30, Checks: map[string]acp.DeliveryCheck{"unit": {Command: []string{inSiblingCheck}}}},
+			"chk-noaccess": {Default: "unit", TimeoutSeconds: 30, Checks: map[string]acp.DeliveryCheck{"unit": {Command: []string{noOwnerExec}}}},
+			"chk-missing":  {Default: "unit", TimeoutSeconds: 30, Checks: map[string]acp.DeliveryCheck{"unit": {Command: []string{filepath.Join(extDir, "does-not-exist")}}}},
+			"chk-valid":    {Default: "unit", TimeoutSeconds: 30, Checks: map[string]acp.DeliveryCheck{"unit": {Command: []string{extCheck}}, "link": {Command: []string{extCheckLink}}}},
+		},
+	}
+
+	paths := local.Paths{DataDir: f.s.DataDir(), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rt)
+	svc := app.NewProjectAttachmentService(f.s, rt, readiness, paths, instance, nil)
+
+	for _, profileName := range []string{"chk-hop", "chk-magic", "chk-main", "chk-sibling", "chk-noaccess", "chk-missing"} {
+		assertAttachBlockedNoLeak(t, f.s, svc, app.AttachProjectRequest{
+			Name:           "Bad-" + profileName,
+			RootPath:       linkedWT,
+			ExpectedHead:   shaMain,
+			Coordinator:    app.AttachProfileSelection{Name: "coord"},
+			Developer:      app.AttachProfileSelection{Name: "dev"},
+			DeliveryChecks: &app.AttachProfileSelection{Name: profileName},
+		}, 0, extDir, repoMain, linkedWT, siblingWT)
+	}
+
+	// Valid external commands (direct executable and external symlink) attach cleanly.
+	rec, _ := mustAttachProject(t, svc, "", app.AttachProjectRequest{
+		Name:           "ValidDeliveryChecks",
+		RootPath:       repoClean,
+		ExpectedHead:   shaClean,
+		Coordinator:    app.AttachProfileSelection{Name: "coord"},
+		Developer:      app.AttachProfileSelection{Name: "dev"},
+		DeliveryChecks: &app.AttachProfileSelection{Name: "chk-valid"},
+	})
+	if rep, err := readiness.Check(t.Context(), rec.Project.ID); err != nil || !rep.Ready {
+		t.Fatalf("expected valid external delivery checks attach ready, got %+v err=%v", rep, err)
+	}
+}
+
+func assertAttachReturnsUnavailable(t *testing.T, svc *app.ProjectAttachmentService, key string, req app.AttachProjectRequest) {
+	t.Helper()
+	_, err := svc.Attach(t.Context(), key, http.MethodPost, "/v1/projects/attach", req)
+	var domErr *domain.Error
+	if !errors.As(err, &domErr) || domErr.Code != "daemon_unavailable" {
+		t.Fatalf("Attach(%s): expected retryable daemon_unavailable error, got %v", req.Name, err)
+	}
+}
+
+func TestProjectAttachmentServiceVerifiesActiveBindingAfterCommitAndRecoversOnRetry(t *testing.T) {
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+	f := setup(t)
+	cat, marker := makeSentinelCatalog(t)
+	paths := local.Paths{DataDir: f.s.DataDir(), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rt)
+	svc := app.NewProjectAttachmentService(f.s, rt, readiness, paths, instance, nil)
+
+	reposDir := makePrivateDir(t, t.TempDir(), "post-commit-activation")
+
+	// Case 1: New project checkout vanishes strictly between SQLite commit and activation.
+	repoVanish, shaVanish := initCleanGitRepoDir(t, reposDir, "vanish-repo")
+	vanishReq := app.AttachProjectRequest{
+		Name: "VanishBetweenCommitAndRefresh", RootPath: repoVanish, ExpectedHead: shaVanish,
+		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
+	}
+	keyVanish := uuid.NewV4().String()
+	app.SetAttachAfterCommitHookForTest(svc, func(context.Context) error {
+		return os.Rename(repoVanish, repoVanish+".away")
+	})
+	assertAttachReturnsUnavailable(t, svc, keyVanish, vanishReq)
+	app.SetAttachAfterCommitHookForTest(svc, nil)
+
+	// While checkout is still missing, exact replay STILL returns retryable error (no false 201),
+	// and a new key is rejected as conflict (no duplicate project or binding).
+	assertAttachReturnsUnavailable(t, svc, keyVanish, vanishReq)
+	if _, err := svc.Attach(t.Context(), uuid.NewV4().String(), http.MethodPost, "/v1/projects/attach", vanishReq); err == nil {
+		t.Fatal("expected new key while checkout missing to be rejected")
+	}
+
+	// Restore checkout -> exact same-key retry activates binding and returns saved 201 receipt without duplicates.
+	if err := os.Rename(repoVanish+".away", repoVanish); err != nil {
+		t.Fatal(err)
+	}
+	recVanish, rawVanish1 := mustAttachProject(t, svc, keyVanish, vanishReq)
+	_, rawVanish2 := mustAttachProject(t, svc, keyVanish, vanishReq)
+	if !recVanish.CreatedProject || string(rawVanish1) != string(rawVanish2) {
+		t.Fatalf("unexpected recovery receipt for vanished checkout: %+v", recVanish)
+	}
+	if _, active := rt.Snapshot().Resolved.BoundProjects[recVanish.Project.ID]; !active {
+		t.Fatalf("expected %s active in published snapshot after retry", recVanish.Project.ID)
+	}
+	if list, err := f.s.ListProjects(t.Context()); err != nil || len(list) != 1 {
+		t.Fatalf("expected 1 project after recovery retry, got %d err=%v", len(list), err)
+	}
+
+	// Case 2: Existing unbound project with finished historical work has its Git repo swapped
+	// between SQLite commit and activation -> retryable error, then clean recovery without waking old work.
+	repoSwap, shaSwap := initCleanGitRepoDir(t, reposDir, "swap-repo")
+	projHist := decode[domain.Project](t, f.run(app.Command{Action: app.CreateProject, Name: ptr("HistSwap"), RootPath: ptr(repoSwap)}))
+	seedDoneHistoricalRequest(t, f.s, projHist)
+	swapReq := app.AttachProjectRequest{
+		ProjectID: projHist.ID, RootPath: repoSwap, ExpectedHead: shaSwap,
+		Coordinator: app.AttachProfileSelection{Name: "coord"}, Developer: app.AttachProfileSelection{Name: "dev"},
+	}
+	keySwap := uuid.NewV4().String()
+	app.SetAttachAfterCommitHookForTest(svc, func(context.Context) error {
+		if err := os.Rename(repoSwap, repoSwap+".orig"); err != nil {
+			return err
+		}
+		initSHA256GitRepo(t, repoSwap)
+		return nil
+	})
+	assertAttachReturnsUnavailable(t, svc, keySwap, swapReq)
+	app.SetAttachAfterCommitHookForTest(svc, nil)
+
+	// Restore original repo and replay with the same key.
+	if err := os.RemoveAll(repoSwap); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(repoSwap+".orig", repoSwap); err != nil {
+		t.Fatal(err)
+	}
+	recSwap, _ := mustAttachProject(t, svc, keySwap, swapReq)
+	if recSwap.CreatedProject || recSwap.Project.ID != projHist.ID {
+		t.Fatalf("unexpected recovery receipt for swapped existing project: %+v", recSwap)
+	}
+	if _, active := rt.Snapshot().Resolved.BoundProjects[projHist.ID]; !active {
+		t.Fatalf("expected %s active in published snapshot after swap recovery retry", projHist.ID)
+	}
+	if bindings, err := f.s.ListProjectACPBindings(t.Context()); err != nil || len(bindings) != 2 {
+		t.Fatalf("expected 2 bindings total (vanish + swap), got %d err=%v", len(bindings), err)
+	}
+	if wakeClaim, err := f.s.ClaimACP(t.Context(), projHist.ID); err != nil || wakeClaim != nil {
+		t.Fatalf("unexpectedly woke historical finished request after swap recovery: claim=%+v err=%v", wakeClaim, err)
+	}
+	assertSentinelUntouched(t, marker)
+}
+
+func makeNativeResearchProfile(t *testing.T, baseDir, name string, cmd []string) acp.ResearchConfig {
+	t.Helper()
+	home := makePrivateDir(t, baseDir, name+"-home")
+	policy := filepath.Join(home, "policy.json")
+	if err := local.WritePrivateFile(policy, []byte(`{"sandbox":"read-only"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	return acp.ResearchConfig{
+		Mode:           acp.ResearchNative,
+		TrustedAdapter: true,
+		Profile:        &acp.Profile{Command: cmd, Home: home, Model: "gpt-5.4"},
+		SandboxOption:  &acp.Option{ID: "sandbox", Value: "read-only"},
+		PolicyFile:     policy,
+	}
+}
+
+func enqueueBoundNativeResearchGoal(t *testing.T, s *store.Store, readiness *app.ProjectReadiness, proj domain.Project, commonDir, sha, brief string) domain.EpicGoal {
+	t.Helper()
+	binding, err := readiness.ResearchBinding(proj.ID, proj.RootPath, commonDir, s.DataDir()+".worktrees")
+	if err != nil {
+		t.Fatalf("ResearchBinding(%s): %v", brief, err)
+	}
+	goalRes, err := s.RequestEpicGoal(t.Context(), domain.RequestOwner, uuid.NewV4().String(), store.RequestEpicGoalInput{
+		ProjectID: proj.ID, Brief: brief,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var goal domain.EpicGoal
+	if err := json.Unmarshal(goalRes.Body, &goal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnqueueEpicResearch(t.Context(), domain.RequestOwner, goal.ID, uuid.NewV4().String(), store.EnqueueEpicResearchInput{
+		ProjectID: proj.ID, ExpectedVersion: 0, ProjectRoot: proj.RootPath,
+		RepoCommonDir: commonDir, BaseSHA: sha, Binding: binding,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return goal
+}
+
+func TestBoundProjectNativeResearchWorktreeBoundariesAttachAndPreLaunch(t *testing.T) {
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+	f := setup(t)
+
+	extDir := makePrivateDir(t, t.TempDir(), "native-res-ext")
+	marker := filepath.Join(extDir, "sentinel.log")
+	extArtelctl := writeTestFixtureFile(t, filepath.Join(extDir, "artelctl"), "#!/bin/sh\necho invoked >> '"+marker+"'\nexit 0\n", 0o700)
+	extAdapter := writeTestFixtureFile(t, filepath.Join(extDir, "adapter"), "#!/bin/sh\necho invoked >> '"+marker+"'\nexit 0\n", 0o700)
+	fakeNode := writeTestFixtureFile(t, filepath.Join(extDir, "node"), "synthetic-node-bin", 0o700)
+	extResScript := writeTestFixtureFile(t, filepath.Join(extDir, "res-script.mjs"), "console.log('ok')\n", 0o600)
+	resScriptLink := filepath.Join(extDir, "res-script-link.mjs")
+	replaceSymlinkTarget(t, resScriptLink, extResScript)
+
+	coordHome := makePrivateDir(t, extDir, "coord-home")
+	devHome := makePrivateDir(t, extDir, "dev-home")
+
+	reposDir := makePrivateDir(t, t.TempDir(), "native-res-repos")
+	repoMain, shaMain := initCleanGitRepoDir(t, reposDir, "nr-main")
+	commonDir := filepath.Join(repoMain, ".git")
+	linkedWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "nr-linked", "nr-linked-branch")
+	siblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "nr-sibling", "nr-sibling-branch")
+
+	inMainExec := writeTestFixtureFile(t, filepath.Join(repoMain, "main-res-bin"), "main-bin", 0o700)
+	inSiblingScript := writeTestFixtureFile(t, filepath.Join(siblingWT, "sibling-res.mjs"), "console.log('bad')\n", 0o600)
+	siblingHop := filepath.Join(siblingWT, "res-hop.mjs")
+	replaceSymlinkTarget(t, siblingHop, extResScript)
+	extViaSiblingHop := filepath.Join(extDir, "via-sibling-hop.mjs")
+	replaceSymlinkTarget(t, extViaSiblingHop, siblingHop)
+
+	cfg := acp.Config{
+		Artelctl:           extArtelctl,
+		TurnTimeoutSeconds: 60,
+		Profiles: map[string]acp.Profile{
+			"coord": {Command: []string{extAdapter}, Home: coordHome, Model: "gpt-5.4"},
+			"dev":   {Command: []string{extAdapter}, Home: devHome, Model: "gemini-neon"},
+		},
+		ResearchProfiles: map[string]acp.ResearchConfig{
+			"res-in-main":     makeNativeResearchProfile(t, extDir, "res-in-main", []string{inMainExec}),
+			"res-in-sibling":  makeNativeResearchProfile(t, extDir, "res-in-sibling", []string{fakeNode, inSiblingScript}),
+			"res-via-sibling": makeNativeResearchProfile(t, extDir, "res-via-sibling", []string{fakeNode, extViaSiblingHop}),
+			"res-ext-link":    makeNativeResearchProfile(t, extDir, "res-ext-link", []string{fakeNode, resScriptLink}),
+		},
+	}
+
+	paths := local.Paths{DataDir: f.s.DataDir(), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rt)
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
+	svc := app.NewProjectAttachmentService(f.s, rt, readiness, paths, instance, nil)
+
+	// 1. Pre-write attach from linkedWT rejects native research dependencies in main checkout,
+	// sibling worktree, or symlink hopping through sibling worktree with 0 writes and 0 path leaks.
+	for _, resName := range []string{"res-in-main", "res-in-sibling", "res-via-sibling"} {
+		assertAttachBlockedNoLeak(t, f.s, svc, app.AttachProjectRequest{
+			Name:         "Bad-" + resName,
+			RootPath:     linkedWT,
+			ExpectedHead: shaMain,
+			Coordinator:  app.AttachProfileSelection{Name: "coord"},
+			Developer:    app.AttachProfileSelection{Name: "dev"},
+			Research:     &app.AttachProfileSelection{Name: resName},
+		}, 0, extDir, repoMain, linkedWT, siblingWT)
+	}
+
+	// 2. Valid external native research profile attaches cleanly and passes readiness.
+	rec, _ := mustAttachProject(t, svc, "", app.AttachProjectRequest{
+		Name:         "LinkedNativeOK",
+		RootPath:     linkedWT,
+		ExpectedHead: shaMain,
+		Coordinator:  app.AttachProfileSelection{Name: "coord"},
+		Developer:    app.AttachProfileSelection{Name: "dev"},
+		Research:     &app.AttachProfileSelection{Name: "res-ext-link"},
+	})
+	if rep, err := readiness.Check(t.Context(), rec.Project.ID); err != nil || !rep.Ready {
+		t.Fatalf("expected attached linkedWT with external native research ready, got %+v err=%v", rep, err)
+	}
+
+	// 3. Enqueue research while external symlink is valid, then add a new sibling worktree after attach
+	// and redirect the external symlink into it without changing the catalog profile.
+	goalBlocked := enqueueBoundNativeResearchGoal(t, f.s, readiness, rec.Project, commonDir, shaMain, "Blocked after post-attach symlink redirect")
+	lateSiblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "nr-late-sibling", "nr-late-branch")
+	inLateSiblingScript := writeTestFixtureFile(t, filepath.Join(lateSiblingWT, "late-res.mjs"), "console.log('bad')\n", 0o600)
+	replaceSymlinkTarget(t, resScriptLink, inLateSiblingScript)
+
+	if _, err := readiness.ResearchBinding(rec.Project.ID, rec.Project.RootPath, commonDir, paths.DataDir+".worktrees"); err == nil {
+		t.Fatal("expected ResearchBinding to reject redirected native research symlink into late sibling worktree")
+	}
+
+	var researchCalls atomic.Int32
+	var seenBlockedRoots atomic.Bool
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		researchCalls.Add(1)
+		for _, p := range turn.BlockedLaunchPaths {
+			if p == lateSiblingWT {
+				seenBlockedRoots.Store(true)
+			}
+		}
+		return acp.ResearchTurnResult{Observation: acp.TurnObservation{FailureKind: acp.FailureRPCError}}, errors.New("synthetic research stop")
+	}))
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "ordinary work ok")
+	}))
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	defer stop()
+
+	// Ordinary ACP work on the same project continues while redirected native research fails closed pre-launch.
+	ordReq := decode[domain.Request](t, mustMutateReq(t, f.s, rec.Project.ID, "Ordinary work alongside blocked research")).ID
+	acpEventually(t, func() bool {
+		return researchFailedWithReason(f.s, t.Context(), rec.Project.ID, goalBlocked.ID, "research_policy_changed")
+	})
+	waitRequestTurnClosedUnblocked(t, f.s, ordReq)
+	if researchCalls.Load() != 0 {
+		t.Fatalf("expected 0 research adapter launches while symlink pointed into late sibling worktree, got %d", researchCalls.Load())
+	}
+
+	// 4. Restore symlink to valid external script -> new native research attempt passes pre-launch
+	// with live sibling worktree roots in BlockedLaunchPaths and reaches RunResearch cleanly.
+	replaceSymlinkTarget(t, resScriptLink, extResScript)
+	goalOK := enqueueBoundNativeResearchGoal(t, f.s, readiness, rec.Project, commonDir, shaMain, "Valid external native research")
+	acpEventually(t, func() bool {
+		return researchFailedWithReason(f.s, t.Context(), rec.Project.ID, goalOK.ID, "research_execution_failed")
+	})
+	stop()
+
+	if researchCalls.Load() != 1 || !seenBlockedRoots.Load() {
+		t.Fatalf("expected restored external native research to launch once with live BlockedLaunchPaths, calls=%d seenLateSibling=%v",
+			researchCalls.Load(), seenBlockedRoots.Load())
 	}
 	assertSentinelUntouched(t, marker)
 }

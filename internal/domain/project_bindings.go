@@ -52,21 +52,6 @@ type ProjectAttachmentReceipt struct {
 	CreatedProject bool              `json:"created_project"`
 }
 
-// ValidGitRevisionHex reports whether rev is a canonical lowercase 40-hex (SHA-1)
-// or 64-hex (SHA-256) Git object digest.
-func ValidGitRevisionHex(rev string) bool {
-	if len(rev) != 40 && len(rev) != 64 {
-		return false
-	}
-	for i := range len(rev) {
-		b := rev[i]
-		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 // ValidProfileName reports whether name is a safe owner-chosen catalog
 // identifier (ASCII alnum start, only [a-zA-Z0-9._-], no "..", 1..64 bytes).
 func ValidProfileName(name string) bool {

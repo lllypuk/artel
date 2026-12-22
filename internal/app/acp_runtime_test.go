@@ -20,6 +20,7 @@ import (
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/revmuxrun"
 	"github.com/lllypuk/artel/internal/store"
+	"github.com/lllypuk/artel/internal/worktree"
 )
 
 type runtimeTestCatalog struct {
@@ -1731,11 +1732,12 @@ func TestACPWorkersSlotResumesWhenSuperviseSkipsIntermediateAbsentSnapshot(t *te
 	}))
 
 	entered := make(chan string, 8)
+	firstTurnInBarrier := make(chan string, 1)
 	releaseP1 := make(chan struct{})
 	var inFlight, maxInFlight atomic.Int32
 	var runsMu sync.Mutex
 	runs := make(map[string]int)
-	var reqP1ID atomic.Pointer[string]
+	var blockFirstTurn atomic.Bool
 	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
 		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
 			return acp.TurnObservation{}, err
@@ -1746,7 +1748,8 @@ func TestACPWorkersSlotResumesWhenSuperviseSkipsIntermediateAbsentSnapshot(t *te
 		runs[turn.RequestID]++
 		runsMu.Unlock()
 		entered <- turn.RequestID
-		if p1 := reqP1ID.Load(); p1 != nil && turn.RequestID == *p1 {
+		if blockFirstTurn.CompareAndSwap(true, false) {
+			firstTurnInBarrier <- turn.RequestID
 			select {
 			case <-releaseP1:
 			case <-ctx.Done():
@@ -1772,10 +1775,12 @@ func TestACPWorkersSlotResumesWhenSuperviseSkipsIntermediateAbsentSnapshot(t *te
 	setProjectArchivedAndRefresh(t, f.s, rt, projP.ID, false, projP.Version+1)
 	close(releaseSupervise)
 
-	// 3. Submit work on projP (2 requests, limit=1) and linked worktree projL (shared Git repo, limit=1).
+	// 3. Arm the first-turn barrier BEFORE publishing P1 so P1 cannot finish
+	// before entering the barrier, then wait for P1 inside the barrier.
+	blockFirstTurn.Store(true)
 	reqP1 := decode[domain.Request](t, mustMutateReq(t, f.s, projP.ID, "Resumed P1")).ID
-	reqP1ID.Store(&reqP1)
 	waitTurnEntered(t, entered, reqP1)
+	waitTurnEntered(t, firstTurnInBarrier, reqP1)
 
 	reqP2 := decode[domain.Request](t, mustMutateReq(t, f.s, projP.ID, "Queued P2")).ID
 	reqL1 := decode[domain.Request](t, mustMutateReq(t, f.s, projL.ID, "Shared Repo L1")).ID
@@ -1801,4 +1806,386 @@ func TestACPWorkersSlotResumesWhenSuperviseSkipsIntermediateAbsentSnapshot(t *te
 			t.Fatalf("expected exactly 1 execution for %s, got %d (runs=%v)", id, runs[id], runs)
 		}
 	}
+}
+
+func assertHungNeighborSnapshotIsolated(t *testing.T, snap *app.ACPRuntimeSnapshot, healthyID, activeID string, hungBoundIDs []string) {
+	t.Helper()
+	if _, ok := snap.Resolved.Config.Projects[healthyID]; !ok {
+		t.Fatalf("healthy project %s missing from published snapshot despite isolated hung neighbors", healthyID)
+	}
+	if _, ok := snap.Resolved.Config.Projects[activeID]; !ok {
+		t.Fatalf("active project %s missing from published snapshot", activeID)
+	}
+	for _, hungID := range hungBoundIDs {
+		if _, ok := snap.Resolved.Config.Projects[hungID]; ok {
+			t.Fatalf("hung bound project %s unexpectedly active in snapshot", hungID)
+		}
+		if iss := snap.Resolved.BindingIssues[hungID]; len(iss) == 0 || iss[0].Code != acp.BindingIssueRepoIdentityUnavailable {
+			t.Fatalf("expected repo identity unavailable issue for hung project %s, got %+v", hungID, iss)
+		}
+	}
+}
+
+func assertOwnershipLossStopsWorkers(t *testing.T, rt *app.ACPRuntime, admissionErr *atomic.Pointer[error], done <-chan error) {
+	t.Helper()
+	errLost := errors.New("ownership lost")
+	admissionErr.Store(&errLost)
+	if _, err := rt.Refresh(t.Context()); !errors.Is(err, errLost) {
+		t.Fatalf("expected Refresh error on ownership loss, got %v", err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, errLost) {
+			t.Fatalf("expected ACPWorkers to stop with ownership loss, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ACPWorkers did not stop after ownership loss")
+	}
+}
+
+func TestACPRuntimeHungGitNeighborsIsolatedWithinRefreshDeadline(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projActive, _ := createBoundTestProject(t, f, "hung-active")
+	projHealthy, _ := createBoundTestProject(t, f, "hung-healthy")
+	hungRoots := make(map[string]bool)
+	hungBoundIDs := make([]string, 0, 4)
+	for i := range 4 {
+		p, _ := createBoundTestProject(t, f, "hung-bound-"+string(rune('a'+i)))
+		bindProjectInStore(t, f.s, makeFullProjectBinding(p, filepath.Join(p.RootPath, ".git"), "sha1", cat, false, false, 1))
+		hungRoots[p.RootPath] = true
+		hungBoundIDs = append(hungBoundIDs, p.ID)
+	}
+	cat.cfg.Projects = make(map[string]acp.Project, 2)
+	for i := range 2 {
+		p, _ := createBoundTestProject(t, f, "hung-static-"+string(rune('a'+i)))
+		cat.cfg.Projects[p.ID] = acp.Project{Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1}
+		hungRoots[p.RootPath] = true
+	}
+	bindProjectInStore(t, f.s, makeFullProjectBinding(projActive, filepath.Join(projActive.RootPath, ".git"), "sha1", cat, false, false, 1))
+
+	var admissionErr atomic.Pointer[error]
+	checkAdmission := func() error {
+		if p := admissionErr.Load(); p != nil {
+			return *p
+		}
+		return nil
+	}
+	// Start cleanly before injecting hangs so projActive begins an active turn.
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, checkAdmission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
+
+	entered := make(chan string, 4)
+	releaseActive := make(chan struct{})
+	var blockFirst atomic.Bool
+	blockFirst.Store(true)
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		entered <- turn.RequestID
+		if blockFirst.CompareAndSwap(true, false) {
+			select {
+			case <-releaseActive:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
+		}
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "ok")
+	}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	workers := app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces, CheckAdmission: checkAdmission,
+	}
+	go func() { done <- workers.Run(ctx) }()
+
+	reqActive := decode[domain.Request](t, mustMutateReq(t, f.s, projActive.ID, "Active turn during hung refresh")).ID
+	waitTurnEntered(t, entered, reqActive)
+
+	// Now hang ALL 6 neighbor Git repositories (4 bound + 2 static) until their per-inspection context expires,
+	// bind projHealthy, and call RefreshAfterCommit with a 450ms deadline (strictly shorter than 6 * 200ms).
+	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if hungRoots[root] {
+			<-ctx.Done()
+			return worktree.RepoIdentity{}, ctx.Err()
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 200*time.Millisecond))
+
+	bindProjectInStore(t, f.s, makeFullProjectBinding(projHealthy, filepath.Join(projHealthy.RootPath, ".git"), "sha1", cat, false, false, 1))
+	snap, err := rt.RefreshAfterCommit(t.Context(), 450*time.Millisecond)
+	if err != nil {
+		t.Fatalf("RefreshAfterCommit failed when 6 neighbors hung: %v", err)
+	}
+	assertHungNeighborSnapshotIsolated(t, snap, projHealthy.ID, projActive.ID, hungBoundIDs)
+
+	// Healthy newly published project dispatches while projActive's turn continues uninterrupted.
+	reqHealthy := decode[domain.Request](t, mustMutateReq(t, f.s, projHealthy.ID, "Healthy dispatch during hung neighbors")).ID
+	waitTurnEntered(t, entered, reqHealthy)
+	waitRequestTurnClosedUnblocked(t, f.s, reqHealthy)
+
+	turnsActive, err := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqActive})
+	if err != nil || len(turnsActive) != 1 || turnsActive[0].Status != "open" || turnsActive[0].Phase != "running" {
+		t.Fatalf("active turn was interrupted during hung neighbor refresh: %+v err=%v", turnsActive, err)
+	}
+	close(releaseActive)
+	waitRequestTurnClosedUnblocked(t, f.s, reqActive)
+
+	assertOwnershipLossStopsWorkers(t, rt, &admissionErr, done)
+	cancel()
+}
+
+func TestACPWorkersRefreshBetweenInspectAndClaimEnforcesSharedLimit(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainProj, _ := createBoundTestProject(t, f, "claim-refresh-main")
+	linkedPath := filepath.Join(filepath.Dir(mainProj.RootPath), "claim-refresh-linked")
+	runGitInDir(t, mainProj.RootPath, "worktree", "add", "-b", "claim-refresh-linked", linkedPath)
+	linkedPath, err = filepath.EvalSymlinks(linkedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkedProj := decode[domain.Project](t, f.run(app.Command{Action: app.CreateProject, Name: ptr("claim-refresh-linked"), RootPath: ptr(linkedPath)}))
+	cat.cfg.Projects = map[string]acp.Project{
+		linkedProj.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+	}
+	bindProjectInStore(t, f.s, makeFullProjectBinding(mainProj, filepath.Join(mainProj.RootPath, ".git"), "sha1", cat, false, false, 1))
+
+	// Hide linkedPath during NewACPRuntime so snapshot has no repoDir for linkedProj.
+	if err := os.Rename(linkedPath, linkedPath+".away"); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(linkedPath+".away", linkedPath); err != nil {
+		t.Fatal(err)
+	}
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
+
+	var failLinkedRefresh atomic.Bool
+	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if root == linkedPath && failLinkedRefresh.Load() {
+			return worktree.RepoIdentity{}, errors.New("transient inspect miss during concurrent refresh")
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 2*time.Second))
+
+	refreshInjected := make(chan struct{})
+	var refreshOnce sync.Once
+	t.Cleanup(app.SetPoolBeforeClaimAfterInspectHookForTest(func(ctx context.Context, projectID string) {
+		if projectID == linkedProj.ID {
+			refreshOnce.Do(func() {
+				failLinkedRefresh.Store(true)
+				_, _ = rt.Refresh(ctx)
+				failLinkedRefresh.Store(false)
+				close(refreshInjected)
+			})
+		}
+	}))
+
+	entered := make(chan string, 4)
+	releaseMain := make(chan struct{})
+	var inFlight, maxInFlight atomic.Int32
+	var blockFirst atomic.Bool
+	blockFirst.Store(true)
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		recordAtomicMax(inFlight.Add(1), &maxInFlight)
+		defer inFlight.Add(-1)
+		entered <- turn.RequestID
+		if blockFirst.CompareAndSwap(true, false) {
+			select {
+			case <-releaseMain:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
+		}
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "ok")
+	}))
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	defer stop()
+
+	// Main checkout holds the shared repo slot inside the barrier.
+	reqMain := decode[domain.Request](t, mustMutateReq(t, f.s, mainProj.ID, "Hold main")).ID
+	waitTurnEntered(t, entered, reqMain)
+
+	// Submit work on linkedProj: its slot inspects live linkedPath, then a concurrent Refresh wipes
+	// linkedPath from snapshot right before ClaimProjectWork. Preserving verifiedByWS keeps limit=1 enforced.
+	reqLinked := decode[domain.Request](t, mustMutateReq(t, f.s, linkedProj.ID, "Wait on busy main")).ID
+	waitFenceSignal(t, refreshInjected, "concurrent refresh between inspect and claim")
+	assertNoTurnEnteredWithin(t, entered, 500*time.Millisecond, "linked worktree violated shared limit after refresh between inspect and claim")
+
+	close(releaseMain)
+	waitRequestTurnClosedUnblocked(t, f.s, reqMain)
+	waitTurnEntered(t, entered, reqLinked)
+	waitRequestTurnClosedUnblocked(t, f.s, reqLinked)
+	stop()
+
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("expected max shared concurrency 1, got %d", maxInFlight.Load())
+	}
+}
+
+func TestACPWorkersMovedProjectOldRequestDoesNotOverwriteNewProjectRepoDir(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projX, _ := createBoundTestProject(t, f, "moved-repo-x")
+	repoY := makePrivateDir(t, t.TempDir(), "moved-repo-y")
+	initFixtureGitRepo(t, repoY)
+	commonY := filepath.Join(repoY, ".git")
+
+	cat.cfg.Projects = map[string]acp.Project{
+		projX.ID: {Coordinator: cat.coord, Developer: cat.dev, MaxConcurrentRequests: 1},
+	}
+
+	// Create old request R1 while project root is still X (so queue workspace == X).
+	reqOld := decode[domain.Request](t, mustMutateReq(t, f.s, projX.ID, "Old request in X")).ID
+
+	// Move project root_path from X to Y before starting runtime.
+	if _, err := app.New(f.s).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+projX.ID, app.Command{
+		Action: app.EditProject, ProjectID: projX.ID, RootPath: &repoY, ExpectedVersion: projX.Version,
+	}); err != nil {
+		t.Fatalf("move project to Y: %v", err)
+	}
+
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.Snapshot().ProjectRepoDirs[projX.ID]; got != commonY {
+		t.Fatalf("expected initial ProjectRepoDirs[%s]=%q, got %q", projX.ID, commonY, got)
+	}
+
+	// Force the first pre-claim inspection of X to miss so ClaimProjectWork claims R1 with empty/stale work.RepoDir,
+	// exercising verifyClaimedTurnRepo's safe release+retry path without overwriting ProjectRepoDirs[projX.ID]=Y.
+	var firstXMiss atomic.Bool
+	firstXMiss.Store(true)
+	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if root == projX.RootPath && firstXMiss.CompareAndSwap(true, false) {
+			return worktree.RepoIdentity{}, errors.New("synthetic pre-claim miss for X")
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 2*time.Second))
+
+	var runCount atomic.Int32
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		runCount.Add(1)
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "ok")
+	}))
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1",
+	})
+	defer stop()
+
+	acpEventually(t, func() bool {
+		turns, err := f.s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqOld})
+		return err == nil && len(turns) == 2 &&
+			turns[0].Status == "closed" && turns[0].Outcome != nil && *turns[0].Outcome == "released" && !turns[0].Blocked &&
+			turns[1].Status == "closed" && turns[1].Outcome != nil && *turns[1].Outcome == "completed" && !turns[1].Blocked
+	})
+	stop()
+
+	if runCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 launch after safe release+retry, got %d", runCount.Load())
+	}
+	if got := rt.Snapshot().ProjectRepoDirs[projX.ID]; got != commonY {
+		t.Fatalf("old request X overwrote ProjectRepoDirs[%s]: got %q want %q", projX.ID, got, commonY)
+	}
+}
+
+func TestACPWorkersSkipsPeriodicGitChecksForBlockedAndOwnerWaitingRequests(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proj, _ := createBoundTestProject(t, f, "idle-no-git-poll")
+	bindProjectInStore(t, f.s, makeFullProjectBinding(proj, filepath.Join(proj.RootPath, ".git"), "sha1", cat, false, false, 1))
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gitChecks atomic.Int32
+	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		gitChecks.Add(1)
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 2*time.Second))
+
+	reqWait := decode[domain.Request](t, mustMutateReq(t, f.s, proj.ID, "Wait for owner")).ID
+	reqBlock := decode[domain.Request](t, mustMutateReq(t, f.s, proj.ID, "Block immediately")).ID
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if turn.RequestID == reqBlock {
+			return acp.TurnObservation{FailureKind: acp.FailureConfig}, errors.New("permanent config error")
+		}
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "Waiting for owner")
+	}))
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1",
+	})
+	defer stop()
+
+	waitRequestTurnClosedUnblocked(t, f.s, reqWait)
+	acpEventually(t, func() bool {
+		return turnClosedWithFailureKind(f.s, t.Context(), reqBlock, acp.FailureConfig)
+	})
+
+	// Once both requests are settled (1 waiting for owner decision, 1 blocked),
+	// worker polling MUST perform 0 Git repo inspections across multiple 250ms ticks.
+	time.Sleep(150 * time.Millisecond)
+	gitChecks.Store(0)
+	time.Sleep(800 * time.Millisecond)
+	if n := gitChecks.Load(); n != 0 {
+		t.Fatalf("expected 0 periodic Git inspections while requests are blocked/waiting for owner, got %d", n)
+	}
+
+	// When a new ready request arrives, live Git inspection runs before claiming and dispatches cleanly.
+	reqReady := decode[domain.Request](t, mustMutateReq(t, f.s, proj.ID, "Ready work resumes live check")).ID
+	waitRequestTurnClosedUnblocked(t, f.s, reqReady)
+	if n := gitChecks.Load(); n == 0 {
+		t.Fatal("expected live Git inspection before claiming ready request, got 0")
+	}
+	stop()
 }

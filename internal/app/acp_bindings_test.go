@@ -201,12 +201,11 @@ func TestBoundProjectReadinessAndRestartProfileMismatchFailsClosed(t *testing.T)
 	}
 	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
 
-	resolvedOK, err := app.ResolveACPConfig(t.Context(), f.s, catalog)
+	rtOK, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, catalog, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	readinessOK := app.NewProjectReadiness(f.s, paths, instance, true, resolvedOK.Config)
-	readinessOK.SetBindingIssues(resolvedOK.BindingIssues)
+	readinessOK := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rtOK)
 	for _, id := range []string{projA.ID, projB.ID} {
 		rep, checkErr := readinessOK.Check(t.Context(), id)
 		if checkErr != nil || !rep.Ready {
@@ -236,12 +235,11 @@ func TestBoundProjectReadinessAndRestartProfileMismatchFailsClosed(t *testing.T)
 	changedDevB.Model = "claude-opus-changed"
 	changedCatalog.Profiles["dev-b-secret"] = changedDevB
 
-	resolvedDrifted, err := app.ResolveACPConfig(t.Context(), f.s, changedCatalog)
+	rtDrifted, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, changedCatalog, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	readinessDrifted := app.NewProjectReadiness(f.s, paths, instance, true, resolvedDrifted.Config)
-	readinessDrifted.SetBindingIssues(resolvedDrifted.BindingIssues)
+	readinessDrifted := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rtDrifted)
 	assertDriftedReadinessSanitized(t, readinessDrifted, projA.ID, projB.ID, "dev-b-secret", devBHome, adapterBin, "claude-opus-changed")
 
 	var runCountA, runCountB atomic.Int32
@@ -299,6 +297,25 @@ func TestACPWorkersPreDispatchBlocksDriftedBindingVersion(t *testing.T) {
 	coordStale := acp.Profile{Command: []string{adapterBin}, Home: coordHome, Model: "gpt-5.4-tampered"}
 	dev := acp.Profile{Command: []string{adapterBin}, Home: devHome, Model: "gemini-neon"}
 
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	// Initialize ACPRuntime with coordStale BEFORE storing the durable binding
+	// for coordBound so the published snapshot holds a drifted coordinator profile
+	// relative to SQLite without calling Refresh.
+	staleRT, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, acp.Config{
+		Artelctl:           cliBin,
+		TurnTimeoutSeconds: 30,
+		Projects: map[string]acp.Project{
+			proj.ID: {Coordinator: coordStale, Developer: dev},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	b := domain.ProjectACPBinding{
 		ProjectID:             proj.ID,
 		CanonicalRoot:         proj.RootPath,
@@ -329,22 +346,11 @@ func TestACPWorkersPreDispatchBlocksDriftedBindingVersion(t *testing.T) {
 		return acp.TurnObservation{}, nil
 	}))
 
-	// Hand ACPWorkers a stale pre-resolved config whose coordinator version differs from SQLite.
-	staleResolved := acp.ResolvedConfig{
-		Config: acp.Config{
-			Artelctl:           cliBin,
-			TurnTimeoutSeconds: 30,
-			Projects: map[string]acp.Project{
-				proj.ID: {Coordinator: coordStale, Developer: dev},
-			},
-		},
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	workers := app.ACPWorkers{
-		Config:     staleResolved.Config,
-		Resolved:   &staleResolved,
+		Runtime:    staleRT,
 		Database:   f.s,
-		Paths:      local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")},
+		Paths:      paths,
 		OwnerToken: "owner-token",
 		Endpoint:   "https://127.0.0.1:1",
 	}

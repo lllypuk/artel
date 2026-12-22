@@ -119,54 +119,12 @@ func NewACPRuntime(
 	return rt, nil
 }
 
-// NewStaticACPRuntime wraps an already-resolved configuration in an immutable
-// ACPRuntime without touching SQLite or inspecting disk.
-func NewStaticACPRuntime(
-	paths local.Paths,
-	instance string,
-	acpLoaded bool,
-	baseConfig acp.Config,
-	resolved acp.ResolvedConfig,
-	projectRepoDirs map[string]string,
-	workspaceRepoDirs map[string]string,
-	extraForbiddenRoots ...string,
-) *ACPRuntime {
-	baseClone := acp.CloneConfig(baseConfig)
-	extras := slices.Clone(extraForbiddenRoots)
-	resolvedCopy := acp.ResolvedConfig{
-		Config:        acp.CloneConfig(resolved.Config),
-		BoundProjects: maps.Clone(resolved.BoundProjects),
-		BindingIssues: acp.CloneBindingIssues(resolved.BindingIssues),
-	}
-	rt := &ACPRuntime{
-		paths:               paths,
-		instance:            instance,
-		acpLoaded:           acpLoaded,
-		baseConfig:          baseClone,
-		extraForbiddenRoots: extras,
-		refreshSem:          make(chan struct{}, 1),
-		changed:             make(chan struct{}),
-	}
-	snap := buildACPRuntimeSnapshot(1, acpLoaded, paths, instance, baseClone, resolvedCopy, projectRepoDirs, workspaceRepoDirs, extras)
-	rt.current.Store(snap)
-	return rt
-}
-
 // Snapshot returns the currently published immutable ACPRuntimeSnapshot.
 func (r *ACPRuntime) Snapshot() *ACPRuntimeSnapshot {
 	if r == nil {
 		return nil
 	}
 	return r.current.Load()
-}
-
-// BaseConfig returns a defensive copy of the daemon's immutable base ACP config
-// (including its trusted named profile catalog).
-func (r *ACPRuntime) BaseConfig() acp.Config {
-	if r == nil {
-		return acp.Config{}
-	}
-	return acp.CloneConfig(r.baseConfig)
 }
 
 // WaitChanged returns a channel that closes when the next snapshot is published.
