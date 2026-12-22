@@ -97,6 +97,74 @@ func TestLaunchReproducesCommandZeroBlindSpot(t *testing.T) {
 	}
 }
 
+func TestVerifyRoleLaunchWithBlockedPathsRejectsInRepoSymlinksAndAllowsExternal(t *testing.T) {
+	envBin := requireSystemEnvBinary(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	extDir := filepath.Join(base, "external-tools")
+	repoRoot := filepath.Join(base, "attached-repo")
+	repoCommonDir := filepath.Join(base, "shared-git-common")
+	for _, dir := range []string{extDir, repoRoot, repoCommonDir, filepath.Join(repoRoot, "bin")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fakeNode := writeLaunchFixtureFile(t, filepath.Join(extDir, "node"), "synthetic-node-binary", 0o700)
+	extScript := writeLaunchFixtureFile(t, filepath.Join(extDir, "adapter.mjs"), "console.log('ok')\n", 0o600)
+	extCodex := writeLaunchFixtureFile(t, filepath.Join(extDir, "codex"), "synthetic-codex-binary", 0o700)
+	extAdapter := writeLaunchFixtureFile(t, filepath.Join(extDir, "codex-acp"), "synthetic-adapter-binary", 0o700)
+	extArtelctl := writeLaunchFixtureFile(t, filepath.Join(extDir, "artelctl"), "synthetic-artelctl-binary", 0o700)
+
+	makeLink := func(linkPath, target string) string {
+		t.Helper()
+		if err := os.Symlink(target, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		return linkPath
+	}
+	repoNodeScriptLink := makeLink(filepath.Join(repoRoot, "node-link.mjs"), extScript)
+	commonNodeScriptLink := makeLink(filepath.Join(repoCommonDir, "common-node-link.mjs"), extScript)
+	repoCodexLink := makeLink(filepath.Join(repoRoot, "codex-link"), extCodex)
+	repoAdapterLink := makeLink(filepath.Join(repoRoot, "adapter-link"), extAdapter)
+	repoArtelctlLink := makeLink(filepath.Join(repoRoot, "artelctl-link"), extArtelctl)
+	repoHop := makeLink(filepath.Join(repoRoot, "hop.mjs"), extScript)
+	extTwoHopLink := makeLink(filepath.Join(extDir, "two-hop.mjs"), repoHop)
+
+	blocked := []string{repoRoot, repoCommonDir}
+	for _, tc := range []struct {
+		name     string
+		cmd      []string
+		artelctl string
+	}{
+		{"node script symlink inside repoRoot to external file", []string{fakeNode, repoNodeScriptLink}, extArtelctl},
+		{"node script symlink inside repoCommonDir to external file", []string{fakeNode, commonNodeScriptLink}, extArtelctl},
+		{"CODEX_PATH symlink inside repoRoot to external file", []string{envBin, "CODEX_PATH=" + repoCodexLink, extAdapter}, extArtelctl},
+		{"direct executable symlink inside repoRoot to external file", []string{repoAdapterLink}, extArtelctl},
+		{"env PATH directory inside repoRoot", []string{envBin, "PATH=" + filepath.Join(repoRoot, "bin") + ":/usr/bin:/bin", extAdapter}, extArtelctl},
+		{"two-hop external symlink traversing repoRoot", []string{fakeNode, extTwoHopLink}, extArtelctl},
+		{"artelctl symlink inside repoRoot to external file", []string{extAdapter}, repoArtelctlLink},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := VerifyRoleLaunchWithBlockedPaths(tc.cmd, tc.artelctl, blocked...)
+			assertLaunchError(t, err, "launch_path_blocked", base, repoRoot, repoCommonDir, extDir)
+		})
+	}
+
+	// Normal external commands pass with the exact same blocked roots.
+	for _, cmd := range [][]string{
+		{fakeNode, extScript},
+		{envBin, "CODEX_PATH=" + extCodex, extAdapter},
+		{extAdapter},
+	} {
+		if _, err := VerifyRoleLaunchWithBlockedPaths(cmd, extArtelctl, blocked...); err != nil {
+			t.Fatalf("expected normal external command %v to pass, got %v", cmd, err)
+		}
+	}
+}
+
 func assertResolvedLaunch(t *testing.T, got ResolvedLaunch, wantCmd []string, wantExec string, wantDeps []LaunchDependency) {
 	t.Helper()
 	if !slices.Equal(got.Command, wantCmd) || got.Executable != wantExec {

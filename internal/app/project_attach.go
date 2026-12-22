@@ -549,19 +549,12 @@ func (svc *ProjectAttachmentService) verifyAttachLocalReadiness(
 	if artelctlCheck := checkArtelctlExecutable(snap.BaseConfig.Artelctl); artelctlCheck.Status != CheckPass {
 		return domain.Conflict(firstIssueMessage(artelctlCheck.Issues, "configured artelctl executable is not ready"))
 	}
-	coordCheck, coordLaunch := svc.readiness.checkRoleProfileLaunch(snap, proj.Coordinator, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot)
-	if coordCheck.Status != CheckPass {
+	repoRoots := nonEmptyPaths(canonicalRoot, wsInspect.RepoCommonDir)
+	if coordCheck := svc.readiness.checkRoleProfileWithBlockedPaths(snap, proj.Coordinator, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, repoRoots...); coordCheck.Status != CheckPass {
 		return domain.Conflict("coordinator profile not ready: " + firstIssueMessage(coordCheck.Issues, "profile check failed"))
 	}
-	if err := verifyRoleLaunchOutsideRepo(proj.Coordinator.Command[0], coordLaunch, "coordinator", canonicalRoot, wsInspect.RepoCommonDir); err != nil {
-		return err
-	}
-	devCheck, devLaunch := svc.readiness.checkRoleProfileLaunch(snap, proj.Developer, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot)
-	if devCheck.Status != CheckPass {
+	if devCheck := svc.readiness.checkRoleProfileWithBlockedPaths(snap, proj.Developer, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, repoRoots...); devCheck.Status != CheckPass {
 		return domain.Conflict("developer profile not ready: " + firstIssueMessage(devCheck.Issues, "profile check failed"))
-	}
-	if err := verifyRoleLaunchOutsideRepo(proj.Developer.Command[0], devLaunch, "developer", canonicalRoot, wsInspect.RepoCommonDir); err != nil {
-		return err
 	}
 	if proj.Review != nil || effectiveReviewMode == domain.ReviewModeRevmux {
 		revCheck := svc.readiness.buildReviewCheck(snap, effectiveReviewMode, true, proj.Review, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot)
@@ -663,33 +656,6 @@ func verifyAttachDeliveryChecksReadiness(cfg *acp.DeliveryChecksConfig, canonica
 		if resolved, err := filepath.EvalSymlinks(chk.Command[0]); err == nil && overlapsAnyPath(resolved, repoRoots) {
 			return domain.Conflict("delivery check executable must not resolve inside the attached repository")
 		}
-	}
-	return nil
-}
-
-func verifyRoleLaunchOutsideRepo(binPath string, launch acp.ResolvedLaunch, role, canonicalRoot, repoCommonDir string) error {
-	if err := verifyExecutableOutsideRepo(binPath, role, canonicalRoot, repoCommonDir); err != nil {
-		return err
-	}
-	repoRoots := nonEmptyPaths(canonicalRoot, repoCommonDir)
-	if launch.Executable != "" && overlapsAnyPath(launch.Executable, repoRoots) {
-		return domain.Conflict(role + " executable must not resolve inside the attached repository")
-	}
-	for _, dep := range launch.Dependencies {
-		if dep.Resolved != "" && overlapsAnyPath(dep.Resolved, repoRoots) {
-			return domain.Conflict(role + " launch dependency must not reside inside the attached repository")
-		}
-	}
-	return nil
-}
-
-func verifyExecutableOutsideRepo(binPath, role, canonicalRoot, repoCommonDir string) error {
-	repoRoots := nonEmptyPaths(canonicalRoot, repoCommonDir)
-	if overlapsAnyPath(binPath, repoRoots) {
-		return domain.Conflict(role + " executable must not reside inside the attached repository")
-	}
-	if resolved, err := filepath.EvalSymlinks(binPath); err == nil && overlapsAnyPath(resolved, repoRoots) {
-		return domain.Conflict(role + " executable must not resolve inside the attached repository")
 	}
 	return nil
 }

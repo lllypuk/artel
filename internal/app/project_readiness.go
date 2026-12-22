@@ -769,11 +769,10 @@ func checkArtelctlExecutable(path string) BasicCheck {
 }
 
 func (r *ProjectReadiness) checkRoleProfile(snap *ACPRuntimeSnapshot, profile acp.Profile, projectRoot, repoCommonDir, worktreesRoot string) RoleReadinessCheck {
-	check, _ := r.checkRoleProfileLaunch(snap, profile, projectRoot, repoCommonDir, worktreesRoot)
-	return check
+	return r.checkRoleProfileWithBlockedPaths(snap, profile, projectRoot, repoCommonDir, worktreesRoot)
 }
 
-func (r *ProjectReadiness) checkRoleProfileLaunch(snap *ACPRuntimeSnapshot, profile acp.Profile, projectRoot, repoCommonDir, worktreesRoot string) (RoleReadinessCheck, acp.ResolvedLaunch) {
+func (r *ProjectReadiness) checkRoleProfileWithBlockedPaths(snap *ACPRuntimeSnapshot, profile acp.Profile, projectRoot, repoCommonDir, worktreesRoot string, blockedPaths ...string) RoleReadinessCheck {
 	out := RoleReadinessCheck{Required: true, Issues: []ReadinessIssue{}}
 	if len(profile.Command) == 0 || profile.Home == "" || profile.Model == "" {
 		execOK := false
@@ -785,7 +784,7 @@ func (r *ProjectReadiness) checkRoleProfileLaunch(snap *ACPRuntimeSnapshot, prof
 			Code:    "profile_incomplete",
 			Message: "role profile in --acp-config is missing required command, home, or model fields",
 		})
-		return out, acp.ResolvedLaunch{}
+		return out
 	}
 
 	artelctl := ""
@@ -795,7 +794,7 @@ func (r *ProjectReadiness) checkRoleProfileLaunch(snap *ACPRuntimeSnapshot, prof
 			artelctl = snap.BaseConfig.Artelctl
 		}
 	}
-	resolved, launchErr := acp.VerifyRoleLaunch(profile.Command, artelctl)
+	_, launchErr := acp.VerifyRoleLaunchWithBlockedPaths(profile.Command, artelctl, blockedPaths...)
 	execOK := launchErr == nil
 	out.ExecutableOK = &execOK
 	if !execOK {
@@ -811,7 +810,7 @@ func (r *ProjectReadiness) checkRoleProfileLaunch(snap *ACPRuntimeSnapshot, prof
 	} else {
 		out.Status = CheckFail
 	}
-	return out, resolved
+	return out
 }
 
 func (r *ProjectReadiness) checkProfileHome(home, projectRoot, repoCommonDir, worktreesRoot string, issues *[]ReadinessIssue) bool {

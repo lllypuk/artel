@@ -31,3 +31,20 @@ func SetTurnBindingLookupCtxHookForTest(fn func(ctx context.Context, projectID s
 		turnBindingHookMu.Unlock()
 	}
 }
+
+// SetPoolSuperviseSyncHookForTest installs test-only hooks invoked before
+// acpWorkerPool.sync and when a slot observes a project missing from a snapshot.
+func SetPoolSuperviseSyncHookForTest(beforeSync func(context.Context), onMissing func(string)) func() {
+	poolHooksMu.Lock()
+	prevSync := beforeSuperviseSyncFn
+	prevMissing := onSlotProjectMissingFn
+	beforeSuperviseSyncFn = beforeSync
+	onSlotProjectMissingFn = onMissing
+	poolHooksMu.Unlock()
+	return func() {
+		poolHooksMu.Lock()
+		beforeSuperviseSyncFn = prevSync
+		onSlotProjectMissingFn = prevMissing
+		poolHooksMu.Unlock()
+	}
+}

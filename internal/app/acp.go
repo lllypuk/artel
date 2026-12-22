@@ -24,9 +24,30 @@ import (
 var (
 	runACP = acp.Run
 
-	turnBindingHookMu    sync.RWMutex
-	turnBindingCtxHookFn func(ctx context.Context, projectID string) (context.Context, context.CancelFunc)
+	turnBindingHookMu      sync.RWMutex
+	turnBindingCtxHookFn   func(ctx context.Context, projectID string) (context.Context, context.CancelFunc)
+	poolHooksMu            sync.RWMutex
+	beforeSuperviseSyncFn  func(ctx context.Context)
+	onSlotProjectMissingFn func(projectID string)
 )
+
+func callBeforeSuperviseSync(ctx context.Context) {
+	poolHooksMu.RLock()
+	fn := beforeSuperviseSyncFn
+	poolHooksMu.RUnlock()
+	if fn != nil {
+		fn(ctx)
+	}
+}
+
+func callOnSlotProjectMissing(projectID string) {
+	poolHooksMu.RLock()
+	fn := onSlotProjectMissingFn
+	poolHooksMu.RUnlock()
+	if fn != nil {
+		fn(projectID)
+	}
+}
 
 func turnBindingLookupContext(ctx context.Context, projectID string) (context.Context, context.CancelFunc) {
 	turnBindingHookMu.RLock()
@@ -298,6 +319,10 @@ func (p *acpWorkerPool) supervise(ctx context.Context) {
 				return
 			}
 		}
+		callBeforeSuperviseSync(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		p.sync(ctx, p.w.Runtime.Snapshot())
 		select {
 		case <-ctx.Done():
@@ -460,30 +485,32 @@ func (p *acpWorkerPool) waitRepoFairTurn(ctx context.Context, stopClaim <-chan s
 	}
 }
 
-func (p *acpWorkerPool) markRepoClaimAttempt(projectID string, snap *ACPRuntimeSnapshot, epoch uint64, claimed bool) {
-	if snap == nil {
+func (p *acpWorkerPool) markRepoClaimAttempt(entry *projectWorkerEntry, snap *ACPRuntimeSnapshot, epoch uint64, claimed bool) {
+	if snap == nil || entry == nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if claimed {
-		if entry := p.projects[projectID]; entry != nil {
-			entry.activeSlots++
-		}
+		entry.activeSlots++
 	}
-	repoDir := snap.ProjectRepoDirs[projectID]
+	repoDir := snap.ProjectRepoDirs[entry.id]
 	if repoDir == "" || epoch == 0 {
 		return
 	}
-	if st := p.repos[repoDir]; st != nil && st.triedEpoch[projectID] < epoch {
-		st.triedEpoch[projectID] = epoch
+	if st := p.repos[repoDir]; st != nil && st.triedEpoch[entry.id] < epoch {
+		st.triedEpoch[entry.id] = epoch
 		st.broadcastLocked()
 	}
 }
 
-func (p *acpWorkerPool) finishRepoWork(projectID string, snap *ACPRuntimeSnapshot, completedRepoDir string) {
+func (p *acpWorkerPool) finishRepoWork(entry *projectWorkerEntry, snap *ACPRuntimeSnapshot, completedRepoDir string) {
+	if entry == nil {
+		return
+	}
+	projectID := entry.id
 	p.mu.Lock()
-	if entry := p.projects[projectID]; entry != nil && entry.activeSlots > 0 {
+	if entry.activeSlots > 0 {
 		entry.activeSlots--
 	}
 	var wakePeers []chan struct{}
@@ -714,13 +741,38 @@ func claimedWorkWorkspace(work *store.ClaimedProjectWork) string {
 	}
 }
 
+// waitLoadedProjectSnapshot returns the current runtime snapshot and project
+// configuration when projectID is active. If projectID is temporarily absent
+// from a snapshot, the slot pauses until either a new snapshot restores it, the
+// supervisor closes stopClaim, or ctx is canceled—keeping slot count aligned
+// with live goroutines even if supervise skips an intermediate snapshot.
+func (p *acpWorkerPool) waitLoadedProjectSnapshot(ctx context.Context, stopClaim <-chan struct{}, projectID string) (*ACPRuntimeSnapshot, acp.Project, bool) {
+	for {
+		if ctx.Err() != nil || channelClosed(stopClaim) {
+			return nil, acp.Project{}, false
+		}
+		changed := p.w.Runtime.WaitChanged()
+		snap := p.w.Runtime.Snapshot()
+		if proj, ok := loadedProjectFromSnapshot(snap, projectID); ok {
+			return snap, proj, true
+		}
+		callOnSlotProjectMissing(projectID)
+		select {
+		case <-ctx.Done():
+			return nil, acp.Project{}, false
+		case <-stopClaim:
+			return nil, acp.Project{}, false
+		case <-changed:
+		}
+	}
+}
+
 func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, stopClaim <-chan struct{}) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
 	for ctx.Err() == nil && !channelClosed(stopClaim) {
-		snap := p.w.Runtime.Snapshot()
-		proj, ok := loadedProjectFromSnapshot(snap, entry.id)
+		snap, proj, ok := p.waitLoadedProjectSnapshot(ctx, stopClaim, entry.id)
 		if !ok {
 			return
 		}
@@ -743,14 +795,16 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 		if ctx.Err() != nil || channelClosed(stopClaim) {
 			return
 		}
+		prevSnap := snap
 		snap = p.w.Runtime.Snapshot()
 		proj, ok = loadedProjectFromSnapshot(snap, entry.id)
 		if !ok {
-			return
+			p.markRepoClaimAttempt(entry, prevSnap, fairEpoch, false)
+			continue
 		}
 		claimOpts = buildProjectClaimOptions(snap, proj, p.bg)
 		work, err := p.w.claimProjectWork(ctx, entry.id, claimOpts)
-		p.markRepoClaimAttempt(entry.id, snap, fairEpoch, err == nil && work != nil)
+		p.markRepoClaimAttempt(entry, snap, fairEpoch, err == nil && work != nil)
 		if err != nil {
 			if ctx.Err() == nil {
 				p.recordFatal(err)
@@ -770,7 +824,7 @@ func (p *acpWorkerPool) runSlot(ctx context.Context, entry *projectWorkerEntry, 
 		if completedRepoDir == "" {
 			completedRepoDir = claimedRepoDir
 		}
-		p.finishRepoWork(entry.id, p.w.Runtime.Snapshot(), completedRepoDir)
+		p.finishRepoWork(entry, p.w.Runtime.Snapshot(), completedRepoDir)
 		if execErr != nil {
 			if ctx.Err() == nil {
 				p.recordFatal(execErr)

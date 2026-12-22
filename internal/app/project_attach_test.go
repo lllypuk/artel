@@ -1039,3 +1039,142 @@ func TestProjectAttachmentServiceResearchProbesGateRegistration(t *testing.T) {
 	}
 	assertSentinelUntouched(t, fx.marker)
 }
+
+func assertAttachBlockedNoLeak(t *testing.T, s *store.Store, svc *app.ProjectAttachmentService, req app.AttachProjectRequest, wantProjects int, forbidden ...string) {
+	t.Helper()
+	key := uuid.NewV4().String()
+	_, err := svc.Attach(t.Context(), key, http.MethodPost, "/v1/projects/attach", req)
+	var domErr *domain.Error
+	if !errors.As(err, &domErr) || domErr.Code != "conflict" {
+		t.Fatalf("Attach(%s): expected conflict error, got %v", req.Name, err)
+	}
+	for _, secret := range forbidden {
+		if secret != "" && strings.Contains(domErr.Message, secret) {
+			t.Fatalf("Attach(%s) error leaked path %q: %q", req.Name, secret, domErr.Message)
+		}
+	}
+	if list, err := s.ListProjects(t.Context()); err != nil || len(list) != wantProjects {
+		t.Fatalf("Attach(%s) leaked projects: got %d want %d err=%v", req.Name, len(list), wantProjects, err)
+	}
+	if bindings, err := s.ListProjectACPBindings(t.Context()); err != nil || len(bindings) != wantProjects {
+		t.Fatalf("Attach(%s) leaked bindings: got %d want %d err=%v", req.Name, len(bindings), wantProjects, err)
+	}
+	if _, found, err := s.LookupMutationReceipt(t.Context(), store.Mutation{
+		Key: key, Method: http.MethodPost, Path: "/v1/projects/attach", Hash: "unused",
+	}); err != nil || found {
+		t.Fatalf("Attach(%s) wrote receipt on rejection: found=%v err=%v", req.Name, found, err)
+	}
+}
+
+func TestProjectAttachmentServiceRejectsInRepoSymlinksToExternalDependencies(t *testing.T) {
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+	f := setup(t)
+
+	extDir := makePrivateDir(t, t.TempDir(), "ext-deps")
+	marker := filepath.Join(extDir, "sentinel.log")
+	writeFile := func(path, content string, perm os.FileMode) string {
+		t.Helper()
+		// #nosec G306 -- Synthetic test-owned fixture inside private temp dir.
+		if err := os.WriteFile(path, []byte(content), perm); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	extArtelctl := writeFile(filepath.Join(extDir, "artelctl"), "#!/bin/sh\necho invoked >> '"+marker+"'\nexit 0\n", 0o700)
+	fakeNode := writeFile(filepath.Join(extDir, "node"), "synthetic-node-binary", 0o700)
+	extScript := writeFile(filepath.Join(extDir, "adapter.mjs"), "console.log('ok')\n", 0o600)
+	extCodex := writeFile(filepath.Join(extDir, "codex"), "synthetic-codex-binary", 0o700)
+	extAdapter := writeFile(filepath.Join(extDir, "codex-acp"), "synthetic-adapter-binary", 0o700)
+	coordHome := makePrivateDir(t, extDir, "coord-home")
+	devHome := makePrivateDir(t, extDir, "dev-home")
+
+	reposDir := makePrivateDir(t, t.TempDir(), "symlink-attach-repos")
+	repoMain, shaMain := initCleanGitRepoDir(t, reposDir, "repo-main")
+	linkedWT := filepath.Join(reposDir, "repo-linked")
+	runGitInDir(t, repoMain, "worktree", "add", "-b", "linked-wt", linkedWT)
+	linkedWT, err := filepath.EvalSymlinks(linkedWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoClean, shaClean := initCleanGitRepoDir(t, reposDir, "repo-clean")
+
+	makeLink := func(link, target string) string {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		return link
+	}
+	repoScriptLink := makeLink(filepath.Join(repoMain, "script-link.mjs"), extScript)
+	commonScriptLink := makeLink(filepath.Join(repoMain, ".git", "common-script-link.mjs"), extScript)
+	repoCodexLink := makeLink(filepath.Join(repoMain, "codex-link"), extCodex)
+	repoAdapterLink := makeLink(filepath.Join(repoMain, "adapter-link"), extAdapter)
+	repoArtelctlLink := makeLink(filepath.Join(repoMain, "artelctl-link"), extArtelctl)
+	repoHop := makeLink(filepath.Join(repoMain, "hop.mjs"), extScript)
+	extTwoHopLink := makeLink(filepath.Join(extDir, "two-hop.mjs"), repoHop)
+	if err := os.MkdirAll(filepath.Join(repoMain, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := acp.Config{
+		Artelctl:           extArtelctl,
+		TurnTimeoutSeconds: 60,
+		Profiles: map[string]acp.Profile{
+			"coord-ext-env":   {Command: []string{"/usr/bin/env", "CODEX_PATH=" + extCodex, extAdapter}, Home: coordHome, Model: "gpt-5.4"},
+			"dev-ext-node":    {Command: []string{fakeNode, extScript}, Home: devHome, Model: "gemini-neon"},
+			"dev-repo-node":   {Command: []string{fakeNode, repoScriptLink}, Home: devHome, Model: "gemini-neon"},
+			"dev-common-node": {Command: []string{fakeNode, commonScriptLink}, Home: devHome, Model: "gemini-neon"},
+			"coord-repo-cdx":  {Command: []string{"/usr/bin/env", "CODEX_PATH=" + repoCodexLink, extAdapter}, Home: coordHome, Model: "gpt-5.4"},
+			"dev-repo-exec":   {Command: []string{repoAdapterLink}, Home: devHome, Model: "gemini-neon"},
+			"dev-repo-path":   {Command: []string{"/usr/bin/env", "PATH=" + filepath.Join(repoMain, "bin") + ":/usr/bin:/bin", extAdapter}, Home: devHome, Model: "gemini-neon"},
+			"dev-two-hop":     {Command: []string{fakeNode, extTwoHopLink}, Home: devHome, Model: "gemini-neon"},
+		},
+	}
+
+	paths := local.Paths{DataDir: f.s.DataDir(), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rt)
+	svc := app.NewProjectAttachmentService(f.s, rt, readiness, paths, instance, nil)
+
+	for _, req := range []app.AttachProjectRequest{
+		{Name: "InRepoNodeLink", RootPath: repoMain, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-ext-env"}, Developer: app.AttachProfileSelection{Name: "dev-repo-node"}},
+		{Name: "InCommonDirNodeLink", RootPath: linkedWT, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-ext-env"}, Developer: app.AttachProfileSelection{Name: "dev-common-node"}},
+		{Name: "InRepoCodexLink", RootPath: repoMain, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-repo-cdx"}, Developer: app.AttachProfileSelection{Name: "dev-ext-node"}},
+		{Name: "InRepoExecLink", RootPath: repoMain, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-ext-env"}, Developer: app.AttachProfileSelection{Name: "dev-repo-exec"}},
+		{Name: "InRepoEnvPath", RootPath: repoMain, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-ext-env"}, Developer: app.AttachProfileSelection{Name: "dev-repo-path"}},
+		{Name: "TwoHopViaRepo", RootPath: repoMain, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-ext-env"}, Developer: app.AttachProfileSelection{Name: "dev-two-hop"}},
+	} {
+		assertAttachBlockedNoLeak(t, f.s, svc, req, 0, extDir, repoMain, linkedWT)
+	}
+
+	// Symlinked artelctl inside repoMain pointing to external artelctl is also rejected before write.
+	badArtelctlCfg := acp.CloneConfig(cfg)
+	badArtelctlCfg.Artelctl = repoArtelctlLink
+	rtBadCLI, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, badArtelctlCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcBadCLI := app.NewProjectAttachmentService(f.s, rtBadCLI, app.NewProjectReadinessWithRuntime(f.s, paths, instance, rtBadCLI), paths, instance, nil)
+	assertAttachBlockedNoLeak(t, f.s, svcBadCLI, app.AttachProjectRequest{
+		Name: "InRepoArtelctlLink", RootPath: repoMain, ExpectedHead: shaMain,
+		Coordinator: app.AttachProfileSelection{Name: "coord-ext-env"}, Developer: app.AttachProfileSelection{Name: "dev-ext-node"},
+	}, 0, extDir, repoMain)
+
+	// Normal external env/CODEX_PATH and Node/script commands attach cleanly and pass readiness.
+	receipt, _ := mustAttachProject(t, svc, "", app.AttachProjectRequest{
+		Name: "ExternalCommandsOK", RootPath: repoClean, ExpectedHead: shaClean,
+		Coordinator: app.AttachProfileSelection{Name: "coord-ext-env"}, Developer: app.AttachProfileSelection{Name: "dev-ext-node"},
+	})
+	if rep, err := readiness.Check(t.Context(), receipt.Project.ID); err != nil || !rep.Ready {
+		t.Fatalf("expected clean external commands attach ready, got %+v err=%v", rep, err)
+	}
+	assertSentinelUntouched(t, marker)
+}

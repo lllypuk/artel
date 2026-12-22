@@ -1660,3 +1660,145 @@ func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t 
 		t.Fatalf("ACPWorkers.Run exited with error on clean shutdown: %v", err)
 	}
 }
+
+func setProjectArchivedAndRefresh(t *testing.T, s *store.Store, rt *app.ACPRuntime, projectID string, archived bool, expectedVersion int64) {
+	t.Helper()
+	if _, err := app.New(s).Execute(t.Context(), uuid.NewV4().String(), "PATCH", "/v1/projects/"+projectID, app.Command{
+		Action: app.EditProject, ProjectID: projectID, Archived: &archived, ExpectedVersion: expectedVersion,
+	}); err != nil {
+		t.Fatalf("PATCH archived=%v: %v", archived, err)
+	}
+	if _, err := rt.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh after archived=%v: %v", archived, err)
+	}
+}
+
+// TestACPWorkersSlotResumesWhenSuperviseSkipsIntermediateAbsentSnapshot reproduces
+// the exact slot-vs-supervisor race: a project's slot observes an intermediate
+// snapshot where the project is absent (e.g. archived), while supervise is delayed
+// until after a second refresh restores the project and skips the intermediate
+// snapshot. The slot must remain live and resume real dispatch without double
+// execution, while enforcing both per-project and shared-Git-repo concurrency
+// limits during an active turn.
+func TestACPWorkersSlotResumesWhenSuperviseSkipsIntermediateAbsentSnapshot(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projP, _ := createBoundTestProject(t, f, "slot-race-main")
+	linkedPath := filepath.Join(filepath.Dir(projP.RootPath), "slot-race-linked")
+	runGitInDir(t, projP.RootPath, "worktree", "add", "-b", "slot-race-linked", linkedPath)
+	linkedPath, err = filepath.EvalSymlinks(linkedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projL := decode[domain.Project](t, f.run(app.Command{Action: app.CreateProject, Name: ptr("slot-race-linked"), RootPath: ptr(linkedPath)}))
+	commonDir := filepath.Join(projP.RootPath, ".git")
+	bindProjectInStore(t, f.s, makeFullProjectBinding(projP, commonDir, "sha1", cat, false, false, 1))
+	bindProjectInStore(t, f.s, makeFullProjectBinding(projL, commonDir, "sha1", cat, false, false, 1))
+
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
+
+	initialSynced := make(chan struct{})
+	superviseBlocked := make(chan struct{})
+	releaseSupervise := make(chan struct{})
+	slotSawMissing := make(chan struct{})
+	var syncCalls atomic.Int32
+	var missingOnce sync.Once
+	t.Cleanup(app.SetPoolSuperviseSyncHookForTest(func(ctx context.Context) {
+		switch syncCalls.Add(1) {
+		case 1:
+			close(initialSynced)
+		case 2:
+			close(superviseBlocked)
+			select {
+			case <-releaseSupervise:
+			case <-ctx.Done():
+			}
+		}
+	}, func(projectID string) {
+		if projectID == projP.ID {
+			missingOnce.Do(func() { close(slotSawMissing) })
+		}
+	}))
+
+	entered := make(chan string, 8)
+	releaseP1 := make(chan struct{})
+	var inFlight, maxInFlight atomic.Int32
+	var runsMu sync.Mutex
+	runs := make(map[string]int)
+	var reqP1ID atomic.Pointer[string]
+	t.Cleanup(app.SetRunACPForTest(func(ctx context.Context, turn acp.Turn) (acp.TurnObservation, error) {
+		if err := turn.BeforePrompt("s-"+turn.RequestID, acp.SessionInfo{}); err != nil {
+			return acp.TurnObservation{}, err
+		}
+		recordAtomicMax(inFlight.Add(1), &maxInFlight)
+		defer inFlight.Add(-1)
+		runsMu.Lock()
+		runs[turn.RequestID]++
+		runsMu.Unlock()
+		entered <- turn.RequestID
+		if p1 := reqP1ID.Load(); p1 != nil && turn.RequestID == *p1 {
+			select {
+			case <-releaseP1:
+			case <-ctx.Done():
+				return acp.TurnObservation{}, ctx.Err()
+			}
+		}
+		return acp.TurnObservation{PromptStarted: true, PromptFinished: true}, startAndAskCoordinator(ctx, f.s, turn.RequestID, "ok")
+	}))
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "test", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	defer stop()
+
+	waitFenceSignal(t, initialSynced, "initial supervise sync")
+
+	// 1. Snapshot gen 2 removes projP; supervise blocks before reading it while projP's slot observes it absent.
+	setProjectArchivedAndRefresh(t, f.s, rt, projP.ID, true, projP.Version)
+	waitFenceSignal(t, superviseBlocked, "supervise blocked before sync")
+	waitFenceSignal(t, slotSawMissing, "slot observed intermediate absent snapshot")
+
+	// 2. Snapshot gen 3 restores projP BEFORE supervise resumes, so supervise skips gen 2 completely.
+	setProjectArchivedAndRefresh(t, f.s, rt, projP.ID, false, projP.Version+1)
+	close(releaseSupervise)
+
+	// 3. Submit work on projP (2 requests, limit=1) and linked worktree projL (shared Git repo, limit=1).
+	reqP1 := decode[domain.Request](t, mustMutateReq(t, f.s, projP.ID, "Resumed P1")).ID
+	reqP1ID.Store(&reqP1)
+	waitTurnEntered(t, entered, reqP1)
+
+	reqP2 := decode[domain.Request](t, mustMutateReq(t, f.s, projP.ID, "Queued P2")).ID
+	reqL1 := decode[domain.Request](t, mustMutateReq(t, f.s, projL.ID, "Shared Repo L1")).ID
+
+	// Rapid archive+restore refresh while reqP1 is actively running must not cause double dispatch or exceed limits.
+	setProjectArchivedAndRefresh(t, f.s, rt, projP.ID, true, projP.Version+2)
+	setProjectArchivedAndRefresh(t, f.s, rt, projP.ID, false, projP.Version+3)
+	assertNoTurnEnteredWithin(t, entered, 500*time.Millisecond, "exceeded project or shared Git repo limit during active turn")
+
+	close(releaseP1)
+	waitRequestTurnClosedUnblocked(t, f.s, reqP1)
+	waitRequestTurnClosedUnblocked(t, f.s, reqP2)
+	waitRequestTurnClosedUnblocked(t, f.s, reqL1)
+	stop()
+
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("expected max concurrent turns across project and shared Git repo == 1, got %d", maxInFlight.Load())
+	}
+	runsMu.Lock()
+	defer runsMu.Unlock()
+	for _, id := range []string{reqP1, reqP2, reqL1} {
+		if runs[id] != 1 {
+			t.Fatalf("expected exactly 1 execution for %s, got %d (runs=%v)", id, runs[id], runs)
+		}
+	}
+}
