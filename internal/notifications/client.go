@@ -101,6 +101,9 @@ func IsUnauthorized(err error) bool {
 
 // IsResetRequired reports whether err indicates a cursor/instance reset error.
 func IsResetRequired(err error) bool {
+	if errors.Is(err, requestevents.ErrResetRequired) || errors.Is(err, local.ErrDaemonDatabaseChanged) {
+		return true
+	}
 	apiErr, ok := IsAPIError(err)
 	return ok && apiErr.Code == "reset_required"
 }
@@ -108,7 +111,7 @@ func IsResetRequired(err error) bool {
 // IsTransient reports whether err represents a transport, timeout, 429, or 5xx
 // failure whose server outcome may be retryable or unknown.
 func IsTransient(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrResponseTooLarge) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrResponseTooLarge) || IsResetRequired(err) {
 		return false
 	}
 	var valErr validationError
@@ -188,6 +191,9 @@ func (c *Client) doJSON(ctx context.Context, method, path, key string, body, out
 	}
 	// #nosec G704 -- Numeric loopback endpoint validated via local.Endpoint; proxies and redirects disabled.
 	resp, err := c.http.Do(req)
+	if errors.Is(err, local.ErrDaemonDatabaseChanged) {
+		return requestevents.ErrResetRequired
+	}
 	if err != nil {
 		return fmt.Errorf("local API unavailable: %w", err)
 	}

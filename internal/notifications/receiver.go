@@ -792,7 +792,7 @@ func (r *Receiver) deliverOne(ctx context.Context, cancel context.CancelFunc, fa
 			r.closeStaleClaimedAttempt(ctx, cancel, fatalMu, fatalErr, claimed)
 			return
 		}
-		r.closeTransientUnstartedAttempt(ctx, claimed)
+		r.closeTransientUnstartedAttempt(ctx, cancel, fatalMu, fatalErr, claimed)
 		return
 	}
 	if !fresh {
@@ -967,6 +967,10 @@ func (r *Receiver) closeStaleClaimedAttempt(ctx context.Context, cancel context.
 	}
 	recorded, err := r.client.RecordAttempt(reportCtx, claimed.Notification.ID, claimed.Attempt.ID, key, res.AttemptInput())
 	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
+			return
+		}
 		if !IsConflict(err) && !IsNotFound(err) {
 			r.savePendingReport(claimed.Notification, claimed.Attempt.ID, key, res)
 		}
@@ -988,7 +992,7 @@ func (r *Receiver) closeStaleClaimedAttempt(ctx context.Context, cancel context.
 	})
 }
 
-func (r *Receiver) closeTransientUnstartedAttempt(ctx context.Context, claimed domain.NotificationClaimResult) {
+func (r *Receiver) closeTransientUnstartedAttempt(ctx context.Context, cancel context.CancelFunc, fatalMu *sync.Mutex, fatalErr *error, claimed domain.NotificationClaimResult) {
 	reportCtx, reportCancel := context.WithTimeout(context.WithoutCancel(ctx), recordShutdownTimeout)
 	defer reportCancel()
 	key := uuid.NewV4().String()
@@ -997,6 +1001,10 @@ func (r *Receiver) closeTransientUnstartedAttempt(ctx context.Context, claimed d
 		FailureReason: domain.NotificationFailureTemporaryError,
 	}
 	if _, err := r.client.RecordAttempt(reportCtx, claimed.Notification.ID, claimed.Attempt.ID, key, res.AttemptInput()); err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
+			return
+		}
 		if !IsConflict(err) && !IsNotFound(err) {
 			r.savePendingReport(claimed.Notification, claimed.Attempt.ID, key, res)
 		}
@@ -1010,6 +1018,10 @@ func (r *Receiver) recordAttemptOutcome(ctx context.Context, cancel context.Canc
 	recordKey := uuid.NewV4().String()
 	recorded, err := r.client.RecordAttempt(reportCtx, claimed.Notification.ID, claimed.Attempt.ID, recordKey, sendRes.AttemptInput())
 	if err != nil {
+		if IsUnauthorized(err) || IsResetRequired(err) {
+			recordFatalErr(cancel, fatalMu, fatalErr, wrapResetRequired(err))
+			return
+		}
 		if IsConflict(err) || IsNotFound(err) {
 			return
 		}
