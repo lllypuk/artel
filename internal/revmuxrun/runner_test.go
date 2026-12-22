@@ -371,6 +371,42 @@ func TestRunnerSymlinkedBinaryAndWorkdirEscapeRejection(t *testing.T) {
 	}
 }
 
+func TestRunnerRejectsIntermediateSymlinkHopInProtectedRoots(t *testing.T) {
+	_, cfg, in, _, _ := setupRunnerTestFixture(t)
+	siblingWT := t.TempDir()
+	in.ProtectedRoots = append(in.ProtectedRoots, siblingWT)
+
+	bounceBin := filepath.Join(siblingWT, "revmux-bounce")
+	if err := os.Symlink(cfg.Binary, bounceBin); err != nil {
+		t.Fatal(err)
+	}
+	extViaBounce := filepath.Join(t.TempDir(), "revmux-via-sibling")
+	if err := os.Symlink(bounceBin, extViaBounce); err != nil {
+		t.Fatal(err)
+	}
+	cfgBounce := cfg
+	cfgBounce.Binary = extViaBounce
+	res := Run(t.Context(), cfgBounce, in)
+	if res.Outcome != OutcomeError || !strings.Contains(res.Reason, "overlaps protected paths") {
+		t.Fatalf("expected intermediate symlink hop through protected sibling worktree to fail, got %+v", res)
+	}
+
+	agyBounce := filepath.Join(siblingWT, "agy-bounce")
+	if err := os.Symlink(cfg.Binary, agyBounce); err != nil {
+		t.Fatal(err)
+	}
+	extAgyViaBounce := filepath.Join(t.TempDir(), "agy-via-sibling")
+	if err := os.Symlink(agyBounce, extAgyViaBounce); err != nil {
+		t.Fatal(err)
+	}
+	cfgAgy := cfg
+	cfgAgy.AgyBin = extAgyViaBounce
+	res = Run(t.Context(), cfgAgy, in)
+	if res.Outcome != OutcomeError || !strings.Contains(res.Reason, "overlaps protected paths") {
+		t.Fatalf("expected AgyBin intermediate symlink hop through protected sibling worktree to fail, got %+v", res)
+	}
+}
+
 func TestRunnerCleanupPendingPreservesTypedError(t *testing.T) {
 	_, cfg, in, reviewsRoot, reqID := setupRunnerTestFixture(t)
 	orig := runSupervisedCommand

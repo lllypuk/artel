@@ -129,25 +129,34 @@ func (s *Store) ListProjectOpenWorkspaces(
 	if err != nil {
 		return "", nil, nil, err
 	}
-	if len(openWorkspaces) == 0 || len(extraProjectIDs) == 0 {
+	if len(openWorkspaces) == 0 {
 		return projectRoot, openWorkspaces, nil, tx.Commit()
 	}
-	extraRoots = make(map[string]string, len(extraProjectIDs))
-	idsJSON, err := json.Marshal(extraProjectIDs)
-	if err != nil {
-		return "", nil, nil, err
+	limit := normalizeConcurrencyLimit(opts.MaxConcurrent)
+	if len(extraProjectIDs) == 0 && limit <= 1 {
+		return projectRoot, openWorkspaces, nil, tx.Commit()
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT id, root_path FROM projects WHERE archived=0 AND id IN (SELECT value FROM json_each(?))", string(idsJSON))
+	wantExtra := make(map[string]bool, len(extraProjectIDs))
+	for _, id := range extraProjectIDs {
+		if id != "" && id != projectID {
+			wantExtra[id] = true
+		}
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT id, root_path FROM projects WHERE archived=0 AND id!=?", projectID)
 	if err != nil {
 		return "", nil, nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	extraRoots = make(map[string]string)
 	for rows.Next() {
 		var id, root string
 		if err := rows.Scan(&id, &root); err != nil {
 			return "", nil, nil, err
 		}
-		if root != "" {
+		if root == "" {
+			continue
+		}
+		if wantExtra[id] || (limit > 1 && normalizeConcurrencyLimit(opts.ProjectLimits[id]) < limit) {
 			extraRoots[id] = root
 		}
 	}

@@ -287,8 +287,19 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 	}
 	wsInspect := manager.InspectProject(ctx, p.RootPath)
 	wsCheck := r.buildWorkspaceCheck(p.RootPath, wsInspect)
-	acpCheck := r.buildACPCheck(ctx, snap, p.ID, hasACPProj, acpProj, p.RootPath, wsInspect)
-	reviewCheck := r.buildReviewCheck(snap, summary.ReviewMode, hasACPProj, acpProj.Review, p.RootPath, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot)
+	var (
+		boundaryRoots []string
+		rootErr       error
+	)
+	if wsInspect.GitRepository {
+		boundaryRoots, rootErr = collectRepositoryBoundaryRoots(ctx, p.RootPath, "", wsInspect.RepoCommonDir)
+	}
+	if rootErr != nil || len(boundaryRoots) == 0 {
+		boundaryRoots = repositoryBoundaryRoots(p.RootPath, wsInspect.RepoCommonDir)
+	}
+	_, bound := snap.Resolved.BoundProjects[p.ID]
+	acpCheck := r.buildACPCheck(snap, p.ID, bound, hasACPProj, acpProj, p.RootPath, wsInspect, boundaryRoots, rootErr)
+	reviewCheck := r.buildReviewCheckWithRoots(snap, summary.ReviewMode, bound, hasACPProj, acpProj.Review, p.RootPath, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, boundaryRoots, wsInspect.GitRepository, rootErr)
 
 	ready := projectCheck.Status == CheckPass &&
 		wsCheck.Status == CheckPass &&
@@ -330,12 +341,13 @@ func hasResearchCoordinatorInSnapshot(snap *ACPRuntimeSnapshot, projectID string
 	return nil
 }
 
-func (r *ProjectReadiness) checkResearchCoordinator(snap *ACPRuntimeSnapshot, proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string) (acp.ResolvedLaunch, error) {
+func (r *ProjectReadiness) checkResearchCoordinator(snap *ACPRuntimeSnapshot, proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string, repoRoots []string) (acp.ResolvedLaunch, error) {
 	if len(proj.Coordinator.Command) == 0 || proj.Coordinator.Home == "" || proj.Coordinator.Model == "" {
 		return acp.ResolvedLaunch{}, domain.Conflict("project coordinator profile is incomplete; manual propose remains available")
 	}
+	boundaryRoots := repositoryBoundaryRoots(projectRoot, repoCommonDir, repoRoots...)
 	var homeIssues []ReadinessIssue
-	if !r.checkProfileHome(proj.Coordinator.Home, projectRoot, repoCommonDir, worktreesRoot, &homeIssues) {
+	if !verifyRoleHomeAgainstRoots(proj.Coordinator.Home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot, boundaryRoots, &homeIssues) {
 		if len(homeIssues) > 0 && homeIssues[0].Message != "" {
 			return acp.ResolvedLaunch{}, domain.Conflict(homeIssues[0].Message)
 		}
@@ -421,21 +433,25 @@ func (r *ProjectReadiness) researchLaunch(projectID, projectRoot, repoCommonDir,
 	return r.researchLaunchWithSnapshot(context.Background(), r.snapshot(), projectID, projectRoot, repoCommonDir, worktreesRoot)
 }
 
-func boundNativeResearchBlockedPaths(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir string) ([]string, error) {
-	if snap == nil {
-		return nil, nil
+func resolveResearchRepoBoundaryRoots(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir string) (boundaryRoots, blockedLaunchPaths []string, err error) {
+	bound := snap != nil && snap.Resolved.BoundProjects != nil
+	if bound {
+		_, bound = snap.Resolved.BoundProjects[projectID]
 	}
-	if _, bound := snap.Resolved.BoundProjects[projectID]; !bound {
-		return nil, nil
-	}
-	roots, err := collectRepositoryBoundaryRoots(ctx, projectRoot, "", repoCommonDir)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return nil, err
+	roots, collectErr := collectRepositoryBoundaryRoots(ctx, projectRoot, "", repoCommonDir)
+	if collectErr != nil {
+		if errors.Is(collectErr, context.DeadlineExceeded) || errors.Is(collectErr, context.Canceled) {
+			return nil, nil, collectErr
 		}
-		return nil, domain.Conflict("bound project repository worktree roots could not be verified")
+		if bound {
+			return nil, nil, domain.Conflict("bound project repository worktree roots could not be verified")
+		}
+		return repositoryBoundaryRoots(projectRoot, repoCommonDir), nil, nil
 	}
-	return roots, nil
+	if bound {
+		return roots, roots, nil
+	}
+	return roots, nil, nil
 }
 
 func (r *ProjectReadiness) researchLaunchWithSnapshot(ctx context.Context, snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir, worktreesRoot string) (researchLaunch, error) {
@@ -460,13 +476,12 @@ func (r *ProjectReadiness) researchLaunchWithSnapshot(ctx context.Context, snap 
 		Policy       [sha256.Size]byte
 	}{Mode: mode}
 	var resolved acp.ResolvedLaunch
-	var blockedLaunchPaths []string
+	boundaryRoots, blockedLaunchPaths, err := resolveResearchRepoBoundaryRoots(ctx, snap, projectID, projectRoot, repoCommonDir)
+	if err != nil {
+		return researchLaunch{}, err
+	}
 	if mode == acp.ResearchNative {
-		blockedLaunchPaths, err = boundNativeResearchBlockedPaths(ctx, snap, projectID, projectRoot, repoCommonDir)
-		if err != nil {
-			return researchLaunch{}, err
-		}
-		resolved, err = r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot, blockedLaunchPaths...)
+		resolved, err = r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots, blockedLaunchPaths)
 		if err != nil {
 			return researchLaunch{}, err
 		}
@@ -480,10 +495,11 @@ func (r *ProjectReadiness) researchLaunchWithSnapshot(ctx context.Context, snap 
 		input.Policy = sha256.Sum256(policy)
 	} else {
 		input.Profile = proj.Coordinator
-		resolved, err = r.checkResearchCoordinator(snap, proj, projectRoot, repoCommonDir, worktreesRoot)
+		resolved, err = r.checkResearchCoordinator(snap, proj, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots)
 		if err != nil {
 			return researchLaunch{}, err
 		}
+		blockedLaunchPaths = nil
 	}
 	input.Executable = resolved.Executable
 	input.Dependencies = resolved.Dependencies
@@ -506,23 +522,23 @@ func (r *ProjectReadiness) researchLaunchWithSnapshot(ctx context.Context, snap 
 // without starting an adapter. Policy support is verified during the ACP session.
 func (r *ProjectReadiness) CheckNativeResearchPaths(projectID, projectRoot, repoCommonDir, worktreesRoot string) (string, error) {
 	snap := r.snapshot()
-	blockedLaunchPaths, err := boundNativeResearchBlockedPaths(context.Background(), snap, projectID, projectRoot, repoCommonDir)
+	boundaryRoots, blockedLaunchPaths, err := resolveResearchRepoBoundaryRoots(context.Background(), snap, projectID, projectRoot, repoCommonDir)
 	if err != nil {
 		return "", err
 	}
-	resolved, err := r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot, blockedLaunchPaths...)
+	resolved, err := r.checkNativeResearchLaunchWithSnapshot(snap, projectID, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots, blockedLaunchPaths)
 	return resolved.Executable, err
 }
 
-func (r *ProjectReadiness) checkNativeResearchLaunchWithSnapshot(snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir, worktreesRoot string, blockedLaunchPaths ...string) (acp.ResolvedLaunch, error) {
+func (r *ProjectReadiness) checkNativeResearchLaunchWithSnapshot(snap *ACPRuntimeSnapshot, projectID, projectRoot, repoCommonDir, worktreesRoot string, boundaryRoots, blockedLaunchPaths []string) (acp.ResolvedLaunch, error) {
 	proj, ok := loadedProjectFromSnapshot(snap, projectID)
 	if !ok || !proj.Research.ValidNative() {
 		return acp.ResolvedLaunch{}, domain.Conflict("trusted research profile is not configured; manual propose remains available")
 	}
-	return r.checkNativeResearchProfileWithSnapshot(snap, projectID, proj, projectRoot, repoCommonDir, worktreesRoot, blockedLaunchPaths...)
+	return r.checkNativeResearchProfileWithSnapshot(snap, projectID, proj, projectRoot, repoCommonDir, worktreesRoot, boundaryRoots, blockedLaunchPaths)
 }
 
-func (r *ProjectReadiness) checkNativeResearchProfileWithSnapshot(snap *ACPRuntimeSnapshot, projectID string, proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string, blockedLaunchPaths ...string) (acp.ResolvedLaunch, error) {
+func (r *ProjectReadiness) checkNativeResearchProfileWithSnapshot(snap *ACPRuntimeSnapshot, projectID string, proj acp.Project, projectRoot, repoCommonDir, worktreesRoot string, boundaryRoots, blockedLaunchPaths []string) (acp.ResolvedLaunch, error) {
 	if !proj.Research.ValidNative() {
 		return acp.ResolvedLaunch{}, domain.Conflict("trusted research profile is incomplete")
 	}
@@ -530,19 +546,33 @@ func (r *ProjectReadiness) checkNativeResearchProfileWithSnapshot(snap *ACPRunti
 	if worktreesRoot == "" && r.paths.DataDir != "" {
 		worktreesRoot = r.paths.DataDir + ".worktrees"
 	}
+	repoRoots := repositoryBoundaryRoots(projectRoot, repoCommonDir, append(boundaryRoots, blockedLaunchPaths...)...)
+	daemonProtected := daemonProtectedPaths(r.paths, r.instance, worktreesRoot)
 	if local.ValidatePrivateDir(profile.Home) != nil ||
-		homeOverlapsDaemon(profile.Home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot) ||
-		homeOverlapsProject(profile.Home, projectRoot, repoCommonDir) {
+		pathOverlapsAnyRoot(profile.Home, daemonProtected) ||
+		pathOverlapsAnyRoot(profile.Home, repoRoots) {
 		return acp.ResolvedLaunch{}, domain.Conflict("trusted research HOME must be private and separate from project and daemon state")
 	}
-	// Check the selected HOME against other roles even when another role uses
-	// a symlink alias, or two profiles declare the same HOME.
+	if local.CheckNoSymlinks(proj.Research.PolicyFile) != nil ||
+		pathOverlapsAnyRoot(proj.Research.PolicyFile, daemonProtected) ||
+		pathOverlapsAnyRoot(proj.Research.PolicyFile, repoRoots) {
+		return acp.ResolvedLaunch{}, domain.Conflict("trusted research policy file must be canonical and separate from project and daemon state")
+	}
+	// Check the selected HOME and policy file against other roles even when
+	// another role uses a symlink alias, or two profiles declare the same HOME.
 	otherConfig := configExcludingProjectResearch(snap.Resolved.Config, projectID, proj)
 	protected := ResearchPrivateDeniedPaths(r.paths, r.instance, otherConfig)
+	forbidden := WorkspaceForbiddenRoots(r.paths, r.instance, otherConfig)
 	if err := checkNativeResearchHome(profile.Home, protected); err != nil {
 		return acp.ResolvedLaunch{}, err
 	}
-	if err := checkNativeResearchHome(profile.Home, WorkspaceForbiddenRoots(r.paths, r.instance, otherConfig)); err != nil {
+	if err := checkNativeResearchHome(profile.Home, forbidden); err != nil {
+		return acp.ResolvedLaunch{}, err
+	}
+	if err := checkNativeResearchHome(proj.Research.PolicyFile, protected); err != nil {
+		return acp.ResolvedLaunch{}, err
+	}
+	if err := checkNativeResearchHome(proj.Research.PolicyFile, forbidden); err != nil {
 		return acp.ResolvedLaunch{}, err
 	}
 	protected = append(protected, profile.Home)
@@ -587,7 +617,7 @@ func configExcludingProjectResearch(cfg acp.Config, projectID string, proj acp.P
 
 func checkNativeResearchHome(home string, protected []string) error {
 	for _, root := range protected {
-		if homeOverlapsProject(root, home, "") {
+		if pathOverlapsAnyRoot(root, []string{home}) {
 			return domain.Conflict("trusted research HOME overlaps another configured private path")
 		}
 	}
@@ -718,7 +748,16 @@ func (r *ProjectReadiness) buildWorkspaceCheck(projectRoot string, inspect workt
 	return check
 }
 
-func (r *ProjectReadiness) buildACPCheck(ctx context.Context, snap *ACPRuntimeSnapshot, projectID string, hasACPProj bool, proj acp.Project, projectRoot string, wsInspect worktree.ProjectInspection) ACPReadinessCheck {
+func (r *ProjectReadiness) buildACPCheck(
+	snap *ACPRuntimeSnapshot,
+	projectID string,
+	bound, hasACPProj bool,
+	proj acp.Project,
+	projectRoot string,
+	wsInspect worktree.ProjectInspection,
+	boundaryRoots []string,
+	rootErr error,
+) ACPReadinessCheck {
 	out := ACPReadinessCheck{
 		Required: true,
 		Artelctl: BasicCheck{Status: CheckNotChecked, Required: true, Issues: []ReadinessIssue{}},
@@ -759,8 +798,9 @@ func (r *ProjectReadiness) buildACPCheck(ctx context.Context, snap *ACPRuntimeSn
 		return out
 	}
 
-	var blockedPaths []string
-	if binding, bound := snap.Resolved.BoundProjects[projectID]; bound {
+	var launchBlockedPaths []string
+	if bound {
+		binding := snap.Resolved.BoundProjects[projectID]
 		if binding.CanonicalRoot != "" && projectRoot != binding.CanonicalRoot {
 			appendUniqueIssue(&out.Issues, string(acp.BindingIssueRootMismatch), "stored project ACP binding root does not match registered project root")
 		}
@@ -771,20 +811,15 @@ func (r *ProjectReadiness) buildACPCheck(ctx context.Context, snap *ACPRuntimeSn
 			if binding.ObjectFormat != "" && wsInspect.ObjectFormat != "" && wsInspect.ObjectFormat != binding.ObjectFormat {
 				appendUniqueIssue(&out.Issues, string(acp.BindingIssueObjectFormatMismatch), "bound project Git object format does not match stored binding")
 			}
-			roots, rootErr := collectRepositoryBoundaryRoots(ctx, projectRoot, "", wsInspect.RepoCommonDir)
 			if rootErr != nil {
 				appendUniqueIssue(&out.Issues, "acp_repo_roots_unavailable", "bound project repository worktree roots could not be verified")
-				blockedPaths = nonEmptyPaths(projectRoot, wsInspect.RepoCommonDir)
-			} else {
-				blockedPaths = roots
 			}
-		} else {
-			blockedPaths = nonEmptyPaths(projectRoot, wsInspect.RepoCommonDir)
 		}
+		launchBlockedPaths = boundaryRoots
 	}
 
-	out.Coordinator = r.checkRoleProfileWithBlockedPaths(snap, proj.Coordinator, projectRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, blockedPaths...)
-	out.Developer = r.checkRoleProfileWithBlockedPaths(snap, proj.Developer, projectRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, blockedPaths...)
+	out.Coordinator = r.checkRoleProfileWithRoots(snap, proj.Coordinator, wsInspect.WorktreesRoot, launchBlockedPaths, boundaryRoots)
+	out.Developer = r.checkRoleProfileWithRoots(snap, proj.Developer, wsInspect.WorktreesRoot, launchBlockedPaths, boundaryRoots)
 	if out.Artelctl.Status == CheckPass && out.Coordinator.Status == CheckPass && out.Developer.Status == CheckPass && len(out.Issues) == 0 {
 		out.Status = CheckPass
 	} else {
@@ -804,7 +839,7 @@ func checkArtelctlExecutable(path string) BasicCheck {
 	return check
 }
 
-func (r *ProjectReadiness) checkRoleProfileWithBlockedPaths(snap *ACPRuntimeSnapshot, profile acp.Profile, projectRoot, repoCommonDir, worktreesRoot string, blockedPaths ...string) RoleReadinessCheck {
+func (r *ProjectReadiness) checkRoleProfileWithRoots(snap *ACPRuntimeSnapshot, profile acp.Profile, worktreesRoot string, launchBlockedPaths, repoBoundaryRoots []string) RoleReadinessCheck {
 	out := RoleReadinessCheck{Required: true, Issues: []ReadinessIssue{}}
 	if len(profile.Command) == 0 || profile.Home == "" || profile.Model == "" {
 		execOK := false
@@ -826,7 +861,7 @@ func (r *ProjectReadiness) checkRoleProfileWithBlockedPaths(snap *ACPRuntimeSnap
 			artelctl = snap.BaseConfig.Artelctl
 		}
 	}
-	_, launchErr := acp.VerifyRoleLaunchWithBlockedPaths(profile.Command, artelctl, blockedPaths...)
+	_, launchErr := acp.VerifyRoleLaunchWithBlockedPaths(profile.Command, artelctl, launchBlockedPaths...)
 	execOK := launchErr == nil
 	out.ExecutableOK = &execOK
 	if !execOK {
@@ -834,32 +869,16 @@ func (r *ProjectReadiness) checkRoleProfileWithBlockedPaths(snap *ACPRuntimeSnap
 		appendUniqueIssue(&out.Issues, execCode, execMsg)
 	}
 
-	homeOK := r.checkProfileHome(profile.Home, projectRoot, repoCommonDir, worktreesRoot, &out.Issues)
+	homeOK := verifyRoleHomeAgainstRoots(profile.Home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot, repoBoundaryRoots, &out.Issues)
 	out.HomeOK = &homeOK
+	skillOK := verifyPlanningSkillPathAgainstRoots(profile.PlanningSkill, r.paths, r.instance, worktreesRoot, repoBoundaryRoots, len(launchBlockedPaths) > 0, &out.Issues)
 
-	if execOK && homeOK && len(out.Issues) == 0 {
+	if execOK && homeOK && skillOK && len(out.Issues) == 0 {
 		out.Status = CheckPass
 	} else {
 		out.Status = CheckFail
 	}
 	return out
-}
-
-func (r *ProjectReadiness) checkProfileHome(home, projectRoot, repoCommonDir, worktreesRoot string, issues *[]ReadinessIssue) bool {
-	homeOK := true
-	if homeCode, homeMsg := checkCanonicalDir(home, "home"); homeCode != "" {
-		homeOK = false
-		appendUniqueIssue(issues, homeCode, homeMsg)
-	}
-	if homeOverlapsDaemon(home, r.paths.DataDir, r.paths.TokenFile, worktreesRoot) {
-		homeOK = false
-		appendUniqueIssue(issues, "home_overlaps_daemon_state", "profile HOME overlaps daemon data, credential, or worktrees state")
-	}
-	if homeOverlapsProject(home, projectRoot, repoCommonDir) {
-		homeOK = false
-		appendUniqueIssue(issues, "home_overlaps_project_root", "profile HOME overlaps registered project repository or Git common directory")
-	}
-	return homeOK
 }
 
 func launchIssue(err error) (code, msg string) {
@@ -870,7 +889,16 @@ func launchIssue(err error) (code, msg string) {
 	return "executable_not_executable", "configured executable is not executable"
 }
 
-func (r *ProjectReadiness) buildReviewCheck(snap *ACPRuntimeSnapshot, mode domain.ReviewMode, hasACPProj bool, cfg *acp.ReviewConfig, projectRoot, repoCommonDir, worktreesRoot string) ReviewReadinessCheck {
+func (r *ProjectReadiness) buildReviewCheckWithRoots(
+	snap *ACPRuntimeSnapshot,
+	mode domain.ReviewMode,
+	bound, hasACPProj bool,
+	cfg *acp.ReviewConfig,
+	projectRoot, repoCommonDir, worktreesRoot string,
+	repoRoots []string,
+	gitRepo bool,
+	rootErr error,
+) ReviewReadinessCheck {
 	required := mode == domain.ReviewModeRevmux
 	out := ReviewReadinessCheck{
 		Required: required,
@@ -904,74 +932,14 @@ func (r *ProjectReadiness) buildReviewCheck(snap *ACPRuntimeSnapshot, mode domai
 	}
 
 	reviewsRoot := ReviewsRoot(r.paths.DataDir)
-	protected := nonEmptyPaths(r.paths.DataDir, r.paths.TokenFile, projectRoot, repoCommonDir, worktreesRoot, reviewsRoot)
-
-	reviewsRootOK := r.checkReviewsRoot(reviewsRoot, projectRoot, repoCommonDir, worktreesRoot, &out.Issues)
-	out.ReviewsRootOK = &reviewsRootOK
-
-	binaryOK := checkRevmuxBinary(cfg.Binary, protected, &out.Issues)
-	out.BinaryOK = &binaryOK
-
-	configDirOK := checkRevmuxDir(cfg.ConfigDir, "revmux_config_dir", protected, &out.Issues)
-	out.ConfigDirOK = &configDirOK
-
-	homeOK := checkRevmuxDir(cfg.Home, "revmux_home", protected, &out.Issues)
-	out.HomeOK = &homeOK
-
-	pathDirsOK := checkRevmuxPathDirs(cfg.PathDirs, protected, &out.Issues)
-	out.PathDirsOK = &pathDirsOK
-
-	agyOK := true
-	if cfg.AgyBin != "" {
-		out.AgyBinConfigured = true
-		agyOK = checkRevmuxAgyBin(cfg.AgyBin, protected, &out.Issues)
-		out.AgyBinOK = &agyOK
+	checked := verifyReviewPathsWithRoots(r.paths, projectRoot, repoCommonDir, worktreesRoot, reviewsRoot, cfg, repoRoots)
+	checked.Required = required
+	checked.Mode = mode
+	if bound && gitRepo && rootErr != nil {
+		appendUniqueIssue(&checked.Issues, "revmux_repo_roots_unavailable", "bound project repository worktree roots could not be verified")
+		checked.Status = CheckFail
 	}
-
-	if reviewsRootOK && binaryOK && configDirOK && homeOK && pathDirsOK && agyOK && len(out.Issues) == 0 {
-		out.Status = CheckPass
-	} else {
-		out.Status = CheckFail
-	}
-	return out
-}
-
-func (r *ProjectReadiness) checkReviewsRoot(reviewsRoot, projectRoot, repoCommonDir, worktreesRoot string, issues *[]ReadinessIssue) bool {
-	if reviewsRoot == "" || !filepath.IsAbs(reviewsRoot) || filepath.Clean(reviewsRoot) != reviewsRoot {
-		appendUniqueIssue(issues, "reviews_root_unsafe", "daemon reviews root path is unsafe or non-canonical")
-		return false
-	}
-	if local.CheckNoSymlinks(reviewsRoot) != nil {
-		appendUniqueIssue(issues, "reviews_root_unsafe", "daemon reviews root must not traverse symlinks")
-		return false
-	}
-	err := local.ValidatePrivateDir(reviewsRoot)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		if unix.Access(filepath.Dir(reviewsRoot), unix.W_OK|unix.X_OK) != nil {
-			appendUniqueIssue(issues, "reviews_root_not_writable", "daemon reviews root parent directory is not writable or traversable")
-			return false
-		}
-	case err != nil:
-		appendUniqueIssue(issues, "reviews_root_unsafe", "daemon reviews root must be a private 0700 directory without symlinks")
-		return false
-	default:
-		if resolved, evalErr := filepath.EvalSymlinks(reviewsRoot); evalErr != nil || resolved != reviewsRoot {
-			appendUniqueIssue(issues, "reviews_root_unsafe", "daemon reviews root must be canonical")
-			return false
-		}
-		if unix.Access(reviewsRoot, unix.W_OK|unix.X_OK) != nil {
-			appendUniqueIssue(issues, "reviews_root_not_writable", "daemon reviews root directory is not writable or traversable")
-			return false
-		}
-	}
-	for _, other := range nonEmptyPaths(r.paths.DataDir, r.paths.TokenFile, projectRoot, repoCommonDir, worktreesRoot) {
-		if pathsOverlap(reviewsRoot, other) {
-			appendUniqueIssue(issues, "revmux_path_overlap", "revmux reviews root overlaps daemon or repository state")
-			return false
-		}
-	}
-	return true
+	return checked
 }
 
 func checkRevmuxBinary(path string, protected []string, issues *[]ReadinessIssue) bool {
@@ -985,16 +953,13 @@ func checkRevmuxBinary(path string, protected []string, issues *[]ReadinessIssue
 		ok = false
 		appendUniqueIssue(issues, "revmux_binary_path_invalid", "configured revmux binary directory contains a PATH separator")
 	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
+	if _, err := filepath.EvalSymlinks(path); err != nil {
 		appendUniqueIssue(issues, "revmux_binary_not_found", "configured revmux binary could not be resolved")
 		return false
 	}
-	for _, candidate := range []string{path, filepath.Dir(path), resolved} {
-		if overlapsAnyPath(candidate, protected) {
-			appendUniqueIssue(issues, "revmux_path_overlap", "revmux binary or its directory overlaps protected repository or daemon paths")
-			return false
-		}
+	if pathOverlapsAnyRoot(path, protected) || pathOverlapsAnyRoot(filepath.Dir(path), protected) {
+		appendUniqueIssue(issues, "revmux_path_overlap", "revmux binary or its directory overlaps protected repository or daemon paths")
+		return false
 	}
 	return ok
 }
@@ -1005,16 +970,13 @@ func checkRevmuxAgyBin(path string, protected []string, issues *[]ReadinessIssue
 		appendUniqueIssue(issues, code, msg)
 		return false
 	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
+	if _, err := filepath.EvalSymlinks(path); err != nil {
 		appendUniqueIssue(issues, "revmux_agy_bin_not_found", "configured revmux agy binary could not be resolved")
 		return false
 	}
-	for _, candidate := range []string{path, resolved} {
-		if overlapsAnyPath(candidate, protected) {
-			appendUniqueIssue(issues, "revmux_path_overlap", "revmux agy binary overlaps protected repository or daemon paths")
-			return false
-		}
+	if pathOverlapsAnyRoot(path, protected) {
+		appendUniqueIssue(issues, "revmux_path_overlap", "revmux agy binary overlaps protected repository or daemon paths")
+		return false
 	}
 	return true
 }
@@ -1025,7 +987,7 @@ func checkRevmuxDir(path, prefix string, protected []string, issues *[]Readiness
 		ok = false
 		appendUniqueIssue(issues, code, msg)
 	}
-	if path != "" && overlapsAnyPath(path, protected) {
+	if path != "" && pathOverlapsAnyRoot(path, protected) {
 		ok = false
 		appendUniqueIssue(issues, "revmux_path_overlap", "revmux configuration or home directory overlaps protected repository or daemon paths")
 	}
@@ -1044,7 +1006,7 @@ func checkRevmuxPathDirs(dirs, protected []string, issues *[]ReadinessIssue) boo
 			ok = false
 			appendUniqueIssue(issues, "revmux_path_dir_invalid", "revmux path_dirs entry is missing, non-canonical, or inaccessible")
 		}
-		if overlapsAnyPath(dir, protected) {
+		if pathOverlapsAnyRoot(dir, protected) {
 			ok = false
 			appendUniqueIssue(issues, "revmux_path_overlap", "revmux path_dirs entry overlaps protected repository or daemon paths")
 		}
@@ -1113,34 +1075,8 @@ func overlapsAnyPath(candidate string, protected []string) bool {
 	return false
 }
 
-func homeOverlapsDaemon(home, dataDir, tokenFile, worktreesRoot string) bool {
-	if home == "" {
-		return false
-	}
-	for _, protected := range nonEmptyPaths(dataDir, tokenFile, worktreesRoot) {
-		if pathsOverlap(home, protected) {
-			return true
-		}
-	}
-	return false
-}
-
 func homeOverlapsProject(home, projectRoot, repoCommonDir string) bool {
-	if home == "" {
-		return false
-	}
-	candidates := []string{home}
-	if resolved, err := filepath.EvalSymlinks(home); err == nil && resolved != home {
-		candidates = append(candidates, resolved)
-	}
-	for _, candidate := range candidates {
-		for _, protected := range nonEmptyPaths(projectRoot, repoCommonDir) {
-			if pathsOverlap(candidate, protected) {
-				return true
-			}
-		}
-	}
-	return false
+	return pathOverlapsAnyRoot(home, nonEmptyPaths(projectRoot, repoCommonDir))
 }
 
 func nonEmptyPaths(paths ...string) []string {

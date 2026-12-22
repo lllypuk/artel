@@ -689,18 +689,7 @@ func collectRepositoryBoundaryRoots(ctx context.Context, projectRoot, workdir, c
 }
 
 func collectProtectedRepoRoots(ctx context.Context, gitBin, projectRoot, workdir, commonDir string) ([]string, error) {
-	roots := nonEmptyPaths(workdir, commonDir)
-	if commonDir != "" && filepath.Base(commonDir) == ".git" {
-		if parent := filepath.Dir(commonDir); parent != "" && parent != "/" {
-			roots = append(roots, parent)
-		}
-	}
-	if projectRoot != "" {
-		roots = append(roots, projectRoot)
-		if resolved, err := filepath.EvalSymlinks(projectRoot); err == nil && resolved != "" {
-			roots = append(roots, resolved)
-		}
-	}
+	roots := repositoryBoundaryRoots(projectRoot, commonDir, workdir)
 	inspectDir := workdir
 	if inspectDir == "" {
 		inspectDir = projectRoot

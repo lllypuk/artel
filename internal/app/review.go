@@ -139,6 +139,26 @@ func (w *ACPWorkers) verifyReviewBinding(ctx context.Context, claimed *store.Cla
 	return "", nil
 }
 
+func (w *ACPWorkers) verifyReviewBoundaryPaths(ctx context.Context, projectRoot, worktreePath, repoCommonDir, reviewsRoot string, cfg *acp.ReviewConfig) ([]string, string) {
+	repoRoots, err := collectRepositoryBoundaryRoots(ctx, projectRoot, worktreePath, repoCommonDir)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ""
+		}
+		return nil, "project repository worktree roots could not be verified"
+	}
+	worktreesRoot := filepath.Clean(w.Paths.DataDir) + ".worktrees"
+	revCheck := verifyReviewPathsWithRoots(w.Paths, projectRoot, repoCommonDir, worktreesRoot, reviewsRoot, cfg, repoRoots)
+	if revCheck.Status != CheckPass {
+		return nil, firstIssueMessage(revCheck.Issues, "review configuration or workspace path is unsafe or overlaps daemon state")
+	}
+	protected := deduplicateCleanPaths(append(
+		nonEmptyPaths(projectRoot, repoCommonDir, w.Paths.DataDir, w.Paths.TokenFile, worktreesRoot),
+		repoRoots...,
+	))
+	return protected, ""
+}
+
 func (w *ACPWorkers) preflightReview(ctx context.Context, claimed *store.ClaimedReview, cfg *acp.ReviewConfig) (reviewsRoot, stopReason string, err error) {
 	if err := w.checkAdmission(); err != nil {
 		return "", "", err
@@ -161,6 +181,11 @@ func (w *ACPWorkers) preflightReview(ctx context.Context, claimed *store.Claimed
 		!w.safeRoots(cfg.ConfigDir, cfg.Home) ||
 		!w.safeReviewsRoot(reviewsRoot) {
 		return "", "review configuration or workspace path is unsafe or overlaps daemon state", nil
+	}
+	if _, reason := w.verifyReviewBoundaryPaths(ctx, claimed.Workspace.ProjectRoot, claimed.Workspace.WorktreePath, claimed.Workspace.RepoCommonDir, reviewsRoot, cfg); ctx.Err() != nil {
+		return "", "", nil
+	} else if reason != "" {
+		return "", reason, nil
 	}
 	return reviewsRoot, "", nil
 }
@@ -203,6 +228,17 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 	if err = w.checkAdmission(); err != nil {
 		return err
 	}
+	protectedRoots, preLaunchReason := w.verifyReviewBoundaryPaths(reviewCtx, verified.Binding.ProjectRoot, verified.Binding.WorktreePath, verified.Binding.RepoCommonDir, reviewsRoot, cfg)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if preLaunchReason != "" {
+		return w.finishReviewDirect(ctx, claimed, store.ReviewFinish{
+			State:      domain.RequestReviewError,
+			Findings:   []domain.RequestReviewFinding{},
+			StopReason: preLaunchReason,
+		}, maxRounds)
+	}
 
 	res := runRevmux(reviewCtx, revmuxrun.Config{
 		Binary:       cfg.Binary,
@@ -213,24 +249,21 @@ func (w *ACPWorkers) runReview(ctx context.Context, claimed *store.ClaimedReview
 		AgyBin:       cfg.AgyBin,
 		CodexSandbox: cfg.CodexSandbox,
 	}, revmuxrun.RunInput{
-		RequestID:    claimed.Review.RequestID,
-		Branch:       claimed.Workspace.Branch,
-		BaseRevision: claimed.Review.BaseRevision,
-		HeadRevision: claimed.Review.HeadRevision,
-		RevmuxTask:   claimed.Review.RevmuxTask,
-		RevmuxRun:    claimed.Review.RevmuxRun,
-		Profile:      claimed.Review.Profile,
-		MaxRounds:    claimed.TaskMaxRounds,
-		Workdir:      verified.Binding.WorktreePath,
-		ReviewsRoot:  reviewsRoot,
-		ProtectedRoots: []string{
-			claimed.Workspace.ProjectRoot, claimed.Workspace.RepoCommonDir,
-			w.Paths.DataDir, w.Paths.TokenFile,
-		},
-		Goal:         claimed.RequestGoal,
-		Verification: claimed.Review.Verification,
-		CardTitles:   claimed.CardTitles,
-		CleanupLock:  lock,
+		RequestID:      claimed.Review.RequestID,
+		Branch:         claimed.Workspace.Branch,
+		BaseRevision:   claimed.Review.BaseRevision,
+		HeadRevision:   claimed.Review.HeadRevision,
+		RevmuxTask:     claimed.Review.RevmuxTask,
+		RevmuxRun:      claimed.Review.RevmuxRun,
+		Profile:        claimed.Review.Profile,
+		MaxRounds:      claimed.TaskMaxRounds,
+		Workdir:        verified.Binding.WorktreePath,
+		ReviewsRoot:    reviewsRoot,
+		ProtectedRoots: protectedRoots,
+		Goal:           claimed.RequestGoal,
+		Verification:   claimed.Review.Verification,
+		CardTitles:     claimed.CardTitles,
+		CleanupLock:    lock,
 	})
 	if cleanupErr := reviewCleanupPendingErr(res); cleanupErr != nil {
 		return cleanupErr

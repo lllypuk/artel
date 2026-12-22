@@ -184,16 +184,98 @@ func validateReviewPathsOverlap(cfg Config, in RunInput, resolvedBins []string) 
 		}
 	}
 	trusted := []string{cfg.ConfigDir, cfg.Home, cfg.Binary, filepath.Dir(cfg.Binary)}
+	if cfg.AgyBin != "" {
+		trusted = append(trusted, cfg.AgyBin)
+	}
 	trusted = append(trusted, resolvedBins...)
 	trusted = append(trusted, cfg.PathDirs...)
-	for _, root := range protected {
-		for _, path := range trusted {
-			if root != "" && path != "" && pathsOverlap(root, path) {
-				return errors.New("revmux configuration or executable resolves inside workdir or overlaps protected paths")
-			}
+	for _, path := range trusted {
+		if path != "" && pathOverlapsProtectedRoots(path, protected) {
+			return errors.New("revmux configuration or executable resolves inside workdir or overlaps protected paths")
 		}
 	}
 	return nil
+}
+
+func pathOverlapsProtectedRoots(target string, protected []string) bool {
+	clean := filepath.Clean(target)
+	for _, root := range protected {
+		if root != "" && pathsOverlap(root, clean) {
+			return true
+		}
+	}
+	if !filepath.IsAbs(clean) || clean == "/" {
+		return false
+	}
+	resolved, hit := walkPathAgainstProtectedRoots(clean, protected)
+	if hit {
+		return true
+	}
+	for _, root := range protected {
+		if root != "" && pathsOverlap(root, resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+func walkPathAgainstProtectedRoots(clean string, protected []string) (string, bool) {
+	resolved := "/"
+	var remaining []string
+	for seg := range strings.SplitSeq(clean, "/") {
+		if seg != "" {
+			remaining = append(remaining, seg)
+		}
+	}
+	const maxHops = 40
+	hops := 0
+	for len(remaining) > 0 {
+		part := remaining[0]
+		remaining = remaining[1:]
+		if part == "." {
+			continue
+		}
+		if part == ".." {
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, part)
+		for _, root := range protected {
+			if root != "" && withinOrEqual(root, next) {
+				return next, true
+			}
+		}
+		info, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				return filepath.Join(append([]string{next}, remaining...)...), false
+			}
+			return next, true
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		hops++
+		if hops > maxHops {
+			return next, true
+		}
+		linkTarget, err := os.Readlink(next)
+		if err != nil || linkTarget == "" {
+			return next, true
+		}
+		if strings.HasPrefix(linkTarget, "/") {
+			resolved = "/"
+		}
+		var targetParts []string
+		for seg := range strings.SplitSeq(linkTarget, "/") {
+			if seg != "" {
+				targetParts = append(targetParts, seg)
+			}
+		}
+		remaining = append(targetParts, remaining...)
+	}
+	return resolved, false
 }
 
 func validateRunConfigAndInput(cfg Config, in RunInput) (string, error) {

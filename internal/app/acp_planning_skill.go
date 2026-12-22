@@ -104,6 +104,7 @@ func (w *ACPWorkers) resolveTurnPlanningSkill(
 	a *store.ACPAssignment,
 	binding store.RequestWorkspace,
 	skill *acp.PlanningSkill,
+	repoRoots []string,
 ) (*planningSkillTurn, string, string, bool) {
 	if skill == nil {
 		return nil, "", "", false
@@ -121,14 +122,14 @@ func (w *ACPWorkers) resolveTurnPlanningSkill(
 	if !inConsultation {
 		return nil, "", "", false
 	}
-	resolved, blockReason := w.preparePlanningSkill(instance, a.Workspace, binding, skill)
+	resolved, blockReason := w.preparePlanningSkill(instance, a.Workspace, binding, skill, repoRoots)
 	if blockReason != "" {
 		return nil, blockReason, acp.FailurePreflight, false
 	}
 	return resolved, "", "", false
 }
 
-func (w *ACPWorkers) preparePlanningSkill(instance, workspace string, binding store.RequestWorkspace, skill *acp.PlanningSkill) (*planningSkillTurn, string) {
+func (w *ACPWorkers) preparePlanningSkill(instance, workspace string, binding store.RequestWorkspace, skill *acp.PlanningSkill, repoRoots []string) (*planningSkillTurn, string) {
 	if skill == nil {
 		return nil, ""
 	}
@@ -139,17 +140,20 @@ func (w *ACPWorkers) preparePlanningSkill(instance, workspace string, binding st
 			Source:    planningSkillSourceSessionName,
 		}, ""
 	}
-	disallowed := []string{
+	disallowed := make([]string, 0, 9+len(repoRoots))
+	disallowed = append(disallowed,
 		w.Paths.DataDir,
 		w.Paths.TokenFile,
 		w.grantDirectory(instance),
 		ReviewsRoot(w.Paths.DataDir),
-		filepath.Clean(w.Paths.DataDir) + ".worktrees",
+		filepath.Clean(w.Paths.DataDir)+".worktrees",
 		workspace,
 		binding.ProjectRoot,
 		binding.RepoCommonDir,
 		binding.WorktreePath,
-	}
+	)
+	disallowed = append(disallowed, repoRoots...)
+	disallowed = deduplicateCleanPaths(disallowed)
 	secretFiles := []string{
 		w.Paths.TokenFile,
 		filepath.Join(w.Paths.DataDir, "artel.sqlite"),
@@ -181,10 +185,8 @@ func skillPathAllowed(path string, disallowedRoots []string) bool {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return false
 	}
-	for _, root := range disallowedRoots {
-		if root != "" && pathsOverlap(path, root) {
-			return false
-		}
+	if pathOverlapsAnyRoot(path, disallowedRoots) {
+		return false
 	}
 	return local.CheckNoSymlinks(path) == nil
 }

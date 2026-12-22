@@ -54,17 +54,6 @@ func boundedRepoInspectBudget(ctx context.Context, perTimeout time.Duration) (ti
 	return budget, nil
 }
 
-func inspectRepoIdentityBounded(ctx context.Context, path string) (worktree.RepoIdentity, error) {
-	fn, perTimeout := currentRepoInspector()
-	budget, err := boundedRepoInspectBudget(ctx, perTimeout)
-	if err != nil {
-		return worktree.RepoIdentity{}, err
-	}
-	subCtx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
-	return fn(subCtx, path)
-}
-
 type repoInspectOutcome struct {
 	repo worktree.RepoIdentity
 	err  error

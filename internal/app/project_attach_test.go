@@ -18,6 +18,7 @@ import (
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/revmuxrun"
 	"github.com/lllypuk/artel/internal/store"
 )
 
@@ -1806,4 +1807,355 @@ func TestBoundProjectNativeResearchWorktreeBoundariesAttachAndPreLaunch(t *testi
 			researchCalls.Load(), seenBlockedRoots.Load())
 	}
 	assertSentinelUntouched(t, marker)
+}
+
+func submitPendingReviewForTest(t *testing.T, s *store.Store, workspaces *app.RequestWorkspaces, projectID, goal string) (string, domain.RequestReview) {
+	t.Helper()
+	req := decode[domain.Request](t, mustMutateReq(t, s, projectID, goal))
+	if _, err := workspaces.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: req.ID, Actor: domain.Coordinator, Action: "start",
+	}, uuid.NewV4().String(), store.RequestInput{}); err != nil {
+		t.Fatalf("start review req: %v", err)
+	}
+	ws, ok, err := s.RequestWorkspace(t.Context(), req.ID)
+	if err != nil || !ok {
+		t.Fatalf("RequestWorkspace(%s): ok=%v err=%v", req.ID, ok, err)
+	}
+	writeTestFixtureFile(t, filepath.Join(ws.WorktreePath, "review-change.txt"), "review change\n", 0o600)
+	runGitInDir(t, ws.WorktreePath, "add", "review-change.txt")
+	runGitInDir(t, ws.WorktreePath, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "review change")
+	headRev := runGitInDir(t, ws.WorktreePath, "rev-parse", "HEAD")
+
+	cardRes, err := workspaces.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: req.ID, Actor: domain.Coordinator, Action: "add-card",
+	}, uuid.NewV4().String(), store.RequestInput{Title: "Review card"})
+	if err != nil {
+		t.Fatalf("add-card: %v", err)
+	}
+	card := decode[domain.RequestCard](t, cardRes)
+	for _, step := range []struct {
+		actor string
+		in    store.RequestInput
+	}{
+		{actor: card.ID, in: store.RequestInput{State: "development", ExpectedVersion: 1}},
+		{actor: card.ID, in: store.RequestInput{State: "review", ExpectedVersion: 2, Revision: headRev}},
+		{actor: domain.Coordinator, in: store.RequestInput{State: "done", ExpectedVersion: 3, Reason: "checked"}},
+	} {
+		if _, err := workspaces.MutateRequest(t.Context(), store.RequestTarget{
+			RequestID: req.ID, Actor: step.actor, CardID: card.ID, Action: "move",
+		}, uuid.NewV4().String(), step.in); err != nil {
+			t.Fatalf("move card %s: %v", step.in.State, err)
+		}
+	}
+	rvRes, err := workspaces.MutateRequest(t.Context(), store.RequestTarget{
+		RequestID: req.ID, Actor: domain.Coordinator, Action: "request-review",
+	}, uuid.NewV4().String(), store.RequestInput{
+		Revision:     headRev,
+		Verification: "go test ./...",
+		CardVersions: []string{card.ID + "@4"},
+	})
+	if err != nil {
+		t.Fatalf("request-review: %v", err)
+	}
+	return req.ID, decode[domain.RequestReview](t, rvRes)
+}
+
+func waitReviewState(t *testing.T, s *store.Store, reqID, reviewID string, want domain.RequestReviewState) domain.RequestReview {
+	t.Helper()
+	var got domain.RequestReview
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		val, err := s.ReadRequest(t.Context(), store.RequestTarget{
+			Actor: domain.RequestOwner, RequestID: reqID, ReviewID: reviewID, Action: "review",
+		}, store.RequestQuery{})
+		if err == nil {
+			got = val.(domain.RequestReview)
+			if got.State == want {
+				return got
+			}
+			if got.State != domain.RequestReviewPending && got.State != domain.RequestReviewRunning {
+				t.Fatalf("review %s reached unexpected terminal state %s (want %s): stop=%q", reviewID, got.State, want, got.StopReason)
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for review %s state %s (last=%s stop=%q)", reviewID, want, got.State, got.StopReason)
+	return got
+}
+
+func assertProtectedRootsContainAll(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	seen := make(map[string]bool, len(got))
+	for _, p := range got {
+		seen[filepath.Clean(p)] = true
+	}
+	for _, w := range want {
+		if !seen[filepath.Clean(w)] {
+			t.Fatalf("expected ProtectedRoots to contain %q, got %v", w, got)
+		}
+	}
+}
+
+func assertReadinessBlockedWithCodeNoLeak(t *testing.T, readiness *app.ProjectReadiness, projectID, wantCode string, forbiddenSubstrings ...string) {
+	t.Helper()
+	rep, err := readiness.Check(t.Context(), projectID)
+	if err != nil {
+		t.Fatalf("readiness.Check(%s): %v", projectID, err)
+	}
+	if rep.Ready {
+		t.Fatalf("expected project %s readiness to fail (%s), got ready=true: %+v", projectID, wantCode, rep)
+	}
+	rawChecks, err := json.Marshal(rep.Checks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checksText := string(rawChecks)
+	if !strings.Contains(checksText, wantCode) {
+		t.Fatalf("expected %s in readiness checks, got %s", wantCode, checksText)
+	}
+	for _, secret := range forbiddenSubstrings {
+		if secret != "" && strings.Contains(checksText, secret) {
+			t.Fatalf("readiness checks leaked sensitive path %q: %s", secret, checksText)
+		}
+	}
+}
+
+func TestBoundProjectUnifiedWorktreeBoundariesRoleHomeReviewNativeAndSkill(t *testing.T) {
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+	f := setup(t)
+
+	extDir := makePrivateDir(t, t.TempDir(), "unified-ext")
+	extArtelctl := writeTestFixtureFile(t, filepath.Join(extDir, "artelctl"), "#!/bin/sh\nexit 0\n", 0o700)
+	extAdapter := writeTestFixtureFile(t, filepath.Join(extDir, "adapter"), "#!/bin/sh\nexit 0\n", 0o700)
+	extSkill := writeTestFixtureFile(t, filepath.Join(extDir, "skill.md"), "# trusted skill\n", 0o600)
+	extRevBin := writeTestFixtureFile(t, filepath.Join(extDir, "revmux-bin"), "#!/bin/sh\nexit 0\n", 0o700)
+	extAgyBin := writeTestFixtureFile(t, filepath.Join(extDir, "agy-bin"), "#!/bin/sh\nexit 0\n", 0o700)
+	extRevBinLink := filepath.Join(extDir, "revmux-link")
+	replaceSymlinkTarget(t, extRevBinLink, extRevBin)
+	extRevCfg := makePrivateDir(t, extDir, "rev-cfg")
+	extRevHome := makePrivateDir(t, extDir, "rev-home")
+	extRevPathDir := makePrivateDir(t, extDir, "rev-path")
+	coordHome := makePrivateDir(t, extDir, "coord-home")
+	devHome := makePrivateDir(t, extDir, "dev-home")
+
+	reposDir := makePrivateDir(t, t.TempDir(), "unified-repos")
+	repoMain, shaMain := initCleanGitRepoDir(t, reposDir, "u-main")
+	linkedWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "u-linked", "u-linked-branch")
+	siblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "u-sibling", "u-sibling-branch")
+
+	// Malicious paths inside main checkout and sibling worktree.
+	mainHome := makePrivateDir(t, repoMain, "main-home")
+	siblingHome := makePrivateDir(t, siblingWT, "sibling-home")
+	mainSkill := writeTestFixtureFile(t, filepath.Join(repoMain, "main-skill.md"), "# evil\n", 0o600)
+	siblingSkill := writeTestFixtureFile(t, filepath.Join(siblingWT, "sibling-skill.md"), "# evil\n", 0o600)
+	mainRevBin := writeTestFixtureFile(t, filepath.Join(repoMain, "main-revmux"), "#!/bin/sh\nexit 0\n", 0o700)
+	mainAgyBin := writeTestFixtureFile(t, filepath.Join(repoMain, "main-agy"), "#!/bin/sh\nexit 0\n", 0o700)
+	mainRevCfg := makePrivateDir(t, repoMain, "main-rev-cfg")
+	siblingRevHome := makePrivateDir(t, siblingWT, "sibling-rev-home")
+	siblingRevPath := makePrivateDir(t, siblingWT, "sibling-rev-path")
+	siblingRevBounce := filepath.Join(siblingWT, "rev-hop")
+	replaceSymlinkTarget(t, siblingRevBounce, extRevBin)
+	extRevViaSibling := filepath.Join(extDir, "rev-via-sibling")
+	replaceSymlinkTarget(t, extRevViaSibling, siblingRevBounce)
+
+	// Native research profiles with HOME/policy inside main/sibling and policy symlink hopping through sibling.
+	resMainHome := makePrivateDir(t, repoMain, "res-main-home")
+	resMainPolicy := filepath.Join(resMainHome, "policy.json")
+	if err := local.WritePrivateFile(resMainPolicy, []byte(`{"sandbox":"read-only"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	resSiblingHome := makePrivateDir(t, siblingWT, "res-sibling-home")
+	resSiblingPolicy := filepath.Join(resSiblingHome, "policy.json")
+	if err := local.WritePrivateFile(resSiblingPolicy, []byte(`{"sandbox":"read-only"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	resPolicyLinkHome := makePrivateDir(t, extDir, "res-policylink-home")
+	siblingPolicyTarget := writeTestFixtureFile(t, filepath.Join(siblingWT, "sibling-policy.json"), `{"sandbox":"read-only"}`, 0o600)
+	resPolicyLink := filepath.Join(resPolicyLinkHome, "policy.json")
+	replaceSymlinkTarget(t, resPolicyLink, siblingPolicyTarget)
+
+	goodRev := acp.ReviewConfig{
+		Binary: extRevBinLink, ConfigDir: extRevCfg, Home: extRevHome, PathDirs: []string{extRevPathDir},
+		AgyBin: extAgyBin, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 2, TimeoutSeconds: 60, CodexSandbox: "read-only",
+	}
+	cfg := acp.Config{
+		Artelctl:           extArtelctl,
+		TurnTimeoutSeconds: 60,
+		Profiles: map[string]acp.Profile{
+			"coord-ok":          {Command: []string{extAdapter}, Home: coordHome, Model: "gpt-5.4", PlanningSkill: &acp.PlanningSkill{Name: "plan", File: extSkill, OnMissing: acp.PlanningSkillMissingBlock}},
+			"dev-ok":            {Command: []string{extAdapter}, Home: devHome, Model: "gemini-neon"},
+			"coord-home-main":   {Command: []string{extAdapter}, Home: mainHome, Model: "gpt-5.4"},
+			"dev-home-sibling":  {Command: []string{extAdapter}, Home: siblingHome, Model: "gemini-neon"},
+			"coord-skill-main":  {Command: []string{extAdapter}, Home: coordHome, Model: "gpt-5.4", PlanningSkill: &acp.PlanningSkill{Name: "plan", File: mainSkill, OnMissing: acp.PlanningSkillMissingFallback}},
+			"dev-skill-sibling": {Command: []string{extAdapter}, Home: devHome, Model: "gemini-neon", PlanningSkill: &acp.PlanningSkill{Name: "plan", File: siblingSkill, OnMissing: acp.PlanningSkillMissingFallback}},
+		},
+		ReviewProfiles: map[string]acp.ReviewConfig{
+			"rev-ok":       goodRev,
+			"rev-bin-main": {Binary: mainRevBin, ConfigDir: extRevCfg, Home: extRevHome, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 2, TimeoutSeconds: 60, CodexSandbox: "read-only"},
+			"rev-bin-hop":  {Binary: extRevViaSibling, ConfigDir: extRevCfg, Home: extRevHome, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 2, TimeoutSeconds: 60, CodexSandbox: "read-only"},
+			"rev-cfg-main": {Binary: extRevBin, ConfigDir: mainRevCfg, Home: extRevHome, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 2, TimeoutSeconds: 60, CodexSandbox: "read-only"},
+			"rev-home-sib": {Binary: extRevBin, ConfigDir: extRevCfg, Home: siblingRevHome, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 2, TimeoutSeconds: 60, CodexSandbox: "read-only"},
+			"rev-path-sib": {Binary: extRevBin, ConfigDir: extRevCfg, Home: extRevHome, PathDirs: []string{siblingRevPath}, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 2, TimeoutSeconds: 60, CodexSandbox: "read-only"},
+			"rev-agy-main": {Binary: extRevBin, ConfigDir: extRevCfg, Home: extRevHome, AgyBin: mainAgyBin, InitialProfile: "hybrid", ConfirmProfile: "hybrid-final", MaxRounds: 2, TimeoutSeconds: 60, CodexSandbox: "read-only"},
+		},
+		ResearchProfiles: map[string]acp.ResearchConfig{
+			"res-ok":          makeNativeResearchProfile(t, extDir, "res-ok", []string{extAdapter}),
+			"res-home-main":   {Mode: acp.ResearchNative, TrustedAdapter: true, Profile: &acp.Profile{Command: []string{extAdapter}, Home: resMainHome, Model: "gpt-5.4"}, SandboxOption: &acp.Option{ID: "sandbox", Value: "read-only"}, PolicyFile: resMainPolicy},
+			"res-home-sib":    {Mode: acp.ResearchNative, TrustedAdapter: true, Profile: &acp.Profile{Command: []string{extAdapter}, Home: resSiblingHome, Model: "gpt-5.4"}, SandboxOption: &acp.Option{ID: "sandbox", Value: "read-only"}, PolicyFile: resSiblingPolicy},
+			"res-policy-link": {Mode: acp.ResearchNative, TrustedAdapter: true, Profile: &acp.Profile{Command: []string{extAdapter}, Home: resPolicyLinkHome, Model: "gpt-5.4"}, SandboxOption: &acp.Option{ID: "sandbox", Value: "read-only"}, PolicyFile: resPolicyLink},
+		},
+	}
+
+	paths := local.Paths{DataDir: f.s.DataDir(), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rt)
+	workspaces := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
+	svc := app.NewProjectAttachmentService(f.s, rt, readiness, paths, instance, nil)
+
+	// 1. Pre-write attach from linkedWT rejects every unsafe role HOME, planning skill, review path, and native HOME/policy.
+	revmuxMode := domain.ReviewModeRevmux
+	badAttachCases := []app.AttachProjectRequest{
+		{Name: "BadCoordHome", RootPath: linkedWT, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-home-main"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}},
+		{Name: "BadDevHome", RootPath: linkedWT, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-home-sibling"}},
+		{Name: "BadCoordSkill", RootPath: linkedWT, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-skill-main"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}},
+		{Name: "BadDevSkill", RootPath: linkedWT, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-skill-sibling"}},
+		{Name: "BadRevBinMain", RootPath: linkedWT, ExpectedHead: shaMain, ReviewMode: &revmuxMode, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}, Review: &app.AttachProfileSelection{Name: "rev-bin-main"}},
+		{Name: "BadRevBinHop", RootPath: linkedWT, ExpectedHead: shaMain, ReviewMode: &revmuxMode, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}, Review: &app.AttachProfileSelection{Name: "rev-bin-hop"}},
+		{Name: "BadRevCfgMain", RootPath: linkedWT, ExpectedHead: shaMain, ReviewMode: &revmuxMode, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}, Review: &app.AttachProfileSelection{Name: "rev-cfg-main"}},
+		{Name: "BadRevHomeSib", RootPath: linkedWT, ExpectedHead: shaMain, ReviewMode: &revmuxMode, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}, Review: &app.AttachProfileSelection{Name: "rev-home-sib"}},
+		{Name: "BadRevPathSib", RootPath: linkedWT, ExpectedHead: shaMain, ReviewMode: &revmuxMode, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}, Review: &app.AttachProfileSelection{Name: "rev-path-sib"}},
+		{Name: "BadRevAgyMain", RootPath: linkedWT, ExpectedHead: shaMain, ReviewMode: &revmuxMode, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}, Review: &app.AttachProfileSelection{Name: "rev-agy-main"}},
+		{Name: "BadResHomeMain", RootPath: linkedWT, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}, Research: &app.AttachProfileSelection{Name: "res-home-main"}},
+		{Name: "BadResHomeSib", RootPath: linkedWT, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}, Research: &app.AttachProfileSelection{Name: "res-home-sib"}},
+		{Name: "BadResPolicyLink", RootPath: linkedWT, ExpectedHead: shaMain, Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-ok"}, Research: &app.AttachProfileSelection{Name: "res-policy-link"}},
+	}
+	for _, tc := range badAttachCases {
+		assertAttachBlockedNoLeak(t, f.s, svc, tc, 0, extDir, repoMain, linkedWT, siblingWT)
+	}
+
+	// 2. Valid external profiles attach cleanly and pass readiness.
+	rec, _ := mustAttachProject(t, svc, "", app.AttachProjectRequest{
+		Name: "LinkedUnifiedOK", RootPath: linkedWT, ExpectedHead: shaMain, ReviewMode: &revmuxMode,
+		Coordinator: app.AttachProfileSelection{Name: "coord-ok"}, Developer: app.AttachProfileSelection{Name: "dev-ok"},
+		Review: &app.AttachProfileSelection{Name: "rev-ok"}, Research: &app.AttachProfileSelection{Name: "res-ok"},
+	})
+	if rep, err := readiness.Check(t.Context(), rec.Project.ID); err != nil || !rep.Ready {
+		t.Fatalf("expected attached project with external profiles ready, got %+v err=%v", rep, err)
+	}
+
+	// 3. Post-attach: add lateSiblingWT and redirect coordHome via symlink into lateSiblingWT.
+	// Readiness fails without leaking paths, and pre-grant check blocks turn with 0 grants and 0 launches.
+	lateSiblingWT := makeLinkedWorktreeRepo(t, repoMain, reposDir, "u-late-sibling", "u-late-branch")
+	lateHome := makePrivateDir(t, lateSiblingWT, "late-home")
+	if err := os.Rename(coordHome, coordHome+".orig"); err != nil {
+		t.Fatal(err)
+	}
+	replaceSymlinkTarget(t, coordHome, lateHome)
+	assertReadinessBlockedWithCodeNoLeak(t, readiness, rec.Project.ID, "home_overlaps_project_root", repoMain, linkedWT, siblingWT, lateSiblingWT, extDir)
+
+	var acpCalls atomic.Int32
+	t.Cleanup(app.SetRunACPForTest(func(context.Context, acp.Turn) (acp.TurnObservation, error) {
+		acpCalls.Add(1)
+		return acp.TurnObservation{}, nil
+	}))
+	var revCalls atomic.Int32
+	var revProtectedMu sync.Mutex
+	var gotProtectedRoots []string
+	t.Cleanup(app.SetRunRevmuxForTest(func(_ context.Context, _ revmuxrun.Config, in revmuxrun.RunInput) revmuxrun.RunResult {
+		revCalls.Add(1)
+		revProtectedMu.Lock()
+		gotProtectedRoots = append([]string(nil), in.ProtectedRoots...)
+		revProtectedMu.Unlock()
+		return revmuxrun.RunResult{
+			Outcome:    revmuxrun.OutcomePassed,
+			GatePassed: true,
+			Sources:    &domain.RequestReviewSources{Expected: 1, Reported: 1, Degraded: []string{}},
+		}
+	}))
+
+	stop := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	defer stop()
+
+	reqBadHomeLink := decode[domain.Request](t, mustMutateReq(t, f.s, rec.Project.ID, "Blocked by redirected HOME symlink")).ID
+	acpEventually(t, func() bool {
+		return turnClosedWithFailureKind(f.s, t.Context(), reqBadHomeLink, acp.FailurePreflight)
+	})
+	if acpCalls.Load() != 0 {
+		t.Fatalf("expected 0 ACP launches when role HOME symlink points into late sibling worktree, got %d", acpCalls.Load())
+	}
+	assertNoGrantFileInDirs(t, repoMain, linkedWT, siblingWT, lateSiblingWT, app.GrantDirectory(paths.DataDir, instance))
+
+	// Restore canonical coordHome, then add a linked worktree nested inside coordHome (canonical dir, passes safeRoots)
+	// to prove verifyTurnBoundaryPaths blocks overlapping canonical HOME with FailureConfig before grant publication.
+	if err := os.Remove(coordHome); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(coordHome+".orig", coordHome); err != nil {
+		t.Fatal(err)
+	}
+	nestedWT := filepath.Join(coordHome, "nested-wt")
+	runGitInDir(t, repoMain, "worktree", "add", "-b", "u-nested-in-home", nestedWT)
+	assertReadinessBlockedWithCodeNoLeak(t, readiness, rec.Project.ID, "home_overlaps_project_root", repoMain, linkedWT, siblingWT, lateSiblingWT, nestedWT, extDir)
+
+	reqBadHomeOverlap := decode[domain.Request](t, mustMutateReq(t, f.s, rec.Project.ID, "Blocked by nested worktree in canonical HOME")).ID
+	acpEventually(t, func() bool {
+		return turnClosedWithFailureKind(f.s, t.Context(), reqBadHomeOverlap, acp.FailureConfig)
+	})
+	if acpCalls.Load() != 0 {
+		t.Fatalf("expected 0 ACP launches when canonical role HOME contains a linked worktree, got %d", acpCalls.Load())
+	}
+	assertNoGrantFileInDirs(t, repoMain, linkedWT, siblingWT, lateSiblingWT, nestedWT, app.GrantDirectory(paths.DataDir, instance))
+	stop()
+
+	// Remove nested worktree; readiness passes again.
+	runGitInDir(t, repoMain, "worktree", "remove", "--force", nestedWT)
+	if rep, err := readiness.Check(t.Context(), rec.Project.ID); err != nil || !rep.Ready {
+		t.Fatalf("expected readiness to pass after removing nested worktree from coordHome, got %+v err=%v", rep, err)
+	}
+
+	// 4. Post-attach: redirect revmux binary symlink to hop through lateSiblingWT -> readiness fails
+	// and pending review fails closed pre-launch with 0 revmux launches.
+	lateRevHop := filepath.Join(lateSiblingWT, "late-rev-hop")
+	replaceSymlinkTarget(t, lateRevHop, extRevBin)
+	replaceSymlinkTarget(t, extRevBinLink, lateRevHop)
+	assertReadinessBlockedWithCodeNoLeak(t, readiness, rec.Project.ID, "revmux_path_overlap", repoMain, linkedWT, siblingWT, lateSiblingWT, extDir)
+
+	reqRevBad, rvBad := submitPendingReviewForTest(t, f.s, workspaces, rec.Project.ID, "Review with redirected binary")
+	stopRevBad := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	defer stopRevBad()
+	gotBadRev := waitReviewState(t, f.s, reqRevBad, rvBad.ID, domain.RequestReviewError)
+	stopRevBad()
+	if revCalls.Load() != 0 {
+		t.Fatalf("expected 0 revmux launches while binary symlink hopped through late sibling worktree, got %d (stop=%q)", revCalls.Load(), gotBadRev.StopReason)
+	}
+
+	// 5. Restore revmux binary symlink -> new review passes pre-launch and delivers all live worktree roots in ProtectedRoots.
+	replaceSymlinkTarget(t, extRevBinLink, extRevBin)
+	reqRevOK, rvOK := submitPendingReviewForTest(t, f.s, workspaces, rec.Project.ID, "Review with valid external binary")
+	stopRevOK := startRuntimeWorkersForTest(t, app.ACPWorkers{
+		Runtime: rt, Database: f.s, Paths: paths, OwnerToken: "owner-token", Endpoint: "https://127.0.0.1:1", Workspaces: workspaces,
+	})
+	defer stopRevOK()
+	waitReviewState(t, f.s, reqRevOK, rvOK.ID, domain.RequestReviewPassed)
+	stopRevOK()
+
+	if revCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 revmux launch after restoring external binary, got %d", revCalls.Load())
+	}
+	revProtectedMu.Lock()
+	rootsCopy := append([]string(nil), gotProtectedRoots...)
+	revProtectedMu.Unlock()
+	assertProtectedRootsContainAll(t, rootsCopy, repoMain, linkedWT, siblingWT, lateSiblingWT)
 }

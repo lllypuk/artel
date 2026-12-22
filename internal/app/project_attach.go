@@ -604,14 +604,22 @@ func (svc *ProjectAttachmentService) verifyAttachLocalReadiness(
 		}
 		return domain.Conflict("project repository worktree roots could not be verified")
 	}
-	if coordCheck := svc.readiness.checkRoleProfileWithBlockedPaths(snap, proj.Coordinator, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, repoRoots...); coordCheck.Status != CheckPass {
+	for _, root := range daemonStatePathsExcludingWorktrees(svc.paths, svc.instance) {
+		if pathOverlapsAnyRoot(root, repoRoots) {
+			return domain.Conflict("project repository or linked worktree overlaps a protected Artel path")
+		}
+	}
+	if wsInspect.WorktreesRoot != "" && pathOverlapsAnyRoot(wsInspect.WorktreesRoot, repositoryBoundaryRoots(canonicalRoot, wsInspect.RepoCommonDir)) {
+		return domain.Conflict("project repository or linked worktree overlaps a protected Artel path")
+	}
+	if coordCheck := svc.readiness.checkRoleProfileWithRoots(snap, proj.Coordinator, wsInspect.WorktreesRoot, repoRoots, repoRoots); coordCheck.Status != CheckPass {
 		return domain.Conflict("coordinator profile not ready: " + firstIssueMessage(coordCheck.Issues, "profile check failed"))
 	}
-	if devCheck := svc.readiness.checkRoleProfileWithBlockedPaths(snap, proj.Developer, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, repoRoots...); devCheck.Status != CheckPass {
+	if devCheck := svc.readiness.checkRoleProfileWithRoots(snap, proj.Developer, wsInspect.WorktreesRoot, repoRoots, repoRoots); devCheck.Status != CheckPass {
 		return domain.Conflict("developer profile not ready: " + firstIssueMessage(devCheck.Issues, "profile check failed"))
 	}
 	if proj.Review != nil || effectiveReviewMode == domain.ReviewModeRevmux {
-		revCheck := svc.readiness.buildReviewCheck(snap, effectiveReviewMode, true, proj.Review, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot)
+		revCheck := svc.readiness.buildReviewCheckWithRoots(snap, effectiveReviewMode, true, true, proj.Review, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, repoRoots, true, nil)
 		if revCheck.Status != CheckPass {
 			return domain.Conflict("review profile not ready: " + firstIssueMessage(revCheck.Issues, "review check failed"))
 		}
@@ -640,7 +648,7 @@ func (svc *ProjectAttachmentService) verifyAttachResearchReadiness(
 	}
 	switch proj.Research.EffectiveMode() {
 	case acp.ResearchNative:
-		if _, err := svc.readiness.checkNativeResearchProfileWithSnapshot(snap, "", proj, canonicalRoot, repoCommonDir, worktreesRoot, repoRoots...); err != nil {
+		if _, err := svc.readiness.checkNativeResearchProfileWithSnapshot(snap, "", proj, canonicalRoot, repoCommonDir, worktreesRoot, repoRoots, repoRoots); err != nil {
 			return err
 		}
 		policy, err := local.ReadSingleLinkPrivateFile(proj.Research.PolicyFile)
@@ -649,7 +657,7 @@ func (svc *ProjectAttachmentService) verifyAttachResearchReadiness(
 		}
 		return verifyAttachResearchHostProbe(acp.ResearchNative)
 	case acp.ResearchLandlock:
-		if _, err := svc.readiness.checkResearchCoordinator(snap, proj, canonicalRoot, repoCommonDir, worktreesRoot); err != nil {
+		if _, err := svc.readiness.checkResearchCoordinator(snap, proj, canonicalRoot, repoCommonDir, worktreesRoot, repoRoots); err != nil {
 			return err
 		}
 		return verifyAttachResearchHostProbe(acp.ResearchLandlock)
