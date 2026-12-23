@@ -267,12 +267,17 @@ func SummarizeProject(p domain.Project) ProjectSummary {
 // Check evaluates local readiness for projectID without launching external
 // adapters, revmux, or modifying Git/disk state.
 func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (ProjectReadinessReport, error) {
+	report, _, err := r.checkWithInspect(ctx, projectID)
+	return report, err
+}
+
+func (r *ProjectReadiness) checkWithInspect(ctx context.Context, projectID string) (ProjectReadinessReport, worktree.ProjectInspection, error) {
 	p, found, err := r.store.Project(ctx, projectID)
 	if err != nil {
-		return ProjectReadinessReport{}, err
+		return ProjectReadinessReport{}, worktree.ProjectInspection{}, err
 	}
 	if !found {
-		return ProjectReadinessReport{}, &domain.Error{Code: "not_found", Message: "project not found"}
+		return ProjectReadinessReport{}, worktree.ProjectInspection{}, &domain.Error{Code: "not_found", Message: "project not found"}
 	}
 
 	snap := r.snapshot()
@@ -319,7 +324,7 @@ func (r *ProjectReadiness) Check(ctx context.Context, projectID string) (Project
 		},
 		Unverified:       buildUnverified(summary.ReviewMode, configured.RevmuxConfigured),
 		DeliveryBoundary: localDeliveryBoundary(),
-	}, nil
+	}, wsInspect, nil
 }
 
 // HasResearchCoordinator checks that arteld loaded --acp-config and configured

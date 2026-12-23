@@ -1,12 +1,16 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -16,6 +20,7 @@ import (
 
 	"github.com/lllypuk/artel/internal/acp"
 	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/store"
 	"github.com/lllypuk/artel/internal/worktree"
 )
@@ -104,6 +109,11 @@ type WaveService struct {
 	// sequence concurrent same-UUID callers after both miss the initial
 	// LookupMutationReceipt and before the second reads wave state from DB.
 	testHookAfterReceiptMiss func(context.Context)
+
+	// testHookBeforeDecideWrite allows white-box tests to deterministically
+	// synchronize strictly after recheckWaveApprovalGitBeforeWrite succeeds
+	// and immediately before DecideWaveWithGuard opens its SQLite write tx.
+	testHookBeforeDecideWrite func(context.Context)
 }
 
 // NewWaveService constructs a WaveService backed by the shared store,
@@ -340,12 +350,21 @@ func (svc *WaveService) approveWaveWithLockedHeads(
 	} else if found {
 		return existing, nil
 	}
+	if svc.runtime != nil && svc.runtime.Snapshot() != eval.snap {
+		return svc.replayReceiptOrError(ctx, m, waveConditionChangedConflict(eval.currentVersion))
+	}
+	if !svc.verifyWaveEnvStable(eval) {
+		return svc.replayReceiptOrError(ctx, m, waveConditionChangedConflict(eval.currentVersion))
+	}
 	guard := svc.buildWaveDecisionCommitGuard(eval)
 	_, perTimeout := currentRepoInspector()
 	var res store.Result
 	err := worktree.WithLockedHeads(ctx, lockedHeadTargetsForWave(eval), perTimeout, func() error {
 		if err := svc.recheckWaveApprovalGitBeforeWrite(ctx, eval); err != nil {
 			return err
+		}
+		if svc.testHookBeforeDecideWrite != nil {
+			svc.testHookBeforeDecideWrite(ctx)
 		}
 		var decErr error
 		res, decErr = svc.store.DecideWaveWithGuard(ctx, actor, waveID, m, in, guard)
@@ -476,6 +495,9 @@ func (svc *WaveService) recheckWaveApprovalGitBeforeWrite(ctx context.Context, e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if !svc.verifyWaveEnvStable(eval) {
+		return waveConditionChangedConflict(eval.currentVersion)
+	}
 	recheckedRepos := make(map[string]string, len(eval.version.Projects))
 	manager := svc.waveWorktreeManager(eval.snap)
 	_, perTimeout := currentRepoInspector()
@@ -512,6 +534,9 @@ func (svc *WaveService) recheckWaveApprovalGitBeforeWrite(ctx context.Context, e
 			return waveConditionChangedConflict(eval.currentVersion)
 		}
 	}
+	if !svc.verifyWaveEnvStable(eval) {
+		return waveConditionChangedConflict(eval.currentVersion)
+	}
 	return nil
 }
 
@@ -522,15 +547,9 @@ func recheckWaveProjectGitState(
 	p domain.WaveProjectSpec,
 	eval waveEvaluationResult,
 ) error {
-	if expRoot, ok := eval.rootInodes[p.RootPath]; ok {
-		if curRoot, curOK := statDirIdentity(p.RootPath); !curOK || curRoot != expRoot {
-			return waveConditionChangedConflict(eval.currentVersion)
-		}
-	}
-	if expCommon, ok := eval.commonDirInodes[p.RepoCommonDir]; ok {
-		if curCommon, curOK := statDirIdentity(p.RepoCommonDir); !curOK || curCommon != expCommon {
-			return waveConditionChangedConflict(eval.currentVersion)
-		}
+	gitID, hasID := eval.gitIdentities[p.Key]
+	if !hasID || !gitID.verify() {
+		return waveConditionChangedConflict(eval.currentVersion)
 	}
 	id, ok := inspectWaveRepoWithTimeout(ctx, p.RootPath)
 	if ctx.Err() != nil {
@@ -553,6 +572,9 @@ func recheckWaveProjectGitState(
 		ws.HeadRevision != p.ObservedHead || ws.RepoCommonDir != p.RepoCommonDir || ws.ObjectFormat != p.ObjectFormat {
 		return waveConditionChangedConflict(eval.currentVersion)
 	}
+	if !gitID.verify() {
+		return waveConditionChangedConflict(eval.currentVersion)
+	}
 	return nil
 }
 
@@ -560,6 +582,9 @@ func (svc *WaveService) buildWaveDecisionCommitGuard(eval waveEvaluationResult) 
 	guard := &store.WaveDecisionCommitGuard{
 		Projects:        make([]store.WaveProjectCommitSnapshot, 0, len(eval.version.Projects)),
 		RepoStateDigest: eval.repoStateDigest,
+		CheckEnvFresh: func() bool {
+			return svc.verifyWaveEnvStable(eval)
+		},
 	}
 	if svc.runtime != nil {
 		expectedSnap := eval.snap
@@ -1058,20 +1083,350 @@ func topoSortWaveItems(deps [][]int) ([]int, error) {
 	return order, nil
 }
 
-type dirIdentity struct {
-	dev uint64
-	ino uint64
+type fileIdentity struct {
+	dev   uint64
+	ino   uint64
+	isDir bool
 }
 
-func statDirIdentity(path string) (dirIdentity, bool) {
+func statFileIdentity(path string) (fileIdentity, bool) {
 	if path == "" {
-		return dirIdentity{}, false
+		return fileIdentity{}, false
 	}
 	var st unix.Stat_t
 	if err := unix.Lstat(path, &st); err != nil {
-		return dirIdentity{}, false
+		return fileIdentity{}, false
 	}
-	return dirIdentity{dev: st.Dev, ino: st.Ino}, true
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return fileIdentity{}, false
+	}
+	isDir := st.Mode&unix.S_IFMT == unix.S_IFDIR
+	isReg := st.Mode&unix.S_IFMT == unix.S_IFREG
+	if !isDir && !isReg {
+		return fileIdentity{}, false
+	}
+	return fileIdentity{dev: st.Dev, ino: st.Ino, isDir: isDir}, true
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, bool) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false
+	}
+	// #nosec G115 -- Successful unix.Open returns a nonnegative file descriptor.
+	f := os.NewFile(uintptr(fd), path)
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || int64(len(data)) > maxBytes {
+		return nil, false
+	}
+	return data, true
+}
+
+func isCanonicalNoSymlinkPath(path string) bool {
+	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false
+	}
+	if local.CheckNoSymlinks(path) != nil {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	return err == nil && resolved == path
+}
+
+// waveGitPathIdentity pins the filesystem identity of a verified checkout root,
+// its .git entry (plus pointer contents, gitdir, and commondir file for linked
+// worktrees), and its canonical Git common directory so later directory swaps,
+// symlink substitutions, or in-place pointer edits are detected cheaply without
+// spawning Git or touching SQLite.
+type waveGitPathIdentity struct {
+	rootPath        string
+	rootID          fileIdentity
+	dotGitPath      string
+	dotGitID        fileIdentity
+	dotGitRaw       []byte
+	gitDirPath      string
+	gitDirID        fileIdentity
+	commonDirFile   string
+	commonDirFileID fileIdentity
+	commonDirRaw    []byte
+	commonDirPath   string
+	commonDirID     fileIdentity
+}
+
+const maxGitPointerFileBytes = 8192
+
+func captureWaveGitPathIdentity(rootPath, commonDir string) (waveGitPathIdentity, bool) {
+	if !isCanonicalNoSymlinkPath(rootPath) || !isCanonicalNoSymlinkPath(commonDir) {
+		return waveGitPathIdentity{}, false
+	}
+	rootID, ok := statFileIdentity(rootPath)
+	if !ok || !rootID.isDir {
+		return waveGitPathIdentity{}, false
+	}
+	commonDirID, ok := statFileIdentity(commonDir)
+	if !ok || !commonDirID.isDir {
+		return waveGitPathIdentity{}, false
+	}
+	dotGitPath := filepath.Join(rootPath, ".git")
+	if local.CheckNoSymlinks(dotGitPath) != nil {
+		return waveGitPathIdentity{}, false
+	}
+	dotGitID, ok := statFileIdentity(dotGitPath)
+	if !ok {
+		return waveGitPathIdentity{}, false
+	}
+	out := waveGitPathIdentity{
+		rootPath:      rootPath,
+		rootID:        rootID,
+		dotGitPath:    dotGitPath,
+		dotGitID:      dotGitID,
+		commonDirPath: commonDir,
+		commonDirID:   commonDirID,
+	}
+	if dotGitID.isDir {
+		if dotGitPath != commonDir || dotGitID != commonDirID {
+			return waveGitPathIdentity{}, false
+		}
+		return out, true
+	}
+	return captureLinkedWorktreeIdentity(out)
+}
+
+func captureLinkedWorktreeIdentity(out waveGitPathIdentity) (waveGitPathIdentity, bool) {
+	dotGitRaw, ok := readBoundedRegularFile(out.dotGitPath, maxGitPointerFileBytes)
+	if !ok || len(dotGitRaw) == 0 {
+		return waveGitPathIdentity{}, false
+	}
+	gitDir, ok := local.ReadGitDirPointer(out.rootPath)
+	if !ok || !isCanonicalNoSymlinkPath(gitDir) {
+		return waveGitPathIdentity{}, false
+	}
+	gitDirID, ok := statFileIdentity(gitDir)
+	if !ok || !gitDirID.isDir {
+		return waveGitPathIdentity{}, false
+	}
+	out.dotGitRaw = dotGitRaw
+	out.gitDirPath = gitDir
+	out.gitDirID = gitDirID
+
+	commonDirFile := filepath.Join(gitDir, "commondir")
+	if _, err := os.Lstat(commonDirFile); err == nil {
+		if local.CheckNoSymlinks(commonDirFile) != nil {
+			return waveGitPathIdentity{}, false
+		}
+		cdID, ok := statFileIdentity(commonDirFile)
+		if !ok || cdID.isDir {
+			return waveGitPathIdentity{}, false
+		}
+		cdRaw, ok := readBoundedRegularFile(commonDirFile, maxGitPointerFileBytes)
+		if !ok || len(cdRaw) == 0 {
+			return waveGitPathIdentity{}, false
+		}
+		out.commonDirFile = commonDirFile
+		out.commonDirFileID = cdID
+		out.commonDirRaw = cdRaw
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return waveGitPathIdentity{}, false
+	}
+	return out, true
+}
+
+type preInspectGitAnchor struct {
+	valid     bool
+	rootID    fileIdentity
+	dotGitID  fileIdentity
+	dotGitRaw []byte
+}
+
+func capturePreInspectGitAnchor(rootPath string) preInspectGitAnchor {
+	if !isCanonicalNoSymlinkPath(rootPath) {
+		return preInspectGitAnchor{}
+	}
+	rootID, ok := statFileIdentity(rootPath)
+	if !ok || !rootID.isDir {
+		return preInspectGitAnchor{}
+	}
+	dotGitPath := filepath.Join(rootPath, ".git")
+	if local.CheckNoSymlinks(dotGitPath) != nil {
+		return preInspectGitAnchor{}
+	}
+	dotGitID, ok := statFileIdentity(dotGitPath)
+	if !ok {
+		return preInspectGitAnchor{}
+	}
+	var raw []byte
+	if !dotGitID.isDir {
+		raw, ok = readBoundedRegularFile(dotGitPath, maxGitPointerFileBytes)
+		if !ok || len(raw) == 0 {
+			return preInspectGitAnchor{}
+		}
+	}
+	return preInspectGitAnchor{valid: true, rootID: rootID, dotGitID: dotGitID, dotGitRaw: raw}
+}
+
+func (a preInspectGitAnchor) matches(id waveGitPathIdentity) bool {
+	if !a.valid || a.rootID != id.rootID || a.dotGitID != id.dotGitID {
+		return false
+	}
+	return a.dotGitID.isDir || bytes.Equal(a.dotGitRaw, id.dotGitRaw)
+}
+
+func (exp waveGitPathIdentity) verify() bool {
+	if !isCanonicalNoSymlinkPath(exp.rootPath) || !isCanonicalNoSymlinkPath(exp.commonDirPath) {
+		return false
+	}
+	if curRoot, ok := statFileIdentity(exp.rootPath); !ok || curRoot != exp.rootID {
+		return false
+	}
+	if unix.Access(exp.rootPath, unix.R_OK|unix.X_OK) != nil {
+		return false
+	}
+	if local.CheckNoSymlinks(exp.dotGitPath) != nil {
+		return false
+	}
+	if curDotGit, ok := statFileIdentity(exp.dotGitPath); !ok || curDotGit != exp.dotGitID {
+		return false
+	}
+	if !exp.dotGitID.isDir && !exp.verifyLinkedWorktree() {
+		return false
+	}
+	if curCommon, ok := statFileIdentity(exp.commonDirPath); !ok || curCommon != exp.commonDirID {
+		return false
+	}
+	return true
+}
+
+func (exp waveGitPathIdentity) verifyLinkedWorktree() bool {
+	curRaw, ok := readBoundedRegularFile(exp.dotGitPath, maxGitPointerFileBytes)
+	if !ok || !bytes.Equal(curRaw, exp.dotGitRaw) {
+		return false
+	}
+	gitDir, ok := local.ReadGitDirPointer(exp.rootPath)
+	if !ok || gitDir != exp.gitDirPath || !isCanonicalNoSymlinkPath(exp.gitDirPath) {
+		return false
+	}
+	if curGitDir, ok := statFileIdentity(exp.gitDirPath); !ok || curGitDir != exp.gitDirID {
+		return false
+	}
+	if exp.commonDirFile != "" {
+		if local.CheckNoSymlinks(exp.commonDirFile) != nil {
+			return false
+		}
+		if curCD, ok := statFileIdentity(exp.commonDirFile); !ok || curCD != exp.commonDirFileID {
+			return false
+		}
+		curCDRaw, ok := readBoundedRegularFile(exp.commonDirFile, maxGitPointerFileBytes)
+		if !ok || !bytes.Equal(curCDRaw, exp.commonDirRaw) {
+			return false
+		}
+	} else if _, err := os.Lstat(filepath.Join(exp.gitDirPath, "commondir")); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return true
+}
+
+// waveProjectReadinessTarget stores pre-collected, pure-filesystem readiness
+// inputs for one ready wave project so required executables, adapters, private
+// homes, and mandatory revmux availability can be re-verified after approveSem
+// and inside DecideWaveWithGuard without spawning subprocesses or querying DB.
+type waveProjectReadinessTarget struct {
+	kind               domain.WaveProjectKind
+	bound              bool
+	effectiveMode      domain.ReviewMode
+	acpProj            acp.Project
+	rootPath           string
+	repoCommonDir      string
+	worktreesRoot      string
+	mainWorktreeRoot   string
+	boundaryRoots      []string
+	launchBlockedPaths []string
+	fsChecks           worktree.ProjectFilesystemChecks
+}
+
+func (svc *WaveService) verifyWaveEnvStable(eval waveEvaluationResult) bool {
+	if eval.snap == nil || !eval.snap.ACPLoaded || svc.readiness == nil {
+		return false
+	}
+	artelctl := eval.snap.Resolved.Config.Artelctl
+	if artelctl == "" {
+		artelctl = eval.snap.BaseConfig.Artelctl
+	}
+	if checkArtelctlExecutable(artelctl).Status != CheckPass {
+		return false
+	}
+	for _, p := range eval.version.Projects {
+		if p.Status != domain.WavePreviewReady {
+			continue
+		}
+		gitID, hasID := eval.gitIdentities[p.Key]
+		if !hasID || !gitID.verify() {
+			return false
+		}
+		rt, hasRT := eval.readinessTargets[p.Key]
+		if !hasRT || !svc.verifyProjectReadinessTarget(eval.snap, rt) {
+			return false
+		}
+	}
+	return true
+}
+
+func (svc *WaveService) verifyProjectReadinessTarget(snap *ACPRuntimeSnapshot, t waveProjectReadinessTarget) bool {
+	if !t.fsChecks.Verify() {
+		return false
+	}
+	if svc.readiness.checkRoleProfileWithRoots(snap, t.acpProj.Coordinator, t.worktreesRoot, t.launchBlockedPaths, t.boundaryRoots).Status != CheckPass {
+		return false
+	}
+	if svc.readiness.checkRoleProfileWithRoots(snap, t.acpProj.Developer, t.worktreesRoot, t.launchBlockedPaths, t.boundaryRoots).Status != CheckPass {
+		return false
+	}
+	if t.effectiveMode == domain.ReviewModeRevmux || (t.kind != domain.WaveProjectExisting && t.acpProj.Review != nil) {
+		revCheck := svc.readiness.buildReviewCheckWithRoots(
+			snap, t.effectiveMode, t.bound, true, t.acpProj.Review,
+			t.rootPath, t.repoCommonDir, t.worktreesRoot, t.boundaryRoots, true, nil,
+		)
+		if revCheck.Status != CheckPass {
+			return false
+		}
+	}
+	if t.kind != domain.WaveProjectExisting {
+		if !svc.verifyAttachOptionalReadinessTarget(snap, t) {
+			return false
+		}
+	}
+	return true
+}
+
+func (svc *WaveService) verifyAttachOptionalReadinessTarget(snap *ACPRuntimeSnapshot, t waveProjectReadinessTarget) bool {
+	if t.acpProj.DeliveryChecks != nil {
+		if verifyAttachDeliveryChecksReadiness(t.acpProj.DeliveryChecks, t.boundaryRoots, t.repoCommonDir) != nil {
+			return false
+		}
+	}
+	if t.acpProj.Research == nil {
+		return true
+	}
+	if svc.readiness.checkResearchProjectPathsWithSnapshot(snap, t.rootPath, t.repoCommonDir) != nil {
+		return false
+	}
+	switch t.acpProj.Research.EffectiveMode() {
+	case acp.ResearchNative:
+		if _, err := svc.readiness.checkNativeResearchProfileWithSnapshot(snap, "", t.acpProj, t.rootPath, t.repoCommonDir, t.worktreesRoot, t.boundaryRoots, t.launchBlockedPaths); err != nil {
+			return false
+		}
+		mainCheckout, _ := CanonicalMainCheckoutPath(t.rootPath, t.repoCommonDir, t.mainWorktreeRoot)
+		return ValidateNativeResearchPolicyFile(*t.acpProj.Research, mainCheckout) == nil
+	case acp.ResearchLandlock:
+		_, err := svc.readiness.checkResearchCoordinator(snap, t.acpProj, t.rootPath, t.repoCommonDir, t.worktreesRoot, t.boundaryRoots, t.launchBlockedPaths)
+		return err == nil
+	default:
+		return false
+	}
 }
 
 type waveEvaluationResult struct {
@@ -1083,8 +1438,8 @@ type waveEvaluationResult struct {
 	bindingsByID        map[string]domain.ProjectACPBinding
 	repoWork            []store.WaveRepoWorkEntry
 	projectHasReadyItem map[string]bool
-	rootInodes          map[string]dirIdentity
-	commonDirInodes     map[string]dirIdentity
+	gitIdentities       map[string]waveGitPathIdentity
+	readinessTargets    map[string]waveProjectReadinessTarget
 	repoStateDigest     string
 }
 
@@ -1142,19 +1497,16 @@ func (svc *WaveService) evaluateWaveVersionWithState(
 
 	inspectedRepos := make(map[string]string, len(spec.Projects))
 	unresolvedRepos := make(map[string]bool)
-	rootInodes := make(map[string]dirIdentity, len(spec.Projects))
-	commonDirInodes := make(map[string]dirIdentity, len(spec.Projects))
+	gitIdentities := make(map[string]waveGitPathIdentity, len(spec.Projects))
+	readinessTargets := make(map[string]waveProjectReadinessTarget, len(spec.Projects))
 	evaluatedProjects := make([]domain.WaveProjectSpec, len(spec.Projects))
 	projectByKey := make(map[string]int, len(spec.Projects))
 	for i, pIn := range spec.Projects {
-		evaluatedProjects[i] = svc.evaluateWaveProject(ctx, snap, pIn, projectsByID, activeRootOwner, bindingsByID, inspectedRepos, unresolvedRepos)
+		evaluatedProjects[i] = svc.evaluateWaveProject(
+			ctx, snap, pIn, projectsByID, activeRootOwner, bindingsByID,
+			inspectedRepos, unresolvedRepos, gitIdentities, readinessTargets,
+		)
 		projectByKey[pIn.Key] = i
-		if id, ok := statDirIdentity(evaluatedProjects[i].RootPath); ok {
-			rootInodes[evaluatedProjects[i].RootPath] = id
-		}
-		if id, ok := statDirIdentity(evaluatedProjects[i].RepoCommonDir); ok {
-			commonDirInodes[evaluatedProjects[i].RepoCommonDir] = id
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return waveEvaluationResult{}, err
@@ -1220,8 +1572,8 @@ func (svc *WaveService) evaluateWaveVersionWithState(
 		bindingsByID:        bindingsByID,
 		repoWork:            repoWork,
 		projectHasReadyItem: projectHasReadyItem,
-		rootInodes:          rootInodes,
-		commonDirInodes:     commonDirInodes,
+		gitIdentities:       gitIdentities,
+		readinessTargets:    readinessTargets,
 		repoStateDigest:     repoStateDigest,
 	}, nil
 }
@@ -1244,12 +1596,14 @@ func (svc *WaveService) evaluateWaveProject(
 	bindingsByID map[string]domain.ProjectACPBinding,
 	inspectedRepos map[string]string,
 	unresolvedRepos map[string]bool,
+	gitIdentities map[string]waveGitPathIdentity,
+	readinessTargets map[string]waveProjectReadinessTarget,
 ) domain.WaveProjectSpec {
 	hasAttach := waveProjectHasAttachFields(in)
 	if in.ProjectID != "" && !hasAttach {
-		return svc.evaluateExistingWaveProject(ctx, snap, in, projectsByID, bindingsByID, inspectedRepos, unresolvedRepos)
+		return svc.evaluateExistingWaveProject(ctx, snap, in, projectsByID, bindingsByID, inspectedRepos, unresolvedRepos, gitIdentities, readinessTargets)
 	}
-	return svc.evaluateAttachWaveProject(ctx, snap, in, projectsByID, activeRootOwner, bindingsByID, inspectedRepos)
+	return svc.evaluateAttachWaveProject(ctx, snap, in, projectsByID, activeRootOwner, bindingsByID, inspectedRepos, gitIdentities, readinessTargets)
 }
 
 func (svc *WaveService) evaluateExistingWaveProject(
@@ -1260,6 +1614,8 @@ func (svc *WaveService) evaluateExistingWaveProject(
 	bindingsByID map[string]domain.ProjectACPBinding,
 	inspectedRepos map[string]string,
 	unresolvedRepos map[string]bool,
+	gitIdentities map[string]waveGitPathIdentity,
+	readinessTargets map[string]waveProjectReadinessTarget,
 ) domain.WaveProjectSpec {
 	out := domain.WaveProjectSpec{
 		Key:                   in.Key,
@@ -1291,15 +1647,61 @@ func (svc *WaveService) evaluateExistingWaveProject(
 	}
 	checkExistingProjectMeta(&out, proj, in)
 	evaluateExistingProjectRuntime(&out, snap, proj, bindingsByID)
-	svc.evaluateExistingProjectReadiness(ctx, &out, proj, inspectedRepos, unresolvedRepos)
+	preAnchor := capturePreInspectGitAnchor(proj.RootPath)
+	wsInspect := svc.evaluateExistingProjectReadiness(ctx, &out, proj, inspectedRepos, unresolvedRepos)
 
 	out.Blockers = checkWaveRepoExpectations(out.Blockers, in, out.ObservedHead, out.RepoCommonDir, out.ObjectFormat)
 	if len(out.Blockers) == 0 {
 		out.Status = domain.WavePreviewReady
+		if gitID, ok := captureWaveGitPathIdentity(out.RootPath, out.RepoCommonDir); ok && preAnchor.matches(gitID) {
+			gitIdentities[out.Key] = gitID
+		}
+		if rt, ok := svc.captureExistingReadinessTarget(ctx, snap, out, proj, wsInspect); ok {
+			readinessTargets[out.Key] = rt
+		}
 	} else {
 		out.Status = domain.WavePreviewBlocked
 	}
 	return out
+}
+
+func (svc *WaveService) captureExistingReadinessTarget(
+	ctx context.Context,
+	snap *ACPRuntimeSnapshot,
+	out domain.WaveProjectSpec,
+	proj domain.Project,
+	wsInspect worktree.ProjectInspection,
+) (waveProjectReadinessTarget, bool) {
+	acpProj, ok := loadedProjectFromSnapshot(snap, proj.ID)
+	if !ok {
+		return waveProjectReadinessTarget{}, false
+	}
+	_, bound := snap.Resolved.BoundProjects[proj.ID]
+	worktreesRoot := wsInspect.WorktreesRoot
+	if worktreesRoot == "" && svc.readiness != nil && svc.readiness.paths.DataDir != "" {
+		worktreesRoot = svc.readiness.paths.DataDir + ".worktrees"
+	}
+	boundaryRoots, rootErr := collectRepositoryBoundaryRoots(ctx, out.RootPath, "", out.RepoCommonDir)
+	if rootErr != nil || len(boundaryRoots) == 0 {
+		boundaryRoots = repositoryBoundaryRoots(out.RootPath, out.RepoCommonDir)
+	}
+	var launchBlocked []string
+	if bound {
+		launchBlocked = boundaryRoots
+	}
+	return waveProjectReadinessTarget{
+		kind:               out.Kind,
+		bound:              bound,
+		effectiveMode:      out.ReviewMode,
+		acpProj:            acpProj,
+		rootPath:           out.RootPath,
+		repoCommonDir:      out.RepoCommonDir,
+		worktreesRoot:      worktreesRoot,
+		mainWorktreeRoot:   wsInspect.MainWorktreeRoot,
+		boundaryRoots:      boundaryRoots,
+		launchBlockedPaths: launchBlocked,
+		fsChecks:           wsInspect.FilesystemChecks,
+	}, true
 }
 
 func checkExistingProjectMeta(out *domain.WaveProjectSpec, proj domain.Project, in WaveProjectInput) {
@@ -1375,17 +1777,17 @@ func (svc *WaveService) evaluateExistingProjectReadiness(
 	proj domain.Project,
 	inspectedRepos map[string]string,
 	unresolvedRepos map[string]bool,
-) {
+) worktree.ProjectInspection {
 	if svc.readiness == nil {
 		out.RepoCommonDir = ""
 		out.Blockers = appendWaveBlocker(out.Blockers, "readiness_unavailable", "local project readiness check is unavailable")
-		return
+		return worktree.ProjectInspection{}
 	}
-	report, err := svc.readiness.Check(ctx, proj.ID)
+	report, wsInspect, err := svc.readiness.checkWithInspect(ctx, proj.ID)
 	if err != nil {
 		out.RepoCommonDir = ""
 		out.Blockers = appendWaveBlocker(out.Blockers, "readiness_unavailable", "local project readiness check could not complete")
-		return
+		return worktree.ProjectInspection{}
 	}
 	if report.Checks.Workspace.HeadRevision != nil {
 		out.ObservedHead = *report.Checks.Workspace.HeadRevision
@@ -1416,6 +1818,7 @@ func (svc *WaveService) evaluateExistingProjectReadiness(
 	if out.ReviewMode == domain.ReviewModeRevmux && report.Checks.Review.Status != CheckPass && !projHasReviewBlocker(out.Blockers) {
 		out.Blockers = appendWaveBlocker(out.Blockers, "review_profile_not_ready", "mandatory revmux review check did not pass")
 	}
+	return wsInspect
 }
 
 func (svc *WaveService) evaluateAttachWaveProject(
@@ -1426,6 +1829,8 @@ func (svc *WaveService) evaluateAttachWaveProject(
 	activeRootOwner map[string]string,
 	bindingsByID map[string]domain.ProjectACPBinding,
 	inspectedRepos map[string]string,
+	gitIdentities map[string]waveGitPathIdentity,
+	readinessTargets map[string]waveProjectReadinessTarget,
 ) domain.WaveProjectSpec {
 	out := initAttachWaveProjectSpec(in)
 	if out.Kind == domain.WaveProjectAttachExisting {
@@ -1442,9 +1847,32 @@ func (svc *WaveService) evaluateAttachWaveProject(
 		out.Status = domain.WavePreviewBlocked
 		return out
 	}
-	svc.evaluateAttachCandidateConfig(ctx, &out, snap, in, inspectedRepos)
+	preAnchor := capturePreInspectGitAnchor(out.RootPath)
+	candidateProj, wsInspect, hasCandidate := svc.evaluateAttachCandidateConfig(ctx, &out, snap, in, inspectedRepos)
 	if len(out.Blockers) == 0 {
 		out.Status = domain.WavePreviewReady
+		if gitID, ok := captureWaveGitPathIdentity(out.RootPath, out.RepoCommonDir); ok && preAnchor.matches(gitID) {
+			gitIdentities[out.Key] = gitID
+		}
+		if hasCandidate {
+			boundaryRoots, rootErr := collectRepositoryBoundaryRoots(ctx, out.RootPath, "", out.RepoCommonDir)
+			if rootErr != nil || len(boundaryRoots) == 0 {
+				boundaryRoots = repositoryBoundaryRoots(out.RootPath, out.RepoCommonDir)
+			}
+			readinessTargets[out.Key] = waveProjectReadinessTarget{
+				kind:               out.Kind,
+				bound:              true,
+				effectiveMode:      out.ReviewMode,
+				acpProj:            candidateProj,
+				rootPath:           out.RootPath,
+				repoCommonDir:      out.RepoCommonDir,
+				worktreesRoot:      wsInspect.WorktreesRoot,
+				mainWorktreeRoot:   wsInspect.MainWorktreeRoot,
+				boundaryRoots:      boundaryRoots,
+				launchBlockedPaths: boundaryRoots,
+				fsChecks:           wsInspect.FilesystemChecks,
+			}
+		}
 	} else {
 		out.Status = domain.WavePreviewBlocked
 	}
@@ -1521,7 +1949,13 @@ func (svc *WaveService) evaluateAttachExistingGuards(
 	return true
 }
 
-func (svc *WaveService) evaluateAttachCandidateConfig(ctx context.Context, out *domain.WaveProjectSpec, snap *ACPRuntimeSnapshot, in WaveProjectInput, inspectedRepos map[string]string) {
+func (svc *WaveService) evaluateAttachCandidateConfig(
+	ctx context.Context,
+	out *domain.WaveProjectSpec,
+	snap *ACPRuntimeSnapshot,
+	in WaveProjectInput,
+	inspectedRepos map[string]string,
+) (acp.Project, worktree.ProjectInspection, bool) {
 	attachReq := waveProjectToAttachRequest(in, out.RootPath, out.ReviewMode)
 	binding, profileBlockers := pinWaveAttachProfiles(snap.BaseConfig, attachReq, out.ReviewMode, out.RootPath)
 	out.Profiles = waveProfileSetFromBinding(binding)
@@ -1537,7 +1971,7 @@ func (svc *WaveService) evaluateAttachCandidateConfig(ctx context.Context, out *
 	out.Blockers = append(out.Blockers, wsBlockers...)
 
 	if len(profileBlockers) != 0 || wsInspect.RepoCommonDir == "" {
-		return
+		return acp.Project{}, wsInspect, false
 	}
 	binding.RepoCommonDir = wsInspect.RepoCommonDir
 	binding.ObjectFormat = wsInspect.ObjectFormat
@@ -1546,7 +1980,7 @@ func (svc *WaveService) evaluateAttachCandidateConfig(ctx context.Context, out *
 		out.Blockers = appendWaveBlocker(out.Blockers, string(iss.Code), iss.Message)
 	}
 	if len(issues) != 0 {
-		return
+		return acp.Project{}, wsInspect, false
 	}
 	out.ConfigFingerprint = projectConfigFingerprint(candidateProj)
 	if svc.attachment != nil {
@@ -1554,6 +1988,7 @@ func (svc *WaveService) evaluateAttachCandidateConfig(ctx context.Context, out *
 			out.Blockers = appendWaveBlocker(out.Blockers, classifyAttachReadinessBlocker(err), err.Error())
 		}
 	}
+	return candidateProj, wsInspect, true
 }
 
 func waveProjectToAttachRequest(in WaveProjectInput, canonicalRoot string, reviewMode domain.ReviewMode) AttachProjectRequest {

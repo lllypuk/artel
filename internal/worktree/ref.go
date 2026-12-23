@@ -4,14 +4,19 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/lllypuk/artel/internal/local"
 )
 
 // LockedHeadTarget identifies one local Git worktree whose HEAD commit must
@@ -23,23 +28,146 @@ type LockedHeadTarget struct {
 	ExpectedHead  string
 }
 
-func lockHeadVerifyOnly(ctx context.Context, dir, expectedHead string, timeout time.Duration) (func(), error) {
-	if !validAnyCommitSHA(expectedHead) {
-		return nil, ErrRevisionMismatch
+func openVerifiedDirFD(path string) (*os.File, error) {
+	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, ErrUnsafePath
 	}
-	if err := validateProjectRootPath(dir); err != nil {
-		return nil, err
+	if err := local.CheckNoSymlinks(path); err != nil {
+		return nil, ErrUnsafePath
 	}
-	if timeout <= 0 {
-		timeout = defaultGitTimeout
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || resolved != path {
+		return nil, ErrUnsafePath
 	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, ErrInvalidRepository
+	}
+	// #nosec G115 -- Successful syscall.Open returns a nonnegative descriptor.
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+const maxLockPointerFileBytes = 8192
+
+func readBoundedLockPointerFile(path string) (string, error) {
+	if err := local.CheckNoSymlinks(path); err != nil {
+		return "", ErrUnsafePath
+	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", os.ErrNotExist
+		}
+		return "", ErrInvalidRepository
+	}
+	// #nosec G115 -- Successful syscall.Open returns a nonnegative descriptor.
+	f := os.NewFile(uintptr(fd), path)
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxLockPointerFileBytes {
+		return "", ErrInvalidRepository
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxLockPointerFileBytes+1))
+	if err != nil || len(data) > maxLockPointerFileBytes {
+		return "", ErrInvalidRepository
+	}
+	return string(data), nil
+}
+
+func resolveGitDirsForLock(dir string) (gitDirPath, commonDirPath string, err error) {
+	dotGit := filepath.Join(dir, ".git")
+	if symErr := local.CheckNoSymlinks(dotGit); symErr != nil {
+		return "", "", ErrUnsafePath
+	}
+	info, err := os.Lstat(dotGit)
+	if err != nil {
+		return "", "", ErrInvalidRepository
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", "", ErrUnsafePath
+	}
+	if info.IsDir() {
+		return dotGit, "", nil
+	}
+	if !info.Mode().IsRegular() {
+		return "", "", ErrInvalidRepository
+	}
+	gitDir, ok := local.ReadGitDirPointer(dir)
+	if !ok {
+		return "", "", ErrInvalidRepository
+	}
+	if symErr := local.CheckNoSymlinks(gitDir); symErr != nil {
+		return "", "", ErrUnsafePath
+	}
+	commonDirFile := filepath.Join(gitDir, "commondir")
+	rawCD, readErr := readBoundedLockPointerFile(commonDirFile)
+	if errors.Is(readErr, os.ErrNotExist) {
+		return gitDir, "", nil
+	}
+	if readErr != nil {
+		return "", "", readErr
+	}
+	rel := strings.TrimSpace(rawCD)
+	if rel == "" {
+		return "", "", ErrInvalidRepository
+	}
+	if !filepath.IsAbs(rel) {
+		rel = filepath.Clean(filepath.Join(gitDir, rel))
+	} else {
+		rel = filepath.Clean(rel)
+	}
+	if rel == gitDir {
+		return gitDir, "", nil
+	}
+	return gitDir, rel, nil
+}
+
+func readLinkedWorktreeSymrefTarget(gitDirPath string) (string, bool) {
+	raw, err := readBoundedLockPointerFile(filepath.Join(gitDirPath, "HEAD"))
+	if err != nil {
+		return "", false
+	}
+	line := strings.TrimRight(raw, "\r\n")
+	target, ok := strings.CutPrefix(line, "ref: ")
+	if !ok || target == "" || target == "refs/heads/.invalid" || !strings.HasPrefix(target, "refs/") {
+		return "", false
+	}
+	if strings.ContainsAny(target, "\x00\r\n \t") {
+		return "", false
+	}
+	return target, true
+}
+
+func runVerifyOnlyRefTransaction(
+	ctx context.Context,
+	gitDirFile, commonDirFile *os.File,
+	noDeref bool,
+	verifyLine string,
+	timeout time.Duration,
+) (func(), error) {
 	// Bound startup and cleanup independently of client disconnects. Once
 	// prepared, the transaction must outlive the SQLite commit or rollback.
 	lockCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	cmd := gitCommand(lockCtx, dir, false, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--stdin")
+	args := []string{"-c", "core.hooksPath=" + os.DevNull, "update-ref"}
+	if noDeref {
+		args = append(args, "--no-deref")
+	}
+	args = append(args, "--stdin")
+	// #nosec G204 -- Fixed local Git executable and argument vector, no shell.
+	cmd := exec.CommandContext(lockCtx, "git", args...)
+	env := append(isolatedGitEnv(false), "GIT_DIR=/proc/self/fd/3")
+	extraFiles := []*os.File{gitDirFile}
+	if commonDirFile != nil {
+		env = append(env, "GIT_COMMON_DIR=/proc/self/fd/4")
+		extraFiles = append(extraFiles, commonDirFile)
+	}
+	cmd.Env = env
+	cmd.ExtraFiles = extraFiles
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Let Git remove its temporary lockfiles on cancellation. WaitDelay
 	// still bounds a process which fails to exit after SIGTERM.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = time.Second
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -70,7 +198,7 @@ func lockHeadVerifyOnly(ctx context.Context, dir, expectedHead string, timeout t
 	prepareCtx, done := context.WithTimeout(ctx, timeout)
 	defer done()
 	stop := context.AfterFunc(prepareCtx, cancel)
-	if _, err = fmt.Fprintf(in, "start\nverify HEAD %s\nprepare\n", expectedHead); err != nil {
+	if _, err = fmt.Fprintf(in, "start\n%s\nprepare\n", verifyLine); err != nil {
 		stop()
 		release()
 		return nil, gitFailure(prepareCtx.Err(), ErrRevisionMismatch)
@@ -82,6 +210,67 @@ func lockHeadVerifyOnly(ctx context.Context, dir, expectedHead string, timeout t
 		return nil, gitFailure(prepareCtx.Err(), ErrRevisionMismatch)
 	}
 	return release, nil
+}
+
+func lockHeadVerifyOnly(ctx context.Context, dir, expectedCommonDir, expectedHead string, timeout time.Duration) (func(), error) {
+	if !validAnyCommitSHA(expectedHead) {
+		return nil, ErrRevisionMismatch
+	}
+	if err := validateProjectRootPath(dir); err != nil {
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = defaultGitTimeout
+	}
+	gitDirPath, commonDirPath, err := resolveGitDirsForLock(dir)
+	if err != nil {
+		return nil, err
+	}
+	resolvedCommon := gitDirPath
+	if commonDirPath != "" {
+		resolvedCommon = commonDirPath
+	}
+	if expectedCommonDir != "" && filepath.Clean(expectedCommonDir) != resolvedCommon {
+		return nil, ErrInvalidRepository
+	}
+	gitDirFile, err := openVerifiedDirFD(gitDirPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = gitDirFile.Close() }()
+	var commonDirFile *os.File
+	if commonDirPath != "" {
+		commonDirFile, err = openVerifiedDirFD(commonDirPath)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = commonDirFile.Close() }()
+	}
+
+	// For a branch-attached linked worktree, Git expands GIT_COMMON_DIR via
+	// realpath when locking the dereferenced branch ref, which would point at
+	// the old path if the main repo is renamed before abort. Split into:
+	//  1. symref-verify HEAD on gitdir (locks /proc/self/fd/3/HEAD.lock)
+	//  2. verify <branch> <sha> on commondir directly as GIT_DIR=/proc/self/fd/3
+	//     (no GIT_COMMON_DIR, so Git keeps /proc/self/fd/3 verbatim).
+	if commonDirFile != nil {
+		if targetRef, isSym := readLinkedWorktreeSymrefTarget(gitDirPath); isSym {
+			relHead, err := runVerifyOnlyRefTransaction(ctx, gitDirFile, commonDirFile, true, "symref-verify HEAD "+targetRef, timeout)
+			if err != nil {
+				return nil, err
+			}
+			relBranch, err := runVerifyOnlyRefTransaction(ctx, commonDirFile, nil, false, "verify "+targetRef+" "+expectedHead, timeout)
+			if err != nil {
+				relHead()
+				return nil, err
+			}
+			return func() {
+				relBranch()
+				relHead()
+			}, nil
+		}
+	}
+	return runVerifyOnlyRefTransaction(ctx, gitDirFile, commonDirFile, false, "verify HEAD "+expectedHead, timeout)
 }
 
 func normalizeLockedHeadTargets(targets []LockedHeadTarget) ([]LockedHeadTarget, error) {
@@ -128,7 +317,7 @@ func (v VerifiedWorkspace) WithLockedTip(ctx context.Context, apply func() error
 		return ErrRevisionMismatch
 	}
 	dir := v.Binding.WorktreePath
-	release, err := lockHeadVerifyOnly(ctx, dir, v.BranchRevision, defaultGitTimeout)
+	release, err := lockHeadVerifyOnly(ctx, dir, v.Binding.RepoCommonDir, v.BranchRevision, defaultGitTimeout)
 	if err != nil {
 		return err
 	}
@@ -157,7 +346,7 @@ func WithLockedHeads(ctx context.Context, targets []LockedHeadTarget, timeout ti
 		}
 	}()
 	for _, target := range ordered {
-		release, lockErr := lockHeadVerifyOnly(ctx, target.RootPath, target.ExpectedHead, timeout)
+		release, lockErr := lockHeadVerifyOnly(ctx, target.RootPath, target.RepoCommonDir, target.ExpectedHead, timeout)
 		if lockErr != nil {
 			return lockErr
 		}

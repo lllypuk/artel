@@ -954,6 +954,28 @@ func TestWavesDecideWithGuardRejectsConcurrentMutationsAndPreservesReplay(t *tes
 	}, DecideWaveInput{ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved}, baseGuard(false))
 	assertWaveConflictVersion(t, err, 1)
 
+	// 1b. Stale environment guard fails on initial check and on pre-commit recheck without writing state.
+	envInitialFail := baseGuard(true)
+	envInitialFail.CheckEnvFresh = func() bool { return false }
+	_, err = s.DecideWaveWithGuard(t.Context(), domain.RequestOwner, created.Wave.ID, Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: decPath, Hash: "stale-env-initial",
+	}, DecideWaveInput{ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved}, envInitialFail)
+	assertWaveConflictVersion(t, err, 1)
+
+	envPreCommitCalls := 0
+	envPreCommitFail := baseGuard(true)
+	envPreCommitFail.CheckEnvFresh = func() bool {
+		envPreCommitCalls++
+		return envPreCommitCalls == 1
+	}
+	_, err = s.DecideWaveWithGuard(t.Context(), domain.RequestOwner, created.Wave.ID, Mutation{
+		Key: uuid.NewV4().String(), Method: "POST", Path: decPath, Hash: "stale-env-precommit",
+	}, DecideWaveInput{ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved}, envPreCommitFail)
+	assertWaveConflictVersion(t, err, 1)
+	if envPreCommitCalls != 2 {
+		t.Fatalf("expected CheckEnvFresh called twice (entry + pre-commit), got %d", envPreCommitCalls)
+	}
+
 	// 2. Revoking project delivery permission before commit fails with conflict and writes nothing.
 	revokePublish := false
 	if _, err := s.SetProjectDeliveryPolicy(t.Context(), proj.ID, uuid.NewV4().String(), SetProjectDeliveryPolicyInput{
@@ -990,7 +1012,9 @@ func TestWavesDecideWithGuardRejectsConcurrentMutationsAndPreservesReplay(t *tes
 		t.Fatalf("expected InlineRoleVersions propagated to WaveAuthorizedAttachment, got %+v", dec.AuthorizedAttachments[0])
 	}
 
-	replayRes, err := s.DecideWaveWithGuard(t.Context(), domain.RequestOwner, created.Wave.ID, winMut, winIn, baseGuard(false))
+	driftGuard := baseGuard(false)
+	driftGuard.CheckEnvFresh = func() bool { return false }
+	replayRes, err := s.DecideWaveWithGuard(t.Context(), domain.RequestOwner, created.Wave.ID, winMut, winIn, driftGuard)
 	if err != nil || string(replayRes.Body) != string(decRes.Body) {
 		t.Fatalf("exact UUID replay after drift failed: err=%v", err)
 	}

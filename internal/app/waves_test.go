@@ -2959,3 +2959,731 @@ func closeWaveCoordRequest(t *testing.T, s *store.Store, reqID string) {
 		t.Fatal(err)
 	}
 }
+
+func restoreWaveTestMode(path string, mode os.FileMode) {
+	// #nosec G302 -- Restore mode on test-owned temporary path during t.Cleanup.
+	_ = os.Chmod(path, mode)
+}
+
+func chmodWaveTestPath(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	// #nosec G302 -- Test-owned temporary directory or executable inside t.TempDir().
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func cloneSameSHARepoDir(t *testing.T, srcRoot, parentDir, name string) string {
+	t.Helper()
+	dst := filepath.Join(parentDir, name)
+	runGitInDir(t, parentDir, "clone", "-q", "--no-hardlinks", srcRoot, dst)
+	chmodWaveTestPath(t, dst, 0o700)
+	return dst
+}
+
+func assertNoLeakedReceipt(t *testing.T, st *store.Store, key, path string) {
+	t.Helper()
+	if _, found, err := st.LookupMutationReceipt(t.Context(), store.Mutation{
+		Key: key, Method: http.MethodPost, Path: path, Hash: "any",
+	}); err != nil || found {
+		t.Fatalf("conflict leaked receipt: found=%v err=%v", found, err)
+	}
+}
+
+func assertWaveSQLiteGuardConflict(t *testing.T, err error, wantVersion int64) {
+	t.Helper()
+	assertWaveServiceConflictVersion(t, err, wantVersion)
+	if !strings.Contains(err.Error(), "before commit") {
+		t.Fatalf("expected conflict from in-transaction DecideWaveWithGuard commit guard, got: %v", err)
+	}
+}
+
+// runWaveApprovalUnderSQLiteHold runs Decide(approved) strictly past all
+// external Git and environment rechecks (testHookBeforeDecideWrite), holds the
+// sole SQLite connection so DecideWaveWithGuard blocks on BeginTx, invokes
+// onSQLiteHold, releases SQLite, and returns Decide's result and error.
+func runWaveApprovalUnderSQLiteHold(
+	t *testing.T,
+	f waveServiceFixture,
+	waveID, decKey string,
+	decIn store.DecideWaveInput,
+	onSQLiteHold func(),
+) (store.Result, error) {
+	t.Helper()
+	txEntered := make(chan struct{})
+	releaseTx := make(chan struct{})
+	holding := make(chan struct{})
+	applyDone := make(chan error, 1)
+	holdDoneErr := errors.New("hold complete")
+	var releaseOnce sync.Once
+	releaseSQLite := func() { releaseOnce.Do(func() { close(releaseTx) }) }
+	defer releaseSQLite()
+
+	var beforeWriteReached atomic.Bool
+	svc := app.NewWaveService(f.st, f.attachSvc, f.readiness, nil)
+	app.SetWaveBeforeDecideWriteHookForTest(svc, func(hookCtx context.Context) {
+		beforeWriteReached.Store(true)
+		go func() {
+			_, applyErr := f.st.Apply(t.Context(), store.Mutation{Key: uuid.NewV4().String()}, func(_ *store.Snapshot) (store.Result, *store.Event, error) {
+				close(txEntered)
+				select {
+				case <-releaseTx:
+				case <-time.After(5 * time.Second):
+				}
+				return store.Result{}, nil, holdDoneErr
+			})
+			applyDone <- applyErr
+		}()
+		select {
+		case <-txEntered:
+		case <-hookCtx.Done():
+			return
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for SQLite hold transaction to enter")
+			return
+		}
+		close(holding)
+	})
+
+	decPath := "/v1/waves/" + waveID + "/decisions"
+	type decOut struct {
+		res store.Result
+		err error
+	}
+	decCh := make(chan decOut, 1)
+	go func() {
+		r, e := svc.Decide(t.Context(), domain.RequestOwner, waveID, decKey, http.MethodPost, decPath, decIn)
+		decCh <- decOut{res: r, err: e}
+	}()
+
+	select {
+	case <-holding:
+	case got := <-decCh:
+		t.Fatalf("Decide exited before reaching DecideWaveWithGuard SQLite barrier: res=%+v err=%v", got.res, got.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Decide to reach DecideWaveWithGuard SQLite barrier")
+	}
+	onSQLiteHold()
+	releaseSQLite()
+	select {
+	case applyErr := <-applyDone:
+		if !errors.Is(applyErr, holdDoneErr) {
+			t.Fatalf("holding SQLite tx failed: %v", applyErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for holding SQLite tx to exit")
+	}
+	var got decOut
+	select {
+	case got = <-decCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Decide to finish after releasing SQLite hold")
+	}
+	if !beforeWriteReached.Load() {
+		t.Fatal("expected Decide to pass external rechecks and reach DecideWaveWithGuard barrier")
+	}
+	return got.res, got.err
+}
+
+// runWaveApprovalUnderApproveSemHold blocks Decide(approved) right after
+// verifyWaveApprovalFreshness on approveSem, invokes onSemHold, releases
+// approveSem, and returns Decide's result and error.
+func runWaveApprovalUnderApproveSemHold(
+	t *testing.T,
+	f waveServiceFixture,
+	waveID, decKey string,
+	decIn store.DecideWaveInput,
+	onSemHold func(),
+) (store.Result, error) {
+	t.Helper()
+	beforeSem := make(chan struct{})
+	var admCalls atomic.Int32
+	svc := app.NewWaveService(f.st, f.attachSvc, f.readiness, func() error {
+		if admCalls.Add(1) == 2 {
+			close(beforeSem)
+		}
+		return nil
+	})
+	releaseSemRaw := app.HoldWaveApproveSemForTest(svc)
+	var releaseOnce sync.Once
+	releaseSem := func() { releaseOnce.Do(releaseSemRaw) }
+	defer releaseSem()
+
+	decPath := "/v1/waves/" + waveID + "/decisions"
+	type decOut struct {
+		res store.Result
+		err error
+	}
+	decCh := make(chan decOut, 1)
+	go func() {
+		r, e := svc.Decide(t.Context(), domain.RequestOwner, waveID, decKey, http.MethodPost, decPath, decIn)
+		decCh <- decOut{res: r, err: e}
+	}()
+	select {
+	case <-beforeSem:
+	case got := <-decCh:
+		t.Fatalf("Decide exited before reaching approveSem barrier: res=%+v err=%v", got.res, got.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Decide to reach approveSem barrier")
+	}
+	onSemHold()
+	releaseSem()
+	select {
+	case got := <-decCh:
+		return got.res, got.err
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Decide to finish after releasing approveSem")
+		return store.Result{}, nil
+	}
+}
+
+func TestWaveServiceApprovalRejectsCheckoutSwapSymlinkAndPointerDrift(t *testing.T) {
+	t.Run("same-sha-swap-during-b-eval-never-adopts-swapped-path", testWaveApprovalSameSHASwapDuringBEval)
+	t.Run("symlink-substitution-while-waiting-on-approveSem", testWaveApprovalSymlinkSubDuringApproveSem)
+	t.Run("same-sha-swap-while-waiting-on-sqlite-write-lock", testWaveApprovalSameSHASwapDuringSQLiteWait)
+	t.Run("linked-worktree-git-pointer-inplace-edit-during-sqlite-wait", testWaveApprovalLinkedWorktreePointerEditDuringSQLiteWait)
+}
+
+func testWaveApprovalSameSHASwapDuringBEval(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "swap-during-b-repos")
+	rootA, headA := initCleanGitRepoDir(t, reposDir, "repo-a")
+	rootB, _ := initCleanGitRepoDir(t, reposDir, "repo-b")
+	cloneA := cloneSameSHARepoDir(t, rootA, reposDir, "clone-a")
+	if got := runGitInDir(t, cloneA, "rev-parse", "HEAD"); got != headA {
+		t.Fatalf("expected cloneA same HEAD %s, got %s", headA, got)
+	}
+	movedA := filepath.Join(reposDir, "moved-a")
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 2)
+	projB := mustAttachWaveFixtureProject(t, f.attachSvc, "B", rootB, 2)
+	created := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title: "Same-SHA swap A during B evaluation",
+		Projects: []app.WaveProjectInput{
+			{Key: "A", ProjectID: projA.Project.ID},
+			{Key: "B", ProjectID: projB.Project.ID},
+		},
+		Items: []app.WaveItemInput{
+			{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true},
+			{Key: "B-1", ProjectKey: "B", Goal: "Work B", ReviewRequired: true},
+		},
+	})
+
+	var swapped atomic.Bool
+	restore := app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if root == rootB && swapped.CompareAndSwap(false, true) {
+			if err := os.Rename(rootA, movedA); err != nil {
+				t.Errorf("rename rootA -> movedA: %v", err)
+			}
+			if err := os.Rename(cloneA, rootA); err != nil {
+				t.Errorf("rename cloneA -> rootA: %v", err)
+			}
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 2*time.Second)
+	t.Cleanup(restore)
+
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	_, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, decKey, http.MethodPost, decPath, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	})
+	assertWaveServiceConflictVersion(t, err, 1)
+	if !swapped.Load() {
+		t.Fatal("expected swap hook to run while inspecting B")
+	}
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, decKey, decPath)
+	assertNoWaveGitLockFiles(t, filepath.Join(movedA, ".git"), filepath.Join(rootA, ".git"), filepath.Join(rootB, ".git"))
+	assertSentinelUntouched(t, f.marker)
+}
+
+func testWaveApprovalSymlinkSubDuringApproveSem(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "symlink-sem-repos")
+	rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	movedA := filepath.Join(reposDir, "moved-a")
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 2)
+	created := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title:    "Symlink substitution while waiting on approveSem",
+		Projects: []app.WaveProjectInput{{Key: "A", ProjectID: projA.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true}},
+	})
+
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	_, err := runWaveApprovalUnderApproveSemHold(t, f, created.Wave.ID, decKey, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}, func() {
+		if err := os.Rename(rootA, movedA); err != nil {
+			t.Errorf("rename rootA -> movedA: %v", err)
+		}
+		if err := os.Symlink(movedA, rootA); err != nil {
+			t.Errorf("symlink rootA -> movedA: %v", err)
+		}
+	})
+	assertWaveServiceConflictVersion(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, decKey, decPath)
+	assertNoWaveGitLockFiles(t, filepath.Join(movedA, ".git"))
+	assertSentinelUntouched(t, f.marker)
+}
+
+func testWaveApprovalSameSHASwapDuringSQLiteWait(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "swap-sqlite-repos")
+	rootA, headA := initCleanGitRepoDir(t, reposDir, "repo-a")
+	branchA := runGitInDir(t, rootA, "symbolic-ref", "--short", "HEAD")
+	cloneA := cloneSameSHARepoDir(t, rootA, reposDir, "clone-a")
+	if got := runGitInDir(t, cloneA, "rev-parse", "HEAD"); got != headA {
+		t.Fatalf("expected cloneA same HEAD %s, got %s", headA, got)
+	}
+	movedA := filepath.Join(reposDir, "moved-a")
+	foreignHeadLock := filepath.Join(rootA, ".git", "HEAD.lock")
+	foreignRefLock := filepath.Join(rootA, ".git", "refs", "heads", branchA+".lock")
+	const foreignSentinel = "foreign-swapped-lock\n"
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 2)
+	created := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title:    "Same-SHA swap while waiting on SQLite write lock",
+		Projects: []app.WaveProjectInput{{Key: "A", ProjectID: projA.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true}},
+	})
+
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	_, err := runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, decKey, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}, func() {
+		if err := os.Rename(rootA, movedA); err != nil {
+			t.Errorf("rename rootA -> movedA: %v", err)
+			return
+		}
+		if err := os.Rename(cloneA, rootA); err != nil {
+			t.Errorf("rename cloneA -> rootA: %v", err)
+			return
+		}
+		if err := os.WriteFile(foreignHeadLock, []byte(foreignSentinel), 0o600); err != nil {
+			t.Errorf("write foreign HEAD.lock: %v", err)
+		}
+		if err := os.WriteFile(foreignRefLock, []byte(foreignSentinel), 0o600); err != nil {
+			t.Errorf("write foreign ref lock: %v", err)
+		}
+	})
+	assertWaveSQLiteGuardConflict(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, decKey, decPath)
+	assertNoWaveGitLockFiles(t, filepath.Join(movedA, ".git"))
+	if commitErr := tryGitCommitInWaveTest(t, movedA, "after-move.txt", "ok\n"); commitErr != nil {
+		t.Fatalf("normal Git write in movedA failed after rollback: %v", commitErr)
+	}
+	for _, lockPath := range []string{foreignHeadLock, foreignRefLock} {
+		// #nosec G304 -- Test-owned temporary lockfile path inside t.TempDir().
+		data, readErr := os.ReadFile(lockPath)
+		if readErr != nil || string(data) != foreignSentinel {
+			t.Fatalf("foreign lockfile %s in swapped rootA was modified or removed: data=%q err=%v", lockPath, string(data), readErr)
+		}
+	}
+	assertSentinelUntouched(t, f.marker)
+}
+
+func testWaveApprovalLinkedWorktreePointerEditDuringSQLiteWait(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "wt-pointer-edit-repos")
+	mainRoot, _ := initCleanGitRepoDir(t, reposDir, "main-repo")
+	linkedA := makeLinkedWorktreeRepo(t, mainRoot, reposDir, "linked-a", "wt-branch-a")
+	linkedAlt := makeLinkedWorktreeRepo(t, mainRoot, reposDir, "linked-alt", "wt-branch-alt")
+	// #nosec G304 -- Test-owned temporary worktree path inside t.TempDir().
+	altDotGit, err := os.ReadFile(filepath.Join(linkedAlt, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", linkedA, 2)
+	created := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title:    "Linked worktree in-place .git pointer edit during SQLite wait",
+		Projects: []app.WaveProjectInput{{Key: "A", ProjectID: projA.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true}},
+	})
+
+	decKey := uuid.NewV4().String()
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	_, err = runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, decKey, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}, func() {
+		// Overwrite .git pointer in place (preserving inode) to point to linkedAlt's gitdir.
+		dotGitPath := filepath.Join(linkedA, ".git")
+		// #nosec G304 -- Test-owned temporary worktree path.
+		file, openErr := os.OpenFile(dotGitPath, os.O_WRONLY|os.O_TRUNC, 0o600)
+		if openErr != nil {
+			t.Errorf("open .git in place: %v", openErr)
+			return
+		}
+		_, writeErr := file.Write(altDotGit)
+		closeErr := file.Close()
+		if writeErr != nil || closeErr != nil {
+			t.Errorf("overwrite .git in place: write=%v close=%v", writeErr, closeErr)
+		}
+	})
+	assertWaveSQLiteGuardConflict(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, decKey, decPath)
+	assertNoWaveGitLockFiles(t, filepath.Join(mainRoot, ".git"))
+	assertSentinelUntouched(t, f.marker)
+}
+
+func TestWaveServiceApprovalRejectsExecutableAndRevmuxLossWithoutRuntimeChange(t *testing.T) {
+	t.Run("existing-revmux-chmod-lost-during-approveSem-and-sqlite-wait-with-replay", testWaveApprovalExistingRevmuxLoss)
+	t.Run("attach-new-adapter-revmux-and-artelctl-loss", testWaveApprovalAttachNewExecutableLoss)
+	t.Run("coordinator-mode-does-not-require-revmux", testWaveApprovalCoordinatorModeOptionalRevmux)
+}
+
+func testWaveApprovalExistingRevmuxLoss(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "revmux-loss-repos")
+	rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 2)
+	created := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title:    "Existing project revmux executable loss",
+		Projects: []app.WaveProjectInput{{Key: "A", ProjectID: projA.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true}},
+	})
+	revmuxBin := f.cat.ReviewProfiles["revmux"].Binary
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	decIn := store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}
+
+	// 1. Revoke execute permission on revmux while waiting on approveSem (no ACPRuntime refresh).
+	semKey := uuid.NewV4().String()
+	_, err := runWaveApprovalUnderApproveSemHold(t, f, created.Wave.ID, semKey, decIn, func() {
+		if chmodErr := os.Chmod(revmuxBin, 0o600); chmodErr != nil {
+			t.Errorf("chmod revmux 0600: %v", chmodErr)
+		}
+	})
+	assertWaveServiceConflictVersion(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, semKey, decPath)
+	assertNoWaveGitLockFiles(t, filepath.Join(rootA, ".git"))
+	chmodWaveTestPath(t, revmuxBin, 0o700)
+
+	// 2. Revoke execute permission on revmux while waiting on SQLite write lock (no ACPRuntime refresh).
+	sqlKey := uuid.NewV4().String()
+	_, err = runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, sqlKey, decIn, func() {
+		if chmodErr := os.Chmod(revmuxBin, 0o600); chmodErr != nil {
+			t.Errorf("chmod revmux 0600: %v", chmodErr)
+		}
+	})
+	assertWaveSQLiteGuardConflict(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, sqlKey, decPath)
+	assertNoWaveGitLockFiles(t, filepath.Join(rootA, ".git"))
+	chmodWaveTestPath(t, revmuxBin, 0o700)
+
+	// 3. Healthy approval succeeds, and exact UUID replay remains intact after revmux removal and root swap.
+	winKey := uuid.NewV4().String()
+	winRes, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, winKey, http.MethodPost, decPath, decIn)
+	if err != nil {
+		t.Fatalf("healthy Decide(approved) failed: %v", err)
+	}
+	if err := os.Remove(revmuxBin); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(rootA, filepath.Join(reposDir, "gone-a")); err != nil {
+		t.Fatal(err)
+	}
+	replayRes, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, winKey, http.MethodPost, decPath, decIn)
+	if err != nil || string(replayRes.Body) != string(winRes.Body) {
+		t.Fatalf("exact UUID replay after revmux removal and root move failed: err=%v", err)
+	}
+	assertSentinelUntouched(t, f.marker)
+}
+
+func testWaveApprovalAttachNewExecutableLoss(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "attach-exec-loss-repos")
+	rootNew, _ := initCleanGitRepoDir(t, reposDir, "repo-new")
+	revmuxMode := domain.ReviewModeRevmux
+	created := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title: "Attach-new project executable loss",
+		Projects: []app.WaveProjectInput{{
+			Key:                   "NEW",
+			Name:                  "NEW",
+			RootPath:              rootNew,
+			ReviewMode:            &revmuxMode,
+			Coordinator:           &app.AttachProfileSelection{Name: "coord"},
+			Developer:             &app.AttachProfileSelection{Name: "dev"},
+			Review:                &app.AttachProfileSelection{Name: "revmux"},
+			MaxConcurrentRequests: 2,
+		}},
+		Items: []app.WaveItemInput{{Key: "NEW-1", ProjectKey: "NEW", Goal: "Work NEW", ReviewRequired: true}},
+	})
+	devBin := f.cat.Profiles["dev"].Command[0]
+	revmuxBin := f.cat.ReviewProfiles["revmux"].Binary
+	artelctlBin := f.cat.Artelctl
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	decIn := store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}
+
+	// 1. Developer adapter loses execute bit while waiting on SQLite write lock.
+	k1 := uuid.NewV4().String()
+	_, err := runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, k1, decIn, func() {
+		if chmodErr := os.Chmod(devBin, 0o600); chmodErr != nil {
+			t.Errorf("chmod dev adapter: %v", chmodErr)
+		}
+	})
+	assertWaveSQLiteGuardConflict(t, err, 1)
+	assertNoLeakedReceipt(t, f.st, k1, decPath)
+	assertNoWaveGitLockFiles(t, filepath.Join(rootNew, ".git"))
+	chmodWaveTestPath(t, devBin, 0o700)
+
+	// 2. artelctl loses execute bit while waiting on approveSem.
+	k2 := uuid.NewV4().String()
+	_, err = runWaveApprovalUnderApproveSemHold(t, f, created.Wave.ID, k2, decIn, func() {
+		if chmodErr := os.Chmod(artelctlBin, 0o600); chmodErr != nil {
+			t.Errorf("chmod artelctl: %v", chmodErr)
+		}
+	})
+	assertWaveServiceConflictVersion(t, err, 1)
+	assertNoLeakedReceipt(t, f.st, k2, decPath)
+	chmodWaveTestPath(t, artelctlBin, 0o700)
+
+	// 3. revmux binary removed while waiting on SQLite write lock.
+	k3 := uuid.NewV4().String()
+	_, err = runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, k3, decIn, func() {
+		if rmErr := os.Remove(revmuxBin); rmErr != nil {
+			t.Errorf("remove revmux: %v", rmErr)
+		}
+	})
+	assertWaveSQLiteGuardConflict(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, k3, decPath)
+	assertNoWaveGitLockFiles(t, filepath.Join(rootNew, ".git"))
+	assertSentinelUntouched(t, f.marker)
+}
+
+func testWaveApprovalCoordinatorModeOptionalRevmux(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "coord-optional-revmux-repos")
+	rootC, _ := initCleanGitRepoDir(t, reposDir, "repo-coord")
+	coordMode := domain.ReviewModeCoordinator
+	res, err := f.attachSvc.Attach(t.Context(), uuid.NewV4().String(), http.MethodPost, "/v1/projects/attach", app.AttachProjectRequest{
+		Name:                  "COORD",
+		RootPath:              rootC,
+		ReviewMode:            &coordMode,
+		Coordinator:           app.AttachProfileSelection{Name: "coord"},
+		Developer:             app.AttachProfileSelection{Name: "dev"},
+		MaxConcurrentRequests: 2,
+	})
+	if err != nil {
+		t.Fatalf("attach coordinator-mode project: %v", err)
+	}
+	projC := decode[domain.ProjectAttachmentReceipt](t, res)
+	created := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title:    "Coordinator-mode project does not require revmux",
+		Projects: []app.WaveProjectInput{{Key: "COORD", ProjectID: projC.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "C-1", ProjectKey: "COORD", Goal: "Work C", ReviewRequired: false}},
+	})
+
+	// Removing revmux binary while waiting on SQLite must NOT block a coordinator-mode project.
+	revmuxBin := f.cat.ReviewProfiles["revmux"].Binary
+	decKey := uuid.NewV4().String()
+	_, err = runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, decKey, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}, func() {
+		if rmErr := os.Remove(revmuxBin); rmErr != nil {
+			t.Errorf("remove optional revmux: %v", rmErr)
+		}
+	})
+	if err != nil {
+		t.Fatalf("coordinator-mode approval unexpectedly rejected when optional revmux removed: %v", err)
+	}
+	assertNoWaveGitLockFiles(t, filepath.Join(rootC, ".git"))
+	assertSentinelUntouched(t, f.marker)
+}
+
+func TestWaveServiceApprovalRejectsWorktreesRootAndGitMetadataDrift(t *testing.T) {
+	t.Run("existing-worktrees-root-nonprivate-and-commondir-worktrees-readonly-with-replay", testWaveApprovalExistingWorktreesAndMetadataDrift)
+	t.Run("attach-new-absent-worktrees-root-parent-and-commondir-metadata", testWaveApprovalAttachNewAbsentRootAndMetadataDrift)
+	t.Run("reflog-dir-checked-only-when-enabled", testWaveApprovalReflogMetadataConditionallyChecked)
+}
+
+func testWaveApprovalExistingWorktreesAndMetadataDrift(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "wt-meta-existing-repos")
+	rootA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	wtRoot := f.paths.DataDir + ".worktrees"
+	if err := os.MkdirAll(wtRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restoreWaveTestMode(wtRoot, 0o700) })
+	commonWTDir := filepath.Join(rootA, ".git", "worktrees")
+	if err := os.MkdirAll(commonWTDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restoreWaveTestMode(commonWTDir, 0o700) })
+
+	projA := mustAttachWaveFixtureProject(t, f.attachSvc, "A", rootA, 2)
+	created := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title:    "Existing project worktrees root and Git metadata drift",
+		Projects: []app.WaveProjectInput{{Key: "A", ProjectID: projA.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "A-1", ProjectKey: "A", Goal: "Work A", ReviewRequired: true}},
+	})
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	decIn := store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}
+
+	// 1. Managed worktrees root made non-private (0755) while waiting on SQLite.
+	k1 := uuid.NewV4().String()
+	_, err := runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, k1, decIn, func() {
+		chmodWaveTestPath(t, wtRoot, 0o755)
+	})
+	assertWaveSQLiteGuardConflict(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, k1, decPath)
+	chmodWaveTestPath(t, wtRoot, 0o700)
+
+	// 2. commonDir/worktrees made read-only (0500) while waiting on SQLite (inodes/HEAD/runtime/DB unchanged).
+	k2 := uuid.NewV4().String()
+	_, err = runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, k2, decIn, func() {
+		chmodWaveTestPath(t, commonWTDir, 0o500)
+	})
+	assertWaveSQLiteGuardConflict(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, k2, decPath)
+	chmodWaveTestPath(t, commonWTDir, 0o700)
+
+	// 3. Healthy environment commits cleanly, and exact UUID replay still succeeds after later drift.
+	winKey := uuid.NewV4().String()
+	winRes, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, winKey, http.MethodPost, decPath, decIn)
+	if err != nil {
+		t.Fatalf("healthy Decide(approved) failed: %v", err)
+	}
+	chmodWaveTestPath(t, wtRoot, 0o755)
+	chmodWaveTestPath(t, commonWTDir, 0o500)
+	replayRes, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, winKey, http.MethodPost, decPath, decIn)
+	if err != nil || string(replayRes.Body) != string(winRes.Body) {
+		t.Fatalf("exact UUID replay after worktrees/metadata drift failed: err=%v", err)
+	}
+	assertNoWaveGitLockFiles(t, filepath.Join(rootA, ".git"))
+	assertSentinelUntouched(t, f.marker)
+}
+
+func testWaveApprovalAttachNewAbsentRootAndMetadataDrift(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "wt-meta-attach-repos")
+	rootNew, _ := initCleanGitRepoDir(t, reposDir, "repo-new")
+	wtRoot := f.paths.DataDir + ".worktrees"
+	if _, err := os.Lstat(wtRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected managed worktrees root %s legitimately absent, err=%v", wtRoot, err)
+	}
+	wtParent := filepath.Dir(wtRoot)
+	t.Cleanup(func() { restoreWaveTestMode(wtParent, 0o700) })
+	commonWTDir := filepath.Join(rootNew, ".git", "worktrees")
+	if err := os.MkdirAll(commonWTDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restoreWaveTestMode(commonWTDir, 0o700) })
+
+	revmuxMode := domain.ReviewModeRevmux
+	created := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title: "Attach-new absent worktrees root parent and Git metadata drift",
+		Projects: []app.WaveProjectInput{{
+			Key:                   "NEW",
+			Name:                  "NEW",
+			RootPath:              rootNew,
+			ReviewMode:            &revmuxMode,
+			Coordinator:           &app.AttachProfileSelection{Name: "coord"},
+			Developer:             &app.AttachProfileSelection{Name: "dev"},
+			Review:                &app.AttachProfileSelection{Name: "revmux"},
+			MaxConcurrentRequests: 2,
+		}},
+		Items: []app.WaveItemInput{{Key: "NEW-1", ProjectKey: "NEW", Goal: "Work NEW", ReviewRequired: true}},
+	})
+	decPath := "/v1/waves/" + created.Wave.ID + "/decisions"
+	decIn := store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}
+
+	// 1. With worktreesRoot legitimately absent, losing write permission on its parent rejects inside SQLite.
+	k1 := uuid.NewV4().String()
+	_, err := runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, k1, decIn, func() {
+		chmodWaveTestPath(t, wtParent, 0o500)
+	})
+	assertWaveSQLiteGuardConflict(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, k1, decPath)
+	chmodWaveTestPath(t, wtParent, 0o700)
+
+	// 2. commonDir/worktrees made read-only while waiting on SQLite rejects inside SQLite.
+	k2 := uuid.NewV4().String()
+	_, err = runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, k2, decIn, func() {
+		chmodWaveTestPath(t, commonWTDir, 0o500)
+	})
+	assertWaveSQLiteGuardConflict(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, k2, decPath)
+	chmodWaveTestPath(t, commonWTDir, 0o700)
+
+	// 3. Restoring permissions allows approval to succeed even with worktreesRoot legitimately absent.
+	winKey := uuid.NewV4().String()
+	if _, err := f.waveSvc.Decide(t.Context(), domain.RequestOwner, created.Wave.ID, winKey, http.MethodPost, decPath, decIn); err != nil {
+		t.Fatalf("healthy attach_new Decide(approved) with absent worktrees root failed: %v", err)
+	}
+	assertNoWaveGitLockFiles(t, filepath.Join(rootNew, ".git"))
+	assertSentinelUntouched(t, f.marker)
+}
+
+func testWaveApprovalReflogMetadataConditionallyChecked(t *testing.T) {
+	f := newWaveServiceFixture(t)
+	reposDir := makePrivateDir(t, t.TempDir(), "wt-meta-reflog-repos")
+
+	// Repo 1: reflog disabled (core.logAllRefUpdates=false) -> read-only logs/refs/heads dir must NOT block approval.
+	rootNoLog, _ := initCleanGitRepoDir(t, reposDir, "repo-nolog")
+	runGitInDir(t, rootNoLog, "config", "core.logAllRefUpdates", "false")
+	noLogDir := filepath.Join(rootNoLog, ".git", "logs", "refs", "heads")
+	if err := os.MkdirAll(noLogDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restoreWaveTestMode(noLogDir, 0o700) })
+	projNoLog := mustAttachWaveFixtureProject(t, f.attachSvc, "NOLOG", rootNoLog, 2)
+	waveNoLog := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title:    "Reflog disabled skips logs writability",
+		Projects: []app.WaveProjectInput{{Key: "NOLOG", ProjectID: projNoLog.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "NL-1", ProjectKey: "NOLOG", Goal: "Work", ReviewRequired: true}},
+	})
+	_, err := runWaveApprovalUnderSQLiteHold(t, f, waveNoLog.Wave.ID, uuid.NewV4().String(), store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: waveNoLog.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}, func() {
+		chmodWaveTestPath(t, noLogDir, 0o500)
+	})
+	if err != nil {
+		t.Fatalf("approval unexpectedly rejected when reflog disabled and logs read-only: %v", err)
+	}
+
+	// Repo 2: reflog enabled (default) -> read-only logs/refs/heads dir MUST reject inside SQLite guard.
+	rootWithLog, _ := initCleanGitRepoDir(t, reposDir, "repo-withlog")
+	withLogDir := filepath.Join(rootWithLog, ".git", "logs", "refs", "heads")
+	if err := os.MkdirAll(withLogDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restoreWaveTestMode(withLogDir, 0o700) })
+	projWithLog := mustAttachWaveFixtureProject(t, f.attachSvc, "WITHLOG", rootWithLog, 2)
+	waveWithLog := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title:    "Reflog enabled enforces logs writability",
+		Projects: []app.WaveProjectInput{{Key: "WITHLOG", ProjectID: projWithLog.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "WL-1", ProjectKey: "WITHLOG", Goal: "Work", ReviewRequired: true}},
+	})
+	kFail := uuid.NewV4().String()
+	_, err = runWaveApprovalUnderSQLiteHold(t, f, waveWithLog.Wave.ID, kFail, store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: waveWithLog.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}, func() {
+		chmodWaveTestPath(t, withLogDir, 0o500)
+	})
+	assertWaveSQLiteGuardConflict(t, err, 1)
+	assertNoWaveDecisionRecorded(t, f.waveSvc, waveWithLog.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, kFail, "/v1/waves/"+waveWithLog.Wave.ID+"/decisions")
+	assertSentinelUntouched(t, f.marker)
+}

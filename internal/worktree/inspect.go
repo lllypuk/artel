@@ -45,6 +45,31 @@ func InspectRepoIdentity(ctx context.Context, projectRoot string) (RepoIdentity,
 	}, nil
 }
 
+// ProjectFilesystemChecks captures the pure-filesystem verification inputs
+// resolved during InspectProject (daemon data dir for managed worktrees root,
+// canonical Git common dir, and the exact Git metadata target paths for the
+// repository's ref format and reflog config) so callers can re-verify worktree
+// root privacy/writability and Git metadata writability without running Git or
+// querying SQLite.
+type ProjectFilesystemChecks struct {
+	DataDir         string
+	CommonDir       string
+	MetadataTargets []string
+}
+
+// Verify re-checks managed worktrees root privacy/writability (including a
+// legitimately absent worktrees root via its parent directory) and Git
+// metadata target writability using pure filesystem syscalls only.
+func (c ProjectFilesystemChecks) Verify() bool {
+	if c.DataDir == "" || c.CommonDir == "" || len(c.MetadataTargets) == 0 {
+		return false
+	}
+	if _, ok := (Manager{DataDir: c.DataDir}).inspectWorktreesRoot(func(string, string) {}); !ok {
+		return false
+	}
+	return verifyGitMetadataTargetsWritable(c.CommonDir, c.MetadataTargets)
+}
+
 // ProjectInspection reports read-only Git, HEAD, and worktree constraint checks
 // for a registered project without creating branches, worktrees, or files.
 type ProjectInspection struct {
@@ -56,6 +81,7 @@ type ProjectInspection struct {
 	MainWorktreeRoot      string
 	WorktreesRoot         string
 	WorktreeConstraintsOK bool
+	FilesystemChecks      ProjectFilesystemChecks
 	Issues                []ProjectInspectionIssue
 }
 
@@ -140,8 +166,15 @@ func (m Manager) inspectProject(ctx context.Context, projectRoot string, trusted
 
 	mainWT, worktreeListOK := inspectWorktreeListAndNamespace(ctx, runner, projectRoot, repo.commonDir, addIssue)
 	res.MainWorktreeRoot = mainWT
-	metadataWritableOK := inspectGitMetadataWritable(ctx, runner, projectRoot, repo.commonDir, addIssue)
+	metadataTargets, metadataWritableOK := inspectGitMetadataWritable(ctx, runner, projectRoot, repo.commonDir, addIssue)
 	res.WorktreeConstraintsOK = worktreesRootOK && overlapOK && worktreeListOK && metadataWritableOK
+	if res.WorktreeConstraintsOK {
+		res.FilesystemChecks = ProjectFilesystemChecks{
+			DataDir:         m.DataDir,
+			CommonDir:       repo.commonDir,
+			MetadataTargets: metadataTargets,
+		}
+	}
 	return res
 }
 
@@ -426,32 +459,50 @@ func branchReflogEnabled(ctx context.Context, runner gitRunner, projectRoot stri
 	return strings.TrimSpace(boolOut) == "true", true
 }
 
-func inspectGitMetadataWritable(ctx context.Context, runner gitRunner, projectRoot, commonDir string, addIssue func(code, message string)) bool {
-	refFormat, ok := detectGitRefFormat(ctx, runner, projectRoot, addIssue)
-	if !ok {
-		return false
-	}
+func gitMetadataTargets(commonDir, refFormat string, reflogOn bool) []string {
 	prefix := strings.TrimSuffix(store.RequestWorkspaceBranchPrefix, "/")
 	targets := []string{filepath.Join(commonDir, "worktrees")}
 	if refFormat == "reftable" {
-		targets = append(targets, filepath.Join(commonDir, "reftable"))
-	} else {
-		targets = append(targets, filepath.Join(commonDir, "refs", "heads", filepath.FromSlash(prefix)))
-		reflogOn, cfgOK := branchReflogEnabled(ctx, runner, projectRoot, addIssue)
-		if !cfgOK {
-			return false
-		}
-		if reflogOn {
-			targets = append(targets, filepath.Join(commonDir, "logs", "refs", "heads", filepath.FromSlash(prefix)))
-		}
+		return append(targets, filepath.Join(commonDir, "reftable"))
+	}
+	targets = append(targets, filepath.Join(commonDir, "refs", "heads", filepath.FromSlash(prefix)))
+	if reflogOn {
+		targets = append(targets, filepath.Join(commonDir, "logs", "refs", "heads", filepath.FromSlash(prefix)))
+	}
+	return targets
+}
+
+func verifyGitMetadataTargetsWritable(commonDir string, targets []string) bool {
+	if commonDir == "" || len(targets) == 0 {
+		return false
 	}
 	for _, target := range targets {
 		if !nearestExistingDirWritable(commonDir, target) {
-			addIssue("git_metadata_not_writable", "Git worktree or request branch metadata directory is not writable or traversable")
 			return false
 		}
 	}
 	return true
+}
+
+func inspectGitMetadataWritable(ctx context.Context, runner gitRunner, projectRoot, commonDir string, addIssue func(code, message string)) ([]string, bool) {
+	refFormat, ok := detectGitRefFormat(ctx, runner, projectRoot, addIssue)
+	if !ok {
+		return nil, false
+	}
+	reflogOn := false
+	if refFormat != "reftable" {
+		var cfgOK bool
+		reflogOn, cfgOK = branchReflogEnabled(ctx, runner, projectRoot, addIssue)
+		if !cfgOK {
+			return nil, false
+		}
+	}
+	targets := gitMetadataTargets(commonDir, refFormat, reflogOn)
+	if !verifyGitMetadataTargetsWritable(commonDir, targets) {
+		addIssue("git_metadata_not_writable", "Git worktree or request branch metadata directory is not writable or traversable")
+		return nil, false
+	}
+	return targets, true
 }
 
 func nearestExistingDirWritable(root, target string) bool {

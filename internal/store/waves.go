@@ -77,11 +77,14 @@ type WaveProjectCommitSnapshot struct {
 	DurableBinding      domain.ProjectACPBinding
 }
 
-// WaveDecisionCommitGuard atomically re-verifies runtime snapshot freshness and
+// WaveDecisionCommitGuard atomically re-verifies runtime snapshot freshness,
+// local environment stability (filesystem identities and required executable
+// permissions via CheckEnvFresh without Git/subprocesses/nested DB calls), and
 // SQLite project/binding/policy/queue/repo state inside DecideWaveWithGuard's
 // immediate transaction after idempotency receipt lookup and before commit.
 type WaveDecisionCommitGuard struct {
 	CheckRuntimeFresh func() bool
+	CheckEnvFresh     func() bool
 	Projects          []WaveProjectCommitSnapshot
 	RepoStateDigest   string
 }
@@ -635,8 +638,13 @@ func (s *Store) DecideWaveWithGuard(
 		m.Key, m.Method, m.Path, m.Hash, res.Status, res.Body); err != nil {
 		return Result{}, err
 	}
-	if in.Decision == domain.WaveDecisionApproved && guard != nil && guard.CheckRuntimeFresh != nil && !guard.CheckRuntimeFresh() {
-		return Result{}, waveConditionConflictError(wave.CurrentVersion)
+	if in.Decision == domain.WaveDecisionApproved && guard != nil {
+		if guard.CheckRuntimeFresh != nil && !guard.CheckRuntimeFresh() {
+			return Result{}, waveConditionConflictError(wave.CurrentVersion)
+		}
+		if guard.CheckEnvFresh != nil && !guard.CheckEnvFresh() {
+			return Result{}, waveConditionConflictError(wave.CurrentVersion)
+		}
 	}
 	return res, tx.Commit()
 }
@@ -750,6 +758,9 @@ func verifyWaveDecisionCommitGuardTx(ctx context.Context, tx *sql.Tx, s *Store, 
 		return nil
 	}
 	if guard.CheckRuntimeFresh != nil && !guard.CheckRuntimeFresh() {
+		return waveConditionConflictError(currentVersion)
+	}
+	if guard.CheckEnvFresh != nil && !guard.CheckEnvFresh() {
 		return waveConditionConflictError(currentVersion)
 	}
 	for _, exp := range guard.Projects {

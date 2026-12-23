@@ -190,3 +190,117 @@ func TestWithLockedHeadsBranchDetachedSharedRepoDedupPartialFailureAndCleanup(t 
 	}
 	assertNoGitLockFiles(t, commonA, commonB)
 }
+
+func TestWithLockedHeadsRenameCleanupPreservesForeignLocks(t *testing.T) {
+	t.Run("main-repo-renamed-and-swapped", testWithLockedHeadsMainRepoRename)
+	t.Run("linked-worktree-and-main-renamed-with-foreign-lock", testWithLockedHeadsLinkedWorktreeRename)
+}
+
+func testWithLockedHeadsMainRepoRename(t *testing.T) {
+	base := t.TempDir()
+	repoA, headA := initRefTestRepo(t, filepath.Join(base, "repo-a"))
+	branch := mustRunTestGit(t, repoA, "symbolic-ref", "--short", "HEAD")
+	cloneA := filepath.Join(base, "clone-a")
+	mustRunTestGit(t, base, "clone", "-q", "--no-hardlinks", repoA, cloneA)
+	movedA := filepath.Join(base, "moved-a")
+
+	foreignHeadLock := filepath.Join(repoA, ".git", "HEAD.lock")
+	foreignRefLock := filepath.Join(repoA, ".git", "refs", "heads", branch+".lock")
+	const foreignSentinel = "foreign-lock-owner\n"
+
+	wantErr := errors.New("conflict after rename")
+	err := WithLockedHeads(t.Context(), []LockedHeadTarget{{
+		RootPath: repoA, RepoCommonDir: filepath.Join(repoA, ".git"), ExpectedHead: headA,
+	}}, 2*time.Second, func() error {
+		if mvErr := os.Rename(repoA, movedA); mvErr != nil {
+			return mvErr
+		}
+		// Lock must still be actively held on movedA while apply runs.
+		if cErr := tryCommitFile(t, movedA, "blocked-in-moved.txt", "no\n"); cErr == nil {
+			return errors.New("commit in movedA unexpectedly succeeded while ref lock held")
+		}
+		if mvErr := os.Rename(cloneA, repoA); mvErr != nil {
+			return mvErr
+		}
+		// Place foreign lockfiles in the swapped-in replacement repo at the old path.
+		if wErr := os.WriteFile(foreignHeadLock, []byte(foreignSentinel), 0o600); wErr != nil {
+			return wErr
+		}
+		if wErr := os.WriteFile(foreignRefLock, []byte(foreignSentinel), 0o600); wErr != nil {
+			return wErr
+		}
+		return wantErr
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected rollback sentinel, got %v", err)
+	}
+
+	// Original moved repository must have zero leftover lockfiles and accept normal Git writes.
+	assertNoGitLockFiles(t, filepath.Join(movedA, ".git"))
+	if commitErr := tryCommitFile(t, movedA, "after-move.txt", "ok\n"); commitErr != nil {
+		t.Fatalf("commit in movedA failed after lock release: %v", commitErr)
+	}
+
+	// Foreign lockfiles in the swapped-in replacement repository must remain untouched.
+	for _, lockPath := range []string{foreignHeadLock, foreignRefLock} {
+		// #nosec G304 -- Test-owned temporary lockfile path.
+		data, readErr := os.ReadFile(lockPath)
+		if readErr != nil || string(data) != foreignSentinel {
+			t.Fatalf("foreign lockfile %s altered or removed: data=%q err=%v", lockPath, string(data), readErr)
+		}
+	}
+}
+
+func testWithLockedHeadsLinkedWorktreeRename(t *testing.T) {
+	base := t.TempDir()
+	mainRepo, headMain := initRefTestRepo(t, filepath.Join(base, "main-repo"))
+	linkedWT := filepath.Join(base, "linked-wt")
+	mustRunTestGit(t, mainRepo, "worktree", "add", "-q", "-b", "wt-branch", linkedWT, headMain)
+	var err error
+	linkedWT, err = filepath.EvalSymlinks(linkedWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneMain := filepath.Join(base, "clone-main")
+	mustRunTestGit(t, base, "clone", "-q", "--no-hardlinks", mainRepo, cloneMain)
+	movedMain := filepath.Join(base, "moved-main")
+	movedWT := filepath.Join(base, "moved-wt")
+
+	foreignRefLock := filepath.Join(mainRepo, ".git", "refs", "heads", "wt-branch.lock")
+	const foreignSentinel = "foreign-wt-lock\n"
+
+	wantErr := errors.New("conflict after linked rename")
+	err = WithLockedHeads(t.Context(), []LockedHeadTarget{{
+		RootPath: linkedWT, RepoCommonDir: filepath.Join(mainRepo, ".git"), ExpectedHead: headMain,
+	}}, 2*time.Second, func() error {
+		if cErr := tryCommitFile(t, linkedWT, "blocked-wt.txt", "no\n"); cErr == nil {
+			return errors.New("commit in linkedWT unexpectedly succeeded while ref lock held")
+		}
+		if mvErr := os.Rename(mainRepo, movedMain); mvErr != nil {
+			return mvErr
+		}
+		if mvErr := os.Rename(linkedWT, movedWT); mvErr != nil {
+			return mvErr
+		}
+		if mvErr := os.Rename(cloneMain, mainRepo); mvErr != nil {
+			return mvErr
+		}
+		if wErr := os.WriteFile(foreignRefLock, []byte(foreignSentinel), 0o600); wErr != nil {
+			return wErr
+		}
+		return wantErr
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected rollback sentinel, got %v", err)
+	}
+
+	assertNoGitLockFiles(t, filepath.Join(movedMain, ".git"))
+	if commitErr := tryCommitFile(t, movedMain, "after-move-main.txt", "ok\n"); commitErr != nil {
+		t.Fatalf("commit in movedMain failed after lock release: %v", commitErr)
+	}
+	// #nosec G304 -- Test-owned temporary lockfile path.
+	data, readErr := os.ReadFile(foreignRefLock)
+	if readErr != nil || string(data) != foreignSentinel {
+		t.Fatalf("foreign lockfile %s altered or removed: data=%q err=%v", foreignRefLock, string(data), readErr)
+	}
+}
