@@ -3293,3 +3293,88 @@ func TestACPStartupPreservesQueuesDuringBindingProbeTimeout(t *testing.T) {
 		t.Errorf("startup lost queued research: %+v %v", view.Research, err)
 	}
 }
+
+func installPendingResearchRefresh(t *testing.T, fx *bindingTimeoutAndResearchFixture, stage, policyFile string) func() bool {
+	t.Helper()
+	ctx, p := t.Context(), fx.projNative
+	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if root == p.RootPath {
+			return worktree.RepoIdentity{}, context.DeadlineExceeded
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, time.Second))
+	refresh := func() error {
+		snap, err := fx.rt.Refresh(ctx)
+		if err != nil {
+			return err
+		}
+		if _, pending := snap.Resolved.PendingIdentity[p.ID]; !pending {
+			return errors.New("expected pending inspection")
+		}
+		return nil
+	}
+	if stage == "setup" {
+		if err := refresh(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var sent bool
+	t.Cleanup(app.SetRunResearchACPForTest(func(_ context.Context, turn acp.ResearchTurn) (acp.ResearchTurnResult, error) {
+		if stage != "setup" {
+			if err := refresh(); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		if stage == "policy-changed" {
+			if err := os.WriteFile(policyFile, []byte("changed"), 0o600); err != nil {
+				return acp.ResearchTurnResult{}, err
+			}
+		}
+		if err := turn.BeforePrompt("pending", acp.SessionInfo{}); err != nil {
+			return acp.ResearchTurnResult{}, err
+		}
+		sent = true
+		return acp.ResearchTurnResult{Output: validProposalJSON("Research during refresh", "Verify proposal")}, nil
+	}))
+	return func() bool { return sent }
+}
+
+func TestClaimedResearchDuringPendingIdentity(t *testing.T) {
+	for _, stage := range []string{"setup", "prompt", "policy-changed"} {
+		t.Run(stage, func(t *testing.T) {
+			fx := setupBindingTimeoutAndResearchFixture(t)
+			fx.supervisionErr.Store(nil)
+			ctx := t.Context()
+			s, p := fx.f.s, fx.projNative
+			goal := enqueueBoundResearchForTest(t, s, fx.readiness, p, fx.shaNative)
+			proj := fx.rt.Snapshot().Resolved.Config.Projects[p.ID]
+			work, err := s.ClaimProjectWork(ctx, p.ID, store.ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true})
+			if err != nil || work == nil || work.Research == nil {
+				t.Fatalf("claim: %v %v", work, err)
+			}
+			sent := installPendingResearchRefresh(t, fx, stage, proj.Research.PolicyFile)
+			instance, err := s.RequestInstance(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := app.NewEpicResearchQueueHandlerWithRuntime(s, fx.paths, instance, fx.rt)
+			if err := handler.Run(ctx, proj, work.Research, nil, fx.workspaces); err != nil {
+				t.Fatal(err)
+			}
+			view, err := s.ReadEpicGoal(ctx, p.ID, goal.ID)
+			if err != nil || view.Research == nil {
+				t.Fatalf("research missing: %v", err)
+			}
+			if stage == "policy-changed" {
+				if sent() || view.Research.ReasonCode != "research_policy_changed" {
+					t.Fatalf("changed policy permitted: %v %+v", sent(), view.Research)
+				}
+			} else if !sent() || view.Research.State != domain.EpicResearchProposed {
+				t.Fatalf("lost research: %s %s", view.Research.State, view.Research.ReasonCode)
+			}
+			if _, ok := fx.rt.Snapshot().Resolved.Config.Projects[p.ID]; ok {
+				t.Fatal("claim reactivated pending project")
+			}
+		})
+	}
+}

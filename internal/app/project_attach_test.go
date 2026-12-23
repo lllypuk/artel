@@ -583,6 +583,17 @@ func TestProjectAttachmentServiceParallelRetryAndRecoveryBetweenCommitAndActivat
 	}
 
 	app.SetAttachAfterCommitHookForTest(svc, nil)
+	// A checkout slow enough to need the recovery budget must also
+	// be able to retrieve its original committed receipt on retry.
+	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(ctx context.Context, root string) (worktree.RepoIdentity, error) {
+		if root == repoCrash {
+			deadline, ok := ctx.Deadline()
+			if ok && time.Until(deadline) < 300*time.Millisecond {
+				return worktree.RepoIdentity{}, context.DeadlineExceeded
+			}
+		}
+		return worktree.InspectRepoIdentity(ctx, root)
+	}, 200*time.Millisecond))
 	replayReceipt, _ := mustAttachProject(t, svc, crashKey, crashReq)
 	if replayReceipt.Project.ID != crashProjectID {
 		t.Fatalf("retry created duplicate project %s instead of replaying %s", replayReceipt.Project.ID, crashProjectID)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"strings"
 	"time"
@@ -95,6 +96,24 @@ func (h *EpicResearchQueueHandler) currentSnapshot() *ACPRuntimeSnapshot {
 	}
 }
 
+// A concurrent refresh may temporarily suspend new claims while Git is
+// slow. Reuse the claimed profile only in this attempt's private view of
+// the current snapshot. Never publish it or override actual binding issues.
+// Every gate still checks live Git, the durable binding and launch policy.
+func (h *EpicResearchQueueHandler) snapshotForClaim(id string, proj acp.Project) *ACPRuntimeSnapshot {
+	snap := h.currentSnapshot()
+	pending, ok := snap.Resolved.PendingIdentity[id]
+	if !ok || acp.VerifyResearchProfileBinding(proj, pending) != nil {
+		return snap
+	}
+	view := *snap
+	view.Resolved.Config.Projects = maps.Clone(snap.Resolved.Config.Projects)
+	view.Resolved.Config.Projects[id] = proj
+	view.Resolved.BoundProjects = maps.Clone(snap.Resolved.BoundProjects)
+	view.Resolved.BoundProjects[id] = pending
+	return &view
+}
+
 func (h *EpicResearchQueueHandler) turnTimeout(snap *ACPRuntimeSnapshot) time.Duration {
 	if snap == nil || snap.Resolved.Config.TurnTimeoutSeconds <= 0 {
 		return DefaultResearchTimeout
@@ -156,6 +175,9 @@ func (h *EpicResearchQueueHandler) verifyDurableResearchBinding(
 		}
 		return true, nil
 	}
+	if expected, ok := snap.Resolved.BoundProjects[claimed.ProjectID]; ok && !sameProjectACPBinding(expected, binding) {
+		return false, nil
+	}
 	proj, ok := loadedProjectFromSnapshot(snap, claimed.ProjectID)
 	if !ok ||
 		binding.CanonicalRoot != claimed.ProjectRoot ||
@@ -189,7 +211,7 @@ func (h *EpicResearchQueueHandler) finishNonSucceeded(
 // acp.ErrCleanupPending is returned directly to stop unsafe scheduling.
 func (h *EpicResearchQueueHandler) Run(
 	ctx context.Context,
-	_ acp.Project,
+	proj acp.Project,
 	claimed *store.ClaimedEpicResearch,
 	lock *os.File,
 	workspaces *RequestWorkspaces,
@@ -197,7 +219,7 @@ func (h *EpicResearchQueueHandler) Run(
 	if err := h.checkAdmission(); err != nil {
 		return err
 	}
-	snap := h.currentSnapshot()
+	snap := h.snapshotForClaim(claimed.ProjectID, proj)
 	insp, reason, err := h.inspectProject(ctx, snap, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir)
 	if err != nil || reason != "" {
 		if ctx.Err() != nil {
@@ -255,13 +277,22 @@ func (h *EpicResearchQueueHandler) checkResearchBinding(ctx context.Context, sna
 	return launch, nil
 }
 
-func (h *EpicResearchQueueHandler) verifyLaunchPolicy(ctx context.Context, claimed *store.ClaimedEpicResearch, expected store.EpicResearchBinding) error {
-	return h.verifyLaunchPolicyWithSnapshot(ctx, h.currentSnapshot(), claimed, expected)
-}
-
-func (h *EpicResearchQueueHandler) verifyLaunchPolicyWithSnapshot(ctx context.Context, snap *ACPRuntimeSnapshot, claimed *store.ClaimedEpicResearch, expected store.EpicResearchBinding) error {
+func (h *EpicResearchQueueHandler) verifyLaunchPolicy(ctx context.Context, workspaces *RequestWorkspaces, proj acp.Project, claimed *store.ClaimedEpicResearch, binding store.EpicResearchBinding) error {
+	snap := h.snapshotForClaim(claimed.ProjectID, proj)
+	insp, reason, err := h.inspectProject(ctx, snap, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		return errResearchRepositoryChanged
+	}
+	if valid, err := h.verifyDurableResearchBinding(ctx, snap, claimed, insp); err != nil {
+		return err
+	} else if !valid {
+		return errResearchPolicyChanged
+	}
 	launch, err := h.checkResearchBinding(ctx, snap, claimed)
-	if err != nil || launch.binding != expected {
+	if err != nil || launch.binding != binding {
 		return errResearchPolicyChanged
 	}
 	return nil
@@ -290,6 +321,7 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 	lock *os.File,
 	workspaces *RequestWorkspaces,
 ) error {
+	proj := snap.Resolved.Config.Projects[claimed.ProjectID]
 	executor := &ResearchExecutor{
 		DataDir:                h.Paths.DataDir,
 		ForbiddenRoots:         snap.ForbiddenRoots,
@@ -318,14 +350,14 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 				admissionErr = err
 				return err
 			}
-			return h.verifyLaunchPolicy(ctx, claimed, launch.binding)
+			return h.verifyLaunchPolicy(ctx, workspaces, proj, claimed, launch.binding)
 		},
 		BeforePrompt: func(turnCtx context.Context, _ string, _ acp.SessionInfo) error {
 			if err := h.checkAdmission(); err != nil {
 				admissionErr = err
 				return err
 			}
-			if err := h.beforePromptGate(turnCtx, workspaces, claimed, launch.binding); err != nil {
+			if err := h.beforePromptGate(turnCtx, workspaces, proj, claimed, launch.binding); err != nil {
 				beforePromptErr = err
 				return err
 			}
@@ -357,27 +389,14 @@ func (h *EpicResearchQueueHandler) executeAndPersist(
 	return h.verifyAndAcceptOutcome(ctx, claimed, outcome)
 }
 
-func (h *EpicResearchQueueHandler) beforePromptGate(turnCtx context.Context, workspaces *RequestWorkspaces, claimed *store.ClaimedEpicResearch, binding store.EpicResearchBinding) error {
+func (h *EpicResearchQueueHandler) beforePromptGate(turnCtx context.Context, workspaces *RequestWorkspaces, proj acp.Project, claimed *store.ClaimedEpicResearch, binding store.EpicResearchBinding) error {
 	if err := turnCtx.Err(); err != nil {
 		return err
 	}
 	if err := probeResearchMode(acp.ResearchMode(binding.Mode)); err != nil {
 		return err
 	}
-	snap := h.currentSnapshot()
-	insp, reason, err := h.inspectProject(turnCtx, snap, workspaces, claimed.ProjectRoot, claimed.RepoCommonDir)
-	if err != nil {
-		return err
-	}
-	if reason != "" {
-		return errResearchRepositoryChanged
-	}
-	if valid, err := h.verifyDurableResearchBinding(turnCtx, snap, claimed, insp); err != nil {
-		return err
-	} else if !valid {
-		return errResearchPolicyChanged
-	}
-	if err := h.verifyLaunchPolicyWithSnapshot(turnCtx, snap, claimed, binding); err != nil {
+	if err := h.verifyLaunchPolicy(turnCtx, workspaces, proj, claimed, binding); err != nil {
 		return err
 	}
 	if err := h.checkAdmission(); err != nil {

@@ -65,8 +65,7 @@ func (r *ACPRuntime) recoverAvailableBindings(ctx context.Context, generation ui
 	for _, root := range roots {
 		paths = append(paths, root)
 	}
-	inspect, timeout := currentRepoInspector()
-	probes, err := inspectRepoBatch(ctx, paths, inspect, 2*timeout)
+	probes, err := inspectBindingRepositories(ctx, paths)
 	if err != nil {
 		return false
 	}

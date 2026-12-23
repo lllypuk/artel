@@ -64,6 +64,14 @@ func inspectRepoIdentitiesConcurrent(ctx context.Context, roots []string) (map[s
 	return inspectRepoBatch(ctx, roots, fn, perTimeout)
 }
 
+// Full refresh (including receipt replay) and recovery must agree on
+// which slow repositories can be activated. The outer refresh deadline
+// still reserves a third of its remaining time for publication.
+func inspectBindingRepositories(ctx context.Context, roots []string) (map[string]repoInspectOutcome, error) {
+	inspect, timeout := currentRepoInspector()
+	return inspectRepoBatch(ctx, roots, inspect, 2*timeout)
+}
+
 func inspectRepoBatch(ctx context.Context, roots []string, fn func(context.Context, string) (worktree.RepoIdentity, error), perTimeout time.Duration) (map[string]repoInspectOutcome, error) {
 	seen := make(map[string]struct{}, len(roots))
 	unique := make([]string, 0, len(roots))
@@ -154,7 +162,7 @@ func resolveACPConfigWithRepoDirs(
 			roots = append(roots, p.RootPath)
 		}
 	}
-	inspected, err := inspectRepoIdentitiesConcurrent(ctx, roots)
+	inspected, err := inspectBindingRepositories(ctx, roots)
 	if err != nil {
 		return acp.ResolvedConfig{}, nil, nil, nil, err
 	}
