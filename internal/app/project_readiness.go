@@ -999,6 +999,21 @@ func checkRevmuxDir(path, prefix string, protected []string, issues *[]Readiness
 	return ok
 }
 
+// VerifyReviewProfilePaths validates an existing revmux review profile's binary,
+// config_dir, home, path_dirs, and optional agy_bin against canonicality,
+// existence/accessibility, and protected path boundaries without running revmux.
+func VerifyReviewProfilePaths(cfg acp.ReviewConfig, protected []string) []ReadinessIssue {
+	issues := make([]ReadinessIssue, 0, 4)
+	checkRevmuxBinary(cfg.Binary, protected, &issues)
+	checkRevmuxDir(cfg.ConfigDir, "revmux_config_dir", protected, &issues)
+	checkRevmuxDir(cfg.Home, "revmux_home", protected, &issues)
+	checkRevmuxPathDirs(cfg.PathDirs, protected, &issues)
+	if cfg.AgyBin != "" {
+		checkRevmuxAgyBin(cfg.AgyBin, protected, &issues)
+	}
+	return issues
+}
+
 func checkRevmuxPathDirs(dirs, protected []string, issues *[]ReadinessIssue) bool {
 	ok := true
 	for _, dir := range dirs {

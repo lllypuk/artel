@@ -625,7 +625,7 @@ func (svc *ProjectAttachmentService) verifyAttachLocalReadiness(
 		}
 	}
 	if proj.Research != nil {
-		if err := svc.verifyAttachResearchReadiness(snap, proj, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, repoRoots); err != nil {
+		if err := svc.verifyAttachResearchReadiness(snap, proj, canonicalRoot, wsInspect.RepoCommonDir, wsInspect.WorktreesRoot, wsInspect.MainWorktreeRoot, repoRoots); err != nil {
 			return err
 		}
 	}
@@ -640,7 +640,7 @@ func (svc *ProjectAttachmentService) verifyAttachLocalReadiness(
 func (svc *ProjectAttachmentService) verifyAttachResearchReadiness(
 	snap *ACPRuntimeSnapshot,
 	proj acp.Project,
-	canonicalRoot, repoCommonDir, worktreesRoot string,
+	canonicalRoot, repoCommonDir, worktreesRoot, mainWorktreeRoot string,
 	repoRoots []string,
 ) error {
 	if err := svc.readiness.checkResearchProjectPathsWithSnapshot(snap, canonicalRoot, repoCommonDir); err != nil {
@@ -651,9 +651,9 @@ func (svc *ProjectAttachmentService) verifyAttachResearchReadiness(
 		if _, err := svc.readiness.checkNativeResearchProfileWithSnapshot(snap, "", proj, canonicalRoot, repoCommonDir, worktreesRoot, repoRoots, repoRoots); err != nil {
 			return err
 		}
-		policy, err := local.ReadSingleLinkPrivateFile(proj.Research.PolicyFile)
-		if err != nil || len(policy) == 0 {
-			return domain.Conflict("trusted research policy file is unavailable")
+		mainCheckout, _ := CanonicalMainCheckoutPath(canonicalRoot, repoCommonDir, mainWorktreeRoot)
+		if err := ValidateNativeResearchPolicyFile(*proj.Research, mainCheckout); err != nil {
+			return err
 		}
 		return verifyAttachResearchHostProbe(acp.ResearchNative)
 	case acp.ResearchLandlock:
@@ -675,6 +675,12 @@ func verifyAttachResearchHostProbe(mode acp.ResearchMode) error {
 		return domain.Conflict("research supervision is unavailable on this host; attach without a research profile to continue ordinary work")
 	}
 	return domain.Conflict("research isolation is unavailable on this host; attach without a research profile or use native mode")
+}
+
+// VerifyDeliveryChecksReadiness validates all commands in cfg without executing
+// them, enforcing repository/worktree/common-dir boundaries and executable checks.
+func VerifyDeliveryChecksReadiness(cfg *acp.DeliveryChecksConfig, protectedRoots []string, repoCommonDir string) error {
+	return verifyAttachDeliveryChecksReadiness(cfg, protectedRoots, repoCommonDir)
 }
 
 func verifyAttachDeliveryChecksReadiness(cfg *acp.DeliveryChecksConfig, protectedRoots []string, repoCommonDir string) error {

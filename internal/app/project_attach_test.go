@@ -2403,3 +2403,101 @@ func TestBoundProjectLandlockResearchWorktreeBoundariesAttachEnqueueAndPreLaunch
 		t.Fatal("expected final Landlock ValidateResearchLaunch to block last-moment symlink redirect into main")
 	}
 }
+
+func TestProjectAttachmentCodexResearchPolicyChecksTargetMainCheckout(t *testing.T) {
+	t.Cleanup(app.SetProbeResearchSupervisionForTest(func() error { return nil }))
+	t.Cleanup(app.SetProbeResearchIsolationForTest(func() error { return nil }))
+	f := setup(t)
+
+	extDir := makePrivateDir(t, t.TempDir(), "codex-pol-ext")
+	marker := filepath.Join(extDir, "sentinel.log")
+	extArtelctl := writeTestFixtureFile(t, filepath.Join(extDir, "artelctl"), "#!/bin/sh\necho invoked >> '"+marker+"'\nexit 0\n", 0o700)
+	extAdapter := writeTestFixtureFile(t, filepath.Join(extDir, "adapter"), "#!/bin/sh\necho invoked >> '"+marker+"'\nexit 0\n", 0o700)
+	extCodexACP := writeTestFixtureFile(t, filepath.Join(extDir, "codex-acp"), "#!/bin/sh\necho invoked >> '"+marker+"'\nexit 0\n", 0o700)
+	coordHome := makePrivateDir(t, extDir, "coord-home")
+	devHome := makePrivateDir(t, extDir, "dev-home")
+	resHome := makePrivateDir(t, extDir, "codex-res-home")
+	codexDir := makePrivateDir(t, resHome, ".codex")
+	policyPath := filepath.Join(codexDir, "config.toml")
+
+	reposDir := makePrivateDir(t, t.TempDir(), "codex-pol-repos")
+	repoA, _ := initCleanGitRepoDir(t, reposDir, "repo-a")
+	repoB, shaB := initCleanGitRepoDir(t, reposDir, "repo-b")
+	linkedWTB := makeLinkedWorktreeRepo(t, repoB, reposDir, "repo-b-wt", "wt-b-branch")
+
+	// Policy file only marks repoA untrusted.
+	if err := local.WritePrivateFile(policyPath, []byte(app.RenderCodexResearchPolicyTOML(repoA)), true); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := acp.Config{
+		Artelctl:           extArtelctl,
+		TurnTimeoutSeconds: 60,
+		Profiles: map[string]acp.Profile{
+			"coord": {Command: []string{extAdapter}, Home: coordHome, Model: "gpt-5.4"},
+			"dev":   {Command: []string{extAdapter}, Home: devHome, Model: "gemini-neon"},
+		},
+		ResearchProfiles: map[string]acp.ResearchConfig{
+			"codex-native": {
+				Mode:           acp.ResearchNative,
+				TrustedAdapter: true,
+				Profile:        &acp.Profile{Command: []string{extCodexACP}, Home: resHome, Model: "gpt-5.4"},
+				SandboxOption:  &acp.Option{ID: "mode", Value: "permission-profile:artel-research"},
+				PolicyFile:     policyPath,
+			},
+		},
+	}
+
+	paths := local.Paths{DataDir: f.s.DataDir(), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(f.s, paths, instance, rt)
+	svc := app.NewProjectAttachmentService(f.s, rt, readiness, paths, instance, nil)
+
+	// 1. Fresh attach on repoB and linkedWTB must fail before SQLite write with 0 projects created.
+	for _, root := range []string{repoB, linkedWTB} {
+		assertAttachBlockedNoLeak(t, f.s, svc, app.AttachProjectRequest{
+			Name:         "Blocked-" + filepath.Base(root),
+			RootPath:     root,
+			ExpectedHead: shaB,
+			Coordinator:  app.AttachProfileSelection{Name: "coord"},
+			Developer:    app.AttachProfileSelection{Name: "dev"},
+			Research:     &app.AttachProfileSelection{Name: "codex-native"},
+		}, 0, extDir, repoA, repoB, linkedWTB)
+	}
+
+	// 2. Adding repoB's canonical main checkout untrusted entry allows attaching linkedWTB cleanly.
+	bothPolicy := app.RenderCodexResearchPolicyTOML(repoA) + "\n[projects." + app.TOMLBasicString(repoB) + "]\ntrust_level = \"untrusted\"\n"
+	if err := local.WritePrivateFile(policyPath, []byte(bothPolicy), true); err != nil {
+		t.Fatal(err)
+	}
+	keyB := uuid.NewV4().String()
+	reqB := app.AttachProjectRequest{
+		Name:         "AllowedLinkedB",
+		RootPath:     linkedWTB,
+		ExpectedHead: shaB,
+		Coordinator:  app.AttachProfileSelection{Name: "coord"},
+		Developer:    app.AttachProfileSelection{Name: "dev"},
+		Research:     &app.AttachProfileSelection{Name: "codex-native"},
+	}
+	recB, rawB1 := mustAttachProject(t, svc, keyB, reqB)
+	if rep, err := readiness.Check(t.Context(), recB.Project.ID); err != nil || !rep.Ready {
+		t.Fatalf("expected linkedWTB with repoB untrusted entry ready, got %+v err=%v", rep, err)
+	}
+
+	// 3. Reverting policy file preserves exact same-key replay without duplicating or failing stored receipt lookup.
+	if err := local.WritePrivateFile(policyPath, []byte(app.RenderCodexResearchPolicyTOML(repoA)), true); err != nil {
+		t.Fatal(err)
+	}
+	_, rawB2 := mustAttachProject(t, svc, keyB, reqB)
+	if string(rawB1) != string(rawB2) {
+		t.Fatalf("exact replay receipt drifted after policy edit")
+	}
+	assertSentinelUntouched(t, marker)
+}

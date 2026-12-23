@@ -14,8 +14,11 @@ import (
 	"uuid"
 
 	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/api"
+	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/local"
 	"github.com/lllypuk/artel/internal/localtest"
+	"github.com/lllypuk/artel/internal/store"
 )
 
 type failingWriter struct{}
@@ -40,9 +43,94 @@ func TestInitOfflineResearchPolicyAndSafeHints(t *testing.T) {
 
 	assertInitNativeResearchHomeAndPolicyPerms(t)
 	assertInitSeparateGitDirNativeResearch(t)
+	assertInitNonCodexJSONNativeResearchOffline(t)
 	assertInitNativeResearchRequiresCheckoutAndValidReusedPolicy(t)
 	assertInitResearchModelConflicts(t)
 	assertInitSafeManualStartAndLoginHints(t)
+}
+
+func assertInitNonCodexJSONNativeResearchOffline(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"agy"})
+	base := canonicalProjectTempDir(t)
+	repo, _ := newTempGitRepo(t, base, "json-native-repo")
+
+	// Trusted non-Codex native research adapter using a private JSON policy (as in internal/app/project_attach_test.go).
+	extBin := writeProjectSentinel(t, filepath.Join(base, "ext-native"), "custom-research-acp", fx.marker)
+	agyBin := filepath.Join(fx.binDir, "agy")
+	coordHome := filepath.Join(fx.profiles, "agy-c-home")
+	devHome := filepath.Join(fx.profiles, "agy-d-home")
+	resHome := filepath.Join(fx.profiles, "json-res-home")
+	for _, d := range []string{filepath.Dir(fx.acpCfgPath), coordHome, devHome, resHome} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	jsonPolicy := filepath.Join(resHome, "policy.json")
+	validJSON := []byte(`{"sandbox":"read-only"}` + "\n")
+	if err := local.WritePrivateFile(jsonPolicy, validJSON, true); err != nil {
+		t.Fatal(err)
+	}
+	cfg := acp.Config{
+		Artelctl:           fx.artelctl,
+		TurnTimeoutSeconds: 120,
+		Profiles: map[string]acp.Profile{
+			"agy-c": {Command: []string{agyBin}, Home: coordHome, Model: "m1"},
+			"agy-d": {Command: []string{agyBin}, Home: devHome, Model: "m1"},
+		},
+		ResearchProfiles: map[string]acp.ResearchConfig{
+			"custom-json": {
+				Mode:           acp.ResearchNative,
+				TrustedAdapter: true,
+				Profile:        &acp.Profile{Command: []string{extBin}, Home: resHome, Model: "custom-model"},
+				SandboxOption:  &acp.Option{ID: "sandbox", Value: "read-only"},
+				PolicyFile:     jsonPolicy,
+			},
+		},
+	}
+	rawCfg, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.WritePrivateFile(fx.acpCfgPath, append(rawCfg, '\n'), true); err != nil {
+		t.Fatal(err)
+	}
+	reuseArgs := []string{
+		"--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--coordinator", "agy-c", "--developer", "agy-d",
+		"--research", "custom-json",
+	}
+
+	// 1. Valid private single-link JSON policy succeeds offline in BOTH preview and locked --apply (no Codex TOML required).
+	prevOK, _ := runInitWithArgsJSON(t, 0, append([]string{"--json"}, reuseArgs...)...)
+	if len(prevOK.Blockers) != 0 || prevOK.Team.ResearchProfile != "custom-json" {
+		t.Fatalf("non-Codex JSON native research must pass offline preview: blockers=%+v team=%+v", prevOK.Blockers, prevOK.Team)
+	}
+	appliedOK, _ := runInitWithArgsJSON(t, 0, append([]string{"--apply", "--json"}, reuseArgs...)...)
+	if appliedOK.Status != "prepared" {
+		t.Fatalf("non-Codex JSON native research must pass locked offline --apply: %+v", appliedOK)
+	}
+
+	// 2. General private single-link non-empty policy checks STILL apply to the JSON adapter.
+	assertTamperedPolicyRejected(t, "json-empty", reuseArgs, func() {
+		_ = local.WritePrivateFile(jsonPolicy, []byte("  \n"), true)
+	})
+	assertTamperedPolicyRejected(t, "json-mode-0644", reuseArgs, func() {
+		_ = local.WritePrivateFile(jsonPolicy, validJSON, true)
+		// #nosec G302 -- Intentionally sets 0644 permissions to verify fail-closed 0600 policy enforcement.
+		_ = os.Chmod(jsonPolicy, 0o644)
+	})
+	hlPath := filepath.Join(resHome, "policy-hardlink.json")
+	assertTamperedPolicyRejected(t, "json-hard-linked", reuseArgs, func() {
+		_ = os.Remove(hlPath)
+		_ = os.Chmod(jsonPolicy, 0o600)
+		_ = local.WritePrivateFile(jsonPolicy, validJSON, true)
+		if err := os.Link(jsonPolicy, hlPath); err != nil {
+			t.Fatal(err)
+		}
+	})
+	_ = os.Remove(hlPath)
+	assertInitNoSentinelExec(t, fx.marker)
 }
 
 func assertInitSeparateGitDirNativeResearch(t *testing.T) {
@@ -71,7 +159,7 @@ func assertInitSeparateGitDirNativeResearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read separate-git-dir main policy: %v", err)
 	}
-	wantMainHeader := "[projects." + tomlBasicString(mainRepo) + "]"
+	wantMainHeader := "[projects." + app.TOMLBasicString(mainRepo) + "]"
 	if !strings.Contains(string(mainPolicy), wantMainHeader) || strings.Contains(string(mainPolicy), sepGitDir) {
 		t.Fatalf("separate-git-dir policy must target main checkout %q, not %q:\n%s", mainRepo, sepGitDir, mainPolicy)
 	}
@@ -179,7 +267,7 @@ func assertInitNativeResearchHomeAndPolicyPerms(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read generated policy file: %v", err)
 	}
-	wantHeader := "[projects." + tomlBasicString(repo) + "]"
+	wantHeader := "[projects." + app.TOMLBasicString(repo) + "]"
 	if !strings.Contains(string(policyBytes), wantHeader) || !strings.Contains(string(policyBytes), `trust_level = "untrusted"`) {
 		t.Fatalf("generated native research policy missing untrusted entry for %q:\n%s", repo, policyBytes)
 	}
@@ -250,20 +338,20 @@ func assertInitNativeResearchRequiresCheckoutAndValidReusedPolicy(t *testing.T) 
 	}
 
 	assertTamperedPolicyRejected(t, "missing-untrusted", reuseArgs, func() {
-		_ = local.WritePrivateFile(policyPath, []byte(codexResearchPolicyHeaderTOML), true)
+		_ = local.WritePrivateFile(policyPath, []byte(app.CodexResearchPolicyHeaderTOML), true)
 	})
-	multilineBasicSpoof := codexResearchPolicyHeaderTOML + "\nnote = \"\"\"\n[projects." + tomlBasicString(repo) + "]\ntrust_level = \"untrusted\"\n\"\"\"\n"
+	multilineBasicSpoof := app.CodexResearchPolicyHeaderTOML + "\nnote = \"\"\"\n[projects." + app.TOMLBasicString(repo) + "]\ntrust_level = \"untrusted\"\n\"\"\"\n"
 	assertTamperedPolicyRejected(t, "multiline-basic-spoof", reuseArgs, func() {
 		_ = local.WritePrivateFile(policyPath, []byte(multilineBasicSpoof), true)
 	})
 	if got, readErr := local.ReadSingleLinkPrivateFile(policyPath); readErr != nil || string(got) != multilineBasicSpoof {
 		t.Fatalf("rejected multiline-basic-spoof policy must not be overwritten: err=%v", readErr)
 	}
-	multilineLiteralSpoof := codexResearchPolicyHeaderTOML + "\nnote = '''\n[projects." + tomlBasicString(repo) + "]\ntrust_level = \"untrusted\"\n'''\n"
+	multilineLiteralSpoof := app.CodexResearchPolicyHeaderTOML + "\nnote = '''\n[projects." + app.TOMLBasicString(repo) + "]\ntrust_level = \"untrusted\"\n'''\n"
 	assertTamperedPolicyRejected(t, "multiline-literal-spoof", reuseArgs, func() {
 		_ = local.WritePrivateFile(policyPath, []byte(multilineLiteralSpoof), true)
 	})
-	multilineInsideSection := codexResearchPolicyHeaderTOML + "\n[projects." + tomlBasicString(repo) + "]\nnote = \"\"\"\ntrust_level = \"untrusted\"\n\"\"\"\n"
+	multilineInsideSection := app.CodexResearchPolicyHeaderTOML + "\n[projects." + app.TOMLBasicString(repo) + "]\nnote = \"\"\"\ntrust_level = \"untrusted\"\n\"\"\"\n"
 	assertTamperedPolicyRejected(t, "multiline-inside-section", reuseArgs, func() {
 		_ = local.WritePrivateFile(policyPath, []byte(multilineInsideSection), true)
 	})
@@ -406,6 +494,164 @@ func TestInitOfflineCatalogIntegrityAndBoundaries(t *testing.T) {
 	assertInitDuplicateAndNonCanonicalConfigKeysRejected(t)
 	assertInitInvalidPiPackageDirAndRefusedEndpoint(t)
 	assertInitGitTraceEnvIgnoredAndFIFODotGitSafe(t)
+}
+
+func TestInitOfflineDeliveryChecksAndRevmuxDirValidation(t *testing.T) {
+	assertInitOfflineDeliveryChecksValidated(t)
+	assertInitOfflineRevmuxDirsValidatedOnReuse(t)
+}
+
+func assertInitOfflineDeliveryChecksValidated(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"agy"})
+	base := canonicalProjectTempDir(t)
+	mainRepo, _ := newTempGitRepo(t, base, "chk-main")
+	siblingWT := filepath.Join(base, "chk-sibling")
+	runCLIGit(t, mainRepo, "worktree", "add", "-q", "-b", "chk-wt", siblingWT, "HEAD")
+
+	extCheck := writeProjectSentinel(t, filepath.Join(base, "ext-checks"), "run-check", fx.marker)
+	missingCheck := filepath.Join(base, "ext-checks", "missing-check")
+	siblingCheck := writeProjectSentinel(t, filepath.Join(siblingWT, "bin"), "wt-check", fx.marker)
+	agyBin := filepath.Join(fx.binDir, "agy")
+	coordHome := filepath.Join(fx.profiles, "agy-coord-home")
+	devHome := filepath.Join(fx.profiles, "agy-dev-home")
+	for _, d := range []string{filepath.Dir(fx.acpCfgPath), coordHome, devHome} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := acp.Config{
+		Artelctl:           fx.artelctl,
+		TurnTimeoutSeconds: 120,
+		Profiles: map[string]acp.Profile{
+			"agy-coord": {Command: []string{agyBin}, Home: coordHome, Model: "m1"},
+			"agy-dev":   {Command: []string{agyBin}, Home: devHome, Model: "m1"},
+		},
+		DeliveryCheckProfiles: map[string]acp.DeliveryChecksConfig{
+			"chk-valid":   {Default: "unit", TimeoutSeconds: 30, Checks: map[string]acp.DeliveryCheck{"unit": {Command: []string{extCheck}}}},
+			"chk-missing": {Default: "unit", TimeoutSeconds: 30, Checks: map[string]acp.DeliveryCheck{"unit": {Command: []string{missingCheck}}}},
+			"chk-sibling": {Default: "unit", TimeoutSeconds: 30, Checks: map[string]acp.DeliveryCheck{"unit": {Command: []string{siblingCheck}}}},
+		},
+	}
+	rawCfg, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.WritePrivateFile(fx.acpCfgPath, append(rawCfg, '\n'), true); err != nil {
+		t.Fatal(err)
+	}
+	beforeCfg, err := local.ReadPrivateFile(fx.acpCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Missing executable and executable in sibling worktree must BOTH block in preview and --apply.
+	for _, profile := range []string{"chk-missing", "chk-sibling"} {
+		args := []string{
+			"--root", mainRepo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+			"--coordinator", "agy-coord", "--developer", "agy-dev",
+			"--delivery-checks", profile,
+		}
+		prev, _ := runInitWithArgsJSON(t, 0, append([]string{"--json"}, args...)...)
+		if !hasInitIssueCode(prev.Blockers, "delivery_checks_invalid") {
+			t.Fatalf("[%s] preview must block with delivery_checks_invalid, got %+v", profile, prev.Blockers)
+		}
+		if _, errApply := runInitCLI(t, 1, append([]string{"--apply"}, args...)...); errApply == "" {
+			t.Fatalf("[%s] expected --apply refusal", profile)
+		}
+		assertOfflineConfigIntact(t, fx.acpCfgPath, beforeCfg)
+	}
+
+	// 2. Valid external executable succeeds cleanly without executing it.
+	applied, _ := runInitWithArgsJSON(t, 0,
+		"--apply", "--json", "--root", mainRepo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--coordinator", "agy-coord", "--developer", "agy-dev",
+		"--delivery-checks", "chk-valid",
+	)
+	if applied.Status != "prepared" {
+		t.Fatalf("expected valid external delivery checks to prepare cleanly, got %+v", applied)
+	}
+	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func assertInitOfflineRevmuxDirsValidatedOnReuse(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"agy", "revmux"})
+	base := canonicalProjectTempDir(t)
+	repo, _ := newTempGitRepo(t, base, "revmux-reuse")
+	extraPathDir := filepath.Join(base, "revmux-extra-path")
+	if err := os.MkdirAll(extraPathDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fresh revmux profile creation still succeeds cleanly.
+	fresh, _ := runInitWithArgsJSON(t, 0,
+		"--apply", "--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--coordinator", "agy", "--coordinator-model", "m1",
+		"--developer", "agy", "--developer-model", "m1",
+		"--review-mode", "revmux",
+	)
+	if fresh.Status != "prepared" {
+		t.Fatalf("fresh revmux profile creation must succeed, got %+v", fresh)
+	}
+
+	// Add an explicit path_dirs entry to the saved review profile so we test config_dir, home, and path_dirs.
+	cfg, err := acp.ReadConfig(fx.acpCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := cfg.ReviewProfiles["revmux-default"]
+	rev.PathDirs = []string{extraPathDir}
+	cfg.ReviewProfiles["revmux-default"] = rev
+	rawCfg, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.WritePrivateFile(fx.acpCfgPath, append(rawCfg, '\n'), true); err != nil {
+		t.Fatal(err)
+	}
+	beforeCfg, err := local.ReadPrivateFile(fx.acpCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reuseArgs := []string{
+		"--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--coordinator", "agy-coordinator", "--developer", "agy-developer",
+		"--review-mode", "revmux", "--review", "revmux-default",
+	}
+
+	// 2. Removing config_dir, home, or a path_dirs entry must block BOTH preview and locked --apply even with a healthy binary.
+	for _, tc := range []struct {
+		label string
+		dir   string
+	}{
+		{"missing-config-dir", rev.ConfigDir},
+		{"missing-home", rev.Home},
+		{"missing-path-dir", extraPathDir},
+	} {
+		if err := os.RemoveAll(tc.dir); err != nil {
+			t.Fatal(err)
+		}
+		prev, _ := runInitWithArgsJSON(t, 0, append([]string{"--json"}, reuseArgs...)...)
+		if !hasInitIssueCode(prev.Blockers, "existing_review_invalid") {
+			t.Fatalf("[%s] preview must block with existing_review_invalid, got %+v", tc.label, prev.Blockers)
+		}
+		if _, errApply := runInitCLI(t, 1, append([]string{"--apply"}, reuseArgs...)...); errApply == "" {
+			t.Fatalf("[%s] expected --apply refusal for removed revmux dir", tc.label)
+		}
+		assertOfflineConfigIntact(t, fx.acpCfgPath, beforeCfg)
+		if err := os.MkdirAll(tc.dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. After restoring all directories, reusing revmux succeeds cleanly.
+	restored, _ := runInitWithArgsJSON(t, 0, append([]string{"--apply", "--json"}, reuseArgs...)...)
+	if restored.Status != "prepared" {
+		t.Fatalf("expected restored revmux reuse to succeed, got %+v", restored)
+	}
+	assertInitNoSentinelExec(t, fx.marker)
 }
 
 func assertInitOfflinePartialFallbackAndEmptyCatalogBlocker(t *testing.T) {
@@ -606,6 +852,271 @@ func TestInitLiveProjectReprobePinsAndCommittedOutputErrors(t *testing.T) {
 	assertInitProjectWithoutRootReprobesMatchedRoot(t)
 	assertInitLiveRepoCommonDirAndObjectFormatPins(t)
 	assertInitCommittedPostAttachReadinessAndStdoutErrors(t)
+	assertInitLiveCodexResearchPolicyTargetRepoEnforcement(t)
+}
+
+func newLiveInitEnvWithCodexResearch(t *testing.T, resHome, policyPath string) (*projectCLITestEnv, string, acp.Config) {
+	t.Helper()
+	home := canonicalProjectTempDir(t)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg-data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	paths, err := local.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	token, err := local.InitToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.Context(), filepath.Join(paths.DataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	instance, err := st.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newReadinessSentinelFixture(t)
+	codexACP := writeProjectSentinel(t, filepath.Join(f.toolRoot, "bin"), "codex-acp", f.marker)
+	cfg := acp.Config{
+		Artelctl:           f.artelctlBin,
+		TurnTimeoutSeconds: 120,
+		Profiles: map[string]acp.Profile{
+			"coord": {Command: []string{f.coordBin}, Home: f.coordHome, Model: "gpt-5.4"},
+			"dev":   {Command: []string{f.devBin}, Home: f.devHome, Model: "gemini-neon"},
+		},
+		ResearchProfiles: map[string]acp.ResearchConfig{
+			"codex-native": {
+				Mode:           acp.ResearchNative,
+				TrustedAdapter: true,
+				Profile:        &acp.Profile{Command: []string{codexACP}, Home: resHome, Model: "gpt-5.4"},
+				SandboxOption:  &acp.Option{ID: "mode", Value: "permission-profile:artel-research"},
+				PolicyFile:     policyPath,
+			},
+		},
+	}
+	rt, err := app.NewACPRuntime(t.Context(), st, paths, instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(st, paths, instance, rt)
+	attachSvc := app.NewProjectAttachmentService(st, rt, readiness, paths, instance, nil)
+	var handler http.Handler
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	handler = api.Protect(token, server.Listener.Addr().String(), api.New(t.Context(), st, api.WithProjectReadiness(readiness), api.WithProjectAttachment(attachSvc)))
+	return &projectCLITestEnv{
+		home: home, dataDir: paths.DataDir, tokenPath: paths.TokenFile, token: token, store: st, server: server, endpoint: server.URL,
+	}, f.marker, cfg
+}
+
+func assertInitLiveCodexResearchPolicyTargetRepoEnforcement(t *testing.T) {
+	t.Helper()
+	if acp.ProbeResearchSupervision() != nil {
+		t.Skip("host lacks Linux research supervision support")
+	}
+
+	base := canonicalProjectTempDir(t)
+	repoA, _ := newTempGitRepo(t, base, "codex-res-a")
+	repoB, headB := newTempGitRepo(t, base, "codex-res-b")
+	linkedWTB := filepath.Join(base, "codex-res-b-wt")
+	runCLIGit(t, repoB, "worktree", "add", "-q", "-b", "wt-b", linkedWTB, "HEAD")
+
+	resBase := canonicalProjectTempDir(t)
+	resHome := filepath.Join(resBase, "codex-res-home")
+	codexDir := filepath.Join(resHome, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	policyPath := filepath.Join(codexDir, "config.toml")
+	if err := local.WritePrivateFile(policyPath, []byte(app.RenderCodexResearchPolicyTOML(repoA)), true); err != nil {
+		t.Fatal(err)
+	}
+
+	env, marker, loadedCfg := newLiveInitEnvWithCodexResearch(t, resHome, policyPath)
+
+	// 1. Daemon-side enforcement without local acp.json: repoB and linkedWTB are rejected before SQLite write.
+	for _, target := range []string{repoB, linkedWTB} {
+		_, errAttach := runInitCLI(t, 1,
+			"--apply", "--approve-attach", "--json",
+			"--name", "Repo B", "--root", target, "--expected-head", headB,
+			"--coordinator", "coord", "--developer", "dev",
+			"--research", "codex-native",
+			"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+		)
+		if !strings.Contains(errAttach, "untrusted") || len(env.listProjects(t)) != 0 {
+			t.Fatalf("expected daemon refusal for missing repoB untrusted entry on %s: err=%q items=%+v", target, errAttach, env.listProjects(t))
+		}
+	}
+
+	// 2. When local acp.json matches daemon catalog version, live preview ALSO catches missing repoB untrusted entry.
+	localCfgPath := filepath.Join(filepath.Dir(env.tokenPath), "acp.json")
+	rawLocalCfg, err := json.MarshalIndent(loadedCfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.WritePrivateFile(localCfgPath, append(rawLocalCfg, '\n'), true); err != nil {
+		t.Fatal(err)
+	}
+	prevBadB, _ := runInitWithArgsJSON(t, 0,
+		"--json", "--root", linkedWTB, "--acp-config", localCfgPath,
+		"--coordinator", "coord", "--developer", "dev", "--research", "codex-native",
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	if !hasInitIssueCode(prevBadB.Blockers, "native_research_policy_invalid") {
+		t.Fatalf("live preview with matching local catalog must flag missing repoB untrusted entry: %+v", prevBadB.Blockers)
+	}
+
+	// 3. Add repoB untrusted entry (catalog profile version unchanged!) -> linkedWTB attaches cleanly and lost-response replays.
+	bothPolicy := app.RenderCodexResearchPolicyTOML(repoA) + "\n[projects." + app.TOMLBasicString(repoB) + "]\ntrust_level = \"untrusted\"\n"
+	if err := local.WritePrivateFile(policyPath, []byte(bothPolicy), true); err != nil {
+		t.Fatal(err)
+	}
+	reqKey := uuid.NewV4().String()
+	proxy := newDropFirstAttachResponseProxy(t, env, reqKey)
+	attachArgs := []string{
+		"--apply", "--approve-attach", "--json",
+		"--name", "Repo B Linked", "--root", linkedWTB, "--expected-head", headB,
+		"--coordinator", "coord", "--developer", "dev", "--research", "codex-native",
+		"--request-id", reqKey, "--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	_, errDrop := runInitCLI(t, 1, attachArgs...)
+	if !strings.Contains(errDrop, reqKey) {
+		t.Fatalf("expected dropped response hint with key %s, got %q", reqKey, errDrop)
+	}
+	// Exact replay succeeds even if policy file later reverts to repoA only.
+	if err := local.WritePrivateFile(policyPath, []byte(app.RenderCodexResearchPolicyTOML(repoA)), true); err != nil {
+		t.Fatal(err)
+	}
+	rawReplay, errReplay := runInitCLI(t, 0, attachArgs...)
+	if errReplay != "" {
+		t.Fatalf("expected clean replay after policy edit, stderr=%q", errReplay)
+	}
+	if rep := decodeInitJSON(t, rawReplay); rep.Status != "attached" || rep.Attachment == nil || len(env.listProjects(t)) != 1 {
+		t.Fatalf("unexpected linkedWTB Codex native research replay result: %+v items=%+v", rep, env.listProjects(t))
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func TestInitPinnedReplayAcrossUnbornHeadAndBlockedNamespace(t *testing.T) {
+	env, _, marker, _ := newProjectAttachCLITestEnv(t)
+	base := canonicalProjectTempDir(t)
+
+	// 1. Lost response followed by unborn HEAD: exact replay recovers stored receipt (exit 3 because readiness is now not ready),
+	//    payload is byte-identical, zero duplicates, and a fresh UUID is rejected by the daemon.
+	repoUnborn, headUnborn := newTempGitRepo(t, base, "replay-unborn")
+	assertInitPinnedReplayAfterWorkspaceDrift(t, env, repoUnborn, headUnborn, "Replay Unborn", func() {
+		runCLIGit(t, repoUnborn, "checkout", "--orphan", "unborn-after-attach")
+		runCLIGit(t, repoUnborn, "rm", "-rf", "--quiet", ".")
+	})
+
+	// 2. Lost response followed by branch blocking artel/request namespace: exact replay recovers stored receipt (exit 3),
+	//    payload is byte-identical, zero duplicates, and a fresh UUID is rejected by the daemon.
+	repoBranch, headBranch := newTempGitRepo(t, base, "replay-blocked-ns")
+	assertInitPinnedReplayAfterWorkspaceDrift(t, env, repoBranch, headBranch, "Replay Blocked NS", func() {
+		runCLIGit(t, repoBranch, "branch", "artel/request", headBranch)
+	})
+
+	// 3. Verify actual already_configured JSON matches SKILL.md contract (current_project.configured is an object with acp_project_configured=true).
+	repoReady, headReady := newTempGitRepo(t, base, "already-cfg-json")
+	runInitCLI(t, 0,
+		"--apply", "--approve-attach", "--json",
+		"--name", "Already Configured JSON", "--root", repoReady, "--expected-head", headReady,
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	rawRepeat, errRepeat := runInitCLI(t, 0,
+		"--apply", "--json", "--root", repoReady,
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	if errRepeat != "" {
+		t.Fatalf("unexpected repeat stderr: %q", errRepeat)
+	}
+	var repeatDoc map[string]any
+	if err := json.Unmarshal([]byte(rawRepeat), &repeatDoc); err != nil {
+		t.Fatalf("unmarshal already_configured JSON: %v", err)
+	}
+	if repeatDoc["status"] != "already_configured" || repeatDoc["applied"] != false {
+		t.Fatalf("unexpected already_configured top-level fields: %+v", repeatDoc)
+	}
+	if _, hasAttachment := repeatDoc["attachment"]; hasAttachment {
+		t.Fatalf("already_configured must omit attachment receipt: %s", rawRepeat)
+	}
+	curObj, ok := repeatDoc["current_project"].(map[string]any)
+	if !ok || curObj["attached"] != true {
+		t.Fatalf("expected current_project.attached == true: %s", rawRepeat)
+	}
+	cfgObj, ok := curObj["configured"].(map[string]any)
+	if !ok || cfgObj["acp_project_configured"] != true || cfgObj["coordinator_profile"] == nil || cfgObj["developer_profile"] == nil {
+		t.Fatalf("expected current_project.configured object with acp_project_configured=true and profile refs: %s", rawRepeat)
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func assertInitPinnedReplayAfterWorkspaceDrift(t *testing.T, env *projectCLITestEnv, repo, head, name string, mutateRepo func()) {
+	t.Helper()
+	commonDir := filepath.Join(repo, ".git")
+	beforeCount := len(env.listProjects(t))
+	reqKey := uuid.NewV4().String()
+	proxy := newDropFirstAttachResponseProxy(t, env, reqKey)
+	args := []string{
+		"--apply", "--approve-attach", "--json",
+		"--name", name, "--root", repo,
+		"--expected-head", head,
+		"--expected-repo-common-dir", commonDir,
+		"--expected-object-format", "sha1",
+		"--request-id", reqKey,
+		"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	_, errDrop := runInitCLI(t, 1, args...)
+	dropped, _ := proxy.snapshot()
+	if dropped != 1 || !strings.Contains(errDrop, reqKey) {
+		t.Fatalf("[%s] expected dropped first attach response with key %s, dropped=%d err=%q", name, reqKey, dropped, errDrop)
+	}
+
+	mutateRepo()
+
+	// Exact pinned replay with original UUID reaches saved receipt (exit 3 because current workspace is not ready).
+	rawReplay, errReplay := runInitCLI(t, projectNotReadyExitCode, args...)
+	if errReplay != "" {
+		t.Fatalf("[%s] exact pinned replay must print JSON with empty stderr, got stderr=%q", name, errReplay)
+	}
+	rep := decodeInitJSON(t, rawReplay)
+	if rep.Status != "attached_not_ready" || rep.Attachment == nil || rep.Attachment.HeadRevision != head || rep.Readiness == nil || rep.Readiness.Ready {
+		t.Fatalf("[%s] unexpected replay report: %+v", name, rep)
+	}
+	_, bodies := proxy.snapshot()
+	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
+		t.Fatalf("[%s] replay changed attach request payload:\nfirst:  %s\nsecond: %s", name, bodies[0], bodies[1])
+	}
+	if gotCount := len(env.listProjects(t)); gotCount != beforeCount+1 {
+		t.Fatalf("[%s] expected exactly %d projects (no duplicates), got %d", name, beforeCount+1, gotCount)
+	}
+
+	// A fresh UUID on the degraded workspace must STILL be rejected by the daemon with zero duplicates.
+	freshKey := uuid.NewV4().String()
+	freshArgs := []string{
+		"--apply", "--approve-attach", "--json",
+		"--name", name + " Fresh", "--root", repo,
+		"--expected-head", head,
+		"--expected-repo-common-dir", commonDir,
+		"--expected-object-format", "sha1",
+		"--request-id", freshKey,
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	if _, errFresh := runInitCLI(t, 1, freshArgs...); errFresh == "" {
+		t.Fatalf("[%s] fresh UUID on degraded workspace must be rejected by daemon", name)
+	}
+	if gotCount := len(env.listProjects(t)); gotCount != beforeCount+1 {
+		t.Fatalf("[%s] fresh UUID rejection must not create duplicate projects: got %d want %d", name, gotCount, beforeCount+1)
+	}
 }
 
 func assertInitProjectWithoutRootReprobesMatchedRoot(t *testing.T) {

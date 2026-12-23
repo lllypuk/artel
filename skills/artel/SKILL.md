@@ -285,8 +285,11 @@ and loses the owner's agreed policy.
      profile refs).
    - Exit `0` with `status == "already_configured"`: `attachment` is omitted because no new attach
      mutation occurred; confirm `applied: false`, `current_project.attached == true`,
-     `current_project.configured == true`, `team` (active profiles, `review_mode`,
-     `max_concurrent_requests`), and `readiness.ready == true` / `readiness.configured`.
+     `current_project.configured.acp_project_configured == true`, the configured profile refs under
+     `current_project.configured` (`coordinator_profile`, `developer_profile`, and any active
+     `review_profile`, `research_profile`, `delivery_checks_profile`), `team` (active profiles,
+     `review_mode`, `max_concurrent_requests`), and `readiness.ready == true` /
+     `readiness.configured`.
    - In both ready cases, still note `readiness.unverified`: provider sign-in and model availability
      are only exercised on an approved work request.
    - Exit `3`: attached/configured, full JSON printed to stdout, `readiness.ready == false` — show
