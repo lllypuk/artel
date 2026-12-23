@@ -7,15 +7,23 @@ import (
 	"strings"
 )
 
-func renderInitReport(out, errOut io.Writer, asJSON bool, report initReport) int {
+func formatInitReportOutput(asJSON bool, report initReport) (string, error) {
 	if asJSON {
 		encoded, err := json.Marshal(report)
 		if err != nil {
-			return initFail(errOut, 1, "unable to encode init report")
+			return "", fmt.Errorf("unable to encode init report: %w", err)
 		}
-		return printOutput(out, string(encoded))
+		return string(encoded), nil
 	}
-	return printOutput(out, formatInitText(report))
+	return formatInitText(report), nil
+}
+
+func renderInitReport(out, errOut io.Writer, asJSON bool, report initReport) int {
+	rendered, err := formatInitReportOutput(asJSON, report)
+	if err != nil {
+		return initFail(errOut, 1, "unable to encode init report")
+	}
+	return printOutput(out, rendered)
 }
 
 func formatInitText(r initReport) string {

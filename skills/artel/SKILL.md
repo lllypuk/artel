@@ -185,16 +185,24 @@ artelctl init --json --apply \
 ```
 
 Check that the JSON reports `"status": "prepared"` and `"prepared.config_valid": true`. Record the
-exact follow-up attach command emitted in `next_steps` (which pins `--expected-head <HEAD_SHA>`)
+exact follow-up attach command emitted in `next_steps` (which pins `--expected-head <HEAD_SHA>`,
+`--expected-repo-common-dir <REPO_COMMON_DIR>`, and `--expected-object-format <OBJECT_FORMAT>`)
 and all owner-agreed options (`--review-mode`, `--review`, `--max-concurrent`, `--research`,
 `--delivery-checks`, `--isolation`, and profile names) so none of them are dropped after the daemon
 starts. Then give the owner:
 
 1. The manual sign-in instructions from `prepared.login_steps` (one login per private role `HOME`,
    never pasting tokens into chat).
-2. The **exact manual daemon start command** from `prepared.manual_start_shell` to run in their own
-   terminal (for example `arteld --data-dir ... --token-file ... --listen 127.0.0.1:7331 --acp-config ...`).
-   Remind the owner that `arteld` can start cleanly with zero attached projects.
+2. If `review_mode: "revmux"` is selected, an owner-controlled preparation step to provision the
+   selected `revmux` review profiles and any referenced prompt files in the revmux config directory
+   before submitting work requests (never execute `revmux` during `init`).
+3. If `prepared.manual_start_shell` is non-empty, the **exact manual daemon start command** from
+   `prepared.manual_start_shell` to run in their own terminal (which pins a safe `/usr/bin/env PATH=...`
+   wrapper around the verified `arteld` binary and `--data-dir`/`--token-file`/`--listen`/`--acp-config`
+   flags). Remind the owner that `arteld` can start cleanly with zero attached projects. If
+   `prepared.manual_start_shell` is empty, report the exact obstacle from `next_steps`/`limitations`
+   (for example missing/blocked `arteld` or missing `/usr/bin/env`), **never** fall back to bare
+   `arteld`, and require a verified external `--arteld` installation before continuing.
 
 Do **not** start `arteld`. Wait until the owner confirms `arteld` is running, verify
 `artelctl status --json`, then proceed to Step 2B to attach the repository.
@@ -234,13 +242,15 @@ and loses the owner's agreed policy.
    - If **any** value differs from what the owner agreed, **stop and re-confirm with the owner**
      before attaching.
 3. **Before the first live attach attempt, generate and record a fresh lowercase UUID
-   (`<ATTACH_UUID>`) together with all verified flags and the exact previewed
-   `workspace.head_revision` (`--expected-head`), then run explicit live attach** (example with
-   non-default `revmux` review and concurrency limit `4`):
+   (`<ATTACH_UUID>`) together with all verified flags and the exact previewed Git identity
+   (`--expected-head`, `--expected-repo-common-dir`, `--expected-object-format`), then run explicit
+   live attach** (example with non-default `revmux` review and concurrency limit `4`):
    ```sh
    artelctl init --json --apply --approve-attach \
      --root /abs/path/to/repo \
      --expected-head <PREVIEWED_HEAD_SHA> \
+     --expected-repo-common-dir <PREVIEWED_REPO_COMMON_DIR> \
+     --expected-object-format <PREVIEWED_OBJECT_FORMAT> \
      --request-id <ATTACH_UUID> \
      --coordinator <COORD_PROFILE> --coordinator-version <COORD_VER> \
      --developer <DEV_PROFILE> --developer-version <DEV_VER> \
@@ -249,16 +259,18 @@ and loses the owner's agreed policy.
    ```
    - Saving `<ATTACH_UUID>` before the first call ensures you still have the exact idempotency key
      even if the CLI process exits abnormally or its output is lost before anything is printed.
-   - Always pin `--expected-head <PREVIEWED_HEAD_SHA>` copied verbatim from the live preview's
-     `workspace.head_revision` (`projects profiles` only returns the daemon profile catalog, never
-     a repository's `HEAD`). If `HEAD` changes (`A` → `B`) before `--apply --approve-attach`,
-     read-only preview with `--expected-head <A>` reports `blockers[].code == "expected_head_mismatch"`,
-     while `--apply --approve-attach` prints an error to stderr and exits `1` with zero side effects
-     (rejected locally when `--request-id` is omitted, or rejected by the server as an `expected_head`
-     conflict on a fresh `--request-id`). Never silently substitute the newer `HEAD`: re-run
-     read-only live preview (`artelctl init --json ...`), present the updated
-     `workspace.head_revision` and evaluated fields to the owner, and after fresh owner consent run
-     the new attempt with a **fresh `--request-id` UUID** and the new `--expected-head`.
+   - Always pin `--expected-head <PREVIEWED_HEAD_SHA>`, `--expected-repo-common-dir`, and
+     `--expected-object-format` copied verbatim from the live preview's `workspace` object
+     (`projects profiles` only returns the daemon profile catalog, never repository identity or
+     `HEAD`). If `HEAD` or repository identity changes before `--apply --approve-attach`,
+     read-only preview reports a mismatch blocker (`expected_head_mismatch`,
+     `expected_repo_common_dir_mismatch`, or `expected_object_format_mismatch`), while
+     `--apply --approve-attach` prints an error to stderr and exits `1` with zero side effects
+     (rejected locally when `--request-id` is omitted, or rejected by the server as a conflict on a
+     fresh `--request-id`). Never silently substitute the newer Git identity or `HEAD`: re-run
+     read-only live preview (`artelctl init --json ...`), present the updated `workspace` and
+     evaluated fields to the owner, and after fresh owner consent run the new attempt with a
+     **fresh `--request-id` UUID** and the new pinned values.
    - For an **existing unbound registered project**, pass `--project <PROJECT_UUID>` (omitting
      `--name` and `--description`); live `--apply --approve-attach` without `--project` or
      `--request-id` prints an error to stderr and exits `1` on an already-registered unbound
@@ -266,12 +278,17 @@ and loses the owner's agreed policy.
    - Also pass `--research`/`--research-version`, `--delivery-checks`/`--delivery-checks-version`,
      and `--isolation` whenever agreed.
 4. **Verify the actual returned JSON — exit `0` alone is not enough**:
-   - Exit `0`: confirm `status` (`attached` or `already_configured`), `applied: true` (for new
-     attach), `attachment.project.review_mode`, `attachment.binding.max_concurrent_requests`,
+   - Exit `0` with `status == "attached"`: confirm `applied: true`,
+     `attachment.project.review_mode`, `attachment.binding.max_concurrent_requests`,
      `attachment.binding` profile names/versions and `canonical_root`, plus `readiness.ready == true`
      and `readiness.configured` (`review_required_for_new_requests`, `max_concurrent_requests`,
-     profile refs). Still note `readiness.unverified`: provider sign-in and model availability are
-     only exercised on an approved work request.
+     profile refs).
+   - Exit `0` with `status == "already_configured"`: `attachment` is omitted because no new attach
+     mutation occurred; confirm `applied: false`, `current_project.attached == true`,
+     `current_project.configured == true`, `team` (active profiles, `review_mode`,
+     `max_concurrent_requests`), and `readiness.ready == true` / `readiness.configured`.
+   - In both ready cases, still note `readiness.unverified`: provider sign-in and model availability
+     are only exercised on an approved work request.
    - Exit `3`: attached/configured, full JSON printed to stdout, `readiness.ready == false` — show
      the exact failing checks and stop before creating requests.
    - Exit `1` / `2` or **lost response**: report the sanitized error from stderr. On an **unknown
@@ -279,11 +296,12 @@ and loses the owner's agreed policy.
      (`artelctl projects list --root /abs/path/to/repo` and `artelctl init --json --root /abs/path/to/repo`)
      and **never replace the `--request-id`**. To retrieve the stored receipt (or finish an uncertain
      commit), replay the **exact same command** with the **original saved `--request-id <ATTACH_UUID>`**
-     and **identical parameters** — including the **original `--expected-head <ORIGINAL_HEAD_SHA>`**
-     (even if `HEAD` later moved) and the **original project selector** (keep new-project flags such
-     as `--name`/`--description`/`--review-mode` instead of switching to `--project <UUID>`, or keep
-     `--project <UUID>` if attaching an existing project). Only generate a new `--request-id` after a
-     confirmed rejection when changing parameters (such as a new owner-approved `HEAD`).
+     and **identical parameters** — including the **original `--expected-head <ORIGINAL_HEAD_SHA>`**,
+     `--expected-repo-common-dir`, `--expected-object-format` (even if `HEAD` later moved), and the
+     **original project selector** (keep new-project flags such as `--name`/`--description`/`--review-mode`
+     instead of switching to `--project <UUID>`, or keep `--project <UUID>` if attaching an existing
+     project). Only generate a new `--request-id` after a confirmed rejection when changing parameters
+     (such as a new owner-approved `HEAD`).
 
 ### Step 2C — Repeat `init` on an already-configured project
 

@@ -348,25 +348,33 @@ Current boundaries and limitations:
 
 1. **Read-only preview (default, zero side effects):**
    ```sh
-   "$ARTELCTL" init --json --root "$REPO"
+   "$ARTELCTL" init --json --root "$REPO" \
+     --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --data-dir "$ARTEL_DATA"
    ```
    Preview writes no files, starts or restarts no daemon, creates no trial projects/requests/worktrees, and executes zero adapters, models, `research`, or `revmux`. It reports installed Artel binaries, canonical Git root / `HEAD` / object format / worktree and separate-`.git` repository boundaries, available Codex (`codex` + `codex-acp`), Claude Code (`claude-agent-acp`), agy, and Pi (`openma-pi-acp`) adapters verified via `VerifyRoleLaunchWithBlockedPaths`, missing dependencies, `ProbeResearchMode` / `ValidateResearchLaunch` isolation support (`native` sandboxes by default where supported; `--isolation landlock` strictly opt-in without weakening existing policies), recommended mixed or single-agent isolated-session team, and explicit `limitations` / `unverified` items (provider sign-in, credentials, quotas, and model availability are never checked or guessed).
 
 2. **Offline private preparation (`--apply` without a running `arteld`):**
    ```sh
    "$ARTELCTL" init --json --apply --root "$REPO" \
+     --data-dir "$ARTEL_DATA" --token-file "$ARTEL_TOKEN" --acp-config "$ACP_CONFIG" \
      --coordinator codex --coordinator-model <EXACT_MODEL_ID> \
      --developer agy --developer-model <EXACT_MODEL_ID>
    ```
-   Requires explicit model IDs for new profiles (never guessed) and refuses live-attach flags (`--approve-attach`, `--request-id`), invalid/unsafe existing config, policy conflicts, or paths overlapping repository worktrees or daemon state. It validates the staged candidate with `acp.ReadConfig` before writing private `0700` role `HOME`s and `0600` `acp.json`, preserves existing profiles/projects, and prints `status: "prepared"`, manual login steps, the exact manual `arteld` start command, and the follow-up attach/preview command. It never auto-starts `arteld`.
+   Requires explicit model IDs for new profiles (never guessed) and refuses live-attach flags (`--approve-attach`, `--request-id`), invalid/unsafe existing config, policy conflicts, or paths overlapping repository worktrees or daemon state. It validates the staged candidate with `acp.ReadConfig` before writing private `0700` role `HOME`s and `0600` `acp.json`, preserves existing profiles/projects, and prints `status: "prepared"`, manual login steps (when the selected CLI and interpreter are verified on a safe `PATH`), the manual `arteld` start command via `/usr/bin/env PATH=...` when both `/usr/bin/env` and a trusted `arteld` outside repository/daemon boundaries are verified (otherwise omitting the manual start command and explaining why in `next_steps`/`limitations`), and the follow-up attach/preview command. It never auto-starts `arteld`.
 
 3. **Live attachment to a running verified `arteld` (`--apply --approve-attach`):**
    ```sh
    "$ARTELCTL" init --json --apply --approve-attach --root "$REPO" \
-     --expected-head "$HEAD_SHA" --request-id "$ATTACH_UUID" \
+     --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --data-dir "$ARTEL_DATA" \
+     --expected-head "$HEAD_SHA" \
+     --expected-repo-common-dir "$REPO_COMMON_DIR" \
+     --expected-object-format "$OBJECT_FORMAT" \
+     --request-id "$ATTACH_UUID" \
      --coordinator codex-coordinator --developer agy-developer
    ```
-   Reuses the running daemon without restart, requires explicit `--approve-attach`, pins verified Git identity (`--expected-head`, `repo_common_dir`, `object_format`) and catalog profile versions, and confirms readiness via `GET /v1/projects/{id}/readiness` (separate from provider login/model checks). On a lost response or HTTP `5xx`, replay the exact command with the original `--request-id`, `--expected-head`, and project selector (`--name`/new-project flags vs `--project <UUID>`). Repeating `init` on an already-configured project reports `status: "already_configured"` without duplicating registrations or weakening `review_mode` or `landlock` isolation. Exit codes: `0` (preview / prepared / attached and ready), `1` (blocker, policy conflict, discovery/auth/API error), `2` (invalid CLI flags, missing input, or missing `--approve-attach`), `3` (live project attached/configured with `readiness.ready=false`, full report on stdout and empty stderr).
+   Reuses the running daemon without restart, requires explicit `--approve-attach`, pins verified Git identity (`--expected-head`, `--expected-repo-common-dir`, `--expected-object-format`) and catalog profile versions, and confirms readiness via `GET /v1/projects/{id}/readiness` (separate from provider login/model checks). On a lost response or HTTP `5xx`, replay the exact command with the original `--request-id`, `--expected-head`, `--expected-repo-common-dir`, `--expected-object-format`, and project selector (`--name`/new-project flags vs `--project <UUID>`). Repeating `init` on an already-configured project reports `status: "already_configured"` without duplicating registrations or weakening `review_mode` or `landlock` isolation. Exit codes:
+   - **Preview (without `--apply`):** `0` when the report is rendered (callers must inspect `blockers` and `missing_inputs` in the output), `2` on invalid CLI flags.
+   - **Apply (`--apply`):** `0` (prepared, or attached/configured and ready), `1` (blocker, policy conflict, discovery/auth/API error), `2` (invalid CLI flags, missing input, or missing `--approve-attach`), `3` (live project attached/configured with `readiness.ready=false`, full report on stdout and empty stderr).
 
 #### Pi as a coordinator or developer
 

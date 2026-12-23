@@ -21,7 +21,370 @@ import (
 	"github.com/lllypuk/artel/internal/local"
 )
 
-const codexResearchPolicyTOML = "default_permissions = \"artel-research\"\napproval_policy = \"never\"\n\n[permissions.artel-research.filesystem]\n\":minimal\" = \"read\"\n\":workspace_roots\" = \"read\"\n\n[permissions.artel-research.network]\nenabled = false\n"
+const codexResearchPolicyHeaderTOML = "default_permissions = \"artel-research\"\napproval_policy = \"never\"\n\n[permissions.artel-research.filesystem]\n\":minimal\" = \"read\"\n\":workspace_roots\" = \"read\"\n\n[permissions.artel-research.network]\nenabled = false\n"
+
+func tomlBasicString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func renderCodexResearchPolicyTOML(mainCheckout string) string {
+	return codexResearchPolicyHeaderTOML + "\n[projects." + tomlBasicString(mainCheckout) + "]\ntrust_level = \"untrusted\"\n"
+}
+
+func isCanonicalMainCheckoutForCommonDir(cand, commonDir string) bool {
+	if cand == "" || commonDir == "" {
+		return false
+	}
+	cand = filepath.Clean(cand)
+	commonDir = filepath.Clean(commonDir)
+	if !filepath.IsAbs(cand) || local.CheckNoSymlinks(cand) != nil {
+		return false
+	}
+	info, err := os.Lstat(cand)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(cand)
+	if err != nil || resolved != cand {
+		return false
+	}
+	if cand == commonDir || initPathWithin(commonDir, cand) {
+		return false
+	}
+	dotGit := filepath.Join(cand, ".git")
+	dotInfo, err := os.Lstat(dotGit)
+	if err != nil {
+		return false
+	}
+	if dotInfo.IsDir() {
+		return dotGit == commonDir
+	}
+	if !dotInfo.Mode().IsRegular() {
+		return false
+	}
+	target, ok := local.ReadGitDirPointer(cand)
+	if !ok || local.CheckNoSymlinks(target) != nil {
+		return false
+	}
+	evalTarget, err := filepath.EvalSymlinks(target)
+	return err == nil && filepath.Clean(evalTarget) == commonDir
+}
+
+func canonicalMainCheckoutPath(env *initEnvironment) (string, bool) {
+	if env == nil || !env.workspace.GitRepository || env.workspace.GitRoot == "" || env.workspace.RepoCommonDir == "" {
+		return "", false
+	}
+	commonDir := filepath.Clean(env.workspace.RepoCommonDir)
+	candidates := []string{env.mainCheckoutRoot, env.workspace.GitRoot}
+	if filepath.Base(commonDir) == ".git" {
+		if parent := filepath.Dir(commonDir); parent != "" && parent != "/" {
+			candidates = append(candidates, parent)
+		}
+	}
+	for _, cand := range candidates {
+		if isCanonicalMainCheckoutForCommonDir(cand, commonDir) {
+			return filepath.Clean(cand), true
+		}
+	}
+	return "", false
+}
+
+const (
+	tomlStateNormal = iota
+	tomlStateMultiBasic
+	tomlStateMultiLiteral
+)
+
+func splitTOMLKeyValue(line string) (string, string, bool) {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return "", "", false
+		case '=':
+			return strings.TrimSpace(line[:i]), strings.TrimSpace(line[i+1:]), true
+		}
+	}
+	return "", "", false
+}
+
+func scanTOMLMultiBasic(s string, i int, state *int) int {
+	for i < len(s) {
+		if s[i] == '\\' {
+			i += 2
+			continue
+		}
+		if i+2 < len(s) && s[i] == '"' && s[i+1] == '"' && s[i+2] == '"' {
+			// In TOML, up to two quotes immediately before the closing delimiter belong to content.
+			extra := 0
+			for extra < 2 && i+3+extra < len(s) && s[i+3+extra] == '"' {
+				extra++
+			}
+			*state = tomlStateNormal
+			return i + 3 + extra
+		}
+		i++
+	}
+	return len(s)
+}
+
+func scanTOMLMultiLiteral(s string, i int, state *int) int {
+	for i < len(s) {
+		if i+2 < len(s) && s[i] == '\'' && s[i+1] == '\'' && s[i+2] == '\'' {
+			extra := 0
+			for extra < 2 && i+3+extra < len(s) && s[i+3+extra] == '\'' {
+				extra++
+			}
+			*state = tomlStateNormal
+			return i + 3 + extra
+		}
+		i++
+	}
+	return len(s)
+}
+
+func scanTOMLSingleString(s string, i int, quote byte) (int, bool) {
+	escaped := false
+	for i < len(s) {
+		c := s[i]
+		if quote == '"' && escaped {
+			escaped = false
+			i++
+			continue
+		}
+		if quote == '"' && c == '\\' {
+			escaped = true
+			i++
+			continue
+		}
+		if c == quote {
+			return i + 1, true
+		}
+		i++
+	}
+	return len(s), false
+}
+
+func stripTOMLComment(line string) string {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+func scanTOMLQuotedToken(s string, i int, quote byte, multiState int, state *int) (int, bool) {
+	if i+2 < len(s) && s[i+1] == quote && s[i+2] == quote {
+		*state = multiState
+		return i + 3, true
+	}
+	return scanTOMLSingleString(s, i+1, quote)
+}
+
+func advanceTOMLState(s string, state, bracketDepth *int) bool {
+	for i := 0; i < len(s); {
+		switch *state {
+		case tomlStateMultiBasic:
+			i = scanTOMLMultiBasic(s, i, state)
+			continue
+		case tomlStateMultiLiteral:
+			i = scanTOMLMultiLiteral(s, i, state)
+			continue
+		}
+		switch s[i] {
+		case '#':
+			return true
+		case '"':
+			next, ok := scanTOMLQuotedToken(s, i, '"', tomlStateMultiBasic, state)
+			if !ok {
+				return false
+			}
+			i = next
+		case '\'':
+			next, ok := scanTOMLQuotedToken(s, i, '\'', tomlStateMultiLiteral, state)
+			if !ok {
+				return false
+			}
+			i = next
+		case '[', '{':
+			*bracketDepth++
+			i++
+		case ']', '}':
+			*bracketDepth--
+			if *bracketDepth < 0 {
+				return false
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return true
+}
+
+type tomlPolicyScan struct {
+	wantBasic      string
+	wantLiteral    string
+	state          int
+	bracketDepth   int
+	inSection      bool
+	sectionMatches int
+	trustCount     int
+	trustUntrusted bool
+}
+
+func (p *tomlPolicyScan) processLine(rawLine string) bool {
+	if p.state != tomlStateNormal || p.bracketDepth > 0 {
+		return advanceTOMLState(rawLine, &p.state, &p.bracketDepth)
+	}
+	trimmed := strings.TrimSpace(rawLine)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		header := stripTOMLComment(trimmed)
+		if !strings.HasSuffix(header, "]") {
+			return false
+		}
+		p.inSection = header == p.wantBasic || (p.wantLiteral != "" && header == p.wantLiteral)
+		if p.inSection {
+			p.sectionMatches++
+		}
+		return true
+	}
+	key, rawVal, ok := splitTOMLKeyValue(trimmed)
+	if !ok || !advanceTOMLState(rawVal, &p.state, &p.bracketDepth) {
+		return false
+	}
+	if p.inSection && key == "trust_level" {
+		p.trustCount++
+		if p.state == tomlStateNormal && p.bracketDepth == 0 {
+			val := stripTOMLComment(rawVal)
+			p.trustUntrusted = val == `"untrusted"` || val == `'untrusted'`
+		} else {
+			p.trustUntrusted = false
+		}
+	}
+	return true
+}
+
+func hasUntrustedProjectPolicyEntry(data []byte, mainCheckout string) bool {
+	if mainCheckout == "" {
+		return false
+	}
+	scan := tomlPolicyScan{
+		wantBasic: "[projects." + tomlBasicString(mainCheckout) + "]",
+	}
+	if !strings.ContainsAny(mainCheckout, "'\r\n") {
+		scan.wantLiteral = "[projects.'" + mainCheckout + "']"
+	}
+	for rawLine := range strings.SplitSeq(string(data), "\n") {
+		if !scan.processLine(rawLine) {
+			return false
+		}
+	}
+	return scan.state == tomlStateNormal && scan.bracketDepth == 0 && scan.sectionMatches == 1 && scan.trustCount == 1 && scan.trustUntrusted
+}
+
+func validateNativeResearchPolicyFile(policyPath, mainCheckout string) error {
+	if mainCheckout == "" {
+		return errors.New("cannot verify native research policy untrusted-project entry without an identified canonical Git main checkout")
+	}
+	if err := local.CheckNoSymlinks(policyPath); err != nil {
+		return errors.New("research policy file path must be canonical and free of symlinks")
+	}
+	data, err := local.ReadSingleLinkPrivateFile(policyPath)
+	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+		return errors.New("trusted research policy file is unavailable, empty, or unsafe")
+	}
+	if !hasUntrustedProjectPolicyEntry(data, mainCheckout) {
+		return errors.New("research policy file is missing trust_level = \"untrusted\" entry for the canonical main checkout")
+	}
+	return nil
+}
 
 var agentRecommendationOrder = []string{"codex", "agy", "claude", "pi"}
 
@@ -357,13 +720,23 @@ func populateTeamFromConfigured(cfg *app.ProjectConfiguredSummary, team *initTea
 	}
 }
 
+func checkExpectedGitIdentityPins(opts initCLIOptions, ws initWorkspaceInfo, blockers *[]initIssue) {
+	if opts.expectedHead != "" && (!ws.HeadPresent || ws.HeadRevision != opts.expectedHead) {
+		appendUniqueInitIssue(blockers, "expected_head_mismatch", "current Git HEAD does not match --expected-head")
+	}
+	if opts.expectedRepoCommonDir != "" && (!ws.GitRepository || ws.RepoCommonDir != opts.expectedRepoCommonDir) {
+		appendUniqueInitIssue(blockers, "expected_repo_common_dir_mismatch", "current Git common directory does not match --expected-repo-common-dir")
+	}
+	if opts.expectedObjectFormat != "" && (!ws.GitRepository || ws.ObjectFormat != opts.expectedObjectFormat) {
+		appendUniqueInitIssue(blockers, "expected_object_format_mismatch", "current Git object format does not match --expected-object-format")
+	}
+}
+
 func checkLiveRepeatConflicts(opts initCLIOptions, env *initEnvironment, cur *initCurrentProjectInfo, blockers *[]initIssue) {
 	if opts.hasRoot && (!env.workspace.GitRepository || env.workspace.GitRoot != cur.Project.RootPath) {
 		appendUniqueInitIssue(blockers, "project_root_mismatch", "specified --root does not match registered project root")
 	}
-	if opts.expectedHead != "" && (!env.workspace.HeadPresent || env.workspace.HeadRevision != opts.expectedHead) {
-		appendUniqueInitIssue(blockers, "expected_head_mismatch", "current Git HEAD does not match --expected-head")
-	}
+	checkExpectedGitIdentityPins(opts, env.workspace, blockers)
 	if cur.BindingSource == app.BindingSourceDurableInvalid {
 		appendUniqueInitIssue(blockers, "existing_binding_invalid", "project has an existing durable ACP binding that failed catalog verification; restore matching profile versions before continuing")
 		return
@@ -427,8 +800,8 @@ func planLiveUnattachedProject(opts initCLIOptions, env *initEnvironment, report
 	case !env.workspace.WorktreeConstraintsOK:
 		appendUniqueInitIssue(&report.Blockers, "worktree_constraints_failed", "repository failed local worktree or protected path readiness checks")
 	}
-	if opts.expectedHead != "" && !isExplicitIdempotentLiveAttach(opts) && (!env.workspace.HeadPresent || env.workspace.HeadRevision != opts.expectedHead) {
-		appendUniqueInitIssue(&report.Blockers, "expected_head_mismatch", "current Git HEAD does not match --expected-head")
+	if !isExplicitIdempotentLiveAttach(opts) {
+		checkExpectedGitIdentityPins(opts, env.workspace, &report.Blockers)
 	}
 
 	effectiveReviewMode := domain.ReviewMode(opts.reviewMode)
@@ -836,6 +1209,16 @@ func appendLiveAttachTargetFlags(args *[]string, opts initCLIOptions, env *initE
 	} else if opts.expectedHead != "" {
 		appendCommandFlag(args, "--expected-head", opts.expectedHead)
 	}
+	if env.workspace.RepoCommonDir != "" && (opts.projectID == "" || env.daemon.State == "running") {
+		appendCommandFlag(args, "--expected-repo-common-dir", env.workspace.RepoCommonDir)
+	} else if opts.expectedRepoCommonDir != "" {
+		appendCommandFlag(args, "--expected-repo-common-dir", opts.expectedRepoCommonDir)
+	}
+	if env.workspace.ObjectFormat != "" && (opts.projectID == "" || env.daemon.State == "running") {
+		appendCommandFlag(args, "--expected-object-format", env.workspace.ObjectFormat)
+	} else if opts.expectedObjectFormat != "" {
+		appendCommandFlag(args, "--expected-object-format", opts.expectedObjectFormat)
+	}
 	appendCommandFlag(args, "--endpoint", opts.endpoint)
 	appendCommandFlag(args, "--token-file", opts.tokenPath)
 	appendCommandFlag(args, "--data-dir", opts.dataDir)
@@ -871,13 +1254,19 @@ func checkOfflineArtelctlPreflight(opts initCLIOptions, env *initEnvironment, bl
 		appendUniqueInitIssue(blockers, "artelctl_path_invalid", "artelctl executable directory must not contain PATH separator ':'")
 		return
 	}
+	if env.hasLoadedCfg && env.loadedExisting.Artelctl != "" {
+		_, savedOK, savedBlocked := checkBinaryOutsideBlocked(env.loadedExisting.Artelctl, env.launchBlocked)
+		if savedBlocked {
+			appendUniqueInitIssue(blockers, "existing_artelctl_path_blocked", "existing ACP config artelctl path overlaps repository or protected paths")
+			return
+		}
+		if !savedOK {
+			appendUniqueInitIssue(blockers, "existing_artelctl_unavailable", "existing ACP config artelctl executable is missing, not a regular file, or not executable")
+			return
+		}
+	}
 	if env.artelctlBlocked && (opts.artelctlBin != "" || !env.hasLoadedCfg) {
 		appendUniqueInitIssue(blockers, "artelctl_path_blocked", "artelctl executable overlaps repository or protected paths; pass --artelctl pointing to an installed binary outside the repository")
-		return
-	}
-	if env.hasLoadedCfg && env.loadedExisting.Artelctl != "" &&
-		app.PathOverlapsAnyRoot(env.loadedExisting.Artelctl, env.launchBlocked) {
-		appendUniqueInitIssue(blockers, "existing_artelctl_path_blocked", "existing ACP config artelctl path overlaps repository or protected paths")
 		return
 	}
 	if !env.installation.ArtelctlOK && !env.hasLoadedCfg {
@@ -925,8 +1314,8 @@ func checkOfflinePreflightIssues(opts initCLIOptions, env *initEnvironment, repo
 			appendInitResearchHostBlocker(err, &report.Blockers)
 		}
 	}
-	if opts.expectedHead != "" && (env.workspace.GitRepository || opts.hasRoot) && (!env.workspace.HeadPresent || env.workspace.HeadRevision != opts.expectedHead) {
-		appendUniqueInitIssue(&report.Blockers, "expected_head_mismatch", "current Git HEAD does not match --expected-head")
+	if env.workspace.GitRepository || opts.hasRoot {
+		checkExpectedGitIdentityPins(opts, env.workspace, &report.Blockers)
 	}
 	if env.artelctlBlocked {
 		report.Limitations = append(report.Limitations, "detected artelctl binary overlaps repository or protected paths and was ignored; pass --artelctl pointing to an installed binary outside the repository")
@@ -1042,7 +1431,7 @@ func planOfflineInit(opts initCLIOptions, env *initEnvironment, report *initRepo
 				readyAgents = append(readyAgents, id)
 			}
 		}
-		fallbackCoord, fallbackDev := recommendOfflineAgents(readyAgents)
+		fallbackCoord, fallbackDev := recommendOfflineRoleFallbacks(env, readyAgents, opts.coordinator, opts.developer)
 		coordPlan := resolveOfflineRolePlan(env, "coordinator", opts.coordinator, opts.coordinatorModel, opts.coordinatorLevel, opts.coordinatorVersion, fallbackCoord, &report.Blockers, &report.MissingInputs)
 		devPlan := resolveOfflineRolePlan(env, "developer", opts.developer, opts.developerModel, opts.developerLevel, opts.developerVersion, fallbackDev, &report.Blockers, &report.MissingInputs)
 		team = initTeamRecommendation{
@@ -1059,6 +1448,9 @@ func planOfflineInit(opts initCLIOptions, env *initEnvironment, report *initRepo
 			appendUniqueInitIssue(&report.Blockers, "no_acp_ready_agents", "no ACP-ready agent adapter found (need codex+codex-acp, claude-agent-acp, agy, or openma-pi-acp)")
 		}
 	}
+	if team.Coordinator.ProfileName == "" || team.Developer.ProfileName == "" {
+		appendUniqueInitIssue(&report.Blockers, "incomplete_offline_team", "both coordinator and developer role profiles are required for offline preparation")
+	}
 
 	planOfflineOptionalProfiles(opts, env, &team, &report.Blockers, &report.MissingInputs)
 	report.Team = team
@@ -1067,6 +1459,27 @@ func planOfflineInit(opts initCLIOptions, env *initEnvironment, report *initRepo
 		return
 	}
 	report.NextSteps = append(report.NextSteps, buildOfflineNextSteps(opts, env, team)...)
+}
+
+func recommendOfflineRoleFallbacks(env *initEnvironment, readyAgents []string, explicitCoord, explicitDev string) (string, string) {
+	fallbackCoord, fallbackDev := recommendOfflineAgents(readyAgents)
+	if env == nil || !env.hasLoadedCfg || env.existingCfg.Catalog == nil || len(env.existingCfg.Catalog.Profiles) == 0 {
+		return fallbackCoord, fallbackDev
+	}
+	exCoord, exDev := recommendDaemonRolePair(env.existingCfg.Catalog.Profiles)
+	if explicitCoord == "" && exCoord.Name != "" {
+		fallbackCoord = exCoord.Name
+		if explicitDev != "" && fallbackCoord == explicitDev && exDev.Name != "" && exDev.Name != explicitDev {
+			fallbackCoord = exDev.Name
+		}
+	}
+	if explicitDev == "" && exDev.Name != "" {
+		fallbackDev = exDev.Name
+		if explicitCoord != "" && fallbackDev == explicitCoord && exCoord.Name != "" && exCoord.Name != explicitCoord {
+			fallbackDev = exCoord.Name
+		}
+	}
+	return fallbackCoord, fallbackDev
 }
 
 func recommendOfflineAgents(ready []string) (string, string) {
@@ -1332,7 +1745,7 @@ func resolvePlannedOfflineCoordinatorCommand(env *initEnvironment, team initTeam
 	if !agent.AdapterInstalled {
 		return nil
 	}
-	cmd, _, _ := buildAgentCommandAndHint(agent, env.piPackageDir, "")
+	cmd, _, _ := buildAgentCommandAndHint(env, agent, env.piPackageDir, "")
 	return cmd
 }
 
@@ -1344,6 +1757,10 @@ func validateExistingOfflineResearchReady(
 	blockers *[]initIssue,
 ) bool {
 	if existingRes.EffectiveMode() == acp.ResearchLandlock {
+		if opts.researchModel != "" {
+			appendUniqueInitIssue(blockers, "research_model_unsupported_for_landlock", "--research-model cannot be used with Landlock research isolation")
+			return false
+		}
 		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
 			appendInitResearchHostBlocker(err, blockers)
 			return false
@@ -1367,6 +1784,10 @@ func validateExistingOfflineResearchReady(
 		appendUniqueInitIssue(blockers, "native_research_agent_unavailable", "selected native research profile is incomplete")
 		return false
 	}
+	if opts.researchModel != "" && existingRes.Profile.Model != opts.researchModel {
+		appendUniqueInitIssue(blockers, "existing_research_model_conflict", "existing native research profile already declares a different model; refusing to overwrite")
+		return false
+	}
 	daemonBlocked := daemonPathsForHomeCheck(env)
 	if local.ValidatePrivateDir(existingRes.Profile.Home) != nil ||
 		app.PathOverlapsAnyRoot(existingRes.Profile.Home, env.repoBoundaryRoots) ||
@@ -1374,6 +1795,11 @@ func validateExistingOfflineResearchReady(
 		app.PathOverlapsAnyRoot(existingRes.PolicyFile, env.repoBoundaryRoots) ||
 		app.PathOverlapsAnyRoot(existingRes.PolicyFile, daemonBlocked) {
 		appendUniqueInitIssue(blockers, "native_research_home_invalid", "selected native research profile HOME or policy file overlaps repository or daemon state")
+		return false
+	}
+	mainCheckout, _ := canonicalMainCheckoutPath(env)
+	if err := validateNativeResearchPolicyFile(existingRes.PolicyFile, mainCheckout); err != nil {
+		appendUniqueInitIssue(blockers, "native_research_policy_invalid", err.Error())
 		return false
 	}
 	if validateInitResearchLaunch(acp.ResearchNative, existingRes.Profile.Command, env, existingRes.Profile.Home) != nil {
@@ -1391,6 +1817,10 @@ func planOfflineResearch(
 	missing *[]initMissingInput,
 ) {
 	if opts.isolation == initIsolationLandloc {
+		if opts.researchModel != "" {
+			appendUniqueInitIssue(blockers, "research_model_unsupported_for_landlock", "--research-model cannot be used with Landlock research isolation")
+			return
+		}
 		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
 			appendInitResearchHostBlocker(err, blockers)
 			return
@@ -1498,6 +1928,10 @@ func planOfflineNativeResearch(
 		appendUniqueInitIssue(blockers, "native_research_agent_unavailable", "native read-only research template requires codex and codex-acp executable on the research execution PATH (/usr/local/bin:/usr/bin:/bin) (or use --isolation landlock on Landlock ABI >= 9 hosts)")
 		return
 	}
+	if _, ok := canonicalMainCheckoutPath(env); !ok {
+		appendUniqueInitIssue(blockers, "native_research_checkout_unavailable", "cannot generate native Codex research policy untrusted-project entry without an identified canonical Git main checkout")
+		return
+	}
 	resHome := filepath.Join(env.installation.ProfilesDir, resName+"-home")
 	occupied := collectOfflineOccupiedHomes(env, *team)
 	if app.PathOverlapsAnyRoot(resHome, occupied) ||
@@ -1548,26 +1982,7 @@ func buildOfflineNativeResearchConfig(env *initEnvironment, resName, resModel st
 func collectOfflineOccupiedHomes(env *initEnvironment, team initTeamRecommendation) []string {
 	occupied := make([]string, 0, 12)
 	if env.hasLoadedCfg {
-		for _, p := range env.loadedExisting.Profiles {
-			occupied = appendNonEmptyPaths(occupied, p.Home)
-		}
-		for _, r := range env.loadedExisting.ReviewProfiles {
-			occupied = appendNonEmptyPaths(occupied, r.Home, r.ConfigDir)
-		}
-		for _, r := range env.loadedExisting.ResearchProfiles {
-			if r.Profile != nil {
-				occupied = appendNonEmptyPaths(occupied, r.Profile.Home)
-			}
-		}
-		for _, proj := range env.loadedExisting.Projects {
-			occupied = appendNonEmptyPaths(occupied, proj.Coordinator.Home, proj.Developer.Home)
-			if proj.Review != nil {
-				occupied = appendNonEmptyPaths(occupied, proj.Review.Home, proj.Review.ConfigDir)
-			}
-			if proj.Research != nil && proj.Research.Profile != nil {
-				occupied = appendNonEmptyPaths(occupied, proj.Research.Profile.Home)
-			}
-		}
+		occupied = append(occupied, collectConfigHomes(env.loadedExisting)...)
 	}
 	for _, plan := range []initRolePlan{team.Coordinator, team.Developer} {
 		if plan.ProfileName != "" && !plan.ReusesExisting {
@@ -1596,6 +2011,9 @@ func effectiveOfflineResearchModel(opts initCLIOptions, team initTeamRecommendat
 }
 
 func manualStartUnavailableStep(env *initEnvironment) string {
+	if env != nil && !env.dependencies.EnvBinaryOK {
+		return "Manual arteld start command omitted: /usr/bin/env could not be verified outside repository or protected paths."
+	}
 	if env != nil && env.arteldBlocked {
 		return "Manual arteld start command omitted: detected arteld overlaps the repository or protected paths; install arteld outside the repository and pass --arteld <PATH>."
 	}
@@ -1639,6 +2057,8 @@ func buildOfflinePrepareCommand(opts initCLIOptions, env *initEnvironment, team 
 	appendCommandFlag(&args, "--project", opts.projectID)
 	appendCommandFlag(&args, "--name", opts.name)
 	appendCommandFlag(&args, "--expected-head", opts.expectedHead)
+	appendCommandFlag(&args, "--expected-repo-common-dir", opts.expectedRepoCommonDir)
+	appendCommandFlag(&args, "--expected-object-format", opts.expectedObjectFormat)
 	appendCommandFlag(&args, "--data-dir", opts.dataDir)
 	appendCommandFlag(&args, "--token-file", opts.tokenPath)
 	if opts.hasListen {
@@ -1741,10 +2161,13 @@ func preferredArtelctlBin(env *initEnvironment) string {
 
 func buildManualStartCommand(opts initCLIOptions, env *initEnvironment) []string {
 	if env == nil || !env.installation.ArteldOK || env.installation.ArteldPath == "" ||
+		!env.dependencies.EnvBinaryOK ||
 		app.PathOverlapsAnyRoot(env.installation.ArteldPath, env.launchBlocked) {
 		return []string{}
 	}
 	return []string{
+		"/usr/bin/env",
+		"PATH=" + local.TrustedSystemPATH,
 		env.installation.ArteldPath,
 		"--data-dir", env.paths.DataDir,
 		"--token-file", env.paths.TokenFile,
@@ -1790,6 +2213,9 @@ func applyInitOfflinePrepare(opts initCLIOptions, env *initEnvironment, report i
 	}
 	if len(report.MissingInputs) > 0 {
 		return initFail(errOut, 2, "missing required input "+report.MissingInputs[0].Flag+": "+report.MissingInputs[0].Description)
+	}
+	if report.Team.Coordinator.ProfileName == "" || report.Team.Developer.ProfileName == "" {
+		return initFail(errOut, 1, "both coordinator and developer role profiles are required for live project attachment")
 	}
 	if err := validateOfflineDestinationPaths(env); err != nil {
 		return initFail(errOut, 1, err.Error())
@@ -1911,7 +2337,8 @@ func writeAndValidateOfflineConfig(opts initCLIOptions, env *initEnvironment, te
 		changed:           !existed,
 	}
 
-	// Phase 1: assemble candidate JSON and check every path/policy invariant in memory (ZERO writes to HOME or acp.json).
+	// Phase 1: stage candidate JSON in memory, validate a temporary candidate config file via acp.ReadConfig,
+	// and verify all path/policy/version invariants under the lock before creating role HOMEs, policy files, or the final config.
 	if err := stageOfflineRoleProfiles(opts, env, team, doc, existingCfg, stage); err != nil {
 		return initPreparedResult{}, err
 	}
@@ -1941,7 +2368,7 @@ func writeAndValidateOfflineConfig(opts initCLIOptions, env *initEnvironment, te
 			return initPreparedResult{}, err
 		}
 	}
-	if err := verifyLockedOfflineCandidate(opts, env, team, candidateCfg); err != nil {
+	if err := verifyLockedOfflineCandidate(opts, env, team, existingCfg, candidateCfg, stage); err != nil {
 		return initPreparedResult{}, err
 	}
 
@@ -2014,7 +2441,7 @@ func validateCandidateACPConfig(dir string, encoded []byte) (acp.Config, error) 
 	return cfg, nil
 }
 
-func verifyLockedOfflineResearch(opts initCLIOptions, env *initEnvironment, name string, cfg acp.Config) error {
+func verifyLockedOfflineResearch(opts initCLIOptions, env *initEnvironment, name string, cfg acp.Config, stage *offlineCandidateStage) error {
 	if name == "" {
 		return nil
 	}
@@ -2026,6 +2453,9 @@ func verifyLockedOfflineResearch(opts initCLIOptions, env *initEnvironment, name
 		return errors.New("research profile version does not match --research-version")
 	}
 	if r.EffectiveMode() == acp.ResearchLandlock {
+		if opts.researchModel != "" {
+			return errors.New("--research-model cannot be used with Landlock research isolation")
+		}
 		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
 			if errors.Is(err, acp.ErrResearchSupervisionUnavailable) {
 				return errors.New("research supervision is unavailable on this host")
@@ -2035,13 +2465,81 @@ func verifyLockedOfflineResearch(opts initCLIOptions, env *initEnvironment, name
 		if opts.hasIsolation && opts.isolation == initIsolationNative {
 			return errors.New("selected research profile uses landlock which conflicts with --isolation native")
 		}
-	} else if err := probeInitResearchMode(acp.ResearchNative); err != nil {
+		return nil
+	}
+	if err := probeInitResearchMode(acp.ResearchNative); err != nil {
 		return errors.New("research supervision is unavailable on this host")
+	}
+	if !r.ValidNative() {
+		return errors.New("selected native research profile is incomplete")
+	}
+	if opts.researchModel != "" && r.Profile.Model != opts.researchModel {
+		return errors.New("existing native research profile already declares a different model; refusing to overwrite")
+	}
+	if !stagePendingWritesPath(stage, r.PolicyFile) {
+		mainCheckout, _ := canonicalMainCheckoutPath(env)
+		if err := validateNativeResearchPolicyFile(r.PolicyFile, mainCheckout); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func verifyLockedOfflineCandidate(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, cfg acp.Config) error {
+func stagePendingWritesPath(stage *offlineCandidateStage, target string) bool {
+	if stage == nil || target == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(target)
+	for _, pf := range stage.filesToWrite {
+		if filepath.Clean(pf.path) == cleanTarget {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyLockedOfflinePreservedEntries(existingCfg, candidateCfg acp.Config) error {
+	for id := range existingCfg.Projects {
+		if _, ok := candidateCfg.Projects[id]; !ok {
+			return errors.New("candidate ACP config lost an existing static project entry")
+		}
+	}
+	for name := range existingCfg.Profiles {
+		if _, ok := candidateCfg.Profiles[name]; !ok {
+			return errors.New("candidate ACP config lost an existing role profile")
+		}
+	}
+	for name := range existingCfg.ReviewProfiles {
+		if _, ok := candidateCfg.ReviewProfiles[name]; !ok {
+			return errors.New("candidate ACP config lost an existing review profile")
+		}
+	}
+	for name := range existingCfg.ResearchProfiles {
+		if _, ok := candidateCfg.ResearchProfiles[name]; !ok {
+			return errors.New("candidate ACP config lost an existing research profile")
+		}
+	}
+	for name := range existingCfg.DeliveryCheckProfiles {
+		if _, ok := candidateCfg.DeliveryCheckProfiles[name]; !ok {
+			return errors.New("candidate ACP config lost an existing delivery checks profile")
+		}
+	}
+	return nil
+}
+
+func verifyLockedOfflineCandidate(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, existingCfg, cfg acp.Config, stage *offlineCandidateStage) error {
+	if err := verifyLockedOfflinePreservedEntries(existingCfg, cfg); err != nil {
+		return err
+	}
+	if cfg.Artelctl != "" {
+		_, ok, blocked := checkBinaryOutsideBlocked(cfg.Artelctl, env.launchBlocked)
+		if blocked {
+			return errors.New("ACP config artelctl path overlaps repository or protected paths")
+		}
+		if !ok {
+			return errors.New("ACP config artelctl executable is missing, not a regular file, or not executable")
+		}
+	}
 	if opts.coordinatorVersion != "" {
 		if p, ok := cfg.Profiles[team.Coordinator.ProfileName]; !ok || p.Version() != opts.coordinatorVersion {
 			return errors.New("coordinator profile version does not match --coordinator-version")
@@ -2057,7 +2555,7 @@ func verifyLockedOfflineCandidate(opts initCLIOptions, env *initEnvironment, tea
 			return errors.New("review profile version does not match --review-version")
 		}
 	}
-	if err := verifyLockedOfflineResearch(opts, env, team.ResearchProfile, cfg); err != nil {
+	if err := verifyLockedOfflineResearch(opts, env, team.ResearchProfile, cfg, stage); err != nil {
 		return err
 	}
 	if opts.deliveryChecks != "" {
@@ -2166,12 +2664,95 @@ func loadLockedOfflineConfig(cfgPath string) (rawOfflineConfigDoc, acp.Config, b
 	if err != nil {
 		return nil, acp.Config{}, true, errors.New("cannot read existing private ACP config")
 	}
+	if err := rejectDuplicateACPConfigKeys(data); err != nil {
+		return nil, acp.Config{}, true, err
+	}
 	var doc rawOfflineConfigDoc
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(&doc); err != nil || doc == nil {
 		return nil, acp.Config{}, true, errors.New("existing ACP config JSON is invalid")
 	}
 	return doc, existingCfg, true, nil
+}
+
+func rejectDuplicateACPConfigKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("existing ACP config JSON is invalid")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("existing ACP config JSON must be an object")
+	}
+	seenTop := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return errors.New("existing ACP config JSON is invalid")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("existing ACP config JSON is invalid")
+		}
+		fold := strings.ToLower(key)
+		if key != fold {
+			return errors.New("existing ACP config contains non-canonical top-level key " + key + "; fix it manually before rewriting")
+		}
+		if _, dup := seenTop[fold]; dup {
+			return errors.New("existing ACP config contains duplicate or case-equivalent top-level key " + key + "; fix it manually before rewriting")
+		}
+		seenTop[fold] = struct{}{}
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return errors.New("existing ACP config JSON is invalid")
+		}
+		if err := rejectDuplicateMapSectionKeys(fold, rawVal); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rejectDuplicateMapSectionKeys(section string, raw json.RawMessage) error {
+	switch section {
+	case "profiles", "review_profiles", "research_profiles", "delivery_check_profiles", "projects":
+	default:
+		return nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("existing ACP config " + section + " section is invalid")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("existing ACP config " + section + " section must be an object")
+	}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return errors.New("existing ACP config " + section + " section is invalid")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("existing ACP config " + section + " section is invalid")
+		}
+		if _, dup := seen[key]; dup {
+			return errors.New("existing ACP config " + section + " section contains duplicate key " + key + "; fix it manually before rewriting")
+		}
+		seen[key] = struct{}{}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return errors.New("existing ACP config " + section + " section is invalid")
+		}
+	}
+	return nil
 }
 
 func decodeRawSection(doc rawOfflineConfigDoc, key string) (map[string]json.RawMessage, error) {
@@ -2214,7 +2795,7 @@ func buildRoleProfileCandidate(env *initEnvironment, plan initRolePlan, model, l
 	if err := local.CheckNoSymlinks(homeDir); err != nil {
 		return acp.Profile{}, "", "", errors.New("private profile HOME path must be free of symlinks")
 	}
-	cmd, options, loginHint := buildAgentCommandAndHint(agent, env.piPackageDir, homeDir)
+	cmd, options, loginHint := buildAgentCommandAndHint(env, agent, env.piPackageDir, homeDir)
 	prof := acp.Profile{
 		Command: cmd,
 		Home:    homeDir,
@@ -2231,24 +2812,44 @@ func buildRoleProfileCandidate(env *initEnvironment, plan initRolePlan, model, l
 	return prof, homeDir, loginHint, nil
 }
 
-func buildAgentCommandAndHint(agent initAgentInfo, piPackageDir, homeDir string) ([]string, []acp.Option, string) {
+func buildSafeLoginHint(env *initEnvironment, binPath, homeDir, label string, unsetCodexHome, research bool) string {
+	if env == nil || binPath == "" || !env.dependencies.EnvBinaryOK {
+		return "Manual login command omitted for " + label + " under dedicated private HOME=" + shellQuote(homeDir) + ": verified executable or /usr/bin/env unavailable outside repository or protected paths"
+	}
+	var execPATH string
+	if research {
+		execPATH = local.TrustedSystemPATH
+		if validateInitResearchLaunch(acp.ResearchNative, []string{binPath}, env) != nil {
+			return "Manual login command omitted for " + label + " under dedicated private HOME=" + shellQuote(homeDir) + ": executable or required interpreter failed verification on trusted research PATH"
+		}
+	} else {
+		artelctl := effectiveInitArtelctlPath(env)
+		execPATH = acp.RoleLaunchPATH(artelctl)
+		if ok, _ := verifyInitRoleLaunch([]string{binPath}, artelctl, env.launchBlocked); !ok {
+			return "Manual login command omitted for " + label + " under dedicated private HOME=" + shellQuote(homeDir) + ": executable or required interpreter failed verification on safe role execution PATH"
+		}
+	}
+	prefix := "/usr/bin/env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR"
+	if unsetCodexHome {
+		prefix = "/usr/bin/env -u CODEX_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR"
+	}
+	return prefix + " PATH=" + shellQuote(execPATH) + " HOME=" + shellQuote(homeDir) + " " + shellQuote(binPath) + " login"
+}
+
+func buildAgentCommandAndHint(env *initEnvironment, agent initAgentInfo, piPackageDir, homeDir string) ([]string, []acp.Option, string) {
 	switch agent.ID {
 	case "codex":
 		cmd := []string{"/usr/bin/env", "CODEX_PATH=" + agent.CLIPath, agent.AdapterPath}
-		hint := "env -u CODEX_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME=" + shellQuote(homeDir) + " " + shellQuote(agent.CLIPath) + " login"
+		hint := buildSafeLoginHint(env, agent.CLIPath, homeDir, "codex", true, false)
 		return cmd, nil, hint
 	case "agy":
 		cmd := []string{agent.AdapterPath, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"}
-		hint := "env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME=" + shellQuote(homeDir) + " " + shellQuote(agent.AdapterPath) + " login"
+		hint := buildSafeLoginHint(env, agent.AdapterPath, homeDir, "agy", false, false)
 		return cmd, nil, hint
 	case "claude":
 		cmd := []string{agent.AdapterPath}
 		opts := []acp.Option{{ID: "mode", Value: "dontAsk"}}
-		if agent.CLIPath != "" {
-			hint := "env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME=" + shellQuote(homeDir) + " " + shellQuote(agent.CLIPath) + " login"
-			return cmd, opts, hint
-		}
-		hint := "Install claude CLI outside the repository and sign in manually under dedicated private HOME=" + shellQuote(homeDir) + " (bare claude command omitted because no verified claude CLI binary was found outside repository or protected paths)"
+		hint := buildSafeLoginHint(env, agent.CLIPath, homeDir, "claude", false, false)
 		return cmd, opts, hint
 	case "pi":
 		cmd := []string{agent.AdapterPath}
@@ -2386,8 +2987,19 @@ func stageOfflineNativeResearchCandidate(
 	resHome := filepath.Join(env.installation.ProfilesDir, team.ResearchProfile+"-home")
 	codexDir := filepath.Join(resHome, ".codex")
 	policyPath := filepath.Join(codexDir, "config.toml")
+	mainCheckout, hasCheckout := canonicalMainCheckoutPath(env)
+	if !hasCheckout {
+		return acp.ResearchConfig{}, errors.New("cannot generate native Codex research policy untrusted-project entry without an identified canonical Git main checkout")
+	}
+	wantPolicy := []byte(renderCodexResearchPolicyTOML(mainCheckout))
 	if err := local.CheckNoSymlinks(policyPath); err != nil {
 		return acp.ResearchConfig{}, errors.New("private research policy path must be free of symlinks")
+	}
+	if err := local.ValidatePrivateDir(resHome); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return acp.ResearchConfig{}, errors.New("existing research profile HOME must be a private 0700 directory without symlinks")
+	}
+	if err := local.ValidatePrivateDir(codexDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return acp.ResearchConfig{}, errors.New("existing research .codex directory must be a private 0700 directory without symlinks")
 	}
 	homeBlocked := combineNonEmptyPaths(stage.occupiedHomes, env.repoBoundaryRoots, daemonPathsForHomeCheck(env))
 	if app.PathOverlapsAnyRoot(resHome, homeBlocked) ||
@@ -2400,7 +3012,7 @@ func stageOfflineNativeResearchCandidate(
 	if _, err := os.Lstat(policyPath); errors.Is(err, os.ErrNotExist) {
 		stage.filesToWrite = append(stage.filesToWrite, pendingPrivateFile{
 			path: policyPath,
-			data: []byte(codexResearchPolicyTOML),
+			data: wantPolicy,
 		})
 	} else if err != nil {
 		return acp.ResearchConfig{}, errors.New("cannot inspect existing research policy file")
@@ -2409,7 +3021,7 @@ func stageOfflineNativeResearchCandidate(
 		if readErr != nil {
 			return acp.ResearchConfig{}, errors.New("existing research policy file is unsafe")
 		}
-		if !bytes.Equal(existingPolicy, []byte(codexResearchPolicyTOML)) {
+		if !bytes.Equal(existingPolicy, wantPolicy) {
 			return acp.ResearchConfig{}, errors.New("existing research policy file has unverified contents; refusing to trust or overwrite it")
 		}
 	}
@@ -2417,13 +3029,9 @@ func stageOfflineNativeResearchCandidate(
 	resModel := effectiveOfflineResearchModel(opts, team)
 	resCfg := buildOfflineNativeResearchConfig(env, team.ResearchProfile, resModel)
 	stage.occupiedHomes = append(stage.occupiedHomes, resHome)
-	stage.dirsToCreate = append(stage.dirsToCreate, codexDir)
+	stage.dirsToCreate = append(stage.dirsToCreate, resHome, codexDir)
 	appendUniqueString(&stage.createdHomes, resHome)
-	if codex.CLIPath != "" {
-		appendUniqueString(&stage.loginSteps, "env -u CODEX_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME="+shellQuote(resHome)+" "+shellQuote(codex.CLIPath)+" login")
-	} else {
-		appendUniqueString(&stage.loginSteps, "Install codex CLI outside the repository and sign in manually under dedicated private HOME="+shellQuote(resHome))
-	}
+	appendUniqueString(&stage.loginSteps, buildSafeLoginHint(env, codex.CLIPath, resHome, "codex research", true, true))
 	return resCfg, nil
 }
 
@@ -2471,6 +3079,9 @@ func applyInitLiveDaemon(opts initCLIOptions, env *initEnvironment, report initR
 	if len(report.MissingInputs) > 0 {
 		return initFail(errOut, 2, "missing required input "+report.MissingInputs[0].Flag+": "+report.MissingInputs[0].Description)
 	}
+	if report.Team.Coordinator.ProfileName == "" || report.Team.Developer.ProfileName == "" {
+		return initFail(errOut, 1, "both coordinator and developer role profiles are required for live project attachment")
+	}
 
 	key, err := resultKey(opts.requestID)
 	if err != nil {
@@ -2492,12 +3103,12 @@ func applyInitLiveDaemon(opts initCLIOptions, env *initEnvironment, report initR
 
 	var readiness app.ProjectReadinessReport
 	if _, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects/"+receipt.Project.ID+"/readiness", "", projectReadinessClientTimeout, nil, &readiness); err != nil {
-		return initFail(errOut, 1, "project attached ("+receipt.Project.ID+") but readiness check failed: "+formatProjectError(err, "", true))
+		return initFail(errOut, 1, "project attached (ID "+receipt.Project.ID+"; retry with --request-id "+key+") but readiness check failed: "+formatProjectError(err, "", true))
 	}
 	if !validProjectReadinessReport(receipt.Project.ID, readiness) {
-		return initFail(errOut, 1, "invalid readiness API response after attach")
+		return initFail(errOut, 1, "project attached (ID "+receipt.Project.ID+"; retry with --request-id "+key+") but readiness API returned an invalid response")
 	}
-	return finishLiveAttachReport(opts, env, report, receipt, readiness, out, errOut)
+	return finishLiveAttachReport(opts, env, report, receipt, readiness, key, out, errOut)
 }
 
 func finishLiveAttachReport(
@@ -2506,6 +3117,7 @@ func finishLiveAttachReport(
 	report initReport,
 	receipt domain.ProjectAttachmentReceipt,
 	readiness app.ProjectReadinessReport,
+	key string,
 	out, errOut io.Writer,
 ) int {
 	cfgCopy := readiness.Configured
@@ -2533,8 +3145,11 @@ func finishLiveAttachReport(
 		}
 	}
 
-	code := renderInitReport(out, errOut, opts.asJSON, report)
-	if code != 0 {
+	rendered, err := formatInitReportOutput(opts.asJSON, report)
+	if err != nil {
+		return initFail(errOut, 1, "operation committed with ID "+receipt.Project.ID+"; unable to encode init report; retry with --request-id "+key)
+	}
+	if code := printCommittedResult(out, errOut, "init", rendered, receipt.Project.ID, key); code != 0 {
 		return code
 	}
 	if !readiness.Ready {
@@ -2548,11 +3163,19 @@ func buildLiveAttachPayload(opts initCLIOptions, env *initEnvironment, team init
 	if opts.expectedHead != "" {
 		expectedHead = opts.expectedHead
 	}
+	expectedCommonDir := env.workspace.RepoCommonDir
+	if opts.expectedRepoCommonDir != "" {
+		expectedCommonDir = opts.expectedRepoCommonDir
+	}
+	expectedFormat := env.workspace.ObjectFormat
+	if opts.expectedObjectFormat != "" {
+		expectedFormat = opts.expectedObjectFormat
+	}
 	req := app.AttachProjectRequest{
 		RootPath:              env.workspace.GitRoot,
 		ExpectedHead:          expectedHead,
-		ExpectedRepoCommonDir: env.workspace.RepoCommonDir,
-		ExpectedObjectFormat:  env.workspace.ObjectFormat,
+		ExpectedRepoCommonDir: expectedCommonDir,
+		ExpectedObjectFormat:  expectedFormat,
 		Coordinator: app.AttachProfileSelection{
 			Name:    team.Coordinator.ProfileName,
 			Version: team.Coordinator.ProfileVersion,

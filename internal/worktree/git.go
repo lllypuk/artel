@@ -38,6 +38,23 @@ func isolatedGitEnv(readOnly bool) []string {
 }
 
 func isolatedGitEnvWithPATH(readOnly bool, fixedPATH string) []string {
+	if fixedPATH != "" {
+		// Trusted inspection uses a minimal allowlisted environment so ambient
+		// file-writing trace/hook variables (such as GIT_TRACE / GIT_TRACE2_EVENT)
+		// are never inherited during read-only preview.
+		env := []string{
+			"HOME=" + os.DevNull,
+			"PATH=" + fixedPATH,
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_NO_LAZY_FETCH=1",
+			"GIT_NO_REPLACE_OBJECTS=1",
+		}
+		if readOnly {
+			env = append(env, "GIT_OPTIONAL_LOCKS=0")
+		}
+		return env
+	}
 	blocked := map[string]bool{
 		"GIT_DIR":                          true,
 		"GIT_WORK_TREE":                    true,
@@ -52,9 +69,6 @@ func isolatedGitEnvWithPATH(readOnly bool, fixedPATH string) []string {
 		"GIT_CONFIG_COUNT":                 true,
 		"GIT_OPTIONAL_LOCKS":               true,
 	}
-	if fixedPATH != "" {
-		blocked["PATH"] = true
-	}
 	env := make([]string, 0, len(os.Environ())+5)
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
@@ -62,9 +76,6 @@ func isolatedGitEnvWithPATH(readOnly bool, fixedPATH string) []string {
 			continue
 		}
 		env = append(env, entry)
-	}
-	if fixedPATH != "" {
-		env = append(env, "PATH="+fixedPATH)
 	}
 	env = append(env,
 		"GIT_TERMINAL_PROMPT=0",

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"uuid"
 
@@ -1055,10 +1056,26 @@ func commitNewFileForInitTest(t *testing.T, repoDir, filename, content string) s
 	return runCLIGit(t, repoDir, "rev-parse", "HEAD")
 }
 
-func newDropFirstAttachResponseProxy(t *testing.T, env *projectCLITestEnv, targetKey string) (string, *int, *[][]byte) {
+type dropFirstAttachResponseProxy struct {
+	url     string
+	mu      sync.Mutex
+	dropped int
+	bodies  [][]byte
+}
+
+func (p *dropFirstAttachResponseProxy) snapshot() (int, [][]byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([][]byte, len(p.bodies))
+	for i, b := range p.bodies {
+		out[i] = slices.Clone(b)
+	}
+	return p.dropped, out
+}
+
+func newDropFirstAttachResponseProxy(t *testing.T, env *projectCLITestEnv, targetKey string) *dropFirstAttachResponseProxy {
 	t.Helper()
-	var dropped int
-	var bodies [][]byte
+	state := &dropFirstAttachResponseProxy{}
 	proxy := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var reqBody []byte
 		if r.Body != nil {
@@ -1070,8 +1087,11 @@ func newDropFirstAttachResponseProxy(t *testing.T, env *projectCLITestEnv, targe
 			}
 			_ = r.Body.Close()
 		}
-		if r.Method == http.MethodPost && r.URL.Path == "/v1/projects/attach" && r.Header.Get("Idempotency-Key") == targetKey {
-			bodies = append(bodies, slices.Clone(reqBody))
+		isTarget := r.Method == http.MethodPost && r.URL.Path == "/v1/projects/attach" && r.Header.Get("Idempotency-Key") == targetKey
+		if isTarget {
+			state.mu.Lock()
+			state.bodies = append(state.bodies, slices.Clone(reqBody))
+			state.mu.Unlock()
 		}
 		reqClone := r.Clone(r.Context())
 		reqClone.RequestURI = ""
@@ -1088,11 +1108,18 @@ func newDropFirstAttachResponseProxy(t *testing.T, env *projectCLITestEnv, targe
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()
-		if r.Method == http.MethodPost && r.URL.Path == "/v1/projects/attach" && r.Header.Get("Idempotency-Key") == targetKey && dropped == 0 {
-			dropped++
-			_, _ = io.Copy(io.Discard, resp.Body)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+		if isTarget {
+			state.mu.Lock()
+			shouldDrop := state.dropped == 0
+			if shouldDrop {
+				state.dropped++
+			}
+			state.mu.Unlock()
+			if shouldDrop {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 		}
 		for k, vals := range resp.Header {
 			for _, v := range vals {
@@ -1103,7 +1130,8 @@ func newDropFirstAttachResponseProxy(t *testing.T, env *projectCLITestEnv, targe
 		_, _ = io.Copy(w, resp.Body)
 	}))
 	t.Cleanup(proxy.Close)
-	return proxy.URL, &dropped, &bodies
+	state.url = proxy.URL
+	return state
 }
 
 func TestInitLostResponseIdempotentReplayAndExpectedHeadPinning(t *testing.T) {
@@ -1154,16 +1182,17 @@ func assertInitExpectedHeadDriftRejected(t *testing.T, env *projectCLITestEnv, r
 func assertInitNewProjectLostResponseReplay(t *testing.T, env *projectCLITestEnv, repoHead, headB string) {
 	t.Helper()
 	reqKeyNew := uuid.NewV4().String()
-	proxyURL, droppedNew, bodiesNew := newDropFirstAttachResponseProxy(t, env, reqKeyNew)
+	proxyNew := newDropFirstAttachResponseProxy(t, env, reqKeyNew)
 	newArgs := []string{
 		"--apply", "--approve-attach", "--json",
 		"--name", "Head Pin Repo", "--root", repoHead, "--expected-head", headB,
 		"--review-mode", "revmux", "--review", "revmux-std", "--max-concurrent", "2",
-		"--request-id", reqKeyNew, "--endpoint", proxyURL, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+		"--request-id", reqKeyNew, "--endpoint", proxyNew.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
 	}
 	_, errDropped := runInitCLI(t, 1, newArgs...)
-	if *droppedNew != 1 || !strings.Contains(errDropped, reqKeyNew) {
-		t.Fatalf("expected dropped response with --request-id retry hint, dropped=%d err=%q", *droppedNew, errDropped)
+	droppedNew, _ := proxyNew.snapshot()
+	if droppedNew != 1 || !strings.Contains(errDropped, reqKeyNew) {
+		t.Fatalf("expected dropped response with --request-id retry hint, dropped=%d err=%q", droppedNew, errDropped)
 	}
 	// Advance HEAD B->C after commit; exact replay with same --request-id and --expected-head B must still replay cleanly!
 	_ = commitNewFileForInitTest(t, repoHead, "c.txt", "third\n")
@@ -1175,8 +1204,9 @@ func assertInitNewProjectLostResponseReplay(t *testing.T, env *projectCLITestEnv
 	if replayed.Status != "attached" || replayed.Attachment == nil || replayed.Attachment.HeadRevision != headB || len(env.listProjects(t)) != 1 {
 		t.Fatalf("unexpected new-project replay result: %+v items=%+v", replayed, env.listProjects(t))
 	}
-	if len(*bodiesNew) != 2 || !bytes.Equal((*bodiesNew)[0], (*bodiesNew)[1]) {
-		t.Fatalf("new-project retry changed mutation payload:\nfirst:  %s\nsecond: %s", (*bodiesNew)[0], (*bodiesNew)[1])
+	_, bodiesNew := proxyNew.snapshot()
+	if len(bodiesNew) != 2 || !bytes.Equal(bodiesNew[0], bodiesNew[1]) {
+		t.Fatalf("new-project retry changed mutation payload:\nfirst:  %s\nsecond: %s", bodiesNew[0], bodiesNew[1])
 	}
 
 	// Changed parameter with same --request-id must fail with server idempotency conflict (no silent already_configured).
@@ -1196,14 +1226,21 @@ func assertInitExistingProjectLostResponseReplay(t *testing.T, env *projectCLITe
 	repoExisting, headEx := newTempGitRepo(t, reposDir, "existing-replay-repo")
 	projEx := env.registerProject(t, "--name", "Existing Unbound", "--root", repoExisting)
 	reqKeyEx := uuid.NewV4().String()
-	proxyExURL, droppedEx, bodiesEx := newDropFirstAttachResponseProxy(t, env, reqKeyEx)
+	proxyEx := newDropFirstAttachResponseProxy(t, env, reqKeyEx)
 	exArgs := []string{
 		"--apply", "--approve-attach", "--json",
 		"--project", projEx.ID, "--root", repoExisting, "--expected-head", headEx,
-		"--request-id", reqKeyEx, "--endpoint", proxyExURL, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+		"--request-id", reqKeyEx, "--endpoint", proxyEx.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
 	}
-	if _, errExDrop := runInitCLI(t, 1, exArgs...); *droppedEx != 1 || !strings.Contains(errExDrop, reqKeyEx) {
-		t.Fatalf("expected dropped existing-project response, dropped=%d err=%q", *droppedEx, errExDrop)
+	_, errExDrop := runInitCLI(t, 1, exArgs...)
+	droppedEx, _ := proxyEx.snapshot()
+	if droppedEx != 1 || !strings.Contains(errExDrop, reqKeyEx) {
+		t.Fatalf("expected dropped existing-project response, dropped=%d err=%q", droppedEx, errExDrop)
+	}
+	// Verify the durable binding ALREADY committed on the server before invoking replay.
+	preReplayReadiness, _ := env.checkReadiness(t, projEx.ID, 0)
+	if !preReplayReadiness.Configured.ACPProjectConfigured || preReplayReadiness.Configured.BindingSource != app.BindingSourceDurable {
+		t.Fatalf("expected durable binding committed before replay, got %+v", preReplayReadiness.Configured)
 	}
 	rawExReplay, errExReplay := runInitCLI(t, 0, exArgs...)
 	if errExReplay != "" {
@@ -1212,8 +1249,9 @@ func assertInitExistingProjectLostResponseReplay(t *testing.T, env *projectCLITe
 	if exRep := decodeInitJSON(t, rawExReplay); exRep.Status != "attached" || exRep.Attachment == nil || exRep.Attachment.Project.ID != projEx.ID {
 		t.Fatalf("unexpected existing-project replay: %+v", exRep)
 	}
-	if len(*bodiesEx) != 2 || !bytes.Equal((*bodiesEx)[0], (*bodiesEx)[1]) {
-		t.Fatalf("existing-project retry changed mutation payload:\nfirst:  %s\nsecond: %s", (*bodiesEx)[0], (*bodiesEx)[1])
+	_, bodiesEx := proxyEx.snapshot()
+	if len(bodiesEx) != 2 || !bytes.Equal(bodiesEx[0], bodiesEx[1]) {
+		t.Fatalf("existing-project retry changed mutation payload:\nfirst:  %s\nsecond: %s", bodiesEx[0], bodiesEx[1])
 	}
 	exConflict := append(slices.Clone(exArgs), "--max-concurrent", "3")
 	if _, errExConflict := runInitCLI(t, 1, exConflict...); errExConflict == "" {

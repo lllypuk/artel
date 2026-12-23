@@ -34,11 +34,14 @@ func probeInitResearchMode(mode acp.ResearchMode) error {
 
 type initEnvironment struct {
 	paths                       local.Paths
+	acpConfigPath               string
+	profilesDir                 string
 	installation                initInstallationInfo
 	existingCfg                 initExistingConfigInfo
 	loadedExisting              acp.Config
 	hasLoadedCfg                bool
 	workspace                   initWorkspaceInfo
+	mainCheckoutRoot            string
 	repoBoundaryRoots           []string
 	workspaceBoundariesReliable bool
 	artelctlBlocked             bool
@@ -74,7 +77,9 @@ func inspectInitEnvironment(ctx context.Context, opts initCLIOptions) (*initEnvi
 	}
 
 	env := &initEnvironment{
-		paths: paths,
+		paths:         paths,
+		acpConfigPath: acpCfgPath,
+		profilesDir:   profilesDir,
 	}
 	env.existingCfg, env.loadedExisting, env.hasLoadedCfg = probeExistingConfig(acpCfgPath)
 
@@ -94,13 +99,21 @@ func inspectInitEnvironment(ctx context.Context, opts initCLIOptions) (*initEnvi
 	env.protectedRoots = wsProtected
 	env.daemonStateExclWorktrees = daemonExclWT
 	env.binForbidden = binForbidden
-	env.workspace, env.repoBoundaryRoots, env.workspaceBoundariesReliable = probeWorkspace(ctx, opts, paths, wsProtected, daemonExclWT)
-	env.launchBlocked = combineNonEmptyPaths(env.repoBoundaryRoots, env.binForbidden)
-	env.installation, env.artelctlBlocked, env.arteldBlocked, env.arteltuiBlocked = probeInstallation(opts, paths, acpCfgPath, profilesDir, env.launchBlocked)
-	env.dependencies = probeDependencies(opts, effectiveInitArtelctlPath(env), env.launchBlocked)
-	env.agents, env.agentByID, env.piPackageDir = probeAgents(opts, effectiveInitArtelctlPath(env), env.dependencies, env.launchBlocked)
+	probeWorkspaceAndDependents(ctx, opts, env)
 	probeDaemonState(ctx, opts, env)
 	return env, nil
+}
+
+func probeWorkspaceAndDependents(ctx context.Context, opts initCLIOptions, env *initEnvironment) {
+	env.workspace, env.mainCheckoutRoot, env.repoBoundaryRoots, env.workspaceBoundariesReliable = probeWorkspace(
+		ctx, opts, env.paths, env.protectedRoots, env.daemonStateExclWorktrees,
+	)
+	env.launchBlocked = combineNonEmptyPaths(env.repoBoundaryRoots, env.binForbidden)
+	env.installation, env.artelctlBlocked, env.arteldBlocked, env.arteltuiBlocked = probeInstallation(
+		opts, env.paths, env.acpConfigPath, env.profilesDir, env.launchBlocked,
+	)
+	env.dependencies = probeDependencies(opts, effectiveInitArtelctlPath(env), env.launchBlocked)
+	env.agents, env.agentByID, env.piPackageDir = probeAgents(opts, effectiveInitArtelctlPath(env), env.dependencies, env.launchBlocked)
 }
 
 func probeInstallation(opts initCLIOptions, paths local.Paths, acpCfgPath, profilesDir string, blocked []string) (initInstallationInfo, bool, bool, bool) {
@@ -255,6 +268,15 @@ func probeExistingConfig(acpCfgPath string) (initExistingConfigInfo, acp.Config,
 		out.Issue = &initIssue{Code: "acp_config_invalid", Message: err.Error()}
 		return out, acp.Config{}, false
 	}
+	raw, readErr := local.ReadPrivateFile(acpCfgPath)
+	if readErr != nil {
+		out.Issue = &initIssue{Code: "acp_config_unreadable", Message: "existing ACP config path cannot be read safely"}
+		return out, acp.Config{}, false
+	}
+	if dupErr := rejectDuplicateACPConfigKeys(raw); dupErr != nil {
+		out.Issue = &initIssue{Code: "acp_config_invalid", Message: dupErr.Error()}
+		return out, acp.Config{}, false
+	}
 	summary := acp.SummarizeCatalog(cfg)
 	out.Valid = true
 	out.StaticProjectCount = len(cfg.Projects)
@@ -279,27 +301,7 @@ func collectInitBinaryForbiddenRoots(paths local.Paths, acpCfgPath, profilesDir 
 	if !cfgLoaded {
 		return roots
 	}
-	for _, prof := range cfg.Profiles {
-		roots = appendNonEmptyPaths(roots, prof.Home)
-	}
-	for _, rev := range cfg.ReviewProfiles {
-		roots = appendNonEmptyPaths(roots, rev.ConfigDir, rev.Home)
-	}
-	for _, res := range cfg.ResearchProfiles {
-		if res.Profile != nil {
-			roots = appendNonEmptyPaths(roots, res.Profile.Home)
-		}
-	}
-	for _, proj := range cfg.Projects {
-		roots = appendNonEmptyPaths(roots, proj.Coordinator.Home, proj.Developer.Home)
-		if proj.Review != nil {
-			roots = appendNonEmptyPaths(roots, proj.Review.ConfigDir, proj.Review.Home)
-		}
-		if proj.Research != nil && proj.Research.Profile != nil {
-			roots = appendNonEmptyPaths(roots, proj.Research.Profile.Home)
-		}
-	}
-	return roots
+	return append(roots, collectConfigHomes(cfg)...)
 }
 
 func combineNonEmptyPaths(groups ...[]string) []string {
@@ -318,14 +320,14 @@ func combineNonEmptyPaths(groups ...[]string) []string {
 	return out
 }
 
-func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths, protected, daemonExclWT []string) (initWorkspaceInfo, []string, bool) {
+func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths, protected, daemonExclWT []string) (initWorkspaceInfo, string, []string, bool) {
 	inputPath := opts.root
 	if inputPath == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
 			return initWorkspaceInfo{
 				Issues: []initIssue{{Code: "cwd_unavailable", Message: "current working directory is unavailable"}},
-			}, nil, false
+			}, "", nil, false
 		}
 		inputPath = cwd
 	}
@@ -334,14 +336,14 @@ func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths,
 		return initWorkspaceInfo{
 			InputPath: inputPath,
 			Issues:    []initIssue{{Code: "root_unsafe_path", Message: "target directory could not be resolved cleanly"}},
-		}, collectConservativeWorkspaceRoots(inputPath, "", ""), false
+		}, "", collectConservativeWorkspaceRoots(inputPath, "", ""), false
 	}
 
 	out := initWorkspaceInfo{InputPath: absInput, Issues: []initIssue{}}
 	info, err := os.Lstat(absInput)
 	if err != nil || !info.IsDir() {
 		out.Issues = append(out.Issues, initIssue{Code: "root_not_found", Message: "target directory does not exist or is not a directory"})
-		return out, collectConservativeWorkspaceRoots(inputPath, absInput, ""), false
+		return out, "", collectConservativeWorkspaceRoots(inputPath, absInput, ""), false
 	}
 
 	inspectRoot := absInput
@@ -351,7 +353,7 @@ func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths,
 			Code:    "git_toplevel_mismatch",
 			Message: "Git repository top-level does not contain target directory",
 		})
-		return out, collectConservativeWorkspaceRoots(inputPath, absInput, rawTop), false
+		return out, "", collectConservativeWorkspaceRoots(inputPath, absInput, rawTop), false
 	}
 	if gitTop != "" {
 		inspectRoot = gitTop
@@ -374,16 +376,16 @@ func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths,
 	if !out.GitRepository {
 		out.GitRoot = ""
 		if isBenignNonGitInspection(insp.Issues) && !hasAnyDotGitAncestor(absInput) {
-			return out, nil, true
+			return out, "", nil, true
 		}
 		if isBenignNonGitInspection(insp.Issues) {
 			appendUniqueInitIssue(&out.Issues, "git_boundaries_unverified", "target directory or ancestor contains an unreadable or invalid .git entry; repository boundaries could not be verified")
 		}
-		return out, collectConservativeWorkspaceRoots(inputPath, absInput, ""), false
+		return out, "", collectConservativeWorkspaceRoots(inputPath, absInput, ""), false
 	}
 
 	repoRoots, boundariesReliable := probeWorkspaceRepoBoundaries(ctx, paths, inputPath, absInput, daemonExclWT, &out, insp)
-	return out, repoRoots, boundariesReliable
+	return out, insp.MainWorktreeRoot, repoRoots, boundariesReliable
 }
 
 func probeWorkspaceRepoBoundaries(
@@ -503,28 +505,23 @@ func collectConservativeWorkspaceRoots(rawInput, absInput, extra string) []strin
 	if extra != "" && filepath.IsAbs(extra) {
 		extras = append(extras, filepath.Clean(extra))
 	}
-	dotGitCommon := ""
-	if absInput != "" {
-		dotGit := filepath.Join(absInput, ".git")
-		if info, err := os.Lstat(dotGit); err == nil {
-			dotGitCommon = dotGit
-			if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= 4096 {
-				if data, readErr := os.ReadFile(dotGit); readErr == nil { // #nosec G304 -- Bounded read of target repository .git pointer file.
-					line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
-					if target, ok := strings.CutPrefix(line, "gitdir:"); ok {
-						target = strings.TrimSpace(target)
-						if target != "" {
-							if !filepath.IsAbs(target) {
-								target = filepath.Join(absInput, target)
-							}
-							extras = append(extras, filepath.Clean(target))
-						}
-					}
-				}
-			}
-		}
+	dotGitCommon, pointerTarget := inspectConservativeDotGit(absInput)
+	if pointerTarget != "" {
+		extras = append(extras, pointerTarget)
 	}
 	return app.RepositoryBoundaryRoots(absInput, dotGitCommon, extras...)
+}
+
+func inspectConservativeDotGit(absInput string) (string, string) {
+	if absInput == "" {
+		return "", ""
+	}
+	dotGit := filepath.Join(absInput, ".git")
+	if _, err := os.Lstat(dotGit); err != nil {
+		return "", ""
+	}
+	target, _ := local.ReadGitDirPointer(absInput)
+	return dotGit, target
 }
 
 var errGitTopLevelMismatch = errors.New("git repository top-level mismatch")
@@ -876,16 +873,21 @@ func probePiAgent(opts initCLIOptions, artelctlPath string, deps initDependencie
 	cliPath, cliOK := resolvePathBinaryOutsideBlocked(opts.piBin, "pi", blocked)
 	adapterPath, adapterOK := resolvePathBinaryOutsideBlocked(opts.piACPBin, "openma-pi-acp", blocked)
 	pkgDir := resolvePiPackageDir(opts.piPackageDir, adapterPath, blocked)
-	missing := make([]string, 0, 2)
-	notes := make([]string, 0, 2)
+	explicitPkgInvalid := opts.piPackageDir != "" && pkgDir == ""
+	missing := make([]string, 0, 3)
+	notes := make([]string, 0, 3)
 	if !adapterOK {
 		missing = append(missing, "openma-pi-acp")
+	}
+	if explicitPkgInvalid {
+		missing = append(missing, "pi_package_dir_invalid")
+		notes = append(notes, "--pi-package-dir is missing, not a directory, or overlaps repository or protected paths")
 	}
 	if cliOK && !adapterOK {
 		notes = append(notes, "plain pi CLI supports opt-in manual observer/delivery only; install @openma/pi-acp for ACP execution")
 	}
 	launchOK := false
-	if adapterOK {
+	if adapterOK && !explicitPkgInvalid {
 		cmd := []string{adapterPath}
 		if pkgDir != "" {
 			cmd = append(cmd, "--pi-package-dir", pkgDir)
@@ -906,7 +908,7 @@ func probePiAgent(opts initCLIOptions, artelctlPath string, deps initDependencie
 		AdapterBinary:          "openma-pi-acp",
 		AdapterInstalled:       adapterOK,
 		AdapterPath:            adapterPath,
-		ACPReady:               adapterOK && launchOK,
+		ACPReady:               adapterOK && !explicitPkgInvalid && launchOK,
 		NativeSandboxSupported: false,
 		NativeSandboxNote:      "no built-in agent sandbox flag; runs in isolated private HOME (opt-in Landlock available for research)",
 		MissingDependencies:    missing,
@@ -969,6 +971,15 @@ func probeDaemonState(ctx context.Context, opts initCLIOptions, env *initEnviron
 	healthStatus, healthErr := probeDaemonHealth(ctx, conn)
 	if healthErr != nil {
 		if isConnectionRefused(healthErr) {
+			if opts.endpoint != "" {
+				env.daemon = initDaemonInfo{
+					State:          "discovery_error",
+					Endpoint:       conn.Endpoint(),
+					StaleDiscovery: true,
+					Issue:          &initIssue{Code: "daemon_endpoint_unreachable", Message: "explicit --endpoint refused connection; refusing to fall back to offline preparation"},
+				}
+				return
+			}
 			env.daemon = initDaemonInfo{
 				State:          "not_running",
 				Endpoint:       conn.Endpoint(),
@@ -1073,9 +1084,7 @@ func probeRunningDaemonDetails(ctx context.Context, opts initCLIOptions, env *in
 	if opts.projectID != "" && !opts.hasRoot && matched.RootPath != "" && env.workspace.GitRoot != matched.RootPath {
 		reprobeOpts := opts
 		reprobeOpts.root = matched.RootPath
-		env.workspace, env.repoBoundaryRoots, env.workspaceBoundariesReliable = probeWorkspace(ctx, reprobeOpts, env.paths, env.protectedRoots, env.daemonStateExclWorktrees)
-		env.launchBlocked = combineNonEmptyPaths(env.repoBoundaryRoots, env.binForbidden)
-		env.installation, env.artelctlBlocked, env.arteldBlocked, env.arteltuiBlocked = probeInstallation(opts, env.paths, env.installation.ACPConfigPath, env.installation.ProfilesDir, env.launchBlocked)
+		probeWorkspaceAndDependents(ctx, reprobeOpts, env)
 	}
 
 	var report app.ProjectReadinessReport

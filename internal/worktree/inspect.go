@@ -53,6 +53,7 @@ type ProjectInspection struct {
 	HeadRevision          string
 	ObjectFormat          string
 	RepoCommonDir         string
+	MainWorktreeRoot      string
 	WorktreesRoot         string
 	WorktreeConstraintsOK bool
 	Issues                []ProjectInspectionIssue
@@ -137,7 +138,8 @@ func (m Manager) inspectProject(ctx context.Context, projectRoot string, trusted
 		res.HeadRevision = sha
 	}
 
-	worktreeListOK := inspectWorktreeListAndNamespace(ctx, runner, projectRoot, addIssue)
+	mainWT, worktreeListOK := inspectWorktreeListAndNamespace(ctx, runner, projectRoot, repo.commonDir, addIssue)
+	res.MainWorktreeRoot = mainWT
 	metadataWritableOK := inspectGitMetadataWritable(ctx, runner, projectRoot, repo.commonDir, addIssue)
 	res.WorktreeConstraintsOK = worktreesRootOK && overlapOK && worktreeListOK && metadataWritableOK
 	return res
@@ -285,15 +287,69 @@ func inspectGitCommonDir(ctx context.Context, runner gitRunner, projectRoot stri
 	return commonDir, true
 }
 
-func inspectWorktreeListAndNamespace(ctx context.Context, runner gitRunner, projectRoot string, addIssue func(code, message string)) bool {
+func verifiedMainCheckoutRoot(cand, commonDir string) string {
+	if cand == "" || commonDir == "" {
+		return ""
+	}
+	cand = filepath.Clean(cand)
+	commonDir = filepath.Clean(commonDir)
+	if !filepath.IsAbs(cand) || local.CheckNoSymlinks(cand) != nil {
+		return ""
+	}
+	info, err := os.Lstat(cand)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(cand)
+	if err != nil || resolved != cand {
+		return ""
+	}
+	if cand == commonDir || isWithinDir(commonDir, cand) {
+		return ""
+	}
+	dotGit := filepath.Join(cand, ".git")
+	dotInfo, err := os.Lstat(dotGit)
+	if err != nil {
+		return ""
+	}
+	if dotInfo.IsDir() {
+		if dotGit == commonDir {
+			return cand
+		}
+		return ""
+	}
+	if !dotInfo.Mode().IsRegular() {
+		return ""
+	}
+	target, ok := local.ReadGitDirPointer(cand)
+	if !ok || local.CheckNoSymlinks(target) != nil {
+		return ""
+	}
+	evalTarget, err := filepath.EvalSymlinks(target)
+	if err != nil || filepath.Clean(evalTarget) != commonDir {
+		return ""
+	}
+	return cand
+}
+
+func isWithinDir(parent, target string) bool {
+	rel, err := filepath.Rel(parent, target)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func inspectWorktreeListAndNamespace(ctx context.Context, runner gitRunner, projectRoot, commonDir string, addIssue func(code, message string)) (string, bool) {
 	ok := true
-	if _, err := listWorktreesWith(ctx, runner, defaultGitTimeout, projectRoot); err != nil {
+	mainWT := ""
+	entries, err := listWorktreesWith(ctx, runner, defaultGitTimeout, projectRoot)
+	if err != nil {
 		ok = false
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			addIssue("git_check_timeout", "git repository inspection timed out")
 		} else {
 			addIssue("worktree_list_failed", "Git worktree metadata could not be inspected")
 		}
+	} else if len(entries) > 0 && !entries[0].bare && entries[0].path != "" {
+		mainWT = verifiedMainCheckoutRoot(entries[0].path, commonDir)
 	}
 	prefix := strings.TrimSuffix(store.RequestWorkspaceBranchPrefix, "/")
 	root, _, _ := strings.Cut(prefix, "/")
@@ -305,7 +361,7 @@ func inspectWorktreeListAndNamespace(ctx context.Context, runner gitRunner, proj
 		} else {
 			addIssue("branch_namespace_check_failed", "Git request branch namespace could not be inspected")
 		}
-		return ok
+		return mainWT, ok
 	}
 	blockedExact := map[string]bool{
 		"refs/heads/" + root:   true,
@@ -318,7 +374,7 @@ func inspectWorktreeListAndNamespace(ctx context.Context, runner gitRunner, proj
 			break
 		}
 	}
-	return ok
+	return mainWT, ok
 }
 
 func detectGitRefFormat(ctx context.Context, runner gitRunner, projectRoot string, addIssue func(code, message string)) (string, bool) {

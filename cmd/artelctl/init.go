@@ -39,8 +39,9 @@ agent adapters, models, research, or revmux commands.
 When --apply is given:
   - Without a running arteld: prepares and validates private ACP config and
     isolated private role HOME directories (preserving existing config/policies)
-    and prints status "prepared" plus the exact manual arteld start command.
-    It never starts arteld or guesses models/logins.
+    and prints status "prepared" plus the exact manual arteld start command when
+    a verified external arteld binary is available (or explains why it was
+    omitted). It never starts arteld or guesses models/logins.
   - With a running verified arteld: reuses the running daemon (never restarts
     it). Requires explicit --approve-attach to attach an unbound repository via
     POST /v1/projects/attach with verified Git identity/HEAD and pinned profile
@@ -49,11 +50,16 @@ When --apply is given:
     readiness without replacing bindings or creating duplicates.
 
 Exit codes:
-  0  Success (preview completed, offline config prepared, or live project ready)
-  1  Blocker, policy conflict, auth/discovery/API error, or failed apply
-  2  Invalid CLI arguments or missing explicit --approve-attach flag
-  3  Live project attached/configured but projects readiness returned ready=false
-     (full report written to stdout; stderr empty)`
+  Preview (default, without --apply):
+    0  Preview report rendered (inspect blockers and missing_inputs before apply)
+    1  Local probe or output rendering error
+    2  Invalid CLI arguments or options
+  Apply (--apply):
+    0  Offline config prepared, or live project attached/configured with ready=true
+    1  Blocker, policy conflict, auth/discovery/API/write error, or failed apply
+    2  Invalid CLI arguments, missing required input, or missing --approve-attach
+    3  Live project attached/configured with projects readiness ready=false
+       (full report written to stdout; stderr empty)`
 
 type initCLIOptions struct {
 	asJSON                bool
@@ -74,6 +80,8 @@ type initCLIOptions struct {
 	profilesDir           string
 	requestID             string
 	expectedHead          string
+	expectedRepoCommonDir string
+	expectedObjectFormat  string
 	coordinator           string
 	coordinatorModel      string
 	coordinatorLevel      string
@@ -342,6 +350,8 @@ func newInitFlagSet(opts *initCLIOptions) *flag.FlagSet {
 	fs.StringVar(&opts.profilesDir, "profiles-dir", "", "private parent directory for prepared isolated role HOMEs")
 	fs.StringVar(&opts.requestID, "request-id", "", "idempotency UUID for safe live attach retry")
 	fs.StringVar(&opts.expectedHead, "expected-head", "", "optional expected 40- or 64-hex Git HEAD commit SHA to pin during live attach")
+	fs.StringVar(&opts.expectedRepoCommonDir, "expected-repo-common-dir", "", "optional expected canonical Git common directory to pin during live attach")
+	fs.StringVar(&opts.expectedObjectFormat, "expected-object-format", "", "optional expected Git object format (sha1|sha256) to pin during live attach")
 	fs.StringVar(&opts.coordinator, "coordinator", "", "coordinator agent (codex|claude|agy|pi) or existing named profile")
 	fs.StringVar(&opts.coordinatorModel, "coordinator-model", "", "explicit model ID for a new offline coordinator profile (never guessed)")
 	fs.StringVar(&opts.coordinatorLevel, "coordinator-level", "", "optional reasoning level id=value for a new offline coordinator profile")
@@ -453,6 +463,7 @@ func validateInitEndpointAndPaths(opts initCLIOptions) error {
 		{"token-file", opts.tokenPath},
 		{"acp-config", opts.acpConfigPath},
 		{"profiles-dir", opts.profilesDir},
+		{"expected-repo-common-dir", opts.expectedRepoCommonDir},
 		{"artelctl", opts.artelctlBin},
 		{"arteld", opts.arteldBin},
 		{"codex-bin", opts.codexBin},
@@ -499,6 +510,9 @@ func validateInitPolicyOptions(opts initCLIOptions) error {
 	}
 	if opts.expectedHead != "" && !domain.ValidGitRevision(opts.expectedHead) {
 		return errors.New("--expected-head must be a 40- or 64-character lowercase hex revision")
+	}
+	if opts.expectedObjectFormat != "" && opts.expectedObjectFormat != "sha1" && opts.expectedObjectFormat != "sha256" {
+		return errors.New("--expected-object-format must be sha1 or sha256")
 	}
 	if !domain.ValidReviewMode(domain.ReviewMode(opts.reviewMode)) {
 		return errors.New("invalid --review-mode (expected coordinator or revmux)")
