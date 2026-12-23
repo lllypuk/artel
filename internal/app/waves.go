@@ -356,7 +356,7 @@ func (svc *WaveService) approveWaveWithLockedHeads(
 	if !svc.verifyWaveEnvStable(eval) {
 		return svc.replayReceiptOrError(ctx, m, waveConditionChangedConflict(eval.currentVersion))
 	}
-	guard := svc.buildWaveDecisionCommitGuard(eval)
+	eval.topology = make(waveTopology)
 	_, perTimeout := currentRepoInspector()
 	var res store.Result
 	err := worktree.WithLockedHeads(ctx, lockedHeadTargetsForWave(eval), perTimeout, func() error {
@@ -366,6 +366,7 @@ func (svc *WaveService) approveWaveWithLockedHeads(
 		if svc.testHookBeforeDecideWrite != nil {
 			svc.testHookBeforeDecideWrite(ctx)
 		}
+		guard := svc.buildWaveDecisionCommitGuard(eval)
 		var decErr error
 		res, decErr = svc.store.DecideWaveWithGuard(ctx, actor, waveID, m, in, guard)
 		return decErr
@@ -509,9 +510,15 @@ func (svc *WaveService) recheckWaveApprovalGitBeforeWrite(ctx context.Context, e
 		if err := recheckWaveProjectGitState(ctx, manager, perTimeout, p, eval); err != nil {
 			return err
 		}
+		if err := eval.refreshWaveBoundaries(ctx, p); err != nil {
+			return err
+		}
 		recheckedRepos[p.RootPath] = p.RepoCommonDir
 	}
 
+	if !eval.topology.rememberPeers(eval, recheckedRepos) {
+		return waveConditionChangedConflict(eval.currentVersion)
+	}
 	recheckProjects := slices.Clone(eval.version.Projects)
 	if err := applySharedRepoLimits(
 		ctx,
@@ -1349,6 +1356,9 @@ type waveProjectReadinessTarget struct {
 }
 
 func (svc *WaveService) verifyWaveEnvStable(eval waveEvaluationResult) bool {
+	if !eval.topology.stable() {
+		return false
+	}
 	if eval.snap == nil || !eval.snap.ACPLoaded || svc.readiness == nil {
 		return false
 	}
@@ -1439,6 +1449,7 @@ type waveEvaluationResult struct {
 	repoWork            []store.WaveRepoWorkEntry
 	projectHasReadyItem map[string]bool
 	gitIdentities       map[string]waveGitPathIdentity
+	topology            waveTopology
 	readinessTargets    map[string]waveProjectReadinessTarget
 	repoStateDigest     string
 }

@@ -3138,6 +3138,9 @@ func runWaveApprovalUnderApproveSemHold(
 }
 
 func TestWaveServiceApprovalRejectsCheckoutSwapSymlinkAndPointerDrift(t *testing.T) {
+	for _, change := range []string{"before-lock", "during-write", "peer", "open-workspace"} {
+		t.Run("topology-"+change, func(t *testing.T) { testWaveApprovalTopologyDrift(t, change) })
+	}
 	t.Run("same-sha-swap-during-b-eval-never-adopts-swapped-path", testWaveApprovalSameSHASwapDuringBEval)
 	t.Run("symlink-substitution-while-waiting-on-approveSem", testWaveApprovalSymlinkSubDuringApproveSem)
 	t.Run("same-sha-swap-while-waiting-on-sqlite-write-lock", testWaveApprovalSameSHASwapDuringSQLiteWait)
@@ -3686,4 +3689,64 @@ func testWaveApprovalReflogMetadataConditionallyChecked(t *testing.T) {
 	assertNoWaveDecisionRecorded(t, f.waveSvc, waveWithLog.Wave.ID)
 	assertNoLeakedReceipt(t, f.st, kFail, "/v1/waves/"+waveWithLog.Wave.ID+"/decisions")
 	assertSentinelUntouched(t, f.marker)
+}
+
+func testWaveApprovalTopologyDrift(t *testing.T, change string) {
+	t.Helper()
+	f := newWaveServiceFixture(t)
+	repos := makePrivateDir(t, t.TempDir(), "topology")
+	root, head := initCleanGitRepoDir(t, repos, "primary")
+	project := mustAttachWaveFixtureProject(t, f.attachSvc, "PRIMARY", root, 4)
+	peer := filepath.Join(repos, "peer")
+	staged := filepath.Join(repos, "staged")
+	if change == "peer" || change == "open-workspace" {
+		peer, _ = initCleanGitRepoDir(t, repos, "peer")
+		neighbor := registerUnboundWaveProject(t, f.st, "PEER", peer, domain.ReviewModeCoordinator)
+		if change == "open-workspace" {
+			mustCreateAttachRequest(t, f.st, neighbor.ID, "Outstanding work in the old checkout")
+			other, _ := initCleanGitRepoDir(t, repos, "other")
+			updateWaveProjectRow(t, f.st, neighbor.ID, func(p *domain.Project) { p.RootPath = other })
+			if _, err := f.rt.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Prepare before preview so the worktree registry itself stays unchanged
+		// during the swap. Only a check of the peer at its registered path can catch it.
+		runGitInDir(t, root, "worktree", "add", "--detach", staged, head)
+	}
+	created := mustCreateWaveReceipt(t, f.waveSvc, app.WaveSpecInput{
+		Title:    "Approval during topology change",
+		Projects: []app.WaveProjectInput{{Key: "PRIMARY", ProjectID: project.Project.ID}},
+		Items:    []app.WaveItemInput{{Key: "TASK", ProjectKey: "PRIMARY", Goal: "Work", ReviewRequired: true}},
+	})
+	if got := created.Version.Projects[0].SharedRepoGroupLimit; got != 4 {
+		t.Fatalf("initial shared limit = %d, want 4", got)
+	}
+	key := uuid.NewV4().String()
+	input := store.DecideWaveInput{
+		ExpectedVersion: 1, ExpectedDigest: created.Version.Digest, Decision: domain.WaveDecisionApproved,
+	}
+	mutate := func() {
+		if change == "peer" || change == "open-workspace" {
+			if err := os.Rename(peer, peer+"-original"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(staged, peer); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		nested := filepath.Join(f.cat.Profiles["coord"].Home, "nested")
+		runGitInDir(t, root, "worktree", "add", "--detach", nested, head)
+	}
+	if change == "before-lock" {
+		_, err := runWaveApprovalUnderApproveSemHold(t, f, created.Wave.ID, key, input, mutate)
+		assertWaveServiceConflictVersion(t, err, 1)
+	} else {
+		_, err := runWaveApprovalUnderSQLiteHold(t, f, created.Wave.ID, key, input, mutate)
+		assertWaveSQLiteGuardConflict(t, err, 1)
+	}
+	assertNoWaveDecisionRecorded(t, f.waveSvc, created.Wave.ID)
+	assertNoLeakedReceipt(t, f.st, key, "/v1/waves/"+created.Wave.ID+"/decisions")
+	assertNoWaveGitLockFiles(t, filepath.Join(root, ".git"))
 }

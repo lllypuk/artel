@@ -10,6 +10,7 @@
 
 ### Changed
 
+- New agy profiles created by `artelctl init` request Auto mode inside the sandbox. The daemon checks that agy accepted it before sending work.
 - On Linux, Artel runs one daemon per user. Local clients verify the daemon and the selected data directory before sending owner credentials.
 - Projects sharing a Git repository now share its concurrency limit across agent turns and reviews.
 
