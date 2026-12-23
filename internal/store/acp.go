@@ -583,6 +583,9 @@ func (s *Store) ClaimACPWithProfile(ctx context.Context, project string, profile
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if mismatch, err := bindingRootMismatchTx(ctx, tx, project); err != nil || mismatch {
+		return nil, err
+	}
 	now := s.acpNow()
 	a := ACPAssignment{ProjectID: project, Claim: uuid.NewV4().String(), ClaimedAt: now}
 	err = tx.QueryRowContext(ctx, `SELECT r.id,a.participant,q.workspace,a.session,a.profile_key,a.setup_missing_model_retries

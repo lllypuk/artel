@@ -400,7 +400,7 @@ func buildACPRuntimeSnapshot(
 	var servicedReviews, servicedCoordinators map[string]bool
 	if acpLoaded {
 		servicedReviews = ServicedReviewProjectsFromACP(cfg)
-		maps.Copy(servicedReviews, resolved.ArchivedReviews)
+		maps.Copy(servicedReviews, resolved.CatalogReviews)
 		servicedCoordinators = ServicedCoordinatorProjectsFromACP(cfg)
 		// These two maps are only for startup reconciliation, in both
 		// arteld and standalone workers. Claims use the verified cfg above.
@@ -420,7 +420,7 @@ func buildACPRuntimeSnapshot(
 		Resolved: acp.ResolvedConfig{
 			Config:          cfg,
 			BoundProjects:   maps.Clone(resolved.BoundProjects),
-			ArchivedReviews: maps.Clone(resolved.ArchivedReviews),
+			CatalogReviews:  maps.Clone(resolved.CatalogReviews),
 			PendingIdentity: maps.Clone(resolved.PendingIdentity),
 			BindingIssues:   acp.CloneBindingIssues(resolved.BindingIssues),
 		},

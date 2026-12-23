@@ -609,13 +609,7 @@ func (t *requestTx) mutate(in RequestInput) (any, error) {
 // Request creation also materializes approved epic items. Do this check
 // under the same write lock as queue insertion and the owner receipt.
 func (t *requestTx) checkNewRequestRoot(projectID string) error {
-	present, err := hasTable(t.ctx, t.tx, "project_acp_bindings")
-	if err != nil || !present {
-		return err
-	}
-	var mismatch bool
-	err = t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(SELECT 1 FROM project_acp_bindings b JOIN projects p ON p.id=b.project_id
- WHERE b.project_id=? AND p.root_path<>b.canonical_root)`, projectID).Scan(&mismatch)
+	mismatch, err := bindingRootMismatchTx(t.ctx, t.tx, projectID)
 	if err != nil {
 		return err
 	}

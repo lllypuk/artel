@@ -1213,7 +1213,10 @@ func (w *ACPWorkers) dispatchBindingCurrent(ctx context.Context, snap *ACPRuntim
 	if !bound {
 		return true, nil
 	}
-	current, active, err := w.Database.ActiveProjectACPBinding(ctx, id)
+	current, active, err := w.Database.DispatchProjectACPBinding(ctx, id, expected.CanonicalRoot)
+	if errors.Is(err, store.ErrACPNoLongerReady) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}

@@ -229,9 +229,9 @@ type BindingIssue struct {
 // static --acp-config projects with durable SQLite bindings checked against
 // the loaded trusted profile catalog.
 type ResolvedConfig struct {
-	// ArchivedReviews preserves pending rounds only for startup reconciliation.
-	// These projects have no runnable binding or retry probe.
-	ArchivedReviews map[string]bool `json:"-"`
+	// CatalogReviews preserves pending rounds only for startup reconciliation.
+	// A matching reviewer alone never authorizes claims.
+	CatalogReviews map[string]bool `json:"-"`
 	// PendingIdentity holds catalog-verified bindings awaiting a live Git
 	// check. They retain their queued work but cannot authorize execution.
 	PendingIdentity map[string]domain.ProjectACPBinding `json:"-"`
@@ -269,18 +269,18 @@ func ResolveBindings(base Config, projects map[string]domain.Project, bindings [
 			}}
 			continue
 		}
-		if proj.Archived {
-			// A static duplicate must not claim work between unarchive
-			// and publication of the resulting configuration conflict.
-			delete(resolved.Config.Projects, b.ProjectID)
-			if b.Review != nil && b.CanonicalRoot == proj.RootPath {
-				if reviewer, ok := base.ReviewProfiles[b.Review.Name]; ok && reviewer.Version() == b.Review.Version {
-					if resolved.ArchivedReviews == nil {
-						resolved.ArchivedReviews = make(map[string]bool)
-					}
-					resolved.ArchivedReviews[b.ProjectID] = true
+		// A pending round must survive a paused registration. This marker
+		// does not activate a worker or authorize a claim.
+		if b.Review != nil {
+			if reviewer, ok := base.ReviewProfiles[b.Review.Name]; ok && reviewer.Version() == b.Review.Version {
+				if resolved.CatalogReviews == nil {
+					resolved.CatalogReviews = make(map[string]bool)
 				}
+				resolved.CatalogReviews[b.ProjectID] = true
 			}
+		}
+		if proj.Archived {
+			delete(resolved.Config.Projects, b.ProjectID)
 			continue
 		}
 		if _, hasStatic := base.Projects[b.ProjectID]; hasStatic {

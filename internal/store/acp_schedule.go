@@ -858,6 +858,9 @@ func listProjectCandidatesTx(
 	supportedBgKinds []string,
 	nowMS int64,
 ) ([]workCandidate, error) {
+	if mismatch, err := bindingRootMismatchTx(ctx, tx, projectID); err != nil || mismatch {
+		return nil, err
+	}
 	bgKindsJSON, err := json.Marshal(supportedBgKinds)
 	if err != nil {
 		return nil, err

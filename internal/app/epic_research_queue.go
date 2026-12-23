@@ -163,7 +163,10 @@ func (h *EpicResearchQueueHandler) verifyDurableResearchBinding(
 	claimed *store.ClaimedEpicResearch,
 	insp worktree.ProjectInspection,
 ) (bool, error) {
-	binding, bound, err := h.Database.ProjectACPBinding(ctx, claimed.ProjectID)
+	binding, bound, err := h.Database.DispatchProjectACPBinding(ctx, claimed.ProjectID, claimed.ProjectRoot)
+	if errors.Is(err, store.ErrACPNoLongerReady) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -286,13 +289,14 @@ func (h *EpicResearchQueueHandler) verifyLaunchPolicy(ctx context.Context, works
 	if reason != "" {
 		return errResearchRepositoryChanged
 	}
+	launch, err := h.checkResearchBinding(ctx, snap, claimed)
+	if err != nil || launch.binding != binding {
+		return errResearchPolicyChanged
+	}
+	// Read the registration last, after potentially blocking Git and policy checks.
 	if valid, err := h.verifyDurableResearchBinding(ctx, snap, claimed, insp); err != nil {
 		return err
 	} else if !valid {
-		return errResearchPolicyChanged
-	}
-	launch, err := h.checkResearchBinding(ctx, snap, claimed)
-	if err != nil || launch.binding != binding {
 		return errResearchPolicyChanged
 	}
 	return nil

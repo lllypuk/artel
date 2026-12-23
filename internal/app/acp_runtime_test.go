@@ -1597,7 +1597,7 @@ func researchFailedWithReason(s *store.Store, ctx context.Context, projID, goalI
 //   - DeadlineExceeded while reading ProjectACPBinding on one project fails only
 //     that turn locally with FailureTimeout without stopping healthy neighbors.
 //   - A stale durable binding (project root changed or archived without refresh)
-//     fails closed with FailureConfig and zero adapter launches.
+//     does not consume a turn or launch an adapter.
 //   - Research supervision is required for BOTH Native and Landlock modes, Landlock
 //     isolation is required ONLY for Landlock mode, and optional research failure
 //     never blocks ordinary ACP work on the same or neighboring projects.
@@ -1630,7 +1630,7 @@ func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t 
 
 	acpEventually(t, func() bool {
 		return turnClosedWithFailureKind(s, t.Context(), reqTimeout, acp.FailureTimeout) &&
-			turnClosedWithFailureKind(s, t.Context(), reqStale, acp.FailureConfig) &&
+
 			researchFailedWithReason(s, t.Context(), fx.projNative.ID, goalNativeSup.ID, "isolation_unavailable") &&
 			researchFailedWithReason(s, t.Context(), fx.projLandlock.ID, goalLandlockSup.ID, "isolation_unavailable")
 	})
@@ -1640,6 +1640,9 @@ func TestACPWorkersBindingReadTimeoutStaleBindingAndOptionalResearchIsolation(t 
 	case err := <-done:
 		t.Fatalf("binding timeout or research failure unexpectedly stopped ACPWorkers: %v", err)
 	default:
+	}
+	if turns, err := s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: reqStale}); err != nil || len(turns) != 0 {
+		t.Fatalf("issued a turn after root changed: %v %v", turns, err)
 	}
 	if fx.badAdapterCalls.Load() != 0 || fx.nativeResearchRan.Load() != 0 {
 		t.Fatalf("unexpected launches: adapter=%d nativeResearch=%d", fx.badAdapterCalls.Load(), fx.nativeResearchRan.Load())
@@ -3429,7 +3432,7 @@ func TestProjectReviewModeRequiresBoundReviewer(t *testing.T) {
 }
 
 func TestBoundProjectDispatchChanges(t *testing.T) {
-	for _, stage := range []string{"archived-review", "review", "agent", "prompt"} {
+	for _, stage := range []string{"archived-review", "moved-review", "review", "agent", "prompt"} {
 		t.Run(stage, func(t *testing.T) {
 			f := setup(t)
 			ctx := t.Context()
@@ -3480,6 +3483,13 @@ func TestBoundProjectDispatchChanges(t *testing.T) {
 			move := func() error {
 				_, err := app.New(f.s).Execute(ctx, uuid.NewV4().String(), "PATCH", "/v1/projects/"+p.ID, app.Command{Action: app.EditProject, ProjectID: p.ID, RootPath: &other, ExpectedVersion: p.Version})
 				return err
+			}
+			if stage == "moved-review" {
+				if err := move(); err != nil {
+					t.Fatal(err)
+				}
+				assertMovedReviewPaused(t, f.s, rt, p, req)
+				return
 			}
 			if stage == "prompt" {
 				a, err := f.s.ClaimACP(ctx, p.ID)
@@ -3557,5 +3567,82 @@ func assertRootChangeStopsDispatch(t *testing.T, w app.ACPWorkers, req string, r
 	acpEventually(t, func() bool { return launched.Load() || (changed.Load() && !claimed(t.Context())) })
 	if !changed.Load() || launched.Load() {
 		t.Fatal("dispatched against stale registered root")
+	}
+}
+
+func assertMovedReviewPaused(t *testing.T, s *store.Store, rt *app.ACPRuntime, p domain.Project, req string) {
+	t.Helper()
+	ctx := t.Context()
+	opts := store.ProjectWorkClaimOptions{MaxConcurrent: 1, ReviewMaxRounds: 1}
+	if w, err := s.ClaimProjectWork(ctx, p.ID, opts); err != nil || w != nil {
+		t.Fatalf("claimed pending round for moved project: %v %v", w, err)
+	}
+	if claim, err := s.ClaimReview(ctx, p.ID, 1); err != nil || claim != nil {
+		t.Fatalf("direct stale claim: %v %v", claim, err)
+	}
+	snap, err := rt.Refresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileUnservicedReviews(ctx, snap.ServicedReviews); err != nil {
+		t.Fatal(err)
+	}
+	reviews, err := s.ListRequestReviews(ctx, req)
+	if err != nil || len(reviews) != 1 || reviews[0].State != domain.RequestReviewPending {
+		t.Fatalf("pending round lost after restart: %v %v", reviews, err)
+	}
+	if _, err := app.New(s).Execute(ctx, uuid.NewV4().String(), "PATCH", "/v1/projects/"+p.ID, app.Command{Action: app.EditProject, ProjectID: p.ID, RootPath: &p.RootPath, ExpectedVersion: p.Version + 1}); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := s.ClaimProjectWork(ctx, p.ID, opts); err != nil || w == nil || w.Review == nil || w.Review.Review.ID != reviews[0].ID {
+		t.Fatalf("pending round not restored: %v %v", w, err)
+	}
+}
+
+func TestResearchRegistrationChangeBeforeLaunch(t *testing.T) {
+	for _, stage := range []string{"archive", "root"} {
+		t.Run(stage, func(t *testing.T) {
+			fx := setupBindingTimeoutAndResearchFixture(t)
+			fx.supervisionErr.Store(nil)
+			ctx := t.Context()
+			s, p := fx.f.s, fx.projNative
+			goal := enqueueBoundResearchForTest(t, s, fx.readiness, p, fx.shaNative)
+			proj := fx.rt.Snapshot().Resolved.Config.Projects[p.ID]
+			work, err := s.ClaimProjectWork(ctx, p.ID, store.ProjectWorkClaimOptions{MaxConcurrent: 1, IncludeResearch: true})
+			if err != nil || work == nil || work.Research == nil {
+				t.Fatalf("claim: %v %v", work, err)
+			}
+			instance, err := s.RequestInstance(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := app.NewEpicResearchQueueHandlerWithRuntime(s, fx.paths, instance, fx.rt)
+			edit := app.Command{Action: app.EditProject, ProjectID: p.ID, ExpectedVersion: p.Version}
+			if stage == "archive" {
+				edit.Archived = ptr(true)
+			} else {
+				edit.RootPath = ptr(t.TempDir())
+			}
+			// Third admission check is at launch, after isolated checkout setup.
+			checks := 0
+			handler.CheckAdmission = func() error {
+				checks++
+				if checks != 3 {
+					return nil
+				}
+				_, err := app.New(s).Execute(ctx, uuid.NewV4().String(), "PATCH", "/v1/projects/"+p.ID, edit)
+				return err
+			}
+			if err := handler.Run(ctx, proj, work.Research, nil, fx.workspaces); err != nil {
+				t.Fatal(err)
+			}
+			if checks < 3 || fx.nativeResearchRan.Load() != 0 {
+				t.Fatal("launched research after registration changed")
+			}
+			view, err := s.ReadEpicGoal(ctx, p.ID, goal.ID)
+			if err != nil || view.Research == nil || view.Research.State != domain.EpicResearchFailed {
+				t.Fatalf("left claim open: %v %v", view.Research, err)
+			}
+		})
 	}
 }

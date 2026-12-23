@@ -565,32 +565,54 @@ func (s *Store) CreateProjectACPBinding(ctx context.Context, m Mutation, binding
 	return res, tx.Commit()
 }
 
+// A stale worker snapshot must not consume queued work after a root
+// edit. Call inside the same transaction that creates or claims work.
+func bindingRootMismatchTx(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
+	present, err := hasTable(ctx, tx, "project_acp_bindings")
+	if err != nil || !present {
+		return false, err
+	}
+	var mismatch bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_acp_bindings b JOIN projects p ON p.id=b.project_id
+ WHERE b.project_id=? AND p.root_path<>b.canonical_root)`, id).Scan(&mismatch)
+	return mismatch, err
+}
+
 // ProjectACPBinding loads the durable ACP binding for projectID, if present.
 func (s *Store) ProjectACPBinding(ctx context.Context, projectID string) (domain.ProjectACPBinding, bool, error) {
-	return s.projectACPBinding(ctx, projectID, false)
+	return s.projectACPBinding(ctx, projectID, "")
 }
 
-// ActiveProjectACPBinding reads the binding and registration together at
-// dispatch. A stale snapshot cannot authorize a moved or archived project.
-func (s *Store) ActiveProjectACPBinding(ctx context.Context, projectID string) (domain.ProjectACPBinding, bool, error) {
-	return s.projectACPBinding(ctx, projectID, true)
+// DispatchProjectACPBinding checks the registration and reads its optional
+// binding together. A root change or archive invalidates an earlier claim,
+// even when no new runtime snapshot has been published.
+func (s *Store) DispatchProjectACPBinding(ctx context.Context, projectID, root string) (domain.ProjectACPBinding, bool, error) {
+	if root == "" {
+		return domain.ProjectACPBinding{}, false, ErrACPNoLongerReady
+	}
+	return s.projectACPBinding(ctx, projectID, root)
 }
 
-func (s *Store) projectACPBinding(ctx context.Context, projectID string, activeOnly bool) (domain.ProjectACPBinding, bool, error) {
+func (s *Store) projectACPBinding(ctx context.Context, projectID, root string) (domain.ProjectACPBinding, bool, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return domain.ProjectACPBinding{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if root != "" {
+		var active bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND archived=0 AND root_path=?)", projectID, root).Scan(&active); err != nil {
+			return domain.ProjectACPBinding{}, false, err
+		}
+		if !active {
+			return domain.ProjectACPBinding{}, false, ErrACPNoLongerReady
+		}
+	}
 	hasBindings, err := hasTable(ctx, tx, "project_acp_bindings")
 	if err != nil || !hasBindings {
 		return domain.ProjectACPBinding{}, false, err
 	}
-	query := selectProjectACPBindingColumns + " WHERE project_id=?"
-	if activeOnly {
-		query += " AND EXISTS (SELECT 1 FROM projects p WHERE p.id=project_acp_bindings.project_id AND p.archived=0 AND p.root_path=project_acp_bindings.canonical_root)"
-	}
-	row := tx.QueryRowContext(ctx, query, projectID)
+	row := tx.QueryRowContext(ctx, selectProjectACPBindingColumns+" WHERE project_id=?", projectID)
 	b, err := scanProjectACPBinding(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.ProjectACPBinding{}, false, tx.Commit()
