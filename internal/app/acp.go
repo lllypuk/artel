@@ -1230,7 +1230,7 @@ func (w *ACPWorkers) publishAssignmentGrant(ctx context.Context, snap *ACPRuntim
 	if current, err := w.dispatchBindingCurrent(ctx, snap, a.ProjectID); err != nil {
 		return "", nil, "", err
 	} else if !current {
-		return "", nil, "bound ACP project changed before credential publication", nil
+		return "", nil, "", store.ErrACPNoLongerReady
 	}
 	file := filepath.Join(w.grantDirectory(instance), a.Claim+".grant")
 	credential := NewClaimCredential(w.OwnerToken, instance, a.RequestID, a.Participant, a.Claim)
@@ -1268,7 +1268,10 @@ func (w *ACPWorkers) verifyBoundTurnProject(
 	if projErr != nil {
 		return mapTurnLookupError(ctx, lookupCtx, projErr, "ACP turn timed out during profile binding verification")
 	}
-	if !projFound || projRow.Archived || projRow.RootPath != binding.CanonicalRoot || projRow.RootPath != a.Workspace {
+	if projFound && (projRow.Archived || projRow.RootPath != binding.CanonicalRoot) {
+		return "", "", store.ErrACPNoLongerReady
+	}
+	if !projFound || projRow.RootPath != a.Workspace {
 		return changedMsg, acp.FailureConfig, nil
 	}
 	if binding.CanonicalRoot != a.Workspace || acp.VerifyRoleProfileBinding(a.Participant, p, binding) != nil {

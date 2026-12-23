@@ -785,3 +785,28 @@ func TestV23ToV24ACPClaudeAdapterMigration(t *testing.T) {
 		t.Fatal("v24 CHECK constraint unexpectedly accepted unsupported adapter")
 	}
 }
+
+func TestBindingMovedDuringCheckoutReleasesFailedSetup(t *testing.T) {
+	b := board(t)
+	ctx := t.Context()
+	root := t.TempDir()
+	updateStoreProjectRoot(t, b.Store, b.project, root)
+	bindStoreTestProject(t, b.Store, b.project, root, root+"/.git", 1)
+	r := b.create()
+	a, err := b.ClaimACP(ctx, b.project)
+	if err != nil || a == nil {
+		t.Fatalf("claim: %v %v", a, err)
+	}
+	updateStoreProjectRoot(t, b.Store, b.project, t.TempDir())
+	if err := b.FinishACP(ctx, a, "workspace changed"); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := b.ACPTurn(ctx, a.Claim)
+	if err != nil || turn.Blocked {
+		t.Fatalf("blocked during setup: %v %v", turn, err)
+	}
+	assertTurnStr(t, "outcome", turn.Outcome, "released", true)
+	assertTurnStr(t, "failure", turn.FailureKind, "no_longer_ready", true)
+	updateStoreProjectRoot(t, b.Store, b.project, root)
+	b.end(b.start(r, domain.Coordinator))
+}

@@ -3568,6 +3568,12 @@ func assertRootChangeStopsDispatch(t *testing.T, w app.ACPWorkers, req string, r
 	if !changed.Load() || launched.Load() {
 		t.Fatal("dispatched against stale registered root")
 	}
+	if !review {
+		turns, err := s.ListACPTurns(t.Context(), store.ACPTurnFilter{RequestID: req})
+		if err != nil || len(turns) != 1 || turns[0].Blocked || turns[0].Outcome == nil || *turns[0].Outcome != "released" {
+			t.Fatalf("stale claim not released: %v %v", turns, err)
+		}
+	}
 }
 
 func assertMovedReviewPaused(t *testing.T, s *store.Store, rt *app.ACPRuntime, p domain.Project, req string) {
