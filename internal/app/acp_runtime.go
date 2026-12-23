@@ -401,6 +401,14 @@ func buildACPRuntimeSnapshot(
 	if acpLoaded {
 		servicedReviews = ServicedReviewProjectsFromACP(cfg)
 		servicedCoordinators = ServicedCoordinatorProjectsFromACP(cfg)
+		// These two maps are only for startup reconciliation, in both
+		// arteld and standalone workers. Claims use the verified cfg above.
+		for id, binding := range resolved.PendingIdentity {
+			servicedCoordinators[id] = true
+			if binding.Review != nil {
+				servicedReviews[id] = true
+			}
+		}
 	}
 
 	return &ACPRuntimeSnapshot{
@@ -409,9 +417,10 @@ func buildACPRuntimeSnapshot(
 		ACPLoaded:         acpLoaded,
 		BaseConfig:        acp.CloneConfig(baseConfig),
 		Resolved: acp.ResolvedConfig{
-			Config:        cfg,
-			BoundProjects: maps.Clone(resolved.BoundProjects),
-			BindingIssues: acp.CloneBindingIssues(resolved.BindingIssues),
+			Config:          cfg,
+			BoundProjects:   maps.Clone(resolved.BoundProjects),
+			PendingIdentity: maps.Clone(resolved.PendingIdentity),
+			BindingIssues:   acp.CloneBindingIssues(resolved.BindingIssues),
 		},
 		ProjectLimits:        limits,
 		ProjectRoots:         projectRootsCopy,

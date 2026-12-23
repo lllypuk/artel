@@ -505,16 +505,23 @@ func requiresScript(configured, resolved string, bound bool) bool {
 // A bound interpreter can execute a file from the request checkout even
 // when the interpreter itself is trusted. Require an explicit entrypoint.
 func isScriptInterpreter(configured, resolved string) bool {
-	for _, path := range []string{configured, resolved} {
-		name := filepath.Base(path)
-		switch name {
-		case "sh", "bash", "dash", "zsh", "ksh", "fish", "ash", "bun":
-			return true
-		}
-		for _, prefix := range []string{"python", "pypy", "ruby", "perl", "lua", "php"} {
-			if suffix, ok := strings.CutPrefix(name, prefix); ok && strings.Trim(suffix, "0123456789.t") == "" {
+	return isInterpreterName(filepath.Base(configured)) || isInterpreterName(filepath.Base(resolved))
+}
+
+func isInterpreterName(name string) bool {
+	switch name {
+	case "sh", "bash", "dash", "zsh", "ksh", "fish", "ash", "bun", "mksh", "ksh93", "yash", "csh", "tcsh":
+		return true
+	}
+	for _, prefix := range []string{"python", "pypy", "ruby", "perl", "lua", "php"} {
+		if suffix, ok := strings.CutPrefix(name, prefix); ok {
+			if suffix == "" {
 				return true
 			}
+			if prefix == "python" {
+				suffix = strings.TrimSuffix(suffix, "t")
+			}
+			return suffix != "" && suffix[0] >= '0' && suffix[0] <= '9' && strings.Trim(suffix, "0123456789.") == ""
 		}
 	}
 	return false
@@ -729,22 +736,24 @@ func safeShebangArg(configured, resolved, arg string, bound bool) bool {
 	if isNodeExecutable(configured, resolved) {
 		return false
 	}
-	if !bound || !isScriptInterpreter(configured, resolved) {
+	if !bound {
 		return true
 	}
-	if arg == "--" {
-		return true
-	}
+	// Only the resolved interpreter can establish option semantics. An
+	// alias named after a supported interpreter is insufficient.
 	name := filepath.Base(resolved)
+	if !isInterpreterName(name) {
+		return false
+	}
 	if strings.HasPrefix(name, "python") || strings.HasPrefix(name, "pypy") {
 		switch arg {
-		case "-u", "-I", "-B", "-E", "-s", "-S", "-O", "-OO":
+		case "--", "-u", "-I", "-B", "-E", "-s", "-S", "-O", "-OO":
 			return true
 		}
 	}
 	switch name {
 	case "sh", "bash", "dash", "zsh", "ksh", "ash":
-		return arg == "-e" || arg == "-u" || arg == "-eu" || arg == "-ue"
+		return arg == "--" || arg == "-e" || arg == "-u" || arg == "-eu" || arg == "-ue"
 	}
 	return false
 }

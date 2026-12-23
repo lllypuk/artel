@@ -229,9 +229,12 @@ type BindingIssue struct {
 // static --acp-config projects with durable SQLite bindings checked against
 // the loaded trusted profile catalog.
 type ResolvedConfig struct {
-	Config        Config
-	BoundProjects map[string]domain.ProjectACPBinding
-	BindingIssues map[string][]BindingIssue
+	// PendingIdentity holds catalog-verified bindings awaiting a live Git
+	// check. They retain their queued work but cannot authorize execution.
+	PendingIdentity map[string]domain.ProjectACPBinding `json:"-"`
+	Config          Config
+	BoundProjects   map[string]domain.ProjectACPBinding
+	BindingIssues   map[string][]BindingIssue
 }
 
 // ResolveBindings verifies every durable binding against projects and base's

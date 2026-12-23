@@ -634,6 +634,13 @@ func TestBoundShebangRejectsAlternateInterpreterEntrypoints(t *testing.T) {
 	cli := writeLaunchFixtureFile(t, filepath.Join(ext, "cli"), "binary", 0o700)
 	target := writeLaunchFixtureFile(t, filepath.Join(root, "script.py"), "pass", 0o600)
 	env := requireSystemEnvBinary(t)
+	unknown := writeLaunchFixtureFile(t, filepath.Join(ext, "other-shell"), "binary", 0o700)
+	for _, arg := range []string{"entry.sh", "-u", "--"} {
+		shellScript := writeLaunchFixtureFile(t, filepath.Join(t.TempDir(), "script"), "#!"+unknown+" "+arg+"\n", 0o700)
+		if _, err := VerifyRoleLaunchWithBlockedPaths([]string{shellScript}, cli, root); err == nil {
+			t.Errorf("accepted argument %q for unknown interpreter", arg)
+		}
+	}
 	for _, arg := range []string{"script.py", target, "-c", "-m", "-"} {
 		launcher := writeLaunchFixtureFile(t, filepath.Join(t.TempDir(), "launcher"), "#!"+alias+" "+arg+"\n", 0o700)
 		for _, cmd := range [][]string{{launcher}, {env, "CODEX_PATH=" + launcher, cli}} {

@@ -3242,3 +3242,54 @@ func TestACPWorkersSlowCandidateDiscovery(t *testing.T) {
 		})
 	}
 }
+
+func TestACPStartupPreservesQueuesDuringBindingProbeTimeout(t *testing.T) {
+	f := setup(t)
+	cat := makeRuntimeTestCatalog(t)
+	paths := local.Paths{DataDir: filepath.Dir(f.path), TokenFile: filepath.Join(t.TempDir(), "owner.token")}
+	instance, err := f.s.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, sha := createBoundTestProject(t, f, "queued-during-restart")
+	setProjectReviewMode(t, f.s, p.ID, domain.ReviewModeRevmux)
+	bindProjectInStore(t, f.s, makeFullProjectBinding(p, filepath.Join(p.RootPath, ".git"), "sha1", cat, true, false, 1))
+	coordinatorOnly, _ := createBoundTestProject(t, f, "coordinator-no-review")
+	bindProjectInStore(t, f.s, makeFullProjectBinding(coordinatorOnly, filepath.Join(coordinatorOnly.RootPath, ".git"), "sha1", cat, false, false, 1))
+	rt, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := app.NewRequestWorkspacesWithRuntime(f.s, paths.DataDir, rt)
+	req, card, head := prepareRequestForManualReviewOnProject(t, f, ws, p)
+	queueManualRevmuxReview(t, f.s, req, card, head)
+	goal := enqueueTestResearch(t, f.s, p, sha)
+	t.Cleanup(app.SetRepoIdentityInspectorForTest(func(context.Context, string) (worktree.RepoIdentity, error) {
+		return worktree.RepoIdentity{}, context.DeadlineExceeded
+	}, 100*time.Millisecond))
+	restarted, err := app.NewACPRuntime(t.Context(), f.s, paths, instance, true, cat.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := restarted.Snapshot()
+	if len(snap.Resolved.Config.Projects) != 0 || snap.ServicedReviews[coordinatorOnly.ID] {
+		t.Fatal("unverified binding became eligible or gained a review role")
+	}
+	if err = f.s.RecoverACP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.s.ReconcileUnservicedReviews(t.Context(), snap.ServicedReviews); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.s.ReconcileUnservicedEpicResearch(t.Context(), snap.ServicedCoordinators); err != nil {
+		t.Fatal(err)
+	}
+	reviews, err := f.s.ListRequestReviews(t.Context(), req)
+	if err != nil || len(reviews) != 1 || reviews[0].State != domain.RequestReviewPending {
+		t.Errorf("startup lost pending review: %+v %v", reviews, err)
+	}
+	view, err := f.s.ReadEpicGoal(t.Context(), p.ID, goal.ID)
+	if err != nil || view.Research == nil || view.Research.State != domain.EpicResearchQueued {
+		t.Errorf("startup lost queued research: %+v %v", view.Research, err)
+	}
+}

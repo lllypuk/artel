@@ -178,6 +178,10 @@ func verifyBoundRepoIdentities(
 	for id, b := range boundCopy {
 		res := inspected[b.CanonicalRoot]
 		if res.err != nil {
+			if resolved.PendingIdentity == nil {
+				resolved.PendingIdentity = make(map[string]domain.ProjectACPBinding)
+			}
+			resolved.PendingIdentity[id] = b
 			delete(resolved.Config.Projects, id)
 			delete(resolved.BoundProjects, id)
 			resolved.BindingIssues[id] = append(resolved.BindingIssues[id], acp.BindingIssue{

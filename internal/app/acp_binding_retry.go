@@ -12,11 +12,9 @@ import (
 // Only identity lookup failures are retried. Policy, root and identity
 // mismatches still require an explicit change. No polling of healthy projects.
 func unavailableBindingRoots(snap *ACPRuntimeSnapshot) map[string]string {
-	roots := make(map[string]string)
-	for id, issues := range snap.Resolved.BindingIssues {
-		if len(issues) == 1 && issues[0].Code == acp.BindingIssueRepoIdentityUnavailable && snap.ProjectRoots[id] != "" {
-			roots[id] = snap.ProjectRoots[id]
-		}
+	roots := make(map[string]string, len(snap.Resolved.PendingIdentity))
+	for id, b := range snap.Resolved.PendingIdentity {
+		roots[id] = b.CanonicalRoot
 	}
 	return roots
 }
@@ -92,6 +90,7 @@ func (r *ACPRuntime) recoverAvailableBindings(ctx context.Context, generation ui
 	next := *prev
 	next.Resolved.Config.Projects = maps.Clone(prev.Resolved.Config.Projects)
 	next.Resolved.BoundProjects = maps.Clone(prev.Resolved.BoundProjects)
+	next.Resolved.PendingIdentity = maps.Clone(prev.Resolved.PendingIdentity)
 	next.Resolved.BindingIssues = maps.Clone(prev.Resolved.BindingIssues)
 	next.ProjectRepoDirs = maps.Clone(prev.ProjectRepoDirs)
 	next.WorkspaceRepoDirs = maps.Clone(prev.WorkspaceRepoDirs)
@@ -130,6 +129,7 @@ func (r *ACPRuntime) restoreVerifiedBindings(ctx context.Context, next *ACPRunti
 		next.Resolved.Config.Projects[id] = proj
 		next.Resolved.BoundProjects[id] = binding
 		delete(next.Resolved.BindingIssues, id)
+		delete(next.Resolved.PendingIdentity, id)
 		next.ProjectRepoDirs[id] = repo.CommonDir
 		next.WorkspaceRepoDirs[path] = repo.CommonDir
 		restored = true
