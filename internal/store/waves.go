@@ -470,6 +470,16 @@ func validateDecideWaveInput(actor string, in DecideWaveInput) error {
 	return nil
 }
 
+func countAuthorizedWaveItems(items []domain.WaveAuthorizedItem) int {
+	count := 0
+	for _, item := range items {
+		if item.Scope == domain.WaveAuthAdmit || item.Scope == domain.WaveAuthKeepExisting {
+			count++
+		}
+	}
+	return count
+}
+
 func persistWaveDecisionTx(ctx context.Context, tx *sql.Tx, wave domain.Wave, dec domain.WaveDecision) ([]byte, error) {
 	rawDec, err := json.Marshal(dec)
 	if err != nil {
@@ -491,7 +501,7 @@ func persistWaveDecisionTx(ctx context.Context, tx *sql.Tx, wave domain.Wave, de
 	if err := insertWaveEventTx(ctx, tx, dec.WaveID, dec.WaveVersion, dec.ID, domain.WaveEventDecided, dec.Actor, dec.CreatedAt, map[string]any{
 		"decision":       dec.Decision,
 		"version_digest": dec.VersionDigest,
-		"authorized":     len(dec.AuthorizedItems),
+		"authorized":     countAuthorizedWaveItems(dec.AuthorizedItems),
 	}); err != nil {
 		return nil, err
 	}

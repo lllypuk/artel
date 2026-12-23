@@ -539,6 +539,11 @@ func assertConcurrentDialogApprovalRaceAndReplay(t *testing.T, s *Store, created
 	if decisions != 1 || events != 2 {
 		t.Fatalf("replay altered history counts: decisions=%d events=%d", decisions, events)
 	}
+	view, err := s.GetWaveView(t.Context(), waveID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWaveDecisionEventAuthorized(t, view.Events, map[int64]int{1: 1})
 	assertNoAutonomousQueueSideEffects(t, s)
 }
 
@@ -638,6 +643,28 @@ func assertWaveReopenedDurability(t *testing.T, path, waveID string) {
 	if len(view.Versions) != 2 || len(view.Decisions) != 2 || len(view.Events) != 4 {
 		t.Fatalf("unexpected history counts after reopen: versions=%d decisions=%d events=%d",
 			len(view.Versions), len(view.Decisions), len(view.Events))
+	}
+	assertWaveDecisionEventAuthorized(t, view.Events, map[int64]int{1: 1, 2: 2})
+}
+
+func assertWaveDecisionEventAuthorized(t *testing.T, events []domain.WaveEvent, wantByVersion map[int64]int) {
+	t.Helper()
+	got := map[int64]int{}
+	for _, ev := range events {
+		if ev.Action != domain.WaveEventDecided {
+			continue
+		}
+		if _, dup := got[ev.WaveVersion]; dup {
+			t.Fatalf("duplicate %s event for wave_version=%d", domain.WaveEventDecided, ev.WaveVersion)
+		}
+		raw, ok := ev.Detail["authorized"].(float64)
+		if !ok {
+			t.Fatalf("missing numeric detail.authorized in %s event for wave_version=%d: %+v", domain.WaveEventDecided, ev.WaveVersion, ev.Detail)
+		}
+		got[ev.WaveVersion] = int(raw)
+	}
+	if !reflect.DeepEqual(got, wantByVersion) {
+		t.Fatalf("unexpected %s detail.authorized by version: got=%v want=%v", domain.WaveEventDecided, got, wantByVersion)
 	}
 }
 
