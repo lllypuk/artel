@@ -340,7 +340,7 @@ Current boundaries and limitations:
 - **No in-place rebind or implicit queue wakeup:** statically configured projects and already-bound projects cannot be rebound via `attach`; attaching an existing unbound project is rejected if it has open requests, pending/active assignments, reviews, or background operations (finished `done`/`closed_external` history is permitted and is never woken).
 - **Shared limits and optional research:** per-project and shared-Git-database concurrency limits (including linked worktrees) apply jointly across ACP turns, `revmux` reviews, and background research. Research supervision is checked for both `native` and `landlock` modes, while Landlock isolation is required only for `landlock` mode; failure of optional research does not block ordinary ACP requests on the project.
 - **Live project updates:** `POST /v1/projects` and `PATCH /v1/projects/{id}` (`root_path` or `archived`) refresh the running daemon's immutable runtime snapshot without restart or global `RecoverACP`.
-- **Guided CLI setup (`artelctl init`):** `artelctl init` wraps read-only environment inspection, offline private config preparation, and live attachment (`POST /v1/projects/attach` + `GET /v1/projects/{id}/readiness`) without starting or restarting `arteld` (cross-project wave orchestration commands are not yet part of the CLI).
+- **Guided CLI setup (`artelctl init`):** `artelctl init` wraps read-only environment inspection, offline private config preparation, and live attachment (`POST /v1/projects/attach` + `GET /v1/projects/{id}/readiness`) without starting or restarting `arteld` (for read-only preview and owner approval of cross-project waves without starting admission yet, see [Cross-project wave preview and approval (`artelctl waves`)](#cross-project-wave-preview-and-approval-artelctl-waves)).
 
 #### Guided setup and attachment with `artelctl init`
 
@@ -379,6 +379,90 @@ Current boundaries and limitations:
    Exit codes:
    - **Preview (without `--apply`):** `0` when the report is rendered (callers must inspect `blockers` and `missing_inputs` in the output), `2` on invalid CLI flags.
    - **Apply (`--apply`):** `0` (prepared, or attached/configured and ready), `1` (blocker, policy conflict, discovery/auth/API error), `2` (invalid CLI flags, missing input, or missing `--approve-attach`), `3` (live project attached/configured with `readiness.ready=false`, full report on stdout and empty stderr).
+
+#### Cross-project wave preview and approval (`artelctl waves`)
+
+`artelctl waves` is an owner-only CLI (`--token-file`; agent grants are rejected with HTTP `401`) for evaluating cross-project wave specifications and recording atomic, versioned owner decisions without starting admission or launching agents. Output is machine-readable JSON by default (`--json` accepted); `preview`, `create`, `revise`, and `show` also support `--format json|text`.
+
+Every pre-decision composition response (`preview`, `create` under `version`, `revise`, and `show` at both top level and each `versions[]` entry) carries an `admission` object with `status: "not_started"`, `started: false`, `approval_warning`, and `status_notice`, and `--format text` displays the same warning and status alongside the evaluated projects (including `name`, `project_id` when attached, `repo_common_dir`, `head`, profile versions, review mode, limits, and delivery permissions) and items (including `epic_key`, `expected_base_revision`, `depends_on`, concrete `merge_conditions` revisions/item keys, permissions, limits, and blockers). Approving a wave version authorizes future admission and execution of the listed ready items and project attachments once the wave admission mechanism is enabled; until that mechanism exists, admission has not started and `decide` records only the owner's authorization, audit history, and receipt without attaching projects, enqueuing requests, or starting agents.
+
+**1. Prepare a minimal wave specification for an attached project, preview, persist v1, and inspect before deciding:**
+
+Resolve the attached project's UUID (`$PROJECT`) with `artelctl projects list --root "$REPO"` and write a wave specification file (`WAVE_SPEC="$ARTEL_TMP/wave-v1.json"`). For an already-attached project, the minimal valid JSON requires `title`, a `projects` entry with `key` and `project_id`, and an `items` entry with `key`, `project_key`, and `goal` (to inspect trusted catalog profile versions when specifying new attachments, run `"$ARTELCTL" projects profiles --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"`):
+
+```sh
+PROJECT=$("$ARTELCTL" projects list --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --root "$REPO" | jq -er '.items[0].id')
+WAVE_SPEC="$ARTEL_TMP/wave-v1.json"
+jq -n --arg project "$PROJECT" '{
+  title: "Pilot wave 1",
+  projects: [{key: "APP", project_id: $project}],
+  items: [{key: "APP-1", project_key: "APP", goal: "Prepare release checklist"}]
+}' > "$WAVE_SPEC"
+
+# Read-only preview (version 0, not persisted):
+"$ARTELCTL" waves preview --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --file "$WAVE_SPEC" --format text
+
+# Persist immutable v1 (save CREATE_UUID to recover safely if the response is lost):
+CREATE_UUID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+WAVE_JSON=$("$ARTELCTL" waves create --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --file "$WAVE_SPEC" --request-id "$CREATE_UUID")
+WAVE_ID=$(printf '%s\n' "$WAVE_JSON" | jq -r .wave.id)
+WAVE_DIGEST=$(printf '%s\n' "$WAVE_JSON" | jq -r .version.digest)
+
+# Inspect persisted v1 (and optionally list waves), then STOP and review the shown
+# projects, items, blockers, version, digest, approval_warning, and status_notice:
+"$ARTELCTL" waves show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --wave "$WAVE_ID" --format text
+"$ARTELCTL" waves list --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+```
+
+**2. Record the owner's explicit decision on the reviewed v1 (separate step after human review):**
+
+Only after reviewing the persisted v1 composition, `WAVE_DIGEST`, `approval_warning`, and `status_notice`, choose an explicit decision (`approved`, `rejected`, or `cancelled`) and submit it with a fresh `DECIDE_UUID`:
+
+```sh
+# Replace CHOOSE_DECISION with approved, rejected, or cancelled after reviewing v1:
+DECISION=CHOOSE_DECISION
+DECIDE_UUID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+"$ARTELCTL" waves decide --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --wave "$WAVE_ID" --expected-version 1 --expected-digest "$WAVE_DIGEST" \
+  --decision "$DECISION" --comment "Owner decision on reviewed v1" --request-id "$DECIDE_UUID"
+```
+
+**Alternative before deciding — revise v1 into v2 and review the new digest:**
+
+If you need to adjust the specification before approving v1 (or to supersede v1 with a new immutable version), write an updated specification file (`WAVE_SPEC_V2="$ARTEL_TMP/wave-v2.json"`), append v2 with its own `REVISE_UUID`, inspect v2 and its own `WAVE_V2_DIGEST`, and then record a fresh human decision on version `2`:
+
+```sh
+WAVE_SPEC_V2="$ARTEL_TMP/wave-v2.json"
+jq '.items[0].goal = "Prepare release checklist and verify rollback notes"' "$WAVE_SPEC" > "$WAVE_SPEC_V2"
+
+REVISE_UUID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+V2_JSON=$("$ARTELCTL" waves revise --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --wave "$WAVE_ID" --expected-version 1 --file "$WAVE_SPEC_V2" --request-id "$REVISE_UUID")
+WAVE_V2_DIGEST=$(printf '%s\n' "$V2_JSON" | jq -r .digest)
+
+# Review persisted v2 and its diff/conditions before deciding:
+"$ARTELCTL" waves show --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --wave "$WAVE_ID" --format text
+```
+
+After reviewing v2, record the owner's explicit decision against `--expected-version 2 --expected-digest "$WAVE_V2_DIGEST"` using a fresh `DECIDE_V2_UUID` (revising to v2 makes v1 stale, so deciding v1 is rejected with HTTP `409`):
+
+```sh
+DECISION_V2=CHOOSE_DECISION
+DECIDE_V2_UUID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+"$ARTELCTL" waves decide --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --wave "$WAVE_ID" --expected-version 2 --expected-digest "$WAVE_V2_DIGEST" \
+  --decision "$DECISION_V2" --comment "Owner decision on reviewed v2" --request-id "$DECIDE_V2_UUID"
+```
+
+Boundaries and invariants:
+- **Mandatory persisted version and digest pinning:** `waves preview` is read-only (version `0`, not persisted); `waves decide` requires both `--expected-version` and the exact 64-character lowercase hex `--expected-digest` of a persisted wave version shown by `create`, `revise`, or `show` (never auto-fetched). Missing, empty, or malformed digests fail locally with exit `2`; mismatched digests or stale versions fail on the daemon (`HTTP 409`) without recording a decision.
+- **Freshness and receipt verification:** Fresh `approved` decisions re-verify live local conditions (Git `HEAD`, profile versions/fingerprints, boundaries, permissions, and shared-repository limits) without running agents, rejecting drift with `HTTP 409`. The CLI verifies that the returned decision receipt matches `--wave`, `--expected-version`, `--expected-digest`, and `--decision`.
+- **Safe idempotent replay:** After a lost response or HTTP `5xx` on `waves create` (where no wave UUID was returned), inspect `artelctl waves list` and repeat `waves create` with the exact original `--request-id "$CREATE_UUID"` and identical `--file "$WAVE_SPEC"`. After a lost response or HTTP `5xx` on `waves revise` or `waves decide`, inspect `artelctl waves show --wave "$WAVE_ID"` and repeat the command with the exact original `--request-id` and identical arguments. Reusing `--request-id` with modified payload is rejected (`HTTP 409`).
+- **Exit codes:** `0` on success, `1` on API, network, credential, authorization, or invalid-receipt error, and `2` on invalid CLI arguments or options.
 
 #### Pi as a coordinator or developer
 

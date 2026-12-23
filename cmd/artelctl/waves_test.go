@@ -1,0 +1,888 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"uuid"
+
+	"github.com/lllypuk/artel/internal/acp"
+	"github.com/lllypuk/artel/internal/api"
+	"github.com/lllypuk/artel/internal/app"
+	"github.com/lllypuk/artel/internal/domain"
+	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/localtest"
+	"github.com/lllypuk/artel/internal/store"
+)
+
+type wavesCLITestEnv struct {
+	endpoint  string
+	tokenFile string
+	token     string
+	instance  string
+	marker    string
+	handler   http.Handler
+}
+
+func newWavesCLITestEnv(t *testing.T) wavesCLITestEnv {
+	t.Helper()
+	home := canonicalProjectTempDir(t)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg-data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	paths, err := local.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	token, err := local.InitToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.Context(), filepath.Join(paths.DataDir, "artel.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	instance, err := st.RequestInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseDir := canonicalProjectTempDir(t)
+	marker := filepath.Join(baseDir, "waves-cli-sentinel.log")
+	binDir := filepath.Join(baseDir, "waves-cli-bins")
+	coordHome := filepath.Join(baseDir, "waves-cli-coord")
+	devHome := filepath.Join(baseDir, "waves-cli-dev")
+	revHome := filepath.Join(baseDir, "waves-cli-rev")
+	revCfg := filepath.Join(baseDir, "waves-cli-rev-cfg")
+	for _, dir := range []string{binDir, coordHome, devHome, revHome, revCfg} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	artelctlBin := writeProjectSentinel(t, binDir, "artelctl", marker)
+	adapterBin := writeProjectSentinel(t, binDir, "fake-acp", marker)
+	revmuxBin := writeProjectSentinel(t, binDir, "fake-revmux", marker)
+
+	cfg := acp.Config{
+		Artelctl:           artelctlBin,
+		TurnTimeoutSeconds: 120,
+		Profiles: map[string]acp.Profile{
+			"coord": {Command: []string{adapterBin}, Home: coordHome, Model: "gpt-5.4"},
+			"dev":   {Command: []string{adapterBin}, Home: devHome, Model: "gemini-neon"},
+		},
+		ReviewProfiles: map[string]acp.ReviewConfig{
+			"revmux-std": {
+				Binary:         revmuxBin,
+				ConfigDir:      revCfg,
+				Home:           revHome,
+				TimeoutSeconds: 60,
+				InitialProfile: "hybrid",
+				ConfirmProfile: "hybrid-final",
+				MaxRounds:      3,
+				CodexSandbox:   "read-only",
+			},
+		},
+	}
+	rt, err := app.NewACPRuntime(t.Context(), st, paths, instance, true, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readiness := app.NewProjectReadinessWithRuntime(st, paths, instance, rt)
+	attachSvc := app.NewProjectAttachmentService(st, rt, readiness, paths, instance, nil)
+	waveSvc := app.NewWaveService(st, attachSvc, readiness, nil)
+
+	apiHandler := api.New(t.Context(), st,
+		api.WithACPRuntime(rt),
+		api.WithProjectReadiness(readiness),
+		api.WithProjectAttachment(attachSvc),
+		api.WithWaves(waveSvc),
+	)
+	var protected http.Handler
+	server := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protected.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	protected = api.Protect(token, server.Listener.Addr().String(), apiHandler)
+	return wavesCLITestEnv{
+		endpoint:  server.URL,
+		tokenFile: paths.TokenFile,
+		token:     token,
+		instance:  instance,
+		marker:    marker,
+		handler:   apiHandler,
+	}
+}
+
+func runWavesCLI(args ...string) (int, string, string) {
+	var out, errOut bytes.Buffer
+	code := run(args, &out, &errOut)
+	return code, strings.TrimSpace(out.String()), strings.TrimSpace(errOut.String())
+}
+
+func assertCLIWaveAdmissionNotice(t *testing.T, label string, notice waveAdmissionNotice) {
+	t.Helper()
+	if notice.Status != waveAdmissionNotStarted || notice.Started {
+		t.Fatalf("%s: unexpected admission notice status=%q started=%v", label, notice.Status, notice.Started)
+	}
+	if !strings.Contains(strings.ToLower(notice.ApprovalWarning), "future admission") {
+		t.Fatalf("%s: missing approval_warning text: %q", label, notice.ApprovalWarning)
+	}
+	if !strings.Contains(strings.ToLower(notice.StatusNotice), "not started") {
+		t.Fatalf("%s: missing status_notice text: %q", label, notice.StatusNotice)
+	}
+}
+
+func assertCLIWaveAdmissionText(t *testing.T, label, text string) {
+	t.Helper()
+	lower := strings.ToLower(text)
+	for _, want := range []string{"admission: status=not_started started=false", "approval warning:", "future admission", "admission status:", "not started"} {
+		if !strings.Contains(lower, want) {
+			t.Fatalf("%s: text output missing %q:\n%s", label, want, text)
+		}
+	}
+}
+
+func assertCLIWaveTextDetails(t *testing.T, label, text, ffsHead, webHead string, expectDecideHint bool) {
+	t.Helper()
+	assertCLIWaveAdmissionText(t, label, text)
+	for _, want := range []string{
+		"name=FFS",
+		"name=WEB",
+		"repo_common_dir=",
+		"head=" + ffsHead,
+		"head=" + webHead,
+		"Epic key: item-epic-ffs",
+		"Epic key: item-epic-web",
+		"Expected base: " + ffsHead,
+		"Depends on: FFS-1",
+		"Merge condition: branch=main required_revisions=" + ffsHead + " required_item_keys=FFS-1 grants_merge_or_push=false",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("%s: text output missing %q:\n%s", label, want, text)
+		}
+	}
+	if strings.Contains(text, "--decision approved|") || strings.Contains(text, "--decision approved ") || strings.HasSuffix(text, "--decision approved") {
+		t.Fatalf("%s: unsafe copyable decide hint prefilled approved or shell pipe:\n%s", label, text)
+	}
+	if expectDecideHint {
+		for _, want := range []string{
+			"Allowed --decision values: approved, rejected, cancelled",
+			"--decision CHOOSE_DECISION",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("%s: text output missing safe decide hint %q:\n%s", label, want, text)
+			}
+		}
+	}
+}
+
+func TestWavesCLIFlowReplayAndErrorExitCodes(t *testing.T) {
+	env := newWavesCLITestEnv(t)
+	reposDir := canonicalProjectTempDir(t)
+	ffsRoot, ffsHead := newTempGitRepo(t, reposDir, "cli-wave-ffs")
+	webRoot, webHead := newTempGitRepo(t, reposDir, "cli-wave-web")
+
+	catalog := assertWavesCLIProfileCatalogAndVersioning(t, env, ffsRoot)
+	specDir := t.TempDir()
+	specV1Path := filepath.Join(specDir, "wave-v1.json")
+	specV1 := map[string]any{
+		"title":    "CLI Wave 1",
+		"epic_key": "cli-wave-1",
+		"projects": []map[string]any{
+			{
+				"key":                     "FFS",
+				"name":                    "FFS",
+				"root_path":               ffsRoot,
+				"review_mode":             "revmux",
+				"coordinator":             map[string]any{"name": "coord", "version": catalog["coord"]},
+				"developer":               map[string]any{"name": "dev", "version": catalog["dev"]},
+				"review":                  map[string]any{"name": "revmux-std", "version": catalog["revmux-std"]},
+				"max_concurrent_requests": 2,
+			},
+			{
+				"key":         "WEB",
+				"name":        "WEB",
+				"root_path":   webRoot,
+				"review_mode": "coordinator",
+				"coordinator": map[string]any{"name": "coord", "version": catalog["coord"]},
+				"developer":   map[string]any{"name": "dev", "version": catalog["dev"]},
+			},
+		},
+		"items": []map[string]any{
+			{
+				"key":                    "FFS-1",
+				"project_key":            "FFS",
+				"goal":                   "Implement FFS-1",
+				"epic_key":               "item-epic-ffs",
+				"expected_base_revision": ffsHead,
+				"review_required":        true,
+			},
+			{
+				"key":             "WEB-1",
+				"project_key":     "WEB",
+				"goal":            "Implement WEB-1",
+				"epic_key":        "item-epic-web",
+				"review_required": true,
+				"depends_on":      []string{"FFS-1"},
+				"merge_conditions": []map[string]any{
+					{
+						"target_branch":      "main",
+						"required_revisions": []string{ffsHead},
+						"required_item_keys": []string{"FFS-1"},
+					},
+				},
+			},
+		},
+	}
+	rawV1, err := json.Marshal(specV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specV1Path, rawV1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tamperedV1Path := filepath.Join(specDir, "wave-v1-tampered.json")
+	if err := os.WriteFile(tamperedV1Path, bytes.Replace(rawV1, []byte("CLI Wave 1"), []byte("CLI Wave Tampered"), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	assertWavesCLIHelpAndFlags(t, specV1Path)
+	previewDigest := assertWavesCLIPreview(t, env.endpoint, env.tokenFile, specV1Path, ffsHead, webHead)
+	created := assertWavesCLICreateListAndShow(t, env, specV1Path, tamperedV1Path, previewDigest, ffsHead, webHead)
+	assertWavesCLIDecideV1(t, env, created)
+	assertWavesCLIReviseRejectsInvalidPayloads(t, env.endpoint, env.tokenFile, specDir, ffsRoot, webRoot, created.Wave.ID)
+	v2 := assertWavesCLIReviseAndRetryHint(t, env, specDir, specV1Path, specV1, created, ffsHead, webHead)
+	assertWavesCLILostResponseReplayAndOwnerOnlyAuth(t, env, created.Wave.ID, v2)
+	assertWavesCLIZeroSideEffects(t, env)
+}
+
+func assertWavesCLIProfileCatalogAndVersioning(t *testing.T, env wavesCLITestEnv, ffsRoot string) map[string]string {
+	t.Helper()
+	code, out, errOut := runWavesCLI("projects", "profiles", "--endpoint", env.endpoint, "--token-file", env.tokenFile)
+	if code != 0 {
+		t.Fatalf("projects profiles failed: code=%d err=%q", code, errOut)
+	}
+	var cat app.ACPProfileCatalogResponse
+	if err := json.Unmarshal([]byte(out), &cat); err != nil {
+		t.Fatal(err)
+	}
+	versions := make(map[string]string)
+	for _, p := range cat.Profiles {
+		versions[p.Name] = p.Version
+	}
+	for _, p := range cat.ReviewProfiles {
+		versions[p.Name] = p.Version
+	}
+	for _, name := range []string{"coord", "dev", "revmux-std"} {
+		if !domain.ValidProfileVersion(versions[name]) {
+			t.Fatalf("missing valid catalog version for %s: %+v", name, versions)
+		}
+	}
+
+	// Pinning a wrong 64-hex profile version blocks the project in read-only preview.
+	spoofPath := filepath.Join(t.TempDir(), "spoof-profile.json")
+	spoofSpec, err := json.Marshal(map[string]any{
+		"title": "Spoofed profile version",
+		"projects": []map[string]any{
+			{
+				"key":         "FFS",
+				"name":        "FFS",
+				"root_path":   ffsRoot,
+				"review_mode": "coordinator",
+				"coordinator": map[string]any{"name": "coord", "version": strings.Repeat("0", 64)},
+				"developer":   map[string]any{"name": "dev", "version": versions["dev"]},
+			},
+		},
+		"items": []map[string]any{
+			{"key": "FFS-1", "project_key": "FFS", "goal": "Should be blocked", "review_required": false},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(spoofPath, spoofSpec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, spoofOut, errOut := runWavesCLI("waves", "preview", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--file", spoofPath)
+	if code != 0 {
+		t.Fatalf("spoofed profile preview failed: code=%d err=%q", code, errOut)
+	}
+	var spoofPreview waveVersionResponse
+	if err := json.Unmarshal([]byte(spoofOut), &spoofPreview); err != nil {
+		t.Fatal(err)
+	}
+	if spoofPreview.BlockedProjects != 1 || spoofPreview.ReadyItems != 0 {
+		t.Fatalf("expected mismatched profile version to block project: %+v", spoofPreview)
+	}
+	assertCLIWaveAdmissionNotice(t, "spoof preview", spoofPreview.Admission)
+	return versions
+}
+
+func assertWavesCLIHelpAndFlags(t *testing.T, specV1Path string) {
+	t.Helper()
+	if code, out, _ := runWavesCLI("--help"); code != 0 || !strings.Contains(out, "init --help") || !strings.Contains(out, "waves --help") {
+		t.Fatalf("top-level --help missing init or waves: code=%d out=%q", code, out)
+	}
+	if code, out, _ := runWavesCLI("init", "--help"); code != 0 || !strings.Contains(out, "--replay-only") {
+		t.Fatalf("init --help regressed: code=%d out=%q", code, out)
+	}
+	if code, out, _ := runWavesCLI("waves", "--help"); code != 0 ||
+		!strings.Contains(out, "--expected-digest HEX") ||
+		!strings.Contains(out, "not_started") ||
+		!strings.Contains(out, "--format json|text") {
+		t.Fatalf("waves --help missing required flags or admission notice: code=%d out=%q", code, out)
+	}
+	if code, out, _ := runWavesCLI("waves", "decide", "--help"); code != 0 ||
+		!strings.Contains(out, "--expected-digest") ||
+		!strings.Contains(out, "persisted create/revise/show") ||
+		!strings.Contains(strings.ToLower(out), "preview has version 0") ||
+		!strings.Contains(strings.ToLower(out), "future admission") {
+		t.Fatalf("waves decide --help missing persisted-version digest guidance or warning: code=%d out=%q", code, out)
+	}
+	if code, _, _ := runWavesCLI("waves", "create"); code != 2 {
+		t.Fatalf("expected exit 2 for missing --file, got %d", code)
+	}
+	if code, _, _ := runWavesCLI("waves", "preview", "--file", specV1Path, "--json", "--format", "text"); code != 2 {
+		t.Fatalf("expected exit 2 for conflicting --json and --format text, got %d", code)
+	}
+	if code, _, _ := runWavesCLI("waves", "decide", "--wave", "not-a-uuid", "--expected-version", "1", "--expected-digest", strings.Repeat("a", 64), "--decision", "approved"); code != 2 {
+		t.Fatalf("expected exit 2 for bad --wave UUID, got %d", code)
+	}
+}
+
+func assertWavesCLIPreview(t *testing.T, endpoint, tokenFile, specV1Path, ffsHead, webHead string) string {
+	t.Helper()
+	// JSON preview preserves admission notice fields.
+	code, out, errOut := runWavesCLI("waves", "preview", "--endpoint", endpoint, "--token-file", tokenFile, "--file", specV1Path, "--json")
+	if code != 0 {
+		t.Fatalf("waves preview failed: code=%d err=%q", code, errOut)
+	}
+	var preview waveVersionResponse
+	if err := json.Unmarshal([]byte(out), &preview); err != nil {
+		t.Fatalf("invalid preview JSON: %v", err)
+	}
+	if preview.ReadyItems != 1 || preview.BlockedItems != 1 {
+		t.Fatalf("unexpected preview counts: %+v", preview)
+	}
+	assertCLIWaveAdmissionNotice(t, "preview JSON", preview.Admission)
+
+	// Text preview shows pre-decision approval warning, admission not_started, digest, identity, conditions, and blockers.
+	code, textOut, errOut := runWavesCLI("waves", "preview", "--endpoint", endpoint, "--token-file", tokenFile, "--file", specV1Path, "--format", "text")
+	if code != 0 {
+		t.Fatalf("waves preview --format text failed: code=%d err=%q", code, errOut)
+	}
+	assertCLIWaveTextDetails(t, "preview text", textOut, ffsHead, webHead, false)
+	if !strings.Contains(textOut, preview.Digest) || !strings.Contains(textOut, "FFS-1") || !strings.Contains(textOut, "WEB-1") {
+		t.Fatalf("preview text missing digest or items:\n%s", textOut)
+	}
+	return preview.Digest
+}
+
+func assertWavesCLICreateListAndShow(t *testing.T, env wavesCLITestEnv, specV1Path, tamperedV1Path, previewDigest, ffsHead, webHead string) waveCreateResponse {
+	t.Helper()
+	reqID := uuid.NewV4().String()
+	code, createOut, errOut := runWavesCLI("waves", "create", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--file", specV1Path, "--request-id", reqID)
+	if code != 0 {
+		t.Fatalf("waves create failed: code=%d err=%q", code, errOut)
+	}
+	code, replayOut, errOut := runWavesCLI("waves", "create", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--file", specV1Path, "--request-id", reqID)
+	if code != 0 || replayOut != createOut {
+		t.Fatalf("waves create replay mismatch: code=%d err=%q", code, errOut)
+	}
+	if code, _, _ := runWavesCLI("waves", "create", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--file", tamperedV1Path, "--request-id", reqID); code != 1 {
+		t.Fatalf("expected exit 1 on modified create payload with same --request-id, got %d", code)
+	}
+
+	var created waveCreateResponse
+	if err := json.Unmarshal([]byte(createOut), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Version.Digest != previewDigest {
+		t.Fatalf("create digest=%s want preview digest=%s", created.Version.Digest, previewDigest)
+	}
+	assertCLIWaveAdmissionNotice(t, "create JSON", created.Version.Admission)
+
+	// Text format on create replay prints human-readable composition, admission notice, and safe decide hint.
+	code, createTextOut, errOut := runWavesCLI("waves", "create", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--file", specV1Path, "--request-id", reqID, "--format", "text")
+	if code != 0 {
+		t.Fatalf("waves create --format text failed: code=%d err=%q", code, errOut)
+	}
+	assertCLIWaveTextDetails(t, "create text", createTextOut, ffsHead, webHead, true)
+	if !strings.Contains(createTextOut, "--expected-digest "+created.Version.Digest) {
+		t.Fatalf("create text missing exact decide digest hint:\n%s", createTextOut)
+	}
+
+	code, listOut, errOut := runWavesCLI("waves", "list", "--endpoint", env.endpoint, "--token-file", env.tokenFile)
+	if code != 0 || !strings.Contains(listOut, created.Wave.ID) {
+		t.Fatalf("waves list failed: code=%d out=%q err=%q", code, listOut, errOut)
+	}
+	code, showOut, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--wave", created.Wave.ID)
+	if code != 0 {
+		t.Fatalf("waves show failed: code=%d err=%q", code, errOut)
+	}
+	var view waveViewResponse
+	if err := json.Unmarshal([]byte(showOut), &view); err != nil {
+		t.Fatal(err)
+	}
+	assertCLIWaveAdmissionNotice(t, "show JSON", view.Admission)
+	if len(view.Versions) != 1 {
+		t.Fatalf("expected 1 version in show, got %d", len(view.Versions))
+	}
+	assertCLIWaveAdmissionNotice(t, "show.versions[0] JSON", view.Versions[0].Admission)
+
+	code, showTextOut, errOut := runWavesCLI("waves", "show", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--wave", created.Wave.ID, "--format", "text")
+	if code != 0 {
+		t.Fatalf("waves show --format text failed: code=%d err=%q", code, errOut)
+	}
+	assertCLIWaveTextDetails(t, "show text", showTextOut, ffsHead, webHead, true)
+	if !strings.Contains(showTextOut, created.Version.Digest) {
+		t.Fatalf("show text missing digest:\n%s", showTextOut)
+	}
+	return created
+}
+
+func assertWavesCLIDecideV1(t *testing.T, env wavesCLITestEnv, created waveCreateResponse) {
+	t.Helper()
+	// Decide enforces mandatory --expected-digest locally (exit 2) and rejects foreign digest on server (exit 1).
+	if code, _, _ := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--decision", "approved"); code != 2 {
+		t.Fatalf("expected exit 2 when --expected-digest is omitted, got %d", code)
+	}
+	if code, _, _ := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--expected-digest", "", "--decision", "approved"); code != 2 {
+		t.Fatalf("expected exit 2 when --expected-digest is empty, got %d", code)
+	}
+	if code, _, _ := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--expected-digest", "not-hex", "--decision", "approved"); code != 2 {
+		t.Fatalf("expected exit 2 when --expected-digest is invalid hex, got %d", code)
+	}
+	foreignDigest := strings.Repeat("0", 64)
+	if foreignDigest == created.Version.Digest {
+		foreignDigest = strings.Repeat("f", 64)
+	}
+	if code, _, _ := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--expected-digest", foreignDigest, "--decision", "approved"); code != 1 {
+		t.Fatalf("expected exit 1 on foreign --expected-digest, got %d", code)
+	}
+
+	// Running the safe Next placeholder verbatim must fail locally with exit 2 without recording a decision.
+	if code, _, _ := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--expected-digest", created.Version.Digest,
+		"--decision", "CHOOSE_DECISION"); code != 2 {
+		t.Fatalf("expected exit 2 when --decision uses unreplaced placeholder, got %d", code)
+	}
+
+	// Exact decide + replay + modified payload rejection + duplicate decision conflict.
+	decideKey := uuid.NewV4().String()
+	code, decOut, errOut := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--expected-digest", created.Version.Digest,
+		"--decision", "approved", "--comment", "cli approval", "--request-id", decideKey)
+	if code != 0 || !strings.Contains(decOut, `"decision":"approved"`) {
+		t.Fatalf("waves decide failed: code=%d out=%q err=%q", code, decOut, errOut)
+	}
+	code, decReplayOut, errOut := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--expected-digest", created.Version.Digest,
+		"--decision", "approved", "--comment", "cli approval", "--request-id", decideKey)
+	if code != 0 || decReplayOut != decOut {
+		t.Fatalf("waves decide replay mismatch: code=%d err=%q", code, errOut)
+	}
+	if code, _, _ := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--expected-digest", created.Version.Digest,
+		"--decision", "rejected", "--comment", "cli approval", "--request-id", decideKey); code != 1 {
+		t.Fatalf("expected exit 1 on modified decide payload with same --request-id, got %d", code)
+	}
+	if code, _, _ := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--expected-digest", created.Version.Digest,
+		"--decision", "approved"); code != 1 {
+		t.Fatalf("expected exit 1 on duplicate wave decision, got %d", code)
+	}
+}
+
+func assertWavesCLIReviseRejectsInvalidPayloads(t *testing.T, endpoint, tokenFile, specDir, ffsRoot, webRoot, waveID string) {
+	t.Helper()
+	ffsJSON, _ := json.Marshal(ffsRoot)
+	webJSON, _ := json.Marshal(webRoot)
+	badSpecs := []struct {
+		name     string
+		wantCode int
+		raw      string
+	}{
+		{
+			name:     "duplicate review_required",
+			wantCode: 1,
+			raw:      `{"title":"Bad","projects":[{"key":"WEB","name":"WEB","root_path":` + string(webJSON) + `,"review_mode":"coordinator","coordinator":{"name":"coord"},"developer":{"name":"dev"}}],"items":[{"key":"WEB-1","project_key":"WEB","goal":"work","review_required":true,"review_required":false}]}`,
+		},
+		{
+			name:     "null review_required",
+			wantCode: 1,
+			raw:      `{"title":"Bad","projects":[{"key":"WEB","name":"WEB","root_path":` + string(webJSON) + `,"review_mode":"coordinator","coordinator":{"name":"coord"},"developer":{"name":"dev"}}],"items":[{"key":"WEB-1","project_key":"WEB","goal":"work","review_required":null}]}`,
+		},
+		{
+			name:     "empty coordinator version",
+			wantCode: 1,
+			raw:      `{"title":"Bad","projects":[{"key":"FFS","name":"FFS","root_path":` + string(ffsJSON) + `,"review_mode":"revmux","coordinator":{"name":"coord","version":""},"developer":{"name":"dev"},"review":{"name":"revmux-std"}}],"items":[{"key":"FFS-1","project_key":"FFS","goal":"work","review_required":true}]}`,
+		},
+		{
+			name:     "zero max_concurrent_requests",
+			wantCode: 1,
+			raw:      `{"title":"Bad","projects":[{"key":"FFS","name":"FFS","root_path":` + string(ffsJSON) + `,"review_mode":"revmux","max_concurrent_requests":0,"coordinator":{"name":"coord"},"developer":{"name":"dev"},"review":{"name":"revmux-std"}}],"items":[{"key":"FFS-1","project_key":"FFS","goal":"work","review_required":true}]}`,
+		},
+		{
+			name:     "empty expected_head",
+			wantCode: 1,
+			raw:      `{"title":"Bad","projects":[{"key":"FFS","name":"FFS","root_path":` + string(ffsJSON) + `,"review_mode":"revmux","expected_head":"","coordinator":{"name":"coord"},"developer":{"name":"dev"},"review":{"name":"revmux-std"}}],"items":[{"key":"FFS-1","project_key":"FFS","goal":"work","review_required":true}]}`,
+		},
+		{
+			name:     "expected_version in file",
+			wantCode: 2,
+			raw:      `{"expected_version":1,"title":"Bad","projects":[{"key":"FFS","name":"FFS","root_path":` + string(ffsJSON) + `,"review_mode":"revmux","coordinator":{"name":"coord"},"developer":{"name":"dev"},"review":{"name":"revmux-std"}}],"items":[{"key":"FFS-1","project_key":"FFS","goal":"work","review_required":true}]}`,
+		},
+	}
+	for i, tc := range badSpecs {
+		p := filepath.Join(specDir, "bad-revise-"+string(rune('a'+i))+".json")
+		if err := os.WriteFile(p, []byte(tc.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errOut := runWavesCLI("waves", "revise", "--endpoint", endpoint, "--token-file", tokenFile,
+			"--wave", waveID, "--expected-version", "1", "--file", p)
+		if code != tc.wantCode {
+			t.Fatalf("%s: expected exit %d, got %d (out=%q err=%q)", tc.name, tc.wantCode, code, out, errOut)
+		}
+	}
+	code, showOut, errOut := runWavesCLI("waves", "show", "--endpoint", endpoint, "--token-file", tokenFile, "--wave", waveID)
+	if code != 0 {
+		t.Fatalf("waves show after rejected revisions failed: code=%d err=%q", code, errOut)
+	}
+	var view waveViewResponse
+	if err := json.Unmarshal([]byte(showOut), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Wave.CurrentVersion != 1 || len(view.Versions) != 1 {
+		t.Fatalf("invalid revise persisted version into history: current=%d versions=%d", view.Wave.CurrentVersion, len(view.Versions))
+	}
+}
+
+func assertWavesCLIReviseAndRetryHint(
+	t *testing.T,
+	env wavesCLITestEnv,
+	specDir, specV1Path string,
+	specV1 map[string]any,
+	created waveCreateResponse,
+	ffsHead, webHead string,
+) waveVersionResponse {
+	t.Helper()
+	specV2Path := filepath.Join(specDir, "wave-v2.json")
+	specV1["projects"].([]map[string]any)[1]["review_mode"] = "revmux"
+	specV1["projects"].([]map[string]any)[1]["review"] = map[string]any{"name": "revmux-std"}
+	rawV2, _ := json.Marshal(specV1)
+	if err := os.WriteFile(specV2Path, rawV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reviseKey := uuid.NewV4().String()
+	code, revOut, errOut := runWavesCLI("waves", "revise", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--file", specV2Path, "--request-id", reviseKey)
+	if code != 0 {
+		t.Fatalf("waves revise failed: code=%d err=%q", code, errOut)
+	}
+	code, revReplayOut, errOut := runWavesCLI("waves", "revise", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--file", specV2Path, "--request-id", reviseKey)
+	if code != 0 || revReplayOut != revOut {
+		t.Fatalf("waves revise replay mismatch: code=%d err=%q", code, errOut)
+	}
+	code, revTextOut, errOut := runWavesCLI("waves", "revise", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--file", specV2Path, "--request-id", reviseKey, "--format", "text")
+	if code != 0 {
+		t.Fatalf("waves revise --format text failed: code=%d err=%q", code, errOut)
+	}
+	assertCLIWaveTextDetails(t, "revise text", revTextOut, ffsHead, webHead, true)
+	if !strings.Contains(revTextOut, "Diff from v1:") {
+		t.Fatalf("revise text missing diff summary:\n%s", revTextOut)
+	}
+	var v2 waveVersionResponse
+	if err := json.Unmarshal([]byte(revOut), &v2); err != nil {
+		t.Fatal(err)
+	}
+	if v2.Version != 2 || v2.UnchangedItems != 1 || v2.ChangedItems != 1 {
+		t.Fatalf("unexpected v2 CLI output: %+v", v2)
+	}
+	assertCLIWaveAdmissionNotice(t, "revise JSON", v2.Admission)
+
+	// Stale version v1 cannot be decided after v2 exists.
+	if code, _, _ := runWavesCLI("waves", "decide", "--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--wave", created.Wave.ID, "--expected-version", "1", "--expected-digest", created.Version.Digest, "--decision", "approved"); code != 1 {
+		t.Fatalf("expected exit 1 on stale version decision, got %d", code)
+	}
+
+	srv500 := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv500.Close()
+	retryKey := uuid.NewV4().String()
+	code, _, errOut = runWavesCLI("waves", "create", "--endpoint", srv500.URL, "--token-file", env.tokenFile, "--file", specV1Path, "--request-id", retryKey)
+	if code != 1 || !strings.Contains(errOut, "--request-id "+retryKey) {
+		t.Fatalf("expected exit 1 with retry hint, got code=%d err=%q", code, errOut)
+	}
+	return v2
+}
+
+func assertWavesCLILostResponseReplayAndOwnerOnlyAuth(t *testing.T, env wavesCLITestEnv, waveID string, v2 waveVersionResponse) {
+	t.Helper()
+	// Simulate a lost response after commit on POST /v1/waves/{id}/decisions:
+	// the first request commits on the real handler, then drops the response with 500;
+	// repeating the exact command with the same --request-id replays the committed receipt.
+	var dropped atomic.Bool
+	var proxyHandler http.Handler
+	dropProxy := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHandler.ServeHTTP(w, r)
+	}))
+	defer dropProxy.Close()
+	realProtected := api.Protect(env.token, dropProxy.Listener.Addr().String(), env.handler)
+	proxyHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/decisions") && dropped.CompareAndSwap(false, true) {
+			rec := httptest.NewRecorder()
+			realProtected.ServeHTTP(rec, r)
+			if rec.Code != http.StatusCreated {
+				t.Errorf("expected real decide commit 201 before dropping response, got %d", rec.Code)
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		realProtected.ServeHTTP(w, r)
+	})
+
+	decideKey := uuid.NewV4().String()
+	code, out, errOut := runWavesCLI("waves", "decide", "--endpoint", dropProxy.URL, "--token-file", env.tokenFile,
+		"--wave", waveID, "--expected-version", "2", "--expected-digest", v2.Digest,
+		"--decision", "approved", "--comment", "after lost response", "--request-id", decideKey)
+	if code != 1 || out != "" || !strings.Contains(errOut, "--request-id "+decideKey) {
+		t.Fatalf("lost response should exit 1 with retry hint: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, replayOut, errOut := runWavesCLI("waves", "decide", "--endpoint", dropProxy.URL, "--token-file", env.tokenFile,
+		"--wave", waveID, "--expected-version", "2", "--expected-digest", v2.Digest,
+		"--decision", "approved", "--comment", "after lost response", "--request-id", decideKey)
+	if code != 0 {
+		t.Fatalf("replay after lost response failed: code=%d err=%q", code, errOut)
+	}
+	var dec domain.WaveDecision
+	if err := json.Unmarshal([]byte(replayOut), &dec); err != nil {
+		t.Fatal(err)
+	}
+	if dec.WaveID != waveID || dec.WaveVersion != 2 || dec.VersionDigest != v2.Digest || dec.Decision != domain.WaveDecisionApproved {
+		t.Fatalf("unexpected replayed decision receipt: %+v", dec)
+	}
+
+	// Non-owner credentials (agent grant token) are rejected with exit 1.
+	badTokenDir := filepath.Join(canonicalProjectTempDir(t), "agent-cred")
+	if err := os.MkdirAll(badTokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	grant := app.NewRequestCredential(env.token, env.instance, uuid.NewV4().String(), domain.Coordinator)
+	badTokenFile := filepath.Join(badTokenDir, "agent.token")
+	if err := os.WriteFile(badTokenFile, []byte(grant.Token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := runWavesCLI("waves", "list", "--endpoint", env.endpoint, "--token-file", badTokenFile); code != 1 || !strings.Contains(errOut, "401") {
+		t.Fatalf("expected exit 1 (401) for non-owner token, got code=%d err=%q", code, errOut)
+	}
+}
+
+func assertWavesCLIZeroSideEffects(t *testing.T, env wavesCLITestEnv) {
+	t.Helper()
+	if _, err := os.Stat(env.marker); !os.IsNotExist(err) {
+		t.Fatalf("waves CLI executed sentinel: %v", err)
+	}
+	code, projOut, errOut := runWavesCLI("projects", "list", "--endpoint", env.endpoint, "--token-file", env.tokenFile)
+	if code != 0 || strings.TrimSpace(projOut) != `{"items":[]}` {
+		t.Fatalf("approving wave must not attach or create projects yet: code=%d out=%q err=%q", code, projOut, errOut)
+	}
+	code, snapOut, errOut := runWavesCLI("snapshot", "--json", "--endpoint", env.endpoint, "--token-file", env.tokenFile)
+	if code != 0 {
+		t.Fatalf("snapshot failed: code=%d err=%q", code, errOut)
+	}
+	var snap struct {
+		Projects []json.RawMessage `json:"projects"`
+		Tasks    []json.RawMessage `json:"tasks"`
+		Queues   []json.RawMessage `json:"queues"`
+	}
+	if err := json.Unmarshal([]byte(snapOut), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Projects) != 0 || len(snap.Tasks) != 0 || len(snap.Queues) != 0 {
+		t.Fatalf("approving wave must not create projects, tasks, or queues: %s", snapOut)
+	}
+	code, evOut, errOut := runWavesCLI("requests", "events", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--after", "0")
+	if code != 0 {
+		t.Fatalf("requests events failed: code=%d err=%q", code, errOut)
+	}
+	var evResp struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(evOut), &evResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(evResp.Items) != 0 {
+		t.Fatalf("approving wave must not emit request lifecycle events: %s", evOut)
+	}
+}
+
+func TestWavesCLIDecideReceiptValidation(t *testing.T) {
+	home := canonicalProjectTempDir(t)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "xdg-data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	paths, err := local.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := local.InitToken(paths.TokenFile); err != nil {
+		t.Fatal(err)
+	}
+
+	waveID := uuid.NewV4().String()
+	digest := strings.Repeat("a", 64)
+	otherDigest := strings.Repeat("b", 64)
+	baseReceipt := func() domain.WaveDecision {
+		return domain.WaveDecision{
+			ID:                    uuid.NewV4().String(),
+			WaveID:                waveID,
+			WaveVersion:           1,
+			VersionDigest:         digest,
+			Decision:              domain.WaveDecisionApproved,
+			Actor:                 domain.RequestOwner,
+			AuthorizedAttachments: []domain.WaveAuthorizedAttachment{},
+			AuthorizedItems:       []domain.WaveAuthorizedItem{},
+		}
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*domain.WaveDecision)
+	}{
+		{name: "wrong wave_id", mutate: func(d *domain.WaveDecision) { d.WaveID = uuid.NewV4().String() }},
+		{name: "wrong wave_version", mutate: func(d *domain.WaveDecision) { d.WaveVersion = 2 }},
+		{name: "wrong version_digest", mutate: func(d *domain.WaveDecision) { d.VersionDigest = otherDigest }},
+		{name: "wrong decision", mutate: func(d *domain.WaveDecision) { d.Decision = domain.WaveDecisionRejected }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := baseReceipt()
+			tc.mutate(&rec)
+			raw, err := json.Marshal(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write(raw)
+			}))
+			defer srv.Close()
+
+			reqKey := uuid.NewV4().String()
+			code, out, errOut := runWavesCLI("waves", "decide", "--endpoint", srv.URL, "--token-file", paths.TokenFile,
+				"--wave", waveID, "--expected-version", "1", "--expected-digest", digest,
+				"--decision", "approved", "--request-id", reqKey)
+			if code != 1 || out != "" || !strings.Contains(errOut, "--request-id "+reqKey) {
+				t.Fatalf("%s: expected exit 1 with retry hint, got code=%d out=%q err=%q", tc.name, code, out, errOut)
+			}
+		})
+	}
+
+	// Missing admission notice in preview response is rejected with exit 1.
+	t.Run("preview missing admission", func(t *testing.T) {
+		specPath := filepath.Join(t.TempDir(), "spec.json")
+		if err := os.WriteFile(specPath, []byte(`{"title":"x","projects":[],"items":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		badPreview, err := json.Marshal(domain.WaveVersion{
+			Version:   0,
+			Digest:    digest,
+			Title:     "x",
+			Projects:  []domain.WaveProjectSpec{},
+			Items:     []domain.WaveWorkItem{},
+			CreatedBy: domain.RequestOwner,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(badPreview)
+		}))
+		defer srv.Close()
+
+		code, out, errOut := runWavesCLI("waves", "preview", "--endpoint", srv.URL, "--token-file", paths.TokenFile, "--file", specPath)
+		if code != 1 || out != "" || !strings.Contains(errOut, "invalid wave preview response") {
+			t.Fatalf("expected exit 1 on missing admission notice, got code=%d out=%q err=%q", code, out, errOut)
+		}
+	})
+}
+
+func TestWavesCLITextExistingProjectMinimalSpec(t *testing.T) {
+	env := newWavesCLITestEnv(t)
+	reposDir := canonicalProjectTempDir(t)
+	appRoot, appHead := newTempGitRepo(t, reposDir, "cli-wave-existing-app")
+
+	code, attachOut, errOut := runWavesCLI("projects", "attach",
+		"--endpoint", env.endpoint, "--token-file", env.tokenFile,
+		"--name", "Existing App", "--root", appRoot, "--expected-head", appHead,
+		"--coordinator", "coord", "--developer", "dev", "--max-concurrent", "1")
+	if code != 0 {
+		t.Fatalf("projects attach failed: code=%d err=%q", code, errOut)
+	}
+	var attached domain.ProjectAttachmentReceipt
+	if err := json.Unmarshal([]byte(attachOut), &attached); err != nil {
+		t.Fatal(err)
+	}
+
+	specPath := filepath.Join(t.TempDir(), "minimal-existing.json")
+	rawSpec, err := json.Marshal(map[string]any{
+		"title": "Minimal existing project wave",
+		"projects": []map[string]any{
+			{"key": "APP", "project_id": attached.Project.ID},
+		},
+		"items": []map[string]any{
+			{"key": "APP-1", "project_key": "APP", "goal": "Prepare release checklist"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specPath, rawSpec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, textOut, errOut := runWavesCLI("waves", "preview", "--endpoint", env.endpoint, "--token-file", env.tokenFile, "--file", specPath, "--format", "text")
+	if code != 0 {
+		t.Fatalf("waves preview minimal existing failed: code=%d err=%q", code, errOut)
+	}
+	assertCLIWaveAdmissionText(t, "minimal existing preview text", textOut)
+	for _, want := range []string{
+		"name=Existing App",
+		"project_id=" + attached.Project.ID,
+		"kind=existing",
+		"head=" + appHead,
+		"APP-1",
+	} {
+		if !strings.Contains(textOut, want) {
+			t.Fatalf("minimal existing preview text missing %q:\n%s", want, textOut)
+		}
+	}
+}

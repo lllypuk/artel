@@ -51,7 +51,7 @@ class DocumentationTests(unittest.TestCase):
         return anchors
 
     def test_active_document_links_resolve(self):
-        for name in (*INSTRUCTIONS, "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
+        for name in (*INSTRUCTIONS, "CHANGELOG.md", "PRODUCT.md", "docs/README.md", "docs/roadmap.md",
                      "docs/metrics.md", "docs/plans/README.md", "docs/plans/completed/README.md",
                      "docs/screenshots/README.md", "docs/legacy-cleanup.md",
                      "docs/architecture/README.md", "tests/e2e/README.md",
@@ -94,9 +94,11 @@ class DocumentationTests(unittest.TestCase):
         skill_path = ROOT / "skills/artel/SKILL.md"
         text = skill_path.read_text()
         self.assertIn("artelctl init", text)
+        self.assertIn("artelctl waves", text)
+        self.assertIn("not_started", text)
         self.assertIn("v0.1.0", text)
         self.assertIn("SHA256SUMS", text)
-        for unavailable in ("artelctl waves", "waves callback-bind", "waves preview", "waves create", "waves decide", "ViewWaves"):
+        for unavailable in ("waves callback-bind", "waves admit", "waves start", "waves launch", "ViewWaves"):
             self.assertNotIn(unavailable, text)
 
     def test_documented_cli_examples_on_temporary_instance(self):
@@ -190,6 +192,12 @@ class DocumentationTests(unittest.TestCase):
                 self.assertEqual(init_help.returncode, 0, init_help.stderr)
                 self.assertIn("Usage: artelctl init [flags]", init_help.stdout)
                 self.assertIn("--approve-attach", init_help.stdout)
+                waves_help = subprocess.run([variables["ARTELCTL"], "waves", "--help"],
+                                            env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(waves_help.returncode, 0, waves_help.stderr)
+                self.assertIn("Usage: artelctl waves", waves_help.stdout)
+                self.assertIn("--expected-digest HEX", waves_help.stdout)
+                self.assertIn("not_started", waves_help.stdout)
                 preview_dir = root / "preview-empty"
                 preview_dir.mkdir(mode=0o700)
                 init_preview = subprocess.run(

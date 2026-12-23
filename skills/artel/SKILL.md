@@ -61,12 +61,14 @@ artelctl status --json
 
 ### Version and release compatibility facts
 
-- Public release **`v0.1.0`** does **not** include `artelctl init`, named ACP profile catalogs, or
-  live `projects attach`. If `v0.1.0` is already installed on the host, explain this limitation
-  explicitly and do not try to run `artelctl init` against `v0.1.0`.
+- Public release **`v0.1.0`** does **not** include `artelctl init`, named ACP profile catalogs,
+  live `projects attach`, or `waves`. If `v0.1.0` is already installed on the host, explain this
+  limitation explicitly and do not try to run `artelctl init` or `artelctl waves` against `v0.1.0`.
 - Current local builds from this repository report **`0.1.0-dev`** (`artelctl --version` →
   `artelctl 0.1.0-dev`) and include `init`, `projects profiles|attach|register|list|readiness`,
-  single-project `requests`, opt-in `callbacks`/`notifications`, and read-only `arteltui`.
+  owner-only `waves preview|create|revise|list|show|decide` (versioned wave approval without
+  starting admission yet), single-project `requests`, opt-in `callbacks`/`notifications`, and
+  read-only `arteltui`.
 - Check the actual published releases on `https://github.com/lllypuk/artel/releases` (and their
   `SHA256SUMS` asset) before recommending any download. Never guess a release tag or archive name.
 
@@ -371,6 +373,32 @@ blocks); `q` exits cleanly.
   ```sh
   artelctl requests watch --request <REQUEST_UUID> --until attention --cursor-file /private/dir/attention.json
   ```
+
+### Cross-project wave preview and approval (`artelctl waves`)
+
+Use owner-only `artelctl waves` (`preview`, `create`, `revise`, `list`, `show`, `decide`) to
+preview and record versioned owner decisions for cross-project waves:
+
+- `artelctl waves preview --file <SPEC.json>` (JSON or `--format text`) is strictly read-only
+  (version `0`, not persisted). To decide a wave, first persist it with `artelctl waves create` (or
+  append a new version with `artelctl waves revise`), inspect the persisted composition via
+  `artelctl waves show --wave <UUID>` (`--format text` or JSON), and show the owner the exact
+  persisted `version`, `digest`, evaluated projects/profile versions, items, conditions, blockers,
+  `admission.approval_warning`, and `admission.status_notice`.
+- Tell the owner explicitly before `decide` that `approved` authorizes future admission once the
+  wave admission mechanism is enabled, and that `admission.status` is currently `"not_started"`
+  (`started: false`): approving records owner authorization only and does not attach projects,
+  enqueue requests, or run agents yet.
+- `artelctl waves decide` always requires explicit `--expected-version` and `--expected-digest`
+  from the persisted version shown by `create`, `revise`, or `show` (never from `preview`, and
+  never auto-fetched or substituted).
+- Reconciling lost responses or HTTP `5xx`:
+  - After a lost `artelctl waves create` response (no wave UUID returned yet), inspect
+    `artelctl waves list` and replay `artelctl waves create` with the exact original `--request-id`
+    UUID and identical `--file`.
+  - After a lost `artelctl waves revise` or `artelctl waves decide` response, inspect
+    `artelctl waves show --wave <UUID>` and replay with the exact original `--request-id` UUID and
+    identical arguments.
 
 ## Workflow 4 — Second-Dialogue Re-entry, Callbacks & Recovery
 
