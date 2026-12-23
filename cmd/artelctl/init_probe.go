@@ -376,7 +376,7 @@ func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths,
 	if !out.GitRepository {
 		out.GitRoot = ""
 		if isBenignNonGitInspection(insp.Issues) && !hasAnyDotGitAncestor(absInput) {
-			return out, "", nil, true
+			return out, "", benignNonGitTargetRoots(opts, paths, inputPath, absInput), true
 		}
 		if isBenignNonGitInspection(insp.Issues) {
 			appendUniqueInitIssue(&out.Issues, "git_boundaries_unverified", "target directory or ancestor contains an unreadable or invalid .git entry; repository boundaries could not be verified")
@@ -386,6 +386,40 @@ func probeWorkspace(ctx context.Context, opts initCLIOptions, paths local.Paths,
 
 	repoRoots, boundariesReliable := probeWorkspaceRepoBoundaries(ctx, paths, inputPath, absInput, daemonExclWT, &out, insp)
 	return out, insp.MainWorktreeRoot, repoRoots, boundariesReliable
+}
+
+func benignNonGitTargetRoots(opts initCLIOptions, paths local.Paths, rawInput, absInput string) []string {
+	if absInput == "" {
+		return nil
+	}
+	if !opts.hasRoot && isAncestorOfUserOrDaemonRoot(absInput, paths) {
+		return nil
+	}
+	var extras []string
+	if rawInput != "" {
+		if rawAbs, err := filepath.Abs(rawInput); err == nil && rawAbs != "" && rawAbs != absInput {
+			extras = append(extras, rawAbs)
+		}
+	}
+	return app.RepositoryBoundaryRoots(absInput, "", extras...)
+}
+
+func isAncestorOfUserOrDaemonRoot(dir string, paths local.Paths) bool {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cleanHome := filepath.Clean(home)
+		if initPathWithin(dir, cleanHome) {
+			return true
+		}
+		if resolved, evalErr := filepath.EvalSymlinks(cleanHome); evalErr == nil && initPathWithin(dir, filepath.Clean(resolved)) {
+			return true
+		}
+	}
+	for _, p := range []string{paths.DataDir, paths.TokenFile} {
+		if p != "" && initPathWithin(dir, filepath.Clean(p)) {
+			return true
+		}
+	}
+	return false
 }
 
 func probeWorkspaceRepoBoundaries(

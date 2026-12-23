@@ -1998,3 +1998,894 @@ func assertRecoveredAttachedJSON(t *testing.T, label, raw, coordVer, devVer, res
 		t.Fatalf("[%s] recovered attached report must reflect authoritative team/research from receipt+readiness: %+v", label, rep.Team)
 	}
 }
+
+func TestInitNonGitExplicitRootBlocksHostileBinariesAndDestinations(t *testing.T) {
+	assertInitNonGitRootRejectsHostileToolsAndDestinations(t)
+	assertInitColdStartFromHomeStillWorks(t)
+}
+
+func assertInitNonGitRootRejectsHostileToolsAndDestinations(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, nil)
+	base := canonicalProjectTempDir(t)
+	extArtelDir := filepath.Join(base, "ext-artel")
+	nonGitDir := filepath.Join(base, "non-git-target")
+	nonGitBin := filepath.Join(nonGitDir, "bin")
+	for _, d := range []string{extArtelDir, nonGitBin} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	extArtelctl := writeProjectSentinel(t, extArtelDir, "artelctl", fx.marker)
+	extAgy := writeProjectSentinel(t, fx.binDir, "agy", fx.marker)
+	_ = extAgy
+	hostileArteld := writeProjectSentinel(t, nonGitBin, "arteld", fx.marker)
+	hostileArtelctl := writeProjectSentinel(t, nonGitBin, "artelctl", fx.marker)
+	hostileAgy := writeProjectSentinel(t, nonGitBin, "agy", fx.marker)
+	hostileRevmux := writeProjectSentinel(t, nonGitBin, "revmux", fx.marker)
+	t.Setenv("PATH", nonGitBin+string(os.PathListSeparator)+fx.binDir)
+
+	// 1. Explicit non-Git --root blocks hostile arteld/agy/revmux on PATH (no sibling arteld next to extArtelctl).
+	prev, _ := runInitWithArgsJSON(t, 0, "--json", "--root", nonGitDir, "--artelctl", extArtelctl)
+	if prev.Installation.ArteldOK || prev.Installation.ArteldPath != "" {
+		t.Fatalf("explicit non-Git --root must reject PATH arteld %s: inst=%+v", hostileArteld, prev.Installation)
+	}
+	if prev.Dependencies.RevmuxInstalled || prev.Dependencies.RevmuxPath != "" {
+		t.Fatalf("explicit non-Git --root must reject PATH revmux %s: deps=%+v", hostileRevmux, prev.Dependencies)
+	}
+	if agy := findInitAgent(prev.Agents, "agy"); agy == nil || agy.AdapterPath == hostileAgy || agy.ACPReady {
+		t.Fatalf("explicit non-Git --root must reject first-match PATH agy %s: %+v", hostileAgy, agy)
+	}
+	if next := strings.Join(prev.NextSteps, "\n"); strings.Contains(next, hostileArteld) || strings.Contains(next, "arteld --data-dir") {
+		t.Fatalf("non-Git --root preview next_steps must not recommend hostile or bare arteld:\n%s", next)
+	}
+
+	// 2. Explicit --arteld / --artelctl inside non-Git --root block preview and --apply with zero writes.
+	for _, override := range [][]string{
+		{"--artelctl", extArtelctl, "--arteld", hostileArteld},
+		{"--artelctl", hostileArtelctl, "--arteld", fx.arteld},
+	} {
+		args := append([]string{
+			"--root", nonGitDir, "--coordinator", "agy", "--developer", "agy",
+			"--coordinator-model", "m1", "--developer-model", "m1",
+		}, override...)
+		p, _ := runInitWithArgsJSON(t, 0, append([]string{"--json"}, args...)...)
+		if len(p.Blockers) == 0 {
+			t.Fatalf("override %v inside non-Git --root must block preview: %+v", override, p)
+		}
+		_, _ = runInitCLI(t, 1, append([]string{"--apply"}, args...)...)
+		assertPathsAbsent(t, fx.acpCfgPath)
+	}
+
+	// 3. Private destinations inside explicit non-Git --root block preview and --apply with zero writes.
+	assertInitNonGitDestinationsAndSymlinkBlocked(t, fx, base, nonGitDir, extArtelctl)
+
+	// 5. External tools and external private destinations on explicit non-Git --root still prepare cleanly.
+	appliedOK, _ := runInitWithArgsJSON(t, 0,
+		"--apply", "--json", "--root", nonGitDir,
+		"--artelctl", extArtelctl, "--arteld", fx.arteld,
+		"--agy-bin", filepath.Join(fx.binDir, "agy"),
+		"--coordinator", "agy", "--developer", "agy",
+		"--coordinator-model", "m1", "--developer-model", "m1",
+	)
+	if appliedOK.Status != "prepared" || appliedOK.Prepared == nil || !appliedOK.Prepared.ConfigValid {
+		t.Fatalf("external tools/destinations on explicit non-Git --root must prepare cleanly: %+v", appliedOK)
+	}
+	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func assertInitNonGitDestinationsAndSymlinkBlocked(t *testing.T, fx initTestFixture, base, nonGitDir, extArtelctl string) {
+	t.Helper()
+	for _, dest := range [][]string{
+		{"--acp-config", filepath.Join(nonGitDir, "acp.json")},
+		{"--profiles-dir", filepath.Join(nonGitDir, "profiles")},
+		{"--data-dir", filepath.Join(nonGitDir, "data")},
+		{"--token-file", filepath.Join(nonGitDir, "owner.token")},
+	} {
+		args := append([]string{
+			"--root", nonGitDir, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+			"--agy-bin", filepath.Join(fx.binDir, "agy"),
+			"--coordinator", "agy", "--developer", "agy",
+			"--coordinator-model", "m1", "--developer-model", "m1",
+		}, dest...)
+		p, _ := runInitWithArgsJSON(t, 0, append([]string{"--json"}, args...)...)
+		if !hasInitIssueCode(p.Blockers, "offline_destination_invalid") {
+			t.Fatalf("destination %v inside non-Git --root must block with offline_destination_invalid: %+v", dest, p.Blockers)
+		}
+		_, _ = runInitCLI(t, 1, append([]string{"--apply"}, args...)...)
+	}
+	assertPathsAbsent(t, filepath.Join(nonGitDir, "acp.json"), filepath.Join(nonGitDir, "profiles"), fx.acpCfgPath)
+
+	// 4. Symlinked --root pointing to nonGitDir and implicit cwd inside nonGitDir also reject hostileArteld.
+	linkNonGit := filepath.Join(base, "link-non-git")
+	if err := os.Symlink(nonGitDir, linkNonGit); err != nil {
+		t.Fatal(err)
+	}
+	prevLink, _ := runInitWithArgsJSON(t, 0, "--json", "--root", linkNonGit, "--artelctl", extArtelctl)
+	if prevLink.Installation.ArteldOK || prevLink.Installation.ArteldPath != "" {
+		t.Fatalf("symlinked non-Git --root must reject hostile arteld: %+v", prevLink.Installation)
+	}
+	t.Chdir(nonGitDir)
+	prevCWD, _ := runInitWithArgsJSON(t, 0, "--json", "--artelctl", extArtelctl)
+	if prevCWD.Installation.ArteldOK || prevCWD.Installation.ArteldPath != "" {
+		t.Fatalf("implicit cwd inside non-Git dir must reject hostile arteld: %+v", prevCWD.Installation)
+	}
+}
+
+func assertInitColdStartFromHomeStillWorks(t *testing.T) {
+	t.Helper()
+	base := canonicalProjectTempDir(t)
+	home := filepath.Join(base, "home")
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("ARTEL_REQUEST_CREDENTIAL_FILE", "")
+	marker := filepath.Join(base, "home-sentinel.log")
+	artelctlBin := writeProjectSentinel(t, localBin, "artelctl", marker)
+	arteldBin := writeProjectSentinel(t, localBin, "arteld", marker)
+	writeProjectSentinel(t, localBin, "agy", marker)
+	t.Setenv("PATH", localBin+string(os.PathListSeparator)+local.TrustedSystemPATH)
+	t.Chdir(home)
+
+	applied, _ := runInitWithArgsJSON(t, 0,
+		"--apply", "--json",
+		"--artelctl", artelctlBin, "--arteld", arteldBin,
+		"--coordinator", "agy", "--developer", "agy",
+		"--coordinator-model", "m1", "--developer-model", "m1",
+	)
+	if applied.Status != "prepared" || applied.Prepared == nil || !applied.Prepared.ConfigValid || applied.Prepared.ManualStartShell == "" {
+		t.Fatalf("clean cold start from cwd==$HOME without --root must succeed: %+v", applied)
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func TestInitOfflineCatalogUnselectedProfileOverlapRejected(t *testing.T) {
+	fx := newInitOfflineFixture(t, []string{"agy"})
+	base := canonicalProjectTempDir(t)
+	sepGitDir := filepath.Join(base, "unselected-sep-git")
+	mainRepo := filepath.Join(base, "unselected-main")
+	if err := os.MkdirAll(mainRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runCLIGit(t, mainRepo, "init", "--separate-git-dir="+sepGitDir, "-q")
+	runCLIGit(t, mainRepo, "-c", "user.name=Artel Test", "-c", "user.email=test@artel.local", "commit", "--allow-empty", "-q", "-m", "root")
+	linkedWT := filepath.Join(base, "unselected-linked-wt")
+	runCLIGit(t, mainRepo, "worktree", "add", "-q", "-b", "wt-unsel", linkedWT, "HEAD")
+
+	// Also add a normal managed worktree under <data-dir>.worktrees/<request-id> to prove no false positive when catalog is clean.
+	wtParent := filepath.Clean(fx.dataDir) + ".worktrees"
+	managedWT := filepath.Join(wtParent, uuid.NewV4().String())
+	if err := os.MkdirAll(wtParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runCLIGit(t, mainRepo, "worktree", "add", "-q", "-b", "req-managed", managedWT, "HEAD")
+
+	agyBin := filepath.Join(fx.binDir, "agy")
+	goodCoordHome := filepath.Join(fx.profiles, "good-coord-home")
+	goodDevHome := filepath.Join(fx.profiles, "good-dev-home")
+	for _, d := range []string{filepath.Dir(fx.acpCfgPath), goodCoordHome, goodDevHome} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeCatalogWithExtra := func(extraHome string, inStaticProj bool) []byte {
+		if err := os.MkdirAll(extraHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := acp.Config{
+			Artelctl:           fx.artelctl,
+			TurnTimeoutSeconds: 120,
+			Profiles: map[string]acp.Profile{
+				"good-coord": {Command: []string{agyBin}, Home: goodCoordHome, Model: "m1"},
+				"good-dev":   {Command: []string{agyBin}, Home: goodDevHome, Model: "m1"},
+			},
+		}
+		if inStaticProj {
+			cfg.Projects = map[string]acp.Project{
+				uuid.NewV4().String(): {
+					Coordinator: acp.Profile{Command: []string{agyBin}, Home: extraHome, Model: "m1"},
+					Developer:   acp.Profile{Command: []string{agyBin}, Home: goodDevHome, Model: "m1"},
+				},
+			}
+		} else {
+			cfg.Profiles["unselected-bad"] = acp.Profile{Command: []string{agyBin}, Home: extraHome, Model: "m1"}
+		}
+		raw, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = append(raw, '\n')
+		if err := local.WritePrivateFile(fx.acpCfgPath, raw, true); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	selectHealthyArgs := []string{
+		"--root", mainRepo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--data-dir", fx.dataDir, "--token-file", fx.tokenPath,
+		"--coordinator", "good-coord", "--developer", "good-dev",
+	}
+
+	for _, tc := range []struct {
+		label        string
+		badHome      string
+		inStaticProj bool
+	}{
+		{"unselected-profile-in-main-repo", filepath.Join(mainRepo, "bad-home"), false},
+		{"unselected-profile-in-linked-wt", filepath.Join(linkedWT, "bad-home"), false},
+		{"unselected-profile-in-sep-git", filepath.Join(sepGitDir, "bad-home"), false},
+		{"unselected-profile-in-daemon-data", filepath.Join(fx.dataDir, "bad-home"), false},
+		{"unselected-static-project-in-linked-wt", filepath.Join(linkedWT, "static-home"), true},
+	} {
+		beforeBytes := writeCatalogWithExtra(tc.badHome, tc.inStaticProj)
+		prev, _ := runInitWithArgsJSON(t, 0, append([]string{"--json"}, selectHealthyArgs...)...)
+		if !hasInitIssueCode(prev.Blockers, "workspace_path_overlap") || strings.Contains(strings.Join(prev.NextSteps, "\n"), "--apply") {
+			t.Fatalf("[%s] preview must block with workspace_path_overlap without --apply hint: blockers=%+v next=%+v", tc.label, prev.Blockers, prev.NextSteps)
+		}
+		_, errApply := runInitCLI(t, 1, append([]string{"--apply"}, selectHealthyArgs...)...)
+		if errApply == "" {
+			t.Fatalf("[%s] locked --apply must reject overlapping unselected catalog entry", tc.label)
+		}
+		assertOfflineConfigIntact(t, fx.acpCfgPath, beforeBytes)
+	}
+
+	// Verify locked-apply guard catches an overlapping unselected profile even if injected after preview (TOCTOU).
+	toctouEnv := &initEnvironment{
+		paths:             local.Paths{DataDir: fx.dataDir, TokenFile: fx.tokenPath},
+		installation:      initInstallationInfo{ACPConfigPath: fx.acpCfgPath},
+		repoBoundaryRoots: []string{mainRepo, linkedWT, sepGitDir},
+		launchBlocked:     []string{mainRepo, linkedWT, sepGitDir},
+	}
+	toctouCfg := acp.Config{
+		Artelctl: fx.artelctl,
+		Profiles: map[string]acp.Profile{
+			"good-coord":     {Command: []string{agyBin}, Home: goodCoordHome, Model: "m1"},
+			"good-dev":       {Command: []string{agyBin}, Home: goodDevHome, Model: "m1"},
+			"toctou-overlap": {Command: []string{agyBin}, Home: filepath.Join(linkedWT, "toctou-home"), Model: "m1"},
+		},
+	}
+	if err := verifyLockedOfflineCandidate(initCLIOptions{}, toctouEnv, initTeamRecommendation{}, acp.Config{}, toctouCfg, nil); err == nil {
+		t.Fatalf("verifyLockedOfflineCandidate must reject overlapping unselected profile under lock")
+	}
+
+	// Removing the overlapping unselected profile restores clean preview and --apply despite managedWT.
+	cleanHome := filepath.Join(fx.profiles, "clean-third-home")
+	writeCatalogWithExtra(cleanHome, false)
+	okApplied, _ := runInitWithArgsJSON(t, 0, append([]string{"--apply", "--json"}, selectHealthyArgs...)...)
+	if okApplied.Status != "prepared" || len(okApplied.Blockers) != 0 {
+		t.Fatalf("clean catalog with managed .worktrees checkout must prepare cleanly: %+v", okApplied)
+	}
+	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func extractCLIPrintedRequestID(t *testing.T, errText string) string {
+	t.Helper()
+	const prefix = "--request-id "
+	idx := strings.LastIndex(errText, prefix)
+	if idx < 0 {
+		t.Fatalf("stderr did not contain retry --request-id hint: %q", errText)
+	}
+	rest := strings.TrimSpace(errText[idx+len(prefix):])
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		t.Fatalf("empty --request-id in stderr: %q", errText)
+	}
+	return strings.TrimRight(fields[0], ").,;")
+}
+
+func TestInitUnboundProjectRevmuxSingleReviewProfileUnifiedPayload(t *testing.T) {
+	env, _, marker, _ := newProjectAttachCLITestEnv(t)
+	base := canonicalProjectTempDir(t)
+
+	// 1. First attach WITH explicit --request-id omitting --review-mode and --review on unbound revmux project:
+	//    must inherit project review_mode=revmux and auto-select the single catalog review profile (no 409).
+	repo1, head1 := newTempGitRepo(t, base, "unbound-revmux-explicit-id")
+	proj1 := env.registerProject(t, "--name", "Unbound Revmux 1", "--root", repo1, "--review-mode", "revmux")
+	raw1, err1 := runInitCLI(t, 0,
+		"--apply", "--approve-attach", "--json",
+		"--project", proj1.ID, "--root", repo1, "--expected-head", head1,
+		"--request-id", uuid.NewV4().String(),
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	if err1 != "" {
+		t.Fatalf("explicit --request-id on unbound revmux project failed: %q", err1)
+	}
+	rep1 := decodeInitJSON(t, raw1)
+	if rep1.Status != "attached" || rep1.Attachment == nil || rep1.Attachment.Binding.Review == nil ||
+		rep1.Attachment.Binding.Review.Name != "revmux-std" || rep1.Team.ReviewProfile != "revmux-std" {
+		t.Fatalf("expected auto-selected revmux-std review profile, got %+v", rep1)
+	}
+
+	// 2. First attach WITHOUT --request-id (CLI generates UUID) + dropped response + replay with CLI-printed --request-id:
+	//    BOTH POST bodies must be byte-identical, recover stored receipt cleanly, and keep 1 project.
+	repo2, head2 := newTempGitRepo(t, base, "unbound-revmux-cli-uuid")
+	proj2 := env.registerProject(t, "--name", "Unbound Revmux 2", "--root", repo2, "--review-mode", "revmux")
+	proxy := newDropFirstAnyAttachProxy(t, env)
+	baseArgs := []string{
+		"--apply", "--approve-attach", "--json",
+		"--project", proj2.ID, "--expected-head", head2,
+		"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	_, errDrop := runInitCLI(t, 1, baseArgs...)
+	cliKey := extractCLIPrintedRequestID(t, errDrop)
+	rawReplay, errReplay := runInitCLI(t, 0, append(slices.Clone(baseArgs), "--request-id", cliKey)...)
+	if errReplay != "" {
+		t.Fatalf("replay with CLI-generated --request-id %s failed: %q", cliKey, errReplay)
+	}
+	rep2 := decodeInitJSON(t, rawReplay)
+	if rep2.Status != "attached" || rep2.Attachment == nil || rep2.Attachment.Project.ID != proj2.ID ||
+		rep2.Attachment.Binding.Review == nil || rep2.Attachment.Binding.Review.Name != "revmux-std" {
+		t.Fatalf("unexpected unbound revmux replay result: %+v", rep2)
+	}
+	bodies := proxy.recordedBodies()
+	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
+		t.Fatalf("unbound revmux first POST vs CLI-UUID replay drifted:\nfirst:  %s\nsecond: %s", bodies[0], bodies[1])
+	}
+	if !strings.Contains(string(bodies[0]), `"revmux-std"`) || strings.Contains(string(bodies[0]), `"root_path"`) {
+		t.Fatalf("expected review profile revmux-std and omitted root_path in payload, got %s", bodies[0])
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+type dropAnyAttachProxy struct {
+	url            string
+	mu             sync.Mutex
+	dropped        int
+	bodies         [][]byte
+	failProjectLst bool
+}
+
+func (p *dropAnyAttachProxy) setFailProjectsList(v bool) {
+	p.mu.Lock()
+	p.failProjectLst = v
+	p.mu.Unlock()
+}
+
+func (p *dropAnyAttachProxy) recordedBodies() [][]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([][]byte, len(p.bodies))
+	for i, b := range p.bodies {
+		out[i] = slices.Clone(b)
+	}
+	return out
+}
+
+func newDropFirstAnyAttachProxy(t *testing.T, env *projectCLITestEnv) *dropAnyAttachProxy {
+	t.Helper()
+	st := &dropAnyAttachProxy{}
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st.mu.Lock()
+		failProj := st.failProjectLst
+		st.mu.Unlock()
+		if failProj && r.Method == http.MethodGet && r.URL.Path == "/v1/projects" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"projects_unavailable"}`))
+			return
+		}
+		var reqBody []byte
+		if r.Body != nil {
+			var err error
+			reqBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = r.Body.Close()
+		}
+		isAttach := r.Method == http.MethodPost && r.URL.Path == "/v1/projects/attach"
+		if isAttach {
+			st.mu.Lock()
+			st.bodies = append(st.bodies, slices.Clone(reqBody))
+			st.mu.Unlock()
+		}
+		reqClone := r.Clone(r.Context())
+		reqClone.RequestURI = ""
+		reqClone.URL.Scheme = "https"
+		reqClone.URL.Host = env.server.Listener.Addr().String()
+		reqClone.Host = env.server.Listener.Addr().String()
+		reqClone.Body = io.NopCloser(bytes.NewReader(reqBody))
+		reqClone.ContentLength = int64(len(reqBody))
+		// #nosec G704 -- Loopback test proxy forwarding exclusively to in-process httptest server.
+		resp, err := env.server.Client().Do(reqClone)
+		if err != nil {
+			t.Errorf("proxy forward failed: %v", err)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if isAttach {
+			st.mu.Lock()
+			shouldDrop := st.dropped == 0
+			if shouldDrop {
+				st.dropped++
+			}
+			st.mu.Unlock()
+			if shouldDrop {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(srv.Close)
+	st.url = srv.URL
+	return st
+}
+
+func TestInitReplayProjectWithoutRootAndVanishedRootSubdir(t *testing.T) {
+	t.Run("project-without-root-foreign-cwd-503", assertInitReplayProjectWithoutRootFromForeignRepoAnd503)
+	t.Run("project-without-root-revmux-inheritance-503", assertInitReplayProjectWithoutRootRevmuxInheritanceAnd503)
+	t.Run("vanished-subdir-main-and-linked-wt", assertInitReplayVanishedSubdirMainAndLinkedWorktree)
+	t.Run("vanished-subdir-fail-closed-guards", assertInitReplayVanishedSubdirFailClosedGuards)
+	t.Run("fresh-uuid-nonexistent-subdir-never-substitutes", assertInitFreshUUIDNonexistentSubdirNeverSubstitutesUnboundCheckout)
+}
+
+func assertInitReplayProjectWithoutRootFromForeignRepoAnd503(t *testing.T) {
+	t.Helper()
+	env, _, marker, _ := newProjectAttachCLITestEnv(t)
+	base := canonicalProjectTempDir(t)
+	repoA, _ := newTempGitRepo(t, base, "proj-no-root-target")
+	foreignRepo, _ := newTempGitRepo(t, base, "foreign-cwd-repo")
+	t.Chdir(foreignRepo)
+
+	// Test BOTH explicit --request-id AND CLI-generated --request-id (first call without --request-id).
+	for _, tc := range []struct {
+		name        string
+		explicitKey bool
+		repoSuffix  string
+	}{
+		{"explicit-request-id", true, "a"},
+		{"cli-generated-request-id", false, "b"},
+	} {
+		repo := repoA
+		if tc.repoSuffix == "b" {
+			repo, _ = newTempGitRepo(t, base, "proj-no-root-target-b")
+		}
+		proj := env.registerProject(t, "--name", "NoRoot "+tc.name, "--root", repo)
+		proxy := newDropFirstAnyAttachProxy(t, env)
+		args := []string{
+			"--apply", "--approve-attach", "--json",
+			"--project", proj.ID,
+			"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+		}
+		var key string
+		if tc.explicitKey {
+			key = uuid.NewV4().String()
+			args = append(args, "--request-id", key)
+		}
+		_, errDrop := runInitCLI(t, 1, args...)
+		if !tc.explicitKey {
+			key = extractCLIPrintedRequestID(t, errDrop)
+			args = append(args, "--request-id", key)
+		} else if !strings.Contains(errDrop, key) {
+			t.Fatalf("[%s] expected dropped response hint with key %s, got %q", tc.name, key, errDrop)
+		}
+
+		// Now GET /v1/projects fails with HTTP 503 while cwd is STILL foreignRepo!
+		proxy.setFailProjectsList(true)
+		rawReplay, errReplay := runInitCLI(t, 0, args...)
+		if errReplay != "" {
+			t.Fatalf("[%s] replay from foreignRepo with GET /v1/projects 503 failed: %q", tc.name, errReplay)
+		}
+		rep := decodeInitJSON(t, rawReplay)
+		if rep.Status != "attached" || !rep.Applied || rep.Attachment == nil ||
+			rep.Attachment.Project.ID != proj.ID || rep.Attachment.Project.RootPath != repo ||
+			len(rep.Blockers) != 0 {
+			t.Fatalf("[%s] unexpected replay result: %+v", tc.name, rep)
+		}
+		bodies := proxy.recordedBodies()
+		if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
+			t.Fatalf("[%s] replay payload drifted from foreignRepo+503:\nfirst:  %s\nsecond: %s", tc.name, bodies[0], bodies[1])
+		}
+		if strings.Contains(string(bodies[0]), `"root_path"`) || strings.Contains(string(bodies[0]), foreignRepo) {
+			t.Fatalf("[%s] --project without --root must omit root_path and ignore foreign cwd: %s", tc.name, bodies[0])
+		}
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func assertInitReplayVanishedSubdirMainAndLinkedWorktree(t *testing.T) {
+	t.Helper()
+	env, _, marker, _ := newProjectAttachCLITestEnv(t)
+	base := canonicalProjectTempDir(t)
+	mainRepo, mainHead := newTempGitRepo(t, base, "vanished-main")
+	linkedWT := filepath.Join(base, "vanished-linked-wt")
+	runCLIGit(t, mainRepo, "worktree", "add", "-q", "-b", "wt-vanish", linkedWT, "HEAD")
+	commonDir := filepath.Join(mainRepo, ".git")
+
+	// Verify resolveExistingGitAncestorForMissingSubdir uses trusted Git only and ignores hostile $mainRepo/bin/git in PATH.
+	hostileGitDir := filepath.Join(mainRepo, "bin")
+	if err := os.MkdirAll(hostileGitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectSentinel(t, hostileGitDir, "git", marker)
+	origPATH := os.Getenv("PATH")
+	t.Setenv("PATH", hostileGitDir+string(os.PathListSeparator)+local.TrustedSystemPATH)
+	if ws, ok := resolveExistingGitAncestorForMissingSubdir(
+		t.Context(),
+		filepath.Join(mainRepo, "does-not-exist", "leaf"),
+		initCLIOptions{expectedRepoCommonDir: commonDir, expectedObjectFormat: "sha1"},
+		&initEnvironment{
+			paths: local.Paths{DataDir: env.dataDir},
+			currentProject: &initCurrentProjectInfo{
+				Project:  app.ProjectSummary{RootPath: mainRepo},
+				Attached: true,
+			},
+		},
+	); !ok || ws.rootPath != mainRepo || ws.repoCommonDir != commonDir || ws.objectFormat != "sha1" {
+		t.Fatalf("resolveExistingGitAncestorForMissingSubdir failed with hostile PATH git: ok=%v ws=%+v", ok, ws)
+	}
+	assertInitNoSentinelExec(t, marker)
+	t.Setenv("PATH", origPATH)
+
+	for _, tc := range []struct {
+		label      string
+		checkout   string
+		pinAll     bool
+		advanceGit bool
+	}{
+		{"main-repo-full-pins-head-moved", mainRepo, true, true},
+		{"linked-worktree-only-expected-head", linkedWT, false, false},
+	} {
+		subDir := filepath.Join(tc.checkout, "nested", "vanish-me")
+		if err := os.MkdirAll(subDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reqKey := uuid.NewV4().String()
+		proxy := newDropFirstAttachResponseProxy(t, env, reqKey)
+		args := []string{
+			"--apply", "--approve-attach", "--json",
+			"--name", "Vanished " + tc.label, "--root", subDir,
+			"--expected-head", mainHead,
+			"--request-id", reqKey,
+			"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+		}
+		if tc.pinAll {
+			args = append(args, "--expected-repo-common-dir", commonDir, "--expected-object-format", "sha1")
+		}
+		if _, errDrop := runInitCLI(t, 1, args...); !strings.Contains(errDrop, reqKey) {
+			t.Fatalf("[%s] expected dropped response with key %s, got %q", tc.label, reqKey, errDrop)
+		}
+
+		// Delete nested/vanish-me after commit (and optionally advance HEAD).
+		if err := os.RemoveAll(filepath.Join(tc.checkout, "nested")); err != nil {
+			t.Fatal(err)
+		}
+		if tc.advanceGit {
+			_ = commitNewFileForInitTest(t, tc.checkout, "post-commit.txt", "after\n")
+		}
+
+		rawReplay, errReplay := runInitCLI(t, 0, args...)
+		if errReplay != "" {
+			t.Fatalf("[%s] replay after subdir vanished failed: %q", tc.label, errReplay)
+		}
+		rep := decodeInitJSON(t, rawReplay)
+		if rep.Status != "attached" || rep.Attachment == nil || rep.Attachment.Project.RootPath != tc.checkout {
+			t.Fatalf("[%s] unexpected vanished-subdir replay result: %+v", tc.label, rep)
+		}
+		_, bodies := proxy.snapshot()
+		if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
+			t.Fatalf("[%s] vanished-subdir replay drifted payload:\nfirst:  %s\nsecond: %s", tc.label, bodies[0], bodies[1])
+		}
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func assertInitReplayVanishedSubdirFailClosedGuards(t *testing.T) {
+	t.Helper()
+	env, _, marker, _ := newProjectAttachCLITestEnv(t)
+	base := canonicalProjectTempDir(t)
+
+	// 1. Deleted nested repo inside unrelated outer repo: with --expected-repo-common-dir,
+	//    NEVER substitute outer repo on fresh UUID, and STILL recover stored receipt on original UUID.
+	outerRepo, _ := newTempGitRepo(t, base, "outer-repo")
+	innerRepo, innerHead := newTempGitRepo(t, outerRepo, "inner-repo")
+	innerCommon := filepath.Join(innerRepo, ".git")
+	reqKey := uuid.NewV4().String()
+	proxy := newDropFirstAttachResponseProxy(t, env, reqKey)
+	innerArgs := []string{
+		"--apply", "--approve-attach", "--json",
+		"--name", "Inner Repo", "--root", innerRepo,
+		"--expected-head", innerHead,
+		"--expected-repo-common-dir", innerCommon,
+		"--expected-object-format", "sha1",
+		"--request-id", reqKey,
+		"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	if _, errDrop := runInitCLI(t, 1, innerArgs...); !strings.Contains(errDrop, reqKey) {
+		t.Fatalf("expected dropped inner attach, got %q", errDrop)
+	}
+	parkedInner := filepath.Join(base, "parked-inner-repo")
+	if err := os.Rename(innerRepo, parkedInner); err != nil {
+		t.Fatal(err)
+	}
+	// While innerRepo is absent, original UUID sends byte-identical RootPath=innerRepo (never substituting outerRepo),
+	// so daemon matches the stored receipt and returns retryable 503 (never 409 payload mismatch).
+	_, errAbsentReplay := runInitCLI(t, 1, innerArgs...)
+	if !strings.Contains(errAbsentReplay, reqKey) || strings.Contains(errAbsentReplay, "409") {
+		t.Fatalf("absent inner-repo replay must match stored receipt with retryable error (not 409): %q", errAbsentReplay)
+	}
+	_, innerBodies := proxy.snapshot()
+	if len(innerBodies) != 2 || !bytes.Equal(innerBodies[0], innerBodies[1]) {
+		t.Fatalf("absent inner-repo replay drifted payload:\nfirst:  %s\nsecond: %s", innerBodies[0], innerBodies[1])
+	}
+	// Fresh UUID targeting missing innerRepo must NEVER substitute or attach outerRepo.
+	_, errFreshInner := runInitCLI(t, 1,
+		"--apply", "--approve-attach", "--json",
+		"--name", "Inner Fresh", "--root", innerRepo,
+		"--expected-head", innerHead,
+		"--expected-repo-common-dir", innerCommon,
+		"--expected-object-format", "sha1",
+		"--request-id", uuid.NewV4().String(),
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	if errFreshInner == "" || len(env.listProjects(t)) != 1 {
+		t.Fatalf("fresh UUID on absent inner repo must fail without attaching outerRepo: err=%q items=%+v", errFreshInner, env.listProjects(t))
+	}
+	// Restoring innerRepo lets the exact original UUID recover the stored receipt cleanly.
+	if err := os.Rename(parkedInner, innerRepo); err != nil {
+		t.Fatal(err)
+	}
+	rawInnerReplay, errInnerReplay := runInitCLI(t, 0, innerArgs...)
+	if errInnerReplay != "" {
+		t.Fatalf("unexpected stderr on restored inner-repo replay: %q", errInnerReplay)
+	}
+	if rep := decodeInitJSON(t, rawInnerReplay); rep.Attachment == nil || rep.Attachment.Project.RootPath != innerRepo {
+		t.Fatalf("restored inner-repo replay must return innerRepo receipt: %+v", rep)
+	}
+
+	// 2. Symlink or regular-file replacement along missing subdir prefix fails closed.
+	otherRepo, _ := newTempGitRepo(t, base, "other-repo")
+	symParent := filepath.Join(outerRepo, "sym-parent")
+	if err := os.Symlink(otherRepo, symParent); err != nil {
+		t.Fatal(err)
+	}
+	_, errSym := runInitCLI(t, 1,
+		"--apply", "--approve-attach", "--json",
+		"--name", "Sym Fail", "--root", filepath.Join(symParent, "missing-leaf"),
+		"--request-id", uuid.NewV4().String(),
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	if !strings.Contains(errSym, "symlinks") {
+		t.Fatalf("symlinked missing subdir ancestor must fail closed, got %q", errSym)
+	}
+	fileAncestor := filepath.Join(outerRepo, "file-ancestor")
+	if err := os.WriteFile(fileAncestor, []byte("not-a-dir\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, errFileAnc := runInitCLI(t, 1,
+		"--apply", "--approve-attach", "--json",
+		"--name", "File Ancestor Fail", "--root", filepath.Join(fileAncestor, "missing-leaf"),
+		"--request-id", uuid.NewV4().String(),
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	if errFileAnc == "" || len(env.listProjects(t)) != 1 {
+		t.Fatalf("regular-file ancestor must fail closed with zero new projects: err=%q items=%+v", errFileAnc, env.listProjects(t))
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func assertInitReplayProjectWithoutRootRevmuxInheritanceAnd503(t *testing.T) {
+	t.Helper()
+	env, _, marker, cfg := newProjectAttachCLITestEnv(t)
+	base := canonicalProjectTempDir(t)
+	foreignRepo, _ := newTempGitRepo(t, base, "foreign-revmux-cwd")
+	t.Chdir(foreignRepo)
+
+	// 1. Both explicit --request-id and CLI-generated UUID on unbound revmux project without --root/--review-mode/--review:
+	//    replay under GET /v1/projects HTTP 503 must inherit revmux via verified project readiness and send byte-identical POST.
+	for _, tc := range []struct {
+		name        string
+		explicitKey bool
+	}{
+		{"revmux-explicit-uuid-503", true},
+		{"revmux-cli-uuid-503", false},
+	} {
+		assertRevmuxInheritanceReplayUnder503(t, env, base, foreignRepo, tc.name, tc.explicitKey)
+	}
+
+	// 2. Explicitly pinned selectors (--review-mode + --review + --review-version) under GET /v1/projects 503
+	//    must NOT perform any pre-POST GET /v1/projects/{id}/readiness and must preserve explicit selectors unchanged.
+	assertRevmuxExplicitSelectorsNoPrePostReadinessUnder503(t, env, base, cfg)
+	assertInitNoSentinelExec(t, marker)
+}
+
+func assertRevmuxInheritanceReplayUnder503(t *testing.T, env *projectCLITestEnv, base, foreignRepo, name string, explicitKey bool) {
+	t.Helper()
+	repo, _ := newTempGitRepo(t, base, "revmux-no-root-"+name)
+	proj := env.registerProject(t, "--name", "Revmux503 "+name, "--root", repo, "--review-mode", "revmux")
+	proxy := newDropFirstAnyAttachProxy(t, env)
+	args := []string{
+		"--apply", "--approve-attach", "--json",
+		"--project", proj.ID,
+		"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	var key string
+	if explicitKey {
+		key = uuid.NewV4().String()
+		args = append(args, "--request-id", key)
+	}
+	_, errDrop := runInitCLI(t, 1, args...)
+	if !explicitKey {
+		key = extractCLIPrintedRequestID(t, errDrop)
+		args = append(args, "--request-id", key)
+	} else if !strings.Contains(errDrop, key) {
+		t.Fatalf("[%s] expected dropped response hint with key %s, got %q", name, key, errDrop)
+	}
+
+	proxy.setFailProjectsList(true)
+	rawReplay, errReplay := runInitCLI(t, 0, args...)
+	if errReplay != "" {
+		t.Fatalf("[%s] revmux replay under GET /v1/projects 503 failed: %q", name, errReplay)
+	}
+	rep := decodeInitJSON(t, rawReplay)
+	if rep.Status != "attached" || !rep.Applied || rep.Attachment == nil ||
+		rep.Attachment.Project.ID != proj.ID || rep.Attachment.Project.RootPath != repo ||
+		rep.Attachment.Binding.Review == nil || rep.Attachment.Binding.Review.Name != "revmux-std" ||
+		rep.Team.ReviewProfile != "revmux-std" || len(rep.Blockers) != 0 {
+		t.Fatalf("[%s] unexpected revmux replay result: %+v", name, rep)
+	}
+	bodies := proxy.recordedBodies()
+	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
+		t.Fatalf("[%s] revmux replay payload drifted under 503:\nfirst:  %s\nsecond: %s", name, bodies[0], bodies[1])
+	}
+	if !strings.Contains(string(bodies[0]), `"revmux-std"`) || strings.Contains(string(bodies[0]), `"root_path"`) || strings.Contains(string(bodies[0]), foreignRepo) {
+		t.Fatalf("[%s] unexpected revmux payload: %s", name, bodies[0])
+	}
+}
+
+func assertRevmuxExplicitSelectorsNoPrePostReadinessUnder503(t *testing.T, env *projectCLITestEnv, base string, cfg acp.Config) {
+	t.Helper()
+	repoPinned, _ := newTempGitRepo(t, base, "revmux-explicit-selectors-503")
+	projPinned := env.registerProject(t, "--name", "Revmux Pinned Selectors", "--root", repoPinned, "--review-mode", "revmux")
+	revVer := cfg.ReviewProfiles["revmux-std"].Version()
+	reqKey := uuid.NewV4().String()
+	var mu sync.Mutex
+	dropped := false
+	prePostReadinessCalls := 0
+	postSawSecond := false
+	pinnedProxy := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		isDropped := dropped
+		sawSecond := postSawSecond
+		mu.Unlock()
+		if isDropped && r.Method == http.MethodGet && r.URL.Path == "/v1/projects" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if isDropped && !sawSecond && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/readiness") {
+			mu.Lock()
+			prePostReadinessCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/projects/attach" {
+			mu.Lock()
+			if !dropped {
+				dropped = true
+				mu.Unlock()
+				rec := newDiscardResponseRecorder()
+				forwardInitProxy(t, env, rec, r)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			postSawSecond = true
+			mu.Unlock()
+		}
+		forwardInitProxy(t, env, w, r)
+	}))
+	defer pinnedProxy.Close()
+
+	pinnedArgs := []string{
+		"--apply", "--approve-attach", "--json",
+		"--project", projPinned.ID,
+		"--review-mode", "revmux", "--review", "revmux-std", "--review-version", revVer,
+		"--request-id", reqKey,
+		"--endpoint", pinnedProxy.URL, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	if _, errDrop := runInitCLI(t, 1, pinnedArgs...); !strings.Contains(errDrop, reqKey) {
+		t.Fatalf("expected dropped explicit-selector revmux attach, got %q", errDrop)
+	}
+	rawPinnedReplay, errPinnedReplay := runInitCLI(t, 0, pinnedArgs...)
+	if errPinnedReplay != "" {
+		t.Fatalf("explicit-selector revmux replay under 503 failed: %q", errPinnedReplay)
+	}
+	if rep := decodeInitJSON(t, rawPinnedReplay); rep.Status != "attached" || rep.Attachment == nil || rep.Attachment.Project.ID != projPinned.ID {
+		t.Fatalf("unexpected explicit-selector revmux replay: %+v", rep)
+	}
+	mu.Lock()
+	gotPrePostCalls := prePostReadinessCalls
+	mu.Unlock()
+	if gotPrePostCalls != 0 {
+		t.Fatalf("explicitly pinned selectors must not depend on pre-POST readiness lookup, got %d calls", gotPrePostCalls)
+	}
+}
+
+type discardResponseRecorder struct {
+	hdr http.Header
+}
+
+func newDiscardResponseRecorder() *discardResponseRecorder {
+	return &discardResponseRecorder{hdr: make(http.Header)}
+}
+
+func (d *discardResponseRecorder) Header() http.Header         { return d.hdr }
+func (d *discardResponseRecorder) Write(p []byte) (int, error) { return len(p), nil }
+func (d *discardResponseRecorder) WriteHeader(int)             {}
+
+func assertInitFreshUUIDNonexistentSubdirNeverSubstitutesUnboundCheckout(t *testing.T) {
+	t.Helper()
+	env, _, marker, _ := newProjectAttachCLITestEnv(t)
+	base := canonicalProjectTempDir(t)
+
+	// 1. Unregistered external Git repo with nonexistent subdir + fresh UUID without --expected-repo-common-dir:
+	//    MUST fail without creating or attaching the parent repository!
+	unregRepo, _ := newTempGitRepo(t, base, "unregistered-parent")
+	_, errUnreg := runInitCLI(t, 1,
+		"--apply", "--approve-attach", "--json",
+		"--name", "Should Not Attach Unreg",
+		"--root", filepath.Join(unregRepo, "does-not-exist", "nested"),
+		"--request-id", uuid.NewV4().String(),
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	if errUnreg == "" || len(env.listProjects(t)) != 0 {
+		t.Fatalf("fresh UUID on nonexistent subdir of unregistered repo must fail with 0 projects: err=%q items=%+v", errUnreg, env.listProjects(t))
+	}
+
+	// 2. Unregistered linked worktree of an ALREADY-ATTACHED main repo with nonexistent subdir + fresh UUID:
+	//    MUST fail without creating or attaching the linked worktree!
+	boundMain, boundHead := newTempGitRepo(t, base, "bound-main-for-wt")
+	runInitCLI(t, 0,
+		"--apply", "--approve-attach", "--json",
+		"--name", "Bound Main", "--root", boundMain, "--expected-head", boundHead,
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	unregWT := filepath.Join(base, "unregistered-linked-wt")
+	runCLIGit(t, boundMain, "worktree", "add", "-q", "-b", "wt-unreg", unregWT, "HEAD")
+	_, errUnregWT := runInitCLI(t, 1,
+		"--apply", "--approve-attach", "--json",
+		"--name", "Should Not Attach Unreg WT",
+		"--root", filepath.Join(unregWT, "missing-subdir"),
+		"--expected-head", boundHead,
+		"--request-id", uuid.NewV4().String(),
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	if errUnregWT == "" || len(env.listProjects(t)) != 1 {
+		t.Fatalf("fresh UUID on nonexistent subdir of unregistered linked worktree must fail without creating project: err=%q items=%+v", errUnregWT, env.listProjects(t))
+	}
+
+	// 3. Registered but UNBOUND project with nonexistent subdir + fresh UUID:
+	//    MUST fail and leave the project unbound!
+	unboundRepo, _ := newTempGitRepo(t, base, "registered-unbound-parent")
+	unboundProj := env.registerProject(t, "--name", "Registered Unbound", "--root", unboundRepo)
+	_, errUnbound := runInitCLI(t, 1,
+		"--apply", "--approve-attach", "--json",
+		"--project", unboundProj.ID,
+		"--root", filepath.Join(unboundRepo, "missing-subdir"),
+		"--request-id", uuid.NewV4().String(),
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	if errUnbound == "" {
+		t.Fatalf("fresh UUID on nonexistent subdir of unbound registered project must fail")
+	}
+	readinessAfter, _ := env.checkReadiness(t, unboundProj.ID, projectNotReadyExitCode)
+	if readinessAfter.Configured.ACPProjectConfigured {
+		t.Fatalf("unbound registered project must remain unbound after nonexistent-subdir fresh UUID: %+v", readinessAfter.Configured)
+	}
+	assertInitNoSentinelExec(t, marker)
+}

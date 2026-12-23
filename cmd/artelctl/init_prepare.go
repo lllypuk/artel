@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"github.com/lllypuk/artel/internal/app"
 	"github.com/lllypuk/artel/internal/domain"
 	"github.com/lllypuk/artel/internal/local"
+	"github.com/lllypuk/artel/internal/worktree"
 )
 
 func canonicalMainCheckoutPath(env *initEnvironment) (string, bool) {
@@ -979,6 +981,16 @@ func checkOfflinePreflightIssues(opts initCLIOptions, env *initEnvironment, repo
 		appendUniqueInitIssue(&report.Blockers, code, msg)
 	} else if err := validateOfflineDestinationPaths(env); err != nil {
 		appendUniqueInitIssue(&report.Blockers, "offline_destination_invalid", err.Error())
+	}
+	if env.hasLoadedCfg {
+		if err := checkOfflineCatalogPathOverlaps(env.loadedExisting, env); err != nil {
+			appendUniqueInitIssue(&report.Blockers, "workspace_path_overlap", err.Error())
+		}
+	}
+	for _, iss := range env.workspace.Issues {
+		if iss.Code == "workspace_path_overlap" {
+			appendUniqueInitIssue(&report.Blockers, iss.Code, iss.Message)
+		}
 	}
 	if opts.isolation == initIsolationLandloc {
 		if err := probeInitResearchMode(acp.ResearchLandlock); err != nil {
@@ -1956,6 +1968,9 @@ func validateOfflineDestinationPaths(env *initEnvironment) error {
 	if env.paths.DataDir != "" {
 		wtRoot := filepath.Clean(env.paths.DataDir) + ".worktrees"
 		wtCheckRoots := app.RepositoryBoundaryRoots(env.workspace.GitRoot, env.workspace.RepoCommonDir, env.mainCheckoutRoot)
+		if !env.workspace.GitRepository && len(env.repoBoundaryRoots) > 0 {
+			wtCheckRoots = env.repoBoundaryRoots
+		}
 		if app.PathOverlapsAnyRoot(wtRoot, wtCheckRoots) ||
 			app.PathOverlapsAnyRoot(app.ReviewsRoot(env.paths.DataDir), env.repoBoundaryRoots) {
 			return errors.New("daemon worktrees or reviews directory overlaps repository boundaries")
@@ -2248,8 +2263,67 @@ func verifyLockedOfflineReviewAndDeliveryChecks(opts initCLIOptions, env *initEn
 	return nil
 }
 
+func collectCatalogPrivatePaths(cfg acp.Config) []string {
+	paths := make([]string, 0, 12)
+	for _, p := range cfg.Profiles {
+		paths = appendNonEmptyPaths(paths, p.Home)
+		if p.PlanningSkill != nil {
+			paths = appendNonEmptyPaths(paths, p.PlanningSkill.File)
+		}
+	}
+	for _, r := range cfg.ReviewProfiles {
+		paths = appendNonEmptyPaths(paths, r.Home, r.ConfigDir, r.Binary, r.AgyBin)
+		paths = appendNonEmptyPaths(paths, r.PathDirs...)
+	}
+	for _, r := range cfg.ResearchProfiles {
+		if r.Profile != nil {
+			paths = appendNonEmptyPaths(paths, r.Profile.Home)
+		}
+		paths = appendNonEmptyPaths(paths, r.PolicyFile)
+	}
+	for _, proj := range cfg.Projects {
+		paths = appendNonEmptyPaths(paths, proj.Coordinator.Home, proj.Developer.Home)
+		if proj.Coordinator.PlanningSkill != nil {
+			paths = appendNonEmptyPaths(paths, proj.Coordinator.PlanningSkill.File)
+		}
+		if proj.Developer.PlanningSkill != nil {
+			paths = appendNonEmptyPaths(paths, proj.Developer.PlanningSkill.File)
+		}
+		if proj.Review != nil {
+			paths = appendNonEmptyPaths(paths, proj.Review.Home, proj.Review.ConfigDir, proj.Review.Binary, proj.Review.AgyBin)
+			paths = appendNonEmptyPaths(paths, proj.Review.PathDirs...)
+		}
+		if proj.Research != nil {
+			if proj.Research.Profile != nil {
+				paths = appendNonEmptyPaths(paths, proj.Research.Profile.Home)
+			}
+			paths = appendNonEmptyPaths(paths, proj.Research.PolicyFile)
+		}
+	}
+	return paths
+}
+
+func checkOfflineCatalogPathOverlaps(cfg acp.Config, env *initEnvironment) error {
+	if env == nil {
+		return nil
+	}
+	daemonBlocked := daemonPathsForHomeCheck(env)
+	for _, p := range collectCatalogPrivatePaths(cfg) {
+		if app.PathOverlapsAnyRoot(p, env.repoBoundaryRoots) {
+			return errors.New("ACP catalog contains a profile path overlapping the repository, Git common directory, or linked worktree")
+		}
+		if app.PathOverlapsAnyRoot(p, daemonBlocked) {
+			return errors.New("ACP catalog contains a profile path overlapping Artel daemon state")
+		}
+	}
+	return nil
+}
+
 func verifyLockedOfflineCandidate(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation, existingCfg, cfg acp.Config, stage *offlineCandidateStage) error {
 	if err := verifyLockedOfflinePreservedEntries(existingCfg, cfg); err != nil {
+		return err
+	}
+	if err := checkOfflineCatalogPathOverlaps(cfg, env); err != nil {
 		return err
 	}
 	if cfg.Artelctl != "" {
@@ -2817,9 +2891,9 @@ func renderLiveAlreadyConfigured(opts initCLIOptions, report initReport, out, er
 	return 0
 }
 
-func applyInitLiveDaemon(opts initCLIOptions, env *initEnvironment, report initReport, out, errOut io.Writer) int {
+func applyInitLiveDaemon(ctx context.Context, opts initCLIOptions, env *initEnvironment, report initReport, out, errOut io.Writer) int {
 	if isExplicitIdempotentLiveAttach(opts) {
-		return applyInitLivePinnedReplay(opts, env, report, out, errOut)
+		return applyInitLivePinnedReplay(ctx, opts, env, report, out, errOut)
 	}
 	if env.currentProject != nil && env.currentProject.Attached {
 		return renderLiveAlreadyConfigured(opts, report, out, errOut)
@@ -2841,10 +2915,14 @@ func applyInitLiveDaemon(opts initCLIOptions, env *initEnvironment, report initR
 		return initFail(errOut, 1, "both coordinator and developer role profiles are required for live project attachment")
 	}
 
-	return executeLiveAttachRequest(opts, env, report, buildLiveAttachPayload(opts, env, report.Team), out, errOut)
+	payload, exitCode, err := buildNormalizedLiveAttachPayload(ctx, opts, env)
+	if err != nil {
+		return initFail(errOut, exitCode, err.Error())
+	}
+	return executeLiveAttachRequest(opts, env, report, payload, out, errOut)
 }
 
-func applyInitLivePinnedReplay(opts initCLIOptions, env *initEnvironment, report initReport, out, errOut io.Writer) int {
+func applyInitLivePinnedReplay(ctx context.Context, opts initCLIOptions, env *initEnvironment, report initReport, out, errOut io.Writer) int {
 	if env.daemon.Issue != nil && (!env.daemon.OwnerAuthOK || !env.daemon.ACPConfigLoaded || env.daemon.Issue.Code != "daemon_projects_unavailable") {
 		return initFail(errOut, 1, env.daemon.Issue.Message)
 	}
@@ -2854,7 +2932,7 @@ func applyInitLivePinnedReplay(opts initCLIOptions, env *initEnvironment, report
 	if !env.daemon.ACPConfigLoaded {
 		return initFail(errOut, 1, "running arteld has no --acp-config loaded (manual mode preserved)")
 	}
-	payload, exitCode, err := buildPinnedReplayAttachPayload(opts, env)
+	payload, exitCode, err := buildNormalizedLiveAttachPayload(ctx, opts, env)
 	if err != nil {
 		return initFail(errOut, exitCode, err.Error())
 	}
@@ -2889,31 +2967,166 @@ func executeLiveAttachRequest(opts initCLIOptions, env *initEnvironment, report 
 	return finishLiveAttachReport(opts, env, report, receipt, readiness, key, out, errOut)
 }
 
-func resolvePinnedReplayRootPath(opts initCLIOptions, env *initEnvironment) (string, error) {
+type liveAttachWorkspaceIdentity struct {
+	rootPath      string
+	headRevision  string
+	repoCommonDir string
+	objectFormat  string
+}
+
+func resolveLiveAttachWorkspace(ctx context.Context, opts initCLIOptions, env *initEnvironment) (liveAttachWorkspaceIdentity, error) {
+	// When attaching an existing project by --project without --root, omit root_path
+	// and never derive workspace identity from an unrelated cwd or mutable GET /v1/projects.
+	if opts.projectID != "" && !opts.hasRoot {
+		return liveAttachWorkspaceIdentity{}, nil
+	}
 	if env != nil && env.workspace.GitRoot != "" {
-		return env.workspace.GitRoot, nil
+		return liveAttachWorkspaceIdentity{
+			rootPath:      env.workspace.GitRoot,
+			headRevision:  env.workspace.HeadRevision,
+			repoCommonDir: env.workspace.RepoCommonDir,
+			objectFormat:  env.workspace.ObjectFormat,
+		}, nil
 	}
 	if !opts.hasRoot {
-		if opts.projectID != "" {
-			return "", nil
-		}
-		return "", errors.New("target directory must be inside a non-bare local Git repository to attach")
+		return liveAttachWorkspaceIdentity{}, errors.New("target directory must be inside a non-bare local Git repository to attach")
 	}
 	absRoot, err := filepath.Abs(opts.root)
 	if err != nil {
-		return "", errors.New("target directory could not be resolved cleanly")
+		return liveAttachWorkspaceIdentity{}, errors.New("target directory could not be resolved cleanly")
 	}
 	absRoot = filepath.Clean(absRoot)
 	if !filepath.IsAbs(absRoot) || local.CheckNoSymlinks(absRoot) != nil {
-		return "", errors.New("target directory must be a canonical path free of symlinks")
+		return liveAttachWorkspaceIdentity{}, errors.New("target directory must be a canonical path free of symlinks")
 	}
-	if resolved, evalErr := filepath.EvalSymlinks(absRoot); evalErr == nil && filepath.Clean(resolved) != absRoot {
-		return "", errors.New("target directory must be a canonical path free of symlinks")
+	info, statErr := os.Lstat(absRoot)
+	if statErr == nil {
+		if !info.IsDir() {
+			return liveAttachWorkspaceIdentity{}, errors.New("target directory is not a directory")
+		}
+		if resolved, evalErr := filepath.EvalSymlinks(absRoot); evalErr != nil || filepath.Clean(resolved) != absRoot {
+			return liveAttachWorkspaceIdentity{}, errors.New("target directory must be a canonical path free of symlinks")
+		}
+		return liveAttachWorkspaceIdentity{rootPath: absRoot}, nil
 	}
-	return absRoot, nil
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return liveAttachWorkspaceIdentity{}, errors.New("target directory could not be inspected")
+	}
+	if ws, ok := resolveExistingGitAncestorForMissingSubdir(ctx, absRoot, opts, env); ok {
+		return ws, nil
+	}
+	return liveAttachWorkspaceIdentity{rootPath: absRoot}, nil
 }
 
-func resolvePinnedReplayRoleSelection(explicitName, explicitVersion, fallbackName string, profiles []acp.SafeRoleProfileSummary) app.AttachProfileSelection {
+func resolveExistingGitAncestorForMissingSubdir(
+	ctx context.Context,
+	absRoot string,
+	opts initCLIOptions,
+	env *initEnvironment,
+) (liveAttachWorkspaceIdentity, bool) {
+	anc := nearestExistingNonStickyDir(absRoot)
+	if anc == "" {
+		return liveAttachWorkspaceIdentity{}, false
+	}
+	resolvedAnc, err := filepath.EvalSymlinks(anc)
+	if err != nil || filepath.Clean(resolvedAnc) != anc {
+		return liveAttachWorkspaceIdentity{}, false
+	}
+	gitTop, _, topErr := detectGitTopLevel(ctx, anc)
+	if topErr != nil || gitTop == "" || !initPathWithin(gitTop, anc) || !initPathWithin(gitTop, absRoot) {
+		return liveAttachWorkspaceIdentity{}, false
+	}
+	if !hasConfirmedBoundProjectAtRoot(gitTop, opts, env) {
+		return liveAttachWorkspaceIdentity{}, false
+	}
+	dataDir := ""
+	if env != nil {
+		dataDir = env.paths.DataDir
+	}
+	insp := worktree.Manager{DataDir: dataDir}.InspectProjectWithTrustedGit(ctx, gitTop)
+	if !insp.GitRepository || insp.RepoCommonDir == "" {
+		return liveAttachWorkspaceIdentity{}, false
+	}
+	if opts.expectedRepoCommonDir != "" && insp.RepoCommonDir != opts.expectedRepoCommonDir {
+		return liveAttachWorkspaceIdentity{}, false
+	}
+	if opts.expectedObjectFormat != "" && insp.ObjectFormat != opts.expectedObjectFormat {
+		return liveAttachWorkspaceIdentity{}, false
+	}
+	return liveAttachWorkspaceIdentity{
+		rootPath:      gitTop,
+		headRevision:  insp.HeadRevision,
+		repoCommonDir: insp.RepoCommonDir,
+		objectFormat:  insp.ObjectFormat,
+	}, true
+}
+
+func fetchDaemonProjectReadinessForReplay(opts initCLIOptions, projectID string) (app.ProjectReadinessReport, bool) {
+	if projectID == "" {
+		return app.ProjectReadinessReport{}, false
+	}
+	token, err := loadOwnerProjectToken(opts.tokenPath)
+	if err != nil {
+		return app.ProjectReadinessReport{}, false
+	}
+	var report app.ProjectReadinessReport
+	if _, err := doProjectRequest(opts.endpoint, token, http.MethodGet, "/v1/projects/"+projectID+"/readiness", "", projectReadinessClientTimeout, nil, &report); err != nil {
+		return app.ProjectReadinessReport{}, false
+	}
+	if !validProjectReadinessReport(projectID, report) {
+		return app.ProjectReadinessReport{}, false
+	}
+	return report, true
+}
+
+func hasConfirmedBoundProjectAtRoot(gitTop string, opts initCLIOptions, env *initEnvironment) bool {
+	if env == nil || gitTop == "" {
+		return false
+	}
+	if env.currentProject != nil && env.currentProject.Attached && env.currentProject.Project.RootPath == gitTop {
+		if opts.projectID == "" || env.currentProject.Project.ID == opts.projectID {
+			return true
+		}
+	}
+	targetID := opts.projectID
+	if targetID == "" {
+		for _, p := range env.daemonProjects {
+			if p.RootPath == gitTop {
+				targetID = p.ID
+				break
+			}
+		}
+	}
+	if targetID == "" {
+		return false
+	}
+	report, ok := fetchDaemonProjectReadinessForReplay(opts, targetID)
+	if !ok || report.Project.RootPath != gitTop {
+		return false
+	}
+	return report.Configured.ACPProjectConfigured || report.Configured.BindingSource == app.BindingSourceDurableInvalid
+}
+
+func nearestExistingNonStickyDir(absPath string) string {
+	for cur := filepath.Dir(absPath); ; cur = filepath.Dir(cur) {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeSticky != 0 {
+				return ""
+			}
+			return cur
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return ""
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+	}
+}
+
+func resolveLiveRoleSelection(explicitName, explicitVersion, fallbackName string, profiles []acp.SafeRoleProfileSummary) app.AttachProfileSelection {
 	name := explicitName
 	if name == "" {
 		name = fallbackName
@@ -2933,7 +3146,7 @@ func resolvePinnedReplayRoleSelection(explicitName, explicitVersion, fallbackNam
 	return app.AttachProfileSelection{Name: name, Version: ver}
 }
 
-func resolvePinnedReplayOptionalReview(opts initCLIOptions, cat *app.ACPProfileCatalogResponse) *app.AttachProfileSelection {
+func resolveLiveOptionalReview(opts initCLIOptions, effectiveReviewMode domain.ReviewMode, cat *app.ACPProfileCatalogResponse) *app.AttachProfileSelection {
 	if opts.review != "" {
 		ver := opts.reviewVersion
 		if ver == "" && cat != nil {
@@ -2946,13 +3159,13 @@ func resolvePinnedReplayOptionalReview(opts initCLIOptions, cat *app.ACPProfileC
 		}
 		return &app.AttachProfileSelection{Name: opts.review, Version: ver}
 	}
-	if opts.reviewMode == string(domain.ReviewModeRevmux) && cat != nil && len(cat.ReviewProfiles) == 1 {
+	if effectiveReviewMode == domain.ReviewModeRevmux && cat != nil && len(cat.ReviewProfiles) == 1 {
 		return &app.AttachProfileSelection{Name: cat.ReviewProfiles[0].Name, Version: cat.ReviewProfiles[0].Version}
 	}
 	return nil
 }
 
-func resolvePinnedReplayOptionalResearch(opts initCLIOptions, cat *app.ACPProfileCatalogResponse) (*app.AttachProfileSelection, error) {
+func resolveLiveOptionalResearch(opts initCLIOptions, cat *app.ACPProfileCatalogResponse) (*app.AttachProfileSelection, error) {
 	if opts.research != "" {
 		ver := opts.researchVersion
 		var matchedMode acp.ResearchMode
@@ -2994,7 +3207,7 @@ func resolvePinnedReplayOptionalResearch(opts initCLIOptions, cat *app.ACPProfil
 	return nil, errors.New("requested --isolation landlock requires an explicit or single landlock research profile in arteld catalog")
 }
 
-func resolvePinnedReplayOptionalDeliveryChecks(opts initCLIOptions, cat *app.ACPProfileCatalogResponse) *app.AttachProfileSelection {
+func resolveLiveOptionalDeliveryChecks(opts initCLIOptions, cat *app.ACPProfileCatalogResponse) *app.AttachProfileSelection {
 	if opts.deliveryChecks == "" {
 		return nil
 	}
@@ -3010,14 +3223,32 @@ func resolvePinnedReplayOptionalDeliveryChecks(opts initCLIOptions, cat *app.ACP
 	return &app.AttachProfileSelection{Name: opts.deliveryChecks, Version: ver}
 }
 
-func buildPinnedReplayAttachPayload(opts initCLIOptions, env *initEnvironment) (app.AttachProjectRequest, int, error) {
-	rootPath, err := resolvePinnedReplayRootPath(opts, env)
+func effectiveLiveAttachReviewMode(opts initCLIOptions, env *initEnvironment) domain.ReviewMode {
+	if opts.hasReviewMode {
+		return domain.ReviewMode(opts.reviewMode)
+	}
+	if opts.projectID != "" {
+		if env != nil && env.currentProject != nil {
+			return env.currentProject.Project.ReviewMode
+		}
+		if opts.review == "" && isExplicitIdempotentLiveAttach(opts) {
+			if report, ok := fetchDaemonProjectReadinessForReplay(opts, opts.projectID); ok {
+				return report.Project.ReviewMode
+			}
+		}
+	}
+	return domain.ReviewMode(opts.reviewMode)
+}
+
+func buildNormalizedLiveAttachPayload(ctx context.Context, opts initCLIOptions, env *initEnvironment) (app.AttachProjectRequest, int, error) {
+	ws, err := resolveLiveAttachWorkspace(ctx, opts, env)
 	if err != nil {
 		return app.AttachProjectRequest{}, 1, err
 	}
-	cat := env.daemon.Catalog
+	var cat *app.ACPProfileCatalogResponse
 	var profiles []acp.SafeRoleProfileSummary
-	if cat != nil {
+	if env != nil && env.daemon.Catalog != nil {
+		cat = env.daemon.Catalog
 		profiles = cat.Profiles
 	}
 	var defCoordName, defDevName string
@@ -3025,61 +3256,60 @@ func buildPinnedReplayAttachPayload(opts initCLIOptions, env *initEnvironment) (
 		defCoord, defDev := recommendDaemonRolePair(profiles)
 		defCoordName, defDevName = defCoord.Name, defDev.Name
 	}
-	coordSel := resolvePinnedReplayRoleSelection(opts.coordinator, opts.coordinatorVersion, defCoordName, profiles)
-	devSel := resolvePinnedReplayRoleSelection(opts.developer, opts.developerVersion, defDevName, profiles)
+	coordSel := resolveLiveRoleSelection(opts.coordinator, opts.coordinatorVersion, defCoordName, profiles)
+	devSel := resolveLiveRoleSelection(opts.developer, opts.developerVersion, defDevName, profiles)
 	if coordSel.Name == "" || devSel.Name == "" {
 		return app.AttachProjectRequest{}, 1, errors.New("both coordinator and developer role profiles are required for live project attachment")
 	}
-	researchSel, err := resolvePinnedReplayOptionalResearch(opts, cat)
+	researchSel, err := resolveLiveOptionalResearch(opts, cat)
 	if err != nil {
 		return app.AttachProjectRequest{}, 1, err
 	}
 
-	expectedHead := opts.expectedHead
-	if expectedHead == "" {
-		expectedHead = env.workspace.HeadRevision
-	}
-	expectedCommonDir := opts.expectedRepoCommonDir
-	if expectedCommonDir == "" {
-		expectedCommonDir = env.workspace.RepoCommonDir
-	}
-	expectedFormat := opts.expectedObjectFormat
-	if expectedFormat == "" {
-		expectedFormat = env.workspace.ObjectFormat
-	}
-
+	effectiveReviewMode := effectiveLiveAttachReviewMode(opts, env)
 	req := app.AttachProjectRequest{
-		RootPath:              rootPath,
-		ExpectedHead:          expectedHead,
-		ExpectedRepoCommonDir: expectedCommonDir,
-		ExpectedObjectFormat:  expectedFormat,
+		RootPath:              ws.rootPath,
+		ExpectedHead:          firstNonEmptyString(opts.expectedHead, ws.headRevision),
+		ExpectedRepoCommonDir: firstNonEmptyString(opts.expectedRepoCommonDir, ws.repoCommonDir),
+		ExpectedObjectFormat:  firstNonEmptyString(opts.expectedObjectFormat, ws.objectFormat),
 		Coordinator:           coordSel,
 		Developer:             devSel,
-		Review:                resolvePinnedReplayOptionalReview(opts, cat),
+		Review:                resolveLiveOptionalReview(opts, effectiveReviewMode, cat),
 		Research:              researchSel,
-		DeliveryChecks:        resolvePinnedReplayOptionalDeliveryChecks(opts, cat),
+		DeliveryChecks:        resolveLiveOptionalDeliveryChecks(opts, cat),
 		MaxConcurrentRequests: opts.maxConcurrent,
 	}
+	populateLiveAttachTarget(&req, opts, ws.rootPath)
+	return req, 0, nil
+}
+
+func firstNonEmptyString(primary, fallback string) string {
+	if primary != "" {
+		return primary
+	}
+	return fallback
+}
+
+func populateLiveAttachTarget(req *app.AttachProjectRequest, opts initCLIOptions, rootPath string) {
 	if opts.projectID != "" {
 		req.ProjectID = opts.projectID
 		if opts.hasReviewMode {
 			mode := domain.ReviewMode(opts.reviewMode)
 			req.ReviewMode = &mode
 		}
-	} else {
-		name := opts.name
-		if name == "" {
-			name = filepath.Base(rootPath)
-		}
-		req.Name = name
-		if opts.hasDescription {
-			desc := opts.description
-			req.Description = &desc
-		}
-		mode := domain.ReviewMode(opts.reviewMode)
-		req.ReviewMode = &mode
+		return
 	}
-	return req, 0, nil
+	name := opts.name
+	if name == "" {
+		name = filepath.Base(rootPath)
+	}
+	req.Name = name
+	if opts.hasDescription {
+		desc := opts.description
+		req.Description = &desc
+	}
+	mode := domain.ReviewMode(opts.reviewMode)
+	req.ReviewMode = &mode
 }
 
 func buildTeamFromAttachedReceipt(receipt domain.ProjectAttachmentReceipt, readiness app.ProjectReadinessReport) initTeamRecommendation {
@@ -3181,72 +3411,4 @@ func finishLiveAttachReport(
 		return projectNotReadyExitCode
 	}
 	return 0
-}
-
-func buildLiveAttachPayload(opts initCLIOptions, env *initEnvironment, team initTeamRecommendation) app.AttachProjectRequest {
-	expectedHead := env.workspace.HeadRevision
-	if opts.expectedHead != "" {
-		expectedHead = opts.expectedHead
-	}
-	expectedCommonDir := env.workspace.RepoCommonDir
-	if opts.expectedRepoCommonDir != "" {
-		expectedCommonDir = opts.expectedRepoCommonDir
-	}
-	expectedFormat := env.workspace.ObjectFormat
-	if opts.expectedObjectFormat != "" {
-		expectedFormat = opts.expectedObjectFormat
-	}
-	req := app.AttachProjectRequest{
-		RootPath:              env.workspace.GitRoot,
-		ExpectedHead:          expectedHead,
-		ExpectedRepoCommonDir: expectedCommonDir,
-		ExpectedObjectFormat:  expectedFormat,
-		Coordinator: app.AttachProfileSelection{
-			Name:    team.Coordinator.ProfileName,
-			Version: team.Coordinator.ProfileVersion,
-		},
-		Developer: app.AttachProfileSelection{
-			Name:    team.Developer.ProfileName,
-			Version: team.Developer.ProfileVersion,
-		},
-		MaxConcurrentRequests: team.MaxConcurrentRequests,
-	}
-	if opts.projectID != "" {
-		req.ProjectID = opts.projectID
-		if opts.hasReviewMode {
-			mode := domain.ReviewMode(team.ReviewMode)
-			req.ReviewMode = &mode
-		}
-	} else {
-		name := opts.name
-		if name == "" {
-			name = filepath.Base(env.workspace.GitRoot)
-		}
-		req.Name = name
-		if opts.hasDescription {
-			desc := opts.description
-			req.Description = &desc
-		}
-		mode := domain.ReviewMode(team.ReviewMode)
-		req.ReviewMode = &mode
-	}
-	if team.ReviewProfile != "" {
-		req.Review = &app.AttachProfileSelection{
-			Name:    team.ReviewProfile,
-			Version: team.ReviewProfileVersion,
-		}
-	}
-	if team.ResearchProfile != "" {
-		req.Research = &app.AttachProfileSelection{
-			Name:    team.ResearchProfile,
-			Version: team.ResearchProfileVersion,
-		}
-	}
-	if team.DeliveryChecksProfile != "" {
-		req.DeliveryChecks = &app.AttachProfileSelection{
-			Name:    team.DeliveryChecksProfile,
-			Version: team.DeliveryChecksVersion,
-		}
-	}
-	return req
 }

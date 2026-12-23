@@ -327,7 +327,7 @@ func initCmd(args []string, out, errOut io.Writer) int {
 		return initFail(errOut, 1, msg)
 	}
 	if report.Daemon.State == "running" {
-		return applyInitLiveDaemon(opts, env, report, out, errOut)
+		return applyInitLiveDaemon(ctx, opts, env, report, out, errOut)
 	}
 	return applyInitOfflinePrepare(opts, env, report, out, errOut)
 }
