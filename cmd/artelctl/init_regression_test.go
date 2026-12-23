@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"uuid"
@@ -1348,4 +1350,651 @@ func mustJSONString(t *testing.T, s string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestInitLoginHintsIsolationAndCodexNativeResearchCommand(t *testing.T) {
+	assertInitClaudeAndAllLoginHintsIsolated(t)
+	assertInitCodexNativeResearchPreservesCodexPath(t)
+}
+
+func assertInitClaudeAndAllLoginHintsIsolated(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"claude", "claude-agent-acp", "codex", "codex-acp", "agy", "openma-pi-acp"})
+	repo, _ := newTempGitRepo(t, canonicalProjectTempDir(t), "login-hints-repo")
+	claudeCLI := filepath.Join(fx.binDir, "claude")
+	codexCLI := filepath.Join(fx.binDir, "codex")
+	agyBin := filepath.Join(fx.binDir, "agy")
+
+	// 1. Claude + Codex: Claude must emit "auth login" with -u CLAUDE_CONFIG_DIR (never bare "login").
+	appliedCC, _ := runInitWithArgsJSON(t, 0,
+		"--apply", "--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--coordinator", "claude", "--coordinator-model", "claude-opus-4-6",
+		"--developer", "codex", "--developer-model", "gpt-5.4",
+	)
+	if appliedCC.Prepared == nil {
+		t.Fatalf("expected prepared section: %+v", appliedCC)
+	}
+	loginsCC := strings.Join(appliedCC.Prepared.LoginSteps, "\n")
+	if !strings.Contains(loginsCC, "-u CLAUDE_CONFIG_DIR") ||
+		!strings.Contains(loginsCC, shellQuote(claudeCLI)+" auth login") ||
+		strings.Contains(loginsCC, shellQuote(claudeCLI)+" login") {
+		t.Fatalf("Claude login hint must unset CLAUDE_CONFIG_DIR and use 'auth login':\n%s", loginsCC)
+	}
+	if !strings.Contains(loginsCC, "-u CODEX_HOME") || !strings.Contains(loginsCC, shellQuote(codexCLI)+" login") {
+		t.Fatalf("Codex login hint must unset CODEX_HOME and use 'login':\n%s", loginsCC)
+	}
+
+	// 2. agy + Pi: agy uses isolated 'login'; Pi emits textual guidance without guessing a CLI subcommand.
+	fxAP := newInitOfflineFixture(t, []string{"agy", "openma-pi-acp"})
+	appliedAP, _ := runInitWithArgsJSON(t, 0,
+		"--apply", "--json", "--root", repo, "--artelctl", fxAP.artelctl, "--arteld", fxAP.arteld,
+		"--coordinator", "agy", "--coordinator-model", "gemini-neon",
+		"--developer", "pi", "--developer-model", "provider/model-id",
+	)
+	if appliedAP.Prepared == nil {
+		t.Fatalf("expected prepared section for agy+pi: %+v", appliedAP)
+	}
+	loginsAP := strings.Join(appliedAP.Prepared.LoginSteps, "\n")
+	if !strings.Contains(loginsAP, "-u XDG_CONFIG_HOME") || !strings.Contains(loginsAP, filepath.Join(fxAP.binDir, "agy")+" login") {
+		t.Fatalf("agy login hint must unset XDG vars and use 'login':\n%s", loginsAP)
+	}
+	if !strings.Contains(loginsAP, "Configure provider credentials manually") || strings.Contains(loginsAP, "pi login") {
+		t.Fatalf("Pi login hint must stay textual without guessing a CLI command:\n%s", loginsAP)
+	}
+	// Empty/ambiguous subcommand spec must never emit a runnable shell command.
+	if ambiguous := buildSafeLoginHint(nil, initLoginHintSpec{binPath: agyBin, homeDir: fx.profiles, label: "unknown"}); strings.Contains(ambiguous, "/usr/bin/env") {
+		t.Fatalf("ambiguous login hint must omit runnable command, got %q", ambiguous)
+	}
+	assertInitNoSentinelExec(t, fx.marker)
+	assertInitNoSentinelExec(t, fxAP.marker)
+}
+
+func assertInitCodexNativeResearchPreservesCodexPath(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"codex", "codex-acp", "agy"})
+	base := canonicalProjectTempDir(t)
+	repo, _ := newTempGitRepo(t, base, "codex-res-cmd-repo")
+	customDir := filepath.Join(base, "custom-codex")
+	if err := os.MkdirAll(customDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	customCodex := writeProjectSentinel(t, customDir, "codex-custom", fx.marker)
+	codexACP := filepath.Join(fx.binDir, "codex-acp")
+
+	// 1. --with-research with explicit --codex-bin must save exact ["/usr/bin/env", "CODEX_PATH=<customCodex>", "<codexACP>"].
+	applied, _ := runInitWithArgsJSON(t, 0,
+		"--apply", "--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--codex-bin", customCodex, "--codex-acp-bin", codexACP,
+		"--coordinator", "codex", "--coordinator-model", "gpt-5.4",
+		"--developer", "agy", "--developer-model", "gemini-neon",
+		"--with-research", "--research", "codex-native", "--research-model", "gpt-5.4",
+	)
+	if applied.Status != "prepared" {
+		t.Fatalf("expected prepared status, got %+v", applied)
+	}
+	cfg, err := acp.ReadConfig(fx.acpCfgPath)
+	if err != nil {
+		t.Fatalf("read prepared acp.json: %v", err)
+	}
+	resProf := cfg.ResearchProfiles["codex-native"]
+	wantCmd := []string{"/usr/bin/env", "CODEX_PATH=" + customCodex, codexACP}
+	if resProf.Profile == nil || !strings.EqualFold(strings.Join(resProf.Profile.Command, "\x00"), strings.Join(wantCmd, "\x00")) {
+		t.Fatalf("native research profile must preserve exact CODEX_PATH command %v, got %+v", wantCmd, resProf.Profile)
+	}
+
+	// 2. Unverified --codex-bin (missing interpreter on research TrustedSystemPATH) must block native research instead of falling back.
+	badCodex := filepath.Join(customDir, "bad-codex")
+	// #nosec G306 -- Test fixture script with missing interpreter for fail-closed research launch validation.
+	if err := os.WriteFile(badCodex, []byte("#!/usr/bin/env nonexistent-research-interp-xyz\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fxBad := newInitOfflineFixture(t, []string{"codex", "codex-acp", "agy"})
+	prevBad, _ := runInitWithArgsJSON(t, 0,
+		"--json", "--root", repo, "--artelctl", fxBad.artelctl, "--arteld", fxBad.arteld,
+		"--codex-bin", badCodex, "--codex-acp-bin", filepath.Join(fxBad.binDir, "codex-acp"),
+		"--coordinator", "agy", "--coordinator-model", "gemini-neon",
+		"--developer", "agy", "--developer-model", "gemini-neon",
+		"--with-research", "--research-model", "gpt-5.4",
+	)
+	if !hasInitIssueCode(prevBad.Blockers, "native_research_agent_unavailable") {
+		t.Fatalf("unverified --codex-bin must block native research creation: %+v", prevBad.Blockers)
+	}
+	_, _ = runInitCLI(t, 1,
+		"--apply", "--root", repo, "--artelctl", fxBad.artelctl, "--arteld", fxBad.arteld,
+		"--codex-bin", badCodex, "--codex-acp-bin", filepath.Join(fxBad.binDir, "codex-acp"),
+		"--coordinator", "agy", "--coordinator-model", "gemini-neon",
+		"--developer", "agy", "--developer-model", "gemini-neon",
+		"--with-research", "--research-model", "gpt-5.4",
+	)
+	assertPathsAbsent(t, fxBad.acpCfgPath)
+	assertInitNoSentinelExec(t, fx.marker)
+	assertInitNoSentinelExec(t, fxBad.marker)
+}
+
+func TestInitOfflineNewRevmuxBinaryDirAndManagedWorktreeDestination(t *testing.T) {
+	assertInitNewRevmuxBinaryDirRulesEnforced(t)
+	assertInitManagedWorktreeParentAllowedWhileUnsafeDestBlocked(t)
+}
+
+func assertInitNewRevmuxBinaryDirRulesEnforced(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"agy"})
+	base := canonicalProjectTempDir(t)
+	repo, _ := newTempGitRepo(t, base, "repo")
+
+	// 1. /tmp/.../base/revmux when repo is /tmp/.../base/repo: filepath.Dir(revmux) contains repo -> MUST NOT prepare.
+	parentOverlapRevmux := writeProjectSentinel(t, base, "revmux", fx.marker)
+	// 2. /tmp/.../data-base/revmux when data-dir is /tmp/.../data-base/data: filepath.Dir(revmux) contains data-dir -> MUST NOT prepare.
+	dataBase := filepath.Join(base, "data-base")
+	if err := os.MkdirAll(dataBase, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dataOverlapRevmux := writeProjectSentinel(t, dataBase, "revmux", fx.marker)
+	// 3. Colon in revmux binary directory -> MUST NOT prepare.
+	colonDir := filepath.Join(base, "rev:colon")
+	if err := os.MkdirAll(colonDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	colonRevmux := writeProjectSentinel(t, colonDir, "revmux", fx.marker)
+
+	for _, tc := range []struct {
+		label   string
+		revBin  string
+		dataDir string
+	}{
+		{"dir-overlaps-repo", parentOverlapRevmux, fx.dataDir},
+		{"dir-overlaps-daemon-data", dataOverlapRevmux, filepath.Join(dataBase, "data")},
+		{"dir-contains-colon", colonRevmux, fx.dataDir},
+	} {
+		args := []string{
+			"--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+			"--data-dir", tc.dataDir, "--revmux-bin", tc.revBin,
+			"--coordinator", "agy", "--coordinator-model", "m1",
+			"--developer", "agy", "--developer-model", "m1",
+			"--review-mode", "revmux",
+		}
+		prev, _ := runInitWithArgsJSON(t, 0, append([]string{"--json"}, args...)...)
+		if prev.Dependencies.RevmuxInstalled || len(prev.Blockers) == 0 {
+			t.Fatalf("[%s] invalid revmux binary dir must block preview: deps=%+v blockers=%+v", tc.label, prev.Dependencies, prev.Blockers)
+		}
+		if _, errApply := runInitCLI(t, 1, append([]string{"--apply"}, args...)...); errApply == "" {
+			t.Fatalf("[%s] invalid revmux binary dir must block --apply", tc.label)
+		}
+		assertPathsAbsent(t, fx.acpCfgPath)
+	}
+
+	// 4. Clean external revmux binary dir prepares cleanly (and rejects a pre-existing regular file at revmux-default-config).
+	cleanRevDir := filepath.Join(base, "clean-revmux")
+	if err := os.MkdirAll(cleanRevDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cleanRevmux := writeProjectSentinel(t, cleanRevDir, "revmux", fx.marker)
+	badCfgPath := filepath.Join(fx.profiles, "revmux-default-config")
+	if err := os.MkdirAll(fx.profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.WritePrivateFile(badCfgPath, []byte("not-a-dir\n"), true); err != nil {
+		t.Fatal(err)
+	}
+	_, errNotDir := runInitCLI(t, 1,
+		"--apply", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--revmux-bin", cleanRevmux,
+		"--coordinator", "agy", "--coordinator-model", "m1",
+		"--developer", "agy", "--developer-model", "m1",
+		"--review-mode", "revmux",
+	)
+	if errNotDir == "" {
+		t.Fatalf("pre-existing non-directory at staged revmux config_dir must fail before commit")
+	}
+	assertPathsAbsent(t, fx.acpCfgPath)
+	_ = os.Remove(badCfgPath)
+
+	okPrep, _ := runInitWithArgsJSON(t, 0,
+		"--apply", "--json", "--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--revmux-bin", cleanRevmux,
+		"--coordinator", "agy", "--coordinator-model", "m1",
+		"--developer", "agy", "--developer-model", "m1",
+		"--review-mode", "revmux",
+	)
+	if okPrep.Status != "prepared" {
+		t.Fatalf("clean external revmux must prepare cleanly: %+v", okPrep)
+	}
+	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func assertInitManagedWorktreeParentAllowedWhileUnsafeDestBlocked(t *testing.T) {
+	t.Helper()
+	fx := newInitOfflineFixture(t, []string{"agy"})
+	base := canonicalProjectTempDir(t)
+	repo, _ := newTempGitRepo(t, base, "managed-wt-repo")
+
+	// Create a managed request checkout inside <data-dir>.worktrees/<request-id>, matching arteld's normal layout.
+	wtParent := filepath.Clean(fx.dataDir) + ".worktrees"
+	managedWT := filepath.Join(wtParent, uuid.NewV4().String())
+	if err := os.MkdirAll(wtParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runCLIGit(t, repo, "worktree", "add", "-q", "-b", "req-saved", managedWT, "HEAD")
+
+	// 1. Repeat offline preview and --apply with standard external private destinations must SUCCEED (no false offline_destination_invalid).
+	common := []string{
+		"--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+		"--data-dir", fx.dataDir, "--token-file", fx.tokenPath,
+		"--coordinator", "agy", "--coordinator-model", "m1",
+		"--developer", "agy", "--developer-model", "m1",
+	}
+	prevOK, _ := runInitWithArgsJSON(t, 0, append([]string{"--json"}, common...)...)
+	if hasInitIssueCode(prevOK.Blockers, "offline_destination_invalid") {
+		t.Fatalf("managed .worktrees/<request-id> must not trigger offline_destination_invalid: %+v", prevOK.Blockers)
+	}
+	appliedOK, _ := runInitWithArgsJSON(t, 0, append([]string{"--apply", "--json"}, common...)...)
+	if appliedOK.Status != "prepared" {
+		t.Fatalf("repeat offline prepare with managed .worktrees/<request-id> must succeed: %+v", appliedOK)
+	}
+
+	// 2. Private destinations inside managedWT or inside repo MUST STILL be blocked!
+	for _, extra := range [][]string{
+		{"--acp-config", filepath.Join(managedWT, "acp.json")},
+		{"--profiles-dir", filepath.Join(managedWT, "profiles")},
+		{"--token-file", filepath.Join(managedWT, "owner.token")},
+		{"--acp-config", filepath.Join(repo, "acp.json")},
+		{"--data-dir", filepath.Join(repo, "data")},
+	} {
+		args := append([]string{
+			"--root", repo, "--artelctl", fx.artelctl, "--arteld", fx.arteld,
+			"--coordinator", "agy-coordinator", "--developer", "agy-developer",
+		}, extra...)
+		prevBad, _ := runInitWithArgsJSON(t, 0, append([]string{"--json"}, args...)...)
+		if !hasInitIssueCode(prevBad.Blockers, "offline_destination_invalid") {
+			t.Fatalf("unsafe destination %v must still block with offline_destination_invalid: %+v", extra, prevBad.Blockers)
+		}
+		_, _ = runInitCLI(t, 1, append([]string{"--apply"}, args...)...)
+	}
+	assertInitNoSentinelExec(t, fx.marker)
+}
+
+func TestInitPinnedReplayResilienceAcrossMutableStateAndTampering(t *testing.T) {
+	assertInitPinnedReplayAcrossProjectReviewModeChange(t)
+	assertInitPinnedReplayAcrossResearchProbeFailure(t)
+	assertInitFullyPinnedReplayAcrossEmptyCatalogAndProjectsListFailure(t)
+}
+
+func assertInitPinnedReplayAcrossProjectReviewModeChange(t *testing.T) {
+	t.Helper()
+	env, _, marker, _ := newProjectAttachCLITestEnv(t)
+	base := canonicalProjectTempDir(t)
+	repo, head := newTempGitRepo(t, base, "replay-revmode-change")
+	commonDir := filepath.Join(repo, ".git")
+
+	// Register unbound project with review_mode=revmux.
+	proj := env.registerProject(t, "--name", "RevMode Replay", "--root", repo, "--review-mode", "revmux")
+	reqKey := uuid.NewV4().String()
+	proxy := newDropFirstAttachResponseProxy(t, env, reqKey)
+	attachArgs := []string{
+		"--apply", "--approve-attach", "--json",
+		"--project", proj.ID, "--root", repo,
+		"--expected-head", head,
+		"--expected-repo-common-dir", commonDir,
+		"--expected-object-format", "sha1",
+		"--review-mode", "revmux", "--review", "revmux-std",
+		"--request-id", reqKey,
+		"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	_, errDrop := runInitCLI(t, 1, attachArgs...)
+	dropped, _ := proxy.snapshot()
+	if dropped != 1 || !strings.Contains(errDrop, reqKey) {
+		t.Fatalf("expected dropped response with key %s, dropped=%d err=%q", reqKey, dropped, errDrop)
+	}
+
+	// Mutate registered project's review_mode from revmux -> coordinator AFTER commit via PATCH /v1/projects/{id}!
+	curProj, found, err := env.store.Project(t.Context(), proj.ID)
+	if err != nil || !found {
+		t.Fatalf("load project after attach: found=%v err=%v", found, err)
+	}
+	var updated map[string]any
+	if _, err := doProjectRequest(env.endpoint, env.token, http.MethodPatch, "/v1/projects/"+proj.ID, uuid.NewV4().String(), projectDefaultClientTimeout, map[string]any{
+		"review_mode":      "coordinator",
+		"expected_version": curProj.Version,
+	}, &updated); err != nil {
+		t.Fatalf("PATCH project review_mode failed: %v", err)
+	}
+
+	// Exact pinned replay with original flags & original UUID MUST still recover the stored receipt!
+	rawReplay, errReplay := runInitCLI(t, 0, attachArgs...)
+	if errReplay != "" {
+		t.Fatalf("exact replay after project review_mode change failed: %q", errReplay)
+	}
+	rep := decodeInitJSON(t, rawReplay)
+	if rep.Status != "attached" || rep.Attachment == nil || rep.Attachment.Project.ID != proj.ID {
+		t.Fatalf("unexpected replay after review_mode change: %+v", rep)
+	}
+	_, bodies := proxy.snapshot()
+	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
+		t.Fatalf("replay payload drifted after review_mode change:\nfirst:  %s\nsecond: %s", bodies[0], bodies[1])
+	}
+
+	// Tampering payload with the SAME --request-id (e.g., switching --review-mode to coordinator) must fail with idempotency conflict.
+	tamperedArgs := []string{
+		"--apply", "--approve-attach", "--json",
+		"--project", proj.ID, "--root", repo,
+		"--expected-head", head,
+		"--expected-repo-common-dir", commonDir,
+		"--expected-object-format", "sha1",
+		"--review-mode", "coordinator", "--review", "revmux-std",
+		"--request-id", reqKey,
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	if _, errTamper := runInitCLI(t, 1, tamperedArgs...); errTamper == "" {
+		t.Fatalf("tampered replay payload with same --request-id must be rejected")
+	}
+
+	// Fresh UUID with mismatched --review-mode revmux on the now-coordinator project must be rejected by daemon.
+	freshArgs := []string{
+		"--apply", "--approve-attach", "--json",
+		"--project", proj.ID, "--root", repo,
+		"--expected-head", head,
+		"--expected-repo-common-dir", commonDir,
+		"--expected-object-format", "sha1",
+		"--review-mode", "revmux", "--review", "revmux-std",
+		"--request-id", uuid.NewV4().String(),
+		"--endpoint", env.endpoint, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+	if _, errFresh := runInitCLI(t, 1, freshArgs...); errFresh == "" {
+		t.Fatalf("fresh UUID with mismatched --review-mode must be rejected by daemon")
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func assertInitPinnedReplayAcrossResearchProbeFailure(t *testing.T) {
+	t.Helper()
+	if acp.ProbeResearchSupervision() != nil {
+		t.Skip("host lacks Linux research supervision support")
+	}
+	origSup := probeResearchSupervision
+	origLL := probeLandlockIsolation
+	t.Cleanup(func() {
+		probeResearchSupervision = origSup
+		probeLandlockIsolation = origLL
+	})
+
+	// 1. Native research: commit succeeds, response dropped, then local supervision probe FAILS -> exact replay still recovers receipt!
+	base := canonicalProjectTempDir(t)
+	repoN, headN := newTempGitRepo(t, base, "replay-native-probe-fail")
+	resHome := filepath.Join(canonicalProjectTempDir(t), "res-home")
+	if err := os.MkdirAll(filepath.Join(resHome, ".codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	polPath := filepath.Join(resHome, ".codex", "config.toml")
+	if err := local.WritePrivateFile(polPath, []byte(app.RenderCodexResearchPolicyTOML(repoN)), true); err != nil {
+		t.Fatal(err)
+	}
+	envN, markerN, _ := newLiveInitEnvWithCodexResearch(t, resHome, polPath)
+	keyN := uuid.NewV4().String()
+	proxyN := newDropFirstAttachResponseProxy(t, envN, keyN)
+	argsN := []string{
+		"--apply", "--approve-attach", "--json",
+		"--name", "Native Probe Replay", "--root", repoN,
+		"--expected-head", headN,
+		"--expected-repo-common-dir", filepath.Join(repoN, ".git"),
+		"--expected-object-format", "sha1",
+		"--coordinator", "coord", "--developer", "dev", "--research", "codex-native",
+		"--request-id", keyN,
+		"--endpoint", proxyN.url, "--token-file", envN.tokenPath, "--data-dir", envN.dataDir,
+	}
+	if _, errDrop := runInitCLI(t, 1, argsN...); !strings.Contains(errDrop, keyN) {
+		t.Fatalf("expected dropped native research attach with key %s, got %q", keyN, errDrop)
+	}
+	// Simulate local supervision probe failure after commit.
+	probeResearchSupervision = func() error { return acp.ErrResearchSupervisionUnavailable }
+	rawReplayN, errReplayN := runInitCLI(t, 0, argsN...)
+	if errReplayN != "" {
+		t.Fatalf("exact native research replay must succeed despite local probe failure: %q", errReplayN)
+	}
+	if rep := decodeInitJSON(t, rawReplayN); rep.Status != "attached" || rep.Attachment == nil || len(envN.listProjects(t)) != 1 {
+		t.Fatalf("unexpected native research replay result: %+v items=%+v", rep, envN.listProjects(t))
+	}
+	_, bodiesN := proxyN.snapshot()
+	if len(bodiesN) != 2 || !bytes.Equal(bodiesN[0], bodiesN[1]) {
+		t.Fatalf("native research replay payload drifted")
+	}
+
+	// 2. Landlock research: if host supports Landlock, commit + drop + fail local Landlock probe -> exact replay recovers receipt;
+	//    on hosts without Landlock ABI >= 9, fresh UUID with --isolation landlock --research landlock-std still reaches daemon and fails closed with 0 projects.
+	probeResearchSupervision = origSup
+	envLL, markerLL, _ := newLiveInitEnvWithResearch(t, true)
+	repoLL, headLL := newTempGitRepo(t, base, "replay-landlock-probe-fail")
+	keyLL := uuid.NewV4().String()
+	proxyLL := newDropFirstAttachResponseProxy(t, envLL, keyLL)
+	argsLL := []string{
+		"--apply", "--approve-attach", "--json",
+		"--name", "Landlock Probe Replay", "--root", repoLL,
+		"--expected-head", headLL,
+		"--expected-repo-common-dir", filepath.Join(repoLL, ".git"),
+		"--expected-object-format", "sha1",
+		"--coordinator", "coord", "--developer", "dev",
+		"--isolation", "landlock", "--research", "landlock-std",
+		"--request-id", keyLL,
+		"--endpoint", proxyLL.url, "--token-file", envLL.tokenPath, "--data-dir", envLL.dataDir,
+	}
+	if acp.ProbeResearchIsolation() == nil {
+		if _, errDrop := runInitCLI(t, 1, argsLL...); !strings.Contains(errDrop, keyLL) {
+			t.Fatalf("expected dropped landlock attach with key %s, got %q", keyLL, errDrop)
+		}
+		probeLandlockIsolation = func() error { return errors.New("landlock toggled unavailable") }
+		rawReplayLL, errReplayLL := runInitCLI(t, 0, argsLL...)
+		if errReplayLL != "" {
+			t.Fatalf("exact landlock replay must succeed despite local Landlock probe failure: %q", errReplayLL)
+		}
+		if rep := decodeInitJSON(t, rawReplayLL); rep.Status != "attached" || rep.Attachment == nil || len(envLL.listProjects(t)) != 1 {
+			t.Fatalf("unexpected landlock replay result: %+v items=%+v", rep, envLL.listProjects(t))
+		}
+	} else {
+		probeLandlockIsolation = func() error { return errors.New("landlock unavailable") }
+		if _, errDaemon := runInitCLI(t, 1, argsLL...); !strings.Contains(errDaemon, "Landlock") || len(envLL.listProjects(t)) != 0 {
+			t.Fatalf("fresh UUID with Landlock on unsupported host must be rejected by daemon with 0 projects: err=%q items=%+v", errDaemon, envLL.listProjects(t))
+		}
+	}
+	assertInitNoSentinelExec(t, markerN)
+	assertInitNoSentinelExec(t, markerLL)
+}
+
+type mutableCatalogReplayProxy struct {
+	url            string
+	mu             sync.Mutex
+	dropped        int
+	bodies         [][]byte
+	emptyCatalog   bool
+	failProjectLst bool
+}
+
+func (p *mutableCatalogReplayProxy) setMode(emptyCat, failProj bool) {
+	p.mu.Lock()
+	p.emptyCatalog = emptyCat
+	p.failProjectLst = failProj
+	p.mu.Unlock()
+}
+
+func (p *mutableCatalogReplayProxy) recordedBodies() [][]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([][]byte, len(p.bodies))
+	for i, b := range p.bodies {
+		out[i] = slices.Clone(b)
+	}
+	return out
+}
+
+func newMutableCatalogReplayProxy(t *testing.T, env *projectCLITestEnv, reqKey string) *mutableCatalogReplayProxy {
+	t.Helper()
+	st := &mutableCatalogReplayProxy{}
+	srv := localtest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st.mu.Lock()
+		wantEmptyCat, wantFailProj := st.emptyCatalog, st.failProjectLst
+		st.mu.Unlock()
+		if wantEmptyCat && r.Method == http.MethodGet && r.URL.Path == "/v1/acp/profiles" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"acp_config_loaded":true,"profiles":[],"review_profiles":[],"research_profiles":[{"name":"codex-native","version":"` + strings.Repeat("b", 64) + `","mode":"landlock"}],"delivery_check_profiles":[]}`))
+			return
+		}
+		if wantFailProj && r.Method == http.MethodGet && r.URL.Path == "/v1/projects" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"projects_list_temporarily_unavailable"}`))
+			return
+		}
+		forwardOrDropReplayProxy(t, env, st, reqKey, w, r)
+	}))
+	t.Cleanup(srv.Close)
+	st.url = srv.URL
+	return st
+}
+
+func forwardOrDropReplayProxy(t *testing.T, env *projectCLITestEnv, st *mutableCatalogReplayProxy, reqKey string, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	var reqBody []byte
+	if r.Body != nil {
+		var err error
+		reqBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = r.Body.Close()
+	}
+	isTarget := r.Method == http.MethodPost && r.URL.Path == "/v1/projects/attach" && r.Header.Get("Idempotency-Key") == reqKey
+	if isTarget {
+		st.mu.Lock()
+		st.bodies = append(st.bodies, slices.Clone(reqBody))
+		st.mu.Unlock()
+	}
+	reqClone := r.Clone(r.Context())
+	reqClone.RequestURI = ""
+	reqClone.URL.Scheme = "https"
+	reqClone.URL.Host = env.server.Listener.Addr().String()
+	reqClone.Host = env.server.Listener.Addr().String()
+	reqClone.Body = io.NopCloser(bytes.NewReader(reqBody))
+	reqClone.ContentLength = int64(len(reqBody))
+	// #nosec G704 -- Loopback test proxy forwarding exclusively to in-process httptest server.
+	resp, err := env.server.Client().Do(reqClone)
+	if err != nil {
+		t.Errorf("proxy forward failed: %v", err)
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if isTarget {
+		st.mu.Lock()
+		shouldDrop := st.dropped == 0
+		if shouldDrop {
+			st.dropped++
+		}
+		st.mu.Unlock()
+		if shouldDrop {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+	}
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func assertInitFullyPinnedReplayAcrossEmptyCatalogAndProjectsListFailure(t *testing.T) {
+	t.Helper()
+	if acp.ProbeResearchSupervision() != nil {
+		t.Skip("host lacks Linux research supervision support")
+	}
+	base := canonicalProjectTempDir(t)
+	repo, head := newTempGitRepo(t, base, "fully-pinned-replay")
+	resHome := filepath.Join(canonicalProjectTempDir(t), "fp-res-home")
+	if err := os.MkdirAll(filepath.Join(resHome, ".codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	polPath := filepath.Join(resHome, ".codex", "config.toml")
+	if err := local.WritePrivateFile(polPath, []byte(app.RenderCodexResearchPolicyTOML(repo)), true); err != nil {
+		t.Fatal(err)
+	}
+	env, marker, cfg := newLiveInitEnvWithCodexResearch(t, resHome, polPath)
+	coordVer := cfg.Profiles["coord"].Version()
+	devVer := cfg.Profiles["dev"].Version()
+	resVer := cfg.ResearchProfiles["codex-native"].Version()
+	reqKey := uuid.NewV4().String()
+	proxy := newMutableCatalogReplayProxy(t, env, reqKey)
+
+	pinnedArgs := []string{
+		"--apply", "--approve-attach", "--json",
+		"--name", "Fully Pinned", "--root", repo,
+		"--expected-head", head,
+		"--expected-repo-common-dir", filepath.Join(repo, ".git"),
+		"--expected-object-format", "sha1",
+		"--coordinator", "coord", "--coordinator-version", coordVer,
+		"--developer", "dev", "--developer-version", devVer,
+		"--isolation", "native", "--research", "codex-native", "--research-version", resVer,
+		"--request-id", reqKey,
+		"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	}
+
+	// 1. First attempt commits on daemon, proxy drops response.
+	if _, errDrop := runInitCLI(t, 1, pinnedArgs...); !strings.Contains(errDrop, reqKey) {
+		t.Fatalf("expected dropped response with key %s, got %q", reqKey, errDrop)
+	}
+
+	// 2. Replay while /v1/acp/profiles returns profiles:[] and a different-version/different-mode research profile:
+	//    must NOT panic, must recover stored receipt with clean JSON (zero blockers, full attached team).
+	proxy.setMode(true, false)
+	rawEmptyCat, errEmptyCat := runInitCLI(t, 0, pinnedArgs...)
+	if errEmptyCat != "" {
+		t.Fatalf("fully pinned replay with empty catalog failed: %q", errEmptyCat)
+	}
+	assertRecoveredAttachedJSON(t, "empty-catalog", rawEmptyCat, coordVer, devVer, resVer)
+
+	// Unpinned request (no explicit --coordinator/--developer) against empty catalog must fail cleanly without panic or mutation.
+	_, errUnpinned := runInitCLI(t, 1,
+		"--apply", "--approve-attach", "--json",
+		"--name", "Unpinned Empty Cat", "--root", repo,
+		"--expected-head", head, "--request-id", uuid.NewV4().String(),
+		"--endpoint", proxy.url, "--token-file", env.tokenPath, "--data-dir", env.dataDir,
+	)
+	if !strings.Contains(errUnpinned, "both coordinator and developer") {
+		t.Fatalf("expected clean error for unpinned request on empty catalog, got %q", errUnpinned)
+	}
+
+	// 3. Replay while GET /v1/projects fails with HTTP 503 (POST /v1/projects/attach & readiness remain available):
+	//    must STILL reach POST for receipt recovery with clean JSON and zero stale blockers.
+	proxy.setMode(false, true)
+	rawFailProj, errFailProj := runInitCLI(t, 0, pinnedArgs...)
+	if errFailProj != "" {
+		t.Fatalf("fully pinned replay with failing GET /v1/projects failed: %q", errFailProj)
+	}
+	assertRecoveredAttachedJSON(t, "failed-projects-list", rawFailProj, coordVer, devVer, resVer)
+
+	gotBodies := proxy.recordedBodies()
+	if len(gotBodies) != 3 || !bytes.Equal(gotBodies[0], gotBodies[1]) || !bytes.Equal(gotBodies[0], gotBodies[2]) {
+		t.Fatalf("fully pinned replays drifted request bodies: count=%d", len(gotBodies))
+	}
+	if items := env.listProjects(t); len(items) != 1 {
+		t.Fatalf("expected exactly 1 attached project (no duplicates), got %+v", items)
+	}
+	assertInitNoSentinelExec(t, marker)
+}
+
+func assertRecoveredAttachedJSON(t *testing.T, label, raw, coordVer, devVer, resVer string) {
+	t.Helper()
+	rep := decodeInitJSON(t, raw)
+	if rep.Status != "attached" || !rep.Applied || rep.Attachment == nil || rep.Readiness == nil || !rep.Readiness.Ready {
+		t.Fatalf("[%s] expected attached+ready report, got %+v", label, rep)
+	}
+	if len(rep.Blockers) != 0 || len(rep.MissingInputs) != 0 {
+		t.Fatalf("[%s] recovered attached+ready report must not retain stale blockers/missing_inputs: blockers=%+v missing=%+v", label, rep.Blockers, rep.MissingInputs)
+	}
+	if rep.Team.Coordinator.ProfileName != "coord" || rep.Team.Coordinator.ProfileVersion != coordVer ||
+		rep.Team.Developer.ProfileName != "dev" || rep.Team.Developer.ProfileVersion != devVer ||
+		rep.Team.ResearchProfile != "codex-native" || rep.Team.ResearchProfileVersion != resVer {
+		t.Fatalf("[%s] recovered attached report must reflect authoritative team/research from receipt+readiness: %+v", label, rep.Team)
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -999,19 +1000,53 @@ func checkRevmuxDir(path, prefix string, protected []string, issues *[]Readiness
 	return ok
 }
 
+// VerifyReviewBinaryPath validates a revmux executable path against canonicality,
+// PATH-separator safety, and protected path boundaries (including its parent dir)
+// without executing revmux.
+func VerifyReviewBinaryPath(path string, protected []string) []ReadinessIssue {
+	issues := make([]ReadinessIssue, 0, 2)
+	checkRevmuxBinary(path, protected, &issues)
+	return issues
+}
+
 // VerifyReviewProfilePaths validates an existing revmux review profile's binary,
 // config_dir, home, path_dirs, and optional agy_bin against canonicality,
 // existence/accessibility, and protected path boundaries without running revmux.
 func VerifyReviewProfilePaths(cfg acp.ReviewConfig, protected []string) []ReadinessIssue {
+	return VerifyReviewProfileCandidate(cfg, protected, nil)
+}
+
+// VerifyReviewProfileCandidate validates a revmux review profile (either existing
+// or staged for creation) using the daemon's exact path rules without running revmux.
+// Only directories explicitly listed in stagedDirs are permitted to be absent;
+// if a staged directory already exists it is validated with checkRevmuxDir too.
+func VerifyReviewProfileCandidate(cfg acp.ReviewConfig, protected, stagedDirs []string) []ReadinessIssue {
 	issues := make([]ReadinessIssue, 0, 4)
 	checkRevmuxBinary(cfg.Binary, protected, &issues)
-	checkRevmuxDir(cfg.ConfigDir, "revmux_config_dir", protected, &issues)
-	checkRevmuxDir(cfg.Home, "revmux_home", protected, &issues)
+	checkRevmuxCandidateDir(cfg.ConfigDir, "revmux_config_dir", protected, stagedDirs, &issues)
+	checkRevmuxCandidateDir(cfg.Home, "revmux_home", protected, stagedDirs, &issues)
 	checkRevmuxPathDirs(cfg.PathDirs, protected, &issues)
 	if cfg.AgyBin != "" {
 		checkRevmuxAgyBin(cfg.AgyBin, protected, &issues)
 	}
 	return issues
+}
+
+func checkRevmuxCandidateDir(path, prefix string, protected, stagedDirs []string, issues *[]ReadinessIssue) {
+	if path != "" && slices.Contains(stagedDirs, filepath.Clean(path)) {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path || local.CheckNoSymlinks(path) != nil {
+			appendUniqueIssue(issues, prefix+"_not_canonical", "configured "+strings.ReplaceAll(prefix, "_", " ")+" must be a clean canonical absolute directory")
+			return
+		}
+		if pathOverlapsAnyRoot(path, protected) {
+			appendUniqueIssue(issues, "revmux_path_overlap", "revmux configuration or home directory overlaps protected repository or daemon paths")
+			return
+		}
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			return
+		}
+	}
+	checkRevmuxDir(path, prefix, protected, issues)
 }
 
 func checkRevmuxPathDirs(dirs, protected []string, issues *[]ReadinessIssue) bool {

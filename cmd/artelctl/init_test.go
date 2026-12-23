@@ -2360,7 +2360,7 @@ func assertInitUntrustedSymlinkPATHArtelctlAndClaudeHints(t *testing.T, fx initT
 		t.Fatalf("symlinked PATH repo arteld must be omitted from prepared hints: %+v next=%+v", claudeApplied.Prepared, claudeApplied.NextSteps)
 	}
 	loginText := strings.Join(claudeApplied.Prepared.LoginSteps, "\n")
-	if strings.Contains(loginText, repoClaude) || strings.Contains(loginText, " claude login") {
+	if strings.Contains(loginText, repoClaude) || strings.Contains(loginText, " claude login") || strings.Contains(loginText, " auth login") {
 		t.Fatalf("login_steps must not recommend repo or bare claude login:\n%s", loginText)
 	}
 }

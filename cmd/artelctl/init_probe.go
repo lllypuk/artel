@@ -585,6 +585,10 @@ func probeDependencies(opts initCLIOptions, artelctlPath string, blocked []strin
 	gitPath, gitOK := resolveTrustedGitOutsideBlocked(blocked)
 	nodePath, nodeOK := resolveExecutableInPATH("node", acp.RoleLaunchPATH(artelctlPath), blocked)
 	revmuxPath, revmuxOK := resolvePathBinaryOutsideBlocked(opts.revmuxBin, "revmux", blocked)
+	if revmuxOK && len(app.VerifyReviewBinaryPath(revmuxPath, blocked)) > 0 {
+		revmuxPath = ""
+		revmuxOK = false
+	}
 	_, envOK := resolveAbsoluteOutsideBlocked("/usr/bin/env", blocked)
 
 	supOK := probeInitResearchMode(acp.ResearchNative) == nil
