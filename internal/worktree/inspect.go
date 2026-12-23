@@ -21,6 +21,30 @@ type ProjectInspectionIssue struct {
 	Message string
 }
 
+// RepoIdentity holds the verified canonical Git common directory and storage
+// object format ("sha1" or "sha256") for a non-bare local Git checkout root.
+type RepoIdentity struct {
+	CommonDir    string
+	ObjectFormat string
+}
+
+// InspectRepoIdentity performs read-only verification that projectRoot is a
+// canonical, symlink-free, non-bare Git worktree root and returns its canonical
+// Git common directory and storage object format.
+func InspectRepoIdentity(ctx context.Context, projectRoot string) (RepoIdentity, error) {
+	if err := validateProjectRootPath(projectRoot); err != nil {
+		return RepoIdentity{}, err
+	}
+	repo, err := inspectRepoIdentity(ctx, defaultGitTimeout, projectRoot)
+	if err != nil {
+		return RepoIdentity{}, err
+	}
+	return RepoIdentity{
+		CommonDir:    repo.commonDir,
+		ObjectFormat: repo.objectFormat,
+	}, nil
+}
+
 // ProjectInspection reports read-only Git, HEAD, and worktree constraint checks
 // for a registered project without creating branches, worktrees, or files.
 type ProjectInspection struct {

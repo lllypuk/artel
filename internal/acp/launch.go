@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/lllypuk/artel/internal/local"
 )
 
 // binprmBufSize matches Linux BINPRM_BUF_SIZE (/usr/include/linux/binfmts.h).
@@ -103,6 +105,7 @@ type launchLandlockPolicy struct {
 }
 
 type launchOptions struct {
+	boundProfile bool
 	scope        launchScope
 	path         string
 	blockedPaths []string
@@ -132,14 +135,66 @@ func roleLaunchPATHChecked(artelctl string) (string, error) {
 // VerifyRoleLaunch parses and verifies an ordinary coordinator or developer ACP
 // command in RoleLaunchPATH(artelctl) without executing the command.
 func VerifyRoleLaunch(command []string, artelctl string) (ResolvedLaunch, error) {
+	return VerifyRoleLaunchWithBlockedPaths(command, artelctl)
+}
+
+// VerifyRoleLaunchWithBlockedPaths parses and verifies an ordinary coordinator
+// or developer ACP command in RoleLaunchPATH(artelctl) without executing it,
+// rejecting any configured path, resolved target, intermediate symlink hop,
+// PATH directory, or artelctl path that overlaps blockedPaths.
+func VerifyRoleLaunchWithBlockedPaths(command []string, artelctl string, blockedPaths ...string) (ResolvedLaunch, error) {
+	blocked := cleanNonEmptyPaths(blockedPaths)
+	if len(blocked) > 0 && artelctl != "" {
+		if err := verifyArtelctlOutsideBlockedPaths(artelctl, blocked); err != nil {
+			return ResolvedLaunch{}, err
+		}
+	}
 	launchPATH, err := roleLaunchPATHChecked(artelctl)
 	if err != nil {
 		return ResolvedLaunch{}, err
 	}
 	return verifyLaunch(command, launchOptions{
-		scope: launchScopeRole,
-		path:  launchPATH,
+		scope:        launchScopeRole,
+		path:         launchPATH,
+		blockedPaths: blocked,
+		boundProfile: len(blocked) > 0,
 	})
+}
+
+func cleanNonEmptyPaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p != "" {
+			out = append(out, filepath.Clean(p))
+		}
+	}
+	return out
+}
+
+func verifyArtelctlOutsideBlockedPaths(artelctl string, blocked []string) error {
+	if !isSafeAbsoluteFilePath(artelctl) {
+		return errExecInvalid
+	}
+	if overlapsAnyPath(artelctl, blocked) {
+		return errPathBlocked
+	}
+	resolved, err := evalSymlinksNoMagicLinks(artelctl, blocked)
+	if err != nil {
+		if errors.Is(err, errPathBlocked) {
+			return errPathBlocked
+		}
+		if errors.Is(err, errMagicLinkPath) {
+			return errExecInvalid
+		}
+		return nil
+	}
+	if overlapsAnyPath(resolved, blocked) {
+		return errPathBlocked
+	}
+	return nil
 }
 
 func parseLaunch(command []string) (launchSpec, error) {
@@ -209,7 +264,7 @@ func resolveLaunch(spec launchSpec, opts launchOptions) (ResolvedLaunch, error) 
 	if len(spec.originalCommand) == 0 || len(spec.targetCommand) == 0 {
 		return ResolvedLaunch{}, errExecInvalid
 	}
-	envState := launchEnvState{scope: opts.scope, path: opts.path, blocked: opts.blockedPaths}
+	envState := launchEnvState{boundProfile: opts.boundProfile, scope: opts.scope, path: opts.path, blocked: opts.blockedPaths}
 	if envState.path == "" {
 		envState.path = researchFixedPATH
 	}
@@ -221,7 +276,7 @@ func resolveLaunch(spec launchSpec, opts launchOptions) (ResolvedLaunch, error) 
 	var primaryExec string
 	targetRole, targetPrefix := launchRoleExecutable, "executable"
 	if spec.envWrapper != "" {
-		resolvedEnv, err := verifyEnvBinary(spec.envWrapper, "executable")
+		resolvedEnv, err := verifyEnvBinary(spec.envWrapper, "executable", envState.blocked)
 		if err != nil {
 			return ResolvedLaunch{}, err
 		}
@@ -235,7 +290,7 @@ func resolveLaunch(spec launchSpec, opts launchOptions) (ResolvedLaunch, error) 
 		targetRole, targetPrefix = launchRoleTargetExecutable, "launch_target"
 	}
 
-	resolvedTarget, err := verifyRegularFile(spec.targetCommand[0], true, targetPrefix)
+	resolvedTarget, err := verifyRegularFileBlocked(spec.targetCommand[0], true, targetPrefix, envState.blocked)
 	if err != nil {
 		return ResolvedLaunch{}, err
 	}
@@ -263,8 +318,8 @@ func resolveLaunch(spec launchSpec, opts launchOptions) (ResolvedLaunch, error) 
 		deps = append(deps, shebangDeps...)
 	}
 
-	if isNodeExecutable(spec.targetCommand[0], resolvedTarget) {
-		scriptDep, err := verifyNodeScriptDependency(spec.targetCommand[1:])
+	if requiresScript(spec.targetCommand[0], resolvedTarget, opts.boundProfile) {
+		scriptDep, err := verifyScriptDependency(spec.targetCommand[1:], envState.blocked)
 		if err != nil {
 			return ResolvedLaunch{}, err
 		}
@@ -290,10 +345,11 @@ func resolveLaunch(spec launchSpec, opts launchOptions) (ResolvedLaunch, error) 
 }
 
 type launchEnvState struct {
-	scope     launchScope
-	path      string
-	codexPath string
-	blocked   []string
+	boundProfile bool
+	scope        launchScope
+	path         string
+	codexPath    string
+	blocked      []string
 }
 
 func (s *launchEnvState) applyAssignments(assignments []envAssignment) error {
@@ -326,11 +382,14 @@ func (s *launchEnvState) validatePathList(val string) error {
 		if dir == "" || !absolute(dir) || isProcessMagicLinkPath(dir) {
 			return errPathInvalid
 		}
-		if s.scope == launchScopeResearch && len(s.blocked) > 0 && overlapsAnyPath(dir, s.blocked) {
+		if len(s.blocked) > 0 && overlapsAnyPath(dir, s.blocked) {
 			return errPathBlocked
 		}
-		resolved, err := evalSymlinksNoMagicLinks(dir)
+		resolved, err := evalSymlinksNoMagicLinks(dir, s.blocked)
 		if err != nil {
+			if errors.Is(err, errPathBlocked) {
+				return errPathBlocked
+			}
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
 				continue
 			}
@@ -339,7 +398,7 @@ func (s *launchEnvState) validatePathList(val string) error {
 		if !utf8.ValidString(resolved) || strings.ContainsRune(resolved, 0) {
 			return errPathInvalid
 		}
-		if s.scope == launchScopeResearch && len(s.blocked) > 0 && overlapsAnyPath(resolved, s.blocked) {
+		if len(s.blocked) > 0 && overlapsAnyPath(resolved, s.blocked) {
 			return errPathBlocked
 		}
 	}
@@ -351,7 +410,16 @@ func isSafeAbsoluteFilePath(path string) bool {
 		absolute(path) && path != "/" && !isProcessMagicLinkPath(path)
 }
 
-func evalSymlinksNoMagicLinks(path string) (string, error) {
+func isWithinAnyBlocked(path string, blocked []string) bool {
+	for _, root := range blocked {
+		if root != "" && acpWithin(root, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func evalSymlinksNoMagicLinks(path string, blocked []string) (string, error) {
 	if isProcessMagicLinkPath(path) {
 		return "", errMagicLinkPath
 	}
@@ -372,9 +440,15 @@ func evalSymlinksNoMagicLinks(path string) (string, error) {
 		if isProcessMagicLinkPath(next) {
 			return "", errMagicLinkPath
 		}
+		if len(blocked) > 0 && isWithinAnyBlocked(next, blocked) {
+			return "", errPathBlocked
+		}
 		info, err := os.Lstat(next)
 		if err != nil {
 			return "", err
+		}
+		if info.IsDir() && local.CheckoutAt(next, blocked) {
+			return "", errPathBlocked
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
 			if len(parts) > 0 && !info.IsDir() {
@@ -424,6 +498,35 @@ func isValidEnvName(name string) bool {
 	return true
 }
 
+func requiresScript(configured, resolved string, bound bool) bool {
+	return isNodeExecutable(configured, resolved) || (bound && isScriptInterpreter(configured, resolved))
+}
+
+// A bound interpreter can execute a file from the request checkout even
+// when the interpreter itself is trusted. Require an explicit entrypoint.
+func isScriptInterpreter(configured, resolved string) bool {
+	return isInterpreterName(filepath.Base(configured)) || isInterpreterName(filepath.Base(resolved))
+}
+
+func isInterpreterName(name string) bool {
+	switch name {
+	case "sh", "bash", "dash", "zsh", "ksh", "fish", "ash", "bun", "mksh", "ksh93", "yash", "csh", "tcsh":
+		return true
+	}
+	for _, prefix := range []string{"python", "pypy", "ruby", "perl", "lua", "php"} {
+		if suffix, ok := strings.CutPrefix(name, prefix); ok {
+			if suffix == "" {
+				return true
+			}
+			if prefix == "python" {
+				suffix = strings.TrimSuffix(suffix, "t")
+			}
+			return suffix != "" && suffix[0] >= '0' && suffix[0] <= '9' && strings.Trim(suffix, "0123456789.") == ""
+		}
+	}
+	return false
+}
+
 func isNodeExecutable(configured, resolved string) bool {
 	for _, p := range []string{configured, resolved} {
 		if base := filepath.Base(p); base == "node" || base == "nodejs" {
@@ -433,8 +536,8 @@ func isNodeExecutable(configured, resolved string) bool {
 	return false
 }
 
-func verifyEnvBinary(path, prefix string) (string, error) {
-	resolved, err := verifyRegularFile(path, true, prefix)
+func verifyEnvBinary(path, prefix string, blocked []string) (string, error) {
+	resolved, err := verifyRegularFileBlocked(path, true, prefix, blocked)
 	if err != nil {
 		return "", err
 	}
@@ -454,7 +557,11 @@ type fileVerifyResult struct {
 }
 
 func verifyRegularFile(path string, needExec bool, prefix string) (string, error) {
-	res := verifyRegularFileDetail(path, needExec, prefix, nil)
+	return verifyRegularFileBlocked(path, needExec, prefix, nil)
+}
+
+func verifyRegularFileBlocked(path string, needExec bool, prefix string, blocked []string) (string, error) {
+	res := verifyRegularFileDetail(path, needExec, prefix, blocked)
 	if res.err != nil {
 		return "", res.err
 	}
@@ -463,6 +570,8 @@ func verifyRegularFile(path string, needExec bool, prefix string) (string, error
 
 func classifyEvalPathErr(err error, prefix, accessErrKind string) fileVerifyResult {
 	switch {
+	case errors.Is(err, errPathBlocked):
+		return fileVerifyResult{err: errPathBlocked}
 	case errors.Is(err, errMagicLinkPath):
 		return fileVerifyResult{err: fileErr(prefix, "invalid")}
 	case errors.Is(err, unix.ELOOP):
@@ -487,7 +596,7 @@ func verifyRegularFileDetail(path string, needExec bool, prefix string, blocked 
 	if needExec {
 		accessErrKind = "not_executable"
 	}
-	resolved, err := evalSymlinksNoMagicLinks(path)
+	resolved, err := evalSymlinksNoMagicLinks(path, blocked)
 	if err != nil {
 		return classifyEvalPathErr(err, prefix, accessErrKind)
 	}
@@ -550,7 +659,7 @@ var fileErrSpecs = map[string]fileErrSpec{
 	"launch_script": {
 		label:       "adapter script",
 		invalidCode: "launch_script_invalid",
-		invalidMsg:  "configured Node command must specify a clean absolute script path without pre-script flags",
+		invalidMsg:  "configured interpreter command must specify a clean absolute script path without pre-script flags",
 	},
 }
 
@@ -573,7 +682,7 @@ func fileErr(prefix, kind string) *LaunchError {
 	}
 }
 
-func verifyNodeScriptDependency(args []string) (LaunchDependency, error) {
+func verifyScriptDependency(args, blocked []string) (LaunchDependency, error) {
 	if len(args) == 0 {
 		return LaunchDependency{}, fileErr("launch_script", "invalid")
 	}
@@ -586,7 +695,7 @@ func verifyNodeScriptDependency(args []string) (LaunchDependency, error) {
 	} else if strings.HasPrefix(scriptArg, "-") {
 		return LaunchDependency{}, fileErr("launch_script", "invalid")
 	}
-	resolved, err := verifyRegularFile(scriptArg, false, "launch_script")
+	resolved, err := verifyRegularFileBlocked(scriptArg, false, "launch_script", blocked)
 	if err != nil {
 		return LaunchDependency{}, err
 	}
@@ -596,7 +705,7 @@ func verifyNodeScriptDependency(args []string) (LaunchDependency, error) {
 }
 
 func verifyCodexCLIDependency(codexPath string, envState launchEnvState) ([]LaunchDependency, error) {
-	resolved, err := verifyRegularFile(codexPath, true, "launch_codex_path")
+	resolved, err := verifyRegularFileBlocked(codexPath, true, "launch_codex_path", envState.blocked)
 	if err != nil {
 		return nil, err
 	}
@@ -618,6 +727,37 @@ func verifyCodexCLIDependency(codexPath string, envState launchEnvState) ([]Laun
 	return append([]LaunchDependency{dep}, shebangDeps...), nil
 }
 
+// Linux passes a direct shebang argument as one token before the script
+// path. An entrypoint there would replace the already verified script.
+func safeShebangArg(configured, resolved, arg string, bound bool) bool {
+	if arg == "" {
+		return true
+	}
+	if isNodeExecutable(configured, resolved) {
+		return false
+	}
+	if !bound {
+		return true
+	}
+	// Only the resolved interpreter can establish option semantics. An
+	// alias named after a supported interpreter is insufficient.
+	name := filepath.Base(resolved)
+	if !isInterpreterName(name) {
+		return false
+	}
+	if strings.HasPrefix(name, "python") || strings.HasPrefix(name, "pypy") {
+		switch arg {
+		case "--", "-u", "-I", "-B", "-E", "-s", "-S", "-O", "-OO":
+			return true
+		}
+	}
+	switch name {
+	case "sh", "bash", "dash", "zsh", "ksh", "ash":
+		return arg == "--" || arg == "-e" || arg == "-u" || arg == "-eu" || arg == "-ue"
+	}
+	return false
+}
+
 func inspectExecutableShebang(resolvedPath string, envState *launchEnvState, allowCodexUpdate bool) ([]LaunchDependency, bool, error) {
 	line, hasShebang, err := readShebangLine(resolvedPath)
 	if err != nil || !hasShebang {
@@ -634,14 +774,14 @@ func inspectExecutableShebang(resolvedPath string, envState *launchEnvState, all
 		return nil, true, errShebangInvalid
 	}
 	if filepath.Base(interpPath) != "env" {
-		resolvedInterp, err := verifyRegularFile(interpPath, true, "launch_interpreter")
+		resolvedInterp, err := verifyRegularFileBlocked(interpPath, true, "launch_interpreter", envState.blocked)
 		if err != nil {
 			return nil, true, err
 		}
 		if filepath.Base(resolvedInterp) == "env" {
 			return nil, true, errEnvAmbiguous
 		}
-		if interpArg != "" && isNodeExecutable(interpPath, resolvedInterp) {
+		if !safeShebangArg(interpPath, resolvedInterp, interpArg, envState.boundProfile) {
 			return nil, true, errShebangInvalid
 		}
 		if err := verifyNoNestedShebang(resolvedInterp); err != nil {
@@ -652,7 +792,7 @@ func inspectExecutableShebang(resolvedPath string, envState *launchEnvState, all
 		}}, true, nil
 	}
 
-	resolvedEnv, err := verifyEnvBinary(interpPath, "launch_interpreter")
+	resolvedEnv, err := verifyEnvBinary(interpPath, "launch_interpreter", envState.blocked)
 	if err != nil {
 		return nil, true, err
 	}

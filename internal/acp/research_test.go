@@ -942,3 +942,162 @@ func TestRunResearchLaunchDependenciesLandlockAndPinMismatch(t *testing.T) {
 		}
 	})
 }
+
+func TestRunResearchNativeBlockedLaunchPathsSeparateFromDeniedPaths(t *testing.T) {
+	envBin := requireSystemEnvBinary(t)
+	python, script := researchAdapterScript(t)
+	turn, _, home, _ := baseResearchTurn(t, "native-ok")
+	turn.Mode = ResearchNative
+	turn.HomeDir = home
+	turn.SandboxOption = &Option{ID: "mode", Value: "native-safe"}
+	if err := os.WriteFile(filepath.Join(home, "policy.toml"), []byte("synthetic"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	siblingDir := filepath.Join(t.TempDir(), "sibling-wt")
+	if err := os.MkdirAll(siblingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	siblingCodex := writeLaunchFixtureFile(t, filepath.Join(siblingDir, "codex"), "synthetic-codex", 0o700)
+	extCodex := writeLaunchFixtureFile(t, filepath.Join(t.TempDir(), "codex"), "synthetic-codex", 0o700)
+	// Passing Workspace/ProjectRoot/RepoCommonDir/siblingDir in BlockedLaunchPaths
+	// must NOT conflict with validateResearchPathBoundaries while blocking sibling dependencies.
+	turn.BlockedLaunchPaths = []string{turn.Workspace, turn.ProjectRoot, turn.RepoCommonDir, siblingDir}
+	turn.AllowedReadPaths = nil
+
+	turn.Profile.Command = []string{envBin, "CODEX_PATH=" + siblingCodex, python, script, "marker-if-spawned"}
+	ctxBad, cancelBad := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelBad()
+	resBad, errBad := RunResearch(ctxBad, turn)
+	if errBad == nil || resBad.Observation.FailureKind != FailurePreflight {
+		t.Fatalf("expected preflight rejection for native dependency in sibling BlockedLaunchPaths, got res=%+v err=%v", resBad, errBad)
+	}
+	assertLaunchError(t, errBad, "launch_path_blocked", siblingDir, siblingCodex)
+
+	turn.Profile.Command = []string{envBin, "CODEX_PATH=" + extCodex, python, script, "native-ok"}
+	ctxOK, cancelOK := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelOK()
+	resOK, errOK := RunResearch(ctxOK, turn)
+	if errOK != nil || resOK.Output == "" {
+		t.Fatalf("expected external native command to succeed with repo roots in BlockedLaunchPaths, got res=%+v err=%v", resOK, errOK)
+	}
+}
+
+func TestRunResearchLandlockBlockedLaunchPathsWithoutExpandingAllowList(t *testing.T) {
+	researchTestMu.Lock()
+	researchIsolationProbeHook = func() error { return nil }
+	researchSupervisionProbeHook = func() error { return nil }
+	researchTestMu.Unlock()
+	t.Cleanup(func() {
+		researchTestMu.Lock()
+		researchIsolationProbeHook = nil
+		researchSupervisionProbeHook = nil
+		researchTestMu.Unlock()
+	})
+
+	envBin := requireSystemEnvBinary(t)
+	turn, repoMain, _, _ := baseResearchTurn(t, "ok")
+	turn.Mode = ResearchLandlock
+	turn.AllowedReadPaths = nil
+
+	extDir := t.TempDir()
+	siblingDir := filepath.Join(t.TempDir(), "sibling-wt")
+	if err := os.MkdirAll(siblingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(extDir, "spawned.marker")
+	writeExec := func(path string) string {
+		t.Helper()
+		return writeLaunchFixtureFile(t, path, "#!/bin/sh\necho spawned > "+markerPath+"\nexit 0\n", 0o700)
+	}
+	extExec := writeExec(filepath.Join(extDir, "ext-coord"))
+	inMainExec := writeExec(filepath.Join(repoMain, "main-coord"))
+	inSiblingExec := writeExec(filepath.Join(siblingDir, "sibling-coord"))
+	siblingHop := filepath.Join(siblingDir, "hop-coord")
+	if err := os.Symlink(extExec, siblingHop); err != nil {
+		t.Fatal(err)
+	}
+	coordLink := filepath.Join(extDir, "coord-link")
+	retarget := func(target string) {
+		t.Helper()
+		_ = os.Remove(coordLink)
+		if err := os.Symlink(target, coordLink); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	blockedLaunch := []string{turn.Workspace, repoMain, turn.RepoCommonDir, siblingDir}
+	opts := ResearchLaunchOptions{
+		Mode:               ResearchLandlock,
+		Workspace:          turn.Workspace,
+		ProjectRoot:        turn.ProjectRoot,
+		RepoCommonDir:      turn.RepoCommonDir,
+		HomeDir:            turn.HomeDir,
+		TempDir:            turn.TempDir,
+		BlockedLaunchPaths: blockedLaunch,
+	}
+
+	// Valid external executable symlink succeeds, and Landlock isolation spec
+	// (ReadDirs, ReadExecFiles, WriteDirs, OptionalRead) is unchanged by BlockedLaunchPaths.
+	retarget(extExec)
+	if _, err := ValidateResearchLaunch([]string{coordLink}, opts); err != nil {
+		t.Fatalf("expected valid external Landlock coordinator to pass, got %v", err)
+	}
+	turnBase := turn
+	turnBase.Profile.Command = []string{coordLink}
+	turnWithBlocked := turnBase
+	turnWithBlocked.BlockedLaunchPaths = blockedLaunch
+	specBase, err := prepareResearchIsolation(&turnBase)
+	if err != nil {
+		t.Fatalf("prepareResearchIsolation without BlockedLaunchPaths: %v", err)
+	}
+	specWithBlocked, err := prepareResearchIsolation(&turnWithBlocked)
+	if err != nil {
+		t.Fatalf("prepareResearchIsolation with BlockedLaunchPaths: %v", err)
+	}
+	if !slices.Equal(specBase.ReadDirs, specWithBlocked.ReadDirs) ||
+		!slices.Equal(specBase.ReadExecFiles, specWithBlocked.ReadExecFiles) ||
+		!slices.Equal(specBase.WriteDirs, specWithBlocked.WriteDirs) ||
+		!slices.Equal(specBase.OptionalRead, specWithBlocked.OptionalRead) {
+		t.Fatalf("BlockedLaunchPaths altered Landlock isolation spec: base=%+v with=%+v", specBase, specWithBlocked)
+	}
+
+	// Landlock allow-list must NOT be expanded: a secondary dependency outside allowed read paths is still denied.
+	if _, err := ValidateResearchLaunch([]string{envBin, "CODEX_PATH=" + extExec, "/usr/bin/true"}, opts); err == nil {
+		t.Fatal("expected Landlock allow-list to reject unallowed secondary dependency")
+	} else {
+		assertLaunchError(t, err, "launch_landlock_denied", extExec)
+	}
+
+	// Redirecting coordinator symlink into main checkout, sibling worktree, or hopping through sibling
+	// must fail closed in both ValidateResearchLaunch and RunResearch (prepareResearchIsolation) with 0 spawns.
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{name: "main-checkout", target: inMainExec},
+		{name: "sibling-worktree", target: inSiblingExec},
+		{name: "sibling-hop", target: siblingHop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			retarget(tc.target)
+			if _, err := ValidateResearchLaunch([]string{coordLink}, opts); err == nil {
+				t.Fatalf("expected ValidateResearchLaunch to block %s", tc.name)
+			} else {
+				assertLaunchError(t, err, "launch_path_blocked", repoMain, siblingDir, tc.target)
+			}
+			runTurn := turn
+			runTurn.Profile.Command = []string{coordLink}
+			runTurn.BlockedLaunchPaths = blockedLaunch
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			res, err := RunResearch(ctx, runTurn)
+			if err == nil || res.Observation.FailureKind != FailurePreflight || res.Output != "" {
+				t.Fatalf("expected RunResearch preflight block for %s, got res=%+v err=%v", tc.name, res, err)
+			}
+			assertLaunchError(t, err, "launch_path_blocked", repoMain, siblingDir, tc.target)
+			if _, statErr := os.Stat(markerPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("adapter spawned despite blocked Landlock launch path (%s)", tc.name)
+			}
+		})
+	}
+}

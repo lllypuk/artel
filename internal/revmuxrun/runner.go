@@ -40,6 +40,8 @@ type Config struct {
 
 // RunInput defines the per-round parameters for one isolated revmux invocation.
 type RunInput struct {
+	// BeforeCommand rechecks admission and project registration immediately before each revmux subprocess.
+	BeforeCommand  func(context.Context) error
 	RequestID      string
 	Branch         string
 	BaseRevision   string
@@ -184,16 +186,108 @@ func validateReviewPathsOverlap(cfg Config, in RunInput, resolvedBins []string) 
 		}
 	}
 	trusted := []string{cfg.ConfigDir, cfg.Home, cfg.Binary, filepath.Dir(cfg.Binary)}
+	if cfg.AgyBin != "" {
+		trusted = append(trusted, cfg.AgyBin)
+	}
 	trusted = append(trusted, resolvedBins...)
 	trusted = append(trusted, cfg.PathDirs...)
-	for _, root := range protected {
-		for _, path := range trusted {
-			if root != "" && path != "" && pathsOverlap(root, path) {
-				return errors.New("revmux configuration or executable resolves inside workdir or overlaps protected paths")
-			}
+	for _, path := range trusted {
+		if path != "" && pathOverlapsProtectedRoots(path, protected) {
+			return errors.New("revmux configuration or executable resolves inside workdir or overlaps protected paths")
 		}
 	}
 	return nil
+}
+
+func pathOverlapsProtectedRoots(target string, protected []string) bool {
+	clean := filepath.Clean(target)
+	for _, root := range protected {
+		if root != "" && pathsOverlap(root, clean) {
+			return true
+		}
+	}
+	if !filepath.IsAbs(clean) || clean == "/" {
+		return false
+	}
+	resolved, hit := walkPathAgainstProtectedRoots(clean, protected)
+	if hit {
+		return true
+	}
+	for _, root := range protected {
+		if root != "" && pathsOverlap(root, resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+func withinProtectedRoot(next string, protected []string) bool {
+	for _, root := range protected {
+		if root != "" && withinOrEqual(root, next) {
+			return true
+		}
+	}
+	return false
+}
+
+func walkPathAgainstProtectedRoots(clean string, protected []string) (string, bool) {
+	resolved := "/"
+	var remaining []string
+	for seg := range strings.SplitSeq(clean, "/") {
+		if seg != "" {
+			remaining = append(remaining, seg)
+		}
+	}
+	const maxHops = 40
+	hops := 0
+	for len(remaining) > 0 {
+		part := remaining[0]
+		remaining = remaining[1:]
+		if part == "." {
+			continue
+		}
+		if part == ".." {
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, part)
+		if withinProtectedRoot(next, protected) {
+			return next, true
+		}
+		info, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				return filepath.Join(append([]string{next}, remaining...)...), false
+			}
+			return next, true
+		}
+		if info.IsDir() && local.CheckoutAt(next, protected) {
+			return next, true
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		hops++
+		if hops > maxHops {
+			return next, true
+		}
+		linkTarget, err := os.Readlink(next)
+		if err != nil || linkTarget == "" {
+			return next, true
+		}
+		if strings.HasPrefix(linkTarget, "/") {
+			resolved = "/"
+		}
+		var targetParts []string
+		for seg := range strings.SplitSeq(linkTarget, "/") {
+			if seg != "" {
+				targetParts = append(targetParts, seg)
+			}
+		}
+		remaining = append(targetParts, remaining...)
+	}
+	return resolved, false
 }
 
 func validateRunConfigAndInput(cfg Config, in RunInput) (string, error) {
@@ -552,6 +646,17 @@ func reviewCommandArgs(cfg Config, in RunInput, tasksDir, sandbox string) []stri
 	return append(args, "--agy-bin="+agy)
 }
 
+var errDispatchChanged = errors.New("revmux dispatch no longer authorized")
+
+func (in RunInput) runCommand(ctx context.Context, cmd acp.SupervisedCommand) (acp.SupervisedResult, error) {
+	if in.BeforeCommand != nil {
+		if err := in.BeforeCommand(ctx); err != nil {
+			return acp.SupervisedResult{}, errDispatchChanged
+		}
+	}
+	return runSupervisedCommand(ctx, cmd)
+}
+
 // Run prepares an isolated revmux round and executes revmux under process-tree
 // supervision, returning a strictly parsed RunResult. Never passes --force.
 func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
@@ -575,7 +680,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 		return errorResult(-1, err.Error())
 	}
 	env := buildRevmuxEnv(cfg, tmpDir)
-	newRes, err := runSupervisedCommand(runCtx, acp.SupervisedCommand{
+	newRes, err := in.runCommand(runCtx, acp.SupervisedCommand{
 		Command: []string{
 			cfg.Binary,
 			"--task=" + in.RevmuxTask,
@@ -606,7 +711,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 	}
 
 	args := reviewCommandArgs(cfg, in, tasksDir, sandbox)
-	catalog, err := runSupervisedCommand(runCtx, acp.SupervisedCommand{
+	catalog, err := in.runCommand(runCtx, acp.SupervisedCommand{
 		Command:        append(args, "config"),
 		Dir:            cwd,
 		Env:            env,
@@ -623,7 +728,7 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 	if err := validateProfileExecutables(catalog.Stdout, cfg, in); err != nil {
 		return errorResult(-1, err.Error())
 	}
-	res, err := runSupervisedCommand(runCtx, acp.SupervisedCommand{
+	res, err := in.runCommand(runCtx, acp.SupervisedCommand{
 		Command:        args,
 		Dir:            cwd,
 		Env:            env,
@@ -653,6 +758,8 @@ func Run(ctx context.Context, cfg Config, in RunInput) RunResult {
 
 func classifyCommandError(err error, stage string) RunResult {
 	switch {
+	case errors.Is(err, errDispatchChanged):
+		return errorResult(-1, stage+" dispatch no longer authorized")
 	case errors.Is(err, acp.ErrCleanupPending):
 		res := errorResult(-1, stage+" cleanup pending")
 		res.Outcome = OutcomeCleanupPending

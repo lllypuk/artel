@@ -34,7 +34,8 @@ fetch only the pinned `v0.51.0` dependency declared in `go.mod`/`go.sum`.
 formatting, Python tests and documentation links, and running the Go tests in
 `internal/domain` and `internal/local`. To run the same checks locally with Go
 1.27.5, Python 3, Git and make from an empty module cache, prepare the pinned
-dependency with `go mod download golang.org/x/sys` before running
+dependency with `GOWORK=off go mod download golang.org/x/sys` (using `GOWORK=off`
+avoids interference from an external `go.work`) before running
 `bash scripts/gitlab-check`. The documentation CLI smoke runs as part of the
 full local checks.
 
@@ -235,6 +236,10 @@ esac
 Readiness reports keep declared settings (`configured`), locally verified facts (`checks`), explicitly unverified runtime conditions (`unverified`), and the local delivery boundary (`delivery_boundary`) separate:
 - `checks` inspects project archive status, read-only Git repository / `HEAD` / object format / worktree path constraints, `artelctl`, both ACP role launch commands and canonical isolated `home` directories, and (for `revmux`) binary/config/home/`path_dirs`/optional `agy_bin`/`reviews_root` safety. Both `projects readiness` and pre-launch execution (`acp.Run`) use the same non-executing command verifier in the role's actual launch `PATH` (`dirname(artelctl):/usr/local/bin:/usr/bin:/bin`) without modifying the owner's environment:
   - Supported forms: a direct absolute executable with its own arguments (for example `["/abs/agy", "acp", "--sandbox"]`), an absolute Node binary with a clean absolute readable regular script as its first argument (`["/abs/node", "/abs/adapter.mjs", ...]`; scripts passed to Node only require read permission, whereas executable commands, wrapper targets, `CODEX_PATH`, and interpreters require execute permission, and directly executed `#!` scripts require both read and execute permission), `/usr/bin/env` with simple `NAME=value` assignments (including `CODEX_PATH=/abs/cli` and clean non-empty absolute `PATH=...`) followed by an unambiguous absolute executable without `=` in the target path (for example `["/usr/bin/env", "CODEX_PATH=/abs/codex", "/abs/codex-acp"]`, `["/usr/bin/env", "NAME=value", "CODEX_PATH=/abs/cli", "/abs/node", "/abs/adapter.mjs"]`, or `["/usr/bin/env", "PATH=/opt/node/bin:/usr/bin:/bin", "/abs/adapter"]`), and directly executable adapters with supported first-line shebangs within Linux `BINPRM_BUF_SIZE` (256 bytes, non-nested binary interpreter: `#!/abs/interp` without a Node argument, `#!/usr/bin/env node`, or `#!/usr/bin/env -S NAME=value CODEX_PATH=/abs/cli node` using only ASCII space/tab word separators without quotes or substitutions).
+  - For a bound project, common script interpreters (Python, PyPy, Ruby, Perl, Lua, PHP, Bun and shells such as sh or bash) require a clean absolute script path as the first argument, optionally following `--`. An implicit entrypoint, inline program or module flag cannot establish which file will run. Use a trusted external executable or an explicit script. The owner remains responsible for custom executables and their runtime imports.
+  - A separate Git directory can hide the main checkout from `git worktree list`. Profile paths and intermediate symlink targets are also checked against Git directory pointers. An unresolved peer counts toward the capacity limit unless it can be ruled out for the particular repository. Research enqueue checks the bound checkout, Git common directory and object format again during the write transaction.
+  - For bound profiles a direct interpreter shebang must leave the verified launcher as the entrypoint. A secondary script name, inline code or module selector is rejected. A nonempty argument requires a recognized interpreter and an explicitly supported option. Simple interpreter switches such as Python `-u` and shell `-e` are supported.
+  - If a refresh cannot inspect a bound repository, the worker pool pauses new claims for that project. It retries only unavailable identities with bounded Git probes and exponential backoff from 500 ms to 30 s. Restoration requires a matching live repository, current durable binding and trusted catalog. Receipt replay and background recovery use the same bounded Git inspection policy. Active turns keep their existing slots. Already claimed research can continue during a temporary inspection failure only after independently rechecking the live repository, durable binding and launch policy at setup, before launch and before sending the prompt. At startup, a catalog-verified binding awaiting Git inspection retains queued research and any configured pending reviews. It cannot claim work before the check succeeds. Archiving a bound project with a matching reviewer pauses pending rounds across restart. Unarchiving makes the same round eligible after verification. Both ACP and revmux recheck registration and the durable binding after workspace preparation. The ACP prompt transaction rejects an assignment if its registered root has changed since the claim. Revmux checks daemon admission and the binding again before each subprocess. While the registered root differs from the binding, creating a request or approving an epic that creates new requests returns a conflict. Restore the root before retrying with the same key. Workers also check the registered root in the claim transaction. An incompatible root pauses assignments and pending review rounds, including across restart when the named reviewer still matches. Research rechecks the registration after inspecting the checkout and launch policy.
   - Unsupported or unsafe forms fail closed before spawn with sanitized `executable_*` / `launch_*` codes and guidance to configure an explicit absolute command: missing or unreadable scripts, missing or non-executable `CODEX_PATH` or wrapper targets, missing interpreters or fatal `PATH` lookup errors (such as symlink loops `ELOOP`) on the effective launch `PATH`, ambiguous `env` symlinks resolving to a differently named or multicall binary, GNU `env` flags, nested `env` chains, `=` in the `env`/`env -S` target position, direct `#!/abs/node <arg>` shebangs (including `nodejs` and aliases), non-ASCII whitespace (such as NBSP) or quoted/substituted/overlong (>255-byte) or nested `#!` shebangs, empty or relative `PATH=` overrides, Node pre-script flags (such as `-e` or `--require`), direct or intermediate `/proc` or `/dev/fd` magic links, non-UTF-8 canonical targets, and `env`/`env -S` overrides of protected runtime variables (`HOME`, `TMPDIR`, `ARTEL_*`, and `GIT_*` in research). For ordinary roles, `acp.Run` verifies the canonical target file before launch while preserving the configured direct invocation path for symlinked scripts.
 - `unverified` explicitly lists `adapter_execution_not_run`, `adapter_auth_and_model_not_checked`, `live_session_not_checked`, `worktree_creation_not_executed` (plus `revmux_execution_not_run` when `revmux` applies). Local `ready=true` never proves adapter startup, ACP v1 protocol support, Node/runtime module resolution, provider sign-in, credentials, quotas, model availability, or a live session, and never triggers a paid model turn.
 - Output never discloses credentials, config file contents, channel dialogue, binary/HOME/config_dir/`path_dirs` paths, command arguments, `model`/`level`, or `revmux` profile names; failures return static sanitized codes and messages.
@@ -286,6 +291,56 @@ Each project in `--acp-config` defaults to sequential execution (`max_concurrent
 The limit applies jointly to active ACP turns and running `revmux` rounds, enforcing both the project limit and the strictest active limit per pinned canonical root path regardless of claim order (re-registering or moving a root never sums capacity, archived registrations' active work still counts against that root, and independent roots remain unstarved). Each individual request and its worktree still runs at most one executor at a time (cards within one request are never parallelized, `revmux` waits until the coordinator turn finishes, and a no-longer-ready setup claim stays fenced until adapter and descendant cleanup completes). Once the asking turn finishes waiting for an owner decision—or on `setup_retry_backoff`—the slot is released for other ready requests, and distinct projects continue running in parallel.
 
 The config must be an owner-owned 0600 regular file under a 0700 parent, with an absolute path free of symlinks. Supply absolute executable paths and existing canonical workspace and home paths. agy uses its advertised default level for Neon. Each adapter must confirm its configured `model`, any explicit `level`, and any explicit `options` (up to 16 distinct ACP `select` `configOptions`, such as `mode`) before a prompt; unadvertised values, silent model substitution, or reverted options fail closed before `session/prompt`. Configure the adapter's own noninteractive project permissions for local Git, workspace edits, reading its assignment file and calling `artelctl` on loopback. The ACP client cancels interactive permission requests. The daemon issues a private assignment file on each turn and gives the adapter its path and endpoint.
+
+#### Attach projects live without restarting `arteld`
+
+Instead of editing `projects.<project-id>` and restarting `arteld` for each new repository, you can start `arteld` with a private `0600` `--acp-config` containing a trusted named-profile catalog (`profiles`, plus optional `review_profiles`, `research_profiles`, and `delivery_check_profiles`) and zero static `projects` entries (static `projects` entries remain supported alongside durable bindings, and running `arteld` without `--acp-config` preserves manual mode):
+
+```json
+{
+  "artelctl": "/path/to/artelctl",
+  "turn_timeout_seconds": 900,
+  "profiles": {
+    "codex-coordinator": {
+      "command": ["/usr/bin/env", "CODEX_PATH=/abs/codex", "/abs/codex-acp"],
+      "home": "/srv/artel/coordinator-home",
+      "model": "gpt-6.2-astra",
+      "level": {"id": "reasoning_effort", "value": "high"}
+    },
+    "agy-developer": {
+      "command": ["/abs/agy", "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"],
+      "home": "/srv/artel/developer-home",
+      "model": "gemini-pro-orchestrator-neon"
+    }
+  }
+}
+```
+
+Use the owner-only `artelctl projects profiles` and `artelctl projects attach` commands to inspect available profiles and attach the first or any subsequent project live without restarting `arteld` or interrupting active turns on other projects:
+
+```sh
+# 1. Inspect privacy-safe named profile metadata (names, canonical SHA-256 versions, modes/defaults;
+#    never commands, executable paths, private HOMEs, arguments, or secrets).
+"$ARTELCTL" projects profiles --json --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN"
+
+# 2. Atomically register and bind a new project (or replace --name with --project "$PROJECT" for an existing unbound project).
+HEAD_SHA=$(git -C "$REPO" rev-parse HEAD)
+"$ARTELCTL" projects attach --json \
+  --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" \
+  --name "ACP pilot" --root "$REPO" --expected-head "$HEAD_SHA" \
+  --coordinator codex-coordinator --developer agy-developer \
+  --max-concurrent 1
+```
+
+Optional attach flags include `--project <UUID>` (mutually exclusive with `--name`/`--description`), `--review-mode coordinator|revmux`, `--review <NAME>` (required when `review_mode` is `revmux`), `--research <NAME>`, `--delivery-checks <NAME>`, `*-version <64-hex-sha256>` digests for any selected profile, `--expected-repo-common-dir`, `--expected-object-format sha1|sha256`, and `--request-id <UUID>` for safe idempotent replay after a lost response or HTTP `5xx`.
+
+Current boundaries and limitations:
+- **Owner-only and non-executing pre-write checks:** agent grants are rejected (HTTP `401`); commands, paths, or permissions cannot be injected from a repository or API payload. Before writing to SQLite, `arteld` verifies the canonical root, Git repository identity (`repo_common_dir`, `object_format`), committed `HEAD`, and a unified multi-root repository boundary set (canonical root, Git common directory, main checkout, and all linked worktrees, including configured/resolved paths and symlink hops) across daemon/worktree/reviews/grant paths, ordinary role `HOME`s, planning skill files, launch dependencies (`VerifyRoleLaunch`), `revmux` review paths (`binary`, `config_dir`, `home`, `path_dirs`, `agy_bin`, `reviews` root), `native` research (`HOME`, `policy_file`, and `ValidateResearchLaunch` with `BlockedLaunchPaths` separate from research `DeniedPaths`), `landlock` coordinator `HOME` and launch dependencies (`ValidateResearchLaunch` with `BlockedLaunchPaths`, preserving the existing Landlock allow-list, `DeniedPaths`, and policy), delivery checks (`resolveVerifiedCheckExecutable`), and—when `--research` is explicitly selected—host research supervision (both `native` and `landlock`) and Landlock isolation (`landlock` only). `projects readiness` and final pre-grant/pre-launch checks re-verify the live worktree boundary set directly before issuing credentials or launching roles, `revmux` (passing live boundary roots in `ProtectedRoots`), `native` or `landlock` research, or delivery checks; `landlock` allow-list/policy and statically configured legacy `--acp-config` role-binary contracts remain unchanged. After SQLite commit, `attach` confirms the exact binding is active in the published runtime snapshot and returns a retryable HTTP `503` (preserving the idempotency receipt for `--request-id` retry) instead of a false `201` if the checkout disappears or changes before activation.
+- **Fail-closed bindings and isolation:** SQLite persists only versioned profile references and Git identity (no commands or secrets). On restart or pre-dispatch, a missing or modified catalog profile or changed Git repository identity fails closed for that project without silent substitution and without stopping healthy neighbors.
+- **No in-place rebind or implicit queue wakeup:** statically configured projects and already-bound projects cannot be rebound via `attach`; attaching an existing unbound project is rejected if it has open requests, pending/active assignments, reviews, or background operations (finished `done`/`closed_external` history is permitted and is never woken).
+- **Shared limits and optional research:** per-project and shared-Git-database concurrency limits (including linked worktrees) apply jointly across ACP turns, `revmux` reviews, and background research. Research supervision is checked for both `native` and `landlock` modes, while Landlock isolation is required only for `landlock` mode; failure of optional research does not block ordinary ACP requests on the project.
+- **Live project updates:** `POST /v1/projects` and `PATCH /v1/projects/{id}` (`root_path` or `archived`) refresh the running daemon's immutable runtime snapshot without restart or global `RecoverACP`.
+- **Direct CLI only:** live attachment currently uses `artelctl projects profiles` and `artelctl projects attach` directly (`init` and `wave` orchestration commands are not yet part of the CLI).
 
 #### Pi as a coordinator or developer
 
@@ -373,6 +428,8 @@ LIST_JSON=$("$ARTELCTL" projects list \
   --endpoint "$ARTEL_ENDPOINT" --token-file "$ARTEL_TOKEN" --root "$REPO") && \
   printf '%s\n' "$LIST_JSON" | jq .
 ```
+
+For projects attached through a named ACP binding, select a review profile at attachment time if you plan to enable mandatory review later. Switching to `revmux` without a reviewer in that binding returns HTTP 409 and leaves the entire edit unapplied. An unbound project can still change its review mode before configuration.
 
 To upgrade an **existing** project that was previously registered in `"coordinator"` mode, send an owner `PATCH /v1/projects/{id}` with its current `version` from `artelctl projects list --root "$REPO"` (`expected_version`), then confirm `"review_mode":"revmux"` in `artelctl projects list --root "$REPO"`.
 

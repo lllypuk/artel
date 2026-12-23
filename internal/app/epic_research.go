@@ -92,10 +92,27 @@ type ResearchExecutor struct {
 // the adapter enforces its own command policy and receives its designated HOME.
 func ResearchPrivateDeniedPaths(paths local.Paths, instance string, config acp.Config) []string {
 	grants := GrantDirectory(paths.DataDir, instance)
-	roots := make([]string, 0, 4+4*len(config.Projects))
+	roots := make([]string, 0, 4+4*len(config.Projects)+len(config.Profiles)+2*len(config.ReviewProfiles)+len(config.ResearchProfiles))
 	for _, p := range []string{paths.DataDir, paths.TokenFile, grants, ReviewsRoot(paths.DataDir)} {
 		if p != "" {
 			roots = append(roots, p)
+		}
+	}
+	for _, prof := range config.Profiles {
+		if prof.Home != "" {
+			roots = append(roots, prof.Home)
+		}
+	}
+	for _, rev := range config.ReviewProfiles {
+		for _, p := range []string{rev.ConfigDir, rev.Home} {
+			if p != "" {
+				roots = append(roots, p)
+			}
+		}
+	}
+	for _, res := range config.ResearchProfiles {
+		if res.Profile != nil && res.Profile.Home != "" {
+			roots = append(roots, res.Profile.Home)
 		}
 	}
 	for _, proj := range config.Projects {
@@ -131,6 +148,7 @@ type ResearchRequest struct {
 	SandboxOption         *acp.Option
 	Prompt                string
 	AllowedReadPaths      []string
+	BlockedLaunchPaths    []string
 	Timeout               time.Duration
 	MaxOutputBytes        int
 	BeforeLaunch          func() error
@@ -236,6 +254,7 @@ func (e *ResearchExecutor) Run(ctx context.Context, req ResearchRequest) (Resear
 		TempDir:              rt.tmpDir,
 		AllowedReadPaths:     slices.Clone(req.AllowedReadPaths),
 		DeniedPaths:          denied,
+		BlockedLaunchPaths:   slices.Clone(req.BlockedLaunchPaths),
 		Prompt:               buildResearchPrompt(wt.BaseRevision, req.Prompt),
 		MaxOutputBytes:       req.MaxOutputBytes,
 		BeforePrompt:         acpBeforePrompt,

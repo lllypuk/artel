@@ -2,7 +2,7 @@
 package localtest
 
 import (
-	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -35,7 +35,7 @@ func Discover(endpoint string) (local.DaemonConnection, error) {
 	endpoint = "https://" + strings.TrimPrefix(strings.TrimPrefix(endpoint, "https://"), "http://")
 	connection, ok := fixtures.Load(endpoint)
 	if !ok {
-		return local.DaemonConnection{}, errors.New("no fixture daemon discovery for address")
+		return local.DaemonConnection{}, fmt.Errorf("%w: no fixture daemon discovery for address", local.ErrDaemonDiscoveryNotFound)
 	}
 	return connection.(local.DaemonConnection), nil
 }

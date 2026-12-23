@@ -232,6 +232,7 @@ func TestV31ToV32ACPActivityMigration(t *testing.T) {
 	r := b.create()
 	a := b.start(r, domain.Coordinator)
 	if _, err := s.db.ExecContext(t.Context(), `
+		DROP TABLE IF EXISTS project_acp_bindings;
 		ALTER TABLE acp_turns DROP COLUMN activity_kind;
 		ALTER TABLE acp_turns DROP COLUMN activity_status;
 		ALTER TABLE acp_turns DROP COLUMN activity_observed_at;
@@ -240,7 +241,7 @@ func TestV31ToV32ACPActivityMigration(t *testing.T) {
 	}
 	s = reopenStore(t, s, path)
 	var version int
-	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != 32 {
+	if err := s.db.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("version=%d, error %v", version, err)
 	}
 	assertStoredActivity(t, s, a.Claim, domain.ACPActivity{}, time.Time{})
@@ -783,4 +784,29 @@ func TestV23ToV24ACPClaudeAdapterMigration(t *testing.T) {
 	if _, err := upgraded.db.ExecContext(t.Context(), "UPDATE acp_turns SET adapter='unsupported' WHERE claim_id=?", tClaude.ClaimID); err == nil {
 		t.Fatal("v24 CHECK constraint unexpectedly accepted unsupported adapter")
 	}
+}
+
+func TestBindingMovedDuringCheckoutReleasesFailedSetup(t *testing.T) {
+	b := board(t)
+	ctx := t.Context()
+	root := t.TempDir()
+	updateStoreProjectRoot(t, b.Store, b.project, root)
+	bindStoreTestProject(t, b.Store, b.project, root, root+"/.git", 1)
+	r := b.create()
+	a, err := b.ClaimACP(ctx, b.project)
+	if err != nil || a == nil {
+		t.Fatalf("claim: %v %v", a, err)
+	}
+	updateStoreProjectRoot(t, b.Store, b.project, t.TempDir())
+	if err := b.FinishACP(ctx, a, "workspace changed"); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := b.ACPTurn(ctx, a.Claim)
+	if err != nil || turn.Blocked {
+		t.Fatalf("blocked during setup: %v %v", turn, err)
+	}
+	assertTurnStr(t, "outcome", turn.Outcome, "released", true)
+	assertTurnStr(t, "failure", turn.FailureKind, "no_longer_ready", true)
+	updateStoreProjectRoot(t, b.Store, b.project, root)
+	b.end(b.start(r, domain.Coordinator))
 }

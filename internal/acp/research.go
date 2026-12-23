@@ -79,6 +79,7 @@ type ResearchTurn struct {
 	TempDir              string
 	AllowedReadPaths     []string
 	DeniedPaths          []string
+	BlockedLaunchPaths   []string
 	Prompt               string
 	MaxOutputBytes       int
 	BeforePrompt         func(sessionID string, info SessionInfo) error
@@ -97,6 +98,7 @@ type ResearchLaunchOptions struct {
 	TempDir              string
 	AllowedReadPaths     []string
 	DeniedPaths          []string
+	BlockedLaunchPaths   []string
 }
 
 // ResearchTurnResult holds the verified ACP observation and bounded text output
@@ -297,6 +299,7 @@ func prepareResearchIsolation(t *ResearchTurn) (researchIsolationSpec, error) {
 		return researchIsolationSpec{}, err
 	}
 	blocked := researchBlockedPaths(t.Workspace, t.RepoCommonDir, t.HomeDir, t.TempDir, t.ProjectRoot, t.ManagedWorktreesRoot, denied)
+	launchBlocked := researchLaunchBlockedPaths(t.Mode, blocked, t.BlockedLaunchPaths)
 	var extraDirs, extraFiles []string
 	var optRead resolvedOptionalRead
 	var landlockPolicy *launchLandlockPolicy
@@ -314,7 +317,8 @@ func prepareResearchIsolation(t *ResearchTurn) (researchIsolationSpec, error) {
 	resolved, err := verifyLaunch(t.Profile.Command, launchOptions{
 		scope:        launchScopeResearch,
 		path:         researchFixedPATH,
-		blockedPaths: blocked,
+		blockedPaths: launchBlocked,
+		boundProfile: len(t.BlockedLaunchPaths) > 0,
 		landlock:     landlockPolicy,
 	})
 	if err != nil {
@@ -363,6 +367,28 @@ func researchBlockedPaths(workspace, repoCommonDir, homeDir, tempDir, projectRoo
 		}
 	}
 	return append(blocked, denied...)
+}
+
+func researchLaunchBlockedPaths(mode ResearchMode, baseBlocked, extraLaunchBlocked []string) []string {
+	if (mode != ResearchNative && mode != ResearchLandlock) || len(extraLaunchBlocked) == 0 {
+		return baseBlocked
+	}
+	out := make([]string, 0, len(baseBlocked)+len(extraLaunchBlocked)*2)
+	out = append(out, baseBlocked...)
+	for _, p := range extraLaunchBlocked {
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if !absolute(clean) || clean == "/" {
+			continue
+		}
+		out = append(out, clean)
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean && absolute(resolved) && resolved != "/" {
+			out = append(out, resolved)
+		}
+	}
+	return out
 }
 
 func resolveOptionalReadPathsForBlocked(blocked []string) (resolvedOptionalRead, error) {
@@ -461,6 +487,7 @@ func ValidateResearchLaunch(command []string, opts ResearchLaunchOptions) (Resol
 		return ResolvedLaunch{}, err
 	}
 	blocked := researchBlockedPaths(opts.Workspace, opts.RepoCommonDir, opts.HomeDir, opts.TempDir, opts.ProjectRoot, opts.ManagedWorktreesRoot, denied)
+	launchBlocked := researchLaunchBlockedPaths(opts.Mode, blocked, opts.BlockedLaunchPaths)
 	var landlockPolicy *launchLandlockPolicy
 	if opts.Mode == ResearchLandlock {
 		extraDirs, extraFiles, err := validateExtraReadPathsForBlocked(opts.AllowedReadPaths, blocked)
@@ -476,7 +503,8 @@ func ValidateResearchLaunch(command []string, opts ResearchLaunchOptions) (Resol
 	return verifyLaunch(command, launchOptions{
 		scope:        launchScopeResearch,
 		path:         researchFixedPATH,
-		blockedPaths: blocked,
+		boundProfile: len(opts.BlockedLaunchPaths) > 0,
+		blockedPaths: launchBlocked,
 		landlock:     landlockPolicy,
 	})
 }

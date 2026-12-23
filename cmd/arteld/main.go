@@ -63,18 +63,14 @@ func serveInScope(ctx context.Context, args []string, out, errOut io.Writer, sco
 	if code != 0 {
 		return code
 	}
-	var config acp.Config
-	var servicedReviews map[string]bool
-	var servicedCoordinators map[string]bool
+	var baseConfig acp.Config
 	if opts.acpPath != "" {
 		var err error
-		config, err = acp.ReadConfig(opts.acpPath)
+		baseConfig, err = acp.ReadConfig(opts.acpPath)
 		if err != nil {
 			_, _ = fmt.Fprintln(errOut, "arteld:", err)
 			return 1
 		}
-		servicedReviews = app.ServicedReviewProjectsFromACP(config)
-		servicedCoordinators = app.ServicedCoordinatorProjectsFromACP(config)
 	}
 	resources, err := reserveDaemon(ctx, opts.paths, opts.address, scope)
 	if err != nil {
@@ -82,7 +78,6 @@ func serveInScope(ctx context.Context, args []string, out, errOut io.Writer, sco
 		return 1
 	}
 	defer resources.close()
-	listener := resources.listener
 	ctx, cancel := context.WithCancelCause(ctx)
 	checkLocks, stopMonitoring := watchDaemonLocks(ctx, cancel, resources.locks)
 	defer stopMonitoring()
@@ -106,7 +101,28 @@ func serveInScope(ctx context.Context, args []string, out, errOut io.Writer, sco
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot initialize database")
 		return 1
 	}
-	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", servicedReviews, servicedCoordinators)
+	runtime, err := app.NewACPRuntime(ctx, database, opts.paths, instance, opts.acpPath != "", baseConfig, checkLocks, resources.ownerDir)
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, "arteld: cannot initialize ACP project bindings")
+		return 1
+	}
+	return runResolvedDaemon(ctx, opts, resources, database, instance, token, runtime, checkLocks, cancel, out, errOut)
+}
+
+func runResolvedDaemon(
+	ctx context.Context,
+	opts daemonOptions,
+	resources daemonResources,
+	database *store.Store,
+	instance, token string,
+	runtime *app.ACPRuntime,
+	checkLocks func() error,
+	cancel context.CancelCauseFunc,
+	out, errOut io.Writer,
+) int {
+	listener := resources.listener
+	initialSnap := runtime.Snapshot()
+	cleanupLock, err := reconcileStartupACP(ctx, opts.paths.DataDir, database, opts.acpPath != "", initialSnap.ServicedReviews, initialSnap.ServicedCoordinators)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld:", startupACPError(err))
 		return 1
@@ -114,10 +130,9 @@ func serveInScope(ctx context.Context, args []string, out, errOut io.Writer, sco
 	if cleanupLock != nil {
 		defer func() { _ = cleanupLock.Close() }()
 	}
-	forbidden := append(app.WorkspaceForbiddenRoots(opts.paths, instance, config), resources.ownerDir)
-	workspaces := app.NewRequestWorkspaces(database, opts.paths.DataDir, forbidden...)
-	workspaces.SetReviewPolicies(app.ReviewPoliciesFromACP(config))
-	readiness := app.NewProjectReadiness(database, opts.paths, instance, opts.acpPath != "", config)
+	workspaces := app.NewRequestWorkspacesWithRuntime(database, opts.paths.DataDir, runtime)
+	readiness := app.NewProjectReadinessWithRuntime(database, opts.paths, instance, runtime)
+	projectAttachment := app.NewProjectAttachmentService(database, runtime, readiness, opts.paths, instance, checkLocks)
 	record, tlsConfig, err := local.NewDaemonTLS(listener.Addr().String(), instance)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, "arteld: cannot initialize daemon identity")
@@ -135,15 +150,15 @@ func serveInScope(ctx context.Context, args []string, out, errOut io.Writer, sco
 			return
 		}
 		done = make(chan error, 1)
-		workers := app.ACPWorkers{Config: config, Database: database, Paths: opts.paths, OwnerToken: token, Endpoint: record.Endpoint, Daemon: &record, CleanupLock: cleanupLock, Workspaces: workspaces, CheckAdmission: checkLocks}
+		workers := app.ACPWorkers{Runtime: runtime, Database: database, Paths: opts.paths, OwnerToken: token, Endpoint: record.Endpoint, Daemon: &record, CleanupLock: cleanupLock, Workspaces: workspaces, CheckAdmission: checkLocks}
 		go func() { e := workers.Run(ctx); done <- e; cancel(e) }()
 	}
 	var deliveryGroupOpts []app.DeliveryGroupServiceOption
-	if checkRunner := app.NewDeliveryUnitCheckRunnerFromACP(config); checkRunner != nil {
-		deliveryGroupOpts = append(deliveryGroupOpts, app.WithDeliveryUnitCheckRunner(checkRunner))
+	if opts.acpPath != "" {
+		deliveryGroupOpts = append(deliveryGroupOpts, app.WithDeliveryUnitCheckRunner(app.NewDeliveryUnitCheckRunnerFromRuntime(database, runtime)))
 	}
 	deliveryGroups := app.NewDeliveryGroupService(database, workspaces, deliveryGroupOpts...)
-	err = serveListeners(ctx, listener, record, tlsConfig, database, workspaces, readiness, deliveryGroups, token, opts.observerPath, out, checkLocks, publish, startWorkers)
+	err = serveListeners(ctx, listener, record, tlsConfig, database, runtime, workspaces, readiness, projectAttachment, deliveryGroups, token, opts.observerPath, out, checkLocks, publish, startWorkers)
 	cancel(nil)
 	var workerErr error
 	if done != nil {
@@ -207,7 +222,7 @@ func guardAdmission(check func() error, next http.Handler) http.Handler {
 	})
 }
 
-func serveListeners(ctx context.Context, listener net.Listener, record local.DaemonRecord, tlsConfig *tls.Config, database *store.Store, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, deliveryGroups *app.DeliveryGroupService, token, observerPath string, out io.Writer, checkLocks, publish func() error, startWorkers func()) error {
+func serveListeners(ctx context.Context, listener net.Listener, record local.DaemonRecord, tlsConfig *tls.Config, database *store.Store, runtime *app.ACPRuntime, workspaces *app.RequestWorkspaces, readiness *app.ProjectReadiness, projectAttachment *app.ProjectAttachmentService, deliveryGroups *app.DeliveryGroupService, token, observerPath string, out io.Writer, checkLocks, publish func() error, startWorkers func()) error {
 	var err error
 	var observerServer *http.Server
 	var observerListener *local.ObserverSocket
@@ -223,7 +238,7 @@ func serveListeners(ctx context.Context, listener net.Listener, record local.Dae
 	if deliveryGroups == nil {
 		deliveryGroups = app.NewDeliveryGroupService(database, workspaces)
 	}
-	handler := api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithDeliveryGroups(deliveryGroups)), record)
+	handler := api.Protect(token, listener.Addr().String(), api.New(ctx, database, api.WithACPRuntime(runtime), api.WithRequestWorkspaces(workspaces), api.WithProjectReadiness(readiness), api.WithProjectAttachment(projectAttachment), api.WithDeliveryGroups(deliveryGroups)), record)
 	server := &http.Server{BaseContext: baseContext, TLSConfig: tlsConfig, Handler: guardAdmission(checkLocks, handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	if err = publish(); err != nil {
 		return err

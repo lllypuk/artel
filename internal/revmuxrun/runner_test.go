@@ -371,6 +371,42 @@ func TestRunnerSymlinkedBinaryAndWorkdirEscapeRejection(t *testing.T) {
 	}
 }
 
+func TestRunnerRejectsIntermediateSymlinkHopInProtectedRoots(t *testing.T) {
+	_, cfg, in, _, _ := setupRunnerTestFixture(t)
+	siblingWT := t.TempDir()
+	in.ProtectedRoots = append(in.ProtectedRoots, siblingWT)
+
+	bounceBin := filepath.Join(siblingWT, "revmux-bounce")
+	if err := os.Symlink(cfg.Binary, bounceBin); err != nil {
+		t.Fatal(err)
+	}
+	extViaBounce := filepath.Join(t.TempDir(), "revmux-via-sibling")
+	if err := os.Symlink(bounceBin, extViaBounce); err != nil {
+		t.Fatal(err)
+	}
+	cfgBounce := cfg
+	cfgBounce.Binary = extViaBounce
+	res := Run(t.Context(), cfgBounce, in)
+	if res.Outcome != OutcomeError || !strings.Contains(res.Reason, "overlaps protected paths") {
+		t.Fatalf("expected intermediate symlink hop through protected sibling worktree to fail, got %+v", res)
+	}
+
+	agyBounce := filepath.Join(siblingWT, "agy-bounce")
+	if err := os.Symlink(cfg.Binary, agyBounce); err != nil {
+		t.Fatal(err)
+	}
+	extAgyViaBounce := filepath.Join(t.TempDir(), "agy-via-sibling")
+	if err := os.Symlink(agyBounce, extAgyViaBounce); err != nil {
+		t.Fatal(err)
+	}
+	cfgAgy := cfg
+	cfgAgy.AgyBin = extAgyViaBounce
+	res = Run(t.Context(), cfgAgy, in)
+	if res.Outcome != OutcomeError || !strings.Contains(res.Reason, "overlaps protected paths") {
+		t.Fatalf("expected AgyBin intermediate symlink hop through protected sibling worktree to fail, got %+v", res)
+	}
+}
+
 func TestRunnerCleanupPendingPreservesTypedError(t *testing.T) {
 	_, cfg, in, reviewsRoot, reqID := setupRunnerTestFixture(t)
 	orig := runSupervisedCommand
@@ -422,4 +458,36 @@ func TestRunnerCleanupPendingPreservesTypedError(t *testing.T) {
 			t.Fatalf("expected cleanup pending from review stage, calls=%d res=%+v", calls, res)
 		}
 	})
+}
+
+func TestRunnerRechecksDispatchBeforeEachCommand(t *testing.T) {
+	orig := runSupervisedCommand
+	for _, stop := range []int{1, 2, 3} {
+		t.Run(strconv.Itoa(stop), func(t *testing.T) {
+			mode, cfg, in, _, _ := setupRunnerTestFixture(t)
+			if err := os.WriteFile(mode, []byte("minor_pass"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			checks, starts := 0, 0
+			in.BeforeCommand = func(context.Context) error {
+				checks++
+				if starts+1 != checks {
+					t.Fatal("check was not adjacent to a launch")
+				}
+				if checks == stop {
+					return errors.New("private rejection")
+				}
+				return nil
+			}
+			t.Cleanup(func() { runSupervisedCommand = orig })
+			runSupervisedCommand = func(ctx context.Context, cmd acp.SupervisedCommand) (acp.SupervisedResult, error) {
+				starts++
+				return orig(ctx, cmd)
+			}
+			result := Run(t.Context(), cfg, in)
+			if result.Outcome != OutcomeError || starts != stop-1 || checks != stop || strings.Contains(result.Reason, "private rejection") {
+				t.Fatalf("fence %d: starts=%d checks=%d result=%+v", stop, starts, checks, result)
+			}
+		})
+	}
 }

@@ -763,6 +763,9 @@ func loadPendingReviewByIDTx(ctx context.Context, tx *sql.Tx, reviewID string) (
 }
 
 func loadReadyReviewCandidate(ctx context.Context, tx *sql.Tx, projectID string) (*reviewCandidate, error) {
+	if mismatch, err := bindingRootMismatchTx(ctx, tx, projectID); err != nil || mismatch {
+		return nil, err
+	}
 	var rawRV, rawReq []byte
 	var projID, projRoot string
 	err := tx.QueryRowContext(ctx, `SELECT rv.record, p.id, p.root_path, r.record

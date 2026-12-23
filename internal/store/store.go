@@ -95,7 +95,10 @@ var epicGoalsSchema string
 //go:embed epic_research_schema.sql
 var epicResearchSchema string
 
-const schemaVersion = 32
+//go:embed project_acp_bindings_schema.sql
+var projectACPBindingsSchema string
+
+const schemaVersion = 33
 
 type Store struct {
 	db                  *sql.DB
@@ -109,6 +112,7 @@ type Store struct {
 	acpMu               sync.Mutex
 	acpClock            func() time.Time
 	acpRetryPolicy      ACPSetupRetryPolicy
+	acpClaimRepos       map[string]string
 	deliveryPolicyMu    sync.Mutex
 	deliveryPolicyLocks map[string]chan struct{}
 	callbackClientsMu   sync.RWMutex
@@ -449,6 +453,7 @@ func commitAfterSchemaCheck(ctx context.Context, tx *sql.Tx, version int) error 
 		migrateExternalRequestClosure,
 		migrateEpicResearch,
 		migrateACPActivity,
+		migrateProjectACPBindings,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, version); err != nil {
@@ -691,11 +696,20 @@ func (s *Store) Apply(ctx context.Context, m Mutation, fn func(*Snapshot) (Resul
 	if err != nil {
 		return Result{}, err
 	}
+	priorRevmux := make(map[string]bool)
+	for _, p := range snap.Projects {
+		if p.EffectiveReviewMode() == domain.ReviewModeRevmux {
+			priorRevmux[p.ID] = true
+		}
+	}
 	result, event, err := fn(&snap)
 	if err != nil {
 		return Result{}, err
 	}
 	if event != nil {
+		if err := validateReviewTransitionsTx(ctx, tx, priorRevmux, snap.Projects); err != nil {
+			return Result{}, err
+		}
 		if err := persist(ctx, tx, snap, event.Timestamp); err != nil {
 			return Result{}, err
 		}
@@ -748,7 +762,7 @@ func persist(ctx context.Context, tx *sql.Tx, snap Snapshot, now string) error {
 	if err := persistProjects(ctx, tx, snap.Projects); err != nil {
 		return err
 	}
-	if err := failArchivedQueuedBackgroundOperationsTx(ctx, tx, now); err != nil {
+	if err := failStaleQueuedBackgroundOperationsTx(ctx, tx, now); err != nil {
 		return err
 	}
 	// Release the unique in_progress index before applying a possible state swap.
